@@ -923,6 +923,7 @@ def load_current_discharge_prescriptions(
     institute_id: str,
     patient_id: str,
     visit_id: str,
+    for_draft: bool = False,
 ) -> dict[str, Any]:
     """从当前业务只读源或客户样本材料副本读取正式出院带药处方。"""
     identity = (
@@ -973,7 +974,9 @@ def load_current_discharge_prescriptions(
             available_columns=rx_columns,
             identity=identity,
             base_fields=_HEADER_BASE_FIELDS,
-            optional_fields=_HEADER_OPTIONAL_VIEW_FIELDS,
+            optional_fields=(_HEADER_OPTIONAL_VIEW_FIELDS + (
+                "prescribed_time", "reviewed_time", "reviewed_datetime", "canceled_time", "canceled_datetime",
+            ) if for_draft else _HEADER_OPTIONAL_VIEW_FIELDS),
             required_validity_fields=_HEADER_REQUIRED_VALIDITY_FIELDS,
             conditional_validity_fields=_HEADER_CONDITIONAL_VALIDITY_FIELDS,
             limit=VIEW_ROW_LIMIT,
@@ -1016,7 +1019,7 @@ def load_current_discharge_prescriptions(
         if (rx_partial or item_partial)
         else ""
     )
-    return build_discharge_prescriptions_payload(
+    result = build_discharge_prescriptions_payload(
         identity=identity,
         prescription_rows=prescription_rows,
         item_rows=item_rows,
@@ -1024,3 +1027,7 @@ def load_current_discharge_prescriptions(
         is_truncated=rx_truncated or item_truncated,
         partial_columns_note=partial_note,
     )
+    if for_draft:
+        # 只供起草服务校验，浏览与历史快照不改变返回结构。
+        result["_draft_rows"] = (prescription_rows, item_rows)
+    return result

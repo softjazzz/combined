@@ -1,0 +1,317 @@
+"""标准模板装配与审核。自检只作用于本稿，不产生质控结果。"""
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta
+import hashlib
+import json
+import re
+
+from fastapi import HTTPException
+
+from ..discharge_time import select_discharge_time
+from ..frontpage_qc_v2.values import DISCHARGE_CONDITION, LEAVING_WAY, normalize_code
+from ..frontpage_qc_v2.loader import is_discharge_diagnosis_type
+from .facts import (
+    PLACEHOLDER, TARGET, choose, collect, effective_documents_fingerprint,
+    instant, normalize_offset, stamp,
+)
+from .sources import Material, valid
+from .timeline import build_document_index, evaluate_advice_admission, evaluate_event_timeline
+from .verification import admission_candidates, review_material, verify_prescriptions
+
+TITLES = {
+    "admission_dx": "入院诊断", "entry": "入院情况", "course": "诊疗经过",
+    "discharge_dx": "出院诊断", "condition": "出院情况", "advice": "出院医嘱",
+    "medication": "出院带药",
+}
+NOTICE = "AI 辅助生成，仅供参考，须经主管医师审核确认"
+CANCER = re.compile(r"恶性肿瘤|癌|肉瘤|白血病|淋巴瘤|骨髓瘤|C\d{2}", re.I)
+
+
+def clean(value):
+    return str(value or "").strip()
+
+
+def _dates(reg, page, anchor, warnings, blockers):
+    begin = stamp(reg.get("admission_datetime") or page.get("admission_datetime") or anchor)
+    stop = select_discharge_time(registration=normalize_offset(reg.get("discharge_datetime")),
+                                 frontpage=normalize_offset(page.get("discharge_datetime")))
+    end = None if stop.conflict else stop.value
+    if not begin:
+        blockers.append("入院时间缺失或无效")
+    if stop.conflict:
+        blockers.append("出院时间无效，请核实登记或首页")
+    for key, label in (("admission_datetime", "入院"), ("discharge_datetime", "出院")):
+        if reg.get(key) and page.get(key):
+            a, b = stamp(reg[key]), stamp(page[key])
+            if not a or not b or (a != b if type(a) is type(b) else instant(a).date() != instant(b).date()):
+                blockers.append(f"登记与首页{label}时间冲突")
+    if begin and end:
+        if instant(end, end=True) < instant(begin):
+            blockers.append("出院时间早于入院时间")
+        elif instant(end, end=True) - instant(begin) < timedelta(days=1):
+            raise HTTPException(409, "住院不足 24 小时，请核实并使用专用入出院记录模板")
+        elif not all(isinstance(t, datetime) for t in (begin, end)):
+            warnings.append("日期缺少时刻，请核实是否适用 24 小时内入出院模板")
+    if not end and any(normalize_code(row.get("leaving_hospital_way"), LEAVING_WAY) or re.search(r"已出院|医嘱离院|转院|非医嘱离院", clean(row.get(k)))
+                       for row in (reg, page) for k in ("patient_status", "discharge_status", "discharge_type", "leaving_hospital_way")):
+        blockers.append("已有离院标记但缺少正式出院时间，请先核实")
+    if not end:
+        warnings.append("未取得正式出院时间，仅可作为拟出院草稿")
+    return begin, end, stop.source
+
+
+def _diagnoses(rows, discharge, warnings, blockers):
+    candidates = [r for r in rows if (is_discharge_diagnosis_type(r.get("diagnosis_type"))
+                  if discharge else ("入院" in clean(r.get("diagnosis_type"))
+                                     or clean(r.get("diagnosis_type")) == "初步诊断"))]
+    if not candidates:
+        return "", ""
+    table = "mr_diagnosis" if any(r.get("table") == "mr_diagnosis" for r in candidates) else "diagnosis"
+    candidates = [r for r in candidates if r.get("table", "diagnosis") == table]
+
+    def order(row):
+        value = clean(row.get("diagnosis_no")).rsplit("||", 1)[-1]
+        return int(value) if re.fullmatch(r"\d{1,6}", value) else 999999
+
+    if not discharge and any("入院" in clean(r.get("diagnosis_type")) for r in candidates):
+        candidates = [r for r in candidates if "入院" in clean(r.get("diagnosis_type"))]
+    positions = [order(r) for r in candidates]
+    if len(positions) > 1 and (999999 in positions or len(set(positions)) != len(positions)):
+        warnings.append(("出院" if discharge else "入院") + "诊断序号不完整或重复，请核实顺序")
+
+    def is_main(row):
+        return "主要" in clean(row.get("diagnosis_type")) or clean(row.get("diagnosis_main")) in {"1", "是"}
+
+    candidates.sort(key=lambda r: (order(r), not is_main(r), clean(r.get("diagnosis_id"))))
+    if discharge and any(is_main(r) for r in candidates[1:]):
+        blockers.append("主要诊断标记与出院诊断序号冲突，请先核实结构化诊断")
+    names = [clean(r.get("diagnosis_name")) for r in candidates]
+    if not all(names):
+        blockers.append("结构化诊断名称不完整，请核实诊断表")
+    return "\n".join(filter(None, names)), "首页诊断" if table == "mr_diagnosis" else "结构化诊断"
+
+
+def _medications(rx, warnings, blockers):
+    status = rx.get("availability_status")
+    if status in ("empty", "material_missing", "not_retained", None):
+        if status != "empty" or rx.get("is_truncated"):
+            blockers.append("暂未取得完整处方来源，请重新取材后核对")
+        return ""
+    if status != "available" or rx.get("is_truncated"):
+        blockers.append("出院处方读取不完整或有效性不明，请核实后重新生成")
+        return ""
+    lines = []
+    for group in rx.get("prescriptions", []):
+        if not group.get("items"):
+            blockers.append("存在缺少明细的出院处方")
+        for item in group.get("items", []):
+            parts = [clean(item.get(k)) for k in ("drug_name", "single_dose_display", "route", "frequency")]
+            if not all(parts) or not clean(item.get("single_dose")) or re.fullmatch(r"[\d.]+", parts[1]):
+                blockers.append(f"第 {len(lines) + 1} 项带药缺药名、剂量单位、途径或频次，请核实处方")
+            lines.append("，".join(parts))
+    if not lines:
+        blockers.append("出院处方无可用明细")
+    return "\n".join(lines)
+
+
+@dataclass
+class Draft:
+    meta: dict
+    direct: dict
+    facts: list
+    originals: list
+
+    def assemble_fields(self, *, narrative_overrides=None, selection=None, edits=None, advice_admission=None):
+        """统一装配七栏正文与本地权威字段，确保模型草稿与本地摘录共享同一诊断/带药/锁定口径。"""
+        rewritten = {id(self.facts[i]): text for i, text in (edits or {}).items()}
+        selected = choose(self.facts, selection)
+        fields = []
+        local_sections = []
+        for key, title in TITLES.items():
+            if narrative_overrides is not None and key in narrative_overrides:
+                text = narrative_overrides[key]
+                if key == "advice":
+                    evidence = (
+                        list(advice_admission.get("candidates", []))
+                        if advice_admission and advice_admission.get("admitted")
+                        else []
+                    )
+                else:
+                    evidence = selected.get(key, [])
+                entry = dict(key=key, title=title, text=text, locked=False, source="", evidence=evidence)
+                if text:
+                    entry["ai_written"] = True
+                fields.append(entry)
+                continue
+
+            value, source = self.direct.get(key, ("", ""))
+            evidence = [] if value else selected.get(key, [])
+            if evidence:
+                value = "\n".join(
+                    (f"{f['time'][:10]} " if key == "course" else "") + rewritten.get(id(f), f["quote"]) for f in evidence
+                )
+            if key == "discharge_dx" and self.meta["mode"] == "inpatient" and not source:
+                # 病程修正诊断仅作依据，不能直接等同主管医师核定的出院诊断。
+                value = ""
+            if source:
+                local_sections.append(title)
+            entry = dict(key=key, title=title, text=value, locked=bool(source), source=source, evidence=evidence)
+            if any(id(f) in rewritten for f in evidence):
+                entry["ai_written"] = True
+            fields.append(entry)
+        return fields, local_sections
+
+    def render(self, selection=None, edits=None):
+        advice_admission = evaluate_advice_admission(self.facts)
+        fields, _ = self.assemble_fields(selection=selection, edits=edits, advice_admission=advice_admission)
+        initial = {field["key"]: field["text"] for field in fields}
+        errors, event_timeline = self.check_with_timeline(initial)
+        verification = {
+            **self.meta["verification"],
+            "advice_admission": advice_admission,
+            "event_timeline": event_timeline,
+        }
+        reminders = [msg for msg in errors if msg not in self.meta["blockers"]]
+        return {**self.meta, "verification": verification, "fields": fields, "reminders": reminders}
+
+    def pending_fields(self, values):
+        if (self.meta["mode"] == "inpatient" and not self.direct["discharge_dx"][1]
+                and not values.get("discharge_dx", "").strip()):
+            return ["discharge_dx"]
+        return []
+
+    def check_with_timeline(self, values):
+        """单次计算专项事件时间线并执行全部规则自检，供起草、预检与审核复用。"""
+        errors = list(self.meta["blockers"])
+        event_timeline = evaluate_event_timeline(
+            self.facts, self.meta.get("admission"), values.get("course", ""),
+        )
+        if set(values) != set(TITLES):
+            return ["请核对全部标准栏目"], event_timeline
+        pending = self.pending_fields(values)
+        for key, title in TITLES.items():
+            text = values[key]
+            if key in pending and not text:
+                continue
+            if not text.strip() or PLACEHOLDER.search(text) or re.search(r"[\x00-\x08\x0b-\x1f]", text):
+                errors.append(f"{title}缺失或含占位符")
+            original, source = self.direct.get(key, ("", ""))
+            if source and original != text:
+                errors.append(f"{title}与{source}内容或顺序不符")
+        meds = values["medication"].strip()
+        if not self.direct["medication"][1] and meds != "无出院带药":
+            for line in meds.splitlines():
+                parts = re.split("[，,]", line)
+                if len(parts) != 4 or not all(x.strip() for x in parts) or not re.search(r"\d\s*[^\d.\s]", parts[1]):
+                    errors.append("每项带药请按“药名，剂量及单位，给药途径，频次”单独一行填写")
+                    break
+        if self.meta["oncology"] or CANCER.search(values["discharge_dx"]):
+            advice = values["advice"]
+            if not all(re.search(pattern, advice) for pattern in (
+                r"治疗|诊疗|化疗|放疗|靶向|免疫|手术", r"随访|复诊|复查", r"[\d一二三四五六七八九十两半]+\s*(?:日|天|周|个?月|年)|\d{4}-\d{1,2}-\d{1,2}",
+            )):
+                errors.append("请核实肿瘤后续治疗安排、复诊时间及随访要求")
+        for item in event_timeline:
+            if item["status"] in {"missing", "conflict"}:
+                errors.append(item["note"])
+        for original in self.originals:
+            compact = re.sub(r"\s", "", original)
+            if len(compact) >= 80 and any(compact in re.sub(r"\s", "", values[k]) for k in ("entry", "course")):
+                errors.append("请精简整段复制的入院记录或首次病程")
+        return list(dict.fromkeys(errors)), event_timeline
+
+    def check(self, values):
+        errors, _ = self.check_with_timeline(values)
+        return errors
+
+
+def prepare(material: Material) -> Draft:
+    reg, page = material.registration, material.frontpage
+    diagnoses = [r for r in material.diagnoses if valid(r)]
+    if any(
+        row.get("death_datetime") or row.get("death_time")
+        or normalize_code(row.get("leaving_hospital_way"), LEAVING_WAY) == "5"
+        or clean(row.get("leaving_hospital_way")) == "05"
+        or normalize_code(row.get("discharge_condition"), DISCHARGE_CONDITION) == "4"
+        or any(re.search(r"死亡|病故", clean(row.get(k))) for k in (
+            "patient_status", "discharge_status", "discharge_type", "leaving_hospital_way",
+            "diagnosis_type", "discharge_condition",
+        )) for row in [reg, page, *diagnoses]
+    ):
+        raise HTTPException(409, "存在死亡标记，请核实并使用死亡记录模板")
+    diagnoses = [r for r in diagnoses if not TARGET.search(clean(r.get("diagnosis_source")))]
+    warnings, blockers = [], []
+    begin, end, source = _dates(reg, page, material.admission_anchor, warnings, blockers)
+    evidence = {"documents": set(), "opinions": [], "dated_docs": []}
+    facts, originals = collect(material, begin, end, warnings, evidence)
+    direct = {}
+    candidates = admission_candidates(material, evidence, warnings)
+    fallback, source = _diagnoses(diagnoses, False, warnings, [] if candidates else blockers)
+    if candidates:
+        if fallback:
+            candidates.append(dict(title=source, document_id="", text=fallback))
+        first = candidates[0]
+        direct["admission_dx"] = (first["text"], first["title"])
+    else:
+        direct["admission_dx"] = (fallback, source)
+    direct["discharge_dx"] = _diagnoses(diagnoses, True, warnings, blockers)
+    for key in ("admission_dx", "discharge_dx"):
+        if not direct[key][0]:
+            warnings.append(f"未取得结构化{TITLES[key]}，请核对文书摘录或手动补录")
+    rx_info = verify_prescriptions(material, begin, end, blockers)
+    meds = _medications(material.prescriptions, warnings, blockers) if rx_info != "unavailable" else ""
+    if not meds and rx_info == "available":
+        rx_info = "unavailable"
+    review = review_material(evidence, diagnoses, candidates, direct["admission_dx"][0], end, warnings)
+    if any(row["differs"] for row in candidates):
+        # 来源冲突时保留首选值，允许医生在对照区裁决。最终必须确认核对任务。
+        direct["admission_dx"] = (direct["admission_dx"][0], "")
+    direct["medication"] = meds, "有效出院带药处方" if meds else ""
+    document_index = build_document_index(evidence.get("dated_docs", ()), begin)
+    advice_admission = evaluate_advice_admission(facts)
+    meta = dict(
+        verification={
+            **review,
+            "prescription": rx_info,
+            "advice_admission": advice_admission,
+            "event_timeline": [],
+            "document_index": document_index,
+        },
+        mode="replay" if end else "inpatient", admission=str(begin or ""), discharge=str(end or ""),
+        deadline=str(end + timedelta(hours=24)) if isinstance(end, datetime) else "",
+        discharge_source={"inpat_registration.discharge_datetime": "住院登记",
+                          "mr.discharge_datetime": "病案首页"}.get(source, ""),
+        department=clean(reg.get("discharge_dept_name") or page.get("discharge_dept_name")
+                         or reg.get("admission_dept_name") or page.get("admission_dept_name")),
+        oncology=any(CANCER.search(clean(r.get("diagnosis_code")) + clean(r.get("diagnosis_name")))
+                     for r in diagnoses),
+        warnings=list(dict.fromkeys(warnings)), blockers=list(dict.fromkeys(blockers)), notice=NOTICE,
+    )
+    draft = Draft(meta, direct, facts, originals)
+    # 绑定所有实际参与起草、自检和审核的有效在窗非目标文书、结构化列与处方/诊断来源，
+    # 排除目标出院记录及作废/超窗文书，确保任意有效输入变更都会使旧版本与审核失效。
+    def canonical(rows):
+        return sorted(json.dumps(row, sort_keys=True, ensure_ascii=False, default=str) for row in rows)
+
+    effective_docs = effective_documents_fingerprint(evidence.get("dated_docs", ()))
+    valid_admission_sources = [
+        r for r in material.admission_sources
+        if valid(r) and not TARGET.search(clean(r.get("diagnosis_source")) + clean(r.get("diagnosis_name")))
+    ]
+    rx_rows = [canonical(rows) for rows in material.prescriptions.get("_draft_rows", ())]
+    encoded = json.dumps(
+        [
+            material.identity,
+            material.binding,
+            asdict(draft),
+            effective_docs,
+            canonical(valid_admission_sources),
+            rx_rows,
+            canonical(diagnoses),
+        ],
+        sort_keys=True,
+        ensure_ascii=False,
+        default=str,
+    )
+    meta["version"] = hashlib.sha256(encoded.encode()).hexdigest()
+    return draft
