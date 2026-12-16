@@ -49,7 +49,7 @@ sys.argv=['db-admin.py','create-admin','--root',os.environ['MEDQC_SMOKE_ROOT'],'
 runpy.run_path(str(Path(os.environ['KIT'])/'deploy/db-admin.py'),run_name='__main__')
 Path(os.environ['MEDQC_SMOKE_LOGIN']).write_text(json.dumps({'account':'fixture_admin','password':password}))
 PY
-# 1) 旧版 1026 样本集搬迁工具仅支持 062：在独立 062 合成库上完整演练，同时确认面对 067 库严格报 target_must_be_migration_062。
+# 1) 旧版 1026 样本集搬迁工具仅支持 062：在独立 062 合成库上完整演练，同时确认面对 068 库严格报 target_must_be_migration_062。
 export MEDQC_LEGACY062_ENV="$TEST/legacy062.env"
 "$VENV/bin/python" - <<'PY'
 import json,os,secrets,sys
@@ -83,7 +83,7 @@ finally:
 PY
 "$VENV/bin/python" -B apps/medqc-web/scripts/linux_offline/tests/transfer_pg.py --root "$MEDQC_INSTALL_ROOT" --kit "$KIT" --env-file "$MEDQC_LEGACY062_ENV" --reject-head-env "$MEDQC_INSTALL_ROOT/config/business.env" > "$KIT/transfer-smoke.log" 2>&1 || { cat "$KIT/transfer-smoke.log"; exit 1; }
 
-# 2) 独立合成 PG16（55499）验证现有服务器 065 -> 066 -> 067 升级、应用启动、账号权限、历史结果可读与备份恢复。
+# 2) 独立合成 PG16（55499）验证现有服务器 065 -> 066 -> 067 -> 068 升级、应用启动、账号权限、历史结果可读与备份恢复。
 UPGRADE_ROOT="$TEST/upgrade-065"
 mkdir -p "$UPGRADE_ROOT"/{config,backups,logs,state}
 ln -sfn "$MEDQC_INSTALL_ROOT/current" "$UPGRADE_ROOT/current"
@@ -98,7 +98,7 @@ dst=Path(os.environ['MEDQC_UPGRADE_ROOT'])/'config/business.env'
 s=src.read_text().replace(':55498/',':55499/').replace(os.environ['MEDQC_SMOKE_ROOT'],os.environ['MEDQC_UPGRADE_ROOT'])
 dst.write_text(s)
 PY
-"$VENV/bin/python" -B apps/medqc-web/scripts/linux_offline/tests/upgrade_065_to_067_pg.py --root "$UPGRADE_ROOT" --kit "$KIT" --api-port 8002 > "$KIT/upgrade-065-to-067-smoke.log" 2>&1 || { cat "$KIT/upgrade-065-to-067-smoke.log"; exit 1; }
+"$VENV/bin/python" -B apps/medqc-web/scripts/linux_offline/tests/upgrade_065_to_067_pg.py --root "$UPGRADE_ROOT" --kit "$KIT" --api-port 8002 > "$KIT/upgrade-065-to-068-smoke.log" 2>&1 || { cat "$KIT/upgrade-065-to-068-smoke.log"; exit 1; }
 (cd apps/medqc-web/backend && ENV=development "$VENV/bin/python" -B scripts/run_qc_scheduler_tests.py --profile offline tests/unit/test_linux_bundle_hygiene.py tests/unit/test_linux_transfer_columns.py tests/unit/test_linux_server_startup.py tests/unit/test_production_guard.py tests/unit/test_runtime_build_endpoint.py tests/unit/test_acceptance_startup.py tests/unit/test_emr_independent_cdm_browse.py) > "$KIT/unit-smoke.log" 2>&1 || { cat "$KIT/unit-smoke.log"; exit 1; }
 cd "$MEDQC_INSTALL_ROOT/current/backend"
 "$VENV/bin/python" -m uvicorn app.main:app --host 127.0.0.1 --port 8001 > "$KIT/api-smoke.log" 2>&1 & API=$!
@@ -130,7 +130,7 @@ report.update(
     exported_shared_schema_contracts=20,
     legacy_job_columns=True,
     column_order_independent=True,
-    upgrade_065_to_067_verified=True,
+    upgrade_065_to_068_verified=True,
     upgrade_065_backup_restore_verified=True,
     dsh_existing_venv_reproduced=True,
     senior_directory_time_checked=True,

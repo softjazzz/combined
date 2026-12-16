@@ -18,6 +18,7 @@ def validate_server_schema(engine):
                 ["20261112_000065"],
                 ["20261206_000066"],
                 ["20261206_000067"],
+                ["20261215_000068"],
             ):
                 raise RuntimeError("server_business_migration_065_required")
             from ..database.demo_feedback_transfer import Feedback, imports

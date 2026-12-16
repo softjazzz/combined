@@ -42,7 +42,7 @@ def test_production_guard_still_rejects_injected_demo():
         )
 
 
-@pytest.mark.parametrize("revision", ["20261112_000065", "20261206_000066", "20261206_000067"])
+@pytest.mark.parametrize("revision", ["20261112_000065", "20261206_000066", "20261206_000067", "20261215_000068"])
 @pytest.mark.parametrize("missing", [None, "validation_material_copies"])
 def test_core_schema_validation_is_readonly_and_optional_tables_are_not_required(
     monkeypatch, revision, missing
@@ -109,7 +109,8 @@ def test_core_schema_validation_is_readonly_and_optional_tables_are_not_required
     assert events[-1] == "rollback"
 
 
-def test_core_schema_validation_rejects_pre_065_revision():
+@pytest.mark.parametrize("heads", [["20261106_000064"], ["20261215_000069"], [], ["20261206_000067", "20261215_000068"]])
+def test_core_schema_validation_rejects_unsupported_heads(heads):
     from types import SimpleNamespace
     from app.core import server_startup
 
@@ -125,7 +126,7 @@ def test_core_schema_validation_rejects_pre_065_revision():
         def execute(self, statement):
             events.append(str(statement))
             return SimpleNamespace(
-                scalars=lambda: SimpleNamespace(all=lambda: ["20261106_000064"])
+                scalars=lambda: SimpleNamespace(all=lambda: heads)
             )
 
         def rollback(self):
