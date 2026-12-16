@@ -116,6 +116,15 @@
           @open="open"
         />
       </div>
+      <WardRoundAiBriefing
+        v-if="aiLoading || aiBriefing"
+        :briefing="aiBriefing"
+        :loading="aiLoading"
+        :selected-mode="aiMode"
+        @open="open"
+        @refresh="reloadAiBriefing(true)"
+        @change-mode="setAiMode"
+      />
       <WardRoundTopics
         v-if="brief.review && (brief.review.topics.length || brief.review.checks?.length || brief.review.availability || brief.review.continuing?.length)"
         :key="brief.version"
@@ -341,8 +350,11 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { isAxiosError } from 'axios'
 import {
   buildRoundCopy,
+  loadAiBriefing,
   loadRound,
   loadFocus,
+  type AiBriefingMode,
+  type RoundAiBriefing,
   type RoundBrief,
   type RoundFocus,
   type RoundWindow,
@@ -350,6 +362,7 @@ import {
 import type { PanoramaOpenDocumentPayload } from '@/services/patient-panorama-service'
 import { buildCaseRecordKey } from '../utils/caseRecordKey'
 import RoundSources from './WardRoundSources.vue'
+import WardRoundAiBriefing from './WardRoundAiBriefing.vue'
 import WardRoundTopics from './WardRoundTopics.vue'
 
 const props = defineProps<{ visitId?: string; instituteId?: string; patientId?: string }>()
@@ -364,6 +377,9 @@ const loading = ref(false)
 const error = ref('')
 const brief = ref<RoundBrief>()
 const focus = ref<RoundFocus>()
+const aiBriefing = ref<RoundAiBriefing>()
+const aiLoading = ref(false)
+const aiMode = ref<AiBriefingMode>('auto')
 const kind = ref('')
 const limit = ref(8)
 const critical = computed(() => brief.value?.facts.filter((f) => f.kind === '危急值') ?? [])
@@ -390,6 +406,7 @@ const focusMessage = computed(() => {
   }
 })
 let controller: AbortController | undefined
+let aiController: AbortController | undefined
 const copyNotice = ref('')
 async function copyBrief() {
   const current = brief.value
@@ -412,14 +429,61 @@ function showAllFacts() {
   kind.value = ''
   limit.value = Math.max(limit.value, changes.value.length, 24)
 }
+function setAiMode(mode: AiBriefingMode) {
+  aiMode.value = mode
+  if (brief.value) {
+    void reloadAiBriefing(false, mode)
+  }
+}
+
+async function reloadAiBriefing(forceRefresh = false, mode: AiBriefingMode = aiMode.value) {
+  const currentBrief = brief.value
+  if (!currentBrief) return
+  aiController?.abort()
+  aiController = new AbortController()
+  const { signal } = aiController
+  const request = {
+    visitId: props.visitId || '',
+    patient_id: props.patientId || '',
+    institute_id: props.instituteId || '',
+    window: windowKey.value,
+    replay_at: target.value,
+  }
+  aiLoading.value = true
+  try {
+    const generated = await loadAiBriefing(request, currentBrief.version, signal, forceRefresh, mode)
+    if (!signal.aborted && brief.value?.version === currentBrief.version) {
+      aiBriefing.value = generated
+    }
+  } catch (cause) {
+    if (signal.aborted) return
+    const status = isAxiosError(cause) ? cause.response?.status : undefined
+    if (brief.value?.version === currentBrief.version) {
+      aiBriefing.value = {
+        status: status === 409 ? 'stale' : 'failed',
+        clinical_changes: [],
+        plan_followup: [],
+        unresolved_issues: [],
+        round_focus: [],
+        bedside_questions: [],
+      }
+    }
+  } finally {
+    if (!signal.aborted) aiLoading.value = false
+  }
+}
+
 async function load() {
   controller?.abort()
+  aiController?.abort()
   controller = new AbortController()
   const { signal } = controller
   copyNotice.value = ''
   error.value = ''
   brief.value = undefined
   focus.value = undefined
+  aiBriefing.value = undefined
+  aiLoading.value = false
   kind.value = ''
   limit.value = 8
   const request = {
@@ -441,10 +505,15 @@ async function load() {
     brief.value = result
     if (!request.replay_at) rounds.value = result.round_times
     loading.value = false
+    const hasAiInput = Boolean(
+      result.tasks.length || result.facts.length || result.bedside?.length || result.history?.length,
+    )
     if (!result.tasks.length && !result.facts.length) {
       focus.value = { status: 'empty', questions: [] }
+      if (hasAiInput) void reloadAiBriefing(false)
       return
     }
+    if (hasAiInput) void reloadAiBriefing(false)
     const generated = await loadFocus(request, result.version, signal)
     if (!signal.aborted) focus.value = generated
   } catch (cause) {
@@ -476,7 +545,10 @@ watch(
   { flush: 'sync' },
 )
 watch([caseKey, windowKey, target], load, { immediate: true })
-onBeforeUnmount(() => controller?.abort())
+onBeforeUnmount(() => {
+  controller?.abort()
+  aiController?.abort()
+})
 </script>
 
 <style scoped>

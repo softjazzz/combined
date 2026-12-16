@@ -459,7 +459,7 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
     )
     is_patient_panorama_summary_read = (
         path.startswith("/api/v1/patient-panorama/")
-        and path.endswith(("/summary", "/ward-round/focus"))
+        and path.endswith(("/summary", "/ward-round/focus", "/ward-round/ai-briefing"))
         and request.method == "POST"
     )
     if user_roles & _MANAGEMENT_ROLES:
