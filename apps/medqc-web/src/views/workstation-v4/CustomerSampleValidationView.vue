@@ -1310,8 +1310,8 @@
             <button
               type="button"
               role="tab"
-              class="mq-btn"
-              :class="{ 'mq-btn--primary': readonlyModalTab === 'documents' }"
+              class="editable-copy-tab-link"
+              :class="{ 'is-active': readonlyModalTab === 'documents' }"
               :aria-selected="readonlyModalTab === 'documents'"
               data-testid="sample-readonly-tab-documents"
               @click="readonlyModalTab = 'documents'"
@@ -1321,8 +1321,8 @@
             <button
               type="button"
               role="tab"
-              class="mq-btn"
-              :class="{ 'mq-btn--primary': readonlyModalTab === 'ward-round' }"
+              class="editable-copy-tab-link"
+              :class="{ 'is-active': readonlyModalTab === 'ward-round' }"
               :aria-selected="readonlyModalTab === 'ward-round'"
               data-testid="sample-readonly-tab-ward-round"
               @click="readonlyModalTab = 'ward-round'"
@@ -1788,7 +1788,10 @@
           </div>
         </a-spin>
 
-        <div class="editable-copy-footer">
+        <div
+          v-if="!(editableCopyReadonly && readonlyModalTab === 'ward-round')"
+          class="editable-copy-footer"
+        >
           <div
             v-if="!editableCopyReadonly && editableCopySavingMessage"
             class="editable-copy-saving-status"

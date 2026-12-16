@@ -106,11 +106,29 @@ def build_brief_context(
         discharge_rows=[],
         allow_date_fallback=False,
     ).anchor_time
-    discharge = min(
+    reg_discharge = min(
         (t for r in registrations if (t := parse_time(first(r, "discharge_datetime", "discharge_time")))),
         default=None,
     )
-    end = min(discharge, now) if discharge else now
+    fallback_discharge = None
+    if reg_discharge is None:
+        fallback_candidates = [
+            t
+            for table_name in ("discharge_record", "mr")
+            for r in rows.get(table_name, [])
+            if (t := parse_time(first(r, "discharge_datetime", "discharge_time", "discharge_date", "out_datetime")))
+            and (admission is None or t >= admission)
+        ]
+        if fallback_candidates:
+            fallback_discharge = min(fallback_candidates)
+    discharge = reg_discharge or fallback_discharge
+    if reg_discharge is not None:
+        end = min(reg_discharge, now)
+    elif fallback_discharge is not None:
+        same_day_end = fallback_discharge.replace(hour=23, minute=59, second=59)
+        end = min(same_day_end, now)
+    else:
+        end = now
     replay = bool(replay_at)
     target_ids: set[str] = set()
     target_bodies: dict[str, list[str]] = {}

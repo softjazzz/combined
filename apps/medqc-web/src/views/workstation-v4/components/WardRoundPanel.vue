@@ -3,32 +3,50 @@
     class="wr-shell"
     aria-label="查房要点"
   >
-    <header class="wr-hero">
-      <div class="wr-hero__copy">
-        <div class="wr-hero__title-row">
+    <header class="wr-toolbar">
+      <div class="wr-toolbar__left">
+        <div class="wr-toolbar__title-row">
           <h2 class="wr-title">
             查房要点
           </h2>
           <span
-            v-if="brief?.day"
-            class="wr-hero__pill"
+            v-if="brief?.mode === 'replay'"
+            class="wr-tag wr-tag--blue"
+          >
+            查房前回放
+          </span>
+          <span
+            v-else-if="brief?.mode === 'discharged'"
+            class="wr-tag wr-tag--neutral"
+          >
+            截至出院<template v-if="brief.day"> · 住院 {{ brief.day }} 天</template>
+          </span>
+          <span
+            v-else-if="brief?.day"
+            class="wr-tag wr-tag--neutral"
           >
             住院第 {{ brief.day }} 天
           </span>
           <span
             v-if="brief && brief.mode !== 'live'"
-            class="wr-hero__pill wr-hero__pill--warn"
+            class="wr-tag wr-tag--neutral"
           >
-            {{ brief.mode === 'replay' ? '查房前回放' : '截至出院' }}
+            只读
           </span>
         </div>
         <p
           v-if="brief"
-          class="wr-hero__meta"
+          class="wr-toolbar__meta"
         >
-          <span>{{ brief.anchor }}</span>
-          <span>·</span>
-          <span>{{ time(brief.start) }} 至 {{ time(brief.end) }}</span>
+          <span>{{ brief.anchor }} · {{ time(brief.start) }} 至 {{ time(brief.end) }}</span>
+          <template v-if="aiBriefing?.generated_at">
+            <span class="wr-toolbar__sep">|</span>
+            <span>AI 生成 {{ shortTime(aiBriefing.generated_at) }}</span>
+          </template>
+          <template v-if="target">
+            <span class="wr-toolbar__sep">|</span>
+            <span>按已知可见时间回放，已排除本次查房及后续记录。</span>
+          </template>
         </p>
       </div>
       <div class="wr-controls">
@@ -67,7 +85,7 @@
         </select>
         <button
           type="button"
-          class="wr-hero__btn"
+          class="wr-btn"
           :disabled="loading"
           @click="load"
         >
@@ -76,7 +94,7 @@
         <button
           v-if="brief"
           type="button"
-          class="wr-hero__btn"
+          class="wr-btn wr-btn--primary"
           @click="copyBrief"
         >
           复制脱敏摘要
@@ -86,7 +104,7 @@
 
     <p
       v-if="copyNotice"
-      class="wr-notice-strip wr-notice-strip--info"
+      class="wr-alert wr-alert--info"
       role="status"
     >
       {{ copyNotice }}
@@ -94,7 +112,7 @@
 
     <div
       v-if="loading"
-      class="mq-card mq-card--padded wr-ai-loading"
+      class="wr-ai-loading"
       role="status"
     >
       <span
@@ -107,7 +125,7 @@
     <p
       v-else-if="error"
       role="alert"
-      class="wr-notice-strip wr-notice-strip--warning"
+      class="wr-alert wr-alert--warning"
     >
       {{ error }}
     </p>
@@ -116,7 +134,7 @@
       <div
         v-for="(item, index) in critical"
         :key="index"
-        class="wr-notice-strip wr-notice-strip--danger"
+        class="wr-alert wr-alert--danger"
       >
         <strong>{{ item.kind }}</strong>
         <span>{{ item.text }}</span>
@@ -126,43 +144,60 @@
         />
       </div>
 
-      <div
-        v-if="target || brief.gaps.length || (rounds.length && brief.day > 60 && !changes.length)"
-        class="wr-inline-notices"
+      <p
+        v-if="!target && rounds.length && brief.day && brief.day > 60 && !changes.length"
+        class="wr-alert wr-alert--info"
       >
-        <p
-          v-if="target"
-          class="wr-inline-pill wr-inline-pill--warning"
-        >
-          按已知可见时间回放，已排除本次查房及后续记录。缺少历史版本的内容可能不完整。
-        </p>
-        <p
-          v-else-if="rounds.length && brief.day > 60 && !changes.length"
-          class="wr-inline-pill wr-inline-pill--info"
-        >
-          当前为较早归档病历，可在右上角选择任一历史查房时间点回放当天查房前要点。
-        </p>
-        <details
-          v-if="brief.gaps.length"
-          class="wr-inline-pill wr-inline-pill--warning"
-        >
-          <summary>资料范围有限 · {{ brief.gaps.length }} 项待核实，缺失不代表无异常</summary>
-          <p>{{ brief.gaps.join(' · ') }}</p>
-        </details>
-      </div>
+        当前为较早归档病历，可在右上角选择历史查房时间点回放当天查房前要点。
+      </p>
+
+      <details
+        v-if="brief.gaps.length"
+        class="wr-integrity"
+        :open="gapsOpen"
+        @toggle="onToggleGaps"
+      >
+        <summary class="wr-integrity__summary">
+          <div class="wr-integrity__lead">
+            <strong>资料范围有限 · {{ brief.gaps.length }} 项待核实</strong>
+            <span class="wr-integrity__hint">缺失不代表无异常，部分分析结果可能受限</span>
+          </div>
+          <span class="wr-integrity__toggle">{{ gapsOpen ? '收起详情 ▴' : '查看详情 ▾' }}</span>
+        </summary>
+        <div class="wr-integrity__body">
+          <table class="wr-gap-table">
+            <thead>
+              <tr>
+                <th>核实项说明</th>
+                <th>状态</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="gap in brief.gaps"
+                :key="gap"
+              >
+                <td>{{ gap }}</td>
+                <td><span class="wr-tag wr-tag--warn">待核实</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </details>
 
       <WardRoundAiBriefing
         v-if="aiLoading || aiBriefing"
         :briefing="aiBriefing"
         :loading="aiLoading"
         :selected-mode="aiMode"
+        :readonly="brief.mode !== 'live'"
         @open="open"
         @refresh="reloadAiBriefing(true)"
         @change-mode="setAiMode"
       />
 
       <details
-        class="mq-card wr-raw-card"
+        class="wr-raw-card"
         :open="rawExpanded"
         @toggle="onToggleRaw"
       >
@@ -218,7 +253,7 @@
                 <select
                   v-model="kind"
                   aria-label="筛选变化"
-                  class="wr-select wr-select--light"
+                  class="wr-select"
                 >
                   <option value="">
                     全部来源
@@ -249,7 +284,7 @@
                   <strong>{{ item.text }}</strong>
                   <span
                     v-if="item.flag"
-                    class="mq-status"
+                    class="wr-tag wr-tag--neutral"
                   >原标识 {{ item.flag }}</span>
                 </div>
                 <p
@@ -269,7 +304,7 @@
               <button
                 v-if="filtered.length > limit"
                 type="button"
-                class="mq-btn"
+                class="wr-btn wr-btn--sm"
                 @click="limit += 12"
               >
                 继续查看 · 剩余 {{ filtered.length - limit }} 条
@@ -365,7 +400,7 @@
                     </span>
                     <button
                       type="button"
-                      class="mq-btn"
+                      class="wr-btn wr-btn--sm"
                       @click="showAllFacts"
                     >
                       查看全部
@@ -462,6 +497,7 @@ const aiBriefing = ref<RoundAiBriefing>()
 const aiLoading = ref(false)
 const aiMode = ref<AiBriefingMode>('auto')
 const rawUserToggled = ref<boolean | null>(null)
+const gapsOpen = ref(false)
 const kind = ref('')
 const limit = ref(8)
 const critical = computed(() => brief.value?.facts.filter((f) => f.kind === '危急值') ?? [])
@@ -497,6 +533,9 @@ const copyNotice = ref('')
 function onToggleRaw(event: Event) {
   rawUserToggled.value = Boolean((event.target as HTMLDetailsElement | null)?.open)
 }
+function onToggleGaps(event: Event) {
+  gapsOpen.value = Boolean((event.target as HTMLDetailsElement | null)?.open)
+}
 async function copyBrief() {
   const current = brief.value
   if (!current) return
@@ -509,6 +548,9 @@ async function copyBrief() {
 }
 function time(iso: string) {
   return iso ? iso.slice(0, 16).replace('T', ' ') : ''
+}
+function shortTime(iso: string) {
+  return iso ? iso.slice(5, 16).replace('T', ' ') : ''
 }
 function open(documentId: string) {
   emit('open-document', { documentId })
@@ -573,6 +615,7 @@ async function load() {
   aiBriefing.value = undefined
   aiLoading.value = false
   rawUserToggled.value = null
+  gapsOpen.value = false
   kind.value = ''
   limit.value = 8
   const request = {
