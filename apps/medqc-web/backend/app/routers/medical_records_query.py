@@ -314,10 +314,13 @@ def _query_workstation(
                     call_params["is_demo_account"] = True
             except (TypeError, ValueError):
                 pass
-        return get_workstation_data(
-            case_scope=case_scope,
-            **call_params,
-        )
+        from .qc_sichuan import _is_confirmed_issues_only_viewer
+        from ..services.qc_workspace.result_role_projection import project_workstation_summaries
+
+        data = get_workstation_data(case_scope=case_scope, **call_params)
+        if is_demo or _is_confirmed_issues_only_viewer(current_user):
+            return project_workstation_summaries(data)
+        return data
     except Exception as exc:
         raise_medical_records_http_error(exc)
 

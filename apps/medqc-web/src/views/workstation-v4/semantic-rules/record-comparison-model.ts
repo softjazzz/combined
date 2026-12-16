@@ -1,6 +1,7 @@
 import { normalizeCustomerQcResult } from '@/domain/customer-qc/result-normalizer'
 import type { RawCustomerQcResult } from '@/domain/customer-qc/result-model'
 import { resolveCustomerQcNotExecutedPresentation } from '@/domain/customer-qc/status-policy'
+import { buildCustomerQcDisplayModel } from '@/views/workstation-v4/semantic-rules/customer-qc-display-model'
 import type {
   QCRecordCompareEvidence,
   QCRecordCompareIssue,
@@ -272,6 +273,7 @@ export function buildRecordComparisonIssues(
       ].join('|')
       const status = resolveStatus(item)
       const normalized = normalizeCustomerQcResult(item as unknown as RawCustomerQcResult)
+      const displayModel = buildCustomerQcDisplayModel(item)
       const notExecuted = resolveCustomerQcNotExecutedPresentation({ status })
       return {
         key,
@@ -282,11 +284,11 @@ export function buildRecordComparisonIssues(
         status_text: resolveStatusText(status),
         result_kind_text: resolveResultKindText(status),
         conclusion: notExecuted?.summary || item.findings || item.conclusion || '未返回结论',
-        summary: notExecuted?.summary || normalized.display.summary,
-        detail: notExecuted?.detail || normalized.display.detail,
-        requirement: normalized.display.requirement,
-        actual_value: normalized.display.actualValue,
-        suggestion: notExecuted?.suggestion || normalized.display.suggestion,
+        summary: notExecuted?.summary || displayModel.conclusion,
+        detail: notExecuted?.detail || displayModel.detail,
+        requirement: displayModel.requirement,
+        actual_value: displayModel.actualValue,
+        suggestion: notExecuted?.suggestion || displayModel.suggestion,
         target_document_type: String(item.target_document_type || item.document_type || ''),
         evidences: buildEvidence(item, key),
       }

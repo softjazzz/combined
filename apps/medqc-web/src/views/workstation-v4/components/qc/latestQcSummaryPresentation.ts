@@ -2,7 +2,7 @@
  * 病历最新质控摘要的展示口径（运行/终末病历质控列表与病历池预览共用）。
  * 只把后端 latest_qc_summary 的状态计数翻译为界面文案，不重新判定状态。
  */
-import { CAPTURE_FAILED_NOTICE, MATERIAL_PREPARATION_FAILED_LABEL } from '../../customer-sample-validation/single-record-result-model'
+import { CAPTURE_FAILED_NOTICE, formatSingleRecordExecutionCounts, MATERIAL_PREPARATION_FAILED_LABEL } from '../../customer-sample-validation/single-record-result-model'
 import { QC_RESULT_STATUS_LABELS } from '../../utils/qcResultStatusLabels'
 import { parseQcTaskTime, shanghaiQcTaskTimeParts } from '../../utils/qcTaskTime'
 import type { QcSummaryLoadState, RecordLatestQcSummary } from '../../types'
@@ -55,8 +55,7 @@ export function resolveResultPresentation(
     }
   }
 
-  // 资料准备失败是客户也会在预览、抽屉和历史视图看到的客观状态，列表不能改写成“未质控”。
-  if (summary.status === 'technical_error' && summary.failureStage) {
+  if (!confirmedOnly && summary.status === 'technical_error' && summary.failureStage) {
     return {
       resultStatus: 'technical-error',
       resultLabel: MATERIAL_PREPARATION_FAILED_LABEL,
@@ -83,6 +82,21 @@ export function resolveResultPresentation(
         latestQcTime: formatQcCompletedAt(summary.completedAt),
       }
     }
+    if (
+      summary.status === 'failed' ||
+      summary.status === 'technical_error' ||
+      summary.executionStatus === 'failed' ||
+      summary.executionStatus === 'partial_failed'
+    ) {
+      const hasResults = summary.executionStatus === 'partial_failed' &&
+        (summary.executableResultCount ?? summary.completedRuleCount ?? summary.totalRuleCount ?? 0) > 0
+      return {
+        resultStatus: 'unknown',
+        resultLabel: hasResults ? '已返回部分结果' : '本次结果暂不可查看',
+        issueSummary: hasResults ? '已返回结果中未发现确定问题' : '本次结果暂不可查看',
+        latestQcTime: formatQcCompletedAt(summary.completedAt),
+      }
+    }
     if (summary.status === 'ready') {
       return {
         resultStatus: 'completed',
@@ -99,7 +113,36 @@ export function resolveResultPresentation(
     }
   }
 
-  if (summary.status === 'failed' || summary.executionStatus === 'failed') {
+  const statusCounts = summary.statusCounts || {}
+  const nonCompliant = statusCount(statusCounts, 'non_compliant')
+  const dataGap = statusCount(statusCounts, 'data_gap')
+  const uncertain = statusCount(statusCounts, 'uncertain')
+  if (summary.executionStatus === 'partial_failed' && summary.executableResultCount !== 0) {
+    return {
+      resultStatus: 'technical-error', resultLabel: '质控部分完成',
+      issueSummary: [
+        '质控部分完成',
+        formatSingleRecordExecutionCounts({
+          incomplete: true,
+          enabled: summary.executionRuleCount ?? null,
+          returned: summary.executableResultCount ?? null,
+          paused: summary.pausedPlaceholderCount ?? null,
+          expected: null,
+          saved: summary.totalRuleCount ?? null,
+          failed: summary.failedRuleCount ?? null,
+        }),
+        nonCompliant ? `${QC_RESULT_STATUS_LABELS.non_compliant} ${nonCompliant}` : '',
+        dataGap ? `待核实 ${dataGap}` : '',
+        uncertain ? `${QC_RESULT_STATUS_LABELS.uncertain} ${uncertain}` : '',
+      ].filter(Boolean).join(' · '),
+      latestQcTime: formatQcCompletedAt(summary.completedAt),
+    }
+  }
+  if (
+    summary.status === 'failed' ||
+    summary.executionStatus === 'failed' ||
+    (summary.executionStatus === 'partial_failed' && summary.executableResultCount === 0)
+  ) {
     return {
       resultStatus: 'technical-error', resultLabel: '执行失败',
       issueSummary: `执行失败 · ${summary.failedRuleCount || 0} 项失败，尚无有效结果`,
@@ -123,24 +166,6 @@ export function resolveResultPresentation(
     }
   }
 
-  const statusCounts = summary.statusCounts || {}
-  const nonCompliant = statusCount(statusCounts, 'non_compliant')
-  const dataGap = statusCount(statusCounts, 'data_gap')
-  const uncertain = statusCount(statusCounts, 'uncertain')
-  if (summary.executionStatus === 'partial_failed') {
-    return {
-      resultStatus: 'technical-error', resultLabel: '部分执行失败',
-      issueSummary: [
-        '部分执行失败',
-        `${summary.totalRuleCount || 0} 项有效结果`,
-        `${summary.failedRuleCount || 0} 项失败`,
-        nonCompliant ? `${QC_RESULT_STATUS_LABELS.non_compliant} ${nonCompliant}` : '',
-        dataGap ? `待核实 ${dataGap}` : '',
-        uncertain ? `${QC_RESULT_STATUS_LABELS.uncertain} ${uncertain}` : '',
-      ].filter(Boolean).join(' · '),
-      latestQcTime: formatQcCompletedAt(summary.completedAt),
-    }
-  }
   const issueSummary =
     [
       nonCompliant > 0 ? `${QC_RESULT_STATUS_LABELS.non_compliant} ${nonCompliant}` : '',

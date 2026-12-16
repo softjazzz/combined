@@ -36,6 +36,29 @@ _UNCERTAIN_NEOPLASM_CODE = re.compile(r"^D(?:0[0-9]|3[7-9]|4[0-8])")
 # 不算明确恶性（如“肿瘤性贫血”而骨髓活检证据不充分）。
 _TUMOR_MODIFIER_ONLY = re.compile(r"肿瘤(?:性|相关性?)")
 _EXPLICIT_MALIGNANT_TERM = re.compile(r"癌|恶性|肉瘤|淋巴瘤|白血病|骨髓瘤|母细胞瘤|黑色素瘤|间皮瘤|转移")
+_EARLY_STAGE_DIAGNOSIS_TYPES = frozenset({"入院诊断", "初步诊断", "门诊诊断", "急诊诊断", "术前诊断"})
+
+
+def _prefer_final_discharge_diagnosis_rows(
+    rows: Sequence[Mapping[str, Any]],
+) -> tuple[Mapping[str, Any], ...]:
+    """已出院病例存在可读「出院诊断」时，优先采用终末出院诊断，排除已被覆盖的早期入院/初步诊断行。"""
+    has_readable_discharge_diag = any(
+        "出院" in _clean(row.get("diagnosis_type"))
+        and bool(
+            _clean(row.get("diagnosis_name") or row.get("diagnosis"))
+            or _clean(row.get("diagnosis_code") or row.get("icd_code"))
+        )
+        for row in rows
+    )
+    if not has_readable_discharge_diag:
+        return tuple(rows)
+    filtered = tuple(
+        row
+        for row in rows
+        if _clean(row.get("diagnosis_type")) not in _EARLY_STAGE_DIAGNOSIS_TYPES
+    )
+    return filtered or tuple(rows)
 
 
 def _tumor_modifier_only(name: str) -> bool:
@@ -181,6 +204,7 @@ def build_stage_malignancy_sources(
 
     def original_candidate(source, state, rows):
         retained = tuple(row for row in rows if not is_homepage_diagnosis(row))
+        retained = _prefer_final_discharge_diagnosis_rows(retained)
         return (source, "unavailable" if rows and not retained and state in {"present", "available"} else state, retained)
 
     diagnosis_candidates = (
@@ -376,7 +400,8 @@ def _prompt(items: Sequence[_DiagnosisItem]) -> str:
         "不得依据患者身份、坐标或文书编号推断。\n"
         f"schema_version固定为{SCHEMA_VERSION}。每个输入ref必须恰好返回一次，"
         "state只允许explicit_malignant、explicit_nonmalignant、uncertain。"
-        "疑似、待排、占位、肿物、性质待定必须返回uncertain；"
+        "仅当诊断涉及疑似/待排的恶性肿瘤、占位性病变、肿物或恶性性质待定时返回uncertain；"
+        "普通症状（如咯血、咳嗽、腹痛）、明确良性病变或良性肿瘤（如息肉、囊肿、结石、增生、骨瘤、脂肪瘤、良性肿瘤、肺结节病）及非肿瘤疾病的待排（如骨折？、感染？）明确不属于恶性肿瘤，必须返回explicit_nonmalignant；"
         "“肿瘤性”“肿瘤相关”只修饰贫血、发热等表现而未写明具体恶性肿瘤时也返回uncertain。\n"
         "只能输出一个JSON对象，禁止输出顶层数组、Markdown、解释或额外字段。"
         "输出结构示例："

@@ -27,6 +27,16 @@
           <button
             v-if="activeDrawerTab === 'documents'"
             type="button"
+            class="mq-btn current-medical-record-drawer__brief-btn"
+            data-testid="drawer-tab-ward-round"
+            @click="activeDrawerTab = 'ward-round'"
+          >
+            <MqIcon name="running" :size="16" />
+            查房要点
+          </button>
+          <button
+            v-if="activeDrawerTab === 'documents'"
+            type="button"
             class="mq-btn mq-btn--primary current-medical-record-drawer__brief-btn"
             data-testid="drawer-tab-panorama"
             @click="activeDrawerTab = 'panorama'"
@@ -56,7 +66,18 @@
       @open-document="handleOpenPanoramaDocument"
     />
     <div
-      v-if="activeDrawerTab === 'panorama' && canOpenPanorama && record"
+      v-if="activeDrawerTab === 'ward-round' && canOpenPanorama && record"
+      class="current-medical-record-drawer__panorama"
+    >
+      <WardRoundPanel
+        :visit-id="record.visitId"
+        :institute-id="record.instituteId"
+        :patient-id="record.patientId"
+        @open-document="handleOpenPanoramaDocument"
+      />
+    </div>
+    <div
+      v-else-if="activeDrawerTab === 'panorama' && canOpenPanorama && record"
       class="current-medical-record-drawer__panorama"
     >
       <PatientPanoramaPanel
@@ -108,7 +129,7 @@
 </template>
 
 <script setup lang="ts">
-import { Alert, Button, Drawer } from 'ant-design-vue'
+import { Alert, Button, Drawer, message } from 'ant-design-vue'
 import { computed, nextTick, ref, watch } from 'vue'
 import HospitalLoading from '@/components/qc/HospitalLoading.vue'
 import MqIcon from '@/components/icons/MqIcon.vue'
@@ -123,6 +144,7 @@ import QCRecordCompareWorkbench from '../semantic-rules/components/QCRecordCompa
 import { buildCaseRecordKey } from '../utils/caseRecordKey'
 import DischargeRecordPanel from './DischargeRecordPanel.vue'
 import PatientPanoramaPanel from './PatientPanoramaPanel.vue'
+import WardRoundPanel from './WardRoundPanel.vue'
 import RecordViewCloseIcon from './RecordViewCloseIcon.vue'
 import ReadonlyMedicalRecordHeader from './ReadonlyMedicalRecordHeader.vue'
 import type { PatientRecord } from '../types'
@@ -142,7 +164,7 @@ const showLoading = useMinimumLoading(() => loading.value, () => Boolean(props.r
 const loadError = ref('')
 const loadAttempt = ref(0)
 const openedDischarge = ref(false)
-const activeDrawerTab = ref<'documents' | 'panorama' | 'discharge'>('documents')
+const activeDrawerTab = ref<'documents' | 'panorama' | 'discharge' | 'ward-round'>('documents')
 const workbenchRef = ref<{
   focusDocumentById?: (documentId: string, documentType?: string) => Promise<boolean>
 } | null>(null)
@@ -153,6 +175,16 @@ const canOpenPanorama = computed(
 )
 
 async function handleOpenPanoramaDocument(payload: PanoramaOpenDocumentPayload) {
+  if (activeDrawerTab.value === 'ward-round') {
+    const matches = documents.value.filter((doc) =>
+      [doc.document_id, doc.source_document_id, doc.key].includes(payload.documentId)
+      || doc.source_document_aliases?.some((alias) => alias.source_document_id === payload.documentId),
+    )
+    if (loading.value || matches.length !== 1) {
+      message.warning(loading.value ? '原文仍在加载，请稍后重试。' : '无法唯一定位这条原文，请按来源时间核对。')
+      return
+    }
+  }
   pendingPanoramaDoc.value = payload
   activeDrawerTab.value = 'documents'
   await nextTick()

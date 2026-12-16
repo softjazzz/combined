@@ -6,38 +6,50 @@
  */
 import type { BatchJobRecordIdentity } from '@/services/sichuan-rule-workspace-service'
 
+import { AI_REVIEW_LABELS, isAiSuggestion } from '@/domain/customer-qc/status-policy'
+
 export type ReviewStatusKey =
+  | keyof typeof AI_REVIEW_LABELS
   | 'non_compliant'
   | 'data_gap'
   | 'compliant'
   | 'not_applicable'
   | 'pending'
+  | 'paused'
 
 export const REVIEW_STATUS_ORDER: ReviewStatusKey[] = [
   'non_compliant',
   'data_gap',
+  'ai_suggested_non_compliant',
+  'ai_suggested_compliant',
   'compliant',
   'not_applicable',
   'pending',
+  'paused',
 ]
 
 export const REVIEW_STATUS_LABELS: Record<ReviewStatusKey, string> = {
+  ...AI_REVIEW_LABELS,
   non_compliant: '问题',
   data_gap: '需补资料',
   compliant: '合格',
   not_applicable: '不适用',
   pending: '未完成判定',
+  paused: '暂停占位',
 }
 
 export const REVIEW_STATUS_TONES: Record<
   ReviewStatusKey,
   'danger' | 'warning' | 'success' | 'neutral'
 > = {
+  ai_suggested_non_compliant: 'warning',
+  ai_suggested_compliant: 'neutral',
   non_compliant: 'danger',
   data_gap: 'warning',
   compliant: 'success',
   not_applicable: 'neutral',
   pending: 'neutral',
+  paused: 'neutral',
 }
 
 /** 规则编号第二段为章节号；按章节归入客户熟悉的大类（与 0609 质控点章节一致）。 */
@@ -88,12 +100,12 @@ export type ReviewRecord = {
 export type TopIssueRule = { ruleCode: string; title: string; recordCount: number }
 
 export function reviewStatusOf(canonicalStatus: string): ReviewStatusKey {
-  if (canonicalStatus === 'non_compliant' || canonicalStatus === 'ai_suggested_non_compliant') {
-    return 'non_compliant'
-  }
+  if (isAiSuggestion(canonicalStatus)) return canonicalStatus
+  if (canonicalStatus === 'non_compliant') return 'non_compliant'
+  // 与服务端 paused_placeholder_count 一致，失败或未知状态仍单独展示。
+  if (canonicalStatus === 'not_executed') return 'paused'
   if (canonicalStatus === 'data_gap') return 'data_gap'
-  if (canonicalStatus === 'compliant' || canonicalStatus === 'ai_suggested_compliant')
-    return 'compliant'
+  if (canonicalStatus === 'compliant') return 'compliant'
   if (canonicalStatus === 'not_applicable') return 'not_applicable'
   return 'pending'
 }
@@ -112,8 +124,11 @@ export function cleanRuleTitle(name: string): string {
   )
 }
 
-function emptyCounts(): Record<ReviewStatusKey, number> {
-  return { non_compliant: 0, data_gap: 0, compliant: 0, not_applicable: 0, pending: 0 }
+export function emptyReviewCounts(): Record<ReviewStatusKey, number> {
+  return {
+    non_compliant: 0, data_gap: 0, compliant: 0, not_applicable: 0, pending: 0, paused: 0,
+    ai_suggested_non_compliant: 0, ai_suggested_compliant: 0,
+  }
 }
 
 function formatDate(value: string): string {
@@ -152,7 +167,7 @@ export function buildReviewRecords<T>(
   const records = Array.from(grouped.entries()).map(([key, reviewItems], index) => {
     const identity = options.identities.get(key)
     const sequence = identity?.sequence || index + 1
-    const counts = emptyCounts()
+    const counts = emptyReviewCounts()
     for (const item of reviewItems) counts[item.status] += 1
     return {
       key,

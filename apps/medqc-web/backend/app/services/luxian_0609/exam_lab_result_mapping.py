@@ -13,10 +13,8 @@ import re
 from typing import Any, Collection, Mapping, Sequence
 
 from .decision_model import (
+    DecisionDimensions,
     ALLOWED_REASON_CODES_BY_FINAL_STATE,
-    ApplicabilityState,
-    EvidenceState,
-    QcDirection,
     RuleDecision,
 )
 from .evidence_snapshot import Luxian0609EvidenceSnapshot
@@ -48,6 +46,7 @@ class ExamLabOutcome:
     reason_code: str
     fact_refs: tuple[str, ...] = ()
     positive_document_refs: tuple[str, ...] = ()
+    affirmative_applicability: bool = False
 
 
 EXAM_LAB_CUSTOMER_RULE_IDS = frozenset(
@@ -445,6 +444,7 @@ def safe_exam_lab_customer_display_facts(
             "daily_course_record",
             "senior_course_record",
             "rescue_record",
+            "transfer_in_record",
         }
         for item in source_document_refs:
             if (
@@ -789,13 +789,25 @@ def exam_lab_customer_fact_status_is_valid(
     if len(event_statuses) != len(items):
         return False
     complete = safe_facts.get("review_scope_complete") is True
+    normalized_status = str(status or "").strip().lower()
+    if (
+        normalized_rule_id == "LX0609-06-01-03"
+        and normalized_status == "technical_error"
+        and not complete
+        and safe_facts.get("scope_gap_kind") in {
+            "exam_master_query_error",
+            "report_source_query_error",
+            "order_source_query_error",
+        }
+    ):
+        return True
     expected = (
         "non_compliant" if "non_compliant" in event_statuses
         else "data_gap" if not complete or "data_gap" in event_statuses
         else "compliant" if "compliant" in event_statuses
         else "not_applicable"
     )
-    return str(status or "").strip().lower() == expected
+    return normalized_status == expected
 
 
 def build_exam_lab_rule_decision(
@@ -813,24 +825,12 @@ def build_exam_lab_rule_decision(
     # 判定材料，不能退回为 observation 引用并诱导后续层猜测具体文书。
     refs = selected_document_refs
     if outcome.status == "compliant":
-        dimensions = (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.SATISFIED,
-            "requirement_satisfied",
-        )
+        dimensions = (*DecisionDimensions.SATISFIED, "requirement_satisfied")
     elif outcome.status == "non_compliant":
-        dimensions = (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.DEFECT,
-            "requirement_violated",
-        )
+        dimensions = (*DecisionDimensions.DEFECT, "requirement_violated")
     elif outcome.status == "not_applicable":
         dimensions = (
-            ApplicabilityState.NOT_APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.UNKNOWN,
+            *DecisionDimensions.NOT_APPLICABLE,
             "evaluation_window_not_mature"
             if outcome.reason_code == "evaluation_window_not_mature"
             else "eligibility_not_met"
@@ -850,6 +850,8 @@ def build_exam_lab_rule_decision(
             "course_record_time_unproven": "document_completion_time_missing",
         }
         preserved_gap_reasons = {
+            "candidate_scope_incomplete",
+            "source_empty",
             "source_readiness_unproven",
             "source_truncated",
             "semantic_extraction_unresolved",
@@ -866,9 +868,7 @@ def build_exam_lab_rule_decision(
             "document_completion_time_missing",
         }
         dimensions = (
-            ApplicabilityState.UNKNOWN,
-            EvidenceState.DATA_GAP,
-            QcDirection.UNKNOWN,
+            *DecisionDimensions.MISSING,
             normalized_gap_reasons.get(
                 outcome.reason_code,
                 outcome.reason_code
@@ -879,12 +879,7 @@ def build_exam_lab_rule_decision(
             ),
         )
     elif outcome.status == "evaluation_unknown":
-        dimensions = (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.CONFLICT,
-            QcDirection.UNKNOWN,
-            "semantic_output_unknown",
-        )
+        dimensions = (*DecisionDimensions.APPLICABLE_CONFLICT, "semantic_output_unknown")
     elif outcome.status == "technical_error":
         reason_code = (
             outcome.reason_code
@@ -897,12 +892,7 @@ def build_exam_lab_rule_decision(
             if outcome.reason_code == "exam_lab_llm_failure"
             else "executor_exception"
         )
-        dimensions = (
-            ApplicabilityState.ERROR,
-            EvidenceState.TECHNICAL_ERROR,
-            QcDirection.UNKNOWN,
-            reason_code,
-        )
+        dimensions = (*DecisionDimensions.ERROR, reason_code)
     else:
         raise ValueError("unsupported exam lab outcome")
     applicability, evidence_state, qc_direction, reason_code = dimensions
@@ -931,6 +921,7 @@ def build_exam_lab_rule_decision(
         reason_code=reason_code,
         fact_refs=refs,
         positive_document_refs=outcome.positive_document_refs,
+        affirmative_applicability=outcome.affirmative_applicability,
         evaluator_version=evaluator_version,
         confidence=None,
     )

@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any, Mapping, Sequence
 
+from ...material_review import material_review_active
+from .continuity_document import continuity_document_issue
+from ..positive_evidence_admission import document_validity_issue, usable_documents
 from ..basic_timeliness_facts import parse_authoritative_datetime, parse_authoritative_date
 from ..source_evidence_reader import authoritative_document_time_value
 from .shared import _clean
+from .transfer_llm_association import TransferAssociationPlan
 
 
 @dataclass(frozen=True)
@@ -31,6 +36,8 @@ _TRANSFER_IN_DESTINATION_PATTERN = re.compile(
     r"转入(?:ICU|[\u4e00-\u9fffA-Za-z0-9]+科)",
     re.IGNORECASE,
 )
+# 东华也会把“转某科”作为独立的结构化医嘱名称。只对已执行、完整命名的医嘱使用。
+_TRANSFER_DESTINATION_ORDER = re.compile(r"转(?!诊|往|出|至|入|科)(ICU|[\u4e00-\u9fffA-Za-z0-9]{1,16}科)", re.I)
 _NON_CLINICAL_TRANSFER_MARKERS = ("药品", "病案")
 _NON_CURRENT_TRANSFER_PREFIX = re.compile(
     r"拟|计划|准备|考虑|建议|暂不|暂缓|不予|无需|未予|取消|拒绝|"
@@ -63,12 +70,17 @@ def select_transfer_order_rows(
     selected = []
     for row in rows:
         text = _clean(row.get("order_name") or row.get("record_content"))
-        if not _has_current_transfer_clause(text):
+        short_name = (
+            material_review_active() and _clean(row.get("order_id"))
+            and _clean(row.get("order_status")) in {"执行", "执行中", "已执行", "核实"}
+            and not _clean(row.get("canceled_datetime"))
+            and _TRANSFER_DESTINATION_ORDER.fullmatch(_clean(row.get("order_name")))
+        )
+        if not short_name and not _has_current_transfer_clause(text):
             continue
         if any(marker in text for marker in _NON_CLINICAL_TRANSFER_MARKERS):
             continue
-        status = _clean(row.get("order_status"))
-        if any(marker in status for marker in ("取消", "作废", "撤销", "未执行")):
+        if document_validity_issue(row):
             continue
         selected.append(row)
     return tuple(selected)
@@ -138,6 +150,7 @@ def _record_state(
     order_time: datetime,
     early_out_order: Mapping[str, Any] | None = None,
     order: Mapping[str, Any] | None = None,
+    skip_department_conflict: bool = False,
 ) -> tuple[str, datetime | None, tuple[Mapping[str, Any], ...]]:
     """返回单类文书与唯一转科医嘱的关联状态及唯一时间。"""
 
@@ -145,7 +158,11 @@ def _record_state(
         return "missing", None, ()
     candidates = tuple(_candidate_for_order(row, order_time=order_time) for row in records)
     current = tuple(item for item in candidates if item.state == "current")
-    if order is not None and any(_departments_conflict(item.row, order) for item in current):
+    if (
+        not skip_department_conflict
+        and order is not None
+        and any(_departments_conflict(item.row, order) for item in current)
+    ):
         return "multiple", None, tuple(item.row for item in current)
     has_unknown = any(item.state == "time_unknown" for item in candidates)
     # 主控代定口径（2026-10-18，待客户复核），基线072/073：
@@ -155,11 +172,15 @@ def _record_state(
                   and order_time - timedelta(hours=24) <= moment < order_time
                   and (_date_value(row.get("transfer_date")) is None
                        or _date_value(row.get("transfer_date")) == order_time.date()))
-    if current and early_out_order is not None:
+    if current and early_out_order is not None and not skip_department_conflict:
         # 已有当前记录时，不把科室不对应的历史文书新增为本次候选。
         early = tuple(item for item in early if _departments_correspond(item[0], early_out_order))
     if early_out_order is not None and early:
-        if current or len(early) > 1 or not _departments_compatible(early[0][0], early_out_order):
+        if (
+            current
+            or len(early) > 1
+            or (not skip_department_conflict and not _departments_compatible(early[0][0], early_out_order))
+        ):
             return "multiple", None, tuple(records)
         if has_unknown:
             return "time_unknown", None, tuple(records)
@@ -199,28 +220,57 @@ def _target_department(order: Mapping[str, Any]) -> str:
         return re.sub(r"\s+", "", _clean(value)).upper()
     text = re.sub(r"\s+", "", _clean(order.get("order_name") or order.get("record_content")))
     match = re.search(r"(?:转科至|转科到|转入|转往|转至)[:：]?([\u4e00-\u9fffA-Za-z0-9]+?科|ICU)(?=$|[，,。；;（(])", text, re.IGNORECASE)
+    if not match and material_review_active():
+        match = _TRANSFER_DESTINATION_ORDER.fullmatch(_clean(order.get("order_name")))
     return match.group(1).upper() if match else ""
+
+
+def _department_tokens(value: Any) -> frozenset[str]:
+    """纯结构化科室规范化：统一全半角括号，拆分“全称(简称)”形式的显式括号别名。"""
+    normalized = re.sub(r"\s+", "", unicodedata.normalize("NFKC", _clean(value))).upper()
+    if not normalized:
+        return frozenset()
+    tokens = {normalized}
+    if "(" in normalized and ")" in normalized:
+        outer = re.sub(r"\([^()]*\)", "", normalized).strip()
+        if outer:
+            tokens.add(outer)
+        for inner in re.findall(r"\(([^()]+)\)", normalized):
+            cleaned_inner = inner.strip()
+            if cleaned_inner:
+                tokens.add(cleaned_inner)
+    return frozenset(tokens)
+
+
+def _departments_equal(left: Any, right: Any) -> bool:
+    left_tokens = _department_tokens(left)
+    right_tokens = _department_tokens(right)
+    return bool(left_tokens and right_tokens and not left_tokens.isdisjoint(right_tokens))
 
 
 def _departments_correspond(record: Mapping[str, Any], order: Mapping[str, Any]) -> bool:
     if _departments_conflict(record, order):
         return False
     target = _target_department(order)
-    record_target = re.sub(r"\s+", "", _clean(record.get("transferin_department"))).upper()
-    current = _clean(order.get("current_department") or order.get("transferout_department"))
-    record_source = _clean(record.get("transferout_department"))
-    return bool((target and record_target == target) or (current and record_source == current))
+    record_target = record.get("transferin_department")
+    current = order.get("current_department") or order.get("transferout_department")
+    record_source = record.get("transferout_department")
+    return _departments_equal(target, record_target) or _departments_equal(current, record_source)
 
 
 def _departments_conflict(record: Mapping[str, Any], order: Mapping[str, Any]) -> bool:
     """已提供的科室身份必须一致，不能以时间接近或另一端匹配掩盖冲突。"""
-    normalize = lambda value: re.sub(r"\s+", "", _clean(value)).upper()
     pairs = (
-        (_target_department(order), normalize(record.get("transferin_department"))),
-        (normalize(order.get("current_department") or order.get("transferout_department")),
-         normalize(record.get("transferout_department"))),
+        (_target_department(order), record.get("transferin_department")),
+        (order.get("current_department") or order.get("transferout_department"),
+         record.get("transferout_department")),
     )
-    return any(left and right and left != right for left, right in pairs)
+    return any(
+        _department_tokens(left)
+        and _department_tokens(right)
+        and _department_tokens(left).isdisjoint(_department_tokens(right))
+        for left, right in pairs
+    )
 
 
 def _departments_compatible(record: Mapping[str, Any], order: Mapping[str, Any]) -> bool:
@@ -340,6 +390,7 @@ def evaluate_transfer_documentation(
     evaluation_horizon_datetime: datetime | None = None,
     evaluation_horizon_error: str | None = None,
     evaluation_visibility_date: date | None = None,
+    skip_department_conflict: bool = False,
 ) -> TransferDocumentationOutcome:
     """逐次关联转科记录；不同事件不能复用同一份文书。"""
 
@@ -353,6 +404,11 @@ def evaluate_transfer_documentation(
         return outcome("data_gap", source_error)
     orders = select_transfer_order_rows(nondrug_order_rows)
     if not orders:
+        if material_review_active():
+            if transfer_in_rows or transfer_out_rows:
+                return outcome("data_gap", "association_failed")
+            if not nondrug_order_rows:
+                return outcome("data_gap", "source_empty")
         return outcome("not_applicable", "trigger_absent_complete")
     consumed.extend(("inpat_nondrug_order", row) for row in orders)
     if rule_id == "LX0609-10-02-01":
@@ -372,6 +428,10 @@ def evaluate_transfer_documentation(
 
         transfer_in_rows = tuple(row for row in transfer_in_rows if visible(row))
         transfer_out_rows = tuple(row for row in transfer_out_rows if visible(row))
+    transfer_in_rows, in_issue = usable_documents(transfer_in_rows)
+    transfer_out_rows, out_issue = usable_documents(transfer_out_rows)
+    if in_issue or out_issue:
+        return outcome("data_gap", in_issue or out_issue)
     if len(orders) != 1:
         times = [_unique_order_time(order) for order in orders]
         if any(conflict for _, conflict in times):
@@ -508,13 +568,24 @@ def evaluate_transfer_documentation(
         return outcome("data_gap", "authoritative_time_missing")
 
     transfer_in_state, transfer_in_time, selected_in = _record_state(
-        records=transfer_in_rows, order_time=order_time, order=orders[0]
+        records=transfer_in_rows,
+        order_time=order_time,
+        order=orders[0],
+        skip_department_conflict=skip_department_conflict,
     )
     transfer_out_state, transfer_out_time, selected_out = _record_state(
-        records=transfer_out_rows, order_time=order_time, early_out_order=orders[0], order=orders[0]
+        records=transfer_out_rows,
+        order_time=order_time,
+        early_out_order=orders[0],
+        order=orders[0],
+        skip_department_conflict=skip_department_conflict,
     )
     consumed.extend(("transfer_in_record", row) for row in selected_in)
     consumed.extend(("transfer_out_record", row) for row in selected_out)
+    if material_review_active():
+        for row in (*selected_in, *selected_out):
+            if issue := continuity_document_issue(row, timing=rule_id == "LX0609-10-02-01"):
+                return outcome("data_gap", issue)
     facts = _display_facts(
         rule_id=rule_id,
         order_time=order_time,
@@ -541,6 +612,8 @@ def evaluate_transfer_documentation(
                 return outcome(
                     "not_applicable", "evaluation_window_not_mature", facts
                 )
+        if material_review_active():
+            return outcome("data_gap", "candidate_scope_incomplete", facts)
         return outcome(
             "non_compliant", "required_document_missing", facts
         )
@@ -560,8 +633,139 @@ def evaluate_transfer_documentation(
         (transfer_out_time - order_time).total_seconds() / 3600,
     )
     compliant = 0 <= intervals[0] <= 24 and -24 <= intervals[1] <= 24
+    if material_review_active() and not compliant:
+        # 只有一份较晚文书，不能确认它就是本次转科的首次记录。
+        return outcome("data_gap", "positive_assertion_not_explicit", facts)
     return outcome(
         "compliant" if compliant else "non_compliant",
         "requirement_within_threshold" if compliant else "threshold_exceeded",
         facts,
+    )
+
+
+def prepare_transfer_llm_association_inputs(
+    *,
+    rule_id: str,
+    nondrug_order_error: str,
+    transfer_in_error: str,
+    transfer_out_error: str,
+    nondrug_order_rows: Sequence[Mapping[str, Any]],
+    transfer_in_rows: Sequence[Mapping[str, Any]],
+    transfer_out_rows: Sequence[Mapping[str, Any]],
+    evaluation_horizon_date: date | None = None,
+    evaluation_horizon_datetime: datetime | None = None,
+    evaluation_horizon_error: str | None = None,
+    evaluation_visibility_date: date | None = None,
+) -> tuple[
+    tuple[tuple[datetime, str, Mapping[str, Any]], ...],
+    tuple[Mapping[str, Any], ...],
+    tuple[Mapping[str, Any], ...],
+] | None:
+    """复用确定性筛选与可见性边界，准备兜底 LLM 语义关联的受控候选。"""
+    if nondrug_order_error or transfer_in_error or transfer_out_error:
+        return None
+    orders = select_transfer_order_rows(nondrug_order_rows)
+    if not orders:
+        return None
+    if rule_id == "LX0609-10-02-01":
+        def visible(row: Mapping[str, Any]) -> bool:
+            if evaluation_horizon_error or (evaluation_horizon_date is None and evaluation_horizon_datetime is None):
+                return True
+            clock = _precise_datetime(authoritative_document_time_value(row))
+            if clock is None and not _clean(authoritative_document_time_value(row)):
+                clock = _precise_datetime(row.get("transfer_date"))
+            if clock is None:
+                return True
+            if evaluation_visibility_date is not None:
+                return clock.date() <= evaluation_visibility_date
+            return (
+                clock <= evaluation_horizon_datetime
+                if evaluation_horizon_datetime is not None
+                else clock.date() <= evaluation_horizon_date
+            )
+
+        transfer_in_rows = tuple(row for row in transfer_in_rows if visible(row))
+        transfer_out_rows = tuple(row for row in transfer_out_rows if visible(row))
+    transfer_in_rows, in_issue = usable_documents(transfer_in_rows)
+    transfer_out_rows, out_issue = usable_documents(transfer_out_rows)
+    if in_issue or out_issue:
+        return None
+    times = [_unique_order_time(order) for order in orders]
+    if any(conflict or value is None for value, conflict in times):
+        return None
+    ordered_orders = tuple(
+        sorted(
+            (
+                (value, _target_department(order), order)
+                for (value, _conflict), order in zip(times, orders)
+                if value is not None
+            ),
+            key=lambda item: item[0],
+        )
+    )
+    return ordered_orders, tuple(transfer_in_rows), tuple(transfer_out_rows)
+
+
+def evaluate_transfer_documentation_with_plan(
+    *,
+    rule_id: str,
+    plan: TransferAssociationPlan,
+    all_transfer_orders: Sequence[Mapping[str, Any]],
+    evaluation_horizon_date: date | None = None,
+    evaluation_horizon_datetime: datetime | None = None,
+    evaluation_horizon_error: str | None = None,
+    evaluation_visibility_date: date | None = None,
+) -> TransferDocumentationOutcome:
+    """基于经 Python 硬边界校验通过的 LLM 转科事件关联计划执行逐次时限/完整度判定。"""
+    consumed: list[tuple[str, Mapping[str, Any]]] = [
+        ("inpat_nondrug_order", row) for row in all_transfer_orders
+    ]
+    outcomes: list[TransferDocumentationOutcome] = []
+    for event in plan.events:
+        event_outcome = evaluate_transfer_documentation(
+            rule_id=rule_id,
+            nondrug_order_error="",
+            transfer_in_error="",
+            transfer_out_error="",
+            nondrug_order_rows=(event.order.row,),
+            transfer_in_rows=(event.transfer_in.row,) if event.transfer_in is not None else (),
+            transfer_out_rows=(event.transfer_out.row,) if event.transfer_out is not None else (),
+            evaluation_horizon_date=evaluation_horizon_date,
+            evaluation_horizon_datetime=evaluation_horizon_datetime,
+            evaluation_horizon_error=evaluation_horizon_error,
+            evaluation_visibility_date=evaluation_visibility_date,
+            skip_department_conflict=True,
+        )
+        outcomes.append(event_outcome)
+        for pair in event_outcome.consumed_rows:
+            if pair not in consumed:
+                consumed.append(pair)
+
+    if len(outcomes) == 1:
+        single = outcomes[0]
+        return TransferDocumentationOutcome(
+            single.final_state,
+            single.reason_code,
+            single.display_facts,
+            tuple(consumed),
+        )
+
+    priority = {"non_compliant": 0, "data_gap": 1, "not_applicable": 2, "compliant": 3}
+    selected = min(outcomes, key=lambda item: priority[item.final_state])
+    return TransferDocumentationOutcome(
+        selected.final_state,
+        selected.reason_code,
+        {
+            **(selected.display_facts or {}),
+            "transfer_order_count": len(all_transfer_orders),
+            "event_checks": [
+                {
+                    "status": item.final_state,
+                    "reason_code": item.reason_code,
+                    **(item.display_facts or {}),
+                }
+                for item in outcomes
+            ],
+        },
+        tuple(consumed),
     )

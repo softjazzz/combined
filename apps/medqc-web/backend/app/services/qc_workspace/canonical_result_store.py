@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import json
 import re
 import uuid
 from datetime import date, datetime
@@ -12,6 +11,7 @@ import sqlalchemy as sa
 from sqlalchemy import Table, and_, select
 from sqlalchemy.orm import Session
 
+from .values import _safe_text, _safe_json_dumps, _safe_json_loads, _to_int
 from ...core.settings import get_settings
 from ..case_identity import CaseRef
 from ..luxian_0609.canonical_result_finalizer import (
@@ -91,54 +91,36 @@ LX0609_CUSTOMER_RESULT_CONTRACT_ERROR = (
 _DEPRECATED_TEXT_SEAL_FIELD = "customer_text_seal"
 
 
-def _safe_text(value: Any, default: str = "") -> str:
-    if value is None:
-        return default
-    return str(value).strip()
+def luxian_0609_catalog_rule_ids() -> frozenset[str]:
+    """返回总表登记的全部 LX0609 规则身份，供历史 Envelope 做身份校验。
+
+    客户交付层会过滤明确排除的来源规则，但这些规则仍属于已知历史目录。
+    因此身份校验必须针对完整目录，不能把“客户不展示”误当成“未知规则”。
+    同理，规则停止注册进可执行目录只禁止新执行，不能让其已保存的合法
+    历史结果变成未知规则；执行范围仍由可执行目录与 phase_scope 控制。
+    """
+
+    return frozenset(entry.rule_id for entry in load_luxian_0609_rule_master())
 
 
-def _safe_json_dumps(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, default=str)
-
-
-def _safe_json_loads(value: Any, default: Any) -> Any:
-    if value is None:
-        return default
-    if isinstance(value, (dict, list)):
-        return value
-    text = str(value).strip()
-    if not text:
-        return default
-    try:
-        return json.loads(text)
-    except Exception:
-        return default
-
-
-def _to_int(value: Any, default: int = 0) -> int:
-    try:
-        if value is None:
-            return default
-        return int(value)
-    except Exception:
-        return default
-
-
-def canonical_envelope_items_are_consistent(items: Any) -> bool:
+def canonical_envelope_items_are_consistent(items: Any, *, require_luxian: bool = False) -> bool:
     """校验 Canonical 交付项的唯一身份与冻结状态语义。"""
 
     if not isinstance(items, list):
         return False
+    catalog = None
     delivered_rule_ids: set[str] = set()
     for item in items:
         if not isinstance(item, dict):
             return False
         rule_id = _safe_text(item.get("rule_id") or item.get("rule_code")).upper()
-        if rule_id.startswith("LX0609-"):
-            # 正式结果只接收总表登记的唯一新身份；历史转换在离线迁移完成。
-            # 规则停止注册进可执行目录只禁止新执行，不使已保存结果失去身份。
-            if rule_id not in {entry.rule_id for entry in load_luxian_0609_rule_master()}:
+        lx0609 = rule_id.startswith("LX0609-")
+        if require_luxian or lx0609:
+            if catalog is None:
+                catalog = luxian_0609_catalog_rule_ids()
+            if rule_id not in catalog:
                 return False
+        if lx0609:
             if any(
                 _safe_text(item.get(key)).upper() not in {"", rule_id}
                 for key in ("rule_code", "qc_point_id", "customer_rule_id")
@@ -507,7 +489,7 @@ def envelope_item_from_rule_result(
         result.get("decision_facts"), dict
     ):
         result["customer_display_facts"] = result["decision_facts"]
-    _validate_recommendation_evidence_facts(result.get("customer_display_facts"))
+        _validate_recommendation_evidence_facts(result.get("customer_display_facts"))
 
     if not _safe_text(result.get("conclusion")):
         for key in ("customer_conclusion", "findings"):
@@ -628,14 +610,11 @@ class CanonicalResultStore:
         job_id = _safe_text(job_row.get("id"))
         root_job_id = _safe_text(job_row.get("parent_job_id")) or job_id
         created_by = _safe_text(job_row.get("created_by"))
-        normalized_items: List[Dict[str, Any]] = []
+        grouped: Dict[CaseRef, List[Dict[str, Any]]] = {}
         for raw_item in items:
             if not isinstance(raw_item, Mapping):
                 raise ValueError("Canonical Envelope 结果项格式非法，拒绝完成质控任务")
-            normalized_items.append(dict(raw_item))
-
-        grouped: Dict[CaseRef, List[Dict[str, Any]]] = {}
-        for raw_item in normalized_items:
+            raw_item = dict(raw_item)
             if not all(
                 _safe_text(raw_item.get(key))
                 for key in ("institute_id", "patient_id", "visit_id")
@@ -669,20 +648,16 @@ class CanonicalResultStore:
             if _safe_text(rule_id)
         }
         for record_ref, record_items in grouped.items():
-            delivered_rule_ids = [
-                _safe_text(item.get("rule_id") or item.get("rule_code")).upper()
-                for item in record_items
-            ]
-            if (
-                rule_set_key == LUXIAN_0609_RULE_SET_KEY
-                and expected_delivery_rule_ids
-                and (
-                    any(not rule_id for rule_id in delivered_rule_ids)
-                    or len(delivered_rule_ids) != len(set(delivered_rule_ids))
-                    or set(delivered_rule_ids) != expected_delivery_rule_ids
-                )
-            ):
-                raise ValueError("Canonical Envelope 规则集合不完整，拒绝完成质控任务")
+            if rule_set_key == LUXIAN_0609_RULE_SET_KEY and expected_delivery_rule_ids:
+                delivered_rule_ids = {
+                    _safe_text(item.get("rule_id") or item.get("rule_code")).upper()
+                    for item in record_items
+                }
+                if filters.get("record_rule_map"):
+                    from .partial_record_read import saved_record_rule_scope
+                    expected_delivery_rule_ids = set(saved_record_rule_scope(filters, record_ref))
+                if len(delivered_rule_ids) != len(record_items) or delivered_rule_ids != expected_delivery_rule_ids:
+                    raise ValueError("Canonical Envelope 规则集合不完整，拒绝完成质控任务")
             if not canonical_envelope_items_are_consistent(record_items):
                 raise ValueError("Canonical Envelope 状态字段不一致，拒绝完成质控任务")
             with activate_task_reference_catalogs(filters, record_ref.institute_id):
@@ -907,11 +882,11 @@ class CanonicalResultStore:
         有成功项但校验不通过属完整性错误，抛出 ``ValueError`` 由调用方明确拒绝。
         """
 
-        from .partial_record_read import read_saved_partial_record, saved_record_rule_scope
+        from .partial_record_read import SavedPartialRecordBatch, saved_record_rule_scope
 
         status = _safe_text(job.get("status"))
         summary = job.get("summary") if isinstance(job.get("summary"), dict) else {}
-        if status != "failed" or _safe_text(summary.get("execution_status")) != "partial_failed":
+        if not job.get("_verified_retry_ids") and (status != "failed" or _safe_text(summary.get("execution_status")) != "partial_failed"):
             return []
         filters = job.get("filters") if isinstance(job.get("filters"), dict) else {}
         items = job.get("items") if isinstance(job.get("items"), list) else []
@@ -938,10 +913,11 @@ class CanonicalResultStore:
         if not isinstance(failures, list):
             raise ValueError("saved_partial_failure_invalid")
         partial_items: List[Dict[str, Any]] = []
+        saved = SavedPartialRecordBatch.from_job(job)
         for ref in pending_refs:
             with activate_task_reference_catalogs(filters, ref.institute_id):
-                partial = read_saved_partial_record(
-                    summary=summary, items=items, failures=failures, ref=ref,
+                partial = saved.read(
+                    ref=ref,
                     expected_rules=saved_record_rule_scope(filters, ref),
                     projection_key=projection_key,
                     # 与写入 Envelope 及单病历部分读取使用同一投影。
@@ -959,6 +935,7 @@ class CanonicalResultStore:
         job: Dict[str, Any],
         session_factory: Callable[[], Session],
         allow_partial: bool = False,
+        include_saved: bool = False, projection_key: str | None = None,
     ) -> List[Dict[str, Any]]:
         job_id = _safe_text(job.get("id"))
         parent_job_id = _safe_text(job.get("parent_job_id"))
@@ -1039,17 +1016,42 @@ class CanonicalResultStore:
                 )
 
         actual_refs = set(rows_by_ref)
-        if expected_refs and (
-            (not is_partial_failure and actual_refs != expected_refs)
-            or (is_partial_failure and not actual_refs.issubset(expected_refs))
-        ):
+        if not actual_refs.issubset(expected_refs) and expected_refs:
             raise ValueError("批量质控 Canonical Envelope 病历集合不完整")
-        if is_partial_failure and len(actual_refs) != _to_int(job.get("success_count")):
-            raise ValueError("批量质控 Canonical Envelope 成功病历数量不一致")
-        if (
-            not envelope_rows
-            and int(job.get("total_records") or 0) > 0
-            and not (is_partial_failure and _to_int(job.get("success_count")) == 0)
-        ):
-            raise ValueError("批量质控 Canonical Envelope 缺失")
+        if is_partial_failure:
+            # 物理失败根任务经唯一权威派生链核验后，仍在 failed_records 中的病例不得采信旧根信封，
+            # 无论原因是失信降级、缺终态、缺补跑标记还是补跑尚在进行中。
+            from .effective_retry import unrecovered_case_refs_for_delivery
+
+            unrecovered_refs = unrecovered_case_refs_for_delivery(job)
+            if unrecovered_refs & actual_refs:
+                actual_refs -= unrecovered_refs
+                canonical_items = [
+                    item
+                    for item in canonical_items
+                    if CaseRef.from_mapping(item) not in unrecovered_refs
+                ]
+        expected_complete = _to_int(job.get("success_count")) if is_partial_failure else total_records
+        if job.get("_verified_retry_ids"):
+            # 历史子集补跑从未写过完整根信封，仅允许通过同一链路核账的病例回退。
+            missing = expected_refs - actual_refs
+            failed = {CaseRef.from_mapping(r) for r in job["failed_records"]}
+            if failed - missing or len(expected_refs - failed) != expected_complete:
+                raise ValueError("补跑结果与完整信封冲突")
+        elif expected_refs and len(actual_refs) != expected_complete:
+            raise ValueError("批量质控 Canonical Envelope 成功病历数量不一致" if is_partial_failure
+                             else "批量质控 Canonical Envelope 病历集合不完整")
+        if include_saved and (is_partial_failure or job.get("_verified_retry_ids")) and actual_refs != expected_refs:
+            canonical_items.extend(self.load_saved_partial_items(
+                job=job, delivered_items=canonical_items, projection_key=projection_key or customer_safe_projection_key(),
+            ))
+        # 并发提交和补跑会使物理行顺序不同，详情与导出均按冻结范围交付。
+        from .partial_record_read import saved_record_rule_scope
+        ordered_refs = self._frozen_result_record_refs(filters)
+        ranks = {(ref, rule): (i, j) for i, ref in enumerate(ordered_refs)
+                 if filters.get("scoped_customer_rule_ids") or filters.get("rule_ids")
+                 for j, rule in enumerate(saved_record_rule_scope(filters, ref))}
+        canonical_items.sort(key=lambda item: ranks.get(
+            (CaseRef.from_mapping(item), item.get("rule_id")), (len(ordered_refs), 0),
+        ))
         return canonical_items

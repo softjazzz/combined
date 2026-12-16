@@ -108,7 +108,7 @@
             >{{ latestResult && historyView.anchorJobId ? '上一次有效质控结果' : '历史质控结果' }} ·
             只读</strong
           >
-          <span v-if="historyView.anchorJobId">最近一次病历资料准备失败，未生成质控结果</span>
+          <span v-if="historyView.anchorJobId">{{ confirmedResultsOnly ? '最近一次结果暂不可查看' : '最近一次病历资料准备失败，未生成质控结果' }}</span>
         </span>
         <button
           type="button"
@@ -119,7 +119,7 @@
         </button>
       </div>
       <section
-        v-if="latestResult?.result_scope === 'targeted' && !latestResult.execution_status"
+        v-if="latestResult?.result_scope === 'targeted' && !latestCounts?.incomplete"
         v-show="!showLoading"
         role="status"
         class="customer-record-result-warning"
@@ -146,9 +146,10 @@
         :discharge-time="focus.dischargeTime"
         :record-ref="authorizedRecordRef"
         :job-id="latestResult.job_id"
-        :feedback-available="!historyView && !latestResult.execution_status"
+        :feedback-available="!historyView && !latestCounts?.incomplete"
         :issues="[]"
         :single-record-items="latestResult.items"
+        :single-record-counts="latestCounts"
         :debug-context="historyView ? undefined : debugContext"
         :presentation-mode="presentationMode"
       />
@@ -169,7 +170,7 @@
         v-else-if="loadError"
         v-show="!showLoading"
         status="warning"
-        :title="loadError"
+        :title="confirmedResultsOnly ? '本次结果暂不可查看' : loadError"
       >
         <template
           v-if="previousRequest"
@@ -208,6 +209,7 @@ import QCRecordCompareWorkbench from '@/views/workstation-v4/semantic-rules/comp
 import {
   CAPTURE_FAILED_NOTICE,
   previousResultRequest,
+  singleRecordExecutionCounts,
   type PreviousResultRequest,
   type SingleRecordQcEvidence,
   type SingleRecordQcResultItem,
@@ -322,6 +324,10 @@ const showLoading = useMinimumLoading(() => loading.value, () => props.open)
 const exporting = ref(false)
 const loadError = ref('')
 const latestResult = ref<SingleRecordQcResultPayload | null>(null)
+const latestCounts = computed(() => latestResult.value
+  ? singleRecordExecutionCounts(latestResult.value)
+  : undefined,
+)
 const previousRequest = ref<PreviousResultRequest>()
 const historyView = ref<PreviousResultRequest>()
 const authorizedRecordRef = ref('')
@@ -505,7 +511,7 @@ async function loadQcTime(jobId: string, requestSequence: number) {
     } else if (job?.finished_at && (job.status === 'completed' || latestResult.value?.execution_status)) {
       const finished = parseQcTaskTime(job.finished_at)
       qcTimeText.value = finished
-        ? `${latestResult.value?.execution_status ? '质控结束时间' : '质控完成时间'}：${formatQcTaskDateTime(finished)}`
+        ? `${latestCounts.value?.incomplete ? '质控结束时间' : '质控完成时间'}：${formatQcTaskDateTime(finished)}`
         : '质控完成时间未返回'
     } else {
       qcTimeText.value = '质控完成时间未返回'

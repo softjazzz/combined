@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+_DEFAULT_FINALIZE_REDUCED_RESULT = finalize_luxian_0609_reduced_customer_result
 
 
 # 旧单测和外部诊断脚本仍从本模块导入这些私有名称；真实兼容职责已经迁至
@@ -53,24 +54,20 @@ __all__ = (
 
 def _index_reduced_decisions(
     *,
-    wrapper_rules: list[dict[str, Any]],
+    wrapper_ids: tuple[str, ...],
     reduced_decisions: tuple[ReducedRuleDecision, ...],
 ) -> dict[str, ReducedRuleDecision]:
     if type(reduced_decisions) is not tuple or any(
         not isinstance(item, ReducedRuleDecision) for item in reduced_decisions
     ):
         raise TypeError("reduced_decisions must be a tuple of ReducedRuleDecision")
-    wrapper_ids = tuple(
-        _norm_id(item.get("rule_id") or item.get("rule_code"))
-        for item in wrapper_rules
-        if _norm_id(item.get("rule_id") or item.get("rule_code"))
-    )
-    if reduced_decisions and len(wrapper_ids) != len(set(wrapper_ids)):
+    scope = set(wrapper_ids)
+    if reduced_decisions and len(wrapper_ids) != len(scope):
         raise ValueError("duplicate customer wrapper scope")
     actual_ids = tuple(item.rule_id for item in reduced_decisions)
     if len(actual_ids) != len(set(actual_ids)):
         raise ValueError("duplicate reduced decision")
-    if any(rule_id not in wrapper_ids for rule_id in actual_ids):
+    if any(rule_id not in scope for rule_id in actual_ids):
         raise ValueError("reduced decision is outside customer scope")
     actual_id_set = set(actual_ids)
     expected_order = tuple(rule_id for rule_id in wrapper_ids if rule_id in actual_id_set)
@@ -101,15 +98,16 @@ def aggregate_luxian_0609_results(
 
     if delivery_mode not in {"legacy_compatible", CANONICAL_RESULT_DELIVERY_MODE}:
         raise ValueError("invalid LX0609 delivery mode")
+    # 一次规范化，保留原顺序和空编号过滤，供范围校验和逐条交付共用。
+    wrappers = [
+        (key, item) for item in wrapper_rules
+        if (key := _norm_id(item.get("rule_id") or item.get("rule_code")))
+    ]
+    wrapper_ids = tuple(key for key, _ in wrappers)
     reduced_by_rule = _index_reduced_decisions(
-        wrapper_rules=wrapper_rules,
-        reduced_decisions=reduced_decisions,
+        wrapper_ids=wrapper_ids, reduced_decisions=reduced_decisions,
     )
-    wrapper_rule_ids = {
-        _norm_id(item.get("rule_id") or item.get("rule_code"))
-        for item in wrapper_rules
-        if _norm_id(item.get("rule_id") or item.get("rule_code"))
-    }
+    wrapper_rule_ids = set(wrapper_ids)
     canonical_by_rule: dict[str, dict[str, Any]] = {}
     for item in canonical_results:
         if not isinstance(item, Mapping):
@@ -143,20 +141,28 @@ def aggregate_luxian_0609_results(
 
     decisions = gate_decisions or {}
     customer_results: list[dict[str, Any]] = []
-    for wrapper in wrapper_rules:
-        wrapper_id = _norm_id(wrapper.get("rule_id") or wrapper.get("rule_code"))
-        if not wrapper_id:
-            continue
+    finalizer_is_default = (
+        finalize_luxian_0609_reduced_customer_result is _DEFAULT_FINALIZE_REDUCED_RESULT
+    )
+    for wrapper_id, wrapper in wrappers:
         reduced = reduced_by_rule.get(wrapper_id)
+        contract_checked_at_boundary = False
         try:
             if reduced is not None:
+                enforce_at_boundary = (
+                    delivery_mode == CANONICAL_RESULT_DELIVERY_MODE
+                    and finalizer_is_default
+                )
                 published = finalize_luxian_0609_reduced_customer_result(
                     decision=reduced,
                     raw_customer_display_facts=raw_display_facts_by_rule.get(wrapper_id),
                     evidence_snapshot=(audit_context or {}).get("evidence_snapshot"),
                     evidence_materials=(audit_context or {}).get("evidence_materials"),
                     trace_sink=decision_trace_sink,
+                    **({"enforce_contract": True} if enforce_at_boundary else {}),
                 )
+                # 默认定稿器已在唯一发布边界完成展示事实与解释合同核验，不再二次重验。
+                contract_checked_at_boundary = enforce_at_boundary
             elif delivery_mode == CANONICAL_RESULT_DELIVERY_MODE:
                 canonical = canonical_by_rule.get(wrapper_id)
                 published = (
@@ -164,6 +170,7 @@ def aggregate_luxian_0609_results(
                     if canonical is not None
                     else finalize_luxian_0609_missing_decision_result(wrapper=wrapper)
                 )
+                contract_checked_at_boundary = canonical is None
             else:
                 published = adapt_luxian_0609_legacy_customer_result(
                     wrapper=wrapper,
@@ -183,13 +190,25 @@ def aggregate_luxian_0609_results(
                 wrapper_id,
                 type(error).__name__,
             )
-            published = finalize_luxian_0609_missing_decision_result(
-                wrapper=wrapper,
-                reason_code=CUSTOMER_RESULT_CONTRACT_VIOLATION,
+            failure_diagnostics = (
+                {
+                    "failure_kind": "finalizer_contract_exception",
+                    "original_status": reduced.final_state.customer_status,
+                    "original_reason_code": str(getattr(reduced, "reason_code", "") or ""),
+                    "original_evidence_count": 0,
+                    "original_evidence": [],
+                    "original_fact_ref_count": len(getattr(reduced, "fact_refs", ()) or ()),
+                }
+                if reduced is not None and hasattr(reduced, "final_state")
+                else None
             )
+            published = finalize_luxian_0609_missing_decision_result(
+                wrapper=wrapper, reason_code=CUSTOMER_RESULT_CONTRACT_VIOLATION, diagnostics=failure_diagnostics,
+            )
+            contract_checked_at_boundary = True
         customer_results.append(
             enforce_luxian_0609_customer_result_contract(published, wrapper=wrapper)
-            if delivery_mode == CANONICAL_RESULT_DELIVERY_MODE
+            if delivery_mode == CANONICAL_RESULT_DELIVERY_MODE and not contract_checked_at_boundary
             else published
         )
     return customer_results
@@ -202,16 +221,16 @@ def summarize_luxian_0609_results(results: list[dict[str, Any]]) -> dict[str, An
         status = str(item.get("status") or "").strip().lower()
         if status not in CANONICAL_RESULT_STATUSES:
             status = "technical_error"
-        status_counts[status] = int(status_counts.get(status) or 0) + 1
+        status_counts[status] += 1
     total = len(results)
-    not_applicable = int(status_counts.get("not_applicable") or 0)
-    data_gap = int(status_counts.get("data_gap") or 0)
-    not_executed = int(status_counts.get("not_executed") or 0)
-    technical_error = int(status_counts.get("technical_error") or 0)
+    not_applicable = status_counts["not_applicable"]
+    data_gap = status_counts["data_gap"]
+    not_executed = status_counts["not_executed"]
+    technical_error = status_counts["technical_error"]
     compliance_denominator = max(0, total - not_applicable - data_gap - not_executed - technical_error)
-    compliant = int(status_counts.get("compliant") or 0)
-    ai_suggested_non_compliant = int(status_counts.get("ai_suggested_non_compliant") or 0)
-    ai_suggested_compliant = int(status_counts.get("ai_suggested_compliant") or 0)
+    compliant = status_counts["compliant"]
+    ai_suggested_non_compliant = status_counts["ai_suggested_non_compliant"]
+    ai_suggested_compliant = status_counts["ai_suggested_compliant"]
     confirmed_compliance_rate = (
         round((compliant / compliance_denominator * 100.0), 2)
         if compliance_denominator
@@ -220,12 +239,12 @@ def summarize_luxian_0609_results(results: list[dict[str, Any]]) -> dict[str, An
     return {
         "customer_rule_count": total,
         "status_counts": status_counts,
-        "defect_count": int(status_counts.get("non_compliant") or 0),
+        "defect_count": status_counts["non_compliant"],
         "ai_suggested_non_compliant_count": ai_suggested_non_compliant,
         "ai_suggested_compliant_count": ai_suggested_compliant,
         "not_applicable_count": not_applicable,
         "data_gap_count": data_gap,
-        "uncertain_count": int(status_counts.get("uncertain") or 0),
+        "uncertain_count": status_counts["uncertain"],
         "not_executed_count": not_executed,
         "technical_error_count": technical_error,
         # 确定合规与 AI 建议合规分开计数；零分母时合规率不可计算，返回 None 而非 100.0。

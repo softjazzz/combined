@@ -1,6 +1,7 @@
 """当前病例已有材料的身份上下文；只读内存，不补查数据库。"""
 from __future__ import annotations
 
+from types import MappingProxyType
 from typing import Any, Callable, Mapping
 
 from ..case_identity import CaseRef
@@ -150,6 +151,11 @@ def _is_controlled_fact_source(source_key: str) -> bool:
     return entry.access_mode is SourceAccessMode.CONTROLLED_FACT_V1
 
 
+_IDENTITY_FIELDS_TUPLE = tuple(_IDENTITY_FIELDS)
+_IDENTITY_FIELDS_WITH_NAME_TUPLE = tuple(_IDENTITY_FIELDS | {"name"})
+_COORDINATE_KEYS = ("institute_id", "patient_id", "visit_id")
+
+
 def build_luxian_0609_identity_provider(
     *, institute_id: str = "", patient_id: str = "", visit_id: str = "",
     evidence_payload: Mapping[str, Any] | None = None,
@@ -157,8 +163,12 @@ def build_luxian_0609_identity_provider(
     materials: Luxian0609EvidenceMaterialStore | None = None,
     snapshot_build_failed: bool = False,
 ) -> Callable[[], tuple[str, ...]]:
-    """每次发送重新核验当前已有材料，不缓存或共用其他病例的身份集合。"""
+    """每次发送重新核验当前已有材料，不跨病例共享；单闭包内仅复用已核验的不可变冻结行。"""
     coordinates = {"institute_id": institute_id, "patient_id": patient_id, "visit_id": visit_id}
+    # 仅限当前病例闭包生命周期内，且仅当 materials.identity_document_rows 返回同一不可变
+    # tuple[(_, MappingProxyType)] 对象时复用提取结果；每次仍调用 materials 读取以保留
+    # snapshot_hash 校验及故障拦截语义，可变 evidence_payload 始终实时重扫。
+    frozen_source_cache: dict[str, tuple[tuple[Any, ...], frozenset[str]]] = {}
 
     def collect() -> tuple[str, ...]:
         values: set[str] = set()
@@ -166,22 +176,40 @@ def build_luxian_0609_identity_provider(
         def scalar(value: Any) -> str:
             if value is None:
                 return ""
+            val_type = type(value)
+            if val_type is str:
+                return value.strip()
+            if val_type is int:
+                return str(value)
             if isinstance(value, bool) or not isinstance(value, (str, int)):
                 raise PrivacyIdentityContextUnavailable()
             return str(value).strip()
 
-        def row_values(row: Mapping[str, Any], source: str = "") -> None:
-            if not isinstance(row, Mapping):
+        wanted_coords = tuple((key, scalar(coordinates[key])) for key in _COORDINATE_KEYS)
+
+        def row_values(row: Mapping[str, Any], source: str = "", target: set[str] | None = None) -> None:
+            row_type = type(row)
+            if row_type is not dict and row_type is not MappingProxyType and not isinstance(row, Mapping):
                 raise PrivacyIdentityContextUnavailable()
-            for key, wanted in coordinates.items():
-                found = scalar(row.get(key))
-                if found and scalar(wanted) and found != scalar(wanted):
-                    raise PrivacyIdentityContextUnavailable()
-            fields = _IDENTITY_FIELDS | ({"name"} if source in _PATIENT_NAME_SOURCES else set())
+            row_get = row.get
+            for key, wanted in wanted_coords:
+                raw_found = row_get(key)
+                if raw_found is not None:
+                    found = scalar(raw_found)
+                    if found and wanted and found != wanted:
+                        raise PrivacyIdentityContextUnavailable()
+            fields = (
+                _IDENTITY_FIELDS_WITH_NAME_TUPLE
+                if source in _PATIENT_NAME_SOURCES
+                else _IDENTITY_FIELDS_TUPLE
+            )
+            sink = values if target is None else target
             for key in fields:
-                value = scalar(row.get(key))
-                if value:
-                    values.add(value)
+                raw_val = row_get(key)
+                if raw_val is not None:
+                    value = scalar(raw_val)
+                    if value:
+                        sink.add(value)
 
         try:
             if snapshot_build_failed:
@@ -208,7 +236,7 @@ def build_luxian_0609_identity_provider(
             else:
                 if not isinstance(snapshot, Luxian0609EvidenceSnapshot) or not isinstance(materials, Luxian0609EvidenceMaterialStore):
                     raise PrivacyIdentityContextUnavailable()
-                if all(scalar(value) for value in coordinates.values()) and snapshot.visit_ref != build_luxian_0609_visit_ref(**coordinates):
+                if all(wanted for _, wanted in wanted_coords) and snapshot.visit_ref != build_luxian_0609_visit_ref(**coordinates):
                     raise PrivacyIdentityContextUnavailable()
                 for observation in snapshot.observations:
                     # 没有可发送行的不可用来源不补查；声明有行却不可读则阻止本次发送。
@@ -219,8 +247,21 @@ def build_luxian_0609_identity_provider(
                         continue
                     # 截断影响临床完整性，不应阻止核验实际已加载、可能发送的行。
                     # 同一快照与逐行摘要仍由材料仓核验；不跳过任何前缀身份。
-                    for _, row in materials.identity_document_rows(observation.source_key, snapshot=snapshot):
-                        row_values(row, observation.source_key)
+                    source_key = observation.source_key
+                    rows = materials.identity_document_rows(source_key, snapshot=snapshot)
+                    cached = frozen_source_cache.get(source_key)
+                    if cached is not None and cached[0] is rows:
+                        values.update(cached[1])
+                        continue
+                    source_values: set[str] = set()
+                    all_immutable = type(rows) is tuple
+                    for _, row in rows:
+                        if all_immutable and type(row) is not MappingProxyType:
+                            all_immutable = False
+                        row_values(row, source_key, source_values)
+                    values.update(source_values)
+                    if all_immutable:
+                        frozen_source_cache[source_key] = (rows, frozenset(source_values))
             if not values:
                 raise PrivacyIdentityContextUnavailable()
         except Exception:

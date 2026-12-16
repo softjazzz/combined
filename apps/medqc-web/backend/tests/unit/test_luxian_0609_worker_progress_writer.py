@@ -433,3 +433,35 @@ async def test_cancel_after_second_record_within_throttle_window_preserves_both_
         and row.get("reason_code") == "model_invalid_output"
         for row in final_failures
     )
+
+
+@pytest.mark.asyncio
+async def test_flush_failure_is_visible_to_caller_and_waiters():
+    def fail(**_):
+        raise RuntimeError("write rejected")
+
+    writer = _OrderedAsyncProgressWriter(job_id="write-error", write_fn=fail)
+    results = await asyncio.gather(
+        writer.flush_now({"items": [1]}), writer.flush_now({"items": [1, 2]}),
+        return_exceptions=True,
+    )
+    assert all(isinstance(r, RuntimeError) and str(r) == "write rejected" for r in results)
+    with pytest.raises(RuntimeError, match="write rejected"):
+        await writer.drain()
+
+
+@pytest.mark.asyncio
+async def test_write_sync_serialized_sets_error_and_closes_on_db_failure():
+    """F-15: write_sync_serialized 落库抛错时必须记录 _write_error、置 _closed 并唤醒等待者，防止后续静默成功。"""
+    def boom(**_):
+        raise RuntimeError("sync write failed")
+
+    writer = _OrderedAsyncProgressWriter(job_id="sync-err", write_fn=boom)
+    with pytest.raises(RuntimeError, match="sync write failed"):
+        await writer.write_sync_serialized({"items": [1]})
+    assert writer._closed is True
+    assert isinstance(writer._write_error, RuntimeError)
+    with pytest.raises(RuntimeError, match="sync write failed"):
+        await writer.drain()
+    with pytest.raises(RuntimeError, match="sync write failed"):
+        await writer.flush_now({"items": [3]})

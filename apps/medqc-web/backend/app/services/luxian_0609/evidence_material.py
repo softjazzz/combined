@@ -723,3 +723,13 @@ __all__ = [
     "build_material_document_refs",
     "build_material_snapshot_ref",
 ]
+
+
+def timeline_documents(evidence_payload: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
+    if not isinstance(evidence_payload, Mapping):
+        return None
+    timeline = evidence_payload.get("programmatic_timeline")
+    if not isinstance(timeline, Mapping):
+        return None
+    documents = timeline.get("documents")
+    return documents if isinstance(documents, Mapping) else None

@@ -13,7 +13,6 @@ from .evidence_material import (
     Luxian0609EvidenceMaterialStore,
 )
 from .source_evidence_reader import (
-    has_qualified_traditional_surgery_row,
     has_trusted_performed_surgery,
     parse_strict_performed_time,
     trusted_performed_surgery_times,
@@ -523,25 +522,6 @@ def _event_boundary(event: SurgeryEvent, boundary: str) -> datetime | None:
     return None if conflict else value
 
 
-def _ordered_event_rows(
-    source_key: str, rows: Sequence[Mapping[str, Any]]
-) -> tuple[Mapping[str, Any], ...]:
-    """事件序号以可靠开始时间为主，缺时保留来源已经确定的稳定顺序。"""
-
-    indexed = tuple(enumerate(rows))
-    return tuple(
-        row
-        for _index, row in sorted(
-            indexed,
-            key=lambda item: (
-                (_boundary_time(source_key, item[1], "begin")[0] is None),
-                _boundary_time(source_key, item[1], "begin")[0] or datetime.max,
-                item[0],
-            ),
-        )
-    )
-
-
 def _exclude_finished_before_document(
     events: Sequence[SurgeryEvent], record_time: datetime | None
 ) -> list[SurgeryEvent]:
@@ -653,77 +633,6 @@ def _same_reliable_surgery_time_shell(
     )
 
 
-def _remove_confirmed_unmatched_sparse_time_shells(
-    surgery_records: Sequence[Mapping[str, Any]],
-    mr_surgeries: Sequence[Mapping[str, Any]],
-) -> tuple[Mapping[str, Any], ...]:
-    """受控消除 C01 型稀疏时间壳。
-
-    仅在唯一 mr_surgery 已严格匹配一份实质正式记录时，才移除同名、无正文、
-    无 mr 对应且记录时间不早于该实质手术开始的额外行。该分支不适用于
-    多台手术，不能以名称或最近时间直接合并。
-    """
-
-    if len(mr_surgeries) != 1:
-        return tuple(surgery_records)
-    mr_row = mr_surgeries[0]
-    matched_indexes = [
-        index
-        for index, row in enumerate(surgery_records)
-        if (
-            _is_strict_cross_source_match(row, mr_row)
-            or (
-                _same_surgery_identity(row, mr_row)
-                and _natural_day("surgery_record", row)
-                == _natural_day("mr_surgery", mr_row)
-                is not None
-            )
-        )
-        and _is_substantive_surgery_record(row)
-    ]
-    if len(matched_indexes) != 1:
-        return tuple(surgery_records)
-    substantive = surgery_records[matched_indexes[0]]
-    substantive_begin, conflict = _boundary_time("surgery_record", substantive, "begin")
-    if conflict or substantive_begin is None:
-        return tuple(surgery_records)
-    retained: list[Mapping[str, Any]] = []
-    for row in surgery_records:
-        if row is substantive:
-            retained.append(row)
-            continue
-        if (
-            not _is_substantive_surgery_record(row)
-            and _same_surgery_identity(row, substantive)
-            and not _is_strict_cross_source_match(row, mr_row)
-            and (row_begin := _boundary_time("surgery_record", row, "begin")[0])
-            is not None
-            and row_begin < substantive_begin
-            and (record_time := _surgery_record_document_time(row)) is not None
-            and record_time >= substantive_begin
-        ):
-            continue
-        retained.append(row)
-    return tuple(retained)
-
-
-def _surgery_record_document_time(row: Mapping[str, Any]) -> datetime | None:
-    """仅用于 C01 时间壳的受控 record_time 比较，禁止改用提交时间。"""
-
-    value = row.get("record_time")
-    if isinstance(value, datetime):
-        return value.replace(tzinfo=None) if value.tzinfo is not None else value
-    if not isinstance(value, str):
-        return None
-    strict = parse_strict_performed_time(value)
-    if strict is not None:
-        return strict
-    try:
-        return datetime.strptime(value.strip(), "%Y-%m-%d %H:%M:%S")
-    except ValueError:
-        return None
-
-
 def _natural_day(source_key: str, row: Mapping[str, Any]) -> date | None:
     days = {
         value.date()
@@ -763,42 +672,6 @@ def _is_single_composite_event(
     if component_begin.time() != datetime.min.time() and component_begin != record_begin:
         return False
     return True
-
-
-def _is_linkable_single_composite_event(
-    surgery_records: Sequence[Mapping[str, Any]],
-    mr_surgeries: Sequence[Mapping[str, Any]],
-) -> bool:
-    """术前文书关联只接受术式名称可覆盖全部组件的单一复合事件。
-
-    既有计数规则允许同日组件按一台计数；关联规则更严格，因为同日也可能
-    实施两台彼此独立的手术，不能把“同日”本身当作文书归属依据。
-    """
-
-    if not _is_single_composite_event(surgery_records, mr_surgeries):
-        return False
-    record = surgery_records[0]
-    record_name = _clean(record.get("surgery_name"))
-    if not record_name:
-        return False
-    names_cover_all_components = all(
-        procedure_matches_surgery(record_name, component.get("surgery_name"))
-        or _same_surgery_identity(record, component)
-        for component in mr_surgeries
-    )
-    if names_cover_all_components:
-        return True
-
-    # 客户 mr_surgery 的组件时间常只有日期（同日零点），而正式记录保留
-    # 实际时分。所有组件共享同一精确时间时可视为一个事件的编码拆分；
-    # 同日但时间不同仍按可能的独立手术处理。
-    component_begins: set[datetime] = set()
-    for component in mr_surgeries:
-        begin, conflict = _boundary_time("mr_surgery", component, "begin")
-        if conflict or begin is None:
-            return False
-        component_begins.add(begin)
-    return len(component_begins) == 1
 
 
 def _deduplicated_source_events(

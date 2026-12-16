@@ -163,3 +163,28 @@ async def test_draft_is_capped() -> None:
     assert result["available"] is True
     assert result["draft"].endswith("…")
     assert len(result["draft"]) == 301
+
+
+@pytest.mark.asyncio
+async def test_default_client_redacts_identifiers_in_saved_evidence(monkeypatch):
+    from app.services import qc_llm_client
+
+    sent = []
+
+    class FakeClient:
+        async def generate(self, prompt, **kwargs):
+            sent.append(prompt)
+            return await _returns("建议补充会诊意见执行情况。")
+
+    monkeypatch.setattr(qc_llm_client, "SichuanQCLLMClient", FakeClient)
+    ids = ("SYNTH_PATIENT_372", "SYNTH_VISIT_095", "张小合")
+    item = _item()
+    item["conclusion"] = " ".join(ids) + " 会诊意见未记载"
+    assert all(key in build_remediation_draft_prompt(item=item) for key in ids)
+    denied = await generate_remediation_draft(item=item, identity_values=ids)
+    assert not denied["available"] and not sent
+    item["conclusion"] = "姓名：张小合，住院号：SYNTH_VISIT_095，患者ID：SYNTH_PATIENT_372\n会诊意见未记载"
+    await generate_remediation_draft(item=item, identity_values=ids)
+    assert len(sent) == 1
+    assert "会诊意见未记载" in sent[0]
+    assert all(key not in sent[0] for key in ids)

@@ -5,6 +5,7 @@ import {
 } from './reason-catalog'
 import type {
   CustomerDisplayFacts,
+  CustomerQcDecisionStatus,
   CustomerQcEvidenceSource,
   CustomerQcResult,
   RawCustomerQcResult,
@@ -1001,7 +1002,7 @@ function extractCriterionResults(raw: RawCustomerQcResult): SafeCriterionResult[
 }
 
 function criterionDescriptor(
-  criteria: SafeCriterionResult[],
+  raw: RawCustomerQcResult,
   primaryDiagnosisAvailable?: boolean,
 ):
   | {
@@ -1011,8 +1012,31 @@ function criterionDescriptor(
       reasonCode?: string
     }
   | undefined {
-  const length = criteria.find((item) => item.kind === 'text_length')
-  const relation = criteria.find((item) => item.kind === 'semantic_relation')
+  // 子项类型只描述计算方式，不能据此把所有语义比较解释为主诉诊断关系。
+  const ruleId = resolveRuleId(raw)
+  const criteria = effectiveCriteria(raw)
+  if (ruleId === 'LX0609-01-02-02') {
+    const relation = criteria.find(
+      (item) => item.criterionId === 'differential_diagnosis_relation' && item.kind === 'semantic_relation',
+    )
+    const status = resolveCustomerQcStatus(resolveRawStatus(raw))
+    const passed = status === 'compliant' && relation?.status === 'passed' && relation.actualValue === 'related'
+    const failed = status === 'non_compliant' && relation?.status === 'failed' && relation.actualValue === 'unrelated'
+    if (!passed && !failed) return undefined
+    return {
+      descriptor: {
+        summary: passed
+          ? '已确认首次病程中的鉴别诊断围绕第一诊断展开。'
+          : '首次病程中的鉴别诊断未围绕第一诊断展开。',
+        requirement: '鉴别诊断应围绕第一诊断的临床问题展开。',
+        suggestion: passed ? '无需整改。' : '请核对鉴别诊断，并补充其与第一诊断或当前临床问题的关联依据。',
+      },
+      evidenceSources: [{ kind: 'other', label: '首次病程记录' }],
+    }
+  }
+  if (ruleId !== 'LX0609-01-01-02') return undefined
+  const length = criteria.find((item) => item.kind === 'text_length' && item.criterionId === 'chief_complaint_length')
+  const relation = criteria.find((item) => item.kind === 'semantic_relation' && item.criterionId === 'diagnostic_direction')
   if (!length && !relation) return undefined
 
   const expected = typeof length?.expectedValue === 'number' ? length.expectedValue : undefined
@@ -1351,7 +1375,10 @@ function lx016Descriptor(facts: CustomerDisplayFacts): CustomerReasonDescriptor 
   }
 }
 
-function lx017Descriptor(facts: CustomerDisplayFacts): CustomerReasonDescriptor | undefined {
+function lx017Descriptor(
+  facts: CustomerDisplayFacts,
+  status: CustomerQcDecisionStatus,
+): CustomerReasonDescriptor | undefined {
   if (
     !facts.copyDocuments?.length ||
     facts.copySimilarity === undefined ||
@@ -1363,10 +1390,23 @@ function lx017Descriptor(facts: CustomerDisplayFacts): CustomerReasonDescriptor 
   )
   const similarity = formatPercentage(facts.copySimilarity)
   const threshold = formatPercentage(facts.copySimilarityThreshold)
+  const requirement = `相邻不同日期的病程/查房记录相似度应低于${threshold}。`
+  // 展示沿用保存的结论。待核状态即使带有对比文书，也不能套用违规整改文案。
+  if (status === 'compliant' && facts.failureKind === 'copy_similarity_within_threshold') {
+    return {
+      summary: `以下两份病程文书相似度为${similarity}，未超过${threshold}阈值。`,
+      detail: `对比文书：\n1. ${documents[0]}\n2. ${documents[1]}`,
+      requirement,
+      suggestion: '无需整改。',
+    }
+  }
+  if (status !== 'non_compliant' || facts.failureKind !== 'copy_similarity_threshold_exceeded')
+    return undefined
+  const comparison = similarity === threshold ? '达到' : '超过'
   return {
-    summary: `以下两份病程文书相似度为${similarity}，超过${threshold}阈值。`,
+    summary: `以下两份病程文书相似度为${similarity}，${comparison}${threshold}阈值。`,
     detail: `对比文书：\n1. ${documents[0]}\n2. ${documents[1]}\n\n系统按相邻、不同日期的病程/查房记录进行全文相似度比较，本次命中阈值。`,
-    requirement: `相邻不同日期的病程/查房记录相似度不得超过${threshold}。`,
+    requirement,
     suggestion: '请分别补充两次记录当日的病情变化、诊疗措施或疗效，避免机械复制。',
   }
 }
@@ -1763,6 +1803,7 @@ export function hasControlledCustomerExplanation(raw: RawCustomerQcResult): bool
 function ruleSpecificDescriptor(
   ruleId: string,
   facts: CustomerDisplayFacts,
+  status: CustomerQcDecisionStatus,
 ): CustomerReasonDescriptor | undefined {
   if (ruleId === 'LX0609-12-01-01') return lx016Descriptor(facts)
   if (ruleId === 'LX0609-04-02-04') return lx025Descriptor(facts)
@@ -1787,7 +1828,7 @@ function ruleSpecificDescriptor(
   if (ruleId === 'LX0609-04-01-03') return surgeryMdtDescriptor(facts)
   if (ruleId === 'LX0609-02-01-04') return severityCourseGapDescriptor(facts)
   if (ruleId === 'LX0609-02-01-05') return criticalDailyCoverageDescriptor(facts)
-  if (ruleId === 'LX0609-12-01-02') return lx017Descriptor(facts)
+  if (ruleId === 'LX0609-12-01-02') return lx017Descriptor(facts, status)
   if (ruleId === 'LX0609-02-01-03') return lx007Descriptor(facts)
   if (ruleId === 'LX0609-06-02-02') return lx019Descriptor(facts)
   if (['LX0609-06-01-02', 'LX0609-06-01-04', 'LX0609-06-01-05', 'LX0609-06-03-03', 'LX0609-06-03-04'].includes(ruleId)) {
@@ -1804,17 +1845,11 @@ function ruleSpecificDescriptor(
  * 通用“发现问题”占位文案不得通过该质量门。
  */
 export function hasActionableCustomerExplanation(raw: RawCustomerQcResult): boolean {
-  if (controlledDescriptorFromSafeDto(raw)) return true
-  const ruleId = resolveRuleId(raw)
-  const facts = extractCustomerDisplayFacts(raw)
-  if (
-    criterionDescriptor(
-      effectiveCriteria(raw),
-      extractCustomerDisplayFacts(raw).primaryDiagnosisAvailable,
-    )
-  )
-    return true
-  if (
+  return normalizeCustomerQcPresentation(raw).isEnhanced
+}
+
+function hasDiagnosisExplanation(ruleId: string, reasonCode?: string): boolean {
+  return (
     ruleId === 'LX0609-01-01-02' &&
     [
       'complaint_or_primary_diagnosis_unavailable',
@@ -1824,10 +1859,8 @@ export function hasActionableCustomerExplanation(raw: RawCustomerQcResult): bool
       'complaint_lacks_diagnostic_clue',
       'complaint_primary_diagnosis_mismatch',
       'threshold_exceeded',
-    ].includes(asString(raw.reason_code) || '')
+    ].includes(reasonCode || '')
   )
-    return true
-  return ruleSpecificDescriptor(ruleId, facts) !== undefined
 }
 
 function evidenceSourcesFor(facts: CustomerDisplayFacts): CustomerQcEvidenceSource[] {
@@ -1860,17 +1893,22 @@ function explanationIncompleteDescriptor(): CustomerReasonDescriptor {
  * 结果解释的唯一入口：从不返回原始对象，也不复制自由文本字段。
  */
 export function normalizeCustomerQcResult(raw: RawCustomerQcResult): CustomerQcResult {
+  return normalizeCustomerQcPresentation(raw).normalized
+}
+
+/** 同一次解析生成展示结果和增强标记，卡片无需再次提取事实或匹配规则。 */
+export function normalizeCustomerQcPresentation(raw: RawCustomerQcResult): {
+  normalized: CustomerQcResult
+  isEnhanced: boolean
+} {
   const ruleId = resolveRuleId(raw)
   const rawDecisionStatus = resolveCustomerQcStatus(resolveRawStatus(raw))
   const reasonCode = asString(raw.reason_code)
   const facts = extractCustomerDisplayFacts(raw)
-  const criteriaDisplay = criterionDescriptor(
-    effectiveCriteria(raw),
-    facts.primaryDiagnosisAvailable,
-  )
+  const criteriaDisplay = criterionDescriptor(raw, facts.primaryDiagnosisAvailable)
   const effectiveReasonCode = criteriaDisplay?.reasonCode ?? facts.failureKind ?? reasonCode
   const controlledDescriptor = controlledDescriptorFromSafeDto(raw)
-  const ruleDescriptor = ruleSpecificDescriptor(ruleId, facts)
+  const ruleDescriptor = ruleSpecificDescriptor(ruleId, facts, rawDecisionStatus)
   const actionableDescriptor = criteriaDisplay?.descriptor ?? ruleDescriptor ?? controlledDescriptor
   const explanationIncomplete = rawDecisionStatus === 'non_compliant' && !actionableDescriptor
   const decisionStatus = rawDecisionStatus
@@ -1903,10 +1941,13 @@ export function normalizeCustomerQcResult(raw: RawCustomerQcResult): CustomerQcR
             : undefined)
 
   return {
-    ruleId,
-    decisionStatus,
-    evidenceAvailability: resolveEvidenceAvailability(decisionStatus, raw.evidence_problem_type),
-    ...(effectiveReasonCode ? { reasonCode: effectiveReasonCode } : {}),
-    display: buildCustomerDisplay(descriptor, evidenceSources, actualValue, decisionStatus),
+    isEnhanced: Boolean(actionableDescriptor) || hasDiagnosisExplanation(ruleId, reasonCode),
+    normalized: {
+      ruleId,
+      decisionStatus,
+      evidenceAvailability: resolveEvidenceAvailability(decisionStatus, raw.evidence_problem_type),
+      ...(effectiveReasonCode ? { reasonCode: effectiveReasonCode } : {}),
+      display: buildCustomerDisplay(descriptor, evidenceSources, actualValue, decisionStatus),
+    },
   }
 }

@@ -385,6 +385,8 @@
         <SingleRecordQcResultPanel
           v-if="hasSingleRecordResult"
           :items="singleRecordItems || []"
+          :copy-document-title="copyDocumentTitle"
+          :execution-counts="singleRecordCounts"
           :debug-context="debugContext"
           :presentation-mode="presentationMode"
           :feedback-by-rule="feedbackByRule"
@@ -648,6 +650,7 @@ import {
   displayQcRuleName,
   recommendationEvidenceForSingleRecord,
   type SingleRecordQcEvidence,
+  type SingleRecordExecutionCounts,
   type SingleRecordQcResultItem,
 } from '@/views/workstation-v4/customer-sample-validation/single-record-result-model'
 import type {
@@ -686,6 +689,7 @@ const props = withDefaults(
     issues: QCRecordCompareIssue[]
     /** 单病历纵向切片专用；存在时右栏不再使用批量结果旧模型。 */
     singleRecordItems?: SingleRecordQcResultItem[]
+    singleRecordCounts?: SingleRecordExecutionCounts
     /** 未完成整例交付的保存结果可查看，但不冒充可反馈的正式结果。 */
     feedbackAvailable?: boolean
     presentationMode?: 'flat' | 'grouped'
@@ -1708,6 +1712,14 @@ async function locateEvidence(evidence: QCRecordCompareEvidence) {
   locationState.value = 'missing'
   matchedRange.value = null
   matchedSectionKey.value = ''
+}
+
+function copyDocumentTitle(evidence: SingleRecordQcEvidence): string {
+  if (!evidence.source_ref) return ''
+  const match = matchDocumentByIdWithOverride(toCompareEvidence(evidence))
+  // 别名指向另一版本时，目录标题不代表该份证据。
+  if (!match || match.renderSourceDocumentId) return ''
+  return resolveDocumentDisplayTitle(match.document)
 }
 
 function toCompareEvidence(evidence: SingleRecordQcEvidence): QCRecordCompareEvidence {

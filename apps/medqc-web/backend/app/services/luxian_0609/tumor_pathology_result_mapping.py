@@ -198,11 +198,19 @@ def _safe_013(raw: Mapping[str, Any]) -> dict[str, Any] | None:
         raw.get("pathology_trigger_sources"), allowed=_PATHOLOGY_SOURCES, required=True
     )
     raw_checked = raw.get("checked_target_sources")
-    checked = _safe_checked_sources(
-        raw_checked,
-        expected=(*_TARGET_SOURCES, "senior_course_record")
-        if isinstance(raw_checked, list) and len(raw_checked) == 3 else _TARGET_SOURCES,
-    )
+    if not isinstance(raw_checked, list) or not raw_checked:
+        return None
+    allowed = (*_TARGET_SOURCES, "senior_course_record")
+    # 部分来源只有正向命中才允许交付，未记录仍须满足原有完整核查范围。
+    expected = tuple(key for key in allowed if any(
+        isinstance(item, Mapping) and item.get("source") == key for item in raw_checked
+    ))
+    if expected not in (_TARGET_SOURCES, allowed) and (
+        raw.get("requirement_met") is not True
+        or not any(isinstance(item, Mapping) and item.get("state") == "present" for item in raw_checked)
+    ):
+        return None
+    checked = _safe_checked_sources(raw_checked, expected=expected)
     if (
         raw.get("verification_kind") != "pathology_result_documentation_check"
         or triggers is None

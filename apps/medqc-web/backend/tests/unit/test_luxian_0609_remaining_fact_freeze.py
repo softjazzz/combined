@@ -34,6 +34,8 @@ async def test_old_storage_schema_does_not_permanently_block_new_freeze(monkeypa
             return await ct_execute(client)
         return await diagnosis.extract_diagnosis_change_documentation((_document(),), client)
 
+    # 与生产读写使用同一长路径表示，不截断任何试验分区或冻结键。
+    tmp_path = store._windows_storage_path(tmp_path)
     current_schema = store.FREEZE_SCHEMA_VERSION
     monkeypatch.setattr(store, "FREEZE_SCHEMA_VERSION", "exam-finding-analysis-freeze-v1")
     await run()

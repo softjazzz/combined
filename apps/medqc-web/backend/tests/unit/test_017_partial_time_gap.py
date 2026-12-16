@@ -79,3 +79,23 @@ def test_pair_above_threshold_is_non_compliant_even_when_other_records_lack_time
         "non_compliant", "copy_similarity_threshold_exceeded", "program",
     )
     assert outcome.safe_metadata["maximum_similarity"] >= 0.7
+
+
+def test_special_forms_do_not_displace_course_pairs():
+    from app.services.luxian_0609.course_quality.rules_016_017 import _assess_copy
+
+    def row(n, title, text):
+        return dict(document_id=str(n), document_title=title, record_content=text,
+                    record_time=f"2026-06-{n:02d} 08:00:00")
+
+    text = "相同表格内容用于核对相关评估情况签字确认相关项目并完成表格记录。" * 3
+    forms = [row(i, title, text) for i, title in enumerate(
+        ("输血前评估", "输血后评价记录", "危急值处理记录", "气管插管操作记录"), 1)]
+    forms.append(row(5, "日常病程记录", "2026-06-05 08:00 危急值处理记录\n" + text))
+    course = "查房后复核输血前评估及危急值处理记录，患者呼吸状态较前好转，饮食睡眠及精神状态均可。"
+    ordinary = [row(i, "日常病程记录", course) for i in (6, 7)]
+    result = _assess_copy({"daily_course_record": forms + ordinary})
+    assert result.status == "non_compliant"
+    assert result.safe_metadata["comparable_document_count"] == 2
+    assert result.safe_metadata["best_match_record_times"] == [d["record_time"] for d in ordinary]
+    assert _assess_copy({"daily_course_record": forms}).status != "non_compliant"

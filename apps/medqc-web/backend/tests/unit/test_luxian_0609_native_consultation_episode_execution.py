@@ -9632,7 +9632,6 @@ async def test_typed_consultation_call_failure_keeps_valid_technical_decision(er
 @pytest.mark.asyncio
 async def test_typed_consultation_stage_two_privacy_failure_is_legal_and_not_retried():
     from app.services.luxian_0609.llm_prompt_privacy import PatientPrivacyViolation
-    from app.services.qc_workspace.failed_rule_retry import build_failed_rule_auto_retry_plan
 
     session = _window_session(rows_by_source={
         "consultation_record": tuple(_rows("申请与明确会诊意见", day=2)),
@@ -9653,11 +9652,6 @@ async def test_typed_consultation_stage_two_privacy_failure_is_legal_and_not_ret
     assert decision.evidence_state is episode.EvidenceState.TECHNICAL_ERROR
     assert decision.reason_code == "privacy_guard_blocked"
     assert len(client.prompts) == 2
-    plan = build_failed_rule_auto_retry_plan(
-        summary={"execution_status": "failed"},
-        failures=[{"rule_id": decision.rule_id, "reason_code": decision.reason_code, "error_phase": "result_status"}],
-    )
-    assert plan["should_retry"] is False
 
 
 @pytest.mark.parametrize("source,action_type", [("inpat_drug_order", "medication"), ("inpat_nondrug_order", "procedure")])

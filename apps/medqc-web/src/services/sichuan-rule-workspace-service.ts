@@ -188,6 +188,8 @@ export type BatchJobRecordResultFailedRule = {
   error_category?: string
   error_phase?: string
   retryable?: boolean
+  findings?: string
+  customer_display_facts?: Record<string, unknown>
 }
 
 export type BatchJobRecordResultPayload = {
@@ -355,16 +357,6 @@ export async function cancelSichuanWorkspaceBatchJob(jobId: string) {
       skipErrorToast: true,
     },
     '停止四川规则批量任务失败',
-  )
-}
-
-export async function retrySichuanWorkspaceBatchJob(jobId: string) {
-  return requestEnvelope<SichuanBatchJob>(
-    {
-      method: 'POST',
-      url: `/api/v1/qc/sichuan/workspace/batch-jobs/${encodeURIComponent(jobId)}/retry`,
-    },
-    '重试四川规则批量任务失败',
   )
 }
 

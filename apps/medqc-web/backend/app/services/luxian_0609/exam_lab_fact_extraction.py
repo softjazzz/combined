@@ -14,10 +14,17 @@ import logging
 import re
 from typing import Any, Callable, Mapping, Sequence
 
+from .model_io import response_text as _response_text
 from .evidence_material import build_material_document_refs
+from .positive_evidence_admission import document_content_integrity_issue, document_validity_issue
 from .source_evidence_reader import canonical_source_evidence
 from .imaging_report_scope import is_guidance_only_imaging_rows
 from .exam_order_linkage import resolve_exam_master_order_ids
+from .exam_report_identity import (
+    IMAGING_PATTERN, imaging_link_conflict, is_imaging_supply,
+    report_groups, report_status_blocks_release,
+)
+from ..material_review import material_review_active
 from .basic_timeliness_facts import AdmissionAnchorState, extract_admission_anchor
 from .exam_lab_course_time import (
     course_restates_event_result,
@@ -34,17 +41,19 @@ ALLOWED_RULE_IDS = frozenset(
 EXAM_RULE_IDS = frozenset({"LX0609-06-01-02", "LX0609-06-01-04", "LX0609-06-01-05"})
 CULTURE_RULE_IDS = frozenset({"LX0609-06-03-03", "LX0609-06-03-04"})
 COURSE_SOURCE_KEYS = frozenset(
-    {"first_course_record", "daily_course_record", "senior_course_record", "rescue_record"}
+    {
+        "first_course_record",
+        "daily_course_record",
+        "senior_course_record",
+        "rescue_record",
+        "transfer_in_record",
+    }
 )
 _ALLOWED_APPLICABILITY = frozenset({"applicable", "not_applicable", "unknown"})
 _ALLOWED_SEMANTIC = frozenset({"present", "absent", "unknown"})
 _ALLOWED_POSITIVE = frozenset({"positive", "negative", "not_relevant", "unknown"})
 _PARSE_FAILURE_KINDS = frozenset(
     {"not_json", "json_decode", "schema_version", "scope", "value", "evidence_ref"}
-)
-_IMAGING_CANDIDATE_PATTERN = re.compile(
-    r"(?<![A-Z])(?:CT|MRI)(?![A-Z])|计算机断层|磁共振",
-    flags=re.IGNORECASE,
 )
 _CULTURE_CANDIDATE_PATTERN = re.compile(r"培养|药敏")
 _EXPLICIT_NON_TARGET_EXAM_PATTERN = re.compile(
@@ -645,7 +654,10 @@ def _event_identity(family: str, row: Mapping[str, Any], index: int) -> str:
     for field in fields:
         value = _clean(row.get(field))
         if value:
-            return f"business:{value}"
+            return f"business:{field}:{value}" if material_review_active() else f"business:{value}"
+    if material_review_active():
+        # 时间相同不能建立跨表归属，尤其是同日多检查、同分钟多份报告。
+        return f"unbound:{index}"
     report_time = _clean(row.get("report_time") or row.get("report_datetime"))
     if report_time:
         return f"report_time:{report_time}"
@@ -685,6 +697,7 @@ def build_exam_lab_text_projection(
     source_order = (
         "exam_master", "exam_item_report", "labtest_master", "labtest_item_report",
         "first_course_record", "daily_course_record", "senior_course_record", "rescue_record",
+        "transfer_in_record",
     )
     refs: set[str] = set()
     safe_refs: dict[str, str] = {}
@@ -723,11 +736,15 @@ def build_exam_lab_text_projection(
                 continue
             text = _row_text(row)
             if source_key in COURSE_SOURCE_KEYS:
+                if material_review_active() and (
+                    document_validity_issue(row) or document_content_integrity_issue(row, texts=(text,))
+                ):
+                    continue
                 course_entries.append((source_position, source_key, row_index, row, text))
                 continue
             family = "exam" if source_key.startswith("exam") else "culture"
             candidate_pattern = (
-                _IMAGING_CANDIDATE_PATTERN
+                IMAGING_PATTERN
                 if family == "exam"
                 else _CULTURE_CANDIDATE_PATTERN
             )
@@ -745,6 +762,8 @@ def build_exam_lab_text_projection(
             candidate_identity = identity_text or _clean(row.get("performed_dept"))
             candidate_text = candidate_identity if family == "exam" else text
             is_target_candidate = bool(candidate_pattern.search(candidate_text))
+            if family == "exam" and is_imaging_supply(candidate_text):
+                continue
             if (
                 family == "exam"
                 and source_key == "exam_item_report"
@@ -778,6 +797,17 @@ def build_exam_lab_text_projection(
             )
             for row in rows
         )
+        if material_review_active() and target_confirmed:
+            if family == "exam":
+                masters = tuple((ref, row) for row, ref in pairs if non_course_entries[ref][1] == "exam_master")
+                reports = tuple((ref, row) for row, ref in pairs if non_course_entries[ref][1] == "exam_item_report")
+                identity_conflict = (
+                    identity_conflict or imaging_link_conflict(masters, reports) or len(report_groups(reports)) > 1
+                )
+            if any(report_status_blocks_release(
+                row, imaging_report=family == "exam" and non_course_entries[ref][1] == "exam_item_report",
+            ) for row, ref in pairs):
+                conflicts.add("report_not_final")
         if identity_conflict:
             # 同一业务键的主从身份互相否定，不能把合并后的行当作确定 CT/MRI。
             # 沿用既有事件关联冲突合同，让正式执行入口在模型调用前返回资料不足。
@@ -795,6 +825,10 @@ def build_exam_lab_text_projection(
         )
         if conflict:
             conflicts.add("report_time")
+        if family == "exam" and "report_not_final" in conflicts:
+            # 暂存与撤回报告的时间不能生成检查前窗口或触发入院豁免。
+            # 单独取得的医嘱或检查执行时间仍可独立支撑检查前原因核对。
+            report_time = None
         exam_order_rows = tuple(
             row for row in rows_by_source.get(_EXAM_ORDER_SOURCE_KEY, ())
             if isinstance(row, Mapping)
@@ -1093,7 +1127,7 @@ def build_exam_lab_text_projection(
 
         # 一个已绑定事件旁的无业务键主行仍可唯一归属；存在多个已绑定事件时
         # 无键行无法安全分配，单独形成关联冲突事件并失败关闭。
-        if unbound and len(groups) == 1:
+        if unbound and len(groups) == 1 and not material_review_active():
             next(iter(groups.values())).extend(unbound)
             unbound = []
 
@@ -1108,7 +1142,7 @@ def build_exam_lab_text_projection(
                     family,
                     unbound,
                     target_confirmed=True,
-                    extra_conflicts=("event_binding",) if len(unbound) > 1 else (),
+                    extra_conflicts=("event_binding",) if len(unbound) > 1 or groups else (),
                 ),
             ))
         return tuple(
@@ -1645,7 +1679,7 @@ positive_state字段固定规则：LX0609-06-01-02/LX0609-06-01-04/LX0609-06-03-
 必须核对病程正文中检查所属日期、部位和本次报告；病程书写时间在本次报告之后，不表示其引用的旧检查属于本次。仅引用既往或院外检查时不得用于本次结果记录或分析，若无法确定归属返回unknown。对每次检查分别找真正对应的病程。
 针对检查结果说明其临床意义、病因或与症状的关系，作出鉴别判断、手术建议、诊疗计划、处置或治疗效果解释，均可构成实质分析，不要求原文含“分析”二字。用户口径（2026-10-11）：只把报告结果抄入辅助检查，或抄录后直接列出诊断、诊断依据只写“辅助检查提示”“见辅助检查”之类而未说明该异常的意义或处理，LX0609-06-01-05为absent；仅复制报告也不算。鉴别诊断只有针对本次报告的异常所见进行鉴别才算分析；与本次报告异常无关的模板式鉴别诊断不算。必须检索首次病程的诊断依据和后续病程完整上下文。
 LX0609-06-01-04/LX0609-06-03-03只判断“结果是否被记录”，同一句病程同时记录结果并作分析也必须算semantic_state=present；LX0609-06-01-05/LX0609-06-03-04再独立判断阳性结果是否有分析或处置。LX0609-06-01-04/LX0609-06-03-03=present必须在病程中写出本次报告的结果内容（所见或结论，可概括）；只写“结果已回报”“详见报告”“已查看报告”而没有任何结果内容的，为absent。仅复述或摘抄报告结论，只能证明LX0609-06-01-04结果已记录，不能证明LX0609-06-01-05已分析；LX0609-06-01-05=present必须出现针对该异常结果的临床意义、病因判断、与症状的关系、诊疗计划、处置或会诊等实质内容。
-同一规则必须对目录中的每个事件各输出一条事实。病程中的检查名称、结果描述和事件窗口用于区分事件；无法唯一对应时，该事件输出unknown，不能把一份病程复制给所有事件。特例（双瓶/多瓶血培养）：若同一采血或报告批次存在配对的需氧与厌氧血培养报告，且报告后24小时内的病程或危急值处理记录写明“血培养双瓶报阳”“双瓶/需氧及厌氧均报阳”“多瓶血培养同病原体报阳”等涵盖双瓶或多瓶的表述，应视作同时覆盖该批次的需氧与厌氧两份血培养报告，两个事件的LX0609-06-03-03（以及对应有分析或处置时的LX0609-06-03-04）均应引用该病程并判为present，不得仅匹配其中一瓶而漏判另一瓶。LX0609-06-03-04必须确认处置针对同一培养事件的标本/菌种/药敏或该报告，明确写的是另一种标本（如导管尖端培养）的处置不得引用；既复述阳性影像结论又给出考虑、计划或处理时，该事件的LX0609-06-01-04和LX0609-06-01-05都为present；既复述培养结果又据敏感性调整用药时，该事件的LX0609-06-03-03和LX0609-06-03-04都为present。
+同一规则必须对目录中的每个事件各输出一条事实。病程中的检查名称、结果描述和事件窗口用于区分事件；无法唯一对应时，该事件输出unknown，不能把一份病程复制给所有事件。特例（双瓶/多瓶血培养）：若同一采血或报告批次存在配对的需氧与厌氧血培养报告，或同时间同标本同结果的双瓶/多瓶培养报告，且报告后24小时内的病程或危急值处理记录写明“血培养双瓶报阳”“双瓶/需氧及厌氧均报阳”“多瓶血培养同病原体报阳”等涵盖双瓶或多瓶的表述，或如实记录了该批次该项目的培养结果（含阴性/无生长结果），应视作同时覆盖该批次对应的各瓶培养报告，相关事件的LX0609-06-03-03（以及阳性且有分析或处置时的LX0609-06-03-04）均应引用该病程并判为present，不得仅匹配其中一瓶而漏判另一瓶。LX0609-06-03-04必须确认处置针对同一培养事件的标本/菌种/药敏或该报告，明确写的是另一种标本（如导管尖端培养）的处置不得引用；既复述阳性影像结论又给出考虑、计划或处理时，该事件的LX0609-06-01-04和LX0609-06-01-05都为present；既复述培养结果又据敏感性调整用药时，该事件的LX0609-06-03-03和LX0609-06-03-04都为present。
 unknown只用于材料自身含混或互相冲突；完整投影里单纯未找到匹配病程应为absent。
 逐规则决策表（每条都必须独立作答）：LX0609-06-01-02只看检查前原因；LX0609-06-01-04只看报告结果是否记录；LX0609-06-01-05只看阳性影像是否分析；LX0609-06-03-03只看培养结果是否记录；LX0609-06-03-04只看阳性菌或药敏是否被分析/处置。若同一 COURSE_DOC 同时满足多条，可为多条重复引用；不得因某一条不适用而省略其他条。
 当唯一目标 EVENT_DOC 和 COURSE_DOC 已明确对应上述事实时，填写 applicable+present 并引用该 COURSE_DOC 的位置；没有匹配病程且材料完整时填写 applicable+absent。unknown 不是默认答案：只在文本确实含混、冲突，或无法把文字与本次唯一事件关联时使用。
@@ -1655,15 +1689,6 @@ unknown只用于材料自身含混或互相冲突；完整投影里单纯未找�
 {prompt_context}
 只输出严格JSON。必须将下方骨架逐项填成最终值：facts绝不能是空数组；{output_scope_instruction}；即使无法判断也必须保留该条并填写unknown，不能省略字段或规则。不得增加其他字段、解释、Markdown或代码块：
 {json.dumps(output_skeleton, ensure_ascii=False, separators=(",", ":"))}"""
-
-
-def _response_text(response: Mapping[str, Any]) -> str:
-    choices = response.get("choices")
-    if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
-        message = choices[0].get("message")
-        if isinstance(message, Mapping):
-            return str(message.get("content") or "")
-    return str(response.get("content") or response.get("text") or "")
 
 
 def _decode_exam_lab_fact_payload(

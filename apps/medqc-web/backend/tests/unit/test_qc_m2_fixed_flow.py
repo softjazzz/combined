@@ -134,12 +134,12 @@ async def test_cancel_and_generation_fence_prevent_late_execution(m2_store) -> N
     stale_delivery = FakeDelivery(body=outbox.payload)
 
     with sessions.begin() as session:
-        next_generation = repository.advance_generation(
-            session,
-            job_id=job_id,
-            expected_generation=dispatch.generation,
+        session.execute(
+            update(repository.dispatch_table)
+            .where(repository.dispatch_table.c.job_id == job_id)
+            .values(generation=2)
         )
-        assert next_generation == 2
+        repository.ensure_due_delivery(job_id, 2, target="main", session=session)
         assert not repository.transition_dispatch(
             job_id=job_id,
             generation=1,

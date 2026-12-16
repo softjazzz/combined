@@ -116,7 +116,7 @@ SYNTHETIC_PARITY_CASES: list[tuple[str, dict[str, Any], set[str], dict[str, tupl
         },
         set(),
         {
-            "LX0609-06-04-01": ("applicable", "sufficient", "defect", "threshold_exceeded", 2),
+            "LX0609-06-04-01": ("unknown", "data_gap", "unknown", "linkage_unresolved", 2),
             "LX0609-06-04-02": ("applicable", "sufficient", "satisfied", "requirement_satisfied", 2),
         },
     ),
@@ -127,7 +127,7 @@ SYNTHETIC_PARITY_CASES: list[tuple[str, dict[str, Any], set[str], dict[str, tupl
             "labtest_item_report": (_lab("R3", "血钾", "2.8", "PL", "2026-06-01 08:00:00"),),
             "crisis_value_record": (),
             "daily_course_record": (
-                _course("C3", "2026-06-01 09:00:00", "日常病程记录", "检验报危急值血钾：2.8 mmol/L，立即予以10%氯化钾静脉补钾并复查电解质。"),
+                _course("C3", "2026-06-01 09:00:00", "危急值处理记录", "检验报危急值血钾：2.8 mmol/L，立即予以10%氯化钾静脉补钾并复查电解质。"),
             ),
             "senior_course_record": (),
             "evaluation_context.horizon": HORIZON_MATURE,
@@ -152,7 +152,7 @@ SYNTHETIC_PARITY_CASES: list[tuple[str, dict[str, Any], set[str], dict[str, tupl
         },
         set(),
         {
-            "LX0609-06-04-01": ("applicable", "sufficient", "defect", "threshold_exceeded", 1),
+            "LX0609-06-04-01": ("unknown", "data_gap", "unknown", "source_empty", 1),
             "LX0609-06-04-02": ("applicable", "sufficient", "defect", "required_document_missing", 1),
         },
     ),
@@ -170,7 +170,7 @@ SYNTHETIC_PARITY_CASES: list[tuple[str, dict[str, Any], set[str], dict[str, tupl
         },
         set(),
         {
-            "LX0609-06-04-01": ("applicable", "sufficient", "defect", "threshold_exceeded", 1),
+            "LX0609-06-04-01": ("unknown", "data_gap", "unknown", "source_empty", 1),
             "LX0609-06-04-02": ("applicable", "sufficient", "defect", "required_document_missing", 1),
         },
     ),
@@ -181,7 +181,7 @@ SYNTHETIC_PARITY_CASES: list[tuple[str, dict[str, Any], set[str], dict[str, tupl
             "labtest_item_report": (_lab("R6", "血钾", "6.7", "PH", "2026-06-01 15:00:00"),),
             "crisis_value_record": (),
             "daily_course_record": (
-                _course("C6", "2026-06-01 15:28:00", "日常病程记录", "血钾 6.7。初报时尚未处理。15:28 已针对本次完成心电图复查及病情评估。"),
+                _course("C6", "2026-06-01 15:28:00", "危急值处理记录", "血钾 6.7。初报时尚未处理。15:28 已针对本次完成心电图复查及病情评估。"),
             ),
             "senior_course_record": (),
             "evaluation_context.horizon": HORIZON_MATURE,
@@ -205,14 +205,14 @@ SYNTHETIC_PARITY_CASES: list[tuple[str, dict[str, Any], set[str], dict[str, tupl
             ),
             "crisis_value_record": (),
             "daily_course_record": (
-                _course("C7", "2026-06-01 12:30:00", "日常病程记录", "08:00血钾2.8已予补钾治疗；另测血糖6.7 mmol/L。"),
+                _course("C7", "2026-06-01 12:30:00", "危急值处理记录", "08:00血钾2.8已予补钾治疗；另测血糖6.7 mmol/L。"),
             ),
             "senior_course_record": (),
             "evaluation_context.horizon": HORIZON_MATURE,
         },
         set(),
         {
-            "LX0609-06-04-01": ("applicable", "sufficient", "defect", "threshold_exceeded", 3),
+            "LX0609-06-04-01": ("unknown", "data_gap", "unknown", "source_empty", 3),
             "LX0609-06-04-02": ("applicable", "sufficient", "defect", "required_document_missing", 3),
         },
     ),
@@ -383,21 +383,45 @@ async def test_critical_value_family_matches_native_executor_verdict_reason_and_
 ) -> None:
     snapshot, materials = _session(sources, unavailable_sources=unavailable)
 
+    import json
+
+    class _ParityStubClient:
+        def __init__(self, payload):
+            self.payload = payload
+
+        async def generate(self, prompt, **kwargs):
+            return {"choices": [{"message": {"content": json.dumps({"results": self.payload}, ensure_ascii=False)}}]}
+
+    course_match_stubs = {
+        "03_timely_via_course_record_only": [
+            {"event_id": "E1", "status": "matched", "doc_id": "D1", "evidence_quote": "血钾：2.8 mmol/L"},
+        ],
+        "06_negated_then_executed_same_course": [
+            {"event_id": "E1", "status": "matched", "doc_id": "D1", "evidence_quote": "血钾 6.7"},
+        ],
+        "07_cross_report_isolation_two_events": [
+            {"event_id": "E1", "status": "matched", "doc_id": "D1", "evidence_quote": "08:00血钾2.8已予补钾治疗"},
+            {"event_id": "E2", "status": "not_found", "doc_id": "", "evidence_quote": ""},
+        ],
+    }
+    stub_payload = course_match_stubs.get(case_name)
     full_res = await ned.execute_luxian_0609_native_extended_document_rules(
         rule_ids=CRITICAL_VALUE_RULE_IDS,
         decision_rule_ids=CRITICAL_VALUE_RULE_IDS,
         evidence_snapshot=snapshot,
         evidence_materials=materials,
+        llm_client=_ParityStubClient(stub_payload) if stub_payload is not None else None,
     )
     horizon_rows, horizon_error = family_runtime.source_rows(
         materials, "evaluation_context.horizon"
     )
-    direct = cvf.execute_critical_value_family(
+    direct = await cvf.execute_critical_value_family(
         rule_ids=CRITICAL_VALUE_RULE_IDS,
         evidence_snapshot=snapshot,
         evidence_materials=materials,
         horizon_rows=horizon_rows,
         horizon_error=horizon_error,
+        llm_client=_ParityStubClient(stub_payload) if stub_payload is not None else None,
     )
 
     assert full_res.decisions == direct.decisions
@@ -548,18 +572,41 @@ async def test_critical_value_cross_report_evidence_refs_bind_exact_documents() 
         ),
         "crisis_value_record": (),
         "daily_course_record": (
-            _course("C7-MATCH", "2026-06-01 12:30:00", "日常病程记录", "08:00血钾2.8已予补钾治疗；另测血糖6.7 mmol/L。"),
+            _course("C7-MATCH", "2026-06-01 12:30:00", "危急值处理记录", "08:00血钾2.8已予补钾治疗；另测血糖6.7 mmol/L。"),
             _course("C7-UNRELATED", "2026-06-01 13:00:00", "日常病程记录", "患者一般情况可，继续目前治疗。"),
         ),
         "senior_course_record": (),
         "evaluation_context.horizon": HORIZON_MATURE,
     }
+    import json
+
+    class _CrossStub:
+        async def generate(self, prompt, **kwargs):
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "results": [
+                                        {"event_id": "E1", "status": "matched", "doc_id": "D1", "evidence_quote": "08:00血钾2.8已予补钾治疗"},
+                                        {"event_id": "E2", "status": "not_found", "doc_id": "", "evidence_quote": ""},
+                                    ]
+                                },
+                                ensure_ascii=False,
+                            )
+                        }
+                    }
+                ]
+            }
+
     snapshot, materials = _session(sources)
     res = await ned.execute_luxian_0609_native_extended_document_rules(
         rule_ids=CRITICAL_VALUE_RULE_IDS,
         decision_rule_ids=CRITICAL_VALUE_RULE_IDS,
         evidence_snapshot=snapshot,
         evidence_materials=materials,
+        llm_client=_CrossStub(),
     )
 
     ref_to_doc_id: dict[str, str] = {}
@@ -570,7 +617,7 @@ async def test_critical_value_cross_report_evidence_refs_bind_exact_documents() 
     by_rule = {item.rule_id: item for item in res.decisions}
     for rule_id in CRITICAL_VALUE_RULE_IDS:
         decision = by_rule[rule_id]
-        assert decision.qc_direction.value == "defect"
+        assert decision.qc_direction.value == ("unknown" if rule_id == "LX0609-06-04-01" else "defect")
         cited_doc_ids = {ref_to_doc_id[ref] for ref in decision.fact_refs}
         assert cited_doc_ids == {"lab-R7A", "lab-R7B", "C7-MATCH"}
         assert "C7-UNRELATED" not in cited_doc_ids

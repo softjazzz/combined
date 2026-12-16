@@ -768,3 +768,164 @@ async def test_05_01_06_control_remains_isolated_from_05_01_04_fix(
     assert stub_auth.call_count == 1  # 第二次命中冻结缓存
     assert reduced_sp_legacy.final_state == "compliant"
     assert reduced_sp_auto.final_state == "compliant"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol_mode", ["legacy", "cdm_auto_v1"])
+@pytest.mark.parametrize("late", [False, True])
+async def test_material_review_specimen_binds_exact_sources_without_inferring_omission(protocol_mode, late):
+    from app.services.material_review import material_review
+
+    sample = dict(_pre_drug_culture_rows()[0])
+    if late:
+        sample.update(request_datetime="2026-06-02 14:00:00", sample_datetime="2026-06-02 15:00:00")
+    with material_review():
+        raw, reduced, display = await _run_rule(RULE_056, {
+            "inpat_registration": BASE_REG,
+            "inpat_drug_order": _linezolid_caspofungin_orders(),
+            "labtest_master": (sample,),
+            "evaluation_context.horizon": BASE_HORIZON,
+        }, protocol_mode=protocol_mode)
+    assert len(set(raw.fact_refs)) == 3
+    assert reduced.final_state == ("data_gap" if late else "compliant")
+    assert (display is None) == late
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,when,expected", [
+    ("已作废", "2026-06-02 09:30:00", "data_gap"),
+    ("有效", "2026-06-04 09:30:00", "data_gap"),
+    ("有效", "2026-06-02 09:30:00", "compliant"),
+])
+async def test_material_review_special_approval_only_uses_valid_timely_support(
+    status, when, expected, monkeypatch, tmp_path,
+):
+    from app.services.material_review import material_review
+
+    monkeypatch.setenv("LUXIAN_0609_ANTIMICROBIAL_FREEZE_DIR", str(tmp_path))
+    quote = "同意使用特殊级抗菌药物美罗培南抗感染治疗。"
+    stub = _StubSpecialApprovalClient({"美罗培南": quote})
+    with material_review():
+        _, reduced, _ = await _run_rule(RULE_058, {
+            "inpat_registration": BASE_REG,
+            "inpat_drug_order": (_drug_order("ord-sp", "注射用美罗培南", "2026-06-02 10:00:00"),),
+            "consultation_record": ({
+                "document_id": "consult-auth", "record_time": when, "document_status": status,
+                "document_title": "感染科会诊记录", "record_content": f"感染科李主任医师会诊意见：{quote}",
+            },),
+            "evaluation_context.horizon": BASE_HORIZON,
+        }, protocol_mode="legacy", llm_client=stub)
+    assert reduced.final_state == expected
+    assert stub.call_count == int(status != "已作废")
+    if status == "有效" and expected == "data_gap":
+        from app.services.luxian_0609.customer_renderer import render_luxian_0609_customer_result
+
+        result = render_luxian_0609_customer_result(decision=reduced)
+        assert result["reason_code"] == "positive_assertion_not_explicit"
+        assert "已见用药24小时后" in result["evidence"]
+        assert "超出" not in result["suggestion"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("daily_available", [False, True])
+async def test_material_review_effect_clinical_record_combines_daily_and_senior_once(
+    daily_available, monkeypatch, tmp_path,
+):
+    from app.services.material_review import material_review
+    from antimicrobial_effect_test_support import FrozenAntimicrobialEffectClient
+
+    monkeypatch.setenv("LUXIAN_0609_ANTIMICROBIAL_FREEZE_DIR", str(tmp_path))
+    rows = ({"document_id": "E1", "record_time": "2026-06-04 10:00:00",
+             "record_content": "美罗培南疗效评价：有效；安全性评价：未见药物不良反应。"},)
+    with material_review():
+        raw, reduced, display = await _run_rule("LX0609-05-01-03", {
+            "inpat_registration": BASE_REG,
+            "inpat_drug_order": (_drug_order("ord-sp", "注射用美罗培南", "2026-06-02 10:00:00"),),
+            "daily_course_record": rows if daily_available else (),
+            "senior_course_record": rows,
+            "evaluation_context.horizon": BASE_HORIZON,
+        }, source_states={} if daily_available else {"daily_course_record": "unavailable"},
+           protocol_mode="cdm_auto_v1", llm_client=FrozenAntimicrobialEffectClient())
+    assert reduced.final_state == "compliant"
+    assert display["effect_evaluation_intervals"] == [48.0]
+    assert len(set(raw.fact_refs)) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,expected", [
+    ("撤回", "not_applicable"), ("已撤回", "not_applicable"), ("已撤销", "not_applicable"),
+    ("已作废", "not_applicable"), ("未执行", "not_applicable"),
+    ("停止", "compliant"), ("已停止", "compliant"), ("已停用", "compliant"),
+])
+async def test_effect_withdrawn_order_does_not_trigger_evaluation(status, expected, monkeypatch, tmp_path):
+    from test_qc_poc_material_to_verdict import EFFECT, SemanticDouble, course_rows, exercise
+
+    monkeypatch.setenv("LUXIAN_0609_ANTIMICROBIAL_FREEZE_DIR", str(tmp_path))
+    rows = course_rows("C01")
+    rows["inpat_drug_order"][0]["order_status"] = status
+    client = SemanticDouble("C01")
+    result = (await exercise((EFFECT,), rows, client))[EFFECT]
+    assert result["status"] == expected
+    assert len(client.prompts) == int(expected == "compliant")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gap,expected", [
+    ("sample", "无法确认病原学标本采样时间"),
+    ("order", "无法确认重点抗菌药物首次用药起点"),
+    ("conflict", "申请在用药前，采样在用药后"),
+    ("late", "仅见用药后的病原学采样"),
+])
+async def test_05_01_04_gap_identifies_time_without_substituting_request(gap, expected):
+    from app.services.material_review import material_review
+    from app.services.luxian_0609.customer_renderer import render_luxian_0609_customer_result
+
+    orders = _linezolid_caspofungin_orders()
+    if gap == "order":
+        orders[0].update(planned_start_datetime=None, prescribed_datetime=None, order_datetime=None)
+    row = {
+        "test_id": "T1", "labtest_subject": "血培养",
+        "request_datetime": "2026-06-02 13:00:00" if gap == "late" else "2026-06-02 08:00:00",
+        "sample_datetime": "" if gap == "sample" else "2026-06-02 14:00:00",
+    }
+    with material_review():
+        _, reduced, _ = await _run_rule(RULE_056, {
+            "inpat_registration": BASE_REG,
+            "inpat_drug_order": orders,
+            "labtest_master": (row,),
+            "evaluation_context.horizon": BASE_HORIZON,
+        }, protocol_mode="cdm_auto_v1")
+    assert reduced.final_state == "data_gap"
+    result = render_luxian_0609_customer_result(decision=reduced)
+    assert expected in result["findings"]
+    from app.services.luxian_0609.customer_renderer import data_gap_customer_message
+    assert data_gap_customer_message(
+        rule_id=RULE_056, reason_code=reduced.reason_code, missing_sources=[]
+    ) == result["evidence"]
+    assert "缺少重点抗菌药物医嘱开立时间或病原学送检申请时间" not in str(result)
+
+
+@pytest.mark.asyncio
+async def test_05_01_06_real_candidate_limit_does_not_claim_late_special_approval(monkeypatch):
+    from app.services.material_review import material_review
+    from app.services.luxian_0609.customer_renderer import render_luxian_0609_customer_result
+    from app.services.luxian_0609.extended_document import antimicrobial_order_reason
+
+    monkeypatch.setattr(antimicrobial_order_reason, "MAX_DOCUMENTS", 1)
+    quote = "同意使用特殊级抗菌药物美罗培南抗感染治疗。"
+    stub = _StubSpecialApprovalClient({"美罗培南": quote})
+    with material_review():
+        _, reduced, _ = await _run_rule(RULE_058, {
+            "inpat_registration": BASE_REG,
+            "inpat_drug_order": (_drug_order("ord-sp", "注射用美罗培南", "2026-06-02 10:00:00"),),
+            "consultation_record": tuple({
+                "document_id": f"consult-{n}", "record_time": f"2026-06-02 09:{n}0:00",
+                "document_title": "感染科会诊记录", "record_content": f"感染科李主任医师会诊意见：{quote}",
+            } for n in (1, 2)),
+            "evaluation_context.horizon": BASE_HORIZON,
+        }, protocol_mode="cdm_auto_v1", llm_client=stub)
+    result = render_luxian_0609_customer_result(decision=reduced)
+    assert result["reason_code"] == "candidate_scope_incomplete"
+    assert "超过单次核对上限" in result["evidence"]
+    assert "24小时后" not in result["evidence"]
+    assert stub.call_count == 0

@@ -2,6 +2,14 @@
 
 from __future__ import annotations
 
+from .evidence_material import timeline_documents as _documents
+from .model_io import (
+    model_usage as _usage,
+    parse_is_compliant as _parse_is_compliant,
+    render_rule_prompt as _prompt,
+)
+from .source_registry import allowed_source_keys as _typed_binding_source_keys
+from ..material_review import material_review_active
 from ..llm_token_budget import budget_guarded_executor
 
 from dataclasses import dataclass, replace
@@ -23,9 +31,7 @@ from .preop_discussion_rescue_verification import (
 )
 from .surgery_document_result_mapping import _VISIT_FIELDS
 from .decision_model import (
-    ApplicabilityState,
-    EvidenceState,
-    QcDirection,
+    DecisionDimensions,
     RuleDecision,
 )
 from .evidence_material import (
@@ -57,13 +63,12 @@ from .surgery_event_association import (
     summary_surgery_name_from_row,
     summary_planned_surgery_time_from_row,
 )
-from .surgery_applicability import resolve_surgery_applicability
-from .surgery_procedure_catalog import catalog_surgery_state, normalize_surgery_level
-from .source_registry import (
-    resolve_luxian_0609_controlled_fact_source_keys,
-    resolve_luxian_0609_decision_support_source_keys,
-    resolve_luxian_0609_rule_sources,
+from .surgery_applicability import (
+    conflicting_surgery_keys,
+    resolve_surgery_applicability,
+    surgery_document_issue,
 )
+from .surgery_procedure_catalog import catalog_surgery_state
 
 
 SURGERY_DOCUMENT_RULE_IDS = (
@@ -166,7 +171,6 @@ _MAX_ROWS_PER_SOURCE = 6
 _MAX_ROW_CHARS = 1800
 _MAX_CONTEXT_CHARS = 14000
 _MIN_SUBSTANTIVE_CHARS = 16
-_MAPPING_LINE_PATTERN = re.compile(r"^.*(?:主执行规则|映射执行规则).*$", re.MULTILINE)
 _PLACEHOLDER_PATTERN = re.compile(
     r"^(?:无|暂无|空|空白|待填|未填|模板|空模板|\[\]|\{\}|-)+$",
     re.IGNORECASE,
@@ -226,18 +230,6 @@ class _SurgeryDocumentOutcome:
     exact_fact_refs: bool = False
 
 
-def _typed_binding_source_keys(rule_id: str) -> frozenset[str]:
-    entries = resolve_luxian_0609_rule_sources((rule_id,))[rule_id]
-    return frozenset(
-        {
-            *(entry.document_type for entry in entries),
-            *(source_key for entry in entries for source_key in entry.source_keys),
-            *resolve_luxian_0609_controlled_fact_source_keys((rule_id,)),
-            *resolve_luxian_0609_decision_support_source_keys((rule_id,)),
-        }
-    )
-
-
 def _typed_decision_from_outcome(
     *,
     outcome: _SurgeryDocumentOutcome,
@@ -255,50 +247,37 @@ def _typed_decision_from_outcome(
         raise ValueError("typed surgery document decision requires evidence refs")
 
     if outcome.status == "compliant":
-        dimensions = (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.SATISFIED,
-            "requirement_satisfied",
-        )
+        dimensions = (*DecisionDimensions.SATISFIED, "requirement_satisfied")
     elif outcome.status == "non_compliant":
         dimensions = (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.DEFECT,
-            (
-                "defect_proven"
-                if outcome.reason_code == "preop_summary_blank"
-                else "required_document_missing"
-                if outcome.reason_code
-                in {
-                    "preop_summary_missing",
-                    "anesthesia_consent_missing",
-                    "anesthesia_visit_missing",
-                    "anesthesia_record_missing",
-                    "preop_discussion_missing",
-                }
-                else "requirement_violated"
-            ),
+            *DecisionDimensions.DEFECT,
+            "defect_proven"
+            if outcome.reason_code == "preop_summary_blank"
+            else "required_document_missing"
+            if outcome.reason_code
+            in {
+                "preop_summary_missing",
+                "anesthesia_consent_missing",
+                "anesthesia_visit_missing",
+                "anesthesia_record_missing",
+                "preop_discussion_missing",
+            }
+            else "requirement_violated",
         )
     elif outcome.status == "not_applicable":
         dimensions = (
-            ApplicabilityState.NOT_APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.UNKNOWN,
-            (
-                "eligibility_not_met"
-                if outcome.reason_code
-                in {
-                    "anesthesia_visit_absent",
-                    "local_anesthesia_exception",
-                    "emergency_rescue_exception",
-                    "endoscopic_procedure_exception",
-                }
-                else "evaluation_window_not_mature"
-                if outcome.reason_code == "evaluation_window_not_mature"
-                else "performed_event_absent"
-            ),
+            *DecisionDimensions.NOT_APPLICABLE,
+            "eligibility_not_met"
+            if outcome.reason_code
+            in {
+                "anesthesia_visit_absent",
+                "local_anesthesia_exception",
+                "emergency_rescue_exception",
+                "endoscopic_procedure_exception",
+            }
+            else "evaluation_window_not_mature"
+            if outcome.reason_code == "evaluation_window_not_mature"
+            else "performed_event_absent",
         )
     elif outcome.status == "data_gap":
         controlled_reason = (
@@ -319,16 +298,17 @@ def _typed_decision_from_outcome(
                 "source_truncated",
                 "required_field_missing",
                 "authoritative_time_missing",
+                "authoritative_time_conflict",
+                "positive_assertion_not_explicit",
                 "association_failed",
                 "applicability_source_gap",
             }
             else None
         )
         dimensions = (
-            ApplicabilityState.UNKNOWN,
-            EvidenceState.DATA_GAP,
-            QcDirection.UNKNOWN,
-            controlled_reason or (
+            *DecisionDimensions.MISSING,
+            controlled_reason
+            or (
                 "source_unavailable"
                 if "source" in outcome.reason_code
                 else "applicability_source_gap"
@@ -336,14 +316,10 @@ def _typed_decision_from_outcome(
         )
     elif outcome.status == "technical_error":
         dimensions = (
-            ApplicabilityState.ERROR,
-            EvidenceState.TECHNICAL_ERROR,
-            QcDirection.UNKNOWN,
-            (
-                outcome.reason_code
-                if outcome.reason_code in _PASSTHROUGH_TECHNICAL_REASONS
-                else "snapshot_mismatch"
-            ),
+            *DecisionDimensions.ERROR,
+            outcome.reason_code
+            if outcome.reason_code in _PASSTHROUGH_TECHNICAL_REASONS
+            else "snapshot_mismatch",
         )
     else:
         raise ValueError("unsupported surgery document final state")
@@ -358,22 +334,17 @@ def _typed_decision_from_outcome(
         reason_code=reason_code,
         fact_refs=refs,
         evaluator_version=_TYPED_EVALUATOR_VERSION,
+        affirmative_applicability=(
+            outcome.rule_id == "LX0609-04-04-03"
+            and outcome.reason_code == "local_anesthesia_exception"
+            and outcome.exact_fact_refs and bool(outcome.fact_refs)
+        ),
         confidence=None,
     )
 
 
 def _clean(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
-
-
-def _documents(evidence_payload: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
-    if not isinstance(evidence_payload, Mapping):
-        return None
-    timeline = evidence_payload.get("programmatic_timeline")
-    if not isinstance(timeline, Mapping):
-        return None
-    documents = timeline.get("documents")
-    return documents if isinstance(documents, Mapping) else None
 
 
 def _timeline_facts(evidence_payload: Mapping[str, Any] | None) -> Sequence[Any] | None:
@@ -564,6 +535,12 @@ def _typed_source_gate(
         return _SurgeryDocumentOutcome(
             rule_id, "technical_error", "source_query_error", "program"
         )
+    if (
+        rule_id in {"LX0609-04-01-01", "LX0609-04-04-03"}
+        and material_review_active()
+        and observation.completeness is SourceCompleteness.TRUNCATED
+    ):
+        return _SurgeryDocumentOutcome(rule_id, "data_gap", "source_truncated", "program")
     if (
         observation.query_state is QueryStatus.UNAVAILABLE
         or observation.completeness is SourceCompleteness.UNPROVEN
@@ -2465,6 +2442,145 @@ def _anesthesia_surgery_begin_time(row: Mapping[str, Any]) -> tuple[datetime | N
     return (next(iter(values)), False) if len(values) == 1 else (None, bool(values))
 
 
+def _anesthesia_conflicts_with_procedure(
+    procedure: Mapping[str, Any], record: Mapping[str, Any]
+) -> bool:
+    """只比对双方明示的手术时间，麻醉结束时间不等于手术结束时间。"""
+    if conflicting_surgery_keys(procedure, record):
+        return True
+    begin, conflict = _anesthesia_surgery_begin_time(record)
+    expected, expected_conflict = _anesthesia_surgery_begin_time(procedure)
+    if conflict or expected_conflict or (begin and expected and begin != expected):
+        return True
+    ends = {
+        _visit_datetime(value)
+        for row in (record, procedure)
+        for key in ("surgery_end_time", "surgery_end_datetime")
+        if _clean(value := row.get(key))
+    }
+    if None in ends or len(ends) > 1:
+        return True
+    end = next(iter(ends), None)
+    start = expected or begin
+    return start is not None and end is not None and end < start
+
+
+def _sample_confirms_local_anesthetic(
+    procedure: Mapping[str, Any], record: Mapping[str, Any],
+) -> bool:
+    """单台局麻另附麻醉单时，要求同一手术时点、无冲突并有独立方式证据。"""
+    from ..material_review import submitted_sample_has_sources
+
+    if not submitted_sample_has_sources("surgery_record", "anesthesia_record"):
+        return False
+    if surgery_document_issue((record,), require_body=True) or _anesthesia_conflicts_with_procedure(procedure, record):
+        return False
+    begin, _ = _anesthesia_surgery_begin_time(procedure)
+    if begin is None or begin != _anesthesia_surgery_begin_time(record)[0]:
+        return False
+    methods = {_clean(record.get(field)) for field in ("anesthesia_method", "method")}
+    methods.update(_ANESTHESIA_METHOD_LABEL_PATTERN.findall(_clean(record.get("record_content"))))
+    methods.discard("")
+    return bool(methods) and methods <= _LOCAL_ANESTHESIA_VALUES
+
+
+def _single_anesthesia_record_method(row: Mapping[str, Any]) -> str:
+    """提取单份麻醉记录单的唯一明确麻醉方式；缺项或冲突返回空串。"""
+    for field in ("anesthesia_method", "method"):
+        value = _clean(row.get(field))
+        if value and not _STRUCTURED_ABSENT_VALUE_PATTERN.fullmatch(value):
+            return value
+    labeled = {
+        _clean(value)
+        for value in _ANESTHESIA_METHOD_LABEL_PATTERN.findall(_clean(row.get("record_content")))
+        if _clean(value) and not _STRUCTURED_ABSENT_VALUE_PATTERN.fullmatch(_clean(value))
+    }
+    return next(iter(labeled)) if len(labeled) == 1 else ""
+
+
+def _typed_038_anesthesia_only_multi_session_outcome(
+    *,
+    anesthetics: Sequence[Mapping[str, Any]],
+    snapshot: Luxian0609EvidenceSnapshot,
+    materials: Luxian0609EvidenceMaterialStore,
+) -> _SurgeryDocumentOutcome | None:
+    """04-04-03 在 surgery_record 为空且存在多份独立麻醉记录单时的严格多台次核验。
+
+    仅在同时满足全部确定性硬边界时放行：
+    1. 每份麻醉记录均已通过文书身份、有效性、完整性与正文校验；
+    2. 每份麻醉记录均具唯一无冲突手术开始时间，且各份开始时间互不相同（明确指向不同台次）；
+    3. 每份麻醉记录均具明确无歧义的麻醉方式；
+    4. 按材料核查时，副本中不存在未被上述麻醉记录覆盖的 ``surgery_application`` 或 ``surgery_safecheck_record``。
+    """
+    rule_id = "LX0609-04-04-03"
+    begins: list[datetime] = []
+    methods: list[str] = []
+    doc_ids: set[str] = set()
+    for row in anesthetics:
+        begin, conflict = _anesthesia_surgery_begin_time(row)
+        if conflict or begin is None:
+            return None
+        method = _single_anesthesia_record_method(row)
+        if not method:
+            return None
+        begins.append(begin)
+        methods.append(method)
+        doc_id = _clean(row.get("document_id") or row.get("id"))
+        if doc_id:
+            doc_ids.add(doc_id)
+    if len(set(begins)) != len(anesthetics):
+        return None
+
+    from .. import case_material_snapshot as material
+
+    state = material.current()
+    if state:
+        tables = state.get("tables") or {}
+        if tables.get("surgery_application"):
+            return None
+        begin_set = set(begins)
+        for sc in tables.get("surgery_safecheck_record") or ():
+            if not isinstance(sc, Mapping):
+                return None
+            sc_id = _clean(sc.get("document_id") or sc.get("id"))
+            if sc_id and sc_id in doc_ids:
+                continue
+            sc_begin, sc_conflict = _anesthesia_surgery_begin_time(sc)
+            if sc_conflict or sc_begin is None or sc_begin not in begin_set:
+                return None
+
+    local_flags = [_is_local_anesthesia_method(method) for method in methods]
+    refs = _typed_document_refs(
+        materials=materials,
+        snapshot=snapshot,
+        source_key="anesthesia_record",
+    )
+    if len(set(refs)) != len(anesthetics):
+        return None
+    if all(local_flags):
+        return _SurgeryDocumentOutcome(
+            rule_id,
+            "not_applicable",
+            "local_anesthesia_exception",
+            "program",
+            fact_refs=refs,
+            exact_fact_refs=True,
+        )
+    return _SurgeryDocumentOutcome(
+        rule_id,
+        "compliant",
+        "anesthesia_record_present",
+        "program",
+        {
+            "verification_kind": "anesthesia_record_present",
+            "performed_anesthesia_confirmed": True,
+            "checked_sources": ["anesthesia_record"],
+        },
+        fact_refs=refs,
+        exact_fact_refs=True,
+    )
+
+
 def _typed_038_session_outcome(
     materials: Luxian0609EvidenceMaterialStore | None,
 ) -> _SurgeryDocumentOutcome | None:
@@ -2524,6 +2640,8 @@ def _typed_038_session_outcome(
             if business_match and begin is not None and not time_match:
                 return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
             if business_match or time_match:
+                if material_review_active() and all(_anesthesia_conflicts_with_procedure(item, row) for item in group):
+                    return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
                 candidates.add(index)
         if len(candidates) == 1:
             covered.update(candidates)
@@ -2533,6 +2651,8 @@ def _typed_038_session_outcome(
         elif candidates or begin is None:
             return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
     missing = bool(required - covered)
+    if missing and material_review_active():
+        return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
     kind = "anesthesia_record_missing" if missing else "anesthesia_record_present"
     return _SurgeryDocumentOutcome(
         rule_id, "non_compliant" if missing else "compliant", kind, "program",
@@ -2585,6 +2705,63 @@ def _typed_terminal_outcome(
         if blocker is not None:
             return blocker
     if rule_id == "LX0609-04-04-03":
+        if material_review_active() and materials is not None:
+            procedures = tuple(materials.rows("surgery_record"))
+            anesthetics = tuple(materials.rows("anesthesia_record"))
+            if procedures:
+                applicability = resolve_surgery_applicability(
+                    snapshot=snapshot, materials=materials, observed_material=True,
+                )
+                if not applicability.is_performed_surgery:
+                    return _SurgeryDocumentOutcome(rule_id, applicability.state, applicability.reason_code, "program")
+                # 只有每台已实施手术都明确为单纯局麻时，才无需另取麻醉单。
+                # 术式、台次和文书身份已由上面的适用性校验核对。
+                paired_local = (
+                    len(procedures) == len(anesthetics) == 1
+                    and _sample_confirms_local_anesthetic(procedures[0], anesthetics[0])
+                )
+                if (not anesthetics or paired_local) and all(
+                    _clean(row.get("anesthesia_method")) in _LOCAL_ANESTHESIA_VALUES
+                    for row in procedures
+                ):
+                    for row in procedures:
+                        labels = _ANESTHESIA_METHOD_LABEL_PATTERN.findall(_clean(row.get("record_content")))
+                        method, sep, _ = _clean(row.get("surgery_process")).partition("下")
+                        # 术程起首另列“某麻醉方式下”时，两处结构化信息必须一致。
+                        if sep and method.endswith(("麻", "麻醉")):
+                            labels.append(method)
+                        if any(label not in _LOCAL_ANESTHESIA_VALUES for label in labels):
+                            return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
+                    refs = _typed_document_refs(
+                        materials=materials, snapshot=snapshot, source_key="surgery_record",
+                    )
+                    if paired_local:
+                        refs += _typed_document_refs(
+                            materials=materials, snapshot=snapshot, source_key="anesthesia_record",
+                        )
+                    if len(set(refs)) == len(procedures) + len(anesthetics):
+                        return _SurgeryDocumentOutcome(
+                            rule_id, "not_applicable", "local_anesthesia_exception", "program",
+                            fact_refs=refs, exact_fact_refs=True,
+                        )
+            if not procedures and not anesthetics:
+                from .perioperative_trigger_absence import is_verified_non_local_anesthesia_absent
+                if is_verified_non_local_anesthesia_absent(snapshot, materials):
+                    return _SurgeryDocumentOutcome(rule_id, "not_applicable", "performed_anesthesia_absent", "program")
+            if issue := surgery_document_issue(anesthetics, require_body=True):
+                return _SurgeryDocumentOutcome(rule_id, "data_gap", issue, "program")
+            if len(procedures) == len(anesthetics) == 1:
+                procedure, record = procedures[0], anesthetics[0]
+                if _anesthesia_conflicts_with_procedure(procedure, record):
+                    return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
+            if not procedures and len(anesthetics) >= 2:
+                multi_outcome = _typed_038_anesthesia_only_multi_session_outcome(
+                    anesthetics=anesthetics,
+                    snapshot=snapshot,
+                    materials=materials,
+                )
+                if multi_outcome is not None:
+                    return multi_outcome
         session_outcome = _typed_038_session_outcome(materials)
         if session_outcome is not None:
             return session_outcome
@@ -2870,6 +3047,65 @@ def _clean_presurg_body(value: Any) -> str:
     if not candidate or candidate.casefold() in _PRESURG_PLACEHOLDER_VALUES:
         return ""
     return candidate
+
+
+async def _associate_presurg_summaries_to_surgeries_with_fallback(
+    *,
+    summary_rows: Sequence[Mapping[str, Any]],
+    materials: Luxian0609EvidenceMaterialStore,
+    llm_client: SurgeryDocumentLLMClient | None = None,
+) -> tuple[tuple[int, int] | None, int, int, int, int, float]:
+    """逐台关联非空术前小结；全部已实施手术已被术前小结覆盖时，对冗余伴随副本走快路径+兜底 LLM 核验。"""
+    from .preop_summary_companion_matching import (
+        verify_unmatched_preop_summaries_match_covered_events,
+    )
+
+    events, _reason = build_surgery_document_events(materials)
+    if not events:
+        return None, 0, 0, 0, 0, 0.0
+    matched_by_event: dict[int, list[Mapping[str, Any]]] = {}
+    unmatched_rows: list[Mapping[str, Any]] = []
+    for row in summary_rows:
+        if not _clean_presurg_body(row.get("record_content")):
+            continue
+        association = associate_preop_document_to_surgery_event(
+            events=events,
+            procedure_name=summary_surgery_name_from_row(row),
+            record_time=_visit_datetime(authoritative_document_time_value(row)),
+            planned_surgery_time=summary_planned_surgery_time_from_row(row),
+        )
+        if association.state == "matched" and association.event_index is not None:
+            matched_by_event.setdefault(association.event_index, []).append(row)
+        else:
+            unmatched_rows.append(row)
+    if not unmatched_rows:
+        return ((len(events), len(matched_by_event)) if matched_by_event else None), 0, 0, 0, 0, 0.0
+    if len(matched_by_event) < len(events):
+        # 仍有台次未被术前小结覆盖（例如术后补写或无时间多台歧义），严禁放宽。
+        return None, 0, 0, 0, 0, 0.0
+    resolution = await verify_unmatched_preop_summaries_match_covered_events(
+        events=events,
+        matched_rows_by_event=matched_by_event,
+        unmatched_rows=unmatched_rows,
+        llm_client=llm_client,
+    )
+    if resolution.all_confirmed_companions:
+        return (
+            (len(events), len(matched_by_event)),
+            resolution.llm_call_count,
+            resolution.prompt_tokens,
+            resolution.completion_tokens,
+            resolution.total_tokens,
+            resolution.api_time,
+        )
+    return (
+        None,
+        resolution.llm_call_count,
+        resolution.prompt_tokens,
+        resolution.completion_tokens,
+        resolution.total_tokens,
+        resolution.api_time,
+    )
 
 
 def _associate_presurg_summaries_to_surgeries(
@@ -3202,6 +3438,7 @@ async def _typed_029_outcome(
     *,
     snapshot: Luxian0609EvidenceSnapshot,
     materials: Luxian0609EvidenceMaterialStore,
+    llm_client: SurgeryDocumentLLMClient | None = None,
 ) -> tuple[_SurgeryDocumentOutcome, int, int, int, int, float]:
     """029：确认手术事件覆盖后，核对每台手术的术前小结存在性。"""
 
@@ -3209,10 +3446,20 @@ async def _typed_029_outcome(
         snapshot=snapshot,
         materials=materials,
     )
+    observed = material_review_active()
     performed_applicability = resolve_surgery_applicability(
         snapshot=snapshot,
         materials=materials,
+        observed_material=observed,
     )
+    # 术前小结的适用条件包括有效手术医嘱。只有医嘱时可确认已见小结，但不推断实施或缺陷。
+    if observed and not performed_applicability.is_performed_surgery and order_state != "technical_error" and (
+        order_state != "applicable" or performed_applicability.reason_code not in {"source_empty", "source_unavailable"}
+    ):
+        return (_SurgeryDocumentOutcome(
+            "LX0609-04-01-01", performed_applicability.state,
+            performed_applicability.reason_code, "program", fact_refs=order_refs,
+        ), 0, 0, 0, 0, 0.0)
     if _only_endoscopic_procedures(materials) and (
         endoscopic_refs := _typed_document_refs(
             materials=materials, snapshot=snapshot, source_key="surgery_record"
@@ -3287,6 +3534,10 @@ async def _typed_029_outcome(
     if target_gate is not None:
         return replace(target_gate, fact_refs=order_refs), 0, 0, 0, 0, 0.0
     if _typed_observation_state(snapshot, "presurg_summary") == "empty":
+        if observed:
+            return (_SurgeryDocumentOutcome(
+                "LX0609-04-01-01", "data_gap", "source_empty", "program"
+            ), 0, 0, 0, 0, 0.0)
         if not materials.permits_absence("presurg_summary"):
             return (_SurgeryDocumentOutcome("LX0609-04-01-01", "data_gap",
                     "preop_summary_source_unavailable", "program", None, order_refs), 0, 0, 0, 0, 0.0)
@@ -3337,6 +3588,16 @@ async def _typed_029_outcome(
             ),
             0, 0, 0, 0, 0.0,
         )
+    if observed and not performed_triggered:
+        order_count = len(set(order_refs).intersection(snapshot.document_refs))
+        if order_count != 1 or len(summary_rows) != 1:
+            return (_SurgeryDocumentOutcome(
+                "LX0609-04-01-01", "data_gap", "association_failed", "program", None, order_refs,
+            ), 0, 0, 0, 0, 0.0)
+    if observed and (issue := surgery_document_issue(summary_rows, require_body=True)):
+        return (_SurgeryDocumentOutcome(
+            "LX0609-04-01-01", "data_gap", issue, "program"
+        ), 0, 0, 0, 0, 0.0)
     summary_refs = _typed_document_refs(
         materials=materials, snapshot=snapshot, source_key="presurg_summary"
     )
@@ -3361,17 +3622,39 @@ async def _typed_029_outcome(
                 ),
                 0, 0, 0, 0, 0.0,
             )
-    if performed_triggered and performed_event_count is not None and performed_event_count > 1:
-        associated_counts = _associate_presurg_summaries_to_surgeries(
+    if observed and performed_triggered and performed_event_count == 1:
+        components = materials.rows("surgery_record")
+        if any(all(conflicting_surgery_keys(item, row) for item in components) for row in summary_rows):
+            return (_SurgeryDocumentOutcome(
+                "LX0609-04-01-01", "data_gap", "association_failed", "program", None, selected_refs,
+            ), 0, 0, 0, 0, 0.0)
+    # 单台和多台均须校验术前小结归属，术后补写不能仅凭同次住院认定术前已有小结。
+    assoc_calls = assoc_prompt = assoc_completion = assoc_total = 0
+    assoc_api_time = 0.0
+    if performed_triggered and performed_event_count and (observed or performed_event_count > 1):
+        (
+            associated_counts,
+            assoc_calls,
+            assoc_prompt,
+            assoc_completion,
+            assoc_total,
+            assoc_api_time,
+        ) = await _associate_presurg_summaries_to_surgeries_with_fallback(
             summary_rows=summary_rows,
             materials=materials,
+            llm_client=llm_client,
         )
         if associated_counts is not None:
             performed_event_count, associated_summary_count = associated_counts
             if associated_summary_count < performed_event_count:
+                if observed:
+                    return (_SurgeryDocumentOutcome(
+                        "LX0609-04-01-01", "data_gap", "association_failed", "program", None, selected_refs,
+                    ), assoc_calls, assoc_prompt, assoc_completion, assoc_total, assoc_api_time)
                 if not materials.permits_absence("presurg_summary"):
                     return (_SurgeryDocumentOutcome("LX0609-04-01-01", "data_gap",
-                            "preop_summary_source_unavailable", "program", None, selected_refs), 0, 0, 0, 0, 0.0)
+                            "preop_summary_source_unavailable", "program", None, selected_refs),
+                            assoc_calls, assoc_prompt, assoc_completion, assoc_total, assoc_api_time)
                 return (
                     _SurgeryDocumentOutcome(
                         "LX0609-04-01-01",
@@ -3385,7 +3668,7 @@ async def _typed_029_outcome(
                         },
                         selected_refs,
                     ),
-                    0, 0, 0, 0, 0.0,
+                    assoc_calls, assoc_prompt, assoc_completion, assoc_total, assoc_api_time,
                 )
         else:
             # 仅有行数或无法唯一归属的非空小结，不能证明逐台覆盖或逐台缺失。
@@ -3398,7 +3681,7 @@ async def _typed_029_outcome(
                     None,
                     selected_refs,
                 ),
-                0, 0, 0, 0, 0.0,
+                assoc_calls, assoc_prompt, assoc_completion, assoc_total, assoc_api_time,
             )
     if any(_clean_presurg_body(row.get("record_content")) for row in summary_rows):
         return (
@@ -3414,7 +3697,7 @@ async def _typed_029_outcome(
                 },
                 selected_refs,
             ),
-            0, 0, 0, 0, 0.0,
+            assoc_calls, assoc_prompt, assoc_completion, assoc_total, assoc_api_time,
         )
     order_gate = _typed_029_order_only_gate(
         snapshot=snapshot, materials=materials,
@@ -3452,53 +3735,6 @@ def _context(
             seen.add(key)
             parts.append(f"[{source_key}-{index}] {text}")
     return "\n".join(parts)[:_MAX_CONTEXT_CHARS]
-
-
-def _prompt(wrapper: Mapping[str, Any], *, context: str) -> str:
-    custom_prompt = _MAPPING_LINE_PATTERN.sub(
-        "", str(wrapper.get("custom_prompt") or "")
-    )
-    return (
-        custom_prompt.replace("{defect_level}", str(wrapper.get("defect_level") or ""))
-        .replace("{medical_text}", context)
-        .strip()
-    )
-
-
-def _response_text(response: Mapping[str, Any]) -> str:
-    choices = response.get("choices")
-    if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
-        message = choices[0].get("message")
-        if isinstance(message, Mapping):
-            return str(message.get("content") or "")
-    return str(response.get("content") or response.get("text") or "")
-
-
-def _parse_is_compliant(response: Mapping[str, Any]) -> bool | None:
-    cleaned = re.sub(
-        r"<think>[\s\S]*?</think>",
-        "",
-        _response_text(response),
-        flags=re.IGNORECASE,
-    ).strip()
-    match = re.search(r"\{[\s\S]*\}", cleaned)
-    if not match:
-        return None
-    try:
-        payload = json.loads(match.group(0))
-    except (TypeError, ValueError):
-        return None
-    value = payload.get("is_compliant") if isinstance(payload, Mapping) else None
-    return value if isinstance(value, bool) else None
-
-
-def _usage(response: Mapping[str, Any]) -> tuple[int, int, int, float]:
-    usage = response.get("usage")
-    usage = usage if isinstance(usage, Mapping) else {}
-    prompt = int(usage.get("prompt_tokens") or 0)
-    completion = int(usage.get("completion_tokens") or 0)
-    total = int(usage.get("total_tokens") or prompt + completion)
-    return prompt, completion, total, float(response.get("_api_time") or 0.0)
 
 
 def _result(
@@ -3724,6 +3960,29 @@ async def execute_luxian_0609_native_surgery_document_rules(
         total_tokens += preop_content.total_tokens
         api_time += preop_content.api_time
 
+    if (
+        material_review_active()
+        and evidence_snapshot is not None
+        and evidence_materials is not None
+        and {"LX0609-04-01-01", "LX0609-04-04-03"}.intersection(typed_requested)
+    ):
+        from .perioperative_trigger_absence import resolve_perioperative_trigger_absence
+        try:
+            has_surgery_rows = bool(evidence_materials.rows("surgery_record"))
+        except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable):
+            has_surgery_rows = True
+        if not has_surgery_rows:
+            absence = await resolve_perioperative_trigger_absence(
+                snapshot=evidence_snapshot,
+                materials=evidence_materials,
+                llm_client=llm_client,
+            )
+            llm_call_count += absence.llm_call_count
+            prompt_tokens += absence.prompt_tokens
+            completion_tokens += absence.completion_tokens
+            total_tokens += absence.total_tokens
+            api_time += absence.api_time
+
     for rule_id in selected:
         if rule_id in typed_requested:
             if rule_id in preop_content_by_rule_id:
@@ -3745,6 +4004,7 @@ async def execute_luxian_0609_native_surgery_document_rules(
                 ) = await _typed_029_outcome(
                     snapshot=evidence_snapshot,
                     materials=evidence_materials,
+                    llm_client=llm_client,
                 )
                 llm_call_count += calls
                 prompt_tokens += prompt

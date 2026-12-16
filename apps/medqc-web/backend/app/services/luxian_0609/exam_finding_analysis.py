@@ -217,7 +217,8 @@ def _targets(projection: ExamLabTextProjection) -> dict[int, tuple[str, tuple[st
 
 def _course_text(projection: ExamLabTextProjection, ref: str) -> str:
     candidate = (projection.course_candidates or {}).get(ref)
-    return str(candidate[0] if candidate else "")
+    # 先在完整病程语境下脱敏再切分逗号片段，防止“新建S章节:姓名，女，75岁”被切碎后漏脱敏。
+    return redact_luxian_0609_patient_privacy(str(candidate[0] if candidate else ""))
 
 
 def _fragments(text: str, prefix: str, limit: int) -> list[dict[str, str]]:

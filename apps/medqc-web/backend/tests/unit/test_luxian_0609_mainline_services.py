@@ -6721,8 +6721,9 @@ async def _assert_restored_surgery_public_entry(monkeypatch, selected, *, settin
     by_rule = {item["rule_id"]: item for item in result["evaluation_results"]}
     assert set(by_rule) == set(selected)
     for rule_id in executable:
-        assert by_rule[rule_id]["status"] == "not_applicable"
-        assert by_rule[rule_id]["reason_code"] == "performed_event_absent"
+        # 真实入口按本次材料判断，零行不足以证实没有手术。
+        assert by_rule[rule_id]["status"] == "data_gap"
+        assert by_rule[rule_id]["reason_code"] == "source_empty"
     for rule_id in pending:
         assert by_rule[rule_id]["status"] == "not_executed"
         assert by_rule[rule_id]["metadata"]["reason_code"] == "policy_definition_pending"

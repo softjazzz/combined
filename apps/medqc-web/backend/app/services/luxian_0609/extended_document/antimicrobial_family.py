@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+from app.services.material_review import material_review_active, reviewing_material, sample_course_candidates_read
+
 from datetime import date, datetime, timedelta
 import re
 from typing import Any, Mapping, Sequence
@@ -23,6 +25,8 @@ from ..evidence_material import (
 )
 from ..evidence_snapshot import Luxian0609EvidenceSnapshot
 from ..key_antimicrobial_catalog import key_antimicrobials_in_order
+from ..medication_course import medication_course_rows
+from ..positive_evidence_admission import document_content_integrity_issue, document_validity_issue
 from ..prophylactic_antimicrobial_duration import is_local_route_drug_order
 from ..source_evidence_reader import authoritative_document_time_value
 from .antimicrobial_action_extraction import (
@@ -35,6 +39,7 @@ from .antimicrobial_action_extraction import (
     special_antimicrobial_names_in as _special_antimicrobial_names_in,
 )
 from .antimicrobial_effect_extraction import (
+    classify_ambiguous_route_local_orders,
     extract_antimicrobial_effect_pairs,
     extract_antimicrobial_effects,
 )
@@ -43,6 +48,7 @@ from .antimicrobial_order_reason import (
     derive_antimicrobial_use_events,
     extract_antimicrobial_reasons,
     extract_special_antimicrobial_approvals,
+    is_cancelled_antimicrobial_order,
     is_excluded_antimicrobial_order,
     is_planned_stop,
     order_start_time,
@@ -108,10 +114,11 @@ _SPECIAL_ANTIMICROBIAL_INFECTION_ECONSULT_PATTERN = re.compile(
     r"(?!\s*(?:主治医师|住院医师|实习医师|规培医师|药师|药学))"
     r"\s*[,，\s]+\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?\s*[,，\sT]*\d{1,2}[:：]\d{2}"
 )
-# 重症医学科(ICU)主任/副主任医师行抗生素/抗菌药物使用权限专项会诊。
+# 重症医学科(ICU)主任/副主任医师会诊/查房（具体是否同意使用目标特殊级抗菌药由模型语义核验）。
 _SPECIAL_ANTIMICROBIAL_ICU_EXPERT_PATTERN = re.compile(
-    r"(?:ICU|重症医学科)(?:(?!药师|药学)[^。；;\n科]){0,20}?(?:副主任医师|主任医师)"
-    r"[\]】）)]?[^。；;\n]{0,20}?(?:抗生素|抗菌药(?:物)?|特殊级)[^。；;\n]{0,12}?会诊"
+    r"(?:ICU|重症医学科)(?:(?!药师|药学)[^。；;\n科]){0,20}?"
+    r"(?:副主任医师|主任医师)(?!药师|药学)"
+    r"[\]】）)]?[^。；;\n]{0,20}?(?:会诊|意见|指出|建议|查房|[:：,，])"
 )
 # 医院电子特殊级抗菌药用药申请会诊单（常无 document_title，以“本病人建议使用…使用目的为…”起头）
 # 紧接高级职称医师（主任/副主任医师，排除明确他科或初级/主治/药师）会诊意见。
@@ -269,11 +276,7 @@ def _exclude_unperformed_antimicrobial_orders(
             row for row in (order, *linked_rows)
             if re.search(r"(?:未实际给药|未实际使用|从未给药|未曾给药)", _material_text(row))
         )
-        cancelled = _clean(order.get("order_status")) in {
-            "取消", "已取消", "作废", "已作废", "撤销", "未执行",
-        }
-        cancelled = cancelled or any(_clean(order.get(field)) for field in ("canceled_datetime", "cancel_datetime", "cancel_time", "revoke_time"))
-        if not performed and (cancelled or unperformed_rows):
+        if not performed and (is_cancelled_antimicrobial_order(order) or unperformed_rows):
             excluded_evidence.extend((order, *unperformed_rows))
         else:
             kept.append(order)
@@ -358,6 +361,34 @@ def _authorized_special_antimicrobial_header_spans(
     return tuple(spans)
 
 
+def _is_short_leadin_before_authorized_header(
+    prefix: str,
+    tail_after_header: str,
+) -> bool:
+    """判断授权专家落款前的前缀是否仅为极短背景导语（而非非授权发言人的独立陈述段）。
+
+    仅以纯结构与跨度边界判定：
+    1. 前缀无换行、句号、分号、冒号及用药申请段标记，且总长 <= 24；
+    2. 授权专家落款之后须具备实质意见正文（strip 后 >= 8 字）；
+    3. 若前缀中提及非授权角色（如“鉴于临床药学会诊意见,故请”），该提及之后至专家落款前
+       去除逗号与空白仅允许极短衔接语（<= 4 字），防止混入非授权人的具体用药建议。
+    """
+    if not prefix:
+        return True
+    if (
+        len(prefix) > 24
+        or "使用目的为" in prefix
+        or re.search(r"[\r\n。；;:：]", prefix)
+        or len(tail_after_header.strip()) < 8
+    ):
+        return False
+    for match in _SPECIAL_ANTIMICROBIAL_GOVERNING_NON_AUTH_PATTERN.finditer(prefix):
+        after_non_auth = re.sub(r"[\s,，]+", "", prefix[match.end():])
+        if len(after_non_auth) > 4:
+            return False
+    return True
+
+
 def _is_governed_by_non_authorized_speaker(
     text: str,
     position: int,
@@ -394,9 +425,17 @@ def _is_governed_by_non_authorized_speaker(
             for a_start, a_end in auth_spans
         ):
             continue
-        # 若该非授权发言人之后、且不晚于引文起点（允许引文以授权专家落款起头）出现新授权专家落款，则已切换回授权专家。
+        # 若该非授权发言人之后、且在引文起点之前（或引文以极短导语直接引出授权专家落款）出现新授权专家落款，则已切换回授权专家。
         superseded_by_auth = any(
-            na_end <= a_start <= position and a_end <= quote_end
+            na_end <= a_start
+            and a_end <= quote_end
+            and (
+                a_start <= position
+                or _is_short_leadin_before_authorized_header(
+                    text[position:a_start],
+                    text[a_end:quote_end],
+                )
+            )
             for a_start, a_end in auth_spans
         )
         if not superseded_by_auth:
@@ -428,7 +467,13 @@ def _special_approval_by_authorized_expert(text: str, quote: str) -> bool:
             if (
                 "使用目的为" in prefix_in_quote
                 or "\n\n" in prefix_in_quote
-                or _SPECIAL_ANTIMICROBIAL_GOVERNING_NON_AUTH_PATTERN.search(prefix_in_quote)
+                or (
+                    _SPECIAL_ANTIMICROBIAL_GOVERNING_NON_AUTH_PATTERN.search(prefix_in_quote)
+                    and not _is_short_leadin_before_authorized_header(
+                        prefix_in_quote,
+                        text[header_end:quote_end],
+                    )
+                )
             ):
                 return False
             if not text[header_end:quote_end].strip():
@@ -511,6 +556,29 @@ def _is_pathogen_lab(row: Mapping[str, Any]) -> bool:
         re.search(r"培养|药敏|病原", text)
         or re.search(r"(?:病毒|细菌|真菌|支原体|衣原体|结核|HBV|HCV|HIV).{0,20}(?:核酸|DNA|RNA)", text, re.I)
     )
+
+
+def _is_microbiology_lab_master(row: Mapping[str, Any]) -> bool:
+    """结构化检验专业组为微生物实验室时，主表记录属病原学检验（含涂片、染色、培养等）。"""
+    return _clean(row.get("labtest_subject")) == "微生物实验室"
+
+
+def _report_proves_pre_order_specimen(
+    row: Mapping[str, Any],
+    first_order: datetime,
+) -> bool:
+    """采样时间缺失时，仅当有效检验报告时间早于或等于首次用药时间（且不早于申请时间）才可由物理因果证明采样在用药前。"""
+    if _precise_datetime(row.get("sample_datetime")) is not None:
+        return False
+    if document_validity_issue(row):
+        return False
+    report_time = _precise_datetime(row.get("report_datetime") or row.get("report_time"))
+    if report_time is None or report_time > first_order:
+        return False
+    request_time = _precise_datetime(row.get("request_datetime"))
+    if request_time is not None and request_time > report_time:
+        return False
+    return True
 
 
 def _has_unsynced_lab_orders(nondrug_order_rows: Sequence[Mapping[str, Any]]) -> bool:
@@ -696,44 +764,51 @@ def _order_reason_rule_outcome(
     }, tuple(evidence)
 
 
+def _reviewed_effect_windows(events, course_rows, targets, assertions, unmatched):
+    """只报告已见病程且该窗所有候选均逐药明确未提及疗效的项目。"""
+    # 同一评价窗内仍有未归属的整体疗效评价时，不允许仅据逐药 absent 下结论。
+    unresolved_rows = {a.row_index for a in assertions if a.effect_state == "regimen"}
+    absent = {
+        (a.row_index, targets[a.target_index]) for a in assertions
+        if a.effect_state == "absent" and a.row_index not in unresolved_rows
+    }
+    supported = {}
+    for order, name, start in events:
+        if name not in unmatched:
+            continue
+        indexes = [
+            index for index, row in enumerate(course_rows)
+            if (clock := _row_time(row)) is not None and 48 <= (clock - start).total_seconds() / 3600 <= 72
+            and (not (linked := _linked_order_id(row)) or linked in order.order_ids)
+        ]
+        if indexes and all((index, name) in absent for index in indexes):
+            supported.setdefault(name, []).extend(course_rows[i] for i in indexes)
+    return supported
+
+
 def _antimicrobial_document_refs(
     *,
     snapshot: Luxian0609EvidenceSnapshot,
     materials: Luxian0609EvidenceMaterialStore,
     selected_rows: Sequence[Mapping[str, Any]],
+    sources: Mapping[str, Sequence[Mapping[str, Any]]],
 ) -> tuple[str, ...]:
-    """仅把执行器实际消费的抗菌药行映射为同快照、逐文书引用。
-
-    选择结果必须在允许来源中唯一命中；重复或无法定位时返回空集。调用方会把
-    “已消费却不能精确坐标化”交给 Binding 判为技术错误，绝不回退为整类文书或
-    投影内部 ``source_document_refs``。未消费任何文书的否定结论则另行使用受控
-    的源级判定锚点，不能与前一种技术失败混淆。
-    """
-
-    allowed_sources = (
-        "inpat_drug_order",
-        "first_course_record",
-        "transfer_in_record",
-        "daily_course_record",
-        "senior_course_record",
-        "consultation_record",
-        "surgery_record",
-        "anesthesia_record",
-    )
+    """只在实际消费行所属的来源内核对引用，避免跨表副本引起歧义。"""
+    if not selected_rows:
+        return ()
+    owners = {id(row): source for source, rows in sources.items() for row in rows}
+    verified = {}
     refs: list[str] = []
-    for selected_row in selected_rows:
-        matches: list[str] = []
-        for source_key in allowed_sources:
+    for row in selected_rows:
+        source = owners.get(id(row))
+        if source is None:
+            return ()
+        if source not in verified:
             try:
-                document_rows = materials.document_rows(source_key, snapshot=snapshot)
+                verified[source] = materials.document_rows(source, snapshot=snapshot)
             except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
-                # 未消费该来源时，它的不可用不应抹掉另一来源已精确定位的文书。
-                continue
-            matches.extend(
-                reference
-                for reference, material_row in document_rows
-                if material_row == selected_row
-            )
+                return ()
+        matches = [ref for ref, original in verified[source] if original == row]
         if len(matches) != 1:
             return ()
         refs.append(matches[0])
@@ -790,63 +865,52 @@ async def execute_antimicrobial_family(
         antimicrobial_horizon_datetime or antimicrobial_horizon_date
     )
 
-    registration_rows, _registration_error = _source_rows(
-        evidence_materials, "inpat_registration", cache=source_cache
-    )
+    # 单条补跑只读取所选规则的依赖。合跑时按并集读取，保留同一行对象供证据归属核验。
+    needs_reason = bool(_ANTIMICROBIAL_REASON_RULES.intersection(selected_set))
+    needs_specimen = "LX0609-05-01-04" in selected_set
+    needs_daily = needs_reason or bool({"LX0609-05-01-03", "LX0609-05-01-06"}.intersection(selected_set))
+    needs_support = needs_daily or "LX0609-05-01-06" in selected_set
+    needs_labs = needs_reason or needs_specimen
+
+    def read_if(needed: bool, key: str) -> tuple[tuple[Mapping[str, Any], ...], str]:
+        return _source_rows(evidence_materials, key, cache=source_cache) if needed else ((), "")
+
+    registration_rows, _ = read_if(needs_reason, "inpat_registration")
     drug_order_rows, drug_order_error = _source_rows(
         evidence_materials, "inpat_drug_order", cache=source_cache
     )
-    daily_rows, daily_error = _source_rows(
-        evidence_materials, "daily_course_record", cache=source_cache
-    )
-    daily_scope_complete = evidence_materials.permits_absence("daily_course_record")
-    senior_rows, senior_error = _source_rows(
-        evidence_materials, "senior_course_record", cache=source_cache
-    )
-    consultation_rows, consultation_error = _source_rows(
-        evidence_materials, "consultation_record", cache=source_cache
-    )
-    surgery_record_rows, _surgery_record_error = _source_rows(
-        evidence_materials, "surgery_record", cache=source_cache
-    )
-    transfer_in_rows, transfer_in_error = _source_rows(
-        evidence_materials, "transfer_in_record", cache=source_cache
-    )
-    nondrug_order_rows, _nondrug_order_error = _source_rows(
-        evidence_materials, "inpat_nondrug_order", cache=source_cache
-    )
-    lab_item_rows, lab_item_error = _source_rows(
-        evidence_materials, "labtest_item_report", cache=source_cache
-    )
-    lab_master_rows, lab_master_error = _source_rows(
-        evidence_materials, "labtest_master", cache=source_cache
-    )
-    anesthesia_record_rows, _anesthesia_record_error = (
-        _source_rows(evidence_materials, "anesthesia_record", cache=source_cache)
-        if _ANTIMICROBIAL_REASON_RULES.intersection(selected_set)
-        else ((), "")
-    )
-    first_course_rows, first_course_error = (
-        _source_rows(evidence_materials, "first_course_record", cache=source_cache)
-        if _ANTIMICROBIAL_REASON_RULES.intersection(selected_set)
-        else ((), "")
-    )
+    daily_rows, daily_error = read_if(needs_daily, "daily_course_record")
+    daily_scope_complete = needs_daily and evidence_materials.permits_absence("daily_course_record")
+    senior_rows, senior_error = read_if(needs_support, "senior_course_record")
+    consultation_rows, consultation_error = read_if(needs_support, "consultation_record")
+    surgery_record_rows, _ = read_if(needs_reason, "surgery_record")
+    transfer_in_rows, transfer_in_error = read_if(needs_reason, "transfer_in_record")
+    nondrug_order_rows, _ = read_if(needs_specimen, "inpat_nondrug_order")
+    lab_item_rows, lab_item_error = read_if(needs_labs, "labtest_item_report")
+    lab_master_rows, lab_master_error = read_if(needs_labs, "labtest_master")
+    anesthesia_record_rows, _ = read_if(needs_reason, "anesthesia_record")
+    first_course_rows, first_course_error = read_if(needs_reason, "first_course_record")
 
+
+    # 055 以可用病程证明评价。单独缺一种病程来源不能否定另一种来源的实质评价。
+    effect_courses = medication_course_rows(daily_rows, senior_rows) if "LX0609-05-01-03" in selected_set else ()
     antimicrobial_order_reason_extraction = None
     special_approval_extraction = None
     antimicrobial_effect_extraction = None
+    ambiguous_route_extraction = None
     decisions: list[RuleDecision] = []
     display: list[tuple[str, Mapping[str, Any]]] = []
 
     order_reason_cache: dict[str, Any] = {}
 
     async def special_approval_outcome(
+        effective_orders: Sequence[Mapping[str, Any]],
     ) -> tuple[str, str, Mapping[str, Any] | None, tuple[Mapping[str, Any], ...]]:
         """058 医嘱驱动：特殊级药物首次使用 → 专家身份候选会诊/查房 → 模型确认同意使用。"""
 
         nonlocal special_approval_extraction
         resolution = derive_antimicrobial_use_events(
-            _exclude_unperformed_antimicrobial_orders(_antimicrobial_orders(drug_order_rows), (*daily_rows, *senior_rows, *consultation_rows))[0],
+            effective_orders,
             _special_antimicrobial_names_in,
             exclusions_checked=True,
         )
@@ -863,13 +927,19 @@ async def execute_antimicrobial_family(
         if not events:
             return "not_applicable", "trigger_absent_complete", None, ()
         documents: list[WindowDocument] = []
-        for source_key, rows in (("consultation_record", consultation_rows), ("senior_course_record", senior_rows)):
+        for source_key, rows in (
+            ("consultation_record", consultation_rows),
+            ("senior_course_record", senior_rows),
+            ("daily_course_record", daily_rows),
+        ):
             for row in rows:
                 text = _material_text(row)
                 # 专家身份是结构事实：感染科副主任医师及以上署名、电子感染科会诊落款、
                 # ICU高年资抗菌药权限会诊或专家会诊/查房标记；
                 # 是否“同意使用该药”交给模型判定，不再用肯定/否定正则。
-                if text and _has_authorized_special_antimicrobial_expert(text):
+                if (text and not document_validity_issue(row)
+                        and not document_content_integrity_issue(row, texts=(text,))
+                        and _has_authorized_special_antimicrobial_expert(text)):
                     documents.append(WindowDocument(
                         f"D{len(documents) + 1}", source_key, row, _lx0609_058_row_time(row), text,
                     ))
@@ -943,9 +1013,12 @@ async def execute_antimicrobial_family(
             final_state, reason_code = "data_gap", "association_failed"
         elif untimed:
             final_state, reason_code = "data_gap", "authoritative_time_missing"
-        elif consultation_error or senior_error:
-            final_state, reason_code = "data_gap", consultation_error or senior_error
+        elif consultation_error or senior_error or daily_error == "source_truncated":
+            final_state, reason_code = "data_gap", consultation_error or senior_error or daily_error
         elif late or mature_missing:
+            if material_review_active():
+                # 仅见晚会诊或未见会诊，均不足以证明当时未获批准。
+                return "data_gap", "positive_assertion_not_explicit" if late else "source_empty", None, tuple(evidence)
             final_state, reason_code = "non_compliant", "requirement_violated" if late else "required_document_missing"
         elif antimicrobial_horizon_error or antimicrobial_evaluation_horizon is None:
             return "data_gap", antimicrobial_horizon_error or "authoritative_time_missing", None, tuple(evidence)
@@ -1067,6 +1140,7 @@ async def execute_antimicrobial_family(
                 # 转入记录是转科后首份病程性文书，其诊疗计划记载抗菌药使用及理由（1019 C10）。
                 (*first_course_rows, *transfer_in_rows, *daily_rows, *senior_rows)
                 if rule_id in {"LX0609-05-01-02", "LX0609-05-01-05"}
+                else effect_courses if rule_id == "LX0609-05-01-03"
                 else (*daily_rows, *senior_rows)
             )
             selected_antimicrobial_evidence_rows: list[Mapping[str, Any]] = list(
@@ -1075,6 +1149,8 @@ async def execute_antimicrobial_family(
             source_error = drug_order_error or (
                 "" if rule_id in {"LX0609-05-01-04", "LX0609-05-01-06"} else daily_error or senior_error
             )
+            if rule_id == "LX0609-05-01-03" and effect_courses and not drug_order_error:
+                source_error = ""
             if rule_id in {"LX0609-05-01-02", "LX0609-05-01-05"}:
                 source_error = source_error or first_course_error or transfer_in_error
             if source_error:
@@ -1089,6 +1165,40 @@ async def execute_antimicrobial_family(
                 # 05-01-04 触发只认本轮有效的重点抗菌药专用目录，不得被通用 ANTIMICROBIALS 提前短路。
                 final_state, reason_code = "not_applicable", "trigger_absent_complete"
             elif rule_id == "LX0609-05-01-03":
+                # 对给药途径为模糊值（如“其它/其他”）的临时抗菌药医嘱，结合邻近病程兜底语义核验
+                # 是否仅用于局部冲洗/外用等非全身治疗；明确静脉/口服医嘱走 0 调用快路径。
+                ambiguous_route_extraction = await classify_ambiguous_route_local_orders(
+                    rule_antimicrobial_orders,
+                    (*daily_rows, *senior_rows, *consultation_rows),
+                    names_in=_antimicrobial_names_in,
+                    start_time_of=order_start_time,
+                    text_of=_material_text,
+                    llm_client=llm_client,
+                )
+                if ambiguous_route_extraction.state == "technical_error":
+                    decisions.append(_decision(
+                        rule_id=rule_id,
+                        snapshot=evidence_snapshot,
+                        source_keys=("inpat_drug_order",),
+                        final_state="technical_error",
+                        reason_code=ambiguous_route_extraction.reason_code,
+                    ))
+                    continue
+                if ambiguous_route_extraction.local_only_order_indexes:
+                    local_only_set = frozenset(ambiguous_route_extraction.local_only_order_indexes)
+                    rule_antimicrobial_orders = tuple(
+                        row for idx, row in enumerate(rule_antimicrobial_orders)
+                        if idx not in local_only_set
+                    )
+                    if not rule_antimicrobial_orders:
+                        decisions.append(_decision(
+                            rule_id=rule_id,
+                            snapshot=evidence_snapshot,
+                            source_keys=("inpat_drug_order",),
+                            final_state="not_applicable",
+                            reason_code="trigger_absent_complete",
+                        ))
+                        continue
                 # 客户确认口径（2026-10-20），基线055：按客户允许的计划开始/开医嘱时间起算，
                 # 续开不另建48–72小时窗。用户口径（2026-10-21）改为医嘱驱动：疗程与054/057
                 # 共用同一推导——撤销、皮试医嘱不算；同药停用超过24小时后再开为新疗程，另建窗口；
@@ -1237,16 +1347,16 @@ async def execute_antimicrobial_family(
                                 if state == "present":
                                     rows_by_name.setdefault(name, []).append(row)
                                 elif state == "regimen":
-                                    # 未点药名的整体方案评价：只用一种药（可有多个疗程）时按评价窗归属；
-                                    # 多药同用时仍无法确定评价的是哪种药。
+                                    # 未逐字重复药名的整体抗感染方案评价：在48-72h评价窗内对当前在用
+                                    # 抗感染/降阶梯方案作出明确疗效评价（有效/不佳/指标变化/调整升级）时，
+                                    # 可归属至该评价窗内正在使用的全身抗菌药；无权威时间且多药时仍保持未归属。
                                     row_time = _row_time(row)
                                     window_names = {
                                         event_name for _, event_name, start in mature_events
                                         if row_time is not None
                                         and 48 <= (row_time - start).total_seconds() / 3600 <= 72
                                     }
-                                    single_drug = {event_name for _, event_name, _ in order_events} == {name}
-                                    if len(order_events) == 1 or (single_drug and window_names == {name}):
+                                    if len(order_events) == 1 or (row_time is not None and name in window_names):
                                         rows_by_name.setdefault(name, []).append(row)
                                     elif row not in unassigned_rows:
                                         unassigned_rows.append(row)
@@ -1355,7 +1465,28 @@ async def execute_antimicrobial_family(
                     unmatched_names = list(dict.fromkeys(unmatched_effect_names))
                     # 已有药物确定缺评价（有权威时间、窗口内无评价）时直接判不合规，不因其他药物
                     # 评价不确定而降为资料不足；与054“缺失优先于不明”一致（2026-10-23，C08）。
-                    confirmed_missing = bool(unmatched_names) and not has_untimed_match and daily_scope_complete
+                    can_infer_missing = (
+                        not reviewing_material(rule_id) and daily_scope_complete
+                        and evidence_materials.permits_absence("senior_course_record")
+                        and not (daily_error or senior_error)
+                        and len(course_rows) == len(daily_rows) + len(senior_rows)
+                    )
+                    if (
+                        reviewing_material(rule_id) and unmatched_names and not (daily_error or senior_error)
+                        and not has_untimed_match
+                        and len(course_rows) == len(daily_rows) + len(senior_rows)
+                        and sample_course_candidates_read(evidence_materials, ("daily_course_record", "senior_course_record"))
+                    ):
+                        reviewed = _reviewed_effect_windows(
+                            mature_events, effect_course_rows, targets, extraction.assertions, unmatched_names,
+                        )
+                        if reviewed:
+                            # 其他疗程无病程或无评价依据，不能把它们计入本次缺项。
+                            unmatched_names = unmatched_effect_names = list(reviewed)
+                            unmatched_safety_names = [name for name in unmatched_safety_names if name in reviewed]
+                            selected_antimicrobial_evidence_rows.extend(row for group in reviewed.values() for row in group)
+                            can_infer_missing = True
+                    confirmed_missing = bool(unmatched_names) and not has_untimed_match and can_infer_missing
                     if has_unresolved_unknown and not confirmed_missing:
                         final_state, reason_code = (
                             "data_gap", "semantic_extraction_unresolved"
@@ -1378,8 +1509,9 @@ async def execute_antimicrobial_family(
                             )
                     elif has_untimed_match:
                         final_state, reason_code = "data_gap", "authoritative_time_missing"
-                    elif not daily_scope_complete:
-                        final_state, reason_code = "data_gap", "source_readiness_unproven"
+                    elif not can_infer_missing:
+                        final_state = "data_gap"
+                        reason_code = "semantic_extraction_unresolved" if reviewing_material(rule_id) else "source_readiness_unproven"
                         evaluation_resolution = "unknown"
                     else:
                         final_state, reason_code = "non_compliant", "threshold_exceeded"
@@ -1453,6 +1585,7 @@ async def execute_antimicrobial_family(
                         row
                         for row in lab_master_rows
                         if _is_pathogen_lab(row)
+                        or _is_microbiology_lab_master(row)
                         or _clean(row.get("test_id")) in pathogen_test_ids
                     )
                     specimen_times = tuple(
@@ -1461,26 +1594,52 @@ async def execute_antimicrobial_family(
                         if (value := _precise_datetime(row.get("sample_datetime")))
                         is not None
                     )
+                    report_proven_rows = (
+                        ()
+                        if first_order is None
+                        else tuple(
+                            row
+                            for row in pathogen_rows
+                            if _report_proves_pre_order_specimen(row, first_order)
+                        )
+                    )
+                    report_proven_test_ids = {
+                        test_id
+                        for row in report_proven_rows
+                        if (test_id := _clean(row.get("test_id")))
+                    }
+                    has_pre_specimen = (
+                        first_order is not None
+                        and (
+                            any(value <= first_order for value in specimen_times)
+                            or bool(report_proven_rows)
+                        )
+                    )
                     matched_pathogen_test_ids = {
                         test_id
                         for row in pathogen_rows
                         if (test_id := _clean(row.get("test_id")))
-                        and _precise_datetime(row.get("sample_datetime")) is not None
+                        and (
+                            _precise_datetime(row.get("sample_datetime")) is not None
+                            or test_id in report_proven_test_ids
+                        )
                     }
                     has_unlinked_pathogen_item = (
                         has_unkeyed_pathogen_item
                         or not pathogen_test_ids.issubset(matched_pathogen_test_ids)
                     )
-                    if first_order is None or (
+                    if first_order is None:
+                        final_state, reason_code = "data_gap", "required_field_missing"
+                    elif (
                         (pathogen_rows or pathogen_items)
                         and (
                             len(specimen_times) != len(pathogen_rows)
                             or has_unlinked_pathogen_item
                         )
-                        and not any(value <= first_order for value in specimen_times)
+                        and not has_pre_specimen
                     ):
                         final_state, reason_code = "data_gap", "authoritative_time_missing"
-                    elif not any(value <= first_order for value in specimen_times) and any(
+                    elif not has_pre_specimen and any(
                         (request := _precise_datetime(row.get("request_datetime"))) is not None
                         and (sample := _precise_datetime(row.get("sample_datetime"))) is not None
                         and request <= first_order < sample for row in pathogen_rows
@@ -1488,14 +1647,32 @@ async def execute_antimicrobial_family(
                         # 申请与采样跨越用药起点，口径未确认时不选其中一个制造确定缺陷。
                         final_state, reason_code = "data_gap", "authoritative_time_conflict"
                     else:
-                        complete = any(value <= first_order for value in specimen_times)
-                        final_state = "compliant" if complete else "non_compliant"
-                        reason_code = "requirement_satisfied" if complete else "requirement_violated"
-                        display.append((rule_id, {
-                            "verification_kind": "key_antimicrobial_specimen_check",
-                            "key_drug_count": len(key_drugs),
-                            "specimen_before_first_order": complete,
-                        }))
+                        complete = has_pre_specimen
+                        # 056 的结论依赖具体重点药和采样时间（或早于用药起点的已完成报告），不能只保留药品表级引用。
+                        selected_antimicrobial_evidence_rows.extend(special_orders)
+                        selected_antimicrobial_evidence_rows.extend(pathogen_rows)
+                        selected_antimicrobial_evidence_rows.extend(
+                            row for row in lab_item_rows
+                            if (
+                                (row in pathogen_items and _clean(row.get("test_id")) in matched_pathogen_test_ids)
+                                or (
+                                    report_proven_test_ids
+                                    and _clean(row.get("test_id")) in report_proven_test_ids
+                                )
+                            )
+                        )
+                        if not complete and material_review_active():
+                            # 本次未见更早采样，保留已见检验与用药引用，不能断言未送检。
+                            final_state = "data_gap"
+                            reason_code = "candidate_scope_incomplete" if pathogen_rows else "source_empty"
+                        else:
+                            final_state = "compliant" if complete else "non_compliant"
+                            reason_code = "requirement_satisfied" if complete else "requirement_violated"
+                            display.append((rule_id, {
+                                "verification_kind": "key_antimicrobial_specimen_check",
+                                "key_drug_count": len(key_drugs),
+                                "specimen_before_first_order": complete,
+                            }))
             elif rule_id == "LX0609-05-01-05":
                 outcome = await order_reason_outcome(rule_id)
                 final_state, reason_code = outcome[0], outcome[1]
@@ -1503,7 +1680,7 @@ async def execute_antimicrobial_family(
                     display.append((rule_id, outcome[2]))
                 selected_antimicrobial_evidence_rows.extend(outcome[3])
             elif rule_id == "LX0609-05-01-06":
-                outcome = await special_approval_outcome()
+                outcome = await special_approval_outcome(rule_antimicrobial_orders)
                 final_state, reason_code = outcome[0], outcome[1]
                 if outcome[2] is not None:
                     display.append((rule_id, outcome[2]))
@@ -1532,6 +1709,18 @@ async def execute_antimicrobial_family(
                 snapshot=evidence_snapshot,
                 materials=evidence_materials,
                 selected_rows=selected_antimicrobial_evidence_rows,
+                sources={
+                    "inpat_drug_order": drug_order_rows,
+                    "first_course_record": first_course_rows,
+                    "transfer_in_record": transfer_in_rows,
+                    "daily_course_record": daily_rows,
+                    "senior_course_record": senior_rows,
+                    "consultation_record": consultation_rows,
+                    "surgery_record": surgery_record_rows,
+                    "anesthesia_record": anesthesia_record_rows,
+                    "labtest_master": lab_master_rows,
+                    "labtest_item_report": lab_item_rows,
+                },
             )
             has_selected_antimicrobial_evidence = bool(
                 selected_antimicrobial_evidence_rows
@@ -1575,6 +1764,7 @@ async def execute_antimicrobial_family(
         for item in (
             *(entry["extraction"] for entry in order_reason_cache.values()),
             special_approval_extraction,
+            ambiguous_route_extraction,
             antimicrobial_effect_extraction,
         )
         if item is not None

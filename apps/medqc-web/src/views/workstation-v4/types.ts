@@ -59,6 +59,9 @@ export interface RecordLatestQcSummary {
   failedRuleIds?: string[]
   completedAt?: string | null
   totalRuleCount?: number
+  executableResultCount?: number
+  executionRuleCount?: number
+  pausedPlaceholderCount?: number
   statusCounts?: Record<string, number>
   failureStage?: QcMaterialFailureStage
   reasonCode?: string | null
@@ -130,6 +133,8 @@ export interface PrimaryMaterialStatus {
 }
 
 export interface DocItem extends MaterialDisplay {
+  source_document_id?: string
+  source_document_aliases?: Array<{ source_document_id: string }>
   id?: string
   doc_id?: string
   doc_key?: string

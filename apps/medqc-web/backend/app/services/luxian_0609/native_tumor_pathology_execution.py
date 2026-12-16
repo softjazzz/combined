@@ -2,13 +2,31 @@
 
 from __future__ import annotations
 
+from .evidence_material import timeline_documents as _documents
+from .model_io import (
+    model_usage as _usage,
+    parse_is_compliant as _parse_is_compliant,
+    render_rule_prompt as _prompt,
+    response_text as _response_text,
+)
+from ..material_review import (
+    material_review_active,
+    sample_course_candidates_read,
+    sample_without_pathology_trigger,
+)
+from .pathology_trigger_absence import resolve_sample_without_pathology_trigger
+from .medication_course import medication_course_rows
+from .oncology_plan_facts import VERSION as ONCOLOGY_PLAN_VERSION
+from .oncology_plan_facts import plan_sentences, plan_state, read_plan
+from ..qc_execution_errors import safe_model_output_reason
+from .positive_evidence_admission import document_validity_issue, document_content_integrity_issue
+
 from .llm_prompt_privacy import luxian_0609_llm_call_failure_reason
 from ..llm_token_budget import budget_guarded_executor
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
-import json
 import logging
 import re
 import sys
@@ -23,6 +41,8 @@ from .evidence_snapshot import Luxian0609EvidenceSnapshot
 from .applicability_receipt import AFFIRMATIVE_SCOPE_STATES
 from .basic_timeliness_facts import parse_authoritative_date, parse_authoritative_datetime
 from .decision_model import (
+    _MAX_FACT_REFS,
+    DecisionDimensions,
     ALLOWED_REASON_CODES_BY_FINAL_STATE,
     ApplicabilityState,
     EvidenceState,
@@ -51,6 +71,7 @@ from .pathology_report_completeness import (
     PATHOLOGY_COMPLETENESS_SOURCES,
     PATHOLOGY_REPORT_COMPLETENESS_RULE_ID,
     evaluate_pathology_report_completeness,
+    pathology_report_blocked,
 )
 from .evaluation_horizon import read_frozen_evaluation_horizon, after_frozen_horizon
 from .extended_document.rule_076 import death_time_from_body
@@ -96,6 +117,7 @@ _TYPED_RULE_SOURCE_KEYS = {
         "discharge_record",
         "inpat_drug_order",
         "daily_course_record",
+        "senior_course_record",
     ),
     "LX0609-08-01-04": (
         "diagnosis",
@@ -148,7 +170,6 @@ _EXPLICIT_MALIGNANCY_SUSPICION_PATTERNS = (
     re.compile(r"恶性可能"),
     re.compile(r"Ca[?？]"),
 )
-_MAPPING_LINE_PATTERN = re.compile(r"^.*(?:主执行规则|映射执行规则).*$", re.MULTILINE)
 _MALIGNANT_CODE_PATTERN = re.compile(r"^C[0-9]{2}(?:[.A-Z0-9-]*)$")
 _PRESENT_FACT_STATES = frozenset({"present", "performed", "available", "positive"})
 _PATHOLOGY_SAMPLING_ACTION_PATTERNS = (
@@ -361,26 +382,11 @@ def _typed_decision_from_outcome(
         )
 
     if outcome.status == "compliant":
-        dimensions = (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.SATISFIED,
-            "requirement_satisfied",
-        )
+        dimensions = (*DecisionDimensions.SATISFIED, "requirement_satisfied")
     elif outcome.status == "non_compliant":
-        dimensions = (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.DEFECT,
-            "requirement_violated",
-        )
+        dimensions = (*DecisionDimensions.DEFECT, "requirement_violated")
     elif outcome.status == "not_applicable":
-        dimensions = (
-            ApplicabilityState.NOT_APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.UNKNOWN,
-            "trigger_absent_complete",
-        )
+        dimensions = (*DecisionDimensions.NOT_APPLICABLE, "trigger_absent_complete")
     elif outcome.status == "data_gap":
         # 字段名中带 unavailable 不等于来源未接入。013 已读取到具体病理报告，
         # 只是同一报告缺最终诊断或有效报告时间，必须保留为字段缺口。
@@ -406,6 +412,7 @@ def _typed_decision_from_outcome(
             else outcome.reason_code if outcome.reason_code in {
                 "authoritative_time_missing", "authoritative_time_conflict", "candidate_scope_incomplete",
                 "association_failed", "source_truncated", "source_readiness_unproven", "source_empty",
+                "semantic_extraction_unresolved",
             }
             else "source_unavailable" if source_gap else "required_field_missing",
         )
@@ -424,12 +431,7 @@ def _typed_decision_from_outcome(
             if outcome.reason_code == "privacy_guard_blocked"
             else "executor_exception"
         )
-        dimensions = (
-            ApplicabilityState.ERROR,
-            EvidenceState.TECHNICAL_ERROR,
-            QcDirection.UNKNOWN,
-            technical_reason,
-        )
+        dimensions = (*DecisionDimensions.ERROR, technical_reason)
     else:
         raise ValueError("unsupported typed tumor final state")
 
@@ -444,7 +446,11 @@ def _typed_decision_from_outcome(
         fact_refs=refs,
         positive_document_refs=outcome.positive_document_refs,
         affirmative_applicability=outcome.affirmative_applicability,
-        evaluator_version=_TYPED_EVALUATOR_VERSION,
+        evaluator_version=(
+            ONCOLOGY_PLAN_VERSION
+            if outcome.rule_id == "LX0609-08-01-04" and material_review_active()
+            else _TYPED_EVALUATOR_VERSION
+        ),
         confidence=None,
     )
 
@@ -498,16 +504,6 @@ def _has_explicit_malignancy_suspicion(
         pattern.search(haystack)
         for pattern in _EXPLICIT_MALIGNANCY_SUSPICION_PATTERNS
     )
-
-
-def _documents(evidence_payload: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
-    if not isinstance(evidence_payload, Mapping):
-        return None
-    timeline = evidence_payload.get("programmatic_timeline")
-    if not isinstance(timeline, Mapping):
-        return None
-    documents = timeline.get("documents")
-    return documents if isinstance(documents, Mapping) else None
 
 
 def _timeline_facts(evidence_payload: Mapping[str, Any] | None) -> Sequence[Any]:
@@ -768,12 +764,6 @@ def _confirmed_death_rows(
     return tuple(confirmed), len(dates) > 1 or len(moments) > 1
 
 
-def _has_complete_pathology_result(material: SourceMaterial) -> bool:
-    """最终结果和报告时间必须来自同一份报告，肉眼/镜下材料不能代替最终诊断。"""
-
-    return _complete_pathology_result_row(material) is not None
-
-
 def _complete_pathology_result_row(
     material: SourceMaterial,
 ) -> Mapping[str, Any] | None:
@@ -806,6 +796,8 @@ def _pathology_report_time_state(row: Mapping[str, Any]) -> str:
 
 
 def _pathology_final_diagnosis_state(row: Mapping[str, Any]) -> str:
+    if pathology_report_blocked(row):
+        return "pending"
     diagnosis = _clean(row.get("diagnosis"))
     body = _clean(row.get("record_content") or row.get("content"))
     result_text = diagnosis or body
@@ -959,50 +951,6 @@ def _explicitly_missing_target_rows(
             return ()
         selected.append(row)
     return tuple(selected)
-
-
-def _prompt(wrapper: Mapping[str, Any], *, context: str) -> str:
-    custom_prompt = _MAPPING_LINE_PATTERN.sub(
-        "", str(wrapper.get("custom_prompt") or "")
-    )
-    return (
-        custom_prompt.replace("{defect_level}", str(wrapper.get("defect_level") or ""))
-        .replace("{medical_text}", context)
-        .strip()
-    )
-
-
-def _response_text(response: Mapping[str, Any]) -> str:
-    choices = response.get("choices")
-    if isinstance(choices, list) and choices and isinstance(choices[0], Mapping):
-        message = choices[0].get("message")
-        if isinstance(message, Mapping):
-            return str(message.get("content") or "")
-    return str(response.get("content") or response.get("text") or "")
-
-
-def _parse_is_compliant(response: Mapping[str, Any]) -> bool | None:
-    cleaned = re.sub(
-        r"<think>[\s\S]*?</think>", "", _response_text(response), flags=re.IGNORECASE
-    ).strip()
-    match = re.search(r"\{[\s\S]*\}", cleaned)
-    if not match:
-        return None
-    try:
-        payload = json.loads(match.group(0))
-    except (TypeError, ValueError):
-        return None
-    value = payload.get("is_compliant") if isinstance(payload, Mapping) else None
-    return value if isinstance(value, bool) else None
-
-
-def _usage(response: Mapping[str, Any]) -> tuple[int, int, int, float]:
-    usage = response.get("usage")
-    usage = usage if isinstance(usage, Mapping) else {}
-    prompt = int(usage.get("prompt_tokens") or 0)
-    completion = int(usage.get("completion_tokens") or 0)
-    total = int(usage.get("total_tokens") or prompt + completion)
-    return prompt, completion, total, float(response.get("_api_time") or 0.0)
 
 
 def _result(
@@ -1303,12 +1251,12 @@ def _pathology_result_display_facts(
         surgery_record=surgery_record,
         daily_course_record=daily_course_record,
     )
-    if not trigger_sources or len(target_sources) != 2:
-        return None
-    if senior_course_record is not None:
-        if senior_course_record.state not in {"present", "empty"}:
-            return None
+    if senior_course_record is not None and senior_course_record.state in {"present", "empty"}:
         target_sources.append({"source": "senior_course_record", "state": senior_course_record.state})
+    if not trigger_sources or not target_sources:
+        return None
+    if status != "compliant" and len(target_sources) != (3 if senior_course_record is not None else 2):
+        return None
     focused_times = {
         moment.strftime("%Y-%m-%d %H:%M:%S")
         for moment in target_report_times
@@ -1455,15 +1403,22 @@ def _pathology_events(
         and _pathology_final_diagnosis_state(row) == "confirmed"
     )
     events: list[tuple[PathologyEvent, datetime | None]] = []
+    if any(pathology_report_blocked(row) for row in report.rows):
+        return None
     used_masters: set[int] = set()
     for index, row in enumerate(rows, 1):
         linked = [
             candidate for candidate in master.rows
             if any(_clean(row.get(key)) and _clean(row.get(key)) == _clean(candidate.get(key)) for key in key_fields)
         ]
-        if len(linked) > 1:
+        if len(linked) > 1 or any(
+            _clean(row.get(key)) and _clean(candidate.get(key))
+            and _clean(row.get(key)) != _clean(candidate.get(key))
+            for candidate in linked for key in key_fields
+        ):
             return None
-        if not linked and len(master.rows) == len(report.rows) == 1 and not any(
+        # 旧入口保留历史解释。按本次材料核对时，不能仅凭两边各一行就借用申请的标本。
+        if not material_review_active() and not linked and len(master.rows) == len(report.rows) == 1 and not any(
             _clean(row.get(key)) and _clean(master.rows[0].get(key)) for key in key_fields
         ):
             linked = [master.rows[0]]
@@ -1490,12 +1445,54 @@ def _pathology_events(
     return tuple(events)
 
 
+def _pathology_result_course_absence_confirmed(
+    *,
+    evidence_materials: Luxian0609EvidenceMaterialStore | None,
+    surgery_record_empty: bool,
+    surgical_procedure_evidenced: bool,
+    unmet_report_times: Sequence[datetime],
+) -> bool:
+    """登记客户副本中所有候选病程均完整可读且未记录结果不可能藏在缺失手术记录中时，允许确认缺陷。"""
+    if evidence_materials is None or not unmet_report_times:
+        return False
+    if not sample_course_candidates_read(
+        evidence_materials, ("daily_course_record", "senior_course_record")
+    ):
+        return False
+    if not surgery_record_empty:
+        return sample_course_candidates_read(
+            evidence_materials,
+            ("surgery_record", "daily_course_record", "senior_course_record"),
+        )
+    if not surgical_procedure_evidenced:
+        return True
+    # 确有手术但缺手术记录时：只有当未记录的病理报告时间严格晚于术后首次病程记录 24 小时以上
+    # （可确定非术中冰冻报告，不可能写入手术记录），才允许据此认定病程漏记缺陷。
+    from .. import case_material_snapshot as material
+
+    state = material.current()
+    postsurg_rows = (state or {}).get("tables", {}).get("postsurg_firstcourse_record") or ()
+    if not postsurg_rows:
+        return False
+    postsurg_times: list[datetime] = []
+    for row in postsurg_rows:
+        if not isinstance(row, Mapping):
+            return False
+        moment = _pathology_link_time(row.get("record_time") or row.get("record_datetime"))
+        if moment is None:
+            return False
+        postsurg_times.append(moment)
+    latest_postsurg = max(postsurg_times)
+    return any(report_time > latest_postsurg + timedelta(hours=24) for report_time in unmet_report_times)
+
+
 async def _typed_pathology_documentation(
     *, rule_id: str, master: SourceMaterial, report: SourceMaterial,
     targets: Mapping[str, SourceMaterial], llm_client: Any,
     horizon: datetime | date | None = None, horizon_basis: str = "", horizon_error: str = "authoritative_time_missing",
     surgery_record_empty: bool = False,
     surgical_procedure_evidenced: bool = False,
+    evidence_materials: Luxian0609EvidenceMaterialStore | None = None,
 ) -> _PathologyDocumentationOutcome:
     """模型逐次检查抽取取材/结果记录及原文引用，程序核验时间并判定。"""
 
@@ -1508,12 +1505,15 @@ async def _typed_pathology_documentation(
     checked: list[tuple[str, Mapping[str, Any]]] = []
     times: dict[int, datetime | None] = {}
     untimed = False
+    missing_alternative = any(item.state == "unavailable" for item in targets.values())
     for source, material in targets.items():
         for row in material.rows:
             body = _clean(" ".join(dict.fromkeys(
                 part for part in (_row_text(row), _clean(row.get("surgery_process"))) if part
             )))
-            if not body:
+            if (document_validity_issue(row) or document_content_integrity_issue(row, texts=(body,))
+                    or not body):
+                missing_alternative = True
                 continue
             document_time = row.get("record_time") or row.get("record_datetime")
             if not sampling:
@@ -1535,6 +1535,8 @@ async def _typed_pathology_documentation(
                 (source, row), _TARGET_SOURCE_LABELS.get(source, source),
                 moment.isoformat(sep=" ") if moment else "", body,
             ))
+    if missing_alternative and not documents:
+        return _PathologyDocumentationOutcome("data_gap", "tumor_target_projection_unavailable")
     extraction = await extract_pathology_documentation_facts(
         sampling=sampling, events=[event for event, _ in events], documents=documents, llm_client=llm_client,
     )
@@ -1588,6 +1590,22 @@ async def _typed_pathology_documentation(
             # 降级为 data_gap（source_empty），避免把源库缺手术记录误判为临床未记录取材。
             return _PathologyDocumentationOutcome(
                 "data_gap", "source_empty", checked=tuple(checked), **usage,
+            )
+        if missing_alternative or (
+            material_review_active()
+            and not (
+                not sampling
+                and _pathology_result_course_absence_confirmed(
+                    evidence_materials=evidence_materials,
+                    surgery_record_empty=surgery_record_empty,
+                    surgical_procedure_evidenced=surgical_procedure_evidenced,
+                    unmet_report_times=unmet_report_times,
+                )
+            )
+        ):
+            return _PathologyDocumentationOutcome(
+                "data_gap", "tumor_target_projection_unavailable" if missing_alternative else "candidate_scope_incomplete",
+                checked=tuple(checked), cited=tuple(cited), **usage,
             )
         return _PathologyDocumentationOutcome(
             "non_compliant",
@@ -1856,17 +1874,7 @@ async def _typed_chemotherapy_comparison(
 ]:
     """以结构化医嘱为权威值，逐项核对病程中的药名、剂量、用法和时间。"""
 
-    chemotherapy_orders = tuple(
-        row
-        for row in orders.rows
-        if _CHEMOTHERAPY_CLASS_PATTERN.search(
-            _clean(
-                row.get("drug_type")
-                or row.get("order_class")
-                or row.get("order_category")
-            )
-        )
-    )
+    chemotherapy_orders = _typed_chemotherapy_orders(orders)
     if not chemotherapy_orders:
         return "data_gap", "chemotherapy_fact_unavailable", None, (), ()
     # 冻结口径（院方状态码表待提供）：取消/撤销/作废医嘱不证明用药，排除后无有效
@@ -2233,7 +2241,7 @@ def _is_future_discharge_follow_up_clause(clause: str) -> bool:
     return False
 
 
-def _typed_discharge_plan_outcome(
+def _legacy_discharge_plan_outcome(
     material: SourceMaterial,
 ) -> tuple[str, str, Mapping[str, Any], tuple[Mapping[str, Any], ...]]:
     clauses: list[str] = []
@@ -2260,6 +2268,11 @@ def _typed_discharge_plan_outcome(
         _is_future_discharge_follow_up_clause(item)
         for item in clauses
     )
+    return _discharge_plan_outcome(treatment_plan, follow_up_plan, future_plan, tuple(explicit_missing_rows))
+
+
+def _discharge_plan_outcome(treatment_plan: bool, follow_up_plan: bool, future_plan: bool,
+                            explicit_missing_rows: tuple[Mapping[str, Any], ...]):
     compliant = treatment_plan or follow_up_plan
     return (
         "compliant" if compliant else "non_compliant",
@@ -2458,6 +2471,21 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
     llm_call_count = prompt_tokens = completion_tokens = total_tokens = 0
     api_time = 0.0
 
+    sample_no_pathology = False
+    if any(r in selected for r in (
+        "LX0609-06-02-01", "LX0609-06-02-02", "LX0609-06-02-03",
+    )):
+        absence_resolution = await resolve_sample_without_pathology_trigger(
+            snapshot=evidence_snapshot,
+            materials=evidence_materials,
+            llm_client=llm_client,
+        )
+        sample_no_pathology = absence_resolution.confirmed_absent
+        llm_call_count += absence_resolution.llm_call_count
+        prompt_tokens += absence_resolution.prompt_tokens
+        completion_tokens += absence_resolution.completion_tokens
+        total_tokens += absence_resolution.total_tokens
+        api_time += absence_resolution.api_time
     for rule_id in selected:
         typed_rule = rule_id in typed_requested
         source_for_rule = typed_source if typed_rule else source
@@ -2485,6 +2513,7 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                 report_rows=materials["pathology_exam_report"].rows,
                 source_states={key: material.state for key, material in materials.items()},
                 source_completeness=completeness,
+                observed_only=material_review_active() and not sample_no_pathology,
                 document_refs=lambda key, rows: typed_document_refs((key, rows)),
             )
             emit_outcome(
@@ -2522,6 +2551,9 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                 continue
             pathology_present = master.state == "present" or report.state == "present"
             if not pathology_present:
+                if typed_rule and material_review_active() and not sample_no_pathology and master.state == report.state == "empty":
+                    emit_outcome(rule_id, "data_gap", "source_empty", executor_type="program")
+                    continue
                 source_failed = any(
                     material.state in {"unavailable", "error", "truncated"}
                     for material in (master, report)
@@ -2572,7 +2604,21 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
             diagnosis = source_for_rule("diagnosis")
             if typed_rule and rule_id == "LX0609-05-02-01":
                 chemotherapy_orders = source_for_rule("inpat_drug_order")
-                course_records = source_for_rule("daily_course_record")
+                # 一般病程可由查房记录承载。保留原行身份，不能将查房文书改名为日常病程。
+                daily = source_for_rule("daily_course_record")
+                senior = source_for_rule("senior_course_record")
+                course_rows = medication_course_rows(daily.rows, senior.rows)
+                course_state = next(
+                    (state for state in ("error", "truncated", "unavailable") if state in (daily.state, senior.state)),
+                    "empty",
+                )
+                course_records = SourceMaterial(
+                    "present" if course_rows else course_state,
+                    course_rows,
+                    not material_review_active()
+                    and all(item.state in {"present", "empty"} and item.permits_absence for item in (daily, senior))
+                    and len(course_rows) == len(daily.rows) + len(senior.rows),
+                )
                 if chemotherapy_orders.state == "error":
                     emit_outcome(
                         rule_id,
@@ -2581,10 +2627,42 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                         executor_type="program",
                     )
                     continue
-                if chemotherapy_orders.state == "empty" or (
-                    chemotherapy_orders.state == "present"
-                    and not _typed_chemotherapy_orders(chemotherapy_orders)
+                if (
+                    (chemotherapy_orders.state == "empty" and not material_review_active())
+                    or (
+                        chemotherapy_orders.state == "present"
+                        and not _typed_chemotherapy_orders(chemotherapy_orders)
+                    )
                 ):
+                    # 已核验的非化疗用药只依赖药品医嘱，不绑定未使用的诊断、病理和病程。
+                    if material_review_active():
+                        rows = chemotherapy_orders.rows
+                        refs = typed_document_refs(("inpat_drug_order", rows))
+                        # 先逐行校验，再决定回执的引用粒度。来源快照覆盖全部行，
+                        # 另附一条稳定的文书定位；不截断待核对的医嘱或丢弃末行异常。
+                        invalid = not rows or len(refs) != len(rows) or any(
+                            not _clean(row.get("generic_name") or row.get("brand_name"))
+                            or _clean(row.get("drug_type") or row.get("order_class") or row.get("order_category"))
+                            in {"", "-", "其他", "未知", "无"}
+                            or document_validity_issue(row)
+                            for row in rows
+                        )
+                        if len(refs) > _MAX_FACT_REFS:
+                            source_refs = tuple(
+                                obs.snapshot_ref.removeprefix("sha256:")
+                                for obs in evidence_snapshot.observations
+                                if obs.source_key == "inpat_drug_order"
+                                and obs.record_count == len(rows)
+                            )
+                            invalid = invalid or len(source_refs) != 1
+                            refs = (*source_refs, min(refs)) if not invalid else source_refs
+                        if invalid:
+                            emit_outcome(rule_id, "data_gap", "required_field_missing" if rows else "source_empty",
+                                         executor_type="program", fact_refs=refs)
+                            continue
+                        emit_outcome(rule_id, "not_applicable", "chemotherapy_event_absent",
+                                     executor_type="program", fact_refs=refs, affirmative_applicability=True)
+                        continue
                     emit_outcome(
                         rule_id,
                         "not_applicable",
@@ -2608,7 +2686,9 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                     emit_outcome(
                         rule_id,
                         "data_gap",
-                        "discharge_stage_unavailable",
+                        "source_empty"
+                        if chemotherapy_orders.state == "empty" and material_review_active()
+                        else "discharge_stage_unavailable",
                         executor_type="program",
                     )
                     continue
@@ -2621,6 +2701,44 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                 completion_tokens += usage.completion_tokens
                 total_tokens += usage.total_tokens
                 api_time += usage.api_time
+                if chemotherapy_orders.state == "empty" and material_review_active():
+                    if malignancy.state == "technical_error":
+                        emit_outcome(
+                            rule_id,
+                            "technical_error",
+                            malignancy.reason_code,
+                            executor_type="program",
+                        )
+                        continue
+                    if malignancy.state == "absent":
+                        reviewed = _malignancy_sources(source_for_rule, visit_stage=stage)
+                        refs = typed_document_refs(*((s.source_key, s.rows) for s in reviewed))
+                        if (
+                            reviewed
+                            and reviewed[0].rows
+                            and len(refs) == sum(len(s.rows) for s in reviewed)
+                            and not any(
+                                document_validity_issue(row)
+                                for s in reviewed
+                                for row in s.rows
+                            )
+                        ):
+                            emit_outcome(
+                                rule_id,
+                                "not_applicable",
+                                "malignant_diagnosis_absent",
+                                executor_type="program",
+                                fact_refs=refs,
+                                affirmative_applicability=True,
+                            )
+                            continue
+                    emit_outcome(
+                        rule_id,
+                        "data_gap",
+                        "source_empty",
+                        executor_type="program",
+                    )
+                    continue
                 if chemotherapy_orders.state in {"unavailable", "truncated"}:
                     status = (
                         "not_applicable"
@@ -2696,12 +2814,14 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                     executor_type="llm" if chemo_extractions else "program",
                     positive_document_refs=typed_document_refs(
                         ("inpat_drug_order", selected_order_rows),
-                        ("daily_course_record", tuple(positive_course_rows)),
+                        ("daily_course_record", positive_course_rows),
+                        ("senior_course_record", positive_course_rows),
                     ) if status == "non_compliant" and positive_course_rows else (),
                     display_facts=display_facts,
                     fact_refs=typed_document_refs(
                         ("inpat_drug_order", selected_order_rows),
                         ("daily_course_record", selected_course_rows),
+                        ("senior_course_record", selected_course_rows),
                     ),
                 )
                 continue
@@ -2733,7 +2853,9 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                     confirmed_death_refs = typed_document_refs(
                         ("death_record", confirmed_death_rows)
                     )
-                    if death_time_conflict or any(row.get("time_conflict") is True for row in discharge_horizon.rows):
+                    if any(document_validity_issue(row) for row in death_record.rows):
+                        gap_reason = "source_readiness_unproven"
+                    elif death_time_conflict or any(row.get("time_conflict") is True for row in discharge_horizon.rows):
                         gap_reason = "authoritative_time_conflict"
                     elif "truncated" in {discharge_horizon.state, discharge_record.state}:
                         gap_reason = "source_truncated"
@@ -2793,11 +2915,23 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                     )
                     continue
                 if malignancy.state == "absent":
+                    # 使用本次实际送审的诊断，未选择的诊断子表不能推翻已读诊断。
+                    refs = ()
+                    if material_review_active():
+                        reviewed = _malignancy_sources(source_for_rule, visit_stage=stage)
+                        refs = typed_document_refs(*((s.source_key, s.rows) for s in reviewed))
+                        if (not reviewed or not reviewed[0].rows
+                                or len(refs) != sum(len(s.rows) for s in reviewed)
+                                or any(document_validity_issue(row) for s in reviewed for row in s.rows)):
+                            emit_outcome(rule_id, "data_gap", "association_failed", executor_type="program")
+                            continue
                     emit_outcome(
                         rule_id,
                         "not_applicable",
                         "malignant_diagnosis_absent",
                         executor_type="program",
+                        fact_refs=refs,
+                        affirmative_applicability=bool(refs),
                     )
                     continue
                 if malignancy.state != "confirmed":
@@ -2819,6 +2953,13 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                             executor_type="program",
                         )
                         continue
+                    # 共享解析器为隔离跨规则修改而深拷贝诊断。仅可按同来源整行唯一匹配
+                    # 回到本次冻结对象，不能只凭 document_id 将其他诊断绑到未决项。
+                    uncertain_sources = []
+                    for source_key, frozen_row in malignancy.uncertain_rows:
+                        matched = tuple(row for row in source_for_rule(source_key).rows if row == frozen_row)
+                        if len(matched) == 1:
+                            uncertain_sources.append((source_key, matched))
                     emit_outcome(
                         rule_id,
                         "data_gap",
@@ -2842,9 +2983,7 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                             if malignancy.uncertain_rows
                             else None
                         ),
-                        fact_refs=typed_document_refs(*(
-                            (source_key, (row,)) for source_key, row in malignancy.uncertain_rows
-                        )),
+                        fact_refs=typed_document_refs(*uncertain_sources),
                     )
                     continue
                 context_sources = _DISCHARGE_TARGET_SOURCES
@@ -2909,6 +3048,9 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
             if rule_id == "LX0609-05-02-01"
             else ("discharge_record",)
         )
+        # 019 有手术记录时专项口径只核对手术记录，不依赖未消费的日常病程。
+        if typed_rule and rule_id == "LX0609-06-02-02" and materials["surgery_record"].state == "present":
+            required_sources = ("surgery_record",)
         if rule_id in typed_requested and any(
             materials[source_key].state == "error"
             for source_key in required_sources
@@ -2920,10 +3062,18 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                 executor_type="program",
             )
             continue
-        if rule_id in typed_requested and any(
+        # 013 的病理结果只需在一种允许的文书中被明确记录。未接入的备选表
+        # 不妨碍核对现有文书，但缺少备选表时不能由未见推导缺陷。
+        missing_alternative = (
+            typed_rule and rule_id == "LX0609-06-02-03"
+            and any(materials[key].state == "unavailable" for key in required_sources)
+        )
+        if missing_alternative:
+            required_sources = tuple(key for key in required_sources if materials[key].state != "unavailable")
+        if rule_id in typed_requested and (not required_sources or any(
             materials[source_key].state in {"unavailable", "truncated"}
             for source_key in required_sources
-        ):
+        )):
             emit_outcome(
                 rule_id,
                 "data_gap",
@@ -2965,7 +3115,7 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
         if rule_id == "LX0609-06-02-02" and all(
             state == "empty" for state in target_states
         ):
-            if _has_surgical_procedure_evidence(
+            if (typed_rule and material_review_active()) or _has_surgical_procedure_evidence(
                 pathology_master=master,
                 pathology_report=report,
                 daily_course_record=materials["daily_course_record"],
@@ -3028,7 +3178,7 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
             )
             continue
         if typed_rule and rule_id in {"LX0609-06-02-02", "LX0609-06-02-03"}:
-            target_materials = {key: materials[key] for key in required_sources}
+            target_materials = {key: materials[key] for key in target_context_sources}
             sampling_rule = rule_id == "LX0609-06-02-02"
             # 院方口径（2026-10-10）：019 有手术记录时只认手术记录中的取材记录；
             # 本次没有手术记录（内镜、穿刺等活检）时，核对日常病程记录。
@@ -3053,10 +3203,9 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                     if sampling_rule else target_materials
                 ),
                 llm_client=llm_client,
-                surgery_record_empty=sampling_rule and target_materials["surgery_record"].state == "empty",
+                surgery_record_empty=target_materials["surgery_record"].state == "empty",
                 surgical_procedure_evidenced=(
-                    sampling_rule
-                    and target_materials["surgery_record"].state == "empty"
+                    target_materials["surgery_record"].state == "empty"
                     and _has_surgical_procedure_evidence(
                         pathology_master=master,
                         pathology_report=report,
@@ -3064,6 +3213,7 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                         evidence_materials=evidence_materials,
                     )
                 ),
+                evidence_materials=evidence_materials,
                 **horizon_kwargs,
             )
             llm_call_count += documentation.llm_call_count
@@ -3124,18 +3274,64 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
             continue
         if rule_id == "LX0609-08-01-04" and typed_rule:
             discharge = materials["discharge_record"]
-            status, reason_code, display_facts, explicit_missing_rows = _typed_discharge_plan_outcome(
-                discharge
-            )
+            if any(document_validity_issue(row) or document_content_integrity_issue(
+                row, texts=(_row_text(row),)
+            ) or not (_course_record_text(row) or _clean(row.get("discharge_order"))
+                      or _clean(row.get("treatment_course"))) for row in discharge.rows):
+                emit_outcome(rule_id, "data_gap", "tumor_target_projection_unavailable", executor_type="program")
+                continue
+            refs = typed_document_refs(("discharge_record", discharge.rows))
+            if material_review_active():
+                if len(discharge.rows) != 1 or len(refs) != 1:
+                    emit_outcome(rule_id, "data_gap", "association_failed", executor_type="program", fact_refs=refs)
+                    continue
+                sentences = plan_sentences(discharge.rows[0])
+                if not sentences:
+                    emit_outcome(rule_id, "data_gap", "required_field_missing", executor_type="program", fact_refs=refs)
+                    continue
+                if not callable(getattr(llm_client, "generate", None)):
+                    emit_outcome(rule_id, "technical_error", "tumor_llm_failure", executor_type="llm", fact_refs=refs)
+                    continue
+                llm_call_count += 1
+                try:
+                    response = await read_plan(llm_client, sentences)
+                except Exception as error:
+                    emit_outcome(rule_id, "technical_error", luxian_0609_llm_call_failure_reason(error, "tumor_llm_failure"),
+                                 executor_type="llm", fact_refs=refs)
+                    continue
+                try:
+                    prompt, completion, total, elapsed = _usage(response)
+                    prompt_tokens += prompt
+                    completion_tokens += completion
+                    total_tokens += total
+                    api_time += elapsed
+                    if safe_model_output_reason(response) == "model_output_truncated":
+                        raise ValueError("truncated oncology plan")
+                    plan = plan_state(_response_text(response), sentences, document=discharge.rows[0])
+                except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
+                    emit_outcome(rule_id, "technical_error", safe_model_output_reason(response),
+                                 executor_type="llm", fact_refs=refs)
+                    continue
+                if plan == "unknown":
+                    emit_outcome(rule_id, "data_gap", "semantic_extraction_unresolved", executor_type="llm", fact_refs=refs)
+                    continue
+                missing = plan in {"explicit_no_plan", "not_documented"}
+                outcome = _discharge_plan_outcome(
+                    plan in {"treatment", "both"}, plan in {"follow_up", "both"},
+                    not missing, discharge.rows if missing else (),
+                )
+            else:
+                outcome = _legacy_discharge_plan_outcome(discharge)
+            status, reason_code, display_facts, explicit_missing_rows = outcome
             assert evidence_materials is not None
             scope = evidence_materials.scope("discharge_record")
             emit_outcome(
                 rule_id,
                 status,
                 reason_code,
-                executor_type="program",
+                executor_type="llm" if material_review_active() else "program",
                 display_facts=display_facts,
-                fact_refs=typed_document_refs(("discharge_record", discharge.rows)),
+                fact_refs=refs,
                 positive_document_refs=(
                     typed_document_refs(("discharge_record", explicit_missing_rows))
                     if scope is None or scope.get("status") in AFFIRMATIVE_SCOPE_STATES else ()

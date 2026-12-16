@@ -12,6 +12,16 @@ export interface CustomerQcNotExecutedPresentation {
   suggestion: string
 }
 
+// AI 建议始终单列，不能计入确定问题、合格或不适用。
+export const AI_REVIEW_LABELS = {
+  ai_suggested_non_compliant: 'AI判断：疑似问题',
+  ai_suggested_compliant: 'AI判断：未见问题',
+} as const
+
+export function isAiSuggestion(status: string): status is keyof typeof AI_REVIEW_LABELS {
+  return Object.prototype.hasOwnProperty.call(AI_REVIEW_LABELS, status)
+}
+
 const STATUS_MAP: Record<string, CustomerQcDecisionStatus> = {
   compliant: 'compliant',
   pass: 'compliant',
@@ -36,6 +46,7 @@ const STATUS_MAP: Record<string, CustomerQcDecisionStatus> = {
   unknown: 'evaluation_unknown',
   needs_review: 'evaluation_unknown',
   ai_suggested_non_compliant: 'evaluation_unknown',
+  ai_suggested_compliant: 'evaluation_unknown',
 }
 
 const UNAVAILABLE_EVIDENCE_CODES = new Set([

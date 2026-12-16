@@ -20,6 +20,7 @@ describe('固定东华来源，历史与材料专用入口保持中立', () => {
   it('历史任务和带job_id的原文请求由后端保存身份决定', () => {
     expect(clinicalSourceForRequest('/api/v1/qc/sichuan/workspace/batch-jobs/old')).toBeUndefined()
     expect(clinicalSourceForRequest('/api/v1/emr/V/documents?job_id=old')).toBeUndefined()
+    expect(clinicalSourceForRequest('/api/v1/emr/V/documents', 'GET', { job_id: 'old' })).toBeUndefined()
   })
   it('客户材料页不把材料伪标为东华', () => {
     window.history.replaceState({}, '', '/workstation-v5/customer-sample-validation?source_id=legacy_pg')

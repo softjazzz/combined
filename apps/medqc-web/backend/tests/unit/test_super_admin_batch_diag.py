@@ -204,11 +204,37 @@ def test_workspace_service_cross_user_super_admin_and_owner_isolation(sqlite_wor
     assert canceled["status"] == "canceled"
     assert canceled["summary"]["cancelled_by"] == "super_admin"
 
-    # Retry: wrong owner blocked, super-admin retries user-b's failed job
-    assert ws.retry_batch_job(job_id="job-user-b-failed", created_by="user-a") is None
-    retried = ws.retry_batch_job(job_id="job-user-b-failed", created_by=None)
-    assert retried is not None
-    assert retried["status"] == "queued"
+    # 无业务补跑架构：服务层已移除 retry_batch_job；旧客户端访问 /retry 路由返回 404，
+    # 独立新任务具有独立 ID、受相同跨用户授权隔离保护，且绝不覆盖旧失败任务的结果与报告。
+    assert not hasattr(ws, "retry_batch_job")
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from app.routers import custom_qc as custom_qc_router
+
+    legacy_app = FastAPI()
+    legacy_app.include_router(qc_sichuan.router)
+    legacy_app.include_router(custom_qc_router.router)
+    with TestClient(legacy_app) as client:
+        assert client.post("/api/v1/qc/sichuan/workspace/batch-jobs/job-user-b-failed/retry").status_code == 404
+        assert client.post("/api/v1/custom-qc/workspace/batch-jobs/job-user-b-failed/retry").status_code == 404
+
+    independent_job = ws.create_batch_job(
+        draft={"id": "sichuan-rule-library", "rule_code": "SC-BATCH", "name": "用户B独立重做任务", "scene": "final"},
+        scope="final",
+        filters={"rule_ids": ["SC-002"]},
+        record_ids=["V-001"],
+        total_records=1,
+        created_by="user-b",
+    )
+    assert independent_job["id"] != "job-user-b-failed"
+    assert independent_job["status"] == "queued"
+    assert ws.get_batch_job(job_id=independent_job["id"], created_by="user-a") is None
+    assert ws.get_batch_job(job_id=independent_job["id"], created_by=None)["created_by"] == "user-b"
+
+    old_failed = ws.get_batch_job(job_id="job-user-b-failed", created_by=None)
+    assert old_failed is not None
+    assert old_failed["status"] == "failed"
+    assert old_failed["summary"]["review_report"]["scope"] == "luxian_0609_qc_v1"
 
 
 # ---------------------------------------------------------------------------

@@ -1250,7 +1250,8 @@ def test_existing_consultation_draft_endpoint_remains_unchanged_even_when_switch
                 "items": [_synthetic_item("LX0609-03-01-01")],
             }
 
-    async def _fake_generate_draft(*, item):
+    async def _fake_generate_draft(*, item, identity_values):
+        assert identity_values
         return {"available": True, "rule_id": item["rule_id"], "draft": "拟按会诊意见完善相关检查。"}
 
     monkeypatch.setattr(qc_sichuan, "generate_remediation_draft", _fake_generate_draft)

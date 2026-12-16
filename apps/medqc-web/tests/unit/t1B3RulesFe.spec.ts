@@ -112,7 +112,6 @@ vi.mock('@/services/sichuan-rule-workspace-service', () => ({
   getSichuanWorkspaceBatchJob: hoisted.getSichuanWorkspaceBatchJob,
   getSichuanWorkspaceBatchJobDebugSnapshot: hoisted.getSichuanWorkspaceBatchJobDebugSnapshot,
   cancelSichuanWorkspaceBatchJob: vi.fn(),
-  retrySichuanWorkspaceBatchJob: vi.fn(),
   exportSichuanWorkspaceBatchJob: vi.fn(),
 }))
 
@@ -130,7 +129,6 @@ vi.mock('@/services/custom-rule-workspace-service', () => ({
   listWorkspaceBatchJobs: hoisted.listWorkspaceBatchJobs,
   getWorkspaceBatchJob: hoisted.getWorkspaceBatchJob,
   cancelWorkspaceBatchJob: vi.fn(),
-  retryWorkspaceBatchJob: vi.fn(),
   exportWorkspaceBatchJob: vi.fn(),
 }))
 

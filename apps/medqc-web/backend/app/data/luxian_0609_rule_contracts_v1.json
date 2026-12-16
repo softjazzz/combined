@@ -292,23 +292,23 @@
     },
     {
       "rule_id": "LX0609-05-02-01",
-      "contract_version": "v4",
+      "contract_version": "v5",
       "family_key": "tumor_pathology",
       "executor_key": "tumor_pathology",
       "execution_mode": "native_async",
       "decision_authority": "program_then_optional_llm",
-      "max_llm_calls_per_rule": 1,
+      "max_llm_calls_per_rule": 2,
       "source_contract_state": "typed_malignancy_gate_v1",
       "golden_gate_state": "pending"
     },
     {
       "rule_id": "LX0609-08-01-04",
-      "contract_version": "v4",
+      "contract_version": "v5",
       "family_key": "tumor_pathology",
       "executor_key": "tumor_pathology",
       "execution_mode": "native_async",
       "decision_authority": "program_then_optional_llm",
-      "max_llm_calls_per_rule": 1,
+      "max_llm_calls_per_rule": 2,
       "source_contract_state": "typed_malignancy_gate_v1",
       "golden_gate_state": "pending"
     },

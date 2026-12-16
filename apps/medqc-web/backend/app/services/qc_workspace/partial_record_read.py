@@ -129,6 +129,7 @@ class SavedPartialRecordBatch:
     stale_interrupted: bool = False
     preserved_complete_allowed: bool = False
     material_failure_terminated: bool = False
+    retry_degraded: bool = False
 
     @classmethod
     def from_payload(
@@ -136,10 +137,11 @@ class SavedPartialRecordBatch:
         *,
         summary: Any,
         items: Any,
-        failures: Any,
+        failures: Any, verified_retry: bool = False,
     ) -> SavedPartialRecordBatch:
         if not (isinstance(summary, Mapping) and isinstance(items, list) and isinstance(failures, list)):
             raise ValueError("saved_partial_result_invalid")
+        retry_degraded = bool(summary.get("retry_result_error"))
         items_by_ref: dict[CaseRef, list[dict[str, Any]]] = {}
         failures_by_ref: dict[CaseRef, list[Mapping[str, Any]]] = {}
         exact_identities = True
@@ -150,6 +152,9 @@ class SavedPartialRecordBatch:
             exact_identities = exact_identities and has_exact_case_identity(item)
         for failure in failures:
             if not isinstance(failure, Mapping) or not all(ref := CaseRef.from_mapping(failure)):
+                if retry_degraded:
+                    exact_identities = False
+                    continue
                 raise ValueError("saved_partial_failure_invalid")
             failures_by_ref.setdefault(ref, []).append(failure)
             exact_identities = exact_identities and has_exact_case_identity(failure)
@@ -159,8 +164,17 @@ class SavedPartialRecordBatch:
             failures_by_ref,
             exact_identities,
             bool(summary.get("stale_attempt")),
-            isinstance(summary.get("unprocessed_record_retry"), Mapping),
+            verified_retry or isinstance(summary.get("unprocessed_record_retry"), Mapping),
             _is_material_failure_terminated(summary, failures),
+            retry_degraded,
+        )
+
+    @classmethod
+    def from_job(cls, job):
+        # 历史补跑可能没有根信封。只允许本次解析过完整派生链的结果使用此回退。
+        return cls.from_payload(
+            summary=job.get("summary"), items=job.get("items"), failures=job.get("failed_records"),
+            verified_retry=bool(job.get("_verified_retry_ids")),
         )
 
     @classmethod
@@ -202,6 +216,7 @@ class SavedPartialRecordBatch:
             items=items, failures=failures, ref=ref, expected_rules=expected_rules,
             projection_key=projection_key, projector=projector,
             allow_complete_stale_record=allow_complete_preserved,
+            retry_degraded=self.retry_degraded,
         )
 
 
@@ -221,52 +236,8 @@ def read_saved_partial_record(
     expected_rules: list[str], projection_key: str,
     projector: Callable[[dict[str, Any]], dict[str, Any]],
 ) -> dict[str, Any]:
-    """从顶层权威成功项校验同病例、同范围；不重判、不拼接其他轮次。"""
-    stale_interrupted = isinstance(summary, Mapping) and bool(summary.get("stale_attempt"))
-    if (
-        not isinstance(summary, Mapping)
-        or not isinstance(items, list)
-        or not isinstance(failures, list)
-    ):
-        raise ValueError("saved_partial_result_invalid")
-    rows: list[dict[str, Any]] = []
-    exact_identities = True
-    for item in items:
-        if not isinstance(item, dict):
-            raise ValueError("saved_partial_result_invalid")
-        exact_identities = exact_identities and has_exact_case_identity(item)
-        if CaseRef.from_mapping(item) == ref:
-            rows.append(item)
-    matching_failures = []
-    for failure in failures:
-        if not isinstance(failure, Mapping) or not all(CaseRef.from_mapping(failure)):
-            raise ValueError("saved_partial_failure_invalid")
-        exact_identities = exact_identities and has_exact_case_identity(failure)
-        if CaseRef.from_mapping(failure) == ref:
-            matching_failures.append(failure)
-    material_failure_recovery = bool(
-        exact_identities and _is_material_failure_terminated(summary, failures)
-    )
-    allow_complete_stale = bool(stale_interrupted and rows and not matching_failures)
-    allow_complete_preserved = bool(
-        (
-            stale_interrupted
-            or isinstance(summary.get("unprocessed_record_retry"), Mapping)
-            or material_failure_recovery
-        )
-        and rows
-        and not matching_failures
-    )
-    if (
-        not isinstance(summary.get("rule_results"), list)
-        and not allow_complete_stale
-        and not material_failure_recovery
-    ):
-        raise ValueError("saved_partial_result_invalid")
-    return _project_saved_partial_record(
-        items=rows, failures=matching_failures, ref=ref, expected_rules=expected_rules,
-        projection_key=projection_key, projector=projector,
-        allow_complete_stale_record=allow_complete_preserved,
+    return SavedPartialRecordBatch.from_payload(summary=summary, items=items, failures=failures).read(
+        ref=ref, expected_rules=expected_rules, projection_key=projection_key, projector=projector,
     )
 
 
@@ -275,18 +246,70 @@ def _project_saved_partial_record(
     expected_rules: list[str], projection_key: str,
     projector: Callable[[dict[str, Any]], dict[str, Any]],
     allow_complete_stale_record: bool = False,
+    retry_degraded: bool = False,
 ) -> dict[str, Any]:
-    reconciled = reconcile_case_scope(
-        items=items,
-        failures=failures,
-        ref=ref,
-        expected_rules=expected_rules,
-        allow_complete_without_failures=allow_complete_stale_record,
-        preparation_identities_valid=False,
-    )
-    failed_rules = list(reconciled.failed_rule_ids)
-    # 失败详情只暴露规则身份，不输出原始异常或患者坐标。
-    safe_failures = [{"rule_id": rule_id} for rule_id in failed_rules]
+    from .case_ledger import canonical_envelope_items_are_consistent, rule_id_from_mapping
+
+    degraded_missing_rules: list[str] = []
+    try:
+        reconciled = reconcile_case_scope(
+            items=items,
+            failures=failures,
+            ref=ref,
+            expected_rules=expected_rules,
+            allow_complete_without_failures=allow_complete_stale_record,
+            preparation_identities_valid=False,
+        )
+        failed_rules = list(reconciled.failed_rule_ids)
+        execution_status = (
+            "completed" if reconciled.status == "complete" else reconciled.status
+        )
+    except ValueError as exc:
+        if not (retry_degraded and items and str(exc) == "saved_partial_scope_invalid"):
+            raise
+        # 历史补跑链失信降级且原失败清单被清空或残缺时：仍严格逐条校验原尝试已保存的合法条目，
+        # 并以应交付规则差集明确标记为未完成（partial_failed），绝不升级为完整交付。
+        expected_set = set(expected_rules)
+        delivered_rules: list[str] = []
+        for item in items:
+            if not isinstance(item, Mapping) or CaseRef.from_mapping(item) != ref:
+                raise ValueError("saved_partial_result_invalid") from None
+            rule_id = rule_id_from_mapping(item)
+            if not rule_id or rule_id not in expected_set:
+                raise ValueError("saved_partial_result_invalid") from None
+            delivered_rules.append(rule_id)
+        if not canonical_envelope_items_are_consistent(list(items)):
+            raise ValueError("saved_partial_result_invalid") from None
+        delivered_set = set(delivered_rules)
+        degraded_missing_rules = [r for r in expected_rules if r not in delivered_set]
+        if not degraded_missing_rules:
+            raise ValueError("saved_partial_scope_invalid") from None
+        failed_rules = list(degraded_missing_rules)
+        execution_status = "partial_failed"
+    # 失败详情只暴露规则身份与经白名单校验的交付合同诊断，不输出原始异常、原文或患者坐标。
+    from .execution_failure import _safe_preserved_delivery_contract_diagnostics
+
+    failure_by_rule: dict[str, Mapping[str, Any]] = {}
+    for failure in failures:
+        if not isinstance(failure, Mapping):
+            continue
+        rid = rule_id_from_mapping(failure)
+        if rid and rid not in failure_by_rule:
+            failure_by_rule[rid] = failure
+    safe_failures: list[dict[str, Any]] = []
+    for rule_id in failed_rules:
+        entry: dict[str, Any] = {"rule_id": rule_id}
+        raw_failure = failure_by_rule.get(rule_id)
+        if raw_failure is not None:
+            preserved_diag = _safe_preserved_delivery_contract_diagnostics(
+                failure_status=str(raw_failure.get("failure_status") or raw_failure.get("status") or "technical_error"),
+                reason_code=str(raw_failure.get("reason_code") or ""),
+                item=raw_failure,
+            )
+            if preserved_diag:
+                entry["reason_code"] = str(raw_failure.get("reason_code") or "").strip().lower()
+                entry.update(preserved_diag)
+        safe_failures.append(entry)
     record_ref = keyed_ref("rec", ref.as_key(), hmac_key=projection_key)
     projected = []
     for item in items:
@@ -299,9 +322,7 @@ def _project_saved_partial_record(
         projected.append(public)
     return {
         "record_ref": record_ref, "items": projected,
-        "execution_status": (
-            "completed" if reconciled.status == "complete" else reconciled.status
-        ),
+        "execution_status": execution_status,
         "failed_rule_ids": failed_rules, "failed_rule_count": len(failed_rules),
         "failed_rules": safe_failures, "completed_rule_count": len(items),
     }

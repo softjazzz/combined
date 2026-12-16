@@ -386,12 +386,17 @@ _NATIVE_SOURCE_FIELDS = {
         "report_datetime",
         "exam_result_status",
         "report_status",
+        "record_status",
         "record_content",
     ),
     "exam_item_report": (
         "modality",
+        "document_title",
         "document_id",
         "exam_id",
+        "exam_no",
+        "item_id",
+        "order_id",
         "description",
         "item_code",
         "item_name",
@@ -404,10 +409,17 @@ _NATIVE_SOURCE_FIELDS = {
         "exam_conclusion",
         "impression",
         "conclusion",
+        "exam_findings",
+        "findings",
+        "exam_result_status",
+        "report_status",
+        "document_status",
+        "record_status",
         "record_content",
     ),
     "labtest_master": (
         "test_id",
+        "sample_datetime",
         "order_id",
         "labtest_subject",
         "lab_type",
@@ -420,6 +432,10 @@ _NATIVE_SOURCE_FIELDS = {
     ),
     "labtest_item_report": (
         "labtest_subject",
+        "document_status",
+        "report_status",
+        "result_status",
+        "labtest_result_status",
         "document_id",
         "test_id",
         "test_no",
@@ -724,6 +740,12 @@ _NATIVE_SOURCE_FIELDS = {
     ),
     "crisis_value_record": (
         "document_id",
+        "document_status",
+        "report_id",
+        "test_id",
+        "disposition_time",
+        "first_disposition_time",
+        "is_first_disposition",
         "document_title",
         *AUTHORITATIVE_DOCUMENT_TIME_FIELDS,
         "record_datetime",
@@ -848,7 +870,7 @@ _SNAPSHOT_SOURCE_FIELDS[EVALUATION_HORIZON_SOURCE_KEY] = (
     "row_ref",
 )
 _SNAPSHOT_SOURCE_FIELDS[ROUTINE_LAB_ITEM_SOURCE_KEY] = tuple(dict.fromkeys((
-    *_NATIVE_SOURCE_FIELDS["labtest_item_report"], "report_status", "document_status", "document_title",
+    *_NATIVE_SOURCE_FIELDS["labtest_item_report"], "document_title",
 )))
 _SNAPSHOT_SOURCE_FIELDS["inpat_nondrug_order"] = (
     "order_id",
@@ -1055,11 +1077,6 @@ class SnapshotSourceRows:
         if rows_owned and scope_owned:
             object.__setattr__(instance, "_owned_immutable", True)
         return instance
-
-
-def _freeze_scope(value):
-    _, frozen = _freeze_owned_scope_value(value)
-    return frozen
 
 
 def canonical_source_evidence(value: Any) -> str:
@@ -1322,6 +1339,16 @@ def luxian_0609_native_source_row_limit(source_key: str) -> int:
     return _source_limit(source_key)
 
 
+def _severity_order_state(row: Mapping[str, Any]) -> str:
+    """稳定性排除与查房频次共用医嘱效力。撤销时间与有效状态矛盾时两者均不可采信。"""
+    status = str(row.get("order_status") or "").strip()
+    if status in _EXCLUDED_SEVERITY_ORDER_STATUSES:
+        return "excluded"
+    if status not in _EFFECTIVE_SEVERITY_ORDER_STATUSES or str(row.get("canceled_datetime") or "").strip():
+        return "unresolved"
+    return "effective"
+
+
 @case_material.material_query
 def has_luxian_0609_current_visit_unstable_order(
     *, institute_id: str, patient_id: str, visit_id: str, source_schema: str | None
@@ -1376,15 +1403,20 @@ def has_luxian_0609_current_visit_unstable_order(
                 ).first()
         except Exception:
             raise SourceEvidenceQueryError() from None
-        return row is not None
+        if row is not None:
+            raise SourceEvidenceUnavailable()
+        return False
 
     order_status_col = bundle_assembly._quote_ident("order_status")
     excluded_placeholders = ", ".join(
         f":{key}" for key in _EXCLUDED_SEVERITY_ORDER_STATUS_PARAMS
     )
     limit_rows = 50
+    projection = [order_name_col, order_status_col]
+    if "canceled_datetime" in columns:
+        projection.append(bundle_assembly._quote_ident("canceled_datetime"))
     sql = (
-        f"SELECT DISTINCT {order_name_col}, {order_status_col} "
+        f"SELECT DISTINCT {', '.join(projection)} "
         f"FROM {bundle_assembly._qualified_table(trusted_schema, source_key)} "
         f"{base_where} "
         f"AND ({order_status_col} IS NULL "
@@ -1413,15 +1445,11 @@ def has_luxian_0609_current_visit_unstable_order(
             continue
         if any(marker in order_name for marker in _SEVERITY_ORDER_CANCELLED_NAME_MARKERS):
             continue
-        order_status = row.get("order_status")
-        normalized_status = (
-            order_status.strip() if isinstance(order_status, str) else ""
-        )
-        if normalized_status in _EFFECTIVE_SEVERITY_ORDER_STATUSES:
+        state = _severity_order_state(row)
+        if state == "effective":
             return True
-        if normalized_status in _EXCLUDED_SEVERITY_ORDER_STATUSES:
-            continue
-        has_unresolved = True
+        if state == "unresolved":
+            has_unresolved = True
     if has_unresolved or len(raw_rows) > limit_rows:
         raise SourceEvidenceUnavailable()
     return False
@@ -1465,6 +1493,7 @@ def read_luxian_0609_severity_order_rows(
             "planned_start_datetime",
             "planned_end_datetime",
             "order_status",
+            "canceled_datetime",
         )
         if field in columns
     )
@@ -1541,17 +1570,10 @@ def read_luxian_0609_severity_order_rows(
         normalized_status = (
             order_status.strip() if isinstance(order_status, str) else ""
         )
-        if normalized_status in _EFFECTIVE_SEVERITY_ORDER_STATUSES:
-            status_state = "effective"
-        elif normalized_status in _EXCLUDED_SEVERITY_ORDER_STATUSES:
-            status_state = "excluded"
-        else:
-            status_state = "unresolved"
-        lifecycle_state = (
-            "stopped"
-            if normalized_status in _STOPPED_SEVERITY_ORDER_STATUSES
-            else "active" if status_state == "effective" else ""
-        )
+        status_state = _severity_order_state(row)
+        lifecycle_state = ""
+        if status_state == "effective":
+            lifecycle_state = "stopped" if normalized_status in _STOPPED_SEVERITY_ORDER_STATUSES else "active"
         event_kind = (
             "end"
             if any(marker in order_name for marker in _SEVERITY_ORDER_TERMINAL_MARKERS)
@@ -2317,7 +2339,8 @@ _RUNTIME_CAPTURE_SOURCE_KEYS: tuple[str, ...] = (
 def capture_source_catalog() -> dict[str, tuple[str, ...]]:
     """对材料捕获方公开本次需采集的 0609 来源键清单（避免直接读取私有字段表）。"""
     return {
-        "native_source_keys": tuple(_NATIVE_SOURCE_FIELDS),
+        # 检查检验医嘱来自非药品医嘱的筛选结果，不能把派生键拿去查物理表。
+        "native_source_keys": tuple(key for key in _NATIVE_SOURCE_FIELDS if key != CURRENT_VISIT_EXAM_LAB_ORDER_SOURCE_KEY),
         "snapshot_source_keys": tuple(_SNAPSHOT_SOURCE_FIELDS),
         "runtime_source_keys": _RUNTIME_CAPTURE_SOURCE_KEYS,
     }

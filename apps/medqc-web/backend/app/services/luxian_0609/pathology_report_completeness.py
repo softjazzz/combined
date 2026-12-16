@@ -12,6 +12,10 @@ from datetime import date, datetime
 import re
 from typing import Any
 
+from ..material_review import material_review_active
+from .exam_report_identity import report_status_blocks_release
+from .positive_evidence_admission import document_validity_issue
+
 
 PATHOLOGY_REPORT_COMPLETENESS_RULE_ID = "LX0609-06-02-01"
 PATHOLOGY_COMPLETENESS_SOURCES = ("pathology_exam_master", "pathology_exam_report")
@@ -119,8 +123,23 @@ def _valid_report_time(value: Any) -> bool:
     return True
 
 
+def pathology_report_blocked(row: Mapping[str, Any]) -> bool:
+    """三条病理规则共同确认报告状态。草稿中的时间与诊断均不能证明正式发布。"""
+    if material_review_active():
+        # 院内病理系统正式审核发布状态常记为“审核”（区别于待审核/审核中/未审核）；
+        # 仅在带有有效审核/报告时间或审核人且其余文书状态均合法时视为已发布，否则仍 fail-closed。
+        if _text(row.get("report_status")) == "审核" and (
+            _valid_report_time(row.get("review_datetime"))
+            or _valid_report_time(row.get("report_datetime"))
+            or bool(_text(row.get("reviewer")))
+        ):
+            return report_status_blocks_release({**row, "report_status": "已审核"})
+        return report_status_blocks_release(row)
+    return bool(document_validity_issue(row))
+
+
 def _report_exists(row: Mapping[str, Any]) -> bool:
-    if _text(row.get("report_status")) in _REPORT_EXCLUDED_STATES:
+    if pathology_report_blocked(row) or _text(row.get("report_status")) in _REPORT_EXCLUDED_STATES:
         return False
     # 这是报告单存在性，不要求诊断字段、镜下所见等每列同时有值。
     if _valid_report_time(row.get("report_datetime")):
@@ -172,6 +191,7 @@ def evaluate_pathology_report_completeness(
     report_rows: Sequence[Mapping[str, Any]],
     source_states: Mapping[str, str],
     source_completeness: Mapping[str, str],
+    observed_only: bool = False,
     document_refs: Callable[[str, Sequence[Mapping[str, Any]]], tuple[str, ...]],
 ) -> PathologyCompletenessOutcome:
     """输出四态及已裁决的逐事件事实，不允许后续展示层重判临床事实。"""
@@ -213,6 +233,8 @@ def evaluate_pathology_report_completeness(
     source_gap = not all(complete.values())
     if source_gap:
         status, reason = "data_gap", "pathology_source_unavailable"
+    elif observed_only and not checked_events:
+        status, reason = "data_gap", "source_empty"
     elif any(event["reason_code"] == "target_report_missing" for event in checked_events):
         status, reason = "data_gap", "target_report_missing"
     elif "data_gap" in statuses:

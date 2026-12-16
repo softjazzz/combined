@@ -27,6 +27,7 @@ from app.services.luxian_0609.executor_registry import (
     LEGACY_NATIVE_EXECUTION_ORDER,
     LegacyFamilyExecutionResources,
     LegacyNativeExecutorFunctions,
+    NativeFamilyCalls,
     build_luxian_0609_legacy_executor_registry,
     resolve_legacy_executor_material_source_keys,
     _to_envelope,
@@ -589,3 +590,44 @@ async def test_legacy_adapters_cover_registered_keys_and_preserve_call_order():
     assert "rule_ids" not in calls[-2][1]
     assert calls[-1][1]["rule_ids"] == ("LX0609-09-02-01",)
     assert calls[-1][1]["evidence_materials"] is materials
+
+
+@pytest.mark.parametrize("unified", [False, True])
+def test_native_family_argument_contracts(unified):
+    identity = {"institute_id", "patient_id", "visit_id", "source_schema"}
+    selected = {"rule_ids", "llm_client"}
+    evidence = selected | {"wrapper_rules", "evidence_payload"}
+    snapshot = {"evidence_snapshot", "evidence_materials", "decision_rule_ids"}
+    expected = {
+        "surgery_presence": identity | {"rule_ids"},
+        "basic_timeliness": identity | selected | {"evidence_payload"},
+        "exam_lab": evidence,
+        "surgery_document": evidence,
+        "consultation_quality": identity | selected | snapshot,
+        "transfusion": identity | evidence,
+        "tumor_pathology": identity | evidence,
+        "course_quality": identity | evidence,
+        "surgery_gate": identity | evidence,
+        "surgery_mdt": identity | {"llm_client"},
+        "extended_document": selected | snapshot,
+    }
+    assert set(expected) == set(LEGACY_NATIVE_EXECUTION_ORDER)
+    checked = []
+    resources = LegacyFamilyExecutionResources(
+        wrapper_rules=(), evidence_payload={}, institute_id="I", patient_id="P",
+        visit_id="V", source_schema="cdm", llm_client=object(),
+        decision_rule_ids=("A", "B"), before_call=lambda: checked.append(True),
+    )
+    functions = LegacyNativeExecutorFunctions(**{key: dict for key in expected})
+    calls = NativeFamilyCalls(resources, functions, [], frozenset(resources.decision_rule_ids))
+    for key, names in expected.items():
+        params = calls.invoke(key, ("A", "C"), unified=unified)
+        if unified:
+            names = names | snapshot
+            if key in ("tumor_pathology", "surgery_gate"):
+                names = names | {"malignancy_resolver"}
+        assert set(params) == names, key
+        if "decision_rule_ids" in names:
+            full = not unified and key == "consultation_quality"
+            assert params["decision_rule_ids"] == (("A", "B") if full else ("A",))
+    assert len(checked) == len(expected)
