@@ -419,6 +419,7 @@ _NATIVE_SOURCE_FIELDS = {
     ),
     "labtest_master": (
         "test_id",
+        "test_no",
         "sample_datetime",
         "order_id",
         "labtest_subject",

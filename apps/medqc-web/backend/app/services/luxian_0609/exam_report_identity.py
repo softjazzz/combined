@@ -92,6 +92,27 @@ def has_pending_body_clause(row: Mapping[str, Any]) -> bool:
     return False
 
 
+_AUDITED_REPORT_STATUS_FIELDS = frozenset({"report_status", "labtest_result_status", "result_status"})
+
+
+def is_formal_audited_report_status(
+    row: Mapping[str, Any], *, key: str, state: str | None = None,
+) -> bool:
+    """受控识别东华 LIS/病理的正式“审核”发布态（严格区别于待审核/未审核/审核中）。
+
+    仅在状态精确为“审核”、存在可解析的报告/审核时间且无作废/截断/待报正文冲突时放行，
+    否则一律 fail-closed。
+    """
+    if key not in _AUDITED_REPORT_STATUS_FIELDS:
+        return False
+    normalized = clean(state if state is not None else row.get(key)).lower()
+    if normalized != "审核":
+        return False
+    if document_validity_issue(row) or document_content_integrity_issue(row) or has_pending_body_clause(row):
+        return False
+    return bool(_event_time_text((("", row),), ("report_time", "report_datetime", "review_datetime")))
+
+
 def report_status_blocks_release(row: Mapping[str, Any], *, imaging_report: bool = False) -> bool:
     """正式状态不能覆盖同一行中的冲突状态。状态缺失时继续由事实层检查时间和内容。"""
     if document_validity_issue(row) or document_content_integrity_issue(row):
@@ -108,7 +129,9 @@ def report_status_blocks_release(row: Mapping[str, Any], *, imaging_report: bool
                 for key in ("exam_conclusion", "exam_impression", "exam_result", "exam_findings"))
     )
     return any(
-        state not in FINAL_REPORT_STATES and state != "正常"
+        state not in FINAL_REPORT_STATES
+        and state != "正常"
+        and not is_formal_audited_report_status(row, key=key, state=state)
         for key in DOCUMENT_STATUS_FIELDS
         if not (key == "document_status" and report_with_time)
         if (state := clean(row.get(key)).lower())

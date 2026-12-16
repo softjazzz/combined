@@ -25,7 +25,8 @@ from .evidence_snapshot import Luxian0609EvidenceSnapshot, SourceCompleteness
 from .exam_order_linkage import resolve_exam_master_order_ids, sample_exam_groups
 from .exam_report_identity import (
     DOCUMENT_STATUS_FIELDS, FINAL_REPORT_STATES, IMAGING_PATTERN,
-    clean, conflicting_order_label, imaging_link_conflict, is_imaging_supply, normalized_name,
+    clean, conflicting_order_label, imaging_link_conflict, is_formal_audited_report_status,
+    is_imaging_supply, normalized_name,
     REPORT_FIELDS, has_pending_body_clause, substantive_report_value,
     report_groups, report_status_blocks_release, report_time_text,
 )
@@ -259,6 +260,10 @@ def extract_exam_report_fact(ref: str, row: Mapping[str, Any], *, imaging: bool 
     released = not release_blocked and not pending and (
         any(_time(row.get(field)) for field in ("report_time", "report_datetime"))
         or any(s in FINAL_REPORT_STATES for s in doc_statuses)
+        or any(
+            is_formal_audited_report_status(row, key=field)
+            for field in DOCUMENT_STATUS_FIELDS
+        )
     )
     formal_report = not excluded and released and has_body
     performed = not excluded and (
@@ -465,9 +470,39 @@ def _build_family_events(
             orders.setdefault(clean(row.get("order_id")) or f"missing:{ref}", []).append((ref, row))
     masters: dict[str, list[tuple[str, Mapping[str, Any]]]] = {}
     reports: dict[str, list[tuple[str, Mapping[str, Any]]]] = {}
-    for destination, source in ((masters, master_key), (reports, report_key)):
-        for ref, row in sources[source].rows:
-            destination.setdefault(clean(row.get(business_key)) or f"missing:{ref}", []).append((ref, row))
+    if family == "culture":
+        # 培养主表与明细优先按 test_id 分组；仅当某侧 test_id 缺失且 test_no 非空时，
+        # 安全回退到 test_no（并在主表同时有 test_id 与唯一 test_no 时允许无 test_id 的明细按 test_no 对齐），
+        # 绝不伪造 report_id 或跨申请合并。
+        master_test_no_to_key: dict[str, set[str]] = {}
+        for ref, row in sources[master_key].rows:
+            tid = clean(row.get("test_id"))
+            tno = clean(row.get("test_no"))
+            key = tid or tno or f"missing:{ref}"
+            masters.setdefault(key, []).append((ref, row))
+            if tno:
+                master_test_no_to_key.setdefault(tno, set()).add(key)
+        unique_master_by_test_no = {
+            tno: next(iter(keys))
+            for tno, keys in master_test_no_to_key.items()
+            if len(keys) == 1
+        }
+        for ref, row in sources[report_key].rows:
+            tid = clean(row.get("test_id"))
+            tno = clean(row.get("test_no"))
+            if tid:
+                key = tid
+            elif tno and tno in unique_master_by_test_no:
+                key = unique_master_by_test_no[tno]
+            elif tno:
+                key = tno
+            else:
+                key = f"missing:{ref}"
+            reports.setdefault(key, []).append((ref, row))
+    else:
+        for destination, source in ((masters, master_key), (reports, report_key)):
+            for ref, row in sources[source].rows:
+                destination.setdefault(clean(row.get(business_key)) or f"missing:{ref}", []).append((ref, row))
     used_orders: set[str] = set()
     order_event_keys: dict[str, set[str]] = {}
     events: list[HandbookEvent] = []
