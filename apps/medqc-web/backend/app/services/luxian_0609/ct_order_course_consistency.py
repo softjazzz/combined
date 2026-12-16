@@ -1126,7 +1126,9 @@ def validate_ct_display_facts(raw: Any) -> dict[str, Any] | None:
                     or type(location["field_path"]) is not str or location["field_path"] not in _COURSE_FIELDS
                     or type(location["start"]) is not int or type(location["end"]) is not int
                     or not 0 <= location["start"] < location["end"]
-                    or type(location["clause_id"]) is not str or re.fullmatch(r"C[1-9][0-9]{0,2}", location["clause_id"]) is None):
+                    or type(location["clause_id"]) is not str
+                    or re.fullmatch(r"C[1-9][0-9]{0,3}", location["clause_id"]) is None
+                    or int(location["clause_id"][1:]) > MAX_CLAUSES):
                 return None
         if (order["status"] in {"compliant", "non_compliant"} and not locations
                 and order["issue_kind"] != "course_record_missing"):

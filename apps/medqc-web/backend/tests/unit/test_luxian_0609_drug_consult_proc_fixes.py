@@ -783,3 +783,46 @@ async def test_10_03_01_out_of_catalog_procedures_stay_not_applicable_and_over_2
     rec_res = await inv_mod.check_invasive_procedure_records((trigger,), records, _RecClient())
     assert rec_res.state == "ready"
     assert rec_res.states == ((inv_mod.trigger_key(trigger), "documented"),)
+
+
+@pytest.mark.unit
+def test_antimicrobial_effect_quote_recovers_single_line_wrap_and_blocks_cross_paragraph_splice():
+    """EMR 同段硬折行（如“积极抗感\\n染”）可安全还原为逐字原文，但严禁跨空行拼接两段。"""
+    from app.services.luxian_0609.extended_document.antimicrobial_effect_extraction import (
+        _EffectViolation,
+        _assertion,
+    )
+
+    body_wrap = "今日复查血小板较少考虑与重症感染有关，积极抗感\n染，继续动态复查。"
+    assertion = _assertion(
+        {
+            "row_index": 0,
+            "target_index": 0,
+            "effect_state": "regimen",
+            "safety_state": "absent",
+            "quote": "血小板较少考虑与重症感染有关，积极抗感染，继续动态复查。",
+            "target_quote": "",
+        },
+        [body_wrap],
+        [body_wrap],
+        ["美罗培南"],
+    )
+    assert assertion.effect_state == "regimen"
+    assert assertion.quote == "血小板较少考虑与重症感染有关，积极抗感\n染，继续动态复查。"
+    assert assertion.quote in body_wrap
+
+    body_two_para = "血小板较少考虑与重症感染有关。\n\n继续动态复查。"
+    with pytest.raises(_EffectViolation):
+        _assertion(
+            {
+                "row_index": 0,
+                "target_index": 0,
+                "effect_state": "regimen",
+                "safety_state": "absent",
+                "quote": "血小板较少考虑与重症感染有关。继续动态复查。",
+                "target_quote": "",
+            },
+            [body_two_para],
+            [body_two_para],
+            ["美罗培南"],
+        )

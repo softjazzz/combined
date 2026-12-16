@@ -144,7 +144,7 @@ def _prompt(bodies: Sequence[str], targets: Sequence[str],
         "【微示例（区分 regimen 与 absent）】"
         "示例A（regimen）：target=某抗菌药，正文未提该药名，但写“持续高热可能与降阶梯使用抗菌药物及原发病未完全控制相关，明日复查血常规、PCT，必要时加强抗感染治疗” -> 已对当前降阶梯抗菌方案作出疗效判断，effect_state=regimen，quote摘该连续句，target_quote=\"\"。"
         "示例B（regimen）：target=某抗菌药，正文未提该药名，写“现患者仍有低热症状，维持现在治疗方案”或“1.复查感染指标较前下降，体温波动基本正常…4.继续原抗感染/抗真菌方案” -> 已结合发热/感染指标评述并决定维持方案，effect_state=regimen，quote摘疗效评述连续句，target_quote=\"\"。"
-        "示例C（absent）：target=某抗菌药，正文仅写“治疗上暂无调整，继续甲药联合乙药抗感染”且全篇未评述发热或感染指标变化 -> 无疗效评估，effect_state=absent，quote=\"\"，target_quote=\"\"。"
+        "示例C（absent）：target=某抗菌药，正文仅写“治疗上暂无调整，继续甲药联合乙药抗感染”或仅写非感染相关的一般症状（如“呼吸困难/精神稍缓解，继续当前治疗”）而全篇未评述发热、感染症状或感染指标变化 -> 无抗感染疗效评估，effect_state=absent，quote=\"\"，target_quote=\"\"。"
         "【安全性维度 safety_state】"
         "safety_state=present仅表示正文明确已完成对该目标药物的用药安全性评价（如有无药物不良反应、毒性或与用药相关的安全监测结果）；regimen表示完成整体方案安全性评价但未点名该药；仅记录一般情况或孤立检验值不构成安全性评价，为absent。"
         "只判断该药在该文书中的事实，不决定对应哪个医嘱或给药事件。"
@@ -271,6 +271,32 @@ def _assertions(response: Mapping[str, Any], originals: Sequence[str], bodies: S
     return tuple(sorted(result, key=lambda assertion: (assertion.row_index, assertion.target_index)))
 
 
+def _resolve_verbatim_quote(quote: str, body: str, original: str) -> str | None:
+    """要求引文逐字出自原文；仅兼容同段内的 EMR 硬折行（如“抗感\\n染”），严禁跨段落拼接。"""
+    if not quote:
+        return ""
+    if quote in body and quote in original:
+        return quote
+    if "\n" in quote or "\r" in quote or len(quote) < 6:
+        return None
+    compact_chars: list[str] = []
+    index_map: list[int] = []
+    for idx, ch in enumerate(body):
+        if ch not in ("\r", "\n"):
+            compact_chars.append(ch)
+            index_map.append(idx)
+    compact_body = "".join(compact_chars)
+    pos = compact_body.find(quote)
+    while pos != -1:
+        raw_start = index_map[pos]
+        raw_end = index_map[pos + len(quote) - 1] + 1
+        raw_span = body[raw_start:raw_end]
+        if "\n\n" not in raw_span.replace("\r\n", "\n") and raw_span in original:
+            return raw_span
+        pos = compact_body.find(quote, pos + 1)
+    return None
+
+
 def _assertion(item: Any, originals: Sequence[str], bodies: Sequence[str],
                targets: Sequence[str]) -> AntimicrobialEffectAssertion:
     if not isinstance(item, dict) or set(item) != {
@@ -295,9 +321,15 @@ def _assertion(item: Any, originals: Sequence[str], bodies: Sequence[str],
     ):
         raise ValueError("invalid fact")
     issues = []
-    if quote and (quote not in bodies[row] or quote not in originals[row]):
+    resolved_quote = _resolve_verbatim_quote(quote, bodies[row], originals[row]) if quote else ""
+    if quote and resolved_quote is None:
         issues.append(("invalid source quote", row, target, "quote", quote))
-    if target_quote and (target_quote != targets[target] or target_quote not in quote):
+    elif resolved_quote is not None:
+        quote = resolved_quote
+    if target_quote and (
+        target_quote != targets[target]
+        or (target_quote not in quote and target_quote not in quote.replace("\r", "").replace("\n", ""))
+    ):
         issues.append(("invalid target quote", row, target, "target_quote", target_quote))
     if "present" in states and (not quote or target_quote != targets[target]):
         issues.append(("missing positive quote", row, target, "quote/target_quote", quote))

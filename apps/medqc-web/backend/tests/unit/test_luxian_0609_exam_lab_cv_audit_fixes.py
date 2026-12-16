@@ -718,3 +718,76 @@ async def test_0604_preserves_not_applicable_when_lis_covers_all_effective_lab_o
         ("LX0609-06-04-01", "not_applicable", "trigger_absent_complete"),
         ("LX0609-06-04-02", "not_applicable", "trigger_absent_complete"),
     ]
+
+
+@pytest.mark.unit
+def test_exam_finding_analysis_redacts_transfer_in_header_before_comma_fragmentation():
+    """转入记录开头含“新建S章节:姓名，女，75岁”时，必须在逗号切片前先完整脱敏。"""
+    from app.services.luxian_0609.exam_finding_analysis import _course_text, _fragments
+    from app.services.luxian_0609.exam_lab_fact_extraction import ExamLabTextProjection
+
+    projection = ExamLabTextProjection(
+        context="",
+        document_refs=frozenset({"D09-01"}),
+        course_times={"D09-01": None},
+        course_candidates={
+            "D09-01": (
+                "新建S章节:张三，女，75岁，因头晕入院，完善头颅CT提示腔隙性脑梗死，已调整抗血小板方案。",
+                "transfer_in_record",
+            )
+        },
+    )
+    course = _course_text(projection, "D09-01")
+    fragments = _fragments(course, "D09-01:C", 80)
+    assert "张三" not in course
+    assert "[患者姓名已脱敏]" in course
+    assert all("张三" not in part["text"] for part in fragments)
+
+
+@pytest.mark.unit
+def test_ct_display_facts_accepts_four_digit_clause_ids_within_max_clauses():
+    """MAX_CLAUSES=2048 下，C1000..C2048 应通过展示事实合同校验，越界仍被拒绝。"""
+    from app.services.luxian_0609.ct_order_course_consistency import (
+        MAX_CLAUSES,
+        validate_ct_display_facts,
+    )
+
+    def _facts(clause_id: str) -> dict[str, Any]:
+        return {
+            "verification_kind": "ct_order_course_review",
+            "subject": "ct_mri",
+            "requirement": "order_course_consistency",
+            "review_scope_complete": True,
+            "event_count": 1,
+            "event_results": [
+                {
+                    "event_position": 1,
+                    "event_status": "compliant",
+                    "issue_kind": "order_course_consistent",
+                }
+            ],
+            "order_results": [
+                {
+                    "event_position": 1,
+                    "order_position": 1,
+                    "status": "compliant",
+                    "issue_kind": "order_course_consistent",
+                    "order_reference_positions": [1],
+                    "course_locations": [
+                        {
+                            "reference_position": 2,
+                            "field_path": "record_content",
+                            "start": 0,
+                            "end": 12,
+                            "clause_id": clause_id,
+                            "offset_unit": "unicode_codepoint",
+                        }
+                    ],
+                }
+            ],
+        }
+
+    assert validate_ct_display_facts(_facts("C1024")) is not None
+    assert validate_ct_display_facts(_facts(f"C{MAX_CLAUSES}")) is not None
+    assert validate_ct_display_facts(_facts(f"C{MAX_CLAUSES + 1}")) is None
+    assert validate_ct_display_facts(_facts("C0")) is None
