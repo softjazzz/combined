@@ -21,6 +21,7 @@ from ..database.connection import SessionLocal
 from ..database.models.cdm import MedicalRecordFrontpage
 from ..database.models.v36_reports import SysUser
 from .clinical_read import clinical_query
+from .mdt_material.access import AUTHOR_ROLES, is_material_request
 from .defect_rectification_service import RectificationError, _person, _effective_persistent_roles
 from .user_scope_owner import user_owner_options
 
@@ -221,6 +222,7 @@ def resolve_case_access_scope(
     actor_id: str,
     *,
     session_factory=None,
+    clinical_author_only: bool = False,
 ) -> DepartmentCaseScope | DoctorCaseScope | None:
     """按持久账号解析受限病历范围：管理角色返回 None，科室角色返回 DepartmentCaseScope，纯医生返回 DoctorCaseScope。"""
 
@@ -231,6 +233,9 @@ def resolve_case_access_scope(
         with factory() as session:
             person = _person(session, actor_id)
             roles = set(person["roles"])
+            if clinical_author_only:
+                # 取持久账号的临床职责交集，兼任管理员或科室质控员不扩大取材范围。
+                roles &= AUTHOR_ROLES
             if roles & _MANAGEMENT_ROLES:
                 return None
 
@@ -494,6 +499,16 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
     if not (user_roles & _SCOPED_ACCESS_ROLES):
         return
     path = request.url.path.rstrip("/")
+    if is_material_request(request):
+        if not user_roles & AUTHOR_ROLES:
+            raise HTTPException(403, "无权准备 MDT 材料")
+        scope = await run_in_threadpool(
+            resolve_case_access_scope, str(user.get("id") or ""), clinical_author_only=True,
+        )
+        if scope is None:
+            raise HTTPException(403, "未取得临床病例范围")
+        request.state.case_access_scope = scope
+        return  # 路由在取材前核验完整三键
     is_dept_readonly = bool(user_roles & DEPARTMENT_READONLY_ROLES)
     is_latest_result_read = (
         is_dept_readonly

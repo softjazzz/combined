@@ -233,6 +233,32 @@ describe('PatientPanoramaPanel', () => {
     vi.clearAllMocks()
   })
 
+  it('准备 MDT 无需先调用摘要，切换病例关闭旧弹窗并重新核验权限', async () => {
+    const pending = makeSkeleton({ summary_status: 'pending', ai_summary: null, can_prepare_mdt: true })
+    apiGet.mockResolvedValueOnce({ status: 200, data: { success: true, data: pending } })
+    const wrapper = mount(PatientPanoramaPanel, {
+      props: { visitId: 'SYN-VIS-01', instituteId: 'SYN-INST', patientId: 'SYN-PAT-01' },
+      global: {
+        stubs: {
+          MdtSetupModal: {
+            props: ['caseRef', 'open'],
+            template: '<div v-if="open" data-testid="mdt-open">{{ caseRef.visit_id }}</div>',
+          },
+        },
+      },
+    })
+    await flushPromises()
+    await wrapper.get('[data-testid="mdt-prepare"]').trigger('click')
+    expect(wrapper.get('[data-testid="mdt-open"]').text()).toBe('SYN-VIS-01')
+    apiGet.mockResolvedValueOnce({ status: 200, data: { success: true, data: makeSkeleton() } })
+    await wrapper.setProps({ visitId: 'SYN-VIS-02' })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="mdt-open"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="mdt-prepare"]').exists()).toBe(false)
+    expect(apiPost).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('renders cached panorama with timestamp, force refresh button, QC linkage, and open-document emit', async () => {
     apiGet.mockResolvedValueOnce({ status: 200, data: { success: true, data: makeSkeleton() } })
 

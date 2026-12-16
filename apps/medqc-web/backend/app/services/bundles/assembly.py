@@ -501,6 +501,7 @@ def _build_material_snapshot(
     patient_id: str,
     visit_id: str,
     table_limits: dict[str, int],
+    require_case_keys: bool = False,
 ) -> _MaterialSnapshot:
     from ..validation_material_source import material_source_schema
     source_schema = material_source_schema(strict=clinical_connection.configured(), default_schema=_default_source_schema(), requested_schema=source_schema,
@@ -521,6 +522,7 @@ def _build_material_snapshot(
                 patient_id=patient_id,
                 visit_id=visit_id,
                 limit=limit,
+                **({"require_case_keys": True} if require_case_keys else {}),
             )[:limit]
         except Exception as exc:
             # 延迟到实际消费该表的 variant 再失败，避免单表故障污染无关 bundle。
@@ -939,6 +941,7 @@ def _select_records(
     patient_id: str,
     visit_id: str,
     limit: int = 3,
+    require_case_keys: bool = False,
 ) -> list[dict[str, Any]]:
     from ..clinical_source_contract import material_identity_columns
     projected = primary_material.rows((institute_id, patient_id, visit_id), table, limit=limit)
@@ -963,7 +966,7 @@ def _select_records(
     if not columns:
         return []
 
-    if table == "patient_information" or is_material_copy(patient_id, visit_id):
+    if require_case_keys or table == "patient_information" or is_material_copy(patient_id, visit_id):
         case_material.validate_table_identity(table, columns, (institute_id, patient_id, visit_id), ())
 
     if table == "patient_information" and schema == "cdm" and primary_documents_only():
@@ -1016,7 +1019,7 @@ def _select_records(
 
     with case_material.source_connection(read_engine) as conn:
         rows = conn.execute(text(sql), params).mappings().all()
-    if table == "patient_information" or is_material_copy(patient_id, visit_id):
+    if require_case_keys or table == "patient_information" or is_material_copy(patient_id, visit_id):
         case_material.validate_table_identity(table, columns, (institute_id, patient_id, visit_id), rows)
     return [{**dict(row), "__document_type": table} for row in rows]
 
@@ -1925,6 +1928,11 @@ def _inventory_entry(
         "signatures": identity_metadata["signatures"],
         "participants": identity_metadata["participants"],
     }
+    # 保留源文书实际修订时点，回放不能只按较早的书写时间判断可见性。
+    if assembled.last_modified_time:
+        entry["last_modified_time"] = assembled.last_modified_time
+    if row.get("modified_time"):
+        entry["modified_time"] = _normalize_text(row["modified_time"])
     if row.get("document_status") is not None:
         # 有效性来源只搬运、不在展示层重判；无效行已在统一取数入口排除。
         entry["document_status"] = _json_safe(row["document_status"])

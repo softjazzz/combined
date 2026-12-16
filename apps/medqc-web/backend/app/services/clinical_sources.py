@@ -236,6 +236,19 @@ async def prepare_task_material_request(request: Request) -> None:
 
 
 def prepare_request(request: Request) -> None:
+    from .mdt_material.access import ROOT as mdt_root, require_open_route
+
+    mdt_request = request.url.path == mdt_root or request.url.path.startswith(mdt_root + "/")
+    if mdt_request:
+        # 动态路径即使携带非法 ID，也不能跳过 MDT 入口检查并回退到默认来源。
+        require_open_route(request)
+        # 来源选择和病例授权必须看到同一份身份，禁止多值、空白及历史任务回退。
+        query = request.query_params
+        if (any(len(query.getlist(key)) != 1 for key in query)
+                or any(not query.get(key) or query[key] != query[key].strip()
+                       for key in ("institute_id", "patient_id", "visit_id"))
+                or any(key in query for key in ("job_id", "source_view", "fallback_to_current"))):
+            raise HTTPException(422, "请提供唯一完整的病例三键及取材范围")
     cdm_fallback_prefixes = (
         "/api/v1/workstation",
         "/api/v1/frontpage-qc",
@@ -279,7 +292,7 @@ def prepare_request(request: Request) -> None:
             request.state.clinical_source = legacy_snapshot()
             return
     job_detail = "/workspace/batch-jobs/" in path
-    if job_detail or (not path.startswith(paths) and not is_record_review_current):
+    if job_detail or (not path.startswith(paths) and not is_record_review_current and not mdt_request):
         request.state.clinical_source = legacy_snapshot()
         return
     # 停用旧普通病例入口不能让已登记的1026副本/历史展示不可读。
@@ -295,7 +308,7 @@ def prepare_request(request: Request) -> None:
         if identity["visit_id"] and identity["visit_id"] != record_id:
             raise HTTPException(422, "clinical_material_identity_unavailable")
         identity["visit_id"] = record_id
-    reads_case = request.method == "GET" or result_case is not None
+    reads_case = request.method == "GET" or result_case is not None or mdt_request
     if reads_case and is_material_copy(identity["patient_id"], identity["visit_id"]):
         job_id = request.query_params.get("job_id") if path.startswith("/api/v1/emr/") else None
         if not all(identity.values()):
@@ -349,6 +362,7 @@ def prepare_request(request: Request) -> None:
                 default = (
                     settings.default_source
                     if path.endswith("/workstation")
+                    or mdt_request
                     or path.startswith(cdm_fallback_prefixes)
                     or is_record_review_current
                     or (request.method == "POST" and not result_case)

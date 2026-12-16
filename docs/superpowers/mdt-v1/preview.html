@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' file:; script-src 'self' file:; connect-src 'none'; form-action 'none'">
+  <title>MDT 讨论材料 · 合成交互样稿</title>
+  <link rel="stylesheet" href="../../../apps/medqc-web/src/styles/tokens-v2.css">
+  <link rel="stylesheet" href="../../../apps/medqc-web/src/styles/mq-components.css">
+  <link rel="stylesheet" href="./preview.css">
+</head>
+<body>
+  <main class="mq-page">
+    <header class="mq-page-head">
+      <div class="mq-page-head__copy">
+        <div class="mq-page-eyebrow">AI 病历速读　/　合成交互样稿 · MDT-S01</div>
+        <h1 class="mq-page-title">MDT 讨论材料</h1>
+      </div>
+      <div class="mq-page-head__actions">
+        <span id="status" class="mq-status mq-status--warning" role="status">草稿</span>
+        <button class="mq-btn" id="restart">生成设置</button>
+        <button class="mq-btn" id="copy" disabled>复制纯文本</button>
+        <button class="mq-btn" id="export" disabled>导出</button>
+        <button class="mq-btn mq-btn--primary" id="approve" disabled>审核通过</button>
+      </div>
+    </header>
+    <div id="review"></div>
+    <footer class="muted">合成病例，仅供交互评审。所有操作均在本页模拟，不连接病历、模型或导出服务。刷新即可重置。</footer>
+  </main>
+  <dialog class="mq-modal" id="setup" aria-labelledby="setup-title">
+    <div class="ant-modal-content">
+      <div class="heading">
+        <!-- 工作台 MqIcon 的 doc 图形，离线样稿无 Vue 运行时。 -->
+        <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true">
+          <path fill="currentColor" fill-opacity=".16" d="M7 3h7l4 4v11a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/>
+          <path d="M14 3v4h4"/><path opacity=".55" d="M8.5 10h6M8.5 13h4"/>
+        </svg>
+        <div><h2 id="setup-title" class="mq-card__title">生成 MDT 讨论材料</h2>
+          <p class="mq-card__desc">合成病例 MDT-S01 · 心血管内科 · 08-01 入院，08-10 出院</p>
+        </div>
+        <span class="mq-status mq-status--info">回放模式</span>
+      </div>
+      <div class="setup-grid">
+        <div>
+          <div class="row"><h3>选择会诊时点</h3><span class="muted">2026 年 · 院区时间</span></div>
+          <div class="timeline" role="group" aria-label="会诊时间轴">
+            <button id="anchorA" aria-pressed="false"><span>08-04　09:00</span><strong>肾内科会诊</strong></button>
+            <button id="anchorB" aria-pressed="true"><span>08-06　14:00</span><strong>多学科会诊</strong></button>
+          </div>
+          <p class="mq-field__hint">只使用所选时点之前的资料。排除本次会诊记录及此前 24 小时内的会诊意见。</p>
+          <h3>讨论点 <span class="mq-field__required">*</span></h3>
+          <ol class="mq-inset questions">
+            <li>心功能与肾功能变化如何影响后续评估？</li>
+            <li>围术期需重点核对哪些用药风险？</li>
+          </ol>
+          <label id="recheck" hidden><input id="rechecked" type="checkbox"> 时点已变更，我已重新核对以上讨论点</label>
+          <div class="row"><h3>拟请科室</h3><span id="departments">心内科　肾内科　麻醉科</span></div>
+          <div class="row"><h3>材料规格</h3><span>标准版　·　院内 MDT</span></div>
+        </div>
+        <aside class="mq-soft pad" aria-live="polite">
+          <div class="row"><h3>病历线索</h3><span class="muted">未调用模型</span></div>
+          <div id="clues"></div>
+          <div id="counts" class="mq-inset"></div>
+          <p class="mq-field__hint">本稿演示两个历史时点。仅加载合成样例，生成设置不写入病历。</p>
+        </aside>
+      </div>
+      <div class="actions">
+        <button class="mq-btn" id="cancel">取消</button>
+        <button class="mq-btn mq-btn--primary" id="generate">预览材料</button>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="detail" class="mq-modal" aria-labelledby="detail-title">
+    <div class="ant-modal-content">
+      <h2 id="detail-title" class="mq-card__title"></h2>
+      <div id="detail-text"></div>
+      <div class="actions" id="detail-actions"></div>
+    </div>
+  </dialog>
+  <script src="preview.js"></script>
+</body>
+</html>

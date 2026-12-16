@@ -204,6 +204,25 @@
         </span>
       </nav>
 
+      <!-- 材料准备只依赖病例授权，未生成速读时仍可进入。 -->
+      <MdtSetupModal
+        v-if="skeleton.can_prepare_mdt && mdtOpen"
+        :open="mdtOpen"
+        :case-ref="skeleton.case_ref"
+        :regeneration="regeneration"
+        :window-error="windowError"
+        @update:open="closeSetup"
+        @review="review"
+      />
+      <button
+        v-if="skeleton.can_prepare_mdt && (!showRoleCard || isDegradedState || isAiGenerating)"
+        type="button"
+        class="mq-btn"
+        data-testid="mdt-prepare"
+        @click="openMdt"
+      >
+        MDT 讨论材料
+      </button>
       <!-- 3a. 未生成时的汇报稿占位条：告诉用户三类汇报稿在生成后可用 -->
       <div
         v-if="isPendingManualTrigger"
@@ -243,6 +262,15 @@
               {{ tab.label }}
             </button>
           </div>
+          <button
+            v-if="skeleton.can_prepare_mdt && activeRole === 'mdt' && !isDegradedState && !isAiGenerating"
+            type="button"
+            class="mq-btn"
+            data-testid="mdt-prepare"
+            @click="openMdt"
+          >
+            MDT 讨论材料
+          </button>
           <span
             v-if="isDegradedState"
             class="pp-role-unavailable-hint"
@@ -633,6 +661,8 @@ import {
   type PanoramaSummaryStatus,
 } from '@/services/patient-panorama-service'
 import './patient-panorama.css'
+import MdtSetupModal from './MdtSetupModal.vue'
+import { useMdtReviewWindow } from './useMdtReviewWindow'
 
 const props = withDefaults(
   defineProps<{
@@ -707,6 +737,9 @@ const diagnosisSectionRef = ref<HTMLElement | null>(null)
 const turningSectionRef = ref<HTMLElement | null>(null)
 const qcSectionRef = ref<HTMLElement | null>(null)
 const skeleton = ref<PanoramaSkeletonData | null>(null)
+const { mdtOpen, regeneration, windowError, setup: openMdt, closeSetup, review } = useMdtReviewWindow(
+  () => skeleton.value?.can_prepare_mdt ? skeleton.value.case_ref : undefined,
+)
 const skeletonLoading = ref(false)
 const skeletonError = ref('')
 
@@ -1458,6 +1491,7 @@ async function triggerSummary(forceRefresh: boolean) {
 }
 
 async function loadCasePanorama() {
+  mdtOpen.value = false
   abortInFlight()
   clearTimers()
   requestEpoch += 1

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
+import mdtRoutes from '../fixtures/mdt-routes.json'
 
 const mocks = vi.hoisted(() => ({
   getRaw: vi.fn(),
@@ -12,7 +13,7 @@ vi.mock('@/services/apiService', () => ({ ApiService: { getRaw: mocks.getRaw } }
 vi.mock('@/api/clinicalSources', () => ({ clinicalSourcesApi: mocks }))
 import ClinicalSourceSettingsPanel from '@/views/workstation-v4/components/system-config/ClinicalSourceSettingsPanel.vue'
 import { usePatientRecords } from '@/views/workstation-v4/composables/usePatientRecords'
-import { clinicalSourceForRequest } from '@/utils/clinical-source'
+import { clinicalSourceForRequest, resetClinicalSourceMode, setClinicalSourceMode } from '@/utils/clinical-source'
 
 const settings = () => ({
   version: 0,
@@ -51,6 +52,27 @@ beforeEach(() => {
 })
 
 describe('固定东华普通来源与材料页面隔离', () => {
+  it('仅对 MDT 准备、生成、审核、导出合同内的方法与路径透传来源', () => {
+    const root = '/api/v1/mdt-materials'
+    const path = root + '/prepare'
+    for (const { method, path } of mdtRoutes.allowed) {
+      expect(clinicalSourceForRequest(root + path, method.toLowerCase()), method + ' ' + path).toBe('independent_cdm')
+    }
+    for (const { method, path } of mdtRoutes.denied) {
+      expect(clinicalSourceForRequest(root + path, method), method + ' ' + path).toBeUndefined()
+    }
+    expect(clinicalSourceForRequest(path + '?job_id=1')).toBeUndefined()
+    try {
+      setClinicalSourceMode('legacy_compat', 'legacy_pg')
+      expect(clinicalSourceForRequest(path)).toBe('legacy_pg')
+      expect(clinicalSourceForRequest(root + '/M-1/export')).toBe('legacy_pg')
+      window.history.replaceState({}, '', '/workstation-v5/records/running?source_id=independent_cdm')
+      expect(clinicalSourceForRequest(path)).toBe('independent_cdm')
+    } finally {
+      resetClinicalSourceMode()
+    }
+  })
+
   it('旧选择不能切回原源，普通列表保留东华身份', async () => {
     const records = usePatientRecords('inpatient')
     await records.fetchData()

@@ -1,0 +1,331 @@
+{
+  "synthetic": true,
+  "case": {
+    "institute_id": "SYN-I01",
+    "patient_id": "SYN-P01",
+    "visit_id": "MDT-S01",
+    "department": "心血管内科",
+    "admitted_at": "2026-08-01T08:00:00+08:00",
+    "discharged_at": "2026-08-10T10:00:00+08:00"
+  },
+  "prepare_a": {
+    "request": {
+      "method": "GET",
+      "path": "/api/v1/mdt-materials/prepare",
+      "query": {
+        "institute_id": "SYN-I01",
+        "patient_id": "SYN-P01",
+        "visit_id": "MDT-S01",
+        "mode": "replay",
+        "cutoff_time": "2026-08-04T09:00:00+08:00",
+        "anchor_type": "consultation",
+        "anchor_record_id": "A"
+      }
+    },
+    "response": {
+      "http_status": 200,
+      "body": {
+        "default_mode": "replay",
+        "default_anchor_record_id": "B",
+        "anchors": [
+          {
+            "anchor_type": "consultation",
+            "anchor_record_id": "A",
+            "record_time": "2026-08-04T09:00:00+08:00",
+            "department": "肾内科",
+            "is_mdt": false
+          },
+          {
+            "anchor_type": "consultation",
+            "anchor_record_id": "B",
+            "record_time": "2026-08-06T14:00:00+08:00",
+            "department": "多学科会诊",
+            "is_mdt": true
+          }
+        ],
+        "selected": {
+          "mode": "replay",
+          "cutoff_time": "2026-08-04T09:00:00+08:00",
+          "anchor": {"anchor_type": "consultation", "anchor_record_id": "A"}
+        },
+        "source_content_hash": "synthetic-s01-a",
+        "availability": {"lab": "available", "exam": "empty", "drug_order": "available"},
+        "estimated_counts": {"intensive_docs": 4, "light_docs": 1, "lab_items": 1, "lab_rows": 2, "exam_reports": 0, "gaps": 3},
+        "consultation_requests": [],
+        "prefill_reason": "未取得可独立核实的会诊申请目的",
+        "default_departments": ["肾内科"],
+        "clues": [
+          {"source": "检验报告", "text": "肌酐 88 → 142 μmol/L"},
+          {"source": "病程转述与检验报告", "text": "08-03 肌酐 14.2 与报告 142 μmol/L 不一致，待核对。"}
+        ],
+        "gaps": {"qc": ["凝血结果缺失（资料不足）"], "department_checklist": ["用药停用时间未明确", "未见心脏超声报告"]}
+      }
+    }
+  },
+  "prepare_b": {
+    "request": {
+      "method": "GET",
+      "path": "/api/v1/mdt-materials/prepare",
+      "query": {
+        "institute_id": "SYN-I01",
+        "patient_id": "SYN-P01",
+        "visit_id": "MDT-S01",
+        "mode": "replay",
+        "cutoff_time": "2026-08-06T14:00:00+08:00",
+        "anchor_type": "consultation",
+        "anchor_record_id": "B"
+      }
+    },
+    "response": {
+      "http_status": 200,
+      "body": {
+        "default_mode": "replay",
+        "default_anchor_record_id": "B",
+        "anchors": [
+          {
+            "anchor_type": "consultation",
+            "anchor_record_id": "A",
+            "record_time": "2026-08-04T09:00:00+08:00",
+            "department": "肾内科",
+            "is_mdt": false
+          },
+          {
+            "anchor_type": "consultation",
+            "anchor_record_id": "B",
+            "record_time": "2026-08-06T14:00:00+08:00",
+            "department": "多学科会诊",
+            "is_mdt": true
+          }
+        ],
+        "selected": {
+          "mode": "replay",
+          "cutoff_time": "2026-08-06T14:00:00+08:00",
+          "anchor": {"anchor_type": "consultation", "anchor_record_id": "B"}
+        },
+        "source_content_hash": "synthetic-s01-b",
+        "availability": {"lab": "available", "exam": "available", "drug_order": "available"},
+        "estimated_counts": {"intensive_docs": 6, "light_docs": 1, "lab_items": 1, "lab_rows": 3, "exam_reports": 1, "gaps": 2},
+        "consultation_requests": [],
+        "prefill_reason": "未取得可独立核实的会诊申请目的",
+        "default_departments": ["心内科", "肾内科", "麻醉科"],
+        "clues": [
+          {"source": "检验报告", "text": "肌酐 88 → 142 → 131 μmol/L"},
+          {"source": "病程转述与检验报告", "text": "08-03 肌酐 14.2 与报告 142 μmol/L 不一致，待核对。"},
+          {"source": "检查报告", "available_at": "2026-08-05T10:00:00+08:00", "text": "心脏超声提示 LVEF 38%。"}
+        ],
+        "gaps": {"qc": ["凝血结果缺失（资料不足）"], "department_checklist": ["用药停用时间未明确"]}
+      }
+    }
+  },
+  "generate": {
+    "request": {
+      "method": "POST",
+      "path": "/api/v1/mdt-materials",
+      "body": {
+        "institute_id": "SYN-I01",
+        "patient_id": "SYN-P01",
+        "visit_id": "MDT-S01",
+        "mode": "replay",
+        "cutoff_time": "2026-08-06T14:00:00+08:00",
+        "anchor": {"anchor_type": "consultation", "anchor_record_id": "B"},
+        "source_content_hash": "synthetic-s01-b",
+        "discussion_points": [{"text": "心功能与肾功能变化如何影响后续评估？", "origin": "doctor"}, {"text": "围术期需重点核对哪些用药风险？", "origin": "doctor"}],
+        "departments": ["心内科", "肾内科", "麻醉科"],
+        "length": "standard",
+        "scene": "internal"
+      }
+    },
+    "response": {"http_status": 202, "body": {"material_id": "MAT-S01-B", "job_id": "JOB-S01-B"}}
+  },
+  "queued": {
+    "request": {"method": "GET", "path": "/api/v1/mdt-materials/jobs/JOB-S01-B"},
+    "response": {
+      "http_status": 200,
+      "body": {"material_id": "MAT-S01-B", "job_id": "JOB-S01-B", "status": "queued", "stage": null, "percent": 0}
+    }
+  },
+  "extracting": {
+    "request": {"method": "GET", "path": "/api/v1/mdt-materials/jobs/JOB-S01-B"},
+    "response": {
+      "http_status": 200,
+      "body": {
+        "material_id": "MAT-S01-B",
+        "job_id": "JOB-S01-B",
+        "status": "running",
+        "stage": "S4",
+        "completed_batches": 1,
+        "total_batches": 2,
+        "percent": 45
+      }
+    }
+  },
+  "completed": {
+    "request": {"method": "GET", "path": "/api/v1/mdt-materials/jobs/JOB-S01-B"},
+    "response": {
+      "http_status": 200,
+      "body": {"material_id": "MAT-S01-B", "job_id": "JOB-S01-B", "status": "succeeded", "stage": "S7", "percent": 100}
+    }
+  },
+  "draft_excerpt": {
+    "request": {"method": "GET", "path": "/api/v1/mdt-materials/MAT-S01-B"},
+    "response": {
+      "http_status": 200,
+      "body": {
+        "material_id": "MAT-S01-B",
+        "version": 1,
+        "revision": 1,
+        "status": "draft",
+        "pending_director_review": false,
+        "mode": "replay",
+        "cutoff_time": "2026-08-06T14:00:00+08:00",
+        "anchor": {"anchor_type": "consultation", "anchor_record_id": "B"},
+        "source_outdated": false,
+        "new_document_count": 0,
+        "summary": [
+          {
+            "block_id": "b-summary-1",
+            "text": "近 24 小时未再出现胸闷。",
+            "fact_ids": ["F01"],
+            "inferred": true,
+            "verification_status": "citation_unverified",
+            "unresolved": ["citation_unverified"],
+            "verification_notes": ["晨间查房记录未覆盖完整的 24 小时。"]
+          }
+        ],
+        "data_alerts": [
+          {
+            "alert_id": "A01",
+            "is_error": true,
+            "acknowledged_at": null,
+            "text": "08-03 病程转述肌酐 14.2 μmol/L，与原始报告 142 μmol/L 不一致。",
+            "fact_ids": ["F02", "L02"]
+          }
+        ],
+        "gaps": {"qc": ["凝血结果缺失（资料不足）"], "department_checklist": ["用药停用时间未明确"]},
+        "pending_block_ids": ["b-summary-1"],
+        "unread_error_alert_ids": ["A01"],
+        "review_blockers": ["pending_verification", "unread_error_alert"],
+        "can_export": false
+      }
+    }
+  },
+  "evidence": {
+    "request": {"method": "GET", "path": "/api/v1/mdt-materials/MAT-S01-B/evidence", "query": {"fact_ids": "F01,F02,L02"}},
+    "response": {
+      "http_status": 200,
+      "body": {
+        "facts": [
+          {
+            "fact_id": "F01",
+            "record_id": "DOC-06",
+            "source": "查房记录",
+            "available_at": "2026-08-06T08:00:00+08:00",
+            "quote": "晨间查房时未诉胸闷。"
+          },
+          {
+            "fact_id": "F02",
+            "record_id": "DOC-03",
+            "source": "病程记录",
+            "available_at": "2026-08-03T10:00:00+08:00",
+            "quote": "肌酐 14.2 μmol/L。"
+          },
+          {
+            "fact_id": "L02",
+            "record_id": "LAB-03",
+            "source": "检验报告",
+            "available_at": "2026-08-03T08:00:00+08:00",
+            "item_code": "CREA",
+            "value": 142,
+            "unit": "μmol/L",
+            "quote": "肌酐 142 μmol/L"
+          }
+        ]
+      }
+    }
+  },
+  "comparison": {
+    "request": {"method": "GET", "path": "/api/v1/mdt-materials/MAT-S01-B/replay-comparison"},
+    "response": {"http_status": 200, "body": {"anchor_record_id": "B", "opinion": "【合成对照 B】已讨论心肾功能变化和围术期用药。"}}
+  },
+  "review_blocked": {
+    "request": {"method": "POST", "path": "/api/v1/mdt-materials/MAT-S01-B/review", "body": {"revision": 1}},
+    "response": {
+      "http_status": 409,
+      "body": {
+        "code": "review_blocked",
+        "message": "仍有待确认句和未阅疑错异常。",
+        "review_blockers": ["pending_verification", "unread_error_alert"]
+      }
+    }
+  },
+  "export_blocked": {
+    "request": {
+      "method": "GET",
+      "path": "/api/v1/mdt-materials/MAT-S01-B/export",
+      "query": {"format": "text", "with_ai_appendix": false}
+    },
+    "response": {"http_status": 409, "body": {"code": "review_required", "message": "审核通过后才能复制或导出。"}}
+  },
+  "edit": {
+    "request": {
+      "method": "PATCH",
+      "path": "/api/v1/mdt-materials/MAT-S01-B/blocks/b-summary-1",
+      "body": {"revision": 1, "action": "edit", "text": "晨间查房时未诉胸闷。"}
+    },
+    "response": {
+      "http_status": 200,
+      "body": {
+        "revision": 2,
+        "block": {
+          "block_id": "b-summary-1",
+          "text": "晨间查房时未诉胸闷。",
+          "fact_ids": ["F01"],
+          "inferred": false,
+          "verification_status": "edited_by_doctor",
+          "unresolved": [],
+          "verification_notes": []
+        },
+        "review_blockers": ["unread_error_alert"]
+      }
+    }
+  },
+  "acknowledge": {
+    "request": {"method": "POST", "path": "/api/v1/mdt-materials/MAT-S01-B/alerts/A01/acknowledge", "body": {"revision": 2}},
+    "response": {
+      "http_status": 200,
+      "body": {
+        "revision": 3,
+        "alert_id": "A01",
+        "is_error": true,
+        "acknowledged_at": "2026-08-11T09:30:00+08:00",
+        "review_blockers": []
+      }
+    }
+  },
+  "stale_review": {
+    "request": {"method": "POST", "path": "/api/v1/mdt-materials/MAT-S01-B/review", "body": {"revision": 2}},
+    "response": {"http_status": 409, "body": {"code": "revision_conflict", "message": "材料已变更，请刷新后重新核对。", "current_revision": 3}}
+  },
+  "review": {
+    "request": {"method": "POST", "path": "/api/v1/mdt-materials/MAT-S01-B/review", "body": {"revision": 3}},
+    "response": {
+      "http_status": 200,
+      "body": {
+        "material_id": "MAT-S01-B",
+        "version": 1,
+        "revision": 4,
+        "status": "reviewed",
+        "pending_director_review": false,
+        "can_export": true
+      }
+    }
+  },
+  "export_failed": {
+    "request": {
+      "method": "GET",
+      "path": "/api/v1/mdt-materials/MAT-S01-B/export",
+      "query": {"format": "pdf", "with_ai_appendix": false}
+    },
+    "response": {"http_status": 503, "body": {"code": "export_unavailable", "message": "暂时无法生成 PDF，请稍后重试。", "retryable": true}}
+  }
+}

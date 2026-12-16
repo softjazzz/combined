@@ -4,6 +4,19 @@ let activeClinicalSourceMode: ClinicalSourceMode = 'fixed_donghua_cdm'
 let activeCompatClinicalSource: ClinicalSourceId = 'legacy_pg'
 let clinicalSourceModeInitialized = false
 
+// 页签切换来源使用 replaceState，不触发 popstate；主动通知依赖来源的打开页面。
+const sourceListeners = new Set<() => void>()
+export function onClinicalSourceChange(listener: () => void) {
+  sourceListeners.add(listener)
+  return () => {
+    sourceListeners.delete(listener)
+  }
+}
+
+function notifySourceChange() {
+  sourceListeners.forEach((listener) => listener())
+}
+
 function isClinicalSourceId(value: string | null | undefined): value is ClinicalSourceId {
   return value === 'legacy_pg' || value === 'independent_cdm'
 }
@@ -21,18 +34,42 @@ export function setClinicalSourceMode(
   if (activeClinicalSourceMode === 'legacy_compat' && isClinicalSourceId(activeSource)) {
     activeCompatClinicalSource = activeSource
   }
+  notifySourceChange()
 }
 
 export function resetClinicalSourceMode(): void {
   clinicalSourceModeInitialized = false
   activeClinicalSourceMode = 'fixed_donghua_cdm'
   activeCompatClinicalSource = 'legacy_pg'
+  notifySourceChange()
 }
 
 const ORDINARY_CLINICAL_API_RE =
   /^\/api\/(?:v1\/)?(?:medical-records|emr|discharge-records|records|qc\/sichuan)(?:\/|$)/u
 const FALLBACK_AWARE_CLINICAL_API_RE =
   /^\/api\/v1\/(?:workstation|frontpage-qc|quality-reports|core-system-reports|custom-qc\/workspace)(?:\/|\?|$)/u
+
+export const MDT_PATH = '/api/v1/mdt-materials'
+export const MDT_PREPARE_PATH = MDT_PATH + '/prepare'
+
+export function isMdtRequest(url?: string): boolean {
+  const path = url?.split('?')[0]
+  return path === MDT_PATH || Boolean(path?.startsWith(MDT_PATH + '/'))
+}
+
+function isMdtClinicalRequest(url: string, method: string) {
+  const path = url.split('?')[0]
+  if (!isMdtRequest(path)) return false
+  const suffix = path.slice(MDT_PATH.length)
+  if (method === 'POST' && (!suffix || suffix === '/suggestions')) return true
+  if (method === 'GET' && (!suffix || suffix === '/prepare' || /^\/jobs\/[\w-]{1,128}$/u.test(suffix)))
+    return true
+  if (/^\/(?:prepare|jobs|suggestions)(?:\/|$)/u.test(suffix)) return false
+  if (method === 'PATCH') return /^\/[\w-]{1,128}\/blocks\/[\w-]{1,128}$/u.test(suffix)
+  if (method === 'POST')
+    return /^\/[\w-]{1,128}\/(?:alerts\/acknowledge|sections\/confirm|review|archive)$/u.test(suffix)
+  return method === 'GET' && /^\/[\w-]{1,128}(?:\/(?:evidence|replay-comparison|export))?$/u.test(suffix)
+}
 
 /** 普通病历默认固定东华；仅在后端显式开启 legacy_compat 时按页签来源透传；历史任务和已登记材料由后端专用路径解析。 */
 export function clinicalSourceForRequest(
@@ -41,7 +78,8 @@ export function clinicalSourceForRequest(
   params?: Record<string, unknown>,
 ): string | undefined {
   if (!url || typeof window === 'undefined') return undefined
-  const isOrdinaryClinicalPath = ORDINARY_CLINICAL_API_RE.test(url)
+  const isOrdinaryClinicalPath =
+    ORDINARY_CLINICAL_API_RE.test(url) || isMdtClinicalRequest(url, method.toUpperCase())
   const isFallbackAwareClinicalPath = FALLBACK_AWARE_CLINICAL_API_RE.test(url)
   if (!isOrdinaryClinicalPath && !isFallbackAwareClinicalPath) return undefined
   const request = new URL(url, window.location.origin)
@@ -76,7 +114,10 @@ export function clinicalSourceForRequest(
     // 以保留本地无 CDM 时的 legacy_snapshot 安全回退；仅当 URL 显式指定 independent_cdm 时透传。
     const requestSource = request.searchParams.get('source_id')
     const pageSource = new URLSearchParams(window.location.search).get('source_id')
-    if (requestSource === 'independent_cdm' || (!requestSource && pageSource === 'independent_cdm')) {
+    if (
+      requestSource === 'independent_cdm' ||
+      (!requestSource && pageSource === 'independent_cdm')
+    ) {
       return 'independent_cdm'
     }
     return undefined
@@ -96,4 +137,5 @@ export function setPageClinicalSource(source: string): void {
   }
   url.searchParams.set('source_id', target)
   window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`)
+  notifySourceChange()
 }
