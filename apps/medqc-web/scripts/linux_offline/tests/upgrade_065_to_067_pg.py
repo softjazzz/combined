@@ -1,4 +1,4 @@
-"""只在隔离回环 PG 集群上验证 065 -> 066 -> 067 升级、应用启动、历史结果可读与备份恢复。"""
+"""只在隔离回环 PG 集群上验证 065 -> 066 -> 067 -> 068 升级、应用启动、历史结果可读与备份恢复。"""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from dotenv import dotenv_values
 
 
 REVISION_065 = "20261112_000065"
-REVISION_067 = "20261206_000067"
+REVISION_068 = "20261215_000068"
 TEST_RULES = ["LX0609-01-01-01", "LX0609-09-01-01"]
 
 
@@ -391,7 +391,7 @@ def _http_json(port: int, method: str, path: str, *, body: dict | None = None, t
         conn.close()
 
 
-def verify_app_on_upgraded_067(
+def verify_app_on_upgraded_068(
     *,
     root: Path,
     kit: Path,
@@ -399,7 +399,7 @@ def verify_app_on_upgraded_067(
     creds: dict[str, str],
     api_port: int,
 ) -> dict:
-    """以真实生产模式启动 uvicorn 对接升级后的 067 库，核验启动、原账号权限及历史结果可读。"""
+    """以真实生产模式启动 uvicorn 对接升级后的 068 库，核验启动、原账号权限及历史结果可读。"""
     cfg = dotenv_values(env_file)
     env = os.environ.copy()
     for key, value in cfg.items():
@@ -408,7 +408,7 @@ def verify_app_on_upgraded_067(
     env["ENV"] = "production"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     backend = root / "current/backend"
-    log_path = kit / "upgrade-065-to-067-api-smoke.log"
+    log_path = kit / "upgrade-065-to-068-api-smoke.log"
     log_file = log_path.open("wb")
     proc = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(api_port)],
@@ -598,7 +598,7 @@ def main():
     bootstrap_to_revision(root=args.root, kit=args.kit, env_file=env_file, target_revision=REVISION_065)
     creds = seed_synthetic_065_state(root=args.root, env_file=env_file)
 
-    # 2) 用拟交付的 db-admin.py migrate 命令执行真实 065 -> 066 -> 067 迁移与备份。
+    # 2) 用拟交付的 db-admin.py migrate 命令执行真实 065 -> 066 -> 067 -> 068 迁移与备份。
     mig = subprocess.run(
         [sys.executable, "-B", str(args.kit / "deploy/db-admin.py"), "migrate", "--root", str(args.root)],
         capture_output=True,
@@ -622,13 +622,16 @@ def main():
     if chk.returncode != 0:
         raise RuntimeError(f"db_admin_check_failed: {chk.stderr}")
 
-    # 4) 核验 067 版本、066/067 新增结构与原账号/历史数据完整保留。
+    # 4) 核验 068 版本、066/067/068 新增结构与原账号/历史数据完整保留。
     conn = psycopg2.connect(url)
     try:
         with conn.cursor() as cur:
             cur.execute("SELECT version_num FROM public.alembic_version")
             versions = [r[0] for r in cur.fetchall()]
-            assert versions == [REVISION_067], versions
+            assert versions == [REVISION_068], versions
+            for table in ("qc.mdt_material", "qc.mdt_material_event"):
+                cur.execute("SELECT to_regclass(%s)", (table,))
+                assert cur.fetchone()[0] is not None, table
             cur.execute("SELECT to_regclass('qc.qc_evaluation_items')")
             assert cur.fetchone()[0] is not None
             cur.execute("SELECT to_regclass('sys.llm_call_daily_stats')")
@@ -650,7 +653,7 @@ def main():
         conn.close()
 
     # 5) 启动真实生产应用核验账号登录、权限与历史结果接口可读。
-    app_report = verify_app_on_upgraded_067(
+    app_report = verify_app_on_upgraded_068(
         root=args.root,
         kit=args.kit,
         env_file=env_file,
@@ -668,9 +671,9 @@ def main():
 
     report = {
         "upgraded_from": REVISION_065,
-        "upgraded_to": REVISION_067,
+        "upgraded_to": REVISION_068,
         "db_admin_migrate_and_check": True,
-        "app_started_on_067": True,
+        "app_started_on_068": True,
         "accounts_and_permissions_preserved": True,
         "historical_results_readable": True,
         "backup_restore_to_065_verified": True,
@@ -678,7 +681,7 @@ def main():
         "app": app_report,
         "restore": restore_report,
     }
-    (args.kit / "upgrade-065-to-067-smoke.json").write_text(
+    (args.kit / "upgrade-065-to-068-smoke.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     print(json.dumps(report, ensure_ascii=False))
