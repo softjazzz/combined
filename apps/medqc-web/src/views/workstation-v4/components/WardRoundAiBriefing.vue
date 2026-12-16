@@ -164,7 +164,7 @@
                     v-else
                     class="wr-problem-col__text"
                   >
-                    {{ item.bedside_check || '结合床旁查体与原始记录确认' }}
+                    {{ item.bedside_check || (readonly ? '详见原始病历与当时查房记录' : '结合床旁查体与原始记录确认') }}
                   </p>
                 </div>
               </div>
@@ -312,7 +312,7 @@
           class="wr-panel-box"
         >
           <div class="wr-sub-section-head">
-            <h4>补充床旁核实</h4>
+            <h4>{{ readonly ? '当时补充核实（历史参考）' : '补充床旁核实' }}</h4>
             <span>{{ extraQuestions.length }} 项</span>
           </div>
           <div class="wr-compact-list">
@@ -384,7 +384,7 @@
               <span>{{ activeCitation.label || activeCitation.title }}</span>
             </h4>
             <p class="wr-evidence-doc-meta">
-              {{ formatCitationTime(activeCitation.time) }}
+              {{ formatWardRoundTime(activeCitation.time) }}
             </p>
           </div>
 
@@ -422,7 +422,7 @@
             >
               <span class="wr-evidence-doc-index">[{{ c.index }}]</span>
               <span class="wr-evidence-index-item__name">{{ c.label || c.title }}</span>
-              <span class="wr-evidence-index-item__time">{{ formatCitationTime(c.time).slice(5) }}</span>
+              <span class="wr-evidence-index-item__time">{{ formatWardRoundShortTime(c.time) }}</span>
             </button>
           </div>
         </div>
@@ -465,12 +465,16 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
 import MqIcon from '@/components/icons/MqIcon.vue'
-import type {
-  AiBriefingMode,
-  RoundAiBriefing,
-  RoundAiCitation,
-  RoundAiProblem,
-  RoundSource,
+import {
+  formatWardRoundShortTime,
+  formatWardRoundTime,
+  type AiBriefingMode,
+  type RoundAiBedsideQuestion,
+  type RoundAiBriefing,
+  type RoundAiCitation,
+  type RoundAiFocusItem,
+  type RoundAiProblem,
+  type RoundSource,
 } from '@/services/ward-round-service'
 
 const props = withDefaults(
@@ -509,24 +513,102 @@ function onSelectMode(mode: AiBriefingMode) {
   emit('change-mode', mode)
 }
 
+function sourceCitationKey(src: {
+  source_id?: string
+  table?: string
+  document_id?: string
+  time?: string
+  role?: string
+  label?: string
+  title?: string
+}): string {
+  const factKey = (src.source_id || src.label || src.title || '').trim()
+  return [factKey, src.table || '', src.document_id || '', src.time || '', src.role || ''].join('|')
+}
+
+function itemRefKeys(item: { source_ids?: string[]; sources?: RoundSource[] }): Set<string> {
+  const sids = (item.source_ids ?? []).map((s) => s.trim()).filter(Boolean)
+  if (sids.length) return new Set(sids)
+  return new Set((item.sources ?? []).map((s) => sourceCitationKey(s)))
+}
+
+function isSubset(sub: Set<string>, sup: Set<string>): boolean {
+  if (!sub.size) return false
+  for (const val of sub) {
+    if (!sup.has(val)) return false
+  }
+  return true
+}
+
+function hasOverlap(a: Set<string>, b: Set<string>): boolean {
+  for (const val of a) {
+    if (b.has(val)) return true
+  }
+  return false
+}
+
+function matchLegacyBedsideQuestions(
+  focusList: RoundAiFocusItem[],
+  questions: RoundAiBedsideQuestion[],
+): Map<number, RoundAiBedsideQuestion> {
+  const matchedByFocus = new Map<number, RoundAiBedsideQuestion[]>()
+  const focusTitles = focusList.map((f) => (f.title || '').trim())
+  const focusKeys = focusList.map((f) => itemRefKeys(f))
+
+  for (const q of questions) {
+    const qKeys = itemRefKeys(q)
+    if (!qKeys.size) continue
+    const qTarget = (q.target || '').trim()
+    const titleHits = focusTitles
+      .map((t, idx) => (qTarget && t && qTarget === t && isSubset(qKeys, focusKeys[idx]) ? idx : -1))
+      .filter((idx) => idx >= 0)
+    if (titleHits.length === 1) {
+      const list = matchedByFocus.get(titleHits[0]) ?? []
+      list.push(q)
+      matchedByFocus.set(titleHits[0], list)
+      continue
+    }
+    if (titleHits.length > 1) continue
+
+    const overlapHits = focusKeys
+      .map((fKeys, idx) => (hasOverlap(qKeys, fKeys) ? idx : -1))
+      .filter((idx) => idx >= 0)
+    if (overlapHits.length === 1 && isSubset(qKeys, focusKeys[overlapHits[0]])) {
+      const list = matchedByFocus.get(overlapHits[0]) ?? []
+      list.push(q)
+      matchedByFocus.set(overlapHits[0], list)
+    }
+  }
+
+  const result = new Map<number, RoundAiBedsideQuestion>()
+  for (const [idx, list] of matchedByFocus.entries()) {
+    if (list.length === 1) result.set(idx, list[0])
+  }
+  return result
+}
+
 const problems = computed<RoundAiProblem[]>(() => {
   const b = props.briefing
   if (!b || b.status !== 'ready') return []
   if (b.clinical_problems?.length) return b.clinical_problems
-  const qs = b.bedside_questions ?? []
-  return (b.round_focus ?? []).map((f, idx) => ({
-    title: f.title,
-    status: f.pinned_critical ? '危急' : '待核实',
-    current_situation: f.reason,
-    change_summary: '',
-    bedside_check: qs[idx]?.question || '',
-    check_type: qs[idx]?.check_type || '核对',
-    evidence_quote: '',
-    source_ids: f.source_ids ?? [],
-    sources: f.sources ?? [],
-    citation_indices: f.citation_indices,
-    pinned_critical: f.pinned_critical,
-  }))
+  const focusList = b.round_focus ?? []
+  const matchedQ = matchLegacyBedsideQuestions(focusList, b.bedside_questions ?? [])
+  return focusList.map((f, idx) => {
+    const linked = matchedQ.get(idx)
+    return {
+      title: f.title,
+      status: f.pinned_critical ? '危急' : '待核实',
+      current_situation: f.reason,
+      change_summary: '',
+      bedside_check: linked?.question || '',
+      check_type: linked?.check_type || '核对',
+      evidence_quote: '',
+      source_ids: f.source_ids ?? [],
+      sources: f.sources ?? [],
+      citation_indices: f.citation_indices,
+      pinned_critical: f.pinned_critical,
+    }
+  })
 })
 
 const extraQuestions = computed(() => {
@@ -544,7 +626,7 @@ const allCitations = computed<RoundAiCitation[]>(() => {
   const seen = new Map<string, number>()
   const collect = (sources?: RoundSource[]) => {
     for (const src of sources ?? []) {
-      const key = `${src.table}|${src.document_id}|${src.time}`
+      const key = sourceCitationKey(src)
       if (seen.has(key)) continue
       const idx = list.length + 1
       seen.set(key, idx)
@@ -571,7 +653,7 @@ const allCitations = computed<RoundAiCitation[]>(() => {
 const citationKeyToIndex = computed(() => {
   const map = new Map<string, number>()
   for (const c of allCitations.value) {
-    map.set(`${c.table}|${c.document_id}|${c.time}`, c.index)
+    map.set(sourceCitationKey(c), c.index)
   }
   return map
 })
@@ -580,7 +662,7 @@ function citationIndicesOf(item: { citation_indices?: number[]; sources?: RoundS
   if (item.citation_indices?.length) return item.citation_indices
   const idxs: number[] = []
   for (const src of item.sources ?? []) {
-    const idx = citationKeyToIndex.value.get(`${src.table}|${src.document_id}|${src.time}`)
+    const idx = citationKeyToIndex.value.get(sourceCitationKey(src))
     if (idx && !idxs.includes(idx)) idxs.push(idx)
   }
   return idxs
@@ -661,11 +743,7 @@ function stepCitation(delta: number) {
 function citationTooltip(cIdx: number): string {
   const c = allCitations.value.find((item) => item.index === cIdx)
   if (!c) return `证据 [${cIdx}]`
-  return `[${cIdx}] ${c.label || c.title} ${formatCitationTime(c.time)}`
-}
-
-function formatCitationTime(iso: string): string {
-  return iso ? iso.slice(0, 16).replace('T', ' ') : ''
+  return `[${cIdx}] ${c.label || c.title} ${formatWardRoundTime(c.time)}`
 }
 
 const unifiedModeText = computed(() => {

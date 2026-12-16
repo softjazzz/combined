@@ -12,6 +12,8 @@ from app.services import ward_round_briefing as ward
 from app.services.patient_panorama_cache import PatientPanoramaCache
 from app.services.ward_round_briefing.ai_briefing import (
     AI_BRIEFING_SCHEMA_VERSION,
+    SourceCatalogEntry,
+    _guard_doubling_claim,
     build_ai_briefing_prompt,
     build_ai_source_pack,
     generate_ai_briefing,
@@ -397,25 +399,92 @@ async def test_deep_mode_failure_auto_falls_back_to_fast_without_polluting_deep_
     assert len(calls) == 3 and calls[2]["enable_thinking"] is True
 
 
-def test_discharged_fallback_from_discharge_record_prevents_200_day_conflict(ai_case_rows):
-    """P0 修复：登记表缺出院时间时回退读取出院记录，不再把历史已出院病历算成住院 200 天或截至今日。"""
+def test_discharged_fallback_exact_timestamp_caps_strictly_and_excludes_post_discharge(ai_case_rows):
+    """P1-2 修复：登记表缺出院时间但出院记录具备精确出院时间戳时，严格以该时间封顶，不得扩展至 23:59 纳入出院后资料。"""
     ai_case_rows["discharge_record"] = [
         {
             "document_id": "dis-1",
-            "discharge_datetime": "2026-04-03T07:48:00",
+            "discharge_datetime": "2026-04-03T08:53:00",
+            "discharge_date": "2026-04-03",
             "submit_datetime": "2026-04-03T09:00:00",
         }
     ]
-    ai_case_rows["senior_course_record"].append(
-        _record(3, "出院前查房：一般情况好，准予今日出院。", document_id="doc-dis-round", record_datetime="2026-04-03T08:53:00", submit_datetime="2026-04-03T08:55:00", update_time="2026-04-03T08:55:00")
+    ai_case_rows["senior_course_record"].extend(
+        [
+            _record(
+                3,
+                "出院前查房：一般情况可，准备今日办理出院。",
+                document_id="doc-pre-dis",
+                record_datetime="2026-04-03T08:00:00",
+                submit_datetime="2026-04-03T08:05:00",
+                update_time="2026-04-03T08:05:00",
+            ),
+            _record(
+                3,
+                "出院后补记随访记录：不应纳入住院期查房窗。",
+                document_id="doc-post-dis",
+                record_datetime="2026-04-03T14:00:00",
+                submit_datetime="2026-04-03T14:05:00",
+                update_time="2026-04-03T14:05:00",
+            ),
+        ]
+    )
+    ai_case_rows["labtest_item_report"].append(
+        _lab(
+            3,
+            "180",
+            document_id="lab-post-dis",
+            item_name="C反应蛋白",
+            item_code="CRP",
+            unit="mg/L",
+            specimen="血清",
+            abnormal_indicator="H",
+            report_time="2026-04-03T14:00:00",
+            update_time="2026-04-03T14:01:00",
+            test_id="T-post",
+        )
     )
     far_future_now = datetime(2026, 12, 16, 15, 0, 0)
     ctx = ward.build_brief_context(CASE, "round", "", now=far_future_now)
     assert ctx.mode == "discharged"
     assert ctx.day == 3
-    assert ctx.end.date().isoformat() == "2026-04-03"
-    # 出院当日稍晚于结算时间的 08:53 查房仍保留可回放
-    assert "2026-04-03T08:53:00" in ctx.round_times
+    assert ctx.end == datetime(2026, 4, 3, 8, 53, 0)
+    assert "2026-04-03T08:00:00" in ctx.round_times
+    assert "2026-04-03T14:00:00" not in ctx.round_times
+    assert all(s.document_id != "lab-post-dis" for f in ctx.facts for s in f.sources)
+    assert all("仅精确到日期" not in g for g in ctx.gaps)
+
+
+def test_discharged_fallback_date_only_caps_day_end_and_marks_gap(ai_case_rows):
+    """P1-2 修复：所有出院字段仅精确到日期时按当日结束封顶，显式标注回退语义，且排除次日记录。"""
+    ai_case_rows["discharge_record"] = [
+        {
+            "document_id": "dis-date-only",
+            "discharge_date": "2026-04-03",
+        }
+    ]
+    ai_case_rows["labtest_item_report"].append(
+        _lab(
+            4,
+            "210",
+            document_id="lab-next-day",
+            item_name="C反应蛋白",
+            item_code="CRP",
+            unit="mg/L",
+            specimen="血清",
+            abnormal_indicator="H",
+            report_time="2026-04-04T08:00:00",
+            update_time="2026-04-04T08:01:00",
+            test_id="T-next",
+        )
+    )
+    far_future_now = datetime(2026, 12, 16, 15, 0, 0)
+    ctx = ward.build_brief_context(CASE, "round", "", now=far_future_now)
+    assert ctx.mode == "discharged"
+    assert ctx.day == 3
+    assert ctx.end == datetime(2026, 4, 3, 23, 59, 59)
+    assert any("出院时间仅精确到日期" in g for g in ctx.gaps)
+    assert all(s.document_id != "lab-next-day" for f in ctx.facts for s in f.sources)
 
 
 @pytest.mark.asyncio
@@ -471,8 +540,51 @@ async def test_pomr_clinical_problems_citations_snippet_and_lab_trends(ai_case_r
     assert res["plan_followup"][0]["status"] == "仅见开立医嘱，待核实执行"
 
 
-def test_verifier_normalizes_inaccurate_doubling_claim_against_numeric_ratio(ai_case_rows):
-    """P1 数值一致性护栏：52.9 -> 91.6（+73%）宣称“翻倍”应自动修正为“显著升高”，真实 >=2 倍保留。"""
+def test_guard_doubling_claim_strict_boundaries_multi_metric_and_structured_labs(ai_case_rows):
+    """P1-1 数值翻倍护栏全边界：1.9-2.0、下降、持平、微小上升、多指标混写与结构化检验优先校验。"""
+    # 1) 独立调用全边界矩阵
+    out_52 = _guard_doubling_claim("CRP翻倍", "52.9 → 91.6")
+    assert "翻倍" not in out_52 and "显著升高" not in out_52 and "52.9" in out_52 and "91.6" in out_52
+
+    out_195 = _guard_doubling_claim("CRP翻倍", "100 → 195")
+    assert "翻倍" not in out_195 and "显著升高" not in out_195 and "100" in out_195 and "195" in out_195
+
+    out_drop = _guard_doubling_claim("CRP翻倍", "100 → 80")
+    assert "翻倍" not in out_drop and "降至" in out_drop and "80" in out_drop
+
+    out_flat = _guard_doubling_claim("CRP翻倍", "100 → 100")
+    assert "翻倍" not in out_flat and "持平" in out_flat
+
+    out_tiny = _guard_doubling_claim("CRP翻倍", "100 → 101")
+    assert "翻倍" not in out_tiny and "显著升高" not in out_tiny and "101" in out_tiny
+
+    # 2) 多指标混写：CRP 真翻倍（2.0x）不受 ALT 20→25 干扰
+    out_multi = _guard_doubling_claim("CRP翻倍", "CRP 100→200，ALT 20→25")
+    assert out_multi == "CRP翻倍"
+
+    # 3) 仅存在其他指标数值时，不得借用 ALT 数值改写 CRP，也不得保留无依据“翻倍”或写“显著升高”
+    out_unmatched = _guard_doubling_claim("CRP翻倍", "ALT 20→25")
+    assert "翻倍" not in out_unmatched and "显著升高" not in out_unmatched and "25" not in out_unmatched
+
+    # 4) 优先使用结构化检验数据校验对应指标
+    crp_sub = SourceCatalogEntry(
+        "L_CRP", "lab", "C反应蛋白 91.6", (), "", metric="CRP", display_name="C反应蛋白",
+        previous_num=52.9, current_num=91.6, previous_raw="52.9", current_raw="91.6",
+    )
+    alt_double = SourceCatalogEntry(
+        "L_ALT", "lab", "ALT 50", (), "", metric="ALT", display_name="谷丙转氨酶",
+        previous_num=20.0, current_num=50.0, previous_raw="20", current_raw="50",
+    )
+    out_struct = _guard_doubling_claim("CRP翻倍", "ALT 20→50", source_entries=[crp_sub, alt_double])
+    assert "翻倍" not in out_struct and "52.9" in out_struct and "91.6" in out_struct
+
+    crp_exact_double = SourceCatalogEntry(
+        "L_CRP2", "lab", "C反应蛋白 200", (), "", metric="CRP", display_name="C反应蛋白",
+        previous_num=100.0, current_num=200.0, previous_raw="100", current_raw="200",
+    )
+    assert _guard_doubling_claim("CRP翻倍", "ALT 20→25", source_entries=[crp_exact_double]) == "CRP翻倍"
+
+    # 5) 端到端 verify_ai_briefing 校验
     _, catalog = build_ai_source_pack(_ctx())
     l_id = next(sid for sid in catalog if sid.startswith("L"))
     raw = {
@@ -499,6 +611,120 @@ def test_verifier_normalizes_inaccurate_doubling_claim_against_numeric_ratio(ai_
     }
     verified, _ = verify_ai_briefing(raw, catalog)
     p0, p1 = verified["clinical_problems"]
-    assert "翻倍" not in p0["title"] and "显著升高" in p0["title"]
+    assert "翻倍" not in p0["title"] and "显著升高" not in p0["title"] and "52.9" in p0["title"] and "91.6" in p0["title"]
     assert "翻倍" not in p0["change_summary"]
     assert "翻倍" in p1["title"]
+
+
+def test_same_report_same_time_different_lab_items_keep_distinct_citations_and_snippets(ai_case_rows):
+    """P1-3 回归：同报告、同时间、不同检验项目必须分配独立引用编号与各自摘录，不得串用首个项目的 snippet。"""
+    ai_case_rows["labtest_item_report"] = [
+        _lab(
+            3,
+            "91.6",
+            document_id="lab-shared-A",
+            item_name="C反应蛋白",
+            item_code="CRP",
+            unit="mg/L",
+            specimen="血清",
+            abnormal_indicator="H",
+            report_time="2026-04-03T06:00:00",
+            update_time="2026-04-03T06:01:00",
+            test_id="T-shared",
+        ),
+        _lab(
+            3,
+            "71",
+            document_id="lab-shared-A",
+            item_name="血红蛋白",
+            item_code="HGB",
+            unit="g/L",
+            specimen="全血",
+            abnormal_indicator="L",
+            report_time="2026-04-03T06:00:00",
+            update_time="2026-04-03T06:01:00",
+            test_id="T-shared",
+        ),
+    ]
+    _, catalog = build_ai_source_pack(_ctx())
+    crp_sid = next(sid for sid, e in catalog.items() if e.category == "lab" and "C反应蛋白" in e.display_name)
+    hgb_sid = next(sid for sid, e in catalog.items() if e.category == "lab" and "血红蛋白" in e.display_name)
+    raw = {
+        "clinical_problems": [
+            {
+                "title": "感染指标升高",
+                "status": "加重",
+                "current_situation": "CRP 91.6 mg/L",
+                "bedside_check": "核查体温",
+                "source_ids": [crp_sid],
+            },
+            {
+                "title": "贫血待核实",
+                "status": "持续",
+                "current_situation": "血红蛋白 71 g/L",
+                "bedside_check": "观察出血征象",
+                "source_ids": [hgb_sid],
+            },
+            {
+                "title": "合并评估",
+                "status": "待核实",
+                "current_situation": "同报告两项均异常",
+                "bedside_check": "综合复核",
+                "source_ids": [crp_sid, hgb_sid],
+            },
+        ],
+    }
+    verified, _ = verify_ai_briefing(raw, catalog)
+    p_crp, p_hgb, p_both = verified["clinical_problems"]
+    assert p_crp["citation_indices"] != p_hgb["citation_indices"]
+    assert len(p_both["sources"]) == 2
+    assert len(p_both["citation_indices"]) == 2
+
+    cite_by_idx = {c["index"]: c for c in verified["citations"]}
+    c_crp = cite_by_idx[p_crp["citation_indices"][0]]
+    c_hgb = cite_by_idx[p_hgb["citation_indices"][0]]
+    assert c_crp["source_id"] == crp_sid and "C反应蛋白" in c_crp["snippet"]
+    assert c_hgb["source_id"] == hgb_sid and "血红蛋白" in c_hgb["snippet"]
+    assert "血红蛋白" not in c_crp["snippet"] and "C反应蛋白" not in c_hgb["snippet"]
+
+
+def test_legacy_round_focus_and_bedside_questions_never_pair_by_index(ai_case_rows):
+    """P1-4 回归：旧版 round_focus 与 bedside_questions 顺序不一致或无法唯一关联时，严禁按数组下标错配。"""
+    _, catalog = build_ai_source_pack(_ctx())
+    lab_sids = [sid for sid, e in catalog.items() if e.category == "lab"]
+    n_sid = next(sid for sid in catalog if sid.startswith("N"))
+    o_sid = next(sid for sid in catalog if sid.startswith("O"))
+    assert len(lab_sids) >= 2
+    l_hb, l_ast = lab_sids[0], lab_sids[1]
+
+    # 1) 顺序颠倒但各自唯一关联 source_ids -> 正确交叉配对而非按 idx 错配
+    raw_reversed = {
+        "round_focus": [
+            {"title": "问题甲（肝酶）", "reason": "AST 升高", "source_ids": [l_ast]},
+            {"title": "问题乙（贫血）", "reason": "HGB 偏低", "source_ids": [l_hb]},
+        ],
+        "bedside_questions": [
+            {"question": "询问有无黑便与头晕？", "target": "排查贫血失血", "source_ids": [l_hb]},
+            {"question": "核查肝毒性用药史？", "target": "排查肝酶升高", "source_ids": [l_ast]},
+        ],
+    }
+    v_rev, _ = verify_ai_briefing(raw_reversed, catalog)
+    by_title = {p["title"]: p for p in v_rev["clinical_problems"]}
+    assert by_title["问题甲（肝酶）"]["bedside_check"] == "核查肝毒性用药史？"
+    assert by_title["问题乙（贫血）"]["bedside_check"] == "询问有无黑便与头晕？"
+
+    # 2) 无法可靠对应（跨来源或共享来源歧义）-> 不强行塞入问题卡，独立保留在 bedside_questions
+    raw_unmatched = {
+        "round_focus": [
+            {"title": "问题甲", "reason": "依据会诊与肝酶", "source_ids": [n_sid, l_ast]},
+            {"title": "问题乙", "reason": "依据会诊与贫血", "source_ids": [n_sid, l_hb]},
+        ],
+        "bedside_questions": [
+            {"question": "共享会诊歧义追问？", "target": "会诊核对", "source_ids": [n_sid]},
+            {"question": "独立医嘱追问？", "target": "核查冰冻切片安排", "source_ids": [o_sid]},
+        ],
+    }
+    v_un, _ = verify_ai_briefing(raw_unmatched, catalog)
+    assert all(p["bedside_check"] == "" for p in v_un["clinical_problems"])
+    assert len(v_un["bedside_questions"]) == 2
+    assert {q["question"] for q in v_un["bedside_questions"]} == {"共享会诊歧义追问？", "独立医嘱追问？"}

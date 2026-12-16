@@ -38,10 +38,10 @@
           v-if="brief"
           class="wr-toolbar__meta"
         >
-          <span>{{ brief.anchor }} · {{ time(brief.start) }} 至 {{ time(brief.end) }}</span>
+          <span>{{ brief.anchor }} · {{ formatWardRoundTime(brief.start) }} 至 {{ formatWardRoundTime(brief.end) }}</span>
           <template v-if="aiBriefing?.generated_at">
             <span class="wr-toolbar__sep">|</span>
-            <span>AI 生成 {{ shortTime(aiBriefing.generated_at) }}</span>
+            <span>AI 生成 {{ formatWardRoundShortTime(aiBriefing.generated_at) }}</span>
           </template>
           <template v-if="target">
             <span class="wr-toolbar__sep">|</span>
@@ -80,7 +80,7 @@
             :key="date"
             :value="date"
           >
-            回放至 {{ time(date) }} 前
+            回放至 {{ formatWardRoundTime(date) }} 前
           </option>
         </select>
         <button
@@ -415,7 +415,7 @@
                 class="wr-history"
               >
                 <h3 class="wr-section-title">
-                  上次查房背景 <small>{{ time(brief.history[0].sources[0].time) }}</small>
+                  上次查房背景 <small>{{ formatWardRoundTime(brief.history[0].sources[0].time) }}</small>
                 </h3>
                 <p class="wr-sub">
                   以下为上次记录，需床旁复核当前状态。
@@ -466,6 +466,8 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { isAxiosError } from 'axios'
 import {
   buildRoundCopy,
+  formatWardRoundShortTime,
+  formatWardRoundTime,
   loadAiBriefing,
   loadRound,
   loadFocus,
@@ -545,12 +547,6 @@ async function copyBrief() {
   } catch {
     if (brief.value === current) copyNotice.value = '当前环境无法写入剪贴板。'
   }
-}
-function time(iso: string) {
-  return iso ? iso.slice(0, 16).replace('T', ' ') : ''
-}
-function shortTime(iso: string) {
-  return iso ? iso.slice(5, 16).replace('T', ' ') : ''
 }
 function open(documentId: string) {
   emit('open-document', { documentId })

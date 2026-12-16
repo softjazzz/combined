@@ -190,6 +190,15 @@ export interface RoundAiBriefing {
   bedside_questions: RoundAiBedsideQuestion[]
 }
 
+// 查房后端时间统一为院内本地无时区 ISO 串（Asia/Shanghai），集中格式化避免重复切片与误按 UTC 偏移。
+export function formatWardRoundTime(iso?: string): string {
+  return iso ? iso.slice(0, 16).replace('T', ' ') : ''
+}
+
+export function formatWardRoundShortTime(iso?: string): string {
+  return iso ? iso.slice(5, 16).replace('T', ' ') : ''
+}
+
 // 院外复制仅允许固定标签、计数和受限格式的检验数值。文书正文、标题、编号和日期均不进入剪贴板。
 export function buildRoundCopy(brief: RoundBrief): string {
   const lines = [

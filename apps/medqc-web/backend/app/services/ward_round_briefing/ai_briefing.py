@@ -18,7 +18,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from threading import BoundedSemaphore
-from typing import Any, Callable, Literal, Mapping
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 from starlette.concurrency import run_in_threadpool
 
@@ -68,6 +68,29 @@ class SourceCatalogEntry:
     summary_text: str
     rendered_sources: tuple[Row, ...]
     snippet: str = ""
+    metric: str = ""
+    display_name: str = ""
+    previous_num: float | None = None
+    current_num: float | None = None
+    previous_raw: str = ""
+    current_raw: str = ""
+
+
+def _parse_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return None
+    match = re.search(r"[-+]?\d+(?:\.\d+)?", text)
+    if not match:
+        return None
+    try:
+        return float(match.group(0))
+    except ValueError:
+        return None
 
 
 def _relative_hours_label(event_time: datetime, end_time: datetime) -> str:
@@ -273,7 +296,19 @@ def build_ai_source_pack(ctx: BriefContext) -> tuple[dict[str, Any], dict[str, S
             lab_snippet += f"（前值 {fact.previous_value} {fact.unit}，变化 {fact.delta}）".strip()
         if fact.reference_range:
             lab_snippet += f" · 参考范围 {fact.reference_range}"
-        catalog[sid] = SourceCatalogEntry(sid, "lab", render_fact_text(fact)[:120], _render_fact_sources(fact), lab_snippet[:360])
+        catalog[sid] = SourceCatalogEntry(
+            sid,
+            "lab",
+            render_fact_text(fact)[:120],
+            _render_fact_sources(fact),
+            lab_snippet[:360],
+            metric=fact.metric or "",
+            display_name=fact.display_name or "",
+            previous_num=_parse_float(fact.previous_value) if (fact.is_comparable and fact.previous_value) else None,
+            current_num=float(fact.value_num) if fact.value_num is not None else _parse_float(fact.value_raw),
+            previous_raw=fact.previous_value.strip() if (fact.is_comparable and fact.previous_value) else "",
+            current_raw=fact.value_raw.strip(),
+        )
 
     # 6) 上次计划
     for idx, task in enumerate(ctx.tasks[:8], 1):
@@ -356,13 +391,14 @@ def build_ai_briefing_prompt(pack: Mapping[str, Any]) -> str:
 
 def _resolve_sources(source_ids: list[str], catalog: Mapping[str, SourceCatalogEntry]) -> list[Row]:
     resolved: list[Row] = []
-    seen: set[tuple[str, str, str, str]] = set()
+    seen: set[tuple[str, str, str, str, str]] = set()
     for sid in source_ids:
         entry = catalog.get(sid)
         if not entry:
             continue
         for src in entry.rendered_sources:
             key = (
+                entry.source_id,
                 str(src.get("table", "")),
                 str(src.get("document_id", "")),
                 str(src.get("time", "")),
@@ -379,17 +415,25 @@ def _resolve_sources(source_ids: list[str], catalog: Mapping[str, SourceCatalogE
     return resolved
 
 
+def _citation_dedup_key(src: Mapping[str, Any]) -> tuple[str, str, str, str, str]:
+    """将稳定事实标识 source_id（及角色）纳入引用区分键，避免同报告不同检验项共用同一摘录。"""
+    fact_key = str(src.get("source_id", "")).strip() or str(src.get("label") or src.get("title") or "").strip()
+    return (
+        fact_key,
+        str(src.get("table", "")),
+        str(src.get("document_id", "")),
+        str(src.get("time", "")),
+        str(src.get("role", "")),
+    )
+
+
 def _attach_citations(verified: dict[str, list[Row]]) -> list[Row]:
     """为全部已验真条目生成统一的论文式 [1][2]... 证据引用目录，避免界面满屏重复出处标签。"""
     citations: list[Row] = []
-    index_by_key: dict[tuple[str, str, str], int] = {}
+    index_by_key: dict[tuple[str, str, str, str, str], int] = {}
 
     def register(src: Row) -> int:
-        key = (
-            str(src.get("table", "")),
-            str(src.get("document_id", "")),
-            str(src.get("time", "")),
-        )
+        key = _citation_dedup_key(src)
         idx = index_by_key.get(key)
         if idx is None:
             idx = len(citations) + 1
@@ -462,24 +506,244 @@ def extract_lab_trends(ctx: BriefContext) -> list[Row]:
     return rows
 
 
-_DOUBLING_PAIR_RE = re.compile(
-    r"(?:由\s*)?(\d+(?:\.\d+)?)\s*(?:→|->|升至|上升至|增至)\s*(\d+(?:\.\d+)?)"
+_NUMERIC_PAIR_RE = re.compile(
+    r"(?:(?<![:\d])(\d+(?:\.\d+)?)\s*(?:[A-Za-z%/μµ·]+\s*)?"
+    r"(?:→|->|-->|升至|上升至|增至|升高至|降至|下降至|减至|变至|变为)\s*(\d+(?:\.\d+)?)(?![:\d]))"
+    r"|(?:(?:由|从)\s*(\d+(?:\.\d+)?)\s*(?:[A-Za-z%/μµ·]+\s*)?(?:至|到)\s*(\d+(?:\.\d+)?)(?![:\d]))"
 )
+_CLAUSE_SPLIT_RE = re.compile(r"([，,。；;\n]+)")
+_DOUBLING_TOKEN_RE = re.compile(r"(?:较前)?翻倍")
+_ASCII_METRIC_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9-]{1,10}(?![A-Za-z0-9])")
+_IGNORED_UNIT_TOKENS = frozenset(
+    {
+        "MG", "ML", "UG", "NG", "PG", "KG", "MMOL", "UMOL", "IU", "UL", "FL", "DL",
+        "MMHG", "KPA", "BPM", "MIN", "HR", "DAY", "IV", "PO", "QD", "BID", "TID", "PRN",
+        "CT", "MRI", "US", "DR", "ICU", "VTE",
+    }
+)
+_METRIC_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("CRP", ("超敏c反应蛋白", "全程c反应蛋白", "c反应蛋白", "hs-crp", "hscrp", "crp")),
+    ("PCT", ("降钙素原", "pct")),
+    ("WBC", ("白细胞计数", "白细胞", "wbc")),
+    ("HGB", ("血红蛋白", "hgb", "hb")),
+    ("PLT", ("血小板计数", "血小板", "plt")),
+    ("ALT", ("丙氨酸氨基转移酶", "丙氨酸转氨酶", "谷丙转氨酶", "alt")),
+    ("AST", ("天门冬氨酸氨基转移酶", "天冬氨酸氨基转移酶", "谷草转氨酶", "ast")),
+    ("TBIL", ("总胆红素", "tbil")),
+    ("DBIL", ("直接胆红素", "dbil")),
+    ("ALB", ("血清白蛋白", "白蛋白", "alb")),
+    ("CR", ("血肌酐", "肌酐", "scr", "crea", "cr")),
+    ("BUN", ("尿素氮", "尿素", "bun", "urea")),
+    ("K", ("血清钾", "血钾", "钾离子")),
+    ("NA", ("血清钠", "血钠", "钠离子")),
+    ("LAC", ("血乳酸", "乳酸", "lac")),
+    ("DDIMER", ("d-二聚体", "d二聚体", "d-dimer")),
+    ("BNP", ("nt-probnp", "probnp", "脑钠肽", "bnp")),
+    ("TROP", ("肌钙蛋白", "ctni", "ctnt")),
+    ("PCO2", ("二氧化碳分压", "paco2", "pco2")),
+    ("PO2", ("氧分压", "pao2", "po2")),
+    ("TRANSAMINASE", ("转氨酶", "肝酶")),
+    ("BILIRUBIN", ("胆红素",)),
+)
+_METRIC_FAMILY_EXPANSION: dict[str, frozenset[str]] = {
+    "TRANSAMINASE": frozenset({"ALT", "AST"}),
+    "BILIRUBIN": frozenset({"TBIL", "DBIL"}),
+}
 
 
-def _guard_doubling_claim(text: str, *reference_texts: str) -> str:
-    """P1 数值一致性护栏：若文案宣称“翻倍”，但同条/上下文前后值实际增幅不足 1.9 倍，修正为“显著升高”。"""
+def _extract_metrics_from_text(segment: str) -> set[str]:
+    lowered = segment.lower()
+    found: set[str] = set()
+    for code, aliases in _METRIC_ALIASES:
+        for alias in aliases:
+            if alias.isascii():
+                if re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", lowered):
+                    found.add(code)
+                    break
+            elif alias in lowered:
+                found.add(code)
+                break
+    for raw_tok in _ASCII_METRIC_RE.findall(segment):
+        tok = raw_tok.upper()
+        if tok in _IGNORED_UNIT_TOKENS:
+            continue
+        if not any(tok == alias.upper() for _, aliases in _METRIC_ALIASES for alias in aliases if alias.isascii()):
+            found.add(tok)
+    return found
+
+
+def _expand_metric_targets(targets: set[str], available_specific: set[str] | None = None) -> set[str]:
+    expanded: set[str] = set()
+    for code in targets:
+        members = _METRIC_FAMILY_EXPANSION.get(code)
+        if members:
+            narrowed = (members & available_specific) if available_specific else set()
+            expanded.update(narrowed or members)
+        else:
+            expanded.add(code)
+    return expanded
+
+
+def _extract_attributed_pairs(text_block: str) -> list[tuple[set[str], float, float, str, str]]:
+    """逐分句提取数值前后对，并就近归属到对应指标，防止同句多指标互相串扰。"""
+    results: list[tuple[set[str], float, float, str, str]] = []
+    for clause in _CLAUSE_SPLIT_RE.split(text_block):
+        if not clause or _CLAUSE_SPLIT_RE.fullmatch(clause):
+            continue
+        clause_metrics = _extract_metrics_from_text(clause)
+        prev_end = 0
+        for match in _NUMERIC_PAIR_RE.finditer(clause):
+            prev_s = match.group(1) or match.group(3) or ""
+            curr_s = match.group(2) or match.group(4) or ""
+            try:
+                prev_v, curr_v = float(prev_s), float(curr_s)
+            except ValueError:
+                prev_end = match.end()
+                continue
+            local_prefix = clause[prev_end : match.start()]
+            pair_metrics = _extract_metrics_from_text(local_prefix) or clause_metrics
+            results.append((pair_metrics, prev_v, curr_v, prev_s, curr_s))
+            prev_end = match.end()
+    return results
+
+
+def _objective_change_phrase(
+    prev_v: float,
+    curr_v: float,
+    prev_s: str,
+    curr_s: str,
+    *,
+    already_has_numbers: bool,
+) -> str:
+    if prev_v > 0 and curr_v > prev_v:
+        if already_has_numbers:
+            return "升高" if (curr_v / prev_v) >= 1.1 else "小幅升高"
+        return f"由{prev_s}升至{curr_s}"
+    if curr_v < prev_v:
+        return "下降" if already_has_numbers else f"由{prev_s}降至{curr_s}"
+    if curr_v == prev_v:
+        return "持平" if already_has_numbers else f"持平（{prev_s}→{curr_s}）"
+    return "变化" if already_has_numbers else f"由{prev_s}变至{curr_s}"
+
+
+def _guard_doubling_claim(
+    text: str,
+    *reference_texts: str,
+    source_entries: Sequence[SourceCatalogEntry] = (),
+) -> str:
+    """P1 数值一致性护栏：严格按 >=2.0 倍核验“翻倍”，优先匹配结构化同指标检验，否则输出客观前后值。"""
     if "翻倍" not in text:
         return text
-    combined = " ".join((text, *reference_texts))
-    for prev_s, curr_s in _DOUBLING_PAIR_RE.findall(combined):
-        try:
-            prev_v, curr_v = float(prev_s), float(curr_s)
-        except ValueError:
+
+    structured_labs: list[tuple[set[str], float, float, str, str]] = []
+    for entry in source_entries:
+        if entry.category != "lab" or entry.previous_num is None or entry.current_num is None:
             continue
-        if prev_v > 0 and curr_v > prev_v and (curr_v / prev_v) < 1.9:
-            return text.replace("翻倍", "显著升高")
-    return text
+        metrics = _extract_metrics_from_text(entry.display_name)
+        if entry.metric:
+            metrics.add(entry.metric.upper())
+        prev_s = entry.previous_raw or f"{entry.previous_num:g}"
+        curr_s = entry.current_raw or f"{entry.current_num:g}"
+        structured_labs.append((metrics, entry.previous_num, entry.current_num, prev_s, curr_s))
+
+    text_pairs: list[tuple[set[str], float, float, str, str]] = []
+    for block in (text, *reference_texts):
+        if block:
+            text_pairs.extend(_extract_attributed_pairs(block))
+    text_specific_metrics = {m for ms, *_ in text_pairs for m in ms if m not in _METRIC_FAMILY_EXPANSION}
+
+    parts = _CLAUSE_SPLIT_RE.split(text)
+    out_parts: list[str] = []
+    for part in parts:
+        if not part or "翻倍" not in part:
+            out_parts.append(part)
+            continue
+
+        target_raw = _extract_metrics_from_text(part)
+        # 优先使用文本明确指出的细分指标收窄泛称（如“转氨酶翻倍”+“ALT 40→95”）
+        target_metrics = _expand_metric_targets(target_raw, text_specific_metrics)
+
+        matched: list[tuple[float, float, str, str]] = []
+        # 1) 优先用结构化检验数据核验对应指标
+        if structured_labs:
+            if target_metrics:
+                matched = [
+                    (pv, cv, ps, cs)
+                    for ms, pv, cv, ps, cs in structured_labs
+                    if ms & target_metrics
+                ]
+            elif len(structured_labs) == 1:
+                _, pv, cv, ps, cs = structured_labs[0]
+                matched = [(pv, cv, ps, cs)]
+
+        # 2) 若无结构化对应指标，再按同指标归属校验文本前后值（不跨指标串扰）
+        if not matched and text_pairs:
+            if target_metrics:
+                labeled_matches = [
+                    (pv, cv, ps, cs)
+                    for ms, pv, cv, ps, cs in text_pairs
+                    if _expand_metric_targets(ms) & target_metrics
+                ]
+                if labeled_matches:
+                    matched = labeled_matches
+                else:
+                    unlabeled = [(pv, cv, ps, cs) for ms, pv, cv, ps, cs in text_pairs if not ms]
+                    if unlabeled and len(unlabeled) == len(text_pairs):
+                        matched = unlabeled
+            else:
+                same_clause_pairs = _extract_attributed_pairs(part)
+                if same_clause_pairs:
+                    matched = [(pv, cv, ps, cs) for _, pv, cv, ps, cs in same_clause_pairs]
+                elif len(text_pairs) == 1:
+                    _, pv, cv, ps, cs = text_pairs[0]
+                    matched = [(pv, cv, ps, cs)]
+
+        if matched:
+            if any(pv > 0 and (cv / pv) >= 2.0 for pv, cv, _, _ in matched):
+                out_parts.append(part)
+            else:
+                pv, cv, ps, cs = matched[0]
+                has_nums = bool(ps and cs and ps in part and cs in part)
+                replacement = _objective_change_phrase(pv, cv, ps, cs, already_has_numbers=has_nums)
+                out_parts.append(_DOUBLING_TOKEN_RE.sub(replacement, part))
+        else:
+            # 无法可靠匹配数值依据时，避免保留未经证实的“翻倍”或编造“显著升高”
+            out_parts.append(_DOUBLING_TOKEN_RE.sub("变化（数值待核对）", part))
+
+    return "".join(out_parts)
+
+
+def _match_legacy_bedside_questions(
+    focus_items: Sequence[Row],
+    questions: Sequence[Row],
+) -> dict[int, Row]:
+    """旧版 round_focus 与 bedside_questions 仅按明确且唯一的关联标识配对，严禁按数组下标硬拼。"""
+    matched_by_focus: dict[int, list[Row]] = {}
+    focus_titles = [str(f.get("title") or "").strip() for f in focus_items]
+    focus_sid_sets = [set(str(s) for s in (f.get("source_ids") or ())) for f in focus_items]
+
+    for q in questions:
+        q_sids = set(str(s) for s in (q.get("source_ids") or ()))
+        if not q_sids:
+            continue
+        q_target = str(q.get("target") or "").strip()
+        # 1) 优先按 target == title 且来源被焦点完整覆盖的唯一匹配
+        title_hits = [
+            idx
+            for idx, title in enumerate(focus_titles)
+            if q_target and title and q_target == title and q_sids <= focus_sid_sets[idx]
+        ]
+        if len(title_hits) == 1:
+            matched_by_focus.setdefault(title_hits[0], []).append(q)
+            continue
+        if len(title_hits) > 1:
+            continue
+        # 2) 其次按 source_ids 唯一归属（仅与单一 focus 有交集且为其子集，不丢失/错配来源）
+        overlap_hits = [idx for idx, f_sids in enumerate(focus_sid_sets) if q_sids & f_sids]
+        if len(overlap_hits) == 1 and q_sids <= focus_sid_sets[overlap_hits[0]]:
+            matched_by_focus.setdefault(overlap_hits[0], []).append(q)
+
+    return {idx: qs[0] for idx, qs in matched_by_focus.items() if len(qs) == 1}
 
 
 def _clean_text(value: Any, *, max_len: int = 160) -> str:
@@ -523,6 +787,7 @@ def verify_ai_briefing(
                 stats["dropped_invalid_source"] += 1
                 continue
 
+            item_entries = [catalog[sid] for sid in good_sids]
             built: Row | None = None
             if section == "clinical_problems":
                 title = _clean_text(item.get("title"), max_len=60)
@@ -537,9 +802,9 @@ def verify_ai_briefing(
                 if check_type not in _VALID_CHECK_TYPES:
                     check_type = "核对"
                 if title and (current or bedside_check):
-                    title = _guard_doubling_claim(title, current, change_summary)
-                    current = _guard_doubling_claim(current, title, change_summary)
-                    change_summary = _guard_doubling_claim(change_summary, title, current)
+                    title = _guard_doubling_claim(title, current, change_summary, source_entries=item_entries)
+                    current = _guard_doubling_claim(current, title, change_summary, source_entries=item_entries)
+                    change_summary = _guard_doubling_claim(change_summary, title, current, source_entries=item_entries)
                     built = {
                         "title": title,
                         "status": status,
@@ -558,7 +823,7 @@ def verify_ai_briefing(
                 if trend not in _VALID_CHANGE_TRENDS:
                     trend = ""
                 if summary:
-                    summary = _guard_doubling_claim(summary)
+                    summary = _guard_doubling_claim(summary, source_entries=item_entries)
                     built = {"summary": summary, "trend": trend, "source_ids": good_sids, "sources": sources}
             elif section == "plan_followup":
                 plan = _clean_text(item.get("plan"))
@@ -588,6 +853,8 @@ def verify_ai_briefing(
                 title = _clean_text(item.get("title"), max_len=80)
                 reason = _clean_text(item.get("reason"))
                 if title:
+                    title = _guard_doubling_claim(title, reason, source_entries=item_entries)
+                    reason = _guard_doubling_claim(reason, title, source_entries=item_entries)
                     built = {
                         "title": title,
                         "reason": reason,
@@ -641,15 +908,15 @@ def verify_ai_briefing(
                 if p.get("bedside_check")
             ][: _SECTION_CAPS["bedside_questions"]]
     elif verified["round_focus"]:
-        q_list = verified["bedside_questions"]
+        matched_q = _match_legacy_bedside_questions(verified["round_focus"], verified["bedside_questions"])
         verified["clinical_problems"] = [
             {
                 "title": f["title"],
                 "status": "危急" if f.get("pinned_critical") else "待核实",
                 "current_situation": f.get("reason", ""),
                 "change_summary": "",
-                "bedside_check": q_list[idx]["question"] if idx < len(q_list) else "",
-                "check_type": "核对",
+                "bedside_check": matched_q[idx]["question"] if idx in matched_q else "",
+                "check_type": matched_q[idx].get("check_type", "核对") if idx in matched_q else "核对",
                 "evidence_quote": "",
                 "source_ids": list(f["source_ids"]),
                 "sources": [dict(s) for s in f["sources"]],

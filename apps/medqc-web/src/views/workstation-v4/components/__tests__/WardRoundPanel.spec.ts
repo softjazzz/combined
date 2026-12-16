@@ -595,4 +595,107 @@ describe('单病例查房', () => {
     await evidencePane.get('.ai-src-btn').trigger('click')
     expect(wrap.emitted('open-document')).toEqual([[{ documentId: 'lab-hb-2' }]])
   })
+
+  it('同报告同时间不同检验项目生成独立引用与摘录，且旧格式不按数组下标错配并在历史模式统一文案', async () => {
+    get.mockResolvedValue(response({ ...data, mode: 'discharged' }))
+    const crpSrc = {
+      ...source,
+      source_id: 'L1',
+      document_id: 'lab-same-A',
+      time: '2026-04-03T06:00:00',
+      label: '检验·C反应蛋白',
+      snippet: 'C反应蛋白 91.6 mg/L（前值 52.9 mg/L）',
+    }
+    const hgbSrc = {
+      ...source,
+      source_id: 'L2',
+      document_id: 'lab-same-A',
+      time: '2026-04-03T06:00:00',
+      label: '检验·血红蛋白',
+      snippet: '血红蛋白 71 g/L（前值 64 g/L）',
+    }
+    const consultSrc = {
+      ...source,
+      source_id: 'N1',
+      table: 'consultation_record',
+      document_id: 'con-9',
+      time: '2026-04-02T18:00:00',
+      title: '会诊记录',
+      label: '会诊记录',
+      snippet: '血管外科会诊建议暂禁抗凝。',
+    }
+    post.mockImplementation((url: string) => {
+      if (url.endsWith('/ai-briefing')) {
+        return Promise.resolve(
+          response({
+            status: 'ready',
+            source_count: 3,
+            clinical_changes: [],
+            plan_followup: [],
+            unresolved_issues: [],
+            // 旧格式：round_focus 与 bedside_questions 顺序颠倒且含无法关联的独立追问
+            round_focus: [
+              {
+                title: '感染指标评估',
+                reason: 'CRP 升至 91.6 mg/L',
+                source_ids: ['L1'],
+                sources: [crpSrc],
+              },
+              {
+                title: '贫血趋势评估',
+                reason: '血红蛋白 71 g/L',
+                source_ids: ['L2'],
+                sources: [hgbSrc],
+              },
+            ],
+            bedside_questions: [
+              {
+                question: '询问有无黑便与头晕？',
+                target: '排查隐匿失血',
+                source_ids: ['L2'],
+                sources: [hgbSrc],
+              },
+              {
+                question: '核实抗凝暂停方案是否延续？',
+                target: '会诊落实',
+                source_ids: ['N1'],
+                sources: [consultSrc],
+              },
+            ],
+          }),
+        )
+      }
+      return Promise.resolve(response({ status: 'ready', selection: 'local', questions: [] }))
+    })
+
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+    const aiSection = wrap.get('[aria-label="AI 查房前要点"]')
+    const cards = aiSection.findAll('.wr-problem-card')
+    expect(cards).toHaveLength(2)
+
+    // P1-4：不能把 bedside_questions[0]（贫血追问）按数组下标错配到 round_focus[0]（感染指标）
+    expect(cards[0].text()).toContain('感染指标评估')
+    expect(cards[0].text()).not.toContain('询问有无黑便与头晕？')
+    expect(cards[1].text()).toContain('贫血趋势评估')
+    expect(cards[1].text()).toContain('询问有无黑便与头晕？')
+
+    // 无法可靠关联的会诊追问独立展示，且在历史只读模式下主卡与补充区文案统一为历史参考，不展示勾选框
+    expect(aiSection.findAll('input[type="checkbox"]')).toHaveLength(0)
+    expect(cards[0].text()).toContain('当时床旁核实（历史参考）')
+    const extraSec = aiSection.get('[aria-label="AI 个性化床旁追问"]')
+    expect(extraSec.text()).toContain('当时补充核实（历史参考）')
+    expect(extraSec.text()).toContain('核实抗凝暂停方案是否延续？')
+
+    // P1-3：同报告 lab-same-A 同时间两项检验生成独立引用 [1] 和 [2]，各自展示准确摘录
+    const evidencePane = aiSection.get('[aria-label="病历原文证据预览"]')
+    expect(evidencePane.text()).toContain('1 / 3')
+    expect(evidencePane.text()).toContain('C反应蛋白 91.6 mg/L')
+    expect(evidencePane.text()).not.toContain('血红蛋白 71 g/L')
+
+    await cards[1].trigger('click')
+    expect(evidencePane.text()).toContain('2 / 3')
+    expect(evidencePane.text()).toContain('血红蛋白 71 g/L')
+    expect(evidencePane.text()).not.toContain('C反应蛋白 91.6 mg/L')
+  })
 })
