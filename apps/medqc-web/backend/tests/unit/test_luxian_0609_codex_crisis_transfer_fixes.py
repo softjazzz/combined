@@ -33,6 +33,43 @@ from tests.unit.test_luxian_0609_s3_extended_doc_fixes import (
 )
 
 
+class _CvTransferStubClient:
+    """按候选文书原文片段定位 doc_id，配合兜底 LLM 语义匹配与 Python 硬边界校验。"""
+
+    def __init__(self, rules: list[tuple[str, str, str]]) -> None:
+        self._rules = rules
+
+    async def generate(self, prompt: str, **kwargs):
+        marker = "待核对材料：\n"
+        docs_by_id: list[dict] = []
+        if marker in prompt:
+            tail = prompt.split(marker, 1)[1].split("\n\n请只返回严格 JSON", 1)[0].strip()
+            parsed = json.loads(tail)
+            docs_by_id = parsed.get("documents") or []
+        results = []
+        for event_id, status, snippet in self._rules:
+            if status != "matched":
+                results.append({"event_id": event_id, "status": status, "doc_id": "", "evidence_quote": ""})
+                continue
+            doc_id = ""
+            for doc in docs_by_id:
+                if snippet in (doc.get("content") or ""):
+                    doc_id = doc.get("doc_id") or ""
+                    break
+            results.append(
+                {
+                    "event_id": event_id,
+                    "status": "matched" if doc_id else "not_found",
+                    "doc_id": doc_id,
+                    "evidence_quote": snippet if doc_id else "",
+                }
+            )
+        return {
+            "choices": [{"message": {"content": json.dumps({"results": results}, ensure_ascii=False)}}],
+            "usage": {"prompt_tokens": 30, "completion_tokens": 15, "total_tokens": 45},
+        }
+
+
 async def _run_with_session(rule_ids: tuple[str, ...], rows: dict[str, tuple[dict, ...]], llm_client=None):
     def read(**kwargs):
         key = kwargs["source_key"]
@@ -196,7 +233,8 @@ async def test_codex_1a_genuine_handling_with_partial_negation_remains_compliant
             {"horizon_date": "2026-06-03", "horizon_datetime": "2026-06-03 10:00:00", "basis": "discharge_date"},
         ),
     }
-    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows)
+    client = _CvTransferStubClient([("E1", "matched", content)])
+    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows, llm_client=client)
     assert finals["LX0609-06-04-01"]["status"] == "compliant"
     assert finals["LX0609-06-04-02"]["status"] == "compliant"
 
@@ -245,7 +283,13 @@ async def test_codex_1b_two_same_item_reports_note_only_for_first_does_not_cover
             {"horizon_date": "2026-06-03", "horizon_datetime": "2026-06-03 10:00:00", "basis": "discharge_date"},
         ),
     }
-    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows)
+    client = _CvTransferStubClient(
+        [
+            ("E1", "matched", "于08:00接检验科血钾危急值2.50mmol/L，已予氯化钾静脉补钾并动态复查电解质。"),
+            ("E2", "not_found", ""),
+        ]
+    )
+    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows, llm_client=client)
     assert finals["LX0609-06-04-01"]["status"] == "data_gap"
     assert finals["LX0609-06-04-01"]["reason_code"] == "source_empty"
     assert finals["LX0609-06-04-02"]["status"] == "non_compliant"
@@ -298,7 +342,13 @@ async def test_codex_1b_later_event_note_does_not_backfill_earlier_same_item_eve
             {"horizon_date": "2026-07-31", "horizon_datetime": "2026-07-31 10:00:00", "basis": "discharge_date"},
         ),
     }
-    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows)
+    client = _CvTransferStubClient(
+        [
+            ("E1", "not_found", ""),
+            ("E2", "matched", "于12:06床旁血气分析危急值报告：pH 7.07，予以碳酸氢钠纠酸，动态监测血气。"),
+        ]
+    )
+    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows, llm_client=client)
     assert finals["LX0609-06-04-01"]["status"] == "data_gap"
     assert finals["LX0609-06-04-01"]["reason_code"] == "source_empty"
     assert finals["LX0609-06-04-02"]["status"] == "non_compliant"
@@ -363,7 +413,13 @@ async def test_codex_1b_single_note_never_double_credits_two_same_item_events(
             {"horizon_date": "2026-06-03", "horizon_datetime": "2026-06-03 10:00:00", "basis": "discharge_date"},
         ),
     }
-    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows)
+    client = _CvTransferStubClient(
+        [
+            ("E1", "matched" if expected_first == "handled" else "not_found", note_content),
+            ("E2", "matched" if expected_second == "handled" else "not_found", note_content),
+        ]
+    )
+    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows, llm_client=client)
     assert finals["LX0609-06-04-02"]["status"] == "non_compliant"
     outcomes_by_time = {
         ev["report_time"]: ev["outcome"]
@@ -426,7 +482,13 @@ async def test_codex_1b_single_note_documenting_two_distinct_events_with_newline
             {"horizon_date": "2026-04-16", "horizon_datetime": "2026-04-16 10:00:00", "basis": "discharge_date"},
         ),
     }
-    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows)
+    client = _CvTransferStubClient(
+        [
+            ("E1", "matched", "患者PH高，调整呼吸参数，动态监测血气分析。"),
+            ("E2", "matched", "患者钾低，予以中心静脉补钾，动态监测电解质"),
+        ]
+    )
+    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows, llm_client=client)
     assert finals["LX0609-06-04-01"]["status"] == "compliant"
     assert finals["LX0609-06-04-02"]["status"] == "compliant"
 
@@ -504,8 +566,9 @@ async def test_codex_1c_matched_course_doc_is_bound_to_fact_refs_and_customer_ev
             {"horizon_date": "2026-06-03", "horizon_datetime": "2026-06-03 10:00:00", "basis": "discharge_date"},
         ),
     }
+    client = _CvTransferStubClient([("E1", "matched", content)])
     session, execution, reduced, by_rule = await _run_with_session(
-        ("LX0609-06-04-01", "LX0609-06-04-02"), rows
+        ("LX0609-06-04-01", "LX0609-06-04-02"), rows, llm_client=client
     )
     matched_ref = next(
         ref
@@ -582,8 +645,11 @@ async def test_codex_1c_over_128_refs_fallback_includes_matched_course_source_ke
             {"horizon_date": "2026-06-03", "horizon_datetime": "2026-06-03 10:00:00", "basis": "discharge_date"},
         ),
     }
+    client = _CvTransferStubClient(
+        [("E1", "matched", "接血钾危急值2.50mmol/L，已予氯化钾补钾并复查。")]
+    )
     session, _execution, reduced, _by_rule = await _run_with_session(
-        ("LX0609-06-04-02",), rows
+        ("LX0609-06-04-02",), rows, llm_client=client
     )
     assert reduced[0].final_state.value == "compliant"
     obs_by_source = {obs.source_key: obs.snapshot_ref.removeprefix("sha256:") for obs in session.snapshot.observations}

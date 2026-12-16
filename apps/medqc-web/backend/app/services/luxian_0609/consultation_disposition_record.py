@@ -1716,7 +1716,11 @@ async def _verify_followup_patient_refusal(
             redact_luxian_0609_patient_privacy(prompt),
             **call_kwargs,
         )
-    except Exception:
+    except Exception as error:
+        from .llm_prompt_privacy import is_luxian_0609_privacy_block
+
+        if is_luxian_0609_privacy_block(error):
+            raise
         return outcome
     elapsed = perf_counter() - started
     try:
@@ -2214,7 +2218,11 @@ async def verify_order_execution(
             redact_luxian_0609_patient_privacy(prompt),
             **call_kwargs,
         )
-    except Exception:
+    except Exception as error:
+        from .llm_prompt_privacy import is_luxian_0609_privacy_block
+
+        if is_luxian_0609_privacy_block(error):
+            raise
         return outcome
     elapsed = perf_counter() - started
     try:

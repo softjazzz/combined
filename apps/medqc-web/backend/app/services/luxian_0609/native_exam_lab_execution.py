@@ -3385,8 +3385,9 @@ async def _call_fallback_structured_json(
             )
     except Exception as error:  # noqa: BLE001
         from ..llm_token_budget import is_budget_error
+        from .llm_prompt_privacy import is_luxian_0609_privacy_block
 
-        if is_budget_error(error):
+        if is_luxian_0609_privacy_block(error) or is_budget_error(error):
             raise
         return None, (0, 0, 0, 0.0)
     usage = _usage(response)

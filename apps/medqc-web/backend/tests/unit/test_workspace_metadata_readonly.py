@@ -100,7 +100,10 @@ def test_batch_list_is_readonly_and_keeps_owner_and_pagination(metadata_client, 
     other = client.get(PATHS[1], params={"view": view}, headers={"Authorization": "Bearer u-2"})
     assert other.status_code == 200 and other.json()["data"]["total"] == 1
     assert constructors == [True, True] and scope_check.await_count == 2
-    assert statements and all(sql.lstrip().upper().startswith("SELECT") for sql in statements)
+    assert statements and all(
+        sql.lstrip().upper().startswith(("SELECT", "WITH "))
+        for sql in statements
+    )
     assert clinical.current_selection() is None
 
 

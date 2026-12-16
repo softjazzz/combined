@@ -646,7 +646,12 @@ async def resolve_sample_without_pathology_trigger(
             allow_length_retry=False,
             **options,
         )
-    except Exception:
+    except Exception as error:
+        from ..llm_token_budget import is_budget_error
+        from .llm_prompt_privacy import is_luxian_0609_privacy_block
+
+        if is_luxian_0609_privacy_block(error) or is_budget_error(error):
+            raise
         logger.warning(
             "pathology_trigger_absence llm call failed orders=%d snippets=%d",
             len(candidates.candidate_orders),

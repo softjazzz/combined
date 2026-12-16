@@ -282,7 +282,18 @@ async def classify_non_routine_daily_courses(
             )
         except Exception as error:  # noqa: BLE001
             from ...llm_token_budget import is_budget_error
+            from ..llm_prompt_privacy import is_luxian_0609_privacy_block
 
+            if is_luxian_0609_privacy_block(error):
+                return DailyCourseClassificationResult(
+                    non_routine_indices=frozenset(),
+                    llm_call_count=calls,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    total_tokens=total_tokens,
+                    api_time=api_time,
+                    privacy_blocked=True,
+                )
             if is_budget_error(error):
                 raise
             continue

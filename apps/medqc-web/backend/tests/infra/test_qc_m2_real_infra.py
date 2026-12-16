@@ -300,6 +300,8 @@ def test_worker_kill_after_claim_stale_scan_creates_successor(real_infra_spec):
     assert {row["target"] for row in job_outbox} == {"main", "dead"}
     assert all(row["generation"] == 1 for row in job_outbox)
     assert envelope_count(job_id) == 0
+    # 先投递旧任务的 dead outbox（claim_limit=1），验证死信可确认且不阻塞后续独立新任务。
+    _publish_actor(real_infra_spec, scope, job_id)
 
     fresh_job_id, fresh_scope = new_job()
     assert fresh_job_id != job_id

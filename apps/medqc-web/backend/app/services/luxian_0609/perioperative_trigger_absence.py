@@ -701,7 +701,12 @@ async def resolve_perioperative_trigger_absence(
             response = await llm_client.generate(prompt, **kwargs)
         except TypeError:
             response = await llm_client.generate(prompt)
-    except Exception:
+    except Exception as error:
+        from ..llm_token_budget import is_budget_error
+        from .llm_prompt_privacy import is_luxian_0609_privacy_block
+
+        if is_luxian_0609_privacy_block(error) or is_budget_error(error):
+            raise
         logger.warning(
             "LX0609 perioperative trigger absence LLM fallback failed; fail-closed to data_gap",
             exc_info=True,

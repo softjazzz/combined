@@ -361,8 +361,9 @@ async def run_critical_value_llm_matching(
                 response = await llm_client.generate(prompt, allow_length_retry=False)
         except Exception as error:  # noqa: BLE001
             from ...llm_token_budget import is_budget_error
+            from ..llm_prompt_privacy import is_luxian_0609_privacy_block
 
-            if is_budget_error(error):
+            if is_luxian_0609_privacy_block(error) or is_budget_error(error):
                 raise
             continue
         up, uc, ut, utime = _extract_usage(response)
