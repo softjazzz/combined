@@ -22,6 +22,7 @@ DOC_CATEGORIES: dict[str, str] = {
     "exam_master": "检查",
     "labtest_item_report": "检验",
     "surgery_record": "手术",
+    "mr_surgery": "手术/操作",
     "rescue_record": "抢救",
     "bloodtrans_record": "输血",
     "transfer_in_record": "转入",
@@ -76,8 +77,9 @@ _EVENT_NON_EXEC_RE = re.compile(
 _EVENT_EXECUTED_PATTERNS: dict[str, re.Pattern[str]] = {
     "手术": re.compile(
         r"(?:已行|施行|实施|行|完成|接受)[^，,。；;\n]{0,18}(?:手术|术式|切除术|成形术|固定术|植入术|修补术|重建术|置换术|"
-        r"吻合术|造瘘术|取石术|引流术|清创术|活检术|穿刺术|置管术|术)"
-        r"|手术(?:顺利|完成|成功|名称|经过|过程)|术程顺利|术中|术后|全麻下|局麻下|硬膜外麻醉下|腰麻下"
+        r"吻合术|造瘘术|取石术|引流术|清创术|活检术|穿刺术|置管术|中心静脉置管|PICC|术)"
+        r"|手术(?:顺利|完成|成功|名称|经过|过程)|术程顺利|术中|术后|全麻下|局麻下|硬膜外麻醉下|腰麻下",
+        re.I,
     ),
     "抢救": re.compile(
         r"(?:已行|施行|实施|行|予|给予|进行|开展)[^，,。；;\n]{0,12}(?:抢救|心肺复苏|胸外按压|电除颤|气管插管|呼吸机辅助)"

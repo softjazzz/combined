@@ -448,9 +448,36 @@ def material_has_directive(content: dict) -> bool:
     return False
 
 
+def _clock_has_date(clock) -> bool:
+    return bool(clock["year"] or clock["month"] or clock["day"])
+
+
+def _clock_has_time(clock) -> bool:
+    return bool(clock["hour"])
+
+
+def _ref_date_clock(ref):
+    if ref.date:
+        found = [c for c in _find_clocks(ref.date) if _clock_has_date(c)]
+        if found:
+            return found
+    return []
+
+
 def _at_time(clock, ref):
     ref_clocks = _find_clocks(ref.original)
     if not ref.row and ref_clocks:
+        if _clock_has_time(clock) and any(_clock_has_time(c) for c in ref_clocks):
+            return _matches_clock(clock, ref_clocks)
+        if _clock_has_date(clock) and any(_clock_has_date(c) for c in ref_clocks):
+            return _matches_clock(clock, ref_clocks)
+        if _clock_has_date(clock) and not any(_clock_has_date(c) for c in ref_clocks):
+            # 原文仅记录时分（如“01:56”），日期回退核对所属文书/事实日期。
+            date_clocks = _ref_date_clock(ref)
+            if date_clocks and _matches_clock(clock, date_clocks):
+                return True
+            when = ref.available_at
+            return bool(when and all(int(v) == getattr(when, k, None) for k, v in clock.groupdict().items() if v))
         return _matches_clock(clock, ref_clocks)
     row = ref.row or {}
     when = (
@@ -459,7 +486,13 @@ def _at_time(clock, ref):
         or row.get("available_at")
         or ref.available_at
     )
-    return when and all(int(v) == getattr(when, k, None) for k, v in clock.groupdict().items() if v)
+    if when and all(int(v) == getattr(when, k, None) for k, v in clock.groupdict().items() if v):
+        return True
+    if not ref.row and _clock_has_date(clock) and not _clock_has_time(clock):
+        date_clocks = _ref_date_clock(ref)
+        if date_clocks:
+            return _matches_clock(clock, date_clocks)
+    return False
 
 
 _SUPERSCRIPT_DIGITS = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹", "0123456789")
@@ -479,15 +512,128 @@ def _strip_drug_tags(name: object) -> str:
     return stripped if len(stripped) >= 2 else ""
 
 
+_UNIT_CASE_NORMALIZERS = (
+    (re.compile(r"/[mM][lL]$"), "/mL"),
+    (re.compile(r"/[dD][lL]$"), "/dL"),
+    (re.compile(r"/[uUμ][lL]$"), "/μL"),
+    (re.compile(r"/[lL]$"), "/L"),
+    (re.compile(r"^[mM][lL]$"), "mL"),
+    (re.compile(r"^[dD][lL]$"), "dL"),
+    (re.compile(r"^[uUμ][lL]$"), "μL"),
+    (re.compile(r"^[iI][uU]$"), "IU"),
+    (re.compile(r"^[mM][mM][hH][gG]$"), "mmHg"),
+    (re.compile(r"^[kK][pP][aA]$"), "kPa"),
+    (re.compile(r"^[uU]/[lL]$"), "U/L"),
+    (re.compile(r"^[iI][uU]/[lL]$"), "IU/L"),
+    (re.compile(r"^[uUμ][gG]/[mM][lL]$"), "μg/mL"),
+    (re.compile(r"^[uUμ][gG]/[lL]$"), "μg/L"),
+    (re.compile(r"^[uUμ]mol/[lL]$", re.I), "μmol/L"),
+    (re.compile(r"^mmol/[lL]$", re.I), "mmol/L"),
+)
+
+# 标准医学检验/体征中英文缩写对照（只收录无歧义专业标准别名，绝不做自由中文语义猜测）。
+_CLINICAL_ALIAS_GROUPS: tuple[frozenset[str], ...] = (
+    frozenset({"hgb", "hb", "血红蛋白"}),
+    frozenset({"wbc", "白细胞", "白细胞计数"}),
+    frozenset({"rbc", "红细胞", "红细胞计数"}),
+    frozenset({"plt", "血小板", "血小板计数"}),
+    frozenset({"neut%", "neu%", "中性粒细胞百分比", "中性粒细胞比率", "中性粒百分比"}),
+    frozenset({"neut", "neu", "中性粒细胞绝对值", "中性粒细胞计数"}),
+    frozenset({"lym%", "淋巴细胞百分比", "淋巴细胞比率"}),
+    frozenset({"lac", "乳酸", "全血乳酸", "血乳酸"}),
+    frozenset({"glu", "血糖", "空腹血糖", "随机血糖"}),
+    frozenset({"d-dimer", "ddimer", "d二聚体", "d-二聚体", "血浆d-二聚体"}),
+    frozenset({"pct", "降钙素原"}),
+    frozenset({"crp", "c反应蛋白", "超敏c反应蛋白", "hs-crp"}),
+    frozenset({"crea", "cr", "scr", "肌酐", "血肌酐"}),
+    frozenset({"bun", "urea", "尿素氮", "尿素"}),
+    frozenset({"ua", "尿酸"}),
+    frozenset({"alb", "白蛋白"}),
+    frozenset({"alt", "谷丙转氨酶", "丙氨酸氨基转移酶"}),
+    frozenset({"ast", "谷草转氨酶", "天冬氨酸氨基转移酶"}),
+    frozenset({"tbil", "总胆红素"}),
+    frozenset({"dbil", "直接胆红素"}),
+    frozenset({"spo2", "血氧饱和度", "指脉氧", "氧饱和度"}),
+    frozenset({"fio2", "吸氧浓度"}),
+    frozenset({"ph", "酸碱度"}),
+    frozenset({"pco2", "二氧化碳分压"}),
+    frozenset({"po2", "氧分压"}),
+    frozenset({"hco3-", "hco3", "碳酸氢根"}),
+    frozenset({"k", "k+", "血钾", "钾"}),
+    frozenset({"na", "na+", "血钠", "钠"}),
+    frozenset({"cl", "cl-", "血氯", "氯"}),
+    frozenset({"ca", "ca2+", "血钙", "钙"}),
+    frozenset({"mg", "血镁", "镁"}),
+    frozenset({"pt", "凝血酶原时间"}),
+    frozenset({"aptt", "活化部分凝血活酶时间"}),
+    frozenset({"inr", "国际标准化比值"}),
+    frozenset({"bnp", "脑钠肽"}),
+    frozenset({"nt-probnp", "probnp", "n末端脑钠肽前体"}),
+    frozenset({"ctni", "tni", "肌钙蛋白i"}),
+    frozenset({"ctnt", "tnt", "肌钙蛋白t"}),
+    frozenset({"hba1c", "糖化血红蛋白"}),
+    frozenset({"egfr", "估算肾小球滤过率"}),
+)
+_CLINICAL_ALIAS_MAP: dict[str, int] = {
+    term.lower(): idx for idx, group in enumerate(_CLINICAL_ALIAS_GROUPS) for term in group
+}
+_ASCII_CODE = re.compile(r"^[A-Za-z][A-Za-z0-9%+\-]*$")
+_LAB_HEADER_SUFFIX = re.compile(r"(?:测定|检测|检查|分析|定量|浓度)+$")
+
+
 def _unit(value):
-    # 毫克与克等不做换算，避免同数不同单位被放行；仅统一科学计数法乘号与幂次书写变体。
+    # 毫克与克等不做换算，避免同数不同单位被放行；仅统一科学计数法与容积/标准单位大小写变体。
     u = (value or "").replace("µ", "μ").replace("％", "%").replace("ℓ", "L")
     u = re.sub(
         r"[×*xX]10(?:[\^~～](\d+)|([⁰¹²³⁴⁵⁶⁷⁸⁹]+))",
         lambda m: f"×10^{m.group(1) or m.group(2).translate(_SUPERSCRIPT_DIGITS)}",
         u,
     )
+    for pattern, repl in _UNIT_CASE_NORMALIZERS:
+        if pattern.search(u):
+            u = pattern.sub(repl, u)
+            break
     return u
+
+
+def _alias_group(name: str) -> int | None:
+    if not name:
+        return None
+    low = name.lower()
+    if low in _CLINICAL_ALIAS_MAP:
+        return _CLINICAL_ALIAS_MAP[low]
+    # 剥离末尾“测定/检测”再查标准表（如“全血乳酸测定”→“全血乳酸”）。
+    trimmed = _LAB_HEADER_SUFFIX.sub("", low)
+    if trimmed != low and trimmed in _CLINICAL_ALIAS_MAP:
+        return _CLINICAL_ALIAS_MAP[trimmed]
+    return None
+
+
+def _subjects_compatible(claim_name: str, source_name: str, *, header: str = "") -> bool:
+    if not claim_name:
+        return True
+    if not source_name:
+        return False
+    norm_claim = _canonical_subject(claim_name)
+    norm_source = _canonical_subject(source_name)
+    if (
+        source_name.endswith(claim_name)
+        or claim_name.endswith(source_name)
+        or (norm_source and norm_claim and (norm_source.endswith(norm_claim) or norm_claim.endswith(norm_source)))
+    ):
+        return True
+    cg = _alias_group(claim_name) or _alias_group(norm_claim)
+    sg = _alias_group(source_name) or _alias_group(norm_source)
+    if cg is not None and cg == sg:
+        return True
+    # 兼容病程内“项目全称:英文缩写 数值”格式（如“血浆D-二聚体测定:D-Dimer 27.21”）。
+    if header and _ASCII_CODE.fullmatch(source_name):
+        hdr_clean = _LAB_HEADER_SUFFIX.sub("", _normalized(header))
+        if len(claim_name) >= 2 and claim_name.lower() in hdr_clean.lower():
+            hg = _alias_group(hdr_clean)
+            if sg is None or cg is None or sg == cg or hg == cg:
+                return True
+    return False
 
 
 def _measure(match):
@@ -498,7 +644,8 @@ def _measure(match):
 
 def _subject(prefix: str) -> str:
     subject = re.split(
-        r"[→，,；。×*：:]|(?:显示|提示|记录|报告|查见|可见|术区见|复查|使用|予以|给予|在用|转述|CT示|MRI示|超声示|胸片示|示|见)",
+        r"[→，,；。×*：:]|(?:显示|提示|记录|报告|查见|可见|术区见|复查|使用|予以|给予|在用|转述|"
+        r"CT示|MRI示|超声示|胸片示|示|见|核对|复核|确认|比较|评估|讨论|建议|同日|与|及|和)",
         prefix,
     )[-1]
     subject = _normalized(subject).strip("（）() ")
@@ -530,8 +677,17 @@ def _named(prefix, ref):
         if stripped := _strip_drug_tags(row["drug_name"]):
             names.append(stripped)
     if names:
-        return any(prefix.endswith(_normalized(name)) for name in names)
-    return prefix in _normalized(ref.original) or _canonical_subject(prefix) in _normalized(ref.original)
+        return any(
+            prefix.endswith(_normalized(name)) or _subjects_compatible(prefix, _normalized(name))
+            for name in names
+        )
+    orig = _normalized(ref.original)
+    if prefix in orig or _canonical_subject(prefix) in orig:
+        return True
+    cg = _alias_group(prefix) or _alias_group(_canonical_subject(prefix))
+    if cg is not None:
+        return any(term in orig.lower() for term in _CLINICAL_ALIAS_GROUPS[cg])
+    return False
 
 
 def _supports_reference_range(claim, row: dict) -> bool:
@@ -572,11 +728,20 @@ def _supports(claim, prefix, ref, clocks, *, raw_before: str = ""):
         measure = _QUANTITY.fullmatch(f"{value} {row['unit']}".strip())
         return measure and _measure(measure) == _measure(claim)
     # 文书中的两项数值也不能跨项目或跨时点借用。只在同一时点短句中找所声称的项目和数字。
-    has_ref_clock = bool(_find_clocks(ref.original))
-    norm_prefix = _canonical_subject(prefix) if prefix else ""
+    all_ref_clocks = _find_clocks(ref.original)
+    has_ref_date = any(_clock_has_date(c) for c in all_ref_clocks)
+    has_ref_time = any(_clock_has_time(c) for c in all_ref_clocks)
     for without_time, src_clocks in _iter_timed_clauses(ref.original):
-        if clocks and has_ref_clock and not all(_matches_clock(clock, src_clocks) for clock in clocks):
-            continue
+        if clocks and all_ref_clocks:
+            need_clocks = [
+                clock
+                for clock in clocks
+                if (_clock_has_date(clock) and has_ref_date) or (_clock_has_time(clock) and has_ref_time)
+            ]
+            if need_clocks and not all(_matches_clock(clock, src_clocks) for clock in need_clocks):
+                continue
+        colon_idx = max(without_time.find(":"), without_time.find("："))
+        clause_header = without_time[:colon_idx].strip() if colon_idx > 0 else ""
         last_src_name = ""
         last_src_end = 0
         for match in _QUANTITY.finditer(without_time):
@@ -589,18 +754,10 @@ def _supports(claim, prefix, ref, clocks, *, raw_before: str = ""):
             last_src_end = match.end()
             if _measure(match) != _measure(claim):
                 continue
-            norm_source = _canonical_subject(source_name) if source_name else ""
             if not prefix or (
                 (ref.kind == "exams" and not source_name and prefix in _normalized(ref.original))
-                or (
-                    source_name
-                    and (
-                        source_name.endswith(prefix)
-                        or prefix.endswith(source_name)
-                        or (norm_source and norm_prefix and (norm_source.endswith(norm_prefix) or norm_prefix.endswith(norm_source)))
-                        or (source_name in {"最高", "最低"} and prefix.startswith(source_name) and "体温" in prefix and "发热" in ref.original)
-                    )
-                )
+                or _subjects_compatible(prefix, source_name, header=clause_header)
+                or (source_name in {"最高", "最低"} and prefix.startswith(source_name) and "体温" in prefix and "发热" in ref.original)
             ):
                 return True
     return False
@@ -693,8 +850,8 @@ _STRUCTURED_STATE = re.compile(
 _EXCERPT_BOUNDARY = set("。；;！？!?\n，,：:（）()\"' ")
 
 
-def _iter_timed_clauses(text: str):
-    """同一句内逗号分隔的子句继承前置日期/时刻；遇新时点覆盖，遇句末标点重置。"""
+def _iter_timed_clauses_with_origin(text: str):
+    """同一句内逗号分隔的子句继承前置日期/时刻；同时返回子句自身是否显式写有时钟。"""
     for sentence in _SENTENCE_BREAK.split(text):
         prior_clocks = []
         for sub in _SUB_CLAUSE.split(sentence):
@@ -703,7 +860,13 @@ def _iter_timed_clauses(text: str):
             plain = _strip_clocks(sub)
             if clocks:
                 prior_clocks = clocks
-            yield plain, clocks
+            yield plain, clocks, own_clocks
+
+
+def _iter_timed_clauses(text: str):
+    """同一句内逗号分隔的子句继承前置日期/时刻；遇新时点覆盖，遇句末标点重置。"""
+    for plain, clocks, _ in _iter_timed_clauses_with_origin(text):
+        yield plain, clocks
 
 
 def _timed_clauses(clauses):
@@ -824,10 +987,24 @@ def _clause_issues(text, refs, add):
     prior_match = refs
     prior_clocks = []
     prior_subject = ""
-    for plain, clocks in _iter_timed_clauses(text):
+    for plain, clocks, own_clocks in _iter_timed_clauses_with_origin(text):
         same_time = [ref for ref in refs if all(_at_time(clock, ref) for clock in clocks)]
         if clocks and not same_time:
             add("number_unverified", "所述日期或时间与引用记录不符", hard=True)
+        # 逗号后未显式写时钟的子句，若同句已引用同一原始文书中的其他无时钟连续事实（如“01:56血氧73%，吸氧浓度70%”），允许在同文书事实中核对数值，防止误踢出 same_time。
+        measure_candidates = list(same_time)
+        if not own_clocks and clocks and same_time:
+            same_doc_ids = {sid for ref in same_time for sid in ref.source_ids}
+            seen_ids = {id(ref) for ref in measure_candidates}
+            for ref in refs:
+                if (
+                    id(ref) not in seen_ids
+                    and not ref.row
+                    and same_doc_ids.intersection(ref.source_ids)
+                    and not _find_clocks(ref.original)
+                ):
+                    measure_candidates.append(ref)
+                    seen_ids.add(id(ref))
         matches = list(_QUANTITY.finditer(plain))
         bare_qual = bool(_QUALITATIVE.fullmatch(plain.strip()))
         matched = prior_match if bare_qual else same_time
@@ -850,7 +1027,7 @@ def _clause_issues(text, refs, add):
                 prefix = last_primary_subject
             else:
                 prefix = _subject(raw_before)
-            m_refs = [ref for ref in same_time if _supports(measure, prefix, ref, clocks, raw_before=raw_before)]
+            m_refs = [ref for ref in measure_candidates if _supports(measure, prefix, ref, clocks, raw_before=raw_before)]
             if not m_refs:
                 add("number_unverified", f"引用中未核实该项目的数值或单位（{measure[0].strip()}）", hard=True)
             if not is_ref_bound:
@@ -931,7 +1108,21 @@ def _state_issues(text, refs):
         active_order = False
         for ref, subject, state, times in evidence:
             if name != subject:
-                continue
+                drug_prefix_ok = (
+                    state in ("active", "stopped")
+                    and bool((ref.row or {}).get("drug_name"))
+                    and len(name) >= 3
+                    and subject.startswith(name)
+                )
+                result_suffix_ok = (
+                    name
+                    and subject
+                    and len(subject) >= 2
+                    and name.endswith(subject)
+                    and name[: -len(subject)] in _normalized(ref.original)
+                )
+                if not (drug_prefix_ok or result_suffix_ok):
+                    continue
             if times:
                 if not all(_matches_clock(clock, times) for clock in clocks):
                     continue

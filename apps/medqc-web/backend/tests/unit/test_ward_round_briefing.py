@@ -793,3 +793,63 @@ def test_cbc_panel_preserves_members_for_local_focus(rows):
     res_b = focus_from_context(ctx)
     assert res_b["status"] == "ready" and res_b["selection"] == "local"
     assert any(q["evidence"]["text"].startswith("血常规 · ") for q in res_b["questions"])
+
+
+def test_p1_ward_round_billing_order_filter_and_pre_window_blood_culture_lookback(monkeypatch):
+    """回归 P1-3：纯计费非药品医嘱从 facts 彻底过滤 + 查房前 24h 内阳性血培养自动回溯进 facts、AI pack 与计划闭环。"""
+    from datetime import timedelta
+    from app.services.ward_round_briefing import build_brief_context
+    from app.services.ward_round_briefing.ai_briefing import build_ai_source_pack
+    from app.services.ward_round_briefing.render import render_brief
+
+    t_adm = datetime(2026, 9, 8, 10, 0, 0)
+    t_culture = datetime(2026, 9, 17, 9, 42, 0)
+    t_round = datetime(2026, 9, 17, 14, 38, 0)
+    t_end = datetime(2026, 9, 18, 10, 0, 0)
+
+    fake_rows = {
+        "inpat_registration": [dict(admission_datetime=t_adm)],
+        "admission_record": [],
+        "discharge_record": [],
+        "mr": [],
+        "senior_course_record": [
+            dict(
+                document_id="sr-1",
+                document_title="主任医师查房记录",
+                round_datetime=t_round,
+                submit_datetime=t_round,
+                record_content="患者高热寒战，继续抗感染治疗，待血培养回报后调整方案。",
+            )
+        ],
+        "labtest_master": [
+            dict(test_id="t-bc-1", labtest_subject="微生物实验室", specimen="外周血", request_datetime=t_adm + timedelta(days=5))
+        ],
+        "labtest_item_report": [
+            dict(
+                document_id="lab-bc-1",
+                test_id="t-bc-1",
+                item_name="*细菌培养及鉴定MS法1：",
+                result="大肠埃希菌",
+                abnormal_indicator=None,
+                report_time=t_culture,
+                submit_datetime=t_culture,
+            )
+        ],
+        "inpat_nondrug_order": [
+            dict(order_id="o-bill-1", order_name="病房空调降温费(4人以上房间)", order_status="核实", prescribed_datetime=t_round + timedelta(hours=1), submit_datetime=t_round + timedelta(hours=1)),
+            dict(order_id="o-bill-2", order_name="住院诊查费", order_status="核实", prescribed_datetime=t_round + timedelta(hours=1), submit_datetime=t_round + timedelta(hours=1)),
+            dict(order_id="o-bill-3", order_name="四人间及以上多人间(29)", order_status="核实", prescribed_datetime=t_round + timedelta(hours=1), submit_datetime=t_round + timedelta(hours=1)),
+            dict(order_id="o-clin-1", order_name="持续低流量吸氧", order_status="核实", prescribed_datetime=t_round + timedelta(hours=1), submit_datetime=t_round + timedelta(hours=1)),
+        ],
+    }
+    monkeypatch.setattr("app.services.ward_round_briefing.load_rows", lambda case: (fake_rows, []))
+    ctx = build_brief_context(("H1", "P1", "V1"), "round", now=t_end)
+    rendered = render_brief(ctx)
+    fact_texts = [f["text"] for f in rendered["facts"]]
+    assert not any(k in t for t in fact_texts for k in ("空调降温费", "诊查费", "多人间"))
+    assert any("持续低流量吸氧" in t for t in fact_texts)
+    assert any("外周血" in t and "大肠埃希菌" in t for t in fact_texts)
+
+    pack, _ = build_ai_source_pack(ctx)
+    assert any("大肠埃希菌" in str(item) for item in pack["lab_changes_and_abnormals"])
+    assert any("血培养" in t["text"] and "查房前24小时内已有相关培养/病理报告" in (t.get("state") or "") for t in rendered["tasks"])

@@ -20,6 +20,9 @@ patient_status discharge_status discharge_type mr_no inpat_no id_card_no contact
 contact_number contact_telephone currentaddress phone mobile""".split()
 DIAGNOSIS = """diagnosis_name diagnosis_code diagnosis_type diagnosis_no diagnosis_main
 diagnosis_id diagnosis_source discharge_condition diagnosis_time diagnosis_datetime""".split()
+MR_SURGERY = """surgery_id document_id surgery_name surgery_code surgical_level
+anesthesia_method surgery_begin_datetime surgery_end_datetime
+surgeon first_assistant second_assistant anesthesiologist""".split()
 
 
 @dataclass
@@ -80,6 +83,37 @@ def load_material(identity: dict[str, str]) -> Material:
         admission_sources.extend({**row, "document_type": name} for row in rows)
     current = load_current_documents(**identity)
     documents = list(current["documents"])
+    # 补充病案首页结构化手术/操作明细（部分病例无 surgery_record 但含 PICC 置管/无创通气等关键操作）。
+    mr_surgeries = _read(schema, identity, "mr_surgery", MR_SURGERY, 50)
+    if mr_surgeries:
+        # 移除空壳 mr_surgery 占位，避免空正文干扰，用带业务时间与术式名的结构化条目替代。
+        documents = [
+            d for d in documents
+            if str(d.get("doc_type") or d.get("document_type") or "") != "mr_surgery"
+            or str(d.get("content") or "").strip()
+        ]
+        for idx, row in enumerate(mr_surgeries, 1):
+            surg_name = str(row.get("surgery_name") or "").strip()
+            surg_time = row.get("surgery_begin_datetime") or row.get("surgery_end_datetime")
+            if not surg_name or not surg_time:
+                continue
+            anesthesia = str(row.get("anesthesia_method") or "").strip()
+            detail = f"实施{surg_name}"
+            if anesthesia and anesthesia not in {"-", "无", "不适用"}:
+                detail += f"（麻醉方式：{anesthesia}）"
+            documents.append({
+                "doc_type": "mr_surgery",
+                "document_type": "mr_surgery",
+                "document_id": str(row.get("surgery_id") or row.get("document_id") or f"mr_surgery_{idx}"),
+                "title": f"手术/操作：{surg_name}",
+                "record_time": surg_time,
+                "content": detail + "。",
+                "surgery_name": surg_name,
+                "surgeon": row.get("surgeon"),
+                "first_assistant": row.get("first_assistant"),
+                "second_assistant": row.get("second_assistant"),
+                "anesthesiologist": row.get("anesthesiologist"),
+            })
     # 特殊记录并非所有文书目录都会返回，单独查存在性，不读正文。
     for name in ("daily_death_record", "daily_admission_record", "death_record"):
         documents.extend({"doc_type": name} for _ in _read(schema, identity, name, [], 100))

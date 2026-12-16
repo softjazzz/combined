@@ -370,3 +370,68 @@ def test_cross_comma_time_binding_and_positive_evidence_gate():
     assert status("先撤掉当前降压药观察三天，Dose 10 mg", "F01", content="心率平稳，Dose 10 mg") == "wording_unverified"
     inferred_block = {**block("Dose 10 mg", "F01"), "inferred": True}
     assert check({"title": inferred_block})["title"]["verification_status"] == "wording_unverified"
+
+
+def test_p0_clinical_aliases_unit_case_same_doc_comma_and_date_time_fallback():
+    """回归 P0：7 类真实假硬冲突场景全消除，同时对真错值/跨院/异项继续严拦。"""
+    doc1 = (
+        "于2026年05月31日 12:47入院，7+小时前患者上厕所突然摔倒。"
+        "2026-05-31 大便常规+隐血:CLB 稀便,RBC 5-8/HP,隐血 阳性。"
+        "血红蛋白为114g/l。血浆D-二聚体测定:D-Dimer 27.21μg/mL。"
+        "2026-05-31 全血乳酸测定:Lac 1.40mmol/L。血糖（GLU）测定:GLU 10.60mmol/l。"
+    )
+    doc2 = "患者于01:56血氧饱和度下降至73%，立即予以吸痰，上调吸氧浓度为70%。"
+    dt1 = datetime(2026, 5, 31, 14, 0, tzinfo=timezone.utc)
+    dt2 = datetime(2026, 6, 1, 2, 10, tzinfo=timezone.utc)
+    snap = SimpleNamespace(
+        documents=[
+            {"document_id": "D1", "content": doc1, "dt": dt1, "aliases": []},
+            {"document_id": "D2", "content": doc2, "dt": dt2, "aliases": []},
+        ]
+    )
+    facts = [
+        {"fact_id": "F01", "document_id": "D1", "date": "2026-05-31", "quote": "于2026年05月31日 12:47入院"},
+        {"fact_id": "F02", "document_id": "D1", "date": "2026-05-31", "quote": "7+小时前患者上厕所突然摔倒"},
+        {"fact_id": "F03", "document_id": "D1", "date": "2026-05-31", "quote": "2026-05-31 大便常规+隐血:CLB 稀便,RBC 5-8/HP,隐血 阳性"},
+        {"fact_id": "F04", "document_id": "D1", "date": "2026-05-31", "quote": "血红蛋白为114g/l"},
+        {"fact_id": "F05", "document_id": "D1", "date": "2026-05-31", "quote": "血浆D-二聚体测定:D-Dimer 27.21μg/mL"},
+        {"fact_id": "F06", "document_id": "D1", "date": "2026-05-31", "quote": "2026-05-31 全血乳酸测定:Lac 1.40mmol/L"},
+        {"fact_id": "F07", "document_id": "D1", "date": "2026-05-31", "quote": "血糖（GLU）测定:GLU 10.60mmol/l"},
+        {"fact_id": "F08", "document_id": "D2", "date": "2026-06-01", "quote": "患者于01:56血氧饱和度下降至73%"},
+        {"fact_id": "F09", "document_id": "D2", "date": "2026-06-01", "quote": "立即予以吸痰，上调吸氧浓度为70%"},
+    ]
+    sources = SimpleNamespace(
+        labs=[],
+        exams=[],
+        orders=[dict(record_id="O1", drug_name="达肝素钠注射液", prescribed_datetime=dt1, dose="3000", unit="IU")],
+    )
+    out = validate_draft(
+        {
+            "c1": block("于2026年05月31日 12:47入院，7+小时前患者上厕所突然摔倒。", "F01", "F02"),
+            "c2": block("患者于01:56血氧饱和度下降至73%，立即予以吸痰，上调吸氧浓度为70%。", "F08", "F09"),
+            "c3": block("2026-06-01 01:56血氧饱和度下降至73%", "F08"),
+            "c4": block("达肝素钠注射液3000IU在用，同期存在大便隐血阳性、HGB 114g/L。", "O01", "F03", "F04"),
+            "c5": block("D-二聚体27.21μg/mL显著升高", "F05"),
+            "c6": block("2026-05-31 乳酸1.40mmol/L", "F06"),
+            "c7": block("血糖10.60mmol/L", "F07"),
+            "c8": block("建议核对2026-05-31乳酸1.40mmol/L的采样时间。", "F06"),
+            "c9": block("病历同时存在达肝素在用记录、隐血阳性及血红蛋白114g/L。", "O01", "F03", "F04"),
+            "c10": block("建议核对大便隐血阳性、血红蛋白114g/L与在用达肝素之间的风险。", "O01", "F03", "F04"),
+            # 负例：数字篡改、异项隐血（尿 vs 大便）、跨日时间错误仍必须严拦 hard_conflict
+            "bad_num": block("HGB 124g/L", "F04"),
+            "bad_site": block("同期存在尿隐血阳性", "F03"),
+            "bad_date": block("2026-06-02 01:56血氧饱和度下降至73%", "F08"),
+        },
+        snapshot=snap,
+        sources=sources,
+        facts=facts,
+        nominations={},
+    )
+    for ok_key in ("c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10"):
+        assert out[ok_key]["review_status"] != "hard_conflict", (ok_key, out[ok_key])
+        assert "number_unverified" not in out[ok_key]["verification_issues"], (ok_key, out[ok_key])
+        assert "citation_unverified" not in out[ok_key]["verification_issues"], (ok_key, out[ok_key])
+    assert out["c2"]["provenance"] == "excerpt" and out["c2"]["review_status"] == "data_consistent"
+    assert out["bad_num"]["review_status"] == "hard_conflict"
+    assert out["bad_site"]["review_status"] == "hard_conflict"
+    assert out["bad_date"]["review_status"] == "hard_conflict"

@@ -214,6 +214,7 @@ class Draft:
         for item in event_timeline:
             if item["status"] in {"missing", "conflict"}:
                 errors.append(item["note"])
+        errors.extend(_check_anemia_hb_consistency(values))
         for original in self.originals:
             compact = re.sub(r"\s", "", original)
             if len(compact) >= 80 and any(compact in re.sub(r"\s", "", values[k]) for k in ("entry", "course")):
@@ -225,6 +226,51 @@ class Draft:
         return errors
 
 
+_ANEMIA_BEFORE_HB = re.compile(
+    r"(极重度|重度|中度|轻度)贫血[^，,。；;\n]{0,12}?(?:Hb|HGB|血红蛋白)\s*[:：=]?\s*(\d+(?:\.\d+)?)\s*(?:g/[lL])",
+    re.I,
+)
+_HB_BEFORE_ANEMIA = re.compile(
+    r"(?:Hb|HGB|血红蛋白)\s*[:：=]?\s*(\d+(?:\.\d+)?)\s*(?:g/[lL])[^，,。；;\n]{0,12}?(极重度|重度|中度|轻度)贫血",
+    re.I,
+)
+
+
+def _expected_anemia_grade(hb: float) -> str | None:
+    if hb < 30:
+        return "极重度"
+    if hb < 60:
+        return "重度"
+    if hb < 90:
+        return "中度"
+    if hb <= 120:
+        return "轻度"
+    return None
+
+
+def _check_anemia_hb_consistency(values: dict[str, str]) -> list[str]:
+    """核查正文中贫血严重程度分级与紧邻实测血红蛋白（Hb）数值是否明显矛盾。"""
+    issues: list[str] = []
+    for key in ("entry", "course", "condition"):
+        text = str(values.get(key) or "")
+        if not text or "贫血" not in text:
+            continue
+        pairs: list[tuple[str, str]] = [
+            (m.group(1), m.group(2)) for m in _ANEMIA_BEFORE_HB.finditer(text)
+        ] + [
+            (m.group(2), m.group(1)) for m in _HB_BEFORE_ANEMIA.finditer(text)
+        ]
+        for grade, hb_raw in pairs:
+            try:
+                hb = float(hb_raw)
+            except ValueError:
+                continue
+            expected = _expected_anemia_grade(hb)
+            if expected and expected != grade:
+                issues.append(
+                    f"检测到贫血分级与血红蛋白数值不符（Hb {hb_raw}g/L 标注为{grade}贫血，按客观标准应为{expected}贫血），请核改"
+                )
+    return list(dict.fromkeys(issues))
 def prepare(material: Material) -> Draft:
     reg, page = material.registration, material.frontpage
     diagnoses = [r for r in material.diagnoses if valid(r)]
