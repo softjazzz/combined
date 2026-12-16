@@ -870,4 +870,227 @@ describe('标准出院记录', () => {
     expect(emptyAdviceWrapper.find('[data-testid="event-locate-btn"]').exists()).toBe(true)
     emptyAdviceWrapper.unmount()
   })
+
+  it('策略 A：改正文重置带药与自检时给出明确失效提示，底栏明确展示审核阻断原因', async () => {
+    const wrapper = open(true)
+    await wrapper.get('.empty button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="footer-status-hint"]').text()).toContain('出院带药')
+
+    // 确认带药并运行自检
+    await wrapper.get('.review-item input[type=checkbox]').setValue(true)
+    post.mockResolvedValueOnce({ data: { success: true, data: {
+      issues: [], tasks: { t1: '核对出院意见', t2: '核对复查安排' }, check_id: 'c-ux',
+    } } })
+    await wrapper.get('footer button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="footer-block-reason"]').text()).toContain('2 项定向核对未确认')
+
+    // 修改正文触发策略 A 全重置，并显式提示原因
+    await wrapper.get('[aria-label="诊疗经过"]').setValue('合成治疗，人工微调。')
+    expect(wrapper.get('[data-testid="edit-reset-notice"]').text()).toContain('已重置')
+    expect(wrapper.get('[data-testid="footer-status-hint"]').text()).toContain('已重置')
+    expect((wrapper.get('.review-item input[type=checkbox]').element as HTMLInputElement).checked).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('待处理优先折叠已覆盖事件，补入诊疗经过展示预览并支持单步撤销', async () => {
+    post.mockReset()
+    post.mockResolvedValueOnce({ data: { success: true, data: {
+      mode: 'replay', can_review: true, version: 'v-ux-2', blockers: [], warnings: [],
+      verification: {
+        prescription: 'available', opinions: [], diagnoses: [], late_diagnosis: false,
+        event_timeline: [
+          {
+            event_key: 'evt-cov', event: '手术', day: 2, date: '2026-11-03', time: '2026-11-03 14:00',
+            title: '手术记录', document_id: 'doc-s', document_type: 'operation_record',
+            quote: '腹腔镜胆囊切除术。', status: 'covered', note: '已覆盖',
+          },
+          {
+            event_key: 'evt-miss', event: '病理', day: 5, date: '2026-11-06', time: '2026-11-06 16:00',
+            title: '病理报告', document_id: 'doc-p', document_type: 'pathology_exam_report',
+            quote: '急性化脓性胆囊炎。', status: 'missing', note: '未提及病理结论',
+          },
+        ],
+      },
+      fields: [
+        { key: 'course', title: '诊疗经过', text: '入院后手术顺利。', locked: false, evidence: [] },
+        { key: 'medication', title: '出院带药', text: '合成药', locked: true, source: '有效处方', evidence: [] },
+      ],
+    } } })
+    const wrapper = mount(DischargeRecordPanel, { props: { identity, documents }, global: { stubs: { Modal: true } } })
+    await wrapper.get('.empty button').trigger('click')
+    await flushPromises()
+
+    // 已覆盖事件默认收起在 fold-block，未覆盖事件展现在顶部并附建议补入预览
+    const coveredFold = wrapper.get('[data-testid="covered-events-fold"]')
+    expect(coveredFold.attributes('open')).toBeUndefined()
+    expect(coveredFold.findAll('[data-testid="event-timeline-item-covered"]')).toHaveLength(1)
+    expect(wrapper.get('[data-testid="event-append-preview"]').text()).toContain('2026-11-06（住院第5天）病理，急性化脓性胆囊炎。')
+
+    // 点击一键补入后显示撤销条，撤销后恢复原正文；再次补入并运行自检后撤销条自动清除
+    await wrapper.get('[data-event-key="evt-miss"] [data-testid="event-append-course-btn"]').trigger('click')
+    expect((wrapper.get('[aria-label="诊疗经过"]').element as HTMLTextAreaElement).value).toContain('急性化脓性胆囊炎')
+    expect(wrapper.get('[data-testid="course-append-undo-bar"]').text()).toContain('病理')
+    await wrapper.get('[data-testid="course-append-undo-btn"]').trigger('click')
+    expect((wrapper.get('[aria-label="诊疗经过"]').element as HTMLTextAreaElement).value).toBe('入院后手术顺利。')
+    expect(wrapper.find('[data-testid="course-append-undo-bar"]').exists()).toBe(false)
+
+    await wrapper.get('[data-event-key="evt-miss"] [data-testid="event-append-course-btn"]').trigger('click')
+    expect(wrapper.find('[data-testid="course-append-undo-bar"]').exists()).toBe(true)
+    await wrapper.get('.review-item input[type=checkbox]').setValue(true)
+    post.mockResolvedValueOnce({ data: { success: true, data: { issues: [], tasks: {}, check_id: 'c-ux-2' } } })
+    await wrapper.get('footer button').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="course-append-undo-bar"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('P1-1/P1-2：定位下一项精准命中首个未确认任务与多专项事件，清零后隐藏入口且不回跳医嘱拦截', async () => {
+    post.mockReset()
+    post.mockResolvedValueOnce({ data: { success: true, data: {
+      mode: 'replay', can_review: true, version: 'v-p1-locate', blockers: [], warnings: [],
+      verification: {
+        prescription: 'available', opinions: [], diagnoses: [], late_diagnosis: false,
+        advice_admission: {
+          admitted: true, candidate_count: 2, reason: '拦截 1 条无依据建议',
+          candidates: [{ document_id: 'doc-r', document_type: 'senior_course_record', title: '查房', time: '2026-11-08 08:30', quote: '1周复查。', event: '' }],
+          verified_items: ['1周复查。'],
+          unverified_items: [{ text: '口服头孢5天', status: 'blocked', reason: '无依据' }],
+        },
+        event_timeline: [
+          { event_key: 'evt-1', event: '病理', day: 4, date: '2026-11-05', time: '2026-11-05 10:00', title: '病理', document_id: 'd1', document_type: 'pathology', quote: '病理1', status: 'missing', note: '漏病理' },
+          { event_key: 'evt-2', event: '输血', day: 5, date: '2026-11-06', time: '2026-11-06 10:00', title: '输血', document_id: 'd2', document_type: 'transfusion', quote: '输血2', status: 'ambiguous', note: '待确认' },
+        ],
+      },
+      fields: [
+        { key: 'course', title: '诊疗经过', text: '合成经过', locked: false, evidence: [] },
+        { key: 'advice', title: '出院医嘱', text: '1周复查。', locked: false, evidence: [] },
+        { key: 'medication', title: '出院带药', text: '合成药', locked: true, source: '有效处方', evidence: [] },
+      ],
+    } } })
+    const wrapper = mount(DischargeRecordPanel, { props: { identity, documents }, global: { stubs: { Modal: true } } })
+    await wrapper.get('.empty button').trigger('click')
+    await flushPromises()
+
+    // 自检前先核对带药，随后连续定位多个专项事件应分别命中 evt-1 与 evt-2
+    await wrapper.get('.review-item input[type=checkbox]').setValue(true)
+    await wrapper.get('[data-testid="locate-next-pending-btn"]').trigger('click')
+    expect(wrapper.get('[data-event-key="evt-1"]').classes()).toContain('is-located')
+    await wrapper.get('[data-testid="locate-next-pending-btn"]').trigger('click')
+    expect(wrapper.get('[data-event-key="evt-2"]').classes()).toContain('is-located')
+
+    // 运行自检产出 3 项定向任务，依次勾选并核验定位精准推进
+    post.mockResolvedValueOnce({ data: { success: true, data: {
+      issues: [], tasks: { t1: '核对病理', t2: '核对拦截医嘱', t3: '核对出院决定' }, check_id: 'c-loc',
+    } } })
+    await wrapper.get('footer button').trigger('click')
+    await flushPromises()
+
+    await wrapper.get('[data-testid="locate-next-pending-btn"]').trigger('click')
+    expect(wrapper.get('[data-task-key="t1"]').classes()).toContain('is-located')
+
+    await wrapper.get('[data-task-key="t1"] input[type=checkbox]').setValue(true)
+    await wrapper.get('[data-testid="locate-next-pending-btn"]').trigger('click')
+    expect(wrapper.get('[data-task-key="t2"]').classes()).toContain('is-located')
+
+    await wrapper.get('[data-task-key="t2"] input[type=checkbox]').setValue(true)
+    await wrapper.get('[data-testid="locate-next-pending-btn"]').trigger('click')
+    expect(wrapper.get('[data-task-key="t3"]').classes()).toContain('is-located')
+
+    // 全部定向任务确认后：待处理清零、定位入口彻底隐藏、不再回跳医嘱拦截
+    await wrapper.get('[data-task-key="t3"] input[type=checkbox]').setValue(true)
+    expect(wrapper.get('[data-testid="pending-summary-badge"]').text()).toContain('已清零')
+    expect(wrapper.find('[data-testid="locate-next-pending-btn"]').exists()).toBe(false)
+    expect(wrapper.findAll('.mq-segmented__item')[0].text().trim()).toBe('核对')
+    expect(wrapper.get('[data-testid="footer-block-reason"]').text()).toContain('勾选左侧确认框')
+    wrapper.unmount()
+  })
+
+  it('P1-3：区分系统已检出与医生已核对，无带药未填依据不得提前显示已确认', async () => {
+    post.mockReset()
+    post.mockResolvedValueOnce({ data: { success: true, data: {
+      mode: 'replay', can_review: true, version: 'v-p1-3', blockers: [], warnings: [],
+      verification: {
+        prescription: 'empty', opinions: [], diagnoses: [], late_diagnosis: false,
+        event_timeline: [
+          { event_key: 'evt-c', event: '手术', day: 2, date: '2026-11-03', time: '2026-11-03 10:00', title: '手术', document_id: 'ds', document_type: 'surgery', quote: '手术顺利', status: 'covered', note: '已覆盖' },
+        ],
+      },
+      fields: [
+        { key: 'course', title: '诊疗经过', text: '住院第2天手术顺利。', locked: false, evidence: [] },
+        { key: 'medication', title: '出院带药', text: '', locked: false, source: '', evidence: [] },
+      ],
+    } } })
+    const wrapper = mount(DischargeRecordPanel, { props: { identity, documents }, global: { stubs: { Modal: true } } })
+    await wrapper.get('.empty button').trigger('click')
+    await flushPromises()
+
+    // 系统已覆盖不显示「已核对」，显示「系统已检出」
+    const sysBadge = wrapper.get('[data-testid="covered-events-system-badge"]')
+    expect(sysBadge.text()).toBe('系统已检出')
+    expect(wrapper.get('[data-testid="covered-events-fold"] summary').text()).not.toContain('已核对')
+
+    // 勾选无出院带药但未填依据时，仍为警告「待填依据」且底栏提示需填依据
+    await wrapper.get('.review-item input[type=checkbox]').setValue(true)
+    const medBadge = wrapper.get('[data-testid="medication-status-badge"]')
+    expect(medBadge.text()).toBe('待填依据')
+    expect(medBadge.classes()).toContain('mq-status--warning')
+    expect(wrapper.get('[data-testid="footer-status-hint"]').text()).toContain('核实依据')
+
+    // 填写依据后转为绿色「已确认无带药」
+    await wrapper.get('[aria-label="无带药核实依据"]').setValue('已核查出院病程及医嘱系统，确无带药')
+    expect(wrapper.get('[data-testid="medication-status-badge"]').text()).toBe('已确认无带药')
+    expect(wrapper.get('[data-testid="medication-status-badge"]').classes()).toContain('mq-status--success')
+    wrapper.unmount()
+  })
+
+  it('P2：自检失败保留补入撤销能力、诊断对照随当前稿动态更新、待复检事件默认收敛', async () => {
+    post.mockReset()
+    post.mockResolvedValueOnce({ data: { success: true, data: {
+      mode: 'replay', can_review: true, version: 'v-p2', blockers: [], warnings: [],
+      verification: {
+        prescription: 'available', opinions: [], late_diagnosis: false,
+        diagnoses: [
+          { title: '入院记录 · 初步诊断', document_id: 'd-adm', text: '急性胆囊炎', differs: false },
+          { title: '首次病程 · 初步诊断', document_id: 'd-fc', text: '急性胆囊炎；低钾血症', differs: true },
+        ],
+        event_timeline: [
+          { event_key: 'evt-p2', event: '病理', day: 5, date: '2026-11-06', time: '2026-11-06 16:00', title: '病理报告', document_id: 'd-p', document_type: 'pathology', quote: '化脓性胆囊炎。', status: 'missing', note: '漏病理' },
+        ],
+      },
+      fields: [
+        { key: 'admission_dx', title: '入院诊断', text: '急性胆囊炎', locked: false, evidence: [] },
+        { key: 'course', title: '诊疗经过', text: '手术顺利。', locked: false, evidence: [] },
+        { key: 'medication', title: '出院带药', text: '合成药', locked: true, source: '有效处方', evidence: [] },
+      ],
+    } } })
+    const wrapper = mount(DischargeRecordPanel, { props: { identity, documents }, global: { stubs: { Modal: true } } })
+    await wrapper.get('.empty button').trigger('click')
+    await flushPromises()
+
+    // 诊断对照展示当前稿基准，采用新来源后差异状态实时更新
+    const diagFold = wrapper.get('[data-testid="diagnosis-compare-fold"]')
+    expect(diagFold.get('[data-testid="diagnosis-compare-baseline"]').text()).toContain('急性胆囊炎')
+    await diagFold.get('button').trigger('click')
+    expect((wrapper.get('[aria-label="入院诊断"]').element as HTMLTextAreaElement).value).toBe('急性胆囊炎；低钾血症')
+    expect(diagFold.get('[data-testid="diagnosis-compare-baseline"]').text()).toContain('低钾血症')
+
+    // 补入事件后进入待复检且原事件默认折叠；自检请求失败时保留撤销条
+    await wrapper.get('[data-event-key="evt-p2"] [data-testid="event-append-course-btn"]').trigger('click')
+    const staleFold = wrapper.get('[data-testid="stale-events-fold"]')
+    expect(staleFold.attributes('open')).toBeUndefined()
+    expect(wrapper.find('[data-testid="course-append-undo-bar"]').exists()).toBe(true)
+
+    await wrapper.get('.review-item input[type=checkbox]').setValue(true)
+    post.mockRejectedValueOnce(new Error('网络超时'))
+    await wrapper.get('footer button').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="course-append-undo-bar"]').exists()).toBe(true)
+
+    // 失败后仍可点击撤销恢复原诊疗经过
+    await wrapper.get('[data-testid="course-append-undo-btn"]').trigger('click')
+    expect((wrapper.get('[aria-label="诊疗经过"]').element as HTMLTextAreaElement).value).toBe('手术顺利。')
+    wrapper.unmount()
+  })
 })
