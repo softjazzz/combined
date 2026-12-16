@@ -1,50 +1,44 @@
-/* 查房要点页面私有布局（V7.1 液态玻璃 · 结构化卡片看板） */
+/* 查房要点页面私有布局（V7.1 液态玻璃 · 紧凑结构化卡片看板） */
 
 .wr-shell {
   display: flex;
   flex-direction: column;
-  gap: var(--mq-space-4);
+  gap: 12px;
   width: 100%;
   max-width: 1440px;
   margin: 0 auto;
   color: var(--mq-text-primary);
   font-family: var(--mq-font-family);
   font-size: var(--mq-font-14);
-  line-height: 1.6;
+  line-height: 1.55;
   overflow-wrap: anywhere;
 }
 
-/* ==================== 1. 顶部 V7.1 蓝色主卡 ==================== */
+/* ==================== 1. 顶部紧凑 V7.1 蓝色主卡 ==================== */
 .wr-hero {
   position: relative;
   overflow: hidden;
   display: flex;
-  flex-direction: column;
-  gap: 14px;
-  padding: 20px 24px;
-  border-radius: var(--mq-radius-card);
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+  padding: 14px 20px;
+  border-radius: 20px;
   border: 1px solid rgba(255, 255, 255, 0.28);
   background:
-    radial-gradient(110% 140% at 100% 0%, rgba(120, 200, 255, 0.48), transparent 56%),
+    radial-gradient(110% 140% at 100% 0%, rgba(120, 200, 255, 0.45), transparent 56%),
     var(--mq-brand-hero);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.42),
-    0 18px 40px -20px rgba(10, 95, 224, 0.52);
+    0 14px 32px -18px rgba(10, 95, 224, 0.48);
   color: #ffffff;
-}
-
-.wr-hero__top {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px 16px;
 }
 
 .wr-hero__copy {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
   min-width: 0;
 }
 
@@ -52,14 +46,14 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
 }
 
 .wr-title {
   margin: 0;
   color: #ffffff;
   font-family: var(--mq-font-display);
-  font-size: var(--mq-font-24);
+  font-size: var(--mq-font-20);
   font-weight: 700;
   letter-spacing: -0.02em;
   line-height: 1.2;
@@ -68,8 +62,8 @@
 .wr-hero__pill {
   display: inline-flex;
   align-items: center;
-  height: 24px;
-  padding: 0 10px;
+  height: 22px;
+  padding: 0 9px;
   border-radius: var(--mq-radius-tag);
   border: 1px solid rgba(255, 255, 255, 0.3);
   background: rgba(255, 255, 255, 0.16);
@@ -89,8 +83,8 @@
   align-items: center;
   gap: 6px;
   margin: 0;
-  color: rgba(255, 255, 255, 0.86);
-  font-size: var(--mq-font-13);
+  color: rgba(255, 255, 255, 0.85);
+  font-size: var(--mq-font-12);
 }
 
 .wr-controls {
@@ -102,12 +96,12 @@
 
 .wr-select {
   width: auto;
-  max-width: 240px;
-  height: var(--mq-control-height);
-  padding: 0 12px;
+  max-width: 230px;
+  height: 34px;
+  padding: 0 11px;
   border: 1px solid rgba(255, 255, 255, 0.36);
   border-radius: var(--mq-radius-control);
-  background: rgba(255, 255, 255, 0.92);
+  background: rgba(255, 255, 255, 0.94);
   color: var(--mq-text-primary);
   font-family: inherit;
   font-size: var(--mq-font-13);
@@ -124,8 +118,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: var(--mq-control-height);
-  padding: 0 14px;
+  height: 34px;
+  padding: 0 13px;
   border: 1px solid rgba(255, 255, 255, 0.36);
   border-radius: var(--mq-radius-tag);
   background: rgba(255, 255, 255, 0.16);
@@ -146,50 +140,55 @@
   cursor: default;
 }
 
-.wr-hero__metrics {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.wr-metric {
+/* ==================== 2. 轻量单行提示胶囊（不占通栏大横幅） ==================== */
+.wr-inline-notices {
   display: flex;
-  align-items: baseline;
-  justify-content: space-between;
+  flex-wrap: wrap;
+  align-items: flex-start;
   gap: 8px;
-  padding: 10px 14px;
-  border-radius: 14px;
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  background: rgba(255, 255, 255, 0.12);
 }
 
-.wr-metric__label {
-  color: rgba(255, 255, 255, 0.86);
+.wr-inline-pill {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 5px 12px;
+  border-radius: 12px;
   font-size: var(--mq-font-12);
+  line-height: 1.5;
+}
+
+.wr-inline-pill--warning {
+  border: 1px solid var(--mq-warning-border);
+  background: var(--mq-warning-bg);
+  color: var(--mq-warning-text);
+}
+
+.wr-inline-pill--info {
+  border: 1px solid var(--mq-info-border);
+  background: var(--mq-info-bg);
+  color: var(--mq-info-text);
+}
+
+.wr-inline-pill summary {
+  cursor: pointer;
   font-weight: 500;
 }
 
-.wr-metric__value {
-  color: #ffffff;
-  font-family: var(--mq-font-display);
-  font-size: var(--mq-font-20);
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  line-height: 1;
+.wr-inline-pill p {
+  width: 100%;
+  margin: 4px 0 0;
 }
 
-.wr-metric--muted .wr-metric__value {
-  color: rgba(255, 255, 255, 0.6);
-}
-
-/* ==================== 2. 语义提醒条 ==================== */
 .wr-notice-strip {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: var(--mq-space-2);
-  padding: 10px 16px;
-  border-radius: 16px;
+  padding: 10px 14px;
+  border-radius: 14px;
   font-size: var(--mq-font-13);
 }
 
@@ -211,15 +210,6 @@
   color: var(--mq-info-text);
 }
 
-.wr-notice-strip summary {
-  cursor: pointer;
-  font-weight: 500;
-}
-
-.wr-notice-strip p {
-  margin: 6px 0 0;
-}
-
 .wr-sub {
   margin: 0;
   color: var(--mq-text-secondary);
@@ -227,27 +217,27 @@
   font-weight: 400;
 }
 
-/* ==================== 3. AI 结构化卡片区 ==================== */
+/* ==================== 3. AI 结构化卡片区（无多余白条包装） ==================== */
 .wr-ai-section {
   display: flex;
   flex-direction: column;
-  gap: var(--mq-space-4);
+  gap: 12px;
 }
 
-.wr-ai-bar {
+.wr-ai-head-inline {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 14px 20px;
+  gap: 8px 12px;
+  padding: 2px 4px 0;
 }
 
 .wr-ai-bar__left {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
 }
 
@@ -255,9 +245,9 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 32px;
-  height: 32px;
-  border-radius: 10px;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
   background: var(--mq-brand-50);
   color: var(--mq-brand-600);
   flex-shrink: 0;
@@ -288,17 +278,17 @@
   align-items: center;
   gap: 2px;
   padding: 3px;
-  border-radius: 13px;
+  border-radius: 12px;
   background: var(--mq-bg-muted);
 }
 
 .wr-mode-seg__btn {
   display: inline-flex;
   align-items: center;
-  height: 28px;
-  padding: 0 12px;
+  height: 26px;
+  padding: 0 11px;
   border: 0;
-  border-radius: 10px;
+  border-radius: 9px;
   background: transparent;
   color: var(--mq-text-secondary);
   font: inherit;
@@ -319,18 +309,24 @@
   box-shadow: var(--mq-float-shadow);
 }
 
+.wr-refresh-btn {
+  height: 32px;
+  padding: 0 12px;
+  font-size: var(--mq-font-12);
+}
+
 .wr-ai-loading {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 16px 20px;
+  padding: 14px 18px;
   color: var(--mq-info-text);
   font-size: var(--mq-font-13);
 }
 
 .wr-ai-spinner {
-  width: 15px;
-  height: 15px;
+  width: 14px;
+  height: 14px;
   border: 2px solid color-mix(in srgb, var(--mq-brand-600) 24%, transparent);
   border-top-color: var(--mq-brand-600);
   border-radius: 50%;
@@ -344,44 +340,18 @@
   }
 }
 
-/* 3 列横向「本次查房重点」独立卡片 */
-.wr-focus-block {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.wr-block-heading {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 4px;
-}
-
-.wr-block-heading h4 {
-  margin: 0;
-  color: var(--mq-text-primary);
-  font-family: var(--mq-font-display);
-  font-size: var(--mq-font-16);
-  font-weight: 700;
-}
-
-.wr-block-heading span {
-  color: var(--mq-text-tertiary);
-  font-size: var(--mq-font-12);
-}
-
+/* 自适应等宽「本次查房重点」独立卡片（1/2/3 张均完美铺满，不留空洞） */
 .wr-focus-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: var(--mq-space-4);
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 14px;
 }
 
 .wr-focus-card {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 18px 20px;
+  gap: 8px;
+  padding: 16px 18px;
 }
 
 .wr-focus-card--critical {
@@ -399,8 +369,8 @@
 .wr-focus-num {
   display: inline-flex;
   align-items: center;
-  height: 24px;
-  padding: 0 10px;
+  height: 22px;
+  padding: 0 9px;
   border-radius: var(--mq-radius-tag);
   background: var(--mq-brand-50);
   color: var(--mq-brand-700);
@@ -419,7 +389,7 @@
   color: var(--mq-text-primary);
   font-size: var(--mq-font-16);
   font-weight: 700;
-  line-height: 1.4;
+  line-height: 1.38;
 }
 
 .wr-focus-card__desc {
@@ -427,21 +397,21 @@
   flex: 1 1 auto;
   color: var(--mq-text-secondary);
   font-size: var(--mq-font-13);
-  line-height: 1.6;
+  line-height: 1.55;
 }
 
 /* 2x2 结构化四卡片矩阵 */
 .wr-cards-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--mq-space-4);
+  gap: 14px;
 }
 
 .wr-struct-card {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  padding: 18px 22px 20px;
+  gap: 10px;
+  padding: 16px 20px 18px;
 }
 
 .wr-struct-card__head {
@@ -449,7 +419,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding-bottom: 10px;
+  padding-bottom: 8px;
   border-bottom: 1px solid var(--mq-border);
 }
 
@@ -483,7 +453,7 @@
   margin: 0;
   color: var(--mq-text-primary);
   font-family: var(--mq-font-display);
-  font-size: var(--mq-font-16);
+  font-size: 15px;
   font-weight: 700;
 }
 
@@ -497,11 +467,11 @@
 .wr-struct-list {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
 }
 
 .wr-struct-item {
-  padding: 12px 14px;
+  padding: 10px 14px;
 }
 
 .wr-struct-item__head {
@@ -516,34 +486,34 @@
   color: var(--mq-text-primary);
   font-size: var(--mq-font-14);
   font-weight: 600;
-  line-height: 1.45;
+  line-height: 1.42;
 }
 
 .wr-struct-item__text {
   color: var(--mq-text-primary);
   font-size: var(--mq-font-13);
-  line-height: 1.55;
+  line-height: 1.5;
 }
 
 .wr-struct-item__sub {
-  margin: 4px 0 0;
+  margin: 3px 0 0;
   color: var(--mq-text-secondary);
   font-size: var(--mq-font-12);
-  line-height: 1.5;
+  line-height: 1.45;
 }
 
 .wr-ai-sources {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  margin-top: 8px;
+  margin-top: 6px;
 }
 
 .wr-src-pill {
   display: inline-flex;
   align-items: center;
-  height: 24px;
-  padding: 0 10px;
+  height: 23px;
+  padding: 0 9px;
   border: 0;
   border-radius: var(--mq-radius-tag);
   background: var(--mq-brand-tint-6);
@@ -582,7 +552,7 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--mq-space-3);
-  padding: 16px 22px;
+  padding: 14px 20px;
   cursor: pointer;
   list-style: none;
   user-select: none;
@@ -602,7 +572,7 @@
 .wr-raw-summary__title {
   color: var(--mq-text-primary);
   font-family: var(--mq-font-display);
-  font-size: var(--mq-font-16);
+  font-size: 15px;
   font-weight: 600;
 }
 
@@ -618,7 +588,7 @@
 }
 
 .wr-raw-body {
-  padding: 0 22px 22px;
+  padding: 0 20px 20px;
   border-top: 1px solid var(--mq-border);
 }
 
@@ -626,7 +596,7 @@
   display: grid;
   grid-template-columns: minmax(0, 1.35fr) minmax(300px, 1fr);
   gap: var(--mq-space-6);
-  margin-top: var(--mq-space-5);
+  margin-top: var(--mq-space-4);
 }
 
 .wr-raw-col {
@@ -736,18 +706,7 @@
   font-size: var(--mq-font-12);
 }
 
-@media (max-width: 1100px) {
-  .wr-focus-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
 @media (max-width: 900px) {
-  .wr-hero__metrics {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .wr-focus-grid,
   .wr-cards-grid,
   .wr-raw-layout {
     grid-template-columns: 1fr;

@@ -3,7 +3,7 @@
     class="wr-ai-section"
     aria-label="AI 查房前要点"
   >
-    <header class="mq-card wr-ai-bar">
+    <header class="wr-ai-head-inline">
       <div class="wr-ai-bar__left">
         <span
           class="wr-ai-bar__icon"
@@ -11,11 +11,11 @@
         >
           <MqIcon
             name="ai_brief"
-            :size="16"
+            :size="15"
           />
         </span>
         <h3 class="wr-ai-bar__title">
-          AI 查房前要点
+          本次查房重点
         </h3>
         <span
           v-if="!loading && briefing?.status === 'ready' && modeBadge"
@@ -28,7 +28,7 @@
           v-if="!loading && briefing?.status === 'ready'"
           class="wr-ai-bar__sub"
         >
-          已溯源验真 · {{ briefing.source_count ?? 0 }} 条增量材料
+          AI 综合提炼 · {{ briefing.source_count ?? 0 }} 条增量材料
         </span>
       </div>
       <div
@@ -56,7 +56,7 @@
         <button
           v-if="!loading && briefing && briefing.status !== 'empty'"
           type="button"
-          class="mq-btn"
+          class="mq-btn wr-refresh-btn"
           @click="$emit('refresh')"
         >
           重新提炼
@@ -88,52 +88,46 @@
       <section
         v-if="briefing.round_focus?.length"
         aria-label="本次查房重点"
-        class="wr-focus-block"
+        class="wr-focus-grid"
       >
-        <div class="wr-block-heading">
-          <h4>本次查房重点</h4>
-          <span>按临床优先级排序 · Top {{ briefing.round_focus.length }}</span>
-        </div>
-        <div class="wr-focus-grid">
-          <article
-            v-for="(item, idx) in briefing.round_focus"
-            :key="idx"
-            class="mq-card wr-focus-card"
-            :class="{ 'wr-focus-card--critical': item.pinned_critical }"
+        <article
+          v-for="(item, idx) in briefing.round_focus"
+          :key="idx"
+          class="mq-card wr-focus-card"
+          :class="{ 'wr-focus-card--critical': item.pinned_critical }"
+        >
+          <div class="wr-focus-card__top">
+            <span class="wr-focus-num">重点 {{ String(idx + 1).padStart(2, '0') }}</span>
+            <span
+              v-if="item.pinned_critical"
+              class="mq-status mq-status--danger"
+            >危急置顶</span>
+          </div>
+          <h5 class="wr-focus-card__title">
+            {{ item.title }}
+          </h5>
+          <p
+            v-if="item.reason"
+            class="wr-focus-card__desc"
           >
-            <div class="wr-focus-card__top">
-              <span class="wr-focus-num">重点 {{ String(idx + 1).padStart(2, '0') }}</span>
-              <span
-                v-if="item.pinned_critical"
-                class="mq-status mq-status--danger"
-              >危急置顶</span>
-            </div>
-            <h5 class="wr-focus-card__title">
-              {{ item.title }}
-            </h5>
-            <p
-              v-if="item.reason"
-              class="wr-focus-card__desc"
+            {{ item.reason }}
+          </p>
+          <div
+            v-if="item.sources?.length"
+            class="wr-ai-sources"
+          >
+            <button
+              v-for="(src, sIdx) in item.sources.slice(0, 4)"
+              :key="sIdx"
+              type="button"
+              class="wr-src-pill ai-src-btn"
+              :disabled="!src.document_id"
+              @click="src.document_id && $emit('open', src.document_id)"
             >
-              {{ item.reason }}
-            </p>
-            <div
-              v-if="item.sources?.length"
-              class="wr-ai-sources"
-            >
-              <button
-                v-for="(src, sIdx) in item.sources.slice(0, 4)"
-                :key="sIdx"
-                type="button"
-                class="wr-src-pill ai-src-btn"
-                :disabled="!src.document_id"
-                @click="src.document_id && $emit('open', src.document_id)"
-              >
-                {{ srcLabel(src) }}
-              </button>
-            </div>
-          </article>
-        </div>
+              {{ srcLabel(src) }}
+            </button>
+          </div>
+        </article>
       </section>
 
       <div
