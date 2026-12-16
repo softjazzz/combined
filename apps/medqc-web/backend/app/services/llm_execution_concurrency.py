@@ -13,7 +13,7 @@ from ..core.settings import Settings, get_settings
 
 EXECUTION_CONCURRENCY_KEY = "execution_concurrency"
 _LEGACY_MAX_PARALLEL_RECORDS = 16
-_LEGACY_FAMILY_MAX_CONCURRENCY = 4
+_LEGACY_FAMILY_MAX_CONCURRENCY = 8
 _LEGACY_HTTP_MAX_CONCURRENCY = 40
 
 
@@ -112,7 +112,7 @@ def resolve_llm_execution_concurrency(
             value=raw.get("family_max_concurrency", defaults.family_max_concurrency),
             name="单病历规则族并发",
             minimum=1,
-            maximum=4,
+            maximum=8,
         ),
         http_max_concurrency=_bounded_integer(
             value=raw.get("http_max_concurrency", defaults.http_max_concurrency),

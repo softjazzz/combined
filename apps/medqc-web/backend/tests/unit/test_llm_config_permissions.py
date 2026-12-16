@@ -71,7 +71,7 @@ def test_sync_admin_default_summary_is_editable(client, monkeypatch):
     assert response.json()["data"]["readonly"] is False
     assert response.json()["data"]["execution_concurrency"] == {
         "max_parallel_records": 16,
-        "family_max_concurrency": 4,
+        "family_max_concurrency": 8,
         "http_max_concurrency": 40,
     }
 
@@ -79,10 +79,10 @@ def test_sync_admin_default_summary_is_editable(client, monkeypatch):
 @pytest.mark.parametrize(
     "execution_concurrency",
     (
-        {"max_parallel_records": 0, "family_max_concurrency": 4, "http_max_concurrency": 40},
-        {"max_parallel_records": 16, "family_max_concurrency": 5, "http_max_concurrency": 40},
-        {"max_parallel_records": 16, "family_max_concurrency": 4, "http_max_concurrency": 65},
-        {"max_parallel_records": True, "family_max_concurrency": 4, "http_max_concurrency": 40},
+        {"max_parallel_records": 0, "family_max_concurrency": 8, "http_max_concurrency": 40},
+        {"max_parallel_records": 16, "family_max_concurrency": 9, "http_max_concurrency": 40},
+        {"max_parallel_records": 16, "family_max_concurrency": 8, "http_max_concurrency": 65},
+        {"max_parallel_records": True, "family_max_concurrency": 8, "http_max_concurrency": 40},
     ),
 )
 def test_default_llm_config_rejects_invalid_execution_concurrency(

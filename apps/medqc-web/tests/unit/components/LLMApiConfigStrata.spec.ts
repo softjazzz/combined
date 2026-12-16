@@ -375,7 +375,7 @@ describe('后台云端与Strata选择', () => {
         custom_parameters: expect.objectContaining({ max_tokens: 4000 }),
         execution_concurrency: {
           max_parallel_records: 16,
-          family_max_concurrency: 4,
+          family_max_concurrency: 8,
           http_max_concurrency: 40,
         },
       }),

@@ -207,7 +207,7 @@ class SichuanQCLLMClient:
                 getattr(s, "QC_BATCH_RECORD_MAX_CONCURRENCY", 16)
             )
             self.family_max_concurrency = int(
-                getattr(s, "LUXIAN_0609_FAMILY_MAX_CONCURRENCY", 4)
+                getattr(s, "LUXIAN_0609_FAMILY_MAX_CONCURRENCY", 8)
             )
             self.http_max_concurrency = int(
                 getattr(s, "LLM_HTTP_MAX_CONCURRENCY", 40)

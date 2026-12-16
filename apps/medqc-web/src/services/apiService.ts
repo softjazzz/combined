@@ -268,12 +268,18 @@ apiClient.interceptors.response.use(
       || requestPath === '/api/v1/frontpage-qc/records'
       || requestPath === '/api/v1/frontpage-qc/analytics'
       || requestPath === '/api/v1/workstation/qc-home'
+      || requestPath === '/api/v1/workstation/qc-home/period-stats'
       || requestPath === '/api/v1/workstation/analytics/luxian-0609'
     )
     const pageOwnedRequestFailed = pageOwnedGet && (responseStatus === undefined
         ? error.code === 'ERR_NETWORK' || error.code === 'ECONNABORTED'
         : responseStatus >= 500 && responseStatus < 600)
-    if ((backgroundQcSummary || pageOwnedGet) && error.code === 'ERR_CANCELED') return Promise.reject(error)
+    const wardRoundCanceled =
+      error.code === 'ERR_CANCELED'
+      && /^\/api\/v1\/patient-panorama\/[^/]+\/ward-round(?:\/(?:focus|ai-briefing))?$/.test(requestPath)
+    if (((backgroundQcSummary || pageOwnedGet) && error.code === 'ERR_CANCELED') || wardRoundCanceled) {
+      return Promise.reject(error)
+    }
     const traceId = extractTraceIdFromResponse(error.response) || extractTraceIdFromResponse(error)
     attachTraceIdToError(error, traceId)
 
