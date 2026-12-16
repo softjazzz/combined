@@ -654,6 +654,7 @@ def test_055_058_session_reads_each_executor_input_source() -> None:
         "evaluation_context.horizon",
         "inpat_drug_order",
         "consultation_record",
+        "daily_course_record",
         "senior_course_record",
     }
 
