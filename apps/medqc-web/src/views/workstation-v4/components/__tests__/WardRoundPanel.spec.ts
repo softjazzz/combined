@@ -479,7 +479,7 @@ describe('单病例查房', () => {
     const buttons = modeGroup.findAll('button')
     expect(buttons.map((b) => b.text().trim())).toEqual(['智能', '深度', '快速'])
     expect(buttons[0].attributes('aria-pressed')).toBe('true')
-    expect(aiSection.text()).toContain('快速模式')
+    expect(aiSection.text()).toContain('智能选择 · 本次采用快速分析')
     expect(aiSection.text()).toContain('检验·血红蛋白')
 
     // 切换至深度思考（默认走缓存，force_refresh=false）
@@ -492,6 +492,7 @@ describe('单病例查房', () => {
     await buttons[2].trigger('click')
     await flushPromises()
     expect(buttons[2].attributes('aria-pressed')).toBe('true')
+    expect(aiSection.text()).toContain('快速模式')
 
     // 点击重新提炼应保持当前选中的 fast 模式并带 force_refresh=true
     const refreshBtn = aiSection.findAll('header button').find((b) => b.text().includes('重新提炼'))
@@ -504,5 +505,94 @@ describe('单病例查房', () => {
     expect(aiCalls[1][1]).toMatchObject({ mode: 'deep', force_refresh: false })
     expect(aiCalls[2][1]).toMatchObject({ mode: 'fast', force_refresh: false })
     expect(aiCalls[3][1]).toMatchObject({ mode: 'fast', force_refresh: true })
+  })
+
+  it('以 POMR 临床问题卡与右侧病历原文联动高亮展示，支持 [1] 引用切换与检验趋势表', async () => {
+    post.mockImplementation((url: string) => {
+      if (url.endsWith('/ai-briefing')) {
+        return Promise.resolve(
+          response({
+            status: 'ready',
+            source_count: 4,
+            requested_mode: 'auto',
+            thinking_mode: 'fast',
+            thinking_reason: '常规快速模式',
+            generated_at: '2026-04-03T08:05:00',
+            clinical_problems: [
+              {
+                title: '压力性损伤与皮肤完整性',
+                status: '持续',
+                current_situation: '骶尾部Ⅱ期压力性损伤，伴挫皮',
+                change_summary: '分期维持Ⅱ期',
+                bedside_check: '查看敷料下皮肤有无新发破损',
+                check_type: '观察',
+                evidence_quote: '骶尾部Ⅱ期压力性损伤',
+                source_ids: ['N1'],
+                sources: [{ ...source, document_id: 'doc-round-1', title: '查房记录' }],
+                citation_indices: [1],
+              },
+            ],
+            citations: [
+              {
+                index: 1,
+                source_id: 'N1',
+                document_id: 'doc-round-1',
+                table: 'senior_course_record',
+                title: '副主任医师查房记录',
+                label: '副主任医师查房记录',
+                time: '2026-04-02T09:00:00',
+                snippet: '今日查体：骶尾部Ⅱ期压力性损伤，敷料干燥在位。',
+              },
+              {
+                index: 2,
+                source_id: 'L1',
+                document_id: 'lab-hb-2',
+                table: 'labtest_item_report',
+                title: '检验',
+                label: '检验·血红蛋白',
+                time: '2026-04-03T06:00:00',
+                snippet: '血红蛋白 98 g/L（前值 110）',
+              },
+            ],
+            lab_trends: [
+              {
+                name: '血红蛋白',
+                previous: '110',
+                current: '98',
+                delta: '-12',
+                unit: 'g/L',
+                flag: 'L',
+                time: '2026-04-03T06:00:00',
+                document_id: 'lab-hb-2',
+              },
+            ],
+            clinical_changes: [],
+            plan_followup: [],
+            unresolved_issues: [],
+            round_focus: [],
+            bedside_questions: [],
+          }),
+        )
+      }
+      return Promise.resolve(response({ status: 'ready', selection: 'local', questions: [] }))
+    })
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+    const aiSection = wrap.get('[aria-label="AI 查房前要点"]')
+    expect(aiSection.text()).toContain('智能选择 · 本次采用快速分析')
+    expect(aiSection.text()).toContain('压力性损伤与皮肤完整性')
+    expect(aiSection.text()).toContain('查看敷料下皮肤有无新发破损')
+    const evidencePane = aiSection.get('[aria-label="病历原文证据预览"]')
+    expect(evidencePane.text()).toContain('副主任医师查房记录')
+    expect(evidencePane.get('mark').text()).toBe('骶尾部Ⅱ期压力性损伤')
+    expect(evidencePane.text()).toContain('1 / 2')
+    await evidencePane.findAll('button').find((b) => b.text().includes('下一处'))!.trigger('click')
+    expect(evidencePane.text()).toContain('2 / 2')
+    expect(evidencePane.text()).toContain('检验·血红蛋白')
+    // 右侧仅保留右上角单一「查看完整病历」入口，并提供本页引用索引列表
+    expect(evidencePane.findAll('button').filter((b) => b.text().includes('查看完整病历'))).toHaveLength(1)
+    expect(evidencePane.get('[aria-label="本页引用索引"]').text()).toContain('副主任医师查房记录')
+    await evidencePane.get('.ai-src-btn').trigger('click')
+    expect(wrap.emitted('open-document')).toEqual([[{ documentId: 'lab-hb-2' }]])
   })
 })

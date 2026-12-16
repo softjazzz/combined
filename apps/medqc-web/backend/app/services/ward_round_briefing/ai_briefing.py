@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from threading import BoundedSemaphore
@@ -23,15 +24,15 @@ from starlette.concurrency import run_in_threadpool
 
 from ..luxian_0609.structured_output import unwrap_complete_json_fence
 from ..patient_panorama_cache import PatientPanoramaCache, build_panorama_cache_key
-from .model import CORE_LAB_METRICS, BriefContext, Fact
+from .model import CORE_LAB_METRICS, BriefContext, Fact, stamp
 from .ranker import filter_clinical_orders
 from .render import render_fact_text, render_source
-from .sources import Row
+from .sources import Row, hospital_now
 
 logger = logging.getLogger(__name__)
 
 AI_BRIEFING_SCHEMA_VERSION = "wr-ai-briefing-v1"
-AI_BRIEFING_PROMPT_VERSION = "wr-ai-briefing-prompt-v2"
+AI_BRIEFING_PROMPT_VERSION = "wr-ai-briefing-prompt-v3"
 AiBriefingMode = Literal["auto", "deep", "fast"]
 _AI_FAST_TIMEOUT_SECONDS = 25.0
 _AI_DEEP_TIMEOUT_SECONDS = 45.0
@@ -43,6 +44,7 @@ _AI_DEEP_SPECIALTIES = frozenset({"重症"})
 _AI_SLOTS = BoundedSemaphore(2)
 
 _SECTION_CAPS: dict[str, int] = {
+    "clinical_problems": 5,
     "clinical_changes": 4,
     "plan_followup": 4,
     "unresolved_issues": 4,
@@ -50,6 +52,9 @@ _SECTION_CAPS: dict[str, int] = {
     "bedside_questions": 4,
 }
 _VALID_PLAN_STATUSES = frozenset({"已见落实线索", "部分进展", "未见落实记录", "仅见开立医嘱，待核实执行"})
+_VALID_PROBLEM_STATUSES = frozenset({"危急", "加重", "新增", "持续", "改善", "待核实"})
+_VALID_CHECK_TYPES = frozenset({"查体", "观察", "问诊", "核对"})
+_VALID_CHANGE_TRENDS = frozenset({"改善", "加重", "持续", "新增"})
 _EXECUTION_PROOF_CATEGORIES = frozenset({"critical", "note", "lab", "exam"})
 _ORDER_ONLY_PLAN_STATUS = "仅见开立医嘱，待核实执行"
 
@@ -62,6 +67,7 @@ class SourceCatalogEntry:
     category: str  # history | critical | note | exam | lab | plan | order
     summary_text: str
     rendered_sources: tuple[Row, ...]
+    snippet: str = ""
 
 
 def _relative_hours_label(event_time: datetime, end_time: datetime) -> str:
@@ -159,7 +165,7 @@ def build_ai_source_pack(ctx: BriefContext) -> tuple[dict[str, Any], dict[str, S
                 "text": text,
             }
         )
-        catalog[sid] = SourceCatalogEntry(sid, "history", text[:120], _render_fact_sources(item))
+        catalog[sid] = SourceCatalogEntry(sid, "history", text[:120], _render_fact_sources(item), text[:420])
 
     # 2) 危急事件（全部优先保留）
     c_idx = 0
@@ -178,7 +184,7 @@ def build_ai_source_pack(ctx: BriefContext) -> tuple[dict[str, Any], dict[str, S
                     "text": text,
                 }
             )
-            catalog[sid] = SourceCatalogEntry(sid, "critical", text[:120], _render_fact_sources(fact))
+            catalog[sid] = SourceCatalogEntry(sid, "critical", text[:120], _render_fact_sources(fact), text[:420])
 
     # 3) 会诊、新增病程转述、护理记录与床旁摘录
     n_idx = 0
@@ -203,7 +209,7 @@ def build_ai_source_pack(ctx: BriefContext) -> tuple[dict[str, Any], dict[str, S
                     "text": text,
                 }
             )
-            catalog[sid] = SourceCatalogEntry(sid, "note", text[:120], _render_fact_sources(fact))
+            catalog[sid] = SourceCatalogEntry(sid, "note", text[:120], _render_fact_sources(fact), text[:450])
 
     # 4) 检查与病理报告
     e_idx = 0
@@ -224,7 +230,7 @@ def build_ai_source_pack(ctx: BriefContext) -> tuple[dict[str, Any], dict[str, S
                     "text": text,
                 }
             )
-            catalog[sid] = SourceCatalogEntry(sid, "exam", text[:120], _render_fact_sources(fact))
+            catalog[sid] = SourceCatalogEntry(sid, "exam", text[:120], _render_fact_sources(fact), text[:450])
 
     # 5) 异常/变化/恢复/值得关注的检验（核心脏器指标 CORE_LAB_METRICS 绝对优先，避免截断遗漏）
     labs = [
@@ -262,7 +268,12 @@ def build_ai_source_pack(ctx: BriefContext) -> tuple[dict[str, Any], dict[str, S
         if fact.lab_remark and fact.lab_remark != fact.value_raw:
             entry["remark"] = fact.lab_remark[:120]
         pack["lab_changes_and_abnormals"].append(entry)
-        catalog[sid] = SourceCatalogEntry(sid, "lab", render_fact_text(fact)[:120], _render_fact_sources(fact))
+        lab_snippet = render_fact_text(fact)
+        if fact.is_comparable and fact.previous_value:
+            lab_snippet += f"（前值 {fact.previous_value} {fact.unit}，变化 {fact.delta}）".strip()
+        if fact.reference_range:
+            lab_snippet += f" · 参考范围 {fact.reference_range}"
+        catalog[sid] = SourceCatalogEntry(sid, "lab", render_fact_text(fact)[:120], _render_fact_sources(fact), lab_snippet[:360])
 
     # 6) 上次计划
     for idx, task in enumerate(ctx.tasks[:8], 1):
@@ -279,7 +290,7 @@ def build_ai_source_pack(ctx: BriefContext) -> tuple[dict[str, Any], dict[str, S
                 "text": text,
             }
         )
-        catalog[sid] = SourceCatalogEntry(sid, "plan", text[:120], _render_fact_sources(task))
+        catalog[sid] = SourceCatalogEntry(sid, "plan", text[:120], _render_fact_sources(task), text[:320])
 
     # 7) 关键临床医嘱（已排除耗材并限备血 <= 1，明确标注“未证明已执行”）
     for idx, order in enumerate(filter_clinical_orders(ctx.facts)[:15], 1):
@@ -297,7 +308,8 @@ def build_ai_source_pack(ctx: BriefContext) -> tuple[dict[str, Any], dict[str, S
                 "name": name,
             }
         )
-        catalog[sid] = SourceCatalogEntry(sid, "order", name[:120], _render_fact_sources(order))
+        order_snippet = " · ".join(filter(None, (name, order.order_status, _relative_hours_label(order.event_time, end_dt))))
+        catalog[sid] = SourceCatalogEntry(sid, "order", name[:120], _render_fact_sources(order), order_snippet[:240])
 
     return pack, catalog
 
@@ -305,24 +317,34 @@ def build_ai_source_pack(ctx: BriefContext) -> tuple[dict[str, Any], dict[str, S
 _PROMPT_HEADER = (
     f"[{AI_BRIEFING_SCHEMA_VERSION}]\n"
     "你是一名三甲医院住院部临床查房助手。请仅依据下方经过时间隔离的病历增量材料，"
-    "为即将查房的管床/上级医生生成简明、精准、可溯源核对的“AI 查房前要点”JSON。\n\n"
+    "按“以临床问题为中心（POMR）”的方式，为即将查房的医生生成简明、精准、可溯源核对的查房要点 JSON。\n\n"
     "必须严格遵守：\n"
     "1. 严禁编造材料中未出现的症状、体征、数值、诊断或治疗；材料不足的板块输出空数组 []。\n"
     "2. 每一条输出必须附带实际支撑它的 source_ids（只能使用输入 JSON 中已有的 source_id，可关联多条跨源证据）。\n"
     "3. 严禁把“开立医嘱”或“备血/检查申请”说成“已完成/已执行”，仅见医嘱时状态必须写“仅见开立医嘱，待核实执行”。\n"
     "4. 若较早会诊/病程转述与较新检验数值方向相反，必须并列说明两处时点与数值，不可互相覆盖。\n"
-    "5. 优先抓临床主线与跨源关联（结合病程/会诊/检验/影像/医嘱综合判断，而非机械罗列零散指标）。\n"
-    "6. round_focus 最多 3 条（危急事件必须居前）；bedside_questions 最多 4 条，必须是医生在床旁能直接提问或查体的具体问题，严禁空泛套话。\n"
-    "7. 严谨推断边界：跨源关联时只陈述客观共存事实与待核查方向，不擅自推导未经证实的因果机制（如勿把镇静药物臆断为低PaCO2/通气过度的原因）。\n"
-    "8. 追问安全边界：bedside_questions 仅限病史询问、床旁查体核对、监护/呼吸机参数确认或待回结果追踪，严禁建议对高危患者执行诱发风险的操作测试（如严禁对洼田饮水4级等重度吞咽障碍患者建议再次饮水试吞）。\n"
-    "9. 临床简明风格：每条文字控制在 45 字以内，直接给出临床结论与关键数值。仅输出合法 JSON，不要输出额外解释或 Markdown 围栏。\n\n"
+    "5. 优先按临床问题聚合（clinical_problems 最多 5 项，危急事件必须排第 1）：把同一问题的当前情况、较前变化与床旁核实聚在同一条里，避免在不同板块反复重复同一件事。\n"
+    "6. clinical_problems 的 status 必须有客观病历依据（危急|加重|新增|持续|改善|待核实），无前后对比时严禁编造“改善/加重”；evidence_quote 摘取材料中 10~30 字核心原句片段用于原文高亮。\n"
+    "7. 严谨推断边界：跨源关联时只陈述客观共存事实与待核查方向，不擅自推导未经证实的因果机制（如勿把镇静药物臆断为低PaCO2/通气过度的原因）；严禁夸大数值增幅（增幅未达 100%/2倍 时严禁写“翻倍”，应写客观前后值或准确增幅/显著升高）。\n"
+    "8. 追问安全边界：bedside_check 仅限病史询问、床旁查体核对、监护/呼吸机参数确认或待回结果追踪，严禁建议对高危患者执行诱发风险的操作测试（如严禁对洼田饮水4级等重度吞咽障碍患者建议再次饮水试吞）。\n"
+    "9. 临床简明风格：单字段控制在 45 字以内，直接给临床结论与关键数值。仅输出合法 JSON，不要输出额外解释或 Markdown 围栏。\n\n"
     "输出 JSON 结构：\n"
     "{\n"
-    '  "clinical_changes": [{"summary": "核心病情/检验/检查变化（含客观数值与趋势）", "source_ids": ["L1"]}],\n'
+    '  "clinical_problems": [\n'
+    '    {\n'
+    '      "title": "简洁临床问题名（如：压力性损伤与皮肤完整性）",\n'
+    '      "status": "危急|加重|新增|持续|改善|待核实",\n'
+    '      "current_situation": "已知客观事实与关键数值",\n'
+    '      "change_summary": "较前变化（无对比留空字符串）",\n'
+    '      "bedside_check": "本次查房床旁需核实/查体/问诊的具体动作",\n'
+    '      "check_type": "查体|观察|问诊|核对",\n'
+    '      "evidence_quote": "来自材料原文的10-30字核心句段",\n'
+    '      "source_ids": ["N1", "L1"]\n'
+    '    }\n'
+    '  ],\n'
+    '  "clinical_changes": [{"summary": "核心病情/检验/检查变化", "trend": "改善|加重|持续|新增", "source_ids": ["L1"]}],\n'
     '  "plan_followup": [{"plan": "上次计划或会诊建议", "status": "已见落实线索|部分进展|未见落实记录|仅见开立医嘱，待核实执行", "detail": "客观依据", "source_ids": ["P1"]}],\n'
-    '  "unresolved_issues": [{"issue": "当前未解决或跨源待核对问题", "source_ids": ["N1", "L1"]}],\n'
-    '  "round_focus": [{"title": "核心查房重点（最多3条）", "reason": "临床意义与跨源关联", "source_ids": ["L1", "N1"]}],\n'
-    '  "bedside_questions": [{"question": "具体床旁追问或查体核对问题（最多4条）", "target": "对应线索/核对目的", "source_ids": ["N1"]}]\n'
+    '  "unresolved_issues": [{"issue": "尚未归入上方问题的待核对项（无则空数组）", "source_ids": ["N1"]}]\n'
     "}\n\n"
     "输入病历增量材料：\n"
 )
@@ -349,8 +371,115 @@ def _resolve_sources(source_ids: list[str], catalog: Mapping[str, SourceCatalogE
             if key in seen:
                 continue
             seen.add(key)
-            resolved.append(dict(src))
+            item = dict(src)
+            item["source_id"] = entry.source_id
+            if entry.snippet:
+                item["snippet"] = entry.snippet
+            resolved.append(item)
     return resolved
+
+
+def _attach_citations(verified: dict[str, list[Row]]) -> list[Row]:
+    """为全部已验真条目生成统一的论文式 [1][2]... 证据引用目录，避免界面满屏重复出处标签。"""
+    citations: list[Row] = []
+    index_by_key: dict[tuple[str, str, str], int] = {}
+
+    def register(src: Row) -> int:
+        key = (
+            str(src.get("table", "")),
+            str(src.get("document_id", "")),
+            str(src.get("time", "")),
+        )
+        idx = index_by_key.get(key)
+        if idx is None:
+            idx = len(citations) + 1
+            index_by_key[key] = idx
+            citations.append(
+                {
+                    "index": idx,
+                    "source_id": str(src.get("source_id", "")),
+                    "document_id": str(src.get("document_id", "")),
+                    "table": str(src.get("table", "")),
+                    "title": str(src.get("title", "")),
+                    "label": str(src.get("label") or src.get("title") or ""),
+                    "time": str(src.get("time", "")),
+                    "role": str(src.get("role", "current")),
+                    "snippet": str(src.get("snippet", "")),
+                }
+            )
+        elif not citations[idx - 1].get("snippet") and src.get("snippet"):
+            citations[idx - 1]["snippet"] = str(src.get("snippet", ""))
+        return idx
+
+    for section in ("clinical_problems", "round_focus", "bedside_questions", "clinical_changes", "plan_followup", "unresolved_issues"):
+        for item in verified.get(section, ()):
+            idxs: list[int] = []
+            for src in item.get("sources", ()):
+                idx = register(src)
+                if idx not in idxs:
+                    idxs.append(idx)
+            item["citation_indices"] = idxs
+    return citations
+
+
+def extract_lab_trends(ctx: BriefContext) -> list[Row]:
+    """确定性提取窗口内具备前后可比数值的结构化检验变化表（零模型，100% 数值保真）。"""
+    comparable = [
+        fact
+        for fact in ctx.facts
+        if fact.kind == "检验"
+        and not fact.superseded
+        and not fact.background_only
+        and fact.is_comparable
+        and fact.previous_value
+    ]
+    comparable.sort(
+        key=lambda f: (
+            f.metric not in CORE_LAB_METRICS,
+            not f.is_abnormal,
+            not f.is_notable,
+            -f.event_time.timestamp(),
+            f.display_name,
+        )
+    )
+    rows: list[Row] = []
+    for fact in comparable[:8]:
+        src = fact.sources[0] if fact.sources else None
+        rows.append(
+            {
+                "name": _short_item_label(fact.display_name, max_len=16) or fact.display_name,
+                "specimen": fact.specimen or "",
+                "previous": fact.previous_value,
+                "current": fact.value_raw,
+                "delta": fact.delta,
+                "unit": fact.unit,
+                "flag": fact.flag,
+                "reference": fact.reference_range,
+                "time": stamp(fact.event_time),
+                "document_id": src.document_id if src else "",
+            }
+        )
+    return rows
+
+
+_DOUBLING_PAIR_RE = re.compile(
+    r"(?:由\s*)?(\d+(?:\.\d+)?)\s*(?:→|->|升至|上升至|增至)\s*(\d+(?:\.\d+)?)"
+)
+
+
+def _guard_doubling_claim(text: str, *reference_texts: str) -> str:
+    """P1 数值一致性护栏：若文案宣称“翻倍”，但同条/上下文前后值实际增幅不足 1.9 倍，修正为“显著升高”。"""
+    if "翻倍" not in text:
+        return text
+    combined = " ".join((text, *reference_texts))
+    for prev_s, curr_s in _DOUBLING_PAIR_RE.findall(combined):
+        try:
+            prev_v, curr_v = float(prev_s), float(curr_s)
+        except ValueError:
+            continue
+        if prev_v > 0 and curr_v > prev_v and (curr_v / prev_v) < 1.9:
+            return text.replace("翻倍", "显著升高")
+    return text
 
 
 def _clean_text(value: Any, *, max_len: int = 160) -> str:
@@ -363,7 +492,7 @@ def verify_ai_briefing(
     raw_obj: Mapping[str, Any],
     catalog: Mapping[str, SourceCatalogEntry],
 ) -> tuple[dict[str, list[Row]], dict[str, int]]:
-    """程序硬边界验真：强校验 source_id 溯源、纯医嘱状态降级与危急值强置顶。"""
+    """程序硬边界验真：强校验 source_id 溯源、纯医嘱状态降级、危急值强置顶及 POMR 兼容投影。"""
     valid_ids = set(catalog.keys())
     stats = {
         "kept_items": 0,
@@ -395,10 +524,42 @@ def verify_ai_briefing(
                 continue
 
             built: Row | None = None
-            if section == "clinical_changes":
+            if section == "clinical_problems":
+                title = _clean_text(item.get("title"), max_len=60)
+                current = _clean_text(item.get("current_situation"), max_len=140)
+                change_summary = _clean_text(item.get("change_summary"), max_len=100)
+                bedside_check = _clean_text(item.get("bedside_check"), max_len=120)
+                quote = _clean_text(item.get("evidence_quote"), max_len=80)
+                status = _clean_text(item.get("status"), max_len=12)
+                if status not in _VALID_PROBLEM_STATUSES:
+                    status = "待核实"
+                check_type = _clean_text(item.get("check_type"), max_len=8)
+                if check_type not in _VALID_CHECK_TYPES:
+                    check_type = "核对"
+                if title and (current or bedside_check):
+                    title = _guard_doubling_claim(title, current, change_summary)
+                    current = _guard_doubling_claim(current, title, change_summary)
+                    change_summary = _guard_doubling_claim(change_summary, title, current)
+                    built = {
+                        "title": title,
+                        "status": status,
+                        "current_situation": current,
+                        "change_summary": change_summary,
+                        "bedside_check": bedside_check,
+                        "check_type": check_type,
+                        "evidence_quote": quote,
+                        "source_ids": good_sids,
+                        "sources": sources,
+                        "pinned_critical": False,
+                    }
+            elif section == "clinical_changes":
                 summary = _clean_text(item.get("summary"))
+                trend = _clean_text(item.get("trend"), max_len=8)
+                if trend not in _VALID_CHANGE_TRENDS:
+                    trend = ""
                 if summary:
-                    built = {"summary": summary, "source_ids": good_sids, "sources": sources}
+                    summary = _guard_doubling_claim(summary)
+                    built = {"summary": summary, "trend": trend, "source_ids": good_sids, "sources": sources}
             elif section == "plan_followup":
                 plan = _clean_text(item.get("plan"))
                 detail = _clean_text(item.get("detail"))
@@ -454,28 +615,94 @@ def verify_ai_briefing(
                 break
         verified[section] = kept
 
-    # 硬边界：窗口内危急事件若未被模型纳入 round_focus，由程序强制置顶补入
+    # 双向兼容投影：新 POMR 输出自动填充 round_focus / bedside_questions，旧输出自动合成 clinical_problems
+    if verified["clinical_problems"]:
+        if not verified["round_focus"]:
+            verified["round_focus"] = [
+                {
+                    "title": p["title"],
+                    "reason": p["current_situation"] or p["change_summary"],
+                    "source_ids": list(p["source_ids"]),
+                    "sources": [dict(s) for s in p["sources"]],
+                    "pinned_critical": bool(p.get("pinned_critical")),
+                }
+                for p in verified["clinical_problems"][: _SECTION_CAPS["round_focus"]]
+            ]
+        if not verified["bedside_questions"]:
+            verified["bedside_questions"] = [
+                {
+                    "question": p["bedside_check"],
+                    "target": p["title"],
+                    "check_type": p.get("check_type", "核对"),
+                    "source_ids": list(p["source_ids"]),
+                    "sources": [dict(s) for s in p["sources"]],
+                }
+                for p in verified["clinical_problems"]
+                if p.get("bedside_check")
+            ][: _SECTION_CAPS["bedside_questions"]]
+    elif verified["round_focus"]:
+        q_list = verified["bedside_questions"]
+        verified["clinical_problems"] = [
+            {
+                "title": f["title"],
+                "status": "危急" if f.get("pinned_critical") else "待核实",
+                "current_situation": f.get("reason", ""),
+                "change_summary": "",
+                "bedside_check": q_list[idx]["question"] if idx < len(q_list) else "",
+                "check_type": "核对",
+                "evidence_quote": "",
+                "source_ids": list(f["source_ids"]),
+                "sources": [dict(s) for s in f["sources"]],
+                "pinned_critical": bool(f.get("pinned_critical")),
+            }
+            for idx, f in enumerate(verified["round_focus"])
+        ]
+
+    # 硬边界：窗口内危急事件若未被模型纳入 round_focus / clinical_problems，由程序强制置顶补入
     critical_entries = [entry for entry in catalog.values() if entry.category == "critical"]
     if critical_entries:
         cited_in_focus = {sid for item in verified["round_focus"] for sid in item.get("source_ids", ())}
-        pinned: list[Row] = []
+        cited_in_problems = {sid for item in verified["clinical_problems"] for sid in item.get("source_ids", ())}
+        pinned_focus: list[Row] = []
+        pinned_problems: list[Row] = []
         for entry in critical_entries:
-            if entry.source_id in cited_in_focus:
-                continue
-            pinned.append(
-                {
-                    "title": f"危急事件待核实：{entry.summary_text[:40]}",
-                    "reason": "窗口内存在危急值/抢救记录，程序强置顶核对处置与复核。",
-                    "source_ids": [entry.source_id],
-                    "sources": list(entry.rendered_sources),
-                    "pinned_critical": True,
-                }
-            )
-            stats["pinned_critical_count"] += 1
-        if pinned:
-            verified["round_focus"] = (pinned + verified["round_focus"])[: _SECTION_CAPS["round_focus"]]
-            stats["kept_items"] += min(len(pinned), _SECTION_CAPS["round_focus"])
+            resolved_crit = _resolve_sources([entry.source_id], catalog)
+            if entry.source_id not in cited_in_focus:
+                pinned_focus.append(
+                    {
+                        "title": f"危急事件待核实：{entry.summary_text[:40]}",
+                        "reason": "窗口内存在危急值/抢救记录，程序强置顶核对处置与复核。",
+                        "source_ids": [entry.source_id],
+                        "sources": resolved_crit,
+                        "pinned_critical": True,
+                    }
+                )
+                stats["pinned_critical_count"] += 1
+            if entry.source_id not in cited_in_problems:
+                pinned_problems.append(
+                    {
+                        "title": f"危急事件待核实：{entry.summary_text[:36]}",
+                        "status": "危急",
+                        "current_situation": entry.summary_text,
+                        "change_summary": "",
+                        "bedside_check": "核对危急值复查结果及当前紧急处置落实情况。",
+                        "check_type": "核对",
+                        "evidence_quote": entry.summary_text[:30],
+                        "source_ids": [entry.source_id],
+                        "sources": [dict(s) for s in resolved_crit],
+                        "pinned_critical": True,
+                    }
+                )
+        if pinned_focus:
+            verified["round_focus"] = (pinned_focus + verified["round_focus"])[: _SECTION_CAPS["round_focus"]]
+            stats["kept_items"] += min(len(pinned_focus), _SECTION_CAPS["round_focus"])
+        if pinned_problems:
+            verified["clinical_problems"] = (pinned_problems + verified["clinical_problems"])[
+                : _SECTION_CAPS["clinical_problems"]
+            ]
 
+    citations = _attach_citations(verified)
+    verified["citations"] = citations
     return verified, stats
 
 
@@ -494,7 +721,7 @@ def _extract_response_text(result: Any) -> str:
 
 
 def _empty_sections() -> dict[str, list[Row]]:
-    return {section: [] for section in _SECTION_CAPS}
+    return {**{section: [] for section in _SECTION_CAPS}, "citations": [], "lab_trends": []}
 
 
 def _supports_json_object_format(client: Any) -> bool:
@@ -538,7 +765,7 @@ async def _invoke_and_verify_once(
     if not isinstance(parsed, Mapping):
         raise ValueError("AI briefing JSON root is not an object")
     verified, verify_stats = verify_ai_briefing(parsed, catalog)
-    if not any(verified.values()):
+    if not any(verified.get(sec) for sec in _SECTION_CAPS):
         raise ValueError("AI briefing produced no verified items")
     model_name = (
         str(raw_resp.get("model") or getattr(client, "model", "") or "")
@@ -558,6 +785,7 @@ async def generate_ai_briefing(
 ) -> Row:
     """异步生成并验真 AI 查房前要点，按病例复杂度自动分级思考并按 (case, version, mode) 单飞缓存。"""
     pack, catalog = build_ai_source_pack(ctx)
+    lab_trends = extract_lab_trends(ctx)
     if not catalog:
         return {
             "status": "empty",
@@ -565,10 +793,13 @@ async def generate_ai_briefing(
             "cache_hit": False,
             "model": "",
             "source_count": 0,
+            "requested_mode": mode,
             "thinking_mode": "fast",
             "thinking_reason": "无增量材料",
             "fallback_from_deep": False,
+            "generated_at": stamp(hospital_now()),
             **_empty_sections(),
+            "lab_trends": lab_trends,
         }
     enable_thinking, thinking_budget, max_tokens, resolved_mode, thinking_reason = select_ai_thinking_mode(
         ctx,
@@ -583,10 +814,13 @@ async def generate_ai_briefing(
             "cache_hit": False,
             "model": "",
             "source_count": len(catalog),
+            "requested_mode": mode,
             "thinking_mode": resolved_mode,
             "thinking_reason": thinking_reason,
             "fallback_from_deep": False,
+            "generated_at": stamp(hospital_now()),
             **_empty_sections(),
+            "lab_trends": lab_trends,
         }
 
     cache_key = build_panorama_cache_key(
@@ -639,10 +873,13 @@ async def generate_ai_briefing(
                     "schema_version": AI_BRIEFING_SCHEMA_VERSION,
                     "model": model_name,
                     "source_count": len(catalog),
+                    "requested_mode": mode,
                     "thinking_mode": resolved_mode,
                     "thinking_reason": thinking_reason,
                     "fallback_from_deep": False,
+                    "generated_at": stamp(hospital_now()),
                     "verify_stats": verify_stats,
+                    "lab_trends": lab_trends,
                     **verified,
                 }
             except Exception as exc:
@@ -667,10 +904,13 @@ async def generate_ai_briefing(
                     "schema_version": AI_BRIEFING_SCHEMA_VERSION,
                     "model": model_name,
                     "source_count": len(catalog),
+                    "requested_mode": mode,
                     "thinking_mode": "fast",
                     "thinking_reason": f"{thinking_reason}（已自动回退快速模式）",
                     "fallback_from_deep": True,
+                    "generated_at": stamp(hospital_now()),
                     "verify_stats": verify_stats,
+                    "lab_trends": lab_trends,
                     **verified,
                 }
         except Exception as exc:
@@ -694,5 +934,7 @@ async def generate_ai_briefing(
         force_refresh=force_refresh,
         should_cache=lambda item: item.get("status") == "ready" and not item.get("fallback_from_deep"),
     )
+    payload = dict(payload)
     payload["cache_hit"] = cache_hit
+    payload["requested_mode"] = mode
     return payload

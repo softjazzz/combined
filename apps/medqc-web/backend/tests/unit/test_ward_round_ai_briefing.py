@@ -395,3 +395,110 @@ async def test_deep_mode_failure_auto_falls_back_to_fast_without_polluting_deep_
     assert second["fallback_from_deep"] is False
     assert second["cache_hit"] is False
     assert len(calls) == 3 and calls[2]["enable_thinking"] is True
+
+
+def test_discharged_fallback_from_discharge_record_prevents_200_day_conflict(ai_case_rows):
+    """P0 修复：登记表缺出院时间时回退读取出院记录，不再把历史已出院病历算成住院 200 天或截至今日。"""
+    ai_case_rows["discharge_record"] = [
+        {
+            "document_id": "dis-1",
+            "discharge_datetime": "2026-04-03T07:48:00",
+            "submit_datetime": "2026-04-03T09:00:00",
+        }
+    ]
+    ai_case_rows["senior_course_record"].append(
+        _record(3, "出院前查房：一般情况好，准予今日出院。", document_id="doc-dis-round", record_datetime="2026-04-03T08:53:00", submit_datetime="2026-04-03T08:55:00", update_time="2026-04-03T08:55:00")
+    )
+    far_future_now = datetime(2026, 12, 16, 15, 0, 0)
+    ctx = ward.build_brief_context(CASE, "round", "", now=far_future_now)
+    assert ctx.mode == "discharged"
+    assert ctx.day == 3
+    assert ctx.end.date().isoformat() == "2026-04-03"
+    # 出院当日稍晚于结算时间的 08:53 查房仍保留可回放
+    assert "2026-04-03T08:53:00" in ctx.round_times
+
+
+@pytest.mark.asyncio
+async def test_pomr_clinical_problems_citations_snippet_and_lab_trends(ai_case_rows, tmp_path):
+    """POMR 临床问题聚合、论文式 [1] 引用目录与原文摘录 snippet、确定性检验趋势表及危急置顶。"""
+    ctx = _ctx()
+    cache = PatientPanoramaCache(cache_dir=tmp_path)
+
+    async def pomr_generate(prompt: str, **kwargs):
+        payload = {
+            "clinical_problems": [
+                {
+                    "title": "贫血与抗凝风险平衡",
+                    "status": "持续",
+                    "current_situation": "血红蛋白 71 g/L（前值 64），血管外科暂禁抗凝",
+                    "change_summary": "Hb 较前 +7 g/L",
+                    "bedside_check": "检查牙龈及穿刺点有无渗血，复核大便颜色",
+                    "check_type": "查体",
+                    "evidence_quote": "暂禁抗凝，动态观察血红蛋白变化",
+                    "source_ids": ["N1", "L1"],
+                }
+            ],
+            "clinical_changes": [{"summary": "血红蛋白较前小幅回升", "trend": "改善", "source_ids": ["L1"]}],
+            "plan_followup": [
+                {"plan": "组织活检冰冻切片", "status": "已见落实线索", "detail": "已新开医嘱", "source_ids": ["O1"]}
+            ],
+            "unresolved_issues": [],
+        }
+        return {"model": "intranet-qwen", "content": json.dumps(payload, ensure_ascii=False)}
+
+    res = await generate_ai_briefing(
+        ctx,
+        cache,
+        lambda: SimpleNamespace(generate=pomr_generate, model="intranet-qwen"),
+    )
+    assert res["status"] == "ready"
+    assert res["generated_at"]
+    assert res["requested_mode"] == "auto"
+    assert len(res["clinical_problems"]) == 1
+    prob = res["clinical_problems"][0]
+    assert prob["status"] == "持续"
+    assert prob["check_type"] == "查体"
+    assert prob["citation_indices"]
+    # 自动兼容投影 round_focus / bedside_questions
+    assert res["round_focus"][0]["title"] == "贫血与抗凝风险平衡"
+    assert res["bedside_questions"][0]["question"].startswith("检查牙龈")
+    # 论文式 citations 含原文摘录 snippet
+    assert res["citations"] and res["citations"][0]["index"] == 1
+    assert any("暂禁抗凝" in c["snippet"] for c in res["citations"])
+    # 确定性 lab_trends 包含前后可比血红蛋白 / AST
+    assert any("血红蛋白" in row["name"] for row in res["lab_trends"])
+    # 纯医嘱计划仍被程序强制降级
+    assert res["plan_followup"][0]["status"] == "仅见开立医嘱，待核实执行"
+
+
+def test_verifier_normalizes_inaccurate_doubling_claim_against_numeric_ratio(ai_case_rows):
+    """P1 数值一致性护栏：52.9 -> 91.6（+73%）宣称“翻倍”应自动修正为“显著升高”，真实 >=2 倍保留。"""
+    _, catalog = build_ai_source_pack(_ctx())
+    l_id = next(sid for sid in catalog if sid.startswith("L"))
+    raw = {
+        "clinical_problems": [
+            {
+                "title": "感染指标进展（CRP翻倍）",
+                "status": "加重",
+                "current_situation": "CRP 由 52.9 升至 91.6 mg/L",
+                "change_summary": "CRP 52.9→91.6 翻倍",
+                "bedside_check": "核查体温与感染灶",
+                "check_type": "查体",
+                "source_ids": [l_id],
+            },
+            {
+                "title": "转氨酶翻倍",
+                "status": "加重",
+                "current_situation": "ALT 40→95 U/L",
+                "change_summary": "",
+                "bedside_check": "复查肝功",
+                "check_type": "核对",
+                "source_ids": [l_id],
+            },
+        ],
+    }
+    verified, _ = verify_ai_briefing(raw, catalog)
+    p0, p1 = verified["clinical_problems"]
+    assert "翻倍" not in p0["title"] and "显著升高" in p0["title"]
+    assert "翻倍" not in p0["change_summary"]
+    assert "翻倍" in p1["title"]

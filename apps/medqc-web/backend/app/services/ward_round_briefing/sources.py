@@ -27,6 +27,7 @@ BEDSIDE_ONLY = {
 LABELS = {
     **BEDSIDE_ONLY,
     "inpat_registration": "住院登记", "admission_record": "入院记录",
+    "discharge_record": "出院记录", "mr": "病案首页",
     "senior_course_record": "上级查房", "daily_course_record": "日常病程",
     "consultation_record": "会诊", "nursing_record": "护理记录",
     "crisis_value_record": "危急值", "rescue_record": "抢救记录",
@@ -35,7 +36,7 @@ LABELS = {
     "inpat_drug_order": "药品医嘱", "inpat_nondrug_order": "非药品医嘱",
 }
 LIMITS = {key: 500 for key in LABELS}
-LIMITS.update(inpat_registration=2, labtest_item_report=5000, exam_item_report=2000,
+LIMITS.update(inpat_registration=2, discharge_record=4, mr=2, labtest_item_report=5000, exam_item_report=2000,
               inpat_drug_order=5000, inpat_nondrug_order=5000)
 
 
@@ -155,7 +156,7 @@ def _event_sort_key(event: Event) -> tuple:
 def collect_events(rows: dict[str, list[Row]], gaps: list[str], *, replay: bool) -> list[Event]:
     events = []
     for table, items in rows.items():
-        if table not in LABELS or table in ("inpat_registration", "admission_record", "labtest_master"):
+        if table not in LABELS or table in ("inpat_registration", "admission_record", "discharge_record", "mr", "labtest_master"):
             continue
         for row in items:
             if any(first(row, field) in _INACTIVE for field in ("report_status", "exam_result_status", "document_status")):
