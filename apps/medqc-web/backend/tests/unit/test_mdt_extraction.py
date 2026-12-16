@@ -417,3 +417,43 @@ async def test_out_of_scope_document_fails_closed_before_cache_or_model():
     with pytest.raises(extraction.ExtractionFailed):
         await extraction.extract_facts(snap, identity=SCOPE, client=c)
     assert len(c.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_structured_lab_numeric_reference_range_and_comma_patient_intro_privacy():
+    # 1. 结构化检验纯数值区间（如尿肌酐 2550-20000）不得被误判为 7 位电话/编号；非纯数值电话仍须严拦。
+    c = Fake(lambda _: {"ok": True})
+    res = await privacy.call_json(
+        "draft",
+        {"labs": [{"item_name": "尿肌酐测定", "value": "10651.60", "unit": "umol/L", "reference_range": "2550-20000"}]},
+        SCOPE,
+        client=c,
+    )
+    assert res == {"ok": True} and len(c.calls) == 1
+    with pytest.raises(privacy.PrivacyBlocked):
+        privacy._assert_no_private_residue({"reference_range": "13812345678"})
+    with pytest.raises(privacy.PrivacyBlocked):
+        privacy._assert_no_private_residue({"reference_range": "联系电话：合成甲"})
+    # 2. 中文查房句式“患者，<姓名>，70岁，女”须正常脱敏放行，且脱敏后零身份残留。
+    safe = privacy.preflight_document("上级医师查房指出：患者，合成甲，70岁，女，因腹痛入院。", privacy.identities(SCOPE))
+    assert "合成甲" not in safe and "[患者姓名已脱敏]" in safe
+
+
+@pytest.mark.asyncio
+async def test_batch_capped_at_4_and_single_segment_unwrapped_json_accepted():
+    # 1. 9 篇短文书按每批最多 4 段切分为 3 批（4+4+1），避免单批塞入 9-10 篇导致截断/超时。
+    c = Fake()
+    snap = snapshot(*(f"第{i}篇查房记录：病情稳定。" for i in range(1, 10)))
+    fs = await extraction.extract_facts(snap, identity=SCOPE, client=c)
+    assert len(fs.facts) == 9
+    assert sorted(len(payload["segments"]) for payload, _ in c.calls) == [1, 4, 4]
+
+    # 2. 单段请求省略外层 segments 包装时可正常解析；segment_id 不匹配仍严格拦截。
+    c2 = Fake(lambda p: {"segment_id": p["segments"][0]["segment_id"], "facts": [{"category": "诊断", "quote": "右肺结节"}]})
+    fs2 = await extraction.extract_facts(snapshot("胸部CT提示右肺结节。"), identity=SCOPE, client=c2)
+    assert [f["quote"] for f in fs2.facts] == ["右肺结节"]
+
+    extraction.FACT_CACHE.clear()
+    c3 = Fake(lambda _: {"segment_id": "D9.1", "facts": [{"category": "诊断", "quote": "右肺结节"}]})
+    with pytest.raises(extraction.ExtractionFailed):
+        await extraction.extract_facts(snapshot("胸部CT提示右肺结节。"), identity=SCOPE, client=c3)

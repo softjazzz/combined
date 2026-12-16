@@ -1575,3 +1575,64 @@ def test_p1_discharge_anemia_hb_consistency_and_transfer_mr_surgery_events(case)
         "主诉：发热2天。入院查体：神志清楚，双肺呼吸音粗。",
         [(20, "第20天查体见骶尾部1期压力性损伤。")],
     ) == []
+
+
+def test_pathology_empty_diagnosis_guard_rescue_flow_advice_zhu_and_surgery_dedup(case):
+    """二轮质量修复回归：空病理诊断禁止倒推确诊、按抢救流程处理识别、嘱前导词归一化、同手术多版本空行去重。"""
+    from app.services.discharge_record_gen.draft import _check_pathology_back_inference
+    from app.services.discharge_record_gen.qwen import build_flash_c_payload
+    from app.services.discharge_record_gen.timeline import classify_event_mention, verify_advice_items
+
+    # 1. 仅有肉眼所见、diagnosis 与 microscope_findings 为空时，has_in_stay_pathology_dx 为 False 并拦截倒推确诊
+    case.diagnoses.append(
+        dict(table="mr_diagnosis", diagnosis_id="D-CA", diagnosis_no="2", diagnosis_type="出院主要诊断",
+             diagnosis_name="右肺下叶腺癌", diagnosis_code="C34.3", diagnosis_source="病案首页")
+    )
+    case.documents.append(
+        dict(
+            doc("pathology_exam_report", 4, "肉眼所见：灰白组织2块。"),
+            eye_findings="灰白组织2块。",
+            diagnosis="",
+            microscope_findings="",
+        )
+    )
+    # 2. 同前缀双版本 surgery_record：||1 无手术经过且零点时间，||2 有实质经过且精确手术时间 → 去重保留 1 条
+    case.documents = [d for d in case.documents if d.get("doc_type") != "surgery_record"]
+    case.documents.extend([
+        dict(
+            doc("surgery_record", 3, "手术项目: 腹腔镜下胆囊切除术"),
+            document_id="3572790||1",
+            surgery_name="腹腔镜下胆囊切除术",
+            surgery_begin_time="2026-02-01 00:00:00",
+            surgery_process="",
+            record_content="",
+        ),
+        dict(
+            doc("surgery_record", 4, "手术项目: 腹腔镜下胆囊切除术。术中顺利切除胆囊。"),
+            document_id="3572790||2",
+            surgery_name="腹腔镜下胆囊切除术",
+            surgery_begin_time="2026-02-03 09:15:00",
+            surgery_process="常规消毒铺巾，腹腔镜下顺利分离胆囊三角并完整切除胆囊，术程顺利，出血约10ml。",
+        ),
+    ])
+    draft = prepare(case)
+    assert draft.has_in_stay_pathology_dx is False
+    payload = build_flash_c_payload(case, draft, identities=(), patient_names=("模拟对象",), staff_names=())
+    assert "病理回报状态" in payload
+    assert _check_pathology_back_inference(
+        {"course": "结合支气管镜活检病理回报确诊为右肺下叶腺癌。", "condition": ""}, False
+    )
+    assert _check_pathology_back_inference(
+        {"course": "已行活检送检病理，住院期间病理诊断尚待回报。", "condition": ""}, False
+    ) == []
+    surg_facts = [f for f in draft.facts if f.get("document_type") == "surgery_record"]
+    assert len(surg_facts) == 1 and surg_facts[0]["document_id"] == "3572790||2"
+    assert surg_facts[0]["time"].startswith("2026-02-03")
+
+    # 3. 抢救执行措辞与出院医嘱前导“嘱：”归一化（含括号内逗号保护）
+    assert classify_event_mention("住院第1天突发偏瘫，按抢救流程处理并记录参与人员。", "抢救") == "executed"
+    chk = verify_advice_items(
+        "1. 注意休息。\n2. 低脂饮食。\n3. 继续口服药物治疗（合成胶囊4粒 po tid，连服1周）。\n4. 门诊我科随访。",
+        [{"quote": "嘱：注意休息，低脂饮食，继续口服药物治疗（合成胶囊4粒 po tid，连服1周），门诊我科随访。"}],
+    )
+    assert len(chk["verified_items"]) == 4 and chk["unverified_items"] == []

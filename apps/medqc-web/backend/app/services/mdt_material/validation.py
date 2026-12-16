@@ -322,13 +322,27 @@ _CLOCK_DATE_BEFORE = re.compile(r"(?:日期|入院|出院|截至|于|自)\s*[:�
 _CLOCK_NON_DATE_AFTER = re.compile(r"^\s*(?:[分级片支粒次周]|mmHg|%)", re.I)
 _QUANTITY = re.compile(
     r"(?P<op>[<>]=?|[≥≤])?\s*(?P<value>(?:(?<![\d.])[-+])?\d+(?:\.\d+)?(?:/\d+(?:\.\d+)?)?)\s*"
-    r"(?P<unit>(?:[×*xX]10(?:[\^~～]?\d+|[⁰¹²³⁴⁵⁶⁷⁸⁹]+)(?:/[a-zA-Zμµ]+)*|[a-zA-Zμµ]+(?:/[a-zA-Zμµ]+)*|%|％|℃|°C|毫克|微克|克|毫升|升|千克|片|支|粒|分|小时|天|次|岁|级|度|单位))?"
+    r"(?P<unit>(?:[×*xX]10(?:[\^~～]?\d+|[⁰¹²³⁴⁵⁶⁷⁸⁹]+)(?:/[a-zA-Zμµ]+)*|[a-zA-Zμµ]+(?:/[a-zA-Zμµ]+)*|%|％|℃|°C|毫克|微克|克|毫升|升|千克|片(?!段)|支|粒|分|小时|天|次|岁|级|度|单位))?"
 )
 _REF_RANGE_PREFIX = re.compile(
     r"参考(?:值|范围)?\s*(?:[:：=为]?\s*(?:[-+]?\d+(?:\.\d+)?\s*[-~～–—至]\s*)?)?$"
 )
 _FREQ_PREFIX = re.compile(r"(?<![A-Za-z])[qQ]$")
 _ICD_PREFIX = re.compile(r"(?:[（(]|编码[:：=]?\s*|ICD(?:-?\d+)?[:：=]?\s*)[A-Z]$")
+_EMBEDDED_MARKER_BEFORE = re.compile(
+    r"(?:(?<![A-Za-z0-9])(?:CA|CYFRA|HE|CD|IL|HER|PD-?L|HLA-?B|Vit-?B|TP|HbA|HBA|B)-?|"
+    r"(?<![A-Za-z0-9])(?:CA|CYFRA|IL|CD)\d+-|"
+    r"细胞角蛋白|人附睾蛋白|糖类抗原|癌抗原|白细胞介素|白介素|维生素B|补体C|凝血因子)$",
+    re.I,
+)
+_TNM_BEFORE = re.compile(r"(?:(?<![A-Za-z0-9])[cpry]{0,2}T|T\d[a-z]?N|N\d[a-z]?M)$")
+_TNM_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])[cpry]{0,2}T[\dxX][a-c]?N[\dxX][a-c]?M[\dxX][a-c]?(?![A-Za-z0-9])")
+_CUTOFF_CLOCK_BEFORE = re.compile(r"截至\s*[:：]?\s*$")
+_PAREN_RANGE_CONTENT = re.compile(
+    r"^(?:(?:参考(?:值|范围)?|正常(?:值|范围)?)\s*[:：=]?\s*)?"
+    r"(?:[-+]?\d+(?:\.\d+)?\s*[-~～–—至]\s*[-+]?\d+(?:\.\d+)?|[<>≤≥]=?\s*[-+]?\d+(?:\.\d+)?)"
+    r"(?:\s*(?:[×*xX]10(?:[\^~～]?\d+|[⁰¹²³⁴⁵⁶⁷⁸⁹]+)(?:/[a-zA-Zμµ]+)*|[a-zA-Zμµ]+(?:/[a-zA-Zμµ]+)*|%|％))?$"
+)
 _GAP_NEGATION = re.compile(
     r"(?:病历|资料|目前|截止时点|记录中?)?(?:尚|暂|亦)?(?:未见|无)[^，,。；;]{0,30}"
     r"(?:记录|报告|结果|安排|回示|回传|明确|结论|明细|曲线|评估|落实|资料|方案|用药|医嘱|证据|诊断|分型|判定|量表|监测)"
@@ -464,7 +478,35 @@ def _ref_date_clock(ref):
     return []
 
 
+def _clock_date_tuple(clock) -> tuple[int, int, int] | None:
+    if clock["year"] and clock["month"] and clock["day"]:
+        return int(clock["year"]), int(clock["month"]), int(clock["day"])
+    return None
+
+
+def _ref_date_tuple(ref) -> tuple[int, int, int] | None:
+    row = ref.row or {}
+    when = (
+        row.get("report_time")
+        or row.get("prescribed_datetime")
+        or row.get("available_at")
+        or ref.available_at
+    )
+    if when is not None:
+        return when.year, when.month, when.day
+    for c in _ref_date_clock(ref):
+        if tup := _clock_date_tuple(c):
+            return tup
+    return None
+
+
 def _at_time(clock, ref):
+    # “截至YYYY-MM-DD”表示快照截止日而非事件发生日，引用日期早于或等于截止日即合法。
+    if _clock_has_date(clock) and not _clock_has_time(clock) and _CUTOFF_CLOCK_BEFORE.search(clock.string[: clock.start()]):
+        cutoff_tup = _clock_date_tuple(clock)
+        ref_tup = _ref_date_tuple(ref)
+        if cutoff_tup and ref_tup:
+            return ref_tup <= cutoff_tup
     ref_clocks = _find_clocks(ref.original)
     if not ref.row and ref_clocks:
         if _clock_has_time(clock) and any(_clock_has_time(c) for c in ref_clocks):
@@ -513,6 +555,17 @@ def _strip_drug_tags(name: object) -> str:
 
 
 _UNIT_CASE_NORMALIZERS = (
+    (re.compile(r"^[sS]$"), "s"),
+    (re.compile(r"^[gG]/[lL]$"), "g/L"),
+    (re.compile(r"^[mM][gG]/[lL]$"), "mg/L"),
+    (re.compile(r"^[nN][gG]/[mM][lL]$"), "ng/mL"),
+    (re.compile(r"^[pP][gG]/[mM][lL]$"), "pg/mL"),
+    (re.compile(r"^[mM][gG]/[mM][lL]$"), "mg/mL"),
+    (re.compile(r"^[kK][uU]/[lL]$"), "kU/L"),
+    (re.compile(r"^[uU]/[mM][lL]$"), "U/mL"),
+    (re.compile(r"^[iI][uU]/[mM][lL]$"), "IU/mL"),
+    (re.compile(r"^[pP][mM][oO][lL]/[lL]$"), "pmol/L"),
+    (re.compile(r"^[nN][mM][oO][lL]/[lL]$"), "nmol/L"),
     (re.compile(r"/[mM][lL]$"), "/mL"),
     (re.compile(r"/[dD][lL]$"), "/dL"),
     (re.compile(r"/[uUμ][lL]$"), "/μL"),
@@ -536,6 +589,7 @@ _CLINICAL_ALIAS_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"hgb", "hb", "血红蛋白"}),
     frozenset({"wbc", "白细胞", "白细胞计数"}),
     frozenset({"rbc", "红细胞", "红细胞计数"}),
+    frozenset({"hct", "红细胞比容", "红细胞压积"}),
     frozenset({"plt", "血小板", "血小板计数"}),
     frozenset({"neut%", "neu%", "中性粒细胞百分比", "中性粒细胞比率", "中性粒百分比"}),
     frozenset({"neut", "neu", "中性粒细胞绝对值", "中性粒细胞计数"}),
@@ -567,18 +621,38 @@ _CLINICAL_ALIAS_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"pt", "凝血酶原时间"}),
     frozenset({"aptt", "活化部分凝血活酶时间"}),
     frozenset({"inr", "国际标准化比值"}),
+    frozenset({"fib", "fg", "纤维蛋白原"}),
+    frozenset({"tt", "凝血酶时间"}),
     frozenset({"bnp", "脑钠肽"}),
     frozenset({"nt-probnp", "probnp", "n末端脑钠肽前体"}),
     frozenset({"ctni", "tni", "肌钙蛋白i"}),
     frozenset({"ctnt", "tnt", "肌钙蛋白t"}),
     frozenset({"hba1c", "糖化血红蛋白"}),
     frozenset({"egfr", "估算肾小球滤过率"}),
+    frozenset({"cea", "癌胚抗原"}),
+    frozenset({"cyfra21-1", "cyfra211", "细胞角蛋白19片段", "非小细胞肺癌相关抗原"}),
+    frozenset({"ca15-3", "ca153", "糖类抗原15-3", "糖类抗原ca15-3", "癌抗原15-3"}),
+    frozenset({"ca125", "ca-125", "糖类抗原125", "糖类抗原ca125"}),
+    frozenset({"ca19-9", "ca199", "糖类抗原19-9", "糖类抗原ca19-9"}),
+    frozenset({"ca72-4", "ca724", "糖类抗原72-4", "糖类抗原ca72-4"}),
+    frozenset({"afp", "甲胎蛋白"}),
+    frozenset({"he4", "人附睾蛋白4"}),
+    frozenset({"scc", "鳞状细胞癌相关抗原", "鳞状细胞癌抗原"}),
+    frozenset({"nse", "神经元特异性烯醇化酶"}),
+    frozenset({"progrp", "胃泌素释放肽前体"}),
+    frozenset({"psa", "tpsa", "总前列腺特异性抗原"}),
 )
 _CLINICAL_ALIAS_MAP: dict[str, int] = {
     term.lower(): idx for idx, group in enumerate(_CLINICAL_ALIAS_GROUPS) for term in group
 }
 _ASCII_CODE = re.compile(r"^[A-Za-z][A-Za-z0-9%+\-]*$")
 _LAB_HEADER_SUFFIX = re.compile(r"(?:测定|检测|检查|分析|定量|浓度)+$")
+
+
+def _clean_lab_name(name: str) -> str:
+    cleaned = _normalized(str(name or "")).lstrip("*＊")
+    trimmed = _LAB_HEADER_SUFFIX.sub("", cleaned)
+    return trimmed if len(trimmed) >= 2 else cleaned
 
 
 def _unit(value):
@@ -599,14 +673,34 @@ def _unit(value):
 def _alias_group(name: str) -> int | None:
     if not name:
         return None
-    low = name.lower()
+    low = name.lstrip("*＊").lower()
     if low in _CLINICAL_ALIAS_MAP:
         return _CLINICAL_ALIAS_MAP[low]
-    # 剥离末尾“测定/检测”再查标准表（如“全血乳酸测定”→“全血乳酸”）。
+    # 剥离末尾“测定/检测”再查标准表（如“*全血乳酸测定”→“全血乳酸”）。
     trimmed = _LAB_HEADER_SUFFIX.sub("", low)
     if trimmed != low and trimmed in _CLINICAL_ALIAS_MAP:
         return _CLINICAL_ALIAS_MAP[trimmed]
     return None
+
+
+_PAREN_ALIAS_RE = re.compile(r"^(.+?)[（(]([^（）()]{1,24})[）)]?$")
+
+
+def _subject_variants(name: str) -> tuple[str, ...]:
+    """拆分“中文全称（英文缩写）”类并列写法，同时核对主名与括号内缩写。"""
+    cleaned = _clean_lab_name(name)
+    variants: list[str] = []
+    for item in (name, cleaned):
+        if item and item not in variants:
+            variants.append(item)
+    m = _PAREN_ALIAS_RE.match(name.strip("（）() "))
+    if m:
+        for part in (m.group(1).strip(), m.group(2).strip()):
+            cpart = _clean_lab_name(part)
+            for item in (part, cpart):
+                if item and item not in variants:
+                    variants.append(item)
+    return tuple(variants)
 
 
 def _subjects_compatible(claim_name: str, source_name: str, *, header: str = "") -> bool:
@@ -614,25 +708,32 @@ def _subjects_compatible(claim_name: str, source_name: str, *, header: str = "")
         return True
     if not source_name:
         return False
-    norm_claim = _canonical_subject(claim_name)
-    norm_source = _canonical_subject(source_name)
-    if (
-        source_name.endswith(claim_name)
-        or claim_name.endswith(source_name)
-        or (norm_source and norm_claim and (norm_source.endswith(norm_claim) or norm_claim.endswith(norm_source)))
-    ):
-        return True
-    cg = _alias_group(claim_name) or _alias_group(norm_claim)
-    sg = _alias_group(source_name) or _alias_group(norm_source)
-    if cg is not None and cg == sg:
-        return True
+    claim_variants = _subject_variants(claim_name)
+    source_variants = _subject_variants(source_name)
+    for cv in claim_variants:
+        norm_claim = _canonical_subject(cv)
+        cg = _alias_group(cv) or _alias_group(norm_claim)
+        for sv in source_variants:
+            norm_source = _canonical_subject(sv)
+            if (
+                sv.endswith(cv)
+                or cv.endswith(sv)
+                or (norm_source and norm_claim and (norm_source.endswith(norm_claim) or norm_claim.endswith(norm_source)))
+            ):
+                return True
+            sg = _alias_group(sv) or _alias_group(norm_source)
+            if cg is not None and cg == sg:
+                return True
     # 兼容病程内“项目全称:英文缩写 数值”格式（如“血浆D-二聚体测定:D-Dimer 27.21”）。
     if header and _ASCII_CODE.fullmatch(source_name):
         hdr_clean = _LAB_HEADER_SUFFIX.sub("", _normalized(header))
-        if len(claim_name) >= 2 and claim_name.lower() in hdr_clean.lower():
-            hg = _alias_group(hdr_clean)
-            if sg is None or cg is None or sg == cg or hg == cg:
-                return True
+        sg = _alias_group(source_name) or _alias_group(_canonical_subject(source_name))
+        for cv in claim_variants:
+            if len(cv) >= 2 and cv.lower() in hdr_clean.lower():
+                cg = _alias_group(cv) or _alias_group(_canonical_subject(cv))
+                hg = _alias_group(hdr_clean)
+                if sg is None or cg is None or sg == cg or hg == cg:
+                    return True
     return False
 
 
@@ -676,9 +777,17 @@ def _named(prefix, ref):
     if row.get("drug_name"):
         if stripped := _strip_drug_tags(row["drug_name"]):
             names.append(stripped)
+    if row.get("item_name"):
+        cleaned_item = _clean_lab_name(row["item_name"])
+        if cleaned_item:
+            names.append(cleaned_item)
     if names:
+        clean_prefix = _clean_lab_name(prefix)
         return any(
-            prefix.endswith(_normalized(name)) or _subjects_compatible(prefix, _normalized(name))
+            prefix.endswith(_normalized(name))
+            or clean_prefix.endswith(_clean_lab_name(name))
+            or _subjects_compatible(prefix, _normalized(name))
+            or _subjects_compatible(clean_prefix, _clean_lab_name(name))
             for name in names
         )
     orig = _normalized(ref.original)
@@ -714,10 +823,10 @@ def _supports_reference_range(claim, row: dict) -> bool:
     return False
 
 
-def _supports(claim, prefix, ref, clocks, *, raw_before: str = ""):
+def _supports(claim, prefix, ref, clocks, *, raw_before: str = "", is_ref_bound: bool = False):
     row = ref.row or {}
     if "dose" in row or "value" in row:
-        if "value" in row and _REF_RANGE_PREFIX.search(raw_before):
+        if "value" in row and (is_ref_bound or _REF_RANGE_PREFIX.search(raw_before)):
             return _supports_reference_range(claim, row)
         if "dose" in row and _FREQ_PREFIX.search(raw_before):
             freq = str(row.get("frequency") or "").strip().lower()
@@ -756,6 +865,7 @@ def _supports(claim, prefix, ref, clocks, *, raw_before: str = ""):
                 continue
             if not prefix or (
                 (ref.kind == "exams" and not source_name and prefix in _normalized(ref.original))
+                or (claim["unit"] == "岁" and not source_name and not re.search(r"父|母|兄|弟|姐|妹|子女|家属", prefix))
                 or _subjects_compatible(prefix, source_name, header=clause_header)
                 or (source_name in {"最高", "最低"} and prefix.startswith(source_name) and "体温" in prefix and "发热" in ref.original)
             ):
@@ -982,6 +1092,41 @@ def _classify_provenance(
 _TREND_CONNECTOR = re.compile(r"(?:回升至|降至|升至|降为|升为|恢复至|改善至|波动于|变化至|增至|减至|至|→|~|～|-)\s*$")
 
 
+def _is_embedded_marker_digit(plain: str, measure: re.Match[str]) -> bool:
+    """跳过检验项目名或分期编码内嵌的数字片段（如 CA15-3、CYFRA21-1、HE4、细胞角蛋白19片段、cT4N0M1b）。"""
+    if measure["op"]:
+        return False
+    raw_before = plain[: measure.start()]
+    unit = measure["unit"] or ""
+    if not unit and _EMBEDDED_MARKER_BEFORE.search(raw_before):
+        return True
+    if any(m.start() <= measure.start() and measure.end() <= m.end() for m in _TNM_TOKEN_RE.finditer(plain)):
+        return True
+    # 兼容 HbA1c 等尾部紧贴单个字母的标识编码
+    if raw_before.endswith(("HbA", "HBA")) and unit.lower() == "c":
+        return True
+    return False
+
+
+def _is_parenthesized_ref_bound(plain: str, measure: re.Match[str], has_prior_primary: bool) -> bool:
+    """识别紧跟检验实测值后的括号参考范围（如“40.106ng/ml（0.00-5.00）”），仍须经 _supports_reference_range 验真。"""
+    if not has_prior_primary:
+        return False
+    before = plain[: measure.start()]
+    open_idx = max(before.rfind("("), before.rfind("（"))
+    if open_idx < 0:
+        return False
+    # 确认括号尚未在当前数值前闭合
+    if max(before.rfind(")"), before.rfind("）")) > open_idx:
+        return False
+    after = plain[measure.end() :]
+    close_rel = min((i for i in (after.find(")"), after.find("）")) if i >= 0), default=-1)
+    if close_rel < 0:
+        return False
+    inner = plain[open_idx + 1 : measure.end() + close_rel].strip()
+    return bool(_PAREN_RANGE_CONTENT.fullmatch(inner))
+
+
 def _clause_issues(text, refs, add):
     # 逗号分隔的方向词应继承上一测值的具体行、项目与时点。
     prior_match = refs
@@ -1015,10 +1160,12 @@ def _clause_issues(text, refs, add):
         last_primary_end = 0
         for measure in matches:
             raw_before = plain[: measure.start()]
-            # 跳过诊断编码中的数字片段（如 L20、F32），其完整性由原文引用与编码保留测试覆盖。
-            if _ICD_PREFIX.search(raw_before) and not measure["unit"] and not measure["op"]:
+            # 跳过诊断编码与检验/分期标识内嵌数字（如 L20、F32、CA15-3、CYFRA21-1、HE4、细胞角蛋白19片段、cT4N0M1b）。
+            if (_ICD_PREFIX.search(raw_before) and not measure["unit"] and not measure["op"]) or _is_embedded_marker_digit(plain, measure):
                 continue
-            is_ref_bound = bool(_REF_RANGE_PREFIX.search(raw_before))
+            is_ref_bound = bool(_REF_RANGE_PREFIX.search(raw_before)) or _is_parenthesized_ref_bound(
+                plain, measure, bool(primary_matches)
+            )
             if (
                 not is_ref_bound
                 and last_primary_subject
@@ -1027,7 +1174,11 @@ def _clause_issues(text, refs, add):
                 prefix = last_primary_subject
             else:
                 prefix = _subject(raw_before)
-            m_refs = [ref for ref in measure_candidates if _supports(measure, prefix, ref, clocks, raw_before=raw_before)]
+            m_refs = [
+                ref
+                for ref in measure_candidates
+                if _supports(measure, prefix, ref, clocks, raw_before=raw_before, is_ref_bound=is_ref_bound)
+            ]
             if not m_refs:
                 add("number_unverified", f"引用中未核实该项目的数值或单位（{measure[0].strip()}）", hard=True)
             if not is_ref_bound:

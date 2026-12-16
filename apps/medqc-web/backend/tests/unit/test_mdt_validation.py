@@ -435,3 +435,54 @@ def test_p0_clinical_aliases_unit_case_same_doc_comma_and_date_time_fallback():
     assert out["bad_num"]["review_status"] == "hard_conflict"
     assert out["bad_site"]["review_status"] == "hard_conflict"
     assert out["bad_date"]["review_status"] == "hard_conflict"
+
+
+def test_structured_lab_star_prefix_tumor_markers_paren_ref_and_cutoff_title():
+    """回归：LIS 前导*、肿瘤/凝血别名、项目名内嵌数字、括号参考范围与标题截至日期均不误报硬冲突，篡改仍严拦。"""
+    from datetime import timedelta
+
+    dt_adm = datetime(2025, 7, 5, 8, 52, tzinfo=timezone(timedelta(hours=8)))
+    dt_lab = datetime(2025, 7, 6, 10, 0, tzinfo=timezone(timedelta(hours=8)))
+    snap = SimpleNamespace(
+        documents=[
+            dict(document_id="D1", content="患者，73岁，男性，因咳嗽咯血入院。", dt=dt_adm),
+        ]
+    )
+    facts = [
+        {"fact_id": "F01", "document_id": "D1", "date": "2025-07-05", "quote": "患者，73岁，男性，因咳嗽咯血入院"},
+    ]
+    sources = SimpleNamespace(
+        labs=[
+            dict(record_id="L1", item_name="*癌胚抗原测定", value="40.106", unit="ng/ml", reference_range="0.00-5.00", abnormal_indicator="H", report_time=dt_lab),
+            dict(record_id="L2", item_name="*细胞角蛋白19片段", value="3.74", unit="ng/ml", reference_range="0.00-3.30", abnormal_indicator="H", report_time=dt_lab),
+            dict(record_id="L3", item_name="*糖类抗原CA15-3", value="30.8", unit="U/ml", reference_range="0-25", abnormal_indicator="H", report_time=dt_lab),
+            dict(record_id="L4", item_name="*人附睾蛋白4", value="166.9", unit="pmol/L", reference_range="0-140", abnormal_indicator="H", report_time=dt_lab),
+            dict(record_id="L5", item_name="*凝血酶原时间测定", value="13.7", unit="S", reference_range="9.4-12.5", abnormal_indicator="H", report_time=dt_lab),
+            dict(record_id="L6", item_name="*血红蛋白", value="109", unit="g/L", reference_range="115-150", abnormal_indicator="L", report_time=dt_lab),
+        ],
+        exams=[],
+        orders=[],
+    )
+    out = validate_draft(
+        {
+            "title_ok": block("右肺下叶腺癌（cT4N0M1b）MDT讨论材料（73岁男性，截至2025-07-08）", "F01"),
+            "cea_ok": block("癌胚抗原（CEA）40.106ng/ml（0.00-5.00）升高", "L01"),
+            "cyfra_ok": block("细胞角蛋白19片段（CYFRA21-1）3.74ng/ml（0.00-3.30）升高", "L02"),
+            "ca153_ok": block("糖类抗原CA15-3 30.8U/mL（0-25）升高", "L03"),
+            "he4_ok": block("人附睾蛋白4（HE4）166.9pmol/L（0-140）升高", "L04"),
+            "pt_ok": block("凝血酶原时间（PT）13.7s（9.4-12.5）升高", "L05"),
+            "hgb_ok": block("血红蛋白（HGB）109g/L（115-150）偏低", "L06"),
+            # 负例：篡改括号参考范围或早于事实日的截至日期，仍必须严拦 hard_conflict
+            "bad_ref": block("癌胚抗原（CEA）40.106ng/ml（0.00-99.00）升高", "L01"),
+            "bad_cutoff": block("MDT讨论材料（73岁男性，截至2025-07-01）", "F01"),
+        },
+        snapshot=snap,
+        sources=sources,
+        facts=facts,
+        nominations={},
+    )
+    for k in ("title_ok", "cea_ok", "cyfra_ok", "ca153_ok", "he4_ok", "pt_ok", "hgb_ok"):
+        assert out[k]["review_status"] != "hard_conflict", (k, out[k])
+        assert "number_unverified" not in out[k]["verification_issues"], (k, out[k])
+    assert out["bad_ref"]["review_status"] == "hard_conflict"
+    assert out["bad_cutoff"]["review_status"] == "hard_conflict"

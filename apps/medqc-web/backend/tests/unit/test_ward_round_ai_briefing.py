@@ -808,3 +808,51 @@ def test_legacy_bedside_question_target_source_conflict_never_falls_back_to_othe
     assert all(p["bedside_check"] == "" for p in verified["clinical_problems"])
     assert len(verified["bedside_questions"]) == 1
     assert verified["bedside_questions"][0]["question"] == "明确指向A但引用S2的冲突追问？"
+
+
+def test_recovered_lab_trend_guard_and_other_consumable_filter():
+    """二轮质量修复回归：由异常恢复至正常范围的结构化检验不得误标[加重]；order_type=其他下的固定装置须归为耗材。"""
+    from app.services.ward_round_briefing.model import classify_order_category
+
+    assert classify_order_category("导管固定装置C1", "其他") == "consumable"
+    assert classify_order_category("中心静脉置管术", "其他") == "clinical"
+
+    rec_entry = SourceCatalogEntry(
+        "L_LYM",
+        "lab",
+        "淋巴细胞百分数 20.4%",
+        ({"table": "labtest_item_report", "document_id": "lab-1", "time": "2026-04-03 08:00", "role": "current"},),
+        "淋巴细胞百分数 20.4%（前值 14.9%） · 参考范围 20-50",
+        metric="淋巴细胞百分数",
+        display_name="淋巴细胞百分数",
+        previous_num=14.9,
+        current_num=20.4,
+        previous_raw="14.9",
+        current_raw="20.4",
+        is_recovered_from_abnormal=True,
+    )
+    abn_entry = SourceCatalogEntry(
+        "L_CRP",
+        "lab",
+        "CRP 120 mg/L",
+        ({"table": "labtest_item_report", "document_id": "lab-2", "time": "2026-04-03 08:00", "role": "current"},),
+        "CRP 120 mg/L",
+        metric="CRP",
+        display_name="CRP",
+        previous_num=40.0,
+        current_num=120.0,
+        previous_raw="40",
+        current_raw="120",
+        is_recovered_from_abnormal=False,
+    )
+    verified, _ = verify_ai_briefing(
+        {
+            "clinical_changes": [
+                {"summary": "淋巴细胞百分数由 14.9% 升至 20.4%", "trend": "加重", "source_ids": ["L_LYM"]},
+                {"summary": "CRP 升至 120 mg/L 伴血象变化", "trend": "加重", "source_ids": ["L_LYM", "L_CRP"]},
+            ]
+        },
+        {"L_LYM": rec_entry, "L_CRP": abn_entry},
+    )
+    assert verified["clinical_changes"][0]["trend"] == "改善"
+    assert verified["clinical_changes"][1]["trend"] == "加重"

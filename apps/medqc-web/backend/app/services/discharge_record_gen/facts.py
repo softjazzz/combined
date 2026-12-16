@@ -210,6 +210,16 @@ def collect_dated_documents(material, admitted, discharged):
         raw, kind = doc["raw"], doc["document_type"]
         when = stamp(raw.get("record_time") or raw.get("report_time") or raw.get("document_time")
                      or raw.get("event_time") or raw.get("sort_time") or raw.get("display_time"))
+        # 正式手术记录若携带精确非零点 surgery_begin_time 且落在住院时间窗内，优先以实际手术发生时间为准。
+        if kind == "surgery_record":
+            surg_begin = stamp(raw.get("surgery_begin_time") or raw.get("surgery_begin_datetime"))
+            if (
+                isinstance(surg_begin, datetime)
+                and (surg_begin.hour, surg_begin.minute, surg_begin.second) != (0, 0, 0)
+                and (not admitted or surg_begin.date() >= instant(admitted).date())
+                and surg_begin <= cutoff
+            ):
+                when = surg_begin
         time_source = raw.get("record_time_source")
         # 常规病程仍严禁使用 source_submit_time；转入/转出文书在源表普遍缺业务时间时，仅允许落在住院区间内的 submit_datetime。
         if when is None or time_source == "fallback_display_time" or (
@@ -224,6 +234,29 @@ def collect_dated_documents(material, admitted, discharged):
                 late_advice = True
             continue
         dated.append((clock, when, doc))
+    # 若同一份手术记录存在多版本行（document_id 同前缀且术式相同，其中一行无手术经过），保留实质版本避免重复计次。
+    substantive_surgeries: set[tuple[str, str]] = set()
+    for _, _, doc in dated:
+        if doc["document_type"] != "surgery_record":
+            continue
+        raw = doc.get("raw") or {}
+        proc = str(raw.get("surgery_process") or raw.get("record_content") or "").strip()
+        base_id = str(doc.get("document_id") or "").split("||", 1)[0]
+        sname = str(raw.get("surgery_name") or "").strip()
+        if base_id and sname and len(proc) >= 20:
+            substantive_surgeries.add((base_id, sname))
+    if substantive_surgeries:
+        dated = [
+            item for item in dated
+            if not (
+                item[2]["document_type"] == "surgery_record"
+                and (
+                    str(item[2].get("document_id") or "").split("||", 1)[0],
+                    str((item[2].get("raw") or {}).get("surgery_name") or "").strip(),
+                ) in substantive_surgeries
+                and len(str((item[2].get("raw") or {}).get("surgery_process") or (item[2].get("raw") or {}).get("record_content") or "").strip()) < 20
+            )
+        ]
     # 若同日已存在正式 surgery_record，避免 mr_surgery 与正式手术记录重复。
     formal_surgery_days = {
         clock.date() for clock, _, doc in dated if doc["document_type"] == "surgery_record"

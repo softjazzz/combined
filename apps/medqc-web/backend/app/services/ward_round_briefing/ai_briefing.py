@@ -74,6 +74,7 @@ class SourceCatalogEntry:
     current_num: float | None = None
     previous_raw: str = ""
     current_raw: str = ""
+    is_recovered_from_abnormal: bool = False
 
 
 def _parse_float(value: Any) -> float | None:
@@ -288,6 +289,10 @@ def build_ai_source_pack(ctx: BriefContext) -> tuple[dict[str, Any], dict[str, S
         if fact.is_comparable and fact.previous_value:
             entry["previous"] = fact.previous_value
             entry["delta"] = fact.delta
+        if fact.reference_range:
+            entry["reference_range"] = fact.reference_range
+        if fact.is_recovered_from_abnormal:
+            entry["status_change"] = "前值异常已恢复正常"
         if fact.lab_remark and fact.lab_remark != fact.value_raw:
             entry["remark"] = fact.lab_remark[:120]
         pack["lab_changes_and_abnormals"].append(entry)
@@ -308,6 +313,7 @@ def build_ai_source_pack(ctx: BriefContext) -> tuple[dict[str, Any], dict[str, S
             current_num=float(fact.value_num) if fact.value_num is not None else _parse_float(fact.value_raw),
             previous_raw=fact.previous_value.strip() if (fact.is_comparable and fact.previous_value) else "",
             current_raw=fact.value_raw.strip(),
+            is_recovered_from_abnormal=bool(fact.is_recovered_from_abnormal),
         )
 
     # 6) 上次计划
@@ -892,6 +898,13 @@ def verify_ai_briefing(
                 trend = _clean_text(item.get("trend"), max_len=8)
                 if trend not in _VALID_CHANGE_TRENDS:
                     trend = ""
+                # 硬边界：若引用的全部结构化检验均由异常恢复至正常范围，严禁误标为“加重”。
+                if (
+                    trend == "加重"
+                    and item_entries
+                    and all(e.category == "lab" and e.is_recovered_from_abnormal for e in item_entries)
+                ):
+                    trend = "改善"
                 if summary:
                     summary = _guard_doubling_claim(summary, source_entries=item_entries)
                     built = {"summary": summary, "trend": trend, "source_ids": good_sids, "sources": sources}

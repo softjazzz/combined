@@ -82,8 +82,8 @@ _EVENT_EXECUTED_PATTERNS: dict[str, re.Pattern[str]] = {
         re.I,
     ),
     "抢救": re.compile(
-        r"(?:已行|施行|实施|行|予|给予|进行|开展)[^，,。；;\n]{0,12}(?:抢救|心肺复苏|胸外按压|电除颤|气管插管|呼吸机辅助)"
-        r"|抢救(?:成功|顺利|有效|过程|经过|记录)|心肺复苏|胸外按压|电除颤|气管插管|呼吸机辅助"
+        r"(?:已行|施行|实施|行|予|给予|进行|开展|启动|经)[^，,。；;\n]{0,12}(?:抢救|心肺复苏|胸外按压|电除颤|气管插管|呼吸机辅助)"
+        r"|按抢救流程(?:处理|处置|施救|执行)|抢救(?:成功|顺利|有效|过程|经过|记录)|心肺复苏|胸外按压|电除颤|气管插管|呼吸机辅助"
     ),
     "输血": re.compile(
         r"(?:已行|施行|实施|行|予|给予|输注|输)[^，,。；;\n]{0,14}(?:输血|血浆|红细胞|血小板|冷沉淀|全血)"
@@ -293,13 +293,38 @@ def _normalize_advice_text(text: str) -> str:
     """无损规范化：全半角统一、去空白标点与句首冗余引导词，不改变药名、方向、条件、时点或极性。"""
     norm = unicodedata.normalize("NFKC", str(text or ""))
     norm = re.sub(r"[\s，,。；;：:、（）()\-！!？?]+", "", norm)
-    norm = re.sub(r"^(?:出院后|离院后|院外)+", "", norm)
+    norm = re.sub(r"^(?:出院医嘱|出院指导|出院后|离院后|院外|医嘱|嘱)+", "", norm)
     norm = re.sub(r"给予|予以", "予", norm)
     return norm.lower()
 
 
 def _extract_advice_time_labels(text: str) -> list[str]:
     return list(dict.fromkeys(m.group("expr").strip() for m in _ADVICE_TIME_RE.finditer(text or "")))
+
+
+def _split_top_level_commas(text: str) -> list[str]:
+    """仅按括号外的顶层逗号切分并列医嘱分句，保护括号内剂量/频次/疗程（如“（4粒 po tid，连服1周）”）不被拆断。"""
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in text:
+        if ch in "（(":
+            depth += 1
+            buf.append(ch)
+        elif ch in "）)":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch in "，," and depth == 0:
+            chunk = "".join(buf).strip()
+            if chunk:
+                parts.append(chunk)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
 
 
 def _build_advice_candidate_units(candidates: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -328,7 +353,7 @@ def _build_advice_candidate_units(candidates: Sequence[Mapping[str, Any]]) -> li
         if not quote:
             continue
         for sent in _split_advice_items(quote):
-            clauses = [c.strip() for c in re.split(r"[，,]+", sent) if c.strip()]
+            clauses = _split_top_level_commas(sent)
             has_condition = bool(_ADVICE_CONDITION_RE.search(sent))
             has_negated_clause = any(_ADVICE_NEGATED_RE.search(c) for c in clauses)
 

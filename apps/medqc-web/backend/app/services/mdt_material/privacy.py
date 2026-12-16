@@ -228,6 +228,9 @@ def has_private_marker(text: str, *, allow_redaction_tags: bool = False) -> bool
 
 
 _CLINICAL_ITEM_CODE = re.compile(r"^[A-Za-z0-9._-]{1,20}$")
+_CLINICAL_NUMERIC_RANGE = re.compile(
+    r"^(?:[<>≤≥]=?\s*)?[-+]?\d{1,6}(?:\.\d+)?(?:\s*[-~～–—至]\s*[-+]?\d{1,6}(?:\.\d+)?)?$"
+)
 
 
 def _assert_no_private_residue(value, *, key: str = "") -> None:
@@ -235,6 +238,8 @@ def _assert_no_private_residue(value, *, key: str = "") -> None:
         return
     if isinstance(value, str):
         if key == "item_code" and _CLINICAL_ITEM_CODE.fullmatch(value.strip()):
+            return
+        if key in {"reference_range", "value"} and _CLINICAL_NUMERIC_RANGE.fullmatch(value.strip()):
             return
         if has_private_marker(value, allow_redaction_tags=True):
             raise PrivacyBlocked()
