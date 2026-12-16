@@ -698,4 +698,110 @@ describe('单病例查房', () => {
     expect(evidencePane.text()).toContain('血红蛋白 71 g/L')
     expect(evidencePane.text()).not.toContain('C反应蛋白 91.6 mg/L')
   })
+
+  it('旧格式追问目标与来源冲突时不回退错配，且同文案不同来源的未消费追问保留在补充核实区', async () => {
+    const s1 = { ...source, source_id: 'S1', document_id: 'doc-s1', label: '检验·C反应蛋白', snippet: 'CRP 195 mg/L' }
+    const s2 = { ...source, source_id: 'S2', document_id: 'doc-s2', label: '检验·血红蛋白', snippet: 'HGB 71 g/L' }
+    const s3 = {
+      ...source,
+      source_id: 'S3',
+      table: 'consultation_record',
+      document_id: 'doc-s3',
+      title: '会诊记录',
+      label: '会诊记录',
+      snippet: '会诊建议复查凝血功能。',
+    }
+    post.mockImplementation((url: string) => {
+      if (url.endsWith('/ai-briefing')) {
+        return Promise.resolve(
+          response({
+            status: 'ready',
+            source_count: 3,
+            clinical_changes: [],
+            plan_followup: [],
+            unresolved_issues: [],
+            round_focus: [
+              { title: '感染指标变化', reason: 'CRP 升高', source_ids: ['S1'], sources: [s1] },
+              { title: '贫血风险', reason: '血红蛋白偏低', source_ids: ['S2'], sources: [s2] },
+            ],
+            bedside_questions: [
+              // 正常配入 A
+              { question: '复查结果是否已回报？', target: '感染指标变化', source_ids: ['S1'], sources: [s1] },
+              // 明确指向 A 但来源属于 B -> 目标与来源冲突，禁止回退挂到 B
+              { question: '冲突追问：核查体温曲线？', target: '感染指标变化', source_ids: ['S2'], sources: [s2] },
+              // 与第 1 条追问文案完全相同，但来源为 S3 且未消费 -> 不得被按文本去重隐藏
+              { question: '复查结果是否已回报？', target: '会诊复核', source_ids: ['S3'], sources: [s3] },
+            ],
+          }),
+        )
+      }
+      return Promise.resolve(response({ status: 'ready', selection: 'local', questions: [] }))
+    })
+
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+    const aiSection = wrap.get('[aria-label="AI 查房前要点"]')
+    const cards = aiSection.findAll('.wr-problem-card')
+    expect(cards).toHaveLength(2)
+
+    // A 正常配入第 1 条追问；B 不得挂入冲突追问
+    expect(cards[0].text()).toContain('感染指标变化')
+    expect(cards[0].text()).toContain('复查结果是否已回报？')
+    expect(cards[1].text()).toContain('贫血风险')
+    expect(cards[1].text()).not.toContain('冲突追问：核查体温曲线？')
+
+    // 补充床旁核实区应保留 2 条独立追问：冲突追问 + 同文案不同来源的 S3 追问
+    const extraSec = aiSection.get('[aria-label="AI 个性化床旁追问"]')
+    expect(extraSec.text()).toContain('2 项')
+    expect(extraSec.text()).toContain('冲突追问：核查体温曲线？')
+    expect(extraSec.text()).toContain('复查结果是否已回报？')
+    expect(extraSec.text()).toContain('会诊复核')
+  })
+
+  it('POMR 模式下同文案不同来源的独立补充追问不被按问题文本误隐藏', async () => {
+    const s1 = { ...source, source_id: 'S1', document_id: 'doc-s1', label: '检验·C反应蛋白' }
+    const s3 = { ...source, source_id: 'S3', document_id: 'doc-s3', label: '会诊记录' }
+    post.mockImplementation((url: string) => {
+      if (url.endsWith('/ai-briefing')) {
+        return Promise.resolve(
+          response({
+            status: 'ready',
+            source_count: 2,
+            clinical_problems: [
+              {
+                title: '感染指标变化',
+                status: '加重',
+                current_situation: 'CRP 升高',
+                bedside_check: '复查结果是否已回报？',
+                check_type: '核对',
+                source_ids: ['S1'],
+                sources: [s1],
+                citation_indices: [1],
+              },
+            ],
+            citations: [
+              { index: 1, source_id: 'S1', document_id: 'doc-s1', table: 'labtest_item_report', title: '检验', label: '检验·C反应蛋白', time: '2026-04-03T06:00:00', snippet: 'CRP' },
+              { index: 2, source_id: 'S3', document_id: 'doc-s3', table: 'consultation_record', title: '会诊', label: '会诊记录', time: '2026-04-03T07:00:00', snippet: '会诊复查' },
+            ],
+            clinical_changes: [],
+            plan_followup: [],
+            unresolved_issues: [],
+            round_focus: [],
+            bedside_questions: [
+              { question: '复查结果是否已回报？', target: '感染指标变化', source_ids: ['S1'], sources: [s1], citation_indices: [1] },
+              { question: '复查结果是否已回报？', target: '会诊跟进', source_ids: ['S3'], sources: [s3], citation_indices: [2] },
+            ],
+          }),
+        )
+      }
+      return Promise.resolve(response({ status: 'ready', selection: 'local', questions: [] }))
+    })
+
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+    const extraSec = wrap.get('[aria-label="AI 个性化床旁追问"]')
+    expect(extraSec.text()).toContain('1 项')
+    expect(extraSec.text()).toContain('会诊跟进')
+    expect(extraSec.text()).toContain('[2]')
+  })
 })

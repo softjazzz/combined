@@ -512,7 +512,7 @@ _NUMERIC_PAIR_RE = re.compile(
     r"|(?:(?:由|从)\s*(\d+(?:\.\d+)?)\s*(?:[A-Za-z%/μµ·]+\s*)?(?:至|到)\s*(\d+(?:\.\d+)?)(?![:\d]))"
 )
 _CLAUSE_SPLIT_RE = re.compile(r"([，,。；;\n]+)")
-_DOUBLING_TOKEN_RE = re.compile(r"(?:较前)?翻倍")
+_DOUBLING_TOKEN_RE = re.compile(r"(?:均|都|双双)?(?:较前)?翻倍")
 _ASCII_METRIC_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9-]{1,10}(?![A-Za-z0-9])")
 _IGNORED_UNIT_TOKENS = frozenset(
     {
@@ -626,16 +626,70 @@ def _objective_change_phrase(
     return "变化" if already_has_numbers else f"由{prev_s}变至{curr_s}"
 
 
+def _match_structured_for_single_metric(
+    metric_codes: set[str],
+    claim_prefix: str,
+    structured_labs: Sequence[tuple[set[str], str, float, float, str, str]],
+) -> list[tuple[float, float, str, str]]:
+    """仅当陈述明确命中检验指标代码或项目名时返回对应结构化前后值，严禁未知指标借用其他检验。"""
+    if metric_codes:
+        return [
+            (pv, cv, ps, cs)
+            for ms, _disp, pv, cv, ps, cs in structured_labs
+            if ms & metric_codes
+        ]
+    # 未在标准别名表命中时，仅允许与检验项目真实简称精确子串匹配（如“铁蛋白”命中“血清铁蛋白”），不因只有 1 条记录而强绑
+    prefix_clean = re.sub(r"[\s，,。；;：:（）()、且并及和与均都双双较前]+", "", claim_prefix)
+    if len(prefix_clean) < 2:
+        return []
+    hits: list[tuple[float, float, str, str]] = []
+    for _ms, disp, pv, cv, ps, cs in structured_labs:
+        short_disp = _short_item_label(disp, max_len=24)
+        if short_disp and len(short_disp) >= 2 and short_disp in prefix_clean:
+            hits.append((pv, cv, ps, cs))
+    return hits
+
+
+def _resolve_metric_pairs(
+    raw_target: str,
+    claim_prefix: str,
+    structured_labs: Sequence[tuple[set[str], str, float, float, str, str]],
+    text_pairs: Sequence[tuple[set[str], float, float, str, str]],
+    text_specific_metrics: set[str],
+    *,
+    allow_unlabeled_fallback: bool = True,
+) -> list[tuple[float, float, str, str]]:
+    """为单个已识别指标查找对应前后数值对：结构化检验优先，其次同指标文本前后值。"""
+    expanded = _expand_metric_targets({raw_target}, text_specific_metrics)
+    if structured_labs:
+        s_hits = _match_structured_for_single_metric(expanded, claim_prefix, structured_labs)
+        if s_hits:
+            return s_hits
+    if text_pairs:
+        labeled = [
+            (pv, cv, ps, cs)
+            for ms, pv, cv, ps, cs in text_pairs
+            if _expand_metric_targets(ms) & expanded
+        ]
+        if labeled:
+            return labeled
+        if allow_unlabeled_fallback:
+            unlabeled = [(pv, cv, ps, cs) for ms, pv, cv, ps, cs in text_pairs if not ms]
+            if unlabeled and len(unlabeled) == len(text_pairs):
+                return unlabeled
+    return []
+
+
 def _guard_doubling_claim(
     text: str,
     *reference_texts: str,
     source_entries: Sequence[SourceCatalogEntry] = (),
 ) -> str:
-    """P1 数值一致性护栏：严格按 >=2.0 倍核验“翻倍”，优先匹配结构化同指标检验，否则输出客观前后值。"""
+    """P1 数值一致性护栏：逐条陈述严格按 >=2.0 倍核验“翻倍”，禁止未知指标或同分句多指标跨指标串扰。"""
     if "翻倍" not in text:
         return text
 
-    structured_labs: list[tuple[set[str], float, float, str, str]] = []
+    structured_labs: list[tuple[set[str], str, float, float, str, str]] = []
     for entry in source_entries:
         if entry.category != "lab" or entry.previous_num is None or entry.current_num is None:
             continue
@@ -644,7 +698,7 @@ def _guard_doubling_claim(
             metrics.add(entry.metric.upper())
         prev_s = entry.previous_raw or f"{entry.previous_num:g}"
         curr_s = entry.current_raw or f"{entry.current_num:g}"
-        structured_labs.append((metrics, entry.previous_num, entry.current_num, prev_s, curr_s))
+        structured_labs.append((metrics, entry.display_name, entry.previous_num, entry.current_num, prev_s, curr_s))
 
     text_pairs: list[tuple[set[str], float, float, str, str]] = []
     for block in (text, *reference_texts):
@@ -659,56 +713,71 @@ def _guard_doubling_claim(
             out_parts.append(part)
             continue
 
-        target_raw = _extract_metrics_from_text(part)
-        # 优先使用文本明确指出的细分指标收窄泛称（如“转氨酶翻倍”+“ALT 40→95”）
-        target_metrics = _expand_metric_targets(target_raw, text_specific_metrics)
+        rebuilt: list[str] = []
+        cursor = 0
+        for match in _DOUBLING_TOKEN_RE.finditer(part):
+            local_prefix = part[cursor : match.start()]
+            token_text = match.group(0)
+            raw_targets = _extract_metrics_from_text(local_prefix)
+            has_plural_quantifier = any(q in token_text for q in ("均", "都", "双双"))
 
-        matched: list[tuple[float, float, str, str]] = []
-        # 1) 优先用结构化检验数据核验对应指标
-        if structured_labs:
-            if target_metrics:
-                matched = [
-                    (pv, cv, ps, cs)
-                    for ms, pv, cv, ps, cs in structured_labs
-                    if ms & target_metrics
-                ]
-            elif len(structured_labs) == 1:
-                _, pv, cv, ps, cs = structured_labs[0]
-                matched = [(pv, cv, ps, cs)]
+            # 场景 A：单个“翻倍”陈述涵盖多个指标（含“均/都/双双翻倍”），必须逐项全部达到 >=2.0 倍才放行；
+            # 若存在未识别指标或任一项未达 2 倍，统一降级为“变化（数值待核对）”，严禁把某一项的数值注入整句。
+            if len(raw_targets) > 1 or has_plural_quantifier:
+                all_verified_doubled = len(raw_targets) >= 2
+                if all_verified_doubled:
+                    for raw_code in sorted(raw_targets):
+                        per_pairs = _resolve_metric_pairs(
+                            raw_code,
+                            local_prefix,
+                            structured_labs,
+                            text_pairs,
+                            text_specific_metrics,
+                            allow_unlabeled_fallback=False,
+                        )
+                        if not per_pairs or not all(pv > 0 and (cv / pv) >= 2.0 for pv, cv, _, _ in per_pairs):
+                            all_verified_doubled = False
+                            break
+                rebuilt.append(local_prefix)
+                rebuilt.append(token_text if all_verified_doubled else "变化（数值待核对）")
+                cursor = match.end()
+                continue
 
-        # 2) 若无结构化对应指标，再按同指标归属校验文本前后值（不跨指标串扰）
-        if not matched and text_pairs:
-            if target_metrics:
-                labeled_matches = [
-                    (pv, cv, ps, cs)
-                    for ms, pv, cv, ps, cs in text_pairs
-                    if _expand_metric_targets(ms) & target_metrics
-                ]
-                if labeled_matches:
-                    matched = labeled_matches
+            # 场景 B：单个明确指标（如“CRP翻倍”或“CRP翻倍且ALT翻倍”中的每一半）
+            if len(raw_targets) == 1:
+                raw_code = next(iter(raw_targets))
+                matched = _resolve_metric_pairs(
+                    raw_code, local_prefix, structured_labs, text_pairs, text_specific_metrics
+                )
+            else:
+                # 场景 C：未知指标（如“尿量翻倍”），仅允许同陈述局部前缀内自带数值对，或精确项目名命中，
+                # 严禁因结构化检验恰好只有 1 条或参考文本存在其他指标数值而跨指标绑定。
+                matched = _match_structured_for_single_metric(set(), local_prefix, structured_labs)
+                if not matched:
+                    local_pairs = _extract_attributed_pairs(local_prefix)
+                    if local_pairs:
+                        matched = [(pv, cv, ps, cs) for _, pv, cv, ps, cs in local_pairs]
+
+            rebuilt.append(local_prefix)
+            if matched:
+                unique_by_val: dict[tuple[float, float], tuple[float, float, str, str]] = {}
+                for pv, cv, ps, cs in matched:
+                    unique_by_val.setdefault((pv, cv), (pv, cv, ps, cs))
+                unique_pairs = list(unique_by_val.values())
+                if all(pv > 0 and (cv / pv) >= 2.0 for pv, cv, _, _ in unique_pairs):
+                    rebuilt.append(token_text)
+                elif len(unique_pairs) == 1:
+                    pv, cv, ps, cs = unique_pairs[0]
+                    has_nums = bool(ps and cs and ps in part and cs in part)
+                    rebuilt.append(_objective_change_phrase(pv, cv, ps, cs, already_has_numbers=has_nums))
                 else:
-                    unlabeled = [(pv, cv, ps, cs) for ms, pv, cv, ps, cs in text_pairs if not ms]
-                    if unlabeled and len(unlabeled) == len(text_pairs):
-                        matched = unlabeled
+                    rebuilt.append("变化（数值待核对）")
             else:
-                same_clause_pairs = _extract_attributed_pairs(part)
-                if same_clause_pairs:
-                    matched = [(pv, cv, ps, cs) for _, pv, cv, ps, cs in same_clause_pairs]
-                elif len(text_pairs) == 1:
-                    _, pv, cv, ps, cs = text_pairs[0]
-                    matched = [(pv, cv, ps, cs)]
+                rebuilt.append("变化（数值待核对）")
+            cursor = match.end()
 
-        if matched:
-            if any(pv > 0 and (cv / pv) >= 2.0 for pv, cv, _, _ in matched):
-                out_parts.append(part)
-            else:
-                pv, cv, ps, cs = matched[0]
-                has_nums = bool(ps and cs and ps in part and cs in part)
-                replacement = _objective_change_phrase(pv, cv, ps, cs, already_has_numbers=has_nums)
-                out_parts.append(_DOUBLING_TOKEN_RE.sub(replacement, part))
-        else:
-            # 无法可靠匹配数值依据时，避免保留未经证实的“翻倍”或编造“显著升高”
-            out_parts.append(_DOUBLING_TOKEN_RE.sub("变化（数值待核对）", part))
+        rebuilt.append(part[cursor:])
+        out_parts.append("".join(rebuilt))
 
     return "".join(out_parts)
 
@@ -717,7 +786,7 @@ def _match_legacy_bedside_questions(
     focus_items: Sequence[Row],
     questions: Sequence[Row],
 ) -> dict[int, Row]:
-    """旧版 round_focus 与 bedside_questions 仅按明确且唯一的关联标识配对，严禁按数组下标硬拼。"""
+    """旧版 round_focus 与 bedside_questions 仅按明确且唯一的关联标识配对；目标与来源冲突时必须独立展示。"""
     matched_by_focus: dict[int, list[Row]] = {}
     focus_titles = [str(f.get("title") or "").strip() for f in focus_items]
     focus_sid_sets = [set(str(s) for s in (f.get("source_ids") or ())) for f in focus_items]
@@ -727,18 +796,19 @@ def _match_legacy_bedside_questions(
         if not q_sids:
             continue
         q_target = str(q.get("target") or "").strip()
-        # 1) 优先按 target == title 且来源被焦点完整覆盖的唯一匹配
-        title_hits = [
+        # 1) 若 target 明确指向某个/多个焦点标题，仅当唯一命中且来源归属该焦点才配对；
+        #    若目标与来源冲突或目标存在同名歧义，一律独立展示，禁止回退到按来源配给其他焦点。
+        target_name_hits = [
             idx
             for idx, title in enumerate(focus_titles)
-            if q_target and title and q_target == title and q_sids <= focus_sid_sets[idx]
+            if q_target and title and q_target == title
         ]
-        if len(title_hits) == 1:
-            matched_by_focus.setdefault(title_hits[0], []).append(q)
+        if target_name_hits:
+            if len(target_name_hits) == 1 and q_sids <= focus_sid_sets[target_name_hits[0]]:
+                matched_by_focus.setdefault(target_name_hits[0], []).append(q)
             continue
-        if len(title_hits) > 1:
-            continue
-        # 2) 其次按 source_ids 唯一归属（仅与单一 focus 有交集且为其子集，不丢失/错配来源）
+
+        # 2) 仅当 target 未明确指向任何焦点标题时，才允许按 source_ids 唯一归属配对
         overlap_hits = [idx for idx, f_sids in enumerate(focus_sid_sets) if q_sids & f_sids]
         if len(overlap_hits) == 1 and q_sids <= focus_sid_sets[overlap_hits[0]]:
             matched_by_focus.setdefault(overlap_hits[0], []).append(q)

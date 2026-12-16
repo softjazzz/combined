@@ -14,6 +14,7 @@ from app.services.ward_round_briefing.ai_briefing import (
     AI_BRIEFING_SCHEMA_VERSION,
     SourceCatalogEntry,
     _guard_doubling_claim,
+    _match_legacy_bedside_questions,
     build_ai_briefing_prompt,
     build_ai_source_pack,
     generate_ai_briefing,
@@ -728,3 +729,82 @@ def test_legacy_round_focus_and_bedside_questions_never_pair_by_index(ai_case_ro
     assert all(p["bedside_check"] == "" for p in v_un["clinical_problems"])
     assert len(v_un["bedside_questions"]) == 2
     assert {q["question"] for q in v_un["bedside_questions"]} == {"共享会诊歧义追问？", "独立医嘱追问？"}
+
+
+def test_guard_doubling_claim_blocks_same_clause_multi_metric_and_unknown_metric_bleed():
+    """R2 P1-1 回归：同分句多指标（均翻倍/且翻倍）逐项核验，未知指标严禁借用单条结构化检验数值。"""
+    crp_195 = SourceCatalogEntry(
+        "L_CRP", "lab", "C反应蛋白 195", (), "", metric="CRP", display_name="C反应蛋白",
+        previous_num=100.0, current_num=195.0, previous_raw="100", current_raw="195",
+    )
+    alt_50 = SourceCatalogEntry(
+        "L_ALT", "lab", "谷丙转氨酶 50", (), "", metric="ALT", display_name="谷丙转氨酶",
+        previous_num=20.0, current_num=50.0, previous_raw="20", current_raw="50",
+    )
+    crp_220 = SourceCatalogEntry(
+        "L_CRP2", "lab", "C反应蛋白 220", (), "", metric="CRP", display_name="C反应蛋白",
+        previous_num=100.0, current_num=220.0, previous_raw="100", current_raw="220",
+    )
+
+    # 1) 同分句「均翻倍」必须全部指标均 >=2.0 才保留，否则降级待核对，不得跨指标注入单条数值
+    out_both_fail = _guard_doubling_claim("CRP与ALT均翻倍", source_entries=[crp_195, alt_50])
+    assert "翻倍" not in out_both_fail and "195" not in out_both_fail and "50" not in out_both_fail
+    assert "变化（数值待核对）" in out_both_fail
+
+    assert _guard_doubling_claim("CRP与ALT均翻倍", source_entries=[crp_220, alt_50]) == "CRP与ALT均翻倍"
+
+    # 含未知指标的“均翻倍”也不得放行
+    out_plural_unknown = _guard_doubling_claim("CRP与尿量均翻倍", source_entries=[crp_220])
+    assert "翻倍" not in out_plural_unknown and "变化（数值待核对）" in out_plural_unknown
+
+    # 2) 同分句「CRP翻倍且ALT翻倍」分别核验各自陈述
+    out_conj = _guard_doubling_claim("CRP翻倍且ALT翻倍", source_entries=[crp_195, alt_50])
+    assert out_conj == "CRP由100升至195且ALT翻倍"
+
+    # 3) 仅存在单条 CRP 结构化数据时，“尿量翻倍”严禁借用 CRP 数值
+    out_urine = _guard_doubling_claim("尿量翻倍", source_entries=[crp_195])
+    assert out_urine == "尿量变化（数值待核对）"
+    assert "100" not in out_urine and "195" not in out_urine
+
+    # 4) 多指标陈述不得被单条无标签文本数值放行
+    out_unlabeled_multi = _guard_doubling_claim("CRP与ALT均翻倍", "100→200")
+    assert "翻倍" not in out_unlabeled_multi and "变化（数值待核对）" in out_unlabeled_multi
+
+
+def test_legacy_bedside_question_target_source_conflict_never_falls_back_to_other_focus(ai_case_rows):
+    """R2 P1-2 回归：追问 target 明确指向重点 A 但来源属于重点 B 时，必须独立展示，严禁回退错配给 B。"""
+    focus_items = [
+        {"title": "感染指标变化", "reason": "CRP 升高", "source_ids": ["S1"]},
+        {"title": "贫血风险", "reason": "血红蛋白偏低", "source_ids": ["S2"]},
+    ]
+    # 1) 目标指向 A，来源却属于 B -> 冲突，严禁返回 {1: ...}
+    conflict_q = [{"question": "核查体温与抗生素？", "target": "感染指标变化", "source_ids": ["S2"]}]
+    assert _match_legacy_bedside_questions(focus_items, conflict_q) == {}
+
+    # 2) 目标指向 A，来源属于 A -> 正常配入 A
+    aligned_q = [{"question": "核查体温与抗生素？", "target": "感染指标变化", "source_ids": ["S1"]}]
+    matched_aligned = _match_legacy_bedside_questions(focus_items, aligned_q)
+    assert list(matched_aligned.keys()) == [0]
+
+    # 3) 未指定匹配标题的目标，来源唯一属于 B -> 配入 B
+    untargeted_q = [{"question": "观察有无黑便？", "target": "", "source_ids": ["S2"]}]
+    matched_b = _match_legacy_bedside_questions(focus_items, untargeted_q)
+    assert list(matched_b.keys()) == [1]
+
+    # 4) 端到端 verify_ai_briefing：冲突追问不挂入任何问题卡，完整保留于 bedside_questions
+    _, catalog = build_ai_source_pack(_ctx())
+    lab_sids = [sid for sid, e in catalog.items() if e.category == "lab"]
+    s1, s2 = lab_sids[0], lab_sids[1]
+    raw_conflict = {
+        "round_focus": [
+            {"title": "重点A", "reason": "依据S1", "source_ids": [s1]},
+            {"title": "重点B", "reason": "依据S2", "source_ids": [s2]},
+        ],
+        "bedside_questions": [
+            {"question": "明确指向A但引用S2的冲突追问？", "target": "重点A", "source_ids": [s2]},
+        ],
+    }
+    verified, _ = verify_ai_briefing(raw_conflict, catalog)
+    assert all(p["bedside_check"] == "" for p in verified["clinical_problems"])
+    assert len(verified["bedside_questions"]) == 1
+    assert verified["bedside_questions"][0]["question"] == "明确指向A但引用S2的冲突追问？"

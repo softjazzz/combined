@@ -547,54 +547,73 @@ function hasOverlap(a: Set<string>, b: Set<string>): boolean {
   return false
 }
 
+interface LegacyQuestionMatch {
+  byFocusIdx: Map<number, RoundAiBedsideQuestion>
+  consumedQuestionIndices: Set<number>
+}
+
 function matchLegacyBedsideQuestions(
   focusList: RoundAiFocusItem[],
   questions: RoundAiBedsideQuestion[],
-): Map<number, RoundAiBedsideQuestion> {
-  const matchedByFocus = new Map<number, RoundAiBedsideQuestion[]>()
+): LegacyQuestionMatch {
+  const matchedByFocus = new Map<number, Array<{ qIdx: number; q: RoundAiBedsideQuestion }>>()
   const focusTitles = focusList.map((f) => (f.title || '').trim())
   const focusKeys = focusList.map((f) => itemRefKeys(f))
 
-  for (const q of questions) {
+  questions.forEach((q, qIdx) => {
     const qKeys = itemRefKeys(q)
-    if (!qKeys.size) continue
+    if (!qKeys.size) return
     const qTarget = (q.target || '').trim()
-    const titleHits = focusTitles
-      .map((t, idx) => (qTarget && t && qTarget === t && isSubset(qKeys, focusKeys[idx]) ? idx : -1))
+    // 1) 目标明确指向某个/多个焦点标题时，仅当唯一命中且来源归属该焦点才配对；
+    //    目标与来源冲突或同名歧义时一律独立展示，禁止回退到按来源配给其他焦点。
+    const targetNameHits = focusTitles
+      .map((t, idx) => (qTarget && t && qTarget === t ? idx : -1))
       .filter((idx) => idx >= 0)
-    if (titleHits.length === 1) {
-      const list = matchedByFocus.get(titleHits[0]) ?? []
-      list.push(q)
-      matchedByFocus.set(titleHits[0], list)
-      continue
+    if (targetNameHits.length) {
+      if (targetNameHits.length === 1 && isSubset(qKeys, focusKeys[targetNameHits[0]])) {
+        const list = matchedByFocus.get(targetNameHits[0]) ?? []
+        list.push({ qIdx, q })
+        matchedByFocus.set(targetNameHits[0], list)
+      }
+      return
     }
-    if (titleHits.length > 1) continue
 
+    // 2) 仅当目标未明确指向任何焦点标题时，允许按来源唯一归属配对
     const overlapHits = focusKeys
       .map((fKeys, idx) => (hasOverlap(qKeys, fKeys) ? idx : -1))
       .filter((idx) => idx >= 0)
     if (overlapHits.length === 1 && isSubset(qKeys, focusKeys[overlapHits[0]])) {
       const list = matchedByFocus.get(overlapHits[0]) ?? []
-      list.push(q)
+      list.push({ qIdx, q })
       matchedByFocus.set(overlapHits[0], list)
     }
-  }
+  })
 
-  const result = new Map<number, RoundAiBedsideQuestion>()
+  const byFocusIdx = new Map<number, RoundAiBedsideQuestion>()
+  const consumedQuestionIndices = new Set<number>()
   for (const [idx, list] of matchedByFocus.entries()) {
-    if (list.length === 1) result.set(idx, list[0])
+    if (list.length === 1) {
+      byFocusIdx.set(idx, list[0].q)
+      consumedQuestionIndices.add(list[0].qIdx)
+    }
   }
-  return result
+  return { byFocusIdx, consumedQuestionIndices }
 }
+
+const legacyMatch = computed<LegacyQuestionMatch | null>(() => {
+  const b = props.briefing
+  if (!b || b.status !== 'ready' || b.clinical_problems?.length) return null
+  return matchLegacyBedsideQuestions(b.round_focus ?? [], b.bedside_questions ?? [])
+})
 
 const problems = computed<RoundAiProblem[]>(() => {
   const b = props.briefing
   if (!b || b.status !== 'ready') return []
   if (b.clinical_problems?.length) return b.clinical_problems
   const focusList = b.round_focus ?? []
-  const matchedQ = matchLegacyBedsideQuestions(focusList, b.bedside_questions ?? [])
+  const matched = legacyMatch.value?.byFocusIdx ?? new Map<number, RoundAiBedsideQuestion>()
   return focusList.map((f, idx) => {
-    const linked = matchedQ.get(idx)
+    const linked = matched.get(idx)
     return {
       title: f.title,
       status: f.pinned_critical ? '危急' : '待核实',
@@ -614,8 +633,34 @@ const problems = computed<RoundAiProblem[]>(() => {
 const extraQuestions = computed(() => {
   const b = props.briefing
   if (!b || b.status !== 'ready') return []
-  const problemChecks = new Set(problems.value.map((p) => p.bedside_check).filter(Boolean))
-  return (b.bedside_questions ?? []).filter((q) => q.question && !problemChecks.has(q.question))
+  const qs = b.bedside_questions ?? []
+  if (!qs.length) return []
+
+  // 旧格式路径直接使用已消费追问索引，精确保留同文案不同来源的未消费追问
+  if (legacyMatch.value) {
+    return qs.filter((q, qIdx) => Boolean(q.question) && !legacyMatch.value!.consumedQuestionIndices.has(qIdx))
+  }
+
+  // POMR / 后端已归并路径：按「追问文案 + 目标不冲突 + 来源子集」执行 1 对 1 消费匹配，避免同文案不同证据追问被误隐藏
+  const consumed = new Set<number>()
+  const problemTitles = new Set(problems.value.map((p) => (p.title || '').trim()).filter(Boolean))
+  for (const p of problems.value) {
+    const check = (p.bedside_check || '').trim()
+    if (!check) continue
+    const pTitle = (p.title || '').trim()
+    const pKeys = itemRefKeys(p)
+    const hitIdx = qs.findIndex((q, qIdx) => {
+      if (consumed.has(qIdx)) return false
+      if ((q.question || '').trim() !== check) return false
+      const qTarget = (q.target || '').trim()
+      if (qTarget && problemTitles.has(qTarget) && qTarget !== pTitle) return false
+      const qKeys = itemRefKeys(q)
+      if (!qKeys.size) return !pKeys.size
+      return isSubset(qKeys, pKeys)
+    })
+    if (hitIdx >= 0) consumed.add(hitIdx)
+  }
+  return qs.filter((q, qIdx) => Boolean(q.question) && !consumed.has(qIdx))
 })
 
 const allCitations = computed<RoundAiCitation[]>(() => {
