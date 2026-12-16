@@ -195,6 +195,17 @@ export function formatWardRoundTime(iso?: string): string {
   return iso ? iso.slice(0, 16).replace('T', ' ') : ''
 }
 
+// 历史查房回放选项：若同一分钟存在多个不同查房时点，自动补充秒级避免下拉文案重复。
+export function formatWardRoundReplayTime(iso: string, allTimes: readonly string[]): string {
+  const minute = formatWardRoundTime(iso)
+  if (!minute || iso.length < 19) return minute
+  const sameMinuteCount = allTimes.reduce(
+    (count, item) => (formatWardRoundTime(item) === minute ? count + 1 : count),
+    0,
+  )
+  return sameMinuteCount > 1 ? iso.slice(0, 19).replace('T', ' ') : minute
+}
+
 export function formatWardRoundShortTime(iso?: string): string {
   return iso ? iso.slice(5, 16).replace('T', ' ') : ''
 }

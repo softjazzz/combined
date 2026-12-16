@@ -63,6 +63,13 @@ const regenerationNotice = ref('')
 const mode = ref<MdtMode>('live')
 const activeEvent = shallowRef<EventRecord>()
 const cutoff = ref('')
+const deptDropdownOpen = ref(false)
+function onDeptKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape' && deptDropdownOpen.value) {
+    event.stopPropagation()
+    deptDropdownOpen.value = false
+  }
+}
 const liveLimit = ref('')
 const questions = ref<MdtQuestion[]>([])
 const confirmed = ref(false)
@@ -494,9 +501,13 @@ function undoQuestion(index: number) {
     centered
     :closable="false"
     :footer="null"
+    :keyboard="!deptDropdownOpen"
     :mask-closable="false"
     destroy-on-close
-    @cancel="emit('update:open', false)"
+    @cancel="
+      deptDropdownOpen = false;
+      emit('update:open', false)
+    "
   >
     <template #title>
       <div class="mdt-heading">
@@ -974,6 +985,8 @@ function undoQuestion(index: number) {
               :options="prepared?.default_departments.map((value) => ({ value, label: value }))"
               :disabled="!prepared"
               :token-separators="['、', '，', ',']"
+              @dropdown-visible-change="(open: boolean) => (deptDropdownOpen = open)"
+              @keydown="onDeptKeydown"
               @change="adoptedDepts = adoptedDepts.filter((d) => departments.includes(d))"
             />
             <div

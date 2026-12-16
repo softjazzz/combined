@@ -41,12 +41,23 @@ const authStore = resolveAuthStore()
 const visible = ref(false)
 const authorized = ref(false)
 let requestSeq = 0
+const BUSINESS_AGENT_ELIGIBLE_ROLES = new Set(['doctor', 'qc_manager', 'admin', 'super_admin'])
+
+function hasEligibleBusinessAgentRole(): boolean {
+  if (!authStore) return true
+  const roles = authStore.userRoles
+  if (!Array.isArray(roles) || roles.length === 0) return true
+  return roles.some((role) => BUSINESS_AGENT_ELIGIBLE_ROLES.has(role))
+}
 
 async function refreshAccess() {
   const seq = ++requestSeq
   authorized.value = false
   visible.value = false
   if (authStore && !authStore.user?.id) {
+    return
+  }
+  if (!hasEligibleBusinessAgentRole()) {
     return
   }
   try {
@@ -68,7 +79,7 @@ async function refreshAccess() {
 
 if (authStore) {
   watch(
-    () => authStore.user?.id ?? '',
+    () => `${authStore.user?.id ?? ''}:${(authStore.userRoles || []).join(',')}`,
     () => {
       void refreshAccess()
     },
