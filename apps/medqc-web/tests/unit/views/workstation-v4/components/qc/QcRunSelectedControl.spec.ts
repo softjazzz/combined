@@ -13,7 +13,7 @@ vi.mock('@/services/sichuan-rule-workspace-service', () => ({
 }))
 
 vi.mock('@/stores/auth', () => ({
-  useAuthStore: () => ({ user: { id: 'selected-qc-user' } }),
+  useAuthStore: () => ({ user: { id: 'selected-qc-user', role: 'sync_admin' } }),
 }))
 
 import QcRunSelectedControl from '@/views/workstation-v4/components/qc/QcRunSelectedControl.vue'

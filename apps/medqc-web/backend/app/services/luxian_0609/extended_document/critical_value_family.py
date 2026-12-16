@@ -437,6 +437,11 @@ async def _resolve_course_and_crisis_records(
                     explicitly_bound_keys.add(bound)
                     if not (structured and not body):
                         records[ref] = (bound, stamp, detail)
+                elif structured and not (first or actual):
+                    actions.append((ref, CriticalValueDisposition(
+                        event_key=bound, disposition_time=stamp,
+                    )))
+                    explicitly_bound_keys.add(bound)
                 elif structured and not body:
                     continue
                 elif structured or is_dedicated_heading:

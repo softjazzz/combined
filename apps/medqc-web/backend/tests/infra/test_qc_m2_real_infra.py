@@ -277,6 +277,7 @@ def test_publisher_kill_after_broker_confirm_republishes_after_lease_once(
 
 
 def test_worker_kill_after_claim_stale_scan_creates_successor(real_infra_spec):
+    """租约过期后 stale 扫描按无业务补跑契约终结旧任务，不自动派生补跑后继；独立新任务可正常执行完成。"""
     job_id, scope = new_job()
     _publish_actor(real_infra_spec, scope, job_id)
     process = spawn_actor(real_infra_spec, "worker-before", scope, job_id)
@@ -290,25 +291,24 @@ def test_worker_kill_after_claim_stale_scan_creates_successor(real_infra_spec):
         workspace=workspace,
         retry_delay_seconds=0,
     ).recover_stale_once(now=datetime.now(timezone.utc) + timedelta(minutes=10))
-    assert outcomes[job_id] is RecoveryOutcome.RETRY_SCHEDULED
+    assert outcomes[job_id] is RecoveryOutcome.TERMINAL_FAILURE
     dispatch = repo.get_dispatch(job_id)
     assert dispatch.generation == 1 and dispatch.status == "failed"
-    successor_id = json.loads(dispatch.recovery_scope_json)["retry_job_id"]
-    assert successor_id != job_id
-    successor = repo.get_dispatch(successor_id)
-    assert successor.generation == 1 and successor.status == "queued"
-    assert successor.failure_count == dispatch.failure_count + 1
-    assert successor.failure_budget == dispatch.failure_budget
-    assert [row["generation"] for row in outbox_rows(job_id)] == [1]
-    assert [row["generation"] for row in outbox_rows(successor_id)] == [1]
-    with SessionLocal.begin() as session:
-        session.execute(PROBE.insert().values(job_id=successor_id, stage="created", executions=0))
-    _publish_actor(real_infra_spec, scope, successor_id)
-    _worker_actor(real_infra_spec, scope, successor_id)
-    assert repo.get_job_status(successor_id) == "completed"
+    assert dispatch.last_failure_code == "worker_lease_expired"
     assert repo.get_job_status(job_id) == "failed"
-    assert probe(job_id)["executions"] == probe(successor_id)["executions"] == 1
-    assert canonical(successor_id)["job_id"] == successor_id
+    job_outbox = outbox_rows(job_id)
+    assert {row["target"] for row in job_outbox} == {"main", "dead"}
+    assert all(row["generation"] == 1 for row in job_outbox)
+    assert envelope_count(job_id) == 0
+
+    fresh_job_id, fresh_scope = new_job()
+    assert fresh_job_id != job_id
+    _publish_actor(real_infra_spec, fresh_scope, fresh_job_id)
+    _worker_actor(real_infra_spec, fresh_scope, fresh_job_id)
+    assert repo.get_job_status(fresh_job_id) == "completed"
+    assert repo.get_job_status(job_id) == "failed"
+    assert probe(job_id)["executions"] == probe(fresh_job_id)["executions"] == 1
+    assert canonical(fresh_job_id)["job_id"] == fresh_job_id
     assert envelope_count(job_id) == 0
 
 
@@ -346,18 +346,14 @@ def test_cancel_and_new_job_reject_old_attempt_late_write(real_infra_spec):
     assert envelope_count(job_id) == 0
     _kill_actor(process)
 
-    retried = workspace.retry_batch_job(
-        job_id=job_id,
-        created_by="synthetic-infra",
-        retry_delay_seconds=0,
-    )
-    assert retried["status"] == "queued"
-    assert retried["id"] != job_id
+    fresh_job_id, _fresh_scope = new_job()
+    assert fresh_job_id != job_id
+    assert repo.get_job_status(fresh_job_id) == "queued"
     assert repo.get_dispatch(job_id).generation == 1
-    assert repo.get_dispatch(retried["id"]).generation == 1
+    assert repo.get_dispatch(fresh_job_id).generation == 1
     assert complete(workspace, job_id, attempt, fixed_item()) is False
-    assert complete(workspace, retried["id"], attempt, fixed_item()) is False
-    assert envelope_count(job_id) == envelope_count(retried["id"]) == 0
+    assert complete(workspace, fresh_job_id, attempt, fixed_item()) is False
+    assert envelope_count(job_id) == envelope_count(fresh_job_id) == 0
 
 
 @pytest.mark.asyncio
@@ -478,24 +474,20 @@ def test_archive_and_retry_lock_competition_preserves_both_identities():
             now=future_now,
         )
 
-    def retry():
+    def create_independent():
         barrier.wait(timeout=10)
-        return workspace.retry_batch_job(
-            job_id=job_id,
-            created_by="synthetic-infra",
-            retry_delay_seconds=0,
-        )
+        fresh_job_id, _scope = new_job()
+        return fresh_job_id
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         archive_future = pool.submit(archive)
-        retry_future = pool.submit(retry)
+        create_future = pool.submit(create_independent)
         barrier.wait(timeout=10)
         archive_result = archive_future.result(timeout=20)
-        retry_result = retry_future.result(timeout=20)
+        successor_id = create_future.result(timeout=20)
 
     assert archive_result["archived_rows"] in {0, 1}
-    assert retry_result["status"] == "queued"
-    successor_id = retry_result["id"]
+    assert repo.get_job_status(successor_id) == "queued"
     assert successor_id != job_id
     assert repo.get_dispatch(job_id).generation == 1
     assert repo.get_dispatch(job_id).status == "canceled"
