@@ -141,11 +141,11 @@ def test_running_luxian_job_keeps_accepted_clients_after_global_config_reload():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("record_count", "sample_pool", "child", "expected_limit"), [
-    (0, False, False, 4),
-    (1, True, False, 4),
-    (2, True, False, 4),
-    (1, True, True, 4),
-    (1, False, False, 4),
+    (0, False, False, 8),
+    (1, True, False, 8),
+    (2, True, False, 8),
+    (1, True, True, 8),
+    (1, False, False, 8),
 ])
 async def test_formal_worker_isolates_real_service_before_reading_records(
     monkeypatch, record_count, sample_pool, child, expected_limit,
@@ -201,7 +201,7 @@ async def test_formal_worker_isolates_real_service_before_reading_records(
         isolated[0].luxian_0609_execution_concurrency.family_max_concurrency
         == expected_limit
     )
-    assert shared.client.family_max_concurrency == 4
+    assert shared.client.family_max_concurrency == 8
     assert workspace.job["status"] == "failed"
 
 

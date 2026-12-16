@@ -224,19 +224,19 @@ def test_luxian_family_concurrency_defaults_to_four_and_is_bounded(monkeypatch):
     _clear_env(monkeypatch)
     monkeypatch.setenv("JWT_SECRET", "test-secret")
 
-    assert Settings(_env_file=None).LUXIAN_0609_FAMILY_MAX_CONCURRENCY == 4
+    assert Settings(_env_file=None).LUXIAN_0609_FAMILY_MAX_CONCURRENCY == 8
 
     monkeypatch.setenv("LUXIAN_0609_FAMILY_MAX_CONCURRENCY", "1")
     assert Settings(_env_file=None).LUXIAN_0609_FAMILY_MAX_CONCURRENCY == 1
 
-    monkeypatch.setenv("LUXIAN_0609_FAMILY_MAX_CONCURRENCY", "4")
-    assert Settings(_env_file=None).LUXIAN_0609_FAMILY_MAX_CONCURRENCY == 4
+    monkeypatch.setenv("LUXIAN_0609_FAMILY_MAX_CONCURRENCY", "8")
+    assert Settings(_env_file=None).LUXIAN_0609_FAMILY_MAX_CONCURRENCY == 8
 
     monkeypatch.setenv("LUXIAN_0609_FAMILY_MAX_CONCURRENCY", "0")
     with pytest.raises(ValidationError):
         Settings(_env_file=None)
 
-    monkeypatch.setenv("LUXIAN_0609_FAMILY_MAX_CONCURRENCY", "5")
+    monkeypatch.setenv("LUXIAN_0609_FAMILY_MAX_CONCURRENCY", "9")
     with pytest.raises(ValidationError):
         Settings(_env_file=None)
 
@@ -246,7 +246,7 @@ def test_single_record_family_budget_defaults_to_eight_and_leaves_batch_unchange
     monkeypatch.setenv("JWT_SECRET", "test-secret")
     settings = Settings(_env_file=None)
     assert settings.LUXIAN_0609_SINGLE_RECORD_FAMILY_MAX_CONCURRENCY == 8
-    assert settings.LUXIAN_0609_FAMILY_MAX_CONCURRENCY == 4
+    assert settings.LUXIAN_0609_FAMILY_MAX_CONCURRENCY == 8
     monkeypatch.setenv("LUXIAN_0609_SINGLE_RECORD_FAMILY_MAX_CONCURRENCY", "6")
     assert Settings(_env_file=None).LUXIAN_0609_SINGLE_RECORD_FAMILY_MAX_CONCURRENCY == 6
     for invalid in ("0", "12"):
