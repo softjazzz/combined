@@ -19,6 +19,8 @@ export interface RoundSource {
   document_id: string
   title: string
   label?: string
+  source_id?: string
+  snippet?: string
   time: string
   table: string
   role?: 'current' | 'previous' | 'narrative' | 'followup'
@@ -84,10 +86,51 @@ export interface RoundFocus {
   remaining_critical_count?: number
 }
 
-export interface RoundAiChange {
-  summary: string
+export interface RoundAiCitation {
+  index: number
+  source_id: string
+  document_id: string
+  table: string
+  title: string
+  label: string
+  time: string
+  role?: string
+  snippet: string
+}
+
+export interface RoundAiProblem {
+  title: string
+  status: string
+  current_situation: string
+  change_summary?: string
+  bedside_check?: string
+  check_type?: string
+  evidence_quote?: string
   source_ids: string[]
   sources: RoundSource[]
+  citation_indices?: number[]
+  pinned_critical?: boolean
+}
+
+export interface RoundAiLabTrend {
+  name: string
+  specimen?: string
+  previous: string
+  current: string
+  delta: string
+  unit: string
+  flag?: string
+  reference?: string
+  time: string
+  document_id: string
+}
+
+export interface RoundAiChange {
+  summary: string
+  trend?: string
+  source_ids: string[]
+  sources: RoundSource[]
+  citation_indices?: number[]
 }
 
 export interface RoundAiPlanFollowup {
@@ -96,12 +139,14 @@ export interface RoundAiPlanFollowup {
   detail: string
   source_ids: string[]
   sources: RoundSource[]
+  citation_indices?: number[]
 }
 
 export interface RoundAiUnresolved {
   issue: string
   source_ids: string[]
   sources: RoundSource[]
+  citation_indices?: number[]
 }
 
 export interface RoundAiFocusItem {
@@ -109,14 +154,17 @@ export interface RoundAiFocusItem {
   reason: string
   source_ids: string[]
   sources: RoundSource[]
+  citation_indices?: number[]
   pinned_critical?: boolean
 }
 
 export interface RoundAiBedsideQuestion {
   question: string
   target: string
+  check_type?: string
   source_ids: string[]
   sources: RoundSource[]
+  citation_indices?: number[]
 }
 
 export type AiBriefingMode = 'auto' | 'deep' | 'fast'
@@ -127,14 +175,28 @@ export interface RoundAiBriefing {
   cache_hit?: boolean
   model?: string
   source_count?: number
+  requested_mode?: AiBriefingMode
   thinking_mode?: 'deep' | 'fast'
   thinking_reason?: string
   fallback_from_deep?: boolean
+  generated_at?: string
+  clinical_problems?: RoundAiProblem[]
+  citations?: RoundAiCitation[]
+  lab_trends?: RoundAiLabTrend[]
   clinical_changes: RoundAiChange[]
   plan_followup: RoundAiPlanFollowup[]
   unresolved_issues: RoundAiUnresolved[]
   round_focus: RoundAiFocusItem[]
   bedside_questions: RoundAiBedsideQuestion[]
+}
+
+// 查房后端时间统一为院内本地无时区 ISO 串（Asia/Shanghai），集中格式化避免重复切片与误按 UTC 偏移。
+export function formatWardRoundTime(iso?: string): string {
+  return iso ? iso.slice(0, 16).replace('T', ' ') : ''
+}
+
+export function formatWardRoundShortTime(iso?: string): string {
+  return iso ? iso.slice(5, 16).replace('T', ' ') : ''
 }
 
 // 院外复制仅允许固定标签、计数和受限格式的检验数值。文书正文、标题、编号和日期均不进入剪贴板。

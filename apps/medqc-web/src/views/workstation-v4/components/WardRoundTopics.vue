@@ -173,9 +173,8 @@ const lines = computed(() => {
 
 <style scoped>
 .topics {
-  margin-top: 16px;
-  padding-block: 14px;
-  border-block: 1px solid var(--mq-border);
+  padding: 16px 0 14px;
+  border-bottom: 1px solid var(--mq-border);
 }
 .heading,
 .choices {

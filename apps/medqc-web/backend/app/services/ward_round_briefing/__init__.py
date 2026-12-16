@@ -50,6 +50,23 @@ class MissingRound(ValueError):
 
 _NARRATIVE_TABLES = {*COURSES, *BEDSIDE_ONLY, "consultation_record", "nursing_record", "rescue_record"}
 _SIG_TAIL = re.compile(r"(?:记录医[师生]|主管医[师生]|主治医[师生]|住院医[师生]|医[师生])?签名[：:\s]*[\u4e00-\u9fff]{0,4}[。.]*$")
+_DATE_ONLY_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+_DISCHARGE_TIME_FIELDS = ("discharge_datetime", "discharge_time", "out_datetime", "discharge_date")
+
+
+def _parse_date_only(value: Any) -> date | None:
+    """仅解析精确到日期的出院字段（YYYY-MM-DD 或 date 对象），与精确时间戳严格区分。"""
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    if not isinstance(value, str):
+        return None
+    match = _DATE_ONLY_RE.fullmatch(value.strip())
+    if not match:
+        return None
+    try:
+        return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    except ValueError:
+        return None
 
 
 def _norm_body(text: str) -> str:
@@ -106,11 +123,50 @@ def build_brief_context(
         discharge_rows=[],
         allow_date_fallback=False,
     ).anchor_time
-    discharge = min(
+    reg_discharge = min(
         (t for r in registrations if (t := parse_time(first(r, "discharge_datetime", "discharge_time")))),
         default=None,
     )
-    end = min(discharge, now) if discharge else now
+    fallback_exact_discharge: datetime | None = None
+    fallback_date_only: date | None = None
+    if reg_discharge is None:
+        exact_candidates = [
+            t
+            for table_name in ("discharge_record", "mr")
+            for r in rows.get(table_name, [])
+            for field in _DISCHARGE_TIME_FIELDS
+            if (t := parse_time(r.get(field))) is not None and (admission is None or t >= admission)
+        ]
+        if exact_candidates:
+            fallback_exact_discharge = min(exact_candidates)
+        else:
+            date_candidates = [
+                d
+                for table_name in ("inpat_registration", "discharge_record", "mr")
+                for r in rows.get(table_name, [])
+                for field in _DISCHARGE_TIME_FIELDS
+                if (d := _parse_date_only(r.get(field))) is not None
+                and (admission is None or d >= admission.date())
+            ]
+            if date_candidates:
+                fallback_date_only = min(date_candidates)
+
+    exact_discharge = reg_discharge or fallback_exact_discharge
+    if exact_discharge is not None:
+        # 无论来自住院登记还是出院记录/病案首页，只要具备精确出院时间戳，一律严格以出院时间封顶
+        end = min(exact_discharge, now)
+        is_discharged = exact_discharge <= now
+    elif fallback_date_only is not None:
+        # 仅当所有来源都只精确到日期时，按出院当日结束封顶并显式记录回退语义
+        date_only_end = datetime(
+            fallback_date_only.year, fallback_date_only.month, fallback_date_only.day, 23, 59, 59
+        )
+        end = min(date_only_end, now)
+        is_discharged = fallback_date_only <= now.date()
+        gaps.append("出院时间仅精确到日期，已按出院当日结束封顶")
+    else:
+        end = now
+        is_discharged = False
     replay = bool(replay_at)
     target_ids: set[str] = set()
     target_bodies: dict[str, list[str]] = {}
@@ -229,7 +285,7 @@ def build_brief_context(
 
     alerts = deadlines(events, admission, end, gaps)
     mode: Literal["live", "discharged", "replay"] = (
-        "replay" if replay else ("discharged" if discharge and discharge <= now else "live")
+        "replay" if replay else ("discharged" if is_discharged else "live")
     )
     review_bundle = ReviewBundle(
         specialty=specialty,

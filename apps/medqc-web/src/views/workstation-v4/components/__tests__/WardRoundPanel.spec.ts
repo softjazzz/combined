@@ -479,7 +479,7 @@ describe('单病例查房', () => {
     const buttons = modeGroup.findAll('button')
     expect(buttons.map((b) => b.text().trim())).toEqual(['智能', '深度', '快速'])
     expect(buttons[0].attributes('aria-pressed')).toBe('true')
-    expect(aiSection.text()).toContain('快速模式')
+    expect(aiSection.text()).toContain('智能选择 · 本次采用快速分析')
     expect(aiSection.text()).toContain('检验·血红蛋白')
 
     // 切换至深度思考（默认走缓存，force_refresh=false）
@@ -492,6 +492,7 @@ describe('单病例查房', () => {
     await buttons[2].trigger('click')
     await flushPromises()
     expect(buttons[2].attributes('aria-pressed')).toBe('true')
+    expect(aiSection.text()).toContain('快速模式')
 
     // 点击重新提炼应保持当前选中的 fast 模式并带 force_refresh=true
     const refreshBtn = aiSection.findAll('header button').find((b) => b.text().includes('重新提炼'))
@@ -504,5 +505,303 @@ describe('单病例查房', () => {
     expect(aiCalls[1][1]).toMatchObject({ mode: 'deep', force_refresh: false })
     expect(aiCalls[2][1]).toMatchObject({ mode: 'fast', force_refresh: false })
     expect(aiCalls[3][1]).toMatchObject({ mode: 'fast', force_refresh: true })
+  })
+
+  it('以 POMR 临床问题卡与右侧病历原文联动高亮展示，支持 [1] 引用切换与检验趋势表', async () => {
+    post.mockImplementation((url: string) => {
+      if (url.endsWith('/ai-briefing')) {
+        return Promise.resolve(
+          response({
+            status: 'ready',
+            source_count: 4,
+            requested_mode: 'auto',
+            thinking_mode: 'fast',
+            thinking_reason: '常规快速模式',
+            generated_at: '2026-04-03T08:05:00',
+            clinical_problems: [
+              {
+                title: '压力性损伤与皮肤完整性',
+                status: '持续',
+                current_situation: '骶尾部Ⅱ期压力性损伤，伴挫皮',
+                change_summary: '分期维持Ⅱ期',
+                bedside_check: '查看敷料下皮肤有无新发破损',
+                check_type: '观察',
+                evidence_quote: '骶尾部Ⅱ期压力性损伤',
+                source_ids: ['N1'],
+                sources: [{ ...source, document_id: 'doc-round-1', title: '查房记录' }],
+                citation_indices: [1],
+              },
+            ],
+            citations: [
+              {
+                index: 1,
+                source_id: 'N1',
+                document_id: 'doc-round-1',
+                table: 'senior_course_record',
+                title: '副主任医师查房记录',
+                label: '副主任医师查房记录',
+                time: '2026-04-02T09:00:00',
+                snippet: '今日查体：骶尾部Ⅱ期压力性损伤，敷料干燥在位。',
+              },
+              {
+                index: 2,
+                source_id: 'L1',
+                document_id: 'lab-hb-2',
+                table: 'labtest_item_report',
+                title: '检验',
+                label: '检验·血红蛋白',
+                time: '2026-04-03T06:00:00',
+                snippet: '血红蛋白 98 g/L（前值 110）',
+              },
+            ],
+            lab_trends: [
+              {
+                name: '血红蛋白',
+                previous: '110',
+                current: '98',
+                delta: '-12',
+                unit: 'g/L',
+                flag: 'L',
+                time: '2026-04-03T06:00:00',
+                document_id: 'lab-hb-2',
+              },
+            ],
+            clinical_changes: [],
+            plan_followup: [],
+            unresolved_issues: [],
+            round_focus: [],
+            bedside_questions: [],
+          }),
+        )
+      }
+      return Promise.resolve(response({ status: 'ready', selection: 'local', questions: [] }))
+    })
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+    const aiSection = wrap.get('[aria-label="AI 查房前要点"]')
+    expect(aiSection.text()).toContain('智能选择 · 本次采用快速分析')
+    expect(aiSection.text()).toContain('压力性损伤与皮肤完整性')
+    expect(aiSection.text()).toContain('查看敷料下皮肤有无新发破损')
+    const evidencePane = aiSection.get('[aria-label="病历原文证据预览"]')
+    expect(evidencePane.text()).toContain('副主任医师查房记录')
+    expect(evidencePane.get('mark').text()).toBe('骶尾部Ⅱ期压力性损伤')
+    expect(evidencePane.text()).toContain('1 / 2')
+    await evidencePane.findAll('button').find((b) => b.text().includes('下一处'))!.trigger('click')
+    expect(evidencePane.text()).toContain('2 / 2')
+    expect(evidencePane.text()).toContain('检验·血红蛋白')
+    // 右侧仅保留右上角单一「查看完整病历」入口，并提供本页引用索引列表
+    expect(evidencePane.findAll('button').filter((b) => b.text().includes('查看完整病历'))).toHaveLength(1)
+    expect(evidencePane.get('[aria-label="本页引用索引"]').text()).toContain('副主任医师查房记录')
+    await evidencePane.get('.ai-src-btn').trigger('click')
+    expect(wrap.emitted('open-document')).toEqual([[{ documentId: 'lab-hb-2' }]])
+  })
+
+  it('同报告同时间不同检验项目生成独立引用与摘录，且旧格式不按数组下标错配并在历史模式统一文案', async () => {
+    get.mockResolvedValue(response({ ...data, mode: 'discharged' }))
+    const crpSrc = {
+      ...source,
+      source_id: 'L1',
+      document_id: 'lab-same-A',
+      time: '2026-04-03T06:00:00',
+      label: '检验·C反应蛋白',
+      snippet: 'C反应蛋白 91.6 mg/L（前值 52.9 mg/L）',
+    }
+    const hgbSrc = {
+      ...source,
+      source_id: 'L2',
+      document_id: 'lab-same-A',
+      time: '2026-04-03T06:00:00',
+      label: '检验·血红蛋白',
+      snippet: '血红蛋白 71 g/L（前值 64 g/L）',
+    }
+    const consultSrc = {
+      ...source,
+      source_id: 'N1',
+      table: 'consultation_record',
+      document_id: 'con-9',
+      time: '2026-04-02T18:00:00',
+      title: '会诊记录',
+      label: '会诊记录',
+      snippet: '血管外科会诊建议暂禁抗凝。',
+    }
+    post.mockImplementation((url: string) => {
+      if (url.endsWith('/ai-briefing')) {
+        return Promise.resolve(
+          response({
+            status: 'ready',
+            source_count: 3,
+            clinical_changes: [],
+            plan_followup: [],
+            unresolved_issues: [],
+            // 旧格式：round_focus 与 bedside_questions 顺序颠倒且含无法关联的独立追问
+            round_focus: [
+              {
+                title: '感染指标评估',
+                reason: 'CRP 升至 91.6 mg/L',
+                source_ids: ['L1'],
+                sources: [crpSrc],
+              },
+              {
+                title: '贫血趋势评估',
+                reason: '血红蛋白 71 g/L',
+                source_ids: ['L2'],
+                sources: [hgbSrc],
+              },
+            ],
+            bedside_questions: [
+              {
+                question: '询问有无黑便与头晕？',
+                target: '排查隐匿失血',
+                source_ids: ['L2'],
+                sources: [hgbSrc],
+              },
+              {
+                question: '核实抗凝暂停方案是否延续？',
+                target: '会诊落实',
+                source_ids: ['N1'],
+                sources: [consultSrc],
+              },
+            ],
+          }),
+        )
+      }
+      return Promise.resolve(response({ status: 'ready', selection: 'local', questions: [] }))
+    })
+
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+    const aiSection = wrap.get('[aria-label="AI 查房前要点"]')
+    const cards = aiSection.findAll('.wr-problem-card')
+    expect(cards).toHaveLength(2)
+
+    // P1-4：不能把 bedside_questions[0]（贫血追问）按数组下标错配到 round_focus[0]（感染指标）
+    expect(cards[0].text()).toContain('感染指标评估')
+    expect(cards[0].text()).not.toContain('询问有无黑便与头晕？')
+    expect(cards[1].text()).toContain('贫血趋势评估')
+    expect(cards[1].text()).toContain('询问有无黑便与头晕？')
+
+    // 无法可靠关联的会诊追问独立展示，且在历史只读模式下主卡与补充区文案统一为历史参考，不展示勾选框
+    expect(aiSection.findAll('input[type="checkbox"]')).toHaveLength(0)
+    expect(cards[0].text()).toContain('当时床旁核实（历史参考）')
+    const extraSec = aiSection.get('[aria-label="AI 个性化床旁追问"]')
+    expect(extraSec.text()).toContain('当时补充核实（历史参考）')
+    expect(extraSec.text()).toContain('核实抗凝暂停方案是否延续？')
+
+    // P1-3：同报告 lab-same-A 同时间两项检验生成独立引用 [1] 和 [2]，各自展示准确摘录
+    const evidencePane = aiSection.get('[aria-label="病历原文证据预览"]')
+    expect(evidencePane.text()).toContain('1 / 3')
+    expect(evidencePane.text()).toContain('C反应蛋白 91.6 mg/L')
+    expect(evidencePane.text()).not.toContain('血红蛋白 71 g/L')
+
+    await cards[1].trigger('click')
+    expect(evidencePane.text()).toContain('2 / 3')
+    expect(evidencePane.text()).toContain('血红蛋白 71 g/L')
+    expect(evidencePane.text()).not.toContain('C反应蛋白 91.6 mg/L')
+  })
+
+  it('旧格式追问目标与来源冲突时不回退错配，且同文案不同来源的未消费追问保留在补充核实区', async () => {
+    const s1 = { ...source, source_id: 'S1', document_id: 'doc-s1', label: '检验·C反应蛋白', snippet: 'CRP 195 mg/L' }
+    const s2 = { ...source, source_id: 'S2', document_id: 'doc-s2', label: '检验·血红蛋白', snippet: 'HGB 71 g/L' }
+    const s3 = {
+      ...source,
+      source_id: 'S3',
+      table: 'consultation_record',
+      document_id: 'doc-s3',
+      title: '会诊记录',
+      label: '会诊记录',
+      snippet: '会诊建议复查凝血功能。',
+    }
+    post.mockImplementation((url: string) => {
+      if (url.endsWith('/ai-briefing')) {
+        return Promise.resolve(
+          response({
+            status: 'ready',
+            source_count: 3,
+            clinical_changes: [],
+            plan_followup: [],
+            unresolved_issues: [],
+            round_focus: [
+              { title: '感染指标变化', reason: 'CRP 升高', source_ids: ['S1'], sources: [s1] },
+              { title: '贫血风险', reason: '血红蛋白偏低', source_ids: ['S2'], sources: [s2] },
+            ],
+            bedside_questions: [
+              // 正常配入 A
+              { question: '复查结果是否已回报？', target: '感染指标变化', source_ids: ['S1'], sources: [s1] },
+              // 明确指向 A 但来源属于 B -> 目标与来源冲突，禁止回退挂到 B
+              { question: '冲突追问：核查体温曲线？', target: '感染指标变化', source_ids: ['S2'], sources: [s2] },
+              // 与第 1 条追问文案完全相同，但来源为 S3 且未消费 -> 不得被按文本去重隐藏
+              { question: '复查结果是否已回报？', target: '会诊复核', source_ids: ['S3'], sources: [s3] },
+            ],
+          }),
+        )
+      }
+      return Promise.resolve(response({ status: 'ready', selection: 'local', questions: [] }))
+    })
+
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+    const aiSection = wrap.get('[aria-label="AI 查房前要点"]')
+    const cards = aiSection.findAll('.wr-problem-card')
+    expect(cards).toHaveLength(2)
+
+    // A 正常配入第 1 条追问；B 不得挂入冲突追问
+    expect(cards[0].text()).toContain('感染指标变化')
+    expect(cards[0].text()).toContain('复查结果是否已回报？')
+    expect(cards[1].text()).toContain('贫血风险')
+    expect(cards[1].text()).not.toContain('冲突追问：核查体温曲线？')
+
+    // 补充床旁核实区应保留 2 条独立追问：冲突追问 + 同文案不同来源的 S3 追问
+    const extraSec = aiSection.get('[aria-label="AI 个性化床旁追问"]')
+    expect(extraSec.text()).toContain('2 项')
+    expect(extraSec.text()).toContain('冲突追问：核查体温曲线？')
+    expect(extraSec.text()).toContain('复查结果是否已回报？')
+    expect(extraSec.text()).toContain('会诊复核')
+  })
+
+  it('POMR 模式下同文案不同来源的独立补充追问不被按问题文本误隐藏', async () => {
+    const s1 = { ...source, source_id: 'S1', document_id: 'doc-s1', label: '检验·C反应蛋白' }
+    const s3 = { ...source, source_id: 'S3', document_id: 'doc-s3', label: '会诊记录' }
+    post.mockImplementation((url: string) => {
+      if (url.endsWith('/ai-briefing')) {
+        return Promise.resolve(
+          response({
+            status: 'ready',
+            source_count: 2,
+            clinical_problems: [
+              {
+                title: '感染指标变化',
+                status: '加重',
+                current_situation: 'CRP 升高',
+                bedside_check: '复查结果是否已回报？',
+                check_type: '核对',
+                source_ids: ['S1'],
+                sources: [s1],
+                citation_indices: [1],
+              },
+            ],
+            citations: [
+              { index: 1, source_id: 'S1', document_id: 'doc-s1', table: 'labtest_item_report', title: '检验', label: '检验·C反应蛋白', time: '2026-04-03T06:00:00', snippet: 'CRP' },
+              { index: 2, source_id: 'S3', document_id: 'doc-s3', table: 'consultation_record', title: '会诊', label: '会诊记录', time: '2026-04-03T07:00:00', snippet: '会诊复查' },
+            ],
+            clinical_changes: [],
+            plan_followup: [],
+            unresolved_issues: [],
+            round_focus: [],
+            bedside_questions: [
+              { question: '复查结果是否已回报？', target: '感染指标变化', source_ids: ['S1'], sources: [s1], citation_indices: [1] },
+              { question: '复查结果是否已回报？', target: '会诊跟进', source_ids: ['S3'], sources: [s3], citation_indices: [2] },
+            ],
+          }),
+        )
+      }
+      return Promise.resolve(response({ status: 'ready', selection: 'local', questions: [] }))
+    })
+
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+    const extraSec = wrap.get('[aria-label="AI 个性化床旁追问"]')
+    expect(extraSec.text()).toContain('1 项')
+    expect(extraSec.text()).toContain('会诊跟进')
+    expect(extraSec.text()).toContain('[2]')
   })
 })

@@ -10,15 +10,15 @@
         @click="emit('open', source.document_id)"
       >
         {{ sourceLabel(source, i) }} ·
-        {{ source.time.slice(5, 16).replace('T', ' ') }}
+        {{ formatWardRoundShortTime(source.time) }}
       </button>
-      <span v-else>{{ sourceLabel(source, i) }} · {{ source.time.slice(5, 16).replace('T', ' ') }} ·
+      <span v-else>{{ sourceLabel(source, i) }} · {{ formatWardRoundShortTime(source.time) }} ·
         未提供原文编号</span>
     </template>
   </div>
 </template>
 <script setup lang="ts">
-import type { RoundFact, RoundSource } from '@/services/ward-round-service'
+import { formatWardRoundShortTime, type RoundFact, type RoundSource } from '@/services/ward-round-service'
 
 const props = defineProps<{ fact: RoundFact }>()
 const emit = defineEmits<{ open: [id: string] }>()
