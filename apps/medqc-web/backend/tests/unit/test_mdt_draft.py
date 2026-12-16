@@ -533,3 +533,23 @@ def test_p1_embedded_date_consult_aggregation_dx_dedupe_and_rule_punctuation():
     assert pcs[0].startswith("2026-05-31") and "骨科" in pcs[0]
     assert pcs[1].startswith("2026-06-01") and "王某" not in pcs[1] and "副主任医师" in pcs[1]
     assert pcs[2].startswith("2026-06-02") and "神经内科" in pcs[2]
+
+    # 3. 精确 staff_names 透传脱敏（支持复姓 4 字、少数民族及无职称写法）
+    raw2 = {
+        **raw,
+        "summary": [{"text": "经欧阳明珠副主任医师及阿依古丽查房评估后病情平稳。", "fact_ids": ["F001"]}],
+        "prior_consults": [
+            {"date": "2026-06-01", "dept": "中医科", "advice": "请阿依古丽会诊，欧阳明珠指示予中药调理", "fact_ids": ["F005"]},
+        ],
+    }
+    assembled2 = assemble(
+        raw2,
+        {"discussion_points": [{"text": "讨论问题"}], "departments": []},
+        {"anomalies": [], "rules": [{"rule_id": "R01"}]},
+        {},
+        facts,
+        staff_names=("欧阳明珠", "阿依古丽"),
+    )
+    assert "欧阳明珠" not in assembled2["summary"][0]["text"] and "副主任医师" in assembled2["summary"][0]["text"]
+    assert "阿依古丽" not in assembled2["summary"][0]["text"]
+    assert "欧阳明珠" not in assembled2["prior_consults"][0]["text"] and "阿依古丽" not in assembled2["prior_consults"][0]["text"]

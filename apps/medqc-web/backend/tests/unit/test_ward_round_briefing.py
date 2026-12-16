@@ -839,15 +839,19 @@ def test_p1_ward_round_billing_order_filter_and_pre_window_blood_culture_lookbac
             dict(order_id="o-bill-1", order_name="病房空调降温费(4人以上房间)", order_status="核实", prescribed_datetime=t_round + timedelta(hours=1), submit_datetime=t_round + timedelta(hours=1)),
             dict(order_id="o-bill-2", order_name="住院诊查费", order_status="核实", prescribed_datetime=t_round + timedelta(hours=1), submit_datetime=t_round + timedelta(hours=1)),
             dict(order_id="o-bill-3", order_name="四人间及以上多人间(29)", order_status="核实", prescribed_datetime=t_round + timedelta(hours=1), submit_datetime=t_round + timedelta(hours=1)),
-            dict(order_id="o-clin-1", order_name="持续低流量吸氧", order_status="核实", prescribed_datetime=t_round + timedelta(hours=1), submit_datetime=t_round + timedelta(hours=1)),
+            dict(order_id="o-mat-1", order_name="新型专用穿刺套包XYZ-99", order_type="材料", order_status="核实", prescribed_datetime=t_round + timedelta(hours=1), submit_datetime=t_round + timedelta(hours=1)),
+            dict(order_id="o-fee-1", order_name="租借费", order_type="其他", order_status="核实", prescribed_datetime=t_round + timedelta(hours=1), submit_datetime=t_round + timedelta(hours=1)),
+            dict(order_id="o-clin-other", order_name="今日出院", order_type="其他", order_status="核实", prescribed_datetime=t_round + timedelta(hours=1), submit_datetime=t_round + timedelta(hours=1)),
+            dict(order_id="o-clin-1", order_name="持续低流量吸氧", order_type="处置治疗", order_status="核实", prescribed_datetime=t_round + timedelta(hours=1), submit_datetime=t_round + timedelta(hours=1)),
         ],
     }
     monkeypatch.setattr("app.services.ward_round_briefing.load_rows", lambda case: (fake_rows, []))
     ctx = build_brief_context(("H1", "P1", "V1"), "round", now=t_end)
     rendered = render_brief(ctx)
     fact_texts = [f["text"] for f in rendered["facts"]]
-    assert not any(k in t for t in fact_texts for k in ("空调降温费", "诊查费", "多人间"))
+    assert not any(k in t for t in fact_texts for k in ("空调降温费", "诊查费", "多人间", "XYZ-99", "租借费"))
     assert any("持续低流量吸氧" in t for t in fact_texts)
+    assert any("今日出院" in t for t in fact_texts)
     assert any("外周血" in t and "大肠埃希菌" in t for t in fact_texts)
 
     pack, _ = build_ai_source_pack(ctx)

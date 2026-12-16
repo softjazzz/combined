@@ -280,8 +280,9 @@ def changes(
             if not display_name:
                 gaps.append(f"{LABELS[table]}部分记录缺少可展示内容")
                 continue
-            order_category = classify_order_category(display_name)
-            # 纯计费/床位/空调/诊查费及一次性耗材非药品医嘱直接过滤，避免污染左侧原始事实明细。
+            order_type = first(row, "order_type", "order_class", "item_class")
+            order_category = classify_order_category(display_name, order_type=order_type)
+            # 纯计费/床位/空调/诊查费及结构化材料/耗材非药品医嘱直接过滤，避免污染左侧原始事实明细。
             if table == "inpat_nondrug_order" and order_category == "consumable":
                 continue
             local_text = " · ".join(filter(None, (display_name, order_status)))

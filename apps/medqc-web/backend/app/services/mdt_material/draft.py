@@ -37,8 +37,20 @@ def _join_clauses(parts: list[str]) -> str:
     return "，".join(joined)
 
 
-def _scrub_physician_name(text: str) -> str:
-    return _PHYSICIAN_NAME_WITH_TITLE.sub("", text)
+def _scrub_physician_name(text: str, staff_names: tuple[str, ...] = ()) -> str:
+    """优先按本例已知签名/经治医师精确名单脱敏（兼容复姓/少数民族/无职称写法），再以职称正则兜底未签名提及。"""
+    cleaned = text
+    if staff_names:
+        ordered = sorted({str(n).strip() for n in staff_names if isinstance(n, str) and len(str(n).strip()) >= 2}, key=len, reverse=True)
+        for name in ordered:
+            if name not in cleaned:
+                continue
+            esc = re.escape(name)
+            # 紧跟职称时仅去姓名保留职称（如“王某副主任医师”→“副主任医师”）；否则替换为“相关医师”。
+            cleaned = re.sub(rf"{esc}(?={_DOCTOR_TITLE}|医[师生]|主任|教授|护士)", "", cleaned)
+            cleaned = re.sub(rf"({_DOCTOR_TITLE}|医[师生]|主任|教授)\s*{esc}", r"\1", cleaned)
+            cleaned = re.sub(rf"{esc}", "相关医师", cleaned)
+    return _PHYSICIAN_NAME_WITH_TITLE.sub("", cleaned)
 
 
 def _diagnosis_norm(text: str) -> str:
@@ -89,7 +101,12 @@ def _dedupe_diagnoses(items: list[dict], facts: list[dict]) -> list[dict]:
     return deduped
 
 
-def _reconcile_prior_consults(items: list[dict], facts: list[dict]) -> list[dict]:
+def _reconcile_prior_consults(
+    items: list[dict],
+    facts: list[dict],
+    *,
+    staff_names: tuple[str, ...] = (),
+) -> list[dict]:
     """按会诊文书聚合去重、修正日期漂移、剥离医师姓名并补齐遗漏的截止前会诊。"""
     fact_by_id = {f["fact_id"]: f for f in facts if isinstance(f, dict) and f.get("fact_id")}
     consult_facts_by_doc: dict[str, list[dict]] = {}
@@ -101,7 +118,7 @@ def _reconcile_prior_consults(items: list[dict], facts: list[dict]) -> list[dict
     doc_to_idx: dict[str, int] = {}
 
     for entry in items:
-        entry = {**entry, "text": _scrub_physician_name(entry["text"])}
+        entry = {**entry, "text": _scrub_physician_name(entry["text"], staff_names)}
         ref_facts = [fact_by_id[fid] for fid in entry["fact_ids"] if fid in fact_by_id]
         # 若所引全部事实来自同一天，修正模型写偏的句首日期。
         ref_dates = list(dict.fromkeys(str(f.get("date") or "") for f in ref_facts if f.get("date")))
@@ -138,7 +155,7 @@ def _reconcile_prior_consults(items: list[dict], facts: list[dict]) -> list[dict
         parts: list[str] = []
         used_ids: list[str] = []
         for f in doc_facts:
-            q = _scrub_physician_name(clean(f.get("quote")))
+            q = _scrub_physician_name(clean(f.get("quote")), staff_names)
             if not q or q in parts:
                 continue
             if parts and sum(len(p) for p in parts) + len(q) > 95:
@@ -332,7 +349,14 @@ def add_focus(draft: dict, raw: dict, allowed: dict, *, missing_refs=None, focus
 
 
 def assemble(
-    raw: dict, inputs: dict, nominations: dict, checklist: dict, facts: list[dict], *, focus_matches=None
+    raw: dict,
+    inputs: dict,
+    nominations: dict,
+    checklist: dict,
+    facts: list[dict],
+    *,
+    focus_matches=None,
+    staff_names: tuple[str, ...] = (),
 ) -> dict:
     if not isinstance(raw, dict) or not raw:
         raise DraftError("empty_draft")
@@ -352,7 +376,9 @@ def assemble(
         ]
     # 不让成稿遗漏已经抽取的诊断，同时合并重复诊断避免冗余审阅。
     result["diagnoses"] = _dedupe_diagnoses(result["diagnoses"], facts)
-    result["prior_consults"] = _reconcile_prior_consults(result["prior_consults"], facts)
+    result["prior_consults"] = _reconcile_prior_consults(
+        result["prior_consults"], facts, staff_names=staff_names
+    )
     if not result["treatment"]:
         result["treatment"] = [
             sentence({"text": f["quote"], "fact_ids": [f["fact_id"]]}, f"tx-{i}")
@@ -364,6 +390,10 @@ def assemble(
     result["rule_hints"] = _responses(raw, nominations["rules"], "rule_hints", "rule", "applicable")
     result["dept_focus"] = [{"dept": d, "items": []} for d in dict.fromkeys(inputs["departments"])]
     add_focus(result, raw, checklist, focus_matches=focus_matches)
+    if staff_names:
+        for sec, blk in blocks(result):
+            if sec != "diagnoses":
+                blk["text"] = _scrub_physician_name(blk["text"], staff_names)
     return result
 
 

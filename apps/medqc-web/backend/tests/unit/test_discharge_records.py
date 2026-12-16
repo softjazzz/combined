@@ -1553,3 +1553,25 @@ def test_p1_discharge_anemia_hb_consistency_and_transfer_mr_surgery_events(case)
     assert ("手术", "mr_surgery") in events
     # BiPAP 无创通气不强行标为必录手术事件
     assert sum(1 for ev, dt in events if dt == "mr_surgery") == 1
+
+    # 3. 入院情况 D1 专用材料隔离 + 动态 D1 vs D2+ 未来信息倒灌检测
+    from app.services.discharge_record_gen.draft import _check_entry_future_leak
+    from app.services.discharge_record_gen.qwen import build_flash_c_payload
+
+    payload = build_flash_c_payload(
+        case, draft, identities=(), patient_names=("模拟对象",), staff_names=()
+    )
+    assert "入院情况专用材料" in payload and payload["入院情况专用材料"] == payload["病历材料"]["D1"]
+    leaks = _check_entry_future_leak(
+        "患者因发热2天入院，骶尾部可见Ⅰ期压力性损伤，合并肺栓塞。",
+        "主诉：发热2天。入院查体：神志清楚，双肺呼吸音粗。",
+        [(5, "住院第5天复查CT提示肺栓塞。"), (20, "第20天查体见骶尾部1期压力性损伤。")],
+    )
+    assert any("压力性损伤" in msg and "第20天" in msg for msg in leaks)
+    assert any("肺栓塞" in msg and "第5天" in msg for msg in leaks)
+    # D1 已有的主诉/体征不得误报
+    assert _check_entry_future_leak(
+        "患者因发热2天入院，查体神志清楚，双肺呼吸音粗。",
+        "主诉：发热2天。入院查体：神志清楚，双肺呼吸音粗。",
+        [(20, "第20天查体见骶尾部1期压力性损伤。")],
+    ) == []

@@ -280,6 +280,7 @@ async def generate_draft(
     progress=None,
     stats=None,
     critic_shadow: bool | None = None,
+    staff_names: tuple[str, ...] = (),
 ):
     """返回仅可保存为草稿的四组数据。调用者负责队列、授权和带租约的最终写入。"""
     started = monotonic()
@@ -329,7 +330,13 @@ async def generate_draft(
         "nominations": _candidates(nominations, facts, structured),
     }
     draft = assemble(
-        await generate("draft", model_input), inputs, nominations, checklist, facts, focus_matches=matches
+        await generate("draft", model_input),
+        inputs,
+        nominations,
+        checklist,
+        facts,
+        focus_matches=matches,
+        staff_names=staff_names,
     )
     await report("S6", 82)
     missing = _missing(draft, matches)
