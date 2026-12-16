@@ -49,7 +49,7 @@ _LABELLED_SEX = r"性别[ \t]*[:：]?[ \t]*[男女](?=[\s，,、；;。\"}]|$)"
 # 无性别/年龄锚点且仅跟“因”的句式（如“患者高热，因...”与“患者孙小红，因...”）在脱敏阶段不盲猜，
 # 交由发送前护栏在缺少已知中文姓名上下文时 fail-closed 拦截。
 _PATIENT_INTRO = re.compile(
-    rf"(?P<label>(?:患者|病人|患儿)\s*)"
+    rf"(?P<label>(?:患者|病人|患儿)[ \t]*[，,：:]?[ \t]*)"
     rf"(?P<value>{_COMMON_SURNAME}[\u4e00-\u9fff·]{{1,3}})"
     rf"(?=\s*[，,、]\s*(?:{_LABELLED_SEX}|男|女|年龄|\d{{1,3}}\s*岁))"
 )
@@ -79,8 +79,8 @@ _DEMOGRAPHIC_NAME = re.compile(
     + _DEMOGRAPHIC_FOLLOW,
     flags=re.MULTILINE,
 )
-# 无“患者”字样的人口学介绍（“某某，男，79岁”）也需取已知身份辅助识别。
-_DEMOGRAPHIC_HINT = re.compile(r"[，,、][ \t]*[男女][ \t]*[，,、]")
+# 无“患者”字样的人口学介绍（“某某，男，79岁”或“某某，70岁，女”）也需取已知身份辅助识别。
+_DEMOGRAPHIC_HINT = re.compile(r"[，,、][ \t]*(?:[男女]|\d{1,3}[ \t]*岁)[ \t]*[，,、]")
 _CONTACT_NAME = re.compile(
     rf"(?P<label>(?:联系人|家属)(?:姓名)?[ \t]*[:：][ \t]*)"
     rf"(?P<value>{_PERSON_NAME})"
@@ -185,7 +185,7 @@ def redact_luxian_0609_patient_privacy(
     name_patterns = (_PATIENT_NAME_LABEL, _PATIENT_INTRO, _DEMOGRAPHIC_NAME)
     if known_names:
         known_intro = re.compile(
-            r"(?P<label>(?:患者|病人|患儿)\s*)"
+            r"(?P<label>(?:患者|病人|患儿)[ \t]*[，,：:]?[ \t]*)"
             + r"(?P<value>" + "|".join(known_names) + r")(?=[\s，,、；;。]|因|$)"
         )
         # 已知姓名出现在句首/冒号后并紧跟性别、年龄（如“新建S章节:某某，男，79岁”），

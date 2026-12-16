@@ -122,6 +122,7 @@ class Draft:
     originals: list
     d1_corpus: str = field(default="", repr=False)
     post_d1_docs: list = field(default_factory=list, repr=False)
+    has_in_stay_pathology_dx: bool = field(default=True, repr=False)
 
     def assemble_fields(self, *, narrative_overrides=None, selection=None, edits=None, advice_admission=None):
         """统一装配七栏正文与本地权威字段，确保模型草稿与本地摘录共享同一诊断/带药/锁定口径。"""
@@ -218,6 +219,7 @@ class Draft:
                 errors.append(item["note"])
         errors.extend(_check_anemia_hb_consistency(values))
         errors.extend(_check_entry_future_leak(values.get("entry", ""), self.d1_corpus, self.post_d1_docs))
+        errors.extend(_check_pathology_back_inference(values, self.has_in_stay_pathology_dx))
         for original in self.originals:
             compact = re.sub(r"\s", "", original)
             if len(compact) >= 80 and any(compact in re.sub(r"\s", "", values[k]) for k in ("entry", "course")):
@@ -347,6 +349,56 @@ def _check_entry_future_leak(
                 f"入院情况提及「{term}」，但入院当日（D1）文书未见记载、首次出现于住院第{first_day}天病程，疑似后期信息倒灌，请核删或移至诊疗经过/出院情况"
             )
     return list(dict.fromkeys(issues))
+
+
+_PATHOLOGY_PENDING_RE = re.compile(r"未见|尚未|待回报|待出|未回报|未回|未出|送检(?:病理|病检)?待")
+_IN_STAY_PATHOLOGY_DX_RE = re.compile(
+    r"(?:病理|病检)(?:诊断|回报|结果|提示|示|证实|考虑)(?:为|示|提示|[：:])?[^，,。；;\n]{0,16}"
+    r"(?:癌|瘤|肉瘤|恶性|良性|增生|炎症|结核|病变|阳性|阴性|腺|鳞|分化|浸润|转移)"
+)
+_CLAIM_PATHOLOGY_CONFIRMED_RE = re.compile(
+    r"(?:病理|病检|活检病理)(?:回报|结果|诊断|证实)[^，,。；;\n]{0,14}(?:确诊|证实|明确诊断|提示为|示为|诊断为)"
+)
+
+
+def _detect_in_stay_pathology_dx(dated_docs) -> bool:
+    """判断本次住院有效在窗材料中是否实际存在正式病理诊断或镜下结论（排除仅肉眼所见/空诊断）。"""
+    for _, _, doc in dated_docs:
+        kind = str(doc.get("document_type") or "")
+        raw = doc.get("raw") if isinstance(doc.get("raw"), dict) else {}
+        if kind == "pathology_exam_report":
+            dx = str(raw.get("diagnosis") or "").strip()
+            micro = str(raw.get("microscope_findings") or "").strip()
+            if (dx and not _PATHOLOGY_PENDING_RE.search(dx)) or (micro and not _PATHOLOGY_PENDING_RE.search(micro)):
+                return True
+            continue
+        body = str(doc.get("content") or "")
+        if not body or ("病理" not in body and "病检" not in body):
+            continue
+        for sent in re.split(r"[。！？；;\n]+", body):
+            if _IN_STAY_PATHOLOGY_DX_RE.search(sent) and not _PATHOLOGY_PENDING_RE.search(sent):
+                return True
+    return False
+
+
+def _check_pathology_back_inference(values: dict[str, str], has_in_stay_pathology_dx: bool) -> list[str]:
+    """住院期内未见正式病理诊断回报时，拦截模型根据晚发出院诊断倒推的“病理回报确诊”表述。"""
+    if has_in_stay_pathology_dx:
+        return []
+    issues: list[str] = []
+    for key in ("course", "condition"):
+        text = str(values.get(key) or "")
+        if not text:
+            continue
+        for sent in re.split(r"[。！？；;\n]+", text):
+            if _CLAIM_PATHOLOGY_CONFIRMED_RE.search(sent) and not _PATHOLOGY_PENDING_RE.search(sent):
+                issues.append(
+                    "诊疗经过或出院情况提及病理回报确诊，但本次住院期内未见正式病理诊断回报，疑似根据出院诊断倒推，请核对病理回报时间"
+                )
+                break
+    return list(dict.fromkeys(issues))
+
+
 def prepare(material: Material) -> Draft:
     reg, page = material.registration, material.frontpage
     diagnoses = [r for r in material.diagnoses if valid(r)]
@@ -424,7 +476,16 @@ def prepare(material: Material) -> Draft:
         else:
             post_d1_docs.append((day, _norm_leak_text(body)))
     post_d1_docs.sort(key=lambda pair: pair[0])
-    draft = Draft(meta, direct, facts, originals, d1_corpus="\n".join(d1_parts), post_d1_docs=post_d1_docs)
+    has_in_stay_pathology_dx = _detect_in_stay_pathology_dx(evidence.get("dated_docs", ()))
+    draft = Draft(
+        meta,
+        direct,
+        facts,
+        originals,
+        d1_corpus="\n".join(d1_parts),
+        post_d1_docs=post_d1_docs,
+        has_in_stay_pathology_dx=has_in_stay_pathology_dx,
+    )
     # 绑定所有实际参与起草、自检和审核的有效在窗非目标文书、结构化列与处方/诊断来源，
     # 排除目标出院记录及作废/超窗文书，确保任意有效输入变更都会使旧版本与审核失效。
     def canonical(rows):

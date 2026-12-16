@@ -141,7 +141,7 @@ def read_case(
             sources,
             nominations,
             privacy,
-            _staff_names(payload["documents"]) if for_export else (),
+            _staff_names(payload["documents"]) if (for_model or for_export) else (),
         )
     except (HTTPException, PrivacyBlocked):
         raise
