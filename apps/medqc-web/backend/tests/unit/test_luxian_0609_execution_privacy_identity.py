@@ -145,3 +145,48 @@ def test_empty_context_does_not_claim_identity_check_passed():
 
 def test_legacy_no_snapshot_still_has_explicit_case_identity():
     assert set(build_luxian_0609_identity_provider(institute_id="I", patient_id="P", visit_id="V")()) == {"I", "P", "V"}
+
+
+def test_frozen_material_rows_reuse_extracted_identities_while_preserving_read_checks(monkeypatch):
+    session = session_for(
+        {
+            "first_course_record": [
+                {"document_id": f"DOC-{i}", "name": "合成患者甲", "record_content": "正文"}
+                for i in range(20)
+            ]
+        }
+    )
+    payload = {"patient_name": "载荷甲"}
+    provider = build_luxian_0609_identity_provider(
+        institute_id="INST-A",
+        patient_id="PAT-A",
+        visit_id="VIS-A",
+        evidence_payload=payload,
+        snapshot=session.snapshot,
+        materials=session.materials,
+    )
+    read_calls = 0
+    orig_identity_rows = Luxian0609EvidenceMaterialStore.identity_document_rows
+
+    def counted_identity_rows(self, source_key, *, snapshot):
+        nonlocal read_calls
+        if self is session.materials:
+            read_calls += 1
+        return orig_identity_rows(self, source_key, snapshot=snapshot)
+
+    monkeypatch.setattr(Luxian0609EvidenceMaterialStore, "identity_document_rows", counted_identity_rows)
+    first = set(provider())
+    assert {"合成患者甲", "载荷甲", "INST-A", "PAT-A", "VIS-A"} <= first
+    calls_after_first = read_calls
+    # 可变 evidence_payload 仍每次实时生效，同时不可变 materials 仍触发读校验但不再逐行重扫。
+    payload["patient_name"] = "载荷乙"
+    second = set(provider())
+    assert "载荷乙" in second and "载荷甲" not in second and "合成患者甲" in second
+    assert read_calls == calls_after_first * 2
+
+    def broken(self, source_key, *, snapshot):
+        raise RuntimeError("store broken")
+
+    monkeypatch.setattr(Luxian0609EvidenceMaterialStore, "identity_document_rows", broken)
+    with pytest.raises(PrivacyIdentityContextUnavailable):
+        provider()

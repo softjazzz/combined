@@ -638,23 +638,48 @@ def enrich_customer_evidence(
                 "字段级依据" if source_type == "presurg_discussion" else "文书级依据"
             )
         enriched_rows.append(evidence)
-    return [redact_evidence_excerpt(row) for row in enriched_rows]
-
-
-def redact_evidence_text(text: str) -> str:
-    """身份上下文故障时一律不交付摘录，包括不含患者标签的文本。"""
+    if not any(isinstance(row, Mapping) and isinstance(row.get("evidence_excerpt"), str) for row in enriched_rows):
+        return enriched_rows
     try:
-        identities = current_luxian_0609_redaction_identities()
+        batch_identities: tuple[str, ...] | None = tuple(current_luxian_0609_redaction_identities())
+    except PrivacyIdentityContextError:
+        batch_identities = None
+    return [redact_evidence_excerpt(row, identity_values=batch_identities) for row in enriched_rows]
+
+
+def redact_evidence_text(
+    text: str,
+    *,
+    identity_values: Sequence[str] | None = None,
+    _identity_failed: bool = False,
+) -> str:
+    """身份上下文故障时一律不交付摘录，包括不含患者标签的文本。"""
+    if _identity_failed:
+        return ""
+    try:
+        identities = (
+            identity_values
+            if identity_values is not None
+            else current_luxian_0609_redaction_identities()
+        )
         return redact_luxian_0609_patient_privacy(text, identity_values=identities)
     except PrivacyIdentityContextError:
         return ""
 
 
-def redact_evidence_excerpt(row: Any) -> Any:
+_UNSET_IDENTITIES = object()
+
+
+def redact_evidence_excerpt(row: Any, *, identity_values: Any = _UNSET_IDENTITIES) -> Any:
     """显示、保存和旧摘要读回使用同一脱敏方式，不修改原始证据或文书定位。"""
     if not isinstance(row, Mapping) or not isinstance(row.get("evidence_excerpt"), str):
         return row
-    masked = redact_evidence_text(row["evidence_excerpt"])
+    if identity_values is _UNSET_IDENTITIES:
+        masked = redact_evidence_text(row["evidence_excerpt"])
+    elif identity_values is None:
+        masked = ""
+    else:
+        masked = redact_evidence_text(row["evidence_excerpt"], identity_values=identity_values)
     if not masked:
         return {key: value for key, value in row.items() if key not in {"evidence_excerpt", "excerpt_kind"}}
     return {**row, "evidence_excerpt": masked}
