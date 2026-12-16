@@ -10,6 +10,8 @@ from app.services.luxian_0609.native_surgery_document_execution import execute_l
 from app.services.luxian_0609.native_surgery_gate_execution import execute_luxian_0609_native_surgery_gate_rules
 from test_luxian_0609_death_record_timeliness import saved_roundtrip
 
+pytestmark = pytest.mark.asyncio
+
 DISCUSSION = "LX0609-04-01-02"
 LYMPH = "LX0609-04-02-03"
 CONSENT = "LX0609-11-02-01"

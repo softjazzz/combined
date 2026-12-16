@@ -60,7 +60,7 @@ def test_loaded_runtime_proof_compares_real_loaded_functions(tmp_path, monkeypat
     marker.write_text(json.dumps({"protocol": "medqc-p0-chain-v1", "source_sha256": {}}), encoding="utf8")
     monkeypatch.setattr(p0_runtime, "__file__", str(fake_source))
     proof = p0_runtime.loaded_p0_proof()
-    assert proof["loaded_equals_disk"] is True and proof["recovery_supported"] is True
+    assert proof["loaded_equals_disk"] is True and proof["recovery_supported"] is False
     marker.write_text(json.dumps({"protocol": "invalid", "source_sha256": {}}), encoding="utf8")
     assert p0_runtime.loaded_p0_proof()["loaded_equals_disk"] is False
 
@@ -69,14 +69,15 @@ def test_formal_release_proof_needs_no_patch_marker(tmp_path, monkeypatch):
     import inspect
     from app.services.custom_qc_workspace_service import CustomQCWorkspaceService
     from app.services.qc_workspace import p0_runtime
-    # 正式执行方法带计时包装；发布校验必须穿透包装并保留补跑能力识别。
+    # 正式执行方法带计时包装。发布校验仍须穿透包装，确认没有旧版原任务补跑入口。
     wrapped = CustomQCWorkspaceService.complete_batch_job
     assert inspect.unwrap(wrapped) is not wrapped
+    assert "recovery_baseline" not in inspect.signature(wrapped).parameters
     fake_source = tmp_path / "app/services/qc_workspace/p0_runtime.py"
     monkeypatch.setattr(p0_runtime, "__file__", str(fake_source))
     assert p0_runtime.loaded_p0_proof() is None
     proof = p0_runtime.loaded_p0_proof(release_identity={"available": True})
-    assert proof["loaded_equals_disk"] is True and proof["recovery_supported"] is True
+    assert proof["loaded_equals_disk"] is True and proof["recovery_supported"] is False
 
 
 def test_release_proof_still_detects_changed_business_body(tmp_path, monkeypatch):

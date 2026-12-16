@@ -847,7 +847,7 @@ def test_data_gap_completion_preserves_more_precise_existing_details():
     assert result["missing_fields"] == ["危急值标志"]
     assert result["customer_message"] == "缺少检验结果明细中的危急值标志，暂时无法核对。"
     assert result["data_gap_details"]["availability"] == "unavailable"
-    assert result["data_gap_details"]["reason_label"] == "关键字段缺失"
+    assert result["data_gap_details"]["reason_label"] == "检验项目危急值标志不明确"
 
 
 def test_data_gap_completion_does_not_overwrite_rule_specific_detail_fields():

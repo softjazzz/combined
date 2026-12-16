@@ -57,8 +57,10 @@ async def test_uncertain_resolution_retains_exact_source_row_without_prompt_coor
     resolver = MalignancyFactResolver(client)
     resolution = await resolver.resolve(sources)
     assert resolution.uncertain_rows == ((source, rows[1]),)
-    assert resolution.uncertain_rows[0][1] is rows[1]
+    assert resolution.uncertain_rows[0][1] is not rows[1]
     assert await resolver.resolve(sources) is resolution
+    rows[1]["diagnosis_name"] = "调用者改写源行"
+    assert resolution.uncertain_rows[0][1]["diagnosis_name"] == "合成性质待定诊断"
     assert resolver.claim_usage().llm_call_count == 1
     assert resolver.claim_usage().llm_call_count == 0
     assert len(client.prompts) == 1
@@ -195,6 +197,12 @@ async def test_027_explicit_suspicion_stays_data_gap_with_uncertain_facts(source
     )
     decision = result.decisions[0]
     assert (decision.applicability.value, decision.reason_code) == ("applicable", "required_field_missing")
+    # 两行有相同文书编号，仅第二行由 D02 标记为未决。回绑时必须精确到诊断行。
+    expected = tuple(
+        ref for ref, row in session.materials.document_rows(source, snapshot=session.snapshot)
+        if row["diagnosis_name"] == "合成普通诊断"
+    )
+    assert len(expected) == 1 and decision.fact_refs == expected
     # M17：恢复携带「恶性性质未决」事实，客户才能看到未决可疑线索。
     facts = dict(result.customer_display_facts)
     assert set(facts) == {"LX0609-08-01-04"}

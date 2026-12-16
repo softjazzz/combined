@@ -192,6 +192,26 @@ describe('QcResultFeedbackControl', () => {
 })
 
 describe('useQcResultFeedback', () => {
+  it('非演示任务的反馈 404 不影响已读结果，切换到可反馈任务后重新启用', async () => {
+    useAuthStoreMock.mockReturnValue({ user: { id: 'sync-test' }, userRoles: ['sync_admin'] })
+    getFeedbackMock.mockResolvedValueOnce({ success: false, status: 404 })
+    const host = defineComponent({
+      props: { job: { type: String, required: true } },
+      setup(props) {
+        const state = useQcResultFeedback(() => props.job, 'rec_demo')
+        return () => h('div', [state.error.value, state.isEnabled.value ? 'enabled' : 'disabled'])
+      },
+    })
+    const wrapper = mount(host, { props: { job: 'personal' } })
+    await flushPromises()
+    expect(wrapper.text()).toBe('disabled')
+    await wrapper.setProps({ job: 'demo' })
+    await flushPromises()
+    expect(wrapper.text()).toBe('enabled')
+    expect(getFeedbackMock).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
   it('只为精确演示账号加载一次病历反馈，错误不回显用户说明', async () => {
     getFeedbackMock.mockResolvedValue({
       success: false,

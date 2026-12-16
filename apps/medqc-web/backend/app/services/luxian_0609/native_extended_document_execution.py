@@ -69,11 +69,24 @@ from .extended_document.antimicrobial_action_extraction import (
 )
 from .extended_document.transfusion_performance_extraction import extract_transfusion_performance
 from .transfusion_course_presence import classify_transfusion_course_records, select_transfusion_course_candidates
-from .extended_document.physician_handoff import evaluate_physician_handoff
+from .extended_document.physician_handoff import (
+    collect_ambiguous_daily_course_candidates,
+    evaluate_physician_handoff,
+    routine_daily_course_rows,
+    sample_has_stable_daily_signatures,
+)
+from .extended_document.physician_handoff_llm import (
+    classify_non_routine_daily_courses,
+)
 from .extended_document.rule_076 import death_time_from_body, evaluate_rule_076
 from .extended_document.shared import _clean, _parse_datetime, _row_time, row_time_upper_bound
 from .extended_document.transfer_documentation import (
     evaluate_transfer_documentation,
+    evaluate_transfer_documentation_with_plan,
+    prepare_transfer_llm_association_inputs,
+)
+from .extended_document.transfer_llm_association import (
+    run_transfer_llm_association,
 )
 from .extended_document_critical_value import CRITICAL_VALUE_RULE_IDS
 from .extended_document.antimicrobial_family import (
@@ -95,6 +108,7 @@ from .extended_document.postoperative_family import (
     POSTOPERATIVE_RULE_IDS,
     execute_postoperative_family,
 )
+from ..material_review import material_review_active
 from .extended_document.family_runtime import (
     ALIVE_DISCHARGE_MARKERS as _ALIVE_DISCHARGE_MARKERS,
     DEATH_MARKERS as _DEATH_MARKERS,
@@ -205,14 +219,6 @@ _DEATH_RECORD_METADATA_FIELDS = (
     "treatment_course",
 )
 _LX0609_HOSPITAL_TIMEZONE = ZoneInfo("Asia/Shanghai")
-
-
-def _has_source_observation(
-    snapshot: Luxian0609EvidenceSnapshot,
-    source_key: str,
-) -> bool:
-    normalized = str(source_key or "").strip().lower()
-    return any(observation.source_key == normalized for observation in snapshot.observations)
 
 
 def _latest_written_diagnosis_version(
@@ -675,6 +681,7 @@ async def _execute_extended_document_group(
     invasive_extractions: list[Any] = []
     transfusion_performance_extraction = None
     transfusion_course_extraction = None
+    handoff_course_classification = None
     requested = tuple(
         dict.fromkeys(
             str(item or "").strip().upper()
@@ -869,6 +876,11 @@ async def _execute_extended_document_group(
         if "LX0609-10-03-01" in selected
         else ((), "")
     )
+    rescue_rows, rescue_error = (
+        _source_rows(evidence_materials, "rescue_record", cache=group_source_cache)
+        if "LX0609-10-03-01" in selected
+        else ((), "")
+    )
     diagnosis_rows, diagnosis_error = _source_rows(
         evidence_materials, "diagnosis", cache=group_source_cache
     )
@@ -902,6 +914,35 @@ async def _execute_extended_document_group(
     ):
         # 本次住院存在，死亡/出院三类权威来源均已完整读取且无死亡事实。
         death_state = "absent"
+    # 只看普通出院的正向凭据。死亡讨论可阻止错误排除，但不能充当死亡记录或死亡时刻。
+    death_rules = {"LX0609-09-02-01", "LX0609-04-02-06", "LX0609-04-02-08", "LX0609-04-02-09"}
+    ordinary_refs: tuple[str, ...] = ()
+    death_fallback_outcome = None
+    if (
+        material_review_active() and death_rules.intersection(selected)
+        and death_state == "absent" and not discussion_rows
+        and not (death_error or discussion_error or registration_error or discharge_error)
+    ):
+        from .affirmative_applicability_evidence import inspect_ordinary_discharge_refs
+
+        ordinary_check = inspect_ordinary_discharge_refs(evidence_snapshot, evidence_materials)
+        if ordinary_check.refs and not ordinary_check.needs_alive_semantics:
+            ordinary_refs = ordinary_check.refs
+        elif (
+            ordinary_check.refs
+            and ordinary_check.needs_alive_semantics
+            and ordinary_check.discharge_row is not None
+        ):
+            from .extended_document.death_fallback_semantics import (
+                verify_ordinary_alive_discharge_semantics,
+            )
+
+            death_fallback_outcome = await verify_ordinary_alive_discharge_semantics(
+                discharge_row=ordinary_check.discharge_row,
+                llm_client=llm_client,
+            )
+            if death_fallback_outcome.verified:
+                ordinary_refs = ordinary_check.refs
     decisions: list[RuleDecision] = []
     display: list[tuple[str, Mapping[str, Any]]] = []
     pending_results: list[Mapping[str, Any]] = []
@@ -909,12 +950,13 @@ async def _execute_extended_document_group(
         rule_id for rule_id in selected if rule_id in CRITICAL_VALUE_RULE_IDS
     )
     critical_value_family_outcome = (
-        execute_critical_value_family(
+        await execute_critical_value_family(
             rule_ids=critical_value_rules,
             evidence_snapshot=evidence_snapshot,
             evidence_materials=evidence_materials,
             horizon_rows=horizon_rows,
             horizon_error=horizon_error,
+            llm_client=llm_client,
             source_cache=group_source_cache,
         )
         if critical_value_rules
@@ -959,10 +1001,14 @@ async def _execute_extended_document_group(
     postoperative_outcomes: list[Any] = []
     discharge_outcomes: list[Any] = []
     diagnosis_change_outcomes: list[Any] = []
+    transfer_llm_outcomes: list[Any] = []
+    transfer_llm_cache: dict[tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]], Any] = {}
+    transfer_llm_lock = asyncio.Lock()
 
     async def _run_extended_rule(target_rule_id: str) -> None:
         nonlocal diagnosis_scope_extraction, diagnosis_equivalence_extraction
         nonlocal transfusion_performance_extraction, transfusion_course_extraction
+        nonlocal handoff_course_classification
         for rule_id in (target_rule_id,):
             if rule_id in DISCHARGE_RULE_IDS:
                 discharge_outcome = await execute_discharge_family(
@@ -1305,6 +1351,7 @@ async def _execute_extended_document_group(
                 continue
 
             if rule_id == "LX0609-10-03-01":
+
                 # 院方口径（2026-10-11）：有创操作目录为院方目录中的治疗性操作与介入治疗
                 # 共 92 项。运行病历只看医嘱（模型把不规范的医嘱名称归入目录）；终末质控
                 # 以原始医嘱及文书记载核对；不以首页编码触发。
@@ -1315,6 +1362,8 @@ async def _execute_extended_document_group(
                 order_rows = _invasive_candidate_order_rows(nondrug_order_rows)
                 if nondrug_order_error:
                     final_state, reason_code = "data_gap", nondrug_order_error
+                elif material_review_active() and not nondrug_order_rows:
+                    final_state, reason_code = "data_gap", "source_empty"
                 else:
                     mapping = await map_orders_to_invasive_catalog(
                         [row.get("order_name") for row in order_rows], llm_client,
@@ -1332,28 +1381,36 @@ async def _execute_extended_document_group(
                             final_state, reason_code = "not_applicable", "trigger_absent_complete"
                         elif any(trigger.anchor_date is None for trigger in triggers):
                             final_state, reason_code = "data_gap", "authoritative_time_missing"
-                        elif (
-                            first_course_error or daily_error or senior_error
-                            or postop_first_error or surgery_record_error
-                        ):
-                            final_state, reason_code = "data_gap", (
-                                first_course_error or daily_error or senior_error
-                                or postop_first_error or surgery_record_error
-                            )
                 if not final_state:
+                    # 每种文书都可能独立证实已记录。仅在缺少对应记录时保留备选来源错误。
+                    document_error = (
+                        first_course_error or daily_error or senior_error
+                        or postop_first_error or surgery_record_error
+                    )
                     # 0910 源库日常病程为空、病程多记于查房记录，操作记录须同时核对
                     # 首次病程、日常病程、查房记录、术后首次病程与手术记录。
-                    candidate_records = tuple(
-                        (source, row)
-                        for source, rows in (
-                            ("first_course_record", first_course_rows),
-                            ("daily_course_record", daily_rows),
-                            ("senior_course_record", senior_rows),
-                            ("postsurg_firstcourse_record", postop_first_rows),
-                            ("surgery_record", surgery_record_rows),
-                        )
-                        for row in rows
-                    )
+                    from .positive_evidence_admission import usable_documents
+
+                    candidate_records = []
+                    for source, records in (
+                        ("first_course_record", first_course_rows),
+                        ("daily_course_record", daily_rows),
+                        ("senior_course_record", senior_rows),
+                        ("postsurg_firstcourse_record", postop_first_rows),
+                        ("surgery_record", surgery_record_rows),
+                    ):
+                        usable, issue = usable_documents(records)
+                        document_error = document_error or issue
+                        candidate_records.extend((source, row) for row in usable)
+                    # 抢救中或临终前实施的有创操作（如床旁CRRT）可能仅载于抢救记录或死亡记录，
+                    # 作为正向证实补充来源加入；来源缺失时不阻断无该类文书的普通住院病例。
+                    for source, records, err in (
+                        ("rescue_record", rescue_rows, rescue_error),
+                        ("death_record", death_rows, death_error),
+                    ):
+                        if not err and records:
+                            usable, _issue = usable_documents(records)
+                            candidate_records.extend((source, row) for row in usable)
                     documentation = await check_invasive_procedure_records(
                         triggers, tuple(row for _source, row in candidate_records), llm_client,
                     )
@@ -1376,6 +1433,8 @@ async def _execute_extended_document_group(
                         final_state, reason_code = "technical_error", documentation.reason_code
                     elif documentation.state == "unresolved":
                         final_state, reason_code = "data_gap", documentation.reason_code
+                    elif missing and document_error:
+                        final_state, reason_code = "data_gap", document_error
                     elif missing and (antimicrobial_horizon_error or antimicrobial_evaluation_horizon is None):
                         final_state, reason_code = "data_gap", antimicrobial_horizon_error or "authoritative_time_missing"
                     elif missing and not mature_missing:
@@ -1391,6 +1450,8 @@ async def _execute_extended_document_group(
                             final_state, reason_code = "data_gap", "authoritative_time_conflict"
                         else:
                             final_state, reason_code = "not_applicable", "evaluation_window_not_mature"
+                    elif missing and material_review_active():
+                        final_state, reason_code = "data_gap", "candidate_scope_incomplete"
                     elif missing and not all(evidence_materials.permits_absence(source) for source in (
                         "first_course_record", "daily_course_record", "senior_course_record",
                         "postsurg_firstcourse_record", "surgery_record",
@@ -1451,13 +1512,12 @@ async def _execute_extended_document_group(
                 all_sources = (*source_keys, "inpat_registration", "admission_record", "evaluation_context.horizon")
                 try:
                     documents = {source: _source_rows(evidence_materials, source) for source in source_keys}
-                    source_error = registration_error or admission_error or horizon_error or next(
-                        (error for _, error in documents.values() if error), "",
-                    )
+                    document_error = next((error for _, error in documents.values() if error), "")
                     outcome = evaluate_stage_summary_timeliness(
                         registration_rows=registration_rows, admission_rows=admission_rows,
                         document_rows={source: rows for source, (rows, _) in documents.items()},
-                        horizon_rows=horizon_rows, source_error=source_error,
+                        horizon_rows=horizon_rows, source_error=registration_error or admission_error or horizon_error,
+                        document_error=document_error,
                     )
                     binding = bind_consumed_continuity_document_rows(
                         snapshot=evidence_snapshot, materials=evidence_materials,
@@ -1522,6 +1582,28 @@ async def _execute_extended_document_group(
                 ))
                 continue
 
+            if rule_id in death_rules and ordinary_refs:
+                decisions.append(_decision(
+                    rule_id=rule_id, snapshot=evidence_snapshot,
+                    source_keys=(
+                        ("inpat_registration", "admission_record", "discharge_record")
+                        if registration_rows
+                        else ("admission_record", "discharge_record")
+                    ),
+                    final_state="not_applicable", reason_code="trigger_absent_complete",
+                    document_refs=ordinary_refs, exact_document_refs=True, affirmative_applicability=True,
+                ))
+                continue
+            if (
+                rule_id in death_rules and material_review_active() and discussion_rows
+                and not death_rows and death_state != "present"
+            ):
+                decisions.append(_decision(
+                    rule_id=rule_id, snapshot=evidence_snapshot,
+                    source_keys=("death_discussion", "death_record"),
+                    final_state="data_gap", reason_code=death_error or "source_empty",
+                ))
+                continue
             if rule_id == "LX0609-04-02-09":
                 from .extended_document.death_record_timeliness import evaluate_death_record_timeliness
 
@@ -1751,13 +1833,13 @@ async def _execute_extended_document_group(
                     outcome.final_state == "non_compliant"
                     and outcome.reason_code == "required_document_missing"
                     and not discussion_rows
-                    and not evidence_materials.permits_absence("death_discussion")
+                    and (material_review_active() or not evidence_materials.permits_absence("death_discussion"))
                 ):
-                    # 死亡讨论表未确认全量同步（empty_unconfirmed）时，窗口届满仍降级为资料不足。
+                    # 死亡事实与评价窗已核实。仅能确认提交材料中未见讨论，不能指控医生漏写。
                     outcome = replace(
                         outcome,
                         final_state="data_gap",
-                        reason_code="source_readiness_unproven",
+                        reason_code="source_empty" if material_review_active() else "source_readiness_unproven",
                         display_facts=None,
                     )
                 if outcome.display_facts is not None:
@@ -1849,6 +1931,30 @@ async def _execute_extended_document_group(
                 continue
 
             if rule_id == "LX0609-10-01-01":
+                excluded_non_routine_indices: frozenset[int] = frozenset()
+                ambiguous_daily_candidates = collect_ambiguous_daily_course_candidates(
+                    physician_change_rows=physician_change_rows,
+                    nondrug_order_rows=nondrug_order_rows,
+                    daily_course_rows=daily_rows,
+                    daily_course_error=daily_error,
+                )
+                if ambiguous_daily_candidates and llm_client is not None:
+                    handoff_course_classification = await classify_non_routine_daily_courses(
+                        ambiguous_daily_candidates,
+                        llm_client=llm_client,
+                    )
+                    if handoff_course_classification.privacy_blocked:
+                        decisions.append(
+                            _decision(
+                                rule_id=rule_id,
+                                snapshot=evidence_snapshot,
+                                source_keys=("daily_course_record",),
+                                final_state="technical_error",
+                                reason_code="privacy_guard_blocked",
+                            )
+                        )
+                        continue
+                    excluded_non_routine_indices = handoff_course_classification.non_routine_indices
                 outcome = evaluate_physician_handoff(
                     physician_change_rows=physician_change_rows,
                     physician_change_error=physician_change_error,
@@ -1863,6 +1969,7 @@ async def _execute_extended_document_group(
                     handover_error=handover_error,
                     evaluation_horizon_datetime=antimicrobial_evaluation_horizon,
                     evaluation_horizon_error=antimicrobial_horizon_error or "",
+                    excluded_non_routine_indices=excluded_non_routine_indices,
                 )
                 if outcome.display_facts is not None:
                     display.append((rule_id, outcome.display_facts))
@@ -1874,6 +1981,31 @@ async def _execute_extended_document_group(
                     display_facts=outcome.display_facts,
                     daily_course_rows=daily_rows,
                 )
+                stable_daily_refs: tuple[str, ...] = ()
+                if (
+                    outcome.final_state == "not_applicable"
+                    and outcome.reason_code == "trigger_absent_complete"
+                    and outcome.change_source_key == "daily_course_record"
+                    and material_review_active()
+                    and excluded_non_routine_indices
+                    and sample_has_stable_daily_signatures(
+                        evidence_materials,
+                        excluded_non_routine_indices=excluded_non_routine_indices,
+                    )
+                ):
+                    stable_rows = routine_daily_course_rows(
+                        daily_rows,
+                        excluded_non_routine_indices=excluded_non_routine_indices,
+                    )
+                    stable_binding = bind_consumed_continuity_document_rows(
+                        snapshot=evidence_snapshot,
+                        materials=evidence_materials,
+                        consumed_rows=tuple(
+                            ("daily_course_record", row) for row in stable_rows
+                        ),
+                    )
+                    if not stable_binding.binding_failed and stable_binding.document_refs:
+                        stable_daily_refs = stable_binding.document_refs
                 pending_handoff_refs: tuple[str, ...] = ()
                 if outcome.pending_change_rows and outcome.pending_binding_facts:
                     pending_facts = outcome.pending_binding_facts
@@ -1913,14 +2045,16 @@ async def _execute_extended_document_group(
                         rule_id=rule_id,
                         snapshot=evidence_snapshot,
                         source_keys=(
-                            (outcome.change_source_key, "evaluation_context.horizon")
+                            ("daily_course_record",)
+                            if stable_daily_refs
+                            else (outcome.change_source_key, "evaluation_context.horizon")
                         ),
-                        document_refs=pending_handoff_refs or handoff_binding.document_refs,
+                        document_refs=pending_handoff_refs or stable_daily_refs or handoff_binding.document_refs,
                         # physician_change_event 尚未纳入客户文书投影白名单。保留它的
                         # snapshot 判定锚点，并只让已匹配的交/接班文书进入公共证据；
                         # 兼容字段待后续结构提交统一删除。
-                        exact_document_refs=bool(pending_handoff_refs),
-                        affirmative_applicability=bool(pending_handoff_refs),
+                        exact_document_refs=bool(pending_handoff_refs or stable_daily_refs),
+                        affirmative_applicability=bool(pending_handoff_refs or stable_daily_refs),
                         final_state=(
                             "technical_error"
                             if handoff_binding.binding_failed
@@ -1956,6 +2090,53 @@ async def _execute_extended_document_group(
                     evaluation_horizon_error=transfer_horizon_error or transfer_visibility_error,
                     evaluation_visibility_date=transfer_visibility_date,
                 )
+                if (
+                    outcome.final_state == "data_gap"
+                    and outcome.reason_code == "association_failed"
+                    and llm_client is not None
+                ):
+                    prepared = prepare_transfer_llm_association_inputs(
+                        rule_id=rule_id,
+                        nondrug_order_error=nondrug_order_error,
+                        transfer_in_error=transfer_in_error,
+                        transfer_out_error=transfer_out_error,
+                        nondrug_order_rows=nondrug_order_rows,
+                        transfer_in_rows=transfer_in_rows,
+                        transfer_out_rows=transfer_out_rows,
+                        evaluation_horizon_date=transfer_horizon_date,
+                        evaluation_horizon_datetime=transfer_horizon_datetime,
+                        evaluation_horizon_error=transfer_horizon_error or transfer_visibility_error,
+                        evaluation_visibility_date=transfer_visibility_date,
+                    )
+                    if prepared is not None:
+                        ordered_orders, visible_in, visible_out = prepared
+                        cache_key = (
+                            tuple(id(row) for _, _, row in ordered_orders),
+                            tuple(id(row) for row in visible_in),
+                            tuple(id(row) for row in visible_out),
+                        )
+                        async with transfer_llm_lock:
+                            if cache_key not in transfer_llm_cache:
+                                llm_res = await run_transfer_llm_association(
+                                    ordered_orders=ordered_orders,
+                                    transfer_in_rows=visible_in,
+                                    transfer_out_rows=visible_out,
+                                    llm_client=llm_client,
+                                )
+                                transfer_llm_cache[cache_key] = llm_res
+                                transfer_llm_outcomes.append(llm_res)
+                            else:
+                                llm_res = transfer_llm_cache[cache_key]
+                        if llm_res.plan is not None:
+                            outcome = evaluate_transfer_documentation_with_plan(
+                                rule_id=rule_id,
+                                plan=llm_res.plan,
+                                all_transfer_orders=tuple(row for _, _, row in ordered_orders),
+                                evaluation_horizon_date=transfer_horizon_date,
+                                evaluation_horizon_datetime=transfer_horizon_datetime,
+                                evaluation_horizon_error=transfer_horizon_error or transfer_visibility_error,
+                                evaluation_visibility_date=transfer_visibility_date,
+                            )
                 final_state, reason_code = outcome.final_state, outcome.reason_code
                 if outcome.display_facts is not None:
                     display.append((rule_id, outcome.display_facts))
@@ -2041,6 +2222,8 @@ async def _execute_extended_document_group(
         llm_call_count=sum(
             item.llm_call_count
             for item in (
+                death_fallback_outcome,
+                critical_value_family_outcome,
                 antimicrobial_family_outcome,
                 *postoperative_outcomes,
                 *discharge_outcomes,
@@ -2049,13 +2232,17 @@ async def _execute_extended_document_group(
                 diagnosis_equivalence_extraction,
                 transfusion_performance_extraction,
                 transfusion_course_extraction,
+                handoff_course_classification,
                 *invasive_extractions,
+                *transfer_llm_outcomes,
             )
             if item is not None
         ),
         prompt_tokens=sum(
             item.prompt_tokens
             for item in (
+                death_fallback_outcome,
+                critical_value_family_outcome,
                 antimicrobial_family_outcome,
                 *postoperative_outcomes,
                 *discharge_outcomes,
@@ -2064,13 +2251,17 @@ async def _execute_extended_document_group(
                 diagnosis_equivalence_extraction,
                 transfusion_performance_extraction,
                 transfusion_course_extraction,
+                handoff_course_classification,
                 *invasive_extractions,
+                *transfer_llm_outcomes,
             )
             if item is not None
         ),
         completion_tokens=sum(
             item.completion_tokens
             for item in (
+                death_fallback_outcome,
+                critical_value_family_outcome,
                 antimicrobial_family_outcome,
                 *postoperative_outcomes,
                 *discharge_outcomes,
@@ -2079,13 +2270,17 @@ async def _execute_extended_document_group(
                 diagnosis_equivalence_extraction,
                 transfusion_performance_extraction,
                 transfusion_course_extraction,
+                handoff_course_classification,
                 *invasive_extractions,
+                *transfer_llm_outcomes,
             )
             if item is not None
         ),
         total_tokens=sum(
             item.total_tokens
             for item in (
+                death_fallback_outcome,
+                critical_value_family_outcome,
                 antimicrobial_family_outcome,
                 *postoperative_outcomes,
                 *discharge_outcomes,
@@ -2094,13 +2289,17 @@ async def _execute_extended_document_group(
                 diagnosis_equivalence_extraction,
                 transfusion_performance_extraction,
                 transfusion_course_extraction,
+                handoff_course_classification,
                 *invasive_extractions,
+                *transfer_llm_outcomes,
             )
             if item is not None
         ),
         api_time=sum(
             item.api_time
             for item in (
+                death_fallback_outcome,
+                critical_value_family_outcome,
                 antimicrobial_family_outcome,
                 *postoperative_outcomes,
                 *discharge_outcomes,
@@ -2109,7 +2308,9 @@ async def _execute_extended_document_group(
                 diagnosis_equivalence_extraction,
                 transfusion_performance_extraction,
                 transfusion_course_extraction,
+                handoff_course_classification,
                 *invasive_extractions,
+                *transfer_llm_outcomes,
             )
             if item is not None
         ),

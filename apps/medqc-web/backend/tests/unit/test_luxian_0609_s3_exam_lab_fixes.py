@@ -315,7 +315,20 @@ def test_06_03_05_outpatient_transcription_stays_compliant_even_with_unsynced_la
     sources["inpat_nondrug_order"] = (
         ("ord-1", {"order_name": "血常规", "order_type": "检验", "order_status": "执行"}),
     )
-    outcome = evaluate_routine_lab_presence(rule_id=BLOOD, sources=sources)
+    fast_outcome = evaluate_routine_lab_presence(rule_id=BLOOD, sources=sources)
+    assert fast_outcome.status == "data_gap"
+    assert fast_outcome.needs_transcription_model is True
+    outcome = evaluate_routine_lab_presence(
+        rule_id=BLOOD,
+        sources=sources,
+        transcription_payload={
+            "status": "found",
+            "doc_id": "D1",
+            "report_date": "2026-07-30",
+            "evidence_quote": "2026-07-30门诊血常规：WBC 6.1，Hb 128。",
+            "matched_item_count": 2,
+        },
+    )
     assert outcome.status == "compliant"
     assert outcome.facts["evidence_kind"] == "outpatient_transcription"
 

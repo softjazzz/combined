@@ -164,110 +164,120 @@ async def _run_058_full_pipeline(
 
 
 # =====================================================================
-# Finding #1: 危急值 06-04-01/02 计划未执行拦截 & 延迟已执行重置修复
+# Finding #1: 危急值 06-04-01/02 兜底 LLM 语义匹配与 Python 硬边界回归
 # =====================================================================
 
 
+class _CvR4StubClient:
+    def __init__(self, payload: list[dict[str, str]]) -> None:
+        self._payload = payload
+
+    async def generate(self, prompt: str, **kwargs):
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps({"results": self._payload}, ensure_ascii=False)
+                    }
+                }
+            ],
+            "usage": {"prompt_tokens": 25, "completion_tokens": 12, "total_tokens": 37},
+        }
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "body,expected",
+    "body",
     [
-        # Codex Round-4 精确反例 1：计划/意向/未执行必须判 False
-        ("血钾 6.7，拟复查，尚未执行", False),
-        ("血钾 6.7，拟行心电图复查，未执行", False),
-        ("血钾 6.7，拟予降钾治疗，暂未执行", False),
-        ("血钾 6.7，计划降钾，尚未执行", False),
-        ("血钾 6.7，准备复查电解质", False),
-        ("血钾 6.7，打算补钾", False),
-        ("血钾 6.7，待行复查", False),
-        ("血钾 6.7，待予补钾", False),
-        ("血钾 6.7，将予补钾", False),
-        ("血钾 6.7，准备予降钾处理", False),
-        ("血钾 6.7，复查血钾，尚未执行", False),
-        ("血钾 6.7，予降钾治疗，尚未实施", False),
-        ("血钾 6.7，予补钾，暂未落实", False),
-        # Codex Round-4 精确反例 2：延迟已执行重置必须判 True
-        ("血钾 6.7。初报时尚未处理。15:28 已针对本次完成心电图复查及病情评估", True),
-        ("血钾 6.7。初报时尚未处理。随后已予对症处理", True),
-        ("血钾 6.7。初报时尚未处理。现已完成心电图复查", True),
-        ("血钾 6.7，拟复查，尚未执行，15:28 已完成复查", True),
-        # 真实 EMR 正向保护：已执行 + 后续随访计划（含 PDF 折行“积极抗感\n染”）
-        ("已予补钾，拟明日复查电解质", True),
-        ("血钾 6.7，已予降钾治疗，拟明日复查电解质，尚未执行", True),
-        ("血钾 2.8，已予补钾，尚未复查", True),
-        ("血钾：6.7 mmol/L，已予葡萄糖酸钙及胰岛素降钾治疗。", True),
-        ("血钾 2.8，当时尚未处理；10:20 已静脉补钾", True),
-        (
-            "今于09:15接到检验科危急值报告：血常规 PLT 5×10^9/L。查看患者全身皮肤多处瘀斑，血小板减少考虑与重症感染有关，积极抗感\n染，拟输注血小板。",
-            True,
-        ),
+        "血钾 6.7，拟复查，尚未执行",
+        "血钾 6.7，计划降钾，尚未执行",
+        "血钾 6.7，准备复查电解质",
+        "血钾 6.7。初报时尚未处理。15:28 已针对本次完成心电图复查及病情评估",
+        "已予补钾，拟明日复查电解质",
+        "血钾：6.7 mmol/L，已予葡萄糖酸钙及胰岛素降钾治疗。",
+        "今于09:15接到检验科危急值报告：血常规 PLT 5×10^9/L。积极抗感\n染，拟输注血小板。",
     ],
 )
-def test_codex_r4_1_affirmative_critical_value_handling_helper(
-    body: str, expected: bool
+async def test_codex_r4_1_affirmative_critical_value_handling_helper(
+    body: str,
 ) -> None:
-    assert cvf._has_affirmative_critical_value_handling(body) is expected
+    # 无显式主键且无 LLM 客户端时，任何病程文本都不靠正则自动绑定危急值事件。
+    lab = dict(
+        item_name="钾离子",
+        test_id="T1",
+        result="6.7",
+        abnormal_indicator="PH",
+        report_time="2026-06-01 09:00:00",
+    )
+    rows = [("daily_course_record", "d", {"record_content": body, "record_time": "2026-06-01 10:00:00"})]
+    records, written_times, actions, usage = await cvf._resolve_course_and_crisis_records(
+        course_rows=rows,
+        lab_rows=[lab],
+        lab_items=[cvf._critical_value_item_from_row(lab)],
+        llm_client=None,
+    )
+    assert records == {}
+    assert written_times == {}
+    assert actions == ()
+    assert usage[0] == 0
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "item_name,tokens,body,expected",
     [
-        # Codex Round-4 反例 1
         ("钾离子", ("6.7",), "血钾 6.7，拟复查，尚未执行", False),
         ("钾离子", ("6.7",), "血钾 6.7，计划降钾，尚未执行", False),
         ("钾离子", ("6.7",), "血钾 6.7，准备复查电解质", False),
         ("钾离子", ("6.7",), "血钾 6.7，复查血钾，尚未执行", False),
-        # Codex Round-4 反例 2：三句结构延迟已执行
-        (
-            "钾离子",
-            ("6.7",),
-            "血钾 6.7。初报时尚未处理。15:28 已针对本次完成心电图复查及病情评估",
-            True,
-        ),
-        (
-            "钾离子",
-            ("6.7",),
-            "血钾 6.7。初报时尚未处理。随后已予对症处理。",
-            True,
-        ),
-        (
-            "钾离子",
-            ("6.7",),
-            "血钾 6.7。初报时尚未处理。后已完成心电图复查。",
-            True,
-        ),
-        (
-            "钾离子",
-            ("6.7",),
-            "血钾 6.7。拟复查，尚未执行。15:28 已针对本次完成心电图复查。",
-            True,
-        ),
-        # 严禁跨无关主题或无关查体借用后续处置
+        ("钾离子", ("6.7",), "血钾 6.7。初报时尚未处理。15:28 已针对本次完成心电图复查及病情评估", True),
+        ("钾离子", ("6.7",), "血钾 6.7。初报时尚未处理。随后已予对症处理。", True),
+        ("钾离子", ("6.7",), "血钾 6.7。初报时尚未处理。后已完成心电图复查。", True),
+        ("钾离子", ("6.7",), "血钾 6.7。拟复查，尚未执行。15:28 已针对本次完成心电图复查。", True),
         ("钾离子", ("2.8",), "血钾危急值 2.8，未予补钾。另因发热予以退热治疗", False),
         ("钾离子", ("2.8",), "血钾危急值 2.8，未予补钾。查体：双肺湿啰音。已予抗感染治疗。", False),
         ("钾离子", ("2.8",), "血钾危急值 2.8。初报时尚未处理。另因发热已予退热治疗。", False),
         ("钾离子", ("2.8",), "血钾危急值 2.8。初报时尚未处理。血糖 2.5 mmol/L，15:28 已予高糖静推。", False),
-        # 正向保护
         ("钾离子", ("2.8",), "血钾 2.8，已予补钾，拟明日复查电解质", True),
         ("钾离子", ("6.7",), "血钾：6.7 mmol/L，已予葡萄糖酸钙及胰岛素降钾治疗。", True),
         ("钾离子", ("2.8",), "血钾 2.8，当时尚未处理；10:20 已静脉补钾", True),
     ],
 )
-def test_codex_r4_1_event_bound_critical_value_handling_helper(
+async def test_codex_r4_1_event_bound_critical_value_handling_helper(
     item_name: str, tokens: tuple[str, ...], body: str, expected: bool
 ) -> None:
-    keywords = cvf._critical_value_item_keywords(item_name)
-    assert (
-        cvf._has_affirmative_handling_for_critical_event(
-            body,
-            body.lower(),
-            keywords,
-            tokens,
-            is_crisis_doc=True,
-            single_event=True,
-            title="危急值处理记录",
-        )
-        is expected
+    # 兜底 LLM 匹配走逐字引文校验；不产生未声明的首次处置时刻，只记录文书书写时间。
+    lab = dict(
+        item_name=item_name,
+        test_id="T1",
+        result=tokens[0],
+        abnormal_indicator="PL",
+        report_time="2026-06-01 09:00:00",
     )
+    doc = dict(document_title="危急值处理记录", record_content=body, record_time="2026-06-01 16:00:00")
+    client = _CvR4StubClient(
+        [
+            {
+                "event_id": "E1",
+                "status": "matched" if expected else "not_found",
+                "doc_id": "D1" if expected else "",
+                "evidence_quote": body if expected else "",
+            }
+        ]
+    )
+    records, written_times, actions, _usage = await cvf._resolve_course_and_crisis_records(
+        course_rows=[("daily_course_record", "d", doc)],
+        lab_rows=[lab],
+        lab_items=[cvf._critical_value_item_from_row(lab)],
+        llm_client=client,
+    )
+    assert not actions
+    if expected:
+        assert "test_id:T1" in written_times
+        assert records["d"][2] == {"record_time": doc["record_time"], "report_time": lab["report_time"]}
+    else:
+        assert written_times == {}
+        assert records["d"][0] is None
 
 
 @pytest.mark.asyncio
@@ -275,12 +285,10 @@ def test_codex_r4_1_event_bound_critical_value_handling_helper(
 @pytest.mark.parametrize(
     "result_val,abnormal_flag,content,expected_status,expected_outcome",
     [
-        # Codex Round-4 精确反例 1：计划未执行 -> 0 处置 non_compliant
         ("6.7", "PH", "血钾 6.7，拟复查，尚未执行", "non_compliant", "unhandled"),
         ("6.7", "PH", "血钾 6.7，计划降钾，尚未执行", "non_compliant", "unhandled"),
         ("6.7", "PH", "血钾 6.7，准备复查电解质", "non_compliant", "unhandled"),
         ("6.7", "PH", "血钾 6.7，复查血钾，尚未执行", "non_compliant", "unhandled"),
-        # Codex Round-4 精确反例 2：延迟已执行 -> 1 处置 compliant
         (
             "6.7",
             "PH",
@@ -300,6 +308,7 @@ def test_codex_r4_1_event_bound_critical_value_handling_helper(
         ("2.8", "PL", "血钾危急值 2.8，未予补钾", "non_compliant", "unhandled"),
         ("2.8", "PL", "血钾危急值 2.8，若再次下降再予补钾", "non_compliant", "unhandled"),
         ("2.8", "PL", "血钾 2.8，当时尚未处理；10:20 已静脉补钾", "compliant", "handled"),
+        ("2.8", "PL", "血钾 2.8，当时尚未处理；15:20 已静脉补钾", "compliant", "handled"),
         ("6.7", "PH", "血钾：6.7 mmol/L，已予葡萄糖酸钙及胰岛素降钾治疗。", "compliant", "handled"),
         ("2.8", "PL", "血钾 2.8，已予补钾，拟明日复查电解质", "compliant", "handled"),
         ("2.8", "PL", "血钾 2.8，已予补钾，拟明日复查电解质，尚未执行", "compliant", "handled"),
@@ -342,8 +351,22 @@ async def test_codex_r4_1_crisis_rules_end_to_end(
             },
         ),
     }
-    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows)
-    assert finals["LX0609-06-04-01"]["status"] == expected_status
+    client = _CvR4StubClient(
+        [
+            {
+                "event_id": "E1",
+                "status": "matched" if expected_status == "compliant" else "not_found",
+                "doc_id": "D1" if expected_status == "compliant" else "",
+                "evidence_quote": content if expected_status == "compliant" else "",
+            }
+        ]
+    )
+    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows, llm_client=client)
+    timing = finals["LX0609-06-04-01"]
+    assert (timing["status"], timing["reason_code"]) == (
+        ("compliant", "requirement_within_threshold")
+        if expected_status == "compliant" else ("data_gap", "source_empty")
+    )
     assert finals["LX0609-06-04-02"]["status"] == expected_status
     assert (
         finals["LX0609-06-04-02"]["customer_display_facts"]["event_results"][0]["outcome"]

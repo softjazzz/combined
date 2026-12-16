@@ -1,6 +1,25 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { buildRecordComparisonIssues } from '@/views/workstation-v4/semantic-rules/record-comparison-model'
+import { useSemanticRulesBatchResultDrawerController } from '@/views/workstation-v4/semantic-rules/useSemanticRulesBatchResultDrawerController'
 import type { SichuanBatchJob } from '@/views/workstation-v4/semantic-rules/types'
+
+vi.mock('@/stores/auth', () => ({
+  useAuthStore: () => ({
+    user: { id: 'admin-1', is_demo_account: false, role: 'super_admin' },
+    userRoles: ['super_admin'],
+  }),
+}))
+
+vi.mock('@/services/sichuan-rule-workspace-service', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/services/sichuan-rule-workspace-service')>()
+  return {
+    ...actual,
+    getSichuanWorkspaceBatchJobRecordIdentities: vi.fn(async () => ({
+      success: true,
+      data: { items: [] },
+    })),
+  }
+})
 
 describe('buildRecordComparisonIssues', () => {
   it('旧三位泸县编号不会作为展示和反馈身份回退输出', () => {
@@ -82,5 +101,92 @@ describe('buildRecordComparisonIssues', () => {
       'chief_complaint',
       'chief_complaint',
     ])
+  })
+
+  it('06-01-03 与 06-04-01 在对照模型中保留后端医生结论与建议，不被通用占位文案遮蔽', () => {
+    const items = [
+      {
+        record_id: 'visit-1',
+        record_ref: 'rec_1',
+        rule_id: 'LX0609-06-01-03',
+        rule_code: 'LX0609-06-01-03',
+        rule_name: 'CT/MRI 报告完整性',
+        status: 'non_compliant',
+        result_status: 'non_compliant',
+        is_compliant: false,
+        conclusion: '患者已出院，腰椎MRI医嘱未见对应正式报告；另见肌骨彩超报告 1 份。',
+        findings: '患者已出院，腰椎MRI医嘱未见对应正式报告；另见肌骨彩超报告 1 份。',
+        suggestion: '请核对腰椎MRI正式报告是否已出具。',
+      },
+      {
+        record_id: 'visit-1',
+        record_ref: 'rec_1',
+        rule_id: 'LX0609-06-04-01',
+        rule_code: 'LX0609-06-04-01',
+        rule_name: '危急值 6 小时处置',
+        status: 'data_gap',
+        result_status: 'data_gap',
+        is_compliant: null,
+        reason_code: 'linkage_unresolved',
+        conclusion: '血钾 6.8 mmol/L（10:00 报告）：已见处置距报告 8 小时，本次材料中未见 6 小时内的处置记录，请复核。',
+        findings: '血钾 6.8 mmol/L（10:00 报告）：已见处置距报告 8 小时，本次材料中未见 6 小时内的处置记录，请复核。',
+        suggestion: '请核对 6 小时内实际处置时间并补充对应处置记录。',
+      },
+    ]
+
+    const comparisonIssues = buildRecordComparisonIssues(
+      { id: 'job-compare', items } as unknown as SichuanBatchJob,
+      { recordId: 'visit-1', recordRef: 'rec_1' },
+    )
+    expect(comparisonIssues).toHaveLength(2)
+    expect(comparisonIssues[0]).toMatchObject({
+      rule_code: 'LX0609-06-01-03',
+      summary: '患者已出院，腰椎MRI医嘱未见对应正式报告；另见肌骨彩超报告 1 份。',
+      suggestion: '请核对腰椎MRI正式报告是否已出具。',
+      detail: '',
+    })
+    expect(comparisonIssues[1]).toMatchObject({
+      rule_code: 'LX0609-06-04-01',
+      summary: '血钾 6.8 mmol/L（10:00 报告）：已见处置距报告 8 小时，本次材料中未见 6 小时内的处置记录，请复核。',
+      suggestion: '请核对 6 小时内实际处置时间并补充对应处置记录。',
+      detail: '',
+    })
+
+    const controller = useSemanticRulesBatchResultDrawerController({
+      open: true,
+      batchJobDetailLoading: false,
+      close: vi.fn(),
+      exportBatchJobReport: vi.fn(),
+      getBatchJobStatusTagClass: () => '',
+      getBatchJobStatusText: () => '',
+      formatDateTime: () => '',
+      batchJobDetail: {
+        id: 'job-drawer-compare',
+        rule_code: 'LX0609',
+        rule_name: '泸县质控',
+        rule_set_key: 'luxian_0609_qc_v1',
+        scope: 'final',
+        status: 'completed',
+        created_at: '2026-12-13T00:00:00Z',
+        total_records: 1,
+        success_count: 1,
+        failed_count: 0,
+        items,
+      } as unknown as SichuanBatchJob,
+    })
+
+    expect(controller.recordCompareIssues.value).toHaveLength(2)
+    expect(controller.recordCompareIssues.value[0]).toMatchObject({
+      rule_code: 'LX0609-06-01-03',
+      summary: '患者已出院，腰椎MRI医嘱未见对应正式报告；另见肌骨彩超报告 1 份。',
+      suggestion: '请核对腰椎MRI正式报告是否已出具。',
+      detail: '',
+    })
+    expect(controller.recordCompareIssues.value[1]).toMatchObject({
+      rule_code: 'LX0609-06-04-01',
+      summary: '血钾 6.8 mmol/L（10:00 报告）：已见处置距报告 8 小时，本次材料中未见 6 小时内的处置记录，请复核。',
+      suggestion: '请核对 6 小时内实际处置时间并补充对应处置记录。',
+      detail: '',
+    })
   })
 })

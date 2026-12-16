@@ -137,26 +137,6 @@ async def test_result_commit_then_ack_disconnect_redelivery_does_not_recompute()
 
 
 @pytest.mark.asyncio
-async def test_retry_generation_and_outbox_are_durable_before_old_ack():
-    envelope = _envelope()
-    repository = _Repository()
-
-    async def execute(_envelope):
-        repository.status = "queued"
-        repository.dispatch.generation = 2
-        repository.retry_outbox_persisted = True
-
-    def assert_durable_before_ack():
-        assert repository.dispatch.generation == 2
-        assert repository.retry_outbox_persisted is True
-
-    delivery = _Delivery(envelope.to_bytes(), ack_hook=assert_durable_before_ack)
-    decision = await BatchConsumer(repository=repository, execute_job=execute).handle_delivery(delivery)
-    assert decision == ConsumerDecision.ACK_RETRY_SCHEDULED
-    assert delivery.acked is True
-
-
-@pytest.mark.asyncio
 async def test_database_failure_never_acknowledges_delivery():
     envelope = _envelope()
     repository = _Repository()
@@ -254,40 +234,22 @@ async def test_old_generation_is_acknowledged_without_model_execution():
 
 
 @pytest.mark.asyncio
-async def test_failed_job_persists_dead_intent_before_ack():
+async def test_failed_job_settles_with_dead_intent_before_ack():
     envelope = _envelope()
     repository = _Repository(status="failed")
-    repository.dispatch.recovery_kind = "manual_scope_required"
 
     async def must_not_execute(_envelope):
         raise AssertionError("failed job must not execute")
 
     def assert_dead_intent_before_ack():
         assert repository.dead_intents == [
-            (envelope.job_id, 1, "manual_scope_required")
+            (envelope.job_id, 1, "worker_failed")
         ]
 
     delivery = _Delivery(envelope.to_bytes(), ack_hook=assert_dead_intent_before_ack)
     decision = await BatchConsumer(repository=repository, execute_job=must_not_execute).handle_delivery(delivery)
     assert decision == ConsumerDecision.ACK_FAILED_RECORDED
-
-
-@pytest.mark.asyncio
-async def test_unclassified_failed_attempt_defers_for_recovery_owner():
-    envelope = _envelope()
-    repository = _Repository(status="failed")
-
-    async def must_not_execute(_envelope):
-        raise AssertionError("failed job must not execute")
-
-    delivery = _Delivery(envelope.to_bytes())
-    with pytest.raises(DeliveryDeferred):
-        await BatchConsumer(
-            repository=repository,
-            execute_job=must_not_execute,
-        ).handle_delivery(delivery)
-    assert delivery.acked is False
-    assert repository.dead_intents == []
+    assert delivery.acked is True
 
 
 @pytest.mark.asyncio

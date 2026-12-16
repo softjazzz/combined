@@ -20,9 +20,13 @@ _ERRORS = {
     "model_retry_stopped": ("model_unavailable", False, "模型调用未完成，本次错误不再自动重试。"),
     "model_http_error": ("model_request", False, "模型服务拒绝请求，请检查模型配置和访问权限。"),
     "model_configuration_error": ("model_configuration", False, "模型服务配置不可用，请检查配置后重试。"),
+    "model_output_truncated": ("model_output", False, "模型输出达到长度上限，未取得完整结果，请检查输出预算。"),
     "model_invalid_output": ("model_output", False, "模型返回内容未满足结果格式要求。"),
     "model_parse_error": ("model_output", False, "模型返回内容无法解析。"),
     "privacy_guard_blocked": ("privacy_guard", False, "模型请求未通过隐私保护检查。"),
+    "product_not_active": ("execution", False, "产品尚未激活，请联系管理员。"),
+    "retry_material_identity_mismatch": ("execution", False, "补跑与原任务的材料标识不一致，已拒绝合并。"),
+    "retry_result_scope_mismatch": ("execution", False, "补跑与原任务的病例或规则范围不一致，已拒绝合并。"),
     "execution_program_error": ("execution", False, "规则执行异常，请联系管理员检查。"),
     "execution_failed": ("unknown", False, "规则执行未完成，请检查后重试。"),
     "executor_timeout": ("execution_timeout", True, "规则执行超时，可稍后重试。"),
@@ -45,6 +49,7 @@ for _code in (
 ):
     _ERRORS[_code] = ("execution", False, "规则执行未形成符合交付要求的结果。")
 _ERRORS["candidate_scope_incomplete"] = ("material", False, "当前候选材料范围不满足执行要求。")
+_ERRORS["source_query_error"] = ("material", False, "数据源读取失败，请排查数据源查询状态后重试。")
 
 _GATEWAY_REASONS = {
     "gateway_request_timeout": "model_timeout",
@@ -65,6 +70,17 @@ _GATEWAY_REASONS = {
 }
 
 
+def safe_model_output_reason(response: Any) -> str:
+    """解析器已判定本次输出无效。只依据明确的结束标志细分，不从正文猜测截断。"""
+    choices = response.get("choices") if isinstance(response, Mapping) else None
+    if choices is None and isinstance(response, Mapping) and response.get("finish_reason") == "length":
+        return "model_output_truncated"
+    if isinstance(choices, (list, tuple)) and choices and isinstance(choices[0], Mapping):
+        if choices[0].get("finish_reason") == "length":
+            return "model_output_truncated"
+    return "model_invalid_output"
+
+
 def safe_failure_projection(value: Mapping[str, Any]) -> dict[str, Any]:
     """纯投影，不接受上游自由文本；retryable 只能收紧既有受控类别。"""
     reason = value.get("reason_code")
@@ -81,14 +97,6 @@ def safe_failure_projection(value: Mapping[str, Any]) -> dict[str, Any]:
         category, retryable, message = _ERRORS[reason]
     return {"reason_code": reason, "error_category": category,
             "retryable": retryable, "error": message}
-
-
-def task_error_blocks_automatic_retry(summary: Any) -> bool:
-    """已保存的任务级拒绝优先；空产出不能覆盖安全投影的不可重试判定。"""
-    if not isinstance(summary, Mapping) or "execution_error" not in summary:
-        return False
-    error = summary["execution_error"]
-    return not isinstance(error, Mapping) or not safe_failure_projection(error)["retryable"]
 
 
 def http_failure(status: Any) -> dict[str, Any]:
@@ -126,6 +134,9 @@ def safe_exception_failure(error: BaseException, *, stage: str = "call") -> dict
     from .task_execution_contract import TaskExecutionContractError
     from .luxian_0609.llm_prompt_privacy import PatientPrivacyViolation, PrivacyIdentityContextError
 
+    from .product_activation import ProductActivationError
+    if isinstance(error, ProductActivationError):
+        return safe_failure_projection({"reason_code": "product_not_active"})
     if isinstance(error, TaskExecutionContractError):
         reason = error.code if error.code in _TASK_CONTRACT_MESSAGES else "execution_program_error"
         return safe_failure_projection({"reason_code": reason})

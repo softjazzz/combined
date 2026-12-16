@@ -163,6 +163,42 @@ async def _run_rules(
 # =====================================================================
 
 
+class _P0CvStubClient:
+    """按候选文书原文片段定位 doc_id，供 P0 危急值兜底 LLM 语义匹配测试使用。"""
+
+    def __init__(self, rules: list[tuple[str, str, str]]) -> None:
+        self._rules = rules
+
+    async def generate(self, prompt: str, **kwargs):
+        marker = "待核对材料：\n"
+        docs_by_id: list[dict] = []
+        if marker in prompt:
+            tail = prompt.split(marker, 1)[1].split("\n\n请只返回严格 JSON", 1)[0].strip()
+            parsed = json.loads(tail)
+            docs_by_id = parsed.get("documents") or []
+        results = []
+        for event_id, status, snippet in self._rules:
+            if status != "matched":
+                results.append({"event_id": event_id, "status": status, "doc_id": "", "evidence_quote": ""})
+                continue
+            doc_id = next(
+                (doc.get("doc_id") or "" for doc in docs_by_id if snippet in (doc.get("content") or "")),
+                "",
+            )
+            results.append(
+                {
+                    "event_id": event_id,
+                    "status": "matched" if doc_id else "not_found",
+                    "doc_id": doc_id,
+                    "evidence_quote": snippet if doc_id else "",
+                }
+            )
+        return {
+            "choices": [{"message": {"content": json.dumps({"results": results}, ensure_ascii=False)}}],
+            "usage": {"prompt_tokens": 30, "completion_tokens": 15, "total_tokens": 45},
+        }
+
+
 @pytest.mark.asyncio
 async def test_p0_1_crisis_handling_in_daily_course_satisfies_both_rules_when_crisis_table_empty():
     rows = {
@@ -201,8 +237,16 @@ async def test_p0_1_crisis_handling_in_daily_course_satisfies_both_rules_when_cr
         ),
         "evaluation_context.horizon": ({"horizon_date": "2026-05-05", "horizon_datetime": "2026-05-05 10:00:00", "basis": "discharge_date"},),
     }
-    execution, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows)
-    assert execution.llm_call_count == 0
+    client = _P0CvStubClient(
+        [
+            ("E1", "matched", "血钾 2.50mmol/L，予氯化钾静脉补钾并复查"),
+            ("E2", "matched", "pH 7.74，pCO2 18.00mmHg，调整呼吸机参数后复查"),
+            ("E3", "matched", "血小板 17×10^9/L，予输注血小板并复查血常规"),
+            ("E4", "matched", "APTT >180.00s，予输注血浆改善凝血功能并复查"),
+        ]
+    )
+    execution, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows, llm_client=client)
+    assert execution.llm_call_count == 1
     assert finals["LX0609-06-04-01"]["status"] == "compliant"
     assert finals["LX0609-06-04-01"]["reason_code"] == "requirement_within_threshold"
     assert finals["LX0609-06-04-02"]["status"] == "compliant"
@@ -237,7 +281,13 @@ async def test_p0_1_general_daily_and_senior_course_handling_with_exact_value_an
         ),
         "evaluation_context.horizon": ({"horizon_date": "2026-05-05", "horizon_datetime": "2026-05-05 10:00:00", "basis": "discharge_date"},),
     }
-    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows)
+    client = _P0CvStubClient(
+        [
+            ("E1", "matched", "pH 7.18，严重代谢性酸中毒，立即予碳酸氢钠纠酸处理"),
+            ("E2", "matched", "血小板计数 9×10^9/L，出血风险极高，予积极输注血小板并复查"),
+        ]
+    )
+    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows, llm_client=client)
     assert finals["LX0609-06-04-01"]["status"] == "compliant"
     assert finals["LX0609-06-04-02"]["status"] == "compliant"
 
@@ -258,12 +308,14 @@ async def test_p0_1_unrelated_routine_course_does_not_mask_genuine_missing_handl
         "evaluation_context.horizon": ({"horizon_date": "2026-05-02", "horizon_datetime": "2026-05-02 10:00:00", "basis": "evaluation_as_of"},),
     }
     _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows)
-    assert finals["LX0609-06-04-01"]["status"] == "non_compliant"
+    timing = finals["LX0609-06-04-01"]
+    assert (timing["status"], timing["reason_code"]) == ("data_gap", "source_empty")
+    assert [event["outcome"] for event in timing["customer_display_facts"]["event_results"]] == ["unhandled"]
     assert finals["LX0609-06-04-02"]["status"] == "non_compliant"
 
 
 @pytest.mark.asyncio
-async def test_p0_1_overdue_course_crisis_note_fails_6h_timeliness_but_satisfies_presence():
+async def test_p0_1_late_course_note_without_first_time_only_proves_presence():
     rows = {
         "labtest_master": ({"test_id": "t-k", "labtest_subject": "电解质"},),
         "labtest_item_report": (
@@ -277,11 +329,23 @@ async def test_p0_1_overdue_course_crisis_note_fails_6h_timeliness_but_satisfies
         ),
         "evaluation_context.horizon": ({"horizon_date": "2026-05-02", "horizon_datetime": "2026-05-02 10:00:00", "basis": "evaluation_as_of"},),
     }
-    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows)
-    assert finals["LX0609-06-04-01"]["status"] == "non_compliant"
-    assert finals["LX0609-06-04-01"]["reason_code"] == "threshold_exceeded"
+    client = _P0CvStubClient([("E1", "matched", "血钾 2.40mmol/L，予氯化钾补钾并复查")])
+    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows, llm_client=client)
+    timing = finals["LX0609-06-04-01"]
+    assert (timing["status"], timing["reason_code"]) == ("data_gap", "linkage_unresolved")
+    event, = timing["customer_display_facts"]["event_results"]
+    assert (event["outcome"], event["interval_hours"]) == ("late_disposition_unconfirmed", 8.0)
     assert finals["LX0609-06-04-02"]["status"] == "compliant"
     assert finals["LX0609-06-04-02"]["reason_code"] == "requirement_satisfied"
+
+    # 同样是 8 小时，增加同次检验的明确首次时间才足以确认超时。
+    confirmed = dict(rows, crisis_value_record=(
+        {"document_id": "cv-first", "test_id": "t-k", "first_disposition_time": "2026-05-01 16:00:00"},
+    ))
+    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), confirmed)
+    timing = finals["LX0609-06-04-01"]
+    assert (timing["status"], timing["reason_code"]) == ("non_compliant", "threshold_exceeded")
+    assert finals["LX0609-06-04-02"]["status"] == "compliant"
 
 
 @pytest.mark.asyncio
@@ -305,7 +369,13 @@ async def test_p0_1_later_event_crisis_note_does_not_cross_match_earlier_unhandl
         ),
         "evaluation_context.horizon": ({"horizon_date": "2026-07-05", "horizon_datetime": "2026-07-05 10:00:00", "basis": "discharge_date"},),
     }
-    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows)
+    client = _P0CvStubClient(
+        [
+            ("E1", "not_found", ""),
+            ("E2", "matched", "血气示钾离子 2.70mmol/L，pO2 108mmHg，予补钾处理并复查"),
+        ]
+    )
+    _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows, llm_client=client)
     events_01 = {
         ev["report_time"]: ev["outcome"]
         for ev in finals["LX0609-06-04-01"]["customer_display_facts"]["event_results"]

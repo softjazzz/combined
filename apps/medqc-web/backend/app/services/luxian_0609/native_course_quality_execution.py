@@ -3,6 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from .evidence_material import timeline_documents as _documents
+from .model_io import (
+    model_usage as _usage,
+    parse_is_compliant as _parse_is_compliant,
+    render_rule_prompt as _prompt,
+)
 from .llm_prompt_privacy import luxian_0609_llm_call_failure_reason
 from ..llm_token_budget import budget_guarded_executor, budget_rule_scope
 
@@ -13,8 +19,11 @@ from typing import Any, Mapping, Protocol, Sequence
 
 logger = logging.getLogger(__name__)
 
+from ..material_review import material_review_active
 from .cache_document_source_adapter import explicit_sections, matches_document_diagnoses
+from .positive_evidence_admission import usable_documents
 from .decision_model import (
+    DecisionDimensions,
     ApplicabilityState,
     CriterionResult,
     CriterionStatus,
@@ -58,6 +67,7 @@ from .course_quality.rules_016_017 import (
     RULE_017_COPY_SOURCES as _COPY_SOURCES,
     _CopyRuleOutcome,
     _assess_copy,
+    _assess_copy_with_special_form_llm,
     _copy_customer_display_facts,
     _normalized_for_similarity as _normalized_for_similarity,  # noqa: F401
     _RULE_016_EXACT_MATCH,
@@ -71,9 +81,6 @@ from .course_quality.shared import (
     DATE_PATTERN as _DATE_PATTERN,
     MAX_ROWS_PER_SOURCE as _MAX_ROWS_PER_SOURCE,
     clean_text as _clean,
-    response_json_payload as _response_json_payload,
-    row_text as _row_text,
-    source_rows as _source_rows,
     substantive_rows as _substantive_rows,
 )
 from .source_evidence_reader import (
@@ -127,7 +134,6 @@ _ABSENT_FACT_STATES = frozenset(
 )
 _MAX_ROW_CHARS = 1400
 _MAX_CONTEXT_CHARS = 18000
-_MAPPING_LINE_PATTERN = re.compile(r"^.*(?:主执行规则|映射执行规则).*$", re.MULTILINE)
 _COMPLAINT_PATTERN = re.compile(r"主诉\s*[:：]\s*[^；;。]{2,}")
 _DIAGNOSIS_PATTERN = re.compile(r"(?:第一诊断|主要诊断|初步诊断|入院诊断|首页第一诊断)\s*[:：]\s*[^；;。]{2,}")
 
@@ -183,18 +189,6 @@ class NativeCourseQualityExecutionResult:
     completion_tokens: int = 0
     total_tokens: int = 0
     api_time: float = 0.0
-
-
-def _documents(
-    evidence_payload: Mapping[str, Any] | None,
-) -> Mapping[str, Any] | None:
-    if not isinstance(evidence_payload, Mapping):
-        return None
-    timeline = evidence_payload.get("programmatic_timeline")
-    if not isinstance(timeline, Mapping):
-        return None
-    documents = timeline.get("documents")
-    return documents if isinstance(documents, Mapping) else None
 
 
 def _timeline_facts(
@@ -302,33 +296,6 @@ def _context(
         )
         parts.append(f"[{source_key}]{scope} 记录时间={record_time}；内容={content[:_MAX_ROW_CHARS]}")
     return "\n".join(parts)[:_MAX_CONTEXT_CHARS]
-
-
-def _prompt(wrapper: Mapping[str, Any], *, context: str) -> str:
-    custom_prompt = _MAPPING_LINE_PATTERN.sub(
-        "", str(wrapper.get("custom_prompt") or "")
-    )
-    prompt = (
-        custom_prompt.replace("{defect_level}", str(wrapper.get("defect_level") or ""))
-        .replace("{medical_text}", context)
-        .strip()
-    )
-    return prompt
-
-
-def _parse_is_compliant(response: Mapping[str, Any]) -> bool | None:
-    payload = _response_json_payload(response)
-    value = payload.get("is_compliant") if payload is not None else None
-    return value if isinstance(value, bool) else None
-
-
-def _usage(response: Mapping[str, Any]) -> tuple[int, int, int, float]:
-    usage = response.get("usage")
-    usage = usage if isinstance(usage, Mapping) else {}
-    prompt = int(usage.get("prompt_tokens") or 0)
-    completion = int(usage.get("completion_tokens") or 0)
-    total = int(usage.get("total_tokens") or prompt + completion)
-    return prompt, completion, total, float(response.get("_api_time") or 0.0)
 
 
 def _result(
@@ -523,6 +490,14 @@ def _typed_course_semantic_documents(
             reason_code="snapshot_mismatch",
             executor_type="program",
         )
+    if rule_id == "LX0609-01-01-02":
+        # 只用有效入院文书判断主诉，作废或截断的文书不能充当诊断依据。
+        admissions, issue = usable_documents(documents["admission_record"])
+        if issue and not admissions:
+            return {}, _CourseSemanticOutcome(
+                rule_id=rule_id, status="data_gap", reason_code=issue, executor_type="program",
+            )
+        documents["admission_record"] = list(admissions)
     return documents, None
 
 
@@ -553,40 +528,15 @@ def _course_semantic_decision(
     )
     refs = tuple(item.snapshot_ref.removeprefix("sha256:") for item in observations)
     if outcome.status == "compliant":
-        dimensions = (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.SATISFIED,
-            "requirement_satisfied",
-        )
+        dimensions = (*DecisionDimensions.SATISFIED, "requirement_satisfied")
     elif outcome.status == "non_compliant":
-        dimensions = (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.DEFECT,
-            "requirement_violated",
-        )
+        dimensions = (*DecisionDimensions.DEFECT, "requirement_violated")
     elif outcome.status == "evaluation_unknown":
-        dimensions = (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.CONFLICT,
-            QcDirection.UNKNOWN,
-            "semantic_low_confidence",
-        )
+        dimensions = (*DecisionDimensions.APPLICABLE_CONFLICT, "semantic_low_confidence")
     elif outcome.status == "technical_error":
-        dimensions = (
-            ApplicabilityState.ERROR,
-            EvidenceState.TECHNICAL_ERROR,
-            QcDirection.UNKNOWN,
-            outcome.reason_code,
-        )
+        dimensions = (*DecisionDimensions.ERROR, outcome.reason_code)
     elif outcome.status == "not_applicable":
-        dimensions = (
-            ApplicabilityState.NOT_APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.UNKNOWN,
-            outcome.reason_code,
-        )
+        dimensions = (*DecisionDimensions.NOT_APPLICABLE, outcome.reason_code)
     else:
         reason_code = (
             outcome.reason_code
@@ -599,12 +549,7 @@ def _course_semantic_decision(
             }
             else "required_field_missing"
         )
-        dimensions = (
-            ApplicabilityState.UNKNOWN,
-            EvidenceState.DATA_GAP,
-            QcDirection.UNKNOWN,
-            reason_code,
-        )
+        dimensions = (*DecisionDimensions.MISSING, reason_code)
     applicability, evidence_state, qc_direction, reason_code = dimensions
     positive_refs = outcome.positive_document_refs
     from ..automatic_material_scope import source_scope
@@ -620,16 +565,18 @@ def _course_semantic_decision(
             )
             if (
                 outcome.status == "non_compliant"
-                and any(item.actual_value == "mismatch" for item in outcome.criterion_results)
+                and any(item.actual_value in ("mismatch", "unsupported") for item in outcome.criterion_results)
             ):
                 positive_refs = (parent_ref,)
     if (outcome.rule_id == "LX0609-01-01-02" and outcome.status == "non_compliant"
-            and source_scope("admission_record") is not None):
+            and (material_review_active() or source_scope("admission_record") is not None)):
         # 主诉长度由现有原文独立证明，不依赖诊断来源是否供给。
         length = next((item for item in outcome.criterion_results
                        if item.criterion_id == "chief_complaint_length"), None)
         if length is not None and length.status is CriterionStatus.FAILED:
             for document_ref, row in materials.document_rows("admission_record", snapshot=snapshot):
+                if not _clean(row.get("document_id")) or usable_documents((row,))[1]:
+                    continue
                 measured = _lx018_length_criterion_result({"admission_record": [dict(row)]})
                 if measured.actual_value is None:
                     continue
@@ -659,19 +606,35 @@ def _lx018_frozen_diagnosis_parent(
 ) -> str:
     """确认子表诊断、所用主诉均能定位至同一份自动冻结入院记录。"""
     child_source = "admission_record_diagnosis"
-    if (
-        (materials.scope(child_source) or {}).get("status") not in {"table_missing", "empty_unconfirmed"}
-        or (materials.scope("admission_record") or {}).get("status") != "available"
-        or (materials.scope("diagnosis") or {}).get("status") not in {"available", "empty_unconfirmed"}
-    ):
-        return ""
+    allowed_statuses = {
+        child_source: {"table_missing", "empty_unconfirmed", "empty"},
+        "admission_record": {"available"},
+        "diagnosis": {"available", "empty_unconfirmed", "empty"},
+    }
+    for source, statuses in allowed_statuses.items():
+        scope = materials.scope(source)
+        if scope is None and material_review_active():
+            continue
+        if (scope or {}).get("status") not in statuses:
+            return ""
     parents = materials.document_rows("admission_record", snapshot=snapshot)
     if len(parents) != 1:
         return ""
     parent_ref, parent = parents[0]
+    if not _clean(parent.get("document_id")):
+        return ""
     child_rows = materials.rows(child_source)
     if not matches_document_diagnoses(child_source, parent, child_rows):
-        return ""
+        # 已落表的结构化诊断带有自己的主键，不能要求它等于从正文派生的行。
+        # 仅接受本次副本中每一行均明确归属唯一入院文书的结构化诊断。
+        from ..material_review import submitted_sample_has_sources
+        from .positive_evidence_admission import usable_documents
+        if not (
+            child_rows and submitted_sample_has_sources("admission_record", child_source)
+            and not usable_documents((parent, *child_rows))[1]
+            and all(_clean(row.get("document_id")) == _clean(parent["document_id"]) for row in child_rows)
+        ):
+            return ""
     state, diagnosis = _lx018_primary_diagnosis_resolution({child_source: list(child_rows)})
     if state != "available" or (state, diagnosis) != _lx018_primary_diagnosis_resolution({
         child_source: list(child_rows), "diagnosis": list(materials.rows("diagnosis")),
@@ -687,40 +650,6 @@ def _lx018_frozen_diagnosis_parent(
         or (len(sections) == 1 and complaint == sections[0].rstrip("。；;").strip())
     )
     return parent_ref if complaint_grounded else ""
-
-
-def _admission_material_ready(
-    documents: Mapping[str, Any], facts: Sequence[Any]
-) -> bool:
-    complaint_fact = (
-        _fact_state(facts, _COMPLAINT_FACT_TYPES, frozenset({"admission_record"}))
-        == "present"
-    )
-    diagnosis_fact = (
-        _fact_state(
-            facts,
-            _PRIMARY_DIAGNOSIS_FACT_TYPES,
-            frozenset({"admission_record", *_LX018_DIAGNOSIS_SOURCES}),
-        )
-        == "present"
-    )
-    complaint_text = diagnosis_text = False
-    for row in _source_rows(documents, "admission_record"):
-        complaint_text = complaint_text or bool(
-            _clean(row.get("chief_complaint") or row.get("complaint"))
-            or _COMPLAINT_PATTERN.search(_row_text(row))
-        )
-        diagnosis_text = diagnosis_text or bool(
-            _clean(
-                row.get("first_diagnosis")
-                or row.get("primary_diagnosis")
-                or row.get("diagnosis")
-            )
-            or _DIAGNOSIS_PATTERN.search(_row_text(row))
-        )
-    # 只采信受控第一诊断：主要诊断，或入院/初步诊断中的编号首项。
-    diagnosis_text = diagnosis_text or _lx018_primary_diagnosis_available(documents)
-    return (complaint_fact or complaint_text) and (diagnosis_fact or diagnosis_text)
 
 
 @budget_guarded_executor
@@ -1302,10 +1231,16 @@ async def execute_luxian_0609_native_course_quality_rules(
                     )
                 )
                 return
-            copy_outcome = _assess_copy(
+            copy_outcome = await _assess_copy_with_special_form_llm(
                 copy_documents,
                 source_complete=copy_documents is not documents,
+                llm_client=llm_client,
             )
+            llm_call_count += copy_outcome.llm_call_count
+            prompt_tokens += copy_outcome.prompt_tokens
+            completion_tokens += copy_outcome.completion_tokens
+            total_tokens += copy_outcome.total_tokens
+            api_time += copy_outcome.api_time
             emit_copy(copy_outcome)
             return
 

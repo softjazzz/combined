@@ -14,7 +14,7 @@ from typing import Any, Mapping, Protocol, Sequence
 from zoneinfo import ZoneInfo
 
 from .course_quality.shared import clean_text, response_json_payload
-from .decision_model import ApplicabilityState, EvidenceState, QcDirection, RuleDecision
+from .decision_model import DecisionDimensions, RuleDecision
 from .evidence_material import (
     EvidenceMaterialTruncated,
     EvidenceMaterialUnavailable,
@@ -106,36 +106,11 @@ def _decision(
     refs: Sequence[str],
 ) -> RuleDecision:
     dimensions = {
-        "compliant": (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.SATISFIED,
-            1.0,
-        ),
-        "non_compliant": (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.DEFECT,
-            1.0,
-        ),
-        "not_applicable": (
-            ApplicabilityState.NOT_APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.UNKNOWN,
-            None,
-        ),
-        "data_gap": (
-            ApplicabilityState.UNKNOWN,
-            EvidenceState.DATA_GAP,
-            QcDirection.UNKNOWN,
-            None,
-        ),
-        "technical_error": (
-            ApplicabilityState.ERROR,
-            EvidenceState.TECHNICAL_ERROR,
-            QcDirection.UNKNOWN,
-            None,
-        ),
+        "compliant": (*DecisionDimensions.SATISFIED, 1.0),
+        "non_compliant": (*DecisionDimensions.DEFECT, 1.0),
+        "not_applicable": (*DecisionDimensions.NOT_APPLICABLE, None),
+        "data_gap": (*DecisionDimensions.MISSING, None),
+        "technical_error": (*DecisionDimensions.ERROR, None),
     }
     applicability, evidence, direction, confidence = dimensions[status]
     return RuleDecision(

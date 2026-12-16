@@ -1255,6 +1255,7 @@ def _normalize_latest_qc_summary_map(
 ) -> dict[tuple[str, str, str], dict[str, Any]]:
     """限制病历池投影为小型、稳定且客户无关的摘要合同。"""
 
+    from ..qc_workspace.case_ledger import RECORD_EXECUTION_COUNTS
     from ..qc_workspace.partial_record_read import (
         MATERIAL_PREPARATION_FAILURE_CODES,
         MATERIAL_PREPARATION_FAILURE_STAGES,
@@ -1301,6 +1302,10 @@ def _normalize_latest_qc_summary_map(
                 "total_rule_count": total_rule_count,
                 "status_counts": dict(sorted(counts.items())),
             }
+            for key in RECORD_EXECUTION_COUNTS:
+                count = raw_summary.get(key)
+                if type(count) is int and count >= 0:
+                    normalized[identity][key] = count
             if raw_summary.get("execution_status") in {"partial_failed", "failed"}:
                 normalized[identity].update({
                     "execution_status": raw_summary["execution_status"],

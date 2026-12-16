@@ -313,7 +313,7 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "first_course_record",
         "inpat_registration",
     ),
-    "LX0609-09-01-01": ("rescue_record", "inpat_nondrug_order.rescue_order"),
+    "LX0609-09-01-01": ("rescue_record", "inpat_nondrug_order.rescue_order", "inpat_nondrug_order"),
     "LX0609-02-01-01": (
         "admission_record",
         "discharge_record",
@@ -337,6 +337,7 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "evaluation_context.horizon",
         "inpat_registration.discharge_horizon",
         "inpat_nondrug_order.severity_order",
+        "inpat_nondrug_order",
         "daily_course_record",
         "senior_course_record",
     ),
@@ -344,6 +345,7 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "evaluation_context.horizon",
         "inpat_registration.discharge_horizon",
         "inpat_nondrug_order.severity_order",
+        "inpat_nondrug_order",
         "daily_course_record",
         "senior_course_record",
         "exam_item_report",
@@ -359,13 +361,14 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "inpat_drug_order",
         "surgery_record",
     ),
-    "LX0609-09-01-02": ("rescue_record", "inpat_nondrug_order.rescue_order"),
+    "LX0609-09-01-02": ("rescue_record", "inpat_nondrug_order.rescue_order", "inpat_nondrug_order"),
     "LX0609-06-02-01": ("pathology_exam_master", "pathology_exam_report"),
     "LX0609-06-01-01": (
         # 时限未到（在院运行中）与出院终末须区分评价。
         "evaluation_context.horizon", "inpat_registration.discharge_horizon",
         "inpat_nondrug_order.exam_lab_order", "exam_master", "exam_item_report",
         "first_course_record", "daily_course_record", "senior_course_record", "rescue_record",
+        "transfer_in_record",
     ),
     "LX0609-06-01-03": (
         "inpat_nondrug_order.exam_lab_order", "exam_master", "exam_item_report",
@@ -383,6 +386,7 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "first_course_record",
         "rescue_record",
         "senior_course_record",
+        "transfer_in_record",
         # 入院 24 小时内开立的检查豁免需要入院锚点。
         "inpat_registration",
         "admission_record",
@@ -397,6 +401,7 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "first_course_record",
         "rescue_record",
         "senior_course_record",
+        "transfer_in_record",
     ),
     "LX0609-06-01-05": (
         "evaluation_context.horizon",
@@ -408,6 +413,7 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "first_course_record",
         "rescue_record",
         "senior_course_record",
+        "transfer_in_record",
     ),
     "LX0609-06-03-03": (
         "consultation_record",
@@ -420,6 +426,7 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "first_course_record",
         "rescue_record",
         "senior_course_record",
+        "transfer_in_record",
     ),
     "LX0609-06-03-04": (
         "consultation_record",
@@ -432,6 +439,7 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "first_course_record",
         "rescue_record",
         "senior_course_record",
+        "transfer_in_record",
     ),
     # 病理/肿瘤规则的适用触发来源也必须参与 RuleDecision 引用绑定。
     "LX0609-06-02-03": ("pathology_exam_master", "pathology_exam_report", "senior_course_record", "evaluation_context.horizon", "inpat_registration", "inpat_registration.discharge_horizon"),
@@ -446,7 +454,7 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
     "LX0609-05-02-01": (
         "admission_record_diagnosis", "diagnosis", "discharge_record_diagnosis",
         "pathology_exam_report", "inpat_registration.discharge_horizon",
-        "discharge_record", "inpat_drug_order", "daily_course_record",
+        "discharge_record", "inpat_drug_order", "daily_course_record", "senior_course_record",
     ),
     # 018 仅接受受控第一诊断：主要诊断，或入院/初步诊断中的编号首项。
     "LX0609-01-01-02": ("diagnosis", "admission_record_diagnosis"),
@@ -606,6 +614,9 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "crisis_value_record",
         "daily_course_record",
         "senior_course_record",
+        "first_course_record",
+        "rescue_record",
+        "inpat_nondrug_order",
     ),
     "LX0609-06-04-02": (
         "labtest_master",
@@ -613,6 +624,9 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "crisis_value_record",
         "daily_course_record",
         "senior_course_record",
+        "first_course_record",
+        "rescue_record",
+        "inpat_nondrug_order",
     ),
     "LX0609-05-01-02": (
         "first_course_record", "transfer_in_record", "senior_course_record", "consultation_record",
@@ -638,7 +652,7 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
     ),
     "LX0609-05-01-06": (
         "evaluation_context.horizon",
-        "inpat_drug_order", "senior_course_record", "consultation_record",
+        "inpat_drug_order", "daily_course_record", "senior_course_record", "consultation_record",
     ),
     "LX0609-05-03-01": (
         "exam_master",
@@ -655,14 +669,23 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "evaluation_context.horizon",
     ),
     # 用户口径（2026-10-11）：重要住院事件按结构化来源由程序确定，不再读病程。
-    "LX0609-08-01-05": ("discharge_record", "surgery_record", "pathology_exam_report",
+    # 死亡与普通出院互斥，允许绑定同次住院的死亡记录作为正向不适用依据。
+    "LX0609-08-01-05": ("discharge_record", "inpat_registration", "death_record",
+                        "surgery_record", "pathology_exam_report",
                         "bloodtrans_record", "rescue_record", "transfer_out_record", "transfer_in_record",
                         "crisis_value_record", "inpat_nondrug_order", "discharge_record_diagnosis"),
     "LX0609-04-05-01": (
         "evaluation_context.horizon", "surgery_record", "postsurg_firstcourse_record",
     ),
+    "LX0609-03-01-05": (
+        "daily_course_record",
+        "senior_course_record",
+        "discharge_record",
+        "inpat_drug_order",
+        "inpat_nondrug_order",
+    ),
     "LX0609-04-05-02": ("evaluation_context.horizon", "surgery_record"),
-    "LX0609-04-05-03": ("surgery_record",),
+    "LX0609-04-05-03": ("surgery_record", "anesthesia_record", "surgery_safecheck_record"),
     # 070 的九项必须属于本次住院、且早于每一笔实际输血；住院登记、输血事件
     # 与检验结果均需进入同一 Evidence Session。
     "LX0609-07-01-03": (
@@ -679,19 +702,20 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
     # Evidence Session。死亡与普通出院规则互相排斥，因此两类权威记录
     # 需要在同一快照内交叉确认适用性。
     "LX0609-09-02-01": (
+        "admission_record",
         "inpat_registration",
         "discharge_record",
         "evaluation_context.horizon",
     ),
-    "LX0609-04-02-06": ("inpat_registration", "discharge_record"),
-    "LX0609-04-02-08": ("inpat_registration", "discharge_record"),
-    "LX0609-04-02-09": ("inpat_registration",),
+    "LX0609-04-02-06": ("inpat_registration", "admission_record", "discharge_record", "death_discussion"),
+    "LX0609-04-02-08": ("inpat_registration", "admission_record", "discharge_record", "death_discussion"),
+    "LX0609-04-02-09": ("inpat_registration", "admission_record", "discharge_record", "death_discussion"),
     "LX0609-08-01-01": (
         "evaluation_context.horizon",
         "inpat_registration",
         "death_record",
     ),
-    "LX0609-08-01-02": ("inpat_registration", "inpat_prescription", "inpat_prescription_item"),
+    "LX0609-08-01-02": ("inpat_registration", "death_record", "inpat_prescription", "inpat_prescription_item"),
     "LX0609-08-02-01": ("evaluation_context.horizon", "inpat_registration", "death_record"),
     "LX0609-08-02-02": (
         "evaluation_context.horizon",
@@ -729,11 +753,12 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "inpat_nondrug_order.exam_lab_order",
     ),
     "LX0609-12-02-01": ("diagnosis", "admission_record_diagnosis"),
-    # 075：医嘱触发，操作记录核对病程与原始手术记录。
+    # 075：医嘱触发，操作记录核对病程、抢救记录、死亡记录与原始手术记录。
     "LX0609-10-03-01": (
         "evaluation_context.horizon",
         "inpat_nondrug_order", "first_course_record", "daily_course_record",
         "senior_course_record", "postsurg_firstcourse_record", "surgery_record",
+        "rescue_record", "death_record",
     ),
 })
 
@@ -893,4 +918,16 @@ def source_key_supports_proven_completeness(source_key: str, query_version: str)
     return any(
         entry.complete_capable and version == entry.query_version
         for entry in _validation_entries_for_source_key(source_key)
+    )
+
+
+def allowed_source_keys(rule_id: str) -> frozenset[str]:
+    entries = resolve_luxian_0609_rule_sources((rule_id,))[rule_id]
+    return frozenset(
+        {
+            *(entry.document_type for entry in entries),
+            *(source_key for entry in entries for source_key in entry.source_keys),
+            *resolve_luxian_0609_controlled_fact_source_keys((rule_id,)),
+            *resolve_luxian_0609_decision_support_source_keys((rule_id,)),
+        }
     )

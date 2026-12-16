@@ -22,6 +22,7 @@
       :export-batch-job-report="exportResult"
       :review-batch-job-result="reviewResult"
       :review-batch-job-loading="reviewing"
+      :enable-record-comparison="true"
       :get-batch-job-status-tag-class="getBatchJobStatusClass"
       :get-batch-job-status-text="getBatchJobStatusText"
       :format-date-time="formatBatchJobDateTime"

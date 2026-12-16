@@ -100,7 +100,7 @@ describe('CustomerSampleQcTaskStatusBar', () => {
       global: { stubs },
     })
     const text = wrapper.text()
-    expect(text).toContain('部分执行失败')
+    expect(text).toContain('质控部分完成')
     expect(text).toContain('病历进度：已处理 1 / 1 份（全部成功 0 份）')
     expect(text).toContain('结果回写：75 / 76 条（75 项有效结果，1 项失败）')
     expect(text).not.toContain('结果回写：0 /')
@@ -414,9 +414,8 @@ describe('CustomerSampleQcTaskStatusBar', () => {
     expect(liveResult).not.toContain('不应作为实时结论展示的技术失败。')
     expect(liveResult).not.toContain('不应展示的合规结论。')
     expect(liveResult).not.toMatch(/无问题|全部通过/u)
-    expect(wrapper.get('[data-testid="qc-task-diagnostic-warning"]').text()).toContain(
-      '1 项规则未完成',
-    )
+    expect(wrapper.find('[data-testid="qc-task-diagnostic-warning"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toMatch(/技术详情|技术失败|规则未完成|其他结果|数据缺口/u)
     wrapper.unmount()
   })
 
@@ -570,7 +569,7 @@ describe('CustomerSampleQcTaskStatusBar', () => {
       global: { stubs },
     })
     const text = wrapper.text()
-    expect(text).toContain('部分执行失败')
+    expect(text).toContain('质控部分完成')
     expect(text).toContain('病历进度：已处理 20 / 20 份（完整 7 份，部分完成 7 份，取材失败 6 份）')
     expect(text).toContain('正式启用 52 条：已返回 718 / 1040 项（确定问题 87 项，规则失败 10 项）')
     expect(text).toContain('正式启用 52 条（清单 83 个质控点）')

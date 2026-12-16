@@ -301,7 +301,7 @@ async function pollJob(jobId: string, generation = sessionGeneration, key = stor
     const status = String(response.data.status || '')
       .trim()
       .toLowerCase()
-    // failed 可以是后台自动补跑的中间态，此时不能清除轮询或允许重复提交。
+    // 排队或执行中继续轮询，避免提前解锁重复提交。
     if (isBatchJobPollingActive(response.data)) {
       state.value = 'running'
       progressMessage.value =

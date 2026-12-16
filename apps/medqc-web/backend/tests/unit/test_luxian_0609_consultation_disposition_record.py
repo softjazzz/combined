@@ -577,7 +577,7 @@ async def test_supported_client_uses_existing_output_options_without_extra_calls
             return await super().generate(prompt)
 
     opinion_resp = opinions("给予气压治疗", "遵照执行")
-    action_resp = response(item("给予气压治疗", "遵照执行", "generic"))
+    action_resp = response({**item("给予气压治疗", "遵照执行", "generic"), "gap_reason": "未写明是否安排气压治疗"})
     client = StructuredClient(opinion_resp, action_resp)
     result = await record.check_disposition_record(
         documents=documents("建议给予气压治疗。遵照执行。"), llm_client=client
@@ -638,9 +638,38 @@ async def test_new_rule_reads_only_execution_record_and_does_not_read_orders(
         source_schema=None,
         llm_client=client,
     )
-    assert requested == ["consultation_record"]
+    assert requested == ["consultation_record", "inpat_drug_order", "inpat_nondrug_order", "discharge_record"]
     assert execution.results[0]["status"] == "non_compliant"
     assert execution.planned_rule_ids == (record.RULE_ID,)
+
+    # 书面已明确具体处置时，不额外读取医嘱（保持零开销快路径）。
+    requested.clear()
+
+    def read_compliant(**kwargs):
+        requested.append(kwargs["source_key"])
+        return [
+            {
+                "document_title": "会诊执行记录",
+                "record_time": "2026-07-20 15:59:00",
+                "record_content": "会诊建议给予气压治疗。已给予气压治疗每日2次。",
+            }
+        ]
+
+    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", read_compliant)
+    compliant_client = Client(
+        opinions("给予气压治疗", "已给予气压治疗每日2次"),
+        response(item("给予气压治疗", "已给予气压治疗每日2次", "performed")),
+    )
+    compliant_exec = await episode.execute_luxian_0609_native_consultation_episode_rules(
+        rule_ids=(record.RULE_ID,),
+        institute_id="i",
+        patient_id="p",
+        visit_id="v",
+        source_schema=None,
+        llm_client=compliant_client,
+    )
+    assert requested == ["consultation_record"]
+    assert compliant_exec.results[0]["status"] == "compliant"
 
 
 def test_new_rule_is_registered_as_independent_writing_check():
@@ -687,17 +716,28 @@ async def test_new_rule_binds_record_evidence_and_renders_independent_customer_r
 
     def read(**kwargs):
         source_keys.append(kwargs["source_key"])
-        assert kwargs["source_key"] == "consultation_record"
+        assert kwargs["source_key"] in {
+            "consultation_record",
+            "daily_course_record",
+            "senior_course_record",
+            "discharge_record",
+            "inpat_drug_order",
+            "inpat_nondrug_order",
+        }
         return SnapshotSourceRows.create(
-            source_key="consultation_record",
-            rows=[
-                {
-                    "document_id": "SYNTHETIC-DOCUMENT",
-                    "document_title": "会诊执行记录",
-                    "record_time": "2026-07-20 15:59:00",
-                    "record_content": "会诊建议给予气压治疗。以上已遵嘱执行。",
-                }
-            ],
+            source_key=kwargs["source_key"],
+            rows=(
+                [
+                    {
+                        "document_id": "SYNTHETIC-DOCUMENT",
+                        "document_title": "会诊执行记录",
+                        "record_time": "2026-07-20 15:59:00",
+                        "record_content": "会诊建议给予气压治疗。以上已遵嘱执行。",
+                    }
+                ]
+                if kwargs["source_key"] == "consultation_record"
+                else []
+            ),
             truncated=False,
             limit_rows=48,
         )
@@ -752,7 +792,14 @@ async def test_new_rule_binds_record_evidence_and_renders_independent_customer_r
         facts, _ = validated_customer_explanation(result, rule_id=record.RULE_ID, status=result["status"])
         assert facts["unspecific_document_count"] == 1
     result = render_luxian_0609_customer_result(decision=reduced[0])
-    assert source_keys == ["consultation_record"]
+    assert set(source_keys) == {
+        "consultation_record",
+        "daily_course_record",
+        "senior_course_record",
+        "discharge_record",
+        "inpat_drug_order",
+        "inpat_nondrug_order",
+    }
     assert result["status"] == (
         "technical_error" if tamper_reference else "non_compliant"
     )
@@ -773,6 +820,8 @@ async def test_new_rule_binds_record_evidence_and_renders_independent_customer_r
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("feedback", "kind", "action_error", "mixed", "unquoted_feedback", "expected"), [
     ("以上已遵嘱执行", "generic", False, False, "", ("non_compliant", "requirement_violated")),
+    ("遵照执行", "generic", False, False, "", ("non_compliant", "requirement_violated")),
+    ("遵照执行", "generic", False, False, "已执行气压治疗。", ("data_gap", "source_readiness_unproven")),
     ("以上已遵嘱执行", "generic", True, False, "", ("data_gap", "source_readiness_unproven")),
     ("", "missing", False, False, "", ("data_gap", "source_readiness_unproven")),
     ("以上已遵嘱执行", "generic", False, True, "", ("non_compliant", "requirement_violated")),
@@ -785,9 +834,12 @@ async def test_new_rule_binds_record_evidence_and_renders_independent_customer_r
         ("data_gap", "source_readiness_unproven"), id="response-omitted-before-action-error",
     ),
 ])
+@pytest.mark.parametrize("observed_only", [False, True])
 async def test_automatic_disposition_requires_independent_grounded_evidence(
-    no_response_freeze, feedback, kind, action_error, mixed, unquoted_feedback, expected,
+    no_response_freeze, feedback, kind, action_error, mixed, unquoted_feedback, expected, observed_only,
 ):
+    from contextlib import nullcontext
+    from app.services.material_review import material_review
     from app.services import automatic_material_scope, case_material_snapshot as material
     from app.services.luxian_0609.decision_binding import bind_and_reduce_luxian_0609_rule_decisions
     from app.services.luxian_0609.evidence_snapshot_provider import (
@@ -802,8 +854,12 @@ async def test_automatic_disposition_requires_independent_grounded_evidence(
         "record_time": "2026-07-20 15:59:00",
         "record_content": "会诊建议给予气压治疗。" + unquoted_feedback + feedback,
     }
+    advice = "给予气压治疗"
+    if feedback == "遵照执行":
+        advice = "建议给予气压治疗"
+        row["record_content"] = f"会诊意见：{advice}。{unquoted_feedback}本科室处理：{feedback}。"
     rows = [row]
-    opinion_answer = opinions("给予气压治疗", feedback)
+    opinion_answer = opinions(advice, feedback)
     action_answer = response(item("给予气压治疗", feedback, kind))
     if mixed:
         rows.append({
@@ -825,7 +881,8 @@ async def test_automatic_disposition_requires_independent_grounded_evidence(
             source_key=kwargs["source_key"], rows=rows, truncated=False, limit_rows=48,
         ),
     )
-    with material.activate({"automatic_material": {"sources": {source_key: scope}}}):
+    snapshot = {} if observed_only else {"automatic_material": {"sources": {source_key: scope}}}
+    with material.activate(snapshot), (material_review() if observed_only else nullcontext()):
         outcome = await episode.execute_luxian_0609_native_consultation_episode_rules(
             rule_ids=(record.RULE_ID,), decision_rule_ids=(record.RULE_ID,),
             institute_id="I", patient_id="P", visit_id="V", source_schema=None,
@@ -1831,9 +1888,9 @@ async def test_disposition_distinguishes_generic_and_missing_feedback_with_per_d
         visit_id="SYNTHETIC-VISIT",
         source_schema=None,
         created_at="2026-08-15T10:00:00+08:00",
-        row_reader=lambda **_: SnapshotSourceRows.create(
-            source_key="consultation_record",
-            rows=rows,
+        row_reader=lambda **kw: SnapshotSourceRows.create(
+            source_key=kw["source_key"],
+            rows=rows if kw["source_key"] == "consultation_record" else [],
             truncated=False,
             limit_rows=48,
         ),
@@ -1926,6 +1983,8 @@ async def test_disposition_distinguishes_generic_and_missing_feedback_with_per_d
     assert "请会诊执行记录" in result["findings"]
     assert "1 篇仅写笼统回应" in result["findings"]
     assert "1 篇未记载申请科室处置反馈" in result["findings"]
+    assert "给予头孢曲松抗感染" in result["findings"]
+    assert "完善头颅MRI检查" in result["findings"]
     assert "逐篇核对依据（仅核对请会诊执行记录" in result["evidence"]
     assert "给予头孢曲松抗感染" in result["evidence"]
     assert "完善头颅MRI检查" in result["evidence"]
@@ -1933,3 +1992,829 @@ async def test_disposition_distinguishes_generic_and_missing_feedback_with_per_d
     assert "consultation_record-" not in json.dumps(facts, ensure_ascii=False)
     assert "SYNTHETIC-DOC" not in result["findings"]
     assert "SYNTHETIC-DOC" not in result["evidence"]
+
+
+@pytest.mark.asyncio
+async def test_030105_findings_and_suggestion_include_specific_gap_reasons():
+    from app.services.luxian_0609.customer_remediation import build_customer_remediation_suggestion
+    from app.services.luxian_0609.customer_renderer import _consultation_disposition_finding_and_evidence
+
+    text = (
+        "心内科会诊意见：建议继续服用原降压药，0.5片 qod，注意监测血压。"
+        "处理：遵会诊意见，建议继续降血压治疗，定期复查。"
+    )
+    client = Client(
+        opinions(
+            "建议继续服用原降压药，0.5片 qod，注意监测血压。",
+            "遵会诊意见，建议继续降血压治疗，定期复查。",
+        ),
+        response(
+            medications=[
+                {
+                    **item(
+                        "建议继续服用原降压药，0.5片 qod，注意监测血压。",
+                        "遵会诊意见，建议继续降血压治疗，定期复查。",
+                        "generic",
+                    ),
+                    "gap_reason": "未写明0.5片 qod具体用法及血压监测安排",
+                }
+            ]
+        ),
+    )
+    outcome = await record.check_disposition_record(documents=documents(text), llm_client=client)
+    assert outcome.status == "non_compliant"
+    assert len(outcome.document_issues) == 1
+    issue = outcome.document_issues[0]
+    assert issue["issue_kind"] == "generic_feedback"
+    assert issue["gap_reasons"] == ["未写明0.5片 qod具体用法及血压监测安排"]
+
+    safe_facts = record.safe_disposition_display_facts(
+        {
+            "failure_kind": "consultation_disposition_unspecific",
+            "unspecific_document_count": 1,
+            "generic_feedback_document_count": 1,
+            "missing_feedback_document_count": 0,
+            "document_issues": [
+                {
+                    "document_index": 1,
+                    "document_title": "请会诊执行记录",
+                    "record_time": "2026-10-01 11:34",
+                    "issue_kind": "generic_feedback",
+                    "unspecific_suggestions": list(issue["unspecific_suggestions"]),
+                    "feedback_excerpt": issue["feedback_excerpt"],
+                    "gap_reasons": list(issue["gap_reasons"]),
+                }
+            ],
+        }
+    )
+    assert safe_facts is not None
+    finding, evidence = _consultation_disposition_finding_and_evidence(safe_facts)
+    suggestion = build_customer_remediation_suggestion(
+        rule_id=record.RULE_ID,
+        status="non_compliant",
+        reason_code="requirement_violated",
+        facts=safe_facts,
+    )
+    assert "0.5片 qod" in finding
+    assert "原文回应：「遵会诊意见，建议继续降血压治疗，定期复查。」" in finding
+    assert "具体缺漏：未写明0.5片 qod具体用法及血压监测安排" in finding
+    assert "具体缺漏：未写明0.5片 qod具体用法及血压监测安排" in evidence
+    assert "请会诊执行记录（2026-10-01 11:34）" in suggestion
+    assert "未写明0.5片 qod具体用法及血压监测安排" in suggestion
+
+
+@pytest.mark.asyncio
+async def test_030105_partial_missing_with_existing_feedback_preserves_feedback_excerpt():
+    text = (
+        "会诊意见：建议加用甲药并监测血压。"
+        "处理：遵会诊意见，继续对症治疗。"
+    )
+    client = Client(
+        opinions("建议加用甲药并监测血压。", "遵会诊意见，继续对症治疗。"),
+        response(
+            medications=[
+                {
+                    **item("建议加用甲药并监测血压。", "", "missing"),
+                    "gap_reason": "未回应加用甲药及监测血压安排",
+                }
+            ]
+        ),
+    )
+    outcome = await record.check_disposition_record(documents=documents(text), llm_client=client)
+    assert outcome.status == "non_compliant"
+    assert outcome.document_issues[0]["issue_kind"] == "generic_feedback"
+    assert outcome.document_issues[0]["feedback_excerpt"] == "遵会诊意见，继续对症治疗。"
+    assert outcome.document_issues[0]["gap_reasons"] == ["未回应加用甲药及监测血压安排"]
+
+
+def _synthetic_submitted_sample_state(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from sqlalchemy.engine import make_url
+    from app.database import connection as business
+    from app.services import case_material_snapshot as material
+    from app.services.clinical_source_contract import KEYS
+
+    monkeypatch.setenv("QC_CASE_MATERIAL_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        business,
+        "engine",
+        SimpleNamespace(url=make_url("postgresql://synthetic@invalid.test/synthetic")),
+    )
+    identity = ("SYNTHETIC-I", "pdfp_SYNTHETIC", "pdfv_SYNTHETIC")
+    schema = "pdfmat_012345abcdef"
+    return {
+        "identity": list(identity),
+        "binding": material.source_binding(identity),
+        "schema": schema,
+        "validation_material": {"identity": list(identity), "schema": schema, "documents": []},
+        "read_contract": {"table_identity_columns": {"consultation_record": list(KEYS)}},
+        "tables": {"consultation_record": []},
+        "columns": {"consultation_record": list(KEYS)},
+    }
+
+
+@pytest.mark.parametrize(
+    ("source", "opinion_quotes", "feedback_quotes", "expected"),
+    [
+        # 1. 签名后带医生姓名 + 分号衔接笼统回应
+        (
+            "会诊意见：建议1周后复查胸部CT；以上会诊意见遵嘱执行。医生签名：张合成",
+            ["建议1周后复查胸部CT"],
+            ["以上会诊意见遵嘱执行。"],
+            True,
+        ),
+        # 2. 逗号衔接短笼统回应“遵执。” + 医生姓名
+        (
+            "今专科医师会诊示：建议给予电针康复治疗,遵执。医生签名:李合成",
+            ["建议给予电针康复治疗"],
+            ["遵执。"],
+            True,
+        ),
+        # 3. 含“处理:”结构标签与非固定词表笼统回应
+        (
+            "会诊意见：建议完善胃肠镜检查。处理:遵会诊意见执行，与患者及家属进一步沟通胃肠镜检查。医生签名:",
+            ["建议完善胃肠镜检查"],
+            ["遵会诊意见执行，与患者及家属进一步沟通胃肠镜检查。"],
+            True,
+        ),
+        # 4. 含“会诊执行:”结构标签与仅回应部分建议（其余遗漏）
+        (
+            "会诊意见：建议完善痰检验及支气管镜检查。会诊执行:患者家属表示不行支气管镜检查。医生签名:",
+            ["建议完善痰检验及支气管镜检查"],
+            ["患者家属表示不行支气管镜检查。"],
+            True,
+        ),
+        # 5. 完全无反馈但文书完整至医生签名
+        (
+            "会诊意见：建议完善腹部彩超检查。医生签名：王合成",
+            ["建议完善腹部彩超检查"],
+            [],
+            True,
+        ),
+        # 6. 意见与反馈之间仅有会诊医师客套结语（我科随访/谢邀）
+        (
+            "会诊意见：建议复查血常规，我科随访。以上已遵嘱执行。医生签名：",
+            ["建议复查血常规"],
+            ["以上已遵嘱执行。"],
+            True,
+        ),
+        # 反例 7. 截断无医生签名 -> fail-closed
+        (
+            "会诊意见：建议完善腹部彩超检查。遵执。",
+            ["建议完善腹部彩超检查"],
+            ["遵执。"],
+            False,
+        ),
+        # 反例 8. 医生签名后存在临床正文 -> fail-closed
+        (
+            "会诊意见：建议完善腹部彩超检查。遵执。医生签名：已安排明日彩超。",
+            ["建议完善腹部彩超检查"],
+            ["遵执。"],
+            False,
+        ),
+        # 反例 9. 意见与反馈之间跳过未引用的具体处置正文 -> fail-closed
+        (
+            "会诊意见：建议给予气压治疗。已予气压治疗。遵照执行。医生签名：张合成",
+            ["建议给予气压治疗"],
+            ["遵照执行。"],
+            False,
+        ),
+        # 反例 10. 反馈引文之后至签名前遗漏具体处置正文 -> fail-closed
+        (
+            "会诊意见：建议给予气压治疗。遵照执行，已予气压治疗。医生签名：张合成",
+            ["建议给予气压治疗"],
+            ["遵照执行"],
+            False,
+        ),
+        # 反例 11. 声称无反馈但意见之后至签名前存在具体处置正文 -> fail-closed
+        (
+            "会诊意见：建议完善腹部彩超。已安排明日腹部彩超。医生签名：张合成",
+            ["建议完善腹部彩超"],
+            [],
+            False,
+        ),
+        # 反例 12. 多段反馈引文之间跳过具体处置句子 -> fail-closed
+        (
+            "会诊意见：建议甲药和乙药。已用甲药。已用乙药。遵照执行。医生签名：张合成",
+            ["建议甲药和乙药"],
+            ["已用甲药", "遵照执行"],
+            False,
+        ),
+        # 反例 13. 存在多个医生签名（疑似拼接文书） -> fail-closed
+        (
+            "会诊意见：建议甲药。医生签名：甲。遵执。医生签名：乙",
+            ["建议甲药"],
+            ["遵执"],
+            False,
+        ),
+    ],
+)
+def test_submitted_complete_disposition_evidence_hard_boundaries(
+    monkeypatch, tmp_path, source, opinion_quotes, feedback_quotes, expected
+):
+    from app.services import case_material_snapshot as material
+    from app.services.material_review import material_review
+
+    state = _synthetic_submitted_sample_state(monkeypatch, tmp_path)
+    role = {"opinion_quotes": opinion_quotes, "feedback_quotes": feedback_quotes}
+    with material.activate(state), material_review():
+        assert record._has_complete_submitted_disposition_evidence(source, role) is expected
+    # 非登记样本上下文（如自动取材或未激活 material_review）下绝不放行。
+    assert record._has_complete_submitted_disposition_evidence(source, role) is False
+    auto_state = {**state, "automatic_material": {"sources": {}}}
+    with material.activate(auto_state), material_review():
+        assert record._has_complete_submitted_disposition_evidence(source, role) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("variant", "expected_status", "expected_reason", "expected_positive"),
+    [
+        ("signed_generic_comma", "non_compliant", "requirement_violated", True),
+        ("signed_missing_partial", "non_compliant", "requirement_violated", True),
+        ("unquoted_middle_concrete", "data_gap", "source_readiness_unproven", False),
+        ("stage2_transport_error", "data_gap", "source_readiness_unproven", False),
+        ("other_doc_truncated_issue", "data_gap", "source_readiness_unproven", False),
+    ],
+)
+async def test_submitted_sample_consultation_end_to_end_binding_and_guard(
+    monkeypatch, tmp_path, no_response_freeze, variant, expected_status, expected_reason, expected_positive
+):
+    from app.services import case_material_snapshot as material
+    from app.services.material_review import material_review
+    from app.services.luxian_0609.decision_binding import bind_and_reduce_luxian_0609_rule_decisions
+    from app.services.luxian_0609.evidence_snapshot_provider import (
+        SnapshotSourceRows,
+        build_luxian_0609_evidence_read_session,
+    )
+
+    state = _synthetic_submitted_sample_state(monkeypatch, tmp_path)
+    if variant == "signed_generic_comma":
+        content = "请康复科会诊示:建议给予电刺激治疗以缓解疼痛,遵执。医生签名:张合成"
+        op_ans = opinions("建议给予电刺激治疗以缓解疼痛", "遵执。")
+        act_ans = response(item("给予电刺激治疗以缓解疼痛", "遵执。", "generic"))
+    elif variant == "signed_missing_partial":
+        content = "请感染科会诊示:建议诱导痰检验及支气管镜检查。会诊执行:患者家属拒绝支气管镜检查。医生签名:李合成"
+        op_ans = opinions("建议诱导痰检验及支气管镜检查", "患者家属拒绝支气管镜检查。")
+        act_ans = response(
+            examinations=(
+                item("诱导痰检验", "", "missing"),
+                item("支气管镜检查", "患者家属拒绝支气管镜检查。", "declined"),
+            )
+        )
+    elif variant == "unquoted_middle_concrete":
+        content = "请康复科会诊示:建议给予电刺激治疗。本科已安排电刺激治疗。遵执。医生签名:张合成"
+        op_ans = opinions("建议给予电刺激治疗", "遵执。")
+        act_ans = response(item("给予电刺激治疗", "遵执。", "generic"))
+    elif variant == "stage2_transport_error":
+        content = "请康复科会诊示:建议给予电刺激治疗以缓解疼痛,遵执。医生签名:张合成"
+        op_ans = opinions("建议给予电刺激治疗以缓解疼痛", "遵执。")
+        act_ans = RuntimeError("模拟二阶段调用异常")
+    else:  # other_doc_held_issue
+        content = "请感染科会诊示:建议诱导痰检验及支气管镜检查。会诊执行:患者家属拒绝支气管镜检查。医生签名:李合成"
+        op_ans = opinions("建议诱导痰检验及支气管镜检查", "患者家属拒绝支气管镜检查。")
+        act_ans = response(
+            examinations=(
+                item("诱导痰检验", "", "missing"),
+                item("支气管镜检查", "患者家属拒绝支气管镜检查。", "declined"),
+            )
+        )
+
+    rows = [
+        {
+            "document_id": "SYN-CONSULT-1",
+            "document_title": "请会诊执行记录",
+            "record_time": "2026-08-20 14:14:00",
+            "record_content": content,
+        }
+    ]
+    if variant == "other_doc_truncated_issue":
+        rows.append(
+            {
+                "document_id": "SYN-CONSULT-TRUNC",
+                "document_title": "请会诊执行记录",
+                "record_time": "2026-08-21 10:00:00",
+                "record_content": "受损文书[截断]",
+            }
+        )
+    state["tables"]["consultation_record"] = rows
+    session = build_luxian_0609_evidence_read_session(
+        selected_rule_ids=(record.RULE_ID,),
+        institute_id="SYNTHETIC-I",
+        patient_id="pdfp_SYNTHETIC",
+        visit_id="pdfv_SYNTHETIC",
+        source_schema=state["schema"],
+        created_at="2026-08-25T10:00:00+08:00",
+        row_reader=lambda **kwargs: SnapshotSourceRows.create(
+            source_key=kwargs["source_key"],
+            rows=rows,
+            truncated=False,
+            limit_rows=48,
+        ),
+    )
+    with material.activate(state), material_review():
+        exec_res = await episode.execute_luxian_0609_native_consultation_episode_rules(
+            rule_ids=(record.RULE_ID,),
+            decision_rule_ids=(record.RULE_ID,),
+            institute_id="SYNTHETIC-I",
+            patient_id="pdfp_SYNTHETIC",
+            visit_id="pdfv_SYNTHETIC",
+            source_schema=state["schema"],
+            evidence_materials=session.materials,
+            evidence_snapshot=session.snapshot,
+            llm_client=Client(op_ans, act_ans),
+        )
+        reduced, = bind_and_reduce_luxian_0609_rule_decisions(
+            decisions=exec_res.decisions,
+            expected_rule_ids=(record.RULE_ID,),
+            snapshot=session.snapshot,
+            evidence_materials=session.materials,
+        )
+    assert (reduced.final_state.value, reduced.reason_code) == (expected_status, expected_reason)
+    assert bool(exec_res.decisions[0].positive_document_refs) is expected_positive
+
+
+@pytest.mark.parametrize("wrapper_key", ["choices", "content", "text", "output_text", "response"])
+def test_payload_extracts_all_supported_llm_response_shapes(wrapper_key):
+    raw_json = json.dumps({"schema_version": record.SCHEMA_VERSION, "documents": []}, ensure_ascii=False)
+    if wrapper_key == "choices":
+        resp = {"choices": [{"finish_reason": "stop", "message": {"content": raw_json}}]}
+    else:
+        resp = {wrapper_key: raw_json}
+    assert record._payload(resp) == {"schema_version": record.SCHEMA_VERSION, "documents": []}
+    content, _ = record._review_response_parts(resp)
+    assert content == raw_json
+
+
+def _order_exec_response(*items):
+    return {
+        "content": json.dumps(
+            {
+                "schema_version": record.ORDER_EXECUTION_SCHEMA_VERSION,
+                "items": list(items),
+            },
+            ensure_ascii=False,
+        )
+    }
+
+
+@pytest.mark.asyncio
+async def test_030105_order_execution_clears_generic_feedback_when_orders_match():
+    text = "会诊意见：建议加用左氧氟沙星滴眼液 qid 抗炎；完善胸部CT检查。处理：遵会诊意见执行。"
+    client = Client(
+        opinions("建议加用左氧氟沙星滴眼液 qid 抗炎；完善胸部CT检查。", "遵会诊意见执行。"),
+        response(
+            medications=[item("建议加用左氧氟沙星滴眼液 qid 抗炎", "遵会诊意见执行。", "generic")],
+            examinations=[item("完善胸部CT检查", "遵会诊意见执行。", "generic")],
+        ),
+        _order_exec_response(
+            {
+                "ref": "consultation_record-1",
+                "action_index": 1,
+                "verdict": "matched",
+                "matched_order_refs": ["order-drug-1"],
+                "matched_summary": "长期医嘱：左氧氟沙星滴眼液 qid",
+                "gap_reason": "",
+            },
+            {
+                "ref": "consultation_record-1",
+                "action_index": 2,
+                "verdict": "matched",
+                "matched_order_refs": ["order-nondrug-1"],
+                "matched_summary": "临时医嘱：胸部CT平扫",
+                "gap_reason": "",
+            },
+        ),
+    )
+    orders = (
+        {
+            "ref": "order-drug-1",
+            "order_kind": "drug",
+            "name": "左氧氟沙星滴眼液",
+            "dose": "1滴",
+            "frequency": "qid",
+            "route": "滴眼",
+            "repeat_indicator": "长期",
+            "start_time": "2026-07-20 16:20:00",
+            "end_time": "",
+            "order_status": "新开",
+            "canceled_datetime": "",
+        },
+        {
+            "ref": "order-nondrug-1",
+            "order_kind": "nondrug",
+            "name": "胸部CT平扫",
+            "dose": "1次",
+            "frequency": "",
+            "route": "检查",
+            "repeat_indicator": "临时",
+            "start_time": "2026-07-20 16:25:00",
+            "end_time": "",
+            "order_status": "执行",
+            "canceled_datetime": "",
+        },
+    )
+    outcome = await record.check_disposition_record(
+        documents=documents(text),
+        order_records=orders,
+        llm_client=client,
+    )
+    assert outcome.status == "compliant"
+    assert outcome.reason == "requirement_satisfied"
+    assert outcome.order_checked is True
+    assert outcome.order_fact_refs == ("order-drug-1", "order-nondrug-1")
+    assert outcome.llm_call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_030105_order_execution_partial_match_keeps_non_compliant_with_matched_note():
+    from app.services.luxian_0609.customer_renderer import _consultation_disposition_finding_and_evidence
+
+    text = "会诊意见：建议继续服用原降压药0.5片 qod，注意监测血压。处理：遵会诊意见，继续降压治疗。"
+    client = Client(
+        opinions("建议继续服用原降压药0.5片 qod，注意监测血压。", "遵会诊意见，继续降压治疗。"),
+        response(
+            medications=[item("建议继续服用原降压药0.5片 qod，注意监测血压。", "遵会诊意见，继续降压治疗。", "generic")],
+        ),
+        _order_exec_response(
+            {
+                "ref": "consultation_record-1",
+                "action_index": 1,
+                "verdict": "partial",
+                "matched_order_refs": ["order-nondrug-bp"],
+                "matched_summary": "长期医嘱：测血压 每日2次",
+                "gap_reason": "医嘱已有血压监测，但未见降压药0.5片 qod处方",
+            },
+        ),
+    )
+    orders = (
+        {
+            "ref": "order-nondrug-bp",
+            "order_kind": "nondrug",
+            "name": "测血压(无费用)",
+            "dose": "",
+            "frequency": "每日2次",
+            "route": "治疗",
+            "repeat_indicator": "长期",
+            "start_time": "2026-07-19 14:00:00",
+            "end_time": "2026-07-21 08:00:00",
+            "order_status": "新开",
+            "canceled_datetime": "",
+        },
+    )
+    outcome = await record.check_disposition_record(
+        documents=documents(text),
+        order_records=orders,
+        llm_client=client,
+    )
+    assert outcome.status == "non_compliant"
+    assert outcome.order_checked is True
+    assert outcome.order_fact_refs == ("order-nondrug-bp",)
+    issue = outcome.document_issues[0]
+    assert issue["matched_order_notes"] == ["长期医嘱：测血压 每日2次"]
+    assert issue["gap_reasons"] == ["医嘱已有血压监测，但未见降压药0.5片 qod处方"]
+
+    safe_facts = record.safe_disposition_display_facts(
+        {
+            "failure_kind": "consultation_disposition_unspecific",
+            "unspecific_document_count": 1,
+            "generic_feedback_document_count": 1,
+            "missing_feedback_document_count": 0,
+            "order_checked": True,
+            "document_issues": [
+                {
+                    "document_index": 1,
+                    "document_title": "请会诊执行记录",
+                    "record_time": "2026-07-20 15:59",
+                    "issue_kind": "generic_feedback",
+                    "unspecific_suggestions": list(issue["unspecific_suggestions"]),
+                    "feedback_excerpt": issue["feedback_excerpt"],
+                    "gap_reasons": list(issue["gap_reasons"]),
+                    "matched_order_notes": list(issue["matched_order_notes"]),
+                    "order_checked": True,
+                }
+            ],
+        }
+    )
+    assert safe_facts is not None
+    finding, evidence = _consultation_disposition_finding_and_evidence(safe_facts)
+    assert "已同步核对住院医嘱" in finding
+    assert "有效医嘱已见：长期医嘱：测血压 每日2次" in finding
+    assert "具体缺漏：医嘱已有血压监测，但未见降压药0.5片 qod处方" in finding
+    assert "已结合请会诊执行记录与本次住院有效医嘱核对" in evidence
+
+
+@pytest.mark.asyncio
+async def test_030105_order_execution_excludes_voided_and_pre_consult_ended_orders():
+    text = "会诊意见：建议加用甲药口服。处理：遵会诊意见执行。"
+    client = Client(
+        opinions("建议加用甲药口服。", "遵会诊意见执行。"),
+        response(medications=[item("建议加用甲药口服。", "遵会诊意见执行。", "generic")]),
+    )
+    orders = (
+        {
+            "ref": "order-void",
+            "order_kind": "drug",
+            "name": "甲药",
+            "dose": "1片",
+            "frequency": "qd",
+            "route": "口服",
+            "repeat_indicator": "长期",
+            "start_time": "2026-07-20 16:10:00",
+            "end_time": "",
+            "order_status": "作废",
+            "canceled_datetime": "2026-07-20 16:15:00",
+        },
+        {
+            "ref": "order-ended-before",
+            "order_kind": "drug",
+            "name": "甲药",
+            "dose": "1片",
+            "frequency": "qd",
+            "route": "口服",
+            "repeat_indicator": "长期",
+            "start_time": "2026-07-18 09:00:00",
+            "end_time": "2026-07-19 18:00:00",
+            "order_status": "停止",
+            "canceled_datetime": "",
+        },
+    )
+    outcome = await record.check_disposition_record(
+        documents=documents(text),
+        order_records=orders,
+        llm_client=client,
+    )
+    assert outcome.status == "non_compliant"
+    assert outcome.order_checked is True
+    assert outcome.order_fact_refs == ()
+
+
+    # 窗口内无有效候选医嘱，不应再多发第 3 次 LLM 调用。
+    assert outcome.llm_call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_030105_order_execution_rejects_hallucinated_order_ref():
+    text = "会诊意见：建议加用甲药口服。处理：遵会诊意见执行。"
+    client = Client(
+        opinions("建议加用甲药口服。", "遵会诊意见执行。"),
+        response(medications=[item("建议加用甲药口服。", "遵会诊意见执行。", "generic")]),
+        _order_exec_response(
+            {
+                "ref": "consultation_record-1",
+                "action_index": 1,
+                "verdict": "matched",
+                "matched_order_refs": ["order-hallucinated-999"],
+                "matched_summary": "不存在的医嘱",
+                "gap_reason": "",
+            },
+        ),
+    )
+    orders = (
+        {
+            "ref": "order-real-other",
+            "order_kind": "drug",
+            "name": "氯化钠注射液",
+            "dose": "250ml",
+            "frequency": "qd",
+            "route": "静脉滴注",
+            "repeat_indicator": "长期",
+            "start_time": "2026-07-20 16:10:00",
+            "end_time": "",
+            "order_status": "新开",
+            "canceled_datetime": "",
+        },
+    )
+    outcome = await record.check_disposition_record(
+        documents=documents(text),
+        order_records=orders,
+        llm_client=client,
+    )
+    assert outcome.status == "non_compliant"
+    assert outcome.order_checked is True
+    assert outcome.order_fact_refs == ()
+
+
+@pytest.mark.asyncio
+async def test_030105_order_bucket_aggregation_preserves_nondrug_and_late_drug_orders():
+    """P0 回归：150 条药嘱+150 条非药嘱不再被 80 上限截断，聚合分桶后非药与后段新开药均进入核对。"""
+    text = "会诊意见：建议加用美罗培南抗感染，复查胸部CT及血气分析。处理：遵会诊意见执行。"
+    orders = []
+    # 120 条重复生理盐水 + 29 条其他静滴 + 第 150 条才是会诊后 30min 新开的美罗培南
+    for i in range(1, 121):
+        orders.append({
+            "ref": f"order-drug-nacl-{i}",
+            "order_kind": "drug",
+            "name": "0.9%氯化钠注射液",
+            "dose": "250ml",
+            "frequency": "qd",
+            "route": "静脉滴注",
+            "repeat_indicator": "长期",
+            "start_time": f"2026-07-18 08:{i % 60:02d}:00",
+            "end_time": "",
+            "order_status": "新开",
+            "canceled_datetime": "",
+        })
+    orders.append({
+        "ref": "order-drug-mero-150",
+        "order_kind": "drug",
+        "name": "注射用美罗培南",
+        "dose": "1g",
+        "frequency": "q8h",
+        "route": "静脉滴注",
+        "repeat_indicator": "长期",
+        "start_time": "2026-07-20 16:30:00",
+        "end_time": "",
+        "order_status": "新开",
+        "canceled_datetime": "",
+    })
+    for i in range(1, 41):
+        orders.append({
+            "ref": f"order-nondrug-abg-{i}",
+            "order_kind": "nondrug",
+            "name": "血气分析",
+            "dose": "1次",
+            "frequency": "",
+            "route": "检验",
+            "repeat_indicator": "临时",
+            "start_time": f"2026-07-{21 + (i - 1) // 24:02d} {(i - 1) % 24:02d}:00:00",
+            "end_time": "",
+            "order_status": "执行",
+            "canceled_datetime": "",
+        })
+    orders.append({
+        "ref": "order-nondrug-ct-99",
+        "order_kind": "nondrug",
+        "name": "胸部CT平扫",
+        "dose": "1次",
+        "frequency": "",
+        "route": "检查",
+        "repeat_indicator": "临时",
+        "start_time": "2026-07-20 16:45:00",
+        "end_time": "",
+        "order_status": "执行",
+        "canceled_datetime": "",
+    })
+
+    client = Client(
+        opinions("建议加用美罗培南抗感染，复查胸部CT及血气分析。", "遵会诊意见执行。"),
+        response(
+            medications=[item("建议加用美罗培南抗感染", "遵会诊意见执行。", "generic")],
+            examinations=[
+                item("复查胸部CT", "遵会诊意见执行。", "generic"),
+                item("血气分析", "遵会诊意见执行。", "generic"),
+            ],
+        ),
+        _order_exec_response(
+            {
+                "ref": "consultation_record-1",
+                "action_index": 1,
+                "verdict": "matched",
+                "matched_order_refs": ["order-drug-mero-150"],
+                "matched_summary": "长期医嘱注射用美罗培南1g q8h",
+                "gap_reason": "",
+            },
+            {
+                "ref": "consultation_record-1",
+                "action_index": 2,
+                "verdict": "matched",
+                "matched_order_refs": ["order-nondrug-ct-99"],
+                "matched_summary": "临时医嘱胸部CT平扫",
+                "gap_reason": "",
+            },
+            {
+                "ref": "consultation_record-1",
+                "action_index": 3,
+                "verdict": "matched",
+                "matched_order_refs": ["order-nondrug-abg-1"],
+                "matched_summary": "血气分析共40次",
+                "gap_reason": "",
+            },
+        ),
+    )
+    outcome = await record.check_disposition_record(
+        documents=documents(text),
+        order_records=orders,
+        llm_client=client,
+    )
+    # 确认第 3 次调用的 prompt 中同时包含美罗培南、胸部CT、血气分析且已聚合 count=40
+    order_prompt = client.prompts[2]
+    assert "order-drug-mero-150" in order_prompt
+    assert "order-nondrug-ct-99" in order_prompt
+    assert "血气分析" in order_prompt and '"count":40' in order_prompt
+    assert outcome.status == "compliant"
+    assert outcome.order_checked is True
+
+
+@pytest.mark.asyncio
+async def test_030105_same_day_morning_order_included_for_evening_consult_record():
+    """P1 回归：同日 10:11 开立的中药处方，晚间 18:54 补录会诊执行记录时纳入窗口。"""
+    text = "中医科会诊意见：予以生脉饮加减口服。处理：遵会诊意见加用药物。"
+    docs = [{
+        "ref": "consultation_record-1",
+        "time": "2026-10-02 18:54:00",
+        "text": text,
+        "document_title": "请会诊执行记录",
+    }]
+    orders = (
+        {
+            "ref": "order-drug-tcm-1",
+            "order_kind": "drug",
+            "name": "党参(生脉饮加减)",
+            "dose": "15g",
+            "frequency": "qd",
+            "route": "口服",
+            "repeat_indicator": "临时",
+            "start_time": "2026-10-02 10:11:00",
+            "end_time": "",
+            "order_status": "核实",
+            "canceled_datetime": "",
+        },
+    )
+    client = Client(
+        opinions("予以生脉饮加减口服。", "遵会诊意见加用药物。"),
+        response(medications=[item("予以生脉饮加减口服。", "遵会诊意见加用药物。", "generic")]),
+        _order_exec_response(
+            {
+                "ref": "consultation_record-1",
+                "action_index": 1,
+                "verdict": "matched",
+                "matched_order_refs": ["order-drug-tcm-1"],
+                "matched_summary": "同日已开立生脉饮加减中药处方",
+                "gap_reason": "",
+            },
+        ),
+    )
+    outcome = await record.check_disposition_record(documents=docs, order_records=orders, llm_client=client)
+    assert outcome.status == "compliant"
+    assert outcome.order_fact_refs == ("order-drug-tcm-1",)
+
+
+@pytest.mark.asyncio
+async def test_030105_near_discharge_within_24h_allows_ama_discharge_exemption():
+    """P1 回归：会诊后 24h 内有出院记录且明确记载家属签字自动出院时可免责；72h 后出院不触发。"""
+    text = "会诊意见：动态复查感染指标。处理：遵嘱。"
+    docs = [{
+        "ref": "consultation_record-1",
+        "time": "2026-01-03 09:14:00",
+        "text": text,
+        "document_title": "请会诊执行记录",
+    }]
+    near_followups = (
+        {
+            "ref": "followup-discharge_record-1",
+            "source": "discharge_record",
+            "time": "2026-01-03 10:35:00",
+            "text": "家属要求放弃继续住院治疗并签字自动出院。",
+        },
+    )
+    client = Client(
+        opinions("动态复查感染指标。", "遵嘱。"),
+        response(examinations=[item("动态复查感染指标。", "遵嘱。", "generic")]),
+        {
+            "content": json.dumps(
+                {
+                    "schema_version": record.FOLLOWUP_REFUSAL_SCHEMA_VERSION,
+                    "items": [
+                        {
+                            "ref": "consultation_record-1",
+                            "action_index": 1,
+                            "resolution": "discharged_before_followup",
+                            "consultation_comm_quote": "",
+                            "followup_ref": "followup-discharge_record-1",
+                            "refusal_quote": "家属要求放弃继续住院治疗并签字自动出院。",
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            )
+        },
+    )
+    outcome = await record.check_disposition_record(
+        documents=docs,
+        followup_documents=near_followups,
+        llm_client=client,
+    )
+    assert outcome.status == "compliant"
+    assert outcome.followup_fact_refs == ("followup-discharge_record-1",)
+
+    # 负例：72h 后出院不满足 24h 门控，裸写“遵嘱”不调用后续病程（保持 2 次调用且违规）
+    far_followups = (
+        {
+            "ref": "followup-discharge_record-1",
+            "source": "discharge_record",
+            "time": "2026-01-06 10:35:00",
+            "text": "家属要求放弃继续住院治疗并签字自动出院。",
+        },
+    )
+    far_client = Client(
+        opinions("动态复查感染指标。", "遵嘱。"),
+        response(examinations=[item("动态复查感染指标。", "遵嘱。", "generic")]),
+    )
+    far_outcome = await record.check_disposition_record(
+        documents=docs,
+        followup_documents=far_followups,
+        llm_client=far_client,
+    )
+    assert far_outcome.status == "non_compliant"
+    assert far_outcome.llm_call_count == 2

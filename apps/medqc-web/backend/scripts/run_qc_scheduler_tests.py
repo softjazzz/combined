@@ -195,8 +195,8 @@ SUITES: dict[str, tuple[str, ...]] = {
     "m2-release": (
         "tests/unit/test_qc_runtime_settings.py",
         "tests/unit/test_qc_partial_failure_persistence.py",
-        "tests/unit/test_qc_sichuan_batch_throughput.py::test_formal_customer_sample_model_failure_automatically_retries_failed_rule",
-        "tests/unit/test_qc_sichuan_batch_throughput.py::test_partial_failed_retry_executes_only_failed_pairs_and_merges_to_completed",
+        "tests/unit/test_qc_sichuan_batch_throughput.py::test_formal_customer_sample_model_failure_settles_partial_failed_without_auto_retry",
+        "tests/unit/test_qc_sichuan_batch_throughput.py::test_run_sichuan_workspace_batch_job_executes_single_attempt_without_retry_loop",
         "tests/unit/test_qc_outbox_maintenance.py",
         "tests/unit/test_qc_dispatch_outbox.py",
         "tests/unit/test_qc_rabbitmq_transport.py",

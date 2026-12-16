@@ -290,6 +290,9 @@ async def test_060104_v7_complete_freeze_is_isolated_and_left_untouched(monkeypa
     from tests.unit.test_exam_poc_acceptance import formal_replay
     from tests.unit.test_luxian_0609_native_exam_lab_execution import _fact_response
 
+    from app.services.luxian_0609.exam_analysis_freeze import _windows_storage_path
+
+    tmp_path = _windows_storage_path(tmp_path)
     assert check.RESULT_RECORD_VALIDATION_VERSION == "exam-record-event-identity-v8"
     rows = {
         "exam_master": ({"exam_id": "EX1", "exam_name": "胸部CT", "exam_type": "CT",

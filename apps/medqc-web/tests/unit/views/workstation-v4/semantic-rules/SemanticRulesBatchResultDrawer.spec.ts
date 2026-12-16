@@ -454,6 +454,48 @@ beforeEach(async () => {
 })
 
 describe('SemanticRulesBatchResultDrawer', () => {
+  it.each([true, false])('单病例质控卡按角色显示引用与占位信息，医生模式 %s', async (doctor) => {
+    if (doctor) {
+      vi.spyOn(ApiService, 'updateProfile').mockResolvedValue({
+        success: true, data: { id: 'doctor', roles: [UserRole.DOCTOR], is_demo_account: false },
+      })
+      await useAuthStore().updateProfile({})
+    }
+    const props = buildProps()
+    const recordRef = 'rec_0123456789abcdef01234567'
+    props.batchJobDetail = {
+      ...props.batchJobDetail, status: 'completed', rule_set_key: 'luxian_0609_qc_v1',
+      total_records: 1, summary: { ...props.batchJobDetail.summary!, total_records: 1 },
+      items: [{
+        rule_id: 'LX0609-06-04-01', rule_name: '危急值处置', status: 'non_compliant',
+        record_ref: recordRef, conclusion: '已记录首次处置间隔 8 小时。', is_compliant: false,
+        evidence: [
+          { source_type: 'crisis_value_record', source_ref: 'src_sample_a' },
+          { source_type: 'labtest_item_report', source_ref: 'src_sample_b' },
+        ],
+      }],
+      rule_results: [],
+    }
+    const wrapper = mount(SemanticRulesBatchResultDrawer, {
+      props, global: { stubs: { ...drawerStubs, QcRemediationCopyToggle: true, QcRemediationSuggestion: true } },
+    })
+    await flushPromises()
+    const panel = wrapper.get('.issue-detail-panel')
+    expect(panel.attributes('data-record-ref')).toBe(recordRef)
+    expect(panel.text()).toContain('首次处置间隔 8 小时')
+    if (doctor) {
+      expect(panel.text()).toContain('危急值记录')
+      expect(panel.text()).toContain('检验报告')
+      expect(panel.text()).not.toMatch(/rec_|src_|未分级|未知文书域|验收病历/)
+      expect(panel.find('.aggregation-count-tag').exists()).toBe(false)
+    } else {
+      expect(panel.text()).toContain(recordRef)
+      expect(panel.text()).toContain('src_sample_a')
+      expect(panel.text()).toContain('src_sample_b')
+    }
+    wrapper.unmount()
+  })
+
   it('返回样本验证和右上角关闭按钮复用同一关闭逻辑', async () => {
     const props = buildProps()
     const wrapper = mount(SemanticRulesBatchResultDrawer, {
@@ -509,35 +551,13 @@ describe('SemanticRulesBatchResultDrawer', () => {
   })
 
   it.each([
-    { retry: undefined, expected: '任务失败；未返回自动补跑计划，请查看失败原因。' },
-    {
-      retry: { status: 'planned', should_retry: true },
-      expected: '补跑计划尚未进入执行队列',
-    },
-    { retry: { status: 'queued', should_retry: true }, expected: '已排队等待自动补跑' },
-    { retry: { status: 'running', should_retry: true }, expected: '正在自动补跑失败项' },
-    {
-      retry: {
-        status: 'enqueue_failed',
-        should_retry: false,
-        reason_code: 'retry_enqueue_failed',
-      },
-      expected: '自动补跑未能进入执行队列',
-    },
-    {
-      retry: {
-        status: 'interrupted',
-        should_retry: false,
-        reason_code: 'retry_execution_interrupted',
-      },
-      expected: '自动补跑已中断，已保存结果保留',
-    },
-    { retry: { status: 'not_retryable', should_retry: false }, expected: '不适合自动补跑' },
-    { retry: { status: 'exhausted', should_retry: false }, expected: '自动补跑次数已用尽' },
-    { retry: { status: 'completed', should_retry: false }, expected: '自动补跑已结束' },
-    { retry: { status: 'queued', should_retry: false }, expected: '后台未确认自动补跑计划' },
-    { retry: { status: 'unknown', should_retry: true }, expected: '后台未确认自动补跑计划' },
-  ])('部分失败说明按后台重试状态显示：$expected', ({ retry, expected }) => {
+    { label: '新部分失败无补跑字段', retry: undefined },
+    { label: '遗留planned字段', retry: { status: 'planned', should_retry: true } },
+    { label: '遗留queued字段', retry: { status: 'queued', should_retry: true } },
+    { label: '遗留running字段', retry: { status: 'running', should_retry: true } },
+    { label: '遗留not_retryable字段', retry: { status: 'not_retryable', should_retry: false } },
+    { label: '遗留exhausted字段', retry: { status: 'exhausted', should_retry: false } },
+  ])('部分失败说明统一提示保留结果并支持发起新任务，不展示自动补跑计划：$label', ({ retry }) => {
     const props = buildProps()
     props.batchJobDetail.status = 'failed'
     props.batchJobDetail.rule_set_key = 'luxian_0609_qc_v1'
@@ -550,35 +570,15 @@ describe('SemanticRulesBatchResultDrawer', () => {
     props.batchJobDetail.failed_records = [{ rule_id: 'LX0609-07-01-02', record_ref: 'safe-case' }]
     const wrapper = mount(SemanticRulesBatchResultDrawer, { props, global: { stubs: drawerStubs } })
     const notice = wrapper.get('[data-testid="partial-failure-notice"]')
-    expect(notice.text()).toContain(expected)
-    expect(notice.text()).toContain('2050')
-    expect(notice.text()).toContain('2')
+    expect(notice.text()).toContain('重新发起新的独立质控任务')
+    expect(notice.text()).toContain('已保存 2,050 条规则记录')
+    expect(notice.text()).toContain('有 2 项质控点本次未能完成判定')
+    expect(notice.text()).not.toMatch(/未返回自动补跑计划|后台未确认自动补跑计划|任务失败；|任务仍为失败状态|项有效结果/u)
     expect(notice.text()).not.toContain('系统会自动重试')
     wrapper.unmount()
   })
 
-  it.each([
-    {
-      retry: { status: 'planned', should_retry: true },
-      expected: '补跑计划尚未进入执行队列',
-    },
-    {
-      retry: {
-        status: 'enqueue_failed',
-        should_retry: false,
-        reason_code: 'retry_enqueue_failed',
-      },
-      expected: '自动补跑未能进入执行队列',
-    },
-    {
-      retry: {
-        status: 'interrupted',
-        should_retry: false,
-        reason_code: 'retry_execution_interrupted',
-      },
-      expected: '自动补跑已中断，已保存结果保留',
-    },
-  ])('非LX0609任务Hero按$retry.status展示真实失败状态', ({ retry, expected }) => {
+  it('非LX0609部分失败任务Hero展示真实计数且不出现补跑计划文案', () => {
     const props = buildProps()
     props.batchJobDetail.status = 'failed'
     props.batchJobDetail.rule_set_key = 'custom_qc_v1'
@@ -586,17 +586,15 @@ describe('SemanticRulesBatchResultDrawer', () => {
       execution_status: 'partial_failed',
       completed_rule_count: 75,
       failed_rule_count: 1,
-      automatic_failed_rule_retry: retry,
     })
     props.batchJobDetail.failed_records = [{ rule_id: 'CUSTOM-001', record_ref: 'safe-case' }]
 
     const wrapper = mount(SemanticRulesBatchResultDrawer, { props, global: { stubs: drawerStubs } })
     const description = wrapper.get('.status-hero-desc').text()
-    expect(description).toContain('已保留 75 项有效结果')
-    expect(description).toContain('另有 1 项模型执行失败')
-    expect(description).toContain(expected)
-    expect(description).not.toContain('已排队')
-    expect(description).not.toContain('系统会自动只重试失败项')
+    expect(description).toContain('已返回 75 个规则项')
+    expect(description).toContain('1 个规则项未完成')
+    expect(description).toContain('重新发起新的独立质控任务')
+    expect(description).not.toMatch(/补跑计划|模型执行失败|任务仍为失败状态/u)
     wrapper.unmount()
   })
 
@@ -636,7 +634,7 @@ describe('SemanticRulesBatchResultDrawer', () => {
     // 2026-10-23 客户视图：泸县任务只给一行轻提示，规则编号等明细按需展开。
     const notice = wrapper.find('[data-testid="partial-failure-notice"]')
     expect(notice.text()).toContain('有 3 项质控点本次未能完成判定')
-    expect(notice.text()).toContain('已保留 1297 项有效结果')
+    expect(notice.text()).toContain('已保存 1,297 条规则记录')
     expect(notice.text()).not.toContain('LX0609-06-01-05')
     await notice.find('button').trigger('click')
     expect(wrapper.text()).toContain('LX0609-06-01-05')
@@ -1134,6 +1132,39 @@ describe('SemanticRulesBatchResultDrawer', () => {
     expect(issueCard?.text()).toContain('间隔：167.5小时')
     expect(issueCard?.text()).not.toContain('证据模板')
     expect(issueCard?.text()).not.toContain('映射执行规则')
+  })
+
+  it.each([
+    ['ai_suggested_compliant', 'AI判断：未见问题'],
+    ['ai_suggested_non_compliant', 'AI判断：疑似问题'],
+  ])('AI 建议独立分类，不计入合格、不适用或确定问题 %s', async (status, label) => {
+    const props = buildProps()
+    props.batchJobDetail.rule_set_key = 'luxian_0609_qc_v1'
+    const first = props.batchJobDetail.rule_results?.[0]?.items?.[0]
+    Object.assign(first || {}, {
+      rule_code: 'LX0609-06-02-03',
+      rule_id: 'LX0609-06-02-03',
+      rule_set_key: 'luxian_0609_qc_v1',
+      status, result_status: status, display_status: status, is_compliant: null,
+      conclusion: '合成建议供人工复核。',
+    })
+    const wrapper = mount(SemanticRulesBatchResultDrawer, {
+      props, global: { stubs: drawerStubs },
+    })
+    const panel = wrapper.get('[data-testid="batch-record-review"]')
+    await panel.get('[data-testid="record-review-scope-all"]').trigger('click')
+    for (const record of panel.findAll('[data-testid^="record-review-record-"]')) {
+      await record.trigger('click')
+      if (panel.text().includes(label)) break
+    }
+    const tab = panel.get(`[data-testid="record-review-tab-${status}"]`)
+    expect(tab.text()).toContain(`${label} 1`)
+    await tab.trigger('click')
+    expect(panel.get('.record-review__item').text()).toContain(label)
+    for (const key of ['not_applicable', 'compliant', 'non_compliant']) {
+      await panel.get(`[data-testid="record-review-tab-${key}"]`).trigger('click')
+      expect(panel.text()).not.toContain('合成建议供人工复核。')
+    }
   })
 
   it('data_gap 结果摘要应展示数据缺口，不应展示门控关键词', async () => {
@@ -2086,7 +2117,8 @@ describe('演示账号的批量结果', () => {
     // 非空顶层是当前权威结果；过滤为零不能回退到嵌套的过期确定问题。
     await wrapper.setProps({ batchJobDetail: { ...props.batchJobDetail, items: mixed.filter((item) => item.status !== 'non_compliant'), rule_results: [{ id: 'stale', rule_code: 'LX0609-01-01-01', rule_name: '过期结果', status: 'completed', items: [mixed[0]] }] } })
     expect(wrapper.text()).not.toContain('only-non_compliant')
-    expect(wrapper.text()).toContain('当前没有可展示的确定问题')
+    expect(wrapper.text()).toContain('本次未发现已确认的质控问题')
+    expect(wrapper.text()).not.toContain('全部通过')
     await wrapper.setProps({ batchJobDetail: props.batchJobDetail })
     // 只改变账号，原任务数据未被修改；开发账号恢复完整视图。
     vi.spyOn(ApiService, 'updateProfile').mockResolvedValue({ success: true, data: { id: 'dev', roles: ['sync_admin'], is_demo_account: true } })

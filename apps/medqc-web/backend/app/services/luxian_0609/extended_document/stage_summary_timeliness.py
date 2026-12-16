@@ -6,11 +6,15 @@ from datetime import date, datetime, timedelta
 import re
 from typing import Any, Mapping, Sequence
 
+from ...material_review import material_review_active, submitted_sample_has_sources
+from .continuity_document import continuity_document_issue
+from ..affirmative_applicability_evidence import affirmative_row_validity_issue
 from ..basic_timeliness_facts import (
     AdmissionAnchorState,
     extract_admission_anchor,
     parse_authoritative_datetime,
 )
+from ..positive_evidence_admission import document_content_integrity_issue, document_validity_issue
 from ..source_evidence_reader import authoritative_document_time_value
 
 RULE_ID = "LX0609-10-04-01"
@@ -38,10 +42,8 @@ def _gap(reason: str) -> StageSummaryOutcome:
     return StageSummaryOutcome("data_gap", reason)
 
 
-def _periods(start: datetime, end: datetime, events: Sequence[datetime]) -> tuple[str, tuple[datetime, ...]]:
+def _unmatched_deadlines(start: datetime, end: datetime, events: Sequence[datetime]) -> tuple[datetime, ...] | None:
     """迟到文书只重启下一周期，不能删除已经超期的周期。"""
-    if end - start <= _PERIOD:
-        return "not_applicable", ()
     anchor = start
     missed: list[datetime] = []
     for event in (*events, end):
@@ -49,17 +51,17 @@ def _periods(start: datetime, end: datetime, events: Sequence[datetime]) -> tupl
             anchor += _PERIOD
             missed.append(anchor)
             if len(missed) > 100:
-                return "data_gap", ()
+                return None
         anchor = event
-    return ("non_compliant" if missed else "compliant"), tuple(missed)
+    return tuple(missed)
 
 
 def evaluate_stage_summary_timeliness(
     *, registration_rows: Sequence[Mapping[str, Any]], admission_rows: Sequence[Mapping[str, Any]],
     document_rows: Mapping[str, Sequence[Mapping[str, Any]]], horizon_rows: Sequence[Mapping[str, Any]],
-    source_error: str = "",
+    source_error: str = "", document_error: str = "",
 ) -> StageSummaryOutcome:
-    """纯判定，不查库、不调用模型、不补当前时间；来源完整性由同一快照证明。"""
+    """先由实际住院区间确定是否需要核对阶段小结，再按周期核对可见文书。"""
     if source_error:
         return _gap(source_error)
     anchor = extract_admission_anchor(registration_rows=registration_rows,
@@ -69,6 +71,25 @@ def evaluate_stage_summary_timeliness(
     if anchor.state is not AdmissionAnchorState.EXACT:
         return _gap("authoritative_time_missing")
     start = anchor.anchor_time
+    if material_review_active():
+        # 按来源优先级选择锚点，但不能用作废登记或互相矛盾的入院时间证明短住院。
+        for source, rows in (("inpat_registration", registration_rows), ("admission_record", admission_rows)):
+            for row in rows:
+                values = [row[key] for key in ("admission_datetime", "admission_time")
+                          if row.get(key) is not None and str(row[key]).strip()]
+                if not values:
+                    continue
+                issue = affirmative_row_validity_issue(row, source_key=source)
+                if issue == "truncated":
+                    return _gap("source_truncated")
+                if issue:
+                    return _gap("required_field_missing")
+                for value in values:
+                    time = parse_authoritative_datetime(value)
+                    if time is None:
+                        return _gap("authoritative_time_missing")
+                    if time != start:
+                        return _gap("authoritative_time_conflict")
     if len(horizon_rows) != 1:
         return _gap("authoritative_time_missing" if not horizon_rows else "authoritative_time_conflict")
     horizon = horizon_rows[0]
@@ -101,7 +122,14 @@ def evaluate_stage_summary_timeliness(
 
     events: list[tuple[datetime, str, str]] = []
     consumed: dict[tuple[datetime, str, str], Mapping[str, Any]] = {}
-    for source, titles in _TITLES.items():
+    # 即便按最晚可能终点仍不满一个周期，不需要小结、交接班或转科表。
+    short_stay = material_review_active() and upper - start <= _PERIOD
+    # 已见独立替代记录可以证明周期达标。读取失败不能反推本周期缺小结。
+    if document_error and not short_stay and not (
+        material_review_active() and document_error == "source_unavailable"
+    ):
+        return _gap(document_error)
+    for source, titles in (() if short_stay else _TITLES.items()):
         # 已知未来材料不参与正文、版本冲突或替代判断；未知时刻仍须校验。
         visible = tuple(
             (row, clock) for row in document_rows.get(source, ())
@@ -119,6 +147,12 @@ def evaluate_stage_summary_timeliness(
                 continue
             if not body:
                 return _gap("required_field_missing")
+            if document_content_integrity_issue(row):
+                return _gap("source_truncated")
+            if document_validity_issue(row):
+                return _gap("required_field_missing")
+            if material_review_active() and (issue := continuity_document_issue(row)):
+                return _gap(issue)
             if clock is None:
                 return _gap("authoritative_time_missing")
             if clock < start:
@@ -134,17 +168,35 @@ def evaluate_stage_summary_timeliness(
     events = sorted(set(events))
     if len(events) > 100:
         return _gap("candidate_scope_incomplete")
-    low_status, low_missed = _periods(start, lower, [clock for clock, _, _ in events if clock <= lower])
-    high_status, high_missed = _periods(start, upper, [clock for clock, _, _ in events])
-    if "data_gap" in {low_status, high_status}:
+    # 先算两个可能截止点各自没有对应文书的周期，不在区间计算里判定违规。
+    low = _unmatched_deadlines(start, lower, [clock for clock, _, _ in events if clock <= lower])
+    high = _unmatched_deadlines(start, upper, [clock for clock, _, _ in events])
+    if low is None or high is None:
         return _gap("candidate_scope_incomplete")
-    if low_status == "non_compliant":
-        # 整日下界已经缺失的周期不可能被同日较晚的补记抹掉。
-        status, missed = low_status, low_missed
-    elif low_status != high_status:
+    if low and document_error:
+        return _gap(document_error)
+    # 只核对登记副本中由实际小结结束的超期区间。末尾没有文书、漏读替代来源、
+    # 过滤了未定版本或存在非目标标题时，不能用本次未见证明缺写。
+    observed_delay = False
+    if low:
+        if material_review_active() and events and low == high and submitted_sample_has_sources(*_TITLES):
+            from ... import case_material_snapshot as material
+
+            frozen = material.current()["tables"]
+            observed_delay = (
+                all(len(frozen[k]) == len(document_rows.get(k, ())) for k in _TITLES)
+                and sum(len(frozen[k]) for k in _TITLES) == len(events)
+                and all(
+                    next((source for clock, source, _ in events if clock > deadline), None) == "summary_record"
+                    for deadline in low
+                )
+            )
+        status = "data_gap" if material_review_active() and not observed_delay else "non_compliant"
+    elif high or lower - start <= _PERIOD < upper - start:
         return _gap("authoritative_time_missing")
     else:
-        status, missed = high_status, high_missed
+        status = "not_applicable" if upper - start <= _PERIOD else "compliant"
+    missed = low or high
     facts = {
         "verification_kind": "stage_summary_interval_check",
         "admission_time": start.isoformat(sep=" "),
@@ -155,9 +207,12 @@ def evaluate_stage_summary_timeliness(
         "overdue_deadlines": [clock.isoformat(sep=" ") for clock in missed],
     }
     return StageSummaryOutcome(status, {
-        "compliant": "requirement_satisfied", "non_compliant": "required_document_missing",
+        "data_gap": "candidate_scope_incomplete",
+        "compliant": "requirement_satisfied",
+        "non_compliant": "threshold_exceeded" if observed_delay else "required_document_missing",
         "not_applicable": "trigger_absent_complete",
-    }[status], facts, tuple({"source_type": source, "source_document_id": document_id}
+    }[status], None if status == "data_gap" else facts,
+        tuple({"source_type": source, "source_document_id": document_id}
                            for _, source, document_id in events),
         tuple((event[1], consumed[event]) for event in events),
         anchor_source=anchor.source_key or "")

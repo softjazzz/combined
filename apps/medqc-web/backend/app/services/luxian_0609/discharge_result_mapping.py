@@ -118,6 +118,10 @@ def _safe_course_content(raw: Mapping[str, Any]) -> dict[str, Any] | None:
     if "review" in raw and not valid_review(review, lookup, checks, events):
         return None
     b_failed = isinstance(review, dict) and review["stages"]["B"] == "failed"
+    if review:
+        surgery_checked.update(
+            entry["document_index"] for entry in review["unresolved_events"] if entry["kind"] == "surgery"
+        )
     if not b_failed and not {i for i, d in lookup.items() if d["source"] == "surgery_record"} <= surgery_checked:
         return None
     return dict(raw)

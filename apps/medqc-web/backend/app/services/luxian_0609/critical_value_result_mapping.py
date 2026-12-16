@@ -40,14 +40,30 @@ def _safe_text_list(
     return list(value)
 
 
+_COMMON_OUTCOMES = frozenset({
+    "association_failed", "authoritative_time_missing", "authoritative_time_conflict", "extraction_failed",
+})
+_TIMING_OUTCOMES = _COMMON_OUTCOMES | {
+    "timely", "overdue", "late_disposition_unconfirmed", "unperformed_only", "unhandled", "window_not_mature",
+}
+_PRESENCE_OUTCOMES = _COMMON_OUTCOMES | {"handled", "unhandled", "record_unconfirmed"}
+
+
+def critical_event_status(*, rule_id: str, outcome: str) -> str:
+    """执行、保存与读回共用同一张事件状态映射，保留旧版未处置结果。"""
+    if outcome == "extraction_failed":
+        return "technical_error"
+    if outcome == "window_not_mature":
+        return "not_applicable"
+    if rule_id == "LX0609-06-04-01":
+        return {"timely": "compliant", "overdue": "non_compliant"}.get(outcome, "data_gap")
+    return {"handled": "compliant", "unhandled": "non_compliant"}.get(outcome, "data_gap")
+
+
 def _safe_events(*, value: Any, timing_rule: bool) -> list[dict[str, Any]] | None:
     if not isinstance(value, (list, tuple)) or not value or len(value) > 100:
         return None
-    allowed_outcomes = (
-        {"timely", "overdue", "unhandled", "window_not_mature", "association_failed", "authoritative_time_missing", "authoritative_time_conflict"}
-        if timing_rule
-        else {"handled", "unhandled", "association_failed", "authoritative_time_missing", "authoritative_time_conflict"}
-    )
+    allowed_outcomes = _TIMING_OUTCOMES if timing_rule else _PRESENCE_OUTCOMES
     safe_events: list[dict[str, Any]] = []
     for item in value:
         if not isinstance(item, Mapping):
@@ -78,10 +94,27 @@ def _safe_events(*, value: Any, timing_rule: bool) -> list[dict[str, Any]] | Non
             "outcome": outcome,
         }
         needs_disposition = outcome in (
-            {"timely", "overdue"} if timing_rule else {"handled"}
+            {"timely", "overdue", "late_disposition_unconfirmed"} if timing_rule else {"handled"}
         )
         allowed_keys = set(safe_event)
-        disposition_time = item.get("disposition_time")
+        if "event_status" in item:
+            ev_status = item.get("event_status")
+            expected_ev_status = critical_event_status(
+                rule_id="LX0609-06-04-01" if timing_rule else "LX0609-06-04-02", outcome=outcome,
+            )
+            allowed_ev_statuses = (
+                {"not_applicable", "data_gap"}
+                if outcome == "window_not_mature"
+                else {expected_ev_status}
+            )
+            if type(ev_status) is not str or ev_status not in allowed_ev_statuses:
+                return None
+            safe_event["event_status"] = ev_status
+            allowed_keys.add("event_status")
+        time_key = "record_time" if "record_time" in item else "disposition_time"
+        if time_key == "record_time" and (outcome == "overdue" or not _valid_stamp(item[time_key])):
+            return None
+        disposition_time = item.get(time_key)
         interval_hours = item.get("interval_hours")
         if needs_disposition:
             if (
@@ -92,11 +125,11 @@ def _safe_events(*, value: Any, timing_rule: bool) -> list[dict[str, Any]] | Non
                 or "\r" in disposition_time
             ):
                 return None
-            safe_event["disposition_time"] = disposition_time
-            allowed_keys.add("disposition_time")
+            safe_event[time_key] = disposition_time
+            allowed_keys.add(time_key)
         elif disposition_time is not None:
             return None
-        if timing_rule and outcome in {"timely", "overdue"}:
+        if timing_rule and outcome in {"timely", "overdue", "late_disposition_unconfirmed"}:
             if (
                 not isinstance(interval_hours, (int, float))
                 or isinstance(interval_hours, bool)
@@ -173,7 +206,13 @@ def _safe_source_unavailable(raw: Mapping[str, Any]) -> dict[str, Any] | None:
         set(raw) != {"failure_kind", "missing_source", "issue"}
         or raw.get("failure_kind") != "critical_value_source_unavailable"
         or type(raw.get("missing_source")) is not str
-        or raw["missing_source"] not in {"labtest_item_report", "crisis_value_record"}
+        or raw["missing_source"]
+        not in {
+            "labtest_item_report",
+            "crisis_value_record",
+            "daily_course_record",
+            "senior_course_record",
+        }
         or type(raw.get("issue")) is not str
         or raw["issue"] not in {"source_unavailable", "source_truncated"}
     ):
@@ -396,16 +435,38 @@ def _safe_report_time_gaps(raw: Any) -> list[dict[str, Any]] | None:
 
 def _has_confirmed_critical_violation(*, rule_id: str, facts: Mapping[str, Any]) -> bool:
     outcomes = [item.get("outcome") for item in facts.get("event_results", ())]
-    if "association_failed" in outcomes or "window_not_mature" in outcomes:
+    if "window_not_mature" in outcomes:
         return False
     if rule_id == "LX0609-06-04-02":
-        return "unhandled" in outcomes
-    if "overdue" in outcomes:
-        return True
-    if any(value in {"authoritative_time_missing", "authoritative_time_conflict"}
-           for value in outcomes):
+        return "association_failed" not in outcomes and "unhandled" in outcomes
+    return "overdue" in outcomes
+
+
+def _valid_stamp(value: Any) -> bool:
+    if type(value) is not str or len(value) not in (19, 26):
         return False
-    return "unhandled" in outcomes
+    try:
+        stamp = datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return stamp.tzinfo is None and stamp.isoformat(sep=" ") == value
+
+
+def _valid_course_records(rows: Any) -> bool:
+    if type(rows) is not list or not rows:
+        return False
+    for row in rows:
+        if type(row) is not dict or "record_time" not in row or set(row) - {"record_time", "notice_clock", "report_time"}:
+            return False
+        if row["record_time"] is not None and not _valid_stamp(row["record_time"]):
+            return False
+        if "report_time" in row and (not row["record_time"] or not _valid_stamp(row["report_time"])):
+            return False
+        if "notice_clock" in row:
+            clock = row["notice_clock"]
+            if type(clock) is not str or len(clock) != 5 or clock[2] != ":" or not _published_iso("2000-01-01T" + clock):
+                return False
+    return True
 
 
 def safe_critical_value_customer_display_facts(
@@ -416,6 +477,14 @@ def safe_critical_value_customer_display_facts(
     if not isinstance(raw, Mapping):
         return None
     normalized = str(rule_id or "").strip().upper()
+    if "course_records" in raw:
+        if not _valid_course_records(raw["course_records"]) or normalized not in CRITICAL_VALUE_CUSTOMER_RULE_IDS:
+            return None
+        base = {k: v for k, v in raw.items() if k != "course_records"}
+        if base == {"failure_kind": "critical_value_course_only"}:
+            return dict(raw)
+        safe = safe_critical_value_customer_display_facts(rule_id=normalized, raw=base)
+        return {**safe, "course_records": raw["course_records"]} if safe else None
     if "report_time_gaps" in raw:
         gaps = _safe_report_time_gaps(raw["report_time_gaps"])
         base = {key: value for key, value in raw.items() if key != "report_time_gaps"}
@@ -476,8 +545,7 @@ def _published_window_consistent(raw: dict[str, Any], *, date_only: bool) -> boo
 def _published_events(value: Any, *, timing_rule: bool) -> bool:
     if type(value) is not list or not 0 < len(value) <= 100:
         return False
-    outcomes = ({"timely", "overdue", "unhandled", "window_not_mature", "association_failed", "authoritative_time_missing", "authoritative_time_conflict"}
-                if timing_rule else {"handled", "unhandled", "association_failed", "authoritative_time_missing", "authoritative_time_conflict"})
+    outcomes = _TIMING_OUTCOMES if timing_rule else _PRESENCE_OUTCOMES
     base = {"critical_item_names", "critical_flags", "report_time", "outcome"}
     for event in value:
         if type(event) is not dict or not base <= set(event):
@@ -492,13 +560,31 @@ def _published_events(value: Any, *, timing_rule: bool) -> bool:
                 or type(outcome) is not str or outcome not in outcomes):
             return False
         expected = set(base)
-        if outcome in ({"timely", "overdue"} if timing_rule else {"handled"}):
-            expected.add("disposition_time")
-            disposition = event.get("disposition_time")
+        if "event_status" in event:
+            ev_status = event.get("event_status")
+            expected_ev_status = critical_event_status(
+                rule_id="LX0609-06-04-01" if timing_rule else "LX0609-06-04-02", outcome=outcome,
+            )
+            allowed_ev_statuses = (
+                {"not_applicable", "data_gap"}
+                if outcome == "window_not_mature"
+                else {expected_ev_status}
+            )
+            if type(ev_status) is not str or ev_status not in allowed_ev_statuses:
+                return False
+            expected.add("event_status")
+        if outcome in (
+            {"timely", "overdue", "late_disposition_unconfirmed"} if timing_rule else {"handled"}
+        ):
+            time_key = "record_time" if "record_time" in event else "disposition_time"
+            if time_key == "record_time" and (outcome == "overdue" or not _valid_stamp(event[time_key])):
+                return False
+            expected.add(time_key)
+            disposition = event.get(time_key)
             if (type(disposition) is not str or not disposition or len(disposition) > 32
                     or "\n" in disposition or "\r" in disposition):
                 return False
-        if timing_rule and outcome in {"timely", "overdue"}:
+        if timing_rule and outcome in {"timely", "overdue", "late_disposition_unconfirmed"}:
             expected.add("interval_hours")
             interval = event.get("interval_hours")
             if not _published_number(interval) or interval < 0:
@@ -582,6 +668,15 @@ def validate_published_critical_value_facts(*, rule_id: str, raw: Any) -> tuple[
         return True, None
     if type(raw) is not dict or any(type(key) is not str for key in raw):
         return False, None
+    if "course_records" in raw:
+        if normalized not in CRITICAL_VALUE_CUSTOMER_RULE_IDS or not _valid_course_records(raw["course_records"]):
+            return False, None
+        base = {k: v for k, v in raw.items() if k != "course_records"}
+        if base == {"failure_kind": "critical_value_course_only"} or validate_published_critical_value_facts(
+            rule_id=normalized, raw=base,
+        )[0]:
+            return True, dict(raw)
+        return False, None
     validator = {"LX0609-06-04-01": _published_052, "LX0609-06-04-02": _published_053}.get(normalized)
     if "report_time_gaps" in raw:
         base = {key: value for key, value in raw.items() if key != "report_time_gaps"}
@@ -615,6 +710,7 @@ def critical_value_customer_fact_status_is_valid(
         return False
     kind = safe_facts.get("verification_kind") or safe_facts.get("failure_kind")
     if kind in {
+        "critical_value_course_only",
         "critical_value_result_detail_missing",
         "critical_value_source_unavailable",
         "critical_value_report_time_missing",
@@ -624,7 +720,7 @@ def critical_value_customer_fact_status_is_valid(
         return normalized_status == "data_gap"
     outcomes = [item.get("outcome") for item in safe_facts.get("event_results", ())]
     if str(rule_id).strip().upper() == "LX0609-06-04-02":
-        if "association_failed" in outcomes:
+        if {"association_failed", "record_unconfirmed", "extraction_failed"}.intersection(outcomes):
             return normalized_status == "data_gap"
         # 某报告确定未处置时，另一报告的处置时间待核不能掩盖该缺陷（时间待核事件仍保留原样）。
         if "unhandled" in outcomes:
@@ -637,13 +733,23 @@ def critical_value_customer_fact_status_is_valid(
             if outcomes and all(item == "handled" for item in outcomes)
             else "non_compliant"
         )
-    if "association_failed" in outcomes:
+    if "extraction_failed" in outcomes and "overdue" not in outcomes:
         return normalized_status == "data_gap"
+    if "association_failed" in outcomes:
+        # 兼容原先整例待核的历史结果；新结论只能引用独立已确认超时的事件。
+        return normalized_status == "data_gap" or (
+            normalized_status == "non_compliant" and any(
+                item.get("outcome") == "overdue" and item.get("event_status") == "non_compliant"
+                for item in safe_facts.get("event_results", ())
+            )
+        )
     # 某报告已确认超时处置时，另一报告的处置时间待核不能掩盖该缺陷（时间待核事件仍保留原样）。
     if "overdue" in outcomes:
         return normalized_status == "non_compliant"
     if any(value in {"authoritative_time_missing", "authoritative_time_conflict"}
                for value in outcomes):
+        return normalized_status == "data_gap"
+    if "late_disposition_unconfirmed" in outcomes or "unperformed_only" in outcomes or "unhandled" in outcomes:
         return normalized_status == "data_gap"
     if "window_not_mature" in outcomes:
         return (

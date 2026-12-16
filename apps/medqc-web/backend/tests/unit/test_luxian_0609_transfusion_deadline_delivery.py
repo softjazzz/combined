@@ -14,7 +14,7 @@ import pytest
 from app.services.luxian_0609 import execution
 from app.services.luxian_0609.evidence_snapshot_provider import SnapshotSourceRows, build_luxian_0609_evidence_read_session
 from app.services.luxian_0609.native_transfusion_execution import TRANSFUSION_RULE_IDS
-from app.services.qc_workspace.failed_rule_retry import build_failed_rule_auto_retry_plan
+from app.services.qc_execution_errors import safe_failure_projection
 from test_luxian_0609_execution_failure_semantics import _all_native_settings
 
 
@@ -86,11 +86,11 @@ async def test_transfusion_family_deadline_delivers_typed_timeout_not_missing(mo
     assert {item.reason_code for item in reduced} == {expected}
     assert {item.final_state.value for item in reduced} == {'technical_error'}
     if failure == 'timeout':
-        plan = build_failed_rule_auto_retry_plan(
-            summary={'execution_status': 'partial_failed'},
-            failures=[{'rule_id': item.rule_id, 'reason_code': item.reason_code, 'error_phase': 'result_status'} for item in reduced],
-        )
-        assert plan['should_retry'] is True
+        for item in reduced:
+            failure_record = safe_failure_projection({"reason_code": item.reason_code})
+            assert failure_record["error_category"] == "execution_timeout"
+            assert failure_record["retryable"] is True
+            assert "should_retry" not in failure_record
 
 
 @pytest.mark.asyncio

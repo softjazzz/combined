@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from difflib import SequenceMatcher
 import hashlib
@@ -10,8 +10,10 @@ import heapq
 import re
 from typing import Any, Mapping, Protocol
 
+from ...material_review import material_review_active
 from ..cache_document_source_adapter import explicit_sections
 from ..decision_model import (
+    DecisionDimensions,
     ApplicabilityState,
     EvidenceState,
     QcDirection,
@@ -19,7 +21,16 @@ from ..decision_model import (
 )
 from ..evidence_material import Luxian0609EvidenceMaterialStore
 from ..evidence_snapshot import Luxian0609EvidenceSnapshot
+from ..positive_evidence_admission import (
+    document_content_integrity_issue,
+    document_validity_issue,
+    is_template_or_non_clinical_text,
+)
 from ..source_evidence_reader import authoritative_document_time_value
+from .copy_special_form_llm import (
+    CANONICAL_ORDINARY_DAILY_TITLES,
+    classify_special_course_forms_for_copy,
+)
 from .shared import (
     DATE_PATTERN as _DATE_PATTERN,
     MAX_ROWS_PER_SOURCE as _MAX_ROWS_PER_SOURCE,
@@ -46,6 +57,66 @@ RULE_017_COPY_SOURCES = (
     "daily_course_record",
     "senior_course_record",
 )
+# 日常病程表还收录独立专项表单。仅按明确文种识别，不能因普通病程提及这些事项而排除。
+_SPECIAL_COURSE_FORM = re.compile(
+    r"^(?:输血(?:前评估|后(?:疗效|效果)?(?:评估|评价))(?:记录)?|危急值(?:处理|处置)记录|气管插管操作记录|长期医嘱)$"
+)
+_DATED_FORM_HEADING = re.compile(
+    r"^\s*(?:\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?\s*)?"
+    r"(?:\d{1,2}[:：]\d{2}(?:[:：]\d{2})?\s*)?([^\s：:]+)\s*[:：]?\s*$"
+)
+
+
+def _special_course_form(row: Mapping[str, Any], content: str) -> bool:
+    title = _clean(row.get("document_title"))
+    if _SPECIAL_COURSE_FORM.fullmatch(title):
+        return True
+    if title not in {"", "日常病程记录", "日常病程"}:
+        return False
+    raw = str(row.get("record_content") or row.get("content") or content)
+    heading = _DATED_FORM_HEADING.fullmatch(raw.strip().split("\n", 1)[0])
+    return bool(heading and _SPECIAL_COURSE_FORM.fullmatch(heading[1]))
+
+
+_EXPLICIT_DATED_FORM_HEADING = re.compile(
+    r"^\s*\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?\s+"
+    r"(?:\d{1,2}[:：]\d{2}(?:[:：]\d{2})?\s+)?([^\s：:，,。；;！？!?]{2,30})\s*[:：]?\s*$"
+)
+
+
+def _is_ambiguous_daily_course_form_candidate(row: Mapping[str, Any], content: str) -> bool:
+    """标准日常标题零模型调用；仅对未命中的非标准标题/抬头日常病程行触发兜底 LLM 识别。"""
+    if _special_course_form(row, content):
+        return False
+    title = _clean(row.get("document_title"))
+    if title in CANONICAL_ORDINARY_DAILY_TITLES:
+        return False
+    if title:
+        return True
+    raw = str(row.get("record_content") or row.get("content") or content).strip()
+    if "\n" not in raw:
+        return False
+    first_line = raw.split("\n", 1)[0]
+    heading = _EXPLICIT_DATED_FORM_HEADING.fullmatch(first_line)
+    return bool(heading and _clean(heading[1]) not in CANONICAL_ORDINARY_DAILY_TITLES)
+
+
+def _copy_row_identity_key(*, source_key: str, row: Mapping[str, Any], content: str) -> str:
+    """生成内部去重/排除指纹，绝不暴露原始文书 ID 或正文。"""
+    document_id = _clean(row.get("document_id"))
+    if document_id:
+        return _copy_document_fingerprint(source_key=source_key, document_id=document_id)
+    raw_key = "\0".join(
+        (
+            source_key,
+            _clean(authoritative_document_time_value(row)),
+            _clean(row.get("document_title")),
+            _clean(content),
+        )
+    )
+    return "sha256:" + hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+
+
 _MIN_COMPARABLE_CHARS = 24
 _MIN_FIRST_COURSE_BODY_CHARS = 6
 _COPY_SIMILARITY_THRESHOLD = 0.70
@@ -87,11 +158,6 @@ _RULE_016_UNRESOLVED_HEADING = re.compile(
     r"[ \t]*(?=[\r\n]|$)"
     r"|(?:^|[\r\n])[ \t]*[\u4e00-\u9fff]{2,12}[ \t]*(?=[\r\n]+[ \t]*\S)"
 )
-_RULE_016_SECTION_PLACEHOLDER = re.compile(
-    r"(?:请填写|待填写|未填写|待补充|请输入)(?:现病史|病例特点)?"
-)
-
-
 def _first_course_body_text(row: Mapping[str, Any]) -> str:
     """只返回首次病程实质正文，不把界面预览当作正文。"""
 
@@ -193,16 +259,16 @@ def _normalized_for_exact_section_comparison(content: str) -> str:
 def _rule_016_frozen_sections(
     snapshot: Luxian0609EvidenceSnapshot, materials: Luxian0609EvidenceMaterialStore,
 ) -> tuple[dict[str, Any], tuple[str, ...]] | None:
-    """只为自动冻结材料补读明确的整段栏目，结构化值始终优先。"""
+    """为自动冻结材料定位唯一成对的现病史与病例特点（结构化值优先，缺时补读明确整段栏目）。"""
     documents: dict[str, Any] = {}
     refs: list[str] = []
-    used_body_section = False
     for source_key, field, label, substantive_body in (
         ("admission_record", "history_of_present_illness", "现病史", _admission_body_text),
         ("first_course_record", "case_characteristic", "病例特点", _first_course_body_text),
     ):
         scope_status = (materials.scope(source_key) or {}).get("status")
-        if scope_status not in {"available", "body_empty"}:
+        unlabelled = scope_status is None and material_review_active()
+        if not unlabelled and scope_status not in {"available", "body_empty"}:
             return None
         pairs = materials.document_rows(source_key, snapshot=snapshot)
         if len(pairs) != 1:
@@ -210,41 +276,67 @@ def _rule_016_frozen_sections(
         ref, row = pairs[0]
         if not _clean(row.get("document_id")):
             return None
+        if document_validity_issue(row):
+            return None
         value = _clean(row.get(field))
         if not value:
+            if document_content_integrity_issue(
+                row, texts=(row.get("record_content"),), uses_full_body=True
+            ):
+                return None
             additional_headings = _RULE_016_ADMISSION_HEADINGS if source_key == "admission_record" else ()
             sections = [
                 text for heading, text in explicit_sections(
                     row.get("record_content"), additional_headings=additional_headings,
                 ) if heading == label
             ]
-            if scope_status != "available" or len(sections) != 1:
+            if (not unlabelled and scope_status != "available") or len(sections) != 1:
                 return None
             value = sections[0]
             if (
-                not substantive_body({field: value})
+                document_content_integrity_issue(row, texts=(value,), uses_full_body=True)
+                or not substantive_body({field: value})
                 or _RULE_016_UNRESOLVED_HEADING.search(value)
-                or _RULE_016_SECTION_PLACEHOLDER.fullmatch(re.sub(r"[\W_]+", "", value))
+                or is_template_or_non_clinical_text(value)
             ):
                 return None
-            used_body_section = True
+        elif (
+            document_content_integrity_issue(
+                row, texts=(value,), uses_full_body=False, field_name=field
+            )
+            or not substantive_body({field: value})
+            or is_template_or_non_clinical_text(value)
+        ):
+            return None
         refs.append(ref)
         documents[source_key] = [{**row, field: value}]
-    return (documents, tuple(refs)) if used_body_section else None
+    return documents, tuple(refs)
 
 
 def _rule_016_copy_coverage(documents: Mapping[str, Any]) -> float | None:
-    """只比较已定位的现病史与病例特点；1.0仅表示规范化后完全相同。"""
+    """只比较已定位且有效的现病史与病例特点；1.0仅表示规范化后完全相同。"""
 
+    admission_rows = _source_rows(documents, "admission_record")
+    first_course_rows = _source_rows(documents, "first_course_record")
+    if any(document_validity_issue(row) for row in (*admission_rows, *first_course_rows)):
+        return None
     admission_texts = tuple(
-        _clean(row.get("history_of_present_illness"))
-        for row in _source_rows(documents, "admission_record")
-        if _clean(row.get("history_of_present_illness"))
+        text
+        for row in admission_rows
+        if (text := _clean(row.get("history_of_present_illness")))
+        and not is_template_or_non_clinical_text(text)
+        and not document_content_integrity_issue(
+            row, texts=(text,), uses_full_body=False, field_name="history_of_present_illness"
+        )
     )
     first_course_texts = tuple(
-        _clean(row.get("case_characteristic"))
-        for row in _source_rows(documents, "first_course_record")
-        if _clean(row.get("case_characteristic"))
+        text
+        for row in first_course_rows
+        if (text := _clean(row.get("case_characteristic")))
+        and not is_template_or_non_clinical_text(text)
+        and not document_content_integrity_issue(
+            row, texts=(text,), uses_full_body=False, field_name="case_characteristic"
+        )
     )
     if not admission_texts or not first_course_texts:
         return None
@@ -320,6 +412,7 @@ class _CopyRuleOutcome:
     reason_code: str
     executor_type: str
     safe_metadata: Mapping[str, Any]
+    llm_call_count: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
@@ -329,6 +422,8 @@ class _CopyRuleOutcome:
     suggestion: str = ""
     confidence: float | None = None
     copy_match_document_fingerprints: tuple[tuple[str, str], ...] = ()
+    excluded_special_daily_keys: frozenset[str] = frozenset()
+    ambiguous_threshold_daily_hit: bool = False
 def _copy_similarity_band(value: float) -> str:
     return "threshold_exceeded" if value >= _COPY_SIMILARITY_THRESHOLD else "within_threshold"
 
@@ -357,6 +452,7 @@ def _assess_copy(
     documents: Mapping[str, Any],
     *,
     source_complete: bool = False,
+    excluded_daily_identities: frozenset[str] = frozenset(),
 ) -> _CopyRuleOutcome:
     """先全组合轻量筛选，再对最高疑似组合执行受控精确比较。"""
 
@@ -371,7 +467,16 @@ def _assess_copy(
     seen_document_ids: set[str] = set()
     missing_time_count = 0
     for source_key, row, content in rows:
-        if _clean(row.get("document_title")) == "长期医嘱":
+        if document_validity_issue(row) or document_content_integrity_issue(row, texts=(content,)):
+            continue
+        if _special_course_form(row, content):
+            continue
+        if (
+            source_key == "daily_course_record"
+            and excluded_daily_identities
+            and _copy_row_identity_key(source_key=source_key, row=row, content=content)
+            in excluded_daily_identities
+        ):
             continue
         normalized = _normalized_for_similarity(content)
         if len(normalized) < _MIN_COMPARABLE_CHARS:
@@ -647,12 +752,20 @@ def _assess_copy(
                 for similarity, left, right in threshold_pairs[:_COPY_DISPLAY_PAIR_LIMIT]
             ],
         })
+        ambiguous_threshold_daily_hit = any(
+            item[1] == "daily_course_record"
+            and _is_ambiguous_daily_course_form_candidate(item[6], item[4])
+            for _similarity, left, right in threshold_pairs
+            for item in (left, right)
+        )
         return _CopyRuleOutcome(
             status="non_compliant",
             reason_code="copy_similarity_threshold_exceeded",
             executor_type="program",
             safe_metadata=safe_metadata,
             copy_match_document_fingerprints=copy_match_document_fingerprints,
+            excluded_special_daily_keys=excluded_daily_identities,
+            ambiguous_threshold_daily_hit=ambiguous_threshold_daily_hit,
         )
 
     # 未达阈值时其余文书缺时不能据部分材料放行；本分支保持零模型调用。
@@ -662,6 +775,7 @@ def _assess_copy(
             reason_code="copy_authoritative_time_missing",
             executor_type="program",
             safe_metadata=safe_metadata,
+            excluded_special_daily_keys=excluded_daily_identities,
         )
     return _CopyRuleOutcome(
         status="compliant",
@@ -669,6 +783,101 @@ def _assess_copy(
         executor_type="program",
         safe_metadata=safe_metadata,
         copy_match_document_fingerprints=copy_match_document_fingerprints,
+        excluded_special_daily_keys=excluded_daily_identities,
+    )
+
+
+async def _assess_copy_with_special_form_llm(
+    documents: Mapping[str, Any],
+    *,
+    source_complete: bool = False,
+    llm_client: Any = None,
+) -> _CopyRuleOutcome:
+    """结构化快路径零模型调用；仅当高相似对命中非标准标题日常病程时兜底 LLM 排除专项表单。"""
+
+    initial = _assess_copy(documents, source_complete=source_complete)
+    if (
+        llm_client is None
+        or initial.status != "non_compliant"
+        or not initial.ambiguous_threshold_daily_hit
+    ):
+        return initial
+
+    rows = _substantive_rows(
+        documents,
+        ("daily_course_record",),
+        limit_per_source=None if source_complete else _MAX_ROWS_PER_SOURCE,
+    )
+    candidates: list[tuple[int, Mapping[str, Any]]] = []
+    key_by_index: dict[int, str] = {}
+    seen_document_ids: set[str] = set()
+    for row_index, (source_key, row, content) in enumerate(rows):
+        if document_validity_issue(row) or document_content_integrity_issue(row, texts=(content,)):
+            continue
+        if _special_course_form(row, content):
+            continue
+        normalized = _normalized_for_similarity(content)
+        if len(normalized) < _MIN_COMPARABLE_CHARS:
+            continue
+        record_time = _authoritative_course_time(
+            authoritative_document_time_value(row)
+        )
+        if record_time is None:
+            continue
+        document_id = _clean(row.get("document_id"))
+        if document_id and document_id in seen_document_ids:
+            continue
+        if document_id:
+            seen_document_ids.add(document_id)
+        if not _is_ambiguous_daily_course_form_candidate(row, content):
+            continue
+        candidates.append((row_index, row))
+        key_by_index[row_index] = _copy_row_identity_key(
+            source_key=source_key, row=row, content=content
+        )
+
+    if not candidates:
+        return initial
+
+    classification = await classify_special_course_forms_for_copy(
+        candidates,
+        llm_client=llm_client,
+    )
+    if classification.privacy_blocked:
+        return _CopyRuleOutcome(
+            status="technical_error",
+            reason_code="privacy_guard_blocked",
+            executor_type="llm",
+            safe_metadata={},
+            llm_call_count=classification.llm_call_count,
+            prompt_tokens=classification.prompt_tokens,
+            completion_tokens=classification.completion_tokens,
+            total_tokens=classification.total_tokens,
+            api_time=classification.api_time,
+        )
+
+    excluded_keys = frozenset(
+        key_by_index[idx]
+        for idx in classification.special_form_indices
+        if idx in key_by_index
+    )
+    final_outcome = (
+        _assess_copy(
+            documents,
+            source_complete=source_complete,
+            excluded_daily_identities=excluded_keys,
+        )
+        if excluded_keys
+        else initial
+    )
+    return replace(
+        final_outcome,
+        llm_call_count=classification.llm_call_count,
+        prompt_tokens=classification.prompt_tokens,
+        completion_tokens=classification.completion_tokens,
+        total_tokens=classification.total_tokens,
+        api_time=classification.api_time,
+        excluded_special_daily_keys=excluded_keys,
     )
 
 
@@ -760,6 +969,25 @@ def _selected_copy_document_refs(
                 source_key,
                 snapshot=snapshot,
             ):
+                row_content = _clean(
+                    row.get("record_content")
+                    or row.get("content")
+                    or row.get("assembled_text")
+                    or row.get("raw_text")
+                )
+                if _special_course_form(row, row_content):
+                    continue
+                if (
+                    source_key == "daily_course_record"
+                    and outcome.excluded_special_daily_keys
+                    and _copy_row_identity_key(
+                        source_key=source_key,
+                        row=row,
+                        content=row_content,
+                    )
+                    in outcome.excluded_special_daily_keys
+                ):
+                    continue
                 record_time = _authoritative_course_time(
                     authoritative_document_time_value(row)
                 )
@@ -870,77 +1098,33 @@ def _rule_017_decision(
             confidence=None,
         )
     if any(item.query_state.value == "error" for item in observations):
-        dimensions = (
-            ApplicabilityState.ERROR,
-            EvidenceState.TECHNICAL_ERROR,
-            QcDirection.UNKNOWN,
-            "source_query_error",
-        )
+        dimensions = (*DecisionDimensions.ERROR, "source_query_error")
     elif any(item.query_state.value == "unavailable" for item in observations):
-        dimensions = (
-            ApplicabilityState.UNKNOWN,
-            EvidenceState.DATA_GAP,
-            QcDirection.UNKNOWN,
-            "source_unavailable",
-        )
+        dimensions = (*DecisionDimensions.MISSING, "source_unavailable")
     elif any(item.completeness.value == "truncated" for item in observations):
-        dimensions = (
-            ApplicabilityState.UNKNOWN,
-            EvidenceState.DATA_GAP,
-            QcDirection.UNKNOWN,
-            "source_truncated",
-        )
+        dimensions = (*DecisionDimensions.MISSING, "source_truncated")
     elif outcome.status == "compliant":
         dimensions = (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.SATISFIED,
-            (
-                "requirement_satisfied"
-                if outcome.reason_code
-                in {
-                    _COPY_SEMANTIC_REVIEW_PASSED_REASON,
-                    _COPY_TEMPLATE_SHELL_ONLY_REASON,
-                    _COPY_DUPLICATE_SAVE_SUSPECTED_REASON,
-                }
-                else "requirement_within_threshold"
-            ),
+            *DecisionDimensions.SATISFIED,
+            "requirement_satisfied"
+            if outcome.reason_code
+            in {
+                _COPY_SEMANTIC_REVIEW_PASSED_REASON,
+                _COPY_TEMPLATE_SHELL_ONLY_REASON,
+                _COPY_DUPLICATE_SAVE_SUSPECTED_REASON,
+            }
+            else "requirement_within_threshold",
         )
     elif outcome.status == "non_compliant":
-        dimensions = (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.DEFECT,
-            "threshold_exceeded",
-        )
+        dimensions = (*DecisionDimensions.DEFECT, "threshold_exceeded")
     elif outcome.status == "not_applicable":
-        dimensions = (
-            ApplicabilityState.NOT_APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.UNKNOWN,
-            "eligibility_not_met",
-        )
+        dimensions = (*DecisionDimensions.NOT_APPLICABLE, "eligibility_not_met")
     elif outcome.status == "evaluation_unknown":
-        dimensions = (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.CONFLICT,
-            QcDirection.UNKNOWN,
-            "semantic_low_confidence",
-        )
+        dimensions = (*DecisionDimensions.APPLICABLE_CONFLICT, "semantic_low_confidence")
     elif outcome.status == "technical_error":
-        dimensions = (
-            ApplicabilityState.ERROR,
-            EvidenceState.TECHNICAL_ERROR,
-            QcDirection.UNKNOWN,
-            outcome.reason_code,
-        )
+        dimensions = (*DecisionDimensions.ERROR, outcome.reason_code)
     else:
-        dimensions = (
-            ApplicabilityState.UNKNOWN,
-            EvidenceState.DATA_GAP,
-            QcDirection.UNKNOWN,
-            "required_field_missing",
-        )
+        dimensions = (*DecisionDimensions.MISSING, "required_field_missing")
     applicability, evidence_state, qc_direction, reason_code = dimensions
     selected_refs = _selected_copy_document_refs(
         outcome=outcome,

@@ -6,8 +6,6 @@ const CANCELABLE_BATCH_JOB_STATUSES = new Set([
   'in_progress',
 ])
 
-const ACTIVE_AUTO_RETRY_STATUSES = new Set(['queued', 'running'])
-
 type BatchJobPollingState = {
   status?: string | null
   total_records?: number | null
@@ -160,13 +158,18 @@ export function resolveBatchJobSummaryCounts(
 
 export function resolveBatchJobDisplayStatus(
   job?: BatchJobPollingState | null,
+  issuesOnly = false,
 ): BatchJobDisplayStatus {
   const normalized = String(job?.status || '')
     .trim()
     .toLowerCase()
   if (normalized === 'failed') {
-    if (isBatchJobPollingActive(job)) {
-      return { label: '自动补跑中', tone: 'info', className: 'is-running' }
+    // 医生只需知道已有结果能否查看，不展示取材、模型等后台状态。
+    if (issuesOnly) {
+      if (isBatchJobAutoRetryRecovered(job) || isBatchJobPartialCompleted(job)) {
+        return { label: '查看已返回结果', tone: 'neutral', className: 'is-muted' }
+      }
+      return { label: '本次结果暂不可查看', tone: 'neutral', className: 'is-muted' }
     }
     if (isBatchJobAutoRetryRecovered(job)) {
       return { label: '已完成（已补跑）', tone: 'success', className: 'is-success' }
@@ -215,24 +218,8 @@ export function isBatchJobCancelable(status?: string | null): boolean {
 
 export function isBatchJobPollingActive(job?: BatchJobPollingState | null): boolean {
   if (!job) return false
-  if (isBatchJobCancelable(job.status)) return true
-  if (
-    String(job.status || '')
-      .trim()
-      .toLowerCase() !== 'failed'
-  )
-    return false
-
-  const summary = asRecord(job.summary)
-  const retry = asRecord(summary.automatic_failed_rule_retry)
-  return (
-    retry.should_retry === true &&
-    ACTIVE_AUTO_RETRY_STATUSES.has(
-      String(retry.status || '')
-        .trim()
-        .toLowerCase(),
-    )
-  )
+  // 无业务补跑架构：failed 即终态，仅排队/执行态继续轮询。
+  return isBatchJobCancelable(job.status)
 }
 
 export function isBatchJobFinished(job?: BatchJobPollingState | null): boolean {
@@ -278,7 +265,7 @@ export function getBatchJobAutoRetryRecoveredRecordCount(
   return Number.isFinite(count) && count > 0 ? Math.trunc(count) : 0
 }
 
-/** 仅当任务处于终态 failed、execution_status=partial_failed 且后端证实已有保存结果时为部分完成。 */
+/** 只根据后台明确保留的结果判定部分完成，正式返回为零时不使用暂停占位兜底。 */
 export function isBatchJobPartialCompleted(job?: BatchJobPollingState | null): boolean {
   if (
     String(job?.status || '')
@@ -294,10 +281,16 @@ export function isBatchJobPartialCompleted(job?: BatchJobPollingState | null): b
   const executionStatus = String(summary.execution_status || '')
     .trim()
     .toLowerCase()
-  if (executionStatus !== 'partial_failed') {
-    return false
-  }
   const executableResultCount = finiteNonNegativeInt(summary.executable_result_count)
+  if (executionStatus !== 'partial_failed') {
+    // 混合取材失败批次可能没有 execution_status，但必须已有可执行结果。
+    if (executionStatus) return false
+    if (executableResultCount !== null) return executableResultCount > 0
+    // 旧概览只有 has_results，无逐病例完成数。
+    if (job?.has_results === true) return true
+    return (finiteNonNegativeInt(summary.material_failed_record_count) ?? 0) > 0 &&
+      (finiteNonNegativeInt(summary.completed_rule_count) ?? 0) > 0
+  }
   if (executableResultCount !== null) {
     return executableResultCount > 0
   }
@@ -349,7 +342,7 @@ export function getBatchJobPartialCompletionMessage(job?: BatchJobPollingState |
     : '质控部分完成。可查看已保存结果。'
 }
 
-/** 只转述后台自动补跑计划，不从失败原因或规则编号推断重试策略。 */
+/** 失败任务说明：新任务明确提示保留已有结果并可重新发起独立任务；历史已恢复补跑任务保持只读展示。 */
 export function getBatchJobRetryMessage(job?: BatchJobPollingState | null): string {
   if (
     String(job?.status || '')
@@ -362,32 +355,11 @@ export function getBatchJobRetryMessage(job?: BatchJobPollingState | null): stri
   if (failure.stage === 'material_capture' && typeof failure.message === 'string') {
     return failure.message
   }
-  if (!summary.automatic_failed_rule_retry) {
-    return '任务失败；未返回自动补跑计划，请查看失败原因。'
-  }
-  const retry = asRecord(summary.automatic_failed_rule_retry)
-  const status = String(retry.status || '')
-    .trim()
-    .toLowerCase()
-  if (isBatchJobPollingActive(job)) {
-    return status === 'queued'
-      ? '失败项已排队等待自动补跑，已保存的结果不会被覆盖。'
-      : '系统正在自动补跑失败项，已保存的结果不会被覆盖。'
-  }
-  if (status === 'planned') {
-    return '失败项补跑计划尚未进入执行队列，任务仍为失败状态；已保存的结果不会被覆盖，请查看失败原因。'
-  }
-  if (status === 'enqueue_failed') {
-    return '失败项自动补跑未能进入执行队列，任务仍为失败状态；已保存的结果不会被覆盖，请查看失败原因。'
-  }
-  if (status === 'interrupted') {
-    return '自动补跑已中断，已保存结果保留；任务仍为失败状态，请查看失败原因。'
-  }
-  if (status === 'exhausted') return '自动补跑次数已用尽，剩余失败项尚未恢复，请查看失败原因。'
-  if (status === 'not_retryable') return '后台判定本次失败不适合自动补跑，请查看失败原因。'
   if (isBatchJobAutoRetryRecovered(job)) {
     return '失败项已自动补跑完成，全部病历质控结果均已齐备（原任务保留首次执行快照）。'
   }
-  if (status === 'completed') return '自动补跑已结束，任务仍有失败项，请查看失败原因。'
-  return '后台未确认自动补跑计划，请查看失败原因。'
+  if (isBatchJobPartialCompleted(job)) {
+    return '已保存的结果保留，可查看失败原因或重新发起新的独立质控任务。'
+  }
+  return '任务执行失败，请查看失败原因，确认后可重新发起新的独立质控任务。'
 }

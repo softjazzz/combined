@@ -15,6 +15,26 @@
         <ReadonlyMedicalRecordHeader :context="recordContext" />
         <template v-if="canOpenPanorama">
           <button
+            v-if="activeDrawerTab === 'documents' && recordKey"
+            class="mq-btn current-medical-record-drawer__brief-btn"
+            type="button"
+            data-testid="drawer-tab-discharge"
+            @click="openedDischarge = true; activeDrawerTab = 'discharge'"
+          >
+            <MqIcon name="doc" :size="16" />
+            出院记录起草
+          </button>
+          <button
+            v-if="activeDrawerTab === 'documents'"
+            type="button"
+            class="mq-btn current-medical-record-drawer__brief-btn"
+            data-testid="drawer-tab-ward-round"
+            @click="activeDrawerTab = 'ward-round'"
+          >
+            <MqIcon name="running" :size="16" />
+            查房要点
+          </button>
+          <button
             v-if="activeDrawerTab === 'documents'"
             type="button"
             class="mq-btn mq-btn--primary current-medical-record-drawer__brief-btn"
@@ -37,8 +57,27 @@
         </template>
       </div>
     </template>
+    <DischargeRecordPanel
+      v-if="openedDischarge && canOpenPanorama && recordKey"
+      v-show="activeDrawerTab === 'discharge'"
+      :key="recordKey"
+      :identity="{ institute_id: record.instituteId || '', patient_id: record.patientId || '', visit_id: record.visitId || '' }"
+      :documents="documents"
+      @open-document="handleOpenPanoramaDocument"
+    />
     <div
-      v-if="activeDrawerTab === 'panorama' && canOpenPanorama && record"
+      v-if="activeDrawerTab === 'ward-round' && canOpenPanorama && record"
+      class="current-medical-record-drawer__panorama"
+    >
+      <WardRoundPanel
+        :visit-id="record.visitId"
+        :institute-id="record.instituteId"
+        :patient-id="record.patientId"
+        @open-document="handleOpenPanoramaDocument"
+      />
+    </div>
+    <div
+      v-else-if="activeDrawerTab === 'panorama' && canOpenPanorama && record"
       class="current-medical-record-drawer__panorama"
     >
       <PatientPanoramaPanel
@@ -48,7 +87,7 @@
         @open-document="handleOpenPanoramaDocument"
       />
     </div>
-    <template v-else>
+    <template v-else-if="activeDrawerTab === 'documents'">
       <HospitalLoading v-if="showLoading" label="正在读取病历文书" fill />
       <div v-else-if="loadError" class="current-medical-record-drawer__error">
         <Alert
@@ -90,7 +129,7 @@
 </template>
 
 <script setup lang="ts">
-import { Alert, Button, Drawer } from 'ant-design-vue'
+import { Alert, Button, Drawer, message } from 'ant-design-vue'
 import { computed, nextTick, ref, watch } from 'vue'
 import HospitalLoading from '@/components/qc/HospitalLoading.vue'
 import MqIcon from '@/components/icons/MqIcon.vue'
@@ -103,7 +142,9 @@ import {
 import type { EditableMedicalRecordDocument } from '../customer-sample-validation/types'
 import QCRecordCompareWorkbench from '../semantic-rules/components/QCRecordCompareWorkbench.vue'
 import { buildCaseRecordKey } from '../utils/caseRecordKey'
+import DischargeRecordPanel from './DischargeRecordPanel.vue'
 import PatientPanoramaPanel from './PatientPanoramaPanel.vue'
+import WardRoundPanel from './WardRoundPanel.vue'
 import RecordViewCloseIcon from './RecordViewCloseIcon.vue'
 import ReadonlyMedicalRecordHeader from './ReadonlyMedicalRecordHeader.vue'
 import type { PatientRecord } from '../types'
@@ -122,7 +163,8 @@ const loading = ref(false)
 const showLoading = useMinimumLoading(() => loading.value, () => Boolean(props.record))
 const loadError = ref('')
 const loadAttempt = ref(0)
-const activeDrawerTab = ref<'documents' | 'panorama'>('documents')
+const openedDischarge = ref(false)
+const activeDrawerTab = ref<'documents' | 'panorama' | 'discharge' | 'ward-round'>('documents')
 const workbenchRef = ref<{
   focusDocumentById?: (documentId: string, documentType?: string) => Promise<boolean>
 } | null>(null)
@@ -133,6 +175,16 @@ const canOpenPanorama = computed(
 )
 
 async function handleOpenPanoramaDocument(payload: PanoramaOpenDocumentPayload) {
+  if (activeDrawerTab.value === 'ward-round') {
+    const matches = documents.value.filter((doc) =>
+      [doc.document_id, doc.source_document_id, doc.key].includes(payload.documentId)
+      || doc.source_document_aliases?.some((alias) => alias.source_document_id === payload.documentId),
+    )
+    if (loading.value || matches.length !== 1) {
+      message.warning(loading.value ? '原文仍在加载，请稍后重试。' : '无法唯一定位这条原文，请按来源时间核对。')
+      return
+    }
+  }
   pendingPanoramaDoc.value = payload
   activeDrawerTab.value = 'documents'
   await nextTick()
@@ -170,6 +222,7 @@ watch(
   async ([record], _, onCleanup) => {
     let active = true
     onCleanup(() => { active = false })
+    openedDischarge.value = false
     documents.value = []
     loadError.value = ''
     loading.value = false

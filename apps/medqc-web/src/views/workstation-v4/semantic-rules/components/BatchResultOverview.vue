@@ -18,12 +18,12 @@
             <span v-if="model.finishedAtText"> 完成时间：{{ model.finishedAtText }} </span>
             <span>规则集：泸县0609质控点验证 v1</span>
             <span>执行病历：{{ model.recordCount }} 份</span>
-            <span>客户质控点：{{ model.customerRuleCount }} 个</span>
+            <span v-if="!model.issuesOnly">客户质控点：{{ model.customerRuleCount }} 个</span>
           </div>
           <p class="result-review-overview-desc">
             {{ model.outcomeText }}
           </p>
-          <p class="result-review-overview-scope">
+          <p v-if="!model.issuesOnly" class="result-review-overview-scope">
             {{ model.scopeText }}
           </p>
         </div>
@@ -59,6 +59,7 @@ type BatchResultOverviewStatusPill = {
 type BatchResultOverviewModel = {
   title: string
   confirmedResultsOnly?: boolean
+  issuesOnly?: boolean
   statusClass: string
   statusText: string
   createdAtText: string

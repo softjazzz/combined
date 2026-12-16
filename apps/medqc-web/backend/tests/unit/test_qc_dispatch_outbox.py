@@ -184,27 +184,6 @@ def test_confirm_loss_republishes_same_message_without_new_generation(repository
     assert BatchDispatchEnvelope.from_bytes(retried.payload).message_id == lost.message_id
 
 
-def test_generation_advance_is_atomic_and_old_generation_cannot_be_reopened(repository):
-    repo, sessions, jobs, tables = repository
-    job_id = _uuid()
-    with sessions.begin() as session:
-        _insert_job(session, jobs, job_id, status="failed")
-        repo.add_dispatch(session, job_id=job_id, mode="rabbitmq")
-
-    with sessions.begin() as session:
-        session.execute(jobs.update().where(jobs.c.id == job_id).values(status="queued"))
-        assert repo.advance_generation(session, job_id=job_id, expected_generation=1) == 2
-
-    assert repo.get_dispatch(job_id).generation == 2
-    with pytest.raises(ValueError, match="not current"):
-        repo.ensure_due_delivery(job_id, 1)
-    with sessions() as session:
-        deliveries = session.execute(
-            sa.select(tables.outbox.c.generation).where(tables.outbox.c.job_id == job_id)
-        ).scalars().all()
-    assert deliveries == [1, 2]
-
-
 def test_parent_has_identity_but_only_child_is_delivered(repository):
     repo, sessions, jobs, tables = repository
     parent_id, child_id = _uuid(), _uuid()
@@ -452,108 +431,6 @@ def test_workspace_dispatch_failure_rolls_back_job_insert(workspace_service, mon
         assert session.scalar(sa.select(sa.func.count()).select_from(tables.outbox)) == 0
 
 
-@pytest.mark.parametrize("automatic", [False, True])
-def test_mq_retry_without_failure_scope_preserves_success_and_limits_automatic_replay(
-    workspace_service, automatic,
-):
-    _, service, sessions, _ = workspace_service
-    job = _create_workspace_job(service)
-    preserved_items = [{"rule_id": "LX001", "status": "compliant"}]
-    with sessions.begin() as session:
-        session.execute(
-            service._batch_job_table.update()
-            .where(service._batch_job_table.c.id == job["id"])
-            .values(
-                status="failed",
-                items_json=json.dumps(preserved_items),
-                success_count=1,
-                error_message="synthetic failure",
-            )
-        )
-
-    with sessions() as session:
-        before = dict(session.execute(sa.select(service._batch_job_table).where(
-            service._batch_job_table.c.id == job["id"])).mappings().one())
-    retried = service.retry_batch_job(job_id=job["id"], created_by="synthetic", automatic=automatic,
-                                      expected_attempt_filters_json=before["filters_json"])
-    if automatic:
-        assert retried is None
-    else:
-        assert retried["id"] != job["id"] and retried["status"] == "queued"
-        assert retried["items"] == [] and retried["success_count"] == 0
-        assert service._qc_dispatch.get_dispatch(retried["id"]).generation == 1
-    with sessions() as session:
-        after = dict(session.execute(sa.select(service._batch_job_table).where(
-            service._batch_job_table.c.id == job["id"])).mappings().one())
-        assert session.scalar(sa.select(sa.func.count()).select_from(service._batch_job_table)) == (
-            1 if automatic else 2)
-    assert after == before
-    saved = service.get_batch_job(job_id=job["id"], created_by="synthetic")
-    assert saved["status"] == "failed"
-    assert [(item["rule_id"], item["status"]) for item in saved["items"]] == [
-        ("LX001", "compliant")
-    ]
-    dispatch = service._qc_dispatch.get_dispatch(job["id"])
-    assert dispatch.generation == 1
-    if automatic:
-        assert dispatch.recovery_kind is None
-    else:
-        assert json.loads(dispatch.recovery_scope_json) == {"retry_job_id": retried["id"]}
-
-
-def test_parent_retry_is_rejected_without_changing_children_or_dispatch(
-    workspace_service, monkeypatch,
-):
-    module, service, sessions, tables = workspace_service
-    # 合成历史父任务；当前合同拒绝父重试，并保留全部原子任务与调度身份。
-    with monkeypatch.context() as historical:
-        historical.setattr(module, "assert_new_qc_task_dispatch_ready", lambda **_kwargs: "rabbitmq")
-        parent = _create_workspace_job(service, kind="parent")
-    completed = _create_workspace_job(service, kind="child", parent_id=parent["id"])
-    failed = _create_workspace_job(service, kind="child", parent_id=parent["id"])
-    service.update_parent_child_jobs(
-        parent_job_id=parent["id"],
-        created_by="synthetic",
-        child_job_ids=[completed["id"], failed["id"]],
-    )
-    completed_items = [{"rule_id": "LX001", "status": "compliant"}]
-    with sessions.begin() as session:
-        session.execute(
-            service._batch_job_table.update()
-            .where(service._batch_job_table.c.id == parent["id"])
-            .values(status="failed")
-        )
-        session.execute(
-            service._batch_job_table.update()
-            .where(service._batch_job_table.c.id == completed["id"])
-            .values(
-                status="completed",
-                items_json=json.dumps(completed_items),
-                success_count=1,
-            )
-        )
-        session.execute(
-            service._batch_job_table.update()
-            .where(service._batch_job_table.c.id == failed["id"])
-            .values(status="failed")
-        )
-
-    def snapshots():
-        with sessions() as session:
-            return [[dict(row) for row in session.execute(sa.select(table).order_by(
-                next(iter(table.primary_key.columns)))).mappings()]
-                for table in (service._batch_job_table, tables.dispatch, tables.outbox)]
-
-    before = snapshots()
-    with pytest.raises(ValueError, match="new_task_required_preserve_history"):
-        service.retry_batch_job(job_id=parent["id"], created_by="synthetic", retry_delay_seconds=3)
-    assert snapshots() == before
-    assert service.get_batch_job(job_id=completed["id"], created_by="synthetic")["status"] == "completed"
-    assert service.get_batch_job(job_id=failed["id"], created_by="synthetic")["status"] == "failed"
-    assert all(service._qc_dispatch.get_dispatch(job["id"]).generation == 1
-               for job in (parent, completed, failed))
-
-
 def test_recovery_candidates_exclude_manual_scope_rows_before_limit(repository):
     repo, sessions, jobs, _ = repository
     manual_ids = [_uuid(), _uuid(), _uuid()]
@@ -579,28 +456,6 @@ def test_recovery_candidates_exclude_manual_scope_rows_before_limit(repository):
             )
 
     assert [item.job_id for item in repo.list_recovery_candidates(limit=1)] == [live_id]
-
-
-def test_corrupted_mq_filters_cannot_fall_back_to_legacy_retry(
-    workspace_service, monkeypatch
-):
-    workspace_module, service, sessions, _ = workspace_service
-    job = _create_workspace_job(service)
-    with sessions.begin() as session:
-        session.execute(
-            service._batch_job_table.update()
-            .where(service._batch_job_table.c.id == job["id"])
-            .values(status="failed", filters_json="{}")
-        )
-
-    monkeypatch.setattr(
-        workspace_module,
-        "get_settings",
-        lambda: SimpleNamespace(QC_TASK_DISPATCH_MODE="legacy"),
-    )
-    with pytest.raises(ValueError, match="禁止回退legacy"):
-        service.retry_batch_job(job_id=job["id"], created_by="synthetic")
-    assert service._qc_dispatch.get_dispatch(job["id"]).generation == 1
 
 
 def test_workspace_terminal_updates_keep_dispatch_status_in_same_transaction(
@@ -631,102 +486,6 @@ def test_workspace_terminal_updates_keep_dispatch_status_in_same_transaction(
         attempt_filters_json=attempt,
     ) is True
     assert service._qc_dispatch.get_dispatch(completed["id"]).status == "completed"
-
-
-def test_old_generation_cannot_claim_new_mq_attempt(workspace_service):
-    _, service, sessions, _ = workspace_service
-    job = _create_workspace_job(service)
-    with sessions.begin() as session:
-        session.execute(
-            service._batch_job_table.update()
-            .where(service._batch_job_table.c.id == job["id"])
-            .values(status="failed")
-        )
-        session.execute(
-            service._batch_job_table.update()
-            .where(service._batch_job_table.c.id == job["id"])
-            .values(status="queued")
-        )
-        assert service._qc_dispatch.advance_generation(
-            session, job_id=job["id"], expected_generation=1
-        ) == 2
-
-    assert service.mark_batch_job_running(
-        job_id=job["id"], expected_dispatch_generation=1
-    ) is False
-    assert service.get_batch_job(
-        job_id=job["id"], created_by="synthetic"
-    )["status"] == "queued"
-    assert service._qc_dispatch.get_dispatch(job["id"]).status == "queued"
-
-
-def test_legacy_retry_without_m2_tables_never_selects_dispatch(
-    workspace_service, monkeypatch
-):
-    workspace_module, service, sessions, tables = workspace_service
-    monkeypatch.setattr(
-        workspace_module,
-        "get_settings",
-        lambda: SimpleNamespace(QC_TASK_DISPATCH_MODE="legacy"),
-    )
-    job = _create_workspace_job(service)
-    assert qc_dispatch_mode_from_filters(job["filters"]) == "legacy"
-    with sessions.begin() as session:
-        session.execute(
-            service._batch_job_table.update()
-            .where(service._batch_job_table.c.id == job["id"])
-            .values(status="failed")
-        )
-    engine = sessions.kw["bind"]
-    tables.dispatch.metadata.drop_all(engine)
-
-    with sessions() as session:
-        before = dict(session.execute(
-            sa.select(service._batch_job_table).where(service._batch_job_table.c.id == job["id"])
-        ).mappings().one())
-    # 无精确失败范围也只能创建独立新身份；原行保持不变，且不依赖 M2 表。
-    retried = service.retry_batch_job(job_id=job["id"], created_by="synthetic")
-    assert retried["id"] != job["id"] and retried["status"] == "queued"
-    assert qc_dispatch_mode_from_filters(retried["filters"]) == "legacy"
-    with sessions() as session:
-        after = dict(session.execute(
-            sa.select(service._batch_job_table).where(service._batch_job_table.c.id == job["id"])
-        ).mappings().one())
-    assert after == before
-    assert after["status"] == "failed"
-
-
-def test_new_generation_clears_old_terminal_code_and_can_reenter_recovery(repository):
-    repo, sessions, jobs, _ = repository
-    job_id = _uuid()
-    with sessions.begin() as session:
-        _insert_job(session, jobs, job_id, status="failed")
-        repo.add_dispatch(session, job_id=job_id, mode="rabbitmq")
-    assert repo.record_terminal_failure(job_id, 1, error_code="worker_failed")
-
-    with sessions.begin() as session:
-        session.execute(jobs.update().where(jobs.c.id == job_id).values(status="queued"))
-        assert repo.advance_generation(session, job_id=job_id, expected_generation=1) == 2
-        assert repo.transition_dispatch(
-            job_id=job_id,
-            generation=2,
-            from_statuses=("queued",),
-            to_status="running",
-            session=session,
-        )
-        session.execute(jobs.update().where(jobs.c.id == job_id).values(status="failed"))
-        assert repo.transition_dispatch(
-            job_id=job_id,
-            generation=2,
-            from_statuses=("running",),
-            to_status="failed",
-            session=session,
-        )
-
-    dispatch = repo.get_dispatch(job_id)
-    assert dispatch.generation == 2
-    assert dispatch.last_failure_code is None
-    assert [item.job_id for item in repo.list_recovery_candidates()] == [job_id]
 
 
 def test_business_failure_of_explicit_nonformal_mq_job_is_recovery_visible(

@@ -8,6 +8,9 @@ from typing import Any
 from .decision_reducer import ReducedRuleDecision
 from .evidence_material import EvidenceMaterialUnavailable, Luxian0609EvidenceMaterialStore
 from .evidence_snapshot import Luxian0609EvidenceSnapshot
+from .llm_prompt_privacy import PrivacyIdentityContextError, redact_luxian_0609_patient_privacy
+from .positive_evidence_admission import has_substantive_clinical_content
+from .privacy_request_scope import current_luxian_0609_redaction_identities
 from .source_evidence_reader import authoritative_document_time_value
 from .source_registry import resolve_luxian_0609_customer_document_type
 
@@ -522,6 +525,7 @@ def enrich_customer_evidence(
     *,
     evidence_materials: Any,
     preferred_source_fields: Mapping[str, str] | None = None,
+    fallback_source_fields: Mapping[str, tuple[str, ...]] | None = None,
     strict_course_record_time: bool = False,
     approval_passages: Sequence[tuple[str, str, int, int]] = (),
 ) -> list[dict[str, Any]]:
@@ -585,6 +589,16 @@ def enrich_customer_evidence(
             else _excerpt(matched)
         )
         preferred = (preferred_source_fields or {}).get(source_type)
+        # 正文仍是空模板时，从同一篇文书的实质栏目取证。保留显式定位和既有字段级追溯合同。
+        if (
+            not preferred and not evidence.get("field_path") and not evidence.get("evidence_excerpt")
+            and fallback_source_fields and source_type in fallback_source_fields
+            and not has_substantive_clinical_content(matched.get("record_content"))
+        ):
+            preferred = next((
+                key for key in fallback_source_fields[source_type]
+                if has_substantive_clinical_content(matched.get(key))
+            ), None)
         if preferred and not explicit_discussion_field:
             value = matched.get(preferred)
             path = preferred
@@ -624,7 +638,56 @@ def enrich_customer_evidence(
                 "字段级依据" if source_type == "presurg_discussion" else "文书级依据"
             )
         enriched_rows.append(evidence)
-    return enriched_rows
+    if not any(isinstance(row, Mapping) and isinstance(row.get("evidence_excerpt"), str) for row in enriched_rows):
+        return enriched_rows
+    try:
+        batch_identities: tuple[str, ...] | None = tuple(current_luxian_0609_redaction_identities())
+    except PrivacyIdentityContextError:
+        batch_identities = None
+    return [redact_evidence_excerpt(row, identity_values=batch_identities) for row in enriched_rows]
+
+
+def redact_evidence_text(
+    text: str,
+    *,
+    identity_values: Sequence[str] | None = None,
+    _identity_failed: bool = False,
+) -> str:
+    """身份上下文故障时一律不交付摘录，包括不含患者标签的文本。"""
+    if _identity_failed:
+        return ""
+    try:
+        identities = (
+            identity_values
+            if identity_values is not None
+            else current_luxian_0609_redaction_identities()
+        )
+        return redact_luxian_0609_patient_privacy(text, identity_values=identities)
+    except PrivacyIdentityContextError:
+        return ""
+
+
+_UNSET_IDENTITIES = object()
+
+
+def redact_evidence_excerpt(row: Any, *, identity_values: Any = _UNSET_IDENTITIES) -> Any:
+    """显示、保存和旧摘要读回使用同一脱敏方式，不修改原始证据或文书定位。"""
+    if not isinstance(row, Mapping) or not isinstance(row.get("evidence_excerpt"), str):
+        return row
+    if identity_values is _UNSET_IDENTITIES:
+        masked = redact_evidence_text(row["evidence_excerpt"])
+    elif identity_values is None:
+        masked = ""
+    else:
+        masked = redact_evidence_text(row["evidence_excerpt"], identity_values=identity_values)
+    if not masked:
+        return {key: value for key, value in row.items() if key not in {"evidence_excerpt", "excerpt_kind"}}
+    return {**row, "evidence_excerpt": masked}
+
+
+def _matches_excerpt(expected: str, actual: str) -> bool:
+    # 保留旧摘要的原文精确匹配。仅对冻结原文脱敏，不能放宽待验证摘录。
+    return bool(expected and actual) and actual in (expected, redact_evidence_text(expected))
 
 
 def trace_customer_evidence(
@@ -669,7 +732,7 @@ def trace_customer_evidence(
         span = re.fullmatch(r"record_content_span_([0-9]{1,5})_([0-9]{1,5})", field_path)
         if span and source_type in {"daily_course_record", "senior_course_record"}:
             expected = _approval_excerpt(row, int(span[1]), int(span[2]))
-            return "verified_field_excerpt" if expected and expected == excerpt else "excerpt_mismatch"
+            return "verified_field_excerpt" if _matches_excerpt(expected, excerpt) else "excerpt_mismatch"
         candidates: list[str] = []
         if source_type == "presurg_discussion":
             candidates.append(_discussion_excerpt(row, field_path=field_path)[1])
@@ -685,10 +748,10 @@ def trace_customer_evidence(
                 value = schema.get(field_path.removeprefix("v2_schema.")) if isinstance(schema, Mapping) else None
             field_excerpt = _text(value)[:300]
             candidates.append(field_excerpt or "参与人员字段为空或未取得")
-        return "verified_field_excerpt" if excerpt in candidates else "excerpt_mismatch"
+        return "verified_field_excerpt" if any(_matches_excerpt(value, excerpt) for value in candidates) else "excerpt_mismatch"
     if kind == "文书级依据":
         expected = (
             _discussion_excerpt(row)[1] if source_type == "presurg_discussion" else _excerpt(row)[1]
         )
-        return "verified_document_excerpt" if expected and excerpt == expected else "excerpt_mismatch"
+        return "verified_document_excerpt" if _matches_excerpt(expected, excerpt) else "excerpt_mismatch"
     return "excerpt_mismatch"

@@ -1,3 +1,4 @@
+import { AI_REVIEW_LABELS, isAiSuggestion } from '@/domain/customer-qc/status-policy'
 import type {
   StructuredQCFilterState,
   StructuredQCDisplayStatus,
@@ -15,9 +16,8 @@ import type {
 
 const STATUS_LABEL_MAP: Record<StructuredQCStatus, string> = {
   non_compliant: '不合规',
-  ai_suggested_non_compliant: 'AI判断：疑似问题',
+  ...AI_REVIEW_LABELS,
   uncertain: 'AI判断',
-  ai_suggested_compliant: 'AI判断：未见问题',
   compliant: '合规',
   not_applicable: '不适用',
   data_gap: '数据不足',
@@ -94,12 +94,12 @@ function normalizeDisplayStatus(
   fallbackStatus: StructuredQCStatus,
 ): StructuredQCDisplayStatus {
   const normalized = toText(value).toLowerCase() as StructuredQCDisplayStatus
+  if (isAiSuggestion(fallbackStatus)) return 'qc_review_candidate'
   if (DISPLAY_STATUS_SET.has(normalized)) return normalized
   if (fallbackStatus === 'non_compliant') return ''
-  if (fallbackStatus === 'uncertain' || fallbackStatus === 'ai_suggested_non_compliant') {
+  if (fallbackStatus === 'uncertain') {
     return 'qc_review_candidate'
   }
-  if (fallbackStatus === 'ai_suggested_compliant') return 'compliant'
   if (fallbackStatus === 'compliant' || fallbackStatus === 'not_applicable') return fallbackStatus
   return ''
 }
@@ -375,14 +375,14 @@ function buildOverview(
       summary.needs_review_count ??
       summary.uncertain_count ??
       summary.uncertain_records,
-    (counter.uncertain || 0) + (counter.ai_suggested_non_compliant || 0),
+    (counter.uncertain || 0) +
+      (counter.ai_suggested_non_compliant || 0) +
+      (counter.ai_suggested_compliant || 0),
   )
   const failedCount = toNumber(summary.failed_count, counter.failed || 0)
   const issueCount = toNumber(
     summary.confirmed_defect_count ?? summary.issues_found ?? summary.issue_records,
-    (counter.non_compliant || 0) +
-      (counter.ai_suggested_non_compliant || 0) +
-      (counter.uncertain || 0),
+    counter.non_compliant || 0,
   )
   const hasExplicitComplianceRate = Object.prototype.hasOwnProperty.call(
     summary,

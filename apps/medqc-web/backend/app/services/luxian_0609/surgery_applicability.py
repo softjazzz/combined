@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Mapping, Sequence
 
+from .positive_evidence_admission import (
+    document_content_integrity_issue,
+    document_validity_issue,
+    row_has_substantive_clinical_fields,
+)
 from .evidence_material import (
     EvidenceMaterialReadCache,
     EvidenceMaterialTruncated,
@@ -17,6 +23,7 @@ from .fact_schema import Assertion, EventStatus
 from .source_evidence_reader import (
     has_qualified_traditional_surgery_row,
     has_trusted_performed_surgery,
+    parse_strict_performed_time,
 )
 from .source_manifest import QueryStatus
 from .surgery_procedure_catalog import (
@@ -71,6 +78,70 @@ def _best_classification(
     )
 
 
+def surgery_document_issues(
+    rows: Sequence[Mapping[str, object]], *, require_body: bool = False,
+) -> tuple[str, ...]:
+    """保留逐篇的身份和有效性问题，避免一份作废文书抹去另一台手术的确定缺陷。"""
+    ids = tuple(str(row.get("document_id") or "").strip() for row in rows)
+    counts = Counter(ids)
+
+    def issue(row: Mapping[str, object], document_id: str) -> str:
+        if not document_id:
+            return "required_field_missing"
+        if counts[document_id] > 1:
+            return "association_failed"
+        if document_validity_issue(row):
+            return "positive_assertion_not_explicit"
+        if require_body:
+            if document_content_integrity_issue(row):
+                return "source_truncated"
+            if not row_has_substantive_clinical_fields(row, ("record_content",)):
+                return "required_field_missing"
+        return ""
+
+    return tuple(issue(row, document_id) for row, document_id in zip(rows, ids))
+
+
+def surgery_document_issue(rows: Sequence[Mapping[str, object]], *, require_body: bool = False) -> str:
+    if not rows:
+        return "source_empty"
+    return next(filter(None, surgery_document_issues(rows, require_body=require_body)), "")
+
+
+def conflicting_surgery_keys(reference: Mapping[str, object], candidate: Mapping[str, object]) -> bool:
+    """不同文书的 document_id 无须相等，已有同名的台次键冲突则不能按时间强配。"""
+    for key in ("surgery_id", "application_id", "anesthesia_id"):
+        left, right = (str(item.get(key) or "").strip() for item in (reference, candidate))
+        if left and right and left != right:
+            return True
+    return False
+
+
+def surgery_performance_issue(row: Mapping[str, object]) -> str:
+    """只在实际手术记录上解析实施时点，医嘱、等级、麻醉方法单独均不证明已实施。"""
+    classification = classify_surgery_row(row)
+    if classification is not None and not classification.is_surgery:
+        return "applicability_source_gap"
+    boundaries = []
+    for boundary in ("begin", "end"):
+        times = {
+            parse_strict_performed_time(value)
+            for key in (f"surgery_{boundary}_time", f"surgery_{boundary}_datetime")
+            if (value := row.get(key)) is not None and str(value).strip()
+        }
+        if None in times:
+            return "authoritative_time_missing"
+        if len(times) > 1:
+            return "authoritative_time_conflict"
+        boundaries.append(next(iter(times), None))
+    begin, end = boundaries
+    if begin is None and end is None:
+        return "authoritative_time_missing"
+    if begin is not None and end is not None and begin > end:
+        return "authoritative_time_conflict"
+    return ""
+
+
 def _performed_rows(
     *, source_key: str, rows: Sequence[Mapping[str, object]]
 ) -> tuple[Mapping[str, object], ...]:
@@ -121,6 +192,7 @@ def resolve_surgery_applicability(
     materials: Luxian0609EvidenceMaterialStore | None = None,
     source_keys: tuple[str, ...] = ("surgery_record",),
     material_cache: EvidenceMaterialReadCache | None = None,
+    observed_material: bool = False,
 ) -> SurgeryApplicability:
     """统一判断当前就诊是否存在已实施手术。
 
@@ -162,6 +234,24 @@ def resolve_surgery_applicability(
         return _rows(materials, key)
 
     rows_by_source = {key: _source_rows_for(key) for key in source_keys}
+
+    if observed_material and materials is not None:
+        # 快照聚合实施事实仅表明来源含时间，不能覆盖原始行的身份和时点冲突。
+        rows = rows_by_source["surgery_record"]
+        if rows is None:
+            observation = observations.get("surgery_record")
+            if observation and observation.query_state is QueryStatus.ERROR:
+                return SurgeryApplicability("technical_error", "source_query_error", "unknown", evidence_refs=refs)
+            truncated = observation and observation.completeness is SourceCompleteness.TRUNCATED
+            return SurgeryApplicability(
+                "data_gap", "source_truncated" if truncated else "source_unavailable", "unknown", evidence_refs=refs
+            )
+        from .perioperative_trigger_absence import is_verified_non_surgical_visit
+        issue = "" if not rows and is_verified_non_surgical_visit(snapshot, materials) else surgery_document_issue(rows)
+        if not issue:
+            issue = next((reason for row in rows if (reason := surgery_performance_issue(row))), "")
+        if issue:
+            return SurgeryApplicability("data_gap", issue, "unknown", evidence_refs=refs)
 
     performed_rows: list[Mapping[str, object]] = []
     for source_key, rows in rows_by_source.items():

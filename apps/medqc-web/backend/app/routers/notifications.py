@@ -275,7 +275,9 @@ def _load_ready_batch_result(job_id, actor_id):
 
     workspace = CustomQCWorkspaceService(readonly=True)
     job = workspace.get_batch_job(job_id=job_id, created_by=actor_id)
-    if not _is_workspace_batch_job(job) or job.get("status") != "completed":
+    from ..services.qc_result_ready_notification import deliverable
+
+    if not _is_workspace_batch_job(job) or not deliverable(job.get("status"), job.get("summary") or {}):
         raise RectificationError("结果通知已失效，请重新查询任务", 404)
     if (job.get("filters") or {}).get("rule_set_key") == LUXIAN_0609_RULE_SET_KEY:
         job = _hydrate_luxian_canonical_batch_job_or_409(workspace=workspace, job=job)
@@ -287,13 +289,12 @@ async def get_notification_qc_result(
     notification_id: str, request: Request,
     current_user: dict = Depends(get_current_user),
 ):
-    from .qc_sichuan import _is_restricted_demo_account, _trim_batch_job_for_demo_account
+    from .qc_sichuan import _project_saved_result_for_viewer
 
     data = await _owned_call(
         current_user, service.result_ready, notification_id, _load_ready_batch_result
     )
-    if _is_restricted_demo_account(current_user) and isinstance(data, dict):
-        data = _trim_batch_job_for_demo_account(data)
+    data = _project_saved_result_for_viewer(data, current_user)
     return success_response(data=data, trace_id=get_trace_id(request))
 
 

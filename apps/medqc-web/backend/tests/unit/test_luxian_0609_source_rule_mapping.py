@@ -15,7 +15,8 @@ from app.services.luxian_0609.source_rule_mapping import (
 
 
 EXPECTED_REGISTRY_VERSION = "lx0609-source-registry-v39-primary-documents"
-EXPECTED_MAPPING_DIGEST = "73eca86283fcce26521ed8dc86ceb2272a55af8ac4e7bb7575b148f02d60fd5b"
+# 物理查询版本未变。合并补充 CT/MRI 与培养转入记录、06-04-01/02 检验医嘱、03-01-05 病程/出院记录及住院医嘱、04-05-03 麻醉/核查及 10-03-01 抢救/死亡记录依赖。
+EXPECTED_MAPPING_DIGEST = "562914c69b7f41dd59cbe3fb5893ddf03bf67fb3528d01fa2debd65d69ab4e9d"
 
 
 def test_mapping_binds_source_registry_version_and_digest() -> None:
@@ -31,6 +32,35 @@ def test_mapping_binds_source_registry_version_and_digest() -> None:
     assert snapshot.rule_count == len(load_luxian_0609_rule_contracts())
     assert snapshot.source_count == len(snapshot.entries)
     assert isinstance(snapshot.entries, MappingProxyType)
+
+
+def test_observed_material_supports_course_and_discharge_exclusions() -> None:
+    # 文书结构及读取方式不变，沿用 v39 快照。单独锁定本轮新增的规则依赖。
+    entries = build_luxian_0609_source_rule_mapping().entries
+    assert "LX0609-05-02-01" in entries["senior_course_record"].decision_support_rules
+    assert "LX0609-05-01-06" in entries["daily_course_record"].decision_support_rules
+    assert {"LX0609-06-04-01", "LX0609-06-04-02"} <= set(entries["first_course_record"].decision_support_rules)
+    assert {"LX0609-06-04-01", "LX0609-06-04-02"} <= set(entries["rescue_record"].decision_support_rules)
+    assert {"LX0609-06-04-01", "LX0609-06-04-02"} <= set(entries["inpat_nondrug_order"].decision_support_rules)
+    assert {
+        "LX0609-06-01-01",
+        "LX0609-06-01-02",
+        "LX0609-06-01-04",
+        "LX0609-06-01-05",
+        "LX0609-06-03-03",
+        "LX0609-06-03-04",
+    } <= set(entries["transfer_in_record"].decision_support_rules)
+    assert {"LX0609-08-01-02", "LX0609-08-01-05"} <= set(entries["death_record"].decision_support_rules)
+    assert "LX0609-08-01-05" in entries["inpat_registration"].decision_support_rules
+    assert "LX0609-03-01-05" in entries["senior_course_record"].decision_support_rules
+    assert "LX0609-03-01-05" in entries["daily_course_record"].decision_support_rules
+    assert "LX0609-03-01-05" in entries["discharge_record"].decision_support_rules
+    assert "LX0609-03-01-05" in entries["inpat_drug_order"].decision_support_rules
+    assert "LX0609-03-01-05" in entries["inpat_nondrug_order"].decision_support_rules
+    assert "LX0609-04-05-03" in entries["anesthesia_record"].decision_support_rules
+    assert "LX0609-04-05-03" in entries["surgery_safecheck_record"].decision_support_rules
+    assert "LX0609-10-03-01" in entries["rescue_record"].decision_support_rules
+    assert "LX0609-10-03-01" in entries["death_record"].decision_support_rules
 
 
 def test_mapping_covers_all_three_dependency_categories_without_loss() -> None:

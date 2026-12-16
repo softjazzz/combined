@@ -74,7 +74,7 @@ from .routers import frontpage_qc_v2 as frontpage_qc_v2_router
 from .routers import qc_agent as qc_agent_router
 from .routers import sqlbot as sqlbot_router
 from .routers import clinical_completeness as clinical_completeness_router
-from .routers import patient_panorama as patient_panorama_router
+from .routers import discharge_records, patient_panorama as patient_panorama_router
 from .routers import pre_grouping as pre_grouping_router
 from .routers import payment_monitoring as payment_monitoring_router
 from .routers import product_activation as product_activation_router
@@ -380,6 +380,7 @@ def create_app() -> FastAPI:
     if mdt_prepare_enabled():
         from .routers import mdt_materials
         app.include_router(mdt_materials.router)
+    app.include_router(discharge_records.router)
     # 事前自动模拟入组
     app.include_router(pre_grouping_router.router)
     # 医保付费监测

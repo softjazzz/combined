@@ -311,17 +311,19 @@ def test_current_filter_excel_rechecks_loaded_count_after_scope_changes(client, 
 
 
 @pytest.mark.parametrize(
-    ("email", "roles"),
+    ("email", "roles", "is_demo_account", "expected_status"),
     [
-        ("admin@medqc.com", ["admin"]),
-        ("qc@medqc.com", ["qc_manager"]),
-        ("sync_admin@medqc.com", ["sync_admin"]),
+        ("admin@medqc.com", ["admin"], False, 200),
+        ("qc@medqc.com", ["qc_manager"], False, 200),
+        ("sync_admin@medqc.com", ["sync_admin"], True, 200),
+        ("admin@medqc.com", ["admin"], True, 403),
+        ("qc@medqc.com", ["qc_manager"], True, 403),
     ],
 )
 def test_builtin_demo_management_account_can_export_record_results(
-    client, monkeypatch, email, roles
+    client, monkeypatch, email, roles, is_demo_account, expected_status
 ):
-    _authorize(client, email=email, roles=roles, is_demo_account=True)
+    _authorize(client, email=email, roles=roles, is_demo_account=is_demo_account)
     workspace = _Workspace()
     monkeypatch.setattr(qc_sichuan, "_sichuan_workspace_service", lambda: workspace)
 
@@ -330,10 +332,13 @@ def test_builtin_demo_management_account_can_export_record_results(
         params={"institute_id": "H-1", "patient_id": "P-0"},
     )
 
-    assert response.status_code == 200
-    assert workspace.latest_calls == [
-        {"institute_id": "H-1", "patient_id": "P-0", "visit_id": "V-0"}
-    ]
+    assert response.status_code == expected_status
+    if expected_status == 200:
+        assert workspace.latest_calls == [
+            {"institute_id": "H-1", "patient_id": "P-0", "visit_id": "V-0"}
+        ]
+    else:
+        assert workspace.latest_calls == []
 
 
 def test_builtin_demo_doctor_still_cannot_export_record_results(client, monkeypatch):

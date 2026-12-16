@@ -10,9 +10,7 @@ from zoneinfo import ZoneInfo
 
 from . import planner, runtime_shadow_assembler, runtime_shadow_input_provider, shadow_execution
 from .decision_model import (
-    ApplicabilityState,
-    EvidenceState,
-    QcDirection,
+    DecisionDimensions,
     RuleDecision,
 )
 from .evidence_material import (
@@ -23,11 +21,7 @@ from .evidence_material import (
 from .evidence_snapshot import Luxian0609EvidenceSnapshot, SourceCompleteness
 from .evidence_snapshot_provider import classify_current_visit_surgery_order_rows
 from .source_manifest import QueryStatus
-from .surgery_applicability import performed_surgery_rows, resolve_surgery_applicability
-from .surgery_record_coverage import (
-    definitely_uncovered_surgery_rows,
-    same_day_surgery_coverage_unresolved,
-)
+from .surgery_applicability import resolve_surgery_applicability
 from .surgery_procedure_catalog import is_non_surgical_procedure_order
 from .surgery_safecheck_evidence import SAFECHECK_BEGIN_FIELDS, has_qualified_safecheck
 
@@ -392,42 +386,12 @@ def _typed_rule_decision(
     if final_state in {"compliant", "non_compliant", "not_applicable"} and not refs:
         raise ValueError("typed surgery presence decision requires evidence refs")
     dimensions = {
-        "compliant": (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.SATISFIED,
-            "requirement_satisfied",
-        ),
-        "non_compliant": (
-            ApplicabilityState.APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.DEFECT,
-            non_compliant_reason,
-        ),
-        "not_applicable": (
-            ApplicabilityState.NOT_APPLICABLE,
-            EvidenceState.SUFFICIENT,
-            QcDirection.UNKNOWN,
-            "trigger_absent_complete",
-        ),
-        "data_gap": (
-            ApplicabilityState.UNKNOWN,
-            EvidenceState.DATA_GAP,
-            QcDirection.UNKNOWN,
-            "required_field_missing",
-        ),
-        "technical_error": (
-            ApplicabilityState.ERROR,
-            EvidenceState.TECHNICAL_ERROR,
-            QcDirection.UNKNOWN,
-            "executor_exception",
-        ),
-        "evaluation_unknown": (
-            ApplicabilityState.UNKNOWN,
-            EvidenceState.CONFLICT,
-            QcDirection.UNKNOWN,
-            "evidence_conflict",
-        ),
+        "compliant": (*DecisionDimensions.SATISFIED, "requirement_satisfied"),
+        "non_compliant": (*DecisionDimensions.DEFECT, non_compliant_reason),
+        "not_applicable": (*DecisionDimensions.NOT_APPLICABLE, "trigger_absent_complete"),
+        "data_gap": (*DecisionDimensions.MISSING, "required_field_missing"),
+        "technical_error": (*DecisionDimensions.ERROR, "executor_exception"),
+        "evaluation_unknown": (*DecisionDimensions.CONFLICT, "evidence_conflict"),
     }
     try:
         applicability, evidence_state, qc_direction, reason_code = dimensions[

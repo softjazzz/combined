@@ -48,6 +48,7 @@ from ..services.luxian_0609 import (
     load_luxian_0609_rules,
     review_luxian_0609_batch_job,
 )
+from ..services.qc_workspace.result_role_projection import project_saved_result
 from ..services.luxian_0609_rule_catalog import attach_luxian_0609_customer_policy
 from ..services.sc_rule_launch_tier import (
     load_sc_intrinsic_launch_tier_map,
@@ -808,20 +809,6 @@ def _hydrate_luxian_canonical_batch_job_or_409(
             job=job,
             allow_partial=allow_partial,
         )
-        if allow_partial:
-            # 任务详情：缺 Envelope 的病例按 job_id 只读本任务已保存成功项（与单病历
-            # 部分读取同一合同），不跨任务、不写 Envelope、不改状态。导出仍只含已交付
-            # 的完整病例（既有导出合同），失败规则由 failed_records 展示。
-            from ..services.qc_workspace.canonical_result_store import CanonicalResultStore
-
-            canonical_items = [
-                *canonical_items,
-                *CanonicalResultStore.load_saved_partial_items(
-                    job=job,
-                    delivered_items=canonical_items,
-                    projection_key=customer_safe_projection_key(),
-                ),
-            ]
     except ValueError as exc:
         raise HTTPException(
             status_code=409,
@@ -829,6 +816,30 @@ def _hydrate_luxian_canonical_batch_job_or_409(
         ) from exc
     hydrated = dict(job)
     hydrated["items"] = canonical_items
+    raw_failures = hydrated.get("failed_records")
+    if isinstance(raw_failures, list) and raw_failures:
+        from ..services.qc_workspace.canonical_result_store import keyed_ref
+
+        proj_key = customer_safe_projection_key()
+        hydrated_failures: List[Any] = []
+        for row in raw_failures:
+            if not isinstance(row, dict):
+                hydrated_failures.append(row)
+                continue
+            row_copy = dict(row)
+            existing_ref = str(row_copy.get("record_ref") or "").strip()
+            if not (
+                existing_ref.startswith("rec_")
+                and len(existing_ref) == 28
+                and all(ch in "0123456789abcdef" for ch in existing_ref[4:])
+            ):
+                case_ref = CaseRef.from_mapping(row_copy)
+                if all(case_ref):
+                    row_copy["record_ref"] = keyed_ref(
+                        "rec", case_ref.as_key(), hmac_key=proj_key
+                    )
+            hydrated_failures.append(row_copy)
+        hydrated["failed_records"] = hydrated_failures
     hydrated["rule_results"] = []
     hydrated_summary = dict(hydrated.get("summary") or {})
     hydrated_summary.pop("rule_results", None)
@@ -1195,6 +1206,8 @@ def _can_view_result_trace(current_user: Optional[Dict[str, Any]]) -> bool:
 def _can_export_record_results(current_user: Optional[Dict[str, Any]]) -> bool:
     if not current_user:
         return False
+    if _is_restricted_demo_account(current_user):
+        return False
     return bool(
         _extract_user_roles(current_user).intersection(
             {"admin", "qc_manager", "sync_admin", "super_admin"}
@@ -1203,6 +1216,9 @@ def _can_export_record_results(current_user: Optional[Dict[str, Any]]) -> bool:
 
 
 _DEMO_FULL_RESULT_ROLES = frozenset({"sync_admin", "super_admin", "developer"})
+_CONFIRMED_ISSUES_FULL_RESULT_ROLES = frozenset(
+    {"admin", "qc_manager", "qc_staff", "sync_admin", "super_admin", "developer"}
+)
 _BATCH_JOB_SUPER_ADMIN_ROLES = frozenset({"super_admin", "sync_admin"})
 _QC_SICHUAN_ADMIN_ROLES = frozenset({"admin", "super_admin", "sync_admin"})
 _QC_SICHUAN_OPERATOR_ROLES = frozenset({"admin", "qc_manager", "sync_admin", "super_admin"})
@@ -1220,12 +1236,17 @@ def _batch_job_owner_filter(current_user: Dict[str, Any]) -> Optional[str]:
 
 
 def _is_restricted_demo_account(current_user: Optional[Dict[str, Any]]) -> bool:
-    """仅对显式 is_demo_account == True 且非 sync_admin/super_admin/developer 的演示账号生效。"""
-    if not isinstance(current_user, dict):
-        return False
-    if current_user.get("is_demo_account") is not True:
-        return False
-    return not bool(_extract_user_roles(current_user).intersection(_DEMO_FULL_RESULT_ROLES))
+    """委托统一后端角色策略模块判定受限演示账号。"""
+    from ..services.qc_workspace.result_role_projection import is_restricted_demo_account
+
+    return is_restricted_demo_account(current_user)
+
+
+def _is_confirmed_issues_only_viewer(current_user: Optional[Dict[str, Any]]) -> bool:
+    """委托统一后端角色策略模块判定仅看已确认问题的角色（受限演示账号或纯医生）。"""
+    from ..services.qc_workspace.result_role_projection import is_restricted_result_viewer
+
+    return is_restricted_result_viewer(current_user)
 
 
 def _reject_restricted_demo_account(
@@ -1280,157 +1301,25 @@ def _resolve_batch_job_institute_scope_sync(current_user: Dict[str, Any]) -> Opt
     return institute_scope
 
 
-def _is_confirmed_issue_item(item: Any) -> bool:
-    if not isinstance(item, dict):
-        return False
-    if isinstance(item.get("is_confirmed_issue"), bool):
-        return item["is_confirmed_issue"] is True
-    status = str(
-        item.get("status")
-        or item.get("result_status")
-        or item.get("display_status")
-        or ""
-    ).strip().lower()
-    return status == "non_compliant"
+def _project_saved_result_for_viewer(
+    payload: Dict[str, Any], current_user: Optional[Dict[str, Any]], *, single_record: bool = False
+) -> Dict[str, Any]:
+    return project_saved_result(
+        payload, restricted=_is_confirmed_issues_only_viewer(current_user), single_record=single_record,
+    )
+
+
+# 兼容已有直接调用者，角色选择与响应结构处理均委托给统一投影。
+def _trim_batch_job_for_demo_account(payload: Dict[str, Any]) -> Dict[str, Any]:
+    return project_saved_result(payload, restricted=True)
 
 
 def _trim_batch_job_record_result_for_demo_account(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """演示账号单病历结果裁剪：保留授权计数与确定问题明细，裁去逐规则失败诊断。"""
-    if not isinstance(payload, dict):
-        return payload
-    trimmed = dict(payload)
-    raw_items = trimmed.get("items")
-    if isinstance(raw_items, list):
-        trimmed["items"] = [item for item in raw_items if _is_confirmed_issue_item(item)]
-    trimmed["failed_rules"] = []
-    trimmed["failed_rule_ids"] = []
-    trimmed["missing_rule_ids"] = []
-    trimmed["conflicting_rule_ids"] = []
-    trimmed["unexpected_rule_ids"] = []
-    return trimmed
+    return project_saved_result(payload, restricted=True, single_record=True)
 
 
-def _trim_batch_job_for_demo_account(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """演示账号结果裁剪：仅保留确定问题，剥离非确定项与内部 review_report 排障字段，保持响应 schema 兼容。"""
-    if not isinstance(payload, dict):
-        return payload
-    trimmed = dict(payload)
-    trimmed.pop("review_report", None)
-
-    raw_items = trimmed.get("items")
-    confirmed_items: List[Dict[str, Any]] = []
-    if isinstance(raw_items, list):
-        confirmed_items = [item for item in raw_items if _is_confirmed_issue_item(item)]
-        trimmed["items"] = confirmed_items
-
-    if isinstance(trimmed.get("failed_records"), list):
-        trimmed["failed_records"] = []
-
-    raw_rule_results = trimmed.get("rule_results")
-    if isinstance(raw_rule_results, list):
-        next_rule_results: List[Dict[str, Any]] = []
-        for rr in raw_rule_results:
-            if not isinstance(rr, dict):
-                continue
-            rr_copy = dict(rr)
-            rr_copy.pop("debug", None)
-            if isinstance(rr_copy.get("items"), list):
-                rr_copy["items"] = [
-                    item for item in rr_copy["items"] if _is_confirmed_issue_item(item)
-                ]
-            next_rule_results.append(rr_copy)
-        trimmed["rule_results"] = next_rule_results
-
-    for child_key in ("children", "child_jobs"):
-        raw_children = trimmed.get(child_key)
-        if isinstance(raw_children, list) and raw_children:
-            trimmed[child_key] = [
-                _trim_batch_job_for_demo_account(child)
-                if isinstance(child, dict)
-                else child
-                for child in raw_children
-            ]
-
-    raw_summary = trimmed.get("summary")
-    if isinstance(raw_summary, dict):
-        summary = dict(raw_summary)
-        summary.pop("review_report", None)
-        summary.pop("rule_results", None)
-        summary.pop("failed_rule_ids", None)
-        summary.pop("automatic_failed_rule_retry", None)
-        summary.pop("material_failure", None)
-        summary.pop("semantic_extraction_failures", None)
-        for zero_key in (
-            "uncertain_records",
-            "data_quality_gap_count",
-            "not_applicable_records",
-            "not_executed_records",
-            "rejected_by_system_count",
-            "technical_error_internal_count",
-        ):
-            if zero_key in summary:
-                summary[zero_key] = 0
-
-        if isinstance(raw_items, list) and (raw_items or "result_count" in summary):
-            confirmed_count = len(confirmed_items)
-            confirmed_status_counts = (
-                {"non_compliant": confirmed_count} if confirmed_count > 0 else {}
-            )
-            if raw_items:
-                summary["result_count"] = confirmed_count
-                confirmed_refs = {
-                    str(
-                        item.get("record_ref")
-                        or item.get("record_id")
-                        or item.get("visit_id")
-                        or ""
-                    ).strip()
-                    for item in confirmed_items
-                } - {""}
-                if confirmed_refs or "issue_records" in summary:
-                    summary["issue_records"] = (
-                        len(confirmed_refs)
-                        if confirmed_refs
-                        else (confirmed_count if confirmed_count else 0)
-                    )
-            for count_key in ("status_counts", "status_breakdown", "display_status_counts"):
-                if isinstance(summary.get(count_key), dict):
-                    if raw_items:
-                        summary[count_key] = dict(confirmed_status_counts)
-                    else:
-                        non_compliant_val = int(summary[count_key].get("non_compliant") or 0)
-                        summary[count_key] = (
-                            {"non_compliant": non_compliant_val}
-                            if non_compliant_val > 0
-                            else {}
-                        )
-
-        if isinstance(summary.get("history_issue_summaries"), list):
-            summary["history_issue_summaries"] = [
-                entry
-                for entry in summary["history_issue_summaries"]
-                if isinstance(entry, dict)
-                and str(entry.get("status") or "").strip().lower() == "non_compliant"
-            ]
-
-        stream_state = summary.get("stream_state")
-        if isinstance(stream_state, dict):
-            stream_copy = dict(stream_state)
-            for list_key in ("recent_results", "recent_items", "latest_results"):
-                if isinstance(stream_copy.get(list_key), list):
-                    stream_copy[list_key] = [
-                        entry
-                        for entry in stream_copy[list_key]
-                        if _is_confirmed_issue_item(entry)
-                    ]
-            if isinstance(stream_copy.get("status_counts"), dict):
-                nc = int(stream_copy["status_counts"].get("non_compliant") or 0)
-                stream_copy["status_counts"] = {"non_compliant": nc} if nc > 0 else {}
-            summary["stream_state"] = stream_copy
-
-        trimmed["summary"] = summary
-
-    return trimmed
+def _enrich_admin_mixed_critical_value_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+    return project_saved_result(payload, restricted=False)
 
 
 def _request_scoped_qc_service(
@@ -2503,38 +2392,12 @@ def recover_stale_legacy_luxian_0609_jobs(
     stale_before: Optional[datetime] = None,
     submit_job: Any = None,
 ) -> dict[str, tuple[str, ...]]:
-    """巡检失联 legacy 任务；对有可证明未处理病例的任务自动生成续跑并投递。"""
-
+    """巡检失联 legacy 任务；仅做租约过期围栏终结，不再自动派生业务续跑任务。"""
+    _ = submit_job
     svc = workspace if workspace is not None else _sichuan_workspace_service()
     cutoff = stale_before if stale_before is not None else (datetime.utcnow() - _LX0609_LEASE_STALE_AFTER)
     expired = tuple(svc.fail_stale_luxian_0609_running_jobs(stale_before=cutoff))
-    resumed: list[str] = []
-    dispatcher = submit_job or (
-        lambda target_job_id: submit_detached_task(
-            "sichuan_workspace_batch_job_stale_resume",
-            _run_sichuan_workspace_batch_job,
-            target_job_id,
-        )
-    )
-    for job_id in expired:
-        try:
-            job = svc.get_batch_job_for_processing(job_id=job_id)
-            if not isinstance(job, dict):
-                continue
-            retried = svc.retry_batch_job(
-                job_id=job_id,
-                created_by=str(job.get("created_by") or "") or None,
-                automatic=True,
-                expected_attempt_filters_json=job.get("_claim_filters_json"),
-            )
-            if retried and str(retried.get("status") or "") == "queued":
-                retried_id = str(retried.get("id") or "").strip()
-                if retried_id:
-                    dispatcher(retried_id)
-                    resumed.append(retried_id)
-        except Exception:
-            logger.warning("失联 LX0609 任务自动续跑未触发: job_id=%s", job_id)
-    return {"expired": expired, "resumed": tuple(resumed)}
+    return {"expired": expired, "resumed": ()}
 
 
 async def _monitor_luxian_0609_stale_attempts() -> None:
@@ -2544,9 +2407,8 @@ async def _monitor_luxian_0609_stale_attempts() -> None:
             outcome = await asyncio.to_thread(recover_stale_legacy_luxian_0609_jobs)
             if outcome["expired"]:
                 logger.warning(
-                    "已停止 %d 个续约过期的 LX0609 执行尝试，自动续跑 %d 个",
+                    "已停止 %d 个续约过期的 LX0609 执行尝试",
                     len(outcome["expired"]),
-                    len(outcome["resumed"]),
                 )
         except asyncio.CancelledError:
             raise
@@ -3203,8 +3065,8 @@ async def list_workspace_batch_jobs(
             if _is_workspace_batch_job(item)
         ]
     )
-    if _is_restricted_demo_account(current_user):
-        items = [_trim_batch_job_for_demo_account(item) for item in items]
+    restricted = _is_confirmed_issues_only_viewer(current_user)
+    items = [project_saved_result(item, restricted=restricted) for item in items]
     return success_response(
         data={
             "items": items,
@@ -3218,20 +3080,9 @@ async def list_workspace_batch_jobs(
 
 
 def _batch_job_status_for_header(job: Dict[str, Any]) -> str:
-    """任务状态响应头取值：失败但自动补跑仍在进行时报告 retrying，避免前端误判已结束。"""
+    """任务状态响应头取值：无业务自动补跑，直接反映任务当前状态。"""
 
-    status = str(job.get("status") or "").strip().lower() or "unknown"
-    if status != "failed":
-        return status
-    summary = job.get("summary") if isinstance(job.get("summary"), dict) else {}
-    retry = summary.get("automatic_failed_rule_retry")
-    if (
-        isinstance(retry, dict)
-        and retry.get("should_retry") is True
-        and str(retry.get("status") or "").strip().lower() in {"queued", "running"}
-    ):
-        return "retrying"
-    return status
+    return str(job.get("status") or "").strip().lower() or "unknown"
 
 
 @router.get("/workspace/batch-jobs/{job_id}")
@@ -3287,8 +3138,7 @@ async def get_workspace_batch_job(
             detail=exc.detail,
             headers={**(exc.headers or {}), BATCH_JOB_STATUS_HEADER: job_status},
         ) from exc
-    if _is_restricted_demo_account(current_user):
-        response_data = _trim_batch_job_for_demo_account(response_data)
+    response_data = _project_saved_result_for_viewer(response_data, current_user)
     return success_response(
         data=response_data,
         message="获取四川规则批量任务详情成功",
@@ -3383,7 +3233,7 @@ async def get_latest_workspace_record_result(
         if str(previous.get("state") or "") != "ready":
             raise HTTPException(status_code=404, detail="暂无可查看的历史质控结果")
         return success_response(
-            data=previous,
+            data=_project_saved_result_for_viewer(previous, current_user, single_record=True),
             message="获取单病历历史质控结果成功",
             trace_id=get_trace_id(request),
         )
@@ -3397,7 +3247,7 @@ async def get_latest_workspace_record_result(
     if str(result.get("state") or "") == "not_found":
         raise HTTPException(status_code=404, detail="该病历暂无已保存质控结果或无访问权限")
     return success_response(
-        data=result,
+        data=_project_saved_result_for_viewer(result, current_user, single_record=True),
         message="获取单病历最新质控结果成功",
         trace_id=get_trace_id(request),
     )
@@ -3452,7 +3302,12 @@ async def create_latest_workspace_record_remediation_draft(
     if item is None:
         raise HTTPException(status_code=404, detail="该病历最新结果中没有这条质控点")
 
-    draft = await generate_remediation_draft(item=item)
+    draft = await generate_remediation_draft(
+        item=item,
+        identity_values=tuple(str(value) for value in (
+            institute_id, patient_id, record_id, result.get("patient_name"), item.get("patient_name"),
+        ) if value),
+    )
     return success_response(
         data=draft,
         message="整改草稿生成完成" if draft.get("available") else "该结果暂不提供整改草稿",
@@ -4575,8 +4430,28 @@ async def get_workspace_batch_job_record_identities(
         collect_records=workspace.collect_records,
         case_refs=case_refs,
     )
-    if _is_batch_job_super_admin(current_user):
-        resolved_refs = list(dict.fromkeys([*(case_refs or ()), *_job_case_refs(job)]))
+    doctor_scope = (
+        getattr(request.state, "doctor_case_scope", None)
+        if request is not None
+        else None
+    )
+    allowed_doctor_refs = (
+        set(getattr(doctor_scope, "case_refs", ()) or ())
+        if doctor_scope is not None
+        and _is_confirmed_issues_only_viewer(current_user)
+        and not _is_restricted_demo_account(current_user)
+        else set()
+    )
+    resolved_refs = list(dict.fromkeys([*(case_refs or ()), *_job_case_refs(job)]))
+    include_doctor_coords = bool(
+        allowed_doctor_refs
+        and resolved_refs
+        and all(
+            (ref.institute_id, ref.patient_id, ref.visit_id) in allowed_doctor_refs
+            for ref in resolved_refs
+        )
+    )
+    if _is_batch_job_super_admin(current_user) or include_doctor_coords:
         projection_key = customer_safe_projection_key()
         coords_by_record_ref = {
             keyed_ref("rec", ref.as_key(), hmac_key=projection_key): ref.as_dict()
@@ -4667,9 +4542,7 @@ async def get_workspace_batch_job_record_result(
     if str(result.get("state") or "") == "not_found":
         raise HTTPException(status_code=404, detail="该病历在当前任务中暂无可查看的已保存结果")
 
-    if _is_restricted_demo_account(current_user):
-        result = _trim_batch_job_record_result_for_demo_account(result)
-
+    result = _project_saved_result_for_viewer(result, current_user, single_record=True)
     return success_response(
         data=result,
         message="获取当前任务的单病历质控结果成功",
@@ -4756,77 +4629,8 @@ async def cancel_workspace_batch_job(
     if not _is_workspace_batch_job(job):
         raise HTTPException(status_code=404, detail="批量任务不存在或无权限")
     return success_response(
-        data=job,
+        data=_project_saved_result_for_viewer(_workspace_batch_response_item(job), current_user),
         message="批量任务已取消",
-        trace_id=get_trace_id(request),
-    )
-
-
-@router.post("/workspace/batch-jobs/{job_id}/retry")
-async def retry_workspace_batch_job(
-    request: Request,
-    job_id: str,
-    current_user: Dict[str, Any] = Depends(require_product_activation),
-):
-    _reject_restricted_demo_account(current_user, "演示账号禁止重试批量任务")
-    workspace = _sichuan_workspace_service()
-    owner_filter = _batch_job_owner_filter(current_user)
-    existing = workspace.get_batch_job(job_id=job_id, created_by=owner_filter)
-    if not _is_workspace_batch_job(existing):
-        raise HTTPException(status_code=404, detail="批量任务不存在或无权限")
-    try:
-        runtime_snapshot = None
-        if (existing.get("filters") or {}).get("rule_set_key") == LUXIAN_0609_RULE_SET_KEY:
-            from ..services.saved_result_access import require_retry_record_institutes
-            await run_in_threadpool(require_retry_record_institutes, _current_user_id(current_user),
-                                    existing["filters"].get("record_refs"))
-            runtime_snapshot = capture_luxian_0609_task_runtime(await get_qc_service())
-        else:
-            from ..services.saved_result_access import saved_result_institute_scope
-
-            institute_scope = await run_in_threadpool(
-                saved_result_institute_scope, _current_user_id(current_user)
-            )
-            if not _job_belongs_to_institute_scope(existing, institute_scope):
-                raise HTTPException(status_code=403, detail="无权重试其他机构批量任务")
-        job = workspace.retry_batch_job(job_id=job_id, created_by=owner_filter,
-                                        task_runtime_snapshot=runtime_snapshot)
-    except QCDispatchSchemaUnavailable as exc:
-        raise HTTPException(status_code=503, detail="质控任务调度存储尚未就绪") from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    if not _is_workspace_batch_job(job):
-        existing = workspace.get_batch_job(job_id=job_id, created_by=owner_filter)
-        if _is_workspace_batch_job(existing) and (
-            (existing.get("filters") or {}).get("rule_set_key") == LUXIAN_0609_RULE_SET_KEY
-        ):
-            raise HTTPException(status_code=409, detail="任务已在排队或执行中，不能重复入队")
-        raise HTTPException(status_code=404, detail="批量任务不存在或无权限")
-    new_job_id = str(job["id"])
-    submit_legacy = should_submit_detached_qc_task(job) and not job.get("idempotency_reused")
-    if submit_legacy and str(job.get("job_kind") or "").strip().lower() == "parent":
-        child_jobs = list(job.get("child_jobs") or job.get("children") or [])
-        if not child_jobs:
-            child_jobs = workspace.get_child_batch_jobs(parent_job_id=new_job_id, created_by=owner_filter)
-        if not all(should_submit_detached_qc_task(child_job) for child_job in child_jobs):
-            raise HTTPException(status_code=503, detail="父子任务调度身份不一致")
-        for child_job in child_jobs:
-            child_job_id = str(child_job.get("id") or "").strip()
-            if child_job_id:
-                submit_detached_task(
-                    "sichuan_workspace_child_batch_job_retry",
-                    _run_sichuan_workspace_batch_job,
-                    child_job_id,
-                )
-    elif submit_legacy:
-        submit_detached_task(
-            "sichuan_workspace_batch_job_retry",
-            _run_sichuan_workspace_batch_job,
-            new_job_id,
-        )
-    return success_response(
-        data=_workspace_batch_response_item(job),
-        message="批量任务已重新入队",
         trace_id=get_trace_id(request),
     )
 

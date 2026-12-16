@@ -26,6 +26,9 @@ from .outbox import (
 
 
 _SAFE_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_LEGACY_SUCCESSOR_RECOVERY_KINDS = frozenset(
+    {"failed_scope", "unprocessed_records", "unstarted"}
+)
 
 
 class QCDispatchSchemaUnavailable(RuntimeError):
@@ -176,6 +179,116 @@ class QCDispatchRepository:
             return active.execute(
                 select(self.job_table.c.status).where(self.job_table.c.id == job_id)
             ).scalar_one_or_none()
+        finally:
+            if own:
+                active.close()
+
+    def verify_legacy_retry_successor(
+        self,
+        job_id: str,
+        generation: int,
+        *,
+        session: Session | None = None,
+    ) -> tuple[bool, str]:
+        """只读核验历史 retry_successor_created 调度记录与后继任务的完整性、归属与 generation。
+
+        仅当旧任务确为 failed、generation 一致、recovery_kind 属于历史后继类型、后继任务与
+        MQ 调度记录均已持久化且归属/谱系不矛盾时返回 (True, "ok")；否则返回受控诊断码，
+        杜绝盲目 ACK 或覆盖写入死信。
+        """
+        if type(generation) is not int or generation <= 0:
+            return False, "invalid_generation"
+        own = session is None
+        active = session or self._session_factory()
+        try:
+            dispatch = self.get_dispatch(job_id, session=active)
+            if dispatch is None or dispatch.mode != "rabbitmq":
+                return False, "dispatch_missing_or_wrong_mode"
+            if int(dispatch.generation or 0) != generation:
+                return False, "generation_mismatch"
+            if dispatch.status != "failed":
+                return False, "dispatch_not_failed"
+            if dispatch.recovery_reason_code != "retry_successor_created":
+                return False, "not_legacy_successor_recovery"
+            if dispatch.recovery_kind not in _LEGACY_SUCCESSOR_RECOVERY_KINDS:
+                return False, "invalid_recovery_kind"
+
+            raw_scope = dispatch.recovery_scope_json
+            if not isinstance(raw_scope, str) or not raw_scope.strip():
+                return False, "invalid_recovery_scope"
+            try:
+                scope = json.loads(raw_scope)
+            except (TypeError, ValueError):
+                return False, "invalid_recovery_scope"
+            if not isinstance(scope, Mapping):
+                return False, "invalid_recovery_scope"
+            retry_job_id = str(scope.get("retry_job_id") or "").strip()
+            if not retry_job_id:
+                return False, "invalid_recovery_scope"
+            if retry_job_id == job_id:
+                return False, "self_referencing_successor"
+
+            src_job = active.execute(
+                select(self.job_table).where(self.job_table.c.id == job_id)
+            ).mappings().first()
+            if src_job is None:
+                return False, "source_job_missing"
+            if str(src_job.get("status") or "").strip().lower() != "failed":
+                return False, "source_job_not_failed"
+
+            succ_job = active.execute(
+                select(self.job_table).where(self.job_table.c.id == retry_job_id)
+            ).mappings().first()
+            if succ_job is None:
+                return False, "successor_job_missing"
+
+            succ_dispatch = self.get_dispatch(retry_job_id, session=active)
+            if (
+                succ_dispatch is None
+                or succ_dispatch.mode != "rabbitmq"
+                or int(succ_dispatch.generation or 0) <= 0
+            ):
+                return False, "successor_dispatch_missing"
+
+            if "created_by" in self.job_table.c:
+                src_owner = str(src_job.get("created_by") or "").strip()
+                succ_owner = str(succ_job.get("created_by") or "").strip()
+                if (src_owner or succ_owner) and src_owner != succ_owner:
+                    return False, "successor_owner_mismatch"
+
+            if "filters_json" in self.job_table.c:
+                try:
+                    src_filters = json.loads(src_job.get("filters_json") or "{}")
+                    succ_filters = json.loads(succ_job.get("filters_json") or "{}")
+                except (TypeError, ValueError):
+                    return False, "successor_filters_invalid"
+                if not isinstance(src_filters, Mapping) or not isinstance(succ_filters, Mapping):
+                    return False, "successor_filters_invalid"
+
+                # 兼容历史缺省 retry_lineage，同时严格拦截显式类型或指向矛盾，支持两跳链 J0 -> J1 -> J2。
+                # 消息层不再重复比对 rule_set_key 与 record_refs 院区集合（由结果核验层统一把关）。
+                expected_root = job_id
+                src_lineage = src_filters.get("retry_lineage")
+                if src_lineage is not None:
+                    if not isinstance(src_lineage, Mapping):
+                        return False, "source_lineage_malformed"
+                    raw_src_root = src_lineage.get("root_job_id")
+                    if not isinstance(raw_src_root, str) or not raw_src_root.strip():
+                        return False, "source_lineage_malformed"
+                    expected_root = raw_src_root.strip()
+
+                succ_lineage = succ_filters.get("retry_lineage")
+                if succ_lineage is not None:
+                    if not isinstance(succ_lineage, Mapping):
+                        return False, "successor_lineage_malformed"
+                    raw_source = succ_lineage.get("source_job_id")
+                    raw_root = succ_lineage.get("root_job_id")
+                    if not isinstance(raw_source, str) or raw_source.strip() != job_id:
+                        return False, "successor_lineage_mismatch"
+                    if not isinstance(raw_root, str) or raw_root.strip() != expected_root:
+                        return False, "successor_lineage_mismatch"
+
+            return True, "ok"
         finally:
             if own:
                 active.close()
@@ -577,86 +690,6 @@ class QCDispatchRepository:
         finally:
             if own:
                 active.close()
-
-    def link_retry_successor(
-        self, session: Session, *, source_job_id: str, source_generation: int,
-        successor_job_id: str, automatic: bool,
-    ) -> None:
-        """与新job/outbox同事务收口旧恢复记录，人工后继保留累计自动预算。"""
-        source = self.get_dispatch(source_job_id, session=session)
-        if source is None or source.generation != source_generation:
-            raise ValueError("retry_source_dispatch_changed")
-        if automatic and source.failure_count >= source.failure_budget:
-            raise ValueError("retry_budget_exhausted")
-        preserved_kind = (
-            source.recovery_kind
-            if source.recovery_kind in {"unprocessed_records", "unstarted", "failed_scope"}
-            else "failed_scope"
-        )
-        changed = session.execute(update(self.dispatch_table).where(and_(
-            self.dispatch_table.c.job_id == source_job_id,
-            self.dispatch_table.c.generation == source_generation,
-        )).values(recovery_kind=preserved_kind, recovery_reason_code="retry_successor_created",
-                  recovery_scope_json=json.dumps({"retry_job_id": successor_job_id}),
-                  recovery_registered_at=_utcnow(), updated_at=_utcnow()))
-        if getattr(changed, "rowcount", 0) != 1:
-            raise ValueError("retry_source_dispatch_changed")
-        changed = session.execute(update(self.dispatch_table).where(and_(
-            self.dispatch_table.c.job_id == successor_job_id,
-            self.dispatch_table.c.generation == 1,
-            self.dispatch_table.c.status == "queued",
-        )).values(failure_budget=source.failure_budget,
-                  failure_count=source.failure_count + 1 if automatic else source.failure_count))
-        if getattr(changed, "rowcount", 0) != 1:
-            raise ValueError("retry_successor_dispatch_changed")
-
-    def advance_generation(
-        self,
-        session: Session,
-        *,
-        job_id: str,
-        expected_generation: int,
-        available_at: datetime | None = None,
-        enqueue: bool = True,
-    ) -> int:
-        job_status = self.get_job_status(job_id, session=session)
-        if job_status != "queued":
-            raise ValueError("job must be queued before advancing dispatch generation")
-        next_generation = expected_generation + 1
-        now = _utcnow()
-        result = session.execute(
-            update(self.dispatch_table)
-            .where(
-                and_(
-                    self.dispatch_table.c.job_id == job_id,
-                    self.dispatch_table.c.mode == "rabbitmq",
-                    self.dispatch_table.c.generation == expected_generation,
-                    self.dispatch_table.c.failure_count < self.dispatch_table.c.failure_budget,
-                )
-            )
-            .values(
-                generation=next_generation,
-                status="queued",
-                failure_count=self.dispatch_table.c.failure_count + 1,
-                last_failure_code=None,
-                recovery_kind=None,
-                recovery_scope_json=None,
-                recovery_reason_code=None,
-                recovery_registered_at=None,
-                updated_at=now,
-            )
-        )
-        if getattr(result, "rowcount", 0) != 1:
-            raise ValueError("dispatch generation changed or retry budget exhausted")
-        if enqueue:
-            self.ensure_due_delivery(
-                job_id,
-                next_generation,
-                target="main",
-                available_at=available_at,
-                session=session,
-            )
-        return next_generation
 
     def transition_dispatch(
         self,

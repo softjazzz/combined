@@ -104,6 +104,29 @@ describe('normalizeCustomerQcResult', () => {
     }
   })
 
+  it.each([
+    ['compliant', 'passed', 'related', '已确认首次病程中的鉴别诊断围绕第一诊断展开。'],
+    ['non_compliant', 'failed', 'unrelated', '首次病程中的鉴别诊断未围绕第一诊断展开。'],
+  ])('首次病程鉴别诊断 %s 不套用入院主诉模板', (status, state, value, expected) => {
+    const raw = {
+      rule_id: 'LX0609-01-02-02',
+      status,
+      criterion_results: [{
+        criterion_id: 'differential_diagnosis_relation',
+        kind: 'semantic_relation',
+        status: state,
+        reason_code: 'same_clinical_problem',
+        actual_value: value,
+        medical_analysis: 'PRIVATE_TEXT',
+      }],
+    }
+    const result = normalizeCustomerQcResult(raw)
+    expect(hasActionableCustomerExplanation(raw)).toBe(true)
+    expect(result.display.summary).toBe(expected)
+    expect(JSON.stringify(result)).not.toMatch(/主诉|PRIVATE_TEXT/)
+    expect(normalizeCustomerQcResult({ ...raw, status: 'data_gap' }).display.summary).not.toBe(expected)
+  })
+
   it('将 LX0609-01-01-02 的受控事实转换为客户可读明细，而不携带主诉正文', () => {
     const result = normalizeCustomerQcResult({
       rule_id: 'LX0609-01-01-02',
@@ -461,6 +484,32 @@ describe('normalizeCustomerQcResult', () => {
     expect(unavailable.display.summary).not.toContain('未找到手术记录')
   })
 
+  it.each([
+    [0.112, '11.2%'],
+    [0.65, '65%'],
+  ] as const)('LX0609-12-01-02 合规记录相似度 %s 保留对比资料，不要求整改', (similarity, label) => {
+    const raw = {
+      rule_id: 'LX0609-12-01-02',
+      status: 'compliant',
+      customer_display_facts: {
+        failure_kind: 'copy_similarity_within_threshold',
+        copy_similarity: similarity,
+        copy_similarity_threshold: 0.7,
+        copy_document_sources: ['daily_course_record', 'senior_course_record'],
+        copy_document_record_times: ['2026-06-01 09:20:00', '2026-06-02 10:30:00'],
+      },
+    }
+    const result = normalizeCustomerQcResult(raw)
+    expect(result.decisionStatus).toBe('compliant')
+    expect(result.display.summary).toBe(`以下两份病程文书相似度为${label}，未超过70%阈值。`)
+    expect(result.display.detail).toContain('上级医师查房记录（2026-06-02 10:30:00）')
+    expect(result.display.detail).not.toContain('命中阈值')
+    expect(result.display.suggestion).toBe('无需整改。')
+    const pending = normalizeCustomerQcResult({ ...raw, status: 'data_gap' })
+    expect(pending.decisionStatus).toBe('data_gap')
+    expect(pending.display.summary).not.toContain('相似度为')
+  })
+
   it('为 LX0609-12-01-02 展示两份被比较文书、记录时间和相似度，不透传正文', () => {
     const raw = {
       rule_id: 'LX0609-12-01-02',
@@ -482,10 +531,15 @@ describe('normalizeCustomerQcResult', () => {
       summary: '以下两份病程文书相似度为83%，超过70%阈值。',
       detail:
         '对比文书：\n1. 日常病程记录（2026-06-01 09:20:00）\n2. 上级医师查房记录（2026-06-02 10:30:00）\n\n系统按相邻、不同日期的病程/查房记录进行全文相似度比较，本次命中阈值。',
-      requirement: '相邻不同日期的病程/查房记录相似度不得超过70%。',
+      requirement: '相邻不同日期的病程/查房记录相似度应低于70%。',
       suggestion: '请分别补充两次记录当日的病情变化、诊疗措施或疗效，避免机械复制。',
     })
     expect(JSON.stringify(result)).not.toContain('PRIVATE_COURSE_TEXT')
+    const equal = normalizeCustomerQcResult({
+      ...raw,
+      customer_display_facts: { ...raw.customer_display_facts, copy_similarity: 0.7 },
+    })
+    expect(equal.display.summary).toBe('以下两份病程文书相似度为70%，达到70%阈值。')
   })
 
   it('为 LX0609-12-01-01 明确展示相似度、阈值和超出幅度', () => {

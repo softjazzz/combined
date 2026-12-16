@@ -222,6 +222,8 @@ def _prompt(text: str) -> str:
         "共同说明只作用于其明确限定的药物组，不扩展到其他段落；某药另有明确用药时间时按该药说明提取。"
         "组级给药途径若明确限定随后整组药物，应为组内每项保留相同的原文连续引用；"
         "不得跨药物组或跨段传播；无法明确适用范围时，route必须为uncertain。"
+        "每项药物的route.quote必须取自该药自身条款内（或明确限定整组药物的组级前缀/末尾总结），"
+        "严禁跨分号或跨药物借用相邻药物的“服用/口服”，也严禁从药名剂型（如“口服液”）内部截取作为显式给药途径。"
         "药物身份及其条目边界明确、但原文没有明确给药途径时，route必须为missing；"
         "糖浆、胶囊等剂型不得用于推断口服，也不能仅因给药途径缺失使用uncertain；"
         "只有药物边界或归属本身无法可靠确认时，route才可为uncertain。"
@@ -545,6 +547,118 @@ def _proportional_dose_candidate(
     return match.group("dose"), quote
 
 
+def _route_bound_to_drug(
+    text: str,
+    mentions: Sequence[tuple[int, str]],
+    name: str,
+    route: str,
+) -> bool:
+    """核验显式给药途径归属：须落在本药条款内或明确限定本药组的组级前缀/末尾总结，禁止跨药/跨分号借用或从药名内部截取。"""
+    if not name or not route:
+        return False
+    own_positions = [pos for pos, (_at, mentioned) in enumerate(mentions) if mentioned == name]
+    if not own_positions:
+        return False
+
+    # 1) 单药文本：只要途径原文出现在药名跨度之外即可（兼容单药分号续写，如“合成药甲，按每500ml排出液体；口服1g”），
+    # 但仍禁止从唯一药名内部截取子串（如从“健胃消食口服液”截取“口服”）。
+    distinct_names = {mentioned for _at, mentioned in mentions}
+    if len(distinct_names) == 1:
+        at = mentions[own_positions[0]][0]
+        # 剔除所有该药名自身跨度后再检查 route 是否出现于药名之外的原文中。
+        masked_parts: list[str] = []
+        cursor = 0
+        for m_at, m_name in mentions:
+            masked_parts.append(text[cursor:m_at])
+            masked_parts.append("\x00")
+            cursor = m_at + len(m_name)
+        masked_parts.append(text[cursor:])
+        return route in "".join(masked_parts)
+
+    sentence_boundaries = frozenset("。\n\r")
+    trailing_group_markers = ("以上药物", "以上药品", "上述药物", "上述药品")
+
+    for pos in own_positions:
+        at = mentions[pos][0]
+        after_name = at + len(name)
+
+        # 2) 本药独立条款边界：左到上一个句/分号界或前一他药终点，右到下一个句/分号界或下一他药起点。
+        clause_left = max((text.rfind(ch, 0, at) for ch in _QUOTE_GAP_BOUNDARY), default=-1) + 1
+        if pos > 0 and mentions[pos - 1][1] != name:
+            clause_left = max(clause_left, mentions[pos - 1][0] + len(mentions[pos - 1][1]))
+        clause_right = min(
+            (idx for ch in _QUOTE_GAP_BOUNDARY if (idx := text.find(ch, after_name)) >= 0),
+            default=len(text),
+        )
+        if pos + 1 < len(mentions) and mentions[pos + 1][1] != name:
+            clause_right = min(clause_right, mentions[pos + 1][0])
+        if route in text[clause_left:at] or route in text[after_name:clause_right]:
+            return True
+
+        # 3a) 同子句无分号分隔的连续药物组，检查首药前的组级前缀（如“院外继续口服合成药甲…、合成药乙…”）。
+        group_first = pos
+        while group_first > 0:
+            prev_at, prev_name = mentions[group_first - 1]
+            between = text[prev_at + len(prev_name):mentions[group_first][0]]
+            if any(ch in _QUOTE_GAP_BOUNDARY for ch in between):
+                break
+            group_first -= 1
+        if group_first < pos:
+            first_at = mentions[group_first][0]
+            prefix_left = max((text.rfind(ch, 0, first_at) for ch in _QUOTE_GAP_BOUNDARY), default=-1) + 1
+            if route in text[prefix_left:first_at]:
+                return True
+
+        # 3b) 同句内冒号引导的列表前缀（如“院外口服带药：合成药甲…；合成药乙…”）。
+        sent_first = pos
+        while sent_first > 0:
+            prev_at, prev_name = mentions[sent_first - 1]
+            between = text[prev_at + len(prev_name):mentions[sent_first][0]]
+            if any(ch in sentence_boundaries for ch in between):
+                break
+            sent_first -= 1
+        first_at = mentions[sent_first][0]
+        sent_left = max((text.rfind(ch, 0, first_at) for ch in sentence_boundaries), default=-1) + 1
+        header = text[sent_left:first_at].rstrip()
+        if header.endswith((":", "：")) and route in header:
+            return True
+
+        # 4) 并列裸药名共享后置途径（如“合成药甲和合成药乙均口服，每种每次半片”或跨句共用后续说明且无他药介入）。
+        bare_start = pos
+        while bare_start > 0:
+            prev_at, prev_name = mentions[bare_start - 1]
+            if text[prev_at + len(prev_name):mentions[bare_start][0]].strip(" \t") not in _MEDICATION_LIST_CONNECTORS:
+                break
+            bare_start -= 1
+        bare_end = pos
+        while bare_end + 1 < len(mentions):
+            cur_at, cur_name = mentions[bare_end]
+            next_at = mentions[bare_end + 1][0]
+            if text[cur_at + len(cur_name):next_at].strip(" \t") not in _MEDICATION_LIST_CONNECTORS:
+                break
+            bare_end += 1
+        if bare_end > bare_start:
+            last_end = mentions[bare_end][0] + len(mentions[bare_end][1])
+            tail_right = mentions[bare_end + 1][0] if bare_end + 1 < len(mentions) else len(text)
+            if route in text[last_end:tail_right]:
+                return True
+
+        # 5) 列表末尾显式回指整组的总结句（如“以上药物均口服”）。
+        last_at, last_name = mentions[-1]
+        trailing = text[last_at + len(last_name):]
+        for marker in trailing_group_markers:
+            marker_at = trailing.find(marker)
+            if marker_at >= 0:
+                seg_end = min(
+                    (idx for ch in sentence_boundaries if (idx := trailing.find(ch, marker_at)) >= 0),
+                    default=len(trailing),
+                )
+                if route in trailing[marker_at:seg_end]:
+                    return True
+
+    return False
+
+
 def _clue_only_in_neighbor_clause(
     evidence: str, clue: str, target: str, names: set[str], verified_doses: Mapping[str, str],
 ) -> bool:
@@ -840,6 +954,26 @@ def _parse(
         field_assertions[index]["dose"] = "uncertain"
         pending_reasons[index]["dose"] = "unverified"
         dose_details[index] = DoseAssessment("unverified", None, name)
+
+    # 逐药硬边界核验 route：禁止跨分号/跨药物借用其他药的途径，也禁止从药名剂型内部截取。
+    for index, med in enumerate(medications):
+        name = med.get("drug_name")
+        route = med.get("route")
+        if (
+            name
+            and route
+            and field_assertions[index].get("route") == "present"
+            and not _route_bound_to_drug(text, mentions, name, route)
+        ):
+            issues.append(_QuoteIssue(
+                index,
+                "route",
+                route,
+                "不是该药所属条款内的显式给药途径，不得跨药物借用或从药名剂型截取",
+            ))
+            medications[index]["route"] = None
+            field_assertions[index]["route"] = "uncertain"
+            pending_reasons[index]["route"] = "unverified"
 
     unresolved = any("uncertain" in fields.values() for fields in field_assertions)
     parsed = _ParsedPayload(

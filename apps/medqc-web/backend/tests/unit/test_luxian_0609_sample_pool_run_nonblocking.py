@@ -118,6 +118,7 @@ class _BlockingWorkspaceStub:
 
 def _wire_common_stubs(monkeypatch: pytest.MonkeyPatch, pool_stub: Any, workspace_stub: Any) -> List[Any]:
     submitted: List[Any] = []
+    monkeypatch.setenv("MEDQC_CLINICAL_SOURCE_MODE", "legacy_compat")
     monkeypatch.setattr(qc_sample_pools, "_service", lambda: pool_stub)
     monkeypatch.setattr(qc_sample_pools, "_workspace_service", lambda: workspace_stub)
     monkeypatch.setattr(qc_sample_pools, "_enforce_sample_pool_institute_access", lambda *_a, **_kw: None)
