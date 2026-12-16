@@ -319,6 +319,33 @@ def _analysis_gap_action(facts: Mapping[str, Any] | None) -> tuple[str, str, str
     )
 
 
+def _consultation_disposition_targets(facts: Mapping[str, Any] | None) -> tuple[str, str]:
+    if not isinstance(facts, Mapping) or facts.get("failure_kind") != "consultation_disposition_unspecific":
+        return "", ""
+    doc_issues = facts.get("document_issues")
+    if not isinstance(doc_issues, (list, tuple)) or not doc_issues:
+        return "", ""
+    targets: list[str] = []
+    needs: list[str] = []
+    for item in doc_issues[:3]:
+        if not isinstance(item, Mapping):
+            continue
+        title = str(item.get("document_title") or "请会诊执行记录").strip()
+        rec_time = str(item.get("record_time") or "").strip()
+        locator = f"{title}（{rec_time}）" if rec_time else title
+        targets.append(locator)
+        gap_reasons = [str(r).strip() for r in (item.get("gap_reasons") or ()) if str(r).strip()]
+        suggestions = [str(s).strip() for s in (item.get("unspecific_suggestions") or ()) if str(s).strip()]
+        if gap_reasons:
+            needs.append(f"{locator}：{'；'.join(gap_reasons)}")
+        elif suggestions:
+            needs.append(f"{locator}：逐条说明对「{'；'.join(suggestions)}」的具体处理、安排，或不采纳/暂缓原因")
+    if not targets or not needs:
+        return "", ""
+    extra = f"等共{len(doc_issues)}篇" if len(doc_issues) > 3 else ""
+    return f"{'、'.join(targets)}{extra}中对会诊意见的处置记载", "；".join(needs)
+
+
 def _personalized_action(
     *,
     rule_id: str,
@@ -326,6 +353,10 @@ def _personalized_action(
 ) -> tuple[str, str] | None:
     if rule_id == "LX0609-03-01-03":
         target, need = _consultation_targets(facts)
+        if target and need:
+            return target, need
+    if rule_id == "LX0609-03-01-05":
+        target, need = _consultation_disposition_targets(facts)
         if target and need:
             return target, need
     missing = _controlled_missing_fields(facts, rule_id=rule_id)

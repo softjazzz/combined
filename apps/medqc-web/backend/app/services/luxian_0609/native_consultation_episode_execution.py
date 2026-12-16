@@ -7068,6 +7068,13 @@ async def _execute_disposition_rule(
                         fb_ex = _clean(issue.get("feedback_excerpt"))[:60]
                         if fb_ex and kind == "generic_feedback":
                             entry["feedback_excerpt"] = fb_ex
+                        safe_reasons = [
+                            redact_luxian_0609_patient_privacy(str(r)).strip()[:60]
+                            for r in (issue.get("gap_reasons") or ())
+                            if redact_luxian_0609_patient_privacy(str(r)).strip()
+                        ][:4]
+                        if safe_reasons:
+                            entry["gap_reasons"] = safe_reasons
                         published_doc_issues.append(entry)
         if DISPOSITION_RECORD_RULE_ID in typed and outcome.status == "not_applicable" and not outcome.fact_refs:
             # 全部文书已核验为非适用，保留实际文书；零行只保留来源观察。

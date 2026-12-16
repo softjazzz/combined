@@ -473,7 +473,7 @@ def build_prompt(documents: Sequence[Mapping[str, Any]]) -> str:
         "分别扫描四类动作：medications用药，examinations检查检验和复查，therapies具体治疗操作，"
         "other_actions要求本科室执行的明确会诊、转科或其他具体安排。每个独立动作列一项，不能遗漏没有反馈的建议。\n"
         "排除以下非必回应项（不要列入任何四类数组）：会诊医师客套结语（我科随访、愿随访、专科随访、谢邀）、"
-        "笼统原则话术（积极治疗原发病、加强沟通、密切观察、余同贵科）以及已完成的既往检查结果；"
+        "笼统原则话术（积极治疗原发病、加强沟通、密切观察、余同贵科）、已完成的既往检查结果，以及引述既往检查/检验报告原文中自带的“建议进一步检查”类附言（仅当会诊医师在自身诊疗建议段明确提出时才列入）；"
         "若会诊建议为否定性维持原状（如“暂不建议抗凝”“暂不清创”）且本科室未与之矛盾，无需拆作必执行动作。\n"
         "条件性建议区分：仅当附带的“必要时/若/病情允许”条件未触发且本科室未提及时，才可不列项；"
         "当某项条件性建议依附于另一项主检查/主治疗（如“建议行胃肠镜，可请疼痛科会诊，若能耐受无痛可建议行无痛胃肠镜”中的疼痛科会诊或无痛前置评估），且主检查本身尚未确定执行或已被患方拒绝/暂缓时，该依附性的条件建议自然免除，可不列项；"
@@ -495,6 +495,7 @@ def build_prompt(documents: Sequence[Mapping[str, Any]]) -> str:
         "继续上述药物治疗仅在所指方案唯一明确时可计入，referent_quote摘所指原话，否则为空。"
         "所有引文不超过240字，不得拼接或改写。missing的feedback_quote为空；generic须引用笼统回应；"
         "generic/missing/unknown的referent_quote为空。\n"
+        "gap_reason：当feedback_kind为generic或missing时，用不超过40字的简明临床短语直接说明具体缺了哪项处置或为何回应笼统（例如“未写明某药调整后的具体用法及监测安排”“未说明是否安排某项检查或不采纳原因”），不含患者个人隐私或内部编号；其余类型填\"\"。\n"
         "每个ref恰好一次，同一动作原文不得重复列出且只放一类；非目标或无具体动作时四类均为空数组。"
         "\nROLE_FACTS_JSON="
         + json.dumps(
@@ -508,7 +509,7 @@ def build_prompt(documents: Sequence[Mapping[str, Any]]) -> str:
         + "\n资料结束。现在只输出以下结构的JSON对象，保持字段名，不返回说明或其他结构："
         f'{{"schema_version":"{SCHEMA_VERSION}","documents":['
         '{"ref":"输入ref","medications":[],"examinations":[],"therapies":[],"other_actions":['
-        '{"action_quote":"建议原话","feedback_quote":"反馈原话","feedback_kind":"generic","referent_quote":""}]}]}。'
+        '{"action_quote":"建议原话","feedback_quote":"反馈原话","feedback_kind":"generic","referent_quote":"","gap_reason":"未写明具体处置内容"}]}]}。'
     )
 
 
@@ -694,12 +695,14 @@ def _parse_document_facts(
         doc_generic_actions: list[str] = []
         doc_missing_actions: list[str] = []
         doc_generic_feedbacks: list[str] = []
+        doc_gap_reasons: list[str] = []
         doc_raw_unresolved_actions: list[str] = []
         for item_index, (group, item) in enumerate(items, 1):
             if (
                 not isinstance(item, dict)
-                or set(item)
-                != {"action_quote", "feedback_quote", "referent_quote", "feedback_kind"}
+                or not {"action_quote", "feedback_quote", "referent_quote", "feedback_kind"}
+                <= set(item)
+                <= {"action_quote", "feedback_quote", "referent_quote", "feedback_kind", "gap_reason"}
                 or not all(isinstance(value, str) for value in item.values())
             ):
                 raise ValueError("invalid action schema")
@@ -712,6 +715,7 @@ def _parse_document_facts(
                     "feedback_kind",
                 )
             )
+            raw_gap_reason = item.get("gap_reason", "")
             if kind not in _KINDS:
                 unresolved = True
                 continue
@@ -788,6 +792,8 @@ def _parse_document_facts(
                         doc_generic_actions.append(excerpt)
                     if fb_excerpt := _compact_safe_excerpt(feedback, limit=40):
                         doc_generic_feedbacks.append(fb_excerpt)
+                    if reason_excerpt := _compact_safe_excerpt(raw_gap_reason, limit=60):
+                        doc_gap_reasons.append(reason_excerpt)
                     continue
                 if not rechecked:
                     # 模型判为具体处置时，笼统回应词表只触发一次补核，不推翻模型判定
@@ -817,6 +823,8 @@ def _parse_document_facts(
                         doc_generic_actions.append(excerpt)
                     else:
                         doc_missing_actions.append(excerpt)
+                if reason_excerpt := _compact_safe_excerpt(raw_gap_reason, limit=60):
+                    doc_gap_reasons.append(reason_excerpt)
             if kind == "generic":
                 generic_feedback_refs.append(ref)
                 if fb_excerpt := _compact_safe_excerpt(feedback, limit=40):
@@ -826,14 +834,23 @@ def _parse_document_facts(
             unresolved_actions_by_ref[ref] = tuple(dict.fromkeys(doc_raw_unresolved_actions))
         if doc_generic_actions or doc_missing_actions:
             combined_suggestions = list(dict.fromkeys((*doc_generic_actions, *doc_missing_actions)))[:4]
-            issue_kind = "generic_feedback" if doc_generic_actions else "missing_feedback"
-            fb_text = doc_generic_feedbacks[0] if (issue_kind == "generic_feedback" and doc_generic_feedbacks) else ""
-            doc_issues_by_ref[ref] = {
+            role_feedbacks = tuple(role.get("feedback_quotes") or ())
+            has_feedback_text = bool(doc_generic_feedbacks or role_feedbacks)
+            issue_kind = "generic_feedback" if has_feedback_text else "missing_feedback"
+            fb_text = (
+                doc_generic_feedbacks[0]
+                if doc_generic_feedbacks
+                else (_compact_safe_excerpt(role_feedbacks[0], limit=40) if role_feedbacks else "")
+            )
+            doc_issue_entry: dict[str, Any] = {
                 "ref": ref,
                 "issue_kind": issue_kind,
                 "unspecific_suggestions": combined_suggestions,
                 "feedback_excerpt": fb_text,
             }
+            if doc_gap_reasons:
+                doc_issue_entry["gap_reasons"] = list(dict.fromkeys(doc_gap_reasons))[:4]
+            doc_issues_by_ref[ref] = doc_issue_entry
         if review_issues is not None and set(required_followups) != covered_followups:
             for target in set(required_followups) - covered_followups:
                 review_issues.append(_ReviewIssue("incomplete action coverage", f"ref={ref}.examinations", target,
@@ -1057,12 +1074,13 @@ def _action_response_format(refs: Sequence[str]) -> dict[str, Any]:
     action_item = {
         "type": "object",
         "additionalProperties": False,
-        "required": ["action_quote", "feedback_quote", "feedback_kind", "referent_quote"],
+        "required": ["action_quote", "feedback_quote", "feedback_kind", "referent_quote", "gap_reason"],
         "properties": {
             "action_quote": {"type": "string"},
             "feedback_quote": {"type": "string"},
             "feedback_kind": {"type": "string", "enum": sorted(_KINDS)},
             "referent_quote": {"type": "string"},
+            "gap_reason": {"type": "string"},
         },
     }
     group_array = {"type": "array", "items": action_item}
@@ -1816,6 +1834,7 @@ _DISPOSITION_ISSUE_ALLOWED_KEYS = frozenset({
     "issue_kind",
     "unspecific_suggestions",
     "feedback_excerpt",
+    "gap_reasons",
 })
 
 
@@ -1831,6 +1850,7 @@ def _safe_disposition_document_issue(raw: Any) -> dict[str, Any] | None:
     suggestions = raw.get("unspecific_suggestions")
     record_time = raw.get("record_time")
     feedback_excerpt = raw.get("feedback_excerpt")
+    gap_reasons = raw.get("gap_reasons")
     if (
         type(doc_index) is not int
         or not 1 <= doc_index <= 10000
@@ -1857,6 +1877,16 @@ def _safe_disposition_document_issue(raw: Any) -> dict[str, Any] | None:
             return None
         if feedback_excerpt.strip():
             cleaned["feedback_excerpt"] = feedback_excerpt.strip()
+    if gap_reasons is not None:
+        if (
+            not isinstance(gap_reasons, (list, tuple))
+            or len(gap_reasons) > 6
+            or any(not isinstance(r, str) or not 1 <= len(r.strip()) <= 80 for r in gap_reasons)
+        ):
+            return None
+        cleaned_reasons = [r.strip() for r in gap_reasons if r.strip()]
+        if cleaned_reasons:
+            cleaned["gap_reasons"] = cleaned_reasons
     return cleaned
 
 

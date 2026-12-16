@@ -577,7 +577,7 @@ async def test_supported_client_uses_existing_output_options_without_extra_calls
             return await super().generate(prompt)
 
     opinion_resp = opinions("给予气压治疗", "遵照执行")
-    action_resp = response(item("给予气压治疗", "遵照执行", "generic"))
+    action_resp = response({**item("给予气压治疗", "遵照执行", "generic"), "gap_reason": "未写明是否安排气压治疗"})
     client = StructuredClient(opinion_resp, action_resp)
     result = await record.check_disposition_record(
         documents=documents("建议给予气压治疗。遵照执行。"), llm_client=client
@@ -1950,6 +1950,8 @@ async def test_disposition_distinguishes_generic_and_missing_feedback_with_per_d
     assert "请会诊执行记录" in result["findings"]
     assert "1 篇仅写笼统回应" in result["findings"]
     assert "1 篇未记载申请科室处置反馈" in result["findings"]
+    assert "给予头孢曲松抗感染" in result["findings"]
+    assert "完善头颅MRI检查" in result["findings"]
     assert "逐篇核对依据（仅核对请会诊执行记录" in result["evidence"]
     assert "给予头孢曲松抗感染" in result["evidence"]
     assert "完善头颅MRI检查" in result["evidence"]
@@ -1957,6 +1959,99 @@ async def test_disposition_distinguishes_generic_and_missing_feedback_with_per_d
     assert "consultation_record-" not in json.dumps(facts, ensure_ascii=False)
     assert "SYNTHETIC-DOC" not in result["findings"]
     assert "SYNTHETIC-DOC" not in result["evidence"]
+
+
+@pytest.mark.asyncio
+async def test_030105_findings_and_suggestion_include_specific_gap_reasons():
+    from app.services.luxian_0609.customer_remediation import build_customer_remediation_suggestion
+    from app.services.luxian_0609.customer_renderer import _consultation_disposition_finding_and_evidence
+
+    text = (
+        "心内科会诊意见：建议继续服用原降压药，0.5片 qod，注意监测血压。"
+        "处理：遵会诊意见，建议继续降血压治疗，定期复查。"
+    )
+    client = Client(
+        opinions(
+            "建议继续服用原降压药，0.5片 qod，注意监测血压。",
+            "遵会诊意见，建议继续降血压治疗，定期复查。",
+        ),
+        response(
+            medications=[
+                {
+                    **item(
+                        "建议继续服用原降压药，0.5片 qod，注意监测血压。",
+                        "遵会诊意见，建议继续降血压治疗，定期复查。",
+                        "generic",
+                    ),
+                    "gap_reason": "未写明0.5片 qod具体用法及血压监测安排",
+                }
+            ]
+        ),
+    )
+    outcome = await record.check_disposition_record(documents=documents(text), llm_client=client)
+    assert outcome.status == "non_compliant"
+    assert len(outcome.document_issues) == 1
+    issue = outcome.document_issues[0]
+    assert issue["issue_kind"] == "generic_feedback"
+    assert issue["gap_reasons"] == ["未写明0.5片 qod具体用法及血压监测安排"]
+
+    safe_facts = record.safe_disposition_display_facts(
+        {
+            "failure_kind": "consultation_disposition_unspecific",
+            "unspecific_document_count": 1,
+            "generic_feedback_document_count": 1,
+            "missing_feedback_document_count": 0,
+            "document_issues": [
+                {
+                    "document_index": 1,
+                    "document_title": "请会诊执行记录",
+                    "record_time": "2026-10-01 11:34",
+                    "issue_kind": "generic_feedback",
+                    "unspecific_suggestions": list(issue["unspecific_suggestions"]),
+                    "feedback_excerpt": issue["feedback_excerpt"],
+                    "gap_reasons": list(issue["gap_reasons"]),
+                }
+            ],
+        }
+    )
+    assert safe_facts is not None
+    finding, evidence = _consultation_disposition_finding_and_evidence(safe_facts)
+    suggestion = build_customer_remediation_suggestion(
+        rule_id=record.RULE_ID,
+        status="non_compliant",
+        reason_code="requirement_violated",
+        facts=safe_facts,
+    )
+    assert "0.5片 qod" in finding
+    assert "原文回应：「遵会诊意见，建议继续降血压治疗，定期复查。」" in finding
+    assert "具体缺漏：未写明0.5片 qod具体用法及血压监测安排" in finding
+    assert "具体缺漏：未写明0.5片 qod具体用法及血压监测安排" in evidence
+    assert "请会诊执行记录（2026-10-01 11:34）" in suggestion
+    assert "未写明0.5片 qod具体用法及血压监测安排" in suggestion
+
+
+@pytest.mark.asyncio
+async def test_030105_partial_missing_with_existing_feedback_preserves_feedback_excerpt():
+    text = (
+        "会诊意见：建议加用甲药并监测血压。"
+        "处理：遵会诊意见，继续对症治疗。"
+    )
+    client = Client(
+        opinions("建议加用甲药并监测血压。", "遵会诊意见，继续对症治疗。"),
+        response(
+            medications=[
+                {
+                    **item("建议加用甲药并监测血压。", "", "missing"),
+                    "gap_reason": "未回应加用甲药及监测血压安排",
+                }
+            ]
+        ),
+    )
+    outcome = await record.check_disposition_record(documents=documents(text), llm_client=client)
+    assert outcome.status == "non_compliant"
+    assert outcome.document_issues[0]["issue_kind"] == "generic_feedback"
+    assert outcome.document_issues[0]["feedback_excerpt"] == "遵会诊意见，继续对症治疗。"
+    assert outcome.document_issues[0]["gap_reasons"] == ["未回应加用甲药及监测血压安排"]
 
 
 def _synthetic_submitted_sample_state(monkeypatch, tmp_path):

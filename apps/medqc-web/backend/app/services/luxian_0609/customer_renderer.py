@@ -2164,23 +2164,23 @@ def _consultation_disposition_finding_and_evidence(
         return None
 
     if generic_cnt > 0 and missing_cnt > 0:
-        finding = (
+        finding_head = (
             f"请会诊执行记录处置不具体（共 {total_cnt} 篇）："
-            f"其中 {generic_cnt} 篇仅写笼统回应（如遵嘱/遵照执行），"
+            f"其中 {generic_cnt} 篇仅写笼统回应，"
             f"{missing_cnt} 篇未记载申请科室处置反馈。"
         )
     elif generic_cnt > 0:
-        finding = (
+        finding_head = (
             f"请会诊执行记录处置不具体（共 {total_cnt} 篇）："
-            "均仅写笼统回应（如遵嘱/遵照执行），未逐条说明具体处置。"
+            "仅作笼统回应，未逐条说明具体处置。"
         )
     else:
-        finding = (
+        finding_head = (
             f"请会诊执行记录处置不具体（共 {total_cnt} 篇）："
             "均未记载申请科室处置反馈。"
         )
 
-    lines = ["逐篇核对依据（仅核对请会诊执行记录，不含后续病程与医嘱）："]
+    item_lines: list[str] = []
     for item in doc_issues:
         if not isinstance(item, Mapping):
             continue
@@ -2191,6 +2191,7 @@ def _consultation_disposition_finding_and_evidence(
         kind_label = "仅写笼统回应" if kind == "generic_feedback" else "未记载处置反馈"
         suggestions = [str(s).strip() for s in (item.get("unspecific_suggestions") or ()) if str(s).strip()]
         fb_excerpt = str(item.get("feedback_excerpt") or "").strip()
+        gap_reasons = [str(r).strip() for r in (item.get("gap_reasons") or ()) if str(r).strip()]
 
         head = f"{idx}. {title}" + (f"（{rec_time}）" if rec_time else "") + f"[{kind_label}]"
         detail_parts = []
@@ -2198,10 +2199,21 @@ def _consultation_disposition_finding_and_evidence(
             detail_parts.append("未具体处置建议：「" + "；".join(suggestions) + "」")
         if fb_excerpt and kind == "generic_feedback":
             detail_parts.append(f"原文回应：「{fb_excerpt}」")
+        if gap_reasons:
+            detail_parts.append("具体缺漏：" + "；".join(gap_reasons))
         if detail_parts:
-            lines.append(head + "：" + "；".join(detail_parts))
+            item_lines.append(head + "：" + "；".join(detail_parts))
         else:
-            lines.append(head)
+            item_lines.append(head)
+
+    finding_details = item_lines[:3]
+    if len(item_lines) > 3:
+        finding_details.append(f"其余 {total_cnt - 3} 篇同类问题请结合原文核对。")
+    elif total_cnt > len(item_lines):
+        finding_details.append(f"其余 {total_cnt - len(item_lines)} 篇同类问题请结合原文核对。")
+    finding = finding_head + ("\n" + "\n".join(finding_details) if finding_details else "")
+
+    lines = ["逐篇核对依据（仅核对请会诊执行记录，不含后续病程与医嘱）：", *item_lines]
     if total_cnt > len(doc_issues):
         lines.append(f"其余 {total_cnt - len(doc_issues)} 篇同类问题请结合原文核对。")
     return finding, "\n".join(lines)
