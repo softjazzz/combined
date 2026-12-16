@@ -383,7 +383,7 @@
                     单病历规则族并发
                   </div>
                   <div class="mq-field__hint">
-                    每份病历可同时执行的独立规则族数量，当前安全上限为 4。
+                    每份病历可同时执行的独立规则族数量，当前安全上限为 8。
                   </div>
                 </div>
                 <a-input-number
@@ -391,7 +391,7 @@
                   class="llm-control"
                   :disabled="isReadonly || loading"
                   :min="1"
-                  :max="4"
+                  :max="8"
                   :step="1"
                   @blur="normalizeNumericDraftField('family_max_concurrency')"
                 />
@@ -582,7 +582,7 @@ const draft = reactive({
   top_p: 0.9,
   max_tokens: 4000 as number | null,
   max_parallel_records: 16 as number | null,
-  family_max_concurrency: 4 as number | null,
+  family_max_concurrency: 8 as number | null,
   http_max_concurrency: 40 as number | null,
 })
 
@@ -614,9 +614,9 @@ function snapshotNumericDefaults() {
     ),
     family_max_concurrency: resolveBoundedInt(
       snap?.execution_concurrency?.family_max_concurrency,
-      4,
+      8,
       1,
-      4,
+      8,
     ),
     http_max_concurrency: resolveBoundedInt(
       snap?.execution_concurrency?.http_max_concurrency,
@@ -634,7 +634,7 @@ function normalizeNumericDraftField(
   const bounds: Record<typeof field, [number, number]> = {
     max_tokens: [1000, 32768],
     max_parallel_records: [1, 32],
-    family_max_concurrency: [1, 4],
+    family_max_concurrency: [1, 8],
     http_max_concurrency: [1, 64],
   }
   const [min, max] = bounds[field]
@@ -675,7 +675,7 @@ const dirty = computed(() => {
     resolveBoundedInt(draft.max_tokens, defaults.max_tokens, 1000, 32768) !== defaults.max_tokens ||
     resolveBoundedInt(draft.max_parallel_records, defaults.max_parallel_records, 1, 32) !==
       defaults.max_parallel_records ||
-    resolveBoundedInt(draft.family_max_concurrency, defaults.family_max_concurrency, 1, 4) !==
+    resolveBoundedInt(draft.family_max_concurrency, defaults.family_max_concurrency, 1, 8) !==
       defaults.family_max_concurrency ||
     resolveBoundedInt(draft.http_max_concurrency, defaults.http_max_concurrency, 1, 64) !==
       defaults.http_max_concurrency
@@ -698,9 +698,9 @@ function patchDraftFromSummary(summary: LLMConfigSummaryWithStatus) {
   )
   draft.family_max_concurrency = resolveBoundedInt(
     summary.execution_concurrency?.family_max_concurrency,
-    4,
+    8,
     1,
-    4,
+    8,
   )
   draft.http_max_concurrency = resolveBoundedInt(
     summary.execution_concurrency?.http_max_concurrency,
@@ -734,7 +734,7 @@ function buildExecutionConcurrency(): LLMExecutionConcurrency {
       draft.family_max_concurrency,
       defaults.family_max_concurrency,
       1,
-      4,
+      8,
     ),
     http_max_concurrency: resolveBoundedInt(
       draft.http_max_concurrency,

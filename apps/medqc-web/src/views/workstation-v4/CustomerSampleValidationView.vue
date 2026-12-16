@@ -1329,6 +1329,17 @@
             >
               查房要点
             </button>
+            <button
+              type="button"
+              role="tab"
+              class="mq-btn"
+              :class="{ 'mq-btn--primary': readonlyModalTab === 'discharge' }"
+              :aria-selected="readonlyModalTab === 'discharge'"
+              data-testid="sample-readonly-tab-discharge"
+              @click="openedSampleDischarge = true; readonlyModalTab = 'discharge'"
+            >
+              出院记录起草
+            </button>
           </div>
         </div>
         <header v-else class="editable-copy-hero">
@@ -1392,6 +1403,22 @@
         </div>
 
         <div
+          v-if="openedSampleDischarge && canViewSampleWardRound && editableCopySourceRecord"
+          v-show="readonlyModalTab === 'discharge'"
+          class="editable-copy-discharge"
+        >
+          <DischargeRecordPanel
+            :key="`${editableCopySourceRecord.matched_institute_id || ''}:${editableCopySourceRecord.matched_patient_id || ''}:${editableCopySourceRecord.matched_visit_id || ''}`"
+            :identity="{
+              institute_id: editableCopySourceRecord.matched_institute_id || '',
+              patient_id: editableCopySourceRecord.matched_patient_id || '',
+              visit_id: editableCopySourceRecord.matched_visit_id || '',
+            }"
+            :documents="editableCopyDraft?.documents || []"
+            @open-document="handleOpenSampleWardRoundDocument"
+          />
+        </div>
+        <div
           v-if="editableCopyReadonly && readonlyModalTab === 'ward-round' && canViewSampleWardRound"
           class="editable-copy-ward-round"
         >
@@ -1403,12 +1430,12 @@
           />
         </div>
         <HospitalLoading
-          v-else-if="showReadonlyRecordLoading"
+          v-else-if="readonlyModalTab === 'documents' && showReadonlyRecordLoading"
           label="正在读取病历文书"
           fill
         />
         <a-spin
-          v-else
+          v-else-if="readonlyModalTab === 'documents' || !editableCopyReadonly"
           :spinning="editableCopyLoading || editableCopySaving || editableCopySaveAndRunLoading"
           :tip="editableCopySavingMessage || undefined"
         >
@@ -1978,6 +2005,7 @@ import { isBatchJobPollingActive } from './semantic-rules/utils/batchJobStatus'
 import { deferredComponent } from './customer-sample-validation/deferredComponent'
 const QCRecordCompareWorkbench = deferredComponent(() => import('./semantic-rules/components/QCRecordCompareWorkbench.vue'))
 const WardRoundPanel = deferredComponent(() => import('./components/WardRoundPanel.vue'))
+const DischargeRecordPanel = deferredComponent(() => import('./components/DischargeRecordPanel.vue'))
 import MedicalOrderFilterBar from './customer-sample-validation/MedicalOrderFilterBar.vue'
 import HospitalLoading from '@/components/qc/HospitalLoading.vue'
 import { useMinimumLoading } from '@/composables/useMinimumLoading'
@@ -2241,7 +2269,8 @@ const showReadonlyRecordLoading = useMinimumLoading(
   () => editableCopyOpen.value && editableCopyReadonly.value,
 )
 
-const readonlyModalTab = ref<'documents' | 'ward-round'>('documents')
+const openedSampleDischarge = ref(false)
+const readonlyModalTab = ref<'documents' | 'ward-round' | 'discharge'>('documents')
 const readonlyWorkbenchRef = ref<{
   focusDocumentById?: (documentId: string, documentType?: string) => Promise<boolean>
 } | null>(null)
@@ -2260,10 +2289,12 @@ const canViewSampleWardRound = computed(
 
 watch([editableCopyOpen, editableCopyReadonly, editableCopySourceRecord], ([open]) => {
   if (!open) {
+    openedSampleDischarge.value = false
     readonlyModalTab.value = 'documents'
     pendingWardRoundDoc.value = null
     return
   }
+  openedSampleDischarge.value = false
   readonlyModalTab.value = 'documents'
   pendingWardRoundDoc.value = null
 })

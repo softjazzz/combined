@@ -194,6 +194,9 @@ async def prepare_task_material_request(request: Request) -> None:
     if request.method != "POST" or request.url.path not in {
         "/api/v1/qc/sichuan/workspace/batch-jobs",
         "/api/v1/qc/sichuan/workspace/remediation-copy",
+        "/api/v1/discharge-records/generate",
+        "/api/v1/discharge-records/check",
+        "/api/v1/discharge-records/review",
     }:
         return
     try:
@@ -201,6 +204,11 @@ async def prepare_task_material_request(request: Request) -> None:
     except ValueError:
         return  # 请求体合同仍交由路由校验。
     if not isinstance(payload, dict):
+        return
+    if request.url.path.startswith("/api/v1/discharge-records/"):
+        fields = ("institute_id", "patient_id", "visit_id")
+        if all(isinstance(payload.get(k), str) and payload[k].strip() for k in fields):
+            request.state.remediation_result_identity = {k: payload[k].strip() for k in fields}
         return
     if request.url.path in WORKSPACE_REMEDIATION_COPY_PATHS:
         # 预览会同时传 job_id 和三坐标。latest / previous_valid 必须与单病例结果同源；
