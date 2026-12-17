@@ -372,7 +372,7 @@ _LOW_SIGNAL_ROUTINE_ORDER_RE = re.compile(
 )
 _PROCEDURAL_ANESTHESIA_DRUG_RE = re.compile(
     r"罗库溴铵|顺阿曲库铵|维库溴铵|阿曲库铵|琥珀胆碱|瑞马唑仑|丙泊酚|依托咪酯|"
-    r"七氟烷|地氟烷|舒芬太尼|瑞芬太尼|阿芬太尼|氟马西尼|新斯的明|舒更葡糖钠|硫酸阿托品|阿托品注射液"
+    r"七氟烷|地氟烷|舒芬太尼|瑞芬太尼|阿芬太尼|氟马西尼|纳洛酮|新斯的明|舒更葡糖钠|硫酸阿托品|阿托品注射液"
 )
 _COMPLETED_PROCEDURE_FACT_RE = re.compile(
     r"支气管镜|纤支镜|胃镜|肠镜|内镜|活检|切除术|手术经过|麻醉成功后|全麻下|静脉麻醉下"

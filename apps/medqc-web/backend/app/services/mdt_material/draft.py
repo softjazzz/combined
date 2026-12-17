@@ -61,14 +61,17 @@ def _diagnosis_norm(text: str) -> str:
 
 
 _DANGLING_FRAGMENT_RE = re.compile(r"(?:为|是|的|及|与|和|、|：|:|，|,|；|;)$")
+_CONNECTIVE_FRAGMENT_RE = re.compile(
+    r"^(?:遂以|予以|加以|故以|并以|从而|因此|故拟|遂拟|拟行|拟予|考虑|建议|提示|以及|或者)$"
+)
 _DX_MULTI_SPLIT_RE = re.compile(r"[；;\n]+|(?<=\S)\s*(?=\d{1,2}[、.．]\s*[\u4e00-\u9fff])")
 
 
 def _is_degenerate_fragment(text: str) -> bool:
-    stripped = str(text or "").strip()
+    stripped = str(text or "").strip().rstrip("。.")
     if len(stripped) < 2:
         return True
-    if _DANGLING_FRAGMENT_RE.search(stripped):
+    if _DANGLING_FRAGMENT_RE.search(stripped) or _CONNECTIVE_FRAGMENT_RE.fullmatch(stripped):
         return True
     return False
 
@@ -294,13 +297,83 @@ def sentence(row, key, fields=("text",)) -> dict:
     }
 
 
+_POINT_INDEX_STR_RE = re.compile(r"^(?:[Qq#]\s*)?0*(\d+)$")
+
+
+def _parse_point_index(value: object) -> int | None:
+    if type(value) is int:
+        return value
+    if isinstance(value, str):
+        m = _POINT_INDEX_STR_RE.fullmatch(value.strip())
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def _merge_single_point_issues(issues: list[dict]) -> dict:
+    """单讨论议题被模型拆成多条 issues 时安全归并，完整保留所有冲突陈述、证据与提问科室。"""
+    conflict_texts: list[str] = []
+    conflict_refs: list[str] = []
+    conflict_inferred = False
+    merged_evidence: list[dict] = []
+    asked: list[str] = []
+
+    for item in issues:
+        raw_conflict = item.get("conflict")
+        if isinstance(raw_conflict, str):
+            c_text = clean(raw_conflict)
+            c_refs = item.get("fact_ids", []) if isinstance(item.get("fact_ids"), list) else []
+            c_inf = item.get("inferred") is True
+        elif isinstance(raw_conflict, dict):
+            c_text = clean(raw_conflict.get("text"))
+            c_refs = raw_conflict.get("fact_ids", []) if isinstance(raw_conflict.get("fact_ids"), list) else []
+            c_inf = raw_conflict.get("inferred") is True
+        else:
+            c_text, c_refs, c_inf = "", [], False
+        if c_text and c_text not in conflict_texts:
+            conflict_texts.append(c_text)
+        conflict_refs.extend(r for r in c_refs if isinstance(r, str))
+        conflict_inferred = conflict_inferred or c_inf
+
+        ev = item.get("evidence")
+        if isinstance(ev, list):
+            merged_evidence.extend(row for row in ev if isinstance(row, dict))
+        raw_asked = item.get("ask_departments")
+        if isinstance(raw_asked, list):
+            asked.extend(d for d in raw_asked if isinstance(d, str))
+
+    return {
+        "point_index": 1,
+        "conflict": {
+            "text": _join_clauses(conflict_texts),
+            "fact_ids": list(dict.fromkeys(conflict_refs)),
+            "inferred": conflict_inferred,
+        },
+        "evidence": merged_evidence,
+        "ask_departments": list(dict.fromkeys(asked)),
+    }
+
+
 def _issues(raw: dict, inputs: dict) -> list[dict]:
     count = len(inputs["discussion_points"])
     issues = rows(raw, "issues")
-    if 1 <= count <= 5 and len(issues) == count:
-        raw_indexes = [item.get("point_index") for item in issues]
-        if raw_indexes == list(range(0, count)) or (count == 1 and raw_indexes == [None]):
-            issues = [{**item, "point_index": i} for i, item in enumerate(issues, 1)]
+    if 1 <= count <= 5 and issues:
+        parsed = [_parse_point_index(item.get("point_index")) for item in issues]
+        issues = [
+            ({**item, "point_index": idx} if idx is not None else item)
+            for item, idx in zip(issues, parsed)
+        ]
+        if (
+            count == 1
+            and len(issues) > 1
+            and all(type(idx) is int for idx in parsed)
+            and sorted(parsed) == list(range(1, len(issues) + 1))
+        ):
+            issues = [_merge_single_point_issues(issues)]
+        elif len(issues) == count:
+            raw_indexes = [item.get("point_index") for item in issues]
+            if raw_indexes == list(range(0, count)) or (count == 1 and raw_indexes == [None]):
+                issues = [{**item, "point_index": i} for i, item in enumerate(issues, 1)]
     indexes = [item.get("point_index") for item in issues]
     if (
         not 1 <= count <= 5

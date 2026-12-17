@@ -1689,3 +1689,25 @@ def test_doctor_review_discharge_safety_guards(case):
         [{"quote": "嘱：注意休息，低脂饮食，继续口服药物治疗（合成胶囊4粒 po tid，连服1周），门诊我科随访。"}],
     )
     assert len(chk2["verified_items"]) == 3 and chk2["unverified_items"] == []
+
+    # 5. 在窗会诊直接粘贴完整组织病理回报（含切缘/脉管侵犯等，未显式写“病理”二字）须识别为在窗已有病理诊断，不误报倒推
+    from app.services.discharge_record_gen.draft import _detect_in_stay_pathology_dx
+    embedded_path_docs = [
+        (
+            datetime(2026, 2, 5, 10, 0),
+            datetime(2026, 2, 5, 10, 0),
+            {
+                "document_type": "consultation_record",
+                "content": "术后诊断:(右肺上叶):肺叶切除标本,浸润性肺腺癌,肿瘤大小3.0x2.0x1.5cm;支气管切缘:未见癌;脉管侵犯:可见,脉管内癌栓;气腔播散:可见。",
+            },
+        )
+    ]
+    assert _detect_in_stay_pathology_dx(embedded_path_docs) is True
+    pending_path_docs = [
+        (
+            datetime(2026, 2, 5, 10, 0),
+            datetime(2026, 2, 5, 10, 0),
+            {"document_type": "daily_course_record", "content": "已行支气管镜下多点活检送检病理，结果尚未回报。"},
+        )
+    ]
+    assert _detect_in_stay_pathology_dx(pending_path_docs) is False

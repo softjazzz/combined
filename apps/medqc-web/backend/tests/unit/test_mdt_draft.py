@@ -559,6 +559,7 @@ def test_dedupe_diagnoses_drops_degenerate_fragments_and_compound_duplicates():
     from app.services.mdt_material.draft import _dedupe_diagnoses, _is_degenerate_fragment
 
     assert _is_degenerate_fragment("以") is True
+    assert _is_degenerate_fragment("遂以") is True
     assert _is_degenerate_fragment("2025-07-06尿常规亚硝酸盐为") is True
     assert _is_degenerate_fragment("社区获得性肺炎") is False
 
@@ -572,9 +573,46 @@ def test_dedupe_diagnoses_drops_degenerate_fragments_and_compound_duplicates():
         {"fact_id": "F05", "category": "诊断", "quote": "2.社区获得性肺炎 非重症;3.胸腔积液"},
         {"fact_id": "F06", "category": "诊断", "quote": "4.慢性浅表性胃炎;5.胃底息肉;6.十二指肠球炎"},
         {"fact_id": "F07", "category": "诊断", "quote": "高尿酸血症"},
+        {"fact_id": "F08", "category": "诊断", "quote": "遂以"},
     ]
     out = _dedupe_diagnoses(items, facts)
     texts = [x["text"] for x in out]
-    assert "以" not in texts
+    assert "以" not in texts and "遂以" not in texts
     assert len(out) == 4
     assert texts[-1] == "高尿酸血症"
+
+
+def test_issues_normalizes_string_index_and_merges_split_single_point():
+    from app.services.mdt_material.draft import DraftError, _issues
+
+    inputs1 = {"discussion_points": [{"text": "评估术后感染控制与辅助化疗时机"}], "departments": ["呼吸内科", "感染科"]}
+    # 1. 字符串编号 "Q01" / "1" 正常归一为 int 1
+    out_q = _issues(
+        {"issues": [{"point_index": "Q01", "conflict": block("核心争议"), "evidence": [block("证据A")], "ask_departments": ["呼吸内科"]}]},
+        inputs1,
+    )
+    assert len(out_q) == 1 and out_q[0]["point_index"] == 1
+
+    # 2. 单议题被模型拆成 2 条 issues（point_index=1,2）时安全归并，完整保留证据与科室
+    out_merged = _issues(
+        {
+            "issues": [
+                {"point_index": 1, "conflict": block("术后感染控制争议"), "evidence": [block("证据1")], "ask_departments": ["感染科"]},
+                {"point_index": 2, "conflict": block("辅助化疗时机争议"), "evidence": [block("证据2")], "ask_departments": ["呼吸内科"]},
+            ]
+        },
+        inputs1,
+    )
+    assert len(out_merged) == 1
+    assert out_merged[0]["point_index"] == 1
+    assert "术后感染控制争议" in out_merged[0]["conflict"]["text"]
+    assert "辅助化疗时机争议" in out_merged[0]["conflict"]["text"]
+    assert len(out_merged[0]["evidence"]) == 2
+    assert out_merged[0]["ask_departments"] == ["呼吸内科", "感染科"]
+
+    # 3. 空 issues 或多议题缺失编号仍严格抛出 discussion_mismatch
+    with pytest.raises(DraftError, match="discussion_mismatch"):
+        _issues({"issues": []}, inputs1)
+    inputs2 = {"discussion_points": [{"text": "议题1"}, {"text": "议题2"}], "departments": []}
+    with pytest.raises(DraftError, match="discussion_mismatch"):
+        _issues({"issues": [{"point_index": 1, "conflict": block(), "evidence": [block()]}]}, inputs2)

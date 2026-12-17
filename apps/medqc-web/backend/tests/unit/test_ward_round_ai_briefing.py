@@ -873,4 +873,6 @@ def test_low_signal_routine_diluent_and_procedural_anesthesia_orders_filtered():
     # 已完成手术/内镜的术中全麻肌松拮抗药不再污染病房待核对；无已完成操作时保留观察
     assert _is_low_signal_ward_order("罗库溴铵注射液", has_completed_procedure=True) is True
     assert _is_low_signal_ward_order("氟马西尼注射液", has_completed_procedure=True) is True
+    assert _is_low_signal_ward_order("盐酸纳洛酮注射液", has_completed_procedure=True) is True
     assert _is_low_signal_ward_order("罗库溴铵注射液", has_completed_procedure=False) is False
+    assert _is_low_signal_ward_order("盐酸纳洛酮注射液", has_completed_procedure=False) is False

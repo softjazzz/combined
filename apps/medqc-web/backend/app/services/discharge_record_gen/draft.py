@@ -369,6 +369,12 @@ _IN_STAY_PATHOLOGY_DX_RE = re.compile(
     r"(?:病理|病检)(?:诊断|回报|结果|提示|示|证实|考虑)(?:为|示|提示|[：:])?[^，,。；;\n]{0,16}"
     r"(?:癌|瘤|肉瘤|恶性|良性|增生|炎症|结核|病变|阳性|阴性|腺|鳞|分化|浸润|转移)"
 )
+_EMBEDDED_HISTOPATHOLOGY_MARKER_RE = re.compile(
+    r"(?:切缘|脉管侵犯|脉管内癌栓|脉管癌栓|神经侵犯|胸膜侵犯|气腔播散|免疫组化|肿瘤分级|(?:肺叶|肿瘤|组织|活检)切除标本)"
+)
+_HISTOPATHOLOGY_TUMOR_DX_RE = re.compile(
+    r"(?:浸润性[^，,。；;\n]{0,6}癌|原位癌|腺癌|鳞癌|小细胞癌|神经内分泌癌|肉瘤|淋巴瘤|癌转移)"
+)
 _CLAIM_PATHOLOGY_CONFIRMED_RE = re.compile(
     r"(?:病理|病检|活检病理)(?:回报|结果|诊断|证实)[^，,。；;\n]{0,14}(?:确诊|证实|明确诊断|提示为|示为|诊断为)"
 )
@@ -465,11 +471,14 @@ def _detect_in_stay_pathology_dx(dated_docs) -> bool:
                 return True
             continue
         body = str(doc.get("content") or "")
-        if not body or ("病理" not in body and "病检" not in body):
+        if not body:
             continue
-        for sent in re.split(r"[。！？；;\n]+", body):
-            if _IN_STAY_PATHOLOGY_DX_RE.search(sent) and not _PATHOLOGY_PENDING_RE.search(sent):
-                return True
+        if "病理" in body or "病检" in body:
+            for sent in re.split(r"[。！？；;\n]+", body):
+                if _IN_STAY_PATHOLOGY_DX_RE.search(sent) and not _PATHOLOGY_PENDING_RE.search(sent):
+                    return True
+        if _EMBEDDED_HISTOPATHOLOGY_MARKER_RE.search(body) and _HISTOPATHOLOGY_TUMOR_DX_RE.search(body):
+            return True
     return False
 
 
