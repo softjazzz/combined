@@ -458,9 +458,12 @@ def test_p0_1_all_18_synthetic_layout_and_guard_scenarios() -> None:
     s2 = dict(explicit_sections("可靠程度：可靠   现病史：3天前出现腹痛   既往史：否认糖尿病   个人史：无烟酒嗜好", additional_headings=_RULE_016_ADMISSION_HEADINGS))
     assert s2["现病史"] == "3天前出现腹痛" and s2["既往史"] == "否认糖尿病" and s2["个人史"] == "无烟酒嗜好"
 
-    # 3. 全文单行、栏目之间无空格
-    s3 = dict(explicit_sections("一般情况可靠现病史：患者3天前无明显诱因腹痛既往史：否认高血压个人史：无烟酒嗜好", additional_headings=_RULE_016_ADMISSION_HEADINGS))
-    assert s3["现病史"] == "患者3天前无明显诱因腹痛" and s3["既往史"] == "否认高血压" and s3["个人史"] == "无烟酒嗜好"
+    # 3. 全文单行、栏目之间无空格（有明确标点或方括号边界可稳定提取；无任何分隔符的纯中文粘连按 R2 纪律收窄防误切）
+    s3 = dict(explicit_sections("一般情况可靠。现病史：患者3天前无明显诱因腹痛。既往史：否认高血压。个人史：无烟酒嗜好", additional_headings=_RULE_016_ADMISSION_HEADINGS))
+    assert s3["现病史"] == "患者3天前无明显诱因腹痛。" and s3["既往史"] == "否认高血压。" and s3["个人史"] == "无烟酒嗜好"
+    s3_bracket = dict(explicit_sections("一般情况可靠【现病史】患者3天前腹痛【既往史】否认高血压"))
+    assert s3_bracket["现病史"] == "患者3天前腹痛" and s3_bracket["既往史"] == "否认高血压"
+    assert explicit_sections("一般情况可靠现病史：患者3天前腹痛") == ()
 
     # 4. 中文冒号与“：:”连续分隔符
     s4 = dict(explicit_sections("一般信息   现病史：:患者发热2天   既往史:：否认肝炎"))
@@ -774,13 +777,20 @@ async def test_p0_4_culture_all_12_single_variable_experiments(monkeypatch: pyte
     res2 = (await _run_rules(monkeypatch, rule_ids=("LX0609-06-03-02",), tables=t2, scopes=s2, table_columns=c2))["LX0609-06-03-02"]
     assert (res2["status"], res2["reason_code"]) == (res1["status"], res1["reason_code"])
 
-    # 实验 3：主表使用 test_no（test_id=None），明细使用 test_id（test_no=None），二者合法对应
-    m3 = {**m1, "test_id": None, "test_no": "TNO_001"}
-    r3 = [{**row, "test_id": "TNO_001", "test_no": None} for row in r1]
-    t3, s3, c3 = _culture_base_case(masters=[m3], items=r3)
-    res3 = (await _run_rules(monkeypatch, rule_ids=("LX0609-06-03-02",), tables=t3, scopes=s3, table_columns=c3))["LX0609-06-03-02"]
-    assert (res3["status"], res3["reason_code"]) == ("compliant", "requirement_satisfied")
-    assert res3["customer_display_facts"]["event_count"] == 1
+    # 实验 3（R2 命名空间隔离合同）：
+    # 3a) 同字段合法唯一替代：主表有 test_id=X/test_no=TNO_001，明细缺 test_id 但 test_no=TNO_001 唯一匹配 -> compliant
+    m3_same = {**m1, "test_id": "X_3A", "test_no": "TNO_001"}
+    r3_same = [{**row, "test_id": None, "test_no": "TNO_001"} for row in r1]
+    t3a, s3a, c3a = _culture_base_case(masters=[m3_same], items=r3_same)
+    res3a = (await _run_rules(monkeypatch, rule_ids=("LX0609-06-03-02",), tables=t3a, scopes=s3a, table_columns=c3a))["LX0609-06-03-02"]
+    assert (res3a["status"], res3a["reason_code"]) == ("compliant", "requirement_satisfied")
+    assert res3a["customer_display_facts"]["event_count"] == 1
+    # 3b) 跨字段无合同仅凭字符串相等（主表仅 test_no=TNO_001、明细仅 test_id=TNO_001）-> 严格分命名空间保持待核
+    m3_cross = {**m1, "test_id": None, "test_no": "TNO_001"}
+    r3_cross = [{**row, "test_id": "TNO_001", "test_no": None} for row in r1]
+    t3b, s3b, c3b = _culture_base_case(masters=[m3_cross], items=r3_cross)
+    res3b = (await _run_rules(monkeypatch, rule_ids=("LX0609-06-03-02",), tables=t3b, scopes=s3b, table_columns=c3b))["LX0609-06-03-02"]
+    assert (res3b["status"], res3b["reason_code"]) == ("data_gap", "association_failed")
 
     # 实验 4：同一检验申请包含培养、鉴定、药敏等多条项目 -> 合并计为 1 次事件
     r4 = [
@@ -1056,3 +1066,207 @@ async def test_p1_death_fail_closed_discharge_med_rx01_and_dual_role_readback(mo
         assert doc_gap is not None and doc_gap["status"] == "data_gap"
     finally:
         engine.dispose()
+
+
+# ===========================================================================
+# 六、MEDQC-BIZ-ADAPT-01-R2：Codex 独立复审三类反例与完整边界永久回归矩阵
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+async def test_r2_p0_1_culture_namespace_and_conflict_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
+    """R2 P0-1：覆盖任务书 4.3 全部 10 组键值矩阵、“审核/已审核”对照、作废/待审冲突与独立报告保留。"""
+    m_base, items_base = _case_c_group(
+        1,
+        test_id="X",
+        specimen="痰",
+        item_label="*痰一般细菌培养及鉴定",
+        result_val="铜绿假单胞菌",
+        report_time=_ts(140000),
+    )
+
+    async def _eval(masters: Sequence[Mapping[str, Any]], items: Sequence[Mapping[str, Any]], *, include_report_id: bool = False):
+        t, s, c = _culture_base_case(masters=masters, items=items, include_report_id_col=include_report_id)
+        return (await _run_rules(monkeypatch, rule_ids=("LX0609-06-03-02",), tables=t, scopes=s, table_columns=c))["LX0609-06-03-02"]
+
+    # 1. X/Y vs X/Y -> 合规正对照（审核 & 已审核）
+    for st in ("审核", "已审核"):
+        r = await _eval([dict(m_base, test_id="X", test_no="Y")], [dict(x, test_id="X", test_no="Y", report_status=st) for x in items_base])
+        assert (r["status"], r["reason_code"]) == ("compliant", "requirement_satisfied")
+
+    # 2. X/Y vs 空/Y -> 同字段唯一合法回退，合规
+    r_fb = await _eval([dict(m_base, test_id="X", test_no="Y")], [dict(x, test_id=None, test_no="Y") for x in items_base])
+    assert (r_fb["status"], r_fb["reason_code"]) == ("compliant", "requirement_satisfied")
+
+    # 3. Codex 反例一 & 反例三：X/Y vs 空/X（审核 & 已审核）-> 严禁命名空间碰撞，必须 association_failed
+    for st in ("审核", "已审核"):
+        r_col = await _eval([dict(m_base, test_id="X", test_no="Y")], [dict(x, test_id=None, test_no="X", report_status=st) for x in items_base])
+        assert (r_col["status"], r_col["reason_code"]) == ("data_gap", "association_failed")
+        assert all(e["event_status"] == "data_gap" for e in r_col["customer_display_facts"]["event_results"])
+
+    # 4. Codex 反例二：X/Y vs X/Z -> 同名非空 test_no 显式矛盾，必须 association_failed
+    r_tno_conflict = await _eval([dict(m_base, test_id="X", test_no="Y")], [dict(x, test_id="X", test_no="Z") for x in items_base])
+    assert (r_tno_conflict["status"], r_tno_conflict["reason_code"]) == ("data_gap", "association_failed")
+
+    # 5. X/Y vs Z/Y -> 同名非空 test_id 显式矛盾，绝不判合规
+    r_tid_conflict = await _eval([dict(m_base, test_id="X", test_no="Y")], [dict(x, test_id="Z", test_no="Y") for x in items_base])
+    assert r_tid_conflict["status"] == "data_gap"
+
+    # 6. X/Y vs 空/空 -> 待核
+    r_empty_keys = await _eval([dict(m_base, test_id="X", test_no="Y")], [dict(x, test_id=None, test_no=None) for x in items_base])
+    assert r_empty_keys["status"] == "data_gap"
+
+    # 7. X/Y、Z/Y vs 空/Y -> 多主表共享同一 test_no，关联歧义待核
+    r_ambig = await _eval(
+        [dict(m_base, test_id="X", test_no="Y"), dict(m_base, test_id="Z", test_no="Y")],
+        [dict(x, test_id=None, test_no="Y") for x in items_base],
+    )
+    assert (r_ambig["status"], r_ambig["reason_code"]) == ("data_gap", "association_failed")
+
+    # 8. X/空 vs X/空 -> 正常关联
+    r_only_tid = await _eval([dict(m_base, test_id="X", test_no=None)], [dict(x, test_id="X", test_no=None) for x in items_base])
+    assert (r_only_tid["status"], r_only_tid["reason_code"]) == ("compliant", "requirement_satisfied")
+
+    # 9. 独立事件隔离：事件1有效（X/Y vs X/Y）+ 事件2冲突（A/B vs A/C）-> 整例待核但保留事件1的已确认合规事实
+    m2, items2 = _case_c_group(2, test_id="A", specimen="灌洗液", item_label="*灌洗液一般细菌培养及鉴定", result_val="无致病菌生长", report_time=_ts(210000))
+    r_mixed = await _eval(
+        [dict(m_base, test_id="X", test_no="Y"), dict(m2, test_id="A", test_no="B")],
+        [*(dict(x, test_id="X", test_no="Y") for x in items_base), *(dict(x, test_id="A", test_no="C") for x in items2)],
+    )
+    assert (r_mixed["status"], r_mixed["reason_code"]) == ("data_gap", "association_failed")
+    ev_states = sorted(e["event_status"] for e in r_mixed["customer_display_facts"]["event_results"])
+    assert ev_states == ["compliant", "data_gap"]
+
+    # 10. 重复记录、不同 report_id/不同报告时间、作废报告与审核/待审核冲突
+    r_dup = await _eval(
+        [dict(m_base, test_id="X", test_no="Y"), dict(m_base, test_id="X", test_no="Y")],
+        [*(dict(x, test_id="X", test_no="Y", report_id="R1") for x in items_base), dict(items_base[0], test_id="X", test_no="Y", report_id="R2", report_time=_ts(150000))],
+        include_report_id=True,
+    )
+    assert (r_dup["status"], r_dup["reason_code"]) == ("compliant", "requirement_satisfied")
+
+    r_void = await _eval([dict(m_base, test_id="X", test_no="Y")], [dict(x, test_id="X", test_no="Y", report_status="作废") for x in items_base])
+    assert r_void["status"] != "compliant"
+
+    r_pending_mix = await _eval(
+        [dict(m_base, test_id="X", test_no="Y")],
+        [dict(items_base[0], test_id="X", test_no="Y", report_status="审核"), dict(items_base[1], test_id="X", test_no="Y", report_status="待审核")],
+    )
+    assert r_pending_mix["status"] == "data_gap"
+
+
+@pytest.mark.asyncio
+async def test_r2_p0_2_external_excerpt_quotes_and_pure_structure_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """R2 P0-2：纯文书结构边界防外院摘录/任意外层标签嵌套/跨行引号误判，且确认零关键词黑名单。"""
+    from app.services.luxian_0609 import cache_document_source_adapter as adapter
+
+    # 确认已彻底删除关键词黑名单
+    assert not hasattr(adapter, "_PROSE_LEADIN_PREFIXES")
+
+    hpi = "患者3天前无明显诱因出现右下腹持续性隐痛，伴恶心纳差，无发热寒战，今门诊拟急性阑尾炎收入院。"
+
+    async def _eval_copy(adm_content: str, *, adm_status: str = "正常", fc_content: str | None = None, fc_struct: str | None = hpi):
+        res = await _run_rules(
+            monkeypatch,
+            rule_ids=("LX0609-12-01-01",),
+            tables={
+                "admission_record": [{"document_id": "A", "document_status": adm_status, "history_of_present_illness": None, "record_content": adm_content}],
+                "first_course_record": [{"document_id": "F", "document_status": "正常", "case_characteristic": fc_struct, "record_content": fc_content or f"病例特点：{hpi}"}],
+            },
+            scopes={
+                "admission_record": _unknown_scope("available", 1),
+                "first_course_record": _unknown_scope("available", 1),
+            },
+        )
+        item = res["LX0609-12-01-01"]
+        return item["status"], item["reason_code"]
+
+    # 1. Codex 原始反例：外院病历摘录：现病史：<相同内容> -> 必须 data_gap，绝不产生复制指控
+    assert await _eval_copy(f"外院病历摘录：现病史：{hpi}") == ("data_gap", "required_field_missing")
+    # 2. 任意未识别外层标签嵌套（零黑名单通用性验证）：其他病史摘要：现病史： / 某科室记录：   现病史：
+    assert await _eval_copy(f"其他病史摘要：现病史：{hpi}") == ("data_gap", "required_field_missing")
+    assert await _eval_copy(f"某科室记录：   现病史：{hpi}") == ("data_gap", "required_field_missing")
+    # 3. 普通带引号历史文书片段 & 多行引号内部独立标题 -> 绝不误提取
+    assert await _eval_copy(f'外院记录“现病史：{hpi}”') == ("data_gap", "required_field_missing")
+    assert await _eval_copy(f"外院记录：\n“\n现病史：{hpi}\n”") == ("data_gap", "required_field_missing")
+    # 4. 正文自然描述出现栏目名（无分隔或无冒号）-> 不误分节
+    assert await _eval_copy(f"结合现病史：{hpi}") == ("data_gap", "required_field_missing")
+    assert await _eval_copy(f"患者现病史较长，{hpi}") == ("data_gap", "required_field_missing")
+    # 5. 当前文书同时存在真实顶层栏目与引号内引用栏目 -> 正确提取真实栏目，不因引号内词重复而崩溃
+    both_text = f'一般信息   现病史：:患者本次因发热入院，参考外院记录“现病史：{hpi}”，今来院。   既往史：:否认高血压。'
+    assert await _eval_copy(both_text) == ("compliant", "requirement_satisfied")
+    # 6. 客户医院单行空格+连用冒号与标准独立成行完全复制 -> 仍准确判 non_compliant
+    assert await _eval_copy(f"一般信息   现病史：:{hpi}   既往史：:否认高血压。") == ("non_compliant", "requirement_violated")
+    assert await _eval_copy(f"现病史：{hpi}") == ("non_compliant", "requirement_violated")
+    assert await _eval_copy(f"一般信息，   现病史：:{hpi}   既往史：:无") == ("non_compliant", "requirement_violated")
+    assert await _eval_copy(f"一般信息-   现病史：:{hpi}   既往史：:无") == ("non_compliant", "requirement_violated")
+    # 7. 仅 1 处实质差异 -> compliant（严禁降级为相似度）
+    assert await _eval_copy(f"一般信息   现病史：:{hpi.replace('3天', '4天')}   既往史：:无") == ("compliant", "requirement_satisfied")
+
+
+@pytest.mark.asyncio
+async def test_r2_p1_1_unified_chief_complaint_zero_llm_on_invalid(monkeypatch: pytest.MonkeyPatch) -> None:
+    """R2 P1-1：统一主诉提取入口、删除旧正则回退，缺/空/引用/重复主诉严格 0 次模型调用且不触发 technical_error。"""
+    from app.services.luxian_0609.course_quality import rule_018
+
+    # 确认旧宽松正则已彻底删除
+    assert not hasattr(rule_018, "_COMPLAINT_VALUE_PATTERN")
+
+    async def _eval_cc(adm_row: dict[str, Any], *, first_course_rows: list[dict[str, Any]] | None = None, diag_rows: list[dict[str, Any]] | None = None):
+        stub = _StubModelDouble(relation="supports")
+        tables: dict[str, Any] = {"admission_record": [adm_row], "diagnosis": diag_rows or []}
+        scopes: dict[str, Any] = {
+            "admission_record": _unknown_scope("available", 1),
+            "diagnosis": _unknown_scope("available" if diag_rows else "empty_unconfirmed", len(diag_rows or ())),
+        }
+        if first_course_rows is not None:
+            tables["first_course_record"] = first_course_rows
+            scopes["first_course_record"] = _unknown_scope("available", len(first_course_rows))
+        res = await _run_rules(
+            monkeypatch,
+            rule_ids=("LX0609-01-01-02",),
+            tables=tables,
+            missing_tables=frozenset({"admission_record_diagnosis"}),
+            scopes=scopes,
+            llm_client=stub,
+        )
+        return res["LX0609-01-01-02"], len(stub.calls)
+
+    diag_tail = "\n入院诊断：1、急性单纯性阑尾炎 医师签名：合成甲"
+
+    # A. 合法场景（结构化、标准多行、单行空格紧邻、单行句号紧邻）-> 1 次模型替身调用且合规
+    for row in (
+        {"document_id": "A1", "chief_complaint": "右下腹痛3天", "record_content": f"现病史：3天前腹痛。{diag_tail}"},
+        {"document_id": "A2", "record_content": f"主诉：右下腹痛3天。\n现病史：3天前腹痛。{diag_tail}"},
+        {"document_id": "A3", "record_content": f"一般信息   主诉：:右下腹痛3天   现病史：:3天前腹痛。{diag_tail}"},
+        {"document_id": "A4", "record_content": f"主诉：右下腹痛3天。现病史：3天前腹痛。{diag_tail}"},
+    ):
+        item, calls = await _eval_cc(row)
+        assert (item["status"], item["reason_code"], calls) == ("compliant", "requirement_satisfied", 1)
+
+    # B. 缺失/空/引用/嵌套/重复主诉 -> 严格 0 次模型调用、data_gap / required_field_missing、绝不 technical_error
+    for bad_body in (
+        f"主诉：  现病史：三天前起病。{diag_tail}",
+        f"主诉：:   现病史：:三天前起病。{diag_tail}",
+        f'外院记录“主诉：右下腹痛3天。”{diag_tail}',
+        f"外院病历摘录：主诉：右下腹痛3天。{diag_tail}",
+        f"主诉：右下腹痛3天。 主诉：胸闷2天。{diag_tail}",
+        f"现病史：三天前起病。{diag_tail}",
+    ):
+        assert _lx018_complaint_text({"admission_record": [{"record_content": bad_body}]}) == ""
+        item, calls = await _eval_cc({"document_id": "BAD", "record_content": bad_body})
+        assert calls == 0
+        assert (item["status"], item["reason_code"]) == ("data_gap", "required_field_missing")
+
+    # C. 仅首次病程有主诉 / 仅有出院诊断 -> 0 次模型调用、data_gap
+    item_fc, calls_fc = await _eval_cc(
+        {"document_id": "A_NO_CC", "record_content": f"现病史：3天前腹痛。{diag_tail}"},
+        first_course_rows=[{"document_id": "F1", "record_content": "主诉：右下腹痛3天。病例特点：中年男性。"}],
+    )
+    assert calls_fc == 0 and (item_fc["status"], item_fc["reason_code"]) == ("data_gap", "required_field_missing")
+
+    item_dis, calls_dis = await _eval_cc(
+        {"document_id": "A_DIS_DIAG", "chief_complaint": "右下腹痛3天", "record_content": "主诉：右下腹痛3天。出院诊断：1、急性阑尾炎"},
+        diag_rows=[{"document_id": "A_DIS_DIAG", "diagnosis_type": "出院诊断", "diagnosis_name": "急性阑尾炎", "diagnosis_no": "1"}],
+    )
+    assert calls_dis == 0 and item_dis["status"] == "data_gap"
