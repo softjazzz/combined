@@ -84,7 +84,6 @@ def snapshot(*texts):
         ("supplement", "order"),
         ("compress", "exam"),
         ("extract", "document"),
-        ("repair", "repair_request"),
     ],
 )
 @pytest.mark.asyncio

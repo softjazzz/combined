@@ -566,54 +566,44 @@ def test_constraint4_critic_three_modes_and_doctor_view_isolation(setup, monkeyp
         ]
     }
 
-    # 1) off：0 次 Critic 调用，且普通 pending_review 不触发 repair！
-    monkeypatch.setenv("MEDQC_MDT_CRITIC_MODE", "off")
-    calls.clear()
-    out_off = d.run(setup)
-    stages_off = [call[0] for call in calls]
-    assert "repair" not in stages_off
-    assert "critic" not in stages_off
-    assert "critic_shadow" not in out_off["model_info_json"]
-    assert review._critic_hints({"status": "draft", "revision": 1, "model_info_json": out_off["model_info_json"]}, outdated=False) == []
+    # 主生成链已彻底暂停 Critic 与自动 repair：即使环境变量设为 off/shadow/assist，均保持 0 次 critic、0 次 repair 调用。
+    for mode in ("off", "shadow", "assist"):
+        monkeypatch.setenv("MEDQC_MDT_CRITIC_MODE", mode)
+        calls.clear()
+        out_mode = d.run(setup)
+        stages = [call[0] for call in calls]
+        assert "repair" not in stages
+        assert "critic" not in stages
+        assert "critic_shadow" not in out_mode["model_info_json"]
+        assert review._critic_hints({"status": "draft", "revision": 1, "model_info_json": out_mode["model_info_json"]}, outdated=False) == []
 
-    # 2) shadow：运行 Critic，但医生端严格不可见（visible_to_doctor=False, assist_hints=[], _critic_hints=[]）。
-    monkeypatch.setenv("MEDQC_MDT_CRITIC_MODE", "shadow")
-    calls.clear()
-    out_shadow = d.run(setup)
-    stages_shadow = [call[0] for call in calls]
-    assert "critic" in stages_shadow and "repair" not in stages_shadow
-    shadow_report = out_shadow["model_info_json"]["critic_shadow"]
-    assert shadow_report["mode"] == "shadow"
-    assert shadow_report["visible_to_doctor"] is False
-    assert shadow_report["assist_hints"] == []
-    assert review._critic_hints({"status": "draft", "revision": 1, "model_info_json": out_shadow["model_info_json"]}, outdated=False) == []
-
-    # 3) assist：透出非阻断 assist_hints，但不改写 review_status/verification_status，且版本变化后不再展示陈旧提示。
-    monkeypatch.setenv("MEDQC_MDT_CRITIC_MODE", "assist")
-    calls.clear()
-    out_assist = d.run(setup)
-    assist_report = out_assist["model_info_json"]["critic_shadow"]
-    assert assist_report["mode"] == "assist"
-    assert assist_report["visible_to_doctor"] is True
-    assert len(assist_report["assist_hints"]) == 1
-    assert out_assist["content_json"]["summary"][0]["review_status"] == "pending_review"
-    hints_rev1 = review._critic_hints({"status": "draft", "revision": 1, "model_info_json": out_assist["model_info_json"]}, outdated=False)
-    assert len(hints_rev1) == 1
-    assert hints_rev1[0]["verdict"] == "issue" and hints_rev1[0]["issue_types"] == ["semantic_conflict"]
-    assert review._critic_hints({"status": "draft", "revision": 2, "model_info_json": out_assist["model_info_json"]}, outdated=False) == []
-    assert review._critic_hints({"status": "draft", "revision": 1, "model_info_json": out_assist["model_info_json"]}, outdated=True) == []
+    # 历史已保存草稿的 assist_hints 读取兼容继续保留，且版本变化或过期后自动清空。
+    legacy_model_info = {
+        "critic_shadow": {
+            "mode": "assist",
+            "status": "completed",
+            "visible_to_doctor": True,
+            "generated_revision": 1,
+            "assist_hints": [{"block_id": "b-summary-1", "verdict": "issue", "issue_types": ["semantic_conflict"], "note": "历史提示"}],
+        }
+    }
+    hints_rev1 = review._critic_hints({"status": "draft", "revision": 1, "model_info_json": legacy_model_info}, outdated=False)
+    assert len(hints_rev1) == 1 and hints_rev1[0]["verdict"] == "issue"
+    assert review._critic_hints({"status": "draft", "revision": 2, "model_info_json": legacy_model_info}, outdated=False) == []
+    assert review._critic_hints({"status": "draft", "revision": 1, "model_info_json": legacy_model_info}, outdated=True) == []
 
 
-def test_repair_triggers_only_on_hard_conflict(setup, monkeypatch):  # noqa: F811
+def test_hard_conflict_never_triggers_auto_repair(setup, monkeypatch):  # noqa: F811
     args, replies, calls = setup
     monkeypatch.setenv("MEDQC_MDT_CRITIC_MODE", "off")
-    # 构造硬冲突（缺失引文 F999）：应触发最多 1 次 repair。
+    # 构造证据缺失（F999）：主链绝不触发自动 repair，直接保留 evidence_stale 交给校验出口如实报告。
     replies["draft"]["summary"] = [{"text": "肌酐 142 μmol/L", "fact_ids": ["F999"]}]
-    replies["repair"] = {"patches": [{"block_id": "b-summary-1", "text": "肌酐 142 μmol/L", "fact_ids": ["L01"]}]}
     calls.clear()
-    d.run(setup)
+    out = d.run(setup)
     stages = [call[0] for call in calls]
-    assert stages.count("repair") == 1
+    assert stages.count("repair") == 0
+    assert stages.count("critic") == 0
+    assert out["content_json"]["summary"][0]["review_status"] == "evidence_stale"
 
 
 # ---------------------------------------------------------------------------

@@ -586,15 +586,8 @@ def test_stage2_strict_relink_exam_old_film_date_multiref_negation_and_repair_po
     assert checked["summary"][1]["review_status"] == "hard_conflict"
     assert checked["course"][0]["review_status"] != "hard_conflict"
     assert checked["diagnoses"][0]["review_status"] == "pending_review"
-
-    # 5. repair 候选池补全：待修句块缺少 F01 时，_repair_evidence_pool 须补入 F01 消除盲修
-    pool = pipeline._repair_evidence_pool(
-        [{"block_id": "b-summary-1", "text": "入院血压153/71mmHg", "fact_ids": ["F02"]}],
-        visible=facts,
-        questions=[],
-        tables=direct_tables(sources),
-    )
-    assert any(r["fact_id"] == "F01" for r in pool)
+    # 自动 repair 及其专属候选池已从主链移除
+    assert not hasattr(pipeline, "_repair_evidence_pool")
 
 
 def test_expanded_card_direct_output_for_dept_focus_evidence_and_diagnoses(monkeypatch):
@@ -759,3 +752,282 @@ def test_same_timestamp_multi_value_lab_card_projection_matches_by_fact_id():
     # 篡改半定量分级仍必须红灯拦截
     assert checked["key_findings"][1]["review_status"] == "hard_conflict"
     assert "number_unverified" in checked["key_findings"][1]["verification_issues"]
+
+
+def test_card_id_expansion_in_fact_ids_and_unknown_card_rejected(monkeypatch):
+    """MDT-SIMPLIFY-01 回归：conflict/rule_hints/extra_hints/dept_focus 在 fact_ids 中引用有效 LT/XT/PC/DX 卡时确定性展开到底层 fact_ids；未知/越界卡严格拒绝为 evidence_stale。"""
+    docs = [
+        {
+            "document_id": "D1",
+            "document_type": "daily_course_record",
+            "record_time": "2026-08-18 09:00:00",
+            "content": "右肺上叶结节术后。术后血象波动。",
+        }
+    ]
+    snap = build_snapshot(docs, {"admission_datetime": "2026-08-06 08:00:00"}, now=datetime(2026, 8, 19))
+    sources = SourceSet(
+        {"lab": "present", "exam": "empty", "drug_order": "empty"},
+        labs=[
+            _lab("h1", "血红蛋白", "128", "g/L", "2026-08-06T09:00:00", ref="115-150"),
+            _lab("h2", "血红蛋白", "104", "g/L", "2026-08-18T09:00:00", abn="L", ref="115-150"),
+            _lab("w1", "白细胞计数", "19.68", "*10^9/L", "2026-08-15T09:00:00", abn="H", ref="4-10"),
+        ],
+        exams=[],
+        orders=[],
+        binding_key="syn",
+    )
+    facts = [
+        {"fact_id": "F001", "document_id": "D1", "date": "2026-08-18", "category": "诊断", "quote": "右肺上叶结节术后"},
+        {"fact_id": "F002", "document_id": "D1", "date": "2026-08-18", "category": "病情变化", "quote": "术后血象波动"},
+    ]
+    seen_stages: list[str] = []
+
+    async def fake_gateway(stage, payload, identity, *, client, thinking=False, stats=None):
+        seen_stages.append(stage)
+        if stage == "draft":
+            kf_cards = payload["key_finding_cards"]
+            hb_cid = next(c["card_id"] for c in kf_cards if "血红蛋白" in c["text"])
+            wbc_cid = next(c["card_id"] for c in kf_cards if "白细胞" in c["text"])
+            return {
+                "title": {"text": "右肺上叶结节术后讨论", "fact_ids": ["DX01"]},
+                "summary": [{"text": "右肺上叶结节术后，术后血象波动", "fact_ids": ["F001", "F002"], "inferred": True}],
+                "course": [{"text": "术后血象波动", "fact_ids": ["F002"]}],
+                "diagnoses": [{"card_id": "DX01"}],
+                "key_findings": [{"card_id": hb_cid}, {"card_id": wbc_cid}],
+                "issues": [
+                    {
+                        "point_index": 1,
+                        "conflict": {"text": "术后血象波动需核对白细胞变化", "fact_ids": ["F002", wbc_cid]},
+                        "evidence": [{"card_id": wbc_cid}],
+                        "ask_departments": ["感染科"],
+                    }
+                ],
+                "extra_hints": [
+                    {"text": "血红蛋白呈下降趋势", "reason": "需关注贫血变化", "fact_ids": [hb_cid]},
+                    {"text": "引用不存在卡片应被拒收", "reason": "测试越界卡片", "fact_ids": ["LT99"]},
+                ],
+                "rule_hints": [
+                    {
+                        "rule": "R01",
+                        "applicable": True,
+                        "text": "血红蛋白下降需核对",
+                        "reason": "结合检验趋势复核",
+                        "fact_ids": [hb_cid],
+                    }
+                ],
+                "dept_focus": [
+                    {
+                        "dept": "感染科",
+                        "items": [{"check": "感染指标", "text": "白细胞计数明显升高", "fact_ids": [wbc_cid]}],
+                    }
+                ],
+            }
+        raise AssertionError(f"Unexpected stage: {stage}")
+
+    monkeypatch.setattr(pipeline, "call_json", fake_gateway)
+    monkeypatch.setenv("MEDQC_MDT_CRITIC_MODE", "assist")
+    out = asyncio.run(
+        pipeline.generate_draft(
+            snapshot=snap,
+            sources=sources,
+            prepared=SimpleNamespace(warnings=[], gaps=SimpleNamespace(qc=[], department_checklist=[])),
+            inputs={
+                "discussion_points": [{"text": "评估术后感染", "origin": "doctor"}],
+                "departments": ["感染科"],
+                "length": "standard",
+                "scene": "internal",
+            },
+            facts=facts,
+            nominations={"rules": [{"rule_id": "R01", "document_ids": ["D1"]}], "anomalies": []},
+            identity=object(),
+            client=object(),
+        )
+    )
+    assert seen_stages == ["draft"]
+    assert "repair" not in seen_stages and "critic" not in seen_stages
+    content = out["content_json"]
+    # 1. 有效 LT/DX 卡在 fact_ids 中展开为原始 F/L 编号，绝不留临时卡号也不报 evidence_stale
+    assert content["title"]["fact_ids"] == ["F001"]
+    assert content["title"]["review_status"] != "evidence_stale"
+    assert "L03" in content["issues"][0]["conflict"]["fact_ids"]
+    assert content["issues"][0]["conflict"]["review_status"] != "evidence_stale"
+    assert content["rule_hints"][0]["fact_ids"] == ["L01", "L02"]
+    assert content["rule_hints"][0]["review_status"] != "evidence_stale"
+    assert content["extra_hints"][0]["fact_ids"] == ["L01", "L02"]
+    assert content["extra_hints"][0]["review_status"] != "evidence_stale"
+    # 2. 不存在的 LT99 严禁展开或模糊补挂，必须保持 evidence_stale
+    assert content["extra_hints"][1]["fact_ids"] == ["LT99"]
+    assert content["extra_hints"][1]["review_status"] == "evidence_stale"
+
+
+def test_title_empty_fact_ids_deterministic_dx_binding_and_unmatched_rejected():
+    """MDT-SIMPLIFY-01 回归：标题缺 fact_ids 时仅按已装配诊断的精确完整诊断名关联；无法精确匹配时仍标 evidence_stale。"""
+    from app.services.mdt_material.draft import assemble
+
+    docs = [
+        {
+            "document_id": "D1",
+            "document_type": "admission_record",
+            "record_time": "2026-07-07 09:00:00",
+            "content": "急性胆囊炎；支气管扩张伴感染。",
+        }
+    ]
+    snap = build_snapshot(docs, {"admission_datetime": "2026-07-07 08:00:00"}, now=datetime(2026, 7, 10))
+    sources = SourceSet({"lab": "empty", "exam": "empty", "drug_order": "empty"}, labs=[], exams=[], orders=[], binding_key="syn")
+    facts = [
+        {"fact_id": "F001", "document_id": "D1", "date": "2026-07-07", "category": "诊断", "quote": "急性胆囊炎"},
+        {"fact_id": "F002", "document_id": "D1", "date": "2026-07-07", "category": "诊断", "quote": "支气管扩张伴感染"},
+    ]
+    base_raw = {
+        "summary": [{"text": "急性胆囊炎", "fact_ids": ["F001"]}],
+        "course": [{"text": "急性胆囊炎", "fact_ids": ["F001"]}],
+        "diagnoses": [
+            {"text": "急性胆囊炎", "fact_ids": ["F001"]},
+            {"text": "支气管扩张伴感染", "fact_ids": ["F002"]},
+        ],
+        "issues": [{"point_index": 1, "conflict": {"text": "手术时机评估", "fact_ids": ["F001"]}, "evidence": [{"text": "急性胆囊炎", "fact_ids": ["F001"]}], "ask_departments": []}],
+    }
+    inputs = {"discussion_points": [{"text": "评估手术时机", "origin": "doctor"}], "departments": [], "length": "standard"}
+
+    # 1. 标题包含完整诊断名但模型漏传 fact_ids → 确定性绑定 ['F001', 'F002']
+    d_matched = assemble({**base_raw, "title": {"text": "急性胆囊炎合并支气管扩张伴感染的手术时机评估", "fact_ids": []}}, inputs, {"rules": [], "anomalies": []}, {}, facts)
+    assert d_matched["title"]["fact_ids"] == ["F001", "F002"]
+    v_matched = validate_draft(d_matched, snapshot=snap, sources=sources, facts=facts, nominations={"rules": [], "anomalies": []})
+    assert v_matched["title"]["review_status"] != "evidence_stale"
+
+    # 2. 标题不含任何已装配完整诊断名且缺 fact_ids → 不模糊猜测，仍严格报 evidence_stale
+    d_unmatched = assemble({**base_raw, "title": {"text": "围术期多学科综合讨论", "fact_ids": []}}, inputs, {"rules": [], "anomalies": []}, {}, facts)
+    assert d_unmatched["title"]["fact_ids"] == []
+    v_unmatched = validate_draft(d_unmatched, snapshot=snap, sources=sources, facts=facts, nominations={"rules": [], "anomalies": []})
+    assert v_unmatched["title"]["review_status"] == "evidence_stale"
+
+
+def test_consultation_department_attribution_isolated_and_pc_card_in_evidence():
+    """MDT-SIMPLIFY-01 回归：会诊科室严格取自该篇会诊自身，不受正文中“遵他科会诊意见”干扰，无抬头时保持未知不从邻篇猜测。"""
+    from app.services.mdt_material.structured_projection import (
+        build_prior_consult_cards,
+        extract_consultation_department,
+    )
+
+    doc_resp = {
+        "document_id": "C1",
+        "document_type": "consultation_record",
+        "record_time": "2026-07-10 17:15:00",
+        "title": "故请呼吸内科会诊。呼吸与危重症医学科甲某副主任医师会诊查房",
+        "content": "故请呼吸内科会诊。呼吸与危重症医学科甲某副主任医师会诊查房：建议完善肺功能，7-14天复查胸部CT。",
+    }
+    doc_anes = {
+        "document_id": "C2",
+        "document_type": "consultation_record",
+        "record_time": "2026-07-10 17:24:00",
+        "title": "故请麻醉科会诊。麻醉科乙某主任医师会诊查房",
+        "content": "故请麻醉科会诊。麻醉科乙某主任医师会诊查房：建议目前暂停明日择期手术,氧疗,遵呼吸内科会诊意见治疗后复查胸片。",
+    }
+    doc_unknown = {
+        "document_id": "C3",
+        "document_type": "consultation_record",
+        "record_time": "2026-07-11 09:00:00",
+        "title": "会诊记录",
+        "content": "会诊意见：目前暂继续观察。",
+    }
+    doc_invite_prefix = {
+        "document_id": "C4",
+        "document_type": "consultation_record",
+        "record_time": "2026-08-06 10:00:00",
+        "title": "请呼吸与危重症医学科会诊",
+        "content": "请呼吸与危重症医学科甲某副主任医师会诊查房：可继续抗感染治疗。",
+    }
+    assert extract_consultation_department(doc_resp) == "呼吸与危重症医学科"
+    assert extract_consultation_department(doc_anes) == "麻醉科"
+    assert extract_consultation_department(doc_unknown) == ""
+    assert extract_consultation_department(doc_invite_prefix) == "呼吸与危重症医学科"
+
+    doc_depts = {d["document_id"]: extract_consultation_department(d) for d in (doc_resp, doc_anes, doc_unknown)}
+    facts = [
+        {"fact_id": "F01", "document_id": "C1", "date": "2026-07-10", "category": "会诊意见", "quote": "建议完善肺功能，7-14天复查胸部CT"},
+        {"fact_id": "F02", "document_id": "C2", "date": "2026-07-10", "category": "会诊意见", "quote": "建议目前暂停明日择期手术,氧疗,遵呼吸内科会诊意见治疗后复查胸片"},
+        {"fact_id": "F03", "document_id": "C3", "date": "2026-07-11", "category": "会诊意见", "quote": "目前暂继续观察"},
+    ]
+    pc_cards, _ = build_prior_consult_cards(facts, doc_depts=doc_depts)
+    assert len(pc_cards) == 3
+    c_anes = next(c for c in pc_cards if "F02" in c["fact_ids"])
+    c_resp = next(c for c in pc_cards if "F01" in c["fact_ids"])
+    c_unk = next(c for c in pc_cards if "F03" in c["fact_ids"])
+    assert c_anes["text"].startswith("2026-07-10 麻醉科会诊意见：")
+    assert c_resp["text"].startswith("2026-07-10 呼吸与危重症医学科会诊意见：")
+    assert c_unk["text"].startswith("2026-07-11 会诊意见：") and "麻醉科" not in c_unk["text"] and "呼吸" not in c_unk["text"]
+
+    # 麻醉科会诊直出卡用于 issues.evidence 时，因带明确“麻醉科会诊意见：”归属前缀且逐字匹配，按 pending_review 放行而非误判硬冲突。
+    snap = build_snapshot([doc_resp, doc_anes, doc_unknown], {"admission_datetime": "2026-07-07 08:00:00"}, now=datetime(2026, 7, 12))
+    sources = SourceSet({"lab": "empty", "exam": "empty", "drug_order": "empty"}, labs=[], exams=[], orders=[], binding_key="syn")
+    checked = validate_draft(
+        {
+            "prior_consults": [{"block_id": "b-pc-1", "text": c_anes["text"], "inferred": False, "fact_ids": c_anes["fact_ids"]}],
+            "issues": [
+                {
+                    "point_index": 1,
+                    "conflict": {"block_id": "b-is-1-conflict", "text": "手术时机待讨论", "inferred": True, "fact_ids": ["F02"]},
+                    "evidence": [{"block_id": "b-is-1-1", "text": c_anes["text"], "inferred": False, "fact_ids": c_anes["fact_ids"]}],
+                    "ask_departments": [],
+                }
+            ],
+        },
+        snapshot=snap,
+        sources=sources,
+        facts=facts,
+        nominations={"anomalies": [], "rules": []},
+    )
+    assert checked["prior_consults"][0]["review_status"] == "pending_review"
+    assert checked["issues"][0]["evidence"][0]["review_status"] == "pending_review"
+    assert "directive_unverified" not in checked["issues"][0]["evidence"][0]["verification_issues"]
+
+
+def test_retrospective_note_date_separated_from_event_date():
+    """MDT-SIMPLIFY-01 回归：补录/查房回顾文书中的点分日期（2026.7.15）与入院锚点事件均取真实事件日，防止被落款日 07-17 错移。"""
+    from datetime import date as dt_date
+    from app.services.mdt_material.extraction import _resolve_fact_date
+
+    content = (
+        "1.患者为70岁女性，起病急；"
+        "2.患者于入院前4+小时无明显诱因出现吐词不清伴口角歪斜，"
+        "急诊接入排除静脉溶栓禁忌后，于2026.7.15 09:39予以阿替普酶45mg行静脉溶栓，以脑梗死收入我科。"
+    )
+    q_adm = "入院前4+小时无明显诱因出现吐词不清伴口角歪斜"
+    q_tpa = "予以阿替普酶45mg行静脉溶栓"
+    d_adm = _resolve_fact_date(dt_date(2026, 7, 17), content, content.index(q_adm), q_adm, "病史", dt_date(2026, 7, 15))
+    d_tpa = _resolve_fact_date(dt_date(2026, 7, 17), content, content.index(q_tpa), q_tpa, "治疗用药", dt_date(2026, 7, 15))
+    assert d_adm == "2026-07-15"
+    assert d_tpa == "2026-07-15"
+
+    # 核验层同步验证：写真实发生日 2026-07-15 通过，错移成回顾落款日 2026-07-17 必须拦截！
+    docs = [
+        {
+            "document_id": "D_RETRO",
+            "document_type": "first_course_record",
+            "record_time": "2026-07-17 15:55:00",
+            "content": content,
+        }
+    ]
+    snap = build_snapshot(docs, {"admission_datetime": "2026-07-15 09:42:00"}, now=datetime(2026, 7, 20))
+    sources = SourceSet({"lab": "empty", "exam": "empty", "drug_order": "empty"}, labs=[], exams=[], orders=[], binding_key="syn")
+    facts = [
+        {"fact_id": "F01", "document_id": "D_RETRO", "date": "2026-07-15", "record_date": "2026-07-17", "category": "病史", "quote": q_adm},
+        {"fact_id": "F02", "document_id": "D_RETRO", "date": "2026-07-15", "record_date": "2026-07-17", "category": "治疗用药", "quote": q_tpa},
+    ]
+    checked = validate_draft(
+        {
+            "course": [
+                {"block_id": "b-course-ok", "text": "2026-07-15 入院前4+小时无明显诱因出现吐词不清伴口角歪斜", "inferred": False, "fact_ids": ["F01"]},
+                {"block_id": "b-course-shifted", "text": "2026-07-17 入院前4+小时无明显诱因出现吐词不清伴口角歪斜", "inferred": False, "fact_ids": ["F01"]},
+                {"block_id": "b-course-tpa-ok", "text": "2026-07-15 予以阿替普酶45mg行静脉溶栓", "inferred": False, "fact_ids": ["F02"]},
+            ]
+        },
+        snapshot=snap,
+        sources=sources,
+        facts=facts,
+        nominations={"anomalies": [], "rules": []},
+    )
+    assert checked["course"][0]["review_status"] != "hard_conflict"
+    assert checked["course"][1]["review_status"] == "hard_conflict"
+    assert "number_unverified" in checked["course"][1]["verification_issues"]
+    assert checked["course"][2]["review_status"] != "hard_conflict"

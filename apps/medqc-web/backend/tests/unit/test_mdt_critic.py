@@ -102,16 +102,34 @@ def test_shadow_critic_uses_unified_privacy_gate_and_preserves_full_evidence(set
     args["client"] = Client()
     monkeypatch.setattr(pipeline, "call_json", privacy.call_json)
 
-    out = asyncio.run(pipeline.generate_draft(**args, critic_shadow=True))
-    assert seen_critic_payloads, "影子 Critic 必须通过统一 call_json 触发"
+    # 主链 generate_draft 不再自动调用 Critic；独立调用 critic.run_shadow_critic 仍走统一隐私门禁。
+    out = asyncio.run(pipeline.generate_draft(**args))
+    assert "critic" not in (out["model_info_json"].get("stages") or {})
+    assert not seen_critic_payloads
+    shadow = asyncio.run(
+        critic.run_shadow_critic(
+            out["content_json"],
+            snapshot=args["snapshot"],
+            sources=args["sources"],
+            facts=args["facts"],
+            discussion_points=args["inputs"]["discussion_points"],
+            identity=args["identity"],
+            client=args["client"],
+            stats=out["model_info_json"],
+            call_fn=privacy.call_json,
+            generated_revision=1,
+            mode="shadow",
+        )
+    )
+    assert seen_critic_payloads, "独立影子 Critic 必须通过统一 call_json 触发"
     ev_ids = {ev["fact_id"] for ev in seen_critic_payloads[0]["evidence"]}
     assert {"F001", "F002", "F003", "F004", "F005"} <= ev_ids
-    shadow = out["model_info_json"]["critic_shadow"]
     assert shadow["mode"] == "shadow" and shadow["status"] == "completed"
     assert shadow["generated_revision"] == 1 and shadow["stale"] is False and shadow["content_hash"]
     assert "critic" in out["model_info_json"]["stages"]
 
     # S5：编辑正文后旧影子审校自动标记 stale_after_edit，不冒充当前修订已重审。
+    out["stats_json"]["critic_shadow"] = critic.compact_shadow_stats(shadow)
     ctx = SimpleNamespace(snapshot=args["snapshot"], sources=args["sources"])
     edited = apply_block(
         out["content_json"],
@@ -131,7 +149,6 @@ def test_shadow_critic_uses_unified_privacy_gate_and_preserves_full_evidence(set
 def test_shadow_critic_never_overrides_programmatic_error_or_upgrades_unverified(setup, monkeypatch):
     args, replies, calls = setup
     replies["draft"]["summary"] = [{"text": "改写后 Dose 50 mg", "fact_ids": ["F001"], "inferred": True}]
-    replies["repair"] = {"patches": []}
 
     async def gateway(stage, payload, identity, *, client, thinking=False, stats=None):
         calls.append((stage, thinking, payload))
@@ -151,10 +168,24 @@ def test_shadow_critic_never_overrides_programmatic_error_or_upgrades_unverified
         return replies.get(stage, {})
 
     monkeypatch.setattr(pipeline, "call_json", gateway)
-    out = asyncio.run(pipeline.generate_draft(**args, critic_shadow=True))
+    out = asyncio.run(pipeline.generate_draft(**args))
     summary = out["content_json"]["summary"][0]
     assert summary["verification_status"] == "number_unverified"
-    shadow = out["model_info_json"]["critic_shadow"]
+    shadow = asyncio.run(
+        critic.run_shadow_critic(
+            out["content_json"],
+            snapshot=args["snapshot"],
+            sources=args["sources"],
+            facts=args["facts"],
+            discussion_points=args["inputs"]["discussion_points"],
+            identity=args["identity"],
+            client=args["client"],
+            stats=out["model_info_json"],
+            call_fn=gateway,
+            generated_revision=1,
+            mode="shadow",
+        )
+    )
     assert shadow["override_blocked_blocks"] >= 1
     sim = critic.simulate_conservative_policy(out["content_json"], shadow)
     assert sim["summary"][0]["verification_status"] == "number_unverified"
@@ -225,8 +256,22 @@ def test_shadow_critic_fail_closed_on_faults_and_malformed_payloads(
         }
 
     monkeypatch.setattr(pipeline, "call_json", gateway)
-    out = asyncio.run(pipeline.generate_draft(**args, critic_shadow=True))
-    shadow = out["model_info_json"]["critic_shadow"]
+    out = asyncio.run(pipeline.generate_draft(**args))
+    shadow = asyncio.run(
+        critic.run_shadow_critic(
+            out["content_json"],
+            snapshot=args["snapshot"],
+            sources=args["sources"],
+            facts=args["facts"],
+            discussion_points=args["inputs"]["discussion_points"],
+            identity=args["identity"],
+            client=args["client"],
+            stats=out["model_info_json"],
+            call_fn=gateway,
+            generated_revision=1,
+            mode="shadow",
+        )
+    )
     assert shadow["status"] == expected_status
     # 影子模式不改写已通过草稿；但记录与保守策略模拟均 fail-closed 为 uncertain/wording_unverified。
     assert out["content_json"]["summary"][0]["verification_status"] == "verified"
@@ -239,7 +284,6 @@ def test_shadow_critic_fail_closed_on_faults_and_malformed_payloads(
 def test_shadow_critic_propagates_generation_revoked_and_rejects_incomplete_evidence(setup, monkeypatch):
     args, replies, _ = setup
     replies["draft"]["summary"] = [{"text": "Dose 10 mg", "fact_ids": ["F001", "F999"], "inferred": False}]
-    replies["repair"] = {"patches": []}
 
     # S4：缺失 F999 时，即使模型返回 supported 或引用 F999，一律按 uncertain 收口。
     async def gateway_missing_ev(stage, payload, identity, *, client, thinking=False, stats=None):
@@ -259,8 +303,23 @@ def test_shadow_critic_propagates_generation_revoked_and_rejects_incomplete_evid
         }
 
     monkeypatch.setattr(pipeline, "call_json", gateway_missing_ev)
-    out = asyncio.run(pipeline.generate_draft(**args, critic_shadow=True))
-    item = next(r for r in out["model_info_json"]["critic_shadow"]["items"] if r["block_id"] == "b-summary-1")
+    out = asyncio.run(pipeline.generate_draft(**args))
+    shadow_missing = asyncio.run(
+        critic.run_shadow_critic(
+            out["content_json"],
+            snapshot=args["snapshot"],
+            sources=args["sources"],
+            facts=args["facts"],
+            discussion_points=args["inputs"]["discussion_points"],
+            identity=args["identity"],
+            client=args["client"],
+            stats=out["model_info_json"],
+            call_fn=gateway_missing_ev,
+            generated_revision=1,
+            mode="shadow",
+        )
+    )
+    item = next(r for r in shadow_missing["items"] if r["block_id"] == "b-summary-1")
     assert item["evidence_complete"] is False
     assert item["verdict"] == "uncertain" and item["reason_code"] == "critic_ref_out_of_scope"
 
@@ -287,9 +346,22 @@ def test_shadow_critic_propagates_generation_revoked_and_rejects_incomplete_evid
             raise privacy.GenerationRevoked("revoked")
         return replies.get(stage, {})
 
-    monkeypatch.setattr(pipeline, "call_json", gateway_revoked)
     with pytest.raises(privacy.GenerationRevoked):
-        asyncio.run(pipeline.generate_draft(**args, critic_shadow=True))
+        asyncio.run(
+            critic.run_shadow_critic(
+                out["content_json"],
+                snapshot=args["snapshot"],
+                sources=args["sources"],
+                facts=args["facts"],
+                discussion_points=args["inputs"]["discussion_points"],
+                identity=args["identity"],
+                client=args["client"],
+                stats=out["model_info_json"],
+                call_fn=gateway_revoked,
+                generated_revision=1,
+                mode="shadow",
+            )
+        )
 
 
 def test_shadow_critic_marks_budget_overflow_uncertain_without_truncating_evidence(setup, monkeypatch):
@@ -304,15 +376,23 @@ def test_shadow_critic_marks_budget_overflow_uncertain_without_truncating_eviden
         return replies.get(stage, {})
 
     monkeypatch.setattr(pipeline, "call_json", gateway)
-    orig = critic.run_shadow_critic
-
-    async def tight(*a, **kw):
-        kw["max_batch_chars"] = 10
-        return await orig(*a, **kw)
-
-    monkeypatch.setattr(pipeline, "run_shadow_critic", tight)
-    out = asyncio.run(pipeline.generate_draft(**args, critic_shadow=True))
-    shadow = out["model_info_json"]["critic_shadow"]
+    out = asyncio.run(pipeline.generate_draft(**args))
+    shadow = asyncio.run(
+        critic.run_shadow_critic(
+            out["content_json"],
+            snapshot=args["snapshot"],
+            sources=args["sources"],
+            facts=args["facts"],
+            discussion_points=args["inputs"]["discussion_points"],
+            identity=args["identity"],
+            client=args["client"],
+            stats=out["model_info_json"],
+            call_fn=gateway,
+            generated_revision=1,
+            mode="shadow",
+            max_batch_chars=10,
+        )
+    )
     assert not called
     assert shadow["budget_overflow_blocks"] >= 1
     assert shadow["status"] == "partial"
@@ -345,11 +425,25 @@ def test_shadow_critic_escalates_soft_review_block_on_directive_in_simulation(se
         return {"reviews": reviews}
 
     monkeypatch.setattr(pipeline, "call_json", gateway)
-    out = asyncio.run(pipeline.generate_draft(**args, critic_shadow=True))
+    out = asyncio.run(pipeline.generate_draft(**args))
     # F6：即便没有 Critic 干预，两条未逐字命中的自由改写已由正向证据门标为 wording_unverified。
     assert out["content_json"]["summary"][0]["verification_status"] == "wording_unverified"
     assert out["content_json"]["summary"][1]["verification_status"] == "wording_unverified"
-    shadow = out["model_info_json"]["critic_shadow"]
+    shadow = asyncio.run(
+        critic.run_shadow_critic(
+            out["content_json"],
+            snapshot=args["snapshot"],
+            sources=args["sources"],
+            facts=args["facts"],
+            discussion_points=args["inputs"]["discussion_points"],
+            identity=args["identity"],
+            client=args["client"],
+            stats=out["model_info_json"],
+            call_fn=gateway,
+            generated_revision=1,
+            mode="shadow",
+        )
+    )
     assert shadow["directive_hits"] == 1 and shadow["conflict_hits"] == 1
     sim = critic.simulate_conservative_policy(out["content_json"], shadow)
     assert sim["summary"][0]["verification_status"] == "directive_unverified"
