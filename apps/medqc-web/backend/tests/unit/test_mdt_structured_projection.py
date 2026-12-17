@@ -595,3 +595,121 @@ def test_stage2_strict_relink_exam_old_film_date_multiref_negation_and_repair_po
         tables=direct_tables(sources),
     )
     assert any(r["fact_id"] == "F01" for r in pool)
+
+
+def test_expanded_card_direct_output_for_dept_focus_evidence_and_diagnoses(monkeypatch):
+    """扩展卡片直出：dept_focus / issues.evidence / diagnoses 支持 card_id，且跨清单错选卡片必须严格拒收。"""
+    from app.services.mdt_material.draft import add_focus
+    from app.services.mdt_material.structured_projection import build_diagnosis_cards
+
+    # 1. DX 诊断卡拆分复合诊断（含连续两位数序号 10.xx11.yy）不劈断数字、不吞并且过滤碎词
+    dx_cards, dx_map = build_diagnosis_cards(
+        [
+            {"fact_id": "F01", "category": "诊断", "quote": "高血压病；糖尿病"},
+            {"fact_id": "F02", "category": "诊断", "quote": "遂以"},
+            {"fact_id": "F03", "category": "诊断", "quote": "10.高乳酸血症11.高脂血症12.轻度贫血"},
+        ]
+    )
+    assert [c["text"] for c in dx_cards] == ["高血压病", "糖尿病", "高乳酸血症", "高脂血症", "轻度贫血"]
+    assert dx_map["DX02"]["fact_ids"] == ["F01"]
+    assert dx_map["DX03"]["fact_ids"] == ["F03"]
+
+    # 2. dept_focus 跨清单错选 card_id 必须被 allowed_refs 严格拦截
+    draft_stub = {"dept_focus": [{"dept": "呼吸内科", "items": []}]}
+    card_map = {
+        "LT01": {"card_id": "LT01", "text": "2026-08-15 白细胞计数 19.68×10^9/L", "fact_ids": ["L01"]},
+        "XT01": {"card_id": "XT01", "text": "2026-08-15 胸部CT：双肺支扩伴感染。", "fact_ids": ["X01"]},
+    }
+    add_focus(
+        draft_stub,
+        {
+            "dept_focus": [
+                {
+                    "dept": "呼吸内科",
+                    "items": [
+                        {"check": "胸部影像", "card_id": "LT01"},  # 错选检验卡给影像项 -> 必须拒收
+                        {"check": "胸部影像", "card_id": "XT01"},  # 合法影像卡 -> 接受
+                    ],
+                }
+            ]
+        },
+        {"呼吸内科": ["胸部影像"]},
+        focus_matches={("呼吸内科", "胸部影像"): ["X01"]},
+        card_map=card_map,
+    )
+    assert len(draft_stub["dept_focus"][0]["items"]) == 1
+    assert draft_stub["dept_focus"][0]["items"][0]["fact_ids"] == ["X01"]
+
+    # 3. 端到端管线：diagnoses / key_findings / issues.evidence / dept_focus 全链路选卡直出零硬冲突
+    docs = [
+        {
+            "document_id": "D1",
+            "document_type": "daily_course_record",
+            "record_time": "2026-08-15 09:00:00",
+            "content": "社区获得性肺炎。感染指标监测。",
+        }
+    ]
+    snap = build_snapshot(docs, {"admission_datetime": "2026-08-14 08:00:00"}, now=datetime(2026, 8, 16))
+    sources = SourceSet(
+        {"lab": "present", "exam": "present", "drug_order": "empty"},
+        labs=[_lab("w1", "白细胞计数", "19.68", "×10^9/L", "2026-08-15T08:00:00", abn="H", ref="3.5-9.5")],
+        exams=[_exam("x1", "胸部CT", "双肺炎症吸收。", "2026-08-15T10:00:00")],
+        orders=[],
+        binding_key="syn",
+    )
+    facts = [
+        {"fact_id": "F001", "document_id": "D1", "date": "2026-08-15", "category": "诊断", "quote": "社区获得性肺炎"},
+        {"fact_id": "F002", "document_id": "D1", "date": "2026-08-15", "category": "病程", "quote": "感染指标监测"},
+    ]
+
+    async def fake_gateway(stage, payload, identity, *, client, thinking=False, stats=None):
+        if stage == "draft":
+            assert "diagnosis_cards" in payload
+            assert "checklist_cards" in payload
+            return {
+                "title": {"text": "社区获得性肺炎MDT讨论", "fact_ids": ["F001"]},
+                "summary": [{"text": "社区获得性肺炎感染指标升高，评估抗感染方案。", "fact_ids": ["F001", "F002"], "inferred": True}],
+                "course": [{"text": "感染指标监测", "fact_ids": ["F002"]}],
+                "diagnoses": [{"card_id": "DX01"}],
+                "key_findings": [{"card_id": "LT01"}, {"card_id": "XT01"}],
+                "issues": [
+                    {
+                        "point_index": 1,
+                        "conflict": {"text": "抗感染疗程评估", "fact_ids": ["F001"]},
+                        "evidence": [{"card_id": "LT01"}, {"card_id": "XT01"}],
+                        "ask_departments": ["呼吸内科"],
+                    }
+                ],
+                "dept_focus": [
+                    {
+                        "dept": "呼吸内科",
+                        "items": [{"check": "胸部影像", "card_id": "XT01"}],
+                    }
+                ],
+            }
+        raise AssertionError(f"Unexpected stage: {stage}")
+
+    monkeypatch.setattr(pipeline, "call_json", fake_gateway)
+    out = asyncio.run(
+        pipeline.generate_draft(
+            snapshot=snap,
+            sources=sources,
+            prepared=SimpleNamespace(warnings=[], gaps=SimpleNamespace(qc=[], department_checklist=[])),
+            inputs={
+                "discussion_points": [{"text": "评估抗感染方案", "origin": "doctor"}],
+                "departments": ["呼吸内科"],
+                "length": "standard",
+                "scene": "internal",
+            },
+            facts=facts,
+            nominations={"rules": [], "anomalies": []},
+            identity=object(),
+            client=object(),
+        )
+    )
+    content = out["content_json"]
+    assert content["diagnoses"][0]["text"] == "社区获得性肺炎"
+    assert all(ev["provenance"] == "structured" and ev["review_status"] == "data_consistent" for ev in content["issues"][0]["evidence"])
+    assert content["dept_focus"][0]["items"][0]["provenance"] == "structured"
+    assert content["dept_focus"][0]["items"][0]["review_status"] == "data_consistent"
+    assert out["stats_json"]["review_status_counts"].get("hard_conflict", 0) == 0

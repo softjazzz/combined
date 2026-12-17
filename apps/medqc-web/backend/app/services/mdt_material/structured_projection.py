@@ -369,6 +369,62 @@ def build_prior_consult_cards(
     return cards, {card["card_id"]: card for card in cards}
 
 
+_DX_SPLIT_RE = re.compile(r"[；;\n]+|(?<=\S)(?<!\d)\s*(?=\d{1,2}[、.．]\s*[\u4e00-\u9fff])")
+_DX_LEADING_NUM_RE = re.compile(r"^[（(]?\d{1,2}[）)、.．]\s*")
+_DX_PREFIX_RE = re.compile(
+    r"^(?:(?:既有|初步|入院|出院|修正|补充|主要|其他|待排|拟|临床)?诊断[:：]?|"
+    r"(?:已确诊|确诊|拟诊|疑诊|待排|考虑)[:：]?|[（(]?\d+[）).、．]\s*)+"
+)
+_DX_DANGLING_RE = re.compile(r"(?:为|是|的|及|与|和|、|：|:|，|,|；|;)$")
+_DX_CONNECTIVE_RE = re.compile(
+    r"^(?:遂以|予以|加以|故以|并以|从而|因此|故拟|遂拟|拟行|拟予|考虑|建议|提示|以及|或者)$"
+)
+
+
+def _dx_norm_key(text: str) -> str:
+    compact = "".join(str(text or "").split())
+    compact = _DX_PREFIX_RE.sub("", compact)
+    return compact.strip("。.;；，,、:：（）()\"' ").lower()
+
+
+def build_diagnosis_cards(facts: list[dict], *, max_cards: int = 30) -> tuple[list[dict], dict[str, dict]]:
+    """将 category=='诊断' 的病历事实拆分为原子诊断直出卡（DX01..DXnn），逐子项去重且不吞并复合诊断。"""
+    cards: list[dict] = []
+    seen_norms: list[str] = []
+    for fact in facts or ():
+        if not isinstance(fact, dict) or fact.get("category") != "诊断" or not fact.get("fact_id"):
+            continue
+        raw_q = clean_text(str(fact.get("quote") or ""))
+        if not raw_q:
+            continue
+        parts = [p.strip() for p in _DX_SPLIT_RE.split(raw_q) if p.strip()]
+        if not parts:
+            continue
+        for part in parts:
+            clean_part = _DX_LEADING_NUM_RE.sub("", part).strip()
+            stripped = clean_part.rstrip("。.")
+            if len(stripped) < 2 or _DX_DANGLING_RE.search(stripped) or _DX_CONNECTIVE_RE.fullmatch(stripped):
+                continue
+            norm = _dx_norm_key(clean_part)
+            if len(norm) < 2:
+                continue
+            # 仅当已有诊断完整包含当前候选时视为重复，绝不反向吞并较长诊断。
+            if norm in seen_norms or (len(norm) >= 3 and any(norm in ex for ex in seen_norms)):
+                continue
+            seen_norms.append(norm)
+            cards.append(
+                {
+                    "card_id": f"DX{len(cards) + 1:02d}",
+                    "kind": "diagnosis",
+                    "text": clean_part,
+                    "fact_ids": [str(fact["fact_id"])],
+                }
+            )
+            if len(cards) >= max_cards:
+                return cards, {c["card_id"]: c for c in cards}
+    return cards, {c["card_id"]: c for c in cards}
+
+
 def matches_structured_card_projection(text: str, refs: Iterable[object]) -> bool:
     """确定性核对句块文本是否与所引结构化行的标准趋势/检查直出模板逐字一致。
 
