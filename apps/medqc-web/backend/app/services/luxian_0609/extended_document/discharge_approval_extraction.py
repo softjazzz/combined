@@ -56,14 +56,19 @@ _DISCHARGE_DISPOSITION_PATTERN = re.compile(
     r"|(?:安排|办理|予以|予|拟|可)\s*(?:今日|今天|当日|明日|明天|带药|办理|行|予|于(?:今日|明日))?\s*(?:带药\s*)?"
     r"|(?:今日|今天|当日|明日|明天)\s*(?:即|可|拟)?\s*(?:带药\s*)?"
     r"|(?:换药|拆线|拔管)\s*后\s*"
-    r")(?:出院|离院)(?!\s*(?:后|医嘱|用药|带药|指导|注意事项|诊断|随访|复查|指征))"
+    r")(?:出院|离院)(?!\s*(?:后|医嘱|用药|带药|指导|注意事项|诊断|随访|复查|指征|条件|标准))"
 )
 _DISCHARGE_NEGATION_GUARD_PATTERN = re.compile(
-    r"(?:暂?不(?:同意|批准|准许|准予|允许|许可|建议|考虑|宜|能|予|办理|安排)"
-    r"|未(?:同意|批准|准许|准予|允许|许可|达(?:到)?)"
-    r"|尚未(?:达到|同意|批准|满足)"
-    r"|暂缓|拒绝|否定|不宜|不可|不予)"
-    r"[^。！？!?；;\n]{0,16}(?:出院|离院)"
+    r"(?:"
+    r"(?:暂?不(?:同意|批准|准许|准予|允许|许可|建议|考虑|适合|适宜|宜|能|可|可行|具备|符合|满足|予|予以|办理|安排|支持|赞成|主张|行)"
+    r"|未(?:同意|批准|准许|准予|允许|许可|达(?:到)?|满足|具备|符合|考虑|建议|予|安排|办理)"
+    r"|尚(?:未|不)(?:达到|达|同意|批准|满足|具备|适合|适宜|宜|能|可|符合)"
+    r"|暂(?:缓|停|不|无|未)"
+    r"|(?:无|缺乏|缺少)(?:明显)?(?:出院|离院)(?:指征|条件|标准)"
+    r"|拒绝|反对|否定|推迟|延迟|延期|延后|取消|撤回|收回|不宜|不可|不能|不予|不适合|不适宜)"
+    r"[^，,。！？!?；;\n]{0,16}(?:出院|离院)"
+    r"|(?:不|未|勿|莫|禁|非)(?:予|宜|可|能|再)?(?:出院|离院)"
+    r")"
 )
 _DISCHARGE_CONDITION_OR_TENTATIVE_GUARD_PATTERN = re.compile(
     r"(?:"
@@ -71,40 +76,150 @@ _DISCHARGE_CONDITION_OR_TENTATIVE_GUARD_PATTERN = re.compile(
     r"[^。！？!?；;\n]{0,20}(?:可|拟|考虑|决定|办理|安排|予|再)?[^。！？!?；;\n]{0,8}(?:出院|离院)"
     r"|(?:决定|评估|考虑)是否[^。！？!?；;\n]{0,8}(?:出院|离院)"
     r"|可考虑[^。！？!?；;\n]{0,6}(?:出院|离院)"
-    r"|(?:拟|计划|准备)[^。！？!?；;\n]{0,8}(?:择期|后续|评估|视情况|再决定)[^。！？!?；;\n]{0,8}(?:出院|离院)"
+    r"|(?:拟|计划|准备)[^。！？!?；;\n]{0,8}(?:择期|近日|近期|后续|评估|视情况|再决定)[^。！？!?；;\n]{0,8}(?:出院|离院)"
+    r"|(?:计划|准备)[^，,。！？!?；;\n]{0,6}(?:出院|离院)"
     r")"
 )
-_NON_SENIOR_DISPOSITION_SUBJECT_PATTERN = re.compile(
-    r"(?:(?:患者|家属|患方|病人)(?:及家属)?\s*(?:要求|申请|提出|希望|欲)"
-    r"|(?:住院医师|经治医师|管床医师|值班医师|实习医师|规培医师))"
+_SENIOR_SUBJECT_PATTERN = re.compile(
+    r"(?:上级医[师生]|主任医[师生]|副主任医[师生]|主任|副主任|主治医[师生]|主治)"
 )
+_JUNIOR_PHYSICIAN_SUBJECT_PATTERN = re.compile(
+    r"(?:住院医[师生]|规培医[师生]|规培生|实习医[师生]|实习生|进修医[师生]|"
+    r"值班医[师生]|经治医[师生]|管床医[师生]|助理医[师生]|见习医[师生])"
+)
+_FAMILY_SUBJECT_PATTERN = re.compile(
+    r"(?<![向与同对跟给嘱及和])(?<!告知)(?<!告之)(?<!交代)(?<!交待)(?<!通知)(?<!建议)"
+    r"(?:(?:患者|病人|患儿)?(?:及|与|和)?(?:家属|患方))"
+)
+_PATIENT_AGENCY_SUBJECT_PATTERN = re.compile(
+    r"(?<![向与同对跟给嘱])(?<!告知)(?<!告之)(?<!交代)(?<!交待)(?<!通知)(?<!建议)"
+    r"(?:患者|病人|患儿)(?:本人)?"
+    r"[^，,；;。！？!?\n]{0,6}?"
+    r"(?:同意|批准|准许|要求|申请|提出|希望|欲|拟|计划|准备|打算|决定|表示|坚持|执意|自愿|自行|签字|商议|商量|强烈|愿意)"
+)
+_PATIENT_OR_FAMILY_SPEAKER_PATTERN = re.compile(
+    r"(?:患者|病人|患儿|家属|患方)"
+)
+_SPEAKER_COLON_PATTERN = re.compile(r"(?<!\d)[:：](?!\d)")
+_CLAUSE_SPLIT_PATTERN = re.compile(r"[，,]+")
+_EXPLICIT_AUTH_VERB_PATTERN = re.compile(
+    r"(?:同意|批准|准许|准予|允许|许可|可|予以|予|办理|安排|指示)"
+)
+
+
+def _last_non_senior_subject_end(
+    prefix: str,
+    *,
+    full_clause_upto_end: str | None = None,
+    include_colon_speaker: bool = True,
+) -> int | None:
+    """返回分句前缀中最后一个非上级主体（下级医师、家属/患方或主动意愿患者）的结束位置。"""
+    last_end: int | None = None
+    for pattern in (
+        _JUNIOR_PHYSICIAN_SUBJECT_PATTERN,
+        _FAMILY_SUBJECT_PATTERN,
+        _PATIENT_AGENCY_SUBJECT_PATTERN,
+    ):
+        for m in pattern.finditer(prefix):
+            if last_end is None or m.end() > last_end:
+                last_end = m.end()
+    # 当“患者/病人”紧接在处置动词之前（如“患者同意今日出院”“患者拟明日出院”），
+    # 动词本身位于匹配片段头部，须结合完整分句识别患方主动主体（不误伤“主任医师同意患者今日出院”等宾语位）。
+    if full_clause_upto_end is not None:
+        prefix_len = len(prefix)
+        for m in _PATIENT_AGENCY_SUBJECT_PATTERN.finditer(full_clause_upto_end):
+            if m.start() < prefix_len:
+                subject_end = min(m.end(), prefix_len)
+                if last_end is None or subject_end > last_end:
+                    last_end = subject_end
+    if include_colon_speaker:
+        colons = list(_SPEAKER_COLON_PATTERN.finditer(prefix))
+        if colons:
+            last_colon = colons[-1]
+            prev_end = colons[-2].end() if len(colons) >= 2 else 0
+            speaker_seg = prefix[prev_end : last_colon.start()]
+            if (
+                (_JUNIOR_PHYSICIAN_SUBJECT_PATTERN.search(speaker_seg) or _PATIENT_OR_FAMILY_SPEAKER_PATTERN.search(speaker_seg))
+                and not _SENIOR_SUBJECT_PATTERN.search(speaker_seg)
+            ):
+                if last_end is None or last_colon.end() > last_end:
+                    last_end = last_colon.end()
+    return last_end
+
+
+def _prefix_has_unoverridden_non_senior_subject(
+    prefix: str, *, full_clause_upto_end: str | None = None
+) -> bool:
+    """判断前缀中的非上级主体是否未被后续出现的上级医师称谓覆盖。"""
+    non_senior_end = _last_non_senior_subject_end(
+        prefix,
+        full_clause_upto_end=full_clause_upto_end,
+        include_colon_speaker=True,
+    )
+    if non_senior_end is None:
+        return False
+    return _SENIOR_SUBJECT_PATTERN.search(prefix[non_senior_end:]) is None
 
 
 def has_affirmative_discharge_disposition(text: str) -> bool:
-    """核验文本中至少存在一个非否定、非条件/暂定计划且非纯患方/非上级主体的明确出院处置分句。"""
+    """核验文本中至少存在一个非否定、非条件/暂定计划且非患方/下级医师主体的明确出院处置分句。"""
     if not text or not text.strip():
         return False
     for sentence in _QUOTE_SENTENCE_SPLIT.split(text):
         cleaned = sentence.strip()
         if not cleaned or ("出院" not in cleaned and "离院" not in cleaned):
             continue
-        if _DISCHARGE_NEGATION_GUARD_PATTERN.search(cleaned):
-            continue
         if _DISCHARGE_CONDITION_OR_TENTATIVE_GUARD_PATTERN.search(cleaned):
             continue
-        for match in _DISCHARGE_DISPOSITION_PATTERN.finditer(cleaned):
-            # 同一逗号/冒号分句内，若紧邻处置前的直接主体为患方要求或非上级医师且其后未出现上级医师称谓，拒绝放行。
-            clause_start = max(
-                (cleaned.rfind(sep, 0, match.start()) for sep in ("，", ",", "：", ":")),
-                default=-1,
-            ) + 1
-            local_prefix = cleaned[clause_start : match.start()]
-            non_senior_matches = tuple(_NON_SENIOR_DISPOSITION_SUBJECT_PATTERN.finditer(local_prefix))
-            if non_senior_matches:
-                tail_after_subject = local_prefix[non_senior_matches[-1].end() :]
-                if not _SENIOR_ROLE_PATTERN.search(tail_after_subject):
+        sentence_has_senior = False
+        sentence_non_senior_speaker = False
+        clauses = _CLAUSE_SPLIT_PATTERN.split(cleaned)
+        for clause_idx, raw_clause in enumerate(clauses):
+            clause = raw_clause.strip()
+            if not clause:
+                continue
+            # 追踪句首冒号说话人（如“住院医师：病情平稳，拟明日出院”或“主任查房：病情平稳，可予办理出院”）
+            if clause_idx == 0:
+                first_colons = list(_SPEAKER_COLON_PATTERN.finditer(clause))
+                if first_colons:
+                    speaker_head = clause[: first_colons[-1].start()]
+                    if _prefix_has_unoverridden_non_senior_subject(speaker_head + "："):
+                        sentence_non_senior_speaker = True
+                    elif _SENIOR_SUBJECT_PATTERN.search(speaker_head):
+                        sentence_has_senior = True
+            has_discharge_word = ("出院" in clause) or ("离院" in clause)
+            if has_discharge_word and not _DISCHARGE_NEGATION_GUARD_PATTERN.search(clause):
+                for match in _DISCHARGE_DISPOSITION_PATTERN.finditer(clause):
+                    local_prefix = clause[: match.start()]
+                    # 分句级主体归属：若本处置分句内的直接主体为下级医师、家属/患方或患方主动意见且无上级称谓覆盖，拒绝放行。
+                    if _prefix_has_unoverridden_non_senior_subject(
+                        local_prefix, full_clause_upto_end=clause[: match.end()]
+                    ):
+                        continue
+                    # 句首说话人为下级医师/患方时，后续分句若未重新出现上级医师主体，同样拒绝放行。
+                    if sentence_non_senior_speaker and not _SENIOR_SUBJECT_PATTERN.search(local_prefix):
+                        continue
+                    # 裸“拟...出院”缺乏明确授权动词且全句无上级医师身份支撑时，视为暂定计划拒绝放行。
+                    matched_span = match.group(0)
+                    if (
+                        "拟" in matched_span
+                        and not _EXPLICIT_AUTH_VERB_PATTERN.search(clause[: match.end()])
+                        and not (sentence_has_senior or _SENIOR_SUBJECT_PATTERN.search(local_prefix))
+                    ):
+                        continue
+                    return True
+            # 更新跨逗号分句的上下文主体状态（非出院前导分句，如“主任医师查房，指示病情好转，准予今日出院”或“住院医师查房，拟明日出院”）
+            if _JUNIOR_PHYSICIAN_SUBJECT_PATTERN.search(clause):
+                last_junior = list(_JUNIOR_PHYSICIAN_SUBJECT_PATTERN.finditer(clause))[-1]
+                if not _SENIOR_SUBJECT_PATTERN.search(clause[last_junior.end() :]):
+                    sentence_non_senior_speaker = True
+                    sentence_has_senior = False
                     continue
-            return True
+            if _SENIOR_SUBJECT_PATTERN.search(clause):
+                last_senior = list(_SENIOR_SUBJECT_PATTERN.finditer(clause))[-1]
+                if not _prefix_has_unoverridden_non_senior_subject(clause[last_senior.end() :]):
+                    sentence_has_senior = True
+                    sentence_non_senior_speaker = False
     return False
 
 

@@ -316,6 +316,7 @@ def _project_saved_partial_record(
             preserved_model_diag = _safe_preserved_model_failure_diagnostics(
                 failure_status=failure_status,
                 item=raw_failure,
+                expected_rule_id=rule_id,
             )
             if preserved_diag or preserved_model_diag:
                 if failure_reason.strip():

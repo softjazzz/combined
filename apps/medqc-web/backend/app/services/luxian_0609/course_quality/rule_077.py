@@ -153,6 +153,123 @@ _STRUCTURED_DIFFERENTIAL_FIELDS = (
     "differential_diagnoses",
     "differential_diagnosis_content",
 )
+_DIFF_EMPTY_OR_NEGATION_PLACEHOLDER_RE = re.compile(
+    r"^(?:无|暂无|无特殊|无需鉴别|诊断明确(?:[，,、；;。]?无需鉴别)?|略|不详|未见|否认|无鉴别诊断)$"
+)
+_DIFF_NEGATION_CUE_RE = re.compile(r"(?:无|未见|否认|排除|除外|不考虑|非|无需)")
+_DIFF_LATERALITY_RE = re.compile(r"(左侧?|右侧?|双侧?)")
+_DIFF_LIST_INDEX_RE = re.compile(r"(?:^|[\s，,、；;。\n])(?:\(\d{1,2}\)|（\d{1,2}）|\d{1,2}[、.．)）])")
+_DIFF_MEASUREMENT_RE = re.compile(
+    r"\d+(?:\.\d+)?\s*(?:mg|g|kg|ug|μg|ml|l|u|iu|mmol|mmhg|kpa|cm|mm|℃|%|次/分|次/日|天|日|小时|h|周|月|年|岁|级|期|型|度)",
+    re.IGNORECASE,
+)
+_DIFF_NON_WORD_RE = re.compile(r"[\s，,。；;：:、！？!?（）()【】\[\]《》“”\"'·\-—~～/／+＋|｜.．]+")
+_DIFF_ITEM_SPLIT_RE = re.compile(r"(?:[；;\n]+|(?:\d{1,2}\s*[、.．)）]))")
+_DIFF_GENERIC_MODIFIERS = (
+    "急性", "慢性", "亚急性", "原发性", "继发性", "特发性",
+    "疑似", "考虑", "待排", "待查", "可能", "除外", "排除",
+    "鉴别诊断", "鉴别", "诊断", "合并", "伴发",
+)
+
+
+def _normalize_differential_compact(text: str) -> str:
+    cleaned = _DIFF_LIST_INDEX_RE.sub(" ", clean_text(text))
+    return _DIFF_NON_WORD_RE.sub("", cleaned).lower()
+
+
+def _extract_differential_item_heads(text: str) -> tuple[str, ...]:
+    """提取鉴别诊断条目核心名称，用于无序多条目兼容性比对。"""
+    normalized = clean_text(text)
+    if not normalized:
+        return ()
+    raw_items: list[str] = []
+    for part in _DIFF_ITEM_SPLIT_RE.split(normalized):
+        chunk = part.strip(" ，,、；;。:：")
+        if not chunk:
+            continue
+        head = re.split(r"[:：]", chunk, maxsplit=1)[0].strip()
+        for sub in re.split(r"[、，,]", head):
+            compact = _normalize_differential_compact(sub)
+            if compact:
+                raw_items.append(compact)
+    return tuple(dict.fromkeys(raw_items))
+
+
+def _strip_generic_diff_modifiers(term: str) -> str:
+    stem = term
+    for mod in _DIFF_GENERIC_MODIFIERS:
+        stem = stem.replace(mod, "")
+    return stem
+
+
+def _local_structured_text_conflicts(structured: str, narrative: str) -> bool:
+    """结构化与正文显式「鉴别诊断」栏目的本地冲突判定（与 PR #215 口径一致，无共享模块时独立生效）。"""
+    s_norm = _normalize_differential_compact(structured)
+    n_norm = _normalize_differential_compact(narrative)
+    if not s_norm or not n_norm:
+        return False
+    if s_norm == n_norm:
+        return False
+
+    # 1) 肯定/否定极性或空占位冲突（如“肺结核” vs “无/无需鉴别”，或“排除肺结核” vs “肺结核”）
+    s_placeholder = bool(_DIFF_EMPTY_OR_NEGATION_PLACEHOLDER_RE.fullmatch(s_norm))
+    n_placeholder = bool(_DIFF_EMPTY_OR_NEGATION_PLACEHOLDER_RE.fullmatch(n_norm))
+    if s_placeholder != n_placeholder:
+        return True
+    s_neg = bool(_DIFF_NEGATION_CUE_RE.search(clean_text(structured)))
+    n_neg = bool(_DIFF_NEGATION_CUE_RE.search(clean_text(narrative)))
+    # 若两者核心词包含关系成立但极性直接相反（如“排除X”与“X”），仅当短句直接对核心词取反时判冲突
+    s_heads = _extract_differential_item_heads(structured)
+    n_heads = _extract_differential_item_heads(narrative)
+    if s_neg != n_neg and len(s_heads) == 1 and len(n_heads) == 1:
+        s_core = _DIFF_NEGATION_CUE_RE.sub("", s_heads[0])
+        n_core = _DIFF_NEGATION_CUE_RE.sub("", n_heads[0])
+        if s_core and n_core and (s_core == n_core or s_core in n_core or n_core in s_core):
+            # 仅当较长方不是附带“必要时排除”之类常规鉴别说明，而是直接否定结论本身时判极性冲突
+            if not re.search(r"[:：].*(?:排除|除外|不支持)", clean_text(structured) + clean_text(narrative)):
+                return True
+
+    # 2) 数值/剂量/单位/分型与侧别冲突
+    s_measures = {m.group(0).replace(" ", "").lower() for m in _DIFF_MEASUREMENT_RE.finditer(structured)}
+    n_measures = {m.group(0).replace(" ", "").lower() for m in _DIFF_MEASUREMENT_RE.finditer(narrative)}
+    if s_measures and n_measures and not (s_measures <= n_measures or n_measures <= s_measures):
+        return True
+    s_lat = {m.group(0)[0] for m in _DIFF_LATERALITY_RE.finditer(structured)}
+    n_lat = {m.group(0)[0] for m in _DIFF_LATERALITY_RE.finditer(narrative)}
+    if s_lat and n_lat and s_lat != n_lat and not (s_lat <= n_lat or n_lat <= s_lat):
+        return True
+
+    # 3) 无矛盾的纯包含（如结构化“肺结核” vs 正文“1.肺结核：多有午后低热盗汗...”）视为兼容
+    if s_norm in n_norm or n_norm in s_norm:
+        return False
+
+    # 4) 多条目无序兼容（如结构化“肺结核、支气管肺癌” vs 正文“1.支气管肺癌：...；2.肺结核：...”）
+    if s_heads and n_heads:
+        s_covered = all(any(sh in nh or nh in sh for nh in n_heads) for sh in s_heads)
+        n_covered = all(any(nh in sh or sh in nh for sh in s_heads) for nh in n_heads)
+        if s_covered or n_covered:
+            return False
+        # 去除“急性/慢性/原发性”等通用修饰词后的明确共享临床词干（避免“急性支气管炎”误匹配“急性阑尾炎”）
+        s_stems = [_strip_generic_diff_modifiers(h) for h in s_heads]
+        n_stems = [_strip_generic_diff_modifiers(h) for h in n_heads]
+        s_stems = [st for st in s_stems if len(st) >= 2]
+        n_stems = [st for st in n_stems if len(st) >= 2]
+        if s_stems and n_stems and (
+            all(any(st in nt or nt in st for nt in n_stems) for st in s_stems)
+            or all(any(nt in st or st in nt for st in s_stems) for nt in n_stems)
+        ):
+            return False
+
+    return True
+
+
+def _differential_texts_conflict(structured: str, narrative: str) -> bool:
+    """统一校验结构化字段与正文显式「鉴别诊断」栏目是否存在实质冲突。"""
+    try:
+        from ..structured_field_conflict import structured_text_conflicts
+    except ImportError:
+        return _local_structured_text_conflicts(structured, narrative)
+    return bool(structured_text_conflicts(structured, narrative))
 
 
 def _structured_differential_text(row: Mapping[str, Any]) -> tuple[str, bool]:
@@ -173,7 +290,7 @@ def _structured_differential_text(row: Mapping[str, Any]) -> tuple[str, bool]:
 
 
 def _narrative_differential_text(row: Mapping[str, Any]) -> tuple[str, bool]:
-    """结构化字段为空时，复用统一显式栏目解析器读取「鉴别诊断」，冲突多栏绝不拼接。"""
+    """复用统一显式栏目解析器读取正文「鉴别诊断」，冲突多栏绝不拼接。"""
     body = str(row.get("record_content") or row.get("content") or "")
     if not body.strip():
         return "", False
@@ -191,13 +308,20 @@ def _narrative_differential_text(row: Mapping[str, Any]) -> tuple[str, bool]:
 
 
 def _differential_text_with_conflict(row: Mapping[str, Any]) -> tuple[str, bool]:
-    """结构化鉴别诊断优先，绝不与正文叙述静默拼接；仅结构化为空时回退显式栏目解析。"""
+    """结构化与正文显式「鉴别诊断」同时存在且实质冲突时 fail-closed；兼容时取结构化且不拼接。"""
     structured, structured_conflict = _structured_differential_text(row)
     if structured_conflict:
         return "", True
+    narrative, narrative_conflict = _narrative_differential_text(row)
+    if narrative_conflict:
+        return "", True
+    if structured and narrative:
+        if _differential_texts_conflict(structured, narrative):
+            return "", True
+        return structured, False
     if structured:
         return structured, False
-    return _narrative_differential_text(row)
+    return narrative, False
 
 
 def _differential_text(row: Mapping[str, Any]) -> str:
@@ -706,10 +830,11 @@ async def evaluate_rule_077(
             _decision(snapshot=snapshot, refs=(), status="data_gap", reason_code="source_truncated")
         )
     # 拆行可能保留一个不含鉴别内容的文书壳。仅在鉴别文书唯一时选择该文书，
-    # 同 ID 的章节仍一起读取；不同有效文书不得交叉拼接诊断与鉴别。
+    # 同 ID 的章节仍一起读取；不同有效文书不得交叉拼接诊断与鉴别，冲突行不得被静默过滤。
     differential_ids = {
-        clean_text(row.get("document_id")) for _ref, row in first_course_pairs
-        if _differential_text(row)
+        clean_text(row.get("document_id"))
+        for _ref, row in first_course_pairs
+        if any(_differential_text_with_conflict(row))
     }
     if len(differential_ids) == 1 and next(iter(differential_ids)):
         selected_id = next(iter(differential_ids))
@@ -743,16 +868,23 @@ async def evaluate_rule_077(
         if s_conflict:
             differential_conflict = True
             break
-        if s_val:
-            structured_diffs.append((ref, s_val))
-            continue
         n_val, n_conflict = _narrative_differential_text(row)
         if n_conflict:
             differential_conflict = True
             break
+        if s_val and n_val and _differential_texts_conflict(s_val, n_val):
+            differential_conflict = True
+            break
+        if s_val:
+            structured_diffs.append((ref, s_val))
         if n_val:
             narrative_diffs.append((ref, n_val))
-    # 结构化字段优先于正文回退，同层级多行内容冲突时绝不静默拼接，严格 fail-closed。
+    # 结构化与正文显式「鉴别诊断」同时存在（含跨拆行）时须一致，冲突绝不静默拼接或静默偏好，严格 fail-closed。
+    if not differential_conflict and structured_diffs and narrative_diffs:
+        for _s_ref, s_val in structured_diffs:
+            if any(_differential_texts_conflict(s_val, n_val) for _n_ref, n_val in narrative_diffs):
+                differential_conflict = True
+                break
     chosen_diffs = structured_diffs if structured_diffs else narrative_diffs
     distinct_diff_norms = {clean_text(val) for _ref, val in chosen_diffs if clean_text(val)}
     if len(distinct_diff_norms) > 1:

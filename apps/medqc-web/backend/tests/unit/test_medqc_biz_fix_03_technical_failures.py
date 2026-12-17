@@ -216,24 +216,77 @@ async def test_010202_spaced_heading_structured_first_and_conflict_non_concatena
     assert "胃炎" not in extracted
     assert "诊疗计划" not in extracted and "完善痰培养" not in extracted
 
-    # 2) 结构化 differential_diagnosis 优先，且绝不与正文叙述静默拼接
-    structured_row = {
-        "document_id": "FC-STRUCT-1",
+    # 2) 结构化 differential_diagnosis 与正文显式「鉴别诊断」兼容时优先取结构化且不拼接；实质冲突时严格 fail-closed
+    compatible_structured_row = {
+        "document_id": "FC-STRUCT-COMPAT",
         "document_title": "首次病程记录",
         "document_status": "Save",
-        "differential_diagnosis": "1.肺结核：低热盗汗，痰找抗酸杆菌排除。",
+        "differential_diagnosis": "1.肺结核：低热盗汗。",
         "record_content": (
             "首次病程记录 初步诊断：1.社区获得性肺炎。"
-            "鉴别诊断：1.急性阑尾炎：右下腹转移性疼痛。"
+            "鉴别诊断：1.肺结核：低热盗汗，必要时查痰抗酸杆菌排除。"
             "诊疗计划：抗感染治疗。"
         ),
     }
-    diff_struct = rule_077._differential_text(structured_row)
-    assert diff_struct == "1.肺结核：低热盗汗，痰找抗酸杆菌排除。"
-    assert "急性阑尾炎" not in diff_struct
+    diff_compat, compat_conflict = rule_077._differential_text_with_conflict(compatible_structured_row)
+    assert compat_conflict is False
+    assert diff_compat == "1.肺结核：低热盗汗。"
+    assert "痰找抗酸杆菌" not in diff_compat
 
-    # 3) 多结构化字段冲突或正文出现多处冲突「鉴别诊断」栏目：绝不静默拼接，严格 fail-closed 为 data_gap
+    reordered_compat_row = {
+        "document_id": "FC-STRUCT-REORDER",
+        "document_title": "首次病程记录",
+        "document_status": "Save",
+        "differential_diagnosis": "肺结核、支气管肺癌",
+        "record_content": (
+            "首次病程记录 初步诊断：1.社区获得性肺炎。"
+            "鉴别诊断：1.支气管肺癌：占位性病变；2.肺结核：低热盗汗。"
+            "诊疗计划：抗感染治疗。"
+        ),
+    }
+    assert rule_077._differential_text_with_conflict(reordered_compat_row) == ("肺结核、支气管肺癌", False)
+
+    # 3) 结构化 vs 正文显式「鉴别诊断」冲突、多结构化字段冲突、正文多处冲突栏目：绝不静默拼接或偏好，严格 fail-closed 为 data_gap（0 次模型调用）
     for conflict_row in (
+        {
+            "document_id": "FC-STRUCT-CONF-CODEX",
+            "document_title": "首次病程记录",
+            "document_status": "Save",
+            "differential_diagnosis": "肺结核",
+            "record_content": "初步诊断：1.社区获得性肺炎。鉴别诊断：急性阑尾炎。",
+        },
+        {
+            "document_id": "FC-STRUCT-1",
+            "document_title": "首次病程记录",
+            "document_status": "Save",
+            "differential_diagnosis": "1.肺结核：低热盗汗，痰找抗酸杆菌排除。",
+            "record_content": (
+                "首次病程记录 初步诊断：1.社区获得性肺炎。"
+                "鉴别诊断：1.急性阑尾炎：右下腹转移性疼痛。"
+                "诊疗计划：抗感染治疗。"
+            ),
+        },
+        {
+            "document_id": "FC-STRUCT-CONF-POLARITY",
+            "document_title": "首次病程记录",
+            "document_status": "Save",
+            "differential_diagnosis": "肺结核",
+            "record_content": "初步诊断：1.社区获得性肺炎。鉴别诊断：无需鉴别。",
+        },
+        {
+            "document_id": "FC-STRUCT-CONF-LATERALITY",
+            "document_title": "首次病程记录",
+            "document_status": "Save",
+            "differential_diagnosis": "右肺腺癌",
+            "record_content": "初步诊断：1.社区获得性肺炎。鉴别诊断：左肺腺癌。",
+        },
+        {
+            "document_id": "FC-STRUCT-CONF-MODIFIER",
+            "document_title": "首次病程记录",
+            "document_status": "Save",
+            "differential_diagnosis": "急性支气管炎",
+            "record_content": "初步诊断：1.社区获得性肺炎。鉴别诊断：急性阑尾炎。",
+        },
         {
             "document_id": "FC-CONF-1",
             "document_title": "首次病程记录",
@@ -254,6 +307,7 @@ async def test_010202_spaced_heading_structured_first_and_conflict_non_concatena
             ),
         },
     ):
+        assert rule_077._differential_text_with_conflict(conflict_row) == ("", True)
         assert rule_077._differential_text(conflict_row) == ""
         session = _make_session(
             ("LX0609-01-02-02",),
@@ -665,6 +719,11 @@ async def test_080104_e2e_bounded_1_retry_and_sanitized_diagnostics() -> None:
         ("主任查房指示：病情平稳，可带药出院。", True),
         ("副主任医师查房：症状明显减轻，拟出院。", True),
         ("主任医师同意病情好转出院。", True),
+        ("主任医师查房同意今日出院", True),
+        ("副主任医师查房，指示病情好转，准予今日出院", True),
+        ("主任查房：病情平稳，可予办理出院", True),
+        ("主治医师同意明日办理出院", True),
+        ("主任医师向家属交代病情后同意今日出院。", True),
         ("主治医师查房后准予离院。", True),
         ("请示上级医生后办理出院手续。", True),
         ("患者及家属要求出院，经请示上级医师同意今日出院。", True),
@@ -672,13 +731,33 @@ async def test_080104_e2e_bounded_1_retry_and_sanitized_diagnostics() -> None:
         ("出院医嘱：注意休息，避免劳累。", False),
         ("嘱患者出院后随访复查血常规。", False),
         ("已开具出院带药处方一份。", False),
-        # 主体错误（非上级医师同意）
+        # 主体错误（非上级医师同意：含 Codex R2 反例与分句归属变体）
         ("患者要求出院。", False),
         ("家属要求出院。", False),
         ("患者及家属要求出院。", False),
         ("主任医师查房：患者要求今日出院。", False),
+        ("主任查房，家属同意今日出院", False),
+        ("主任查房，家属同意今日出院。", False),
+        ("主任查房：病情平稳，患者同意今日出院。", False),
         ("住院医师拟明日出院。", False),
-        # 否定表述
+        ("住院医师：拟明日出院", False),
+        ("住院医师：拟明日出院。", False),
+        ("住院医师查房：病情平稳，拟明日出院。", False),
+        ("规培医师：同意今日出院。", False),
+        ("值班医师：拟明日出院。", False),
+        ("进修医师：今日出院。", False),
+        ("实习医师：拟明日出院。", False),
+        ("经治医师：拟明日出院。", False),
+        # 否定表述（含 Codex R2 反例与不适合/尚不具备/推迟/延期等变体）
+        ("主任医师认为目前不适合今日出院", False),
+        ("主任医师认为目前不适合今日出院。", False),
+        ("主任医师查房：尚不具备出院条件。", False),
+        ("主任医师查房：暂不适合今日出院。", False),
+        ("主任医师查房：不可今日出院。", False),
+        ("主任医师查房：不能今日出院。", False),
+        ("主任医师查房：反对今日出院。", False),
+        ("主任医师查房：推迟出院。", False),
+        ("主任医师查房：延期出院。", False),
         ("主任医师查房：暂不考虑出院。", False),
         ("主任医师查房：暂缓出院。", False),
         ("主任医师查房：暂不宜出院。", False),
@@ -693,9 +772,13 @@ async def test_080104_e2e_bounded_1_retry_and_sanitized_diagnostics() -> None:
         ("主任医师查房：待病情稳定后可出院。", False),
         ("主任医师查房：必要时可出院。", False),
         ("主任医师查房：视情况决定是否出院。", False),
-        # 暂定计划/未来评估
+        # 暂定计划/未来评估与裸“拟”计划
+        ("拟明日出院", False),
         ("主任医师查房：拟明日评估是否出院。", False),
         ("主任医师查房：拟择期出院。", False),
+        ("主任医师查房：拟近日出院。", False),
+        ("主任医师查房：拟评估出院。", False),
+        ("主任医师查房：计划出院。", False),
         ("主任医师查房：计划后续评估出院。", False),
     ],
 )
@@ -711,6 +794,9 @@ def test_080202_disposition_pattern_expansions_and_negative_guards(
 @pytest.mark.parametrize(
     "counterexample",
     [
+        "主任医师认为目前不适合今日出院",
+        "主任查房，家属同意今日出院",
+        "住院医师：拟明日出院",
         "主任医师查房：患者及家属要求出院。",
         "住院医师拟明日出院。",
         "主任医师查房：不同意出院。",
@@ -724,6 +810,11 @@ def test_080202_disposition_pattern_expansions_and_negative_guards(
 async def test_080202_rejects_false_approved_on_subject_negation_condition_or_tentative(
     counterexample: str,
 ) -> None:
+    from types import SimpleNamespace
+
+    assert discharge_approval_extraction._approval_passage_lacks_disposition(
+        SimpleNamespace(role="senior", opinion="approved", quote=counterexample)
+    )
     docs = [
         discharge_approval_extraction.DischargeApprovalInput(
             "doc_01", "senior_course_record", counterexample
@@ -756,6 +847,51 @@ async def test_080202_rejects_false_approved_on_subject_negation_condition_or_te
     assert extraction.model_failure_diagnostics["validation_codes"] == [
         "approval_passage_lacks_disposition"
     ]
+
+    # 端到端 08-02-02 规则执行路径同样必须拒绝假通过
+    rid = "LX0609-08-02-02"
+    rows = {
+        "inpat_registration": [{"inpat_id": "REG-CE", "patient_status": "出院", "admission_datetime": "2026-12-01 09:00:00", "discharge_datetime": "2026-12-09 15:00:00"}],
+        "discharge_record": [{"document_id": "DIS-CE", "document_status": "Save", "discharge_datetime": "2026-12-09 15:00:00", "record_content": "出院记录：好转出院。"}],
+        "senior_course_record": [{"document_id": "SC-CE", "document_status": "Save", "record_time": "2026-12-08 09:00:00", "record_content": counterexample}],
+        "daily_course_record": [],
+    }
+    session = _make_session((rid,), rows)
+    e2e_client = _ScriptedCapableClient(
+        [
+            {
+                "schema_version": discharge_approval_extraction.PASSAGE_SCHEMA_VERSION,
+                "items": [
+                    {"local_doc_id": "doc_01", "role": "senior", "opinion": "approved", "passage_id": "doc_01:1"},
+                ],
+            },
+            {
+                "schema_version": discharge_approval_extraction.PASSAGE_SCHEMA_VERSION,
+                "items": [
+                    {"local_doc_id": "doc_01", "role": "senior", "opinion": "approved", "passage_id": "doc_01:1"},
+                ],
+            },
+        ],
+        strict_schema=False,
+    )
+    with material_review():
+        exec_ext = await execute_luxian_0609_native_extended_document_rules(
+            rule_ids=(rid,),
+            decision_rule_ids=(rid,),
+            wrapper_rules=[get_luxian_0609_rule(rid)],
+            evidence_payload={},
+            llm_client=e2e_client,
+            evidence_snapshot=session.snapshot,
+            evidence_materials=session.materials,
+        )
+        reduced = bind_and_reduce_luxian_0609_rule_decisions(
+            decisions=exec_ext.decisions,
+            expected_rule_ids=(rid,),
+            snapshot=session.snapshot,
+            evidence_materials=session.materials,
+        )
+    assert reduced[0].final_state.value == "technical_error"
+    assert reduced[0].reason_code == "model_invalid_output"
 
 
 @pytest.mark.unit
@@ -1188,11 +1324,79 @@ def test_sanitized_model_failure_diagnostics_whitelist_roundtrip_and_doctor_isol
     for forbidden in ("张三", "模型原始回复", "出院记录临床正文", "PAT-PHI-999", "sk-secret-key"):
         assert forbidden not in serialized
 
-    # 非法输入安全返回 None，绝不崩溃
-    assert sanitize_model_failure_diagnostics({"execution_stage": "unknown_stage", "error_subtype": "x", "model_called": True}) is None
+    # 非法输入与污染载荷安全返回 None / {}，绝不泄露伪标识或回吐半残外壳
+    from app.services.qc_workspace import execution_failure as ef_mod
+
+    assert sanitize_model_failure_diagnostics({"execution_stage": "unknown_stage", "error_subtype": "model_timeout", "model_called": True}) is None
     assert sanitize_model_failure_diagnostics({"execution_stage": "model_call", "error_subtype": "含中文自由文本", "model_called": True}) is None
     assert sanitize_model_failure_diagnostics({"execution_stage": "model_call", "error_subtype": "model_timeout", "model_called": "yes"}) is None
     assert sanitize_model_failure_diagnostics({"execution_stage": "model_call", "error_subtype": "model_timeout", "model_called": True, "http_status": 999}) is None
+    # Codex R2 P1-5 探针：伪标识 error_subtype / rule_id / validation_codes 必须整体拒绝并安全省略
+    codex_tainted = {
+        "execution_stage": sorted(ef_mod._ALLOWED_MODEL_DIAG_STAGES)[0],
+        "model_called": True,
+        "error_subtype": "patient_12345",
+        "rule_id": "VISIT_98765",
+        "validation_codes": ["secret_123"],
+    }
+    assert sanitize_model_failure_diagnostics(codex_tainted, expected_rule_id="LX0609-01-02-02") is None
+    assert not ef_mod._safe_preserved_model_failure_diagnostics(
+        failure_status="technical_error",
+        item={"rule_id": "LX0609-01-02-02", "model_failure_diagnostics": codex_tainted},
+    )
+    # 单项污染也必须整包拒绝（绝不残留 execution_stage + model_called 空壳）
+    for tainted_payload in (
+        {"execution_stage": "model_call", "model_called": True, "error_subtype": "patient_12345", "rule_id": "LX0609-01-02-02"},
+        {"execution_stage": "model_call", "model_called": True, "error_subtype": "model_timeout", "rule_id": "VISIT_98765"},
+        {"execution_stage": "model_call", "model_called": True, "error_subtype": "model_timeout", "rule_id": "LX0609-08-01-04"},
+        {"execution_stage": "schema_validation", "model_called": True, "error_subtype": "model_invalid_output", "rule_id": "LX0609-01-02-02", "validation_codes": ["evidence_invalid", "secret_123"]},
+        {"execution_stage": "model_call", "model_called": True, "error_subtype": "model_timeout", "rule_id": "LX0609-01-02-02", "finish_reason": "patient_secret"},
+        {"execution_stage": "model_call", "model_called": True},
+    ):
+        assert sanitize_model_failure_diagnostics(tainted_payload, expected_rule_id="LX0609-01-02-02") is None
+        assert not ef_mod._safe_preserved_model_failure_diagnostics(
+            failure_status="technical_error",
+            item={"rule_id": "LX0609-01-02-02", "model_failure_diagnostics": tainted_payload},
+        )
+    # 写入路径与部分读回路径遇到污染载荷均必须安全省略
+    tainted_failure_row = _build_luxian_execution_failure_record(
+        rule_job_id="rj-tainted",
+        rule_id="LX0609-01-02-02",
+        rule_code="LX0609-01-02-02",
+        rule_name="首次病程鉴别诊断相关性",
+        record_id=_REF.visit_id,
+        record_key=_REF.as_key(),
+        institute_id=_REF.institute_id,
+        patient_id=_REF.patient_id,
+        visit_id=_REF.visit_id,
+        raw_status="technical_error",
+        eval_item={"status": "technical_error", "reason_code": "model_invalid_output"},
+        metadata={"model_failure_diagnostics": codex_tainted},
+    )
+    assert "model_failure_diagnostics" not in tainted_failure_row
+    tainted_historical_row = {**tainted_failure_row, "model_failure_diagnostics": codex_tainted}
+    partial_tainted = read_saved_partial_record(
+        summary={
+            "execution_status": "failed",
+            "completed_rule_count": 0,
+            "failed_rule_count": 1,
+            "failed_rule_ids": ["LX0609-01-02-02"],
+            "rule_results": [
+                {"rule_id": "LX0609-01-02-02", "items": [], "failed_records": [tainted_historical_row]},
+            ],
+        },
+        items=[],
+        failures=[tainted_historical_row],
+        ref=_REF,
+        expected_rules=["LX0609-01-02-02"],
+        projection_key="test-projection-hmac-key",
+        projector=lambda item: dict(item),
+    )
+    assert len(partial_tainted["failed_rules"]) == 1
+    assert "model_failure_diagnostics" not in partial_tainted["failed_rules"][0]
+    assert "patient_12345" not in json.dumps(partial_tainted, ensure_ascii=False)
+    assert "VISIT_98765" not in json.dumps(partial_tainted, ensure_ascii=False)
+    assert "secret_123" not in json.dumps(partial_tainted, ensure_ascii=False)
 
     # 经过 _build_luxian_execution_failure_record -> read_saved_partial_record -> admin 保留 / doctor 完全剥离
     built_diag = build_model_failure_diagnostics(
@@ -1468,5 +1672,52 @@ async def test_model_failure_diagnostics_sqlite_restart_persistence_and_dual_rol
                 assert batch_resp["failed_records"][0]["model_failure_diagnostics"] == expected_diag
                 assert len(rec_resp["failed_rules"]) == 1
                 assert rec_resp["failed_rules"][0]["model_failure_diagnostics"] == expected_diag
+
+        # 3) 历史库记录若被外部/旧版写入污染 model_failure_diagnostics，重启读回时管理端与受限端均必须彻底省略且零泄露
+        tainted_db_diag = {
+            "execution_stage": sorted(ef_mod._ALLOWED_MODEL_DIAG_STAGES)[0],
+            "model_called": True,
+            "error_subtype": "patient_12345",
+            "rule_id": "VISIT_98765",
+            "validation_codes": ["secret_123"],
+        }
+        tainted_row = {**failure_row, "model_failure_diagnostics": tainted_db_diag}
+        tainted_summary = {
+            **summary_payload,
+            "rule_results": [
+                {"rule_id": "LX0609-01-02-02", "rule_code": "LX0609-01-02-02", "items": [], "failed_records": [tainted_row]}
+            ],
+        }
+        with engine2.begin() as conn:
+            conn.execute(
+                batch_table2.update()
+                .where(batch_table2.c.id == job_id)
+                .values(
+                    failed_records_json=json.dumps([tainted_row], ensure_ascii=False),
+                    summary_json=json.dumps(tainted_summary, ensure_ascii=False),
+                )
+            )
+        for role_label, user_dict, doc_scope, _is_restricted in real_db_e2e._roles_fixture([_REF]):
+            req = SimpleNamespace(
+                state=SimpleNamespace(
+                    trace_id=f"trace-tainted-{role_label}",
+                    **({"doctor_case_scope": doc_scope} if doc_scope is not None else {}),
+                )
+            )
+            tainted_batch_resp = (
+                await qc_sichuan.get_workspace_batch_job(
+                    request=req, job_id=job_id, current_user=user_dict
+                )
+            )["data"]
+            tainted_rec_resp = (
+                await qc_sichuan.get_workspace_batch_job_record_result(
+                    request=req, job_id=job_id, record_ref=rref, current_user=user_dict
+                )
+            )["data"]
+            combined_dump = json.dumps(tainted_batch_resp, ensure_ascii=False) + json.dumps(tainted_rec_resp, ensure_ascii=False)
+            assert "model_failure_diagnostics" not in combined_dump
+            assert "patient_12345" not in combined_dump
+            assert "VISIT_98765" not in combined_dump
+            assert "secret_123" not in combined_dump
     finally:
         engine2.dispose()
