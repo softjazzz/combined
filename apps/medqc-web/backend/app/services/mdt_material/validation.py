@@ -417,24 +417,123 @@ def _matches_clock(clock, times):
     )
 
 
-def has_directive(text: str) -> bool:
-    """正文、题面和旧稿统一检查，区分命令性治疗指令与中性临床提问。"""
+_DIAGNOSTIC_FOLLOWUP_ONLY_RE = re.compile(
+    r"^(?:建议|请)(?:抗炎|抗感染|系统|规律)?(?:治疗后)?(?:复查|随诊复查|定期复查|随访复查|进一步(?:检查|评估|完善))"
+    r"[^。；;！？\n]{0,18}$"
+)
+_DRUG_ORDER_CUE_RE = re.compile(r"停用|停药|口服|静滴|静脉|肌注|皮下|注射|加用|改用|换用|抗凝|激素|化疗|放疗|输血")
+_RECORD_ATTRIBUTION_RE = re.compile(
+    r"会诊(?:意见|记录)?|影像报告|检查报告|报告(?:建议|注明|提示)|(?:CT|MRI|彩超|超声|胸片|胃镜|肠镜)(?:提示|示|报告)?",
+    re.I,
+)
+_CLAUSE_END_RE = re.compile(r"[。；;！？\n，,]")
+
+
+def _iter_directive_matches(text: str) -> tuple[str, list[re.Match[str]]]:
     stripped = _INVISIBLE.sub("", text)
     compact = _normalized(clean_text(_COORDINATE_TAG.sub("", stripped)))
+    found: list[re.Match[str]] = []
     for match in _DIRECTIVE.finditer(compact):
         prefix = compact[max(0, match.start() - 12) : match.start()]
         if _QUESTION_BEFORE_CUE.search(prefix):
             continue
         if match[0] == "应立即":
-            return True
+            found.append(match)
+            continue
         mid = match.group("mid") or match.group("mid2") or ""
         if _QUESTION_MID.search(mid):
             continue
         verb = match.group("verb") or ""
         if verb and re.fullmatch(_TOPIC_NOUN, verb) and _EVAL_MID.search(mid) and not _AFTER_CLAUSE.search(mid):
             continue
+        found.append(match)
+    return compact, found
+
+
+def _directive_clause_from_match(compact: str, match: re.Match[str]) -> str:
+    end_m = _CLAUSE_END_RE.search(compact, match.end())
+    end_pos = end_m.start() if end_m else len(compact)
+    return compact[match.start() : end_pos].strip()
+
+
+def _is_pure_diagnostic_followup(clause: str) -> bool:
+    if not clause or _DRUG_ORDER_CUE_RE.search(clause):
+        return False
+    return bool(_DIAGNOSTIC_FOLLOWUP_ONLY_RE.fullmatch(clause))
+
+
+def has_directive(text: str) -> bool:
+    """正文、题面和旧稿统一检查，区分命令性治疗指令与中性临床提问。"""
+    _, matches = _iter_directive_matches(text)
+    return bool(matches)
+
+
+def _is_verified_record_quote_directive(
+    text: str,
+    clinical_refs: list[_Reference],
+    *,
+    section: str = "",
+) -> bool:
+    """严格核验句中指令性措辞是否逐字出自已引用的既往会诊/检查报告原文，绝不放行篡改或 AI 自造指令。"""
+    if not clinical_refs:
+        return False
+    compact, matches = _iter_directive_matches(text)
+    if not matches:
+        return False
+
+    norm_exam_originals = [_normalized(clean_text(r.original)) for r in clinical_refs if r.kind == "exams" and r.original]
+    norm_note_originals = [_normalized(clean_text(r.original)) for r in clinical_refs if r.kind == "fact" and r.original]
+
+    for m in matches:
+        clause = _directive_clause_from_match(compact, m)
+        core = m.group(0)
+        if not clause:
+            return False
+
+        # 路径 1：纯影像/检查随访复查提示（不含用药/停药指令），且逐字出自所引检查报告或病程转述原句
+        if _is_pure_diagnostic_followup(clause):
+            if any(clause in orig or (len(core) >= 4 and core in orig) for orig in (*norm_exam_originals, *norm_note_originals)):
+                continue
+            return False
+
+        # 路径 2：显式归因于既往会诊/原病历意见（prior_consults 或同句前置会诊归因），且该条完整指令子句逐字出自所引文书原文
+        prefix_before = compact[: m.start()]
+        attributed_consult = section == "prior_consults" or bool(_RECORD_ATTRIBUTION_RE.search(prefix_before))
+        if not attributed_consult or not norm_note_originals:
+            return False
+        if not any(clause in orig for orig in norm_note_originals):
+            return False
+
+    return True
+
+
+def _block_has_unallowed_directive(block: dict, section: str = "") -> bool:
+    text = str(block.get("text") or "")
+    compact, matches = _iter_directive_matches(text)
+    if not matches:
+        return False
+    if "directive_unverified" in (block.get("verification_issues") or ()):
+        return True
+    if not (block.get("fact_ids") or ()):
+        return True
+    if block.get("review_status") not in {"pending_review", "approved", "data_consistent"}:
+        return True
+    for m in matches:
+        clause = _directive_clause_from_match(compact, m)
+        if _is_pure_diagnostic_followup(clause):
+            continue
+        prefix_before = compact[: m.start()]
+        if section == "prior_consults" or _RECORD_ATTRIBUTION_RE.search(prefix_before):
+            continue
         return True
     return False
+
+
+def _exam_conclusion_has_directive(text: str) -> bool:
+    compact, matches = _iter_directive_matches(text)
+    if not matches:
+        return False
+    return any(not _is_pure_diagnostic_followup(_directive_clause_from_match(compact, m)) for m in matches)
 
 
 def material_has_directive(content: dict) -> bool:
@@ -442,7 +541,7 @@ def material_has_directive(content: dict) -> bool:
     if (
         any(has_directive(p["text"]) for p in content.get("discussion_points") or [])
         or any(has_directive(d) for d in content.get("departments") or [])
-        or any(has_directive(b["text"]) for _, b in blocks(content))
+        or any(_block_has_unallowed_directive(b, sec) for sec, b in blocks(content))
     ):
         return True
     for table_name, fields in (
@@ -451,10 +550,17 @@ def material_has_directive(content: dict) -> bool:
         ("orders", ("drug_name", "dose", "unit", "frequency", "route")),
     ):
         for row in content.get(table_name) or []:
-            if isinstance(row, dict) and any(
-                row.get(f) not in (None, "") and has_directive(str(row[f])) for f in fields
-            ):
-                return True
+            if not isinstance(row, dict):
+                continue
+            for f in fields:
+                if row.get(f) in (None, ""):
+                    continue
+                val = str(row[f])
+                if table_name == "exams" and f == "conclusion":
+                    if _exam_conclusion_has_directive(val):
+                        return True
+                elif has_directive(val):
+                    return True
     gaps = content.get("gaps") or {}
     for item in (*(gaps.get("qc") or ()), *(gaps.get("department_checklist") or ()), *(content.get("warnings") or ())):
         if isinstance(item, str) and has_directive(item):
@@ -529,6 +635,9 @@ def _at_time(clock, ref):
         or ref.available_at
     )
     if when and all(int(v) == getattr(when, k, None) for k, v in clock.groupdict().items() if v):
+        return True
+    # 检查报告结论中显式提及对比旧片日期（如“与2025-08-08旧片相比”）时，允许该报告支撑所提及的旧片日期。
+    if ref.kind == "exams" and ref_clocks and _matches_clock(clock, ref_clocks):
         return True
     if not ref.row and _clock_has_date(clock) and not _clock_has_time(clock):
         date_clocks = _ref_date_clock(ref)
@@ -1459,8 +1568,11 @@ def has_unverified_hard_issues(
     return False
 
 
-def _negation_conflict(text, ref):
-    """核对同一主张的否定极性，防止整句引文正确但转述时丢掉‘未’。"""
+def _negation_conflict(text, ref, *, all_refs: list[_Reference] | None = None):
+    """核对同一主张的否定极性，防止整句引文正确但转述时丢掉‘未’；多引文共存时允许不同引文分别支撑肯定与否定事实。"""
+    other_originals = [
+        _normalized(r.original) for r in (all_refs or ()) if r is not ref and r.kind != "question" and r.original
+    ]
     for is_claim_source, value, other in ((False, ref.original, text), (True, text, ref.original)):
         for phrase in _CLAUSE.split(_normalized(value)):
             match = _NEGATION.search(phrase)
@@ -1471,6 +1583,27 @@ def _negation_conflict(text, ref):
             suffix = re.sub(r"^(?:再|曾|见|诉|出现|明显|有|予|提示|自诉)*", "", phrase[match.end() :])
             if len(suffix) < 2:
                 continue
+            # 若句中否定主张（如“既往无高血压病史”）已由另一条所引证据明确以否定形式支撑，不误判为与阳性待排证据冲突。
+            if is_claim_source and other_originals:
+                if any(
+                    any(
+                        _NEGATION.search(p) and (suffix in p[(_NEGATION.search(p).end()):] or suffix[:2] in p[(_NEGATION.search(p).end()):])
+                        for p in _CLAUSE.split(orig)
+                    )
+                    for orig in other_originals
+                ):
+                    continue
+            # 对称：若某条证据含否定（如 F01 既往无高血压），但句中阳性提及（如“高血压？”）已由另一条所引证据（F02）正面支撑，不误判为丢失否定。
+            if not is_claim_source and other_originals:
+                if any(
+                    any(
+                        (pos := p.find(suffix)) >= 0 and not _NEGATION.search(p[:pos])
+                        or (len(suffix) >= 2 and (pos2 := p.find(suffix[:2])) >= 0 and not _NEGATION.search(p[:pos2]))
+                        for p in _CLAUSE.split(orig)
+                    )
+                    for orig in other_originals
+                ):
+                    continue
             for candidate in _CLAUSE.split(_normalized(other)):
                 index = candidate.find(suffix)
                 if index < 0 and len(candidate) >= 2:
@@ -1536,8 +1669,6 @@ def _verify(
 
     text = clean_text(block["text"])
     block["text"] = text
-    if has_directive(text):
-        add("directive_unverified", "含指令性治疗表述，须改写或删除", hard=True)
     keys = block.get("fact_ids") or []
     if not keys and not _NO_RECORD.fullmatch(text):
         stale_evidence = True
@@ -1553,6 +1684,11 @@ def _verify(
         else:
             refs.append(ref)
     clinical_refs = [ref for ref in refs if ref.kind != "question"]
+    if has_directive(text):
+        if not stale_evidence and _is_verified_record_quote_directive(text, clinical_refs, section=section):
+            add("wording_unverified", "含既有会诊/检查报告原文建议，已核实出自原记录，请医生核对确认", hard=False)
+        else:
+            add("directive_unverified", "含指令性治疗表述，须改写或删除", hard=True)
     # R4：医生讨论题面（Qxx）不能充当临床病历证据；临床断言章节的数值、时点、状态与共同词核验彻底排除题面。
     if refs and not clinical_refs and section != "conflict":
         add("citation_unverified", "讨论问题不能代替临床病历证据，请补充原始病历引用或删除", hard=True)
@@ -1570,7 +1706,7 @@ def _verify(
     )
     if not is_exact_structured_card:
         for ref in clinical_refs:
-            if _negation_conflict(text, ref):
+            if _negation_conflict(text, ref, all_refs=clinical_refs):
                 add("citation_unverified", "句中否定含义与原文不符", hard=True)
         for note in evidence_conflicts(
             text,
@@ -1656,3 +1792,140 @@ def validate_draft(draft: dict, *, snapshot, sources, facts, nominations, discus
     for section, data in result.items():
         visit(data, section)
     return result
+
+
+_PATIENT_AGE_RE = re.compile(r"(?<![父母亲兄弟姐妹子女家属\d])(\d{1,3})\s*岁")
+_RANGE_SEPARATOR_RE = re.compile(r"\d+(?:\.\d+)?\s*(?:[~～–—]|至)\s*\d+(?:\.\d+)?")
+
+
+def relink_missing_refs(
+    draft: dict,
+    *,
+    snapshot,
+    sources,
+    facts,
+    nominations,
+    discussion_points=None,
+) -> int:
+    """严格归属引用回查：仅在完整事实归属明确且无矛盾冲突时补挂漏标 fact_id，绝不凭孤立数字补挂。
+
+    支持两类高置信归属：
+    1. 患者本人年龄（N岁，排除家属年龄），且本住院全部年龄记载一致为 N 岁；
+    2. 具名指标（subject 非空，非区间概括）在全病例非疑错临床证据中满足同指标、同数值、同单位、同时点，
+       且不存在同指标同时点异值冲突。
+    返回实际补挂的引用条数。
+    """
+    refs = resolve_references(snapshot, sources, facts, discussion_points)
+    errors = {a["alert"] for a in draft.get("data_alerts", []) if a.get("is_error") is True}
+    disputed = [a for a in nominations.get("anomalies", []) if a["alert_id"] in errors]
+
+    valid_clinical: list[tuple[str, _Reference]] = [
+        (fid, ref)
+        for fid, ref in refs.items()
+        if ref is not None
+        and ref.kind != "question"
+        and not any(_suspect(ref, a) for a in disputed)
+    ]
+    if not valid_clinical:
+        return 0
+
+    # 预计算全病例患者本人年龄（仅当本住院所有年龄记载一致时允许补挂）
+    age_refs: dict[str, list[str]] = {}
+    for fid, ref in valid_clinical:
+        if ref.kind != "fact" or not ref.original:
+            continue
+        for m in _PATIENT_AGE_RE.finditer(ref.original):
+            age_refs.setdefault(m.group(1), []).append(fid)
+    unique_patient_age = next(iter(age_refs)) if len(age_refs) == 1 else None
+
+    added_count = 0
+    for section, block in blocks(draft):
+        # dept_focus 受限于各清单允许证据集合，不跨清单补挂；data_alerts/rule_hints 不改写提名引用。
+        if section in {"dept_focus", "data_alerts", "rule_hints"}:
+            continue
+        text = clean_text(str(block.get("text") or ""))
+        if not text:
+            continue
+        existing_ids = list(block.get("fact_ids") or [])
+        if not existing_ids:
+            continue
+        existing_refs = [refs[k] for k in existing_ids if refs.get(k) and refs[k].kind != "question"]
+        if not existing_refs:
+            continue
+
+        # 仅在当前句块存在未核实数值时尝试严格归属回查
+        probe_issues: set[str] = set()
+        _verify(
+            block.copy(),
+            refs,
+            disputed,
+            None,
+            section=section,
+            hard_issues_out=probe_issues,
+        )
+        if "number_unverified" not in probe_issues:
+            continue
+
+        # 1. 患者本人年龄唯一一致归属回查
+        if unique_patient_age is not None:
+            for am in _PATIENT_AGE_RE.finditer(text):
+                if am.group(1) == unique_patient_age:
+                    if not any(
+                        any(m2.group(1) == unique_patient_age for m2 in _PATIENT_AGE_RE.finditer(r.original))
+                        for r in existing_refs
+                    ):
+                        target_fid = age_refs[unique_patient_age][0]
+                        if target_fid not in existing_ids:
+                            existing_ids.append(target_fid)
+                            existing_refs.append(refs[target_fid])
+                            added_count += 1
+                    break
+
+        # 2. 具名指标 + 精确数值 + 精确单位 + 精确时点回查（跳过区间概括如 96%～100%）
+        for plain, clocks, own_clocks in _iter_timed_clauses_with_origin(text):
+            if _RANGE_SEPARATOR_RE.search(plain):
+                continue
+            for match in _QUANTITY.finditer(plain):
+                raw_before = plain[: match.start()]
+                if _REF_RANGE_PREFIX.search(raw_before):
+                    continue
+                prefix = _subject(raw_before)
+                if not prefix or match["unit"] == "岁":
+                    continue
+                if any(_supports(match, prefix, r, clocks, raw_before=raw_before) for r in existing_refs):
+                    continue
+                # 查找全病例非疑错临床证据中满足完整归属的候选
+                matched_fids = [
+                    fid
+                    for fid, r in valid_clinical
+                    if fid not in existing_ids
+                    and _supports(match, prefix, r, clocks, raw_before=raw_before)
+                ]
+                if not matched_fids:
+                    continue
+                # 矛盾保护：若同指标同时点存在结构化不同数值（或无日期时同指标结构化多值不同），绝不补挂
+                claim_measure = _measure(match)
+                struct_vals_for_metric = set()
+                for _, r in valid_clinical:
+                    if not (r.row and "value" in r.row):
+                        continue
+                    if not _named(prefix, r):
+                        continue
+                    if clocks and not all(_at_time(c, r) for c in clocks):
+                        continue
+                    rm = _QUANTITY.fullmatch(f"{r.row.get('value', '')} {_unit(r.row.get('unit', ''))}".strip())
+                    if rm is not None:
+                        struct_vals_for_metric.add(_measure(rm))
+                if len(struct_vals_for_metric) > 1 or (
+                    struct_vals_for_metric and claim_measure not in struct_vals_for_metric
+                ):
+                    continue
+                # 优先挂结构化 L 行，其次最早病程事实 F
+                chosen = next((f for f in matched_fids if f.startswith("L")), matched_fids[0])
+                existing_ids.append(chosen)
+                existing_refs.append(refs[chosen])
+                added_count += 1
+
+        if len(existing_ids) > len(block.get("fact_ids") or []):
+            block["fact_ids"] = existing_ids
+    return added_count

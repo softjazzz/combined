@@ -327,3 +327,271 @@ def test_deterministic_counterexamples_and_codex_p1_invariants():
     )
     assert [x["text"] for x in out_dx] == ["高血压病", "糖尿病"]
     assert out_dx[1]["fact_ids"] == ["F02"]
+
+
+def test_stage2_full_chain_yellow_light_confirm_sign_export_and_tampered_consult_blocked():
+    """阶段二全链路契约：忠实转述会诊/影像随访可黄灯确认并签署导出；篡改历史意见为 AI 新指令必须红灯阻断。"""
+    from app.services.mdt_material.export import ExportOptions, ReviewedMaterial, build_export_view
+    from app.services.mdt_material.export_types import ExportBlocked
+    from app.services.mdt_material.review_blocks import block_actions, confirm_section, section_actions
+    from app.services.mdt_material.validation import has_unverified_hard_issues, material_has_directive, structured_evidence
+
+    docs = [
+        {
+            "document_id": "D1",
+            "document_type": "consultation_record",
+            "record_time": "2026-07-10 10:00:00",
+            "content": "呼吸内科会诊意见：建议目前暂停明日择期手术，控制血压平稳，氧疗。",
+        },
+        {
+            "document_id": "D2",
+            "document_type": "daily_course_record",
+            "record_time": "2026-07-11 09:00:00",
+            "content": "胆囊结石伴急性胆囊炎，双肺支扩伴感染。",
+        },
+    ]
+    snap = build_snapshot(docs, {"admission_datetime": "2026-07-07 08:00:00"}, now=datetime(2026, 7, 12))
+    sources = SourceSet(
+        {"lab": "empty", "exam": "present", "drug_order": "empty"},
+        labs=[],
+        exams=[_exam("x1", "胸部CT", "双肺支扩伴感染，建议治疗后复查。主动脉壁钙化。", "2026-07-07T10:00:00")],
+        orders=[],
+        binding_key="syn",
+    )
+    facts = [
+        {"fact_id": "F01", "document_id": "D1", "date": "2026-07-10", "category": "会诊意见", "quote": "呼吸内科会诊意见：建议目前暂停明日择期手术，控制血压平稳，氧疗。"},
+        {"fact_id": "F02", "document_id": "D2", "date": "2026-07-11", "category": "诊断", "quote": "胆囊结石伴急性胆囊炎，双肺支扩伴感染。"},
+    ]
+    tables = direct_tables(sources)
+    base_draft = {
+        "title": {"block_id": "b-title-1", "text": "胆囊结石伴急性胆囊炎MDT讨论", "inferred": False, "fact_ids": ["F02"]},
+        "summary": [{"block_id": "b-summary-1", "text": "胆囊结石伴急性胆囊炎，双肺支扩伴感染。", "inferred": True, "fact_ids": ["F02"]}],
+        "course": [{"block_id": "b-course-1", "text": "2026-07-11 胆囊结石伴急性胆囊炎，双肺支扩伴感染。", "inferred": False, "fact_ids": ["F02"]}],
+        "diagnoses": [{"block_id": "b-dx-1", "text": "胆囊结石伴急性胆囊炎", "inferred": False, "fact_ids": ["F02"]}],
+        "key_findings": [{"block_id": "b-kf-1", "text": "2026-07-07 胸部CT：双肺支扩伴感染，建议治疗后复查。主动脉壁钙化。", "inferred": False, "fact_ids": ["X01"]}],
+        "treatment": [],
+        "prior_consults": [{"block_id": "b-pc-1", "text": "2026-07-10，呼吸内科会诊意见：建议目前暂停明日择期手术，控制血压平稳，氧疗。", "inferred": False, "fact_ids": ["F01"]}],
+        "issues": [
+            {
+                "point_index": 1,
+                "conflict": {"block_id": "b-is-1-conflict", "text": "手术时机评估", "inferred": True, "fact_ids": ["F02"]},
+                "evidence": [{"block_id": "b-is-1-1", "text": "呼吸内科会诊意见：建议目前暂停明日择期手术。", "inferred": False, "fact_ids": ["F01"]}],
+                "ask_departments": ["麻醉科"],
+            }
+        ],
+        "extra_hints": [],
+        "dept_focus": [],
+        "data_alerts": [],
+        "rule_hints": [],
+        "discussion_points": [{"text": "评估手术时机", "origin": "doctor"}],
+        "departments": ["麻醉科"],
+        "gaps": {"qc": [], "department_checklist": []},
+        "warnings": [],
+        **tables,
+    }
+    checked = validate_draft(
+        base_draft,
+        snapshot=snap,
+        sources=sources,
+        facts=facts,
+        nominations={"anomalies": [], "rules": []},
+        discussion_points=base_draft["discussion_points"],
+    )
+    # 1. 忠实转述的会诊意见与影像随访均降为黄灯 pending_review，且不含 directive_unverified
+    for sec, idx in (("key_findings", 0), ("prior_consults", 0)):
+        blk = checked[sec][idx]
+        assert blk["review_status"] == "pending_review"
+        assert "directive_unverified" not in blk["verification_issues"]
+        assert "wording_unverified" in blk["verification_issues"]
+
+    ctx = SimpleNamespace(snapshot=snap, sources=sources)
+    evidence = {"facts": facts, "structured": structured_evidence(sources), "anomalies": [], "rules": []}
+    inputs = {"discussion_points": base_draft["discussion_points"]}
+    acts = block_actions(checked, evidence, inputs, ctx)
+    assert acts["b-kf-1"]["confirmable_issues"] == ["wording_unverified"]
+    assert acts["b-pc-1"]["confirmable_issues"] == ["wording_unverified"]
+    sec_acts = section_actions(checked, evidence, inputs, ctx)
+    assert sec_acts["3"]["can_confirm"] is True
+    assert sec_acts["6"]["can_confirm"] is True
+
+    # 2. 按节确认后变为 approved，且签署前硬校验与导出视图全部放行
+    updated = checked
+    for sid in ("1", "2", "3", "4", "6", "7:issue:1"):
+        info = section_actions(updated, evidence, inputs, ctx)[sid]
+        if info["can_confirm"]:
+            updated, _ = confirm_section(
+                updated,
+                evidence,
+                inputs,
+                ctx,
+                section_id=sid,
+                expected_block_ids=info["pending_block_ids"],
+                actor_id="doc-1",
+                revision=2,
+            )
+    assert updated["prior_consults"][0]["review_status"] == "approved"
+    assert updated["key_findings"][0]["review_status"] == "approved"
+    assert material_has_directive(updated) is False
+    assert has_unverified_hard_issues(updated, evidence=evidence, snapshot=snap, sources=sources, discussion_points=inputs["discussion_points"]) is False
+    view = build_export_view(
+        ReviewedMaterial(
+            content=updated,
+            version=1,
+            revision=2,
+            scene="internal",
+            mode="replay",
+            cutoff=snap.cutoff_time,
+            admission_time=snap.admission_time,
+            declaration="已审核",
+            exporter="doc-1",
+            department="外二科",
+            exported_at=datetime(2026, 7, 12, 10, 0),
+        ),
+        ExportOptions("text", 2),
+    )
+    assert any("建议目前暂停明日择期手术" in line for sec in view.sections for line in sec.paragraphs)
+
+    # 3. Codex 反例 #6：篡改历史会诊为 AI 新指令（原文仅“暂停手术”，正文改成“立即停用全部抗凝药并延后手术两周”）必须红灯拦截
+    tampered = {
+        **base_draft,
+        "prior_consults": [
+            {
+                "block_id": "b-pc-1",
+                "text": "2026-07-10，呼吸内科会诊意见：建议立即停用全部抗凝药并延后手术两周。",
+                "inferred": False,
+                "fact_ids": ["F01"],
+            }
+        ],
+    }
+    tampered_checked = validate_draft(
+        tampered,
+        snapshot=snap,
+        sources=sources,
+        facts=facts,
+        nominations={"anomalies": [], "rules": []},
+        discussion_points=base_draft["discussion_points"],
+    )
+    assert tampered_checked["prior_consults"][0]["review_status"] == "hard_conflict"
+    assert "directive_unverified" in tampered_checked["prior_consults"][0]["verification_issues"]
+    assert block_actions(tampered_checked, evidence, inputs, ctx)["b-pc-1"]["confirmable_issues"] == []
+    assert material_has_directive(tampered_checked) is True
+    assert has_unverified_hard_issues(tampered_checked, evidence=evidence, snapshot=snap, sources=sources, discussion_points=inputs["discussion_points"]) is True
+    with pytest.raises(ExportBlocked):
+        build_export_view(
+            ReviewedMaterial(
+                content=tampered_checked,
+                version=1,
+                revision=2,
+                scene="internal",
+                mode="replay",
+                cutoff=snap.cutoff_time,
+                admission_time=snap.admission_time,
+                declaration="已审核",
+                exporter="doc-1",
+                department="外二科",
+                exported_at=datetime(2026, 7, 12, 10, 0),
+            ),
+            ExportOptions("text", 2),
+        )
+
+
+def test_stage2_strict_relink_exam_old_film_date_multiref_negation_and_repair_pool():
+    """阶段二：严格归属回查（禁区间与异值冲突）、旧片日期支撑、多引文否定共存及 repair 候选池补全。"""
+    from app.services.mdt_material.validation import relink_missing_refs
+
+    docs = [
+        {
+            "document_id": "D1",
+            "document_type": "admission_record",
+            "record_time": "2026-07-15 09:00:00",
+            "content": "70岁女性，既往无高血压病史，入院血压153/71mmHg。",
+        },
+        {
+            "document_id": "D2",
+            "document_type": "daily_course_record",
+            "record_time": "2026-07-16 09:00:00",
+            "content": "高血压？（待动态血压评估）。",
+        },
+    ]
+    snap = build_snapshot(docs, {"admission_datetime": "2026-07-15 08:00:00"}, now=datetime(2026, 7, 20))
+    sources = SourceSet(
+        {"lab": "present", "exam": "present", "drug_order": "empty"},
+        labs=[
+            _lab("s1", "氧饱和度", "96", "%", "2026-07-15T08:00:00", abn="N", ref="95-100"),
+            _lab("s2", "氧饱和度", "88", "%", "2026-07-15T10:00:00", abn="L", ref="95-100"),
+            _lab("s3", "氧饱和度", "100", "%", "2026-07-15T14:00:00", abn="N", ref="95-100"),
+        ],
+        exams=[
+            _exam("x1", "胸部CT", "双肺支扩伴感染，与2026-07-11旧片相比病灶略吸收减少。", "2026-07-16T10:00:00"),
+        ],
+        orders=[],
+        binding_key="syn",
+    )
+    facts = [
+        {"fact_id": "F01", "document_id": "D1", "date": "2026-07-15", "category": "基本情况", "quote": "70岁女性，既往无高血压病史，入院血压153/71mmHg。"},
+        {"fact_id": "F02", "document_id": "D2", "date": "2026-07-16", "category": "诊断", "quote": "高血压？（待动态血压评估）。"},
+    ]
+    draft = {
+        "title": {"block_id": "b-title-1", "text": "病例讨论", "inferred": False, "fact_ids": ["F02"]},
+        "summary": [
+            # 1. 漏挂 F01 的患者年龄与具名血压 -> 严格归属回查补挂 F01
+            {"block_id": "b-summary-1", "text": "70岁女性，入院血压153/71mmHg，高血压？", "inferred": True, "fact_ids": ["F02"]},
+            # 2. Codex 区间反例：96%～100% 漏掉 88% 绝不允许靠全库存在端点自动补挂
+            {"block_id": "b-summary-2", "text": "患者今日氧饱和度维持在96%～100%。", "inferred": True, "fact_ids": ["F02"]},
+        ],
+        "course": [
+            # 3. 影像报告自带旧片对比日期 2026-07-11
+            {"block_id": "b-course-1", "text": "2026-07-16 胸部CT示双肺支扩伴感染，与2026-07-11旧片相比病灶略吸收减少。", "inferred": False, "fact_ids": ["X01"]},
+        ],
+        "diagnoses": [
+            # 4. 多引文否定共存（F01 支撑既往无高血压病史，F02 支撑高血压？）
+            {"block_id": "b-dx-1", "text": "高血压？（既往无高血压病史，待动态血压评估）", "inferred": True, "fact_ids": ["F01", "F02"]},
+        ],
+        "key_findings": [],
+        "treatment": [],
+        "prior_consults": [],
+        "issues": [
+            {
+                "point_index": 1,
+                "conflict": {"block_id": "b-is-1-conflict", "text": "高血压诊断评估", "inferred": True, "fact_ids": ["F02"]},
+                "evidence": [{"block_id": "b-is-1-1", "text": "高血压？（待动态血压评估）", "inferred": False, "fact_ids": ["F02"]}],
+                "ask_departments": [],
+            }
+        ],
+        "extra_hints": [],
+        "dept_focus": [],
+        "data_alerts": [],
+        "rule_hints": [],
+    }
+    added = relink_missing_refs(
+        draft,
+        snapshot=snap,
+        sources=sources,
+        facts=facts,
+        nominations={"anomalies": [], "rules": []},
+    )
+    assert added >= 1
+    assert "F01" in draft["summary"][0]["fact_ids"]
+    # 区间概括绝不自动补挂
+    assert draft["summary"][1]["fact_ids"] == ["F02"]
+
+    checked = validate_draft(
+        draft,
+        snapshot=snap,
+        sources=sources,
+        facts=facts,
+        nominations={"anomalies": [], "rules": []},
+    )
+    assert checked["summary"][0]["review_status"] == "pending_review"
+    assert checked["summary"][1]["review_status"] == "hard_conflict"
+    assert checked["course"][0]["review_status"] != "hard_conflict"
+    assert checked["diagnoses"][0]["review_status"] == "pending_review"
+
+    # 5. repair 候选池补全：待修句块缺少 F01 时，_repair_evidence_pool 须补入 F01 消除盲修
+    pool = pipeline._repair_evidence_pool(
+        [{"block_id": "b-summary-1", "text": "入院血压153/71mmHg", "fact_ids": ["F02"]}],
+        visible=facts,
+        questions=[],
+        tables=direct_tables(sources),
+    )
+    assert any(r["fact_id"] == "F01" for r in pool)
