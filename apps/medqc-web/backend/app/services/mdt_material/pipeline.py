@@ -11,10 +11,20 @@ from fastapi.encoders import jsonable_encoder
 
 from .critic import compact_shadow_stats, critic_mode, run_shadow_critic
 from .document_gaps import document_gaps
-from .draft import DraftError, add_focus, assemble, attach_sources, clean, direct_tables, is_placeholder
+from .draft import (
+    DraftError,
+    _scrub_physician_name,
+    add_focus,
+    assemble,
+    attach_sources,
+    clean,
+    direct_tables,
+    is_placeholder,
+)
 from .extraction import DEPT_CHECKLIST, checklist_department
 from .length import BASIS_TARGET, COUNTS, block_stats, blocks, limits, overlong, preserves_quantities
 from .privacy import call_json
+from .structured_projection import build_key_finding_cards, build_prior_consult_cards
 from .validation import structured_evidence, validate_draft
 
 _PROMPT_VERSION = "mdt-draft-v2"
@@ -24,9 +34,9 @@ B 表示 {text:一句中文,fact_ids:引用数组,inferred:是否归纳}。标�
 - title:B、summary:B[]（病情概要，2至4句高度概括，标 inferred:true 交医生审阅）；
 - course:B[]（诊疗经过，按时间列4至8个节点：严格按事件实际发生或正文嵌入的检验/检查日期排序，禁止用后一日病程提交日期覆盖早期检验日期导致演变方向倒置；优先完整原句摘录关键事件并标 inferred:false，仅少量串联归纳标 inferred:true）；
 - diagnoses:B[]（既有诊断优先原句/结构化引用，相同诊断合并去重勿重复列举，待讨论鉴别标 inferred:true，全部保留不限条数）；
-- key_findings:B[]（挑选关键检查检验重点，保留原始数值单位）；
+- key_findings:B[]（若输入含 key_finding_cards，优先直接返回 {"card_id":"LT01"} 或 {"card_id":"XT01"} 挑选与本次讨论最相关的检验趋势卡与检查报告，由程序按精确数值、完整极值和原始证据直出，严禁手动抄写卡片中已有的检验数值；仅对卡片未覆盖的病程/病理正文重点使用 {text,fact_ids,inferred} 补充）；
 - treatment:B[]（长期医嘱由系统直出，此处列执行/停药摘录及疗效反应归纳）；
-- prior_consults:B[]（既往会诊意见，严格截止前完整原句摘录，同一 doc_group 的会诊文书聚合为1条、禁止拆成多条挤占名额，优先覆盖全部不同日期/科室的会诊；日期严格以所引 fact.date 为准，严禁出现医师个人姓名）；
+- prior_consults:B[]（既往会诊意见，若输入含 prior_consult_cards，优先直接返回 {"card_id":"PC01"} 选用原始会诊摘录；未提供卡片时严格截止前完整原句摘录，同一 doc_group 聚合为1条、日期以所引 fact.date 为准，严禁出现医师个人姓名）；
 - issues:[{point_index:从1起,conflict:B,evidence:B[],ask_departments:已选科室名称数组}]（逐一回答确认的问题，不新增或改写问题，每题正反依据合计最多5条，无可核实资料据实写病历未见）；
 - extra_hints:B[]（额外问题与理由）、dept_focus:[{dept:拟邀科室,items:[{check:清单原名,text,fact_ids,inferred}]}]（按拟邀科室提炼有依据的关注要点）。
 仅对输入 nominations.anomalies 中已列出的 alert_id 在 data_alerts:[{alert:alert_id,is_error:布尔值,text,reason,fact_ids}] 逐一作答，疑错记录禁止在其他句子作依据；仅对输入 nominations.rules 中已列出的 rule_id 在 rule_hints:[{rule:rule_id,applicable:布尔值,text,reason,fact_ids}] 逐一作答。严禁自行编造 nominations 中未列出的 alert_id 或 rule_id；nominations.anomalies 为空时 data_alerts 必须为 []（自发发现的数据疑错请写入 key_findings 或 extra_hints），nominations.rules 为空时 rule_hints 必须为 []。"""
@@ -317,6 +327,11 @@ async def generate_draft(
         visible.append(row)
     if not visible and not any(tables.values()):
         raise DraftError("no_clinical_evidence")
+    kf_cards_list, kf_cards_map = build_key_finding_cards(tables)
+    pc_cards_list, pc_cards_map = build_prior_consult_cards(
+        facts,
+        scrub_fn=(lambda s: _scrub_physician_name(s, staff_names)) if staff_names else None,
+    )
     model_input = {
         "instructions": _INSTRUCTIONS,
         "departments": inputs["departments"],
@@ -329,6 +344,15 @@ async def generate_draft(
         **tables,
         "nominations": _candidates(nominations, facts, structured),
     }
+    if kf_cards_list:
+        model_input["key_finding_cards"] = [
+            {"card_id": c["card_id"], "kind": c["kind"], "text": c["text"]} for c in kf_cards_list
+        ]
+    if pc_cards_list:
+        model_input["prior_consult_cards"] = [
+            {"card_id": c["card_id"], "text": c["text"]} for c in pc_cards_list
+        ]
+    structured_card_ids: set[str] = set()
     draft = assemble(
         await generate("draft", model_input),
         inputs,
@@ -337,6 +361,9 @@ async def generate_draft(
         facts,
         focus_matches=matches,
         staff_names=staff_names,
+        key_finding_cards=kf_cards_map,
+        prior_consult_cards=pc_cards_map,
+        structured_block_ids_out=structured_card_ids,
     )
     await report("S6", 82)
     missing = _missing(draft, matches)
@@ -358,7 +385,11 @@ async def generate_draft(
         )
         add_focus(draft, supplement, required, missing_refs=matches)
 
-    long = overlong(draft, inputs["length"])
+    long = {
+        bid: lim
+        for bid, lim in overlong(draft, inputs["length"]).items()
+        if bid not in structured_card_ids
+    }
     if long:
         response = await generate(
             "compress",

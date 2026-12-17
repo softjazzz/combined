@@ -60,11 +60,35 @@ def _diagnosis_norm(text: str) -> str:
     return compact.lower()
 
 
+_DANGLING_FRAGMENT_RE = re.compile(r"(?:为|是|的|及|与|和|、|：|:|，|,|；|;)$")
+_CONNECTIVE_FRAGMENT_RE = re.compile(
+    r"^(?:遂以|予以|加以|故以|并以|从而|因此|故拟|遂拟|拟行|拟予|考虑|建议|提示|以及|或者)$"
+)
+_DX_MULTI_SPLIT_RE = re.compile(r"[；;\n]+|(?<=\S)\s*(?=\d{1,2}[、.．]\s*[\u4e00-\u9fff])")
+
+
+def _is_degenerate_fragment(text: str) -> bool:
+    stripped = str(text or "").strip().rstrip("。.")
+    if len(stripped) < 2:
+        return True
+    if _DANGLING_FRAGMENT_RE.search(stripped) or _CONNECTIVE_FRAGMENT_RE.fullmatch(stripped):
+        return True
+    return False
+
+
+def _dx_sub_norms(text: str) -> list[str]:
+    parts = [p.strip() for p in _DX_MULTI_SPLIT_RE.split(text or "") if p.strip()]
+    norms = [_diagnosis_norm(p) for p in parts]
+    return [n for n in norms if len(n) >= 2]
+
+
 def _dedupe_diagnoses(items: list[dict], facts: list[dict]) -> list[dict]:
-    """合并模型重复输出的相同诊断，再补充未覆盖的已抽取诊断，避免同一诊断反复出现。"""
+    """合并模型重复输出的相同诊断，再逐子项补充未覆盖的已抽取诊断，避免重复、碎词及复合诊断被整条误吞。"""
     deduped: list[dict] = []
     norm_to_idx: dict[str, int] = {}
     for entry in items:
+        if _is_degenerate_fragment(entry.get("text", "")):
+            continue
         norm = _diagnosis_norm(entry["text"])
         if norm and norm in norm_to_idx:
             target = deduped[norm_to_idx[norm]]
@@ -76,23 +100,67 @@ def _dedupe_diagnoses(items: list[dict], facts: list[dict]) -> list[dict]:
 
     diagnosed = {ref for entry in deduped for ref in entry["fact_ids"]}
     existing_norms = [n for n in norm_to_idx if len(n) >= 2]
+    for entry in deduped:
+        for sub in _dx_sub_norms(entry["text"]):
+            if sub not in existing_norms:
+                existing_norms.append(sub)
+
+    def _already_covered(cand_norm: str) -> bool:
+        if not cand_norm:
+            return True
+        if cand_norm in norm_to_idx:
+            return True
+        # 仅当已有诊断完整包含候选诊断（已有更具体）时视为已覆盖；绝不因已有短诊断出现在较长复合诊断里而吞掉多余诊断。
+        if len(cand_norm) >= 3 and any(cand_norm in ex for ex in existing_norms):
+            return True
+        return False
+
+    def _split_raw_dx_items(text: str) -> list[str]:
+        parts = [p.strip() for p in _DX_MULTI_SPLIT_RE.split(text or "") if p.strip()]
+        return parts if len(parts) > 1 else [text.strip()]
+
     for fact in facts:
         if fact.get("category") != "诊断" or fact["fact_id"] in diagnosed:
             continue
-        f_norm = _diagnosis_norm(fact["quote"])
-        if f_norm and (
-            f_norm in norm_to_idx
-            or (len(f_norm) >= 4 and any(f_norm in ex for ex in existing_norms))
-        ):
+        quote = str(fact.get("quote") or "").strip()
+        if _is_degenerate_fragment(quote):
+            diagnosed.add(fact["fact_id"])
+            continue
+        f_norm = _diagnosis_norm(quote)
+        if len(f_norm) < 2:
+            diagnosed.add(fact["fact_id"])
+            continue
+        raw_parts = _split_raw_dx_items(quote)
+        if len(raw_parts) > 1:
+            uncovered_parts: list[tuple[str, str]] = []
+            for part in raw_parts:
+                if _is_degenerate_fragment(part):
+                    continue
+                pn = _diagnosis_norm(part)
+                if len(pn) < 2 or _already_covered(pn):
+                    continue
+                if any(pn == existing_pn for _, existing_pn in uncovered_parts):
+                    continue
+                uncovered_parts.append((part, pn))
+            diagnosed.add(fact["fact_id"])
+            for part_text, part_norm in uncovered_parts:
+                entry = sentence(
+                    {"text": part_text, "fact_ids": [fact["fact_id"]]},
+                    f"dx-{len(deduped) + 1}",
+                )
+                norm_to_idx[part_norm] = len(deduped)
+                existing_norms.append(part_norm)
+                deduped.append(entry)
+            continue
+        if _already_covered(f_norm):
             diagnosed.add(fact["fact_id"])
             continue
         entry = sentence(
-            {"text": fact["quote"], "fact_ids": [fact["fact_id"]]},
+            {"text": quote, "fact_ids": [fact["fact_id"]]},
             f"dx-{len(deduped) + 1}",
         )
-        if f_norm:
-            norm_to_idx[f_norm] = len(deduped)
-            existing_norms.append(f_norm)
+        norm_to_idx[f_norm] = len(deduped)
+        existing_norms.append(f_norm)
         diagnosed.add(fact["fact_id"])
         deduped.append(entry)
 
@@ -253,9 +321,91 @@ def sentence(row, key, fields=("text",)) -> dict:
     }
 
 
+_POINT_INDEX_STR_RE = re.compile(r"^(?:[Qq#]\s*)?0*(\d+)$")
+
+
+def _parse_point_index(value: object) -> int | None:
+    if type(value) is int:
+        return value
+    if isinstance(value, str):
+        m = _POINT_INDEX_STR_RE.fullmatch(value.strip())
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def _merge_single_point_issues(issues: list[dict]) -> dict:
+    """单讨论议题被模型拆成顺序多条 issues 时安全归并，先逐条硬校验每条子项均带有效非空 fact_ids 与 evidence。"""
+    conflict_texts: list[str] = []
+    conflict_refs: list[str] = []
+    conflict_inferred = False
+    merged_evidence: list[dict] = []
+    asked: list[str] = []
+
+    for item in issues:
+        raw_conflict = item.get("conflict")
+        if isinstance(raw_conflict, str):
+            c_text = clean(raw_conflict)
+            c_refs = item.get("fact_ids", [])
+            c_inf = item.get("inferred") is True
+        elif isinstance(raw_conflict, dict):
+            c_text = clean(raw_conflict.get("text"))
+            c_refs = raw_conflict.get("fact_ids", [])
+            c_inf = raw_conflict.get("inferred") is True
+        else:
+            raise DraftError("discussion_mismatch")
+        if (
+            not c_text
+            or not isinstance(c_refs, list)
+            or not c_refs
+            or any(not isinstance(r, str) or not r.strip() for r in c_refs)
+        ):
+            raise DraftError("discussion_mismatch")
+        if c_text not in conflict_texts:
+            conflict_texts.append(c_text)
+        conflict_refs.extend(c_refs)
+        conflict_inferred = conflict_inferred or c_inf
+
+        ev = item.get("evidence")
+        if not isinstance(ev, list) or not ev or not all(isinstance(row, dict) for row in ev):
+            raise DraftError("missing_discussion_evidence")
+        merged_evidence.extend(ev)
+        raw_asked = item.get("ask_departments")
+        if isinstance(raw_asked, list):
+            asked.extend(d for d in raw_asked if isinstance(d, str))
+
+    return {
+        "point_index": 1,
+        "conflict": {
+            "text": _join_clauses(conflict_texts),
+            "fact_ids": list(dict.fromkeys(conflict_refs)),
+            "inferred": conflict_inferred,
+        },
+        "evidence": merged_evidence,
+        "ask_departments": list(dict.fromkeys(asked)),
+    }
+
+
 def _issues(raw: dict, inputs: dict) -> list[dict]:
     count = len(inputs["discussion_points"])
     issues = rows(raw, "issues")
+    if 1 <= count <= 5 and issues:
+        parsed = [_parse_point_index(item.get("point_index")) for item in issues]
+        issues = [
+            ({**item, "point_index": idx} if idx is not None else item)
+            for item, idx in zip(issues, parsed)
+        ]
+        if (
+            count == 1
+            and len(issues) > 1
+            and all(type(idx) is int for idx in parsed)
+            and sorted(parsed) == list(range(1, len(issues) + 1))
+        ):
+            issues = [_merge_single_point_issues(issues)]
+        elif len(issues) == count:
+            raw_indexes = [item.get("point_index") for item in issues]
+            if raw_indexes == list(range(0, count)) or (count == 1 and raw_indexes == [None]):
+                issues = [{**item, "point_index": i} for i, item in enumerate(issues, 1)]
     indexes = [item.get("point_index") for item in issues]
     if (
         not 1 <= count <= 5
@@ -348,6 +498,48 @@ def add_focus(draft: dict, raw: dict, allowed: dict, *, missing_refs=None, focus
                 items.append({**block, "check": name})
 
 
+def _resolve_section_items(
+    source: list[dict],
+    prefix: str,
+    fields: tuple[str, ...],
+    *,
+    slice_limit: int | None,
+    card_map: dict[str, dict] | None = None,
+    structured_ids_out: set[str] | None = None,
+) -> list[dict]:
+    """将模型输出项解析为标准句块；若命中只读 card_id 则由服务端直接渲染精确文本与 fact_ids。"""
+    resolved: list[dict] = []
+    seen_cards: set[str] = set()
+    for item in source:
+        if slice_limit is not None and len(resolved) >= slice_limit:
+            break
+        raw_cid = item.get("card_id") if isinstance(item, dict) else None
+        if isinstance(raw_cid, str) and raw_cid.strip():
+            cid = raw_cid.strip()
+            if card_map and cid in card_map:
+                if cid in seen_cards:
+                    continue
+                seen_cards.add(cid)
+                card = card_map[cid]
+                bid = f"b-{prefix}-{len(resolved) + 1}"
+                resolved.append(
+                    {
+                        "block_id": bid,
+                        "text": card["text"],
+                        "inferred": False,
+                        "fact_ids": list(card["fact_ids"]),
+                    }
+                )
+                if structured_ids_out is not None:
+                    structured_ids_out.add(id(resolved[-1]))
+                continue
+            # 未知 card_id 且无正文时忽略，不构造空块。
+            if not any(clean(item.get(f)) for f in (*fields, "text")):
+                continue
+        resolved.append(sentence(item, f"{prefix}-{len(resolved) + 1}", fields))
+    return resolved
+
+
 def assemble(
     raw: dict,
     inputs: dict,
@@ -357,10 +549,18 @@ def assemble(
     *,
     focus_matches=None,
     staff_names: tuple[str, ...] = (),
+    key_finding_cards: dict[str, dict] | None = None,
+    prior_consult_cards: dict[str, dict] | None = None,
+    structured_block_ids_out: set[str] | None = None,
 ) -> dict:
     if not isinstance(raw, dict) or not raw:
         raise DraftError("empty_draft")
     result = {"title": sentence(raw.get("title"), "title-1"), "issues": _issues(raw, inputs)}
+    card_maps = {
+        "key_findings": key_finding_cards,
+        "prior_consults": prior_consult_cards,
+    }
+    card_obj_ids: set[int] = set()
     for section, (prefix, fields) in _SECTIONS.items():
         source = rows(raw, section)
         if not source and section in {"summary", "course", "diagnoses"}:
@@ -371,9 +571,14 @@ def assemble(
             source = sorted(source, key=lambda row: row["date"])
         # prior_consults 先完整收集再按文书聚合去重与截断，避免同一份会诊拆多条提前挤掉其他会诊。
         slice_limit = None if section == "prior_consults" else COUNTS.get(section)
-        result[section] = [
-            sentence(item, f"{prefix}-{i}", fields) for i, item in enumerate(source[:slice_limit], 1)
-        ]
+        result[section] = _resolve_section_items(
+            source,
+            prefix,
+            fields,
+            slice_limit=slice_limit,
+            card_map=card_maps.get(section),
+            structured_ids_out=card_obj_ids,
+        )
     # 不让成稿遗漏已经抽取的诊断，同时合并重复诊断避免冗余审阅。
     result["diagnoses"] = _dedupe_diagnoses(result["diagnoses"], facts)
     result["prior_consults"] = _reconcile_prior_consults(
@@ -394,6 +599,10 @@ def assemble(
         for sec, blk in blocks(result):
             if sec != "diagnoses":
                 blk["text"] = _scrub_physician_name(blk["text"], staff_names)
+    if structured_block_ids_out is not None and card_obj_ids:
+        for _, blk in blocks(result):
+            if id(blk) in card_obj_ids:
+                structured_block_ids_out.add(blk["block_id"])
     return result
 
 

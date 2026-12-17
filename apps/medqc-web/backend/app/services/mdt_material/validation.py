@@ -659,6 +659,11 @@ def _unit(value):
     # 毫克与克等不做换算，避免同数不同单位被放行；仅统一科学计数法与容积/标准单位大小写变体。
     u = (value or "").replace("µ", "μ").replace("％", "%").replace("ℓ", "L")
     u = re.sub(
+        r"[×*xX]?\*10(\d+)",
+        lambda m: f"×10^{m.group(1)}",
+        u,
+    )
+    u = re.sub(
         r"[×*xX]10(?:[\^~～](\d+)|([⁰¹²³⁴⁵⁶⁷⁸⁹]+))",
         lambda m: f"×10^{m.group(1) or m.group(2).translate(_SUPERSCRIPT_DIGITS)}",
         u,
@@ -834,7 +839,7 @@ def _supports(claim, prefix, ref, clocks, *, raw_before: str = "", is_ref_bound:
         if not _named(prefix, ref):
             return False
         value = str(row.get("dose", row.get("value", "")))
-        measure = _QUANTITY.fullmatch(f"{value} {row['unit']}".strip())
+        measure = _QUANTITY.fullmatch(f"{value} {_unit(row['unit'])}".strip())
         return measure and _measure(measure) == _measure(claim)
     # 文书中的两项数值也不能跨项目或跨时点借用。只在同一时点短句中找所声称的项目和数字。
     all_ref_clocks = _find_clocks(ref.original)
@@ -1077,8 +1082,13 @@ def _classify_provenance(
     if not clauses:
         return "ai_summary"
 
-    # 1. 仅引用结构化行且全部由结构化字段直出 → structured
-    if all(ref.row for ref in refs) and all(_clause_is_structured_projection(c, refs) for c in clauses):
+    # 1. 仅引用结构化行且全部由结构化字段直出（含确定性检验趋势卡/检查直出卡） → structured
+    from .structured_projection import matches_structured_card_projection
+
+    if all(ref.row for ref in refs) and (
+        all(_clause_is_structured_projection(c, refs) for c in clauses)
+        or matches_structured_card_projection(text, refs)
+    ):
         return "structured"
     # 2. 全部由完整语义上下文原文摘录构成 → excerpt（先整句后分句，避免完整多逗号原句被前分句修饰语误拦）
     if (sentences and all(_clause_is_full_context_excerpt(s, refs) for s in sentences)) or all(
@@ -1542,31 +1552,43 @@ def _verify(
             add("citation_unverified", "疑错记录不可作为其他内容的依据", hard=True)
         else:
             refs.append(ref)
-            if ref.kind != "question" and _negation_conflict(text, ref):
-                add("citation_unverified", "句中否定含义与原文不符", hard=True)
     clinical_refs = [ref for ref in refs if ref.kind != "question"]
     # R4：医生讨论题面（Qxx）不能充当临床病历证据；临床断言章节的数值、时点、状态与共同词核验彻底排除题面。
     if refs and not clinical_refs and section != "conflict":
         add("citation_unverified", "讨论问题不能代替临床病历证据，请补充原始病历引用或删除", hard=True)
     # 题面仅用于关联讨论问题，临床断言章节（section != "conflict"）的所有事实核验只使用临床证据。
     fact_refs = refs if section == "conflict" else clinical_refs
-    for note in evidence_conflicts(
-        text,
-        (ref.original for ref in clinical_refs if ref.source_ids),
-        (ref.row["drug_name"] for ref in clinical_refs if ref.row and ref.row.get("drug_name")),
-    ):
-        add("citation_unverified", note, hard=True)
-    if (
-        fact_refs
-        and not _shares_terms(text, fact_refs)
-        and not _QUANTITY.search(text)
-        and not _QUALITATIVE.search(text)
-    ):
-        add("citation_unverified", "句子与所引原文缺少可核实的共同词", hard=False)
-    if clinical_refs:
-        for status, note in _state_issues(text, clinical_refs):
-            add(status, note, hard=True)
-    _clause_issues(text, fact_refs, add)
+    from .structured_projection import matches_structured_card_projection
+
+    is_exact_structured_card = bool(
+        not stale_evidence
+        and not hard_issues
+        and clinical_refs
+        and len(clinical_refs) == len(refs)
+        and all(ref.row for ref in clinical_refs)
+        and matches_structured_card_projection(text, clinical_refs)
+    )
+    if not is_exact_structured_card:
+        for ref in clinical_refs:
+            if _negation_conflict(text, ref):
+                add("citation_unverified", "句中否定含义与原文不符", hard=True)
+        for note in evidence_conflicts(
+            text,
+            (ref.original for ref in clinical_refs if ref.source_ids),
+            (ref.row["drug_name"] for ref in clinical_refs if ref.row and ref.row.get("drug_name")),
+        ):
+            add("citation_unverified", note, hard=True)
+        if (
+            fact_refs
+            and not _shares_terms(text, fact_refs)
+            and not _QUANTITY.search(text)
+            and not _QUALITATIVE.search(text)
+        ):
+            add("citation_unverified", "句子与所引原文缺少可核实的共同词", hard=False)
+        if clinical_refs:
+            for status, note in _state_issues(text, clinical_refs):
+                add(status, note, hard=True)
+        _clause_issues(text, fact_refs, add)
 
     # 服务端强制判定四种内容来源，并永久保留初始来源 origin_provenance（防医生微调标点覆盖 AI 归纳来源）。
     provenance = _classify_provenance(block, text, clinical_refs, section=section, doctor_edited=doctor_edited)

@@ -1,0 +1,416 @@
+"""MDT 确定性结构化直出投影层（第一阶段）。
+
+职责严格单一：
+1. 将冻结后的结构化检验、影像/病理报告与会诊原文预聚合为带精确 fact_ids 的只读候选卡（LT/XT/PC）；
+2. 检验趋势卡严格按同指标、同单位分组，完整保留真实极值（谷值/峰值）及中间异常点，
+   同日多点精确到 HH:MM，杜绝自由文本“只写起止值掩盖中间低氧/异常”的失真；
+3. 提供纯确定性投影校验 matches_structured_card_projection，仅当句块文本与所引结构化行的
+   标准投影逐字一致时才认可为 structured 来源；任何篡改数值/单位/时间立即失配并交由核验器红灯拦截。
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
+import re
+from typing import Iterable
+
+from .snapshot import parse_time
+from .validation import clean_text
+
+_NUM_VALUE_RE = re.compile(r"^[<>≤≥]?\s*([-+]?\d+(?:\.\d+)?)$")
+_ABNORMAL_INDICATORS = frozenset({"H", "HH", "L", "LL", "↑", "↓", "偏高", "偏低", "高", "低", "阳性", "异常", "A", "+", "++", "+++"})
+_ABNORMAL_TEXT_RE = re.compile(r"阳性|弱阳性|\+{1,4}|检出|查见|异常|危急")
+_KEY_CLINICAL_METRIC_RE = re.compile(
+    r"血红蛋白|HGB|Hb|白细胞|WBC|血小板|PLT|中性粒|NEUT|C反应蛋白|CRP|降钙素原|PCT|"
+    r"肌酐|Cr|eGFR|肾小球滤过|钾|钠|氯|钙|BNP|proBNP|肌钙蛋白|cTn|乳酸|Lac|"
+    r"氧分压|pO2|二氧化碳分压|pCO2|氧饱和度|SpO2|pH|白蛋白|Alb|总胆红素|TBIL|ALT|AST|"
+    r"D-?二聚体|D-?Dimer|FDP|纤维蛋白原|PT|APTT|INR|隐血|潜血|培养|涂片",
+    re.I,
+)
+_UNIT_NORM_MAP = {
+    "pg/ml": "pg/ml",
+    "ng/ml": "ng/ml",
+    "ug/ml": "μg/ml",
+    "μg/ml": "μg/ml",
+    "µg/ml": "μg/ml",
+    "ug/l": "μg/l",
+    "μg/l": "μg/l",
+    "mg/l": "mg/l",
+    "g/l": "g/l",
+    "mmol/l": "mmol/l",
+    "umol/l": "μmol/l",
+    "μmol/l": "μmol/l",
+    "µmol/l": "μmol/l",
+    "u/l": "u/l",
+    "iu/l": "iu/l",
+    "mmhg": "mmhg",
+    "kpa": "kpa",
+    "%": "%",
+    "％": "%",
+    "s": "s",
+    "秒": "s",
+}
+
+
+def _norm_space(text: str) -> str:
+    return "".join(str(text or "").split())
+
+
+def _clean_item_display(row: dict) -> str:
+    raw = str(row.get("item_name") or row.get("item_code") or "").strip()
+    cleaned = raw.lstrip("*＊ ").strip()
+    return cleaned or raw
+
+
+def _metric_group_key(row: dict) -> tuple[str, str]:
+    """按规范化项目名 + 规范化单位分组；单位不同绝不强行合并。"""
+    name = _clean_item_display(row)
+    key_name = re.sub(r"(?:测定|检查|检测|定量|定性)$", "", name).strip().lower() or name.lower()
+    raw_unit = _norm_space(str(row.get("unit") or "")).lower()
+    unit_key = _UNIT_NORM_MAP.get(raw_unit, raw_unit)
+    return key_name, unit_key
+
+
+def _parse_numeric(value: object) -> Decimal | None:
+    text = str(value or "").strip()
+    m = _NUM_VALUE_RE.fullmatch(text)
+    if not m:
+        return None
+    try:
+        return Decimal(m.group(1))
+    except InvalidOperation:
+        return None
+
+
+def _row_time(row: dict) -> datetime | None:
+    for key in ("report_time", "available_at"):
+        val = row.get(key)
+        if val:
+            dt = parse_time(val)
+            if dt is not None:
+                return dt
+    return None
+
+
+def _is_abnormal_lab(row: dict) -> bool:
+    ind = str(row.get("abnormal_indicator") or "").strip().upper()
+    if ind in _ABNORMAL_INDICATORS:
+        return True
+    val = str(row.get("value") or "").strip()
+    if val and _ABNORMAL_TEXT_RE.search(val):
+        return True
+    return False
+
+
+_LEADING_EM_DASH_REF_RE = re.compile(r"^[—–\s]+-(?=\d+(?:\.\d+)?\s*[-~～–—至]\s*\d)")
+_HIS_TEN_POW_UNIT_RE = re.compile(r"[×*xX]?\*10(\d+)/")
+
+
+def _clean_unit_display(raw: object) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    return _HIS_TEN_POW_UNIT_RE.sub(r"×10^\1/", text)
+
+
+def _clean_ref_range(raw: object) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    text = re.sub(r"^\s*参考(?:范围|值)?\s*[:：]?\s*", "", text).strip()
+    text = _LEADING_EM_DASH_REF_RE.sub("", text).strip()
+    # 过长多段参考说明不塞进单句趋势卡，避免超出合理阅读篇幅。
+    if len(text) > 24 or "\n" in text:
+        return ""
+    return text
+
+
+def _select_trend_points(rows: list[dict]) -> list[dict]:
+    """按时间顺序挑选趋势点位：<=3 点全保留；>=4 点强制保留首点、谷值、峰值、中间异常及末点。"""
+    if len(rows) <= 3:
+        return list(rows)
+
+    selected_idx: set[int] = {0, len(rows) - 1}
+    numeric_pts: list[tuple[int, Decimal]] = []
+    for i, r in enumerate(rows):
+        num = _parse_numeric(r.get("value"))
+        if num is not None:
+            numeric_pts.append((i, num))
+        elif _is_abnormal_lab(r):
+            selected_idx.add(i)
+
+    if numeric_pts:
+        min_idx = min(numeric_pts, key=lambda pair: (pair[1], pair[0]))[0]
+        max_idx = max(numeric_pts, key=lambda pair: (pair[1], -pair[0]))[0]
+        selected_idx.add(min_idx)
+        selected_idx.add(max_idx)
+
+    ordered = [rows[i] for i in sorted(selected_idx)]
+    # 极端非数值多点时仍保首、末与关键异常，上限 5 点保持单句可读。
+    if len(ordered) > 5:
+        keep = [ordered[0]]
+        middle = [r for r in ordered[1:-1] if _is_abnormal_lab(r)][:3]
+        keep.extend(middle)
+        keep.append(ordered[-1])
+        ordered = keep
+    return ordered
+
+
+def _format_point_time(dt: datetime | None, *, include_hm: bool) -> str:
+    if dt is None:
+        return ""
+    if include_hm and (dt.hour or dt.minute):
+        return dt.strftime("%Y-%m-%d %H:%M")
+    return dt.strftime("%Y-%m-%d")
+
+
+def render_lab_trend_text(rows: list[dict]) -> str:
+    """将同一指标按时间排序的点位渲染为确定性标准句块文本（兼容核验器逐点核对）。"""
+    if not rows:
+        return ""
+    item_name = _clean_item_display(rows[-1])
+    dts = [_row_time(r) for r in rows]
+    date_keys = [dt.strftime("%Y-%m-%d") for dt in dts if dt is not None]
+    same_day_multi = len(date_keys) != len(set(date_keys))
+
+    parts: list[str] = []
+    for idx, (row, dt) in enumerate(zip(rows, dts)):
+        t_str = _format_point_time(dt, include_hm=same_day_multi)
+        val = str(row.get("value") or "").strip()
+        unit = _clean_unit_display(row.get("unit"))
+        val_unit = f"{val}{unit}" if (unit and not val.endswith(unit)) else val
+        if idx == 0:
+            head = f"{t_str} {item_name} {val_unit}".strip()
+        else:
+            head = f"{t_str} {val_unit}".strip() if t_str else val_unit
+        if head:
+            parts.append(head)
+
+    text = "，".join(parts)
+    ref_range = _clean_ref_range(rows[-1].get("reference_range"))
+    if ref_range and _parse_numeric(rows[-1].get("value")) is not None:
+        text = f"{text}（参考{ref_range}）"
+    return clean_text(text)
+
+
+def build_lab_trend_cards(labs: list[dict], *, max_cards: int = 20) -> list[dict]:
+    """按同指标同单位聚合结构化检验为 LT01..LTnn 趋势候选卡。"""
+    groups: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    for row in labs or ():
+        if not isinstance(row, dict):
+            continue
+        fid = str(row.get("fact_id") or "").strip()
+        val = str(row.get("value") or "").strip()
+        name = _clean_item_display(row)
+        if not fid or not val or not name:
+            continue
+        groups[_metric_group_key(row)].append(row)
+
+    scored: list[tuple[tuple[int, int, int, str], list[dict], str]] = []
+    for (metric_key, _), raw_rows in groups.items():
+        # 按时间升序稳定排序
+        ordered = sorted(
+            raw_rows,
+            key=lambda r: (
+                _row_time(r) or datetime.min,
+                str(r.get("fact_id") or ""),
+            ),
+        )
+        # 剔除同时间同值的精确重复行
+        deduped: list[dict] = []
+        seen_tv: set[tuple[str, str]] = set()
+        for r in ordered:
+            dt = _row_time(r)
+            tv = (dt.isoformat() if dt else "", str(r.get("value") or "").strip())
+            if tv in seen_tv:
+                continue
+            seen_tv.add(tv)
+            deduped.append(r)
+
+        selected = _select_trend_points(deduped)
+        has_abn = any(_is_abnormal_lab(r) for r in deduped)
+        distinct_vals = {str(r.get("value") or "").strip() for r in deduped}
+        is_dynamic = len(distinct_vals) >= 2
+        is_key_metric = bool(_KEY_CLINICAL_METRIC_RE.search(_clean_item_display(deduped[-1])))
+        if not (has_abn or is_dynamic or is_key_metric):
+            continue
+
+        text = render_lab_trend_text(selected)
+        if not text:
+            continue
+        # 优先排：异常且动态变化 > 异常关键指标 > 异常单点 > 动态变化 > 关键常规指标
+        priority = (
+            1 if has_abn else 0,
+            1 if is_dynamic else 0,
+            1 if is_key_metric else 0,
+            str(selected[-1].get("report_time") or selected[-1].get("available_at") or ""),
+        )
+        scored.append((priority, selected, text))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    cards: list[dict] = []
+    for idx, (_, selected, text) in enumerate(scored[:max_cards], 1):
+        cards.append(
+            {
+                "card_id": f"LT{idx:02d}",
+                "kind": "lab_trend",
+                "metric": _clean_item_display(selected[-1]),
+                "text": text,
+                "fact_ids": [str(r["fact_id"]) for r in selected],
+            }
+        )
+    return cards
+
+
+def _trim_exam_conclusion(text: str, max_len: int = 120) -> str:
+    cleaned = clean_text(text)
+    if len(cleaned) <= max_len:
+        return cleaned
+    # 尽量在完整句末边界截断，不生硬腰斩词语或数字。
+    cut = cleaned[:max_len]
+    for sep in ("。", "；", ";", "，", ","):
+        pos = cut.rfind(sep)
+        if pos >= max_len // 2:
+            return cut[: pos + 1]
+    return cut
+
+
+def render_exam_card_text(row: dict) -> str:
+    exam_name = clean_text(str(row.get("exam_name") or ""))
+    conclusion = _trim_exam_conclusion(str(row.get("conclusion") or ""))
+    if not exam_name or not conclusion:
+        return ""
+    dt = _row_time(row)
+    date_str = dt.strftime("%Y-%m-%d") if dt else ""
+    body = f"{exam_name}：{conclusion}"
+    return f"{date_str} {body}".strip() if date_str else body
+
+
+def build_exam_cards(exams: list[dict], *, max_cards: int = 12) -> list[dict]:
+    """将结构化检查/病理报告投影为 XT01..XTnn 直出候选卡。"""
+    ordered = sorted(
+        [r for r in (exams or ()) if isinstance(r, dict) and r.get("fact_id") and r.get("conclusion")],
+        key=lambda r: (_row_time(r) or datetime.min, str(r.get("fact_id") or "")),
+    )
+    cards: list[dict] = []
+    for idx, row in enumerate(ordered[:max_cards], 1):
+        text = render_exam_card_text(row)
+        if not text:
+            continue
+        cards.append(
+            {
+                "card_id": f"XT{idx:02d}",
+                "kind": "exam_report",
+                "metric": clean_text(str(row.get("exam_name") or "")),
+                "text": text,
+                "fact_ids": [str(row["fact_id"])],
+            }
+        )
+    return cards
+
+
+def build_key_finding_cards(tables: dict) -> tuple[list[dict], dict[str, dict]]:
+    """构造供模型选题的 key_finding_cards 清单及服务端只读查找表。"""
+    cards = [
+        *build_lab_trend_cards(tables.get("labs") or []),
+        *build_exam_cards(tables.get("exams") or []),
+    ]
+    return cards, {card["card_id"]: card for card in cards}
+
+
+def build_prior_consult_cards(
+    facts: list[dict],
+    *,
+    scrub_fn=None,
+    max_cards: int = 8,
+) -> tuple[list[dict], dict[str, dict]]:
+    """按会诊文书预聚合截止前会诊原文直出卡（PC01..PCnn），避免模型改写会诊日期或虚构建议。"""
+    by_doc: dict[str, list[dict]] = defaultdict(list)
+    for f in facts or ():
+        if isinstance(f, dict) and f.get("category") == "会诊意见" and f.get("fact_id"):
+            doc_key = str(f.get("document_id") or f["fact_id"])
+            by_doc[doc_key].append(f)
+
+    entries: list[tuple[str, str, list[str]]] = []
+    for _, doc_facts in by_doc.items():
+        doc_date = next((str(f.get("date") or "") for f in doc_facts if f.get("date")), "")
+        parts: list[str] = []
+        used_ids: list[str] = []
+        for f in doc_facts:
+            raw_q = clean_text(str(f.get("quote") or ""))
+            q = scrub_fn(raw_q) if scrub_fn else raw_q
+            if not q or q in parts:
+                continue
+            if parts and sum(len(p) for p in parts) + len(q) > 100:
+                break
+            parts.append(q)
+            used_ids.append(str(f["fact_id"]))
+        if not parts:
+            continue
+        body = "，".join(p.rstrip("，,；;。.") for p in parts[:-1] if p.rstrip("，,；;。."))
+        tail = parts[-1].lstrip("，,；;。.") or parts[-1]
+        joined = f"{body}，{tail}" if body else tail
+        text = f"{doc_date}，{joined}" if doc_date and not joined.startswith(doc_date) else joined
+        entries.append((doc_date or "9999-99-99", text, used_ids))
+
+    entries.sort(key=lambda item: (item[0], item[1]))
+    cards: list[dict] = []
+    for idx, (_, text, used_ids) in enumerate(entries[:max_cards], 1):
+        cards.append(
+            {
+                "card_id": f"PC{idx:02d}",
+                "kind": "prior_consult",
+                "text": text,
+                "fact_ids": used_ids,
+            }
+        )
+    return cards, {card["card_id"]: card for card in cards}
+
+
+def matches_structured_card_projection(text: str, refs: Iterable[object]) -> bool:
+    """确定性核对句块文本是否与所引结构化行的标准趋势/检查直出模板逐字一致。
+
+    若文本被模型或外部篡改任意数值、单位、日期或结论，必然返回 False（绝不放行篡改）。
+    """
+    ref_list = [r for r in refs if getattr(r, "row", None)]
+    if not ref_list:
+        return False
+    norm_text = _norm_space(clean_text(text)).strip("。.;；，, ")
+    if not norm_text:
+        return False
+
+    # 1. 多点/单点同指标检验趋势直出投影校验
+    if all("value" in r.row for r in ref_list):
+        rows = [
+            {
+                **r.row,
+                "available_at": r.row.get("available_at") or getattr(r, "available_at", None),
+            }
+            for r in ref_list
+        ]
+        keys = {_metric_group_key(row) for row in rows}
+        if len(keys) == 1:
+            ordered = sorted(
+                rows,
+                key=lambda r: (
+                    _row_time(r) or datetime.min,
+                    str(r.get("value") or ""),
+                ),
+            )
+            rendered = _norm_space(render_lab_trend_text(ordered)).strip("。.;；，, ")
+            if rendered and norm_text == rendered:
+                return True
+
+    # 2. 单条检查报告标准直出投影校验
+    if len(ref_list) == 1 and "conclusion" in ref_list[0].row:
+        row0 = {
+            **ref_list[0].row,
+            "available_at": ref_list[0].row.get("available_at") or getattr(ref_list[0], "available_at", None),
+        }
+        rendered = _norm_space(render_exam_card_text(row0)).strip("。.;；，, ")
+        if rendered and norm_text == rendered:
+            return True
+
+    return False

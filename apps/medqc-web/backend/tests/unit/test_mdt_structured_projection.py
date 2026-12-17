@@ -1,0 +1,329 @@
+"""第一阶段结构化事实直出 + 确定性合成反例回归测试（零真实模型调用）。"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime
+from types import SimpleNamespace
+
+import pytest
+
+from app.services.mdt_material import pipeline
+from app.services.mdt_material.draft import DraftError, _dedupe_diagnoses, _issues, direct_tables
+from app.services.mdt_material.snapshot import build_snapshot
+from app.services.mdt_material.sources import SourceSet
+from app.services.mdt_material.structured_projection import (
+    build_exam_cards,
+    build_key_finding_cards,
+    build_lab_trend_cards,
+    build_prior_consult_cards,
+    matches_structured_card_projection,
+)
+from app.services.mdt_material.validation import resolve_references, validate_draft
+
+
+def _lab(rid, name, value, unit, t, *, abn="H", ref="0-125"):
+    return {
+        "record_id": rid,
+        "item_code": name,
+        "item_name": name,
+        "value": value,
+        "unit": unit,
+        "abnormal_indicator": abn,
+        "reference_range": ref,
+        "report_time": datetime.fromisoformat(t),
+        "available_at": datetime.fromisoformat(t),
+    }
+
+
+def _exam(rid, name, conclusion, t):
+    return {
+        "record_id": rid,
+        "exam_name": name,
+        "conclusion": conclusion,
+        "report_time": datetime.fromisoformat(t),
+        "available_at": datetime.fromisoformat(t),
+    }
+
+
+def test_lab_trend_card_preserves_intraday_valley_and_passes_strict_validation():
+    """Codex 核心反例：同日 08:00 96% -> 10:00 88% -> 12:00 98% -> 14:00 100% 必须保留 88% 谷值并精确到分钟。"""
+    sources = SourceSet(
+        {"lab": "present", "exam": "empty", "drug_order": "empty"},
+        labs=[
+            _lab("lab1", "氧饱和度", "96", "%", "2026-07-30T08:00:00", abn="N", ref="95-100"),
+            _lab("lab2", "氧饱和度", "88", "%", "2026-07-30T10:00:00", abn="L", ref="95-100"),
+            _lab("lab3", "氧饱和度", "98", "%", "2026-07-30T12:00:00", abn="N", ref="95-100"),
+            _lab("lab4", "氧饱和度", "100", "%", "2026-07-30T14:00:00", abn="N", ref="95-100"),
+        ],
+        exams=[],
+        orders=[],
+        binding_key="syn",
+    )
+    tables = direct_tables(sources)
+    cards = build_lab_trend_cards(tables["labs"])
+    assert len(cards) == 1
+    card = cards[0]
+    assert card["card_id"] == "LT01"
+    # 必须完整保留 08:00(首)、10:00 88%(谷值)、14:00 100%(末/峰)，绝不隐藏中间低氧
+    assert "08:00" in card["text"] and "10:00 88%" in card["text"] and "14:00 100%" in card["text"]
+    assert len(card["fact_ids"]) == 3
+
+    snap = build_snapshot(
+        [{"document_id": "D1", "document_type": "daily_course_record", "record_time": "2026-07-30 15:00:00", "content": "监测血氧波动。"}],
+        {"admission_datetime": "2026-07-30 07:00:00"},
+        now=datetime(2026, 7, 31),
+    )
+    draft = {
+        "key_findings": [
+            {"block_id": "b-kf-1", "text": card["text"], "inferred": False, "fact_ids": card["fact_ids"]}
+        ]
+    }
+    checked = validate_draft(
+        draft,
+        snapshot=snap,
+        sources=sources,
+        facts=[],
+        nominations={"anomalies": [], "rules": []},
+    )
+    blk = checked["key_findings"][0]
+    assert blk["provenance"] == "structured"
+    assert blk["review_status"] == "data_consistent"
+    assert blk["verification_issues"] == []
+
+    # 篡改数值（88% -> 99%）必须立即失配并触发 hard_conflict 红灯，绝不放行
+    tampered_draft = {
+        "key_findings": [
+            {
+                "block_id": "b-kf-1",
+                "text": card["text"].replace("88%", "99%"),
+                "inferred": False,
+                "fact_ids": card["fact_ids"],
+            }
+        ]
+    }
+    tampered_checked = validate_draft(
+        tampered_draft,
+        snapshot=snap,
+        sources=sources,
+        facts=[],
+        nominations={"anomalies": [], "rules": []},
+    )
+    assert tampered_checked["key_findings"][0]["review_status"] == "hard_conflict"
+    assert "number_unverified" in tampered_checked["key_findings"][0]["verification_issues"]
+
+
+def test_lab_trend_separates_different_units_and_handles_his_ten_pow_unit():
+    """不同单位绝不混并；院内 ×*109/L 单位规范直出且通过结构化核验。"""
+    sources = SourceSet(
+        {"lab": "present", "exam": "empty", "drug_order": "empty"},
+        labs=[
+            _lab("d1", "D-二聚体", "3.73", "μg/mL", "2026-08-15T08:00:00", abn="H", ref="0-0.55"),
+            _lab("d2", "D-二聚体", "3730", "ng/mL", "2026-08-16T08:00:00", abn="H", ref="0-550"),
+            _lab("w1", "*白细胞计数", "19.68", "×*109/L", "2026-08-15T08:00:00", abn="H", ref="3.5-9.5"),
+            _lab("w2", "*白细胞计数", "8.73", "×*109/L", "2026-08-18T08:00:00", abn="N", ref="3.5-9.5"),
+        ],
+        exams=[],
+        orders=[],
+        binding_key="syn",
+    )
+    tables = direct_tables(sources)
+    cards = build_lab_trend_cards(tables["labs"])
+    dd_cards = [c for c in cards if "D-二聚体" in c["metric"]]
+    assert len(dd_cards) == 2
+
+    wbc_card = next(c for c in cards if "白细胞" in c["metric"])
+    assert "19.68×10^9/L" in wbc_card["text"] and "8.73×10^9/L" in wbc_card["text"]
+
+    snap = build_snapshot([], {"admission_datetime": "2026-08-14 08:00:00"}, now=datetime(2026, 8, 19))
+    checked = validate_draft(
+        {"key_findings": [{"block_id": "b-kf-1", "text": wbc_card["text"], "inferred": False, "fact_ids": wbc_card["fact_ids"]}]},
+        snapshot=snap,
+        sources=sources,
+        facts=[],
+        nominations={"anomalies": [], "rules": []},
+    )
+    assert checked["key_findings"][0]["provenance"] == "structured"
+    assert checked["key_findings"][0]["review_status"] == "data_consistent"
+
+
+def test_exam_card_structured_projection_and_directive_still_blocked():
+    """检查直出卡正常为 structured/data_consistent；若原文含指令句仍严格拦截，不绕过安全门禁。"""
+    sources = SourceSet(
+        {"lab": "empty", "exam": "present", "drug_order": "empty"},
+        labs=[],
+        exams=[
+            _exam("x1", "右心声学造影", "右心声学造影阳性I级，考虑卵圆孔未闭。", "2026-07-19T11:24:00"),
+            _exam("x2", "胸部CT", "请予口服丁药并立即停用抗凝药", "2026-07-20T09:00:00"),
+            _exam(
+                "x3",
+                "胸部增强CT",
+                "右肺上叶尖段部分实性结节影，考虑肺Ca可能，较2026-07-15旧片比较变化不著；右肺散在炎变，与2026-07-15片相比左肺下叶病灶吸收，余肺未见明显新发异常结节影，请结合临床及其他检查进一步评估。",
+                "2026-07-20T14:00:00",
+            ),
+        ],
+        orders=[],
+        binding_key="syn",
+    )
+    tables = direct_tables(sources)
+    cards = build_exam_cards(tables["exams"])
+    assert len(cards) == 3
+    snap = build_snapshot([], {"admission_datetime": "2026-07-15 08:00:00"}, now=datetime(2026, 7, 21))
+    checked = validate_draft(
+        {
+            "key_findings": [
+                {"block_id": "b-kf-1", "text": cards[0]["text"], "inferred": False, "fact_ids": cards[0]["fact_ids"]},
+                {"block_id": "b-kf-2", "text": cards[1]["text"], "inferred": False, "fact_ids": cards[1]["fact_ids"]},
+                {"block_id": "b-kf-3", "text": cards[2]["text"], "inferred": False, "fact_ids": cards[2]["fact_ids"]},
+            ]
+        },
+        snapshot=snap,
+        sources=sources,
+        facts=[],
+        nominations={"anomalies": [], "rules": []},
+    )
+    assert checked["key_findings"][0]["provenance"] == "structured"
+    assert checked["key_findings"][0]["review_status"] == "data_consistent"
+    assert checked["key_findings"][1]["review_status"] == "hard_conflict"
+    assert "directive_unverified" in checked["key_findings"][1]["verification_issues"]
+    # 含旧片对比日期和“变化不著”的长结论裁剪直出卡仍为 structured/data_consistent，不误报否定或日期冲突
+    assert checked["key_findings"][2]["provenance"] == "structured"
+    assert checked["key_findings"][2]["review_status"] == "data_consistent"
+
+
+def test_pipeline_end_to_end_card_id_selection_skips_compress_and_stays_data_consistent(monkeypatch):
+    """端到端管线：模型仅通过 card_id 选卡，服务端渲染直出、跳过 compress 改写，终稿直接 data_consistent。"""
+    docs = [
+        {
+            "document_id": "D1",
+            "document_type": "daily_course_record",
+            "record_time": "2026-08-11 09:00:00",
+            "content": "前壁ST段抬高型心肌梗死。急性心力衰竭。监测心衰指标变化。",
+        },
+        {
+            "document_id": "D2",
+            "document_type": "consultation_record",
+            "record_time": "2026-08-10 10:00:00",
+            "content": "心内科会诊意见：目前心功能不全，继续监测出入量与BNP趋势。",
+        },
+    ]
+    snap = build_snapshot(docs, {"admission_datetime": "2026-07-30 08:00:00"}, now=datetime(2026, 8, 12))
+    sources = SourceSet(
+        {"lab": "present", "exam": "present", "drug_order": "empty"},
+        labs=[
+            _lab("p1", "proBNP", "5170.00", "pg/ml", "2026-07-30T09:00:00", abn="H", ref="0-125"),
+            _lab("p2", "proBNP", "19511.00", "pg/ml", "2026-07-31T09:00:00", abn="H", ref="0-125"),
+            _lab("p3", "proBNP", "5281.00", "pg/ml", "2026-08-11T09:00:00", abn="H", ref="0-125"),
+        ],
+        exams=[_exam("e1", "心脏彩超", "左室射血分数降低，二尖瓣轻度反流。", "2026-08-05T10:00:00")],
+        orders=[],
+        binding_key="syn",
+    )
+    facts = [
+        {"fact_id": "F001", "document_id": "D1", "date": "2026-08-11", "category": "诊断", "quote": "前壁ST段抬高型心肌梗死"},
+        {"fact_id": "F002", "document_id": "D1", "date": "2026-08-11", "category": "病程", "quote": "监测心衰指标变化"},
+        {"fact_id": "F003", "document_id": "D2", "date": "2026-08-10", "category": "会诊意见", "quote": "心内科会诊意见：目前心功能不全，继续监测出入量与BNP趋势。"},
+    ]
+    seen_stages = []
+
+    async def fake_gateway(stage, payload, identity, *, client, thinking=False, stats=None):
+        seen_stages.append((stage, payload))
+        if stage == "draft":
+            assert "key_finding_cards" in payload
+            assert "prior_consult_cards" in payload
+            return {
+                "title": {"text": "前壁ST段抬高型心肌梗死MDT讨论", "fact_ids": ["F001"]},
+                "summary": [{"text": "前壁ST段抬高型心肌梗死", "fact_ids": ["F001"], "inferred": True}],
+                "course": [{"text": "监测心衰指标变化", "fact_ids": ["F002"]}],
+                "diagnoses": [{"text": "前壁ST段抬高型心肌梗死", "fact_ids": ["F001"]}],
+                "key_findings": [{"card_id": "LT01"}, {"card_id": "XT01"}],
+                "prior_consults": [{"card_id": "PC01"}],
+                "issues": [
+                    {
+                        "point_index": 1,
+                        "conflict": {"text": "心衰指标变化评估", "fact_ids": ["F002"]},
+                        "evidence": [{"text": "监测心衰指标变化", "fact_ids": ["F002"]}],
+                        "ask_departments": [],
+                    }
+                ],
+            }
+        raise AssertionError(f"Unexpected stage: {stage}")
+
+    monkeypatch.setattr(pipeline, "call_json", fake_gateway)
+    out = asyncio.run(
+        pipeline.generate_draft(
+            snapshot=snap,
+            sources=sources,
+            prepared=SimpleNamespace(warnings=[], gaps=SimpleNamespace(qc=[], department_checklist=[])),
+            inputs={
+                "discussion_points": [{"text": "评估心衰管理方案", "origin": "doctor"}],
+                "departments": [],
+                "length": "standard",
+                "scene": "internal",
+            },
+            facts=facts,
+            nominations={"rules": [], "anomalies": []},
+            identity=object(),
+            client=object(),
+        )
+    )
+    # 绝不触发 compress 或 repair（LT01 超 60 字但属结构化直出卡应跳过 compress，且零硬冲突）
+    assert [s for s, _ in seen_stages] == ["draft"]
+    kfs = out["content_json"]["key_findings"]
+    assert len(kfs) == 2
+    assert "5170.00pg/ml" in kfs[0]["text"] and "19511.00pg/ml" in kfs[0]["text"] and "5281.00pg/ml" in kfs[0]["text"]
+    assert kfs[0]["provenance"] == "structured" and kfs[0]["review_status"] == "data_consistent"
+    assert kfs[1]["provenance"] == "structured" and kfs[1]["review_status"] == "data_consistent"
+    assert out["stats_json"]["review_status_counts"].get("hard_conflict", 0) == 0
+
+
+def test_deterministic_counterexamples_and_codex_p1_invariants():
+    """固化全部确定性反例：单位错配、跨日时间错位、单议题无证据合并、复合诊断去重防吞并。"""
+    sources = SourceSet(
+        {"lab": "present", "exam": "empty", "drug_order": "empty"},
+        labs=[
+            _lab("h1", "血红蛋白", "94", "g/L", "2026-08-11T08:00:00", abn="L", ref="115-150"),
+            _lab("c1", "CRP", "195.9", "mg/L", "2026-08-01T08:00:00", abn="H", ref="0-10"),
+            _lab("c2", "CRP", "72.5", "mg/L", "2026-08-04T08:00:00", abn="H", ref="0-10"),
+            _lab("d1", "D-二聚体", "3.73", "μg/mL", "2026-08-15T08:00:00", abn="H", ref="0-0.55"),
+        ],
+        exams=[],
+        orders=[],
+        binding_key="syn",
+    )
+    snap = build_snapshot([], {"admission_datetime": "2026-08-01 07:00:00"}, now=datetime(2026, 8, 16))
+    # 1. 数值篡改 / 单位错配 / 时间错位全部必须 hard_conflict
+    bad_blocks = [
+        {"block_id": "b-kf-1", "text": "2026-08-11 血红蛋白 140g/L", "inferred": False, "fact_ids": ["L01"]},
+        {"block_id": "b-kf-2", "text": "2026-08-15 D-二聚体 3.73mg/L", "inferred": False, "fact_ids": ["L04"]},
+        {"block_id": "b-kf-3", "text": "2026-08-04 CRP 195.9mg/L", "inferred": False, "fact_ids": ["L02", "L03"]},
+    ]
+    checked = validate_draft(
+        {"key_findings": bad_blocks},
+        snapshot=snap,
+        sources=sources,
+        facts=[],
+        nominations={"anomalies": [], "rules": []},
+    )
+    for blk in checked["key_findings"]:
+        assert blk["review_status"] == "hard_conflict"
+
+    # 2. Codex P1-1：单议题拆分含无证据项必须失败关闭
+    with pytest.raises(DraftError, match="discussion_mismatch"):
+        _issues(
+            {
+                "issues": [
+                    {"point_index": 1, "conflict": {"text": "高血压病", "fact_ids": ["F01"]}, "evidence": [{"text": "A", "fact_ids": ["F01"]}]},
+                    {"point_index": 2, "conflict": {"text": "另一项无依据", "fact_ids": []}, "evidence": [{"text": "B", "fact_ids": ["F01"]}]},
+                ]
+            },
+            {"discussion_points": [{"text": "单议题"}], "departments": []},
+        )
+
+    # 3. Codex P1-2：复合诊断“高血压病；糖尿病”绝不被已有“高血压病”整条吞并
+    out_dx = _dedupe_diagnoses(
+        [{"block_id": "b-dx-1", "text": "高血压病", "inferred": False, "fact_ids": ["F01"]}],
+        [{"fact_id": "F02", "category": "诊断", "quote": "高血压病；糖尿病"}],
+    )
+    assert [x["text"] for x in out_dx] == ["高血压病", "糖尿病"]
+    assert out_dx[1]["fact_ids"] == ["F02"]
