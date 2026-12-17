@@ -1923,3 +1923,67 @@ async def test_r2_p1_2_real_business_consumers_fail_closed_on_conflicts() -> Non
     )[0]
     assert reduced_080102.final_state.value == "data_gap"
     assert reduced_080102.reason_code == "required_field_missing"
+
+
+@pytest.mark.parametrize(
+    ("a", "b", "expected_conflict"),
+    [
+        ("1.5mg", "15mg", True),
+        ("1.5mg", "1500ug", False),
+        ("100mg", "200mg", True),
+        ("1.0mg", "10mg", True),
+    ],
+)
+def test_r2_p1_2_decimal_dose_conflict_not_masked_by_punct_strip(
+    a: str, b: str, expected_conflict: bool
+) -> None:
+    """Codex R2 复审反例：保留小数点进入数值比对，防止 1.5mg/15mg、1.0mg/10mg 被去标点误判相同。"""
+    row = {
+        "discharge_order": f"阿司匹林{a}",
+        "record_content": f"出院医嘱：阿司匹林{b}",
+    }
+    assert bool(detect_document_structured_conflicts("discharge_record", row)) is expected_conflict
+
+
+@pytest.mark.asyncio
+async def test_r2_p1_2_decimal_dose_conflict_blocks_080102_before_llm() -> None:
+    """Codex R2 真实消费者反例：阿司匹林1.5mg vs 15mg 在 llm_client=None 时即由冲突护栏拦为 data_gap。"""
+    dis_decimal_conflict = {
+        "document_id": "DIS-R2-DECIMAL",
+        "record_time": "2026-12-05 10:00:00",
+        "admission_date": "2026-12-01",
+        "discharge_date": "2026-12-05",
+        "discharge_order": "阿司匹林1.5mg",
+        "discharge_condition": "好转出院。",
+        "record_content": "出院情况：好转出院。\n出院医嘱：阿司匹林15mg",
+    }
+    session_080102 = build_luxian_0609_evidence_read_session(
+        selected_rule_ids=("LX0609-08-01-02",),
+        institute_id=INST, patient_id=PAT, visit_id=VIS, source_schema=None,
+        created_at="2026-12-10T12:00:00+08:00",
+        row_reader=lambda *, source_key, **_kw: SnapshotSourceRows.create(
+            source_key=source_key,
+            rows=(dis_decimal_conflict,) if source_key == "discharge_record" else (
+                ({"discharge_datetime": "2026-12-05 10:00:00"},)
+                if source_key == "inpat_registration"
+                else ()
+            ),
+            truncated=False,
+            limit_rows=50,
+        ),
+    )
+    exec_080102 = await extended_doc_exec.execute_luxian_0609_native_extended_document_rules(
+        rule_ids=("LX0609-08-01-02",),
+        decision_rule_ids=("LX0609-08-01-02",),
+        evidence_snapshot=session_080102.snapshot,
+        evidence_materials=session_080102.materials,
+        llm_client=None,
+    )
+    reduced_080102 = bind_and_reduce_luxian_0609_rule_decisions(
+        decisions=exec_080102.decisions,
+        expected_rule_ids=("LX0609-08-01-02",),
+        snapshot=session_080102.snapshot,
+        evidence_materials=session_080102.materials,
+    )[0]
+    assert reduced_080102.final_state.value == "data_gap"
+    assert reduced_080102.reason_code == "required_field_missing"

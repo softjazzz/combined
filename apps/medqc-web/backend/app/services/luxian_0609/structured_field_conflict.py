@@ -458,11 +458,10 @@ def _values_compatible(left: str, right: str) -> bool:
     norm_right = _normalize_for_conflict(right)
     if not norm_left or not norm_right:
         return True
-    if norm_left == norm_right:
-        return True
-
     left_raw = _normalize_preserve_clauses(left)
     right_raw = _normalize_preserve_clauses(right)
+    if left_raw == right_raw:
+        return True
 
     # 步骤 1（最先执行）：否定/停用/暂缓极性冲突检查，避免被子串包含（如“手术” in “暂不手术”）掩盖。
     if _has_negation_polarity_conflict(left_raw, right_raw):
