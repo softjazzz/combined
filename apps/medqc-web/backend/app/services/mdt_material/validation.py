@@ -308,6 +308,7 @@ _PAREN_CODE = re.compile(r"[（(]\s*[FXLOQ]\d{2}\s*[）)]")
 _NO_RECORD = re.compile(r"^(?:病历未见|未见记录|病历未见相关记录)[。.]?$")
 _CLOCK = re.compile(
     r"(?<!\d)(?:(?P<year>\d{4})[-/年])?(?P<month>0?[1-9]|1[0-2])[-/月](?P<day>0?[1-9]|[12]\d|3[01])日?(?![\d.])"
+    r"|(?<!\d)(?P<dot_year>20\d{2})\.(?P<dot_month>0?[1-9]|1[0-2])\.(?P<dot_day>0?[1-9]|[12]\d|3[01])(?![\d.])"
     r"|(?<!\d)(?P<hour>[01]?\d|2[0-3])[:：](?P<minute>[0-5]\d)(?::(?P<second>[0-5]\d))?(?!\d)"
 )
 _CLOCK_SCORE_BEFORE = re.compile(
@@ -368,9 +369,22 @@ _QUAL_DIR = {
 _REFERENCE_RANGE = re.compile(r"([-+]?\d+(?:\.\d+)?)\s*[-~～–—至]\s*([-+]?\d+(?:\.\d+)?)")
 
 
+def _clock_parts(match: re.Match[str]) -> dict[str, str | None]:
+    d = match.groupdict()
+    return {
+        "year": d.get("year") or d.get("dot_year"),
+        "month": d.get("month") or d.get("dot_month"),
+        "day": d.get("day") or d.get("dot_day"),
+        "hour": d.get("hour"),
+        "minute": d.get("minute"),
+        "second": d.get("second"),
+    }
+
+
 def _is_clock_match(match: re.Match[str]) -> bool:
-    """区分真实日期时刻与肌力 3/5、疗程 5-7 日等临床数值。"""
-    if match["hour"] or match["year"] or "月" in match[0]:
+    """区分真实日期时刻（含 2025.7.15 四位年份点分日期）与肌力 3/5、疗程 5-7 日等临床数值。"""
+    parts = _clock_parts(match)
+    if parts["hour"] or parts["year"] or "月" in match[0]:
         return True
     prefix = match.string[max(0, match.start() - 28) : match.start()]
     suffix = match.string[match.end() : match.end() + 12]
@@ -413,8 +427,13 @@ def clean_text(text: str) -> str:
 
 def _matches_clock(clock, times):
     # “8:00”不能命中“18:00”，“1月2日”不能命中“11月2日”。
+    c_parts = _clock_parts(clock)
     return any(
-        all(source[key] and int(value) == int(source[key]) for key, value in clock.groupdict().items() if value)
+        all(
+            (s_parts := _clock_parts(source))[key] and int(value) == int(s_parts[key])
+            for key, value in c_parts.items()
+            if value
+        )
         for source in times
     )
 
@@ -571,11 +590,12 @@ def material_has_directive(content: dict) -> bool:
 
 
 def _clock_has_date(clock) -> bool:
-    return bool(clock["year"] or clock["month"] or clock["day"])
+    parts = _clock_parts(clock)
+    return bool(parts["year"] or parts["month"] or parts["day"])
 
 
 def _clock_has_time(clock) -> bool:
-    return bool(clock["hour"])
+    return bool(_clock_parts(clock)["hour"])
 
 
 def _ref_date_clock(ref):
@@ -587,8 +607,9 @@ def _ref_date_clock(ref):
 
 
 def _clock_date_tuple(clock) -> tuple[int, int, int] | None:
-    if clock["year"] and clock["month"] and clock["day"]:
-        return int(clock["year"]), int(clock["month"]), int(clock["day"])
+    parts = _clock_parts(clock)
+    if parts["year"] and parts["month"] and parts["day"]:
+        return int(parts["year"]), int(parts["month"]), int(parts["day"])
     return None
 
 
@@ -616,19 +637,31 @@ def _at_time(clock, ref):
         if cutoff_tup and ref_tup:
             return ref_tup <= cutoff_tup
     ref_clocks = _find_clocks(ref.original)
+    c_parts = _clock_parts(clock)
     if not ref.row and ref_clocks:
         if _clock_has_time(clock) and any(_clock_has_time(c) for c in ref_clocks):
             return _matches_clock(clock, ref_clocks)
         if _clock_has_date(clock) and any(_clock_has_date(c) for c in ref_clocks):
             return _matches_clock(clock, ref_clocks)
         if _clock_has_date(clock) and not any(_clock_has_date(c) for c in ref_clocks):
-            # 原文仅记录时分（如“01:56”），日期回退核对所属文书/事实日期。
+            # 原文仅记录时分（如“01:56”），日期优先核对解析后的事件发生日 ref.date，避免用回顾文书落款日覆盖事件日。
             date_clocks = _ref_date_clock(ref)
-            if date_clocks and _matches_clock(clock, date_clocks):
-                return True
+            if date_clocks:
+                return _matches_clock(clock, date_clocks)
             when = ref.available_at
-            return bool(when and all(int(v) == getattr(when, k, None) for k, v in clock.groupdict().items() if v))
+            return bool(when and all(int(v) == getattr(when, k, None) for k, v in c_parts.items() if v))
         return _matches_clock(clock, ref_clocks)
+    # 非结构化病程事实若显式带有事件发生日 ref.date 且早于文书落款日，纯日期校验优先认事件发生日，防止将回顾落款日当成事件日。
+    if not ref.row and _clock_has_date(clock) and not _clock_has_time(clock):
+        date_clocks = _ref_date_clock(ref)
+        if date_clocks:
+            if _matches_clock(clock, date_clocks):
+                return True
+            if ref.available_at is not None:
+                ev_tup = _clock_date_tuple(date_clocks[0])
+                doc_tup = (ref.available_at.year, ref.available_at.month, ref.available_at.day)
+                if ev_tup and ev_tup != doc_tup:
+                    return False
     row = ref.row or {}
     when = (
         row.get("report_time")
@@ -636,7 +669,7 @@ def _at_time(clock, ref):
         or row.get("available_at")
         or ref.available_at
     )
-    if when and all(int(v) == getattr(when, k, None) for k, v in clock.groupdict().items() if v):
+    if when and all(int(v) == getattr(when, k, None) for k, v in c_parts.items() if v):
         return True
     # 检查报告结论中显式提及对比旧片日期（如“与2025-08-08旧片相比”）时，允许该报告支撑所提及的旧片日期。
     if ref.kind == "exams" and ref_clocks and _matches_clock(clock, ref_clocks):

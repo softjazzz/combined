@@ -320,13 +320,53 @@ def build_key_finding_cards(tables: dict) -> tuple[list[dict], dict[str, dict]]:
     return cards, {card["card_id"]: card for card in cards}
 
 
+_CONSULT_DEPT_GENERIC = frozenset(
+    {"贵科", "我科", "本科", "他科", "相关科", "多学科", "临床科", "各科", "全科", "该科", "本病区"}
+)
+_CONSULT_SPECIALIST_HEADER_RE = re.compile(
+    r"(?:^|[。；;，,\s：:!！])"
+    r"(?:拟?请|邀请|经|由)?"
+    r"([\u4e00-\u9fff]{2,12}(?:医学科|内科|外科|科|病区|中心|室))"
+    r"(?:[\u4e00-\u9fff]{0,8}?(?:主任医师|副主任医师|主治医师|住院医师|医师))?"
+    r"会诊(?:查房|意见|记录)"
+)
+_CONSULT_INVITE_HEADER_RE = re.compile(
+    r"(?:拟?请|邀请)([\u4e00-\u9fff]{2,12}(?:医学科|内科|外科|科|病区|中心|室))会诊"
+)
+
+
+def extract_consultation_department(doc: dict) -> str:
+    """严格从单份会诊文书自身结构字段或文书抬头提取会诊科室；无法确认时返回空串，绝不从相邻会诊猜测。"""
+    if not isinstance(doc, dict):
+        return ""
+    if doc.get("document_type") != "consultation_record" and doc.get("category") != "consultation":
+        return ""
+    for field in ("consult_dept", "consultation_dept", "consult_dept_name"):
+        val = str(doc.get(field) or "").strip()
+        if val and val not in _CONSULT_DEPT_GENERIC:
+            return val
+    # 仅检索该篇会诊文书自身标题与开头 220 字抬头，避免受正文中“遵他科会诊意见”干扰。
+    header_parts = [str(doc.get("title") or "").strip(), str(doc.get("content") or "")[:220]]
+    for text in header_parts:
+        if not text:
+            continue
+        for pat in (_CONSULT_SPECIALIST_HEADER_RE, _CONSULT_INVITE_HEADER_RE):
+            m = pat.search(text)
+            if m:
+                dept = m.group(1).strip()
+                if dept and dept not in _CONSULT_DEPT_GENERIC:
+                    return dept
+    return ""
+
+
 def build_prior_consult_cards(
     facts: list[dict],
     *,
     scrub_fn=None,
+    doc_depts: dict[str, str] | None = None,
     max_cards: int = 8,
 ) -> tuple[list[dict], dict[str, dict]]:
-    """按会诊文书预聚合截止前会诊原文直出卡（PC01..PCnn），避免模型改写会诊日期或虚构建议。"""
+    """按会诊文书预聚合截止前会诊原文直出卡（PC01..PCnn），保留明确会诊科室与时间，避免改写会诊建议或错归科室。"""
     by_doc: dict[str, list[dict]] = defaultdict(list)
     for f in facts or ():
         if isinstance(f, dict) and f.get("category") == "会诊意见" and f.get("fact_id"):
@@ -334,8 +374,12 @@ def build_prior_consult_cards(
             by_doc[doc_key].append(f)
 
     entries: list[tuple[str, str, list[str]]] = []
-    for _, doc_facts in by_doc.items():
+    for doc_key, doc_facts in by_doc.items():
         doc_date = next((str(f.get("date") or "") for f in doc_facts if f.get("date")), "")
+        dept = (doc_depts or {}).get(doc_key, "") or next(
+            (str(f.get("consult_dept") or "").strip() for f in doc_facts if f.get("consult_dept")),
+            "",
+        )
         parts: list[str] = []
         used_ids: list[str] = []
         for f in doc_facts:
@@ -352,7 +396,14 @@ def build_prior_consult_cards(
         body = "，".join(p.rstrip("，,；;。.") for p in parts[:-1] if p.rstrip("，,；;。."))
         tail = parts[-1].lstrip("，,；;。.") or parts[-1]
         joined = f"{body}，{tail}" if body else tail
-        text = f"{doc_date}，{joined}" if doc_date and not joined.startswith(doc_date) else joined
+        prefix_label = f"{dept}会诊意见：" if dept else "会诊意见："
+        if dept and (joined.startswith(f"{dept}会诊") or f"{dept}会诊" in joined[:24]):
+            labeled = joined
+        elif not dept and joined.startswith("会诊意见"):
+            labeled = joined
+        else:
+            labeled = f"{prefix_label}{joined}"
+        text = f"{doc_date} {labeled}".strip() if doc_date and not labeled.startswith(doc_date) else labeled
         entries.append((doc_date or "9999-99-99", text, used_ids))
 
     entries.sort(key=lambda item: (item[0], item[1]))

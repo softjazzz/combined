@@ -174,6 +174,7 @@ def _reconcile_prior_consults(
     facts: list[dict],
     *,
     staff_names: tuple[str, ...] = (),
+    doc_depts: dict[str, str] | None = None,
 ) -> list[dict]:
     """按会诊文书聚合去重、修正日期漂移、剥离医师姓名并补齐遗漏的截止前会诊。"""
     fact_by_id = {f["fact_id"]: f for f in facts if isinstance(f, dict) and f.get("fact_id")}
@@ -233,7 +234,18 @@ def _reconcile_prior_consults(
         if not parts:
             continue
         body = _join_clauses(parts)
-        text = f"{doc_date}，{body}" if doc_date and not body.startswith(doc_date) else body
+        dept = (doc_depts or {}).get(doc_id, "") or next(
+            (str(f.get("consult_dept") or "").strip() for f in doc_facts if f.get("consult_dept")),
+            "",
+        )
+        prefix_label = f"{dept}会诊意见：" if dept else "会诊意见："
+        if dept and (body.startswith(f"{dept}会诊") or f"{dept}会诊" in body[:24]):
+            labeled = body
+        elif not dept and body.startswith("会诊意见"):
+            labeled = body
+        else:
+            labeled = f"{prefix_label}{body}"
+        text = f"{doc_date} {labeled}".strip() if doc_date and not labeled.startswith(doc_date) else labeled
         aggregated.append(
             {
                 "block_id": f"b-pc-{len(aggregated) + 1}",
@@ -298,7 +310,32 @@ def rows(raw: dict, key: str) -> list[dict]:
     return result
 
 
-def sentence(row, key, fields=("text",)) -> dict:
+def _expand_card_refs(
+    refs: list[str],
+    card_map: dict[str, dict] | None = None,
+    *,
+    allowed_refs: set[str] | None = None,
+) -> list[str]:
+    """将当前病例已登记的候选卡编号（LT/XT/PC/DX）确定性展开为底层原始 fact_ids；未知、越界或跨清单编号一律不展开。"""
+    expanded: list[str] = []
+    for ref in refs:
+        if card_map and ref in card_map:
+            card_fids = list(card_map[ref].get("fact_ids") or ())
+            if card_fids and (allowed_refs is None or set(card_fids).issubset(allowed_refs)):
+                expanded.extend(card_fids)
+                continue
+        expanded.append(ref)
+    return list(dict.fromkeys(expanded))
+
+
+def sentence(
+    row,
+    key,
+    fields=("text",),
+    *,
+    card_map: dict[str, dict] | None = None,
+    allowed_refs: set[str] | None = None,
+) -> dict:
     if isinstance(row, str):
         row = {"text": row}
     if not isinstance(row, dict):
@@ -317,7 +354,7 @@ def sentence(row, key, fields=("text",)) -> dict:
         "block_id": "b-" + key,
         "text": text,
         "inferred": row.get("inferred") is True,
-        "fact_ids": list(dict.fromkeys(refs)),
+        "fact_ids": _expand_card_refs(refs, card_map, allowed_refs=allowed_refs),
     }
 
 
@@ -444,7 +481,7 @@ def _issues(
         result.append(
             {
                 "point_index": index,
-                "conflict": sentence(conflict, f"is-{index}-conflict"),
+                "conflict": sentence(conflict, f"is-{index}-conflict", card_map=card_map),
                 "evidence": evidence_blocks,
                 "ask_departments": [d for d in inputs["departments"] if d in asked],
             }
@@ -452,7 +489,15 @@ def _issues(
     return result
 
 
-def _responses(raw: dict, candidates: list[dict], section: str, field: str, decision: str) -> list[dict]:
+def _responses(
+    raw: dict,
+    candidates: list[dict],
+    section: str,
+    field: str,
+    decision: str,
+    *,
+    card_map: dict[str, dict] | None = None,
+) -> list[dict]:
     items = rows(raw, section)
     expected = [r[field + "_id"] for r in candidates]
     if len(items) != len(expected) or any(i.get(field) not in expected for i in items):
@@ -466,7 +511,11 @@ def _responses(raw: dict, candidates: list[dict], section: str, field: str, deci
         if type(row.get(decision)) is not bool or not clean(row.get("reason")) or not clean(row.get("text")):
             raise DraftError("unanswered_nomination")
         result.append(
-            {**sentence(row, f"{field}-{i}", ("text", "reason")), field: key, decision: row[decision]}
+            {
+                **sentence(row, f"{field}-{i}", ("text", "reason"), card_map=card_map),
+                field: key,
+                decision: row[decision],
+            }
         )
     return result
 
@@ -509,6 +558,7 @@ def add_focus(
             previous = next((i for i in items if i["check"] == name), None)
             if previous and missing_refs is None:
                 continue
+            valid_set = set(allowed_refs.get((dept, name), ())) if allowed_refs is not None else None
             raw_cid = item.get("card_id") if isinstance(item, dict) else None
             is_card = False
             if isinstance(raw_cid, str) and raw_cid.strip():
@@ -525,9 +575,19 @@ def add_focus(
                 elif not clean(item.get("text")):
                     continue
                 else:
-                    block = sentence(item, f"df-{prefix}-{len(items) + 1}")
+                    block = sentence(
+                        item,
+                        f"df-{prefix}-{len(items) + 1}",
+                        card_map=card_map,
+                        allowed_refs=valid_set,
+                    )
             else:
-                block = sentence(item, f"df-{prefix}-{len(items) + 1}")
+                block = sentence(
+                    item,
+                    f"df-{prefix}-{len(items) + 1}",
+                    card_map=card_map,
+                    allowed_refs=valid_set,
+                )
             # 占位文字不作为结果，是否有证据由清单匹配决定。
             if is_placeholder(block["text"], name):
                 continue
@@ -553,11 +613,13 @@ def _resolve_section_items(
     *,
     slice_limit: int | None,
     card_map: dict[str, dict] | None = None,
+    ref_card_map: dict[str, dict] | None = None,
     structured_ids_out: set[str] | None = None,
 ) -> list[dict]:
     """将模型输出项解析为标准句块；若命中只读 card_id 则由服务端直接渲染精确文本与 fact_ids。"""
     resolved: list[dict] = []
     seen_cards: set[str] = set()
+    expand_map = ref_card_map if ref_card_map is not None else card_map
     for item in source:
         if slice_limit is not None and len(resolved) >= slice_limit:
             break
@@ -584,7 +646,7 @@ def _resolve_section_items(
             # 未知 card_id 且无正文时忽略，不构造空块。
             if not any(clean(item.get(f)) for f in (*fields, "text")):
                 continue
-        resolved.append(sentence(item, f"{prefix}-{len(resolved) + 1}", fields))
+        resolved.append(sentence(item, f"{prefix}-{len(resolved) + 1}", fields, card_map=expand_map))
     return resolved
 
 
@@ -597,6 +659,7 @@ def assemble(
     *,
     focus_matches=None,
     staff_names: tuple[str, ...] = (),
+    doc_depts: dict[str, str] | None = None,
     key_finding_cards: dict[str, dict] | None = None,
     prior_consult_cards: dict[str, dict] | None = None,
     diagnosis_cards: dict[str, dict] | None = None,
@@ -611,7 +674,7 @@ def assemble(
         **(diagnosis_cards or {}),
     }
     result = {
-        "title": sentence(raw.get("title"), "title-1"),
+        "title": sentence(raw.get("title"), "title-1", card_map=all_cards or None),
         "issues": _issues(
             raw,
             inputs,
@@ -640,12 +703,23 @@ def assemble(
             fields,
             slice_limit=slice_limit,
             card_map=card_maps.get(section),
+            ref_card_map=all_cards or None,
             structured_ids_out=card_obj_ids,
         )
     # 不让成稿遗漏已经抽取的诊断，同时合并重复诊断避免冗余审阅。
     result["diagnoses"] = _dedupe_diagnoses(result["diagnoses"], facts)
+    # 标题未带 fact_ids 时，仅按已装配诊断的精确完整诊断名确定性关联依据（不做模糊关键词补挂；无精确命中仍保持空以交校验拦截）。
+    if not result["title"]["fact_ids"]:
+        title_norm = _diagnosis_norm(result["title"]["text"])
+        matched_title_refs: list[str] = []
+        for dx_item in result["diagnoses"]:
+            dx_norm = _diagnosis_norm(dx_item["text"])
+            if len(dx_norm) >= 2 and dx_norm in title_norm:
+                matched_title_refs.extend(dx_item["fact_ids"])
+        if matched_title_refs:
+            result["title"]["fact_ids"] = list(dict.fromkeys(matched_title_refs))
     result["prior_consults"] = _reconcile_prior_consults(
-        result["prior_consults"], facts, staff_names=staff_names
+        result["prior_consults"], facts, staff_names=staff_names, doc_depts=doc_depts
     )
     if not result["treatment"]:
         result["treatment"] = [
@@ -654,15 +728,19 @@ def assemble(
                 [f for f in facts if f.get("category") == "治疗用药"][-COUNTS["treatment"] :], 1
             )
         ]
-    result["data_alerts"] = _responses(raw, nominations["anomalies"], "data_alerts", "alert", "is_error")
-    result["rule_hints"] = _responses(raw, nominations["rules"], "rule_hints", "rule", "applicable")
+    result["data_alerts"] = _responses(
+        raw, nominations["anomalies"], "data_alerts", "alert", "is_error", card_map=all_cards or None
+    )
+    result["rule_hints"] = _responses(
+        raw, nominations["rules"], "rule_hints", "rule", "applicable", card_map=all_cards or None
+    )
     result["dept_focus"] = [{"dept": d, "items": []} for d in dict.fromkeys(inputs["departments"])]
     add_focus(
         result,
         raw,
         checklist,
         focus_matches=focus_matches,
-        card_map=key_finding_cards,
+        card_map=all_cards or None,
         structured_block_ids_out=structured_block_ids_out,
     )
     if staff_names:

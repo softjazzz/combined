@@ -20,6 +20,7 @@ from .privacy import (
     scrub,
 )
 from .snapshot import Snapshot
+from .structured_projection import extract_consultation_department
 from .validation import locate_quote
 
 EXTRACTOR_VERSION = "mdt-extract-v1"
@@ -273,9 +274,11 @@ def _batches(segments):
         yield batch
 
 
-_EMBEDDED_DATE = re.compile(r"(?<!\d)(20\d{2})[-/年](0?[1-9]|1[0-2])[-/月](0?[1-9]|[12]\d|3[01])日?(?!\d)")
-_EMBEDDED_DATE_CATEGORIES = frozenset({"检验", "检查", "病情变化", "会诊意见", "手术操作"})
-_CONTEXT_DATE_CATEGORIES = frozenset({"检验", "检查"})
+_EMBEDDED_DATE = re.compile(r"(?<!\d)(20\d{2})[-/.年](0?[1-9]|1[0-2])[-/.月](0?[1-9]|[12]\d|3[01])日?(?!\d)")
+_EMBEDDED_DATE_CATEGORIES = frozenset({"检验", "检查", "病情变化", "会诊意见", "手术操作", "治疗用药", "病史"})
+_CONTEXT_DATE_CATEGORIES = frozenset({"检验", "检查", "治疗用药", "手术操作", "病情变化"})
+_ADMISSION_ANCHOR_RE = re.compile(r"入院前|入院时|入院当天|急诊接入|收入我科|以.{1,16}收入")
+_ADMISSION_ANCHOR_CATEGORIES = frozenset({"病史", "症状体征", "治疗用药"})
 
 
 def _parse_embedded_dates(text: str) -> list[date]:
@@ -296,7 +299,7 @@ def _resolve_fact_date(
     category: str,
     admission_date: date,
 ) -> str:
-    """病程中转述带日期的检验/检查时，优先使用正文内明写的合理日期，防止用文书提交日期导致时序倒置。"""
+    """区分事件实际发生日期与回顾性文书落款日期：优先取正文内明写日期（含点分日期），再对入院锚点短句回退至入院日期。"""
     if category in _EMBEDDED_DATE_CATEGORIES:
         earliest = admission_date - timedelta(days=365)
         quote_dates = [d for d in _parse_embedded_dates(quote) if earliest <= d <= doc_date]
@@ -309,6 +312,9 @@ def _resolve_fact_date(
             prefix_dates = [d for d in _parse_embedded_dates(prefix) if earliest <= d <= doc_date]
             if prefix_dates:
                 return prefix_dates[-1].isoformat()
+        if not unique_quote_dates and doc_date > admission_date and category in _ADMISSION_ANCHOR_CATEGORIES:
+            if _ADMISSION_ANCHOR_RE.search(quote):
+                return admission_date.isoformat()
     return doc_date.isoformat()
 def _allowance(text, tier):
     # 精读保留较多输出，轻量抽取也保留足够 JSON 输出余量避免高密度检验文书截断。
@@ -465,18 +471,22 @@ async def extract_facts(
                     category,
                     snapshot.admission_time.date(),
                 )
-                facts.append(
-                    dict(
-                        fact_id=f"F{len(facts) + 1:03}",
-                        document_id=doc["document_id"],
-                        date=fact_date,
-                        text=quote,
-                        quote=quote,
-                        category=category,
-                        start=abs_start,
-                        end=s.start + end,
-                    )
+                doc_date_iso = doc["dt"].date().isoformat()
+                fact_row = dict(
+                    fact_id=f"F{len(facts) + 1:03}",
+                    document_id=doc["document_id"],
+                    date=fact_date,
+                    text=quote,
+                    quote=quote,
+                    category=category,
+                    start=abs_start,
+                    end=s.start + end,
                 )
+                if fact_date != doc_date_iso:
+                    fact_row["record_date"] = doc_date_iso
+                if consult_dept := extract_consultation_department(doc):
+                    fact_row["consult_dept"] = consult_dept
+                facts.append(fact_row)
     if not facts:
         raise ExtractionFailed()
     # 引文和摘要都不入缓存。仅记局部位置与白名单分类，按当前文书重建编号和摘录。
