@@ -709,3 +709,203 @@ def test_group4_other_section_consumers_and_standard_format_invariance() -> None
         ("初步诊断", "1.冠心病"),
         ("诊疗计划", "1.完善心电图；2.口服阿司匹林 100 mg qd。"),
     )
+
+
+# ===========================================================================
+# 第五组（R2-FINAL）：多栏目外层冒号嵌套、跨句闭合括号引用与闭合后恢复（真实规则入口）
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case_label", "adm_text", "expected_labels", "expected_status", "expected_reason"),
+    [
+        # Codex-PR212-d16342ef7-probe.py 原始四场景（输入与预期原样固化）
+        (
+            "codex_probe_1_normal_hospital",
+            f"入院记录 主 诉：咳嗽。 现 病 史：{SHARED_HPI} 既 往 史：无。",
+            ["主诉", "现病史", "既往史"],
+            "non_compliant",
+            "requirement_violated",
+        ),
+        (
+            "codex_probe_2_outer_colon_multi_section",
+            f"外院病历摘录：主 诉：咳嗽 现 病 史：{SHARED_HPI} 既 往 史：无。",
+            [],
+            "data_gap",
+            "required_field_missing",
+        ),
+        (
+            "codex_probe_3_chinese_paren_multi_section_with_period",
+            f"入院记录（外院资料 主 诉：咳嗽。 现 病 史：{SHARED_HPI} 既 往 史：无。）",
+            [],
+            "data_gap",
+            "required_field_missing",
+        ),
+        (
+            "codex_probe_4_quote_multi_section",
+            f"入院记录“主 诉：咳嗽。 现 病 史：{SHARED_HPI} 既 往 史：无。”",
+            [],
+            "data_gap",
+            "required_field_missing",
+        ),
+        # 同类结构扩展对照：同行带句号的外层冒号多栏目、英文括号跨句多栏目、引号括号互嵌
+        (
+            "outer_colon_multi_section_with_period",
+            f"外院病历摘录：主 诉：咳嗽。 现 病 史：{SHARED_HPI} 既 往 史：无。",
+            [],
+            "data_gap",
+            "required_field_missing",
+        ),
+        (
+            "ascii_paren_multi_section_with_period",
+            f"入院记录(外院资料 主 诉：咳嗽。 现 病 史：{SHARED_HPI} 既 往 史：无。)",
+            [],
+            "data_gap",
+            "required_field_missing",
+        ),
+        (
+            "quote_nested_inside_paren_multi_section",
+            f"入院记录（外院资料“主 诉：咳嗽。” 现 病 史：{SHARED_HPI} 既 往 史：无。）",
+            [],
+            "data_gap",
+            "required_field_missing",
+        ),
+        (
+            "paren_nested_inside_quote_multi_section",
+            f"入院记录“外院资料（主 诉：咳嗽。） 现 病 史：{SHARED_HPI} 既 往 史：无。”",
+            [],
+            "data_gap",
+            "required_field_missing",
+        ),
+        # 引用明确闭合后，正常本院顶层栏目必须恢复识别（不同正文 -> 合规）
+        (
+            "closed_paren_quote_then_real_sections_compliant",
+            (
+                f"入院记录（外院资料 主 诉：旧咳嗽。 现 病 史：{SHARED_HPI} 既 往 史：无。） "
+                f"主 诉：反复咳嗽咳痰3天。 现 病 史：{DIFFERENT_CASE_CHAR} 既 往 史：否认高血压。"
+            ),
+            ["主诉", "现病史", "既往史"],
+            "compliant",
+            "requirement_satisfied",
+        ),
+        (
+            "closed_quote_then_real_sections_compliant",
+            (
+                f"入院记录“主 诉：旧咳嗽。 现 病 史：{SHARED_HPI}” "
+                f"主 诉：反复咳嗽咳痰3天。 现 病 史：{DIFFERENT_CASE_CHAR} 既 往 史：否认高血压。"
+            ),
+            ["主诉", "现病史", "既往史"],
+            "compliant",
+            "requirement_satisfied",
+        ),
+        # 单个未闭合异常括号不得废弃整篇文书其余有效内容
+        (
+            "stray_unclosed_paren_before_sentence_end_does_not_wipe_document",
+            (
+                f"姓名：合成甲（男 年龄：52岁。 "
+                f"主 诉：反复咳嗽咳痰3天。 现 病 史：{DIFFERENT_CASE_CHAR} 既 往 史：否认高血压。"
+            ),
+            ["主诉", "现病史", "既往史"],
+            "compliant",
+            "requirement_satisfied",
+        ),
+        # 正常本院单行连续栏目（不同正文 -> 正常合规）
+        (
+            "normal_single_line_different_body_compliant",
+            f"入院记录 主 诉：反复咳嗽咳痰3天。 现 病 史：{DIFFERENT_CASE_CHAR} 既 往 史：无。",
+            ["主诉", "现病史", "既往史"],
+            "compliant",
+            "requirement_satisfied",
+        ),
+    ],
+)
+async def test_group5_r2_multi_section_quote_and_paren_attribution_rule_016(
+    monkeypatch: pytest.MonkeyPatch,
+    case_label: str,
+    adm_text: str,
+    expected_labels: list[str],
+    expected_status: str,
+    expected_reason: str,
+) -> None:
+    assert [label for label, _ in explicit_sections(adm_text)] == expected_labels, case_label
+    tables = {
+        "admission_record": [
+            {
+                "document_id": "ADM-R2-1",
+                "document_title": "入院记录",
+                "record_time": _ts(3600),
+                "history_of_present_illness": None,
+                "record_content": adm_text,
+            }
+        ],
+        "first_course_record": [
+            {
+                "document_id": "FC-R2-1",
+                "document_title": "首次病程记录",
+                "record_time": _ts(7200),
+                "case_characteristic": None,
+                "record_content": f"首次病程记录 病 例 特 点：{SHARED_HPI} 体格检查：示例。",
+            }
+        ],
+    }
+    scopes = {k: _unknown_scope("available", 1) for k in tables}
+    res = await _run_rules(monkeypatch, rule_ids=("LX0609-12-01-01",), tables=tables, scopes=scopes)
+    item = res["LX0609-12-01-01"]
+    assert (item["status"], item["reason_code"]) == (expected_status, expected_reason), case_label
+
+
+@pytest.mark.asyncio
+async def test_group5_r2_closed_quote_recovery_and_nested_block_rule_018(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scopes_ok = {
+        "admission_record": _unknown_scope("available", 1),
+        "diagnosis": _unknown_scope("empty_unconfirmed", 0),
+    }
+
+    # 1. 括号内多栏目外院引用闭合后，正常本院主诉与初诊恢复提取并正常进入 01-01-02
+    adm_recovered = {
+        "document_id": "ADM-R2-18-1",
+        "chief_complaint": None,
+        "record_content": (
+            "入院记录（外院资料 主 诉：旧头痛1月。 现 病 史：外院病史。） "
+            "主 诉：右下腹痛3天。 初 步 诊 断：1.急性阑尾炎。"
+        ),
+    }
+    stub_ok = _StubModelDouble(relation="supports")
+    res_ok = await _run_rules(
+        monkeypatch,
+        rule_ids=("LX0609-01-01-02",),
+        tables={"admission_record": [adm_recovered], "diagnosis": []},
+        scopes=scopes_ok,
+        missing_tables=frozenset({"admission_record_diagnosis"}),
+        llm_client=stub_ok,
+    )
+    assert len(stub_ok.calls) == 1
+    assert res_ok["LX0609-01-01-02"]["status"] == "compliant"
+    assert res_ok["LX0609-01-01-02"]["reason_code"] == "requirement_satisfied"
+
+    # 2. 外层冒号多栏目引用在 01-01-02 中零模型调用且保持 data_gap
+    adm_nested = {
+        "document_id": "ADM-R2-18-2",
+        "chief_complaint": None,
+        "record_content": (
+            "外院病历摘录：主 诉：咳嗽3天 现 病 史：外院治疗无好转。 初 步 诊 断：1.肺炎。"
+        ),
+    }
+    stub_zero = _StubModelDouble(relation="supports")
+    res_nested = await _run_rules(
+        monkeypatch,
+        rule_ids=("LX0609-01-01-02",),
+        tables={"admission_record": [adm_nested], "diagnosis": []},
+        scopes=scopes_ok,
+        missing_tables=frozenset({"admission_record_diagnosis"}),
+        llm_client=stub_zero,
+    )
+    assert len(stub_zero.calls) == 0
+    assert res_nested["LX0609-01-01-02"]["status"] == "data_gap"
+    assert res_nested["LX0609-01-01-02"]["reason_code"] in {
+        "required_field_missing",
+        "source_unavailable",
+    }
