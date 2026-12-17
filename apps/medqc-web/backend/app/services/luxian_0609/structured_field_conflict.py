@@ -511,6 +511,23 @@ def extract_narrative_section_texts(
     )
 
 
+def _strip_leading_section_label(text: str, section_labels: Sequence[str]) -> str:
+    """剥离结构化列开头的自身栏目标题前缀（如空槽位“出院带药：”），避免把空标签误判为正文冲突。"""
+    cleaned = _clean_text(text)
+    if not cleaned or not section_labels:
+        return cleaned
+    for label in sorted(section_labels, key=len, reverse=True):
+        if not label:
+            continue
+        pattern = re.compile(
+            r"^\s*" + r"\s*".join(re.escape(ch) for ch in label) + r"\s*[:：]+\s*"
+        )
+        matched = pattern.match(cleaned)
+        if matched:
+            return cleaned[matched.end() :].strip()
+    return cleaned
+
+
 def structured_narrative_conflict(
     row: Mapping[str, Any],
     *,
@@ -525,6 +542,7 @@ def structured_narrative_conflict(
     - 仅当结构化列与正文显式栏目均非空，且经极性、数值/剂量/频次与语义兼容性核验存在矛盾时返回 True；
     - 由 ``enrich_discharge_document`` 从正文回填的字段（携带 ``record_content:`` 来源标记）
       不视为双源冲突；
+    - 仅含自身栏目标题空槽位（如“出院带药：”）的结构化值视为无实质内容，不判双源冲突；
     - 正文缺少对应显式栏目、或两者一致/合理详略关系时返回 False。
     """
     if skip_if_source_field:
@@ -534,7 +552,7 @@ def structured_narrative_conflict(
 
     structured = ""
     for key in (field_name, *field_aliases):
-        candidate = _clean_text(row.get(key))
+        candidate = _strip_leading_section_label(_clean_text(row.get(key)), section_labels)
         if _normalize_for_conflict(candidate):
             structured = candidate
             break
