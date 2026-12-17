@@ -1625,3 +1625,301 @@ async def test_isolated_sqlite_restart_and_fastapi_admin_vs_doctor_dual_role_rea
             assert "patient_id" not in doc_data
     finally:
         engine_read.dispose()
+
+
+# ===========================================================================
+# 7. R2 回归：P1-1 麻醉方式冲突拦截（绝不误判 not_applicable）与 P1-2 结构化/正文极性及数值冲突保护
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+async def test_r2_p1_1_anesthesia_method_conflict_blocks_local_exemption_across_all_paths() -> None:
+    """P1-1：多台全声明局麻、单台手术、同台多记录任一存在麻醉方式冲突时严格返回 data_gap，同时保留无冲突局麻豁免。"""
+    # 1. Codex 探针：多台手术均声明“局麻”，但麻醉记录单内部结构化“局麻”与正文“麻醉方式：全身麻醉。”冲突
+    multi_local_rows = [
+        {
+            "document_id": "S1",
+            "anesthesia_method": "局麻",
+            "surgery_begin_time": "2026-12-01 09:00:00+08:00",
+            "surgery_end_time": "2026-12-01 10:00:00+08:00",
+        },
+        {
+            "document_id": "S2",
+            "anesthesia_method": "局麻",
+            "surgery_begin_time": "2026-12-02 09:00:00+08:00",
+            "surgery_end_time": "2026-12-02 10:00:00+08:00",
+        },
+    ]
+    conflicting_ane = {
+        "document_id": "A1",
+        "anesthesia_method": "局麻",
+        "record_content": "麻醉方式：全身麻醉。",
+        "surgery_begin_time": multi_local_rows[0]["surgery_begin_time"],
+    }
+    assert not surgery_doc._single_anesthesia_record_method(conflicting_ane)
+    assert surgery_doc._anesthesia_record_method_has_conflict(conflicting_ane) is True
+    r_multi_conflict, _ = await _run_040403(
+        {"surgery_record": multi_local_rows, "anesthesia_record": [conflicting_ane]}
+    )
+    assert r_multi_conflict.final_state.value == "data_gap"
+
+    # 2. 多台全声明局麻，但麻醉单无结构化字段且正文含互相矛盾的双标签 -> data_gap
+    r_multi_narrative_conflict, _ = await _run_040403(
+        {
+            "surgery_record": multi_local_rows,
+            "anesthesia_record": [
+                {
+                    "document_id": "A-NAR",
+                    "record_content": "麻醉方式：局麻；后转为麻醉方式：全身麻醉。",
+                    "surgery_begin_time": multi_local_rows[0]["surgery_begin_time"],
+                }
+            ],
+        }
+    )
+    assert r_multi_narrative_conflict.final_state.value == "data_gap"
+
+    # 3. 单台手术记录自身结构化“局麻”与正文“麻醉方式：全身麻醉。”冲突 -> data_gap
+    r_single_srg_conflict, _ = await _run_040403(
+        {
+            "surgery_record": [
+                {
+                    "document_id": "S-CONF",
+                    "anesthesia_method": "局麻",
+                    "record_content": "手术记录\n麻醉方式：全身麻醉。",
+                    "surgery_begin_time": "2026-12-01 09:00:00+08:00",
+                    "surgery_end_time": "2026-12-01 10:00:00+08:00",
+                }
+            ],
+            "anesthesia_record": [],
+        }
+    )
+    assert r_single_srg_conflict.final_state.value == "data_gap"
+
+    # 4. 单台手术“局麻” + 内部冲突麻醉记录单 -> data_gap
+    r_single_ane_conflict, _ = await _run_040403(
+        {"surgery_record": [multi_local_rows[0]], "anesthesia_record": [conflicting_ane]}
+    )
+    assert r_single_ane_conflict.final_state.value == "data_gap"
+
+    # 5. 同一台次存在两份麻醉单且局麻/全麻冲突 -> data_gap
+    r_same_session_ane_conflict, _ = await _run_040403(
+        {
+            "surgery_record": [multi_local_rows[0]],
+            "anesthesia_record": [
+                {
+                    "document_id": "A-LOC",
+                    "anesthesia_method": "局麻",
+                    "surgery_begin_datetime": multi_local_rows[0]["surgery_begin_time"],
+                    "record_content": "麻醉方式：局麻。",
+                },
+                {
+                    "document_id": "A-GEN",
+                    "anesthesia_method": "全身麻醉",
+                    "surgery_begin_datetime": multi_local_rows[0]["surgery_begin_time"],
+                    "record_content": "麻醉方式：全身麻醉。",
+                },
+            ],
+        }
+    )
+    assert r_same_session_ane_conflict.final_state.value == "data_gap"
+
+    # 6. 同一台次存在两份手术记录且局麻/全麻冲突 -> data_gap
+    r_same_session_srg_conflict, _ = await _run_040403(
+        {
+            "surgery_record": [
+                multi_local_rows[0],
+                {
+                    "document_id": "S1-GEN",
+                    "anesthesia_method": "全身麻醉",
+                    "surgery_begin_time": multi_local_rows[0]["surgery_begin_time"],
+                    "surgery_end_time": multi_local_rows[0]["surgery_end_time"],
+                },
+            ],
+            "anesthesia_record": [],
+        }
+    )
+    assert r_same_session_srg_conflict.final_state.value == "data_gap"
+
+    # 7. 无冲突多台单纯局麻（无麻醉单或附一致局麻麻醉单）仍保留 not_applicable 豁免
+    r_multi_clean_empty, _ = await _run_040403(
+        {"surgery_record": multi_local_rows, "anesthesia_record": []}
+    )
+    assert r_multi_clean_empty.final_state.value == "not_applicable"
+
+    r_multi_clean_paired, _ = await _run_040403(
+        {
+            "surgery_record": multi_local_rows,
+            "anesthesia_record": [
+                {
+                    "document_id": "A-LOC-OK",
+                    "anesthesia_method": "局麻",
+                    "record_content": "麻醉方式：局部麻醉。",
+                    "surgery_begin_time": multi_local_rows[0]["surgery_begin_time"],
+                }
+            ],
+        }
+    )
+    assert r_multi_clean_paired.final_state.value == "not_applicable"
+
+
+@pytest.mark.parametrize(
+    ("source_key", "field_name", "structured", "narrative"),
+    [
+        # Codex 3 个核心反例
+        ("first_course_record", "treatment_plan", "手术", "诊疗计划：暂不手术"),
+        ("admission_record", "past_history", "糖尿病", "既往史：否认糖尿病"),
+        ("discharge_record", "discharge_order", "阿司匹林100mg", "出院医嘱：阿司匹林200mg"),
+        # 扩展极性/处置/剂量/单位/频次/病程冲突
+        ("admission_record", "chief_complaint", "咳嗽", "主诉：无咳嗽"),
+        ("admission_record", "chief_complaint", "右下腹痛3天", "主诉：右下腹痛10天"),
+        ("first_course_record", "treatment_plan", "继续服用阿司匹林", "诊疗计划：停用阿司匹林"),
+        ("first_course_record", "treatment_plan", "行手术治疗", "诊疗计划：保守治疗"),
+        ("discharge_record", "discharge_order", "阿司匹林100mg", "出院医嘱：阿司匹林100g"),
+        ("discharge_record", "discharge_order", "阿司匹林100mg", "出院医嘱：阿司匹林100ml"),
+        ("discharge_record", "discharge_order", "阿司匹林100mg 每次1片", "出院医嘱：阿司匹林100mg 每次2片"),
+        ("discharge_record", "discharge_order", "阿司匹林100mg 每日1次", "出院医嘱：阿司匹林100mg bid"),
+        ("admission_record", "past_history", "肺结核", "既往史：急性阑尾炎"),
+    ],
+)
+def test_r2_p1_2_structured_narrative_conflicts_detected(
+    source_key: str,
+    field_name: str,
+    structured: str,
+    narrative: str,
+) -> None:
+    """P1-2：否定极性反转、剂量/单位/频次/病程矛盾及实质不相关均必须检出冲突。"""
+    row = {field_name: structured, "record_content": narrative}
+    assert field_name in detect_document_structured_conflicts(source_key, row)
+
+
+@pytest.mark.parametrize(
+    ("source_key", "field_name", "structured", "narrative"),
+    [
+        # 双侧共同否定保持兼容
+        ("admission_record", "past_history", "否认高血压、糖尿病", "既往史：否认高血压及糖尿病"),
+        # 完整正文补充无关阴性症状/病史/处置保持兼容（否定作用域不越界）
+        ("admission_record", "chief_complaint", "右下腹痛3天", "主诉：右下腹痛3天，无发热寒战"),
+        ("admission_record", "past_history", "高血压病史10年", "既往史：高血压病史10年，否认糖尿病病史"),
+        ("first_course_record", "treatment_plan", "继续抗感染治疗", "诊疗计划：继续抗感染治疗，不予手术治疗"),
+        # 精简摘要 vs 完整展开（已有数值一致、新增不同量纲细节不矛盾）
+        (
+            "admission_record",
+            "chief_complaint",
+            "右下腹痛3天",
+            "主诉：患者3天前无明显诱因出现右下腹持续性隐痛，伴恶心纳差，体温38.2℃",
+        ),
+        # 等效剂量与等效频次归一化兼容
+        ("discharge_record", "discharge_order", "阿司匹林0.1g", "出院医嘱：阿司匹林100mg 口服 每日一次"),
+        ("discharge_record", "discharge_order", "头孢呋辛酯片 0.25g 每日二次", "出院医嘱：头孢呋辛酯片 250mg bid"),
+    ],
+)
+def test_r2_p1_2_compatible_structured_narrative_no_false_positives(
+    source_key: str,
+    field_name: str,
+    structured: str,
+    narrative: str,
+) -> None:
+    """P1-2：共同否定、无关阴性补充、精简摘要展开及等效单位换算不得误报冲突。"""
+    row = {field_name: structured, "record_content": narrative}
+    assert detect_document_structured_conflicts(source_key, row) == ()
+
+
+@pytest.mark.asyncio
+async def test_r2_p1_2_real_business_consumers_fail_closed_on_conflicts() -> None:
+    """P1-2：通过真实业务消费者 rule_018 / discharge_family / handbook_exam_lab::course_text 端到端验证。"""
+    # 1. handbook_exam_lab.course_text：treatment_plan="手术" vs "诊疗计划：暂不手术" 拒绝静默拼接
+    fc_row = {"treatment_plan": "手术", "record_content": "诊疗计划：暂不手术"}
+    assert course_text(fc_row) == ""
+
+    # 2. course_quality/rule_018 (LX0609-01-01-02)：病程天数冲突与否定极性冲突均触发 data_gap
+    for structured_cc, narrative_cc in (
+        ("右下腹痛3天", "主诉：右下腹痛10天。"),
+        ("咳嗽", "主诉：无咳嗽。"),
+    ):
+        adm_row = {
+            "document_id": "ADM-R2-CONF",
+            "chief_complaint": structured_cc,
+            "record_content": narrative_cc,
+        }
+        assert _lx018_complaint_text({"admission_record": [adm_row]}) == ""
+        session_018 = build_luxian_0609_evidence_read_session(
+            selected_rule_ids=("LX0609-01-01-02",),
+            institute_id=INST, patient_id=PAT, visit_id=VIS, source_schema=None,
+            created_at="2026-12-10T12:00:00+08:00",
+            row_reader=lambda *, source_key, _adm=adm_row, **_kw: SnapshotSourceRows.create(
+                source_key=source_key,
+                rows=(_adm,) if source_key == "admission_record" else (
+                    ({"diagnosis_name": "急性阑尾炎", "diagnosis_type": "入院诊断", "diagnosis_no": "1"},)
+                    if source_key == "admission_record_diagnosis"
+                    else ()
+                ),
+                truncated=False,
+                limit_rows=50,
+            ),
+        )
+        exec_018 = await execute_luxian_0609_native_course_quality_rules(
+            rule_ids=("LX0609-01-01-02",),
+            wrapper_rules=[],
+            evidence_payload=None,
+            llm_client=None,
+            evidence_snapshot=session_018.snapshot,
+            evidence_materials=session_018.materials,
+            decision_rule_ids=("LX0609-01-01-02",),
+        )
+        reduced_018 = bind_and_reduce_luxian_0609_rule_decisions(
+            decisions=exec_018.decisions,
+            expected_rule_ids=("LX0609-01-01-02",),
+            snapshot=session_018.snapshot,
+            evidence_materials=session_018.materials,
+        )[0]
+        assert reduced_018.final_state.value == "data_gap"
+        assert reduced_018.reason_code == "required_field_missing"
+
+    # 兼容对照：主诉正文补充无关阴性症状时 rule_018 正常提取主诉
+    compatible_adm = {
+        "document_id": "ADM-R2-OK",
+        "chief_complaint": "右下腹痛3天",
+        "record_content": "主诉：右下腹痛3天，无发热寒战。",
+    }
+    assert _lx018_complaint_text({"admission_record": [compatible_adm]}) == "右下腹痛3天"
+
+    # 3. extended_document/discharge_family (LX0609-08-01-02)：阿司匹林100mg vs 阿司匹林200mg -> data_gap
+    dis_dose_conflict = {
+        "document_id": "DIS-R2-DOSE",
+        "record_time": "2026-12-05 10:00:00",
+        "admission_date": "2026-12-01",
+        "discharge_date": "2026-12-05",
+        "discharge_order": "阿司匹林100mg",
+        "discharge_condition": "好转出院。",
+        "record_content": "出院情况：好转出院。\n出院医嘱：阿司匹林200mg",
+    }
+    session_080102 = build_luxian_0609_evidence_read_session(
+        selected_rule_ids=("LX0609-08-01-02",),
+        institute_id=INST, patient_id=PAT, visit_id=VIS, source_schema=None,
+        created_at="2026-12-10T12:00:00+08:00",
+        row_reader=lambda *, source_key, **_kw: SnapshotSourceRows.create(
+            source_key=source_key,
+            rows=(dis_dose_conflict,) if source_key == "discharge_record" else (
+                ({"discharge_datetime": "2026-12-05 10:00:00"},)
+                if source_key == "inpat_registration"
+                else ()
+            ),
+            truncated=False,
+            limit_rows=50,
+        ),
+    )
+    exec_080102 = await extended_doc_exec.execute_luxian_0609_native_extended_document_rules(
+        rule_ids=("LX0609-08-01-02",),
+        decision_rule_ids=("LX0609-08-01-02",),
+        evidence_snapshot=session_080102.snapshot,
+        evidence_materials=session_080102.materials,
+        llm_client=None,
+    )
+    reduced_080102 = bind_and_reduce_luxian_0609_rule_decisions(
+        decisions=exec_080102.decisions,
+        expected_rule_ids=("LX0609-08-01-02",),
+        snapshot=session_080102.snapshot,
+        evidence_materials=session_080102.materials,
+    )[0]
+    assert reduced_080102.final_state.value == "data_gap"
+    assert reduced_080102.reason_code == "required_field_missing"

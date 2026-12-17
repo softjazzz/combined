@@ -149,7 +149,7 @@ _EMERGENCY_FACT_TYPES = frozenset(
 _PRESENT_STATES = frozenset({"present", "performed", "confirmed", "available"})
 _LOCAL_ANESTHESIA_VALUES = frozenset({"局麻", "局部麻醉", "表面麻醉", "浸润麻醉", "局部浸润麻醉", "局部浸润"})
 _ANESTHESIA_METHOD_LABEL_PATTERN = re.compile(
-    r"麻醉方式\s*[：:]\s*([^\s，,；;。]{1,32})"
+    r"麻醉方式\s*[：:][ \t]*(?![^\r\n\s，,；;。：:]{1,32}[：:])([^\r\n\s，,；;。：:]{1,32})"
 )
 _PAREN_ANNOTATION_PATTERN = re.compile(r"[\(（][^\)）]*[\)）]")
 
@@ -163,6 +163,78 @@ def _is_local_anesthesia_method(method: str) -> bool:
         return True
     base = _PAREN_ANNOTATION_PATTERN.sub("", cleaned).strip()
     return base in _LOCAL_ANESTHESIA_VALUES
+
+
+def _extract_labeled_anesthesia_methods(raw_text: Any) -> list[str]:
+    """从文书正文提取显式“麻醉方式：”标签值，避免空标签跨行吞入后续栏目标题。"""
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        return []
+    return [
+        cleaned
+        for raw_value in _ANESTHESIA_METHOD_LABEL_PATTERN.findall(raw_text)
+        if (cleaned := _clean(raw_value))
+        and not _STRUCTURED_ABSENT_VALUE_PATTERN.fullmatch(cleaned)
+    ]
+
+
+def _anesthesia_record_method_state(row: Mapping[str, Any]) -> tuple[str, str]:
+    """解析单份麻醉记录单的麻醉方式状态，显式区分 missing / conflict / local / non_local。"""
+    structured = [
+        value
+        for field in ("anesthesia_method", "method")
+        if (value := _clean(row.get(field)))
+        and not _STRUCTURED_ABSENT_VALUE_PATTERN.fullmatch(value)
+    ]
+    labeled = _extract_labeled_anesthesia_methods(row.get("record_content"))
+    all_methods = tuple(dict.fromkeys((*structured, *labeled)))
+    if not all_methods:
+        return "missing", ""
+    local_flags = {_is_local_anesthesia_method(m) for m in all_methods}
+    if len(local_flags) > 1:
+        return "conflict", ""
+    state = "local" if next(iter(local_flags)) else "non_local"
+    if structured:
+        return state, structured[0]
+    unique_labeled = tuple(dict.fromkeys(labeled))
+    return (
+        (state, unique_labeled[0])
+        if len(unique_labeled) == 1
+        else (state, sorted(unique_labeled)[0])
+    )
+
+
+def _anesthesia_record_method_has_conflict(row: Mapping[str, Any]) -> bool:
+    """判断单份麻醉记录单内部是否存在局麻/非局麻麻醉方式冲突。"""
+    return _anesthesia_record_method_state(row)[0] == "conflict"
+
+
+def _surgery_record_method_state(row: Mapping[str, Any]) -> tuple[str, str]:
+    """解析单份手术记录的麻醉方式状态，显式拦截结构化列与正文标签/术程起首的局麻/非局麻冲突。"""
+    structured = _clean(row.get("anesthesia_method"))
+    if structured and _STRUCTURED_ABSENT_VALUE_PATTERN.fullmatch(structured):
+        structured = ""
+    labeled = _extract_labeled_anesthesia_methods(row.get("record_content"))
+    process_prefix, sep, _ = _clean(row.get("surgery_process")).partition("下")
+    cleaned_prefix = process_prefix.removeprefix("在").strip()
+    if (
+        sep
+        and cleaned_prefix
+        and len(cleaned_prefix) <= 16
+        and cleaned_prefix.endswith(("麻", "麻醉"))
+        and not any(ch in cleaned_prefix for ch in "，,。；;：:")
+    ):
+        labeled.append(cleaned_prefix)
+    if not structured:
+        # 手术记录缺少结构化麻醉方式列时，不从正文推定局部麻醉豁免；若正文自身存在冲突则仍标为 conflict。
+        if labeled and len({_is_local_anesthesia_method(m) for m in labeled}) > 1:
+            return "conflict", ""
+        return "missing", ""
+    all_methods = (structured, *labeled)
+    local_flags = {_is_local_anesthesia_method(m) for m in all_methods}
+    if len(local_flags) > 1:
+        return "conflict", ""
+    state = "local" if next(iter(local_flags)) else "non_local"
+    return state, structured
 
 _CONSENT_SOURCES = ("anesthesia_consent", "anesthesia_consent_form", "consent_form")
 _PREANE_SOURCES = ("preane_surveil_record", "preanesthesia_visit")
@@ -588,20 +660,21 @@ def _typed_anesthesia_trigger(
             formal_rows = tuple(materials.rows("surgery_record"))
         except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
             formal_rows = ()
-        methods = {
-            method
-            for row in formal_rows
-            if (method := _clean(row.get("anesthesia_method")))
-            and not _STRUCTURED_ABSENT_VALUE_PATTERN.fullmatch(method)
-        }
-        if len(methods) == 1:
-            candidates.append(("present", next(iter(methods)), "surgery_record"))
-        elif len(methods) > 1:
-            local_flags = {_is_local_anesthesia_method(m) for m in methods}
+        surgery_methods: set[str] = set()
+        for row in formal_rows:
+            srg_state, srg_method = _surgery_record_method_state(row)
+            if srg_state == "conflict":
+                return "present", "", "surgery_record"
+            if srg_method:
+                surgery_methods.add(srg_method)
+        if len(surgery_methods) == 1:
+            candidates.append(("present", next(iter(surgery_methods)), "surgery_record"))
+        elif len(surgery_methods) > 1:
+            local_flags = {_is_local_anesthesia_method(m) for m in surgery_methods}
             if len(local_flags) > 1:
                 return "unknown", "", "surgery_record"
-            candidates.append(("present", next(iter(sorted(methods))), "surgery_record"))
-        elif formal_rows and not methods and _typed_observation_state(snapshot, "anesthesia_record") == "empty":
+            candidates.append(("present", next(iter(sorted(surgery_methods))), "surgery_record"))
+        elif formal_rows and not surgery_methods and _typed_observation_state(snapshot, "anesthesia_record") == "empty":
             return "unknown", "", "surgery_record"
         # 麻醉记录本身存在即可证明实施过麻醉；其结构化方式字段可作为
         # 手术主表方式的同级受控来源，不能依赖下游文本猜测。
@@ -611,32 +684,13 @@ def _typed_anesthesia_trigger(
             anesthesia_record_rows = ()
         anesthesia_record_methods: set[str] = set()
         for row in anesthesia_record_rows:
-            structured_method = _clean(
-                row.get("anesthesia_method") or row.get("method")
-            )
-            if structured_method and _STRUCTURED_ABSENT_VALUE_PATTERN.fullmatch(structured_method):
-                structured_method = ""
-            labeled_methods = {
-                _clean(value)
-                for value in _ANESTHESIA_METHOD_LABEL_PATTERN.findall(
-                    _clean(row.get("record_content"))
-                )
-                if _clean(value) and not _STRUCTURED_ABSENT_VALUE_PATTERN.fullmatch(_clean(value))
-            }
-            if structured_method:
-                # 若麻醉单结构化方式与正文显式“麻醉方式：”在局麻/非局麻上互斥，
+            rec_state, rec_method = _anesthesia_record_method_state(row)
+            if rec_state == "conflict":
+                # 若麻醉单结构化方式与正文显式“麻醉方式：”（或正文多标签）在局麻/非局麻上互斥，
                 # 保留已实施麻醉事实但清空可信方式，触发 anesthesia_method_unavailable（data_gap）。
-                if labeled_methods and len(
-                    {_is_local_anesthesia_method(m) for m in (structured_method, *labeled_methods)}
-                ) > 1:
-                    return "present", "", "anesthesia_record"
-                anesthesia_record_methods.add(structured_method)
-                continue
-            if len(labeled_methods) == 1:
-                anesthesia_record_methods.update(labeled_methods)
-            elif len(labeled_methods) > 1:
-                if len({_is_local_anesthesia_method(m) for m in labeled_methods}) > 1:
-                    return "present", "", "anesthesia_record"
+                return "present", "", "anesthesia_record"
+            if rec_method:
+                anesthesia_record_methods.add(rec_method)
         if len(anesthesia_record_methods) == 1:
             candidates.append(
                 (
@@ -2509,30 +2563,13 @@ def _sample_confirms_local_anesthetic(
     begin, _ = _anesthesia_surgery_begin_time(procedure)
     if begin is None or begin != _anesthesia_surgery_begin_time(record)[0]:
         return False
-    methods = {_clean(record.get(field)) for field in ("anesthesia_method", "method")}
-    methods.update(_ANESTHESIA_METHOD_LABEL_PATTERN.findall(_clean(record.get("record_content"))))
-    methods.discard("")
-    return bool(methods) and methods <= _LOCAL_ANESTHESIA_VALUES
+    return _anesthesia_record_method_state(record)[0] == "local"
 
 
 def _single_anesthesia_record_method(row: Mapping[str, Any]) -> str:
     """提取单份麻醉记录单的唯一明确麻醉方式；缺项或局麻/非局麻冲突返回空串。"""
-    structured = ""
-    for field in ("anesthesia_method", "method"):
-        value = _clean(row.get(field))
-        if value and not _STRUCTURED_ABSENT_VALUE_PATTERN.fullmatch(value):
-            structured = value
-            break
-    labeled = {
-        _clean(value)
-        for value in _ANESTHESIA_METHOD_LABEL_PATTERN.findall(_clean(row.get("record_content")))
-        if _clean(value) and not _STRUCTURED_ABSENT_VALUE_PATTERN.fullmatch(_clean(value))
-    }
-    if structured:
-        if labeled and len({_is_local_anesthesia_method(m) for m in (structured, *labeled)}) > 1:
-            return ""
-        return structured
-    return next(iter(labeled)) if len(labeled) == 1 else ""
+    state, method = _anesthesia_record_method_state(row)
+    return method if state in {"local", "non_local"} else ""
 
 
 def _typed_038_anesthesia_only_multi_session_outcome(
@@ -2640,22 +2677,23 @@ def _typed_038_session_outcome(
         return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
     required: set[int] = set()
     for index, group in enumerate(groups):
-        methods = {
-            method for row in group if (method := _clean(row.get("anesthesia_method")))
-            and not _STRUCTURED_ABSENT_VALUE_PATTERN.fullmatch(method)
-        }
-        if not methods:
+        group_states: set[str] = set()
+        for row in group:
+            srg_state, _ = _surgery_record_method_state(row)
+            if srg_state == "conflict":
+                return _SurgeryDocumentOutcome(rule_id, "data_gap", "anesthesia_method_unavailable", "program")
+            if srg_state in {"local", "non_local"}:
+                group_states.add(srg_state)
+        if len(group_states) != 1:
             return _SurgeryDocumentOutcome(rule_id, "data_gap", "anesthesia_method_unavailable", "program")
-        local_flags = {_is_local_anesthesia_method(m) for m in methods}
-        if len(local_flags) != 1:
-            return _SurgeryDocumentOutcome(rule_id, "data_gap", "anesthesia_method_unavailable", "program")
-        if not next(iter(local_flags)):
+        if next(iter(group_states)) == "non_local":
             required.add(index)
     if not required:
-        # 所有手术记录均声明局麻时，若同期麻醉记录单声明非局麻，属于跨表麻醉方式冲突，必须失败关闭。
+        # 所有手术记录均声明局麻时，若任意麻醉记录单自身存在方式冲突或声明非局麻，
+        # 严格拦截局部麻醉豁免并返回 data_gap，绝不误判为 not_applicable。
         for row in rows:
-            rec_method = _single_anesthesia_record_method(row)
-            if rec_method and not _is_local_anesthesia_method(rec_method):
+            rec_state, _ = _anesthesia_record_method_state(row)
+            if rec_state in {"conflict", "non_local"}:
                 return _SurgeryDocumentOutcome(rule_id, "data_gap", "anesthesia_method_unavailable", "program")
         return _SurgeryDocumentOutcome(rule_id, "not_applicable", "local_anesthesia_exception", "program")
     begins = [_anesthesia_surgery_begin_time(group[0])[0] for group in groups]
@@ -2666,12 +2704,9 @@ def _typed_038_session_outcome(
         begin, time_conflict = _anesthesia_surgery_begin_time(row)
         if time_conflict:
             return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
-        # 麻醉单自身结构化与正文方式冲突时直接失败关闭。
-        raw_struct_method = _clean(row.get("anesthesia_method") or row.get("method"))
-        if raw_struct_method and _STRUCTURED_ABSENT_VALUE_PATTERN.fullmatch(raw_struct_method):
-            raw_struct_method = ""
-        record_method = _single_anesthesia_record_method(row)
-        if raw_struct_method and not record_method:
+        # 麻醉单自身结构化与正文方式（或正文多标签）冲突时直接失败关闭。
+        rec_state, _ = _anesthesia_record_method_state(row)
+        if rec_state == "conflict":
             return _SurgeryDocumentOutcome(rule_id, "data_gap", "anesthesia_method_unavailable", "program")
         candidates: set[int] = set()
         for index, group in enumerate(groups):
@@ -2692,7 +2727,7 @@ def _typed_038_session_outcome(
                 if material_review_active() and all(_anesthesia_conflicts_with_procedure(item, row) for item in group):
                     return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
                 # 同一台次手术记录与麻醉单的局麻/非局麻声明相悖时失败关闭，绝不误判。
-                if record_method and _is_local_anesthesia_method(record_method) != (index not in required):
+                if rec_state in {"local", "non_local"} and (rec_state == "local") != (index not in required):
                     return _SurgeryDocumentOutcome(rule_id, "data_gap", "anesthesia_method_unavailable", "program")
                 candidates.add(index)
         if len(candidates) == 1:
