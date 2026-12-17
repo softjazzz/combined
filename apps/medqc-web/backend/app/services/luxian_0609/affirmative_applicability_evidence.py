@@ -93,25 +93,13 @@ _AMBIGUOUS_NARRATIVE_OUTCOME_PATTERN = re.compile(
     r"(?:出院方式|离院方式|病情转归|转归|出院情况|出院状态)\s*[:：]\s*(?:其他|不详|未知|危重)"
     r")"
 )
-_POSITIVE_ALIVE_DISCHARGE_PATTERN = re.compile(
-    r"(?:"
-    r"临床治愈|治愈|痊愈|康复|"
-    r"病情(?:明显)?好转|症状(?:明显)?(?:好转|缓解|减轻|消失)|明显好转|好转出院|好转|"
-    r"生命体征(?:基本)?(?:平稳|稳定)|"
-    r"一般情况(?:良)?好|一般情况(?:尚)?可|一般情况稳定|一般情况平稳|"
-    r"病情(?:基本)?(?:平稳|稳定)|"
-    r"医嘱离院|准予(?:办理)?出院|同意出院|予以出院|平稳出院|存活出院|正常出院|顺利出院|康复出院|痊愈出院|治愈出院|"
-    r"切口愈合(?:良)?好|切口愈合佳|恢复(?:良)?好|恢复顺利"
-    r")"
-)
-_NEGATED_POSITIVE_OUTCOME_PATTERN = re.compile(
-    r"(?:"
-    r"(?:未|无|不|尚未|未能|未见|无明显)(?:治愈|痊愈|好转|缓解|减轻|平稳|稳定|恢复|改善)|"
-    r"生命体征(?:不平稳|不稳定|欠平稳|欠稳定|微弱|测不出|消失)|"
-    r"一般情况(?:差|极差|欠佳|不佳|危重)|"
-    r"病情(?:恶化|加重|危重|不稳定|不平稳|未控制)|"
-    r"非医嘱离院"
-    r")"
+# 权威结构化存活转归精确词表：仅用于结构化转归列零调用快路径，绝不作用于自由文本叙述。
+_AUTHORITATIVE_STRUCTURED_ALIVE_OUTCOMES = frozenset({"治愈", "好转", "临床治愈", "痊愈"})
+_AUTHORITATIVE_STRUCTURED_ALIVE_FIELDS = (
+    "condition_transform",
+    "discharge_condition",
+    "discharge_status",
+    "discharge_outcome",
 )
 _EMPTY_DISCHARGE_ORDER_TEMPLATE_PATTERN = re.compile(
     r"(?:随访方式|随访周期|随访日期|出院医嘱|出院带药|注意事项)\s*[:：]?"
@@ -699,7 +687,10 @@ def _evaluate_ordinary_discharge_outcome_safety(
     1. 任何显式死亡转归、死亡时间戳或院内临床死亡叙述一律 fail-closed（reject）；
     2. 任何非标准/不明转归（转院、自动出院、非医嘱离院、签字出院、放弃治疗、未愈、危重、濒死、其他、不详、未知、转归未知）
        均不得走零调用快路径；
-    3. 仅当结构化转归或唯一「出院情况」具备明确正向存活出院证据且全篇零死亡/零歧义信号时，才允许 fast_pass。
+    3. 严禁使用自由文本正向关键词正则快放行：仅当结构化转归列精确命中权威存活词表
+       （治愈/好转/临床治愈/痊愈）且全篇零死亡/零歧义信号时，才允许 fast_pass；
+    4. 当仅存在自由文本「出院情况」叙述（结构化转归列为空）或正文含死亡字样时，一律返回
+       needs_semantics，交由受控语义核验（无模型或非确认常规存活出院均 fail-closed 保留 data_gap）。
     """
     if any(_clean(src.get(key)) for src in (reg, doc) for key in ("death_datetime", "death_time")):
         return "reject"
@@ -719,32 +710,19 @@ def _evaluate_ordinary_discharge_outcome_safety(
         if text and _HARD_DEATH_NARRATIVE_PATTERN.search(text):
             return "reject"
 
-    # 2. 登记表非中性转归若含歧义/非标准/否定表达，直接拦截。
+    # 2. 登记表非中性转归若含非标准/不明表达，直接拦截。
     for val in reg_outcome_values:
         if not val or val in _NEUTRAL_PATIENT_LIFECYCLE_STATUSES:
             continue
-        if (
-            _AMBIGUOUS_STRUCTURED_OUTCOME_PATTERN.search(val)
-            or _NEGATED_POSITIVE_OUTCOME_PATTERN.search(val)
-        ):
+        if _AMBIGUOUS_STRUCTURED_OUTCOME_PATTERN.search(val):
             return "reject"
 
-    # 3. 必须由出院记录自身提供明确正向存活出院依据（裸“今日出院”或空泛描述不得放行）。
-    positive_candidates = (*doc_outcome_values, resolved_condition)
-    if not any(val and _POSITIVE_ALIVE_DISCHARGE_PATTERN.search(val) for val in positive_candidates):
-        return "reject"
-
-    # 4. 结构化转归、出院情况或出院医嘱中含非标准/不明/否定表达时直接拦截。
+    # 3. 出院记录结构化转归、出院情况或出院医嘱中含非标准/不明表达时直接拦截。
     for val in (*doc_outcome_values, resolved_condition, resolved_order):
-        if not val:
-            continue
-        if (
-            _AMBIGUOUS_STRUCTURED_OUTCOME_PATTERN.search(val)
-            or _NEGATED_POSITIVE_OUTCOME_PATTERN.search(val)
-        ):
+        if val and _AMBIGUOUS_STRUCTURED_OUTCOME_PATTERN.search(val):
             return "reject"
 
-    # 5. 正文风险告知/评分等死亡字样交由兜底语义核验（无 LLM 时仍保持 data_gap）；
+    # 4. 正文风险告知/评分等死亡字样交由兜底语义核验（无 LLM 时仍保持 data_gap）；
     #    无死亡字样但正文出现转院/自动出院/放弃治疗/未愈/濒死/不明转归时一律拦截。
     all_doc_texts = (
         *doc_outcome_values,
@@ -766,7 +744,17 @@ def _evaluate_ordinary_discharge_outcome_safety(
         for text in (record_content, treatment_course)
     ):
         return "reject"
-    return "fast_pass"
+
+    # 5. 仅权威结构化存活转归（不含自由文本 record_content 出院情况）允许零调用快路径；
+    #    仅靠自由文本出院情况叙述时一律路由至语义核验（needs_alive_semantics=True）。
+    has_authoritative_structured_alive = any(
+        _clean(src.get(field)) in _AUTHORITATIVE_STRUCTURED_ALIVE_OUTCOMES
+        for src in (reg, doc)
+        for field in _AUTHORITATIVE_STRUCTURED_ALIVE_FIELDS
+    )
+    if has_authoritative_structured_alive:
+        return "fast_pass"
+    return "needs_semantics"
 
 
 def inspect_ordinary_discharge_refs(

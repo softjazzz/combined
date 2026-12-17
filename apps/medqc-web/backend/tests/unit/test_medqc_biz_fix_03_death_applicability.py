@@ -690,6 +690,123 @@ async def test_scenario_6_unknown_or_nonstandard_discharge_outcomes_stay_data_ga
         assert rule_id not in out["receipts"]
 
 
+class _AliveSemanticsStubLLM:
+    """死亡族语义核验替身：仅用于验证 needs_alive_semantics=True 路由与严格 fail-closed 边界。"""
+
+    def __init__(self, payload: Mapping[str, Any]) -> None:
+        self._payload = dict(payload)
+        self.prompts: list[str] = []
+
+    def supports_strict_json_schema(self) -> bool:
+        return True
+
+    async def generate(self, prompt: str, **kwargs: Any) -> dict[str, Any]:
+        self.prompts.append(prompt)
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(self._payload, ensure_ascii=False),
+                    },
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 180, "completion_tokens": 32, "total_tokens": 212},
+        }
+
+
+# ---------------------------------------------------------------------------
+# 场景 6B：Codex 3 个自由文本反例 × 4 条死亡规则（12 组合）永久回归锁定
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case_id", "discharge_condition_clause"),
+    [
+        ("codex_ce1_negation", "尚未明显好转"),
+        ("codex_ce2_recommendation", "建议康复训练"),
+        ("codex_ce3_conditional", "若病情好转可出院"),
+    ],
+)
+async def test_scenario_6b_codex_three_counterexamples_never_false_pass_across_all_four_death_rules(
+    case_id: str,
+    discharge_condition_clause: str,
+) -> None:
+    """永久锁定 3 个反例（否定/建议/条件）× 4 条死亡规则 = 12 组合：
+    无模型（llm_client=None）与模型返回 unknown 均严格 fail-closed 保留 data_gap，绝不误判 not_applicable。
+    """
+    ref = CaseRef("INST-DH", "PAT-CODEX-CE", f"VIS-{case_id}")
+    rows = {
+        "inpat_registration": [],
+        "death_record": [],
+        "death_discussion": [],
+        "admission_record": [_base_admission(ref, document_id=f"ADM-{case_id}")],
+        "discharge_record": [
+            {
+                "institute_id": ref.institute_id,
+                "patient_id": ref.patient_id,
+                "visit_id": ref.visit_id,
+                "document_id": f"DIS-{case_id}",
+                "document_title": "出院记录",
+                "document_status": "Save",
+                "admission_date": "2026-09-10",
+                "discharge_date": "2026-09-17",
+                "discharge_time": "2026-09-17 09:15:00",
+                "discharge_condition": None,
+                "condition_transform": None,
+                "discharge_order": None,
+                "record_content": (
+                    f"诊疗经过：入院后予常规治疗。出院情况：{discharge_condition_clause}。"
+                    "出院医嘱：1、注意休息；2、一周后门诊复查。"
+                ),
+            }
+        ],
+    }
+
+    # 1) 无 LLM（llm_client=None）：自由文本出院情况不得走零调用快路径，4 条死亡规则全部 data_gap
+    out_nollm = await _run_death_family_under_cdm_auto(
+        ref=ref,
+        rows_by_source=rows,
+        llm_client=None,
+    )
+    assert out_nollm["execution"].llm_call_count == 0
+    for rule_id in DEATH_RULES:
+        assert out_nollm["reduced"][rule_id].final_state.value == "data_gap", (case_id, "no_llm", rule_id)
+        assert out_nollm["reduced"][rule_id].affirmative_applicability is False
+        assert out_nollm["canonical"][rule_id]["status"] == "data_gap"
+        assert rule_id not in out_nollm["receipts"]
+
+    # 2) 接入 LLM 并返回 unknown：仅共享 1 次语义核验调用，4 条死亡规则全部 data_gap
+    unknown_llm = _AliveSemanticsStubLLM({"status": "unknown", "evidence_quote": ""})
+    out_unknown = await _run_death_family_under_cdm_auto(
+        ref=ref,
+        rows_by_source=rows,
+        llm_client=unknown_llm,
+    )
+    assert out_unknown["execution"].llm_call_count == 1
+    assert len(unknown_llm.prompts) == 1
+    for rule_id in DEATH_RULES:
+        assert out_unknown["reduced"][rule_id].final_state.value == "data_gap", (case_id, "unknown", rule_id)
+        assert out_unknown["canonical"][rule_id]["status"] == "data_gap"
+        assert rule_id not in out_unknown["receipts"]
+
+    # 3) 即使 LLM 误报 alive_discharge 但提供未命中原文的伪造引文，仍 fail-closed 保留 data_gap
+    ungrounded_llm = _AliveSemanticsStubLLM(
+        {"status": "alive_discharge", "evidence_quote": "原文不存在的捏造痊愈出院表述"}
+    )
+    out_ungrounded = await _run_death_family_under_cdm_auto(
+        ref=ref,
+        rows_by_source=rows,
+        llm_client=ungrounded_llm,
+    )
+    assert out_ungrounded["execution"].llm_call_count == 1
+    for rule_id in DEATH_RULES:
+        assert out_ungrounded["reduced"][rule_id].final_state.value == "data_gap", (case_id, "ungrounded", rule_id)
+        assert rule_id not in out_ungrounded["receipts"]
+
+
 # ---------------------------------------------------------------------------
 # 场景 7：存活与死亡证据冲突 -> 严格 fail-closed（绝不 not_applicable）
 # ---------------------------------------------------------------------------
@@ -950,48 +1067,67 @@ async def test_scenario_9_strict_visit_id_isolation_and_cross_visit_rejection():
 @pytest.mark.asyncio
 async def test_scenario_10_production_donghua_cdm_auto_single_line_null_structured_columns():
     """场景 10：完全复刻东华生产导出形态（inpat_registration=0、discharge_condition=NULL、
-    discharge_order=NULL、单行无换行 record_content 含出院诊断/出院情况/出院医嘱/出院带药）。
+    discharge_order=NULL、单行无换行 record_content 含出院诊断/出院情况/出院医嘱/出院带药）：
+    - 无结构化转归列时绝不靠自由文本正则快放行（llm_client=None -> data_gap）；
+    - 经受控语义核验（单次共享 LLM 调用）确认存活出院并逐字引文命中后 -> 4 条死亡规则全部 not_applicable。
     """
     ref = CaseRef("INST-DH-PROD", "PAT-PROD-A", "VIS-PROD-A")
+    alive_quote = "患者一般情况良好，生命体征平稳，无腹痛发热，饮食睡眠可，准予出院。"
     single_line_body = (
         "住院号：20260910001 科室：普通外科 患者因右上腹阵发性绞痛2天入院。"
         "体格检查：体温36.6℃，脉搏78次/分，呼吸18次/分，血压122/76mmHg，腹软，右上腹轻压痛。"
         "辅助检查：血常规、肝肾功能及腹部彩超回报提示胆囊结石伴急性胆囊炎。"
         "诊疗经过：入院后予抗感染、解痉止痛、护胃补液等规范保守治疗，患者腹痛逐渐消失，复查炎症指标恢复正常。"
         "出院诊断：1、急性胆囊炎；2、胆囊结石。"
-        "出院情况：患者一般情况良好，生命体征平稳，无腹痛发热，饮食睡眠可，准予出院。"
+        f"出院情况：{alive_quote}"
         "出院医嘱：1、注意休息，低脂清淡饮食；2、2周后普外科门诊随访，不适随诊。"
         "出院带药：头孢克肟胶囊 0.1g 口服 每日2次 共5天。"
     )
     assert "\n" not in single_line_body
+    prod_rows = {
+        "inpat_registration": [],
+        "death_record": [],
+        "death_discussion": [],
+        "admission_record": [_base_admission(ref, document_id="ADM-PROD-A")],
+        "discharge_record": [
+            {
+                "institute_id": ref.institute_id,
+                "patient_id": ref.patient_id,
+                "visit_id": ref.visit_id,
+                "document_id": "DIS-PROD-A",
+                "document_title": "出院记录",
+                "document_status": "Save",
+                "admission_date": "2026-09-10",
+                "discharge_date": "2026-09-17",
+                "discharge_time": "2026-09-17 09:15:00",
+                "discharge_condition": None,
+                "condition_transform": None,
+                "discharge_order": None,
+                "record_content": single_line_body,
+            }
+        ],
+    }
 
+    # 1) 无 LLM 时不得仅靠自由文本出院情况快路径放行 -> 4 条死亡规则严格保持 data_gap
+    out_nollm = await _run_death_family_under_cdm_auto(
+        ref=ref,
+        rows_by_source=prod_rows,
+        llm_client=None,
+    )
+    assert out_nollm["execution"].llm_call_count == 0
+    for rule_id in DEATH_RULES:
+        assert out_nollm["reduced"][rule_id].final_state.value == "data_gap", rule_id
+        assert rule_id not in out_nollm["receipts"]
+
+    # 2) 经单次受控语义核验确认常规存活出院 -> 4 条死亡规则全部 not_applicable
+    alive_llm = _AliveSemanticsStubLLM({"status": "alive_discharge", "evidence_quote": alive_quote})
     out = await _run_death_family_under_cdm_auto(
         ref=ref,
-        rows_by_source={
-            "inpat_registration": [],
-            "death_record": [],
-            "death_discussion": [],
-            "admission_record": [_base_admission(ref, document_id="ADM-PROD-A")],
-            "discharge_record": [
-                {
-                    "institute_id": ref.institute_id,
-                    "patient_id": ref.patient_id,
-                    "visit_id": ref.visit_id,
-                    "document_id": "DIS-PROD-A",
-                    "document_title": "出院记录",
-                    "document_status": "Save",
-                    "admission_date": "2026-09-10",
-                    "discharge_date": "2026-09-17",
-                    "discharge_time": "2026-09-17 09:15:00",
-                    "discharge_condition": None,
-                    "condition_transform": None,
-                    "discharge_order": None,
-                    "record_content": single_line_body,
-                }
-            ],
-        },
+        rows_by_source=prod_rows,
+        llm_client=alive_llm,
     )
-    assert out["execution"].llm_call_count == 0
+    assert out["execution"].llm_call_count == 1
+    assert len(alive_llm.prompts) == 1
     for rule_id in DEATH_RULES:
         assert out["reduced"][rule_id].final_state.value == "not_applicable", rule_id
         assert out["reduced"][rule_id].reason_code == "trigger_absent_complete", rule_id
@@ -1002,8 +1138,9 @@ async def test_scenario_10_production_donghua_cdm_auto_single_line_null_structur
         depended = {c["source_key"] for c in receipt["source_checks"] if c["depended_on"]}
         assert depended == {"admission_record", "discharge_record"}
 
-    # 反例：若正文存在重复「出院情况」栏目（歧义），必须 fail-closed 保留 data_gap
+    # 反例：若正文存在重复「出院情况」栏目（歧义），必须 fail-closed 保留 data_gap 且不调用模型
     dup_body = single_line_body + "出院情况：另见其他记录。"
+    dup_llm = _AliveSemanticsStubLLM({"status": "alive_discharge", "evidence_quote": alive_quote})
     out_dup = await _run_death_family_under_cdm_auto(
         ref=ref,
         rows_by_source={
@@ -1029,7 +1166,9 @@ async def test_scenario_10_production_donghua_cdm_auto_single_line_null_structur
                 }
             ],
         },
+        llm_client=dup_llm,
     )
+    assert out_dup["execution"].llm_call_count == 0
     for rule_id in DEATH_RULES:
         assert out_dup["reduced"][rule_id].final_state.value == "data_gap", rule_id
 
@@ -1055,6 +1194,7 @@ async def test_scenario_11_isolated_sqlite_save_and_admin_vs_doctor_readback(
         ref_alive = CaseRef("INST-E2E-DH", "PAT-ALIVE", "VIS-ALIVE")
         ref_unknown = CaseRef("INST-E2E-DH", "PAT-UNKNOWN", "VIS-UNKNOWN")
 
+        alive_quote_sql = "患者一般情况良好，生命体征平稳，症状缓解，准予出院。"
         out_alive = await _run_death_family_under_cdm_auto(
             ref=ref_alive,
             rows_by_source={
@@ -1078,12 +1218,15 @@ async def test_scenario_11_isolated_sqlite_save_and_admin_vs_doctor_readback(
                         "discharge_order": None,
                         "record_content": (
                             "诊疗经过：抗感染治疗后恢复顺利。"
-                            "出院情况：患者一般情况良好，生命体征平稳，症状缓解，准予出院。"
+                            f"出院情况：{alive_quote_sql}"
                             "出院医嘱：注意休息，2周后门诊随访。"
                         ),
                     }
                 ],
             },
+            llm_client=_AliveSemanticsStubLLM(
+                {"status": "alive_discharge", "evidence_quote": alive_quote_sql}
+            ),
         )
         out_unknown = await _run_death_family_under_cdm_auto(
             ref=ref_unknown,

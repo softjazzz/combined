@@ -47,16 +47,65 @@ _COMPLETED_SENIOR_APPROVAL_PATTERN = re.compile(
     r"(?:上级医师|主任医师|副主任医师|主任|副主任|主治医师|主治)"
     r".{0,6}(?:同意|批准|准许|准予|许可))"
 )
-# 仅验证合规引用包含出院处置陈述。主体、条件、否定仍由模型结合上下文判断。
+# 仅验证合规引用包含明确正向的出院处置陈述；否定、条件/假设、暂定评估及非上级主体由下方守卫协同拦截，
+# 仍交由模型结合上下文作语义补核。
 _DISCHARGE_DISPOSITION_PATTERN = re.compile(
+    r"(?<![不未暂无非勿])"
     r"(?:"
-    r"(?:同意|批准|准许|准予|允许|许可|指示|建议|嘱)[^。！？；，、\n]{0,12}"
-    r"|(?:安排|办理|予以|予|拟|可)\s*(?:今日|今天|当日|明日|明天|近期|带药|办理|行|予|于(?:今日|明日))?\s*(?:带药\s*)?"
+    r"(?:同意|批准|准许|准予|允许|许可)[^。！？；，、\n]{0,12}"
+    r"|(?:安排|办理|予以|予|拟|可)\s*(?:今日|今天|当日|明日|明天|带药|办理|行|予|于(?:今日|明日))?\s*(?:带药\s*)?"
     r"|(?:今日|今天|当日|明日|明天)\s*(?:即|可|拟)?\s*(?:带药\s*)?"
     r"|(?:换药|拆线|拔管)\s*后\s*"
-    r"|(?:好转|治愈|平稳)\s*(?:后\s*)?"
-    r")(?:出院|离院)(?!\s*(?:后|医嘱|用药|带药|指导|注意事项|诊断|随访|复查))"
+    r")(?:出院|离院)(?!\s*(?:后|医嘱|用药|带药|指导|注意事项|诊断|随访|复查|指征))"
 )
+_DISCHARGE_NEGATION_GUARD_PATTERN = re.compile(
+    r"(?:暂?不(?:同意|批准|准许|准予|允许|许可|建议|考虑|宜|能|予|办理|安排)"
+    r"|未(?:同意|批准|准许|准予|允许|许可|达(?:到)?)"
+    r"|尚未(?:达到|同意|批准|满足)"
+    r"|暂缓|拒绝|否定|不宜|不可|不予)"
+    r"[^。！？!?；;\n]{0,16}(?:出院|离院)"
+)
+_DISCHARGE_CONDITION_OR_TENTATIVE_GUARD_PATTERN = re.compile(
+    r"(?:"
+    r"(?:若|如果|如(?!前|常|下|期|约|实|今|上|此|故|初)|倘若|待|等到?|视情况|视病情|必要时|届时)"
+    r"[^。！？!?；;\n]{0,20}(?:可|拟|考虑|决定|办理|安排|予|再)?[^。！？!?；;\n]{0,8}(?:出院|离院)"
+    r"|(?:决定|评估|考虑)是否[^。！？!?；;\n]{0,8}(?:出院|离院)"
+    r"|可考虑[^。！？!?；;\n]{0,6}(?:出院|离院)"
+    r"|(?:拟|计划|准备)[^。！？!?；;\n]{0,8}(?:择期|后续|评估|视情况|再决定)[^。！？!?；;\n]{0,8}(?:出院|离院)"
+    r")"
+)
+_NON_SENIOR_DISPOSITION_SUBJECT_PATTERN = re.compile(
+    r"(?:(?:患者|家属|患方|病人)(?:及家属)?\s*(?:要求|申请|提出|希望|欲)"
+    r"|(?:住院医师|经治医师|管床医师|值班医师|实习医师|规培医师))"
+)
+
+
+def has_affirmative_discharge_disposition(text: str) -> bool:
+    """核验文本中至少存在一个非否定、非条件/暂定计划且非纯患方/非上级主体的明确出院处置分句。"""
+    if not text or not text.strip():
+        return False
+    for sentence in _QUOTE_SENTENCE_SPLIT.split(text):
+        cleaned = sentence.strip()
+        if not cleaned or ("出院" not in cleaned and "离院" not in cleaned):
+            continue
+        if _DISCHARGE_NEGATION_GUARD_PATTERN.search(cleaned):
+            continue
+        if _DISCHARGE_CONDITION_OR_TENTATIVE_GUARD_PATTERN.search(cleaned):
+            continue
+        for match in _DISCHARGE_DISPOSITION_PATTERN.finditer(cleaned):
+            # 同一逗号/冒号分句内，若紧邻处置前的直接主体为患方要求或非上级医师且其后未出现上级医师称谓，拒绝放行。
+            clause_start = max(
+                (cleaned.rfind(sep, 0, match.start()) for sep in ("，", ",", "：", ":")),
+                default=-1,
+            ) + 1
+            local_prefix = cleaned[clause_start : match.start()]
+            non_senior_matches = tuple(_NON_SENIOR_DISPOSITION_SUBJECT_PATTERN.finditer(local_prefix))
+            if non_senior_matches:
+                tail_after_subject = local_prefix[non_senior_matches[-1].end() :]
+                if not _SENIOR_ROLE_PATTERN.search(tail_after_subject):
+                    continue
+            return True
+    return False
 
 
 class DischargeApprovalLLMClient(Protocol):
@@ -1053,7 +1102,7 @@ async def _extract_discharge_approval_once(
 def _approval_passage_lacks_disposition(assertion: DischargeApprovalAssertion) -> bool:
     return (
         assertion.opinion == "approved" and assertion.role == "senior"
-        and not _DISCHARGE_DISPOSITION_PATTERN.search(assertion.quote)
+        and not has_affirmative_discharge_disposition(assertion.quote)
     )
 
 

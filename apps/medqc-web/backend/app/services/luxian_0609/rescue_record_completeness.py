@@ -918,7 +918,7 @@ def execute_rescue_record_completeness(
                 return _result(
                     snapshot,
                     documents=documents,
-                    failure="model_invalid_output",
+                    failure=fail_subtype,
                     reason="semantic_extraction_unresolved",
                     usage=usage,
                     model_failure_diagnostics=build_model_failure_diagnostics(
@@ -950,7 +950,7 @@ def execute_rescue_record_completeness(
             return _result(
                 snapshot,
                 documents=documents,
-                failure="model_invalid_output",
+                failure=fail_subtype,
                 reason="semantic_extraction_unresolved",
                 usage=usage,
                 materials=materials,

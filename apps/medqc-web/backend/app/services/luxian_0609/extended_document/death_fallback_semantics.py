@@ -155,12 +155,12 @@ async def verify_ordinary_alive_discharge_semantics(
     discharge_row: Mapping[str, Any],
     llm_client: Any,
 ) -> DeathFallbackSemanticOutcome:
-    """兜底语义核验：判断含“死亡/病故/去世”字样的出院记录是否属于明确存活出院。
+    """兜底语义核验：判断出院记录是否明确证实本次住院的常规存活出院结局。
 
     硬边界：
     - 若结构化字段已明确为死亡转归，直接拒绝（0 调用）；
     - 仅当模型返回 alive_discharge 且 evidence_quote 原样连续命中原文时返回 verified=True；
-    - 死亡/终末事件、不确定、未提供模型、输出非法或引文未命中时严格 fail-closed（verified=False）。
+    - 否定/建议/条件假设/自动出院/转院/放弃治疗/死亡或终末事件/不确定/未提供模型/输出非法/引文未命中均严格 fail-closed（verified=False）。
     """
     if not isinstance(discharge_row, Mapping):
         return DeathFallbackSemanticOutcome(False, "unresolved")
@@ -178,16 +178,22 @@ async def verify_ordinary_alive_discharge_semantics(
 
     redacted_text = redact_luxian_0609_patient_privacy(raw_text)[:MAX_TEXT_CHARS]
     prompt = (
-        "你是医院病历质控语义核对助手。下方是一份《出院记录》的脱敏内容，系统未检出死亡记录，"
-        "但文书中出现了“死亡/病故/去世”等字样。\n"
-        "请通读全文，判断患者本次住院的真实结局是**存活出院**，还是**住院期间死亡/终末死亡事件**：\n"
-        "1. alive_discharge：文书明确表明患者本次住院系存活状态出院（例如治愈、好转、生命体征平稳出院、"
-        "或病情危重但家属签字自动出院且出院时仍存活并有院外继续治疗/门诊随访/带药嘱托）；"
-        "文中出现的“死亡/病故/去世”仅属于病情风险告知（如“随时有死亡可能”）、评分指标（如“APACHEⅡ评分死亡风险系数”）、"
-        "既往史/家族史或否定/假设性表述，并非本次住院实际死亡。\n"
+        "你是医院病历质控语义核对助手。下方是一份《出院记录》的脱敏内容，系统未检出死亡记录。\n"
+        "请通读全文，严格判断文书是否**明确记载了患者本次住院已经达成的常规存活出院结局**：\n"
+        "1. alive_discharge：仅当文书明确陈述患者本次住院的实际、已确认的常规存活出院结局"
+        "（例如明确记载治愈、临床治愈、痊愈、病情好转/症状明显缓解且生命体征平稳准予出院、"
+        "出院时一般情况良好等客观已发生的存活出院状态），且全文无任何矛盾证据时，才可返回 alive_discharge。"
+        "若文中出现“死亡/病故/去世”字样，必须同时确认它们仅属于病情风险告知（如“随时有死亡可能”）、"
+        "评分指标（如“APACHEⅡ评分死亡风险系数”）、既往史/家族史或否定/假设性表述，并非本次住院实际死亡。\n"
         "2. death_or_terminal：文书记载患者在本次住院期间实际发生死亡（如抢救无效死亡、宣告临床死亡、尸体料理、死亡出院等）。\n"
-        "3. unknown：内容矛盾、残缺或无法明确判断患者出院时是否存活。\n"
-        "若返回 alive_discharge，evidence_quote 必须是从下方文书内容中原样连续截取的、证明患者存活出院的原文片段。\n\n"
+        "3. unknown：凡属于以下任一情形，一律必须返回 unknown（严禁返回 alive_discharge）：\n"
+        "   - 否定或未改善表述（如“尚未明显好转”“未见好转”“症状未缓解”“未愈”“无好转”）；\n"
+        "   - 仅属出院后康复/诊疗/随访建议而未陈述实际存活出院结局（如“建议康复训练”“注意休息”“定期复查”）；\n"
+        "   - 条件、假设或待定表述（如“若病情好转可出院”“待病情稳定后可出院”“必要时可出院”）；\n"
+        "   - 非标准/非医嘱出院方式：自动出院、家属签字出院、非医嘱离院、转院、放弃治疗、拒绝继续治疗；\n"
+        "   - 仅写“今日出院”等空泛表述、仅提及死亡风险而缺少明确确认的常规存活出院结局，或内容矛盾、残缺无法确定。\n"
+        "若返回 alive_discharge，evidence_quote 必须是从下方文书内容中原样连续截取的、直接证明本次常规存活出院结局的原文片段；"
+        "否则 evidence_quote 填原文片段或空字符串。\n\n"
         f"文书内容：\n{redacted_text}\n\n"
         '请只返回严格 JSON：{"status": "alive_discharge|death_or_terminal|unknown", "evidence_quote": "原文连续片段或空"}'
     )

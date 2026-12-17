@@ -257,14 +257,14 @@ async def test_08_02_02_end_to_end_mapping_recovery_reaches_compliant_with_verif
             [],
             1,
         ),
-        # 两篇同时缺段落引用 -> 无法唯一定位单篇，不触发补核，1 次拒绝
+        # 两篇同时缺段落引用 -> 共享预算内至多批量定向补核 1 次；补核仍失败则第 2 次严格失败关闭
         (
             [
                 {"local_doc_id": "doc_01", "opinion": "approved", "role": "senior", "passage_id": ""},
                 {"local_doc_id": "doc_02", "opinion": "approved", "role": "senior", "passage_id": ""},
             ],
             [],
-            1,
+            2,
         ),
         # 段落引用补核后仍缺引用 -> 最多 2 次，失败关闭
         (

@@ -7,7 +7,7 @@ import logging
 import re
 from typing import Any, Mapping, Protocol
 
-from ..cache_document_source_adapter import matches_document_diagnoses
+from ..cache_document_source_adapter import explicit_sections, matches_document_diagnoses
 from ..positive_evidence_admission import usable_documents
 from ..decision_model import (
     DecisionDimensions,
@@ -59,12 +59,8 @@ _RELATION_STATES = frozenset({"related", "unrelated", "unknown"})
 _RATIONALE_CODES = frozenset(
     {"same_clinical_problem", "no_related_item", "insufficient_information"}
 )
-_DIFFERENTIAL_SECTION = re.compile(
-    r"鉴别诊断\s*[:：]\s*(?P<body>.+?)(?=(?:\n|[ \t\u3000。；;])\s*(?:诊疗计划|治疗计划|诊治计划|医师签名|医师签字)\s*[:：]|$)",
-    re.DOTALL,
-)
 _FIRST_DIAGNOSIS_IN_BODY = re.compile(
-    r"(?:第一诊断|初步诊断)\s*[:：]\s*(?:\d+[.、]?\s*)?(?P<diagnosis>[^；;，,。\n]{2,100})"
+    r"(?:第一诊断|初步诊断)\s*[:：]\s*(?P<diagnosis>(?:\d+[.、．]?\s*)?[^；;，,。\n]{2,100})"
 )
 _MAX_DIFFERENTIAL_CHARS = 5000
 _MAX_DIAGNOSIS_CHARS = 1600
@@ -152,18 +148,61 @@ def _row_text(row: Mapping[str, Any]) -> str:
     return clean_text(row.get("record_content") or row.get("content"))
 
 
-def _differential_text(row: Mapping[str, Any]) -> str:
-    structured = str(
-        row.get("differential_diagnosis")
-        or row.get("differential_diagnoses")
-        or row.get("differential_diagnosis_content")
-        or ""
-    ).strip()
-    if structured:
-        return structured
+_STRUCTURED_DIFFERENTIAL_FIELDS = (
+    "differential_diagnosis",
+    "differential_diagnoses",
+    "differential_diagnosis_content",
+)
+
+
+def _structured_differential_text(row: Mapping[str, Any]) -> tuple[str, bool]:
+    """仅读取结构化鉴别诊断字段；多列内容冲突时返回 ('', True) 拒绝静默拼接。"""
+    values: list[str] = []
+    seen_norm: set[str] = set()
+    for field_name in _STRUCTURED_DIFFERENTIAL_FIELDS:
+        raw = str(row.get(field_name) or "").strip()
+        if not raw:
+            continue
+        norm = clean_text(raw)
+        if norm and norm not in seen_norm:
+            seen_norm.add(norm)
+            values.append(raw)
+    if len(values) > 1:
+        return "", True
+    return (values[0], False) if values else ("", False)
+
+
+def _narrative_differential_text(row: Mapping[str, Any]) -> tuple[str, bool]:
+    """结构化字段为空时，复用统一显式栏目解析器读取「鉴别诊断」，冲突多栏绝不拼接。"""
     body = str(row.get("record_content") or row.get("content") or "")
-    match = _DIFFERENTIAL_SECTION.search(body)
-    return match.group("body").strip() if match else ""
+    if not body.strip():
+        return "", False
+    sections = [
+        text.strip()
+        for label, text in explicit_sections(body, additional_headings=("诊治计划",))
+        if label == "鉴别诊断" and text.strip()
+    ]
+    if not sections:
+        return "", False
+    unique_norms = {clean_text(text) for text in sections if clean_text(text)}
+    if len(unique_norms) > 1:
+        return "", True
+    return sections[0], False
+
+
+def _differential_text_with_conflict(row: Mapping[str, Any]) -> tuple[str, bool]:
+    """结构化鉴别诊断优先，绝不与正文叙述静默拼接；仅结构化为空时回退显式栏目解析。"""
+    structured, structured_conflict = _structured_differential_text(row)
+    if structured_conflict:
+        return "", True
+    if structured:
+        return structured, False
+    return _narrative_differential_text(row)
+
+
+def _differential_text(row: Mapping[str, Any]) -> str:
+    text, conflict = _differential_text_with_conflict(row)
+    return "" if conflict else text
 
 
 def _diagnosis_items(value: Any) -> tuple[str, ...]:
@@ -696,14 +735,39 @@ async def evaluate_rule_077(
         first_course_diagnosis_pairs,
     )
     refs = diagnosis_evidence.refs
-    differential_ref, differential = next(
-        ((ref, value) for ref, row in first_course_pairs if (value := _differential_text(row))),
-        ("", ""),
+    differential_conflict = False
+    structured_diffs: list[tuple[str, str]] = []
+    narrative_diffs: list[tuple[str, str]] = []
+    for ref, row in first_course_pairs:
+        s_val, s_conflict = _structured_differential_text(row)
+        if s_conflict:
+            differential_conflict = True
+            break
+        if s_val:
+            structured_diffs.append((ref, s_val))
+            continue
+        n_val, n_conflict = _narrative_differential_text(row)
+        if n_conflict:
+            differential_conflict = True
+            break
+        if n_val:
+            narrative_diffs.append((ref, n_val))
+    # 结构化字段优先于正文回退，同层级多行内容冲突时绝不静默拼接，严格 fail-closed。
+    chosen_diffs = structured_diffs if structured_diffs else narrative_diffs
+    distinct_diff_norms = {clean_text(val) for _ref, val in chosen_diffs if clean_text(val)}
+    if len(distinct_diff_norms) > 1:
+        differential_conflict = True
+    differential_ref, differential = (
+        ("", "")
+        if differential_conflict or not chosen_diffs
+        else chosen_diffs[0]
     )
-    if diagnosis_evidence.state != "available" or not differential:
+    if diagnosis_evidence.state != "available" or differential_conflict or not differential:
         reason_code = (
             diagnosis_evidence.reason_code
             if diagnosis_evidence.state != "available"
+            else "linkage_unresolved"
+            if differential_conflict
             else "required_field_missing"
         )
         criterion = _criterion(

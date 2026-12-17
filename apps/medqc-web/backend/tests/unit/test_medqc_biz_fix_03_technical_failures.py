@@ -191,6 +191,87 @@ def test_010202_single_line_differential_stops_before_treatment_plan() -> None:
     assert "肺结核" in diff_text and "支气管肺癌" in diff_text
     assert "诊疗计划" not in diff_text
     assert "完善痰培养" not in diff_text
+    # 单行多诊断（1.社区获得性肺炎 2.原发性高血压）必须准确保留第一诊断，绝不丢弃首项编号导致错取第二诊断
+    diag_items = rule_077._first_course_row_diagnosis(row)
+    assert diag_items[0] == "社区获得性肺炎"
+    assert "原发性高血压" in diag_items
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_010202_spaced_heading_structured_first_and_conflict_non_concatenation() -> None:
+    # 1) 复用 explicit_sections()：支持字间空格标题“鉴 别 诊 断：”及引号/括号/外层冒号嵌套安全
+    spaced_body = (
+        "首次病程记录 主诉：咳嗽咳痰5天。 "
+        "现病史：外院记录“鉴别诊断：急性阑尾炎”，（鉴别诊断：胆囊炎）。"
+        "既往参考：鉴别诊断：胃炎。\n"
+        "初步诊断：1.社区获得性肺炎。 "
+        "鉴 别 诊 断：1.肺结核：午后低热盗汗；2.支气管肺癌：占位性病变。 "
+        "诊 疗 计 划：1.完善痰培养；2.抗感染治疗。"
+    )
+    extracted = rule_077._differential_text({"document_id": "FC-SPACED", "record_content": spaced_body})
+    assert "肺结核" in extracted and "支气管肺癌" in extracted
+    assert "急性阑尾炎" not in extracted
+    assert "胆囊炎" not in extracted
+    assert "胃炎" not in extracted
+    assert "诊疗计划" not in extracted and "完善痰培养" not in extracted
+
+    # 2) 结构化 differential_diagnosis 优先，且绝不与正文叙述静默拼接
+    structured_row = {
+        "document_id": "FC-STRUCT-1",
+        "document_title": "首次病程记录",
+        "document_status": "Save",
+        "differential_diagnosis": "1.肺结核：低热盗汗，痰找抗酸杆菌排除。",
+        "record_content": (
+            "首次病程记录 初步诊断：1.社区获得性肺炎。"
+            "鉴别诊断：1.急性阑尾炎：右下腹转移性疼痛。"
+            "诊疗计划：抗感染治疗。"
+        ),
+    }
+    diff_struct = rule_077._differential_text(structured_row)
+    assert diff_struct == "1.肺结核：低热盗汗，痰找抗酸杆菌排除。"
+    assert "急性阑尾炎" not in diff_struct
+
+    # 3) 多结构化字段冲突或正文出现多处冲突「鉴别诊断」栏目：绝不静默拼接，严格 fail-closed 为 data_gap
+    for conflict_row in (
+        {
+            "document_id": "FC-CONF-1",
+            "document_title": "首次病程记录",
+            "document_status": "Save",
+            "differential_diagnosis": "1.肺结核：低热盗汗。",
+            "differential_diagnoses": "1.急性阑尾炎：右下腹痛。",
+            "record_content": "初步诊断：1.社区获得性肺炎。",
+        },
+        {
+            "document_id": "FC-CONF-2",
+            "document_title": "首次病程记录",
+            "document_status": "Save",
+            "record_content": (
+                "初步诊断：1.社区获得性肺炎。\n"
+                "鉴别诊断：1.肺结核。\n"
+                "鉴别诊断：1.急性阑尾炎。\n"
+                "诊疗计划：抗感染。"
+            ),
+        },
+    ):
+        assert rule_077._differential_text(conflict_row) == ""
+        session = _make_session(
+            ("LX0609-01-02-02",),
+            {"first_course_record": [conflict_row], "first_course_record_diagnosis": []},
+        )
+        client = _ScriptedCapableClient(
+            [{"relation_state": "related", "rationale_code": "same_clinical_problem", "medical_analysis": "不应调用", "evidence_id": ""}],
+            strict_schema=False,
+        )
+        with material_review():
+            execution = await rule_077.evaluate_rule_077(
+                snapshot=session.snapshot,
+                materials=session.materials,
+                llm_client=client,
+            )
+        assert execution.llm_call_count == 0
+        assert execution.decision.evidence_state is EvidenceState.DATA_GAP
+        assert execution.decision.reason_code == "linkage_unresolved"
 
 
 @pytest.mark.unit
@@ -580,20 +661,101 @@ async def test_080104_e2e_bounded_1_retry_and_sanitized_diagnostics() -> None:
 @pytest.mark.parametrize(
     "text,should_match",
     [
+        # 明确正向出院处置
         ("主任查房指示：病情平稳，可带药出院。", True),
         ("副主任医师查房：症状明显减轻，拟出院。", True),
         ("主任医师同意病情好转出院。", True),
         ("主治医师查房后准予离院。", True),
+        ("请示上级医生后办理出院手续。", True),
+        ("患者及家属要求出院，经请示上级医师同意今日出院。", True),
+        # 出院后嘱咐/医嘱标题
         ("出院医嘱：注意休息，避免劳累。", False),
         ("嘱患者出院后随访复查血常规。", False),
         ("已开具出院带药处方一份。", False),
+        # 主体错误（非上级医师同意）
+        ("患者要求出院。", False),
+        ("家属要求出院。", False),
+        ("患者及家属要求出院。", False),
+        ("主任医师查房：患者要求今日出院。", False),
+        ("住院医师拟明日出院。", False),
+        # 否定表述
+        ("主任医师查房：暂不考虑出院。", False),
+        ("主任医师查房：暂缓出院。", False),
+        ("主任医师查房：暂不宜出院。", False),
+        ("主任医师查房：不同意出院。", False),
+        ("主任医师查房：未同意出院。", False),
+        ("主任医师查房：不建议出院。", False),
+        ("主任医师查房：尚未达到出院指征。", False),
+        ("主任医师查房：暂不同意今日出院。", False),
+        # 条件/假设表述
+        ("主任医师查房：若病情好转可出院。", False),
+        ("主任医师查房：如复查正常可考虑出院。", False),
+        ("主任医师查房：待病情稳定后可出院。", False),
+        ("主任医师查房：必要时可出院。", False),
+        ("主任医师查房：视情况决定是否出院。", False),
+        # 暂定计划/未来评估
+        ("主任医师查房：拟明日评估是否出院。", False),
+        ("主任医师查房：拟择期出院。", False),
+        ("主任医师查房：计划后续评估出院。", False),
     ],
 )
 def test_080202_disposition_pattern_expansions_and_negative_guards(
     text: str, should_match: bool
 ) -> None:
-    matched = bool(discharge_approval_extraction._DISCHARGE_DISPOSITION_PATTERN.search(text))
+    matched = discharge_approval_extraction.has_affirmative_discharge_disposition(text)
     assert matched is should_match
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "counterexample",
+    [
+        "主任医师查房：患者及家属要求出院。",
+        "住院医师拟明日出院。",
+        "主任医师查房：不同意出院。",
+        "主任医师查房：未同意出院。",
+        "主任医师查房：暂不考虑出院。",
+        "主任医师查房：若病情好转可出院。",
+        "主任医师查房：待病情稳定后可出院。",
+        "主任医师查房：拟明日评估是否出院。",
+    ],
+)
+async def test_080202_rejects_false_approved_on_subject_negation_condition_or_tentative(
+    counterexample: str,
+) -> None:
+    docs = [
+        discharge_approval_extraction.DischargeApprovalInput(
+            "doc_01", "senior_course_record", counterexample
+        )
+    ]
+    misguided_client = _ScriptedCapableClient(
+        [
+            {
+                "schema_version": discharge_approval_extraction.PASSAGE_SCHEMA_VERSION,
+                "items": [
+                    {"local_doc_id": "doc_01", "role": "senior", "opinion": "approved", "passage_id": "doc_01:1"},
+                ],
+            },
+            {
+                "schema_version": discharge_approval_extraction.PASSAGE_SCHEMA_VERSION,
+                "items": [
+                    {"local_doc_id": "doc_01", "role": "senior", "opinion": "approved", "passage_id": "doc_01:1"},
+                ],
+            },
+        ],
+        strict_schema=False,
+    )
+    extraction = await discharge_approval_extraction.extract_discharge_approval(
+        docs, misguided_client, numbered_passages=True
+    )
+    assert extraction.state == "technical_error"
+    assert extraction.reason_code == "model_invalid_output"
+    assert extraction.llm_call_count == 2
+    assert extraction.model_failure_diagnostics is not None
+    assert extraction.model_failure_diagnostics["validation_codes"] == [
+        "approval_passage_lacks_disposition"
+    ]
 
 
 @pytest.mark.unit
@@ -1098,3 +1260,213 @@ def test_sanitized_model_failure_diagnostics_whitelist_roundtrip_and_doctor_isol
     assert doctor_view["failed_rules"] == []
     assert doctor_view["failed_records"] == []
     assert "model_failure_diagnostics" not in json.dumps(doctor_view, ensure_ascii=False)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_model_failure_diagnostics_sqlite_restart_persistence_and_dual_role_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """真实文件型 SQLite 落库 -> 销毁引擎与内存态并重新打开（模拟完整后端重启）-> 管理端完整读回 / 医生端彻底剥离。"""
+    from types import SimpleNamespace
+    import sqlalchemy as sa
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.routers import qc_sichuan
+    from app.services import custom_qc_workspace_service as workspace_mod
+    from app.services.qc_workspace import execution_failure as ef_mod
+    from app.services.qc_workspace.canonical_result_store import keyed_ref
+    from tests.unit import test_pr187_real_db_dual_role_end_to_end as real_db_e2e
+
+    db_name = "medqc_biz_fix_04_diag_restart.db"
+    db_path = tmp_path / db_name
+    engine1, _, service1, batch_table1, _ = real_db_e2e._build_isolated_workspace(
+        monkeypatch, tmp_path, db_name
+    )
+
+    # 1) 真实触发 LX0609-01-02-02 截断技术失败，经 Finalizer 消费并构造落盘失败记录
+    session = _make_session(
+        ("LX0609-01-02-02",),
+        {"first_course_record": [_first_course_row_077()], "first_course_record_diagnosis": []},
+    )
+    trunc_client = _ScriptedCapableClient(
+        ['{"relation_state": "related"', '{"relation_state": "related"'],
+        strict_schema=False,
+        finish_reasons=["length", "length"],
+    )
+    with material_review():
+        exec_trunc = await rule_077.evaluate_rule_077(
+            snapshot=session.snapshot,
+            materials=session.materials,
+            llm_client=trunc_client,
+        )
+        reduced = bind_and_reduce_luxian_0609_rule_decisions(
+            decisions=(exec_trunc.decision,),
+            expected_rule_ids=("LX0609-01-02-02",),
+            snapshot=session.snapshot,
+            evidence_materials=session.materials,
+        )
+        final_err = finalize_luxian_0609_reduced_customer_result(
+            decision=reduced[0],
+            raw_customer_display_facts=None,
+            evidence_snapshot=session.snapshot,
+            evidence_materials=session.materials,
+        )
+
+    expected_diag = (final_err.get("metadata") or {}).get("model_failure_diagnostics")
+    assert expected_diag is not None
+    assert expected_diag["rule_id"] == "LX0609-01-02-02"
+    assert expected_diag["error_subtype"] == "model_output_truncated"
+    assert expected_diag["finish_reason"] == "length"
+    assert set(expected_diag) <= {
+        "rule_id",
+        "execution_stage",
+        "error_subtype",
+        "finish_reason",
+        "prompt_tokens",
+        "completion_tokens",
+        "http_status",
+        "validation_codes",
+        "model_called",
+    }
+
+    failure_row = _build_luxian_execution_failure_record(
+        rule_job_id="rj-restart-010202",
+        rule_id="LX0609-01-02-02",
+        rule_code="LX0609-01-02-02",
+        rule_name="首次病程鉴别诊断相关性",
+        record_id=_REF.visit_id,
+        record_key=_REF.as_key(),
+        institute_id=_REF.institute_id,
+        patient_id=_REF.patient_id,
+        visit_id=_REF.visit_id,
+        raw_status=final_err["status"],
+        eval_item=final_err,
+        metadata={
+            **(final_err.get("metadata") or {}),
+            "raw_prompt": "敏感病历原文与Prompt不得落库",
+            "raw_reply": '{"secret":"原始模型回复不得落库"}',
+        },
+    )
+    from datetime import datetime, timezone
+
+    job_id = "job-diag-restart-04"
+    now = datetime(2026, 6, 10, 12, 0, tzinfo=timezone.utc)
+    filters = {
+        "rule_set_key": workspace_mod.LUXIAN_0609_RULE_SET_KEY,
+        "rule_set_version": workspace_mod.RULE_SET_VERSION,
+        "rule_ids": ["LX0609-01-02-02"],
+        "selected_rule_ids": ["LX0609-01-02-02"],
+        "scoped_customer_rule_ids": ["LX0609-01-02-02"],
+        "customer_rule_ids": ["LX0609-01-02-02"],
+        "execution_rule_ids": ["LX0609-01-02-02"],
+        "paused_customer_rule_ids": [],
+        "gate_only_customer_rule_ids": [],
+        "record_refs": [_REF.as_dict()],
+    }
+    with engine1.begin() as conn:
+        conn.execute(
+            batch_table1.insert().values(
+                id=job_id,
+                draft_id="sichuan-rule-library",
+                created_by="admin-e2e",
+                status="queued",
+                rule_code="LX0609",
+                rule_name="诊断落库重启验证",
+                scope="final",
+                total_records=1,
+                filters_json=json.dumps(filters, ensure_ascii=False),
+                created_at=now,
+                updated_at=now,
+            )
+        )
+    claim = service1.mark_batch_job_running(job_id=job_id)
+    summary_payload = {
+        "execution_status": "failed",
+        "total_records": 1,
+        "success_count": 0,
+        "failed_count": 1,
+        "completed_rule_count": 0,
+        "failed_rule_count": 1,
+        "failed_rule_ids": ["LX0609-01-02-02"],
+        "rule_results": [
+            {"rule_id": "LX0609-01-02-02", "rule_code": "LX0609-01-02-02", "items": [], "failed_records": [failure_row]}
+        ],
+    }
+    assert service1.complete_batch_job(
+        job_id=job_id,
+        attempt_filters_json=claim,
+        summary=summary_payload,
+        items=[],
+        failed_records=[failure_row],
+    )
+
+    # 2) 销毁旧连接池并清空内存诊断暂存，随后以全新 Engine/Session/Service 重新挂载同一 SQLite 文件（模拟后端重启）
+    engine1.dispose()
+    with ef_mod._MODEL_FAILURE_DIAG_LOCK:
+        ef_mod._MODEL_FAILURE_DIAG_STORE.clear()
+    assert db_path.exists() and db_path.stat().st_size > 0
+
+    engine2 = create_engine(f"sqlite:///{db_path}")
+    try:
+        metadata2 = sa.MetaData()
+        batch_table2 = workspace_mod._batch_jobs_table(readonly=True).to_metadata(metadata2, schema=None)
+        envelope_table2 = workspace_mod._record_result_envelopes_table().to_metadata(metadata2, schema=None)
+        SessionLocal2 = sessionmaker(bind=engine2)
+        service2 = workspace_mod.CustomQCWorkspaceService.__new__(workspace_mod.CustomQCWorkspaceService)
+        service2._batch_job_table = batch_table2
+        service2._record_result_envelope_table = envelope_table2
+        service2.collect_records = lambda **kwargs: [
+            {**row, "mr_no": f"MR-{row['visit_id']}", "department": "重启验证科"}
+            for row in kwargs.get("record_refs") or []
+        ]
+        monkeypatch.setattr(workspace_mod, "_session", SessionLocal2)
+        monkeypatch.setattr(qc_sichuan, "_sichuan_workspace_service", lambda: service2)
+        monkeypatch.setattr(
+            qc_sichuan,
+            "_resolve_shared_sample_pool_latest_job",
+            lambda **kwargs: service2.get_batch_job(job_id=kwargs["job_id"]),
+        )
+
+        # 验证底层 SQLite 存储内容零泄露原始 Prompt / 回复 / 临床正文
+        with engine2.connect() as conn:
+            raw_row = conn.execute(sa.select(batch_table2).where(batch_table2.c.id == job_id)).mappings().first()
+            assert raw_row is not None
+            raw_db_text = str(raw_row["failed_records_json"] or "") + str(raw_row["summary_json"] or "")
+            assert "敏感病历原文" not in raw_db_text
+            assert "原始模型回复" not in raw_db_text
+            assert "社区获得性肺炎" not in raw_db_text
+
+        rref = keyed_ref("rec", _REF.as_key(), hmac_key=real_db_e2e.SYNTHETIC_KEY)
+        for role_label, user_dict, doc_scope, is_restricted in real_db_e2e._roles_fixture([_REF]):
+            req = SimpleNamespace(
+                state=SimpleNamespace(
+                    trace_id=f"trace-restart-{role_label}",
+                    **({"doctor_case_scope": doc_scope} if doc_scope is not None else {}),
+                )
+            )
+            batch_resp = (
+                await qc_sichuan.get_workspace_batch_job(
+                    request=req, job_id=job_id, current_user=user_dict
+                )
+            )["data"]
+            rec_resp = (
+                await qc_sichuan.get_workspace_batch_job_record_result(
+                    request=req, job_id=job_id, record_ref=rref, current_user=user_dict
+                )
+            )["data"]
+
+            if is_restricted:
+                assert batch_resp["failed_records"] == []
+                assert rec_resp["failed_rules"] == []
+                assert "model_failure_diagnostics" not in json.dumps(batch_resp, ensure_ascii=False)
+                assert "model_failure_diagnostics" not in json.dumps(rec_resp, ensure_ascii=False)
+            else:
+                assert len(batch_resp["failed_records"]) == 1
+                assert batch_resp["failed_records"][0]["model_failure_diagnostics"] == expected_diag
+                assert len(rec_resp["failed_rules"]) == 1
+                assert rec_resp["failed_rules"][0]["model_failure_diagnostics"] == expected_diag
+    finally:
+        engine2.dispose()

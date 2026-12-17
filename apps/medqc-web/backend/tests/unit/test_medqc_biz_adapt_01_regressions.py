@@ -986,8 +986,8 @@ async def test_p1_death_fail_closed_discharge_med_rx01_and_dual_role_readback(mo
     ))["LX0609-04-02-06"]
     assert (res_death["status"], res_death["reason_code"]) == ("data_gap", "source_readiness_unproven")
 
-    #    1b) 存在完整入/出院记录与明确正向存活出院依据 -> MEDQC-BIZ-FIX-03 允许安全判 not_applicable
-    res_death_alive = (await _run_rules(
+    #    1b) 仅自由文本出院情况且无模型时仍 fail-closed 保留 source_readiness_unproven（严禁自由文本正则快放行）
+    res_death_free_text = (await _run_rules(
         monkeypatch,
         rule_ids=("LX0609-04-02-06",),
         tables={
@@ -996,6 +996,27 @@ async def test_p1_death_fail_closed_discharge_med_rx01_and_dual_role_readback(mo
             "death_discussion": [],
             "admission_record": [{"document_id": "A1", "document_status": "正常", "admission_datetime": _ts(0), "record_content": "入院记录"}],
             "discharge_record": [{"document_id": "D1", "document_status": "正常", "document_title": "出院记录", "discharge_time": _ts(190237), "record_content": "出院情况：:患者好转。出院医嘱：:定期复查。"}],
+        },
+        scopes={
+            "inpat_registration": _unknown_scope("empty_unconfirmed", 0),
+            "death_record": _unknown_scope("empty_unconfirmed", 0),
+            "death_discussion": _unknown_scope("empty_unconfirmed", 0),
+            "admission_record": _unknown_scope("available", 1),
+            "discharge_record": _unknown_scope("available", 1),
+        },
+    ))["LX0609-04-02-06"]
+    assert (res_death_free_text["status"], res_death_free_text["reason_code"]) == ("data_gap", "source_readiness_unproven")
+
+    #    1c) 权威结构化转归列明确为「好转」且同次住院入/出院记录完整一致 -> 允许安全判 not_applicable
+    res_death_alive = (await _run_rules(
+        monkeypatch,
+        rule_ids=("LX0609-04-02-06",),
+        tables={
+            "inpat_registration": [],
+            "death_record": [],
+            "death_discussion": [],
+            "admission_record": [{"document_id": "A1", "document_status": "正常", "admission_datetime": _ts(0), "record_content": "入院记录"}],
+            "discharge_record": [{"document_id": "D1", "document_status": "正常", "document_title": "出院记录", "discharge_time": _ts(190237), "condition_transform": "好转", "record_content": "出院情况：:患者好转。出院医嘱：:定期复查。"}],
         },
         scopes={
             "inpat_registration": _unknown_scope("empty_unconfirmed", 0),
