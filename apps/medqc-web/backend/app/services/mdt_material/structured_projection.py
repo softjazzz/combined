@@ -127,35 +127,71 @@ def _clean_ref_range(raw: object) -> str:
     return text
 
 
-def _select_trend_points(rows: list[dict]) -> list[dict]:
-    """按时间顺序挑选趋势点位：<=3 点全保留；>=4 点强制保留首点、谷值、峰值、中间异常及末点。"""
+_MAX_TREND_DISPLAY_POINTS = 6
+
+
+def _select_trend_points(rows: list[dict]) -> tuple[list[dict], list[dict]]:
+    """按时间顺序挑选趋势展示点位与全量可追溯引用点位。
+
+    原则：
+    1. 强制保留首点、末点、全局极值（谷/峰）及所有明确标识的异常点（数值与非数值一视同仁），绝不因存在更极端值而静默丢弃中间异常；
+    2. 候选点数 <= 6 时全量展示；超出 6 点时保留首/末/谷/峰及首尾额外异常以保留反复波动特征，并在引用集合中保留全部异常 fact_ids 供追溯。
+    """
     if len(rows) <= 3:
-        return list(rows)
+        return list(rows), list(rows)
 
     selected_idx: set[int] = {0, len(rows) - 1}
     numeric_pts: list[tuple[int, Decimal]] = []
+    abn_indices: list[int] = []
     for i, r in enumerate(rows):
         num = _parse_numeric(r.get("value"))
         if num is not None:
             numeric_pts.append((i, num))
-        elif _is_abnormal_lab(r):
+        if _is_abnormal_lab(r):
             selected_idx.add(i)
+            abn_indices.append(i)
 
+    min_idx: int | None = None
+    max_idx: int | None = None
     if numeric_pts:
         min_idx = min(numeric_pts, key=lambda pair: (pair[1], pair[0]))[0]
         max_idx = max(numeric_pts, key=lambda pair: (pair[1], -pair[0]))[0]
         selected_idx.add(min_idx)
         selected_idx.add(max_idx)
 
-    ordered = [rows[i] for i in sorted(selected_idx)]
-    # 极端非数值多点时仍保首、末与关键异常，上限 5 点保持单句可读。
-    if len(ordered) > 5:
-        keep = [ordered[0]]
-        middle = [r for r in ordered[1:-1] if _is_abnormal_lab(r)][:3]
-        keep.extend(middle)
-        keep.append(ordered[-1])
-        ordered = keep
-    return ordered
+    all_selected_sorted = sorted(selected_idx)
+    if len(all_selected_sorted) <= _MAX_TREND_DISPLAY_POINTS:
+        chosen = [rows[i] for i in all_selected_sorted]
+        return chosen, chosen
+
+    # 点数超限（>6）时，先锁定首点、末点、全局谷值、全局峰值，再用最早与最晚的其他异常点补齐至 6 点，
+    # 同时返回全量可追溯引用（展示点 + 全部异常点），绝不静默遗漏异常事实。
+    core_idx: set[int] = {0, len(rows) - 1}
+    if min_idx is not None:
+        core_idx.add(min_idx)
+    if max_idx is not None:
+        core_idx.add(max_idx)
+    extra_abn = [i for i in abn_indices if i not in core_idx]
+    if extra_abn:
+        slots = _MAX_TREND_DISPLAY_POINTS - len(core_idx)
+        if slots == 1:
+            core_idx.add(extra_abn[0])
+        elif slots >= 2:
+            # 均匀覆盖首尾及中间波动异常点
+            picked_pos = [0, len(extra_abn) - 1]
+            if slots > 2 and len(extra_abn) > 2:
+                step = (len(extra_abn) - 1) / (slots - 1)
+                for k in range(1, slots - 1):
+                    picked_pos.append(round(k * step))
+            for pos in dict.fromkeys(picked_pos):
+                if len(core_idx) >= _MAX_TREND_DISPLAY_POINTS:
+                    break
+                core_idx.add(extra_abn[pos])
+
+    displayed = [rows[i] for i in sorted(core_idx)]
+    trace_idx = sorted(core_idx | set(abn_indices))
+    trace_rows = [rows[i] for i in trace_idx]
+    return displayed, trace_rows
 
 
 def _format_point_time(dt: datetime | None, *, include_hm: bool) -> str:
@@ -166,8 +202,13 @@ def _format_point_time(dt: datetime | None, *, include_hm: bool) -> str:
     return dt.strftime("%Y-%m-%d")
 
 
-def render_lab_trend_text(rows: list[dict]) -> str:
-    """将同一指标按时间排序的点位渲染为确定性标准句块文本（兼容核验器逐点核对）。"""
+def render_lab_trend_text(
+    rows: list[dict],
+    *,
+    total_count: int | None = None,
+    total_abnormal_count: int | None = None,
+) -> str:
+    """将同一指标按时间排序的点位渲染为确定性标准句块文本；存在省略时显式声明总次数与异常次数。"""
     if not rows:
         return ""
     item_name = _clean_item_display(rows[-1])
@@ -189,9 +230,19 @@ def render_lab_trend_text(rows: list[dict]) -> str:
             parts.append(head)
 
     text = "，".join(parts)
+    notes: list[str] = []
+    shown_abn = sum(1 for r in rows if _is_abnormal_lab(r))
+    if total_abnormal_count is not None and total_abnormal_count > shown_abn:
+        omitted_abn = total_abnormal_count - shown_abn
+        if total_count is not None and total_count > len(rows):
+            notes.append(f"共{total_count}次检测、{total_abnormal_count}次异常，略去{omitted_abn}次异常，完整依据见引用")
+        else:
+            notes.append(f"共{total_abnormal_count}次异常，略去{omitted_abn}次异常，完整依据见引用")
     ref_range = _clean_ref_range(rows[-1].get("reference_range"))
     if ref_range and _parse_numeric(rows[-1].get("value")) is not None:
-        text = f"{text}（参考{ref_range}）"
+        notes.append(f"参考{ref_range}")
+    if notes:
+        text = f"{text}（{'；'.join(notes)}）"
     return clean_text(text)
 
 
@@ -208,9 +259,9 @@ def build_lab_trend_cards(labs: list[dict], *, max_cards: int = 20) -> list[dict
             continue
         groups[_metric_group_key(row)].append(row)
 
-    scored: list[tuple[tuple[int, int, int, str], list[dict], str]] = []
+    scored: list[tuple[tuple[int, int, int, str], list[dict], list[dict], str]] = []
     for (metric_key, _), raw_rows in groups.items():
-        # 按时间升序稳定排序
+        # 按时间升序稳定排序（同时间不同值按 fact_id 保留全部，互不覆盖）
         ordered = sorted(
             raw_rows,
             key=lambda r: (
@@ -218,7 +269,7 @@ def build_lab_trend_cards(labs: list[dict], *, max_cards: int = 20) -> list[dict
                 str(r.get("fact_id") or ""),
             ),
         )
-        # 剔除同时间同值的精确重复行
+        # 仅剔除同时间同值的精确重复行；同时间不同值全部保留
         deduped: list[dict] = []
         seen_tv: set[tuple[str, str]] = set()
         for r in ordered:
@@ -229,15 +280,21 @@ def build_lab_trend_cards(labs: list[dict], *, max_cards: int = 20) -> list[dict
             seen_tv.add(tv)
             deduped.append(r)
 
-        selected = _select_trend_points(deduped)
-        has_abn = any(_is_abnormal_lab(r) for r in deduped)
+        displayed, trace_rows = _select_trend_points(deduped)
+        total_abn = sum(1 for r in deduped if _is_abnormal_lab(r))
+        has_abn = total_abn > 0
         distinct_vals = {str(r.get("value") or "").strip() for r in deduped}
         is_dynamic = len(distinct_vals) >= 2
         is_key_metric = bool(_KEY_CLINICAL_METRIC_RE.search(_clean_item_display(deduped[-1])))
         if not (has_abn or is_dynamic or is_key_metric):
             continue
 
-        text = render_lab_trend_text(selected)
+        shown_abn = sum(1 for r in displayed if _is_abnormal_lab(r))
+        text = render_lab_trend_text(
+            displayed,
+            total_count=len(trace_rows) if total_abn > shown_abn else None,
+            total_abnormal_count=total_abn if total_abn > shown_abn else None,
+        )
         if not text:
             continue
         # 优先排：异常且动态变化 > 异常关键指标 > 异常单点 > 动态变化 > 关键常规指标
@@ -245,20 +302,20 @@ def build_lab_trend_cards(labs: list[dict], *, max_cards: int = 20) -> list[dict
             1 if has_abn else 0,
             1 if is_dynamic else 0,
             1 if is_key_metric else 0,
-            str(selected[-1].get("report_time") or selected[-1].get("available_at") or ""),
+            str(displayed[-1].get("report_time") or displayed[-1].get("available_at") or ""),
         )
-        scored.append((priority, selected, text))
+        scored.append((priority, displayed, trace_rows, text))
 
     scored.sort(key=lambda item: item[0], reverse=True)
     cards: list[dict] = []
-    for idx, (_, selected, text) in enumerate(scored[:max_cards], 1):
+    for idx, (_, displayed, trace_rows, text) in enumerate(scored[:max_cards], 1):
         cards.append(
             {
                 "card_id": f"LT{idx:02d}",
                 "kind": "lab_trend",
-                "metric": _clean_item_display(selected[-1]),
+                "metric": _clean_item_display(displayed[-1]),
                 "text": text,
-                "fact_ids": [str(r["fact_id"]) for r in selected],
+                "fact_ids": [str(r["fact_id"]) for r in trace_rows],
             }
         )
     return cards
@@ -321,42 +378,124 @@ def build_key_finding_cards(tables: dict) -> tuple[list[dict], dict[str, dict]]:
 
 
 _CONSULT_DEPT_GENERIC = frozenset(
-    {"贵科", "我科", "本科", "他科", "相关科", "多学科", "临床科", "各科", "全科", "该科", "本病区"}
+    {"贵科", "我科", "本科", "他科", "相关科", "多学科", "临床科", "各科", "全科", "该科", "本病区", "申请科", "邀请科"}
 )
-_CONSULT_SPECIALIST_HEADER_RE = re.compile(
-    r"(?:^|[。；;，,\s：:!！])"
-    r"(?:拟?请|邀请|经|由)?"
-    r"([\u4e00-\u9fff]{2,12}(?:医学科|内科|外科|科|病区|中心|室))"
-    r"(?:[\u4e00-\u9fff]{0,8}?(?:主任医师|副主任医师|主治医师|住院医师|医师))?"
-    r"会诊(?:查房|意见|记录)"
+_CONSULT_DEPT_ATOM = r"[\u4e00-\u9fff]{2,12}(?:医学科|内科|外科|科|病区|中心|室)"
+# 结构化标签行：仅认明确表示实际会诊科室的键值（排除“申请科室/邀请科室”）。
+_CONSULT_LABEL_FIELD_RE = re.compile(
+    rf"(?:^|[\n。；;！!])\s*(?:实际)?会诊科室\s*[:：]\s*({_CONSULT_DEPT_ATOM})(?=$|[\n\s，,。；;！!）)])"
 )
-_CONSULT_INVITE_HEADER_RE = re.compile(
-    r"(?:拟?请|邀请)([\u4e00-\u9fff]{2,12}(?:医学科|内科|外科|科|病区|中心|室))会诊"
+# 文书抬头/标题级实际出具会诊归属：必须位于文书或独立句首，且紧跟“会诊记录/会诊查房/会诊意见”并到达句末或冒号。
+# 严格排除正文转述（“会诊意见：...”之后不再扫描抬头）与单纯邀请（“请/拟请XX会诊”不含实际会诊医师查房记录）。
+_CONSULT_AUTHOR_RECORD_RE = re.compile(
+    rf"(?:^|[\n。；;！!])\s*({_CONSULT_DEPT_ATOM})"
+    rf"(?:[\u4e00-\u9fff]{{0,6}}?(?:副主任医师|主任医师|主治医师|住院医师|医师))?"
+    rf"会诊(?:记录|查房|意见)(?=\s*[:：]|$)"
 )
+# 院端模板“请<科室><医师姓名><职称>会诊查房[:：]”属实际已执行的会诊查房记录抬头（必须具备具体医师职称与“会诊查房”），
+# 而纯“请呼吸内科会诊”或正文内“拟请呼吸内科会诊”不满足该结构，绝不被误认为实际会诊科室。
+_CONSULT_EXECUTED_ROUND_RE = re.compile(
+    rf"(?:^|[\n。；;！!])\s*请({_CONSULT_DEPT_ATOM})"
+    rf"[\u4e00-\u9fff]{{1,6}}?(?:副主任医师|主任医师|主治医师|住院医师|医师)"
+    rf"会诊查房(?=\s*[:：]|$)"
+)
+# 文末签署行：如“会诊医师：... 麻醉科”或独立末行“麻醉科 副主任医师”
+_CONSULT_SIGNATURE_DEPT_RE = re.compile(
+    rf"(?:^|\n)\s*(?:会诊(?:医师|医生|签名)\s*[:：]\s*[\u4e00-\u9fff]{{0,6}}\s*)?"
+    rf"({_CONSULT_DEPT_ATOM})\s*(?:[\u4e00-\u9fff]{{0,6}}(?:副主任医师|主任医师|主治医师|住院医师|医师))?\s*$"
+)
+_CONSULT_OPINION_BODY_SPLIT_RE = re.compile(r"(?:^|[\n。；;！!\s])会诊意见\s*[:：]")
+_CONSULT_DEPT_ALIASES = {
+    "呼吸科": "呼吸内科",
+    "呼吸与危重症医学科": "呼吸内科",
+    "心内科": "心血管内科",
+    "神内科": "神经内科",
+    "肾内科": "肾病内科",
+}
+
+
+def _clean_consult_dept_candidate(raw: str) -> str:
+    dept = str(raw or "").strip()
+    if not dept or dept in _CONSULT_DEPT_GENERIC:
+        return ""
+    # 排除携带明显非科室动词前导的误匹配（如“遵呼吸内科”“请呼吸内科”“拟请呼吸内科”）
+    if dept[0] in {"遵", "请", "拟", "邀", "同", "经", "由", "按", "据", "报", "送", "转"}:
+        return ""
+    return dept
+
+
+def _consult_depts_compatible(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    return _CONSULT_DEPT_ALIASES.get(a, a) == _CONSULT_DEPT_ALIASES.get(b, b)
+
+
+def _extract_header_consult_depts(doc: dict) -> list[str]:
+    found: list[str] = []
+
+    def _add(val: str) -> None:
+        cleaned = _clean_consult_dept_candidate(val)
+        if cleaned and all(not _consult_depts_compatible(cleaned, existing) for existing in found):
+            found.append(cleaned)
+
+    content = str(doc.get("content") or "")
+    title = str(doc.get("title") or "").strip()
+
+    # 1. 仅扫描“会诊意见：”之前的文书抬头（上限 220 字），绝不把意见正文中的“拟请他科/遵他科意见”当成本文书归属。
+    m_body = _CONSULT_OPINION_BODY_SPLIT_RE.search(content)
+    header_slice = content[: m_body.start()] if m_body else content[:220]
+    header_slice = header_slice[:220].strip()
+
+    # 2. 扫描抬头中的明确标签行、实际会诊记录/查房抬头，以及文末独立签署行。
+    for text in (header_slice, title):
+        if not text:
+            continue
+        for pat in (_CONSULT_LABEL_FIELD_RE, _CONSULT_AUTHOR_RECORD_RE, _CONSULT_EXECUTED_ROUND_RE):
+            for m in pat.finditer(text):
+                _add(m.group(1))
+
+    # 3. 若全文末尾存在独立签署行（仅末行 <= 60 字），纳入核验。
+    tail_line = content.strip().rsplit("\n", 1)[-1].strip() if "\n" in content.strip() else ""
+    if tail_line and len(tail_line) <= 60:
+        for pat in (_CONSULT_LABEL_FIELD_RE, _CONSULT_SIGNATURE_DEPT_RE):
+            for m in pat.finditer(tail_line):
+                _add(m.group(1))
+
+    return found
 
 
 def extract_consultation_department(doc: dict) -> str:
-    """严格从单份会诊文书自身结构字段或文书抬头提取会诊科室；无法确认时返回空串，绝不从相邻会诊猜测。"""
+    """严格从单份会诊文书自身结构字段或实际出具会诊的抬头/签署确认会诊科室。
+
+    原则：
+    - 区分实际会诊科室与正文中的申请/拟请/转述他科；
+    - 结构化字段与文书抬头存在明确矛盾时，绝不静默选取其中一个，返回空串交由“会诊意见”中性展示；
+    - 无法确认或存在多个互相矛盾的抬头科室时返回空串，绝不跨文书或跨 fact_id 借用。
+    """
     if not isinstance(doc, dict):
         return ""
     if doc.get("document_type") != "consultation_record" and doc.get("category") != "consultation":
         return ""
+
+    struct_depts: list[str] = []
     for field in ("consult_dept", "consultation_dept", "consult_dept_name"):
-        val = str(doc.get(field) or "").strip()
-        if val and val not in _CONSULT_DEPT_GENERIC:
-            return val
-    # 仅检索该篇会诊文书自身标题与开头 220 字抬头，避免受正文中“遵他科会诊意见”干扰。
-    header_parts = [str(doc.get("title") or "").strip(), str(doc.get("content") or "")[:220]]
-    for text in header_parts:
-        if not text:
-            continue
-        for pat in (_CONSULT_SPECIALIST_HEADER_RE, _CONSULT_INVITE_HEADER_RE):
-            m = pat.search(text)
-            if m:
-                dept = m.group(1).strip()
-                if dept and dept not in _CONSULT_DEPT_GENERIC:
-                    return dept
-    return ""
+        cleaned = _clean_consult_dept_candidate(str(doc.get(field) or ""))
+        if cleaned and all(not _consult_depts_compatible(cleaned, existing) for existing in struct_depts):
+            struct_depts.append(cleaned)
+    if len(struct_depts) > 1:
+        return ""
+    struct_dept = struct_depts[0] if struct_depts else ""
+
+    header_depts = _extract_header_consult_depts(doc)
+    if len(header_depts) > 1:
+        return ""
+    header_dept = header_depts[0] if header_depts else ""
+
+    if struct_dept and header_dept:
+        if not _consult_depts_compatible(struct_dept, header_dept):
+            return ""
+        return struct_dept
+    return struct_dept or header_dept
 
 
 def build_prior_consult_cards(
@@ -422,26 +561,34 @@ def build_prior_consult_cards(
 
 _DX_SPLIT_RE = re.compile(r"[；;\n]+|(?<=\S)(?<!\d)\s*(?=\d{1,2}[、.．]\s*[\u4e00-\u9fff])")
 _DX_LEADING_NUM_RE = re.compile(r"^[（(]?\d{1,2}[）)、.．]\s*")
-_DX_PREFIX_RE = re.compile(
-    r"^(?:(?:既有|初步|入院|出院|修正|补充|主要|其他|待排|拟|临床)?诊断[:：]?|"
-    r"(?:已确诊|确诊|拟诊|疑诊|待排|考虑)[:：]?|[（(]?\d+[）).、．]\s*)+"
-)
+_DX_LABEL_PREFIX_RE = re.compile(r"^(?:(?:既有|初步|入院|出院|修正|补充|主要|其他|临床)?诊断[:：]?|[（(]?\d{1,2}[）).、．]\s*)+")
+_DX_SUSPECTED_RE = re.compile(r"[?？]|待排|待查|待诊|拟诊|疑诊|可能|考虑|性质待定|待明确")
+_DX_HISTORY_RE = re.compile(r"既往|病史|陈旧性")
+_DX_NEGATED_RE = re.compile(r"^(?:无|否认|排除|未见|未发现)")
 _DX_DANGLING_RE = re.compile(r"(?:为|是|的|及|与|和|、|：|:|，|,|；|;)$")
 _DX_CONNECTIVE_RE = re.compile(
     r"^(?:遂以|予以|加以|故以|并以|从而|因此|故拟|遂拟|拟行|拟予|考虑|建议|提示|以及|或者)$"
 )
 
 
-def _dx_norm_key(text: str) -> str:
+def dx_semantic_key(text: str) -> tuple[str, str, str, str]:
+    """提取诊断语义签名：(规范化主体含限定词, 确定性[confirmed/suspected], 时态[current/history], 极性[affirmed/negated])。
+
+    严格区分已确诊与待排、现病与既往、肯定与否定、无限定与带限定诊断，不以简单子串包含误吞诊断。
+    """
     compact = "".join(str(text or "").split())
-    compact = _DX_PREFIX_RE.sub("", compact)
-    return compact.strip("。.;；，,、:：（）()\"' ").lower()
+    body = _DX_LABEL_PREFIX_RE.sub("", compact).strip("。.;；，,、:：\"' ")
+    polarity = "negated" if _DX_NEGATED_RE.search(body) else "affirmed"
+    temporality = "history" if _DX_HISTORY_RE.search(body) else "current"
+    certainty = "suspected" if _DX_SUSPECTED_RE.search(body) else "confirmed"
+    core = body.strip("。.;；，,、:：（）()\"' ").lower()
+    return (core, certainty, temporality, polarity)
 
 
 def build_diagnosis_cards(facts: list[dict], *, max_cards: int = 30) -> tuple[list[dict], dict[str, dict]]:
-    """将 category=='诊断' 的病历事实拆分为原子诊断直出卡（DX01..DXnn），逐子项去重且不吞并复合诊断。"""
+    """将 category=='诊断' 的病历事实拆分为原子诊断直出卡（DX01..DXnn），逐子项按语义签名去重且不吞并复合诊断。"""
     cards: list[dict] = []
-    seen_norms: list[str] = []
+    seen_keys: set[tuple[str, str, str, str]] = set()
     for fact in facts or ():
         if not isinstance(fact, dict) or fact.get("category") != "诊断" or not fact.get("fact_id"):
             continue
@@ -456,13 +603,10 @@ def build_diagnosis_cards(facts: list[dict], *, max_cards: int = 30) -> tuple[li
             stripped = clean_part.rstrip("。.")
             if len(stripped) < 2 or _DX_DANGLING_RE.search(stripped) or _DX_CONNECTIVE_RE.fullmatch(stripped):
                 continue
-            norm = _dx_norm_key(clean_part)
-            if len(norm) < 2:
+            sem_key = dx_semantic_key(clean_part)
+            if len(sem_key[0]) < 2 or sem_key in seen_keys:
                 continue
-            # 仅当已有诊断完整包含当前候选时视为重复，绝不反向吞并较长诊断。
-            if norm in seen_norms or (len(norm) >= 3 and any(norm in ex for ex in seen_norms)):
-                continue
-            seen_norms.append(norm)
+            seen_keys.add(sem_key)
             cards.append(
                 {
                     "card_id": f"DX{len(cards) + 1:02d}",
@@ -479,7 +623,7 @@ def build_diagnosis_cards(facts: list[dict], *, max_cards: int = 30) -> tuple[li
 def matches_structured_card_projection(text: str, refs: Iterable[object]) -> bool:
     """确定性核对句块文本是否与所引结构化行的标准趋势/检查直出模板逐字一致。
 
-    若文本被模型或外部篡改任意数值、单位、日期或结论，必然返回 False（绝不放行篡改）。
+    若文本被模型或外部篡改任意数值、单位、日期、异常计数或结论，必然返回 False（绝不放行篡改）。
     """
     ref_list = [r for r in refs if getattr(r, "row", None)]
     if not ref_list:
@@ -488,7 +632,7 @@ def matches_structured_card_projection(text: str, refs: Iterable[object]) -> boo
     if not norm_text:
         return False
 
-    # 1. 多点/单点同指标检验趋势直出投影校验
+    # 1. 多点/单点同指标检验趋势直出投影校验（兼容 <=6 全量展示与 >6 显式省略摘要）
     if all("value" in r.row for r in ref_list):
         rows = [
             {
@@ -510,6 +654,20 @@ def matches_structured_card_projection(text: str, refs: Iterable[object]) -> boo
             rendered = _norm_space(render_lab_trend_text(ordered)).strip("。.;；，, ")
             if rendered and norm_text == rendered:
                 return True
+            if len(ordered) > _MAX_TREND_DISPLAY_POINTS:
+                displayed, _ = _select_trend_points(ordered)
+                total_abn = sum(1 for r in ordered if _is_abnormal_lab(r))
+                shown_abn = sum(1 for r in displayed if _is_abnormal_lab(r))
+                if total_abn > shown_abn:
+                    rendered_sum = _norm_space(
+                        render_lab_trend_text(
+                            displayed,
+                            total_count=len(ordered),
+                            total_abnormal_count=total_abn,
+                        )
+                    ).strip("。.;；，, ")
+                    if rendered_sum and norm_text == rendered_sum:
+                        return True
 
     # 2. 单条检查报告标准直出投影校验
     if len(ref_list) == 1 and "conclusion" in ref_list[0].row:

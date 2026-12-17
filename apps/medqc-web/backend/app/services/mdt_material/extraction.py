@@ -6,7 +6,7 @@ import asyncio
 import inspect
 import re
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from .fact_cache import MemoryCache, cache_key
 from .privacy import (
@@ -275,10 +275,19 @@ def _batches(segments):
 
 
 _EMBEDDED_DATE = re.compile(r"(?<!\d)(20\d{2})[-/.年](0?[1-9]|1[0-2])[-/.月](0?[1-9]|[12]\d|3[01])日?(?!\d)")
-_EMBEDDED_DATE_CATEGORIES = frozenset({"检验", "检查", "病情变化", "会诊意见", "手术操作", "治疗用药", "病史"})
+_EMBEDDED_DATE_CATEGORIES = frozenset({"检验", "检查", "病情变化", "会诊意见", "手术操作", "治疗用药", "病史", "症状体征", "医生判断", "其他"})
 _CONTEXT_DATE_CATEGORIES = frozenset({"检验", "检查", "治疗用药", "手术操作", "病情变化"})
-_ADMISSION_ANCHOR_RE = re.compile(r"入院前|入院时|入院当天|急诊接入|收入我科|以.{1,16}收入")
-_ADMISSION_ANCHOR_CATEGORIES = frozenset({"病史", "症状体征", "治疗用药"})
+_BEFORE_ADMISSION_DAYS_RE = re.compile(r"入院前\s*(\d{1,3})\s*(?:天|日)(?!\s*[+＋余多左右])")
+_AFTER_ADMISSION_DAYS_RE = re.compile(r"入院后\s*(\d{1,3})\s*(?:天|日)(?!\s*[+＋余多左右])")
+_ADMISSION_ORDINAL_DAY_RE = re.compile(r"入院第\s*(\d{1,3})\s*(?:天|日)")
+_BEFORE_ADMISSION_HOURS_RE = re.compile(r"入院前\s*(\d{1,2}(?:\.\d+)?)\s*(\+|＋|余|多)?\s*(?:小时|h|H)(\+|＋|余|多)?")
+_SAME_DAY_ADMISSION_RE = re.compile(r"入院时|入院当天|入院当日|急诊接入|收入我科|以.{1,16}收入")
+_AMBIGUOUS_RELATIVE_RE = re.compile(
+    r"入院前\s*(?:\d+\s*[+＋余多左右]\s*(?:天|日|周|月|年|小时)|(?:数|几|多|半|余)?\s*(?:天|日|周|月|年|小时))"
+    r"|入院后\s*(?:\d+\s*[+＋余多左右]\s*(?:天|日)|(?:数|几|多)\s*(?:天|日))"
+    r"|(?:半月|半年|数天|几天|数日|数周|数月|数年|\d+(?:\.\d+)?\s*[+＋余多左右]?\s*(?:天|日|周|个月|月|年|小时))前"
+)
+_RELATIVE_CATEGORIES = frozenset({"病史", "症状体征", "治疗用药", "病情变化", "手术操作", "检查", "检验", "医生判断", "其他"})
 
 
 def _parse_embedded_dates(text: str) -> list[date]:
@@ -291,31 +300,105 @@ def _parse_embedded_dates(text: str) -> list[date]:
     return found
 
 
+def _resolve_fact_time_info(
+    doc_date: date,
+    content: str,
+    abs_start: int,
+    quote: str,
+    category: str,
+    admission_time: date | datetime,
+) -> dict[str, str]:
+    """区分临床事件发生日、文书记录日、回顾历史时间与相对时间表达。
+
+    返回字典包含：
+    - date: 仅当证据可确定精确日期时为 YYYY-MM-DD；存在歧义或模糊相对时间时为空串 ""（绝不把落款日冒充事件日）；
+    - record_date: 文书记录/签署日 YYYY-MM-DD（仅当与事件日不同或事件日未确认时非空）；
+    - relative_time: 原始相对时间短语（存在相对时间或歧义时保留供模型与校验追溯）。
+    """
+    adm_dt: datetime | None = admission_time if isinstance(admission_time, datetime) else None
+    adm_date: date = adm_dt.date() if adm_dt is not None else admission_time
+    doc_iso = doc_date.isoformat()
+    earliest = adm_date - timedelta(days=365)
+
+    # 1. 引文内明确写出的公历日期（单日明确取该日；多日并列视为归属歧义，不任意挑选）
+    if category in _EMBEDDED_DATE_CATEGORIES:
+        quote_dates = [d for d in _parse_embedded_dates(quote) if earliest <= d <= doc_date]
+        unique_quote_dates = list(dict.fromkeys(quote_dates))
+        if len(unique_quote_dates) == 1:
+            ev = unique_quote_dates[0].isoformat()
+            return {"date": ev, "record_date": doc_iso if ev != doc_iso else "", "relative_time": ""}
+        if len(unique_quote_dates) > 1:
+            return {"date": "", "record_date": doc_iso, "relative_time": "多日期并列"}
+
+    # 2. 引文内显式相对时间表达（优先于上下文与文书落款日；“入院前”绝不等同于“入院当天”）
+    if category in _RELATIVE_CATEGORIES:
+        if m := _BEFORE_ADMISSION_DAYS_RE.search(quote):
+            days = int(m.group(1))
+            ev = (adm_date - timedelta(days=days)).isoformat()
+            return {"date": ev, "record_date": doc_iso if ev != doc_iso else "", "relative_time": m.group(0)}
+
+        if m := _AFTER_ADMISSION_DAYS_RE.search(quote):
+            days = int(m.group(1))
+            cand = adm_date + timedelta(days=days)
+            if cand <= doc_date:
+                ev = cand.isoformat()
+                return {"date": ev, "record_date": doc_iso if ev != doc_iso else "", "relative_time": m.group(0)}
+            return {"date": "", "record_date": doc_iso, "relative_time": m.group(0)}
+
+        if m := _ADMISSION_ORDINAL_DAY_RE.search(quote):
+            day_no = int(m.group(1))
+            if day_no >= 1:
+                cand = adm_date + timedelta(days=day_no - 1)
+                if cand <= doc_date:
+                    ev = cand.isoformat()
+                    return {"date": ev, "record_date": doc_iso if ev != doc_iso else "", "relative_time": m.group(0)}
+            return {"date": "", "record_date": doc_iso, "relative_time": m.group(0)}
+
+        if m := _BEFORE_ADMISSION_HOURS_RE.search(quote):
+            hours = float(m.group(1))
+            approx = bool(m.group(2) or m.group(3))
+            if adm_dt is not None:
+                lower_dt = adm_dt - timedelta(hours=hours)
+                if not approx:
+                    ev = lower_dt.date().isoformat()
+                    return {"date": ev, "record_date": doc_iso if ev != doc_iso else "", "relative_time": m.group(0)}
+                # 带“+ / 余 / 多”时，仅当多估 1 小时仍落在同一自然日（不跨午夜边界）才确认精确日期，否则保留相对表达。
+                upper_dt = adm_dt - timedelta(hours=hours + 1.0)
+                if lower_dt.date() == upper_dt.date():
+                    ev = lower_dt.date().isoformat()
+                    return {"date": ev, "record_date": doc_iso if ev != doc_iso else "", "relative_time": m.group(0)}
+            return {"date": "", "record_date": doc_iso, "relative_time": m.group(0)}
+
+        if m := _AMBIGUOUS_RELATIVE_RE.search(quote):
+            return {"date": "", "record_date": doc_iso, "relative_time": m.group(0)}
+
+        if doc_date >= adm_date and _SAME_DAY_ADMISSION_RE.search(quote):
+            ev = adm_date.isoformat()
+            return {"date": ev, "record_date": doc_iso if ev != doc_iso else "", "relative_time": ""}
+
+    # 3. 同句前置日期前缀（如“2026-07-16 MRI头颅平扫...”中引文位于日期之后）
+    if category in _CONTEXT_DATE_CATEGORIES and abs_start > 0:
+        line_start = max((content.rfind(sep, 0, abs_start) for sep in ("\n", "。", "；", ";")), default=-1) + 1
+        prefix = content[max(line_start, abs_start - 120) : abs_start]
+        prefix_dates = [d for d in _parse_embedded_dates(prefix) if earliest <= d <= doc_date]
+        if prefix_dates:
+            ev = prefix_dates[-1].isoformat()
+            return {"date": ev, "record_date": doc_iso if ev != doc_iso else "", "relative_time": ""}
+
+    # 4. 常规当日同步记录，事件日即文书日期
+    return {"date": doc_iso, "record_date": "", "relative_time": ""}
+
+
 def _resolve_fact_date(
     doc_date: date,
     content: str,
     abs_start: int,
     quote: str,
     category: str,
-    admission_date: date,
+    admission_date: date | datetime,
 ) -> str:
-    """区分事件实际发生日期与回顾性文书落款日期：优先取正文内明写日期（含点分日期），再对入院锚点短句回退至入院日期。"""
-    if category in _EMBEDDED_DATE_CATEGORIES:
-        earliest = admission_date - timedelta(days=365)
-        quote_dates = [d for d in _parse_embedded_dates(quote) if earliest <= d <= doc_date]
-        unique_quote_dates = list(dict.fromkeys(quote_dates))
-        if len(unique_quote_dates) == 1:
-            return unique_quote_dates[0].isoformat()
-        if not unique_quote_dates and category in _CONTEXT_DATE_CATEGORIES and abs_start > 0:
-            line_start = max((content.rfind(sep, 0, abs_start) for sep in ("\n", "。", "；", ";")), default=-1) + 1
-            prefix = content[max(line_start, abs_start - 120) : abs_start]
-            prefix_dates = [d for d in _parse_embedded_dates(prefix) if earliest <= d <= doc_date]
-            if prefix_dates:
-                return prefix_dates[-1].isoformat()
-        if not unique_quote_dates and doc_date > admission_date and category in _ADMISSION_ANCHOR_CATEGORIES:
-            if _ADMISSION_ANCHOR_RE.search(quote):
-                return admission_date.isoformat()
-    return doc_date.isoformat()
+    """兼容入口：返回确定的事件发生日 YYYY-MM-DD；相对时间有歧义时返回空串 ""。"""
+    return _resolve_fact_time_info(doc_date, content, abs_start, quote, category, admission_date)["date"]
 def _allowance(text, tier):
     # 精读保留较多输出，轻量抽取也保留足够 JSON 输出余量避免高密度检验文书截断。
     return max(350, min(8192, len(text) * 2)) if tier == "intensive" else max(550, min(4096, len(text) * 3 // 5))
@@ -463,15 +546,15 @@ async def extract_facts(
             for begin, end, category in spans:
                 quote = s.content[begin:end]
                 abs_start = s.start + begin
-                fact_date = _resolve_fact_date(
+                time_info = _resolve_fact_time_info(
                     doc["dt"].date(),
                     doc["content"],
                     abs_start,
                     quote,
                     category,
-                    snapshot.admission_time.date(),
+                    snapshot.admission_time,
                 )
-                doc_date_iso = doc["dt"].date().isoformat()
+                fact_date = time_info["date"]
                 fact_row = dict(
                     fact_id=f"F{len(facts) + 1:03}",
                     document_id=doc["document_id"],
@@ -482,8 +565,10 @@ async def extract_facts(
                     start=abs_start,
                     end=s.start + end,
                 )
-                if fact_date != doc_date_iso:
-                    fact_row["record_date"] = doc_date_iso
+                if time_info["record_date"]:
+                    fact_row["record_date"] = time_info["record_date"]
+                if time_info["relative_time"]:
+                    fact_row["relative_time"] = time_info["relative_time"]
                 if consult_dept := extract_consultation_department(doc):
                     fact_row["consult_dept"] = consult_dept
                 facts.append(fact_row)

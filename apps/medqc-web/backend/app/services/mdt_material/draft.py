@@ -7,6 +7,7 @@ import re
 
 from .extraction import checklist_department
 from .length import COUNTS, blocks
+from .structured_projection import dx_semantic_key
 from .validation import _NO_RECORD, clean_text, structured_evidence
 
 _LEADING_INDEX_OR_DX = re.compile(
@@ -76,93 +77,70 @@ def _is_degenerate_fragment(text: str) -> bool:
     return False
 
 
-def _dx_sub_norms(text: str) -> list[str]:
-    parts = [p.strip() for p in _DX_MULTI_SPLIT_RE.split(text or "") if p.strip()]
-    norms = [_diagnosis_norm(p) for p in parts]
-    return [n for n in norms if len(n) >= 2]
+def _split_raw_dx_items(text: str) -> list[str]:
+    """先按分号/换行/编号拆分复合诊断子项，清理尾部多余分隔符后再逐项处理。"""
+    parts = [p.strip().strip("；;，, ") for p in _DX_MULTI_SPLIT_RE.split(text or "") if p.strip().strip("；;，, ")]
+    if len(parts) > 1:
+        return parts
+    single = str(text or "").strip().strip("；; ")
+    return [single] if single else []
+
+
+def _dx_sub_keys(text: str) -> list[tuple[str, str, str, str]]:
+    keys = [dx_semantic_key(p) for p in _split_raw_dx_items(text)]
+    return [k for k in keys if len(k[0]) >= 2]
 
 
 def _dedupe_diagnoses(items: list[dict], facts: list[dict]) -> list[dict]:
-    """合并模型重复输出的相同诊断，再逐子项补充未覆盖的已抽取诊断，避免重复、碎词及复合诊断被整条误吞。"""
+    """合并模型重复输出的语义相同诊断，再逐子项补充未覆盖的已抽取诊断。
+
+    统一处理顺序：
+    原始诊断事实（不因 fact_id 已使用而整条跳过）→ 拆分具有独立语义的诊断子项 → 逐项过滤无效残片
+    → 逐项按语义签名（区分确诊/待排、现病/既往、肯定/否定、不同限定条件与编号）判断是否已覆盖 → 保留未覆盖的有效诊断及原始引用。
+    """
     deduped: list[dict] = []
-    norm_to_idx: dict[str, int] = {}
+    key_to_idx: dict[tuple[str, str, str, str], int] = {}
+    covered_keys: set[tuple[str, str, str, str]] = set()
+
     for entry in items:
         if _is_degenerate_fragment(entry.get("text", "")):
             continue
-        norm = _diagnosis_norm(entry["text"])
-        if norm and norm in norm_to_idx:
-            target = deduped[norm_to_idx[norm]]
+        sem_key = dx_semantic_key(entry["text"])
+        if len(sem_key[0]) >= 2 and sem_key in key_to_idx:
+            target = deduped[key_to_idx[sem_key]]
             target["fact_ids"] = list(dict.fromkeys([*target["fact_ids"], *entry["fact_ids"]]))
             continue
-        if norm:
-            norm_to_idx[norm] = len(deduped)
+        if len(sem_key[0]) >= 2:
+            key_to_idx[sem_key] = len(deduped)
+            covered_keys.add(sem_key)
+        for sub_key in _dx_sub_keys(entry["text"]):
+            covered_keys.add(sub_key)
         deduped.append(entry)
-
-    diagnosed = {ref for entry in deduped for ref in entry["fact_ids"]}
-    existing_norms = [n for n in norm_to_idx if len(n) >= 2]
-    for entry in deduped:
-        for sub in _dx_sub_norms(entry["text"]):
-            if sub not in existing_norms:
-                existing_norms.append(sub)
-
-    def _already_covered(cand_norm: str) -> bool:
-        if not cand_norm:
-            return True
-        if cand_norm in norm_to_idx:
-            return True
-        # 仅当已有诊断完整包含候选诊断（已有更具体）时视为已覆盖；绝不因已有短诊断出现在较长复合诊断里而吞掉多余诊断。
-        if len(cand_norm) >= 3 and any(cand_norm in ex for ex in existing_norms):
-            return True
-        return False
-
-    def _split_raw_dx_items(text: str) -> list[str]:
-        parts = [p.strip() for p in _DX_MULTI_SPLIT_RE.split(text or "") if p.strip()]
-        return parts if len(parts) > 1 else [text.strip()]
 
     for fact in facts:
-        if fact.get("category") != "诊断" or fact["fact_id"] in diagnosed:
+        if fact.get("category") != "诊断" or not fact.get("fact_id"):
             continue
         quote = str(fact.get("quote") or "").strip()
-        if _is_degenerate_fragment(quote):
-            diagnosed.add(fact["fact_id"])
-            continue
-        f_norm = _diagnosis_norm(quote)
-        if len(f_norm) < 2:
-            diagnosed.add(fact["fact_id"])
+        if not quote:
             continue
         raw_parts = _split_raw_dx_items(quote)
-        if len(raw_parts) > 1:
-            uncovered_parts: list[tuple[str, str]] = []
-            for part in raw_parts:
-                if _is_degenerate_fragment(part):
-                    continue
-                pn = _diagnosis_norm(part)
-                if len(pn) < 2 or _already_covered(pn):
-                    continue
-                if any(pn == existing_pn for _, existing_pn in uncovered_parts):
-                    continue
-                uncovered_parts.append((part, pn))
-            diagnosed.add(fact["fact_id"])
-            for part_text, part_norm in uncovered_parts:
-                entry = sentence(
-                    {"text": part_text, "fact_ids": [fact["fact_id"]]},
-                    f"dx-{len(deduped) + 1}",
-                )
-                norm_to_idx[part_norm] = len(deduped)
-                existing_norms.append(part_norm)
-                deduped.append(entry)
+        if not raw_parts:
             continue
-        if _already_covered(f_norm):
-            diagnosed.add(fact["fact_id"])
-            continue
-        entry = sentence(
-            {"text": quote, "fact_ids": [fact["fact_id"]]},
-            f"dx-{len(deduped) + 1}",
-        )
-        norm_to_idx[f_norm] = len(deduped)
-        existing_norms.append(f_norm)
-        diagnosed.add(fact["fact_id"])
-        deduped.append(entry)
+        for part_text in raw_parts:
+            if _is_degenerate_fragment(part_text):
+                continue
+            part_key = dx_semantic_key(part_text)
+            if len(part_key[0]) < 2:
+                continue
+            if part_key in covered_keys:
+                continue
+            entry = sentence(
+                {"text": part_text, "fact_ids": [fact["fact_id"]]},
+                f"dx-{len(deduped) + 1}",
+            )
+            key_to_idx[part_key] = len(deduped)
+            covered_keys.add(part_key)
+            deduped.append(entry)
 
     for i, entry in enumerate(deduped, 1):
         entry["block_id"] = f"b-dx-{i}"

@@ -192,6 +192,8 @@ class _Reference:
     kind: str = "fact"
     span: tuple[int, int] | None = None
     date: str = ""
+    record_date: str = ""
+    relative_time: str = ""
     category: str = ""
     doc_prefix: str = ""
     doc_left_ok: bool = True
@@ -259,6 +261,8 @@ def resolve_references(
             kind="fact",
             span=span,
             date=str(fact.get("date") or ""),
+            record_date=str(fact.get("record_date") or ""),
+            relative_time=str(fact.get("relative_time") or ""),
             category=str(fact.get("category") or ""),
             doc_prefix=_normalized(raw_content[raw_sent_start : span[0]]),
             doc_left_ok=span[0] == 0 or raw_content[span[0] - 1] in _EXCERPT_BOUNDARY,
@@ -651,7 +655,8 @@ def _at_time(clock, ref):
             when = ref.available_at
             return bool(when and all(int(v) == getattr(when, k, None) for k, v in c_parts.items() if v))
         return _matches_clock(clock, ref_clocks)
-    # 非结构化病程事实若显式带有事件发生日 ref.date 且早于文书落款日，纯日期校验优先认事件发生日，防止将回顾落款日当成事件日。
+    # 非结构化病程事实若显式带有事件发生日 ref.date 且与文书落款日不同，纯日期校验严格认事件发生日；
+    # 若事件日因相对时间模糊/多日歧义未确认（ref.date=="" 且存在 relative_time），绝不允许用文书落款日 available_at 冒充事件日。
     if not ref.row and _clock_has_date(clock) and not _clock_has_time(clock):
         date_clocks = _ref_date_clock(ref)
         if date_clocks:
@@ -662,6 +667,8 @@ def _at_time(clock, ref):
                 doc_tup = (ref.available_at.year, ref.available_at.month, ref.available_at.day)
                 if ev_tup and ev_tup != doc_tup:
                     return False
+        elif ref.relative_time:
+            return False
     row = ref.row or {}
     when = (
         row.get("report_time")

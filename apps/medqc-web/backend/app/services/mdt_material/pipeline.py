@@ -307,7 +307,7 @@ async def generate_draft(
     doc_groups: dict[str, str] = {}
     visible = []
     for f in facts:
-        row = {key: f[key] for key in ("fact_id", "date", "category", "quote") if key in f}
+        row = {key: f[key] for key in ("fact_id", "date", "category", "quote") if key in f and (key != "date" or f[key])}
         doc_id = f.get("document_id")
         if doc_id:
             if doc_id not in doc_groups:
@@ -318,6 +318,10 @@ async def generate_draft(
             row["consult_dept"] = consult_dept
         if f.get("record_date") and f.get("record_date") != f.get("date"):
             row["record_date"] = f["record_date"]
+        if f.get("relative_time"):
+            row["relative_time"] = f["relative_time"]
+            if not f.get("date"):
+                row["date_status"] = "relative_unconfirmed"
         visible.append(row)
     if not visible and not any(tables.values()):
         raise DraftError("no_clinical_evidence")

@@ -106,10 +106,13 @@ def _generate(client, queue, model, body, *, warm):
             {"id": ref["material_id"]},
         ).one()
     stages = row.model_info_json["stages"]
-    expected = ["draft"] if warm else ["extract", "draft"]
+    doc_count = row.stats_json["intensive_docs"] + row.stats_json["light_docs"]
+    extract_batches = 0 if warm else (doc_count + 3) // 4
+    expected = ["extract"] * extract_batches + ["draft"]
     assert [json.loads(p)["stage"] for p in model.prompts[previous:]] == expected
-    assert {k: v["calls"] for k, v in stages.items()} == dict.fromkeys(expected, 1)
-    assert all(v["prompt_tokens"] == 12 and v["elapsed_ms"] >= 0 for v in stages.values())
+    expected_calls = {"draft": 1} if warm else {"extract": extract_batches, "draft": 1}
+    assert {k: v["calls"] for k, v in stages.items()} == expected_calls
+    assert all(v["prompt_tokens"] == 12 * v["calls"] and v["elapsed_ms"] >= 0 for v in stages.values())
     hits = row.stats_json["cache_hits"]
     assert hits == (row.stats_json["intensive_docs"] + row.stats_json["light_docs"] if warm else 0)
     print(
@@ -170,13 +173,16 @@ def test_mdt_workflow(environment, monkeypatch, mode, label, cutoff):  # noqa: F
         "source_content_hash": initial["source_content_hash"],
     }
     url, draft = _generate(client, queue, model, body, warm=False)
+    cold_prompts = len(model.prompts)
     assert draft["status"] == "draft" and draft["permissions"]["can_review"]
     assert draft["mode"] == mode and draft["anchor"] == anchor
     assert datetime.fromisoformat(draft["cutoff_time"]) == datetime.fromisoformat(cutoff)
     content = draft["content_json"]
     assert all(len(content[k]) == int(structured) for k in ("labs", "exams", "orders"))
-    assert ("SYN-DISCHARGE-DX" in model.prompts[0]) == (mode == "post_discharge")
-    assert ("LVEF 38%" in model.prompts[1]) == structured
+    extract_prompts = [p for p in model.prompts if json.loads(p)["stage"] == "extract"]
+    draft_prompts = [p for p in model.prompts if json.loads(p)["stage"] == "draft"]
+    assert any("SYN-DISCHARGE-DX" in p for p in extract_prompts) == (mode == "post_discharge")
+    assert any("LVEF 38%" in p for p in draft_prompts) == structured
 
     refs = {**CASE, "fact_ids": "F001,L01,X01,O01"}
     evidence = data(client.get(url + "/evidence", params=refs))
@@ -206,8 +212,8 @@ def test_mdt_workflow(environment, monkeypatch, mode, label, cutoff):  # noqa: F
     assert all((action, "doctor-a") in log for action in ("generate", "evidence", "review"))
     print("MDT synthetic", mode, "cold_workflow_ms", round((perf_counter() - started) * 1000))
 
-    # 同一确认请求重新生成，只允许复用抽取结果，不能复用已签署版本或跳过成稿。
-    assert len(model.prompts) == 2
+    # 同一确认请求重新生成，只允许复用抽取结果，不能复用已签署版本或跳过成稿；审阅签署导出期间不得额外调用模型。
+    assert len(model.prompts) == cold_prompts
     warm_url, warm = _generate(client, queue, model, body, warm=True)
     assert warm_url != url and warm["status"] == "draft" and warm["content_json"] == content
     model_inputs = markers(*model.prompts)

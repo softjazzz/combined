@@ -983,7 +983,7 @@ def test_consultation_department_attribution_isolated_and_pc_card_in_evidence():
 
 
 def test_retrospective_note_date_separated_from_event_date():
-    """MDT-SIMPLIFY-01 回归：补录/查房回顾文书中的点分日期（2026.7.15）与入院锚点事件均取真实事件日，防止被落款日 07-17 错移。"""
+    """MDT-SIMPLIFY-01 回归：补录/查房回顾文书中的点分日期（2026.7.15）与带入院时刻的相对小时均取真实事件日，无时刻时绝不猜测。"""
     from datetime import date as dt_date
     from app.services.mdt_material.extraction import _resolve_fact_date
 
@@ -994,9 +994,12 @@ def test_retrospective_note_date_separated_from_event_date():
     )
     q_adm = "入院前4+小时无明显诱因出现吐词不清伴口角歪斜"
     q_tpa = "予以阿替普酶45mg行静脉溶栓"
-    d_adm = _resolve_fact_date(dt_date(2026, 7, 17), content, content.index(q_adm), q_adm, "病史", dt_date(2026, 7, 15))
-    d_tpa = _resolve_fact_date(dt_date(2026, 7, 17), content, content.index(q_tpa), q_tpa, "治疗用药", dt_date(2026, 7, 15))
+    # 有明确入院时刻 09:42 时，入院前4+小时（04:42~05:42）不跨午夜，确定为 2026-07-15；无时刻时返回空串不猜测。
+    d_adm = _resolve_fact_date(dt_date(2026, 7, 17), content, content.index(q_adm), q_adm, "病史", datetime(2026, 7, 15, 9, 42))
+    d_adm_no_clock = _resolve_fact_date(dt_date(2026, 7, 17), content, content.index(q_adm), q_adm, "病史", dt_date(2026, 7, 15))
+    d_tpa = _resolve_fact_date(dt_date(2026, 7, 17), content, content.index(q_tpa), q_tpa, "治疗用药", datetime(2026, 7, 15, 9, 42))
     assert d_adm == "2026-07-15"
+    assert d_adm_no_clock == ""
     assert d_tpa == "2026-07-15"
 
     # 核验层同步验证：写真实发生日 2026-07-15 通过，错移成回顾落款日 2026-07-17 必须拦截！
@@ -1031,3 +1034,273 @@ def test_retrospective_note_date_separated_from_event_date():
     assert checked["course"][1]["review_status"] == "hard_conflict"
     assert "number_unverified" in checked["course"][1]["verification_issues"]
     assert checked["course"][2]["review_status"] != "hard_conflict"
+
+
+def test_p1_1_consultation_department_counterexamples_and_conflicts():
+    """MDT-SIMPLIFY-01-R2 P1-1：严禁将拟请/转述/申请科室误判为实际会诊科室；结构化与抬头冲突时保留未知。"""
+    from app.services.mdt_material.structured_projection import (
+        build_prior_consult_cards,
+        extract_consultation_department,
+    )
+    # 反例一：正文中“拟请呼吸内科会诊”不得被当成当前出具意见的科室
+    c1 = {
+        "document_id": "C1",
+        "document_type": "consultation_record",
+        "title": "会诊记录",
+        "content": "会诊意见：建议暂停手术，拟请呼吸内科会诊。",
+    }
+    # 反例二：正文中“遵呼吸内科会诊意见”不得提取出“遵呼吸内科”
+    c2 = {
+        "document_id": "C2",
+        "document_type": "consultation_record",
+        "title": "会诊记录",
+        "content": "会诊意见：建议氧疗，遵呼吸内科会诊意见治疗后复查。",
+    }
+    # 反例三：标题为“请呼吸内科会诊”，正文实际为“麻醉科会诊记录：建议评估。”
+    c3 = {
+        "document_id": "C3",
+        "document_type": "consultation_record",
+        "title": "请呼吸内科会诊",
+        "content": "麻醉科会诊记录：建议评估。",
+    }
+    # 冲突反例：结构化字段与文书实际抬头明确矛盾，绝不静默选其一
+    c4_conflict = {
+        "document_id": "C4",
+        "document_type": "consultation_record",
+        "consult_dept": "心血管内科",
+        "title": "会诊记录",
+        "content": "麻醉科会诊记录：建议暂停择期手术。",
+    }
+    # 文末签署归属与申请科室隔离
+    c5_sig = {
+        "document_id": "C5",
+        "document_type": "consultation_record",
+        "title": "会诊记录",
+        "content": "申请科室：胸外科\n会诊意见：暂继续抗感染。\n会诊医师：甲某 神经内科",
+    }
+    # 多抬头冲突返回未知
+    c6_multi = {
+        "document_id": "C6",
+        "document_type": "consultation_record",
+        "title": "呼吸内科会诊记录",
+        "content": "麻醉科会诊记录：建议暂缓手术。",
+    }
+    assert extract_consultation_department(c1) == ""
+    assert extract_consultation_department(c2) == ""
+    assert extract_consultation_department(c3) == "麻醉科"
+    assert extract_consultation_department(c4_conflict) == ""
+    assert extract_consultation_department(c5_sig) == "神经内科"
+    assert extract_consultation_department(c6_multi) == ""
+
+    doc_depts = {d["document_id"]: extract_consultation_department(d) for d in (c1, c2, c3, c4_conflict, c5_sig)}
+    facts = [
+        {"fact_id": "F01", "document_id": "C1", "date": "2026-07-10", "category": "会诊意见", "quote": "建议暂停手术，拟请呼吸内科会诊"},
+        {"fact_id": "F02", "document_id": "C2", "date": "2026-07-10", "category": "会诊意见", "quote": "建议氧疗，遵呼吸内科会诊意见治疗后复查"},
+        {"fact_id": "F03", "document_id": "C3", "date": "2026-07-10", "category": "会诊意见", "quote": "建议评估"},
+        {"fact_id": "F04", "document_id": "C4", "date": "2026-07-10", "category": "会诊意见", "quote": "建议暂停择期手术"},
+        {"fact_id": "F05", "document_id": "C5", "date": "2026-07-10", "category": "会诊意见", "quote": "暂继续抗感染"},
+    ]
+    cards, _ = build_prior_consult_cards(facts, doc_depts=doc_depts)
+    by_fid = {c["fact_ids"][0]: c["text"] for c in cards}
+    assert by_fid["F01"].startswith("2026-07-10 会诊意见：")
+    assert by_fid["F02"].startswith("2026-07-10 会诊意见：") and "遵呼吸内科会诊" not in by_fid["F02"].split("：")[0]
+    assert by_fid["F03"].startswith("2026-07-10 麻醉科会诊意见：")
+    assert by_fid["F04"].startswith("2026-07-10 会诊意见：")
+    assert by_fid["F05"].startswith("2026-07-10 神经内科会诊意见：")
+
+
+def test_p1_2_event_date_resolution_full_matrix_and_validation():
+    """MDT-SIMPLIFY-01-R2 P1-2：全面区分事件发生日、文书记录日与相对时间，严禁“入院前”等同“入院当天”。"""
+    from datetime import date as dt_date
+    from app.services.mdt_material.extraction import _resolve_fact_date, _resolve_fact_time_info
+
+    adm_dt = datetime(2026, 7, 15, 9, 42)
+    doc_dt = dt_date(2026, 7, 17)
+
+    # 1. 入院前若干天
+    assert _resolve_fact_date(doc_dt, "患者入院前3天已停用该药。", 2, "入院前3天已停用该药", "治疗用药", adm_dt) == "2026-07-12"
+    assert _resolve_fact_date(doc_dt, "患者入院前2天开始服药。", 2, "入院前2天开始服药", "治疗用药", adm_dt) == "2026-07-13"
+    # 2. 入院前数小时（精确跨日、精确同日、模糊跨午夜歧义）
+    assert _resolve_fact_date(doc_dt, "入院前4小时出现胸痛", 0, "入院前4小时出现胸痛", "病史", datetime(2026, 7, 15, 2, 0)) == "2026-07-14"
+    assert _resolve_fact_date(doc_dt, "入院前4+小时出现吐词不清", 0, "入院前4+小时出现吐词不清", "病史", adm_dt) == "2026-07-15"
+    amb_cross = _resolve_fact_time_info(doc_dt, "入院前4+小时出现胸痛", 0, "入院前4+小时出现胸痛", "病史", datetime(2026, 7, 15, 4, 30))
+    assert amb_cross["date"] == "" and amb_cross["record_date"] == "2026-07-17" and amb_cross["relative_time"] == "入院前4+小时"
+    # 3 & 4. 入院时 / 入院当天
+    assert _resolve_fact_date(doc_dt, "入院时血压150/90mmHg", 0, "入院时血压150/90mmHg", "症状体征", adm_dt) == "2026-07-15"
+    assert _resolve_fact_date(doc_dt, "入院当天开始服药", 0, "入院当天开始服药", "治疗用药", adm_dt) == "2026-07-15"
+    # 5. 入院后若干天 / 入院第N天
+    assert _resolve_fact_date(doc_dt, "入院后2天复查CT", 0, "入院后2天复查CT", "检查", adm_dt) == "2026-07-17"
+    assert _resolve_fact_date(doc_dt, "入院第2天复查血象", 0, "入院第2天复查血象", "检验", adm_dt) == "2026-07-16"
+    # 6. 模糊相对时间（不得伪造入院日或落款日）
+    vague = _resolve_fact_time_info(doc_dt, "入院前数天已停用该药", 0, "入院前数天已停用该药", "治疗用药", adm_dt)
+    assert vague["date"] == "" and vague["record_date"] == "2026-07-17" and "入院前数天" in vague["relative_time"]
+    # 7 & 8. 同一文书多个事件日期
+    multi_doc = "2026-07-15 急诊CT未见出血。2026-07-16 头颅MRI示脑梗死。今日加用双抗。"
+    assert _resolve_fact_date(doc_dt, multi_doc, 0, "2026-07-15 急诊CT未见出血", "检查", adm_dt) == "2026-07-15"
+    assert _resolve_fact_date(doc_dt, multi_doc, multi_doc.index("2026-07-16"), "2026-07-16 头颅MRI示脑梗死", "检查", adm_dt) == "2026-07-16"
+    assert _resolve_fact_date(doc_dt, multi_doc, multi_doc.index("今日加用双抗"), "今日加用双抗", "治疗用药", adm_dt) == "2026-07-17"
+    # 9. 多日期并列歧义
+    amb_multi = _resolve_fact_time_info(doc_dt, "2026-07-15及2026-07-16均异常", 0, "2026-07-15及2026-07-16均异常", "检验", adm_dt)
+    assert amb_multi["date"] == "" and amb_multi["record_date"] == "2026-07-17"
+
+    # 10. 核验链全透传验证：相对时间精确计算为 07-12 时，写 07-12 放行，错写 07-15 或 07-17 拦截；模糊相对时间写落款日 07-17 必须拦截！
+    docs = [
+        {
+            "document_id": "D_M",
+            "document_type": "daily_course_record",
+            "record_time": "2026-07-17 10:00:00",
+            "content": "患者入院前3天已停用该药。患者入院前数天出现咳嗽。",
+        }
+    ]
+    snap = build_snapshot(docs, {"admission_datetime": "2026-07-15 09:42:00"}, now=datetime(2026, 7, 18))
+    sources = SourceSet({"lab": "empty", "exam": "empty", "drug_order": "empty"}, labs=[], exams=[], orders=[], binding_key="syn")
+    facts = [
+        {"fact_id": "F01", "document_id": "D_M", "date": "2026-07-12", "record_date": "2026-07-17", "relative_time": "入院前3天", "category": "治疗用药", "quote": "入院前3天已停用该药"},
+        {"fact_id": "F02", "document_id": "D_M", "date": "", "record_date": "2026-07-17", "relative_time": "入院前数天", "category": "病史", "quote": "入院前数天出现咳嗽"},
+    ]
+    checked = validate_draft(
+        {
+            "course": [
+                {"block_id": "b-ok-12", "text": "2026-07-12 已停用该药", "inferred": False, "fact_ids": ["F01"]},
+                {"block_id": "b-bad-15", "text": "2026-07-15 已停用该药", "inferred": False, "fact_ids": ["F01"]},
+                {"block_id": "b-bad-17", "text": "2026-07-17 已停用该药", "inferred": False, "fact_ids": ["F01"]},
+                {"block_id": "b-vague-bad-17", "text": "2026-07-17 出现咳嗽", "inferred": False, "fact_ids": ["F02"]},
+                {"block_id": "b-vague-ok-rel", "text": "入院前数天出现咳嗽", "inferred": False, "fact_ids": ["F02"]},
+            ]
+        },
+        snapshot=snap,
+        sources=sources,
+        facts=facts,
+        nominations={"anomalies": [], "rules": []},
+    )
+    assert "number_unverified" not in checked["course"][0]["verification_issues"]
+    assert checked["course"][1]["review_status"] == "hard_conflict"
+    assert checked["course"][2]["review_status"] == "hard_conflict"
+    assert checked["course"][3]["review_status"] == "hard_conflict"
+    assert checked["course"][4]["review_status"] != "hard_conflict"
+
+
+def test_p1_3_lab_trend_preserves_intermediate_repeated_and_same_time_abnormalities():
+    """MDT-SIMPLIFY-01-R2 P1-3：中间异常绝不因更极端值被静默丢弃；超长反复异常显式声明省略与异常次数且保留全量引用。"""
+    # 1. Codex 反例：08:00 96% -> 10:00 88%(L) -> 12:00 98% -> 14:00 85%(L) -> 16:00 100%
+    spo2_rows = [
+        _lab("s1", "氧饱和度", "96", "%", "2026-07-15T08:00:00", abn="", ref="95-98"),
+        _lab("s2", "氧饱和度", "88", "%", "2026-07-15T10:00:00", abn="L", ref="95-98"),
+        _lab("s3", "氧饱和度", "98", "%", "2026-07-15T12:00:00", abn="", ref="95-98"),
+        _lab("s4", "氧饱和度", "85", "%", "2026-07-15T14:00:00", abn="L", ref="95-98"),
+        _lab("s5", "氧饱和度", "100", "%", "2026-07-15T16:00:00", abn="", ref="95-98"),
+    ]
+    sources = SourceSet({"lab": "present", "exam": "empty", "drug_order": "empty"}, labs=spo2_rows, exams=[], orders=[], binding_key="syn")
+    tables = direct_tables(sources)
+    cards = build_lab_trend_cards(tables["labs"])
+    assert len(cards) == 1
+    assert "10:00 88%" in cards[0]["text"] and "14:00 85%" in cards[0]["text"]
+    assert "L02" in cards[0]["fact_ids"] and "L04" in cards[0]["fact_ids"]
+    snap = build_snapshot([], {"admission_datetime": "2026-07-15 07:00:00"}, now=datetime(2026, 7, 16))
+    checked = validate_draft(
+        {
+            "key_findings": [
+                {"block_id": "b-ok", "text": cards[0]["text"], "inferred": False, "fact_ids": cards[0]["fact_ids"]},
+                # 篡改丢掉 10:00 88% 必须被拦截（不再判 data_consistent）
+                {"block_id": "b-drop", "text": "2026-07-15 08:00 氧饱和度 96%，2026-07-15 14:00 85%，2026-07-15 16:00 100%（参考95-98）", "inferred": False, "fact_ids": cards[0]["fact_ids"]},
+            ]
+        },
+        snapshot=snap,
+        sources=sources,
+        facts=[],
+        nominations={"anomalies": [], "rules": []},
+    )
+    assert checked["key_findings"][0]["review_status"] == "data_consistent"
+    assert checked["key_findings"][1]["review_status"] != "data_consistent"
+
+    # 2. 多次反复异常超出 6 点：必须显式声明省略与异常次数，保留全部异常 fact_ids，并通过标准投影核验
+    many_rows = [
+        _lab(f"m{i}", "氧饱和度", str(val), "%", f"2026-07-15T{8+i:02d}:00:00", abn=("L" if val < 95 else ""), ref="95-98")
+        for i, val in enumerate([96, 89, 97, 87, 96, 86, 98, 84, 90, 99])
+    ]
+    # 同时加入同时间不同值 & 不同单位，验证互不覆盖、互不合并
+    same_time_diff_val = [
+        _lab("st1", "钾测定", "3.1", "mmol/L", "2026-07-15T08:00:00", abn="L", ref="3.5-5.3"),
+        _lab("st2", "钾测定", "3.4", "mmol/L", "2026-07-15T08:00:00", abn="L", ref="3.5-5.3"),
+        _lab("du1", "D-二聚体", "1.2", "mg/L", "2026-07-15T08:00:00", abn="H", ref="0-0.5"),
+        _lab("du2", "D-二聚体", "2400", "ng/mL", "2026-07-15T09:00:00", abn="H", ref="0-500"),
+    ]
+    sources2 = SourceSet({"lab": "present", "exam": "empty", "drug_order": "empty"}, labs=many_rows + same_time_diff_val, exams=[], orders=[], binding_key="syn")
+    tables2 = direct_tables(sources2)
+    cards2 = build_lab_trend_cards(tables2["labs"])
+    spo2_card = next(c for c in cards2 if c["metric"] == "氧饱和度")
+    assert "5次异常" in spo2_card["text"] and "略去" in spo2_card["text"] and "完整依据见引用" in spo2_card["text"]
+    # 5 个异常点（L02,L04,L06,L08,L09）必须全部在 fact_ids 中可追溯
+    for abn_fid in ("L02", "L04", "L06", "L08", "L09"):
+        assert abn_fid in spo2_card["fact_ids"]
+    checked2 = validate_draft(
+        {"key_findings": [{"block_id": "b-sum", "text": spo2_card["text"], "inferred": False, "fact_ids": spo2_card["fact_ids"]}]},
+        snapshot=snap,
+        sources=sources2,
+        facts=[],
+        nominations={"anomalies": [], "rules": []},
+    )
+    assert checked2["key_findings"][0]["review_status"] == "data_consistent"
+    # 同时间不同值全部保留
+    k_card = next(c for c in cards2 if c["metric"] == "钾测定")
+    assert "3.1mmol/L" in k_card["text"] and "3.4mmol/L" in k_card["text"]
+    # 不同单位分卡不合并
+    dd_cards = [c for c in cards2 if c["metric"] == "D-二聚体"]
+    assert len(dd_cards) == 2
+
+
+def test_p1_4_compound_diagnoses_coverage_and_semantic_distinction():
+    """MDT-SIMPLIFY-01-R2 P1-4：已用 fact_id 与尾部带分号的复合诊断必须先拆分再按语义签名逐项判重，绝不漏诊。"""
+    from app.services.mdt_material.draft import assemble
+
+    def _run_assemble(model_dx, facts):
+        raw = {
+            "title": {"text": "高血压病讨论", "fact_ids": ["F001"]},
+            "summary": [{"text": "高血压病", "fact_ids": ["F001"]}],
+            "course": [{"text": "入院", "fact_ids": ["F001"]}],
+            "key_findings": [{"text": "血压高", "fact_ids": ["F001"]}],
+            "diagnoses": model_dx,
+            "treatment": [{"text": "降压", "fact_ids": ["F001"]}],
+            "prior_consults": [],
+            "issues": [{"point_index": 1, "conflict": {"text": "评估", "fact_ids": ["F001"]}, "evidence": [{"text": "高血压病", "fact_ids": ["F001"]}], "ask_departments": []}],
+            "dept_focus": [],
+            "rule_hints": [],
+            "extra_hints": [],
+        }
+        return assemble(raw, {"discussion_points": [{"text": "讨论"}], "departments": []}, {"rules": [], "anomalies": []}, {}, facts)["diagnoses"]
+
+    # 反例一：同 fact_id 内多个诊断（模型只取了第一个）
+    out1 = _run_assemble([{"text": "高血压病", "fact_ids": ["F001"]}], [{"fact_id": "F001", "category": "诊断", "quote": "高血压病；糖尿病"}])
+    assert [(d["text"], d["fact_ids"]) for d in out1] == [("高血压病", ["F001"]), ("糖尿病", ["F001"])]
+
+    # 反例二：尾部分号（高血压病；糖尿病；）绝不被误判残片整条丢弃
+    out2 = _run_assemble(
+        [{"text": "高血压病", "fact_ids": ["F001"]}],
+        [
+            {"fact_id": "F001", "category": "诊断", "quote": "高血压病"},
+            {"fact_id": "F002", "category": "诊断", "quote": "高血压病；糖尿病；"},
+        ],
+    )
+    assert [(d["text"], d["fact_ids"]) for d in out2] == [("高血压病", ["F001"]), ("糖尿病", ["F002"])]
+
+    # 语义区分：确诊 vs 待排、现病 vs 既往、肯定 vs 否定、普通 vs 带限定条件、两位数编号
+    out3 = _run_assemble(
+        [{"text": "高血压病", "fact_ids": ["F001"]}],
+        [
+            {"fact_id": "F001", "category": "诊断", "quote": "1.高血压病"},
+            {"fact_id": "F002", "category": "诊断", "quote": "高血压病？"},
+            {"fact_id": "F003", "category": "诊断", "quote": "既往高血压病史"},
+            {"fact_id": "F004", "category": "诊断", "quote": "无高血压病史"},
+            {"fact_id": "F005", "category": "诊断", "quote": "高血压病3级（极高危）"},
+            {"fact_id": "F006", "category": "诊断", "quote": "11.高脂血症 12.轻度贫血"},
+        ],
+    )
+    texts3 = [d["text"] for d in out3]
+    assert "高血压病" in texts3
+    assert "高血压病？" in texts3
+    assert "既往高血压病史" in texts3
+    assert "无高血压病史" in texts3
+    assert "高血压病3级（极高危）" in texts3
+    assert any("高脂血症" in t for t in texts3) and any("12.轻度贫血" in t or "轻度贫血" in t for t in texts3)
+    # 编号不同但语义完全相同的“1.高血压病”与“高血压病”不重复出现
+    assert sum(1 for t in texts3 if t in {"高血压病", "1.高血压病"}) == 1
