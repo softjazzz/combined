@@ -20,17 +20,10 @@ _HEADINGS = (
 
 
 _INLINE_DELIMITERS = frozenset(" \t\u3000\r\n。；;！？!?，,、：:.-—/）)]】")
+_SENTENCE_BOUNDARY_CHARS = frozenset("\r\n。；;！？!?")
 _OPENING_WRAPPER_CHARS = frozenset("“\"‘'「『（(")
-_PROSE_LEADIN_PREFIXES = (
-    "结合", "参考", "详见", "追问", "补充", "复核", "核对", "查阅", "引用", "引述",
-    "转抄", "抄录", "复制", "修改", "修正", "提及", "提到", "关于", "针对", "对于",
-    "上述", "按照", "根据", "依据", "符合", "支持", "考虑", "拟定", "制定", "调整",
-    "继续", "完善", "复查", "相关", "各项", "必要", "患者", "病人", "患儿",
-    "入院记录", "首次病程", "病程记录", "出院记录", "原记录", "前记录",
-    "原", "该", "其", "此", "无", "有", "查", "行", "示", "见", "问", "写", "述",
-    "的", "与", "和", "及", "并", "或", "在", "对", "将", "把", "从", "由", "为", "是", "非",
-)
-_QUOTE_PAIRS = (("“", "”"), ("「", "」"), ("『", "』"))
+_QUOTE_PAIRS = (("“", "”"), ("‘", "’"), ("「", "」"), ("『", "』"))
+_CLAUSE_PAREN_PAIRS = (("（", "）"), ("(", ")"))
 _INLINE_NUMBERING = (
     r"(?:(?:[一二三四五六七八九十]+|[1-9]\d?)[、.．][ \t\u3000]*"
     r"|[（(](?:[一二三四五六七八九十]+|[1-9]\d?)[)）][ \t\u3000]*)"
@@ -41,7 +34,8 @@ def _section_pattern(headings: tuple[str, ...]) -> re.Pattern[str]:
     ordered = tuple(sorted(dict.fromkeys(headings), key=len, reverse=True))
     labels = "|".join(map(re.escape, ordered))
     # 分支1：独立成行标题（行首可带中文/数字序号与方括号，冒号可选，或行尾独立成行）；
-    # 分支2：行内显式冒号/方括号标题（兼容单行无换行文书、全半角空格、Tab、标点、连续文本及“：:”连用冒号）。
+    # 分支2：显式方括号标题（【标题】）；
+    # 分支3：行内显式冒号标题（兼容单行无换行文书、空格/全角空格/Tab/标点分隔及“：:”连用冒号）。
     return re.compile(
         rf"(?:^|[\n\r])[ \t\u3000]*(?:{_INLINE_NUMBERING})?"
         rf"[【\[]?(?P<line_label>{labels})[】\]]?[ \t\u3000]*(?:[:：]+|(?=[\r\n]|$))[ \t\u3000]*"
@@ -51,6 +45,7 @@ def _section_pattern(headings: tuple[str, ...]) -> re.Pattern[str]:
 
 
 def _inside_unclosed_quote(prefix: str) -> bool:
+    """检查当前位置是否位于未闭合引号范围（含跨行引号），避免引用片段误升格为本次栏目。"""
     for left, right in _QUOTE_PAIRS:
         last_open = prefix.rfind(left)
         if last_open >= 0 and last_open > prefix.rfind(right):
@@ -60,43 +55,62 @@ def _inside_unclosed_quote(prefix: str) -> bool:
     return False
 
 
-def _is_valid_inline_heading(text: str, match: re.Match[str]) -> bool:
-    """过滤正文自然提及、引号内引用及上级医师引述的伪栏目，仅放行明确结构边界。"""
+def _inside_local_parenthesis(prefix: str) -> bool:
+    """检查当前句内是否位于未闭合括号中（按句末/换行重置，避免历史错配括号误杀后续栏目）。"""
+    tail = re.split(r"[\r\n。；;！？!?]", prefix)[-1]
+    for left, right in _CLAUSE_PAREN_PAIRS:
+        last_open = tail.rfind(left)
+        if last_open >= 0 and last_open > tail.rfind(right):
+            return True
+    return False
+
+
+def _colon_preceded_by_valid_boundary(before_colons: str, headings: tuple[str, ...]) -> bool:
+    """冒号紧邻行内标题前时，仅当冒号前为文首、句末标点或已识别的空壳标准标题才视为顶层栏目。
+
+    若冒号前为任意未识别正文/外层标题（如“某外层标签：现病史：...”），则当前标题属于该外层标签值内部的嵌套子标题，
+    绝不作为本次文书的顶层栏目提取。
+    """
+    stripped = before_colons.rstrip(" \t\u3000")
+    if not stripped:
+        return True
+    if stripped[-1] in _SENTENCE_BOUNDARY_CHARS:
+        return True
+    # 兼容客户医院“入院诊断:初步诊断：...”及空主诉“主诉：  现病史：...”等已识别空壳标准标题紧邻下一标准标题。
+    for heading in headings:
+        if stripped.endswith(heading):
+            head_start = len(stripped) - len(heading)
+            if head_start == 0 or stripped[head_start - 1] in _INLINE_DELIMITERS or stripped[head_start - 1] in "【[":
+                return True
+    return False
+
+
+def _is_valid_heading_match(text: str, match: re.Match[str], headings: tuple[str, ...]) -> bool:
+    """纯文书结构边界校验（零关键词黑名单）：过滤引号内、括号内、无分隔粘连与外层非标准标题嵌套。"""
+    start = match.start()
+    prefix = text[:start]
+    # 1. 引号范围（含跨行引号）内部一律不得提取为本次文书栏目，即使在引号内独立成行。
+    if _inside_unclosed_quote(prefix):
+        return False
     if match.group("line_label") is not None:
         return True
-    start = match.start()
     if start == 0:
         return True
-    prefix = text[:start]
-    if _inside_unclosed_quote(prefix):
+    if _inside_local_parenthesis(prefix):
         return False
     prev_char = text[start - 1]
     if prev_char in _OPENING_WRAPPER_CHARS:
         return False
     if match.group("inline_bracket") is not None:
         return True
-    label = match.group("inline_label") or ""
-    # 检查跳过前导分隔符前是否紧跟引用/引述前导语（如“引用入院记录：现病史：”）。
+    # 2. 行内冒号标题必须存在明确前导结构分隔符，拒绝紧贴普通中文正文粘连（如“结合现病史：”“完善辅助检查：”）。
+    if prev_char not in _INLINE_DELIMITERS:
+        return False
+    # 3. 若紧邻前导非空字符为冒号，须确认该冒号并非外层非标准标题的值起始冒号（嵌套结构防误提）。
     stripped_prefix = prefix.rstrip(" \t\u3000")
-    if prev_char in _INLINE_DELIMITERS:
-        # 仅在紧邻前导标点为冒号或逗号时防“引用入院记录：现病史：”这类显式引述。
-        before_delim = stripped_prefix.rstrip("：:，,、 \t\u3000")
-        if (
-            stripped_prefix
-            and stripped_prefix[-1] in "：:，,"
-            and any(
-                before_delim.endswith(lead)
-                for lead in ("引用", "引述", "转抄", "抄录", "复制", "引用入院记录", "引述入院记录", "详见入院记录", "参考入院记录")
-            )
-        ):
-            return False
-        return True
-    # 连续无空格、无标点场景（如“可靠程度可靠现病史：”）：拒绝紧跟正文动词/修饰词或通用短语误切。
-    if any(prefix.endswith(lead) for lead in _PROSE_LEADIN_PREFIXES):
-        return False
-    # 非核心单行连续分节的高歧义泛词在无任何分隔符时保持保守，避免正文“查体正常辅助检查：...”或“修改诊断依据：...”误截。
-    if label in {"辅助检查", "体格检查", "诊断依据", "诊疗计划", "治疗计划", "出院指导", "随访计划"}:
-        return False
+    if stripped_prefix and stripped_prefix[-1] in ":：":
+        before_colons = stripped_prefix.rstrip(":： \t\u3000")
+        return _colon_preceded_by_valid_boundary(before_colons, headings)
     return True
 
 
@@ -137,8 +151,9 @@ def explicit_sections(
         parser = _Text()
         parser.feed(value)
         text = "".join(parser.parts)
-    pattern = _section_pattern(_HEADINGS + additional_headings) if additional_headings else _SECTION
-    matches = [m for m in pattern.finditer(text) if _is_valid_inline_heading(text, m)]
+    active_headings = _HEADINGS + additional_headings if additional_headings else _HEADINGS
+    pattern = _section_pattern(active_headings) if additional_headings else _SECTION
+    matches = [m for m in pattern.finditer(text) if _is_valid_heading_match(text, m, active_headings)]
     return tuple(
         (
             m.group("line_label") or m.group("bracket_label") or m.group("inline_label"),

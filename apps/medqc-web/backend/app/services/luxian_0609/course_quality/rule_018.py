@@ -14,7 +14,6 @@ from ..structured_output import structured_output_kwargs, supports_strict_json_s
 from .shared import (
     clean_text as _clean,
     response_json_payload as _response_json_payload,
-    row_text as _row_text,
     source_rows as _source_rows,
 )
 
@@ -51,7 +50,6 @@ LX018_DIAGNOSTIC_REASON_DIMENSIONS = frozenset(
     }
 )
 
-_COMPLAINT_VALUE_PATTERN = re.compile(r"主诉\s*[:：]+\s*([^；;。\r\n]{1,160})")
 _ADMISSION_FIRST_DIAGNOSIS_TYPES = frozenset({"初步诊断", "入院诊断"})
 _EXPLICIT_MAIN_DIAGNOSIS_VALUES = frozenset({"是", "true", "1", "yes", "y", "主诊断"})
 _DIAGNOSIS_TYPE_SEPARATOR_PATTERN = re.compile(r"[\s/／,，、;；+＋|｜]+")
@@ -102,24 +100,30 @@ def _lx018_criteria() -> tuple[RuleCriterionContract, RuleCriterionContract]:
 
 
 def _lx018_complaint_text(documents: Mapping[str, Any]) -> str:
+    """统一主诉提取入口：结构化主诉优先，正文仅采信统一栏目解析器的唯一非空主诉栏目。"""
     for row in _source_rows(documents, "admission_record"):
         complaint = _clean(row.get("chief_complaint") or row.get("complaint"))
         if complaint:
             return complaint
-        record_content = row.get("record_content")
-        if isinstance(record_content, str) and record_content.strip():
-            sections = [
-                _clean(text)
-                for label, text in explicit_sections(record_content)
-                if label == "主诉" and _clean(text)
-            ]
-            if len(sections) == 1:
-                return sections[0].rstrip("。；;").strip()
-            if len(sections) > 1:
-                return ""
-        match = _COMPLAINT_VALUE_PATTERN.search(_row_text(row))
-        if match:
-            return _clean(match.group(1))
+        raw_body = next(
+            (
+                value
+                for key in ("record_content", "content", "assembled_text", "raw_text")
+                if isinstance((value := row.get(key)), str) and value.strip()
+            ),
+            "",
+        )
+        if not raw_body:
+            continue
+        matched = [
+            _clean(text).rstrip("。；;").strip()
+            for label, text in explicit_sections(raw_body)
+            if label == "主诉"
+        ]
+        # 主诉栏目缺失、为空、位于引用/嵌套结构或重复出现时一律返回空串，不再用旧正则扫全文。
+        if len(matched) == 1 and matched[0]:
+            return matched[0]
+        return ""
     return ""
 
 
