@@ -102,6 +102,7 @@ jobs:
           sudo --preserve-env=TEST_PYTHON unshare --net bash -euo pipefail <<'NET'
           ip link set lo up
           runuser -u "$SUDO_USER" -- env TEST_PYTHON="$TEST_PYTHON" bash -euo pipefail <<'TEST'
+          umask 077
           export MEDQC_TEST_PG_BIN=/usr/lib/postgresql/16/bin MEDQC_TEST_PG_MAJOR=16
           export PYTHONPATH="$PWD/src:$PWD/tools" MEDQC_REVIEW_SRC="$PWD/src"
           export MEDQC_PG_DRIVER=psycopg2 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1

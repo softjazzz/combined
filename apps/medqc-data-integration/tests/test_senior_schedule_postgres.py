@@ -66,7 +66,7 @@ def test_real_publish_and_index_removal_reconcile_existing_senior_rows(installed
             return super().query(spec, arguments)
 
     cache = PipelineBinding(
-        SimpleNamespace(adapter="synthetic"),
+        SimpleNamespace(adapter="synthetic", host="127.0.0.1", port=1, namespace="test", user="synthetic"),
         binding.ingest,
         binding.cdm,
         delivery_revision="synthetic-v1",

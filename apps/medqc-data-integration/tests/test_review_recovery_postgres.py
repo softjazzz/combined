@@ -120,7 +120,7 @@ def test_cli_double_replay(databases, tmp_path, monkeypatch):  # noqa: F811
         services.catalog,
         {
             profile: PipelineBinding(
-                SimpleNamespace(adapter="synthetic"),
+                SimpleNamespace(adapter="synthetic", host="127.0.0.1", port=1, namespace="test", user="synthetic"),
                 ingest,
                 cdm,
                 delivery_revision="discharge-time-v1",

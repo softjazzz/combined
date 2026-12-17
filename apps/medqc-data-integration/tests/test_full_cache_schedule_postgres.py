@@ -216,7 +216,7 @@ def schedule_runner(queue, catalog, binding, files, source_factory):
             catalog,
             {
                 PROFILE: PipelineBinding(
-                    SimpleNamespace(adapter="synthetic"),
+                    SimpleNamespace(adapter="synthetic", host="127.0.0.1", port=1, namespace="test", user="synthetic"),
                     binding.ingest,
                     binding.cdm,
                     delivery_revision="SYNTHETIC_CACHE",
