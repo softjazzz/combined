@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import re
 from html.parser import HTMLParser
 from typing import Any, Mapping, Sequence
@@ -19,30 +20,58 @@ _HEADINGS = (
 )
 
 
-_INLINE_DELIMITERS = frozenset(" \t\u3000\r\n。；;！？!?，,、：:.-—/）)]】")
+# 仅允许水平排版空白（半角空格、Tab、全角空格、HTML 不换行空格），禁止跨行拼接标题。
+_HORIZ_SPACE_CHARS = " \t\u3000\u00a0"
+_HORIZ_SPACE = r"[ \t\u3000\u00a0]"
+_HORIZ_SPACE_RE = re.compile(rf"{_HORIZ_SPACE}+")
+_INLINE_DELIMITERS = frozenset(f"{_HORIZ_SPACE_CHARS}\r\n。；;！？!?，,、：:.-—/）)]】")
 _SENTENCE_BOUNDARY_CHARS = frozenset("\r\n。；;！？!?")
 _OPENING_WRAPPER_CHARS = frozenset("“\"‘'「『（(")
 _QUOTE_PAIRS = (("“", "”"), ("‘", "’"), ("「", "」"), ("『", "』"))
 _CLAUSE_PAREN_PAIRS = (("（", "）"), ("(", ")"))
 _INLINE_NUMBERING = (
-    r"(?:(?:[一二三四五六七八九十]+|[1-9]\d?)[、.．][ \t\u3000]*"
-    r"|[（(](?:[一二三四五六七八九十]+|[1-9]\d?)[)）][ \t\u3000]*)"
+    rf"(?:(?:[一二三四五六七八九十]+|[1-9]\d?)[、.．]{_HORIZ_SPACE}*"
+    rf"|[（(](?:[一二三四五六七八九十]+|[1-9]\d?)[)）]{_HORIZ_SPACE}*)"
 )
 
 
-def _section_pattern(headings: tuple[str, ...]) -> re.Pattern[str]:
-    ordered = tuple(sorted(dict.fromkeys(headings), key=len, reverse=True))
-    labels = "|".join(map(re.escape, ordered))
+def _compact_heading_key(label: str) -> str:
+    """去除候选标题内部水平空白，得到标准栏目键；绝不作用于文书正文。"""
+    return _HORIZ_SPACE_RE.sub("", label)
+
+
+def _spaced_heading_regex(label: str) -> str:
+    """为单个标准栏目生成允许字间水平空白的线性匹配子式（字符与空白互斥，无回溯膨胀）。"""
+    compact = _compact_heading_key(label)
+    return f"{_HORIZ_SPACE}*".join(re.escape(ch) for ch in compact)
+
+
+@lru_cache(maxsize=64)
+def _compiled_section_spec(
+    headings: tuple[str, ...],
+) -> tuple[re.Pattern[str], Mapping[str, str]]:
+    canonical_by_compact: dict[str, str] = {}
+    for heading in headings:
+        compact = _compact_heading_key(heading)
+        if compact and compact not in canonical_by_compact:
+            canonical_by_compact[compact] = heading
+    ordered = tuple(sorted(canonical_by_compact.values(), key=lambda item: len(_compact_heading_key(item)), reverse=True))
+    labels = "|".join(_spaced_heading_regex(item) for item in ordered)
     # 三个候选分支仅负责定位候选标题与实际标题起点（*_token），不在此做归属放行：
     # 分支1：独立成行标题（行首可带中文/数字序号与方括号，冒号可选，或行尾独立成行）；
-    # 分支2：显式方括号标题（【标题】/[标题]）；
-    # 分支3：行内显式冒号标题（兼容单行无换行文书、空格/全角空格/Tab/标点分隔及“：:”连用冒号）。
-    return re.compile(
-        rf"(?:^|[\n\r])[ \t\u3000]*(?P<line_token>(?:{_INLINE_NUMBERING})?"
-        rf"[【\[]?(?P<line_label>{labels})[】\]]?[ \t\u3000]*(?:[:：]+|(?=[\r\n]|$)))[ \t\u3000]*"
-        rf"|(?P<bracket_token>(?:{_INLINE_NUMBERING})?[【\[](?P<bracket_label>{labels})[】\]][ \t\u3000]*[:：]*)[ \t\u3000]*"
-        rf"|(?P<inline_token>(?:{_INLINE_NUMBERING})?(?P<inline_label>{labels})[ \t\u3000]*[:：]+)[ \t\u3000]*"
+    # 分支2：显式方括号标题（【标题】/[标题]，允许括号内侧及字间水平空白）；
+    # 分支3：行内显式冒号标题（兼容单行无换行文书、字间水平空白、标点分隔及“：:”连用冒号）。
+    pattern = re.compile(
+        rf"(?:^|[\n\r]){_HORIZ_SPACE}*(?P<line_token>(?:{_INLINE_NUMBERING})?"
+        rf"[【\[]?(?P<line_label>{labels})[】\]]?{_HORIZ_SPACE}*(?:[:：]+|(?=[\r\n]|$))){_HORIZ_SPACE}*"
+        rf"|(?P<bracket_token>(?:{_INLINE_NUMBERING})?[【\[]{_HORIZ_SPACE}*(?P<bracket_label>{labels}){_HORIZ_SPACE}*[】\]]{_HORIZ_SPACE}*[:：]*){_HORIZ_SPACE}*"
+        rf"|(?P<inline_token>(?:{_INLINE_NUMBERING})?(?P<inline_label>{labels}){_HORIZ_SPACE}*[:：]+){_HORIZ_SPACE}*"
     )
+    return pattern, canonical_by_compact
+
+
+def _section_pattern(headings: tuple[str, ...]) -> re.Pattern[str]:
+    return _compiled_section_spec(headings)[0]
 
 
 def _heading_token_start(match: re.Match[str]) -> int:
@@ -54,86 +83,195 @@ def _heading_token_start(match: re.Match[str]) -> int:
     return match.start()
 
 
-def _heading_label(match: re.Match[str]) -> str:
-    return match.group("line_label") or match.group("bracket_label") or match.group("inline_label") or ""
+def _heading_label(
+    match: re.Match[str],
+    canonical_by_compact: Mapping[str, str] | None = None,
+) -> str:
+    raw = match.group("line_label") or match.group("bracket_label") or match.group("inline_label") or ""
+    compact = _compact_heading_key(raw)
+    if canonical_by_compact is not None:
+        return canonical_by_compact.get(compact, compact)
+    return compact
 
 
-def _inside_unclosed_quote(prefix: str) -> bool:
-    """检查当前位置是否位于未闭合引号范围（含跨行引号），避免引用片段误升格为本次栏目。"""
+_QUOTE_CHARS = tuple(ch for pair in _QUOTE_PAIRS for ch in pair)
+_PAREN_TOKEN_RE = re.compile(r"[（）()]")
+
+
+def _closed_parenthesis_spans(text: str) -> tuple[tuple[int, int], ...]:
+    """按中英文括号配对栈提取已显式闭合的括号区间（线性单遍扫描，合并嵌套重叠区间）。
+
+    - 仅已配对闭合的括号（含跨句/跨行多栏目引用）形成跨句屏蔽区间；
+    - 单个未闭合异常括号不入区间，改由句内局部保护处理，避免废弃整篇文书其余有效内容。
+    """
+    stacks: dict[str, list[int]] = {"（": [], "(": []}
+    close_to_open = {"）": "（", ")": "("}
+    raw_spans: list[tuple[int, int]] = []
+    for match in _PAREN_TOKEN_RE.finditer(text):
+        ch = match.group(0)
+        if ch in stacks:
+            stacks[ch].append(match.start())
+        else:
+            stack = stacks[close_to_open[ch]]
+            if stack:
+                raw_spans.append((stack.pop(), match.start()))
+    if not raw_spans:
+        return ()
+    raw_spans.sort()
+    merged: list[tuple[int, int]] = [raw_spans[0]]
+    for start, end in raw_spans[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end:
+            if end > prev_end:
+                merged[-1] = (prev_start, end)
+        else:
+            merged.append((start, end))
+    return tuple(merged)
+
+
+def _in_closed_span(
+    pos: int,
+    spans: Sequence[tuple[int, int]],
+    start_idx: int = 0,
+) -> tuple[bool, int]:
+    """判断 pos 是否严格位于已闭合区间内部（open < pos < close），不误伤 (1)标题/（一）标题。"""
+    idx = start_idx
+    count = len(spans)
+    while idx < count and spans[idx][1] <= pos:
+        idx += 1
+    return (idx < count and spans[idx][0] < pos < spans[idx][1]), idx
+
+
+def _inside_unclosed_quote(
+    text: str,
+    pos: int,
+    *,
+    last_quote_pos: Mapping[str, int] | None = None,
+    ascii_quote_count: int | None = None,
+) -> bool:
+    """检查 pos 位置是否位于未闭合引号范围（含跨行引号），支持增量位置表避免长文回扫。"""
     for left, right in _QUOTE_PAIRS:
-        last_open = prefix.rfind(left)
-        if last_open >= 0 and last_open > prefix.rfind(right):
+        if last_quote_pos is not None:
+            last_open, last_close = last_quote_pos[left], last_quote_pos[right]
+        else:
+            last_open, last_close = text.rfind(left, 0, pos), text.rfind(right, 0, pos)
+        if last_open >= 0 and last_open > last_close:
             return True
-    if prefix.count('"') % 2 == 1:
-        return True
-    return False
+    count = text.count('"', 0, pos) if ascii_quote_count is None else ascii_quote_count
+    return count % 2 == 1
 
 
-def _inside_local_parenthesis(prefix: str) -> bool:
-    """检查当前句内是否位于未闭合括号中（按句末/换行重置，避免历史错配括号误杀后续栏目）。"""
-    tail = re.split(r"[\r\n。；;！？!?]", prefix)[-1]
+def _inside_local_parenthesis(
+    text: str,
+    pos: int,
+    *,
+    clause_start: int | None = None,
+) -> bool:
+    """检查当前句内是否位于未闭合括号中（供孤立异常括号的局部保护，零拷贝定位句界）。"""
+    if clause_start is None:
+        clause_start = max((text.rfind(ch, 0, pos) for ch in _SENTENCE_BOUNDARY_CHARS), default=-1) + 1
     for left, right in _CLAUSE_PAREN_PAIRS:
-        last_open = tail.rfind(left)
-        if last_open >= 0 and last_open > tail.rfind(right):
+        last_open = text.rfind(left, clause_start, pos)
+        if last_open >= 0 and last_open > text.rfind(right, clause_start, pos):
             return True
     return False
+
+
+def _rstrip_index(text: str, end: int, chars: str) -> int:
+    """返回跳过 text[:end] 尾部 chars 后的结束索引，零拷贝。"""
+    idx = end
+    while idx > 0 and text[idx - 1] in chars:
+        idx -= 1
+    return idx
 
 
 def _colon_preceded_by_valid_boundary(
     text: str,
-    before_colons: str,
+    before_colons_end: int,
     token_start: int,
     prev_match: re.Match[str] | None,
 ) -> bool:
-    """冒号紧邻候选标题前（允许冒号后空格/Tab/全角空格/换行）时的外层嵌套归属校验。
+    """冒号紧邻候选标题前（允许冒号后水平空白/换行）时的外层嵌套归属校验。
 
     仅当冒号前为文首、句末标点或紧邻已生效的空壳标准栏目时才视为合法顶层栏目；
     若冒号前为任意未识别外层标签（无论后续标题是否带方括号、编号或换行），均判定为嵌套子标题并拒绝。
     """
-    stripped = before_colons.rstrip(" \t\u3000\r\n")
-    if not stripped:
+    stripped_end = _rstrip_index(text, before_colons_end, f"{_HORIZ_SPACE_CHARS}\r\n")
+    if stripped_end == 0:
         return True
-    if stripped[-1] in _SENTENCE_BOUNDARY_CHARS:
+    if text[stripped_end - 1] in _SENTENCE_BOUNDARY_CHARS:
         return True
-    if prev_match is not None and not text[prev_match.end():token_start].strip(":： \t\u3000\r\n"):
+    if prev_match is not None and not text[prev_match.end():token_start].strip(f":：{_HORIZ_SPACE_CHARS}\r\n"):
         return True
     return False
+
+
+def _classify_heading_match(
+    text: str,
+    match: re.Match[str],
+    prev_match: re.Match[str] | None,
+    *,
+    last_quote_pos: Mapping[str, int] | None = None,
+    ascii_quote_count: int | None = None,
+    clause_start: int | None = None,
+    in_closed_paren: bool | None = None,
+) -> str:
+    """统一纯文书结构边界分类（零关键词黑名单），返回 valid / outer_colon_nested / rejected。
+
+    固定顺序：确定标题起点 -> 统一检查引号/闭合括号与句内括号/外层冒号嵌套归属 -> 校验格式与前导结构边界。
+    """
+    token_start = _heading_token_start(match)
+
+    # 1. 统一检查引号范围与括号范围（闭合括号支持跨句/跨行多栏目，孤立异常括号仅作用于当前句内）。
+    if _inside_unclosed_quote(
+        text, token_start, last_quote_pos=last_quote_pos, ascii_quote_count=ascii_quote_count,
+    ):
+        return "rejected"
+    if in_closed_paren is None:
+        in_closed_paren, _ = _in_closed_span(token_start, _closed_parenthesis_spans(text))
+    if in_closed_paren or _inside_local_parenthesis(text, token_start, clause_start=clause_start):
+        return "rejected"
+
+    # 2. 统一检查开引号/开括号紧邻与外层冒号嵌套归属（穿透水平空白与换行，绝不因换行或方括号绕过）。
+    stripped_end = _rstrip_index(text, token_start, f"{_HORIZ_SPACE_CHARS}\r\n")
+    if stripped_end > 0 and text[stripped_end - 1] in _OPENING_WRAPPER_CHARS:
+        return "rejected"
+    if stripped_end > 0 and text[stripped_end - 1] in ":：":
+        before_colons_end = _rstrip_index(text, stripped_end, f":：{_HORIZ_SPACE_CHARS}")
+        if not _colon_preceded_by_valid_boundary(text, before_colons_end, token_start, prev_match):
+            return "outer_colon_nested"
+
+    # 3. 独立成行、位于文首或显式方括号标题均具备明确结构标记；普通行内冒号标题须有显式前导分隔符（防正文粘连）。
+    if match.group("line_label") is not None or token_start == 0 or match.group("bracket_label") is not None:
+        return "valid"
+    return "valid" if text[token_start - 1] in _INLINE_DELIMITERS else "rejected"
 
 
 def _is_valid_heading_match(
     text: str,
     match: re.Match[str],
     prev_match: re.Match[str] | None,
+    *,
+    last_quote_pos: Mapping[str, int] | None = None,
+    ascii_quote_count: int | None = None,
+    clause_start: int | None = None,
+    in_closed_paren: bool | None = None,
 ) -> bool:
-    """统一纯文书结构边界校验（零关键词黑名单），覆盖独立行、方括号、行内与编号全部候选格式。
-
-    固定顺序：确定标题起点 -> 统一检查引号/括号/外层冒号嵌套归属 -> 校验格式与前导结构边界。
-    """
-    token_start = _heading_token_start(match)
-    prefix = text[:token_start]
-
-    # 1. 统一检查引用范围与句内括号范围（所有候选格式一视同仁）。
-    if _inside_unclosed_quote(prefix):
-        return False
-    if _inside_local_parenthesis(prefix):
-        return False
-
-    # 2. 统一检查开引号/开括号紧邻与外层冒号嵌套归属（穿透空格、全角空格、Tab 与换行，绝不因换行或方括号绕过）。
-    stripped_all = prefix.rstrip(" \t\u3000\r\n")
-    if stripped_all and stripped_all[-1] in _OPENING_WRAPPER_CHARS:
-        return False
-    if stripped_all and stripped_all[-1] in ":：":
-        before_colons = stripped_all.rstrip(":： \t\u3000")
-        if not _colon_preceded_by_valid_boundary(text, before_colons, token_start, prev_match):
-            return False
-
-    # 3. 独立成行、位于文首或显式方括号标题均具备明确结构标记；普通行内冒号标题须有显式前导分隔符（防正文粘连）。
-    if match.group("line_label") is not None or token_start == 0 or match.group("bracket_label") is not None:
-        return True
-    return text[token_start - 1] in _INLINE_DELIMITERS
+    return (
+        _classify_heading_match(
+            text,
+            match,
+            prev_match,
+            last_quote_pos=last_quote_pos,
+            ascii_quote_count=ascii_quote_count,
+            clause_start=clause_start,
+            in_closed_paren=in_closed_paren,
+        )
+        == "valid"
+    )
 
 
-_SECTION = _section_pattern(_HEADINGS)
+_SECTION, _DEFAULT_CANONICAL_HEADINGS = _compiled_section_spec(_HEADINGS)
 _NUMBERED = re.compile(r"(?:^|[\n\r；;]|\s)(?P<number>[1-9]\d{0,2})[、.．)](?!\d)\s*")
 
 
@@ -170,15 +308,59 @@ def explicit_sections(
         parser = _Text()
         parser.feed(value)
         text = "".join(parser.parts)
-    active_headings = _HEADINGS + additional_headings if additional_headings else _HEADINGS
-    pattern = _section_pattern(active_headings) if additional_headings else _SECTION
+    if additional_headings:
+        pattern, canonical_map = _compiled_section_spec(_HEADINGS + additional_headings)
+    else:
+        pattern, canonical_map = _SECTION, _DEFAULT_CANONICAL_HEADINGS
     matches: list[re.Match[str]] = []
+    closed_paren_spans = _closed_parenthesis_spans(text)
+    paren_span_idx = 0
+    last_quote_pos = {ch: -1 for ch in _QUOTE_CHARS}
+    last_sentence_end = -1
+    ascii_quotes = 0
+    cursor = 0
+    in_outer_colon_nest = False
+    nested_colon_last_end = -1
     for m in pattern.finditer(text):
-        if _is_valid_heading_match(text, m, matches[-1] if matches else None):
+        token_start = _heading_token_start(m)
+        if token_start > cursor:
+            ascii_quotes += text.count('"', cursor, token_start)
+            for ch in _QUOTE_CHARS:
+                idx = text.rfind(ch, cursor, token_start)
+                if idx >= 0:
+                    last_quote_pos[ch] = idx
+            for ch in _SENTENCE_BOUNDARY_CHARS:
+                idx = text.rfind(ch, cursor, token_start)
+                if idx > last_sentence_end:
+                    last_sentence_end = idx
+            cursor = token_start
+        in_closed_paren, paren_span_idx = _in_closed_span(
+            token_start, closed_paren_spans, paren_span_idx,
+        )
+        if in_outer_colon_nest:
+            gap = text[nested_colon_last_end:token_start]
+            if "\n" in gap or "\r" in gap:
+                in_outer_colon_nest = False
+            else:
+                nested_colon_last_end = m.end()
+                continue
+        status = _classify_heading_match(
+            text,
+            m,
+            matches[-1] if matches else None,
+            last_quote_pos=last_quote_pos,
+            ascii_quote_count=ascii_quotes,
+            clause_start=last_sentence_end + 1,
+            in_closed_paren=in_closed_paren,
+        )
+        if status == "valid":
             matches.append(m)
+        elif status == "outer_colon_nested":
+            in_outer_colon_nest = True
+            nested_colon_last_end = m.end()
     return tuple(
         (
-            _heading_label(m),
+            _heading_label(m, canonical_map),
             text[m.end():matches[i + 1].start() if i + 1 < len(matches) else None].strip(),
         )
         for i, m in enumerate(matches)
