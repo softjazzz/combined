@@ -713,3 +713,49 @@ def test_expanded_card_direct_output_for_dept_focus_evidence_and_diagnoses(monke
     assert content["dept_focus"][0]["items"][0]["provenance"] == "structured"
     assert content["dept_focus"][0]["items"][0]["review_status"] == "data_consistent"
     assert out["stats_json"]["review_status_counts"].get("hard_conflict", 0) == 0
+
+
+def test_same_timestamp_multi_value_lab_card_projection_matches_by_fact_id():
+    """同时间戳多条同指标检验（如细菌涂片阴性杆菌3+与阳性球菌1+）生成与校验排序键严格一致，不因 value 字典序反转而误报硬冲突。"""
+    sources = SourceSet(
+        {"lab": "present", "exam": "empty", "drug_order": "empty"},
+        labs=[
+            _lab("sm1", "涂片细菌结果", "革兰阴性杆菌3+", "", "2026-08-07T11:35:50+08:00"),
+            _lab("sm2", "涂片细菌结果", "革兰阳性球菌1+", "", "2026-08-07T11:35:50+08:00"),
+        ],
+        exams=[],
+        orders=[],
+        binding_key="syn",
+    )
+    tables = direct_tables(sources)
+    cards = build_lab_trend_cards(tables["labs"])
+    assert len(cards) == 1
+    card = cards[0]
+    assert card["fact_ids"] == ["L01", "L02"]
+    assert "革兰阴性杆菌3+" in card["text"] and "革兰阳性球菌1+" in card["text"]
+    assert card["text"].index("革兰阴性杆菌3+") < card["text"].index("革兰阳性球菌1+")
+
+    snap = build_snapshot([], {"admission_datetime": "2026-08-06 08:00:00"}, now=datetime(2026, 8, 10))
+    checked = validate_draft(
+        {
+            "key_findings": [
+                {"block_id": "b-kf-1", "text": card["text"], "inferred": False, "fact_ids": card["fact_ids"]},
+                {
+                    "block_id": "b-kf-tampered",
+                    "text": card["text"].replace("3+", "4+"),
+                    "inferred": False,
+                    "fact_ids": card["fact_ids"],
+                },
+            ]
+        },
+        snapshot=snap,
+        sources=sources,
+        facts=[],
+        nominations={"anomalies": [], "rules": []},
+    )
+    assert checked["key_findings"][0]["provenance"] == "structured"
+    assert checked["key_findings"][0]["review_status"] == "data_consistent"
+    assert checked["key_findings"][0]["verification_issues"] == []
+    # 篡改半定量分级仍必须红灯拦截
+    assert checked["key_findings"][1]["review_status"] == "hard_conflict"
+    assert "number_unverified" in checked["key_findings"][1]["verification_issues"]

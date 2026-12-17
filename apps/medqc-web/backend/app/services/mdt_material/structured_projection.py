@@ -442,6 +442,7 @@ def matches_structured_card_projection(text: str, refs: Iterable[object]) -> boo
         rows = [
             {
                 **r.row,
+                "fact_id": r.row.get("fact_id") or getattr(r, "fact_id", ""),
                 "available_at": r.row.get("available_at") or getattr(r, "available_at", None),
             }
             for r in ref_list
@@ -452,7 +453,7 @@ def matches_structured_card_projection(text: str, refs: Iterable[object]) -> boo
                 rows,
                 key=lambda r: (
                     _row_time(r) or datetime.min,
-                    str(r.get("value") or ""),
+                    str(r.get("fact_id") or ""),
                 ),
             )
             rendered = _norm_space(render_lab_trend_text(ordered)).strip("。.;；，, ")

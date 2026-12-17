@@ -196,6 +196,7 @@ class _Reference:
     doc_prefix: str = ""
     doc_left_ok: bool = True
     doc_right_ok: bool = True
+    fact_id: str = ""
 
 
 def resolve_references(
@@ -232,6 +233,7 @@ def resolve_references(
             (str(rid),),
             row,
             kind=table_kinds.get(key[0], "structured"),
+            fact_id=key,
         )
     for i, point in enumerate(discussion_points or [], 1):
         refs[f"Q{i:02d}"] = _Reference(point["text"], kind="question")
