@@ -3316,10 +3316,16 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                     emit_outcome(rule_id, "technical_error", "tumor_llm_failure", executor_type="llm", fact_refs=refs)
                     continue
                 # 真实 LLM 客户端（含不启用 strict json_schema 的模型如 qwen3.6-35b-a3b）允许至多 1 次定向格式修复重试；
-                # 无结构化能力接口的轻量单测替身维持单次调用语义。
+                # 先穿透隐私包装器（.delegate）检查底层客户端，避免无结构化能力接口的轻量单测替身被包装层误判。
+                base_client = llm_client
+                for _ in range(4):
+                    inner = getattr(base_client, "delegate", None)
+                    if inner is None or inner is base_client:
+                        break
+                    base_client = inner
                 can_repair_retry = (
-                    callable(getattr(llm_client, "supports_strict_json_schema", None))
-                    or callable(getattr(llm_client, "supports_structured_disable_thinking", None))
+                    callable(getattr(base_client, "supports_strict_json_schema", None))
+                    or callable(getattr(base_client, "supports_structured_disable_thinking", None))
                 )
                 plan = ""
                 last_response: Any = None
