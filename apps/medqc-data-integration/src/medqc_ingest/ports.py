@@ -13,6 +13,7 @@ from medqc_ingest.domain import (
     PublishSpec,
     RawRecord,
 )
+from medqc_ingest.exam_duplicates import ExamSelection
 
 
 class SourceCursor(Protocol):
@@ -36,6 +37,20 @@ class SourceAdapter(Protocol):
 
 
 class IngestRepository(Protocol):
+    def record_review(
+        self, batch_id: int, interface: str, key: str, digest: str, reason: str, observations: int
+    ) -> None: ...
+
+    def begin_exam_capture(self, batch_id: int, schema: str, columns: Sequence[str]) -> None: ...
+
+    def append_exam_observations(
+        self, batch_id: int, ordinal: int, payloads: Sequence[Mapping[str, Any]]
+    ) -> None: ...
+
+    def complete_exam_capture(self, batch_id: int, count: int) -> None: ...
+
+    def write_exam_selection(self, batch_id: int, selection: Sequence[ExamSelection]) -> None: ...
+
     def connect_control(self) -> None: ...
 
     def acquire_lock(self, scope: str) -> bool: ...
@@ -130,9 +145,7 @@ class CdmRepository(Protocol):
 
     def prepare_target_contract(self, target: PublishSpec) -> PublishSpec: ...
 
-    def upsert_target(
-        self, target: PublishSpec, rows: Sequence[Mapping[str, Any]]
-    ) -> int: ...
+    def upsert_target(self, target: PublishSpec, rows: Sequence[Mapping[str, Any]]) -> int: ...
 
     def commit(self) -> None: ...
 

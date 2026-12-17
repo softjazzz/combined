@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import math
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -388,6 +389,26 @@ def _project_value(value: Any, target_type: str) -> Any:
     raise IngestError(ErrorKind.PUBLISH_CONTRACT, "target_type_unknown")
 
 
+def _project_discharge_value(value: Any, target_type: str) -> Any:
+    """同一源值保存本地出院日期和真实时刻；只有日期时不制造午夜。"""
+    decoded = denormalize(value)
+    if isinstance(decoded, str):
+        decoded = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", decoded.strip())
+    parsed = _temporal_source(decoded, "invalid_discharge_datetime")
+    if not isinstance(parsed, datetime):
+        return parsed if target_type == "date" else None
+    if isinstance(decoded, str) and not re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?"
+        r"(?:Z|[+-]\d{2}:?\d{2})?", decoded.strip()
+    ):
+        raise IngestError(ErrorKind.PUBLISH_CONTRACT, "invalid_discharge_datetime")
+    local = (
+        parsed.replace(tzinfo=_SHANGHAI)
+        if parsed.tzinfo is None else parsed.astimezone(_SHANGHAI)
+    )
+    return local.date() if target_type == "date" else local.replace(tzinfo=None)
+
+
 def project_record(
     spec: InterfaceSpec, payload: Mapping[str, Any], completed_at: datetime
 ) -> dict[str, Any]:
@@ -396,6 +417,16 @@ def project_record(
     if publish is None:
         raise IngestError(ErrorKind.PUBLISH_CONTRACT, "publish_contract_missing")
     prepared = dict(payload)
+    if "source_revision" in spec.source_columns:
+        from medqc_ingest.supply_versions import revision
+
+        revision(payload.get("source_revision"))
+        if spec.name=="web.exam_item_report":
+            from medqc_ingest.supply_versions import report_identity
+            report_identity(payload)
+    discharge_clock = spec.name == "web.discharge_record" and any(
+        m.source == "discharge_date" and m.target == "discharge_time" for m in publish.mappings
+    )
     derived = publish.derived_document_id
     if derived is not None:
         parts = [denormalize(payload.get(field)) for field in derived.source_fields]
@@ -412,7 +443,37 @@ def project_record(
             if mapping.source not in prepared:
                 raise IngestError(ErrorKind.PUBLISH_CONTRACT, "source_columns_missing")
             source_value = prepared[mapping.source]
-        projected[mapping.target] = _project_value(source_value, mapping.target_type)
+        if spec.name == "web.summary_record":
+            from medqc_ingest.summary_values import project_value
+
+            projected[mapping.target] = project_value(source_value, mapping.target_type)
+        elif spec.name == "web.labtest_master" and mapping.target in (
+            "sample_datetime", "received_datetime"
+        ):
+            projected[mapping.target] = _project_discharge_value(source_value, "datetime")
+            if source_value is not None and projected[mapping.target] is None:
+                raise IngestError(ErrorKind.PUBLISH_CONTRACT, "lab_time_precision")
+        elif "source_revision" in spec.source_columns and mapping.target_type in (
+            "datetime", "timestamptz"
+        ):
+            projected[mapping.target] = _project_discharge_value(source_value, "datetime")
+            if source_value is not None and projected[mapping.target] is None:
+                raise IngestError(ErrorKind.PUBLISH_CONTRACT,"supply_time_precision")
+            if mapping.target_type=="timestamptz" and projected[mapping.target] is not None:
+                projected[mapping.target]=projected[mapping.target].replace(tzinfo=_SHANGHAI)
+        elif (discharge_clock and mapping.source == "discharge_date"
+                and mapping.target in {"discharge_date", "discharge_time"}):
+            projected[mapping.target] = _project_discharge_value(source_value, mapping.target_type)
+        else:
+            projected[mapping.target] = _project_value(source_value, mapping.target_type)
+    if spec.name=="web.inpat_registration":
+        event=projected.get("event_id")
+        if not isinstance(event,str) or not event.strip():
+            raise IngestError(ErrorKind.KEY,"registration_event_missing")
+        admission=projected.get("admission_datetime")
+        discharge=projected.get("discharge_datetime")
+        if admission and discharge and admission>discharge:
+            raise IngestError(ErrorKind.PUBLISH_CONTRACT,"registration_time_conflict")
     for field in spec.key_fields:
         value = denormalize(payload.get(field))
         if value is None or value == "" or (isinstance(value, str) and not value.strip()):

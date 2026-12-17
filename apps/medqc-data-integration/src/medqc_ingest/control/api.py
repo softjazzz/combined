@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-from medqc_ingest.control.admission import AdmissionService
+from medqc_ingest.config import source_zone
+from medqc_ingest.control.admission import AdmissionService, validate_retry
 from medqc_ingest.control.auth import TokenAuth
 from medqc_ingest.control.models import Actor, ControlError
 from medqc_ingest.control.ports import ControlRepository
 from medqc_ingest.control.profiles import ProfileCatalog
-from medqc_ingest.control.scheduler import normalize_schedule_config
+from medqc_ingest.control.runner import UNIT_COUNTS
+from medqc_ingest.control.scheduler import normalize_schedule_config, normalize_schedule_draft
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -44,6 +46,8 @@ _UNIT_FIELDS = frozenset(
         "status",
         "started_at",
         "finished_at",
+        "execution_attempts",
+        "retry_at",
     }
 )
 _RESULT_FIELDS = frozenset(
@@ -57,20 +61,24 @@ _RESULT_FIELDS = frozenset(
         "checkpoint_state",
         "schema_hash",
         "source_limited",
+        "cohort_id",
+        "cohort_sha256",
+        "cohort_cases",
+        "rows_scanned",
+        "rows_excluded",
+        "confirmed_after_recovery",
     }
 )
 _COUNT_FIELDS = frozenset(
     {
-        "fetched",
-        "inserted",
-        "updated",
-        "unchanged",
+        *UNIT_COUNTS,
         "selected",
         "written",
         "units_total",
         "units_completed",
         "units_failed",
         "units_limited",
+        "confirmed_after_recovery",
     }
 )
 
@@ -86,7 +94,15 @@ def _error(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
         return {}
     result = {}
-    for key in ("code", "location", "error_kind", "error_location"):
+    for key in (
+        "code",
+        "location",
+        "error_kind",
+        "error_location",
+        "category",
+        "retry_policy",
+        "failure_scope",
+    ):
         item = value.get(key)
         if isinstance(item, str) and re.fullmatch(r"[a-z][a-z0-9_.:-]{0,127}", item):
             result[key] = item
@@ -94,6 +110,11 @@ def _error(value: Any) -> dict[str, Any]:
         result["sqlstate"] = value["sqlstate"]
     if type(value.get("native")) is int:
         result["native"] = value["native"]
+    if type(value.get("elapsed_ms")) is int and value["elapsed_ms"] >= 0:
+        result["elapsed_ms"] = value["elapsed_ms"]
+    name = value.get("jdbc_exception")
+    if isinstance(name,str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}",name):
+        result["jdbc_exception"] = name
     return result
 
 
@@ -106,11 +127,40 @@ def _counts(value: Any) -> dict[str, int]:
 def _request(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
         return {}
-    return {
+    result = {
         key: value[key]
-        for key in ("profile", "interfaces", "mode", "publish", "start_date", "end_date")
+        for key in (
+            "profile",
+            "interfaces",
+            "mode",
+            "publish",
+            "start_date",
+            "end_date",
+            "cohort_id",
+            "cohort_sha256",
+            "plan_version",
+        )
         if key in value
     }
+    plan = value.get("daily_dual_evidence")
+    if "reused_cache" in value and value.get("profile") == "accepted_manual":
+        from medqc_ingest.control.cache_day_scope import partial_units
+
+        try:
+            partial_units(value)
+        except ControlError:
+            pass
+        else:
+            result["reused_cache"] = value["reused_cache"]
+    if value.get("interfaces") == ["clinical.public.senior_course_record"] and isinstance(
+        plan, dict
+    ):
+        observation = plan.get("observation")
+        if isinstance(observation, str) and re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}", observation
+        ):
+            result["observation_date"] = observation
+    return result
 
 
 def public_unit(unit: dict[str, Any]) -> dict[str, Any]:
@@ -158,7 +208,15 @@ def public_schedule(schedule: dict[str, Any]) -> dict[str, Any]:
         result["config"] = {
             key: value
             for key, value in config.items()
-            if key in {"frequency", "local_time", "weekday", "window_days", "timezone"}
+            if key
+            in {
+                "frequency",
+                "local_time",
+                "weekday",
+                "window_days",
+                "timezone",
+                "initial_partial_day",
+            }
         }
         result["config"]["request"] = _request(config.get("request"))
     return result
@@ -177,6 +235,8 @@ def create_app(
     catalog: ProfileCatalog,
     *,
     clock: Callable[[], datetime] | None = None,
+    ui_demo: bool = False,
+    date_recovery_profiles: tuple[str, ...] = (),
 ) -> FastAPI:
     # FastAPI是可选依赖；CLI/worker导入该模块不会加载框架、配置或驱动。
     from fastapi import Body, Depends, FastAPI, Header, Query
@@ -185,6 +245,10 @@ def create_app(
 
     app = FastAPI(title="MedQC Sync Control", docs_url=None, redoc_url=None, openapi_url=None)
     now = clock or (lambda: datetime.now(timezone.utc))
+
+    from medqc_ingest.control.web_ui import install_management_page
+
+    install_management_page(app)
 
     authorization_header = Header(default=None)
     idempotency_header = Header(default=None, alias="Idempotency-Key")
@@ -247,6 +311,28 @@ def create_app(
     def interfaces(_current: Actor = reader_dependency) -> dict[str, Any]:
         return {"profiles": catalog.describe()}
 
+    @app.get("/v1/session")
+    def session(current: Actor = reader_dependency) -> dict[str, Any]:
+        today = now().astimezone(source_zone("Asia/Shanghai")).date()
+        return {
+            "actor_id": current.actor_id,
+            "permissions": [name for name in ("read", "run", "schedule") if current.has(name)],
+            "timezone": "Asia/Shanghai",
+            "last_complete_date": (today - timedelta(days=1)).isoformat(),
+            "max_manual_days": 7,
+            "features": {
+                "cohort_references": bool(getattr(admission, "supports_cohort_references", False)),
+                "schedule_controls": False,
+                "schedule_drafts": True,
+                **(
+                    {"date_recovery_profiles": list(date_recovery_profiles)}
+                    if date_recovery_profiles
+                    else {}
+                ),
+            },
+            "demo": ui_demo,
+        }
+
     @app.post("/v1/jobs", status_code=202)
     def submit_job(
         payload: dict[str, Any] = request_body,
@@ -277,10 +363,7 @@ def create_app(
         job = repository.get_job(identifier)
         if job is None:
             raise ControlError("not_found", "control_job", 404)
-        request = job["request"]
-        catalog.validate(
-            request["profile"], request["interfaces"], request["mode"], job.get("source", "manual")
-        )
+        validate_retry(catalog, job)
         return public_job(repository.retry(identifier, current.actor_id))
 
     @app.post("/v1/jobs/{job_id}/cancel")
@@ -297,6 +380,20 @@ def create_app(
     ) -> dict[str, Any]:
         config = normalize_schedule_config(payload, admission, current, now())
         return public_schedule(repository.create_schedule(config, current.actor_id))
+
+    @app.put("/v1/schedule-drafts/{schedule_id}")
+    def save_draft(
+        schedule_id: str,
+        payload: dict[str, Any] = request_body,
+        current: Actor = planner_dependency,
+    ) -> dict[str, Any]:
+        if set(payload) != {"version", "config"}:
+            raise ControlError("invalid_schedule", "schedule_draft_fields", 422)
+        version = None if payload["version"] is None else _version(payload["version"])
+        config = normalize_schedule_draft(payload["config"], admission, current, now())
+        return public_schedule(
+            repository.save_disabled_schedule(_id(schedule_id), version, config, current.actor_id)
+        )
 
     @app.get("/v1/schedules/{schedule_id}")
     def get_schedule(schedule_id: str, _current: Actor = reader_dependency) -> dict[str, Any]:

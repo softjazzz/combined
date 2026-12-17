@@ -64,7 +64,7 @@ def test_committed_json_matches_module_contract_and_source_counts() -> None:
     committed = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
     assert committed == contract_export_document()
     assert committed["contains_phi"] is False
-    assert committed["contract_version"] == 2
+    assert committed["contract_version"] == 3
     counts = {
         item["interface"]: item["source_column_count"]
         for item in committed["interfaces"]

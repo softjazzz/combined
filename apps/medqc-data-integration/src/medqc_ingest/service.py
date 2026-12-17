@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Any
 
 from medqc_ingest.domain import (
     INTERFACE_REGISTRY,
@@ -17,11 +18,14 @@ from medqc_ingest.domain import (
     RunMode,
     build_records,
     canonical_json,
+    normalize,
     project_record,
     schema_signature,
     sha256_hex,
     validate_interface_columns,
 )
+from medqc_ingest.exam_duplicates import INTERFACE as EXAM_INTERFACE
+from medqc_ingest.exam_duplicates import ExamObservations, ExamSelection
 from medqc_ingest.ports import (
     CdmRepository,
     CheckRepository,
@@ -29,6 +33,7 @@ from medqc_ingest.ports import (
     PublishAuditRepository,
     SourceAdapter,
 )
+from medqc_ingest.supply_versions import ORDER_REVIEWS, REVIEW_INTERFACES
 
 
 @dataclass(frozen=True)
@@ -37,6 +42,8 @@ class ExtractResult:
     counts: dict[str, int]
     schema_hash: str
     checkpoint_state: str
+    rows_scanned: int = 0
+    rows_excluded: int = 0
 
 
 @dataclass(frozen=True)
@@ -45,6 +52,39 @@ class PublishResult:
     schema_hash: str
     selected: int
     written: int
+    rows_excluded: int = 0
+
+
+def _partition(observations, exam, repository, batch_id, interface, counts):
+    """全批 EOF 后逐键裁决，待核组的首行也不进 raw。"""
+    selected = []
+    for key, group in observations.groups.items():
+        total = observations.counts[key]
+        if total == 1:
+            ordinal, record = next(iter(group.values()))
+            selected.append(ExamSelection(ordinal, record, 1))
+            continue
+        reason = "duplicate_key"
+        if exam:
+            one = ExamObservations()
+            one.groups[key], one.counts[key] = group, total
+            try:
+                selected.extend(one.resolve())
+                continue
+            except IngestError as error:
+                if error.location not in {
+                    "exam_duplicate_clinical_conflict", "exam_duplicate_order_unproven"
+                }:
+                    raise
+                reason = error.location
+        if repository is not None:
+            for digest in group:
+                repository.record_review(
+                    batch_id, interface, key, digest, reason, observations.frequencies[key, digest]
+                )
+        counts["review_keys"] = counts.get("review_keys", 0) + 1
+        counts["review_rows"] = counts.get("review_rows", 0) + total
+    return selected
 
 
 class ExtractService:
@@ -53,10 +93,15 @@ class ExtractService:
         source_factory: Callable[[], SourceAdapter],
         repository: IngestRepository | None,
         chunk_size: int,
+        *,
+        preview_review: bool = False,
+        selector: Callable[[Mapping[str, Any]], bool] | None = None,
     ) -> None:
         self._source_factory = source_factory
         self._repository = repository
         self._chunk_size = chunk_size
+        self._selector = selector
+        self._preview_review = preview_review
 
     def run(
         self,
@@ -79,6 +124,7 @@ class ExtractService:
         counts = {"fetched": 0, "inserted": 0, "updated": 0, "unchanged": 0}
         schema_hash = ""
         checkpoint_state = "n/a" if mode is RunMode.DRY else "held"
+        scanned = excluded = 0
 
         try:
             if repository is not None:
@@ -98,6 +144,20 @@ class ExtractService:
             columns = validate_interface_columns(spec, cursor.columns)
             schema_hash, columns = schema_signature(columns)
 
+            split = (
+                spec.name in REVIEW_INTERFACES and "source_revision" not in spec.source_columns
+                and (
+                    (mode is RunMode.REPLAY
+                     and getattr(repository, "review_enabled", False) is True)
+                    or (mode is RunMode.DRY and self._preview_review)
+                )
+            )
+            exam = spec.name == EXAM_INTERFACE
+            observations = ExamObservations() if exam or split else None
+            if (exam and observations is not None and repository is not None
+                    and batch_id is not None):
+                repository.begin_exam_capture(batch_id, schema_hash, columns)
+
             if repository is not None:
                 repository.begin_data()
                 data_started = True
@@ -108,7 +168,40 @@ class ExtractService:
                 rows = cursor.fetchmany(self._chunk_size)
                 if not rows:
                     break
+                if spec.name == "web.summary_record":
+                    from medqc_ingest.summary_values import validate_source_rows
+
+                    validate_source_rows(columns, rows)
+                scanned += len(rows)
+                if self._selector is not None:
+                    if any(len(row) != len(columns) for row in rows):
+                        raise IngestError(ErrorKind.SCHEMA, "row_width_mismatch")
+                    filtered = [
+                        row for row in rows if self._selector(dict(zip(columns, row, strict=True)))
+                    ]
+                    excluded += len(rows) - len(filtered)
+                    rows = filtered
+                if observations is not None:
+                    if any(len(row) != len(columns) for row in rows):
+                        raise IngestError(ErrorKind.SCHEMA, "row_width_mismatch")
+                    if exam and repository is not None and batch_id is not None:
+                        repository.append_exam_observations(
+                            batch_id,
+                            observations.total + 1,
+                            [
+                                {c: normalize(v) for c, v in zip(columns, row, strict=True)}
+                                for row in rows
+                            ],
+                        )
+                    records = build_records(columns, rows, spec.key_fields)
+                    observations.extend(records)
+                    counts["fetched"] += len(records)
+                    continue
                 records = build_records(columns, rows, spec.key_fields)
+                if "source_revision" in spec.source_columns:
+                    # 在数据事务内提前验证，错误版本不得取代当前 raw 或推进水位。
+                    for record in records:
+                        project_record(spec,record.payload,window_start)
                 tracker.extend(record.source_key_hash for record in records)
                 counts["fetched"] += len(records)
                 if repository is not None and batch_id is not None:
@@ -120,8 +213,44 @@ class ExtractService:
                         window_start,
                         window_end,
                     )
+                    for reason in ORDER_REVIEWS:
+                        if part.get(reason):
+                            if mode is not RunMode.REPLAY:
+                                raise IngestError(ErrorKind.KEY, "supply_version_not_newer")
+                            counts[reason] = counts.get(reason, 0) + int(part[reason])
                     for name in ("inserted", "updated", "unchanged"):
                         counts[name] += int(part[name])
+
+            if observations is not None:
+                if exam and repository is not None and batch_id is not None:
+                    repository.complete_exam_capture(batch_id, observations.total)
+                selection = (_partition(observations, exam, repository, batch_id, spec.name, counts)
+                             if split else observations.resolve())
+                if "source_revision" in spec.source_columns:
+                    for candidate in selection:
+                        project_record(spec,candidate.record.payload,window_start)
+                counts.update(
+                    canonical=len(selection),
+                    duplicate_observations=(
+                        observations.total - len(selection) - counts.get("review_rows", 0)
+                    ),
+                )
+                if repository is not None and batch_id is not None:
+                    if exam:
+                        repository.write_exam_selection(batch_id, selection)
+                    for offset in range(0, len(selection), self._chunk_size):
+                        part = repository.upsert_raw(
+                            spec.name,
+                            schema_hash,
+                            [s.record for s in selection[offset : offset + self._chunk_size]],
+                            batch_id,
+                            window_start,
+                            window_end,
+                        )
+                        for name in ("inserted", "updated", "unchanged", *ORDER_REVIEWS,
+                                     "review_keys", "review_rows"):
+                            if part.get(name):
+                                counts[name] = counts.get(name, 0) + int(part[name])
 
             if repository is not None and batch_id is not None:
                 if mode.advances_checkpoint:
@@ -133,7 +262,7 @@ class ExtractService:
                 data_started = False
                 repository.mark_batch_succeeded(batch_id, counts, checkpoint_state)
 
-            return ExtractResult(batch_id, counts, schema_hash, checkpoint_state)
+            return ExtractResult(batch_id, counts, schema_hash, checkpoint_state, scanned, excluded)
         except IngestError as exc:
             self._record_extract_failure(repository, batch_id, data_started, exc)
             raise
@@ -175,13 +304,22 @@ class PublishService:
         audit_repository: PublishAuditRepository,
         cdm_repository: CdmRepository,
         chunk_size: int,
+        *,
+        selector: Callable[[Mapping[str, Any]], bool] | None = None,
     ) -> None:
         self._audit = audit_repository
         self._cdm = cdm_repository
         self._chunk_size = chunk_size
+        self._selector = selector
 
     def run(self, spec: InterfaceSpec) -> PublishResult:
         publish = spec.publish
+        from medqc_ingest.field_restore import fields_for
+        if publish and fields_for(spec.name, publish):
+            raise IngestError(ErrorKind.PUBLISH_CONTRACT, "overlay_requires_v2")
+        if (spec.name == "web.anesthesia_record" and publish
+                and "anesthesia_method" in publish.required_columns):
+            raise IngestError(ErrorKind.PUBLISH_CONTRACT, "anesthesia_requires_v2")
         if publish is None or spec.publish_target != publish.qualified_name:
             raise IngestError(ErrorKind.PUBLISH_CONTRACT, "unsupported_publish_target")
 
@@ -193,6 +331,7 @@ class PublishService:
         selected = 0
         written = 0
         schema_hash = ""
+        excluded = 0
 
         try:
             self._audit.connect_control()
@@ -209,6 +348,9 @@ class PublishService:
             audit_data_started = True
             self._cdm.begin()
             cdm_started = True
+            guard = getattr(self._cdm, "ensure_legacy_publish_allowed", None)
+            if guard is not None:
+                guard(spec.name)
             effective_target = self._cdm.prepare_target_contract(publish)
             target_keys = KeyTracker()
 
@@ -216,16 +358,17 @@ class PublishService:
                 records = cursor.fetchmany(self._chunk_size)
                 if not records:
                     break
+                if self._selector is not None:
+                    filtered = [record for record in records if self._selector(record.payload)]
+                    excluded += len(records) - len(filtered)
+                    records = filtered
+                    if not records:
+                        continue
                 projected = [
-                    project_record(spec, record.payload, record.completed_at)
-                    for record in records
+                    project_record(spec, record.payload, record.completed_at) for record in records
                 ]
                 target_keys.extend(
-                    sha256_hex(
-                        canonical_json(
-                            {field: row[field] for field in publish.primary_key}
-                        )
-                    )
+                    sha256_hex(canonical_json({field: row[field] for field in publish.primary_key}))
                     for row in projected
                 )
                 lineage = [
@@ -244,14 +387,10 @@ class PublishService:
             cdm_started = False
             self._audit.commit_publish_data()
             audit_data_started = False
-            self._audit.mark_publish_succeeded(
-                publish_batch_id, schema_hash, selected, written
-            )
-            return PublishResult(publish_batch_id, schema_hash, selected, written)
+            self._audit.mark_publish_succeeded(publish_batch_id, schema_hash, selected, written)
+            return PublishResult(publish_batch_id, schema_hash, selected, written, excluded)
         except IngestError as exc:
-            self._record_publish_failure(
-                publish_batch_id, audit_data_started, cdm_started, exc
-            )
+            self._record_publish_failure(publish_batch_id, audit_data_started, cdm_started, exc)
             raise
         except Exception:
             controlled = IngestError(ErrorKind.UNEXPECTED, "publish_run")
@@ -295,9 +434,7 @@ class CheckService:
         try:
             ingest = self._repository.check_ingest_contract(self._stale_minutes)
             targets = tuple(
-                spec.publish
-                for spec in INTERFACE_REGISTRY.values()
-                if spec.publish is not None
+                spec.publish for spec in INTERFACE_REGISTRY.values() if spec.publish is not None
             )
             cdm = self._repository.check_cdm_contract(targets)
             return tuple(ingest) + tuple(cdm)

@@ -292,3 +292,61 @@ def test_failed_unit_exposes_controlled_codes_without_raw_exception():
     assert value["result"]["sqlstate"] == "HY000"
     assert value["result"]["error_kind"] == "source_query_error"
     assert "fictional-private" not in json.dumps(value)
+
+
+@pytest.mark.parametrize("entry", ["api", "cli"])
+def test_retry_scheduled_discharge_only_preserves_job_and_proofs(context, monkeypatch, entry):
+    from datetime import date
+    from types import SimpleNamespace
+
+    from test_senior_schedule import Queue
+
+    from medqc_ingest.control import bootstrap
+    from medqc_ingest.control.daily_followup import ready_request
+    from medqc_ingest.control.profiles import FOUR_DOCUMENT_SCHEDULE_INTERFACES
+
+    client, repo = context
+    units = Queue(FOUR_DOCUMENT_SCHEDULE_INTERFACES).published
+    request = ready_request(
+        units, date(2026, 11, 23), date(2026, 11, 24), four_documents=True, scheduled=True
+    )
+    request["daily_dual_evidence"].update(
+        binding_policy_sha256="a" * 64, roster_mode="discharge_only"
+    )
+    job = repo.submit(request, "scheduler", "synthetic-delta", "schedule")
+    job_id = job["job_id"]
+    repo.jobs[job_id]["status"] = "failed"
+    if entry == "api":
+        assert client.post(f"/v1/jobs/{job_id}/retry", headers=headers("reader")).status_code == 403
+        response = client.post(f"/v1/jobs/{job_id}/retry", headers=headers())
+        assert response.status_code == 202, response.text
+    else:
+        services = SimpleNamespace(repository=repo, catalog=ProfileCatalog())
+        monkeypatch.setattr(bootstrap, "build_control", lambda *a, **kw: services)
+        monkeypatch.setattr(bootstrap, "_actor", lambda *a: Actor("runner", frozenset({"run"})))
+        args = SimpleNamespace(
+            command="job", action="retry", job_id=job_id, config="isolated.json", token_file=None
+        )
+        assert bootstrap.dispatch(args) == 0
+    assert len(repo.list_jobs()) == 1
+    assert repo.get_job(job_id)["request"] == request
+    assert repo.claim("isolated-worker")["job_id"] == job_id
+
+
+@pytest.mark.parametrize(
+    "source, evidence, location",
+    [
+        ("manual", {}, "daily_dual_job_origin"),
+        ("schedule", {}, "daily_dual_job_evidence"),
+    ],
+)
+def test_internal_retry_rejects_wrong_origin_or_missing_evidence(source, evidence, location):
+    from medqc_ingest.control.admission import validate_retry
+
+    request = {
+        "profile": "clinical_daily_supplement",
+        "units": [{}],
+        "daily_dual_evidence": evidence,
+    }
+    with pytest.raises(ControlError, match=location):
+        validate_retry(ProfileCatalog(), {"source": source, "request": request})

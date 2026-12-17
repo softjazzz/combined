@@ -7,6 +7,7 @@ import threading
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
+from uuid import uuid4
 
 import pytest
 
@@ -34,6 +35,79 @@ def request() -> dict:
             {"interface_name": "web.mr", "source_date": None, "phase": "publish"},
         ],
     }
+
+
+def test_disabled_schedule_draft_persists_across_connections_and_duplicate_puts(repository):
+    identifier = str(uuid4())
+    config = {
+        "request": {
+            "profile": "accepted_manual",
+            "interfaces": ["web.daily_course_record"],
+            "mode": "replay",
+            "publish": True,
+        },
+        "frequency": "weekly",
+        "local_time": "02:30",
+        "weekday": 6,
+        "window_days": 60,
+        "timezone": "Asia/Shanghai",
+    }
+    # 实际 API 角色经 TCP 保存控制元数据，不连接任何数据面库。
+    api_repo = PostgresJobRepository(settings("medqc_job_api"))
+    first = api_repo.save_disabled_schedule(identifier, None, config, "draft-planner")
+    second = PostgresJobRepository(settings("medqc_job_api")).save_disabled_schedule(
+        identifier, None, config, "draft-planner"
+    )
+    assert first == second and first["enabled"] is False and first["next_fire_at"] is None
+    assert len(repository.list_schedules()) == 1 and repository.list_jobs() == []
+    changed = dict(config, local_time="03:45", window_days=45)
+    edited = api_repo.save_disabled_schedule(identifier, 1, changed, "draft-planner")
+    assert edited["version"] == 2 and edited["enabled"] is False
+    assert api_repo.save_disabled_schedule(identifier, 1, changed, "draft-planner") == edited
+    with pytest.raises(ControlError):
+        api_repo.save_disabled_schedule(identifier, 1, config, "draft-planner")
+    assert repository.due_schedules("2099-12-31T00:00:00+00:00") == []
+    with closing(admin()) as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT count(*) FROM sync_control.schedule_fire")
+        assert cursor.fetchone()[0] == 0
+
+
+def test_concurrent_disabled_draft_creation_is_one_row(repository):
+    identifier = str(uuid4())
+    config = {
+        "request": {
+            "profile": "accepted_manual",
+            "interfaces": ["web.mr"],
+            "mode": "replay",
+            "publish": True,
+        },
+        "frequency": "daily",
+        "local_time": "01:00",
+        "window_days": 1,
+        "timezone": "Asia/Shanghai",
+    }
+    barrier = threading.Barrier(3)
+    results, errors = [], []
+
+    def save():
+        try:
+            barrier.wait()
+            results.append(
+                PostgresJobRepository(settings("medqc_job_api")).save_disabled_schedule(
+                    identifier, None, config, "draft-planner"
+                )
+            )
+        except BaseException as error:
+            errors.append(type(error).__name__)
+
+    threads = [threading.Thread(target=save) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    barrier.wait()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert not errors and len(results) == 2 and results[0] == results[1]
+    assert len(repository.list_schedules()) == 1 and repository.list_jobs() == []
 
 
 def settings(user: str = "medqc_job_worker") -> PassfilePostgresSettings:

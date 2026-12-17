@@ -9,11 +9,14 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime
+from pathlib import Path
 from typing import Any, Protocol
 from uuid import UUID, uuid4
 
 from medqc_ingest.adapters.cache import OdbcSourceAdapter, create_source_adapter
+from medqc_ingest.cohort import load_cohort
 from medqc_ingest.config import PostgresSettings, SourceSettings
+from medqc_ingest.control.admission import dated_units
 from medqc_ingest.control.models import ControlError, SourceLimited
 from medqc_ingest.control.profiles import ProfileCatalog
 from medqc_ingest.control.runner import UnitFailure, safe_result
@@ -43,6 +46,8 @@ class PipelineBinding:
     chunk_size: int = 1000
     initial_incremental_start: date | None = None
     statement_timeout_seconds: int = 120
+    cohort_directory: Path | None = None
+    delivery_revision: str | None = None
 
 
 class BoundedOdbcSource(OdbcSourceAdapter):
@@ -136,6 +141,18 @@ def _checkpoint(settings: PostgresSettings, interface: str) -> datetime | None:
     return value
 
 
+def _full_cache_unit_matches(request: dict[str, Any], unit: dict[str, Any]) -> bool:
+    try:
+        day = date.fromisoformat(request["start_date"]).isoformat()
+    except (TypeError, ValueError, KeyError):
+        return False
+    return (
+        day == request["start_date"] == request.get("end_date") == unit.get("source_date")
+        and unit.get("phase") in {"extract", "publish"}
+        and request.get("units") == dated_units(sorted(request["interfaces"]), [day], True)
+    )
+
+
 class PipelineExecutor:
     def __init__(
         self,
@@ -180,15 +197,137 @@ class PipelineExecutor:
             ).hexdigest()
         )
 
+    def validate_partial_day(self, job: dict[str, Any]) -> list[dict[str, Any]]:
+        from medqc_ingest.control.cache_day_scope import partial_units
+
+        request = job["request"]
+        units = partial_units(request)
+        if (
+            job.get("source") != "schedule"
+            or not self.catalog.get("accepted_manual").full_cache_schedule
+            or request.get("units") != units
+        ):
+            raise ControlError("invalid_job_request", "pipeline_partial_day_scope")
+        self.catalog.validate("accepted_manual", request["interfaces"], "replay", "schedule")
+        return units
+
+    def verify_partial_day(self, job: dict[str, Any], persisted: list[dict[str, Any]]) -> None:
+        from medqc_ingest.control.cache_day_proof import verify_cache_day
+
+        expected = self.validate_partial_day(job)
+        actual = [
+            {key: unit.get(key) for key in ("interface_name", "source_date", "phase")}
+            for unit in persisted
+        ]
+        if actual != expected:
+            raise ControlError("invalid_job_request", "partial_day_unit_scope")
+        # 重试时只有本作业已尝试抽取的接口可能含自己的批次，其余缺项仍须查重。
+        attempted = {
+            u["interface_name"]
+            for u in persisted
+            if u["phase"] == "extract" and u.get("execution_attempts", 0) > 0
+        }
+        request = job["request"]
+        try:
+            verify_cache_day(
+                self.bindings["accepted_manual"],
+                date.fromisoformat(request["start_date"]),
+                request["reused_cache"],
+                approved_interfaces=request["interfaces"],
+                attempted_interfaces=attempted,
+            )
+        except IngestError as error:
+            raise ControlError("partial_day_unconfirmed", error.location) from None
+        except Exception:
+            raise ControlError(
+                "partial_day_unconfirmed", "partial_day_receipt_unconfirmed"
+            ) from None
+
     def execute(self, job: dict[str, Any], unit: dict[str, Any]) -> dict[str, Any]:
         request = job["request"]
         profile_id, interface = str(request["profile"]), str(unit["interface_name"])
         mode = str(request["mode"])
-        self.catalog.validate(profile_id, [interface], mode, str(job.get("source", "manual")))
+        origin = str(job.get("source", "manual"))
+        if "reused_cache" in request:
+            current = {key: unit.get(key) for key in ("interface_name", "source_date", "phase")}
+            if current not in self.validate_partial_day(job):
+                raise ControlError("invalid_job_request", "pipeline_partial_day_scope")
+        elif profile_id == "clinical_daily_supplement":
+            from medqc_ingest.control.daily_followup import execute_daily
+
+            return execute_daily(
+                job, self.bindings.get("daily_dual"), self.bindings.get("clinical_primary_pilot")
+            )
+        elif origin == "schedule" and profile_id == "accepted_manual":
+            interfaces = request.get("interfaces")
+            profile = self.catalog.get(profile_id)
+            if (
+                request.get("plan_version") != 2
+                or request.get("publish") is not True
+                or mode != "replay"
+                or not isinstance(interfaces, list)
+                or not all(isinstance(name, str) for name in interfaces)
+                or interface not in interfaces
+                or not profile.is_cache_schedule_scope(interfaces)
+                or profile.full_cache_schedule
+                and not _full_cache_unit_matches(request, unit)
+            ):
+                raise ControlError("invalid_job_request", "pipeline_daily_cache_schedule_scope")
+            self.catalog.validate(profile_id, interfaces, mode, origin)
+        else:
+            self.catalog.validate(profile_id, [interface], mode, origin)
+        if profile_id == "clinical_primary_pilot":
+            from medqc_ingest.control.primary_pilot import execute_pilot
+
+            return execute_pilot(self.catalog, self.bindings.get(profile_id), job, unit)
         spec = self.catalog.resolve_spec(profile_id, interface)
         binding = self.bindings.get(profile_id)
         if binding is None or binding.chunk_size <= 0:
             raise ControlError("configuration_error", "pipeline_binding", 503)
+        cohort = None
+        scope = {}
+        if "cohort_id" in request or "cohort_sha256" in request:
+            if (
+                profile_id != "accepted_manual"
+                or job.get("source", "manual") != "manual"
+                or mode not in {"dry", "replay", "publish_only"}
+                or binding.cohort_directory is None
+            ):
+                raise ControlError("configuration_error", "pipeline_cohort_not_enabled")
+            # 对名单任务再锁定独立数据面；不能把API参数或本机配置指向业务库。
+            if (
+                binding.ingest.host != "127.0.0.1"
+                or binding.cdm.host != "127.0.0.1"
+                or not re.fullmatch(
+                    r"medqc_(?:sync_ingest|remaining_ingest_[0-9]{14}|ingest_takeover_[0-9]{14})",
+                    binding.ingest.database,
+                )
+                or not re.fullmatch(
+                    r"medqc_(?:sync_cdm|remaining_cdm_[0-9]{14}|cdm_takeover_[0-9]{14})",
+                    binding.cdm.database,
+                )
+            ):
+                raise ControlError("configuration_error", "pipeline_cohort_independent_databases")
+            try:
+                cohort = load_cohort(
+                    binding.cohort_directory, request["cohort_id"], request["cohort_sha256"]
+                )
+                if mode != "publish_only":
+                    cohort.check_window(request["start_date"], request["end_date"])
+                if unit.get("phase") == "extract":
+                    cohort.check_window(str(unit["source_date"]), str(unit["source_date"]))
+            except (IngestError, KeyError, ValueError, TypeError, AttributeError):
+                raise ControlError("configuration_error", "pipeline_cohort_invalid") from None
+            scope = {
+                "cohort_id": cohort.cohort_id,
+                "cohort_sha256": cohort.sha256,
+                "cohort_cases": len(cohort.members),
+            }
+            spec = replace(
+                spec,
+                evidence_version=spec.evidence_version
+                + f";cohort:{cohort.cohort_id};sha256:{cohort.sha256}",
+            )
         try:
             job_id = str(UUID(str(job["job_id"])))
             unit_id = str(UUID(str(unit["unit_id"])))
@@ -205,12 +344,78 @@ class PipelineExecutor:
             raise ControlError("invalid_unit", "pipeline_phase")
         repository: ExecutionRepository | None = None
         try:
+            versioned = job["request"].get("plan_version") == 2
+            if (
+                versioned
+                and mode != "dry"
+                and (not binding.delivery_revision or cohort is not None)
+            ):
+                raise ControlError("configuration_error", "pipeline_versioned_binding_required")
+            if versioned and mode != "dry":
+                from medqc_ingest.delivery import require_delivery_metadata
+
+                require_delivery_metadata(binding.ingest, binding.cdm)
             if phase == "publish":
+                from medqc_ingest.periop_cache_guard import INTERFACES as PERIOP_GUARDED
+
                 if mode == "dry":
                     raise ControlError("invalid_unit", "pipeline_dry_publish")
+                reverse_required = (
+                    interface == "web.daily_course_record"
+                    and self.bindings.get("daily_dual_reverse") is True
+                )
+                periop_reverse = interface in PERIOP_GUARDED and (
+                    self.bindings.get("periop_dual_reverse") is True
+                    or getattr(self.bindings.get("daily_dual"), "four_documents", False)
+                )
+                if (reverse_required or periop_reverse) and not versioned:
+                    raise ControlError("configuration_error", "daily_cache_guard_requires_v2")
                 repository = self.repository_factory(binding.ingest, spec, profile_id == "periop13")
+                if versioned:
+                    from medqc_ingest.delivery import VersionedPublishService
+
+                    versioned_target = self.cdm_factory(binding.cdm)
+                    if not isinstance(repository, PostgresIngestRepository) or not isinstance(
+                        versioned_target, PostgresCdmRepository
+                    ):
+                        raise ControlError("configuration_error", "pipeline_delivery_adapter")
+                    daily_contract = None
+                    if interface == "web.daily_course_record" and (
+                        "daily_dual" in self.bindings or reverse_required
+                    ):
+                        daily_contract = self.bindings["clinical_primary_pilot"].contracts[
+                            "daily_course_record"
+                        ]
+                    publication = VersionedPublishService(
+                        repository,
+                        versioned_target,
+                        binding.chunk_size,
+                        revision=binding.delivery_revision or "",
+                        daily_clinical_contract=daily_contract,
+                        require_daily_cache_guard=reverse_required,
+                        require_periop_cache_guard=periop_reverse,
+                    ).run(
+                        spec,
+                        source_date=date.fromisoformat(unit["source_date"])
+                        if unit["source_date"]
+                        else None,
+                        batch_ids=job.get("_dependency_batches"),
+                        operation_id=unit_id,
+                    )
+                    return safe_result(
+                        {
+                            "publish_batch_id": publication.publish_batch_id,
+                            "selected": publication.selected,
+                            "written": publication.written,
+                            "confirmed_after_recovery": publication.confirmed_after_recovery,
+                            "schema_hash": publication.schema_hash,
+                        }
+                    )
                 published = PublishService(
-                    repository, self.cdm_factory(binding.cdm), binding.chunk_size
+                    repository,
+                    self.cdm_factory(binding.cdm),
+                    binding.chunk_size,
+                    **({"selector": cohort.matches} if cohort is not None else {}),
                 ).run(spec)
                 return safe_result(
                     {
@@ -218,6 +423,15 @@ class PipelineExecutor:
                         "selected": published.selected,
                         "written": published.written,
                         "schema_hash": published.schema_hash,
+                        **(
+                            {
+                                **scope,
+                                "rows_excluded": published.rows_excluded,
+                                "rows_scanned": published.selected + published.rows_excluded,
+                            }
+                            if cohort is not None
+                            else {}
+                        ),
                     }
                 )
             if mode == "publish_only" or binding.source is None:
@@ -233,6 +447,11 @@ class PipelineExecutor:
             run_mode = RunMode(mode)
             if run_mode is not RunMode.DRY:
                 repository = self.repository_factory(binding.ingest, spec, profile_id == "periop13")
+            if (versioned and profile_id == "accepted_manual" and mode == "replay"
+                    and isinstance(repository, PostgresIngestRepository)):
+                from medqc_ingest.supply_versions import REVIEW_INTERFACES
+
+                repository.review_enabled = interface in REVIEW_INTERFACES
             source_settings = binding.source
 
             def source() -> SourceAdapter:
@@ -250,15 +469,28 @@ class PipelineExecutor:
                     return BoundedOdbcSource(source_settings, binding.statement_timeout_seconds)
                 return create_source_adapter(source_settings)
 
-            result = ExtractService(source, repository, binding.chunk_size).run(
-                spec, day.isoformat(), run_mode, start, end
-            )
+            result = ExtractService(
+                source,
+                repository,
+                binding.chunk_size,
+                preview_review=versioned and profile_id == "accepted_manual" and cohort is None,
+                **({"selector": cohort.matches} if cohort is not None else {}),
+            ).run(spec, day.isoformat(), run_mode, start, end)
             return safe_result(
                 {
                     "batch_id": result.batch_id,
                     "counts": result.counts,
                     "checkpoint_state": result.checkpoint_state,
                     "schema_hash": result.schema_hash,
+                    **(
+                        {
+                            **scope,
+                            "rows_scanned": result.rows_scanned,
+                            "rows_excluded": result.rows_excluded,
+                        }
+                        if cohort is not None
+                        else {}
+                    ),
                 }
             )
         except IngestError as error:
@@ -285,7 +517,12 @@ class PipelineExecutor:
         phase: str,
     ) -> None:
         result: dict[str, Any] = {"error_kind": error.kind, "error_location": error.location}
+        from medqc_ingest.adapters.cache import JdbcFailure
+
         current: BaseException | None = error
+        if isinstance(error, JdbcFailure):
+            result.update(error.diagnostic)
+            current = None
         visited: set[int] = set()
         while current is not None and id(current) not in visited:
             visited.add(id(current))

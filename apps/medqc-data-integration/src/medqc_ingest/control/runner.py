@@ -6,7 +6,10 @@ import re
 from collections.abc import Mapping
 from typing import Any, Protocol
 
+from medqc_ingest.control.error_policy import classify
 from medqc_ingest.control.models import ControlError, SourceLimited
+from medqc_ingest.control.senior_counts import SENIOR_COUNTS
+from medqc_ingest.supply_versions import ORDER_REVIEWS, REVIEW_COUNTS
 
 
 class UnitExecutor(Protocol):
@@ -58,9 +61,59 @@ _RESULT_KEYS = frozenset(
         "location",
         "sqlstate",
         "native",
+        "jdbc_exception",
+        "elapsed_ms",
+        "cohort_id",
+        "cohort_sha256",
+        "cohort_cases",
+        "rows_scanned",
+        "rows_excluded",
+        "category",
+        "retry_policy",
+        "failure_scope",
+        "confirmed_after_recovery",
     }
 )
 _CODE = re.compile(r"[A-Za-z0-9_.:/-]{1,128}")
+
+UNIT_COUNTS = frozenset(
+    {
+        *SENIOR_COUNTS, "rx_items", "rx_pending", "rx_missing_binding", "rx_withdrawn", "rx_excluded",
+        "fetched",
+        "inserted",
+        "updated",
+        "unchanged",
+        "canonical",
+        "duplicate_observations",
+        "daily_empty_batches",
+        "daily_duplicates",
+        "daily_conflicts",
+        "daily_cache_conflicts",
+        "daily_binding_conflicts",
+        "daily_binding_missing",
+        "daily_withdrawn",
+        *ORDER_REVIEWS, *REVIEW_COUNTS,
+        "daily_excluded",
+        "daily_pending_review",
+        "periop_conflicts",
+        "periop_pending_review",
+        "periop_withdrawn",
+        "catalog_roster",
+        "mr_roster",
+        "discharge_supplement_roster",
+        "catalog_covered",
+        "catalog_receipt_covered",
+        "catalog_admission_receipt",
+        "catalog_discharge_receipt",
+        "catalog_covered_without_receipt",
+        "catalog_missing_no_batch_member",
+        "catalog_missing_target",
+    }
+)
+
+
+def _has_order_review(extracted: Mapping[str, Any]) -> bool:
+    return any(extracted.get("counts", {}).get(k) for k in (*ORDER_REVIEWS, "review_rows"))
 
 
 def safe_result(result: Mapping[str, Any]) -> dict[str, Any]:
@@ -71,11 +124,21 @@ def safe_result(result: Mapping[str, Any]) -> dict[str, Any]:
         if key == "counts":
             if (
                 not isinstance(value, dict)
-                or set(value) - {"fetched", "inserted", "updated", "unchanged"}
+                or set(value) - UNIT_COUNTS
                 or any(type(v) is not int or v < 0 for v in value.values())
             ):
                 raise ControlError("unsafe_result", "runner_counts")
-        elif key in {"batch_id", "publish_batch_id", "selected", "written"}:
+        elif key in {
+            "batch_id",
+            "publish_batch_id",
+            "selected",
+            "written",
+            "cohort_cases",
+            "rows_scanned",
+            "rows_excluded",
+            "confirmed_after_recovery",
+            "elapsed_ms",
+        }:
             if value is not None and (type(value) is not int or value < 0):
                 raise ControlError("unsafe_result", "runner_numeric_result")
         elif key == "native":
@@ -109,6 +172,85 @@ class JobRunner:
         self.repository.mark_recovery(job_id, token, reason)
         return {"job_id": job_id, "status": "recovery_required", "code": reason}
 
+    def _run_dates(self, job: dict[str, Any]) -> dict[str, Any]:
+        job_id, token = job["job_id"], job["lease_token"]
+        for unit in self.repository.units(job_id):
+            if unit["status"] in {"succeeded", "source_limited", "failed"}:
+                continue
+            current = self.repository.get_job(job_id)
+            if current is None or current["status"] != "running":
+                return self._recovery(job_id, token, "lease_lost")
+            if current["cancel_requested"]:
+                self.repository.finish_job(job_id, token, "cancelled")
+                return {"job_id": job_id, "status": "cancelled"}
+            execution_job = dict(job)
+            dependencies = [
+                u
+                for u in self.repository.units(job_id)
+                if u["interface_name"] == unit["interface_name"]
+                and u["source_date"] == unit["source_date"]
+                and u["phase"] == "extract"
+            ]
+            missing_dependency = (
+                unit["phase"] == "publish"
+                and unit["source_date"] is not None
+                and (len(dependencies) != 1 or dependencies[0]["status"] != "succeeded")
+            )
+            if not self.repository.start_unit(job_id, token, unit["unit_id"]):
+                return self._recovery(job_id, token, "lease_lost")
+            try:
+                if missing_dependency:
+                    raise UnitFailure(
+                        "dependency_failed",
+                        "runner_extract_dependency",
+                        result={
+                            "code": "dependency_failed",
+                            "location": "runner_extract_dependency",
+                        },
+                    )
+                if unit["phase"] == "publish" and dependencies:
+                    execution_job["_dependency_batches"] = [dependencies[0]["result"]["batch_id"]]
+                result = safe_result(self.executor.execute(execution_job, unit))
+                # 排除键没有新成员。只在合格成员发布后标部分完成，不放宽失败依赖校验。
+                if unit["phase"] == "publish" and dependencies:
+                    extracted = dependencies[0]["result"]
+                elif unit["phase"] == "extract" and not job["request"].get("publish", True):
+                    extracted = result
+                else:
+                    extracted = {}
+                if _has_order_review(extracted):
+                    result["source_limited"] = True
+                status = "source_limited" if result.get("source_limited") else "succeeded"
+            except SourceLimited as error:
+                result, status = safe_result(error.result), "source_limited"
+            except Exception as error:
+                uncertain = isinstance(error, UnitFailure) and error.recovery_required
+                result = self._failure(error)
+                result.update(classify(result, uncertain=uncertain))
+                status = "failed"
+            if not self.repository.finish_unit(job_id, token, unit["unit_id"], status, result):
+                return self._recovery(job_id, token, "unit_audit_unknown")
+            if status == "failed" and result.get("retry_policy") == "reconcile":
+                return self._recovery(job_id, token, "data_commit_unknown")
+            if status == "failed" and result.get("failure_scope") == "global":
+                self.repository.finish_job(job_id, token, "failed", result)
+                return {"job_id": job_id, "status": "failed", "error": result}
+        units = self.repository.units(job_id)
+        failures = [u["result"] for u in units if u["status"] == "failed"]
+        status = (
+            "failed"
+            if failures
+            else (
+                "completed_with_source_limitations"
+                if any(u["status"] == "source_limited" for u in units)
+                else "succeeded"
+            )
+        )
+        final_error = failures[0] if failures else None
+        if not self.repository.finish_job(job_id, token, status, final_error):
+            return self._recovery(job_id, token, "job_audit_unknown")
+        return {"job_id": job_id, "status": status, "error": final_error or {}}
+
     def run(self, claimed_job: dict[str, Any]) -> dict[str, Any]:
         job_id, token = str(claimed_job["job_id"]), str(claimed_job["lease_token"])
         identity_owner = getattr(self.executor, "execution_identity", None)
@@ -118,6 +260,17 @@ class JobRunner:
                 return self._recovery(job_id, token, "binding_owner_unavailable")
             if not binder(job_id, token, identity_owner(claimed_job)):
                 return self._recovery(job_id, token, "binding_identity_mismatch")
+        if "reused_cache" in claimed_job["request"]:
+            # 零单元或全部已完成时也必须核对实际持久化的执行范围。
+            verify = getattr(self.executor, "verify_partial_day", None)
+            if verify is None:
+                return self._recovery(job_id, token, "partial_day_executor_scope")
+            try:
+                verify(claimed_job, self.repository.units(job_id))
+            except ControlError as error:
+                return self._recovery(job_id, token, error.location)
+        if claimed_job["request"].get("plan_version") == 2:
+            return self._run_dates(claimed_job)
         limited = False
         for unit in sorted(self.repository.units(job_id), key=lambda value: int(value["sequence"])):
             if unit["status"] in {"succeeded", "source_limited"}:
@@ -136,6 +289,8 @@ class JobRunner:
                 return self._recovery(job_id, token, "lease_lost")
             try:
                 result = safe_result(self.executor.execute(claimed_job, unit))
+                if _has_order_review(result):
+                    result["source_limited"] = True
                 is_limited = bool(result.get("source_limited"))
             except SourceLimited as exc:
                 result = safe_result(dict(exc.result, source_limited=True))

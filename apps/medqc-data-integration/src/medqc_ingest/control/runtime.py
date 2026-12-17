@@ -26,13 +26,24 @@ def _object(value: Any, allowed: set[str], location: str) -> dict[str, Any]:
     return dict(value)
 
 
-def _file(value: Any, location: str) -> Path:
+def _file(value: Any, location: str, *, must_exist: bool = True) -> Path:
     _require(isinstance(value, str), location)
+    if value.startswith("@credential/"):
+        name = value[len("@credential/") :]
+        root = os.environ.get("CREDENTIALS_DIRECTORY", "")
+        _require(
+            bool(root)
+            and Path(root).is_absolute()
+            and name not in {".", ".."}
+            and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", name) is not None,
+            location,
+        )
+        value = str(Path(root) / name)
     path = Path(value)
     name = path.name.lower()
     _require(
         path.is_absolute()
-        and path.is_file()
+        and (not must_exist or path.is_file())
         and path.suffix.lower() != ".env"
         and name != ".env"
         and not name.startswith(".env."),
@@ -55,7 +66,9 @@ def _positive(value: Any, maximum: float, location: str) -> float:
     return float(value)
 
 
-def _postgres(document: Any, *, control: bool) -> PassfilePostgresSettings:
+def _postgres(
+    document: Any, *, control: bool, isolated_port: int | None = None
+) -> PassfilePostgresSettings:
     config = _object(document, {"host", "port", "database", "user", "passfile"}, "runtime_pg_keys")
     host, database, user = config.get("host"), config.get("database"), config.get("user")
     port = config.get("port", 5432)
@@ -69,11 +82,19 @@ def _postgres(document: Any, *, control: bool) -> PassfilePostgresSettings:
             "runtime_control_database",
         )
         _require(user in {"medqc_job_api", "medqc_job_worker"}, "runtime_control_user")
+    elif isolated_port is not None:
+        _require(
+            1024 < port == isolated_port < 65536
+            and port != 5432
+            and user == "medqc_sync"
+            and re.fullmatch(r"delivery_(ingest|cdm)_[a-f0-9]{12}", database) is not None,
+            "runtime_isolated_data_target",
+        )
     else:
         _require(
             re.fullmatch(
                 r"medqc_(?:sync_(?:ingest|cdm)_acceptance|(?:ingest|cdm)_takeover|"
-                r"periop_live_(?:ingest|cdm))_[0-9]{14}",
+                r"periop_live_(?:ingest|cdm))_[0-9]{14}|medqc_sync_(?:ingest|cdm)",
                 database,
             )
             is not None,
@@ -93,8 +114,12 @@ def _postgres(document: Any, *, control: bool) -> PassfilePostgresSettings:
 
 
 def _catalog(document: Any, approvals: Any) -> dict[str, Any]:
-    metadata = _object(document, {"core13", "periop13"}, "runtime_catalog")
-    approval_map = _object(approvals, {"periop13"}, "runtime_profile_approvals")
+    metadata = _object(
+        document,
+        {"core13", "periop13", "accepted_manual", "clinical_primary_pilot"},
+        "runtime_catalog",
+    )
+    approval_map = _object(approvals, {"periop13", "accepted_manual"}, "runtime_profile_approvals")
     periop = metadata.get("periop13", {})
     if isinstance(periop, dict) and (periop.get("enabled") is True or periop.get("ready") is True):
         approval = _object(approval_map.get("periop13", {}), {"file", "sha256"}, "runtime_approval")
@@ -120,6 +145,18 @@ def _catalog(document: Any, approvals: Any) -> dict[str, Any]:
             and evidence.get("active_interfaces") == 13,
             "runtime_profile_not_live_validated",
         )
+    manual = metadata.get("accepted_manual", {})
+    if isinstance(manual, dict) and (manual.get("enabled") is True or manual.get("ready") is True):
+        approval = _object(
+            approval_map.get("accepted_manual", {}), {"file", "sha256"}, "runtime_manual_approval"
+        )
+        path = _file(approval.get("file"), "runtime_manual_approval_file")
+        expected = "a005006693f3370d01fa30697f03c475a49892d66228d1328c2ab1bd314bc7d0"
+        _require(
+            approval.get("sha256") == expected
+            and hashlib.sha256(path.read_bytes()).hexdigest() == expected,
+            "runtime_manual_approval_integrity",
+        )
     ProfileCatalog(metadata)  # 包内冻结合同及不可扩大策略也在装配前检查。
     return metadata
 
@@ -129,6 +166,7 @@ class ApiRuntime:
     bind: str = "127.0.0.1"
     port: int = 8766
     tokens_file: Path | None = None
+    date_recovery_profiles: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -166,7 +204,20 @@ class ControlRuntime:
             "runtime_role_connection",
         )
         metadata = _catalog(document.get("catalog", {}), document.get("profile_approvals", {}))
-        api = _object(document.get("api", {}), {"bind", "port", "tokens_file"}, "runtime_api")
+        api = _object(
+            document.get("api", {}),
+            {"bind", "port", "tokens_file", "date_recovery_profiles"},
+            "runtime_api",
+        )
+        recovery_profiles = api.get("date_recovery_profiles", [])
+        _require(
+            isinstance(recovery_profiles, list)
+            and all(
+                isinstance(p, str) and p in {"core13", "periop13", "accepted_manual"}
+                for p in recovery_profiles
+            ),
+            "runtime_recovery_profiles",
+        )
         _require(api.get("bind", "127.0.0.1") == "127.0.0.1", "runtime_api_loopback")
         api_port = api.get("port", 8766)
         _require(type(api_port) is int and 1024 <= api_port <= 65535, "runtime_api_port")
@@ -215,7 +266,11 @@ class ControlRuntime:
             config_path,
             pg,
             metadata,
-            ApiRuntime(port=api_port, tokens_file=token_file),
+            ApiRuntime(
+                port=api_port,
+                tokens_file=token_file,
+                date_recovery_profiles=tuple(recovery_profiles),
+            ),
             WorkerRuntime(
                 worker_id,
                 poll,
@@ -235,12 +290,46 @@ class ControlRuntime:
         _require(self.postgres.user == "medqc_job_worker", "runtime_api_bindings_forbidden")
         _require(self.worker.bindings_file is not None, "runtime_bindings_required")
         path = _file(str(self.worker.bindings_file), "runtime_bindings_file")
-        document = _object(_json_file(path), {"profiles"}, "runtime_bindings_keys")
+        document = _object(
+            _json_file(path),
+            {"profiles", "daily_dual", "daily_dual_reverse", "periop_dual_reverse"},
+            "runtime_bindings_keys",
+        )
         profiles = _object(
-            document.get("profiles"), {"core13", "periop13"}, "runtime_bindings_profiles"
+            document.get("profiles"),
+            {"core13", "periop13", "accepted_manual", "clinical_primary_pilot"},
+            "runtime_bindings_profiles",
         )
         result = {}
+        reverse = document.get("daily_dual_reverse", False)
+        _require(isinstance(reverse, bool), "daily_dual_reverse_configuration")
+        if reverse:
+            result["daily_dual_reverse"] = True
+        periop_reverse = document.get("periop_dual_reverse", False)
+        _require(type(periop_reverse) is bool, "periop_dual_reverse_configuration")
+        if periop_reverse:
+            result["periop_dual_reverse"] = True
+        isolated_port = None
+        if "daily_dual" in document:
+            from medqc_ingest.control.daily_followup import DailyFiles
+
+            result["daily_dual"] = DailyFiles.load(document["daily_dual"])
+            policy = result["daily_dual"].visit_index
+            if policy and policy.target == "formal":
+                _require(reverse and periop_reverse, "four_schedule_reverse_required")
+            if policy and policy.target == "isolated":
+                _require(
+                    re.fullmatch(r"medqc_sync_control_acceptance_[0-9]{14}", self.postgres.database)
+                    and 1024 < self.postgres.port < 65536 and self.postgres.port != 5432,
+                    "runtime_isolated_control_target",
+                )
+                isolated_port = self.postgres.port
         for name, value in profiles.items():
+            if name == "clinical_primary_pilot":
+                from medqc_ingest.control.primary_pilot import load_binding
+
+                result[name] = load_binding(value, isolated_port=isolated_port)
+                continue
             binding = _object(
                 value,
                 {
@@ -250,17 +339,23 @@ class ControlRuntime:
                     "chunk_size",
                     "initial_incremental_start",
                     "statement_timeout_seconds",
+                    "cohort_directory",
+                    "delivery_revision",
                 },
                 "runtime_binding_keys",
             )
             source_file = binding.get("source_config_file")
+            if isolated_port is not None:
+                _require(source_file is None, "runtime_isolated_cache_source")
             source = (
-                source_settings(_file(source_file, "runtime_source_config"))
+                self._manual_source(_file(source_file, "runtime_source_config"))
+                if source_file is not None and name == "accepted_manual"
+                else source_settings(_file(source_file, "runtime_source_config"))
                 if source_file is not None
                 else None
             )
-            ingest = _postgres(binding.get("ingest"), control=False)
-            cdm = _postgres(binding.get("cdm"), control=False)
+            ingest = _postgres(binding.get("ingest"), control=False, isolated_port=isolated_port)
+            cdm = _postgres(binding.get("cdm"), control=False, isolated_port=isolated_port)
             _require(
                 ingest.database != cdm.database
                 and "ingest" in ingest.database
@@ -289,5 +384,83 @@ class ControlRuntime:
                 )
             timeout = binding.get("statement_timeout_seconds", 120)
             _require(type(timeout) is int and 1 <= timeout <= 3600, "runtime_statement_timeout")
-            result[name] = PipelineBinding(source, ingest, cdm, chunk, initial, timeout)
+            cohort_directory = None
+            if "cohort_directory" in binding:
+                raw_path = binding["cohort_directory"]
+                _require(
+                    name == "accepted_manual"
+                    and isinstance(raw_path, str)
+                    and Path(raw_path).is_absolute(),
+                    "runtime_cohort_directory",
+                )
+                cohort_directory = Path(raw_path)
+                _require(
+                    cohort_directory.is_dir() and not cohort_directory.is_symlink(),
+                    "runtime_cohort_directory",
+                )
+            result[name] = PipelineBinding(
+                source,
+                ingest,
+                cdm,
+                chunk,
+                initial,
+                timeout,
+                cohort_directory,
+                binding.get("delivery_revision"),
+            )
+            revision = binding.get("delivery_revision")
+            _require(
+                revision is None
+                or isinstance(revision, str)
+                and re.fullmatch(r"[a-zA-Z0-9_.:-]{1,80}", revision) is not None,
+                "runtime_delivery_revision",
+            )
+        if "daily_dual" in result or reverse or periop_reverse:
+            pilot = result.get("clinical_primary_pilot")
+            _require(pilot is not None and pilot.enabled, "daily_dual_clinical_binding")
+            for name, item in result.items():
+                if name in {"core13", "periop13", "accepted_manual"}:
+                    _require(
+                        (
+                            item.ingest.host,
+                            item.ingest.port,
+                            item.ingest.database,
+                            item.cdm.host,
+                            item.cdm.port,
+                            item.cdm.database,
+                        )
+                        == (
+                            pilot.ingest.host,
+                            pilot.ingest.port,
+                            pilot.ingest.database,
+                            pilot.cdm.host,
+                            pilot.cdm.port,
+                            pilot.cdm.database,
+                        ),
+                        "daily_dual_shared_endpoints",
+                    )
         return result
+
+    @staticmethod
+    def _manual_source(path: Path) -> Any:
+        """显式人工目录支持Linux JDBC；不影响旧ODBC目录与API秘密隔离。"""
+        from medqc_ingest.config import Settings
+
+        values = _json_file(path)
+        _require(all(isinstance(v, str) for v in values.values()), "runtime_source_types")
+        values["MEDQC_CACHE_PASSWORD_FILE"] = str(
+            _file(values.get("MEDQC_CACHE_PASSWORD_FILE"), "runtime_source_password_reference")
+        )
+        source = Settings.load(values, need_ingest=False, need_cdm=False).source
+        _require(source is not None, "runtime_source_required")
+        assert source is not None
+        if source.adapter == "jdbc":
+            _require(
+                source.jdbc_driver == "com.intersys.jdbc.CacheDriver"
+                and source.jdbc_url
+                == f"jdbc:Cache://{source.host}:{source.port}/{source.namespace}"
+                and len(source.jdbc_jars) == 1
+                and all(Path(j).is_absolute() and Path(j).is_file() for j in source.jdbc_jars),
+                "runtime_jdbc_contract",
+            )
+        return source

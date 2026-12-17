@@ -79,3 +79,44 @@ jobs:
           ip link set lo up
           runuser -u "$SUDO_USER" -- env JOINT_PYTHON="$JOINT_PYTHON" bash "$GITHUB_WORKSPACE/apps/medqc-web/backend/scripts/run_frontpage_sync_pg_ci.sh"
           ISOLATED
+
+  sync-final-postgres16:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Install sync test dependencies
+        run: python -m pip install -e 'apps/medqc-data-integration[control,dev]' httpx==0.28.1
+      - name: Synthetic sync regression with loopback only
+        working-directory: apps/medqc-data-integration
+        shell: bash
+        run: |
+          export TEST_PYTHON="$(command -v python)"
+          sudo --preserve-env=TEST_PYTHON unshare --net bash -euo pipefail <<'NET'
+          ip link set lo up
+          runuser -u "$SUDO_USER" -- env TEST_PYTHON="$TEST_PYTHON" bash -euo pipefail <<'TEST'
+          export MEDQC_TEST_PG_BIN=/usr/lib/postgresql/16/bin MEDQC_TEST_PG_MAJOR=16
+          export PYTHONPATH="$PWD/src:$PWD/tools" MEDQC_REVIEW_SRC="$PWD/src"
+          export MEDQC_PG_DRIVER=psycopg2 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+          "$TEST_PYTHON" -m pytest -q --tb=short --junitxml="$PWD/sync-result.xml" \
+            tests/test_sf03_orders.py tests/test_order_field_versions.py \
+            tests/test_sf03_fields.py tests/test_sf02_anesthesia.py \
+            tests/test_phase1_postgres.py::test_order_flow tests/test_r6_postgres.py \
+            tests/test_full_cache_schedule.py tests/test_full_cache_schedule_postgres.py \
+            tests/test_rx01_service_entry.py tests/test_clinical_rx_postgres.py \
+            tests/test_review_recovery_postgres.py::test_cli_double_replay \
+            tests/test_surgery_standard_postgres.py::test_serial_lifecycle \
+            tests/test_surgery_standard_postgres.py::test_standard_surgery_revision_family \
+            tests/test_surgery_standard_postgres.py::test_serial_exact_duplicate \
+            tests/test_surgery_standard_postgres.py::test_prefix_alone_preserves_current_owner \
+            tests/test_surgery_standard_postgres.py::test_standard_revision_requires_retiring_the_existing_row \
+            tests/test_surgery_discharge_locked.py tests/test_discharge_roster_schedule_postgres.py \
+            tests/test_senior_schedule_postgres.py tests/test_cdm_reader_gate.py
+          "$TEST_PYTHON" -c 'import xml.etree.ElementTree as et; assert not et.parse("sync-result.xml").findall(".//skipped")'
+          TEST
+          NET

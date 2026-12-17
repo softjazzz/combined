@@ -188,6 +188,23 @@ def test_publish_only_does_not_open_source_and_reuses_publish_service():
     service.assert_called_once()
 
 
+def test_reverse_protection_rejects_legacy_daily_publish_before_connecting():
+    executor = PipelineExecutor(
+        ProfileCatalog({"accepted_manual": {"enabled": True, "ready": True}}),
+        {"accepted_manual": binding(), "daily_dual_reverse": True},
+        repository_factory=lambda *_: pytest.fail("no repository for legacy daily publish"),
+    )
+    with pytest.raises(ControlError, match="daily_cache_guard_requires_v2"):
+        executor.execute(
+            *task(
+                mode="publish_only",
+                phase="publish",
+                profile="accepted_manual",
+                interface="web.daily_course_record",
+            )
+        )
+
+
 def test_incremental_cannot_skip_day_or_bootstrap_without_explicit_binding():
     calls = []
     for checkpoint in (None, datetime(2026, 10, 27, tzinfo=source_zone("Asia/Shanghai"))):
