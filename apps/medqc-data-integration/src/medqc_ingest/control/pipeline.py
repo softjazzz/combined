@@ -171,25 +171,49 @@ class PipelineExecutor:
     def execution_identity(self, job: dict[str, Any]) -> str:
         """冻结数据面与合同身份；摘要不含密码、秘密文件路径或患者内容。"""
         profile = str(job["request"]["profile"])
-        binding = self.bindings.get(profile)
+        # 每日任务与手工试点共用 Clinical 数据面，任务类型和执行计划仍分别锁定。
+        daily = profile == "clinical_daily_supplement"
+        binding = self.bindings.get("clinical_primary_pilot" if daily else profile)
         if binding is None:
             raise ControlError("configuration_error", "pipeline_binding", 503)
 
         def identity(value: Any, names: tuple[str, ...]) -> list[Any] | None:
             return [getattr(value, name) for name in names] if value is not None else None
 
-        document = {
-            "version": "binding-exact-temporal-v1",
-            "profile": profile,
-            "source": identity(binding.source, ("adapter", "host", "port", "namespace", "user")),
-            "ingest": identity(binding.ingest, ("host", "port", "database", "user")),
-            "cdm": identity(binding.cdm, ("host", "port", "database", "user")),
-            "initial": str(binding.initial_incremental_start),
-            "contracts": [
-                asdict(self.catalog.resolve_spec(profile, name))
-                for name in sorted(job["request"]["interfaces"])
-            ],
-        }
+        if daily or profile == "clinical_primary_pilot":
+            pg = ("host", "port", "database", "user")
+            document = {
+                "version": "clinical-binding-v1",
+                "profile": profile,
+                "source": identity(binding.source, pg),
+                "ingest": identity(binding.ingest, pg),
+                "cdm": identity(binding.cdm, pg),
+                "plan": binding.plan_hash,
+                "contracts": {name: asdict(c) for name, c in binding.contracts.items()},
+            }
+            if daily:
+                files = self.bindings.get("daily_dual")
+                if files is None:
+                    raise ControlError("configuration_error", "daily_dual_binding_disabled", 503)
+                document["policy"] = identity(files, (
+                    "four_documents", "discharge_roster", "scan_from_day", "late_four_from_day",
+                    "rx_from_day", "rx_source_user", "rx_approval_ref", "senior_approval_ref",
+                    "serial_from_day", "serial_approval_ref",
+                ))
+                document["evidence"] = job["request"]["daily_dual_evidence"]
+        else:
+            document = {
+                "version": "binding-exact-temporal-v1",
+                "profile": profile,
+                "source": identity(binding.source, ("adapter", "host", "port", "namespace", "user")),
+                "ingest": identity(binding.ingest, ("host", "port", "database", "user")),
+                "cdm": identity(binding.cdm, ("host", "port", "database", "user")),
+                "initial": str(binding.initial_incremental_start),
+                "contracts": [
+                    asdict(self.catalog.resolve_spec(profile, name))
+                    for name in sorted(job["request"]["interfaces"])
+                ],
+            }
         return (
             "v1:"
             + hashlib.sha256(
