@@ -11,11 +11,12 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any
 
 from medqc_ingest.config import read_secret
-from medqc_ingest.control.admission import AdmissionService
+from medqc_ingest.control.admission import AdmissionService, validate_retry
 from medqc_ingest.control.models import Actor, ControlError
 from medqc_ingest.control.ports import ControlRepository
 from medqc_ingest.control.profiles import ProfileCatalog
@@ -99,8 +100,8 @@ def dispatch(args: argparse.Namespace) -> int:
     if args.command == "job":
         if args.action == "submit":
             payload = {"profile": args.profile, "interfaces": args.interfaces, "mode": args.mode}
-            for name in ("start_date", "end_date", "publish"):
-                if getattr(args, name) is not None:
+            for name in ("start_date", "end_date", "publish", "cohort_id", "cohort_sha256", "plan_version"):
+                if getattr(args, name, None) is not None:
                     payload[name] = getattr(args, name)
             return _result(services.admission.submit(payload, actor, args.idempotency_key))
         actor.require("read" if args.action in {"list", "show"} else "run")
@@ -115,8 +116,7 @@ def dispatch(args: argparse.Namespace) -> int:
             job = repository.get_job(args.job_id)
             if job is None:
                 raise ControlError("not_found", "cli_job", 404)
-            request = job["request"]
-            services.catalog.validate(request["profile"], request["interfaces"], request["mode"])
+            validate_retry(services.catalog, job)
             return _result(repository.retry(args.job_id, actor.actor_id))
         if args.action == "cancel":
             return _result(repository.cancel(args.job_id, actor.actor_id))
@@ -130,10 +130,7 @@ def dispatch(args: argparse.Namespace) -> int:
             if job is None:
                 raise ControlError("not_found", "cli_job", 404)
             if args.decision == "retry":
-                request = job["request"]
-                services.catalog.validate(
-                    request["profile"], request["interfaces"], request["mode"]
-                )
+                validate_retry(services.catalog, job)
             # 这是授权操作者核对后的声明，不声称工具自动核验了外部进程或提交状态。
             return _result(repository.reconcile(args.job_id, actor.actor_id, args.decision, proof))
     if args.command == "schedule":
@@ -188,7 +185,11 @@ def run_api(config_path: Path) -> int:
     if token_file is None:
         raise ControlError("configuration_error", "api_tokens_file", 503)
     app = create_app(
-        services.admission, services.repository, TokenAuth.from_file(token_file), services.catalog
+        services.admission,
+        services.repository,
+        TokenAuth.from_file(token_file),
+        services.catalog,
+        date_recovery_profiles=services.runtime.api.date_recovery_profiles,
     )
     uvicorn.run(
         app,
@@ -236,11 +237,27 @@ def run_worker(config_path: Path, *, once: bool = False) -> int:
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
 
+    def verify_day(day: date, proofs: dict[str, Any]) -> None:
+        from medqc_ingest.control.cache_day_proof import verify_cache_day
+
+        binding = services.runtime.load_bindings().get("accepted_manual")
+        if binding is None:
+            raise ControlError("configuration_error", "partial_day_binding_required", 503)
+        verify_cache_day(
+            binding, day, proofs, approved_interfaces=services.catalog.get("accepted_manual").specs
+        )
+
+    scheduler = Scheduler(services.repository, services.admission, verify_cache_day=verify_day)
+    from medqc_ingest.control.daily_followup import DailyFiles, DailyFollowups
+
+    files = DailyFiles.from_file(settings.bindings_file)
+    if files is not None:
+        scheduler = DailyFollowups(scheduler, services.repository, files)
     supervisor = WorkerSupervisor(
         services.repository,
         start,
         worker_id=settings.worker_id,
-        scheduler=Scheduler(services.repository, services.admission),
+        scheduler=scheduler,
         lease_seconds=settings.lease_seconds,
         heartbeat_seconds=settings.heartbeat_seconds,
         poll_seconds=settings.poll_seconds,

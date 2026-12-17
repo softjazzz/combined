@@ -102,12 +102,23 @@ class WorkerSupervisor:
                 status = str(current["status"])
             self.process, self.job = None, None
             self.lease_lost = False
-            if current is not None and status == "failed" and self._retryable(current):
+            if (
+                current is not None
+                and current.get("request", {}).get("plan_version") != 2
+                and status == "failed"
+                and self._retryable(current)
+            ):
                 attempt = int(current["attempt_count"])
                 self.retry_pending = job_id, self.clock() + self.retry_delays[attempt - 1]
                 return {"status": "retry_wait", "job_id": job_id}
             return {"status": status, "job_id": job_id, "exit_code": exit_code}
         self._schedule()
+        # v2按持久化retry_at轮询；重启不丢预算，不与旧job重试叠加，也不阻塞等待。
+        retry = getattr(self.repository, "retry_transient", None)
+        candidates = getattr(self.repository, "due_retry_jobs", None)
+        if retry is not None and candidates is not None and self.automatic_retries:
+            for job_id in candidates(self.automatic_retries):
+                retry(job_id, "worker:" + self.worker_id, self.automatic_retries)
         if self.retry_pending is not None:
             retry_id, after = self.retry_pending
             if self.clock() < after:

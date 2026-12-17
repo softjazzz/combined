@@ -86,6 +86,48 @@ class PostgresJobRepository:
             connection.close()
             raise
 
+    @staticmethod
+    def _load_day_work(
+        cursor: Any, store: MemoryJobRepository, day: str, interfaces: Sequence[str]
+    ) -> None:
+        # 同一条语句取得一致快照。按日期筛实际单元，同时保留有任务声明但无单元的异常作业。
+        cursor.execute(
+            """
+            WITH day_units AS (
+                SELECT job_id, jsonb_agg(record_json) AS units
+                FROM sync_control.job_unit
+                WHERE record_json->>'interface_name'=ANY(%(names)s)
+                  AND (record_json->>'source_date'=%(day)s OR record_json->>'source_date' IS NULL)
+                GROUP BY job_id
+            )
+            SELECT j.record_json, u.units
+            FROM sync_control.job j LEFT JOIN day_units u USING(job_id)
+            WHERE ((j.record_json->'request'->'interfaces' ?| %(names)s OR u.units IS NOT NULL)
+                   AND (j.record_json->'request'->>'start_date' IS NULL
+                       OR j.record_json->'request'->>'end_date' IS NULL
+                       OR %(day)s BETWEEN j.record_json->'request'->>'start_date'
+                                     AND j.record_json->'request'->>'end_date'))
+               OR u.units @> jsonb_build_array(jsonb_build_object('source_date',%(day)s::text))
+            """,
+            {"day": day, "names": list(interfaces)},
+        )
+        for job, units in cursor.fetchall():
+            store.jobs[job["job_id"]] = job
+            for unit in units or ():
+                store.job_units[unit["unit_id"]] = unit
+
+    @staticmethod
+    def _load_day_marker(
+        cursor: Any, store: MemoryJobRepository, schedule_id: str, day: str
+    ) -> None:
+        cursor.execute(
+            "SELECT record_json FROM sync_control.event WHERE schedule_id=%s "
+            "AND record_json->>'kind'='partial_day_recorded' "
+            "AND record_json->'details'->>'day'=%s",
+            (schedule_id, day),
+        )
+        store.events = [r[0] for r in cursor.fetchall()]
+
     def _load(self, connection: Any, method: str, args: tuple[Any, ...]) -> MemoryJobRepository:
         with connection.cursor() as cursor:
             if method not in {
@@ -96,17 +138,53 @@ class PostgresJobRepository:
                 "list_schedules",
                 "get_schedule",
                 "due_schedules",
+                "partial_day_inventory",
+                "partial_day_recorded",
             }:
                 cursor.execute("SET LOCAL lock_timeout='10s'")
                 cursor.execute("SELECT pg_advisory_xact_lock(%s,%s)", _LOCK)
             cursor.execute("SELECT clock_timestamp()")
             now: datetime = cursor.fetchone()[0]
             store = MemoryJobRepository(clock=lambda: now)
+            if method == "partial_day_inventory":
+                self._load_day_work(cursor, store, args[0], args[1])
+                return store
+            if method in {"partial_day_recorded", "enqueue_partial_day"}:
+                schedule_id = _uuid(args[0])
+                day = args[1] if method == "partial_day_recorded" else args[2]
+                if method == "enqueue_partial_day":
+                    cursor.execute(
+                        "SELECT record_json FROM sync_control.schedule "
+                        "WHERE schedule_id=%s FOR UPDATE",
+                        (schedule_id,),
+                    )
+                    row = cursor.fetchone()
+                    if row is None:
+                        raise ControlError("not_found", "control.schedule", 404)
+                    store.schedules[schedule_id] = row[0]
+                self._load_day_marker(cursor, store, schedule_id, day)
+                if method == "enqueue_partial_day" and not store.events:
+                    # 与普通 submit/claim 共用事务级 advisory lock，并阻止其他连接直接修改候选行。
+                    cursor.execute(
+                        "LOCK TABLE sync_control.job, sync_control.job_unit "
+                        "IN SHARE ROW EXCLUSIVE MODE"
+                    )
+                    names = store.schedules[schedule_id]["config"]["request"]["interfaces"]
+                    self._load_day_work(cursor, store, day, names)
+                return store
             job_where, schedule_where = "false", "false"
             job_args: tuple[Any, ...] = ()
             schedule_args: tuple[Any, ...] = ()
             if method == "submit":
                 job_where, job_args = "idempotency_key=%s", (args[2],)
+            elif method == "enqueue_discharge_roster":
+                job_where = (
+                    "record_json->>'source'='schedule' AND "
+                    "record_json->'request'->>'start_date'=%s AND "
+                    "record_json->'request'->'daily_dual_evidence'->>'four_documents'='true' AND "
+                    "record_json->'request'->'interfaces'->>0=%s"
+                )
+                job_args = (args[0]["start_date"], args[0]["interfaces"][0])
             elif method == "claim":
                 job_where = (
                     "status IN ('running','recovery_required') OR job_id=(SELECT job_id "
@@ -135,6 +213,7 @@ class PostgresJobRepository:
                 "heartbeat",
                 "cancel",
                 "retry",
+                "retry_transient",
                 "start_unit",
                 "finish_unit",
                 "finish_job",
@@ -150,6 +229,7 @@ class PostgresJobRepository:
             elif method in {
                 "get_schedule",
                 "update_schedule",
+                "save_disabled_schedule",
                 "set_schedule_enabled",
                 "enqueue_schedule",
             }:
@@ -181,6 +261,14 @@ class PostgresJobRepository:
             )
             store.schedules = {row[0]["schedule_id"]: row[0] for row in cursor.fetchall()}
             if method == "enqueue_schedule":
+                request = args[3]
+                day = request.get("start_date")
+                if (
+                    day
+                    and request.get("end_date") == day
+                    and request.get("profile") == "accepted_manual"
+                ):
+                    self._load_day_marker(cursor, store, _uuid(args[0]), day)
                 cursor.execute(
                     "SELECT record_json FROM sync_control.schedule_fire "
                     "WHERE schedule_id=%s AND fire_at=%s",
@@ -264,7 +352,7 @@ class PostgresJobRepository:
                     )
                     if attribute == "fires" and cursor.rowcount != 1:
                         raise ControlError("schedule_conflict", "control.schedule_fire", 409)
-            for event in store.events:
+            for event in store.events[before.get("event_count", 0) :]:
                 cursor.execute(
                     "INSERT INTO sync_control.event "
                     "(event_id,job_id,schedule_id,created_at,record_json) VALUES (%s,%s,%s,%s,%s)",
@@ -277,14 +365,16 @@ class PostgresJobRepository:
                     ),
                 )
 
-    def _call(self, method: str, *args: Any, readonly: bool = False) -> Any:
+    def _call(self, method: str, *args: Any, readonly: bool = False, **kwargs: Any) -> Any:
         try:
             with closing(self._connect(readonly)) as connection, connection:
                 store = self._load(connection, method, args)
+                if readonly:
+                    return getattr(store, method)(*args, **kwargs)
                 before = self._snapshot(store)
-                result = getattr(store, method)(*args)
-                if not readonly:
-                    self._flush(connection, before, store)
+                before["event_count"] = len(store.events)
+                result = getattr(store, method)(*args, **kwargs)
+                self._flush(connection, before, store)
                 return result
         except ControlError:
             raise
@@ -300,6 +390,19 @@ class PostgresJobRepository:
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         return cast(dict[str, Any] | None, self._call("get_job", job_id, readonly=True))
+
+    def enqueue_discharge_roster(
+        self, request: dict[str, Any], *, restored_policy: str | None = None
+    ) -> dict[str, Any]:
+        if restored_policy is not None and not (
+            self.settings.host == "127.0.0.1"
+            and 1024 < self.settings.port < 65536 and self.settings.port != 5432
+            and re.fullmatch(r"medqc_sync_control_acceptance_[0-9]{14}", self.settings.database)
+        ):
+            raise ControlError("configuration_error", "runtime_isolated_control_target", 503)
+        return cast(dict[str, Any], self._call(
+            "enqueue_discharge_roster", request, restored_policy=restored_policy
+        ))
 
     def list_jobs(self, limit: int = 50) -> list[dict[str, Any]]:
         return cast(list[dict[str, Any]], self._call("list_jobs", limit, readonly=True))
@@ -328,8 +431,97 @@ class PostgresJobRepository:
     def retry(self, job_id: str, actor_id: str) -> dict[str, Any]:
         return cast(dict[str, Any], self._call("retry", job_id, actor_id))
 
+    def retry_transient(self, job_id: str, actor_id: str, maximum: int = 2) -> bool:
+        return cast(bool, self._call("retry_transient", job_id, actor_id, maximum))
+
+    def due_retry_jobs(self, maximum: int = 2) -> list[str]:
+        with closing(self._connect(True)) as connection, connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT j.job_id::text FROM sync_control.job j WHERE j.status='failed' "
+                "AND j.record_json->'request'->>'plan_version'='2' "
+                "AND (COALESCE(j.record_json->'error'->>'failure_scope','')<>'global' "
+                "OR j.record_json->'error'->>'retry_policy'='bounded') AND EXISTS("
+                "SELECT 1 FROM sync_control.job_unit u WHERE u.job_id=j.job_id AND "
+                "u.status='failed' AND u.record_json->'result'->>'retry_policy'='bounded' "
+                "AND (u.record_json->>'execution_attempts')::int<=%s AND "
+                "(u.record_json->>'retry_at')::timestamptz<=now()) "
+                "ORDER BY j.created_at,j.job_id LIMIT 100",
+                (maximum,),
+            )
+            return [row[0] for row in cursor.fetchall()]
+
+    def latest_daily_cache_units(
+        self,
+        days: list[str],
+        interfaces: tuple[str, ...] = ("web.mr", "web.daily_course_record"),
+    ) -> list[dict[str, Any]]:
+        with closing(self._connect(True)) as connection, connection.cursor() as cursor:
+            cursor.execute(
+                """
+                WITH latest_extract AS (
+                    SELECT DISTINCT ON (
+                           e.record_json->>'source_date',e.record_json->>'interface_name')
+                           e.job_id,e.status,e.record_json
+                    FROM sync_control.job_unit e JOIN sync_control.job j USING(job_id)
+                    WHERE e.record_json->>'phase'='extract'
+                    AND e.record_json->>'source_date'=ANY(%s)
+                    AND e.record_json->>'interface_name'=ANY(%s)
+                    AND j.record_json->'request'->>'plan_version'='2'
+                    AND j.record_json->'request'->>'mode'='replay'
+                    AND NOT (j.record_json->'request' ? 'cohort_id')
+                    ORDER BY e.record_json->>'source_date',e.record_json->>'interface_name',
+                             j.created_at DESC,j.job_id DESC,e.sequence
+                )
+                SELECT p.record_json || jsonb_build_object(
+                           'extract_batch',CASE WHEN e.status='succeeded'
+                           THEN e.record_json->'result'->'batch_id' END)
+                FROM latest_extract e JOIN sync_control.job_unit p ON p.job_id=e.job_id
+                AND p.record_json->>'phase'='publish'
+                AND p.record_json->>'source_date'=e.record_json->>'source_date'
+                AND p.record_json->>'interface_name'=e.record_json->>'interface_name'
+                """,
+                (days, list(interfaces)),
+            )
+            return [row[0] for row in cursor.fetchall()]
+
     def units(self, job_id: str) -> list[dict[str, Any]]:
         return cast(list[dict[str, Any]], self._call("units", job_id, readonly=True))
+
+    def partial_day_inventory(
+        self, day: str, interfaces: Sequence[str]
+    ) -> dict[str, dict[str, Any]]:
+        return cast(
+            dict[str, dict[str, Any]],
+            self._call("partial_day_inventory", day, interfaces, readonly=True),
+        )
+
+    def partial_day_recorded(self, schedule_id: str, day: str) -> bool:
+        return cast(bool, self._call("partial_day_recorded", schedule_id, day, readonly=True))
+
+    def enqueue_partial_day(
+        self,
+        schedule_id: str,
+        version: int,
+        day: str,
+        request: dict[str, Any] | None,
+        expect_proofs: dict[str, Any],
+        *,
+        fire_at: str | None = None,
+        next_fire: str | None = None,
+    ) -> dict[str, Any] | None:
+        return cast(
+            dict[str, Any] | None,
+            self._call(
+                "enqueue_partial_day",
+                schedule_id,
+                version,
+                day,
+                request,
+                expect_proofs,
+                fire_at=fire_at,
+                next_fire=next_fire,
+            ),
+        )
 
     def start_unit(self, job_id: str, token: str, unit_id: str) -> bool:
         return cast(bool, self._call("start_unit", job_id, token, unit_id))
@@ -357,6 +549,14 @@ class PostgresJobRepository:
 
     def create_schedule(self, config: dict[str, Any], actor_id: str) -> dict[str, Any]:
         return cast(dict[str, Any], self._call("create_schedule", config, actor_id))
+
+    def save_disabled_schedule(
+        self, schedule_id: str, version: int | None, config: dict[str, Any], actor_id: str
+    ) -> dict[str, Any]:
+        return cast(
+            dict[str, Any],
+            self._call("save_disabled_schedule", schedule_id, version, config, actor_id),
+        )
 
     def list_schedules(self) -> list[dict[str, Any]]:
         return cast(list[dict[str, Any]], self._call("list_schedules", readonly=True))

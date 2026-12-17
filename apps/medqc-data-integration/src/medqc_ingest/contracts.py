@@ -423,6 +423,7 @@ PUBLISH_CONTRACTS: Final[Mapping[str, PublishContractData]] = {
             "document_id",
             "record_content",
             "submit_datetime",
+            "discharge_time",
         ),
         "mappings": _UNDERSCORE
         + (
@@ -431,6 +432,7 @@ PUBLISH_CONTRACTS: Final[Mapping[str, PublishContractData]] = {
             ("ward_name", "ward_name", "text"),
             ("admission_date", "admission_date", "date"),
             ("discharge_date", "discharge_date", "date"),
+            ("discharge_date", "discharge_time", "datetime"),
             ("inpatient_duration", "inpatient_duration", "text"),
         ),
     },
@@ -456,6 +458,7 @@ INTERFACE_EVIDENCE_VERSIONS: Final = {
     )
     for name in RAW_KEY_FIELDS
 }
+INTERFACE_EVIDENCE_VERSIONS["web.discharge_record"] += ";projection:discharge-time-v1"
 MAJOR_DOCUMENT_NAMES: Final = tuple(
     name for name in RAW_KEY_FIELDS if name not in MORE_RAW_KEY_FIELDS
 )
@@ -511,7 +514,7 @@ def contract_export_document(
                 "prefix": "cache-exam-v1:",
             }
     return {
-        "contract_version": 3 if any(name in MORE_ARGUMENT_COUNTS for name in names) else 2,
+        "contract_version": 4 if any(name in MORE_ARGUMENT_COUNTS for name in names) else 3,
         "contains_phi": False,
         "contains_raw_values": False,
         "evidence_zip_sha256": EVIDENCE_ZIP_SHA256,

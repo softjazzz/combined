@@ -1,0 +1,212 @@
+{
+  "interface": "web.summary_record",
+  "argument_count": 1,
+  "key_fields": [
+    "institute_id",
+    "patient_id",
+    "visit_id",
+    "document_id"
+  ],
+  "source_columns": [
+    "institute_id",
+    "patient_id",
+    "name",
+    "sex",
+    "age_year",
+    "inpatno",
+    "mrno",
+    "visit_id",
+    "visit_type",
+    "admission_date",
+    "dept_name",
+    "ward_name",
+    "ward_no",
+    "bed_no",
+    "id_card_type",
+    "id_card_no",
+    "discharge_date",
+    "inpatient_duration",
+    "document_id",
+    "document_title",
+    "document_status",
+    "submitter",
+    "submitter_id",
+    "submit_datetime",
+    "tcm_diagnosis_summary",
+    "record_content",
+    "note",
+    "record_datetime",
+    "physician_sign",
+    "physician_sign_datetime",
+    "last_modifier",
+    "last_modifier_id",
+    "last_modified_datetime",
+    "update_time"
+  ],
+  "field_mappings": [
+    {
+      "source": "institute_id",
+      "target": "institute_id",
+      "target_type": "text"
+    },
+    {
+      "source": "patient_id",
+      "target": "patient_id",
+      "target_type": "text"
+    },
+    {
+      "source": "visit_id",
+      "target": "visit_id",
+      "target_type": "text"
+    },
+    {
+      "source": "document_id",
+      "target": "document_id",
+      "target_type": "text"
+    },
+    {
+      "source": "visit_type",
+      "target": "visit_type",
+      "target_type": "text"
+    },
+    {
+      "source": "record_content",
+      "target": "record_content",
+      "target_type": "text"
+    },
+    {
+      "source": "last_modifier",
+      "target": "last_modifier",
+      "target_type": "text"
+    },
+    {
+      "source": "last_modifier_id",
+      "target": "last_modifier_id",
+      "target_type": "text"
+    },
+    {
+      "source": "last_modified_datetime",
+      "target": "last_modified_datetime",
+      "target_type": "datetime"
+    },
+    {
+      "source": "update_time",
+      "target": "update_time",
+      "target_type": "datetime"
+    },
+    {
+      "source": "document_title",
+      "target": "document_title",
+      "target_type": "text"
+    },
+    {
+      "source": "document_status",
+      "target": "document_status",
+      "target_type": "text"
+    },
+    {
+      "source": "submitter",
+      "target": "submitter",
+      "target_type": "text"
+    },
+    {
+      "source": "submitter_id",
+      "target": "submitter_id",
+      "target_type": "text"
+    },
+    {
+      "source": "submit_datetime",
+      "target": "submit_datetime",
+      "target_type": "datetime"
+    },
+    {
+      "source": "inpatno",
+      "target": "inpat_no",
+      "target_type": "text"
+    },
+    {
+      "source": "mrno",
+      "target": "mr_no",
+      "target_type": "text"
+    },
+    {
+      "source": "name",
+      "target": "name",
+      "target_type": "text"
+    },
+    {
+      "source": "sex",
+      "target": "sex",
+      "target_type": "text"
+    },
+    {
+      "source": "age_year",
+      "target": "age_year",
+      "target_type": "text"
+    },
+    {
+      "source": "record_datetime",
+      "target": "record_datetime",
+      "target_type": "datetime"
+    },
+    {
+      "source": "physician_sign",
+      "target": "physician_sign",
+      "target_type": "text"
+    },
+    {
+      "source": "physician_sign_datetime",
+      "target": "physician_sign_datetime",
+      "target_type": "datetime"
+    }
+  ],
+  "raw_only_fields": [
+    {
+      "source": "admission_date",
+      "reason": "no_explicit_target_mapping"
+    },
+    {
+      "source": "dept_name",
+      "reason": "no_explicit_target_mapping"
+    },
+    {
+      "source": "ward_name",
+      "reason": "no_explicit_target_mapping"
+    },
+    {
+      "source": "ward_no",
+      "reason": "no_explicit_target_mapping"
+    },
+    {
+      "source": "bed_no",
+      "reason": "no_explicit_target_mapping"
+    },
+    {
+      "source": "id_card_type",
+      "reason": "no_explicit_target_mapping"
+    },
+    {
+      "source": "id_card_no",
+      "reason": "no_explicit_target_mapping"
+    },
+    {
+      "source": "discharge_date",
+      "reason": "no_explicit_target_mapping"
+    },
+    {
+      "source": "inpatient_duration",
+      "reason": "no_explicit_target_mapping"
+    },
+    {
+      "source": "tcm_diagnosis_summary",
+      "reason": "no_explicit_target_mapping"
+    },
+    {
+      "source": "note",
+      "reason": "no_explicit_target_mapping"
+    }
+  ],
+  "date_semantics": "UNCONFIRMED",
+  "source_timezone": "UNCONFIRMED",
+  "production_enabled": false
+}

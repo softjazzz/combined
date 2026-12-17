@@ -71,6 +71,48 @@ def load_bound(folder: Path, value: dict[str, Any], *, role: str = "worker") -> 
     return ControlRuntime.load(write_json(folder / "control.json", config), role=role)
 
 
+@pytest.mark.parametrize("flag", ["daily_dual_reverse", "periop_dual_reverse"])
+def test_reverse_only_uses_existing_contract_without_followup_files(tmp_path: Path, flag) -> None:
+    from types import SimpleNamespace
+
+    from medqc_ingest.control.daily_followup import DailyFiles
+
+    document = bind_document(tmp_path)
+    document[flag] = True
+    document["profiles"]["clinical_primary_pilot"] = {"enabled": True}
+    endpoints = document["profiles"]["core13"]
+    pilot = SimpleNamespace(
+        enabled=True,
+        ingest=SimpleNamespace(**endpoints["ingest"]),
+        cdm=SimpleNamespace(**endpoints["cdm"]),
+    )
+    runtime = load_bound(tmp_path, document)
+    with patch("medqc_ingest.control.primary_pilot.load_binding", return_value=pilot):
+        bindings = runtime.load_bindings()
+    assert bindings[flag] is True
+    assert bindings["clinical_primary_pilot"] is pilot
+    assert "daily_dual" not in bindings
+    assert DailyFiles.from_file(runtime.worker.bindings_file) is None
+
+    pilot.cdm.database = "other_cdm"
+    with (
+        patch("medqc_ingest.control.primary_pilot.load_binding", return_value=pilot),
+        pytest.raises(ControlError, match="daily_dual_shared_endpoints"),
+    ):
+        runtime.load_bindings()
+
+
+@pytest.mark.parametrize(
+    "value, location",
+    [(True, "daily_dual_clinical_binding"), ("true", "daily_dual_reverse_configuration")],
+)
+def test_reverse_only_rejects_invalid_worker_configuration(tmp_path: Path, value, location) -> None:
+    document = bind_document(tmp_path)
+    document["daily_dual_reverse"] = value
+    with pytest.raises(ControlError, match=location):
+        load_bound(tmp_path, document).load_bindings()
+
+
 @pytest.fixture(autouse=True)
 def no_pgpassword(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("PGPASSWORD", raising=False)

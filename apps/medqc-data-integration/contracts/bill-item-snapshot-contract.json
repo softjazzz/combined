@@ -1,0 +1,1033 @@
+{
+  "contract_version": "bill-item-local-snapshot-v1",
+  "required_alembic_revision": "20261101_000058",
+  "evidence": {
+    "result_zip": "cache-remaining-consolidated-result.zip",
+    "result_zip_sha256": "9080bd15db812cf01bb740e4f0db4e3e5c699ec02f2a581237358c751a0a95ea",
+    "execution_identity_contract_sha256": "891df0d9bcb022ed9e0fc9c6cb413449179df9d9df40d8ee68578a8c9728befc",
+    "orm_path": "apps/medqc-web/backend/app/database/models/cdm.py",
+    "orm_sha256": "3b49a6f66cb15fdf24bfa2d46186198d8222883ff0647d58b0053f99555f1405",
+    "source_error_text_included": false,
+    "contains_raw_values": false
+  },
+  "source_database": "medqc_remaining_ingest_20261102111152",
+  "target_database": "medqc_remaining_cdm_20261102111152",
+  "expected_windows": [
+    {
+      "date": "2026-10-26",
+      "inspection_batch_id": 73,
+      "rows": 10848,
+      "schema_hash": "780651464ed8e2b20d625f7c1585c022b4ae19c515cd3a1f4d7d63ff9f2be987",
+      "snapshot_fingerprint": "8ddffb145a59beefa29acd998b069c14c4db6e0b4992be325eae0c9888caf023",
+      "complete": true
+    },
+    {
+      "date": "2026-10-27",
+      "inspection_batch_id": 74,
+      "rows": 14865,
+      "schema_hash": "780651464ed8e2b20d625f7c1585c022b4ae19c515cd3a1f4d7d63ff9f2be987",
+      "snapshot_fingerprint": "29e9085e0a99f4f0b6044943fab2ec8af51ee86099c8ae6374990b832b120774",
+      "complete": true
+    },
+    {
+      "date": "2026-10-28",
+      "inspection_batch_id": 75,
+      "rows": 11174,
+      "schema_hash": "780651464ed8e2b20d625f7c1585c022b4ae19c515cd3a1f4d7d63ff9f2be987",
+      "snapshot_fingerprint": "5986d9026ffef8a5c74c6edfe78bb34ddf85e834c41a9f17bf353f47fd5a7111",
+      "complete": true
+    }
+  ],
+  "expected_total_rows": 36887,
+  "policy": {
+    "local_snapshots_only": true,
+    "cache_access_allowed": false,
+    "create_databases": false,
+    "automatic_incremental": false,
+    "scheduled_tasks": false,
+    "global_registry_modified": false,
+    "raw_preserves_all_columns": true,
+    "financial_category_inference": false,
+    "generated_clinical_keys": false,
+    "ready_means": "structural_candidate_only_not_key_verification"
+  },
+  "interface": {
+    "interface": "web.inpat_bill_item",
+    "argument_count": 2,
+    "source_columns": [
+      "institute_id",
+      "patient_id",
+      "name",
+      "sex",
+      "age_year",
+      "inpatno",
+      "mrno",
+      "visit_id",
+      "visit_type",
+      "admission_date",
+      "dept_name",
+      "ward_name",
+      "ward_no",
+      "bed_no",
+      "id_card_type",
+      "id_card_no",
+      "discharge_date",
+      "inpatient_duration",
+      "receipt_id",
+      "bill_item_id",
+      "order_id",
+      "item_type",
+      "medical_catalog_code",
+      "medical_catalog_name",
+      "medinsur_catalog_code",
+      "medinsur_catalog_name",
+      "directory_category",
+      "item_specification",
+      "firm",
+      "unit_price",
+      "quantity",
+      "quantity_unit",
+      "cost",
+      "charge",
+      "insurance_category",
+      "price_uplimit_amount",
+      "out_of_pocket_proportion",
+      "out_of_pocket_amount",
+      "over_limit_price",
+      "out_of_pocket_advance",
+      "policy_scope_amount",
+      "hospital_advance_payment",
+      "charge_item_level",
+      "remark",
+      "order_dept_name",
+      "executive_dept_name",
+      "billing_datetime",
+      "record_content",
+      "last_modifier",
+      "last_modifier_id",
+      "last_modified_datetime",
+      "update_time"
+    ],
+    "ordered_source_columns": [
+      "institute_id",
+      "patient_id",
+      "name",
+      "sex",
+      "age_year",
+      "inpatno",
+      "mrno",
+      "visit_id",
+      "visit_type",
+      "admission_date",
+      "dept_name",
+      "ward_name",
+      "ward_no",
+      "bed_no",
+      "id_card_type",
+      "id_card_no",
+      "discharge_date",
+      "inpatient_duration",
+      "receipt_id",
+      "bill_item_id",
+      "order_id",
+      "item_type",
+      "medical_catalog_code",
+      "medical_catalog_name",
+      "medinsur_catalog_code",
+      "medinsur_catalog_name",
+      "directory_category",
+      "item_specification",
+      "firm",
+      "unit_price",
+      "quantity",
+      "quantity_unit",
+      "cost",
+      "charge",
+      "insurance_category",
+      "price_uplimit_amount",
+      "out_of_pocket_proportion",
+      "out_of_pocket_amount",
+      "over_limit_price",
+      "out_of_pocket_advance",
+      "policy_scope_amount",
+      "hospital_advance_payment",
+      "charge_item_level",
+      "remark",
+      "order_dept_name",
+      "executive_dept_name",
+      "billing_datetime",
+      "record_content",
+      "last_modifier",
+      "last_modifier_id",
+      "last_modified_datetime",
+      "update_time"
+    ],
+    "source_types": [
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str",
+      "str"
+    ],
+    "schema_hash": "780651464ed8e2b20d625f7c1585c022b4ae19c515cd3a1f4d7d63ff9f2be987",
+    "schema_hash_version": "ordered-column-names-v1",
+    "raw_key_fields": [
+      "institute_id",
+      "patient_id",
+      "visit_id",
+      "receipt_id",
+      "bill_item_id"
+    ],
+    "key_status": "candidate_requires_full_snapshot_uniqueness_gate",
+    "target_primary_key": [
+      "institute_id",
+      "patient_id",
+      "visit_id",
+      "bill_item_id"
+    ],
+    "publish_target": "cdm.inpat_bill_item",
+    "target_columns": [
+      {
+        "name": "institute_id",
+        "type": "text",
+        "sql_type": "VARCHAR(100)",
+        "nullable": false,
+        "primary_key": true,
+        "max_length": 100
+      },
+      {
+        "name": "patient_id",
+        "type": "text",
+        "sql_type": "VARCHAR(100)",
+        "nullable": false,
+        "primary_key": true,
+        "max_length": 100
+      },
+      {
+        "name": "visit_id",
+        "type": "text",
+        "sql_type": "VARCHAR(100)",
+        "nullable": false,
+        "primary_key": true,
+        "max_length": 100
+      },
+      {
+        "name": "visit_type",
+        "type": "text",
+        "sql_type": "VARCHAR(100)",
+        "nullable": true,
+        "primary_key": false,
+        "max_length": 100
+      },
+      {
+        "name": "bill_item_id",
+        "type": "text",
+        "sql_type": "VARCHAR(100)",
+        "nullable": false,
+        "primary_key": true,
+        "max_length": 100
+      },
+      {
+        "name": "receipt_id",
+        "type": "text",
+        "sql_type": "VARCHAR(100)",
+        "nullable": true,
+        "primary_key": false,
+        "max_length": 100
+      },
+      {
+        "name": "inpat_no",
+        "type": "text",
+        "sql_type": "VARCHAR(100)",
+        "nullable": true,
+        "primary_key": false,
+        "max_length": 100
+      },
+      {
+        "name": "name",
+        "type": "text",
+        "sql_type": "VARCHAR(100)",
+        "nullable": true,
+        "primary_key": false,
+        "max_length": 100
+      },
+      {
+        "name": "sex",
+        "type": "text",
+        "sql_type": "VARCHAR(100)",
+        "nullable": true,
+        "primary_key": false,
+        "max_length": 100
+      },
+      {
+        "name": "age_year",
+        "type": "text",
+        "sql_type": "VARCHAR(100)",
+        "nullable": true,
+        "primary_key": false,
+        "max_length": 100
+      },
+      {
+        "name": "order_id",
+        "type": "text",
+        "sql_type": "VARCHAR(100)",
+        "nullable": true,
+        "primary_key": false,
+        "max_length": 100
+      },
+      {
+        "name": "item_type",
+        "type": "text",
+        "sql_type": "VARCHAR(100)",
+        "nullable": true,
+        "primary_key": false,
+        "max_length": 100
+      },
+      {
+        "name": "medical_catalog_code",
+        "type": "text",
+        "sql_type": "VARCHAR(100)",
+        "nullable": true,
+        "primary_key": false,
+        "max_length": 100
+      },
+      {
+        "name": "medical_catalog_name",
+        "type": "text",
+        "sql_type": "VARCHAR(100)",
+        "nullable": true,
+        "primary_key": false,
+        "max_length": 100
+      },
+      {
+        "name": "medinsur_catalog_code",
+        "type": "text",
+        "sql_type": "VARCHAR(100)",
+        "nullable": true,
+        "primary_key": false,
+        "max_length": 100
+      },
+      {
+        "name": "medinsur_catalog_name",
+        "type": "text",
+        "sql_type": "VARCHAR(100)",
+        "nullable": true,
+        "primary_key": false,
+        "max_length": 100
+      },
+      {
+        "name": "item_specification",
+        "type": "text",
+        "sql_type": "VARCHAR(100)",
+        "nullable": true,
+        "primary_key": false,
+        "max_length": 100
+      },
+      {
+        "name": "firm",
+        "type": "text",
+        "sql_type": "VARCHAR(100)",
+        "nullable": true,
+        "primary_key": false,
+        "max_length": 100
+      },
+      {
+        "name": "unit_price",
+        "type": "text",
+        "sql_type": "VARCHAR(100)",
+        "nullable": true,
+        "primary_key": false,
+        "max_length": 100
+      },
+      {
+        "name": "quantity",
+        "type": "text",
+        "sql_type": "VARCHAR(100)",
+        "nullable": true,
+        "primary_key": false,
+        "max_length": 100
+      },
+      {
+        "name": "quantity_unit",
+        "type": "text",
+        "sql_type": "VARCHAR(100)",
+        "nullable": true,
+        "primary_key": false,
+        "max_length": 100
+      },
+      {
+        "name": "cost",
+        "type": "text",
+        "sql_type": "VARCHAR(100)",
+        "nullable": true,
+        "primary_key": false,
+        "max_length": 100
+      },
+      {
+        "name": "charge",
+        "type": "text",
+        "sql_type": "VARCHAR(100)",
+        "nullable": true,
+        "primary_key": false,
+        "max_length": 100
+      },
+      {
+        "name": "insurance_category",
+        "type": "text",
+        "sql_type": "VARCHAR(100)",
+        "nullable": true,
+        "primary_key": false,
+        "max_length": 100
+      },
+      {
+        "name": "charge_item_level",
+        "type": "text",
+        "sql_type": "VARCHAR(100)",
+        "nullable": true,
+        "primary_key": false,
+        "max_length": 100
+      },
+      {
+        "name": "billing_datetime",
+        "type": "datetime",
+        "sql_type": "DATETIME",
+        "nullable": true,
+        "primary_key": false,
+        "max_length": null
+      },
+      {
+        "name": "order_dept_name",
+        "type": "text",
+        "sql_type": "VARCHAR(100)",
+        "nullable": true,
+        "primary_key": false,
+        "max_length": 100
+      },
+      {
+        "name": "executive_dept_name",
+        "type": "text",
+        "sql_type": "VARCHAR(100)",
+        "nullable": true,
+        "primary_key": false,
+        "max_length": 100
+      },
+      {
+        "name": "record_content",
+        "type": "text",
+        "sql_type": "TEXT",
+        "nullable": true,
+        "primary_key": false,
+        "max_length": null
+      },
+      {
+        "name": "last_modifier",
+        "type": "text",
+        "sql_type": "VARCHAR(100)",
+        "nullable": true,
+        "primary_key": false,
+        "max_length": 100
+      },
+      {
+        "name": "last_modifier_id",
+        "type": "text",
+        "sql_type": "VARCHAR(100)",
+        "nullable": true,
+        "primary_key": false,
+        "max_length": 100
+      },
+      {
+        "name": "last_modified_datetime",
+        "type": "datetime",
+        "sql_type": "DATETIME",
+        "nullable": true,
+        "primary_key": false,
+        "max_length": null
+      },
+      {
+        "name": "update_time",
+        "type": "datetime",
+        "sql_type": "DATETIME",
+        "nullable": true,
+        "primary_key": false,
+        "max_length": null
+      }
+    ],
+    "required_target_columns": [
+      "institute_id",
+      "patient_id",
+      "visit_id",
+      "visit_type",
+      "bill_item_id",
+      "receipt_id",
+      "inpat_no",
+      "name",
+      "sex",
+      "age_year",
+      "order_id",
+      "item_type",
+      "medical_catalog_code",
+      "medical_catalog_name",
+      "medinsur_catalog_code",
+      "medinsur_catalog_name",
+      "item_specification",
+      "firm",
+      "unit_price",
+      "quantity",
+      "quantity_unit",
+      "cost",
+      "charge",
+      "insurance_category",
+      "charge_item_level",
+      "billing_datetime",
+      "order_dept_name",
+      "executive_dept_name",
+      "record_content",
+      "last_modifier",
+      "last_modifier_id",
+      "last_modified_datetime",
+      "update_time"
+    ],
+    "mappings": [
+      {
+        "source": "institute_id",
+        "target": "institute_id",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "patient_id",
+        "target": "patient_id",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "visit_id",
+        "target": "visit_id",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "visit_type",
+        "target": "visit_type",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "bill_item_id",
+        "target": "bill_item_id",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "receipt_id",
+        "target": "receipt_id",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "inpatno",
+        "target": "inpat_no",
+        "target_type": "text",
+        "basis": "explicit_spelling_alias"
+      },
+      {
+        "source": "name",
+        "target": "name",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "sex",
+        "target": "sex",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "age_year",
+        "target": "age_year",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "order_id",
+        "target": "order_id",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "item_type",
+        "target": "item_type",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "medical_catalog_code",
+        "target": "medical_catalog_code",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "medical_catalog_name",
+        "target": "medical_catalog_name",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "medinsur_catalog_code",
+        "target": "medinsur_catalog_code",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "medinsur_catalog_name",
+        "target": "medinsur_catalog_name",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "item_specification",
+        "target": "item_specification",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "firm",
+        "target": "firm",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "unit_price",
+        "target": "unit_price",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "quantity",
+        "target": "quantity",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "quantity_unit",
+        "target": "quantity_unit",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "cost",
+        "target": "cost",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "charge",
+        "target": "charge",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "insurance_category",
+        "target": "insurance_category",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "charge_item_level",
+        "target": "charge_item_level",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "billing_datetime",
+        "target": "billing_datetime",
+        "target_type": "datetime",
+        "basis": "exact_name"
+      },
+      {
+        "source": "order_dept_name",
+        "target": "order_dept_name",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "executive_dept_name",
+        "target": "executive_dept_name",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "record_content",
+        "target": "record_content",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "last_modifier",
+        "target": "last_modifier",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "last_modifier_id",
+        "target": "last_modifier_id",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "last_modified_datetime",
+        "target": "last_modified_datetime",
+        "target_type": "datetime",
+        "basis": "exact_name"
+      },
+      {
+        "source": "update_time",
+        "target": "update_time",
+        "target_type": "datetime",
+        "basis": "exact_name"
+      }
+    ],
+    "field_mappings": [
+      {
+        "source": "institute_id",
+        "target": "institute_id",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "patient_id",
+        "target": "patient_id",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "visit_id",
+        "target": "visit_id",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "visit_type",
+        "target": "visit_type",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "bill_item_id",
+        "target": "bill_item_id",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "receipt_id",
+        "target": "receipt_id",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "inpatno",
+        "target": "inpat_no",
+        "target_type": "text",
+        "basis": "explicit_spelling_alias"
+      },
+      {
+        "source": "name",
+        "target": "name",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "sex",
+        "target": "sex",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "age_year",
+        "target": "age_year",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "order_id",
+        "target": "order_id",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "item_type",
+        "target": "item_type",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "medical_catalog_code",
+        "target": "medical_catalog_code",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "medical_catalog_name",
+        "target": "medical_catalog_name",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "medinsur_catalog_code",
+        "target": "medinsur_catalog_code",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "medinsur_catalog_name",
+        "target": "medinsur_catalog_name",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "item_specification",
+        "target": "item_specification",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "firm",
+        "target": "firm",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "unit_price",
+        "target": "unit_price",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "quantity",
+        "target": "quantity",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "quantity_unit",
+        "target": "quantity_unit",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "cost",
+        "target": "cost",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "charge",
+        "target": "charge",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "insurance_category",
+        "target": "insurance_category",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "charge_item_level",
+        "target": "charge_item_level",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "billing_datetime",
+        "target": "billing_datetime",
+        "target_type": "datetime",
+        "basis": "exact_name"
+      },
+      {
+        "source": "order_dept_name",
+        "target": "order_dept_name",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "executive_dept_name",
+        "target": "executive_dept_name",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "record_content",
+        "target": "record_content",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "last_modifier",
+        "target": "last_modifier",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "last_modifier_id",
+        "target": "last_modifier_id",
+        "target_type": "text",
+        "basis": "exact_name"
+      },
+      {
+        "source": "last_modified_datetime",
+        "target": "last_modified_datetime",
+        "target_type": "datetime",
+        "basis": "exact_name"
+      },
+      {
+        "source": "update_time",
+        "target": "update_time",
+        "target_type": "datetime",
+        "basis": "exact_name"
+      }
+    ],
+    "raw_only_fields": [
+      {
+        "source": "mrno",
+        "reason": "no_explicit_target_mapping"
+      },
+      {
+        "source": "admission_date",
+        "reason": "no_explicit_target_mapping"
+      },
+      {
+        "source": "dept_name",
+        "reason": "no_explicit_target_mapping"
+      },
+      {
+        "source": "ward_name",
+        "reason": "no_explicit_target_mapping"
+      },
+      {
+        "source": "ward_no",
+        "reason": "no_explicit_target_mapping"
+      },
+      {
+        "source": "bed_no",
+        "reason": "no_explicit_target_mapping"
+      },
+      {
+        "source": "id_card_type",
+        "reason": "no_explicit_target_mapping"
+      },
+      {
+        "source": "id_card_no",
+        "reason": "no_explicit_target_mapping"
+      },
+      {
+        "source": "discharge_date",
+        "reason": "no_explicit_target_mapping"
+      },
+      {
+        "source": "inpatient_duration",
+        "reason": "no_explicit_target_mapping"
+      },
+      {
+        "source": "directory_category",
+        "reason": "no_explicit_target_mapping"
+      },
+      {
+        "source": "price_uplimit_amount",
+        "reason": "no_explicit_target_mapping"
+      },
+      {
+        "source": "out_of_pocket_proportion",
+        "reason": "no_explicit_target_mapping"
+      },
+      {
+        "source": "out_of_pocket_amount",
+        "reason": "no_explicit_target_mapping"
+      },
+      {
+        "source": "over_limit_price",
+        "reason": "no_explicit_target_mapping"
+      },
+      {
+        "source": "out_of_pocket_advance",
+        "reason": "no_explicit_target_mapping"
+      },
+      {
+        "source": "policy_scope_amount",
+        "reason": "no_explicit_target_mapping"
+      },
+      {
+        "source": "hospital_advance_payment",
+        "reason": "no_explicit_target_mapping"
+      },
+      {
+        "source": "remark",
+        "reason": "no_explicit_target_mapping"
+      }
+    ],
+    "target_missing_fields": [],
+    "derived_document_id": null,
+    "date_semantics": "unverified",
+    "ready": true,
+    "status": "snapshot_candidate_only",
+    "block_reasons": [],
+    "projection_gates": [
+      "expected_snapshot_identity_and_fingerprint",
+      "schema_order_exact",
+      "all_36887_rows",
+      "raw_key_nonempty",
+      "raw_key_unique_across_all_three_snapshots",
+      "target_catalog_exact",
+      "target_primary_key_collision_across_all_three_snapshots",
+      "field_conversion_and_text_length",
+      "two_round_idempotence"
+    ]
+  }
+}

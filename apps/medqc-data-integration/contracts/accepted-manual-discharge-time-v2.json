@@ -1,0 +1,10 @@
+{
+  "version": "accepted-manual-40-discharge-time-v2",
+  "based_on_contract_sha256": "dd8c921621f39febc62590278a9a0d053309bb68e1531ba5b5c413d7dc3d3ce8",
+  "interface": "web.discharge_record",
+  "add_mapping": {
+    "source": "discharge_date",
+    "target": "discharge_time",
+    "target_type": "datetime"
+  }
+}

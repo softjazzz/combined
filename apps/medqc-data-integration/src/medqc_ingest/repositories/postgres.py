@@ -23,8 +23,10 @@ from medqc_ingest.domain import (
     advisory_lock_key,
     schema_signature,
 )
+from medqc_ingest.exam_duplicates import POLICY, ExamSelection
 from medqc_ingest.inspection import SnapshotRecord
 from medqc_ingest.profiling import ProfileSnapshotRow
+from medqc_ingest.supply_versions import ORDERS, check_change, order_conflict, target_guard
 
 
 def _psycopg() -> Any:
@@ -71,6 +73,18 @@ def _json_field(name: str) -> str:
 
 
 class PostgresIngestRepository:
+    review_enabled = False
+
+    def record_review(self, batch_id, interface, key, digest, reason, observations):
+        with self._data.cursor() as q:
+            q.execute(
+                "INSERT INTO cache_raw.replay_review "
+                "(batch_id,interface_name,source_key_hash,row_hash,reason,observations) "
+                "VALUES (%s,%s,%s,%s,%s,%s)",
+                (batch_id, interface, key, digest, reason, observations),
+            )
+
+
     def __init__(self, settings: PostgresSettings) -> None:
         self._settings = settings
         self._control: Any = None
@@ -84,6 +98,80 @@ class PostgresIngestRepository:
             return
         self._control = _connect(self._settings, ErrorKind.INGEST_CONNECT, "ingest_control_connect")
         self._control.autocommit = True
+
+    def begin_exam_capture(self, batch_id: int, schema: str, columns: Sequence[str]) -> None:
+        try:
+            with self._control.cursor() as cursor:
+                cursor.execute(
+                    "INSERT INTO sync_ops.exam_capture (batch_id,policy,schema_hash,column_names) "
+                    "VALUES (%s,%s,%s,%s::jsonb)",
+                    (batch_id, "exam-revision-v1" if "source_revision" in columns else POLICY,
+                     schema, _json(list(columns))),
+                )
+        except Exception:
+            raise IngestError(ErrorKind.INGEST_WRITE, "exam_capture_start") from None
+
+    def append_exam_observations(
+        self, batch_id: int, ordinal: int, payloads: Sequence[Mapping[str, Any]]
+    ) -> None:
+        from medqc_ingest.domain import canonical_json, sha256_hex
+
+        try:
+            # 独立提交观测，业务 raw 事务失败也保留已读原行；中断时 fully_read 仍为 false。
+            with self._control.cursor() as cursor:
+                cursor.execute("BEGIN")
+                cursor.executemany(
+                    "INSERT INTO cache_raw.exam_observation (batch_id,ordinal,payload,row_hash) "
+                    "VALUES (%s,%s,%s::jsonb,%s)",
+                    [
+                        (batch_id, ordinal + i, _json(p), sha256_hex(canonical_json(p)))
+                        for i, p in enumerate(payloads)
+                    ],
+                )
+                cursor.execute("COMMIT")
+        except Exception:
+            with suppress(Exception):
+                self._control.rollback()
+            raise IngestError(ErrorKind.INGEST_WRITE, "exam_observation_write") from None
+
+    def complete_exam_capture(self, batch_id: int, count: int) -> None:
+        try:
+            with self._control.cursor() as cursor:
+                cursor.execute(
+                    "UPDATE sync_ops.exam_capture SET fully_read=true,observed_count=%s "
+                    "WHERE batch_id=%s AND NOT fully_read AND "
+                    "(SELECT count(*) FROM cache_raw.exam_observation WHERE batch_id=%s)=%s",
+                    (count, batch_id, batch_id, count),
+                )
+                if cursor.rowcount != 1:
+                    raise ValueError
+        except Exception:
+            raise IngestError(ErrorKind.INGEST_WRITE, "exam_capture_incomplete") from None
+
+    def write_exam_selection(self, batch_id: int, selection: Sequence[ExamSelection]) -> None:
+        try:
+            with self._data.cursor() as cursor:
+                for item in selection:
+                    cursor.execute(
+                        "INSERT INTO cache_raw.exam_selection "
+                        "(batch_id,source_key_hash,ordinal,observation_count) "
+                        "SELECT o.batch_id,%s,o.ordinal,%s FROM cache_raw.exam_observation o "
+                        "JOIN sync_ops.exam_capture c USING (batch_id) "
+                        "WHERE o.batch_id=%s AND o.ordinal=%s AND o.row_hash=%s "
+                        "AND o.payload=%s::jsonb AND c.fully_read",
+                        (
+                            item.record.source_key_hash,
+                            item.observation_count,
+                            batch_id,
+                            item.ordinal,
+                            item.record.row_hash,
+                            _json(item.record.payload),
+                        ),
+                    )
+                    if cursor.rowcount != 1:
+                        raise ValueError
+        except Exception:
+            raise IngestError(ErrorKind.INGEST_WRITE, "exam_selection_write") from None
 
     def acquire_lock(self, scope: str) -> bool:
         try:
@@ -187,21 +275,84 @@ class PostgresIngestRepository:
         try:
             hashes = [record.source_key_hash for record in records]
             with self._data.cursor() as cursor:
+                guarded = self.review_enabled or interface in ORDERS
+                lock_orders = " FOR UPDATE" if guarded else ""
                 cursor.execute(
-                    "SELECT source_key_hash,row_hash,schema_hash FROM cache_raw.source_record "
-                    "WHERE interface_name=%s AND source_key_hash = ANY(%s)",
+                    "SELECT source_key_hash,row_hash,schema_hash,source_window_start "
+                    "FROM cache_raw.source_record "
+                    "WHERE interface_name=%s AND source_key_hash = ANY(%s)" + lock_orders,
                     (interface, hashes),
                 )
-                existing = {str(row[0]): (str(row[1]), str(row[2])) for row in cursor.fetchall()}
+                existing = {}
+                older = set()
+                for key, digest, schema, window in cursor.fetchall():
+                    existing[str(key)] = (str(digest), str(schema))
+                    if guarded and start < window:
+                        older.add(str(key))
+                changed = [
+                    r.source_key_hash for r in records
+                    if r.source_key_hash in existing
+                    and existing[r.source_key_hash] != (r.row_hash, schema_hash)
+                ]
+                held: dict[str, str] = {}
+                if changed and (guarded or interface in {
+                    "web.exam_item_report","web.admission_record","web.first_course_record",
+                    "web.consultation_record",
+                } or "source_revision" in records[0].payload):
+                    cursor.execute(
+                        "SELECT source_key_hash,payload,source_window_start "
+                        "FROM cache_raw.source_record WHERE interface_name=%s "
+                        "AND source_key_hash=ANY(%s) FOR UPDATE", (interface,changed)
+                    )
+                    incoming = {r.source_key_hash:r.payload for r in records}
+                    for key, previous_payload, previous_window in cursor.fetchall():
+                        if interface in ORDERS:
+                            if start < previous_window:
+                                reason = "order_older_window"
+                            elif existing[key][1] != schema_hash:
+                                reason = "order_clock_conflict"
+                            else:
+                                reason = order_conflict(
+                                    previous_payload, incoming[key], interface=interface
+                                )
+                            if reason:
+                                held[key] = reason
+                        elif self.review_enabled and (start < previous_window or existing[key][1] != schema_hash):
+                            held[key] = "older_window_or_schema"
+                        elif self.review_enabled and interface.startswith("web.labtest_"):
+                            # 缺少权威修订序，不能对已有同键的不同值直接覆盖。
+                            held[key] = "lab_existing_changed"
+                        else:
+                            try:
+                                check_change(interface, previous_payload, incoming[key])
+                            except IngestError as error:
+                                if not self.review_enabled or error.location not in {
+                                    "exam_duplicate_clinical_conflict", "exam_duplicate_order_unproven"
+                                }:
+                                    raise
+                                held[key] = error.location
                 counts = {"inserted": 0, "updated": 0, "unchanged": 0}
                 values: list[tuple[Any, ...]] = []
                 versions: list[tuple[Any, ...]] = []
+                replayed = []
                 for record in records:
+                    if record.source_key_hash in held:
+                        reason = held[record.source_key_hash]
+                        if self.review_enabled:
+                            self.record_review(batch_id, interface, record.source_key_hash,
+                                               record.row_hash, reason, 1)
+                            counts["review_keys"] = counts.get("review_keys", 0) + 1
+                            counts["review_rows"] = counts.get("review_rows", 0) + 1
+                        counts[reason] = counts.get(reason, 0) + 1
+                        continue
                     previous = existing.get(record.source_key_hash)
                     if previous is None:
                         counts["inserted"] += 1
                     elif previous == (record.row_hash, schema_hash):
                         counts["unchanged"] += 1
+                        if record.source_key_hash in older:
+                            replayed.append(record.source_key_hash)
+                            continue
                     else:
                         counts["updated"] += 1
                     if previous != (record.row_hash, schema_hash):
@@ -232,6 +383,33 @@ class PostgresIngestRepository:
                             batch_id,
                         )
                     )
+                if replayed:
+                    # 旧窗同载荷沿用已锁定的修订。只登记本批成员，不触发较新 raw 窗口的日期回填。
+                    cursor.execute(
+                        "INSERT INTO sync_delivery.membership "
+                        "(batch_id,interface_name,source_date,source_key_hash,generation) "
+                        "SELECT b.batch_id,b.interface_name,"
+                        "(b.window_start AT TIME ZONE 'Asia/Shanghai')::date,"
+                        "c.source_key_hash,c.generation FROM sync_ops.sync_batch b "
+                        "JOIN sync_delivery.current_revision c USING(interface_name) "
+                        "JOIN sync_delivery.revision r "
+                        "USING(interface_name,source_key_hash,generation) "
+                        "JOIN cache_raw.source_record a USING(interface_name,source_key_hash) "
+                        "WHERE b.batch_id=%s AND b.interface_name=%s AND b.window_start=%s "
+                        "AND c.source_key_hash=ANY(%s) AND r.row_hash=a.row_hash "
+                        "AND r.schema_hash=a.schema_hash",
+                        (batch_id, interface, start, replayed),
+                    )
+                    if cursor.rowcount != len(replayed):
+                        raise IngestError(ErrorKind.INGEST_WRITE, "order_replay_membership")
+                if not values:
+                    return counts
+                window_sql = (
+                    "source_window_start=GREATEST(raw_current.source_window_start,EXCLUDED.source_window_start),"
+                    "source_window_end=GREATEST(raw_current.source_window_end,EXCLUDED.source_window_end),"
+                    if guarded else
+                    "source_window_start=EXCLUDED.source_window_start,source_window_end=EXCLUDED.source_window_end,"
+                )
                 cursor.executemany(
                     "INSERT INTO cache_raw.source_record AS raw_current "
                     "(interface_name,source_key_hash,source_key,payload,schema_hash,"
@@ -244,8 +422,7 @@ class PostgresIngestRepository:
                     "schema_hash=EXCLUDED.schema_hash,"
                     "schema_hash_version=EXCLUDED.schema_hash_version,"
                     "row_hash=EXCLUDED.row_hash,"
-                    "source_window_start=EXCLUDED.source_window_start,"
-                    "source_window_end=EXCLUDED.source_window_end,"
+                    + window_sql +
                     "last_batch_id=EXCLUDED.last_batch_id,last_seen_at=now(),"
                     "local_sync_completed_at=CASE WHEN "
                     "(raw_current.row_hash,raw_current.schema_hash) "
@@ -262,6 +439,8 @@ class PostgresIngestRepository:
                         versions,
                     )
                 return counts
+        except IngestError:
+            raise
         except Exception:
             raise IngestError(ErrorKind.INGEST_WRITE, "upsert_raw") from None
 
@@ -606,6 +785,18 @@ class PostgresIngestRepository:
                     (interface,),
                 )
                 hashes = [str(row[0]) for row in metadata.fetchall()]
+                if not hashes:
+                    # 新部署首次合法零行：仅接受已提交成功的空批次及唯一、有效的源schema。
+                    # 不伪造原始行，不据空结果删除任何CDM记录；未抽取/失败批次仍拒绝发布。
+                    metadata.execute(
+                        "SELECT s.schema_hash FROM sync_ops.source_schema s "
+                        "WHERE s.interface_name=%s AND EXISTS (SELECT 1 FROM sync_ops.sync_batch b "
+                        "WHERE b.interface_name=s.interface_name AND b.status='succeeded' "
+                        "AND b.rows_fetched=0 AND b.rows_inserted=0 AND b.rows_updated=0 "
+                        "AND b.rows_unchanged=0)",
+                        (interface,),
+                    )
+                    hashes = [str(row[0]) for row in metadata.fetchall()]
                 if len(hashes) != 1:
                     raise IngestError(ErrorKind.PUBLISH_CONTRACT, "raw_schema_hash_not_unique")
                 schema_hash = hashes[0]
@@ -833,6 +1024,18 @@ class PostgresCdmRepository:
             raise IngestError(ErrorKind.CDM_WRITE, "read_cdm_text_lengths") from None
         return replace(target, mappings=compatible)
 
+    def ensure_legacy_publish_allowed(self, interface: str) -> None:
+        with self._connection.cursor() as cursor:
+            cursor.execute("SELECT to_regclass('sync_delivery.contract')")
+            if cursor.fetchone()[0] is not None:
+                cursor.execute(
+                    "SELECT 1 FROM sync_delivery.contract WHERE interface_name=%s", (interface,)
+                )
+                if cursor.fetchone() is not None:
+                    raise IngestError(
+                        ErrorKind.PUBLISH_CONTRACT, "delivery_legacy_publish_disabled"
+                    )
+
     def upsert_target(self, target: PublishSpec, rows: Sequence[Mapping[str, Any]]) -> int:
         if not rows:
             return 0
@@ -862,8 +1065,43 @@ class PostgresCdmRepository:
         )
         try:
             with self._connection.cursor() as cursor:
+                guard = target_guard(target.table, columns)
+                if guard:
+                    # 每块一次多值写入。仅回查未变或被条件拒绝的键，整块检查后才允许回执。
+                    written = 0
+                    block_size = max(1, min(500, 60000 // len(columns)))
+                    keys_tuple = target.primary_key
+                    key_marks = "(" + ",".join("%s" for _ in keys_tuple) + ")"
+                    for offset in range(0, len(rows), block_size):
+                        block = rows[offset : offset + block_size]
+                        values_sql = ",".join(f"({placeholders})" for _ in block)
+                        statement = sql.replace(f"VALUES ({placeholders})", "VALUES " + values_sql)
+                        cursor.execute(
+                            statement + " AND (" + guard + ") RETURNING " + conflict,
+                            tuple(r[c] for r in block for c in columns),
+                        )
+                        changed = set(cursor.fetchall())
+                        written += len(changed)
+                        pending = {
+                            tuple(r[k] for k in keys_tuple): tuple(r[c] for c in columns)
+                            for r in block if tuple(r[k] for k in keys_tuple) not in changed
+                        }
+                        if not pending:
+                            continue
+                        marks = ",".join(key_marks for _ in pending)
+                        cursor.execute(
+                            f"SELECT {conflict},{insert_columns} FROM {_ident(target.schema)}."
+                            f"{_ident(target.table)} WHERE ({conflict}) IN ({marks})",
+                            tuple(v for key in pending for v in key),
+                        )
+                        width = len(keys_tuple)
+                        if {r[:width]: r[width:] for r in cursor.fetchall()} != pending:
+                            raise IngestError(ErrorKind.PUBLISH_CONTRACT, "supply_version_target")
+                    return written
                 cursor.executemany(sql, [tuple(row[column] for column in columns) for row in rows])
                 return int(cursor.rowcount)
+        except IngestError:
+            raise
         except Exception:
             raise IngestError(ErrorKind.CDM_WRITE, "upsert_cdm_target") from None
 

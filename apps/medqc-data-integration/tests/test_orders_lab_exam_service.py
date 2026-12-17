@@ -225,7 +225,7 @@ class TestFormalContracts(unittest.TestCase):
 
     def test_export_all_includes_explicit_derived_key_and_arguments(self) -> None:
         exported = contract_export_document(include_all=True)
-        self.assertEqual(exported["contract_version"], 3)
+        self.assertEqual(exported["contract_version"], 4)
         items = {item["interface"]: item for item in exported["interfaces"]}
         self.assertEqual(len(items), 13)
         self.assertEqual(items["web.exam_item_report"]["argument_count"], 2)
@@ -327,8 +327,8 @@ class TestPostgresBoundaries(unittest.TestCase):
         cursor.__enter__ = Mock(return_value=cursor)
         cursor.__exit__ = Mock(return_value=False)
         cursor.fetchall.return_value = [
-            (records[1].source_key_hash, "old-row-hash", "old-schema"),
-            (records[2].source_key_hash, records[2].row_hash, digest),
+            (records[1].source_key_hash, "old-row-hash", "old-schema", WINDOW[0]),
+            (records[2].source_key_hash, records[2].row_hash, digest, WINDOW[0]),
         ]
         repository = PostgresIngestRepository(Mock())
         repository._data = SimpleNamespace(cursor=lambda: cursor)

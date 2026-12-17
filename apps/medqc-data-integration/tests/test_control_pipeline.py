@@ -188,6 +188,23 @@ def test_publish_only_does_not_open_source_and_reuses_publish_service():
     service.assert_called_once()
 
 
+def test_reverse_protection_rejects_legacy_daily_publish_before_connecting():
+    executor = PipelineExecutor(
+        ProfileCatalog({"accepted_manual": {"enabled": True, "ready": True}}),
+        {"accepted_manual": binding(), "daily_dual_reverse": True},
+        repository_factory=lambda *_: pytest.fail("no repository for legacy daily publish"),
+    )
+    with pytest.raises(ControlError, match="daily_cache_guard_requires_v2"):
+        executor.execute(
+            *task(
+                mode="publish_only",
+                phase="publish",
+                profile="accepted_manual",
+                interface="web.daily_course_record",
+            )
+        )
+
+
 def test_incremental_cannot_skip_day_or_bootstrap_without_explicit_binding():
     calls = []
     for checkpoint in (None, datetime(2026, 10, 27, tzinfo=source_zone("Asia/Shanghai"))):
@@ -331,3 +348,23 @@ def test_timeout_set_failure_closes_connected_driver_without_private_message():
     assert connection.closed
     assert error.value.location == "control_odbc_timeout"
     assert "fictional-private" not in str(error.value)
+
+
+def test_daily_execution_identity_tracks_shared_clinical_binding():
+    from medqc_ingest.control.daily_followup import DailyFiles
+    from medqc_ingest.control.primary_pilot import PilotBinding
+
+    pg = binding().ingest
+    pilot = PilotBinding(True, "synthetic", {}, (), pg, pg, pg)
+    files = DailyFiles(None, Path("unused"))
+    job = {"request": {"profile": "clinical_daily_supplement", "daily_dual_evidence": {}}}
+
+    def stamp(active=pilot, policy=files):
+        return PipelineExecutor(ProfileCatalog({}), {
+            "clinical_primary_pilot": active, "daily_dual": policy,
+        }).execution_identity(job)
+
+    assert stamp() == stamp(replace(pilot, source=replace(pg, password_file=Path("rotated"))))
+    assert stamp() != stamp(replace(pilot, source=replace(pg, database="changed")))
+    assert stamp() != stamp(replace(pilot, plan_hash="changed"))
+    assert stamp() != stamp(policy=replace(files, rx_source_user="changed"))

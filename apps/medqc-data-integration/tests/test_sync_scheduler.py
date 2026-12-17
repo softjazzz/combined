@@ -104,6 +104,9 @@ def test_stale_due_snapshot_cannot_duplicate_enqueue():
     clock["now"] = datetime.fromisoformat(enabled["next_fire_at"])
 
     class StaleView:
+        def list_schedules(self):
+            return repo.list_schedules()
+
         def due_schedules(self, _now):
             return [deepcopy(enabled)]
 

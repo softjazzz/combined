@@ -1,0 +1,11 @@
+-- 增量候选迁移；由工具同事务执行与登记，不修改临床基础表。
+CREATE TABLE sync_material.clinical_presurg_summary_current (institute_id text,patient_id text,visit_id text,document_id text,document_title text,record_content text,record_time text,submit_time text,modified_time text,source_status text,source_payload text,PRIMARY KEY(institute_id,patient_id,visit_id,document_id));
+CREATE TABLE sync_material.clinical_surgery_record_current (institute_id text,patient_id text,visit_id text,document_id text,document_title text,record_content text,record_time text,submit_time text,modified_time text,source_status text,surgery_process text,surgery_begin_time text,surgery_end_time text,source_payload text,PRIMARY KEY(institute_id,patient_id,visit_id,document_id));
+CREATE TABLE sync_material.clinical_postsurg_firstcourse_record_current (institute_id text,patient_id text,visit_id text,document_id text,document_title text,record_content text,record_time text,submit_time text,modified_time text,source_status text,source_payload text,PRIMARY KEY(institute_id,patient_id,visit_id,document_id));
+CREATE TABLE sync_material.primary_policy_version (policy_hash text PRIMARY KEY,case_id text NOT NULL,policy_json jsonb NOT NULL);
+CREATE TABLE sync_material.primary_policy (case_id text PRIMARY KEY,policy_hash text NOT NULL REFERENCES sync_material.primary_policy_version);
+CREATE TABLE sync_material.primary_binding (case_id text NOT NULL REFERENCES sync_material.primary_policy,source_namespace text NOT NULL,native_case_hash text NOT NULL,PRIMARY KEY(case_id,source_namespace),UNIQUE(source_namespace,native_case_hash));
+CREATE TABLE sync_material.primary_manifest (selection_id text PRIMARY KEY,case_id text NOT NULL,result_json jsonb NOT NULL);
+CREATE TABLE sync_material.primary_head (case_id text PRIMARY KEY,selection_id text NOT NULL REFERENCES sync_material.primary_manifest);
+CREATE TABLE sync_material.primary_coverage (case_id text NOT NULL,source_namespace text NOT NULL,coverage_json jsonb NOT NULL,PRIMARY KEY(case_id,source_namespace));
+CREATE TABLE sync_material.primary_attempt (execution_id uuid PRIMARY KEY,interface_name text NOT NULL,scope_hash text NOT NULL,registered_order bigint GENERATED ALWAYS AS IDENTITY UNIQUE);
