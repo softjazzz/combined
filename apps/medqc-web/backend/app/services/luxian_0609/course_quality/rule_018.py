@@ -7,13 +7,13 @@ import re
 import unicodedata
 from typing import Any, Mapping, Sequence
 
+from ..cache_document_source_adapter import explicit_sections
 from ..decision_model import CriterionResult, CriterionStatus
 from ..rule_contracts import RuleCriterionContract, load_luxian_0609_rule_contracts
 from ..structured_output import structured_output_kwargs, supports_strict_json_schema
 from .shared import (
     clean_text as _clean,
     response_json_payload as _response_json_payload,
-    row_text as _row_text,
     source_rows as _source_rows,
 )
 
@@ -50,7 +50,6 @@ LX018_DIAGNOSTIC_REASON_DIMENSIONS = frozenset(
     }
 )
 
-_COMPLAINT_VALUE_PATTERN = re.compile(r"主诉\s*[:：]\s*([^；;。\r\n]{1,160})")
 _ADMISSION_FIRST_DIAGNOSIS_TYPES = frozenset({"初步诊断", "入院诊断"})
 _EXPLICIT_MAIN_DIAGNOSIS_VALUES = frozenset({"是", "true", "1", "yes", "y", "主诊断"})
 _DIAGNOSIS_TYPE_SEPARATOR_PATTERN = re.compile(r"[\s/／,，、;；+＋|｜]+")
@@ -101,13 +100,30 @@ def _lx018_criteria() -> tuple[RuleCriterionContract, RuleCriterionContract]:
 
 
 def _lx018_complaint_text(documents: Mapping[str, Any]) -> str:
+    """统一主诉提取入口：结构化主诉优先，正文仅采信统一栏目解析器的唯一非空主诉栏目。"""
     for row in _source_rows(documents, "admission_record"):
         complaint = _clean(row.get("chief_complaint") or row.get("complaint"))
         if complaint:
             return complaint
-        match = _COMPLAINT_VALUE_PATTERN.search(_row_text(row))
-        if match:
-            return _clean(match.group(1))
+        raw_body = next(
+            (
+                value
+                for key in ("record_content", "content", "assembled_text", "raw_text")
+                if isinstance((value := row.get(key)), str) and value.strip()
+            ),
+            "",
+        )
+        if not raw_body:
+            continue
+        matched = [
+            _clean(text).rstrip("。；;").strip()
+            for label, text in explicit_sections(raw_body)
+            if label == "主诉"
+        ]
+        # 主诉栏目缺失、为空、位于引用/嵌套结构或重复出现时一律返回空串，不再用旧正则扫全文。
+        if len(matched) == 1 and matched[0]:
+            return matched[0]
+        return ""
     return ""
 
 

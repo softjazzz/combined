@@ -25,7 +25,8 @@ from .evidence_snapshot import Luxian0609EvidenceSnapshot, SourceCompleteness
 from .exam_order_linkage import resolve_exam_master_order_ids, sample_exam_groups
 from .exam_report_identity import (
     DOCUMENT_STATUS_FIELDS, FINAL_REPORT_STATES, IMAGING_PATTERN,
-    clean, conflicting_order_label, imaging_link_conflict, is_imaging_supply, normalized_name,
+    clean, conflicting_order_label, imaging_link_conflict, is_formal_audited_report_status,
+    is_imaging_supply, normalized_name,
     REPORT_FIELDS, has_pending_body_clause, substantive_report_value,
     report_groups, report_status_blocks_release, report_time_text,
 )
@@ -259,6 +260,10 @@ def extract_exam_report_fact(ref: str, row: Mapping[str, Any], *, imaging: bool 
     released = not release_blocked and not pending and (
         any(_time(row.get(field)) for field in ("report_time", "report_datetime"))
         or any(s in FINAL_REPORT_STATES for s in doc_statuses)
+        or any(
+            is_formal_audited_report_status(row, key=field)
+            for field in DOCUMENT_STATUS_FIELDS
+        )
     )
     formal_report = not excluded and released and has_body
     performed = not excluded and (
@@ -465,9 +470,38 @@ def _build_family_events(
             orders.setdefault(clean(row.get("order_id")) or f"missing:{ref}", []).append((ref, row))
     masters: dict[str, list[tuple[str, Mapping[str, Any]]]] = {}
     reports: dict[str, list[tuple[str, Mapping[str, Any]]]] = {}
-    for destination, source in ((masters, master_key), (reports, report_key)):
-        for ref, row in sources[source].rows:
-            destination.setdefault(clean(row.get(business_key)) or f"missing:{ref}", []).append((ref, row))
+    if family == "culture":
+        # 培养主表与明细严格分命名空间管理：test_id（tid:）与 test_no（tno:）绝不因字符串碰巧相等而跨字段合并。
+        # 仅当明细缺 test_id、且其非空 test_no 在主表 test_no 映射中存在唯一同字段归属时允许回退；
+        # 多个主表共享同一 test_no 时单独落入 ambiguous: 分组保持待核，不任意选边也不污染其他独立报告。
+        master_test_no_to_keys: dict[str, set[str]] = {}
+        for ref, row in sources[master_key].rows:
+            tid = clean(row.get("test_id"))
+            tno = clean(row.get("test_no"))
+            key = f"tid:{tid}" if tid else f"tno:{tno}" if tno else f"missing:{ref}"
+            masters.setdefault(key, []).append((ref, row))
+            if tno:
+                master_test_no_to_keys.setdefault(tno, set()).add(key)
+        for ref, row in sources[report_key].rows:
+            tid = clean(row.get("test_id"))
+            tno = clean(row.get("test_no"))
+            if tid:
+                key = f"tid:{tid}"
+            elif tno:
+                matched_masters = master_test_no_to_keys.get(tno)
+                if matched_masters and len(matched_masters) == 1:
+                    key = next(iter(matched_masters))
+                elif matched_masters and len(matched_masters) > 1:
+                    key = f"ambiguous:tno:{tno}"
+                else:
+                    key = f"tno:{tno}"
+            else:
+                key = f"missing:{ref}"
+            reports.setdefault(key, []).append((ref, row))
+    else:
+        for destination, source in ((masters, master_key), (reports, report_key)):
+            for ref, row in sources[source].rows:
+                destination.setdefault(clean(row.get(business_key)) or f"missing:{ref}", []).append((ref, row))
     used_orders: set[str] = set()
     order_event_keys: dict[str, set[str]] = {}
     events: list[HandbookEvent] = []
@@ -579,6 +613,16 @@ def _build_family_events(
         used_orders.update(linked_ids)
         for oid in linked_ids:
             order_event_keys.setdefault(oid, set()).add(key)
+        # 同组培养记录若出现多个互异的非空 test_id 或 test_no，属明确业务键矛盾，不得自动关联；
+        # 仅凭 test_no 回退却无匹配主表的孤立明细同样保留关联未解。
+        if family == "culture" and has_active_records:
+            active_culture_rows = (*active_masters, *valid_reports)
+            culture_tids = {clean(row.get("test_id")) for _, row in active_culture_rows if clean(row.get("test_id"))}
+            culture_tnos = {clean(row.get("test_no")) for _, row in active_culture_rows if clean(row.get("test_no"))}
+            if len(culture_tids) > 1 or len(culture_tnos) > 1:
+                unresolved = True
+            if key.startswith("tno:") and not active_masters:
+                unresolved = True
         # 一个业务键可以有多条明细和重复导入；不同检查仍由业务键分开。
         # 多个不相同的原始医嘱号不能被静默合并，显式 ^ 合并键由既有函数验证。
         raw_order_ids = {clean(row.get("order_id")) for _, row in active_masters if clean(row.get("order_id"))}
@@ -610,10 +654,11 @@ def _build_family_events(
                     active_masters, linked, group, performed, formal, excluded, False,
                 ))
             continue
+        event_key = key[4:] if family == "culture" and key.startswith("tid:") else key
         events.append(HandbookEvent(
-            family, key, next((name for name in names if target_name(family, name)), "")[:200],
+            family, event_key, next((name for name in names if target_name(family, name)), "")[:200],
             active_masters, linked, valid_reports, performed, formal_report_present, excluded,
-            not key.startswith("missing:") and not unresolved,
+            not key.startswith(("missing:", "ambiguous:")) and not unresolved,
             pending=any(facts_by_ref[ref].pending for ref, _ in (*active_masters, *valid_reports)),
         ))
     if family == "exam":

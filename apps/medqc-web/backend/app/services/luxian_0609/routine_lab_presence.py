@@ -21,7 +21,7 @@ from .basic_timeliness_facts import (
     extract_admission_anchor,
     parse_authoritative_datetime,
 )
-from .exam_report_identity import FINAL_REPORT_STATES
+from .exam_report_identity import FINAL_REPORT_STATES, is_formal_audited_report_status
 from .llm_prompt_privacy import redact_luxian_0609_patient_privacy
 from .positive_evidence_admission import usable_documents
 from .source_evidence_reader import (
@@ -226,7 +226,11 @@ def _pending(row: Mapping[str, Any], *, transcription: bool = False) -> bool:
         return True
     for key in ("labtest_result_status", "report_status"):
         state = _text(row.get(key)).lower()
-        if state and state not in FINAL_REPORT_STATES:
+        if (
+            state
+            and state not in FINAL_REPORT_STATES
+            and not is_formal_audited_report_status(row, key=key, state=state)
+        ):
             return True
     state = _text(row.get("document_status")).lower()
     # 病程的 Save 表示已存文书，不能据此认定检验报告已正式发布。
