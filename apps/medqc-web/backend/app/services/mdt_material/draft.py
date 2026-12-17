@@ -107,11 +107,18 @@ def _dedupe_diagnoses(items: list[dict], facts: list[dict]) -> list[dict]:
                 existing_norms.append(sub)
 
     def _already_covered(cand_norm: str) -> bool:
+        if not cand_norm:
+            return True
         if cand_norm in norm_to_idx:
             return True
-        if len(cand_norm) >= 3 and any(cand_norm in ex or (len(ex) >= 4 and ex in cand_norm) for ex in existing_norms):
+        # 仅当已有诊断完整包含候选诊断（已有更具体）时视为已覆盖；绝不因已有短诊断出现在较长复合诊断里而吞掉多余诊断。
+        if len(cand_norm) >= 3 and any(cand_norm in ex for ex in existing_norms):
             return True
         return False
+
+    def _split_raw_dx_items(text: str) -> list[str]:
+        parts = [p.strip() for p in _DX_MULTI_SPLIT_RE.split(text or "") if p.strip()]
+        return parts if len(parts) > 1 else [text.strip()]
 
     for fact in facts:
         if fact.get("category") != "诊断" or fact["fact_id"] in diagnosed:
@@ -124,8 +131,30 @@ def _dedupe_diagnoses(items: list[dict], facts: list[dict]) -> list[dict]:
         if len(f_norm) < 2:
             diagnosed.add(fact["fact_id"])
             continue
-        sub_norms = _dx_sub_norms(quote)
-        if _already_covered(f_norm) or (sub_norms and all(_already_covered(sn) for sn in sub_norms)):
+        raw_parts = _split_raw_dx_items(quote)
+        if len(raw_parts) > 1:
+            # 复合诊断（如“高血压病；糖尿病”）逐子项独立判重，保留未被覆盖的诊断子项，杜绝整条误吞。
+            uncovered_parts: list[tuple[str, str]] = []
+            for part in raw_parts:
+                if _is_degenerate_fragment(part):
+                    continue
+                pn = _diagnosis_norm(part)
+                if len(pn) < 2 or _already_covered(pn):
+                    continue
+                if any(pn == existing_pn for _, existing_pn in uncovered_parts):
+                    continue
+                uncovered_parts.append((part, pn))
+            diagnosed.add(fact["fact_id"])
+            for part_text, part_norm in uncovered_parts:
+                entry = sentence(
+                    {"text": part_text, "fact_ids": [fact["fact_id"]]},
+                    f"dx-{len(deduped) + 1}",
+                )
+                norm_to_idx[part_norm] = len(deduped)
+                existing_norms.append(part_norm)
+                deduped.append(entry)
+            continue
+        if _already_covered(f_norm):
             diagnosed.add(fact["fact_id"])
             continue
         entry = sentence(
@@ -134,9 +163,6 @@ def _dedupe_diagnoses(items: list[dict], facts: list[dict]) -> list[dict]:
         )
         norm_to_idx[f_norm] = len(deduped)
         existing_norms.append(f_norm)
-        for sn in sub_norms:
-            if sn not in existing_norms:
-                existing_norms.append(sn)
         diagnosed.add(fact["fact_id"])
         deduped.append(entry)
 
@@ -311,7 +337,11 @@ def _parse_point_index(value: object) -> int | None:
 
 
 def _merge_single_point_issues(issues: list[dict]) -> dict:
-    """单讨论议题被模型拆成多条 issues 时安全归并，完整保留所有冲突陈述、证据与提问科室。"""
+    """单讨论议题被模型拆成顺序多条 issues 时安全归并。
+
+    严格先逐条校验每条子 conflict 均带有效非空 fact_ids（且每条子项均带非空 evidence），
+    防止无证据陈述借由合并共享其他子项的 fact_ids 逃逸引用校验。
+    """
     conflict_texts: list[str] = []
     conflict_refs: list[str] = []
     conflict_inferred = False
@@ -322,22 +352,30 @@ def _merge_single_point_issues(issues: list[dict]) -> dict:
         raw_conflict = item.get("conflict")
         if isinstance(raw_conflict, str):
             c_text = clean(raw_conflict)
-            c_refs = item.get("fact_ids", []) if isinstance(item.get("fact_ids"), list) else []
+            c_refs = item.get("fact_ids", [])
             c_inf = item.get("inferred") is True
         elif isinstance(raw_conflict, dict):
             c_text = clean(raw_conflict.get("text"))
-            c_refs = raw_conflict.get("fact_ids", []) if isinstance(raw_conflict.get("fact_ids"), list) else []
+            c_refs = raw_conflict.get("fact_ids", [])
             c_inf = raw_conflict.get("inferred") is True
         else:
-            c_text, c_refs, c_inf = "", [], False
-        if c_text and c_text not in conflict_texts:
+            raise DraftError("discussion_mismatch")
+        if (
+            not c_text
+            or not isinstance(c_refs, list)
+            or not c_refs
+            or any(not isinstance(r, str) or not r.strip() for r in c_refs)
+        ):
+            raise DraftError("discussion_mismatch")
+        if c_text not in conflict_texts:
             conflict_texts.append(c_text)
-        conflict_refs.extend(r for r in c_refs if isinstance(r, str))
+        conflict_refs.extend(c_refs)
         conflict_inferred = conflict_inferred or c_inf
 
         ev = item.get("evidence")
-        if isinstance(ev, list):
-            merged_evidence.extend(row for row in ev if isinstance(row, dict))
+        if not isinstance(ev, list) or not ev or not all(isinstance(row, dict) for row in ev):
+            raise DraftError("missing_discussion_evidence")
+        merged_evidence.extend(ev)
         raw_asked = item.get("ask_departments")
         if isinstance(raw_asked, list):
             asked.extend(d for d in raw_asked if isinstance(d, str))

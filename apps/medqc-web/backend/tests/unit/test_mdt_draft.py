@@ -581,6 +581,14 @@ def test_dedupe_diagnoses_drops_degenerate_fragments_and_compound_duplicates():
     assert len(out) == 4
     assert texts[-1] == "高尿酸血症"
 
+    # Codex P1-2 反例：已有“高血压病”，原始复合诊断“高血压病；糖尿病”绝不能整条被吞，必须保留未覆盖的“糖尿病”及原引用
+    out_compound = _dedupe_diagnoses(
+        [{"block_id": "b-dx-1", "text": "高血压病", "inferred": False, "fact_ids": ["F01"]}],
+        [{"fact_id": "F02", "category": "诊断", "quote": "高血压病；糖尿病"}],
+    )
+    assert [x["text"] for x in out_compound] == ["高血压病", "糖尿病"]
+    assert out_compound[1]["fact_ids"] == ["F02"]
+
 
 def test_issues_normalizes_string_index_and_merges_split_single_point():
     from app.services.mdt_material.draft import DraftError, _issues
@@ -593,7 +601,7 @@ def test_issues_normalizes_string_index_and_merges_split_single_point():
     )
     assert len(out_q) == 1 and out_q[0]["point_index"] == 1
 
-    # 2. 单议题被模型拆成 2 条 issues（point_index=1,2）时安全归并，完整保留证据与科室
+    # 2. 单议题被模型拆成 2 条 issues（point_index=1,2）且各自带有效证据时安全归并，完整保留证据与科室
     out_merged = _issues(
         {
             "issues": [
@@ -610,7 +618,19 @@ def test_issues_normalizes_string_index_and_merges_split_single_point():
     assert len(out_merged[0]["evidence"]) == 2
     assert out_merged[0]["ask_departments"] == ["呼吸内科", "感染科"]
 
-    # 3. 空 issues 或多议题缺失编号仍严格抛出 discussion_mismatch
+    # 3. Codex P1-1 反例：任一拆分子项 conflict 缺少 fact_ids 时严禁归并共享其他子项引用，必须失败关闭
+    with pytest.raises(DraftError, match="discussion_mismatch"):
+        _issues(
+            {
+                "issues": [
+                    {"point_index": 1, "conflict": {"text": "高血压病", "fact_ids": ["F01"]}, "evidence": [block("证据1")]},
+                    {"point_index": 2, "conflict": {"text": "另一项无依据", "fact_ids": []}, "evidence": [block("证据2")]},
+                ]
+            },
+            inputs1,
+        )
+
+    # 4. 空 issues 或多议题缺失编号仍严格抛出 discussion_mismatch
     with pytest.raises(DraftError, match="discussion_mismatch"):
         _issues({"issues": []}, inputs1)
     inputs2 = {"discussion_points": [{"text": "议题1"}, {"text": "议题2"}], "departments": []}
