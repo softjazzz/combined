@@ -1,8 +1,12 @@
 """任务执行失败分流与检查检验模型计数，不判定临床语义。"""
 
+from collections import OrderedDict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 import re
-from typing import Any, Dict, FrozenSet, Mapping, Optional
+import threading
+from typing import Any, Dict, FrozenSet, Iterator, Mapping, Optional, Sequence
 
 from ..qc_execution_errors import safe_failure_projection
 from .canonical_result_store import (
@@ -17,6 +21,23 @@ _LUXIAN_EXECUTION_FAILURE_STATUSES = frozenset(
 _DELIVERY_CONTRACT_REASON_CODES = frozenset(
     {"customer_result_contract_violation", "model_invalid_output", "decision_contract_violation"}
 )
+_ALLOWED_MODEL_DIAG_STAGES = frozenset(
+    {
+        "model_call",
+        "response_parse",
+        "schema_validation",
+        "evidence_validation",
+        "semantic_recheck",
+        "delivery_contract",
+    }
+)
+_ALLOWED_FINISH_REASONS = frozenset({"stop", "length", "content_filter", "tool_calls", "unknown"})
+_SAFE_CODE_TOKEN_RE = re.compile(r"^[a-z0-9_:-]{1,64}$")
+_SAFE_RULE_ID_RE = re.compile(r"^[A-Z0-9][A-Z0-9_-]{2,39}$")
+_MODEL_FAILURE_DIAG_LOCK = threading.Lock()
+_MODEL_FAILURE_DIAG_STORE: "OrderedDict[tuple[str, str], Dict[str, Any]]" = OrderedDict()
+_MAX_MODEL_FAILURE_DIAG_STORE = 256
+_DIAG_SNAPSHOT_HASH_VAR: ContextVar[str] = ContextVar("lx0609_model_failure_diag_snapshot_hash", default="")
 _ALLOWED_DELIVERY_FAILURE_KINDS = frozenset(
     {
         "display_facts_contract_violation",
@@ -289,6 +310,197 @@ def sanitize_delivery_contract_diagnostics(raw: Any) -> Optional[Dict[str, Any]]
     }
 
 
+def sanitize_model_failure_diagnostics(raw: Any) -> Optional[Dict[str, Any]]:
+    """严格白名单校验模型故障最小脱敏诊断摘要；绝不持久原文、Prompt、模型回复、患者标识或密钥。"""
+    if not isinstance(raw, Mapping):
+        return None
+    stage = str(raw.get("execution_stage") or "").strip().lower()
+    if stage not in _ALLOWED_MODEL_DIAG_STAGES:
+        return None
+    error_subtype = str(raw.get("error_subtype") or "").strip().lower()
+    if not error_subtype or not _SAFE_CODE_TOKEN_RE.fullmatch(error_subtype):
+        return None
+    finish_reason = str(raw.get("finish_reason") or "unknown").strip().lower()
+    if finish_reason not in _ALLOWED_FINISH_REASONS:
+        finish_reason = "unknown"
+    model_called = raw.get("model_called")
+    if type(model_called) is not bool:
+        return None
+    result: Dict[str, Any] = {
+        "execution_stage": stage,
+        "error_subtype": error_subtype,
+        "finish_reason": finish_reason,
+        "model_called": model_called,
+    }
+    if "rule_id" in raw and raw["rule_id"] is not None:
+        raw_rule_id = raw["rule_id"]
+        if not isinstance(raw_rule_id, str):
+            return None
+        cleaned_rule_id = raw_rule_id.strip().upper()
+        if not cleaned_rule_id or not _SAFE_RULE_ID_RE.fullmatch(cleaned_rule_id):
+            return None
+        result["rule_id"] = cleaned_rule_id
+    for token_key in ("prompt_tokens", "completion_tokens"):
+        if token_key in raw and raw[token_key] is not None:
+            val = raw[token_key]
+            if type(val) is not int or not (0 <= val <= 1_000_000):
+                return None
+            result[token_key] = val
+    if "http_status" in raw and raw["http_status"] is not None:
+        http_status = raw["http_status"]
+        if type(http_status) is not int or not (100 <= http_status <= 599):
+            return None
+        result["http_status"] = http_status
+    if "validation_codes" in raw and raw["validation_codes"] is not None:
+        raw_codes = raw["validation_codes"]
+        if not isinstance(raw_codes, (list, tuple)) or len(raw_codes) > 16:
+            return None
+        safe_codes: list[str] = []
+        for code in raw_codes:
+            if not isinstance(code, str):
+                return None
+            cleaned = code.strip().lower()
+            if not _SAFE_CODE_TOKEN_RE.fullmatch(cleaned):
+                return None
+            safe_codes.append(cleaned)
+        if safe_codes:
+            result["validation_codes"] = safe_codes
+    return result
+
+
+def extract_finish_reason_from_response(response: Any) -> str:
+    """仅提取受控枚举 finish_reason，绝不读取模型正文。"""
+    if not isinstance(response, Mapping):
+        return "unknown"
+    choices = response.get("choices")
+    if not isinstance(choices, (list, tuple)) or not choices:
+        return "unknown"
+    first = choices[0]
+    if not isinstance(first, Mapping):
+        return "unknown"
+    raw = str(first.get("finish_reason") or "unknown").strip().lower()
+    return raw if raw in _ALLOWED_FINISH_REASONS else "unknown"
+
+
+def extract_http_status_from_error(error: BaseException | None) -> Optional[int]:
+    """仅从结构化异常属性提取整型 HTTP 状态码（100..599），不解析异常自由文本。"""
+    if error is None:
+        return None
+    for candidate in (
+        getattr(error, "status_code", None),
+        getattr(getattr(error, "response", None), "status_code", None),
+    ):
+        if type(candidate) is int and 100 <= candidate <= 599:
+            return candidate
+    return None
+
+
+def build_model_failure_diagnostics(
+    *,
+    rule_id: str,
+    execution_stage: str,
+    error_subtype: str,
+    model_called: bool,
+    finish_reason: str = "unknown",
+    prompt_tokens: Optional[int] = None,
+    completion_tokens: Optional[int] = None,
+    http_status: Optional[int] = None,
+    validation_codes: Optional[Sequence[str]] = None,
+) -> Optional[Dict[str, Any]]:
+    """构造并即时执行白名单脱敏，确保执行器侧只产出最小受控诊断对象。"""
+    payload: Dict[str, Any] = {
+        "rule_id": rule_id,
+        "execution_stage": execution_stage,
+        "error_subtype": error_subtype,
+        "finish_reason": finish_reason,
+        "model_called": model_called,
+    }
+    if type(prompt_tokens) is int and 0 <= prompt_tokens <= 1_000_000:
+        payload["prompt_tokens"] = prompt_tokens
+    if type(completion_tokens) is int and 0 <= completion_tokens <= 1_000_000:
+        payload["completion_tokens"] = completion_tokens
+    if type(http_status) is int and 100 <= http_status <= 599:
+        payload["http_status"] = http_status
+    if validation_codes:
+        cleaned = [
+            str(code).strip().lower()
+            for code in validation_codes
+            if isinstance(code, str) and _SAFE_CODE_TOKEN_RE.fullmatch(code.strip().lower())
+        ][:16]
+        if cleaned:
+            payload["validation_codes"] = cleaned
+    return sanitize_model_failure_diagnostics(payload)
+
+
+@contextmanager
+def model_failure_diagnostic_scope(snapshot_hash: str) -> Iterator[None]:
+    """在单次快照执行作用域内绑定快照哈希，供嵌套语义抽取器记录脱敏模型故障摘要。"""
+    token = _DIAG_SNAPSHOT_HASH_VAR.set(str(snapshot_hash or "").strip())
+    try:
+        yield
+    finally:
+        _DIAG_SNAPSHOT_HASH_VAR.reset(token)
+
+
+def current_diagnostic_snapshot_hash() -> str:
+    return _DIAG_SNAPSHOT_HASH_VAR.get()
+
+
+def record_model_failure_diagnostics(
+    snapshot_hash: str,
+    rule_id: str,
+    raw: Optional[Mapping[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """仅暂存已通过白名单校验的最小模型故障摘要（有界 FIFO，零原文、零 PHI）。"""
+    safe = sanitize_model_failure_diagnostics(raw)
+    clean_hash = str(snapshot_hash or "").strip()
+    clean_rule = str(rule_id or "").strip().upper()
+    if safe is None or not clean_hash or not _SAFE_RULE_ID_RE.fullmatch(clean_rule):
+        return safe
+    key = (clean_hash, clean_rule)
+    with _MODEL_FAILURE_DIAG_LOCK:
+        _MODEL_FAILURE_DIAG_STORE[key] = dict(safe)
+        _MODEL_FAILURE_DIAG_STORE.move_to_end(key)
+        while len(_MODEL_FAILURE_DIAG_STORE) > _MAX_MODEL_FAILURE_DIAG_STORE:
+            _MODEL_FAILURE_DIAG_STORE.popitem(last=False)
+    return dict(safe)
+
+
+def consume_model_failure_diagnostics(
+    snapshot_hash: str,
+    rule_id: str,
+) -> Optional[Dict[str, Any]]:
+    """在 Canonical 定稿阶段按 (snapshot_hash, rule_id) 取出并二次校验最小脱敏诊断摘要。"""
+    clean_hash = str(snapshot_hash or "").strip()
+    clean_rule = str(rule_id or "").strip().upper()
+    if not clean_hash or not clean_rule:
+        return None
+    with _MODEL_FAILURE_DIAG_LOCK:
+        stored = _MODEL_FAILURE_DIAG_STORE.pop((clean_hash, clean_rule), None)
+    return sanitize_model_failure_diagnostics(stored) if stored is not None else None
+
+
+def _safe_preserved_model_failure_diagnostics(
+    *,
+    failure_status: str,
+    item: Mapping[str, Any],
+    metadata: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """仅对技术失败保留经白名单校验的最小模型诊断摘要，其余或损坏记录安全省略。"""
+    normalized_status = str(failure_status or "").strip().lower()
+    if normalized_status and normalized_status != "technical_error":
+        return {}
+    candidate = item.get("model_failure_diagnostics")
+    if candidate is None and isinstance(metadata, Mapping):
+        candidate = metadata.get("model_failure_diagnostics")
+    if candidate is None and isinstance(item.get("metadata"), Mapping):
+        candidate = item["metadata"].get("model_failure_diagnostics")
+    safe_diag = sanitize_model_failure_diagnostics(candidate)
+    if safe_diag is None:
+        return {}
+    return {"model_failure_diagnostics": safe_diag}
+
+
 def _safe_preserved_delivery_contract_diagnostics(
     *,
     failure_status: str,
@@ -365,6 +577,13 @@ def _build_luxian_execution_failure_record(
         _safe_preserved_delivery_contract_diagnostics(
             failure_status=failure_status,
             reason_code=reason_code,
+            item=eval_item,
+            metadata=metadata,
+        )
+    )
+    record.update(
+        _safe_preserved_model_failure_diagnostics(
+            failure_status=failure_status,
             item=eval_item,
             metadata=metadata,
         )

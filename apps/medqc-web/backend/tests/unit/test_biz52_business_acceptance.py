@@ -1515,7 +1515,7 @@ async def test_biz52_oncology_followup_whole_discharge_evidence(state: str, expe
     result, _ = await _evaluate_rules(
         rule_ids=[rid], tables=data, horizon_snap=_horizon_final(), llm_responder=respond,
     )
-    assert len(calls) == 1 and advice in calls[0] and "lx0609-oncology-plan-v2" in calls[0]
+    assert len(calls) == 1 and advice in calls[0] and "lx0609-oncology-plan-v3" in calls[0]
     assert result[rid]["status"] == expected, (result[rid]["reason_code"], result[rid]["findings"])
 
 

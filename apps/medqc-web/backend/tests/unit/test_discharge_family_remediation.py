@@ -497,8 +497,9 @@ async def test_oncology_plan_read_plan_constrains_quote_enum_and_preserves_stric
 
     resp = await oncology_plan_facts.read_plan(_StrictClient(), sentences)
     schema = captured["kwargs"]["response_format"]["json_schema"]["schema"]
-    assert schema["properties"]["quote"]["enum"] == ["", *sentences]
-    assert "不可截取其中分句" in captured["prompt"]
+    expected_ids = [f"s{idx:02d}" for idx in range(1, len(sentences) + 1)]
+    assert schema["properties"]["sentence_id"]["enum"] == ["", *expected_ids]
+    assert oncology_plan_facts.INDEXED_VERSION in captured["prompt"]
     assert oncology_plan_facts.plan_state(
         resp["choices"][0]["message"]["content"], sentences, document=doc
     ) == "both"
@@ -520,7 +521,7 @@ async def test_oncology_plan_read_plan_constrains_quote_enum_and_preserves_stric
 async def test_oncology_plan_read_plan_skips_enum_when_sentences_exceed_bound():
     from app.services.luxian_0609 import oncology_plan_facts
 
-    many_sentences = tuple(f"第{i}条合成病历描述。" for i in range(130))
+    many_sentences = tuple(f"第{i}条合成病历描述。" for i in range(260))
     captured: dict = {}
 
     class _StrictClient:
@@ -532,8 +533,8 @@ async def test_oncology_plan_read_plan_skips_enum_when_sentences_exceed_bound():
             return {"choices": [{"message": {"content": "{}"}}]}
 
     await oncology_plan_facts.read_plan(_StrictClient(), many_sentences)
-    quote_schema = captured["kwargs"]["response_format"]["json_schema"]["schema"]["properties"]["quote"]
-    assert quote_schema == {"type": "string"}
+    sentence_id_schema = captured["kwargs"]["response_format"]["json_schema"]["schema"]["properties"]["sentence_id"]
+    assert sentence_id_schema == {"type": "string"}
 
 
 # ---------------------------------------------------------------------------

@@ -21,7 +21,10 @@ from .oncology_plan_facts import plan_sentences, plan_state, read_plan
 from ..qc_execution_errors import safe_model_output_reason
 from .positive_evidence_admission import document_validity_issue, document_content_integrity_issue
 
-from .llm_prompt_privacy import luxian_0609_llm_call_failure_reason
+from .llm_prompt_privacy import (
+    describe_luxian_0609_llm_parse_failure,
+    luxian_0609_llm_call_failure_reason,
+)
 from ..llm_token_budget import budget_guarded_executor
 
 from dataclasses import dataclass
@@ -3289,27 +3292,127 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                 if not sentences:
                     emit_outcome(rule_id, "data_gap", "required_field_missing", executor_type="program", fact_refs=refs)
                     continue
+                from ..qc_workspace.execution_failure import (
+                    build_model_failure_diagnostics,
+                    extract_finish_reason_from_response,
+                    extract_http_status_from_error,
+                    record_model_failure_diagnostics,
+                )
+
+                snapshot_hash_for_diag = (
+                    evidence_snapshot.snapshot_hash if evidence_snapshot is not None else ""
+                )
                 if not callable(getattr(llm_client, "generate", None)):
+                    record_model_failure_diagnostics(
+                        snapshot_hash_for_diag,
+                        rule_id,
+                        build_model_failure_diagnostics(
+                            rule_id=rule_id,
+                            execution_stage="model_call",
+                            error_subtype="model_client_unavailable",
+                            model_called=False,
+                        ),
+                    )
                     emit_outcome(rule_id, "technical_error", "tumor_llm_failure", executor_type="llm", fact_refs=refs)
                     continue
-                llm_call_count += 1
-                try:
-                    response = await read_plan(llm_client, sentences)
-                except Exception as error:
-                    emit_outcome(rule_id, "technical_error", luxian_0609_llm_call_failure_reason(error, "tumor_llm_failure"),
+                # 真实 LLM 客户端（含不启用 strict json_schema 的模型如 qwen3.6-35b-a3b）允许至多 1 次定向格式修复重试；
+                # 无结构化能力接口的轻量单测替身维持单次调用语义。
+                can_repair_retry = (
+                    callable(getattr(llm_client, "supports_strict_json_schema", None))
+                    or callable(getattr(llm_client, "supports_structured_disable_thinking", None))
+                )
+                plan = ""
+                last_response: Any = None
+                last_parse_error: Exception | None = None
+                call_failed_reason = ""
+                call_failed_error: Exception | None = None
+                rule_prompt_tokens = 0
+                rule_completion_tokens = 0
+                for attempt in range(2):
+                    llm_call_count += 1
+                    repair_hint = (
+                        '上次输出未通过格式校验，请仅输出且只包含 schema_version、state、sentence_id 三个键的纯 JSON'
+                        '（严禁添加其他键），sentence_id 只能填目录中的单个纯编号如 "s01"（unknown 填 ""）。'
+                        if attempt == 1 else ""
+                    )
+                    try:
+                        response = await read_plan(llm_client, sentences, format_repair_hint=repair_hint)
+                    except Exception as error:
+                        call_failed_error = error
+                        call_failed_reason = luxian_0609_llm_call_failure_reason(error, "tumor_llm_failure")
+                        break
+                    last_response = response
+                    try:
+                        prompt, completion, total, elapsed = _usage(response)
+                        prompt_tokens += prompt
+                        completion_tokens += completion
+                        total_tokens += total
+                        api_time += elapsed
+                        rule_prompt_tokens += prompt
+                        rule_completion_tokens += completion
+                        if safe_model_output_reason(response) == "model_output_truncated":
+                            raise ValueError("truncated oncology plan")
+                        plan = plan_state(_response_text(response), sentences, document=discharge.rows[0])
+                        last_parse_error = None
+                        break
+                    except (ValueError, TypeError, AttributeError, OverflowError, RecursionError) as parse_err:
+                        last_parse_error = parse_err
+                        if attempt == 0 and can_repair_retry:
+                            continue
+                        break
+                if call_failed_reason:
+                    record_model_failure_diagnostics(
+                        snapshot_hash_for_diag,
+                        rule_id,
+                        build_model_failure_diagnostics(
+                            rule_id=rule_id,
+                            execution_stage="model_call",
+                            error_subtype=call_failed_reason,
+                            model_called=True,
+                            prompt_tokens=rule_prompt_tokens,
+                            completion_tokens=rule_completion_tokens,
+                            http_status=extract_http_status_from_error(call_failed_error),
+                        ),
+                    )
+                    emit_outcome(rule_id, "technical_error", call_failed_reason,
                                  executor_type="llm", fact_refs=refs)
                     continue
-                try:
-                    prompt, completion, total, elapsed = _usage(response)
-                    prompt_tokens += prompt
-                    completion_tokens += completion
-                    total_tokens += total
-                    api_time += elapsed
-                    if safe_model_output_reason(response) == "model_output_truncated":
-                        raise ValueError("truncated oncology plan")
-                    plan = plan_state(_response_text(response), sentences, document=discharge.rows[0])
-                except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
-                    emit_outcome(rule_id, "technical_error", safe_model_output_reason(response),
+                if last_parse_error is not None:
+                    failure_reason = safe_model_output_reason(last_response)
+                    finish_reason = extract_finish_reason_from_response(last_response)
+                    err_msg = str(last_parse_error)
+                    val_code = (
+                        "output_truncated"
+                        if failure_reason == "model_output_truncated"
+                        else "evidence_invalid"
+                        if "evidence" in err_msg
+                        else "version_invalid"
+                        if "version" in err_msg
+                        else "schema_invalid"
+                    )
+                    record_model_failure_diagnostics(
+                        snapshot_hash_for_diag,
+                        rule_id,
+                        build_model_failure_diagnostics(
+                            rule_id=rule_id,
+                            execution_stage=(
+                                "evidence_validation" if val_code == "evidence_invalid" else "schema_validation"
+                            ),
+                            error_subtype=failure_reason,
+                            model_called=True,
+                            finish_reason=finish_reason,
+                            prompt_tokens=rule_prompt_tokens,
+                            completion_tokens=rule_completion_tokens,
+                            validation_codes=(val_code,),
+                        ),
+                    )
+                    logger.warning(
+                        "LX0609 oncology_plan_parse_failed rule_id=%s sentences=%d detail=%s",
+                        rule_id,
+                        len(sentences),
+                        describe_luxian_0609_llm_parse_failure(last_parse_error, last_response),
+                    )
+                    emit_outcome(rule_id, "technical_error", failure_reason,
                                  executor_type="llm", fact_refs=refs)
                     continue
                 if plan == "unknown":
