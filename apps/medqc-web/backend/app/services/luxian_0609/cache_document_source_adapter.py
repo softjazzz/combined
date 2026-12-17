@@ -33,15 +33,29 @@ _INLINE_NUMBERING = (
 def _section_pattern(headings: tuple[str, ...]) -> re.Pattern[str]:
     ordered = tuple(sorted(dict.fromkeys(headings), key=len, reverse=True))
     labels = "|".join(map(re.escape, ordered))
+    # 三个候选分支仅负责定位候选标题与实际标题起点（*_token），不在此做归属放行：
     # 分支1：独立成行标题（行首可带中文/数字序号与方括号，冒号可选，或行尾独立成行）；
-    # 分支2：显式方括号标题（【标题】）；
+    # 分支2：显式方括号标题（【标题】/[标题]）；
     # 分支3：行内显式冒号标题（兼容单行无换行文书、空格/全角空格/Tab/标点分隔及“：:”连用冒号）。
     return re.compile(
-        rf"(?:^|[\n\r])[ \t\u3000]*(?:{_INLINE_NUMBERING})?"
-        rf"[【\[]?(?P<line_label>{labels})[】\]]?[ \t\u3000]*(?:[:：]+|(?=[\r\n]|$))[ \t\u3000]*"
-        rf"|(?:{_INLINE_NUMBERING})?(?P<inline_bracket>[【\[])(?P<bracket_label>{labels})[】\]][ \t\u3000]*[:：]*[ \t\u3000]*"
-        rf"|(?:{_INLINE_NUMBERING})?(?P<inline_label>{labels})[ \t\u3000]*[:：]+[ \t\u3000]*"
+        rf"(?:^|[\n\r])[ \t\u3000]*(?P<line_token>(?:{_INLINE_NUMBERING})?"
+        rf"[【\[]?(?P<line_label>{labels})[】\]]?[ \t\u3000]*(?:[:：]+|(?=[\r\n]|$)))[ \t\u3000]*"
+        rf"|(?P<bracket_token>(?:{_INLINE_NUMBERING})?[【\[](?P<bracket_label>{labels})[】\]][ \t\u3000]*[:：]*)[ \t\u3000]*"
+        rf"|(?P<inline_token>(?:{_INLINE_NUMBERING})?(?P<inline_label>{labels})[ \t\u3000]*[:：]+)[ \t\u3000]*"
     )
+
+
+def _heading_token_start(match: re.Match[str]) -> int:
+    """统一确定候选标题本身的实际起始位置（跳过前置换行与缩进空白，保留编号与方括号）。"""
+    for group_name in ("line_token", "bracket_token", "inline_token"):
+        pos = match.start(group_name)
+        if pos >= 0:
+            return pos
+    return match.start()
+
+
+def _heading_label(match: re.Match[str]) -> str:
+    return match.group("line_label") or match.group("bracket_label") or match.group("inline_label") or ""
 
 
 def _inside_unclosed_quote(prefix: str) -> bool:
@@ -65,53 +79,58 @@ def _inside_local_parenthesis(prefix: str) -> bool:
     return False
 
 
-def _colon_preceded_by_valid_boundary(before_colons: str, headings: tuple[str, ...]) -> bool:
-    """冒号紧邻行内标题前时，仅当冒号前为文首、句末标点或已识别的空壳标准标题才视为顶层栏目。
+def _colon_preceded_by_valid_boundary(
+    text: str,
+    before_colons: str,
+    token_start: int,
+    prev_match: re.Match[str] | None,
+) -> bool:
+    """冒号紧邻候选标题前（允许冒号后空格/Tab/全角空格/换行）时的外层嵌套归属校验。
 
-    若冒号前为任意未识别正文/外层标题（如“某外层标签：现病史：...”），则当前标题属于该外层标签值内部的嵌套子标题，
-    绝不作为本次文书的顶层栏目提取。
+    仅当冒号前为文首、句末标点或紧邻已生效的空壳标准栏目时才视为合法顶层栏目；
+    若冒号前为任意未识别外层标签（无论后续标题是否带方括号、编号或换行），均判定为嵌套子标题并拒绝。
     """
-    stripped = before_colons.rstrip(" \t\u3000")
+    stripped = before_colons.rstrip(" \t\u3000\r\n")
     if not stripped:
         return True
     if stripped[-1] in _SENTENCE_BOUNDARY_CHARS:
         return True
-    # 兼容客户医院“入院诊断:初步诊断：...”及空主诉“主诉：  现病史：...”等已识别空壳标准标题紧邻下一标准标题。
-    for heading in headings:
-        if stripped.endswith(heading):
-            head_start = len(stripped) - len(heading)
-            if head_start == 0 or stripped[head_start - 1] in _INLINE_DELIMITERS or stripped[head_start - 1] in "【[":
-                return True
+    if prev_match is not None and not text[prev_match.end():token_start].strip(":： \t\u3000\r\n"):
+        return True
     return False
 
 
-def _is_valid_heading_match(text: str, match: re.Match[str], headings: tuple[str, ...]) -> bool:
-    """纯文书结构边界校验（零关键词黑名单）：过滤引号内、括号内、无分隔粘连与外层非标准标题嵌套。"""
-    start = match.start()
-    prefix = text[:start]
-    # 1. 引号范围（含跨行引号）内部一律不得提取为本次文书栏目，即使在引号内独立成行。
+def _is_valid_heading_match(
+    text: str,
+    match: re.Match[str],
+    prev_match: re.Match[str] | None,
+) -> bool:
+    """统一纯文书结构边界校验（零关键词黑名单），覆盖独立行、方括号、行内与编号全部候选格式。
+
+    固定顺序：确定标题起点 -> 统一检查引号/括号/外层冒号嵌套归属 -> 校验格式与前导结构边界。
+    """
+    token_start = _heading_token_start(match)
+    prefix = text[:token_start]
+
+    # 1. 统一检查引用范围与句内括号范围（所有候选格式一视同仁）。
     if _inside_unclosed_quote(prefix):
         return False
-    if match.group("line_label") is not None:
-        return True
-    if start == 0:
-        return True
     if _inside_local_parenthesis(prefix):
         return False
-    prev_char = text[start - 1]
-    if prev_char in _OPENING_WRAPPER_CHARS:
+
+    # 2. 统一检查开引号/开括号紧邻与外层冒号嵌套归属（穿透空格、全角空格、Tab 与换行，绝不因换行或方括号绕过）。
+    stripped_all = prefix.rstrip(" \t\u3000\r\n")
+    if stripped_all and stripped_all[-1] in _OPENING_WRAPPER_CHARS:
         return False
-    if match.group("inline_bracket") is not None:
+    if stripped_all and stripped_all[-1] in ":：":
+        before_colons = stripped_all.rstrip(":： \t\u3000")
+        if not _colon_preceded_by_valid_boundary(text, before_colons, token_start, prev_match):
+            return False
+
+    # 3. 独立成行、位于文首或显式方括号标题均具备明确结构标记；普通行内冒号标题须有显式前导分隔符（防正文粘连）。
+    if match.group("line_label") is not None or token_start == 0 or match.group("bracket_label") is not None:
         return True
-    # 2. 行内冒号标题必须存在明确前导结构分隔符，拒绝紧贴普通中文正文粘连（如“结合现病史：”“完善辅助检查：”）。
-    if prev_char not in _INLINE_DELIMITERS:
-        return False
-    # 3. 若紧邻前导非空字符为冒号，须确认该冒号并非外层非标准标题的值起始冒号（嵌套结构防误提）。
-    stripped_prefix = prefix.rstrip(" \t\u3000")
-    if stripped_prefix and stripped_prefix[-1] in ":：":
-        before_colons = stripped_prefix.rstrip(":： \t\u3000")
-        return _colon_preceded_by_valid_boundary(before_colons, headings)
-    return True
+    return text[token_start - 1] in _INLINE_DELIMITERS
 
 
 _SECTION = _section_pattern(_HEADINGS)
@@ -153,10 +172,13 @@ def explicit_sections(
         text = "".join(parser.parts)
     active_headings = _HEADINGS + additional_headings if additional_headings else _HEADINGS
     pattern = _section_pattern(active_headings) if additional_headings else _SECTION
-    matches = [m for m in pattern.finditer(text) if _is_valid_heading_match(text, m, active_headings)]
+    matches: list[re.Match[str]] = []
+    for m in pattern.finditer(text):
+        if _is_valid_heading_match(text, m, matches[-1] if matches else None):
+            matches.append(m)
     return tuple(
         (
-            m.group("line_label") or m.group("bracket_label") or m.group("inline_label"),
+            _heading_label(m),
             text[m.end():matches[i + 1].start() if i + 1 < len(matches) else None].strip(),
         )
         for i, m in enumerate(matches)

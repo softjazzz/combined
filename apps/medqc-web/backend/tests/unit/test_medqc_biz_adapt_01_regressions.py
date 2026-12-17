@@ -1270,3 +1270,147 @@ async def test_r2_p1_1_unified_chief_complaint_zero_llm_on_invalid(monkeypatch: 
         diag_rows=[{"document_id": "A_DIS_DIAG", "diagnosis_type": "出院诊断", "diagnosis_name": "急性阑尾炎", "diagnosis_no": "1"}],
     )
     assert calls_dis == 0 and item_dis["status"] == "data_gap"
+
+
+# ===========================================================================
+# 七、MEDQC-BIZ-ADAPT-01-R3-FINAL：统一候选栏目归属与外层嵌套永久回归矩阵
+# ===========================================================================
+
+_R3_HPI_SAME = "患者3天前无明显诱因出现右下腹持续性隐痛，伴恶心纳差，无发热寒战，今门诊拟急性阑尾炎收入院。"
+_R3_HPI_DIFF = "中年男性，转移性右下腹痛三天伴低热，查体麦氏点压痛反跳痛明显，血常规示白细胞升高，拟急诊手术。"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case_label", "adm_body", "expected_status", "expected_reason"),
+    [
+        # Codex R2 新增反例 1–3 及 R1 原始反例
+        ("ce1_bracket_nested", f"外院病历摘录：【现病史】：{_R3_HPI_SAME}", "data_gap", "required_field_missing"),
+        ("ce2_newline_nested", f"外院病历摘录：\n现病史：{_R3_HPI_SAME}", "data_gap", "required_field_missing"),
+        ("ce3_newline_bracket_nested", f"外院病历摘录：\n【现病史】{_R3_HPI_SAME}", "data_gap", "required_field_missing"),
+        ("r1_inline_nested", f"外院病历摘录：现病史：{_R3_HPI_SAME}", "data_gap", "required_field_missing"),
+        # Tab / 全角空格 / 序号 / HTML / 链式空壳嵌套 / 跨行引号与括号
+        ("nested_tab_spaces", f"外院病历摘录：\n\t  【现病史】：{_R3_HPI_SAME}", "data_gap", "required_field_missing"),
+        ("nested_fullwidth_numbered", f"外院病历摘录：\n\u3000\u30001、现病史：{_R3_HPI_SAME}", "data_gap", "required_field_missing"),
+        ("nested_html", f"<p>外院病历摘录：</p><p>【现病史】{_R3_HPI_SAME}</p>", "data_gap", "required_field_missing"),
+        ("nested_chained_empty", f"外院病历摘录：\n主诉：\n现病史：{_R3_HPI_SAME}", "data_gap", "required_field_missing"),
+        ("multiline_quoted_bracket", f"补充说明：\n“\n【现病史】{_R3_HPI_SAME}\n”\n既往史：无特殊。", "data_gap", "required_field_missing"),
+        ("multiline_open_paren", f"患者带入资料（\n现病史：{_R3_HPI_SAME}\n）\n既往史：无特殊。", "data_gap", "required_field_missing"),
+        # 重复同名栏目无法确定归属 -> 保守 data_gap
+        ("duplicate_top_level", f"现病史：{_R3_HPI_SAME}\n现病史：第二段补充。\n既往史：无特殊。", "data_gap", "required_field_missing"),
+        # 正常场景 1–4：标准独立行、标准方括号、客户单行连续、合法空栏目接下一栏目
+        ("normal_own_line_same", f"主诉：腹痛3天。\n现病史：{_R3_HPI_SAME}\n既往史：否认高血压。", "non_compliant", "requirement_violated"),
+        ("normal_own_line_diff", f"主诉：腹痛3天。\n现病史：{_R3_HPI_DIFF}\n既往史：否认高血压。", "compliant", "requirement_satisfied"),
+        ("normal_bracket_same", f"【主诉】腹痛3天。\n【现病史】{_R3_HPI_SAME}\n【既往史】否认高血压。", "non_compliant", "requirement_violated"),
+        ("normal_bracket_diff", f"【主诉】腹痛3天。\n【现病史】{_R3_HPI_DIFF}\n【既往史】否认高血压。", "compliant", "requirement_satisfied"),
+        ("normal_single_line_same", f"一般信息   现病史：:{_R3_HPI_SAME}   既往史：:否认高血压。", "non_compliant", "requirement_violated"),
+        ("normal_empty_prev_own_line", f"主诉：\n现病史：{_R3_HPI_SAME}\n既往史：否认高血压。", "non_compliant", "requirement_violated"),
+        ("normal_empty_prev_bracket", f"【主诉】：\n【现病史】{_R3_HPI_DIFF}\n【既往史】否认高血压。", "compliant", "requirement_satisfied"),
+        # 正常场景 6：引用内容与本次真实栏目共存 -> 仅采信本次真实栏目
+        ("coexist_nested_before_real", f"外院病历摘录：\n【现病史】：{_R3_HPI_SAME}\n现病史：{_R3_HPI_DIFF}\n既往史：否认高血压。", "compliant", "requirement_satisfied"),
+        ("coexist_real_before_nested", f"现病史：{_R3_HPI_DIFF}\n既往史：否认高血压。\n外院病历摘录：\n现病史：{_R3_HPI_SAME}", "compliant", "requirement_satisfied"),
+    ],
+)
+async def test_r3_copy_rule_unified_nesting_and_layout_matrix(
+    monkeypatch: pytest.MonkeyPatch,
+    case_label: str,
+    adm_body: str,
+    expected_status: str,
+    expected_reason: str,
+) -> None:
+    """R3-FINAL：全部候选标题共用统一结构归属校验，通过真实 LX0609-12-01-01 入口验证。"""
+    res = (
+        await _run_rules(
+            monkeypatch,
+            rule_ids=("LX0609-12-01-01",),
+            tables={
+                "admission_record": [{"document_id": f"A_{case_label}", "record_content": adm_body}],
+                "first_course_record": [
+                    {
+                        "document_id": f"F_{case_label}",
+                        "case_characteristic": _R3_HPI_SAME,
+                        "record_content": f"病例特点：{_R3_HPI_SAME}",
+                    }
+                ],
+            },
+            scopes={
+                "admission_record": _unknown_scope("available", 1),
+                "first_course_record": _unknown_scope("available", 1),
+            },
+        )
+    )["LX0609-12-01-01"]
+    assert (res["status"], res["reason_code"]) == (expected_status, expected_reason), case_label
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case_label", "body_prefix", "diag_tail", "expected_cc", "expected_calls", "expected_status", "expected_reason"),
+    [
+        # Codex R2 新增反例 4–5 及空白/Tab/HTML/跨行引号变体 -> 严格 0 次模型调用
+        ("ce4_bracket_nested", "外院病历摘录：【主诉】：右下腹痛3天。", "入院诊断：1、急性单纯性阑尾炎", "", 0, "data_gap", "required_field_missing"),
+        ("ce5_newline_nested", "外院病历摘录：\n主诉：右下腹痛3天。", "入院诊断：1、急性单纯性阑尾炎", "", 0, "data_gap", "required_field_missing"),
+        ("nested_tab_fullwidth", "外院病历摘录：\n\t\u3000【主诉】右下腹痛3天。", "入院诊断：1、急性单纯性阑尾炎", "", 0, "data_gap", "required_field_missing"),
+        ("nested_html", "<p>外院病历摘录：</p><p>主诉：右下腹痛3天。</p>", "入院诊断：1、急性单纯性阑尾炎", "", 0, "data_gap", "required_field_missing"),
+        ("multiline_quoted", "外院记录：\n“\n主诉：右下腹痛3天。\n”", "入院诊断：1、急性单纯性阑尾炎", "", 0, "data_gap", "required_field_missing"),
+        # 正常场景 4：合法空主诉 + 下一栏目 -> 主诉空（0 次调用），且不吞并现病史
+        ("empty_cc_newline_hpi", "主诉：\n现病史：三天前出现右下腹痛。", "入院诊断：1、急性单纯性阑尾炎", "", 0, "data_gap", "required_field_missing"),
+        # 正常场景 1、2、5、6：标准独立行、方括号、合法诊断包装标题、引用与真实共存
+        ("valid_own_line", "主诉：右下腹痛3天。\n现病史：三天前起病。", "入院诊断：1、急性单纯性阑尾炎", "右下腹痛3天", 1, "compliant", "requirement_satisfied"),
+        ("valid_bracket", "【主诉】右下腹痛3天。\n【现病史】三天前起病。", "入院诊断：1、急性单纯性阑尾炎", "右下腹痛3天", 1, "compliant", "requirement_satisfied"),
+        ("valid_diag_wrapper", "主诉：右下腹痛3天。\n现病史：三天前起病。", "入院诊断：初步诊断：1、急性单纯性阑尾炎", "右下腹痛3天", 1, "compliant", "requirement_satisfied"),
+        ("coexist_nested_and_real", "外院病历摘录：\n【主诉】：旧主诉。\n主诉：右下腹痛3天。\n现病史：三天前起病。", "入院诊断：1、急性单纯性阑尾炎", "右下腹痛3天", 1, "compliant", "requirement_satisfied"),
+    ],
+)
+async def test_r3_chief_complaint_unified_nesting_and_zero_llm_matrix(
+    monkeypatch: pytest.MonkeyPatch,
+    case_label: str,
+    body_prefix: str,
+    diag_tail: str,
+    expected_cc: str,
+    expected_calls: int,
+    expected_status: str,
+    expected_reason: str,
+) -> None:
+    """R3-FINAL：通过真实 LX0609-01-01-02 入口验证主诉提取边界、模型调用次数与零 technical_error。"""
+    full_body = f"{body_prefix}\n{diag_tail} 医师签名：合成甲"
+    assert _lx018_complaint_text({"admission_record": [{"record_content": full_body}]}) == expected_cc, case_label
+    if case_label == "empty_cc_newline_hpi":
+        secs = dict(explicit_sections(full_body))
+        assert secs.get("主诉") == "" and "三天前出现右下腹痛" in secs.get("现病史", "")
+    stub = _StubModelDouble(relation="supports")
+    res = (
+        await _run_rules(
+            monkeypatch,
+            rule_ids=("LX0609-01-01-02",),
+            tables={
+                "admission_record": [{"document_id": f"CC_{case_label}", "record_content": full_body}],
+                "diagnosis": [],
+            },
+            missing_tables=frozenset({"admission_record_diagnosis"}),
+            scopes={
+                "admission_record": _unknown_scope("available", 1),
+                "diagnosis": _unknown_scope("empty_unconfirmed", 0),
+            },
+            llm_client=stub,
+        )
+    )["LX0609-01-01-02"]
+    assert len(stub.calls) == expected_calls, case_label
+    assert (res["status"], res["reason_code"]) == (expected_status, expected_reason), case_label
+
+
+def test_r3_all_9_export02_skeletons_and_zero_blacklists() -> None:
+    """R3-FINAL：确认零关键词黑名单、零旧主诉正则回退，且 9 篇客户医院脱敏骨架全部保持可提取。"""
+    from app.services.luxian_0609 import cache_document_source_adapter as adapter
+    from app.services.luxian_0609.course_quality import rule_018
+
+    assert not hasattr(adapter, "_PROSE_LEADIN_PREFIXES")
+    assert not hasattr(rule_018, "_COMPLAINT_VALUE_PATTERN")
+    for c in ("A", "B", "C"):
+        adm = explicit_sections(REAL_SKELETONS[f"{c}_admission"], additional_headings=_RULE_016_ADMISSION_HEADINGS)
+        fc = explicit_sections(REAL_SKELETONS[f"{c}_first_course"])
+        dis = explicit_sections(REAL_SKELETONS[f"{c}_discharge"])
+        assert [v for k, v in adm if k == "现病史" and v] and len([v for k, v in adm if k == "现病史"]) == 1
+        assert [v for k, v in fc if k == "病例特点" and v] and len([v for k, v in fc if k == "病例特点"]) == 1
+        dis_labels = {k for k, v in dis if v}
+        assert {"入院诊断", "诊疗经过", "出院情况"}.issubset(dis_labels)
+        assert dis_labels & {"出院医嘱", "出院带药"}
