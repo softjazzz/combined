@@ -1288,6 +1288,7 @@ def _safe_failed_task_diagnostic(item: Dict[str, Any]) -> Dict[str, Any]:
     from .qc_workspace.execution_failure import (
         _safe_preserved_060103_failure_details,
         _safe_preserved_delivery_contract_diagnostics,
+        _safe_preserved_model_failure_diagnostics,
     )
 
     failure_status = _safe_text(item.get("failure_status") or item.get("status") or "technical_error")
@@ -1302,6 +1303,12 @@ def _safe_failed_task_diagnostic(item: Dict[str, Any]) -> Dict[str, Any]:
         _safe_preserved_delivery_contract_diagnostics(
             failure_status=failure_status,
             reason_code=diagnostic.get("reason_code") or code,
+            item=item,
+        )
+    )
+    diagnostic.update(
+        _safe_preserved_model_failure_diagnostics(
+            failure_status=failure_status,
             item=item,
         )
     )

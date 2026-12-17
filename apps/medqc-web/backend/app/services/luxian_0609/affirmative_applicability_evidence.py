@@ -32,8 +32,75 @@ from .source_evidence_reader import EVALUATION_HORIZON_SOURCE_KEY
 from .source_manifest import QueryStatus
 
 
-_DEATH_OUTCOMES = frozenset({"死亡", "死亡出院", "已故", "去世", "病故", "death", "deceased"})
+_DEATH_OUTCOMES = frozenset({
+    "死亡",
+    "死亡出院",
+    "已故",
+    "去世",
+    "病故",
+    "临床死亡",
+    "院内死亡",
+    "抢救无效死亡",
+    "death",
+    "deceased",
+})
 _NEUTRAL_PATIENT_LIFECYCLE_STATUSES = frozenset({"已出院", "出院", "离院", "出院结算"})
+_STANDARD_DISCHARGE_TITLES = frozenset({"出院记录", "出院小结"})
+_STRUCTURED_OUTCOME_FIELDS = (
+    "condition_transform",
+    "discharge_condition",
+    "discharge_status",
+    "discharge_type",
+    "discharge_outcome",
+)
+_REGISTRATION_OUTCOME_FIELDS = (
+    "patient_status",
+    "discharge_type",
+    "discharge_status",
+    "condition_transform",
+    "discharge_condition",
+    "discharge_outcome",
+)
+_DEATH_MENTION_MARKERS = ("死亡", "病故", "去世")
+_EXPLICIT_DEATH_OUTCOME_SUBSTRING = re.compile(
+    r"(?:死亡|病故|去世|已故|临床死亡|宣告死亡|确认死亡|抢救无效|心跳呼吸停止|呼吸心跳停止|尸体料理|\bdeath\b|\bdeceased\b)",
+    re.IGNORECASE,
+)
+_HARD_DEATH_NARRATIVE_PATTERN = re.compile(
+    r"(?:"
+    r"宣告(?:临床)?死亡|宣布(?:临床)?死亡|确认(?:临床)?死亡|证实(?:临床)?死亡|临床死亡|"
+    r"(?:经)?抢救无效[，,、\s]*(?:宣告|宣布|确认)?(?:临床)?死亡|抢救无效[，,、\s]*病故|"
+    r"死亡出院|院内死亡|患者(?:已)?(?:死亡|病故|去世)|病人(?:已)?(?:死亡|病故|去世)|"
+    r"已(?:死亡|病故|去世)|尸体料理|死亡时间\s*[:：]|死亡原因\s*[:：]|死亡诊断\s*[:：]|"
+    r"心跳呼吸停止|呼吸心跳停止|心跳[、及与和]?呼吸(?:均)?(?:已)?停止|呼吸[、及与和]?心跳(?:均)?(?:已)?停止|"
+    r"心电图(?:示|呈)?直线|自主呼吸(?:及心跳)?消失"
+    r")"
+)
+_AMBIGUOUS_STRUCTURED_OUTCOME_PATTERN = re.compile(
+    r"(?:"
+    r"转院|医嘱转院|转上级医院|转外院|"
+    r"自动出院|非医嘱离院|签字出院|签字离院|要求出院|放弃治疗|拒绝继续治疗|自动离院|"
+    r"未愈|未见好转|无好转|病情加重|恶化|"
+    r"危重|病危|濒死|"
+    r"转归未知|转归不详|结局未知|结局不详|不详|未知|其他"
+    r")"
+)
+_AMBIGUOUS_NARRATIVE_OUTCOME_PATTERN = re.compile(
+    r"(?:"
+    r"转院|医嘱转院|转上级医院|转外院|"
+    r"自动出院|非医嘱离院|签字出院|签字离院|放弃治疗|拒绝继续治疗|自动离院|"
+    r"未愈|濒死|转归未知|转归不详|出院情况不详|结局未知|结局不详|"
+    r"(?:出院方式|离院方式|病情转归|转归|出院情况|出院状态)\s*[:：]\s*(?:其他|不详|未知|危重)"
+    r")"
+)
+# 权威结构化存活转归精确词表：仅用于结构化转归列零调用快路径，绝不作用于自由文本叙述。
+_AUTHORITATIVE_STRUCTURED_ALIVE_OUTCOMES = frozenset({"治愈", "好转", "临床治愈", "痊愈"})
+_AUTHORITATIVE_STRUCTURED_ALIVE_FIELDS = (
+    "condition_transform",
+    "discharge_condition",
+    "discharge_status",
+    "discharge_outcome",
+)
 _EMPTY_DISCHARGE_ORDER_TEMPLATE_PATTERN = re.compile(
     r"(?:随访方式|随访周期|随访日期|出院医嘱|出院带药|注意事项)\s*[:：]?"
 )
@@ -443,17 +510,269 @@ class OrdinaryDischargeRefCheck:
     discharge_row: Mapping[str, Any] | None = None
 
 
+def _safe_source_scope(
+    materials: Luxian0609EvidenceMaterialStore,
+    source_key: str,
+) -> Mapping[str, Any] | None:
+    """安全读取来源 scope（优先材料仓绑定值，回退 automatic_source_scope，异常时返回 None）。"""
+    if hasattr(materials, "scope"):
+        scoped = materials.scope(source_key)
+        if scoped is not None:
+            return scoped
+    try:
+        return automatic_source_scope(source_key)
+    except (KeyError, TypeError, AttributeError):
+        return None
+
+
+def _resolve_discharge_condition_and_order(
+    doc: Mapping[str, Any],
+) -> tuple[str, str]:
+    """解析出院情况与出院医嘱：结构化列为空时，只回退至正文唯一显式栏目。"""
+    from .cache_document_source_adapter import explicit_sections
+
+    structured_condition = _clean(doc.get("discharge_condition"))
+    structured_order = _clean(doc.get("discharge_order"))
+    sections: tuple[tuple[str, str], ...] | None = None
+    if not structured_condition or not structured_order:
+        sections = explicit_sections(doc.get("record_content"))
+
+    resolved_condition = structured_condition
+    if not resolved_condition and sections is not None:
+        condition_sections = [
+            _clean(text) for label, text in sections if label == "出院情况" and _clean(text)
+        ]
+        if len(condition_sections) == 1:
+            resolved_condition = condition_sections[0]
+
+    resolved_order = structured_order
+    if not resolved_order and sections is not None:
+        order_sections = [
+            _clean(text) for label, text in sections if label == "出院医嘱" and _clean(text)
+        ]
+        med_sections = [
+            _clean(text)
+            for label, text in sections
+            if label in {"出院带药", "出院用药"} and _clean(text)
+        ]
+        # 同类栏目重复出现时存在歧义，不猜选、不拼接，fail-closed 返回空。
+        if len(order_sections) <= 1 and len(med_sections) <= 1:
+            parts = [
+                text
+                for text in (*order_sections, *med_sections)
+                if not is_empty_template_discharge_order(text)
+            ]
+            resolved_order = "\n".join(parts)
+
+    return resolved_condition, resolved_order
+
+
+def _has_visit_identity_mismatch(
+    snapshot: Luxian0609EvidenceSnapshot,
+    rows: Sequence[Mapping[str, Any]],
+) -> bool:
+    """校验快照与参与正向证明的文书行之间不存在跨院区/跨患者/跨就诊混入。"""
+    for key in ("institute_id", "patient_id", "visit_id"):
+        values: set[str] = set()
+        snap_val = _clean(getattr(snapshot, key, None))
+        if snap_val:
+            values.add(snap_val)
+        for row in rows:
+            row_val = _clean(row.get(key))
+            if row_val:
+                values.add(row_val)
+        if len(values) > 1:
+            return True
+    return False
+
+
+def _death_sources_have_blocker(
+    snapshot: Luxian0609EvidenceSnapshot,
+    materials: Luxian0609EvidenceMaterialStore,
+) -> bool:
+    """核验死亡记录与死亡讨论来源不存在查询异常、截断或实质死亡/讨论记录。"""
+    observations = getattr(snapshot, "observations", None)
+    obs_by_key = {obs.source_key: obs for obs in observations} if observations is not None else {}
+    for key in ("death_record", "death_discussion"):
+        obs = obs_by_key.get(key)
+        if obs is not None and (
+            obs.query_state in {QueryStatus.ERROR, QueryStatus.UNAVAILABLE}
+            or obs.completeness is SourceCompleteness.TRUNCATED
+        ):
+            return True
+    if hasattr(materials, "has_source"):
+        if materials.has_source("death_record"):
+            from .extended_document.family_runtime import is_ghost_death_row
+
+            try:
+                death_rows = tuple(materials.rows("death_record"))
+            except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
+                return True
+            if any(not is_ghost_death_row(row) for row in death_rows):
+                return True
+        if materials.has_source("death_discussion"):
+            try:
+                discussion_rows = tuple(materials.rows("death_discussion"))
+            except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
+                return True
+            if discussion_rows:
+                return True
+    else:
+        for key in ("death_record", "death_discussion"):
+            obs = obs_by_key.get(key)
+            if (
+                obs is not None
+                and obs.query_state is QueryStatus.AVAILABLE
+                and (getattr(obs, "record_count", 0) or 0) > 0
+            ):
+                return True
+    return False
+
+
+def _cdm_auto_ordinary_discharge_sources_ready(
+    snapshot: Luxian0609EvidenceSnapshot,
+    materials: Luxian0609EvidenceMaterialStore,
+    *,
+    require_registration: bool,
+) -> bool:
+    """校验 cdm-auto-v1 下的真实可读范围：入院/出院记录均须完整可用，空登记表不得截断或报错。"""
+    observations = getattr(snapshot, "observations", None)
+    if observations is None:
+        return False
+    obs_by_key = {obs.source_key: obs for obs in observations}
+    required_available = (
+        ("inpat_registration", "admission_record", "discharge_record")
+        if require_registration
+        else ("admission_record", "discharge_record")
+    )
+    for key in required_available:
+        obs = obs_by_key.get(key)
+        if (
+            obs is None
+            or obs.query_state is not QueryStatus.AVAILABLE
+            or obs.completeness is not SourceCompleteness.COMPLETE
+        ):
+            return False
+        scope = _safe_source_scope(materials, key)
+        if scope is None or scope.get("status") not in AFFIRMATIVE_SCOPE_STATES:
+            return False
+    if not require_registration:
+        reg_obs = obs_by_key.get("inpat_registration")
+        if reg_obs is not None and (
+            reg_obs.query_state is not QueryStatus.EMPTY
+            or reg_obs.completeness is SourceCompleteness.TRUNCATED
+        ):
+            return False
+        reg_scope = _safe_source_scope(materials, "inpat_registration")
+        if reg_scope is not None and reg_scope.get("status") in {
+            "table_missing",
+            "columns_missing",
+            "unavailable",
+            "error",
+        }:
+            return False
+    return True
+
+
+def _evaluate_ordinary_discharge_outcome_safety(
+    doc: Mapping[str, Any],
+    reg: Mapping[str, Any],
+    *,
+    resolved_condition: str,
+    resolved_order: str,
+) -> str:
+    """严格分诊普通出院转归，返回 'fast_pass' | 'needs_semantics' | 'reject'。
+
+    安全规则：
+    1. 任何显式死亡转归、死亡时间戳或院内临床死亡叙述一律 fail-closed（reject）；
+    2. 任何非标准/不明转归（转院、自动出院、非医嘱离院、签字出院、放弃治疗、未愈、危重、濒死、其他、不详、未知、转归未知）
+       均不得走零调用快路径；
+    3. 严禁使用自由文本正向关键词正则快放行：仅当结构化转归列精确命中权威存活词表
+       （治愈/好转/临床治愈/痊愈）且全篇零死亡/零歧义信号时，才允许 fast_pass；
+    4. 当仅存在自由文本「出院情况」叙述（结构化转归列为空）或正文含死亡字样时，一律返回
+       needs_semantics，交由受控语义核验（无模型或非确认常规存活出院均 fail-closed 保留 data_gap）。
+    """
+    if any(_clean(src.get(key)) for src in (reg, doc) for key in ("death_datetime", "death_time")):
+        return "reject"
+
+    reg_outcome_values = [_clean(reg.get(key)) for key in _REGISTRATION_OUTCOME_FIELDS]
+    doc_outcome_values = [_clean(doc.get(key)) for key in _STRUCTURED_OUTCOME_FIELDS]
+    record_content = _clean(doc.get("record_content"))
+    treatment_course = _clean(doc.get("treatment_course"))
+
+    # 1. 硬拦截：结构化死亡字段或明确临床死亡叙述。
+    for val in (*reg_outcome_values, *doc_outcome_values):
+        if val and (_is_explicit_death_outcome(val) or _EXPLICIT_DEATH_OUTCOME_SUBSTRING.search(val)):
+            return "reject"
+    if _is_explicit_death_outcome(resolved_condition):
+        return "reject"
+    for text in (resolved_condition, resolved_order, record_content, treatment_course):
+        if text and _HARD_DEATH_NARRATIVE_PATTERN.search(text):
+            return "reject"
+
+    # 2. 登记表非中性转归若含非标准/不明表达，直接拦截。
+    for val in reg_outcome_values:
+        if not val or val in _NEUTRAL_PATIENT_LIFECYCLE_STATUSES:
+            continue
+        if _AMBIGUOUS_STRUCTURED_OUTCOME_PATTERN.search(val):
+            return "reject"
+
+    # 3. 出院记录结构化转归、出院情况或出院医嘱中含非标准/不明表达时直接拦截。
+    for val in (*doc_outcome_values, resolved_condition, resolved_order):
+        if val and _AMBIGUOUS_STRUCTURED_OUTCOME_PATTERN.search(val):
+            return "reject"
+
+    # 4. 正文风险告知/评分等死亡字样交由兜底语义核验（无 LLM 时仍保持 data_gap）；
+    #    无死亡字样但正文出现转院/自动出院/放弃治疗/未愈/濒死/不明转归时一律拦截。
+    all_doc_texts = (
+        *doc_outcome_values,
+        resolved_condition,
+        resolved_order,
+        record_content,
+        treatment_course,
+    )
+    has_death_mention = any(
+        marker in text
+        for text in all_doc_texts
+        if text
+        for marker in _DEATH_MENTION_MARKERS
+    )
+    if has_death_mention:
+        return "needs_semantics"
+    if any(
+        text and _AMBIGUOUS_NARRATIVE_OUTCOME_PATTERN.search(text)
+        for text in (record_content, treatment_course)
+    ):
+        return "reject"
+
+    # 5. 仅权威结构化存活转归（不含自由文本 record_content 出院情况）允许零调用快路径；
+    #    仅靠自由文本出院情况叙述时一律路由至语义核验（needs_alive_semantics=True）。
+    has_authoritative_structured_alive = any(
+        _clean(src.get(field)) in _AUTHORITATIVE_STRUCTURED_ALIVE_OUTCOMES
+        for src in (reg, doc)
+        for field in _AUTHORITATIVE_STRUCTURED_ALIVE_FIELDS
+    )
+    if has_authoritative_structured_alive:
+        return "fast_pass"
+    return "needs_semantics"
+
+
 def inspect_ordinary_discharge_refs(
     snapshot: Luxian0609EvidenceSnapshot, materials: Luxian0609EvidenceMaterialStore,
 ) -> OrdinaryDischargeRefCheck:
-    """校验同次住院、时间一致的普通出院终末文书，并区分快路径与需语义核验的死亡字样。
+    """校验同次住院、时间一致且具备明确存活出院证据的普通出院终末文书。
 
-    空死亡表或登记状态本身不能替代文书；仅在客户提交副本的登记表为完整空表且无读取错误时，
-    允许以同次住院有效入院记录与出院记录构成正向普通出院证据。
+    安全边界：
+    - 存在出院记录、存在出院时间、死亡表为空均不得单独推定存活；
+    - 结构化 discharge_condition / discharge_order 为空时，仅允许读取正文唯一显式「出院情况」「出院医嘱/出院带药」栏目；
+    - 仅在客户提交副本或 cdm-auto-v1 真实可读范围内，且无任何死亡/歧义/跨就诊/时间冲突时返回窄证据引用。
     """
     from .extended_document.discharge_documentation import discharge_narrative_issue
+    from ..material_review import submitted_sample_has_sources
 
     empty = OrdinaryDischargeRefCheck(())
+    if _death_sources_have_blocker(snapshot, materials):
+        return empty
     try:
         registrations = materials.document_rows("inpat_registration", snapshot=snapshot)
         discharges = materials.document_rows("discharge_record", snapshot=snapshot)
@@ -462,61 +781,107 @@ def inspect_ordinary_discharge_refs(
     if len(registrations) > 1 or len(discharges) != 1:
         return empty
 
+    submitted_ok = submitted_sample_has_sources(
+        "admission_record", "discharge_record", "inpat_registration"
+    )
+    observations = getattr(snapshot, "observations", None)
+    obs_by_key = {obs.source_key: obs for obs in observations} if observations is not None else {}
+
     if len(registrations) == 1:
         reg_ref: str | None = registrations[0][0]
         reg: Mapping[str, Any] = registrations[0][1]
+        reg_obs = obs_by_key.get("inpat_registration")
+        if reg_obs is not None and (
+            reg_obs.query_state is not QueryStatus.AVAILABLE
+            or reg_obs.completeness is not SourceCompleteness.COMPLETE
+        ):
+            return empty
+        reg_scope = _safe_source_scope(materials, "inpat_registration")
+        if reg_scope is not None and reg_scope.get("status") not in AFFIRMATIVE_SCOPE_STATES:
+            return empty
     else:
-        observations = getattr(snapshot, "observations", None)
-        if observations is not None:
-            reg_obs = next(
-                (obs for obs in observations if obs.source_key == "inpat_registration"),
-                None,
-            )
-            if reg_obs is not None and (
+        reg_obs = obs_by_key.get("inpat_registration")
+        if reg_obs is not None:
+            if (
                 reg_obs.query_state is not QueryStatus.EMPTY
-                or reg_obs.completeness is not SourceCompleteness.COMPLETE
+                or reg_obs.completeness is SourceCompleteness.TRUNCATED
             ):
                 return empty
-        reg_scope = (
-            materials.scope("inpat_registration")
-            if hasattr(materials, "scope")
-            else None
-        )
+            if submitted_ok and reg_obs.completeness is not SourceCompleteness.COMPLETE:
+                return empty
+        reg_scope = _safe_source_scope(materials, "inpat_registration")
         if reg_scope is not None and reg_scope.get("status") in {
             "table_missing",
             "columns_missing",
+            "unavailable",
+            "error",
         }:
             return empty
         reg_ref = None
         reg = {}
 
+    dis_obs = obs_by_key.get("discharge_record")
+    if dis_obs is not None and (
+        dis_obs.query_state is not QueryStatus.AVAILABLE
+        or dis_obs.completeness is not SourceCompleteness.COMPLETE
+    ):
+        return empty
+    dis_scope = _safe_source_scope(materials, "discharge_record")
+    if dis_scope is not None and dis_scope.get("status") not in AFFIRMATIVE_SCOPE_STATES:
+        return empty
+
     doc_ref, doc = discharges[0]
+    resolved_condition, resolved_order = _resolve_discharge_condition_and_order(doc)
     if (
         (reg_ref is not None and affirmative_row_validity_issue(reg, source_key="inpat_registration"))
         or affirmative_row_validity_issue(doc, source_key="discharge_record")
         or discharge_narrative_issue((doc,))
-        or _clean(doc.get("document_title")) not in {"出院记录", "出院小结"}
-        or not _clean(doc.get("discharge_condition"))
-        or is_empty_template_discharge_order(doc.get("discharge_order"))
-        or _is_explicit_death_outcome(_clean(doc.get("discharge_condition")))
-        or _is_explicit_death_outcome(_clean(doc.get("condition_transform")))
-        or any(_clean(reg.get(key)) for key in ("death_datetime", "death_time"))
-        or any(_is_explicit_death_outcome(_clean(reg.get(key))) for key in ("patient_status", "discharge_type", "discharge_status"))
+        or _clean(doc.get("document_title")) not in _STANDARD_DISCHARGE_TITLES
+        or not resolved_condition
+        or is_empty_template_discharge_order(resolved_order)
     ):
+        return empty
+
+    outcome_safety = _evaluate_ordinary_discharge_outcome_safety(
+        doc,
+        reg,
+        resolved_condition=resolved_condition,
+        resolved_order=resolved_order,
+    )
+    if outcome_safety == "reject":
         return empty
 
     admission = parse_authoritative_datetime(reg.get("admission_datetime") or reg.get("admission_time"))
     end = parse_authoritative_datetime(reg.get("discharge_datetime") or reg.get("discharge_time"))
     documented = parse_authoritative_datetime(doc.get("discharge_time") or doc.get("discharge_datetime"))
     frozen = parse_authoritative_datetime(snapshot.created_at)
-    # 客户验证副本可能仅登记性别年龄，或缺少登记表行。改用同次住院的原始入院/出院文书，
+
+    # 校验同一行内的成对时间列（datetime / time）不得互相冲突。
+    if any(
+        _clean(source.get(key)) and parse_authoritative_datetime(source[key]) != expected
+        for source, keys, expected in (
+            (reg, ("admission_datetime", "admission_time"), admission),
+            (reg, ("discharge_datetime", "discharge_time"), end),
+            (doc, ("discharge_datetime", "discharge_time"), documented),
+        )
+        if expected is not None
+        for key in keys
+    ):
+        return empty
+
+    participating_rows: list[Mapping[str, Any]] = [doc]
+    if reg_ref is not None:
+        participating_rows.append(reg)
+
+    # 登记表缺行或仅登记基本信息（无时间）时，改用同次住院有效入院记录与出院记录构成正向证据；
     # 保留登记中的任何冲突或不可解析时间，不以正文关键词推算时间。
     extra_refs: tuple[str, ...] = ()
     if documented and not any(_clean(reg.get(k)) for k in (
         "admission_datetime", "admission_time", "discharge_datetime", "discharge_time",
     )):
-        from ..material_review import submitted_sample_has_sources
-        if not submitted_sample_has_sources("admission_record", "discharge_record", "inpat_registration"):
+        if not submitted_ok and not _cdm_auto_ordinary_discharge_sources_ready(
+            snapshot, materials, require_registration=(reg_ref is not None)
+        ):
             return empty
         if reg_ref is None and not _clean(doc.get("document_id")):
             return empty
@@ -538,8 +903,29 @@ def inspect_ordinary_discharge_refs(
             ) for key in keys
         ):
             return empty
+        participating_rows.append(row)
         end = documented
         extra_refs = (ref,)
+    elif reg_ref is not None and hasattr(materials, "has_source") and materials.has_source("admission_record"):
+        # 登记表已提供起止时间时，若同快照亦存在入院记录，交叉校验无跨就诊或入院时间冲突。
+        adm_obs = obs_by_key.get("admission_record")
+        if adm_obs is not None and adm_obs.completeness is SourceCompleteness.TRUNCATED:
+            return empty
+        try:
+            adm_rows = tuple(materials.rows("admission_record"))
+        except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
+            return empty
+        valid_adm_rows = tuple(
+            r for r in adm_rows if not affirmative_row_validity_issue(r, source_key="admission_record")
+        )
+        if _has_visit_identity_mismatch(snapshot, (*participating_rows, *valid_adm_rows)):
+            return empty
+        other_adm_times = _exact_admission_datetimes(valid_adm_rows)
+        if admission is not None and other_adm_times and any(t != admission for t in other_adm_times):
+            return empty
+
+    if _has_visit_identity_mismatch(snapshot, participating_rows):
+        return empty
     if not admission or not end or end < admission or documented != end or (frozen and end > frozen):
         return empty
     for key, expected in (("admission_date", admission), ("discharge_date", end)):
@@ -547,14 +933,9 @@ def inspect_ordinary_discharge_refs(
             return empty
 
     refs = (reg_ref, doc_ref, *extra_refs) if reg_ref is not None else (doc_ref, *extra_refs)
-    has_death_mention = any(
-        marker in _clean(doc.get(key))
-        for key in ("discharge_condition", "discharge_order", "record_content")
-        for marker in ("死亡", "病故", "去世")
-    )
     return OrdinaryDischargeRefCheck(
         refs=refs,
-        needs_alive_semantics=has_death_mention,
+        needs_alive_semantics=(outcome_safety == "needs_semantics"),
         discharge_row=doc,
     )
 

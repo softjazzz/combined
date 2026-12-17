@@ -1447,6 +1447,14 @@ def finalize_luxian_0609_reduced_customer_result(
         )
     finalized = _finalize_owned_canonical_result(result, _resolved_family_gap=resolved_family_gap)
     finalized_status = str(finalized.get("status") or "").strip().lower()
+    if finalized_status == "technical_error" and decision.final_state.value == "technical_error":
+        from ..qc_workspace.execution_failure import consume_model_failure_diagnostics
+
+        safe_model_diag = consume_model_failure_diagnostics(decision.snapshot_hash, rule_id)
+        if safe_model_diag is not None:
+            meta = dict(finalized.get("metadata") or {}) if isinstance(finalized.get("metadata"), Mapping) else {}
+            meta["model_failure_diagnostics"] = safe_model_diag
+            finalized["metadata"] = meta
     if (
         enforce_contract
         and rule_id.startswith("LX0609-")

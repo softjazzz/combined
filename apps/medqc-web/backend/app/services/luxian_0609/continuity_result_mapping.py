@@ -129,9 +129,17 @@ def safe_continuity_customer_display_facts(
     kind = raw.get(kind_key)
     if rule_id in {"LX0609-10-02-01", "LX0609-10-02-02"} and "event_checks" in raw:
         base = {key: value for key, value in raw.items() if key not in {"event_checks", "transfer_order_count"}}
-        safe_base = safe_continuity_customer_display_facts(rule_id=rule_id, raw=base)
         events = _safe_transfer_events(rule_id, raw)
-        if safe_base is None or events is None:
+        if events is None:
+            return None
+        if not base:
+            # 多转科事件中，若最高优先级 selected 事件为无时限主事实的 data_gap（如权威时间缺失或文书缺项），
+            # 仅在 event_checks 确实存在 data_gap 时允许安全透传多事件核查明细，绝不放行 compliant/non_compliant 空壳。
+            if not any(event.get("status") == "data_gap" for event in events):
+                return None
+            return {"transfer_order_count": raw["transfer_order_count"], "event_checks": events}
+        safe_base = safe_continuity_customer_display_facts(rule_id=rule_id, raw=base)
+        if safe_base is None:
             return None
         return {**safe_base, "transfer_order_count": raw["transfer_order_count"], "event_checks": events}
     if not isinstance(kind, str) or kind not in _KINDS_BY_RULE[rule_id]:
@@ -233,9 +241,15 @@ def validate_published_continuity_facts(
         return True, {**raw, "diagnosis_change_trace": trace}
     if rule_id in {"LX0609-10-02-01", "LX0609-10-02-02"} and "event_checks" in raw:
         base = {key: value for key, value in raw.items() if key not in {"event_checks", "transfer_order_count"}}
-        valid_base, _ = validate_published_continuity_facts(rule_id=rule_id, raw=base, status=status)
         events = _safe_transfer_events(rule_id, raw)
-        if not valid_base or events is None or events != raw["event_checks"]:
+        if events is None or events != raw["event_checks"]:
+            return False, None
+        if not base:
+            if status not in {None, "data_gap"} or not any(event.get("status") == "data_gap" for event in events):
+                return False, None
+            return True, dict(raw)
+        valid_base, _ = validate_published_continuity_facts(rule_id=rule_id, raw=base, status=status)
+        if not valid_base:
             return False, None
         return True, dict(raw)
     kind_keys = {"verification_kind", "failure_kind"} & raw.keys()
@@ -343,7 +357,8 @@ def _safe_transfer_events(rule_id: str, raw: Mapping[str, Any]) -> list[dict[str
         "not_applicable": {"evaluation_window_not_mature"},
         "data_gap": {"source_unavailable", "source_truncated", "authoritative_time_missing",
                      "authoritative_time_conflict", "association_failed",
-                     "candidate_scope_incomplete", "positive_assertion_not_explicit"},
+                     "candidate_scope_incomplete", "positive_assertion_not_explicit",
+                     "required_field_missing"},
     }
     result = []
     for event in events:

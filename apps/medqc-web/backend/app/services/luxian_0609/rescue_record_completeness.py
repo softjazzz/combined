@@ -86,6 +86,7 @@ class RescueContentExecution(NativeExecutionResult):
     completion_tokens: int = 0
     total_tokens: int = 0
     api_time: float = 0.0
+    model_failure_diagnostics: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -210,9 +211,23 @@ def _located_present(
     atom: Mapping[str, Any], body: str, *, redacted_prompt_bodies: str = ""
 ) -> dict[str, Any] | None:
     start, end, quote = (atom[key] for key in ("start", "end", "quote"))
-    if type(start) is not int or type(end) is not int or not isinstance(quote, str):
+    if not isinstance(quote, str) or not 0 < len(quote) <= MAX_QUOTE_CHARS or not quote.strip():
         return None
-    if not 0 < len(quote) <= MAX_QUOTE_CHARS or not quote.strip():
+    if start is None and end is None:
+        found = body.find(quote)
+        if found >= 0 and body.find(quote, found + 1) < 0:
+            return {**atom, "start": found, "end": found + len(quote)}
+        ws_span = _locate_unique_ignoring_whitespace(body, quote)
+        if ws_span is not None:
+            return {**atom, "start": ws_span[0], "end": ws_span[1], "quote": body[ws_span[0]:ws_span[1]]}
+        if LUXIAN_0609_REDACTION_PLACEHOLDER.search(quote):
+            redacted_scope = redacted_prompt_bodies or redact_luxian_0609_patient_privacy(body)
+            if quote in redacted_scope:
+                span = locate_luxian_0609_redacted_quote(quote, body)
+                if span is not None and 0 <= span[0] < span[1] <= len(body):
+                    return {**atom, "start": span[0], "end": span[1], "quote": body[span[0]:span[1]]}
+        return None
+    if type(start) is not int or type(end) is not int:
         return None
     if 0 <= start < end:
         if end <= len(body) and body[start:end] == quote:
@@ -450,13 +465,38 @@ def _parse(
         doc = by_ref[ref]
         raw_occurrence = item["rescue_occurred"]
         if isinstance(raw_occurrence, dict) and isinstance(raw_occurrence.get("quote"), str):
-            quote = raw_occurrence["quote"]
-            if re.fullmatch(r"D[0-9]+-S[0-9]+", quote):
-                # 编号按发送顺序绑定本篇，不能以模型返回顺序配对。展开后仍验原文及脱敏映射。
-                options = _sentence_options(prompt_body_by_ref[ref], list(by_ref).index(ref) + 1)
-                if quote not in options:
+            raw_quote = raw_occurrence["quote"].strip()
+            unwrapped_quote = (
+                raw_quote[1:-1].strip()
+                if (raw_quote.startswith("[") and raw_quote.endswith("]"))
+                or (raw_quote.startswith("【") and raw_quote.endswith("】"))
+                else raw_quote
+            )
+            id_tokens = [
+                tok.strip().strip("[]【】")
+                for tok in re.split(r"[,，;；\s]+", unwrapped_quote)
+                if tok.strip()
+            ]
+            if id_tokens and all(re.fullmatch(r"D[0-9]+-S[0-9]+", tok) for tok in id_tokens):
+                # 编号按发送顺序绑定本篇，不能以模型返回顺序配对；支持连续多句编号（如 D1-S2,D1-S3）展开为连续原文切片，展开后仍验原文及边界。
+                visible_text = prompt_body_by_ref[ref]
+                options = _sentence_options(visible_text, list(by_ref).index(ref) + 1)
+                if any(tok not in options for tok in id_tokens):
                     raise ValueError("invalid rescue evidence sentence")
-                raw_occurrence = {**raw_occurrence, "quote": options[quote]}
+                if len(id_tokens) == 1:
+                    expanded = options[id_tokens[0]]
+                else:
+                    spans = [
+                        (visible_text.index(options[tok]), visible_text.index(options[tok]) + len(options[tok]))
+                        for tok in id_tokens
+                    ]
+                    spans.sort()
+                    # 仅允许严格连续相邻句子（句间最多只隔空白），禁止跨句拼接。
+                    for idx_s in range(len(spans) - 1):
+                        if visible_text[spans[idx_s][1]:spans[idx_s + 1][0]].strip():
+                            raise ValueError("invalid rescue evidence sentence")
+                    expanded = visible_text[spans[0][0]:spans[-1][1]]
+                raw_occurrence = {**raw_occurrence, "quote": expanded}
         occurrence = _parse_rescue_occurrence(
             raw_occurrence, doc, prompt_body_by_ref[ref], ambiguous_targets
         )
@@ -464,6 +504,7 @@ def _parse(
         if not isinstance(fields, dict) or set(fields) != set(RESCUE_CONTENT_FIELDS):
             raise ValueError("incomplete rescue field coverage")
         atoms: dict[str, Any] = {}
+        visible_len = len(prompt_body_by_ref[ref])
         for key, atom in fields.items():
             if not isinstance(atom, dict) or set(atom) != _ATOM_KEYS:
                 raise ValueError("invalid rescue atom")
@@ -472,7 +513,18 @@ def _parse(
             if state == "unknown":
                 valid = start is None and end is None and quote is None
             elif state == "absent":
-                valid = type(start) is int and start == 0 and type(end) is int and end == len(doc.body) and quote is None
+                # 接受全文否定（start=0 且 end 等于未脱敏原文长度或模型所见脱敏正文长度，或 start/end 均 null）；
+                # 仍严格拒绝局部非全文整数区间（如 start=0, end=20）与非空 quote。
+                if quote is not None:
+                    valid = False
+                elif start is None and end is None:
+                    valid = True
+                    located = {"state": "absent", "start": 0, "end": len(doc.body), "quote": None}
+                elif type(start) is int and start == 0 and type(end) is int and end in {len(doc.body), visible_len}:
+                    valid = True
+                    located = {"state": "absent", "start": 0, "end": len(doc.body), "quote": None}
+                else:
+                    valid = False
             elif state == "present":
                 located = _located_present(atom, doc.body, redacted_prompt_bodies=prompt_body_by_ref[ref])
                 valid = located is not None
@@ -484,7 +536,7 @@ def _parse(
                 valid = False
             if not valid:
                 raise ValueError("unverifiable rescue atom")
-            atoms[key] = located if state == "present" else dict(atom)
+            atoms[key] = located if located is not None else dict(atom)
         if occurrence["status"] == "occurred":
             if atoms["rescue_time"]["state"] == "present":
                 time_atom = atoms["rescue_time"]
@@ -527,21 +579,42 @@ def _result(
     usage: tuple[int, int, int, int, float] = (0, 0, 0, 0, 0.0),
     materials: Luxian0609EvidenceMaterialStore | None = None,
     include_order_source: bool = False,
+    model_failure_diagnostics: Mapping[str, Any] | None = None,
 ) -> RescueContentExecution:
     # 模型异常没有形成临床事实，不能当作文书缺项或混入资料不足。
     if snapshot is not None and material_review_active() and reason == "semantic_extraction_unresolved":
+        from ..qc_workspace.execution_failure import (
+            build_model_failure_diagnostics,
+            record_model_failure_diagnostics,
+        )
+
         calls, prompt, completion, total, elapsed = usage
+        tech_reason = "model_configuration_error" if failure == "model_unavailable" else failure
+        diag_payload = model_failure_diagnostics or build_model_failure_diagnostics(
+            rule_id=RESCUE_COMPLETENESS_RULE_ID,
+            execution_stage="model_call" if failure == "model_unavailable" else "response_parse",
+            error_subtype=tech_reason or "model_invalid_output",
+            model_called=calls > 0,
+            prompt_tokens=prompt,
+            completion_tokens=completion,
+        )
+        safe_diag = record_model_failure_diagnostics(
+            snapshot.snapshot_hash,
+            RESCUE_COMPLETENESS_RULE_ID,
+            diag_payload,
+        )
         return RescueContentExecution(
             results=(), planned_rule_ids=(RESCUE_COMPLETENESS_RULE_ID,),
             decisions=(RuleDecision(
                 rule_id=RESCUE_COMPLETENESS_RULE_ID, snapshot_hash=snapshot.snapshot_hash,
                 applicability=ApplicabilityState.ERROR, evidence_state=EvidenceState.TECHNICAL_ERROR,
                 qc_direction=QcDirection.UNKNOWN, fact_refs=(),
-                reason_code="model_configuration_error" if failure == "model_unavailable" else failure,
+                reason_code=tech_reason,
                 evaluator_version=_SCHEMA_VERSION, confidence=None,
             ),),
             customer_display_facts=(), llm_call_count=calls, prompt_tokens=prompt,
             completion_tokens=completion, total_tokens=total, api_time=elapsed,
+            model_failure_diagnostics=safe_diag,
         )
     valid_ids = _unique_valid_document_ids(documents)
     events: list[dict[str, Any]] = []
@@ -752,13 +825,28 @@ def execute_rescue_record_completeness(
                 **kwargs,
             )
         except Exception as error:
+            from ..qc_workspace.execution_failure import (
+                build_model_failure_diagnostics,
+                extract_http_status_from_error,
+            )
+
+            fail_code = (
+                classify_luxian_0609_llm_call_failure(error) if material_review_active()
+                else luxian_0609_llm_call_failure_reason(error)
+            )
             return _result(
                 snapshot,
                 documents=documents,
-                failure=(classify_luxian_0609_llm_call_failure(error) if material_review_active()
-                         else luxian_0609_llm_call_failure_reason(error)),
+                failure=fail_code,
                 reason="semantic_extraction_unresolved",
                 usage=(1, 0, 0, 0, time.perf_counter() - started),
+                model_failure_diagnostics=build_model_failure_diagnostics(
+                    rule_id=RESCUE_COMPLETENESS_RULE_ID,
+                    execution_stage="model_call",
+                    error_subtype=fail_code,
+                    model_called=True,
+                    http_status=extract_http_status_from_error(error),
+                ),
             )
         try:
             usage = _response_usage(response, started)
@@ -779,14 +867,32 @@ def execute_rescue_record_completeness(
                     **kwargs,
                 )
             except Exception as error:
+                from ..qc_workspace.execution_failure import (
+                    build_model_failure_diagnostics,
+                    extract_http_status_from_error,
+                )
+
                 retry_usage = (1, 0, 0, 0, time.perf_counter() - retry_started)
+                merged_usage = _merge_usage(usage, retry_usage)
+                fail_code = (
+                    classify_luxian_0609_llm_call_failure(error) if material_review_active()
+                    else luxian_0609_llm_call_failure_reason(error)
+                )
                 return _result(
                     snapshot,
                     documents=documents,
-                    failure=(classify_luxian_0609_llm_call_failure(error) if material_review_active()
-                             else luxian_0609_llm_call_failure_reason(error)),
+                    failure=fail_code,
                     reason="semantic_extraction_unresolved",
-                    usage=_merge_usage(usage, retry_usage),
+                    usage=merged_usage,
+                    model_failure_diagnostics=build_model_failure_diagnostics(
+                        rule_id=RESCUE_COMPLETENESS_RULE_ID,
+                        execution_stage="model_call",
+                        error_subtype=fail_code,
+                        model_called=True,
+                        prompt_tokens=merged_usage[1],
+                        completion_tokens=merged_usage[2],
+                        http_status=extract_http_status_from_error(error),
+                    ),
                 )
             try:
                 usage = _merge_usage(usage, _response_usage(retry_response, retry_started))
@@ -795,23 +901,69 @@ def execute_rescue_record_completeness(
                     candidates,
                     prompt_body_by_ref=prompt_body_by_ref,
                 )
-            except (KeyError, IndexError, AttributeError, TypeError, ValueError):
+            except (KeyError, IndexError, AttributeError, TypeError, ValueError) as parse_err:
+                import logging
+                from ..qc_workspace.execution_failure import (
+                    build_model_failure_diagnostics,
+                    extract_finish_reason_from_response,
+                )
+                from .llm_prompt_privacy import describe_luxian_0609_llm_parse_failure
+
+                finish_reason = extract_finish_reason_from_response(retry_response)
+                fail_subtype = "model_output_truncated" if finish_reason == "length" else "model_invalid_output"
+                logging.getLogger(__name__).warning(
+                    "LX0609 rescue_record_parse_failed stage=disambiguate_retry detail=%s",
+                    describe_luxian_0609_llm_parse_failure(parse_err, retry_response),
+                )
                 return _result(
                     snapshot,
                     documents=documents,
-                    failure="model_invalid_output",
+                    failure=fail_subtype,
                     reason="semantic_extraction_unresolved",
                     usage=usage,
+                    model_failure_diagnostics=build_model_failure_diagnostics(
+                        rule_id=RESCUE_COMPLETENESS_RULE_ID,
+                        execution_stage="evidence_validation",
+                        error_subtype=fail_subtype,
+                        model_called=True,
+                        finish_reason=finish_reason,
+                        prompt_tokens=usage[1],
+                        completion_tokens=usage[2],
+                        validation_codes=("disambiguate_parse_failed",),
+                    ),
                 )
             return _result(snapshot, documents=documents, resolved=resolved, usage=usage, materials=materials)
-        except (KeyError, IndexError, AttributeError, TypeError, ValueError):
+        except (KeyError, IndexError, AttributeError, TypeError, ValueError) as parse_err:
+            import logging
+            from ..qc_workspace.execution_failure import (
+                build_model_failure_diagnostics,
+                extract_finish_reason_from_response,
+            )
+            from .llm_prompt_privacy import describe_luxian_0609_llm_parse_failure
+
+            finish_reason = extract_finish_reason_from_response(response)
+            fail_subtype = "model_output_truncated" if finish_reason == "length" else "model_invalid_output"
+            logging.getLogger(__name__).warning(
+                "LX0609 rescue_record_parse_failed stage=initial detail=%s",
+                describe_luxian_0609_llm_parse_failure(parse_err, response),
+            )
             return _result(
                 snapshot,
                 documents=documents,
-                failure="model_invalid_output",
+                failure=fail_subtype,
                 reason="semantic_extraction_unresolved",
                 usage=usage,
                 materials=materials,
+                model_failure_diagnostics=build_model_failure_diagnostics(
+                    rule_id=RESCUE_COMPLETENESS_RULE_ID,
+                    execution_stage="response_parse",
+                    error_subtype=fail_subtype,
+                    model_called=True,
+                    finish_reason=finish_reason,
+                    prompt_tokens=usage[1],
+                    completion_tokens=usage[2],
+                    validation_codes=("rescue_parse_failed",),
+                ),
             )
         return _result(snapshot, documents=documents, resolved=resolved, usage=usage, materials=materials)
 

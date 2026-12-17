@@ -7,7 +7,7 @@ import logging
 import re
 from typing import Any, Mapping, Protocol
 
-from ..cache_document_source_adapter import matches_document_diagnoses
+from ..cache_document_source_adapter import explicit_sections, matches_document_diagnoses
 from ..positive_evidence_admission import usable_documents
 from ..decision_model import (
     DecisionDimensions,
@@ -59,12 +59,8 @@ _RELATION_STATES = frozenset({"related", "unrelated", "unknown"})
 _RATIONALE_CODES = frozenset(
     {"same_clinical_problem", "no_related_item", "insufficient_information"}
 )
-_DIFFERENTIAL_SECTION = re.compile(
-    r"鉴别诊断\s*[:：]\s*(?P<body>.+?)(?=\n\s*(?:诊疗计划|治疗计划|诊治计划|医师签名)\s*[:：]|$)",
-    re.DOTALL,
-)
 _FIRST_DIAGNOSIS_IN_BODY = re.compile(
-    r"(?:第一诊断|初步诊断)\s*[:：]\s*(?:\d+[.、]?\s*)?(?P<diagnosis>[^；;，,。\n]{2,100})"
+    r"(?:第一诊断|初步诊断)\s*[:：]\s*(?P<diagnosis>(?:\d+[.、．]?\s*)?[^；;，,。\n]{2,100})"
 )
 _MAX_DIFFERENTIAL_CHARS = 5000
 _MAX_DIAGNOSIS_CHARS = 1600
@@ -117,6 +113,7 @@ class Rule077Execution:
     completion_tokens: int = 0
     total_tokens: int = 0
     api_time: float = 0.0
+    model_failure_diagnostics: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -151,18 +148,185 @@ def _row_text(row: Mapping[str, Any]) -> str:
     return clean_text(row.get("record_content") or row.get("content"))
 
 
-def _differential_text(row: Mapping[str, Any]) -> str:
-    structured = str(
-        row.get("differential_diagnosis")
-        or row.get("differential_diagnoses")
-        or row.get("differential_diagnosis_content")
-        or ""
-    ).strip()
-    if structured:
-        return structured
+_STRUCTURED_DIFFERENTIAL_FIELDS = (
+    "differential_diagnosis",
+    "differential_diagnoses",
+    "differential_diagnosis_content",
+)
+_DIFF_EMPTY_OR_NEGATION_PLACEHOLDER_RE = re.compile(
+    r"^(?:无|暂无|无特殊|无需鉴别|诊断明确(?:[，,、；;。]?无需鉴别)?|略|不详|未见|否认|无鉴别诊断)$"
+)
+_DIFF_NEGATION_CUE_RE = re.compile(r"(?:无|未见|否认|排除|除外|不考虑|非|无需)")
+_DIFF_LATERALITY_RE = re.compile(r"(左侧?|右侧?|双侧?)")
+_DIFF_LIST_INDEX_RE = re.compile(r"(?:^|[\s，,、；;。\n])(?:\(\d{1,2}\)|（\d{1,2}）|\d{1,2}[、.．)）])")
+_DIFF_MEASUREMENT_RE = re.compile(
+    r"\d+(?:\.\d+)?\s*(?:mg|g|kg|ug|μg|ml|l|u|iu|mmol|mmhg|kpa|cm|mm|℃|%|次/分|次/日|天|日|小时|h|周|月|年|岁|级|期|型|度)",
+    re.IGNORECASE,
+)
+_DIFF_NON_WORD_RE = re.compile(r"[\s，,。；;：:、！？!?（）()【】\[\]《》“”\"'·\-—~～/／+＋|｜.．]+")
+_DIFF_ITEM_SPLIT_RE = re.compile(r"(?:[；;\n]+|(?:\d{1,2}\s*[、.．)）]))")
+_DIFF_GENERIC_MODIFIERS = (
+    "急性", "慢性", "亚急性", "原发性", "继发性", "特发性",
+    "疑似", "考虑", "待排", "待查", "可能", "除外", "排除",
+    "鉴别诊断", "鉴别", "诊断", "合并", "伴发",
+)
+
+
+def _normalize_differential_compact(text: str) -> str:
+    cleaned = _DIFF_LIST_INDEX_RE.sub(" ", clean_text(text))
+    return _DIFF_NON_WORD_RE.sub("", cleaned).lower()
+
+
+def _extract_differential_item_heads(text: str) -> tuple[str, ...]:
+    """提取鉴别诊断条目核心名称，用于无序多条目兼容性比对。"""
+    normalized = clean_text(text)
+    if not normalized:
+        return ()
+    raw_items: list[str] = []
+    for part in _DIFF_ITEM_SPLIT_RE.split(normalized):
+        chunk = part.strip(" ，,、；;。:：")
+        if not chunk:
+            continue
+        head = re.split(r"[:：]", chunk, maxsplit=1)[0].strip()
+        for sub in re.split(r"[、，,]", head):
+            compact = _normalize_differential_compact(sub)
+            if compact:
+                raw_items.append(compact)
+    return tuple(dict.fromkeys(raw_items))
+
+
+def _strip_generic_diff_modifiers(term: str) -> str:
+    stem = term
+    for mod in _DIFF_GENERIC_MODIFIERS:
+        stem = stem.replace(mod, "")
+    return stem
+
+
+def _local_structured_text_conflicts(structured: str, narrative: str) -> bool:
+    """结构化与正文显式「鉴别诊断」栏目的本地冲突判定（与 PR #215 口径一致，无共享模块时独立生效）。"""
+    s_norm = _normalize_differential_compact(structured)
+    n_norm = _normalize_differential_compact(narrative)
+    if not s_norm or not n_norm:
+        return False
+    if s_norm == n_norm:
+        return False
+
+    # 1) 肯定/否定极性或空占位冲突（如“肺结核” vs “无/无需鉴别”，或“排除肺结核” vs “肺结核”）
+    s_placeholder = bool(_DIFF_EMPTY_OR_NEGATION_PLACEHOLDER_RE.fullmatch(s_norm))
+    n_placeholder = bool(_DIFF_EMPTY_OR_NEGATION_PLACEHOLDER_RE.fullmatch(n_norm))
+    if s_placeholder != n_placeholder:
+        return True
+    s_neg = bool(_DIFF_NEGATION_CUE_RE.search(clean_text(structured)))
+    n_neg = bool(_DIFF_NEGATION_CUE_RE.search(clean_text(narrative)))
+    # 若两者核心词包含关系成立但极性直接相反（如“排除X”与“X”），仅当短句直接对核心词取反时判冲突
+    s_heads = _extract_differential_item_heads(structured)
+    n_heads = _extract_differential_item_heads(narrative)
+    if s_neg != n_neg and len(s_heads) == 1 and len(n_heads) == 1:
+        s_core = _DIFF_NEGATION_CUE_RE.sub("", s_heads[0])
+        n_core = _DIFF_NEGATION_CUE_RE.sub("", n_heads[0])
+        if s_core and n_core and (s_core == n_core or s_core in n_core or n_core in s_core):
+            # 仅当较长方不是附带“必要时排除”之类常规鉴别说明，而是直接否定结论本身时判极性冲突
+            if not re.search(r"[:：].*(?:排除|除外|不支持)", clean_text(structured) + clean_text(narrative)):
+                return True
+
+    # 2) 数值/剂量/单位/分型与侧别冲突
+    s_measures = {m.group(0).replace(" ", "").lower() for m in _DIFF_MEASUREMENT_RE.finditer(structured)}
+    n_measures = {m.group(0).replace(" ", "").lower() for m in _DIFF_MEASUREMENT_RE.finditer(narrative)}
+    if s_measures and n_measures and not (s_measures <= n_measures or n_measures <= s_measures):
+        return True
+    s_lat = {m.group(0)[0] for m in _DIFF_LATERALITY_RE.finditer(structured)}
+    n_lat = {m.group(0)[0] for m in _DIFF_LATERALITY_RE.finditer(narrative)}
+    if s_lat and n_lat and s_lat != n_lat and not (s_lat <= n_lat or n_lat <= s_lat):
+        return True
+
+    # 3) 无矛盾的纯包含（如结构化“肺结核” vs 正文“1.肺结核：多有午后低热盗汗...”）视为兼容
+    if s_norm in n_norm or n_norm in s_norm:
+        return False
+
+    # 4) 多条目无序兼容（如结构化“肺结核、支气管肺癌” vs 正文“1.支气管肺癌：...；2.肺结核：...”）
+    if s_heads and n_heads:
+        s_covered = all(any(sh in nh or nh in sh for nh in n_heads) for sh in s_heads)
+        n_covered = all(any(nh in sh or sh in nh for sh in s_heads) for nh in n_heads)
+        if s_covered or n_covered:
+            return False
+        # 去除“急性/慢性/原发性”等通用修饰词后的明确共享临床词干（避免“急性支气管炎”误匹配“急性阑尾炎”）
+        s_stems = [_strip_generic_diff_modifiers(h) for h in s_heads]
+        n_stems = [_strip_generic_diff_modifiers(h) for h in n_heads]
+        s_stems = [st for st in s_stems if len(st) >= 2]
+        n_stems = [st for st in n_stems if len(st) >= 2]
+        if s_stems and n_stems and (
+            all(any(st in nt or nt in st for nt in n_stems) for st in s_stems)
+            or all(any(nt in st or st in nt for st in s_stems) for nt in n_stems)
+        ):
+            return False
+
+    return True
+
+
+def _differential_texts_conflict(structured: str, narrative: str) -> bool:
+    """统一校验结构化字段与正文显式「鉴别诊断」栏目是否存在实质冲突。"""
+    try:
+        from ..structured_field_conflict import structured_text_conflicts
+    except ImportError:
+        return _local_structured_text_conflicts(structured, narrative)
+    return bool(structured_text_conflicts(structured, narrative))
+
+
+def _structured_differential_text(row: Mapping[str, Any]) -> tuple[str, bool]:
+    """仅读取结构化鉴别诊断字段；多列内容冲突时返回 ('', True) 拒绝静默拼接。"""
+    values: list[str] = []
+    seen_norm: set[str] = set()
+    for field_name in _STRUCTURED_DIFFERENTIAL_FIELDS:
+        raw = str(row.get(field_name) or "").strip()
+        if not raw:
+            continue
+        norm = clean_text(raw)
+        if norm and norm not in seen_norm:
+            seen_norm.add(norm)
+            values.append(raw)
+    if len(values) > 1:
+        return "", True
+    return (values[0], False) if values else ("", False)
+
+
+def _narrative_differential_text(row: Mapping[str, Any]) -> tuple[str, bool]:
+    """复用统一显式栏目解析器读取正文「鉴别诊断」，冲突多栏绝不拼接。"""
     body = str(row.get("record_content") or row.get("content") or "")
-    match = _DIFFERENTIAL_SECTION.search(body)
-    return match.group("body").strip() if match else ""
+    if not body.strip():
+        return "", False
+    sections = [
+        text.strip()
+        for label, text in explicit_sections(body, additional_headings=("诊治计划",))
+        if label == "鉴别诊断" and text.strip()
+    ]
+    if not sections:
+        return "", False
+    unique_norms = {clean_text(text) for text in sections if clean_text(text)}
+    if len(unique_norms) > 1:
+        return "", True
+    return sections[0], False
+
+
+def _differential_text_with_conflict(row: Mapping[str, Any]) -> tuple[str, bool]:
+    """结构化与正文显式「鉴别诊断」同时存在且实质冲突时 fail-closed；兼容时取结构化且不拼接。"""
+    structured, structured_conflict = _structured_differential_text(row)
+    if structured_conflict:
+        return "", True
+    narrative, narrative_conflict = _narrative_differential_text(row)
+    if narrative_conflict:
+        return "", True
+    if structured and narrative:
+        if _differential_texts_conflict(structured, narrative):
+            return "", True
+        return structured, False
+    if structured:
+        return structured, False
+    return narrative, False
+
+
+def _differential_text(row: Mapping[str, Any]) -> str:
+    text, conflict = _differential_text_with_conflict(row)
+    return "" if conflict else text
 
 
 def _diagnosis_items(value: Any) -> tuple[str, ...]:
@@ -513,8 +677,10 @@ def _prompt(
     *, first_diagnosis: str, full_diagnosis: str, differential: str,
     clinical_background: str = "",
     evidence_passages: Mapping[str, _EvidencePassage] | None = None,
+    format_repair_hint: str = "",
 ) -> str:
-    choices = "\n".join(f"[{key}] {part.text}" for key, part in (evidence_passages or {}).items())
+    choices = "\n".join(f"{key}: {part.text}" for key, part in (evidence_passages or {}).items())
+    repair_note = f"\n格式修正提示：{format_repair_hint}\n" if format_repair_hint else ""
     return f"""你是病历质控中的鉴别诊断关联性核对器。
 
 只判断首次病程记录中已经写出的鉴别诊断，是否是用于解释相同主诉、体征、检查发现或同一临床问题的合理备选诊断。不要判断诊断是否正确，不要补充病历中不存在的诊断。疾病系统相同本身不是充分条件，跨系统也不是否决条件。只要有任一项鉴别诊断围绕第一诊断的临床问题展开即判 related，其余项围绕其他诊断或其他问题不影响；只有全部鉴别诊断都明显不能解释第一诊断的临床问题且正文未说明关联时才判 unrelated。
@@ -531,7 +697,7 @@ def _prompt(
 鉴别诊断：{differential}
 同份首次病程临床背景：{clinical_background or '未提供额外背景'}
 
-可引用的同份冻结文书原文片段：
+可引用的同份冻结文书原文片段（evidence_id 必须直接填写行首编号如 p01，不要加方括号）：
 {choices or '无可引用片段'}
 
 relation_state 只能是 related、unrelated、unknown：
@@ -540,17 +706,25 @@ relation_state 只能是 related、unrelated、unknown：
 - unknown：信息存在但无法可靠判断。
 rationale_code 必须与 relation_state 成对：related 对应 same_clinical_problem；unrelated 对应 no_related_item；unknown 对应 insufficient_information。
 
-medical_analysis 用不超过{_PROMPT_MAX_ANALYSIS_CHARS}字说明具体关联或不相关依据，点明诊断及临床问题，不得只重复“未围绕第一诊断展开”。unrelated 的 medical_analysis 必须为20至{_PROMPT_MAX_ANALYSIS_CHARS}字，解释为什么所有已写的鉴别均不能解释该临床问题，并在 evidence_id 选择上面一个支持结论的片段编号。不要抄写、改写或拼接引文，也不要拼接编号。related 或 unknown 无需引用时填空字符串。信息不足以支持明确不相关时填 unknown。四个字段均使用字符串。不要输出人员姓名或身份信息。
+medical_analysis 用不超过{_PROMPT_MAX_ANALYSIS_CHARS}字说明具体关联或不相关依据，点明诊断及临床问题，不得只重复“未围绕第一诊断展开”。unrelated 的 medical_analysis 必须为20至{_PROMPT_MAX_ANALYSIS_CHARS}字，解释为什么所有已写的鉴别均不能解释该临床问题，并在 evidence_id 选择上面一个支持结论的片段编号（如 p01，不要加括号）。不要抄写、改写或拼接引文，也不要拼接编号。related 或 unknown 无需引用时填空字符串 ""。信息不足以支持明确不相关时填 unknown。四个字段均使用字符串。不要输出人员姓名或身份信息。{repair_note}
 只输出 JSON：{{"relation_state":"related|unrelated|unknown","rationale_code":"same_clinical_problem|no_related_item|insufficient_information","medical_analysis":"具体依据","evidence_id":"一个候选编号或空字符串"}}。"""
 
 
-def _output_options(llm_client: Rule077LLMClient, evidence_passages: Mapping[str, _EvidencePassage]) -> dict[str, Any]:
-    # 01-02-02 属跨诊断临床逻辑核对，每份病历仅调用一次：对支持思考控制的能力客户端保留小预算思考，
-    # 仅在声明支持 strict json_schema 时附加 response_format；测试替身保持空参数。
+def _output_options(
+    llm_client: Rule077LLMClient,
+    evidence_passages: Mapping[str, _EvidencePassage],
+    *,
+    disable_thinking: bool = False,
+) -> dict[str, Any]:
+    # 01-02-02 属跨诊断临床逻辑核对，每份病历常规仅调用一次：对支持思考控制的能力客户端保留小预算思考，
+    # 格式定向修复重试时关闭思考以避免思考预算挤占 JSON 输出；测试替身保持空参数。
     options: dict[str, Any] = {}
     if supports_structured_disable_thinking(llm_client):
-        options["enable_thinking"] = True
-        options["thinking_budget"] = ANALYSIS_THINKING_BUDGET
+        if disable_thinking:
+            options["enable_thinking"] = False
+        else:
+            options["enable_thinking"] = True
+            options["thinking_budget"] = ANALYSIS_THINKING_BUDGET
     temperature = structured_output_temperature(llm_client)
     if temperature is not None:
         options["temperature"] = temperature
@@ -577,6 +751,32 @@ def _output_options(llm_client: Rule077LLMClient, evidence_passages: Mapping[str
         },
     }
     return options
+
+
+def _normalize_evidence_id(
+    raw_evidence_id: Any,
+    *,
+    state: str,
+    evidence_passages: Mapping[str, _EvidencePassage],
+) -> tuple[Any, bool]:
+    """仅对确定性格式包装（空白、匹配的外层方括号 [p01]/【p01】，或非违规态 null）做安全规范化；
+    目录外编号绝不放行。返回 (normalized_value, was_null_coerced)。
+    """
+    if raw_evidence_id is None and state in {"related", "unknown"}:
+        return "", True
+    if not isinstance(raw_evidence_id, str):
+        return raw_evidence_id, False
+    stripped = raw_evidence_id.strip()
+    if stripped in evidence_passages or stripped == "":
+        return stripped, False
+    if (
+        (stripped.startswith("[") and stripped.endswith("]"))
+        or (stripped.startswith("【") and stripped.endswith("】"))
+    ):
+        inner = stripped[1:-1].strip()
+        if inner in evidence_passages:
+            return inner, False
+    return raw_evidence_id, False
 
 
 def _safe_output_shape(response: Mapping[str, Any]) -> tuple[str, int, bool, bool]:
@@ -630,10 +830,11 @@ async def evaluate_rule_077(
             _decision(snapshot=snapshot, refs=(), status="data_gap", reason_code="source_truncated")
         )
     # 拆行可能保留一个不含鉴别内容的文书壳。仅在鉴别文书唯一时选择该文书，
-    # 同 ID 的章节仍一起读取；不同有效文书不得交叉拼接诊断与鉴别。
+    # 同 ID 的章节仍一起读取；不同有效文书不得交叉拼接诊断与鉴别，冲突行不得被静默过滤。
     differential_ids = {
-        clean_text(row.get("document_id")) for _ref, row in first_course_pairs
-        if _differential_text(row)
+        clean_text(row.get("document_id"))
+        for _ref, row in first_course_pairs
+        if any(_differential_text_with_conflict(row))
     }
     if len(differential_ids) == 1 and next(iter(differential_ids)):
         selected_id = next(iter(differential_ids))
@@ -659,14 +860,46 @@ async def evaluate_rule_077(
         first_course_diagnosis_pairs,
     )
     refs = diagnosis_evidence.refs
-    differential_ref, differential = next(
-        ((ref, value) for ref, row in first_course_pairs if (value := _differential_text(row))),
-        ("", ""),
+    differential_conflict = False
+    structured_diffs: list[tuple[str, str]] = []
+    narrative_diffs: list[tuple[str, str]] = []
+    for ref, row in first_course_pairs:
+        s_val, s_conflict = _structured_differential_text(row)
+        if s_conflict:
+            differential_conflict = True
+            break
+        n_val, n_conflict = _narrative_differential_text(row)
+        if n_conflict:
+            differential_conflict = True
+            break
+        if s_val and n_val and _differential_texts_conflict(s_val, n_val):
+            differential_conflict = True
+            break
+        if s_val:
+            structured_diffs.append((ref, s_val))
+        if n_val:
+            narrative_diffs.append((ref, n_val))
+    # 结构化与正文显式「鉴别诊断」同时存在（含跨拆行）时须一致，冲突绝不静默拼接或静默偏好，严格 fail-closed。
+    if not differential_conflict and structured_diffs and narrative_diffs:
+        for _s_ref, s_val in structured_diffs:
+            if any(_differential_texts_conflict(s_val, n_val) for _n_ref, n_val in narrative_diffs):
+                differential_conflict = True
+                break
+    chosen_diffs = structured_diffs if structured_diffs else narrative_diffs
+    distinct_diff_norms = {clean_text(val) for _ref, val in chosen_diffs if clean_text(val)}
+    if len(distinct_diff_norms) > 1:
+        differential_conflict = True
+    differential_ref, differential = (
+        ("", "")
+        if differential_conflict or not chosen_diffs
+        else chosen_diffs[0]
     )
-    if diagnosis_evidence.state != "available" or not differential:
+    if diagnosis_evidence.state != "available" or differential_conflict or not differential:
         reason_code = (
             diagnosis_evidence.reason_code
             if diagnosis_evidence.state != "available"
+            else "linkage_unresolved"
+            if differential_conflict
             else "required_field_missing"
         )
         criterion = _criterion(
@@ -702,6 +935,21 @@ async def evaluate_rule_077(
             refs=refs,
             actual="model_unavailable",
         )
+        from ...qc_workspace.execution_failure import (
+            build_model_failure_diagnostics,
+            record_model_failure_diagnostics,
+        )
+
+        diag = record_model_failure_diagnostics(
+            snapshot.snapshot_hash,
+            RULE_ID,
+            build_model_failure_diagnostics(
+                rule_id=RULE_ID,
+                execution_stage="model_call",
+                error_subtype="model_client_unavailable",
+                model_called=False,
+            ),
+        )
         return Rule077Execution(
             _decision(
                 snapshot=snapshot,
@@ -709,7 +957,8 @@ async def evaluate_rule_077(
                 status="technical_error",
                 reason_code="model_transport_error",
                 criterion=criterion,
-            )
+            ),
+            model_failure_diagnostics=diag,
         )
 
     background_fields = _background_fields(first_course_pairs)
@@ -719,123 +968,241 @@ async def evaluate_rule_077(
     if not context_truncated:
         evidence_fields.extend((ref, value) for ref, _, value in background_fields)
     evidence_passages = _evidence_passages(evidence_fields)
-    try:
-        response = await llm_client.generate(
-            _prompt(
-                first_diagnosis=diagnosis_evidence.first,
-                full_diagnosis=diagnosis_evidence.full_text,
-                differential=differential,
-                clinical_background=clinical_background[:_MAX_CONTEXT_CHARS],
-                evidence_passages=evidence_passages,
-            ),
-            max_completion_tokens=MAX_COMPLETION_TOKENS,
-            allow_length_retry=False,
-            **_output_options(llm_client, evidence_passages),
-        )
-    except TimeoutError:
-        criterion = _criterion(
-            status=CriterionStatus.UNKNOWN,
-            reason_code="model_timeout",
-            refs=refs,
-            actual="model_timeout",
-        )
-        return Rule077Execution(
-            _decision(
-                snapshot=snapshot,
-                refs=refs,
-                status="technical_error",
-                reason_code="model_timeout",
-                criterion=criterion,
-            ),
-            llm_call_count=1,
-        )
-    except Exception as error:
-        failure_reason = classify_luxian_0609_llm_call_failure(error)
-        criterion = _criterion(
-            status=CriterionStatus.UNKNOWN,
-            reason_code=failure_reason,
-            refs=refs,
-            actual=failure_reason,
-        )
-        return Rule077Execution(
-            _decision(
-                snapshot=snapshot,
-                refs=refs,
-                status="technical_error",
-                reason_code=failure_reason,
-                criterion=criterion,
-            ),
-            llm_call_count=1,
-        )
-
-    prompt_tokens, completion_tokens, total_tokens, api_time = _usage(response)
-    try:
-        payload = _json_response_object(response_text(response))
-    except (ValueError, RecursionError):
-        payload = None
-    payload = payload if isinstance(payload, Mapping) else None
-    state = clean_text(payload.get("relation_state")) if payload else ""
-    rationale = clean_text(payload.get("rationale_code")) if payload else ""
-    analysis = clean_text(payload.get("medical_analysis")) if payload else ""
-    evidence_id = payload.get("evidence_id") if payload else None
-    selected_passage = evidence_passages.get(evidence_id) if isinstance(evidence_id, str) else None
-    quote = selected_passage.text if selected_passage else ""
+    total_calls = 0
+    prompt_tokens = 0
+    completion_tokens = 0
+    total_tokens = 0
+    api_time = 0.0
     rationale_matches_state = {
         "related": "same_clinical_problem",
         "unrelated": "no_related_item",
         "unknown": "insufficient_information",
     }
+    response: Mapping[str, Any] = {}
+    payload: Mapping[str, Any] | None = None
+    state = ""
+    rationale = ""
+    analysis = ""
+    evidence_id: Any = None
+    selected_passage: _EvidencePassage | None = None
+    quote = ""
     validation_errors: list[str] = []
-    if payload is None:
-        validation_errors.append("json_payload_invalid")
-    else:
-        if payload.keys() != _RESPONSE_FIELDS:
-            validation_errors.append("json_payload_fields_invalid")
-        for field in sorted(_RESPONSE_FIELDS):
-            if field in payload and not isinstance(payload[field], str):
-                validation_errors.append(f"{field}_type_invalid")
-    if isinstance(evidence_id, str) and evidence_id and selected_passage is None:
-        validation_errors.append("evidence_id_unknown")
-        parts = evidence_id.replace("，", ",").split(",")
-        if evidence_id.strip() in evidence_passages:
-            detail = "id_whitespace"
-        elif len(parts) > 1 and all(part.strip() in evidence_passages for part in parts):
-            detail = "multiple_candidate_ids"
+
+    def _validate_response(resp: Mapping[str, Any]) -> tuple[
+        Mapping[str, Any] | None, str, str, str, Any, _EvidencePassage | None, str, list[str]
+    ]:
+        try:
+            parsed = _json_response_object(response_text(resp))
+        except (ValueError, RecursionError):
+            parsed = None
+        parsed = parsed if isinstance(parsed, Mapping) else None
+        st = clean_text(parsed.get("relation_state")) if parsed else ""
+        rat = clean_text(parsed.get("rationale_code")) if parsed else ""
+        ana = clean_text(parsed.get("medical_analysis")) if parsed else ""
+        raw_eid = parsed.get("evidence_id") if parsed else None
+        eid, _ = _normalize_evidence_id(raw_eid, state=st, evidence_passages=evidence_passages)
+        sel = evidence_passages.get(eid) if isinstance(eid, str) else None
+        q = sel.text if sel else ""
+        errs: list[str] = []
+        if parsed is None:
+            errs.append("json_payload_invalid")
         else:
-            detail = "id_outside_catalog"
-        logger.warning("rule_077_evidence_rejected kind=%s candidates=%d", detail, len(evidence_passages))
-    if state not in _RELATION_STATES:
-        validation_errors.append("relation_state_invalid")
-    if rationale not in _RATIONALE_CODES:
-        validation_errors.append("rationale_code_invalid")
-    elif state in _RELATION_STATES and rationale != rationale_matches_state[state]:
-        validation_errors.append("rationale_state_mismatch")
-    if len(analysis) > _HARD_MAX_ANALYSIS_CHARS:
-        validation_errors.append("analysis_too_long")
-    if "\x00" in analysis:
-        validation_errors.append("analysis_contains_nul")
-    if state == "unrelated":
-        if len(analysis) < 20:
-            validation_errors.append("analysis_too_short")
-        if not evidence_id:
-            validation_errors.append("evidence_id_required")
-        if context_truncated:
-            validation_errors.append("clinical_context_truncated")
+            if parsed.keys() != _RESPONSE_FIELDS:
+                errs.append("json_payload_fields_invalid")
+            for field_name in sorted(_RESPONSE_FIELDS):
+                field_val = eid if field_name == "evidence_id" else parsed.get(field_name)
+                if field_name in parsed and not isinstance(field_val, str):
+                    errs.append(f"{field_name}_type_invalid")
+        if isinstance(eid, str) and eid and sel is None:
+            errs.append("evidence_id_unknown")
+            parts = eid.replace("，", ",").split(",")
+            if eid.strip() in evidence_passages:
+                detail = "id_whitespace"
+            elif len(parts) > 1 and all(part.strip() in evidence_passages for part in parts):
+                detail = "multiple_candidate_ids"
+            else:
+                detail = "id_outside_catalog"
+            logger.warning("rule_077_evidence_rejected kind=%s candidates=%d", detail, len(evidence_passages))
+        if st not in _RELATION_STATES:
+            errs.append("relation_state_invalid")
+        if rat not in _RATIONALE_CODES:
+            errs.append("rationale_code_invalid")
+        elif st in _RELATION_STATES and rat != rationale_matches_state[st]:
+            errs.append("rationale_state_mismatch")
+        if len(ana) > _HARD_MAX_ANALYSIS_CHARS:
+            errs.append("analysis_too_long")
+        if "\x00" in ana:
+            errs.append("analysis_contains_nul")
+        if st == "unrelated":
+            if len(ana) < 20:
+                errs.append("analysis_too_short")
+            if not eid:
+                errs.append("evidence_id_required")
+        return parsed, st, rat, ana, eid, sel, q, errs
+
+    from ...qc_workspace.execution_failure import (
+        build_model_failure_diagnostics,
+        extract_http_status_from_error,
+        record_model_failure_diagnostics,
+    )
+
+    # 真实 LLM 客户端（含不启用 strict json_schema 的模型如 qwen3.6-35b-a3b）允许至多 1 次有界格式修复重试；
+    # 先穿透隐私包装器（.delegate）检查底层客户端，避免无结构化能力接口的轻量单测替身被包装层误判。
+    base_client = llm_client
+    for _ in range(4):
+        inner = getattr(base_client, "delegate", None)
+        if inner is None or inner is base_client:
+            break
+        base_client = inner
+    can_repair_retry = (
+        callable(getattr(base_client, "supports_strict_json_schema", None))
+        or callable(getattr(base_client, "supports_structured_disable_thinking", None))
+    )
+    for attempt in range(2):
+        is_repair = attempt == 1
+        repair_hint = (
+            "上次输出未通过格式校验（" + ",".join(validation_errors[:3]) + "），"
+            "请严格输出含 relation_state、rationale_code、medical_analysis、evidence_id 四个字符串键的纯 JSON 对象；"
+            "evidence_id 只能填目录中的单个纯编号如 p01 或空字符串 \"\"。"
+            if is_repair else ""
+        )
+        total_calls += 1
+        try:
+            response = await llm_client.generate(
+                _prompt(
+                    first_diagnosis=diagnosis_evidence.first,
+                    full_diagnosis=diagnosis_evidence.full_text,
+                    differential=differential,
+                    clinical_background=clinical_background[:_MAX_CONTEXT_CHARS],
+                    evidence_passages=evidence_passages,
+                    format_repair_hint=repair_hint,
+                ),
+                max_completion_tokens=MAX_COMPLETION_TOKENS,
+                allow_length_retry=False,
+                **_output_options(llm_client, evidence_passages, disable_thinking=is_repair),
+            )
+        except TimeoutError as error:
+            diag = record_model_failure_diagnostics(
+                snapshot.snapshot_hash,
+                RULE_ID,
+                build_model_failure_diagnostics(
+                    rule_id=RULE_ID,
+                    execution_stage="model_call",
+                    error_subtype="model_timeout",
+                    model_called=True,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    http_status=extract_http_status_from_error(error),
+                ),
+            )
+            criterion = _criterion(
+                status=CriterionStatus.UNKNOWN,
+                reason_code="model_timeout",
+                refs=refs,
+                actual="model_timeout",
+            )
+            return Rule077Execution(
+                _decision(
+                    snapshot=snapshot,
+                    refs=refs,
+                    status="technical_error",
+                    reason_code="model_timeout",
+                    criterion=criterion,
+                ),
+                llm_call_count=total_calls,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                api_time=api_time,
+                model_failure_diagnostics=diag,
+            )
+        except Exception as error:
+            failure_reason = classify_luxian_0609_llm_call_failure(error)
+            diag = record_model_failure_diagnostics(
+                snapshot.snapshot_hash,
+                RULE_ID,
+                build_model_failure_diagnostics(
+                    rule_id=RULE_ID,
+                    execution_stage="model_call",
+                    error_subtype=failure_reason,
+                    model_called=True,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    http_status=extract_http_status_from_error(error),
+                ),
+            )
+            criterion = _criterion(
+                status=CriterionStatus.UNKNOWN,
+                reason_code=failure_reason,
+                refs=refs,
+                actual=failure_reason,
+            )
+            return Rule077Execution(
+                _decision(
+                    snapshot=snapshot,
+                    refs=refs,
+                    status="technical_error",
+                    reason_code=failure_reason,
+                    criterion=criterion,
+                ),
+                llm_call_count=total_calls,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                api_time=api_time,
+                model_failure_diagnostics=diag,
+            )
+        pt, ct, tt, elapsed = _usage(response)
+        prompt_tokens += pt
+        completion_tokens += ct
+        total_tokens += tt
+        api_time += elapsed
+        payload, state, rationale, analysis, evidence_id, selected_passage, quote, validation_errors = (
+            _validate_response(response)
+        )
+        if not validation_errors:
+            break
+        if not can_repair_retry:
+            break
+
+    failure_diagnostics: Mapping[str, Any] | None = None
     if validation_errors:
         # 仅记录受控枚举、长度和布尔形状，不输出模型正文、引文或任意上游字符串。
         finish, content_chars, json_start, reasoning_present = _safe_output_shape(response)
+        failure_reason = "model_output_truncated" if finish == "length" else "model_invalid_output"
+        failure_stage = (
+            "response_parse"
+            if "json_payload_invalid" in validation_errors
+            else "evidence_validation"
+            if any(code in {"evidence_id_unknown", "evidence_id_required"} for code in validation_errors)
+            else "schema_validation"
+        )
+        failure_diagnostics = record_model_failure_diagnostics(
+            snapshot.snapshot_hash,
+            RULE_ID,
+            build_model_failure_diagnostics(
+                rule_id=RULE_ID,
+                execution_stage=failure_stage,
+                error_subtype=failure_reason,
+                model_called=True,
+                finish_reason=finish,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                validation_codes=validation_errors,
+            ),
+        )
         logger.warning(
             "rule_077_model_validation_failed snapshot=%s codes=%s analysis_chars=%d quote_chars=%d "
-            "finish_reason=%s completion_tokens=%d content_chars=%d json_start=%s reasoning_present=%s",
+            "finish_reason=%s completion_tokens=%d content_chars=%d json_start=%s reasoning_present=%s attempts=%d",
             snapshot.snapshot_hash,
             ",".join(validation_errors),
             len(analysis),
             len(quote),
-            finish, completion_tokens, content_chars, json_start, reasoning_present,
+            finish, completion_tokens, content_chars, json_start, reasoning_present, total_calls,
         )
         criterion = _criterion(
             status=CriterionStatus.UNKNOWN,
-            reason_code="model_invalid_output",
+            reason_code=failure_reason,
             refs=refs,
             actual="invalid_output",
         )
@@ -843,7 +1210,22 @@ async def evaluate_rule_077(
             snapshot=snapshot,
             refs=refs,
             status="technical_error",
-            reason_code="model_invalid_output",
+            reason_code=failure_reason,
+            criterion=criterion,
+        )
+    elif state == "unrelated" and context_truncated:
+        # 输入背景被截断不属于模型输出格式异常；不能据此指控不相关，如实返回资料截断待核。
+        criterion = _criterion(
+            status=CriterionStatus.UNKNOWN,
+            reason_code="source_truncated",
+            refs=refs,
+            actual="context_truncated",
+        )
+        decision = _decision(
+            snapshot=snapshot,
+            refs=refs,
+            status="data_gap",
+            reason_code="source_truncated",
             criterion=criterion,
         )
     else:
@@ -882,9 +1264,10 @@ async def evaluate_rule_077(
         )
     return Rule077Execution(
         decision,
-        llm_call_count=1,
+        llm_call_count=total_calls,
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         total_tokens=total_tokens,
         api_time=api_time,
+        model_failure_diagnostics=failure_diagnostics,
     )

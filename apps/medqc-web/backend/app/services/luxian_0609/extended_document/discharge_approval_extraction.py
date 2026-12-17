@@ -47,15 +47,180 @@ _COMPLETED_SENIOR_APPROVAL_PATTERN = re.compile(
     r"(?:上级医师|主任医师|副主任医师|主任|副主任|主治医师|主治)"
     r".{0,6}(?:同意|批准|准许|准予|许可))"
 )
-# 仅验证合规引用包含出院处置陈述。主体、条件、否定仍由模型结合上下文判断。
+# 仅验证合规引用包含明确正向的出院处置陈述；否定、条件/假设、暂定评估及非上级主体由下方守卫协同拦截，
+# 仍交由模型结合上下文作语义补核。
 _DISCHARGE_DISPOSITION_PATTERN = re.compile(
+    r"(?<![不未暂无非勿])"
     r"(?:"
     r"(?:同意|批准|准许|准予|允许|许可)[^。！？；，、\n]{0,12}"
-    r"|(?:安排|办理|予以|予|可)\s*"
-    r"|(?:今日|今天|当日|明日|明天)\s*(?:即|可)?\s*(?:带药\s*)?"
+    r"|(?:安排|办理|予以|予|拟|可)\s*(?:今日|今天|当日|明日|明天|带药|办理|行|予|于(?:今日|明日))?\s*(?:带药\s*)?"
+    r"|(?:今日|今天|当日|明日|明天)\s*(?:即|可|拟)?\s*(?:带药\s*)?"
     r"|(?:换药|拆线|拔管)\s*后\s*"
-    r")出院(?!\s*(?:后|医嘱|用药|带药|指导|注意事项|诊断|随访|复查))"
+    r")(?:出院|离院)(?!\s*(?:后|医嘱|用药|带药|指导|注意事项|诊断|随访|复查|指征|条件|标准))"
 )
+_DISCHARGE_NEGATION_GUARD_PATTERN = re.compile(
+    r"(?:"
+    r"(?:暂?不(?:同意|批准|准许|准予|允许|许可|建议|考虑|适合|适宜|宜|能|可|可行|具备|符合|满足|予|予以|办理|安排|支持|赞成|主张|行)"
+    r"|未(?:同意|批准|准许|准予|允许|许可|达(?:到)?|满足|具备|符合|考虑|建议|予|安排|办理)"
+    r"|尚(?:未|不)(?:达到|达|同意|批准|满足|具备|适合|适宜|宜|能|可|符合)"
+    r"|暂(?:缓|停|不|无|未)"
+    r"|(?:无|缺乏|缺少)(?:明显)?(?:出院|离院)(?:指征|条件|标准)"
+    r"|拒绝|反对|否定|推迟|延迟|延期|延后|取消|撤回|收回|不宜|不可|不能|不予|不适合|不适宜)"
+    r"[^，,。！？!?；;\n]{0,16}(?:出院|离院)"
+    r"|(?:不|未|勿|莫|禁|非)(?:予|宜|可|能|再)?(?:出院|离院)"
+    r")"
+)
+_DISCHARGE_CONDITION_OR_TENTATIVE_GUARD_PATTERN = re.compile(
+    r"(?:"
+    r"(?:若|如果|如(?!前|常|下|期|约|实|今|上|此|故|初)|倘若|待|等到?|视情况|视病情|必要时|届时)"
+    r"[^。！？!?；;\n]{0,20}(?:可|拟|考虑|决定|办理|安排|予|再)?[^。！？!?；;\n]{0,8}(?:出院|离院)"
+    r"|(?:决定|评估|考虑)是否[^。！？!?；;\n]{0,8}(?:出院|离院)"
+    r"|可考虑[^。！？!?；;\n]{0,6}(?:出院|离院)"
+    r"|(?:拟|计划|准备)[^。！？!?；;\n]{0,8}(?:择期|近日|近期|后续|评估|视情况|再决定)[^。！？!?；;\n]{0,8}(?:出院|离院)"
+    r"|(?:计划|准备)[^，,。！？!?；;\n]{0,6}(?:出院|离院)"
+    r")"
+)
+_SENIOR_SUBJECT_PATTERN = re.compile(
+    r"(?:上级医[师生]|主任医[师生]|副主任医[师生]|主任|副主任|主治医[师生]|主治)"
+)
+_JUNIOR_PHYSICIAN_SUBJECT_PATTERN = re.compile(
+    r"(?:住院医[师生]|规培医[师生]|规培生|实习医[师生]|实习生|进修医[师生]|"
+    r"值班医[师生]|经治医[师生]|管床医[师生]|助理医[师生]|见习医[师生])"
+)
+_FAMILY_SUBJECT_PATTERN = re.compile(
+    r"(?<![向与同对跟给嘱及和])(?<!告知)(?<!告之)(?<!交代)(?<!交待)(?<!通知)(?<!建议)"
+    r"(?:(?:患者|病人|患儿)?(?:及|与|和)?(?:家属|患方))"
+)
+_PATIENT_AGENCY_SUBJECT_PATTERN = re.compile(
+    r"(?<![向与同对跟给嘱])(?<!告知)(?<!告之)(?<!交代)(?<!交待)(?<!通知)(?<!建议)"
+    r"(?:患者|病人|患儿)(?:本人)?"
+    r"[^，,；;。！？!?\n]{0,6}?"
+    r"(?:同意|批准|准许|要求|申请|提出|希望|欲|决定|表示|坚持|执意|自愿|自行|签字|商议|商量|强烈|愿意)"
+)
+_PATIENT_OR_FAMILY_SPEAKER_PATTERN = re.compile(
+    r"(?:患者|病人|患儿|家属|患方)"
+)
+_SPEAKER_COLON_PATTERN = re.compile(r"(?<!\d)[:：](?!\d)")
+_CLAUSE_SPLIT_PATTERN = re.compile(r"[，,]+")
+_EXPLICIT_AUTH_VERB_PATTERN = re.compile(
+    r"(?:同意|批准|准许|准予|允许|许可|可|予以|予|办理|安排|指示)"
+)
+
+
+def _last_non_senior_subject_end(
+    prefix: str,
+    *,
+    full_clause_upto_end: str | None = None,
+    include_colon_speaker: bool = True,
+) -> int | None:
+    """返回分句前缀中最后一个非上级主体（下级医师、家属/患方或主动意愿患者）的结束位置。"""
+    last_end: int | None = None
+    for pattern in (
+        _JUNIOR_PHYSICIAN_SUBJECT_PATTERN,
+        _FAMILY_SUBJECT_PATTERN,
+        _PATIENT_AGENCY_SUBJECT_PATTERN,
+    ):
+        for m in pattern.finditer(prefix):
+            if last_end is None or m.end() > last_end:
+                last_end = m.end()
+    # 当“患者/病人”紧接在处置动词之前（如“患者同意今日出院”“患者拟明日出院”），
+    # 动词本身位于匹配片段头部，须结合完整分句识别患方主动主体（不误伤“主任医师同意患者今日出院”等宾语位）。
+    if full_clause_upto_end is not None:
+        prefix_len = len(prefix)
+        for m in _PATIENT_AGENCY_SUBJECT_PATTERN.finditer(full_clause_upto_end):
+            if m.start() < prefix_len:
+                subject_end = min(m.end(), prefix_len)
+                if last_end is None or subject_end > last_end:
+                    last_end = subject_end
+    if include_colon_speaker:
+        colons = list(_SPEAKER_COLON_PATTERN.finditer(prefix))
+        if colons:
+            last_colon = colons[-1]
+            prev_end = colons[-2].end() if len(colons) >= 2 else 0
+            speaker_seg = prefix[prev_end : last_colon.start()]
+            if (
+                (_JUNIOR_PHYSICIAN_SUBJECT_PATTERN.search(speaker_seg) or _PATIENT_OR_FAMILY_SPEAKER_PATTERN.search(speaker_seg))
+                and not _SENIOR_SUBJECT_PATTERN.search(speaker_seg)
+            ):
+                if last_end is None or last_colon.end() > last_end:
+                    last_end = last_colon.end()
+    return last_end
+
+
+def _prefix_has_unoverridden_non_senior_subject(
+    prefix: str, *, full_clause_upto_end: str | None = None
+) -> bool:
+    """判断前缀中的非上级主体是否未被后续出现的上级医师称谓覆盖。"""
+    non_senior_end = _last_non_senior_subject_end(
+        prefix,
+        full_clause_upto_end=full_clause_upto_end,
+        include_colon_speaker=True,
+    )
+    if non_senior_end is None:
+        return False
+    return _SENIOR_SUBJECT_PATTERN.search(prefix[non_senior_end:]) is None
+
+
+def has_affirmative_discharge_disposition(text: str) -> bool:
+    """核验文本中至少存在一个非否定、非条件/暂定计划且非患方/下级医师主体的明确出院处置分句。"""
+    if not text or not text.strip():
+        return False
+    for sentence in _QUOTE_SENTENCE_SPLIT.split(text):
+        cleaned = sentence.strip()
+        if not cleaned or ("出院" not in cleaned and "离院" not in cleaned):
+            continue
+        if _DISCHARGE_CONDITION_OR_TENTATIVE_GUARD_PATTERN.search(cleaned):
+            continue
+        sentence_has_senior = False
+        sentence_non_senior_speaker = False
+        clauses = _CLAUSE_SPLIT_PATTERN.split(cleaned)
+        for clause_idx, raw_clause in enumerate(clauses):
+            clause = raw_clause.strip()
+            if not clause:
+                continue
+            # 追踪句首冒号说话人（如“住院医师：病情平稳，拟明日出院”或“主任查房：病情平稳，可予办理出院”）
+            if clause_idx == 0:
+                first_colons = list(_SPEAKER_COLON_PATTERN.finditer(clause))
+                if first_colons:
+                    speaker_head = clause[: first_colons[-1].start()]
+                    if _prefix_has_unoverridden_non_senior_subject(speaker_head + "："):
+                        sentence_non_senior_speaker = True
+                    elif _SENIOR_SUBJECT_PATTERN.search(speaker_head):
+                        sentence_has_senior = True
+            has_discharge_word = ("出院" in clause) or ("离院" in clause)
+            if has_discharge_word and not _DISCHARGE_NEGATION_GUARD_PATTERN.search(clause):
+                for match in _DISCHARGE_DISPOSITION_PATTERN.finditer(clause):
+                    local_prefix = clause[: match.start()]
+                    # 分句级主体归属：若本处置分句内的直接主体为下级医师、家属/患方或患方主动意见且无上级称谓覆盖，拒绝放行。
+                    if _prefix_has_unoverridden_non_senior_subject(
+                        local_prefix, full_clause_upto_end=clause[: match.end()]
+                    ):
+                        continue
+                    # 句首说话人为下级医师/患方时，后续分句若未重新出现上级医师主体，同样拒绝放行。
+                    if sentence_non_senior_speaker and not _SENIOR_SUBJECT_PATTERN.search(local_prefix):
+                        continue
+                    # 裸“拟...出院”缺乏明确授权动词且全句无上级医师身份支撑时，视为暂定计划拒绝放行。
+                    matched_span = match.group(0)
+                    if (
+                        "拟" in matched_span
+                        and not _EXPLICIT_AUTH_VERB_PATTERN.search(clause[: match.end()])
+                        and not (sentence_has_senior or _SENIOR_SUBJECT_PATTERN.search(local_prefix))
+                    ):
+                        continue
+                    return True
+            # 更新跨逗号分句的上下文主体状态（非出院前导分句，如“主任医师查房，指示病情好转，准予今日出院”或“住院医师查房，拟明日出院”）
+            if _JUNIOR_PHYSICIAN_SUBJECT_PATTERN.search(clause):
+                last_junior = list(_JUNIOR_PHYSICIAN_SUBJECT_PATTERN.finditer(clause))[-1]
+                if not _SENIOR_SUBJECT_PATTERN.search(clause[last_junior.end() :]):
+                    sentence_non_senior_speaker = True
+                    sentence_has_senior = False
+                    continue
+            if _SENIOR_SUBJECT_PATTERN.search(clause):
+                last_senior = list(_SENIOR_SUBJECT_PATTERN.finditer(clause))[-1]
+                if not _prefix_has_unoverridden_non_senior_subject(clause[last_senior.end() :]):
+                    sentence_has_senior = True
+                    sentence_non_senior_speaker = False
+    return False
 
 
 class DischargeApprovalLLMClient(Protocol):
@@ -113,6 +278,7 @@ class DischargeApprovalExtraction:
     api_time: float = 0.0
     failed_doc_ids: tuple[str, ...] = ()
     recovery_plan: _RecoveryPlan | None = field(default=None, repr=False)
+    model_failure_diagnostics: Mapping[str, Any] | None = None
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -779,6 +945,10 @@ def _parse(
         )
 
     if missing_ref_ids:
+        recoverable_ids = (
+            tuple(doc_id for doc_id in missing_ref_ids if passages is not None and bool(passages[doc_id]))
+            if passages is not None else ()
+        )
         target_id = missing_ref_ids[0] if len(missing_ref_ids) == 1 else None
         logger.warning(
             "LX0609 discharge_approval_rejected reason=passage_reference_invalid local_doc_id=%s "
@@ -789,15 +959,15 @@ def _parse(
         if (
             allow_recovery_plan
             and passages is not None
-            and target_id is not None
-            and bool(passages[target_id])
+            and len(recoverable_ids) == len(missing_ref_ids)
+            and bool(recoverable_ids)
             and not any(_approval_passage_lacks_disposition(item) for item in assertions.values())
         ):
             raise _RecoverableParseFailure(
                 "invalid passage reference",
                 _RecoveryPlan(
                     kind="passage_reference_missing",
-                    target_ids=(target_id,),
+                    target_ids=recoverable_ids,
                     verified_assertions=assertions,
                 ),
             )
@@ -915,13 +1085,26 @@ async def _extract_discharge_approval_once(
             **options,
         )
     except Exception as error:
+        from ...qc_workspace.execution_failure import (
+            build_model_failure_diagnostics,
+            extract_http_status_from_error,
+        )
+
         is_timeout = isinstance(error, TimeoutError) or safe_status_for_exception(error)[0] == "timeout"
+        reason = "model_timeout" if is_timeout else classify_luxian_0609_llm_call_failure(error)
         return DischargeApprovalExtraction(
             "technical_error",
-            "model_timeout" if is_timeout else classify_luxian_0609_llm_call_failure(error),
+            reason,
             llm_call_count=1,
             api_time=perf_counter() - started,
             failed_doc_ids=validated_ids,
+            model_failure_diagnostics=build_model_failure_diagnostics(
+                rule_id="LX0609-08-02-02",
+                execution_stage="model_call",
+                error_subtype=reason,
+                model_called=True,
+                http_status=extract_http_status_from_error(error),
+            ),
         )
     usage_values = (0, 0, 0)
     api_time = perf_counter() - started
@@ -961,11 +1144,18 @@ async def _extract_discharge_approval_once(
             allow_recovery_plan=allow_recovery_plan,
         )
     except _RecoverableParseFailure as error:
+        from ...qc_workspace.execution_failure import (
+            build_model_failure_diagnostics,
+            extract_finish_reason_from_response,
+        )
+
+        reason = safe_model_output_reason(response)
+        finish_reason = extract_finish_reason_from_response(response)
         logger.warning("LX0609 discharge_approval_invalid %s",
                        describe_luxian_0609_llm_parse_failure(error, response))
         return DischargeApprovalExtraction(
             "technical_error",
-            safe_model_output_reason(response),
+            reason,
             llm_call_count=1,
             prompt_tokens=usage_values[0],
             completion_tokens=usage_values[1],
@@ -973,19 +1163,46 @@ async def _extract_discharge_approval_once(
             api_time=api_time,
             failed_doc_ids=error.plan.target_ids,
             recovery_plan=error.plan,
+            model_failure_diagnostics=build_model_failure_diagnostics(
+                rule_id="LX0609-08-02-02",
+                execution_stage="evidence_validation",
+                error_subtype=reason,
+                model_called=True,
+                finish_reason=finish_reason,
+                prompt_tokens=usage_values[0],
+                completion_tokens=usage_values[1],
+                validation_codes=(error.plan.kind,),
+            ),
         )
     except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError) as error:
+        from ...qc_workspace.execution_failure import (
+            build_model_failure_diagnostics,
+            extract_finish_reason_from_response,
+        )
+
+        reason = safe_model_output_reason(response)
+        finish_reason = extract_finish_reason_from_response(response)
         logger.warning("LX0609 discharge_approval_invalid %s",
                        describe_luxian_0609_llm_parse_failure(error, response))
         return DischargeApprovalExtraction(
             "technical_error",
-            safe_model_output_reason(response),
+            reason,
             llm_call_count=1,
             prompt_tokens=usage_values[0],
             completion_tokens=usage_values[1],
             total_tokens=usage_values[2],
             api_time=api_time,
             failed_doc_ids=validated_ids,
+            model_failure_diagnostics=build_model_failure_diagnostics(
+                rule_id="LX0609-08-02-02",
+                execution_stage="response_parse",
+                error_subtype=reason,
+                model_called=True,
+                finish_reason=finish_reason,
+                prompt_tokens=usage_values[0],
+                completion_tokens=usage_values[1],
+                validation_codes=("discharge_approval_parse_failed",),
+            ),
         )
     return DischargeApprovalExtraction(
         "ready",
@@ -1000,8 +1217,57 @@ async def _extract_discharge_approval_once(
 def _approval_passage_lacks_disposition(assertion: DischargeApprovalAssertion) -> bool:
     return (
         assertion.opinion == "approved" and assertion.role == "senior"
-        and not _DISCHARGE_DISPOSITION_PATTERN.search(assertion.quote)
+        and not has_affirmative_discharge_disposition(assertion.quote)
     )
+
+
+def _finalize_extraction_diagnostics(
+    extraction: DischargeApprovalExtraction,
+    *,
+    stage_override: str | None = None,
+    validation_codes: tuple[str, ...] = (),
+) -> DischargeApprovalExtraction:
+    """在 08-02-02 技术失败出口统一固化并按当前快照作用域登记脱敏模型故障摘要。"""
+    if extraction.state != "technical_error":
+        return extraction
+    from ...qc_workspace.execution_failure import (
+        build_model_failure_diagnostics,
+        current_diagnostic_snapshot_hash,
+        record_model_failure_diagnostics,
+        sanitize_model_failure_diagnostics,
+    )
+
+    existing = sanitize_model_failure_diagnostics(extraction.model_failure_diagnostics)
+    if existing is None or stage_override is not None or validation_codes:
+        diag = build_model_failure_diagnostics(
+            rule_id="LX0609-08-02-02",
+            execution_stage=stage_override or (existing["execution_stage"] if existing else "response_parse"),
+            error_subtype=extraction.reason_code or (existing["error_subtype"] if existing else "model_invalid_output"),
+            model_called=extraction.llm_call_count > 0,
+            finish_reason=existing["finish_reason"] if existing else "unknown",
+            prompt_tokens=extraction.prompt_tokens,
+            completion_tokens=extraction.completion_tokens,
+            http_status=existing.get("http_status") if existing else None,
+            validation_codes=validation_codes or (tuple(existing.get("validation_codes") or ()) if existing else ()),
+        )
+    else:
+        diag = build_model_failure_diagnostics(
+            rule_id="LX0609-08-02-02",
+            execution_stage=existing["execution_stage"],
+            error_subtype=existing["error_subtype"],
+            model_called=extraction.llm_call_count > 0,
+            finish_reason=existing["finish_reason"],
+            prompt_tokens=extraction.prompt_tokens,
+            completion_tokens=extraction.completion_tokens,
+            http_status=existing.get("http_status"),
+            validation_codes=tuple(existing.get("validation_codes") or ()),
+        )
+    safe_diag = record_model_failure_diagnostics(
+        current_diagnostic_snapshot_hash(),
+        "LX0609-08-02-02",
+        diag,
+    )
+    return replace(extraction, model_failure_diagnostics=safe_diag)
 
 
 async def extract_discharge_approval(
@@ -1020,7 +1286,7 @@ async def extract_discharge_approval(
     if result.state != "ready":
         plan = result.recovery_plan
         if plan is None:
-            return result
+            return _finalize_extraction_diagnostics(result)
         recovery_used = True
         target_id_set = set(plan.target_ids)
         target_documents = tuple(item for item in documents if item.local_doc_id in target_id_set)
@@ -1044,16 +1310,19 @@ async def extract_discharge_approval(
         total_tokens = result.total_tokens + repaired.total_tokens
         total_time = result.api_time + repaired.api_time
         if repaired.state != "ready":
-            return DischargeApprovalExtraction(
-                repaired.state,
-                repaired.reason_code,
-                assertions=(),
-                llm_call_count=total_calls,
-                prompt_tokens=total_prompt,
-                completion_tokens=total_completion,
-                total_tokens=total_tokens,
-                api_time=total_time,
-                failed_doc_ids=plan.target_ids,
+            return _finalize_extraction_diagnostics(
+                DischargeApprovalExtraction(
+                    repaired.state,
+                    repaired.reason_code,
+                    assertions=(),
+                    llm_call_count=total_calls,
+                    prompt_tokens=total_prompt,
+                    completion_tokens=total_completion,
+                    total_tokens=total_tokens,
+                    api_time=total_time,
+                    failed_doc_ids=plan.target_ids,
+                    model_failure_diagnostics=repaired.model_failure_diagnostics,
+                )
             )
         merged_by_id = dict(plan.verified_assertions)
         for assertion in repaired.assertions:
@@ -1075,16 +1344,20 @@ async def extract_discharge_approval(
             )
             merged_assertions = _validate_merged_assertions(merged_by_id, safe_docs, full_passages)
         except ValueError:
-            return DischargeApprovalExtraction(
-                "technical_error",
-                "model_invalid_output",
-                assertions=(),
-                llm_call_count=total_calls,
-                prompt_tokens=total_prompt,
-                completion_tokens=total_completion,
-                total_tokens=total_tokens,
-                api_time=total_time,
-                failed_doc_ids=plan.target_ids,
+            return _finalize_extraction_diagnostics(
+                DischargeApprovalExtraction(
+                    "technical_error",
+                    "model_invalid_output",
+                    assertions=(),
+                    llm_call_count=total_calls,
+                    prompt_tokens=total_prompt,
+                    completion_tokens=total_completion,
+                    total_tokens=total_tokens,
+                    api_time=total_time,
+                    failed_doc_ids=plan.target_ids,
+                ),
+                stage_override="evidence_validation",
+                validation_codes=("merged_assertions_invalid",),
             )
         result = DischargeApprovalExtraction(
             "ready",
@@ -1152,17 +1425,21 @@ async def extract_discharge_approval(
                 len(role_ids),
                 len(condition_ids),
             )
-            return replace(
-                result,
-                state="technical_error",
-                reason_code="model_invalid_output",
-                assertions=tuple(
-                    assertion for assertion in result.assertions if assertion.local_doc_id not in pending_ids
+            return _finalize_extraction_diagnostics(
+                replace(
+                    result,
+                    state="technical_error",
+                    reason_code="model_invalid_output",
+                    assertions=tuple(
+                        assertion for assertion in result.assertions if assertion.local_doc_id not in pending_ids
+                    ),
+                    failed_doc_ids=tuple(
+                        item.local_doc_id for item in documents if item.local_doc_id in pending_ids
+                    ),
+                    recovery_plan=None,
                 ),
-                failed_doc_ids=tuple(
-                    item.local_doc_id for item in documents if item.local_doc_id in pending_ids
-                ),
-                recovery_plan=None,
+                stage_override="semantic_recheck",
+                validation_codes=("semantic_recheck_budget_exhausted",),
             )
         # 标题或混合主体不能直接反推“未同意”；其他已核验文书不重复抽取。
         pending_documents = tuple(item for item in documents if item.local_doc_id in pending_ids)
@@ -1209,15 +1486,19 @@ async def extract_discharge_approval(
                         "LX0609 discharge_approval_rejected reason=approval_passage_lacks_disposition local_doc_id=%s",
                         assertion.local_doc_id,
                     )
-            return replace(
-                result,
-                state="technical_error",
-                reason_code="model_invalid_output",
-                assertions=tuple(
-                    assertion for assertion in result.assertions if assertion.local_doc_id not in invalid_ids
+            return _finalize_extraction_diagnostics(
+                replace(
+                    result,
+                    state="technical_error",
+                    reason_code="model_invalid_output",
+                    assertions=tuple(
+                        assertion for assertion in result.assertions if assertion.local_doc_id not in invalid_ids
+                    ),
+                    failed_doc_ids=tuple(
+                        item.local_doc_id for item in documents if item.local_doc_id in invalid_ids
+                    ),
                 ),
-                failed_doc_ids=tuple(
-                    item.local_doc_id for item in documents if item.local_doc_id in invalid_ids
-                ),
+                stage_override="semantic_recheck",
+                validation_codes=("approval_passage_lacks_disposition",),
             )
-    return result
+    return _finalize_extraction_diagnostics(result)

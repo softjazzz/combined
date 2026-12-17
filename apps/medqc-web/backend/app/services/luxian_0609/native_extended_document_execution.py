@@ -743,13 +743,25 @@ async def _execute_extended_document_group(
             api_time=postoperative_only.api_time,
         )
     if set(selected).issubset(DISCHARGE_RULE_IDS):
-        discharge_only = await execute_discharge_family(
-            rule_ids=selected,
-            evidence_snapshot=evidence_snapshot,
-            evidence_materials=evidence_materials,
-            llm_client=llm_client,
-            source_cache=group_source_cache,
-        )
+        if "LX0609-08-02-02" in selected:
+            from ..qc_workspace.execution_failure import model_failure_diagnostic_scope
+
+            with model_failure_diagnostic_scope(evidence_snapshot.snapshot_hash):
+                discharge_only = await execute_discharge_family(
+                    rule_ids=selected,
+                    evidence_snapshot=evidence_snapshot,
+                    evidence_materials=evidence_materials,
+                    llm_client=llm_client,
+                    source_cache=group_source_cache,
+                )
+        else:
+            discharge_only = await execute_discharge_family(
+                rule_ids=selected,
+                evidence_snapshot=evidence_snapshot,
+                evidence_materials=evidence_materials,
+                llm_client=llm_client,
+                source_cache=group_source_cache,
+            )
         return NativeExtendedDocumentExecutionResult(
             results=discharge_only.pending_results,
             planned_rule_ids=selected,
@@ -1011,13 +1023,25 @@ async def _execute_extended_document_group(
         nonlocal handoff_course_classification
         for rule_id in (target_rule_id,):
             if rule_id in DISCHARGE_RULE_IDS:
-                discharge_outcome = await execute_discharge_family(
-                    rule_ids=(rule_id,),
-                    evidence_snapshot=evidence_snapshot,
-                    evidence_materials=evidence_materials,
-                    llm_client=llm_client,
-                    source_cache=group_source_cache,
-                )
+                if rule_id == "LX0609-08-02-02":
+                    from ..qc_workspace.execution_failure import model_failure_diagnostic_scope
+
+                    with model_failure_diagnostic_scope(evidence_snapshot.snapshot_hash):
+                        discharge_outcome = await execute_discharge_family(
+                            rule_ids=(rule_id,),
+                            evidence_snapshot=evidence_snapshot,
+                            evidence_materials=evidence_materials,
+                            llm_client=llm_client,
+                            source_cache=group_source_cache,
+                        )
+                else:
+                    discharge_outcome = await execute_discharge_family(
+                        rule_ids=(rule_id,),
+                        evidence_snapshot=evidence_snapshot,
+                        evidence_materials=evidence_materials,
+                        llm_client=llm_client,
+                        source_cache=group_source_cache,
+                    )
                 discharge_outcomes.append(discharge_outcome)
                 pending_results.extend(discharge_outcome.pending_results)
                 display.extend(discharge_outcome.display_facts)

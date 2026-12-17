@@ -286,8 +286,11 @@ def _project_saved_partial_record(
             raise ValueError("saved_partial_scope_invalid") from None
         failed_rules = list(degraded_missing_rules)
         execution_status = "partial_failed"
-    # 失败详情只暴露规则身份与经白名单校验的交付合同诊断，不输出原始异常、原文或患者坐标。
-    from .execution_failure import _safe_preserved_delivery_contract_diagnostics
+    # 失败详情只暴露规则身份与经白名单校验的交付合同/模型故障诊断，不输出原始异常、原文或患者坐标。
+    from .execution_failure import (
+        _safe_preserved_delivery_contract_diagnostics,
+        _safe_preserved_model_failure_diagnostics,
+    )
 
     failure_by_rule: dict[str, Mapping[str, Any]] = {}
     for failure in failures:
@@ -301,14 +304,25 @@ def _project_saved_partial_record(
         entry: dict[str, Any] = {"rule_id": rule_id}
         raw_failure = failure_by_rule.get(rule_id)
         if raw_failure is not None:
+            failure_status = str(
+                raw_failure.get("failure_status") or raw_failure.get("status") or "technical_error"
+            )
+            failure_reason = str(raw_failure.get("reason_code") or "")
             preserved_diag = _safe_preserved_delivery_contract_diagnostics(
-                failure_status=str(raw_failure.get("failure_status") or raw_failure.get("status") or "technical_error"),
-                reason_code=str(raw_failure.get("reason_code") or ""),
+                failure_status=failure_status,
+                reason_code=failure_reason,
                 item=raw_failure,
             )
-            if preserved_diag:
-                entry["reason_code"] = str(raw_failure.get("reason_code") or "").strip().lower()
+            preserved_model_diag = _safe_preserved_model_failure_diagnostics(
+                failure_status=failure_status,
+                item=raw_failure,
+                expected_rule_id=rule_id,
+            )
+            if preserved_diag or preserved_model_diag:
+                if failure_reason.strip():
+                    entry["reason_code"] = failure_reason.strip().lower()
                 entry.update(preserved_diag)
+                entry.update(preserved_model_diag)
         safe_failures.append(entry)
     record_ref = keyed_ref("rec", ref.as_key(), hmac_key=projection_key)
     projected = []

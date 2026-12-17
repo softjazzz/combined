@@ -964,8 +964,30 @@ async def test_p1_urine_routine_48h_boundary_panel_and_no_cross_report_stitching
 @pytest.mark.asyncio
 async def test_p1_death_fail_closed_discharge_med_rx01_and_dual_role_readback(monkeypatch: pytest.MonkeyPatch) -> None:
     """验证 04-02-06 不凭空死亡表判存活、08-01-02 正向对照与 RX01 兼容、以及管理员/医生双角色 SQLite 读回一致。"""
-    # 1. 04-02-06：cdm-auto-v1 下登记 0 行且死亡表 empty_unconfirmed -> 仍 fail-closed 保留 source_readiness_unproven
+    # 1. 04-02-06：cdm-auto-v1 下登记 0 行且死亡表 empty_unconfirmed：
+    #    1a) 缺少明确存活转归（转归未知）-> 仍 fail-closed 保留 source_readiness_unproven（绝不凭空死亡表判存活）
     res_death = (await _run_rules(
+        monkeypatch,
+        rule_ids=("LX0609-04-02-06",),
+        tables={
+            "inpat_registration": [],
+            "death_record": [],
+            "death_discussion": [],
+            "admission_record": [{"document_id": "A1", "document_status": "正常", "admission_datetime": _ts(0), "record_content": "入院记录"}],
+            "discharge_record": [{"document_id": "D1", "document_status": "正常", "document_title": "出院记录", "discharge_time": _ts(190237), "record_content": "出院情况：:转归未知，今日出院。出院医嘱：:定期复查。"}],
+        },
+        scopes={
+            "inpat_registration": _unknown_scope("empty_unconfirmed", 0),
+            "death_record": _unknown_scope("empty_unconfirmed", 0),
+            "death_discussion": _unknown_scope("empty_unconfirmed", 0),
+            "admission_record": _unknown_scope("available", 1),
+            "discharge_record": _unknown_scope("available", 1),
+        },
+    ))["LX0609-04-02-06"]
+    assert (res_death["status"], res_death["reason_code"]) == ("data_gap", "source_readiness_unproven")
+
+    #    1b) 仅自由文本出院情况且无模型时仍 fail-closed 保留 source_readiness_unproven（严禁自由文本正则快放行）
+    res_death_free_text = (await _run_rules(
         monkeypatch,
         rule_ids=("LX0609-04-02-06",),
         tables={
@@ -983,7 +1005,28 @@ async def test_p1_death_fail_closed_discharge_med_rx01_and_dual_role_readback(mo
             "discharge_record": _unknown_scope("available", 1),
         },
     ))["LX0609-04-02-06"]
-    assert (res_death["status"], res_death["reason_code"]) == ("data_gap", "source_readiness_unproven")
+    assert (res_death_free_text["status"], res_death_free_text["reason_code"]) == ("data_gap", "source_readiness_unproven")
+
+    #    1c) 权威结构化转归列明确为「好转」且同次住院入/出院记录完整一致 -> 允许安全判 not_applicable
+    res_death_alive = (await _run_rules(
+        monkeypatch,
+        rule_ids=("LX0609-04-02-06",),
+        tables={
+            "inpat_registration": [],
+            "death_record": [],
+            "death_discussion": [],
+            "admission_record": [{"document_id": "A1", "document_status": "正常", "admission_datetime": _ts(0), "record_content": "入院记录"}],
+            "discharge_record": [{"document_id": "D1", "document_status": "正常", "document_title": "出院记录", "discharge_time": _ts(190237), "condition_transform": "好转", "record_content": "出院情况：:患者好转。出院医嘱：:定期复查。"}],
+        },
+        scopes={
+            "inpat_registration": _unknown_scope("empty_unconfirmed", 0),
+            "death_record": _unknown_scope("empty_unconfirmed", 0),
+            "death_discussion": _unknown_scope("empty_unconfirmed", 0),
+            "admission_record": _unknown_scope("available", 1),
+            "discharge_record": _unknown_scope("available", 1),
+        },
+    ))["LX0609-04-02-06"]
+    assert (res_death_alive["status"], res_death_alive["reason_code"]) == ("not_applicable", "trigger_absent_complete")
 
     # 2. 08-01-02：RX01 正式处方接入后，漏写处方药物应明确指出药名；无正式处方时不得凭空判无需带药
     rx_tables = {
