@@ -147,7 +147,7 @@ _EMERGENCY_FACT_TYPES = frozenset(
     }
 )
 _PRESENT_STATES = frozenset({"present", "performed", "confirmed", "available"})
-_LOCAL_ANESTHESIA_VALUES = frozenset({"局麻", "局部麻醉", "表面麻醉", "局部浸润麻醉", "局部浸润"})
+_LOCAL_ANESTHESIA_VALUES = frozenset({"局麻", "局部麻醉", "表面麻醉", "浸润麻醉", "局部浸润麻醉", "局部浸润"})
 _ANESTHESIA_METHOD_LABEL_PATTERN = re.compile(
     r"麻醉方式\s*[：:]\s*([^\s，,；;。]{1,32})"
 )
@@ -588,9 +588,19 @@ def _typed_anesthesia_trigger(
             formal_rows = tuple(materials.rows("surgery_record"))
         except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
             formal_rows = ()
-        methods = {_clean(row.get("anesthesia_method")) for row in formal_rows if _clean(row.get("anesthesia_method"))}
+        methods = {
+            method
+            for row in formal_rows
+            if (method := _clean(row.get("anesthesia_method")))
+            and not _STRUCTURED_ABSENT_VALUE_PATTERN.fullmatch(method)
+        }
         if len(methods) == 1:
             candidates.append(("present", next(iter(methods)), "surgery_record"))
+        elif len(methods) > 1:
+            local_flags = {_is_local_anesthesia_method(m) for m in methods}
+            if len(local_flags) > 1:
+                return "unknown", "", "surgery_record"
+            candidates.append(("present", next(iter(sorted(methods))), "surgery_record"))
         elif formal_rows and not methods and _typed_observation_state(snapshot, "anesthesia_record") == "empty":
             return "unknown", "", "surgery_record"
         # 麻醉记录本身存在即可证明实施过麻醉；其结构化方式字段可作为
@@ -604,23 +614,44 @@ def _typed_anesthesia_trigger(
             structured_method = _clean(
                 row.get("anesthesia_method") or row.get("method")
             )
-            if structured_method:
-                anesthesia_record_methods.add(structured_method)
-                continue
+            if structured_method and _STRUCTURED_ABSENT_VALUE_PATTERN.fullmatch(structured_method):
+                structured_method = ""
             labeled_methods = {
                 _clean(value)
                 for value in _ANESTHESIA_METHOD_LABEL_PATTERN.findall(
                     _clean(row.get("record_content"))
                 )
-                if _clean(value) not in {"无", "未填", "未知", "-"}
+                if _clean(value) and not _STRUCTURED_ABSENT_VALUE_PATTERN.fullmatch(_clean(value))
             }
+            if structured_method:
+                # 若麻醉单结构化方式与正文显式“麻醉方式：”在局麻/非局麻上互斥，
+                # 保留已实施麻醉事实但清空可信方式，触发 anesthesia_method_unavailable（data_gap）。
+                if labeled_methods and len(
+                    {_is_local_anesthesia_method(m) for m in (structured_method, *labeled_methods)}
+                ) > 1:
+                    return "present", "", "anesthesia_record"
+                anesthesia_record_methods.add(structured_method)
+                continue
             if len(labeled_methods) == 1:
                 anesthesia_record_methods.update(labeled_methods)
+            elif len(labeled_methods) > 1:
+                if len({_is_local_anesthesia_method(m) for m in labeled_methods}) > 1:
+                    return "present", "", "anesthesia_record"
         if len(anesthesia_record_methods) == 1:
             candidates.append(
                 (
                     "present",
                     next(iter(anesthesia_record_methods)),
+                    "anesthesia_record",
+                )
+            )
+        elif len(anesthesia_record_methods) > 1:
+            if len({_is_local_anesthesia_method(m) for m in anesthesia_record_methods}) > 1:
+                return "unknown", "", "anesthesia_record"
+            candidates.append(
+                (
+                    "present",
+                    next(iter(sorted(anesthesia_record_methods))),
                     "anesthesia_record",
                 )
             )
@@ -2485,16 +2516,22 @@ def _sample_confirms_local_anesthetic(
 
 
 def _single_anesthesia_record_method(row: Mapping[str, Any]) -> str:
-    """提取单份麻醉记录单的唯一明确麻醉方式；缺项或冲突返回空串。"""
+    """提取单份麻醉记录单的唯一明确麻醉方式；缺项或局麻/非局麻冲突返回空串。"""
+    structured = ""
     for field in ("anesthesia_method", "method"):
         value = _clean(row.get(field))
         if value and not _STRUCTURED_ABSENT_VALUE_PATTERN.fullmatch(value):
-            return value
+            structured = value
+            break
     labeled = {
         _clean(value)
         for value in _ANESTHESIA_METHOD_LABEL_PATTERN.findall(_clean(row.get("record_content")))
         if _clean(value) and not _STRUCTURED_ABSENT_VALUE_PATTERN.fullmatch(_clean(value))
     }
+    if structured:
+        if labeled and len({_is_local_anesthesia_method(m) for m in (structured, *labeled)}) > 1:
+            return ""
+        return structured
     return next(iter(labeled)) if len(labeled) == 1 else ""
 
 
@@ -2615,6 +2652,11 @@ def _typed_038_session_outcome(
         if not next(iter(local_flags)):
             required.add(index)
     if not required:
+        # 所有手术记录均声明局麻时，若同期麻醉记录单声明非局麻，属于跨表麻醉方式冲突，必须失败关闭。
+        for row in rows:
+            rec_method = _single_anesthesia_record_method(row)
+            if rec_method and not _is_local_anesthesia_method(rec_method):
+                return _SurgeryDocumentOutcome(rule_id, "data_gap", "anesthesia_method_unavailable", "program")
         return _SurgeryDocumentOutcome(rule_id, "not_applicable", "local_anesthesia_exception", "program")
     begins = [_anesthesia_surgery_begin_time(group[0])[0] for group in groups]
     if any(begin is None for begin in begins):
@@ -2624,6 +2666,13 @@ def _typed_038_session_outcome(
         begin, time_conflict = _anesthesia_surgery_begin_time(row)
         if time_conflict:
             return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
+        # 麻醉单自身结构化与正文方式冲突时直接失败关闭。
+        raw_struct_method = _clean(row.get("anesthesia_method") or row.get("method"))
+        if raw_struct_method and _STRUCTURED_ABSENT_VALUE_PATTERN.fullmatch(raw_struct_method):
+            raw_struct_method = ""
+        record_method = _single_anesthesia_record_method(row)
+        if raw_struct_method and not record_method:
+            return _SurgeryDocumentOutcome(rule_id, "data_gap", "anesthesia_method_unavailable", "program")
         candidates: set[int] = set()
         for index, group in enumerate(groups):
             business_match = any(
@@ -2642,6 +2691,9 @@ def _typed_038_session_outcome(
             if business_match or time_match:
                 if material_review_active() and all(_anesthesia_conflicts_with_procedure(item, row) for item in group):
                     return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
+                # 同一台次手术记录与麻醉单的局麻/非局麻声明相悖时失败关闭，绝不误判。
+                if record_method and _is_local_anesthesia_method(record_method) != (index not in required):
+                    return _SurgeryDocumentOutcome(rule_id, "data_gap", "anesthesia_method_unavailable", "program")
                 candidates.add(index)
         if len(candidates) == 1:
             covered.update(candidates)
@@ -2762,6 +2814,18 @@ def _typed_terminal_outcome(
                 )
                 if multi_outcome is not None:
                     return multi_outcome
+        if not material_review_active() and materials is not None:
+            try:
+                single_procedures = tuple(materials.rows("surgery_record"))
+                single_anesthetics = tuple(materials.rows("anesthesia_record"))
+            except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable):
+                single_procedures, single_anesthetics = (), ()
+            if (
+                len(single_procedures) == 1
+                and len(single_anesthetics) == 1
+                and _anesthesia_conflicts_with_procedure(single_procedures[0], single_anesthetics[0])
+            ):
+                return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
         session_outcome = _typed_038_session_outcome(materials)
         if session_outcome is not None:
             return session_outcome

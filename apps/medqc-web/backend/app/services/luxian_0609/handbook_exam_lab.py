@@ -22,7 +22,13 @@ from .evidence_material import (
     Luxian0609EvidenceMaterialStore,
 )
 from .evidence_snapshot import Luxian0609EvidenceSnapshot, SourceCompleteness
-from .exam_order_linkage import resolve_exam_master_order_ids, sample_exam_groups
+from .exam_order_linkage import (
+    normalize_composite_exam_id,
+    resolve_exam_master_order_ids,
+    sample_exam_groups,
+    scope_coordinates_conflict,
+)
+from .structured_field_conflict import detect_document_structured_conflicts
 from .exam_report_identity import (
     DOCUMENT_STATUS_FIELDS, FINAL_REPORT_STATES, IMAGING_PATTERN,
     clean, conflicting_order_label, imaging_link_conflict, is_formal_audited_report_status,
@@ -106,6 +112,9 @@ _NON_TARGET_REPORT_STATUSES = frozenset({"formal_report", "pending_or_unavailabl
 
 
 def course_text(row: Mapping[str, Any]) -> str:
+    # 结构化栏目与正文显式同名栏目实质冲突时拒绝静默拼接，交由调用方按缺口处理。
+    if detect_document_structured_conflicts("first_course_record", row):
+        return ""
     return "\n".join(dict.fromkeys(clean(row.get(field)) for field in _COURSE_FIELDS if clean(row.get(field))))
 
 
@@ -247,7 +256,7 @@ def extract_exam_report_fact(ref: str, row: Mapping[str, Any], *, imaging: bool 
         for field in DOCUMENT_STATUS_FIELDS
         if clean(row.get(field))
     )
-    excluded = bool(_EXCLUDED.search(" ".join(all_statuses)))
+    excluded = bool(_EXCLUDED.search(" ".join(all_statuses))) or bool(clean(row.get("canceled_datetime")))
     pending = any(s in _PENDING_REPORT_STATES for s in doc_statuses) or has_pending_body_clause(row)
     has_body = any(
         substantive_report_value(value)
@@ -501,7 +510,8 @@ def _build_family_events(
     else:
         for destination, source in ((masters, master_key), (reports, report_key)):
             for ref, row in sources[source].rows:
-                destination.setdefault(clean(row.get(business_key)) or f"missing:{ref}", []).append((ref, row))
+                raw_key = normalize_composite_exam_id(row.get(business_key)) if family == "exam" else clean(row.get(business_key))
+                destination.setdefault(raw_key or f"missing:{ref}", []).append((ref, row))
     used_orders: set[str] = set()
     order_event_keys: dict[str, set[str]] = {}
     events: list[HandbookEvent] = []
@@ -541,6 +551,13 @@ def _build_family_events(
         for _, row in linkage_rows:
             if family == "exam":
                 ids = resolve_exam_master_order_ids(row, known_order_ids=tuple(orders))
+                safe_ids: list[str] = []
+                for oid in ids:
+                    if any(scope_coordinates_conflict(row, order_row) for _, order_row in orders[oid]):
+                        unresolved = True
+                    else:
+                        safe_ids.append(oid)
+                ids = tuple(safe_ids)
             else:
                 order_id = clean(row.get("order_id"))
                 ids = (order_id,) if order_id and order_id in orders else ()

@@ -350,4 +350,4 @@ def effective_surgery_level(row: Mapping[str, Any]) -> str:
     classification = classify_surgery_row(row)
     if classification is not None:
         return classification.effective_level if classification.is_surgery else ""
-    return normalize_surgery_level(row.get("surgical_level"))
+    return normalize_surgery_level(row.get("surgical_level") or row.get("surgery_level"))
