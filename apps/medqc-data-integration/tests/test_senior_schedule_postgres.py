@@ -14,14 +14,15 @@ from medqc_ingest.control.daily_followup import DailyFiles, DailyFollowups
 from medqc_ingest.control.models import Actor
 from medqc_ingest.control.pipeline import PipelineBinding, PipelineExecutor
 from medqc_ingest.control.postgres import PostgresJobRepository
+from medqc_ingest.control.primary_pilot import PilotBinding
 from medqc_ingest.control.profiles import ProfileCatalog
 from medqc_ingest.control.runner import JobRunner
 from medqc_ingest.control.scheduler import Scheduler
 
 
 def test_real_publish_and_index_removal_reconcile_existing_senior_rows(installed, tmp_path):  # noqa: F811
-    binding, _ = installed
-    binding.enabled = True
+    db, _ = installed
+    binding = PilotBinding(True, "synthetic-senior", {}, (), db.source, db.ingest, db.cdm)
     _sql(
         binding.cdm, (ROOT / "candidate_setup/clinical-daily-dual-isolated.sql").read_text("utf-8")
     )
