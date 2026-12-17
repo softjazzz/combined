@@ -60,7 +60,7 @@ def synthetic_pg(tmp_path_factory):
     )
     with (data / "postgresql.conf").open("a", encoding="utf-8") as config:
         config.write(
-            f"\nlisten_addresses='127.0.0.1'\nport={PORT}\ncluster_name='delivery_synthetic'\n"
+            f"\nlisten_addresses='127.0.0.1'\nunix_socket_directories=''\nport={PORT}\ncluster_name='delivery_synthetic'\n"
         )
     command(["pg_ctl.exe", "-D", str(data), "-l", str(folder / "server.log"), "-w", "start"])
     try:
