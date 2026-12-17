@@ -86,7 +86,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          persist-credentials: false
+          sparse-checkout: apps/medqc-data-integration
+      - name: Remove checkout authentication before tests
+        run: git config --local --unset-all http.https://github.com/.extraheader
       - uses: actions/setup-python@v5
         with:
           python-version: '3.10'
