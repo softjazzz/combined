@@ -295,7 +295,7 @@ _REF_ID = r"[FXLOQ]\d{2,}(?![A-Za-z0-9_]|\.\d)"
 _REF_LIST = rf"{_REF_ID}(?:(?:\s*[,，、;；]\s*|\s+){_REF_ID})*"
 _REF_LABEL = r"(?:(?:证据|引用|事实)(?:编号|ID)?|fact_ids?)\s*[:：=]?\s*"
 _INTERNAL = re.compile(
-    rf"(?:{_REF_LABEL})?[\[【（(]\s*(?:{_REF_LABEL})?{_REF_LIST}\s*[\]】）)]"
+    rf"(?:{_REF_LABEL})?[\[【（(]\s*(?:{_REF_LABEL})?{_REF_LIST}(?:\s*[:：][^\]】）)\n]{{1,48}})?(?:\s*[;；,，]\s*{_REF_LIST}(?:\s*[:：][^\]】）)\n]{{1,48}})?)*\s*[\]】）)]"
     rf"|{_REF_LABEL}{_REF_LIST}"
     rf"|(?:引文见|证据见|来源见)\s*{_REF_LIST}[。.]?"
     rf"|(?P<keep>记录见|原文见|文书见|详见|参见)\s*{_REF_LIST}"
@@ -322,7 +322,7 @@ _CLOCK_DATE_BEFORE = re.compile(r"(?:日期|入院|出院|截至|于|自)\s*[:�
 _CLOCK_NON_DATE_AFTER = re.compile(r"^\s*(?:[分级片支粒次周]|mmHg|%)", re.I)
 _QUANTITY = re.compile(
     r"(?P<op>[<>]=?|[≥≤])?\s*(?P<value>(?:(?<![\d.])[-+])?\d+(?:\.\d+)?(?:/\d+(?:\.\d+)?)?)\s*"
-    r"(?P<unit>(?:[×*xX]10(?:[\^~～]?\d+|[⁰¹²³⁴⁵⁶⁷⁸⁹]+)(?:/[a-zA-Zμµ]+)*|[a-zA-Zμµ]+(?:/[a-zA-Zμµ]+)*|%|％|℃|°C|毫克|微克|克|毫升|升|千克|片(?!段)|支|粒|分|小时|天|次|岁|级|度|单位))?"
+    r"(?P<unit>(?:[×*xX]{1,2}10(?:[\^~～]?\d+|[⁰¹²³⁴⁵⁶⁷⁸⁹]+)(?:/[a-zA-Zμµ]+)*|/[a-zA-Zμµ]+|[a-zA-Zμµ]+(?:/[a-zA-Zμµ]+)*|%|％|℃|°C|摄氏度|毫克|微克|克|毫升|升|千克|片(?!段)|支|粒|分|小时|天|次|岁|级|度|单位))?"
 )
 _REF_RANGE_PREFIX = re.compile(
     r"参考(?:值|范围)?\s*(?:[:：=为]?\s*(?:[-+]?\d+(?:\.\d+)?\s*[-~～–—至]\s*)?)?$"
@@ -417,8 +417,13 @@ def _matches_clock(clock, times):
     )
 
 
+_HISTORICAL_CONSULT_ATTR = re.compile(
+    r"(?:(?:会诊(?:意见|记录|查房)?|报告)(?:[：:]|[^。！？\n]{0,40}(?:曾|已|指出|认为|建议))|(?:科|医师|外院)曾)"
+)
+
+
 def has_directive(text: str) -> bool:
-    """正文、题面和旧稿统一检查，区分命令性治疗指令与中性临床提问。"""
+    """正文、题面和旧稿统一检查，区分命令性治疗指令、中性临床提问与明确归属的历史会诊意见转述。"""
     stripped = _INVISIBLE.sub("", text)
     compact = _normalized(clean_text(_COORDINATE_TAG.sub("", stripped)))
     for match in _DIRECTIVE.finditer(compact):
@@ -427,6 +432,10 @@ def has_directive(text: str) -> bool:
             continue
         if match[0] == "应立即":
             return True
+        sent_start = max((compact.rfind(sep, 0, match.start()) for sep in "。！？\n"), default=-1) + 1
+        sent_prefix = compact[sent_start : match.start()]
+        if _HISTORICAL_CONSULT_ATTR.search(sent_prefix) or sent_prefix.endswith("曾"):
+            continue
         mid = match.group("mid") or match.group("mid2") or ""
         if _QUESTION_MID.search(mid):
             continue
@@ -555,7 +564,11 @@ def _strip_drug_tags(name: object) -> str:
 
 
 _UNIT_CASE_NORMALIZERS = (
-    (re.compile(r"^[sS]$"), "s"),
+    (re.compile(r"^(?:[sS]|sec|秒)$", re.I), "s"),
+    (re.compile(r"^(?:°C|摄氏度)$", re.I), "℃"),
+    (re.compile(r"^[mM][lL]/min$", re.I), "mL/min"),
+    (re.compile(r"^/lp$", re.I), "/LP"),
+    (re.compile(r"^/hp$", re.I), "/HP"),
     (re.compile(r"^[gG]/[lL]$"), "g/L"),
     (re.compile(r"^[mM][gG]/[lL]$"), "mg/L"),
     (re.compile(r"^[nN][gG]/[mM][lL]$"), "ng/mL"),
@@ -591,12 +604,13 @@ _CLINICAL_ALIAS_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"rbc", "红细胞", "红细胞计数"}),
     frozenset({"hct", "红细胞比容", "红细胞压积"}),
     frozenset({"plt", "血小板", "血小板计数"}),
-    frozenset({"neut%", "neu%", "中性粒细胞百分比", "中性粒细胞比率", "中性粒百分比"}),
-    frozenset({"neut", "neu", "中性粒细胞绝对值", "中性粒细胞计数"}),
-    frozenset({"lym%", "淋巴细胞百分比", "淋巴细胞比率"}),
+    frozenset({"neut%", "neu%", "中性粒细胞百分比", "中性粒细胞百分数", "中性粒细胞比率", "中性粒百分比"}),
+    frozenset({"neut", "neu", "中性粒细胞绝对值", "中性粒细胞绝对数", "中性粒细胞计数"}),
+    frozenset({"lym%", "淋巴细胞百分比", "淋巴细胞百分数", "淋巴细胞比率"}),
     frozenset({"lac", "乳酸", "全血乳酸", "血乳酸"}),
     frozenset({"glu", "血糖", "空腹血糖", "随机血糖"}),
-    frozenset({"d-dimer", "ddimer", "d二聚体", "d-二聚体", "血浆d-二聚体"}),
+    frozenset({"d-dimer", "ddimer", "d-d", "d二聚体", "d-二聚体", "血浆d-二聚体"}),
+    frozenset({"fdp", "纤维蛋白原降解产物", "纤维蛋白降解产物", "纤维蛋白(原)降解产物", "纤维蛋白（原）降解产物"}),
     frozenset({"pct", "降钙素原"}),
     frozenset({"crp", "c反应蛋白", "超敏c反应蛋白", "hs-crp"}),
     frozenset({"crea", "cr", "scr", "肌酐", "血肌酐"}),
@@ -607,8 +621,13 @@ _CLINICAL_ALIAS_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"ast", "谷草转氨酶", "天冬氨酸氨基转移酶"}),
     frozenset({"tbil", "总胆红素"}),
     frozenset({"dbil", "直接胆红素"}),
-    frozenset({"spo2", "血氧饱和度", "指脉氧", "氧饱和度"}),
+    frozenset({"spo2", "血氧饱和度", "指脉氧", "氧饱和度", "血氧"}),
     frozenset({"fio2", "吸氧浓度"}),
+    frozenset({"bp", "血压"}),
+    frozenset({"体温", "发热"}),
+    frozenset({"nihss", "nihss评分"}),
+    frozenset({"mrs", "mrs评分", "发病前mrs", "发病前mrs评分", "入院mrs", "入院mrs评分"}),
+    frozenset({"gcs", "gcs评分"}),
     frozenset({"ph", "酸碱度"}),
     frozenset({"pco2", "二氧化碳分压"}),
     frozenset({"po2", "氧分压"}),
@@ -619,6 +638,7 @@ _CLINICAL_ALIAS_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"ca", "ca2+", "血钙", "钙"}),
     frozenset({"mg", "血镁", "镁"}),
     frozenset({"pt", "凝血酶原时间"}),
+    frozenset({"pta", "凝血酶原活动度"}),
     frozenset({"aptt", "活化部分凝血活酶时间"}),
     frozenset({"inr", "国际标准化比值"}),
     frozenset({"fib", "fg", "纤维蛋白原"}),
@@ -628,7 +648,7 @@ _CLINICAL_ALIAS_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"ctni", "tni", "肌钙蛋白i"}),
     frozenset({"ctnt", "tnt", "肌钙蛋白t"}),
     frozenset({"hba1c", "糖化血红蛋白"}),
-    frozenset({"egfr", "估算肾小球滤过率"}),
+    frozenset({"egfr", "估算肾小球滤过率", "肾小球滤过率", "肾小球滤过率估算"}),
     frozenset({"cea", "癌胚抗原"}),
     frozenset({"cyfra21-1", "cyfra211", "细胞角蛋白19片段", "非小细胞肺癌相关抗原"}),
     frozenset({"ca15-3", "ca153", "糖类抗原15-3", "糖类抗原ca15-3", "癌抗原15-3"}),
@@ -659,7 +679,7 @@ def _unit(value):
     # 毫克与克等不做换算，避免同数不同单位被放行；仅统一科学计数法与容积/标准单位大小写变体。
     u = (value or "").replace("µ", "μ").replace("％", "%").replace("ℓ", "L")
     u = re.sub(
-        r"[×*xX]10(?:[\^~～](\d+)|([⁰¹²³⁴⁵⁶⁷⁸⁹]+))",
+        r"[×*xX]{1,2}\s*10\s*(?:[\^~～]?(\d+)|([⁰¹²³⁴⁵⁶⁷⁸⁹]+))",
         lambda m: f"×10^{m.group(1) or m.group(2).translate(_SUPERSCRIPT_DIGITS)}",
         u,
     )
@@ -676,10 +696,13 @@ def _alias_group(name: str) -> int | None:
     low = name.lstrip("*＊").lower()
     if low in _CLINICAL_ALIAS_MAP:
         return _CLINICAL_ALIAS_MAP[low]
-    # 剥离末尾“测定/检测”再查标准表（如“*全血乳酸测定”→“全血乳酸”）。
+    # 剥离末尾“测定/检测”与医院常见连接横杠（如“*C—反应蛋白测定”→“c反应蛋白”）再查标准表。
     trimmed = _LAB_HEADER_SUFFIX.sub("", low)
     if trimmed != low and trimmed in _CLINICAL_ALIAS_MAP:
         return _CLINICAL_ALIAS_MAP[trimmed]
+    nodash = re.sub(r"[-—–－]+", "", trimmed)
+    if nodash != trimmed and nodash in _CLINICAL_ALIAS_MAP:
+        return _CLINICAL_ALIAS_MAP[nodash]
     return None
 
 
@@ -744,14 +767,17 @@ def _measure(match):
 
 
 def _subject(prefix: str) -> str:
+    # 先剥离紧贴数值前的末尾冒号/等号，避免“NIHSS评分：2分”或“血压：153/71mmHg”因末尾冒号把项目名切空。
+    trimmed = re.sub(r"[:：=\s]+$", "", prefix)
     subject = re.split(
         r"[→，,；。×*：:]|(?:显示|提示|记录|报告|查见|可见|术区见|复查|使用|予以|给予|在用|转述|"
-        r"CT示|MRI示|超声示|胸片示|示|见|核对|复核|确认|比较|评估|讨论|建议|同日|与|及|和)",
-        prefix,
+        r"CT示|MRI示|超声示|胸片示|示|见|核对|复核|确认|比较|评估|讨论|建议|同日|与|及|(?<!饱)和|余|因|另)",
+        trimmed,
     )[-1]
     subject = _normalized(subject).strip("（）() ")
     subject = re.sub(
-        r"(?:[：:=为约至达是由均都仍]|剂量|测值|结果|峰值|均值|降至|升至|下降|升高|偏高|偏低|偏少|偏多|测得|恢复至?|改善至?|"
+        r"(?:[：:=为约至达是由均都仍曾]|剂量|测值|结果|峰值|均值|上升到|上升至|升到|升至|下降到|下降至|降到|降至|"
+        r"下降|升高|偏高|偏低|偏少|偏多|测得|测定|恢复至?|改善至?|"
         r"(?:明显|显著|轻度|重度|持续|仍)?(?:升高|偏高|增高|降低|偏低|下降|呈|异常)|"
         r"(?:维持|稳定|保持|相当|近似|接近)于)+$",
         "",
@@ -762,7 +788,7 @@ def _subject(prefix: str) -> str:
 
 def _canonical_subject(name: str) -> str:
     return re.sub(
-        r"^(?:患者|本人|查体|复查|入院|同期|术区|全腹部|胸部|双上下肢|双上肢|双下肢|左上肢|右上肢|左下肢|右下肢|双侧|左侧|右侧)+",
+        r"^(?:治疗后|处理后|抢救后|复查后|停药后|患者|本人|查体|复查|测定|入院时?|出院时?|术前|术后|同期|术区|全腹部|胸部|双上下肢|双上肢|双下肢|左上肢|右上肢|左下肢|右下肢|双侧|左侧|右侧|此次|本次)+",
         "",
         name,
     ) or name
@@ -831,11 +857,15 @@ def _supports(claim, prefix, ref, clocks, *, raw_before: str = "", is_ref_bound:
         if "dose" in row and _FREQ_PREFIX.search(raw_before):
             freq = str(row.get("frequency") or "").strip().lower()
             return bool(freq) and f"q{claim[0].strip()}".lower() == freq
-        if not _named(prefix, ref):
-            return False
         value = str(row.get("dose", row.get("value", "")))
         measure = _QUANTITY.fullmatch(f"{value} {row['unit']}".strip())
-        return measure and _measure(measure) == _measure(claim)
+        if measure is not None:
+            if not _named(prefix, ref):
+                return False
+            return _measure(measure) == _measure(claim)
+        # 复合描述性/半定量检验行（如“白细胞>25/LP,上皮细胞10-25/LP”“革兰阴性杆菌3+”）回落到同行原文逐项核验。
+        if "dose" in row:
+            return False
     # 文书中的两项数值也不能跨项目或跨时点借用。只在同一时点短句中找所声称的项目和数字。
     all_ref_clocks = _find_clocks(ref.original)
     has_ref_date = any(_clock_has_date(c) for c in all_ref_clocks)
@@ -866,6 +896,11 @@ def _supports(claim, prefix, ref, clocks, *, raw_before: str = "", is_ref_bound:
             if not prefix or (
                 (ref.kind == "exams" and not source_name and prefix in _normalized(ref.original))
                 or (claim["unit"] == "岁" and not source_name and not re.search(r"父|母|兄|弟|姐|妹|子女|家属", prefix))
+                or (
+                    _unit(claim["unit"]) == "mmHg"
+                    and prefix in {"入院", "入院时", "出院", "术前", "术后", "基线"}
+                    and _alias_group(source_name) == _alias_group("bp")
+                )
                 or _subjects_compatible(prefix, source_name, header=clause_header)
                 or (source_name in {"最高", "最低"} and prefix.startswith(source_name) and "体温" in prefix and "发热" in ref.original)
             ):
@@ -960,17 +995,56 @@ _STRUCTURED_STATE = re.compile(
 _EXCERPT_BOUNDARY = set("。；;！？!?\n，,：:（）()\"' ")
 
 
+_COMPARISON_DATE_BEFORE = re.compile(r"(?:与|较|对比|相比于|较前|前片|旧片)\s*$")
+_START_DATE_BEFORE = re.compile(r"自\s*$")
+_LIST_INDEX_AFTER = re.compile(r"^[、．]|\.(?=[\u4e00-\u9fff])")
+
+
+def _split_multi_date_subclause(sub: str) -> list[str]:
+    """同分句出现多个独立事件日期（如“proBNP由2026-07-30 5170升至2026-07-31 19511”）时按日期切分为相邻子段，
+    让每个数值只绑定其紧邻的日期时钟，避免强求单条引用同时具备两个日期。"""
+    date_clocks = [c for c in _find_clocks(sub) if _clock_has_date(c)]
+    event_clocks = [c for c in date_clocks if not _COMPARISON_DATE_BEFORE.search(sub[: c.start()])]
+    if len(event_clocks) <= 1:
+        return [sub]
+    # 仅在相邻日期之间存在实测数值时切分，保留“2026-07-31至2026-08-04持续...”类纯区间句。
+    cuts = [0]
+    for prev_c, next_c in zip(event_clocks, event_clocks[1:]):
+        between = sub[prev_c.end() : next_c.start()]
+        if _QUANTITY.search(between):
+            cuts.append(next_c.start())
+    if len(cuts) == 1:
+        return [sub]
+    cuts.append(len(sub))
+    return [sub[a:b] for a, b in zip(cuts, cuts[1:]) if sub[a:b].strip()]
+
+
 def _iter_timed_clauses_with_origin(text: str):
     """同一句内逗号分隔的子句继承前置日期/时刻；同时返回子句自身是否显式写有时钟。"""
-    for sentence in _SENTENCE_BREAK.split(text):
+    # 保护条列序号（如“1、食管裂孔疝 2、胃炎 3、胃底息肉”）不被顿号切到前一项末尾变成孤立数值。
+    protected = re.sub(r"(?<=[\s：:；;，,。！？!?）)])(\d{1,2})、", r"\1．", text)
+    protected = re.sub(r"^(\d{1,2})、", r"\1．", protected)
+    for sentence in _SENTENCE_BREAK.split(protected):
         prior_clocks = []
-        for sub in _SUB_CLAUSE.split(sentence):
-            own_clocks = _find_clocks(sub)
-            clocks = own_clocks or prior_clocks
-            plain = _strip_clocks(sub)
-            if clocks:
-                prior_clocks = clocks
-            yield plain, clocks, own_clocks
+        for raw_sub in _SUB_CLAUSE.split(sentence):
+            for sub in _split_multi_date_subclause(raw_sub):
+                raw_clocks = _find_clocks(sub)
+                # “与/较 2025-07-07 片相比”中的前片对照日期不作为本条结果的事件日期锁死 same_time。
+                own_clocks = [
+                    c for c in raw_clocks
+                    if not (_clock_has_date(c) and _COMPARISON_DATE_BEFORE.search(sub[: c.start()]))
+                ]
+                clocks = own_clocks or prior_clocks
+                plain = _strip_clocks(sub)
+                # “自YYYY-MM-DD在用”表示起始日期，不向后续逗号子句（如其他日期的检验值）跨句继承。
+                is_start_date_only = bool(own_clocks) and all(
+                    _START_DATE_BEFORE.search(sub[: c.start()]) for c in own_clocks
+                )
+                if own_clocks and not is_start_date_only:
+                    prior_clocks = own_clocks
+                elif is_start_date_only:
+                    prior_clocks = []
+                yield plain, clocks, own_clocks
 
 
 def _iter_timed_clauses(text: str):
@@ -1160,6 +1234,19 @@ def _clause_issues(text, refs, add):
         last_primary_end = 0
         for measure in matches:
             raw_before = plain[: measure.start()]
+            raw_after = plain[measure.end() :]
+            # 跳过条列序号（如“1、食管裂孔疝 2、胃炎 3、胃底息肉”），避免将列表编号当成检验数值。
+            if (
+                not measure["unit"]
+                and not measure["op"]
+                and _LIST_INDEX_AFTER.match(raw_after)
+                and (
+                    not raw_before.strip()
+                    or raw_before[-1] in "：:；;，,。！？!?（）() \t\u3000"
+                    or measure.group(0)[0].isspace()
+                )
+            ):
+                continue
             # 跳过诊断编码与检验/分期标识内嵌数字（如 L20、F32、CA15-3、CYFRA21-1、HE4、细胞角蛋白19片段、cT4N0M1b）。
             if (_ICD_PREFIX.search(raw_before) and not measure["unit"] and not measure["op"]) or _is_embedded_marker_digit(plain, measure):
                 continue
@@ -1174,6 +1261,13 @@ def _clause_issues(text, refs, add):
                 prefix = last_primary_subject
             else:
                 prefix = _subject(raw_before)
+            # 跨日期切分出的第二子段（如“proBNP由2026-07-30 5170升至|2026-07-31 19511”），
+            # 若本段前缀为空或仅为趋势连接词，继承前一段主项目名（如 proBNP）。
+            if not is_ref_bound and not prefix and prior_subject and _TREND_CONNECTOR.search(raw_before.strip()):
+                prefix = prior_subject
+            # 若本段前缀为空但前一段刚校验过同项目且紧接“升至/降至/至”（如“由 5170 升至”），也继承。
+            if not is_ref_bound and not prefix and prior_subject and not raw_before.strip():
+                prefix = prior_subject
             m_refs = [
                 ref
                 for ref in measure_candidates
@@ -1232,8 +1326,13 @@ def _state_evidence(ref):
         return
     item = row.get("item_name") or row.get("item_code") or row.get("exam_name")
     if item and (value := result_value(str(row.get("value", ref.original)))):
-        yield _normalized(item), value, []
-        return
+        norm_item = _normalized(item)
+        yield norm_item, value, []
+        cleaned_item = _clean_lab_name(item)
+        if cleaned_item and cleaned_item != norm_item:
+            yield cleaned_item, value, []
+        if "exam_name" not in row:
+            return
     for plain, clocks in _timed_clauses(state_clauses(ref.original)):
         if pair := state_pair(plain):
             name, value = pair
@@ -1241,6 +1340,9 @@ def _state_evidence(ref):
                 name = _normalized(row["exam_name"])
             if name:
                 yield name, value, clocks
+
+
+_SPECIMEN_PREFIXES = frozenset({"大便", "粪便", "尿", "尿液", "血", "血清", "血浆", "痰", "脑脊液", "胸水", "腹水"})
 
 
 def _state_issues(text, refs):
@@ -1265,12 +1367,22 @@ def _state_issues(text, refs):
                     and len(name) >= 3
                     and subject.startswith(name)
                 )
+                prefix_part = name[: -len(subject)] if (name and subject and name.endswith(subject)) else ""
+                item_clean = _normalized(str((ref.row or {}).get("item_name") or "")).lstrip("*＊")
+                is_structured_lab_without_specimen = (
+                    bool(ref.row)
+                    and "value" in ref.row
+                    and not item_clean.startswith(tuple(_SPECIMEN_PREFIXES))
+                )
                 result_suffix_ok = (
                     name
                     and subject
                     and len(subject) >= 2
                     and name.endswith(subject)
-                    and name[: -len(subject)] in _normalized(ref.original)
+                    and (
+                        prefix_part in _normalized(ref.original)
+                        or (is_structured_lab_without_specimen and prefix_part in _SPECIMEN_PREFIXES)
+                    )
                 )
                 if not (drug_prefix_ok or result_suffix_ok):
                     continue
@@ -1449,10 +1561,17 @@ def has_unverified_hard_issues(
     return False
 
 
-def _negation_conflict(text, ref):
-    """核对同一主张的否定极性，防止整句引文正确但转述时丢掉‘未’。"""
+_CONDITIONAL_NEG = re.compile(r"^(?:如|若|如果|倘若|一旦|万一)(?:无|未|不)")
+_GENERIC_SYMPTOM_TAIL = re.compile(r"等(?:症状|不适|表现|体征|反应)?$")
+
+
+def _negation_conflict(text, ref, all_refs=()):
+    """核对同一主张的否定极性，防止整句引文正确但转述时丢掉‘未’；排除条件假设句与多引用合法并列。"""
+    combined_other = [r.original for r in all_refs if r is not ref and r.kind != "question"]
     for is_claim_source, value, other in ((False, ref.original, text), (True, text, ref.original)):
         for phrase in _CLAUSE.split(_normalized(value)):
+            if _CONDITIONAL_NEG.search(phrase):
+                continue
             match = _NEGATION.search(phrase)
             if not match:
                 continue
@@ -1461,10 +1580,31 @@ def _negation_conflict(text, ref):
             suffix = re.sub(r"^(?:再|曾|见|诉|出现|明显|有|予|提示|自诉)*", "", phrase[match.end() :])
             if len(suffix) < 2:
                 continue
+            # 若同一句块另有所引临床证据明确支持该否定短语（如一边引“2.高血压？”，另一边引“既往无高血压病史”），
+            # 则属于跨证据并列说明而非曲解单条原文。
+            if is_claim_source and combined_other:
+                if any(
+                    any(_NEGATION.search(op) and suffix in op for op in _CLAUSE.split(_normalized(co)))
+                    for co in combined_other
+                ):
+                    continue
+            if not is_claim_source and combined_other:
+                # 若另有所引临床证据明确记录该阳性事实（如 F022“牙龈出血”与 F046“头颅CT未见出血”并引），不误判冲突。
+                if any(
+                    any(
+                        suffix in op and not _NEGATION.search(op[: op.find(suffix)])
+                        for op in _CLAUSE.split(_normalized(co))
+                    )
+                    for co in combined_other
+                ):
+                    continue
+            allow_short_prefix = len(suffix) <= 3 or bool(_GENERIC_SYMPTOM_TAIL.search(suffix))
             for candidate in _CLAUSE.split(_normalized(other)):
+                if _CONDITIONAL_NEG.search(candidate):
+                    continue
                 index = candidate.find(suffix)
-                if index < 0 and len(candidate) >= 2:
-                    # “未诉胸闷等症状”不能简写成“诉胸闷”。
+                if index < 0 and allow_short_prefix and len(candidate) >= 2:
+                    # “未诉胸闷等症状”不能简写成“诉胸闷”，但避免把“上消化道出血”截成“上消”或“出血”误杀“牙龈出血”。
                     index = candidate.find(suffix[:2])
                 if index >= 0 and not _NEGATION.search(candidate[:index]):
                     return True
@@ -1542,8 +1682,9 @@ def _verify(
             add("citation_unverified", "疑错记录不可作为其他内容的依据", hard=True)
         else:
             refs.append(ref)
-            if ref.kind != "question" and _negation_conflict(text, ref):
-                add("citation_unverified", "句中否定含义与原文不符", hard=True)
+    for ref in refs:
+        if ref.kind != "question" and _negation_conflict(text, ref, all_refs=refs):
+            add("citation_unverified", "句中否定含义与原文不符", hard=True)
     clinical_refs = [ref for ref in refs if ref.kind != "question"]
     # R4：医生讨论题面（Qxx）不能充当临床病历证据；临床断言章节的数值、时点、状态与共同词核验彻底排除题面。
     if refs and not clinical_refs and section != "conflict":

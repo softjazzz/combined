@@ -486,3 +486,84 @@ def test_structured_lab_star_prefix_tumor_markers_paren_ref_and_cutoff_title():
         assert "number_unverified" not in out[k]["verification_issues"], (k, out[k])
     assert out["bad_ref"]["review_status"] == "hard_conflict"
     assert out["bad_cutoff"]["review_status"] == "hard_conflict"
+
+
+def test_doctor_review_mdt_false_hard_conflict_closures():
+    from app.services.mdt_material.validation import clean_text, has_directive
+
+    dt1 = datetime(2026, 8, 1, 10, 0, tzinfo=timezone.utc)
+    dt2 = datetime(2026, 8, 4, 10, 0, tzinfo=timezone.utc)
+    doc = (
+        "2026-08-01 电子胃镜：1、食管裂孔疝？2、慢性浅表性胃炎 3、胃底息肉 4、十二指肠球炎。"
+        "SPO2 84%，治疗后患者血氧饱和度上升到96%。"
+        "14:00测定体温38.5摄氏度。"
+        "NIHSS评分：2分，发病前MRS评分：0分，入院MRS评分：2分。"
+        "2.高血压？患者既往无高血压病史，入院BP151/79mmHg。"
+        "患者在溶栓过程中牙龈出血。如无出血加用阿司匹林+氯吡格雷抗血小板聚集。"
+        "继续哌拉西林他唑巴坦抗感染。停用心电监护及抗生素。"
+        "呼吸内科会诊：建议目前暂停明日择期手术,控制血压平稳,氧疗。"
+    )
+    snap = SimpleNamespace(documents=[dict(document_id="D1", content=doc, dt=dt1, aliases=[])])
+
+    def _f(fid, q, d="2026-08-01"):
+        s = doc.index(q)
+        return dict(fact_id=fid, document_id="D1", quote=q, start=s, end=s + len(q), date=d, category="检验")
+
+    facts = [
+        _f("F01", "1、食管裂孔疝？2、慢性浅表性胃炎 3、胃底息肉 4、十二指肠球炎"),
+        _f("F02", "SPO2 84%"),
+        _f("F03", "治疗后患者血氧饱和度上升到96%"),
+        _f("F04", "14:00测定体温38.5摄氏度"),
+        _f("F05", "NIHSS评分：2分，发病前MRS评分：0分，入院MRS评分：2分"),
+        _f("F06", "2.高血压？"),
+        _f("F07", "患者既往无高血压病史，入院BP151/79mmHg"),
+        _f("F08", "患者在溶栓过程中牙龈出血"),
+        _f("F09", "如无出血加用阿司匹林+氯吡格雷抗血小板聚集"),
+        _f("F10", "继续哌拉西林他唑巴坦抗感染"),
+        _f("F11", "停用心电监护及抗生素"),
+        _f("F12", "呼吸内科会诊：建议目前暂停明日择期手术,控制血压平稳,氧疗"),
+    ]
+    sources = SimpleNamespace(
+        labs=[
+            dict(record_id="L1", item_name="中性粒细胞百分数", value="92.6", unit="%", reference_range="40-75", abnormal_indicator="H", report_time=dt1),
+            dict(record_id="L2", item_name="纤维蛋白（原）降解产物测定", value="7.43", unit="μg/mL", reference_range="0-5", abnormal_indicator="H", report_time=dt1),
+            dict(record_id="L3", item_name="肾小球滤过率", value="39", unit="ml/min", reference_range="", abnormal_indicator="", report_time=dt1),
+            dict(record_id="L4", item_name="*C—反应蛋白测定", value="195.9", unit="mg/L", reference_range="0-6", abnormal_indicator="H", report_time=dt1),
+            dict(record_id="L5", item_name="*C—反应蛋白测定", value="72.5", unit="mg/L", reference_range="0-6", abnormal_indicator="H", report_time=dt2),
+            dict(record_id="L6", item_name="一般细菌涂片检查", value="白细胞>25/LP,上皮细胞10-25/LP", unit="", reference_range="", abnormal_indicator="", report_time=dt1),
+            dict(record_id="L7", item_name="涂片细菌结果", value="革兰阴性杆菌3+", unit="", reference_range="", abnormal_indicator="", report_time=dt1),
+            dict(record_id="L8", item_name="*隐血", value="+-", unit="Cell/ul", reference_range="—-阴性（-）", abnormal_indicator="", report_time=dt1),
+        ],
+        exams=[
+            dict(record_id="X1", exam_name="检查报告", conclusion="右心声学造影阳性\nI级（1-9个微泡/帧）\n考虑卵圆孔未闭。", report_time=dt1),
+        ],
+        orders=[],
+    )
+    out = validate_draft(
+        {
+            "list_idx": block("2026-08-01 电子胃镜：1、食管裂孔疝？2、慢性浅表性胃炎 3、胃底息肉 4、十二指肠球炎。", "F01"),
+            "spo2_ok": block("2026-08-01，因氧饱和度84%，处理后血氧升至96%。", "F02", "F03"),
+            "temp_ok": block("2026-08-01，患者发热至38.5℃。", "F04"),
+            "score_ok": block("NIHSS评分2分，发病前MRS 0分、入院MRS 2分。", "F05"),
+            "htn_multi": block("高血压？（既往无高血压病史，入院BP151/79mmHg）", "F06", "F07"),
+            "bleed_cond": block("溶栓过程中出现牙龈出血，随后启动双联抗血小板。", "F08", "F09"),
+            "abx_cont": block("支持依据：哌拉西林他唑巴坦持续用于抗感染。", "F10"),
+            "abx_stop": block("支持感染已控制：2026-08-01 停用心电监护及抗生素。", "F11"),
+            "consult_q": block("2026-08-01 呼吸内科会诊：建议目前暂停明日择期手术，控制血压平稳。", "F12"),
+            "neut_fdp": block("2026-08-01 NEUT% 92.6%，FDP 7.43μg/mL，eGFR 39ml/min。", "L01", "L02", "L03"),
+            "crp_trend": block("CRP由2026-08-01 195.9mg/L降至2026-08-04 72.5mg/L。", "L04", "L05"),
+            "smear_ok": block("2026-08-01 一般细菌涂片：白细胞>25/LP，上皮细胞10-25/LP；革兰阴性杆菌3+。", "L06", "L07"),
+            "urine_ob": block("尿隐血为+-（参考阴性），病历未见复查记录。", "L08"),
+            "pfo_ok": block("右心声学造影阳性I级，考虑卵圆孔未闭。", "X01"),
+        },
+        snapshot=snap,
+        sources=sources,
+        facts=facts,
+        nominations={},
+    )
+    for k, blk in out.items():
+        assert blk["review_status"] != "hard_conflict", (k, blk["verification_issues"], blk["verification_notes"])
+    # 剥离正文内联括号编号注记（如 (L37: 94.00%↓)），且不放松 AI 自主发出的治疗指令拦截
+    assert clean_text("SPO2 84%（L37: 94.00%↓; L38: 77.00mmHg↓）") == "SPO2 84%"
+    assert has_directive("建议立即停用阿司匹林并换用替格瑞洛") is True
+    assert has_directive("呼吸内科会诊曾建议暂停明日择期手术") is False

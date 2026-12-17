@@ -1636,3 +1636,56 @@ def test_pathology_empty_diagnosis_guard_rescue_flow_advice_zhu_and_surgery_dedu
         [{"quote": "嘱：注意休息，低脂饮食，继续口服药物治疗（合成胶囊4粒 po tid，连服1周），门诊我科随访。"}],
     )
     assert len(chk["verified_items"]) == 4 and chk["unverified_items"] == []
+
+
+def test_doctor_review_discharge_safety_guards(case):
+    from datetime import datetime
+    from app.services.discharge_record_gen.draft import (
+        _check_discharge_medication_frequency_risk,
+        _check_stale_invasive_device_in_condition,
+    )
+    from app.services.discharge_record_gen.qwen import build_flash_c_payload
+    from app.services.discharge_record_gen.timeline import verify_advice_items
+
+    # 1. 非肿瘤、未送检病理的普通内科病例（即使 late_diagnosis=True）绝不注入“病理回报状态”
+    case.diagnoses = [
+        dict(diagnosis_type="入院诊断", diagnosis_name="急性前壁心肌梗死", diagnosis_no="1", diagnosis_main="1"),
+        dict(diagnosis_type="出院主要诊断", diagnosis_name="急性前壁心肌梗死", diagnosis_no="1", diagnosis_main="1"),
+    ]
+    case.documents = [d for d in case.documents if d.get("doc_type") != "pathology_exam_report"]
+    draft = prepare(case)
+    assert draft.has_pathology_submission is False
+    payload = build_flash_c_payload(case, draft, identities=(), patient_names=("模拟对象",), staff_names=())
+    assert "病理回报状态" not in payload
+
+    # 2. 过时侵袭性引流管防“带管出院”提醒：>24h 前查房记录的胸管被写进出院情况须发出提醒；24h 内确认则不误报
+    stale_docs = [
+        (datetime(2026, 2, 3, 10, 0), datetime(2026, 2, 3, 10, 0), {"document_type": "senior_course_record", "content": "两根胸腔闭式引流管在位，引流出60ml淡红色液。"}),
+    ]
+    cutoff = datetime(2026, 2, 6, 8, 0)
+    stale_warn = _check_stale_invasive_device_in_condition("查体：两根胸腔闭式引流管在位通畅，引流出淡红色液。", stale_docs, cutoff)
+    assert stale_warn and "带管出院" in stale_warn[0]
+    fresh_docs = [
+        (datetime(2026, 2, 5, 18, 0), datetime(2026, 2, 5, 18, 0), {"document_type": "senior_course_record", "content": "胸腔闭式引流管在位通畅。"}),
+    ]
+    assert _check_stale_invasive_device_in_condition("查体：胸腔闭式引流管在位通畅。", fresh_docs, cutoff) == []
+
+    # 3. 出院带药口服固体制剂误标 St 频次提醒（不篡改锁定处方正文）
+    rx_st = {
+        "availability_status": "available",
+        "prescriptions": [{
+            "items": [
+                {"drug_name": "(JC)富马酸比索洛尔片(5mg*14片)", "route": "口服", "frequency": "St"},
+                {"drug_name": "(拜)阿司匹林肠溶片(100mg*30片)", "route": "口服", "frequency": "Qd"},
+            ]
+        }],
+    }
+    risks = _check_discharge_medication_frequency_risk(rx_st)
+    assert len(risks) == 1 and "富马酸比索洛尔片" in risks[0] and "St" in risks[0]
+
+    # 4. 非条件并列肯定医嘱允许连续子句合法组合（如“注意休息，低脂饮食”）
+    chk2 = verify_advice_items(
+        "注意休息，低脂饮食。继续口服药物治疗（合成胶囊4粒 po tid，连服1周）。门诊我科随访。",
+        [{"quote": "嘱：注意休息，低脂饮食，继续口服药物治疗（合成胶囊4粒 po tid，连服1周），门诊我科随访。"}],
+    )
+    assert len(chk2["verified_items"]) == 3 and chk2["unverified_items"] == []

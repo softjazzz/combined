@@ -553,3 +553,28 @@ def test_p1_embedded_date_consult_aggregation_dx_dedupe_and_rule_punctuation():
     assert "欧阳明珠" not in assembled2["summary"][0]["text"] and "副主任医师" in assembled2["summary"][0]["text"]
     assert "阿依古丽" not in assembled2["summary"][0]["text"]
     assert "欧阳明珠" not in assembled2["prior_consults"][0]["text"] and "阿依古丽" not in assembled2["prior_consults"][0]["text"]
+
+
+def test_dedupe_diagnoses_drops_degenerate_fragments_and_compound_duplicates():
+    from app.services.mdt_material.draft import _dedupe_diagnoses, _is_degenerate_fragment
+
+    assert _is_degenerate_fragment("以") is True
+    assert _is_degenerate_fragment("2025-07-06尿常规亚硝酸盐为") is True
+    assert _is_degenerate_fragment("社区获得性肺炎") is False
+
+    items = [
+        {"block_id": "b-dx-1", "text": "社区获得性肺炎 非重症", "inferred": False, "fact_ids": ["F01"]},
+        {"block_id": "b-dx-2", "text": "胸腔积液", "inferred": False, "fact_ids": ["F02"]},
+        {"block_id": "b-dx-3", "text": "慢性浅表性胃炎；胃底息肉；十二指肠球炎", "inferred": False, "fact_ids": ["F03"]},
+    ]
+    facts = [
+        {"fact_id": "F04", "category": "诊断", "quote": "以"},
+        {"fact_id": "F05", "category": "诊断", "quote": "2.社区获得性肺炎 非重症;3.胸腔积液"},
+        {"fact_id": "F06", "category": "诊断", "quote": "4.慢性浅表性胃炎;5.胃底息肉;6.十二指肠球炎"},
+        {"fact_id": "F07", "category": "诊断", "quote": "高尿酸血症"},
+    ]
+    out = _dedupe_diagnoses(items, facts)
+    texts = [x["text"] for x in out]
+    assert "以" not in texts
+    assert len(out) == 4
+    assert texts[-1] == "高尿酸血症"

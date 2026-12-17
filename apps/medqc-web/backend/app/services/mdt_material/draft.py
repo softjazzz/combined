@@ -60,11 +60,32 @@ def _diagnosis_norm(text: str) -> str:
     return compact.lower()
 
 
+_DANGLING_FRAGMENT_RE = re.compile(r"(?:为|是|的|及|与|和|、|：|:|，|,|；|;)$")
+_DX_MULTI_SPLIT_RE = re.compile(r"[；;\n]+|(?<=\S)\s*(?=\d{1,2}[、.．]\s*[\u4e00-\u9fff])")
+
+
+def _is_degenerate_fragment(text: str) -> bool:
+    stripped = str(text or "").strip()
+    if len(stripped) < 2:
+        return True
+    if _DANGLING_FRAGMENT_RE.search(stripped):
+        return True
+    return False
+
+
+def _dx_sub_norms(text: str) -> list[str]:
+    parts = [p.strip() for p in _DX_MULTI_SPLIT_RE.split(text or "") if p.strip()]
+    norms = [_diagnosis_norm(p) for p in parts]
+    return [n for n in norms if len(n) >= 2]
+
+
 def _dedupe_diagnoses(items: list[dict], facts: list[dict]) -> list[dict]:
-    """合并模型重复输出的相同诊断，再补充未覆盖的已抽取诊断，避免同一诊断反复出现。"""
+    """合并模型重复输出的相同诊断，再补充未覆盖的已抽取诊断，避免同一诊断反复出现或收入单字残片。"""
     deduped: list[dict] = []
     norm_to_idx: dict[str, int] = {}
     for entry in items:
+        if _is_degenerate_fragment(entry.get("text", "")):
+            continue
         norm = _diagnosis_norm(entry["text"])
         if norm and norm in norm_to_idx:
             target = deduped[norm_to_idx[norm]]
@@ -76,23 +97,43 @@ def _dedupe_diagnoses(items: list[dict], facts: list[dict]) -> list[dict]:
 
     diagnosed = {ref for entry in deduped for ref in entry["fact_ids"]}
     existing_norms = [n for n in norm_to_idx if len(n) >= 2]
+    # 同时展开已有条目的分号并列子项，避免“A；B”已在首条合并，又从原始 facts 重复追加“A”或“2.A;3.B”。
+    for entry in deduped:
+        for sub in _dx_sub_norms(entry["text"]):
+            if sub not in existing_norms:
+                existing_norms.append(sub)
+
+    def _already_covered(cand_norm: str) -> bool:
+        if cand_norm in norm_to_idx:
+            return True
+        if len(cand_norm) >= 3 and any(cand_norm in ex or (len(ex) >= 4 and ex in cand_norm) for ex in existing_norms):
+            return True
+        return False
+
     for fact in facts:
         if fact.get("category") != "诊断" or fact["fact_id"] in diagnosed:
             continue
-        f_norm = _diagnosis_norm(fact["quote"])
-        if f_norm and (
-            f_norm in norm_to_idx
-            or (len(f_norm) >= 4 and any(f_norm in ex for ex in existing_norms))
-        ):
+        quote = str(fact.get("quote") or "").strip()
+        if _is_degenerate_fragment(quote):
+            diagnosed.add(fact["fact_id"])
+            continue
+        f_norm = _diagnosis_norm(quote)
+        if len(f_norm) < 2:
+            diagnosed.add(fact["fact_id"])
+            continue
+        sub_norms = _dx_sub_norms(quote)
+        if _already_covered(f_norm) or (sub_norms and all(_already_covered(sn) for sn in sub_norms)):
             diagnosed.add(fact["fact_id"])
             continue
         entry = sentence(
-            {"text": fact["quote"], "fact_ids": [fact["fact_id"]]},
+            {"text": quote, "fact_ids": [fact["fact_id"]]},
             f"dx-{len(deduped) + 1}",
         )
-        if f_norm:
-            norm_to_idx[f_norm] = len(deduped)
-            existing_norms.append(f_norm)
+        norm_to_idx[f_norm] = len(deduped)
+        existing_norms.append(f_norm)
+        for sn in sub_norms:
+            if sn not in existing_norms:
+                existing_norms.append(sn)
         diagnosed.add(fact["fact_id"])
         deduped.append(entry)
 
@@ -256,6 +297,10 @@ def sentence(row, key, fields=("text",)) -> dict:
 def _issues(raw: dict, inputs: dict) -> list[dict]:
     count = len(inputs["discussion_points"])
     issues = rows(raw, "issues")
+    if 1 <= count <= 5 and len(issues) == count:
+        raw_indexes = [item.get("point_index") for item in issues]
+        if raw_indexes == list(range(0, count)) or (count == 1 and raw_indexes == [None]):
+            issues = [{**item, "point_index": i} for i, item in enumerate(issues, 1)]
     indexes = [item.get("point_index") for item in issues]
     if (
         not 1 <= count <= 5
@@ -379,6 +424,12 @@ def assemble(
     result["prior_consults"] = _reconcile_prior_consults(
         result["prior_consults"], facts, staff_names=staff_names
     )
+    # 清理因模型把引用编号直接写在句尾（剥离后残留“为/是/的”等断句残片）导致的截断 extra_hints。
+    if result.get("extra_hints"):
+        cleaned_eh = [e for e in result["extra_hints"] if not _is_degenerate_fragment(e.get("text", ""))]
+        for i, entry in enumerate(cleaned_eh, 1):
+            entry["block_id"] = f"b-eh-{i}"
+        result["extra_hints"] = cleaned_eh
     if not result["treatment"]:
         result["treatment"] = [
             sentence({"text": f["quote"], "fact_ids": [f["fact_id"]]}, f"tx-{i}")

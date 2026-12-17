@@ -123,6 +123,10 @@ class Draft:
     d1_corpus: str = field(default="", repr=False)
     post_d1_docs: list = field(default_factory=list, repr=False)
     has_in_stay_pathology_dx: bool = field(default=True, repr=False)
+    has_pathology_submission: bool = field(default=False, repr=False)
+    dated_docs: list = field(default_factory=list, repr=False)
+    cutoff_dt: datetime | None = field(default=None, repr=False)
+    medication_risks: list[str] = field(default_factory=list, repr=False)
 
     def assemble_fields(self, *, narrative_overrides=None, selection=None, edits=None, advice_admission=None):
         """统一装配七栏正文与本地权威字段，确保模型草稿与本地摘录共享同一诊断/带药/锁定口径。"""
@@ -220,6 +224,12 @@ class Draft:
         errors.extend(_check_anemia_hb_consistency(values))
         errors.extend(_check_entry_future_leak(values.get("entry", ""), self.d1_corpus, self.post_d1_docs))
         errors.extend(_check_pathology_back_inference(values, self.has_in_stay_pathology_dx))
+        errors.extend(
+            _check_stale_invasive_device_in_condition(
+                values.get("condition", ""), self.dated_docs, self.cutoff_dt
+            )
+        )
+        errors.extend(self.medication_risks)
         for original in self.originals:
             compact = re.sub(r"\s", "", original)
             if len(compact) >= 80 and any(compact in re.sub(r"\s", "", values[k]) for k in ("entry", "course")):
@@ -352,6 +362,9 @@ def _check_entry_future_leak(
 
 
 _PATHOLOGY_PENDING_RE = re.compile(r"未见|尚未|待回报|待出|未回报|未回|未出|送检(?:病理|病检)?待")
+_PATHOLOGY_SUBMISSION_RE = re.compile(
+    r"送检病理|送病理|送病检|行(?:多点|组织|穿刺|内镜下)?活检|病理活检|冰冻切片|石蜡切片|术后病检|标本[^，,。；;\n]{0,8}送病理"
+)
 _IN_STAY_PATHOLOGY_DX_RE = re.compile(
     r"(?:病理|病检)(?:诊断|回报|结果|提示|示|证实|考虑)(?:为|示|提示|[：:])?[^，,。；;\n]{0,16}"
     r"(?:癌|瘤|肉瘤|恶性|良性|增生|炎症|结核|病变|阳性|阴性|腺|鳞|分化|浸润|转移)"
@@ -359,6 +372,85 @@ _IN_STAY_PATHOLOGY_DX_RE = re.compile(
 _CLAIM_PATHOLOGY_CONFIRMED_RE = re.compile(
     r"(?:病理|病检|活检病理)(?:回报|结果|诊断|证实)[^，,。；;\n]{0,14}(?:确诊|证实|明确诊断|提示为|示为|诊断为)"
 )
+_INVASIVE_DEVICE_ACTIVE_RE = re.compile(
+    r"(?P<device>(?:两根|双侧|单侧|右侧|左侧)?(?:胸腔闭式引流管|胸腔引流管|腹腔引流管|盆腔引流管|T管|引流管|"
+    r"气管插管|气管切开套管|导尿管|留置尿管|胃管|鼻胃管|中心静脉导管|PICC|深静脉置管))"
+    r"[^，,。；;\n]{0,10}(?:在位|通畅|留置|引流出|水柱波动|固定良好)"
+)
+_INVASIVE_DEVICE_REMOVED_RE = re.compile(r"拔除|已拔|拔管|撤除|停止留置")
+_ORAL_SOLID_MED_RE = re.compile(r"片|粒|胶囊|丸|缓释|控释|肠溶|分散片")
+_STAT_FREQ_RE = re.compile(r"^(?:st|stat|立即|顿服|即刻)$", re.I)
+
+
+def _detect_pathology_submission(dated_docs, oncology: bool) -> bool:
+    """判断本次住院是否实际涉及肿瘤或送检病理/活检，避免在无病理内科病历中误注入病理提示。"""
+    if oncology:
+        return True
+    for _, _, doc in dated_docs:
+        if str(doc.get("document_type") or "") == "pathology_exam_report":
+            return True
+        body = str(doc.get("content") or "")
+        if body and _PATHOLOGY_SUBMISSION_RE.search(body):
+            return True
+    return False
+
+
+def _check_stale_invasive_device_in_condition(
+    condition_text: str,
+    dated_docs,
+    cutoff_dt: datetime | None,
+) -> list[str]:
+    """若出院情况将距出院超过 24 小时的侵袭性引流管/导管直接表述为目前在位通畅，发出防“带管出院”高危提醒。"""
+    if not condition_text or not dated_docs or cutoff_dt is None:
+        return []
+    issues: list[str] = []
+    seen_devices: set[str] = set()
+    for match in _INVASIVE_DEVICE_ACTIVE_RE.finditer(condition_text):
+        raw_device = match.group("device")
+        core = re.sub(r"^(?:两根|双侧|单侧|右侧|左侧)+", "", raw_device)
+        if core in seen_devices:
+            continue
+        seen_devices.add(core)
+        latest_mention: datetime | None = None
+        for clock, _, doc in dated_docs:
+            kind = str(doc.get("document_type") or "")
+            if kind not in {"daily_course_record", "senior_course_record", "postsurg_firstcourse_record", "summary_record"}:
+                continue
+            body = str(doc.get("content") or "")
+            if core in body or (core.endswith("引流管") and "引流管" in body) or (core == "胸腔闭式引流管" and "胸管" in body):
+                if latest_mention is None or clock > latest_mention:
+                    latest_mention = clock
+        if latest_mention is not None and (cutoff_dt - latest_mention) > timedelta(hours=24):
+            hours = int((cutoff_dt - latest_mention).total_seconds() // 3600)
+            issues.append(
+                f"出院情况提及「{raw_device}」在位/留置，但最近一次病程记载距出院已约 {hours} 小时（出院前 24 小时内未见带管确认或拔管记录），请核实是否已拔管，严防误写带管出院"
+            )
+    return issues
+
+
+def _check_discharge_medication_frequency_risk(rx: dict) -> list[str]:
+    """核查出院带药处方中口服固体制剂误标为 St（顿服）的高危频次异常，仅生成安全提醒不篡改锁定处方。"""
+    if not isinstance(rx, dict) or rx.get("availability_status") != "available":
+        return []
+    risks: list[str] = []
+    seen: set[str] = set()
+    for group in rx.get("prescriptions", []):
+        for item in group.get("items", []):
+            drug = clean(item.get("drug_name"))
+            route = clean(item.get("route"))
+            freq = clean(item.get("frequency"))
+            if not drug or not freq:
+                continue
+            if _STAT_FREQ_RE.fullmatch(freq) and ("口服" in route or _ORAL_SOLID_MED_RE.search(drug)):
+                short_name = re.sub(r"^(?:[（(][^）)]{1,12}[）)])+", "", drug)
+                short_name = re.sub(r"[（(][^）)]{1,24}[）)]$", "", short_name).strip() or drug
+                if short_name in seen:
+                    continue
+                seen.add(short_name)
+                risks.append(
+                    f"出院带药「{short_name}」处方频次为 {freq}（单次顿服），请主管医师核实是否为长期口服频次误录"
+                )
+    return risks
 
 
 def _detect_in_stay_pathology_dx(dated_docs) -> bool:
@@ -477,6 +569,9 @@ def prepare(material: Material) -> Draft:
             post_d1_docs.append((day, _norm_leak_text(body)))
     post_d1_docs.sort(key=lambda pair: pair[0])
     has_in_stay_pathology_dx = _detect_in_stay_pathology_dx(evidence.get("dated_docs", ()))
+    has_pathology_submission = _detect_pathology_submission(evidence.get("dated_docs", ()), meta["oncology"])
+    cutoff_dt = instant(end, end=True) if end else None
+    medication_risks = _check_discharge_medication_frequency_risk(material.prescriptions) if rx_info == "available" else []
     draft = Draft(
         meta,
         direct,
@@ -485,6 +580,10 @@ def prepare(material: Material) -> Draft:
         d1_corpus="\n".join(d1_parts),
         post_d1_docs=post_d1_docs,
         has_in_stay_pathology_dx=has_in_stay_pathology_dx,
+        has_pathology_submission=has_pathology_submission,
+        dated_docs=list(evidence.get("dated_docs", ())),
+        cutoff_dt=cutoff_dt,
+        medication_risks=medication_risks,
     )
     # 绑定所有实际参与起草、自检和审核的有效在窗非目标文书、结构化列与处方/诊断来源，
     # 排除目标出院记录及作废/超窗文书，确保任意有效输入变更都会使旧版本与审核失效。
