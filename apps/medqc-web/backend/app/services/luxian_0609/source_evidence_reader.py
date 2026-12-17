@@ -166,6 +166,7 @@ _NATIVE_SOURCE_FIELDS = {
         "admission_time",
         "chief_complaint",
         "history_of_present_illness",
+        "past_history",
         "record_content",
     ),
     "admission_record_diagnosis": (
@@ -263,10 +264,14 @@ _NATIVE_SOURCE_FIELDS = {
         "document_id",
         "document_title",
         *AUTHORITATIVE_DOCUMENT_TIME_FIELDS,
+        "anesthesia_method",
         "surgery_begin_datetime",
         "surgery_end_datetime",
         "anesthesia_begin_datetime",
         "anesthesia_end_datetime",
+        "leave_operateroom_datetime",
+        "anesthetist_sign",
+        "anesthetist_sign_datetime",
         "record_content",
     ),
     "preane_surveil_record": (
@@ -457,7 +462,11 @@ _NATIVE_SOURCE_FIELDS = {
         "pathology_id",
         "specimen_name",
         "surgery_name",
+        "clinical_history",
         "request_datetime",
+        "specimen_invitro_time",
+        "specimen_fixation_time",
+        "specimen_received_time",
         "record_content",
     ),
     "pathology_exam_report": (
@@ -468,6 +477,10 @@ _NATIVE_SOURCE_FIELDS = {
         "eye_findings",
         "microscope_findings",
         "report_datetime",
+        "review_datetime",
+        "reviewer",
+        "reporter",
+        "specimen_received_time",
         "report_status",
         "record_content",
     ),
@@ -518,6 +531,8 @@ _NATIVE_SOURCE_FIELDS = {
         "start_time",
         "order_time",
         "prescribed_datetime",
+        "carried_datetime",
+        "canceled_datetime",
     ),
     "discharge_record": (
         "document_id",
@@ -693,6 +708,11 @@ _NATIVE_SOURCE_FIELDS = {
         "anesthesiologist",
         "anesthesiologist_code",
         "anesthesia_method",
+        "surgical_level",
+        "surgery_level",
+        "surgical_incision_level",
+        "surgial_incision_level",
+        "surgical_incisionheal_level",
         "surgery_begin_time",
         "surgery_end_time",
         "surgery_name",
@@ -890,9 +910,18 @@ _SNAPSHOT_SOURCE_FIELDS["inpat_nondrug_order"] = (
     "record_content",
 )
 _SNAPSHOT_SOURCE_FIELDS["surgery_application"] = (
+    "application_id",
     "order_id",
     "update_time",
     "surgery_code",
+    "surgery_name",
+    "request_surgery_datetime",
+    "request_datetime",
+    "record_datetime",
+    "surgery_level",
+    "anesthesia_method",
+    "surgeon",
+    "record_content",
 )
 _SNAPSHOT_SOURCE_FIELDS["surgery_record"] = tuple(
     dict.fromkeys(
@@ -1307,12 +1336,16 @@ def has_qualified_traditional_surgery_row(row: Mapping[str, Any]) -> bool:
         "IV",
     }
     known_incisions = {"I", "II", "III", "IV", "Ⅰ", "Ⅱ", "Ⅲ", "Ⅳ"}
-    surgical_level = str(row.get("surgical_level") or "").strip().upper()
-    incision_level = str(
+    surgical_level = str(
+        row.get("surgical_level") or row.get("surgery_level") or ""
+    ).strip().upper()
+    raw_incision = str(
         row.get("surgical_incision_level")
         or row.get("surgial_incision_level")
+        or row.get("surgical_incisionheal_level")
         or ""
     ).strip().upper()
+    incision_level = raw_incision.split("/", 1)[0].strip() if "/" in raw_incision else raw_incision
     return surgical_level in known_levels or incision_level in known_incisions
 
 
@@ -1640,6 +1673,7 @@ def read_luxian_0609_exam_lab_order_rows(
         for field in (
             "order_id", "order_name", "order_status",
             "start_time", "order_time", "prescribed_datetime",
+            "carried_datetime", "canceled_datetime",
         )
         if field in columns
     ]
@@ -1720,7 +1754,16 @@ def read_luxian_0609_rescue_order_rows(
     if not required.issubset(columns):
         raise SourceEvidenceUnavailable()
     selected = [
-        field for field in ("order_id", "order_name", "order_status") if field in columns
+        field
+        for field in (
+            "order_id",
+            "order_name",
+            "order_status",
+            "canceled_datetime",
+            "carried_datetime",
+            "prescribed_datetime",
+        )
+        if field in columns
     ]
     select_sql = ", ".join(bundle_assembly._quote_ident(field) for field in selected)
     order_sql = ", ".join(
@@ -1731,15 +1774,20 @@ def read_luxian_0609_rescue_order_rows(
     limit_rows = 50
     order_name = bundle_assembly._quote_ident("order_name")
     order_status = bundle_assembly._quote_ident("order_status")
+    excluded_placeholders = ", ".join(
+        f":{key}" for key in _EXCLUDED_SEVERITY_ORDER_STATUS_PARAMS
+    )
     sql = (
         f"SELECT {select_sql} FROM {bundle_assembly._qualified_table(trusted_schema, table)} "
         f"WHERE {bundle_assembly._quote_ident('institute_id')} = :institute_id "
         f"AND {bundle_assembly._quote_ident('patient_id')} = :patient_id "
         f"AND {bundle_assembly._quote_ident('visit_id')} = :visit_id "
-        f"AND {order_name} IN (:small_rescue, :medium_rescue, "
-        f":small_rescue_free_ascii, :small_rescue_free_full) "
+        f"AND {order_name} IN (:small_rescue, :medium_rescue, :large_rescue, "
+        f":small_rescue_free_ascii, :small_rescue_free_full, "
+        f":medium_rescue_free_ascii, :medium_rescue_free_full, "
+        f":large_rescue_free_ascii, :large_rescue_free_full) "
         f"AND ({order_status} IS NULL OR {order_status} NOT IN "
-        f"(:cancelled_status, :revoked_status, :voided_status)) "
+        f"({excluded_placeholders})) "
         f"ORDER BY {order_sql} LIMIT :limit_rows"
     )
     try:
@@ -1752,11 +1800,14 @@ def read_luxian_0609_rescue_order_rows(
                     "visit_id": visit_id,
                     "small_rescue": "小抢救",
                     "medium_rescue": "中抢救",
+                    "large_rescue": "大抢救",
                     "small_rescue_free_ascii": "小抢救(无费用)",
                     "small_rescue_free_full": "小抢救（无费用）",
-                    "cancelled_status": "取消",
-                    "revoked_status": "撤销",
-                    "voided_status": "作废",
+                    "medium_rescue_free_ascii": "中抢救(无费用)",
+                    "medium_rescue_free_full": "中抢救（无费用）",
+                    "large_rescue_free_ascii": "大抢救(无费用)",
+                    "large_rescue_free_full": "大抢救（无费用）",
+                    **_EXCLUDED_SEVERITY_ORDER_STATUS_PARAMS,
                     "limit_rows": limit_rows + 1,
                 },
             ).mappings().all()
@@ -1765,13 +1816,19 @@ def read_luxian_0609_rescue_order_rows(
     safe_rows: list[dict[str, Any]] = []
     for row in raw_rows:
         status = str(row.get("order_status") or "").strip()
-        if status in {"取消", "撤销", "作废"}:
+        if status in _EXCLUDED_SEVERITY_ORDER_STATUSES:
             continue
-        status_state = (
-            "effective"
-            if status in {"新开", "执行中", "停止", "已停止"}
-            else "unresolved"
-        )
+        canceled = bool(str(row.get("canceled_datetime") or "").strip())
+        # 临床边界：“执行”按已执行抢救医嘱计入 effective；“核实”仅代表医嘱核实有效，
+        # 绝不机械等同于已实施抢救，单列为 verified_unconfirmed 避免误判缺抢救记录违规。
+        if canceled:
+            status_state = "unresolved"
+        elif status in {"执行", "执行中", "已执行", "新开", "停止", "已停止"}:
+            status_state = "effective"
+        elif status == "核实":
+            status_state = "verified_unconfirmed"
+        else:
+            status_state = "unresolved"
         safe_rows.append(
             {
                 "order_id": row.get("order_id"),

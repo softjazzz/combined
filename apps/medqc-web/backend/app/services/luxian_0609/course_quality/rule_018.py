@@ -10,6 +10,7 @@ from typing import Any, Mapping, Sequence
 from ..cache_document_source_adapter import explicit_sections
 from ..decision_model import CriterionResult, CriterionStatus
 from ..rule_contracts import RuleCriterionContract, load_luxian_0609_rule_contracts
+from ..structured_field_conflict import structured_narrative_conflict
 from ..structured_output import structured_output_kwargs, supports_strict_json_schema
 from .shared import (
     clean_text as _clean,
@@ -100,10 +101,21 @@ def _lx018_criteria() -> tuple[RuleCriterionContract, RuleCriterionContract]:
 
 
 def _lx018_complaint_text(documents: Mapping[str, Any]) -> str:
-    """统一主诉提取入口：结构化主诉优先，正文仅采信统一栏目解析器的唯一非空主诉栏目。"""
+    """统一主诉提取入口：结构化主诉优先，正文仅采信统一栏目解析器的唯一非空主诉栏目。
+
+    若结构化 ``chief_complaint`` 与正文显式“主诉”栏目存在实质冲突，绝不静默拼接或盲选其一，
+    直接返回空串触发资料不足（fail-closed）。
+    """
     for row in _source_rows(documents, "admission_record"):
         complaint = _clean(row.get("chief_complaint") or row.get("complaint"))
         if complaint:
+            if structured_narrative_conflict(
+                row,
+                field_name="chief_complaint",
+                field_aliases=("complaint",),
+                section_labels=("主诉",),
+            ):
+                return ""
             return complaint
         raw_body = next(
             (

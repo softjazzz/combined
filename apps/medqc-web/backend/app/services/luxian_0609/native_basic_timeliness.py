@@ -1280,7 +1280,21 @@ def _typed_basic_decisions(
                     row for row in order_rows if row.get("status_state") == "effective"
                 )
                 if order_rows and not rescue_orders:
-                    decisions.append(gap(rule_id, "required_field_missing"))
+                    # 仅存在“核实”等未证实已执行或状态未决的抢救医嘱时，按资料不足失败关闭，
+                    # 既不误判缺抢救记录，也不误判无抢救不适用。
+                    verified_orders = tuple(
+                        row for row in order_rows if row.get("status_state") == "verified_unconfirmed"
+                    )
+                    if verified_orders:
+                        decisions.append(
+                            attach_selected_rows(
+                                gap(rule_id, "required_field_missing"),
+                                source_key=CURRENT_VISIT_RESCUE_ORDER_SOURCE_KEY,
+                                selected_rows=verified_orders,
+                            )
+                        )
+                    else:
+                        decisions.append(gap(rule_id, "required_field_missing"))
                     continue
                 if not rescue_orders:
                     result = not_applicable(rule_id, "trigger_absent_complete")

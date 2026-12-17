@@ -38,6 +38,7 @@ from ..evidence_material import (
 )
 from ..evidence_snapshot import Luxian0609EvidenceSnapshot, SourceCompleteness
 from ..phase_scope import build_luxian_0609_pending_definition_result
+from ..structured_field_conflict import structured_narrative_conflict
 from .discharge_approval_extraction import (
     DischargeApprovalInput,
     extract_discharge_approval,
@@ -860,6 +861,16 @@ def _structured_discharge_medications(
         value = _clean(row.get("discharge_order"))
         if not value:
             continue
+        if structured_narrative_conflict(
+            row,
+            field_name="discharge_order",
+            section_labels=("出院医嘱", "出院带药", "出院用药"),
+            skip_if_source_field="discharge_order_source",
+        ):
+            selected_indexes.append(index)
+            has_discharge_instruction = True
+            has_unresolved_medications = True
+            continue
         has_discharge_instruction = True
         if is_empty_template_discharge_order(value) or not _DISCHARGE_MEDICATION_SIGNAL_PATTERN.search(value):
             continue
@@ -924,6 +935,16 @@ async def _resolve_discharge_medication_documents(
     has_advice = False
     invalid_structured = False
     for index, row in enumerate(rows):
+        if structured_narrative_conflict(
+            row,
+            field_name="discharge_order",
+            section_labels=("出院医嘱", "出院带药", "出院用药"),
+            skip_if_source_field="discharge_order_source",
+        ):
+            selected.append(index)
+            invalid_structured = True
+            has_advice = True
+            continue
         items, error, indexes = _structured_discharge_medications((row,))
         text = _clean(row.get("discharge_order"))
         has_structure = row.get("discharge_medications") is not None
