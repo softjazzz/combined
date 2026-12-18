@@ -267,3 +267,74 @@ def test_diagnostic_does_not_expose_text(tmp_path):
             db, "daily_standard", retry=True, worker=lambda key, payload: ("succeeded", {})
         )
         assert db.execute("SELECT count(*) FROM units WHERE state='succeeded'").fetchone()[0] == 2
+
+
+@pytest.mark.parametrize(
+    "before,after,repeat_on_due",
+    [
+        ("ambiguous_revision", "same_id_body_conflict", False),
+        ("same_id_body_conflict", "ambiguous_revision", False),
+        ("same_id_body_conflict", "ambiguous_revision", True),
+    ],
+)
+def test_pending_eligibility_changes(tmp_path, monkeypatch, before, after, repeat_on_due):
+    calls = []
+    monkeypatch.setattr(gaps, "retry_one", lambda *args: calls.append(args[1]))
+    case = ("C", "P", "V")
+    start = datetime(2026, 12, 1).date()
+    payload = json.dumps(
+        {"kind": dual.KIND, "source_key": "key", "pin": "pin", "keys": [*case, "D"]}
+    )
+    with closing(roster.open_run(tmp_path / "day.sqlite3")) as db:
+        db.execute("CREATE TABLE document_outcome(kind,source_key_hash,action,reason)")
+
+        def observe(offset, reason):
+            db.execute("DELETE FROM units")
+            db.execute("DELETE FROM document_outcome")
+            if reason:
+                db.execute(
+                    "INSERT INTO units VALUES('publish','k',?,'succeeded',NULL)", (payload,)
+                )
+                db.execute(
+                    "INSERT INTO document_outcome VALUES (?,'key','review',?)", (dual.KIND, reason)
+                )
+            today = start + timedelta(days=offset)
+            gaps.track(db, tmp_path, None, {case: case}, {case: {"ok": True}}, today, None)
+            with closing(sqlite3.connect(tmp_path / "document-pending.sqlite3")) as ledger:
+                return ledger.execute("SELECT status,due FROM pending").fetchone()
+
+        observe(0, before)
+        eligible = after == "ambiguous_revision"
+        due = (start + timedelta(days=8)).isoformat() if eligible else None
+        assert observe(1, after) == ("review", due)
+        assert observe(6, after) == ("review", due)
+        assert not calls
+        if repeat_on_due:
+            assert observe(8, after) == ("success", None)
+        observe(22, None)
+        observe(23, None)
+        assert calls == ([dual.KIND] if eligible else [])
+
+
+def test_pending_failure_budget_survives_repeat(tmp_path, monkeypatch):
+    calls = []
+
+    def fail(*args):
+        calls.append(args[1])
+        raise RuntimeError
+
+    monkeypatch.setattr(gaps, "retry_one", fail)
+    case = ("C", "P", "V")
+    payload = json.dumps(
+        {"kind": dual.KIND, "source_key": "key", "pin": "pin", "keys": [*case, "D"]}
+    )
+    with closing(roster.open_run(tmp_path / "day.sqlite3")) as db:
+        db.execute("CREATE TABLE document_outcome(kind,source_key_hash,action,reason)")
+        db.execute("INSERT INTO units VALUES('publish','k',?,'succeeded',NULL)", (payload,))
+        for offset in (0, 1, 1, 2, 3, 22):
+            today = datetime(2026, 12, 1).date() + timedelta(days=offset)
+            gaps.track(db, tmp_path, None, {case: case}, {case: {"ok": True}}, today, None)
+    assert calls == [dual.KIND, dual.KIND]
+    with closing(sqlite3.connect(tmp_path / "document-pending.sqlite3")) as ledger:
+        row = ledger.execute("SELECT status,attempts,due FROM pending").fetchone()
+        assert row == ("failed", 2, None)

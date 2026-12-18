@@ -271,9 +271,14 @@ def track(db, state, b, resolved, anchors, today, policy):
             pin=excluded.pin,task=excluded.task,status=excluded.status,reason=excluded.reason,
             attempts=CASE WHEN pending.pin=excluded.pin AND
             pending.status=excluded.status THEN pending.attempts ELSE 0 END,
-            due=CASE WHEN pending.pin=excluded.pin AND
-            pending.status=excluded.status AND pending.task=excluded.task
-             THEN pending.due ELSE excluded.due END WHERE excluded.last_day>=pending.last_day""",
+            due=CASE
+              WHEN excluded.due IS NULL THEN NULL
+              WHEN pending.pin=excluded.pin AND pending.status=excluded.status
+                AND pending.status='failed' AND pending.attempts>=2 THEN NULL
+              WHEN pending.pin=excluded.pin AND pending.status=excluded.status
+                AND pending.task=excluded.task AND pending.reason IS excluded.reason
+                AND pending.due IS NOT NULL THEN pending.due
+              ELSE excluded.due END WHERE excluded.last_day>=pending.last_day""",
                 (
                     kind,
                     key,
@@ -288,7 +293,7 @@ def track(db, state, b, resolved, anchors, today, policy):
             )
         for kind, key, task, attempts in store.execute(
             "SELECT kind,k,task,attempts FROM pending WHERE due<=? AND "
-            "last_day<? ORDER BY due,kind,k LIMIT 32",
+            "last_day<=? ORDER BY due,kind,k LIMIT 32",
             (today.isoformat(), today.isoformat()),
         ).fetchall():
             try:
