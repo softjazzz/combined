@@ -37,7 +37,15 @@ def test_scripts():
         "r6_readback check_rx01b_launch check_cdm_reader sf02_plan94 sf02_readonly upgrade_final"
     ).split()
     if (ROOT / "tools/history_recovery.py").exists():
-        tools.extend(["history_recovery", "history_surgery", "history_matrix"])
+        tools.extend(
+            [
+                "history_recovery",
+                "history_surgery",
+                "history_matrix",
+                "history_preview",
+                "history_documents",
+            ]
+        )
     if (ROOT / "MANIFEST.json").exists():
         assert set(tools) == {p.stem for p in (ROOT / "tools").glob("*.py")}
     for tool in tools:

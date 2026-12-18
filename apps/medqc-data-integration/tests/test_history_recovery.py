@@ -78,6 +78,12 @@ def fixture(databases):
             material(spec, n, **{h.STATUS[name][0]: v})
             for n, v in enumerate(("删除", "撤销", "作废"), 7)
         )
+        status = h.STATUS[name][0]
+        rows.append(material(spec, 10, **{status: "取消"}))
+        rows.append(material(spec, 11, **{status: None}))
+        if name == "web.labtest_master":
+            rows.extend(material(spec, x, labtest_result_status=None) for x in [12, 13])
+            rows.append(material(spec, 14, labtest_result_status=None, sample_datetime=None))
         assert daily(s, spec, rows).written == len(rows)
         prev = up.queue(h.contract_identity(spec, up.DELIVERY), 1)
         mapping = h.contract_identity(new[name], up.DELIVERY)
@@ -386,3 +392,72 @@ def test_drift_and_batch(fixture):
     assert h.run(s[:2], p, "apply", auth(p))["results"][0]["reason"] == "protected_drift"
     write(i, "UPDATE sync_delivery.destination_binding SET binding_hash='changed'")
     assert h.run(s[:2], p, "dry-run")["results"][0]["reason"] == "destination_binding"
+
+
+def test_null_field_only(fixture):
+    from history_preview import scan
+
+    s, new = fixture
+    i, c, _ = s
+    spec = new["web.labtest_master"]
+    keys = [key(spec, material(spec, n)) for n in range(11, 15)]
+    with h.session((i, c), spec.name) as (iq, cq):
+        result = scan(iq, cq, spec.name, DAY, DAY, 10, keys, ("127.0.0.1", 62996))
+        assert result["columns"] == {"sample_datetime": 3, "received_datetime": 4}
+    p = scope(s, spec, keys=keys)
+    assert len(h.selected(p)) == 4
+    assert h.run(s[:2], p, "apply", auth(p))["status"] == "ok"
+    assert h.run(s[:2], p, "verify")["status"] == "ok"
+    assert read(
+        c,
+        "SELECT count(*),count(labtest_result_status),count(sample_datetime),count(received_datetime) FROM cdm.labtest_master WHERE test_id BETWEEN '0011' AND '0014'",
+    ) == [(4, 0, 3, 4)]
+    assert not h.selected(scope(s, spec, keys=keys))
+    write(
+        c,
+        "UPDATE cdm.labtest_master SET received_datetime=timestamp '2000-01-01' WHERE test_id='0012'",
+    )
+    assert scope(s, spec, keys=[keys[1]])["entries"][0]["reason"] == "value_conflict"
+    write(c, "DELETE FROM cdm.labtest_master WHERE test_id='0011'")
+    assert scope(s, spec, keys=keys[:1])["entries"][0]["reason"] == "receipt_without_target"
+    write(c, "DELETE FROM sync_delivery.receipt WHERE source_key_hash=%s", (keys[2],))
+    assert (
+        scope(s, spec, keys=[keys[2]])["entries"][0]["reason"]
+        == "null_lab_requires_published_field"
+    )
+    fresh = material(spec, 99, labtest_result_status=None)
+    extract(s, spec, [fresh])
+    for mode in ("field", "row"):
+        assert not h.selected(scope(s, spec, mode, [key(spec, fresh)]))
+    for name in up.CHANGED:
+        other = new[name]
+        assert not h.selected(scope(s, other, keys=[key(other, material(other, 10))]))
+        if name != spec.name:
+            assert not h.selected(scope(s, other, keys=[key(other, material(other, 11))]))
+
+
+def test_recovered_operation(fixture):
+    s, new = fixture
+    i, c, _ = s
+    spec = new["web.labtest_master"]
+    row = material(spec, 200)
+    assert daily(s, spec, [row]).written == 1
+    k = key(spec, row)
+    # 模拟普通投递 CDM 已提交、ingest 未持久确认。下一步执行真正 #217 的 recovered 分支。
+    write(i, "UPDATE sync_delivery.pending SET acknowledged=0 WHERE source_key_hash=%s", (k,))
+    assert daily(s, spec, [row]).written == 0
+    assert read(
+        c, "SELECT count(*) FROM sync_delivery.operation_item WHERE source_key_hash=%s", (k,)
+    ) == [(2,)]
+    write(c, "UPDATE cdm.labtest_master SET sample_datetime=NULL WHERE test_id='0200'")
+    p = scope(s, spec, keys=[k])
+    assert len(h.selected(p)) == 1, p
+    assert h.run(s[:2], p, "apply", auth(p))["status"] == "ok"
+    assert h.run(s[:2], p, "verify")["status"] == "ok"
+    write(
+        c,
+        "UPDATE sync_delivery.operation SET written=1 WHERE written=0 AND operation_id IN (SELECT operation_id FROM sync_delivery.operation_item WHERE source_key_hash=%s)",
+        (k,),
+    )
+    assert scope(s, spec, keys=[k])["entries"][0]["reason"] == "operation"
+    assert h.run(s[:2], p, "verify")["status"] == "blocked"

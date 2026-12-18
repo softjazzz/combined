@@ -67,7 +67,13 @@ def matrix():
                 ",".join(spec.key_fields),
                 ",".join(FIELDS.get(name, ())) or "否",
                 "仅首次待办" if support else "仅固定43/45/6" if surgery else "否",
-                "已接入正式投影" if support else "复用SF02" if surgery else "需专用适配",
+                "已接入正式投影"
+                if support
+                else "复用SF02"
+                if surgery
+                else "专用只读预演"
+                if name in clinical
+                else "需专用适配",
                 "跨源绑定+生命周期+版本" if name in clinical else "状态+版本+目标归属",
                 "否，缺材料复核Clinical" if name in clinical else "否，缺有效材料才评估重采",
                 "禁止",

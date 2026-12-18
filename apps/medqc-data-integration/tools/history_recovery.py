@@ -145,7 +145,7 @@ def session(settings, name, write=False):
 
 
 class Context:
-    def __init__(self, i, c, name):
+    def __init__(self, i, c, name, *, endpoint=("127.0.0.1", 62996)):
         self.i, self.c, self.name = i, c, name
         repo = PostgresCdmRepository(None)
         repo._connection = c.connection
@@ -172,7 +172,7 @@ class Context:
             c,
             "SELECT current_database(),oid::bigint FROM pg_database WHERE datname=current_database()",
         )
-        self.binding = digest(["127.0.0.1", 62996, *db])
+        self.binding = digest([endpoint[0].lower(), endpoint[1], *db])
         need(
             one(
                 i,
@@ -241,19 +241,96 @@ class Context:
         )
         self.where = " AND ".join(k + "=%s" for k in t.primary_key)
 
-    def freeze(self, key, start, end):
-        i, c, n = self.i, self.c, self.name
-        row = one(
-            i,
-            """SELECT r.source_key,r.payload,r.row_hash,r.schema_hash,v.generation,v.completed_at,
+    def preload(self, keys):
+        # 原库 operation_item / revision 无按源键的独立索引。每批只扫描一次。
+        self.i.execute(
+            """SELECT source_key_hash,max(generation),count(*) FROM sync_delivery.revision
+        WHERE interface_name=%s AND source_key_hash=ANY(%s) GROUP BY 1""",
+            (self.name, keys),
+        )
+        self.generations = {k: (g, n) for k, g, n in self.i}
+        self.c.execute(
+            """WITH counts AS (
+            SELECT operation_id,count(*) n FROM sync_delivery.operation_item GROUP BY 1
+        )
+        SELECT x.source_key_hash,x.generation,o.source_epoch::text,o.operation_id::text,
+               o.mapping_hash,o.queue_hash,o.scope_hash,o.commit_order,o.selected,o.written,t.n
+        FROM sync_delivery.operation_item x JOIN sync_delivery.operation o USING(operation_id)
+        JOIN counts t USING(operation_id)
+        WHERE o.interface_name=%s AND x.source_key_hash=ANY(%s)
+        ORDER BY o.commit_order""",
+            (self.name, keys),
+        )
+        self.ops = {}
+        for k, g, epoch, *op in self.c:
+            self.ops.setdefault(k, []).append((g, epoch, tuple(op)))
+        self.c.execute(
+            """SELECT source_epoch::text,generation,mapping_hash,activation,target_key_hash,source_key_hash
+        FROM sync_delivery.receipt WHERE interface_name=%s""",
+            (self.name,),
+        )
+        self.by_source = {}
+        self.by_target = {}
+        for r in self.c:
+            self.by_source.setdefault(r[5], []).append(r)
+            self.by_target.setdefault(r[4], []).append(r)
+
+        self.i.execute(
+            """SELECT r.source_key_hash,r.source_key,r.payload,r.row_hash,r.schema_hash,v.generation,v.completed_at,
             v.batch_id,r.last_batch_id,r.last_seen_at,r.local_sync_completed_at,
             (v.interface_name=r.interface_name AND v.source_key_hash=r.source_key_hash AND
-             v.row_hash=r.row_hash AND v.payload=r.payload AND v.schema_hash=r.schema_hash)
+             v.row_hash=r.row_hash AND v.payload=r.payload AND v.schema_hash=r.schema_hash),
+            sync_delivery.target_key_hash(r.payload,%s::text[])
             FROM cache_raw.source_record r JOIN sync_delivery.current_revision x USING(interface_name,source_key_hash)
             JOIN sync_delivery.revision v ON v.generation=x.generation
-            WHERE r.interface_name=%s AND r.source_key_hash=%s""",
-            (n, key),
+            WHERE r.interface_name=%s AND r.source_key_hash=ANY(%s)""",
+            (list(self.t.source_key_fields), self.name, keys),
         )
+        self.raw = {}
+        self.hashes = {}
+        for row in self.i:
+            need(row[0] not in self.raw, "duplicate_source")
+            self.raw[row[0]] = row[1:-1]
+            self.hashes[row[0]] = bytes(row[-1])
+        self.i.execute(
+            """SELECT mapping_hash,key_hash,source_key_hash FROM sync_delivery.key_owner
+            WHERE interface_name=%s AND mapping_hash=ANY(%s) AND key_hash=ANY(%s::bytea[])""",
+            (self.name, [self.route, self.previous], list(self.hashes.values())),
+        )
+        self.owners = {}
+        for route, owner, k in self.i:
+            self.owners.setdefault((route, bytes(owner)), []).append((k,))
+        self.i.execute(
+            """SELECT m.source_key_hash,m.generation,m.batch_id,m.source_date::text
+            FROM sync_delivery.membership m JOIN sync_ops.sync_batch b USING(batch_id,interface_name)
+            WHERE m.interface_name=%s AND m.source_key_hash=ANY(%s) AND b.status='succeeded'
+            ORDER BY m.batch_id""",
+            (self.name, keys),
+        )
+        self.members = {}
+        for k, g, b, d in self.i:
+            self.members.setdefault((k, g), []).append((b, d))
+        self.i.execute(
+            "SELECT source_key_hash FROM cache_raw.replay_review WHERE interface_name=%s AND source_key_hash=ANY(%s)",
+            (self.name, keys),
+        )
+        self.reviews = {k for (k,) in self.i}
+        self.schema = schema_signature(self.spec.source_columns)[0]
+        self.schema_cols = one(
+            self.i,
+            "SELECT column_names FROM sync_ops.source_schema WHERE interface_name=%s AND schema_hash=%s",
+            (self.name, self.schema),
+        )
+        self.i.execute(
+            """SELECT mapping_hash,source_key_hash,desired,acknowledged FROM sync_delivery.pending
+          WHERE destination=%s AND interface_name=%s AND mapping_hash=ANY(%s) AND source_key_hash=ANY(%s)""",
+            (self.dst, self.name, [self.route, self.previous], keys),
+        )
+        self.pending = {(route, k): (d, a) for route, k, d, a in self.i}
+
+    def freeze(self, key, start, end):
+        n = self.name
+        row = self.raw.get(key)
         need(row and row[-1], "raw_revision")
         sk, payload, rh, sh, g, at, batch, last, *_ = row
         cols = self.spec.source_columns
@@ -265,55 +342,26 @@ class Context:
             "identity",
         )
         need(
-            digest(payload) == rh
-            and sh == schema_signature(cols)[0]
-            and one(
-                i,
-                "SELECT column_names FROM sync_ops.source_schema WHERE interface_name=%s AND schema_hash=%s",
-                (n, sh),
-            )
-            == (list(cols),),
+            digest(payload) == rh and sh == self.schema and self.schema_cols == (list(cols),),
             "raw_hash",
         )
-        need(
-            one(
-                i,
-                "SELECT max(generation) FROM sync_delivery.revision WHERE interface_name=%s AND source_key_hash=%s",
-                (n, key),
-            )
-            == (g,),
-            "stale_revision",
-        )
-        i.execute(
-            """SELECT m.batch_id,m.source_date::text FROM sync_delivery.membership m
-            JOIN sync_ops.sync_batch b USING(batch_id,interface_name)
-            WHERE m.interface_name=%s AND m.source_key_hash=%s AND m.generation=%s AND b.status='succeeded'
-            ORDER BY 1""",
-            (n, key, g),
-        )
-        members = i.fetchall()
+        need(self.generations.get(key, (None,))[0] == g, "stale_revision")
+        members = self.members.get((key, g), [])
         need(
             {batch, last} <= set(b for b, d in members)
             and any(start <= d <= end for b, d in members),
             "membership",
         )
-        need(
-            not one(
-                i,
-                "SELECT 1 FROM cache_raw.replay_review WHERE interface_name=%s AND source_key_hash=%s LIMIT 1",
-                (n, key),
-            ),
-            "unresolved_review",
-        )
+        need(key not in self.reviews, "unresolved_review")
         field, allowed = STATUS[n]
-        need(payload[field] == allowed, "lifecycle_unconfirmed_or_revoked")
-        for route in (self.route, self.previous):
-            i.execute(
-                """SELECT source_key_hash FROM sync_delivery.key_owner WHERE interface_name=%s
-             AND mapping_hash=%s AND key_hash=sync_delivery.target_key_hash(%s::jsonb,%s::text[])""",
-                (n, route, json.dumps(payload), list(self.t.source_key_fields)),
+        # 仅允许已发布的检验补列进入下一步。无回执仍拒绝，NULL 原值也必须与目标一致。
+        if payload[field] != allowed:
+            need(
+                n == "web.labtest_master" and payload[field] is None,
+                "lifecycle_unconfirmed_or_revoked",
             )
-            owners = i.fetchall()
+        for route in (self.route, self.previous):
+            owners = self.owners.get((route, self.hashes[key]), [])
             need(
                 (owners == [(key,)] if route == self.route else owners in ([], [(key,)])),
                 "key_owner",
@@ -337,32 +385,22 @@ class Context:
             if projected[f] is None:
                 reasons.setdefault(f, "no_exact_value")
         keys = {k: projected[k] for k in self.t.primary_key}
-        th = digest(keys)
+        # 与 delivery.py 的 receipt 完全同构，非 ingest 侧的有序值数组哈希。
+        th = sha256_hex(canonical_json({k: projected[k] for k in self.t.primary_key}))
         pin = digest([key, rh, sh, g, str(at), str(row[8]), str(row[9]), members, th])
         return projected, keys, th, g, pin, reasons
 
     def examine(self, key, scope):
         p, keys, th, g, pin, reasons = self.freeze(key, scope["start"], scope["end"])
-        r = one(
-            self.c,
-            """SELECT source_epoch::text,generation,mapping_hash,activation,target_key_hash,source_key_hash
-            FROM sync_delivery.receipt WHERE interface_name=%s AND (source_key_hash=%s OR target_key_hash=%s)""",
-            (self.name, key, th),
-        )
-        args = (self.dst, self.name, self.route, key)
-        waiting = one(
-            self.i,
-            "SELECT desired,acknowledged FROM sync_delivery.pending WHERE destination=%s AND interface_name=%s AND mapping_hash=%s AND source_key_hash=%s",
-            args,
-        )
-        self.c.execute(
-            """SELECT o.operation_id::text,o.mapping_hash,o.queue_hash,o.scope_hash,o.commit_order
-             FROM sync_delivery.operation o JOIN sync_delivery.operation_item x USING(operation_id)
-             WHERE o.interface_name=%s AND o.source_epoch=%s AND x.source_key_hash=%s AND x.generation=%s
-             ORDER BY 1""",
-            (self.name, self.src, key, g),
-        )
-        ops = self.c.fetchall()
+        matches = set(self.by_source.get(key, ())) | set(self.by_target.get(th, ()))
+        need(len(matches) <= 1, "receipt_collision")
+        r = next(iter(matches), None)
+        if self.name == "web.labtest_master" and p["labtest_result_status"] is None:
+            need(scope["category"] == "field" and r, "null_lab_requires_published_field")
+        waiting = self.pending.get((self.route, key))
+        history = self.ops.get(key, [])
+        ops = [op for gen, epoch, op in history if gen == g and epoch == self.src]
+        need(all(gen <= g and epoch == self.src for gen, epoch, _ in history), "operation_epoch")
         curr = one(
             self.c,
             "SELECT to_jsonb(t) FROM " + self.table + " t WHERE " + self.where,
@@ -379,16 +417,29 @@ class Context:
                 "receipt_drift",
             )
             route = up.queue(r[2], r[3])
-            need(len(ops) == 1 and ops[0][1:3] == (r[2], route), "operation")
+            # #217 同代际命中回执仍记 operation_item。仅承认首个完整投递和后续全零写重放。
+            need(
+                ops
+                and all(
+                    op[1:3] == (r[2], route)
+                    and op[5] == op[7] > 0
+                    and op[6] == (op[5] if idx == 0 else 0)
+                    and bool(re.fullmatch("[0-9a-f]{64}", op[3]))
+                    and (idx == 0 or ops[idx - 1][4] < op[4])
+                    for idx, op in enumerate(ops)
+                ),
+                "operation",
+            )
+            if len(ops) > 1:
+                replay_scopes = {
+                    digest({"source_date": d, "batches": [b]}) for b, d in self.members[key, g]
+                }
+                need(all(op[3] in replay_scopes for op in ops[1:]), "unproven_replay")
             if route == self.previous:
                 need(
                     waiting is None
-                    and one(
-                        self.i,
-                        "SELECT desired,acknowledged FROM sync_delivery.pending WHERE destination=%s AND interface_name=%s AND mapping_hash=%s AND source_key_hash=%s",
-                        (self.dst, self.name, route, key),
-                    )
-                    == (g, g),
+                    and self.pending.get((route, key)) == (g, g)
+                    and self.owners.get((route, self.hashes[key])) == [(key,)],
                     "old_pending",
                 )
             else:
@@ -434,23 +485,8 @@ class Context:
             need(not curr, "unowned_target")
             need(scope["category"] == "row", "never_published")
             need(waiting == (g, 0) and not ops, "pending_or_previous_operation")
-            need(
-                not one(
-                    self.c,
-                    "SELECT 1 FROM sync_delivery.operation_item x JOIN sync_delivery.operation o USING(operation_id) WHERE o.interface_name=%s AND x.source_key_hash=%s LIMIT 1",
-                    (self.name, key),
-                ),
-                "historical_operation",
-            )
-            need(
-                one(
-                    self.i,
-                    "SELECT count(*) FROM sync_delivery.revision WHERE interface_name=%s AND source_key_hash=%s",
-                    (self.name, key),
-                )
-                == (1,),
-                "multiple_versions",
-            )
+            need(not history, "historical_operation")
+            need(self.generations[key][1] == 1, "multiple_versions")
             status = "insert"
         return (
             dict(
@@ -473,20 +509,23 @@ class Context:
     def unchanged(self, entries):
         # 精确保护未授权的目标行。稳定排序、流式计算，不导出整行。
         targets = {e["target"] for e in entries if e["status"] in ("fill", "insert")}
+        # 仅输出主键和完整行摘要，避免逐行传输未授权临床材料。
+        cols = ",".join(self.t.primary_key)
+        self.c.execute(
+            "SELECT "
+            + cols
+            + ",sha256(convert_to(to_jsonb(t)::text,'UTF8')) FROM "
+            + self.table
+            + " t ORDER BY "
+            + cols
+        )
         stamp = hashlib.sha256()
-        with self.c.connection.cursor(name="history_" + uuid4().hex) as stream:
-            stream.execute(
-                "SELECT to_jsonb(t) FROM "
-                + self.table
-                + " t ORDER BY "
-                + ",".join(self.t.primary_key)
-            )
-            for (row,) in stream:
-                if digest({k: row[k] for k in self.t.primary_key}) not in targets:
-                    stamp.update(bytes.fromhex(digest(row)))
+        for row in self.c:
+            if digest(dict(zip(self.t.primary_key, row[:-1], strict=True))) not in targets:
+                stamp.update(row[-1])
         return stamp.hexdigest()
 
-    def action(self, plan, entry, approval, mode):
+    def action(self, plan, entry, approval, mode, plan_sha):
         key = entry["key"]
         job = plan["id"]
         log = one(
@@ -502,11 +541,11 @@ class Context:
         is_row = entry["status"] == "insert"
         write = mode in ("apply", "resume")
         if log:
-            need(log[0] == digest(plan) and (not write or log[1] == approval), "approval_changed")
+            need(log[0] == plan_sha and (not write or log[1] == approval), "approval_changed")
             need((now["before"], now["proof"]) == log[2:], "after_drift")
             need(now["status"] in ("already_present", "equal"), "after_state")
             if is_row:
-                need(ops[0][0] == op and ops[0][3] == digest(plan), "recovery_operation")
+                need(ops[0][0] == op and ops[0][3] == plan_sha, "recovery_operation")
                 if now["pending"] == entry["pending"] and write:
                     self.ack(entry, op, ops[0][4])
                     return "ack_only"
@@ -532,7 +571,7 @@ class Context:
                 """INSERT INTO sync_delivery.operation
             (operation_id,source_epoch,interface_name,mapping_hash,selected,written,queue_hash,scope_hash)
             VALUES (%s,%s,%s,%s,1,1,%s,%s) RETURNING commit_order""",
-                (op, self.src, self.name, self.m, self.route, digest(plan)),
+                (op, self.src, self.name, self.m, self.route, plan_sha),
             )
             order = self.c.fetchone()[0]
             self.c.execute(
@@ -557,7 +596,13 @@ class Context:
                 tuple(p[k] for k in cols) + tuple(keys.values()),
             )
             need(self.c.rowcount == 1 and one(self.c, extras, params) == original, "target_changed")
-        after = self.examine(key, plan["scope"])[0]
+        if is_row:
+            # 只重读本次新插入对象。不得重用插入前的空回执，或替换同批其他键的快照。
+            fresh = Context(self.i, self.c, self.name)
+            fresh.preload([key])
+        else:
+            fresh = self
+        after = fresh.examine(key, plan["scope"])[0]
         need(
             after["status"] in ("already_present", "equal") and after["pin"] == entry["pin"],
             "readback",
@@ -568,7 +613,7 @@ class Context:
             + "(run_id,plan_sha,approval,interface_name,source_key_hash,category,generation,before_hash,after_hash,proof,fields) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
             (
                 job,
-                digest(plan),
+                plan_sha,
                 approval,
                 self.name,
                 key,
@@ -615,7 +660,9 @@ def plan_for(settings, name, category, start, end, keys=None, limit=100, batch=1
             keys = [k for (k,) in i.fetchall()]
         need(len(keys) <= limit, "limit_exceeded")
         entries = []
-        for k in valid_keys(keys):
+        keys = valid_keys(keys)
+        ctx.preload(keys)
+        for k in keys:
             try:
                 e = ctx.examine(k, scope)[0]
                 if e["pending"] and e["status"] != "insert":
@@ -624,7 +671,7 @@ def plan_for(settings, name, category, start, end, keys=None, limit=100, batch=1
                 e = {"key": k, "status": "review", "reason": str(exc)}
             entries.append(e)
         return dict(
-            format="history-v1",
+            format="history-v2",
             id=str(uuid4()),
             scope=scope,
             contract=ctx.contract,
@@ -651,7 +698,7 @@ def authorize(plan, approval):
 
 
 def run(settings, plan, mode, approval=None, fault=lambda stage: None):
-    need(mode in MODES[2:] and plan["format"] == "history-v1", "mode")
+    need(mode in MODES[2:] and plan["format"] == "history-v2", "mode")
     write = mode in ("apply", "resume")
     ref = authorize(plan, approval) if write else None
     scope = plan["scope"]
@@ -679,6 +726,7 @@ def run(settings, plan, mode, approval=None, fault=lambda stage: None):
     )
     results = []
     # 每批重算，CDM 先提交。续跑只在审计与目标后像完全一致时确认待办。
+    plan_sha = digest(plan)
     size = scope["batch"]
     for offset in range(0, max(len(actions), 1), size):
         try:
@@ -687,10 +735,12 @@ def run(settings, plan, mode, approval=None, fault=lambda stage: None):
                 ctx = Context(i, c, scope["name"])
                 need(ctx.contract == plan["contract"], "contract_drift")
                 need(ctx.unchanged(items) == plan["protected"], "protected_drift")
+                chunk = actions[offset : offset + size]
+                ctx.preload([e["key"] for e in chunk])
                 done = []
                 for item in actions[offset : offset + size]:
                     position = offset + len(done) + 1
-                    status = ctx.action(plan, item, ref, mode)
+                    status = ctx.action(plan, item, ref, mode, plan_sha)
                     done.append(dict(position=offset + len(done) + 1, status=status))
                     if mode == "rollback-plan":
                         done[-1].update(

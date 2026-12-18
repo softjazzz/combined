@@ -72,6 +72,9 @@ def exercise(b, case, tmp, job):
                 }
             )
     assert len(rows) == 2
+    from datetime import date
+
+    check_document_preview(b, case, date.fromisoformat(anchor["day"]))
     # 独立诊断工具只读复算，不靠默认合同猜测生产批准。
     from sf02_readonly import inspect
 
@@ -90,7 +93,6 @@ def exercise(b, case, tmp, job):
 
     policy = SimpleNamespace(clinical_institute=case[0], business_institute=case[0])
     result = inspect(b, scope, policy)
-    from datetime import date
 
     from sf02_readonly import explain_day
 
@@ -217,7 +219,6 @@ def exercise(b, case, tmp, job):
     assert run("execute") == run("readback") == {"unchanged": 2}
 
     # 模拟只有日底册索引、没有历史持久化绑定的两份同住院文书。
-    from test_clinical_daily_postgres import read
 
     from medqc_ingest.daily_dual import BINDING
     from medqc_ingest.surgery_standard_single import AUDIT
@@ -261,3 +262,38 @@ def exercise(b, case, tmp, job):
         AND o.generation=1 AND o.row_stamp={std.STAMP}""",
     ) == [(644,)]
     print("history surgery 644 protected, independent binding / same-body approval")
+
+
+def check_document_preview(b, case, day):
+    import history_documents as docs
+    import history_recovery as h
+
+    with (
+        std.locked_snapshot(b.ingest, "ingest", (), readonly=True) as i,
+        std.locked_snapshot(b.cdm, "cdm", (), readonly=False) as q,
+    ):
+        for kind in docs.KINDS:
+            doc = "DOC-" + case[2]
+            keys = (*case, doc)
+
+            def check():
+                return docs.preview(i, q, b, kind, case, case, doc, day)
+
+            with pytest.raises(h.Block, match="target_or_owner"):
+                check()
+            owner = docs.dual.OWNER if kind == docs.dual.KIND else std._owner_table(kind)
+            q.execute(f"DELETE FROM {owner} WHERE {std.WHERE_KEY}", keys)
+            q.execute(f"DELETE FROM cdm.{kind} WHERE {std.WHERE_KEY}", keys)
+            assert check() == "candidate_only"
+            th = h.digest(dict(zip(std.KEYS, keys, strict=True)))
+            q.execute(
+                "INSERT INTO sync_delivery.receipt VALUES(gen_random_uuid(),%s,%s,1,'test',1,%s)",
+                ("web." + kind, th, th),
+            )
+            with pytest.raises(h.Block, match="web_receipt"):
+                check()
+        q.execute("DELETE FROM sync_material.daily_dual_binding")
+        with pytest.raises(h.Block, match="binding"):
+            check()
+        q.connection.rollback()
+    print("three shared tables: preview, ownership, web receipt, binding")
