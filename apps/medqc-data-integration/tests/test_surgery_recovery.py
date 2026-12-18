@@ -113,18 +113,49 @@ def exercise(b, case, tmp, job):
     assert inspect(b, [(*scope[0][:-1], -1)], policy)["counts"]["version"] == {"drift": 1}
     for table in (std.OWNER, "cdm.surgery_record"):
         write(b.cdm, f"DELETE FROM {table} WHERE visit_id=%s", (case[2],))
+    from history_surgery import freeze, guard_for, approve
+    from test_clinical_daily_postgres import read
+
+    write(
+        b.cdm,
+        """INSERT INTO cdm.surgery_record(institute_id,patient_id,visit_id,document_id,surgery_process)
+          SELECT 'PROTECTED','P'||n,'V'||n,'D'||n,'合成'||n FROM generate_series(1,644)n""",
+    )
+    write(
+        b.cdm,
+        f"""INSERT INTO {std.OWNER}
+          SELECT institute_id,patient_id,visit_id,document_id,gen_random_uuid(),md5(document_id),1,{std.STAMP}
+          FROM cdm.surgery_record s WHERE institute_id='PROTECTED'""",
+    )
+    with std.locked_snapshot(b.cdm, "cdm", (), readonly=True) as q:
+        snapshot = freeze(q, rows)
+    assert snapshot["cdm.surgery_record"][0] >= 644
     path = tmp / "synthetic.json"
 
     def run(phase, index=None):
         data = json.dumps(rows).encode()
         path.write_bytes(data)
         path.chmod(0o600)
+        from history_recovery import digest
+
+        group = "index45" if index else "same_body6"
+        plan = {"group": group, "protected": snapshot, "rows": rows}
+        approval = {
+            "group": group,
+            "sha256": digest(plan),
+            "recovery": "SYN-ONLY",
+            ("binding" if index else "same_body"): "SECOND-TEST",
+        }
+        ref = approve(group, approval, digest(plan)) if phase == "execute" else None
         return recover(
             b,
-            path,
+            data,
             sha256(data).hexdigest(),
             phase,
-            "TEST" if phase == "execute" else None,
+            ref,
+            guard=guard_for(
+                plan, {"execute": "apply", "preview": "dry-run", "readback": "verify"}[phase], ref
+            ),
             index_policy=index,
         )
 
@@ -221,3 +252,12 @@ def exercise(b, case, tmp, job):
     assert run("execute", policy) == {"inserted": 2, "bound_visits": 1}
     assert read(b.cdm, query, (case[2],)) == [(1,)]
     assert run("readback", policy) == run("execute", policy) == {"unchanged": 2}
+    with std.locked_snapshot(b.cdm, "cdm", (), readonly=True) as q:
+        assert freeze(q, rows) == snapshot
+    assert read(
+        b.cdm,
+        f"""SELECT count(*) FROM cdm.surgery_record s JOIN {std.OWNER} o
+        USING(institute_id,patient_id,visit_id,document_id) WHERE s.institute_id='PROTECTED'
+        AND o.generation=1 AND o.row_stamp={std.STAMP}""",
+    ) == [(644,)]
+    print("history surgery 644 protected, independent binding / same-body approval")

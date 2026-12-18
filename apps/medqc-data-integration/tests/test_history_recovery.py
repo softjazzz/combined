@@ -1,0 +1,388 @@
+"""通过合成集群和真实抽取、投递验证离线恢复，不读取客户配置。"""
+
+import json
+import subprocess
+import sys
+from contextlib import closing
+import psycopg2
+import pytest
+from test_delivery_postgres import ROOT, databases, synthetic_pg  # noqa: F401
+from test_phase1_postgres import DAY, prepare, row, read, write, Source
+from test_upgrade_final import daily
+from medqc_ingest.control.pipeline import explicit_window
+from medqc_ingest.domain import RunMode, advisory_lock_key
+from medqc_ingest.service import ExtractService
+from medqc_ingest.repositories.postgres import PostgresIngestRepository
+import upgrade_final as up
+import history_recovery as h
+
+
+def auth(plan):
+    return dict(
+        ref="TEST-ONLY",
+        sha256=h.digest(plan),
+        count=len(h.selected(plan)),
+        category=plan["scope"]["category"],
+    )
+
+
+def extract(s, spec, rows):
+    return ExtractService(lambda: Source(rows), PostgresIngestRepository(s[0]), 23).run(
+        spec, DAY, RunMode.REPLAY, *explicit_window(DAY)
+    )
+
+
+def material(spec, num, **other):
+    status, valid = h.STATUS[spec.name]
+    values = {spec.key_fields[-1]: str(num).zfill(4), status: valid}
+    for k in h.FIELDS[spec.name]:
+        values[k] = {
+            "sample_datetime": "2025-12-15 11:01:02",
+            "received_datetime": "2025-12-15 12:01:02",
+            "order_id": " 001^002+003 ",
+            "anesthesia_method": " 合成原值 ",
+        }[k]
+    return row(spec, **(values | other))
+
+
+def scope(settings, spec, kind="field", keys=None):
+    return h.plan_for(settings[:2], spec.name, kind, DAY, DAY, keys, 100, 1)
+
+
+def key(spec, data):
+    return h.digest({k: data[k] for k in spec.key_fields})
+
+
+@pytest.fixture
+def fixture(databases):
+    s, _ = databases
+    i, c, _ = s
+    old = up.specs(up.DISCHARGE_TIME_REVISION)
+    new = up.specs(up.UNIFIED_REVISION)
+    write(c, (ROOT / "candidate_setup/history-audit.sql").read_text())
+    dst = read(c, "SELECT epoch FROM sync_delivery.identity")[0][0]
+    # 严格复刻 #217 空待办切换。全 44 合同的实际切换另由 test_upgrade_final 验证。
+    for name in up.CHANGED:
+        spec = old[name]
+        prepare(s, spec.publish.table)
+        rows = [material(spec, n) for n in range(1, 4)]
+        if name == "web.labtest_master":
+            rows.extend(
+                [
+                    material(spec, 4, sample_datetime=None, received_datetime=" "),
+                    material(spec, 5, sample_datetime="not-a-time"),
+                    material(spec, 6, sample_datetime=None),
+                ]
+            )
+        rows.extend(
+            material(spec, n, **{h.STATUS[name][0]: v})
+            for n, v in enumerate(("删除", "撤销", "作废"), 7)
+        )
+        assert daily(s, spec, rows).written == len(rows)
+        prev = up.queue(h.contract_identity(spec, up.DELIVERY), 1)
+        mapping = h.contract_identity(new[name], up.DELIVERY)
+        nxt = up.queue(mapping, 2)
+        write(
+            c,
+            "UPDATE sync_delivery.contract SET mapping_hash=%s,activation=2 WHERE interface_name=%s",
+            (mapping, name),
+        )
+        write(i, "UPDATE sync_delivery.route SET active=false WHERE interface_name=%s", (name,))
+        write(i, "INSERT INTO sync_delivery.route VALUES(%s,%s,%s,true)", (dst, name, nxt))
+        for table, cols in (
+            ("key_contract", "source_fields"),
+            ("key_owner", "source_key_hash,key_hash"),
+        ):
+            write(
+                i,
+                f"INSERT INTO sync_delivery.{table} SELECT interface_name,%s,{cols} FROM sync_delivery.{table} WHERE interface_name=%s AND mapping_hash=%s",
+                (nxt, name, prev),
+            )
+    for file in up.DDL[2:]:
+        write(c, (ROOT / file).read_text())
+    return s, new
+
+
+def test_fields(fixture, tmp_path):
+    s, new = fixture
+    i, c, _ = s
+    original = read(c, "SELECT * FROM sync_delivery.receipt ORDER BY 2,3")
+    audit = read(c, "SELECT * FROM sync_delivery.operation ORDER BY 1")
+    for name in up.CHANGED:
+        spec = new[name]
+        keys = [key(spec, material(spec, n)) for n in range(1, 4)]
+        p = scope(s, spec, keys=keys)
+        assert len(h.selected(p)) == 3, p
+        assert h.run(s[:2], p, "dry-run")["status"] == "ok"
+        assert h.run(s[:2], p, "apply", auth(p))["status"] == "ok"
+        assert h.run(s[:2], p, "verify")["status"] == "ok"
+        assert all(x["status"] == "verified" for x in h.run(s[:2], p, "apply", auth(p))["results"])
+        assert not h.selected(scope(s, spec, keys=keys))
+        assert h.run(s[:2], p, "rollback-plan")["status"] == "ok"
+        for col in h.FIELDS[name]:
+            assert (
+                read(c, f"SELECT {col}::text FROM {spec.publish_target} WHERE {col} IS NOT NULL")
+                == [(material(spec, 1)[col],)] * 3
+            )
+        reviews = scope(s, spec, keys=[key(spec, material(spec, n)) for n in range(7, 10)])
+        assert all(e["reason"] == "lifecycle_unconfirmed_or_revoked" for e in reviews["entries"])
+    assert read(c, "SELECT * FROM sync_delivery.receipt ORDER BY 2,3") == original
+    assert read(c, "SELECT * FROM sync_delivery.operation ORDER BY 1") == audit
+    spec = new["web.labtest_master"]
+    d = {x["key"]: x for x in scope(s, spec)["entries"]}
+    assert d[key(spec, material(spec, 4))]["reasons"] == {
+        "sample_datetime": "null",
+        "received_datetime": "blank",
+    }
+    assert d[key(spec, material(spec, 5))]["reason"] == "invalid_projection"
+    assert d[key(spec, material(spec, 6))]["columns"] == ["received_datetime"]
+    assert h.run(s[:2], scope(s, spec), "dry-run")["status"] == "partial"
+    spec = new["web.exam_item_report"]
+    later = material(
+        spec, 1, update_time="2025-12-15 16:00:00", last_modified_datetime="2025-12-15 16:00:00"
+    )
+    assert daily(s, spec, [later]).written == 1
+    assert daily(s, spec, [later]).selected == 0
+
+
+def test_insert_and_resume(fixture):
+    s, new = fixture
+    i, c, _ = s
+    for name in up.CHANGED:
+        spec = new[name]
+        rows = [material(spec, n) for n in (101, 102)]
+        extract(s, spec, rows)
+        p = scope(s, spec, "row", [key(spec, r) for r in rows])
+        assert len(h.selected(p)) == 2, p
+
+        def abort(step):
+            if step == "after_cdm":
+                raise InterruptedError()
+
+        with pytest.raises(InterruptedError):
+            h.run(s[:2], p, "apply", auth(p), abort)
+        assert h.run(s[:2], p, "verify")["status"] == "blocked"
+        result = h.run(s[:2], p, "resume", auth(p))
+        assert [x["status"] for x in result["results"]] == ["ack_only", "insert"], result
+        assert h.run(s[:2], p, "verify")["status"] == "ok"
+        assert h.run(s[:2], p, "apply", auth(p))["status"] == "ok"
+        assert daily(s, spec, rows).selected == 0
+        assert read(
+            c, "SELECT count(*) FROM sync_delivery.history_action_v1 WHERE run_id=%s", (p["id"],)
+        ) == [(2,)]
+
+
+def test_guards(fixture, tmp_path):
+    s, new = fixture
+    i, c, _ = s
+    spec = new["web.labtest_master"]
+    k = key(spec, material(spec, 1))
+
+    def freeze():
+        return scope(s, spec, keys=[k])
+
+    p = freeze()
+
+    def blocked():
+        assert h.run(s[:2], p, "apply", auth(p))["status"] == "blocked"
+
+    with pytest.raises(h.Block):
+        h.run(s[:2], p, "apply", dict(auth(p), sha256="bad"))
+    with pytest.raises(h.Block):
+        scope(s, spec, keys=[k, k])
+    with pytest.raises(h.Block):
+        h.plan_for(s[:2], spec.name, "field", DAY, DAY, limit=1, batch=1)
+    with pytest.raises(h.Block):
+        scope(s, new["web.inpat_drug_order"])
+    with closing(psycopg2.connect(**c.connection_kwargs())) as conn, conn.cursor() as q:
+        q.execute("SELECT pg_advisory_xact_lock(%s)", (advisory_lock_key("target:" + spec.name),))
+        blocked()
+
+    def stop(stage):
+        if stage == "before_cdm":
+            raise InterruptedError()
+
+    with pytest.raises(InterruptedError):
+        h.run(s[:2], p, "apply", auth(p), stop)
+    assert read(c, "SELECT count(*) FROM sync_delivery.history_action_v1") == [(0,)]
+    assert freeze()["entries"] == p["entries"]
+    write(
+        c,
+        "UPDATE cdm.labtest_master SET sample_datetime=timestamp '2022-01-01' WHERE test_id='0001'",
+    )
+    blocked()
+    assert freeze()["entries"][0]["reason"] == "value_conflict"
+    write(
+        c,
+        "UPDATE cdm.labtest_master SET sample_datetime=NULL,update_time=timestamp '2020-01-01' WHERE test_id='0001'",
+    )
+    assert freeze()["entries"][0]["reason"] == "clinical_drift"
+    write(c, "DELETE FROM cdm.labtest_master WHERE test_id='0001'")
+    assert scope(s, spec, "row", [k])["entries"][0]["reason"] == "receipt_without_target"
+    blocked()
+    spec = new["web.anesthesia_record"]
+    k = key(spec, material(spec, 1))
+    p = freeze()
+    write(
+        i,
+        "UPDATE cache_raw.source_record SET payload=payload-'anesthesia_method' WHERE source_key_hash=%s AND interface_name=%s",
+        (k, spec.name),
+    )
+    blocked()
+    assert freeze()["entries"][0]["reason"] in ("raw_field_absent", "raw_revision")
+    k = key(spec, material(spec, 2))
+    p = freeze()
+    write(
+        i,
+        "UPDATE cache_raw.source_record SET source_key=jsonb_set(source_key,'{visit_id}',to_jsonb('other'::text)) WHERE source_key_hash=%s AND interface_name=%s",
+        (k, spec.name),
+    )
+    blocked()
+    assert freeze()["entries"][0]["reason"] == "identity"
+    k = key(spec, material(spec, 3))
+    p = freeze()
+    extract(
+        s, spec, [material(spec, 3, anesthesia_method="changed", update_time="2025-12-15 15:00:00")]
+    )
+    blocked()
+    assert freeze()["entries"][0]["reason"] == "receipt_drift"
+    spec = new["web.exam_item_report"]
+    k = key(spec, material(spec, 1))
+    p = freeze()
+    write(
+        i,
+        "DELETE FROM sync_delivery.key_owner WHERE source_key_hash=%s AND interface_name=%s",
+        (k, spec.name),
+    )
+    assert freeze()["entries"][0]["reason"] == "key_owner"
+    blocked()
+    write(
+        c,
+        "UPDATE sync_delivery.contract SET activation=activation+1 WHERE interface_name=%s",
+        (spec.name,),
+    )
+    blocked()
+
+
+def test_cli(fixture, tmp_path):
+    s, new = fixture
+    i, c, _ = s
+    spec = new["web.exam_item_report"]
+    path = tmp_path / "plan"
+    keys = tmp_path / "keys"
+    h.save(keys, json.dumps([key(spec, material(spec, 1))]).encode())
+    pw = tmp_path / "passfile"
+    h.save(pw, b"127.0.0.1:62996:*:postgres:synthetic\n")
+    cmd = [
+        sys.executable,
+        str(ROOT / "tools/history_recovery.py"),
+        "--user",
+        "postgres",
+        "--passfile",
+        str(pw),
+        "--ingest",
+        i.database,
+        "--cdm",
+        c.database,
+    ]
+
+    def invoke(args, fail=False):
+        report = tmp_path / str(h.uuid4())
+        proc = subprocess.run(cmd + list(args) + ["--report", str(report)], capture_output=True)
+        if fail:
+            assert proc.returncode != 0
+            return
+        assert proc.returncode == 0, (proc.stdout, proc.stderr)
+        return json.loads(report.read_bytes())
+
+    limits = [
+        "--interface",
+        spec.name,
+        "--keys",
+        str(keys),
+        "--category",
+        "field",
+        "--start",
+        DAY,
+        "--end",
+        DAY,
+    ]
+    assert invoke(limits)["candidates"] == 1
+    meta = invoke(["plan", "--plan", str(path)] + limits)
+    scope_args = ["--plan", str(path), "--sha256", meta["sha256"]]
+    invoke(["apply"] + scope_args, True)
+    assert invoke(["dry-run"] + scope_args)["status"] == "ok"
+    ref = tmp_path / "approval"
+    h.save(ref, json.dumps(auth(json.loads(path.read_bytes()))).encode())
+    for phase in ("apply", "resume", "verify", "rollback-plan"):
+        args = ["--approval", str(ref)] if phase in ("apply", "resume") else []
+        assert invoke([phase] + scope_args + args)["status"] == "ok"
+    path.write_bytes(path.read_bytes() + b" ")
+    invoke(["apply"] + scope_args + ["--approval", str(ref)], True)
+
+
+def test_matrix_and_authority():
+    from history_matrix import matrix, audit
+    from history_surgery import approve
+    import sf02_plan94 as sf
+
+    rows = matrix()
+    assert len(rows) == 44 and len({r[0] for r in rows}) == 44
+    assert sum(r[3] != "否" for r in rows) == 3
+    assert sum(r[4] != "否" for r in rows) == 4
+    example = dict(
+        interface="web.exam_item_report", day=DAY, reason="receipt_without_target", count=1
+    )
+    assert audit([example]) == 1
+    with pytest.raises(h.Block):
+        audit([dict(example, visit_id="synthetic")])
+    assert {k: sf.GROUPS[k][0] for k in sf.EXECUTABLE} == {
+        "existing43": 43,
+        "index45": 45,
+        "same_body6": 6,
+    }
+    for group, extra in (("existing43", None), ("index45", "binding"), ("same_body6", "same_body")):
+        d = dict(group=group, sha256="a" * 64, recovery="TEST-ONE")
+        if extra:
+            with pytest.raises(h.Block):
+                approve(group, d, d["sha256"])
+            with pytest.raises(h.Block):
+                approve(group, dict(d, **{extra: "TEST-ONE"}), d["sha256"])
+            d[extra] = "TEST-TWO"
+        assert approve(group, d, d["sha256"]).startswith("HR1/" + group + "/")
+        with pytest.raises(h.Block):
+            approve("existing49", d, d["sha256"])
+        with pytest.raises(h.Block):
+            approve(group, d, "b" * 64)
+
+
+def test_drift_and_batch(fixture):
+    s, new = fixture
+    i, c, _ = s
+    spec = new["web.exam_item_report"]
+    keys = [key(spec, material(spec, k)) for k in (1, 2, 3)]
+    p = scope(s, spec, keys=keys)
+
+    def fail_second(stage):
+        if stage == "before_cdm" and read(
+            c, "SELECT count(*) FROM sync_delivery.history_action_v1"
+        ) == [(1,)]:
+            raise InterruptedError()
+
+    with pytest.raises(InterruptedError):
+        h.run(s[:2], p, "apply", auth(p), fail_second)
+    assert read(c, "SELECT count(*) FROM sync_delivery.history_action_v1") == [(1,)]
+    assert h.run(s[:2], p, "resume", auth(p))["status"] == "ok"
+    assert h.run(s[:2], p, "resume", dict(auth(p), ref="ALTERED"))["status"] == "blocked"
+    write(
+        c,
+        "UPDATE sync_delivery.receipt SET generation=generation+1 WHERE source_key_hash=%s AND interface_name=%s",
+        (keys[0], spec.name),
+    )
+    assert h.run(s[:2], p, "verify")["status"] == "blocked"
+    spec = new["web.anesthesia_record"]
+    p = scope(s, spec, keys=[key(spec, material(spec, 1))])
+    write(c, "UPDATE cdm.anesthesia_record SET anesthesia_method='drift' WHERE document_id='0002'")
+    assert h.run(s[:2], p, "apply", auth(p))["results"][0]["reason"] == "protected_drift"
+    write(i, "UPDATE sync_delivery.destination_binding SET binding_hash='changed'")
+    assert h.run(s[:2], p, "dry-run")["results"][0]["reason"] == "destination_binding"

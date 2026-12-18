@@ -26,7 +26,9 @@ PINS = (
 )
 
 
-def recover(binding, path, expected, phase, approval=None, *, index_policy=None, fresh=False):
+def recover(
+    binding, path, expected, phase, approval=None, *, index_policy=None, fresh=False, guard=None
+):
     for role in ("ingest", "cdm"):
         require_isolated_target(getattr(binding, role), role)
     require(
@@ -34,7 +36,10 @@ def recover(binding, path, expected, phase, approval=None, *, index_policy=None,
         and (bool(approval and approval.strip()) if phase == "execute" else approval is None),
         "invalid_phase",
     )
-    if fresh:
+    if guard is not None:
+        require(isinstance(path, bytes) and not fresh, "guard_input")
+        data = path
+    elif fresh:
         require(phase == "preview" and isinstance(path, bytes), "preview_only")
         data = path
     else:
@@ -82,6 +87,13 @@ def recover(binding, path, expected, phase, approval=None, *, index_policy=None,
     ):
         sq.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         sq.execute("SET LOCAL statement_timeout='15s'")
+        if guard is not None:
+            if approval:
+                cq.execute(
+                    "LOCK TABLE cdm.surgery_record," + std.OWNER + ",sync_delivery.receipt "
+                    "IN SHARE ROW EXCLUSIVE MODE NOWAIT"
+                )
+            guard(cq, rows, "before")
         with_time = std._has_record_datetime(cq)
         for row in rows:
             require(
@@ -194,6 +206,8 @@ def recover(binding, path, expected, phase, approval=None, *, index_policy=None,
             if fresh:
                 require(phase == "preview" and action == "would_insert", "target_changed")
             counts[action] += 1
+        if guard is not None:
+            guard(cq, rows, "after")
         if planned:
             counts["bound_visits" if phase == "execute" else "would_bind_visits"] = len(planned)
     return dict(counts)
