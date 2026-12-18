@@ -166,6 +166,8 @@ def check_access(q, tables, policy, phase):
         required = set(spec["required"])
         added = NEW.get(table, set())
         selected = selected | ((required | added) & available)
+        row["contract_gaps"] = sorted(set(spec["declared"]) - available - required)
+        row["optional"] = spec["optional"]
         missing = required - available
         if phase == "preflight":
             row.update(deferred=sorted(added - available))
@@ -386,7 +388,23 @@ if __name__ == "__main__":
     except Exception as exc:
         print(
             json.dumps(
-                {"ok": False, "error": type(exc).__name__, "sqlstate": getattr(exc, "pgcode", None)}
+                {
+                    "ok": False,
+                    "error": type(exc).__name__,
+                    "reason": str(exc)
+                    if type(exc) is ValueError
+                    and str(exc)
+                    in {
+                        "reader_identity_or_schema",
+                        "unsafe_reader_role",
+                        "reader_policy",
+                        "reader_passfile",
+                        "checksum",
+                        "scope",
+                    }
+                    else "check_failed",
+                    "sqlstate": getattr(exc, "pgcode", None),
+                }
             )
         )
         raise SystemExit(1) from None

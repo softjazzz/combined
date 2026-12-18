@@ -20,7 +20,7 @@ def export():
     ddl = (ROOT / "candidate_setup/clinical-rx.sql").read_text("utf8")
     specs = {}
     for name in sorted(clinical_source_keys(c.TABLES)):
-        required, selected = c.read_columns(name, universe, primary_documents_only=True)
+        declared, selected = c.read_columns(name, universe, primary_documents_only=True)
         all_cols = "__future_column" in selected
         required = set(c.REQUIRED_COLUMNS.get(name, c.KEYS))
         if name in ("inpat_prescription", "inpat_prescription_item"):
@@ -32,6 +32,7 @@ def export():
         )
         specs[name] = {
             "required": sorted(required),
+            "declared": sorted(declared),
             "projection": [] if all_cols else sorted(selected | required),
             "full": all_cols,
             "alias": not all_cols and "documentstatus" in alternative - selected,

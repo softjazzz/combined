@@ -9,6 +9,56 @@
  "sources": {
   "admission_record": {
    "alias": false,
+   "declared": [
+    "admission_datetime",
+    "admission_reason",
+    "admission_route",
+    "age",
+    "age_month",
+    "age_year",
+    "allergy_history",
+    "assist_exam",
+    "attending_physician_sign",
+    "bed_no",
+    "checkup",
+    "checkup_diastolicpressure",
+    "checkup_heartrate",
+    "checkup_height",
+    "checkup_respiratoryrate",
+    "checkup_systolicpressure",
+    "checkup_temperature",
+    "checkup_weight",
+    "chief_complaint",
+    "chief_physician_sign",
+    "dept_name",
+    "document_id",
+    "document_status",
+    "document_title",
+    "family_history",
+    "history_of_present_illness",
+    "inpat_no",
+    "institute_id",
+    "last_modified_datetime",
+    "last_modifier",
+    "last_modifier_id",
+    "mr_no",
+    "name",
+    "past_history",
+    "patient_id",
+    "personal_history",
+    "record_content",
+    "record_datetime",
+    "resident_physician_sign",
+    "sex",
+    "submit_datetime",
+    "submitter",
+    "submitter_id",
+    "update_time",
+    "visit_id",
+    "visit_type",
+    "ward_name",
+    "ward_no"
+   ],
    "full": true,
    "optional": false,
    "projection": [],
@@ -23,6 +73,11 @@
   },
   "admission_record_diagnosis": {
    "alias": false,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": false,
    "optional": true,
    "projection": [
@@ -151,6 +206,11 @@
   },
   "anesthesia_record": {
    "alias": false,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": true,
    "optional": false,
    "projection": [],
@@ -162,6 +222,11 @@
   },
   "blood_application": {
    "alias": false,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": true,
    "optional": false,
    "projection": [],
@@ -173,6 +238,11 @@
   },
   "bloodtrans_record": {
    "alias": false,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": true,
    "optional": false,
    "projection": [],
@@ -184,6 +254,11 @@
   },
   "consent_form": {
    "alias": false,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": false,
    "optional": true,
    "projection": [
@@ -315,6 +390,11 @@
   },
   "consultation_record": {
    "alias": false,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": true,
    "optional": false,
    "projection": [],
@@ -326,6 +406,11 @@
   },
   "crisis_value_record": {
    "alias": true,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": false,
    "optional": false,
    "projection": [
@@ -452,6 +537,13 @@
   },
   "daily_course_record": {
    "alias": false,
+   "declared": [
+    "document_id",
+    "institute_id",
+    "patient_id",
+    "record_content",
+    "visit_id"
+   ],
    "full": true,
    "optional": false,
    "projection": [],
@@ -465,6 +557,11 @@
   },
   "death_discussion": {
    "alias": true,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": false,
    "optional": false,
    "projection": [
@@ -588,6 +685,11 @@
   },
   "death_record": {
    "alias": true,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": false,
    "optional": false,
    "projection": [
@@ -716,6 +818,33 @@
   },
   "diagnosis": {
    "alias": false,
+   "declared": [
+    "admission_condition",
+    "dept_name",
+    "diagnosis_code",
+    "diagnosis_datetime",
+    "diagnosis_id",
+    "diagnosis_name",
+    "diagnosis_no",
+    "diagnosis_source",
+    "diagnosis_type",
+    "diagnosis_updatetime",
+    "discharge_condition",
+    "document_id",
+    "inpat_no",
+    "institute_id",
+    "last_modified_datetime",
+    "last_modifier",
+    "last_modifier_id",
+    "main_diag_flag",
+    "name",
+    "pathology_id",
+    "patient_id",
+    "sex",
+    "update_time",
+    "visit_id",
+    "visit_type"
+   ],
    "full": true,
    "optional": false,
    "projection": [],
@@ -728,6 +857,11 @@
   },
   "diffcase_discussion_record": {
    "alias": true,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": false,
    "optional": false,
    "projection": [
@@ -849,6 +983,47 @@
   },
   "discharge_record": {
    "alias": false,
+   "declared": [
+    "admission_condition",
+    "admission_date",
+    "age",
+    "age_month",
+    "age_year",
+    "attending_physician_sign",
+    "chief_physician_sign",
+    "chief_physician_sign_datetime",
+    "condition_transform",
+    "dept_name",
+    "discharge_condition",
+    "discharge_date",
+    "discharge_order",
+    "discharge_time",
+    "document_id",
+    "document_status",
+    "document_title",
+    "inpat_no",
+    "inpatient_duration",
+    "institute_id",
+    "last_modified_datetime",
+    "last_modifier",
+    "last_modifier_id",
+    "mr_no",
+    "name",
+    "patient_id",
+    "positive_assist_exam",
+    "record_content",
+    "resident_physician_sign",
+    "sex",
+    "submit_datetime",
+    "submitter",
+    "submitter_id",
+    "treatment_course",
+    "update_time",
+    "v2_schema",
+    "visit_id",
+    "visit_type",
+    "ward_name"
+   ],
    "full": true,
    "optional": false,
    "projection": [],
@@ -864,6 +1039,11 @@
   },
   "discharge_record_diagnosis": {
    "alias": false,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": false,
    "optional": true,
    "projection": [
@@ -992,6 +1172,11 @@
   },
   "docpat_commu_record": {
    "alias": true,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": false,
    "optional": false,
    "projection": [
@@ -1117,6 +1302,11 @@
   },
   "exam_item": {
    "alias": false,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": false,
    "optional": true,
    "projection": [
@@ -1244,6 +1434,13 @@
   },
   "exam_item_report": {
    "alias": false,
+   "declared": [
+    "document_id",
+    "institute_id",
+    "patient_id",
+    "record_content",
+    "visit_id"
+   ],
    "full": true,
    "optional": false,
    "projection": [],
@@ -1257,6 +1454,11 @@
   },
   "exam_master": {
    "alias": false,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": true,
    "optional": true,
    "projection": [],
@@ -1268,6 +1470,48 @@
   },
   "first_course_record": {
    "alias": false,
+   "declared": [
+    "age",
+    "age_month",
+    "age_year",
+    "assist_exam",
+    "bed_no",
+    "case_characteristic",
+    "checkup",
+    "dept_name",
+    "diagnose_based_on",
+    "diagnosis_discussion",
+    "differential_diagnosis",
+    "document_id",
+    "document_status",
+    "document_title",
+    "inpat_no",
+    "institute_id",
+    "last_modified_datetime",
+    "last_modifier",
+    "last_modifier_id",
+    "mr_no",
+    "name",
+    "patient_id",
+    "physician_sign",
+    "physician_sign_datetime",
+    "record_content",
+    "record_datetime",
+    "remark",
+    "sex",
+    "submit_datetime",
+    "submitter",
+    "submitter_id",
+    "tcm_diagnosis_summary",
+    "tcm_discriminate",
+    "tcm_rule",
+    "treatment_plan",
+    "update_time",
+    "visit_id",
+    "visit_type",
+    "ward_name",
+    "ward_no"
+   ],
    "full": true,
    "optional": false,
    "projection": [],
@@ -1279,6 +1523,11 @@
   },
   "first_course_record_diagnosis": {
    "alias": false,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": false,
    "optional": true,
    "projection": [
@@ -1407,6 +1656,11 @@
   },
   "handoff_record": {
    "alias": true,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": false,
    "optional": false,
    "projection": [
@@ -1531,6 +1785,11 @@
   },
   "handover_record": {
    "alias": true,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": false,
    "optional": false,
    "projection": [
@@ -1655,6 +1914,11 @@
   },
   "inpat_bill_item": {
    "alias": false,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": true,
    "optional": false,
    "projection": [],
@@ -1666,6 +1930,11 @@
   },
   "inpat_drug_order": {
    "alias": false,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": true,
    "optional": false,
    "projection": [],
@@ -1677,6 +1946,11 @@
   },
   "inpat_nondrug_order": {
    "alias": false,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": true,
    "optional": false,
    "projection": [],
@@ -1688,6 +1962,11 @@
   },
   "inpat_prescription": {
    "alias": false,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": false,
    "optional": true,
    "projection": [
@@ -1834,6 +2113,11 @@
   },
   "inpat_prescription_item": {
    "alias": false,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": false,
    "optional": true,
    "projection": [
@@ -1989,6 +2273,36 @@
   },
   "inpat_registration": {
    "alias": false,
+   "declared": [
+    "admission_datetime",
+    "admission_dept_name",
+    "admission_reason",
+    "age",
+    "age_month",
+    "age_year",
+    "birthday",
+    "charge_type",
+    "discharge_datetime",
+    "discharge_dept_name",
+    "id_card_no",
+    "id_card_type",
+    "inpat_no",
+    "institute_id",
+    "insurance_no",
+    "insurance_type",
+    "last_modified_datetime",
+    "last_modifier",
+    "last_modifier_id",
+    "mr_no",
+    "name",
+    "patient_id",
+    "record_content",
+    "sex",
+    "update_time",
+    "visit_cnt",
+    "visit_id",
+    "visit_type"
+   ],
    "full": false,
    "optional": true,
    "projection": [
@@ -2125,6 +2439,13 @@
   },
   "labtest_item_report": {
    "alias": false,
+   "declared": [
+    "document_id",
+    "institute_id",
+    "patient_id",
+    "record_content",
+    "visit_id"
+   ],
    "full": true,
    "optional": false,
    "projection": [],
@@ -2138,6 +2459,11 @@
   },
   "labtest_master": {
    "alias": false,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": true,
    "optional": false,
    "projection": [],
@@ -2149,6 +2475,11 @@
   },
   "medical_insurance_settlement": {
    "alias": false,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": false,
    "optional": true,
    "projection": [
@@ -2270,6 +2601,11 @@
   },
   "medical_insurance_settlement_cost": {
    "alias": false,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": false,
    "optional": true,
    "projection": [
@@ -2391,6 +2727,11 @@
   },
   "medical_order": {
    "alias": false,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": false,
    "optional": true,
    "projection": [
@@ -2512,6 +2853,11 @@
   },
   "newborn_record": {
    "alias": true,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": false,
    "optional": false,
    "projection": [
@@ -2633,6 +2979,11 @@
   },
   "pathology_exam_master": {
    "alias": false,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": true,
    "optional": false,
    "projection": [],
@@ -2644,6 +2995,11 @@
   },
   "pathology_exam_report": {
    "alias": false,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": true,
    "optional": false,
    "projection": [],
@@ -2655,6 +3011,11 @@
   },
   "patient_information": {
    "alias": false,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": false,
    "optional": true,
    "projection": [
@@ -2669,6 +3030,11 @@
   },
   "physician_change_event": {
    "alias": false,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": false,
    "optional": true,
    "projection": [
@@ -2797,6 +3163,11 @@
   },
   "postane_surveil_record": {
    "alias": true,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": false,
    "optional": false,
    "projection": [
@@ -2924,6 +3295,11 @@
   },
   "postsurg_firstcourse_record": {
    "alias": false,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": true,
    "optional": false,
    "projection": [],
@@ -2935,6 +3311,11 @@
   },
   "preane_surveil_record": {
    "alias": true,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": false,
    "optional": false,
    "projection": [
@@ -3058,6 +3439,11 @@
   },
   "presurg_discussion": {
    "alias": false,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": true,
    "optional": false,
    "projection": [],
@@ -3069,6 +3455,11 @@
   },
   "presurg_summary": {
    "alias": false,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": true,
    "optional": false,
    "projection": [],
@@ -3080,6 +3471,11 @@
   },
   "rescue_record": {
    "alias": false,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": true,
    "optional": false,
    "projection": [],
@@ -3091,6 +3487,11 @@
   },
   "senior_course_record": {
    "alias": false,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": true,
    "optional": false,
    "projection": [],
@@ -3102,6 +3503,11 @@
   },
   "summary_record": {
    "alias": true,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": false,
    "optional": false,
    "projection": [
@@ -3223,6 +3629,11 @@
   },
   "surgery_application": {
    "alias": false,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": true,
    "optional": false,
    "projection": [],
@@ -3234,6 +3645,11 @@
   },
   "surgery_inform_consent": {
    "alias": false,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": true,
    "optional": false,
    "projection": [],
@@ -3245,6 +3661,11 @@
   },
   "surgery_inventory_record": {
    "alias": true,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": false,
    "optional": false,
    "projection": [
@@ -3369,6 +3790,11 @@
   },
   "surgery_record": {
    "alias": false,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": true,
    "optional": false,
    "projection": [],
@@ -3380,6 +3806,11 @@
   },
   "surgery_risk_assessment": {
    "alias": true,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": false,
    "optional": false,
    "projection": [
@@ -3505,6 +3936,11 @@
   },
   "surgery_safecheck_record": {
    "alias": false,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": true,
    "optional": false,
    "projection": [],
@@ -3516,6 +3952,11 @@
   },
   "transfer_in_record": {
    "alias": true,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": false,
    "optional": false,
    "projection": [
@@ -3647,6 +4088,11 @@
   },
   "transfer_out_record": {
    "alias": true,
+   "declared": [
+    "institute_id",
+    "patient_id",
+    "visit_id"
+   ],
    "full": false,
    "optional": false,
    "projection": [

@@ -102,7 +102,10 @@ def test_mixed_acl(synthetic_pg, tmp_path):  # noqa: F811
     with closing(psycopg2.connect(**pg, dbname=gate.DATABASE)) as conn:
         conn.autocommit = True
         with conn.cursor() as q:
-            q.execute("CREATE SCHEMA cdm; GRANT USAGE ON SCHEMA cdm TO medqc_cdm_ro")
+            q.execute(
+                "CREATE SCHEMA sync_material; CREATE SCHEMA cdm;"
+                " GRANT USAGE ON SCHEMA cdm TO medqc_cdm_ro"
+            )
             q.execute((ROOT / "candidate_setup/clinical-rx.sql").read_text(encoding="utf8"))
             fields = {}
             for t in tables:
