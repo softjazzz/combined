@@ -149,9 +149,8 @@ def test_persistent_three_database_date_job_and_worker_restart(databases, synthe
     with closing(psycopg2.connect(**settings[2].connection_kwargs())) as c:
         c.autocommit = True
         with c.cursor() as cur:
-            cur.execute(
-                (ROOT / "control_migrations/001_job_control.sql").read_text(encoding="utf-8")
-            )
+            for migration in sorted((ROOT / "control_migrations").glob("*.sql")):
+                cur.execute(migration.read_text(encoding="utf-8"))
             cur.execute("GRANT USAGE ON SCHEMA sync_control TO synthetic_worker")
             cur.execute(
                 "GRANT SELECT,INSERT,UPDATE ON ALL TABLES IN SCHEMA sync_control "

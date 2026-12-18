@@ -20,7 +20,7 @@ def test_service_entry(databases, tmp_path):  # noqa: F811
     service_cycle(db, tmp_path)
 
 
-def service_cycle(db, tmp_path, root=ROOT, *, provision=True, revision=None):
+def service_cycle(db, tmp_path, root=ROOT, *, provision=True, revision=None, retries=0):
     tmp_path.mkdir(exist_ok=True)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -83,7 +83,7 @@ def service_cycle(db, tmp_path, root=ROOT, *, provision=True, revision=None):
                         "passfile": str(secret),
                     },
                     "api": {"tokens_file": str(tokens), "port": port},
-                    "worker": {"bindings_file": str(bindings), "automatic_retries": 0},
+                    "worker": {"bindings_file": str(bindings), "automatic_retries": retries},
                 }
             )
         )

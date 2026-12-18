@@ -32,10 +32,13 @@ def test_scripts():
         "index45": 45,
         "same_body6": 6,
     }
-    for tool in (
+    tools = (
         "run_sync_control full_cache_schedule stage_discharge_roster stage_discharge_worker "
         "r6_readback check_rx01b_launch check_cdm_reader sf02_plan94 sf02_readonly upgrade_final"
-    ).split():
+    ).split()
+    if (ROOT / "MANIFEST.json").exists():
+        assert set(tools) == {p.stem for p in (ROOT / "tools").glob("*.py")}
+    for tool in tools:
         cmd = [sys.executable, str(ROOT / "tools" / (tool + ".py"))]
         subprocess.run(cmd + ["--help"], check=True, capture_output=True)
         assert subprocess.run(cmd + ["--invalid-option"], capture_output=True).returncode
@@ -66,6 +69,8 @@ def history(settings):
     return (
         read(db, "SELECT job_id,status,record_json FROM sync_control.job ORDER BY job_id"),
         read(c, "SELECT * FROM cdm.surgery_record ORDER BY document_id"),
+        read(i, "SELECT * FROM sync_ops.sync_checkpoint ORDER BY interface_name"),
+        read(db, "SELECT * FROM sync_control.job_unit ORDER BY unit_id"),
         read(c, "SELECT * FROM sync_delivery.receipt ORDER BY interface_name,source_key_hash"),
         read(c, "SELECT * FROM sync_delivery.operation ORDER BY operation_id"),
         read(i, "SELECT * FROM sync_delivery.current_revision ORDER BY generation"),
@@ -96,10 +101,17 @@ def test_upgrade(databases, tmp_path):
         db,
         """INSERT INTO sync_control.job(job_id,idempotency_key,request_hash,status,created_at,updated_at,record_json)
         SELECT id,id::text,repeat('a',64),st,now(),now(),
-        jsonb_build_object('job_id',id,'created_at',now(),'updated_at',now(),'request',jsonb_build_object('profile','accepted_manual'),'idempotency_key',id::text,'request_hash',repeat('a',64),'status',st)
+        jsonb_build_object('job_id',id,'created_at',now(),'updated_at',now(),'request',jsonb_build_object('profile','accepted_manual','plan_version',2),'idempotency_key',id::text,'request_hash',repeat('a',64),'status',st)
         FROM (SELECT gen_random_uuid() id,CASE WHEN n<=702 THEN 'succeeded'
         WHEN n<=709 THEN 'failed' ELSE 'completed_with_source_limitations' END st
         FROM generate_series(1,713)n) s""",
+    )
+    write(
+        db,
+        """INSERT INTO sync_control.job_unit(unit_id,job_id,sequence,status,record_json)
+        SELECT uid,job_id,0,'failed',jsonb_build_object('unit_id',uid,'job_id',job_id,'status','failed',
+        'execution_attempts',1,'retry_at','2000-01-01T00:00:00+00:00','result',jsonb_build_object('retry_policy','bounded'))
+        FROM (SELECT gen_random_uuid() uid,job_id FROM sync_control.job WHERE status='failed' LIMIT 1) f""",
     )
     old, new = u.specs(u.DISCHARGE_TIME_REVISION), u.specs(u.UNIFIED_REVISION)
     epoch = read(i, "SELECT epoch FROM sync_delivery.identity")[0][0]
@@ -115,6 +127,14 @@ def test_upgrade(databases, tmp_path):
                 "VALUES(%s,%s,%s)",
                 (name, epoch, contract_identity(spec, u.DELIVERY)),
             )
+    write(
+        i,
+        """INSERT INTO sync_ops.sync_checkpoint
+        (interface_name,last_window_start,last_window_end,last_batch_id,records_total)
+        SELECT interface_name,window_start,window_end,batch_id,rows_fetched
+        FROM sync_ops.sync_batch WHERE interface_name IN %s""",
+        (u.CHANGED,),
+    )
     for meta in record_contracts().values():
         s = meta.spec
         write(
@@ -145,7 +165,7 @@ def test_upgrade(databases, tmp_path):
             ):
                 write(cfg, f"ALTER TABLE {schema}.{table} OWNER TO medqc_owner")
     before = history(settings)
-    assert list(map(len, before)) == [713, 644, 3, 3, 3, 41]
+    assert list(map(len, before)) == [713, 644, 3, 1, 3, 3, 3, 41]
     if root != ROOT:
         service_cycle(db, tmp_path / "old", root, revision=u.DISCHARGE_TIME_REVISION)
     else:
@@ -206,7 +226,7 @@ def test_upgrade(databases, tmp_path):
         assert len(u.transition(iq, cq, apply=True)) == 3
         assert all(r[-1] for r in u.transition(iq, cq, apply=True))
     assert history(settings) == before
-    service_cycle(db, tmp_path / "new", provision=False, revision=u.UNIFIED_REVISION)
+    service_cycle(db, tmp_path / "new", provision=False, retries=2, revision=u.UNIFIED_REVISION)
     assert history(settings) == before
     assert read(db, "SELECT count(*) FROM sync_control.job WHERE next_retry_at IS NOT NULL") == [
         (0,)
@@ -262,7 +282,7 @@ def test_upgrade(databases, tmp_path):
             "USING(interface_name,mapping_hash,activation) WHERE interface_name=%s",
             (name,),
         ) == [(3,)]
-    assert history(settings)[:2] == before[:2]
+    assert history(settings)[:4] == before[:4]
     restored = []
     for cfg in settings:
         target = replace(

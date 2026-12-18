@@ -438,6 +438,8 @@ class PostgresJobRepository:
         with closing(self._connect(True)) as connection, connection.cursor() as cursor:
             cursor.execute(
                 "SELECT j.job_id::text FROM sync_control.job j WHERE j.status='failed' "
+                # RX01b 无执行身份及任务级重试元数据，不自动拾取其历史失败单元。
+                "AND j.record_json ? 'binding_identity' AND j.record_json ? 'next_retry_at' "
                 "AND j.record_json->'request'->>'plan_version'='2' "
                 "AND (COALESCE(j.record_json->'error'->>'failure_scope','')<>'global' "
                 "OR j.record_json->'error'->>'retry_policy'='bounded') AND EXISTS("
