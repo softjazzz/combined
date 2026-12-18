@@ -45,7 +45,12 @@ class DailyFiles:
 
     serial_approval_ref: str | None = None
 
+    isolated_document_policy: bool = False
+
     def roster_digest(self, day):
+        if self.isolated_document_policy:
+            return sha256_hex(canonical_json([self.visit_index.digest(), "documents-v1",
+                self.serial_from_day.isoformat() if self.serial_from_day else None, self.serial_approval_ref]))
         policy = self.visit_index
         if not policy:
             return None
@@ -103,6 +108,7 @@ class DailyFiles:
                 "senior_directory_time",
                 "discharge_roster",
                 "scan_from_day",
+                "isolated_document_policy",
                 "isolated_surgery_serial_from_day",
                 "surgery_serial",
                 "late_four_from_day",
@@ -243,6 +249,10 @@ class DailyFiles:
                     "serial_release_locked",
                 )
             serial_day = start
+        candidate = value.get("isolated_document_policy", False)
+        _require(type(candidate) is bool and (not candidate or (
+            policy and policy.target=="isolated" and four_documents and discharge_roster
+        )), "document_policy_scope")
         return cls(
             case_file,
             directory,
@@ -258,6 +268,7 @@ class DailyFiles:
             rx_file,
             serial_day,
             serial_ref,
+            candidate,
         )
 
 

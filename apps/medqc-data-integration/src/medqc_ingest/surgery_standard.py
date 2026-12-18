@@ -209,44 +209,20 @@ def _revision_blocks(live, *, kind=KIND, serial_bodies=None, windows=None):
 
         return serial_block, lambda doc: doc in live and live[doc].action == "HOLD"
 
-    if kind == KIND:
-        # 同前缀只能提示身份待核。不得跨完整文书号传播删除、HOLD 或排序。
-        peers = Counter(_family(doc) for doc in live)
+    # 同前缀只能提示身份待核。删除只作用于合同批准的完整文书号。
+    peers = Counter(
+        _family(doc) for doc, rev in live.items()
+        if kind == KIND or rev.reasons != ("IS_DELETED_APPROVED_HOLD",)
+    )
 
-        def blocked(doc, current):
-            if current and current.action == "HOLD":
-                return "held"
-            if current and peers[_family(doc)] > 1:
-                return "ambiguous_revision"
-            return None
-
-        return blocked, lambda doc: doc in live and live[doc].action == "HOLD"
-
-    # 其余文书沿用既有合同。
-
-    families = Counter()
-    held_revisions = {}
-    for doc, current in live.items():
-        family = _family(doc)
-        # 只有单独命中已批准作废的修订不构成并存歧义。所有 HOLD 仍阻断低修订。
-        if current.reasons != ("IS_DELETED_APPROVED_HOLD",):
-            families[family] += 1
-        if family[0] == "revision" and current.action == "HOLD":
-            revision = int(doc.rsplit("||", 1)[1])
-            held_revisions[family] = max(held_revisions.get(family, -1), revision)
-
-    def held_at_or_after(doc):
-        maximum = held_revisions.get(_family(doc))
-        return maximum is not None and int(doc.rsplit("||", 1)[1]) <= maximum
-
-    def revision_block(doc, current):
-        if (current and current.action == "HOLD") or held_at_or_after(doc):
+    def blocked(doc, current):
+        if current and current.action == "HOLD":
             return "held"
-        if current and families[_family(doc)] > 1:
+        if current and peers[_family(doc)] > 1:
             return "ambiguous_revision"
         return None
 
-    return revision_block, held_at_or_after
+    return blocked, lambda doc: doc in live and live[doc].action == "HOLD"
 
 
 def _current_evidence(iq, contract, native, *, require_complete=False):
@@ -486,7 +462,7 @@ def _sync_row(
         return conflict("insert_owner_collision")
     if values is None:
         # 异号并存不能撤销手术原件。后继代际待核时保留原指纹与原代际。
-        if preserve_current and owner and (kind == KIND or owner[2] == generation):
+        if preserve_current and owner:
             if row:
                 return "retained"
             if owner[3] is not None:
@@ -819,8 +795,6 @@ def reconcile_case(
 
         diagnostics = {}
 
-        unsafe_families = {_family(doc) for doc, rev in live.items() if rev.action != "USABLE"}
-
         def sync(keys, key, generation, values, *, reason=None, frozen_reasons=None):
             # 只有本键合同明确批准的删除才能撤回，未知状态不等价于删除。
             if kind == KIND and values is None:
@@ -834,7 +808,7 @@ def reconcile_case(
                 kind == KIND
                 and reason
                 in {"ambiguous_revision", "empty", "unverified_hold", "possible_duplicate"}
-            ) or (reason == "ambiguous_revision" and _family(keys[3]) not in unsafe_families)
+            ) or reason == "ambiguous_revision"
             diag = diagnostics.setdefault(key, {})
             observed = None
             if q is not cq:

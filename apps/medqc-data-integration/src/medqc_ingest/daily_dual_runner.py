@@ -56,6 +56,7 @@ def run_members(
     retry,
     day,
     advance_pending=False,
+    independent_dates=False,
     discharge_anchors=None,
 ):
     # 冻结输入独立于处理结果。已提交但未确认的成员由标准行归属和CDM账本恢复。
@@ -90,6 +91,7 @@ def run_members(
             tuple(unit["native"]),
             unit["document"],
             execute=execute,
+            independent_dates=independent_dates,
             pin=unit["pin"],
             frozen={**members[_key]["frozen"], "day": day.isoformat()},
             historical_format_review=unit["baseline"] == "consistent",
@@ -516,6 +518,12 @@ def followup(
     serial_day = getattr(files, "serial_from_day", None)
     serial = bool(serial_day and roster_mode and day >= serial_day and four_documents)
     scope = [sorted(resolved.items()), evidence]
+    candidate = getattr(files,"isolated_document_policy",False)
+    if candidate:
+        require(not formal and four_documents and policy.target=="isolated","document_scope")
+        for role in ("ingest","cdm"):
+            require_isolated_target(getattr(binding,role),role)
+        scope.append("documents-v1")
     release = None
     if serial:
         release = (files.serial_approval_ref, serial_day.isoformat(), policy.digest())
@@ -594,6 +602,9 @@ def followup(
                         ),
                     )
             if not cases:
+                if candidate:
+                    from .document_gap import track
+                    track(db,state,binding,resolved,anchors,observation,policy)
                 return {
                     "fetched": 0,
                     "daily_empty_batches": 1,
@@ -627,6 +638,7 @@ def followup(
                 retry=True,
                 day=observation,
                 advance_pending=True,
+                independent_dates=candidate,
                 discharge_anchors=anchors,
             )
             other = _run_other_kinds(
@@ -648,6 +660,9 @@ def followup(
                 + sum(summary["errors"].values())
                 + other["failed"]
             )
+            if candidate:
+                from .document_gap import track
+                track(db,state,binding,resolved,anchors,observation,policy)
             if failures:
                 raise UnitFailure(
                     "daily_technical_failure",

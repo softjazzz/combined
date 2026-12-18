@@ -1,12 +1,15 @@
-"""Clinical 三类共享标准表逐键预演。只读，手术另走 SF02。"""
+"""Clinical 三类共享标准表逐键核查。正式库只读，隔离库可分步验证，手术另走 SF02。"""
 
-from datetime import date
-from pathlib import Path
 import argparse
 import json
+from datetime import date
+from pathlib import Path
+
 import history_recovery as h
 import sf02_readonly as proof
-from medqc_ingest import surgery_standard as std, daily_dual as dual
+
+from medqc_ingest import daily_dual as dual
+from medqc_ingest import surgery_standard as std
 from medqc_ingest.control.runtime import ControlRuntime
 from medqc_ingest.domain import IngestError
 from medqc_ingest.frozen_replay import require_isolated_target
@@ -22,94 +25,53 @@ def target_identity(kind, case, doc):
     return identity
 
 
-def preview(i, q, b, kind, case, native, doc, day):
+def preview(
+    i,
+    q,
+    b,
+    kind,
+    case,
+    native,
+    doc,
+    day,
+    *,
+    independent_dates=False,
+    evidence=None,
+    write=False,
+    expected=None,
+):
     h.need(kind in KINDS, "dedicated_adapter")
-    keys = target_identity(kind, case, doc)[2:]
+    target_identity(kind, case, doc)
     h.need(case[1:] == native[1:], "identity")
     h.need(
         proof.binding_status(dual.binding_rows(q, case, native), case, native) == "unique",
         "binding",
     )
-    contract = b.contracts[kind]
     epoch = h.one(i, "SELECT epoch::text FROM sync_delivery.identity")[0]
-    active = h.one(
-        q,
-        "SELECT source_epoch::text,mapping_hash,activation,bootstrap_required FROM sync_delivery.contract WHERE interface_name=%s",
-        (contract.spec.name,),
-    )
-    h.need(
-        active
-        and active[0] == epoch
-        and active[1] == h.contract_identity(contract.spec, contract.spec.evidence_version)
-        and not active[3],
-        "contract",
-    )
     proofs = {}
     proof.anchors(i, q, epoch, day, {case}, proofs=proofs)
     h.need(case in proofs, "discharge_anchor")
     proof.dr.verify_anchor(i, q, case, proofs[case])
-    th = h.digest(dict(zip(std.KEYS, keys, strict=True)))
-    h.need(
-        not h.one(
-            q,
-            "SELECT 1 FROM sync_delivery.receipt WHERE interface_name=%s AND target_key_hash=%s LIMIT 1",
-            ("web." + kind, th),
-        ),
-        "web_receipt",
-    )
-    owner = dual.OWNER if kind == dual.KIND else std._owner_table(kind)
-    present = h.one(q, f"SELECT 1 FROM cdm.{kind} WHERE {std.WHERE_KEY}", keys)
-    owned = h.one(q, f"SELECT 1 FROM {owner} WHERE {std.WHERE_KEY}", keys)
-    h.need(not present and not owned, "target_or_owner")
-    records = std._current_evidence(i, contract, native, require_complete=True)
-    h.need(doc in records, "missing_revision")
-    rev = records[doc][0]
-    h.need(rev.action == "USABLE", "lifecycle")
-    if kind == dual.KIND:
-        action, reason, pub, other = dual._current_result(
+    from medqc_ingest.document_gap import Gap, evaluate
+
+    try:
+        seal = evaluate(
             i,
             q,
-            keys,
+            b,
+            kind,
+            case,
             native,
-            contract,
-            records,
-            rev,
-            dual.dedup._clinical_notes(records, {}),
-            epoch,
-            False,
-            historical_format_review=False,
+            doc,
+            proofs[case],
+            independent_dates=independent_dates,
+            write=write,
+            expected=expected,
         )
-        h.need(action == "would_insert" and pub and not other, "daily_conflict")
-    else:
-        blocked, _ = std._revision_blocks({d: v[0] for d, v in records.items()}, kind=kind)
-        h.need(not blocked(doc, rev), "family")
-        materials = std.primary_store._collect(
-            i, q, "clinical", kind, native, contract, exact_key=rev.source_key
-        )
-        h.need(len(materials) == 1, "material")
-        m = materials[0]
-        pub = m["publication"]
-        h.need(
-            tuple(m["native_key"]) == (*native, doc)
-            and pub["generation"] == rev.generation
-            and pub["row_hash"] == rev.pin
-            and m["body"]
-            and m["body"].strip(),
-            "version_or_empty",
-        )
-        values = std._values(m, std._has_record_datetime(q, kind), kind)
-        action = std._sync_row(
-            q,
-            keys,
-            epoch,
-            rev.source_key,
-            rev.generation,
-            values,
-            write=False,
-            insert_only=True,
-            kind=kind,
-        )
-        h.need(action == "would_insert", "standard_conflict")
+    except Gap as e:
+        raise h.Block(str(e)) from None
+    if evidence is not None:
+        evidence.append(seal)
     return "candidate_only"
 
 
@@ -134,7 +96,7 @@ def inspect(b, policy, entries):
         doc = e["document_id"]
         ident = target_identity(e["kind"], case, doc)
         h.need(
-            case and all(type(k) == str and k.strip() for k in ident) and ident not in seen,
+            case and all(type(k) is str and k.strip() for k in ident) and ident not in seen,
             "identity",
         )
         seen.add(ident)
@@ -144,27 +106,204 @@ def inspect(b, policy, entries):
                 std.locked_snapshot(b.cdm, "cdm", (), readonly=True) as q,
             ):
                 result.append(
-                    preview(i, q, b, e["kind"], case, native, doc, date.fromisoformat(e["day"]))
+                    preview(
+                        i,
+                        q,
+                        b,
+                        e["kind"],
+                        case,
+                        native,
+                        doc,
+                        date.fromisoformat(e["day"]),
+                    )
                 )
         except (h.Block, IngestError) as err:
             result.append(str(err) if isinstance(err, h.Block) else "contract_evidence")
     return result
 
 
+def run_scope(
+    b,
+    policy,
+    entries,
+    *,
+    mode="documents",
+    index_source=None,
+    approval=None,
+    expected=None,
+    dates=False,
+):
+    """先逐键只读冻结，再单独批准绑定或补文。现场仅允许只读。"""
+    import re
+    from hashlib import sha256
+
+    from medqc_ingest import clinical_visit_index
+    from medqc_ingest import document_gap as gap
+    from medqc_ingest.daily_dual_runner import _parse_bindings
+    from medqc_ingest.surgery_standard_single import _endpoint
+
+    write = approval is not None
+    h.need(
+        mode in ("bindings", "documents") and type(entries) is list and 0 < len(entries) <= 500,
+        "scope",
+    )
+    if policy.target == "formal":
+        h.need(not write, "readonly")
+        for role in ("ingest", "cdm"):
+            _endpoint(getattr(b, role), role)
+    else:
+        h.need(policy.target == "isolated", "isolated_scope")
+        for role in ("ingest", "cdm"):
+            require_isolated_target(getattr(b, role), role)
+    if write:
+        h.need(
+            re.fullmatch(mode + r"-[a-zA-Z0-9_-]{6,80}", approval)
+            and expected
+            and expected["scope_sha"] == h.digest([mode, dates, policy.digest(), entries])
+            and len(expected["rows"]) == len(entries),
+            "approval",
+        )
+    out = []
+    seen = set()
+    for pos, e in enumerate(entries):
+        try:
+            fields = (
+                {"native", "day"}
+                if mode == "bindings"
+                else {"native", "day", "kind", "document_id"}
+            )
+            h.need(
+                set(e) == fields
+                and isinstance(e["native"], list)
+                and len(e["native"]) == 3
+                and all(isinstance(x, str) and x.strip() for x in e["native"]),
+                "identity",
+            )
+            native = tuple(e["native"])
+            case, _ = proof.identity(policy, native, native)
+            h.need(case, "mapping")
+            day = date.fromisoformat(e["day"])
+            kind = e.get("kind", dual.KIND)
+            ident = case if mode == "bindings" else target_identity(kind, case, e["document_id"])
+            h.need(ident not in seen, "duplicate_input")
+            seen.add(ident)
+            if write:
+                planned = expected["rows"][pos]
+                h.need(planned["status"] == "candidate", "not_approved")
+            with gap.locked(b, kind, write) as (i, q):
+                if mode == "bindings":
+                    h.need(
+                        index_source
+                        and (
+                            policy.target != "formal"
+                            or (
+                                index_source.user == "medqc_rx_reader"
+                                and index_source.database == "clinical_data"
+                            )
+                        ),
+                        "reader",
+                    )
+                    raw = clinical_visit_index.binding_csv(index_source, {case}, policy)
+                    resolved, amb = _parse_bindings(raw, sha256(raw).hexdigest())
+                    h.need(
+                        resolved == {case: native} and not amb,
+                        "index_missing_or_multiple",
+                    )
+                    epoch = h.one(i, "SELECT epoch::text FROM sync_delivery.identity")[0]
+                    anchors = {}
+                    proof.anchors(i, q, epoch, day, {case}, proofs=anchors)
+                    h.need(case in anchors, "discharge_anchor")
+                    proof.dr.verify_anchor(i, q, case, anchors[case])
+                    status = proof.binding_status(dual.binding_rows(q, case, native), case, native)
+                    h.need(
+                        status == "missing",
+                        "already_bound" if status == "unique" else "binding_conflict",
+                    )
+                    seal = h.digest([case, native, anchors[case], sha256(raw).hexdigest()])
+                    if write:
+                        h.need(seal == planned["seal"], "plan_drift")
+                        dual.bind_case(q, case, native, execute=True)
+                else:
+                    seals = []
+                    preview(
+                        i,
+                        q,
+                        b,
+                        kind,
+                        case,
+                        native,
+                        e["document_id"],
+                        day,
+                        independent_dates=dates,
+                        evidence=seals,
+                        write=write,
+                        expected=planned["seal"] if write else None,
+                    )
+                    seal = seals[0]
+            out.append({"status": "inserted" if write else "candidate", "seal": seal})
+        except (gap.Gap, h.Block, IngestError, ValueError, TypeError, KeyError) as exc:
+            out.append(
+                {
+                    "status": "held",
+                    "reason": str(exc)
+                    if isinstance(exc, (gap.Gap, h.Block))
+                    else "evidence_or_input",
+                }
+            )
+    return {
+        "scope_sha": h.digest([mode, dates, policy.digest(), entries]),
+        "mode": mode,
+        "checks_only": not write,
+        "approval": approval,
+        "rows": out,
+    }
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("worker-config", "scope", "report"):
         parser.add_argument("--" + arg, type=Path, required=True)
+    parser.add_argument("--mode", choices=["documents", "bindings"], default="documents")
+    parser.add_argument("--independent-days", action="store_true")
+    parser.add_argument("--isolated-approval")
+    parser.add_argument("--plan", type=Path)
+    parser.add_argument("--plan-sha256")
     a = parser.parse_args()
     try:
         bindings = ControlRuntime.load(a.worker_config, role="worker").load_bindings()
-        rows = inspect(
-            bindings["clinical_primary_pilot"],
-            bindings["daily_dual"].visit_index,
+        from dataclasses import replace
+        from hashlib import sha256
+
+        b = bindings["clinical_primary_pilot"]
+        files = bindings["daily_dual"]
+        policy = files.visit_index
+        src = None
+        if a.mode == "bindings":
+            src = b.source
+            if policy.target == "formal":
+                h.need(
+                    files.rx_source_user == "medqc_rx_reader" and files.rx_password_file,
+                    "reader",
+                )
+                src = replace(src, user=files.rx_source_user, password_file=files.rx_password_file)
+        plan = None
+        if a.isolated_approval:
+            raw = h.protected(a.plan)
+            h.need(sha256(raw).hexdigest() == a.plan_sha256, "plan_hash")
+            plan = json.loads(raw)
+        h.need(not a.report.exists(), "report_exists")
+        report = run_scope(
+            b,
+            policy,
             json.loads(h.protected(a.scope)),
+            mode=a.mode,
+            index_source=src,
+            approval=a.isolated_approval,
+            expected=plan,
+            dates=a.independent_days,
         )
-        h.save(a.report, h.canonical_json(dict(checks_only=True, results=rows)).encode())
-        raise SystemExit(2 if set(rows) != {"candidate_only"} else 0)
+        h.save(a.report, h.canonical_json(report).encode())
+        raise SystemExit(2 if any(r["status"] == "held" for r in report["rows"]) else 0)
     except Exception as err:
         print(type(err).__name__)
         raise SystemExit(1) from None
