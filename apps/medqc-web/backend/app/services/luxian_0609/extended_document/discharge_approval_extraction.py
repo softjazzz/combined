@@ -72,7 +72,9 @@ _DISCHARGE_NEGATION_GUARD_PATTERN = re.compile(
 )
 _DISCHARGE_CONDITION_OR_TENTATIVE_GUARD_PATTERN = re.compile(
     r"(?:"
-    r"(?:若|如果|如(?!前|常|下|期|约|实|今|上|此|故|初)|倘若|待|等到?|视情况|视病情|必要时|届时)"
+    r"(?:若|如果|如(?!前|常|下|期|约|实|今|上|此|故|初)|倘若|待|等到"
+    r"|(?:(?<![\u4e00-\u9fffA-Za-z0-9])|(?<=[需须要先请可拟再仍尚暂]))等(?!处理[，,。；;]|对症|支持|措施|用药|药物|方式|症状|不适)"
+    r"|视情况|视病情|必要时|届时)"
     r"[^。！？!?；;\n]{0,20}(?:可|拟|考虑|决定|办理|安排|予|再)?[^。！？!?；;\n]{0,8}(?:出院|离院)"
     r"|(?:决定|评估|考虑)是否[^。！？!?；;\n]{0,8}(?:出院|离院)"
     r"|可考虑[^。！？!?；;\n]{0,6}(?:出院|离院)"
@@ -161,7 +163,9 @@ def _prefix_has_unoverridden_non_senior_subject(
     return _SENIOR_SUBJECT_PATTERN.search(prefix[non_senior_end:]) is None
 
 
-def has_affirmative_discharge_disposition(text: str) -> bool:
+def has_affirmative_discharge_disposition(
+    text: str, *, senior_document_context: bool = False
+) -> bool:
     """核验文本中至少存在一个非否定、非条件/暂定计划且非患方/下级医师主体的明确出院处置分句。"""
     if not text or not text.strip():
         return False
@@ -199,12 +203,16 @@ def has_affirmative_discharge_disposition(text: str) -> bool:
                     # 句首说话人为下级医师/患方时，后续分句若未重新出现上级医师主体，同样拒绝放行。
                     if sentence_non_senior_speaker and not _SENIOR_SUBJECT_PATTERN.search(local_prefix):
                         continue
-                    # 裸“拟...出院”缺乏明确授权动词且全句无上级医师身份支撑时，视为暂定计划拒绝放行。
+                    # 裸“拟...出院”缺乏明确授权动词且全句及同文书前序上下文无上级医师身份支撑时，视为暂定计划拒绝放行。
                     matched_span = match.group(0)
                     if (
                         "拟" in matched_span
                         and not _EXPLICIT_AUTH_VERB_PATTERN.search(clause[: match.end()])
-                        and not (sentence_has_senior or _SENIOR_SUBJECT_PATTERN.search(local_prefix))
+                        and not (
+                            senior_document_context
+                            or sentence_has_senior
+                            or _SENIOR_SUBJECT_PATTERN.search(local_prefix)
+                        )
                     ):
                         continue
                     return True
@@ -902,7 +910,9 @@ def _parse(
                     documents=documents,
                     passages=passages,
                 )
-                if passages is not None and _approval_passage_lacks_disposition(assertion):
+                if passages is not None and _approval_passage_lacks_disposition(
+                    assertion, document=documents_by_id.get(local_doc_id)
+                ):
                     raise ValueError("verified item lacks disposition")
                 verified_assertions[local_doc_id] = assertion
         except ValueError:
@@ -961,7 +971,10 @@ def _parse(
             and passages is not None
             and len(recoverable_ids) == len(missing_ref_ids)
             and bool(recoverable_ids)
-            and not any(_approval_passage_lacks_disposition(item) for item in assertions.values())
+            and not any(
+                _approval_passage_lacks_disposition(item, document=documents_by_id.get(item.local_doc_id))
+                for item in assertions.values()
+            )
         ):
             raise _RecoverableParseFailure(
                 "invalid passage reference",
@@ -1214,10 +1227,40 @@ async def _extract_discharge_approval_once(
     )
 
 
-def _approval_passage_lacks_disposition(assertion: DischargeApprovalAssertion) -> bool:
+def _has_verified_preceding_senior_context(
+    assertion: DischargeApprovalAssertion,
+    document: DischargeApprovalInput | None,
+) -> bool:
+    """确认上级医师查房记录的跨段上下文由前序上级医师主导且未被下级医师主体覆盖。"""
+    if document is None or document.source_type != "senior_course_record":
+        return False
+    if assertion.source_span is None:
+        return False
+    start = assertion.source_span[0]
+    if start <= 0 or start > len(document.text):
+        return False
+    preceding = document.text[:start]
+    senior_matches = list(_SENIOR_SUBJECT_PATTERN.finditer(preceding))
+    if not senior_matches:
+        return False
+    last_senior_end = senior_matches[-1].end()
+    if _JUNIOR_PHYSICIAN_SUBJECT_PATTERN.search(preceding[last_senior_end:]):
+        return False
+    return True
+
+
+def _approval_passage_lacks_disposition(
+    assertion: DischargeApprovalAssertion,
+    *,
+    document: DischargeApprovalInput | None = None,
+) -> bool:
     return (
-        assertion.opinion == "approved" and assertion.role == "senior"
-        and not has_affirmative_discharge_disposition(assertion.quote)
+        assertion.opinion == "approved"
+        and assertion.role == "senior"
+        and not has_affirmative_discharge_disposition(
+            assertion.quote,
+            senior_document_context=_has_verified_preceding_senior_context(assertion, document),
+        )
     )
 
 
@@ -1375,12 +1418,14 @@ async def extract_discharge_approval(
         and "出院医嘱" in assertion.quote
         and "出院" not in assertion.quote.replace("出院医嘱", "")
     }
+    documents_by_id = {item.local_doc_id: item for item in documents}
     if numbered_passages:
         instruction_ids.update(
             assertion.local_doc_id for assertion in result.assertions
-            if _approval_passage_lacks_disposition(assertion)
+            if _approval_passage_lacks_disposition(
+                assertion, document=documents_by_id.get(assertion.local_doc_id)
+            )
         )
-    documents_by_id = {item.local_doc_id: item for item in documents}
     role_ids = {
         assertion.local_doc_id for assertion in result.assertions
         if assertion.opinion in {"approved", "patient_request"}
@@ -1409,7 +1454,9 @@ async def extract_discharge_approval(
                 lacks_disposition_ids = {
                     assertion.local_doc_id
                     for assertion in result.assertions
-                    if _approval_passage_lacks_disposition(assertion)
+                    if _approval_passage_lacks_disposition(
+                        assertion, document=documents_by_id.get(assertion.local_doc_id)
+                    )
                 }
                 for assertion in result.assertions:
                     if assertion.local_doc_id in lacks_disposition_ids:
@@ -1477,7 +1524,9 @@ async def extract_discharge_approval(
         invalid_ids = {
             assertion.local_doc_id
             for assertion in result.assertions
-            if _approval_passage_lacks_disposition(assertion)
+            if _approval_passage_lacks_disposition(
+                assertion, document=documents_by_id.get(assertion.local_doc_id)
+            )
         }
         if invalid_ids:
             for assertion in result.assertions:

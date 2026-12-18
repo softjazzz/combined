@@ -85,12 +85,28 @@ _AMBIGUOUS_STRUCTURED_OUTCOME_PATTERN = re.compile(
     r"转归未知|转归不详|结局未知|结局不详|不详|未知|其他"
     r")"
 )
+_STRICT_STRUCTURED_OUTCOME_ENUM_FIELDS = (
+    "condition_transform",
+    "discharge_status",
+    "discharge_type",
+    "discharge_outcome",
+)
+_EXPLICIT_UNKNOWN_OUTCOME_ENUM = frozenset({"其他", "不详", "未知", "不明"})
 _AMBIGUOUS_NARRATIVE_OUTCOME_PATTERN = re.compile(
     r"(?:"
     r"转院|医嘱转院|转上级医院|转外院|"
     r"自动出院|非医嘱离院|签字出院|签字离院|放弃治疗|拒绝继续治疗|自动离院|"
-    r"未愈|濒死|转归未知|转归不详|出院情况不详|结局未知|结局不详|"
-    r"(?:出院方式|离院方式|病情转归|转归|出院情况|出院状态)\s*[:：]\s*(?:其他|不详|未知|危重)"
+    r"未愈|濒死|转归未知|转归不详|转归不明|出院情况不详|出院情况不明|结局未知|结局不详|结局不明|"
+    r"(?:出院方式|离院方式|病情转归|转归|出院情况|出院状态)\s*[:：]\s*(?:其他|不详|未知|不明|危重)"
+    r")"
+)
+_AMBIGUOUS_CONDITION_NARRATIVE_PATTERN = re.compile(
+    r"(?:"
+    r"转院|医嘱转院|转上级医院|转外院|"
+    r"自动出院|非医嘱离院|签字出院|签字离院|放弃治疗|拒绝继续治疗|自动离院|"
+    r"未愈|未见好转|无好转|病情加重|恶化|危重|病危|濒死|"
+    r"转归未知|转归不详|转归不明|出院情况不详|出院情况不明|结局未知|结局不详|结局不明|"
+    r"(?:出院方式|离院方式|病情转归|转归|出院情况|出院状态)\s*[:：]\s*(?:其他|不详|未知|不明|危重)"
     r")"
 )
 # 权威结构化存活转归精确词表：仅用于结构化转归列零调用快路径，绝不作用于自由文本叙述。
@@ -717,10 +733,24 @@ def _evaluate_ordinary_discharge_outcome_safety(
         if _AMBIGUOUS_STRUCTURED_OUTCOME_PATTERN.search(val):
             return "reject"
 
-    # 3. 出院记录结构化转归、出院情况或出院医嘱中含非标准/不明表达时直接拦截。
-    for val in (*doc_outcome_values, resolved_condition, resolved_order):
+    # 3. 区分结构化转归枚举列与自由文本「出院情况」「出院医嘱」：
+    #    - 纯结构化枚举列沿用 _AMBIGUOUS_STRUCTURED_OUTCOME_PATTERN（包含枚举值“其他/不详/未知”）；
+    #    - 自由文本出院情况/出院医嘱按临床转归语义与显式“转归：其他/出院情况：不详”拦截，
+    #      避免把常规出院医嘱中的普通词“其他”（如“其他不适随诊”）误判为转归不明。
+    strict_doc_enum_values = [_clean(doc.get(key)) for key in _STRICT_STRUCTURED_OUTCOME_ENUM_FIELDS]
+    for val in strict_doc_enum_values:
         if val and _AMBIGUOUS_STRUCTURED_OUTCOME_PATTERN.search(val):
             return "reject"
+    for cond_val in (_clean(doc.get("discharge_condition")), resolved_condition):
+        if not cond_val:
+            continue
+        if cond_val in _EXPLICIT_UNKNOWN_OUTCOME_ENUM or _AMBIGUOUS_CONDITION_NARRATIVE_PATTERN.search(cond_val):
+            return "reject"
+    if resolved_order and (
+        resolved_order in _EXPLICIT_UNKNOWN_OUTCOME_ENUM
+        or _AMBIGUOUS_NARRATIVE_OUTCOME_PATTERN.search(resolved_order)
+    ):
+        return "reject"
 
     # 4. 正文风险告知/评分等死亡字样交由兜底语义核验（无 LLM 时仍保持 data_gap）；
     #    无死亡字样但正文出现转院/自动出院/放弃治疗/未愈/濒死/不明转归时一律拦截。
