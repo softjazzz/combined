@@ -6,10 +6,10 @@ from dataclasses import replace
 from pathlib import Path
 
 from medqc_ingest.control.accepted import (
-    PROFILE,
-    AcceptedManualCatalog,
     DISCHARGE_TIME_REVISION,
+    PROFILE,
     UNIFIED_REVISION,
+    AcceptedManualCatalog,
 )
 from medqc_ingest.delivery import contract_identity
 from medqc_ingest.domain import canonical_json, sha256_hex
@@ -248,17 +248,96 @@ DEFINITIONS = {
 }
 
 
+def identity_snapshot(control, ingest, cdm, expected=None):
+    """按正式投递算法验证现有绑定。不创建绑定，不修改 epoch。"""
+    result = {}
+    for name, cur in (("control", control), ("ingest", ingest), ("cdm", cdm)):
+        cur.execute(
+            "SELECT current_database(),oid::bigint FROM pg_database "
+            "WHERE datname=current_database()"
+        )
+        database, oid = cur.fetchone()
+        item = result[name] = {"database": database, "oid": oid}
+        if name != "control":
+            cur.execute("SELECT epoch::text FROM sync_delivery.identity")
+            rows = cur.fetchall()
+            require(len(rows) == 1 and rows[0][0], "database_epoch")
+            item["epoch"] = rows[0][0]
+    params = cdm.connection.get_dsn_parameters()
+    binding = sha256_hex(
+        canonical_json([params["host"].lower(), int(params["port"]), database, oid])
+    )
+    ingest.execute(
+        "SELECT binding_hash FROM sync_delivery.destination_binding WHERE destination=%s",
+        (result["cdm"]["epoch"],),
+    )
+    require(ingest.fetchall() == [(binding,)], "destination_binding_mismatch")
+    result["destination_binding"] = binding
+    digest = sha256_hex(canonical_json(result))
+    require(expected is None or expected == digest, "database_identity_changed")
+    return {"identity": result, "sha256": digest}
+
+
+def identity_check(expected):
+    from contextlib import ExitStack, closing
+
+    import psycopg2
+
+    with ExitStack() as stack:
+        cursors = []
+        for name in ("control", "ingest", "cdm"):
+            conn = stack.enter_context(
+                closing(psycopg2.connect(service="review_" + name, connect_timeout=5))
+            )
+            conn.set_session(readonly=True, isolation_level="REPEATABLE READ")
+            cur = stack.enter_context(conn.cursor())
+            cur.execute("SET LOCAL ROLE medqc_owner;SET LOCAL search_path=pg_catalog")
+            cur.execute(
+                "SELECT current_database(),current_user,current_setting('transaction_read_only')"
+            )
+            require(
+                cur.fetchone() == ("medqc_sync_" + name, "medqc_owner", "on"), "identity_target"
+            )
+            cursors.append(cur)
+        return identity_snapshot(*cursors, expected=expected)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.parse_args()
+    parser.add_argument("--identity", action="store_true")
+    parser.add_argument("--expect")
+    args = parser.parse_args()
+    if args.identity or args.expect is not None:
+        try:
+            print(json.dumps(identity_check(args.expect)))
+        except Exception as exc:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": str(exc)
+                        if type(exc) is ValueError
+                        and str(exc)
+                        in {
+                            "database_epoch",
+                            "destination_binding_mismatch",
+                            "database_identity_changed",
+                            "identity_target",
+                        }
+                        else type(exc).__name__,
+                    }
+                )
+            )
+            raise SystemExit(1) from None
+        raise SystemExit(0)
     print(
         json.dumps(
-            dict(
-                projection_revision=UNIFIED_REVISION,
-                delivery_revision=DELIVERY,
-                changes=CHANGED,
-                migrations=DDL,
-                writes=False,
-            )
+            {
+                "projection_revision": UNIFIED_REVISION,
+                "delivery_revision": DELIVERY,
+                "changes": CHANGED,
+                "migrations": DDL,
+                "writes": False,
+            }
         )
     )
