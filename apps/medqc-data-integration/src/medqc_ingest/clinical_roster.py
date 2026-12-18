@@ -201,7 +201,12 @@ def run_units(db, phase, *, retry, worker):
             with db:
                 db.execute(
                     "UPDATE units SET state='failed',result=? WHERE phase=? AND unit_key=?",
-                    (canonical_json({"reason": reason}), phase, key),
+                    (canonical_json({"reason": reason, "diagnostic": {
+                        "class": type(error).__name__ if type(error).__module__=="builtins" else "external",
+                        "sqlstate": error.pgcode if
+                        re.fullmatch("[A-Z0-9]{5}",str(getattr(error,"pgcode",None))) else None,
+                        "phase": phase if re.fullmatch("[a-z_]{1,50}",phase) else "unknown",
+                    }}), phase, key),
                 )
 
 

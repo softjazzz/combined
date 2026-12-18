@@ -86,6 +86,27 @@ def _same_id_decision(note, existing):
     return dedup.Decision("match", "same_id_exact", existing.document_id)
 
 
+def independent_days(note, clinical, cache):
+    """隔离候选要求另有经核验的标准文书，且全部同族成员逐对异日、异文。"""
+    family = std._family(note.document_id)
+    others = {n.document_id for n in cache if std._family(n.document_id)==family}
+    if not others or note.document_id in others:
+        return set()
+    seen = {}
+    for n in (*clinical,*cache):
+        if std._family(n.document_id)!=family:
+            continue
+        body=_format_body(n)
+        if not body or n.record_time is None:
+            return set()
+        pair=(n.record_time.date(),body)
+        if seen.setdefault(n.document_id,pair)!=pair:
+            return set()
+    if note.document_id not in seen or any(len(set(col))!=len(seen) for col in zip(*seen.values(),strict=True)):
+        return set()
+    return set(seen)-{note.document_id}
+
+
 def decide(note, clinical, cache, *, independent=()):
     """全住院逐字匹配，独立身份仅接受已验证的文书关联证据。"""
     body = dedup._body(note)
@@ -434,6 +455,7 @@ def _current_result(
     execute,
     *,
     historical_format_review,
+    independent_dates=False,
 ):
     row, owner = standard._standard_row(q, keys), read_owner(q, keys)
     if owner and (
@@ -579,6 +601,17 @@ def _current_result(
     if unconfirmed:
         reason, other = unconfirmed
         return "review", reason, pub, {"document_id": other}
+    if independent_dates and not row and not owner and not replaces:
+        # 仅补缺。所有候选兄弟均需要当前代际投递，旧身份、替代或 HOLD 留待核。
+        family = {d for d in records if std._family(d) == std._family(document)}
+        q.execute("SELECT document_id,other_document_id FROM sync_material.daily_dual_identity WHERE (institute_id,patient_id,visit_id)=(%s,%s,%s)",
+                  keys[:3])
+        if not any(family.intersection(pair) for pair in q.fetchall()):
+            candidates = independent_days(note, (*notes,*family_clues), target.values())
+            if candidates and all(
+                clinical_publication(iq,q,native,contract,records[d][0]) for d in family-{document}
+            ):
+                related = related | candidates
     decision = decide(note, (*notes, *family_clues), cache.values(), independent=related)
     match = decision.matched_document_id
     counterpart = None
@@ -704,8 +737,13 @@ def reconcile_member(
     frozen=None,
     historical_format_review=False,
     discharge_anchor=None,
+    independent_dates=False,
 ):
     """历史与队列入口共用。CDM行、归属、逐份结果同一事务提交。"""
+    if independent_dates:
+        from medqc_ingest.frozen_replay import require_isolated_target
+        for role in ("ingest","cdm"):
+            require_isolated_target(getattr(binding,role),role)
     with current_snapshot(binding, execute=execute, discharge_anchor=discharge_anchor) as (
         iq,
         q,
@@ -784,6 +822,7 @@ def reconcile_member(
                 epoch,
                 execute,
                 historical_format_review=historical_format_review,
+                independent_dates=independent_dates,
             )
         except IngestError as error:
             if error.location not in REVIEW_EVIDENCE:
