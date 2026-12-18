@@ -2,17 +2,29 @@
 from hmac import compare_digest
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from starlette.concurrency import run_in_threadpool
 
 from ..core.response import success_response
-from ..core.security import get_current_user
+from ..core.security import get_current_user, require_roles
 from ..services.discharge_record_gen.draft import prepare
 from ..services.discharge_record_gen.export import export_review
 from ..services.discharge_record_gen.qwen import compose_qwen, QwenModel
 from ..services.discharge_record_gen.selector import select_facts
 from ..services.discharge_record_gen.sources import load_material
+from ..services.discharge_record_gen.style_extractor import (
+    DEFAULT_EXTRACTOR_MODEL,
+    extract_department_style,
+)
+from ..services.discharge_record_gen.style_guard import StyleValidationError
+from ..services.discharge_record_gen.style_store import (
+    RevisionConflictError,
+    delete_department_profile,
+    get_style_catalog,
+    save_default_profile,
+    upsert_department_profile,
+)
 from ..services.discharge_record_gen.verification import preflight
 from ..services.doctor_case_scope import DoctorCaseScope, get_case_access_scope
 from ..services.medical_records.detail_service import inspect_institute_scope
@@ -106,3 +118,119 @@ def review(request: Request, response: Response, payload: Review, user=Depends(g
     if set(payload.acknowledged) != set(result["tasks"]):
         return success_response({"issues": ["请完成全部定向核对后再审核"]})
     return success_response({"issues": [], "output": export_review(draft.meta, payload.values)})
+
+
+_STYLE_CONFIG_ROLES = ("admin", "qc_manager", "sync_admin", "super_admin")
+_require_style_config_user = require_roles(*_STYLE_CONFIG_ROLES)
+
+
+class StyleDefaultUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    detail_level: Literal["concise", "standard", "detailed"] = "standard"
+    sections: dict[str, str] = Field(default_factory=dict)
+    focus_keywords: list[str] = Field(default_factory=list)
+    expected_revision: int | None = Field(default=None, ge=0)
+
+
+class DepartmentStyleUpsert(StyleDefaultUpdate):
+    display_name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
+    aliases: list[str] = Field(default_factory=list)
+    enabled: bool = True
+
+
+class StyleExtractRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    department_name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
+    examples: list[str] = Field(min_length=1, max_length=3)
+    model: QwenModel = DEFAULT_EXTRACTOR_MODEL
+
+
+@router.get("/style-profiles")
+def list_style_profiles(response: Response, _user=Depends(_require_style_config_user)):
+    response.headers["Cache-Control"] = "no-store"
+    return success_response(get_style_catalog())
+
+
+@router.put("/style-profiles/default")
+def update_default_style_profile(
+    response: Response,
+    payload: StyleDefaultUpdate,
+    user=Depends(_require_style_config_user),
+):
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        catalog = save_default_profile(
+            detail_level=payload.detail_level,
+            sections=payload.sections,
+            focus_keywords=payload.focus_keywords,
+            expected_revision=payload.expected_revision,
+            updated_by=str(user.get("username") or user.get("id") or "system"),
+        )
+        return success_response(catalog)
+    except StyleValidationError as exc:
+        raise HTTPException(422, str(exc)) from None
+    except RevisionConflictError as exc:
+        raise HTTPException(409, str(exc)) from None
+
+
+@router.post("/style-profiles/extract")
+async def extract_style_profile(
+    response: Response,
+    payload: StyleExtractRequest,
+    _user=Depends(_require_style_config_user),
+):
+    response.headers["Cache-Control"] = "no-store"
+    result = await extract_department_style(
+        department_name=payload.department_name,
+        examples=payload.examples,
+        model=payload.model,
+    )
+    return success_response(result)
+
+
+@router.put("/style-profiles/{profile_key}")
+def upsert_style_profile(
+    profile_key: str,
+    response: Response,
+    payload: DepartmentStyleUpsert,
+    user=Depends(_require_style_config_user),
+):
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        catalog = upsert_department_profile(
+            profile_key=profile_key,
+            display_name=payload.display_name,
+            aliases=payload.aliases,
+            enabled=payload.enabled,
+            detail_level=payload.detail_level,
+            sections=payload.sections,
+            focus_keywords=payload.focus_keywords,
+            expected_revision=payload.expected_revision,
+            updated_by=str(user.get("username") or user.get("id") or "system"),
+        )
+        return success_response(catalog)
+    except StyleValidationError as exc:
+        raise HTTPException(422, str(exc)) from None
+    except RevisionConflictError as exc:
+        raise HTTPException(409, str(exc)) from None
+
+
+@router.delete("/style-profiles/{profile_key}")
+def remove_style_profile(
+    profile_key: str,
+    response: Response,
+    expected_revision: int | None = Query(default=None, ge=0),
+    user=Depends(_require_style_config_user),
+):
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        catalog = delete_department_profile(
+            profile_key=profile_key,
+            expected_revision=expected_revision,
+            updated_by=str(user.get("username") or user.get("id") or "system"),
+        )
+        return success_response(catalog)
+    except RevisionConflictError as exc:
+        raise HTTPException(409, str(exc)) from None
+    except KeyError:
+        raise HTTPException(404, "未找到该科室写法配置") from None
