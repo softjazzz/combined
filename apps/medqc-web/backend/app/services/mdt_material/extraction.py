@@ -277,15 +277,19 @@ def _batches(segments):
 _EMBEDDED_DATE = re.compile(r"(?<!\d)(20\d{2})[-/.年](0?[1-9]|1[0-2])[-/.月](0?[1-9]|[12]\d|3[01])日?(?!\d)")
 _EMBEDDED_DATE_CATEGORIES = frozenset({"检验", "检查", "病情变化", "会诊意见", "手术操作", "治疗用药", "病史", "症状体征", "医生判断", "其他"})
 _CONTEXT_DATE_CATEGORIES = frozenset({"检验", "检查", "治疗用药", "手术操作", "病情变化"})
-_BEFORE_ADMISSION_DAYS_RE = re.compile(r"入院前\s*(\d{1,3})\s*(?:天|日)(?!\s*[+＋余多左右])")
-_AFTER_ADMISSION_DAYS_RE = re.compile(r"入院后\s*(\d{1,3})\s*(?:天|日)(?!\s*[+＋余多左右])")
-_ADMISSION_ORDINAL_DAY_RE = re.compile(r"入院第\s*(\d{1,3})\s*(?:天|日)")
-_BEFORE_ADMISSION_HOURS_RE = re.compile(r"入院前\s*(\d{1,2}(?:\.\d+)?)\s*(\+|＋|余|多)?\s*(?:小时|h|H)(\+|＋|余|多)?")
+_BEFORE_ADMISSION_DAYS_RE = re.compile(r"(?<![约近])入院前\s*(\d{1,3})\s*(?:天|日)(?!\s*[+＋余多左右许来])")
+_AFTER_ADMISSION_DAYS_RE = re.compile(r"(?<![约近])入院后\s*(\d{1,3})\s*(?:天|日)(?!\s*[+＋余多左右许来])")
+_ADMISSION_ORDINAL_DAY_RE = re.compile(r"(?<![约近])入院第\s*(\d{1,3})\s*(?:天|日)(?!\s*[+＋余多左右许来])")
+_BEFORE_ADMISSION_HOURS_RE = re.compile(
+    r"(?<![约近])入院前\s*(\d{1,2}(?:\.\d+)?)\s*(\+|＋|余|多|左右)?\s*(?:小时|h|H)(\+|＋|余|多|左右)?"
+)
 _SAME_DAY_ADMISSION_RE = re.compile(r"入院时|入院当天|入院当日|急诊接入|收入我科|以.{1,16}收入")
+_REL_QTY = r"(?:\d+(?:\.\d+)?|[一二两三四五六七八九十半数几多]+)"
+_REL_MOD = r"[+＋余多左右许来]"
+_REL_UNIT = r"(?:分钟|小时|h|H|天|日|周|星期|礼拜|个月|月|年)"
 _AMBIGUOUS_RELATIVE_RE = re.compile(
-    r"入院前\s*(?:\d+\s*[+＋余多左右]\s*(?:天|日|周|月|年|小时)|(?:数|几|多|半|余)?\s*(?:天|日|周|月|年|小时))"
-    r"|入院后\s*(?:\d+\s*[+＋余多左右]\s*(?:天|日)|(?:数|几|多)\s*(?:天|日))"
-    r"|(?:半月|半年|数天|几天|数日|数周|数月|数年|\d+(?:\.\d+)?\s*[+＋余多左右]?\s*(?:天|日|周|个月|月|年|小时))前"
+    rf"(?:约|近)?入院[前后]\s*(?:约|近)?(?:{_REL_QTY}\s*{_REL_MOD}?\s*{_REL_UNIT}\s*{_REL_MOD}?)"
+    rf"|(?:约|近)?(?:{_REL_QTY}\s*{_REL_MOD}?\s*{_REL_UNIT}\s*{_REL_MOD}?)\s*(?:以前|之前|前)"
 )
 _RELATIVE_CATEGORIES = frozenset({"病史", "症状体征", "治疗用药", "病情变化", "手术操作", "检查", "检验", "医生判断", "其他"})
 

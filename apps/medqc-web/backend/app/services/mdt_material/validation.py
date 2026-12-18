@@ -1213,6 +1213,7 @@ def _classify_provenance(
     *,
     section: str = "",
     doctor_edited: bool = False,
+    all_lab_rows: list[dict] | None = None,
 ) -> str:
     """服务端强制判定四种内容来源：structured / excerpt / ai_summary / doctor。"""
     if doctor_edited:
@@ -1238,7 +1239,7 @@ def _classify_provenance(
 
     if all(ref.row for ref in refs) and (
         all(_clause_is_structured_projection(c, refs) for c in clauses)
-        or matches_structured_card_projection(text, refs)
+        or matches_structured_card_projection(text, refs, all_lab_rows=all_lab_rows)
     ):
         return "structured"
     # 2. 全部由完整语义上下文原文摘录构成 → excerpt（先整句后分句，避免完整多逗号原句被前分句修饰语误拦）
@@ -1738,13 +1739,22 @@ def _verify(
     fact_refs = refs if section == "conflict" else clinical_refs
     from .structured_projection import matches_structured_card_projection
 
+    all_lab_rows = [
+        {
+            **ref.row,
+            "fact_id": ref.row.get("fact_id") or ref.fact_id,
+            "available_at": ref.row.get("available_at") or ref.available_at,
+        }
+        for ref in references.values()
+        if ref is not None and ref.row and "value" in ref.row
+    ]
     is_exact_structured_card = bool(
         not stale_evidence
         and not hard_issues
         and clinical_refs
         and len(clinical_refs) == len(refs)
         and all(ref.row for ref in clinical_refs)
-        and matches_structured_card_projection(text, clinical_refs)
+        and matches_structured_card_projection(text, clinical_refs, all_lab_rows=all_lab_rows)
     )
     if not is_exact_structured_card:
         for ref in clinical_refs:
@@ -1769,7 +1779,14 @@ def _verify(
         _clause_issues(text, fact_refs, add)
 
     # 服务端强制判定四种内容来源，并永久保留初始来源 origin_provenance（防医生微调标点覆盖 AI 归纳来源）。
-    provenance = _classify_provenance(block, text, clinical_refs, section=section, doctor_edited=doctor_edited)
+    provenance = _classify_provenance(
+        block,
+        text,
+        clinical_refs,
+        section=section,
+        doctor_edited=doctor_edited,
+        all_lab_rows=all_lab_rows,
+    )
     origin_provenance = block.get("origin_provenance") if doctor_edited and block.get("origin_provenance") else provenance
 
     if not doctor_edited and not stale_evidence and not hard_issues and not issues and provenance == "ai_summary":

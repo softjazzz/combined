@@ -1304,3 +1304,100 @@ def test_p1_4_compound_diagnoses_coverage_and_semantic_distinction():
     assert any("高脂血症" in t for t in texts3) and any("12.轻度贫血" in t or "轻度贫血" in t for t in texts3)
     # 编号不同但语义完全相同的“1.高血压病”与“高血压病”不重复出现
     assert sum(1 for t in texts3 if t in {"高血压病", "1.高血压病"}) == 1
+
+
+def test_r3_p1_2_relative_time_never_falls_back_to_record_date():
+    """PR #214 R3 P1-2：无法精确解析的相对时间（周/月/年、后置余/+/左右、约/近、中文数词）绝不回落为文书落款日。"""
+    from datetime import date
+    from app.services.mdt_material.extraction import _resolve_fact_time_info
+
+    adm_dt = datetime(2026, 7, 15, 8, 0, 0)
+    doc_dt = date(2026, 7, 17)
+
+    for quote in (
+        "入院前1周开始服药",
+        "入院前3天余开始服药",
+        "入院前3+天开始服药",
+        "入院前约3天开始服药",
+        "入院前两天开始服药",
+        "入院前2个月停药",
+        "入院前1年确诊高血压",
+        "入院后2周复查CT",
+        "3天余前发热",
+        "半月前出现咳嗽",
+        "2周前停用抗凝药",
+    ):
+        info = _resolve_fact_time_info(doc_dt, quote, 0, quote, "治疗用药", adm_dt)
+        assert info["date"] == "", (quote, info)
+        assert info["record_date"] == "2026-07-17", (quote, info)
+        assert info["relative_time"], (quote, info)
+
+    # 精确可算偏移及当日记录仍保持精确
+    assert _resolve_fact_time_info(doc_dt, "入院前3天开始服药", 0, "入院前3天开始服药", "治疗用药", adm_dt)["date"] == "2026-07-12"
+    assert _resolve_fact_time_info(doc_dt, "入院当天开始服药", 0, "入院当天开始服药", "治疗用药", adm_dt)["date"] == "2026-07-15"
+    assert _resolve_fact_time_info(doc_dt, "今日继续观察", 0, "今日继续观察", "治疗用药", adm_dt)["date"] == "2026-07-17"
+
+
+def test_r3_p1_3_lab_trend_distinguishes_total_tests_and_rejects_underreported_counts():
+    """PR #214 R3 P1-3：区分实际检测总次数、实际异常次数、页面展示次数与引用次数，且校验器按全病例检验独立复算阻断错报。"""
+    vals = [96, 88, 92, 97, 91, 85, 94, 93, 90, 89, 100]
+    rows = [
+        {
+            "record_id": f"lab{i}",
+            "item_code": "SpO2",
+            "item_name": "氧饱和度",
+            "value": str(v),
+            "unit": "%",
+            "abnormal_indicator": "L" if v < 95 else "N",
+            "reference_range": "95-100",
+            "report_time": datetime(2026, 7, 16 + i, 8, 0, 0),
+            "available_at": datetime(2026, 7, 16 + i, 8, 0, 0),
+        }
+        for i, v in enumerate(vals)
+    ]
+    sources = SourceSet({"lab": "present", "exam": "empty", "drug_order": "empty"}, labs=rows, exams=[], orders=[], binding_key="syn")
+    tables = direct_tables(sources)
+    card = build_lab_trend_cards(tables["labs"])[0]
+
+    # 四个口径严格清晰且一致：11 次检测、8 次异常、6 次页面展示、11 条全量可追溯引用
+    assert card["total_test_count"] == 11
+    assert card["total_abnormal_count"] == 8
+    assert card["displayed_count"] == 6
+    assert card["citation_count"] == 11
+    assert len(card["fact_ids"]) == 11
+    assert "共11次检测、8次异常，略去4次异常，完整依据见引用" in card["text"]
+
+    snap = build_snapshot([], {"admission_time": "2026-07-15 08:00:00"}, now=datetime(2026, 7, 31))
+    valid_out = validate_draft(
+        {"key_findings": [{"block_id": "b-kf-1", "text": card["text"], "inferred": False, "fact_ids": card["fact_ids"]}]},
+        snapshot=snap,
+        sources=sources,
+        facts=[],
+        nominations={"rules": [], "anomalies": []},
+    )["key_findings"][0]
+    assert valid_out["review_status"] == "data_consistent"
+
+    # 反例：只引 10 条（漏掉正常点 97%）并谎称“共10次检测”，必须被校验器按全病例检验阻断，绝不能标绿
+    subset_10_ids = [r["fact_id"] for r in tables["labs"] if r["value"] != "97"]
+    assert len(subset_10_ids) == 10
+    wrong_text = card["text"].replace("共11次检测", "共10次检测")
+    tampered_out = validate_draft(
+        {"key_findings": [{"block_id": "b-kf-bad", "text": wrong_text, "inferred": False, "fact_ids": subset_10_ids}]},
+        snapshot=snap,
+        sources=sources,
+        facts=[],
+        nominations={"rules": [], "anomalies": []},
+    )["key_findings"][0]
+    assert tampered_out["review_status"] != "data_consistent", tampered_out
+
+    # 反例：漏掉任意异常点（如 88%）的裁剪文本也绝不能通过结构化直出绿灯校验
+    no_88_ids = [r["fact_id"] for r in tables["labs"] if r["value"] != "88"]
+    tampered_drop_abn = validate_draft(
+        {"key_findings": [{"block_id": "b-kf-drop", "text": card["text"], "inferred": False, "fact_ids": no_88_ids}]},
+        snapshot=snap,
+        sources=sources,
+        facts=[],
+        nominations={"rules": [], "anomalies": []},
+    )["key_findings"][0]
+    assert tampered_drop_abn["review_status"] != "data_consistent", tampered_drop_abn
+

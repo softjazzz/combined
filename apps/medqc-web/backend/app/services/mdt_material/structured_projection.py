@@ -189,8 +189,8 @@ def _select_trend_points(rows: list[dict]) -> tuple[list[dict], list[dict]]:
                 core_idx.add(extra_abn[pos])
 
     displayed = [rows[i] for i in sorted(core_idx)]
-    trace_idx = sorted(core_idx | set(abn_indices))
-    trace_rows = [rows[i] for i in trace_idx]
+    # 超限摘要时保留该指标全部去重检测点作为可追溯证据引用，严格区分实际检测总次数、实际异常次数、页面展示次数与引用次数。
+    trace_rows = list(rows)
     return displayed, trace_rows
 
 
@@ -259,7 +259,7 @@ def build_lab_trend_cards(labs: list[dict], *, max_cards: int = 20) -> list[dict
             continue
         groups[_metric_group_key(row)].append(row)
 
-    scored: list[tuple[tuple[int, int, int, str], list[dict], list[dict], str]] = []
+    scored: list[tuple[tuple[int, int, int, str], list[dict], list[dict], int, int, str]] = []
     for (metric_key, _), raw_rows in groups.items():
         # 按时间升序稳定排序（同时间不同值按 fact_id 保留全部，互不覆盖）
         ordered = sorted(
@@ -281,6 +281,7 @@ def build_lab_trend_cards(labs: list[dict], *, max_cards: int = 20) -> list[dict
             deduped.append(r)
 
         displayed, trace_rows = _select_trend_points(deduped)
+        total_tests = len(deduped)
         total_abn = sum(1 for r in deduped if _is_abnormal_lab(r))
         has_abn = total_abn > 0
         distinct_vals = {str(r.get("value") or "").strip() for r in deduped}
@@ -292,7 +293,7 @@ def build_lab_trend_cards(labs: list[dict], *, max_cards: int = 20) -> list[dict
         shown_abn = sum(1 for r in displayed if _is_abnormal_lab(r))
         text = render_lab_trend_text(
             displayed,
-            total_count=len(trace_rows) if total_abn > shown_abn else None,
+            total_count=total_tests if total_abn > shown_abn else None,
             total_abnormal_count=total_abn if total_abn > shown_abn else None,
         )
         if not text:
@@ -304,11 +305,11 @@ def build_lab_trend_cards(labs: list[dict], *, max_cards: int = 20) -> list[dict
             1 if is_key_metric else 0,
             str(displayed[-1].get("report_time") or displayed[-1].get("available_at") or ""),
         )
-        scored.append((priority, displayed, trace_rows, text))
+        scored.append((priority, displayed, trace_rows, total_tests, total_abn, text))
 
     scored.sort(key=lambda item: item[0], reverse=True)
     cards: list[dict] = []
-    for idx, (_, displayed, trace_rows, text) in enumerate(scored[:max_cards], 1):
+    for idx, (_, displayed, trace_rows, total_tests, total_abn, text) in enumerate(scored[:max_cards], 1):
         cards.append(
             {
                 "card_id": f"LT{idx:02d}",
@@ -316,6 +317,10 @@ def build_lab_trend_cards(labs: list[dict], *, max_cards: int = 20) -> list[dict
                 "metric": _clean_item_display(displayed[-1]),
                 "text": text,
                 "fact_ids": [str(r["fact_id"]) for r in trace_rows],
+                "total_test_count": total_tests,
+                "total_abnormal_count": total_abn,
+                "displayed_count": len(displayed),
+                "citation_count": len(trace_rows),
             }
         )
     return cards
@@ -620,10 +625,36 @@ def build_diagnosis_cards(facts: list[dict], *, max_cards: int = 30) -> tuple[li
     return cards, {c["card_id"]: c for c in cards}
 
 
-def matches_structured_card_projection(text: str, refs: Iterable[object]) -> bool:
+def _dedupe_metric_rows(rows: list[dict]) -> list[dict]:
+    ordered = sorted(
+        rows,
+        key=lambda r: (
+            _row_time(r) or datetime.min,
+            str(r.get("fact_id") or ""),
+        ),
+    )
+    deduped: list[dict] = []
+    seen_tv: set[tuple[str, str]] = set()
+    for r in ordered:
+        dt = _row_time(r)
+        tv = (dt.isoformat() if dt else "", str(r.get("value") or "").strip())
+        if tv in seen_tv:
+            continue
+        seen_tv.add(tv)
+        deduped.append(r)
+    return deduped
+
+
+def matches_structured_card_projection(
+    text: str,
+    refs: Iterable[object],
+    *,
+    all_lab_rows: Iterable[dict] | None = None,
+) -> bool:
     """确定性核对句块文本是否与所引结构化行的标准趋势/检查直出模板逐字一致。
 
-    若文本被模型或外部篡改任意数值、单位、日期、异常计数或结论，必然返回 False（绝不放行篡改）。
+    若文本被模型或外部篡改任意数值、单位、日期、总检测次数、异常次数或结论，必然返回 False（绝不放行篡改）。
+    当传入全病例 `all_lab_rows` 时，总检测次数与总异常次数严格按该指标全病例去重序列复算，防止用残缺引用子集冒充全量统计。
     """
     ref_list = [r for r in refs if getattr(r, "row", None)]
     if not ref_list:
@@ -644,30 +675,46 @@ def matches_structured_card_projection(text: str, refs: Iterable[object]) -> boo
         ]
         keys = {_metric_group_key(row) for row in rows}
         if len(keys) == 1:
-            ordered = sorted(
-                rows,
-                key=lambda r: (
-                    _row_time(r) or datetime.min,
-                    str(r.get("fact_id") or ""),
-                ),
-            )
-            rendered = _norm_space(render_lab_trend_text(ordered)).strip("。.;；，, ")
+            group_key = next(iter(keys))
+            ordered_refs = _dedupe_metric_rows(rows)
+            ref_ids = {str(r.get("fact_id") or "") for r in rows if r.get("fact_id")}
+
+            if all_lab_rows is not None:
+                case_metric_rows = [
+                    row for row in all_lab_rows if isinstance(row, dict) and "value" in row and _metric_group_key(row) == group_key
+                ]
+                full_series = _dedupe_metric_rows(case_metric_rows) if case_metric_rows else ordered_refs
+            else:
+                full_series = ordered_refs
+
+            full_abn_ids = {str(r.get("fact_id") or "") for r in full_series if _is_abnormal_lab(r) and r.get("fact_id")}
+            # 绝不允许省略任何异常点而不纳入引用
+            if full_abn_ids and not full_abn_ids.issubset(ref_ids):
+                return False
+
+            displayed_full, _ = _select_trend_points(full_series)
+            actual_total = len(full_series)
+            actual_abn = sum(1 for r in full_series if _is_abnormal_lab(r))
+            shown_abn = sum(1 for r in displayed_full if _is_abnormal_lab(r))
+
+            if actual_abn > shown_abn:
+                displayed_ids = {str(r.get("fact_id") or "") for r in displayed_full if r.get("fact_id")}
+                if not displayed_ids.issubset(ref_ids):
+                    return False
+                rendered_sum = _norm_space(
+                    render_lab_trend_text(
+                        displayed_full,
+                        total_count=actual_total,
+                        total_abnormal_count=actual_abn,
+                    )
+                ).strip("。.;；，, ")
+                if rendered_sum and norm_text == rendered_sum:
+                    return True
+                return False
+
+            rendered = _norm_space(render_lab_trend_text(ordered_refs)).strip("。.;；，, ")
             if rendered and norm_text == rendered:
                 return True
-            if len(ordered) > _MAX_TREND_DISPLAY_POINTS:
-                displayed, _ = _select_trend_points(ordered)
-                total_abn = sum(1 for r in ordered if _is_abnormal_lab(r))
-                shown_abn = sum(1 for r in displayed if _is_abnormal_lab(r))
-                if total_abn > shown_abn:
-                    rendered_sum = _norm_space(
-                        render_lab_trend_text(
-                            displayed,
-                            total_count=len(ordered),
-                            total_abnormal_count=total_abn,
-                        )
-                    ).strip("。.;；，, ")
-                    if rendered_sum and norm_text == rendered_sum:
-                        return True
 
     # 2. 单条检查报告标准直出投影校验
     if len(ref_list) == 1 and "conclusion" in ref_list[0].row:

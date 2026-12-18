@@ -337,3 +337,85 @@ def test_stable_anonymous_source_key_separates_same_title_and_time_documents(cas
     assert lab["source_key"].startswith("row:")
     assert question["source_key"].startswith("q:")
     assert len({f101["source_key"], f103["source_key"], lab["source_key"], question["source_key"]}) == 4
+
+
+def test_p1_1_retrospective_and_relative_date_evidence_readable_while_blocking_tamper():
+    """PR #214 R3 P1-1：回顾性/相对时间事实允许合法打开原始证据，同时阻断 record_date 或未来/无归属 date 篡改。"""
+    from datetime import date, datetime
+    from app.services.mdt_material.extraction import _resolve_fact_time_info
+    from app.services.mdt_material.sources import SourceSet
+    from app.services.mdt_material.validation import validate_draft
+
+    adm = datetime(2026, 7, 15, 8, 0, 0)
+    doc_dt = datetime(2026, 7, 17, 17, 0, 0)
+
+    def _check_quote(quote: str, expected_date: str):
+        time_info = _resolve_fact_time_info(date(2026, 7, 17), quote, 0, quote, "治疗用药", adm)
+        assert time_info["date"] == expected_date
+        snap = build_snapshot(
+            [dict(document_id="D1", document_type="daily_course_record", record_time=doc_dt.strftime("%Y-%m-%d %H:%M:%S"), content=quote)],
+            {"admission_time": "2026-07-15 08:00:00"},
+            now=datetime(2026, 7, 31),
+        )
+        fact = dict(
+            category="治疗用药",
+            document_id="D1",
+            fact_id="F001",
+            quote=quote,
+            text=quote,
+            start=0,
+            end=len(quote),
+            **{k: v for k, v in time_info.items() if v or k == "date"},
+        )
+        sources = SourceSet({"lab": "empty", "exam": "empty", "drug_order": "empty"}, labs=[], exams=[], orders=[], binding_key="syn")
+        checked = validate_draft(
+            {"treatment": [dict(block_id="b-tx-1", text=quote, inferred=False, fact_ids=["F001"])]},
+            snapshot=snap,
+            sources=sources,
+            facts=[fact],
+            nominations={"rules": [], "anomalies": []},
+        )["treatment"]
+        assert checked[0]["review_status"] == "data_consistent"
+        token = selection_token("local", sources.binding_key, CASE)
+        ctx = CaseContext(
+            SimpleNamespace(source_token=token, source_content_hash="syn-hash"),
+            snap,
+            sources,
+            dict(rules=[], anomalies=[]),
+            None,
+        )
+        base = dict(**CASE, mode=snap.mode, cutoff_time=snap.cutoff_time.isoformat(), source_content_hash="syn-hash")
+        content = {k: [] for k in limits("brief")}
+        content.update(title={}, issues=[], treatment=checked, labs=[], exams=[], orders=[])
+        row = dict(
+            **base,
+            source_id="local",
+            source_binding=sources.binding_key,
+            inputs_json=dict(**base, anchor=snap.anchor, source_token=token),
+            content_json=content,
+            evidence_json=dict(facts=[fact]),
+        )
+        return review.resolve_evidence(row, ctx, ["F001"])[0], row, ctx
+
+    for q, ev in (
+        ("入院前3天开始服药", "2026-07-12"),
+        ("入院前数天开始服药", ""),
+        ("入院当天开始服药", "2026-07-15"),
+        ("今日继续观察", "2026-07-17"),
+    ):
+        item, _, _ = _check_quote(q, ev)
+        assert item["available"] is True, (q, item)
+        assert item["quote"] == q
+
+    # 篡改守卫：record_date 不符、未来事件日、非法事件日、缺少 record_date 却修改事件日均必须拒绝
+    _, row, ctx = _check_quote("入院前3天开始服药", "2026-07-12")
+    base_fact = deepcopy(row["evidence_json"]["facts"][0])
+    for tampered in (
+        dict(base_fact, record_date="2026-07-16"),
+        dict(base_fact, date="2026-07-20", record_date="2026-07-17"),
+        dict(base_fact, date="not-a-date", record_date="2026-07-17"),
+        dict(base_fact, date="2026-07-12", record_date=""),
+    ):
+        row["evidence_json"]["facts"] = [tampered]
+        assert review.resolve_evidence(row, ctx, ["F001"])[0]["available"] is False, tampered
+
