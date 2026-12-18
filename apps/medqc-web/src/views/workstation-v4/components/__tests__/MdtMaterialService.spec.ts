@@ -383,6 +383,44 @@ it('getMdtEvidence 在超过 64 条或 1024 字符上限时自动分批请求并
     const resEmpty = await getMdtEvidence(patient, 'M-EMPTY', [])
     expect(batches).toHaveLength(0)
     expect(resEmpty.items).toEqual([])
+    expect(resEmpty.incomplete).toBe(false)
+
+    // 5. 分批返回 HTTP 200 但某批漏返回部分证据时，显式标记 incomplete 与缺失数量，绝不静默截断
+    batches.length = 0
+    apiClient.defaults.adapter = async (config) => {
+      const factIdsParam = String((config.params as Record<string, unknown>)?.fact_ids ?? '')
+      const ids = factIdsParam ? factIdsParam.split(',') : []
+      batches.push(ids)
+      // 第二批返回 HTTP 200 但丢弃最后 1 条证据
+      const returned = batches.length === 2 ? ids.slice(0, -1) : ids
+      return {
+        config,
+        headers: {},
+        status: 200,
+        statusText: 'OK',
+        data: {
+          success: true,
+          data: {
+            items: returned.map((fid) => ({
+              fact_id: fid,
+              available: true,
+              source: '检验报告',
+              time: '2026-07-16T08:00:00+08:00',
+              quote: `quote-${fid}`,
+              before: '',
+              after: '',
+            })),
+          },
+        },
+      }
+    }
+    const ids66 = Array.from({ length: 66 }, (_, i) => `L${String(i + 1).padStart(2, '0')}`)
+    const resPartial = await getMdtEvidence(patient, 'M-PARTIAL', ids66)
+    expect(resPartial.items).toHaveLength(65)
+    expect(resPartial.incomplete).toBe(true)
+    expect(resPartial.requestedCount).toBe(66)
+    expect(resPartial.missingCount).toBe(1)
+    expect(resPartial.missingIds).toEqual(['L66'])
   } finally {
     apiClient.defaults.adapter = original
   }

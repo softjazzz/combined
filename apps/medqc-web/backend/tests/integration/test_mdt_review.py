@@ -255,14 +255,12 @@ def test_edits_revalidate_and_confirm_one_issue_at_a_time(draft, pg):  # noqa: F
     assert patch(directive, "confirm", issue="directive_unverified").status_code == 422
     assert patch(original, "delete").status_code == 409
     assert client.post(url + "/review", params=CASE, json=stale).status_code == 409
+    # MDT-SIMPLIFY-02-R2：自由文本 F001 不再由正则校验定性方向词“偏高”，确定性未核实数值 73% 仍严格触发 number_unverified 硬冲突且禁止确认。
     multi = data(patch(directive, "edit", text="合成甲数值 73%，偏高。"))
     assert set(multi["content_json"]["summary"][0]["verification_issues"]) == {
         "number_unverified",
-        "wording_unverified",
     }
-    # 明确数值与方向冲突禁止直接点击确认，必须改写或删除。
     assert patch(multi, "confirm", issue="number_unverified").status_code == 422
-    assert patch(multi, "confirm", issue="wording_unverified").status_code == 422
     assert client.post(url + "/review", params=CASE, json={"revision": multi["revision"]}).status_code == 409
     # 无硬矛盾的普通待核（如缺少共同词）允许医生逐项确认。
     soft = data(patch(multi, "edit", text="复核说明。"))

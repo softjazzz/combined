@@ -858,4 +858,54 @@ describe('MDT 审核版本导出', () => {
     expect(w.get('.review-directory [aria-current="location"]').text()).toContain('01')
     w.unmount()
   })
+
+  it('分批取证返回不完整时在原文弹窗内显式告警并支持一键重试，绝不静默展示残缺证据', async () => {
+    const w = await show()
+    vi.mocked(getMdtEvidence).mockResolvedValueOnce({
+      items: [
+        {
+          source: '检验报告',
+          time,
+          quote: '氧饱和度 88%',
+          before: '',
+          after: '',
+          fact_id: 'S1',
+          available: true,
+        },
+      ],
+      incomplete: true,
+      requestedCount: 65,
+      missingCount: 1,
+      missingIds: ['S65'],
+    })
+    await action(w, '查看原文').trigger('click')
+    await flushPromises()
+    const alert = w.get('[data-testid="mdt-evidence-incomplete"]')
+    expect(alert.attributes('role')).toBe('alert')
+    expect(alert.text()).toContain('缺少 1／65 条')
+    expect(w.get('mark').text()).toBe('氧饱和度 88%')
+
+    // 点击重试返回完整证据后告警消失
+    vi.mocked(getMdtEvidence).mockResolvedValueOnce({
+      items: [
+        {
+          source: '检验报告',
+          time,
+          quote: '氧饱和度 88%',
+          before: '',
+          after: '',
+          fact_id: 'S1',
+          available: true,
+        },
+      ],
+      incomplete: false,
+      requestedCount: 1,
+      missingCount: 0,
+      missingIds: [],
+    })
+    await alert.get('button').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-testid="mdt-evidence-incomplete"]').exists()).toBe(false)
+    w.unmount()
+  })
 })

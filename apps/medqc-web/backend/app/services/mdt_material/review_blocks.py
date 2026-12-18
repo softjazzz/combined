@@ -10,7 +10,14 @@ from fastapi import HTTPException
 from ..case_material_snapshot import fingerprint
 from .draft import attach_sources, clean
 from .length import BASIS_TARGET, block_stats, blocks
-from .validation import _suspect, _verify, has_hard_conflicts, resolve_references, unverified_state
+from .validation import (
+    _suspect,
+    _verify,
+    has_hard_conflicts,
+    requires_individual_review,
+    resolve_references,
+    unverified_state,
+)
 
 if TYPE_CHECKING:
     from .context import CaseContext
@@ -181,7 +188,7 @@ def block_actions(content: dict, evidence: dict, inputs: dict, ctx: CaseContext)
 def _evaluate_scope(
     content: dict, section_id: str, sec_blocks: list[tuple[str, dict]], refs: dict, disputed: list[dict]
 ) -> tuple[list[tuple[str, dict]], list[str], str]:
-    """预览（section_actions）与提交（confirm_section）共用的单一判定函数（R5）。"""
+    """预览（section_actions）与提交（confirm_section）共用的单一判定函数：硬冲突与专项待审均不可混入批量确认。"""
     pending = [(sec, b) for sec, b in sec_blocks if b.get("verification_issues")]
     pending_ids = [b["block_id"] for _, b in pending]
     blocked_reason = ""
@@ -196,6 +203,8 @@ def _evaluate_scope(
         for sec, b in sec_blocks
     ):
         blocked_reason = "本节含明确冲突、证据失效或指令表述，不可按节确认，请逐条修改或删除。"
+    elif any(requires_individual_review(b) for _, b in pending):
+        blocked_reason = "本节含专项核实提醒，请先逐条对照原文单独确认或改写，不可混入批量确认。"
     return pending, pending_ids, blocked_reason
 
 
