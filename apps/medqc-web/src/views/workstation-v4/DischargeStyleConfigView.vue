@@ -32,7 +32,7 @@
           type="button"
           class="btn btn-primary"
           data-testid="btn-save"
-          :disabled="saving || loading"
+          :disabled="saving || loading || !catalog"
           @click="handleSave"
         >
           {{ saving ? '保存中...' : '保存配置' }}
@@ -280,7 +280,7 @@
             <input
               v-model="keywordInput"
               type="text"
-              maxlength="20"
+              maxlength="240"
               class="text-input"
               data-testid="input-keyword"
               placeholder="输入指标或操作词（支持逗号/顿号批量添加），如：肌钙蛋白、TIMI、LVEF"
@@ -327,7 +327,9 @@
           <button
             type="button"
             class="tag-remove"
-            @click="extractModalOpen = false"
+            data-testid="btn-close-extract"
+            :disabled="extracting"
+            @click="closeExtractModal"
           >
             ×
           </button>
@@ -405,7 +407,8 @@
             <button
               type="button"
               class="btn btn-secondary"
-              @click="extractModalOpen = false"
+              :disabled="extracting"
+              @click="closeExtractModal"
             >
               取消
             </button>
@@ -610,14 +613,39 @@ function removeAlias(idx: number) {
   form.aliases.splice(idx, 1)
 }
 
+function normalizeDeptNameClient(raw: string): string {
+  return raw
+    .normalize('NFKC')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s、/\\\-·•,，]+/g, '')
+}
+
+function deriveSafeProfileKey(deptName: string): string {
+  return deptName.trim().replace(/[\\/]+/g, '-')
+}
+
 function addKeywords() {
   const parts = keywordInput.value
     .split(/[，,、;\n]+/)
     .map((s) => s.trim())
     .filter(Boolean)
+  const seen = new Set(form.focus_keywords.map((w) => w.toLowerCase()))
+  const skipped: string[] = []
   for (const item of parts) {
     if (form.focus_keywords.length >= 30) break
-    if (!form.focus_keywords.includes(item)) form.focus_keywords.push(item)
+    if (item.length < 2 || item.length > 20) {
+      skipped.push(item)
+      continue
+    }
+    const lower = item.toLowerCase()
+    if (!seen.has(lower)) {
+      seen.add(lower)
+      form.focus_keywords.push(item)
+    }
+  }
+  if (skipped.length > 0) {
+    message.warning(`以下词条长度不在 2–20 字符内，已跳过：${skipped.join('、')}`)
   }
   keywordInput.value = ''
 }
@@ -627,7 +655,10 @@ function removeKeyword(idx: number) {
 }
 
 async function handleSave() {
-  if (!catalog.value) return
+  if (!catalog.value) {
+    message.error('配置尚未加载完成，请先点击刷新')
+    return
+  }
   saving.value = true
   try {
     if (mode.value === 'default') {
@@ -648,7 +679,23 @@ async function handleSave() {
       message.error('请先填写科室名称')
       return
     }
-    const targetKey = mode.value === 'department' ? activeKey.value : deptName
+    if (mode.value === 'new') {
+      const targetNorm = normalizeDeptNameClient(deptName)
+      const reserved = new Set(['default', 'builtin', 'extract'])
+      if (reserved.has(targetNorm)) {
+        message.error('科室名称不能使用保留字（default/builtin/extract）')
+        return
+      }
+      const existingMatch = Object.values(catalog.value.departments).find((item) => {
+        const tokens = [item.profile_key, item.display_name, ...(item.aliases ?? [])]
+        return tokens.some((t) => normalizeDeptNameClient(t) === targetNorm)
+      })
+      if (existingMatch) {
+        message.error(`科室「${existingMatch.display_name || existingMatch.profile_key}」已存在，请直接在左侧列表选中编辑`)
+        return
+      }
+    }
+    const targetKey = mode.value === 'department' ? activeKey.value : deriveSafeProfileKey(deptName)
     const updated = await upsertDepartmentStyleProfile(targetKey, {
       display_name: deptName,
       aliases: [...form.aliases],
@@ -705,6 +752,13 @@ function removeExtractSample(idx: number) {
   }
 }
 
+let extractRequestSeq = 0
+
+function closeExtractModal() {
+  if (extracting.value) return
+  extractModalOpen.value = false
+}
+
 async function runExtract() {
   const deptName = extractDeptName.value.trim()
   const nonEmpty = extractSamples.value.map((s) => s.trim()).filter(Boolean)
@@ -716,6 +770,9 @@ async function runExtract() {
     message.error('请至少粘贴 1 份非空优秀出院记录样稿')
     return
   }
+  const reqSeq = ++extractRequestSeq
+  const targetMode = mode.value
+  const targetKey = activeKey.value
   extracting.value = true
   try {
     const result = await extractStyleProfile({
@@ -723,6 +780,9 @@ async function runExtract() {
       examples: nonEmpty,
       model: extractModel.value,
     })
+    if (reqSeq !== extractRequestSeq || mode.value !== targetMode || activeKey.value !== targetKey) {
+      return
+    }
     if (mode.value === 'new' && !form.display_name.trim()) {
       form.display_name = deptName
     }
@@ -738,9 +798,13 @@ async function runExtract() {
     extractModalOpen.value = false
     message.success('提炼完成，请核对回填内容后点击「保存配置」')
   } catch (error) {
-    message.error(error instanceof Error ? error.message : '提炼失败，请稍后重试')
+    if (reqSeq === extractRequestSeq) {
+      message.error(error instanceof Error ? error.message : '提炼失败，请稍后重试')
+    }
   } finally {
-    extracting.value = false
+    if (reqSeq === extractRequestSeq) {
+      extracting.value = false
+    }
   }
 }
 

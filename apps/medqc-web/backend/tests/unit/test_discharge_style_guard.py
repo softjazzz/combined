@@ -34,6 +34,23 @@ def test_validate_style_payload_accepts_valid_specialty_config():
 
 
 @pytest.mark.parametrize(
+    "field,compliant_text",
+    [
+        ("advice", "无记录时不得补齐复查时点或常规用药。"),
+        ("advice", "无明确记录时不自动补齐常规宣教。"),
+        ("advice", "不可默认写1周后门诊复查。"),
+        ("condition", "客观记录专科查体与残留症状，不得仅写好转。"),
+        ("course", "严禁忽略病历材料，切勿整表粘贴正常血常规。"),
+    ],
+)
+def test_validate_style_payload_allows_compliant_negative_phrasing(field, compliant_text):
+    sections = {"entry": "", "course": "", "condition": "", "advice": ""}
+    sections[field] = compliant_text
+    cleaned = validate_style_payload(detail_level="standard", sections=sections, focus_keywords=[])
+    assert cleaned["sections"][field] == compliant_text
+
+
+@pytest.mark.parametrize(
     "bad_field,bad_text",
     [
         ("entry", "字" * 201),

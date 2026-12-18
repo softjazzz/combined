@@ -38,6 +38,34 @@ def test_resolve_falls_back_to_builtin_when_empty_or_corrupt(mem_registry, monke
     res_corrupt = store.resolve_department_style("心血管内科")
     assert res_corrupt.source == "builtin"
 
+    # 部分嵌套字段损坏（sections 非 dict、aliases 非列表）也必须安全回退 builtin，不能崩生成链路
+    monkeypatch.setattr(
+        store,
+        "get_config",
+        lambda *_a, **_kw: {
+            "revision": 1,
+            "default_profile": {"detail_level": "standard", "sections": ["bad-list"], "focus_keywords": 123},
+            "departments": {
+                "心血管内科": {
+                    "profile_key": "心血管内科",
+                    "display_name": "心血管内科",
+                    "aliases": 999,
+                    "enabled": True,
+                    "sections": "not-a-dict",
+                    "focus_keywords": "not-a-list",
+                }
+            },
+        },
+    )
+    res_nested_bad = store.resolve_department_style("心血管内科")
+    assert res_nested_bad.source in {"department", "builtin"}
+    assert set(res_nested_bad.sections.keys()) == {"entry", "course", "condition", "advice"}
+    assert all(res_nested_bad.sections.values())
+
+    res_nested_alias_lookup = store.resolve_department_style("心内科")
+    assert res_nested_alias_lookup.source in {"default", "builtin"}
+    assert all(res_nested_alias_lookup.sections.values())
+
 
 def test_upsert_alias_match_normalization_and_section_inheritance(mem_registry):
     cat = store.save_default_profile(

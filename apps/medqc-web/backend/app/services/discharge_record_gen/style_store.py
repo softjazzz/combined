@@ -285,14 +285,22 @@ def _merge_keywords(*lists: Sequence[Any]) -> tuple[str, ...]:
     return tuple(merged)
 
 
+def _safe_sequence(value: Any) -> Sequence[Any]:
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        return value
+    return ()
+
+
 def _resolve_sections(
-    dept_sections: Mapping[str, Any] | None,
-    default_sections: Mapping[str, Any] | None,
+    dept_sections: Any,
+    default_sections: Any,
 ) -> dict[str, str]:
+    dept_map = dept_sections if isinstance(dept_sections, Mapping) else {}
+    default_map = default_sections if isinstance(default_sections, Mapping) else {}
     resolved: dict[str, str] = {}
     for key in SECTION_KEYS:
-        d_val = str((dept_sections or {}).get(key) or "").strip()
-        f_val = str((default_sections or {}).get(key) or "").strip()
+        d_val = str(dept_map.get(key) or "").strip()
+        f_val = str(default_map.get(key) or "").strip()
         resolved[key] = d_val or f_val or BUILTIN_DEFAULT_SECTIONS[key]
     return resolved
 
@@ -307,69 +315,78 @@ def resolve_department_style(department: str | None) -> ResolvedDischargeStyle:
             logger.warning("discharge_style_catalog_corrupt")
             return _builtin_resolved()
         catalog = _normalize_loaded_catalog(raw)
+
+        default_cfg = catalog.get("default_profile")
+        default_sections = (
+            default_cfg.get("sections") if isinstance(default_cfg, Mapping) else None
+        )
+        default_level = (
+            str(default_cfg.get("detail_level") or "standard").strip()
+            if isinstance(default_cfg, Mapping)
+            else "standard"
+        )
+        if default_level not in DETAIL_LEVELS:
+            default_level = "standard"
+        default_keywords = (
+            _safe_sequence(default_cfg.get("focus_keywords"))
+            if isinstance(default_cfg, Mapping)
+            else ()
+        )
+
+        norm_dept = normalize_department_name(department)
+        matched: Mapping[str, Any] | None = None
+        if norm_dept:
+            # 优先精确匹配 profile_key / display_name，再匹配 aliases
+            for key, cfg in catalog["departments"].items():
+                if not cfg.get("enabled", True):
+                    continue
+                direct = {
+                    normalize_department_name(key),
+                    normalize_department_name(cfg.get("display_name")),
+                }
+                if norm_dept in direct:
+                    matched = cfg
+                    break
+            if matched is None:
+                for cfg in catalog["departments"].values():
+                    if not cfg.get("enabled", True):
+                        continue
+                    alias_tokens = {
+                        normalize_department_name(a)
+                        for a in _safe_sequence(cfg.get("aliases"))
+                    }
+                    if norm_dept in alias_tokens:
+                        matched = cfg
+                        break
+
+        if matched is not None:
+            level = str(matched.get("detail_level") or default_level).strip()
+            if level not in DETAIL_LEVELS:
+                level = default_level
+            return ResolvedDischargeStyle(
+                source="department",
+                profile_key=str(matched.get("profile_key") or ""),
+                display_name=str(
+                    matched.get("display_name") or matched.get("profile_key") or ""
+                ),
+                detail_level=level,
+                sections=_resolve_sections(matched.get("sections"), default_sections),
+                focus_keywords=_merge_keywords(
+                    default_keywords, _safe_sequence(matched.get("focus_keywords"))
+                ),
+            )
+
+        if isinstance(default_cfg, Mapping):
+            return ResolvedDischargeStyle(
+                source="default",
+                profile_key="default",
+                display_name="全院默认",
+                detail_level=default_level,
+                sections=_resolve_sections(None, default_sections),
+                focus_keywords=_merge_keywords(default_keywords),
+            )
+
+        return _builtin_resolved()
     except Exception:
         logger.warning("discharge_style_resolve_failed", exc_info=False)
         return _builtin_resolved()
-
-    default_cfg = catalog.get("default_profile")
-    default_sections = default_cfg.get("sections") if isinstance(default_cfg, Mapping) else None
-    default_level = (
-        str(default_cfg.get("detail_level") or "standard").strip()
-        if isinstance(default_cfg, Mapping)
-        else "standard"
-    )
-    if default_level not in DETAIL_LEVELS:
-        default_level = "standard"
-    default_keywords = (
-        default_cfg.get("focus_keywords") if isinstance(default_cfg, Mapping) else ()
-    )
-
-    norm_dept = normalize_department_name(department)
-    matched: Mapping[str, Any] | None = None
-    if norm_dept:
-        # 优先精确匹配 profile_key / display_name，再匹配 aliases
-        for key, cfg in catalog["departments"].items():
-            if not cfg.get("enabled", True):
-                continue
-            direct = {
-                normalize_department_name(key),
-                normalize_department_name(cfg.get("display_name")),
-            }
-            if norm_dept in direct:
-                matched = cfg
-                break
-        if matched is None:
-            for cfg in catalog["departments"].values():
-                if not cfg.get("enabled", True):
-                    continue
-                alias_tokens = {
-                    normalize_department_name(a) for a in (cfg.get("aliases") or ())
-                }
-                if norm_dept in alias_tokens:
-                    matched = cfg
-                    break
-
-    if matched is not None:
-        level = str(matched.get("detail_level") or default_level).strip()
-        if level not in DETAIL_LEVELS:
-            level = default_level
-        return ResolvedDischargeStyle(
-            source="department",
-            profile_key=str(matched.get("profile_key") or ""),
-            display_name=str(matched.get("display_name") or matched.get("profile_key") or ""),
-            detail_level=level,
-            sections=_resolve_sections(matched.get("sections"), default_sections),
-            focus_keywords=_merge_keywords(default_keywords, matched.get("focus_keywords") or ()),
-        )
-
-    if isinstance(default_cfg, Mapping):
-        return ResolvedDischargeStyle(
-            source="default",
-            profile_key="default",
-            display_name="全院默认",
-            detail_level=default_level,
-            sections=_resolve_sections(None, default_sections),
-            focus_keywords=_merge_keywords(default_keywords),
-        )
-
-    return _builtin_resolved()

@@ -76,11 +76,23 @@ function unwrap<T>(payload: unknown, fallbackMessage: string): T {
 
 function extractAxiosErrorMessage(error: unknown, fallback: string): Error {
   const err = error as {
-    response?: { data?: { detail?: string; message?: string } }
+    response?: {
+      data?: { detail?: string | Array<{ msg?: string }>; message?: string }
+    }
     message?: string
   }
-  const detail = err?.response?.data?.detail || err?.response?.data?.message || err?.message
-  return new Error(typeof detail === 'string' && detail.trim() ? detail.trim() : fallback)
+  const rawDetail = err?.response?.data?.detail
+  let detail = ''
+  if (typeof rawDetail === 'string') {
+    detail = rawDetail.trim()
+  } else if (Array.isArray(rawDetail)) {
+    detail = rawDetail
+      .map((item) => (typeof item?.msg === 'string' ? item.msg.trim() : ''))
+      .filter(Boolean)
+      .join('；')
+  }
+  const resolved = detail || err?.response?.data?.message || err?.message
+  return new Error(typeof resolved === 'string' && resolved.trim() ? resolved.trim() : fallback)
 }
 
 export async function fetchStyleProfiles(): Promise<StyleCatalogResponse> {

@@ -8,7 +8,7 @@ from app.routers import discharge_records as api
 from app.services.discharge_record_gen import style_store as store
 
 
-def _client_with_roles(roles, monkeypatch, mem_box):
+def _client_with_roles(roles, monkeypatch, mem_box, *, is_demo_account=False):
     monkeypatch.setattr(store, "get_config", lambda ns, key: mem_box.get((ns, key)))
 
     def _set(ns, key, payload, **_kw):
@@ -18,7 +18,11 @@ def _client_with_roles(roles, monkeypatch, mem_box):
     monkeypatch.setattr(store, "set_config", _set)
     app = FastAPI()
     app.include_router(api.router)
-    app.dependency_overrides[get_current_user] = lambda: {"id": "u1", "roles": roles}
+    app.dependency_overrides[get_current_user] = lambda: {
+        "id": "u1",
+        "roles": roles,
+        "is_demo_account": is_demo_account,
+    }
     return TestClient(app)
 
 
@@ -153,3 +157,49 @@ def test_crud_optimistic_lock_validation_and_extract_flow(monkeypatch):
     assert r_del.status_code == 200
     assert "心血管内科" not in r_del.json()["data"]["departments"]
     assert client.delete("/api/v1/discharge-records/style-profiles/心血管内科").status_code == 404
+
+
+@pytest.mark.parametrize("roles", [["qc_manager"], ["admin", "qc_manager"]])
+def test_restricted_demo_accounts_with_admin_roles_blocked_with_403(roles, monkeypatch):
+    client = _client_with_roles(roles, monkeypatch, {}, is_demo_account=True)
+    assert client.get("/api/v1/discharge-records/style-profiles").status_code == 403
+    assert (
+        client.put(
+            "/api/v1/discharge-records/style-profiles/default",
+            json={"detail_level": "standard", "sections": {}, "focus_keywords": []},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/api/v1/discharge-records/style-profiles/extract",
+            json={"department_name": "心内科", "examples": ["样稿"]},
+        ).status_code
+        == 403
+    )
+
+    sync_client = _client_with_roles(["sync_admin"], monkeypatch, {}, is_demo_account=True)
+    assert sync_client.get("/api/v1/discharge-records/style-profiles").status_code == 200
+
+
+def test_department_profile_key_with_slash_works_for_upsert_and_delete(monkeypatch):
+    box = {}
+    client = _client_with_roles(["admin"], monkeypatch, box)
+    r_put = client.put(
+        "/api/v1/discharge-records/style-profiles/骨%2F烧伤科",
+        json={
+            "display_name": "骨/烧伤科",
+            "aliases": ["骨科烧伤科"],
+            "enabled": True,
+            "detail_level": "concise",
+            "sections": {"course": "简述手术与植皮愈合过程。"},
+            "focus_keywords": ["切口", "皮瓣"],
+            "expected_revision": 0,
+        },
+    )
+    assert r_put.status_code == 200
+    assert "骨/烧伤科" in r_put.json()["data"]["departments"]
+
+    r_del = client.delete("/api/v1/discharge-records/style-profiles/骨%2F烧伤科?expected_revision=1")
+    assert r_del.status_code == 200
+    assert "骨/烧伤科" not in r_del.json()["data"]["departments"]

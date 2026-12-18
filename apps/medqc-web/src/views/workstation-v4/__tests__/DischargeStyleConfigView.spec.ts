@@ -163,4 +163,89 @@ describe('DischargeStyleConfigView', () => {
     expect(wrapper.text()).toContain('出院医嘱含具体药量已清空')
     expect(wrapper.text()).toContain('切口')
   })
+
+  it('新建重名科室不静默覆盖，含斜杠科室名生成无斜杠 key，批量重点词不被 20 字截断', async () => {
+    const wrapper = mount(DischargeStyleConfigView)
+    await flushPromises()
+
+    // 1. 新建与现有科室重名时本地拦截，不静默覆盖
+    await wrapper.get('[data-testid="btn-add-dept"]').trigger('click')
+    await wrapper.get('[data-testid="input-dept-name"]').setValue('心血管内科')
+    await wrapper.get('[data-testid="btn-save"]').trigger('click')
+    await flushPromises()
+    expect(apiMocks.upsertDepartmentStyleProfile).not.toHaveBeenCalled()
+    expect(messageMocks.error).toHaveBeenCalled()
+
+    // 2. 批量输入超过 20 字符的多词列表完整拆分为多个重点词
+    const kwInput = wrapper.get('[data-testid="input-keyword"]')
+    await kwInput.setValue('肌钙蛋白、NT-proBNP、冠脉造影、TIMI血流分级')
+    await wrapper.get('[data-testid="btn-add-keyword"]').trigger('click')
+    expect(wrapper.text()).toContain('肌钙蛋白')
+    expect(wrapper.text()).toContain('NT-proBNP')
+    expect(wrapper.text()).toContain('冠脉造影')
+    expect(wrapper.text()).toContain('TIMI血流分级')
+
+    // 3. 含斜杠科室名（如 骨/烧伤科）派生无斜杠 profile_key 但保留原 display_name
+    apiMocks.upsertDepartmentStyleProfile.mockResolvedValueOnce({
+      ...sampleCatalog(),
+      revision: 3,
+      departments: {
+        ...sampleCatalog().departments,
+        '骨-烧伤科': {
+          profile_key: '骨-烧伤科',
+          display_name: '骨/烧伤科',
+          aliases: [],
+          enabled: true,
+          detail_level: 'standard',
+          sections: { entry: '', course: '', condition: '', advice: '' },
+          focus_keywords: ['肌钙蛋白', 'NT-proBNP', '冠脉造影', 'TIMI血流分级'],
+          updated_at: '2026-12-18T08:05:00Z',
+        },
+      },
+    })
+    await wrapper.get('[data-testid="input-dept-name"]').setValue('骨/烧伤科')
+    await wrapper.get('[data-testid="btn-save"]').trigger('click')
+    await flushPromises()
+    expect(apiMocks.upsertDepartmentStyleProfile).toHaveBeenCalledWith(
+      '骨-烧伤科',
+      expect.objectContaining({ display_name: '骨/烧伤科' }),
+    )
+  })
+
+  it('提炼请求未完成时切换页面对象，迟到响应不会污染当前编辑表单', async () => {
+    let resolveExtract!: (value: unknown) => void
+    apiMocks.extractStyleProfile.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveExtract = resolve
+        }),
+    )
+
+    const wrapper = mount(DischargeStyleConfigView)
+    await flushPromises()
+
+    await wrapper.get('[data-testid="dept-item-心血管内科"]').trigger('click')
+    await wrapper.get('[data-testid="btn-open-extract"]').trigger('click')
+    await wrapper.get('[data-testid="extract-sample-0"]').setValue('心内科优秀样稿')
+    await wrapper.get('[data-testid="btn-run-extract"]').trigger('click')
+
+    // 提炼进行中弹窗关闭按钮应禁用，且即使外部切换科室后迟到结果返回，也不能覆盖当前表单
+    expect((wrapper.get('[data-testid="btn-close-extract"]').element as HTMLButtonElement).disabled).toBe(true)
+    await wrapper.get('[data-testid="dept-item-default"]').trigger('click')
+    resolveExtract({
+      draft: {
+        detail_level: 'concise',
+        sections: { entry: '迟到内容', course: '迟到内容', condition: '', advice: '' },
+        focus_keywords: ['迟到词'],
+      },
+      warnings: ['迟到告警'],
+      model: 'qwen3.8-flash',
+      example_count: 1,
+    })
+    await flushPromises()
+    expect((wrapper.get('[data-testid="section-entry"]').element as HTMLTextAreaElement).value).toBe(
+      '全院默认入院写法',
+    )
+    expect(wrapper.text()).not.toContain('迟到告警')
+  })
 })

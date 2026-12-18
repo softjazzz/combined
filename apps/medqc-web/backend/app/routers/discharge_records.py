@@ -28,6 +28,7 @@ from ..services.discharge_record_gen.style_store import (
 from ..services.discharge_record_gen.verification import preflight
 from ..services.doctor_case_scope import DoctorCaseScope, get_case_access_scope
 from ..services.medical_records.detail_service import inspect_institute_scope
+from ..services.qc_workspace.result_role_projection import is_restricted_demo_account
 from .patient_panorama import _resolve_authorized_tri_key
 
 router = APIRouter(prefix="/api/v1/discharge-records", tags=["出院记录起草"])
@@ -121,7 +122,13 @@ def review(request: Request, response: Response, payload: Review, user=Depends(g
 
 
 _STYLE_CONFIG_ROLES = ("admin", "qc_manager", "sync_admin", "super_admin")
-_require_style_config_user = require_roles(*_STYLE_CONFIG_ROLES)
+_require_style_roles = require_roles(*_STYLE_CONFIG_ROLES)
+
+
+async def _require_style_config_user(user=Depends(_require_style_roles)) -> dict:
+    if is_restricted_demo_account(user):
+        raise HTTPException(403, "受限演示账号无权访问科室写法配置")
+    return user
 
 
 class StyleDefaultUpdate(BaseModel):
@@ -188,7 +195,7 @@ async def extract_style_profile(
     return success_response(result)
 
 
-@router.put("/style-profiles/{profile_key}")
+@router.put("/style-profiles/{profile_key:path}")
 def upsert_style_profile(
     profile_key: str,
     response: Response,
@@ -215,7 +222,7 @@ def upsert_style_profile(
         raise HTTPException(409, str(exc)) from None
 
 
-@router.delete("/style-profiles/{profile_key}")
+@router.delete("/style-profiles/{profile_key:path}")
 def remove_style_profile(
     profile_key: str,
     response: Response,
