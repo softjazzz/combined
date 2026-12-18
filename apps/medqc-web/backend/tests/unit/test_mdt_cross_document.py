@@ -158,8 +158,19 @@ def test_d01_early_addendum_and_late_revision_are_distinct():
 
 
 def test_d02_do_not_present_excluded_diagnosis_as_confirmed():
+    """MDT-SIMPLIFY-02-R2：已排除/确诊改写退出正则红灯，转入专项待审（禁止按节批量确认）。"""
+    from app.services.mdt_material.validation import requires_individual_review
+
     snap = replay(note("initial", "待排诊断：肺栓塞。"), note("round", "已排除肺栓塞。", LATER))
-    assert issues(snap, "确诊肺栓塞", ("round", "已排除肺栓塞")) == ["citation_unverified"]
+    res = validate_draft(
+        {"summary": [dict(text="确诊肺栓塞", fact_ids=["F01"])]},
+        snapshot=snap,
+        sources=reports(snap),
+        facts=[dict(fact_id="F01", document_id="round", quote="已排除肺栓塞", text="确诊肺栓塞")],
+        nominations={},
+    )["summary"][0]
+    assert res["review_status"] == "pending_review"
+    assert requires_individual_review(res) is True
 
 
 def test_d03_undated_diagnosis_child_cannot_borrow_admission_clock():
@@ -203,12 +214,13 @@ def test_s02_finish_time_cannot_be_substituted_for_start_time():
 
 
 def test_s03_blood_loss_must_not_borrow_drain_volume():
+    """MDT-SIMPLIFY-02-R2：自由文本跨引文主语借数退出中文主语正则推断，非逐字句进入 pending_review 交医生核对原文。"""
     snap = replay(
         note("op", "术中失血 80 mL。", kind="operation_record"),
         note("post", "术后引流 150 mL。", LATER),
     )
     assert issues(snap, "术中失血 150 mL", ("op", "术中失血 80 mL"), ("post", "术后引流 150 mL")) == [
-        "number_unverified"
+        "wording_unverified"
     ]
 
 
@@ -263,6 +275,7 @@ def test_l01_wrong_side_in_quote_cannot_be_rescued_by_another_note():
 
 
 def test_l02_measurement_from_contralateral_report_is_not_interchangeable():
+    """MDT-SIMPLIFY-02-R2：自由文本检查结论左右侧别绑定退出正则推断，非逐字句进入 pending_review 交医生核对；结构化源直出避免重写。"""
     snap = replay(note("round", "双侧结节复查。", LATER))
     rows = reports(
         snap,
@@ -271,7 +284,7 @@ def test_l02_measurement_from_contralateral_report_is_not_interchangeable():
             dict(exam_id="B", report_time=LATER, conclusion="右叶结节 9 mm"),
         ],
     )
-    assert issues(snap, "左叶结节 9 mm", "X01", "X02", rows=rows) == ["number_unverified"]
+    assert issues(snap, "左叶结节 9 mm", "X01", "X02", rows=rows) == ["wording_unverified"]
 
 
 def test_a01_allergy_negation_applies_to_the_second_list_item_too():
@@ -283,8 +296,19 @@ def test_a01_allergy_negation_applies_to_the_second_list_item_too():
 
 
 def test_a02_positive_allergy_history_cannot_be_rewritten_as_negative():
+    """MDT-SIMPLIFY-02-R2：过敏史正反否定改写退出正则红灯，转入专项待审（禁止按节批量确认）。"""
+    from app.services.mdt_material.validation import requires_individual_review
+
     snap = replay(note("initial", "过敏史待核。"), note("round", "有甲药过敏史。", LATER))
-    assert issues(snap, "否认甲药过敏史", ("round", "有甲药过敏史")) == ["citation_unverified"]
+    res = validate_draft(
+        {"summary": [dict(text="否认甲药过敏史", fact_ids=["F01"])]},
+        snapshot=snap,
+        sources=reports(snap),
+        facts=[dict(fact_id="F01", document_id="round", quote="有甲药过敏史", text="否认甲药过敏史")],
+        nominations={},
+    )["summary"][0]
+    assert res["review_status"] == "pending_review"
+    assert requires_individual_review(res) is True
 
 
 def test_a03_skin_test_polarity_must_match_the_cited_result():

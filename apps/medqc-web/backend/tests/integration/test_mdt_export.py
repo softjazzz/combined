@@ -383,7 +383,9 @@ def test_modified_signed_copy_is_never_exported(generate, environment, pg, tampe
     ("path", "unsafe", "reason"),
     [
         ("{discussion_points,0,text}", "建【F012】议换用合成药", "指令性"),
-        ("{summary,0,text}", "合成药在用", "用药状态"),
+        # MDT-SIMPLIFY-02-R2：自由文本“合成药在用”已退出正则硬阻断（进入专项待审）；
+        # 旧绿灯篡改防护改以确定性 A 类数值冲突验证不可绕过签署与导出。
+        ("{summary,0,text}", "合成甲数值 999 μmol/L", "明确冲突"),
     ],
 )
 def test_legacy_green_status_cannot_bypass_review(generate, environment, pg, path, unsafe, reason):  # noqa: F811

@@ -219,18 +219,15 @@ function flagSymbol(flag?: string) {
   return ''
 }
 
+const ROUTINE_AI_SUMMARY_NOTE = 'AI 归纳内容，请医生核对原引文后审阅确认'
+
 function isRoutineAiPending(block: MdtBlock, isError?: boolean) {
   if (isError || block.review_status !== 'pending_review') return false
   const issues = block.verification_issues || []
   if (issues.length !== 1 || issues[0] !== 'wording_unverified') return false
-  const notes = block.verification_notes || []
-  return !notes.some(
-    (note) =>
-      note.includes('既有会诊') ||
-      note.includes('定性措辞') ||
-      note.includes('参考范围') ||
-      note.includes('在用医嘱'),
-  )
+  // 仅当提示文案为空或严格等于常规默认归纳提示时收归章节级提醒；任何专项核实提示一律保留在句级展示，不靠关键词维护
+  const notes = (block.verification_notes || []).map((note) => note.trim()).filter(Boolean)
+  return notes.every((note) => note === ROUTINE_AI_SUMMARY_NOTE)
 }
 
 function shouldShowReviewStatusTag(block: MdtBlock, isError?: boolean) {
@@ -355,20 +352,20 @@ function sectionHasStructuredData(sectionId: string) {
           </button>
         </h3>
         <span
-          v-if="section.id !== '7' && section.id !== '8' && sectionPendingCount(section.id) > 0"
-          class="mq-status sentence-chip--pending section-ai-cue"
-          data-testid="mdt-section-ai-cue"
-          :data-section="section.id"
-        >
-          AI 归纳 · 待审阅 {{ sectionPendingCount(section.id) }} 句
-        </span>
-        <span
-          v-else-if="section.id !== '7' && section.id !== '8' && sectionBlockedReason(section.id)"
+          v-if="section.id !== '7' && section.id !== '8' && sectionBlockedReason(section.id)"
           class="mq-status mq-status--danger section-blocker-cue"
           data-testid="mdt-section-blocker"
           :data-section="section.id"
         >
           {{ sectionBlockedReason(section.id) }}
+        </span>
+        <span
+          v-else-if="section.id !== '7' && section.id !== '8' && sectionPendingCount(section.id) > 0"
+          class="mq-status sentence-chip--pending section-ai-cue"
+          data-testid="mdt-section-ai-cue"
+          :data-section="section.id"
+        >
+          AI 归纳 · 待审阅 {{ sectionPendingCount(section.id) }} 句
         </span>
         <button
           v-if="
@@ -433,24 +430,24 @@ function sectionHasStructuredData(sectionId: string) {
           ]"
         >
           <div
-            v-if="firstExtra && (sectionPendingCount('7:extra') > 0 || sectionBlockedReason('7:extra'))"
+            v-if="firstExtra && (sectionBlockedReason('7:extra') || sectionPendingCount('7:extra') > 0)"
             class="group-confirm-bar"
           >
             <span
-              v-if="sectionPendingCount('7:extra') > 0"
-              class="mq-status sentence-chip--pending section-ai-cue"
-              data-testid="mdt-section-ai-cue"
-              data-section="7:extra"
-            >
-              AI 归纳 · 补充提示待审阅 {{ sectionPendingCount('7:extra') }} 句
-            </span>
-            <span
-              v-else-if="sectionBlockedReason('7:extra')"
+              v-if="sectionBlockedReason('7:extra')"
               class="mq-status mq-status--danger section-blocker-cue"
               data-testid="mdt-section-blocker"
               data-section="7:extra"
             >
               {{ sectionBlockedReason('7:extra') }}
+            </span>
+            <span
+              v-else-if="sectionPendingCount('7:extra') > 0"
+              class="mq-status sentence-chip--pending section-ai-cue"
+              data-testid="mdt-section-ai-cue"
+              data-section="7:extra"
+            >
+              AI 归纳 · 补充提示待审阅 {{ sectionPendingCount('7:extra') }} 句
             </span>
             <button
               v-if="!readonly && draft.section_actions?.['7:extra']?.can_confirm"
@@ -465,24 +462,24 @@ function sectionHasStructuredData(sectionId: string) {
             </button>
           </div>
           <div
-            v-if="firstInDept && dept && (sectionPendingCount('8:dept:' + dept) > 0 || sectionBlockedReason('8:dept:' + dept))"
+            v-if="firstInDept && dept && (sectionBlockedReason('8:dept:' + dept) || sectionPendingCount('8:dept:' + dept) > 0)"
             class="group-confirm-bar"
           >
             <span
-              v-if="sectionPendingCount('8:dept:' + dept) > 0"
-              class="mq-status sentence-chip--pending section-ai-cue"
-              data-testid="mdt-section-ai-cue"
-              :data-section="'8:dept:' + dept"
-            >
-              AI 归纳 · {{ dept }}待审阅 {{ sectionPendingCount('8:dept:' + dept) }} 句
-            </span>
-            <span
-              v-else-if="sectionBlockedReason('8:dept:' + dept)"
+              v-if="sectionBlockedReason('8:dept:' + dept)"
               class="mq-status mq-status--danger section-blocker-cue"
               data-testid="mdt-section-blocker"
               :data-section="'8:dept:' + dept"
             >
               {{ sectionBlockedReason('8:dept:' + dept) }}
+            </span>
+            <span
+              v-else-if="sectionPendingCount('8:dept:' + dept) > 0"
+              class="mq-status sentence-chip--pending section-ai-cue"
+              data-testid="mdt-section-ai-cue"
+              :data-section="'8:dept:' + dept"
+            >
+              AI 归纳 · {{ dept }}待审阅 {{ sectionPendingCount('8:dept:' + dept) }} 句
             </span>
             <button
               v-if="!readonly && draft.section_actions?.['8:dept:' + dept]?.can_confirm"
@@ -514,20 +511,20 @@ function sectionHasStructuredData(sectionId: string) {
                 <strong>问题 {{ issue.point_index }} · {{ question.text }}</strong>
                 <div class="question-head-actions">
                   <span
-                    v-if="sectionPendingCount('7:issue:' + issue.point_index) > 0"
-                    class="mq-status sentence-chip--pending section-ai-cue"
-                    data-testid="mdt-section-ai-cue"
-                    :data-section="'7:issue:' + issue.point_index"
-                  >
-                    AI 归纳 · 待审阅 {{ sectionPendingCount('7:issue:' + issue.point_index) }} 句
-                  </span>
-                  <span
-                    v-else-if="sectionBlockedReason('7:issue:' + issue.point_index)"
+                    v-if="sectionBlockedReason('7:issue:' + issue.point_index)"
                     class="mq-status mq-status--danger section-blocker-cue"
                     data-testid="mdt-section-blocker"
                     :data-section="'7:issue:' + issue.point_index"
                   >
                     {{ sectionBlockedReason('7:issue:' + issue.point_index) }}
+                  </span>
+                  <span
+                    v-else-if="sectionPendingCount('7:issue:' + issue.point_index) > 0"
+                    class="mq-status sentence-chip--pending section-ai-cue"
+                    data-testid="mdt-section-ai-cue"
+                    :data-section="'7:issue:' + issue.point_index"
+                  >
+                    AI 归纳 · 待审阅 {{ sectionPendingCount('7:issue:' + issue.point_index) }} 句
                   </span>
                   <button
                     v-if="

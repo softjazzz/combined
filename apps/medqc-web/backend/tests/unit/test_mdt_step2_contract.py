@@ -992,8 +992,13 @@ def test_step3_validator_real_model_false_positives_and_controls():
     by_id = {b["block_id"]: b for b in checked["summary"]}
     for ok_id in ("b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8", "b9"):
         assert by_id[ok_id]["review_status"] != "hard_conflict", f"{ok_id} unexpectedly hard_conflict: {by_id[ok_id]}"
-    for bad_id in ("bad_range", "bad_freq", "bad_dir", "bad_med"):
+    from app.services.mdt_material.validation import requires_individual_review
+
+    for bad_id in ("bad_range", "bad_freq", "bad_dir"):
         assert by_id[bad_id]["review_status"] == "hard_conflict", f"{bad_id} must remain hard_conflict: {by_id[bad_id]}"
+    # MDT-SIMPLIFY-02-R2：自由文本用药状态改写（bad_med 引用 F01）退出正则红灯，归入专项待审（禁止按节批量确认）。
+    assert by_id["bad_med"]["review_status"] == "pending_review"
+    assert requires_individual_review(by_id["bad_med"]) is True
     assert has_directive("建议核实外院抗感染治疗的具体方案与疗效。") is False
     assert has_directive("建议复查后立即停用丙药") is True
 

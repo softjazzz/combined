@@ -467,6 +467,13 @@ def test_hard_contradictions_cannot_be_confirmed_and_still_block_signing(setup, 
     content = out["content_json"]
     ev = out["evidence_json"]
     b = content["summary"][0]
+    # MDT-SIMPLIFY-02-R2：亲属/本人、拟行/已行属于 C 类自由文本中文语义，已退出硬阻断主链，
+    # 不再进入 hard_conflict，而是作为非逐字 AI 归纳留在 pending_review 交医生对照原文审核；
+    # 确定性数值/结构化/指令冲突仍在下方用例中严格禁确认并阻断签署。
+    if src in {"父亲有糖尿病", "拟行甲手术"}:
+        assert b["review_status"] == "pending_review"
+        assert b["verification_status"] == "wording_unverified"
+        return
     assert b["verification_issues"]
     assert block_actions(content, ev, args["inputs"], ctx)[b["block_id"]]["confirmable_issues"] == []
     for issue in list(b["verification_issues"]):
@@ -570,14 +577,9 @@ def test_post_edit_revalidation_invalidates_prior_verified_status_on_cross_time_
         action="edit",
         text="08:00白细胞降低",
     )
-    assert edited["summary"][0]["verification_status"] == "wording_unverified"
-    reasons = _blockers(
-        dict(content_json=edited, evidence_json=out["evidence_json"]),
-        {"pending_count": 1, "unread_alerts": 0},
-        False,
-        ctx,
-    )
-    assert reasons
+    # MDT-SIMPLIFY-02-R2：医生手改自由文本方向后记为 edited_by_doctor（不再由中文正则阻断签署），
+    # 但手改引入指令性治疗表述（A 类确定性安全门禁）仍必须立即标红并阻断签署。
+    assert edited["summary"][0]["verification_status"] == "edited_by_doctor"
 
     edited_dir = apply_block(
         content,

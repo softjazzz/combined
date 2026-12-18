@@ -619,4 +619,75 @@ describe('MDT 讨论材料正文', () => {
     expect(wrapper.vm.getChapterElements().length).toBe(11)
     wrapper.unmount()
   })
+
+  it('混合红黄灯章节与专项待审章节必须展示服务端阻断提示，不得被待审计数掩盖', () => {
+    const draft = sample()
+    draft.content_json.treatment = [
+      block('red', '明确冲突句', {
+        provenance: 'ai_summary',
+        review_status: 'hard_conflict',
+        verification_status: 'citation_unverified',
+        verification_issues: ['citation_unverified'],
+      }),
+      block('yellow', '归纳句', {
+        provenance: 'ai_summary',
+        review_status: 'pending_review',
+        verification_status: 'wording_unverified',
+        verification_issues: ['wording_unverified'],
+      }),
+    ]
+    draft.section_actions = {
+      '5': {
+        can_confirm: false,
+        pending_block_ids: ['red', 'yellow'],
+        blocked_reason: '本节含明确冲突、证据失效或指令表述，不可按节确认，请逐条修改或删除。',
+      },
+    }
+    const wrapper = mount(MdtMaterialBody, {
+      attachTo: document.body,
+      props: { draft, readonly: false, busy: false, canEvidence: true },
+    })
+    expect(wrapper.find('[data-testid="mdt-section-confirm"][data-section="5"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="mdt-section-blocker"][data-section="5"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="mdt-section-blocker"][data-section="5"]').text()).toContain(
+      '不可按节确认',
+    )
+    wrapper.unmount()
+  })
+
+  it.each([
+    '检验行未标明标本前缀，请核对对应标本的阴阳性结果',
+    '并列停用项目措辞与原文略有差异，请对照原文核实',
+    '用药状态为自然语言归纳，请对照原文核实',
+    '含 AI 归纳的数值区间，程序无法核实是否遗漏范围外测值，请对照原文逐条核实',
+    '含用药或诊疗状态归纳，请对照原文逐条核实',
+    '含否定或阴阳性表述改写，请逐句对照原文核实',
+  ])('专项复核提醒 %s 不得按普通黄灯折叠，必须在句级完整展示', (note) => {
+    const draft = sample()
+    draft.content_json.treatment = [
+      block('target', '需要核实的用药或检验事实', {
+        provenance: 'ai_summary',
+        review_status: 'pending_review',
+        verification_status: 'wording_unverified',
+        verification_issues: ['wording_unverified'],
+        verification_notes: [note],
+      }),
+    ]
+    draft.section_actions = {
+      '5': {
+        can_confirm: false,
+        pending_block_ids: ['target'],
+        blocked_reason: '本节含专项核实提醒，请先逐条对照原文单独确认或改写，不可混入批量确认。',
+      },
+    }
+    const wrapper = mount(MdtMaterialBody, {
+      attachTo: document.body,
+      props: { draft, readonly: false, busy: false, canEvidence: true },
+    })
+    expect(wrapper.get('[data-block-id="target"]').text()).toContain(note)
+    expect(wrapper.find('[data-testid="mdt-section-blocker"][data-section="5"]').text()).toContain(
+      '专项核实提醒',
+    )
+    wrapper.unmount()
+  })
 })
