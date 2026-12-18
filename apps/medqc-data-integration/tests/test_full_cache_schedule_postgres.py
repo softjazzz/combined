@@ -184,6 +184,17 @@ class DaySource(FixedSource):
             test_item_id="SYN-test_item_id",
             document_id="SYN-document_id",
         )
+        for k, v in {
+            "order_id": "A^B+C",
+            "anesthesia_method": "synthetic",
+            "sample_datetime": "2025-01-01 01:02:03",
+            "received_datetime": "2025-01-01 02:03:04",
+        }.items():
+            if (
+                spec.name in {"web.exam_item_report", "web.anesthesia_record", "web.labtest_master"}
+                and k in row
+            ):
+                row[k] = v
         self.rows = [] if spec.name in EMPTY else [row]
         if spec.name == "web.senior_course_record":
             # D1 只在日常病程有同号，保留其原提交日期。
@@ -206,7 +217,7 @@ def run_next(queue, runner):
     return job, units
 
 
-def schedule_runner(queue, catalog, binding, files, source_factory):
+def schedule_runner(queue, catalog, binding, files, source_factory, revision="SYNTHETIC_CACHE"):
     pilot = PilotBinding(
         True, "synthetic-full", binding.contracts, (), binding.source, binding.ingest, binding.cdm
     )
@@ -216,10 +227,16 @@ def schedule_runner(queue, catalog, binding, files, source_factory):
             catalog,
             {
                 PROFILE: PipelineBinding(
-                    SimpleNamespace(adapter="synthetic", host="127.0.0.1", port=1, namespace="test", user="synthetic"),
+                    SimpleNamespace(
+                        adapter="synthetic",
+                        host="127.0.0.1",
+                        port=1,
+                        namespace="test",
+                        user="synthetic",
+                    ),
                     binding.ingest,
                     binding.cdm,
-                    delivery_revision="SYNTHETIC_CACHE",
+                    delivery_revision=revision,
                 ),
                 "clinical_primary_pilot": pilot,
                 "daily_dual": files,
@@ -279,23 +296,68 @@ def read_documents(binding):
 
 @pytest.mark.parametrize("combined", [False, True])
 def test_due_full_cache_schedule_runs_both_followups(
-    dual_environment, tmp_path, combined  # noqa: F811
+    dual_environment,
+    tmp_path,
+    combined,  # noqa: F811
 ):
     from medqc_ingest.control.accepted import UNIFIED_REVISION
+
     revision = UNIFIED_REVISION if combined else "baseline"
     approval = json.loads((ROOT / "contracts/accepted-manual-approval.json").read_text("utf-8"))
     interfaces = sorted(approval["interfaces"])
     specs = AcceptedManualCatalog(projection_revision=revision).get(PROFILE).specs
     assert set(specs) == set(interfaces) and len(interfaces) == 40
     catalog = ProfileCatalog(
-        {PROFILE: {"enabled": True, "ready": True, "scheduled_interfaces": interfaces,
-                   "projection_revision":revision}}
+        {
+            PROFILE: {
+                "enabled": True,
+                "ready": True,
+                "scheduled_interfaces": interfaces,
+                "projection_revision": revision,
+            }
+        }
     )
     binding = ready(dual_environment)
     prepare_sources(dual_environment, binding, specs)
+    delivery = "SYNTHETIC_CACHE"
     if combined:
-        for filename in ("sf03-exam.sql","sf03-lab.sql","anesthesia-method.sql"):
+        import upgrade_final as u
+        from test_upgrade_final import daily
+        from dataclasses import replace
+        from medqc_ingest.repositories.postgres import PostgresCdmRepository
+
+        delivery = u.DELIVERY
+        old = u.specs(u.DISCHARGE_TIME_REVISION)
+        for name in u.CHANGED:
+            daily((binding.ingest, binding.cdm, None), old[name], [])
+        with psycopg2.connect(**binding.cdm.connection_kwargs()) as conn, conn.cursor() as cur:
+            repo = PostgresCdmRepository(None)
+            repo._connection = conn
+            epoch = read(binding.ingest, "SELECT epoch FROM sync_delivery.identity")[0][0]
+            for name in old.keys() - set(u.CHANGED):
+                spec = old[name]
+                target = repo.prepare_target_contract(spec.publish)
+                cur.execute(
+                    "INSERT INTO sync_delivery.contract(interface_name,source_epoch,mapping_hash) "
+                    "VALUES(%s,%s,%s)",
+                    (name, epoch, contract_identity(replace(spec, publish=target), delivery)),
+                )
+        for filename in ("sf03-exam.sql", "sf03-lab.sql", "anesthesia-method.sql"):
             write(binding.cdm, (ROOT / "candidate_setup" / filename).read_text("utf8"))
+        write(binding.cdm, "CREATE ROLE medqc_owner NOLOGIN")
+        with (
+            psycopg2.connect(**binding.ingest.connection_kwargs()) as ic,
+            psycopg2.connect(**binding.cdm.connection_kwargs()) as cc,
+            ic.cursor() as iq,
+            cc.cursor() as cq,
+        ):
+            for cur, schemas in ((iq, "sync_delivery,cache_raw"), (cq, "sync_delivery,cdm")):
+                cur.execute(f"GRANT USAGE ON SCHEMA {schemas} TO medqc_owner")
+                cur.execute(
+                    f"GRANT SELECT,INSERT,UPDATE ON ALL TABLES IN SCHEMA {schemas} TO medqc_owner"
+                )
+                cur.execute("SET ROLE medqc_owner")
+            assert len(u.transition(iq, cq, apply=True)) == 3
     queue, control = control_database(binding, tmp_path)
     admission = AdmissionService(catalog, queue)
     actor = Actor("synthetic-planner", frozenset({"schedule"}))
@@ -353,7 +415,7 @@ def test_due_full_cache_schedule_runs_both_followups(
     )
     followups = DailyFollowups(scheduler, queue, files)
     calls = []
-    runner = schedule_runner(queue, catalog, binding, files, lambda _: DaySource(calls))
+    runner = schedule_runner(queue, catalog, binding, files, lambda _: DaySource(calls), delivery)
     historic = (
         "SELECT to_jsonb(s),xmin::text FROM cdm.daily_course_record s WHERE institute_id='HISTORY'"
     )
@@ -387,6 +449,20 @@ def test_due_full_cache_schedule_runs_both_followups(
         "FROM sync_delivery.operation WHERE interface_name LIKE %s ORDER BY 1",
         ("web.%",),
     )
+    if combined:
+        now_ids = {r["unit_id"] for r in results.values()}
+        assert [(n, a, b) for n, k, a, b in ops if k not in now_ids] == [
+            (n, 0, 0) for n in u.CHANGED
+        ]
+        ops = [r for r in ops if r[1] in now_ids]
+        assert read(binding.cdm, "SELECT order_id FROM cdm.exam_item_report") == [("A^B+C",)]
+        assert read(binding.cdm, "SELECT anesthesia_method FROM cdm.anesthesia_record") == [
+            ("synthetic",)
+        ]
+        assert read(
+            binding.cdm,
+            "SELECT sample_datetime::text,received_datetime::text FROM cdm.labtest_master",
+        ) == [("2025-01-01 01:02:03", "2025-01-01 02:03:04")]
     assert ops == [
         (name, results[name]["unit_id"], expected[name], expected[name]) for name in interfaces
     ]

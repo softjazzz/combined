@@ -119,7 +119,8 @@ jobs:
             tests/test_surgery_standard_postgres.py::test_prefix_alone_preserves_current_owner \
             tests/test_surgery_standard_postgres.py::test_standard_revision_requires_retiring_the_existing_row \
             tests/test_surgery_discharge_locked.py tests/test_discharge_roster_schedule_postgres.py \
-            tests/test_senior_schedule_postgres.py tests/test_cdm_reader_gate.py
+            tests/test_senior_schedule_postgres.py tests/test_cdm_reader_gate.py tests/test_upgrade_final.py \
+            tests/test_delivery_postgres.py::test_persistent_three_database_date_job_and_worker_restart
           "$TEST_PYTHON" -c 'import xml.etree.ElementTree as et; assert not et.parse("sync-result.xml").findall(".//skipped")'
           TEST
           NET

@@ -1038,6 +1038,7 @@ class MemoryJobRepository:
             j["job_id"]
             for j in self.list_jobs(200)
             if j["status"] == "failed"
+            and "binding_identity" in j and "next_retry_at" in j
             and j["request"].get("plan_version") == 2
             and any(
                 u["status"] == "failed"
