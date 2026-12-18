@@ -856,3 +856,23 @@ def test_recovered_lab_trend_guard_and_other_consumable_filter():
     )
     assert verified["clinical_changes"][0]["trend"] == "改善"
     assert verified["clinical_changes"][1]["trend"] == "加重"
+
+
+def test_low_signal_routine_diluent_and_procedural_anesthesia_orders_filtered():
+    from app.services.ward_round_briefing.ai_briefing import _is_low_signal_ward_order
+
+    # 常规护理等级与纯溶媒直接过滤，避免污染待核对区
+    assert _is_low_signal_ward_order("II级护理", has_completed_procedure=False) is True
+    assert _is_low_signal_ward_order("(科泓)0.9%氯化钠注射液(100ml:0.9g)", has_completed_procedure=False) is True
+    assert _is_low_signal_ward_order("灭菌注射用水(500ml)", has_completed_procedure=False) is True
+    # 真正高价值临床医嘱绝不误杀
+    assert _is_low_signal_ward_order("特级护理", has_completed_procedure=True) is False
+    assert _is_low_signal_ward_order("持续吸氧", has_completed_procedure=True) is False
+    assert _is_low_signal_ward_order("中心静脉导管拔管术", has_completed_procedure=True) is False
+    assert _is_low_signal_ward_order("氯化钾缓释片", has_completed_procedure=True) is False
+    # 已完成手术/内镜的术中全麻肌松拮抗药不再污染病房待核对；无已完成操作时保留观察
+    assert _is_low_signal_ward_order("罗库溴铵注射液", has_completed_procedure=True) is True
+    assert _is_low_signal_ward_order("氟马西尼注射液", has_completed_procedure=True) is True
+    assert _is_low_signal_ward_order("盐酸纳洛酮注射液", has_completed_procedure=True) is True
+    assert _is_low_signal_ward_order("罗库溴铵注射液", has_completed_procedure=False) is False
+    assert _is_low_signal_ward_order("盐酸纳洛酮注射液", has_completed_procedure=False) is False

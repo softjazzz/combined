@@ -333,12 +333,20 @@ def build_ai_source_pack(ctx: BriefContext) -> tuple[dict[str, Any], dict[str, S
         )
         catalog[sid] = SourceCatalogEntry(sid, "plan", text[:120], _render_fact_sources(task), text[:320])
 
-    # 7) 关键临床医嘱（已排除耗材并限备血 <= 1，明确标注“未证明已执行”）
-    for idx, order in enumerate(filter_clinical_orders(ctx.facts)[:15], 1):
-        sid = f"O{idx}"
+    # 7) 关键临床医嘱（已排除耗材、纯溶媒、常规护理等级及已完成操作的术中全麻药，限备血 <= 1，明确标注“未证明已执行”）
+    has_completed_procedure = any(
+        f.kind in ("检查", "手术", "病理", "病程转述") and _COMPLETED_PROCEDURE_FACT_RE.search(f.local_text or "")
+        for f in ctx.facts
+    )
+    order_idx = 0
+    for order in filter_clinical_orders(ctx.facts):
         name = order.display_name.strip()[:120] or order.local_text.strip()[:120]
-        if not name:
+        if not name or _is_low_signal_ward_order(name, has_completed_procedure=has_completed_procedure):
             continue
+        order_idx += 1
+        if order_idx > 15:
+            break
+        sid = f"O{order_idx}"
         pack["key_orders_not_yet_proven_executed"].append(
             {
                 "source_id": sid,
@@ -355,6 +363,34 @@ def build_ai_source_pack(ctx: BriefContext) -> tuple[dict[str, Any], dict[str, S
     return pack, catalog
 
 
+_LOW_SIGNAL_ROUTINE_ORDER_RE = re.compile(
+    r"^(?:[（(][^）)]{1,12}[）)])*(?:"
+    r"[一二三IⅡⅢ123]+级护理|常规护理|一般护理常规|普通饮食|软食|半流质饮食|流质饮食|"
+    r"(?:0\.9%|5%|10%)?(?:氯化钠注射液|葡萄糖注射液|葡萄糖氯化钠注射液|灭菌注射用水|注射用水)"
+    r")(?:[（(][^）)]{1,36}[）)])*$",
+    re.I,
+)
+_PROCEDURAL_ANESTHESIA_DRUG_RE = re.compile(
+    r"罗库溴铵|顺阿曲库铵|维库溴铵|阿曲库铵|琥珀胆碱|瑞马唑仑|丙泊酚|依托咪酯|"
+    r"七氟烷|地氟烷|舒芬太尼|瑞芬太尼|阿芬太尼|氟马西尼|纳洛酮|新斯的明|舒更葡糖钠|硫酸阿托品|阿托品注射液"
+)
+_COMPLETED_PROCEDURE_FACT_RE = re.compile(
+    r"支气管镜|纤支镜|胃镜|肠镜|内镜|活检|切除术|手术经过|麻醉成功后|全麻下|静脉麻醉下"
+)
+
+
+def _is_low_signal_ward_order(order_name: str, *, has_completed_procedure: bool) -> bool:
+    """过滤不适合进入查房待核对区的常规基础护理、纯溶媒及已完成镜检/手术的术中全麻用药。"""
+    clean_name = str(order_name or "").strip()
+    if not clean_name:
+        return True
+    if _LOW_SIGNAL_ROUTINE_ORDER_RE.fullmatch(clean_name):
+        return True
+    if has_completed_procedure and _PROCEDURAL_ANESTHESIA_DRUG_RE.search(clean_name):
+        return True
+    return False
+
+
 _PROMPT_HEADER = (
     f"[{AI_BRIEFING_SCHEMA_VERSION}]\n"
     "你是一名三甲医院住院部临床查房助手。请仅依据下方经过时间隔离的病历增量材料，"
@@ -368,7 +404,8 @@ _PROMPT_HEADER = (
     "6. clinical_problems 的 status 必须有客观病历依据（危急|加重|新增|持续|改善|待核实），无前后对比时严禁编造“改善/加重”；evidence_quote 摘取材料中 10~30 字核心原句片段用于原文高亮。\n"
     "7. 严谨推断边界：跨源关联时只陈述客观共存事实与待核查方向，不擅自推导未经证实的因果机制（如勿把镇静药物臆断为低PaCO2/通气过度的原因）；严禁夸大数值增幅（增幅未达 100%/2倍 时严禁写“翻倍”，应写客观前后值或准确增幅/显著升高）；表述数值与参考范围关系时必须严格核对大小（如实测值已大于参考下限时严禁写“未达正常下限以上”，可写“已恢复至正常下限附近/略高于下限”）。\n"
     "8. 追问安全边界：bedside_check 仅限病史询问、床旁查体核对、监护/呼吸机参数确认或待回结果追踪，严禁建议对高危患者执行诱发风险的操作测试（如严禁对洼田饮水4级等重度吞咽障碍患者建议再次饮水试吞）。\n"
-    "9. 临床简明风格：单字段控制在 45 字以内，直接给临床结论与关键数值。仅输出合法 JSON，不要输出额外解释或 Markdown 围栏。\n\n"
+    "9. 临床简明风格：单字段控制在 45 字以内，直接给临床结论与关键数值。仅输出合法 JSON，不要输出额外解释或 Markdown 围栏。\n"
+    "10. 去噪聚焦：常规基础护理等级（如I/II/III级护理）、纯溶媒/稀释液（如0.9%氯化钠注射液、灭菌注射用水）及已完成手术/内镜的术中全麻肌松拮抗用药，严禁列入 unresolved_issues 待核对事项；若会诊记录时间晚于已完成的镜检或操作，直接按已执行归类，不制造虚假时序矛盾。\n\n"
     "输出 JSON 结构：\n"
     "{\n"
     '  "clinical_problems": [\n'

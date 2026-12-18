@@ -34,17 +34,18 @@ _SWITCH = re.compile(rf"术中(?:中转|转|改)(?:为|行)?{_OBJECT}$")
 # 括号、明确的结果分隔符或独立的报告值才能确定符号含义，避免误读 K+ 和负数。
 _SIGNS = str.maketrans("＋－−﹢﹣", "+--+-")
 _SYMBOL = r"(?:\+{1,4}|-|±|\+/-)"
-_RESULT_WORD = rf"(?:弱阳性|阳性|阴性|[（(]{_SYMBOL}[）)])"
-_ADMINISTRATION = r"(?:使用|服用|服药|应用|用药|口服|静脉滴注|静滴|静注|注射|泵入|给予|给药)"
+_RESULT_WORD = rf"(?:(?<!革兰)弱阳性|(?<!革兰)阳性|(?<!革兰)阴性|[（(]{_SYMBOL}[）)])"
+_ADMINISTRATION = r"(?:使用|服用|服药|应用|用药|口服|静脉滴注|静滴|静注|注射|泵入|给予|予以|给药)"
 # 只抽取明确的状态词，不把「开立」「曾给予」解释成当前在用。中文项目名后紧跟的独立符号也视为阴阳性，避开 K+/Ca2+ 等英文离子写法。
 _STATE = re.compile(
-    rf"(?P<result>{_RESULT_WORD}|(?:(?<=[：:为])|(?<=[一-鿿])){_SYMBOL}(?=$|[，,；;。！？、]))"
+    rf"(?P<result>{_RESULT_WORD}|(?:(?<=[：:为])|(?<=[一-鿿])){_SYMBOL}(?=$|[，,；;。！？、（）()]))"
     rf"|(?P<active>(?:目前|当前|现)?仍?(?:(?:正?在|继续|持续|长期|规律|维持)(?:{_ADMINISTRATION}|用|服)"
-    rf"|{_ADMINISTRATION}中)|(?:目前|当前|现|仍)(?:{_ADMINISTRATION}|用|服)|续用)"
+    rf"|{_ADMINISTRATION}中)|(?:目前|当前|现|仍)(?:{_ADMINISTRATION}|用|服)|续用"
+    rf"|(?<![未不])(?:继续|持续)(?!(?:加强|予以|给予|行|开展|完善|调整|观察|监测|抗感染|抗凝|治疗))(?=[\u4e00-\u9fff]{{2,14}}(?:抗感染|抗凝|抗血小板|利尿|降压|抑酸|护胃|止痛|对症|治疗)))"
     rf"|(?P<stopped>(?:已经?)?(?:停用|停药|停服|停止{_ADMINISTRATION})|已(?:停|撤销|取消))"
 )
 _DOSE_SUFFIX = re.compile(
-    r"(?:[（(]?自?起[）)]?|\d+(?:\.\d+)?\s*(?:mg|g|ml|u|iu|μg|ug|毫克|克|毫升|片|支|粒|单位)(?:/[A-Za-z0-9μµ]+)?|"
+    r"(?:[（(]?自(?:起)?[）)]?|\d+(?:\.\d+)?\s*(?:mg|g|ml|u|iu|μg|ug|毫克|克|毫升|片|支|粒|单位)(?:/[A-Za-z0-9μµ]+)?|"
     r"(?:q\d+h|qd|bid|tid|qid|qn|prn|st)|"
     r"(?:口服|静脉滴注|静滴|静注|皮下注射|皮下|肌注|泵入|起))+$",
     re.I,
@@ -57,8 +58,10 @@ _STATE_AFTER_PREFIX = re.compile(r"^(?:医嘱为|医嘱|长期|规律|继续|持
 _STATE_BEFORE_TRIM = re.compile(
     r"^(?:(?:病历中?|临床|目前|当前|同期|同时|合并|伴有?|存在|提示|显示|见|经验性|原拟|予|给予|改用|改为|换用|续用|继续)+)|(?:后于|后|于)$"
 )
-_STATE_TRAILING_NOUN = re.compile(r"^(?:记录|医嘱|情况|状态|证据|提示|史)$")
-_STATE_AFTER_TRAIL = re.compile(r"(?:之间|相关|有关|合用|联用)的[\u4e00-\u9fff]{1,12}$")
+_STATE_TRAILING_NOUN = re.compile(r"^(?:记录|医嘱|情况|状态|证据|提示|史|于[\u4e00-\u9fff]{2,12})$")
+_STATE_AFTER_TRAIL = re.compile(r"(?:之间|相关|有关|合用|联用)的[\u4e00-\u9fff]{1,12}$|(?:抗感染|抗凝|降压|止痛|护胃|对症|治疗)$")
+_RESULT_PAREN_REF = re.compile(r"[（(]\s*(?:参考(?:值|范围)?|正常(?:值|范围)?)[：:]?[^）)]*[）)]")
+_RESULT_GRADE_SUFFIX = re.compile(r"^(?:[ⅠⅡⅢⅣI1234]{1,2}级|\d+:\d+)(?:[（(][^）)]{1,20}[）)])?$")
 
 
 def mentions_state(text: str) -> bool:
@@ -78,7 +81,7 @@ _ENDS_WITH_RESULT = re.compile(rf"(?:{_RESULT_WORD}|(?:(?<=[：:为])|(?<=[一-�
 _RESULT_LEAD_CONTEXT = re.compile(
     r"^(?:建议|请|需|核对|复核|确认|评估|讨论|关注|结合|病历中?|同期|同时|目前|当前|现|合并|伴有?|存在|查见|可见|提示|显示|仍有|伴发|并发)+"
 )
-_RESULT_AFTER_CONJUNCTION = re.compile(r"^(?:及|和|与|并|、)")
+_RESULT_AFTER_CONJUNCTION = re.compile(r"^(?:及|和|与|并|、|考虑|提示|示|疑)")
 
 
 def state_clauses(text: str) -> Iterator[str]:
@@ -99,21 +102,28 @@ def state_clauses(text: str) -> Iterator[str]:
 
 def state_pair(clause: str) -> tuple[str, str] | None:
     """按短句提取一个完整对象和状态。空对象表示归属不清，不能用作佐证。"""
-    clause = _LEAD.sub("", "".join(clause.split()).translate(_SIGNS))
+    clause = _RESULT_PAREN_REF.sub("", _LEAD.sub("", "".join(clause.split()).translate(_SIGNS)))
     match = _STATE.search(clause)
     # 不按句首「不」「未」等字样跳过整句，它们可能是项目名称的一部分。
     if not match:
         return None
-    before = clause[: match.start()].strip("：:（）()")
-    after = clause[match.end() :].strip("：:（）()")
+    raw_before = clause[: match.start()]
+    raw_after = clause[match.end() :]
+    before = raw_before.strip("：:（）()")
+    after = raw_after.strip("：:（）()")
     if match["result"]:
         name = re.sub(r"(?:结果|提示|显示|为|呈|[：:])+$", "", before)
         name = _RESULT_LEAD_CONTEXT.sub("", name)
         value = result_value(match["result"])
-        after_ok = not after or (
-            bool(_RESULT_AFTER_CONJUNCTION.match(after)) and not mentions_state(after)
+        after_clean = _RESULT_PAREN_REF.sub("", raw_after).strip("：:（）() ")
+        after_ok = (
+            not after_clean
+            or bool(_RESULT_GRADE_SUFFIX.fullmatch(after_clean))
+            or (bool(_RESULT_AFTER_CONJUNCTION.match(after_clean)) and not mentions_state(after_clean))
         )
         return (name if after_ok else "", value) if value else None
+    if "：" in raw_before or ":" in raw_before:
+        before = re.split(r"[：:]", raw_before)[-1].strip("（）()")
     before = _DOSE_SUFFIX.sub("", before)
     after = _DOSE_SUFFIX.sub("", after)
     after = _STATE_AFTER_PREFIX.sub("", after)
@@ -130,7 +140,7 @@ def state_pair(clause: str) -> tuple[str, str] | None:
         trimmed = _STATE_BEFORE_TRIM.sub("", before)
         name = trimmed or before
     else:
-        name = after
+        name = _STATE_AFTER_TRAIL.sub("", after) or after
     return name.removesuffix("医嘱"), "active" if match["active"] else "stopped"
 
 
