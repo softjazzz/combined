@@ -42,6 +42,7 @@ vi.mock('@/views/test/ThreeColumnValidation.vue', () => ({ default: { template: 
 vi.mock('@/views/test/LLMConfigTest.vue', () => ({ default: { template: '<div />' } }))
 vi.mock('@/views/debug/ApiTestView.vue', () => ({ default: { template: '<div />' } }))
 vi.mock('@/views/workstation-v4/DataSyncConfigPage.vue', () => ({ default: { template: '<div />' } }))
+vi.mock('@/views/workstation-v4/DischargeStyleConfigView.vue', () => ({ default: { template: '<div />' } }))
 
 vi.mock('@/stores/auth', () => ({
   useAuthStore: () => ({
@@ -474,6 +475,33 @@ describe('旧设置页下线、调试路由收敛与 V5 super_admin/sync_admin �
         await router.push(allowed)
         expect(router.currentRoute.value.path).toBe(allowed)
       }
+    } finally {
+      auth.roles.splice(0, auth.roles.length, 'admin')
+    }
+  })
+
+  it('科室写法配置页仅对既有配置管理角色可见，医生与普通质控员被拦截', async () => {
+    const visibleKeys = (roles: string[]) =>
+      filterVisibleNav(WORKSTATION_NAV, {
+        userRoles: roles,
+        isDemoFeedbackAccount: false,
+        resolvePermission: (to) => router.resolve(to).meta.permission as string[] | undefined,
+      }).flatMap((group) => group.items.map((item) => item.key))
+
+    expect(visibleKeys(['admin'])).toContain('discharge-styles')
+    expect(visibleKeys(['qc_manager'])).toContain('discharge-styles')
+    expect(visibleKeys(['doctor'])).not.toContain('discharge-styles')
+    expect(visibleKeys(['qc_staff'])).not.toContain('discharge-styles')
+    expect(visibleKeys(['doctor', 'dept_qc'])).not.toContain('discharge-styles')
+
+    try {
+      auth.roles.splice(0, auth.roles.length, 'doctor')
+      await router.push('/workstation-v5/discharge-styles')
+      expect(router.currentRoute.value.path).not.toBe('/workstation-v5/discharge-styles')
+
+      auth.roles.splice(0, auth.roles.length, 'qc_manager')
+      await router.push('/workstation-v5/discharge-styles')
+      expect(router.currentRoute.value.path).toBe('/workstation-v5/discharge-styles')
     } finally {
       auth.roles.splice(0, auth.roles.length, 'admin')
     }

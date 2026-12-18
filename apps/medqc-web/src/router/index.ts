@@ -1212,6 +1212,15 @@ const routes: RouteRecordRaw[] = [
         },
       },
       {
+        path: 'discharge-styles',
+        name: 'WorkstationDischargeStyleConfig',
+        component: () => import('@/views/workstation-v4/DischargeStyleConfigView.vue'),
+        meta: {
+          title: '科室写法配置',
+          permission: ['admin', 'qc_manager', 'sync_admin', 'super_admin'],
+        },
+      },
+      {
         path: 'users',
         name: 'WorkstationUserManagement',
         component: () => import('@/views/workstation/UserManagementView.vue'),
