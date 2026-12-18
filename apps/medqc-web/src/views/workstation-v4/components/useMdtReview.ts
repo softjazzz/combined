@@ -22,6 +22,11 @@ import { buildCaseRecordKey } from '../utils/caseRecordKey'
 type Input = { caseRef: PanoramaCaseRef; materialId: string }
 type Dialog = 'edit' | 'delete' | 'sign' | 'archive' | 'evidence'
 type ReadState<T> = { loading?: boolean; error?: string; data?: T }
+type EvidenceState = ReadState<MdtEvidence[]> & {
+  incomplete?: boolean
+  requestedCount?: number
+  missingCount?: number
+}
 const denied = '无权访问此材料。'
 
 export function useMdtReview(props: Input) {
@@ -34,7 +39,7 @@ export function useMdtReview(props: Input) {
   const dialog = ref<Dialog>()
   const editing = shallowRef<MdtBlock>()
   const input = ref('')
-  const evidence = shallowRef<ReadState<MdtEvidence[]>>()
+  const evidence = shallowRef<EvidenceState>()
   const comparison = shallowRef<ReadState<MdtComparison>>()
   let source: string | undefined
   let generation = 0
@@ -276,7 +281,15 @@ export function useMdtReview(props: Input) {
     const request = (evidence.value = { loading: true })
     try {
       const result = await getMdtEvidence(props.caseRef, props.materialId, ids)
-      if (evidence.value === request && current()) evidence.value = { data: result.items }
+      if (evidence.value === request && current()) {
+        const returnedItems = Array.isArray(result?.items) ? result.items : []
+        evidence.value = {
+          data: returnedItems,
+          incomplete: Boolean(result?.incomplete),
+          requestedCount: result?.requestedCount ?? ids.length,
+          missingCount: result?.missingCount ?? 0,
+        }
+      }
     } catch (e) {
       if (evidence.value === request && current() && !forbidden(e))
         evidence.value =

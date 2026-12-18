@@ -33,7 +33,7 @@ _SWITCH = re.compile(rf"术中(?:中转|转|改)(?:为|行)?{_OBJECT}$")
 
 # 括号、明确的结果分隔符或独立的报告值才能确定符号含义，避免误读 K+ 和负数。
 _SIGNS = str.maketrans("＋－−﹢﹣", "+--+-")
-_SYMBOL = r"(?:\+{1,4}|-|±|\+/-)"
+_SYMBOL = r"(?:\+{1,4}|-|±|\+/-|\+-)"
 _RESULT_WORD = rf"(?:弱阳性|阳性|阴性|[（(]{_SYMBOL}[）)])"
 _ADMINISTRATION = r"(?:使用|服用|服药|应用|用药|口服|静脉滴注|静滴|静注|注射|泵入|给予|给药)"
 # 只抽取明确的状态词，不把「开立」「曾给予」解释成当前在用。中文项目名后紧跟的独立符号也视为阴阳性，避开 K+/Ca2+ 等英文离子写法。
@@ -50,14 +50,17 @@ _DOSE_SUFFIX = re.compile(
     re.I,
 )
 _STATE_PREFIX_CONTEXT = re.compile(
-    r"^(?:(?:入院后?|出院前|术前|术后|昨日|今日|目前|当前|既往|现|原|后|并|且|遂|故|曾|"
+    r"^(?:(?:入院后?|出院前|术前|术后|第[一二三四五六七八九十\d]+[天日]|次日|同日|昨日|今日|目前|当前|既往|现|原|后|并|且|遂|故|曾|"
+    r"(?:病历|病程|查房|会诊)?(?:记录|记载|载明)|"
     r"落实情况[:：]?|因[^，,。；;]{1,12}|经[^，,。；;]{1,12}后?|于|起)+)$"
 )
 _STATE_AFTER_PREFIX = re.compile(r"^(?:医嘱为|医嘱|长期|规律|继续|持续|口服|静脉滴注|静滴|静注|注射|泵入)+")
 _STATE_BEFORE_TRIM = re.compile(
     r"^(?:(?:病历中?|临床|目前|当前|同期|同时|合并|伴有?|存在|提示|显示|见|经验性|原拟|予|给予|改用|改为|换用|续用|继续)+)|(?:后于|后|于)$"
 )
-_STATE_TRAILING_NOUN = re.compile(r"^(?:记录|医嘱|情况|状态|证据|提示|史)$")
+_STATE_TRAILING_NOUN = re.compile(r"^(?:记录|医嘱|情况|状态|证据|提示|史|期间.*|过程中.*|后(?:出现|伴|可见|复查).*)$")
+_STATE_TOPIC_NOUN = re.compile(r"^(?:依据|指征|时机|风险|评估|方案|原则|标准|管理)")
+_STATE_IN_PERIOD_RE = re.compile(r"在(?:用药|服药|治疗|抗感染|抗凝)(?:期间|过程)")
 _STATE_AFTER_TRAIL = re.compile(r"(?:之间|相关|有关|合用|联用)的[\u4e00-\u9fff]{1,12}$")
 
 
@@ -70,13 +73,13 @@ def result_value(text: str) -> str | None:
     if not re.fullmatch(rf"{_RESULT_WORD}|{_SYMBOL}", token):
         return None
     token = token.strip("（）()")
-    # 不把多个加号或不确定结果折算成普通阳性。
-    return {"+": "阳性", "-": "阴性"}.get(token, token)
+    # 不把多个加号或不确定结果折算成普通阳性；弱阳性与标准 LIS 符号 ±/+/- / +- 等价。
+    return {"+": "阳性", "-": "阴性", "±": "弱阳性", "+/-": "弱阳性", "+-": "弱阳性"}.get(token, token)
 
 
 _ENDS_WITH_RESULT = re.compile(rf"(?:{_RESULT_WORD}|(?:(?<=[：:为])|(?<=[一-鿿])){_SYMBOL})$")
 _RESULT_LEAD_CONTEXT = re.compile(
-    r"^(?:建议|请|需|核对|复核|确认|评估|讨论|关注|结合|病历中?|同期|同时|目前|当前|现|合并|伴有?|存在|查见|可见|提示|显示|仍有|伴发|并发)+"
+    r"^(?:但|而|且|并|建议|请|需|核对|复核|确认|评估|讨论|关注|结合|病历中?|同期|同时|目前|当前|现|合并|伴有?|存在|查见|可见|提示|显示|仍有|伴发|并发)+"
 )
 _RESULT_AFTER_CONJUNCTION = re.compile(r"^(?:及|和|与|并|、)")
 
@@ -104,15 +107,18 @@ def state_pair(clause: str) -> tuple[str, str] | None:
     # 不按句首「不」「未」等字样跳过整句，它们可能是项目名称的一部分。
     if not match:
         return None
+    if match["active"] and _STATE_IN_PERIOD_RE.search(clause):
+        return None
     before = clause[: match.start()].strip("：:（）()")
     after = clause[match.end() :].strip("：:（）()")
+    if match["stopped"] and _STATE_TOPIC_NOUN.match(after):
+        return None
     if match["result"]:
         name = re.sub(r"(?:结果|提示|显示|为|呈|[：:])+$", "", before)
         name = _RESULT_LEAD_CONTEXT.sub("", name)
         value = result_value(match["result"])
-        after_ok = not after or (
-            bool(_RESULT_AFTER_CONJUNCTION.match(after)) and not mentions_state(after)
-        )
+        # 仅当后文不再包含第二个状态词时允许后续临床解释（如“右心声学造影阳性提示…”、“右心声学造影阳性I级”）。
+        after_ok = not after or not mentions_state(after)
         return (name if after_ok else "", value) if value else None
     before = _DOSE_SUFFIX.sub("", before)
     after = _DOSE_SUFFIX.sub("", after)

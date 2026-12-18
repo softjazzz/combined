@@ -338,6 +338,7 @@ _FREQ_PREFIX = re.compile(r"(?<![A-Za-z])[qQ]$")
 _ICD_PREFIX = re.compile(r"(?:[（(]|编码[:：=]?\s*|ICD(?:-?\d+)?[:：=]?\s*)[A-Z]$")
 _EMBEDDED_MARKER_BEFORE = re.compile(
     r"(?:(?<![A-Za-z0-9])(?:CA|CYFRA|HE|CD|IL|HER|PD-?L|HLA-?B|Vit-?B|TP|HbA|HBA|B)-?|"
+    r"(?<![A-Za-z0-9])(?:SpO|SaO|PaO|PaCO|PCO|PO|FiO|EtCO|HCO|CO|O)|"
     r"(?<![A-Za-z0-9])(?:CA|CYFRA|IL|CD)\d+-|"
     r"细胞角蛋白|人附睾蛋白|糖类抗原|癌抗原|白细胞介素|白介素|维生素B|补体C|凝血因子)$",
     re.I,
@@ -443,7 +444,7 @@ def _matches_clock(clock, times):
 
 
 _DIAGNOSTIC_FOLLOWUP_ONLY_RE = re.compile(
-    r"^(?:建议|请)(?:抗炎|抗感染|系统|规律)?(?:治疗后)?(?:复查|随诊复查|定期复查|随访复查|进一步(?:检查|评估|完善))"
+    r"^(?:建议|请)(?:抗炎|抗感染|系统|规律)?(?:治疗)?(?:[^，,。；;！？\n]{0,6}后)?(?:复查|随诊复查|定期复查|随访复查|进一步(?:检查|评估|完善))"
     r"[^。；;！？\n]{0,18}$"
 )
 _DRUG_ORDER_CUE_RE = re.compile(r"停用|停药|口服|静滴|静脉|肌注|皮下|注射|加用|改用|换用|抗凝|激素|化疗|放疗|输血")
@@ -451,7 +452,12 @@ _RECORD_ATTRIBUTION_RE = re.compile(
     r"会诊(?:意见|记录)?|影像报告|检查报告|报告(?:建议|注明|提示)|(?:CT|MRI|彩超|超声|胸片|胃镜|肠镜)(?:提示|示|报告)?",
     re.I,
 )
+_PAST_COMPLIANCE_BEFORE_RE = re.compile(r"遵[^，,。；;！？?？\n]{0,12}$")
 _CLAUSE_END_RE = re.compile(r"[。；;！？\n，,]")
+_FOLLOWUP_CORE_RE = re.compile(r"(?:复查|随诊复查|定期复查|随访复查|进一步(?:检查|评估|完善))[^，,。；;！？\n]{0,16}")
+_ORIG_ADVICE_CUE_RE = re.compile(r"建议|推荐|宜|可给予|可考虑|请|暂缓|暂停")
+_CONSULT_SUB_SPLIT_RE = re.compile(r"(?:并需|并请|并建议)")
+_CONSULT_TIME_FILLER_RE = re.compile(r"^(?:建议|推荐|宜|请予?|可考虑)?(?:目前|暂时|当前|明日|近期|予|予以)?")
 
 
 def _iter_directive_matches(text: str) -> tuple[str, list[re.Match[str]]]:
@@ -459,8 +465,8 @@ def _iter_directive_matches(text: str) -> tuple[str, list[re.Match[str]]]:
     compact = _normalized(clean_text(_COORDINATE_TAG.sub("", stripped)))
     found: list[re.Match[str]] = []
     for match in _DIRECTIVE.finditer(compact):
-        prefix = compact[max(0, match.start() - 12) : match.start()]
-        if _QUESTION_BEFORE_CUE.search(prefix):
+        prefix = compact[max(0, match.start() - 16) : match.start()]
+        if _QUESTION_BEFORE_CUE.search(prefix) or _PAST_COMPLIANCE_BEFORE_RE.search(prefix):
             continue
         if match[0] == "应立即":
             found.append(match)
@@ -493,13 +499,34 @@ def has_directive(text: str) -> bool:
     return bool(matches)
 
 
+def _consult_action_supported_in_orig(clause: str, orig: str) -> bool:
+    """核验显式归因于既往会诊的指令动作是否真实出自所引会诊原文（允许省去‘目前/明日’等时间修饰，绝不放行篡改或新造动作）。"""
+    if clause in orig:
+        return True
+    if not _ORIG_ADVICE_CUE_RE.search(orig):
+        return False
+    head = _CONSULT_SUB_SPLIT_RE.split(clause, 1)[0]
+    body = _CONSULT_TIME_FILLER_RE.sub("", head)
+    if len(body) < 4:
+        return False
+    # 完整动作短语直接命中，或前 2 字动词 + 剩余对象同时在原文顺序出现（如“暂停择期手术”命中“建议目前暂停明日择期手术”）
+    if body in orig:
+        return True
+    verb, obj = body[:2], body[2:]
+    if len(obj) >= 2:
+        v_pos = orig.find(verb)
+        if v_pos >= 0 and orig.find(obj, v_pos + len(verb)) >= 0:
+            return True
+    return False
+
+
 def _is_verified_record_quote_directive(
     text: str,
     clinical_refs: list[_Reference],
     *,
     section: str = "",
 ) -> bool:
-    """严格核验句中指令性措辞是否逐字出自已引用的既往会诊/检查报告原文，绝不放行篡改或 AI 自造指令。"""
+    """严格核验句中指令性措辞是否逐字或忠实出自已引用的既往会诊/检查报告原文，绝不放行篡改或 AI 自造指令。"""
     if not clinical_refs:
         return False
     compact, matches = _iter_directive_matches(text)
@@ -515,18 +542,25 @@ def _is_verified_record_quote_directive(
         if not clause:
             return False
 
-        # 路径 1：纯影像/检查随访复查提示（不含用药/停药指令），且逐字出自所引检查报告或病程转述原句
+        # 路径 1：纯影像/检查随访复查提示（不含用药/停药指令），且核心复查动作出自所引检查报告或病程原文
         if _is_pure_diagnostic_followup(clause):
-            if any(clause in orig or (len(core) >= 4 and core in orig) for orig in (*norm_exam_originals, *norm_note_originals)):
+            fu = _FOLLOWUP_CORE_RE.search(clause)
+            fu_core = fu.group(0) if fu else ""
+            if any(
+                clause in orig
+                or (len(core) >= 4 and core in orig)
+                or (len(fu_core) >= 4 and fu_core in orig)
+                for orig in (*norm_exam_originals, *norm_note_originals)
+            ):
                 continue
             return False
 
-        # 路径 2：显式归因于既往会诊/原病历意见（prior_consults 或同句前置会诊归因），且该条完整指令子句逐字出自所引文书原文
+        # 路径 2：显式归因于既往会诊/原病历意见（prior_consults 或同句前置会诊归因），且该条指令动作出自所引文书原文
         prefix_before = compact[: m.start()]
         attributed_consult = section == "prior_consults" or bool(_RECORD_ATTRIBUTION_RE.search(prefix_before))
         if not attributed_consult or not norm_note_originals:
             return False
-        if not any(clause in orig for orig in norm_note_originals):
+        if not any(_consult_action_supported_in_orig(clause, orig) for orig in norm_note_originals):
             return False
 
     return True
@@ -792,12 +826,13 @@ _CLINICAL_ALIAS_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"nse", "神经元特异性烯醇化酶"}),
     frozenset({"progrp", "胃泌素释放肽前体"}),
     frozenset({"psa", "tpsa", "总前列腺特异性抗原"}),
+    frozenset({"fung", "真菌", "大便真菌"}),
 )
 _CLINICAL_ALIAS_MAP: dict[str, int] = {
     term.lower(): idx for idx, group in enumerate(_CLINICAL_ALIAS_GROUPS) for term in group
 }
 _ASCII_CODE = re.compile(r"^[A-Za-z][A-Za-z0-9%+\-]*$")
-_LAB_HEADER_SUFFIX = re.compile(r"(?:测定|检测|检查|分析|定量|浓度)+$")
+_LAB_HEADER_SUFFIX = re.compile(r"(?:测定|检测|检查|分析|定量|浓度|试验|实验|病史)+$")
 
 
 def _clean_lab_name(name: str) -> str:
@@ -871,10 +906,12 @@ def _subjects_compatible(claim_name: str, source_name: str, *, header: str = "")
         cg = _alias_group(cv) or _alias_group(norm_claim)
         for sv in source_variants:
             norm_source = _canonical_subject(sv)
+            sv_l, cv_l = sv.lower(), cv.lower()
+            ns_l, nc_l = norm_source.lower(), norm_claim.lower()
             if (
-                sv.endswith(cv)
-                or cv.endswith(sv)
-                or (norm_source and norm_claim and (norm_source.endswith(norm_claim) or norm_claim.endswith(norm_source)))
+                sv_l.endswith(cv_l)
+                or cv_l.endswith(sv_l)
+                or (ns_l and nc_l and (ns_l.endswith(nc_l) or nc_l.endswith(ns_l)))
             ):
                 return True
             sg = _alias_group(sv) or _alias_group(norm_source)
@@ -900,14 +937,16 @@ def _measure(match):
 
 
 def _subject(prefix: str) -> str:
+    # 先剥离紧贴数值前的冒号/等号（如“NIHSS评分：2分”），避免按冒号切分将项目名清空；“和”避开“氧饱和度”。
+    trimmed_prefix = prefix.rstrip("：:= ")
     subject = re.split(
         r"[→，,；。×*：:]|(?:显示|提示|记录|报告|查见|可见|术区见|复查|使用|予以|给予|在用|转述|"
-        r"CT示|MRI示|超声示|胸片示|示|见|核对|复核|确认|比较|评估|讨论|建议|同日|与|及|和)",
-        prefix,
+        r"CT示|MRI示|超声示|胸片示|示|见|核对|复核|确认|比较|评估|讨论|建议|同日|与|及|(?<!氧饱)和(?!度))",
+        trimmed_prefix,
     )[-1]
     subject = _normalized(subject).strip("（）() ")
     subject = re.sub(
-        r"(?:[：:=为约至达是由均都仍]|剂量|测值|结果|峰值|均值|降至|升至|下降|升高|偏高|偏低|偏少|偏多|测得|恢复至?|改善至?|"
+        r"(?:[：:=为约至达是由均都仍仅]|剂量|测值|结果|峰值|均值|降至|升至|下降|升高|偏高|偏低|偏少|偏多|测得|恢复至?|改善至?|"
         r"(?:明显|显著|轻度|重度|持续|仍)?(?:升高|偏高|增高|降低|偏低|下降|呈|异常)|"
         r"(?:维持|稳定|保持|相当|近似|接近)于)+$",
         "",
@@ -1251,7 +1290,53 @@ def _classify_provenance(
     return "ai_summary"
 
 
-_TREND_CONNECTOR = re.compile(r"(?:回升至|降至|升至|降为|升为|恢复至|改善至|波动于|变化至|增至|减至|至|→|~|～|-)\s*$")
+_TREND_CONNECTOR = re.compile(r"(?:回升至|降至|升至|降为|升为|恢复至|改善至|波动于|变化至|增至|减至|至|→|~|～|–|—|-)\s*$")
+_RANGE_CONNECTOR_ONLY = re.compile(r"^(?:至|~|～|–|—|-)$")
+_BOOK_YEAR_RE = re.compile(r"《[^》\n]*[（(]((?:19|20)\d{2})[）)][^》\n]*》")
+
+
+def _is_cited_guideline_year(plain: str, measure: re.Match[str], refs: list[_Reference]) -> bool:
+    """《...（2021）》类指南/共识出版年份若在所引原文同书名号内一致出现，不按检验数值误拦。"""
+    if measure["op"] or measure["unit"]:
+        return False
+    val = measure["value"]
+    if not re.fullmatch(r"(?:19|20)\d{2}", val):
+        return False
+    in_book = any(
+        m.start() <= measure.start() and measure.end() <= m.end() and m.group(1) == val
+        for m in _BOOK_YEAR_RE.finditer(plain)
+    )
+    if not in_book:
+        return False
+    return any(any(m.group(1) == val for m in _BOOK_YEAR_RE.finditer(ref.original)) for ref in refs if ref.original)
+
+
+def _measure_with_inherited_unit(measure: re.Match[str], unit: str) -> dict[str, str | None]:
+    return {"op": measure["op"], "value": measure["value"], "unit": unit}
+
+
+def _supports_with_unit(
+    measure: re.Match[str],
+    prefix: str,
+    ref: _Reference,
+    clocks: list,
+    *,
+    raw_before: str = "",
+    is_ref_bound: bool = False,
+    inherited_unit: str = "",
+) -> bool:
+    if _supports(measure, prefix, ref, clocks, raw_before=raw_before, is_ref_bound=is_ref_bound):
+        return True
+    if not inherited_unit or measure["unit"]:
+        return False
+    return _supports(
+        _measure_with_inherited_unit(measure, inherited_unit),
+        prefix,
+        ref,
+        clocks,
+        raw_before=raw_before,
+        is_ref_bound=is_ref_bound,
+    )
 
 
 def _is_embedded_marker_digit(plain: str, measure: re.Match[str]) -> bool:
@@ -1295,9 +1380,24 @@ def _clause_issues(text, refs, add):
     prior_clocks = []
     prior_subject = ""
     for plain, clocks, own_clocks in _iter_timed_clauses_with_origin(text):
-        same_time = [ref for ref in refs if all(_at_time(clock, ref) for clock in clocks)]
-        if clocks and not same_time:
-            add("number_unverified", "所述日期或时间与引用记录不符", hard=True)
+        if len(clocks) <= 1:
+            same_time = [ref for ref in refs if all(_at_time(clock, ref) for clock in clocks)]
+            if clocks and not same_time:
+                add("number_unverified", "所述日期或时间与引用记录不符", hard=True)
+        else:
+            # 同子句并列或区间日期（如“2026-08-02与2026-08-04”）：要求每个日期均有至少一条引用支撑，不苛求单条引用同时跨两天。
+            per_clock = [[ref for ref in refs if _at_time(clock, ref)] for clock in clocks]
+            if any(not hits for hits in per_clock):
+                same_time = []
+                add("number_unverified", "所述日期或时间与引用记录不符", hard=True)
+            else:
+                seen_ref_ids = set()
+                same_time = []
+                for hits in per_clock:
+                    for ref in hits:
+                        if id(ref) not in seen_ref_ids:
+                            same_time.append(ref)
+                            seen_ref_ids.add(id(ref))
         # 逗号后未显式写时钟的子句，若同句已引用同一原始文书中的其他无时钟连续事实（如“01:56血氧73%，吸氧浓度70%”），允许在同文书事实中核对数值，防止误踢出 same_time。
         measure_candidates = list(same_time)
         if not own_clocks and clocks and same_time:
@@ -1320,10 +1420,14 @@ def _clause_issues(text, refs, add):
         matched_primary: list[_Reference] | None = None
         last_primary_subject = ""
         last_primary_end = 0
-        for measure in matches:
+        for idx, measure in enumerate(matches):
             raw_before = plain[: measure.start()]
-            # 跳过诊断编码与检验/分期标识内嵌数字（如 L20、F32、CA15-3、CYFRA21-1、HE4、细胞角蛋白19片段、cT4N0M1b）。
-            if (_ICD_PREFIX.search(raw_before) and not measure["unit"] and not measure["op"]) or _is_embedded_marker_digit(plain, measure):
+            # 跳过诊断编码、检验/分期标识内嵌数字及《指南（年份）》一致引用年份。
+            if (
+                (_ICD_PREFIX.search(raw_before) and not measure["unit"] and not measure["op"])
+                or _is_embedded_marker_digit(plain, measure)
+                or _is_cited_guideline_year(plain, measure, measure_candidates or refs)
+            ):
                 continue
             is_ref_bound = bool(_REF_RANGE_PREFIX.search(raw_before)) or _is_parenthesized_ref_bound(
                 plain, measure, bool(primary_matches)
@@ -1336,10 +1440,23 @@ def _clause_issues(text, refs, add):
                 prefix = last_primary_subject
             else:
                 prefix = _subject(raw_before)
+            inherited_unit = ""
+            if not measure["unit"] and idx + 1 < len(matches):
+                nxt = matches[idx + 1]
+                if nxt["unit"] and _RANGE_CONNECTOR_ONLY.fullmatch(plain[measure.end() : nxt.start()].strip()):
+                    inherited_unit = nxt["unit"]
             m_refs = [
                 ref
                 for ref in measure_candidates
-                if _supports(measure, prefix, ref, clocks, raw_before=raw_before, is_ref_bound=is_ref_bound)
+                if _supports_with_unit(
+                    measure,
+                    prefix,
+                    ref,
+                    clocks,
+                    raw_before=raw_before,
+                    is_ref_bound=is_ref_bound,
+                    inherited_unit=inherited_unit,
+                )
             ]
             if not m_refs:
                 add("number_unverified", f"引用中未核实该项目的数值或单位（{measure[0].strip()}）", hard=True)
@@ -1384,6 +1501,16 @@ def _clause_issues(text, refs, add):
                 add("wording_unverified", "定性措辞与引用原文或报告参考范围不一致", hard=is_hard)
 
 
+_CONJOINED_STATE_SPLIT = re.compile(r"[、及和与]")
+_TENTATIVE_OR_PAST_STATE_RE = re.compile(r"既往|曾|拟|计划|暂缓|尚未|未能|未予|待")
+
+
+def _split_conjoined_state_subjects(name: str) -> list[str]:
+    cleaned = _clean_lab_name(name)
+    parts = [p.strip() for p in _CONJOINED_STATE_SPLIT.split(cleaned) if len(p.strip()) >= 2]
+    return parts if len(parts) > 1 else [cleaned]
+
+
 def _state_evidence(ref):
     row = ref.row or {}
     if row.get("drug_name"):
@@ -1394,7 +1521,8 @@ def _state_evidence(ref):
         return
     item = row.get("item_name") or row.get("item_code") or row.get("exam_name")
     if item and (value := result_value(str(row.get("value", ref.original)))):
-        yield _normalized(item), value, []
+        norm_item = _clean_lab_name(item)
+        yield norm_item, value, []
         return
     for plain, clocks in _timed_clauses(state_clauses(ref.original)):
         if pair := state_pair(plain):
@@ -1402,11 +1530,45 @@ def _state_evidence(ref):
             if not name and row.get("exam_name") and result_value(plain) == value:
                 name = _normalized(row["exam_name"])
             if name:
-                yield name, value, clocks
+                norm_name = _clean_lab_name(name)
+                yield norm_name, value, clocks
+                for part in _split_conjoined_state_subjects(norm_name):
+                    if part != norm_name:
+                        yield part, value, clocks
+
+
+def _state_subject_matches(name: str, subject: str, ref: _Reference, state: str) -> bool:
+    if name == subject:
+        return True
+    clean_name = _clean_lab_name(name)
+    clean_subject = _clean_lab_name(subject)
+    if clean_name == clean_subject:
+        return True
+    drug_prefix_ok = (
+        state in ("active", "stopped")
+        and bool((ref.row or {}).get("drug_name"))
+        and len(clean_name) >= 3
+        and clean_subject.startswith(clean_name)
+    )
+    result_suffix_ok = (
+        clean_name
+        and clean_subject
+        and len(clean_subject) >= 2
+        and clean_name.endswith(clean_subject)
+        and (
+            clean_name[: -len(clean_subject)] in _normalized(ref.original)
+            or (
+                bool(ref.row)
+                and "value" in (ref.row or {})
+                and clean_name[: -len(clean_subject)] in {"尿", "粪", "大便", "血", "痰"}
+            )
+        )
+    )
+    return bool(drug_prefix_ok or result_suffix_ok)
 
 
 def _state_issues(text, refs):
-    """项目、状态及时间应来自同一条临床记录。未注明时间的冲突不推断先后。"""
+    """项目、状态及时间应来自同一条临床记录。区分明确状态矛盾（hard）与原文措辞未标准化的待审（soft）。"""
     if not mentions_state(text):
         return
     evidence = [(ref, *entry) for ref in refs if ref.source_ids for entry in _state_evidence(ref)]
@@ -1416,41 +1578,70 @@ def _state_issues(text, refs):
         pair = state_pair(plain)
         if not pair:
             continue
-        name, value = pair
-        matches = set()
-        active_order = False
-        for ref, subject, state, times in evidence:
-            if name != subject:
-                drug_prefix_ok = (
-                    state in ("active", "stopped")
-                    and bool((ref.row or {}).get("drug_name"))
-                    and len(name) >= 3
-                    and subject.startswith(name)
-                )
-                result_suffix_ok = (
-                    name
-                    and subject
-                    and len(subject) >= 2
-                    and name.endswith(subject)
-                    and name[: -len(subject)] in _normalized(ref.original)
-                )
-                if not (drug_prefix_ok or result_suffix_ok):
+        raw_name, value = pair
+        subjects = _split_conjoined_state_subjects(raw_name) if raw_name else [""]
+        for name in subjects:
+            matches = set()
+            exact_matches = set()
+            active_order = False
+            for ref, subject, state, times in evidence:
+                if not _state_subject_matches(name, subject, ref, state):
                     continue
-            if times:
-                if not all(_matches_clock(clock, times) for clock in clocks):
+                if times:
+                    if not all(_matches_clock(clock, times) for clock in clocks):
+                        continue
+                elif clocks and (_find_clocks(ref.original) or not all(_at_time(c, ref) for c in clocks)):
                     continue
-            elif clocks and (_find_clocks(ref.original) or not all(_at_time(c, ref) for c in clocks)):
+                matches.add(state)
+                if _clean_lab_name(name) == _clean_lab_name(subject):
+                    exact_matches.add(state)
+                active_order |= bool((ref.row or {}).get("drug_name"))
+            if matches == {value}:
                 continue
-            matches.add(state)
-            active_order |= bool((ref.row or {}).get("drug_name"))
-        if matches == {value}:
-            continue
-        if active_order and value == "stopped":
-            yield "wording_unverified", "引用的是截止时在用医嘱，无法据此认定已停药"
-        elif value in ("active", "stopped"):
-            yield "citation_unverified", "请核对药名、在用或停用状态及时间，改写或删除此句"
-        else:
-            yield "citation_unverified", "请核对检查项目、阴阳性及时间，改写或删除此句"
+            # 同名无标本前缀检验行（如尿/粪“隐血”同日各有一行）若已命中本项期望状态且无精确同名冲突，不误判两份不同标本互相矛盾。
+            if value in matches and not exact_matches and value not in ("active", "stopped"):
+                yield "wording_unverified", "检验行未标明标本前缀，请核对对应标本的阴阳性结果", False
+                continue
+            if active_order and value == "stopped":
+                yield "wording_unverified", "引用的是截止时在用医嘱，无法据此认定已停药", True
+                continue
+            # 区分“已证明矛盾/无依据实体”与“同实体在引文中存在且无相反/既往/计划冲突的自然语言表述差异”
+            if value in ("active", "stopped") and not matches and name and not clocks:
+                same_entity_refs = [
+                    r for r in refs if r.source_ids and r.original and name in _normalized(r.original)
+                ]
+                if same_entity_refs and not any(
+                    _TENTATIVE_OR_PAST_STATE_RE.search(r.original)
+                    or any(
+                        _state_subject_matches(name, subj, er, st) and st != value
+                        for er, subj, st, _ in evidence
+                        if er is r
+                    )
+                    for r in same_entity_refs
+                ):
+                    yield "wording_unverified", "用药状态为自然语言归纳，请对照原文核实", False
+                    continue
+            if value == "stopped" and not matches and name and len(subjects) > 1 and not clocks:
+                # 并列停用项（如“停用心电监护及吸氧” vs “停用心电监护及氧气”）：若其余并列项已核实停用且同引文有停用记录而无在用矛盾，降为待审。
+                other_stopped = any(
+                    any(
+                        _state_subject_matches(other_n, subj, er, st) and st == "stopped"
+                        for er, subj, st, _ in evidence
+                    )
+                    for other_n in subjects
+                    if other_n != name
+                )
+                has_active_conflict = any(
+                    _state_subject_matches(name, subj, er, st) and st == "active"
+                    for er, subj, st, _ in evidence
+                )
+                if other_stopped and not has_active_conflict:
+                    yield "wording_unverified", "并列停用项目措辞与原文略有差异，请对照原文核实", False
+                    continue
+            if value in ("active", "stopped"):
+                yield "citation_unverified", "请核对药名、在用或停用状态及时间，改写或删除此句", True
+            else:
+                yield "citation_unverified", "请核对检查项目、阴阳性及时间，改写或删除此句", True
 
 
 def _direction_reversed(text, refs) -> bool:
@@ -1499,7 +1690,7 @@ def _direction_reversed(text, refs) -> bool:
 
 def unverified_state(block, references) -> bool:
     refs = [references[key] for key in block["fact_ids"] if references.get(key)]
-    return any(_state_issues(block["text"], refs)) or _direction_reversed(block["text"], refs)
+    return any(is_hard for _, _, is_hard in _state_issues(block["text"], refs)) or _direction_reversed(block["text"], refs)
 
 
 def has_unverified_states(
@@ -1611,30 +1802,51 @@ def has_unverified_hard_issues(
     return False
 
 
+_CLAUSE_KEEP_Q = re.compile(r"[。；;，,、！!\n]")
+_QUESTION_CLAUSE_RE = re.compile(r"是否|能否|可否|有无|待排|待明确|待诊|尚需核对|[?？]")
+
+
+def _has_negated_term(clauses: list[str], suffix: str) -> bool:
+    short = suffix[:2]
+    for p in clauses:
+        if not _NEGATION.search(p):
+            continue
+        if suffix in p or (len(short) >= 2 and short in p):
+            return True
+    return False
+
+
 def _negation_conflict(text, ref, *, all_refs: list[_Reference] | None = None):
-    """核对同一主张的否定极性，防止整句引文正确但转述时丢掉‘未’；多引文共存时允许不同引文分别支撑肯定与否定事实。"""
+    """核对同一主张的否定极性，防止转述时反转‘未/无’；避免逐字摘录自冲突、问句误判及忽略后置否定（如‘变化不著’）。"""
+    norm_text = _normalized(text)
+    norm_ref = _normalized(ref.original)
+    if norm_text and norm_text == norm_ref:
+        return False
+    text_clauses = _CLAUSE_KEEP_Q.split(norm_text)
+    ref_clauses = _CLAUSE_KEEP_Q.split(norm_ref)
     other_originals = [
         _normalized(r.original) for r in (all_refs or ()) if r is not ref and r.kind != "question" and r.original
     ]
-    for is_claim_source, value, other in ((False, ref.original, text), (True, text, ref.original)):
-        for phrase in _CLAUSE.split(_normalized(value)):
+    for is_claim_source, val_clauses, oth_clauses in (
+        (False, ref_clauses, text_clauses),
+        (True, text_clauses, ref_clauses),
+    ):
+        for phrase in val_clauses:
             match = _NEGATION.search(phrase)
             if not match:
                 continue
             if is_claim_source and _GAP_NEGATION.search(phrase):
                 continue
             suffix = re.sub(r"^(?:再|曾|见|诉|出现|明显|有|予|提示|自诉)*", "", phrase[match.end() :])
+            suffix = suffix.strip("?？")
             if len(suffix) < 2:
+                continue
+            # 若对侧本身已包含同一主体的否定表述（如“高血压？患者既往无高血压病史”逐字或完整转述），不构成极性反转。
+            if _has_negated_term(oth_clauses, suffix):
                 continue
             # 若句中否定主张（如“既往无高血压病史”）已由另一条所引证据明确以否定形式支撑，不误判为与阳性待排证据冲突。
             if is_claim_source and other_originals:
-                if any(
-                    any(
-                        _NEGATION.search(p) and (suffix in p[(_NEGATION.search(p).end()):] or suffix[:2] in p[(_NEGATION.search(p).end()):])
-                        for p in _CLAUSE.split(orig)
-                    )
-                    for orig in other_originals
-                ):
+                if any(_has_negated_term(_CLAUSE_KEEP_Q.split(orig), suffix) for orig in other_originals):
                     continue
             # 对称：若某条证据含否定（如 F01 既往无高血压），但句中阳性提及（如“高血压？”）已由另一条所引证据（F02）正面支撑，不误判为丢失否定。
             if not is_claim_source and other_originals:
@@ -1642,17 +1854,19 @@ def _negation_conflict(text, ref, *, all_refs: list[_Reference] | None = None):
                     any(
                         (pos := p.find(suffix)) >= 0 and not _NEGATION.search(p[:pos])
                         or (len(suffix) >= 2 and (pos2 := p.find(suffix[:2])) >= 0 and not _NEGATION.search(p[:pos2]))
-                        for p in _CLAUSE.split(orig)
+                        for p in _CLAUSE_KEEP_Q.split(orig)
                     )
                     for orig in other_originals
                 ):
                     continue
-            for candidate in _CLAUSE.split(_normalized(other)):
+            for candidate in oth_clauses:
+                if _QUESTION_CLAUSE_RE.search(candidate):
+                    continue
                 index = candidate.find(suffix)
                 if index < 0 and len(candidate) >= 2:
                     # “未诉胸闷等症状”不能简写成“诉胸闷”。
                     index = candidate.find(suffix[:2])
-                if index >= 0 and not _NEGATION.search(candidate[:index]):
+                if index >= 0 and not _NEGATION.search(candidate[:index]) and not _NEGATION.search(candidate[index:]):
                     return True
     return False
 
@@ -1780,8 +1994,8 @@ def _verify(
         ):
             add("citation_unverified", "句子与所引原文缺少可核实的共同词", hard=False)
         if clinical_refs:
-            for status, note in _state_issues(text, clinical_refs):
-                add(status, note, hard=True)
+            for status, note, is_hard in _state_issues(text, clinical_refs):
+                add(status, note, hard=is_hard)
         _clause_issues(text, fact_refs, add)
 
     # 服务端强制判定四种内容来源，并永久保留初始来源 origin_provenance（防医生微调标点覆盖 AI 归纳来源）。

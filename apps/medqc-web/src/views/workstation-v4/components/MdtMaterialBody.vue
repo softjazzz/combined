@@ -219,6 +219,53 @@ function flagSymbol(flag?: string) {
   return ''
 }
 
+function isRoutineAiPending(block: MdtBlock, isError?: boolean) {
+  if (isError || block.review_status !== 'pending_review') return false
+  const issues = block.verification_issues || []
+  if (issues.length !== 1 || issues[0] !== 'wording_unverified') return false
+  const notes = block.verification_notes || []
+  return !notes.some(
+    (note) =>
+      note.includes('既有会诊') ||
+      note.includes('定性措辞') ||
+      note.includes('参考范围') ||
+      note.includes('在用医嘱'),
+  )
+}
+
+function shouldShowReviewStatusTag(block: MdtBlock, isError?: boolean) {
+  if (!block.review_status || !reviewStatusLabels[block.review_status]) return false
+  // 客观事实去掉常态绿色角标，常规 AI 归纳待审改由章节级审核提醒承载
+  if (block.review_status === 'data_consistent') return false
+  if (isRoutineAiPending(block, isError)) return false
+  return true
+}
+
+function shouldShowReasons(block: MdtBlock, isError?: boolean) {
+  if (!block.verification_issues?.length) return false
+  if (isRoutineAiPending(block, isError)) return false
+  return true
+}
+
+function sectionPendingCount(sectionKey: string) {
+  return props.draft.section_actions?.[sectionKey]?.pending_block_ids?.length || 0
+}
+
+function sectionBlockedReason(sectionKey: string) {
+  return props.draft.section_actions?.[sectionKey]?.blocked_reason || ''
+}
+
+function collapsedHintLabel(block: MdtBlock, extra?: boolean) {
+  if (!extra) return '真实病情变化'
+  if (block.review_status === 'hard_conflict' || block.review_status === 'evidence_stale') {
+    return '已收起的 AI 提示（含冲突未处理，收起不解除签署校验）'
+  }
+  if (block.verification_issues?.length) {
+    return '已收起的 AI 提示（含待审阅项，收起不解除签署校验）'
+  }
+  return '已收起的 AI 提示'
+}
+
 function sentenceTone(block: MdtBlock, isError?: boolean) {
   if (
     block.review_status === 'hard_conflict' ||
@@ -307,6 +354,22 @@ function sectionHasStructuredData(sectionId: string) {
             <small>{{ folded.has(section.id) ? '展开' : '收起' }}</small>
           </button>
         </h3>
+        <span
+          v-if="section.id !== '7' && section.id !== '8' && sectionPendingCount(section.id) > 0"
+          class="mq-status sentence-chip--pending section-ai-cue"
+          data-testid="mdt-section-ai-cue"
+          :data-section="section.id"
+        >
+          AI 归纳 · 待审阅 {{ sectionPendingCount(section.id) }} 句
+        </span>
+        <span
+          v-else-if="section.id !== '7' && section.id !== '8' && sectionBlockedReason(section.id)"
+          class="mq-status mq-status--danger section-blocker-cue"
+          data-testid="mdt-section-blocker"
+          :data-section="section.id"
+        >
+          {{ sectionBlockedReason(section.id) }}
+        </span>
         <button
           v-if="
             !readonly &&
@@ -358,20 +421,39 @@ function sectionHasStructuredData(sectionId: string) {
           :key="block.block_id"
           :ref="(el) => target(block.block_id, el)"
           :data-block-id="block.block_id"
+          :data-review-status="block.review_status || undefined"
           tabindex="-1"
           class="sentence"
           :class="[
             `sentence--${sentenceTone(block, isError)}`,
             {
+              'sentence--routine-ai': isRoutineAiPending(block, isError),
               'has-warning': sentenceTone(block, isError) === 'danger' || sentenceTone(block, isError) === 'warning',
             },
           ]"
         >
           <div
-            v-if="firstExtra && !readonly && draft.section_actions?.['7:extra']?.can_confirm"
+            v-if="firstExtra && (sectionPendingCount('7:extra') > 0 || sectionBlockedReason('7:extra'))"
             class="group-confirm-bar"
           >
+            <span
+              v-if="sectionPendingCount('7:extra') > 0"
+              class="mq-status sentence-chip--pending section-ai-cue"
+              data-testid="mdt-section-ai-cue"
+              data-section="7:extra"
+            >
+              AI 归纳 · 补充提示待审阅 {{ sectionPendingCount('7:extra') }} 句
+            </span>
+            <span
+              v-else-if="sectionBlockedReason('7:extra')"
+              class="mq-status mq-status--danger section-blocker-cue"
+              data-testid="mdt-section-blocker"
+              data-section="7:extra"
+            >
+              {{ sectionBlockedReason('7:extra') }}
+            </span>
             <button
+              v-if="!readonly && draft.section_actions?.['7:extra']?.can_confirm"
               type="button"
               class="mq-btn section-confirm-btn"
               data-testid="mdt-section-confirm"
@@ -383,10 +465,27 @@ function sectionHasStructuredData(sectionId: string) {
             </button>
           </div>
           <div
-            v-if="firstInDept && dept && !readonly && draft.section_actions?.['8:dept:' + dept]?.can_confirm"
+            v-if="firstInDept && dept && (sectionPendingCount('8:dept:' + dept) > 0 || sectionBlockedReason('8:dept:' + dept))"
             class="group-confirm-bar"
           >
+            <span
+              v-if="sectionPendingCount('8:dept:' + dept) > 0"
+              class="mq-status sentence-chip--pending section-ai-cue"
+              data-testid="mdt-section-ai-cue"
+              :data-section="'8:dept:' + dept"
+            >
+              AI 归纳 · {{ dept }}待审阅 {{ sectionPendingCount('8:dept:' + dept) }} 句
+            </span>
+            <span
+              v-else-if="sectionBlockedReason('8:dept:' + dept)"
+              class="mq-status mq-status--danger section-blocker-cue"
+              data-testid="mdt-section-blocker"
+              :data-section="'8:dept:' + dept"
+            >
+              {{ sectionBlockedReason('8:dept:' + dept) }}
+            </span>
             <button
+              v-if="!readonly && draft.section_actions?.['8:dept:' + dept]?.can_confirm"
               type="button"
               class="mq-btn section-confirm-btn"
               data-testid="mdt-section-confirm"
@@ -403,7 +502,7 @@ function sectionHasStructuredData(sectionId: string) {
             :aria-expanded="!hiddenRows.has(block.block_id)"
             @click="toggle(hiddenRows, block.block_id)"
           >
-            {{ extra ? '已忽略的 AI 提示' : '真实病情变化' }} ·
+            {{ collapsedHintLabel(block, extra) }} ·
             {{ hiddenRows.has(block.block_id) ? '展开' : '收起' }}
           </a-button>
           <template v-if="!hiddenRows.has(block.block_id)">
@@ -413,22 +512,40 @@ function sectionHasStructuredData(sectionId: string) {
             >
               <div class="question-head">
                 <strong>问题 {{ issue.point_index }} · {{ question.text }}</strong>
-                <button
-                  v-if="
-                    !readonly &&
-                      draft.section_actions?.['7:issue:' + issue.point_index]?.can_confirm
-                  "
-                  type="button"
-                  class="mq-btn section-confirm-btn"
-                  data-testid="mdt-section-confirm"
-                  :data-section="'7:issue:' + issue.point_index"
-                  :disabled="busy"
-                  @click="emit('confirm-section', '7:issue:' + issue.point_index)"
-                >
-                  审阅确认本题（{{
-                    draft.section_actions['7:issue:' + issue.point_index].pending_block_ids.length
-                  }}）
-                </button>
+                <div class="question-head-actions">
+                  <span
+                    v-if="sectionPendingCount('7:issue:' + issue.point_index) > 0"
+                    class="mq-status sentence-chip--pending section-ai-cue"
+                    data-testid="mdt-section-ai-cue"
+                    :data-section="'7:issue:' + issue.point_index"
+                  >
+                    AI 归纳 · 待审阅 {{ sectionPendingCount('7:issue:' + issue.point_index) }} 句
+                  </span>
+                  <span
+                    v-else-if="sectionBlockedReason('7:issue:' + issue.point_index)"
+                    class="mq-status mq-status--danger section-blocker-cue"
+                    data-testid="mdt-section-blocker"
+                    :data-section="'7:issue:' + issue.point_index"
+                  >
+                    {{ sectionBlockedReason('7:issue:' + issue.point_index) }}
+                  </span>
+                  <button
+                    v-if="
+                      !readonly &&
+                        draft.section_actions?.['7:issue:' + issue.point_index]?.can_confirm
+                    "
+                    type="button"
+                    class="mq-btn section-confirm-btn"
+                    data-testid="mdt-section-confirm"
+                    :data-section="'7:issue:' + issue.point_index"
+                    :disabled="busy"
+                    @click="emit('confirm-section', '7:issue:' + issue.point_index)"
+                  >
+                    审阅确认本题（{{
+                      draft.section_actions['7:issue:' + issue.point_index].pending_block_ids.length
+                    }}）
+                  </button>
+                </div>
               </div>
               <div>
                 <span class="mq-status">{{ origins[question.origin] }}</span>
@@ -461,19 +578,18 @@ function sectionHasStructuredData(sectionId: string) {
                 class="mq-status sentence-chip"
               >AI 归纳</span>
               <span
-                v-if="block.review_status && reviewStatusLabels[block.review_status]"
+                v-if="shouldShowReviewStatusTag(block, isError)"
                 class="mq-status review-status-tag"
                 :class="{
                   'mq-status--danger': block.review_status === 'hard_conflict',
                   'mq-status--warning': block.review_status === 'evidence_stale',
-                  'mq-status--success':
-                    block.review_status === 'approved' || block.review_status === 'data_consistent',
+                  'mq-status--success': block.review_status === 'approved',
                   'sentence-chip--pending': block.review_status === 'pending_review',
                 }"
                 :data-review-status="block.review_status"
-              >{{ reviewStatusLabels[block.review_status] }}</span>
+              >{{ reviewStatusLabels[block.review_status!] }}</span>
               <span
-                v-else-if="doctorStatus[block.verification_status]"
+                v-else-if="!block.review_status && doctorStatus[block.verification_status]"
                 class="mq-status mq-status--success"
               >{{ doctorStatus[block.verification_status] }}</span>
             </div>
@@ -489,7 +605,7 @@ function sectionHasStructuredData(sectionId: string) {
             </p>
             <small v-if="isError">疑错值不作为证据，标记已阅不会改变这一限制。</small>
             <div
-              v-if="block.verification_issues?.length"
+              v-if="shouldShowReasons(block, isError)"
               class="reasons"
               :class="`reasons--${sentenceTone(block, isError)}`"
               :title="block.verification_notes.join('；')"
@@ -579,7 +695,7 @@ function sectionHasStructuredData(sectionId: string) {
                     :disabled="busy"
                     @click="hiddenRows.add(block.block_id)"
                   >
-                    忽略
+                    收起提示
                   </a-button>
                 </template>
               </template>
@@ -909,6 +1025,18 @@ p {
   flex-shrink: 0;
 }
 
+.section-ai-cue,
+.section-blocker-cue {
+  flex-shrink: 0;
+}
+
+.question-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .group-confirm-bar,
 .question-head {
   display: flex;
@@ -976,6 +1104,13 @@ small {
   border-color: var(--mq-border);
   border-inline-start-color: var(--mq-brand-400);
   background: var(--mq-bg-surface);
+}
+
+.sentence--routine-ai {
+  border-color: transparent;
+  border-inline-start-color: var(--mq-brand-200);
+  background: transparent;
+  padding-inline: 10px;
 }
 
 .sentence--warning {
