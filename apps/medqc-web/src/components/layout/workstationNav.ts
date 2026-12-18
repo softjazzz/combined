@@ -384,6 +384,13 @@ export const WORKSTATION_NAV: NavGroup[] = [
         match: matchPrefix(p('/system-config')),
       },
       {
+        key: 'discharge-styles',
+        label: '科室写法配置',
+        to: { path: p('/discharge-styles') },
+        iconName: 'doc',
+        match: matchPrefix(p('/discharge-styles')),
+      },
+      {
         key: 'user-management',
         label: '用户管理',
         to: { path: p('/users') },
