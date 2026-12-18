@@ -132,14 +132,14 @@ def session(settings, name, write=False):
             cache_raw.replay_review,sync_delivery.revision,sync_delivery.membership,sync_ops.sync_batch,sync_ops.source_schema,
             sync_delivery.route,sync_delivery.pending,sync_delivery.identity,sync_delivery.destination_binding,
             sync_delivery.destination_anchor,sync_delivery.key_contract,sync_delivery.key_owner
-            IN SHARE ROW EXCLUSIVE MODE NOWAIT""")
+            IN SHARE ROW EXCLUSIVE MODE""")
             c.execute(
                 "LOCK TABLE sync_delivery.identity,sync_delivery.contract,sync_delivery.receipt,"
                 "sync_delivery.operation,sync_delivery.operation_item,"
                 + AUDIT
                 + ",cdm."
                 + name[4:]
-                + " IN SHARE ROW EXCLUSIVE MODE NOWAIT"
+                + " IN SHARE ROW EXCLUSIVE MODE"
             )
         yield i, c
 
@@ -758,11 +758,14 @@ def run(settings, plan, mode, approval=None, fault=lambda stage: None):
                     i.connection.commit()
                 results.extend(done)
         except (Block, psycopg2.Error, IngestError) as exc:
+            reason = str(exc) if isinstance(exc, Block) else "database_or_contract"
+            if isinstance(exc, psycopg2.Error) and exc.pgcode == "55P03":
+                reason = "lock_busy"
             results.append(
                 dict(
                     position=position,
                     status="blocked_batch",
-                    reason=str(exc) if isinstance(exc, Block) else "database_or_contract",
+                    reason=reason,
                 )
             )
             break

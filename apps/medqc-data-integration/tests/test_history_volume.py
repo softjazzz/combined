@@ -40,9 +40,11 @@ def test_volume(databases, monkeypatch):  # noqa: F811
                 if x < 473:
                     r["sample_datetime"] = None
         start = time.monotonic()
-        for off in range(0, n, 5000):
-            part = data[off : off + 5000]
+        for off in [0, *range(250, n, 5000)]:
+            part = data[off : (250 if off == 0 else off + 5000)]
             assert daily(s, spec, part).written == len(part)
+            for cfg in (i, c):
+                write(cfg, "ANALYZE")
             print("old", name, off + len(part), round(time.monotonic() - start, 2), flush=True)
         del data
         prev = up.queue(h.contract_identity(spec, up.DELIVERY), 1)

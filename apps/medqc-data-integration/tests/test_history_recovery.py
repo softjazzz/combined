@@ -203,6 +203,11 @@ def test_guards(fixture, tmp_path):
     with closing(psycopg2.connect(**c.connection_kwargs())) as conn, conn.cursor() as q:
         q.execute("SELECT pg_advisory_xact_lock(%s)", (advisory_lock_key("target:" + spec.name),))
         blocked()
+    with closing(psycopg2.connect(**c.connection_kwargs())) as conn, conn.cursor() as q:
+        q.execute("LOCK TABLE sync_delivery.history_action_v1 IN SHARE UPDATE EXCLUSIVE MODE")
+        result = h.run(s[:2], p, "apply", auth(p))
+        assert result["status"] == "blocked"
+        assert result["results"][0]["reason"] == "lock_busy"
 
     def stop(stage):
         if stage == "before_cdm":
