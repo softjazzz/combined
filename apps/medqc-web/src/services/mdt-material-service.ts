@@ -392,11 +392,53 @@ function materialPath(id: string) {
   return MDT_PATH + '/' + encodeURIComponent(id)
 }
 
-export function getMdtEvidence(caseRef: PanoramaCaseRef, id: string, factIds: string[]) {
-  return request<{ items: MdtEvidence[] }>(materialPath(id) + '/evidence', {
-    ...identity(caseRef),
-    fact_ids: factIds.join(','),
-  })
+const MDT_EVIDENCE_MAX_BATCH_IDS = 64
+const MDT_EVIDENCE_MAX_QUERY_CHARS = 1024
+
+function splitEvidenceBatches(factIds: string[]): string[][] {
+  const uniqueIds = Array.from(new Set(factIds.map((id) => String(id ?? '').trim()).filter(Boolean)))
+  if (uniqueIds.length === 0) return []
+  const batches: string[][] = []
+  let current: string[] = []
+  let currentLen = 0
+  for (const id of uniqueIds) {
+    const extra = current.length === 0 ? id.length : id.length + 1
+    if (
+      current.length > 0 &&
+      (current.length >= MDT_EVIDENCE_MAX_BATCH_IDS || currentLen + extra > MDT_EVIDENCE_MAX_QUERY_CHARS)
+    ) {
+      batches.push(current)
+      current = [id]
+      currentLen = id.length
+    } else {
+      current.push(id)
+      currentLen += extra
+    }
+  }
+  if (current.length > 0) batches.push(current)
+  return batches
+}
+
+export async function getMdtEvidence(caseRef: PanoramaCaseRef, id: string, factIds: string[]) {
+  const batches = splitEvidenceBatches(factIds)
+  if (batches.length === 0) return { items: [] as MdtEvidence[] }
+  if (batches.length === 1) {
+    return request<{ items: MdtEvidence[] }>(materialPath(id) + '/evidence', {
+      ...identity(caseRef),
+      fact_ids: batches[0].join(','),
+    })
+  }
+  const items: MdtEvidence[] = []
+  for (const batch of batches) {
+    const part = await request<{ items: MdtEvidence[] }>(materialPath(id) + '/evidence', {
+      ...identity(caseRef),
+      fact_ids: batch.join(','),
+    })
+    if (Array.isArray(part?.items)) {
+      items.push(...part.items)
+    }
+  }
+  return { items }
 }
 
 export function getMdtComparison(caseRef: PanoramaCaseRef, id: string) {

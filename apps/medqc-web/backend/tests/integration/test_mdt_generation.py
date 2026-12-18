@@ -50,7 +50,7 @@ class SyntheticClient:
                 "course": [block],
                 "issues": [{"point_index": 1, "conflict": block, "evidence": [block], "ask_departments": []}],
             }
-        elif stage in {"compress", "repair"}:
+        elif stage == "compress":
             payload = {"patches": []}
         else:
             raise AssertionError(stage)

@@ -8,7 +8,13 @@ from typing import Literal
 from .export_privacy import redact_external
 from .export_types import ExportBlocked, ExportSection, ExportTable, ExportView
 from .snapshot import parse_time
-from .validation import clean_text, has_directive, material_has_directive
+from .validation import (
+    _block_has_unallowed_directive,
+    _exam_conclusion_has_directive,
+    clean_text,
+    has_directive,
+    material_has_directive,
+)
 
 SCENES = {"internal": "院内", "external": "院外", "remote": "远程"}
 _MODES = {"live": "在院实时", "replay": "回放", "post_discharge": "出院后复盘"}
@@ -73,10 +79,10 @@ def build_export_view(material: ReviewedMaterial, options: ExportOptions) -> Exp
             )
         return _plain(value)
 
-    def narrative(raw):
+    def narrative(raw, *, allow_verified_quote: bool = False):
         # 删除引用后可能拼接出姓名、日期等，按实际交付的全文脱敏。
         value = safe(clean_text(_COORDINATES.sub("", _plain(raw))))
-        if not value or has_directive(value):
+        if not value or (not allow_verified_quote and has_directive(value)):
             raise ExportBlocked()
         return value
 
@@ -86,13 +92,14 @@ def build_export_view(material: ReviewedMaterial, options: ExportOptions) -> Exp
             raise ExportBlocked()
         return safe(dt.strftime("%Y-%m-%d %H:%M"))
 
-    def sentence(block):
+    def sentence(block, sec_name: str = ""):
         tags = []
         if block.get("inferred"):
             tags.append("AI 归纳")
         if block.get("source"):
             tags.append(safe(block["source"]))
-        return ("【" + " · ".join(tags) + "】" if tags else "") + narrative(block["text"])
+        allow_quote = not _block_has_unallowed_directive(block, sec_name)
+        return ("【" + " · ".join(tags) + "】" if tags else "") + narrative(block["text"], allow_verified_quote=allow_quote)
 
     body = material.content
     sections = []
@@ -105,7 +112,7 @@ def build_export_view(material: ReviewedMaterial, options: ExportOptions) -> Exp
         )
 
     def sentences(name):
-        return [sentence(block) for block in body[name]]
+        return [sentence(block, name) for block in body[name]]
 
     def table(name, caption, columns, widths):
         data = []
@@ -121,7 +128,10 @@ def build_export_view(material: ReviewedMaterial, options: ExportOptions) -> Exp
                 else:
                     numeric = field in ("reference_range", "value", "dose")
                     cell = safe(raw, numeric_cell=numeric) or "—"
-                    if has_directive(cell):
+                    if name == "exams" and field == "conclusion":
+                        if _exam_conclusion_has_directive(cell):
+                            raise ExportBlocked()
+                    elif has_directive(cell):
                         raise ExportBlocked()
                     cells.append(cell)
             data.append(tuple(cells))

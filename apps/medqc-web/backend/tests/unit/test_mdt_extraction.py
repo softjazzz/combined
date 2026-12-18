@@ -84,7 +84,6 @@ def snapshot(*texts):
         ("supplement", "order"),
         ("compress", "exam"),
         ("extract", "document"),
-        ("repair", "repair_request"),
     ],
 )
 @pytest.mark.asyncio
@@ -457,3 +456,74 @@ async def test_batch_capped_at_4_and_single_segment_unwrapped_json_accepted():
     c3 = Fake(lambda _: {"segment_id": "D9.1", "facts": [{"category": "诊断", "quote": "右肺结节"}]})
     with pytest.raises(extraction.ExtractionFailed):
         await extraction.extract_facts(snapshot("胸部CT提示右肺结节。"), identity=SCOPE, client=c3)
+
+
+def test_r5_time_resolution_category_independent_and_preserves_dual_unit_ranges():
+    """PR #214 R5：时间识别严格独立于 AI 事实分类，且完整保留双侧带单位区间（绝不提前截断成精确日期）。"""
+    from datetime import date
+    from app.services.mdt_material.snapshot import build_snapshot
+    from app.services.mdt_material.sources import SourceSet
+    from app.services.mdt_material.validation import validate_draft
+
+    adm_dt = datetime(2026, 7, 15, 8, 0, 0)
+    doc_date = date(2026, 7, 17)
+
+    # 1. 同一句病历原文在所有事实类别下必须得出完全相同的时间判定结果
+    for quote, expected in (
+        ("入院前3天确诊高血压病", {"date": "2026-07-12", "record_date": "2026-07-17", "relative_time": "入院前3天"}),
+        ("入院前3天心内科会诊建议暂缓手术", {"date": "2026-07-12", "record_date": "2026-07-17", "relative_time": "入院前3天"}),
+        ("2026-07-12 确诊高血压病", {"date": "2026-07-12", "record_date": "2026-07-17", "relative_time": ""}),
+        ("入院当天确诊高血压病", {"date": "2026-07-15", "record_date": "2026-07-17", "relative_time": ""}),
+    ):
+        for cat in extraction._CATEGORIES:
+            got = extraction._resolve_fact_time_info(doc_date, quote, 0, quote, cat, adm_dt)
+            assert got == expected, (quote, cat, got)
+
+    # 2. 双侧带单位区间、跨单位区间、序数区间及回溯区间均完整保留原文，绝不截断为单日
+    for span, suffix in (
+        ("入院前3至5天", "开始服药"),
+        ("入院前3天至5天", "开始服药"),
+        ("入院前 3 天至 5 天", "开始服药"),
+        ("入院前3天到1周", "开始服药"),
+        ("入院前1周至2周", "开始服药"),
+        ("入院第3天至第5天", "复查CT"),
+        ("入院前3天-5天", "开始服药"),
+        ("入院前3天半", "开始服药"),
+        ("3天至5天前", "开始服药"),
+    ):
+        quote = span + suffix
+        for cat in ("治疗用药", "诊断", "会诊意见", "其他"):
+            got = extraction._resolve_fact_time_info(doc_date, quote, 0, quote, cat, adm_dt)
+            assert got == {"date": "", "record_date": "2026-07-17", "relative_time": span}, (quote, cat, got)
+
+    # 3. 联动校验器：错误采用落款日或截断单日均触发 hard_conflict 阻断
+    sources = SourceSet({"lab": "present", "exam": "empty", "drug_order": "empty"}, labs=[], exams=[], orders=[], binding_key="syn")
+    for cat, quote, wrong_claim in (
+        ("诊断", "入院前3天确诊高血压病", "2026-07-17确诊高血压病"),
+        ("会诊意见", "入院前3天心内科会诊建议暂缓手术", "2026-07-17心内科会诊建议暂缓手术"),
+        ("治疗用药", "入院前3天至5天开始服药", "2026-07-12开始服药"),
+    ):
+        times = extraction._resolve_fact_time_info(doc_date, quote, 0, quote, cat, adm_dt)
+        snap = build_snapshot(
+            [dict(document_id="D1", document_type="daily_course_record", record_time="2026-07-17 17:00:00", content=quote)],
+            {"admission_time": "2026-07-15 08:00:00"},
+            now=datetime(2026, 7, 31),
+        )
+        fact = dict(
+            category=cat,
+            document_id="D1",
+            fact_id="F001",
+            quote=quote,
+            text=quote,
+            start=0,
+            end=len(quote),
+            **{k: v for k, v in times.items() if v or k == "date"},
+        )
+        res = validate_draft(
+            {"course": [dict(block_id="b-course-1", text=wrong_claim, inferred=True, fact_ids=["F001"])]},
+            snapshot=snap,
+            sources=sources,
+            facts=[fact],
+            nominations={"rules": [], "anomalies": []},
+        )["course"][0]
+        assert res["review_status"] == "hard_conflict", (cat, quote, times, res)
