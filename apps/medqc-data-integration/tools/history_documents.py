@@ -14,9 +14,17 @@ from medqc_ingest.frozen_replay import require_isolated_target
 KINDS = (dual.KIND, "presurg_summary", "postsurg_firstcourse_record")
 
 
+def target_identity(kind, case, doc):
+    # 使用正式机构映射后的完整目标主键。不同标准表允许相同键。
+    h.need(kind in KINDS and case and len(case) == 3, "identity")
+    identity = ("cdm", kind, *case, doc)
+    h.need(all(type(k) is str and k.strip() for k in identity), "identity")
+    return identity
+
+
 def preview(i, q, b, kind, case, native, doc, day):
     h.need(kind in KINDS, "dedicated_adapter")
-    keys = (*case, doc)
+    keys = target_identity(kind, case, doc)[2:]
     h.need(case[1:] == native[1:], "identity")
     h.need(
         proof.binding_status(dual.binding_rows(q, case, native), case, native) == "unique",
@@ -124,7 +132,7 @@ def inspect(b, policy, entries):
         native = tuple(e["native"])
         case, _ = proof.identity(policy, native, native)
         doc = e["document_id"]
-        ident = (e["kind"], *native, doc)
+        ident = target_identity(e["kind"], case, doc)
         h.need(
             case and all(type(k) == str and k.strip() for k in ident) and ident not in seen,
             "identity",

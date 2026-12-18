@@ -288,6 +288,11 @@ def check_document_preview(b, case, day):
             th = h.digest(dict(zip(std.KEYS, keys, strict=True)))
             q.execute(
                 "INSERT INTO sync_delivery.receipt VALUES(gen_random_uuid(),%s,%s,1,'test',1,%s)",
+                ("web.senior_course_record", th, th),
+            )
+            assert check() == "candidate_only"
+            q.execute(
+                "INSERT INTO sync_delivery.receipt VALUES(gen_random_uuid(),%s,%s,1,'test',1,%s)",
                 ("web." + kind, th, th),
             )
             with pytest.raises(h.Block, match="web_receipt"):

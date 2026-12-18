@@ -8,7 +8,7 @@ from psycopg2.extensions import cursor
 from test_history_recovery import (
     h,
     up,
-    material,
+    row,
     auth,
     prepare,
     read,
@@ -23,6 +23,20 @@ from test_history_recovery import (
 SIZES = {"web.labtest_master": 54830, "web.exam_item_report": 17003, "web.anesthesia_record": 1029}
 
 
+def observed(spec, num):
+    # 独立固定审计表 02 的原值，不读取被测工具状态表。
+    states = {
+        "web.labtest_master": dict(
+            labtest_result_status=None,
+            sample_datetime=None if num <= 473 else "2025-12-15 11:01:02",
+            received_datetime="2025-12-15 12:01:02",
+        ),
+        "web.exam_item_report": dict(report_status="已出报告", order_id=" 001^002+003 "),
+        "web.anesthesia_record": dict(document_status="保存", anesthesia_method=" 合成原值 "),
+    }
+    return row(spec, **{spec.key_fields[-1]: str(num).zfill(4)}, **states[spec.name])
+
+
 def test_volume(databases, monkeypatch):  # noqa: F811
     s, _ = databases
     i, c, _ = s
@@ -33,12 +47,7 @@ def test_volume(databases, monkeypatch):  # noqa: F811
     for name, n in SIZES.items():
         spec = old[name]
         prepare(s, spec.publish.table)
-        data = [material(spec, x) for x in range(1, n + 1)]
-        if name == "web.labtest_master":
-            for x, r in enumerate(data):
-                r["labtest_result_status"] = None
-                if x < 473:
-                    r["sample_datetime"] = None
+        data = [observed(spec, x) for x in range(1, n + 1)]
         start = time.monotonic()
         for off in [0, *range(250, n, 5000)]:
             part = data[off : (250 if off == 0 else off + 5000)]
@@ -177,14 +186,11 @@ def test_volume(databases, monkeypatch):  # noqa: F811
         (17003,)
     ]
     assert read(
-        c, "SELECT count(*) FROM cdm.anesthesia_record WHERE anesthesia_method=' 合成原值 '"
+        c,
+        "SELECT count(*) FROM cdm.anesthesia_record WHERE document_status='保存' AND anesthesia_method=' 合成原值 '",
     ) == [(1029,)]
-    later = material(
-        new["web.exam_item_report"],
-        1,
-        update_time="2025-12-15 16:00:00",
-        last_modified_datetime="2025-12-15 16:00:00",
-    )
+    later = observed(new["web.exam_item_report"], 1)
+    later.update(update_time="2025-12-15 16:00:00", last_modified_datetime="2025-12-15 16:00:00")
     assert daily(s, new["web.exam_item_report"], [later]).written == 1
     assert daily(s, new["web.exam_item_report"], [later]).selected == 0
     print("verified 72862 records, 127219 fields, 473 null, protected snapshots, normal delivery")

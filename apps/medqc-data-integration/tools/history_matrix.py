@@ -57,9 +57,18 @@ def matrix():
         support = name in FIELDS
         why = blocks.get(name, "")
         if support:
-            why = "仅合成状态白名单，须核实当前发布、待办及唯一键，回执缺行一律隔离"
+            why = "现场原状态仅限既有行补列，须核实当前发布、待办及唯一键，回执缺行一律隔离"
         if name in clinical:
             why = "中间层回执不能证明标准化，须验证出院锚点、绑定、有效状态与同族归属"
+        kind = name.rsplit(".", 1)[1]
+        if name in clinical:
+            gap = {
+                "daily_course_record": 715,
+                "presurg_summary": 212,
+                "postsurg_firstcourse_record": 2,
+                "surgery_record": 187,
+            }
+            why += f"，待核{gap[kind]}，" + ("88普通+6隔离+90暂缓+3排除" if surgery else "仅预演")
         rows.append(
             [
                 name,
@@ -78,6 +87,10 @@ def matrix():
                 "否，缺材料复核Clinical" if name in clinical else "否，缺有效材料才评估重采",
                 "禁止",
                 why,
+                "cdm." + kind if name in clinical else spec.publish_target,
+                "institute_id,patient_id,visit_id,document_id"
+                if name in clinical
+                else ",".join(spec.publish.primary_key),
             ]
         )
     return rows
@@ -113,6 +126,6 @@ if __name__ == "__main__":
     with a.output.open("x", encoding="utf8", newline="") as f:
         w = csv.writer(f, delimiter="\t", lineterminator="\n")
         w.writerow(
-            "接口 合同目标 源键 字段补齐 缺行恢复 适配器 核验依赖 是否只能东华重采 自动执行 限制".split()
+            "接口 合同目标 源键 字段补齐 缺行恢复 适配器 核验依赖 是否只能东华重采 自动执行 限制 标准表 实际目标主键".split()
         )
         w.writerows(matrix())

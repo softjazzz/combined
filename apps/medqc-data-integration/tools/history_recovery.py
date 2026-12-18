@@ -37,6 +37,12 @@ STATUS = {
     "web.labtest_master": ("labtest_result_status", "已审核"),
     "web.anesthesia_record": ("document_status", "有效"),
 }
+# DSH AUDIT-R2 表 02。只证明既有发布行可继续核验补列，不提供首次发布资格。
+FIELD_STATUS = {
+    "web.exam_item_report": "已出报告",
+    "web.labtest_master": None,
+    "web.anesthesia_record": "保存",
+}
 MODES = ("inspect", "plan", "dry-run", "apply", "resume", "verify", "rollback-plan")
 AUDIT = "sync_delivery.history_action_v1"
 
@@ -264,6 +270,26 @@ class Context:
         self.ops = {}
         for k, g, epoch, *op in self.c:
             self.ops.setdefault(k, []).append((g, epoch, tuple(op)))
+        # operation_item 没有逐行 written。按 #217 的同激活回执命中规则
+        # 重建混合批次的首次出现次数，必须与实际写入数对平。
+        mixed = {op[0] for rows in self.ops.values() for _, _, op in rows if 0 < op[6] < op[5]}
+        self.mixed_verified = set()
+        if mixed:
+            self.c.execute(
+                """WITH history AS (
+                  SELECT o.operation_id,o.written,
+                    row_number() OVER (PARTITION BY o.source_epoch,o.interface_name,
+                        o.mapping_hash,o.queue_hash,x.source_key_hash,x.generation
+                        ORDER BY o.commit_order) AS occurrence
+                  FROM sync_delivery.operation_item x
+                  JOIN sync_delivery.operation o USING(operation_id)
+                  WHERE o.interface_name=%s AND o.source_epoch=%s
+                )
+                SELECT operation_id::text FROM history WHERE operation_id=ANY(%s::uuid[])
+                GROUP BY operation_id,written HAVING count(*) FILTER (WHERE occurrence=1)=written""",
+                (self.name, self.src, sorted(mixed)),
+            )
+            self.mixed_verified = {oid for (oid,) in self.c}
         self.c.execute(
             """SELECT source_epoch::text,generation,mapping_hash,activation,target_key_hash,source_key_hash
         FROM sync_delivery.receipt WHERE interface_name=%s""",
@@ -353,13 +379,6 @@ class Context:
             "membership",
         )
         need(key not in self.reviews, "unresolved_review")
-        field, allowed = STATUS[n]
-        # 仅允许已发布的检验补列进入下一步。无回执仍拒绝，NULL 原值也必须与目标一致。
-        if payload[field] != allowed:
-            need(
-                n == "web.labtest_master" and payload[field] is None,
-                "lifecycle_unconfirmed_or_revoked",
-            )
         for route in (self.route, self.previous):
             owners = self.owners.get((route, self.hashes[key]), [])
             need(
@@ -395,8 +414,8 @@ class Context:
         matches = set(self.by_source.get(key, ())) | set(self.by_target.get(th, ()))
         need(len(matches) <= 1, "receipt_collision")
         r = next(iter(matches), None)
-        if self.name == "web.labtest_master" and p["labtest_result_status"] is None:
-            need(scope["category"] == "field" and r, "null_lab_requires_published_field")
+        field, synthetic = STATUS[self.name]
+        state = self.raw[key][1][field]
         waiting = self.pending.get((self.route, key))
         history = self.ops.get(key, [])
         ops = [op for gen, epoch, op in history if gen == g and epoch == self.src]
@@ -409,6 +428,16 @@ class Context:
         fill = []
         if r:
             need(curr, "receipt_without_target")
+        if scope["category"] == "field":
+            need(state == FIELD_STATUS[self.name], "lifecycle_unconfirmed_or_revoked")
+            if self.name == "web.exam_item_report" and curr:
+                # 旧检查投影不写 document_status。有独立状态时不能推断与报告状态等价。
+                need(curr[0].get("document_status") is None, "unverified_target_status")
+            if state is None:
+                need(r, "null_lab_requires_published_field")
+        else:
+            need(state == synthetic, "lifecycle_unconfirmed_or_revoked")
+        if r:
             need(
                 r[0] == self.src
                 and r[1] == g
@@ -417,24 +446,26 @@ class Context:
                 "receipt_drift",
             )
             route = up.queue(r[2], r[3])
-            # #217 同代际命中回执仍记 operation_item。仅承认首个完整投递和后续全零写重放。
+            # 首次必须可能写入，重放必须可能命中回执，两者都要有完整逐键证据。
             need(
                 ops
                 and all(
                     op[1:3] == (r[2], route)
                     and op[5] == op[7] > 0
-                    and op[6] == (op[5] if idx == 0 else 0)
+                    and (0 < op[6] <= op[5] if idx == 0 else 0 <= op[6] < op[5])
                     and bool(re.fullmatch("[0-9a-f]{64}", op[3]))
                     and (idx == 0 or ops[idx - 1][4] < op[4])
                     for idx, op in enumerate(ops)
                 ),
                 "operation",
             )
-            if len(ops) > 1:
+            mixed = [op for op in ops if 0 < op[6] < op[5]]
+            need(all(op[0] in self.mixed_verified for op in mixed), "mixed_count_unproven")
+            if len(ops) > 1 or mixed:
                 replay_scopes = {
                     digest({"source_date": d, "batches": [b]}) for b, d in self.members[key, g]
                 }
-                need(all(op[3] in replay_scopes for op in ops[1:]), "unproven_replay")
+                need(all(op[3] in replay_scopes for op in ops[1:] + mixed), "unproven_replay")
             if route == self.previous:
                 need(
                     waiting is None
@@ -508,6 +539,7 @@ class Context:
 
     def unchanged(self, entries):
         # 精确保护未授权的目标行。稳定排序、流式计算，不导出整行。
+        # 每次 Context 锁定唯一接口与 schema.table，回执摘要仅在此表内使用。
         targets = {e["target"] for e in entries if e["status"] in ("fill", "insert")}
         # 仅输出主键和完整行摘要，避免逐行传输未授权临床材料。
         cols = ",".join(self.t.primary_key)
@@ -671,7 +703,7 @@ def plan_for(settings, name, category, start, end, keys=None, limit=100, batch=1
                 e = {"key": k, "status": "review", "reason": str(exc)}
             entries.append(e)
         return dict(
-            format="history-v2",
+            format="history-v3",
             id=str(uuid4()),
             scope=scope,
             contract=ctx.contract,
@@ -698,7 +730,7 @@ def authorize(plan, approval):
 
 
 def run(settings, plan, mode, approval=None, fault=lambda stage: None):
-    need(mode in MODES[2:] and plan["format"] == "history-v2", "mode")
+    need(mode in MODES[2:] and plan["format"] == "history-v3", "mode")
     write = mode in ("apply", "resume")
     ref = authorize(plan, approval) if write else None
     scope = plan["scope"]

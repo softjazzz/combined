@@ -30,13 +30,13 @@ def scan(i, c, name, start, end, limit, keys, endpoint):
     if not keys:
         return {"scanned": 0, "decision": "no_members"}
     keys = h.valid_keys(keys)
-    field, allowed = h.STATUS[name]
+    field = h.STATUS[name][0]
     i.execute(
         """SELECT CASE WHEN NOT payload ? %s THEN 'absent'
       WHEN payload->>%s IS NULL THEN 'null' WHEN trim(payload->>%s)='' THEN 'blank'
-      WHEN payload->>%s=%s THEN 'synthetic_match' ELSE 'other' END,count(*)
+      WHEN payload->>%s=%s THEN 'observed_match' ELSE 'other' END,count(*)
       FROM cache_raw.source_record WHERE interface_name=%s AND source_key_hash=ANY(%s) GROUP BY 1""",
-        (field, field, field, field, allowed, name, keys),
+        (field, field, field, field, h.FIELD_STATUS[name], name, keys),
     )
     report = dict(
         scanned=len(keys), states=dict(i.fetchall()), decision="precheck_only", approved=0

@@ -65,13 +65,18 @@ def fixture(databases):
     for name in up.CHANGED:
         spec = old[name]
         prepare(s, spec.publish.table)
-        rows = [material(spec, n) for n in range(1, 4)]
+        observed = {
+            "web.labtest_master": {"labtest_result_status": None},
+            "web.anesthesia_record": {"document_status": "保存"},
+            "web.exam_item_report": {"report_status": "已出报告"},
+        }[name]
+        rows = [material(spec, n, **observed) for n in range(1, 4)]
         if name == "web.labtest_master":
             rows.extend(
                 [
-                    material(spec, 4, sample_datetime=None, received_datetime=" "),
-                    material(spec, 5, sample_datetime="not-a-time"),
-                    material(spec, 6, sample_datetime=None),
+                    material(spec, 4, **observed, sample_datetime=None, received_datetime=" "),
+                    material(spec, 5, **observed, sample_datetime="not-a-time"),
+                    material(spec, 6, **observed, sample_datetime=None),
                 ]
             )
         rows.extend(
@@ -145,7 +150,11 @@ def test_fields(fixture, tmp_path):
     assert h.run(s[:2], scope(s, spec), "dry-run")["status"] == "partial"
     spec = new["web.exam_item_report"]
     later = material(
-        spec, 1, update_time="2025-12-15 16:00:00", last_modified_datetime="2025-12-15 16:00:00"
+        spec,
+        1,
+        report_status="已出报告",
+        update_time="2025-12-15 16:00:00",
+        last_modified_datetime="2025-12-15 16:00:00",
     )
     assert daily(s, spec, [later]).written == 1
     assert daily(s, spec, [later]).selected == 0
@@ -253,7 +262,17 @@ def test_guards(fixture, tmp_path):
     k = key(spec, material(spec, 3))
     p = freeze()
     extract(
-        s, spec, [material(spec, 3, anesthesia_method="changed", update_time="2025-12-15 15:00:00")]
+        s,
+        spec,
+        [
+            material(
+                spec,
+                3,
+                document_status="保存",
+                anesthesia_method="changed",
+                update_time="2025-12-15 15:00:00",
+            )
+        ],
     )
     blocked()
     assert freeze()["entries"][0]["reason"] == "receipt_drift"
@@ -341,6 +360,7 @@ def test_matrix_and_authority():
     assert len(rows) == 44 and len({r[0] for r in rows}) == 44
     assert sum(r[3] != "否" for r in rows) == 3
     assert sum(r[4] != "否" for r in rows) == 4
+    assert len({r[10] for r in rows}) == 41 and all(r[11] for r in rows)
     example = dict(
         interface="web.exam_item_report", day=DAY, reason="receipt_without_target", count=1
     )
@@ -445,7 +465,7 @@ def test_recovered_operation(fixture):
     s, new = fixture
     i, c, _ = s
     spec = new["web.labtest_master"]
-    row = material(spec, 200)
+    row = material(spec, 200, labtest_result_status=None)
     assert daily(s, spec, [row]).written == 1
     k = key(spec, row)
     # 模拟普通投递 CDM 已提交、ingest 未持久确认。下一步执行真正 #217 的 recovered 分支。
@@ -466,3 +486,135 @@ def test_recovered_operation(fixture):
     )
     assert scope(s, spec, keys=[k])["entries"][0]["reason"] == "operation"
     assert h.run(s[:2], p, "verify")["status"] == "blocked"
+
+
+@pytest.mark.parametrize("size,hit", [(100, 20), (2, 1)])
+def test_mixed_receipts(fixture, size, hit):
+    s, specs = fixture
+    i, c, _ = s
+    spec = specs["web.labtest_master"]
+    rows = [material(spec, n, labtest_result_status=None) for n in range(300, 300 + size)]
+    keys = [key(spec, r) for r in rows]
+    assert daily(s, spec, rows[:hit]).written == hit
+
+    def resend(n):
+        write(
+            i,
+            "UPDATE sync_delivery.pending SET acknowledged=0 WHERE source_key_hash=ANY(%s)",
+            (keys[:n],),
+        )
+        result = daily(s, spec, rows)
+        print("mixed selected/written", result.selected, result.written)
+        return result.selected, result.written
+
+    assert resend(hit) == (size, size - hit)
+    assert resend(size) == (size, 0)
+    write(c, "UPDATE cdm.labtest_master SET sample_datetime=NULL WHERE test_id>='0300'")
+
+    def freeze():
+        return h.plan_for(s[:2], spec.name, "field", DAY, DAY, keys, size, size)
+
+    plan = freeze()
+    assert len(h.selected(plan)) == size, plan["entries"][0]
+    assert h.run(s[:2], plan, "dry-run")["status"] == "ok"
+    if size == 100:
+        write(c, "UPDATE sync_delivery.operation SET written=81 WHERE selected=100 AND written=80")
+        assert {e["reason"] for e in freeze()["entries"]} == {"mixed_count_unproven"}
+        write(c, "UPDATE sync_delivery.operation SET written=80 WHERE selected=100 AND written=81")
+        # 当前批次一条已有临床值冲突，其他 99 条仍然分别有证据。
+        write(
+            c,
+            "UPDATE cdm.labtest_master SET sample_datetime=timestamp '2020-01-01' WHERE test_id='0399'",
+        )
+        assert h.run(s[:2], plan, "apply", auth(plan))["status"] == "blocked"
+        plan = freeze()
+        assert len(h.selected(plan)) == 99
+        assert [e["reason"] for e in plan["entries"] if e["status"] == "review"] == [
+            "value_conflict"
+        ]
+    status = "partial" if size == 100 else "ok"
+    for mode in ("dry-run", "apply", "verify", "resume"):
+        assert h.run(s[:2], plan, mode, auth(plan))["status"] == status
+    assert read(c, "SELECT count(*) FROM sync_delivery.history_action_v1") == [
+        (len(h.selected(plan)),)
+    ]
+    if size == 100:
+        assert read(
+            c,
+            "SELECT sample_datetime=timestamp '2020-01-01' FROM cdm.labtest_master WHERE test_id='0399'",
+        ) == [(True,)]
+    else:
+        write(
+            c,
+            "UPDATE sync_delivery.receipt SET target_key_hash=repeat('a',64) WHERE source_key_hash=%s",
+            (keys[1],),
+        )
+        assert scope(s, spec, keys=[keys[1]])["entries"][0]["reason"] == "receipt_drift"
+        write(
+            c,
+            "UPDATE sync_delivery.operation_item SET generation=generation+10000 WHERE source_key_hash=%s",
+            (keys[0],),
+        )
+        assert scope(s, spec, keys=[keys[0]])["entries"][0]["reason"] == "operation_epoch"
+
+
+@pytest.mark.parametrize(
+    "name,field,value",
+    [
+        ("web.exam_item_report", "report_status", "已出报告"),
+        ("web.anesthesia_record", "document_status", "保存"),
+        ("web.labtest_master", "labtest_result_status", None),
+    ],
+)
+def test_observed_fields_only(fixture, name, field, value):
+    from history_preview import scan
+
+    s, specs = fixture
+    spec = specs[name]
+    k = key(spec, material(spec, 1))
+    p = scope(s, spec, keys=[k])
+    assert len(h.selected(p)) == 1
+    with h.session(s[:2], name) as (i, c):
+        result = scan(i, c, name, DAY, DAY, 2, [k], ("127.0.0.1", 62996))
+        assert result["counts"] == {"fill": 1}
+        assert result["states"] == {("null" if value is None else "observed_match"): 1}
+    if name == "web.exam_item_report":
+        write(
+            s[1], "ALTER TABLE cdm.exam_item_report ADD COLUMN IF NOT EXISTS document_status text"
+        )
+        write(s[1], "UPDATE cdm.exam_item_report SET document_status='撤销'")
+        assert scope(s, spec, keys=[k])["entries"][0]["reason"] == "unverified_target_status"
+        write(s[1], "UPDATE cdm.exam_item_report SET document_status=NULL")
+    fresh = material(spec, 501, **{field: value})
+    extract(s, spec, [fresh])
+    for category in ("field", "row"):
+        assert not h.selected(scope(s, spec, category, [key(spec, fresh)]))
+    write(
+        s[1],
+        "DELETE FROM sync_delivery.operation_item WHERE source_key_hash=%s AND operation_id IN (SELECT operation_id FROM sync_delivery.operation WHERE interface_name=%s)",
+        (k, name),
+    )
+    assert scope(s, spec, keys=[k])["entries"][0]["reason"] == "operation"
+    assert h.run(s[:2], p, "apply", auth(p))["status"] == "blocked"
+
+
+def test_table_qualified_identity():
+    from history_documents import target_identity
+
+    case = ("org", "patient", "visit")
+    daily_keys = {target_identity("daily_course_record", case, str(j)) for j in range(715)}
+    other = {
+        ("cdm", table, *case, str(j))
+        for table, start, end in [
+            ("senior_course_record", 0, 242),
+            ("crisis_value_record", 242, 293),
+            ("postsurg_firstcourse_record", 293, 299),
+            ("consultation_record", 299, 303),
+        ]
+        for j in range(start, end)
+    }
+    assert len(other) == 303 and len(daily_keys - other) == 715
+    assert len({k[2:] for k in daily_keys} - {k[2:] for k in other}) == 412  # 旧错误算法反例
+    assert len(daily_keys | {("cdm", "daily_course_record", *case, "0")}) == 715
+    assert len(daily_keys | {("other", "daily_course_record", *case, "0")}) == 716
+    assert 715 + 212 + 2 == 929 and 929 + 187 == 1116
