@@ -418,4 +418,3 @@ def test_p1_1_retrospective_and_relative_date_evidence_readable_while_blocking_t
     ):
         row["evidence_json"]["facts"] = [tampered]
         assert review.resolve_evidence(row, ctx, ["F001"])[0]["available"] is False, tampered
-

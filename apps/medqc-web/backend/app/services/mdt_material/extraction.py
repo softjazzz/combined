@@ -277,19 +277,31 @@ def _batches(segments):
 _EMBEDDED_DATE = re.compile(r"(?<!\d)(20\d{2})[-/.年](0?[1-9]|1[0-2])[-/.月](0?[1-9]|[12]\d|3[01])日?(?!\d)")
 _EMBEDDED_DATE_CATEGORIES = frozenset({"检验", "检查", "病情变化", "会诊意见", "手术操作", "治疗用药", "病史", "症状体征", "医生判断", "其他"})
 _CONTEXT_DATE_CATEGORIES = frozenset({"检验", "检查", "治疗用药", "手术操作", "病情变化"})
-_BEFORE_ADMISSION_DAYS_RE = re.compile(r"(?<![约近])入院前\s*(\d{1,3})\s*(?:天|日)(?!\s*[+＋余多左右许来])")
-_AFTER_ADMISSION_DAYS_RE = re.compile(r"(?<![约近])入院后\s*(\d{1,3})\s*(?:天|日)(?!\s*[+＋余多左右许来])")
-_ADMISSION_ORDINAL_DAY_RE = re.compile(r"(?<![约近])入院第\s*(\d{1,3})\s*(?:天|日)(?!\s*[+＋余多左右许来])")
-_BEFORE_ADMISSION_HOURS_RE = re.compile(
-    r"(?<![约近])入院前\s*(\d{1,2}(?:\.\d+)?)\s*(\+|＋|余|多|左右)?\s*(?:小时|h|H)(\+|＋|余|多|左右)?"
-)
 _SAME_DAY_ADMISSION_RE = re.compile(r"入院时|入院当天|入院当日|急诊接入|收入我科|以.{1,16}收入")
-_REL_QTY = r"(?:\d+(?:\.\d+)?|[一二两三四五六七八九十半数几多]+)"
-_REL_MOD = r"[+＋余多左右许来]"
-_REL_UNIT = r"(?:分钟|小时|h|H|天|日|周|星期|礼拜|个月|月|年)"
-_AMBIGUOUS_RELATIVE_RE = re.compile(
-    rf"(?:约|近)?入院[前后]\s*(?:约|近)?(?:{_REL_QTY}\s*{_REL_MOD}?\s*{_REL_UNIT}\s*{_REL_MOD}?)"
-    rf"|(?:约|近)?(?:{_REL_QTY}\s*{_REL_MOD}?\s*{_REL_UNIT}\s*{_REL_MOD}?)\s*(?:以前|之前|前)"
+_REL_APPROX_PREFIX = r"(?:大约|大概|约|近)"
+_REL_APPROX_SUFFIX = r"(?:左右|前后|上下|余|多|\+|＋|许|来)"
+_REL_RANGE_SEP = r"(?:至|到|-|－|~|～|—)"
+_REL_NUM_ATOM = r"(?:\d+(?:\.\d+)?|[一二两三四五六七八九十半数几多]+)"
+_REL_QTY_EXPR = rf"(?:{_REL_NUM_ATOM}(?:\s*{_REL_RANGE_SEP}\s*{_REL_NUM_ATOM})?)"
+_REL_UNIT_EXPR = r"(?:个\s*)?(?:分钟|小时|h|H|天|日|周|星期|礼拜|月|年)"
+# 1. 入院锚定相对时间短语：统一识别“入院前/后/第 + 任意数量/区间/近似修饰 + 时间单位 + 后置修饰”，完整保留原文
+_ADMISSION_RELATIVE_SPAN_RE = re.compile(
+    rf"(?:{_REL_APPROX_PREFIX}\s*)?入院(?:前|后|第)\s*(?:{_REL_APPROX_PREFIX}\s*)?"
+    rf"{_REL_QTY_EXPR}\s*{_REL_APPROX_SUFFIX}?\s*{_REL_UNIT_EXPR}\s*{_REL_APPROX_SUFFIX}?"
+)
+# 2. 入院锚定兜底：凡出现“入院前/后/第”但未落入标准单位格式（如“入院前不久/入院前曾”），一律不得回落文书落款日
+_ADMISSION_RELATIVE_ANCHOR_RE = re.compile(r"(?:大约|大概|约|近)?\s*入院(?:前|后|第)[^，,。；;！？\n]{0,16}")
+# 3. 独立回溯相对时间短语（如“半月前”“3天余前”“约 2 周前”“3至5天前”）
+_BACKWARD_RELATIVE_SPAN_RE = re.compile(
+    rf"(?:{_REL_APPROX_PREFIX}\s*)?{_REL_QTY_EXPR}\s*{_REL_APPROX_SUFFIX}?\s*"
+    rf"{_REL_UNIT_EXPR}\s*{_REL_APPROX_SUFFIX}?\s*(?:以前|之前|前)"
+)
+# 4. 仅在完整相对短语无任何近似/区间词时，才允许确定性推算精确日期
+_EXACT_BEFORE_DAYS_RE = re.compile(r"^入院前\s*(\d{1,3})\s*(?:天|日)$")
+_EXACT_AFTER_DAYS_RE = re.compile(r"^入院后\s*(\d{1,3})\s*(?:天|日)$")
+_EXACT_ORDINAL_DAY_RE = re.compile(r"^入院第\s*(\d{1,3})\s*(?:天|日)$")
+_EXACT_BEFORE_HOURS_RE = re.compile(
+    r"^入院前\s*(\d{1,2}(?:\.\d+)?)\s*(\+|＋|余|多)?\s*(?:小时|h|H)(\+|＋|余|多)?$"
 )
 _RELATIVE_CATEGORIES = frozenset({"病史", "症状体征", "治疗用药", "病情变化", "手术操作", "检查", "检验", "医生判断", "其他"})
 
@@ -334,47 +346,48 @@ def _resolve_fact_time_info(
         if len(unique_quote_dates) > 1:
             return {"date": "", "record_date": doc_iso, "relative_time": "多日期并列"}
 
-    # 2. 引文内显式相对时间表达（优先于上下文与文书落款日；“入院前”绝不等同于“入院当天”）
+    # 2. 相对时间原则：先整体识别是否存在相对时间表达；仅当完整短语可严格精确推算时才输出事件日，
+    #    其余任何相对/模糊/区间表达均保留完整原文短语且 event date 置空，绝不回落为文书落款日。
     if category in _RELATIVE_CATEGORIES:
-        if m := _BEFORE_ADMISSION_DAYS_RE.search(quote):
-            days = int(m.group(1))
-            ev = (adm_date - timedelta(days=days)).isoformat()
-            return {"date": ev, "record_date": doc_iso if ev != doc_iso else "", "relative_time": m.group(0)}
-
-        if m := _AFTER_ADMISSION_DAYS_RE.search(quote):
-            days = int(m.group(1))
-            cand = adm_date + timedelta(days=days)
-            if cand <= doc_date:
-                ev = cand.isoformat()
-                return {"date": ev, "record_date": doc_iso if ev != doc_iso else "", "relative_time": m.group(0)}
-            return {"date": "", "record_date": doc_iso, "relative_time": m.group(0)}
-
-        if m := _ADMISSION_ORDINAL_DAY_RE.search(quote):
-            day_no = int(m.group(1))
-            if day_no >= 1:
-                cand = adm_date + timedelta(days=day_no - 1)
+        if m := _ADMISSION_RELATIVE_SPAN_RE.search(quote):
+            phrase = m.group(0).strip()
+            if em := _EXACT_BEFORE_DAYS_RE.fullmatch(phrase):
+                ev = (adm_date - timedelta(days=int(em.group(1)))).isoformat()
+                return {"date": ev, "record_date": doc_iso if ev != doc_iso else "", "relative_time": phrase}
+            if em := _EXACT_AFTER_DAYS_RE.fullmatch(phrase):
+                cand = adm_date + timedelta(days=int(em.group(1)))
                 if cand <= doc_date:
                     ev = cand.isoformat()
-                    return {"date": ev, "record_date": doc_iso if ev != doc_iso else "", "relative_time": m.group(0)}
-            return {"date": "", "record_date": doc_iso, "relative_time": m.group(0)}
+                    return {"date": ev, "record_date": doc_iso if ev != doc_iso else "", "relative_time": phrase}
+                return {"date": "", "record_date": doc_iso, "relative_time": phrase}
+            if em := _EXACT_ORDINAL_DAY_RE.fullmatch(phrase):
+                day_no = int(em.group(1))
+                if day_no >= 1:
+                    cand = adm_date + timedelta(days=day_no - 1)
+                    if cand <= doc_date:
+                        ev = cand.isoformat()
+                        return {"date": ev, "record_date": doc_iso if ev != doc_iso else "", "relative_time": phrase}
+                return {"date": "", "record_date": doc_iso, "relative_time": phrase}
+            if em := _EXACT_BEFORE_HOURS_RE.fullmatch(phrase):
+                hours = float(em.group(1))
+                approx = bool(em.group(2) or em.group(3))
+                if adm_dt is not None:
+                    lower_dt = adm_dt - timedelta(hours=hours)
+                    if not approx:
+                        ev = lower_dt.date().isoformat()
+                        return {"date": ev, "record_date": doc_iso if ev != doc_iso else "", "relative_time": phrase}
+                    upper_dt = adm_dt - timedelta(hours=hours + 1.0)
+                    if lower_dt.date() == upper_dt.date():
+                        ev = lower_dt.date().isoformat()
+                        return {"date": ev, "record_date": doc_iso if ev != doc_iso else "", "relative_time": phrase}
+                return {"date": "", "record_date": doc_iso, "relative_time": phrase}
+            return {"date": "", "record_date": doc_iso, "relative_time": phrase}
 
-        if m := _BEFORE_ADMISSION_HOURS_RE.search(quote):
-            hours = float(m.group(1))
-            approx = bool(m.group(2) or m.group(3))
-            if adm_dt is not None:
-                lower_dt = adm_dt - timedelta(hours=hours)
-                if not approx:
-                    ev = lower_dt.date().isoformat()
-                    return {"date": ev, "record_date": doc_iso if ev != doc_iso else "", "relative_time": m.group(0)}
-                # 带“+ / 余 / 多”时，仅当多估 1 小时仍落在同一自然日（不跨午夜边界）才确认精确日期，否则保留相对表达。
-                upper_dt = adm_dt - timedelta(hours=hours + 1.0)
-                if lower_dt.date() == upper_dt.date():
-                    ev = lower_dt.date().isoformat()
-                    return {"date": ev, "record_date": doc_iso if ev != doc_iso else "", "relative_time": m.group(0)}
-            return {"date": "", "record_date": doc_iso, "relative_time": m.group(0)}
+        if m := _ADMISSION_RELATIVE_ANCHOR_RE.search(quote):
+            return {"date": "", "record_date": doc_iso, "relative_time": m.group(0).strip()}
 
-        if m := _AMBIGUOUS_RELATIVE_RE.search(quote):
-            return {"date": "", "record_date": doc_iso, "relative_time": m.group(0)}
+        if m := _BACKWARD_RELATIVE_SPAN_RE.search(quote):
+            return {"date": "", "record_date": doc_iso, "relative_time": m.group(0).strip()}
 
         if doc_date >= adm_date and _SAME_DAY_ADMISSION_RE.search(quote):
             ev = adm_date.isoformat()

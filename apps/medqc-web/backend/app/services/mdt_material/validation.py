@@ -1684,6 +1684,19 @@ def _shares_terms(text, refs):
     )
 
 
+def _collect_lab_rows(references: dict[str, _Reference | None]) -> list[dict]:
+    """整份草稿准备一次全病例检验行集合，避免在每个句块重复遍历复制。"""
+    return [
+        {
+            **ref.row,
+            "fact_id": ref.row.get("fact_id") or ref.fact_id,
+            "available_at": ref.row.get("available_at") or ref.available_at,
+        }
+        for ref in references.values()
+        if ref is not None and ref.row and "value" in ref.row
+    ]
+
+
 def _verify(
     block,
     references,
@@ -1695,6 +1708,7 @@ def _verify(
     hard_issues_out: set[str] | None = None,
     stale_out: list[bool] | None = None,
     doctor_edited: bool = False,
+    all_lab_rows: list[dict] | None = None,
 ):
     notes = []
     issues = set()
@@ -1739,22 +1753,14 @@ def _verify(
     fact_refs = refs if section == "conflict" else clinical_refs
     from .structured_projection import matches_structured_card_projection
 
-    all_lab_rows = [
-        {
-            **ref.row,
-            "fact_id": ref.row.get("fact_id") or ref.fact_id,
-            "available_at": ref.row.get("available_at") or ref.available_at,
-        }
-        for ref in references.values()
-        if ref is not None and ref.row and "value" in ref.row
-    ]
+    lab_rows = all_lab_rows if all_lab_rows is not None else _collect_lab_rows(references)
     is_exact_structured_card = bool(
         not stale_evidence
         and not hard_issues
         and clinical_refs
         and len(clinical_refs) == len(refs)
         and all(ref.row for ref in clinical_refs)
-        and matches_structured_card_projection(text, clinical_refs, all_lab_rows=all_lab_rows)
+        and matches_structured_card_projection(text, clinical_refs, all_lab_rows=lab_rows)
     )
     if not is_exact_structured_card:
         for ref in clinical_refs:
@@ -1785,7 +1791,7 @@ def _verify(
         clinical_refs,
         section=section,
         doctor_edited=doctor_edited,
-        all_lab_rows=all_lab_rows,
+        all_lab_rows=lab_rows,
     )
     origin_provenance = block.get("origin_provenance") if doctor_edited and block.get("origin_provenance") else provenance
 
@@ -1824,6 +1830,7 @@ def validate_draft(draft: dict, *, snapshot, sources, facts, nominations, discus
     """每次完整重验，忽略模型、修复前和历史稿件携带的核对状态与来源声明。"""
     result = deepcopy(draft)
     refs = resolve_references(snapshot, sources, facts, discussion_points)
+    all_lab_rows = _collect_lab_rows(refs)
     errors = {a["alert"] for a in result.get("data_alerts", []) if a.get("is_error") is True}
     disputed = [a for a in nominations.get("anomalies", []) if a["alert_id"] in errors]
 
@@ -1842,6 +1849,7 @@ def validate_draft(draft: dict, *, snapshot, sources, facts, nominations, discus
                     disputed,
                     item.get("alert") if section == "data_alerts" else None,
                     section=section,
+                    all_lab_rows=all_lab_rows,
                 )
             for child_key, child in item.items():
                 if isinstance(child, (list, dict)):

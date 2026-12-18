@@ -246,6 +246,27 @@ def render_lab_trend_text(
     return clean_text(text)
 
 
+def _dedupe_metric_rows(rows: list[dict]) -> list[dict]:
+    """按时间与 fact_id 升序稳定排序，仅剔除同时间同值的精确重复行；同时间不同值全部保留。"""
+    ordered = sorted(
+        rows,
+        key=lambda r: (
+            _row_time(r) or datetime.min,
+            str(r.get("fact_id") or ""),
+        ),
+    )
+    deduped: list[dict] = []
+    seen_tv: set[tuple[str, str]] = set()
+    for r in ordered:
+        dt = _row_time(r)
+        tv = (dt.isoformat() if dt else "", str(r.get("value") or "").strip())
+        if tv in seen_tv:
+            continue
+        seen_tv.add(tv)
+        deduped.append(r)
+    return deduped
+
+
 def build_lab_trend_cards(labs: list[dict], *, max_cards: int = 20) -> list[dict]:
     """按同指标同单位聚合结构化检验为 LT01..LTnn 趋势候选卡。"""
     groups: dict[tuple[str, str], list[dict]] = defaultdict(list)
@@ -261,24 +282,7 @@ def build_lab_trend_cards(labs: list[dict], *, max_cards: int = 20) -> list[dict
 
     scored: list[tuple[tuple[int, int, int, str], list[dict], list[dict], int, int, str]] = []
     for (metric_key, _), raw_rows in groups.items():
-        # 按时间升序稳定排序（同时间不同值按 fact_id 保留全部，互不覆盖）
-        ordered = sorted(
-            raw_rows,
-            key=lambda r: (
-                _row_time(r) or datetime.min,
-                str(r.get("fact_id") or ""),
-            ),
-        )
-        # 仅剔除同时间同值的精确重复行；同时间不同值全部保留
-        deduped: list[dict] = []
-        seen_tv: set[tuple[str, str]] = set()
-        for r in ordered:
-            dt = _row_time(r)
-            tv = (dt.isoformat() if dt else "", str(r.get("value") or "").strip())
-            if tv in seen_tv:
-                continue
-            seen_tv.add(tv)
-            deduped.append(r)
+        deduped = _dedupe_metric_rows(raw_rows)
 
         displayed, trace_rows = _select_trend_points(deduped)
         total_tests = len(deduped)
@@ -625,26 +629,6 @@ def build_diagnosis_cards(facts: list[dict], *, max_cards: int = 30) -> tuple[li
     return cards, {c["card_id"]: c for c in cards}
 
 
-def _dedupe_metric_rows(rows: list[dict]) -> list[dict]:
-    ordered = sorted(
-        rows,
-        key=lambda r: (
-            _row_time(r) or datetime.min,
-            str(r.get("fact_id") or ""),
-        ),
-    )
-    deduped: list[dict] = []
-    seen_tv: set[tuple[str, str]] = set()
-    for r in ordered:
-        dt = _row_time(r)
-        tv = (dt.isoformat() if dt else "", str(r.get("value") or "").strip())
-        if tv in seen_tv:
-            continue
-        seen_tv.add(tv)
-        deduped.append(r)
-    return deduped
-
-
 def matches_structured_card_projection(
     text: str,
     refs: Iterable[object],
@@ -653,8 +637,7 @@ def matches_structured_card_projection(
 ) -> bool:
     """确定性核对句块文本是否与所引结构化行的标准趋势/检查直出模板逐字一致。
 
-    若文本被模型或外部篡改任意数值、单位、日期、总检测次数、异常次数或结论，必然返回 False（绝不放行篡改）。
-    当传入全病例 `all_lab_rows` 时，总检测次数与总异常次数严格按该指标全病例去重序列复算，防止用残缺引用子集冒充全量统计。
+    若文本被模型或外部篡改任意数值、单位、日期、总检测次数、异常次数或结论，或超限摘要缺少全量去重检测引用，必然返回 False（绝不放行篡改）。
     """
     ref_list = [r for r in refs if getattr(r, "row", None)]
     if not ref_list:
@@ -698,8 +681,9 @@ def matches_structured_card_projection(
             shown_abn = sum(1 for r in displayed_full if _is_abnormal_lab(r))
 
             if actual_abn > shown_abn:
-                displayed_ids = {str(r.get("fact_id") or "") for r in displayed_full if r.get("fact_id")}
-                if not displayed_ids.issubset(ref_ids):
+                # 超限摘要声称“共N次检测、完整依据见引用”，必须完整携带全部去重检测点引用（含未展示正常点）
+                full_ids = {str(r.get("fact_id") or "") for r in full_series if r.get("fact_id")}
+                if not full_ids.issubset(ref_ids):
                     return False
                 rendered_sum = _norm_space(
                     render_lab_trend_text(

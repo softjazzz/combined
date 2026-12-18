@@ -1401,3 +1401,88 @@ def test_r3_p1_3_lab_trend_distinguishes_total_tests_and_rejects_underreported_c
     )["key_findings"][0]
     assert tampered_drop_abn["review_status"] != "data_consistent", tampered_drop_abn
 
+    # R4 P2：保持文案“共11次检测、8次异常”不变，仅删除未展示的正常点引用 L04(97%)，也绝不能返回 data_consistent
+    no_97_ids = [r["fact_id"] for r in tables["labs"] if r["value"] != "97"]
+    tampered_drop_normal = validate_draft(
+        {"key_findings": [{"block_id": "b-kf-drop-norm", "text": card["text"], "inferred": False, "fact_ids": no_97_ids}]},
+        snapshot=snap,
+        sources=sources,
+        facts=[],
+        nominations={"rules": [], "anomalies": []},
+    )["key_findings"][0]
+    assert tampered_drop_normal["review_status"] != "data_consistent", tampered_drop_normal
+
+
+def test_r4_p1_1_relative_time_fallback_principle_and_complete_phrase():
+    """PR #214 R4 P1-1：任何无法精确计算的相对时间（含空格/约/个星期/区间/左右/未预期锚点）均保留完整原文且绝不回落文书日。"""
+    from datetime import date
+    from app.services.mdt_material.extraction import _resolve_fact_time_info
+
+    adm_dt = datetime(2026, 7, 15, 8, 0, 0)
+    doc_dt = date(2026, 7, 17)
+
+    for phrase in (
+        "入院第2天左右",
+        "入院前约 3 天",
+        "入院前1个星期",
+        "入院前3天左右",
+        "入院前 3 至 5 天",
+        "入院前3天余",
+        "入院前1周",
+        "入院后 2~3 天",
+        "约入院前半个月",
+    ):
+        info = _resolve_fact_time_info(doc_dt, phrase + "开始服药", 0, phrase + "开始服药", "治疗用药", adm_dt)
+        assert info["date"] == "", (phrase, info)
+        assert info["record_date"] == "2026-07-17", (phrase, info)
+        assert info["relative_time"].strip() == phrase, (phrase, info)
+
+    # 未预期口语锚点兜底：同样绝不回落文书落款日
+    unforeseen = _resolve_fact_time_info(doc_dt, "入院前不久出现乏力", 0, "入院前不久出现乏力", "症状体征", adm_dt)
+    assert unforeseen["date"] == "" and unforeseen["record_date"] == "2026-07-17" and unforeseen["relative_time"]
+
+
+def test_r4_p1_2_server_evidence_query_limit_preserved_and_chunked_batches_succeed():
+    """PR #214 R4 P1-2：后端 /evidence 路由保留单次 64 条上限（65 条单次 422），按客户端 64 条拆批序列均返回 200。"""
+    import inspect
+    from datetime import timedelta
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from app.routers.mdt_materials import evidence as evidence_route
+
+    api = FastAPI()
+
+    @api.get("/evidence")
+    def validate_query(fact_ids: str = inspect.signature(evidence_route).parameters["fact_ids"].default):
+        return {"count": len(fact_ids.split(","))}
+
+    rows = [
+        {
+            "record_id": f"lab{i}",
+            "item_code": "SpO2",
+            "item_name": "氧饱和度",
+            "value": str(88 if 1 <= i <= 8 else 98),
+            "unit": "%",
+            "abnormal_indicator": "L" if 1 <= i <= 8 else "N",
+            "reference_range": "95-100",
+            "report_time": datetime(2026, 7, 16, 8, 0, 0) + timedelta(hours=i),
+            "available_at": datetime(2026, 7, 16, 8, 0, 0) + timedelta(hours=i),
+        }
+        for i in range(65)
+    ]
+    sources = SourceSet({"lab": "present", "exam": "empty", "drug_order": "empty"}, labs=rows, exams=[], orders=[], binding_key="syn")
+    card = build_lab_trend_cards(direct_tables(sources)["labs"])[0]
+    ids = card["fact_ids"]
+    assert len(ids) == 65
+
+    client = TestClient(api)
+    # 后端单次 64 条硬上限保持不变
+    assert client.get("/evidence", params={"fact_ids": ",".join(ids[:64])}).status_code == 200
+    assert client.get("/evidence", params={"fact_ids": ",".join(ids)}).status_code == 422
+    # 按前端服务层 64 条拆批序列请求：全部 200 且总数等于 65
+    merged = 0
+    for offset in range(0, len(ids), 64):
+        resp = client.get("/evidence", params={"fact_ids": ",".join(ids[offset : offset + 64])})
+        assert resp.status_code == 200
+        merged += resp.json()["count"]
+    assert merged == 65
