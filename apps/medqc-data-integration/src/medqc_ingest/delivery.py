@@ -178,6 +178,7 @@ class VersionedPublishService:
                 and "anesthesia_method" in effective.required_columns
             )
             method_upgrade = bool(extra) or anesthesia
+            incremental = method_upgrade and self.revision == "discharge-time-v1:delivery-1"
             if method_upgrade:
                 if anesthesia:
                     from medqc_ingest.anesthesia_method import insert_new, protect, restore_field
@@ -275,10 +276,21 @@ class VersionedPublishService:
                     raise IngestError(ErrorKind.PUBLISH_CONTRACT, "delivery_activation_required")
                 activation = active[2]
                 bootstrap_required = active[3]
+                if incremental and (bootstrap_required or source_date is None):
+                    raise IngestError(ErrorKind.CONFIGURATION, "incremental_scope_required")
                 if bootstrap_required and source_date is not None:
                     raise IngestError(ErrorKind.CONFIGURATION, "delivery_full_bootstrap_required")
             queue_hash = sha256_hex(canonical_json([mapping, activation]))
             # 停用是维护隔离信号；旧operation恢复也不能绕过，不能把漏入队当作零增量。
+            if incremental:
+                with ic.cursor() as guard:
+                    guard.execute(
+                        "SELECT active FROM sync_delivery.route WHERE destination=%s "
+                        "AND interface_name=%s AND mapping_hash=%s FOR SHARE",
+                        (destination, spec.name, queue_hash),
+                    )
+                    if guard.fetchone() != (True,):
+                        raise IngestError(ErrorKind.CONFIGURATION, "upgrade_route_required")
             self._assert_route_active(destination, spec.name, queue_hash)
             with tc.cursor() as c:
                 c.execute(
@@ -437,7 +449,7 @@ class VersionedPublishService:
                             if method_upgrade:
                                 protect(
                                     c, effective, projected, receipt, activation, generation,
-                                    source, key, mapping, prior_mapping, bootstrap_required,
+                                    source, key, mapping, prior_mapping, bootstrap_required, incremental,
                                 )
                             if receipt and receipt[2] == activation and receipt[0] >= generation:
                                 recovered += 1
@@ -472,6 +484,18 @@ class VersionedPublishService:
                                     elif method_upgrade and receipt is None:
                                         written += insert_new(c, effective, projected)
                                     else:
+                                        if (incremental and receipt[2] == activation - 1
+                                                and spec.name == "web.exam_item_report"):
+                                            # 已锁定旧回执和目标键。仅填原空列，其余列仍由原 SQL 守卫核对，
+                                            # 如有临床差异，随同一目标事务回滚。
+                                            where = " AND ".join(f"{k}=%s" for k in effective.primary_key)
+                                            c.execute(
+                                                "UPDATE cdm.exam_item_report SET order_id=%s "
+                                                "WHERE order_id IS NULL AND " + where,
+                                                (projected["order_id"],) + tuple(
+                                                    projected[k] for k in effective.primary_key
+                                                ),
+                                            )
                                         written += target.upsert_target(effective, [projected])
                                     if daily_guard is not None or periop_guard is not None:
                                         from medqc_ingest.daily_dual import cache_readback

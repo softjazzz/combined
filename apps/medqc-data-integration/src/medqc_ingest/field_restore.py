@@ -35,6 +35,7 @@ def protect(
     mapping,
     prior_mapping,
     bootstrap,
+    incremental=False,
 ):
     table = target.qualified_name
     keys = {k: projected[k] for k in target.primary_key}
@@ -42,7 +43,12 @@ def protect(
     if receipt is None:
         check(not bootstrap)
         return
-    if receipt[2] == activation:
+    if incremental and not bootstrap and receipt[2] == activation - 1:
+        # 旧回执只接受同一完整键自然产生的更高代际，禁止借增量重发旧材料。
+        check(receipt[1] == prior_mapping and receipt[0] < generation)
+        q.execute(f"SELECT 1 FROM {target.qualified_name} WHERE {where} FOR UPDATE", tuple(keys.values()))
+        check(q.fetchone() == (1,))
+    elif receipt[2] == activation:
         check(not bootstrap and receipt[1] == mapping and receipt[0] <= generation)
         q.execute(f"SELECT 1 FROM {table} WHERE {where} FOR UPDATE", tuple(keys.values()))
         check(q.fetchone() == (1,))

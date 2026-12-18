@@ -17,6 +17,11 @@ def test_service_entry(databases, tmp_path):  # noqa: F811
     (_, _, db), _ = databases
     for migration in sorted((ROOT / "control_migrations").glob("*.sql")):
         write(db, migration.read_text("utf8"))
+    service_cycle(db, tmp_path)
+
+
+def service_cycle(db, tmp_path, root=ROOT, *, provision=True, revision=None):
+    tmp_path.mkdir(exist_ok=True)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -57,13 +62,19 @@ def test_service_entry(databases, tmp_path):  # noqa: F811
     commands = {}
     for role in ("api", "worker"):
         user = "medqc_job_" + role
-        write(db, f"CREATE ROLE {user} LOGIN")
-        write(db, f"GRANT USAGE ON SCHEMA sync_control TO {user}")
-        write(db, f"GRANT SELECT,INSERT,UPDATE ON ALL TABLES IN SCHEMA sync_control TO {user}")
+        if provision:
+            write(db, f"CREATE ROLE {user} LOGIN")
+            write(db, f"GRANT USAGE ON SCHEMA sync_control TO {user}")
+            write(db, f"GRANT SELECT,INSERT,UPDATE ON ALL TABLES IN SCHEMA sync_control TO {user}")
         cfg = tmp_path / (role + ".json")
         cfg.write_text(
             json.dumps(
                 {
+                    **(
+                        {"catalog": {"accepted_manual": {"projection_revision": revision}}}
+                        if revision
+                        else {}
+                    ),
                     "postgres": {
                         "host": "127.0.0.1",
                         "port": db.port,
@@ -78,7 +89,7 @@ def test_service_entry(databases, tmp_path):  # noqa: F811
         )
         commands[role] = [
             sys.executable,
-            str(ROOT / "tools/run_sync_control.py"),
+            str(root / "tools/run_sync_control.py"),
             "--config",
             str(cfg),
             role,
@@ -86,7 +97,7 @@ def test_service_entry(databases, tmp_path):  # noqa: F811
     # 禁止借用其他 release 或源码目录。服务子进程只使用独立服务环境，避免 pytest 的依赖遮蔽。
     env = dict(os.environ)
     env.pop("PYTHONPATH", None)
-    with subprocess.Popen(commands["api"], cwd=ROOT, env=env) as api:
+    with subprocess.Popen(commands["api"], cwd=root, env=env) as api:
         try:
             req = Request(
                 f"http://127.0.0.1:{port}/health/ready",
@@ -105,14 +116,14 @@ def test_service_entry(databases, tmp_path):  # noqa: F811
                 raise AssertionError("isolated_api_not_ready")
             run = subprocess.run(
                 [*commands["worker"], "--once"],
-                cwd=ROOT,
+                cwd=root,
                 env=env,
                 check=True,
                 capture_output=True,
                 timeout=20,
             )
             assert json.loads(run.stdout)["status"] == "idle"
-            with subprocess.Popen(commands["worker"], cwd=ROOT, env=env) as worker:
+            with subprocess.Popen(commands["worker"], cwd=root, env=env) as worker:
                 try:
                     time.sleep(2)
                     assert worker.poll() is None and api.poll() is None
