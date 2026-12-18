@@ -275,27 +275,33 @@ def _batches(segments):
 
 
 _EMBEDDED_DATE = re.compile(r"(?<!\d)(20\d{2})[-/.年](0?[1-9]|1[0-2])[-/.月](0?[1-9]|[12]\d|3[01])日?(?!\d)")
-_EMBEDDED_DATE_CATEGORIES = frozenset({"检验", "检查", "病情变化", "会诊意见", "手术操作", "治疗用药", "病史", "症状体征", "医生判断", "其他"})
-_CONTEXT_DATE_CATEGORIES = frozenset({"检验", "检查", "治疗用药", "手术操作", "病情变化"})
 _SAME_DAY_ADMISSION_RE = re.compile(r"入院时|入院当天|入院当日|急诊接入|收入我科|以.{1,16}收入")
 _REL_APPROX_PREFIX = r"(?:大约|大概|约|近)"
-_REL_APPROX_SUFFIX = r"(?:左右|前后|上下|余|多|\+|＋|许|来)"
+_REL_APPROX_SUFFIX = r"(?:左右|前后|上下|余|多|\+|＋|许|来|半(?!夜))"
 _REL_RANGE_SEP = r"(?:至|到|-|－|~|～|—)"
 _REL_NUM_ATOM = r"(?:\d+(?:\.\d+)?|[一二两三四五六七八九十半数几多]+)"
-_REL_QTY_EXPR = rf"(?:{_REL_NUM_ATOM}(?:\s*{_REL_RANGE_SEP}\s*{_REL_NUM_ATOM})?)"
 _REL_UNIT_EXPR = r"(?:个\s*)?(?:分钟|小时|h|H|天|日|周|星期|礼拜|月|年)"
-# 1. 入院锚定相对时间短语：统一识别“入院前/后/第 + 任意数量/区间/近似修饰 + 时间单位 + 后置修饰”，完整保留原文
+_REL_SINGLE_TERM = (
+    rf"(?:{_REL_APPROX_PREFIX}\s*)?{_REL_NUM_ATOM}\s*{_REL_APPROX_SUFFIX}?\s*"
+    rf"{_REL_UNIT_EXPR}\s*{_REL_APPROX_SUFFIX}?"
+)
+# 完整时长表达式：统一覆盖双侧带单位区间（3天至5天、3天到1周、第3天至第5天）、共享单位区间（3至5天）及单项时长
+_REL_DURATION_EXPR = (
+    rf"(?:"
+    rf"{_REL_SINGLE_TERM}(?:\s*{_REL_RANGE_SEP}\s*(?:第\s*)?{_REL_SINGLE_TERM})+"
+    rf"|(?:{_REL_APPROX_PREFIX}\s*)?{_REL_NUM_ATOM}\s*{_REL_RANGE_SEP}\s*"
+    rf"(?:{_REL_APPROX_PREFIX}\s*)?{_REL_NUM_ATOM}\s*{_REL_APPROX_SUFFIX}?\s*{_REL_UNIT_EXPR}\s*{_REL_APPROX_SUFFIX}?"
+    rf"|{_REL_SINGLE_TERM}"
+    rf")"
+)
+# 1. 入院锚定相对时间短语：统一识别“入院前/后/第 + 完整时长或区间表达”，完整保留原文
 _ADMISSION_RELATIVE_SPAN_RE = re.compile(
-    rf"(?:{_REL_APPROX_PREFIX}\s*)?入院(?:前|后|第)\s*(?:{_REL_APPROX_PREFIX}\s*)?"
-    rf"{_REL_QTY_EXPR}\s*{_REL_APPROX_SUFFIX}?\s*{_REL_UNIT_EXPR}\s*{_REL_APPROX_SUFFIX}?"
+    rf"(?:{_REL_APPROX_PREFIX}\s*)?入院(?:前|后|第)\s*{_REL_DURATION_EXPR}"
 )
 # 2. 入院锚定兜底：凡出现“入院前/后/第”但未落入标准单位格式（如“入院前不久/入院前曾”），一律不得回落文书落款日
 _ADMISSION_RELATIVE_ANCHOR_RE = re.compile(r"(?:大约|大概|约|近)?\s*入院(?:前|后|第)[^，,。；;！？\n]{0,16}")
-# 3. 独立回溯相对时间短语（如“半月前”“3天余前”“约 2 周前”“3至5天前”）
-_BACKWARD_RELATIVE_SPAN_RE = re.compile(
-    rf"(?:{_REL_APPROX_PREFIX}\s*)?{_REL_QTY_EXPR}\s*{_REL_APPROX_SUFFIX}?\s*"
-    rf"{_REL_UNIT_EXPR}\s*{_REL_APPROX_SUFFIX}?\s*(?:以前|之前|前)"
-)
+# 3. 独立回溯相对时间短语（如“半月前”“3天余前”“约 2 周前”“3至5天前”“3天至5天前”）
+_BACKWARD_RELATIVE_SPAN_RE = re.compile(rf"{_REL_DURATION_EXPR}\s*(?:以前|之前|前)")
 # 4. 仅在完整相对短语无任何近似/区间词时，才允许确定性推算精确日期
 _EXACT_BEFORE_DAYS_RE = re.compile(r"^入院前\s*(\d{1,3})\s*(?:天|日)$")
 _EXACT_AFTER_DAYS_RE = re.compile(r"^入院后\s*(\d{1,3})\s*(?:天|日)$")
@@ -303,7 +309,6 @@ _EXACT_ORDINAL_DAY_RE = re.compile(r"^入院第\s*(\d{1,3})\s*(?:天|日)$")
 _EXACT_BEFORE_HOURS_RE = re.compile(
     r"^入院前\s*(\d{1,2}(?:\.\d+)?)\s*(\+|＋|余|多)?\s*(?:小时|h|H)(\+|＋|余|多)?$"
 )
-_RELATIVE_CATEGORIES = frozenset({"病史", "症状体征", "治疗用药", "病情变化", "手术操作", "检查", "检验", "医生判断", "其他"})
 
 
 def _parse_embedded_dates(text: str) -> list[date]:
@@ -324,77 +329,76 @@ def _resolve_fact_time_info(
     category: str,
     admission_time: date | datetime,
 ) -> dict[str, str]:
-    """区分临床事件发生日、文书记录日、回顾历史时间与相对时间表达。
+    """区分临床事件发生日、文书记录日、回顾历史时间与相对时间表达（时间判定独立于事实分类）。
 
     返回字典包含：
     - date: 仅当证据可确定精确日期时为 YYYY-MM-DD；存在歧义或模糊相对时间时为空串 ""（绝不把落款日冒充事件日）；
     - record_date: 文书记录/签署日 YYYY-MM-DD（仅当与事件日不同或事件日未确认时非空）；
     - relative_time: 原始相对时间短语（存在相对时间或歧义时保留供模型与校验追溯）。
     """
+    del category  # 时间判定独立于 AI 对事实的分类，所有类别共用同一规则。
     adm_dt: datetime | None = admission_time if isinstance(admission_time, datetime) else None
     adm_date: date = adm_dt.date() if adm_dt is not None else admission_time
     doc_iso = doc_date.isoformat()
     earliest = adm_date - timedelta(days=365)
 
     # 1. 引文内明确写出的公历日期（单日明确取该日；多日并列视为归属歧义，不任意挑选）
-    if category in _EMBEDDED_DATE_CATEGORIES:
-        quote_dates = [d for d in _parse_embedded_dates(quote) if earliest <= d <= doc_date]
-        unique_quote_dates = list(dict.fromkeys(quote_dates))
-        if len(unique_quote_dates) == 1:
-            ev = unique_quote_dates[0].isoformat()
-            return {"date": ev, "record_date": doc_iso if ev != doc_iso else "", "relative_time": ""}
-        if len(unique_quote_dates) > 1:
-            return {"date": "", "record_date": doc_iso, "relative_time": "多日期并列"}
+    quote_dates = [d for d in _parse_embedded_dates(quote) if earliest <= d <= doc_date]
+    unique_quote_dates = list(dict.fromkeys(quote_dates))
+    if len(unique_quote_dates) == 1:
+        ev = unique_quote_dates[0].isoformat()
+        return {"date": ev, "record_date": doc_iso if ev != doc_iso else "", "relative_time": ""}
+    if len(unique_quote_dates) > 1:
+        return {"date": "", "record_date": doc_iso, "relative_time": "多日期并列"}
 
     # 2. 相对时间原则：先整体识别是否存在相对时间表达；仅当完整短语可严格精确推算时才输出事件日，
     #    其余任何相对/模糊/区间表达均保留完整原文短语且 event date 置空，绝不回落为文书落款日。
-    if category in _RELATIVE_CATEGORIES:
-        if m := _ADMISSION_RELATIVE_SPAN_RE.search(quote):
-            phrase = m.group(0).strip()
-            if em := _EXACT_BEFORE_DAYS_RE.fullmatch(phrase):
-                ev = (adm_date - timedelta(days=int(em.group(1)))).isoformat()
+    if m := _ADMISSION_RELATIVE_SPAN_RE.search(quote):
+        phrase = m.group(0).strip()
+        if em := _EXACT_BEFORE_DAYS_RE.fullmatch(phrase):
+            ev = (adm_date - timedelta(days=int(em.group(1)))).isoformat()
+            return {"date": ev, "record_date": doc_iso if ev != doc_iso else "", "relative_time": phrase}
+        if em := _EXACT_AFTER_DAYS_RE.fullmatch(phrase):
+            cand = adm_date + timedelta(days=int(em.group(1)))
+            if cand <= doc_date:
+                ev = cand.isoformat()
                 return {"date": ev, "record_date": doc_iso if ev != doc_iso else "", "relative_time": phrase}
-            if em := _EXACT_AFTER_DAYS_RE.fullmatch(phrase):
-                cand = adm_date + timedelta(days=int(em.group(1)))
+            return {"date": "", "record_date": doc_iso, "relative_time": phrase}
+        if em := _EXACT_ORDINAL_DAY_RE.fullmatch(phrase):
+            day_no = int(em.group(1))
+            if day_no >= 1:
+                cand = adm_date + timedelta(days=day_no - 1)
                 if cand <= doc_date:
                     ev = cand.isoformat()
                     return {"date": ev, "record_date": doc_iso if ev != doc_iso else "", "relative_time": phrase}
-                return {"date": "", "record_date": doc_iso, "relative_time": phrase}
-            if em := _EXACT_ORDINAL_DAY_RE.fullmatch(phrase):
-                day_no = int(em.group(1))
-                if day_no >= 1:
-                    cand = adm_date + timedelta(days=day_no - 1)
-                    if cand <= doc_date:
-                        ev = cand.isoformat()
-                        return {"date": ev, "record_date": doc_iso if ev != doc_iso else "", "relative_time": phrase}
-                return {"date": "", "record_date": doc_iso, "relative_time": phrase}
-            if em := _EXACT_BEFORE_HOURS_RE.fullmatch(phrase):
-                hours = float(em.group(1))
-                approx = bool(em.group(2) or em.group(3))
-                if adm_dt is not None:
-                    lower_dt = adm_dt - timedelta(hours=hours)
-                    if not approx:
-                        ev = lower_dt.date().isoformat()
-                        return {"date": ev, "record_date": doc_iso if ev != doc_iso else "", "relative_time": phrase}
-                    upper_dt = adm_dt - timedelta(hours=hours + 1.0)
-                    if lower_dt.date() == upper_dt.date():
-                        ev = lower_dt.date().isoformat()
-                        return {"date": ev, "record_date": doc_iso if ev != doc_iso else "", "relative_time": phrase}
-                return {"date": "", "record_date": doc_iso, "relative_time": phrase}
             return {"date": "", "record_date": doc_iso, "relative_time": phrase}
+        if em := _EXACT_BEFORE_HOURS_RE.fullmatch(phrase):
+            hours = float(em.group(1))
+            approx = bool(em.group(2) or em.group(3))
+            if adm_dt is not None:
+                lower_dt = adm_dt - timedelta(hours=hours)
+                if not approx:
+                    ev = lower_dt.date().isoformat()
+                    return {"date": ev, "record_date": doc_iso if ev != doc_iso else "", "relative_time": phrase}
+                upper_dt = adm_dt - timedelta(hours=hours + 1.0)
+                if lower_dt.date() == upper_dt.date():
+                    ev = lower_dt.date().isoformat()
+                    return {"date": ev, "record_date": doc_iso if ev != doc_iso else "", "relative_time": phrase}
+            return {"date": "", "record_date": doc_iso, "relative_time": phrase}
+        return {"date": "", "record_date": doc_iso, "relative_time": phrase}
 
-        if m := _ADMISSION_RELATIVE_ANCHOR_RE.search(quote):
-            return {"date": "", "record_date": doc_iso, "relative_time": m.group(0).strip()}
+    if m := _ADMISSION_RELATIVE_ANCHOR_RE.search(quote):
+        return {"date": "", "record_date": doc_iso, "relative_time": m.group(0).strip()}
 
-        if m := _BACKWARD_RELATIVE_SPAN_RE.search(quote):
-            return {"date": "", "record_date": doc_iso, "relative_time": m.group(0).strip()}
+    if m := _BACKWARD_RELATIVE_SPAN_RE.search(quote):
+        return {"date": "", "record_date": doc_iso, "relative_time": m.group(0).strip()}
 
-        if doc_date >= adm_date and _SAME_DAY_ADMISSION_RE.search(quote):
-            ev = adm_date.isoformat()
-            return {"date": ev, "record_date": doc_iso if ev != doc_iso else "", "relative_time": ""}
+    if doc_date >= adm_date and _SAME_DAY_ADMISSION_RE.search(quote):
+        ev = adm_date.isoformat()
+        return {"date": ev, "record_date": doc_iso if ev != doc_iso else "", "relative_time": ""}
 
     # 3. 同句前置日期前缀（如“2026-07-16 MRI头颅平扫...”中引文位于日期之后）
-    if category in _CONTEXT_DATE_CATEGORIES and abs_start > 0:
+    if abs_start > 0:
         line_start = max((content.rfind(sep, 0, abs_start) for sep in ("\n", "。", "；", ";")), default=-1) + 1
         prefix = content[max(line_start, abs_start - 120) : abs_start]
         prefix_dates = [d for d in _parse_embedded_dates(prefix) if earliest <= d <= doc_date]
