@@ -966,20 +966,35 @@ async def execute_postoperative_family(
                 materials=evidence_materials,
                 selected_rows=selected_postoperative_rows,
             )
+            cdm_affirmative_refs: tuple[str, ...] = ()
+            if (
+                final_state == "not_applicable"
+                and reason_code == "performed_event_absent"
+                and not selected_postoperative_rows
+                and not postop_first_rows
+                and not postop_first_error
+            ):
+                from ..perioperative_trigger_absence import verified_perioperative_affirmative_refs
+
+                cdm_affirmative_refs = verified_perioperative_affirmative_refs(
+                    evidence_snapshot, evidence_materials, for_anesthesia=False
+                )
+            use_exact_refs = bool(selected_postoperative_rows) or bool(cdm_affirmative_refs)
+            final_doc_refs = cdm_affirmative_refs if cdm_affirmative_refs else postoperative_document_refs
             decisions.append(
                 build_extended_decision(
                     rule_id=rule_id,
                     snapshot=evidence_snapshot,
                     source_keys=(
-                        () if selected_postoperative_rows else ("surgery_record",)
+                        () if use_exact_refs else ("surgery_record",)
                     ),
-                    document_refs=postoperative_document_refs,
-                    exact_document_refs=bool(selected_postoperative_rows),
+                    document_refs=final_doc_refs,
+                    exact_document_refs=use_exact_refs,
                     final_state=final_state,
                     reason_code=reason_code,
                     affirmative_applicability=(
-                        affirmative_non_surgical_operation
-                        and bool(postoperative_document_refs)
+                        (affirmative_non_surgical_operation and bool(postoperative_document_refs))
+                        or bool(cdm_affirmative_refs)
                     ),
                 )
             )

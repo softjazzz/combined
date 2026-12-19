@@ -67,6 +67,52 @@ _INSPECTABLE_ANESTHESIA_TABLES = (
     "anesthesia_record",
     "surgery_safecheck_record",
 )
+_CDM_AUTO_PERIOP_EMPTY_TABLES = (*_HARD_BLOCK_SURGERY_TABLES, *_INSPECTABLE_ANESTHESIA_TABLES)
+_CDM_AUTO_CORE_NARRATIVE_TABLES = (
+    "admission_record",
+    "first_course_record",
+    "discharge_record",
+)
+_CDM_AUTO_ANY_NARRATIVE_TABLES = (
+    "admission_record",
+    "first_course_record",
+    "discharge_record",
+    "daily_course_record",
+    "senior_course_record",
+)
+_CDM_AUTO_PERIOP_CLUE_TABLES = (
+    "discharge_record",
+    "daily_course_record",
+    "senior_course_record",
+    "first_course_record",
+    "transfer_in_record",
+    "transfer_out_record",
+    "rescue_record",
+    "stage_summary",
+)
+_CDM_AUTO_UNHEALTHY_SCOPE_STATUSES = frozenset(
+    {"table_missing", "columns_missing", "not_supplied", "unavailable", "error"}
+)
+_CDM_AUTO_EMPTY_SCOPE_STATUSES = frozenset({"empty_unconfirmed", "empty"})
+_CDM_AUTO_BAD_PUBLICATION_STATUSES = frozenset({"error", "failed", "incomplete", "partial"})
+_CDM_AUTO_ORDER_REQUIRED_COLUMNS = frozenset(
+    {"institute_id", "patient_id", "visit_id", "order_name", "order_type", "order_status"}
+)
+_CDM_AUTO_NON_LOCAL_ANESTHESIA_ORDER_RE = re.compile(
+    r"(?:全身麻醉|全麻|椎管内麻醉|腰硬联合麻醉|硬膜外麻醉|蛛网膜下腔麻醉|神经阻滞麻醉|静脉麻醉|复合麻醉)"
+)
+_CDM_AUTO_NARRATIVE_CLAUSE_SPLIT_RE = re.compile(r"[。；;！？!?\r\n]+")
+_CDM_AUTO_NARRATIVE_SKIP_RE = re.compile(
+    r"(?:既往|否认|无手术|未行手术|未做手术|未实施手术|拒绝手术|暂不手术|暂不行|拟择期|建议手术|"
+    r"必要时手术|不考虑手术|无手术指征|手术指征不明确|未行特殊手术|无麻醉)"
+)
+_CDM_AUTO_NARRATIVE_PERIOP_CLUE_RE = re.compile(
+    r"(?:(?:全麻|全身麻醉|腰硬联合麻醉|硬膜外麻醉|椎管内麻醉|神经阻滞麻醉|静脉麻醉|复合麻醉)下(?:行|实施|完成)?|"
+    r"麻醉满意|麻醉效果满意|麻醉平稳|手术顺利|术毕(?:安返|返)|安返病房|术中出血|术中见|术中探查|"
+    r"术后第\s*[0-9一二三四五六七八九十]+\s*[天日]|术后切口|切口敷料|拔除引流管|"
+    r"(?:今日|急诊|入院后(?:于.{0,14})?)(?:在.{0,12})?行.{1,24}"
+    r"(?:手术|切除术|修补术|内固定术|复位术|清创缝合术|支架植入术|造影术|取石术|引流术))"
+)
 _LOCAL_ANESTHESIA_EXACT_VALUES = frozenset(
     {"局麻", "局部麻醉", "表面麻醉", "局部浸润麻醉", "局部浸润"}
 )
@@ -105,8 +151,10 @@ _MAX_CANDIDATE_DOCS = 8
 _MAX_DOC_EXCERPT_CHARS = 700
 _MAX_COMPLETION_TOKENS = 1024
 
-# (weakref(materials), snapshot_hash, binding, non_surgical_visit, non_local_anesthesia_absent)
-_VERIFIED_CACHE: dict[int, tuple[weakref.ref[Any], str, str, bool, bool]] = {}
+# (weakref(materials), snapshot_hash, binding, non_surgical_visit, non_local_anesthesia_absent, affirmative_refs)
+_VERIFIED_CACHE: dict[
+    int, tuple[weakref.ref[Any], str, str, bool, bool, tuple[str, ...]]
+] = {}
 
 
 @dataclass(frozen=True)
@@ -343,16 +391,249 @@ def assess_perioperative_trigger_candidates() -> PerioperativeTriggerCandidates:
     )
 
 
+def _cdm_auto_row_identity_matches(
+    expected_identity: tuple[str, str, str],
+    row: Mapping[str, Any],
+) -> bool:
+    for field, target in zip(("institute_id", "patient_id", "visit_id"), expected_identity):
+        raw = row.get(field)
+        if raw is not None and str(raw).strip() != target:
+            return False
+    return True
+
+
+def _cdm_auto_has_perioperative_narrative_clue(text: str) -> bool:
+    for raw_clause in _CDM_AUTO_NARRATIVE_CLAUSE_SPLIT_RE.split(text):
+        clause = _clean_text(raw_clause)
+        if not clause or _CDM_AUTO_NARRATIVE_SKIP_RE.search(clause):
+            continue
+        if _CDM_AUTO_NARRATIVE_PERIOP_CLUE_RE.search(clause):
+            return True
+    return False
+
+
+def _assess_cdm_auto_perioperative_absence(
+    snapshot: Luxian0609EvidenceSnapshot,
+    materials: Luxian0609EvidenceMaterialStore,
+) -> tuple[bool, bool, tuple[str, ...], str]:
+    """cdm-auto-v1 下的纯确定性围术期/麻醉缺席正向核验（零模型调用，不依赖病案首页）。
+
+    仅在以下条件全部成立时返回 ``(True, True, affirmative_refs, binding)``：
+    1. 冻结快照与只读合同完整有效，身份三键一致，无发布/覆盖异常；
+    2. 全部 10 张围术期/麻醉相关表（8 张外科硬阻断表 + anesthesia_record + surgery_safecheck_record）
+       均已正常建表冻结且严格为 0 行，无缺表、缺列、部分覆盖、查询错误或截断；
+    3. ``inpat_nondrug_order`` 完整可用、逐条可识别、行数与冻结表一致，且全部有效医嘱均明确为
+       非手术非非局麻（含目录确认的床旁非手术操作与精确纯局麻，已撤销/取消医嘱不阻断但无法掩盖同次有效手术医嘱）；
+    4. 核心临床文书表无缺表/错误/截断且至少一份主文书具备有效正文，且已冻结病程/出院文书无本次手术/非局麻矛盾线索；
+    5. 能从已冻结且可用的 ``inpat_nondrug_order`` 绑定到位于 ``snapshot.document_refs`` 中的窄文书引用。
+    """
+    from .. import case_material_snapshot as material
+    from ..automatic_material_scope import PROTOCOL as CDM_AUTO_PROTOCOL
+    from ..material_review import _identifiable_rows
+    from .applicability_receipt import AFFIRMATIVE_SCOPE_STATES
+    from .evidence_material import EvidenceMaterialTruncated, EvidenceMaterialUnavailable
+    from .evidence_snapshot import SourceCompleteness, build_luxian_0609_visit_ref
+    from .source_manifest import QueryStatus
+
+    state = material.current()
+    if not isinstance(state, Mapping):
+        return False, False, (), ""
+    automatic = state.get("automatic_material")
+    if not isinstance(automatic, Mapping) or automatic.get("protocol") != CDM_AUTO_PROTOCOL:
+        return False, False, (), ""
+    binding = str(state.get("binding") or "")
+    sources = automatic.get("sources")
+    tables = state.get("tables")
+    columns = state.get("columns")
+    read_contract = state.get("read_contract")
+    if (
+        not isinstance(sources, Mapping)
+        or not isinstance(tables, Mapping)
+        or not isinstance(columns, Mapping)
+        or not isinstance(read_contract, Mapping)
+        or read_contract.get("read_only") is not True
+    ):
+        return False, False, (), binding
+    source_report = read_contract.get("source_report")
+    if isinstance(source_report, Mapping) and (
+        source_report.get("read_only") is not True
+        or source_report.get("account_read_only") is not True
+    ):
+        return False, False, (), binding
+    publication = automatic.get("publication")
+    if (
+        isinstance(publication, Mapping)
+        and str(publication.get("status") or "").strip().lower()
+        in _CDM_AUTO_BAD_PUBLICATION_STATUSES
+    ):
+        return False, False, (), binding
+
+    identity = state.get("identity")
+    if not isinstance(identity, (list, tuple)) or len(identity) != 3:
+        return False, False, (), binding
+    expected_identity = (str(identity[0]), str(identity[1]), str(identity[2]))
+    if (
+        build_luxian_0609_visit_ref(
+            institute_id=expected_identity[0],
+            patient_id=expected_identity[1],
+            visit_id=expected_identity[2],
+        )
+        != snapshot.visit_ref
+    ):
+        return False, False, (), binding
+
+    if materials.snapshot_hash != snapshot.snapshot_hash:
+        return False, False, (), binding
+    obs_by_key = {obs.source_key: obs for obs in snapshot.observations}
+
+    # 1. 全部 10 张围术期/麻醉表必须已冻结、结构就绪且严格为空（绝不读取或依赖 mr_surgery）。
+    for tbl in _CDM_AUTO_PERIOP_EMPTY_TABLES:
+        scope = sources.get(tbl)
+        tbl_cols = columns.get(tbl)
+        tbl_rows = tables.get(tbl)
+        if (
+            not isinstance(scope, Mapping)
+            or scope.get("status") not in _CDM_AUTO_EMPTY_SCOPE_STATUSES
+            or scope.get("coverage") == "partial"
+            or scope.get("row_count") != 0
+            or not tbl_cols
+            or not isinstance(tbl_rows, (list, tuple))
+            or len(tbl_rows) != 0
+        ):
+            return False, False, (), binding
+        obs = obs_by_key.get(tbl)
+        if obs is not None and (
+            obs.query_state is not QueryStatus.EMPTY
+            or obs.completeness is not SourceCompleteness.COMPLETE
+        ):
+            return False, False, (), binding
+
+    # 2. inpat_nondrug_order 必须完整可读、可识别且与快照及冻结表行数完全一致。
+    order_scope = sources.get("inpat_nondrug_order")
+    order_cols = set(columns.get("inpat_nondrug_order") or ())
+    raw_orders = tables.get("inpat_nondrug_order")
+    order_obs = obs_by_key.get("inpat_nondrug_order")
+    if (
+        not isinstance(order_scope, Mapping)
+        or order_scope.get("status") not in AFFIRMATIVE_SCOPE_STATES
+        or order_scope.get("coverage") == "partial"
+        or not _CDM_AUTO_ORDER_REQUIRED_COLUMNS.issubset(order_cols)
+        or not isinstance(raw_orders, (list, tuple))
+        or not raw_orders
+        or order_obs is None
+        or order_obs.query_state is not QueryStatus.AVAILABLE
+        or order_obs.completeness is not SourceCompleteness.COMPLETE
+        or order_obs.record_count != len(raw_orders)
+        or not materials.has_source("inpat_nondrug_order")
+    ):
+        return False, False, (), binding
+    try:
+        mat_orders = tuple(materials.rows("inpat_nondrug_order"))
+        order_doc_rows = materials.document_rows("inpat_nondrug_order", snapshot=snapshot)
+    except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable, ValueError):
+        return False, False, (), binding
+    if len(mat_orders) != len(raw_orders) or len(order_doc_rows) != len(raw_orders):
+        return False, False, (), binding
+    if not _identifiable_rows("inpat_nondrug_order", mat_orders):
+        return False, False, (), binding
+
+    non_surgical_types = KNOWN_NON_SURGERY_ORDER_TYPES - {"麻醉"}
+    effective_order_refs: list[str] = []
+    for doc_ref, order in order_doc_rows:
+        if not isinstance(order, Mapping) or not _cdm_auto_row_identity_matches(expected_identity, order):
+            return False, False, (), binding
+        if _severity_order_state(order) != "effective":
+            continue
+        order_type = _clean_text(order.get("order_type"))
+        order_name = _clean_text(order.get("order_name"))
+        if order_type in non_surgical_types:
+            if _CDM_AUTO_NON_LOCAL_ANESTHESIA_ORDER_RE.search(order_name):
+                return False, False, (), binding
+            catalog = classify_surgery_procedure(name=order_name)
+            if catalog is not None and catalog.is_surgery:
+                return False, False, (), binding
+        elif order_type == "手术":
+            if not is_non_surgical_procedure_order(order):
+                return False, False, (), binding
+        elif order_type == "麻醉":
+            if not _is_exact_local_anesthesia(order_name):
+                return False, False, (), binding
+        else:
+            return False, False, (), binding
+        if doc_ref in snapshot.document_refs:
+            effective_order_refs.append(doc_ref)
+
+    if not effective_order_refs:
+        return False, False, (), binding
+
+    # 3. 核心临床文书表不得缺表/报错/截断，且至少存在一份有效主文书，并扫描病程/出院无本次手术矛盾线索。
+    for core_tbl in _CDM_AUTO_CORE_NARRATIVE_TABLES:
+        core_scope = sources.get(core_tbl)
+        if isinstance(core_scope, Mapping) and (
+            core_scope.get("status") in _CDM_AUTO_UNHEALTHY_SCOPE_STATUSES
+            or core_scope.get("coverage") == "partial"
+        ):
+            return False, False, (), binding
+        core_obs = obs_by_key.get(core_tbl)
+        if core_obs is not None and (
+            core_obs.query_state in {QueryStatus.ERROR, QueryStatus.UNAVAILABLE}
+            or core_obs.completeness is SourceCompleteness.TRUNCATED
+        ):
+            return False, False, (), binding
+
+    has_substantive_narrative = False
+    for narr_tbl in _CDM_AUTO_ANY_NARRATIVE_TABLES:
+        narr_scope = sources.get(narr_tbl)
+        if not isinstance(narr_scope, Mapping) or narr_scope.get("status") != "available":
+            continue
+        for row in tables.get(narr_tbl) or ():
+            if not isinstance(row, Mapping):
+                continue
+            if not _cdm_auto_row_identity_matches(expected_identity, row):
+                return False, False, (), binding
+            if document_validity_issue(row) or document_content_integrity_issue(row):
+                continue
+            if row_has_substantive_clinical_fields(row, ("record_content",)):
+                has_substantive_narrative = True
+    if not has_substantive_narrative:
+        return False, False, (), binding
+
+    for clue_tbl in _CDM_AUTO_PERIOP_CLUE_TABLES:
+        clue_scope = sources.get(clue_tbl)
+        if isinstance(clue_scope, Mapping) and clue_scope.get("coverage") == "partial":
+            return False, False, (), binding
+        clue_obs = obs_by_key.get(clue_tbl)
+        if clue_obs is not None and (
+            clue_obs.query_state in {QueryStatus.ERROR, QueryStatus.UNAVAILABLE}
+            or clue_obs.completeness is SourceCompleteness.TRUNCATED
+        ):
+            return False, False, (), binding
+        for row in tables.get(clue_tbl) or ():
+            if not isinstance(row, Mapping):
+                continue
+            if not _cdm_auto_row_identity_matches(expected_identity, row):
+                return False, False, (), binding
+            if document_validity_issue(row):
+                continue
+            for field in ("record_content", "treatment_course"):
+                body = str(row.get(field) or "")
+                if body and _cdm_auto_has_perioperative_narrative_clue(body):
+                    return False, False, (), binding
+
+    # 绑定窄、确定性的正向医嘱引用（仅取排序后的首条有效非手术医嘱文书引用，保持回执简洁且 <= 128）。
+    return True, True, (effective_order_refs[0],), binding
+
+
 def _prune_dead_cache_entries() -> None:
     dead = [key for key, entry in _VERIFIED_CACHE.items() if entry[0]() is None]
     for key in dead:
         _VERIFIED_CACHE.pop(key, None)
 
 
-def _get_cached_flags(
+def _get_cached_entry(
     snapshot: Luxian0609EvidenceSnapshot | None,
     materials: Luxian0609EvidenceMaterialStore | None,
-) -> tuple[bool, bool] | None:
+) -> tuple[bool, bool, tuple[str, ...]] | None:
     if snapshot is None or materials is None:
         return None
     from .. import case_material_snapshot as material
@@ -364,10 +645,20 @@ def _get_cached_flags(
     entry = _VERIFIED_CACHE.get(id(materials))
     if entry is None:
         return None
-    ref, cached_hash, cached_binding, non_surgical, non_local_anes_absent = entry
+    ref, cached_hash, cached_binding, non_surgical, non_local_anes_absent, aff_refs = entry
     if ref() is materials and cached_hash == snapshot.snapshot_hash and cached_binding == binding:
-        return non_surgical, non_local_anes_absent
+        return non_surgical, non_local_anes_absent, aff_refs
     return None
+
+
+def _get_cached_flags(
+    snapshot: Luxian0609EvidenceSnapshot | None,
+    materials: Luxian0609EvidenceMaterialStore | None,
+) -> tuple[bool, bool] | None:
+    cached = _get_cached_entry(snapshot, materials)
+    if cached is None:
+        return None
+    return cached[0], cached[1]
 
 
 def _store_cached_flags(
@@ -377,6 +668,7 @@ def _store_cached_flags(
     *,
     non_surgical_visit: bool,
     non_local_anesthesia_absent: bool,
+    affirmative_refs: tuple[str, ...] = (),
 ) -> None:
     _prune_dead_cache_entries()
     _VERIFIED_CACHE[id(materials)] = (
@@ -385,7 +677,26 @@ def _store_cached_flags(
         binding,
         bool(non_surgical_visit),
         bool(non_local_anesthesia_absent),
+        tuple(affirmative_refs),
     )
+
+
+def verified_perioperative_affirmative_refs(
+    snapshot: Luxian0609EvidenceSnapshot | None,
+    materials: Luxian0609EvidenceMaterialStore | None,
+    *,
+    for_anesthesia: bool = False,
+) -> tuple[str, ...]:
+    """仅在 cdm-auto-v1 正向确认无手术/无非局麻时返回窄文书引用；pdf-material-v1 恒返回空元组。"""
+    cached = _get_cached_entry(snapshot, materials)
+    if cached is None:
+        return ()
+    non_surgical, non_local_anes_absent, aff_refs = cached
+    if not aff_refs:
+        return ()
+    if for_anesthesia:
+        return aff_refs if non_local_anes_absent else ()
+    return aff_refs if non_surgical else ()
 
 
 def is_verified_non_surgical_visit(
@@ -652,6 +963,31 @@ async def resolve_perioperative_trigger_absence(
             non_local_anesthesia_absent=cached[1],
         )
 
+    from .. import case_material_snapshot as material
+    from ..automatic_material_scope import PROTOCOL as CDM_AUTO_PROTOCOL
+
+    state = material.current()
+    if (
+        isinstance(state, Mapping)
+        and isinstance(state.get("automatic_material"), Mapping)
+        and state["automatic_material"].get("protocol") == CDM_AUTO_PROTOCOL
+    ):
+        non_surg, non_anes, aff_refs, binding = _assess_cdm_auto_perioperative_absence(
+            snapshot, materials
+        )
+        _store_cached_flags(
+            snapshot,
+            materials,
+            binding,
+            non_surgical_visit=non_surg,
+            non_local_anesthesia_absent=non_anes,
+            affirmative_refs=aff_refs,
+        )
+        return PerioperativeTriggerAbsenceResolution(
+            non_surgical_visit=non_surg,
+            non_local_anesthesia_absent=non_anes,
+        )
+
     candidates = assess_perioperative_trigger_candidates()
     if candidates.hard_blocked:
         _store_cached_flags(
@@ -770,4 +1106,5 @@ __all__ = [
     "is_verified_non_local_anesthesia_absent",
     "is_verified_non_surgical_visit",
     "resolve_perioperative_trigger_absence",
+    "verified_perioperative_affirmative_refs",
 ]
