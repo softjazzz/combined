@@ -1567,6 +1567,8 @@ def test_provider_reads_anesthesia_and_visit_sources_for_034_to_038() -> None:
     assert calls == [
         "anesthesia_record",
         "consent_form",
+        # 038 在 cdm-auto-v1 下依赖非药品医嘱构成正向非手术/非非局麻缺席依据。
+        "inpat_nondrug_order",
         # 036/037 术后24小时访视时限需评价截止时间（由住院登记派生）。
         "inpat_registration",
         "postane_surveil_record",

@@ -15,8 +15,8 @@ from app.services.luxian_0609.source_rule_mapping import (
 
 
 EXPECTED_REGISTRY_VERSION = "lx0609-source-registry-v39-primary-documents"
-# 物理查询版本未变。合并补充 CT/MRI 与培养转入记录、06-04-01/02 检验医嘱、03-01-05 病程/出院记录及住院医嘱、04-05-03 麻醉/核查及 10-03-01 抢救/死亡记录依赖。
-EXPECTED_MAPPING_DIGEST = "562914c69b7f41dd59cbe3fb5893ddf03bf67fb3528d01fa2debd65d69ab4e9d"
+# 物理查询版本未变。在既有依赖基础上，为 04-04-03/04-05-03/06-02-01/06-02-02/06-02-03 补齐 inpat_nondrug_order 决策支持来源（严守 06-02-02 不含 senior_course_record）。
+EXPECTED_MAPPING_DIGEST = "b81445aee68532e3d165f24d9f335cb510c3ed89888c0e73d939cbbd689bd986"
 
 
 def test_mapping_binds_source_registry_version_and_digest() -> None:
@@ -61,6 +61,14 @@ def test_observed_material_supports_course_and_discharge_exclusions() -> None:
     assert "LX0609-04-05-03" in entries["surgery_safecheck_record"].decision_support_rules
     assert "LX0609-10-03-01" in entries["rescue_record"].decision_support_rules
     assert "LX0609-10-03-01" in entries["death_record"].decision_support_rules
+    assert {
+        "LX0609-04-04-03",
+        "LX0609-04-05-03",
+        "LX0609-06-02-01",
+        "LX0609-06-02-02",
+        "LX0609-06-02-03",
+    } <= set(entries["inpat_nondrug_order"].decision_support_rules)
+    assert "LX0609-06-02-02" not in entries["senior_course_record"].all_rules
 
 
 def test_mapping_covers_all_three_dependency_categories_without_loss() -> None:
