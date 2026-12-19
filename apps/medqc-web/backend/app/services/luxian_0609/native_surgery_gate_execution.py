@@ -999,7 +999,6 @@ def _typed_003_decision(
         positive_document_refs: tuple[str, ...] = (),
         exact_document_refs: bool = False,
         source_refs: tuple[str, ...] = refs,
-        affirmative_applicability: bool = False,
     ) -> RuleDecision:
         if display_facts is not None and customer_display_facts is not None:
             customer_display_facts.append(("LX0609-04-02-01", display_facts))
@@ -1015,7 +1014,6 @@ def _typed_003_decision(
             fact_refs=tuple(dict.fromkeys((*selected_document_refs, *(() if positive_document_refs or exact_document_refs else source_refs)))),
             positive_document_refs=positive_document_refs,
             evaluator_version=_TYPED_003_EVALUATOR_VERSION,
-            affirmative_applicability=affirmative_applicability,
             confidence=None,
         )
 
@@ -1157,13 +1155,6 @@ def _typed_003_decision(
             not support_rows["surgery_application"]
             and not has_surgery_order
         ):
-            cdm_refs: tuple[str, ...] = ()
-            if verified_non_surgical:
-                from .perioperative_trigger_absence import verified_perioperative_affirmative_refs
-
-                cdm_refs = verified_perioperative_affirmative_refs(
-                    snapshot, materials, for_anesthesia=False
-                )
             return decision(
                 "not_applicable",
                 "performed_event_absent",
@@ -1171,9 +1162,6 @@ def _typed_003_decision(
                     "failure_kind": "surgery_not_performed",
                     "performed_surgery_confirmed": False,
                 },
-                selected_document_refs=cdm_refs,
-                exact_document_refs=bool(cdm_refs),
-                affirmative_applicability=bool(cdm_refs),
             )
         return decision("data_gap", "authoritative_time_missing")
 

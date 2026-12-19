@@ -15,8 +15,8 @@ from ..material_review import (
     sample_without_pathology_trigger,
 )
 from .pathology_trigger_absence import (
+    is_verified_cdm_auto_cancelled_pathology_coverage,
     resolve_sample_without_pathology_trigger,
-    verified_pathology_affirmative_refs,
 )
 from .medication_course import medication_course_rows
 from .oncology_plan_facts import VERSION as ONCOLOGY_PLAN_VERSION
@@ -2478,7 +2478,6 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
     api_time = 0.0
 
     sample_no_pathology = False
-    cdm_pathology_affirmative_refs: tuple[str, ...] = ()
     if any(r in selected for r in (
         "LX0609-06-02-01", "LX0609-06-02-02", "LX0609-06-02-03",
     )):
@@ -2488,11 +2487,6 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
             llm_client=llm_client,
         )
         sample_no_pathology = absence_resolution.confirmed_absent
-        if sample_no_pathology:
-            cdm_pathology_affirmative_refs = verified_pathology_affirmative_refs(
-                snapshot=evidence_snapshot,
-                materials=evidence_materials,
-            )
         llm_call_count += absence_resolution.llm_call_count
         prompt_tokens += absence_resolution.prompt_tokens
         completion_tokens += absence_resolution.completion_tokens
@@ -2528,11 +2522,6 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                 observed_only=material_review_active() and not sample_no_pathology,
                 document_refs=lambda key, rows: typed_document_refs((key, rows)),
             )
-            use_cdm_absence_refs = (
-                outcome.status == "not_applicable"
-                and outcome.reason_code == "pathology_performed_event_absent"
-                and bool(cdm_pathology_affirmative_refs)
-            )
             use_cancelled_master_refs = (
                 outcome.status == "not_applicable"
                 and outcome.reason_code == "pathology_performed_event_absent"
@@ -2542,6 +2531,10 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                 and bool(outcome.fact_refs)
                 and materials["pathology_exam_master"].state == "present"
                 and materials["pathology_exam_report"].state == "empty"
+                and is_verified_cdm_auto_cancelled_pathology_coverage(
+                    snapshot=evidence_snapshot,
+                    materials=evidence_materials,
+                )
             )
             emit_outcome(
                 rule_id,
@@ -2549,8 +2542,8 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                 outcome.reason_code,
                 executor_type="program",
                 display_facts=outcome.display_facts,
-                fact_refs=cdm_pathology_affirmative_refs if use_cdm_absence_refs else outcome.fact_refs,
-                affirmative_applicability=use_cdm_absence_refs or use_cancelled_master_refs,
+                fact_refs=outcome.fact_refs,
+                affirmative_applicability=use_cancelled_master_refs,
             )
             continue
         if rule_id in {"LX0609-06-02-03", "LX0609-06-02-02"}:
@@ -2586,11 +2579,6 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                     material.state in {"unavailable", "error", "truncated"}
                     for material in (master, report)
                 )
-                use_cdm_absence = (
-                    not source_failed
-                    and typed_rule
-                    and bool(cdm_pathology_affirmative_refs)
-                )
                 emit_outcome(
                     rule_id,
                     "data_gap" if source_failed else "not_applicable",
@@ -2598,11 +2586,18 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                     if source_failed
                     else "pathology_fact_absent",
                     executor_type="program",
-                    fact_refs=cdm_pathology_affirmative_refs if use_cdm_absence else (),
-                    affirmative_applicability=use_cdm_absence,
                 )
                 continue
-            if typed_rule and master.state == "present" and report.state == "empty" and evidence_snapshot is not None:
+            if (
+                typed_rule
+                and master.state == "present"
+                and report.state == "empty"
+                and evidence_snapshot is not None
+                and is_verified_cdm_auto_cancelled_pathology_coverage(
+                    snapshot=evidence_snapshot,
+                    materials=evidence_materials,
+                )
+            ):
                 completeness = {
                     item.source_key: item.completeness.value
                     for item in evidence_snapshot.observations

@@ -249,6 +249,26 @@ def _make_cdm_auto_state(
     return state
 
 
+def _make_proven_cdm_auto_state(
+    *,
+    publication_status: str = "metadata_available",
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """构造已通过同步/发布覆盖证明的 cdm-auto-v1 冻结态（status='empty', coverage='complete', can_judge_clinical_absence=True）。"""
+    status_overrides = dict(kwargs.get("status_overrides") or {})
+    coverage_overrides = dict(kwargs.get("coverage_overrides") or {})
+    state = _make_cdm_auto_state(publication_status=publication_status, **kwargs)
+    for tbl, scope in state["automatic_material"]["sources"].items():
+        if tbl in status_overrides:
+            continue
+        if scope["status"] == "empty_unconfirmed":
+            scope["status"] = "empty"
+        if tbl not in coverage_overrides and scope["status"] in {"available", "body_empty", "empty"}:
+            scope["coverage"] = "complete"
+            scope["can_judge_clinical_absence"] = True
+    return state
+
+
 async def _run_cdm_auto_rules(
     state: dict[str, Any] | None,
     *,
@@ -422,7 +442,21 @@ async def _run_cdm_auto_rules(
 
 @pytest.mark.asyncio
 async def test_s01_s13_s22_non_surgical_non_pathology_cdm_auto_all_7_not_applicable_and_stable():
-    state = _make_cdm_auto_state()
+    # (a) 默认 cdm-auto-v1（empty_unconfirmed / coverage=unknown / can_judge=False / metadata_unavailable）：
+    #     覆盖未知且缺乏独立可靠的未发生证据时，仅凭空表+无关医嘱+关键词未命中不得判不适用，7 条全部保留 data_gap。
+    unproven_state = _make_cdm_auto_state()
+    assert "mr_surgery" not in unproven_state["tables"]
+    assert "mr" not in unproven_state["tables"]
+    llm_unproven = _FailIfCalledLLM()
+    pub_unproven, calls_u = await _run_cdm_auto_rules(unproven_state, llm_client=llm_unproven)
+    assert calls_u == 0
+    assert llm_unproven.calls == 0
+    for rid in ALL_SEVEN_RULES:
+        assert pub_unproven[rid]["status"] == "data_gap", (rid, pub_unproven[rid])
+
+    # (b) 已证明完整覆盖的 cdm-auto-v1（status=empty / coverage=complete / can_judge=True / metadata_available）：
+    #     7 条全部安全返回 not_applicable，不伪造 affirmative_applicability，且每张依赖空表均如实标记 can_judge_clinical_absence=True。
+    state = _make_proven_cdm_auto_state()
     assert "mr_surgery" not in state["tables"]
     assert "mr" not in state["tables"]
     llm = _FailIfCalledLLM()
@@ -437,11 +471,14 @@ async def test_s01_s13_s22_non_surgical_non_pathology_cdm_auto_all_7_not_applica
             pub = published[rid]
             assert pub["status"] == "not_applicable", (rid, pub)
             receipt = pub["applicability_receipt"]
-            assert receipt["affirmative_applicability"] is True
-            checks = {c["source_key"]: c for c in receipt["source_checks"]}
-            assert checks["inpat_nondrug_order"]["depended_on"] is True
-            assert checks["inpat_nondrug_order"]["scope"]["can_judge_clinical_absence"] is False
-            round_sig[rid] = (pub["status"], pub["reason_code"], receipt["affirmative_applicability"])
+            assert not receipt.get("affirmative_applicability", False)
+            depended = [c for c in receipt["source_checks"] if c["depended_on"]]
+            scoped_depended = [c for c in depended if "scope" in c]
+            assert scoped_depended
+            for check in scoped_depended:
+                assert check["scope"]["can_judge_clinical_absence"] is True
+                assert check["scope"]["coverage"] == "complete"
+            round_sig[rid] = (pub["status"], pub["reason_code"], bool(receipt.get("affirmative_applicability", False)))
         snapshots.append(round_sig)
     assert snapshots[0] == snapshots[1] == snapshots[2]
 
@@ -682,8 +719,8 @@ async def test_s25_cohort27_c21_c23_protection_and_past_surgery_history_not_over
     for rid in PERIOP_RULES:
         assert pub_c21[rid]["status"] != "not_applicable"
 
-    # (b) 既往史提过旧手术（2018年行阑尾切除术）、本次内科保守治疗 -> 正常判 not_applicable，不误拦。
-    past_hist = _make_cdm_auto_state(
+    # (b) 既往史提过旧手术（明确独立分句 2018年外院行阑尾切除术）、本次内科保守治疗 -> 已证明覆盖下正常判 not_applicable，不误拦。
+    past_hist = _make_proven_cdm_auto_state(
         tables_override={
             "discharge_record": [
                 {
@@ -693,7 +730,7 @@ async def test_s25_cohort27_c21_c23_protection_and_past_surgery_history_not_over
                     "discharge_time": "2026-10-08 10:00:00",
                     "discharge_condition": "好转",
                     "discharge_order": "门诊随诊。",
-                    "record_content": "既往史：2018年外院行阑尾切除术，手术顺利。本次诊疗经过：入院后予内科抗感染治疗后好转出院。",
+                    "record_content": "既往史：2018年外院行阑尾切除术。本次诊疗经过：入院后予内科抗感染治疗，未行手术，好转出院。",
                 }
             ]
         }
@@ -711,20 +748,27 @@ async def test_s25_cohort27_c21_c23_protection_and_past_surgery_history_not_over
 
 @pytest.mark.asyncio
 async def test_s06_cancelled_surgery_order_only_vs_coexisting_active_surgery_order():
-    # (a) 仅有一条已撤销手术医嘱 + 有效非手术医嘱 -> 4 条围术期全部 not_applicable。
-    cancelled_only = _make_cdm_auto_state(
-        orders=[
-            {"order_id": "o1", "order_type": "护理", "order_name": "二级护理", "order_status": "执行"},
-            {"order_id": "o2", "order_type": "手术", "order_name": "腹腔镜胆囊切除术", "order_status": "撤销"},
-        ]
+    # (a) 仅有一条已撤销手术医嘱 + 有效非手术医嘱：
+    #     覆盖未知时保留 data_gap；已证明完整覆盖时 4 条围术期全部 not_applicable。
+    cancelled_orders = [
+        {"order_id": "o1", "order_type": "护理", "order_name": "二级护理", "order_status": "执行"},
+        {"order_id": "o2", "order_type": "手术", "order_name": "腹腔镜胆囊切除术", "order_status": "撤销"},
+    ]
+    pub_u, calls_u = await _run_cdm_auto_rules(
+        _make_cdm_auto_state(orders=cancelled_orders), rule_ids=PERIOP_RULES, llm_client=_FailIfCalledLLM()
     )
+    assert calls_u == 0
+    for rid in PERIOP_RULES:
+        assert pub_u[rid]["status"] == "data_gap", (rid, pub_u[rid])
+
+    cancelled_only = _make_proven_cdm_auto_state(orders=cancelled_orders)
     pub_a, calls_a = await _run_cdm_auto_rules(cancelled_only, rule_ids=PERIOP_RULES, llm_client=_FailIfCalledLLM())
     assert calls_a == 0
     for rid in PERIOP_RULES:
         assert pub_a[rid]["status"] == "not_applicable", (rid, pub_a[rid])
 
-    # (b) 同一住院既有已撤销手术医嘱、又有另一条有效手术医嘱 -> 严禁排除，全部保留 data_gap。
-    mixed_orders = _make_cdm_auto_state(
+    # (b) 同一住院既有已撤销手术医嘱、又有另一条有效手术医嘱 -> 即使已证明覆盖亦严禁排除，全部保留 data_gap。
+    mixed_orders = _make_proven_cdm_auto_state(
         orders=[
             {"order_id": "o1", "order_type": "护理", "order_name": "二级护理", "order_status": "执行"},
             {"order_id": "o2", "order_type": "手术", "order_name": "腹腔镜胆囊切除术", "order_status": "撤销"},
@@ -739,14 +783,20 @@ async def test_s06_cancelled_surgery_order_only_vs_coexisting_active_surgery_ord
 
 @pytest.mark.asyncio
 async def test_s08_local_infiltration_anesthesia_exemption_and_conflict_guard():
-    # (a) 无手术记录，仅床旁非手术操作 + 精确局部浸润麻醉医嘱 -> 4 条围术期全部 not_applicable。
-    bedside_local = _make_cdm_auto_state(
-        orders=[
-            {"order_id": "o1", "order_type": "检验", "order_name": "血常规", "order_status": "执行"},
-            {"order_id": "o2", "order_type": "手术", "order_name": "气管插管术", "order_status": "执行"},
-            {"order_id": "o3", "order_type": "麻醉", "order_name": "局部浸润麻醉", "order_status": "执行"},
-        ]
+    # (a) 无手术记录，仅床旁非手术操作 + 精确局部浸润麻醉医嘱：
+    #     已证明完整覆盖下 4 条围术期全部 not_applicable；覆盖未知时保守保留 data_gap。
+    bedside_orders = [
+        {"order_id": "o1", "order_type": "检验", "order_name": "血常规", "order_status": "执行"},
+        {"order_id": "o2", "order_type": "手术", "order_name": "气管插管术", "order_status": "执行"},
+        {"order_id": "o3", "order_type": "麻醉", "order_name": "局部浸润麻醉", "order_status": "执行"},
+    ]
+    pub_u, _ = await _run_cdm_auto_rules(
+        _make_cdm_auto_state(orders=bedside_orders), rule_ids=PERIOP_RULES, llm_client=_FailIfCalledLLM()
     )
+    for rid in PERIOP_RULES:
+        assert pub_u[rid]["status"] == "data_gap", (rid, pub_u[rid])
+
+    bedside_local = _make_proven_cdm_auto_state(orders=bedside_orders)
     pub_a, calls_a = await _run_cdm_auto_rules(bedside_local, rule_ids=PERIOP_RULES, llm_client=_FailIfCalledLLM())
     assert calls_a == 0
     for rid in PERIOP_RULES:
@@ -1019,27 +1069,37 @@ async def test_s17_pathology_report_present_missing_sampling_preserves_060202_ho
 
 @pytest.mark.asyncio
 async def test_s19_pathology_cancelled_single_vs_mixed_events():
-    # (a) 仅显式取消的病理主表事件且无报告 -> 3 条均 not_applicable + affirmative_applicability=True。
-    cancelled_master = _make_cdm_auto_state(
-        tables_override={
-            "pathology_exam_master": [
-                {
-                    "pathology_id": "P-CAN-1",
-                    "document_id": "pm-can-1",
-                    "record_content": "本次住院病理检查已取消",
-                }
-            ],
-            "pathology_exam_report": [],
-        }
+    cancelled_tables = {
+        "pathology_exam_master": [
+            {
+                "pathology_id": "P-CAN-1",
+                "document_id": "pm-can-1",
+                "record_content": "本次住院病理检查已取消",
+            }
+        ],
+        "pathology_exam_report": [],
+    }
+    # (a0) 覆盖未知（coverage=unknown / empty_unconfirmed / metadata_unavailable）时，
+    #      单条取消记录不能证明无其他未同步病理 -> 3 条全部保守保留 data_gap。
+    pub_can_unproven, calls_u = await _run_cdm_auto_rules(
+        _make_cdm_auto_state(tables_override=cancelled_tables),
+        rule_ids=PATH_RULES,
+        llm_client=_FailIfCalledLLM(),
     )
+    assert calls_u == 0
+    for rid in PATH_RULES:
+        assert pub_can_unproven[rid]["status"] == "data_gap", (rid, pub_can_unproven[rid])
+
+    # (a1) 已证明完整覆盖且仅有显式取消的病理主表事件、无报告、无围术期/正文线索 -> 3 条均 not_applicable。
+    cancelled_master = _make_proven_cdm_auto_state(tables_override=cancelled_tables)
     pub_can, calls_can = await _run_cdm_auto_rules(cancelled_master, rule_ids=PATH_RULES, llm_client=_FailIfCalledLLM())
     assert calls_can == 0
     for rid in PATH_RULES:
         assert pub_can[rid]["status"] == "not_applicable", (rid, pub_can[rid])
         assert pub_can[rid]["applicability_receipt"]["affirmative_applicability"] is True
 
-    # (b) 同一住院既有已取消病理、又有另一条已执行病理 -> 严禁排除，3 条全部保留 data_gap。
-    mixed_master = _make_cdm_auto_state(
+    # (b) 同一住院既有已取消病理、又有另一条已执行病理 -> 即使已证明覆盖亦严禁排除，3 条全部保留 data_gap。
+    mixed_master = _make_proven_cdm_auto_state(
         tables_override={
             "pathology_exam_master": [
                 {
@@ -1061,13 +1121,18 @@ async def test_s19_pathology_cancelled_single_vs_mixed_events():
     for rid in PATH_RULES:
         assert pub_mix[rid]["status"] == "data_gap", (rid, pub_mix[rid])
 
-    # (c) 仅已撤销病理医嘱且无正文线索 -> 3 条全部 not_applicable。
-    cancelled_order = _make_cdm_auto_state(
-        orders=[
-            {"order_id": "o1", "order_type": "护理", "order_name": "二级护理", "order_status": "执行"},
-            {"order_id": "o2", "order_type": "检查", "order_name": "病理活检检查", "order_status": "撤销"},
-        ]
+    # (c) 仅已撤销病理医嘱且无正文线索 -> 已证明完整覆盖时 3 条全部 not_applicable，覆盖未知时保留 data_gap。
+    cancelled_order_rows = [
+        {"order_id": "o1", "order_type": "护理", "order_name": "二级护理", "order_status": "执行"},
+        {"order_id": "o2", "order_type": "检查", "order_name": "病理活检检查", "order_status": "撤销"},
+    ]
+    pub_co_u, _ = await _run_cdm_auto_rules(
+        _make_cdm_auto_state(orders=cancelled_order_rows), rule_ids=PATH_RULES, llm_client=_FailIfCalledLLM()
     )
+    for rid in PATH_RULES:
+        assert pub_co_u[rid]["status"] == "data_gap", (rid, pub_co_u[rid])
+
+    cancelled_order = _make_proven_cdm_auto_state(orders=cancelled_order_rows)
     pub_co, calls_co = await _run_cdm_auto_rules(cancelled_order, rule_ids=PATH_RULES, llm_client=_FailIfCalledLLM())
     assert calls_co == 0
     for rid in PATH_RULES:
@@ -1081,8 +1146,8 @@ async def test_s19_pathology_cancelled_single_vs_mixed_events():
 
 @pytest.mark.asyncio
 async def test_s21_contradictory_clinical_narrative_and_cross_visit_bleed_fail_closed():
-    # (a) 手术表全空且无手术医嘱，但出院记录正文写明在全麻下行手术 -> 围术期 4 条硬阻断 data_gap。
-    contradict_periop = _make_cdm_auto_state(
+    # (a) 即使已证明完整覆盖，出院记录正文写明在全麻下行手术 -> 围术期 4 条与病理 3 条全部硬阻断 data_gap。
+    contradict_periop = _make_proven_cdm_auto_state(
         tables_override={
             "discharge_record": [
                 {
@@ -1097,13 +1162,13 @@ async def test_s21_contradictory_clinical_narrative_and_cross_visit_bleed_fail_c
             ]
         }
     )
-    pub_cp, calls_cp = await _run_cdm_auto_rules(contradict_periop, rule_ids=PERIOP_RULES, llm_client=_FailIfCalledLLM())
+    pub_cp, calls_cp = await _run_cdm_auto_rules(contradict_periop, rule_ids=ALL_SEVEN_RULES, llm_client=_FailIfCalledLLM())
     assert calls_cp == 0
-    for rid in PERIOP_RULES:
+    for rid in ALL_SEVEN_RULES:
         assert pub_cp[rid]["status"] == "data_gap", (rid, pub_cp[rid])
 
     # (b) 病理两表空且无病理医嘱，但日常病程写明已送病理检查 -> 病理 3 条硬阻断 data_gap。
-    contradict_path = _make_cdm_auto_state(
+    contradict_path = _make_proven_cdm_auto_state(
         tables_override={
             "daily_course_record": [
                 {
@@ -1120,7 +1185,7 @@ async def test_s21_contradictory_clinical_narrative_and_cross_visit_bleed_fail_c
         assert pub_cpath[rid]["status"] == "data_gap", (rid, pub_cpath[rid])
 
     # (c) 跨就诊 visit_id 混入医嘱 -> 7 条全部硬阻断 data_gap。
-    cross_visit = _make_cdm_auto_state(
+    cross_visit = _make_proven_cdm_auto_state(
         orders=[
             {
                 "institute_id": CDM_IDENTITY[0],
@@ -1136,6 +1201,262 @@ async def test_s21_contradictory_clinical_narrative_and_cross_visit_bleed_fail_c
     pub_cv, _ = await _run_cdm_auto_rules(cross_visit, rule_ids=ALL_SEVEN_RULES, llm_client=_FailIfCalledLLM())
     for rid in ALL_SEVEN_RULES:
         assert pub_cv[rid]["status"] == "data_gap", (rid, pub_cv[rid])
+
+
+# =============================================================================
+# R2 永久回归：Codex 独立复审 3 类根因反例 + 阳性/阴性对照（均 0 LLM 调用）
+# =============================================================================
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "discharge_text",
+    [
+        "入院后在全麻下行腹腔镜胆囊切除术，手术顺利。",
+        "既往体健，入院后在全麻下行腹腔镜胆囊切除术，手术顺利。",
+        "本次住院已完成腹腔镜胆囊切除术。",
+        "既往否认手术史，入院后行腹腔镜胆囊切除术。",
+        "既往2018年外院行阑尾切除术，本次住院已完成胆囊切除术。",
+        "2026年10月3日行腹腔镜胆囊切除术。",
+        "既往行胆囊切除术，术后切口渗液。",
+        "否认高血压病史，今日已完成手术治疗。",
+        "拟择期行胆囊切除术，后急诊完成腹腔镜胆囊切除术。",
+    ],
+)
+async def test_r2_01_codex_periop_clause_scope_blocks_false_na_even_under_proven_coverage(
+    discharge_text: str,
+):
+    state = _make_proven_cdm_auto_state(
+        tables_override={
+            "discharge_record": [
+                {
+                    "document_id": "dis-r2-periop",
+                    "document_title": "出院记录",
+                    "record_time": "2026-10-08 10:00:00",
+                    "discharge_time": "2026-10-08 10:00:00",
+                    "discharge_condition": "好转",
+                    "discharge_order": "门诊随诊。",
+                    "record_content": discharge_text,
+                }
+            ]
+        }
+    )
+    published, calls = await _run_cdm_auto_rules(state, llm_client=_FailIfCalledLLM())
+    assert calls == 0
+    for rid in ALL_SEVEN_RULES:
+        assert published[rid]["status"] == "data_gap", (discharge_text, rid, published[rid])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "safe_discharge_text",
+    [
+        "既往史：2018年外院行阑尾切除术。本次住院未行手术治疗，予内科保守治疗好转出院。",
+        "否认高血压、糖尿病、手术外伤史。入院后未行手术。",
+        "患者无手术指征，暂不行手术治疗，予对症支持治疗后好转出院。",
+        "拟择期行胆囊切除术，患者拒绝手术，遂内科保守治疗出院。",
+        "查体：双侧病理反射未引出，病理征阴性。入院后予抗感染治疗好转出院。",
+    ],
+)
+async def test_r2_01_negative_controls_under_proven_coverage_not_overblocked(
+    safe_discharge_text: str,
+):
+    state = _make_proven_cdm_auto_state(
+        tables_override={
+            "discharge_record": [
+                {
+                    "document_id": "dis-r2-safe",
+                    "document_title": "出院记录",
+                    "record_time": "2026-10-08 10:00:00",
+                    "discharge_time": "2026-10-08 10:00:00",
+                    "discharge_condition": "好转",
+                    "discharge_order": "门诊随诊。",
+                    "record_content": safe_discharge_text,
+                }
+            ]
+        }
+    )
+    published, calls = await _run_cdm_auto_rules(state, llm_client=_FailIfCalledLLM())
+    assert calls == 0
+    for rid in ALL_SEVEN_RULES:
+        assert published[rid]["status"] == "not_applicable", (safe_discharge_text, rid, published[rid])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "label,tables_override",
+    [
+        (
+            "record_content_path",
+            {
+                "discharge_record": [
+                    {
+                        "document_id": "dis-p1",
+                        "document_title": "出院记录",
+                        "record_time": "2026-10-08 10:00:00",
+                        "discharge_time": "2026-10-08 10:00:00",
+                        "discharge_condition": "好转",
+                        "discharge_order": "门诊随诊。",
+                        "record_content": "本次已送病理检查，报告待回。",
+                    }
+                ]
+            },
+        ),
+        (
+            "record_content_past_prefix_path",
+            {
+                "discharge_record": [
+                    {
+                        "document_id": "dis-p2",
+                        "document_title": "出院记录",
+                        "record_time": "2026-10-08 10:00:00",
+                        "discharge_time": "2026-10-08 10:00:00",
+                        "discharge_condition": "好转",
+                        "discharge_order": "门诊随诊。",
+                        "record_content": "既往无特殊，本次已送病理检查，报告待回。",
+                    }
+                ]
+            },
+        ),
+        (
+            "treatment_course_only_path",
+            {
+                "discharge_record": [
+                    {
+                        "document_id": "dis-p3",
+                        "document_title": "出院记录",
+                        "record_time": "2026-10-08 10:00:00",
+                        "discharge_time": "2026-10-08 10:00:00",
+                        "discharge_condition": "好转",
+                        "discharge_order": "门诊随诊。",
+                        "record_content": "本次住院经治疗后好转，嘱门诊随访。",
+                        "treatment_course": "本次已送病理检查，报告待回。",
+                    }
+                ]
+            },
+        ),
+        (
+            "endoscopic_histology_pending",
+            {
+                "discharge_record": [
+                    {
+                        "document_id": "dis-p4",
+                        "document_title": "出院记录",
+                        "record_time": "2026-10-08 10:00:00",
+                        "discharge_time": "2026-10-08 10:00:00",
+                        "discharge_condition": "好转",
+                        "discharge_order": "门诊随诊。",
+                        "record_content": "本次胃镜下取胃窦组织送组织学检查，病理待回。",
+                    }
+                ]
+            },
+        ),
+        (
+            "positive_assist_exam_ihc",
+            {
+                "discharge_record": [
+                    {
+                        "document_id": "dis-p5",
+                        "document_title": "出院记录",
+                        "record_time": "2026-10-08 10:00:00",
+                        "discharge_time": "2026-10-08 10:00:00",
+                        "discharge_condition": "好转",
+                        "discharge_order": "门诊随诊。",
+                        "record_content": "本次住院好转出院。",
+                        "positive_assist_exam": "免疫组化结果待回。",
+                    }
+                ]
+            },
+        ),
+        (
+            "discharge_order_path_followup",
+            {
+                "discharge_record": [
+                    {
+                        "document_id": "dis-p6",
+                        "document_title": "出院记录",
+                        "record_time": "2026-10-08 10:00:00",
+                        "discharge_time": "2026-10-08 10:00:00",
+                        "discharge_condition": "好转",
+                        "discharge_order": "1周后门诊查病理结果。",
+                        "record_content": "本次住院好转出院。",
+                    }
+                ]
+            },
+        ),
+        (
+            "exam_item_report_biopsy",
+            {
+                "exam_item_report": [
+                    {
+                        "document_id": "ex-p7",
+                        "document_title": "胃镜报告",
+                        "record_time": "2026-10-04 10:00:00",
+                        "record_content": "胃镜检查完成。",
+                        "exam_findings": "胃窦黏膜糜烂，钳取组织2块送检。",
+                    }
+                ]
+            },
+        ),
+    ],
+)
+async def test_r2_02_codex_pathology_columns_and_broad_clues_block_all_3_path_rules(
+    label: str,
+    tables_override: dict[str, list[dict[str, Any]]],
+):
+    state = _make_proven_cdm_auto_state(tables_override=tables_override)
+    published, calls = await _run_cdm_auto_rules(state, llm_client=_FailIfCalledLLM())
+    assert calls == 0
+    for rid in PATH_RULES:
+        assert published[rid]["status"] == "data_gap", (label, rid, published[rid])
+
+
+@pytest.mark.asyncio
+async def test_r2_03_codex_missing_periop_tables_unproven_coverage_and_metadata_block_all_7():
+    # (a) 即使其他表已证明覆盖，缺失 anesthesia_record 或 surgery_safecheck_record 均同时阻断围术期 4 条与病理 3 条。
+    for missing_tbl in ("anesthesia_record", "surgery_safecheck_record"):
+        st = _make_proven_cdm_auto_state(status_overrides={missing_tbl: "table_missing"})
+        pub, calls = await _run_cdm_auto_rules(st, llm_client=_FailIfCalledLLM())
+        assert calls == 0
+        for rid in ALL_SEVEN_RULES:
+            assert pub[rid]["status"] == "data_gap", (missing_tbl, rid, pub[rid])
+
+    # (b) publication 非 metadata_available（含 metadata_unavailable / metadata_permission_unconfirmed / incomplete）-> 7 条全留 data_gap。
+    for pub_status in (
+        "metadata_unavailable",
+        "metadata_permission_unconfirmed",
+        "metadata_contract_unconfirmed",
+        "incomplete",
+        "partial",
+        "error",
+    ):
+        st = _make_proven_cdm_auto_state(publication_status=pub_status)
+        pub, calls = await _run_cdm_auto_rules(st, llm_client=_FailIfCalledLLM())
+        assert calls == 0
+        for rid in ALL_SEVEN_RULES:
+            assert pub[rid]["status"] == "data_gap", (pub_status, rid, pub[rid])
+
+    # (c) 任意单张围术期表或病理表处于 empty_unconfirmed / coverage=unknown / can_judge=False -> 阻断对应及关联规则。
+    st_unconfirmed_anes = _make_proven_cdm_auto_state()
+    st_unconfirmed_anes["automatic_material"]["sources"]["anesthesia_record"]["status"] = "empty_unconfirmed"
+    pub_ua, _ = await _run_cdm_auto_rules(st_unconfirmed_anes, llm_client=_FailIfCalledLLM())
+    for rid in ALL_SEVEN_RULES:
+        assert pub_ua[rid]["status"] == "data_gap", (rid, pub_ua[rid])
+
+    # (d) inpat_nondrug_order 自身 coverage=unknown / can_judge=False -> 7 条全留 data_gap（无关医嘱不能冒充未发生证明）。
+    st_unknown_orders = _make_proven_cdm_auto_state(coverage_overrides={"inpat_nondrug_order": "unknown"})
+    st_unknown_orders["automatic_material"]["sources"]["inpat_nondrug_order"]["can_judge_clinical_absence"] = False
+    pub_uo, _ = await _run_cdm_auto_rules(st_unknown_orders, llm_client=_FailIfCalledLLM())
+    for rid in ALL_SEVEN_RULES:
+        assert pub_uo[rid]["status"] == "data_gap", (rid, pub_uo[rid])
+
+    # (e) 出院记录正文/诊疗经过栏目不可用 -> 7 条保守保留 data_gap。
+    st_missing_dis_cols = _make_proven_cdm_auto_state(
+        columns_override={"discharge_record": (*KEYS, "document_id", "document_title", "record_time")}
+    )
+    pub_mc, _ = await _run_cdm_auto_rules(st_missing_dis_cols, llm_client=_FailIfCalledLLM())
+    for rid in ALL_SEVEN_RULES:
+        assert pub_mc[rid]["status"] == "data_gap", (rid, pub_mc[rid])
 
 
 # =============================================================================
