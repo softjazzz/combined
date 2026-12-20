@@ -168,18 +168,51 @@ _CDM_AUTO_NON_LOCAL_ANESTHESIA_ORDER_RE = re.compile(
 )
 _CDM_AUTO_SENTENCE_SPLIT_RE = re.compile(r"[。；;！？!?\r\n]+")
 _CDM_AUTO_SUBCLAUSE_SPLIT_RE = re.compile(r"[，,]+")
-_CDM_AUTO_PERIOP_MENTION_RE = re.compile(
+# 仅保留非局麻、围术期阶段、入路及泛称“手术”；不再穷举具体术式后缀，具体术式改由结构化 `...术` 与目录过滤识别。
+_CDM_AUTO_PERIOP_CORE_STAGE_RE = re.compile(
     r"(?:"
     r"全身麻醉|全麻|椎管内麻醉|腰硬联合|硬膜外麻醉|蛛网膜下腔|腰麻|神经阻滞|静脉麻醉|复合麻醉|"
     r"气管插管麻醉|插管麻醉|麻醉满意|麻醉平稳|麻醉效果|麻醉复苏|麻醉恢复|麻醉科|"
     r"无痛胃镜|无痛肠镜|无痛胃肠镜|无痛纤维支气管镜|"
     r"手术顺利|手术过程|手术经过|术毕|安返病房|术中|术后|手术室|手术切口|切口敷料|拆线|拔除引流管|"
-    r"切除术|修补术|成形术|重建术|置换术|内固定术|复位术|外固定术|固定术|清创术|清创缝合术|"
-    r"探查术|松解术|吻合术|造瘘术|造口术|摘除术|剥离术|根治术|姑息术|减压术|融合术|"
-    r"取石术|碎石术|支架植入术|介入术|消融术|栓塞术|封堵术|造影术|引流术|剖宫产术|剖腹产术|"
-    r"截肢术|植皮术|扩创术|缝合术|"
     r"开腹|剖腹|开胸|开颅|腹腔镜下|胸腔镜下|关节镜下|宫腔镜下|手术"
     r")"
+)
+_CDM_AUTO_GENERIC_SHU_CANDIDATE_RE = re.compile(
+    r"([A-Za-z0-9\u4e00-\u9fff]{1,24}术)(?![后中毕区野前])"
+)
+_CDM_AUTO_SHU_LEADIN_STRIP_RE = re.compile(
+    r"^.*?(?:本次住院|本次|此次|本院|我院|入院后|住院期间|今日|昨日|急诊|"
+    r"已行|已完成|已实施|实施|完成|予以|接受|行|取消|已取消|撤销|已撤销|暂缓|拒绝|拟择期行|拟行|未行|未做|未实施|无|否认|在.{0,8}下)"
+)
+_CDM_AUTO_NON_MEDICAL_SHU_SUFFIXES = (
+    "技术",
+    "学术",
+    "艺术",
+    "医术",
+    "算术",
+    "美术",
+    "武术",
+    "魔术",
+    "战术",
+    "话术",
+    "骗术",
+    "法术",
+    "权术",
+    "巫术",
+    "剑术",
+    "箭术",
+    "马术",
+    "柔术",
+    "忍术",
+    "幻术",
+    "不术",
+)
+# 捕捉省略“术”字的本次已实施侵入式手术描述（不误伤内科保守治疗、检验检查或普通雾化操作）。
+_CDM_AUTO_PERFORMED_INVASIVE_NO_SHU_RE = re.compile(
+    r"(?:已行|已完成|已实施|急诊行|(?:入院后|本次住院|本次|此次|我院|本院|于[^，,。；;]{0,10})(?:在[^，,。；;]{0,10}下)?(?:行|完成|实施))"
+    r"[^，,。；;]{0,16}"
+    r"(?:切除|移植|植入|置换|搭桥|造瘘|造口|封堵|消融|栓塞|取栓|切开|内固定|复位|探查|剥离|剥脱|吻合|分流|套扎|电切|切割|支架)"
 )
 _CDM_AUTO_PERIOP_AFFIRMATIVE_ACTIVE_RE = re.compile(
     r"(?:"
@@ -193,12 +226,12 @@ _CDM_AUTO_PERIOP_CURRENT_VISIT_MARKER_RE = re.compile(
 )
 _CDM_AUTO_PERIOP_LOCAL_NEGATION_SPAN_RE = re.compile(
     r"(?:"
-    r"(?:无|否认|未见|未行|未做|未实施|未接受|拒绝|暂不行|暂不考虑|暂不|不考虑|无需|无明显|无明确|非)"
-    r"(?:明显|明确|特殊|外科|相关|择期|急诊|进一步)?(?:外伤及?|外伤、?)?"
-    r"(?:手术治疗|手术指征|手术外伤史|外伤手术史|手术史|手术|麻醉史|麻醉)|"
+    r"(?:无|否认|未见|未行|未做|未实施|未接受|拒绝|暂不行|暂不考虑|暂不|不考虑|无需|无明显|无明确|非|取消|已取消|撤销|已撤销|暂缓|中止)"
+    r"(?:明显|明确|特殊|外科|相关|择期|急诊|进一步|本次|原拟)?(?:外伤及?|外伤、?)?"
+    r"(?:手术治疗|手术指征|手术外伤史|外伤手术史|手术史|手术|麻醉史|麻醉|[A-Za-z0-9\u4e00-\u9fff]{1,22}术)|"
     r"(?:无|否认)[^，,。；;]{0,18}(?:手术外伤史|外伤手术史|手术史|麻醉史)|"
-    r"(?:拟择期|择期拟|建议择期|建议必要时|必要时)(?:行)?[^，,。；;]{0,16}"
-    r"(?:手术|切除术|修补术|成形术|置换术|内固定术|复位术|探查术|松解术|吻合术|取石术|引流术|介入术)|"
+    r"(?:拟择期|择期拟|建议择期|建议必要时|必要时)(?:行)?[^，,。；;]{0,22}"
+    r"(?:手术|[A-Za-z0-9\u4e00-\u9fff]{1,22}术)|"
     r"陈旧性(?:手术)?瘢痕"
     r")"
 )
@@ -548,16 +581,109 @@ def _cdm_auto_row_identity_matches(
     return True
 
 
+def _cdm_auto_primary_or_daily_manifest_has_blocker(
+    state: Mapping[str, Any],
+    materials: Any,
+    table_names: Sequence[str],
+) -> bool:
+    """检查四类主文书投影与日常投影中是否存在版本歧义（HELD/未发布/待核/冲突）阻断。"""
+    from ..automatic_material_scope import bound_scope
+
+    manifest = state.get("primary_material_manifest")
+    if isinstance(manifest, Mapping):
+        for item in manifest.get("items") or ():
+            if not isinstance(item, Mapping):
+                continue
+            if item.get("document_type") not in table_names:
+                continue
+            reason = str(item.get("selection_reason") or "").strip().upper()
+            st = str(item.get("state") or "").strip().upper()
+            if (
+                item.get("selected_version") is None
+                or reason == "HELD"
+                or st in {"HELD", "CONTENT_CONFLICT", "ASSOCIATION_AMBIGUOUS", "PENDING_RECONCILIATION"}
+            ):
+                return True
+        cov_map = manifest.get("coverage")
+        if isinstance(cov_map, Mapping):
+            for tbl in table_names:
+                cov = cov_map.get(tbl)
+                if isinstance(cov, Mapping):
+                    cov_val = str(cov.get("coverage") or "").strip().upper()
+                    if (
+                        cov_val in {"OBSERVED_WITH_HELD_UNPUBLISHED", "UNCONFIRMED"}
+                        or cov.get("held_unpublished")
+                    ):
+                        return True
+
+    daily_manifest = state.get("daily_material_manifest")
+    if isinstance(daily_manifest, Mapping) and "daily_course_record" in table_names:
+        if daily_manifest.get("fresh") is not True:
+            return True
+        if str(daily_manifest.get("state") or "").strip().upper() in {
+            "PENDING_RECONCILIATION",
+            "CONTENT_CONFLICT",
+        }:
+            return True
+
+    for tbl in table_names:
+        b_scope = bound_scope(tbl, materials)
+        if isinstance(b_scope, Mapping) and str(b_scope.get("status") or "").strip().lower() in {
+            "held",
+            "version_review",
+        }:
+            return True
+    return False
+
+
+def _cdm_auto_extract_procedure_core(raw_candidate: str) -> str:
+    core = raw_candidate.strip()
+    while True:
+        trimmed = _CDM_AUTO_SHU_LEADIN_STRIP_RE.sub("", core, count=1).strip()
+        if not trimmed or trimmed == core or not trimmed.endswith("术") or len(trimmed) < 2:
+            break
+        core = trimmed
+    return core
+
+
+def _cdm_auto_has_generic_shu_procedure_clue(subclause: str) -> bool:
+    """结构化识别任意 `...术` 临床操作/术式，不依赖有限词表；仅排除普通非医学词与目录确认的非手术操作。"""
+    for match in _CDM_AUTO_GENERIC_SHU_CANDIDATE_RE.finditer(subclause):
+        raw = match.group(1)
+        if len(raw) < 2:
+            continue
+        if any(raw.endswith(suffix) for suffix in _CDM_AUTO_NON_MEDICAL_SHU_SUFFIXES):
+            continue
+        core = _cdm_auto_extract_procedure_core(raw)
+        if len(core) < 2 or any(core.endswith(suffix) for suffix in _CDM_AUTO_NON_MEDICAL_SHU_SUFFIXES):
+            continue
+        if core == "手术":
+            return True
+        catalog = classify_surgery_procedure(name=core)
+        if catalog is not None and not catalog.is_surgery:
+            continue
+        return True
+    return False
+
+
+def _cdm_auto_subclause_has_periop_clue(subclause: str) -> bool:
+    return bool(
+        _CDM_AUTO_PERIOP_CORE_STAGE_RE.search(subclause)
+        or _cdm_auto_has_generic_shu_procedure_clue(subclause)
+        or _CDM_AUTO_PERFORMED_INVASIVE_NO_SHU_RE.search(subclause)
+    )
+
+
 def _cdm_auto_subclause_is_exempt_periop_mention(
     subclause: str,
     *,
     field_name: str = "",
 ) -> bool:
-    """严格限定局部否定与既往史作用范围；共存或归属不明一律返回 False（不豁免）。"""
-    # 1. 仅当无任何肯定实施/麻醉/术中术后信号，且移除局部否定/计划/陈旧瘢痕后不再残留手术/麻醉提及时方可豁免。
+    """严格限定局部否定、取消、计划与既往史作用范围；共存或归属不明一律返回 False（不豁免）。"""
+    # 1. 仅当无任何肯定实施/麻醉/术中术后信号，且移除局部否定/取消/计划/陈旧瘢痕后不再残留手术/操作提及时方可豁免。
     if not _CDM_AUTO_PERIOP_AFFIRMATIVE_ACTIVE_RE.search(subclause):
         residual = _CDM_AUTO_PERIOP_LOCAL_NEGATION_SPAN_RE.sub("", subclause)
-        if not _CDM_AUTO_PERIOP_MENTION_RE.search(residual):
+        if not _cdm_auto_subclause_has_periop_clue(residual):
             return True
 
     # 2. 既往史豁免仅作用于同一分句开头具备明确既往锚点、无任何本次就诊/围术期活动词且非本次诊疗经过栏目的情形。
@@ -577,13 +703,13 @@ def _cdm_auto_has_perioperative_narrative_clue(
     *,
     field_name: str = "",
 ) -> bool:
-    """分句级扫描围术期/非局麻线索；禁止跨分句用既往史或否认词屏蔽本次手术事实。"""
+    """分句级结构化扫描围术期/非局麻线索；不穷举术式词表，禁止跨分句屏蔽本次手术事实。"""
     for raw_sentence in _CDM_AUTO_SENTENCE_SPLIT_RE.split(text):
         for raw_subclause in _CDM_AUTO_SUBCLAUSE_SPLIT_RE.split(raw_sentence):
             subclause = _clean_text(raw_subclause)
             if not subclause:
                 continue
-            if not _CDM_AUTO_PERIOP_MENTION_RE.search(subclause):
+            if not _cdm_auto_subclause_has_periop_clue(subclause):
                 continue
             if _cdm_auto_subclause_is_exempt_periop_mention(
                 subclause, field_name=field_name
@@ -646,6 +772,10 @@ def _assess_cdm_auto_perioperative_absence(
     ):
         return False, False, binding
     if not _cdm_auto_publication_verified(automatic):
+        return False, False, binding
+    if _cdm_auto_primary_or_daily_manifest_has_blocker(
+        state, materials, (*_CDM_AUTO_PERIOP_EMPTY_TABLES, "daily_course_record")
+    ):
         return False, False, binding
 
     identity = state.get("identity")
@@ -870,6 +1000,10 @@ def _cdm_auto_periop_guard_recheck() -> bool:
     if not isinstance(automatic, Mapping) or automatic.get("protocol") != CDM_AUTO_PROTOCOL:
         return True
     if not _cdm_auto_publication_verified(automatic):
+        return False
+    if _cdm_auto_primary_or_daily_manifest_has_blocker(
+        state, None, (*_CDM_AUTO_PERIOP_EMPTY_TABLES, "daily_course_record")
+    ):
         return False
     sources = automatic.get("sources")
     tables = state.get("tables")

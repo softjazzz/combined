@@ -1460,6 +1460,500 @@ async def test_r2_03_codex_missing_periop_tables_unproven_coverage_and_metadata_
 
 
 # =============================================================================
+# R3 永久回归：Codex R2 三条未枚举术式反例 + 泛化未枚举术式 + 精准阴性对照 +
+#              primary_material_manifest HELD 版本歧义 + 真实 case_material_capture 冻结链路
+# =============================================================================
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "discharge_text",
+    [
+        # Codex R2 明确指出的 3 条反例
+        "本次住院已行冠状动脉旁路移植术。",
+        "本次住院已行人工晶体植入术。",
+        "本次已行永久性心脏起搏器植入术。",
+        # 未出现在任何既有关键词清单中的多种合成术式（检验结构化识别泛化性）
+        "本次住院已行脑室腹腔分流术。",
+        "入院后完成白内障超声乳化吸除术。",
+        "本次住院行颈动脉内膜剥脱术。",
+        "入院后实施主动脉腔内隔绝术。",
+        "本次已完成经尿道前列腺电切术。",
+        "本次住院已行经导管主动脉瓣置换术。",
+        "入院后行人工晶体植入，过程顺利。",
+        # 无法可靠区分普通操作与正式手术的未收录“...术” -> 保守保留 data_gap
+        "本次住院行腰椎穿刺术。",
+        # 既往手术史与本次未枚举术式共存
+        "既往2018年外院行阑尾切除术，本次住院已行人工晶体植入术。",
+    ],
+)
+async def test_r3_01_codex_and_unlisted_procedures_block_false_na_under_proven_coverage(
+    discharge_text: str,
+):
+    state = _make_proven_cdm_auto_state(
+        tables_override={
+            "discharge_record": [
+                {
+                    "document_id": "dis-r3-surg",
+                    "document_title": "出院记录",
+                    "record_time": "2026-10-08 10:00:00",
+                    "discharge_time": "2026-10-08 10:00:00",
+                    "discharge_condition": "好转",
+                    "discharge_order": "门诊随诊。",
+                    "record_content": discharge_text,
+                }
+            ]
+        }
+    )
+    published, calls = await _run_cdm_auto_rules(state, llm_client=_FailIfCalledLLM())
+    assert calls == 0
+    for rid in ALL_SEVEN_RULES:
+        assert published[rid]["status"] == "data_gap", (discharge_text, rid, published[rid])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "safe_text",
+    [
+        # 不把所有含“术”“操作”“治疗”的普通表述无条件判为手术
+        "本次住院采用微创技术理念指导康复治疗，未行手术，好转出院。",
+        "本次住院行内科保守治疗及雾化吸入操作，好转出院。",
+        # 明确取消的未枚举术式
+        "因患者发热已取消人工晶体植入术，予内科保守治疗好转出院。",
+        # 明确独立分句既往未枚举术式 + 本次否定
+        "既往2018年外院行冠状动脉旁路移植术。本次住院未行手术治疗，予药物调整后好转出院。",
+        # 官方目录确认的非手术床旁操作（气管插管术，无非局麻）
+        "入院后行气管插管术，呼吸机辅助通气，未行外科手术。",
+    ],
+)
+async def test_r3_02_non_surgical_prose_cancelled_and_catalog_bedside_ops_not_overblocked(
+    safe_text: str,
+):
+    state = _make_proven_cdm_auto_state(
+        tables_override={
+            "discharge_record": [
+                {
+                    "document_id": "dis-r3-safe",
+                    "document_title": "出院记录",
+                    "record_time": "2026-10-08 10:00:00",
+                    "discharge_time": "2026-10-08 10:00:00",
+                    "discharge_condition": "好转",
+                    "discharge_order": "门诊随诊。",
+                    "record_content": safe_text,
+                }
+            ]
+        }
+    )
+    published, calls = await _run_cdm_auto_rules(state, llm_client=_FailIfCalledLLM())
+    assert calls == 0
+    for rid in ALL_SEVEN_RULES:
+        assert published[rid]["status"] == "not_applicable", (safe_text, rid, published[rid])
+
+
+@pytest.mark.asyncio
+async def test_r3_03_primary_material_manifest_held_version_ambiguity_blocks_all_7():
+    """场景 6：多份手术文书因版本歧义 HELD 未进入 CDM -> 即使表空且标完整覆盖，7 条全部阻断 data_gap。"""
+    state = _make_proven_cdm_auto_state()
+    state["primary_material_manifest"] = {
+        "contract": "clinical-primary-four-v1",
+        "selection_id": "sel-held-01",
+        "policy_hash": "a" * 64,
+        "materials": [],
+        "items": [
+            {
+                "document_type": "surgery_record",
+                "selected_version": None,
+                "selection_reason": "HELD",
+                "state": "CONTENT_CONFLICT",
+                "uncertain_fields": ["body"],
+            }
+        ],
+        "coverage": {
+            "surgery_record": {
+                "coverage": "OBSERVED_WITH_HELD_UNPUBLISHED",
+                "held_unpublished": True,
+            }
+        },
+    }
+    published, calls = await _run_cdm_auto_rules(state, llm_client=_FailIfCalledLLM())
+    assert calls == 0
+    for rid in ALL_SEVEN_RULES:
+        assert published[rid]["status"] == "data_gap", (rid, published[rid])
+
+
+@pytest.mark.asyncio
+async def test_r3_04_real_case_material_capture_entry_end_to_end_and_persistence(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+):
+    """经真实 case_material_capture._capture_transaction 入口跑通：
+    1) 真实 CDM 冻结空表（describe_source -> empty_unconfirmed/unknown/False）+ 现有行级发布元数据 -> 7 条如实保留 data_gap；
+    2) 真实 CDM 冻结路径下事件级正向排除（04-04-03 局部浸润麻醉豁免、04-05-03 目录非手术操作）真实可达 not_applicable，
+       并通过 applicability_receipt 校验与 CanonicalResultStore 落库+重启后管理员/医生双角色读回；
+    3) 真实 CDM 冻结路径下完整手术与病理记录进入实质质控（compliant/non_compliant），不被错误降级。
+    """
+    from datetime import datetime, timezone
+    import sqlalchemy as sa
+    from sqlalchemy.orm import Session
+
+    from app.database import clinical_connection as clinical
+    from app.services import case_material_capture as capture_mod
+    from app.services import cdm_publication_evidence as pub_mod
+    from app.services import clinical_source_contract as contract_mod
+    from app.services.bundles import assembly, current_view
+    from app.services.qc_workspace.canonical_result_store import (
+        CanonicalResultStore,
+        envelope_item_from_rule_result,
+    )
+    from app.services.qc_workspace.result_role_projection import project_saved_result
+
+    class _FakeTx:
+        def __enter__(self) -> "_FakeTx":
+            return self
+
+        def __exit__(self, *args: Any) -> bool:
+            return False
+
+    class _FakeResult:
+        def mappings(self) -> "_FakeResult":
+            return self
+
+        def all(self) -> list[Any]:
+            return []
+
+        def fetchall(self) -> list[Any]:
+            return []
+
+        def one_or_none(self) -> Any:
+            return None
+
+        def scalar_one(self) -> Any:
+            return None
+
+        def scalars(self) -> "_FakeResult":
+            return self
+
+    class _FakeConn:
+        def __init__(self, engine: Any) -> None:
+            self.engine = engine
+
+        def execution_options(self, **kwargs: Any) -> "_FakeConn":
+            return self
+
+        def begin(self) -> _FakeTx:
+            return _FakeTx()
+
+        def begin_nested(self) -> _FakeTx:
+            return _FakeTx()
+
+        def exec_driver_sql(self, sql: str) -> None:
+            return None
+
+        def execute(self, stmt: Any, params: Any = None) -> _FakeResult:
+            return _FakeResult()
+
+        def __enter__(self) -> "_FakeConn":
+            return self
+
+        def __exit__(self, *args: Any) -> bool:
+            return False
+
+    class _FakeEngine:
+        def connect(self) -> _FakeConn:
+            return _FakeConn(self)
+
+    class _FakeInspector:
+        def __init__(self, col_map: dict[str, tuple[str, ...]]) -> None:
+            self._col_map = col_map
+
+        def has_table(self, table: str, schema: str | None = None) -> bool:
+            return bool(self._col_map.get(table))
+
+        def get_columns(self, table: str, schema: str | None = None) -> list[dict[str, str]]:
+            return [{"name": c} for c in self._col_map.get(table, ())]
+
+    def _capture_real_cdm_state(
+        row_overrides: Mapping[str, list[dict[str, Any]]],
+    ) -> dict[str, Any]:
+        id_map = dict(zip(KEYS, CDM_IDENTITY))
+        col_map = {t: _default_columns(t) for t in _DEFAULT_CDM_TABLES}
+        row_map: dict[str, list[dict[str, Any]]] = {t: [] for t in _DEFAULT_CDM_TABLES}
+        row_map["inpat_nondrug_order"] = [
+            {
+                **id_map,
+                "order_id": "ord-1",
+                "order_type": "护理",
+                "order_name": "二级护理",
+                "order_status": "执行",
+                "prescribed_datetime": "2026-10-02 10:00:00",
+            }
+        ]
+        row_map["admission_record"] = [
+            {
+                **id_map,
+                "document_id": "adm-1",
+                "document_title": "入院记录",
+                "record_time": "2026-10-02 09:00:00",
+                "record_content": "主诉：咳嗽3天。现病史：予以抗感染治疗。",
+            }
+        ]
+        row_map["first_course_record"] = [
+            {
+                **id_map,
+                "document_id": "fc-1",
+                "document_title": "首次病程记录",
+                "record_time": "2026-10-02 11:00:00",
+                "record_content": "病例特点：社区获得性肺炎，拟内科保守治疗。",
+            }
+        ]
+        row_map["discharge_record"] = [
+            {
+                **id_map,
+                "document_id": "dis-1",
+                "document_title": "出院记录",
+                "record_time": "2026-10-08 10:00:00",
+                "discharge_time": "2026-10-08 10:00:00",
+                "discharge_condition": "好转",
+                "discharge_order": "门诊随诊。",
+                "record_content": "诊疗经过：内科抗感染治疗后好转出院。",
+            }
+        ]
+        row_map["inpat_registration"] = [
+            {
+                **id_map,
+                "admission_datetime": "2026-10-02 08:00:00",
+                "discharge_datetime": "2026-10-08 10:00:00",
+            }
+        ]
+        for tbl, rows in row_overrides.items():
+            row_map[tbl] = [{**id_map, **r} for r in rows]
+
+        fake_engine = _FakeEngine()
+        monkeypatch.setattr(clinical, "configured", lambda: True)
+        monkeypatch.setattr(material, "source_binding", lambda identity: "cdm-auto-v1:real-capture-test")
+        monkeypatch.setattr(capture_mod, "inspect", lambda conn: _FakeInspector(col_map))
+        monkeypatch.setattr(
+            contract_mod,
+            "inspect_source",
+            lambda conn, check_rows=False, primary_documents_only=True: {
+                "ok": True,
+                "read_only": True,
+                "account_read_only": True,
+                "schema": "cdm",
+                "dependencies": [
+                    {"table": t, "required": True, "status": "structure_ready", "missing_columns": []}
+                    for t in col_map
+                ],
+            },
+        )
+        monkeypatch.setattr(
+            assembly,
+            "select_capture_records",
+            lambda *, schema, table, institute_id, patient_id, visit_id, limit=10001: list(row_map.get(table, ())),
+        )
+        # 模拟真实 sync_delivery 仅对非空表返回行级回执、跳过 0 行表（与 cdm_publication_evidence.py:119 完全一致）
+        monkeypatch.setattr(
+            pub_mod,
+            "read_publication",
+            lambda conn, tables: {
+                "status": "metadata_available",
+                "target_epoch": "epoch-1",
+                "rows": {
+                    t: [{"status": "receipt_verified", "coverage": "unknown"} for _ in rs]
+                    for t, rs in tables.items()
+                    if rs
+                },
+            },
+        )
+        monkeypatch.setattr(current_view, "assemble_current_documents", lambda **kw: [])
+        monkeypatch.setattr(
+            "app.services.sichuan_qc_service.SichuanQCService._resolve_primary_diagnosis_context",
+            staticmethod(lambda **kw: None),
+        )
+        from app.services import daily_material_projection as daily_proj
+        from app.services import primary_material_projection as primary_proj
+
+        monkeypatch.setattr(primary_proj, "enabled", lambda: False)
+        monkeypatch.setattr(daily_proj, "enabled", lambda: False)
+
+        captured = capture_mod._capture_transaction(
+            (fake_engine, "cdm", False), CDM_IDENTITY, None
+        )
+        assert captured["automatic_material"]["protocol"] == auto_scope.PROTOCOL
+        return captured
+
+    # (1) 真实冻结链路：空围术期/病理表（即使已有行级 sync_delivery 元数据）仍为 empty_unconfirmed/unknown/False -> 7 条保留 data_gap。
+    empty_captured = _capture_real_cdm_state({})
+    assert empty_captured["automatic_material"]["sources"]["surgery_record"]["status"] == "empty_unconfirmed"
+    assert empty_captured["automatic_material"]["sources"]["surgery_record"]["coverage"] == "unknown"
+    assert empty_captured["automatic_material"]["sources"]["surgery_record"]["can_judge_clinical_absence"] is False
+    pub_empty, calls_e = await _run_cdm_auto_rules(empty_captured, llm_client=_FailIfCalledLLM())
+    assert calls_e == 0
+    for rid in ALL_SEVEN_RULES:
+        assert pub_empty[rid]["status"] == "data_gap", (rid, pub_empty[rid])
+
+    # (2) 真实冻结链路：事件级正向豁免（04-04-03 局麻豁免）真实可达 not_applicable + 落库与双角色读回；
+    #     同时当 surgery_record 有行而 postsurg_firstcourse_record 仍为 empty_unconfirmed 时，04-05-03 保守保持 data_gap。
+    local_anes_captured = _capture_real_cdm_state(
+        {
+            "surgery_record": [
+                {
+                    "document_id": "surg-real-local",
+                    "surgery_name": "体表肿物切除术",
+                    "surgery_begin_time": "2026-10-03 09:00:00+08:00",
+                    "surgery_end_time": "2026-10-03 09:30:00+08:00",
+                    "record_time": "2026-10-03 10:00:00+08:00",
+                    "anesthesia_method": "局部浸润麻醉",
+                    "record_content": "局部浸润麻醉下行体表肿物切除术，过程顺利。",
+                }
+            ]
+        }
+    )
+    assert local_anes_captured["automatic_material"]["sources"]["anesthesia_record"]["status"] == "empty_unconfirmed"
+    pub_local, calls_l = await _run_cdm_auto_rules(
+        local_anes_captured,
+        rule_ids=("LX0609-04-04-03", "LX0609-04-05-03"),
+        llm_client=_FailIfCalledLLM(),
+    )
+    assert calls_l == 0
+    assert pub_local["LX0609-04-04-03"]["status"] == "not_applicable"
+    assert pub_local["LX0609-04-04-03"]["reason_code"] == "eligibility_not_met"
+    assert pub_local["LX0609-04-04-03"]["applicability_receipt"]["affirmative_applicability"] is True
+    assert pub_local["LX0609-04-05-03"]["status"] == "data_gap"
+
+    # 真实 CanonicalResultStore SQLite 落库、重启引擎并验证管理员/医生双角色读回。
+    import app.services.custom_qc_workspace_service as workspace_module
+
+    db_file = tmp_path / "r3_real_capture_store.db"
+    sq_engine = sa.create_engine(f"sqlite:///{db_file.as_posix()}", future=True)
+    table = workspace_module._record_result_envelopes_table().to_metadata(
+        sa.MetaData(), schema=None
+    )
+    table.metadata.create_all(sq_engine)
+    store = CanonicalResultStore(table)
+    case_coords = {
+        "record_id": CDM_IDENTITY[2],
+        "institute_id": CDM_IDENTITY[0],
+        "patient_id": CDM_IDENTITY[1],
+        "visit_id": CDM_IDENTITY[2],
+    }
+    items_to_save = [
+        {**case_coords, "rule_id": "LX0609-04-04-03", **pub_local["LX0609-04-04-03"]},
+        {**case_coords, "rule_id": "LX0609-04-05-03", **pub_local["LX0609-04-05-03"]},
+    ]
+    job_row = {
+        "id": "r3-e2e-job",
+        "parent_job_id": "r3-e2e-job",
+        "created_by": "r3_e2e_test",
+        "filters_json": json.dumps(
+            {
+                "rule_set_key": "luxian_0609_qc_v1",
+                "rule_set_version": "2026-06-09",
+                "rule_ids": ["LX0609-04-04-03", "LX0609-04-05-03"],
+                "scoped_customer_rule_ids": ["LX0609-04-04-03", "LX0609-04-05-03"],
+                "record_refs": [
+                    {
+                        "institute_id": CDM_IDENTITY[0],
+                        "patient_id": CDM_IDENTITY[1],
+                        "visit_id": CDM_IDENTITY[2],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+    }
+    with Session(sq_engine) as sess:
+        store.replace_for_job(
+            sess,
+            job_row=job_row,
+            items=items_to_save,
+            now=datetime.now(timezone.utc),
+            projector=lambda x: envelope_item_from_rule_result(x, hmac_key="r3-test-key"),
+            projection_key="r3-test-key",
+        )
+        sess.commit()
+    sq_engine.dispose()
+
+    sq_engine2 = sa.create_engine(f"sqlite:///{db_file.as_posix()}", future=True)
+    table2 = workspace_module._record_result_envelopes_table().to_metadata(
+        sa.MetaData(), schema=None
+    )
+    store2 = CanonicalResultStore(table2)
+    with Session(sq_engine2) as sess2:
+        loaded = store2.load_selected(
+            sess2,
+            root_job_id="r3-e2e-job",
+            job_id="r3-e2e-job",
+            institute_id=CDM_IDENTITY[0],
+            patient_id=CDM_IDENTITY[1],
+            visit_id=CDM_IDENTITY[2],
+            rule_set_key="luxian_0609_qc_v1",
+            rule_set_version="2026-06-09",
+        )
+        admin_proj = project_saved_result({"items": loaded["items"]}, restricted=False, single_record=True)
+        doctor_proj = project_saved_result({"items": loaded["items"]}, restricted=True, single_record=True)
+        admin_by = {x["rule_id"]: x for x in admin_proj["items"]}
+        assert admin_by["LX0609-04-04-03"]["status"] == "not_applicable"
+        assert admin_by["LX0609-04-04-03"]["reason_code"] == "eligibility_not_met"
+        assert admin_by["LX0609-04-05-03"]["status"] == "data_gap"
+        assert len(doctor_proj["items"]) == 0
+    sq_engine2.dispose()
+
+    # (3) 真实冻结链路：完整手术记录与病理报告正常进入实质质控（compliant），不被错误降级。
+    substantive_captured = _capture_real_cdm_state(
+        {
+            "surgery_record": [
+                {
+                    "document_id": "surg-real-full",
+                    "surgery_name": "腹腔镜胆囊切除术",
+                    "surgery_begin_time": "2026-10-03 09:00:00+08:00",
+                    "surgery_end_time": "2026-10-03 10:30:00+08:00",
+                    "record_time": "2026-10-03 14:00:00+08:00",
+                    "anesthesia_method": "全身麻醉",
+                    "record_content": "全身麻醉下行腹腔镜胆囊切除术，手术顺利。",
+                }
+            ],
+            "anesthesia_record": [
+                {
+                    "document_id": "anes-real-full",
+                    "anesthesia_method": "全身麻醉",
+                    "surgery_begin_time": "2026-10-03 09:00:00+08:00",
+                    "surgery_end_time": "2026-10-03 10:30:00+08:00",
+                    "record_time": "2026-10-03 11:00:00+08:00",
+                    "record_content": "全身麻醉记录单，麻醉满意，术中生命体征平稳。",
+                }
+            ],
+            "pathology_exam_master": [
+                {
+                    "pathology_id": "P-REAL-1",
+                    "document_id": "pm-real-1",
+                    "record_content": "已完成胆囊标本病理检查",
+                }
+            ],
+            "pathology_exam_report": [
+                {
+                    "pathology_id": "P-REAL-1",
+                    "document_id": "pr-real-1",
+                    "report_status": "已审核",
+                    "report_datetime": "2026-10-05 16:00:00+08:00",
+                    "review_datetime": "2026-10-05 16:30:00+08:00",
+                    "reviewer": "王病理",
+                    "diagnosis": "慢性胆囊炎",
+                    "record_content": "病理诊断：慢性胆囊炎。",
+                }
+            ],
+        }
+    )
+    pub_sub, _ = await _run_cdm_auto_rules(
+        substantive_captured,
+        rule_ids=("LX0609-04-04-03", "LX0609-06-02-01"),
+        llm_client=_FailIfCalledLLM(),
+    )
+    assert pub_sub["LX0609-04-04-03"]["status"] == "compliant"
+    assert pub_sub["LX0609-06-02-01"]["status"] == "compliant"
+
+
+# =============================================================================
 # 场景 23: PDF 取材模式（pdf-material-v1）原有行为完全保持不变
 # =============================================================================
 

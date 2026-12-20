@@ -639,6 +639,7 @@ def _assess_cdm_auto_pathology_common(
         _cdm_auto_absence_scope_proven,
         _cdm_auto_available_scope_proven,
         _cdm_auto_has_perioperative_narrative_clue,
+        _cdm_auto_primary_or_daily_manifest_has_blocker,
         _cdm_auto_publication_verified,
         _iter_cdm_auto_clinical_text_fields,
     )
@@ -676,6 +677,10 @@ def _assess_cdm_auto_pathology_common(
     ):
         return False, binding
     if not _cdm_auto_publication_verified(automatic):
+        return False, binding
+    if _cdm_auto_primary_or_daily_manifest_has_blocker(
+        state, materials, (*_SAMPLE_SURGERY_SOURCES, "daily_course_record")
+    ):
         return False, binding
 
     identity = state.get("identity")
@@ -927,6 +932,7 @@ def is_verified_pathology_absence(
     from ..material_review import _SAMPLE_SURGERY_SOURCES, submitted_sample_has_sources
     from .perioperative_trigger_absence import (
         _cdm_auto_absence_scope_proven,
+        _cdm_auto_primary_or_daily_manifest_has_blocker,
         _cdm_auto_publication_verified,
     )
 
@@ -946,6 +952,10 @@ def is_verified_pathology_absence(
     automatic = state.get("automatic_material")
     if isinstance(automatic, Mapping) and automatic.get("protocol") == CDM_AUTO_PROTOCOL:
         if not _cdm_auto_publication_verified(automatic):
+            return False
+        if _cdm_auto_primary_or_daily_manifest_has_blocker(
+            state, materials, (*_SAMPLE_SURGERY_SOURCES, "daily_course_record")
+        ):
             return False
         sources = automatic.get("sources")
         tables = state.get("tables")
