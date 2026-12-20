@@ -123,7 +123,10 @@ def build_export_view(material: ReviewedMaterial, options: ExportOptions) -> Exp
                 if field == "item_name":
                     raw = raw or row.get("item_code")
                 if field == "specimen":
-                    raw = raw or "未注明"
+                    if row.get("specimen_status") == "conflict":
+                        raw = f"{raw}（来源冲突待核）" if raw else "来源冲突（待核）"
+                    else:
+                        raw = raw or "未注明"
                 if field in ("report_time", "prescribed_datetime", "stopped_at", "diagnosis_time", "time"):
                     if field in ("report_time", "prescribed_datetime"):
                         raw = raw or row.get("available_at")
@@ -137,8 +140,36 @@ def build_export_view(material: ReviewedMaterial, options: ExportOptions) -> Exp
     def table(name, caption, columns, widths):
         return table_from_rows(body.get(name) or [], caption, columns, widths)
 
+    def question_lines(*, legacy_style: bool) -> list[str]:
+        lines: list[str] = []
+        for n, (point, issue) in enumerate(zip(body["discussion_points"], body["issues"], strict=True), 1):
+            if issue["point_index"] != n:
+                raise ExportBlocked()
+            if legacy_style:
+                lines.append(f"问题 {n} · {_ORIGINS[point['origin']]}    {narrative(point['text'])}")
+                lines.append("矛盾与难点  " + sentence(issue["conflict"]))
+                lines.extend(f"依据 {i}  {sentence(b)}" for i, b in enumerate(issue["evidence"], 1))
+                if issue.get("ask_departments"):
+                    lines.append("应答科室  " + "、".join(safe(d) for d in issue["ask_departments"]))
+            else:
+                lines.append(f"讨论问题 {n}（{_ORIGINS[point['origin']]}）  {narrative(point['text'])}")
+                lines.append("问题分析与分歧  " + sentence(issue["conflict"]))
+                lines.extend(f"依据 {i}  {sentence(b)}" for i, b in enumerate(issue["evidence"], 1))
+                if issue.get("ask_departments"):
+                    lines.append("拟请应答科室  " + "、".join(safe(d) for d in issue["ask_departments"]))
+        return lines
+
+    def appendix_hints() -> list[str]:
+        hints = ["可能还需讨论 · " + line for line in sentences("extra_hints")]
+        hints.extend(
+            ("用药风险 · " if b.get("applicable") else "用药风险，本例不适用 · ") + sentence(b)
+            for b in (body.get("rule_hints") or [])
+        )
+        return hints
+
     departments = "、".join(safe(d) for d in (body.get("departments") or [])) or "未指定"
-    is_v3 = body.get("schema_version") == "mdt-v3" or "patient_info" in body or "mdt_opinion" in body
+    # 仅以稳定的原始结构版本标志决定导出模板，绝不因历史稿新增 mdt_opinion 而误切换模板导致旧章节丢失。
+    is_v3 = body.get("schema_version") == "mdt-v3" or ("patient_info" in body and "raw_diagnoses" in body)
 
     if is_v3:
         # 新版六部分结构：患者基本情况 / AI病情摘要 / AI诊疗经过 / 当前主要问题及MDT讨论重点 / 原始临床资料 / MDT讨论意见
@@ -175,17 +206,15 @@ def build_export_view(material: ReviewedMaterial, options: ExportOptions) -> Exp
         section("一、患者基本情况", basic_lines, dx_table)
 
         section("二、AI 病情摘要", sentences("summary"))
-        section("三、AI 诊疗经过", sentences("course"))
+        # 治疗经过归纳与诊疗经过统一归入可编辑第三部分，不混入只读第五部分原始临床资料。
+        course_lines = list(sentences("course"))
+        if body.get("treatment"):
+            course_lines.extend("治疗经过  " + line for line in sentences("treatment"))
+        section("三、AI 诊疗经过", course_lines)
 
-        questions = []
-        for n, (point, issue) in enumerate(zip(body["discussion_points"], body["issues"], strict=True), 1):
-            if issue["point_index"] != n:
-                raise ExportBlocked()
-            questions.append(f"讨论问题 {n}（{_ORIGINS[point['origin']]}）  {narrative(point['text'])}")
-            questions.append("问题分析与分歧  " + sentence(issue["conflict"]))
-            questions.extend(f"依据 {i}  {sentence(b)}" for i, b in enumerate(issue["evidence"], 1))
-            if issue.get("ask_departments"):
-                questions.append("拟请应答科室  " + "、".join(safe(d) for d in issue["ask_departments"]))
+        questions = question_lines(legacy_style=False)
+        if body.get("key_findings"):
+            questions.extend("关键检验与检查摘录  " + line for line in sentences("key_findings"))
         for group in body.get("dept_focus") or []:
             dept = safe(group["dept"])
             for item in group.get("items") or []:
@@ -260,10 +289,6 @@ def build_export_view(material: ReviewedMaterial, options: ExportOptions) -> Exp
             (20, 24, 56),
         )
         raw_notes = []
-        if body.get("key_findings"):
-            raw_notes.extend("重点指标摘要  " + line for line in sentences("key_findings"))
-        if body.get("treatment"):
-            raw_notes.extend("治疗经过摘录  " + line for line in sentences("treatment"))
         if not consult_rows and body.get("prior_consults"):
             raw_notes.extend("既往会诊  " + line for line in sentences("prior_consults"))
         gaps = body.get("gaps") or {}
@@ -285,15 +310,11 @@ def build_export_view(material: ReviewedMaterial, options: ExportOptions) -> Exp
         opinion_text = narrative(opinion_block.get("text", ""), allow_empty=True) if isinstance(opinion_block, dict) else ""
         section("六、MDT 讨论意见", [opinion_text] if opinion_text else ["（由医生在讨论后填写）"])
         if options.with_ai_appendix:
-            hints = ["可能还需讨论 · " + line for line in sentences("extra_hints")]
-            hints.extend(
-                ("用药风险 · " if b.get("applicable") else "用药风险，本例不适用 · ") + sentence(b)
-                for b in (body.get("rule_hints") or [])
-            )
+            hints = appendix_hints()
             if hints:
                 section("附录 · AI 提示与用药风险", ["以下提示仅供讨论，未纳入正文。", *hints])
     else:
-        # 历史已签署九章节材料兼容渲染，绝不改写历史结构与原文。
+        # 历史已签署/未签署九章节材料兼容渲染，绝不改写历史结构与原文，绝不为未实际点击的记录伪造“已阅”。
         section("1  病情概要", [f"拟请科室  {departments}", *sentences("summary")])
         section("2  诊疗经过", sentences("course"))
         labs = table(
@@ -320,7 +341,12 @@ def build_export_view(material: ReviewedMaterial, options: ExportOptions) -> Exp
             section(
                 "3a  数据异常提示",
                 (
-                    ("疑为记录错误，已阅 · " if a["is_error"] else "病情变化 · ") + sentence(a)
+                    (
+                        "疑为记录错误，已阅 · "
+                        if (a.get("is_error") and a.get("acknowledged") is True)
+                        else ("疑为记录错误 · " if a.get("is_error") else "病情变化 · ")
+                    )
+                    + sentence(a)
                     for a in body["data_alerts"]
                 ),
             )
@@ -340,16 +366,7 @@ def build_export_view(material: ReviewedMaterial, options: ExportOptions) -> Exp
         )
         section("5  当前治疗与反应", sentences("treatment"), orders)
         section("6  既往会诊意见", sentences("prior_consults"))
-        questions = []
-        for n, (point, issue) in enumerate(zip(body["discussion_points"], body["issues"], strict=True), 1):
-            if issue["point_index"] != n:
-                raise ExportBlocked()
-            questions.append(f"问题 {n} · {_ORIGINS[point['origin']]}    {narrative(point['text'])}")
-            questions.append("矛盾与难点  " + sentence(issue["conflict"]))
-            questions.extend(f"依据 {i}  {sentence(b)}" for i, b in enumerate(issue["evidence"], 1))
-            if issue["ask_departments"]:
-                questions.append("应答科室  " + "、".join(safe(d) for d in issue["ask_departments"]))
-        section("7  难点与拟讨论问题", questions)
+        section("7  难点与拟讨论问题", question_lines(legacy_style=True))
         focus = []
         for group in body.get("dept_focus") or []:
             dept = safe(group["dept"])
@@ -361,12 +378,12 @@ def build_export_view(material: ReviewedMaterial, options: ExportOptions) -> Exp
         gaps.extend("科室清单 · " + narrative(item) for item in body["gaps"]["department_checklist"])
         gaps.extend(narrative(w) for w in body["warnings"])
         section("9  资料缺口", gaps or ["本次取材未列出资料缺口。"])
+        opinion_block = body.get("mdt_opinion")
+        opinion_text = narrative(opinion_block.get("text", ""), allow_empty=True) if isinstance(opinion_block, dict) else ""
+        if opinion_text:
+            section("MDT 讨论意见", [opinion_text])
         if options.with_ai_appendix:
-            hints = ["可能还需讨论 · " + line for line in sentences("extra_hints")]
-            hints.extend(
-                ("用药风险 · " if b["applicable"] else "用药风险，本例不适用 · ") + sentence(b)
-                for b in (body.get("rule_hints") or [])
-            )
+            hints = appendix_hints()
             if hints:
                 section("附录 · AI 提示与用药风险", ["以下提示仅供讨论，未纳入正文。", *hints])
 
