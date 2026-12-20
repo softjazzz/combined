@@ -1,5 +1,6 @@
 """按本次材料执行质控。范围只覆盖新任务计算，历史读回使用已保存的判定版本。"""
 
+from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
@@ -212,6 +213,82 @@ def sample_course_candidates_read(materials, keys) -> bool:
                 row.get("validation_material_state") in {"held", "version_review"}
                 or not str(row.get("record_content") or "").strip()
                 or not parse_authoritative_datetime(row.get("record_time") or row.get("record_datetime"))
+            ):
+                return False
+            seen = True
+    return seen
+
+
+def pathology_sampling_candidates_read(materials, keys) -> bool:
+    """LX0609-06-02-02 专用：严格核验全部合法取材候选文书已完整取得、可读、有效且有权威时间。
+
+    仅在以下两类来源覆盖成立时返回 True：
+    1. 已登记客户提交副本（pdf-material-v1）中具备全部目标来源；
+    2. CDM 自动取材模式（cdm-auto-v1）下每个目标来源均具备真实已验证完整覆盖证明
+       （coverage == "complete"、can_judge_clinical_absence is True、publication 已核验）。
+    未证明覆盖的 CDM、空目标文书集合、截断/暂扣/作废/无正文/无时间文书一律返回 False。
+    """
+    from . import case_material_snapshot as material
+    from .automatic_material_scope import bound_scope
+    from .luxian_0609.basic_timeliness_facts import parse_authoritative_datetime
+    from .luxian_0609.evidence_material import EvidenceMaterialTruncated, EvidenceMaterialUnavailable
+    from .luxian_0609.positive_evidence_admission import usable_documents
+
+    if materials is None or not keys or not material_review_active():
+        return False
+    state = material.current()
+    if not state:
+        return False
+    if "automatic_material" in state:
+        for key in keys:
+            scope = bound_scope(key, materials)
+            if not isinstance(scope, Mapping):
+                return False
+            if (
+                scope.get("coverage") != "complete"
+                or scope.get("can_judge_clinical_absence") is not True
+                or scope.get("status") not in {"available", "empty"}
+                or scope.get("publication") in {None, "", "receipt_unverified", "metadata_unavailable"}
+            ):
+                return False
+    elif not submitted_sample_has_sources(*keys):
+        return False
+
+    seen = False
+    tables = state.get("tables") or {}
+    val_docs = (state.get("validation_material") or {}).get("documents") or ()
+    for key in keys:
+        if not materials.has_source(key) or not materials.permits_absence(key):
+            return False
+        try:
+            rows = materials.rows(key)
+        except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
+            return False
+        table_rows = tables.get(key)
+        if not isinstance(table_rows, (list, tuple)) or len(rows) != len(table_rows):
+            return False
+        if not rows and key == "surgery_record" and any(
+            isinstance(doc, dict) and doc.get("target_table") == "surgery_record"
+            for doc in val_docs
+        ):
+            return False
+        if usable_documents(rows)[1]:
+            return False
+        for row in rows:
+            body = str(
+                row.get("record_content")
+                or (row.get("surgery_process") if key == "surgery_record" else "")
+                or ""
+            ).strip()
+            moment = parse_authoritative_datetime(
+                (row.get("surgery_begin_time") if key == "surgery_record" else None)
+                or row.get("record_time")
+                or row.get("record_datetime")
+            )
+            if (
+                row.get("validation_material_state") in {"held", "version_review"}
+                or not body
+                or not moment
             ):
                 return False
             seen = True

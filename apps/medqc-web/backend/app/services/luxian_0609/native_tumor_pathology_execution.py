@@ -11,6 +11,7 @@ from .model_io import (
 )
 from ..material_review import (
     material_review_active,
+    pathology_sampling_candidates_read,
     sample_course_candidates_read,
     sample_without_pathology_trigger,
 )
@@ -75,6 +76,7 @@ from .pathology_report_completeness import (
     PATHOLOGY_REPORT_COMPLETENESS_RULE_ID,
     evaluate_pathology_report_completeness,
     pathology_report_blocked,
+    verify_ambiguous_pathology_reports,
 )
 from .evaluation_horizon import read_frozen_evaluation_horizon, after_frozen_horizon
 from .extended_document.rule_076 import death_time_from_body
@@ -1448,6 +1450,25 @@ def _pathology_events(
     return tuple(events)
 
 
+def _pathology_sampling_absence_confirmed(
+    *,
+    evidence_materials: Luxian0609EvidenceMaterialStore | None,
+    surgery_record_empty: bool,
+    surgical_procedure_evidenced: bool,
+    checked_count: int,
+) -> bool:
+    """LX0609-06-02-02：按 2026-10-10 院方口径核实合法取材候选文书已完整取得且可读时，允许确认未记录缺陷。"""
+    if evidence_materials is None or checked_count <= 0:
+        return False
+    if not surgery_record_empty:
+        return pathology_sampling_candidates_read(evidence_materials, ("surgery_record",))
+    if surgical_procedure_evidenced:
+        return False
+    return pathology_sampling_candidates_read(
+        evidence_materials, ("surgery_record", "daily_course_record")
+    )
+
+
 def _pathology_result_course_absence_confirmed(
     *,
     evidence_materials: Luxian0609EvidenceMaterialStore | None,
@@ -1597,8 +1618,14 @@ async def _typed_pathology_documentation(
         if missing_alternative or (
             material_review_active()
             and not (
-                not sampling
-                and _pathology_result_course_absence_confirmed(
+                _pathology_sampling_absence_confirmed(
+                    evidence_materials=evidence_materials,
+                    surgery_record_empty=surgery_record_empty,
+                    surgical_procedure_evidenced=surgical_procedure_evidenced,
+                    checked_count=len(checked),
+                )
+                if sampling
+                else _pathology_result_course_absence_confirmed(
                     evidence_materials=evidence_materials,
                     surgery_record_empty=surgery_record_empty,
                     surgical_procedure_evidenced=surgical_procedure_evidenced,
@@ -2511,19 +2538,29 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                 for item in evidence_snapshot.observations
                 if item.source_key in PATHOLOGY_COMPLETENESS_SOURCES
             } if session_available else {}
+            prose_result = await verify_ambiguous_pathology_reports(
+                report_rows=materials["pathology_exam_report"].rows,
+                llm_client=llm_client,
+            )
+            llm_call_count += prose_result.llm_call_count
+            prompt_tokens += prose_result.prompt_tokens
+            completion_tokens += prose_result.completion_tokens
+            total_tokens += prose_result.total_tokens
+            api_time += prose_result.api_time
             outcome = evaluate_pathology_report_completeness(
                 master_rows=materials["pathology_exam_master"].rows,
                 report_rows=materials["pathology_exam_report"].rows,
                 source_states={key: material.state for key, material in materials.items()},
                 source_completeness=completeness,
                 observed_only=material_review_active() and not sample_no_pathology,
+                prose_verdicts=prose_result.verdicts if prose_result.verdicts else None,
                 document_refs=lambda key, rows: typed_document_refs((key, rows)),
             )
             emit_outcome(
                 rule_id,
                 outcome.status,
                 outcome.reason_code,
-                executor_type="program",
+                executor_type="llm" if prose_result.llm_call_count else "program",
                 display_facts=outcome.display_facts,
                 fact_refs=outcome.fact_refs,
             )
