@@ -132,11 +132,14 @@ def _fact(key, fact, doc, *, scope_salt: str = ""):
 def _structured(key, ref, row, *, scope_salt: str = ""):
     if ref.startswith("L"):
         name = row.get("item_name") or row.get("item_code") or ""
-        specimen = str(row.get("specimen") or "").strip()
-        if specimen and specimen not in name:
-            name = f"{name}[{specimen}]"
-        elif not specimen and re.search(r"培养|细菌|真菌|涂片|药敏|微生物", name):
-            name = f"{name}[标本未注明]"
+        if str(row.get("specimen_status") or "").strip().lower() == "conflict":
+            name = f"{name}[来源冲突（待核）]"
+        else:
+            specimen = str(row.get("specimen") or "").strip()
+            if specimen and specimen not in name:
+                name = f"{name}[{specimen}]"
+            elif not specimen and re.search(r"培养|细菌|真菌|涂片|药敏|微生物", name):
+                name = f"{name}[标本未注明]"
         fields = [name, row["value"], row.get("unit"), row.get("abnormal_indicator")]
         if row.get("reference_range"):
             fields.append("参考范围 " + row["reference_range"])

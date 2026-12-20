@@ -409,11 +409,28 @@ async def generate_draft(
             if cids:
                 checklist_cards.append({"dept": dept, "check": name, "card_ids": cids})
 
-    # 发给模型的 labs 保留 specimen 以确保标本归属准确，同时省略重复冗长的 labtest_subject 控制长病历提示词体积。
+    # 发给模型的 labs 保留 specimen 以确保标本归属准确，同时省略重复冗长的 labtest_subject 控制长病历提示词体积；
+    # 若上游已标记 specimen_status=conflict，则不向模型传递单一冲突标本名，统一提示来源冲突（待核）。
     prompt_tables = {
         **tables,
         "labs": [
-            {k: v for k, v in row.items() if k != "labtest_subject" and v not in (None, "")}
+            {
+                **{
+                    k: v
+                    for k, v in row.items()
+                    if k != "labtest_subject"
+                    and v not in (None, "")
+                    and not (
+                        k == "specimen"
+                        and str(row.get("specimen_status") or "").strip().lower() == "conflict"
+                    )
+                },
+                **(
+                    {"specimen": "来源冲突（待核）"}
+                    if str(row.get("specimen_status") or "").strip().lower() == "conflict"
+                    else {}
+                ),
+            }
             for row in tables.get("labs") or ()
         ],
     }

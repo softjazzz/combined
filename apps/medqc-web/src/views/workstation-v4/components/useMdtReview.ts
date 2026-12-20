@@ -99,13 +99,23 @@ export function useMdtReview(props: Input) {
   const serverOpinionText = computed(() => (draft.value?.content_json.mdt_opinion?.text ?? '').trim())
   const opinionDirty = computed(() => opinionText.value.trim() !== serverOpinionText.value)
 
-  function syncOpinionFromDraft(next?: MdtDraft, force = false) {
-    const key = next
-      ? `${next.material_id}:${next.revision}:${next.status}:${next.content_json.mdt_opinion?.text ?? ''}`
-      : ''
-    if (force || key !== opinionSyncKey) {
-      opinionSyncKey = key
-      opinionText.value = next?.content_json.mdt_opinion?.text ?? ''
+  function syncOpinionFromDraft(
+    next?: MdtDraft,
+    options?: { force?: boolean; preserveLocal?: boolean },
+  ) {
+    if (!next) {
+      opinionSyncKey = ''
+      opinionText.value = ''
+      return
+    }
+    const nextMaterialKey = `${next.material_id}:${next.status}`
+    const sameEditableMaterial = opinionSyncKey === nextMaterialKey && next.status === 'draft'
+    if (options?.preserveLocal && sameEditableMaterial && !options?.force) {
+      return
+    }
+    if (options?.force || opinionSyncKey !== nextMaterialKey || next.status !== 'draft') {
+      opinionSyncKey = nextMaterialKey
+      opinionText.value = next.content_json.mdt_opinion?.text ?? ''
     }
   }
 
@@ -171,7 +181,7 @@ export function useMdtReview(props: Input) {
         return
       }
       draft.value = result
-      syncOpinionFromDraft(result, true)
+      syncOpinionFromDraft(result, { force: true })
     } catch (e) {
       if (current(ticket) && !forbidden(e))
         failure.value =
@@ -210,7 +220,7 @@ export function useMdtReview(props: Input) {
     clear()
   })
 
-  async function submit(request: (d: MdtDraft) => Promise<MdtDraft>) {
+  async function submit(request: (d: MdtDraft) => Promise<MdtDraft>, forceOpinionSync = false) {
     const d = draft.value
     if (!d || d.history_only || busy.value || conflict.value || !current()) return
     const ticket = generation
@@ -223,8 +233,9 @@ export function useMdtReview(props: Input) {
         clear(denied)
         return
       }
+      const preserveLocal = !forceOpinionSync && opinionDirty.value
       draft.value = result
-      syncOpinionFromDraft(result)
+      syncOpinionFromDraft(result, { force: forceOpinionSync, preserveLocal })
       comparison.value = undefined
       close()
     } catch (e) {
@@ -256,11 +267,13 @@ export function useMdtReview(props: Input) {
   function saveOpinion(text = opinionText.value) {
     if (!editable.value) return undefined
     opinionText.value = text
-    return submit((d) =>
-      patchMdtBlock(props.caseRef, d.material_id, d.revision, MDT_OPINION_BLOCK_ID, {
-        action: 'edit',
-        text: text.trim(),
-      }),
+    return submit(
+      (d) =>
+        patchMdtBlock(props.caseRef, d.material_id, d.revision, MDT_OPINION_BLOCK_ID, {
+          action: 'edit',
+          text: text.trim(),
+        }),
+      true,
     )
   }
 
@@ -292,7 +305,7 @@ export function useMdtReview(props: Input) {
         }
         active = saved
         draft.value = saved
-        syncOpinionFromDraft(saved, true)
+        syncOpinionFromDraft(saved, { force: true })
         savedOpinionNow = true
       }
       const signed = await reviewMdt(props.caseRef, active.material_id, active.revision)
@@ -302,7 +315,7 @@ export function useMdtReview(props: Input) {
         return
       }
       draft.value = signed
-      syncOpinionFromDraft(signed, true)
+      syncOpinionFromDraft(signed, { force: true })
       comparison.value = undefined
       close()
     } catch (e) {

@@ -68,7 +68,12 @@ _CULTURE_OR_MICRO_RE = re.compile(r"培养|细菌|真菌|涂片|药敏|微生物
 _NEGATIVE_CULTURE_VAL_RE = re.compile(r"^(?:未见|未检出|未培养出|无细菌生长|无真菌生长|阴性|正常|-|—|无)")
 
 
+_SPECIMEN_CONFLICT_LABEL = "来源冲突（待核）"
+
+
 def _clean_specimen_display(row: dict) -> str:
+    if str(row.get("specimen_status") or "").strip().lower() == "conflict":
+        return _SPECIMEN_CONFLICT_LABEL
     return str(row.get("specimen") or "").strip()
 
 

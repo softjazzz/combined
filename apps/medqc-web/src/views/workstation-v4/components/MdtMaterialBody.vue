@@ -151,16 +151,21 @@ const opinionText = computed({
 })
 
 watch(
-  () => [props.draft.material_id, props.draft.revision, props.draft.content_json.mdt_opinion?.text],
-  ([matId, , val], oldVal) => {
+  () => [props.draft.material_id, props.draft.status, props.draft.content_json.mdt_opinion?.text],
+  ([matId, status, val], oldVal) => {
+    const nextText = typeof val === 'string' ? val : ''
     if (!oldVal || matId !== oldVal[0]) {
       folded.clear()
       expandedRaw.clear()
       labFilterMode.value = 'all'
       labSpecimenFilter.value = 'all'
       labPage.value = 1
+      localOpinionText.value = nextText
+      return
     }
-    localOpinionText.value = typeof val === 'string' ? val : ''
+    if (status !== 'draft' || val !== oldVal[2]) {
+      localOpinionText.value = nextText
+    }
   },
   { immediate: true },
 )
@@ -257,9 +262,7 @@ const allLabRows = computed(() =>
     itemName: row.item_name || row.item_code || '—',
     specimen:
       row.specimen_status === 'conflict'
-        ? (row.specimen || '').trim()
-          ? `${(row.specimen || '').trim()}（来源冲突待核）`
-          : '来源冲突（待核）'
+        ? '来源冲突（待核）'
         : (row.specimen || '').trim() || '未注明',
     reportTime: formatPaddedQcTaskDateTime(row.report_time),
     value: row.value || '—',

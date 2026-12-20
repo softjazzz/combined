@@ -305,7 +305,11 @@ def resolve_references(
             refs[key] = None
             continue
         if key.startswith("L"):
-            spec = str(row.get("specimen") or "").strip()
+            spec = (
+                "来源冲突（待核）"
+                if str(row.get("specimen_status") or "").strip().lower() == "conflict"
+                else str(row.get("specimen") or "").strip()
+            )
             name = row.get("item_name") or row.get("item_code") or ""
             label = f"{name}[{spec}]" if spec and spec not in name else name
             text = f"{label} {row.get('value', '')} {row.get('unit', '')}".strip()
