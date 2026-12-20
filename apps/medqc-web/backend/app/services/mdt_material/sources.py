@@ -34,6 +34,7 @@ class SourceSet:
     binding_key: str
     missing_tables: tuple[str, ...] = ()
     stopped_orders: list[dict] = field(default_factory=list)
+    diagnoses: list[dict] = field(default_factory=list)
 
 
 _REG = "inpat_registration"
@@ -51,16 +52,51 @@ _IDENTIFIERS = (
     "contact_telephone",
 )
 _LAB = "labtest_item_report"
+_LAB_MASTER = "labtest_master"
 _EXAM = "exam_item_report"
 _PATH = "pathology_exam_report"
 _ORDER = "inpat_drug_order"
+_DIAG = "diagnosis"
+_DIAG_ADM = "admission_record_diagnosis"
+_DIAG_FC = "first_course_record_diagnosis"
+_DIAG_DIS = "discharge_record_diagnosis"
+_DIAG_MR = "mr_diagnosis"
+_DIAG_TABLES = (_DIAG, _DIAG_ADM, _DIAG_FC, _DIAG_DIS, _DIAG_MR)
+_DIAG_FIELDS = (
+    "document_id",
+    "diagnosis_id",
+    "diagnosis_type",
+    "diagnosis_no",
+    "diagnosis_name",
+    "diagnosis_code",
+    "diagnosis_source",
+    "diagnosis_main",
+    "main_diag_flag",
+    "diagnosis_time",
+    "diagnosis_datetime",
+    "record_time",
+    "last_modified_time",
+    "last_modified_datetime",
+    "record_status",
+    "document_status",
+    "is_deleted",
+)
 _REPORT_TIMES = ("report_time", "report_datetime")
 _REPORT_EDITS = ("review_datetime", "submit_datetime", "last_modified_datetime", "available_at")
 _REPORT_STATUS = ("report_status", "document_status", "documentstatus")
 _REPORT = (*_REPORT_TIMES, *_REPORT_EDITS, *_REPORT_STATUS, "document_id")
 _STOPS = ("stop_datetime", "stop_time", "order_stop_datetime", "end_datetime", "planned_end_datetime")
 _FIELDS = {
-    _REG: ("admission_datetime", "discharge_datetime", "admission_dept_name"),
+    _REG: (
+        "admission_datetime",
+        "discharge_datetime",
+        "admission_dept_name",
+        "discharge_dept_name",
+        "sex",
+        "age_year",
+        "age_month",
+        "age",
+    ),
     _ADM: (
         "admission_datetime",
         "dept_name",
@@ -94,7 +130,25 @@ _FIELDS = {
         "reference_range",
         "referencevalue_min",
         "referencevalue_max",
+        "specimen",
+        "specimen_name",
+        "sample_type",
     ),
+    _LAB_MASTER: (
+        "test_id",
+        "order_id",
+        "specimen",
+        "specimen_name",
+        "sample_type",
+        "labtest_subject",
+        "labtest_cause",
+        "report_datetime",
+    ),
+    _DIAG: _DIAG_FIELDS,
+    _DIAG_ADM: _DIAG_FIELDS,
+    _DIAG_FC: _DIAG_FIELDS,
+    _DIAG_DIS: _DIAG_FIELDS,
+    _DIAG_MR: _DIAG_FIELDS,
     _EXAM: (
         *_REPORT,
         "exam_id",
@@ -220,7 +274,13 @@ def _read_frozen(schema, name, identity):
     return rows
 
 
-def _read(identity: tuple[str, str, str], names: tuple[str, ...], *, for_model=False):
+def _read(
+    identity: tuple[str, str, str],
+    names: tuple[str, ...],
+    *,
+    for_model=False,
+    optional: tuple[str, ...] = (),
+):
     try:
         if not all(isinstance(value, str) and value.strip() for value in identity):
             raise PermissionError
@@ -240,6 +300,15 @@ def _read(identity: tuple[str, str, str], names: tuple[str, ...], *, for_model=F
                     _read_frozen(schema, name, identity)
                     if conn is None
                     else _read_live(conn, inspector, schema, name, case, for_model)
+                )
+                if rows is not None:
+                    material.validate_table_identity(name, KEYS, identity, rows)
+                tables[name] = rows
+            for name in optional:
+                rows = (
+                    _read_optional_frozen(schema, name, identity)
+                    if conn is None
+                    else _read_live(conn, inspector, schema, name, case, False)
                 )
                 if rows is not None:
                     material.validate_table_identity(name, KEYS, identity, rows)
@@ -347,6 +416,10 @@ def _fill_registration_fallbacks(
     return result
 
 
+_REG_CORE_FIELDS = ("admission_datetime", "discharge_datetime", "admission_dept_name")
+_REG_DEMOGRAPHIC_FIELDS = ("discharge_dept_name", "sex", "age_year", "age_month", "age")
+
+
 def load_registration(*, institute_id: str, patient_id: str, visit_id: str, for_model: bool = False) -> dict:
     identity = (institute_id, patient_id, visit_id)
     _, data = _read(identity, (_REG,), for_model=for_model)
@@ -355,8 +428,12 @@ def load_registration(*, institute_id: str, patient_id: str, visit_id: str, for_
         raise HTTPException(404, "未找到住院登记")
     if rows is None or len(rows) != 1:
         raise HTTPException(503, "无法确定住院登记")
-    fields = (*KEYS, *_FIELDS[_REG], *(_IDENTIFIERS if for_model else ()))
+    fields = (*KEYS, *_REG_CORE_FIELDS, *(_IDENTIFIERS if for_model else ()))
     result = {key: rows[0].get(key) for key in fields}
+    for key in _REG_DEMOGRAPHIC_FIELDS:
+        val = rows[0].get(key)
+        if val not in (None, ""):
+            result[key] = val
     return _fill_registration_fallbacks(result, identity=identity, for_model=for_model)
 
 
@@ -398,7 +475,7 @@ def _report_times(row) -> tuple[datetime, datetime] | None:
 _LAB_RANGE_TEXT = re.compile(r"\d\s*[-~～–—至]\s*\d")
 
 
-def _lab(row) -> dict:
+def _lab(row, master_by_test_id: dict[str, dict] | None = None) -> dict:
     ref = _value(row, "reference_range")
     low, high = _value(row, "referencevalue_min"), _value(row, "referencevalue_max")
     if not ref and (low or high):
@@ -408,7 +485,14 @@ def _lab(row) -> dict:
             ref = low
         else:
             ref = f"{low or '—'}-{high or '—'}"
-    return {
+    test_id = _value(row, "test_id")
+    # 严格按同一病例同命名空间 test_id 关联检验主表获取真实标本类型，禁止混用 test_no 或猜测标本。
+    master = (master_by_test_id or {}).get(test_id) if test_id else None
+    specimen = _value(row, "specimen", "specimen_name", "sample_type")
+    if not specimen and master:
+        specimen = _value(master, "specimen", "specimen_name", "sample_type")
+    labtest_subject = _value(master, "labtest_subject") if master else ""
+    item = {
         "record_id": _value(row, "document_id", "report_id", "test_id"),
         "item_code": _value(row, "item_code"),
         "item_name": _value(row, "item_name", "item_abbreviation"),
@@ -419,6 +503,11 @@ def _lab(row) -> dict:
         "abnormal_indicator": _value(row, "abnormal_indicator"),
         "reference_range": ref,
     }
+    if specimen:
+        item["specimen"] = specimen
+    if labtest_subject:
+        item["labtest_subject"] = labtest_subject
+    return item
 
 
 def _exam(name, row) -> dict:
@@ -441,13 +530,13 @@ def _exam(name, row) -> dict:
     }
 
 
-def _reports(name, rows, cutoff):
+def _reports(name, rows, cutoff, *, master_by_test_id: dict[str, dict] | None = None):
     for row in rows:
         times = _report_times(row)
         if times is None or times[1] >= cutoff:
             continue
         if name == _LAB:
-            item = _lab(row)
+            item = _lab(row, master_by_test_id=master_by_test_id)
             if not item["value"] or not (item["item_code"] or item["item_name"]):
                 continue
         else:
@@ -539,6 +628,108 @@ def _sort_key(row: dict[str, Any]):
     return clock, row["source_table"], row["record_id"], tuple(row.values())
 
 
+_DIAG_SOURCE_LABELS = {
+    _DIAG: "临床诊断表",
+    _DIAG_ADM: "入院记录",
+    _DIAG_FC: "首次病程",
+    _DIAG_DIS: "出院记录",
+    _DIAG_MR: "病案首页",
+}
+_DIAG_MULTI_SPLIT = re.compile(r"[；;\n]+|(?<=\S)(?<!\d)\s*(?=\d{1,2}[、.．]\s*[\u4e00-\u9fff])")
+_DIAG_LEADING_NUM = re.compile(r"^[（(]?\d{1,2}[）)、.．]\s*")
+
+
+def _extract_structured_diagnoses(
+    tables: dict[str, list | None],
+    *,
+    cutoff_time: datetime,
+    discharge_time: datetime | None = None,
+    allowed_doc_ids: set[str] | None = None,
+) -> list[dict]:
+    """从结构化诊断表严格按截止时点读取原始诊断（绝不泄露截止后出院/首页诊断）。"""
+    post_discharge_ok = discharge_time is not None and cutoff_time >= discharge_time
+    results: list[dict] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    for table_name in (_DIAG_ADM, _DIAG_FC, _DIAG, _DIAG_DIS, _DIAG_MR):
+        rows = tables.get(table_name) or []
+        if not rows:
+            continue
+        if table_name == _DIAG_MR and not post_discharge_ok:
+            continue
+        for row in rows:
+            deleted = str(row.get("is_deleted") or "").strip().lower()
+            if deleted in {"1", "true", "t", "yes"}:
+                continue
+            if any(
+                is_explicitly_invalid_document_status(_value(row, k))
+                for k in ("record_status", "document_status")
+            ):
+                continue
+            raw_name = _value(row, "diagnosis_name")
+            if not raw_name:
+                continue
+            diag_type = _value(row, "diagnosis_type") or (
+                "入院诊断"
+                if table_name == _DIAG_ADM
+                else "出院诊断"
+                if table_name == _DIAG_DIS
+                else "首次病程诊断"
+                if table_name == _DIAG_FC
+                else "病案首页诊断"
+                if table_name == _DIAG_MR
+                else "临床诊断"
+            )
+            if "出院" in diag_type and not post_discharge_ok:
+                continue
+            doc_id = _value(row, "document_id")
+            diag_dt = (
+                parse_time(row.get("diagnosis_time"))
+                or parse_time(row.get("diagnosis_datetime"))
+                or parse_time(row.get("record_time"))
+            )
+            # 严格以截止时点门控：若提供快照文书集合则优先核对同快照归属，否则校验诊断/记录时间早于截止时点。
+            if table_name in (_DIAG_ADM, _DIAG_FC, _DIAG_DIS):
+                if allowed_doc_ids is not None:
+                    if doc_id and doc_id in allowed_doc_ids:
+                        pass
+                    elif diag_dt is not None and diag_dt < cutoff_time:
+                        pass
+                    else:
+                        continue
+                elif diag_dt is not None and diag_dt >= cutoff_time:
+                    continue
+            elif diag_dt is not None and diag_dt >= cutoff_time:
+                continue
+
+            diag_source = _value(row, "diagnosis_source") or _DIAG_SOURCE_LABELS.get(table_name, table_name)
+            diag_code = _value(row, "diagnosis_code")
+            main_raw = _value(row, "diagnosis_main", "main_diag_flag").lower()
+            is_main = main_raw in {"是", "1", "true", "y", "yes", "主诊断", "主要诊断"}
+            parts = [p.strip() for p in _DIAG_MULTI_SPLIT.split(raw_name) if p.strip()]
+            for part in parts:
+                clean_name = _DIAG_LEADING_NUM.sub("", part).strip().rstrip("；;。")
+                if len(clean_name) < 2:
+                    continue
+                dedup_key = (diag_type, diag_source, "".join(clean_name.split()).lower())
+                if dedup_key in seen:
+                    continue
+                seen.add(dedup_key)
+                results.append(
+                    {
+                        "diagnosis_name": clean_name,
+                        "diagnosis_type": diag_type,
+                        "diagnosis_source": diag_source,
+                        "diagnosis_code": diag_code,
+                        "is_main": is_main,
+                        "diagnosis_time": diag_dt.isoformat() if diag_dt else "",
+                        "document_id": doc_id,
+                        "source_table": table_name,
+                    }
+                )
+    return results
+
+
 def load_sources(
     *,
     institute_id: str,
@@ -546,11 +737,23 @@ def load_sources(
     visit_id: str,
     cutoff_time: datetime,
     admission_time: datetime | None = None,
+    discharge_time: datetime | None = None,
+    allowed_doc_ids: set[str] | None = None,
 ) -> SourceSet:
     if cutoff_time.utcoffset() is None:
         raise ValueError("截止时间缺少时区")
-    binding, tables = _read((institute_id, patient_id, visit_id), (_LAB, _EXAM, _PATH, _ORDER))
-    labs = sorted(_reports(_LAB, tables[_LAB] or [], cutoff_time), key=_sort_key)
+    identity = (institute_id, patient_id, visit_id)
+    core_names = (_LAB, _EXAM, _PATH, _ORDER)
+    binding, tables = _read(identity, core_names, optional=(_LAB_MASTER, *_DIAG_TABLES))
+    master_by_test_id: dict[str, dict] = {}
+    for mrow in tables.get(_LAB_MASTER) or []:
+        tid = _value(mrow, "test_id")
+        if tid and tid not in master_by_test_id:
+            master_by_test_id[tid] = dict(mrow)
+    labs = sorted(
+        _reports(_LAB, tables[_LAB] or [], cutoff_time, master_by_test_id=master_by_test_id),
+        key=_sort_key,
+    )
     exams = sorted(
         (item for name in (_EXAM, _PATH) for item in _reports(name, tables[name] or [], cutoff_time)),
         key=_sort_key,
@@ -569,9 +772,24 @@ def load_sources(
             if key not in latest or _sort_key(item) > _sort_key(latest[key]):
                 latest[key] = item
     orders = sorted(latest.values(), key=_sort_key)
-    missing = tuple(name for name, rows in tables.items() if rows is None)
+    diagnoses = _extract_structured_diagnoses(
+        tables,
+        cutoff_time=cutoff_time,
+        discharge_time=discharge_time,
+        allowed_doc_ids=allowed_doc_ids,
+    )
+    missing = tuple(name for name in core_names if tables.get(name) is None)
     availability = {
         key: "available" if rows else "missing" if name in missing else "empty"
         for key, name, rows in (("lab", _LAB, labs), ("exam", _EXAM, exams), ("drug_order", _ORDER, orders))
     }
-    return SourceSet(availability, labs, exams, orders, binding, missing, sorted(stopped, key=_sort_key))
+    return SourceSet(
+        availability,
+        labs,
+        exams,
+        orders,
+        binding,
+        missing,
+        sorted(stopped, key=_sort_key),
+        diagnoses,
+    )

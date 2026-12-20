@@ -38,6 +38,7 @@ class CaseContext:
     nominations: dict
     privacy: IdentityScope | None
     staff_names: tuple[str, ...] = ()
+    registration: dict | None = None
 
 
 def discharged_live(ctx: CaseContext) -> bool:
@@ -110,7 +111,16 @@ def read_case(
                 )
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from None
-            sources = load_sources(**case, admission_time=snap.admission_time, cutoff_time=snap.cutoff_time)
+            allowed_doc_ids = {
+                key for doc in snap.documents for key in (doc.get("document_id"), *(doc.get("aliases") or ())) if key
+            }
+            sources = load_sources(
+                **case,
+                admission_time=snap.admission_time,
+                cutoff_time=snap.cutoff_time,
+                discharge_time=snap.discharge_time,
+                allowed_doc_ids=allowed_doc_ids,
+            )
             if for_model or for_export:
                 values = collect_case_identity_values(
                     patient_id=key[1],
@@ -135,6 +145,20 @@ def read_case(
                 name: [{"id": item[id_key], "text": item["text"]} for item in nominations[name]]
                 for name, id_key in (("rules", "rule_id"), ("anomalies", "alert_id"))
             }
+        safe_reg = {
+            k: registration.get(k)
+            for k in (
+                "sex",
+                "age_year",
+                "age_month",
+                "age",
+                "admission_dept_name",
+                "discharge_dept_name",
+                "admission_datetime",
+                "discharge_datetime",
+            )
+            if registration.get(k) not in (None, "")
+        }
         return CaseContext(
             prepared,
             snap,
@@ -142,6 +166,7 @@ def read_case(
             nominations,
             privacy,
             _staff_names(payload["documents"]) if (for_model or for_export) else (),
+            safe_reg,
         )
     except (HTTPException, PrivacyBlocked):
         raise

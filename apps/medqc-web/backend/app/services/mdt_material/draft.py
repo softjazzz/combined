@@ -7,7 +7,11 @@ import re
 
 from .extraction import checklist_department
 from .length import COUNTS, blocks
-from .structured_projection import dx_semantic_key
+from .structured_projection import (
+    dx_semantic_key,
+    is_consult_request_or_non_opinion,
+    is_noise_or_differential_diagnosis,
+)
 from .validation import _NO_RECORD, clean_text, structured_evidence
 
 _LEADING_INDEX_OR_DX = re.compile(
@@ -103,7 +107,7 @@ def _dedupe_diagnoses(items: list[dict], facts: list[dict]) -> list[dict]:
     covered_keys: set[tuple[str, str, str, str]] = set()
 
     for entry in items:
-        if _is_degenerate_fragment(entry.get("text", "")):
+        if _is_degenerate_fragment(entry.get("text", "")) or is_noise_or_differential_diagnosis(entry.get("text", "")):
             continue
         sem_key = dx_semantic_key(entry["text"])
         if len(sem_key[0]) >= 2 and sem_key in key_to_idx:
@@ -121,13 +125,13 @@ def _dedupe_diagnoses(items: list[dict], facts: list[dict]) -> list[dict]:
         if fact.get("category") != "诊断" or not fact.get("fact_id"):
             continue
         quote = str(fact.get("quote") or "").strip()
-        if not quote:
+        if not quote or is_noise_or_differential_diagnosis(quote):
             continue
         raw_parts = _split_raw_dx_items(quote)
         if not raw_parts:
             continue
         for part_text in raw_parts:
-            if _is_degenerate_fragment(part_text):
+            if _is_degenerate_fragment(part_text) or is_noise_or_differential_diagnosis(part_text):
                 continue
             part_key = dx_semantic_key(part_text)
             if len(part_key[0]) < 2:
@@ -166,6 +170,8 @@ def _reconcile_prior_consults(
 
     for entry in items:
         entry = {**entry, "text": _scrub_physician_name(entry["text"], staff_names)}
+        if is_consult_request_or_non_opinion(entry["text"]):
+            continue
         ref_facts = [fact_by_id[fid] for fid in entry["fact_ids"] if fid in fact_by_id]
         # 若所引全部事实来自同一天，修正模型写偏的句首日期。
         ref_dates = list(dict.fromkeys(str(f.get("date") or "") for f in ref_facts if f.get("date")))
@@ -203,7 +209,7 @@ def _reconcile_prior_consults(
         used_ids: list[str] = []
         for f in doc_facts:
             q = _scrub_physician_name(clean(f.get("quote")), staff_names)
-            if not q or q in parts:
+            if not q or q in parts or is_consult_request_or_non_opinion(q):
                 continue
             if parts and sum(len(p) for p in parts) + len(q) > 95:
                 break
@@ -264,10 +270,20 @@ _SECTIONS = {
 _DIRECT = {
     "L": (
         "labs",
-        ("item_code", "item_name", "report_time", "value", "unit", "reference_range", "abnormal_indicator"),
+        (
+            "item_code",
+            "item_name",
+            "specimen",
+            "labtest_subject",
+            "report_time",
+            "value",
+            "unit",
+            "reference_range",
+            "abnormal_indicator",
+        ),
     ),
     "O": ("orders", ("drug_name", "dose", "unit", "frequency", "route", "prescribed_datetime")),
-    "X": ("exams", ("exam_name", "report_time", "conclusion")),
+    "X": ("exams", ("exam_name", "source_table", "report_time", "conclusion")),
 }
 
 
@@ -743,6 +759,62 @@ def direct_tables(sources) -> dict:
                 data[key] = value.isoformat() if isinstance(value, date) else value
         tables[section].append(data)
     return tables
+
+
+def raw_clinical_appendix(sources, snapshot, *, facts=None, scrub_fn=None) -> dict:
+    """构造第五部分「原始临床资料」的程序直出扩展数据（不发送给 AI 改写）。"""
+    from .structured_projection import build_raw_consultations
+
+    stopped = []
+    for i, row in enumerate(getattr(sources, "stopped_orders", None) or [], 1):
+        entry = {
+            "fact_id": f"SO{i:02d}",
+            "drug_name": row.get("drug_name") or "",
+            "prescribed_datetime": (
+                row["prescribed_datetime"].isoformat()
+                if isinstance(row.get("prescribed_datetime"), date)
+                else str(row.get("prescribed_datetime") or "")
+            ),
+            "stopped_at": (
+                row["stopped_at"].isoformat()
+                if isinstance(row.get("stopped_at"), date)
+                else str(row.get("stopped_at") or "")
+            ),
+        }
+        stopped.append(entry)
+    surgeries = []
+    for doc in getattr(snapshot, "documents", None) or []:
+        title = str(doc.get("title") or "")
+        doc_type = str(doc.get("document_type") or "")
+        if any(k in doc_type for k in ("surgery", "operation", "anesthesia", "postsurg")) or any(
+            k in title for k in ("手术记录", "操作记录", "麻醉记录", "术后首次病程")
+        ):
+            excerpt = re.sub(r"\s+", " ", str(doc.get("content") or "").strip())[:220]
+            if scrub_fn:
+                excerpt = scrub_fn(excerpt)
+            dt = doc.get("dt")
+            surgeries.append(
+                {
+                    "document_id": str(doc.get("document_id") or ""),
+                    "title": title or "手术/操作记录",
+                    "time": dt.isoformat() if isinstance(dt, date) else str(dt or ""),
+                    "excerpt": excerpt,
+                }
+            )
+    raw_consults = build_raw_consultations(
+        getattr(snapshot, "documents", None) or [],
+        facts=facts,
+        scrub_fn=scrub_fn,
+    )
+    raw_diagnoses = list(getattr(sources, "diagnoses", None) or [])
+    return {
+        "raw_diagnoses": raw_diagnoses,
+        "stopped_orders": stopped,
+        "raw_consultations": raw_consults,
+        "surgeries": surgeries,
+        "source_availability": dict(getattr(sources, "availability", None) or {}),
+        "missing_tables": list(getattr(sources, "missing_tables", None) or ()),
+    }
 
 
 def attach_sources(draft: dict, tables: dict) -> None:
