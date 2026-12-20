@@ -175,6 +175,8 @@ export interface MdtRawConsultation {
   opinion: string
   excerpt: string
   fact_ids: string[]
+  doc_ref?: string
+  truncated?: boolean
 }
 
 export interface MdtRawSurgery {
@@ -182,6 +184,9 @@ export interface MdtRawSurgery {
   title: string
   time: string
   excerpt: string
+  doc_ref?: string
+  fact_ids?: string[]
+  truncated?: boolean
 }
 
 export interface MdtStoppedOrder {
@@ -206,6 +211,7 @@ export interface DraftContent {
     item_name: string
     item_code: string
     specimen?: string
+    specimen_status?: string
     labtest_subject?: string
     report_time: string
     value: string

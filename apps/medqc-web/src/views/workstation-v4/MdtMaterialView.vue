@@ -22,6 +22,8 @@ const {
   dialog,
   editing,
   input,
+  opinionText,
+  opinionDirty,
   evidence,
   comparison,
   editable,
@@ -34,6 +36,7 @@ const {
   close,
   load,
   edit,
+  setOpinionText,
   saveOpinion,
   commit,
   readEvidence,
@@ -787,8 +790,11 @@ function cancel() {
           :draft="draft"
           :readonly="!editable"
           :busy="busy"
+          :conflict="conflict"
           :can-evidence="canEvidence"
+          :opinion-text="opinionText"
           @edit="edit"
+          @update:opinion-text="setOpinionText"
           @save-opinion="saveOpinion"
           @evidence="openEvidence"
           @adopt="regenerate"
@@ -951,6 +957,12 @@ function cancel() {
                 V{{ draft.version }} · {{ draft.content_json.title.text }}
                 <p v-if="dialog === 'sign'">
                   {{ UNIFIED_NOTICE }}
+                </p>
+                <p
+                  v-if="dialog === 'sign' && opinionDirty"
+                  data-testid="mdt-sign-autosave-hint"
+                >
+                  检测到第 6 部分 MDT 讨论意见有未保存改动，确认签署时将先自动保存最新讨论意见，再使用最新版本执行整篇签署。
                 </p>
               </div>
               <p>

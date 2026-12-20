@@ -38,11 +38,13 @@ export function useMdtReview(props: Input) {
   const dialog = ref<Dialog>()
   const editing = shallowRef<MdtBlock>()
   const input = ref('')
+  const opinionText = ref('')
   const evidence = shallowRef<EvidenceState>()
   const comparison = shallowRef<ReadState<MdtComparison>>()
   let source: string | undefined
   let generation = 0
   let factIds: string[] = []
+  let opinionSyncKey = ''
 
   const editable = computed(() =>
     Boolean(
@@ -94,6 +96,22 @@ export function useMdtReview(props: Input) {
       !!editing.value &&
       !!draft.value?.block_actions[editing.value.block_id]?.can_delete,
   )
+  const serverOpinionText = computed(() => (draft.value?.content_json.mdt_opinion?.text ?? '').trim())
+  const opinionDirty = computed(() => opinionText.value.trim() !== serverOpinionText.value)
+
+  function syncOpinionFromDraft(next?: MdtDraft, force = false) {
+    const key = next
+      ? `${next.material_id}:${next.revision}:${next.status}:${next.content_json.mdt_opinion?.text ?? ''}`
+      : ''
+    if (force || key !== opinionSyncKey) {
+      opinionSyncKey = key
+      opinionText.value = next?.content_json.mdt_opinion?.text ?? ''
+    }
+  }
+
+  function setOpinionText(text: string) {
+    opinionText.value = text
+  }
 
   function close() {
     dialog.value = undefined
@@ -112,6 +130,8 @@ export function useMdtReview(props: Input) {
     loading.value = false
     busy.value = false
     failure.value = message
+    opinionSyncKey = ''
+    opinionText.value = ''
     close()
   }
 
@@ -151,6 +171,7 @@ export function useMdtReview(props: Input) {
         return
       }
       draft.value = result
+      syncOpinionFromDraft(result, true)
     } catch (e) {
       if (current(ticket) && !forbidden(e))
         failure.value =
@@ -203,6 +224,7 @@ export function useMdtReview(props: Input) {
         return
       }
       draft.value = result
+      syncOpinionFromDraft(result)
       comparison.value = undefined
       close()
     } catch (e) {
@@ -231,8 +253,9 @@ export function useMdtReview(props: Input) {
     )
   }
 
-  function saveOpinion(text: string) {
+  function saveOpinion(text = opinionText.value) {
     if (!editable.value) return undefined
+    opinionText.value = text
     return submit((d) =>
       patchMdtBlock(props.caseRef, d.material_id, d.revision, MDT_OPINION_BLOCK_ID, {
         action: 'edit',
@@ -241,9 +264,63 @@ export function useMdtReview(props: Input) {
     )
   }
 
+  async function signWithAutoSaveOpinion() {
+    const initial = draft.value
+    if (!initial || initial.history_only || busy.value || conflict.value || signReason.value || !current()) {
+      return
+    }
+    const ticket = generation
+    busy.value = true
+    error.value = ''
+    let active = initial
+    let savedOpinionNow = false
+    try {
+      const pendingText = opinionText.value.trim()
+      const currentServerText = (active.content_json.mdt_opinion?.text ?? '').trim()
+      if (pendingText !== currentServerText) {
+        const saved = await patchMdtBlock(
+          props.caseRef,
+          active.material_id,
+          active.revision,
+          MDT_OPINION_BLOCK_ID,
+          { action: 'edit', text: pendingText },
+        )
+        if (!current(ticket)) return
+        if (saved.material_id !== active.material_id || !saved.review_enabled) {
+          clear(denied)
+          return
+        }
+        active = saved
+        draft.value = saved
+        syncOpinionFromDraft(saved, true)
+        savedOpinionNow = true
+      }
+      const signed = await reviewMdt(props.caseRef, active.material_id, active.revision)
+      if (!current(ticket)) return
+      if (signed.material_id !== active.material_id || !signed.review_enabled) {
+        clear(denied)
+        return
+      }
+      draft.value = signed
+      syncOpinionFromDraft(signed, true)
+      comparison.value = undefined
+      close()
+    } catch (e) {
+      if (!current(ticket) || forbidden(e)) return
+      if (e instanceof MdtPrepareError && e.status === 409) {
+        conflict.value = true
+      } else {
+        error.value = savedOpinionNow
+          ? '讨论意见已保存，但整篇签署未完成，请核对后重试。'
+          : '讨论意见保存失败，整篇签署已中止，请核对后重试。'
+      }
+    } finally {
+      if (ticket === generation) busy.value = false
+    }
+  }
+
   function commit() {
-    if (dialog.value === 'sign' && !signReason.value)
-      return submit((d) => reviewMdt(props.caseRef, d.material_id, d.revision))
+    if (dialog.value === 'sign' && !signReason.value) return signWithAutoSaveOpinion()
     if (dialog.value === 'archive' && canArchive.value)
       return submit((d) => archiveMdt(props.caseRef, d.material_id, d.revision))
     if (!editing.value) return
@@ -310,6 +387,8 @@ export function useMdtReview(props: Input) {
     dialog,
     editing,
     input,
+    opinionText,
+    opinionDirty,
     evidence,
     comparison,
     editable,
@@ -322,6 +401,7 @@ export function useMdtReview(props: Input) {
     close,
     load,
     edit,
+    setOpinionText,
     saveOpinion,
     commit,
     readEvidence,

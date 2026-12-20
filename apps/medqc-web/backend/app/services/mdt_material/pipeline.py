@@ -181,7 +181,14 @@ def _missing(draft, matches):
     return missing
 
 
-def _fill_structured_checklist_cards(draft, matches, kf_cards_list, kf_cards_map):
+def _fill_structured_checklist_cards(
+    draft,
+    matches,
+    kf_cards_list,
+    kf_cards_map,
+    *,
+    structured_block_ids_out: set[str] | None = None,
+):
     """对模型未写入但已命中结构化趋势/检查卡的科室关注项，直接由程序安全补挂，不再发起额外 supplement 模型调用。"""
     missing = _missing(draft, matches)
     if not missing or not kf_cards_list:
@@ -207,6 +214,7 @@ def _fill_structured_checklist_cards(draft, matches, kf_cards_list, kf_cards_map
             required,
             missing_refs=matches,
             card_map=kf_cards_map,
+            structured_block_ids_out=structured_block_ids_out,
         )
 
 
@@ -439,6 +447,7 @@ async def generate_draft(
     # 仅保留最多 1 次 JSON 结构基础设施重试（非语义修复，非 Critic）。
     draft = None
     last_error: DraftError | None = None
+    structured_block_ids: set[str] = set()
     for attempt_idx in range(2):
         payload = (
             model_input
@@ -454,6 +463,7 @@ async def generate_draft(
         )
         raw_resp = await generate("draft", payload)
         try:
+            structured_block_ids = set()
             draft = assemble(
                 raw_resp,
                 inputs,
@@ -466,6 +476,7 @@ async def generate_draft(
                 key_finding_cards=kf_cards_map,
                 prior_consult_cards=pc_cards_map,
                 diagnosis_cards=dx_cards_map,
+                structured_block_ids_out=structured_block_ids,
             )
             if attempt_idx > 0:
                 info["draft_schema_retries"] = attempt_idx
@@ -476,7 +487,13 @@ async def generate_draft(
                 raise
 
     await report("S6", 85)
-    _fill_structured_checklist_cards(draft, matches, kf_cards_list, kf_cards_map)
+    _fill_structured_checklist_cards(
+        draft,
+        matches,
+        kf_cards_list,
+        kf_cards_map,
+        structured_block_ids_out=structured_block_ids,
+    )
 
     context = dict(
         snapshot=snapshot,
@@ -484,6 +501,7 @@ async def generate_draft(
         facts=facts,
         nominations=nominations,
         discussion_points=inputs["discussion_points"],
+        structured_block_ids=structured_block_ids,
     )
     checked = validate_draft(draft, **context)
     counts = _finalize(

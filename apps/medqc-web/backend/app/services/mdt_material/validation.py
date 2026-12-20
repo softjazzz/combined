@@ -351,7 +351,16 @@ def resolve_references(
     return refs
 
 
-def validate_draft(draft: dict, *, snapshot, sources, facts, nominations=None, discussion_points=None) -> dict:
+def validate_draft(
+    draft: dict,
+    *,
+    snapshot,
+    sources,
+    facts,
+    nominations=None,
+    discussion_points=None,
+    structured_block_ids: set[str] | None = None,
+) -> dict:
     """确定性系统完整性校验：清洗内部编号、校验引用真实存在与同病例归属，不生成红黄灯或逐句审核状态。"""
     del nominations
     result = deepcopy(draft)
@@ -374,8 +383,16 @@ def validate_draft(draft: dict, *, snapshot, sources, facts, nominations=None, d
             missing_ref_blocks += 1
         # 仅保留当前病例内已核实存在的原始引用编号，绝不伪造或借用跨病例编号。
         block["fact_ids"] = list(dict.fromkeys(valid_ids))
+        # 严禁仅凭 fact_ids 全部指向结构化表且 inferred=False 就将 AI 自由归纳升级为 structured；
+        # 只有确实由程序结构化直出模板构造的句块才可标记为 structured。
         all_structured = bool(valid_ids) and all(refs[k].row is not None for k in valid_ids)
-        block["provenance"] = "structured" if (all_structured and not block.get("inferred")) else "ai_summary"
+        explicitly_projected = (
+            (structured_block_ids is not None and block.get("block_id") in structured_block_ids)
+            or block.get("provenance") == "structured"
+        )
+        block["provenance"] = (
+            "structured" if (explicitly_projected and all_structured and not block.get("inferred")) else "ai_summary"
+        )
         # 新生成材料退出旧逐句审核状态机，不自动写入 approved / pending_review / hard_conflict。
         block["verification_status"] = ""
         block["verification_issues"] = []

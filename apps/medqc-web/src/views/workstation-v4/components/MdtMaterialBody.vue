@@ -33,7 +33,14 @@ export function mdtSections(draft: MdtDraft) {
     {
       id: '3',
       title: 'AI 诊疗经过',
-      rows: rows(d.course),
+      rows: [
+        ...rows(d.course),
+        ...(d.treatment || []).map((block) => ({
+          block,
+          label: '治疗经过',
+          groupTag: 'ai' as const,
+        })),
+      ],
     },
     {
       id: '4',
@@ -53,6 +60,11 @@ export function mdtSections(draft: MdtDraft) {
             groupTag: 'fact' as const,
           })),
         ]),
+        ...(d.key_findings || []).map((block) => ({
+          block,
+          label: '关键检验与检查摘录',
+          groupTag: 'fact' as const,
+        })),
         ...(d.extra_hints || []).map((block) => ({
           block,
           extra: true,
@@ -88,6 +100,7 @@ export function mdtSections(draft: MdtDraft) {
 import { computed, nextTick, reactive, ref, watch, type ComponentPublicInstance } from 'vue'
 import { Button as AButton } from 'ant-design-vue'
 import MqIcon from '@/components/icons/MqIcon.vue'
+import { MDT_LAB_PAGE_SIZE } from '../utils/workstationListPagination'
 
 export type RawPanelKey =
   | 'diagnoses'
@@ -104,9 +117,12 @@ const props = defineProps<{
   readonly: boolean
   busy: boolean
   canEvidence: boolean
+  conflict?: boolean
+  opinionText?: string
 }>()
 const emit = defineEmits<{
   edit: [block: MdtBlock]
+  'update:opinion-text': [text: string]
   'save-opinion': [text: string]
   evidence: [factIds: string[]]
   adopt: [block: MdtBlock]
@@ -125,25 +141,26 @@ const expandedRaw = reactive(new Set<RawPanelKey>())
 const labFilterMode = ref<'all' | 'abnormal'>('all')
 const labSpecimenFilter = ref<string>('all')
 const labPage = ref(1)
-const LAB_PAGE_SIZE = 30
-const opinionText = ref('')
-
-watch(
-  () => props.draft.material_id,
-  () => {
-    folded.clear()
-    expandedRaw.clear()
-    labFilterMode.value = 'all'
-    labSpecimenFilter.value = 'all'
-    labPage.value = 1
+const localOpinionText = ref('')
+const opinionText = computed({
+  get: () => (props.opinionText !== undefined ? props.opinionText : localOpinionText.value),
+  set: (val: string) => {
+    localOpinionText.value = val
+    emit('update:opinion-text', val)
   },
-  { immediate: true },
-)
+})
 
 watch(
-  () => props.draft.content_json.mdt_opinion?.text,
-  (val) => {
-    opinionText.value = val ?? ''
+  () => [props.draft.material_id, props.draft.revision, props.draft.content_json.mdt_opinion?.text],
+  ([matId, , val], oldVal) => {
+    if (!oldVal || matId !== oldVal[0]) {
+      folded.clear()
+      expandedRaw.clear()
+      labFilterMode.value = 'all'
+      labSpecimenFilter.value = 'all'
+      labPage.value = 1
+    }
+    localOpinionText.value = typeof val === 'string' ? val : ''
   },
   { immediate: true },
 )
@@ -192,24 +209,32 @@ function references(block: MdtBlock) {
   return [block.alert, block.rule, ...(block.fact_ids || [])].filter((id): id is string => !!id)
 }
 
+// 严格复用结构化报告异常标志映射，绝不基于检验结果自由文本（如“未检出”“未见异常”“阳性”）做正则推断。
+const STRUCTURED_HIGH_FLAGS = new Set(['H', 'HH', 'HI', 'HIGH', '↑', '↑↑', '偏高', '高', '阳性', '弱阳性', '异常', 'A', 'AA', 'POS', 'POSITIVE', 'CRIT', '危急', '危急值', '+', '++', '+++', '++++'])
+const STRUCTURED_LOW_FLAGS = new Set(['L', 'LL', 'LO', 'LOW', '↓', '↓↓', '偏低', '低'])
+const STRUCTURED_ABNORMAL_FLAGS = new Set([...STRUCTURED_HIGH_FLAGS, ...STRUCTURED_LOW_FLAGS])
+
+function normalizeFlag(flag?: string) {
+  return (flag || '').trim().toUpperCase()
+}
+
 function flagClass(flag?: string) {
-  if (['H', 'HH', '↑', '偏高', '高', '阳性', '异常'].includes(flag || '')) return 'is-high'
-  if (['L', 'LL', '↓', '偏低', '低'].includes(flag || '')) return 'is-low'
+  const ind = normalizeFlag(flag)
+  if (STRUCTURED_HIGH_FLAGS.has(ind)) return 'is-high'
+  if (STRUCTURED_LOW_FLAGS.has(ind)) return 'is-low'
   return ''
 }
 
 function flagSymbol(flag?: string) {
-  if (['H', 'HH', '偏高'].includes(flag || '')) return '↑ '
-  if (['L', 'LL', '偏低'].includes(flag || '')) return '↓ '
+  const ind = normalizeFlag(flag)
+  if (['H', 'HH', 'HI', 'HIGH', '偏高'].includes(ind)) return '↑ '
+  if (['L', 'LL', 'LO', 'LOW', '偏低'].includes(ind)) return '↓ '
   return ''
 }
 
 function isAbnormalRow(row: Content['labs'][number]) {
-  const ind = (row.abnormal_indicator || '').trim().toUpperCase()
-  if (['H', 'HH', 'L', 'LL', '↑', '↓', '偏高', '偏低', '高', '低', '阳性', '异常', 'A'].includes(ind)) {
-    return true
-  }
-  return /阳性|弱阳性|\+{1,4}|检出|查见|异常/.test(row.value || '')
+  const ind = normalizeFlag(row.abnormal_indicator)
+  return Boolean(ind) && STRUCTURED_ABNORMAL_FLAGS.has(ind)
 }
 
 const patientInfo = computed(() => content.value.patient_info)
@@ -230,7 +255,12 @@ const allLabRows = computed(() =>
   (content.value.labs || []).map((row) => ({
     id: row.fact_id,
     itemName: row.item_name || row.item_code || '—',
-    specimen: (row.specimen || '').trim() || '未注明',
+    specimen:
+      row.specimen_status === 'conflict'
+        ? (row.specimen || '').trim()
+          ? `${(row.specimen || '').trim()}（来源冲突待核）`
+          : '来源冲突（待核）'
+        : (row.specimen || '').trim() || '未注明',
     reportTime: formatPaddedQcTaskDateTime(row.report_time),
     value: row.value || '—',
     unit: row.unit || '',
@@ -258,10 +288,10 @@ const filteredLabRows = computed(() =>
   }),
 )
 
-const labTotalPages = computed(() => Math.max(1, Math.ceil(filteredLabRows.value.length / LAB_PAGE_SIZE)))
+const labTotalPages = computed(() => Math.max(1, Math.ceil(filteredLabRows.value.length / MDT_LAB_PAGE_SIZE)))
 const pagedLabRows = computed(() => {
-  const start = (labPage.value - 1) * LAB_PAGE_SIZE
-  return filteredLabRows.value.slice(start, start + LAB_PAGE_SIZE)
+  const start = (labPage.value - 1) * MDT_LAB_PAGE_SIZE
+  return filteredLabRows.value.slice(start, start + MDT_LAB_PAGE_SIZE)
 })
 
 const orderRows = computed(() =>
@@ -319,8 +349,20 @@ const opinionDirty = computed(
   () => opinionText.value.trim() !== (content.value.mdt_opinion?.text ?? '').trim(),
 )
 
+const opinionEditable = computed(
+  () =>
+    !props.readonly ||
+    Boolean(
+      props.conflict &&
+        props.draft.status === 'draft' &&
+        !props.draft.history_only &&
+        !props.draft.pending_director &&
+        props.draft.permissions.can_edit,
+    ),
+)
+
 function saveOpinion() {
-  if (props.readonly || props.busy) return
+  if (props.readonly || props.busy || props.conflict) return
   emit('save-opinion', opinionText.value)
 }
 </script>
@@ -777,7 +819,7 @@ function saveOpinion() {
                   >
                     上一页
                   </button>
-                  <span class="mq-mono">第 {{ labPage }} / {{ labTotalPages }} 页（每页 {{ LAB_PAGE_SIZE }} 条，完整保留全部 {{ filteredLabRows.length }} 条）</span>
+                  <span class="mq-mono">第 {{ labPage }} / {{ labTotalPages }} 页（每页 {{ MDT_LAB_PAGE_SIZE }} 条，完整保留全部 {{ filteredLabRows.length }} 条）</span>
                   <button
                     type="button"
                     class="mq-btn"
@@ -897,9 +939,23 @@ function saveOpinion() {
                       <strong>{{ item.title }}</strong>
                       <span class="exam-card-time mq-mono">{{ formatPaddedQcTaskDateTime(item.time) }}</span>
                     </div>
+                    <a-button
+                      v-if="canEvidence && (item.doc_ref || item.fact_ids?.length)"
+                      type="link"
+                      :disabled="busy"
+                      @click="emit('evidence', item.doc_ref ? [item.doc_ref] : (item.fact_ids || []))"
+                    >
+                      <MqIcon
+                        name="doc"
+                        :size="15"
+                      />查看完整原文
+                    </a-button>
                   </div>
                   <p class="exam-card-conclusion">
-                    {{ item.excerpt }}
+                    {{ item.excerpt }}<span
+                      v-if="item.truncated"
+                      class="mq-field__hint"
+                    >（摘要，点击上方查看完整原文）</span>
                   </p>
                 </article>
               </div>
@@ -1075,10 +1131,10 @@ function saveOpinion() {
                       <span class="exam-card-time mq-mono">{{ formatPaddedQcTaskDateTime(item.time) }}</span>
                     </div>
                     <a-button
-                      v-if="canEvidence && item.fact_ids?.length"
+                      v-if="canEvidence && (item.doc_ref || item.fact_ids?.length)"
                       type="link"
                       :disabled="busy"
-                      @click="emit('evidence', item.fact_ids)"
+                      @click="emit('evidence', item.doc_ref ? [item.doc_ref] : (item.fact_ids || []))"
                     >
                       <MqIcon
                         name="doc"
@@ -1113,6 +1169,14 @@ function saveOpinion() {
                         :size="15"
                       />查看原文
                     </a-button>
+                    <a-button
+                      v-if="!readonly"
+                      type="text"
+                      :disabled="busy"
+                      @click="emit('edit', block)"
+                    >
+                      修改此句
+                    </a-button>
                   </div>
                 </div>
               </template>
@@ -1125,12 +1189,10 @@ function saveOpinion() {
             </div>
           </div>
 
-          <!-- 5.6 重点检验/治疗摘录与资料提示 -->
+          <!-- 5.6 资料完整性与系统提示（仅展示程序级缺口与来源提示，不再混入 AI 自由归纳） -->
           <div
             v-if="
-              content.key_findings?.length ||
-                content.treatment?.length ||
-                content.gaps?.qc?.length ||
+              content.gaps?.qc?.length ||
                 content.gaps?.department_checklist?.length ||
                 content.warnings?.length
             "
@@ -1145,7 +1207,7 @@ function saveOpinion() {
               :aria-expanded="expandedRaw.has('gaps')"
               @click="toggleRaw('gaps')"
             >
-              <strong>重点指标摘录与资料完整性提示</strong>
+              <strong>资料完整性与系统提示</strong>
               <span class="raw-group-meta">
                 提示 {{ (content.gaps?.qc?.length || 0) + (content.gaps?.department_checklist?.length || 0) + (content.warnings?.length || 0) }} 项
               </span>
@@ -1155,58 +1217,6 @@ function saveOpinion() {
               v-if="expandedRaw.has('gaps')"
               class="raw-group-body"
             >
-              <template v-if="content.key_findings?.length">
-                <h4>关键检验与检查摘录</h4>
-                <div
-                  v-for="block in content.key_findings"
-                  :key="block.block_id"
-                  :data-block-id="block.block_id"
-                  class="sentence"
-                >
-                  <p class="sentence-text">
-                    {{ block.text }}
-                  </p>
-                  <div class="actions sentence-actions">
-                    <a-button
-                      v-if="canEvidence && references(block).length"
-                      type="link"
-                      :disabled="busy"
-                      @click="emit('evidence', references(block))"
-                    >
-                      <MqIcon
-                        name="doc"
-                        :size="15"
-                      />查看原文
-                    </a-button>
-                  </div>
-                </div>
-              </template>
-              <template v-if="content.treatment?.length">
-                <h4>住院治疗与反应摘录</h4>
-                <div
-                  v-for="block in content.treatment"
-                  :key="block.block_id"
-                  :data-block-id="block.block_id"
-                  class="sentence"
-                >
-                  <p class="sentence-text">
-                    {{ block.text }}
-                  </p>
-                  <div class="actions sentence-actions">
-                    <a-button
-                      v-if="canEvidence && references(block).length"
-                      type="link"
-                      :disabled="busy"
-                      @click="emit('evidence', references(block))"
-                    >
-                      <MqIcon
-                        name="doc"
-                        :size="15"
-                      />查看原文
-                    </a-button>
-                  </div>
-                </div>
-              </template>
               <div
                 v-if="content.gaps?.qc?.length || content.gaps?.department_checklist?.length || content.warnings?.length"
                 class="gaps"
@@ -1253,7 +1263,7 @@ function saveOpinion() {
           <p class="mq-field__hint">
             最终诊疗与多学科讨论意见由临床医生结合原始资料与现场讨论结果填写，AI 不代填最终决议。
           </p>
-          <template v-if="!readonly">
+          <template v-if="opinionEditable">
             <textarea
               v-model="opinionText"
               class="mq-input opinion-textarea"
@@ -1261,14 +1271,14 @@ function saveOpinion() {
               aria-label="MDT 讨论意见"
               rows="5"
               placeholder="请填写本次 MDT 讨论结论、各科主要意见及下一步诊疗计划…"
-              :disabled="busy"
+              :disabled="busy || !!conflict"
             />
             <div class="opinion-actions">
               <button
                 type="button"
                 class="mq-btn mq-btn--primary"
                 data-testid="mdt-opinion-save"
-                :disabled="busy || !opinionDirty"
+                :disabled="busy || !!conflict || !opinionDirty"
                 @click="saveOpinion"
               >
                 {{ busy ? '正在保存…' : '保存讨论意见' }}
@@ -1284,7 +1294,7 @@ function saveOpinion() {
             class="mq-soft opinion-readonly"
             data-testid="mdt-opinion-readonly"
           >
-            {{ opinionText.trim() || '本版签署时未填写额外 MDT 讨论意见。' }}
+            {{ (content.mdt_opinion?.text ?? '').trim() || '本版签署时未填写额外 MDT 讨论意见。' }}
           </div>
         </div>
       </template>
