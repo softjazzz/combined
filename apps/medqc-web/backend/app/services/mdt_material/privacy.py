@@ -291,13 +291,11 @@ def model_key(client) -> str:
     return name if isinstance(name, str) else ""
 
 
-# 不允许任意模型标签进入统计或错误日志。已彻底移除自动 repair 与 critic 阶段。
+# 不允许任意模型标签进入统计或错误日志。已彻底移除自动 repair、critic、compress 与 supplement 阶段。
 _LIMITS = {
     "suggestions": 3000,
     "extract": 8192,
     "draft": 24576,
-    "compress": 16384,
-    "supplement": 8192,
 }
 
 

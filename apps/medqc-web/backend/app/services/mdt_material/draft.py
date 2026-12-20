@@ -683,7 +683,7 @@ def assemble(
     }
     for section, (prefix, fields) in _SECTIONS.items():
         source = rows(raw, section)
-        if not source and section in {"summary", "course", "diagnoses"}:
+        if not source and section in {"summary", "course"}:
             raise DraftError("missing_key_section")
         if section == "course" and all(
             row.get("date") and isinstance(row.get("date"), str) for row in source
@@ -700,7 +700,7 @@ def assemble(
             ref_card_map=all_cards or None,
             structured_ids_out=card_obj_ids,
         )
-    # 不让成稿遗漏已经抽取的诊断，同时合并重复诊断避免冗余审阅。
+    # 合并重复诊断并补充已抽取的有效诊断（过滤鉴别诊断定义与排除性表述）。
     result["diagnoses"] = _dedupe_diagnoses(result["diagnoses"], facts)
     # 标题未带 fact_ids 时，仅按已装配诊断的精确完整诊断名确定性关联依据（不做模糊关键词补挂；无精确命中仍保持空以交校验拦截）。
     if not result["title"]["fact_ids"]:
@@ -722,12 +722,18 @@ def assemble(
                 [f for f in facts if f.get("category") == "治疗用药"][-COUNTS["treatment"] :], 1
             )
         ]
-    result["data_alerts"] = _responses(
-        raw, nominations["anomalies"], "data_alerts", "alert", "is_error", card_map=all_cards or None
-    )
-    result["rule_hints"] = _responses(
-        raw, nominations["rules"], "rule_hints", "rule", "applicable", card_map=all_cards or None
-    )
+    if nominations.get("anomalies"):
+        result["data_alerts"] = _responses(
+            raw, nominations["anomalies"], "data_alerts", "alert", "is_error", card_map=all_cards or None
+        )
+    else:
+        result["data_alerts"] = []
+    if nominations.get("rules"):
+        result["rule_hints"] = _responses(
+            raw, nominations["rules"], "rule_hints", "rule", "applicable", card_map=all_cards or None
+        )
+    else:
+        result["rule_hints"] = []
     result["dept_focus"] = [{"dept": d, "items": []} for d in dict.fromkeys(inputs["departments"])]
     add_focus(
         result,
