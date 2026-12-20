@@ -379,32 +379,32 @@ def test_modified_signed_copy_is_never_exported(generate, environment, pg, tampe
     assert response.status_code == 409 and "合成篡改" not in response.text
 
 
-@pytest.mark.parametrize(
-    ("path", "unsafe", "reason"),
-    [
-        ("{discussion_points,0,text}", "建【F012】议换用合成药", "指令性"),
-        # MDT-SIMPLIFY-02-R2：自由文本“合成药在用”已退出正则硬阻断（进入专项待审）；
-        # 旧绿灯篡改防护改以确定性 A 类数值冲突验证不可绕过签署与导出。
-        ("{summary,0,text}", "合成甲数值 999 μmol/L", "明确冲突"),
-    ],
-)
-def test_legacy_green_status_cannot_bypass_review(generate, environment, pg, path, unsafe, reason):  # noqa: F811
+def test_legacy_draft_is_directly_signable_without_mutating_blocks_and_signed_export_checks_hash(
+    generate, environment, pg
+):  # noqa: F811
+    """MDT-SIMPLIFY-03：取消红黄灯与指令词阻断后，含历史待审标记的草稿允许整篇签署，且绝不自动写入 approved。"""
     client = environment[0]
     url = generate()
     view = data(client.get(url, params=CASE))
-    assert view["permissions"]["can_review"]
+    legacy_block = dict(
+        view["content_json"]["summary"][0],
+        review_status="pending_review",
+        verification_issues=["wording_unverified"],
+    )
     with pg.begin() as conn:
         conn.execute(
             text("""UPDATE qc.mdt_material
-                    SET content_json=jsonb_set(content_json, CAST(:path AS text[]), to_jsonb(CAST(:s AS text)))
+                    SET content_json=jsonb_set(content_json, '{summary,0}', CAST(:blk AS jsonb))
                     WHERE material_id=:id"""),
-            {"id": view["material_id"], "path": path, "s": unsafe},
+            {"id": view["material_id"], "blk": json.dumps(legacy_block, ensure_ascii=False)},
         )
     old = data(client.get(url, params=CASE))
-    assert not old["permissions"]["can_review"] and reason in "".join(old["blockers"])
-    response = client.post(url + "/review", params=CASE, json={"revision": old["revision"]})
-    assert response.status_code == 409 and reason in response.json()["detail"]
-    assert download(client, url, old).status_code == 409
+    assert old["permissions"]["can_review"] and not old["blockers"]
+    signed = data(client.post(url + "/review", params=CASE, json={"revision": old["revision"]}))
+    assert signed["status"] == "reviewed"
+    # 历史句块保持原状，绝不伪造 review_status="approved"
+    assert signed["content_json"]["summary"][0].get("review_status") == "pending_review"
+    assert download(client, url, signed).status_code == 200
 
 
 def test_legacy_signature_can_be_read_but_not_exported(reviewed, pg):  # noqa: F811

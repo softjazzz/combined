@@ -111,12 +111,11 @@ def test_protected_sections_and_overflow_review(setup, length):
     raw["extra_hints"] = [block() for _ in range(5)]
     out = run(setup)
     content = out["content_json"]
-    assert len(content["diagnoses"]) == 13 and len(content["extra_hints"]) == 3
+    assert len(content["diagnoses"]) == 13 and len(content["extra_hints"]) == 4
     assert len(content["issues"][0]["evidence"]) == 6
-    assert content["issues"][0]["evidence"][5]["verification_status"] != "verified"
+    assert content["issues"][0]["evidence"][5]["verification_issues"] == []
     assert content["gaps"]["qc"] == ["资料不足"]
-    assert calls[0][:2] == ("draft", True)
-    assert all(not c[1] for c in calls[1:])
+    assert calls == [("draft", True, calls[0][2])]
     assert "client-id" not in repr(content) and "confirmed_by_doctor" not in repr(content)
     assert len({b["block_id"] for b in content["diagnoses"]}) == 13
     assert "local-record" not in repr(content)
@@ -125,7 +124,7 @@ def test_protected_sections_and_overflow_review(setup, length):
 
 @pytest.mark.parametrize(
     "error",
-    ["empty", "missing_course", "missing_question", "missing_answer", "duplicate_answer", "fake_rule"],
+    ["empty", "missing_course", "missing_question", "missing_answer", "duplicate_answer"],
 )
 def test_incomplete_draft_fails_closed(setup, error):
     args, replies, _ = setup
@@ -140,33 +139,30 @@ def test_incomplete_draft_fails_closed(setup, error):
         args["nominations"]["anomalies"] = [{"alert_id": "A01"}]
     if error == "duplicate_answer":
         raw["issues"] *= 2
-    if error == "fake_rule":
-        raw["rule_hints"] = [{**block(), "rule": "R01", "applicable": False, "reason": "合成"}]
     with pytest.raises(DraftError):
         run(setup)
 
 
-def test_title_hard_conflict_never_triggers_auto_repair(setup):
-    """主链已彻底取消自动 repair：标题数值冲突保持 number_unverified，0 次 repair 调用。"""
+def test_title_never_triggers_auto_repair_or_traffic_light(setup):
+    """主链已彻底取消自动 repair、compress 与红黄灯状态。"""
     _, replies, calls = setup
     replies["draft"]["title"] = block("Dose 5 mg")
     out = run(setup)
     title = out["content_json"]["title"]
-    assert title["text"] == "Dose 5 mg" and title["verification_status"] == "number_unverified"
-    assert title["review_status"] == "hard_conflict"
+    assert title["text"] == "Dose 5 mg" and title["verification_issues"] == []
+    assert "review_status" not in title
     assert out["content_json"]["summary"][0]["text"] == "Dose 10 mg"
-    assert sum(c[0] == "repair" for c in calls) == 0
-    assert out["stats_json"]["pending_count"] == 1 and "待核对" not in title["text"]
+    assert [c[0] for c in calls] == ["draft"]
+    assert out["stats_json"]["pending_count"] == 0 and "待核对" not in title["text"]
 
 
-def test_compress_preserves_numbers_and_rechecks(setup):
+def test_long_title_no_longer_triggers_extra_compress_call(setup):
     _, replies, calls = setup
     original = "本次病程回顾" * 12 + "Dose 10 mg"
     replies["draft"]["title"] = block(original)
-    replies["compress"] = {"patches": [{"block_id": "b-title-1", "text": "Dose 5 mg"}]}
     out = run(setup)
     assert out["content_json"]["title"]["text"] == original
-    assert sum(c[0] == "compress" for c in calls) == 1
+    assert [c[0] for c in calls] == ["draft"]
 
 
 def test_only_server_structured_data_and_source_labels_survive(setup):
@@ -189,13 +185,13 @@ def test_only_server_structured_data_and_source_labels_survive(setup):
     json.dumps(out, allow_nan=False)
 
 
-def test_checklist_missing_once_then_measured_again(setup, monkeypatch):
+def test_checklist_filled_in_single_draft_without_extra_supplement(setup, monkeypatch):
     args, replies, calls = setup
     args["inputs"]["departments"] = ["合成科"]
     monkeypatch.setitem(pipeline.DEPT_CHECKLIST, "合成科", [("剂量", ["Dose"]), ("缺失", ["未匹配"])])
-    replies["supplement"] = {"dept_focus": [{"dept": "合成科", "items": [{**block(), "check": "剂量"}]}]}
+    replies["draft"]["dept_focus"] = [{"dept": "合成科", "items": [{**block(), "check": "剂量"}]}]
     out = run(setup)
-    assert sum(c[0] == "supplement" for c in calls) == 1
+    assert [c[0] for c in calls] == ["draft"]
     assert out["content_json"]["dept_focus"][0]["items"][0]["text"] == "Dose 10 mg"
     assert "缺失" in str(out["content_json"]["gaps"]["department_checklist"])
     assert out["stats_json"]["checklist_covered"] == 1
@@ -214,10 +210,9 @@ def test_empty_focus_distinguishes_missing_configuration_evidence_and_result(set
     assert out["content_json"]["dept_focus"] == [
         {"dept": "肿瘤科", "items": [], "empty_reason": "专科核对清单未配置"},
         {"dept": "心内科", "items": [], "empty_reason": "未检出清单相关证据"},
-        {"dept": "合成科", "items": [], "empty_reason": "清单相关证据待核对"},
+        {"dept": "合成科", "items": [], "empty_reason": "相关证据见原始临床资料"},
     ]
-    assert [call[0] for call in calls] == ["draft", "supplement"]
-    assert calls[1][2]["missing"] == [{"dept": "合成科", "check": "剂量", "fact_ids": ["F001"]}]
+    assert [call[0] for call in calls] == ["draft"]
     stats = out["stats_json"]
     assert stats["checklist_missing"] == ["合成科 · 剂量"]
     assert stats["checklist_not_found"] and all("心内科" in row for row in stats["checklist_not_found"])
@@ -245,7 +240,7 @@ def test_checklist_alias_preserves_invited_name_and_verified_result(setup, selec
     (group,) = out["content_json"]["dept_focus"]
     assert group["dept"] == selected and "empty_reason" not in group
     (item,) = group["items"]
-    assert item["text"] == result and item["verification_status"] == "verified"
+    assert item["text"] == result and item["fact_ids"] == ["X01"]
     assert out["stats_json"]["checklist_covered"] == 1
     assert [call[0] for call in calls] == ["draft"]
 
@@ -271,9 +266,9 @@ def test_unrelated_heart_rate_does_not_fill_ecg_in_draft_or_supplement(setup, ha
     assert group["items"] == [] and stats["checklist_covered"] == 0
     gap = "心内科 · 心电图（病历未见）"
     if has_ecg:
-        assert [call[0] for call in calls] == ["draft", "supplement"]
+        assert [call[0] for call in calls] == ["draft"]
         assert stats["checklist_missing"] == ["心内科 · 心电图"]
-        assert group["empty_reason"] == "清单相关证据待核对"
+        assert group["empty_reason"] == "相关证据见原始临床资料"
         assert gap not in content["gaps"]["department_checklist"]
     else:
         assert [call[0] for call in calls] == ["draft"]
@@ -283,24 +278,23 @@ def test_unrelated_heart_rate_does_not_fill_ecg_in_draft_or_supplement(setup, ha
 
 
 @pytest.mark.parametrize("refs", [["F002"], ["F002", "F003"], ["F003"]])
-def test_focus_supplement_cannot_use_another_checks_evidence(setup, refs):
-    """专科核对补写同样严禁跨清单借用其他核对项的证据，且不触发自动 repair。"""
+def test_focus_cannot_use_another_checks_evidence(setup, refs):
+    """专科核对严禁跨清单借用其他核对项的证据，且不再发起额外 supplement 或 repair 调用。"""
     args, replies, calls = setup
     args["inputs"]["departments"] = ["心内科"]
     add_heart_fact(args, "F002", "心率80次/分")
     add_heart_fact(args, "F003", "心电图窦性心律")
-    replies["draft"]["dept_focus"] = [{"dept": "心血管内科", "items": []}]
     text = "心率80次/分" if "F002" in refs else "心电图窦性心律"
-    replies["supplement"] = {
-        "dept_focus": [{"dept": "心血管内科", "items": [{"check": "心电图", "text": text, "fact_ids": refs}]}]
-    }
+    replies["draft"]["dept_focus"] = [
+        {"dept": "心血管内科", "items": [{"check": "心电图", "text": text, "fact_ids": refs}]}
+    ]
     out = run(setup)
-    assert [call[0] for call in calls] == ["draft", "supplement"]
+    assert [call[0] for call in calls] == ["draft"]
     items = out["content_json"]["dept_focus"][0]["items"]
     if "F002" in refs:
         assert items == []
     else:
-        assert len(items) == 1 and items[0]["fact_ids"] == ["F003"] and items[0]["verification_status"] == "verified"
+        assert len(items) == 1 and items[0]["fact_ids"] == ["F003"] and items[0]["verification_issues"] == []
 
 
 @pytest.mark.parametrize(
@@ -328,7 +322,7 @@ def test_chest_imaging_checklist_rejects_pct_and_hct_substrings(setup, val, cate
     out = run(setup)
     items = out["content_json"]["dept_focus"][0]["items"]
     if expected_filled:
-        assert len(items) == 1 and items[0]["verification_status"] == "verified"
+        assert len(items) == 1 and items[0]["fact_ids"] == ["F002"]
     else:
         assert items == [] and out["stats_json"]["checklist_covered"] == 0
 
@@ -352,12 +346,13 @@ def test_abdominal_imaging_checklist_rejects_other_anatomical_sites(setup, val, 
     out = run(setup)
     items = out["content_json"]["dept_focus"][0]["items"]
     if expected_filled:
-        assert len(items) == 1 and items[0]["verification_status"] == "verified"
+        assert len(items) == 1 and items[0]["fact_ids"] == ["F002"]
     else:
         assert items == [] and out["stats_json"]["checklist_covered"] == 0
 
 
-def test_structured_checklist_and_missing_placeholder_are_resolved(setup, monkeypatch):
+def test_structured_checklist_and_missing_placeholder_are_resolved_without_extra_llm(setup, monkeypatch):
+    """命中的结构化检查报告卡由程序直接安全补挂至 dept_focus，不再发起额外 supplement 模型调用。"""
     args, replies, calls = setup
     args["sources"].exams.append(
         {
@@ -372,18 +367,13 @@ def test_structured_checklist_and_missing_placeholder_are_resolved(setup, monkey
     replies["draft"]["dept_focus"] = [
         {"dept": "合成科", "items": [{"check": "影像检查", "text": "病历未见"}]}
     ]
-    replies["supplement"] = {
-        "dept_focus": [
-            {"dept": "合成科", "items": [{"check": "影像检查", "text": "合成报告原文", "fact_ids": ["X01"]}]}
-        ]
-    }
     out = run(setup)
-    assert calls[1][0] == "supplement" and calls[1][2]["facts"][0]["fact_id"] == "X01"
-    assert out["content_json"]["dept_focus"][0]["items"][0]["text"] == "合成报告原文"
+    assert [c[0] for c in calls] == ["draft"]
+    assert "合成报告原文" in out["content_json"]["dept_focus"][0]["items"][0]["text"]
     assert "影像检查" not in str(out["content_json"]["gaps"])
 
 
-def test_repair_cannot_hide_diagnosis_or_nomination_decision(setup):
+def test_nominations_preserved_without_blocking_stats(setup):
     args, replies, calls = setup
     args["nominations"] = {
         "rules": [{"rule_id": "R01", "document_ids": ["local-record"]}],
@@ -394,40 +384,16 @@ def test_repair_cannot_hide_diagnosis_or_nomination_decision(setup):
         data_alerts=[{**block(), "alert": "A01", "is_error": True, "reason": "仅为疑似"}],
         rule_hints=[{**block(), "rule": "R01", "applicable": False, "reason": "依据不足"}],
     )
-    replies["repair"] = {
-        "patches": [
-            {"block_id": "b-dx-1", "text": "病历未见", "fact_ids": []},
-            {"block_id": "b-rule-1", "text": "病历未见", "fact_ids": []},
-        ]
-    }
     out = run(setup)
     content = out["content_json"]
     assert "合成诊断甲" in content["diagnoses"][0]["text"]
-    assert content["rule_hints"][0]["verification_status"] != "verified"
-    assert content["data_alerts"][0]["is_error"] and out["stats_json"]["unread_alerts"] == 1
+    assert content["data_alerts"][0]["is_error"] is True
+    assert out["stats_json"]["unread_alerts"] == 0
     assert recount(content, out["stats_json"]) == out["stats_json"]
-    assert recount(acknowledge(content, "A01"), out["stats_json"]) == {
-        **out["stats_json"],
-        "unread_alerts": 0,
-    }
+    assert acknowledge(content, "A01")["data_alerts"][0]["acknowledged"] is True
 
 
-def test_patch_protection_uses_sections_even_when_ids_change(setup):
-    content = run(setup)["content_json"]
-    protected = ["diagnoses", "data_alerts", "rule_hints"]
-    for section in protected:
-        content[section] = [{"block_id": section, "text": "保留结论，原始依据", "fact_ids": ["F001"]}]
-    content["summary"] = [{"block_id": "b-dx-1", "text": "原始摘要，依据"}]
-    selected = [*protected, "b-dx-1"]
-    response = {"patches": [{"block_id": key, "text": "改写", "fact_ids": []} for key in selected]}
-    pipeline._apply_compress_patches(content, response, selected)
-    for section in protected:
-        assert content[section][0]["text"] == "保留结论，原始依据"
-        assert content[section][0]["fact_ids"] == ["F001"]
-    assert content["summary"][0]["text"] == "改写"
-
-
-def test_supplement_uses_real_privacy_boundary_without_auto_repair(setup, monkeypatch):
+def test_draft_uses_real_privacy_boundary_in_single_stage(setup, monkeypatch):
     from app.services.mdt_material.privacy import IdentityScope, call_json
 
     args, replies, _ = setup
@@ -447,7 +413,7 @@ def test_supplement_uses_real_privacy_boundary_without_auto_repair(setup, monkey
     replies["draft"]["title"] = block("Dose 5 mg")
     monkeypatch.setattr(pipeline, "call_json", call_json)
     result = run(setup)
-    assert set(result["model_info_json"]["stages"]) == {"draft", "supplement"}
+    assert set(result["model_info_json"]["stages"]) == {"draft"}
 
 
 def test_p1_embedded_date_consult_aggregation_dx_dedupe_and_rule_punctuation():

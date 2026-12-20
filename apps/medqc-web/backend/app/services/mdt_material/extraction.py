@@ -260,12 +260,16 @@ def _parse(batch, result, *, retry: bool = False):
     return complete
 
 
+MAX_BATCH_SEGMENTS = 2
+MAX_BATCH_CHARS = 3600
+
+
 def _batches(segments):
     """控制单批抽取字符与段数上限，降低长病历 JSON 输出截断率。"""
     batch = []
     used = 0
     for segment in segments:
-        if batch and (used + len(segment.content) > 3600 or len(batch) >= 2):
+        if batch and (used + len(segment.content) > MAX_BATCH_CHARS or len(batch) >= MAX_BATCH_SEGMENTS):
             yield batch
             batch = []
             used = 0

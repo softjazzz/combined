@@ -240,42 +240,35 @@ def test_untrusted_input_and_disabled_review_cannot_change_the_draft(draft, monk
     assert fallback["revision"] == view["revision"] and fallback["content_json"] == view["content_json"]
 
 
-def test_edits_revalidate_and_confirm_one_issue_at_a_time(draft, pg):  # noqa: F811
+def test_edits_persist_with_optimistic_lock_and_retire_per_block_confirm(draft, pg):  # noqa: F811
+    """MDT-SIMPLIFY-03：医生可自由编辑正文与第6部分讨论意见，乐观锁防覆盖，旧逐句 confirm 返回 410 Gone。"""
     client, url, original = draft
     stale = {"revision": original["revision"]}
 
-    def patch(view, action, **params):
+    def patch(view, action, block_path=SUMMARY, **params):
         body = {"revision": view["revision"], "action": action, **params}
-        return client.patch(url + SUMMARY, params=CASE, json=body)
+        return client.patch(url + block_path, params=CASE, json=body)
 
-    directive = data(patch(original, "edit", text="合成甲应立即治疗。"))
-    assert directive["revision"] == original["revision"] + 1
-    assert "directive_unverified" in directive["content_json"]["summary"][0]["verification_issues"]
-    assert directive["blockers"] and directive["stats_json"]["pending_count"] == 1
-    assert patch(directive, "confirm", issue="directive_unverified").status_code == 422
+    edited = data(patch(original, "edit", text="医生修订后的病情摘要。"))
+    assert edited["revision"] == original["revision"] + 1
+    assert edited["content_json"]["summary"][0]["text"] == "医生修订后的病情摘要。"
+    assert edited["content_json"]["summary"][0].get("verification_issues") == []
+    assert not edited["blockers"] and edited["stats_json"]["pending_count"] == 0
+    assert patch(edited, "confirm", issue="wording_unverified").status_code == 410
     assert patch(original, "delete").status_code == 409
     assert client.post(url + "/review", params=CASE, json=stale).status_code == 409
-    # MDT-SIMPLIFY-02-R2：自由文本 F001 不再由正则校验定性方向词“偏高”，确定性未核实数值 73% 仍严格触发 number_unverified 硬冲突且禁止确认。
-    multi = data(patch(directive, "edit", text="合成甲数值 73%，偏高。"))
-    assert set(multi["content_json"]["summary"][0]["verification_issues"]) == {
-        "number_unverified",
-    }
-    assert patch(multi, "confirm", issue="number_unverified").status_code == 422
-    assert client.post(url + "/review", params=CASE, json={"revision": multi["revision"]}).status_code == 409
-    # 无硬矛盾的普通待核（如缺少共同词）允许医生逐项确认。
-    soft = data(patch(multi, "edit", text="复核说明。"))
-    assert soft["content_json"]["summary"][0]["verification_issues"] == ["citation_unverified"]
-    confirmed = data(patch(soft, "confirm", issue="citation_unverified"))
-    assert confirmed["stats_json"]["pending_count"] == 0 and not confirmed["blockers"]
-    corrected = data(patch(confirmed, "edit", text=EDIT["text"]))
-    assert corrected["stats_json"]["pending_count"] == 0 and not corrected["blockers"]
-    assert data(client.get(url, params=CASE))["content_json"] == corrected["content_json"]
+    # 第六部分 MDT 讨论意见支持医生自由填写与清空保存
+    opinion = data(patch(edited, "edit", block_path="/blocks/b-opinion-1", text="拟进一步完善评估并多学科随访。"))
+    assert opinion["content_json"]["mdt_opinion"]["text"] == "拟进一步完善评估并多学科随访。"
+    cleared = data(patch(opinion, "edit", block_path="/blocks/b-opinion-1", text=""))
+    assert cleared["content_json"]["mdt_opinion"]["text"] == ""
+    assert data(client.get(url, params=CASE))["content_json"] == cleared["content_json"]
     log = events(pg, url)
-    assert log.count(("edit", "doctor-a")) == 4 and log.count(("confirm", "doctor-a")) == 1
+    assert log.count(("edit", "doctor-a")) == 3 and log.count(("confirm", "doctor-a")) == 0
     assert ("review", "doctor-a") not in log
 
 
-def test_unread_alert_blocks_review_and_ack_does_not_rehabilitate_evidence(
+def test_data_alert_acknowledgement_is_audited_without_blocking_whole_doc_sign(
     generate,
     environment,  # noqa: F811
     monkeypatch,
@@ -301,7 +294,6 @@ def test_unread_alert_blocks_review_and_ack_does_not_rehabilitate_evidence(
             suspect = alert["suspect_refs"][0]
             payload["key_findings"] = [{"text": "阴性", "fact_ids": [suspect]}]
             payload["data_alerts"] = [
-                # 异常说明也须带项目名，否则除未阅外还会触发归属不明。
                 dict(alert=alert["alert_id"], is_error=True, text="合成检查阴性", reason="待核对", fact_ids=[suspect])
             ]
             message["content"] = json.dumps(payload)
@@ -311,40 +303,21 @@ def test_unread_alert_blocks_review_and_ack_does_not_rehabilitate_evidence(
     monkeypatch.setattr(model, "generate", answer)
     url = generate()
     view = data(client.get(url, params=CASE))
-    assert view["stats_json"]["unread_alerts"] == 1
+    assert view["stats_json"]["unread_alerts"] == 0 and not view["blockers"]
     (alert,) = view["content_json"]["data_alerts"]
     (suspect,) = view["content_json"]["key_findings"]
-    assert "citation_unverified" in suspect["verification_issues"]
-    # 先删疑错依据，确保只剩未阅错误时仍不能签署。
-    deleted = data(
-        client.patch(
-            url + "/blocks/" + suspect["block_id"],
-            params=CASE,
-            json={"revision": view["revision"], "action": "delete"},
-        )
+    assert suspect["verification_issues"] == []
+    ack = client.post(
+        url + "/alerts/acknowledge",
+        params=CASE,
+        json={"revision": view["revision"], "alert_id": alert["alert"]},
     )
-    assert not deleted["content_json"]["key_findings"]
-    assert deleted["stats_json"]["pending_count"] == 0 and deleted["blockers"]
-    revision = {"revision": deleted["revision"]}
-    assert client.post(url + "/review", params=CASE, json=revision).status_code == 409
-    ack = client.post(url + "/alerts/acknowledge", params=CASE, json={**revision, "alert_id": alert["alert"]})
     acknowledged = data(ack)
-    assert acknowledged["stats_json"]["unread_alerts"] == 0 and not acknowledged["blockers"]
-    assert ("delete", "doctor-a") in events(pg, url)
-    # 同一取材生成第二版，先已阅，正文仍不得恢复疑错依据。
-    url = generate()
-    view = data(client.get(url, params=CASE))
-    ack = data(
-        client.post(
-            url + "/alerts/acknowledge",
-            params=CASE,
-            json={"revision": view["revision"], "alert_id": alert["alert"]},
-        )
-    )
-    assert ack["stats_json"]["unread_alerts"] == 0 and ack["stats_json"]["pending_count"] == 1
-    assert "citation_unverified" in ack["content_json"]["key_findings"][0]["verification_issues"]
-    assert not ack["block_actions"][suspect["block_id"]]["confirmable_issues"]
+    assert acknowledged["content_json"]["data_alerts"][0]["acknowledged"] is True
     assert ("acknowledge", "doctor-a") in events(pg, url)
+    # 医生可整篇直接签署
+    signed = data(client.post(url + "/review", params=CASE, json={"revision": acknowledged["revision"]}))
+    assert signed["status"] == "reviewed"
 
 
 def test_title_mapping_is_required_and_does_not_grant_access_to_other_authors(draft, monkeypatch, generate):
@@ -557,97 +530,41 @@ def test_concurrent_review_commits_once_then_archive_is_read_only(draft, pg, mon
     )
 
 
-def test_confirm_section_transaction_conflict_rejection_and_origin_provenance(draft, pg):  # noqa: F811
+def test_retired_confirm_section_returns_410_and_legacy_draft_signs_directly(draft, pg):  # noqa: F811
+    """MDT-SIMPLIFY-03：按节确认入口已退役返回 410，历史草稿可直接整篇签署且不改写原句块。"""
     client, url, view = draft
-    # 1) 在数据库将第 1 节 summary 置为 ai_summary / pending_review，并确认 shadow 模式下 critic_hints 严格为空。
     summary_block = dict(
         view["content_json"]["summary"][0],
-        text="病情概述需医生审阅",
+        text="历史草稿待审摘要",
         inferred=True,
         provenance="ai_summary",
         origin_provenance="ai_summary",
         review_status="pending_review",
         verification_status="wording_unverified",
         verification_issues=["wording_unverified"],
-        verification_notes=["AI 归纳，请医生审阅确认。"],
     )
     with pg.begin() as conn:
         conn.execute(
             text("""
             UPDATE qc.mdt_material
-            SET content_json = jsonb_set(content_json, '{summary,0}', CAST(:blk AS jsonb)),
-                model_info_json = jsonb_set(
-                    coalesce(model_info_json, '{}'::jsonb),
-                    '{critic_shadow}',
-                    CAST(:shadow AS jsonb)
-                )
+            SET content_json = jsonb_set(content_json, '{summary,0}', CAST(:blk AS jsonb))
             WHERE material_id = :id
         """),
-            {
-                "id": view["material_id"],
-                "blk": json.dumps(summary_block, ensure_ascii=False),
-                "shadow": json.dumps(
-                    {
-                        "mode": "shadow",
-                        "visible_to_doctor": False,
-                        "generated_revision": view["revision"],
-                        "stale": False,
-                        "assist_hints": [],
-                        "items": [{"block_id": "b-summary-1", "verdict": "error", "reason": "内部影子记录"}],
-                    },
-                    ensure_ascii=False,
-                ),
-            },
+            {"id": view["material_id"], "blk": json.dumps(summary_block, ensure_ascii=False)},
         )
     reloaded = data(client.get(url, params=CASE))
-    assert reloaded["critic_hints"] == []
-    assert reloaded["section_actions"]["1"]["can_confirm"] is True
-    assert reloaded["section_actions"]["1"]["pending_block_ids"] == ["b-summary-1"]
-
-    # 2) 客户端传入不一致的 block_ids -> 409，不推进 revision。
-    stale = client.post(
+    assert "critic_hints" not in reloaded
+    assert "section_actions" not in reloaded
+    retired = client.post(
         url + "/sections/confirm",
         params=CASE,
-        json={"revision": reloaded["revision"], "section": "1", "block_ids": ["b-wrong"]},
+        json={"revision": reloaded["revision"], "section": "1", "block_ids": ["b-summary-1"]},
     )
-    assert stale.status_code == 409
-
-    # 3) 合法按节确认 -> 200，revision +1，记录脱敏审计事件，保留 origin_provenance=ai_summary。
-    confirmed = data(
-        client.post(
-            url + "/sections/confirm",
-            params=CASE,
-            json={"revision": reloaded["revision"], "section": "1", "block_ids": ["b-summary-1"]},
-        )
-    )
-    assert confirmed["revision"] == reloaded["revision"] + 1
-    blk = confirmed["content_json"]["summary"][0]
-    assert blk["review_status"] == "approved"
+    assert retired.status_code == 410
+    # 历史草稿可直接整篇签署，且绝不自动写入 review_status="approved"
+    signed = data(client.post(url + "/review", params=CASE, json={"revision": reloaded["revision"]}))
+    assert signed["status"] == "reviewed"
+    blk = signed["content_json"]["summary"][0]
+    assert blk["review_status"] == "pending_review"
     assert blk["origin_provenance"] == "ai_summary"
-    assert blk["approved_by"] == "doctor-a" and blk["approved_revision"] == confirmed["revision"]
-    assert confirmed["section_actions"]["1"]["can_confirm"] is False
-    assert ("confirm_section", "doctor-a") in events(pg, url)
-
-    # 4) 漏传 block_ids -> 422；对存在硬冲突（缺失引文 F999）的章节请求按节确认 -> 422 拒绝。
-    missing_ids = client.post(
-        url + "/sections/confirm",
-        params=CASE,
-        json={"revision": confirmed["revision"], "section": "2"},
-    )
-    assert missing_ids.status_code == 422
-    bad_block = dict(confirmed["content_json"]["course"][0], fact_ids=["F999"])
-    with pg.begin() as conn:
-        conn.execute(
-            text("""
-            UPDATE qc.mdt_material
-            SET content_json = jsonb_set(content_json, '{course,0}', CAST(:blk AS jsonb))
-            WHERE material_id = :id
-        """),
-            {"id": view["material_id"], "blk": json.dumps(bad_block, ensure_ascii=False)},
-        )
-    blocked = client.post(
-        url + "/sections/confirm",
-        params=CASE,
-        json={"revision": confirmed["revision"], "section": "2", "block_ids": ["b-course-1"]},
-    )
-    assert blocked.status_code == 422
+    assert ("review", "doctor-a") in events(pg, url)

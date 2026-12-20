@@ -65,6 +65,7 @@ def _clean_item_display(row: dict) -> str:
 
 
 _CULTURE_OR_MICRO_RE = re.compile(r"培养|细菌|真菌|涂片|药敏|微生物|革兰|抗酸")
+_NEGATIVE_CULTURE_VAL_RE = re.compile(r"^(?:未见|未检出|未培养出|无细菌生长|无真菌生长|阴性|正常|-|—|无)")
 
 
 def _clean_specimen_display(row: dict) -> str:
@@ -305,7 +306,16 @@ def build_lab_trend_cards(labs: list[dict], *, max_cards: int = 20) -> list[dict
         has_abn = total_abn > 0
         distinct_vals = {str(r.get("value") or "").strip() for r in deduped}
         is_dynamic = len(distinct_vals) >= 2
-        is_key_metric = bool(_KEY_CLINICAL_METRIC_RE.search(_clean_item_display(deduped[-1])))
+        item_disp = _clean_item_display(deduped[-1])
+        is_positive_micro = bool(
+            _CULTURE_OR_MICRO_RE.search(item_disp)
+            and any(
+                str(r.get("value") or "").strip()
+                and not _NEGATIVE_CULTURE_VAL_RE.search(str(r.get("value") or "").strip())
+                for r in deduped
+            )
+        )
+        is_key_metric = bool(_KEY_CLINICAL_METRIC_RE.search(item_disp)) or is_positive_micro
         if not (has_abn or is_dynamic or is_key_metric):
             continue
 
@@ -729,7 +739,7 @@ _DX_DIFFERENTIAL_OR_TEXTBOOK_RE = re.compile(
 )
 _DX_TCM_METHOD_RE = re.compile(r"^(?:治法|方用|方药|治则|处方|方选)\s*[:：]|汤加减|遂以|治宜")
 _DX_PROCEDURE_ONLY_RE = re.compile(
-    r"(?:^|(?:已|拟|遂|于\d{1,4}[-/年]\d{1,2}))行[^。；;\n]{0,28}(?:切除术|手术|活检术|穿刺术|置管术|造影术|引流术|吻合术)(?!后)"
+    r"(?:^|(?:已|拟|遂|于\d{1,4}[-/年]\d{1,2}(?:[-/月]\d{1,2}日?)?))行[^。；;\n]{0,28}(?:切除术|手术|活检术|穿刺术|置管术|造影术|引流术|吻合术)(?!后)"
 )
 
 

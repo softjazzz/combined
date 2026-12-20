@@ -186,8 +186,6 @@ def build_export_view(material: ReviewedMaterial, options: ExportOptions) -> Exp
             questions.extend(f"依据 {i}  {sentence(b)}" for i, b in enumerate(issue["evidence"], 1))
             if issue.get("ask_departments"):
                 questions.append("拟请应答科室  " + "、".join(safe(d) for d in issue["ask_departments"]))
-        for hint in body.get("extra_hints") or []:
-            questions.append("补充待讨论问题  " + sentence(hint))
         for group in body.get("dept_focus") or []:
             dept = safe(group["dept"])
             for item in group.get("items") or []:
@@ -286,6 +284,14 @@ def build_export_view(material: ReviewedMaterial, options: ExportOptions) -> Exp
         opinion_block = body.get("mdt_opinion")
         opinion_text = narrative(opinion_block.get("text", ""), allow_empty=True) if isinstance(opinion_block, dict) else ""
         section("六、MDT 讨论意见", [opinion_text] if opinion_text else ["（由医生在讨论后填写）"])
+        if options.with_ai_appendix:
+            hints = ["可能还需讨论 · " + line for line in sentences("extra_hints")]
+            hints.extend(
+                ("用药风险 · " if b.get("applicable") else "用药风险，本例不适用 · ") + sentence(b)
+                for b in (body.get("rule_hints") or [])
+            )
+            if hints:
+                section("附录 · AI 提示与用药风险", ["以下提示仅供讨论，未纳入正文。", *hints])
     else:
         # 历史已签署九章节材料兼容渲染，绝不改写历史结构与原文。
         section("1  病情概要", [f"拟请科室  {departments}", *sentences("summary")])

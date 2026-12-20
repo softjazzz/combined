@@ -19,6 +19,44 @@ from .length import blocks
 from .privacy import PrivacyBlocked, identities
 from .repository import audit
 from .snapshot import parse_time
+from .validation import resolve_structured_evidence
+
+
+def _norm_field(value) -> str:
+    return " ".join(str(value or "").split()).strip()
+
+
+def _displayed_structured_rows_mutated(content: dict, evidence: dict, sources) -> bool:
+    """确定性核对已签署材料展示的原始检验/检查/医嘱表格行是否与当前源表实质篡改不一致。"""
+    if not isinstance(content, dict):
+        return False
+    live = resolve_structured_evidence(
+        sources,
+        saved_structured=(evidence or {}).get("structured") if isinstance(evidence, dict) else None,
+        saved_tables=content,
+    )
+    table_specs = (
+        ("labs", ("item_name", "value", "unit")),
+        ("exams", ("exam_name", "conclusion")),
+        ("orders", ("drug_name", "dose", "unit", "frequency", "route")),
+    )
+    for table_key, fields in table_specs:
+        rows = content.get(table_key)
+        if not isinstance(rows, list):
+            continue
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            ref = item.get("fact_id")
+            if not ref:
+                continue
+            current = live.get(ref)
+            if not current:
+                return True
+            for field in fields:
+                if field in item and _norm_field(item.get(field)) != _norm_field(current.get(field)):
+                    return True
+    return False
 
 
 def can_export(row):
@@ -65,6 +103,8 @@ def review_declaration(row, accounts=None):
 def _prepare(service, row):
     external = row["inputs_json"]["scene"] != "internal"
     ctx = service.load_context(row, for_export=external)
+    if _displayed_structured_rows_mutated(row["content_json"], row["evidence_json"], ctx.sources):
+        raise ExportBlocked()
     accounts = _accounts(row, service.actor, row["reviewed_by"], row["created_by"])
     actor, dept = accounts.get(service.actor, ("", ""))
     if not actor or not dept:

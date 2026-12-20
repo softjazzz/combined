@@ -213,7 +213,13 @@ def test_close_during_generation_drops_unsaved_result(environment, monkeypatch, 
     if stage == "queued":
         monkeypatch.setenv(SCOPE, "{}")
     assert not asyncio.run(worker.run_lease(queue, lease))
-    assert len(model.prompts) == {"queued": 0, "extract": 1, "draft": 2}[stage]
+    stages_called = [json.loads(p)["stage"] for p in model.prompts]
+    if stage == "queued":
+        assert stages_called == []
+    elif stage == "extract":
+        assert stages_called == ["extract"]
+    else:
+        assert stages_called[-1] == "draft" and all(s == "extract" for s in stages_called[:-1])
     with queue.engine.connect() as conn:
         row = conn.execute(
             text("SELECT status,error_code,content_json FROM qc.mdt_material WHERE material_id=:id"),

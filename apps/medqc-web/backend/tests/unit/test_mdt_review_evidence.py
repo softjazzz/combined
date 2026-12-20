@@ -375,7 +375,9 @@ def test_p1_1_retrospective_and_relative_date_evidence_readable_while_blocking_t
             facts=[fact],
             nominations={"rules": [], "anomalies": []},
         )["treatment"]
-        assert checked[0]["review_status"] == "data_consistent"
+        assert checked[0]["fact_ids"] == ["F001"]
+        assert checked[0]["verification_issues"] == []
+        assert "review_status" not in checked[0]
         token = selection_token("local", sources.binding_key, CASE)
         ctx = CaseContext(
             SimpleNamespace(source_token=token, source_content_hash="syn-hash"),

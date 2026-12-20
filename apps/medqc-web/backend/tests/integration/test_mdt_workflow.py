@@ -8,7 +8,7 @@ from time import perf_counter
 import pytest
 from sqlalchemy import text
 
-from app.services.mdt_material import context, review_evidence, sources, worker
+from app.services.mdt_material import context, extraction, review_evidence, sources, worker
 from tests.integration.test_mdt_export import (  # noqa: F401
     CASE,
     MIME,
@@ -46,9 +46,13 @@ def _clinical_rows(monkeypatch, mode, cutoff):
         ],
     }
 
-    def read(identity, names):
+    def read(identity, names, optional=()):
         assert identity == tuple(CASE.values())
-        return "", {key: None if mode == "replay" else tables[key] for key in names}
+        all_names = (*names, *optional)
+        return "", {
+            key: (None if mode == "replay" else tables.get(key, []))
+            for key in all_names
+        }
 
     monkeypatch.setattr(sources, "_read", read)
     monkeypatch.setattr(context, "load_sources", sources.load_sources)
@@ -107,7 +111,8 @@ def _generate(client, queue, model, body, *, warm):
         ).one()
     stages = row.model_info_json["stages"]
     doc_count = row.stats_json["intensive_docs"] + row.stats_json["light_docs"]
-    extract_batches = 0 if warm else (doc_count + 3) // 4
+    batch_cap = extraction.MAX_BATCH_SEGMENTS
+    extract_batches = 0 if warm else (doc_count + batch_cap - 1) // batch_cap
     expected = ["extract"] * extract_batches + ["draft"]
     assert [json.loads(p)["stage"] for p in model.prompts[previous:]] == expected
     expected_calls = {"draft": 1} if warm else {"extract": extract_batches, "draft": 1}
