@@ -210,7 +210,24 @@ def prepare_case(
     defaults = [anchor_dept] if anchor_dept and "会诊" not in anchor_dept else []
     selected = SelectedScope(mode=snap.mode, cutoff_time=snap.cutoff_time, anchor=snap.anchor)
     intensive = sum(d["tier"] == "intensive" for d in snap.documents)
-    digest = fingerprint(
+    # 纳入六部分实际展示的结构化诊断与患者基本情况，同时保留旧口径指纹兼容历史已存材料。
+    displayed_patient_info = {
+        "department": department,
+        "discharge_department": str(registration.get("discharge_dept_name") or "").strip(),
+        "sex": str(registration.get("sex") or "").strip(),
+        "age": str(registration.get("age") or registration.get("age_year") or "").strip(),
+        "admission_time": snap.admission_time,
+        "discharge_time": (
+            snap.discharge_time
+            if (snap.discharge_time is not None and snap.cutoff_time >= snap.discharge_time)
+            else None
+        ),
+    }
+    legacy_labs = [
+        {k: v for k, v in row.items() if k not in ("specimen", "specimen_status", "labtest_subject")}
+        for row in sources.labs
+    ]
+    legacy_digest = fingerprint(
         [
             identity,
             sources.binding_key,
@@ -220,6 +237,26 @@ def prepare_case(
             snap.documents,
             sources.availability,
             sources.missing_tables,
+            legacy_labs,
+            sources.exams,
+            sources.orders,
+            sources.stopped_orders,
+            gaps.model_dump(),
+            [c.model_dump() for c in clues],
+        ]
+    )
+    digest = fingerprint(
+        [
+            identity,
+            sources.binding_key,
+            selected.model_dump(),
+            snap.admission_time,
+            department,
+            displayed_patient_info,
+            snap.documents,
+            sources.availability,
+            sources.missing_tables,
+            getattr(sources, "diagnoses", ()),
             sources.labs,
             sources.exams,
             sources.orders,
@@ -237,6 +274,7 @@ def prepare_case(
         anchors=snap.anchors,
         selected=selected,
         source_content_hash=digest,
+        legacy_source_content_hash=legacy_digest,
         availability=sources.availability,
         estimated_counts=PlanCounts(
             intensive_docs=intensive,

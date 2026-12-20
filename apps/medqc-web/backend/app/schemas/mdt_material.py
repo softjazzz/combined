@@ -72,6 +72,7 @@ class PreparedCase(BaseModel):
     anchors: list[AnchorCandidate]
     selected: SelectedScope
     source_content_hash: str
+    legacy_source_content_hash: str = Field(default="", exclude=True)
     availability: dict[str, Availability]
     estimated_counts: PlanCounts
     consultation_requests: list[ConsultationRequest] = Field(default_factory=list)

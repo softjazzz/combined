@@ -19,6 +19,11 @@ from .sources import read_scope
 from .validation import locate_quote, structured_evidence
 
 
+def _is_legacy_row(row: Mapping) -> bool:
+    content = row.get("content_json")
+    return not isinstance(content, Mapping) or content.get("schema_version") != "mdt-v3"
+
+
 def same_scope(row, ctx):
     snap = ctx.snapshot
     inputs = row.get("inputs_json")
@@ -29,7 +34,7 @@ def same_scope(row, ctx):
         and all(row.get(k) and row[k] == inputs.get(k) for k in KEYS)
         and row.get("source_binding") == ctx.sources.binding_key
         and row.get("source_content_hash") == inputs.get("source_content_hash")
-        and not source_outdated(ctx, row.get("source_content_hash"))
+        and not source_outdated(ctx, row.get("source_content_hash"), legacy_ok=_is_legacy_row(row))
         and selection_token(row.get("source_id"), ctx.sources.binding_key, inputs)
         == inputs.get("source_token")
         == ctx.prepared.source_token
@@ -228,8 +233,22 @@ def _candidate_items(key, candidate, docs, rows, *, scope_salt: str = ""):
         yield _item(key)
 
 
+def _visible_doc_refs(content) -> dict[str, str]:
+    """收集当前材料中明确展示的手术/会诊原始文书引用（Dxx/Cxx -> document_id）。"""
+    mapping: dict[str, str] = {}
+    for key in ("surgeries", "raw_consultations"):
+        for item in content.get(key) or ():
+            if isinstance(item, Mapping):
+                doc_ref = str(item.get("doc_ref") or "").strip()
+                doc_id = str(item.get("document_id") or "").strip()
+                if doc_ref and doc_id and doc_ref.startswith(("D", "C")):
+                    mapping[doc_ref] = doc_id
+    return mapping
+
+
 def _visible_ids(content):
-    # 删除句块后，旧的抽取结果仍留在证据表，不能靠枚举编号读取。
+    # 删除句块后，旧的抽取结果仍留在证据表，不能靠枚举编号读取；
+    # 同时纳入当前页面合法展示的原始会诊卡与手术/操作记录所绑定引用。
     refs = set()
     for section, block in blocks(content):
         refs.update(ref for ref in block.get("fact_ids", []) if ref.startswith(("F", "L", "X", "O", "Q")))
@@ -239,6 +258,15 @@ def _visible_ids(content):
             refs.add(block["rule"])
     for table in ("labs", "exams", "orders"):
         refs.update(record["fact_id"] for record in content[table])
+    for list_key in ("raw_consultations", "surgeries"):
+        for item in content.get(list_key) or ():
+            if isinstance(item, Mapping):
+                refs.update(
+                    ref
+                    for ref in (item.get("fact_ids") or ())
+                    if isinstance(ref, str) and ref.startswith(("F", "L", "X", "O", "Q"))
+                )
+    refs.update(_visible_doc_refs(content).keys())
     return refs
 
 
@@ -288,14 +316,23 @@ def resolve_evidence(row: Mapping, ctx: CaseContext, fact_ids: list[str]) -> lis
             facts[fact["fact_id"]].append(fact)
     structured = {}
     original = saved.get("structured")
+    is_legacy = _is_legacy_row(row)
+    _OPTIONAL_STRUCTURED_META = ("specimen", "specimen_status", "labtest_subject")
     for ref, record in structured_evidence(ctx.sources).items():
         encoded = {k: v.isoformat() if isinstance(v, datetime) else v for k, v in record.items()}
-        if record["available_at"] < cutoff and isinstance(original, dict) and encoded == original.get(ref):
+        saved_rec = original.get(ref) if isinstance(original, dict) else None
+        matched = encoded == saved_rec
+        if not matched and is_legacy and isinstance(saved_rec, dict):
+            # 兼容升级前旧材料：旧快照的 structured 检验行尚未包含 specimen 等新增字段时按原有字段比对。
+            stripped_live = {k: v for k, v in encoded.items() if k in saved_rec or k not in _OPTIONAL_STRUCTURED_META}
+            matched = stripped_live == saved_rec
+        if record["available_at"] < cutoff and matched:
             structured[ref] = record
             rows[record["record_id"]].append((ref, record))
     for record in ctx.sources.stopped_orders:
         if record["available_at"] < cutoff and record["stopped_at"] < cutoff:
             rows[record["record_id"]].append(("O", record))
+    doc_refs = _visible_doc_refs(row["content_json"])
     questions = {
         f"Q{i:02d}": p["text"] for i, p in enumerate(row["inputs_json"].get("discussion_points", []), 1)
     }
@@ -306,6 +343,23 @@ def resolve_evidence(row: Mapping, ctx: CaseContext, fact_ids: list[str]) -> lis
             result.append(_item(key))
         elif key in structured:
             result.append(_structured(key, key, structured[key], scope_salt=scope_salt))
+        elif key in doc_refs:
+            matches = docs.get(doc_refs[key], ())
+            if len(matches) == 1:
+                doc = matches[0]
+                title = doc.get("title") or ""
+                source_title = title if re.search(r"[\u4e00-\u9fff]", title) else "原始病历文书"
+                result.append(
+                    _item(
+                        key,
+                        source_title,
+                        doc["dt"],
+                        quote=str(doc.get("content") or ""),
+                        source_key=_source_key(scope_salt, "doc", str(doc.get("document_id") or "")),
+                    )
+                )
+            else:
+                result.append(_item(key))
         elif key in questions:
             result.append(
                 _item(

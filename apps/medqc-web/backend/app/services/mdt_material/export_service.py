@@ -128,7 +128,11 @@ def _prepare(service, row):
         exported_at=datetime.now(ZoneInfo("Asia/Shanghai")),
         patient_ids=identities(ctx.privacy) if external else (),
         staff_names=staff,
-        source_outdated=source_outdated(ctx, row["source_content_hash"]),
+        source_outdated=source_outdated(
+            ctx,
+            row["source_content_hash"],
+            legacy_ok=row["content_json"].get("schema_version") != "mdt-v3",
+        ),
     )
 
 

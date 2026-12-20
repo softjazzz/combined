@@ -45,9 +45,15 @@ def discharged_live(ctx: CaseContext) -> bool:
     return ctx.snapshot.mode == "live" and ctx.snapshot.discharge_time is not None
 
 
-def source_outdated(ctx: CaseContext, saved_hash: str) -> bool:
+def source_outdated(ctx: CaseContext, saved_hash: str, *, legacy_ok: bool = False) -> bool:
     # 出院不一定改变截止前的取材指纹，但原实时稿已失去继续编辑和签署的资格。
-    return discharged_live(ctx) or ctx.prepared.source_content_hash != saved_hash
+    if discharged_live(ctx):
+        return True
+    if ctx.prepared.source_content_hash == saved_hash:
+        return False
+    if legacy_ok and ctx.prepared.legacy_source_content_hash and ctx.prepared.legacy_source_content_hash == saved_hash:
+        return False
+    return True
 
 
 def _staff_names(documents):

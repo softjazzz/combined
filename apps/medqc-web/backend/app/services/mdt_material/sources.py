@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -475,6 +476,39 @@ def _report_times(row) -> tuple[datetime, datetime] | None:
 _LAB_RANGE_TEXT = re.compile(r"\d\s*[-~～–—至]\s*\d")
 
 
+def _build_master_specimen_index(
+    master_rows: list | None,
+    *,
+    identity: tuple[str, str, str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """按同机构、同患者、同就诊、同 test_id 确定性聚合主表标本集合（与行顺序完全无关）。"""
+    index: dict[str, dict[str, set[str]]] = {}
+    for mrow in master_rows or ():
+        if not isinstance(mrow, Mapping):
+            continue
+        if identity is not None:
+            row_inst = _value(mrow, "institute_id")
+            row_pat = _value(mrow, "patient_id")
+            row_vis = _value(mrow, "visit_id")
+            if (
+                (row_inst and row_inst != identity[0])
+                or (row_pat and row_pat != identity[1])
+                or (row_vis and row_vis != identity[2])
+            ):
+                continue
+        tid = _value(mrow, "test_id")
+        if not tid:
+            continue
+        bucket = index.setdefault(tid, {"specimens": set(), "subjects": set()})
+        spec = _value(mrow, "specimen", "specimen_name", "sample_type")
+        if spec:
+            bucket["specimens"].add(spec)
+        subj = _value(mrow, "labtest_subject")
+        if subj:
+            bucket["subjects"].add(subj)
+    return index
+
+
 def _lab(row, master_by_test_id: dict[str, dict] | None = None) -> dict:
     ref = _value(row, "reference_range")
     low, high = _value(row, "referencevalue_min"), _value(row, "referencevalue_max")
@@ -486,12 +520,33 @@ def _lab(row, master_by_test_id: dict[str, dict] | None = None) -> dict:
         else:
             ref = f"{low or '—'}-{high or '—'}"
     test_id = _value(row, "test_id")
-    # 严格按同一病例同命名空间 test_id 关联检验主表获取真实标本类型，禁止混用 test_no 或猜测标本。
-    master = (master_by_test_id or {}).get(test_id) if test_id else None
-    specimen = _value(row, "specimen", "specimen_name", "sample_type")
-    if not specimen and master:
-        specimen = _value(master, "specimen", "specimen_name", "sample_type")
-    labtest_subject = _value(master, "labtest_subject") if master else ""
+    # 严格按同一病例同命名空间 test_id 关联检验主表获取真实标本类型；
+    # 仅在主表存在唯一明确标本时补充，多条冲突绝不按输入顺序任取一条，主从矛盾绝不静默覆盖。
+    master_info = (master_by_test_id or {}).get(test_id) if test_id else None
+    master_specs: set[str] = set()
+    labtest_subject = ""
+    if isinstance(master_info, Mapping):
+        if "specimens" in master_info:
+            master_specs = set(master_info.get("specimens") or ())
+            subjects = sorted(master_info.get("subjects") or ())
+            labtest_subject = subjects[0] if len(subjects) == 1 else ""
+        else:
+            single_spec = _value(master_info, "specimen", "specimen_name", "sample_type")
+            if single_spec:
+                master_specs.add(single_spec)
+            labtest_subject = _value(master_info, "labtest_subject")
+    detail_specimen = _value(row, "specimen", "specimen_name", "sample_type")
+    specimen = ""
+    specimen_status = ""
+    if detail_specimen:
+        specimen = detail_specimen
+        if len(master_specs) > 1 or (len(master_specs) == 1 and detail_specimen not in master_specs):
+            specimen_status = "conflict"
+    else:
+        if len(master_specs) == 1:
+            specimen = next(iter(master_specs))
+        elif len(master_specs) > 1:
+            specimen_status = "conflict"
     item = {
         "record_id": _value(row, "document_id", "report_id", "test_id"),
         "item_code": _value(row, "item_code"),
@@ -505,6 +560,8 @@ def _lab(row, master_by_test_id: dict[str, dict] | None = None) -> dict:
     }
     if specimen:
         item["specimen"] = specimen
+    if specimen_status:
+        item["specimen_status"] = specimen_status
     if labtest_subject:
         item["labtest_subject"] = labtest_subject
     return item
@@ -655,7 +712,7 @@ def _extract_structured_diagnoses(
         rows = tables.get(table_name) or []
         if not rows:
             continue
-        if table_name == _DIAG_MR and not post_discharge_ok:
+        if table_name in (_DIAG_DIS, _DIAG_MR) and not post_discharge_ok:
             continue
         for row in rows:
             deleted = str(row.get("is_deleted") or "").strip().lower()
@@ -688,19 +745,12 @@ def _extract_structured_diagnoses(
                 or parse_time(row.get("diagnosis_datetime"))
                 or parse_time(row.get("record_time"))
             )
-            # 严格以截止时点门控：若提供快照文书集合则优先核对同快照归属，否则校验诊断/记录时间早于截止时点。
-            if table_name in (_DIAG_ADM, _DIAG_FC, _DIAG_DIS):
-                if allowed_doc_ids is not None:
-                    if doc_id and doc_id in allowed_doc_ids:
-                        pass
-                    elif diag_dt is not None and diag_dt < cutoff_time:
-                        pass
-                    else:
-                        continue
-                elif diag_dt is not None and diag_dt >= cutoff_time:
-                    continue
-            elif diag_dt is not None and diag_dt >= cutoff_time:
+            # 严格先校验已知越界时间：同快照文书归属绝不可覆盖晚于截止时点的诊断记录。
+            if diag_dt is not None and diag_dt >= cutoff_time:
                 continue
+            if diag_dt is None and table_name != _DIAG_MR:
+                if allowed_doc_ids is not None and not (doc_id and doc_id in allowed_doc_ids):
+                    continue
 
             diag_source = _value(row, "diagnosis_source") or _DIAG_SOURCE_LABELS.get(table_name, table_name)
             diag_code = _value(row, "diagnosis_code")
@@ -745,11 +795,7 @@ def load_sources(
     identity = (institute_id, patient_id, visit_id)
     core_names = (_LAB, _EXAM, _PATH, _ORDER)
     binding, tables = _read(identity, core_names, optional=(_LAB_MASTER, *_DIAG_TABLES))
-    master_by_test_id: dict[str, dict] = {}
-    for mrow in tables.get(_LAB_MASTER) or []:
-        tid = _value(mrow, "test_id")
-        if tid and tid not in master_by_test_id:
-            master_by_test_id[tid] = dict(mrow)
+    master_by_test_id = _build_master_specimen_index(tables.get(_LAB_MASTER), identity=identity)
     labs = sorted(
         _reports(_LAB, tables[_LAB] or [], cutoff_time, master_by_test_id=master_by_test_id),
         key=_sort_key,

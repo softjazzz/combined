@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from datetime import date
 import re
 
@@ -278,6 +279,7 @@ _DIRECT = {
             "item_code",
             "item_name",
             "specimen",
+            "specimen_status",
             "labtest_subject",
             "report_time",
             "value",
@@ -792,6 +794,10 @@ def raw_clinical_appendix(sources, snapshot, *, facts=None, scrub_fn=None) -> di
             ),
         }
         stopped.append(entry)
+    facts_by_doc: dict[str, list[str]] = defaultdict(list)
+    for f in facts or ():
+        if isinstance(f, dict) and f.get("document_id") and f.get("fact_id"):
+            facts_by_doc[str(f["document_id"])].append(str(f["fact_id"]))
     surgeries = []
     for doc in getattr(snapshot, "documents", None) or []:
         title = str(doc.get("title") or "")
@@ -799,16 +805,21 @@ def raw_clinical_appendix(sources, snapshot, *, facts=None, scrub_fn=None) -> di
         if any(k in doc_type for k in ("surgery", "operation", "anesthesia", "postsurg")) or any(
             k in title for k in ("手术记录", "操作记录", "麻醉记录", "术后首次病程")
         ):
-            excerpt = re.sub(r"\s+", " ", str(doc.get("content") or "").strip())[:220]
+            full_text = re.sub(r"\s+", " ", str(doc.get("content") or "").strip())
+            excerpt = full_text[:220]
             if scrub_fn:
                 excerpt = scrub_fn(excerpt)
             dt = doc.get("dt")
+            doc_id = str(doc.get("document_id") or "")
             surgeries.append(
                 {
-                    "document_id": str(doc.get("document_id") or ""),
+                    "document_id": doc_id,
+                    "doc_ref": f"D{len(surgeries) + 1:02d}",
                     "title": title or "手术/操作记录",
                     "time": dt.isoformat() if isinstance(dt, date) else str(dt or ""),
                     "excerpt": excerpt,
+                    "truncated": len(full_text) > 220,
+                    "fact_ids": facts_by_doc.get(doc_id, []),
                 }
             )
     raw_consults = build_raw_consultations(

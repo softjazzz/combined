@@ -569,8 +569,16 @@ def is_consult_request_or_non_opinion(text: str) -> bool:
     return False
 
 
+_CONSULT_PLACEHOLDER_REPLY_RE = re.compile(
+    r"^(?:待.{0,12}(?:填写|完善|回复|会诊|审核|签字|补充)|暂未(?:填写|回复)|未(?:填写|回复)|无|暂无|[-—–_/]+)[。.;；]?$"
+)
+_CONSULT_PENDING_STATUS_TOKENS = frozenset(
+    {"pending", "draft", "unfilled", "requested", "待会诊", "待回复", "待填写", "未回复", "已申请"}
+)
+
+
 def extract_official_consult_opinion(content: str, *, scrub_fn=None) -> str:
-    """仅从明确会诊意见/建议/查房标题之后提取正式会诊回复，不把会诊申请或病情摘要冒充正式意见。"""
+    """仅从明确会诊意见/建议/查房标题之后提取正式会诊回复，不把会诊申请、空白模板或病情摘要冒充正式意见。"""
     text = str(content or "").strip()
     if len(text) < 10:
         return ""
@@ -582,7 +590,11 @@ def extract_official_consult_opinion(content: str, *, scrub_fn=None) -> str:
     body = re.sub(r"\s+", " ", body).strip("；;，, ")
     if scrub_fn:
         body = scrub_fn(body).strip()
-    if len(body) < 4 or _CONSULT_REQUEST_RE.fullmatch(body):
+    if (
+        len(body) < 4
+        or _CONSULT_REQUEST_RE.fullmatch(body)
+        or _CONSULT_PLACEHOLDER_REPLY_RE.fullmatch(body)
+    ):
         return ""
     return body
 
@@ -615,7 +627,15 @@ def build_raw_consultations(
         dept = extract_consultation_department(doc)
         dt = doc.get("dt")
         time_str = dt.isoformat() if isinstance(dt, datetime) else str(dt or "")
-        opinion = extract_official_consult_opinion(raw_content, scrub_fn=scrub_fn)
+        # 优先核对结构化回复状态与回复字段；若明确处于待回复/未填写状态则不得标作正式意见。
+        reply_status = str(doc.get("reply_status") or doc.get("consult_status") or "").strip().lower()
+        structured_reply = str(doc.get("reply_content") or doc.get("consultation_opinion") or "").strip()
+        if reply_status in _CONSULT_PENDING_STATUS_TOKENS:
+            opinion = ""
+        elif structured_reply and not _CONSULT_PLACEHOLDER_REPLY_RE.fullmatch(structured_reply):
+            opinion = scrub_fn(structured_reply).strip() if scrub_fn else structured_reply
+        else:
+            opinion = extract_official_consult_opinion(raw_content, scrub_fn=scrub_fn)
         if opinion:
             status = "official_opinion"
             summary_text = opinion
@@ -637,9 +657,12 @@ def build_raw_consultations(
                 "opinion": opinion,
                 "excerpt": summary_text,
                 "fact_ids": facts_by_doc.get(doc_id, []),
+                "truncated": len(raw_content) > 180,
             }
         )
     records.sort(key=lambda item: (item["time"], item["document_id"]))
+    for idx, item in enumerate(records, 1):
+        item["doc_ref"] = f"C{idx:02d}"
     return records
 
 
