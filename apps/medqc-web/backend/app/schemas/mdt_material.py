@@ -146,7 +146,7 @@ class ReviewRevision(BaseModel):
 
 class BlockAction(ReviewRevision):
     action: Literal["edit", "delete", "confirm"]
-    text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)] | None = (
+    text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=0, max_length=4000)] | None = (
         None
     )
     issue: (

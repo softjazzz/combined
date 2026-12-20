@@ -8,13 +8,7 @@ from typing import Literal
 from .export_privacy import redact_external
 from .export_types import ExportBlocked, ExportSection, ExportTable, ExportView
 from .snapshot import parse_time
-from .validation import (
-    _block_has_unallowed_directive,
-    _exam_conclusion_has_directive,
-    clean_text,
-    has_directive,
-    material_has_directive,
-)
+from .validation import clean_text
 
 SCENES = {"internal": "院内", "external": "院外", "remote": "远程"}
 _MODES = {"live": "在院实时", "replay": "回放", "post_discharge": "出院后复盘"}
@@ -59,8 +53,6 @@ def _plain(raw):
 
 
 def build_export_view(material: ReviewedMaterial, options: ExportOptions) -> ExportView:
-    if material_has_directive(material.content):
-        raise ExportBlocked()
     if material.revision != options.revision or material.scene not in SCENES or material.mode not in _MODES:
         raise ExportBlocked()
     external = material.scene != "internal"
@@ -79,10 +71,10 @@ def build_export_view(material: ReviewedMaterial, options: ExportOptions) -> Exp
             )
         return _plain(value)
 
-    def narrative(raw, *, allow_verified_quote: bool = False):
+    def narrative(raw, *, allow_empty: bool = False):
         # 删除引用后可能拼接出姓名、日期等，按实际交付的全文脱敏。
         value = safe(clean_text(_COORDINATES.sub("", _plain(raw))))
-        if not value or (not allow_verified_quote and has_directive(value)):
+        if not value and not allow_empty:
             raise ExportBlocked()
         return value
 
@@ -93,13 +85,13 @@ def build_export_view(material: ReviewedMaterial, options: ExportOptions) -> Exp
         return safe(dt.strftime("%Y-%m-%d %H:%M"))
 
     def sentence(block, sec_name: str = ""):
+        del sec_name
         tags = []
         if block.get("inferred"):
             tags.append("AI 归纳")
         if block.get("source"):
             tags.append(safe(block["source"]))
-        allow_quote = not _block_has_unallowed_directive(block, sec_name)
-        return ("【" + " · ".join(tags) + "】" if tags else "") + narrative(block["text"], allow_verified_quote=allow_quote)
+        return ("【" + " · ".join(tags) + "】" if tags else "") + narrative(block["text"])
 
     body = material.content
     sections = []
@@ -128,11 +120,6 @@ def build_export_view(material: ReviewedMaterial, options: ExportOptions) -> Exp
                 else:
                     numeric = field in ("reference_range", "value", "dose")
                     cell = safe(raw, numeric_cell=numeric) or "—"
-                    if name == "exams" and field == "conclusion":
-                        if _exam_conclusion_has_directive(cell):
-                            raise ExportBlocked()
-                    elif has_directive(cell):
-                        raise ExportBlocked()
                     cells.append(cell)
             data.append(tuple(cells))
         return ExportTable(caption, tuple(label for label, _ in columns), tuple(data), widths)

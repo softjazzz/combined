@@ -19,7 +19,6 @@ from .length import blocks
 from .privacy import PrivacyBlocked, identities
 from .repository import audit
 from .snapshot import parse_time
-from .validation import has_unverified_hard_issues, material_has_directive
 
 
 def can_export(row):
@@ -35,7 +34,6 @@ def can_export(row):
         and signed.get("scene") == row["inputs_json"]["scene"]
         and row["mode"] == row["inputs_json"]["mode"]
         and parse_time(row["cutoff_time"]) == parse_time(row["inputs_json"]["cutoff_time"])
-        and not material_has_directive(row["content_json"])
     )
 
 
@@ -67,14 +65,6 @@ def review_declaration(row, accounts=None):
 def _prepare(service, row):
     external = row["inputs_json"]["scene"] != "internal"
     ctx = service.load_context(row, for_export=external)
-    if has_unverified_hard_issues(
-        row["content_json"],
-        evidence=row["evidence_json"],
-        snapshot=ctx.snapshot,
-        sources=ctx.sources,
-        discussion_points=row["inputs_json"].get("discussion_points"),
-    ):
-        raise ExportBlocked()
     accounts = _accounts(row, service.actor, row["reviewed_by"], row["created_by"])
     actor, dept = accounts.get(service.actor, ("", ""))
     if not actor or not dept:

@@ -1,4 +1,8 @@
-"""逐句审核和签署。只使用服务端的版本、病例权限、签署资格和核验状态。"""
+"""MDT 整篇审核、编辑与签署服务（MDT-SIMPLIFY-03）。
+
+已取消红黄灯、逐句确认、逐节确认、Critic 提示及语义正则阻断。
+保留完整的数据隔离、快照一致性、版本并发控制、整篇审核签署、签署后锁定、历史不可篡改与审计日志。
+"""
 
 import os
 
@@ -14,7 +18,6 @@ from .access import history_only, reauthorize, review_enabled
 from .handoff import attending, grants
 from .length import blocks
 from .repository import _scope, as_json, audit, request_key
-from .validation import _verify, has_unverified_hard_issues, material_has_directive, resolve_references
 
 # 任务进度仅发起人可见。单稿授权不扩展到同一病例其他版本，也不能越过来源及三键。
 _VISIBLE = """
@@ -29,7 +32,6 @@ _FIRST = """
     SELECT operator,created_at,payload_json FROM qc.mdt_material_event
     WHERE material_id=:id AND event_type='first_review' ORDER BY created_at LIMIT 1
 """
-_ACCEPTED = {"verified", "confirmed_by_doctor", "edited_by_doctor"}
 
 
 def validated_inputs(case, row):
@@ -49,36 +51,23 @@ def validated_inputs(case, row):
     return body
 
 
-def _critic_hints(row, *, outdated: bool) -> list[dict]:
-    """仅当 Critic 显式处于 assist 模式且草稿未偏离生成版本时透出非阻断风险提示；off/shadow 严格为空。"""
-    if outdated or row.get("status") != "draft":
-        return []
-    info = row.get("model_info_json")
-    if not isinstance(info, dict):
-        return []
-    report = info.get("critic_shadow")
-    if not isinstance(report, dict) or report.get("mode") != "assist" or not report.get("visible_to_doctor"):
-        return []
-    if report.get("stale") or report.get("generated_revision") != row.get("revision"):
-        return []
-    hints = report.get("assist_hints")
-    return [dict(item) for item in hints if isinstance(item, dict)] if isinstance(hints, list) else []
-
-
 def sanitize_doctor_stats(stats: dict | None) -> dict:
-    """所有医生响应路径统一过滤 shadow 模式统计；内部存储完整保留。"""
+    """过滤历史遗留的影子审校统计字段。"""
     if not isinstance(stats, dict):
         return {}
-    shadow = stats.get("critic_shadow")
-    if isinstance(shadow, dict) and shadow.get("mode") == "shadow":
-        return {k: v for k, v in stats.items() if k != "critic_shadow"}
-    return dict(stats)
+    return {
+        k: v
+        for k, v in stats.items()
+        if k not in {"critic_shadow", "pending_by_status", "review_status_counts", "ai_summary_reviewed"}
+    }
 
 
 def _stats(row, *, doctor_view: bool = False):
     content = row["content_json"]
     stats = review_blocks.recount(content, row["stats_json"], revision=row.get("revision"))
-    stats["reference_count"] = len({key for _, item in blocks(content) for key in item["fact_ids"]})
+    stats["reference_count"] = len(
+        {key for sec, item in blocks(content) if sec != "mdt_opinion" for key in (item.get("fact_ids") or [])}
+    )
     return sanitize_doctor_stats(stats) if doctor_view else stats
 
 
@@ -88,77 +77,13 @@ def _display_content(row):
     original = row["inputs_json"]["discussion_points"]
     points = [
         dict(point, ai_original=initial["ai_original"]) if initial["origin"] == "ai" else point
-        for point, initial in zip(content["discussion_points"], original, strict=True)
+        for point, initial in zip(content.get("discussion_points") or [], original, strict=True)
     ]
     return {**content, "discussion_points": points}
 
 
-def _has_unreviewed_legacy_or_ai_blocks(row, ctx) -> bool:
-    """R6：旧版草稿禁止沿用旧 verified 跳过审阅；必须按新口径重新分类，并核对全部 AI 归纳均已由医生审定。"""
-    content = row["content_json"]
-    legacy_blocks = [
-        (section, block)
-        for section, block in blocks(content)
-        if not block.get("review_status") or not block.get("origin_provenance")
-    ]
-    # 1) 核查新口径草稿中每一条块的状态与 AI 归纳审定记录（含审定人、审定修订号一致性保护）。
-    current_rev = row.get("revision")
-    for _, block in blocks(content):
-        rstatus = block.get("review_status")
-        if rstatus in {"pending_review", "hard_conflict", "evidence_stale"}:
-            return True
-        if block.get("origin_provenance") == "ai_summary" or rstatus == "approved":
-            if rstatus != "approved" or block.get("verification_status") not in {
-                "confirmed_by_doctor",
-                "edited_by_doctor",
-            }:
-                return True
-            approved_by = block.get("approved_by")
-            approved_rev = block.get("approved_revision")
-            if not isinstance(approved_by, str) or not approved_by.strip():
-                return True
-            if type(approved_rev) is not int or approved_rev < 1:
-                return True
-            if isinstance(current_rev, int) and approved_rev > current_rev:
-                return True
-    if not legacy_blocks:
-        return False
-    # 2) 旧版未分级草稿：按当前证据重新分类；非医生已审定且重分类为 pending_review/hard_conflict/evidence_stale 时阻断签署。
-    if ctx is None:
-        return True
-    evidence = row.get("evidence_json") or {}
-    errors = {
-        a.get("alert")
-        for a in content.get("data_alerts") or []
-        if isinstance(a, dict) and a.get("is_error") is True and a.get("alert")
-    }
-    disputed = [a for a in evidence.get("anomalies") or [] if a.get("alert_id") in errors]
-    saved_structured = evidence.get("structured")
-    refs = resolve_references(
-        ctx.snapshot,
-        ctx.sources,
-        evidence.get("facts") or [],
-        (row.get("inputs_json") or {}).get("discussion_points") or content.get("discussion_points") or [],
-        saved_structured=saved_structured if isinstance(saved_structured, dict) else {},
-        saved_tables=content,
-    )
-    for section, block in legacy_blocks:
-        if block.get("verification_status") in {"confirmed_by_doctor", "edited_by_doctor"}:
-            continue
-        probe = dict(block)
-        _verify(
-            probe,
-            refs,
-            disputed,
-            block.get("alert") if section == "data_alerts" else None,
-            section=section,
-        )
-        if probe.get("review_status") != "data_consistent":
-            return True
-    return False
-
-
-def _blockers(row, stats, outdated, ctx):
+def _blockers(row, outdated, ctx):
+    """仅保留确定性工作流与结构完整性阻断；不再因逐句未确认、红黄灯或正则猜测阻断签署。"""
     content = row["content_json"]
     reasons = []
     if outdated:
@@ -167,28 +92,14 @@ def _blockers(row, stats, outdated, ctx):
             if ctx is not None and context.discharged_live(ctx)
             else "原取材范围内的资料已有修订，请重新准备并生成新版本。"
         )
-    if material_has_directive(content):
-        reasons.append("材料含指令性治疗表述，请改写正文或返回设置修改讨论点后重新生成。")
-    if ctx is not None and not outdated and has_unverified_hard_issues(
-        content,
-        evidence=row["evidence_json"],
-        snapshot=ctx.snapshot,
-        sources=ctx.sources,
-        discussion_points=(row.get("inputs_json") or {}).get("discussion_points"),
+    if not isinstance(content, dict) or not all(content.get(key) for key in ("title", "summary", "course", "issues")):
+        reasons.append("材料核心结构不完整，无法签署。")
+    elif any(
+        not str(block.get("text") or "").strip()
+        for sec, block in blocks(content)
+        if sec != "mdt_opinion"
     ):
-        reasons.append("检查结果、数值、用药状态或临床事实与所引证据存在明确冲突，请核对后改写或重新生成。")
-    if stats["pending_count"]:
-        reasons.append(f"还有 {stats['pending_count']} 句待确认。")
-    elif not outdated and _has_unreviewed_legacy_or_ai_blocks(row, ctx):
-        reasons.append("草稿包含旧版未分级内容或未经医生审定的 AI 归纳，请核对或重新生成新版本。")
-    if stats["unread_alerts"]:
-        reasons.append(f"还有 {stats['unread_alerts']} 项疑错异常未阅。")
-    if not all(content.get(key) for key in ("title", "summary", "course", "diagnoses", "issues")) or any(
-        not block.get("text", "").strip()
-        or (not block.get("verification_issues") and block.get("verification_status") not in _ACCEPTED)
-        for _, block in blocks(content)
-    ):
-        reasons.append("材料结构或核验状态不完整，无法签署。")
+        reasons.append("材料存在空白段落，请补充或删除后再签署。")
     return reasons
 
 
@@ -234,7 +145,6 @@ class ReviewService:
             return [dict(row) for row in result]
 
     def load_material(self, material_id, *, for_export=False):
-        # 在行锁外读取临床资料。事务内再校验版本和持久账号，拒绝操作等待期间发生的变化。
         with self.engine.connect() as conn:
             row = (
                 conn.execute(
@@ -302,7 +212,7 @@ class ReviewService:
         grant = self._grant(row)
         full_access = not self.history_only and not grant
         outdated = not self.history_only and not review_evidence.same_scope(row, ctx)
-        reasons = _blockers(row, stats, outdated, ctx) if draft else []
+        reasons = _blockers(row, outdated, ctx) if draft else []
         if self.history_only:
             reasons = ["当前仅可查看历史材料，未重新核对原始资料。"]
         elif pending:
@@ -350,20 +260,12 @@ class ReviewService:
                 and not context.discharged_live(ctx),
             },
             "blockers": reasons,
-            "block_actions": review_blocks.block_actions(
-                row["content_json"], row["evidence_json"], inputs, ctx
-            )
-            if editable
-            else {},
-            "section_actions": review_blocks.section_actions(
-                row["content_json"], row["evidence_json"], inputs, ctx
-            )
-            if editable
-            else {},
-            "critic_hints": _critic_hints(row, outdated=outdated) if full_access else [],
+            "block_actions": review_blocks.block_actions(row["content_json"]) if editable else {},
         }
 
     def execute(self, material_id, action, *, revision=None, fact_ids=None, **fields):
+        if action == "confirm_section":
+            raise HTTPException(410, "逐节审核已取消，请直接编辑正文并整篇签署")
         row = self.load_material(material_id)
         grant = self._grant(row)
         if grant and action != "view" and not (grant == "review" and action in ("evidence", "review")):
@@ -445,7 +347,7 @@ class ReviewService:
                     raise HTTPException(403, "请由另一位科主任复签")
             elif not self.director and not attending(row["institute_id"], self.actor):
                 raise HTTPException(403, "未核定签署资格")
-            reasons = _blockers(row, _stats(row), outdated, ctx)
+            reasons = _blockers(row, outdated, ctx)
             if reasons:
                 raise HTTPException(409, reasons[0])
             if not first and os.getenv("MEDQC_MDT_REQUIRE_DIRECTOR_REVIEW") == "1":
@@ -462,24 +364,6 @@ class ReviewService:
         elif action == "acknowledge":
             content = review_blocks.acknowledge(content, fields["alert_id"])
             info["alert_id"] = fields["alert_id"]
-        elif action == "confirm_section":
-            before_hash = fingerprint(content)
-            content, confirmed_ids = review_blocks.confirm_section(
-                content,
-                row["evidence_json"],
-                row["inputs_json"],
-                ctx,
-                section_id=fields["section"],
-                expected_block_ids=fields.get("block_ids"),
-                actor_id=self.actor,
-                revision=row["revision"] + 1,
-            )
-            info = {
-                "section": fields["section"],
-                "block_ids": confirmed_ids,
-                "before": before_hash,
-                "after": fingerprint(content),
-            }
         else:
             content = review_blocks.apply_block(
                 content,
