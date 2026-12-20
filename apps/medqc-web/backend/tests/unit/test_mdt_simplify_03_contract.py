@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -19,7 +20,17 @@ import pytest
 from fastapi import HTTPException
 
 from app.services import case_material_snapshot as material
-from app.services.mdt_material import export, pipeline, review, review_blocks, review_evidence, sources
+from app.services.mdt_material import (
+    clues,
+    context,
+    export,
+    pipeline,
+    review,
+    review_blocks,
+    review_evidence,
+    sources,
+    validation,
+)
 from app.services.mdt_material.draft import DraftError
 from app.services.mdt_material.snapshot import build_snapshot
 from app.services.mdt_material.structured_projection import (
@@ -387,3 +398,364 @@ def test_combined_consult_reply_extraction_physician_scrub_and_bp_exam_guard():
     assert is_noise_or_differential_diagnosis("患者无新发脑出血、脑梗死")
     assert not is_noise_or_differential_diagnosis("右肺上叶腺癌术后")
     assert pipeline._source_allowed_for_check("血压控制", "exams", "", "室间隔增厚，请结合血压") is False
+
+
+def test_r2_p1_2_ai_narrative_not_promoted_to_structured_and_export_tracks_treatment_edits():
+    """P1-2：仅引用结构化行且 inferred=False 不得将 AI 自由归纳升级为 structured；treatment 归入第三部分且编辑/删除后 DOCX 与 PDF 同步反映。"""
+    from io import BytesIO
+    import fitz
+    from docx import Document
+    from tests.unit.test_mdt_export_view import material as make_export
+
+    cutoff = datetime(2026, 8, 4, 12, 0, tzinfo=TZ)
+    snap = build_snapshot(
+        [dict(document_id="D1", document_type="daily_course_record", record_time="2026-08-03 09:00:00", content="合成记录")],
+        {"admission_datetime": "2026-08-02 08:00:00"},
+        now=cutoff,
+    )
+    src = sources.SourceSet(
+        {"lab": "available", "exam": "empty", "drug_order": "empty"},
+        labs=[
+            dict(
+                record_id="LR-1",
+                source_table="labtest_item_report",
+                report_time=datetime(2026, 8, 3, 10, 0, tzinfo=TZ),
+                available_at=datetime(2026, 8, 3, 10, 0, tzinfo=TZ),
+                item_code="HGB",
+                item_name="血红蛋白",
+                value="104",
+                unit="g/L",
+                abnormal_indicator="L",
+                reference_range="115-150",
+            )
+        ],
+        exams=[],
+        orders=[],
+        binding_key="syn-binding",
+    )
+    ai_draft = {
+        "title": {"block_id": "b-title-1", "text": "合成病例标题", "inferred": False, "fact_ids": ["L01"]},
+        "summary": [{"block_id": "b-s-1", "text": "AI 自由描述血红蛋白情况", "inferred": False, "fact_ids": ["L01"]}],
+        "course": [{"block_id": "b-c-1", "text": "病程进展", "inferred": False, "fact_ids": ["L01"]}],
+        "key_findings": [{"block_id": "b-kf-1", "text": "2026-08-03 血红蛋白 104 g/L", "inferred": False, "fact_ids": ["L01"]}],
+        "diagnoses": [],
+        "treatment": [{"block_id": "b-tx-2", "text": "AI 治疗归纳旧日期2026-04-02", "inferred": False, "fact_ids": ["L01"]}],
+        "prior_consults": [],
+        "issues": [],
+        "dept_focus": [],
+        "extra_hints": [],
+        "data_alerts": [],
+        "rule_hints": [],
+    }
+    checked = validation.validate_draft(
+        ai_draft,
+        snapshot=snap,
+        sources=src,
+        facts=[],
+        structured_block_ids={"b-kf-1"},
+    )
+    assert checked["summary"][0]["provenance"] == "ai_summary"
+    assert checked["treatment"][0]["provenance"] == "ai_summary"
+    assert checked["key_findings"][0]["provenance"] == "structured"
+
+    # 编辑 b-tx-2 后，第五部分不包含 AI 治疗归纳，第三部分与 DOCX/PDF 均反映修改后文本且不残留旧日期
+    x = replace(make_export(), scene="internal")
+    x.content.update(
+        schema_version="mdt-v3",
+        patient_info={"department": "胸外科"},
+        raw_diagnoses=[],
+        course=[{"block_id": "b-c-1", "text": "合成病程", "fact_ids": ["F01"], "provenance": "ai_summary"}],
+        treatment=[{"block_id": "b-tx-2", "text": "合成手术日期2026-04-02", "fact_ids": ["F01"], "provenance": "ai_summary"}],
+        mdt_opinion={"block_id": "b-opinion-1", "text": "已核对其他段落"},
+    )
+    edited = review_blocks.apply_block(x.content, block_id="b-tx-2", action="edit", text="已修正手术日期2026-04-01")
+    for fmt in ("docx", "pdf"):
+        view = export.build_export_view(replace(x, content=edited), export.ExportOptions(fmt, x.revision))
+        part3 = next(s for s in view.sections if s.heading == "三、AI 诊疗经过")
+        part5 = next(s for s in view.sections if s.heading == "五、原始临床资料")
+        assert any("已修正手术日期2026-04-01" in p for p in part3.paragraphs)
+        assert not any("2026-04-02" in p for p in part5.paragraphs)
+        payload = export.render_export(view, fmt)
+        if fmt == "docx":
+            text = "".join(p.text for p in Document(BytesIO(payload)).paragraphs)
+        else:
+            with fitz.open(stream=payload, filetype="pdf") as doc:
+                text = "".join(p.get_text() for p in doc)
+        flat = "".join(text.split())
+        assert "已修正手术日期2026-04-01" in flat
+        assert "2026-04-02" not in flat
+        assert "已核对其他段落" in flat
+
+
+def test_r2_p1_3_diagnosis_cutoff_discharge_gating_hash_and_legacy_compat():
+    """P1-3：同快照文书不得覆盖越界诊断时间；出院/首页表在出院前禁用；诊断/基本信息变化反映到指纹；兼容历史旧材料。"""
+    case = dict(institute_id="SYN-I", patient_id="SYN-P", visit_id="SYN-V")
+    snap = build_snapshot(
+        [dict(document_id="D1", document_type="daily_course_record", record_time="2026-08-03 09:00:00", content="合成记录")],
+        {"admission_datetime": "2026-08-02 08:00:00"},
+        now=datetime(2026, 8, 4, tzinfo=TZ),
+    )
+    # 1. 未来诊断即使挂在快照 D1 上也必须拒绝
+    future_dx = sources._extract_structured_diagnoses(
+        {"admission_record_diagnosis": [dict(document_id="D1", diagnosis_name="合成新诊断", diagnosis_time="2026-08-05 10:00:00")]},
+        cutoff_time=snap.cutoff_time,
+        allowed_doc_ids={"D1"},
+    )
+    assert not future_dx
+    # 正对照：截止前诊断允许
+    early_dx = sources._extract_structured_diagnoses(
+        {"admission_record_diagnosis": [dict(document_id="D1", diagnosis_name="合成早期诊断", diagnosis_time="2026-08-03 10:00:00")]},
+        cutoff_time=snap.cutoff_time,
+        allowed_doc_ids={"D1"},
+    )
+    assert len(early_dx) == 1
+
+    # 2. 出院诊断表即使 diagnosis_type 叫“主要诊断”且时间较早，出院前也禁止进入
+    dis_dx = sources._extract_structured_diagnoses(
+        {
+            "discharge_record_diagnosis": [
+                dict(document_id="D2", diagnosis_name="合成出院诊断", diagnosis_type="主要诊断", diagnosis_time="2026-08-03 10:00:00")
+            ],
+            "medical_record_frontpage_diagnosis": [
+                dict(diagnosis_name="合成首页主诊", diagnosis_type="主要诊断")
+            ],
+        },
+        cutoff_time=snap.cutoff_time,
+        discharge_time=datetime(2026, 8, 10, tzinfo=TZ),
+        allowed_doc_ids={"D1"},
+    )
+    assert not dis_dx
+
+    # 3. 修改结构化诊断或展示用患者基本信息，source_content_hash 必然变化
+    base_src = sources.SourceSet({"lab": "empty", "exam": "empty", "drug_order": "empty"}, [], [], [], "syn")
+    p_a = clues.prepare_case(
+        identity=case,
+        registration={"sex": "女", "age": "60岁"},
+        snap=snap,
+        sources=replace(base_src, diagnoses=[dict(diagnosis_name="合成诊断甲")]),
+        qc_result=None,
+    )
+    p_b = clues.prepare_case(
+        identity=case,
+        registration={"sex": "女", "age": "60岁"},
+        snap=snap,
+        sources=replace(base_src, diagnoses=[dict(diagnosis_name="合成诊断乙")]),
+        qc_result=None,
+    )
+    p_c = clues.prepare_case(
+        identity=case,
+        registration={"sex": "男", "age": "60岁"},
+        snap=snap,
+        sources=replace(base_src, diagnoses=[dict(diagnosis_name="合成诊断甲")]),
+        qc_result=None,
+    )
+    assert p_a.source_content_hash != p_b.source_content_hash
+    assert p_a.source_content_hash != p_c.source_content_hash
+
+    # 4. 历史旧材料（无 schema_version=mdt-v3）沿用 legacy_source_content_hash 不因升级被误判过期，新 v3 严格校验新指纹
+    ctx_a = context.CaseContext(prepared=p_a, snapshot=snap, sources=replace(base_src, diagnoses=[dict(diagnosis_name="合成诊断甲")]), nominations={}, privacy=None)
+    assert not context.source_outdated(ctx_a, p_a.legacy_source_content_hash, legacy_ok=True)
+    assert context.source_outdated(ctx_a, p_a.legacy_source_content_hash, legacy_ok=False)
+    assert context.source_outdated(ctx_a, p_b.source_content_hash, legacy_ok=False)
+
+
+def test_r2_p1_4_specimen_deterministic_conflict_and_isolation(monkeypatch):
+    """P1-4：覆盖唯一主表、重复同值、空值+有效值、冲突反序、主从矛盾、同名异标本及跨患者同 test_id 隔离。"""
+    case = dict(institute_id="SYN-I", patient_id="SYN-P", visit_id="SYN-V")
+    cutoff = datetime(2026, 8, 4, tzinfo=TZ)
+    monkeypatch.setattr(material, "source_binding", lambda identity: "syn-binding")
+    monkeypatch.setattr(sources.assembly, "default_source_schema", lambda: "cdm")
+
+    def run(lab_rows, master_rows):
+        tables = {
+            "labtest_item_report": lab_rows,
+            "labtest_master": master_rows,
+            "exam_item_report": [],
+            "pathology_exam_report": [],
+            "inpat_drug_order": [],
+        }
+        cap = dict(
+            binding="syn-binding",
+            identity=list(case.values()),
+            schema="cdm",
+            tables=tables,
+            columns={k: tuple(v[0]) if v else () for k, v in tables.items()},
+        )
+        with material.activate(cap):
+            return sources.load_sources(**case, cutoff_time=cutoff).labs
+
+    base_detail = dict(case, document_id="D1", test_id="T1", item_code="001", item_name="细菌培养", result="阳性菌", report_time="2026-08-03 10:00:00")
+
+    # 1. 唯一主表 / 重复同值 / 空值与有效值并存
+    assert run([base_detail], [dict(case, test_id="T1", specimen="尿液")])[0]["specimen"] == "尿液"
+    assert run([base_detail], [dict(case, test_id="T1", specimen="尿液"), dict(case, test_id="T1", specimen="尿液")])[0]["specimen"] == "尿液"
+    assert run([base_detail], [dict(case, test_id="T1", specimen=""), dict(case, test_id="T1", specimen="尿液")])[0]["specimen"] == "尿液"
+
+    # 2. 冲突两条记录 & 输入顺序反转：均不得落值且标为 conflict
+    r_ab = run([base_detail], [dict(case, test_id="T1", specimen="尿液"), dict(case, test_id="T1", specimen="痰")])[0]
+    r_ba = run([base_detail], [dict(case, test_id="T1", specimen="痰"), dict(case, test_id="T1", specimen="尿液")])[0]
+    assert not r_ab.get("specimen") and r_ab.get("specimen_status") == "conflict"
+    assert not r_ba.get("specimen") and r_ba.get("specimen_status") == "conflict"
+
+    # 3. 明细与主表矛盾：保留明细原始值不静默覆盖，并标记 conflict
+    detail_with_spec = {**base_detail, "specimen": "尿液"}
+    r_contradict = run([detail_with_spec], [dict(case, test_id="T1", specimen="痰")])[0]
+    assert r_contradict["specimen"] == "尿液"
+    assert r_contradict["specimen_status"] == "conflict"
+
+    # 4. 同名项目不同标本分别保留
+    d_urine = {**base_detail, "document_id": "D1", "test_id": "T-U"}
+    d_sputum = {**base_detail, "document_id": "D2", "test_id": "T-S"}
+    two = run(
+        [d_urine, d_sputum],
+        [dict(case, test_id="T-U", specimen="尿液"), dict(case, test_id="T-S", specimen="痰")],
+    )
+    assert {r["specimen"] for r in two} == {"尿液", "痰"}
+
+    # 5. 跨患者、跨就诊同 test_id 隔离：表级读取直接 403 拒止，且索引构建层亦严格按三键过滤
+    foreign_master = dict(institute_id="SYN-I", patient_id="OTHER-P", visit_id="OTHER-V", test_id="T1", specimen="脑脊液")
+    with pytest.raises(HTTPException) as exc_info:
+        run([base_detail], [foreign_master, dict(case, test_id="T1", specimen="尿液")])
+    assert exc_info.value.status_code == 403
+    idx = sources._build_master_specimen_index(
+        [foreign_master, dict(case, test_id="T1", specimen="尿液")],
+        identity=("SYN-I", "SYN-P", "SYN-V"),
+    )
+    assert idx["T1"]["specimens"] == {"尿液"}
+
+
+def test_r2_p1_5_consult_placeholder_evidence_whitelist_and_surgery_full_doc():
+    """P1-5：空白模板/待填写会诊不判正式意见；会诊卡全量引用进入取证白名单；手术截断文书可经权限校验查看完整原文。"""
+    from app.services.mdt_material import draft as draft_mod
+    from app.services.mdt_material import review_evidence as ev
+    from tests.unit.test_mdt_export_view import material as make_export
+
+    empty_doc = dict(document_id="C1", category="consultation", content="会诊申请：申请会诊。会诊意见：待会诊医师填写。")
+    pending_doc = dict(document_id="C2", category="consultation", reply_status="pending", content="会诊意见：建议完善检查。")
+    real_doc = dict(document_id="C3", category="consultation", content="会诊申请：申请会诊。会诊意见：建议复查相关指标。")
+    assert not build_raw_consultations([empty_doc])[0]["has_official_opinion"]
+    assert not build_raw_consultations([pending_doc])[0]["has_official_opinion"]
+    assert build_raw_consultations([real_doc])[0]["has_official_opinion"]
+
+    # 会诊卡引用白名单一致性 + 删除正文块后孤儿引用仍被拦截
+    cons = build_raw_consultations(
+        [dict(document_id="D1", category="consultation", content="会诊申请：申请评估。会诊意见：合成回复用于核对会诊记录。")],
+        facts=[dict(document_id="D1", fact_id="F01"), dict(document_id="D1", fact_id="F02")],
+    )
+    content = make_export().content
+    content.update(
+        raw_consultations=cons,
+        summary=[dict(block_id="b-s-1", text="摘要", fact_ids=["F01"])],
+        labs=[],
+        orders=[],
+        exams=[],
+        data_alerts=[],
+        rule_hints=[],
+    )
+    visible = ev._visible_ids(content)
+    assert {"F01", "F02", cons[0]["doc_ref"]} <= visible
+    assert "F99" not in visible
+
+    # 手术记录超 220 字截断摘要附带 doc_ref，且 resolve_evidence 可返回完整原文
+    long_body = "术中所见：" + ("镜下完整切除病变组织并逐层止血关胸。" * 25)
+    assert len(long_body) > 220
+    cutoff = datetime(2026, 8, 5, 12, 0, tzinfo=TZ)
+    snap = build_snapshot(
+        [
+            dict(
+                document_id="SURG-1",
+                document_type="surgery_record",
+                document_title="手术记录",
+                record_time="2026-08-03 15:00:00",
+                content=long_body,
+            )
+        ],
+        {"admission_datetime": "2026-08-01 08:00:00"},
+        now=cutoff,
+    )
+    src = sources.SourceSet({"lab": "empty", "exam": "empty", "drug_order": "empty"}, [], [], [], "syn-binding")
+    appendix = draft_mod.raw_clinical_appendix(src, snap, facts=[])
+    assert len(appendix["surgeries"]) == 1
+    surg = appendix["surgeries"][0]
+    assert surg["truncated"] is True and surg["doc_ref"] == "D01" and len(surg["excerpt"]) <= 220
+
+    case = dict(institute_id="SYN-I", patient_id="SYN-P", visit_id="SYN-V")
+    prep = clues.prepare_case(identity=case, registration={}, snap=snap, sources=src, qc_result=None)
+    inputs = dict(
+        **case,
+        mode=snap.mode,
+        cutoff_time=snap.cutoff_time.isoformat(),
+        anchor=snap.anchor,
+        source_content_hash=prep.source_content_hash,
+        source_token=context.selection_token("independent_cdm", src.binding_key, case),
+        discussion_points=[],
+    )
+    prep.source_token = inputs["source_token"]
+    ctx = context.CaseContext(prepared=prep, snapshot=snap, sources=src, nominations={}, privacy=None)
+    row = {
+        **case,
+        "material_id": "M-SURG",
+        "source_id": "independent_cdm",
+        "source_binding": src.binding_key,
+        "source_content_hash": prep.source_content_hash,
+        "mode": snap.mode,
+        "cutoff_time": snap.cutoff_time,
+        "anchor_type": None,
+        "anchor_record_id": None,
+        "inputs_json": inputs,
+        "content_json": {
+            "schema_version": "mdt-v3",
+            "title": {"block_id": "b-t", "text": "t", "fact_ids": []},
+            "summary": [],
+            "course": [],
+            "diagnoses": [],
+            "key_findings": [],
+            "treatment": [],
+            "prior_consults": [],
+            "issues": [],
+            "dept_focus": [],
+            "extra_hints": [],
+            "data_alerts": [],
+            "rule_hints": [],
+            "labs": [],
+            "exams": [],
+            "orders": [],
+            "surgeries": appendix["surgeries"],
+        },
+        "evidence_json": {"facts": [], "structured": {}},
+    }
+    resolved = ev.resolve_evidence(row, ctx, ["D01", "D99"])
+    assert resolved[0]["available"] is True and resolved[0]["quote"] == long_body
+    assert resolved[1]["available"] is False
+
+
+def test_r2_p1_6_legacy_export_no_false_read_and_stable_template_with_opinion():
+    """P1-6：旧稿未阅异常禁止伪造“已阅”；旧稿增改清空 mdt_opinion 均保持九章节模板不丢失原内容。"""
+    from tests.unit.test_mdt_export_view import material as make_export
+
+    x = replace(make_export(), scene="internal")
+    x.content["course"] = x.content["summary"]
+    x.content["data_alerts"][0].update(text="合成异常甲", acknowledged=False, alert="A01")
+
+    # 1. 未阅异常不得出现“已阅”
+    v_unack = str(export.build_export_view(x, export.ExportOptions("text", x.revision)))
+    assert "疑为记录错误 · 合成异常甲" in v_unack
+    assert "已阅" not in v_unack
+
+    # 2. 已阅异常保留“疑为记录错误，已阅”
+    x_ack = replace(x, content=review_blocks.acknowledge(x.content, "A01"))
+    v_ack = str(export.build_export_view(x_ack, export.ExportOptions("text", x.revision)))
+    assert "疑为记录错误，已阅 · 合成异常甲" in v_ack
+
+    # 3. 旧稿新增、修改、清空讨论意见均维持九章节模板，不丢失 3a 数据异常提示
+    added = review_blocks.apply_block(x.content, block_id="b-opinion-1", action="edit", text="合成讨论决定")
+    v_added = str(export.build_export_view(replace(x, content=added), export.ExportOptions("text", x.revision)))
+    assert "3a  数据异常提示" in v_added
+    assert "合成异常甲" in v_added
+    assert "合成讨论决定" in v_added
+    assert "一、患者基本情况" not in v_added
+
+    cleared = review_blocks.apply_block(added, block_id="b-opinion-1", action="edit", text="")
+    v_cleared = str(export.build_export_view(replace(x, content=cleared), export.ExportOptions("text", x.revision)))
+    assert "3a  数据异常提示" in v_cleared and "合成异常甲" in v_cleared
+    assert "MDT 讨论意见" not in v_cleared

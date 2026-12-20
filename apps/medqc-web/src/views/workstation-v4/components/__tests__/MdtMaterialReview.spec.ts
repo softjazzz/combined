@@ -240,4 +240,206 @@ describe('MdtMaterialView 医生整篇审阅、编辑、签署与导出（MDT-SI
     await flushPromises()
     expect(wrapper.get('[data-testid="mdt-evidence-incomplete"]').text()).toContain('缺少 1／2 条')
   })
+
+  it('P1-1：输入未保存讨论意见直接签署时自动先保存再以最新 revision 签署，只读视图展示服务端定稿', async () => {
+    const initial = mkDraft({ revision: 3 })
+    const saved = mkDraft({
+      revision: 4,
+      content_json: {
+        ...initial.content_json,
+        mdt_opinion: mkBlock('b-opinion-1', 'UNSAVED-OPINION', { provenance: 'doctor' }),
+      },
+    })
+    const signed = mkDraft({
+      revision: 5,
+      status: 'reviewed',
+      reviewed_at: '2026-08-06T15:00:00+08:00',
+      content_json: saved.content_json,
+      permissions: { ...initial.permissions, can_edit: false, can_review: false, can_export: true },
+    })
+    vi.mocked(getMdtDraft).mockResolvedValueOnce(initial)
+    vi.mocked(patchMdtBlock).mockResolvedValueOnce(saved)
+    vi.mocked(reviewMdt).mockResolvedValueOnce(signed)
+
+    const wrapper = mount(MdtMaterialView, {
+      props: { caseRef, materialId },
+      global: { stubs: { AModal: { props: ['open'], template: '<div v-if="open" class="test-modal"><slot /></div>' } } },
+    })
+    await flushPromises()
+    await wrapper.get('[data-testid="mdt-opinion-input"]').setValue('UNSAVED-OPINION')
+    await wrapper.get('[data-testid="mdt-sign-btn"]').trigger('click')
+    expect(wrapper.get('[data-testid="mdt-sign-autosave-hint"]').text()).toContain('自动保存')
+    await wrapper.get('[data-testid="mdt-modal-confirm"]').trigger('click')
+    await flushPromises()
+
+    expect(patchMdtBlock).toHaveBeenCalledTimes(1)
+    expect(patchMdtBlock).toHaveBeenCalledWith(caseRef, materialId, 3, 'b-opinion-1', {
+      action: 'edit',
+      text: 'UNSAVED-OPINION',
+    })
+    expect(reviewMdt).toHaveBeenCalledTimes(1)
+    expect(reviewMdt).toHaveBeenCalledWith(caseRef, materialId, 4)
+    expect(wrapper.get('[data-testid="mdt-opinion-readonly"]').text()).toContain('UNSAVED-OPINION')
+  })
+
+  it('P1-1：修改与清空已有讨论意见直接签署均自动保存最新内容后再签署', async () => {
+    const initial = mkDraft({
+      revision: 3,
+      content_json: {
+        ...mkDraft().content_json,
+        mdt_opinion: mkBlock('b-opinion-1', '旧讨论意见', { provenance: 'doctor' }),
+      },
+    })
+    const clearedSaved = mkDraft({
+      revision: 4,
+      content_json: {
+        ...initial.content_json,
+        mdt_opinion: mkBlock('b-opinion-1', '', { provenance: 'doctor' }),
+      },
+    })
+    const clearedSigned = mkDraft({
+      revision: 5,
+      status: 'reviewed',
+      reviewed_at: '2026-08-06T15:00:00+08:00',
+      content_json: clearedSaved.content_json,
+      permissions: { ...initial.permissions, can_edit: false, can_review: false, can_export: true },
+    })
+    vi.mocked(getMdtDraft).mockResolvedValueOnce(initial)
+    vi.mocked(patchMdtBlock).mockResolvedValueOnce(clearedSaved)
+    vi.mocked(reviewMdt).mockResolvedValueOnce(clearedSigned)
+
+    const wrapper = mount(MdtMaterialView, {
+      props: { caseRef, materialId },
+      global: { stubs: { AModal: { props: ['open'], template: '<div v-if="open" class="test-modal"><slot /></div>' } } },
+    })
+    await flushPromises()
+    await wrapper.get('[data-testid="mdt-opinion-input"]').setValue('')
+    await wrapper.get('[data-testid="mdt-sign-btn"]').trigger('click')
+    await wrapper.get('[data-testid="mdt-modal-confirm"]').trigger('click')
+    await flushPromises()
+
+    expect(patchMdtBlock).toHaveBeenCalledWith(caseRef, materialId, 3, 'b-opinion-1', {
+      action: 'edit',
+      text: '',
+    })
+    expect(reviewMdt).toHaveBeenCalledWith(caseRef, materialId, 4)
+    expect(wrapper.get('[data-testid="mdt-opinion-readonly"]').text()).toContain('未填写额外')
+  })
+
+  it('P1-1：保存失败或 409 冲突时中止签署并保留用户输入；保存成功但签署失败时不伪造已签署', async () => {
+    const initial = mkDraft({ revision: 3 })
+    vi.mocked(getMdtDraft).mockResolvedValueOnce(initial)
+    vi.mocked(patchMdtBlock).mockRejectedValueOnce(new Error('network'))
+
+    const wrapper = mount(MdtMaterialView, {
+      props: { caseRef, materialId },
+      global: { stubs: { AModal: { props: ['open'], template: '<div v-if="open" class="test-modal"><slot /></div>' } } },
+    })
+    await flushPromises()
+    await wrapper.get('[data-testid="mdt-opinion-input"]').setValue('待保存讨论意见')
+    await wrapper.get('[data-testid="mdt-sign-btn"]').trigger('click')
+    await wrapper.get('[data-testid="mdt-modal-confirm"]').trigger('click')
+    await flushPromises()
+    expect(reviewMdt).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('签署已中止')
+    expect((wrapper.get('[data-testid="mdt-opinion-input"]').element as HTMLTextAreaElement).value).toBe('待保存讨论意见')
+
+    // 保存成功但签署失败 -> 不伪造已签署，保留新 revision
+    const saved = mkDraft({
+      revision: 4,
+      content_json: {
+        ...initial.content_json,
+        mdt_opinion: mkBlock('b-opinion-1', '待保存讨论意见', { provenance: 'doctor' }),
+      },
+    })
+    vi.mocked(patchMdtBlock).mockResolvedValueOnce(saved)
+    vi.mocked(reviewMdt).mockRejectedValueOnce(new Error('sign failed'))
+    await wrapper.get('[data-testid="mdt-modal-confirm"]').trigger('click')
+    await flushPromises()
+    expect(reviewMdt).toHaveBeenCalledWith(caseRef, materialId, 4)
+    expect(wrapper.text()).toContain('整篇签署未完成')
+    expect(wrapper.find('[data-testid="mdt-opinion-readonly"]').exists()).toBe(false)
+
+    // 再次编辑并遭遇 409 -> 中止签署且保留输入
+    vi.mocked(patchMdtBlock).mockRejectedValueOnce(new MdtPrepareError('冲突', 409))
+    await wrapper.get('[data-testid="mdt-opinion-input"]').setValue('冲突期间输入')
+    await wrapper.get('[data-testid="mdt-modal-confirm"]').trigger('click')
+    await flushPromises()
+    expect(reviewMdt).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('版本冲突')
+    expect((wrapper.get('[data-testid="mdt-opinion-input"]').element as HTMLTextAreaElement).value).toBe('冲突期间输入')
+  })
+
+  it('P1-1：连续点击确认签署不重复提交，且切换两份均为空意见的材料时不残留未保存文本', async () => {
+    const initialA = mkDraft({ material_id: 'MAT-A', revision: 1 })
+    const initialB = mkDraft({ material_id: 'MAT-B', revision: 1 })
+    let resolvePatch!: (v: MdtDraft) => void
+    const patchPromise = new Promise<MdtDraft>((res) => {
+      resolvePatch = res
+    })
+    const savedA = mkDraft({
+      material_id: 'MAT-A',
+      revision: 2,
+      content_json: {
+        ...initialA.content_json,
+        mdt_opinion: mkBlock('b-opinion-1', '仅提交一次', { provenance: 'doctor' }),
+      },
+    })
+    const signedA = mkDraft({
+      material_id: 'MAT-A',
+      revision: 3,
+      status: 'reviewed',
+      content_json: savedA.content_json,
+      permissions: { ...initialA.permissions, can_edit: false, can_review: false, can_export: true },
+    })
+    vi.mocked(getMdtDraft).mockResolvedValueOnce(initialA).mockResolvedValueOnce(initialB)
+    vi.mocked(patchMdtBlock).mockReturnValueOnce(patchPromise)
+    vi.mocked(reviewMdt).mockResolvedValueOnce(signedA)
+
+    const wrapper = mount(MdtMaterialView, {
+      props: { caseRef, materialId: 'MAT-A' },
+      global: { stubs: { AModal: { props: ['open'], template: '<div v-if="open" class="test-modal"><slot /></div>' } } },
+    })
+    await flushPromises()
+    await wrapper.get('[data-testid="mdt-opinion-input"]').setValue('仅提交一次')
+    await wrapper.get('[data-testid="mdt-sign-btn"]').trigger('click')
+    const confirmBtn = wrapper.get('[data-testid="mdt-modal-confirm"]')
+    await confirmBtn.trigger('click')
+    await confirmBtn.trigger('click')
+    expect(patchMdtBlock).toHaveBeenCalledTimes(1)
+    resolvePatch(savedA)
+    await flushPromises()
+    expect(reviewMdt).toHaveBeenCalledTimes(1)
+
+    // 切到另一份原始意见也为空的材料 MAT-B -> 不会残留旧输入
+    await wrapper.setProps({ materialId: 'MAT-B' })
+    await flushPromises()
+    expect((wrapper.get('[data-testid="mdt-opinion-input"]').element as HTMLTextAreaElement).value).toBe('')
+  })
+
+  it('P1-2 与异常标志：AI 治疗归纳归入可编辑正文区；正常标志 N + 未检出/未见异常不判为异常', async () => {
+    const initial = mkDraft()
+    initial.content_json.treatment = [mkBlock('b-tx-2', '合成日期偏移', { provenance: 'ai_summary', inferred: true })]
+    initial.content_json.labs = ['未检出', '未见异常'].map((value, i) => ({
+      fact_id: 'L0' + (i + 1),
+      item_code: 'C0' + (i + 1),
+      item_name: '合成项目',
+      value,
+      unit: '',
+      reference_range: '',
+      abnormal_indicator: 'N',
+      report_time: '2026-08-02T10:00:00+08:00',
+    }))
+    vi.mocked(getMdtDraft).mockResolvedValueOnce(initial)
+    const wrapper = mount(MdtMaterialView, { props: { caseRef, materialId } })
+    await flushPromises()
+
+    const txItem = wrapper.get('[data-block-id="b-tx-2"]')
+    expect(txItem.text()).toMatch(/编辑|修改/)
+    const labSummary = wrapper
+      .findAll('.raw-group-toggle')
+      .map((b) => b.text())
+      .find((t) => t.includes('检验结果'))
+    expect(labSummary).toContain('异常 0 条')
+  })
 })

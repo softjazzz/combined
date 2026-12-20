@@ -118,7 +118,9 @@ def test_missing_checklist_is_not_presented_as_missing_evidence():
 
 @pytest.mark.parametrize("appendix", [False, True])
 def test_projection_uses_signed_fields_and_preserves_numeric_cells(appendix):
-    view = build_export_view(material(), ExportOptions("text", 10, appendix))
+    m = material()
+    m.content["data_alerts"][0]["acknowledged"] = True
+    view = build_export_view(m, ExportOptions("text", 10, appendix))
     text = render_export(view, "text").decode()
     for forbidden in (
         "合成甲",

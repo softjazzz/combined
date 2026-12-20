@@ -266,4 +266,56 @@ describe('MDT 讨论材料正文（MDT-SIMPLIFY-03 六部分结构）', () => {
     expect(wrapper.find('[data-testid="mdt-opinion-readonly"]').exists()).toBe(true)
     expect(wrapper.text()).not.toContain('修改此句')
   })
+
+  it('检验异常统计严格依据结构化 abnormal_indicator，绝不按结果自由文本正则推断，且保留原始值与冲突标本提示', async () => {
+    const draft = sampleDraft()
+    draft.content_json.labs = [
+      { fact_id: 'L1', item_code: 'C1', item_name: '核酸', specimen: '咽拭子', report_time: '2026-08-02T10:00:00+08:00', value: '未检出', unit: '', abnormal_indicator: 'N', reference_range: '阴性' },
+      { fact_id: 'L2', item_code: 'C2', item_name: '涂片', specimen: '痰', report_time: '2026-08-02T10:00:00+08:00', value: '未见异常', unit: '', abnormal_indicator: 'N', reference_range: '正常' },
+      { fact_id: 'L3', item_code: 'C3', item_name: '白细胞', specimen: '全血', report_time: '2026-08-02T10:00:00+08:00', value: '15.2', unit: '×10^9/L', abnormal_indicator: 'H', reference_range: '3.5-9.5' },
+      { fact_id: 'L4', item_code: 'C4', item_name: '血钾', specimen: '血清', report_time: '2026-08-02T10:00:00+08:00', value: '2.8', unit: 'mmol/L', abnormal_indicator: 'LL', reference_range: '3.5-5.3' },
+      { fact_id: 'L5', item_code: 'C5', item_name: '抗原', specimen: '', specimen_status: 'conflict', report_time: '2026-08-02T10:00:00+08:00', value: '阳性(+)', unit: '', abnormal_indicator: '', reference_range: '阴性' },
+      { fact_id: 'L6', item_code: 'C6', item_name: '未知标志项', specimen: '血清', report_time: '2026-08-02T10:00:00+08:00', value: '异常检出', unit: '', abnormal_indicator: 'UNK', reference_range: '' },
+      { fact_id: 'L7', item_code: 'C7', item_name: '标志与文本不一致甲', specimen: '血清', report_time: '2026-08-02T10:00:00+08:00', value: '阳性', unit: '', abnormal_indicator: 'N', reference_range: '' },
+      { fact_id: 'L8', item_code: 'C8', item_name: '标志与文本不一致乙', specimen: '血清', report_time: '2026-08-02T10:00:00+08:00', value: '未见异常', unit: '', abnormal_indicator: '↑', reference_range: '' },
+    ]
+    const wrapper = mount(MdtMaterialBody, {
+      props: { draft, readonly: false, busy: false, canEvidence: true },
+    })
+    // 只有 L3(H)、L4(LL)、L8(↑) 3 条结构化异常标志被计入异常；L1/L2/L5(空标志)/L6(未知)/L7(N) 均不被文本正则误判
+    expect(wrapper.get('[data-testid="mdt-raw-labs"]').text()).toContain('共 8 条（异常 3 条）')
+    await wrapper.get('[data-testid="mdt-raw-labs"] .raw-group-toggle').trigger('click')
+    const tableText = wrapper.get('.lab-table').text()
+    expect(tableText).toContain('阳性(+)')
+    expect(tableText).toContain('来源冲突（待核）')
+    await wrapper.findAll('.lab-filter-btn')[1].trigger('click')
+    expect(wrapper.findAll('.lab-table tbody tr')).toHaveLength(3)
+  })
+
+  it('手术记录截断摘要提供查看完整原文入口，且原始资料表格保持严格只读', async () => {
+    const draft = sampleDraft()
+    draft.content_json.surgeries = [
+      {
+        document_id: 'SURG-1',
+        doc_ref: 'D01',
+        title: '手术记录',
+        time: '2026-08-03T15:00:00+08:00',
+        excerpt: '术中所见摘要…',
+        truncated: true,
+        fact_ids: [],
+      },
+    ]
+    const wrapper = mount(MdtMaterialBody, {
+      props: { draft, readonly: false, busy: false, canEvidence: true },
+    })
+    await wrapper.get('[data-testid="mdt-raw-surgeries"] .raw-group-toggle').trigger('click')
+    const surgBox = wrapper.get('[data-testid="mdt-raw-surgeries"]')
+    expect(surgBox.text()).toContain('查看完整原文')
+    expect(surgBox.text()).not.toContain('修改此句')
+    const fullBtn = surgBox.findAll('button').find((b) => b.text().includes('查看完整原文'))
+    await fullBtn!.trigger('click')
+    expect(wrapper.emitted('evidence')).toEqual([[['D01']]])
+    // 第五部分原始资料整体不包含 AI 修改入口
+    expect(wrapper.get('[data-testid="mdt-raw-clinical-section"]').text()).not.toContain('修改此句')
+  })
 })
