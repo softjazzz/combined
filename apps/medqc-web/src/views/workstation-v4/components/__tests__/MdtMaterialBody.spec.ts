@@ -318,4 +318,42 @@ describe('MDT 讨论材料正文（MDT-SIMPLIFY-03 六部分结构）', () => {
     // 第五部分原始资料整体不包含 AI 修改入口
     expect(wrapper.get('[data-testid="mdt-raw-clinical-section"]').text()).not.toContain('修改此句')
   })
+
+  it('R3 P1：主从标本冲突（即使明细含原标本名）统一展示“来源冲突（待核）”，不静默归为单一标本', async () => {
+    const draft = sampleDraft()
+    draft.content_json.labs = [
+      {
+        fact_id: 'L1',
+        item_code: 'C1',
+        item_name: '培养',
+        specimen: '尿液',
+        specimen_status: 'conflict',
+        report_time: '2026-08-02T10:00:00+08:00',
+        value: '合成菌',
+        unit: '',
+        abnormal_indicator: 'H',
+        reference_range: '',
+      },
+      {
+        fact_id: 'L2',
+        item_code: 'C2',
+        item_name: '尿常规白细胞',
+        specimen: '尿液',
+        report_time: '2026-08-02T10:00:00+08:00',
+        value: '3+',
+        unit: '',
+        abnormal_indicator: 'H',
+        reference_range: '',
+      },
+    ]
+    const wrapper = mount(MdtMaterialBody, {
+      props: { draft, readonly: false, busy: false, canEvidence: true },
+    })
+    await wrapper.get('[data-testid="mdt-raw-labs"] .raw-group-toggle').trigger('click')
+    const rows = wrapper.findAll('.lab-table tbody tr')
+    expect(rows).toHaveLength(2)
+    expect(rows[0].text()).toContain('来源冲突（待核）')
+    expect(rows[0].text()).not.toContain('尿液')
+    expect(rows[1].text()).toContain('尿液')
+  })
 })

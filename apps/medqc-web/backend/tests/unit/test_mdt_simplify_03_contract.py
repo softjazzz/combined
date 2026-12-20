@@ -759,3 +759,61 @@ def test_r2_p1_6_legacy_export_no_false_read_and_stable_template_with_opinion():
     v_cleared = str(export.build_export_view(replace(x, content=cleared), export.ExportOptions("text", x.revision)))
     assert "3a  数据异常提示" in v_cleared and "合成异常甲" in v_cleared
     assert "MDT 讨论意见" not in v_cleared
+
+
+def test_r3_p1_consultation_reply_status_preserved_through_snapshot():
+    """R3 P1-1：会诊记录经 build_snapshot 投影后保留最小回复状态，pending/draft 不得升级为正式会诊意见，completed 正对照保留。"""
+    from app.services.mdt_material import structured_projection as sp
+    from app.services.mdt_material.snapshot import build_snapshot
+
+    for status, expected in (("pending", False), ("draft", False), ("completed", True)):
+        raw_doc = {
+            "document_id": f"C-{status}",
+            "document_type": "consultation_record",
+            "category": "consultation",
+            "record_time": "2026-08-03 09:00:00",
+            "reply_status": status,
+            "content": "会诊意见：建议完善检查。",
+        }
+        direct = sp.build_raw_consultations([raw_doc])
+        assert len(direct) == 1 and direct[0]["has_official_opinion"] is expected
+
+        snap = build_snapshot(
+            [raw_doc],
+            {"admission_datetime": "2026-08-02 08:00:00"},
+            now=datetime(2026, 8, 4),
+        )
+        assert len(snap.documents) == 1
+        assert snap.documents[0].get("reply_status") == status
+        projected = sp.build_raw_consultations(snap.documents)
+        assert len(projected) == 1 and projected[0]["has_official_opinion"] is expected
+
+
+def test_r3_p1_specimen_conflict_consistent_across_trend_evidence_and_export():
+    """R3 P1-2：主从标本冲突（specimen_status=conflict）在趋势卡、查看原文与导出中统一提示冲突，正对照仍保留真实标本。"""
+    from app.services.mdt_material import review_evidence as ev, structured_projection as sp
+
+    conflict_row = sources._lab(
+        {"item_name": "培养", "result": "合成菌", "test_id": "1", "specimen": "尿液"},
+        {"1": {"specimen": "痰"}},
+    )
+    conflict_row["fact_id"] = "L01"
+    assert conflict_row.get("specimen_status") == "conflict"
+
+    ok_row = sources._lab(
+        {"item_name": "培养", "result": "合成菌", "test_id": "2", "specimen": "尿液"},
+        {"2": {"specimen": "尿液"}},
+    )
+    ok_row["fact_id"] = "L02"
+    assert not ok_row.get("specimen_status")
+
+    trend_conflict = sp.build_lab_trend_cards([conflict_row])
+    quote_conflict = ev._structured("L01", "L01", conflict_row)
+    assert "培养[尿液]" not in str(trend_conflict) and "来源冲突（待核）" in str(trend_conflict)
+    assert "培养[尿液]" not in str(quote_conflict) and "来源冲突（待核）" in str(quote_conflict)
+    assert "合成菌" in str(trend_conflict) and "合成菌" in str(quote_conflict)
+
+    trend_ok = sp.build_lab_trend_cards([ok_row])
+    quote_ok = ev._structured("L02", "L02", ok_row)
+    assert "培养[尿液]" in str(trend_ok)
+    assert "培养[尿液]" in str(quote_ok)
