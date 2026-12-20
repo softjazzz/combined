@@ -542,21 +542,25 @@ _CONSULT_REQUEST_RE = re.compile(
 )
 _CONSULT_JOINT_ROUND_RE = re.compile(r"联合[^。；;\n]{0,16}查房|随[^。；;\n]{0,16}查房|共同查房")
 _CONSULT_BARE_REF_RE = re.compile(r"^(?:结合|遵|按|根据|依据)[^。；;\n]{0,16}会诊(?:意见|建议|结果)?[，,。；;]?$")
-_CONSULT_OFFICIAL_HEADING_RE = re.compile(
-    r"(?:^|[\n。；;！!\s])(?:会诊(?:医师|医生)?(?:意见|建议|结论)|会诊查房)\s*[:：]"
+_CONSULT_BARE_HEADER_RE = re.compile(
+    r"^(?:请)?[\u4e00-\u9fff]{2,18}(?:主任医师|副主任医师|主治医师|住院医师)(?:会诊查房|会诊|查房)?$"
 )
+_CONSULT_OFFICIAL_HEADING_RE = re.compile(
+    r"(?:会诊(?:医师|医生)?(?:意见|建议|结论)|会诊查房|目前我科(?:意见|建议)|我科(?:会诊)?(?:意见|建议))\s*[:：]"
+)
+_CONSULT_STUB_STRIP_RE = re.compile(r"(?:患者|医生签名|医师签名|签名|[:：\s])+")
 _CONSULT_OPINION_STOP_RE = re.compile(
     r"(?:会诊(?:意见)?(?:执行|落实)(?:情况|记录)?|执行情况|处理情况|本科处理|"
-    r"会诊医[师生]|邀请医[师生]|申请医[师生]|签名|记录时间|会诊时间|填写时间|申请时间)\s*[:：]"
+    r"会诊医[师生]|邀请医[师生]|申请医[师生]|医生签名|医师签名|签名|记录时间|会诊时间|填写时间|申请时间)\s*[:：]"
 )
 
 
 def is_consult_request_or_non_opinion(text: str) -> bool:
-    """识别会诊申请、拟请会诊、联合查房抬头及空泛残片，防止误作正式会诊意见。"""
-    cleaned = str(text or "").strip()
+    """识别会诊申请、拟请会诊、联合查房抬头、纯医师职称抬头及空泛残片，防止误作正式会诊意见。"""
+    cleaned = str(text or "").strip().rstrip("。.;；，, ")
     if len(cleaned) < 4:
         return True
-    if _CONSULT_BARE_REF_RE.fullmatch(cleaned):
+    if _CONSULT_BARE_REF_RE.fullmatch(cleaned) or _CONSULT_BARE_HEADER_RE.fullmatch(cleaned):
         return True
     if _CONSULT_JOINT_ROUND_RE.search(cleaned) and not _CONSULT_OFFICIAL_HEADING_RE.search(cleaned):
         return True
@@ -604,8 +608,8 @@ def build_raw_consultations(
         if doc.get("category") != "consultation" and doc.get("document_type") != "consultation_record":
             continue
         raw_content = str(doc.get("content") or "").strip()
-        # 跳过空占位/极短无效记录（如仅含 5 字符占位符的会诊壳记录）。
-        if len(raw_content) < 10:
+        # 跳过空占位/极短无效记录（如仅含 5 字符占位符或“患者 医生签名:”空壳记录）。
+        if len(raw_content) < 10 or len(_CONSULT_STUB_STRIP_RE.sub("", raw_content)) < 4:
             continue
         doc_id = str(doc.get("document_id") or "").strip()
         dept = extract_consultation_department(doc)
@@ -728,7 +732,7 @@ _DX_LEADING_NUM_RE = re.compile(r"^[（(]?\d{1,2}[）)、.．]\s*")
 _DX_LABEL_PREFIX_RE = re.compile(r"^(?:(?:既有|初步|入院|出院|修正|补充|主要|其他|临床)?诊断[:：]?|[（(]?\d{1,2}[）).、．]\s*)+")
 _DX_SUSPECTED_RE = re.compile(r"[?？]|待排|待查|待诊|拟诊|疑诊|可能|考虑|性质待定|待明确")
 _DX_HISTORY_RE = re.compile(r"既往|病史|陈旧性")
-_DX_NEGATED_RE = re.compile(r"^(?:无|否认|排除|未见|未发现)")
+_DX_NEGATED_RE = re.compile(r"^(?:患者)?(?:无|否认|排除|未见|未发现)")
 _DX_DANGLING_RE = re.compile(r"(?:为|是|的|及|与|和|、|：|:|，|,|；|;)$")
 _DX_CONNECTIVE_RE = re.compile(
     r"^(?:遂以|予以|加以|故以|并以|从而|因此|故拟|遂拟|拟行|拟予|考虑|建议|提示|以及|或者)$"
@@ -739,7 +743,7 @@ _DX_DIFFERENTIAL_OR_TEXTBOOK_RE = re.compile(
 )
 _DX_TCM_METHOD_RE = re.compile(r"^(?:治法|方用|方药|治则|处方|方选)\s*[:：]|汤加减|遂以|治宜")
 _DX_PROCEDURE_ONLY_RE = re.compile(
-    r"(?:^|(?:已|拟|遂|于\d{1,4}[-/年]\d{1,2}(?:[-/月]\d{1,2}日?)?))行[^。；;\n]{0,28}(?:切除术|手术|活检术|穿刺术|置管术|造影术|引流术|吻合术)(?!后)"
+    r"(?:^|(?:已|拟|遂|于\d{1,4}[-/年]\d{1,2}(?:[-/月]\d{1,2}日?)?))(?:在)?(?:全麻下|局麻下|硬膜外麻醉下|腰麻下)?行[^。；;\n]{0,28}(?:切除术|手术|活检术|穿刺术|置管术|造影术|引流术|吻合术)(?!后)"
 )
 
 

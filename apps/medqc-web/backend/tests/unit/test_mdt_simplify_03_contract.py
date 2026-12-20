@@ -338,3 +338,52 @@ def test_legacy_draft_can_sign_whole_doc_without_auto_approving_old_blocks():
 
     # 过时草稿仍严格阻断签署。
     assert len(review._blockers(legacy_row, True, None)) == 1
+
+
+def test_combined_consult_reply_extraction_physician_scrub_and_bp_exam_guard():
+    from app.services.mdt_material.draft import _scrub_physician_name
+    from app.services.mdt_material.structured_projection import (
+        is_consult_request_or_non_opinion,
+        is_noise_or_differential_diagnosis,
+    )
+
+    dt = datetime(2025, 7, 10, 17, 20, tzinfo=TZ)
+    docs = [
+        {
+            "document_id": "C-STUB-SIGN",
+            "category": "consultation",
+            "document_type": "consultation_record",
+            "dt": dt,
+            "content": "患者 医生签名:",
+        },
+        {
+            "document_id": "C-COMBINED",
+            "category": "consultation",
+            "document_type": "consultation_record",
+            "dt": dt,
+            "content": "患者拟行手术，故请麻醉科会诊。麻醉科赵某主任医师会诊查房:建议暂停择期手术，控制血压平稳，氧疗。",
+        },
+        {
+            "document_id": "C-REHAB",
+            "category": "consultation",
+            "document_type": "consultation_record",
+            "dt": dt,
+            "content": "患者脑梗死，故请会诊康复。康复科钱某副主任医师。结合病史,目前我科建议:给予电针、低频等康复治疗。",
+        },
+    ]
+    raw = build_raw_consultations(docs, scrub_fn=lambda s: _scrub_physician_name(s, ()))
+    assert len(raw) == 2
+    by_id = {r["document_id"]: r for r in raw}
+    assert by_id["C-COMBINED"]["status"] == "official_opinion"
+    assert "暂停择期手术" in by_id["C-COMBINED"]["opinion"]
+    assert "赵某" not in by_id["C-COMBINED"]["opinion"]
+    assert by_id["C-REHAB"]["status"] == "official_opinion"
+    assert "电针" in by_id["C-REHAB"]["opinion"]
+    assert is_consult_request_or_non_opinion("康复科副主任医师")
+    assert is_consult_request_or_non_opinion("呼吸与危重症医学科副主任医师会诊查房")
+    assert "赵某" not in _scrub_physician_name("呼吸与危重症医学科赵某副主任医师会诊查房", ())
+
+    assert is_noise_or_differential_diagnosis("全麻下行胸腔镜下右肺上叶切除术+纵隔淋巴结清扫术")
+    assert is_noise_or_differential_diagnosis("患者无新发脑出血、脑梗死")
+    assert not is_noise_or_differential_diagnosis("右肺上叶腺癌术后")
+    assert pipeline._source_allowed_for_check("血压控制", "exams", "", "室间隔增厚，请结合血压") is False

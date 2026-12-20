@@ -26,6 +26,9 @@ _NON_NAME_PREFIX = (
 _PHYSICIAN_NAME_WITH_TITLE = re.compile(
     rf"(?<![\u4e00-\u9fffA-Za-z0-9])(?!{_NON_NAME_PREFIX})[\u4e00-\u9fff]{{2,3}}?(?<!副)(?={_DOCTOR_TITLE})"
 )
+_DEPT_PHYSICIAN_NAME_WITH_TITLE = re.compile(
+    rf"(?<=[科室部区])(?!{_NON_NAME_PREFIX})[\u4e00-\u9fff]{{2,3}}?(?<!副)(?={_DOCTOR_TITLE})"
+)
 _DATE_TOKEN = re.compile(r"20\d{2}-\d{2}-\d{2}")
 
 
@@ -55,6 +58,7 @@ def _scrub_physician_name(text: str, staff_names: tuple[str, ...] = ()) -> str:
             cleaned = re.sub(rf"{esc}(?={_DOCTOR_TITLE}|医[师生]|主任|教授|护士)", "", cleaned)
             cleaned = re.sub(rf"({_DOCTOR_TITLE}|医[师生]|主任|教授)\s*{esc}", r"\1", cleaned)
             cleaned = re.sub(rf"{esc}", "相关医师", cleaned)
+    cleaned = _DEPT_PHYSICIAN_NAME_WITH_TITLE.sub("", cleaned)
     return _PHYSICIAN_NAME_WITH_TITLE.sub("", cleaned)
 
 

@@ -131,6 +131,8 @@ def _source_allowed_for_check(check_name: str, kind: str, category: str, text: s
             return False
         if kind == "fact" and category and category in _DRUG_FORBIDDEN_CATEGORIES:
             return False
+    if check_name in {"血压控制", "血压记录"} and kind == "exams":
+        return False
     if check_name in _SITE_EXCLUSIONS and text:
         forbidden_sites, own_sites = _SITE_EXCLUSIONS[check_name]
         if any(site in text for site in forbidden_sites) and not any(own in text for own in own_sites):
@@ -284,7 +286,7 @@ def _finalize(checked, inputs, prepared, tables, matches, snapshot, sources, *, 
             *checklist_gaps[:6],
         ],
     }
-    scrub_fn = (lambda s: _scrub_physician_name(s, staff_names)) if staff_names else None
+    scrub_fn = lambda s: _scrub_physician_name(s, staff_names)
     raw_appendix = raw_clinical_appendix(sources, snapshot, facts=facts, scrub_fn=scrub_fn)
     checked.update(
         schema_version="mdt-v3",
@@ -373,7 +375,7 @@ async def generate_draft(
         visible.append(row)
     if not visible and not any(tables.values()):
         raise DraftError("no_clinical_evidence")
-    scrub_fn = (lambda s: _scrub_physician_name(s, staff_names)) if staff_names else None
+    scrub_fn = lambda s: _scrub_physician_name(s, staff_names)
     kf_cards_list, kf_cards_map = build_key_finding_cards(tables)
     pc_cards_list, pc_cards_map = build_prior_consult_cards(
         facts,
