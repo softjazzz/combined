@@ -345,31 +345,47 @@ async def test_p01_blank_pending_placeholder_or_blocked_report_never_compliant(c
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("case_label", "report_row"),
+    ("case_label", "report_row", "llm_state", "llm_quote"),
     [
         (
             "normal_full_report",
             {"pathology_id": "p1", "report_datetime": "2026-10-04 10:00:00+08:00", "diagnosis": "慢性胆囊炎。", "eye_findings": "灰红胆囊一只。"},
+            "substantive_formal_report",
+            "慢性胆囊炎。",
         ),
         (
             "empty_diagnosis_with_substantive_findings",
             {"pathology_id": "p2", "report_datetime": "2026-10-04 10:00:00+08:00", "diagnosis": "", "microscope_findings": "黏膜慢性炎细胞浸润，未见异型增生。"},
+            "substantive_formal_report",
+            "黏膜慢性炎细胞浸润",
         ),
         (
             "substantive_diagnosis_with_ihc_pending_note",
             {"pathology_id": "p3", "report_datetime": "2026-10-04 10:00:00+08:00", "diagnosis": "（胃窦）中分化腺癌，免疫组化结果待回报。"},
+            "substantive_with_pending_addon",
+            "（胃窦）中分化腺癌",
         ),
     ],
 )
-async def test_p01_formal_substantive_report_remains_compliant_zero_llm(case_label: str, report_row: dict[str, Any]):
+async def test_p01_formal_substantive_report_verified_via_llm(
+    case_label: str, report_row: dict[str, Any], llm_state: str, llm_quote: str
+):
     state = _make_pdf_state(
         {
             "pathology_exam_master": [{"pathology_id": report_row["pathology_id"], "specimen_name": "组织"}],
             "pathology_exam_report": [report_row],
         }
     )
-    out, calls = await _run_pathology(state, rule_ids=("LX0609-06-02-01",), llm_client=_StubLLMClient([]))
-    assert calls == 0
+    client = _StubLLMClient(
+        [
+            {
+                "schema_version": prc.PATHOLOGY_REPORT_SUBSTANCE_SCHEMA_VERSION,
+                "reports": [{"report": "R1", "state": llm_state, "quote": llm_quote}],
+            }
+        ]
+    )
+    out, calls = await _run_pathology(state, rule_ids=("LX0609-06-02-01",), llm_client=client)
+    assert calls == 1
     assert out["LX0609-06-02-01"]["status"] == "compliant"
 
 
@@ -380,7 +396,7 @@ async def test_p01_formal_substantive_report_remains_compliant_zero_llm(case_lab
         (
             {
                 "schema_version": prc.PATHOLOGY_REPORT_SUBSTANCE_SCHEMA_VERSION,
-                "reports": [{"report": "R1", "state": "pending_or_placeholder", "quote": "标本已接收，切片制作中"}],
+                "reports": [{"report": "R1", "state": "placeholder_or_in_process", "quote": "标本已接收，切片制作中"}],
             },
             "data_gap",
         ),
@@ -425,9 +441,10 @@ async def test_p01_ambiguous_prose_only_report_uses_llm_and_fails_closed(llm_rep
 
 @pytest.mark.asyncio
 async def test_p01_request_only_multi_event_partial_missing_and_namespace_isolation():
-    # 1. 仅申请无报告 -> data_gap
+    # 1. 仅申请无报告 -> data_gap（0 次模型调用）
     st_req = _make_pdf_state({"pathology_exam_master": [{"pathology_id": "p1", "specimen_name": "组织"}]})
-    out_req, _ = await _run_pathology(st_req, rule_ids=("LX0609-06-02-01",), llm_client=_StubLLMClient([]))
+    out_req, calls_req = await _run_pathology(st_req, rule_ids=("LX0609-06-02-01",), llm_client=_StubLLMClient([]))
+    assert calls_req == 0
     assert out_req["LX0609-06-02-01"]["status"] == "data_gap"
 
     # 2. 多事件部分缺失（E1有效，E2缺失）-> 不得用E1覆盖E2 -> data_gap
@@ -440,7 +457,15 @@ async def test_p01_request_only_multi_event_partial_missing_and_namespace_isolat
             "pathology_exam_report": [{"pathology_id": "p1", "diagnosis": "慢性胆囊炎。"}],
         }
     )
-    out_multi, _ = await _run_pathology(st_multi, rule_ids=("LX0609-06-02-01",), llm_client=_StubLLMClient([]))
+    sub_client = lambda: _StubLLMClient(
+        [
+            {
+                "schema_version": prc.PATHOLOGY_REPORT_SUBSTANCE_SCHEMA_VERSION,
+                "reports": [{"report": "R1", "state": "substantive_formal_report", "quote": "慢性胆囊炎。"}],
+            }
+        ]
+    )
+    out_multi, _ = await _run_pathology(st_multi, rule_ids=("LX0609-06-02-01",), llm_client=sub_client())
     assert out_multi["LX0609-06-02-01"]["status"] == "data_gap"
 
     # 3. 不同业务键命名空间（pathology_exam_id vs pathology_id）不得错误关联 -> data_gap
@@ -450,7 +475,7 @@ async def test_p01_request_only_multi_event_partial_missing_and_namespace_isolat
             "pathology_exam_report": [{"pathology_id": "SAME-1", "diagnosis": "慢性胆囊炎。"}],
         }
     )
-    out_ns, _ = await _run_pathology(st_ns, rule_ids=("LX0609-06-02-01",), llm_client=_StubLLMClient([]))
+    out_ns, _ = await _run_pathology(st_ns, rule_ids=("LX0609-06-02-01",), llm_client=sub_client())
     assert out_ns["LX0609-06-02-01"]["status"] == "data_gap"
 
 
@@ -853,3 +878,304 @@ async def test_d_anesthesia_semantics_cache_reuse_and_cross_visit_isolation():
     r3 = await ane_sem.verify_anesthesia_method_semantics(documents=[doc2], llm_client=client, materials=m2, snapshot_hash="z" * 64)
     assert r3.llm_call_count == 1 and r3.cache_hit is False
     assert r3.verdicts[101].category == "non_local"
+
+
+# ===========================================================================
+# E. R2 专项永久回归：P0-1 麻醉去正则直通 LLM、P0-2 病理全字段 LLM 核验、P1-1 CDM 发布证明白名单
+# ===========================================================================
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case_label", "prose", "llm_cat", "llm_quote", "expected_status", "expected_reason"),
+    [
+        (
+            "english_general_anesthesia",
+            "General anesthesia was administered for this procedure.",
+            "non_local",
+            "General anesthesia was administered",
+            "data_gap",
+            "association_failed",
+        ),
+        (
+            "abbreviation_GA_extubation",
+            "本次手术采用GA，术毕拔管。",
+            "non_local",
+            "本次手术采用GA，术毕拔管",
+            "data_gap",
+            "association_failed",
+        ),
+        (
+            "planned_nonlocal_actual_local",
+            "术前拟行全身麻醉，因患者高龄评估后本次实际改行局部浸润麻醉完成手术。",
+            "local_only",
+            "本次实际改行局部浸润麻醉完成手术",
+            "not_applicable",
+            "eligibility_not_met",
+        ),
+    ],
+)
+async def test_r2_p01_anesthesia_bypasses_no_keyword_filter_and_fails_closed(
+    case_label: str,
+    prose: str,
+    llm_cat: str,
+    llm_quote: str,
+    expected_status: str,
+    expected_reason: str,
+):
+    """P0-1：英文、缩写（GA）与复杂拟/实表达必须无正则拦截直通 LLM，且无模型/超时严格 fail-closed。"""
+    assert not hasattr(doc_exec, "_ANESTHESIA_TOPIC_CUE_PATTERN")
+    assert not hasattr(doc_exec, "_prose_has_unverified_anesthesia_narrative")
+
+    state = _make_pdf_state(
+        {
+            "surgery_record": [
+                {
+                    "document_id": f"sr-r2-{case_label}",
+                    "surgery_name": "合成外科手术",
+                    "anesthesia_method": "局部麻醉",
+                    "surgery_begin_time": "2026-10-03 09:00:00+08:00",
+                    "surgery_end_time": "2026-10-03 09:40:00+08:00",
+                    "record_time": "2026-10-03 12:00:00+08:00",
+                    "record_content": prose,
+                }
+            ]
+        }
+    )
+    client = _StubLLMClient(
+        [
+            {
+                "schema_version": ane_sem.SCHEMA_VERSION,
+                "events": [{"event": "S1", "method_category": llm_cat, "quote": llm_quote}],
+            }
+        ]
+    )
+    pub, calls = await _run_040403(state, llm_client=client)
+    assert calls == 1
+    assert (pub["status"], pub["reason_code"]) == (expected_status, expected_reason)
+
+    # 超时与空客户端均严格 fail-closed 为 data_gap，绝不误豁免
+    pub_timeout, calls_timeout = await _run_040403(state, llm_client=_StubLLMClient([TimeoutError("timeout")]))
+    assert calls_timeout == 1
+    assert pub_timeout["status"] == "data_gap"
+
+    pub_none, calls_none = await _run_040403(state, llm_client=None)
+    assert calls_none == 0
+    assert pub_none["status"] == "data_gap"
+
+
+@pytest.mark.asyncio
+async def test_r2_p01_anesthesia_empty_prose_zero_llm_and_truncated_prose_fail_closed():
+    """P0-1 边界：无正文纯结构化局麻保持 0 调用豁免；正文被截断时严格 fail-closed 且不调用 LLM。"""
+    state_empty = _make_pdf_state(
+        {
+            "surgery_record": [
+                {
+                    "document_id": "sr-r2-empty",
+                    "surgery_name": "体表肿物切除术",
+                    "anesthesia_method": "局部麻醉",
+                    "surgery_begin_time": "2026-10-03 09:00:00+08:00",
+                    "surgery_end_time": "2026-10-03 09:30:00+08:00",
+                    "record_content": "",
+                }
+            ]
+        }
+    )
+    pub_empty, calls_empty = await _run_040403(state_empty, llm_client=_StubLLMClient([]))
+    assert calls_empty == 0
+    assert pub_empty["status"] == "not_applicable"
+
+    state_trunc = _make_pdf_state(
+        {
+            "surgery_record": [
+                {
+                    "document_id": "sr-r2-trunc",
+                    "surgery_name": "体表肿物切除术",
+                    "anesthesia_method": "局部麻醉",
+                    "surgery_begin_time": "2026-10-03 09:00:00+08:00",
+                    "surgery_end_time": "2026-10-03 09:30:00+08:00",
+                    "record_content": "手术经过略……",
+                    "content_truncated": True,
+                }
+            ]
+        }
+    )
+    pub_trunc, calls_trunc = await _run_040403(state_trunc, llm_client=_StubLLMClient([]))
+    assert calls_trunc == 0
+    assert pub_trunc["status"] == "data_gap"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("diag_text", "llm_state", "llm_quote", "expected_status"),
+    [
+        ("待定", "placeholder_or_in_process", "待定", "data_gap"),
+        ("尚未出报告", "not_yet_issued", "尚未出报告", "data_gap"),
+        ("正在制片中", "placeholder_or_in_process", "正在制片中", "data_gap"),
+        ("未见恶性细胞。", "substantive_formal_report", "未见恶性细胞。", "compliant"),
+        ("（胃窦）中分化腺癌，免疫组化待回报。", "substantive_with_pending_addon", "（胃窦）中分化腺癌", "compliant"),
+    ],
+)
+async def test_r2_p02_structured_diagnosis_goes_through_unified_llm_and_fails_closed(
+    diag_text: str, llm_state: str, llm_quote: str, expected_status: str
+):
+    """P0-2：结构化诊断中的自然语言占位与真实诊断统一交由 LLM 判断，且缺失/失败/空客户端均 fail-closed。"""
+    state = _make_pdf_state(
+        {
+            "pathology_exam_master": [{"pathology_id": "p-r2", "specimen_name": "胃窦组织"}],
+            "pathology_exam_report": [
+                {
+                    "pathology_id": "p-r2",
+                    "report_datetime": "2026-10-04 10:00:00+08:00",
+                    "diagnosis": diag_text,
+                }
+            ],
+        }
+    )
+    client = _StubLLMClient(
+        [
+            {
+                "schema_version": prc.PATHOLOGY_REPORT_SUBSTANCE_SCHEMA_VERSION,
+                "reports": [{"report": "R1", "state": llm_state, "quote": llm_quote}],
+            }
+        ]
+    )
+    out, calls = await _run_pathology(state, rule_ids=("LX0609-06-02-01",), llm_client=client)
+    assert calls == 1
+    assert out["LX0609-06-02-01"]["status"] == expected_status
+
+    # 无模型客户端 / 模型异常均严格 fail-closed，绝不默认判合规
+    out_none, calls_none = await _run_pathology(state, rule_ids=("LX0609-06-02-01",), llm_client=None)
+    assert calls_none == 0
+    assert out_none["LX0609-06-02-01"]["status"] == "data_gap"
+
+    out_err, calls_err = await _run_pathology(
+        state, rule_ids=("LX0609-06-02-01",), llm_client=_StubLLMClient([TimeoutError("timeout")])
+    )
+    assert calls_err == 1
+    assert out_err["LX0609-06-02-01"]["status"] == "data_gap"
+
+
+@pytest.mark.asyncio
+async def test_r2_p02_multifield_conflict_batching_and_session_cache():
+    """P0-2：同报告多字段冲突联合送模拦截；多报告单次批调用；同会话复用不重复调用。"""
+    # 1. 多字段冲突：diagnosis 写实质诊断，record_content 写报告作废 -> 联合送入 LLM 且判 uncertain_or_conflict -> data_gap
+    conflict_state = _make_pdf_state(
+        {
+            "pathology_exam_master": [{"pathology_id": "p-conf", "specimen_name": "胃窦组织"}],
+            "pathology_exam_report": [
+                {
+                    "pathology_id": "p-conf",
+                    "report_datetime": "2026-10-04 10:00:00+08:00",
+                    "diagnosis": "（胃窦）中分化腺癌",
+                    "record_content": "该病理报告已作废，请重新取材送检。",
+                }
+            ],
+        }
+    )
+    conflict_client = _StubLLMClient(
+        [
+            {
+                "schema_version": prc.PATHOLOGY_REPORT_SUBSTANCE_SCHEMA_VERSION,
+                "reports": [{"report": "R1", "state": "uncertain_or_conflict", "quote": None}],
+            }
+        ]
+    )
+    out_conf, calls_conf = await _run_pathology(
+        conflict_state, rule_ids=("LX0609-06-02-01",), llm_client=conflict_client
+    )
+    assert calls_conf == 1
+    assert "中分化腺癌" in conflict_client.prompts[0] and "已作废" in conflict_client.prompts[0]
+    assert out_conf["LX0609-06-02-01"]["status"] == "data_gap"
+
+    # 2. 同住院 2 份病理报告合并为 1 次批调用 + 同证据会话复用 0 次额外调用
+    class _SessionHolder:
+        snapshot_hash = "s" * 64
+
+    holder = _SessionHolder()
+    rows = [
+        {"pathology_id": "p-b1", "diagnosis": "慢性胃炎。"},
+        {"pathology_id": "p-b2", "diagnosis": "肠上皮化生。"},
+    ]
+    batch_client = _StubLLMClient(
+        [
+            {
+                "schema_version": prc.PATHOLOGY_REPORT_SUBSTANCE_SCHEMA_VERSION,
+                "reports": [
+                    {"report": "R1", "state": "substantive_formal_report", "quote": "慢性胃炎。"},
+                    {"report": "R2", "state": "substantive_formal_report", "quote": "肠上皮化生。"},
+                ],
+            }
+        ]
+    )
+    r1 = await prc.verify_pathology_reports_substance(
+        report_rows=rows, llm_client=batch_client, evidence_materials=holder, snapshot_hash="s" * 64
+    )
+    r2 = await prc.verify_pathology_reports_substance(
+        report_rows=rows, llm_client=batch_client, evidence_materials=holder, snapshot_hash="s" * 64
+    )
+    assert r1.llm_call_count == 1 and r1.from_cache is False
+    assert r2.llm_call_count == 0 and r2.from_cache is True
+    assert batch_client.calls == 1
+    assert r1.verdicts == r2.verdicts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pub_state", "global_pub_status", "row_override", "expected_status"),
+    [
+        ("verified", "metadata_available", None, "non_compliant"),
+        ("receipt_verified", "metadata_available", None, "non_compliant"),
+        ("failed", "metadata_available", None, "data_gap"),
+        ("unknown", "metadata_available", None, "data_gap"),
+        ("receipt_unverified", "metadata_available", None, "data_gap"),
+        (None, "metadata_available", None, "data_gap"),
+        ("", "metadata_available", None, "data_gap"),
+        (123, "metadata_available", None, "data_gap"),
+        ("partial_verified_future", "metadata_available", None, "data_gap"),
+        ("verified", "metadata_unavailable", None, "data_gap"),
+        ("verified", "failed", None, "data_gap"),
+        ("verified", "metadata_available", {"status": "failed"}, "data_gap"),
+    ],
+)
+async def test_r2_p11_cdm_publication_strict_positive_allowlist(
+    pub_state: Any,
+    global_pub_status: str,
+    row_override: dict[str, Any] | None,
+    expected_status: str,
+):
+    """P1-1：CDM 发布证明必须严格正向白名单校验，任何失败/未知/缺失/非字符串/未来枚举或全局矛盾一律阻断为 data_gap。"""
+    base_tables = {
+        "surgery_record": [
+            {
+                "document_id": "sr-r2-pub",
+                "surgery_name": "腹腔镜胆囊切除术",
+                "anesthesia_method": "全身麻醉",
+                "surgery_begin_time": "2026-10-02 09:00:00+08:00",
+                "surgery_end_time": "2026-10-02 10:00:00+08:00",
+                "record_time": "2026-10-02 14:00:00+08:00",
+                "record_content": "全麻下常规切除胆囊，止血彻底，关闭切口。",
+            }
+        ],
+        "pathology_exam_master": [{"pathology_id": "p-r2-pub", "specimen_name": "胆囊组织"}],
+        "pathology_exam_report": [
+            {
+                "pathology_id": "p-r2-pub",
+                "specimen_name": "胆囊组织",
+                "diagnosis": "慢性胆囊炎",
+                "report_datetime": "2026-10-04 10:00:00+08:00",
+            }
+        ],
+    }
+    state = _make_cdm_state(base_tables, proven_complete=True)
+    for src in ("surgery_record", "daily_course_record"):
+        state["automatic_material"]["sources"][src]["publication"] = pub_state
+    state["automatic_material"]["publication"]["status"] = global_pub_status
+    if row_override is not None:
+        state["automatic_material"]["publication"]["rows"]["surgery_record"] = row_override
+
+    not_doc_resp = [
+        {"schema_version": PATHO_DOC_SCHEMA, "events": [{"event": "P1", "state": "not_documented", "document": None, "quote": None}]}
+    ]
+    out, _ = await _run_pathology(state, rule_ids=("LX0609-06-02-02",), llm_client=_StubLLMClient(not_doc_resp))
+    assert out["LX0609-06-02-02"]["status"] == expected_status

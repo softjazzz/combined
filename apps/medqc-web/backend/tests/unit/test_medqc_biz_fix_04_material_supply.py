@@ -251,6 +251,7 @@ async def _run_040403(
     rows_by_source: Mapping[str, Sequence[Mapping[str, Any]]],
     *,
     with_material_review: bool = False,
+    llm_client: Any = None,
 ):
     session = build_luxian_0609_evidence_read_session(
         selected_rule_ids=("LX0609-04-04-03",),
@@ -272,7 +273,7 @@ async def _run_040403(
                 rule_ids=("LX0609-04-04-03",),
                 wrapper_rules=[],
                 evidence_payload=None,
-                llm_client=None,
+                llm_client=llm_client,
                 evidence_snapshot=session.snapshot,
                 evidence_materials=session.materials,
                 decision_rule_ids=("LX0609-04-04-03",),
@@ -282,7 +283,7 @@ async def _run_040403(
             rule_ids=("LX0609-04-04-03",),
             wrapper_rules=[],
             evidence_payload=None,
-            llm_client=None,
+            llm_client=llm_client,
             evidence_snapshot=session.snapshot,
             evidence_materials=session.materials,
             decision_rule_ids=("LX0609-04-04-03",),
@@ -846,6 +847,20 @@ async def test_040403_scenario_2_single_local_anesthesia_is_not_applicable(
     local_method: str,
 ) -> None:
     """场景 2：单台单纯局麻（含 局麻/局部麻醉/表面麻醉/浸润麻醉）-> not_applicable。"""
+    import json
+
+    class _LocalConfirmClient:
+        async def generate(self, prompt: str, **_kwargs):
+            payload = {
+                "schema_version": "lx0609-anesthesia-method-semantics-v1",
+                "events": [{"event": "S1", "method_category": "local_only", "quote": "局麻下手术完成"}],
+            }
+            return {
+                "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(payload, ensure_ascii=False)}}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+                "_api_time": 0.01,
+            }
+
     reduced, _ = await _run_040403(
         {
             "surgery_record": [
@@ -858,7 +873,8 @@ async def test_040403_scenario_2_single_local_anesthesia_is_not_applicable(
                 }
             ],
             "anesthesia_record": [],
-        }
+        },
+        llm_client=_LocalConfirmClient(),
     )
     assert reduced.final_state.value == "not_applicable"
 
@@ -1746,6 +1762,20 @@ async def test_r2_p1_1_anesthesia_method_conflict_blocks_local_exemption_across_
     )
     assert r_multi_clean_empty.final_state.value == "not_applicable"
 
+    import json
+
+    class _LocalPairedConfirmClient:
+        async def generate(self, prompt: str, **_kwargs):
+            payload = {
+                "schema_version": "lx0609-anesthesia-method-semantics-v1",
+                "events": [{"event": "S1", "method_category": "local_only", "quote": "麻醉方式：局部麻醉"}],
+            }
+            return {
+                "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(payload, ensure_ascii=False)}}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+                "_api_time": 0.01,
+            }
+
     r_multi_clean_paired, _ = await _run_040403(
         {
             "surgery_record": multi_local_rows,
@@ -1757,7 +1787,8 @@ async def test_r2_p1_1_anesthesia_method_conflict_blocks_local_exemption_across_
                     "surgery_begin_time": multi_local_rows[0]["surgery_begin_time"],
                 }
             ],
-        }
+        },
+        llm_client=_LocalPairedConfirmClient(),
     )
     assert r_multi_clean_paired.final_state.value == "not_applicable"
 

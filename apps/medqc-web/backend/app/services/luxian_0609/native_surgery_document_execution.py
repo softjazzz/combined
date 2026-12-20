@@ -3971,30 +3971,6 @@ def _context_groups(rule_id: str) -> tuple[tuple[str, ...], ...]:
     return (("surgery_record",), ("presurg_discussion",))
 
 
-_ANESTHESIA_TOPIC_CUE_PATTERN = re.compile(
-    r"(?:麻|麻醉|镇静|镇痛|插管|喉罩|阻滞|椎管|硬膜外|腰麻|骶管|吸入|诱导|苏醒|复苏|"
-    r"丙泊酚|咪达唑仑|芬太尼|七氟烷|依托咪酯|维库溴铵|罗库溴铵|顺阿曲库铵|氯胺酮|右美托咪定|地氟烷|异氟烷)"
-)
-
-
-def _prose_has_unverified_anesthesia_narrative(body: str) -> bool:
-    """无模型客户端时的离线兜底安全护栏：正文含麻醉主题表述且非单纯一致局麻前缀/标签时，拒绝静默局麻豁免。"""
-    cleaned = _clean(body)
-    if not cleaned or not _ANESTHESIA_TOPIC_CUE_PATTERN.search(cleaned):
-        return False
-    # 剥离已核对的显式单纯局麻标签（麻醉方式：局麻）与句首单纯局麻前缀（局麻下...）后，
-    # 若仍残留其他麻醉/镇静/插管表述（如“在全身麻醉下行...”或“局麻改全麻”），必须 fail-closed。
-    residual = _ANESTHESIA_METHOD_LABEL_PATTERN.sub(
-        lambda m: "" if _is_local_anesthesia_method(m.group(1)) else m.group(0),
-        cleaned,
-    )
-    prefix, sep, rest = residual.lstrip().partition("下")
-    cleaned_prefix = prefix.removeprefix("在").strip()
-    if sep and _is_local_anesthesia_method(cleaned_prefix):
-        residual = rest
-    return bool(_ANESTHESIA_TOPIC_CUE_PATTERN.search(residual))
-
-
 def _row_anesthesia_prose(row: Mapping[str, Any]) -> str:
     parts = [
         part
@@ -4011,11 +3987,16 @@ async def _typed_038_verify_local_anesthesia_semantics(
     materials: Luxian0609EvidenceMaterialStore,
     llm_client: SurgeryDocumentLLMClient | None,
 ) -> tuple[_SurgeryDocumentOutcome, int, int, int, int, float]:
-    """04-04-03 局麻豁免（含多台手术中局麻台次）前置语义核验：避免结构化局麻覆盖正文非局麻冲突。"""
+    """04-04-03 局麻豁免（含多台手术中局麻台次）前置语义核验。
+
+    触发条件严格以正式业务规则（拟给予局麻豁免或存在结构化声明为局麻的台次）为准，
+    禁止通过医学关键词正则跳过模型核验；材料截断、读取异常、正文异常或模型失败一律 fail-closed。
+    """
     from .anesthesia_method_semantics import (
         AnesthesiaCandidateDocument,
         verify_anesthesia_method_semantics,
     )
+    from .positive_evidence_admission import document_content_integrity_issue
 
     is_whole_local_exemption = (
         outcome.status == "not_applicable"
@@ -4026,12 +4007,17 @@ async def _typed_038_verify_local_anesthesia_semantics(
 
     try:
         procedures = tuple(materials.rows("surgery_record"))
-    except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable):
-        procedures = ()
+    except EvidenceMaterialTruncated:
+        return _SurgeryDocumentOutcome("LX0609-04-04-03", "data_gap", "source_truncated", "program"), 0, 0, 0, 0, 0.0
+    except EvidenceMaterialUnavailable:
+        return _SurgeryDocumentOutcome("LX0609-04-04-03", "data_gap", "source_unavailable", "program"), 0, 0, 0, 0, 0.0
+
     try:
         anesthetics = tuple(materials.rows("anesthesia_record"))
-    except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable):
-        anesthetics = ()
+    except EvidenceMaterialTruncated:
+        return _SurgeryDocumentOutcome("LX0609-04-04-03", "data_gap", "source_truncated", "program"), 0, 0, 0, 0, 0.0
+    except EvidenceMaterialUnavailable:
+        return _SurgeryDocumentOutcome("LX0609-04-04-03", "data_gap", "source_unavailable", "program"), 0, 0, 0, 0, 0.0
 
     # 多台手术 compliant/non_compliant 仅当存在结构化声明为局麻的台次时才需要核验。
     if not is_whole_local_exemption and len(procedures) < 2:
@@ -4042,7 +4028,9 @@ async def _typed_038_verify_local_anesthesia_semantics(
         if _surgery_record_method_state(row)[0] != "local":
             continue
         body = _row_anesthesia_prose(row)
-        if not body or not _ANESTHESIA_TOPIC_CUE_PATTERN.search(body):
+        if document_content_integrity_issue(row, texts=(body,)):
+            return _SurgeryDocumentOutcome("LX0609-04-04-03", "data_gap", "source_truncated", "program"), 0, 0, 0, 0, 0.0
+        if not body:
             continue
         candidates.append(
             AnesthesiaCandidateDocument(
@@ -4060,7 +4048,9 @@ async def _typed_038_verify_local_anesthesia_semantics(
             if _anesthesia_record_method_state(row)[0] != "local":
                 continue
             body = _clean(row.get("record_content"))
-            if not body or not _ANESTHESIA_TOPIC_CUE_PATTERN.search(body):
+            if document_content_integrity_issue(row, texts=(body,)):
+                return _SurgeryDocumentOutcome("LX0609-04-04-03", "data_gap", "source_truncated", "program"), 0, 0, 0, 0, 0.0
+            if not body:
                 continue
             candidates.append(
                 AnesthesiaCandidateDocument(
@@ -4079,17 +4069,15 @@ async def _typed_038_verify_local_anesthesia_semantics(
         return outcome, 0, 0, 0, 0, 0.0
 
     if llm_client is None or not callable(getattr(llm_client, "generate", None)):
-        if any(_prose_has_unverified_anesthesia_narrative(doc.body) for doc in candidates):
-            return (
-                _SurgeryDocumentOutcome(
-                    "LX0609-04-04-03",
-                    "data_gap",
-                    "semantic_extraction_unresolved",
-                    "program",
-                ),
-                0, 0, 0, 0, 0.0,
-            )
-        return outcome, 0, 0, 0, 0, 0.0
+        return (
+            _SurgeryDocumentOutcome(
+                "LX0609-04-04-03",
+                "data_gap",
+                "semantic_extraction_unresolved",
+                "program",
+            ),
+            0, 0, 0, 0, 0.0,
+        )
 
     sem = await verify_anesthesia_method_semantics(
         documents=candidates,

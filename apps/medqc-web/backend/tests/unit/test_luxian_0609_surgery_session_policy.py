@@ -62,7 +62,7 @@ def anesthesia(index, *, day=1, hour=8):
             "record_content": f"手术开始时间：2026-01-{day:02} {hour:02}:00:00+08:00\n合成麻醉记录。"}
 
 
-async def run(rule, **sources):
+async def run(rule, *, llm_client=None, **sources):
     def reader(**kwargs):
         source = kwargs["source_key"]
         rows = sources.get(source, ())
@@ -77,13 +77,13 @@ async def run(rule, **sources):
     if rule == "LX0609-04-02-01":
         result = await gates.execute_luxian_0609_native_surgery_gate_rules(
             rule_ids=(rule,), decision_rule_ids=(rule,), wrapper_rules=[], evidence_payload=None,
-            visit_id="V", institute_id="I", patient_id="P", source_schema=None, llm_client=None,
+            visit_id="V", institute_id="I", patient_id="P", source_schema=None, llm_client=llm_client,
             evidence_snapshot=session.snapshot, evidence_materials=session.materials,
         )
     else:
         result = await documents.execute_luxian_0609_native_surgery_document_rules(
             rule_ids=(rule,), decision_rule_ids=(rule,), wrapper_rules=[], evidence_payload=None,
-            llm_client=None, evidence_snapshot=session.snapshot, evidence_materials=session.materials,
+            llm_client=llm_client, evidence_snapshot=session.snapshot, evidence_materials=session.materials,
         )
     reduced = bind_and_reduce_luxian_0609_rule_decisions(
         decisions=result.decisions, expected_rule_ids=(rule,), snapshot=session.snapshot,
@@ -225,8 +225,26 @@ async def test_038_unknown_method_for_another_session_is_not_covered_globally():
 
 @pytest.mark.asyncio
 async def test_038_local_session_does_not_require_anesthesia_record():
-    assert await run("LX0609-04-04-03", surgery_record=[record(1), record(2, day=3, method="局部浸润麻醉")],
-                     anesthesia_record=[anesthesia(1)]) == ("compliant", "requirement_satisfied")
+    import json
+
+    class _LocalNoMentionClient:
+        async def generate(self, prompt: str, **_kwargs):
+            payload = {
+                "schema_version": "lx0609-anesthesia-method-semantics-v1",
+                "events": [{"event": "S1", "method_category": "no_method_mentioned", "quote": None}],
+            }
+            return {
+                "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(payload, ensure_ascii=False)}}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+                "_api_time": 0.01,
+            }
+
+    assert await run(
+        "LX0609-04-04-03",
+        llm_client=_LocalNoMentionClient(),
+        surgery_record=[record(1), record(2, day=3, method="局部浸润麻醉")],
+        anesthesia_record=[anesthesia(1)],
+    ) == ("compliant", "requirement_satisfied")
 
 
 @pytest.mark.asyncio

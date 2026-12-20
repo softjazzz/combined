@@ -219,14 +219,35 @@ def sample_course_candidates_read(materials, keys) -> bool:
     return seen
 
 
+_VERIFIED_CDM_PUBLICATION_STATES = frozenset({"verified", "receipt_verified"})
+_VERIFIED_CDM_METADATA_STATES = frozenset({"metadata_available"})
+
+
+def _cdm_publication_entry_verified(entry: object) -> bool:
+    if not isinstance(entry, Mapping):
+        return False
+    status = entry.get("status")
+    if not isinstance(status, str) or status not in _VERIFIED_CDM_PUBLICATION_STATES:
+        return False
+    coverage = entry.get("coverage")
+    if coverage is not None and coverage != "complete":
+        return False
+    return True
+
+
 def pathology_sampling_candidates_read(materials, keys) -> bool:
     """LX0609-06-02-02 专用：严格核验全部合法取材候选文书已完整取得、可读、有效且有权威时间。
 
     仅在以下两类来源覆盖成立时返回 True：
     1. 已登记客户提交副本（pdf-material-v1）中具备全部目标来源；
-    2. CDM 自动取材模式（cdm-auto-v1）下每个目标来源均具备真实已验证完整覆盖证明
-       （coverage == "complete"、can_judge_clinical_absence is True、publication 已核验）。
-    未证明覆盖的 CDM、空目标文书集合、截断/暂扣/作废/无正文/无时间文书一律返回 False。
+    2. CDM 自动取材模式（cdm-auto-v1）下采用严格正向认可发布证明集合：
+       - 全局 automatic_material.publication.status == "metadata_available" 且 rows 为合法映射；
+       - 每个目标来源均具备 coverage == "complete"、can_judge_clinical_absence is True、
+         publication 属于正向已核验集合（verified / receipt_verified）、
+         status 与实际行数一致（有行须为 available，空表须为 empty），
+         且来源级与全局发布元数据及逐行回执证据无矛盾。
+    任何 failed / unknown / receipt_unverified / metadata_unavailable / 缺失 / 空值 /
+    异常类型 / 未知未来枚举 / 覆盖与发布矛盾一律返回 False。
     """
     from . import case_material_snapshot as material
     from .automatic_material_scope import bound_scope
@@ -239,23 +260,77 @@ def pathology_sampling_candidates_read(materials, keys) -> bool:
     state = material.current()
     if not state:
         return False
-    if "automatic_material" in state:
+
+    is_automatic = "automatic_material" in state
+    tables = state.get("tables") or {}
+    if is_automatic:
+        automatic = state.get("automatic_material")
+        if not isinstance(automatic, Mapping):
+            return False
+        global_pub = automatic.get("publication")
+        if not isinstance(global_pub, Mapping):
+            return False
+        global_status = global_pub.get("status")
+        global_pub_rows = global_pub.get("rows")
+        if (
+            not isinstance(global_status, str)
+            or global_status not in _VERIFIED_CDM_METADATA_STATES
+            or not isinstance(global_pub_rows, Mapping)
+        ):
+            return False
+        auto_sources = automatic.get("sources")
+        if not isinstance(auto_sources, Mapping):
+            return False
         for key in keys:
             scope = bound_scope(key, materials)
-            if not isinstance(scope, Mapping):
+            state_scope = auto_sources.get(key)
+            if not isinstance(scope, Mapping) or not isinstance(state_scope, Mapping):
                 return False
+            for field in ("coverage", "can_judge_clinical_absence", "status", "publication"):
+                if scope.get(field) != state_scope.get(field):
+                    return False
+            pub_val = scope.get("publication")
             if (
                 scope.get("coverage") != "complete"
                 or scope.get("can_judge_clinical_absence") is not True
-                or scope.get("status") not in {"available", "empty"}
-                or scope.get("publication") in {None, "", "receipt_unverified", "metadata_unavailable"}
+                or not isinstance(pub_val, str)
+                or pub_val not in _VERIFIED_CDM_PUBLICATION_STATES
             ):
                 return False
+            meta_status = scope.get("publication_metadata_status")
+            if meta_status is not None and (
+                not isinstance(meta_status, str)
+                or meta_status not in _VERIFIED_CDM_METADATA_STATES
+            ):
+                return False
+            table_rows = tables.get(key)
+            if not isinstance(table_rows, (list, tuple)):
+                return False
+            expected_status = "available" if table_rows else "empty"
+            if scope.get("status") != expected_status:
+                return False
+            # 核对来源级与全局行级发布证据无失败/未知/矛盾条目。
+            scope_ev = scope.get("publication_evidence")
+            if scope_ev is not None:
+                if (
+                    isinstance(scope_ev, (str, bytes))
+                    or not isinstance(scope_ev, (list, tuple))
+                    or (table_rows and len(scope_ev) != len(table_rows))
+                    or not all(_cdm_publication_entry_verified(entry) for entry in scope_ev)
+                ):
+                    return False
+            global_entries = global_pub_rows.get(key)
+            if global_entries is not None:
+                if (
+                    isinstance(global_entries, (str, bytes))
+                    or not isinstance(global_entries, (list, tuple))
+                    or not all(_cdm_publication_entry_verified(entry) for entry in global_entries)
+                ):
+                    return False
     elif not submitted_sample_has_sources(*keys):
         return False
 
     seen = False
-    tables = state.get("tables") or {}
     val_docs = (state.get("validation_material") or {}).get("documents") or ()
     for key in keys:
         if not materials.has_source(key) or not materials.permits_absence(key):

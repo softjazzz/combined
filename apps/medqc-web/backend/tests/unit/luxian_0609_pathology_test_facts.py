@@ -12,6 +12,9 @@ import re
 from typing import Any, Callable
 
 from app.services.luxian_0609.pathology_documentation_extraction import SCHEMA_VERSION
+from app.services.luxian_0609.pathology_report_completeness import (
+    PATHOLOGY_REPORT_SUBSTANCE_SCHEMA_VERSION,
+)
 
 _SENTENCE = re.compile(r"[^。；;！？!?\n]+")
 _SAMPLING_ACTION = re.compile(r"送病理|送检|送冰冻|送快速|取材")
@@ -61,6 +64,28 @@ class PathologyFactsClient:
         self.tokens = tokens
 
     async def generate(self, prompt: str, **_kwargs: Any) -> dict[str, Any]:
+        if PATHOLOGY_REPORT_SUBSTANCE_SCHEMA_VERSION in prompt:
+            payload = json.loads(prompt.split("INPUT_JSON=", 1)[1])
+            reports = []
+            for item in payload["reports"]:
+                body = str(item.get("body") or "")
+                snippet = body.splitlines()[0].strip()[:40] if body.strip() else ""
+                reports.append(
+                    {
+                        "report": item["report"],
+                        "state": "substantive_formal_report",
+                        "quote": snippet,
+                    }
+                )
+            content = json.dumps(
+                {"schema_version": PATHOLOGY_REPORT_SUBSTANCE_SCHEMA_VERSION, "reports": reports},
+                ensure_ascii=False,
+            )
+            return {
+                "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 60, "completion_tokens": 20, "total_tokens": 80},
+                "_api_time": 0.05,
+            }
         self.prompts.append(prompt)
         sampling, events, documents = pathology_inputs(prompt)
         content = json.dumps(

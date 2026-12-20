@@ -30,6 +30,7 @@ from app.services.luxian_0609.pathology_documentation_extraction import (
     SCHEMA_VERSION as DOC_SCHEMA_VERSION,
 )
 from app.services.luxian_0609.pathology_report_completeness import (
+    PATHOLOGY_REPORT_SUBSTANCE_SCHEMA_VERSION,
     pathology_report_blocked,
 )
 from app.services.luxian_0609.pathology_trigger_absence import (
@@ -513,9 +514,19 @@ async def test_shenhe_report_end_to_end_compliant_01_03_and_missing_surgery_gap_
         admission_datetime="2026-09-10 11:00:00",
         discharge_datetime="2026-09-17 09:00:00",
     )
-    # 06-02-02 (not_documented in pre-op daily course) + 06-02-03 (documented in post-report senior course)
+    # 06-02-01 (substantive_formal_report) + 06-02-02 (not_documented in pre-op daily course) + 06-02-03 (documented in post-report senior course)
     client = _StubLLMClient(
         [
+            {
+                "schema_version": PATHOLOGY_REPORT_SUBSTANCE_SCHEMA_VERSION,
+                "reports": [
+                    {
+                        "report": "R1",
+                        "state": "substantive_formal_report",
+                        "quote": "急性化脓性阑尾炎",
+                    }
+                ],
+            },
             {
                 "schema_version": DOC_SCHEMA_VERSION,
                 "events": [{"event": "P1", "state": "not_documented", "document": None, "quote": None}],
@@ -539,7 +550,7 @@ async def test_shenhe_report_end_to_end_compliant_01_03_and_missing_surgery_gap_
         admission_datetime="2026-09-10 11:00:00",
         discharge_datetime="2026-09-17 09:00:00",
     )
-    assert calls == 2
+    assert calls == 3  # 06-02-01 病理实质性核验 + 06-02-02 取材 + 06-02-03 结果
     assert published["LX0609-06-02-01"]["status"] == "compliant"
     assert published["LX0609-06-02-02"]["status"] == "data_gap"
     assert published["LX0609-06-02-02"]["reason_code"] == "source_empty"
