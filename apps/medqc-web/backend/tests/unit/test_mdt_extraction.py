@@ -443,7 +443,7 @@ async def test_batch_capped_at_4_and_single_segment_unwrapped_json_accepted():
     snap = snapshot(*(f"第{i}篇查房记录：病情稳定。" for i in range(1, 10)))
     fs = await extraction.extract_facts(snap, identity=SCOPE, client=c)
     assert len(fs.facts) == 9
-    assert sorted(len(payload["segments"]) for payload, _ in c.calls) == [1, 2, 2, 2, 2]
+    assert sorted(len(payload["segments"]) for payload, _ in c.calls) == [1, 4, 4]
 
     # 2. 单段请求省略外层 segments 包装时可正常解析；segment_id 不匹配仍严格拦截。
     c2 = Fake(lambda p: {"segment_id": p["segments"][0]["segment_id"], "facts": [{"category": "诊断", "quote": "右肺结节"}]})

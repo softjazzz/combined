@@ -50,14 +50,14 @@ B 表示 {text:一句中文,fact_ids:原始证据编号数组,inferred:是否AI�
   3. 严格区分「计划/拟行/建议」与「已完成/已执行」，绝不把拟行检查写成已完成、拟手术写成已手术、会诊建议写成已执行、既往/已停用药写成目前在用；
   4. 原文时间不明确时保留相对时间或模糊表述（如「入院前约3天」），严禁自行补造精确日期；
   5. 微生物培养与检验必须严格忠实于给定标本（如[尿液]/[痰]/[胆汁]）；标注[标本未注明]或无标本时必须如实写标本未注明，严禁自行猜测痰培养或尿培养；
-- issues: [{point_index:从1起,conflict:B,evidence:B[],ask_departments:已选科室数组}]（第四部分「当前主要问题及 MDT 讨论重点」，逐一围绕医生确认的讨论主题组织，结合 extra_hints 聚焦3～5个核心讨论问题；必须明确区分「病历事实」「AI 分析与不确定性」「希望专家讨论的问题」；evidence 中的客观检验/检查/会诊依据优先直接返回 {"card_id":"LT01"}/{"card_id":"XT01"}/{"card_id":"PC01"}；禁止擅自形成专家最终共识或下达医嘱，禁止虚构未查结果，禁止把病历未找到记录直接写成「患者未做该项检查」）；
+- issues: [{point_index:从1起,conflict:B,evidence:B[],ask_departments:已选科室数组}]（第四部分「当前主要问题及 MDT 讨论重点」，条数必须与输入 discussion_points 严格一一对应，point_index 从 1 递增，禁止增删问题条目；明确区分「病历事实」「AI 分析与不确定性」「希望专家讨论的问题」；evidence 中的客观检验/检查/会诊依据优先直接返回 {"card_id":"LT01"}/{"card_id":"XT01"}/{"card_id":"PC01"}；禁止擅自形成专家最终共识或下达医嘱，禁止虚构未查结果，禁止把病历未找到记录直接写成「患者未做该项检查」）；
 - extra_hints: B[]（最多3条补充讨论重点或尚未明确的临床分歧，需在句首注明属于「AI 分析/待明确问题」，无必要可返回 []）；
 - dept_focus: [{dept:拟邀科室,items:[{check:清单原名,card_id或text,fact_ids,inferred}]}]（按拟邀科室归纳核心关注点，优先选用 checklist_cards 提供的 card_id 直出，避免重复或半句截断）；
 - diagnoses: B[]（若输入含 diagnosis_cards 优先返回 {"card_id":"DX01"}；禁止把鉴别诊断、排除项或 AI 推测写成确诊）；
 - key_findings: B[]（若输入含 key_finding_cards 优先返回 {"card_id":"LT01"}/{"card_id":"XT01"} 挑选3～6项最关键异常检验趋势或检查报告，禁止手抄检验表）；
 - treatment: B[]（2～4句概括关键已执行治疗、停药及疗效反应）；
 - prior_consults: B[]（若输入含 prior_consult_cards 优先返回 {"card_id":"PC01"}，仅列正式会诊意见，严禁把会诊申请或拟请会诊写成正式会诊意见，严禁出现医师姓名）；
-- data_alerts / rule_hints：仅当 nominations 非空时按给定 alert_id/rule_id 逐一返回；nominations 为空时返回 []。"""
+- 仅对输入 nominations.anomalies 中已列出的 alert_id 在 data_alerts:[{alert:alert_id,is_error:布尔值,text,reason,fact_ids}] 逐一作答；仅对输入 nominations.rules 中已列出的 rule_id 在 rule_hints:[{rule:rule_id,applicable:布尔值,text,reason,fact_ids}] 逐一作答。严禁自行编造 nominations 中未列出的 alert_id 或 rule_id；nominations.anomalies 为空时 data_alerts 必须为 []，nominations.rules 为空时 rule_hints 必须为 []。"""
 
 
 def _candidates(nominations, facts, structured):
@@ -399,6 +399,14 @@ async def generate_draft(
             if cids:
                 checklist_cards.append({"dept": dept, "check": name, "card_ids": cids})
 
+    # 发给模型的 labs 保留 specimen 以确保标本归属准确，同时省略重复冗长的 labtest_subject 控制长病历提示词体积。
+    prompt_tables = {
+        **tables,
+        "labs": [
+            {k: v for k, v in row.items() if k != "labtest_subject" and v not in (None, "")}
+            for row in tables.get("labs") or ()
+        ],
+    }
     model_input = {
         "instructions": _INSTRUCTIONS,
         "departments": inputs["departments"],
@@ -408,7 +416,7 @@ async def generate_draft(
         "max_items": COUNTS,
         "checklist": [{"dept": dept, "items": items} for dept, items in checklist.items()],
         "facts": visible,
-        **tables,
+        **prompt_tables,
         "nominations": _candidates(nominations, facts, structured),
     }
     if kf_cards_list:
