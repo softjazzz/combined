@@ -125,12 +125,6 @@ export interface MdtVersion extends MdtJobRef {
 }
 
 export type MdtProvenance = 'structured' | 'excerpt' | 'ai_summary' | 'doctor'
-export type MdtReviewStatus =
-  | 'data_consistent'
-  | 'pending_review'
-  | 'hard_conflict'
-  | 'approved'
-  | 'evidence_stale'
 
 export interface MdtBlock {
   source?: string
@@ -138,37 +132,94 @@ export interface MdtBlock {
   rule?: string
   acknowledged?: boolean
   fact_ids: string[]
-  verification_issues: string[]
   block_id: string
   text: string
   inferred: boolean
   provenance?: MdtProvenance
-  origin_provenance?: MdtProvenance
-  review_status?: MdtReviewStatus
-  approved_by?: string
-  approved_revision?: number
-  verification_status: string
-  verification_notes: string[]
+  edited_by_doctor?: boolean
+  // 历史已保存材料兼容字段，不再用于界面红黄灯或逐句审核阻断。
+  verification_issues?: string[]
+  verification_status?: string
+  verification_notes?: string[]
+}
+
+export interface MdtPatientInfo {
+  department: string
+  discharge_department?: string
+  sex?: string
+  age?: string
+  admission_time?: string
+  discharge_time?: string
+  cutoff_time?: string
+  hospital_days?: number | null
+  mode?: string
+}
+
+export interface MdtRawDiagnosis {
+  diagnosis_name: string
+  diagnosis_type: string
+  diagnosis_source: string
+  diagnosis_code?: string
+  is_main?: boolean
+  diagnosis_time?: string
+  document_id?: string
+  source_table?: string
+}
+
+export interface MdtRawConsultation {
+  document_id: string
+  department: string
+  time: string
+  status: 'official_opinion' | 'request_only' | 'unstructured_record'
+  has_official_opinion: boolean
+  opinion: string
+  excerpt: string
+  fact_ids: string[]
+}
+
+export interface MdtRawSurgery {
+  document_id: string
+  title: string
+  time: string
+  excerpt: string
+}
+
+export interface MdtStoppedOrder {
+  fact_id: string
+  drug_name: string
+  prescribed_datetime: string
+  stopped_at: string
 }
 
 export interface DraftContent {
+  schema_version?: string
+  patient_info?: MdtPatientInfo
   title: MdtBlock
   discussion_points: DiscussionPoint[]
   departments: string[]
   summary: MdtBlock[]
   course: MdtBlock[]
   key_findings: MdtBlock[]
+  raw_diagnoses?: MdtRawDiagnosis[]
   labs: Array<{
     fact_id: string
     item_name: string
     item_code: string
+    specimen?: string
+    labtest_subject?: string
     report_time: string
     value: string
     unit: string
     abnormal_indicator: string
     reference_range: string
   }>
-  exams: Array<{ fact_id: string; exam_name: string; report_time: string; conclusion: string }>
+  exams: Array<{
+    fact_id: string
+    exam_name: string
+    source_table?: string
+    report_time: string
+    conclusion: string
+  }>
   data_alerts: Array<MdtBlock & { is_error: boolean }>
   diagnoses: MdtBlock[]
   treatment: MdtBlock[]
@@ -181,6 +232,9 @@ export interface DraftContent {
     frequency: string
     route: string
   }>
+  stopped_orders?: MdtStoppedOrder[]
+  surgeries?: MdtRawSurgery[]
+  raw_consultations?: MdtRawConsultation[]
   prior_consults: MdtBlock[]
   issues: Array<{
     point_index: number
@@ -191,13 +245,15 @@ export interface DraftContent {
   extra_hints: MdtBlock[]
   rule_hints: Array<MdtBlock & { applicable: boolean }>
   dept_focus: Array<{ dept: string; empty_reason?: string; items: Array<MdtBlock & { check: string }> }>
+  mdt_opinion?: MdtBlock
+  source_availability?: Record<string, 'available' | 'empty' | 'missing'>
+  missing_tables?: string[]
   gaps: PreparedCase['gaps']
   warnings: string[]
 }
 
 export type MdtBlockAction =
   | { action: 'edit'; text: string }
-  | { action: 'confirm'; issue: string }
   | { action: 'delete' }
 
 export interface MdtEvidence {
@@ -248,32 +304,17 @@ export interface MdtDraft
     can_export?: boolean
   }
   blockers: string[]
-  block_actions: Record<string, { can_delete: boolean; confirmable_issues: string[] }>
-  section_actions?: Record<
-    string,
-    { can_confirm: boolean; pending_block_ids: string[]; blocked_reason: string }
-  >
-  critic_hints?: Array<{
-    block_id: string
-    section?: string
-    verdict?: string
-    issue_types?: string[]
-    reason_code?: string
-  }>
+  block_actions: Record<string, { can_delete: boolean; confirmable_issues?: string[] }>
   source_outdated: boolean
   content_json: DraftContent
   stats_json: {
-    pending_count: number
-    unread_alerts: number
+    pending_count?: number
+    unread_alerts?: number
+    edited_count?: number
     total_blocks: number
     intensive_docs: number
     light_docs: number
     reference_count: number
-    ai_summary_total?: number
-    ai_summary_reviewed?: number
-    provenance_counts?: Record<string, number>
-    origin_provenance_counts?: Record<string, number>
-    review_status_counts?: Record<string, number>
   }
 }
 
@@ -299,7 +340,7 @@ async function request<T>(
   input: PrepareRequest & { fact_ids?: string; before_version?: number },
   body?:
     | (MdtInputs & { confirmed?: boolean })
-    | { revision: number; alert_id?: string; section?: string; block_ids?: string[] },
+    | { revision: number; action?: string; text?: string },
   method: 'patch' | 'post' = 'post',
 ): Promise<T> {
   requireCase(input)
@@ -483,32 +524,6 @@ export function patchMdtBlock(
   )
 }
 
-export function acknowledgeMdtAlert(
-  caseRef: PanoramaCaseRef,
-  id: string,
-  revision: number,
-  alertId: string,
-) {
-  return request<MdtDraft>(materialPath(id) + '/alerts/acknowledge', identity(caseRef), {
-    revision,
-    alert_id: alertId,
-  })
-}
-
-export function confirmMdtSection(
-  caseRef: PanoramaCaseRef,
-  id: string,
-  revision: number,
-  section: string,
-  blockIds: string[],
-) {
-  return request<MdtDraft>(materialPath(id) + '/sections/confirm', identity(caseRef), {
-    revision,
-    section,
-    block_ids: blockIds,
-  })
-}
-
 export function reviewMdt(caseRef: PanoramaCaseRef, id: string, revision: number) {
   return request<MdtDraft>(materialPath(id) + '/review', identity(caseRef), { revision })
 }
@@ -545,7 +560,6 @@ function readExport(
 
   if (format === 'text') {
     if (!/^text\/plain(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/u.test(contentType)) return
-    // 防止将代理返回的错误页或纯文本错误信息复制到剪贴板。
     const text = new TextDecoder('utf-8', { fatal: true }).decode(data)
     if (/^\s*(?:<|\{|\[)/u.test(text) || !text.includes('仅限本次会诊讨论')) return
     return text

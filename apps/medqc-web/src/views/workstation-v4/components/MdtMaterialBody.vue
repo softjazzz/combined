@@ -2,22 +2,7 @@
 import { formatPaddedQcTaskDateTime } from '../utils/qcTaskTime'
 import type { MdtBlock, MdtDraft } from '@/services/mdt-material-service'
 
-export const mdtIssueLabels: Record<string, string> = {
-  citation_unverified: '引用待核',
-  number_unverified: '数值待核',
-  wording_unverified: '措辞待核',
-  directive_unverified: '指令性表述',
-}
-
 type Content = MdtDraft['content_json']
-type RuleDetail = NonNullable<MdtDraft['rule_details']>[number]
-
-function timelineLines(detail?: RuleDetail) {
-  return detail?.timeline.map(({ drug, status, last_seen }) => {
-    const label = status === 'active' ? '在用' : status === 'stopped' ? '已停' : '无法判断'
-    return [drug, label, '末次记录 ' + formatPaddedQcTaskDateTime(last_seen)].join(' · ')
-  })
-}
 
 type Row = {
   block: MdtBlock
@@ -25,79 +10,75 @@ type Row = {
   question?: Content['discussion_points'][number]
   issue?: Content['issues'][number]
   extra?: boolean
-  firstExtra?: boolean
   dept?: string
-  firstInDept?: boolean
-  isError?: boolean
-  ruleDetail?: RuleDetail
+  groupTag?: 'fact' | 'ai' | 'question'
 }
 
-const rows = (blocks: MdtBlock[]): Row[] => blocks.map((block) => ({ block }))
+const rows = (blocks: MdtBlock[] | undefined): Row[] => (blocks || []).map((block) => ({ block }))
 
-// 目录、问题定位与正文共用顺序。只读原始表、缺口与医生确认的问题不参与逐句计数。
+// 新版六部分业务结构，同时兼容历史九章节已保存材料。
 export function mdtSections(draft: MdtDraft) {
   const d = draft.content_json
   const sections: Array<{ id: string; title: string; rows: Row[] }> = [
     {
       id: '1',
-      title: '病情概要',
-      rows: [{ block: d.title, label: '一句话病情' }, ...rows(d.summary)],
+      title: '患者基本情况',
+      rows: [],
     },
-    { id: '2', title: '诊疗经过', rows: rows(d.course) },
-    { id: '3', title: '关键检查检验', rows: rows(d.key_findings) },
     {
-      id: '3a',
-      title: '数据异常提示',
-      rows: d.data_alerts.map((block) => ({ block, isError: block.is_error })),
+      id: '2',
+      title: 'AI 病情摘要',
+      rows: [{ block: d.title, label: '核心概况' }, ...rows(d.summary)],
     },
-    { id: '4', title: '诊断与鉴别', rows: rows(d.diagnoses) },
-    { id: '5', title: '当前治疗与反应', rows: rows(d.treatment) },
-    { id: '6', title: '既往会诊意见', rows: rows(d.prior_consults) },
     {
-      id: '7',
-      title: '难点与拟讨论问题',
+      id: '3',
+      title: 'AI 诊疗经过',
+      rows: rows(d.course),
+    },
+    {
+      id: '4',
+      title: '当前主要问题及 MDT 讨论重点',
       rows: [
-        ...d.issues.flatMap((issue) => [
+        ...(d.issues || []).flatMap((issue) => [
           {
             block: issue.conflict,
-            label: '矛盾与难点',
+            label: '问题分析与分歧',
             issue,
-            question: d.discussion_points[issue.point_index - 1],
+            question: d.discussion_points?.[issue.point_index - 1],
+            groupTag: 'ai' as const,
           },
-          ...issue.evidence.map((block, i) => ({ block, label: '依据 ' + (i + 1) })),
+          ...(issue.evidence || []).map((block, i) => ({
+            block,
+            label: '病历依据 ' + (i + 1),
+            groupTag: 'fact' as const,
+          })),
         ]),
-        ...d.extra_hints.map((block, index) => ({
+        ...(d.extra_hints || []).map((block) => ({
           block,
           extra: true,
-          firstExtra: index === 0,
-          label: 'AI 提示 · 可能还需讨论',
+          label: 'AI 补充待讨论问题',
+          groupTag: 'question' as const,
         })),
+        ...(d.dept_focus || []).flatMap((group) =>
+          (group.items || []).map((block) => ({
+            block,
+            dept: group.dept,
+            label: group.dept + ' · ' + block.check,
+            groupTag: 'question' as const,
+          })),
+        ),
       ],
     },
     {
-      id: '7a',
-      title: '用药风险提示',
-      rows: d.rule_hints.map((block) => ({
-        block,
-        ruleDetail: draft.rule_details?.find(
-          (detail) => !detail.excluded_reason && detail.rule_id === block.rule,
-        ),
-        label: block.applicable ? '适用，供核对' : '不适用',
-      })),
+      id: '5',
+      title: '原始临床资料',
+      rows: [],
     },
     {
-      id: '8',
-      title: '各科关注点',
-      rows: d.dept_focus.flatMap((group) =>
-        group.items.map((block, index) => ({
-          block,
-          dept: group.dept,
-          firstInDept: index === 0,
-          label: group.dept + ' · ' + block.check,
-        })),
-      ),
+      id: '6',
+      title: 'MDT 讨论意见',
+      rows: [],
     },
-    { id: '9', title: '资料缺口', rows: [] },
   ]
   return sections.map((section) => ({ ...section, blocks: section.rows.map((row) => row.block) }))
 }
@@ -107,12 +88,16 @@ export function mdtSections(draft: MdtDraft) {
 import { computed, nextTick, reactive, ref, watch, type ComponentPublicInstance } from 'vue'
 import { Button as AButton } from 'ant-design-vue'
 import MqIcon from '@/components/icons/MqIcon.vue'
-import {
-  criticIssueLabels,
-  doctorStatus,
-  provenanceLabels,
-  reviewStatusLabels,
-} from './mdtVerificationLabels'
+
+export type RawPanelKey =
+  | 'diagnoses'
+  | 'labs'
+  | 'exams'
+  | 'surgeries'
+  | 'orders'
+  | 'consults'
+  | 'highlights'
+  | 'gaps'
 
 const props = defineProps<{
   draft: MdtDraft
@@ -122,54 +107,59 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{
   edit: [block: MdtBlock]
-  confirm: [block: MdtBlock, issue: string]
-  'confirm-section': [sectionId: string]
+  'save-opinion': [text: string]
   evidence: [factIds: string[]]
-  acknowledge: [alertId: string]
   adopt: [block: MdtBlock]
 }>()
 
 const content = computed(() => props.draft.content_json)
 const sections = computed(() => mdtSections(props.draft))
-const criticHintsByBlock = computed(() => {
-  const map = new Map<string, string[]>()
-  for (const hint of props.draft.critic_hints || []) {
-    if (!hint?.block_id) continue
-    const labels = (hint.issue_types || [])
-      .map((code) => criticIssueLabels[code])
-      .filter((label): label is string => Boolean(label))
-    const text = labels.length ? labels.join('、') : '请对照原文复核语义'
-    const list = map.get(hint.block_id) || []
-    list.push(text)
-    map.set(hint.block_id, list)
-  }
-  return map
-})
 const origins = { ai: '来自补充建议', consultation: '来自会诊申请', doctor: '医生拟题' }
-const emptyGroups = computed(() => content.value.dept_focus.filter((group) => !group.items.length))
-const excludedRules = computed(
-  () => props.draft.rule_details?.filter((item) => item.excluded_reason) || [],
+const emptyGroups = computed(() =>
+  (content.value.dept_focus || []).filter((group) => !group.items?.length),
 )
-const showExcluded = ref(false)
+
 const folded = reactive(new Set<string>())
-const hiddenRows = reactive(new Set<string>())
+// 第五部分原始临床资料默认折叠（尤其检验大表默认折叠，避免 Case-4 等 471 行大表首屏挂载卡顿并淹没 AI 摘要）。
+const expandedRaw = reactive(new Set<RawPanelKey>())
+const labFilterMode = ref<'all' | 'abnormal'>('all')
+const labSpecimenFilter = ref<string>('all')
+const labPage = ref(1)
+const LAB_PAGE_SIZE = 30
+const opinionText = ref('')
 
 watch(
   () => props.draft.material_id,
   () => {
-    showExcluded.value = false
     folded.clear()
-    hiddenRows.clear()
-    for (const alert of content.value.data_alerts) {
-      if (!alert.is_error) hiddenRows.add(alert.block_id)
-    }
+    expandedRaw.clear()
+    labFilterMode.value = 'all'
+    labSpecimenFilter.value = 'all'
+    labPage.value = 1
   },
   { immediate: true },
 )
 
+watch(
+  () => props.draft.content_json.mdt_opinion?.text,
+  (val) => {
+    opinionText.value = val ?? ''
+  },
+  { immediate: true },
+)
+
+watch([labFilterMode, labSpecimenFilter], () => {
+  labPage.value = 1
+})
+
 function toggle(set: Set<string>, id: string) {
   if (set.has(id)) set.delete(id)
   else set.add(id)
+}
+
+function toggleRaw(key: RawPanelKey) {
+  if (expandedRaw.has(key)) expandedRaw.delete(key)
+  else expandedRaw.add(key)
 }
 
 const articleEl = ref<HTMLElement>()
@@ -179,13 +169,16 @@ function target(key: string, element: Element | ComponentPublicInstance | null) 
   else targets.delete(key)
 }
 
-async function focusSection(sectionId: string, blockId?: string) {
+async function focusSection(sectionId: string, blockId?: string, rawPanel?: RawPanelKey) {
   folded.delete(sectionId)
-  if (blockId) hiddenRows.delete(blockId)
+  if (sectionId === '5' && rawPanel) {
+    expandedRaw.add(rawPanel)
+  }
   await nextTick()
-  const element = (blockId && targets.get(blockId)) || targets.get(sectionId)
+  const key = rawPanel ? `raw-${rawPanel}` : blockId || sectionId
+  const element = targets.get(key) || targets.get(sectionId)
   element?.focus({ preventScroll: true })
-  element?.scrollIntoView?.({ block: blockId ? 'center' : 'start' })
+  element?.scrollIntoView?.({ block: blockId || rawPanel ? 'center' : 'start' })
 }
 
 function getChapterElements(): HTMLElement[] {
@@ -199,17 +192,9 @@ function references(block: MdtBlock) {
   return [block.alert, block.rule, ...(block.fact_ids || [])].filter((id): id is string => !!id)
 }
 
-function canConfirm(block: MdtBlock, issue: string) {
-  return (
-    !props.readonly &&
-    !block.verification_issues.includes('directive_unverified') &&
-    props.draft.block_actions?.[block.block_id]?.confirmable_issues.includes(issue)
-  )
-}
-
 function flagClass(flag?: string) {
-  if (['H', 'HH', '↑', '偏高'].includes(flag || '')) return 'is-high'
-  if (['L', 'LL', '↓', '偏低'].includes(flag || '')) return 'is-low'
+  if (['H', 'HH', '↑', '偏高', '高', '阳性', '异常'].includes(flag || '')) return 'is-high'
+  if (['L', 'LL', '↓', '偏低', '低'].includes(flag || '')) return 'is-low'
   return ''
 }
 
@@ -219,109 +204,124 @@ function flagSymbol(flag?: string) {
   return ''
 }
 
-const ROUTINE_AI_SUMMARY_NOTE = 'AI 归纳内容，请医生核对原引文后审阅确认'
-
-function isRoutineAiPending(block: MdtBlock, isError?: boolean) {
-  if (isError || block.review_status !== 'pending_review') return false
-  const issues = block.verification_issues || []
-  if (issues.length !== 1 || issues[0] !== 'wording_unverified') return false
-  // 仅当提示文案为空或严格等于常规默认归纳提示时收归章节级提醒；任何专项核实提示一律保留在句级展示，不靠关键词维护
-  const notes = (block.verification_notes || []).map((note) => note.trim()).filter(Boolean)
-  return notes.every((note) => note === ROUTINE_AI_SUMMARY_NOTE)
-}
-
-function shouldShowReviewStatusTag(block: MdtBlock, isError?: boolean) {
-  if (!block.review_status || !reviewStatusLabels[block.review_status]) return false
-  // 客观事实去掉常态绿色角标，常规 AI 归纳待审改由章节级审核提醒承载
-  if (block.review_status === 'data_consistent') return false
-  if (isRoutineAiPending(block, isError)) return false
-  return true
-}
-
-function shouldShowReasons(block: MdtBlock, isError?: boolean) {
-  if (!block.verification_issues?.length) return false
-  if (isRoutineAiPending(block, isError)) return false
-  return true
-}
-
-function sectionPendingCount(sectionKey: string) {
-  return props.draft.section_actions?.[sectionKey]?.pending_block_ids?.length || 0
-}
-
-function sectionBlockedReason(sectionKey: string) {
-  return props.draft.section_actions?.[sectionKey]?.blocked_reason || ''
-}
-
-function collapsedHintLabel(block: MdtBlock, extra?: boolean) {
-  if (!extra) return '真实病情变化'
-  if (block.review_status === 'hard_conflict' || block.review_status === 'evidence_stale') {
-    return '已收起的 AI 提示（含冲突未处理，收起不解除签署校验）'
+function isAbnormalRow(row: Content['labs'][number]) {
+  const ind = (row.abnormal_indicator || '').trim().toUpperCase()
+  if (['H', 'HH', 'L', 'LL', '↑', '↓', '偏高', '偏低', '高', '低', '阳性', '异常', 'A'].includes(ind)) {
+    return true
   }
-  if (block.verification_issues?.length) {
-    return '已收起的 AI 提示（含待审阅项，收起不解除签署校验）'
-  }
-  return '已收起的 AI 提示'
+  return /阳性|弱阳性|\+{1,4}|检出|查见|异常/.test(row.value || '')
 }
 
-function sentenceTone(block: MdtBlock, isError?: boolean) {
-  if (
-    block.review_status === 'hard_conflict' ||
-    block.verification_issues?.includes('directive_unverified') ||
-    (isError && !block.acknowledged)
-  ) {
-    return 'danger'
-  }
-  if (
-    block.review_status === 'evidence_stale' ||
-    block.verification_issues?.some(
-      (code) => code === 'citation_unverified' || code === 'number_unverified',
-    )
-  ) {
-    return 'warning'
-  }
-  if (block.review_status === 'pending_review' || block.verification_issues?.length) {
-    return 'pending'
-  }
-  return 'ok'
-}
+const patientInfo = computed(() => content.value.patient_info)
+const rawDiagnoses = computed(() => content.value.raw_diagnoses || [])
+const legacyDiagnoses = computed(() => content.value.diagnoses || [])
 
 const examRows = computed(() =>
-  content.value.exams.map((row) => ({
+  (content.value.exams || []).map((row) => ({
     id: row.fact_id,
     examName: row.exam_name || '未命名检查',
+    kindLabel: row.source_table === 'pathology_exam_report' ? '病理报告' : '检查报告',
     reportTime: formatPaddedQcTaskDateTime(row.report_time),
     conclusion: row.conclusion || '—',
   })),
 )
 
-const labRows = computed(() =>
-  content.value.labs.map((row) => ({
+const allLabRows = computed(() =>
+  (content.value.labs || []).map((row) => ({
     id: row.fact_id,
     itemName: row.item_name || row.item_code || '—',
+    specimen: (row.specimen || '').trim() || '未注明',
     reportTime: formatPaddedQcTaskDateTime(row.report_time),
     value: row.value || '—',
     unit: row.unit || '',
     abnormalIndicator: row.abnormal_indicator || '',
+    abnormal: isAbnormalRow(row),
     flag: flagClass(row.abnormal_indicator),
     referenceRange: row.reference_range || '—',
   })),
 )
 
+const abnormalLabCount = computed(() => allLabRows.value.filter((r) => r.abnormal).length)
+const labSpecimens = computed(() => {
+  const set = new Set<string>()
+  for (const row of allLabRows.value) {
+    set.add(row.specimen)
+  }
+  return Array.from(set)
+})
+
+const filteredLabRows = computed(() =>
+  allLabRows.value.filter((row) => {
+    if (labFilterMode.value === 'abnormal' && !row.abnormal) return false
+    if (labSpecimenFilter.value !== 'all' && row.specimen !== labSpecimenFilter.value) return false
+    return true
+  }),
+)
+
+const labTotalPages = computed(() => Math.max(1, Math.ceil(filteredLabRows.value.length / LAB_PAGE_SIZE)))
+const pagedLabRows = computed(() => {
+  const start = (labPage.value - 1) * LAB_PAGE_SIZE
+  return filteredLabRows.value.slice(start, start + LAB_PAGE_SIZE)
+})
+
 const orderRows = computed(() =>
-  content.value.orders.map((row) => ({
+  (content.value.orders || []).map((row) => ({
     id: row.fact_id,
     drugName: row.drug_name || '—',
-    dosage: [[row.dose, row.unit].filter(Boolean).join(' '), row.route, row.frequency]
-      .filter(Boolean)
-      .join(' · ') || '—',
+    dosage:
+      [[row.dose, row.unit].filter(Boolean).join(' '), row.route, row.frequency]
+        .filter(Boolean)
+        .join(' · ') || '—',
     prescribedAt: formatPaddedQcTaskDateTime(row.prescribed_datetime),
   })),
 )
 
-function sectionHasStructuredData(sectionId: string) {
-  if (sectionId === '3') return examRows.value.length > 0 || labRows.value.length > 0
-  if (sectionId === '5') return orderRows.value.length > 0
-  return false
+const stoppedOrderRows = computed(() =>
+  (content.value.stopped_orders || []).map((row) => ({
+    id: row.fact_id,
+    drugName: row.drug_name || '—',
+    prescribedAt: formatPaddedQcTaskDateTime(row.prescribed_datetime),
+    stoppedAt: formatPaddedQcTaskDateTime(row.stopped_at),
+  })),
+)
+
+const rawConsultations = computed(() => content.value.raw_consultations || [])
+const surgeries = computed(() => content.value.surgeries || [])
+
+const availabilityItems = computed(() => {
+  const avail = content.value.source_availability || {}
+  const labels: Array<{ key: string; name: string }> = [
+    { key: 'lab', name: '检验报告' },
+    { key: 'exam', name: '影像/病理报告' },
+    { key: 'drug_order', name: '长期医嘱' },
+  ]
+  const statusMap: Record<string, { text: string; tone: string }> = {
+    available: { text: '已获取', tone: 'ok' },
+    empty: { text: '截止前无记录', tone: 'empty' },
+    missing: { text: '来源未接入', tone: 'missing' },
+  }
+  return labels
+    .filter(({ key }) => key in avail)
+    .map(({ key, name }) => ({
+      key,
+      name,
+      ...(statusMap[avail[key]] || { text: '未知', tone: 'empty' }),
+    }))
+})
+
+const consultStatusLabel: Record<string, string> = {
+  official_opinion: '正式会诊意见',
+  request_only: '会诊申请（未见正式回复）',
+  unstructured_record: '会诊记录（未分栏意见）',
+}
+
+const opinionDirty = computed(
+  () => opinionText.value.trim() !== (content.value.mdt_opinion?.text ?? '').trim(),
+)
+
+function saveOpinion() {
+  if (props.readonly || props.busy) return
+  emit('save-opinion', opinionText.value)
 }
 </script>
 
@@ -329,7 +329,7 @@ function sectionHasStructuredData(sectionId: string) {
   <article
     ref="articleEl"
     class="mq-card mq-card--padded material-body"
-    aria-label="讨论材料正文"
+    aria-label="MDT 讨论材料正文"
   >
     <section
       v-for="section in sections"
@@ -346,308 +346,211 @@ function sectionHasStructuredData(sectionId: string) {
             :aria-expanded="!folded.has(section.id)"
             @click="toggle(folded, section.id)"
           >
-            <span class="chapter-number">{{ section.id }}</span>
+            <span class="chapter-number">0{{ section.id }}</span>
             {{ section.title }}
             <small>{{ folded.has(section.id) ? '展开' : '收起' }}</small>
           </button>
         </h3>
-        <span
-          v-if="section.id !== '7' && section.id !== '8' && sectionBlockedReason(section.id)"
-          class="mq-status mq-status--danger section-blocker-cue"
-          data-testid="mdt-section-blocker"
-          :data-section="section.id"
-        >
-          {{ sectionBlockedReason(section.id) }}
-        </span>
-        <span
-          v-else-if="section.id !== '7' && section.id !== '8' && sectionPendingCount(section.id) > 0"
-          class="mq-status sentence-chip--pending section-ai-cue"
-          data-testid="mdt-section-ai-cue"
-          :data-section="section.id"
-        >
-          AI 归纳 · 待审阅 {{ sectionPendingCount(section.id) }} 句
-        </span>
-        <button
-          v-if="
-            !readonly &&
-              section.id !== '7' &&
-              section.id !== '8' &&
-              draft.section_actions?.[section.id]?.can_confirm &&
-              !folded.has(section.id)
-          "
-          type="button"
-          class="mq-btn section-confirm-btn"
-          data-testid="mdt-section-confirm"
-          :data-section="section.id"
-          :disabled="busy"
-          @click="emit('confirm-section', section.id)"
-        >
-          审阅确认本节（{{ draft.section_actions[section.id].pending_block_ids.length }}）
-        </button>
-        <button
-          v-else-if="
-            !readonly &&
-              section.id !== '7' &&
-              section.id !== '8' &&
-              draft.section_actions?.[section.id]?.can_confirm &&
-              folded.has(section.id)
-          "
-          type="button"
-          class="mq-btn section-confirm-btn"
-          data-testid="mdt-section-unfold"
-          :data-section="section.id"
-          @click="folded.delete(section.id)"
-        >
-          展开并审阅（{{ draft.section_actions[section.id].pending_block_ids.length }}）
-        </button>
       </div>
+
       <template v-if="!folded.has(section.id)">
+        <!-- 第一部分：患者基本情况（程序直出） -->
         <div
-          v-for="{
-            block,
-            label,
-            extra,
-            firstExtra,
-            dept,
-            firstInDept,
-            isError,
-            question,
-            issue,
-            ruleDetail,
-          } in section.rows"
-          :key="block.block_id"
-          :ref="(el) => target(block.block_id, el)"
-          :data-block-id="block.block_id"
-          :data-review-status="block.review_status || undefined"
-          tabindex="-1"
-          class="sentence"
-          :class="[
-            `sentence--${sentenceTone(block, isError)}`,
-            {
-              'sentence--routine-ai': isRoutineAiPending(block, isError),
-              'has-warning': sentenceTone(block, isError) === 'danger' || sentenceTone(block, isError) === 'warning',
-            },
-          ]"
+          v-if="section.id === '1'"
+          class="basic-info-panel"
+          data-testid="mdt-patient-basic-info"
         >
-          <div
-            v-if="firstExtra && (sectionBlockedReason('7:extra') || sectionPendingCount('7:extra') > 0)"
-            class="group-confirm-bar"
-          >
-            <span
-              v-if="sectionBlockedReason('7:extra')"
-              class="mq-status mq-status--danger section-blocker-cue"
-              data-testid="mdt-section-blocker"
-              data-section="7:extra"
+          <dl class="basic-meta-grid">
+            <div class="basic-meta-item">
+              <dt>就诊科室</dt>
+              <dd>{{ patientInfo?.department || '未注明' }}</dd>
+            </div>
+            <div
+              v-if="patientInfo?.sex || patientInfo?.age"
+              class="basic-meta-item"
             >
-              {{ sectionBlockedReason('7:extra') }}
-            </span>
-            <span
-              v-else-if="sectionPendingCount('7:extra') > 0"
-              class="mq-status sentence-chip--pending section-ai-cue"
-              data-testid="mdt-section-ai-cue"
-              data-section="7:extra"
+              <dt>性别 / 年龄</dt>
+              <dd>{{ [patientInfo?.sex, patientInfo?.age].filter(Boolean).join(' · ') }}</dd>
+            </div>
+            <div
+              v-if="patientInfo?.admission_time"
+              class="basic-meta-item"
             >
-              AI 归纳 · 补充提示待审阅 {{ sectionPendingCount('7:extra') }} 句
-            </span>
-            <button
-              v-if="!readonly && draft.section_actions?.['7:extra']?.can_confirm"
-              type="button"
-              class="mq-btn section-confirm-btn"
-              data-testid="mdt-section-confirm"
-              data-section="7:extra"
-              :disabled="busy"
-              @click="emit('confirm-section', '7:extra')"
+              <dt>入院时间</dt>
+              <dd class="mq-mono">
+                {{ formatPaddedQcTaskDateTime(patientInfo.admission_time) }}
+              </dd>
+            </div>
+            <div
+              v-if="patientInfo?.discharge_time"
+              class="basic-meta-item"
             >
-              审阅确认补充提示（{{ draft.section_actions['7:extra'].pending_block_ids.length }}）
-            </button>
+              <dt>出院时间</dt>
+              <dd class="mq-mono">
+                {{ formatPaddedQcTaskDateTime(patientInfo.discharge_time) }}
+              </dd>
+            </div>
+            <div
+              v-if="patientInfo?.hospital_days"
+              class="basic-meta-item"
+            >
+              <dt>住院天数</dt>
+              <dd>{{ patientInfo.hospital_days }} 天</dd>
+            </div>
+            <div class="basic-meta-item">
+              <dt>拟邀 MDT 科室</dt>
+              <dd>{{ content.departments.join('、') || '未指定' }}</dd>
+            </div>
+          </dl>
+
+          <div class="basic-dx-box">
+            <h4>
+              原始诊断记录 <small>程序直接读取，按原始来源与诊断类型展示</small>
+            </h4>
+            <div
+              v-if="rawDiagnoses.length"
+              class="table-scroll"
+            >
+              <table class="mq-table">
+                <thead>
+                  <tr>
+                    <th scope="col">
+                      诊断类型
+                    </th>
+                    <th scope="col">
+                      原始诊断名称
+                    </th>
+                    <th scope="col">
+                      来源
+                    </th>
+                    <th scope="col">
+                      编码
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr
+                    v-for="(dx, idx) in rawDiagnoses"
+                    :key="idx"
+                  >
+                    <td class="col-time">
+                      {{ dx.diagnosis_type || '临床诊断' }}
+                      <span
+                        v-if="dx.is_main"
+                        class="mq-status sentence-chip"
+                      >主诊</span>
+                    </td>
+                    <td class="col-item-name">
+                      {{ dx.diagnosis_name }}
+                    </td>
+                    <td class="col-ref">
+                      {{ dx.diagnosis_source || '—' }}
+                    </td>
+                    <td class="col-time mq-mono">
+                      {{ dx.diagnosis_code || '—' }}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div
+              v-else-if="legacyDiagnoses.length"
+              class="legacy-dx-list"
+            >
+              <p class="mq-field__hint">
+                本例未读取到独立结构化诊断表，以下为病历文书原始诊断摘录（不自动将鉴别诊断升级为确诊）：
+              </p>
+              <div
+                v-for="block in legacyDiagnoses"
+                :key="block.block_id"
+                :data-block-id="block.block_id"
+                class="sentence"
+              >
+                <p class="sentence-text">
+                  {{ block.text }}
+                </p>
+                <div class="actions sentence-actions">
+                  <a-button
+                    v-if="canEvidence && references(block).length"
+                    type="link"
+                    :disabled="busy"
+                    @click="emit('evidence', references(block))"
+                  >
+                    <MqIcon
+                      name="doc"
+                      :size="15"
+                    />查看原文
+                  </a-button>
+                  <a-button
+                    v-if="!readonly"
+                    type="text"
+                    :disabled="busy"
+                    @click="emit('edit', block)"
+                  >
+                    修改此句
+                  </a-button>
+                </div>
+              </div>
+            </div>
+            <p
+              v-else
+              class="mq-field__hint"
+            >
+              本例截止时点暂无结构化原始诊断记录，请结合原始入院/病程文书核对。
+            </p>
           </div>
+        </div>
+
+        <!-- 第二、三、四部分：AI 病情摘要 / AI 诊疗经过 / 当前主要问题及 MDT 讨论重点 -->
+        <template v-else-if="section.id === '2' || section.id === '3' || section.id === '4'">
           <div
-            v-if="firstInDept && dept && (sectionBlockedReason('8:dept:' + dept) || sectionPendingCount('8:dept:' + dept) > 0)"
-            class="group-confirm-bar"
+            v-for="{ block, label, extra, question, issue, groupTag } in section.rows"
+            :key="block.block_id"
+            :ref="(el) => target(block.block_id, el)"
+            :data-block-id="block.block_id"
+            tabindex="-1"
+            class="sentence"
           >
-            <span
-              v-if="sectionBlockedReason('8:dept:' + dept)"
-              class="mq-status mq-status--danger section-blocker-cue"
-              data-testid="mdt-section-blocker"
-              :data-section="'8:dept:' + dept"
-            >
-              {{ sectionBlockedReason('8:dept:' + dept) }}
-            </span>
-            <span
-              v-else-if="sectionPendingCount('8:dept:' + dept) > 0"
-              class="mq-status sentence-chip--pending section-ai-cue"
-              data-testid="mdt-section-ai-cue"
-              :data-section="'8:dept:' + dept"
-            >
-              AI 归纳 · {{ dept }}待审阅 {{ sectionPendingCount('8:dept:' + dept) }} 句
-            </span>
-            <button
-              v-if="!readonly && draft.section_actions?.['8:dept:' + dept]?.can_confirm"
-              type="button"
-              class="mq-btn section-confirm-btn"
-              data-testid="mdt-section-confirm"
-              :data-section="'8:dept:' + dept"
-              :disabled="busy"
-              @click="emit('confirm-section', '8:dept:' + dept)"
-            >
-              审阅确认 {{ dept }}（{{ draft.section_actions['8:dept:' + dept].pending_block_ids.length }}）
-            </button>
-          </div>
-          <a-button
-            v-if="isError === false || hiddenRows.has(block.block_id)"
-            type="link"
-            :aria-expanded="!hiddenRows.has(block.block_id)"
-            @click="toggle(hiddenRows, block.block_id)"
-          >
-            {{ collapsedHintLabel(block, extra) }} ·
-            {{ hiddenRows.has(block.block_id) ? '展开' : '收起' }}
-          </a-button>
-          <template v-if="!hiddenRows.has(block.block_id)">
             <div
               v-if="question && issue"
               class="mq-soft question"
             >
               <div class="question-head">
-                <strong>问题 {{ issue.point_index }} · {{ question.text }}</strong>
-                <div class="question-head-actions">
-                  <span
-                    v-if="sectionBlockedReason('7:issue:' + issue.point_index)"
-                    class="mq-status mq-status--danger section-blocker-cue"
-                    data-testid="mdt-section-blocker"
-                    :data-section="'7:issue:' + issue.point_index"
-                  >
-                    {{ sectionBlockedReason('7:issue:' + issue.point_index) }}
-                  </span>
-                  <span
-                    v-else-if="sectionPendingCount('7:issue:' + issue.point_index) > 0"
-                    class="mq-status sentence-chip--pending section-ai-cue"
-                    data-testid="mdt-section-ai-cue"
-                    :data-section="'7:issue:' + issue.point_index"
-                  >
-                    AI 归纳 · 待审阅 {{ sectionPendingCount('7:issue:' + issue.point_index) }} 句
-                  </span>
-                  <button
-                    v-if="
-                      !readonly &&
-                        draft.section_actions?.['7:issue:' + issue.point_index]?.can_confirm
-                    "
-                    type="button"
-                    class="mq-btn section-confirm-btn"
-                    data-testid="mdt-section-confirm"
-                    :data-section="'7:issue:' + issue.point_index"
-                    :disabled="busy"
-                    @click="emit('confirm-section', '7:issue:' + issue.point_index)"
-                  >
-                    审阅确认本题（{{
-                      draft.section_actions['7:issue:' + issue.point_index].pending_block_ids.length
-                    }}）
-                  </button>
-                </div>
+                <strong>讨论问题 {{ issue.point_index }} · {{ question.text }}</strong>
               </div>
               <div>
                 <span class="mq-status">{{ origins[question.origin] }}</span>
-                应答科室 · {{ issue.ask_departments.join('、') || '未指定' }}
+                拟请应答科室 · {{ issue.ask_departments.join('、') || '未指定' }}
               </div>
             </div>
-            <h4 v-if="ruleDetail">
-              {{ ruleDetail.name }}
-            </h4>
+
             <div class="sentence-meta">
               <strong
                 v-if="label"
                 class="sentence-label"
               >{{ label }}</strong>
               <span
-                v-if="isError"
-                class="mq-status mq-status--danger"
-              >疑为记录错误 · {{ block.acknowledged ? '已阅' : '未阅' }}</span>
-              <span
-                v-if="block.source && block.source !== block.text"
+                v-if="groupTag === 'fact'"
                 class="mq-status sentence-chip"
-              >{{ block.source }}</span>
+              >病历事实</span>
               <span
-                v-if="block.provenance && provenanceLabels[block.provenance]"
-                class="mq-status provenance-tag sentence-chip"
-                :data-provenance="block.provenance"
-              >{{ provenanceLabels[block.provenance] }}</span>
-              <span
-                v-else-if="block.inferred"
+                v-else-if="groupTag === 'ai'"
                 class="mq-status sentence-chip"
-              >AI 归纳</span>
+              >AI 分析</span>
               <span
-                v-if="shouldShowReviewStatusTag(block, isError)"
-                class="mq-status review-status-tag"
-                :class="{
-                  'mq-status--danger': block.review_status === 'hard_conflict',
-                  'mq-status--warning': block.review_status === 'evidence_stale',
-                  'mq-status--success': block.review_status === 'approved',
-                  'sentence-chip--pending': block.review_status === 'pending_review',
-                }"
-                :data-review-status="block.review_status"
-              >{{ reviewStatusLabels[block.review_status!] }}</span>
+                v-else-if="groupTag === 'question'"
+                class="mq-status sentence-chip"
+              >待讨论</span>
               <span
-                v-else-if="!block.review_status && doctorStatus[block.verification_status]"
-                class="mq-status mq-status--success"
-              >{{ doctorStatus[block.verification_status] }}</span>
+                v-if="block.edited_by_doctor || block.provenance === 'doctor'"
+                class="mq-status sentence-chip"
+              >医生已修改</span>
             </div>
+
             <p class="sentence-text">
-              <span :class="{ 'mq-status': block.text === '病历未见' }">{{ block.text }}</span>
+              {{ block.text }}
             </p>
-            <p
-              v-for="(line, index) in timelineLines(ruleDetail)"
-              :key="index"
-              class="drug-event"
-            >
-              {{ line }}
-            </p>
-            <small v-if="isError">疑错值不作为证据，标记已阅不会改变这一限制。</small>
-            <div
-              v-if="shouldShowReasons(block, isError)"
-              class="reasons"
-              :class="`reasons--${sentenceTone(block, isError)}`"
-              :title="block.verification_notes.join('；')"
-            >
-              <div class="actions">
-                <span
-                  v-for="code in block.verification_issues"
-                  :key="code"
-                  class="issue"
-                >
-                  <span
-                    class="mq-status"
-                    :class="{
-                      'mq-status--danger': code === 'directive_unverified',
-                      'mq-status--warning':
-                        code === 'citation_unverified' || code === 'number_unverified',
-                      'sentence-chip--pending': code === 'wording_unverified',
-                    }"
-                  >{{ mdtIssueLabels[code] || '待确认' }}</span>
-                  <a-button
-                    v-if="canConfirm(block, code)"
-                    type="link"
-                    :disabled="busy"
-                    @click="emit('confirm', block, code)"
-                  >
-                    确认无误
-                  </a-button>
-                </span>
-              </div>
-              <p
-                v-for="note in block.verification_notes"
-                :key="note"
-                class="reason-note"
-              >
-                {{ note }}
-              </p>
-            </div>
-            <p
-              v-for="(hintText, index) in criticHintsByBlock.get(block.block_id) || []"
-              :key="'critic-' + index"
-              class="critic-hint"
-              data-testid="mdt-critic-hint"
-            >
-              辅助审校提示（仅供参考）：{{ hintText }}
-            </p>
+
             <div class="actions sentence-actions">
               <a-button
                 v-if="canEvidence && references(block).length"
@@ -669,316 +572,721 @@ function sectionHasStructuredData(sectionId: string) {
                   修改此句
                 </a-button>
                 <button
-                  v-if="isError && !block.acknowledged && block.alert"
+                  v-if="extra && draft.permissions?.can_regenerate"
                   class="mq-btn"
                   type="button"
                   :disabled="busy"
-                  @click="emit('acknowledge', block.alert)"
+                  @click="emit('adopt', block)"
                 >
-                  标记已阅
+                  采纳并返回设置
                 </button>
-                <template v-if="extra">
-                  <button
-                    v-if="draft.permissions?.can_regenerate"
-                    class="mq-btn"
-                    type="button"
-                    :disabled="busy"
-                    @click="emit('adopt', block)"
-                  >
-                    采纳并返回设置
-                  </button>
-                  <a-button
-                    type="text"
-                    :disabled="busy"
-                    @click="hiddenRows.add(block.block_id)"
-                  >
-                    收起提示
-                  </a-button>
-                </template>
               </template>
             </div>
+          </div>
+
+          <template v-if="section.id === '4' && emptyGroups.length">
+            <p
+              v-for="group in emptyGroups"
+              :key="group.dept"
+              class="mq-field__hint"
+            >
+              {{ group.dept }} · {{ group.empty_reason || '相关证据见原始临床资料' }}
+            </p>
           </template>
-        </div>
+          <small v-if="!section.rows.length">本部分暂无内容。</small>
+        </template>
 
+        <!-- 第五部分：原始临床资料（程序直出、分类折叠、大表分页） -->
         <div
-          v-if="section.id === '3' && examRows.length"
-          class="records"
+          v-else-if="section.id === '5'"
+          class="raw-clinical-section"
+          data-testid="mdt-raw-clinical-section"
         >
-          <h4>
-            检查报告 <small>原始记录 · {{ examRows.length }} 条</small>
-          </h4>
           <div
-            role="region"
-            aria-label="检查报告"
-            class="exam-card-list"
+            v-if="availabilityItems.length"
+            class="availability-bar"
           >
-            <article
-              v-for="row in examRows"
-              :key="row.id"
-              class="exam-card"
-              :data-evidence-context="`${row.examName}（${row.reportTime}）：${row.conclusion}`"
+            <span class="availability-title">原始来源状态：</span>
+            <span
+              v-for="item in availabilityItems"
+              :key="item.key"
+              class="mq-status availability-chip"
+              :class="`availability-chip--${item.tone}`"
             >
-              <div class="exam-card-head">
-                <div class="exam-card-title">
-                  <strong>{{ row.examName }}</strong>
-                  <span class="exam-card-time mq-mono">{{ row.reportTime }}</span>
-                </div>
-                <a-button
-                  v-if="canEvidence"
-                  type="link"
-                  :disabled="busy"
-                  @click="emit('evidence', [row.id])"
-                >
-                  <MqIcon
-                    name="doc"
-                    :size="15"
-                  />查看原文
-                </a-button>
-              </div>
-              <p class="exam-card-conclusion">
-                {{ row.conclusion }}
-              </p>
-            </article>
+              {{ item.name }} · {{ item.text }}
+            </span>
           </div>
-        </div>
 
-        <div
-          v-if="section.id === '3' && labRows.length"
-          class="records"
-        >
-          <h4>
-            检验趋势 <small>原始记录 · {{ labRows.length }} 条</small>
-          </h4>
+          <!-- 5.1 检验结果与趋势（默认折叠 + 异常/标本筛选 + 分页，避免 471 行大表卡顿） -->
           <div
-            tabindex="0"
-            role="region"
-            aria-label="检验趋势"
-            class="table-scroll"
+            :ref="(el) => target('raw-labs', el)"
+            tabindex="-1"
+            class="raw-group"
+            data-testid="mdt-raw-labs"
           >
-            <table class="mq-table lab-table">
-              <thead>
-                <tr>
-                  <th scope="col">
-                    检验项目
-                  </th>
-                  <th scope="col">
-                    报告时间
-                  </th>
-                  <th scope="col">
-                    结果
-                  </th>
-                  <th scope="col">
-                    参考范围
-                  </th>
-                  <th
-                    v-if="canEvidence"
-                    scope="col"
-                  >
-                    来源
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr
-                  v-for="row in labRows"
-                  :key="row.id"
-                  :class="row.flag"
-                  :data-evidence-context="`${row.itemName}（${row.reportTime}）：${row.value} ${row.unit}`"
-                >
-                  <td class="col-item-name">
-                    {{ row.itemName }}
-                  </td>
-                  <td class="col-time mq-mono">
-                    {{ row.reportTime }}
-                  </td>
-                  <td class="col-result">
-                    <span class="lab-value">{{ row.value }}</span>
-                    <span
-                      v-if="row.unit"
-                      class="lab-unit"
-                    >{{ row.unit }}</span>
-                    <span
-                      v-if="row.abnormalIndicator && row.abnormalIndicator !== 'N'"
-                      class="lab-flag"
-                      :class="row.flag"
-                    >{{ flagSymbol(row.abnormalIndicator) }}{{ row.abnormalIndicator }}</span>
-                  </td>
-                  <td class="col-ref">
-                    {{ row.referenceRange }}
-                  </td>
-                  <td
-                    v-if="canEvidence"
-                    class="col-action"
-                  >
-                    <a-button
-                      type="link"
-                      :disabled="busy"
-                      @click="emit('evidence', [row.id])"
-                    >
-                      <MqIcon
-                        name="doc"
-                        :size="15"
-                      />查看原文
-                    </a-button>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        <div
-          v-if="section.id === '5' && orderRows.length"
-          class="records"
-        >
-          <h4>
-            在用长期医嘱 <small>原始记录 · {{ orderRows.length }} 条</small>
-          </h4>
-          <div
-            tabindex="0"
-            role="region"
-            aria-label="在用长期医嘱"
-            class="table-scroll"
-          >
-            <table class="mq-table order-table">
-              <thead>
-                <tr>
-                  <th scope="col">
-                    药品
-                  </th>
-                  <th scope="col">
-                    用法用量
-                  </th>
-                  <th scope="col">
-                    开立时间
-                  </th>
-                  <th
-                    v-if="canEvidence"
-                    scope="col"
-                  >
-                    来源
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr
-                  v-for="row in orderRows"
-                  :key="row.id"
-                  :data-evidence-context="`${row.drugName}（${row.dosage}）`"
-                >
-                  <td class="col-item-name">
-                    {{ row.drugName }}
-                  </td>
-                  <td class="col-dosage">
-                    {{ row.dosage }}
-                  </td>
-                  <td class="col-time mq-mono">
-                    {{ row.prescribedAt }}
-                  </td>
-                  <td
-                    v-if="canEvidence"
-                    class="col-action"
-                  >
-                    <a-button
-                      type="link"
-                      :disabled="busy"
-                      @click="emit('evidence', [row.id])"
-                    >
-                      <MqIcon
-                        name="doc"
-                        :size="15"
-                      />查看原文
-                    </a-button>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        <aside
-          v-if="section.id === '7a' && excludedRules.length"
-          class="mq-soft exclusions"
-          aria-label="用药规则排除说明"
-        >
-          <a-button
-            type="link"
-            :aria-expanded="showExcluded"
-            @click="showExcluded = !showExcluded"
-          >
-            {{ showExcluded ? '收起' : '展开' }}程序排除项 · {{ excludedRules.length }} 条
-          </a-button>
-          <small>仅供审核，不计入正文</small>
-          <template v-if="showExcluded">
+            <button
+              type="button"
+              class="raw-group-toggle"
+              :aria-expanded="expandedRaw.has('labs')"
+              @click="toggleRaw('labs')"
+            >
+              <strong>检验结果与趋势</strong>
+              <span class="raw-group-meta">
+                共 {{ allLabRows.length }} 条（异常 {{ abnormalLabCount }} 条）
+                <template v-if="!allLabRows.length && content.source_availability?.lab === 'missing'">
+                  · 来源未接入
+                </template>
+              </span>
+              <small>{{ expandedRaw.has('labs') ? '收起' : '展开查看' }}</small>
+            </button>
             <div
-              v-for="item in excludedRules"
-              :key="item.rule_id"
+              v-if="expandedRaw.has('labs')"
+              class="raw-group-body"
             >
-              <h4>{{ item.name }}</h4>
-              <p>{{ item.excluded_reason }}</p>
+              <template v-if="allLabRows.length">
+                <div class="lab-toolbar">
+                  <div class="lab-filter-group">
+                    <button
+                      type="button"
+                      class="mq-btn lab-filter-btn"
+                      :class="{ 'is-active': labFilterMode === 'all' }"
+                      @click="labFilterMode = 'all'"
+                    >
+                      全部（{{ allLabRows.length }}）
+                    </button>
+                    <button
+                      type="button"
+                      class="mq-btn lab-filter-btn"
+                      :class="{ 'is-active': labFilterMode === 'abnormal' }"
+                      @click="labFilterMode = 'abnormal'"
+                    >
+                      仅异常（{{ abnormalLabCount }}）
+                    </button>
+                  </div>
+                  <label class="lab-specimen-select">
+                    <span>标本：</span>
+                    <select
+                      v-model="labSpecimenFilter"
+                      aria-label="按标本筛选检验结果"
+                    >
+                      <option value="all">全部标本（{{ labSpecimens.length }}）</option>
+                      <option
+                        v-for="spec in labSpecimens"
+                        :key="spec"
+                        :value="spec"
+                      >
+                        {{ spec }}
+                      </option>
+                    </select>
+                  </label>
+                  <span class="lab-page-info mq-mono">
+                    当前 {{ filteredLabRows.length }} 条 · 第 {{ labPage }}/{{ labTotalPages }} 页
+                  </span>
+                </div>
+                <div
+                  tabindex="0"
+                  role="region"
+                  aria-label="检验结果与趋势"
+                  class="table-scroll"
+                >
+                  <table class="mq-table lab-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">
+                          标本
+                        </th>
+                        <th scope="col">
+                          检验项目
+                        </th>
+                        <th scope="col">
+                          报告时间
+                        </th>
+                        <th scope="col">
+                          结果
+                        </th>
+                        <th scope="col">
+                          参考范围
+                        </th>
+                        <th
+                          v-if="canEvidence"
+                          scope="col"
+                        >
+                          来源
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr
+                        v-for="row in pagedLabRows"
+                        :key="row.id"
+                        :class="row.flag"
+                        :data-evidence-context="`${row.itemName}[${row.specimen}]（${row.reportTime}）：${row.value} ${row.unit}`"
+                      >
+                        <td class="col-specimen">
+                          <span class="mq-status sentence-chip">{{ row.specimen }}</span>
+                        </td>
+                        <td class="col-item-name">
+                          {{ row.itemName }}
+                        </td>
+                        <td class="col-time mq-mono">
+                          {{ row.reportTime }}
+                        </td>
+                        <td class="col-result">
+                          <span class="lab-value">{{ row.value }}</span>
+                          <span
+                            v-if="row.unit"
+                            class="lab-unit"
+                          >{{ row.unit }}</span>
+                          <span
+                            v-if="row.abnormalIndicator && row.abnormalIndicator !== 'N'"
+                            class="lab-flag"
+                            :class="row.flag"
+                          >{{ flagSymbol(row.abnormalIndicator) }}{{ row.abnormalIndicator }}</span>
+                        </td>
+                        <td class="col-ref">
+                          {{ row.referenceRange }}
+                        </td>
+                        <td
+                          v-if="canEvidence"
+                          class="col-action"
+                        >
+                          <a-button
+                            type="link"
+                            :disabled="busy"
+                            @click="emit('evidence', [row.id])"
+                          >
+                            <MqIcon
+                              name="doc"
+                              :size="15"
+                            />查看原文
+                          </a-button>
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+                <div
+                  v-if="labTotalPages > 1"
+                  class="lab-pagination"
+                >
+                  <button
+                    type="button"
+                    class="mq-btn"
+                    :disabled="labPage <= 1"
+                    @click="labPage--"
+                  >
+                    上一页
+                  </button>
+                  <span class="mq-mono">第 {{ labPage }} / {{ labTotalPages }} 页（每页 {{ LAB_PAGE_SIZE }} 条，完整保留全部 {{ filteredLabRows.length }} 条）</span>
+                  <button
+                    type="button"
+                    class="mq-btn"
+                    :disabled="labPage >= labTotalPages"
+                    @click="labPage++"
+                  >
+                    下一页
+                  </button>
+                </div>
+              </template>
               <p
-                v-for="(line, index) in timelineLines(item)"
-                :key="index"
-                class="drug-event"
+                v-else
+                class="mq-field__hint"
               >
-                {{ line }}
+                {{ content.source_availability?.lab === 'missing' ? '检验报告结构化来源未接入，不代表患者未做检验。' : '截止时点前未见检验报告记录。' }}
               </p>
-              <a-button
-                v-if="canEvidence"
-                type="link"
-                :disabled="busy"
-                @click="emit('evidence', [item.rule_id])"
+            </div>
+          </div>
+
+          <!-- 5.2 影像与病理报告 -->
+          <div
+            :ref="(el) => target('raw-exams', el)"
+            tabindex="-1"
+            class="raw-group"
+            data-testid="mdt-raw-exams"
+          >
+            <button
+              type="button"
+              class="raw-group-toggle"
+              :aria-expanded="expandedRaw.has('exams')"
+              @click="toggleRaw('exams')"
+            >
+              <strong>影像与病理检查报告</strong>
+              <span class="raw-group-meta">共 {{ examRows.length }} 份</span>
+              <small>{{ expandedRaw.has('exams') ? '收起' : '展开查看' }}</small>
+            </button>
+            <div
+              v-if="expandedRaw.has('exams')"
+              class="raw-group-body"
+            >
+              <div
+                v-if="examRows.length"
+                role="region"
+                aria-label="影像与病理检查报告"
+                class="exam-card-list"
               >
-                <MqIcon
-                  name="doc"
-                  :size="15"
-                />查看原文
-              </a-button>
+                <article
+                  v-for="row in examRows"
+                  :key="row.id"
+                  class="exam-card"
+                  :data-evidence-context="`${row.examName}（${row.reportTime}）：${row.conclusion}`"
+                >
+                  <div class="exam-card-head">
+                    <div class="exam-card-title">
+                      <span class="mq-status sentence-chip">{{ row.kindLabel }}</span>
+                      <strong>{{ row.examName }}</strong>
+                      <span class="exam-card-time mq-mono">{{ row.reportTime }}</span>
+                    </div>
+                    <a-button
+                      v-if="canEvidence"
+                      type="link"
+                      :disabled="busy"
+                      @click="emit('evidence', [row.id])"
+                    >
+                      <MqIcon
+                        name="doc"
+                        :size="15"
+                      />查看原文
+                    </a-button>
+                  </div>
+                  <p class="exam-card-conclusion">
+                    {{ row.conclusion }}
+                  </p>
+                </article>
+              </div>
+              <p
+                v-else
+                class="mq-field__hint"
+              >
+                {{ content.source_availability?.exam === 'missing' ? '检查报告结构化来源未接入，不代表患者未做检查。' : '截止时点前未见影像或病理报告记录。' }}
+              </p>
+            </div>
+          </div>
+
+          <!-- 5.3 手术与操作记录 -->
+          <div
+            :ref="(el) => target('raw-surgeries', el)"
+            tabindex="-1"
+            class="raw-group"
+            data-testid="mdt-raw-surgeries"
+          >
+            <button
+              type="button"
+              class="raw-group-toggle"
+              :aria-expanded="expandedRaw.has('surgeries')"
+              @click="toggleRaw('surgeries')"
+            >
+              <strong>手术与操作记录</strong>
+              <span class="raw-group-meta">共 {{ surgeries.length }} 份</span>
+              <small>{{ expandedRaw.has('surgeries') ? '收起' : '展开查看' }}</small>
+            </button>
+            <div
+              v-if="expandedRaw.has('surgeries')"
+              class="raw-group-body"
+            >
+              <div
+                v-if="surgeries.length"
+                class="exam-card-list"
+              >
+                <article
+                  v-for="item in surgeries"
+                  :key="item.document_id + item.time"
+                  class="exam-card"
+                >
+                  <div class="exam-card-head">
+                    <div class="exam-card-title">
+                      <strong>{{ item.title }}</strong>
+                      <span class="exam-card-time mq-mono">{{ formatPaddedQcTaskDateTime(item.time) }}</span>
+                    </div>
+                  </div>
+                  <p class="exam-card-conclusion">
+                    {{ item.excerpt }}
+                  </p>
+                </article>
+              </div>
+              <p
+                v-else
+                class="mq-field__hint"
+              >
+                截止时点前未见独立手术/操作文书记录。
+              </p>
+            </div>
+          </div>
+
+          <!-- 5.4 重要用药及原始医嘱（在用 + 已停） -->
+          <div
+            :ref="(el) => target('raw-orders', el)"
+            tabindex="-1"
+            class="raw-group"
+            data-testid="mdt-raw-orders"
+          >
+            <button
+              type="button"
+              class="raw-group-toggle"
+              :aria-expanded="expandedRaw.has('orders')"
+              @click="toggleRaw('orders')"
+            >
+              <strong>重要用药及原始医嘱</strong>
+              <span class="raw-group-meta">在用 {{ orderRows.length }} 条 · 已停 {{ stoppedOrderRows.length }} 条</span>
+              <small>{{ expandedRaw.has('orders') ? '收起' : '展开查看' }}</small>
+            </button>
+            <div
+              v-if="expandedRaw.has('orders')"
+              class="raw-group-body"
+            >
+              <template v-if="orderRows.length">
+                <h4>在用长期医嘱（截止时点有效）</h4>
+                <div class="table-scroll">
+                  <table class="mq-table order-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">
+                          药品
+                        </th>
+                        <th scope="col">
+                          用法用量
+                        </th>
+                        <th scope="col">
+                          开立时间
+                        </th>
+                        <th
+                          v-if="canEvidence"
+                          scope="col"
+                        >
+                          来源
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr
+                        v-for="row in orderRows"
+                        :key="row.id"
+                        :data-evidence-context="`${row.drugName}（${row.dosage}）`"
+                      >
+                        <td class="col-item-name">
+                          {{ row.drugName }}
+                        </td>
+                        <td class="col-dosage">
+                          {{ row.dosage }}
+                        </td>
+                        <td class="col-time mq-mono">
+                          {{ row.prescribedAt }}
+                        </td>
+                        <td
+                          v-if="canEvidence"
+                          class="col-action"
+                        >
+                          <a-button
+                            type="link"
+                            :disabled="busy"
+                            @click="emit('evidence', [row.id])"
+                          >
+                            <MqIcon
+                              name="doc"
+                              :size="15"
+                            />查看原文
+                          </a-button>
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </template>
+              <template v-if="stoppedOrderRows.length">
+                <h4>已停长期医嘱（截止时点前已停用）</h4>
+                <div class="table-scroll">
+                  <table class="mq-table order-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">
+                          药品
+                        </th>
+                        <th scope="col">
+                          开立时间
+                        </th>
+                        <th scope="col">
+                          停嘱时间
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr
+                        v-for="row in stoppedOrderRows"
+                        :key="row.id"
+                      >
+                        <td class="col-item-name">
+                          {{ row.drugName }}
+                        </td>
+                        <td class="col-time mq-mono">
+                          {{ row.prescribedAt }}
+                        </td>
+                        <td class="col-time mq-mono">
+                          {{ row.stoppedAt }}
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </template>
+              <p
+                v-if="!orderRows.length && !stoppedOrderRows.length"
+                class="mq-field__hint"
+              >
+                {{ content.source_availability?.drug_order === 'missing' ? '长期医嘱来源未接入，不代表患者未用药。' : '截止时点前未见长期用药医嘱记录。' }}
+              </p>
+            </div>
+          </div>
+
+          <!-- 5.5 既往会诊记录及正式意见 -->
+          <div
+            :ref="(el) => target('raw-consults', el)"
+            tabindex="-1"
+            class="raw-group"
+            data-testid="mdt-raw-consults"
+          >
+            <button
+              type="button"
+              class="raw-group-toggle"
+              :aria-expanded="expandedRaw.has('consults')"
+              @click="toggleRaw('consults')"
+            >
+              <strong>既往会诊记录及正式意见</strong>
+              <span class="raw-group-meta">
+                共 {{ rawConsultations.length || (content.prior_consults || []).length }} 条
+              </span>
+              <small>{{ expandedRaw.has('consults') ? '收起' : '展开查看' }}</small>
+            </button>
+            <div
+              v-if="expandedRaw.has('consults')"
+              class="raw-group-body"
+            >
+              <div
+                v-if="rawConsultations.length"
+                class="exam-card-list"
+              >
+                <article
+                  v-for="item in rawConsultations"
+                  :key="item.document_id + item.time"
+                  class="exam-card"
+                >
+                  <div class="exam-card-head">
+                    <div class="exam-card-title">
+                      <span class="mq-status sentence-chip">{{ consultStatusLabel[item.status] || '会诊记录' }}</span>
+                      <strong>{{ item.department }}</strong>
+                      <span class="exam-card-time mq-mono">{{ formatPaddedQcTaskDateTime(item.time) }}</span>
+                    </div>
+                    <a-button
+                      v-if="canEvidence && item.fact_ids?.length"
+                      type="link"
+                      :disabled="busy"
+                      @click="emit('evidence', item.fact_ids)"
+                    >
+                      <MqIcon
+                        name="doc"
+                        :size="15"
+                      />查看原文
+                    </a-button>
+                  </div>
+                  <p class="exam-card-conclusion">
+                    {{ item.opinion || item.excerpt }}
+                  </p>
+                </article>
+              </div>
+              <template v-else-if="content.prior_consults?.length">
+                <div
+                  v-for="block in content.prior_consults"
+                  :key="block.block_id"
+                  :data-block-id="block.block_id"
+                  class="sentence"
+                >
+                  <p class="sentence-text">
+                    {{ block.text }}
+                  </p>
+                  <div class="actions sentence-actions">
+                    <a-button
+                      v-if="canEvidence && references(block).length"
+                      type="link"
+                      :disabled="busy"
+                      @click="emit('evidence', references(block))"
+                    >
+                      <MqIcon
+                        name="doc"
+                        :size="15"
+                      />查看原文
+                    </a-button>
+                  </div>
+                </div>
+              </template>
+              <p
+                v-else
+                class="mq-field__hint"
+              >
+                截止时点前未见既往会诊记录。
+              </p>
+            </div>
+          </div>
+
+          <!-- 5.6 重点检验/治疗摘录与资料提示 -->
+          <div
+            v-if="
+              content.key_findings?.length ||
+                content.treatment?.length ||
+                content.gaps?.qc?.length ||
+                content.gaps?.department_checklist?.length ||
+                content.warnings?.length
+            "
+            :ref="(el) => target('raw-gaps', el)"
+            tabindex="-1"
+            class="raw-group"
+            data-testid="mdt-raw-gaps"
+          >
+            <button
+              type="button"
+              class="raw-group-toggle"
+              :aria-expanded="expandedRaw.has('gaps')"
+              @click="toggleRaw('gaps')"
+            >
+              <strong>重点指标摘录与资料完整性提示</strong>
+              <span class="raw-group-meta">
+                提示 {{ (content.gaps?.qc?.length || 0) + (content.gaps?.department_checklist?.length || 0) + (content.warnings?.length || 0) }} 项
+              </span>
+              <small>{{ expandedRaw.has('gaps') ? '收起' : '展开查看' }}</small>
+            </button>
+            <div
+              v-if="expandedRaw.has('gaps')"
+              class="raw-group-body"
+            >
+              <template v-if="content.key_findings?.length">
+                <h4>关键检验与检查摘录</h4>
+                <div
+                  v-for="block in content.key_findings"
+                  :key="block.block_id"
+                  :data-block-id="block.block_id"
+                  class="sentence"
+                >
+                  <p class="sentence-text">
+                    {{ block.text }}
+                  </p>
+                  <div class="actions sentence-actions">
+                    <a-button
+                      v-if="canEvidence && references(block).length"
+                      type="link"
+                      :disabled="busy"
+                      @click="emit('evidence', references(block))"
+                    >
+                      <MqIcon
+                        name="doc"
+                        :size="15"
+                      />查看原文
+                    </a-button>
+                  </div>
+                </div>
+              </template>
+              <template v-if="content.treatment?.length">
+                <h4>住院治疗与反应摘录</h4>
+                <div
+                  v-for="block in content.treatment"
+                  :key="block.block_id"
+                  :data-block-id="block.block_id"
+                  class="sentence"
+                >
+                  <p class="sentence-text">
+                    {{ block.text }}
+                  </p>
+                  <div class="actions sentence-actions">
+                    <a-button
+                      v-if="canEvidence && references(block).length"
+                      type="link"
+                      :disabled="busy"
+                      @click="emit('evidence', references(block))"
+                    >
+                      <MqIcon
+                        name="doc"
+                        :size="15"
+                      />查看原文
+                    </a-button>
+                  </div>
+                </div>
+              </template>
+              <div
+                v-if="content.gaps?.qc?.length || content.gaps?.department_checklist?.length || content.warnings?.length"
+                class="gaps"
+              >
+                <template v-if="content.warnings?.length">
+                  <h4>系统与取材完整性提示</h4>
+                  <p
+                    v-for="warning in content.warnings"
+                    :key="warning"
+                    class="warning"
+                  >
+                    {{ warning }}
+                  </p>
+                </template>
+                <template v-if="content.gaps?.qc?.length">
+                  <h4>质控资料提示</h4>
+                  <p
+                    v-for="gap in content.gaps.qc"
+                    :key="gap"
+                  >
+                    {{ gap }}
+                  </p>
+                </template>
+                <template v-if="content.gaps?.department_checklist?.length">
+                  <h4>来源与专科资料未见项（不代表未行该项检查）</h4>
+                  <p
+                    v-for="gap in content.gaps.department_checklist"
+                    :key="gap"
+                  >
+                    {{ gap }}
+                  </p>
+                </template>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 第六部分：MDT 讨论意见（医生填写，AI 不代填最终决议） -->
+        <div
+          v-else-if="section.id === '6'"
+          class="opinion-section"
+          data-testid="mdt-opinion-section"
+        >
+          <p class="mq-field__hint">
+            最终诊疗与多学科讨论意见由临床医生结合原始资料与现场讨论结果填写，AI 不代填最终决议。
+          </p>
+          <template v-if="!readonly">
+            <textarea
+              v-model="opinionText"
+              class="mq-input opinion-textarea"
+              data-testid="mdt-opinion-input"
+              aria-label="MDT 讨论意见"
+              rows="5"
+              placeholder="请填写本次 MDT 讨论结论、各科主要意见及下一步诊疗计划…"
+              :disabled="busy"
+            />
+            <div class="opinion-actions">
+              <button
+                type="button"
+                class="mq-btn mq-btn--primary"
+                data-testid="mdt-opinion-save"
+                :disabled="busy || !opinionDirty"
+                @click="saveOpinion"
+              >
+                {{ busy ? '正在保存…' : '保存讨论意见' }}
+              </button>
+              <span
+                v-if="!opinionDirty && opinionText.trim()"
+                class="mq-field__hint"
+              >已保存至本版草稿</span>
             </div>
           </template>
-        </aside>
-        <template v-else-if="section.id === '8' && emptyGroups.length">
-          <p
-            v-for="group in emptyGroups"
-            :key="group.dept"
+          <div
+            v-else
+            class="mq-soft opinion-readonly"
+            data-testid="mdt-opinion-readonly"
           >
-            {{ group.dept }} · {{ group.empty_reason || '未列出专科要点' }}
-          </p>
-        </template>
-        <div
-          v-else-if="section.id === '9'"
-          class="gaps"
-        >
-          <h4>质控缺口</h4>
-          <p
-            v-for="gap in content.gaps.qc"
-            :key="gap"
-          >
-            {{ gap }}
-          </p>
-          <small v-if="!content.gaps.qc.length">本稿未列出质控缺口。</small>
-          <h4>科室清单未见项</h4>
-          <p
-            v-for="gap in content.gaps.department_checklist"
-            :key="gap"
-          >
-            {{ gap }}
-          </p>
-          <small v-if="!content.gaps.department_checklist.length">本稿未列出清单缺项。</small>
-          <h4 v-if="content.warnings.length">
-            取材与成稿提示
-          </h4>
-          <p
-            v-for="warning in content.warnings"
-            :key="warning"
-            class="warning"
-          >
-            {{ warning }}
-          </p>
+            {{ opinionText.trim() || '本版签署时未填写额外 MDT 讨论意见。' }}
+          </div>
         </div>
-        <small
-          v-else-if="!section.rows.length && !sectionHasStructuredData(section.id)"
-        >本稿未列出相关条目。</small>
       </template>
     </section>
   </article>
@@ -1018,37 +1326,6 @@ p {
   min-width: 0;
 }
 
-.section-confirm-btn {
-  flex-shrink: 0;
-}
-
-.section-ai-cue,
-.section-blocker-cue {
-  flex-shrink: 0;
-}
-
-.question-head-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.group-confirm-bar,
-.question-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 6px;
-}
-
-.critic-hint {
-  margin-top: 6px;
-  color: var(--mq-text-secondary);
-  font-size: var(--mq-font-13);
-}
-
 .chapter-toggle {
   scroll-margin-top: 68px;
   display: flex;
@@ -1065,7 +1342,7 @@ p {
 }
 
 .chapter-number {
-  min-width: 2em;
+  min-width: 2.2em;
   text-align: left;
   color: var(--mq-brand-600);
   font-family: var(--mq-font-mono);
@@ -1081,45 +1358,48 @@ small {
   margin-left: auto;
 }
 
+.basic-info-panel {
+  display: grid;
+  gap: 14px;
+  margin-top: 8px;
+}
+
+.basic-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(168px, 1fr));
+  gap: 10px;
+  margin: 0;
+}
+
+.basic-meta-item {
+  padding: 10px 12px;
+  border: 1px solid var(--mq-border);
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-bg-page);
+}
+
+.basic-meta-item dt {
+  font-size: var(--mq-font-12);
+  color: var(--mq-text-tertiary);
+}
+
+.basic-meta-item dd {
+  margin: 4px 0 0;
+  font-weight: 600;
+  color: var(--mq-text-primary);
+}
+
+.basic-dx-box {
+  display: grid;
+  gap: 8px;
+}
+
 .sentence {
   margin-block: 8px;
   padding: 10px 14px;
   border: 1px solid var(--mq-border);
-  border-inline-start: 3px solid transparent;
   border-radius: var(--mq-radius-control);
   background: var(--mq-bg-surface);
-  transition: border-color 140ms ease, background-color 140ms ease;
-}
-
-.sentence--ok {
-  border-color: transparent;
-  background: transparent;
-  padding-inline: 10px;
-}
-
-.sentence--pending {
-  border-color: var(--mq-border);
-  border-inline-start-color: var(--mq-brand-400);
-  background: var(--mq-bg-surface);
-}
-
-.sentence--routine-ai {
-  border-color: transparent;
-  border-inline-start-color: var(--mq-brand-200);
-  background: transparent;
-  padding-inline: 10px;
-}
-
-.sentence--warning {
-  border-color: var(--mq-warning-border);
-  border-inline-start-color: var(--mq-warning-icon);
-  background: var(--mq-warning-bg);
-}
-
-.sentence--danger {
-  border-color: var(--mq-danger-border);
-  border-inline-start-color: var(--mq-danger-icon);
-  background: var(--mq-danger-bg);
 }
 
 .sentence-meta {
@@ -1142,12 +1422,6 @@ small {
   border-color: transparent;
 }
 
-.sentence-chip--pending {
-  background: var(--mq-info-bg);
-  color: var(--mq-info-text);
-  border-color: var(--mq-info-border);
-}
-
 .sentence-text {
   color: var(--mq-text-primary);
   font-size: var(--mq-font-14);
@@ -1157,26 +1431,10 @@ small {
 
 .sentence:focus,
 .chapter-toggle:focus,
+.raw-group:focus,
 .table-scroll:focus-visible {
   outline: 2px solid var(--mq-brand-600);
   outline-offset: 2px;
-}
-
-.exclusions {
-  padding: 8px 12px;
-}
-
-.drug-event {
-  padding-inline-start: 10px;
-  border-inline-start: 2px solid var(--mq-border);
-  margin-top: 4px;
-  color: var(--mq-text-secondary);
-  font-size: var(--mq-font-13);
-  font-variant-numeric: tabular-nums;
-}
-
-.chapter-toggle:hover small {
-  color: var(--mq-brand-600);
 }
 
 .question {
@@ -1190,38 +1448,7 @@ small {
   font-size: var(--mq-font-13);
 }
 
-.reasons {
-  margin-top: 6px;
-  padding-top: 6px;
-  border-top: 1px dashed var(--mq-border);
-  font-size: var(--mq-font-12);
-}
-
-.reasons--pending {
-  color: var(--mq-text-secondary);
-}
-
-.reasons--warning {
-  color: var(--mq-warning-text);
-}
-
-.reasons--danger {
-  color: var(--mq-danger-text);
-}
-
-.reason-note {
-  margin-top: 2px;
-  line-height: 1.55;
-}
-
-.warning {
-  margin-top: 6px;
-  color: var(--mq-warning-text);
-  font-size: var(--mq-font-13);
-}
-
-.actions,
-.issue {
+.actions {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -1241,15 +1468,182 @@ small {
   font-size: var(--mq-font-13);
 }
 
-.records,
+.raw-clinical-section {
+  display: grid;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.availability-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--mq-border);
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-bg-page);
+  font-size: var(--mq-font-12);
+}
+
+.availability-title {
+  color: var(--mq-text-secondary);
+  font-weight: 600;
+}
+
+.availability-chip--ok {
+  background: var(--mq-bg-surface);
+  color: var(--mq-text-primary);
+  border-color: var(--mq-border);
+}
+
+.availability-chip--empty {
+  background: var(--mq-neutral-bg);
+  color: var(--mq-text-secondary);
+}
+
+.availability-chip--missing {
+  background: var(--mq-warning-bg);
+  color: var(--mq-warning-text);
+  border-color: var(--mq-warning-border);
+}
+
+.raw-group {
+  border: 1px solid var(--mq-border);
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-bg-surface);
+  overflow: hidden;
+}
+
+.raw-group-toggle {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 42px;
+  padding: 8px 14px;
+  border: 0;
+  background: var(--mq-bg-page);
+  color: var(--mq-text-primary);
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
+.raw-group-meta {
+  font-size: var(--mq-font-12);
+  color: var(--mq-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.raw-group-toggle small {
+  margin-left: auto;
+  color: var(--mq-brand-700);
+}
+
+.raw-group-body {
+  padding: 12px 14px;
+  display: grid;
+  gap: 10px;
+  border-top: 1px solid var(--mq-border);
+}
+
+.lab-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.lab-filter-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lab-filter-btn {
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: var(--mq-font-12);
+}
+
+.lab-filter-btn.is-active {
+  border-color: var(--mq-brand-600);
+  background: var(--mq-brand-50);
+  color: var(--mq-brand-700);
+  font-weight: 600;
+}
+
+.lab-specimen-select {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--mq-font-12);
+  color: var(--mq-text-secondary);
+}
+
+.lab-specimen-select select {
+  padding: 4px 8px;
+  border: 1px solid var(--mq-border);
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-bg-surface);
+  color: var(--mq-text-primary);
+  font: inherit;
+}
+
+.lab-page-info {
+  font-size: var(--mq-font-12);
+  color: var(--mq-text-tertiary);
+}
+
+.lab-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: var(--mq-font-12);
+  color: var(--mq-text-secondary);
+}
+
+.opinion-section {
+  display: grid;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.opinion-textarea {
+  width: 100%;
+  min-height: 110px;
+  resize: vertical;
+}
+
+.opinion-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.opinion-readonly {
+  padding: 12px 14px;
+  white-space: pre-wrap;
+  line-height: 1.75;
+}
+
+.warning {
+  margin-top: 6px;
+  color: var(--mq-warning-text);
+  font-size: var(--mq-font-13);
+}
+
 .gaps {
-  min-width: 0;
-  margin-top: 12px;
-  padding-inline: 4px;
+  display: grid;
+  gap: 4px;
 }
 
 h4 {
-  margin: 10px 0 8px;
+  margin: 8px 0 4px;
   font-size: var(--mq-font-14);
   font-weight: 600;
   color: var(--mq-text-primary);
@@ -1284,13 +1678,8 @@ h4 small {
 .exam-card-title {
   display: flex;
   align-items: baseline;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
-}
-
-.exam-card-title strong {
-  font-size: var(--mq-font-14);
-  color: var(--mq-text-primary);
 }
 
 .exam-card-time {
@@ -1344,11 +1733,15 @@ h4 small {
   background: var(--mq-table-row-hover-bg);
 }
 
+.col-specimen {
+  white-space: nowrap;
+}
+
 .col-item-name {
   font-weight: 600;
   color: var(--mq-text-primary);
   min-width: 84px;
-  max-width: 180px;
+  max-width: 200px;
   white-space: normal;
   word-break: break-word;
 }
@@ -1408,10 +1801,6 @@ h4 small {
   color: var(--mq-text-secondary);
 }
 
-.col-dosage {
-  color: var(--mq-text-primary);
-}
-
 .col-action {
   white-space: nowrap;
   width: 1%;
@@ -1423,15 +1812,5 @@ h4 small {
 
 .lab-table tr.is-low .lab-value {
   color: var(--mq-info-text);
-}
-
-@media (max-width: 900px) {
-  .material-body {
-    padding: 12px 16px;
-  }
-  .records,
-  .gaps {
-    padding-inline: 0;
-  }
 }
 </style>
