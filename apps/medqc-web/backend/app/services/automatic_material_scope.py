@@ -183,6 +183,25 @@ def _material_source_reason(decision, observed, gap, observations, materials, so
                 from .material_review import sample_course_candidates_read
                 if sample_course_candidates_read(materials, ("daily_course_record", "senior_course_record")):
                     return None
+            if (
+                decision.rule_id == "LX0609-06-02-02"
+                and decision.reason_code == "requirement_violated"
+                and decision.fact_refs
+            ):
+                from .material_review import pathology_sampling_candidates_read
+                try:
+                    has_surgery = bool(
+                        materials is not None
+                        and materials.has_source("surgery_record")
+                        and materials.rows("surgery_record")
+                    )
+                except Exception:
+                    has_surgery = False
+                required_keys = (
+                    ("surgery_record",) if has_surgery else ("surgery_record", "daily_course_record")
+                )
+                if pathology_sampling_candidates_read(materials, required_keys):
+                    return None
             return _UNPROVEN
     if observed or gap:
         return None

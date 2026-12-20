@@ -21,7 +21,7 @@ async def test_pathology_report_workflow_applies_to_all_three_decisions(rule, st
         result = await _run(rows, rule)
     released = state in ("已审核", "已发布")
     assert result["status"] == ("compliant" if released else "data_gap")
-    assert result["_llm_call_count"] == int(released and rule != REPORT)
+    assert result["_llm_call_count"] == int(released)
 
 
 @pytest.mark.parametrize("change", [

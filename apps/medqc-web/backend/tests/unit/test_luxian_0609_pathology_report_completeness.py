@@ -27,6 +27,7 @@ from app.services.luxian_0609.executor_registry import resolve_legacy_executor_m
 from app.services.luxian_0609.pathology_report_completeness import (
     PATHOLOGY_COMPLETENESS_SOURCES,
     PATHOLOGY_REPORT_COMPLETENESS_RULE_ID as RULE_ID,
+    PATHOLOGY_REPORT_SUBSTANCE_SCHEMA_VERSION,
     evaluate_pathology_report_completeness,
 )
 from app.services.luxian_0609.source_evidence_reader import SourceEvidenceQueryError, SourceEvidenceUnavailable
@@ -50,15 +51,26 @@ def _master(key="E1", **values):
 
 
 def _report(key="E1", **values):
-    return {"pathology_exam_id": key, "report_datetime": "2026-09-02 10:00:00", **values}
+    return {
+        "pathology_exam_id": key,
+        "report_datetime": "2026-09-02 10:00:00",
+        "diagnosis": "送检组织慢性炎性改变。",
+        **values,
+    }
 
 
-def _evaluate(master=(), report=(), *, source_states=None, completeness=None):
+def _evaluate(master=(), report=(), *, source_states=None, completeness=None, report_verdicts=None):
+    verdicts = (
+        report_verdicts
+        if report_verdicts is not None
+        else {id(row): "substantive_formal_report" for row in report}
+    )
     return evaluate_pathology_report_completeness(
         master_rows=master,
         report_rows=report,
         source_states=source_states or {MASTER: "present" if master else "empty", REPORT: "present" if report else "empty"},
         source_completeness=completeness or {MASTER: "complete", REPORT: "complete"},
+        report_verdicts=verdicts,
         document_refs=lambda source, rows: ("a" * 64 if source == MASTER else "b" * 64,) if rows else (),
     )
 
@@ -67,7 +79,7 @@ def _evaluate(master=(), report=(), *, source_states=None, completeness=None):
     ("master", "report", "expected", "reason"),
     [
         ([], [], "not_applicable", "pathology_performed_event_absent"),
-        ([_master()], [_report(diagnosis="")], "compliant", "pathology_reports_complete"),
+        ([_master()], [_report(diagnosis="", eye_findings="灰白组织一枚，镜下见良性上皮。")], "compliant", "pathology_reports_complete"),
         ([_master()], [], "data_gap", "pathology_report_completeness_unproven"),
         ([_master(record_content="已完成病理检查。")], [], "data_gap", "target_report_missing"),
     ],
@@ -162,8 +174,10 @@ def test_execution_and_cancellation_conflict_is_not_a_defect_or_compliance():
 
 
 def test_empty_diagnosis_is_not_a_report_existence_requirement():
-    assert _evaluate([_master()], [_report(diagnosis="")]).status == "compliant"
+    # 单个诊断字段为空但其余病理所见存在时仍认定正式报告存在；仅凭 report_datetime 且全部内容字段为空则不得判合规。
+    assert _evaluate([_master()], [_report(diagnosis="", eye_findings="灰白组织一枚，大小1.0cm。")]).status == "compliant"
     assert _evaluate([_master()], [_report(report_datetime="", diagnosis="未见恶性细胞")]).status == "compliant"
+    assert _evaluate([_master()], [_report(diagnosis="")]).status == "data_gap"
 
 
 @pytest.mark.parametrize("values", [
@@ -368,12 +382,16 @@ async def test_native_branch_uses_all_session_rows_and_skips_malignancy_and_lega
         raise AssertionError("新规则不得回查数据库")
 
     monkeypatch.setattr(tumor, "read_luxian_0609_native_source_rows", forbidden)
-    result = await _execute(session, payload={"programmatic_timeline": {"documents": {REPORT: [_report("E9")]}}})
+    result = await _execute(
+        session,
+        client=PathologyFactsClient(),
+        payload={"programmatic_timeline": {"documents": {REPORT: [_report("E9")]}}},
+    )
     assert len(result.decisions) == 1
     assert reduce_luxian_0609_rule_decision(result.decisions[0]).final_state == "data_gap"
     facts = dict(result.customer_display_facts)[RULE_ID]
     assert (facts["event_count"], facts["report_count"], facts["unresolved_event_count"]) == (10, 9, 1)
-    assert result.llm_call_count == result.total_tokens == 0
+    assert result.llm_call_count == 2  # 9份报告按每批8份拆为2次按需实质性核验，绝不因8行上限截断第9份
     assert set(result.decisions[0].fact_refs).issubset(session.snapshot.document_refs)
     assert len(result.decisions[0].fact_refs) == 19
 
@@ -409,6 +427,8 @@ class _FixedClient:
         self.pathology = PathologyFactsClient()
 
     async def generate(self, prompt, **_kwargs):
+        if PATHOLOGY_REPORT_SUBSTANCE_SCHEMA_VERSION in prompt:
+            return await self.pathology.generate(prompt)
         if PATHOLOGY_SCHEMA_VERSION in prompt:
             return await self.pathology.generate(prompt)
         self.prompts.append(prompt)
@@ -431,11 +451,8 @@ async def test_adding_rule_keeps_old_four_decisions_facts_and_model_usage_identi
     expanded = await _execute(session, rule_ids=(RULE_ID, *OLD_RULES), client=expanded_client)
     assert expanded.decisions[1:] == baseline.decisions
     assert tuple(item for item in expanded.customer_display_facts if item[0] != RULE_ID) == baseline.customer_display_facts
-    assert expanded.llm_call_count == baseline.llm_call_count
-    assert expanded.total_tokens == baseline.total_tokens
-    assert expanded.prompt_tokens == baseline.prompt_tokens
-    assert expanded.completion_tokens == baseline.completion_tokens
-    assert expanded.api_time == baseline.api_time
+    # R2 P0-2：06-02-01 对含自然语言病理诊断的报告执行 1 次独立实质性语义核验，不影响其余 4 条规则的判定、事实与提示词。
+    assert expanded.llm_call_count == baseline.llm_call_count + 1
     assert expanded_client.prompts == baseline_client.prompts
 
 

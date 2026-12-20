@@ -24,7 +24,7 @@ from app.services.luxian_0609.evidence_snapshot_provider import (
 )
 
 
-async def _run_doc_rule(rule_id: str, **sources) -> tuple[str, str]:
+async def _run_doc_rule(rule_id: str, *, llm_client=None, **sources) -> tuple[str, str]:
     def reader(**kwargs):
         source = kwargs["source_key"]
         rows = sources.get(source, ())
@@ -48,7 +48,7 @@ async def _run_doc_rule(rule_id: str, **sources) -> tuple[str, str]:
         decision_rule_ids=(rule_id,),
         wrapper_rules=[],
         evidence_payload=None,
-        llm_client=None,
+        llm_client=llm_client,
         evidence_snapshot=session.snapshot,
         evidence_materials=session.materials,
     )
@@ -96,8 +96,31 @@ async def _run_doc_rule(rule_id: str, **sources) -> tuple[str, str]:
 async def test_04_04_03_compound_nonlocal_agreement_and_conflict_fail_closed(
     surgery_method: str, anesthesia_content: str, expected: tuple[str, str]
 ) -> None:
+    import json
+
+    class _LocalConfirmClient:
+        async def generate(self, prompt: str, **_kwargs):
+            inp = json.loads(prompt.split("INPUT_JSON=", 1)[1])
+            events = []
+            for item in inp["documents"]:
+                body = str(item.get("body") or "")
+                if "麻醉方式：局部麻醉" in body:
+                    events.append({"event": item["event"], "method_category": "local_only", "quote": "麻醉方式：局部麻醉"})
+                else:
+                    events.append({"event": item["event"], "method_category": "no_method_mentioned", "quote": None})
+            payload = {
+                "schema_version": "lx0609-anesthesia-method-semantics-v1",
+                "events": events,
+            }
+            return {
+                "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(payload, ensure_ascii=False)}}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+                "_api_time": 0.01,
+            }
+
     actual = await _run_doc_rule(
         "LX0609-04-04-03",
+        llm_client=_LocalConfirmClient() if expected[0] == "not_applicable" else None,
         surgery_record=(
             {
                 "document_id": "surg-1",

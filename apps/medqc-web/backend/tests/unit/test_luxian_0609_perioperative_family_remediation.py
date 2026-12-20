@@ -592,9 +592,26 @@ async def test_04_01_01_companion_preop_summary_resolved_via_llm_while_postop_ba
             ],
         },
     )
-    client_backfill = _StubLLMClient([])
+    client_backfill = _StubLLMClient(
+        [
+            _openai_response(
+                {
+                    "schema_version": "lx0609-anesthesia-method-semantics-v1",
+                    "events": [
+                        {
+                            "event": "S1",
+                            "method_category": "no_method_mentioned",
+                            "quote": None,
+                        }
+                    ],
+                }
+            )
+        ]
+    )
     results_bf, calls_bf = await _run_all_four_rules(state_backfill, llm_client=client_backfill, monkeypatch=monkeypatch)
-    assert calls_bf == 0
+    # 04-01-01 术后补写严禁调用术前小结伴随校验 LLM（仅 04-04-03 对局麻手术记录正文执行 1 次麻醉方式语义核验）
+    assert not any(preop_companion.SCHEMA_VERSION in p for p in client_backfill.prompts)
+    assert calls_bf == 1
     assert results_bf["LX0609-04-01-01"] == ("data_gap", "association_failed")
 
 
@@ -734,8 +751,25 @@ async def test_04_04_03_multi_session_anesthesia_only_hard_boundaries(
         orders=[{"order_id": "o1", "order_type": "检验", "order_name": "血常规", "order_status": "新开"}],
         tables_override=tables_override,
     )
-    results, calls = await _run_all_four_rules(state, llm_client=None, monkeypatch=monkeypatch)
-    assert calls == 0
+    local_stub = (
+        _StubLLMClient(
+            [
+                _openai_response(
+                    {
+                        "schema_version": "lx0609-anesthesia-method-semantics-v1",
+                        "events": [
+                            {"event": "S1", "method_category": "local_only", "quote": "麻醉方式：局部浸润麻醉"},
+                            {"event": "S2", "method_category": "local_only", "quote": "麻醉方式：局部浸润麻醉"},
+                        ],
+                    }
+                )
+            ]
+        )
+        if variant == "distinct_local_only"
+        else None
+    )
+    results, calls = await _run_all_four_rules(state, llm_client=local_stub, monkeypatch=monkeypatch)
+    assert calls == (1 if variant == "distinct_local_only" else 0)
     assert results["LX0609-04-04-03"] == expected_04_04_03
     # 源库缺 surgery_record 时，04-02-01 与 04-05-03 必须如实保留 data_gap/source_empty！
     assert results["LX0609-04-02-01"] == ("data_gap", "source_empty")
