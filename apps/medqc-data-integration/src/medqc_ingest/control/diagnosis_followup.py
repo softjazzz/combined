@@ -1,5 +1,6 @@
 """仅正式全目录日批可挂接的单接口回访，按上海出院日合并。"""
 
+import logging
 import os
 from datetime import date, datetime, time, timedelta
 
@@ -54,6 +55,53 @@ class DiagnosisFollowups:
         self.first = first
         self.cycles = (3, 7, 14) if late else (3, 7)
         self.checked = None
+        self.submissions = {}
+        self.next_attempt = None
+
+    def _submit(self, local, d, n):
+        key = (d, n)
+        attempts, due = self.submissions.get(key, (0, local))
+        if due is None or due > local:
+            return
+        attempts += 1
+        stage = "identity"
+        try:
+            req = scope(d.isoformat())
+            identity = self.executor.execution_identity({"request": req})
+            actor = PREFIX + str(n) + ":" + identity
+            stage = "submit"
+            job = self.repository.submit(
+                req, actor, "schedule:" + actor + ":" + d.isoformat(), source="schedule"
+            )
+            if job["actor_id"] != actor or job["request"] != req or job["source"] != "schedule":
+                raise ControlError("binding_mismatch", "diagnosis_followup_identity")
+            self.submissions[key] = (attempts, None)
+            if job["status"] == "failed":
+                self._event(d, n, stage, "existing_failed", attempts, None, "keep_unit_budget")
+        except ControlError as exc:
+            if stage != "submit" or exc.code not in {
+                "idempotency_conflict",
+                "diagnosis_submit_busy",
+            }:
+                self._event(d, n, stage, exc.code, attempts, None, "propagate")
+                raise
+            retry = exc.code == "diagnosis_submit_busy" and attempts < 3
+            due = local + timedelta(seconds=30 * attempts) if retry else None
+            self.submissions[key] = (attempts, due)
+            self._event(d, n, stage, exc.code, attempts, due, "backoff" if retry else "review")
+
+    @staticmethod
+    def _event(d, n, stage, code, attempt, due, state):
+        logging.getLogger(__name__).warning(
+            "diagnosis_followup day=%s cycle=%s stage=%s code=%s retry=%s attempt=%d status=%s",
+            d,
+            n,
+            stage,
+            code,
+            due is not None,
+            attempt,
+            state,
+        )
 
     def tick(self, now=None):
         local = (now or datetime.now(source_zone("Asia/Shanghai"))).astimezone(
@@ -63,6 +111,11 @@ class DiagnosisFollowups:
         today = local.date()
         if local.time() < time(4) or self.checked == today or result.get("errors"):
             return result
+        if self.next_attempt and self.next_attempt.date() == today and local < self.next_attempt:
+            return result
+        self.submissions = {
+            k: v for k, v in self.submissions.items() if k[0] + timedelta(days=k[1] + 1) >= today
+        }
         schedules = self.repository.list_schedules()
         profile = self.executor.catalog.get(PROFILE)
         if not profile.full_cache_schedule or not any(
@@ -80,13 +133,11 @@ class DiagnosisFollowups:
                 d = today - timedelta(days=n + lag)
                 if d < self.first:
                     continue
-                req = scope(d.isoformat())
-                identity = self.executor.execution_identity({"request": req})
-                actor = PREFIX + str(n) + ":" + identity
-                self.repository.submit(
-                    req, actor, "schedule:" + actor + ":" + d.isoformat(), source="schedule"
-                )
-        self.checked = today
+                self._submit(local, d, n)
+        self.next_attempt = min((due for _, due in self.submissions.values() if due), default=None)
+        if self.next_attempt is None:
+            # 已处置的失败留在审计中，不把本地限频标记作为作业成功凭据。
+            self.checked = today
         return result
 
 

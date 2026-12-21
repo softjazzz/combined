@@ -428,6 +428,13 @@ class MemoryJobRepository:
                 raise ControlError("invalid_source", "control.partial_day_submission", 400)
         digest = hashlib.sha256(canonical(request).encode()).hexdigest()
         with self._lock:
+            if idempotency_key.startswith("schedule:diagnosis-followup:"):
+                prefix, _, day = idempotency_key.rsplit(":", 2)
+                for job in self.jobs.values():
+                    other = job["idempotency_key"]
+                    if (other.startswith(prefix + ":") and other.endswith(":" + day)
+                            and (other != idempotency_key or job["actor_id"] != actor_id)):
+                        raise ControlError("binding_mismatch", "diagnosis_followup_identity")
             existing = next(
                 (j for j in self.jobs.values() if j["idempotency_key"] == idempotency_key), None
             )

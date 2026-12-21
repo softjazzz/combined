@@ -60,6 +60,82 @@ def conflict(previous, incoming):
     return "diag_unknown"
 
 
+def relation(p):
+    return p["diagnosis_type"], p["MainDiag_Flag"]
+
+
+def changes_group(old, new):
+    if old is None:
+        return new["MainDiag_Flag"] not in (None, "N")
+    return relation(old) != relation(new)
+
+
+def affected(old, incoming):
+    return {
+        tuple(p[f] for f in ("institute_id", "patient_id", "visit_id"))
+        for k, p in incoming.items()
+        if changes_group(old.get(k), p)
+    }
+
+
+def related_holds(old, incoming, blocked):
+    """仅比较同次住院、相同原始类别。绝不按住院强制唯一，也不替源端修复历史异常。"""
+    changes = defaultdict(dict)
+    for k, p in incoming.items():
+        if changes_group(old.get(k), p):
+            changes[visit(p)][k] = p
+    previous = defaultdict(Counter)
+    for p in old.values():
+        if p["MainDiag_Flag"] == "Y":
+            previous[visit(p)][p["diagnosis_type"]] += 1
+    held = set()
+    for v, entries in changes.items():
+        counts = previous[v].copy()
+        moved = set()
+        invalid = v in blocked
+        touched = set()
+        for k, p in entries.items():
+            before = old.get(k)
+            kind, flag = relation(p)
+            if before:
+                group, was = relation(before)
+                if was == "Y":
+                    counts[group] -= 1
+                    touched.add(group)
+                if flag == "Y" and was != "Y" and kind == group and not previous[v][kind]:
+                    # 已有非主单独升主，不能假定历史主诊断已消失。
+                    invalid = True
+                if was == "Y" and flag == "N" and group != kind:
+                    moved.add((group, kind))
+            if flag == "Y":
+                counts[kind] += 1
+                touched.add(kind)
+        # 两条同组文书一起转类并交换主次，目标必须只有一个主键标志。
+        transferred = {
+            old[k]["diagnosis_type"]
+            for k, p in entries.items()
+            if k in old
+            and old[k]["MainDiag_Flag"] == "N"
+            and p["MainDiag_Flag"] == "Y"
+            and (old[k]["diagnosis_type"], p["diagnosis_type"]) in moved
+            and counts[p["diagnosis_type"]] == 1
+        }
+        for kind in touched:
+            if (
+                counts[kind] > 1
+                or previous[v][kind] > 1
+                or (previous[v][kind] == 1 and not counts[kind] and kind not in transferred)
+            ):
+                invalid = True
+        if invalid:
+            held.update(entries)
+    return held
+
+
+def visit_arrays(cases):
+    return tuple(list(v) for v in zip(*cases, strict=True))
+
+
 class DiagnosisBatch:
     def __init__(self):
         self.groups = defaultdict(dict)
@@ -155,18 +231,27 @@ class DiagnosisBatch:
             for k, group in self.groups.items()
             if k in self.errors
         }
+        incoming = {k: r.payload for k, r in chosen.items()}
+        cases = affected(old, incoming)
+        if repo and cases:
+            # 接口抽取锁仍持有。只需补齐未返回的原主诊断，按住院集合一次查询。
+            with repo._data.cursor() as q:
+                q.execute(
+                    "SELECT r.source_key_hash,r.payload FROM cache_raw.source_record r "
+                    "JOIN unnest(%s::text[],%s::text[],%s::text[]) v(i,p,d) ON "
+                    "(r.payload->>'institute_id',r.payload->>'patient_id',r.payload->>'visit_id')"
+                    "=(v.i,v.p,v.d) WHERE r.interface_name='web.diagnosis' "
+                    "AND r.payload->>'MainDiag_Flag'='Y' FOR UPDATE OF r",
+                    visit_arrays(cases),
+                )
+                old.update(q.fetchall())
+        self.errors.update(dict.fromkeys(related_holds(old, incoming, blocked), "diag_related"))
         added, edited, accepted = set(), set(), []
         for key, r in chosen.items():
             p = r.payload
             case = visit(p)
             before = old.get(key)
-            if case in blocked and (
-                before is None
-                and p["MainDiag_Flag"] not in (None, "N")
-                or before
-                and any(before[f] != p[f] for f in ("MainDiag_Flag", "diagnosis_type"))
-            ):
-                self.errors[key] = "diag_related"
+            if key in self.errors:
                 continue
             if before is None:
                 added.add(case)
@@ -278,17 +363,30 @@ def target_checks(read, target, audit, spec, rows, source, mapping, activation, 
         ):
             invalid.add(key)
     blocked = {visit(r[2]) for r in rows if r[1] in invalid}
+    old = {k: v[0] for k, v in prior.items()}
+    incoming = {r[1]: r[2] for r in rows if r[1] not in invalid}
+    cases = affected(old, incoming)
+    if cases:
+        with target.cursor() as c:
+            c.execute(
+                "SELECT d.institute_id,d.patient_id,d.visit_id,d.diagnosis_id,d.diagnosis_type "
+                "FROM cdm.diagnosis d JOIN unnest(%s::text[],%s::text[],%s::text[]) "
+                "v(institute_id,patient_id,visit_id) USING(institute_id,patient_id,visit_id) "
+                "WHERE d.main_diag_flag='Y' FOR UPDATE OF d",
+                visit_arrays(cases),
+            )
+            for i, p, v, k, kind in c.fetchall():
+                identity = (i, p, v, k)
+                if identity not in index:
+                    old[identity] = dict(
+                        zip(pk, identity, strict=True), diagnosis_type=kind, MainDiag_Flag="Y"
+                    )
+    related = related_holds(old, incoming, blocked)
     held = {}
-    for _, key, p, _, batch, digest, _ in rows:
-        before = prior.get(key)
+    for _, key, _, _, batch, digest, _ in rows:
         if key in invalid:
             reason = "diag_target"
-        elif visit(p) in blocked and (
-            before is None
-            and p["MainDiag_Flag"] not in (None, "N")
-            or before
-            and any(p[k] != before[0][k] for k in ("MainDiag_Flag", "diagnosis_type"))
-        ):
+        elif key in related:
             reason = "diag_related"
         else:
             continue

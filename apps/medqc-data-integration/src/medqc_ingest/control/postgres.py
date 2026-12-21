@@ -141,7 +141,10 @@ class PostgresJobRepository:
                 "partial_day_inventory",
                 "partial_day_recorded",
             }:
-                cursor.execute("SET LOCAL lock_timeout='10s'")
+                if method == "submit" and args[2].startswith("schedule:diagnosis-followup:"):
+                    cursor.execute("SET LOCAL lock_timeout='150ms'")
+                else:
+                    cursor.execute("SET LOCAL lock_timeout='10s'")
                 cursor.execute("SELECT pg_advisory_xact_lock(%s,%s)", _LOCK)
             cursor.execute("SELECT clock_timestamp()")
             now: datetime = cursor.fetchone()[0]
@@ -177,6 +180,11 @@ class PostgresJobRepository:
             schedule_args: tuple[Any, ...] = ()
             if method == "submit":
                 job_where, job_args = "idempotency_key=%s", (args[2],)
+                if args[2].startswith("schedule:diagnosis-followup:"):
+                    # 同一周期与出院日不能因执行身份变化而绕过旧任务预算。
+                    prefix = args[2].rsplit(":", 2)[0]
+                    job_where = "idempotency_key LIKE %s"
+                    job_args = (prefix + ":%:" + args[0]["start_date"],)
             elif method == "enqueue_discharge_roster":
                 job_where = (
                     "record_json->>'source'='schedule' AND "
@@ -379,7 +387,10 @@ class PostgresJobRepository:
                 return result
         except ControlError:
             raise
-        except Exception:
+        except Exception as exc:
+            if (method == "submit" and args[2].startswith("schedule:diagnosis-followup:")
+                    and getattr(exc, "pgcode", None) in {"55P03", "40001", "40P01"}):
+                raise ControlError("diagnosis_submit_busy", "control.submit", 503) from None
             raise ControlError("storage_unavailable", "control.repository", 503) from None
 
     def submit(
