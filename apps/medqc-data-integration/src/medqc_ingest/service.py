@@ -202,12 +202,31 @@ class ExtractService:
                     spec.name == "web.surgery_safecheck_record" and spec.publish
                     and "surgeon_statement" in spec.publish.required_columns
                 )
-                if safecheck or "source_revision" in spec.source_columns:
+                if "source_revision" in spec.source_columns:
                     # 在数据事务内提前验证，错误版本不得取代当前 raw 或推进水位。
                     for record in records:
                         project_record(spec,record.payload,window_start)
                 tracker.extend(record.source_key_hash for record in records)
                 counts["fetched"] += len(records)
+                if safecheck:
+                    # 键唯一性检查覆盖被隔离的行，投影合同错误仍抛出。
+                    accepted = []
+                    for record in records:
+                        try:
+                            project_record(spec, record.payload, window_start)
+                        except IngestError as exc:
+                            if exc.kind != ErrorKind.KEY or exc.location != "safecheck_status":
+                                raise
+                            if repository is not None and batch_id is not None:
+                                repository.record_review(
+                                    batch_id, spec.name, record.source_key_hash,
+                                    record.row_hash, exc.location, 1,
+                                )
+                            for name in ("review_keys", "review_rows"):
+                                counts[name] = counts.get(name, 0) + 1
+                        else:
+                            accepted.append(record)
+                    records = accepted
                 if repository is not None and batch_id is not None:
                     part = repository.upsert_raw(
                         spec.name,
@@ -218,6 +237,10 @@ class ExtractService:
                         window_end,
                         **({"safecheck": True} if safecheck else {}),
                     )
+                    if safecheck:
+                        for name in ("review_keys", "review_rows"):
+                            if part.get(name):
+                                counts[name] = counts.get(name, 0) + int(part[name])
                     for reason in ORDER_REVIEWS:
                         if part.get(reason):
                             if mode is not RunMode.REPLAY:
@@ -258,7 +281,10 @@ class ExtractService:
                                 counts[name] = counts.get(name, 0) + int(part[name])
 
             if repository is not None and batch_id is not None:
-                if mode.advances_checkpoint:
+                # 日批按日期回放；连续增量遇待核保留原窗口，不能跳过未解决的键。
+                if mode.advances_checkpoint and not (
+                    spec.name == "web.surgery_safecheck_record" and counts.get("review_rows")
+                ):
                     advanced = repository.advance_checkpoint(
                         spec.name, window_start, window_end, batch_id
                     )

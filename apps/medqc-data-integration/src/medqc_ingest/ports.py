@@ -71,6 +71,9 @@ class IngestRepository(Protocol):
 
     def write_schema(self, interface: str, schema_hash: str, columns: Sequence[str]) -> None: ...
 
+    def record_review(self, batch_id: int, interface: str, key: str, digest: str,
+                      reason: str, observations: int) -> None: ...
+
     def upsert_raw(
         self,
         interface: str,

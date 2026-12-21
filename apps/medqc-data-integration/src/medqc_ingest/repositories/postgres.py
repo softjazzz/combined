@@ -311,9 +311,20 @@ class PostgresIngestRepository:
                         if safecheck:
                             from medqc_ingest.safecheck import check_update
 
-                            if start < previous_window or existing[key][1] != schema_hash:
-                                raise IngestError(ErrorKind.KEY, "safecheck_window")
-                            check_update(previous_payload, incoming[key])
+                            if existing[key][1] != schema_hash:
+                                raise IngestError(ErrorKind.SCHEMA, "safecheck_schema")
+                            if start < previous_window:
+                                held[key] = "safecheck_window"
+                                continue
+                            try:
+                                check_update(previous_payload, incoming[key])
+                            except IngestError as exc:
+                                if exc.kind != ErrorKind.KEY or exc.location not in {
+                                    "safecheck_status", "safecheck_clock", "safecheck_empty",
+                                    "safecheck_older", "safecheck_same_clock",
+                                }:
+                                    raise
+                                held[key] = exc.location
                         elif interface in ORDERS:
                             if start < previous_window:
                                 reason = "order_older_window"
@@ -346,7 +357,7 @@ class PostgresIngestRepository:
                 for record in records:
                     if record.source_key_hash in held:
                         reason = held[record.source_key_hash]
-                        if self.review_enabled:
+                        if self.review_enabled or safecheck:
                             self.record_review(batch_id, interface, record.source_key_hash,
                                                record.row_hash, reason, 1)
                             counts["review_keys"] = counts.get("review_keys", 0) + 1

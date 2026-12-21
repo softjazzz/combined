@@ -48,7 +48,10 @@ def validate(payload):
 def check_update(old, new):
     validate(old)
     before, after = (_clock(r, "last_modified_datetime") for r in (old, new))
-    if not before or not after or after <= before:
+    if not before or not after:
         raise IngestError(ErrorKind.KEY, "safecheck_clock")
+    if after <= before:
+        reason = "safecheck_older" if after < before else "safecheck_same_clock"
+        raise IngestError(ErrorKind.KEY, reason)
     if any((old[k] or "").strip() and not (new[k] or "").strip() for k in FIELDS):
         raise IngestError(ErrorKind.KEY, "safecheck_empty")
