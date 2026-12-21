@@ -24,7 +24,7 @@ from starlette.concurrency import run_in_threadpool
 
 from ..luxian_0609.structured_output import unwrap_complete_json_fence
 from ..patient_panorama_cache import PatientPanoramaCache, build_panorama_cache_key
-from .model import CORE_LAB_METRICS, BriefContext, Fact, stamp
+from .model import CORE_LAB_METRICS, BriefContext, Fact, canonical_lab_metric, stamp
 from .ranker import filter_clinical_orders
 from .render import render_fact_text, render_source
 from .sources import Row, hospital_now
@@ -557,6 +557,17 @@ _METRIC_FAMILY_EXPANSION: dict[str, frozenset[str]] = {
 }
 
 
+_PREFIX_DELIMITERS = frozenset(" \t\r\n，,。；;：:（）()[]【】、")
+
+
+def _match_exact_alias_metric(token: str) -> str | None:
+    lowered = token.lower()
+    for code, aliases in _METRIC_ALIASES:
+        if lowered in aliases:
+            return code
+    return None
+
+
 def _extract_metrics_from_text(segment: str) -> set[str]:
     lowered = segment.lower()
     found: set[str] = set()
@@ -578,6 +589,67 @@ def _extract_metrics_from_text(segment: str) -> set[str]:
     return found
 
 
+def _trailing_numeric_pair(segment: str) -> tuple[re.Match[str], str] | None:
+    """仅当数值前后对（含可选单位）紧贴片段右边界时返回该匹配及其前文。"""
+    tail = segment.rstrip()
+    matches = list(_NUMERIC_PAIR_RE.finditer(tail))
+    if not matches:
+        return None
+    last = matches[-1]
+    after = tail[last.end() :].strip()
+    if not after or all(ch.isascii() and (ch.isalpha() or ch in "%/·^-") or ch in "μµ" for ch in after):
+        return last, tail[: last.start()]
+    return None
+
+
+def _trailing_claim_metric(
+    local_prefix: str,
+    structured_labs: Sequence[tuple[str, str, float, float, str, str]] = (),
+    *,
+    strip_from_chars: bool = False,
+) -> str | None:
+    """仅识别紧邻陈述/数值右边界的唯一明确指标，避免前缀中其他指标跨越中间文本被误绑。"""
+    tail = local_prefix.rstrip()
+    if strip_from_chars:
+        tail = tail.rstrip("由从").rstrip()
+    else:
+        trailing_pair = _trailing_numeric_pair(tail)
+        if trailing_pair is not None:
+            tail = trailing_pair[1].rstrip().rstrip("由从").rstrip()
+    if not tail:
+        return None
+
+    cut = max((tail.rfind(ch) for ch in _PREFIX_DELIMITERS), default=-1)
+    token = tail[cut + 1 :].strip()
+    if not token:
+        return None
+
+    # 1) 完整项目名（或去“测定”简称）精确相等时直达结构化权威 metric，严禁子串匹配
+    for auth_metric, disp, *_ in structured_labs:
+        short_disp = _short_item_label(disp, max_len=24)
+        if token == disp or (short_disp and token == short_disp):
+            return auth_metric
+
+    # 2) 整词匹配已知临床别名，防止“糖化血红蛋白”命中“血红蛋白”、“CRP升高且尿量”命中“CRP”
+    exact = _match_exact_alias_metric(token)
+    if exact:
+        return exact
+
+    # 3) 紧贴右边界的 ASCII 指标缩写（如“且ALT”中紧邻“翻倍”的 ALT），委托权威 canonical_lab_metric
+    ascii_matches = list(_ASCII_METRIC_RE.finditer(token))
+    if ascii_matches and ascii_matches[-1].end() == len(token):
+        tok = ascii_matches[-1].group(0)
+        tok_upper = tok.upper()
+        if tok_upper not in _IGNORED_UNIT_TOKENS:
+            alias_hit = _match_exact_alias_metric(tok)
+            if alias_hit:
+                return alias_hit
+            canon = canonical_lab_metric("", tok).strip().upper()
+            return canon or tok_upper
+
+    return None
+
+
 def _expand_metric_targets(targets: set[str], available_specific: set[str] | None = None) -> set[str]:
     expanded: set[str] = set()
     for code in targets:
@@ -591,12 +663,11 @@ def _expand_metric_targets(targets: set[str], available_specific: set[str] | Non
 
 
 def _extract_attributed_pairs(text_block: str) -> list[tuple[set[str], float, float, str, str]]:
-    """逐分句提取数值前后对，并就近归属到对应指标，防止同句多指标互相串扰。"""
+    """逐分句提取数值前后对，并仅归属给紧邻该数值对前的明确指标，防止跨指标串扰。"""
     results: list[tuple[set[str], float, float, str, str]] = []
     for clause in _CLAUSE_SPLIT_RE.split(text_block):
         if not clause or _CLAUSE_SPLIT_RE.fullmatch(clause):
             continue
-        clause_metrics = _extract_metrics_from_text(clause)
         prev_end = 0
         for match in _NUMERIC_PAIR_RE.finditer(clause):
             prev_s = match.group(1) or match.group(3) or ""
@@ -607,7 +678,12 @@ def _extract_attributed_pairs(text_block: str) -> list[tuple[set[str], float, fl
                 prev_end = match.end()
                 continue
             local_prefix = clause[prev_end : match.start()]
-            pair_metrics = _extract_metrics_from_text(local_prefix) or clause_metrics
+            metric = _trailing_claim_metric(local_prefix, strip_from_chars=True)
+            if metric:
+                pair_metrics = {metric}
+            else:
+                raw_subject = local_prefix.rstrip().rstrip("由从").strip()
+                pair_metrics = {f"__RAW__:{raw_subject}"} if raw_subject else set()
             results.append((pair_metrics, prev_v, curr_v, prev_s, curr_s))
             prev_end = match.end()
     return results
@@ -634,41 +710,30 @@ def _objective_change_phrase(
 
 def _match_structured_for_single_metric(
     metric_codes: set[str],
-    claim_prefix: str,
-    structured_labs: Sequence[tuple[set[str], str, float, float, str, str]],
+    structured_labs: Sequence[tuple[str, str, float, float, str, str]],
 ) -> list[tuple[float, float, str, str]]:
-    """仅当陈述明确命中检验指标代码或项目名时返回对应结构化前后值，严禁未知指标借用其他检验。"""
-    if metric_codes:
-        return [
-            (pv, cv, ps, cs)
-            for ms, _disp, pv, cv, ps, cs in structured_labs
-            if ms & metric_codes
-        ]
-    # 未在标准别名表命中时，仅允许与检验项目真实简称精确子串匹配（如“铁蛋白”命中“血清铁蛋白”），不因只有 1 条记录而强绑
-    prefix_clean = re.sub(r"[\s，,。；;：:（）()、且并及和与均都双双较前]+", "", claim_prefix)
-    if len(prefix_clean) < 2:
+    """严格按权威结构化 metric 匹配前后值，严禁从展示名子串扩大身份或借用其他检验。"""
+    if not metric_codes:
         return []
-    hits: list[tuple[float, float, str, str]] = []
-    for _ms, disp, pv, cv, ps, cs in structured_labs:
-        short_disp = _short_item_label(disp, max_len=24)
-        if short_disp and len(short_disp) >= 2 and short_disp in prefix_clean:
-            hits.append((pv, cv, ps, cs))
-    return hits
+    return [
+        (pv, cv, ps, cs)
+        for auth_metric, _disp, pv, cv, ps, cs in structured_labs
+        if auth_metric in metric_codes
+    ]
 
 
 def _resolve_metric_pairs(
     raw_target: str,
-    claim_prefix: str,
-    structured_labs: Sequence[tuple[set[str], str, float, float, str, str]],
+    structured_labs: Sequence[tuple[str, str, float, float, str, str]],
     text_pairs: Sequence[tuple[set[str], float, float, str, str]],
     text_specific_metrics: set[str],
     *,
     allow_unlabeled_fallback: bool = True,
 ) -> list[tuple[float, float, str, str]]:
-    """为单个已识别指标查找对应前后数值对：结构化检验优先，其次同指标文本前后值。"""
+    """为单个已识别指标查找对应前后数值对：权威结构化检验优先，其次同指标文本前后值。"""
     expanded = _expand_metric_targets({raw_target}, text_specific_metrics)
     if structured_labs:
-        s_hits = _match_structured_for_single_metric(expanded, claim_prefix, structured_labs)
+        s_hits = _match_structured_for_single_metric(expanded, structured_labs)
         if s_hits:
             return s_hits
     if text_pairs:
@@ -691,20 +756,21 @@ def _guard_doubling_claim(
     *reference_texts: str,
     source_entries: Sequence[SourceCatalogEntry] = (),
 ) -> str:
-    """P1 数值一致性护栏：逐条陈述严格按 >=2.0 倍核验“翻倍”，禁止未知指标或同分句多指标跨指标串扰。"""
+    """P1 数值一致性护栏：严格按权威 metric 与紧邻主语核验“翻倍”，归属不清时统一中性降级。"""
     if "翻倍" not in text:
         return text
 
-    structured_labs: list[tuple[set[str], str, float, float, str, str]] = []
+    structured_labs: list[tuple[str, str, float, float, str, str]] = []
     for entry in source_entries:
         if entry.category != "lab" or entry.previous_num is None or entry.current_num is None:
             continue
-        metrics = _extract_metrics_from_text(entry.display_name)
-        if entry.metric:
-            metrics.add(entry.metric.upper())
+        # 严格以权威结构化 metric 为唯一身份；仅当缺失时委托 canonical_lab_metric，绝不按展示名子串扩权
+        auth_metric = entry.metric.strip() or canonical_lab_metric("", entry.display_name).strip()
+        if not auth_metric:
+            continue
         prev_s = entry.previous_raw or f"{entry.previous_num:g}"
         curr_s = entry.current_raw or f"{entry.current_num:g}"
-        structured_labs.append((metrics, entry.display_name, entry.previous_num, entry.current_num, prev_s, curr_s))
+        structured_labs.append((auth_metric.upper(), entry.display_name, entry.previous_num, entry.current_num, prev_s, curr_s))
 
     text_pairs: list[tuple[set[str], float, float, str, str]] = []
     for block in (text, *reference_texts):
@@ -724,18 +790,18 @@ def _guard_doubling_claim(
         for match in _DOUBLING_TOKEN_RE.finditer(part):
             local_prefix = part[cursor : match.start()]
             token_text = match.group(0)
-            raw_targets = _extract_metrics_from_text(local_prefix)
             has_plural_quantifier = any(q in token_text for q in ("均", "都", "双双"))
+            trailing_metric = _trailing_claim_metric(local_prefix, structured_labs)
+            prefix_metrics = _extract_metrics_from_text(local_prefix)
 
-            # 场景 A：单个“翻倍”陈述涵盖多个指标（含“均/都/双双翻倍”），必须逐项全部达到 >=2.0 倍才放行；
-            # 若存在未识别指标或任一项未达 2 倍，统一降级为“变化（数值待核对）”，严禁把某一项的数值注入整句。
-            if len(raw_targets) > 1 or has_plural_quantifier:
-                all_verified_doubled = len(raw_targets) >= 2
+            # 场景 A：多指标合称（含“均/都/双双翻倍”或前缀出现多个不同指标如“CRP与ALT翻倍”），
+            # 须末尾主语可识别且所有列举指标各自达到 >=2.0 倍才放行，否则统一中性降级，严禁注入单一指标数值。
+            if has_plural_quantifier or len(prefix_metrics) > 1:
+                all_verified_doubled = bool(trailing_metric) and len(prefix_metrics) >= 2
                 if all_verified_doubled:
-                    for raw_code in sorted(raw_targets):
+                    for raw_code in sorted(prefix_metrics):
                         per_pairs = _resolve_metric_pairs(
                             raw_code,
-                            local_prefix,
                             structured_labs,
                             text_pairs,
                             text_specific_metrics,
@@ -749,20 +815,24 @@ def _guard_doubling_claim(
                 cursor = match.end()
                 continue
 
-            # 场景 B：单个明确指标（如“CRP翻倍”或“CRP翻倍且ALT翻倍”中的每一半）
-            if len(raw_targets) == 1:
-                raw_code = next(iter(raw_targets))
+            # 场景 B：紧邻“翻倍”的唯一明确主语（如“CRP翻倍”“且ALT翻倍”“CRP 52.9→91.6 翻倍”）
+            if trailing_metric:
                 matched = _resolve_metric_pairs(
-                    raw_code, local_prefix, structured_labs, text_pairs, text_specific_metrics
+                    trailing_metric, structured_labs, text_pairs, text_specific_metrics
                 )
             else:
-                # 场景 C：未知指标（如“尿量翻倍”），仅允许同陈述局部前缀内自带数值对，或精确项目名命中，
-                # 严禁因结构化检验恰好只有 1 条或参考文本存在其他指标数值而跨指标绑定。
-                matched = _match_structured_for_single_metric(set(), local_prefix, structured_labs)
-                if not matched:
-                    local_pairs = _extract_attributed_pairs(local_prefix)
-                    if local_pairs:
-                        matched = [(pv, cv, ps, cs) for _, pv, cv, ps, cs in local_pairs]
+                # 场景 C：无明确紧邻主语（如“尿量翻倍”“CRP升高且尿量翻倍”），仅允许紧贴“翻倍”前的内联数值对，
+                # 严禁从句首其他指标或结构化来源借用数值。
+                matched = []
+                trailing_pair = _trailing_numeric_pair(local_prefix)
+                if trailing_pair is not None:
+                    pair_match = trailing_pair[0]
+                    prev_s = pair_match.group(1) or pair_match.group(3) or ""
+                    curr_s = pair_match.group(2) or pair_match.group(4) or ""
+                    try:
+                        matched = [(float(prev_s), float(curr_s), prev_s, curr_s)]
+                    except ValueError:
+                        matched = []
 
             rebuilt.append(local_prefix)
             if matched:

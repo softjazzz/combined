@@ -856,3 +856,50 @@ def test_recovered_lab_trend_guard_and_other_consumable_filter():
     )
     assert verified["clinical_changes"][0]["trend"] == "改善"
     assert verified["clinical_changes"][1]["trend"] == "加重"
+
+
+@pytest.mark.parametrize(
+    "code,name,unit,old,new,claim,expect_numeric_rewrite",
+    [
+        ("CRP", "C反应蛋白", "mg/L", "100", "195", "CRP翻倍", True),
+        ("CRP", "C反应蛋白", "mg/L", "100", "195", "尿量翻倍", False),
+        ("CRP", "C反应蛋白", "mg/L", "100", "195", "CRP升高，尿量翻倍", False),
+        ("CRP", "C反应蛋白", "mg/L", "100", "195", "CRP升高且尿量翻倍", False),
+        ("HBA1C", "糖化血红蛋白", "%", "6.3", "8.5", "血红蛋白翻倍", False),
+        ("PDW", "血小板分布宽度", "fL", "12", "14", "血小板翻倍", False),
+    ],
+)
+def test_end_to_end_doubling_guard_never_injects_cross_metric_or_substring_values(
+    ai_case_rows, code, name, unit, old, new, claim, expect_numeric_rewrite
+):
+    """WARD-ROUND-NUMERIC-FIX-01 端到端永久回归（build_brief_context -> build_ai_source_pack -> verify_ai_briefing）。"""
+    ai_case_rows["labtest_item_report"] = [
+        _lab(
+            day,
+            val,
+            document_id=f"syn-{day}",
+            test_id=f"T{day}",
+            item_name=name,
+            item_code=code,
+            unit=unit,
+            abnormal_indicator="H",
+            specimen="血清" if code == "CRP" else "全血",
+        )
+        for day, val in ((2, old), (3, new))
+    ]
+    _, catalog = build_ai_source_pack(_ctx())
+    labs = [(sid, entry) for sid, entry in catalog.items() if entry.category == "lab"]
+    assert len(labs) == 1
+    sid, src = labs[0]
+    assert src.previous_num == float(old) and src.current_num == float(new)
+
+    raw = {"clinical_problems": [{"title": "变化核对", "current_situation": claim, "source_ids": [sid]}]}
+    verified, _ = verify_ai_briefing(raw, catalog)
+    text = verified["clinical_problems"][0]["current_situation"]
+
+    assert "翻倍" not in text
+    if expect_numeric_rewrite:
+        assert old in text and new in text
+    else:
+        assert old not in text and new not in text
+        assert "变化（数值待核对）" in text
