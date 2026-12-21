@@ -253,6 +253,9 @@ def run_worker(config_path: Path, *, once: bool = False) -> int:
     files = DailyFiles.from_file(settings.bindings_file)
     if files is not None:
         scheduler = DailyFollowups(scheduler, services.repository, files)
+    from medqc_ingest.control.diagnosis_followup import configured
+
+    scheduler = configured(scheduler, services)
     supervisor = WorkerSupervisor(
         services.repository,
         start,

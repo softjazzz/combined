@@ -194,7 +194,8 @@ class PostgresJobRepository:
                     "AND (record_json->>'attempt_count')::int<="
                     "COALESCE((record_json->'retry_policy'->>'limit')::int,0) "
                     "AND NOT COALESCE((record_json->>'cancel_requested')::boolean,false)) "
-                    "ORDER BY created_at,job_id LIMIT 1)"
+                    "ORDER BY starts_with(idempotency_key,'schedule:diagnosis-followup:'),"
+                    "created_at,job_id LIMIT 1)"
                 )
                 job_args = (args[2] if len(args) > 2 else 2,)
             elif method == "list_jobs":

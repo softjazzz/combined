@@ -17,6 +17,7 @@ from uuid import UUID, uuid4
 from medqc_ingest.config import source_zone
 from medqc_ingest.control.models import ControlError
 from medqc_ingest.control.senior_counts import SENIOR_COUNTS
+from medqc_ingest.diagnosis import COUNTS as DIAG_COUNTS
 from medqc_ingest.supply_versions import ORDER_REVIEWS, REVIEW_COUNTS
 
 ACTIVE = frozenset({"running", "recovery_required"})
@@ -187,7 +188,7 @@ def safe_result(value: Mapping[str, Any] | None) -> dict[str, Any]:
                 "daily_binding_conflicts",
                 "daily_binding_missing",
                 "daily_withdrawn",
-                *ORDER_REVIEWS, *REVIEW_COUNTS,
+                *ORDER_REVIEWS, *REVIEW_COUNTS, *DIAG_COUNTS,
                 "daily_excluded",
                 "daily_pending_review",
                 "periop_conflicts",
@@ -750,7 +751,8 @@ class MemoryJobRepository:
                     self._event("automatic_retry_due", job_id=candidate["job_id"])
             queued = sorted(
                 (j for j in self.jobs.values() if j["status"] == "queued"),
-                key=lambda j: (j["created_at"], j["job_id"]),
+                key=lambda j: (j["idempotency_key"].startswith("schedule:diagnosis-followup:"),
+                               j["created_at"], j["job_id"]),
             )
             if not queued:
                 return None

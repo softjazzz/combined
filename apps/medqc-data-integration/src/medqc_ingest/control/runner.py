@@ -9,6 +9,7 @@ from typing import Any, Protocol
 from medqc_ingest.control.error_policy import classify
 from medqc_ingest.control.models import ControlError, SourceLimited
 from medqc_ingest.control.senior_counts import SENIOR_COUNTS
+from medqc_ingest.diagnosis import COUNTS as DIAG_COUNTS
 from medqc_ingest.supply_versions import ORDER_REVIEWS, REVIEW_COUNTS
 
 
@@ -92,7 +93,7 @@ UNIT_COUNTS = frozenset(
         "daily_binding_conflicts",
         "daily_binding_missing",
         "daily_withdrawn",
-        *ORDER_REVIEWS, *REVIEW_COUNTS,
+        *ORDER_REVIEWS, *REVIEW_COUNTS, *DIAG_COUNTS,
         "daily_excluded",
         "daily_pending_review",
         "periop_conflicts",
