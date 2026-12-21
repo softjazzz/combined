@@ -454,8 +454,7 @@ def test_p1_death_codex_three_order_scenarios() -> None:
         ({"discharge_condition": "出院情况：不详"}, {}),
         ({"discharge_condition": "好转", "discharge_order": "出院方式：其他"}, {}),
         ({"discharge_condition": "好转"}, {"discharge_outcome": "其他"}),
-        # 6 类受保护非正常离院/恶化（对应 C01/C05/C07/C08/C10/C12）
-        ({"discharge_condition": "一般", "record_content": "患方要求自动出院。"}, {}),
+        # 5 类受保护非正常离院/恶化（对应 C05/C07/C08/C10/C12；无恶化/放弃治疗的普通自动出院交由受控 LLM 语义核验，绝不走快路径）
         ({"discharge_condition": "危重", "record_content": "家属要求放弃治疗并签字离院。"}, {}),
         ({"discharge_condition": "一般", "record_content": "患者及家属拒绝继续治疗，办理离院。"}, {}),
         ({"discharge_condition": "恶化", "record_content": "建议转上级医院进一步治疗，办理转院。"}, {}),

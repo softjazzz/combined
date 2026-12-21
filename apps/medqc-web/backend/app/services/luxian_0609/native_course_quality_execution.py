@@ -433,6 +433,7 @@ def _typed_course_semantic_documents(
     rule_id: str,
     snapshot: Luxian0609EvidenceSnapshot,
     materials: Luxian0609EvidenceMaterialStore,
+    allow_optional_diagnosis_child_fallback: bool = False,
 ) -> tuple[Mapping[str, Any], _CourseSemanticOutcome | None]:
     """只从同一 evidence session 取得 016/018 裁剪材料。"""
 
@@ -464,7 +465,20 @@ def _typed_course_semantic_documents(
             reason_code="source_query_error",
             executor_type="program",
         )
-    if any(item.query_state.value == "unavailable" for item in ordered_observations):
+    # 01-01-02：当入院记录与通用诊断表未报错/截断，且仅子表 admission_record_diagnosis 不可用时，
+    # 允许继续检查通用 diagnosis 主表或受控 LLM 原文栏目定位，避免在进入已有回退前提前返回。
+    skip_unavailable_child = (
+        rule_id == "LX0609-01-01-02"
+        and allow_optional_diagnosis_child_fallback
+        and observations["admission_record"].query_state.value == "available"
+        and observations["diagnosis"].query_state.value in {"available", "empty"}
+        and observations["admission_record_diagnosis"].query_state.value == "unavailable"
+    )
+    if any(
+        item.query_state.value == "unavailable"
+        and not (skip_unavailable_child and item.source_key == "admission_record_diagnosis")
+        for item in ordered_observations
+    ):
         return {}, _CourseSemanticOutcome(
             rule_id=rule_id,
             status="data_gap",
@@ -479,10 +493,12 @@ def _typed_course_semantic_documents(
             executor_type="program",
         )
     try:
-        documents = {
-            source_key: [dict(row) for row in materials.rows(source_key)]
-            for source_key in required_sources
-        }
+        documents = {}
+        for source_key in required_sources:
+            if skip_unavailable_child and source_key == "admission_record_diagnosis":
+                documents[source_key] = []
+            else:
+                documents[source_key] = [dict(row) for row in materials.rows(source_key)]
     except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
         return {}, _CourseSemanticOutcome(
             rule_id=rule_id,
@@ -526,7 +542,16 @@ def _course_semantic_decision(
     observations = tuple(
         item for item in snapshot.observations if item.source_key in required_sources
     )
-    refs = tuple(item.snapshot_ref.removeprefix("sha256:") for item in observations)
+    refs = tuple(
+        item.snapshot_ref.removeprefix("sha256:")
+        for item in observations
+        if not (
+            outcome.rule_id == "LX0609-01-01-02"
+            and item.source_key == "admission_record_diagnosis"
+            and item.query_state.value == "unavailable"
+            and outcome.status in {"compliant", "non_compliant"}
+        )
+    )
     if outcome.status == "compliant":
         dimensions = (*DecisionDimensions.SATISFIED, "requirement_satisfied")
     elif outcome.status == "non_compliant":
@@ -623,7 +648,10 @@ def _lx018_frozen_diagnosis_parent(
     parent_ref, parent = parents[0]
     if not _clean(parent.get("document_id")):
         return ""
-    child_rows = materials.rows(child_source)
+    try:
+        child_rows = materials.rows(child_source)
+    except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
+        return ""
     if not matches_document_diagnoses(child_source, parent, child_rows):
         # 已落表的结构化诊断带有自己的主键，不能要求它等于从正文派生的行。
         # 仅接受本次副本中每一行均明确归属唯一入院文书的结构化诊断。
@@ -859,10 +887,34 @@ async def execute_luxian_0609_native_course_quality_rules(
         if rule_id in {"LX0609-12-01-01", "LX0609-01-01-02"} and rule_id in typed_requested:
             assert evidence_snapshot is not None
             assert evidence_materials is not None
+            allow_diag_fallback = False
+            if rule_id == "LX0609-01-01-02":
+                diag_obs = next(
+                    (o for o in evidence_snapshot.observations if o.source_key == "diagnosis"),
+                    None,
+                )
+                adm_obs = next(
+                    (o for o in evidence_snapshot.observations if o.source_key == "admission_record"),
+                    None,
+                )
+                has_generic_diag = bool(
+                    diag_obs is not None
+                    and diag_obs.query_state.value == "available"
+                    and (getattr(diag_obs, "record_count", 0) or 0) > 0
+                )
+                allow_diag_fallback = bool(
+                    has_generic_diag
+                    or (
+                        llm_client is not None
+                        and adm_obs is not None
+                        and adm_obs.query_state.value == "available"
+                    )
+                )
             typed_documents, terminal_outcome = _typed_course_semantic_documents(
                 rule_id=rule_id,
                 snapshot=evidence_snapshot,
                 materials=evidence_materials,
+                allow_optional_diagnosis_child_fallback=allow_diag_fallback,
             )
             if terminal_outcome is not None:
                 emit_course_semantic(terminal_outcome)
@@ -897,6 +949,67 @@ async def execute_luxian_0609_native_course_quality_rules(
                     return
             if rule_id == "LX0609-12-01-01":
                 copy_coverage = _rule_016_copy_coverage(typed_documents)
+                # P0-1 受控 LLM 原文栏目定位兜底：仅当结构化与确定性提取均无法形成有效比较对、
+                # 且两篇授权文书正文均完整可用时触发；LLM 只负责定位原文，正式复制判定算法完全不变。
+                if copy_coverage is None and llm_client is not None:
+                    from .llm_section_locator import locate_document_section_via_llm
+
+                    adm_pairs = evidence_materials.document_rows("admission_record", snapshot=evidence_snapshot)
+                    fc_pairs = evidence_materials.document_rows("first_course_record", snapshot=evidence_snapshot)
+                    adm_usable, adm_issue = usable_documents(row for _, row in adm_pairs)
+                    fc_usable, fc_issue = usable_documents(row for _, row in fc_pairs)
+                    if not adm_issue and not fc_issue and len(adm_usable) == 1 and len(fc_usable) == 1:
+                        adm_ref, adm_row = next((ref, row) for ref, row in adm_pairs if row is adm_usable[0])
+                        fc_ref, fc_row = next((ref, row) for ref, row in fc_pairs if row is fc_usable[0])
+                        adm_hpi = _clean(adm_row.get("history_of_present_illness"))
+                        fc_char = _clean(fc_row.get("case_characteristic"))
+                        llm_used_016 = False
+                        if not adm_hpi and isinstance(adm_row.get("record_content"), str) and adm_row["record_content"].strip():
+                            loc_adm = await locate_document_section_via_llm(
+                                snapshot_hash=evidence_snapshot.snapshot_hash,
+                                source_key="admission_record",
+                                document_id=_clean(adm_row.get("document_id")),
+                                record_content=adm_row["record_content"],
+                                section_label="现病史",
+                                llm_client=llm_client,
+                                allowed_scope_tag="LX0609-12-01-01",
+                            )
+                            llm_call_count += loc_adm.llm_call_count
+                            prompt_tokens += loc_adm.prompt_tokens
+                            completion_tokens += loc_adm.completion_tokens
+                            total_tokens += loc_adm.total_tokens
+                            api_time += loc_adm.api_time
+                            if loc_adm.llm_call_count > 0 or loc_adm.from_cache:
+                                llm_used_016 = True
+                            if loc_adm.status == "found":
+                                adm_hpi = loc_adm.section_text
+                        if not fc_char and isinstance(fc_row.get("record_content"), str) and fc_row["record_content"].strip():
+                            loc_fc = await locate_document_section_via_llm(
+                                snapshot_hash=evidence_snapshot.snapshot_hash,
+                                source_key="first_course_record",
+                                document_id=_clean(fc_row.get("document_id")),
+                                record_content=fc_row["record_content"],
+                                section_label="病例特点",
+                                llm_client=llm_client,
+                                allowed_scope_tag="LX0609-12-01-01",
+                            )
+                            llm_call_count += loc_fc.llm_call_count
+                            prompt_tokens += loc_fc.prompt_tokens
+                            completion_tokens += loc_fc.completion_tokens
+                            total_tokens += loc_fc.total_tokens
+                            api_time += loc_fc.api_time
+                            if loc_fc.llm_call_count > 0 or loc_fc.from_cache:
+                                llm_used_016 = True
+                            if loc_fc.status == "found":
+                                fc_char = loc_fc.section_text
+                        if adm_hpi and fc_char:
+                            typed_documents = {
+                                "admission_record": [{**dict(adm_row), "history_of_present_illness": adm_hpi}],
+                                "first_course_record": [{**dict(fc_row), "case_characteristic": fc_char}],
+                            }
+                            copy_document_refs = (adm_ref, fc_ref)
+                            copy_coverage = _rule_016_copy_coverage(typed_documents)
+                        _ = llm_used_016
                 if copy_coverage is not None:
                     exact_copy = copy_coverage >= _RULE_016_EXACT_MATCH
                     emit_course_semantic(
@@ -929,6 +1042,124 @@ async def execute_luxian_0609_native_course_quality_rules(
                 )
                 return
             if rule_id == "LX0609-01-01-02":
+                # P0-1 受控 LLM 原文栏目定位兜底：仅在结构化与确定性栏目提取均缺失、
+                # 且原文确实存在非嵌套非常规排版候选（非空栏目、非外院摘录嵌套、非根本未书写该栏目）时触发。
+                if llm_client is not None and len(typed_documents.get("admission_record") or ()) == 1:
+                    adm_row = typed_documents["admission_record"][0]
+                    adm_body = adm_row.get("record_content")
+                    if isinstance(adm_body, str) and adm_body.strip():
+                        from .llm_section_locator import locate_document_section_via_llm
+                        from .course_quality.rule_018 import (
+                            _lx018_complaint_text,
+                            _lx018_primary_diagnosis_resolution,
+                        )
+                        from .cache_document_source_adapter import (
+                            _NUMBERED,
+                            explicit_sections as _explicit_sections,
+                        )
+
+                        det_sections = _explicit_sections(adm_body)
+                        det_labels = {lbl for lbl, _ in det_sections}
+                        has_foreign_wrapper = bool(
+                            re.search(
+                                r"(?:外院病历摘录|外院记录|引述外院|既往参考)\s*[:：]",
+                                adm_body,
+                            )
+                        )
+                        has_struct_cc = bool(_clean(adm_row.get("chief_complaint") or adm_row.get("complaint")))
+                        should_locate_cc = (
+                            not has_struct_cc
+                            and not _lx018_complaint_text(typed_documents)
+                            and "主诉" not in det_labels
+                            and not has_foreign_wrapper
+                            and bool(re.search(r"主\s*诉", adm_body))
+                            and not bool(re.search(r"[“\"「（(][^”\"」）)\r\n]{0,6}主\s*诉", adm_body))
+                        )
+                        if should_locate_cc:
+                            loc_cc = await locate_document_section_via_llm(
+                                snapshot_hash=evidence_snapshot.snapshot_hash,
+                                source_key="admission_record",
+                                document_id=_clean(adm_row.get("document_id")),
+                                record_content=adm_body,
+                                section_label="主诉",
+                                llm_client=llm_client,
+                                allowed_scope_tag="LX0609-01-01-02",
+                            )
+                            llm_call_count += loc_cc.llm_call_count
+                            prompt_tokens += loc_cc.prompt_tokens
+                            completion_tokens += loc_cc.completion_tokens
+                            total_tokens += loc_cc.total_tokens
+                            api_time += loc_cc.api_time
+                            if loc_cc.status == "found" and loc_cc.section_text.strip():
+                                cleaned_cc = _clean(loc_cc.section_text).rstrip("。；;").strip()
+                                if cleaned_cc:
+                                    typed_documents = {
+                                        **typed_documents,
+                                        "admission_record": [{**dict(adm_row), "chief_complaint": cleaned_cc}],
+                                    }
+                                    adm_row = typed_documents["admission_record"][0]
+
+                        diag_state, _ = _lx018_primary_diagnosis_resolution(typed_documents)
+                        should_locate_diag = (
+                            diag_state == "missing"
+                            and not ({"初步诊断", "入院诊断"} & det_labels)
+                            and not has_foreign_wrapper
+                            and bool(re.search(r"(?:初\s*步\s*诊\s*断|入\s*院\s*诊\s*断)", adm_body))
+                        )
+                        if should_locate_diag:
+                            loc_diag = await locate_document_section_via_llm(
+                                snapshot_hash=evidence_snapshot.snapshot_hash,
+                                source_key="admission_record",
+                                document_id=_clean(adm_row.get("document_id")),
+                                record_content=adm_body,
+                                section_label="初步诊断",
+                                llm_client=llm_client,
+                                allowed_scope_tag="LX0609-01-01-02",
+                            )
+                            llm_call_count += loc_diag.llm_call_count
+                            prompt_tokens += loc_diag.prompt_tokens
+                            completion_tokens += loc_diag.completion_tokens
+                            total_tokens += loc_diag.total_tokens
+                            api_time += loc_diag.api_time
+                            if loc_diag.status == "found" and loc_diag.section_text.strip():
+                                raw_diag = loc_diag.section_text.strip()
+                                positions = list(_NUMBERED.finditer(raw_diag))
+                                if positions and not raw_diag[: positions[0].start()].strip():
+                                    parsed_items = [
+                                        (
+                                            m["number"],
+                                            raw_diag[
+                                                m.end() : positions[i + 1].start()
+                                                if i + 1 < len(positions)
+                                                else None
+                                            ].strip(),
+                                        )
+                                        for i, m in enumerate(positions)
+                                    ]
+                                else:
+                                    parsed_items = [
+                                        (None, part.strip())
+                                        for part in re.split(r"[\r\n；;]+", raw_diag)
+                                        if part.strip()
+                                    ]
+                                derived_rows = [
+                                    {
+                                        "document_id": _clean(adm_row.get("document_id")),
+                                        "diagnosis_type": "初步诊断",
+                                        "diagnosis_name": name,
+                                        "source_table": "admission_record",
+                                        **({"diagnosis_no": num} if num is not None else {}),
+                                        "source_field": "record_content",
+                                        "source_section": "初步诊断",
+                                    }
+                                    for num, name in parsed_items
+                                    if name
+                                ]
+                                if derived_rows:
+                                    typed_documents = {
+                                        **typed_documents,
+                                        "admission_record_diagnosis": derived_rows,
+                                    }
                 terminal_outcome = _lx018_pre_model_outcome(typed_documents)
                 if terminal_outcome is not None:
                     emit_course_semantic(terminal_outcome)

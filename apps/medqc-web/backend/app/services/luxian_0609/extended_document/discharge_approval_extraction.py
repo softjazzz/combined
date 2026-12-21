@@ -231,6 +231,73 @@ def has_affirmative_discharge_disposition(
     return False
 
 
+_NON_EXCLUDED_DISCHARGE_ACTION_RE = re.compile(
+    r"(?:出院|离院)(?!\s*(?:后|医嘱|用药|带药|指导|注意事项|诊断|随访|复查|指征|条件|标准))"
+    r"|(?:出院手续|离院手续|回家休养)"
+)
+
+
+def _has_grounded_non_excluded_discharge_evidence(
+    text: str, *, senior_document_context: bool = False
+) -> bool:
+    """在二次语义复核仍确认 approved+senior 后，核验已落地原文确含非排除出院处置且无否定/条件/非上级主体冲突。
+
+    绝不放行纯查房记录（无出院/离院/回家休养）、纯出院医嘱/出院后随访、否定、条件/待定、下级医师或患方单方意见；
+    同时避免因有限动词正则遗漏（如“给予出院”“嘱出院”“建议出院”“予办出院手续”“可回家休养”）而把真实上级同意强行转为技术失败。
+    """
+    if not text or not text.strip():
+        return False
+    for sentence in _QUOTE_SENTENCE_SPLIT.split(text):
+        cleaned = sentence.strip()
+        if not cleaned or not _NON_EXCLUDED_DISCHARGE_ACTION_RE.search(cleaned):
+            continue
+        if _DISCHARGE_CONDITION_OR_TENTATIVE_GUARD_PATTERN.search(cleaned):
+            continue
+        sentence_has_senior = False
+        sentence_non_senior_speaker = False
+        clauses = _CLAUSE_SPLIT_PATTERN.split(cleaned)
+        for clause_idx, raw_clause in enumerate(clauses):
+            clause = raw_clause.strip()
+            if not clause:
+                continue
+            if clause_idx == 0:
+                first_colons = list(_SPEAKER_COLON_PATTERN.finditer(clause))
+                if first_colons:
+                    speaker_head = clause[: first_colons[-1].start()]
+                    if _prefix_has_unoverridden_non_senior_subject(speaker_head + "："):
+                        sentence_non_senior_speaker = True
+                    elif _SENIOR_SUBJECT_PATTERN.search(speaker_head):
+                        sentence_has_senior = True
+            if _NON_EXCLUDED_DISCHARGE_ACTION_RE.search(clause) and not _DISCHARGE_NEGATION_GUARD_PATTERN.search(clause):
+                for match in _NON_EXCLUDED_DISCHARGE_ACTION_RE.finditer(clause):
+                    local_prefix = clause[: match.start()]
+                    if _prefix_has_unoverridden_non_senior_subject(
+                        local_prefix, full_clause_upto_end=clause[: match.end()]
+                    ):
+                        continue
+                    if sentence_non_senior_speaker and not _SENIOR_SUBJECT_PATTERN.search(local_prefix):
+                        continue
+                    if not (
+                        senior_document_context
+                        or sentence_has_senior
+                        or _SENIOR_SUBJECT_PATTERN.search(local_prefix)
+                    ):
+                        continue
+                    return True
+            if _JUNIOR_PHYSICIAN_SUBJECT_PATTERN.search(clause):
+                last_junior = list(_JUNIOR_PHYSICIAN_SUBJECT_PATTERN.finditer(clause))[-1]
+                if not _SENIOR_SUBJECT_PATTERN.search(clause[last_junior.end() :]):
+                    sentence_non_senior_speaker = True
+                    sentence_has_senior = False
+                    continue
+            if _SENIOR_SUBJECT_PATTERN.search(clause):
+                last_senior = list(_SENIOR_SUBJECT_PATTERN.finditer(clause))[-1]
+                if not _prefix_has_unoverridden_non_senior_subject(clause[last_senior.end() :]):
+                    sentence_has_senior = True
+                    sentence_non_senior_speaker = False
+    return False
+
+
 class DischargeApprovalLLMClient(Protocol):
     async def generate(
         self,
@@ -835,6 +902,17 @@ def _parse(
     allow_recovery_plan: bool = False,
 ) -> tuple[DischargeApprovalAssertion, ...]:
     raw = content
+    if not isinstance(raw, str) or not raw.strip():
+        if allow_recovery_plan:
+            raise _RecoverableParseFailure(
+                "empty extraction response",
+                _RecoveryPlan(
+                    kind="format_repair",
+                    target_ids=tuple(item.local_doc_id for item in documents),
+                    verified_assertions={},
+                ),
+            )
+        raise ValueError("empty extraction response")
     fenced = _COMPLETE_CODE_FENCE.fullmatch(content)
     if fenced is not None:
         raw = fenced.group(1)
@@ -842,6 +920,15 @@ def _parse(
         payload = json.loads(raw, object_pairs_hook=_unique_object)
     except json.JSONDecodeError as error:
         _log_json_rejection(error, content)
+        if allow_recovery_plan:
+            raise _RecoverableParseFailure(
+                f"invalid extraction json: {error.msg}",
+                _RecoveryPlan(
+                    kind="format_repair",
+                    target_ids=tuple(item.local_doc_id for item in documents),
+                    verified_assertions={},
+                ),
+            ) from error
         raise
     if not isinstance(payload, dict) or set(payload) != {"schema_version", "items"}:
         raise ValueError("invalid extraction fields")
@@ -1019,6 +1106,7 @@ async def _extract_discharge_approval_once(
     condition_correction: bool = False,
     passage_reference_correction: bool = False,
     missing_mapping_correction: bool = False,
+    format_repair_correction: bool = False,
     numbered_passages: bool = False,
     allow_recovery_plan: bool = False,
 ) -> DischargeApprovalExtraction:
@@ -1092,6 +1180,10 @@ async def _extract_discharge_approval_once(
                 "\n补核遗漏文书：请仅针对本次给出的文书逐篇返回对应local_doc_id的抽取结果，"
                 "不得遗漏、重复或返回其他文书编号。"
                 if missing_mapping_correction else ""
+            ) + (
+                "\n【格式修复要求】上一轮输出为空或未能按合法 JSON 解析。"
+                "请严格仅输出单个合法 JSON 对象，不要包含解释文字或多余字符。"
+                if format_repair_correction else ""
             ),
             max_completion_tokens=MAX_COMPLETION_TOKENS,
             allow_length_retry=False,
@@ -1195,6 +1287,25 @@ async def _extract_discharge_approval_once(
 
         reason = safe_model_output_reason(response)
         finish_reason = extract_finish_reason_from_response(response)
+        is_truncated = finish_reason == "length"
+        if is_truncated:
+            vcode = "output_truncated"
+            stage = "response_parse"
+        elif isinstance(error, json.JSONDecodeError) or "json" in str(error).lower():
+            vcode = "json_decode_error"
+            stage = "response_parse"
+        elif "empty" in str(error).lower():
+            vcode = "empty_response"
+            stage = "response_parse"
+        elif "schema" in str(error).lower() or "fields" in str(error).lower():
+            vcode = "schema_mismatch"
+            stage = "schema_validation"
+        elif "quote" in str(error).lower() or "passage" in str(error).lower():
+            vcode = "evidence_grounding_failed"
+            stage = "evidence_validation"
+        else:
+            vcode = "discharge_approval_parse_failed"
+            stage = "response_parse"
         logger.warning("LX0609 discharge_approval_invalid %s",
                        describe_luxian_0609_llm_parse_failure(error, response))
         return DischargeApprovalExtraction(
@@ -1208,13 +1319,17 @@ async def _extract_discharge_approval_once(
             failed_doc_ids=validated_ids,
             model_failure_diagnostics=build_model_failure_diagnostics(
                 rule_id="LX0609-08-02-02",
-                execution_stage="response_parse",
+                execution_stage=stage,
                 error_subtype=reason,
                 model_called=True,
                 finish_reason=finish_reason,
                 prompt_tokens=usage_values[0],
                 completion_tokens=usage_values[1],
-                validation_codes=("discharge_approval_parse_failed",),
+                validation_codes=(vcode,),
+                executor_type="llm",
+                retry_triggered=bool(format_repair_correction or passage_reference_correction or missing_mapping_correction or instruction_correction or role_correction or condition_correction),
+                response_truncated=is_truncated,
+                evidence_verified=False,
             ),
         )
     return DischargeApprovalExtraction(
@@ -1281,6 +1396,12 @@ def _finalize_extraction_diagnostics(
     )
 
     existing = sanitize_model_failure_diagnostics(extraction.model_failure_diagnostics)
+    extra_diag_kwargs = {
+        "executor_type": existing.get("executor_type") if existing else "llm",
+        "retry_triggered": existing.get("retry_triggered") if existing else (extraction.llm_call_count > 1),
+        "response_truncated": existing.get("response_truncated") if existing else ((existing["finish_reason"] if existing else "unknown") == "length"),
+        "evidence_verified": existing.get("evidence_verified") if existing else False,
+    }
     if existing is None or stage_override is not None or validation_codes:
         diag = build_model_failure_diagnostics(
             rule_id="LX0609-08-02-02",
@@ -1292,6 +1413,7 @@ def _finalize_extraction_diagnostics(
             completion_tokens=extraction.completion_tokens,
             http_status=existing.get("http_status") if existing else None,
             validation_codes=validation_codes or (tuple(existing.get("validation_codes") or ()) if existing else ()),
+            **extra_diag_kwargs,
         )
     else:
         diag = build_model_failure_diagnostics(
@@ -1304,6 +1426,7 @@ def _finalize_extraction_diagnostics(
             completion_tokens=extraction.completion_tokens,
             http_status=existing.get("http_status"),
             validation_codes=tuple(existing.get("validation_codes") or ()),
+            **extra_diag_kwargs,
         )
     safe_diag = record_model_failure_diagnostics(
         current_diagnostic_snapshot_hash(),
@@ -1344,6 +1467,7 @@ async def extract_discharge_approval(
             llm_client,
             passage_reference_correction=plan.kind == "passage_reference_missing",
             missing_mapping_correction=plan.kind == "document_mapping_missing",
+            format_repair_correction=plan.kind == "format_repair",
             numbered_passages=numbered_passages,
             allow_recovery_plan=False,
         )
@@ -1521,13 +1645,23 @@ async def extract_discharge_approval(
             recovery_plan=None,
         )
     if numbered_passages and result.state == "ready":
-        invalid_ids = {
-            assertion.local_doc_id
-            for assertion in result.assertions
-            if _approval_passage_lacks_disposition(
-                assertion, document=documents_by_id.get(assertion.local_doc_id)
-            )
-        }
+        invalid_ids: set[str] = set()
+        for assertion in result.assertions:
+            doc_item = documents_by_id.get(assertion.local_doc_id)
+            if not _approval_passage_lacks_disposition(assertion, document=doc_item):
+                continue
+            # 二次定向语义复核仍确认 approved+senior 时，核查原文是否确含非排除出院处置且无否定/条件/非上级冲突；
+            # 避免因有限动词正则未命中（如“给予出院”“嘱出院”“建议出院”“可回家休养”）直接把有效原文转为技术失败。
+            if _has_grounded_non_excluded_discharge_evidence(
+                assertion.quote,
+                senior_document_context=_has_verified_preceding_senior_context(assertion, doc_item),
+            ):
+                logger.info(
+                    "LX0609 discharge_approval_regex_conflict_resolved local_doc_id=%s",
+                    assertion.local_doc_id,
+                )
+                continue
+            invalid_ids.add(assertion.local_doc_id)
         if invalid_ids:
             for assertion in result.assertions:
                 if assertion.local_doc_id in invalid_ids:

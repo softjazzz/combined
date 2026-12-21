@@ -543,22 +543,30 @@ def _safe_source_scope(
 
 def _resolve_discharge_condition_and_order(
     doc: Mapping[str, Any],
-) -> tuple[str, str]:
-    """解析出院情况与出院医嘱：结构化列为空时，只回退至正文唯一显式栏目。"""
+) -> tuple[str, str, bool]:
+    """解析出院情况与出院医嘱：结构化列为空时，只回退至正文唯一显式栏目。
+
+    返回 (resolved_condition, resolved_order, has_duplicate_condition_section)。
+    """
     from .cache_document_source_adapter import explicit_sections
 
-    structured_condition = _clean(doc.get("discharge_condition"))
+    structured_condition = _clean(
+        doc.get("discharge_condition") or doc.get("discharge_sympton_condition")
+    )
     structured_order = _clean(doc.get("discharge_order"))
     sections: tuple[tuple[str, str], ...] | None = None
     if not structured_condition or not structured_order:
         sections = explicit_sections(doc.get("record_content"))
 
     resolved_condition = structured_condition
+    has_duplicate_condition_section = False
     if not resolved_condition and sections is not None:
         condition_sections = [
             _clean(text) for label, text in sections if label == "出院情况" and _clean(text)
         ]
-        if len(condition_sections) == 1:
+        if len(condition_sections) > 1:
+            has_duplicate_condition_section = True
+        elif len(condition_sections) == 1:
             resolved_condition = condition_sections[0]
 
     resolved_order = structured_order
@@ -580,7 +588,7 @@ def _resolve_discharge_condition_and_order(
             ]
             resolved_order = "\n".join(parts)
 
-    return resolved_condition, resolved_order
+    return resolved_condition, resolved_order, has_duplicate_condition_section
 
 
 def _has_visit_identity_mismatch(
@@ -726,34 +734,68 @@ def _evaluate_ordinary_discharge_outcome_safety(
         if text and _HARD_DEATH_NARRATIVE_PATTERN.search(text):
             return "reject"
 
-    # 2. 登记表非中性转归若含非标准/不明表达，直接拦截。
+    # 2. 登记表非中性转归若含明确未知/非标准枚举（如“其他/不详/未知/未愈/恶化/放弃治疗”），硬拦截。
+    _HARD_REJECT_NARRATIVE_RE = re.compile(
+        r"(?:放弃治疗|放弃抢救|拒绝继续治疗|病情恶化|恶化|未愈|未见好转|濒死|转归未知|转归不详)"
+    )
+    _SOFT_LLM_DISCHARGE_MODE_RE = re.compile(
+        r"(?:自动出院|签字出院|非医嘱离院|医嘱转院|转院|转上级医院|转外院)"
+    )
     for val in reg_outcome_values:
         if not val or val in _NEUTRAL_PATIENT_LIFECYCLE_STATUSES:
             continue
         if _AMBIGUOUS_STRUCTURED_OUTCOME_PATTERN.search(val):
             return "reject"
 
-    # 3. 区分结构化转归枚举列与自由文本「出院情况」「出院医嘱」：
-    #    - 纯结构化枚举列沿用 _AMBIGUOUS_STRUCTURED_OUTCOME_PATTERN（包含枚举值“其他/不详/未知”）；
-    #    - 自由文本出院情况/出院医嘱按临床转归语义与显式“转归：其他/出院情况：不详”拦截，
-    #      避免把常规出院医嘱中的普通词“其他”（如“其他不适随诊”）误判为转归不明。
+    # 3. 区分结构化转归枚举列、明确恶化/放弃/未知标签与普通转院/自动出院叙述：
+    #    - 纯结构化枚举列为“其他/不详/未知/未愈/恶化”或显式标签“出院情况：不详”“出院方式：其他”保持硬拦截；
+    #    - 明确放弃治疗/拒绝继续治疗/恶化/未愈/濒死保持硬拦截；
+    #    - 结构化字段声明“好转/治愈”而正文声明“自动出院/签字出院/非医嘱离院”属明确结构化与正文矛盾，保持硬拦截；
+    #    - 其余无结构化矛盾的普通转院/自动出院及风险告知/既往家属死亡史，路由至四规则共享的受控 LLM 语义核验。
     strict_doc_enum_values = [_clean(doc.get(key)) for key in _STRICT_STRUCTURED_OUTCOME_ENUM_FIELDS]
     for val in strict_doc_enum_values:
         if val and _AMBIGUOUS_STRUCTURED_OUTCOME_PATTERN.search(val):
+            if _SOFT_LLM_DISCHARGE_MODE_RE.search(val) and not _HARD_REJECT_NARRATIVE_RE.search(val):
+                return "needs_semantics"
             return "reject"
-    for cond_val in (_clean(doc.get("discharge_condition")), resolved_condition):
+    for cond_val in (
+        _clean(doc.get("discharge_condition")),
+        _clean(doc.get("discharge_sympton_condition")),
+        resolved_condition,
+    ):
         if not cond_val:
             continue
-        if cond_val in _EXPLICIT_UNKNOWN_OUTCOME_ENUM or _AMBIGUOUS_CONDITION_NARRATIVE_PATTERN.search(cond_val):
+        if cond_val in _EXPLICIT_UNKNOWN_OUTCOME_ENUM or _HARD_REJECT_NARRATIVE_RE.search(cond_val):
+            return "reject"
+        if _AMBIGUOUS_CONDITION_NARRATIVE_PATTERN.search(cond_val):
+            if _SOFT_LLM_DISCHARGE_MODE_RE.search(cond_val):
+                continue
             return "reject"
     if resolved_order and (
         resolved_order in _EXPLICIT_UNKNOWN_OUTCOME_ENUM
-        or _AMBIGUOUS_NARRATIVE_OUTCOME_PATTERN.search(resolved_order)
+        or _HARD_REJECT_NARRATIVE_RE.search(resolved_order)
+        or (
+            _AMBIGUOUS_NARRATIVE_OUTCOME_PATTERN.search(resolved_order)
+            and not _SOFT_LLM_DISCHARGE_MODE_RE.search(resolved_order)
+        )
     ):
         return "reject"
 
-    # 4. 正文风险告知/评分等死亡字样交由兜底语义核验（无 LLM 时仍保持 data_gap）；
-    #    无死亡字样但正文出现转院/自动出院/放弃治疗/未愈/濒死/不明转归时一律拦截。
+    has_authoritative_structured_alive = any(
+        _clean(src.get(field)) in _AUTHORITATIVE_STRUCTURED_ALIVE_OUTCOMES
+        for src in (reg, doc)
+        for field in _AUTHORITATIVE_STRUCTURED_ALIVE_FIELDS
+    )
+
+    # 4. 正文出现明确放弃治疗/恶化/未愈/濒死硬拦截；
+    #    正文提及死亡风险/既往死亡史/家属死亡史，或无结构化矛盾的普通转院/自动出院，统一路由至受控 LLM 语义核验；
+    #    权威结构化存活列（好转/治愈）与正文自动出院矛盾且无死亡风险告知上下文时硬拦截。
+    for text in (record_content, treatment_course):
+        if not text:
+            continue
+        if _HARD_REJECT_NARRATIVE_RE.search(text):
+            return "reject"
+
     all_doc_texts = (
         *doc_outcome_values,
         resolved_condition,
@@ -769,19 +811,17 @@ def _evaluate_ordinary_discharge_outcome_safety(
     )
     if has_death_mention:
         return "needs_semantics"
+    for text in (record_content, treatment_course):
+        if text and has_authoritative_structured_alive and _SOFT_LLM_DISCHARGE_MODE_RE.search(text):
+            return "reject"
     if any(
-        text and _AMBIGUOUS_NARRATIVE_OUTCOME_PATTERN.search(text)
-        for text in (record_content, treatment_course)
+        text and (_AMBIGUOUS_NARRATIVE_OUTCOME_PATTERN.search(text) or _SOFT_LLM_DISCHARGE_MODE_RE.search(text))
+        for text in (resolved_condition, resolved_order, record_content, treatment_course)
     ):
-        return "reject"
+        return "needs_semantics"
 
     # 5. 仅权威结构化存活转归（不含自由文本 record_content 出院情况）允许零调用快路径；
     #    仅靠自由文本出院情况叙述时一律路由至语义核验（needs_alive_semantics=True）。
-    has_authoritative_structured_alive = any(
-        _clean(src.get(field)) in _AUTHORITATIVE_STRUCTURED_ALIVE_OUTCOMES
-        for src in (reg, doc)
-        for field in _AUTHORITATIVE_STRUCTURED_ALIVE_FIELDS
-    )
     if has_authoritative_structured_alive:
         return "fast_pass"
     return "needs_semantics"
@@ -861,16 +901,24 @@ def inspect_ordinary_discharge_refs(
         return empty
 
     doc_ref, doc = discharges[0]
-    resolved_condition, resolved_order = _resolve_discharge_condition_and_order(doc)
+    resolved_condition, resolved_order, has_dup_condition = _resolve_discharge_condition_and_order(doc)
+    has_substantive_discharge_text = any(
+        _clean(doc.get(k))
+        for k in ("record_content", "treatment_course", "discharge_condition", "discharge_sympton_condition")
+    )
     if (
         (reg_ref is not None and affirmative_row_validity_issue(reg, source_key="inpat_registration"))
         or affirmative_row_validity_issue(doc, source_key="discharge_record")
         or discharge_narrative_issue((doc,))
         or _clean(doc.get("document_title")) not in _STANDARD_DISCHARGE_TITLES
-        or not resolved_condition
-        or is_empty_template_discharge_order(resolved_order)
+        or has_dup_condition
+        or not has_substantive_discharge_text
     ):
         return empty
+
+    # 缺少显式“出院情况”或出院医嘱为空/模板时：绝不允许走零调用快路径，
+    # 但允许路由至受控 LLM 全文核验（由模型结合合法全文判断是否真实记载存活出院，且严禁仅凭出院医嘱判存活）。
+    incomplete_for_fast_pass = (not resolved_condition) or is_empty_template_discharge_order(resolved_order)
 
     outcome_safety = _evaluate_ordinary_discharge_outcome_safety(
         doc,
@@ -880,6 +928,8 @@ def inspect_ordinary_discharge_refs(
     )
     if outcome_safety == "reject":
         return empty
+    if incomplete_for_fast_pass and outcome_safety == "fast_pass":
+        outcome_safety = "needs_semantics"
 
     admission = parse_authoritative_datetime(reg.get("admission_datetime") or reg.get("admission_time"))
     end = parse_authoritative_datetime(reg.get("discharge_datetime") or reg.get("discharge_time"))
