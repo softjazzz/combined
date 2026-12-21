@@ -798,6 +798,7 @@ def test_r2_group_c_non_approved_discharge_passages_rejected(text: str) -> None:
         "主治医师查房：切口愈合好，可回家休养。",
         "主任医师指示予办出院手续。",
         "主任医师查房后指出：患者拟明日带药出院。",
+        "主任医师查房：病情平稳，同意今日带药出院，嘱出院后院外口服药物继续治疗、门诊随访。",
     ],
 )
 def test_r2_group_c_valid_senior_approval_synonyms_accepted(text: str) -> None:
