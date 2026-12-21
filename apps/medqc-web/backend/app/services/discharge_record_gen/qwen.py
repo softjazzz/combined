@@ -264,12 +264,17 @@ def _dedupe_labs_keep_latest_and_abnormal(entries: list[dict[str, Any]], tail_st
 def _stage1_and_stage2_compact(
     entries: list[dict[str, Any]],
     tail_start: int,
-    *,
-    focus_re: re.Pattern[str] | None,
-) -> list[tuple[int, dict[str, Any]]]:
+) -> tuple[
+    list[tuple[int, dict[str, Any]]],
+    dict[int, tuple[list[str], int, int, str]],
+    list[tuple[int, dict[str, Any]]],
+]:
+    """执行无重点词基线的第一/二级压缩，记录可增补的已压缩文书及被过滤的中期正常检验。"""
     # 第一级：保留 D1、必录专项事件与末期 4 天全文；仅过滤中期正常常规检验，并对中期查房/病程去重压缩。
     seen_sentences: set[str] = set()
     compacted: list[tuple[int, dict[str, Any]]] = []
+    expandable: dict[int, tuple[list[str], int, int, str]] = {}
+    dropped_normal_labs: list[tuple[int, dict[str, Any]]] = []
     for orig_idx, item in enumerate(entries):
         day = item["day"]
         kind = item["doc_type"]
@@ -279,13 +284,12 @@ def _stage1_and_stage2_compact(
             continue
 
         if kind == "labtest_item_report":
-            is_specialty_focus = bool(focus_re is not None and focus_re.search(text))
             if (
                 not _ABNORMAL_LAB_RE.search(text)
                 and not _KEY_LAB_RE.search(text)
-                and not is_specialty_focus
                 and _NORMAL_LAB_RE.search(text)
             ):
+                dropped_normal_labs.append((orig_idx, item))
                 continue
             compacted.append((orig_idx, item))
             continue
@@ -308,35 +312,97 @@ def _stage1_and_stage2_compact(
                     680,
                     tail_count=2,
                     sep="；",
-                    focus_re=focus_re,
+                    focus_re=None,
                     truncate_baseline=False,
                 )
+                expandable[orig_idx] = (unique, 680, 2, "；")
             compacted.append((orig_idx, {**item, "text": joined}))
             continue
 
         compacted.append((orig_idx, item))
 
     if sum(len(item["text"]) for _, item in compacted) <= MAX_MATERIAL_CHARS:
-        return compacted
+        return compacted, expandable, dropped_normal_labs
 
     # 第二级：先压缩非末期 4 天的长文书（查房/病程/会诊/阶段小结/检查/长转科段），压缩后先重算预算，不提前碰末期检验。
     stage2: list[tuple[int, dict[str, Any]]] = []
+    stage2_expandable: dict[int, tuple[list[str], int, int, str]] = {}
     for orig_idx, item in compacted:
         day = item["day"]
         kind = item["doc_type"]
         text = item["text"]
         is_tail = day >= tail_start
-        if kind in {"transfer_in_record", "transfer_out_record"} and not is_tail:
-            stage2.append((orig_idx, {**item, "text": _trim_text_with_turns(text, 520, focus_re=focus_re)}))
+        limit = 0
+        if not is_tail:
+            if kind in {"transfer_in_record", "transfer_out_record"}:
+                limit = 520
+            elif kind in {"daily_course_record", "senior_course_record", "consultation_record", "summary_record"}:
+                limit = 380
+            elif kind in {"exam_item_report", "exam_master"}:
+                limit = 320
+        if limit and len(text) > limit:
+            sentences = [s.strip() for s in re.split(r"(?<=[。！？；])", text) if s.strip()]
+            trimmed = _trim_text_with_turns(text, limit, focus_re=None)
+            if len(sentences) > 2:
+                stage2_expandable[orig_idx] = (sentences, limit, 1, "")
+            stage2.append((orig_idx, {**item, "text": trimmed}))
             continue
-        if kind in {"daily_course_record", "senior_course_record", "consultation_record", "summary_record"} and not is_tail:
-            stage2.append((orig_idx, {**item, "text": _trim_text_with_turns(text, 380, focus_re=focus_re)}))
-            continue
-        if kind in {"exam_item_report", "exam_master"} and not is_tail:
-            stage2.append((orig_idx, {**item, "text": _trim_text_with_turns(text, 320, focus_re=focus_re)}))
-            continue
+        if orig_idx in expandable and limit:
+            src_sents, _, tail_cnt, sep = expandable[orig_idx]
+            stage2_expandable[orig_idx] = (src_sents, limit, tail_cnt, sep)
         stage2.append((orig_idx, item))
-    return stage2
+    return stage2, stage2_expandable, dropped_normal_labs
+
+
+def _apply_focus_in_remaining_budget(
+    base_pairs: list[tuple[int, dict[str, Any]]],
+    expandable: Mapping[int, tuple[list[str], int, int, str]],
+    dropped_normal_labs: Sequence[tuple[int, dict[str, Any]]],
+    focus_re: re.Pattern[str],
+) -> list[dict[str, Any]]:
+    """仅使用无重点词基线压缩后的剩余预算补充科室关注内容，绝不触发更强压缩或缩短基线文书。"""
+    base_total = sum(len(item["text"]) for _, item in base_pairs)
+    remaining = MAX_MATERIAL_CHARS - base_total
+    if remaining <= 0:
+        return [item for _, item in base_pairs]
+
+    result_by_idx: dict[int, dict[str, Any]] = {orig_idx: item for orig_idx, item in base_pairs}
+
+    # 1. 优先在剩余预算内补回被第一级过滤、但命中科室重点词的中期正常检验。
+    for orig_idx, lab_item in dropped_normal_labs:
+        if orig_idx in result_by_idx or not focus_re.search(lab_item["text"]):
+            continue
+        cost = len(lab_item["text"])
+        if cost <= remaining:
+            result_by_idx[orig_idx] = lab_item
+            remaining -= cost
+
+    # 2. 对基线已压缩过的文书，仅在原单篇上限与剩余预算内只增不减地补入命中重点词的句子。
+    for orig_idx, base_item in base_pairs:
+        if remaining <= 0:
+            break
+        spec = expandable.get(orig_idx)
+        if spec is None:
+            continue
+        source_sentences, doc_cap, tail_count, sep = spec
+        base_text = base_item["text"]
+        if len(base_text) >= doc_cap:
+            continue
+        allowed_cap = min(doc_cap, len(base_text) + remaining)
+        expanded = _select_sentences_with_budget(
+            source_sentences,
+            allowed_cap,
+            tail_count=tail_count,
+            sep=sep,
+            focus_re=focus_re,
+            truncate_baseline=False,
+        )
+        delta = len(expanded) - len(base_text)
+        if delta > 0 and delta <= remaining:
+            result_by_idx[orig_idx] = {**base_item, "text": expanded}
+            remaining -= delta
+
+    return [result_by_idx[idx] for idx in sorted(result_by_idx)]
 
 
 def _compact_long_records(
@@ -345,43 +411,25 @@ def _compact_long_records(
     *,
     focus_keywords: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
-    """超长病程分级预算控制：优先压非末期长文书，保底保全 D1、必录专项事件、最新及异常检验与末期 4 天。"""
+    """超长病程分级预算控制：无重点词基线先决定压缩级别与保底内容，科室重点词仅占剩余预算。"""
     if sum(len(item["text"]) for item in entries) <= MAX_MATERIAL_CHARS:
         return entries
 
     focus_re = _compile_focus_regex(focus_keywords)
     tail_start = max(1, last_day - 3)
 
-    stage2_pairs = _stage1_and_stage2_compact(entries, tail_start, focus_re=focus_re)
-    if sum(len(item["text"]) for _, item in stage2_pairs) <= MAX_MATERIAL_CHARS:
-        return [item for _, item in stage2_pairs]
+    base_pairs, expandable, dropped_normal_labs = _stage1_and_stage2_compact(entries, tail_start)
+    if sum(len(item["text"]) for _, item in base_pairs) <= MAX_MATERIAL_CHARS:
+        if focus_re is None:
+            return [item for _, item in base_pairs]
+        return _apply_focus_in_remaining_budget(
+            base_pairs,
+            expandable,
+            dropped_normal_labs,
+            focus_re,
+        )
 
-    # 全局预算兜底：若科室重点词增量导致整体超 32k 预算，先锁定无重点词基线结果，再把剩余预算按原顺序分配给重点词增量，避免挤掉既有重要病程。
-    if focus_re is not None:
-        base_pairs = _stage1_and_stage2_compact(entries, tail_start, focus_re=None)
-        base_total = sum(len(item["text"]) for _, item in base_pairs)
-        if base_total <= MAX_MATERIAL_CHARS:
-            remaining_budget = MAX_MATERIAL_CHARS - base_total
-            base_by_idx = dict(base_pairs)
-            merged: list[dict[str, Any]] = []
-            for orig_idx, item in stage2_pairs:
-                base_item = base_by_idx.get(orig_idx)
-                if base_item is not None:
-                    delta = len(item["text"]) - len(base_item["text"])
-                    if delta <= 0:
-                        merged.append(item)
-                    elif delta <= remaining_budget:
-                        merged.append(item)
-                        remaining_budget -= delta
-                    else:
-                        merged.append(base_item)
-                elif len(item["text"]) <= remaining_budget:
-                    merged.append(item)
-                    remaining_budget -= len(item["text"])
-            return merged
-        stage2 = [item for _, item in base_pairs]
-    else:
-        stage2 = [item for _, item in stage2_pairs]
+    stage2 = [item for _, item in base_pairs]
 
     # 第二级 B：若非末期长文书压缩后仍超预算，对早期重复正常检验倒序去重，永久保护最新值、所有异常检验与末期 4 天。
     stage2 = _dedupe_labs_keep_latest_and_abnormal(stage2, tail_start)

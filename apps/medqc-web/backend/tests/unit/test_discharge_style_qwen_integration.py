@@ -191,6 +191,108 @@ def test_focus_keeps_existing_turn(slots):
         assert len(str(payload_b["病历材料"].get("D6"))) > len(str(payload_a["病历材料"].get("D6")))
 
 
+def test_department_focus_does_not_push_out_stop():
+    """P1-2 R3 永久回归：36,216 字符长病程配置「血压」不得触发更高级别压缩，第 6 天 418 字查房与停药句须完整保留。"""
+    turn = "因皮疹停用原抗菌药物。"
+    course = (
+        "今日上级医师查房，患者夜间间断胸闷，较前略有好转，晨起活动后仍感气促，休息后可缓解，诉昨日输液后皮肤瘙痒，查体见前胸及背部散在红色皮疹，未见明显水疱。"
+        "今日复查示炎症指标较入院时下降，肝肾功能与昨日相比未见明显变化，电解质未见明显异常，双肺呼吸音较前清晰，肺底仍可闻及少量湿性啰音。"
+        "呼吸内科会诊后回顾入院以来咳嗽、咳痰及体温变化，结合前后两次胸部影像资料，认为目前肺部炎症较前吸收，仍需结合近期痰培养结果观察。"
+        "皮肤科会诊查体见躯干部散在红斑及丘疹，按压可褪色，口腔及眼部黏膜未见明显损害，追问病史患者既往未出现类似皮疹，发病前无特殊食物接触史。"
+        "再次与家属核对近期用药经过，家属提示患者在首次输液后即感轻微瘙痒，当时未向医护人员反映，昨日症状逐渐加重并出现皮疹，已将上述情况记录在案。"
+        "上级医师结合用药经过及专科会诊意见，向患者及家属说明本次皮疹与用药可能存在的关联，患者及家属表示理解并同意变更方案。"
+    ) + turn + "继续观察皮疹变化。"
+    docs = [
+        {
+            "doc_type": "admission_record",
+            "document_id": "a",
+            "record_time": "2026-03-01 10:00:00",
+            "document_title": "入院记录",
+            "content": "主诉：胸闷两天。",
+        }
+    ]
+    for day in range(2, 31):
+        for idx, title in enumerate(["日常病程记录", "上级医师查房记录"]):
+            slots = 17 if day % 3 == 0 else 13
+            text = "今日查房。" + "".join(
+                f"第{day}日第{idx + 1}组第{i}时段记录患者血压及脉搏，静息测量后观察肢端循环情况，患者无明显不适。"
+                for i in range(1, slots + 1)
+            )
+            text += "继续观察。"
+            if (day, idx) == (6, 1):
+                text = course
+            docs.append(
+                {
+                    "doc_type": ["daily_course_record", "senior_course_record"][idx],
+                    "document_id": f"d{day}_{idx}",
+                    "record_time": f"2026-03-{day:02d} {11 + idx}:00:00",
+                    "document_title": title,
+                    "content": text,
+                }
+            )
+
+    assert sum(len(d["content"]) for d in docs) == 36216
+    assert len(course) == 418
+
+    mat = Material(
+        {"institute_id": "U1", "patient_id": "P1", "visit_id": "V1"},
+        {
+            "name": "模拟甲",
+            "admission_datetime": "2026-03-01 09:00",
+            "discharge_datetime": "2026-03-31 09:00",
+            "discharge_dept_name": "心血管内科",
+        },
+        {},
+        [],
+        docs,
+        {"availability_status": "available", "prescriptions": []},
+    )
+    draft = prepare(mat)
+
+    payload_base = qwen.build_flash_c_payload(
+        mat,
+        draft,
+        identities=("U1", "P1", "V1"),
+        patient_names=("模拟甲",),
+        staff_names=(),
+        focus_keywords=(),
+    )
+    prompt_base = qwen.build_flash_c_prompt(payload_base)
+
+    payload_focus = qwen.build_flash_c_payload(
+        mat,
+        draft,
+        identities=("U1", "P1", "V1"),
+        patient_names=("模拟甲",),
+        staff_names=(),
+        focus_keywords=("血压",),
+    )
+    prompt_focus = qwen.build_flash_c_prompt(payload_focus)
+
+    assert turn in prompt_base
+    assert turn in prompt_focus
+    # 第 6 天原有 418 字上级查房记录不得因配置重点词被截断
+    senior_cat = qwen.DOC_CATEGORIES["senior_course_record"]
+    d6_senior_base = next(t for t in payload_base["病历材料"]["D6"][senior_cat] if turn in t)
+    d6_senior_focus = next(t for t in payload_focus["病历材料"]["D6"][senior_cat] if turn in t)
+    assert len(d6_senior_base) == 418
+    assert d6_senior_focus == d6_senior_base
+    # 剩余预算应确实带来科室重点词增量，同时严守 32,000 材料上限
+    focus_mat_chars = sum(
+        len(t)
+        for day_docs in payload_focus["病历材料"].values()
+        for items in day_docs.values()
+        for t in items
+    )
+    base_mat_chars = sum(
+        len(t)
+        for day_docs in payload_base["病历材料"].values()
+        for items in day_docs.values()
+        for t in items
+    )
+    assert base_mat_chars < focus_mat_chars <= qwen.MAX_MATERIAL_CHARS
+
+
 def test_compose_qwen_resolves_department_and_returns_applied_style(monkeypatch):
     style = ResolvedDischargeStyle(
         source="department",
