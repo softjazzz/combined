@@ -111,7 +111,7 @@ describe('workstationNav 可见性', () => {
     [`${B}/qc-reference-catalogs`]: ['admin', 'qc_manager', 'qc_staff', 'sync_admin', 'super_admin'],
     [`${B}/customer-sample-validation/surgery-catalog`]: ['admin', 'qc_manager', 'qc_staff', 'sync_admin', 'super_admin'],
     [`${B}/rules/validation`]: ['admin', 'qc_manager'],
-    [`${B}/discharge-styles`]: ['admin', 'qc_manager', 'super_admin'],
+    [`${B}/discharge-styles`]: ['admin', 'qc_manager', 'sync_admin', 'super_admin'],
   }
   const resolvePermission = (to: { path: string }) => permissions[to.path]
 
