@@ -86,7 +86,7 @@
             class="wr-problem-list"
           >
             <article
-              v-for="(item, idx) in problems"
+              v-for="(item, idx) in visibleProblems"
               :key="idx"
               class="wr-problem-card"
               :class="{
@@ -169,6 +169,23 @@
                 </div>
               </div>
             </article>
+            <div
+              v-if="problems.length > DEFAULT_VISIBLE_COUNTS.problems"
+              class="wr-section-expand"
+            >
+              <button
+                type="button"
+                class="wr-section-expand__btn"
+                :aria-expanded="expandedSections.problems"
+                @click="toggleSection('problems')"
+              >
+                {{
+                  expandedSections.problems
+                    ? `收起（仅显示前 ${DEFAULT_VISIBLE_COUNTS.problems} 项）`
+                    : `展开剩余 ${problems.length - DEFAULT_VISIBLE_COUNTS.problems} 项`
+                }}
+              </button>
+            </div>
           </section>
         </div>
 
@@ -212,17 +229,17 @@
         </section>
 
         <section
-          v-if="briefing?.status === 'ready' && briefing.plan_followup?.length"
+          v-if="briefing?.status === 'ready' && planFollowup.length"
           aria-label="上次计划落实"
           class="wr-panel-box"
         >
           <div class="wr-sub-section-head">
             <h4>上次计划与会诊落实</h4>
-            <span>{{ briefing.plan_followup.length }} 项</span>
+            <span>{{ planFollowup.length }} 项</span>
           </div>
           <div class="wr-compact-list">
             <div
-              v-for="(item, pIdx) in briefing.plan_followup"
+              v-for="(item, pIdx) in visiblePlanFollowup"
               :key="pIdx"
               class="wr-compact-row"
             >
@@ -259,20 +276,37 @@
               </div>
             </div>
           </div>
+          <div
+            v-if="planFollowup.length > DEFAULT_VISIBLE_COUNTS.planFollowup"
+            class="wr-section-expand"
+          >
+            <button
+              type="button"
+              class="wr-section-expand__btn"
+              :aria-expanded="expandedSections.planFollowup"
+              @click="toggleSection('planFollowup')"
+            >
+              {{
+                expandedSections.planFollowup
+                  ? `收起（仅显示前 ${DEFAULT_VISIBLE_COUNTS.planFollowup} 项）`
+                  : `展开剩余 ${planFollowup.length - DEFAULT_VISIBLE_COUNTS.planFollowup} 项`
+              }}
+            </button>
+          </div>
         </section>
 
         <section
-          v-if="briefing?.status === 'ready' && briefing.clinical_changes?.length"
+          v-if="briefing?.status === 'ready' && clinicalChanges.length"
           aria-label="核心病情变化"
           class="wr-panel-box"
         >
           <div class="wr-sub-section-head">
             <h4>核心病情变化</h4>
-            <span>{{ briefing.clinical_changes.length }} 项</span>
+            <span>{{ clinicalChanges.length }} 项</span>
           </div>
           <div class="wr-compact-list">
             <div
-              v-for="(item, cIdx) in briefing.clinical_changes"
+              v-for="(item, cIdx) in visibleClinicalChanges"
               :key="cIdx"
               class="wr-compact-row"
             >
@@ -304,6 +338,80 @@
               </div>
             </div>
           </div>
+          <div
+            v-if="clinicalChanges.length > DEFAULT_VISIBLE_COUNTS.clinicalChanges"
+            class="wr-section-expand"
+          >
+            <button
+              type="button"
+              class="wr-section-expand__btn"
+              :aria-expanded="expandedSections.clinicalChanges"
+              @click="toggleSection('clinicalChanges')"
+            >
+              {{
+                expandedSections.clinicalChanges
+                  ? `收起（仅显示前 ${DEFAULT_VISIBLE_COUNTS.clinicalChanges} 项）`
+                  : `展开剩余 ${clinicalChanges.length - DEFAULT_VISIBLE_COUNTS.clinicalChanges} 项`
+              }}
+            </button>
+          </div>
+        </section>
+
+        <section
+          v-if="briefing?.status === 'ready' && unresolvedIssues.length"
+          aria-label="未解决问题"
+          class="wr-panel-box"
+        >
+          <div class="wr-sub-section-head">
+            <h4>未解决问题与待核实事项</h4>
+            <span>{{ unresolvedIssues.length }} 项</span>
+          </div>
+          <div class="wr-compact-list">
+            <div
+              v-for="(item, uIdx) in visibleUnresolvedIssues"
+              :key="uIdx"
+              class="wr-compact-row"
+            >
+              <div class="wr-compact-row__main">
+                <div class="wr-compact-row__head">
+                  <span>{{ item.issue }}</span>
+                </div>
+              </div>
+              <div
+                v-if="citationIndicesOf(item).length"
+                class="wr-cite-group"
+              >
+                <button
+                  v-for="n in citationIndicesOf(item)"
+                  :key="n"
+                  type="button"
+                  class="wr-cite-btn"
+                  :class="{ 'is-active': activeCitationIndex === n }"
+                  :title="citationTooltip(n)"
+                  @click="selectCitation(n, item.issue)"
+                >
+                  [{{ n }}]
+                </button>
+              </div>
+            </div>
+          </div>
+          <div
+            v-if="unresolvedIssues.length > DEFAULT_VISIBLE_COUNTS.unresolvedIssues"
+            class="wr-section-expand"
+          >
+            <button
+              type="button"
+              class="wr-section-expand__btn"
+              :aria-expanded="expandedSections.unresolvedIssues"
+              @click="toggleSection('unresolvedIssues')"
+            >
+              {{
+                expandedSections.unresolvedIssues
+                  ? `收起（仅显示前 ${DEFAULT_VISIBLE_COUNTS.unresolvedIssues} 项）`
+                  : `展开剩余 ${unresolvedIssues.length - DEFAULT_VISIBLE_COUNTS.unresolvedIssues} 项`
+              }}
+            </button>
+          </div>
         </section>
 
         <section
@@ -317,7 +425,7 @@
           </div>
           <div class="wr-compact-list">
             <div
-              v-for="(item, qIdx) in extraQuestions"
+              v-for="(item, qIdx) in visibleExtraQuestions"
               :key="qIdx"
               class="wr-compact-row"
             >
@@ -347,6 +455,23 @@
                 </button>
               </div>
             </div>
+          </div>
+          <div
+            v-if="extraQuestions.length > DEFAULT_VISIBLE_COUNTS.extraQuestions"
+            class="wr-section-expand"
+          >
+            <button
+              type="button"
+              class="wr-section-expand__btn"
+              :aria-expanded="expandedSections.extraQuestions"
+              @click="toggleSection('extraQuestions')"
+            >
+              {{
+                expandedSections.extraQuestions
+                  ? `收起（仅显示前 ${DEFAULT_VISIBLE_COUNTS.extraQuestions} 项）`
+                  : `展开剩余 ${extraQuestions.length - DEFAULT_VISIBLE_COUNTS.extraQuestions} 项`
+              }}
+            </button>
           </div>
         </section>
       </div>
@@ -503,10 +628,31 @@ const modeOptions: { value: AiBriefingMode; label: string; hint: string }[] = [
   { value: 'fast', label: '快速', hint: '关闭深度思考，快速生成查房要点（约 6 秒）' },
 ]
 
+const DEFAULT_VISIBLE_COUNTS = {
+  problems: 5,
+  planFollowup: 4,
+  clinicalChanges: 4,
+  unresolvedIssues: 4,
+  extraQuestions: 4,
+} as const
+
+type ExpandableSectionKey = keyof typeof DEFAULT_VISIBLE_COUNTS
+
 const selectedProblemIdx = ref(0)
 const activeCitationIndex = ref(1)
 const activeHighlightQuote = ref('')
 const checkedMap = reactive<Record<number, boolean>>({})
+const expandedSections = reactive<Record<ExpandableSectionKey, boolean>>({
+  problems: false,
+  planFollowup: false,
+  clinicalChanges: false,
+  unresolvedIssues: false,
+  extraQuestions: false,
+})
+
+function toggleSection(key: ExpandableSectionKey) {
+  expandedSections[key] = !expandedSections[key]
+}
 
 function onSelectMode(mode: AiBriefingMode) {
   if (mode === props.selectedMode) return
@@ -663,6 +809,54 @@ const extraQuestions = computed(() => {
   return qs.filter((q, qIdx) => Boolean(q.question) && !consumed.has(qIdx))
 })
 
+const planFollowup = computed(() => {
+  const b = props.briefing
+  if (!b || b.status !== 'ready') return []
+  return b.plan_followup ?? []
+})
+
+const clinicalChanges = computed(() => {
+  const b = props.briefing
+  if (!b || b.status !== 'ready') return []
+  return b.clinical_changes ?? []
+})
+
+const unresolvedIssues = computed(() => {
+  const b = props.briefing
+  if (!b || b.status !== 'ready') return []
+  return (b.unresolved_issues ?? []).filter((item) => Boolean(item.issue?.trim()))
+})
+
+const visibleProblems = computed(() =>
+  expandedSections.problems
+    ? problems.value
+    : problems.value.slice(0, DEFAULT_VISIBLE_COUNTS.problems),
+)
+
+const visiblePlanFollowup = computed(() =>
+  expandedSections.planFollowup
+    ? planFollowup.value
+    : planFollowup.value.slice(0, DEFAULT_VISIBLE_COUNTS.planFollowup),
+)
+
+const visibleClinicalChanges = computed(() =>
+  expandedSections.clinicalChanges
+    ? clinicalChanges.value
+    : clinicalChanges.value.slice(0, DEFAULT_VISIBLE_COUNTS.clinicalChanges),
+)
+
+const visibleUnresolvedIssues = computed(() =>
+  expandedSections.unresolvedIssues
+    ? unresolvedIssues.value
+    : unresolvedIssues.value.slice(0, DEFAULT_VISIBLE_COUNTS.unresolvedIssues),
+)
+
+const visibleExtraQuestions = computed(() =>
+  expandedSections.extraQuestions
+    ? extraQuestions.value
+    : extraQuestions.value.slice(0, DEFAULT_VISIBLE_COUNTS.extraQuestions),
+)
+
 const allCitations = computed<RoundAiCitation[]>(() => {
   const b = props.briefing
   if (!b || b.status !== 'ready') return []
@@ -691,6 +885,7 @@ const allCitations = computed<RoundAiCitation[]>(() => {
   for (const p of problems.value) collect(p.sources)
   for (const c of b.clinical_changes ?? []) collect(c.sources)
   for (const f of b.plan_followup ?? []) collect(f.sources)
+  for (const u of b.unresolved_issues ?? []) collect(u.sources)
   for (const q of b.bedside_questions ?? []) collect(q.sources)
   return list
 })
@@ -754,6 +949,11 @@ watch(
   () => {
     selectedProblemIdx.value = 0
     for (const k of Object.keys(checkedMap)) delete checkedMap[Number(k)]
+    expandedSections.problems = false
+    expandedSections.planFollowup = false
+    expandedSections.clinicalChanges = false
+    expandedSections.unresolvedIssues = false
+    expandedSections.extraQuestions = false
     const firstProb = problems.value[0]
     const firstIdxs = firstProb ? citationIndicesOf(firstProb) : []
     activeCitationIndex.value = firstIdxs[0] || (allCitations.value[0]?.index ?? 1)
