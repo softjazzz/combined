@@ -1109,34 +1109,38 @@ def test_invalid_sources_still_rejected_and_safety_limit_caps_at_50(ai_case_rows
 
 @pytest.mark.asyncio
 async def test_cache_version_bump_invalidates_legacy_pre_fix_cache_entries(ai_case_rows, tmp_path):
-    """WARD-ROUND-FINAL-01 Issue 2：新增 AI_BRIEFING_CACHE_VERSION 隔离旧版缓存，且不改动 API schema_version。"""
-    assert AI_BRIEFING_CACHE_VERSION == "post-v2"
+    """WARD-ROUND-FINAL-01-R2：递增 AI_BRIEFING_CACHE_VERSION 至 post-v3 隔离旧版与 post-v2 缓存，且不改动 API schema_version。"""
+    assert AI_BRIEFING_CACHE_VERSION == "post-v3"
     ctx = _ctx()
     cache = PatientPanoramaCache(cache_dir=tmp_path)
 
-    # 预埋一条不带 AI_BRIEFING_CACHE_VERSION 的旧版缓存（当前 ai_case_rows 为重症专科 -> resolved_mode="deep"）
-    legacy_key = build_panorama_cache_key(
-        schema_version=f"{AI_BRIEFING_SCHEMA_VERSION}|{AI_BRIEFING_PROMPT_VERSION}|deep",
-        institute_id=ctx.case[0],
-        patient_id=ctx.case[1],
-        visit_id=ctx.case[2],
-        content_hash=ctx.version,
-    )
-    stale_payload = {
-        "status": "ready",
-        "schema_version": AI_BRIEFING_SCHEMA_VERSION,
-        "model": "stale-legacy-model",
-        "source_count": 1,
-        "clinical_problems": [],
-        "clinical_changes": [{"summary": "旧版被改写缓存：未达变化（数值待核对）", "trend": "持续", "source_ids": ["L1"], "sources": []}],
-        "plan_followup": [],
-        "unresolved_issues": [],
-        "round_focus": [],
-        "bedside_questions": [],
-        "citations": [],
-        "lab_trends": [],
-    }
-    await cache.get_or_compute(legacy_key, lambda: asyncio.sleep(0, result=stale_payload))
+    # 预埋不带缓存版本以及 post-v2 两个旧版缓存（当前 ai_case_rows 为重症专科 -> resolved_mode="deep"）
+    for old_schema in (
+        f"{AI_BRIEFING_SCHEMA_VERSION}|{AI_BRIEFING_PROMPT_VERSION}|deep",
+        f"{AI_BRIEFING_SCHEMA_VERSION}|{AI_BRIEFING_PROMPT_VERSION}|post-v2|deep",
+    ):
+        old_key = build_panorama_cache_key(
+            schema_version=old_schema,
+            institute_id=ctx.case[0],
+            patient_id=ctx.case[1],
+            visit_id=ctx.case[2],
+            content_hash=ctx.version,
+        )
+        stale_payload = {
+            "status": "ready",
+            "schema_version": AI_BRIEFING_SCHEMA_VERSION,
+            "model": "stale-legacy-model",
+            "source_count": 1,
+            "clinical_problems": [],
+            "clinical_changes": [{"summary": f"旧版缓存({old_schema})：未达变化（数值待核对）", "trend": "持续", "source_ids": ["L1"], "sources": []}],
+            "plan_followup": [],
+            "unresolved_issues": [],
+            "round_focus": [],
+            "bedside_questions": [],
+            "citations": [],
+            "lab_trends": [],
+        }
+        await cache.get_or_compute(old_key, lambda p=stale_payload: asyncio.sleep(0, result=p))
 
     calls = 0
 
@@ -1164,8 +1168,110 @@ async def test_cache_version_bump_invalidates_legacy_pre_fix_cache_entries(ai_ca
     second = await generate_ai_briefing(
         ctx,
         cache,
-        lambda: pytest.fail("命中新版 post-v2 缓存后不应再次调用模型"),
+        lambda: pytest.fail("命中新版 post-v3 缓存后不应再次调用模型"),
     )
     assert second["status"] == "ready"
     assert second["cache_hit"] is True
     assert second["clinical_changes"][0]["summary"] == "proBNP较前升高约21%，未达翻倍"
+
+
+@pytest.mark.parametrize("cited", [False, True], ids=["uncited-control", "cited-sixth"])
+def test_critical_event_visible_by_default_without_evicting_valid_rows(cited):
+    """WARD-ROUND-FINAL-01-R2：已引用且排在第 6 位的危急事件稳定前置复用原卡，未引用危急事件继续补卡置顶，普通条目完整保序。"""
+    ids = ["N1", "N2", "N3", "N4", "N5", "C1" if cited else "N6"]
+    sources = {
+        key: SourceCatalogEntry(
+            key,
+            "critical" if key == "C1" else "note",
+            f"危急摘要-{key}" if key == "C1" else f"普通摘要-{key}",
+            ({"table": "synthetic", "document_id": f"test-{key}", "title": key, "snippet": f"LINK-{key}"},),
+        )
+        for key in set(ids + ["C1"])
+    }
+    items = [
+        {
+            "title": f"标题-{key}" if key != "C1" else "危急血钾异常处置复核",
+            "status": "危急" if key == "C1" else "持续",
+            "current_situation": f"客观现状-{key}",
+            "change_summary": "危急值新发" if key == "C1" else f"变化-{key}",
+            "bedside_check": f"核对-{key}",
+            "evidence_quote": f"原文-{key}",
+            "source_ids": [key],
+        }
+        for key in ids
+    ]
+    result, stats = verify_ai_briefing({"clinical_problems": items}, sources)
+
+    rows = result["clinical_problems"]
+    focus_rows = result["round_focus"]
+    order = [row["source_ids"][0] for row in rows]
+    focus_order = [row["source_ids"][0] for row in focus_rows]
+
+    assert order == focus_order
+    assert order.count("C1") == 1
+    assert [key for key in order if key != "C1"] == [key for key in ids if key != "C1"]
+    assert order[0] == "C1"
+    assert rows[0]["status"] == "危急"
+    # 排序完成后再生成引用编号，首位危急项应对应 [1] 且 citations[0] 指向 C1
+    assert rows[0]["citation_indices"] == [1]
+    assert result["citations"][0]["source_id"] == "C1"
+    assert result["citations"][0]["index"] == 1
+
+    if cited:
+        assert len(rows) == 6
+        assert stats["pinned_critical_count"] == 0
+        assert stats["kept_items"] == 6
+        assert rows[0]["pinned_critical"] is False
+        assert rows[0]["title"] == "危急血钾异常处置复核"
+        assert rows[0]["current_situation"] == "客观现状-C1"
+        assert rows[0]["change_summary"] == "危急值新发"
+        assert rows[0]["bedside_check"] == "核对-C1"
+        assert rows[0]["evidence_quote"] == "原文-C1"
+        assert rows[0]["source_ids"] == ["C1"]
+        assert rows[0]["sources"][0]["document_id"] == "test-C1"
+    else:
+        assert len(rows) == 7
+        assert stats["pinned_critical_count"] == 1
+        assert stats["kept_items"] == 7
+        assert rows[0]["pinned_critical"] is True
+        assert rows[0]["source_ids"] == ["C1"]
+
+
+def test_multiple_critical_events_preserve_relative_order_and_mix_cited_with_uncited():
+    """WARD-ROUND-FINAL-01-R2：多危急事件保持各自相对顺序，已引用危急优先复用原卡，未引用危急紧随其后补卡，普通问题零丢失。"""
+    catalog = {
+        key: SourceCatalogEntry(
+            key,
+            "critical" if key.startswith("C") else "note",
+            f"摘要-{key}",
+            ({"table": "synthetic", "document_id": f"doc-{key}", "title": key, "snippet": f"SNIP-{key}"},),
+        )
+        for key in ("N1", "N2", "C1", "N3", "N4", "C2", "C3")
+    }
+    raw = {
+        "clinical_problems": [
+            {"title": "普通1", "status": "持续", "current_situation": "s1", "source_ids": ["N1"]},
+            {"title": "普通2", "status": "持续", "current_situation": "s2", "source_ids": ["N2"]},
+            {"title": "危急A", "status": "危急", "current_situation": "sc1", "source_ids": ["C1"]},
+            {"title": "普通3", "status": "持续", "current_situation": "s3", "source_ids": ["N3"]},
+            {"title": "普通4", "status": "持续", "current_situation": "s4", "source_ids": ["N4"]},
+            {"title": "危急B", "status": "危急", "current_situation": "sc2", "source_ids": ["N4", "C2"]},
+        ]
+    }
+    verified, stats = verify_ai_briefing(raw, catalog)
+
+    problems = verified["clinical_problems"]
+    focus = verified["round_focus"]
+    assert [p["source_ids"][-1] for p in problems] == ["C1", "C2", "C3", "N1", "N2", "N3", "N4"]
+    assert [f["source_ids"][-1] for f in focus] == ["C1", "C2", "C3", "N1", "N2", "N3", "N4"]
+    assert [p["title"] for p in problems[:2]] == ["危急A", "危急B"]
+    assert problems[0]["pinned_critical"] is False
+    assert problems[1]["pinned_critical"] is False
+    assert problems[1]["source_ids"] == ["N4", "C2"]
+    assert problems[2]["pinned_critical"] is True
+    assert problems[2]["source_ids"] == ["C3"]
+    assert stats["pinned_critical_count"] == 1
+    assert stats["kept_items"] == 7
+    # 引用编号随排序结果从首位危急项开始分配
+    assert problems[0]["citation_indices"] == [1]
+    assert verified["citations"][0]["source_id"] == "C1"

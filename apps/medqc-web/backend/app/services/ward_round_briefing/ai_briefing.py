@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 AI_BRIEFING_SCHEMA_VERSION = "wr-ai-briefing-v1"
 AI_BRIEFING_PROMPT_VERSION = "wr-ai-briefing-prompt-v3"
-AI_BRIEFING_CACHE_VERSION = "post-v2"
+AI_BRIEFING_CACHE_VERSION = "post-v3"
 AiBriefingMode = Literal["auto", "deep", "fast"]
 _AI_FAST_TIMEOUT_SECONDS = 25.0
 _AI_DEEP_TIMEOUT_SECONDS = 45.0
@@ -554,6 +554,18 @@ def _clean_text(value: Any, *, max_len: int = 160) -> str:
     return " ".join(value.split())[:max_len]
 
 
+def _promote_critical_items(items: list[Row], critical_ids: set[str], pinned: list[Row]) -> list[Row]:
+    """稳定前置已引用危急来源的模型卡片，再接未引用自动补卡，最后按原序保留全部普通条目。"""
+    cited_critical: list[Row] = []
+    other_items: list[Row] = []
+    for item in items:
+        if any(sid in critical_ids for sid in item.get("source_ids", ())):
+            cited_critical.append(item)
+        else:
+            other_items.append(item)
+    return cited_critical + pinned + other_items
+
+
 def verify_ai_briefing(
     raw_obj: Mapping[str, Any],
     catalog: Mapping[str, SourceCatalogEntry],
@@ -739,9 +751,11 @@ def verify_ai_briefing(
             for idx, f in enumerate(verified["round_focus"])
         ]
 
-    # 硬边界：窗口内危急事件若未被模型纳入 round_focus / clinical_problems，由程序强制置顶补入
+    # 硬边界：窗口内危急事件（category == "critical"）在 round_focus / clinical_problems 中稳定前置；
+    # 已引用危急来源的模型卡片原样复用并前移，未引用的危急事件由程序自动补卡置顶，且均不挤掉合法普通条目。
     critical_entries = [entry for entry in catalog.values() if entry.category == "critical"]
     if critical_entries:
+        critical_ids = {entry.source_id for entry in critical_entries}
         cited_in_focus = {sid for item in verified["round_focus"] for sid in item.get("source_ids", ())}
         cited_in_problems = {sid for item in verified["clinical_problems"] for sid in item.get("source_ids", ())}
         pinned_focus: list[Row] = []
@@ -775,10 +789,11 @@ def verify_ai_briefing(
                     }
                 )
         if pinned_focus:
-            verified["round_focus"] = pinned_focus + verified["round_focus"]
             stats["kept_items"] += len(pinned_focus)
-        if pinned_problems:
-            verified["clinical_problems"] = pinned_problems + verified["clinical_problems"]
+        verified["round_focus"] = _promote_critical_items(verified["round_focus"], critical_ids, pinned_focus)
+        verified["clinical_problems"] = _promote_critical_items(
+            verified["clinical_problems"], critical_ids, pinned_problems
+        )
 
     citations = _attach_citations(verified)
     verified["citations"] = citations

@@ -1174,4 +1174,102 @@ describe('单病例查房', () => {
     await unresolvedSec.get('.wr-cite-btn').trigger('click')
     expect(aiSection.get('[aria-label="病历原文证据预览"]').text()).toContain('床旁胸片申请已提交')
   })
+
+  it('WARD-ROUND-FINAL-01-R2：已引用且原排第6位的危急事件及未引用补卡危急事件均在默认首屏直接可见，展开完整保留普通问题并联动原文', async () => {
+    const buildPostFixCriticalBriefing = (cited: boolean) => {
+      const order = cited ? ['C1', 'N1', 'N2', 'N3', 'N4', 'N5'] : ['C1', 'N1', 'N2', 'N3', 'N4', 'N5', 'N6']
+      const citations = order.map((sid, idx) => ({
+        index: idx + 1,
+        source_id: sid,
+        document_id: `test-${sid}`,
+        table: 'synthetic',
+        title: sid,
+        label: sid,
+        time: '',
+        role: 'current' as const,
+        snippet: `LINK-${sid}`,
+      }))
+      const problems = order.map((sid, idx) => {
+        const isCrit = sid === 'C1'
+        const src = {
+          table: 'synthetic',
+          document_id: `test-${sid}`,
+          title: sid,
+          snippet: `LINK-${sid}`,
+          source_id: sid,
+        }
+        return {
+          title: isCrit ? (cited ? '危急血钾异常处置复核' : '危急事件待核实：危急值血钾异常-C1') : `普通问题-${sid}`,
+          status: isCrit ? '危急' : '持续',
+          current_situation: isCrit ? (cited ? '合成现状-C1' : '危急值血钾异常-C1') : `合成现状-${sid}`,
+          change_summary: isCrit && cited ? '危急值新发' : '',
+          bedside_check: isCrit && !cited ? '核对危急值复查结果及当前紧急处置落实情况。' : `核对-${sid}`,
+          check_type: '核对',
+          evidence_quote: isCrit && !cited ? '危急值血钾异常-C1' : `原文-${sid}`,
+          source_ids: [sid],
+          sources: [src],
+          pinned_critical: isCrit && !cited,
+          citation_indices: [idx + 1],
+        }
+      })
+      return {
+        status: 'ready',
+        source_count: order.length,
+        clinical_problems: problems,
+        clinical_changes: [],
+        plan_followup: [],
+        unresolved_issues: [],
+        round_focus: problems.map((p) => ({
+          title: p.title,
+          reason: p.current_situation,
+          source_ids: p.source_ids,
+          sources: p.sources,
+          pinned_critical: p.pinned_critical,
+          citation_indices: p.citation_indices,
+        })),
+        bedside_questions: [],
+        citations,
+      }
+    }
+
+    for (const cited of [true, false]) {
+      const payload = buildPostFixCriticalBriefing(cited)
+      get.mockResolvedValue(response(data))
+      post.mockImplementation((url: string) => {
+        if (url.includes('/ward-round/ai-briefing')) {
+          return Promise.resolve(response(payload))
+        }
+        return Promise.resolve(response({ status: 'ready', selection: 'local', questions: [] }))
+      })
+
+      const wrap = mount(WardRoundPanel, { props })
+      await flushPromises()
+
+      const aiSection = wrap.get('[aria-label="AI 查房前要点"]')
+      const probSec = aiSection.get('[aria-label="本次查房重点"]')
+
+      // 默认首屏 5 张卡片，危急事件已在第 1 张直接可见，无需展开
+      const defaultCards = probSec.findAll('.wr-problem-card')
+      expect(defaultCards).toHaveLength(5)
+      expect(probSec.findAll('.wr-problem-card--critical')).toHaveLength(1)
+      expect(defaultCards[0].classes()).toContain('wr-problem-card--critical')
+      expect(defaultCards[0].text()).toContain(cited ? '危急血钾异常处置复核' : '危急事件待核实：危急值血钾异常-C1')
+
+      // 点击首位危急项引用 [1] 联动右侧原文
+      await defaultCards[0].get('.wr-cite-btn').trigger('click')
+      expect(aiSection.get('[aria-label="病历原文证据预览"]').text()).toContain('LINK-C1')
+
+      // 展开后完整呈现全部有效问题（场景B=6条，场景A=7条），且末位普通问题原文联动正确
+      await probSec.get('.wr-section-expand__btn').trigger('click')
+      const expandedCards = probSec.findAll('.wr-problem-card')
+      const expectedTotal = cited ? 6 : 7
+      expect(expandedCards).toHaveLength(expectedTotal)
+      const lastSid = cited ? 'N5' : 'N6'
+      expect(expandedCards[expectedTotal - 1].text()).toContain(`普通问题-${lastSid}`)
+      await expandedCards[expectedTotal - 1].get('.wr-cite-btn').trigger('click')
+      expect(aiSection.get('[aria-label="病历原文证据预览"]').text()).toContain(`LINK-${lastSid}`)
+
+      wrap.unmount()
+    }
+  })
 })
