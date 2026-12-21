@@ -2,6 +2,8 @@
 import asyncio
 import json
 
+import pytest
+
 from app.services.discharge_record_gen import qwen
 from app.services.discharge_record_gen.draft import prepare
 from app.services.discharge_record_gen.sources import Material
@@ -38,26 +40,155 @@ def test_build_flash_c_prompt_injects_department_style_and_keeps_legacy_default(
 
 
 def test_compact_long_records_preserves_focus_keywords_and_escapes_regex_meta():
-    filler = "常规查房记录，患者一般情况平稳。" * 950
-    entries = [
-        {"day": 1, "doc_type": "admission_record", "category": "入院记录", "text": "主诉发热"},
-        {"day": 3, "doc_type": "labtest_item_report", "category": "检验报告", "text": "免疫指标 CD4+(T细胞) 正常值"},
+    """真实超过 MAX_MATERIAL_CHARS(32,000) 触发压缩，验证最终 Prompt 同时保留原有转折句与转义后的专科重点词。"""
+    docs = [
         {
-            "day": 4,
-            "doc_type": "daily_course_record",
-            "category": "日常病程",
-            "text": f"首句。{filler}中期关注项 TNM(IIA) 复核。尾句。",
+            "doc_type": "admission_record",
+            "document_id": "a1",
+            "record_time": "2026-03-01 10:00:00",
+            "document_title": "入院记录",
+            "content": "主诉：发热三天。",
         },
-        {"day": 10, "doc_type": "senior_course_record", "category": "上级查房", "text": "同意出院"},
+        {
+            "doc_type": "labtest_item_report",
+            "document_id": "lab3",
+            "record_time": "2026-03-03 10:00:00",
+            "document_title": "免疫检验报告",
+            "content": "免疫指标 CD4+(T细胞) 正常值",
+        },
     ]
-    compacted = qwen._compact_long_records(
-        entries,
-        last_day=10,
+    for day in range(2, 31):
+        for idx, (doc_type, title) in enumerate(
+            (("daily_course_record", "日常病程记录"), ("senior_course_record", "上级医师查房记录"))
+        ):
+            body = "今日查房。" + "".join(
+                f"第{day}日第{idx + 1}组第{i}时段记录常规生命体征与静息观察，患者一般情况平稳。"
+                for i in range(1, 18)
+            )
+            if (day, idx) == (4, 0):
+                body += "中期关注项 TNM(IIA) 复核。因皮疹停用原抗菌药物。"
+            body += "继续观察。"
+            docs.append(
+                {
+                    "doc_type": doc_type,
+                    "document_id": f"d{day}_{idx}",
+                    "record_time": f"2026-03-{day:02d} {11 + idx}:00:00",
+                    "document_title": title,
+                    "content": body,
+                }
+            )
+
+    raw_total = sum(len(d["content"]) for d in docs)
+    assert raw_total > qwen.MAX_MATERIAL_CHARS
+
+    mat = Material(
+        {"institute_id": "U1", "patient_id": "P1", "visit_id": "V1"},
+        {
+            "name": "模拟甲",
+            "admission_datetime": "2026-03-01 09:00",
+            "discharge_datetime": "2026-03-31 09:00",
+            "discharge_dept_name": "肿瘤内科",
+        },
+        {},
+        [],
+        docs,
+        {"availability_status": "available", "prescriptions": []},
+    )
+    draft = prepare(mat)
+
+    payload_base = qwen.build_flash_c_payload(
+        mat,
+        draft,
+        identities=("U1", "P1", "V1"),
+        patient_names=("模拟甲",),
+        staff_names=(),
+        focus_keywords=(),
+    )
+    prompt_base = qwen.build_flash_c_prompt(payload_base)
+    assert "因皮疹停用原抗菌药物。" in prompt_base
+    assert "CD4+(T细胞)" not in prompt_base
+    assert "TNM(IIA)" not in prompt_base
+
+    payload_focus = qwen.build_flash_c_payload(
+        mat,
+        draft,
+        identities=("U1", "P1", "V1"),
+        patient_names=("模拟甲",),
+        staff_names=(),
         focus_keywords=("CD4+(T细胞)", "TNM(IIA)", "CA19-9"),
     )
-    texts = "\n".join(item["text"] for item in compacted)
-    assert "CD4+(T细胞)" in texts
-    assert "TNM(IIA)" in texts
+    prompt_focus = qwen.build_flash_c_prompt(payload_focus)
+    assert "因皮疹停用原抗菌药物。" in prompt_focus
+    assert "CD4+(T细胞)" in prompt_focus
+    assert "TNM(IIA)" in prompt_focus
+
+
+@pytest.mark.parametrize("slots", [12, 13])
+def test_focus_keeps_existing_turn(slots):
+    """P1-2 永久回归：30,509 / 33,045 字符真实调用链下，配置高频重点词「血压」绝不挤掉停药转折句。"""
+    turn = "因皮疹停用原抗菌药物。"
+    docs = [
+        {
+            "doc_type": "admission_record",
+            "document_id": "a",
+            "record_time": "2026-03-01 10:00:00",
+            "document_title": "入院记录",
+            "content": "主诉：胸闷两天。",
+        }
+    ]
+    for day in range(2, 31):
+        for idx, title in enumerate(["日常病程记录", "上级医师查房记录"]):
+            text = "今日查房。" + "".join(
+                f"第{day}日第{idx + 1}组第{i}时段记录患者血压及脉搏，静息测量后观察肢端循环情况，患者无明显不适。"
+                for i in range(1, slots + 1)
+            )
+            if (day, idx) == (6, 0):
+                text += turn
+            text += "继续观察。"
+            docs.append(
+                {
+                    "doc_type": ["daily_course_record", "senior_course_record"][idx],
+                    "document_id": f"d{day}_{idx}",
+                    "record_time": f"2026-03-{day:02d} {11 + idx}:00:00",
+                    "document_title": title,
+                    "content": text,
+                }
+            )
+
+    mat = Material(
+        {"institute_id": "U1", "patient_id": "P1", "visit_id": "V1"},
+        {
+            "name": "模拟甲",
+            "admission_datetime": "2026-03-01 09:00",
+            "discharge_datetime": "2026-03-31 09:00",
+            "discharge_dept_name": "心血管内科",
+        },
+        {},
+        [],
+        docs,
+        {"availability_status": "available", "prescriptions": []},
+    )
+    draft = prepare(mat)
+
+    def _build(focus):
+        payload = qwen.build_flash_c_payload(
+            mat,
+            draft,
+            identities=("U1", "P1", "V1"),
+            patient_names=("模拟甲",),
+            staff_names=(),
+            focus_keywords=focus,
+        )
+        return payload, qwen.build_flash_c_prompt(payload)
+
+    payload_a, prompt_a = _build([])
+    payload_b, prompt_b = _build(["血压"])
+    assert turn in str(payload_a) and turn in prompt_a
+    assert turn in str(payload_b) and turn in prompt_b
+    # 预算允许时，配置「血压」后 D6 应额外保留专科关注句
+    if slots == 13:
+        assert "血压" in str(payload_b["病历材料"].get("D6"))
+        assert len(str(payload_b["病历材料"].get("D6"))) > len(str(payload_a["病历材料"].get("D6")))
 
 
 def test_compose_qwen_resolves_department_and_returns_applied_style(monkeypatch):

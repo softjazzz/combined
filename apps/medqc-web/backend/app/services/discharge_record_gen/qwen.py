@@ -162,6 +162,59 @@ def format_style_block(style: ResolvedDischargeStyle | None) -> str:
     return "\n".join(lines)
 
 
+def _select_sentences_with_budget(
+    sentences: Sequence[str],
+    max_chars: int,
+    *,
+    tail_count: int = 1,
+    sep: str = "",
+    focus_re: re.Pattern[str] | None = None,
+    truncate_baseline: bool = True,
+) -> str:
+    """优先锁定首尾与原有关键转折句，科室重点词命中句仅使用剩余预算，保持原时间顺序。"""
+    if not sentences:
+        return ""
+    if len(sentences) <= 1 + tail_count:
+        joined = sep.join(dict.fromkeys(sentences))
+        if truncate_baseline and len(joined) > max_chars:
+            return joined[: max_chars - 1] + "…"
+        return joined
+
+    tail_start = len(sentences) - tail_count
+    baseline_indices: list[int] = []
+    seen_texts: set[str] = set()
+    for idx, sent in enumerate(sentences):
+        is_edge = idx == 0 or idx >= tail_start
+        if (is_edge or _KEY_COURSE_TURN_RE.search(sent)) and sent not in seen_texts:
+            seen_texts.add(sent)
+            baseline_indices.append(idx)
+
+    baseline_joined = sep.join(sentences[idx] for idx in baseline_indices)
+    if focus_re is None or len(baseline_joined) >= max_chars:
+        if truncate_baseline and len(baseline_joined) > max_chars:
+            return baseline_joined[: max_chars - 1] + "…"
+        return baseline_joined
+
+    extra_indices: list[int] = []
+    used = len(baseline_joined)
+    sep_len = len(sep)
+    for idx in range(1, tail_start):
+        sent = sentences[idx]
+        if sent in seen_texts or not focus_re.search(sent):
+            continue
+        added_len = len(sent) + sep_len
+        if used + added_len > max_chars:
+            continue
+        seen_texts.add(sent)
+        extra_indices.append(idx)
+        used += added_len
+
+    if not extra_indices:
+        return baseline_joined
+    selected = sorted((*baseline_indices, *extra_indices))
+    return sep.join(sentences[idx] for idx in selected)
+
+
 def _trim_text_with_turns(
     text: str,
     max_chars: int,
@@ -173,15 +226,14 @@ def _trim_text_with_turns(
     sentences = [s.strip() for s in re.split(r"(?<=[。！？；])", text) if s.strip()]
     if len(sentences) <= 2:
         return text[: max_chars - 1] + "…"
-    picked = [sentences[0]]
-    for s in sentences[1:-1]:
-        if _KEY_COURSE_TURN_RE.search(s) or (focus_re is not None and focus_re.search(s)):
-            picked.append(s)
-    picked.append(sentences[-1])
-    joined = "".join(dict.fromkeys(picked))
-    if len(joined) > max_chars:
-        return joined[: max_chars - 1] + "…"
-    return joined
+    return _select_sentences_with_budget(
+        sentences,
+        max_chars,
+        tail_count=1,
+        sep="",
+        focus_re=focus_re,
+        truncate_baseline=True,
+    )
 
 
 def _dedupe_labs_keep_latest_and_abnormal(entries: list[dict[str, Any]], tail_start: int) -> list[dict[str, Any]]:
@@ -209,28 +261,21 @@ def _dedupe_labs_keep_latest_and_abnormal(entries: list[dict[str, Any]], tail_st
     return kept_rev
 
 
-def _compact_long_records(
+def _stage1_and_stage2_compact(
     entries: list[dict[str, Any]],
-    last_day: int,
+    tail_start: int,
     *,
-    focus_keywords: Sequence[str] = (),
-) -> list[dict[str, Any]]:
-    """超长病程分级预算控制：优先压非末期长文书，保底保全 D1、必录专项事件、最新及异常检验与末期 4 天。"""
-    if sum(len(item["text"]) for item in entries) <= MAX_MATERIAL_CHARS:
-        return entries
-
-    focus_re = _compile_focus_regex(focus_keywords)
-    tail_start = max(1, last_day - 3)
-
+    focus_re: re.Pattern[str] | None,
+) -> list[tuple[int, dict[str, Any]]]:
     # 第一级：保留 D1、必录专项事件与末期 4 天全文；仅过滤中期正常常规检验，并对中期查房/病程去重压缩。
     seen_sentences: set[str] = set()
-    compacted: list[dict[str, Any]] = []
-    for item in entries:
+    compacted: list[tuple[int, dict[str, Any]]] = []
+    for orig_idx, item in enumerate(entries):
         day = item["day"]
         kind = item["doc_type"]
         text = item["text"]
         if day <= 1 or day >= tail_start or kind in EVENTS or kind in {"admission_record", "first_course_record"}:
-            compacted.append(item)
+            compacted.append((orig_idx, item))
             continue
 
         if kind == "labtest_item_report":
@@ -242,7 +287,7 @@ def _compact_long_records(
                 and _NORMAL_LAB_RE.search(text)
             ):
                 continue
-            compacted.append(item)
+            compacted.append((orig_idx, item))
             continue
 
         if kind in {"daily_course_record", "senior_course_record"}:
@@ -258,40 +303,85 @@ def _compact_long_records(
                 continue
             joined = "".join(unique)
             if len(joined) > 680 and len(unique) > 3:
-                focus = [
-                    s
-                    for s in unique[1:-1]
-                    if _KEY_COURSE_TURN_RE.search(s) or (focus_re is not None and focus_re.search(s))
-                ]
-                joined = "；".join(dict.fromkeys([unique[0], *focus, *unique[-2:]]))
-            compacted.append({**item, "text": joined})
+                joined = _select_sentences_with_budget(
+                    unique,
+                    680,
+                    tail_count=2,
+                    sep="；",
+                    focus_re=focus_re,
+                    truncate_baseline=False,
+                )
+            compacted.append((orig_idx, {**item, "text": joined}))
             continue
 
-        compacted.append(item)
+        compacted.append((orig_idx, item))
 
-    if sum(len(item["text"]) for item in compacted) <= MAX_MATERIAL_CHARS:
+    if sum(len(item["text"]) for _, item in compacted) <= MAX_MATERIAL_CHARS:
         return compacted
 
     # 第二级：先压缩非末期 4 天的长文书（查房/病程/会诊/阶段小结/检查/长转科段），压缩后先重算预算，不提前碰末期检验。
-    stage2: list[dict[str, Any]] = []
-    for item in compacted:
+    stage2: list[tuple[int, dict[str, Any]]] = []
+    for orig_idx, item in compacted:
         day = item["day"]
         kind = item["doc_type"]
         text = item["text"]
         is_tail = day >= tail_start
         if kind in {"transfer_in_record", "transfer_out_record"} and not is_tail:
-            stage2.append({**item, "text": _trim_text_with_turns(text, 520, focus_re=focus_re)})
+            stage2.append((orig_idx, {**item, "text": _trim_text_with_turns(text, 520, focus_re=focus_re)}))
             continue
         if kind in {"daily_course_record", "senior_course_record", "consultation_record", "summary_record"} and not is_tail:
-            stage2.append({**item, "text": _trim_text_with_turns(text, 380, focus_re=focus_re)})
+            stage2.append((orig_idx, {**item, "text": _trim_text_with_turns(text, 380, focus_re=focus_re)}))
             continue
         if kind in {"exam_item_report", "exam_master"} and not is_tail:
-            stage2.append({**item, "text": _trim_text_with_turns(text, 320, focus_re=focus_re)})
+            stage2.append((orig_idx, {**item, "text": _trim_text_with_turns(text, 320, focus_re=focus_re)}))
             continue
-        stage2.append(item)
+        stage2.append((orig_idx, item))
+    return stage2
 
-    if sum(len(item["text"]) for item in stage2) <= MAX_MATERIAL_CHARS:
-        return stage2
+
+def _compact_long_records(
+    entries: list[dict[str, Any]],
+    last_day: int,
+    *,
+    focus_keywords: Sequence[str] = (),
+) -> list[dict[str, Any]]:
+    """超长病程分级预算控制：优先压非末期长文书，保底保全 D1、必录专项事件、最新及异常检验与末期 4 天。"""
+    if sum(len(item["text"]) for item in entries) <= MAX_MATERIAL_CHARS:
+        return entries
+
+    focus_re = _compile_focus_regex(focus_keywords)
+    tail_start = max(1, last_day - 3)
+
+    stage2_pairs = _stage1_and_stage2_compact(entries, tail_start, focus_re=focus_re)
+    if sum(len(item["text"]) for _, item in stage2_pairs) <= MAX_MATERIAL_CHARS:
+        return [item for _, item in stage2_pairs]
+
+    # 全局预算兜底：若科室重点词增量导致整体超 32k 预算，先锁定无重点词基线结果，再把剩余预算按原顺序分配给重点词增量，避免挤掉既有重要病程。
+    if focus_re is not None:
+        base_pairs = _stage1_and_stage2_compact(entries, tail_start, focus_re=None)
+        base_total = sum(len(item["text"]) for _, item in base_pairs)
+        if base_total <= MAX_MATERIAL_CHARS:
+            remaining_budget = MAX_MATERIAL_CHARS - base_total
+            base_by_idx = dict(base_pairs)
+            merged: list[dict[str, Any]] = []
+            for orig_idx, item in stage2_pairs:
+                base_item = base_by_idx.get(orig_idx)
+                if base_item is not None:
+                    delta = len(item["text"]) - len(base_item["text"])
+                    if delta <= 0:
+                        merged.append(item)
+                    elif delta <= remaining_budget:
+                        merged.append(item)
+                        remaining_budget -= delta
+                    else:
+                        merged.append(base_item)
+                elif len(item["text"]) <= remaining_budget:
+                    merged.append(item)
+                    remaining_budget -= len(item["text"])
+            return merged
+        stage2 = [item for _, item in base_pairs]
+    else:
+        stage2 = [item for _, item in stage2_pairs]
 
     # 第二级 B：若非末期长文书压缩后仍超预算，对早期重复正常检验倒序去重，永久保护最新值、所有异常检验与末期 4 天。
     stage2 = _dedupe_labs_keep_latest_and_abnormal(stage2, tail_start)
@@ -341,7 +431,7 @@ def _compact_long_records(
             adjusted[idx] = item
             budget -= len(text)
         elif budget >= 120 and _priority(idx, item)[0] <= 2:
-            clipped = _trim_text_with_turns(text, budget, focus_re=focus_re)
+            clipped = _trim_text_with_turns(text, budget, focus_re=None)
             kept_indices.add(idx)
             adjusted[idx] = {**item, "text": clipped}
             budget -= len(clipped)
