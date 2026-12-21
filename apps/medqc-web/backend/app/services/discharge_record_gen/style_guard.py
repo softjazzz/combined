@@ -49,6 +49,13 @@ _ANTI_NORM_RE = re.compile(
     re.I,
 )
 _PURE_NUM_OR_PUNCT_RE = re.compile(r"^[\d\s\W_]+$")
+_OVERLAP_STRIP_RE = re.compile(r"[\s，,。\.；;：:！!？?、（）()【】\[\]「」『』“”\"'‘’\-—–]+")
+_CLAUSE_SPLIT_RE = re.compile(r"[。！？；;\n]+")
+_KEYWORD_CLAUSE_PUNCT_RE = re.compile(r"[，,。！？；;\n]")
+_MIN_WHOLE_SECTION_OVERLAP_CHARS = 6
+_MIN_CLAUSE_OVERLAP_CHARS = 8
+_MIN_CONTIGUOUS_OVERLAP_CHARS = 10
+_MIN_KEYWORD_OVERLAP_CHARS = 10
 _STOP_KEYWORDS = frozenset(
     {
         "患者",
@@ -191,9 +198,63 @@ def validate_style_payload(
     }
 
 
-def sanitize_extracted_style(raw: Mapping[str, Any]) -> tuple[dict[str, Any], list[str]]:
+def _normalize_overlap_text(text: str) -> str:
+    compact = unicodedata.normalize("NFKC", str(text or "")).lower()
+    return _OVERLAP_STRIP_RE.sub("", compact)
+
+
+def _has_contiguous_overlap(candidate_norm: str, source_norms: Sequence[str], min_len: int) -> bool:
+    if len(candidate_norm) < min_len:
+        return False
+    for src in source_norms:
+        if len(src) < min_len:
+            continue
+        for start in range(0, len(candidate_norm) - min_len + 1):
+            if candidate_norm[start : start + min_len] in src:
+                return True
+    return False
+
+
+def _section_copies_source_example(text: str, source_norms: Sequence[str]) -> bool:
+    if not source_norms:
+        return False
+    full_norm = _normalize_overlap_text(text)
+    if len(full_norm) >= _MIN_WHOLE_SECTION_OVERLAP_CHARS and any(
+        full_norm in src for src in source_norms
+    ):
+        return True
+    for clause in _CLAUSE_SPLIT_RE.split(text):
+        clause_norm = _normalize_overlap_text(clause)
+        if len(clause_norm) >= _MIN_CLAUSE_OVERLAP_CHARS and any(
+            clause_norm in src for src in source_norms
+        ):
+            return True
+    return _has_contiguous_overlap(full_norm, source_norms, _MIN_CONTIGUOUS_OVERLAP_CHARS)
+
+
+def _keyword_copies_source_example(word: str, source_norms: Sequence[str]) -> bool:
+    if not source_norms:
+        return False
+    norm = _normalize_overlap_text(word)
+    if not norm:
+        return False
+    if _KEYWORD_CLAUSE_PUNCT_RE.search(word) and len(norm) >= _MIN_WHOLE_SECTION_OVERLAP_CHARS:
+        return any(norm in src for src in source_norms)
+    if len(norm) >= _MIN_KEYWORD_OVERLAP_CHARS:
+        return any(norm in src for src in source_norms)
+    return False
+
+
+def sanitize_extracted_style(
+    raw: Mapping[str, Any],
+    *,
+    source_examples: Sequence[str] = (),
+) -> tuple[dict[str, Any], list[str]]:
     """对冷启动 LLM 提炼结果执行确定性清洗，返回 (安全草稿, 裁剪/剔除告警列表)。"""
     warnings: list[str] = []
+    source_norms = tuple(
+        norm for norm in (_normalize_overlap_text(item) for item in source_examples) if norm
+    )
 
     level = str(raw.get("detail_level") or "").strip()
     if level not in DETAIL_LEVELS:
@@ -211,6 +272,10 @@ def sanitize_extracted_style(raw: Mapping[str, Any]) -> tuple[dict[str, Any], li
         limit = SECTION_LIMITS[key]
         text = _clean_text(raw_sections.get(key, ""))
         if not text:
+            cleaned_sections[key] = ""
+            continue
+        if _section_copies_source_example(text, source_norms):
+            warnings.append(f"{label}疑似直接复制样稿原文片段，已自动清空，请改写为通用科室写法")
             cleaned_sections[key] = ""
             continue
         if _MEASUREMENT_RE.search(text):
@@ -237,7 +302,13 @@ def sanitize_extracted_style(raw: Mapping[str, Any]) -> tuple[dict[str, Any], li
     cleaned_keywords: list[str] = []
     seen_kw: set[str] = set()
     for item in raw_keywords:
-        word, err = _validate_keyword(item)
+        raw_word = _clean_text(item)
+        if not raw_word:
+            continue
+        if _keyword_copies_source_example(raw_word, source_norms):
+            warnings.append("已剔除疑似复制样稿原文片段的重点关注词")
+            continue
+        word, err = _validate_keyword(raw_word)
         if err:
             warnings.append(f"已剔除重点词：{err}")
             continue

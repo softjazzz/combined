@@ -146,7 +146,7 @@ async def extract_department_style(
     except Exception:
         raise HTTPException(502, "样稿写法提炼失败，请稍后重试或切换模型") from None
 
-    draft, warnings = sanitize_extracted_style(parsed)
+    draft, warnings = sanitize_extracted_style(parsed, source_examples=cleaned_examples)
     return {
         "draft": draft,
         "warnings": warnings,

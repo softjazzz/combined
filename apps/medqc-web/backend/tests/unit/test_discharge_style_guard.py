@@ -118,3 +118,38 @@ def test_sanitize_extracted_style_cleans_and_reports_warnings():
     assert draft["sections"]["advice"] == ""
     assert draft["focus_keywords"] == ["肌钙蛋白", "BNP"]
     assert len(warnings) >= 5
+
+
+def test_sanitize_extracted_style_strips_verbatim_sample_facts_and_keeps_style_and_short_terms():
+    sample = (
+        "出院记录\n入院情况：因胸痛入院，伴胸闷。\n"
+        "诊疗经过：因胸痛入院，行右冠脉介入治疗，术后胸痛缓解。期间复查肌钙蛋白并行冠脉造影，必要时机械通气。\n"
+        "出院情况：一般情况好。"
+    )
+    copied_sentence = "因胸痛入院，行右冠脉介入治疗，术后胸痛缓解。"
+    copied_embedded = "写法要求：因胸痛入院，行右冠脉介入治疗，术后胸痛缓解。请精简记录。"
+    copied_kw = "因胸痛入院，行右冠脉介入治疗"
+
+    draft, warnings = sanitize_extracted_style(
+        {
+            "detail_level": "standard",
+            "sections": {
+                "entry": "重点描述术前依据、手术经过及术后恢复。",
+                "course": copied_sentence,
+                "condition": copied_embedded,
+                "advice": "按时间顺序交代主要检查和处置。",
+            },
+            "focus_keywords": ["冠脉造影", "肌钙蛋白", "机械通气", copied_kw],
+        },
+        source_examples=[sample],
+    )
+    assert draft["sections"]["entry"] == "重点描述术前依据、手术经过及术后恢复。"
+    assert draft["sections"]["course"] == ""
+    assert draft["sections"]["condition"] == ""
+    assert draft["sections"]["advice"] == "按时间顺序交代主要检查和处置。"
+    assert draft["focus_keywords"] == ["冠脉造影", "肌钙蛋白", "机械通气"]
+    assert len(warnings) == 3
+    # 严禁将原始患者事实写入告警文案
+    joined_warnings = "\n".join(warnings)
+    assert "右冠脉介入治疗" not in joined_warnings
+    assert "术后胸痛缓解" not in joined_warnings
