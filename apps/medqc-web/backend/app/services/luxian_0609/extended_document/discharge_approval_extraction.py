@@ -169,14 +169,27 @@ def has_affirmative_discharge_disposition(
     """核验文本中至少存在一个非否定、非条件/暂定计划且非患方/下级医师主体的明确出院处置分句。"""
     if not text or not text.strip():
         return False
+    # 核验文本中至少存在一个非否定、非条件/暂定计划且非患方/下级医师主体的明确出院处置分句，且后续未被撤销/改为继续住院。
+    approved_seen = False
     for sentence in _QUOTE_SENTENCE_SPLIT.split(text):
         cleaned = sentence.strip()
-        if not cleaned or ("出院" not in cleaned and "离院" not in cleaned):
+        if not cleaned:
+            continue
+        if _CONTINUE_INPATIENT_OR_REVOKE_RE.search(cleaned):
+            if approved_seen:
+                return False
+            continue
+        if _POST_DISCHARGE_NEGATION_OR_UNAPPROVED_RE.search(cleaned):
+            if approved_seen:
+                return False
+            continue
+        if "出院" not in cleaned and "离院" not in cleaned:
             continue
         if _DISCHARGE_CONDITION_OR_TENTATIVE_GUARD_PATTERN.search(cleaned):
             continue
         sentence_has_senior = False
         sentence_non_senior_speaker = False
+        sentence_approved = False
         clauses = _CLAUSE_SPLIT_PATTERN.split(cleaned)
         for clause_idx, raw_clause in enumerate(clauses):
             clause = raw_clause.strip()
@@ -191,6 +204,9 @@ def has_affirmative_discharge_disposition(
                         sentence_non_senior_speaker = True
                     elif _SENIOR_SUBJECT_PATTERN.search(speaker_head):
                         sentence_has_senior = True
+            if _CONTINUE_INPATIENT_OR_REVOKE_RE.search(clause):
+                sentence_approved = False
+                continue
             has_discharge_word = ("出院" in clause) or ("离院" in clause)
             if has_discharge_word and not _DISCHARGE_NEGATION_GUARD_PATTERN.search(clause):
                 for match in _DISCHARGE_DISPOSITION_PATTERN.finditer(clause):
@@ -215,7 +231,7 @@ def has_affirmative_discharge_disposition(
                         )
                     ):
                         continue
-                    return True
+                    sentence_approved = True
             # 更新跨逗号分句的上下文主体状态（非出院前导分句，如“主任医师查房，指示病情好转，准予今日出院”或“住院医师查房，拟明日出院”）
             if _JUNIOR_PHYSICIAN_SUBJECT_PATTERN.search(clause):
                 last_junior = list(_JUNIOR_PHYSICIAN_SUBJECT_PATTERN.finditer(clause))[-1]
@@ -228,38 +244,80 @@ def has_affirmative_discharge_disposition(
                 if not _prefix_has_unoverridden_non_senior_subject(clause[last_senior.end() :]):
                     sentence_has_senior = True
                     sentence_non_senior_speaker = False
-    return False
+        if sentence_approved:
+            approved_seen = True
+    return approved_seen
 
 
-_NON_EXCLUDED_DISCHARGE_ACTION_RE = re.compile(
-    r"(?:出院|离院)(?!\s*(?:后|医嘱|用药|带药|指导|注意事项|诊断|随访|复查|指征|条件|标准))"
-    r"|(?:出院手续|离院手续|回家休养)"
+_POST_DISCHARGE_NEGATION_OR_UNAPPROVED_RE = re.compile(
+    r"(?:"
+    r"(?:出院|离院)(?:申请|请求|审批|手续|安排|决定|计划|意见)?[^。！？!?；;\n]{0,12}"
+    r"(?:尚?未(?:获批|批准|审批|通过|同意|准许|准予|明确|确定)|不予(?:批准|同意|办理)|"
+    r"未予(?:批准|同意|办理)|未获(?:批准|同意)|被(?:拒|拒绝|否决|驳回)|(?:已)?(?:撤销|撤回|取消|作废|暂缓|推迟|延迟|延期))"
+    r"|(?:出院|离院)(?:申请|请求|事宜|安排|计划)?[^。！？!?；;\n]{0,10}"
+    r"(?:需|须|待|尚需|仍需|有待)[^。！？!?；;\n]{0,12}(?:评估|评价|观察|复查|讨论|会诊|请示|审批|决定|明确|确认|进一步)"
+    r"|(?:讨论|商议|商讨|沟通|谈及|提及|咨询)[^，,。！？!?；;\n]{0,8}(?:出院|离院)(?:安排|事宜|计划|流程|问题|事项)?"
+    r")"
+)
+_CONTINUE_INPATIENT_OR_REVOKE_RE = re.compile(
+    r"(?:"
+    r"继续(?:住院|留院|在院|院内|留观|留院观察|当前住院|治疗|抗感染|观察)"
+    r"|仍需(?:住院|留院|在院|继续治疗|进一步住院)"
+    r"|留院(?:观察|治疗|继续治疗)"
+    r"|暂(?:不|缓|停)(?:出院|离院|办理出院)"
+    r"|(?:撤销|撤回|取消|收回|改为继续)(?:出院|离院|原出院|上述出院|住院)?"
+    r")"
+)
+# 仅在二次语义复核仍确认 approved+senior 后用于验证原文确含肯定处置谓词（绝不放行裸“出院”名词短语）。
+_GROUNDED_AFFIRMATIVE_DISPOSITION_RE = re.compile(
+    r"(?<![不未暂无非勿])"
+    r"(?:"
+    r"(?:同意|批准|准许|准予|允许|许可|给予|予以|予|嘱|叮嘱|建议|安排|办理|予办|准办|可|拟|准)"
+    r"[^。！？!?；;，,\n]{0,10}(?:出院|离院|回家休养|出院休养|出院手续|离院手续)"
+    r"|(?:今日|今天|当日|明日|明天)\s*(?:即|可|拟)?\s*(?:带药\s*)?(?:出院|离院|回家休养)"
+    r"|(?:带药|步行|自行|康复|好转|顺利)\s*(?:出院|离院)"
+    r"|(?:换药|拆线|拔管)\s*后\s*(?:出院|离院)"
+    r")(?!\s*(?:后|医嘱|用药|带药|指导|注意事项|诊断|随访|复查|指征|条件|标准|申请|请求|审批))"
 )
 
 
 def _has_grounded_non_excluded_discharge_evidence(
     text: str, *, senior_document_context: bool = False
 ) -> bool:
-    """在二次语义复核仍确认 approved+senior 后，核验已落地原文确含非排除出院处置且无否定/条件/非上级主体冲突。
+    """在二次语义复核仍确认 approved+senior 后，核验已落地原文确含上级医师肯定出院处置且全段无否定/待评估/继续住院/撤销冲突。
 
-    绝不放行纯查房记录（无出院/离院/回家休养）、纯出院医嘱/出院后随访、否定、条件/待定、下级医师或患方单方意见；
-    同时避免因有限动词正则遗漏（如“给予出院”“嘱出院”“建议出院”“予办出院手续”“可回家休养”）而把真实上级同意强行转为技术失败。
+    核心保护：
+    1. 扫描完整引文的所有分句与句子，绝不在首分句短路而忽略后文“继续住院治疗”“撤回/暂缓出院”等冲突；
+    2. 拒绝前向与后向否定/未获批（“出院申请尚未获批”）、待进一步评估（“出院需进一步评估”）、
+       仅讨论安排（“讨论出院安排”）、条件未满足及非上级主体；
+    3. 要求存在与上级医师主体归属一致的肯定处置谓词（支持“给予出院”“嘱出院”“建议出院”“可回家休养”“予办出院手续”等合法同义表达），
+       绝不把“上级称谓 + 裸‘出院’字样”当作同意出院证据。
     """
     if not text or not text.strip():
         return False
-    for sentence in _QUOTE_SENTENCE_SPLIT.split(text):
-        cleaned = sentence.strip()
-        if not cleaned or not _NON_EXCLUDED_DISCHARGE_ACTION_RE.search(cleaned):
+
+    approved_seen = False
+    sentences = [s.strip() for s in _QUOTE_SENTENCE_SPLIT.split(text) if s.strip()]
+    for cleaned in sentences:
+        # 若后续句子明确撤销/暂缓出院或决定继续住院治疗，推翻前文可能出现的同意结论。
+        if _CONTINUE_INPATIENT_OR_REVOKE_RE.search(cleaned):
+            if approved_seen:
+                return False
+            continue
+        if _POST_DISCHARGE_NEGATION_OR_UNAPPROVED_RE.search(cleaned):
+            if approved_seen:
+                return False
             continue
         if _DISCHARGE_CONDITION_OR_TENTATIVE_GUARD_PATTERN.search(cleaned):
             continue
+        if not _GROUNDED_AFFIRMATIVE_DISPOSITION_RE.search(cleaned):
+            continue
+
         sentence_has_senior = False
         sentence_non_senior_speaker = False
-        clauses = _CLAUSE_SPLIT_PATTERN.split(cleaned)
-        for clause_idx, raw_clause in enumerate(clauses):
-            clause = raw_clause.strip()
-            if not clause:
-                continue
+        sentence_approved = False
+        clauses = [c.strip() for c in _CLAUSE_SPLIT_PATTERN.split(cleaned) if c.strip()]
+        for clause_idx, clause in enumerate(clauses):
             if clause_idx == 0:
                 first_colons = list(_SPEAKER_COLON_PATTERN.finditer(clause))
                 if first_colons:
@@ -268,22 +326,24 @@ def _has_grounded_non_excluded_discharge_evidence(
                         sentence_non_senior_speaker = True
                     elif _SENIOR_SUBJECT_PATTERN.search(speaker_head):
                         sentence_has_senior = True
-            if _NON_EXCLUDED_DISCHARGE_ACTION_RE.search(clause) and not _DISCHARGE_NEGATION_GUARD_PATTERN.search(clause):
-                for match in _NON_EXCLUDED_DISCHARGE_ACTION_RE.finditer(clause):
-                    local_prefix = clause[: match.start()]
-                    if _prefix_has_unoverridden_non_senior_subject(
-                        local_prefix, full_clause_upto_end=clause[: match.end()]
-                    ):
-                        continue
-                    if sentence_non_senior_speaker and not _SENIOR_SUBJECT_PATTERN.search(local_prefix):
-                        continue
-                    if not (
-                        senior_document_context
-                        or sentence_has_senior
-                        or _SENIOR_SUBJECT_PATTERN.search(local_prefix)
-                    ):
-                        continue
-                    return True
+            if _DISCHARGE_NEGATION_GUARD_PATTERN.search(clause) or _CONTINUE_INPATIENT_OR_REVOKE_RE.search(clause):
+                sentence_approved = False
+                continue
+            for match in _GROUNDED_AFFIRMATIVE_DISPOSITION_RE.finditer(clause):
+                local_prefix = clause[: match.start()]
+                if _prefix_has_unoverridden_non_senior_subject(
+                    local_prefix, full_clause_upto_end=clause[: match.end()]
+                ):
+                    continue
+                if sentence_non_senior_speaker and not _SENIOR_SUBJECT_PATTERN.search(local_prefix):
+                    continue
+                if not (
+                    senior_document_context
+                    or sentence_has_senior
+                    or _SENIOR_SUBJECT_PATTERN.search(local_prefix)
+                ):
+                    continue
+                sentence_approved = True
             if _JUNIOR_PHYSICIAN_SUBJECT_PATTERN.search(clause):
                 last_junior = list(_JUNIOR_PHYSICIAN_SUBJECT_PATTERN.finditer(clause))[-1]
                 if not _SENIOR_SUBJECT_PATTERN.search(clause[last_junior.end() :]):
@@ -295,7 +355,9 @@ def _has_grounded_non_excluded_discharge_evidence(
                 if not _prefix_has_unoverridden_non_senior_subject(clause[last_senior.end() :]):
                     sentence_has_senior = True
                     sentence_non_senior_speaker = False
-    return False
+        if sentence_approved:
+            approved_seen = True
+    return approved_seen
 
 
 class DischargeApprovalLLMClient(Protocol):
@@ -376,7 +438,8 @@ _OPINION_GUIDE = (
     "复查、检查结果待定后才出院的仍为conditional。"
     "只有对应同一份文书明确记载前提已经完成或满足，并同时载明上级已经批准出院，才用approved；"
     "描述既往治疗已经完成及患者当前好转或稳定后明确批准出院，不属于未满足条件。"
-    "仅患者或家属要求用patient_request；明确不同意用denied；其余用unknown。"
+    "仅患者或家属要求用patient_request；明确不同意、申请尚未获批、撤销出院或决定继续住院治疗用denied；"
+    "仅讨论出院安排、出院需进一步评估或主体/处置状态不明用conditional或unknown，绝不得记为approved。"
 )
 
 
@@ -1364,18 +1427,46 @@ def _has_verified_preceding_senior_context(
     return True
 
 
+def _has_subsequent_document_revocation(
+    assertion: DischargeApprovalAssertion,
+    document: DischargeApprovalInput | None,
+) -> bool:
+    """检查同文书在已选引文之后是否出现明确的撤回出院、暂缓出院或继续住院治疗语句。
+
+    防止模型在分句/分段抽取时仅引用前文“同意出院”而忽略同文书后文“下午高热撤回出院决定，继续住院治疗”。
+    """
+    if document is None or assertion.source_span is None:
+        return False
+    end = assertion.source_span[1]
+    if end < 0 or end >= len(document.text):
+        return False
+    trailing = document.text[end:]
+    if not trailing.strip():
+        return False
+    revoked = False
+    for sentence in _QUOTE_SENTENCE_SPLIT.split(trailing):
+        cleaned = sentence.strip()
+        if not cleaned:
+            continue
+        if _CONTINUE_INPATIENT_OR_REVOKE_RE.search(cleaned) or _POST_DISCHARGE_NEGATION_OR_UNAPPROVED_RE.search(cleaned):
+            revoked = True
+        elif revoked and has_affirmative_discharge_disposition(cleaned, senior_document_context=True):
+            revoked = False
+    return revoked
+
+
 def _approval_passage_lacks_disposition(
     assertion: DischargeApprovalAssertion,
     *,
     document: DischargeApprovalInput | None = None,
 ) -> bool:
-    return (
-        assertion.opinion == "approved"
-        and assertion.role == "senior"
-        and not has_affirmative_discharge_disposition(
-            assertion.quote,
-            senior_document_context=_has_verified_preceding_senior_context(assertion, document),
-        )
+    if assertion.opinion != "approved" or assertion.role != "senior":
+        return False
+    if _has_subsequent_document_revocation(assertion, document):
+        return True
+    return not has_affirmative_discharge_disposition(
+        assertion.quote,
+        senior_document_context=_has_verified_preceding_senior_context(assertion, document),
     )
 
 
@@ -1650,11 +1741,15 @@ async def extract_discharge_approval(
             doc_item = documents_by_id.get(assertion.local_doc_id)
             if not _approval_passage_lacks_disposition(assertion, document=doc_item):
                 continue
-            # 二次定向语义复核仍确认 approved+senior 时，核查原文是否确含非排除出院处置且无否定/条件/非上级冲突；
+            # 二次定向语义复核仍确认 approved+senior 时，须先确认同文书后文不存在撤回/继续住院冲突，
+            # 再核查原文是否确含非排除出院处置且无否定/条件/非上级冲突；
             # 避免因有限动词正则未命中（如“给予出院”“嘱出院”“建议出院”“可回家休养”）直接把有效原文转为技术失败。
-            if _has_grounded_non_excluded_discharge_evidence(
-                assertion.quote,
-                senior_document_context=_has_verified_preceding_senior_context(assertion, doc_item),
+            if (
+                not _has_subsequent_document_revocation(assertion, doc_item)
+                and _has_grounded_non_excluded_discharge_evidence(
+                    assertion.quote,
+                    senior_document_context=_has_verified_preceding_senior_context(assertion, doc_item),
+                )
             ):
                 logger.info(
                     "LX0609 discharge_approval_regex_conflict_resolved local_doc_id=%s",

@@ -277,6 +277,13 @@ class _StubModelDouble:
                 "quote": "",
                 "matched_item_count": 0,
             }
+        elif "section_locator" in str(schema_name):
+            payload = {
+                "status": "missing",
+                "heading_text": "",
+                "section_text": "",
+                "next_heading_text": "",
+            }
         else:
             payload = {
                 "chief_signal_kind": "localized_symptom_or_sign",

@@ -220,9 +220,18 @@ async def test_group_a_llm_section_locator_grounding_guards_and_reuse() -> None:
     assert res_dup.status == "verification_failed"
     assert res_dup.reason_code == "ambiguous_multiple_matches"
 
-    # 11. 正常逐字定位成功 + 同快照同文书同栏目二次读取直接复用（0 新增模型调用）
+    # 11. 正常逐字定位成功（含标题与下一栏目边界锚点）+ 同快照同文书同栏目二次读取直接复用（0 新增模型调用）
     clear_section_locator_cache()
-    ok_llm = _SequencedJSONLLM([{"status": "found", "section_text": SHARED_HPI}])
+    ok_llm = _SequencedJSONLLM(
+        [
+            {
+                "status": "found",
+                "heading_text": "现病史",
+                "section_text": SHARED_HPI,
+                "next_heading_text": "拟诊讨论",
+            }
+        ]
+    )
     with collect_section_locator_metrics() as metrics:
         first = await locate_document_section_via_llm(
             snapshot_hash="snap-reuse",
@@ -407,11 +416,15 @@ async def test_group_b_rule_12_01_01_llm_locator_fallback_and_missing_or_cross_d
         {"admission_record": [adm_row], "first_course_record": [fc_row_with_sub]},
     )
 
-    # 1) 受控 LLM 精确定位两篇原文后，送入既有完全相同算法 -> non_compliant
+    # 1) 入院记录已由确定性单侧提取命中（0 LLM调用），仅对含未登记子标题的首程触发 1 次 LLM 精确定位 -> non_compliant
     ok_llm = _SequencedJSONLLM(
         [
-            {"status": "found", "section_text": SHARED_HPI},
-            {"status": "found", "section_text": SHARED_HPI},
+            {
+                "status": "found",
+                "heading_text": "病例特点：",
+                "section_text": SHARED_HPI,
+                "next_heading_text": "拟诊讨论：",
+            },
         ]
     )
     with material_review():
@@ -431,7 +444,7 @@ async def test_group_b_rule_12_01_01_llm_locator_fallback_and_missing_or_cross_d
             evidence_materials=session.materials,
         )
     assert red_ok[0].final_state.value == "non_compliant"
-    assert ex_ok.llm_call_count == 2
+    assert ex_ok.llm_call_count == 1
 
     # 2) 缺少真实栏目 -> LLM 返回 missing -> 保留 data_gap
     clear_section_locator_cache()

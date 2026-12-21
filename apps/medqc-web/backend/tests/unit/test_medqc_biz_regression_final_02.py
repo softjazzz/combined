@@ -476,6 +476,49 @@ def test_p1_death_safety_protections_remain_rejected(
     )
 
 
+@pytest.mark.asyncio
+async def test_p1_death_patient_auto_discharge_request_restored_protection() -> None:
+    """恢复原回归保护输入：{"discharge_condition":"一般","record_content":"患方要求自动出院。"}。
+    允许进入受控 LLM 核验（绝不走 fast_pass），但仅凭请求表述即使模型误判存活离院也不得判四条死亡规则不适用。
+    """
+    from app.services.luxian_0609.extended_document.death_fallback_semantics import (
+        verify_ordinary_alive_discharge_semantics,
+    )
+
+    doc = {"discharge_condition": "一般", "record_content": "患方要求自动出院。"}
+    triage = _evaluate_ordinary_discharge_outcome_safety(
+        doc, {}, resolved_condition="一般", resolved_order="按时服药"
+    )
+    assert triage in {"needs_semantics", "reject"}
+    assert triage != "fast_pass"
+
+    class _OverEagerLLM:
+        async def generate(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "status": "self_discharge_alive",
+                                    "outcome_basis": "completed_alive_discharge",
+                                    "evidence_quote": "患方要求自动出院。",
+                                },
+                                ensure_ascii=False,
+                            )
+                        },
+                        "finish_reason": "stop",
+                    }
+                ]
+            }
+
+    outcome = await verify_ordinary_alive_discharge_semantics(
+        discharge_row=doc,
+        llm_client=_OverEagerLLM(),
+    )
+    assert outcome.verified is False
+
+
 def test_p1_death_four_rules_e2e_ordinary_order_with_qita_vs_ama_and_death() -> None:
     """真实死亡4规则端到端：普通存活出院（医嘱含“其他不适随诊”）恢复 not_applicable；自动出院、明确转归不明与真实死亡继续保护。"""
     # 场景1：普通存活出院（自由文本出院情况 + 出院医嘱含“若有其他不适及时随诊”，无结构化转归列）

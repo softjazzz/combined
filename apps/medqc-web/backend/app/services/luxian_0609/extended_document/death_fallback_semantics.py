@@ -63,14 +63,34 @@ _ORDER_ONLY_MARKERS = (
     "出院带药",
     "出院用药",
     "门诊随访",
+    "随访",
     "定期复查",
+    "复查",
     "不适随诊",
     "注意休息",
     "清淡饮食",
+    "康复训练",
+    "建议",
 )
+# 仅认可明确的临床存活结局状态表述（严禁单字“可”匹配“可门诊随访”，也不把裸“要求/拟/计划出院”当已存活结局）。
 _CLINICAL_OUTCOME_SIGNAL_RE = re.compile(
-    r"(?:好转|治愈|痊愈|缓解|平稳|稳定|良好|神清|神志清|可|正常|出院情况|出院时|自动出院|签字出院|"
-    r"非医嘱离院|转院|转上级医院|转外院|离院|准予出院|办理出院|生命体征)"
+    r"(?:好转|治愈|痊愈|缓解|平稳|稳定|良好|神清|神志清|神志清楚|生命体征平稳|生命体征稳定|"
+    r"一般情况可|精神可|饮食可|睡眠可|二便可|无明显不适|症状消失|病情稳定|病情平稳|"
+    r"(?<!要求)(?<!申请)(?<!拟)(?<!计划)(?<!准备)(?:办理出院|准予出院|已出院|已离院|已转院|自行离院|步行出院|康复出院))"
+)
+_NON_COMPLETED_REQUEST_OR_PLAN_RE = re.compile(
+    r"(?:(?:患方|家属|患者|病人)?(?:要求|申请|提出|希望)(?:自动出院|签字出院|非医嘱离院|转院|转上级医院|转外院|出院)"
+    r"|(?:拟|计划|准备|预计|打算)(?:明日|今日|近期|择期)?(?:办理)?(?:出院|离院|转院)(?:手续)?"
+    r"|(?:已|予以)?(?:告知|交代|交待)[^。！？；;\n]{0,12}死亡风险)"
+)
+_OUTCOME_BASIS_VALUES = frozenset(
+    {
+        "completed_alive_discharge",
+        "order_or_followup_only",
+        "request_or_plan_only",
+        "risk_disclosure_only",
+        "unknown_or_conflict",
+    }
 )
 _DEATH_METRICS_SINK: ContextVar[list[dict[str, Any]] | None] = ContextVar(
     "lx0609_death_fallback_metrics_sink", default=None
@@ -166,12 +186,22 @@ def _quote_grounded(quote: Any, raw_text: str) -> bool:
 
 
 def _quote_is_order_or_followup_only(quote: str) -> bool:
-    """严禁仅凭出院带药、随访或康复建议判定患者存活。"""
+    """严禁仅凭出院带药、随访、复查或康复建议判定患者存活。"""
     cleaned = _clean(quote)
     if not cleaned:
         return True
     has_order_marker = any(marker in cleaned for marker in _ORDER_ONLY_MARKERS)
     if has_order_marker and not _CLINICAL_OUTCOME_SIGNAL_RE.search(cleaned):
+        return True
+    return False
+
+
+def _quote_is_request_plan_or_risk_only(quote: str) -> bool:
+    """严禁仅凭出院/转院请求、将来计划或死亡风险告知判定已实际存活离院。"""
+    cleaned = _clean(quote)
+    if not cleaned:
+        return True
+    if _NON_COMPLETED_REQUEST_OR_PLAN_RE.search(cleaned) and not _CLINICAL_OUTCOME_SIGNAL_RE.search(cleaned):
         return True
     return False
 
@@ -282,27 +312,38 @@ async def verify_ordinary_alive_discharge_semantics(
         "8. conflicting_outcome：文书内结构化字段与正文或不同段落对生死/转归存在相互矛盾的记载。\n"
         "9. unknown：无法确认本次住院实际存活出院结局，包括但不限于：\n"
         "   - 否定或未改善表述且缺少明确存活离院状态（如“尚未明显好转”“症状未缓解、生命体征不平稳”“濒死状态”）；\n"
-        "   - 仅写出院带药、随访、复查或“建议康复训练”而未说明实际出院状态；\n"
-        "   - 条件/假设/待定表述（如“若病情好转可出院”“待病情稳定后可出院”）；\n"
+        "   - 仅写出院带药、门诊随访、定期复查、出院医嘱或“建议康复训练”而未说明实际存活出院状态；\n"
+        "   - 仅提出出院或转院请求（如“患方要求自动出院”“家属要求转院”），未明确记载已实际存活完成离院/转院；\n"
+        "   - 仅提出将来计划、拟出院或条件/假设/待定表述（如“拟办理出院手续”“计划明日出院”“若病情好转可出院”）；\n"
+        "   - 仅告知死亡风险（如“已告知死亡风险”），无实际存活离院结局证据；\n"
+        "   - 放弃治疗或病情恶化且结局不明；\n"
         "   - 仅写“今日出院”“办理出院”等空泛表述或“转归未知/不详”。\n"
-        "要求：若返回上述 1–6 类存活出院状态，evidence_quote 必须是从下方文书内容中原样连续截取的、直接证明本次存活出院的临床情况/转归原文片段"
-        "（不得仅截取“出院医嘱/出院带药/门诊随访”）；否则 evidence_quote 填相关原文片段或空字符串。\n\n"
+        "要求：\n"
+        "- outcome_basis 必须准确标明引文的性质：仅当引文直接证明本次住院已实际完成存活出院/存活转院的临床状态时填 \"completed_alive_discharge\"；"
+        "若仅含医嘱/带药/随访/复查填 \"order_or_followup_only\"；若仅含请求或计划填 \"request_or_plan_only\"；"
+        "若仅含死亡风险告知填 \"risk_disclosure_only\"；其余填 \"unknown_or_conflict\"。\n"
+        "- 若返回上述 1–6 类存活出院状态，evidence_quote 必须是从下方文书内容中原样连续截取的、直接证明本次已实际存活出院的临床情况/转归原文片段"
+        "（不得仅截取“出院医嘱/出院带药/门诊随访/要求出院/拟出院/告知死亡风险”）；否则 evidence_quote 填相关原文片段或空字符串。\n\n"
         f"文书内容：\n{redacted_text}\n\n"
-        '请只返回严格 JSON：{"status": "improved_discharge|cured_discharge|self_discharge_alive|transfer_alive|death_risk_only_alive|history_or_family_death_only|actual_death|conflicting_outcome|unknown", "evidence_quote": "原文连续片段或空"}'
+        '请只返回严格 JSON：{"status": "improved_discharge|cured_discharge|self_discharge_alive|transfer_alive|death_risk_only_alive|history_or_family_death_only|actual_death|conflicting_outcome|unknown", "outcome_basis": "completed_alive_discharge|order_or_followup_only|request_or_plan_only|risk_disclosure_only|unknown_or_conflict", "evidence_quote": "原文连续片段或空"}'
     )
     response_format = {
         "type": "json_schema",
         "json_schema": {
-            "name": "luxian_0609_ordinary_alive_discharge_check_v2",
+            "name": "luxian_0609_ordinary_alive_discharge_check_v3",
             "strict": True,
             "schema": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["status", "evidence_quote"],
+                "required": ["status", "outcome_basis", "evidence_quote"],
                 "properties": {
                     "status": {
                         "type": "string",
                         "enum": sorted(_ALL_MODEL_STATUSES),
+                    },
+                    "outcome_basis": {
+                        "type": "string",
+                        "enum": sorted(_OUTCOME_BASIS_VALUES),
                     },
                     "evidence_quote": {"type": "string"},
                 },
@@ -360,9 +401,25 @@ async def verify_ordinary_alive_discharge_semantics(
         )
         _record_death_metric(outcome)
         return outcome
+    outcome_basis = parsed.get("outcome_basis")
+    if outcome_basis is not None and outcome_basis != "completed_alive_discharge":
+        outcome = DeathFallbackSemanticOutcome(
+            False,
+            "unresolved",
+            llm_call_count=calls,
+            prompt_tokens=pt,
+            completion_tokens=ct,
+            total_tokens=tt,
+            api_time=api_t,
+            retry_triggered=retry_triggered,
+            evidence_verified=False,
+        )
+        _record_death_metric(outcome)
+        return outcome
     if (
         not _quote_grounded(quote, raw_text)
         or _quote_is_order_or_followup_only(str(quote))
+        or _quote_is_request_plan_or_risk_only(str(quote))
         or _HARD_DEATH_QUOTE_RE.search(str(quote)) is not None
     ):
         outcome = DeathFallbackSemanticOutcome(

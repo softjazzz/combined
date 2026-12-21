@@ -1,10 +1,12 @@
 """受控 LLM 原文栏目定位兜底模块（仅在结构化字段为空且确定性栏目解析不可靠时触发）。
 
 严格职责边界：
-- LLM 只负责阅读单篇正式授权的冻结文书，判断目标栏目是否存在并摘录完整原文片段；
-- 程序严格核验：原文逐字一致（支持脱敏占位符精确回映原切片）、出现位置唯一、
-  不位于引号/括号/外院病历摘录嵌套内、不跨文书拼接、不接受改写或概括；
-- 同一快照/文书/栏目优先复用本次请求内的已核验结果，不引入复杂外部缓存架构；
+- LLM 只负责阅读单篇正式授权的冻结文书，判断目标栏目是否存在并摘录完整原文片段及标题/边界锚点；
+- 程序严格核验：原文逐字一致（支持脱敏占位符精确回映原切片并反验脱敏等价）、出现位置唯一、
+  目标栏目归属一致（拒绝错栏）、不跨越相邻栏目边界、不截取不完整片段、不位于引号/括号/外院病历摘录嵌套内、
+  不跨文书拼接、不接受改写或概括；
+- 优先采用当前任务/冻结会话内受控复用（ContextVar，会话退出即自动释放，不无期限保留原始病历片段）；
+  独立无会话调用严格按患者/住院身份、快照哈希、文书 ID、原文指纹、栏目、规则范围、模型与 Prompt 版本隔离；
 - 仅在可修复的 JSON 语法或空回复故障时最多额外修复重试 1 次（总计最多 2 次调用）。
 """
 
@@ -14,6 +16,7 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+import hashlib
 import json
 import logging
 import re
@@ -22,32 +25,87 @@ from time import perf_counter
 from typing import Any, Iterator, Mapping, Sequence
 
 from .cache_document_source_adapter import (
+    _HEADINGS as _ADAPTER_HEADINGS,
+    _classify_heading_match,
     _closed_parenthesis_spans,
+    _compact_heading_key,
+    _compiled_section_spec,
+    _heading_label,
+    _heading_token_start,
     _in_closed_span,
     _inside_local_parenthesis,
     _inside_unclosed_quote,
 )
-from .llm_prompt_privacy import redact_luxian_0609_patient_privacy
+from .llm_prompt_privacy import (
+    luxian_0609_llm_call_failure_reason,
+    redact_luxian_0609_patient_privacy,
+)
 from .structured_output import structured_output_kwargs, supports_strict_json_schema
 
 logger = logging.getLogger(__name__)
 
+LOCATOR_PROMPT_VERSION = "lx0609_section_locator_v2"
 SUPPORTED_LOCATOR_SECTION_LABELS = frozenset(
     {"现病史", "病例特点", "主诉", "初步诊断", "鉴别诊断"}
 )
 _LOCATOR_STATUSES = frozenset({"found", "missing", "ambiguous", "unknown"})
 _MAX_DOCUMENT_CHARS = 16000
 _MAX_COMPLETION_TOKENS = 1800
-_MAX_SNAPSHOT_CACHE_ENTRIES = 256
+_MAX_SNAPSHOT_CACHE_ENTRIES = 128
 _REDACTION_TOKEN_RE = re.compile(r"\[[^\]]{1,24}已脱敏\]")
 _FOREIGN_EXCERPT_PREFIX_RE = re.compile(
     r"(?:外院病历摘录|外院病历|外院记录|引述外院|既往参考|引用外院|摘录外院|外院出院记录)"
     r"[^\r\n]{0,20}[:：]\s*$"
 )
 _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*([\s\S]*?)\s*```$", re.IGNORECASE)
+_BOUNDARY_HEADINGS: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        (
+            *_ADAPTER_HEADINGS,
+            "个人史",
+            "婚姻史",
+            "婚育史",
+            "婚姻及生育史",
+            "月经史",
+            "生育史",
+            "月经生育史",
+            "家族史",
+            "过敏史",
+            "专科检查",
+            "专科情况",
+            "神经系统检查",
+            "院内辅助检查",
+            "院外辅助检查",
+            "住院医生签名",
+            "住院医师签名",
+        )
+    )
+)
+_HEADING_DECORATION_PREFIX_RE = re.compile(
+    r"^(?:[（(]?(?:[一二三四五六七八九十]+|\d{1,2})[）)、.．]\s*)*[【\[]*"
+)
+_HEADING_DECORATION_SUFFIX_RE = re.compile(r"[】\]]*[:：\s]*$")
+_STRUCTURAL_HEADING_SHAPE_RE = re.compile(
+    r"^(?:[（(]?(?:[一二三四五六七八九十]+|\d{1,2})[）)、.．]\s*)?"
+    r"(?:[【\[][^\r\n【\[\]】]{1,18}[】\]][:：]?|[^\r\n。！？；;，,]{1,18}[:：]+)$"
+)
+# 目标栏目合理别名映射仅覆盖院方既有标准等价标题（避免无边界扩充关键词清单）
+_EQUIVALENT_TARGET_LABELS: Mapping[str, frozenset[str]] = {
+    "现病史": frozenset({"现病史"}),
+    "病例特点": frozenset({"病例特点", "本病例特点", "患者病例特点"}),
+    "主诉": frozenset({"主诉"}),
+    "初步诊断": frozenset({"初步诊断", "入院诊断", "第一诊断"}),
+    "鉴别诊断": frozenset({"鉴别诊断"}),
+}
 
 _CACHE_LOCK = threading.Lock()
-_SECTION_CACHE: "OrderedDict[tuple[str, str, str, str, str], SectionLocateResult]" = OrderedDict()
+_SECTION_CACHE: "OrderedDict[tuple[str, ...], SectionLocateResult]" = OrderedDict()
+_SESSION_CACHE: ContextVar[dict[tuple[str, ...], "SectionLocateResult"] | None] = ContextVar(
+    "lx0609_section_locator_session_cache", default=None
+)
+_SESSION_CACHE_ENABLED: ContextVar[bool] = ContextVar(
+    "lx0609_section_locator_cache_enabled", default=True
+)
 _METRICS_SINK: ContextVar[list[dict[str, Any]] | None] = ContextVar(
     "lx0609_section_locator_metrics_sink", default=None
 )
@@ -60,6 +118,7 @@ class SectionLocateResult:
     start: int | None = None
     end: int | None = None
     reason_code: str = ""
+    heading_text: str = ""
     llm_call_count: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0
@@ -67,6 +126,36 @@ class SectionLocateResult:
     api_time: float = 0.0
     from_cache: bool = False
     retry_triggered: bool = False
+
+
+@dataclass(frozen=True)
+class _TopLevelHeading:
+    label: str
+    token_start: int
+    body_start: int
+    raw_token: str
+
+
+@contextmanager
+def section_locator_session(*, enabled: bool = True) -> Iterator[dict[tuple[str, ...], SectionLocateResult]]:
+    """当前任务/冻结会话内的受控栏目复用作用域，退出时自动释放全部原文切片。
+
+    若外层已显式禁用缓存（例如独立验收 use_execution_cache=False），内层自动继承禁用态。
+    """
+    effective_enabled = bool(enabled and _SESSION_CACHE_ENABLED.get())
+    existing = _SESSION_CACHE.get()
+    if effective_enabled and existing is not None:
+        yield existing
+        return
+    store: dict[tuple[str, ...], SectionLocateResult] = {}
+    tok_store = _SESSION_CACHE.set(store if effective_enabled else None)
+    tok_enabled = _SESSION_CACHE_ENABLED.set(effective_enabled)
+    try:
+        yield store
+    finally:
+        store.clear()
+        _SESSION_CACHE.reset(tok_store)
+        _SESSION_CACHE_ENABLED.reset(tok_enabled)
 
 
 @contextmanager
@@ -81,9 +170,19 @@ def collect_section_locator_metrics() -> Iterator[list[dict[str, Any]]]:
 
 
 def clear_section_locator_cache() -> None:
-    """清空进程内快照级栏目定位复用表（仅供测试隔离使用）。"""
+    """清空进程内兜底栏目定位复用表（仅供测试隔离使用）。"""
     with _CACHE_LOCK:
         _SECTION_CACHE.clear()
+
+
+def _model_identity_key(llm_client: Any, explicit_model_key: str = "") -> str:
+    if explicit_model_key:
+        return explicit_model_key
+    for attr in ("model", "model_name", "_model", "deployment"):
+        val = getattr(llm_client, attr, None)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return type(llm_client).__name__
 
 
 def _record_metric(
@@ -178,64 +277,280 @@ def _find_exact_occurrences(haystack: str, needle: str) -> list[tuple[int, int]]
     return hits
 
 
+def _scan_top_level_headings(text: str) -> tuple[_TopLevelHeading, ...]:
+    """复用既有纯结构边界分类器扫描顶层有效已知栏目标题（跳过引号/括号/外层冒号嵌套）。"""
+    if not text:
+        return ()
+    pattern, canonical_by_compact = _compiled_section_spec(_BOUNDARY_HEADINGS)
+    closed_parens = _closed_parenthesis_spans(text)
+    paren_idx = 0
+    prev_match: re.Match[str] | None = None
+    headings: list[_TopLevelHeading] = []
+    for match in pattern.finditer(text):
+        token_start = _heading_token_start(match)
+        in_closed, paren_idx = _in_closed_span(token_start, closed_parens, paren_idx)
+        cls = _classify_heading_match(
+            text,
+            match,
+            prev_match,
+            in_closed_paren=in_closed,
+        )
+        if cls != "valid":
+            continue
+        label = _heading_label(match, canonical_by_compact)
+        headings.append(
+            _TopLevelHeading(
+                label=label,
+                token_start=token_start,
+                body_start=match.end(),
+                raw_token=text[token_start : match.end()],
+            )
+        )
+        prev_match = match
+    return tuple(headings)
+
+
+def _normalize_heading_name(raw_heading: str) -> str:
+    compact = _compact_heading_key(str(raw_heading or "").strip())
+    compact = _HEADING_DECORATION_PREFIX_RE.sub("", compact)
+    compact = _HEADING_DECORATION_SUFFIX_RE.sub("", compact)
+    return compact
+
+
+def _heading_belongs_to_target(raw_heading: str, target_label: str) -> str:
+    """判定标题原文与目标栏目的归属关系：'match' | 'conflict_other_section' | 'non_standard'。"""
+    normalized = _normalize_heading_name(raw_heading)
+    if not normalized:
+        return "non_standard"
+    allowed = _EQUIVALENT_TARGET_LABELS.get(target_label, frozenset({target_label}))
+    if normalized in allowed:
+        return "match"
+    # 检查是否明确属于另一标准栏目（拒绝错栏）
+    known_other = {_compact_heading_key(h) for h in _BOUNDARY_HEADINGS} - allowed
+    if normalized in known_other:
+        return "conflict_other_section"
+    return "non_standard"
+
+
 def _remap_redacted_span_to_original(
     original: str,
     redacted: str,
     redacted_quote: str,
-) -> tuple[str, int, int] | tuple[None, None, str]:
-    """将脱敏正文中的唯一逐字匹配片段精确回映到原始冻结正文；拒绝模糊/多处匹配。"""
+    *,
+    redacted_heading: str = "",
+) -> tuple[str, int, int, int | None] | tuple[None, None, str, None]:
+    """将脱敏正文中的逐字片段精确回映到原始冻结正文；支持标题+正文联合唯一消歧并反验脱敏一致性。
+
+    返回 (mapped_text, start, end, heading_start_or_None) 或 (None, None, err_code, None)。
+    """
     quote = redacted_quote.strip()
     if not quote:
-        return None, None, "empty_quote"
+        return None, None, "empty_quote", None
 
+    heading = redacted_heading.strip()
     redacted_hits = _find_exact_occurrences(redacted, quote)
     if not redacted_hits:
-        return None, None, "quote_not_in_source"
-    if len(redacted_hits) > 1:
-        return None, None, "ambiguous_multiple_matches"
+        return None, None, "quote_not_in_source", None
 
-    r_start, r_end = redacted_hits[0]
+    chosen_r_span: tuple[int, int] | None = None
+    chosen_r_heading_start: int | None = None
+
+    if len(redacted_hits) == 1:
+        chosen_r_span = redacted_hits[0]
+        if heading:
+            h_hits = [
+                (hs, he)
+                for hs, he in _find_exact_occurrences(redacted, heading)
+                if he <= chosen_r_span[0] and not redacted[he : chosen_r_span[0]].strip()
+            ]
+            if not h_hits:
+                return None, None, "heading_not_adjacent_to_section", None
+            chosen_r_heading_start = h_hits[-1][0]
+    else:
+        # 相同正文出现在多个栏目时，必须依赖唯一紧邻的栏目标题原文消歧，否则拒绝。
+        if not heading:
+            return None, None, "ambiguous_multiple_matches", None
+        anchored: list[tuple[tuple[int, int], int]] = []
+        h_hits = _find_exact_occurrences(redacted, heading)
+        for rs, re_ in redacted_hits:
+            matched_h = [hs for hs, he in h_hits if he <= rs and not redacted[he:rs].strip()]
+            if matched_h:
+                anchored.append(((rs, re_), matched_h[-1]))
+        if len(anchored) != 1:
+            return None, None, "ambiguous_multiple_matches" if len(anchored) > 1 else "heading_not_adjacent_to_section", None
+        chosen_r_span, chosen_r_heading_start = anchored[0]
+
+    r_start, r_end = chosen_r_span
     if original == redacted:
-        return original[r_start:r_end], r_start, r_end
+        return original[r_start:r_end], r_start, r_end, chosen_r_heading_start
 
-    # 原文含脱敏替换时：若切片本身不含脱敏占位符，直接按精确唯一性在原文中定位；
-    # 若含占位符，将占位符转成精确受限匹配并在原文中要求唯一命中。
-    if not _REDACTION_TOKEN_RE.search(quote):
-        orig_hits = _find_exact_occurrences(original, quote)
-        if len(orig_hits) == 1:
-            o_start, o_end = orig_hits[0]
-            return original[o_start:o_end], o_start, o_end
-        return None, None, "ambiguous_multiple_matches" if len(orig_hits) > 1 else "redaction_remap_failed"
+    # 原文与脱敏文不同时：连同标题锚点（若有）构造原文候选，并强制校验脱敏回映等价性，
+    # 防止因脱敏占位符导致切片错误落到原文其他位置。
+    def _build_token_regex(piece: str) -> str:
+        if not _REDACTION_TOKEN_RE.search(piece):
+            return re.escape(piece)
+        parts = _REDACTION_TOKEN_RE.split(piece)
+        return r"[^\r\n]{1,64}?".join(re.escape(part) for part in parts)
 
-    parts = _REDACTION_TOKEN_RE.split(quote)
-    pattern_str = r"[^\r\n]{1,64}?".join(re.escape(part) for part in parts)
-    matches = list(re.finditer(pattern_str, original))
-    if len(matches) != 1:
-        return None, None, "ambiguous_multiple_matches" if len(matches) > 1 else "redaction_remap_failed"
-    m = matches[0]
-    return original[m.start() : m.end()], m.start(), m.end()
+    if chosen_r_heading_start is not None:
+        prefix_slice = redacted[chosen_r_heading_start:r_start]
+        combined_re = re.compile(
+            f"(?P<h>{_build_token_regex(prefix_slice)})(?P<body>{_build_token_regex(quote)})"
+        )
+        matches = list(combined_re.finditer(original))
+        valid_matches = [
+            m
+            for m in matches
+            if redact_luxian_0609_patient_privacy(m.group("body")).strip() == quote
+        ]
+        if len(valid_matches) != 1:
+            return (
+                None,
+                None,
+                "ambiguous_multiple_matches" if len(valid_matches) > 1 else "redaction_remap_failed",
+                None,
+            )
+        m = valid_matches[0]
+        return original[m.start("body") : m.end("body")], m.start("body"), m.end("body"), m.start("h")
+
+    body_re = re.compile(_build_token_regex(quote))
+    matches = list(body_re.finditer(original))
+    valid_matches = [
+        m
+        for m in matches
+        if redact_luxian_0609_patient_privacy(original[m.start() : m.end()]).strip() == quote
+    ]
+    if len(valid_matches) != 1:
+        return (
+            None,
+            None,
+            "ambiguous_multiple_matches" if len(valid_matches) > 1 else "redaction_remap_failed",
+            None,
+        )
+    m = valid_matches[0]
+    return original[m.start() : m.end()], m.start(), m.end(), None
 
 
-def _span_is_inside_nested_quotation(text: str, start: int) -> bool:
+def _span_is_inside_nested_quotation(text: str, pos: int) -> bool:
     """拒绝位于引号、括号或外院病历摘录冒号嵌套内部的引用片段。"""
-    if _inside_unclosed_quote(text, start):
+    if _inside_unclosed_quote(text, pos):
         return True
     closed_parens = _closed_parenthesis_spans(text)
-    in_closed, _ = _in_closed_span(start, closed_parens)
-    if in_closed or _inside_local_parenthesis(text, start):
+    in_closed, _ = _in_closed_span(pos, closed_parens)
+    if in_closed or _inside_local_parenthesis(text, pos):
         return True
-    # 检查切片前紧邻是否属于“外院病历摘录：主诉：...”嵌套结构（向前回溯最多 80 字符到行首）
-    line_start = max(text.rfind("\n", 0, start), text.rfind("\r", 0, start)) + 1
-    prefix_window = text[max(line_start, start - 80) : start]
-    # 剥离可能紧邻切片前的目标栏目标题本身（例如“现病史：”）后再检查是否被外院摘录引导
+    line_start = max(text.rfind("\n", 0, pos), text.rfind("\r", 0, pos)) + 1
+    prefix_window = text[max(line_start, pos - 80) : pos]
     stripped_heading = re.sub(
-        r"(?:主\s*诉|现\s*病\s*史|病\s*例\s*特\s*点|初\s*步\s*诊\s*断|入\s*院\s*诊\s*断|鉴\s*别\s*诊\s*断)\s*[:：]*\s*$",
+        r"(?:本\s*)?(?:主\s*诉|现\s*病\s*史|病\s*例\s*特\s*点|初\s*步\s*诊\s*断|入\s*院\s*诊\s*断|鉴\s*别\s*诊\s*断)\s*[:：]*\s*$",
         "",
         prefix_window,
     )
     if _FOREIGN_EXCERPT_PREFIX_RE.search(stripped_heading):
         return True
     return False
+
+
+def _verify_section_attribution_and_boundaries(
+    *,
+    body: str,
+    section_label: str,
+    start: int,
+    end: int,
+    heading_text: str,
+    heading_start: int | None,
+    next_heading_text: str,
+) -> tuple[bool, str, str]:
+    """确定性栏目归属与边界完整性核验。
+
+    返回 (ok, reason_code, verified_heading_text)。
+    """
+    headings = _scan_top_level_headings(body)
+    allowed_labels = _EQUIVALENT_TARGET_LABELS.get(section_label, frozenset({section_label}))
+
+    # 1. 同文书若存在多个同目标顶层标准栏目标题，视为重复歧义，拒绝猜选。
+    target_headings = [h for h in headings if h.label in allowed_labels]
+    if len(target_headings) > 1:
+        return False, "ambiguous_duplicate_section", ""
+
+    # 2. 不允许跨越任何顶层已知栏目边界（切入下一栏目或跨两栏拼接）。
+    inner_headings = [h for h in headings if start < h.token_start < end]
+    if inner_headings:
+        return False, "crosses_section_boundary", ""
+
+    # 找到紧邻 start 之前的顶层已知标题与紧邻 end 之后的顶层已知标题。
+    prev_h = next((h for h in reversed(headings) if h.token_start < start), None)
+    next_h = next((h for h in headings if h.token_start >= end), None)
+
+    verified_heading = ""
+    effective_heading_start = start
+
+    if heading_text.strip():
+        h_clean = heading_text.strip()
+        if heading_start is None:
+            return False, "heading_not_adjacent_to_section", ""
+        if _span_is_inside_nested_quotation(body, heading_start):
+            return False, "nested_quotation_rejected", ""
+        rel = _heading_belongs_to_target(h_clean, section_label)
+        if rel == "conflict_other_section":
+            return False, "wrong_section_attribution", ""
+        if rel == "non_standard":
+            # 非标准标题必须具备显式标题结构（冒号或方括号），且其前紧邻不得刚被另一已知标准标题引导同一段落。
+            if not _STRUCTURAL_HEADING_SHAPE_RE.match(h_clean):
+                return False, "invalid_section_heading_evidence", ""
+            # 若紧邻的顶层标准标题与本段之间不存在其他明确标题，而它属于另一栏目且 heading_start == prev_h.token_start，拒绝错栏。
+            if prev_h is not None and prev_h.token_start == heading_start and prev_h.label not in allowed_labels:
+                return False, "wrong_section_attribution", ""
+        verified_heading = h_clean
+        effective_heading_start = heading_start
+    else:
+        # 模型未返回 heading_text 时：严禁仅凭任意子串放行，必须由原文紧邻顶层目标标题直接证实归属与前缀完整。
+        if prev_h is None:
+            return False, "missing_section_heading_evidence", ""
+        if prev_h.label not in allowed_labels:
+            return False, "wrong_section_attribution", ""
+        if body[prev_h.body_start : start].strip():
+            return False, "incomplete_section_prefix", ""
+        verified_heading = prev_h.raw_token.strip()
+        effective_heading_start = prev_h.token_start
+
+    # 3. 核验标题与正文均不处于引号、括号或外院摘录嵌套内。
+    if _span_is_inside_nested_quotation(body, effective_heading_start) or _span_is_inside_nested_quotation(body, start):
+        return False, "nested_quotation_rejected", ""
+
+    # 4. 核验前置前缀完整：若紧邻标准目标标题在正文之前且未提供独立子标题，禁止跳过段首正文。
+    if prev_h is not None and prev_h.label in allowed_labels and effective_heading_start == prev_h.token_start:
+        if body[prev_h.body_start : start].strip():
+            return False, "incomplete_section_prefix", ""
+
+    # 5. 核验尾部边界完整：禁止只截取栏目中间片段冒充完整栏目。
+    upper_bound = next_h.token_start if next_h is not None else len(body)
+    trailing = body[end:upper_bound].strip()
+    if trailing:
+        next_clean = next_heading_text.strip()
+        is_explicit_next_heading = bool(
+            next_clean
+            and trailing.startswith(next_clean)
+            and _STRUCTURAL_HEADING_SHAPE_RE.match(next_clean)
+        )
+        # 兼容无冒号空格分隔的栏目标题（如“...收入院。 拟诊讨论 考虑肺炎。”）：
+        # 要求正文已以句末标点结束、其后有空白分隔、且下一标题为2–12字无句读短标题并紧跟空白/换行。
+        after_next = trailing[len(next_clean) :] if (next_clean and trailing.startswith(next_clean)) else ""
+        is_spaced_next_heading = bool(
+            next_clean
+            and trailing.startswith(next_clean)
+            and 2 <= len(next_clean) <= 12
+            and not re.search(r"[，,。；;！？!?：:\s]", next_clean)
+            and bool(body[end:upper_bound])
+            and body[end:upper_bound][0].isspace()
+            and bool(body[:end].rstrip())
+            and body[:end].rstrip()[-1] in "。；;！？!?"
+            and (not after_next or after_next[0].isspace())
+        )
+        if not (is_explicit_next_heading or is_spaced_next_heading):
+            return False, "incomplete_section_suffix", ""
+
+    return True, "llm_section_verified", verified_heading
 
 
 def _section_locator_prompt(
@@ -260,14 +575,16 @@ def _section_locator_prompt(
         f"你正在协助定位本院{doc_name}原文中的「{section_label}」栏目正文。\n"
         "严格要求：\n"
         "1. 只阅读下方提供的单篇文书原文，严禁虚构、改写、纠错、总结或补充任何原文中没有的字词。\n"
-        f"2. 判断本篇文书本身是否包含正式的「{section_label}」栏目内容（不含栏目标题本身及冒号）。\n"
-        "3. 严禁把“外院病历摘录”、引号/括号内引述、既往病历引用或正文普通提及当作本院正式栏目。\n"
-        "4. 若存在唯一明确的本院正式栏目，status 填 \"found\"，并将该栏目下的【完整原始正文逐字原样】复制到 section_text（不得混入下一栏目的标题或内容）。\n"
-        "5. 若文书中不存在该栏目，status 填 \"missing\"，section_text 填空字符串。\n"
-        "6. 若文书中存在多个重复或边界不明确的候选栏目无法唯一确定，status 填 \"ambiguous\"，section_text 填空字符串。\n"
-        "7. 若无法可靠确定，status 填 \"unknown\"，section_text 填空字符串。\n"
+        f"2. 判断本篇文书本身是否包含正式的「{section_label}」栏目（兼容无换行单行文本、内部空格、非标准等价标题如“本病例特点：”及模板前缀）。\n"
+        "3. 严禁错栏：绝不能把“既往史”“诊断依据”“体格检查”“主诉”等其他栏目的正文当作目标栏目返回。\n"
+        "4. 严禁把“外院病历摘录”、引号/括号内引述、既往病历引用或正文普通提及当作本院正式栏目。\n"
+        "5. 若存在唯一明确的本院正式栏目，status 填 \"found\"：\n"
+        "   - heading_text：紧邻该栏目正文之前的【原始栏目标题及分隔符逐字原样】（如“现病史：”“本病例特点：”“主  诉：”）；\n"
+        "   - section_text：该栏目下的【完整原始正文逐字原样】（不含栏目标题本身，须从栏目开头完整到下一栏目之前，不得只截中间片段，也不得跨入下一栏目）；\n"
+        "   - next_heading_text：紧接在该栏目正文之后的【下一个栏目标题逐字原样】（如“既往史：”“体格检查：”；若已到文末则填空字符串）。\n"
+        "6. 若文书中不存在该栏目或标题缺失/边界不清，status 填 \"missing\" 或 \"ambiguous\" 或 \"unknown\"，其余字段填空字符串。\n"
         "严格输出 JSON 对象："
-        '{"status":"found|missing|ambiguous|unknown","section_text":"原文逐字内容或空字符串"}'
+        '{"status":"found|missing|ambiguous|unknown","heading_text":"原始栏目标题或空","section_text":"原文完整正文或空","next_heading_text":"下一栏目标题或空"}'
         f"{repair_note}\n\n"
         f"【{doc_name}原文开始】\n{redacted_body}\n【{doc_name}原文结束】"
     )
@@ -277,15 +594,17 @@ def _section_locator_response_format() -> dict[str, Any]:
     return {
         "type": "json_schema",
         "json_schema": {
-            "name": "lx0609_section_locator_v1",
+            "name": LOCATOR_PROMPT_VERSION,
             "strict": True,
             "schema": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["status", "section_text"],
+                "required": ["status", "heading_text", "section_text", "next_heading_text"],
                 "properties": {
                     "status": {"type": "string", "enum": sorted(_LOCATOR_STATUSES)},
+                    "heading_text": {"type": "string"},
                     "section_text": {"type": "string"},
+                    "next_heading_text": {"type": "string"},
                 },
             },
         },
@@ -301,8 +620,11 @@ async def locate_document_section_via_llm(
     section_label: str,
     llm_client: Any,
     allowed_scope_tag: str = "default",
+    case_identity: str = "",
+    model_key: str = "",
+    use_cache: bool = True,
 ) -> SectionLocateResult:
-    """受控调用项目现有 LLM 定位单篇授权文书中的目标栏目，并执行严格原文落地核验。"""
+    """受控调用项目现有 LLM 定位单篇授权文书中的目标栏目，并执行严格原文与归属边界核验。"""
     if section_label not in SUPPORTED_LOCATOR_SECTION_LABELS:
         res = SectionLocateResult(status="unknown", reason_code="unsupported_section_label")
         _record_metric(source_key=source_key, section_label=section_label, result=res)
@@ -321,34 +643,49 @@ async def locate_document_section_via_llm(
         _record_metric(source_key=source_key, section_label=section_label, result=res)
         return res
 
+    content_sha256 = hashlib.sha256(body.encode("utf-8")).hexdigest()[:24]
+    resolved_model_key = _model_identity_key(llm_client, model_key)
     cache_key = (
+        str(case_identity or ""),
         str(snapshot_hash or ""),
         str(source_key or ""),
         str(document_id or ""),
+        content_sha256,
         section_label,
         str(allowed_scope_tag or "default"),
+        resolved_model_key,
+        LOCATOR_PROMPT_VERSION,
     )
-    if snapshot_hash and document_id:
-        with _CACHE_LOCK:
-            cached = _SECTION_CACHE.get(cache_key)
-            if cached is not None:
-                _SECTION_CACHE.move_to_end(cache_key)
-                reused = SectionLocateResult(
-                    status=cached.status,
-                    section_text=cached.section_text,
-                    start=cached.start,
-                    end=cached.end,
-                    reason_code=cached.reason_code,
-                    llm_call_count=0,
-                    prompt_tokens=0,
-                    completion_tokens=0,
-                    total_tokens=0,
-                    api_time=0.0,
-                    from_cache=True,
-                    retry_triggered=False,
-                )
-                _record_metric(source_key=source_key, section_label=section_label, result=reused)
-                return reused
+    cache_allowed = bool(use_cache and _SESSION_CACHE_ENABLED.get() and snapshot_hash and document_id)
+    session_store = _SESSION_CACHE.get()
+
+    if cache_allowed:
+        cached: SectionLocateResult | None = None
+        if session_store is not None:
+            cached = session_store.get(cache_key)
+        else:
+            with _CACHE_LOCK:
+                cached = _SECTION_CACHE.get(cache_key)
+                if cached is not None:
+                    _SECTION_CACHE.move_to_end(cache_key)
+        if cached is not None:
+            reused = SectionLocateResult(
+                status=cached.status,
+                section_text=cached.section_text,
+                start=cached.start,
+                end=cached.end,
+                reason_code=cached.reason_code,
+                heading_text=cached.heading_text,
+                llm_call_count=0,
+                prompt_tokens=0,
+                completion_tokens=0,
+                total_tokens=0,
+                api_time=0.0,
+                from_cache=True,
+                retry_triggered=False,
+            )
+            _record_metric(source_key=source_key, section_label=section_label, result=reused)
+            return reused
 
     redacted_body = redact_luxian_0609_patient_privacy(body)
     options = structured_output_kwargs(llm_client)
@@ -384,15 +721,17 @@ async def locate_document_section_via_llm(
             )
         except Exception as exc:
             total_time += perf_counter() - t0
+            safe_reason = luxian_0609_llm_call_failure_reason(exc) or "model_call_failed"
             logger.warning(
-                "LX0609 section_locator_call_failed source=%s label=%s error_type=%s",
+                "LX0609 section_locator_call_failed source=%s label=%s reason=%s error_type=%s",
                 source_key,
                 section_label,
+                safe_reason,
                 type(exc).__name__,
             )
             res = SectionLocateResult(
                 status="technical_error",
-                reason_code="model_call_failed",
+                reason_code=safe_reason,
                 llm_call_count=total_calls,
                 prompt_tokens=total_pt,
                 completion_tokens=total_ct,
@@ -418,7 +757,6 @@ async def locate_document_section_via_llm(
             last_error_code = ""
             break
         last_error_code = err_code
-        # 仅对明确可修复的空回复 / JSON 语法错误做最多 1 次格式修复重试
         if err_code not in {"empty_response", "json_decode_error", "schema_mismatch"}:
             break
 
@@ -438,7 +776,14 @@ async def locate_document_section_via_llm(
 
     status = str(parsed.get("status") or "").strip().lower()
     raw_section = parsed.get("section_text")
-    if status not in _LOCATOR_STATUSES or not isinstance(raw_section, str):
+    raw_heading = parsed.get("heading_text", "")
+    raw_next_heading = parsed.get("next_heading_text", "")
+    if (
+        status not in _LOCATOR_STATUSES
+        or not isinstance(raw_section, str)
+        or not isinstance(raw_heading, str)
+        or not isinstance(raw_next_heading, str)
+    ):
         res = SectionLocateResult(
             status="verification_failed",
             reason_code="schema_mismatch",
@@ -464,8 +809,11 @@ async def locate_document_section_via_llm(
             retry_triggered=retry_triggered,
         )
     else:
-        mapped_text, start, end_or_err = _remap_redacted_span_to_original(
-            body, redacted_body, raw_section
+        mapped_text, start, end_or_err, heading_start = _remap_redacted_span_to_original(
+            body,
+            redacted_body,
+            raw_section,
+            redacted_heading=raw_heading,
         )
         if mapped_text is None or start is None or not isinstance(end_or_err, int):
             res = SectionLocateResult(
@@ -478,38 +826,52 @@ async def locate_document_section_via_llm(
                 api_time=total_time,
                 retry_triggered=retry_triggered,
             )
-        elif _span_is_inside_nested_quotation(body, start):
-            res = SectionLocateResult(
-                status="verification_failed",
-                reason_code="nested_quotation_rejected",
-                llm_call_count=total_calls,
-                prompt_tokens=total_pt,
-                completion_tokens=total_ct,
-                total_tokens=total_tt,
-                api_time=total_time,
-                retry_triggered=retry_triggered,
-            )
         else:
-            res = SectionLocateResult(
-                status="found",
-                section_text=mapped_text,
+            ok, reason, verified_heading = _verify_section_attribution_and_boundaries(
+                body=body,
+                section_label=section_label,
                 start=start,
                 end=end_or_err,
-                reason_code="llm_section_verified",
-                llm_call_count=total_calls,
-                prompt_tokens=total_pt,
-                completion_tokens=total_ct,
-                total_tokens=total_tt,
-                api_time=total_time,
-                retry_triggered=retry_triggered,
+                heading_text=raw_heading,
+                heading_start=heading_start,
+                next_heading_text=raw_next_heading,
             )
+            if not ok:
+                res = SectionLocateResult(
+                    status="verification_failed",
+                    reason_code=reason,
+                    llm_call_count=total_calls,
+                    prompt_tokens=total_pt,
+                    completion_tokens=total_ct,
+                    total_tokens=total_tt,
+                    api_time=total_time,
+                    retry_triggered=retry_triggered,
+                )
+            else:
+                res = SectionLocateResult(
+                    status="found",
+                    section_text=mapped_text,
+                    start=start,
+                    end=end_or_err,
+                    reason_code="llm_section_verified",
+                    heading_text=verified_heading,
+                    llm_call_count=total_calls,
+                    prompt_tokens=total_pt,
+                    completion_tokens=total_ct,
+                    total_tokens=total_tt,
+                    api_time=total_time,
+                    retry_triggered=retry_triggered,
+                )
 
-    if snapshot_hash and document_id and res.status in {"found", "missing", "ambiguous"}:
-        with _CACHE_LOCK:
-            _SECTION_CACHE[cache_key] = res
-            _SECTION_CACHE.move_to_end(cache_key)
-            while len(_SECTION_CACHE) > _MAX_SNAPSHOT_CACHE_ENTRIES:
-                _SECTION_CACHE.popitem(last=False)
+    if cache_allowed and res.status in {"found", "missing", "ambiguous"}:
+        if session_store is not None:
+            session_store[cache_key] = res
+        else:
+            with _CACHE_LOCK:
+                _SECTION_CACHE[cache_key] = res
+                _SECTION_CACHE.move_to_end(cache_key)
+                while len(_SECTION_CACHE) > _MAX_SNAPSHOT_CACHE_ENTRIES:
+                    _SECTION_CACHE.popitem(last=False)
 
     _record_metric(source_key=source_key, section_label=section_label, result=res)
     return res

@@ -937,6 +937,13 @@ async def evaluate_rule_077(
         if isinstance(fc_body, str) and fc_body.strip():
             from ..llm_section_locator import locate_document_section_via_llm
 
+            case_id_key_077 = "|".join(
+                (
+                    clean_text(getattr(snapshot, "institute_id", "")),
+                    clean_text(getattr(snapshot, "patient_id", "")),
+                    clean_text(getattr(snapshot, "visit_id", "")),
+                )
+            )
             if (
                 diagnosis_evidence.state != "available"
                 and diagnosis_evidence.reason_code == "required_field_missing"
@@ -949,6 +956,7 @@ async def evaluate_rule_077(
                     section_label="初步诊断",
                     llm_client=llm_client,
                     allowed_scope_tag="LX0609-01-02-02",
+                    case_identity=case_id_key_077,
                 )
                 locator_calls += loc_diag.llm_call_count
                 locator_pt += loc_diag.prompt_tokens
@@ -973,6 +981,7 @@ async def evaluate_rule_077(
                     section_label="鉴别诊断",
                     llm_client=llm_client,
                     allowed_scope_tag="LX0609-01-02-02",
+                    case_identity=case_id_key_077,
                 )
                 locator_calls += loc_diff.llm_call_count
                 locator_pt += loc_diff.prompt_tokens
