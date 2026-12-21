@@ -12,7 +12,7 @@ import json
 import os
 import re
 from time import monotonic
-from typing import Any, Literal, Mapping
+from typing import Any, Literal, Mapping, Sequence
 
 from fastapi import HTTPException
 
@@ -31,6 +31,7 @@ from .privacy import (
     redact_for_flash_c,
 )
 from .selector import _SLOT
+from .style_store import ResolvedDischargeStyle, resolve_department_style
 from .timeline import (
     DOC_CATEGORIES,
     compute_hospital_day,
@@ -72,7 +73,7 @@ FLASH_C_SKILL = """# 中文标准出院记录起草
 
 ## 按栏目写作
 - 入院情况：以入院记录的主诉和病程长短起笔，择取影响本次诊疗的病史、阳性体征、关键阴性发现和入院前/入院当日检查；入院记录不全时用首次病程补充。严格限于 D1 入院当时已知内容，严禁将住院中后期才新发或检出的体征、并发症、压疮、院内感染或复查结果倒灌写入入院情况。
-- 诊疗经过：以主要问题为主线，组内按时间写关键检查、判断变化、实际处置和反应。合并重复查房，保留改变诊疗方向的节点。检查结果优先选择改变判断、引出处置或反映疗效的项目，保留关键数值、单位和异常方向。严禁照搬脏诊断标签反推贫血或器官功能严重程度分级：涉及贫血程度描述时必须严格按血红蛋白（Hb）客观数值分级（成人轻度 90–110g/L[男 90–120g/L]、中度 60–90g/L、重度 30–60g/L、极重度 <30g/L）；如原诊断标签与实测 Hb 矛盾，应以实测 Hb 数值客观分级或仅写客观数值（如“Hb 81g/L”），严禁同稿前后自相矛盾。病理诊断严格以住院期内实际可见的病理诊断/镜下结论为准；若住院期内未见正式病理诊断回报（或仅有取材/肉眼所见、尚待回报），严禁根据出院诊断倒推并表述为“病理回报确诊”，应客观写明“已送检病理，住院期间病理诊断尚待回报”。手术病例围绕术前依据、实际手术相对日和术式、关键发现、术后恢复与病理回报组织；抢救、输血、转科、危急值、中心静脉置管及无创/有创呼吸支持等已确认事件按时间落在相应阶段，避免重复描述。以最后一次有证据的病情变化或出院决定结束，不补写没有记录的正常情况和常规疗程。
+- 诊疗经过：以主要问题为主线，组内按时间写关键检查、判断变化、实际处置和反应。合并重复查房，保留改变诊疗方向的节点。检查结果优先选择改变判断、引出处置或反映疗效的项目，保留关键数值、单位和异常方向。严禁照搬脏诊断标签反推贫血或器官功能严重程度分级：涉及贫血程度描述时必须严格按血红蛋白（Hb）客观数值分级（成人轻度 90–110g/L[男 90–120g/L]、中度 60–90g/L、重度 30–60g/L、极重度 <30g/L）；如原诊断标签与实测 Hb 矛盾，应以实测 Hb 数值客观分级或仅写客观数值（如“Hb 81g/L”），严禁同稿前后自相矛盾。病理诊断严格以住院期内实际可见的病理诊断/镜下结论为准；若住院期内未见正式病理诊断回报（或仅有取材/肉眼所见、尚待回报），严禁根据出院诊断倒推并表述为“病理回报确诊”，应客观写明“已送检病理，住院期间病理诊断尚待回报”。手术病例围绕术前依据、实际手术相对日和术式、关键发现、术后恢复与病理回报组织；若入院诊断与出院诊断存在修正或新增，且材料中有明确依据，应在诊疗经过中简要交代修正或确诊依据；抢救、输血、转科、危急值、中心静脉置管及无创/有创呼吸支持等已确认事件按时间落在相应阶段，避免重复描述。以最后一次有证据的病情变化或出院决定结束，不补写没有记录的正常情况和常规疗程。
 - 出院情况：依据临近出院的有效病程、查体和复查结果，写最近状态、残留症状、功能与仍需处理的问题；只在有明确证据时记录上级意见和离院方式，区分患者要求出院、拟明日出院与已同意出院。
 - 出院医嘱：仅从末期明确的最终院外安排中提取复查项目和时点、复诊科室、康复生活指导与异常就诊条件，逐项短句。住院临时用药、既往长期用药、院内复查或患者意愿不能自动改作本次出院医嘱；独立带药栏由本地处方装配，避免正文重复抄写导致冲突。"""
 
@@ -129,21 +130,110 @@ _ABNORMAL_LAB_RE = re.compile(
 )
 
 
-def _trim_text_with_turns(text: str, max_chars: int) -> str:
+_DETAIL_LEVEL_HINTS: dict[str, str] = {
+    "concise": "精炼（突出核心事件与关键异常，避免冗余铺陈）",
+    "standard": "标准（按证据密度平衡详略）",
+    "detailed": "详尽（保留完整关键检查/指标演变与处置节点，仍不抄写无关正常流水账）",
+}
+
+
+def _compile_focus_regex(focus_keywords: Sequence[str]) -> re.Pattern[str] | None:
+    cleaned = [str(w or "").strip() for w in focus_keywords if str(w or "").strip()]
+    if not cleaned:
+        return None
+    return re.compile("|".join(re.escape(w) for w in dict.fromkeys(cleaned)), re.I)
+
+
+def format_style_block(style: ResolvedDischargeStyle | None) -> str:
+    """将已解析的科室/全院写法格式化为 Prompt 风格段落；未传入时沿用内置 FLASH_C_STYLE。"""
+    if style is None:
+        return FLASH_C_STYLE
+    level_hint = _DETAIL_LEVEL_HINTS.get(style.detail_level, _DETAIL_LEVEL_HINTS["standard"])
+    lines = [
+        f"以下为本科室写法偏好（来源：{style.display_name}；在严格遵守上述写作规范、且所有内容均须有本次病历依据的前提下适用）：",
+        f"- 篇幅详略：{level_hint}",
+        f"- 入院情况：{style.sections.get('entry', '')}",
+        f"- 诊疗经过：{style.sections.get('course', '')}",
+        f"- 出院情况：{style.sections.get('condition', '')}",
+        f"- 出院医嘱：{style.sections.get('advice', '')}",
+    ]
+    if style.focus_keywords:
+        lines.append(f"- 专科重点关注词：{'、'.join(style.focus_keywords)}")
+    return "\n".join(lines)
+
+
+def _select_sentences_with_budget(
+    sentences: Sequence[str],
+    max_chars: int,
+    *,
+    tail_count: int = 1,
+    sep: str = "",
+    focus_re: re.Pattern[str] | None = None,
+    truncate_baseline: bool = True,
+) -> str:
+    """优先锁定首尾与原有关键转折句，科室重点词命中句仅使用剩余预算，保持原时间顺序。"""
+    if not sentences:
+        return ""
+    if len(sentences) <= 1 + tail_count:
+        joined = sep.join(dict.fromkeys(sentences))
+        if truncate_baseline and len(joined) > max_chars:
+            return joined[: max_chars - 1] + "…"
+        return joined
+
+    tail_start = len(sentences) - tail_count
+    baseline_indices: list[int] = []
+    seen_texts: set[str] = set()
+    for idx, sent in enumerate(sentences):
+        is_edge = idx == 0 or idx >= tail_start
+        if (is_edge or _KEY_COURSE_TURN_RE.search(sent)) and sent not in seen_texts:
+            seen_texts.add(sent)
+            baseline_indices.append(idx)
+
+    baseline_joined = sep.join(sentences[idx] for idx in baseline_indices)
+    if focus_re is None or len(baseline_joined) >= max_chars:
+        if truncate_baseline and len(baseline_joined) > max_chars:
+            return baseline_joined[: max_chars - 1] + "…"
+        return baseline_joined
+
+    extra_indices: list[int] = []
+    used = len(baseline_joined)
+    sep_len = len(sep)
+    for idx in range(1, tail_start):
+        sent = sentences[idx]
+        if sent in seen_texts or not focus_re.search(sent):
+            continue
+        added_len = len(sent) + sep_len
+        if used + added_len > max_chars:
+            continue
+        seen_texts.add(sent)
+        extra_indices.append(idx)
+        used += added_len
+
+    if not extra_indices:
+        return baseline_joined
+    selected = sorted((*baseline_indices, *extra_indices))
+    return sep.join(sentences[idx] for idx in selected)
+
+
+def _trim_text_with_turns(
+    text: str,
+    max_chars: int,
+    *,
+    focus_re: re.Pattern[str] | None = None,
+) -> str:
     if len(text) <= max_chars:
         return text
     sentences = [s.strip() for s in re.split(r"(?<=[。！？；])", text) if s.strip()]
     if len(sentences) <= 2:
         return text[: max_chars - 1] + "…"
-    picked = [sentences[0]]
-    for s in sentences[1:-1]:
-        if _KEY_COURSE_TURN_RE.search(s):
-            picked.append(s)
-    picked.append(sentences[-1])
-    joined = "".join(dict.fromkeys(picked))
-    if len(joined) > max_chars:
-        return joined[: max_chars - 1] + "…"
-    return joined
+    return _select_sentences_with_budget(
+        sentences,
+        max_chars,
+        tail_count=1,
+        sep="",
+        focus_re=focus_re,
+        truncate_baseline=True,
+    )
 
 
 def _dedupe_labs_keep_latest_and_abnormal(entries: list[dict[str, Any]], tail_start: int) -> list[dict[str, Any]]:
@@ -171,31 +261,37 @@ def _dedupe_labs_keep_latest_and_abnormal(entries: list[dict[str, Any]], tail_st
     return kept_rev
 
 
-def _compact_long_records(
+def _stage1_and_stage2_compact(
     entries: list[dict[str, Any]],
-    last_day: int,
-) -> list[dict[str, Any]]:
-    """超长病程分级预算控制：优先压非末期长文书，保底保全 D1、必录专项事件、最新及异常检验与末期 4 天。"""
-    if sum(len(item["text"]) for item in entries) <= MAX_MATERIAL_CHARS:
-        return entries
-
-    tail_start = max(1, last_day - 3)
-
+    tail_start: int,
+) -> tuple[
+    list[tuple[int, dict[str, Any]]],
+    dict[int, tuple[list[str], int, int, str]],
+    list[tuple[int, dict[str, Any]]],
+]:
+    """执行无重点词基线的第一/二级压缩，记录可增补的已压缩文书及被过滤的中期正常检验。"""
     # 第一级：保留 D1、必录专项事件与末期 4 天全文；仅过滤中期正常常规检验，并对中期查房/病程去重压缩。
     seen_sentences: set[str] = set()
-    compacted: list[dict[str, Any]] = []
-    for item in entries:
+    compacted: list[tuple[int, dict[str, Any]]] = []
+    expandable: dict[int, tuple[list[str], int, int, str]] = {}
+    dropped_normal_labs: list[tuple[int, dict[str, Any]]] = []
+    for orig_idx, item in enumerate(entries):
         day = item["day"]
         kind = item["doc_type"]
         text = item["text"]
         if day <= 1 or day >= tail_start or kind in EVENTS or kind in {"admission_record", "first_course_record"}:
-            compacted.append(item)
+            compacted.append((orig_idx, item))
             continue
 
         if kind == "labtest_item_report":
-            if not _ABNORMAL_LAB_RE.search(text) and not _KEY_LAB_RE.search(text) and _NORMAL_LAB_RE.search(text):
+            if (
+                not _ABNORMAL_LAB_RE.search(text)
+                and not _KEY_LAB_RE.search(text)
+                and _NORMAL_LAB_RE.search(text)
+            ):
+                dropped_normal_labs.append((orig_idx, item))
                 continue
-            compacted.append(item)
+            compacted.append((orig_idx, item))
             continue
 
         if kind in {"daily_course_record", "senior_course_record"}:
@@ -211,36 +307,129 @@ def _compact_long_records(
                 continue
             joined = "".join(unique)
             if len(joined) > 680 and len(unique) > 3:
-                focus = [s for s in unique[1:-1] if _KEY_COURSE_TURN_RE.search(s)]
-                joined = "；".join(dict.fromkeys([unique[0], *focus, *unique[-2:]]))
-            compacted.append({**item, "text": joined})
+                joined = _select_sentences_with_budget(
+                    unique,
+                    680,
+                    tail_count=2,
+                    sep="；",
+                    focus_re=None,
+                    truncate_baseline=False,
+                )
+                expandable[orig_idx] = (unique, 680, 2, "；")
+            compacted.append((orig_idx, {**item, "text": joined}))
             continue
 
-        compacted.append(item)
+        compacted.append((orig_idx, item))
 
-    if sum(len(item["text"]) for item in compacted) <= MAX_MATERIAL_CHARS:
-        return compacted
+    if sum(len(item["text"]) for _, item in compacted) <= MAX_MATERIAL_CHARS:
+        return compacted, expandable, dropped_normal_labs
 
     # 第二级：先压缩非末期 4 天的长文书（查房/病程/会诊/阶段小结/检查/长转科段），压缩后先重算预算，不提前碰末期检验。
-    stage2: list[dict[str, Any]] = []
-    for item in compacted:
+    stage2: list[tuple[int, dict[str, Any]]] = []
+    stage2_expandable: dict[int, tuple[list[str], int, int, str]] = {}
+    for orig_idx, item in compacted:
         day = item["day"]
         kind = item["doc_type"]
         text = item["text"]
         is_tail = day >= tail_start
-        if kind in {"transfer_in_record", "transfer_out_record"} and not is_tail:
-            stage2.append({**item, "text": _trim_text_with_turns(text, 520)})
+        limit = 0
+        if not is_tail:
+            if kind in {"transfer_in_record", "transfer_out_record"}:
+                limit = 520
+            elif kind in {"daily_course_record", "senior_course_record", "consultation_record", "summary_record"}:
+                limit = 380
+            elif kind in {"exam_item_report", "exam_master"}:
+                limit = 320
+        if limit and len(text) > limit:
+            sentences = [s.strip() for s in re.split(r"(?<=[。！？；])", text) if s.strip()]
+            trimmed = _trim_text_with_turns(text, limit, focus_re=None)
+            if len(sentences) > 2:
+                stage2_expandable[orig_idx] = (sentences, limit, 1, "")
+            stage2.append((orig_idx, {**item, "text": trimmed}))
             continue
-        if kind in {"daily_course_record", "senior_course_record", "consultation_record", "summary_record"} and not is_tail:
-            stage2.append({**item, "text": _trim_text_with_turns(text, 380)})
-            continue
-        if kind in {"exam_item_report", "exam_master"} and not is_tail:
-            stage2.append({**item, "text": _trim_text_with_turns(text, 320)})
-            continue
-        stage2.append(item)
+        if orig_idx in expandable and limit:
+            src_sents, _, tail_cnt, sep = expandable[orig_idx]
+            stage2_expandable[orig_idx] = (src_sents, limit, tail_cnt, sep)
+        stage2.append((orig_idx, item))
+    return stage2, stage2_expandable, dropped_normal_labs
 
-    if sum(len(item["text"]) for item in stage2) <= MAX_MATERIAL_CHARS:
-        return stage2
+
+def _apply_focus_in_remaining_budget(
+    base_pairs: list[tuple[int, dict[str, Any]]],
+    expandable: Mapping[int, tuple[list[str], int, int, str]],
+    dropped_normal_labs: Sequence[tuple[int, dict[str, Any]]],
+    focus_re: re.Pattern[str],
+) -> list[dict[str, Any]]:
+    """仅使用无重点词基线压缩后的剩余预算补充科室关注内容，绝不触发更强压缩或缩短基线文书。"""
+    base_total = sum(len(item["text"]) for _, item in base_pairs)
+    remaining = MAX_MATERIAL_CHARS - base_total
+    if remaining <= 0:
+        return [item for _, item in base_pairs]
+
+    result_by_idx: dict[int, dict[str, Any]] = {orig_idx: item for orig_idx, item in base_pairs}
+
+    # 1. 优先在剩余预算内补回被第一级过滤、但命中科室重点词的中期正常检验。
+    for orig_idx, lab_item in dropped_normal_labs:
+        if orig_idx in result_by_idx or not focus_re.search(lab_item["text"]):
+            continue
+        cost = len(lab_item["text"])
+        if cost <= remaining:
+            result_by_idx[orig_idx] = lab_item
+            remaining -= cost
+
+    # 2. 对基线已压缩过的文书，仅在原单篇上限与剩余预算内只增不减地补入命中重点词的句子。
+    for orig_idx, base_item in base_pairs:
+        if remaining <= 0:
+            break
+        spec = expandable.get(orig_idx)
+        if spec is None:
+            continue
+        source_sentences, doc_cap, tail_count, sep = spec
+        base_text = base_item["text"]
+        if len(base_text) >= doc_cap:
+            continue
+        allowed_cap = min(doc_cap, len(base_text) + remaining)
+        expanded = _select_sentences_with_budget(
+            source_sentences,
+            allowed_cap,
+            tail_count=tail_count,
+            sep=sep,
+            focus_re=focus_re,
+            truncate_baseline=False,
+        )
+        delta = len(expanded) - len(base_text)
+        if delta > 0 and delta <= remaining:
+            result_by_idx[orig_idx] = {**base_item, "text": expanded}
+            remaining -= delta
+
+    return [result_by_idx[idx] for idx in sorted(result_by_idx)]
+
+
+def _compact_long_records(
+    entries: list[dict[str, Any]],
+    last_day: int,
+    *,
+    focus_keywords: Sequence[str] = (),
+) -> list[dict[str, Any]]:
+    """超长病程分级预算控制：无重点词基线先决定压缩级别与保底内容，科室重点词仅占剩余预算。"""
+    if sum(len(item["text"]) for item in entries) <= MAX_MATERIAL_CHARS:
+        return entries
+
+    focus_re = _compile_focus_regex(focus_keywords)
+    tail_start = max(1, last_day - 3)
+
+    base_pairs, expandable, dropped_normal_labs = _stage1_and_stage2_compact(entries, tail_start)
+    if sum(len(item["text"]) for _, item in base_pairs) <= MAX_MATERIAL_CHARS:
+        if focus_re is None:
+            return [item for _, item in base_pairs]
+        return _apply_focus_in_remaining_budget(
+            base_pairs,
+            expandable,
+            dropped_normal_labs,
+            focus_re,
+        )
+
+    stage2 = [item for _, item in base_pairs]
 
     # 第二级 B：若非末期长文书压缩后仍超预算，对早期重复正常检验倒序去重，永久保护最新值、所有异常检验与末期 4 天。
     stage2 = _dedupe_labs_keep_latest_and_abnormal(stage2, tail_start)
@@ -290,7 +479,7 @@ def _compact_long_records(
             adjusted[idx] = item
             budget -= len(text)
         elif budget >= 120 and _priority(idx, item)[0] <= 2:
-            clipped = _trim_text_with_turns(text, budget)
+            clipped = _trim_text_with_turns(text, budget, focus_re=None)
             kept_indices.add(idx)
             adjusted[idx] = {**item, "text": clipped}
             budget -= len(clipped)
@@ -304,6 +493,7 @@ def build_flash_c_payload(
     identities: tuple[str, ...],
     patient_names: tuple[str, ...],
     staff_names: tuple[str, ...],
+    focus_keywords: Sequence[str] = (),
 ) -> dict[str, Any]:
     """构造按住院相对日 D1/D2… 组织的完整脱敏住院病历与必录专项事件摘要卡。"""
     begin = stamp(draft.meta.get("admission"))
@@ -344,7 +534,7 @@ def build_flash_c_payload(
     if end and begin:
         max_day = max(max_day, compute_hospital_day(end, begin))
 
-    entries = _compact_long_records(raw_entries, max_day)
+    entries = _compact_long_records(raw_entries, max_day, focus_keywords=focus_keywords)
     days_map: OrderedDict[str, dict[str, list[str]]] = OrderedDict()
     for item in entries:
         day_label = f"D{item['day']}"
@@ -406,10 +596,15 @@ def build_flash_c_payload(
     return payload
 
 
-def build_flash_c_prompt(payload: Mapping[str, Any]) -> str:
-    """组装 Flash C 完整提示词（定稿中文写作 Skill + 院内书写习惯 + 脱敏住院病历）。"""
+def build_flash_c_prompt(
+    payload: Mapping[str, Any],
+    *,
+    style: ResolvedDischargeStyle | None = None,
+) -> str:
+    """组装 Flash C 完整提示词（定稿中文写作 Skill + 科室/院内书写习惯 + 脱敏住院病历）。"""
     compact_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    return f"{FLASH_C_SKILL}\n\n{FLASH_C_STYLE}\n\n{FLASH_C_INSTRUCTION}{compact_json}"
+    style_block = format_style_block(style)
+    return f"{FLASH_C_SKILL}\n\n{style_block}\n\n{FLASH_C_INSTRUCTION}{compact_json}"
 
 
 def _validate_flash_c_json(result: Any) -> dict[str, str]:
@@ -428,7 +623,14 @@ def _validate_flash_c_json(result: Any) -> dict[str, str]:
     return cleaned
 
 
-def _assemble_flash_c(draft: Any, generated: Mapping[str, str], model: QwenModel, elapsed_ms: int) -> dict[str, Any]:
+def _assemble_flash_c(
+    draft: Any,
+    generated: Mapping[str, str],
+    model: QwenModel,
+    elapsed_ms: int,
+    *,
+    applied_style: ResolvedDischargeStyle | None = None,
+) -> dict[str, Any]:
     """将 Flash C 四栏正文与本地权威装配、独立后置质控合并为标准 DischargeDraft。"""
     advice_admission = evaluate_advice_admission(draft.facts, generated["advice"])
     verified_items = advice_admission.get("verified_items", [])
@@ -489,7 +691,7 @@ def _assemble_flash_c(draft: Any, generated: Mapping[str, str], model: QwenModel
     else:
         advice_tag = ""
     method = f"{model} · Flash C 完整病历起草{advice_tag}"
-    return {
+    result = {
         **draft.meta,
         "verification": verification,
         "fields": fields,
@@ -497,6 +699,14 @@ def _assemble_flash_c(draft: Any, generated: Mapping[str, str], model: QwenModel
         "generation": generation,
         "method": method,
     }
+    if applied_style is not None:
+        result["applied_style"] = {
+            "source": applied_style.source,
+            "profile_key": applied_style.profile_key,
+            "display_name": applied_style.display_name,
+            "detail_level": applied_style.detail_level,
+        }
+    return result
 
 
 async def compose_qwen(material: Any, draft: Any, model: QwenModel) -> dict[str, Any]:
@@ -507,17 +717,19 @@ async def compose_qwen(material: Any, draft: Any, model: QwenModel) -> dict[str,
     if not patient_names:
         raise HTTPException(409, "患者身份上下文不完整，未调用模型")
 
+    resolved_style = resolve_department_style(draft.meta.get("department"))
     payload = build_flash_c_payload(
         material,
         draft,
         identities=identities,
         patient_names=patient_names,
         staff_names=staff_names,
+        focus_keywords=resolved_style.focus_keywords,
     )
     if not payload["病历材料"]:
         raise HTTPException(409, "无可供模型起草的病历材料")
 
-    prompt = build_flash_c_prompt(payload)
+    prompt = build_flash_c_prompt(payload, style=resolved_style)
     if len(prompt) > MAX_PROMPT_CHARS:
         raise HTTPException(409, "脱敏材料超出起草上限，请使用本地摘录")
 
@@ -555,7 +767,7 @@ async def compose_qwen(material: Any, draft: Any, model: QwenModel) -> dict[str,
         generated = _validate_flash_c_json(parsed)
         assert_safe_model_output(generated, identities=identities, staff_names=staff_names)
         elapsed_ms = round(1000 * (monotonic() - start))
-        return _assemble_flash_c(draft, generated, model, elapsed_ms)
+        return _assemble_flash_c(draft, generated, model, elapsed_ms, applied_style=resolved_style)
     except (PatientPrivacyViolation, PrivacyIdentityContextError):
         raise HTTPException(409, "隐私校验未通过，已阻止起草") from None
     except HTTPException:

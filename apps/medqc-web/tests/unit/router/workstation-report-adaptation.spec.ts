@@ -129,6 +129,7 @@ describe('业务线四报表定向适配', () => {
       'upload',
       'data',
       'system-config',
+      'discharge-styles',
     ]
     const items = WORKSTATION_NAV.flatMap((g) => g.items)
     expect(
@@ -144,6 +145,10 @@ describe('业务线四报表定向适配', () => {
     ).toEqual(expectedKeys)
     expect(items.find((item) => item.key === 'frontpage-qc-v2')?.to.path).toBe(`${B}/frontpage-qc`)
     expect(router.resolve(`${B}/frontpage-qc`).name).toBe('WorkstationV5FrontpageQc')
+    expect(items.find((item) => item.key === 'discharge-styles')?.to.path).toBe(
+      `${B}/discharge-styles`,
+    )
+    expect(router.resolve(`${B}/discharge-styles`).name).toBe('WorkstationDischargeStyleConfig')
     expect(items.find((item) => item.key === 'message-center')?.to.path).toBe(`${B}/messages`)
     expect(DRG_SECTION_TABS.map((tab) => tab.path)).toEqual(
       ['drg/pre', 'drg/mid', 'drg/payment', 'drg/post', 'grouper'].map((p) => `${B}/${p}`),
