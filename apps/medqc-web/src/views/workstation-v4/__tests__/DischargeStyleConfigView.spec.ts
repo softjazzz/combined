@@ -248,4 +248,101 @@ describe('DischargeStyleConfigView', () => {
     )
     expect(wrapper.text()).not.toContain('迟到告警')
   })
+
+  it('P1-3 已有科室提炼目标只读锁定，不允许错位保存到其他科室（Codex222 永久回归）', async () => {
+    const cat = sampleCatalog()
+    const wrapper = mount(DischargeStyleConfigView)
+    await flushPromises()
+
+    await wrapper.get('[data-testid="dept-item-心血管内科"]').trigger('click')
+    await wrapper.get('[data-testid="btn-open-extract"]').trigger('click')
+    const targetInput = wrapper.get('[data-testid="extract-dept-name"]')
+      .element as HTMLInputElement
+    expect(targetInput.disabled).toBe(true)
+    expect(targetInput.readOnly).toBe(true)
+    expect(targetInput.value).toBe('心血管内科')
+
+    apiMocks.extractStyleProfile.mockResolvedValueOnce({
+      draft: {
+        detail_level: 'standard',
+        sections: { entry: '', course: '保留心电图与冠脉造影要点。', condition: '', advice: '' },
+        focus_keywords: ['冠脉造影'],
+      },
+      warnings: [],
+      model: 'qwen3.8-flash',
+      example_count: 1,
+    })
+    apiMocks.upsertDepartmentStyleProfile.mockResolvedValueOnce(cat)
+
+    await wrapper.get('[data-testid="extract-sample-0"]').setValue('合成心内科脱敏样稿')
+    await wrapper.get('[data-testid="btn-run-extract"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="btn-save"]').trigger('click')
+    await flushPromises()
+
+    const req = apiMocks.extractStyleProfile.mock.calls[0][0]
+    const [savedKey, savedPayload] = apiMocks.upsertDepartmentStyleProfile.mock.calls[0]
+    expect(req.department_name).toBe('心血管内科')
+    expect(savedKey).toBe('心血管内科')
+    expect(savedPayload.display_name).toBe('心血管内科')
+  })
+
+  it('P1-3 新建科室提炼目标与主表单名称共用权威状态，提炼与保存目标完全一致', async () => {
+    const wrapper = mount(DischargeStyleConfigView)
+    await flushPromises()
+
+    await wrapper.get('[data-testid="btn-add-dept"]').trigger('click')
+    await wrapper.get('[data-testid="btn-open-extract"]').trigger('click')
+    const modalDeptInput = wrapper.get('[data-testid="extract-dept-name"]')
+    expect((modalDeptInput.element as HTMLInputElement).disabled).toBe(false)
+    await modalDeptInput.setValue('骨科')
+    expect((wrapper.get('[data-testid="input-dept-name"]').element as HTMLInputElement).value).toBe(
+      '骨科',
+    )
+
+    apiMocks.extractStyleProfile.mockResolvedValueOnce({
+      draft: {
+        detail_level: 'concise',
+        sections: { entry: '', course: '按骨折部位和固定方式组织。', condition: '', advice: '' },
+        focus_keywords: ['固定方式'],
+      },
+      warnings: [],
+      model: 'qwen3.8-flash',
+      example_count: 1,
+    })
+    apiMocks.upsertDepartmentStyleProfile.mockResolvedValueOnce({
+      ...sampleCatalog(),
+      revision: 3,
+      departments: {
+        ...sampleCatalog().departments,
+        骨科: {
+          profile_key: '骨科',
+          display_name: '骨科',
+          aliases: [],
+          enabled: true,
+          detail_level: 'concise',
+          sections: { entry: '', course: '按骨折部位和固定方式组织。', condition: '', advice: '' },
+          focus_keywords: ['固定方式'],
+          updated_at: '2026-12-21T03:50:00Z',
+        },
+      },
+    })
+
+    await wrapper.get('[data-testid="extract-sample-0"]').setValue('合成骨科脱敏样稿')
+    await wrapper.get('[data-testid="btn-run-extract"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="btn-save"]').trigger('click')
+    await flushPromises()
+
+    expect(apiMocks.extractStyleProfile).toHaveBeenCalledWith(
+      expect.objectContaining({ department_name: '骨科' }),
+    )
+    expect(apiMocks.upsertDepartmentStyleProfile).toHaveBeenCalledWith(
+      '骨科',
+      expect.objectContaining({
+        display_name: '骨科',
+        sections: expect.objectContaining({ course: '按骨折部位和固定方式组织。' }),
+      }),
+    )
+  })
 })

@@ -340,13 +340,17 @@
 
         <div class="extract-meta-row">
           <label class="field-block">
-            <span class="field-label">目标科室</span>
+            <span class="field-label">
+              目标科室{{ mode === 'department' ? '（已锁定当前科室）' : '（与主表单同步）' }}
+            </span>
             <input
-              v-model="extractDeptName"
+              v-model="form.display_name"
               type="text"
               maxlength="64"
               class="text-input"
               data-testid="extract-dept-name"
+              :disabled="mode === 'department' || extracting"
+              :readonly="mode === 'department'"
               placeholder="请输入科室名称"
             >
           </label>
@@ -513,7 +517,6 @@ const form = reactive<{
 
 const extractModalOpen = ref(false)
 const extracting = ref(false)
-const extractDeptName = ref('')
 const extractModel = ref<DischargeModel>('qwen3.8-flash')
 const extractSamples = ref<string[]>([''])
 
@@ -734,8 +737,18 @@ async function handleDelete() {
   }
 }
 
+function currentExtractTargetDept(): string {
+  if (mode.value === 'department') {
+    const existing = catalog.value?.departments[activeKey.value]
+    return (existing?.display_name || form.display_name || activeKey.value).trim()
+  }
+  return form.display_name.trim()
+}
+
 function openExtractModal() {
-  extractDeptName.value = form.display_name.trim() || activeKey.value
+  if (mode.value === 'department') {
+    form.display_name = currentExtractTargetDept()
+  }
   extractSamples.value = ['']
   extractModalOpen.value = true
 }
@@ -760,7 +773,7 @@ function closeExtractModal() {
 }
 
 async function runExtract() {
-  const deptName = extractDeptName.value.trim()
+  const deptName = currentExtractTargetDept()
   const nonEmpty = extractSamples.value.map((s) => s.trim()).filter(Boolean)
   if (!deptName) {
     message.error('请先输入目标科室名称')
@@ -773,6 +786,7 @@ async function runExtract() {
   const reqSeq = ++extractRequestSeq
   const targetMode = mode.value
   const targetKey = activeKey.value
+  const targetDeptNorm = normalizeDeptNameClient(deptName)
   extracting.value = true
   try {
     const result = await extractStyleProfile({
@@ -780,11 +794,13 @@ async function runExtract() {
       examples: nonEmpty,
       model: extractModel.value,
     })
-    if (reqSeq !== extractRequestSeq || mode.value !== targetMode || activeKey.value !== targetKey) {
+    if (
+      reqSeq !== extractRequestSeq ||
+      mode.value !== targetMode ||
+      activeKey.value !== targetKey ||
+      normalizeDeptNameClient(currentExtractTargetDept()) !== targetDeptNorm
+    ) {
       return
-    }
-    if (mode.value === 'new' && !form.display_name.trim()) {
-      form.display_name = deptName
     }
     form.detail_level = result.draft.detail_level
     form.sections = {
