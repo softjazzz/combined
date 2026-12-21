@@ -96,8 +96,12 @@ def test_only_current_case_document_and_one_contiguous_original_source_may_suppo
         status("Dose 50 mg", "F01", content="Dose 10 mg。Dose 50 mg", quote="Dose 10 mg")
         == "number_unverified"
     )
-    assert status("诉胸闷。", "F01", content="未诉胸闷。") == "citation_unverified"
-    assert status("未诉胸闷。", "F01", content="诉胸闷。") == "citation_unverified"
+    # MDT-SIMPLIFY-02-R2：自由文本否定词改写退出正则红灯，转入专项待审（requires_individual_review=True，禁按节确认）。
+    from app.services.mdt_material.validation import requires_individual_review
+
+    for claim_txt, orig_txt in (("诉胸闷。", "未诉胸闷。"), ("未诉胸闷。", "诉胸闷。")):
+        blk = check({"title": block(claim_txt, "F01")}, content=orig_txt)["title"]
+        assert blk["review_status"] == "pending_review" and requires_individual_review(blk) is True
     assert status("晨间查房时未诉胸闷。") == "citation_unverified"
     assert status("病历未见") == "verified"
     assert status("病历未见胸闷。") == "citation_unverified"
@@ -199,13 +203,18 @@ def test_doctor_question_cannot_supply_numbers_to_an_unrelated_block():
 
 
 def test_same_value_and_same_unit_from_another_time_do_not_prove_the_claim():
+    from app.services.mdt_material.validation import requires_individual_review
+
     assert status("09:00，甲 10 mg", "O01", "O02") == "number_unverified"
-    assert status("甲 50 mg", "F01", content="甲 10 mg，乙 50 mg。") == "number_unverified"
+    # MDT-SIMPLIFY-02-R2：结构化行（O01/O02、L01/L02）跨时/方向/停药矛盾仍严格红灯；
+    # 自由文本中文主语借数/否定/极性改写退出正则红灯，进入 pending_review（否定/极性进专项待审）。
+    assert status("甲 50 mg", "F01", content="甲 10 mg，乙 50 mg。") == "wording_unverified"
     assert status("肌酐 142 μmol/L，偏低", "L01", "L02") == "wording_unverified"
     assert status("已停用甲 10 mg", "O01") == "wording_unverified"
     assert status("诊断乙病", "F01", content="查房：合成甲病。") == "citation_unverified"
-    assert status("诉胸闷", "F01", content="未诉胸闷等症状。") == "citation_unverified"
-    assert status("检查甲阳性", "F01", content="检查甲阴性。") == "citation_unverified"
+    for claim_txt, orig_txt in (("诉胸闷", "未诉胸闷等症状。"), ("检查甲阳性", "检查甲阴性。")):
+        blk = check({"title": block(claim_txt, "F01")}, content=orig_txt)["title"]
+        assert blk["review_status"] == "pending_review" and requires_individual_review(blk) is True
 
 
 def test_same_quote_occurs_twice_verified_at_supplied_position_not_first_match():
@@ -251,16 +260,17 @@ def test_state_checks_bind_to_structured_rows_and_ignore_prior_doctor_flags():
     ],
 )
 def test_generation_and_signature_reject_state_reversal(original, reversed_claim):
-    from app.services.mdt_material.validation import has_unverified_states
+    """MDT-SIMPLIFY-02-R2：自由文本药物状态与阴阳性改写退出正则红灯，全部落入专项待审（requires_individual_review=True，
+    禁止按节批量确认）；逐字原句仍为 data_consistent/verified。"""
+    from app.services.mdt_material.validation import requires_individual_review
 
-    ctx = dict(
-        snapshot=SimpleNamespace(documents=[dict(document_id="D1", content=original)]),
-        sources=SOURCES,
-        facts=[dict(fact_id="F01", document_id="D1", quote=original)],
-    )
-    assert status(reversed_claim, "F01", content=original) == "citation_unverified"
-    assert has_unverified_states([block(reversed_claim, "F01")], **ctx)
-    assert not has_unverified_states([block(original, "F01")], **ctx)
+    out_rev = check({"title": block(reversed_claim, "F01")}, content=original)["title"]
+    assert out_rev["review_status"] == "pending_review"
+    assert out_rev["verification_status"] == "wording_unverified"
+    assert requires_individual_review(out_rev) is True
+    out_orig = check({"title": block(original, "F01")}, content=original)["title"]
+    assert out_orig["review_status"] == "data_consistent"
+    assert out_orig["verification_status"] == "verified"
 
 
 def test_unattributed_polarity_cannot_auto_verify():
@@ -281,19 +291,10 @@ def test_unattributed_polarity_cannot_auto_verify():
 
 
 def test_direction_swap_fraction_score_and_electrolyte_ion_controls():
-    from app.services.mdt_material.validation import has_unverified_states
-
-    # 同一引文内两项指标升降互换须拦下，正例通过；旧稿复核亦拦下。
+    # MDT-SIMPLIFY-02-R2：自由文本方向互换退出正则硬阻断，非逐字改写进入 wording_unverified 待审，逐字原文为 verified。
     orig_dir = "白细胞升高，血红蛋白降低"
     assert status("白细胞降低，血红蛋白升高", "F01", content=orig_dir) == "wording_unverified"
     assert status("白细胞升高，血红蛋白降低", "F01", content=orig_dir) == "verified"
-    ctx_dir = dict(
-        snapshot=SimpleNamespace(documents=[dict(document_id="D1", content=orig_dir)]),
-        sources=SOURCES,
-        facts=[dict(fact_id="F01", document_id="D1", quote=orig_dir)],
-    )
-    assert has_unverified_states([block("白细胞降低，血红蛋白升高", "F01")], **ctx_dir)
-    assert not has_unverified_states([block("白细胞升高，血红蛋白降低", "F01")], **ctx_dir)
 
     # 肌力分值不得被当成日期跳过核验；K+ 离子符号不得误判为阳性结果。
     assert status("肌力4/5", "F01", content="4月5日查体，肌力3/5") == "number_unverified"
@@ -317,19 +318,23 @@ def test_direction_swap_fraction_score_and_electrolyte_ion_controls():
     ],
 )
 def test_cross_time_direction_and_drug_state_reversals_blocked_in_draft_and_signoff(original, claim, expected):
-    from app.services.mdt_material.validation import has_unverified_states
+    """MDT-SIMPLIFY-02-R2：自由文本跨时方向与药物状态改写退出正则红灯，非逐字改写进入 pending_review
+    （其中自由文本药物状态全部落入专项待审 requires_individual_review=True）；逐字原文仍为 verified。"""
+    from app.services.mdt_material.validation import requires_individual_review
 
-    assert status(claim, "F01", content=original) == expected
-    ctx = dict(
-        snapshot=SimpleNamespace(documents=[dict(document_id="D1", content=original)]),
-        sources=SOURCES,
-        facts=[dict(fact_id="F01", document_id="D1", quote=original)],
-    )
-    assert has_unverified_states([block(claim, "F01")], **ctx) is (expected != "verified")
-    # 自由改写（非原文逐字摘录）即使无硬冲突也进入 pending_review，且不触发硬状态阻断。
+    out = check({"title": block(claim, "F01")}, content=original)["title"]
+    if expected == "verified":
+        assert out["verification_status"] == "verified"
+        assert out["review_status"] == "data_consistent"
+    else:
+        assert out["review_status"] == "pending_review"
+        assert out["verification_status"] == "wording_unverified"
+        if expected == "citation_unverified":
+            assert requires_individual_review(out) is True
     if original == "目前继续服用甲药":
-        assert status("甲药仍在服", "F01", content=original) == "wording_unverified"
-        assert has_unverified_states([block("甲药仍在服", "F01")], **ctx) is False
+        para = check({"title": block("甲药仍在服", "F01")}, content=original)["title"]
+        assert para["verification_status"] == "wording_unverified"
+        assert requires_individual_review(para) is True
 
 
 @pytest.mark.parametrize(
@@ -432,8 +437,12 @@ def test_p0_clinical_aliases_unit_case_same_doc_comma_and_date_time_fallback():
         assert "number_unverified" not in out[ok_key]["verification_issues"], (ok_key, out[ok_key])
         assert "citation_unverified" not in out[ok_key]["verification_issues"], (ok_key, out[ok_key])
     assert out["c2"]["provenance"] == "excerpt" and out["c2"]["review_status"] == "data_consistent"
+    from app.services.mdt_material.validation import requires_individual_review
+
     assert out["bad_num"]["review_status"] == "hard_conflict"
-    assert out["bad_site"]["review_status"] == "hard_conflict"
+    # MDT-SIMPLIFY-02-R2：自由文本隐血标本前缀差异退出正则红灯，进入专项待审（requires_individual_review=True）。
+    assert out["bad_site"]["review_status"] == "pending_review"
+    assert requires_individual_review(out["bad_site"]) is True
     assert out["bad_date"]["review_status"] == "hard_conflict"
 
 
@@ -486,3 +495,138 @@ def test_structured_lab_star_prefix_tumor_markers_paren_ref_and_cutoff_title():
         assert "number_unverified" not in out[k]["verification_issues"], (k, out[k])
     assert out["bad_ref"]["review_status"] == "hard_conflict"
     assert out["bad_cutoff"]["review_status"] == "hard_conflict"
+
+
+def test_stage2_validator_tightening_eliminates_false_reds_while_blocking_real_conflicts():
+    """MDT-SIMPLIFY-02：消除四类常见程序误报红灯，同时严格保留全部六类明确硬冲突拦截。"""
+    from datetime import timedelta
+
+    tz = timezone(timedelta(hours=8))
+    dt1 = datetime(2026, 8, 2, 9, 0, tzinfo=tz)
+    dt2 = datetime(2026, 8, 4, 9, 0, tzinfo=tz)
+    docs = [
+        {
+            "document_id": "D1",
+            "dt": dt1,
+            "content": (
+                "2.高血压？ ：患者既往无高血压病史，入院BP151/79mmHg。"
+                "NIHSS评分：2分，心率63次/分，高血压病史5+年。"
+                "2026-08-02 大便常规提示：CLB 稀便,FUNG 5-8/HP。"
+                "吸氧下SPO2 84%，氧饱和度维持97%。"
+                "根据《胆囊良性疾病外科治疗的专家共识（2021）》，首选手术治疗。"
+                "遵嘱加用莫西沙星抗感染等对症处理。"
+                "可给予莫西沙星0.4g qd抗感染治疗一周后复查胸部CT。"
+                "建议目前暂停明日择期手术,控制血压平稳。"
+                "哌拉西林他唑巴坦加强抗感染。"
+                "病理征未引出，克氏征、布氏征阴性。"
+                "患者BNP较前明显下降，治疗有效。"
+            ),
+            "aliases": [],
+        },
+        {
+            "document_id": "D2",
+            "dt": dt2,
+            "content": (
+                "患者复查BNP较前下降。"
+                "停用心电监护及抗生素。"
+                "停用心电监护及氧气。"
+                "心率88次/分。"
+            ),
+            "aliases": [],
+        },
+    ]
+    facts = [
+        {"fact_id": "F01", "document_id": "D1", "date": "2026-08-02", "quote": "2.高血压？ ：患者既往无高血压病史，入院BP151/79mmHg"},
+        {"fact_id": "F02", "document_id": "D1", "date": "2026-08-02", "quote": "NIHSS评分：2分，心率63次/分，高血压病史5+年"},
+        {"fact_id": "F03", "document_id": "D1", "date": "2026-08-02", "quote": "2026-08-02 大便常规提示：CLB 稀便,FUNG 5-8/HP"},
+        {"fact_id": "F04", "document_id": "D1", "date": "2026-08-02", "quote": "吸氧下SPO2 84%，氧饱和度维持97%"},
+        {"fact_id": "F05", "document_id": "D1", "date": "2026-08-02", "quote": "根据《胆囊良性疾病外科治疗的专家共识（2021）》，首选手术治疗"},
+        {"fact_id": "F06", "document_id": "D1", "date": "2026-08-02", "quote": "遵嘱加用莫西沙星抗感染等对症处理"},
+        {"fact_id": "F07", "document_id": "D1", "date": "2026-08-02", "quote": "可给予莫西沙星0.4g qd抗感染治疗一周后复查胸部CT"},
+        {"fact_id": "F08", "document_id": "D1", "date": "2026-08-02", "quote": "建议目前暂停明日择期手术,控制血压平稳"},
+        {"fact_id": "F09", "document_id": "D1", "date": "2026-08-02", "quote": "哌拉西林他唑巴坦加强抗感染"},
+        {"fact_id": "F10", "document_id": "D1", "date": "2026-08-02", "quote": "病理征未引出，克氏征、布氏征阴性"},
+        {"fact_id": "F11", "document_id": "D1", "date": "2026-08-02", "quote": "患者BNP较前明显下降，治疗有效"},
+        {"fact_id": "F12", "document_id": "D2", "date": "2026-08-04", "quote": "患者复查BNP较前下降"},
+        {"fact_id": "F13", "document_id": "D2", "date": "2026-08-04", "quote": "停用心电监护及抗生素"},
+        {"fact_id": "F14", "document_id": "D2", "date": "2026-08-04", "quote": "停用心电监护及氧气"},
+        {"fact_id": "F15", "document_id": "D2", "date": "2026-08-04", "quote": "心率88次/分"},
+    ]
+    sources = SimpleNamespace(
+        labs=[
+            dict(record_id="L1", item_name="*隐血", value="+-", unit="Cell/ul", reference_range="阴性（-）", abnormal_indicator="", report_time=dt1),
+            dict(record_id="L2", item_name="隐血", value="阴性", unit="", reference_range="阴性（-）", abnormal_indicator="", report_time=dt1),
+        ],
+        exams=[
+            dict(record_id="X1", exam_name="胸部CT", conclusion="右肺上叶小结节未见明显变化，左肺下叶病灶吸收。", report_time=dt1),
+            dict(record_id="X2", exam_name="右心声学造影", conclusion="右心声学造影阳性 I级（1-9个微泡/帧） 考虑卵圆孔未闭。", report_time=dt1),
+        ],
+        orders=[],
+    )
+    snap = SimpleNamespace(documents=docs)
+
+    draft = {
+        # 正对照：全部不得误报 hard_conflict
+        "verbatim_htn": block("2.高血压？ ：患者既往无高血压病史，入院BP151/79mmHg", "F01"),
+        "question_htn": block("入院BP151/79mmHg但既往无高血压病史，高血压诊断是否成立尚需核对。", "F01"),
+        "post_neg_ct": block("胸部CT示左肺下叶病灶吸收，结节变化不著。", "X01"),
+        "colon_nihss": block("NIHSS评分2分，高血压5+年，心率63–88次/分。", "F02", "F15"),
+        "fung_alias": block("2026-08-02 大便常规见真菌5-8/HP。", "F03"),
+        "spo2_case": block("吸氧下SpO2仅84%，氧饱和度维持约97%。", "F04"),
+        "guideline_yr": block("据《胆囊良性疾病外科治疗专家共识(2021)》首选手术。", "F05"),
+        "past_comply": block("遵呼吸科会诊建议加用莫西沙星抗感染。", "F06"),
+        "followup_ct": block("呼吸科会诊建议抗感染一周后复查胸部CT。", "F07"),
+        "consult_pause": block("麻醉科会诊建议暂停择期手术并需呼吸内科再次评估。", "F08"),
+        "multi_date": block("2026-08-02 与 2026-08-04 病程记为BNP较前下降。", "F11", "F12"),
+        "stop_subset": block("术后第二天病历记录停用心电监护及抗生素，停药依据待核对。", "F13"),
+        "stop_oxy": block("并停用心电监护及吸氧。", "F14"),
+        "drug_period": block("哌拉西林他唑巴坦持续使用期间，肾功能指标在用药期间发生变化。", "F09"),
+        "conjoined_neg": block("克氏征及布氏征阴性。", "F10"),
+        "exam_pos_tail": block("右心声学造影阳性提示可能存在的反常栓塞途径。", "X02"),
+        "dual_occult": block("2026-08-02尿隐血为弱阳性、粪隐血阴性。", "L01", "L02"),
+        # 负对照：全部六类真实硬冲突仍必须严格拦为 hard_conflict / evidence_stale
+        "bad_ref": block("NIHSS评分2分。", "F999"),
+        "bad_num": block("NIHSS评分8分。", "F02"),
+        "bad_yr": block("据《胆囊良性疾病外科治疗专家共识(2024)》首选手术。", "F05"),
+        "bad_date": block("2026-08-02 与 2026-08-09 病程记为BNP较前下降。", "F11", "F12"),
+        "bad_neg": block("患者既往有高血压病史。", "F01"),
+        "bad_state": block("停用镇静后转为昏睡。", "F10"),
+        "bad_polarity": block("右心声学造影阴性。", "X02"),
+        "bad_directive": block("麻醉科会诊建议立即行择期手术并停用降压药。", "F08"),
+    }
+    out = validate_draft(draft, snapshot=snap, sources=sources, facts=facts, nominations={})
+
+    from app.services.mdt_material.validation import requires_individual_review
+
+    assert out["verbatim_htn"]["review_status"] == "data_consistent"
+    for ok_key in (
+        "question_htn",
+        "post_neg_ct",
+        "colon_nihss",
+        "fung_alias",
+        "spo2_case",
+        "guideline_yr",
+        "multi_date",
+        "stop_subset",
+        "stop_oxy",
+        "drug_period",
+        "conjoined_neg",
+        "exam_pos_tail",
+        "dual_occult",
+    ):
+        assert out[ok_key]["review_status"] != "hard_conflict", (ok_key, out[ok_key])
+
+    # MDT-SIMPLIFY-02-R2：非逐字改写的会诊治疗指令（past_comply / followup_ct / consult_pause）在严守“不靠正则区分忠实改写与篡改对象”
+    # 原则下保持 directive_unverified 红灯；历史会诊原文由结构化 prior_consults 卡片直出或逐字引用。
+    for non_verbatim_dir in ("past_comply", "followup_ct", "consult_pause"):
+        assert out[non_verbatim_dir]["review_status"] == "hard_conflict", (non_verbatim_dir, out[non_verbatim_dir])
+        assert "directive_unverified" in out[non_verbatim_dir]["verification_issues"]
+
+    assert out["bad_ref"]["review_status"] == "evidence_stale"
+    # A 类确定性硬冲突继续严格红灯
+    for bad_key in ("bad_num", "bad_yr", "bad_date", "bad_polarity", "bad_directive"):
+        assert out[bad_key]["review_status"] == "hard_conflict", (bad_key, out[bad_key])
+    # C 类自由文本否定与停药改写（bad_neg / bad_state）退出正则红灯，进入专项待审（禁止按节批量确认）
+    for spec_key in ("bad_neg", "bad_state"):
+        assert out[spec_key]["review_status"] == "pending_review", (spec_key, out[spec_key])
+        assert requires_individual_review(out[spec_key]) is True, (spec_key, out[spec_key])

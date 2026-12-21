@@ -910,44 +910,61 @@ function cancel() {
                 重试
               </button>
             </p>
-            <div
-              v-else-if="mergedEvidence.length"
-              class="evidence-list"
-            >
-              <section
-                v-for="(item, index) in mergedEvidence"
-                :key="index"
-                class="mq-soft evidence-entry"
+            <template v-else>
+              <div
+                v-if="evidence?.incomplete"
+                role="alert"
+                class="review-message evidence-incomplete-alert"
+                data-testid="mdt-evidence-incomplete"
               >
-                <template v-if="item.available">
-                  <div class="evidence-entry-head">
-                    <strong>{{ item.source }} · {{ formatPaddedQcTaskDateTime(item.time) }}</strong>
-                    <span
-                      v-if="item.refCount > 1"
-                      class="evidence-hit-badge"
-                    >
-                      引用 {{ item.refCount }} 处 · {{ item.highlightCount }} 处高亮
-                    </span>
-                  </div>
-                  <p v-if="item.segments.length">
-                    <template
-                      v-for="(seg, sIdx) in item.segments"
-                      :key="sIdx"
-                    >
-                      <mark v-if="seg.mark">{{ seg.text }}</mark>
-                      <template v-else>{{ seg.text }}</template>
-                    </template>
-                  </p>
-                  <p v-else>
-                    未找到对应原句。
-                  </p>
-                </template>
-                <span v-else>未找到对应原句。</span>
-              </section>
-            </div>
-            <p v-else>
-              未找到对应原句。
-            </p>
+                部分原文证据未能完整返回（缺少 {{ evidence.missingCount || 0 }}／{{ evidence.requestedCount || 0 }} 条），当前仅展示已返回片段，请重试或核对原始病历。
+                <button
+                  type="button"
+                  class="mq-btn"
+                  @click="openEvidence()"
+                >
+                  重试
+                </button>
+              </div>
+              <div
+                v-if="mergedEvidence.length"
+                class="evidence-list"
+              >
+                <section
+                  v-for="(item, index) in mergedEvidence"
+                  :key="index"
+                  class="mq-soft evidence-entry"
+                >
+                  <template v-if="item.available">
+                    <div class="evidence-entry-head">
+                      <strong>{{ item.source }} · {{ formatPaddedQcTaskDateTime(item.time) }}</strong>
+                      <span
+                        v-if="item.refCount > 1"
+                        class="evidence-hit-badge"
+                      >
+                        引用 {{ item.refCount }} 处 · {{ item.highlightCount }} 处高亮
+                      </span>
+                    </div>
+                    <p v-if="item.segments.length">
+                      <template
+                        v-for="(seg, sIdx) in item.segments"
+                        :key="sIdx"
+                      >
+                        <mark v-if="seg.mark">{{ seg.text }}</mark>
+                        <template v-else>{{ seg.text }}</template>
+                      </template>
+                    </p>
+                    <p v-else>
+                      未找到对应原句。
+                    </p>
+                  </template>
+                  <span v-else>未找到对应原句。</span>
+                </section>
+              </div>
+              <p v-else-if="!evidence?.incomplete">
+                未找到对应原句。
+              </p>
+            </template>
             <div class="evidence-dialog-footer">
               <button
                 class="mq-btn"

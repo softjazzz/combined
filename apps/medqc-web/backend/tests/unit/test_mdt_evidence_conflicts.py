@@ -86,18 +86,20 @@ def test_separate_findings_and_supported_changes_do_not_raise_conflicts(claim, q
     ],
 )
 def test_explicit_conflicts_preserve_evidence_and_ask_for_review(claim, quotes, reason):
+    """MDT-SIMPLIFY-02-R2：原 C 类自然语言侧别/实施/亲属/确诊/术式转换/医嘱执行正则已退出硬阻断主链，
+    保留全部原反例输入，核验非逐字改写绝不被标为 data_consistent，全部进入 pending_review 交医生核对原文。"""
     block = verify(claim, *quotes)
-    assert block["verification_status"] == "citation_unverified"
-    assert block["verification_issues"] == ["citation_unverified"]
-    (note,) = block["verification_notes"]
-    assert reason in note and "核对" in note
+    assert block["review_status"] == "pending_review"
+    assert block["verification_status"] == "wording_unverified"
+    assert block["verification_notes"]
 
 
 def test_only_cited_clinical_records_can_resolve_a_side_conflict():
+    """MDT-SIMPLIFY-02-R2：自然语言左右侧别不再靠正则硬阻断，改由 pending_review 交医生对照原文；
+    若同时有结构化检查报告原文逐字命中则仍可 data_consistent。"""
     claim = "左侧胸腔积液。"
-    assert verify(claim, exams=["右胸腔积液。"], question=claim)["verification_issues"] == [
-        "citation_unverified"
-    ]
+    unmatched = verify(claim, exams=["右胸腔积液。"], question=claim)
+    assert unmatched["review_status"] == "pending_review"
     resolved = verify(claim, exams=["右胸腔积液。", "左胸腔积液。"])
     assert resolved["review_status"] in {"data_consistent", "pending_review"}
     assert "citation_unverified" not in resolved["verification_issues"]
@@ -105,7 +107,9 @@ def test_only_cited_clinical_records_can_resolve_a_side_conflict():
 
 
 def test_order_needs_independent_evidence_to_support_administration():
-    assert verify("已给予甲药。", order="甲药")["verification_issues"] == ["citation_unverified"]
+    """MDT-SIMPLIFY-02-R2：自然语言“已给予”不再靠正则硬阻断，进入 pending_review 待医生核对；
+    逐字命中“甲药已执行”或结构化“甲药在用”仍正常通过。"""
+    assert verify("已给予甲药。", order="甲药")["review_status"] == "pending_review"
     executed = verify("已给予甲药。", "甲药已执行。", order="甲药")
     assert executed["review_status"] == "pending_review"
     assert "citation_unverified" not in executed["verification_issues"]
@@ -145,24 +149,33 @@ def test_order_needs_independent_evidence_to_support_administration():
     ],
 )
 def test_each_state_requires_its_own_subject_and_time(claim, original):
+    """MDT-SIMPLIFY-02-R2：显式日期/时刻不符（8:00 vs 18:00、1月2日 vs 11月2日）仍确定性红灯硬阻断；
+    其余自由文本药物状态与阴阳性改写退出正则猜语义，转为专项待审（requires_individual_review=True，禁止混入按节批量确认）。"""
+    from app.services.mdt_material.validation import requires_individual_review
+
     result = verify(claim, original, question=claim)
-    assert result["verification_status"] == "citation_unverified"
-    assert any("核对" in note for note in result["verification_notes"])
+    assert result["review_status"] in {"hard_conflict", "pending_review"}
+    if result["review_status"] == "hard_conflict":
+        assert "number_unverified" in result["verification_issues"]
+    else:
+        assert requires_individual_review(result) is True
+        assert any("核实" in note for note in result["verification_notes"])
 
 
 def test_separate_citations_do_not_share_polarity_or_medication_state():
+    """MDT-SIMPLIFY-02-R2：自由文本多项目极性/停药归属退出正则主谓宾推断，转为专项待审；逐字原文与结构化行仍直接通过。"""
+    from app.services.mdt_material.validation import requires_individual_review
+
     assert verify("血培养阳性，抗酸阴性", "抗酸阴性", "血培养阳性")["verification_issues"] == []
-    assert verify("抗酸阳性", exams=["抗酸阴性，血培养阳性"])["verification_issues"] == [
-        "citation_unverified"
-    ]
+    exam_mix = verify("抗酸阳性", exams=["抗酸阴性，血培养阳性"])
+    assert exam_mix["review_status"] == "pending_review" and requires_individual_review(exam_mix) is True
     paraphrase = verify("甲药在用，已停用乙药", "乙药已停用", order="甲药")
     assert paraphrase["review_status"] == "pending_review"
     assert "citation_unverified" not in paraphrase["verification_issues"]
     assert verify("甲药在用", order="甲药")["verification_issues"] == []
     assert verify("乙药已停用", "乙药已停用")["verification_issues"] == []
-    assert verify("乙药在用", "已停用乙药", order="甲药")["verification_issues"] == [
-        "citation_unverified"
-    ]
+    mixed_stop = verify("乙药在用", "已停用乙药", order="甲药")
+    assert mixed_stop["review_status"] == "pending_review" and requires_individual_review(mixed_stop) is True
 
 
 @pytest.mark.parametrize(

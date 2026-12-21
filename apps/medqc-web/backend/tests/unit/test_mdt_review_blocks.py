@@ -105,8 +105,10 @@ def test_confirm_one_problem_then_recheck_only_the_edited_block(draft):
     assert edited["extra_hints"][0]["verification_status"] == "edited_by_doctor"
     assert edited["summary"][0] == confirmed["summary"][0]
     assert edited["discussion_points"] == content["discussion_points"]
+    # MDT-SIMPLIFY-02-R2：手改为“近3小时诉胸闷”时，确定性未核实数值（3小时）仍立即触发 number_unverified 硬冲突；
+    # 自由文本否定词不再由正则下 citation_unverified 红灯。
     changed = apply_block(edited, *args, **title, action="edit", text="近3小时诉胸闷")
-    assert changed["title"]["verification_issues"] == ["citation_unverified", "number_unverified"]
+    assert changed["title"]["verification_issues"] == ["number_unverified"]
     assert content == before
 
 
@@ -173,8 +175,10 @@ def test_recount_counts_sentences_once_and_keeps_generation_metadata(draft):
     stats = {"cache_hits": 5, "pending_count": 900, "unread_alerts": 900}
     counts = recount(draft[0], stats)
     assert counts["pending_count"] == 3 and counts["unread_alerts"] == 1
+    # MDT-SIMPLIFY-02-R2：b-title-1（近24小时诉胸闷）不再附加自由文本否定 citation_unverified，保留确定性 number_unverified；
+    # 其余 b-kf-1（疑错记录）与 b-eh-1（指令表述）的 citation_unverified/directive_unverified 统计不变。
     assert counts["pending_by_status"] == {
-        "citation_unverified": 3,
+        "citation_unverified": 2,
         "number_unverified": 2,
         "directive_unverified": 1,
     }
@@ -203,15 +207,29 @@ def test_edit_keeps_extra_basis_pending_and_rejects_missing_alert_link(draft):
 
 
 def test_state_reversal_requires_rewriting_even_if_another_issue_is_confirmed(draft):
+    """MDT-SIMPLIFY-02-R2：自由文本“已停用甲药 -> 甲药在用”手改由医生负责（edited_by_doctor），
+    确定性结构化在用医嘱（O01）被改为“已停用”仍必须硬阻断不可确认，必须改写。"""
     content, evidence, inputs, ctx = draft
     evidence["facts"][0]["quote"] = ctx.snapshot.documents[0]["content"] = "已停用甲药"
+    ctx.sources = SimpleNamespace(
+        labs=[],
+        exams=[],
+        orders=[{"record_id": "O1", "drug_name": "甲药", "dose": "10", "unit": "mg"}],
+    )
+    evidence["structured"] = {"O01": ctx.sources.orders[0]}
     args = (evidence, inputs, ctx)
     title = {"block_id": content["title"]["block_id"]}
-    changed = apply_block(content, *args, **title, action="edit", text="甲药在用")
-    assert changed["title"]["verification_issues"] == ["citation_unverified"]
-    assert block_actions(changed, *args)[title["block_id"]]["confirmable_issues"] == []
+    # 1) 原自由文本反例保留：医生手改后不再被正则误当硬冲突阻断
+    changed_free = apply_block(content, *args, **title, action="edit", text="甲药在用")
+    assert changed_free["title"]["verification_status"] == "edited_by_doctor"
+    # 2) 结构化在用医嘱 O01 反例：写成已停用仍严格触发硬阻断不可确认
+    content_struct = deepcopy(content)
+    content_struct["title"]["fact_ids"] = ["O01"]
+    changed_struct = apply_block(content_struct, *args, **title, action="edit", text="已停用甲药")
+    assert changed_struct["title"]["review_status"] == "hard_conflict"
+    assert block_actions(changed_struct, *args)[title["block_id"]]["confirmable_issues"] == []
     with pytest.raises(HTTPException) as exc:
-        apply_block(changed, *args, **title, action="confirm", issue="citation_unverified")
+        apply_block(changed_struct, *args, **title, action="confirm", issue="wording_unverified")
     assert exc.value.status_code == 422
-    revised = apply_block(changed, *args, **title, action="edit", text="甲药已停用")
+    revised = apply_block(changed_struct, *args, **title, action="edit", text="甲药在用")
     assert revised["title"]["verification_status"] == "edited_by_doctor"

@@ -306,14 +306,28 @@ describe('MDT 讨论材料正文', () => {
     wrapper.unmount()
   })
 
-  it('忽略仅折叠提示，定位可恢复，采纳交回设置。只读禁止修改，撤销权限不展示原文入口', async () => {
+  it('收起提示仅折叠展示且明示未解除签署校验，定位可恢复，采纳交回设置。只读禁止修改，撤销权限不展示原文入口', async () => {
     const { wrapper, draft, buttons } = render()
-    await buttons('忽略')[0].trigger('click')
+    await buttons('收起提示')[0].trigger('click')
     expect(wrapper.text()).not.toContain('是否还需补充资料？')
+    expect(wrapper.text()).toContain('已收起的 AI 提示')
     await wrapper.vm.focusSection('7', 'hint')
     await buttons('采纳')[0].trigger('click')
     expect(wrapper.emitted('adopt')).toEqual([[draft.content_json.extra_hints[0]]])
     expect(draft.content_json.discussion_points).toHaveLength(1)
+    // 含硬冲突的补充提示收起时，必须明示冲突未处理且不解除签署校验
+    const blockedDraft = structuredClone(draft)
+    blockedDraft.content_json.extra_hints = [
+      block('hint', '含冲突的 AI 提示', {
+        review_status: 'hard_conflict',
+        verification_issues: ['citation_unverified'],
+      }),
+    ]
+    await wrapper.setProps({ draft: blockedDraft })
+    await buttons('收起提示')[0].trigger('click')
+    expect(wrapper.text()).toContain('含冲突未处理，收起不解除签署校验')
+    await wrapper.vm.focusSection('7', 'hint')
+    await wrapper.setProps({ draft })
     await wrapper.setProps({ busy: true })
     expect(buttons('确认无误')[0].attributes('disabled')).toBeDefined()
     await wrapper.setProps({ readonly: true, busy: false })
@@ -325,7 +339,7 @@ describe('MDT 讨论材料正文', () => {
     wrapper.unmount()
   })
 
-  it('展示四类来源与五种审阅状态标签、按节确认按钮，且仅在传入 assist 提示时展示非阻断提示', async () => {
+  it('客观事实去掉常态绿色角标，常规AI归纳改为章节级审阅提醒，保留冲突/失效/已审定及按节确认', async () => {
     const draft = sample()
     draft.content_json.title = block('title', '结构化标题', {
       provenance: 'structured',
@@ -340,6 +354,7 @@ describe('MDT 讨论材料正文', () => {
         review_status: 'pending_review',
         verification_status: 'wording_unverified',
         verification_issues: ['wording_unverified'],
+        verification_notes: ['AI 归纳内容，请医生核对原引文后审阅确认'],
       }),
     ]
     draft.content_json.course = [
@@ -374,6 +389,14 @@ describe('MDT 讨论材料正文', () => {
         verification_status: 'citation_unverified',
         verification_issues: ['citation_unverified'],
       }),
+      block('pc2', '既往会诊建议暂停手术', {
+        provenance: 'ai_summary',
+        origin_provenance: 'ai_summary',
+        review_status: 'pending_review',
+        verification_status: 'wording_unverified',
+        verification_issues: ['wording_unverified'],
+        verification_notes: ['含既有会诊/检查报告原文建议，已核实出自原记录，请医生核对确认'],
+      }),
     ]
     draft.section_actions = {
       '1': { can_confirm: true, pending_block_ids: ['s1'], blocked_reason: '' },
@@ -389,14 +412,29 @@ describe('MDT 讨论材料正文', () => {
       '病历摘录',
       'AI 归纳',
       '医生编辑',
-      '数据一致',
-      '待医生审阅',
       '明确冲突',
       '医生已审定',
       '证据失效',
     ]) {
       expect(wrapper.text()).toContain(label)
     }
+    // 客观事实（data_consistent）不再显示常态绿色“数据一致”角标，但保留容器语义属性与原文查看入口
+    expect(wrapper.find('[data-block-id="title"] .review-status-tag').exists()).toBe(false)
+    expect(wrapper.find('[data-block-id="c1"] .review-status-tag').exists()).toBe(false)
+    expect(wrapper.get('[data-block-id="title"]').attributes('data-review-status')).toBe('data_consistent')
+    expect(wrapper.get('[data-block-id="c1"]').attributes('data-review-status')).toBe('data_consistent')
+    // 常规 AI 归纳句子收起句级黄色角标与重复理由框，由章节级提醒 + 按节确认承载
+    expect(wrapper.find('[data-block-id="s1"] .review-status-tag').exists()).toBe(false)
+    expect(wrapper.find('[data-block-id="s1"] .reasons').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="mdt-section-ai-cue"][data-section="1"]').text()).toContain(
+      'AI 归纳 · 待审阅 1 句',
+    )
+    expect(wrapper.get('[data-testid="mdt-section-blocker"][data-section="5"]').text()).toContain(
+      '存在明确冲突',
+    )
+    // 含专项提示（既往会诊原文建议）的待审句仍保留句级说明
+    expect(wrapper.find('[data-block-id="pc2"] .reasons').exists()).toBe(true)
+    expect(wrapper.get('[data-block-id="pc2"]').text()).toContain('含既有会诊/检查报告原文建议')
     expect(wrapper.findAll('[data-testid="mdt-critic-hint"]')).toHaveLength(0)
     const sectionBtns = wrapper.findAll('[data-testid="mdt-section-confirm"]')
     expect(sectionBtns).toHaveLength(1)
@@ -579,6 +617,77 @@ describe('MDT 讨论材料正文', () => {
     expect(rows[1].text()).toContain('阳性（核均质型 1:320）')
     expect(rows[1].get('.col-ref').text()).toBe('—')
     expect(wrapper.vm.getChapterElements().length).toBe(11)
+    wrapper.unmount()
+  })
+
+  it('混合红黄灯章节与专项待审章节必须展示服务端阻断提示，不得被待审计数掩盖', () => {
+    const draft = sample()
+    draft.content_json.treatment = [
+      block('red', '明确冲突句', {
+        provenance: 'ai_summary',
+        review_status: 'hard_conflict',
+        verification_status: 'citation_unverified',
+        verification_issues: ['citation_unverified'],
+      }),
+      block('yellow', '归纳句', {
+        provenance: 'ai_summary',
+        review_status: 'pending_review',
+        verification_status: 'wording_unverified',
+        verification_issues: ['wording_unverified'],
+      }),
+    ]
+    draft.section_actions = {
+      '5': {
+        can_confirm: false,
+        pending_block_ids: ['red', 'yellow'],
+        blocked_reason: '本节含明确冲突、证据失效或指令表述，不可按节确认，请逐条修改或删除。',
+      },
+    }
+    const wrapper = mount(MdtMaterialBody, {
+      attachTo: document.body,
+      props: { draft, readonly: false, busy: false, canEvidence: true },
+    })
+    expect(wrapper.find('[data-testid="mdt-section-confirm"][data-section="5"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="mdt-section-blocker"][data-section="5"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="mdt-section-blocker"][data-section="5"]').text()).toContain(
+      '不可按节确认',
+    )
+    wrapper.unmount()
+  })
+
+  it.each([
+    '检验行未标明标本前缀，请核对对应标本的阴阳性结果',
+    '并列停用项目措辞与原文略有差异，请对照原文核实',
+    '用药状态为自然语言归纳，请对照原文核实',
+    '含 AI 归纳的数值区间，程序无法核实是否遗漏范围外测值，请对照原文逐条核实',
+    '含用药或诊疗状态归纳，请对照原文逐条核实',
+    '含否定或阴阳性表述改写，请逐句对照原文核实',
+  ])('专项复核提醒 %s 不得按普通黄灯折叠，必须在句级完整展示', (note) => {
+    const draft = sample()
+    draft.content_json.treatment = [
+      block('target', '需要核实的用药或检验事实', {
+        provenance: 'ai_summary',
+        review_status: 'pending_review',
+        verification_status: 'wording_unverified',
+        verification_issues: ['wording_unverified'],
+        verification_notes: [note],
+      }),
+    ]
+    draft.section_actions = {
+      '5': {
+        can_confirm: false,
+        pending_block_ids: ['target'],
+        blocked_reason: '本节含专项核实提醒，请先逐条对照原文单独确认或改写，不可混入批量确认。',
+      },
+    }
+    const wrapper = mount(MdtMaterialBody, {
+      attachTo: document.body,
+      props: { draft, readonly: false, busy: false, canEvidence: true },
+    })
+    expect(wrapper.get('[data-block-id="target"]').text()).toContain(note)
+    expect(wrapper.find('[data-testid="mdt-section-blocker"][data-section="5"]').text()).toContain(
+      '专项核实提醒',
+    )
     wrapper.unmount()
   })
 })

@@ -419,26 +419,49 @@ function splitEvidenceBatches(factIds: string[]): string[][] {
   return batches
 }
 
-export async function getMdtEvidence(caseRef: PanoramaCaseRef, id: string, factIds: string[]) {
+export interface MdtEvidenceResponse {
+  items: MdtEvidence[]
+  incomplete?: boolean
+  requestedCount?: number
+  missingCount?: number
+  missingIds?: string[]
+}
+
+export async function getMdtEvidence(
+  caseRef: PanoramaCaseRef,
+  id: string,
+  factIds: string[],
+): Promise<MdtEvidenceResponse> {
   const batches = splitEvidenceBatches(factIds)
-  if (batches.length === 0) return { items: [] as MdtEvidence[] }
-  if (batches.length === 1) {
-    return request<{ items: MdtEvidence[] }>(materialPath(id) + '/evidence', {
-      ...identity(caseRef),
-      fact_ids: batches[0].join(','),
-    })
+  const uniqueIds = batches.flat()
+  if (uniqueIds.length === 0) {
+    return { items: [], incomplete: false, requestedCount: 0, missingCount: 0, missingIds: [] }
   }
   const items: MdtEvidence[] = []
+  let missingBatchPayload = false
   for (const batch of batches) {
-    const part = await request<{ items: MdtEvidence[] }>(materialPath(id) + '/evidence', {
+    const part = await request<{ items?: MdtEvidence[] }>(materialPath(id) + '/evidence', {
       ...identity(caseRef),
       fact_ids: batch.join(','),
     })
     if (Array.isArray(part?.items)) {
       items.push(...part.items)
+    } else {
+      missingBatchPayload = true
     }
   }
-  return { items }
+  const returnedIds = new Set(
+    items.map((item) => String(item?.fact_id ?? '').trim()).filter(Boolean),
+  )
+  const missingIds = uniqueIds.filter((fid) => !returnedIds.has(fid))
+  const incomplete = missingBatchPayload || missingIds.length > 0
+  return {
+    items,
+    incomplete,
+    requestedCount: uniqueIds.length,
+    missingCount: missingIds.length,
+    missingIds,
+  }
 }
 
 export function getMdtComparison(caseRef: PanoramaCaseRef, id: string) {
