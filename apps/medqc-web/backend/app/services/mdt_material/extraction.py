@@ -260,11 +260,16 @@ def _parse(batch, result, *, retry: bool = False):
     return complete
 
 
+MAX_BATCH_SEGMENTS = 4
+MAX_BATCH_CHARS = 5500
+
+
 def _batches(segments):
+    """控制单批抽取字符与段数上限，降低长病历 JSON 输出截断率。"""
     batch = []
     used = 0
     for segment in segments:
-        if batch and (used + len(segment.content) > 6000 or len(batch) >= 4):
+        if batch and (used + len(segment.content) > MAX_BATCH_CHARS or len(batch) >= MAX_BATCH_SEGMENTS):
             yield batch
             batch = []
             used = 0
@@ -421,8 +426,8 @@ def _resolve_fact_date(
     """兼容入口：返回确定的事件发生日 YYYY-MM-DD；相对时间有歧义时返回空串 ""。"""
     return _resolve_fact_time_info(doc_date, content, abs_start, quote, category, admission_date)["date"]
 def _allowance(text, tier):
-    # 精读保留较多输出，轻量抽取也保留足够 JSON 输出余量避免高密度检验文书截断。
-    return max(350, min(8192, len(text) * 2)) if tier == "intensive" else max(550, min(4096, len(text) * 3 // 5))
+    # 精读保留充足输出；轻量抽取保持紧凑预算估算，实际请求在预算充裕时再抬高输出上限以防截断。
+    return max(450, min(8192, len(text) * 2)) if tier == "intensive" else max(550, min(4096, len(text) * 3 // 5))
 
 
 async def extract_facts(
@@ -500,7 +505,7 @@ async def extract_facts(
         nonlocal remaining
         output = min(8192, sum(_allowance(s.content, s.tier) for s in batch))
         if retry and len(batch) == 1:
-            output = min(8192, max(output, min(2048, max(900, len(batch[0].content) * 2))))
+            output = min(8192, max(output, min(4096, max(1600, len(batch[0].content) * 2))))
         cost = sum(len(s.content) * 2 + 40 for s in batch) + 460 + output
         if cost > remaining:
             if retry:
@@ -509,9 +514,10 @@ async def extract_facts(
             if cost > remaining:
                 raise ExtractionFailed("mdt_extraction_budget")
         remaining -= cost
+        req_max_tokens = min(8192, max(output, 2400)) if remaining >= 20000 else output
         try:
             response = await call_json(
-                "extract", _payload(batch, retry=retry), identity, client=client, stats=stats, max_tokens=output
+                "extract", _payload(batch, retry=retry), identity, client=client, stats=stats, max_tokens=req_max_tokens
             )
         except ModelFailure:
             return {}

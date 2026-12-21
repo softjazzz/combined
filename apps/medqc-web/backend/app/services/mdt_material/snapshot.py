@@ -351,14 +351,22 @@ def _project_documents(
             or _INTENSIVE.search(f"{doc.kind} {doc.title}")
         )
         # 以完整可见正文作为键，避免模板相同、末段不同的记录被合并。
+        consult_meta = {}
+        if doc.category == "consultation":
+            for status_key in ("reply_status", "consult_status"):
+                val = str(doc.raw.get(status_key) or "").strip()
+                if val:
+                    consult_meta[status_key] = val[:32]
         if content in unique:
             kept = unique[content]
             if doc.doc_id != kept["document_id"] and doc.doc_id not in kept["aliases"]:
                 kept["aliases"].append(doc.doc_id)
             if intensive:
                 kept["tier"] = "intensive"
+            for status_key, val in consult_meta.items():
+                kept.setdefault(status_key, val)
         else:
-            unique[content] = {
+            entry = {
                 "document_id": doc.doc_id,
                 "document_type": doc.kind,
                 "title": doc.title,
@@ -368,6 +376,8 @@ def _project_documents(
                 "tier": "intensive" if intensive else "light",
                 "aliases": [],
             }
+            entry.update(consult_meta)
+            unique[content] = entry
         if doc.raw.get("projection_incomplete"):
             unique[content]["projection_incomplete"] = True
     return list(unique.values())

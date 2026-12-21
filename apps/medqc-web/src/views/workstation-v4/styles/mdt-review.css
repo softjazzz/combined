@@ -22,6 +22,13 @@
   font-size: var(--mq-font-24);
   line-height: 1.25;
 }
+.unified-notice-banner {
+  padding: 10px 16px;
+  font-size: var(--mq-font-13);
+  color: var(--mq-text-secondary);
+  background: var(--mq-brand-50);
+  border-color: var(--mq-brand-200);
+}
 .review-sticky-bar {
   position: sticky;
   top: 8px;

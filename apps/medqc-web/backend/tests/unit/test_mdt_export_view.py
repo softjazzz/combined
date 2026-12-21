@@ -83,29 +83,6 @@ def material():
     )
 
 
-@pytest.mark.parametrize("origin", ["doctor", "consultation", "ai"])
-@pytest.mark.parametrize("scene", ["internal", "remote"])
-@pytest.mark.parametrize(
-    "text",
-    [
-        "建\u200b议换用甲药",
-        "建议：停用丙药",
-        "建议将丙药停用",
-        "建议把丙药改为乙药",
-        "建议明日换用丙药",
-        "建议从明日起口服甲药",
-        "建【F012】议换用甲药",
-        "建【F0\u200b12】议换用甲药",
-        "建[rule_id=abc99]议停用丙药",
-    ],
-)
-def test_legacy_directive_is_never_projected(origin, scene, text):
-    m = replace(material(), scene=scene)
-    m.content["discussion_points"] = [dict(text=text, origin=origin)]
-    with pytest.raises(ExportBlocked):
-        build_export_view(m, ExportOptions("text", m.revision))
-
-
 @pytest.mark.parametrize("scene", ["internal", "remote"])
 @pytest.mark.parametrize(
     "text",
@@ -117,9 +94,11 @@ def test_legacy_directive_is_never_projected(origin, scene, text):
         "建议评估手术指征",
         "建议多学科讨论后续方案",
         "建议进一步完善检查明确诊断",
+        "会诊意见：建议停用丙药并复查血常规",
     ],
 )
-def test_neutral_clinical_questions_are_not_blocked_as_directives(scene, text):
+def test_signed_content_is_not_blocked_by_semantic_directive_regex_on_export(scene, text):
+    """MDT-SIMPLIFY-03：签署后的正文与原始报告不再因自然语言语义正则阻断导出。"""
     m = replace(material(), scene=scene)
     m.content["discussion_points"] = [dict(text=text, origin="doctor")]
     view = build_export_view(m, ExportOptions("text", m.revision))
@@ -139,7 +118,9 @@ def test_missing_checklist_is_not_presented_as_missing_evidence():
 
 @pytest.mark.parametrize("appendix", [False, True])
 def test_projection_uses_signed_fields_and_preserves_numeric_cells(appendix):
-    view = build_export_view(material(), ExportOptions("text", 10, appendix))
+    m = material()
+    m.content["data_alerts"][0]["acknowledged"] = True
+    view = build_export_view(m, ExportOptions("text", 10, appendix))
     text = render_export(view, "text").decode()
     for forbidden in (
         "合成甲",
@@ -256,13 +237,40 @@ def test_phase55_export_roundtrip_durations_comma_codes_residence_and_slashed_id
 
 @pytest.mark.parametrize("scene", ["internal", "remote", "external"])
 @pytest.mark.parametrize("fmt", ["text", "docx", "pdf"])
-def test_directives_in_comma_questions_or_report_tables_block_all_scenes_and_formats(scene, fmt):
-    m_question = replace(material(), scene=scene)
-    m_question.content["discussion_points"][0]["text"] = "建议评估是否存在感染，立即停用甲药"
-    with pytest.raises(ExportBlocked):
-        build_export_view(m_question, ExportOptions(fmt, 10))
-
-    m_table = replace(material(), scene=scene)
-    m_table.content["exams"][0]["conclusion"] = "建议换用丙药"
-    with pytest.raises(ExportBlocked):
-        build_export_view(m_table, ExportOptions(fmt, 10))
+def test_signed_v3_export_includes_specimen_and_mdt_opinion(scene, fmt):
+    """MDT-SIMPLIFY-03：新版六部分导出正确包含标本列与医生填写的第六部分 MDT 讨论意见，且不因正则误拦原始报告结论。"""
+    signed = replace(material(), scene=scene)
+    signed.content["schema_version"] = "mdt-v3"
+    signed.content["patient_info"] = {
+        "department": "内科",
+        "sex": "女",
+        "age": "70岁",
+        "admission_time": "2026-04-01T12:00:00+08:00",
+        "hospital_days": 3,
+    }
+    signed.content["labs"] = [
+        dict(
+            item_name="细菌结果（质谱法）1：",
+            specimen="尿液",
+            value="粪肠球菌",
+            unit="",
+            reference_range="—",
+            abnormal_indicator="阳性",
+        )
+    ]
+    signed.content["exams"][0]["conclusion"] = "建议结合临床复查胸部 CT"
+    signed.content["mdt_opinion"] = dict(
+        block_id="b-opinion-1",
+        text="经多学科讨论，优先控制泌尿系感染并择期复查影像。",
+        fact_ids=[],
+        inferred=False,
+    )
+    view = build_export_view(signed, ExportOptions(fmt, 10))
+    data = render_export(view, fmt)
+    assert isinstance(data, bytes) and len(data) > 0
+    if fmt == "text":
+        txt = data.decode()
+        assert "一、患者基本情况" in txt
+        assert "六、MDT 讨论意见" in txt
+        assert "尿液" in txt
+        assert "经多学科讨论，优先控制泌尿系感染并择期复查影像。" in txt

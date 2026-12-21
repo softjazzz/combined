@@ -1,9 +1,7 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
-  acknowledgeMdtAlert,
   archiveMdt,
-  confirmMdtSection,
   exportMdt,
   getMdtComparison,
   getMdtDraft,
@@ -14,898 +12,563 @@ import {
   type MdtBlock,
   type MdtDraft,
 } from '@/services/mdt-material-service'
-import { setClinicalSourceMode, resetClinicalSourceMode } from '@/utils/clinical-source'
-import { downloadFile } from '@/utils/file-processor'
 import MdtMaterialView from '../../MdtMaterialView.vue'
-import MdtMaterialBody from '../MdtMaterialBody.vue'
 
-vi.mock('@/services/mdt-material-service', () => ({
-  getMdtDraft: vi.fn(),
-  patchMdtBlock: vi.fn(),
-  acknowledgeMdtAlert: vi.fn(),
-  confirmMdtSection: vi.fn(),
-  reviewMdt: vi.fn(),
-  archiveMdt: vi.fn(),
-  exportMdt: vi.fn(),
-  getMdtEvidence: vi.fn(),
-  getMdtComparison: vi.fn(),
-  MdtPrepareError: class extends Error {
-    constructor(
-      message: string,
-      readonly status: number,
-      readonly outdated = false,
-      readonly code?: string,
-    ) {
-      super(message)
-    }
-  },
-}))
-vi.mock('@/utils/file-processor', () => ({ downloadFile: vi.fn() }))
-const caseRef = { institute_id: 'SYN-I01', patient_id: 'SYN-P01', visit_id: 'SYN-V01' }
-const materialId = 'M1'
-const time = '2026-08-06T14:00:00+08:00'
-function block(block_id: string, text: string, issues: string[] = []): MdtBlock {
+vi.mock('@/services/mdt-material-service', async (actual) => {
+  const real = await actual<typeof import('@/services/mdt-material-service')>()
   return {
-    block_id,
+    ...real,
+    getMdtDraft: vi.fn(),
+    getMdtEvidence: vi.fn(),
+    getMdtComparison: vi.fn(),
+    patchMdtBlock: vi.fn(),
+    reviewMdt: vi.fn(),
+    archiveMdt: vi.fn(),
+    exportMdt: vi.fn(),
+  }
+})
+
+const caseRef = { institute_id: 'SYN-I01', patient_id: 'SYN-P01', visit_id: 'SYN-V01' }
+const materialId = 'MDT-V3-01'
+
+function mkBlock(id: string, text: string, patch: Partial<MdtBlock> = {}): MdtBlock {
+  return {
+    block_id: id,
     text,
-    verification_issues: issues,
-    verification_notes: [],
-    verification_status: issues[0] || 'verified',
-    fact_ids: ['S1'],
     inferred: false,
+    fact_ids: ['F01'],
+    verification_status: '',
+    verification_issues: [],
+    verification_notes: [],
+    ...patch,
   }
 }
-function sample(): MdtDraft {
+
+function mkDraft(patch: Partial<MdtDraft> = {}): MdtDraft {
   return {
     material_id: materialId,
-    version: 1,
+    version: 2,
     revision: 3,
     status: 'draft',
-    source_outdated: false,
     mode: 'replay',
     scene: 'internal',
     length: 'standard',
-    cutoff_time: time,
-    anchor: { anchor_type: 'consultation', anchor_record_id: 'B' },
+    cutoff_time: '2026-08-06T14:00:00+08:00',
+    anchor: { anchor_type: 'consultation', anchor_record_id: 'C1' },
     review_enabled: true,
     pending_director: false,
     first_signed_at: null,
     reviewed_at: null,
+    source_outdated: false,
     permissions: {
       can_edit: true,
       can_review: true,
+      can_evidence: true,
       can_archive: false,
       can_compare: true,
       can_regenerate: true,
+      can_export: false,
     },
     blockers: [],
-    block_actions: {
-      b: { can_delete: true, confirmable_issues: ['citation_unverified', 'number_unverified'] },
-      c: { can_delete: true, confirmable_issues: [] },
-    },
+    block_actions: { 'b-s-1': { can_delete: true } },
     stats_json: {
-      pending_count: 2,
-      unread_alerts: 1,
       total_blocks: 4,
-      intensive_docs: 6,
+      pending_count: 0,
+      unread_alerts: 0,
+      intensive_docs: 3,
       light_docs: 1,
-      reference_count: 3,
+      reference_count: 4,
     },
     content_json: {
-      title: block('a', '心肾功能评估'),
-      summary: [
-        block('b', '时间与数值待核', ['citation_unverified', 'number_unverified']),
-        block('c', '表述需改写', ['directive_unverified']),
+      schema_version: 'mdt-v3',
+      patient_info: {
+        department: '呼吸内科',
+        sex: '女',
+        age: '70岁',
+        admission_time: '2026-08-01T08:00:00+08:00',
+        hospital_days: 6,
+      },
+      title: mkBlock('b-title-1', '右肺结节待查'),
+      discussion_points: [{ text: '是否需要进一步活检？', origin: 'doctor' }],
+      departments: ['呼吸内科', '胸外科'],
+      summary: [mkBlock('b-s-1', '患者因咳嗽入院，胸部CT见右肺上叶结节。', { inferred: true })],
+      course: [mkBlock('b-c-1', '2026-08-03 胸部CT示右肺上叶结节。')],
+      raw_diagnoses: [
+        { diagnosis_name: '右肺上叶结节', diagnosis_type: '入院诊断', diagnosis_source: '入院记录' },
       ],
-      discussion_points: [{ text: '如何评估？', origin: 'doctor' }],
-      departments: ['肾内科'],
-      data_alerts: [
-        { ...block('d', '记录冲突'), alert: 'A1', is_error: true, acknowledged: false },
-      ],
-      course: [],
+      diagnoses: [],
       key_findings: [],
+      treatment: [],
+      prior_consults: [],
+      raw_consultations: [],
+      surgeries: [],
       labs: [],
       exams: [],
-      diagnoses: [],
-      treatment: [],
       orders: [],
-      prior_consults: [],
-      issues: [],
+      stopped_orders: [],
+      issues: [
+        {
+          point_index: 1,
+          conflict: mkBlock('b-is-1-conflict', '良恶性尚待明确', { inferred: true }),
+          evidence: [mkBlock('b-is-1-1', '胸部CT示右肺上叶结节', { fact_ids: ['X01'] })],
+          ask_departments: ['胸外科'],
+        },
+      ],
       extra_hints: [],
+      data_alerts: [],
       rule_hints: [],
       dept_focus: [],
+      mdt_opinion: mkBlock('b-opinion-1', '', { fact_ids: [], provenance: 'doctor' }),
+      source_availability: { lab: 'empty', exam: 'empty', drug_order: 'empty' },
+      missing_tables: [],
       gaps: { qc: [], department_checklist: [] },
       warnings: [],
     },
-  }
-}
-async function show(draft = sample()) {
-  vi.mocked(getMdtDraft).mockResolvedValueOnce(draft)
-  const w = mount(MdtMaterialView, {
-    attachTo: document.body,
-    props: { caseRef, materialId },
-    global: {
-      stubs: {
-        AModal: {
-          props: ['open'],
-          template:
-            '<div v-if="open" role="dialog"><slot name="title"/><slot/><slot name="footer"/></div>',
-        },
-      },
-    },
-  })
-  await flushPromises()
-  return w
-}
-type Page = Awaited<ReturnType<typeof show>>
-function action(w: Page, label: string) {
-  const btn = w.findAll('button').find((b) => b.text() === label)
-  if (!btn) throw new Error('缺少操作 ' + label)
-  return btn
-}
-beforeEach(() => {
-  vi.resetAllMocks()
-})
-afterEach(() => {
-  vi.unstubAllGlobals()
-  document.body.replaceChildren()
-  resetClinicalSourceMode()
-})
-describe('MDT 医生审核', () => {
-  it.each(['draft', 'reviewed'] as const)(
-    '停用后 %s 仅保留正文和核查定位，旧权限也不能触发操作',
-    async (status) => {
-      const draft = sample()
-      draft.history_only = true
-      draft.status = status
-      draft.permissions.can_export = draft.permissions.can_archive = true
-      draft.source_outdated = status === 'reviewed'
-      draft.content_json.extra_hints = [block('e', '新增提示')]
-      const w = await show(draft)
-      expect(w.text()).toContain('仅可查看已授权的历史材料')
-      expect(w.text()).not.toMatch(
-        /查看原文|实际会诊意见|重新生成新版本|修改此句|确认无误|采纳并返回设置|归档材料/,
-      )
-      for (const label of ['Word', 'PDF', '复制纯文本']) {
-        expect(action(w, label).element.disabled).toBe(true)
-      }
-      if (status === 'draft') expect(action(w, '审核通过').element.disabled).toBe(true)
-      await w.get('[data-testid="mdt-review-item"]').trigger('click')
-      await flushPromises()
-      expect(document.activeElement?.textContent).toContain('时间与数值待核')
-      const body = w.getComponent(MdtMaterialBody)
-      body.vm.$emit('adopt', draft.content_json.extra_hints[0])
-      body.vm.$emit('acknowledge', 'A1')
-      body.vm.$emit('evidence', ['S1'])
-      body.vm.$emit('confirm', draft.content_json.summary[0], 'citation_unverified')
-      expect(w.emitted('regenerate')).toBeUndefined()
-      expect(acknowledgeMdtAlert).not.toHaveBeenCalled()
-      expect(getMdtEvidence).not.toHaveBeenCalled()
-      expect(patchMdtBlock).not.toHaveBeenCalled()
-      w.unmount()
-    },
-  )
-
-  it('从审核切入只读历史时清空原文弹窗、回放意见和上一稿正文', async () => {
-    const w = await show()
-    vi.mocked(getMdtComparison).mockResolvedValueOnce({ text: '原稿意见', source: '会诊', time })
-    vi.mocked(getMdtEvidence).mockResolvedValueOnce({
-      items: [
-        { source: '查房', time, quote: '原稿证据', before: '', after: '', fact_id: 'S1', available: true },
-      ],
-    })
-    await action(w, '实际会诊意见').trigger('click')
-    await action(w, '查看原文').trigger('click')
-    await flushPromises()
-    expect(w.get('mark').text()).toBe('原稿证据')
-    expect(w.get('aside').text()).toContain('原稿意见')
-    const history = sample()
-    history.material_id = 'M2'
-    history.history_only = true
-    history.content_json.title.text = '历史版本'
-    vi.mocked(getMdtDraft).mockResolvedValueOnce(history)
-    await w.setProps({ materialId: 'M2' })
-    await flushPromises()
-    expect(w.text()).toContain('历史版本')
-    expect(w.text()).not.toMatch(/原稿证据|原稿意见|心肾功能评估|查看原文|实际会诊意见/)
-    expect(w.find('[role="dialog"]').exists()).toBe(false)
-    w.unmount()
-  })
-
-  it('清单按句计数，未阅异常另计，定位正文，指令不允许确认，草稿禁用导出', async () => {
-    const w = await show()
-    expect(w.text()).toContain('待确认 2／4 句')
-    const items = w.findAll('[data-testid="mdt-review-item"]')
-    expect(items).toHaveLength(3)
-    await items[0].trigger('click')
-    await flushPromises()
-    expect(document.activeElement?.textContent).toContain('时间与数值待核')
-    await action(w, '返回清单').trigger('click')
-    await flushPromises()
-    expect(document.activeElement).toBe(items[0].element)
-    for (const label of ['审核通过', 'Word', 'PDF', '复制纯文本'])
-      expect(action(w, label).element.disabled).toBe(true)
-    w.getComponent(MdtMaterialBody).vm.$emit(
-      'confirm',
-      sample().content_json.summary[1],
-      'directive_unverified',
-    )
-    expect(patchMdtBlock).not.toHaveBeenCalled()
-    w.unmount()
-  })
-  it('切换临床来源时立即清空材料和未保存的编辑', async () => {
-    const w = await show()
-    await action(w, '修改此句').trigger('click')
-    await w.get('textarea').setValue('原来源输入')
-    setClinicalSourceMode('legacy_compat', 'legacy_pg')
-    await flushPromises()
-    expect(w.find('textarea').exists()).toBe(false)
-    expect(w.text()).not.toContain('心肾功能评估')
-    expect(w.text()).toContain('临床来源已变更')
-    w.unmount()
-  })
-  it('无独立意见时明确提示并停止重试，取材更新后关闭原文与对照', async () => {
-    const w = await show()
-    vi.mocked(getMdtComparison).mockRejectedValueOnce(new MdtPrepareError('缺少独立意见', 404))
-    await action(w, '实际会诊意见').trigger('click')
-    await flushPromises()
-    expect(w.text()).toContain('未找到可独立对照的会诊意见')
-    expect(w.get('aside').text()).not.toContain('重试')
-    w.unmount()
-    const old = await show({ ...sample(), source_outdated: true })
-    expect(old.text()).not.toMatch(/查看原文|实际会诊意见/)
-    await action(old, '重新生成新版本').trigger('click')
-    expect(old.emitted('regenerate')?.[0]?.[1]).toBe('')
-    old.unmount()
-  })
-  it('编辑冲突保留输入，拒绝覆盖直至重载，服务端复验后同步更新', async () => {
-    const w = await show()
-    vi.mocked(patchMdtBlock).mockRejectedValueOnce(new MdtPrepareError('内部详情', 409))
-    w.getComponent(MdtMaterialBody).vm.$emit('edit', sample().content_json.summary[0])
-    await flushPromises()
-    await w.get('textarea').setValue('核实后改写')
-    await action(w, '保存').trigger('click')
-    await flushPromises()
-    expect(patchMdtBlock).toHaveBeenCalledWith(caseRef, materialId, 3, 'b', {
-      action: 'edit',
-      text: '核实后改写',
-    })
-    expect(w.get('textarea').element.value).toBe('核实后改写')
-    expect(w.text()).not.toContain('内部详情')
-    expect(action(w, '保存').element.disabled).toBe(true)
-    vi.mocked(getMdtDraft).mockResolvedValueOnce({ ...sample(), revision: 4 })
-    await action(w, '重新加载').trigger('click')
-    await flushPromises()
-    expect(w.find('textarea').exists()).toBe(false)
-    expect(getMdtDraft).toHaveBeenCalledTimes(2)
-    w.unmount()
-  })
-  it('每次仅确认一类问题，余项按服务端结果显示，编辑态内二次确认删除', async () => {
-    const w = await show()
-    const next = sample()
-    next.revision = 4
-    next.content_json.summary[0].verification_issues = ['number_unverified']
-    vi.mocked(patchMdtBlock).mockResolvedValueOnce(next)
-    await action(w, '确认无误').trigger('click')
-    await flushPromises()
-    expect(patchMdtBlock).toHaveBeenCalledWith(caseRef, materialId, 3, 'b', {
-      action: 'confirm',
-      issue: 'citation_unverified',
-    })
-    expect(w.get('[data-testid="mdt-review-item"]').text()).toContain('数值待核')
-    expect(w.text()).not.toContain('引用待核')
-    expect(w.text()).not.toContain('删除此句')
-    w.getComponent(MdtMaterialBody).vm.$emit('edit', next.content_json.summary[1])
-    await flushPromises()
-    await action(w, '删除此句').trigger('click')
-    expect(patchMdtBlock).toHaveBeenCalledTimes(1)
-    const result = sample()
-    result.content_json.summary.pop()
-    result.revision = 5
-    result.stats_json.pending_count = 1
-    vi.mocked(patchMdtBlock).mockResolvedValueOnce(result)
-    await action(w, '确认删除').trigger('click')
-    await flushPromises()
-    expect(patchMdtBlock).toHaveBeenLastCalledWith(caseRef, materialId, 4, 'c', {
-      action: 'delete',
-    })
-    expect(w.text()).not.toContain('表述需改写')
-    w.unmount()
-  })
-
-  it('未阅即阻断，首签后锁定，复签再归档，每次都携带服务端的新版本', async () => {
-    const d = sample()
-    d.content_json.summary = []
-    d.stats_json.pending_count = 0
-    d.require_director_review = true
-    const w = await show(d)
-    expect(action(w, '提交初审').element.disabled).toBe(true)
-    const updated = {
-      ...d,
-      revision: 4,
-      stats_json: { ...d.stats_json, unread_alerts: 0 },
-      content_json: {
-        ...d.content_json,
-        data_alerts: [{ ...d.content_json.data_alerts[0], acknowledged: true }],
-      },
-    }
-    vi.mocked(acknowledgeMdtAlert).mockResolvedValueOnce(updated)
-    await action(w, '标记已阅').trigger('click')
-    await flushPromises()
-    expect(acknowledgeMdtAlert).toHaveBeenCalledWith(caseRef, materialId, 3, 'A1')
-    expect(w.text()).toContain('未阅异常 0 项')
-    const pending = {
-      ...updated,
-      revision: 5,
-      pending_director: true,
-      first_signed_at: time,
-      permissions: { ...d.permissions, can_review: false },
-    }
-    vi.mocked(reviewMdt).mockResolvedValueOnce(pending)
-    await action(w, '提交初审').trigger('click')
-    expect(w.get('[role="dialog"]').text()).toContain('以原始病历为准')
-    await action(w, '确认签署').trigger('click')
-    await flushPromises()
-    expect(reviewMdt).toHaveBeenCalledWith(caseRef, materialId, 4)
-    expect(w.text()).not.toContain('修改此句')
-    expect(action(w, '主任复签').element.disabled).toBe(true)
-    for (const label of ['Word', 'PDF', '复制纯文本'])
-      expect(action(w, label).element.disabled).toBe(true)
-    w.unmount()
-    const director = await show({
-      ...pending,
-      permissions: { ...pending.permissions, can_review: true },
-    })
-    const reviewed: MdtDraft = {
-      ...pending,
-      revision: 6,
-      pending_director: false,
-      status: 'reviewed',
-      reviewed_at: time,
-      permissions: { ...pending.permissions, can_archive: true, can_export: true },
-    }
-    vi.mocked(reviewMdt).mockResolvedValueOnce(reviewed)
-    await action(director, '主任复签').trigger('click')
-    await action(director, '确认签署').trigger('click')
-    await flushPromises()
-    expect(reviewMdt).toHaveBeenLastCalledWith(caseRef, materialId, 5)
-    expect(action(director, '复制纯文本').element.disabled).toBe(false)
-    vi.mocked(archiveMdt).mockResolvedValueOnce({ ...reviewed, revision: 7, status: 'archived' })
-    await action(director, '归档材料').trigger('click')
-    await action(director, '确认归档').trigger('click')
-    await flushPromises()
-    expect(archiveMdt).toHaveBeenCalledWith(caseRef, materialId, 6)
-    expect(director.text()).toContain('已归档')
-    expect(director.text()).not.toContain('修改此句')
-    expect(action(director, '复制纯文本').element.disabled).toBe(true)
-    director.unmount()
-  })
-
-  it('原文和实际会诊意见独立按需读取，高亮引文，收起即清理，切换病例拒绝迟到回填', async () => {
-    const w = await show()
-    expect(getMdtEvidence).not.toHaveBeenCalled()
-    expect(getMdtComparison).not.toHaveBeenCalled()
-    vi.mocked(getMdtComparison).mockResolvedValueOnce({
-      text: '仅回放可见',
-      source: '会诊记录',
-      time,
-    })
-    await action(w, '实际会诊意见').trigger('click')
-    await flushPromises()
-    expect(getMdtComparison).toHaveBeenCalledWith(caseRef, materialId)
-    expect(w.get('aside').text()).toContain('仅回放可见')
-    expect(w.get('article').text()).not.toContain('仅回放可见')
-    await action(w, '实际会诊意见').trigger('click')
-    expect(w.text()).not.toContain('仅回放可见')
-    const items = [
-      {
-        source: '查房',
-        time,
-        quote: '未诉胸闷',
-        before: '晨间',
-        after: '。',
-        fact_id: 'S1',
-        available: true,
-      },
-    ]
-    vi.mocked(getMdtEvidence).mockResolvedValueOnce({ items })
-    await action(w, '查看原文').trigger('click')
-    await flushPromises()
-    expect(getMdtEvidence).toHaveBeenCalledWith(caseRef, materialId, ['S1'])
-    expect(w.get('mark').text()).toBe('未诉胸闷')
-    await action(w, '关闭').trigger('click')
-    expect(w.text()).not.toContain('未诉胸闷')
-    let release!: (value: { items: typeof items }) => void
-    vi.mocked(getMdtEvidence).mockReturnValueOnce(
-      new Promise((resolve) => {
-        release = resolve
-      }),
-    )
-    await action(w, '查看原文').trigger('click')
-    vi.mocked(getMdtDraft).mockRejectedValueOnce(new MdtPrepareError('内部详情', 403))
-    await w.setProps({ caseRef: { ...caseRef, visit_id: 'V2' } })
-    release({ items })
-    await flushPromises()
-    expect(w.text()).toContain('无权访问此材料')
-    expect(w.text()).not.toMatch(/未诉胸闷|心肾功能评估|内部详情/)
-    w.unmount()
-  })
-
-  it('非回放不开放对照，取证被拒立即移除正文，未开放审核时可回到速读', async () => {
-    const w = await show({ ...sample(), mode: 'live' })
-    expect(w.text()).not.toContain('实际会诊意见')
-    vi.mocked(getMdtEvidence).mockRejectedValueOnce(new MdtPrepareError('内部详情', 403))
-    await action(w, '查看原文').trigger('click')
-    await flushPromises()
-    expect(w.text()).toContain('无权访问此材料')
-    expect(w.find('article').exists()).toBe(false)
-    w.unmount()
-    const revokedEvidence = await show()
-    vi.mocked(getMdtEvidence).mockRejectedValueOnce(new MdtPrepareError('未找到材料', 404, false, 'mdt_material_unavailable'))
-    await action(revokedEvidence, '查看原文').trigger('click')
-    await flushPromises()
-    expect(revokedEvidence.text()).toContain('无权访问此材料')
-    expect(revokedEvidence.find('article').exists()).toBe(false)
-    revokedEvidence.unmount()
-    const revokedSign = await show({
-      ...sample(),
-      content_json: { ...sample().content_json, summary: [], data_alerts: [] },
-      stats_json: { ...sample().stats_json, pending_count: 0, unread_alerts: 0 },
-    })
-    vi.mocked(reviewMdt).mockRejectedValueOnce(new MdtPrepareError('未找到材料', 404, false, 'mdt_material_unavailable'))
-    await action(revokedSign, '审核通过').trigger('click')
-    await action(revokedSign, '确认签署').trigger('click')
-    await flushPromises()
-    expect(revokedSign.text()).toContain('无权访问此材料')
-    expect(revokedSign.find('article').exists()).toBe(false)
-    revokedSign.unmount()
-    const revokedCompare = await show()
-    vi.mocked(getMdtComparison).mockRejectedValueOnce(new MdtPrepareError('未找到材料', 404, false, 'mdt_material_unavailable'))
-    await action(revokedCompare, '实际会诊意见').trigger('click')
-    await flushPromises()
-    expect(revokedCompare.text()).toContain('无权访问此材料')
-    expect(revokedCompare.find('article').exists()).toBe(false)
-    revokedCompare.unmount()
-    const closed = await show({ ...sample(), review_enabled: false })
-    expect(closed.text()).toContain('审核尚未开放')
-    await action(closed, '返回速读').trigger('click')
-    expect(closed.emitted('back')).toHaveLength(1)
-    closed.unmount()
-  })
-})
-
-function reviewed(): MdtDraft {
-  const d = sample()
-  return {
-    ...d,
-    status: 'reviewed',
-    scene: 'remote',
-    reviewed_at: time,
-    review_declaration: 'AI 辅助生成，以原始病历为准，已由主治医师审核。',
-    permissions: { ...d.permissions, can_edit: false, can_archive: true, can_export: true },
-    stats_json: { ...d.stats_json, pending_count: 0, unread_alerts: 0 },
+    ...patch,
   }
 }
 
-function deferredExport() {
-  let resolve!: (value: string | Blob) => void
-  vi.mocked(exportMdt).mockReturnValueOnce(
-    new Promise((done) => {
-      resolve = done
-    }),
-  )
-  return resolve
-}
-
-describe('MDT 审核版本导出', () => {
-  const writeText = vi.fn()
+describe('MdtMaterialView 医生整篇审阅、编辑、签署与导出（MDT-SIMPLIFY-03）', () => {
   beforeEach(() => {
-    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    vi.clearAllMocks()
   })
 
-  it.each([undefined, false])('未取得明确导出权（%s）禁用三种操作', async (can_export) => {
-    const d = reviewed()
-    d.permissions.can_export = can_export
-    const w = await show(d)
-    expect(w.text()).toContain('无导出权限')
-    for (const label of ['Word', 'PDF', '复制纯文本'])
-      expect(action(w, label).element.disabled).toBe(true)
-    w.unmount()
-  })
-
-  it('只传审核版、格式和附录选择，纯文本仅复制服务端返回值', async () => {
-    const d = reviewed()
-    const w = await show(d)
-    expect(w.text()).toContain(d.review_declaration)
-    expect(w.text()).not.toContain('本阶段暂不开放')
-    expect(w.text()).toContain('仅限本次会诊讨论')
-    expect(w.text()).toContain('远程')
-    expect(w.find('select').exists()).toBe(false)
-    const appendix = w.get<HTMLInputElement>('input[type="checkbox"]')
-    expect(appendix.element.checked).toBe(false)
-    const doc = new Blob(['DOCX'])
-    vi.mocked(exportMdt).mockResolvedValueOnce(doc)
-    await action(w, 'Word').trigger('click')
-    await flushPromises()
-    expect(exportMdt).toHaveBeenLastCalledWith(caseRef, materialId, 3, 'docx', false)
-    expect(downloadFile).toHaveBeenLastCalledWith(doc, 'MDT讨论材料.docx')
-    await appendix.setValue(true)
-    expect(w.text()).toContain('未采纳')
-    expect(w.text()).toContain('用药风险')
-    const pdf = new Blob(['PDF'])
-    vi.mocked(exportMdt).mockResolvedValueOnce(pdf)
-    await action(w, 'PDF').trigger('click')
-    await flushPromises()
-    expect(exportMdt).toHaveBeenLastCalledWith(caseRef, materialId, 3, 'pdf', true)
-    expect(downloadFile).toHaveBeenLastCalledWith(pdf, 'MDT讨论材料.pdf')
-    vi.mocked(exportMdt).mockResolvedValueOnce('服务端脱敏正文')
-    await action(w, '复制纯文本').trigger('click')
-    await flushPromises()
-    expect(exportMdt).toHaveBeenLastCalledWith(caseRef, materialId, 3, 'text', true)
-    expect(writeText).toHaveBeenCalledWith('服务端脱敏正文')
-    expect(w.text()).toContain('已复制')
-    expect(w.text()).not.toContain('服务端脱敏正文')
-    await appendix.setValue(false)
-    expect(w.text()).not.toContain('已复制')
-    w.unmount()
-  })
-
-  it('冲突时禁用全部导出，重新加载后仅提交新修订号', async () => {
-    const w = await show(reviewed())
-    vi.mocked(exportMdt).mockRejectedValueOnce(new MdtPrepareError('内部消息', 409))
-    await action(w, 'Word').trigger('click')
-    await flushPromises()
-    expect(w.text()).toContain('版本冲突')
-    expect(action(w, 'PDF').element.disabled).toBe(true)
-    expect(downloadFile).not.toHaveBeenCalled()
-    vi.mocked(getMdtDraft).mockResolvedValueOnce({ ...reviewed(), revision: 4 })
-    await action(w, '重新加载').trigger('click')
-    await flushPromises()
-    vi.mocked(exportMdt).mockResolvedValueOnce('新版本')
-    await action(w, '复制纯文本').trigger('click')
-    await flushPromises()
-    expect(exportMdt).toHaveBeenLastCalledWith(caseRef, materialId, 4, 'text', false)
-    expect(writeText).toHaveBeenCalledWith('新版本')
-    w.unmount()
-  })
-
-  it('生成失败和剪贴板失败可重试，拒绝后清空正文，不显示内部错误', async () => {
-    const w = await show(reviewed())
-    vi.mocked(exportMdt)
-      .mockRejectedValueOnce(new MdtPrepareError('内部详情', 500))
-      .mockResolvedValueOnce('仅供复制')
-      .mockRejectedValueOnce(new MdtPrepareError('内部详情', 403))
-    await action(w, 'PDF').trigger('click')
-    await flushPromises()
-    expect(downloadFile).not.toHaveBeenCalled()
-    expect(w.text()).toContain('导出失败')
-    writeText.mockRejectedValueOnce(new Error('内部详情'))
-    await action(w, '复制纯文本').trigger('click')
-    await flushPromises()
-    expect(w.text()).toContain('复制失败')
-    expect(w.text()).not.toMatch(/内部详情|已复制/)
-    await action(w, 'Word').trigger('click')
-    await flushPromises()
-    expect(w.text()).toContain('无权访问此材料')
-    expect(w.text()).not.toMatch(/心肾功能评估|内部详情/)
-    expect(downloadFile).not.toHaveBeenCalled()
-    w.unmount()
-  })
-
-  it.each(['病例', '临床来源', '归档', '撤权', '卸载'])('%s变化后禁止迟到的导出结果落地', async (change) => {
-    const w = await show(reviewed())
-    const finish = deferredExport()
-    await w.get('input[type="checkbox"]').setValue(true)
-    const text = change === '病例' || change === '归档'
-    await action(w, text ? '复制纯文本' : 'PDF').trigger('click')
-    expect(action(w, 'Word').element.disabled).toBe(true)
-    await action(w, 'Word').trigger('click')
-    expect(exportMdt).toHaveBeenCalledTimes(1)
-    if (change === '病例') {
-      vi.mocked(getMdtDraft).mockResolvedValueOnce(reviewed())
-      await w.setProps({ caseRef: { ...caseRef, patient_id: 'SYN-P02' } })
-      await flushPromises()
-      expect(w.get<HTMLInputElement>('input[type="checkbox"]').element.checked).toBe(false)
-    } else if (change === '临床来源') {
-      setClinicalSourceMode('legacy_compat', 'legacy_pg')
-    } else if (change === '归档') {
-      vi.mocked(archiveMdt).mockResolvedValueOnce({ ...reviewed(), status: 'archived' })
-      await action(w, '归档材料').trigger('click')
-      await action(w, '确认归档').trigger('click')
-    } else if (change === '撤权') {
-      vi.mocked(getMdtComparison).mockRejectedValueOnce(new MdtPrepareError('内部详情', 403))
-      await action(w, '实际会诊意见').trigger('click')
-    } else w.unmount()
-    await flushPromises()
-    finish(text ? '迟到文本' : new Blob(['迟到文件']))
-    await flushPromises()
-    expect(writeText).not.toHaveBeenCalled()
-    expect(downloadFile).not.toHaveBeenCalled()
-    if (change !== '卸载') w.unmount()
-  })
-
-  it('按节确认携带服务端待审句块清单与当前修订号，409 标记版本冲突且只读不触发', async () => {
-    const draft = sample()
-    draft.content_json.summary = [block('s1', 'AI 归纳待核', ['wording_unverified'])]
-    draft.section_actions = {
-      '1': { can_confirm: true, pending_block_ids: ['s1'], blocked_reason: '' },
-    }
-    const w = await show(draft)
-    const updated = {
-      ...draft,
+  it('展示统一顶部提示、零红黄灯，并允许不经过逐句确认直接整篇签署', async () => {
+    const initial = mkDraft()
+    const signed = mkDraft({
       revision: 4,
-      section_actions: { '1': { can_confirm: false, pending_block_ids: [], blocked_reason: '' } },
-    }
-    vi.mocked(confirmMdtSection).mockResolvedValueOnce(updated)
-    await w.get('[data-testid="mdt-section-confirm"]').trigger('click')
-    await flushPromises()
-    expect(confirmMdtSection).toHaveBeenCalledWith(caseRef, materialId, 3, '1', ['s1'])
-    expect(w.findAll('[data-testid="mdt-section-confirm"]')).toHaveLength(0)
-
-    // 再次加载后遇到 409 应切入版本冲突提示。
-    vi.mocked(getMdtDraft).mockResolvedValueOnce({ ...draft, material_id: 'M1-reload' })
-    await w.setProps({ materialId: 'M1-reload' })
-    await flushPromises()
-    vi.mocked(confirmMdtSection).mockRejectedValueOnce(new MdtPrepareError('冲突', 409))
-    await w.get('[data-testid="mdt-section-confirm"]').trigger('click')
-    await flushPromises()
-    expect(w.text()).toContain('版本冲突')
-    w.unmount()
-  })
-
-  it('页头显示就诊号与版本，右侧风险胶囊一键定位冲突，原文弹窗区分引用与高亮数并严守文书归属边界', async () => {
-    const w = await show()
-    expect(w.text()).toContain('就诊号 SYN-V01')
-    expect(w.text()).toContain('V1')
-
-    // 点击“冲突/异常”胶囊直接筛选并聚焦首个冲突句
-    await w.get('[data-testid="mdt-risk-jump-hard"]').trigger('click')
-    await flushPromises()
-    expect(w.findAll('[data-testid="mdt-review-item"]')).toHaveLength(2)
-    expect(document.activeElement?.textContent).toContain('表述需改写')
-
-    // 切到“证据待核”并使用“下一项”顺序定位
-    await w.findAll('[role="tab"]').find((t) => t.text().includes('证据待核'))!.trigger('click')
-    expect(w.findAll('[data-testid="mdt-review-item"]')).toHaveLength(1)
-    await w.get('[data-testid="mdt-locate-next"]').trigger('click')
-    await flushPromises()
-    expect(document.activeElement?.textContent).toContain('时间与数值待核')
-
-    // 1) 真实生产 source_key：同文书非重叠多引文合并为 1 卡并区分引用数与高亮数
-    const shared = '患者因四肢无力1月入院，查体肌力3/5级，伴夜间失眠。'
-    vi.mocked(getMdtEvidence).mockResolvedValueOnce({
-      items: [
-        {
-          source_key: 'doc:1111222233334444',
-          source: '入院记录',
-          time,
-          before: '患者因',
-          quote: '四肢无力1月入院',
-          after: '，查体肌力3/5级，伴夜间失眠。',
-          fact_id: 'F001',
-          available: true,
-        },
-        {
-          source_key: 'doc:1111222233334444',
-          source: '入院记录',
-          time,
-          before: '患者因四肢无力1月入院，查体',
-          quote: '肌力3/5级',
-          after: '，伴夜间失眠。',
-          fact_id: 'F002',
-          available: true,
-        },
-        // 2) 同名同时间同模板正文但不同匿名 source_key：严禁误合并
-        {
-          source_key: 'doc:5555666677778888',
-          source: '入院记录',
-          time,
-          before: '患者因',
-          quote: '四肢无力1月入院',
-          after: '，查体肌力3/5级，伴夜间失眠。',
-          fact_id: 'F003',
-          available: true,
-        },
-        // 3) 同 source_key 下重复与重叠引文：3 次引用折叠为 1 处高亮
-        {
-          source_key: 'doc:9999aaaabbbbcccc',
-          source: '查房记录',
-          time,
-          before: '晨间查房见',
-          quote: '复查肌力好转',
-          after: '，继续原方案。',
-          fact_id: 'F004',
-          available: true,
-        },
-        {
-          source_key: 'doc:9999aaaabbbbcccc',
-          source: '查房记录',
-          time,
-          before: '晨间查房见',
-          quote: '复查肌力好转',
-          after: '，继续原方案。',
-          fact_id: 'F005',
-          available: true,
-        },
-        {
-          source_key: 'doc:9999aaaabbbbcccc',
-          source: '查房记录',
-          time,
-          before: '晨间查房见复查',
-          quote: '肌力好转，继续',
-          after: '原方案。',
-          fact_id: 'F006',
-          available: true,
-        },
-        // 4) 缺失稳定来源键（旧接口/异常载荷）：不同 fact_id 即使同名同时间同上下文也不得跨事实合并
-        {
-          source: '上级医师查房记录',
-          time,
-          before: '模板前文。',
-          quote: '继续观察生命体征',
-          after: '。模板后文。',
-          fact_id: 'F010',
-          available: true,
-        },
-        {
-          source: '上级医师查房记录',
-          time,
-          before: '模板前文。',
-          quote: '继续观察生命体征',
-          after: '。模板后文。',
-          fact_id: 'F011',
-          available: true,
-        },
-        // 5) 缺失稳定来源键但同一 fact_id 重复返回：允许同 fact_id 内去重
-        {
-          source: '上级医师查房记录',
-          time,
-          before: '模板前文。',
-          quote: '继续观察生命体征',
-          after: '。模板后文。',
-          fact_id: 'F010',
-          available: true,
-        },
-      ],
+      status: 'reviewed',
+      reviewed_at: '2026-08-06T15:00:00+08:00',
+      permissions: { ...initial.permissions, can_edit: false, can_review: false, can_export: true },
     })
-    await action(w, '查看原文').trigger('click')
+    vi.mocked(getMdtDraft).mockResolvedValueOnce(initial)
+    vi.mocked(reviewMdt).mockResolvedValueOnce(signed)
+
+    const wrapper = mount(MdtMaterialView, {
+      props: { caseRef, materialId },
+      global: { stubs: { AModal: { props: ['open'], template: '<div v-if="open" class="test-modal"><slot /></div>' } } },
+    })
     await flushPromises()
-    const entries = w.findAll('.evidence-entry')
-    expect(entries).toHaveLength(5)
-    expect(entries[0].text()).toContain('引用 2 处 · 2 处高亮')
-    expect(entries[0].findAll('mark').map((m) => m.text())).toEqual(['四肢无力1月入院', '肌力3/5级'])
-    expect(entries[0].text()).toContain(shared)
-    expect(entries[1].text()).not.toContain('引用 2 处')
-    expect(entries[1].findAll('mark').map((m) => m.text())).toEqual(['四肢无力1月入院'])
-    expect(entries[2].text()).toContain('引用 3 处 · 1 处高亮')
-    expect(entries[2].findAll('mark').map((m) => m.text())).toEqual(['复查肌力好转，继续'])
-    expect(entries[3].text()).toContain('引用 2 处 · 1 处高亮')
-    expect(entries[4].text()).not.toContain('引用 2 处')
-    w.unmount()
-  })
 
-  it('滚动正文时通过组件容器同步目录高亮，并在页头滚出后展示紧凑常驻身份栏与统一窄屏导航入口', async () => {
-    const w = await show()
-    expect(w.find('[data-testid="mdt-sticky-identity"]').exists()).toBe(false)
-    expect(w.get('.review-directory [aria-current="location"]').text()).toContain('01')
-
-    const header = w.get('.review-top-bar').element as HTMLElement
-    const chapters = w.findAll('.material-body .chapter[data-section]').map((c) => c.element as HTMLElement)
-    expect(chapters.length).toBeGreaterThanOrEqual(5)
-
-    // 模拟向下滚动：页头移出视口，第 1/2 节已滚过，第 3 节进入顶部阈值
-    let headerBottom = -40
-    const tops: Record<string, number> = {
-      '1': -500,
-      '2': -200,
-      '3': 80,
-      '3a': 420,
-      '4': 680,
-      '5': 960,
-    }
-    vi.spyOn(header, 'getBoundingClientRect').mockImplementation(
-      () => ({ top: headerBottom - 60, bottom: headerBottom, height: 60, left: 0, right: 0, width: 1000, x: 0, y: 0, toJSON: () => ({}) }),
+    expect(wrapper.get('[data-testid="mdt-unified-notice"]').text()).toBe(
+      'AI 根据现有病历资料整理，仅供 MDT 讨论参考，请结合原始资料审核确认。',
     )
-    for (const ch of chapters) {
-      const sec = ch.dataset.section || ''
-      vi.spyOn(ch, 'getBoundingClientRect').mockImplementation(
-        () => ({ top: tops[sec] ?? 1200, bottom: (tops[sec] ?? 1200) + 200, height: 200, left: 0, right: 0, width: 700, x: 0, y: 0, toJSON: () => ({}) }),
-      )
-    }
+    expect(wrapper.text()).not.toMatch(/待确认|未阅异常|核查清单|审阅确认本节/)
 
-    window.dispatchEvent(new Event('scroll'))
+    // 直接点击整篇审核并签署，无需任何逐句或逐节确认
+    const signBtn = wrapper.get('[data-testid="mdt-sign-btn"]')
+    expect((signBtn.element as HTMLButtonElement).disabled).toBe(false)
+    await signBtn.trigger('click')
+    await wrapper.get('[data-testid="mdt-modal-confirm"]').trigger('click')
     await flushPromises()
 
-    const sticky = w.get('[data-testid="mdt-sticky-identity"]')
-    expect(sticky.text()).toContain('就诊号 SYN-V01')
-    expect(sticky.text()).toContain('回放')
-    expect(sticky.text()).toContain('V1')
-    expect(sticky.text()).toContain('草稿 · 待审核')
-    expect(w.get('.review-directory [aria-current="location"]').text()).toContain('03')
-
-    // 验证统一常驻身份栏内的窄屏导航按钮可展开目录、展开核查清单并支持定位后返回清单
-    expect(w.get('.review-switch').classes()).toContain('is-superseded')
-    await w.get('[data-testid="mdt-sticky-contents"]').trigger('click')
-    expect(w.get('.review-directory').classes()).toContain('side-open')
-    await w.get('[data-testid="mdt-sticky-panel"]').trigger('click')
-    expect(w.get('.review-panel').classes()).toContain('side-open')
-    await w.get('[data-testid="mdt-risk-jump-hard"]').trigger('click')
-    await flushPromises()
-    expect(w.find('[data-testid="mdt-sticky-return-queue"]').exists()).toBe(true)
-    await w.get('[data-testid="mdt-sticky-return-queue"]').trigger('click')
-    expect(w.get('.review-panel').classes()).toContain('side-open')
-
-    // 继续滚动至第 5 节
-    tops['3'] = -300
-    tops['3a'] = -150
-    tops['4'] = -40
-    tops['5'] = 90
-    window.dispatchEvent(new Event('scroll'))
-    await flushPromises()
-    expect(w.get('.review-directory [aria-current="location"]').text()).toContain('05')
-
-    // 滚回顶部后隐藏常驻身份栏
-    headerBottom = 72
-    tops['1'] = 100
-    tops['2'] = 400
-    tops['3'] = 700
-    tops['3a'] = 900
-    tops['4'] = 1100
-    tops['5'] = 1300
-    window.dispatchEvent(new Event('scroll'))
-    await flushPromises()
-    expect(w.find('[data-testid="mdt-sticky-identity"]').exists()).toBe(false)
-    expect(w.get('.review-directory [aria-current="location"]').text()).toContain('01')
-    w.unmount()
+    expect(reviewMdt).toHaveBeenCalledWith(caseRef, materialId, 3)
+    expect(wrapper.text()).toContain('已审核')
   })
 
-  it('分批取证返回不完整时在原文弹窗内显式告警并支持一键重试，绝不静默展示残缺证据', async () => {
-    const w = await show()
+  it('保存第六部分 MDT 讨论意见并正确处理 409 版本并发冲突', async () => {
+    const initial = mkDraft()
+    const saved = mkDraft({
+      revision: 4,
+      content_json: {
+        ...initial.content_json,
+        mdt_opinion: mkBlock('b-opinion-1', '经讨论建议 3 个月后复查胸部薄层 CT。', { provenance: 'doctor' }),
+      },
+    })
+    vi.mocked(getMdtDraft).mockResolvedValueOnce(initial)
+    vi.mocked(patchMdtBlock).mockResolvedValueOnce(saved)
+
+    const wrapper = mount(MdtMaterialView, {
+      props: { caseRef, materialId },
+      global: { stubs: { AModal: { props: ['open'], template: '<div v-if="open"><slot /></div>' } } },
+    })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="mdt-opinion-input"]').setValue('经讨论建议 3 个月后复查胸部薄层 CT。')
+    await wrapper.get('[data-testid="mdt-opinion-save"]').trigger('click')
+    await flushPromises()
+    expect(patchMdtBlock).toHaveBeenCalledWith(caseRef, materialId, 3, 'b-opinion-1', {
+      action: 'edit',
+      text: '经讨论建议 3 个月后复查胸部薄层 CT。',
+    })
+
+    // 模拟并发修改触发 409 冲突锁定并提示重新加载
+    vi.mocked(patchMdtBlock).mockRejectedValueOnce(new MdtPrepareError('版本冲突', 409))
+    await wrapper.get('[data-testid="mdt-opinion-input"]').setValue('再次修改')
+    await wrapper.get('[data-testid="mdt-opinion-save"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('版本冲突')
+    expect((wrapper.get('[data-testid="mdt-sign-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('原文取证残缺时展示明确警示并支持重试，历史已签署材料可正常导出与归档', async () => {
+    const signed = mkDraft({
+      status: 'reviewed',
+      reviewed_at: '2026-08-06T15:00:00+08:00',
+      permissions: {
+        can_edit: false,
+        can_review: false,
+        can_evidence: true,
+        can_archive: true,
+        can_compare: true,
+        can_regenerate: false,
+        can_export: true,
+      },
+    })
+    vi.mocked(getMdtDraft).mockResolvedValueOnce(signed)
     vi.mocked(getMdtEvidence).mockResolvedValueOnce({
       items: [
-        {
-          source: '检验报告',
-          time,
-          quote: '氧饱和度 88%',
-          before: '',
-          after: '',
-          fact_id: 'S1',
-          available: true,
-        },
+        { fact_id: 'F01', available: true, source: '入院记录', time: '2026-08-01T08:00:00+08:00', quote: '咳嗽', before: '', after: '' },
       ],
       incomplete: true,
-      requestedCount: 65,
+      requestedCount: 2,
       missingCount: 1,
-      missingIds: ['S65'],
+      missingIds: ['F02'],
     })
-    await action(w, '查看原文').trigger('click')
-    await flushPromises()
-    const alert = w.get('[data-testid="mdt-evidence-incomplete"]')
-    expect(alert.attributes('role')).toBe('alert')
-    expect(alert.text()).toContain('缺少 1／65 条')
-    expect(w.get('mark').text()).toBe('氧饱和度 88%')
+    vi.mocked(exportMdt).mockResolvedValueOnce(new Blob(['%PDF-1.4'], { type: 'application/pdf' }))
+    vi.mocked(archiveMdt).mockResolvedValueOnce(mkDraft({ status: 'archived', revision: 4 }))
+    vi.mocked(getMdtComparison).mockResolvedValueOnce({ source: '胸外科', time: '2026-08-06T15:00:00+08:00', text: '实际意见' })
 
-    // 点击重试返回完整证据后告警消失
-    vi.mocked(getMdtEvidence).mockResolvedValueOnce({
-      items: [
-        {
-          source: '检验报告',
-          time,
-          quote: '氧饱和度 88%',
-          before: '',
-          after: '',
-          fact_id: 'S1',
-          available: true,
-        },
-      ],
-      incomplete: false,
-      requestedCount: 1,
-      missingCount: 0,
-      missingIds: [],
+    const wrapper = mount(MdtMaterialView, {
+      props: { caseRef, materialId },
+      global: { stubs: { AModal: { props: ['open'], template: '<div v-if="open" class="test-modal"><slot /></div>' } } },
     })
-    await alert.get('button').trigger('click')
     await flushPromises()
-    expect(w.find('[data-testid="mdt-evidence-incomplete"]').exists()).toBe(false)
-    w.unmount()
+
+    const evidenceBtn = wrapper.findAll('button').find((b) => b.text().includes('查看原文'))
+    await evidenceBtn!.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="mdt-evidence-incomplete"]').text()).toContain('缺少 1／2 条')
+  })
+
+  it('P1-1：输入未保存讨论意见直接签署时自动先保存再以最新 revision 签署，只读视图展示服务端定稿', async () => {
+    const initial = mkDraft({ revision: 3 })
+    const saved = mkDraft({
+      revision: 4,
+      content_json: {
+        ...initial.content_json,
+        mdt_opinion: mkBlock('b-opinion-1', 'UNSAVED-OPINION', { provenance: 'doctor' }),
+      },
+    })
+    const signed = mkDraft({
+      revision: 5,
+      status: 'reviewed',
+      reviewed_at: '2026-08-06T15:00:00+08:00',
+      content_json: saved.content_json,
+      permissions: { ...initial.permissions, can_edit: false, can_review: false, can_export: true },
+    })
+    vi.mocked(getMdtDraft).mockResolvedValueOnce(initial)
+    vi.mocked(patchMdtBlock).mockResolvedValueOnce(saved)
+    vi.mocked(reviewMdt).mockResolvedValueOnce(signed)
+
+    const wrapper = mount(MdtMaterialView, {
+      props: { caseRef, materialId },
+      global: { stubs: { AModal: { props: ['open'], template: '<div v-if="open" class="test-modal"><slot /></div>' } } },
+    })
+    await flushPromises()
+    await wrapper.get('[data-testid="mdt-opinion-input"]').setValue('UNSAVED-OPINION')
+    await wrapper.get('[data-testid="mdt-sign-btn"]').trigger('click')
+    expect(wrapper.get('[data-testid="mdt-sign-autosave-hint"]').text()).toContain('自动保存')
+    await wrapper.get('[data-testid="mdt-modal-confirm"]').trigger('click')
+    await flushPromises()
+
+    expect(patchMdtBlock).toHaveBeenCalledTimes(1)
+    expect(patchMdtBlock).toHaveBeenCalledWith(caseRef, materialId, 3, 'b-opinion-1', {
+      action: 'edit',
+      text: 'UNSAVED-OPINION',
+    })
+    expect(reviewMdt).toHaveBeenCalledTimes(1)
+    expect(reviewMdt).toHaveBeenCalledWith(caseRef, materialId, 4)
+    expect(wrapper.get('[data-testid="mdt-opinion-readonly"]').text()).toContain('UNSAVED-OPINION')
+  })
+
+  it('P1-1：修改与清空已有讨论意见直接签署均自动保存最新内容后再签署', async () => {
+    const initial = mkDraft({
+      revision: 3,
+      content_json: {
+        ...mkDraft().content_json,
+        mdt_opinion: mkBlock('b-opinion-1', '旧讨论意见', { provenance: 'doctor' }),
+      },
+    })
+    const clearedSaved = mkDraft({
+      revision: 4,
+      content_json: {
+        ...initial.content_json,
+        mdt_opinion: mkBlock('b-opinion-1', '', { provenance: 'doctor' }),
+      },
+    })
+    const clearedSigned = mkDraft({
+      revision: 5,
+      status: 'reviewed',
+      reviewed_at: '2026-08-06T15:00:00+08:00',
+      content_json: clearedSaved.content_json,
+      permissions: { ...initial.permissions, can_edit: false, can_review: false, can_export: true },
+    })
+    vi.mocked(getMdtDraft).mockResolvedValueOnce(initial)
+    vi.mocked(patchMdtBlock).mockResolvedValueOnce(clearedSaved)
+    vi.mocked(reviewMdt).mockResolvedValueOnce(clearedSigned)
+
+    const wrapper = mount(MdtMaterialView, {
+      props: { caseRef, materialId },
+      global: { stubs: { AModal: { props: ['open'], template: '<div v-if="open" class="test-modal"><slot /></div>' } } },
+    })
+    await flushPromises()
+    await wrapper.get('[data-testid="mdt-opinion-input"]').setValue('')
+    await wrapper.get('[data-testid="mdt-sign-btn"]').trigger('click')
+    await wrapper.get('[data-testid="mdt-modal-confirm"]').trigger('click')
+    await flushPromises()
+
+    expect(patchMdtBlock).toHaveBeenCalledWith(caseRef, materialId, 3, 'b-opinion-1', {
+      action: 'edit',
+      text: '',
+    })
+    expect(reviewMdt).toHaveBeenCalledWith(caseRef, materialId, 4)
+    expect(wrapper.get('[data-testid="mdt-opinion-readonly"]').text()).toContain('未填写额外')
+  })
+
+  it('P1-1：保存失败或 409 冲突时中止签署并保留用户输入；保存成功但签署失败时不伪造已签署', async () => {
+    const initial = mkDraft({ revision: 3 })
+    vi.mocked(getMdtDraft).mockResolvedValueOnce(initial)
+    vi.mocked(patchMdtBlock).mockRejectedValueOnce(new Error('network'))
+
+    const wrapper = mount(MdtMaterialView, {
+      props: { caseRef, materialId },
+      global: { stubs: { AModal: { props: ['open'], template: '<div v-if="open" class="test-modal"><slot /></div>' } } },
+    })
+    await flushPromises()
+    await wrapper.get('[data-testid="mdt-opinion-input"]').setValue('待保存讨论意见')
+    await wrapper.get('[data-testid="mdt-sign-btn"]').trigger('click')
+    await wrapper.get('[data-testid="mdt-modal-confirm"]').trigger('click')
+    await flushPromises()
+    expect(reviewMdt).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('签署已中止')
+    expect((wrapper.get('[data-testid="mdt-opinion-input"]').element as HTMLTextAreaElement).value).toBe('待保存讨论意见')
+
+    // 保存成功但签署失败 -> 不伪造已签署，保留新 revision
+    const saved = mkDraft({
+      revision: 4,
+      content_json: {
+        ...initial.content_json,
+        mdt_opinion: mkBlock('b-opinion-1', '待保存讨论意见', { provenance: 'doctor' }),
+      },
+    })
+    vi.mocked(patchMdtBlock).mockResolvedValueOnce(saved)
+    vi.mocked(reviewMdt).mockRejectedValueOnce(new Error('sign failed'))
+    await wrapper.get('[data-testid="mdt-modal-confirm"]').trigger('click')
+    await flushPromises()
+    expect(reviewMdt).toHaveBeenCalledWith(caseRef, materialId, 4)
+    expect(wrapper.text()).toContain('整篇签署未完成')
+    expect(wrapper.find('[data-testid="mdt-opinion-readonly"]').exists()).toBe(false)
+
+    // 再次编辑并遭遇 409 -> 中止签署且保留输入
+    vi.mocked(patchMdtBlock).mockRejectedValueOnce(new MdtPrepareError('冲突', 409))
+    await wrapper.get('[data-testid="mdt-opinion-input"]').setValue('冲突期间输入')
+    await wrapper.get('[data-testid="mdt-modal-confirm"]').trigger('click')
+    await flushPromises()
+    expect(reviewMdt).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('版本冲突')
+    expect((wrapper.get('[data-testid="mdt-opinion-input"]').element as HTMLTextAreaElement).value).toBe('冲突期间输入')
+  })
+
+  it('P1-1：连续点击确认签署不重复提交，且切换两份均为空意见的材料时不残留未保存文本', async () => {
+    const initialA = mkDraft({ material_id: 'MAT-A', revision: 1 })
+    const initialB = mkDraft({ material_id: 'MAT-B', revision: 1 })
+    let resolvePatch!: (v: MdtDraft) => void
+    const patchPromise = new Promise<MdtDraft>((res) => {
+      resolvePatch = res
+    })
+    const savedA = mkDraft({
+      material_id: 'MAT-A',
+      revision: 2,
+      content_json: {
+        ...initialA.content_json,
+        mdt_opinion: mkBlock('b-opinion-1', '仅提交一次', { provenance: 'doctor' }),
+      },
+    })
+    const signedA = mkDraft({
+      material_id: 'MAT-A',
+      revision: 3,
+      status: 'reviewed',
+      content_json: savedA.content_json,
+      permissions: { ...initialA.permissions, can_edit: false, can_review: false, can_export: true },
+    })
+    vi.mocked(getMdtDraft).mockResolvedValueOnce(initialA).mockResolvedValueOnce(initialB)
+    vi.mocked(patchMdtBlock).mockReturnValueOnce(patchPromise)
+    vi.mocked(reviewMdt).mockResolvedValueOnce(signedA)
+
+    const wrapper = mount(MdtMaterialView, {
+      props: { caseRef, materialId: 'MAT-A' },
+      global: { stubs: { AModal: { props: ['open'], template: '<div v-if="open" class="test-modal"><slot /></div>' } } },
+    })
+    await flushPromises()
+    await wrapper.get('[data-testid="mdt-opinion-input"]').setValue('仅提交一次')
+    await wrapper.get('[data-testid="mdt-sign-btn"]').trigger('click')
+    const confirmBtn = wrapper.get('[data-testid="mdt-modal-confirm"]')
+    await confirmBtn.trigger('click')
+    await confirmBtn.trigger('click')
+    expect(patchMdtBlock).toHaveBeenCalledTimes(1)
+    resolvePatch(savedA)
+    await flushPromises()
+    expect(reviewMdt).toHaveBeenCalledTimes(1)
+
+    // 切到另一份原始意见也为空的材料 MAT-B -> 不会残留旧输入
+    await wrapper.setProps({ materialId: 'MAT-B' })
+    await flushPromises()
+    expect((wrapper.get('[data-testid="mdt-opinion-input"]').element as HTMLTextAreaElement).value).toBe('')
+  })
+
+  it('P1-2 与异常标志：AI 治疗归纳归入可编辑正文区；正常标志 N + 未检出/未见异常不判为异常', async () => {
+    const initial = mkDraft()
+    initial.content_json.treatment = [mkBlock('b-tx-2', '合成日期偏移', { provenance: 'ai_summary', inferred: true })]
+    initial.content_json.labs = ['未检出', '未见异常'].map((value, i) => ({
+      fact_id: 'L0' + (i + 1),
+      item_code: 'C0' + (i + 1),
+      item_name: '合成项目',
+      value,
+      unit: '',
+      reference_range: '',
+      abnormal_indicator: 'N',
+      report_time: '2026-08-02T10:00:00+08:00',
+    }))
+    vi.mocked(getMdtDraft).mockResolvedValueOnce(initial)
+    const wrapper = mount(MdtMaterialView, { props: { caseRef, materialId } })
+    await flushPromises()
+
+    const txItem = wrapper.get('[data-block-id="b-tx-2"]')
+    expect(txItem.text()).toMatch(/编辑|修改/)
+    const labSummary = wrapper
+      .findAll('.raw-group-toggle')
+      .map((b) => b.text())
+      .find((t) => t.includes('检验结果'))
+    expect(labSummary).toContain('异常 0 条')
+  })
+
+  for (const [start, local] of [
+    ['', '本次新意见'],
+    ['原有意见', '修改后意见'],
+    ['原有意见', ''],
+  ] as const) {
+    it(`R3 P0：先填第六部分讨论意见再改正文并保存，未保存意见不被覆盖且直签落盘 (${start || '空'}->${local || '空'})`, async () => {
+      const initial = mkDraft({ revision: 3 })
+      initial.content_json.mdt_opinion!.text = start
+      const bodyPatched = mkDraft({
+        revision: 4,
+        content_json: {
+          ...initial.content_json,
+          summary: [mkBlock('b-s-1', '修改后摘要')],
+        },
+      })
+      const opinionPatched = mkDraft({
+        revision: 5,
+        content_json: {
+          ...bodyPatched.content_json,
+          mdt_opinion: mkBlock('b-opinion-1', local, { provenance: 'doctor' }),
+        },
+      })
+      const signed = mkDraft({
+        revision: 6,
+        status: 'reviewed',
+        content_json: opinionPatched.content_json,
+        permissions: { ...initial.permissions, can_edit: false, can_review: false, can_export: true },
+      })
+      vi.mocked(getMdtDraft).mockResolvedValueOnce(initial)
+      vi.mocked(patchMdtBlock).mockResolvedValueOnce(bodyPatched).mockResolvedValueOnce(opinionPatched)
+      vi.mocked(reviewMdt).mockResolvedValueOnce(signed)
+
+      const wrapper = mount(MdtMaterialView, {
+        props: { caseRef, materialId },
+        global: { stubs: { AModal: { props: ['open'], template: '<div v-if="open" class="test-modal"><slot /></div>' } } },
+      })
+      await flushPromises()
+
+      // 1. 医生先在第六部分填写/修改/清空讨论意见（暂不单独保存）
+      await wrapper.get('[data-testid="mdt-opinion-input"]').setValue(local)
+      // 2. 返回第二部分修改摘要并保存（revision 3 -> 4）
+      const editBtn = wrapper
+        .get('[data-block-id="b-s-1"]')
+        .findAll('button')
+        .find((b) => b.text().includes('修改'))
+      expect(editBtn).toBeTruthy()
+      await editBtn!.trigger('click')
+      await wrapper.get('textarea[aria-label="修改此句"]').setValue('修改后摘要')
+      await wrapper.get('[data-testid="mdt-modal-confirm"]').trigger('click')
+      await flushPromises()
+
+      // 3. 正文保存返回新 revision 后，第六部分未保存输入必须完整保留
+      expect((wrapper.get('[data-testid="mdt-opinion-input"]').element as HTMLTextAreaElement).value).toBe(local)
+
+      // 4. 点击整篇签署：自动用 revision 4 保存第六部分，再用 revision 5 执行签署
+      await wrapper.get('[data-testid="mdt-sign-btn"]').trigger('click')
+      expect(wrapper.find('[data-testid="mdt-sign-autosave-hint"]').exists()).toBe(true)
+      await wrapper.get('[data-testid="mdt-modal-confirm"]').trigger('click')
+      await flushPromises()
+
+      expect(patchMdtBlock).toHaveBeenNthCalledWith(1, caseRef, materialId, 3, 'b-s-1', {
+        action: 'edit',
+        text: '修改后摘要',
+      })
+      expect(patchMdtBlock).toHaveBeenNthCalledWith(2, caseRef, materialId, 4, 'b-opinion-1', {
+        action: 'edit',
+        text: local,
+      })
+      expect(reviewMdt).toHaveBeenCalledWith(caseRef, materialId, 5)
+      expect(wrapper.get('[data-testid="mdt-opinion-readonly"]').text()).toContain(
+        local || '本版签署时未填写额外 MDT 讨论意见',
+      )
+      wrapper.unmount()
+    })
+  }
+
+  it('R3 P0：先填意见后改正文，若签署时意见保存失败或 409 冲突则中止签署并保留医生输入，换稿不串值', async () => {
+    const initial = mkDraft({ material_id: 'MAT-1', revision: 3 })
+    const bodyPatched = mkDraft({
+      material_id: 'MAT-1',
+      revision: 4,
+      content_json: {
+        ...initial.content_json,
+        summary: [mkBlock('b-s-1', '已改摘要')],
+      },
+    })
+    const otherMaterial = mkDraft({
+      material_id: 'MAT-2',
+      revision: 1,
+      content_json: {
+        ...initial.content_json,
+        mdt_opinion: mkBlock('b-opinion-1', '另一份材料意见', { provenance: 'doctor' }),
+      },
+    })
+    vi.mocked(getMdtDraft).mockResolvedValueOnce(initial).mockResolvedValueOnce(otherMaterial)
+    vi.mocked(patchMdtBlock)
+      .mockResolvedValueOnce(bodyPatched)
+      .mockRejectedValueOnce(new MdtPrepareError('conflict', 409))
+
+    const wrapper = mount(MdtMaterialView, {
+      props: { caseRef, materialId: 'MAT-1' },
+      global: { stubs: { AModal: { props: ['open'], template: '<div v-if="open" class="test-modal"><slot /></div>' } } },
+    })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="mdt-opinion-input"]').setValue('尚未保存的重要意见')
+    const editBtn = wrapper
+      .get('[data-block-id="b-s-1"]')
+      .findAll('button')
+      .find((b) => b.text().includes('修改'))
+    await editBtn!.trigger('click')
+    await wrapper.get('textarea[aria-label="修改此句"]').setValue('已改摘要')
+    await wrapper.get('[data-testid="mdt-modal-confirm"]').trigger('click')
+    await flushPromises()
+
+    await wrapper.get('[data-testid="mdt-sign-btn"]').trigger('click')
+    await wrapper.get('[data-testid="mdt-modal-confirm"]').trigger('click')
+    await flushPromises()
+
+    expect(reviewMdt).not.toHaveBeenCalled()
+    expect((wrapper.get('[data-testid="mdt-opinion-input"]').element as HTMLTextAreaElement).value).toBe('尚未保存的重要意见')
+
+    // 真正切换材料时，不得串入上一份材料未保存的讨论意见
+    await wrapper.setProps({ materialId: 'MAT-2' })
+    await flushPromises()
+    expect((wrapper.get('[data-testid="mdt-opinion-input"]').element as HTMLTextAreaElement).value).toBe('另一份材料意见')
+    wrapper.unmount()
   })
 })

@@ -4,7 +4,7 @@ import { Modal as AModal } from 'ant-design-vue'
 import MqIcon from '@/components/icons/MqIcon.vue'
 import type { MdtBlock, MdtDraft, PanoramaCaseRef } from '@/services/mdt-material-service'
 import { formatPaddedQcTaskDateTime } from './utils/qcTaskTime'
-import MdtMaterialBody, { mdtSections } from './components/MdtMaterialBody.vue'
+import MdtMaterialBody, { mdtSections, type RawPanelKey } from './components/MdtMaterialBody.vue'
 import MdtReviewPanel from './components/MdtReviewPanel.vue'
 import { useMdtExport } from './components/useMdtExport'
 import { useMdtReview } from './components/useMdtReview'
@@ -22,6 +22,8 @@ const {
   dialog,
   editing,
   input,
+  opinionText,
+  opinionDirty,
   evidence,
   comparison,
   editable,
@@ -34,9 +36,8 @@ const {
   close,
   load,
   edit,
-  confirmIssue,
-  confirmSection,
-  acknowledge,
+  setOpinionText,
+  saveOpinion,
   commit,
   readEvidence,
   readComparison,
@@ -44,41 +45,38 @@ const {
 const { withAiAppendix, exporting, exportFailure, copied, exportReason, exportDisabled, runExport } =
   useMdtExport(props, review)
 const exportLabels = { text: '复制纯文本', docx: 'Word', pdf: 'PDF' } as const
+const UNIFIED_NOTICE = 'AI 根据现有病历资料整理，仅供 MDT 讨论参考，请结合原始资料审核确认。'
 const declaration = computed(() => {
   const d = draft.value
-  if (d?.status === 'draft') return 'AI 辅助生成，以原始病历为准，待审核'
-  return d?.review_declaration || 'AI 辅助生成，以原始病历为准'
+  if (d?.status === 'draft') return UNIFIED_NOTICE
+  return d?.review_declaration || UNIFIED_NOTICE
 })
 const modes = { live: '在院实时', replay: '回放', post_discharge: '出院后复盘材料' }
 const scenes = { internal: '院内', remote: '远程', external: '院外' }
 const statuses = { draft: '草稿 · 待审核', reviewed: '已审核', archived: '已归档' }
 const sections = computed(() => (draft.value ? mdtSections(draft.value) : []))
 const directory = computed(() =>
-  sections.value.map(({ id, title, blocks }) => ({
+  sections.value.map(({ id, title }) => ({
     id,
     title,
-    count:
-      blocks.filter((block) => block.verification_issues?.length).length +
-      (id === '3a' ? (draft.value?.stats_json.unread_alerts ?? 0) : 0),
-    hardCount: blocks.filter((block) => block.review_status === 'hard_conflict').length,
   })),
 )
 const metrics = computed(() => {
   const d = draft.value
   if (!d) return []
-  const { intensive_docs, light_docs, reference_count, pending_count } = d.stats_json
+  const { intensive_docs, light_docs } = d.stats_json
+  const labsCount = d.content_json.labs?.length ?? 0
+  const examsCount = d.content_json.exams?.length ?? 0
   const gaps = d.content_json.gaps
+  const tipsCount =
+    (gaps?.qc?.length || 0) +
+    (gaps?.department_checklist?.length || 0) +
+    (d.content_json.warnings?.length || 0)
   return [
     { key: 'docs', label: '参考文书', count: intensive_docs + light_docs, unit: '份', clickable: false },
-    { key: 'refs', label: '引用', count: reference_count, unit: '条', clickable: false },
-    { key: 'pending', label: '待确认', count: pending_count, unit: '句', clickable: pending_count > 0 },
-    {
-      key: 'gaps',
-      label: '资料缺口',
-      count: gaps.qc.length + gaps.department_checklist.length,
-      unit: '项',
-      clickable: true,
-    },
+    { key: 'labs', label: '原始检验', count: labsCount, unit: '条', clickable: true },
+    { key: 'exams', label: '检查报告', count: examsCount, unit: '份', clickable: true },
+    { key: 'gaps', label: '资料提示', count: tipsCount, unit: '项', clickable: tipsCount > 0 },
   ]
 })
 const body = ref<InstanceType<typeof MdtMaterialBody>>()
@@ -90,7 +88,6 @@ const showStickyIdentity = ref(false)
 const side = ref<'contents' | 'panel'>()
 const directoryCollapsed = ref(false)
 const goalsExpanded = ref(false)
-const fromQueue = ref(false)
 const nav = ref<HTMLElement>()
 const switcher = ref<HTMLElement>()
 const stickyBarEl = ref<HTMLElement>()
@@ -144,7 +141,6 @@ const mergedEvidence = computed<MergedEvidenceCard[]>(() => {
     const end = start + quote.length
     const stableId = (item.source_key || item.document_id || item.record_id || '').trim()
     const hasContext = before.length > 0 || after.length > 0
-    // 有稳定文书标识时允许跨事实归并；缺失稳定标识时仅允许同一 fact_id 内去重，绝不凭同名同时间跨事实合并
     const docKey = stableId
       ? `id:${stableId}\u0000${item.source || ''}\u0000${item.time || ''}`
       : `fact:${item.fact_id || ''}\u0000${item.source || ''}\u0000${item.time || ''}`
@@ -161,7 +157,6 @@ const mergedEvidence = computed<MergedEvidenceCard[]>(() => {
         matched = true
         break
       }
-      // 同一文书（或同 fact_id）内，若短片段为已授权长片段的严格唯一子串，安全并入同一卡片而不扩大授权范围
       if (fullText.length >= 1) {
         const posInBucket = bucket.fullText.indexOf(fullText)
         if (posInBucket >= 0 && posInBucket === bucket.fullText.lastIndexOf(fullText)) {
@@ -337,18 +332,16 @@ watch(draft, (d) => {
     active.value = '1'
     activeBlockId.value = ''
     showStickyIdentity.value = false
-    fromQueue.value = false
     goalsExpanded.value = false
     evidenceContextText.value = ''
   }
 })
-async function locate(section: string, blockId?: string) {
+async function locate(section: string, blockId?: string, rawPanel?: RawPanelKey) {
   active.value = section
   activeBlockId.value = blockId || ''
   side.value = undefined
-  fromQueue.value = true
   await nextTick()
-  body.value?.focusSection(section, blockId)
+  body.value?.focusSection(section, blockId, rawPanel)
 }
 async function fromDirectory(section: string) {
   active.value = section
@@ -357,17 +350,9 @@ async function fromDirectory(section: string) {
   body.value?.focusSection(section)
 }
 async function onMetricClick(key: string) {
-  if (key === 'gaps') {
-    await fromDirectory('9')
-  } else if (key === 'pending') {
-    panel.value?.focusQueue()
-  }
-}
-async function returnToQueue() {
-  side.value = 'panel'
-  fromQueue.value = false
-  await nextTick()
-  panel.value?.focusQueue()
+  if (key === 'labs') await locate('5', undefined, 'labs')
+  else if (key === 'exams') await locate('5', undefined, 'exams')
+  else if (key === 'gaps') await locate('5', undefined, 'gaps')
 }
 function regenerate(hint?: MdtBlock) {
   if (draft.value && canRegenerate.value && !busy.value && !conflict.value && review.current())
@@ -378,7 +363,7 @@ const signLabel = computed(() =>
     ? '主任复签'
     : draft.value?.require_director_review
       ? '提交初审'
-      : '审核通过',
+      : '整篇审核并签署',
 )
 const modalTitle = computed(() =>
   dialog.value
@@ -473,6 +458,7 @@ function cancel() {
             v-if="draft.status === 'draft'"
             type="button"
             class="mq-btn mq-btn--primary"
+            data-testid="mdt-sign-btn"
             :disabled="busy || !!signReason"
             @click="dialog = 'sign'"
           >
@@ -495,7 +481,7 @@ function cancel() {
       class="mq-card mq-card--padded"
       role="status"
     >
-      正在读取材料和审核进度…
+      正在读取 MDT 讨论材料…
     </div>
     <div
       v-else-if="failure"
@@ -512,6 +498,14 @@ function cancel() {
       </button>
     </div>
     <template v-else-if="draft">
+      <div
+        class="mq-card unified-notice-banner"
+        role="note"
+        data-testid="mdt-unified-notice"
+      >
+        {{ UNIFIED_NOTICE }}
+      </div>
+
       <div
         v-if="showStickyIdentity"
         ref="stickyBarEl"
@@ -553,9 +547,6 @@ function cancel() {
             </span>
           </div>
           <div class="review-sticky-right">
-            <span class="review-sticky-progress">
-              待确认 {{ draft.stats_json.pending_count }}/{{ draft.stats_json.total_blocks }} 句
-            </span>
             <button
               v-if="draft.status === 'draft'"
               type="button"
@@ -588,21 +579,13 @@ function cancel() {
             @click="toggleSide('panel')"
           >
             <MqIcon
-              name="task"
+              name="doc"
               :size="15"
-            />核查清单（{{ draft.stats_json.pending_count + draft.stats_json.unread_alerts }}）
-          </button>
-          <button
-            v-if="fromQueue"
-            type="button"
-            class="mq-btn mq-btn--primary review-sticky-nav-btn"
-            data-testid="mdt-sticky-return-queue"
-            @click="returnToQueue"
-          >
-            返回清单
+            />原始资料与签署
           </button>
         </div>
       </div>
+
       <section
         class="mq-card review-hero"
         aria-label="当前病例"
@@ -661,8 +644,6 @@ function cancel() {
             class="review-metric-item"
             :class="{
               'is-clickable': metric.clickable,
-              'is-pending': metric.key === 'pending' && metric.count > 0,
-              'is-gap': metric.key === 'gaps' && metric.count > 0,
             }"
             @click="metric.clickable && onMetricClick(metric.key)"
           >
@@ -673,15 +654,10 @@ function cancel() {
           </div>
         </dl>
       </section>
+
       <div class="review-meta-bar">
         <div class="review-meta">
           <span>{{ declaration }} · 仅限本次会诊讨论</span>
-          <span
-            v-if="draft.status === 'draft'"
-            class="compact-signature"
-          >{{
-            signReason || '请核对本版材料后签署。'
-          }}</span>
           <strong v-if="draft.source_outdated">病历已有更新，本版材料保持不变。</strong>
           <button
             v-if="draft.source_outdated && canRegenerate"
@@ -698,16 +674,15 @@ function cancel() {
               ? '院内材料含敏感信息，请勿外传。'
               : scenes[draft.scene] + '材料将脱敏，请在外发前复核。') }}
           </span>
-          <template v-if="!exportReason">
+          <template v-if="!exportReason && draft.content_json.schema_version !== 'mdt-v3'">
             <label class="review-appendix">
               <input
                 v-model="withAiAppendix"
                 type="checkbox"
                 :disabled="exportDisabled"
               >
-              附录含未采纳的 AI 提示和用药风险
+              附录含历史 AI 提示
             </label>
-            <strong v-if="withAiAppendix">附录仅供讨论，不作为诊疗依据。</strong>
           </template>
           <strong
             v-if="exportFailure"
@@ -719,6 +694,7 @@ function cancel() {
           >{{ exporting ? '正在准备' + exportLabels[exporting.format] + '…' : '纯文本已复制。' }}</span>
         </div>
       </div>
+
       <div
         v-if="(conflict || error) && !dialog"
         class="mq-card review-message"
@@ -752,16 +728,10 @@ function cancel() {
           :aria-expanded="side === 'panel'"
           @click="toggleSide('panel')"
         >
-          <MqIcon name="task" />核查清单
-        </button>
-        <button
-          v-if="fromQueue"
-          class="mq-btn mq-btn--primary"
-          @click="returnToQueue"
-        >
-          返回清单
+          <MqIcon name="doc" />原始资料与签署
         </button>
       </div>
+
       <div
         class="review-layout"
         :class="{
@@ -795,31 +765,10 @@ function cancel() {
               v-for="section in directory"
               :key="section.id"
               :aria-current="active === section.id ? 'location' : undefined"
-              :class="{ 'has-issue': section.count, 'has-hard': section.hardCount > 0 }"
               @click="fromDirectory(section.id)"
             >
-              <span class="mq-mono">{{ section.id.padStart(2, '0') }}</span>
+              <span class="mq-mono">0{{ section.id }}</span>
               <span class="directory-title">{{ section.title }}</span>
-              <strong
-                v-if="section.count"
-                :aria-label="'待处理 ' + section.count + ' 项'"
-              >{{
-                section.count
-              }}</strong>
-            </button>
-            <div
-              class="directory-summary"
-              aria-live="polite"
-            >
-              待确认 {{ draft.stats_json.pending_count }} 句<br>未阅异常
-              {{ draft.stats_json.unread_alerts }} 项
-            </div>
-            <button
-              v-if="fromQueue"
-              class="mq-btn return-queue"
-              @click="returnToQueue"
-            >
-              返回清单
             </button>
           </template>
           <template v-else>
@@ -828,27 +777,29 @@ function cancel() {
               :key="section.id"
               class="directory-compact-btn"
               :aria-current="active === section.id ? 'location' : undefined"
-              :class="{ 'has-issue': section.count, 'has-hard': section.hardCount > 0 }"
-              :title="`${section.id} · ${section.title}${section.count ? `（${section.count} 项待核）` : ''}`"
+              :title="`0${section.id} · ${section.title}`"
               @click="fromDirectory(section.id)"
             >
-              <span class="mq-mono">{{ section.id }}</span>
+              <span class="mq-mono">0{{ section.id }}</span>
             </button>
           </template>
         </nav>
+
         <MdtMaterialBody
           ref="body"
           :draft="draft"
           :readonly="!editable"
           :busy="busy"
+          :conflict="conflict"
           :can-evidence="canEvidence"
+          :opinion-text="opinionText"
           @edit="edit"
-          @confirm="confirmIssue"
-          @confirm-section="confirmSection"
+          @update:opinion-text="setOpinionText"
+          @save-opinion="saveOpinion"
           @evidence="openEvidence"
-          @acknowledge="acknowledge"
           @adopt="regenerate"
         />
+
         <MdtReviewPanel
           ref="panel"
           :class="{ 'side-open': side === 'panel' }"
@@ -887,11 +838,11 @@ function cancel() {
               v-if="evidenceContextText"
               class="evidence-context-box"
             >
-              <span class="evidence-context-label">当前核对内容</span>
+              <span class="evidence-context-label">当前查看内容</span>
               <p>{{ evidenceContextText }}</p>
             </div>
             <p class="mq-field__hint">
-              仅显示本版取材范围内的授权片段。
+              仅显示本版取材范围内的授权原始片段。
             </p>
             <p
               v-if="evidence?.loading"
@@ -977,7 +928,7 @@ function cancel() {
           <template v-else>
             <template v-if="dialog === 'edit'">
               <label class="mq-field">
-                <span class="mq-field__label">请根据原始记录核实并改写，保存后将重新校验。</span>
+                <span class="mq-field__label">请结合原始病历直接修改，保存后将更新本版草稿。</span>
                 <textarea
                   v-model="input"
                   class="mq-input"
@@ -999,13 +950,19 @@ function cancel() {
               <div class="mq-soft evidence-entry">
                 {{ editing?.text }}
               </div>
-              <p>删除后将重新校验本版材料，确认删除此句？</p>
+              <p>确认删除此句？删除后将更新本版草稿。</p>
             </template>
             <template v-else>
               <div class="mq-soft evidence-entry">
                 V{{ draft.version }} · {{ draft.content_json.title.text }}
                 <p v-if="dialog === 'sign'">
-                  {{ declaration }} · 仅限本次会诊讨论
+                  {{ UNIFIED_NOTICE }}
+                </p>
+                <p
+                  v-if="dialog === 'sign' && opinionDirty"
+                  data-testid="mdt-sign-autosave-hint"
+                >
+                  检测到第 6 部分 MDT 讨论意见有未保存改动，确认签署时将先自动保存最新讨论意见，再使用最新版本执行整篇签署。
                 </p>
               </div>
               <p>
@@ -1014,7 +971,7 @@ function cancel() {
                     ? '归档后本版仅可查看，不可再编辑、签署或导出。'
                     : draft.require_director_review && !draft.pending_director
                       ? '初审后将锁定本版正文，须由另一位获授权科主任复签。'
-                      : '请确认已核对原始病历和全部讨论点。签署后，本版正文将锁定。'
+                      : '请确认已结合原始病历审阅本版材料。整篇签署后，正文及讨论意见将锁定。'
                 }}
               </p>
             </template>
@@ -1048,6 +1005,7 @@ function cancel() {
               </button>
               <button
                 class="mq-btn mq-btn--primary"
+                data-testid="mdt-modal-confirm"
                 :disabled="busy || conflict || (dialog === 'edit' && !input.trim())"
                 @click="commit"
               >

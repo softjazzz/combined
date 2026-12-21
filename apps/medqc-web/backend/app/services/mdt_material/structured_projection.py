@@ -64,13 +64,27 @@ def _clean_item_display(row: dict) -> str:
     return cleaned or raw
 
 
-def _metric_group_key(row: dict) -> tuple[str, str]:
-    """按规范化项目名 + 规范化单位分组；单位不同绝不强行合并。"""
+_CULTURE_OR_MICRO_RE = re.compile(r"培养|细菌|真菌|涂片|药敏|微生物|革兰|抗酸")
+_NEGATIVE_CULTURE_VAL_RE = re.compile(r"^(?:未见|未检出|未培养出|无细菌生长|无真菌生长|阴性|正常|-|—|无)")
+
+
+_SPECIMEN_CONFLICT_LABEL = "来源冲突（待核）"
+
+
+def _clean_specimen_display(row: dict) -> str:
+    if str(row.get("specimen_status") or "").strip().lower() == "conflict":
+        return _SPECIMEN_CONFLICT_LABEL
+    return str(row.get("specimen") or "").strip()
+
+
+def _metric_group_key(row: dict) -> tuple[str, str, str]:
+    """按规范化项目名 + 规范化单位 + 规范化标本分组；单位或标本不同绝不强行合并。"""
     name = _clean_item_display(row)
     key_name = re.sub(r"(?:测定|检查|检测|定量|定性)$", "", name).strip().lower() or name.lower()
     raw_unit = _norm_space(str(row.get("unit") or "")).lower()
     unit_key = _UNIT_NORM_MAP.get(raw_unit, raw_unit)
-    return key_name, unit_key
+    spec_key = _norm_space(_clean_specimen_display(row)).lower()
+    return key_name, unit_key, spec_key
 
 
 def _parse_numeric(value: object) -> Decimal | None:
@@ -212,6 +226,13 @@ def render_lab_trend_text(
     if not rows:
         return ""
     item_name = _clean_item_display(rows[-1])
+    specimen = _clean_specimen_display(rows[-1])
+    if specimen and specimen not in item_name:
+        display_name = f"{item_name}[{specimen}]"
+    elif not specimen and _CULTURE_OR_MICRO_RE.search(item_name):
+        display_name = f"{item_name}[标本未注明]"
+    else:
+        display_name = item_name
     dts = [_row_time(r) for r in rows]
     date_keys = [dt.strftime("%Y-%m-%d") for dt in dts if dt is not None]
     same_day_multi = len(date_keys) != len(set(date_keys))
@@ -223,7 +244,7 @@ def render_lab_trend_text(
         unit = _clean_unit_display(row.get("unit"))
         val_unit = f"{val}{unit}" if (unit and not val.endswith(unit)) else val
         if idx == 0:
-            head = f"{t_str} {item_name} {val_unit}".strip()
+            head = f"{t_str} {display_name} {val_unit}".strip()
         else:
             head = f"{t_str} {val_unit}".strip() if t_str else val_unit
         if head:
@@ -269,7 +290,7 @@ def _dedupe_metric_rows(rows: list[dict]) -> list[dict]:
 
 def build_lab_trend_cards(labs: list[dict], *, max_cards: int = 20) -> list[dict]:
     """按同指标同单位聚合结构化检验为 LT01..LTnn 趋势候选卡。"""
-    groups: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    groups: dict[tuple[str, str, str], list[dict]] = defaultdict(list)
     for row in labs or ():
         if not isinstance(row, dict):
             continue
@@ -281,7 +302,7 @@ def build_lab_trend_cards(labs: list[dict], *, max_cards: int = 20) -> list[dict
         groups[_metric_group_key(row)].append(row)
 
     scored: list[tuple[tuple[int, int, int, str], list[dict], list[dict], int, int, str]] = []
-    for (metric_key, _), raw_rows in groups.items():
+    for (metric_key, _, _), raw_rows in groups.items():
         deduped = _dedupe_metric_rows(raw_rows)
 
         displayed, trace_rows = _select_trend_points(deduped)
@@ -290,7 +311,16 @@ def build_lab_trend_cards(labs: list[dict], *, max_cards: int = 20) -> list[dict
         has_abn = total_abn > 0
         distinct_vals = {str(r.get("value") or "").strip() for r in deduped}
         is_dynamic = len(distinct_vals) >= 2
-        is_key_metric = bool(_KEY_CLINICAL_METRIC_RE.search(_clean_item_display(deduped[-1])))
+        item_disp = _clean_item_display(deduped[-1])
+        is_positive_micro = bool(
+            _CULTURE_OR_MICRO_RE.search(item_disp)
+            and any(
+                str(r.get("value") or "").strip()
+                and not _NEGATIVE_CULTURE_VAL_RE.search(str(r.get("value") or "").strip())
+                for r in deduped
+            )
+        )
+        is_key_metric = bool(_KEY_CLINICAL_METRIC_RE.search(item_disp)) or is_positive_micro
         if not (has_abn or is_dynamic or is_key_metric):
             continue
 
@@ -507,14 +537,171 @@ def extract_consultation_department(doc: dict) -> str:
     return struct_dept or header_dept
 
 
+_CONSULT_REQUEST_RE = re.compile(
+    r"(?:拟|故|可|已|暂|建议|遂|急|先|再)?请[^。；;\n]{0,20}(?:会诊|协助诊治|协诊)"
+    r"|申请[^。；;\n]{0,16}会诊"
+    r"|邀[^。；;\n]{0,16}会诊"
+    r"|会诊目的\s*[:：]"
+    r"|申请理由\s*[:：]"
+    r"|请贵科"
+)
+_CONSULT_JOINT_ROUND_RE = re.compile(r"联合[^。；;\n]{0,16}查房|随[^。；;\n]{0,16}查房|共同查房")
+_CONSULT_BARE_REF_RE = re.compile(r"^(?:结合|遵|按|根据|依据)[^。；;\n]{0,16}会诊(?:意见|建议|结果)?[，,。；;]?$")
+_CONSULT_BARE_HEADER_RE = re.compile(
+    r"^(?:请)?[\u4e00-\u9fff]{2,18}(?:主任医师|副主任医师|主治医师|住院医师)(?:会诊查房|会诊|查房)?$"
+)
+_CONSULT_OFFICIAL_HEADING_RE = re.compile(
+    r"(?:会诊(?:医师|医生)?(?:意见|建议|结论)|会诊查房|目前我科(?:意见|建议)|我科(?:会诊)?(?:意见|建议))\s*[:：]"
+)
+_CONSULT_STUB_STRIP_RE = re.compile(r"(?:患者|医生签名|医师签名|签名|[:：\s])+")
+_CONSULT_OPINION_STOP_RE = re.compile(
+    r"(?:会诊(?:意见)?(?:执行|落实)(?:情况|记录)?|执行情况|处理情况|本科处理|"
+    r"会诊医[师生]|邀请医[师生]|申请医[师生]|医生签名|医师签名|签名|记录时间|会诊时间|填写时间|申请时间)\s*[:：]"
+)
+
+
+def is_consult_request_or_non_opinion(text: str) -> bool:
+    """识别会诊申请、拟请会诊、联合查房抬头、纯医师职称抬头及空泛残片，防止误作正式会诊意见。"""
+    cleaned = str(text or "").strip().rstrip("。.;；，, ")
+    if len(cleaned) < 4:
+        return True
+    if _CONSULT_BARE_REF_RE.fullmatch(cleaned) or _CONSULT_BARE_HEADER_RE.fullmatch(cleaned):
+        return True
+    if _CONSULT_JOINT_ROUND_RE.search(cleaned) and not _CONSULT_OFFICIAL_HEADING_RE.search(cleaned):
+        return True
+    if _CONSULT_REQUEST_RE.search(cleaned) and not _CONSULT_OFFICIAL_HEADING_RE.search(cleaned):
+        return True
+    return False
+
+
+_CONSULT_PLACEHOLDER_REPLY_RE = re.compile(
+    r"^(?:待.{0,12}(?:填写|完善|回复|会诊|审核|签字|补充)|暂未(?:填写|回复)|未(?:填写|回复)|无|暂无|[-—–_/]+)[。.;；]?$"
+)
+_CONSULT_PENDING_STATUS_TOKENS = frozenset(
+    {"pending", "draft", "unfilled", "requested", "待会诊", "待回复", "待填写", "未回复", "已申请"}
+)
+
+
+def extract_official_consult_opinion(content: str, *, scrub_fn=None) -> str:
+    """仅从明确会诊意见/建议/查房标题之后提取正式会诊回复，不把会诊申请、空白模板或病情摘要冒充正式意见。"""
+    text = str(content or "").strip()
+    if len(text) < 10:
+        return ""
+    m = _CONSULT_OFFICIAL_HEADING_RE.search(text)
+    if not m:
+        return ""
+    tail = text[m.end() :].strip()
+    body = _CONSULT_OPINION_STOP_RE.split(tail, maxsplit=1)[0].strip()
+    body = re.sub(r"\s+", " ", body).strip("；;，, ")
+    if scrub_fn:
+        body = scrub_fn(body).strip()
+    if (
+        len(body) < 4
+        or _CONSULT_REQUEST_RE.fullmatch(body)
+        or _CONSULT_PLACEHOLDER_REPLY_RE.fullmatch(body)
+    ):
+        return ""
+    return body
+
+
+def build_raw_consultations(
+    snapshot_docs: list[dict] | None,
+    *,
+    facts: list[dict] | None = None,
+    scrub_fn=None,
+) -> list[dict]:
+    """程序直接从快照会诊文书构造原始会诊记录列表，严格区分正式回复意见与未分栏/申请记录。"""
+    if not snapshot_docs:
+        return []
+    facts_by_doc: dict[str, list[str]] = defaultdict(list)
+    for f in facts or ():
+        if isinstance(f, dict) and f.get("document_id") and f.get("fact_id"):
+            facts_by_doc[str(f["document_id"])].append(str(f["fact_id"]))
+
+    records: list[dict] = []
+    for doc in snapshot_docs:
+        if not isinstance(doc, dict):
+            continue
+        if doc.get("category") != "consultation" and doc.get("document_type") != "consultation_record":
+            continue
+        raw_content = str(doc.get("content") or "").strip()
+        # 跳过空占位/极短无效记录（如仅含 5 字符占位符或“患者 医生签名:”空壳记录）。
+        if len(raw_content) < 10 or len(_CONSULT_STUB_STRIP_RE.sub("", raw_content)) < 4:
+            continue
+        doc_id = str(doc.get("document_id") or "").strip()
+        dept = extract_consultation_department(doc)
+        dt = doc.get("dt")
+        time_str = dt.isoformat() if isinstance(dt, datetime) else str(dt or "")
+        # 优先核对结构化回复状态与回复字段；若明确处于待回复/未填写状态则不得标作正式意见。
+        reply_status = str(doc.get("reply_status") or doc.get("consult_status") or "").strip().lower()
+        structured_reply = str(doc.get("reply_content") or doc.get("consultation_opinion") or "").strip()
+        if reply_status in _CONSULT_PENDING_STATUS_TOKENS:
+            opinion = ""
+        elif structured_reply and not _CONSULT_PLACEHOLDER_REPLY_RE.fullmatch(structured_reply):
+            opinion = scrub_fn(structured_reply).strip() if scrub_fn else structured_reply
+        else:
+            opinion = extract_official_consult_opinion(raw_content, scrub_fn=scrub_fn)
+        if opinion:
+            status = "official_opinion"
+            summary_text = opinion
+        elif _CONSULT_REQUEST_RE.search(raw_content):
+            status = "request_only"
+            excerpt = re.sub(r"\s+", " ", raw_content)[:180]
+            summary_text = scrub_fn(excerpt) if scrub_fn else excerpt
+        else:
+            status = "unstructured_record"
+            excerpt = re.sub(r"\s+", " ", raw_content)[:180]
+            summary_text = scrub_fn(excerpt) if scrub_fn else excerpt
+        records.append(
+            {
+                "document_id": doc_id,
+                "department": dept or "未注明科室",
+                "time": time_str,
+                "status": status,
+                "has_official_opinion": bool(opinion),
+                "opinion": opinion,
+                "excerpt": summary_text,
+                "fact_ids": facts_by_doc.get(doc_id, []),
+                "truncated": len(raw_content) > 180,
+            }
+        )
+    records.sort(key=lambda item: (item["time"], item["document_id"]))
+    for idx, item in enumerate(records, 1):
+        item["doc_ref"] = f"C{idx:02d}"
+    return records
+
+
 def build_prior_consult_cards(
     facts: list[dict],
     *,
     scrub_fn=None,
     doc_depts: dict[str, str] | None = None,
+    snapshot_docs: list[dict] | None = None,
     max_cards: int = 8,
 ) -> tuple[list[dict], dict[str, dict]]:
-    """按会诊文书预聚合截止前会诊原文直出卡（PC01..PCnn），保留明确会诊科室与时间，避免改写会诊建议或错归科室。"""
+    """按会诊文书预聚合截止前正式会诊意见直出卡（PC01..PCnn），严禁将会诊申请、拟请会诊或联合查房抬头标作正式会诊意见。"""
+    if snapshot_docs:
+        raw_consults = build_raw_consultations(snapshot_docs, facts=facts, scrub_fn=scrub_fn)
+        official = [item for item in raw_consults if item["has_official_opinion"] and item["fact_ids"]]
+        cards: list[dict] = []
+        for idx, item in enumerate(official[:max_cards], 1):
+            date_part = item["time"][:10] if item["time"] else ""
+            dept = "" if item["department"] == "未注明科室" else item["department"]
+            prefix_label = f"{dept}会诊意见：" if dept else "会诊意见："
+            opinion_text = _trim_exam_conclusion(item["opinion"], max_len=140)
+            labeled = f"{prefix_label}{opinion_text}" if not opinion_text.startswith(prefix_label) else opinion_text
+            text = f"{date_part} {labeled}".strip() if date_part else labeled
+            cards.append(
+                {
+                    "card_id": f"PC{idx:02d}",
+                    "kind": "prior_consult",
+                    "text": text,
+                    "fact_ids": list(item["fact_ids"]),
+                }
+            )
+        if cards:
+            return cards, {card["card_id"]: card for card in cards}
+
     by_doc: dict[str, list[dict]] = defaultdict(list)
     for f in facts or ():
         if isinstance(f, dict) and f.get("category") == "会诊意见" and f.get("fact_id"):
@@ -533,7 +720,7 @@ def build_prior_consult_cards(
         for f in doc_facts:
             raw_q = clean_text(str(f.get("quote") or ""))
             q = scrub_fn(raw_q) if scrub_fn else raw_q
-            if not q or q in parts:
+            if not q or q in parts or is_consult_request_or_non_opinion(q):
                 continue
             if parts and sum(len(p) for p in parts) + len(q) > 100:
                 break
@@ -555,7 +742,7 @@ def build_prior_consult_cards(
         entries.append((doc_date or "9999-99-99", text, used_ids))
 
     entries.sort(key=lambda item: (item[0], item[1]))
-    cards: list[dict] = []
+    cards = []
     for idx, (_, text, used_ids) in enumerate(entries[:max_cards], 1):
         cards.append(
             {
@@ -573,11 +760,35 @@ _DX_LEADING_NUM_RE = re.compile(r"^[（(]?\d{1,2}[）)、.．]\s*")
 _DX_LABEL_PREFIX_RE = re.compile(r"^(?:(?:既有|初步|入院|出院|修正|补充|主要|其他|临床)?诊断[:：]?|[（(]?\d{1,2}[）).、．]\s*)+")
 _DX_SUSPECTED_RE = re.compile(r"[?？]|待排|待查|待诊|拟诊|疑诊|可能|考虑|性质待定|待明确")
 _DX_HISTORY_RE = re.compile(r"既往|病史|陈旧性")
-_DX_NEGATED_RE = re.compile(r"^(?:无|否认|排除|未见|未发现)")
+_DX_NEGATED_RE = re.compile(r"^(?:患者)?(?:无|否认|排除|未见|未发现)")
 _DX_DANGLING_RE = re.compile(r"(?:为|是|的|及|与|和|、|：|:|，|,|；|;)$")
 _DX_CONNECTIVE_RE = re.compile(
     r"^(?:遂以|予以|加以|故以|并以|从而|因此|故拟|遂拟|拟行|拟予|考虑|建议|提示|以及|或者)$"
 )
+_DX_DIFFERENTIAL_OR_TEXTBOOK_RE = re.compile(
+    r"鉴别诊断|需与[^。；;\n]{0,18}鉴别|常见于|多见于|好发于|典型表现为|临床表现为|主要表现为|"
+    r"故暂不考虑|可基本排除|暂排除|排除[^。；;\n]{0,12}可能|不支持[^。；;\n]{0,12}诊断"
+)
+_DX_TCM_METHOD_RE = re.compile(r"^(?:治法|方用|方药|治则|处方|方选)\s*[:：]|汤加减|遂以|治宜")
+_DX_PROCEDURE_ONLY_RE = re.compile(
+    r"(?:^|(?:已|拟|遂|于\d{1,4}[-/年]\d{1,2}(?:[-/月]\d{1,2}日?)?))(?:在)?(?:全麻下|局麻下|硬膜外麻醉下|腰麻下)?行[^。；;\n]{0,28}(?:切除术|手术|活检术|穿刺术|置管术|造影术|引流术|吻合术)(?!后)"
+)
+
+
+def is_noise_or_differential_diagnosis(text: str) -> bool:
+    """过滤鉴别诊断教科书定义、阴性排除项、中医治法方药与纯手术操作名，防止污染确诊诊断列表。"""
+    cleaned = str(text or "").strip().rstrip("。.")
+    if len(cleaned) < 2 or _DX_DANGLING_RE.search(cleaned) or _DX_CONNECTIVE_RE.fullmatch(cleaned):
+        return True
+    if _DX_DIFFERENTIAL_OR_TEXTBOOK_RE.search(cleaned):
+        return True
+    if _DX_NEGATED_RE.search(cleaned):
+        return True
+    if _DX_TCM_METHOD_RE.search(cleaned):
+        return True
+    if _DX_PROCEDURE_ONLY_RE.search(cleaned) and "术后" not in cleaned:
+        return True
+    return False
 
 
 def dx_semantic_key(text: str) -> tuple[str, str, str, str]:
@@ -594,23 +805,33 @@ def dx_semantic_key(text: str) -> tuple[str, str, str, str]:
     return (core, certainty, temporality, polarity)
 
 
-def build_diagnosis_cards(facts: list[dict], *, max_cards: int = 30) -> tuple[list[dict], dict[str, dict]]:
-    """将 category=='诊断' 的病历事实拆分为原子诊断直出卡（DX01..DXnn），逐子项按语义签名去重且不吞并复合诊断。"""
+def build_diagnosis_cards(
+    facts: list[dict],
+    *,
+    raw_diagnoses: list[dict] | None = None,
+    max_cards: int = 30,
+) -> tuple[list[dict], dict[str, dict]]:
+    """构造诊断直出卡（DX01..DXnn），严格过滤鉴别诊断定义、排除性表述、中医治法及纯手术名称。"""
     cards: list[dict] = []
     seen_keys: set[tuple[str, str, str, str]] = set()
+    # 若存在结构化原始诊断记录，优先将非空、非排除项纳入语义去重基线，但不虚构无 fact_id 的引用。
+    structured_names: set[str] = set()
+    for rd in raw_diagnoses or ():
+        name = str(rd.get("diagnosis_name") or "").strip()
+        if name:
+            structured_names.add(dx_semantic_key(name)[0])
     for fact in facts or ():
         if not isinstance(fact, dict) or fact.get("category") != "诊断" or not fact.get("fact_id"):
             continue
         raw_q = clean_text(str(fact.get("quote") or ""))
-        if not raw_q:
+        if not raw_q or is_noise_or_differential_diagnosis(raw_q):
             continue
         parts = [p.strip() for p in _DX_SPLIT_RE.split(raw_q) if p.strip()]
         if not parts:
             continue
         for part in parts:
             clean_part = _DX_LEADING_NUM_RE.sub("", part).strip()
-            stripped = clean_part.rstrip("。.")
-            if len(stripped) < 2 or _DX_DANGLING_RE.search(stripped) or _DX_CONNECTIVE_RE.fullmatch(stripped):
+            if is_noise_or_differential_diagnosis(clean_part):
                 continue
             sem_key = dx_semantic_key(clean_part)
             if len(sem_key[0]) < 2 or sem_key in seen_keys:

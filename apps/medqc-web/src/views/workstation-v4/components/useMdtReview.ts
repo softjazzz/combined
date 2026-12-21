@@ -1,8 +1,6 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import {
-  acknowledgeMdtAlert,
   archiveMdt,
-  confirmMdtSection,
   getMdtComparison,
   getMdtDraft,
   getMdtEvidence,
@@ -28,6 +26,7 @@ type EvidenceState = ReadState<MdtEvidence[]> & {
   missingCount?: number
 }
 const denied = '无权访问此材料。'
+const MDT_OPINION_BLOCK_ID = 'b-opinion-1'
 
 export function useMdtReview(props: Input) {
   const draft = shallowRef<MdtDraft>()
@@ -39,11 +38,13 @@ export function useMdtReview(props: Input) {
   const dialog = ref<Dialog>()
   const editing = shallowRef<MdtBlock>()
   const input = ref('')
+  const opinionText = ref('')
   const evidence = shallowRef<EvidenceState>()
   const comparison = shallowRef<ReadState<MdtComparison>>()
   let source: string | undefined
   let generation = 0
   let factIds: string[] = []
+  let opinionSyncKey = ''
 
   const editable = computed(() =>
     Boolean(
@@ -55,14 +56,13 @@ export function useMdtReview(props: Input) {
         !conflict.value,
     ),
   )
+  // 已取消逐句待确认与疑错未阅签署阻断，仅保留权限、版本冲突、来源过时与整篇结构阻断。
   const signReason = computed(() => {
     const d = draft.value
     if (d?.history_only) return '历史材料只读，不能修改或签署。'
     if (!d || d.status !== 'draft') return '本版已锁定。'
     if (conflict.value) return '材料版本已变化，请重新加载。'
     if (d.blockers?.length) return d.blockers.join(' ')
-    if (d.stats_json.pending_count || d.stats_json.unread_alerts)
-      return '请先核对全部待确认句，并逐条阅读疑错异常。'
     if (!d.review_enabled || !d.permissions.can_review)
       return d.pending_director ? '待另一位有权限的科主任复签。' : '当前账号无签署权限。'
     return ''
@@ -96,6 +96,32 @@ export function useMdtReview(props: Input) {
       !!editing.value &&
       !!draft.value?.block_actions[editing.value.block_id]?.can_delete,
   )
+  const serverOpinionText = computed(() => (draft.value?.content_json.mdt_opinion?.text ?? '').trim())
+  const opinionDirty = computed(() => opinionText.value.trim() !== serverOpinionText.value)
+
+  function syncOpinionFromDraft(
+    next?: MdtDraft,
+    options?: { force?: boolean; preserveLocal?: boolean },
+  ) {
+    if (!next) {
+      opinionSyncKey = ''
+      opinionText.value = ''
+      return
+    }
+    const nextMaterialKey = `${next.material_id}:${next.status}`
+    const sameEditableMaterial = opinionSyncKey === nextMaterialKey && next.status === 'draft'
+    if (options?.preserveLocal && sameEditableMaterial && !options?.force) {
+      return
+    }
+    if (options?.force || opinionSyncKey !== nextMaterialKey || next.status !== 'draft') {
+      opinionSyncKey = nextMaterialKey
+      opinionText.value = next.content_json.mdt_opinion?.text ?? ''
+    }
+  }
+
+  function setOpinionText(text: string) {
+    opinionText.value = text
+  }
 
   function close() {
     dialog.value = undefined
@@ -114,6 +140,8 @@ export function useMdtReview(props: Input) {
     loading.value = false
     busy.value = false
     failure.value = message
+    opinionSyncKey = ''
+    opinionText.value = ''
     close()
   }
 
@@ -153,6 +181,7 @@ export function useMdtReview(props: Input) {
         return
       }
       draft.value = result
+      syncOpinionFromDraft(result, { force: true })
     } catch (e) {
       if (current(ticket) && !forbidden(e))
         failure.value =
@@ -191,8 +220,7 @@ export function useMdtReview(props: Input) {
     clear()
   })
 
-  // 写操作串行执行。任何一项提交均以提交前的版本为准，只用服务端复验后的整稿替换。
-  async function submit(request: (d: MdtDraft) => Promise<MdtDraft>) {
+  async function submit(request: (d: MdtDraft) => Promise<MdtDraft>, forceOpinionSync = false) {
     const d = draft.value
     if (!d || d.history_only || busy.value || conflict.value || !current()) return
     const ticket = generation
@@ -205,7 +233,9 @@ export function useMdtReview(props: Input) {
         clear(denied)
         return
       }
+      const preserveLocal = !forceOpinionSync && opinionDirty.value
       draft.value = result
+      syncOpinionFromDraft(result, { force: forceOpinionSync, preserveLocal })
       comparison.value = undefined
       close()
     } catch (e) {
@@ -224,45 +254,86 @@ export function useMdtReview(props: Input) {
     input.value = block.text
     dialog.value = 'edit'
   }
+
   function patch(block: MdtBlock, action: MdtBlockAction) {
     if (!editable.value) return
     const rules = draft.value?.block_actions[block.block_id]
-    if (
-      action.action === 'confirm' &&
-      (block.verification_issues.includes('directive_unverified') ||
-        !rules?.confirmable_issues.includes(action.issue))
-    )
-      return
     if (action.action === 'delete' && !rules?.can_delete) return
     return submit((d) =>
       patchMdtBlock(props.caseRef, d.material_id, d.revision, block.block_id, action),
     )
   }
-  function confirmIssue(block: MdtBlock, issue: string) {
-    return patch(block, { action: 'confirm', issue })
-  }
-  function acknowledge(id: string) {
-    if (editable.value && id)
-      return submit((d) => acknowledgeMdtAlert(props.caseRef, d.material_id, d.revision, id))
-    return undefined
-  }
-  function confirmSection(sectionId: string) {
-    if (!editable.value || !sectionId) return undefined
-    const action = draft.value?.section_actions?.[sectionId]
-    if (!action?.can_confirm || !action.pending_block_ids.length) return undefined
-    return submit((d) =>
-      confirmMdtSection(
-        props.caseRef,
-        d.material_id,
-        d.revision,
-        sectionId,
-        action.pending_block_ids,
-      ),
+
+  function saveOpinion(text = opinionText.value) {
+    if (!editable.value) return undefined
+    opinionText.value = text
+    return submit(
+      (d) =>
+        patchMdtBlock(props.caseRef, d.material_id, d.revision, MDT_OPINION_BLOCK_ID, {
+          action: 'edit',
+          text: text.trim(),
+        }),
+      true,
     )
   }
+
+  async function signWithAutoSaveOpinion() {
+    const initial = draft.value
+    if (!initial || initial.history_only || busy.value || conflict.value || signReason.value || !current()) {
+      return
+    }
+    const ticket = generation
+    busy.value = true
+    error.value = ''
+    let active = initial
+    let savedOpinionNow = false
+    try {
+      const pendingText = opinionText.value.trim()
+      const currentServerText = (active.content_json.mdt_opinion?.text ?? '').trim()
+      if (pendingText !== currentServerText) {
+        const saved = await patchMdtBlock(
+          props.caseRef,
+          active.material_id,
+          active.revision,
+          MDT_OPINION_BLOCK_ID,
+          { action: 'edit', text: pendingText },
+        )
+        if (!current(ticket)) return
+        if (saved.material_id !== active.material_id || !saved.review_enabled) {
+          clear(denied)
+          return
+        }
+        active = saved
+        draft.value = saved
+        syncOpinionFromDraft(saved, { force: true })
+        savedOpinionNow = true
+      }
+      const signed = await reviewMdt(props.caseRef, active.material_id, active.revision)
+      if (!current(ticket)) return
+      if (signed.material_id !== active.material_id || !signed.review_enabled) {
+        clear(denied)
+        return
+      }
+      draft.value = signed
+      syncOpinionFromDraft(signed, { force: true })
+      comparison.value = undefined
+      close()
+    } catch (e) {
+      if (!current(ticket) || forbidden(e)) return
+      if (e instanceof MdtPrepareError && e.status === 409) {
+        conflict.value = true
+      } else {
+        error.value = savedOpinionNow
+          ? '讨论意见已保存，但整篇签署未完成，请核对后重试。'
+          : '讨论意见保存失败，整篇签署已中止，请核对后重试。'
+      }
+    } finally {
+      if (ticket === generation) busy.value = false
+    }
+  }
+
   function commit() {
-    if (dialog.value === 'sign' && !signReason.value)
-      return submit((d) => reviewMdt(props.caseRef, d.material_id, d.revision))
+    if (dialog.value === 'sign' && !signReason.value) return signWithAutoSaveOpinion()
     if (dialog.value === 'archive' && canArchive.value)
       return submit((d) => archiveMdt(props.caseRef, d.material_id, d.revision))
     if (!editing.value) return
@@ -273,7 +344,6 @@ export function useMdtReview(props: Input) {
     return undefined
   }
 
-  // 原文与回放分别按需读取，关闭即释放。引用对象同时作为请求令牌，防止重开时迟到回填。
   async function readEvidence(ids = factIds) {
     if (!canEvidence.value || !ids.length || !current()) return
     factIds = ids
@@ -296,6 +366,7 @@ export function useMdtReview(props: Input) {
           e instanceof MdtPrepareError && e.status === 404 ? {} : { error: '原文读取失败。' }
     }
   }
+
   async function readComparison(open: boolean) {
     if (!open) {
       comparison.value = undefined
@@ -316,6 +387,7 @@ export function useMdtReview(props: Input) {
           e instanceof MdtPrepareError && e.status === 404 ? {} : { error: '会诊意见读取失败。' }
     }
   }
+
   return {
     current,
     forbidden,
@@ -328,21 +400,22 @@ export function useMdtReview(props: Input) {
     dialog,
     editing,
     input,
+    opinionText,
+    opinionDirty,
     evidence,
     comparison,
     editable,
     signReason,
     canArchive,
-    canRegenerate,
     canEvidence,
     canCompare,
+    canRegenerate,
     canDelete,
     close,
     load,
     edit,
-    confirmIssue,
-    confirmSection,
-    acknowledge,
+    setOpinionText,
+    saveOpinion,
     commit,
     readEvidence,
     readComparison,

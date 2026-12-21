@@ -72,6 +72,7 @@ class PreparedCase(BaseModel):
     anchors: list[AnchorCandidate]
     selected: SelectedScope
     source_content_hash: str
+    legacy_source_content_hash: str = Field(default="", exclude=True)
     availability: dict[str, Availability]
     estimated_counts: PlanCounts
     consultation_requests: list[ConsultationRequest] = Field(default_factory=list)
@@ -146,7 +147,7 @@ class ReviewRevision(BaseModel):
 
 class BlockAction(ReviewRevision):
     action: Literal["edit", "delete", "confirm"]
-    text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)] | None = (
+    text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=0, max_length=4000)] | None = (
         None
     )
     issue: (

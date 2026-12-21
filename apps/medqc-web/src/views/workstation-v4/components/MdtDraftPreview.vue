@@ -1,64 +1,46 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { doctorStatus } from './mdtVerificationLabels'
 import type { MdtBlock, MdtDraft } from '@/services/mdt-material-service'
 import { formatPaddedQcTaskDateTime } from '../utils/qcTaskTime'
 
 const props = defineProps<{ draft: MdtDraft }>()
 const content = computed(() => props.draft.content_json)
-const notes: Record<string, string> = {
-  citation_unverified: '引文待核',
-  number_unverified: '数值待核',
-  wording_unverified: '措辞待核',
-  directive_unverified: '指令待核',
-}
 type Line = { label?: string; block: MdtBlock } | { label: string; block?: undefined }
-const lines = (items: MdtBlock[]): Line[] => items.map((block) => ({ block }))
-// 按服务端顺序逐块展示，不重算待确认状态，不删减诊断或讨论依据。
+const lines = (items: MdtBlock[] | undefined): Line[] => (items || []).map((block) => ({ block }))
+
 const sections = computed(() => {
   const d = content.value
   const groups: Array<{ title: string; rows: Line[]; part?: string }> = [
-    { title: '一句话病情', rows: lines([d.title]), part: 'cover' },
-    { title: '1 · 病情概要', rows: lines(d.summary) },
-    { title: '2 · 诊疗经过', rows: lines(d.course) },
-    { title: '3 · 关键检查检验', rows: lines(d.key_findings), part: 'reports' },
+    { title: '一、患者基本情况', rows: lines(d.diagnoses), part: 'basic' },
+    { title: '二、AI 病情摘要', rows: lines([d.title, ...(d.summary || [])]), part: 'cover' },
+    { title: '三、AI 诊疗经过', rows: lines(d.course) },
     {
-      title: '3a · 数据异常提示',
-      rows: d.data_alerts.map((block) => ({
-        block,
-        label: block.is_error ? '疑为记录错误' : '病情变化',
-      })),
-    },
-    { title: '4 · 诊断与鉴别', rows: lines(d.diagnoses) },
-    { title: '5 · 当前治疗与反应', rows: lines(d.treatment), part: 'orders' },
-    { title: '6 · 既往会诊意见', rows: lines(d.prior_consults) },
-    {
-      title: '7 · 难点与拟讨论问题',
+      title: '四、当前主要问题及 MDT 讨论重点',
       rows: [
-        ...d.issues.flatMap((issue) => [
+        ...(d.issues || []).flatMap((issue) => [
           {
             label: [
-              issue.point_index + '．' + d.discussion_points[issue.point_index - 1].text,
-              ...issue.ask_departments,
-            ].join(' · '),
+              issue.point_index + '．' + (d.discussion_points?.[issue.point_index - 1]?.text || ''),
+              ...(issue.ask_departments || []),
+            ]
+              .filter(Boolean)
+              .join(' · '),
             block: issue.conflict,
           },
           ...lines(issue.evidence),
         ]),
-        ...d.extra_hints.map((block) => ({ block, label: 'AI 提示 · 可能还需讨论' })),
+        ...(d.extra_hints || []).map((block) => ({ block, label: 'AI 补充待讨论问题' })),
+        ...(d.dept_focus || []).flatMap<Line>((group) =>
+          group.items?.length
+            ? group.items.map((block) => ({ label: [group.dept, block.check].join(' · '), block }))
+            : [{ label: [group.dept, group.empty_reason || '相关证据见原始临床资料'].join(' · ') }],
+        ),
       ],
     },
+    { title: '五、原始临床资料', rows: lines(d.key_findings), part: 'raw' },
     {
-      title: '7a · 用药风险提示',
-      rows: d.rule_hints.map((block) => ({ block, label: block.applicable ? '需关注' : '不适用' })),
-    },
-    {
-      title: '8 · 各科关注点',
-      rows: d.dept_focus.flatMap<Line>((group) =>
-        group.items.length
-          ? group.items.map((block) => ({ label: [group.dept, block.check].join(' · '), block }))
-          : [{ label: [group.dept, group.empty_reason || '未列出专科要点'].join(' · ') }],
-      ),
+      title: '六、MDT 讨论意见',
+      rows: d.mdt_opinion?.text ? [{ block: d.mdt_opinion }] : [],
     },
   ]
   return groups
@@ -70,9 +52,7 @@ const sections = computed(() => {
     aria-label="只读草稿"
   >
     <div class="mq-soft mdt-notice">
-      <strong>AI 辅助生成，以原始病历为准，待审核</strong>
-      <span>待确认 {{ draft.stats_json.pending_count }} 句 · 未阅异常
-        {{ draft.stats_json.unread_alerts }} 项</span>
+      <strong>AI 根据现有病历资料整理，仅供 MDT 讨论参考，请结合原始资料审核确认。</strong>
       <p
         v-if="draft.source_outdated"
         class="mdt-warning"
@@ -93,48 +73,27 @@ const sections = computed(() => {
       class="mdt-block mdt-clue"
     >
       <h3>{{ section.title }}</h3>
+      <template v-if="section.part === 'basic' && content.raw_diagnoses?.length">
+        <p
+          v-for="(dx, idx) in content.raw_diagnoses"
+          :key="idx"
+        >
+          {{ dx.diagnosis_type }}（{{ dx.diagnosis_source }}）· {{ dx.diagnosis_name }}
+        </p>
+      </template>
       <div
         v-for="{ block, label } in section.rows"
         :key="block?.block_id || label"
       >
         <strong v-if="label">{{ label }}</strong>
         <p v-if="block">
-          <small v-if="block.source">{{ block.source }} · </small>
-          <small v-if="block.inferred">AI 归纳 · </small>{{ block.text }}
-          <span
-            v-if="doctorStatus[block.verification_status]"
-            class="mq-status"
-          >{{ doctorStatus[block.verification_status] }}</span>
-          <span
-            v-else-if="notes[block.verification_status]"
-            class="mq-status mq-status--warning"
-          >{{ notes[block.verification_status] }}</span>
-        </p>
-        <p
-          v-for="note in block?.verification_notes"
-          :key="note"
-          class="mdt-warning"
-        >
-          {{ note }}
+          {{ block.text }}
         </p>
       </div>
-      <p
-        v-if="!section.rows.length"
-        class="mq-field__hint"
-      >
-        本稿未列出相关条目。
-      </p>
       <template v-if="section.part === 'cover'">
         <p>拟请科室 · {{ content.departments.join('、') || '未指定' }}</p>
-        <p
-          v-for="(question, index) in content.discussion_points"
-          :key="index"
-        >
-          讨论点 {{ index + 1 }} · {{ question.text }}
-        </p>
       </template>
-      <template v-if="section.part === 'reports'">
-        <small v-if="content.exams.length || content.labs.length">以下直接取自检查、检验系统，未经模型改写。</small>
+      <template v-if="section.part === 'raw'">
         <p
           v-for="exam in content.exams"
           :key="exam.fact_id"
@@ -153,6 +112,7 @@ const sections = computed(() => {
             <thead>
               <tr>
                 <th>报告时间</th>
+                <th>标本</th>
                 <th>项目</th>
                 <th>结果</th>
                 <th>单位</th>
@@ -162,10 +122,11 @@ const sections = computed(() => {
             </thead>
             <tbody>
               <tr
-                v-for="lab in content.labs"
+                v-for="lab in content.labs.slice(0, 30)"
                 :key="lab.fact_id"
               >
                 <td>{{ formatPaddedQcTaskDateTime(lab.report_time) }}</td>
+                <td>{{ lab.specimen || '未注明' }}</td>
                 <td>{{ lab.item_name || lab.item_code }}</td>
                 <td>{{ lab.value }}</td>
                 <td>{{ lab.unit }}</td>
@@ -176,21 +137,6 @@ const sections = computed(() => {
           </table>
         </div>
       </template>
-      <template v-if="section.part === 'orders' && content.orders.length">
-        <strong>在用长期医嘱</strong>
-        <p
-          v-for="order in content.orders"
-          :key="order.fact_id"
-        >
-          {{ formatPaddedQcTaskDateTime(order.prescribed_datetime) }} · {{ order.drug_name }}
-          {{ order.dose }} {{ order.unit }} {{ order.route }} {{ order.frequency }}
-        </p>
-      </template>
-    </section>
-    <section class="mdt-block mdt-clue">
-      <h3>9 · 资料缺口</h3>
-      <p>质控缺口 · {{ content.gaps.qc.join('、') || '本稿未列出' }}</p>
-      <p>科室清单 · {{ content.gaps.department_checklist.join('、') || '本稿未列出' }}</p>
     </section>
   </article>
 </template>

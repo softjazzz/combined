@@ -38,15 +38,22 @@ class CaseContext:
     nominations: dict
     privacy: IdentityScope | None
     staff_names: tuple[str, ...] = ()
+    registration: dict | None = None
 
 
 def discharged_live(ctx: CaseContext) -> bool:
     return ctx.snapshot.mode == "live" and ctx.snapshot.discharge_time is not None
 
 
-def source_outdated(ctx: CaseContext, saved_hash: str) -> bool:
+def source_outdated(ctx: CaseContext, saved_hash: str, *, legacy_ok: bool = False) -> bool:
     # 出院不一定改变截止前的取材指纹，但原实时稿已失去继续编辑和签署的资格。
-    return discharged_live(ctx) or ctx.prepared.source_content_hash != saved_hash
+    if discharged_live(ctx):
+        return True
+    if ctx.prepared.source_content_hash == saved_hash:
+        return False
+    if legacy_ok and ctx.prepared.legacy_source_content_hash and ctx.prepared.legacy_source_content_hash == saved_hash:
+        return False
+    return True
 
 
 def _staff_names(documents):
@@ -110,7 +117,16 @@ def read_case(
                 )
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from None
-            sources = load_sources(**case, admission_time=snap.admission_time, cutoff_time=snap.cutoff_time)
+            allowed_doc_ids = {
+                key for doc in snap.documents for key in (doc.get("document_id"), *(doc.get("aliases") or ())) if key
+            }
+            sources = load_sources(
+                **case,
+                admission_time=snap.admission_time,
+                cutoff_time=snap.cutoff_time,
+                discharge_time=snap.discharge_time,
+                allowed_doc_ids=allowed_doc_ids,
+            )
             if for_model or for_export:
                 values = collect_case_identity_values(
                     patient_id=key[1],
@@ -135,6 +151,20 @@ def read_case(
                 name: [{"id": item[id_key], "text": item["text"]} for item in nominations[name]]
                 for name, id_key in (("rules", "rule_id"), ("anomalies", "alert_id"))
             }
+        safe_reg = {
+            k: registration.get(k)
+            for k in (
+                "sex",
+                "age_year",
+                "age_month",
+                "age",
+                "admission_dept_name",
+                "discharge_dept_name",
+                "admission_datetime",
+                "discharge_datetime",
+            )
+            if registration.get(k) not in (None, "")
+        }
         return CaseContext(
             prepared,
             snap,
@@ -142,6 +172,7 @@ def read_case(
             nominations,
             privacy,
             _staff_names(payload["documents"]) if (for_model or for_export) else (),
+            safe_reg,
         )
     except (HTTPException, PrivacyBlocked):
         raise

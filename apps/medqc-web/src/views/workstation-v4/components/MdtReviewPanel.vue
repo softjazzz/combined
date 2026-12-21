@@ -1,10 +1,8 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import type { MdtBlock, MdtComparison, MdtDraft } from '@/services/mdt-material-service'
+import { computed, ref } from 'vue'
+import type { MdtComparison, MdtDraft } from '@/services/mdt-material-service'
 import { formatPaddedQcTaskDateTime } from '../utils/qcTaskTime'
-import { mdtIssueLabels, type mdtSections } from './MdtMaterialBody.vue'
-
-type RiskFilter = 'all' | 'hard' | 'verify' | 'routine'
+import type { RawPanelKey, mdtSections } from './MdtMaterialBody.vue'
 
 const props = defineProps<{
   draft: MdtDraft
@@ -15,237 +13,119 @@ const props = defineProps<{
   comparison?: { loading?: boolean; error?: string; data?: MdtComparison }
 }>()
 const emit = defineEmits<{
-  locate: [section: string, blockId?: string]
+  locate: [section: string, blockId?: string, rawPanel?: RawPanelKey]
   compare: [open: boolean]
 }>()
-const queue = ref<HTMLElement>()
-const filter = ref<RiskFilter>('all')
-const stats = computed(() => props.draft.stats_json)
-const gaps = computed(() => props.draft.content_json.gaps)
+const panelRoot = ref<HTMLElement>()
+const content = computed(() => props.draft.content_json)
+const gaps = computed(() => content.value.gaps || { qc: [], department_checklist: [] })
 
-function classifyRisk(block: MdtBlock, isAlert = false): Exclude<RiskFilter, 'all'> {
-  if (
-    isAlert ||
-    block.review_status === 'hard_conflict' ||
-    block.verification_issues?.includes('directive_unverified')
-  ) {
-    return 'hard'
-  }
-  if (
-    block.review_status === 'evidence_stale' ||
-    block.verification_issues?.some(
-      (code) => code === 'citation_unverified' || code === 'number_unverified',
-    )
-  ) {
-    return 'verify'
-  }
-  return 'routine'
-}
-
-const items = computed(() => {
-  const list = props.sections.flatMap((section) =>
-    section.blocks
-      .filter((block) => block.verification_issues?.length)
-      .map((block) => ({
-        section: section.id,
-        block,
-        risk: classifyRisk(block, false),
-        label: block.verification_issues.map((key) => mdtIssueLabels[key] || '待确认').join(' · '),
-      })),
-  )
-  for (const block of props.draft.content_json.data_alerts) {
-    if (block.is_error && !block.acknowledged) {
-      list.push({ section: '3a', block, risk: 'hard', label: '未阅 · 疑为记录错误' })
-    }
-  }
-  return list
+const rawShortcuts = computed(() => {
+  const c = content.value
+  const avail = c.source_availability || {}
+  return [
+    {
+      section: '1',
+      label: '原始诊断记录',
+      count: `${(c.raw_diagnoses || []).length || (c.diagnoses || []).length} 条`,
+      rawPanel: undefined as RawPanelKey | undefined,
+    },
+    {
+      section: '5',
+      label: '检验结果与趋势',
+      count: avail.lab === 'missing' ? '未接入' : `${(c.labs || []).length} 条`,
+      rawPanel: 'labs' as RawPanelKey,
+    },
+    {
+      section: '5',
+      label: '影像与病理报告',
+      count: avail.exam === 'missing' ? '未接入' : `${(c.exams || []).length} 份`,
+      rawPanel: 'exams' as RawPanelKey,
+    },
+    {
+      section: '5',
+      label: '手术与操作记录',
+      count: `${(c.surgeries || []).length} 份`,
+      rawPanel: 'surgeries' as RawPanelKey,
+    },
+    {
+      section: '5',
+      label: '长期用药医嘱',
+      count:
+        avail.drug_order === 'missing'
+          ? '未接入'
+          : `在用 ${(c.orders || []).length} · 已停 ${(c.stopped_orders || []).length}`,
+      rawPanel: 'orders' as RawPanelKey,
+    },
+    {
+      section: '5',
+      label: '既往会诊记录',
+      count: `${(c.raw_consultations || []).length || (c.prior_consults || []).length} 条`,
+      rawPanel: 'consults' as RawPanelKey,
+    },
+  ]
 })
 
-const riskCounts = computed(() => ({
-  all: items.value.length,
-  hard: items.value.filter((i) => i.risk === 'hard').length,
-  verify: items.value.filter((i) => i.risk === 'verify').length,
-  routine: items.value.filter((i) => i.risk === 'routine').length,
-}))
-
-const filterTabs = computed(() => [
-  { key: 'all' as const, label: '全部', count: riskCounts.value.all },
-  { key: 'hard' as const, label: '冲突异常', count: riskCounts.value.hard },
-  { key: 'verify' as const, label: '证据待核', count: riskCounts.value.verify },
-  { key: 'routine' as const, label: '常规待审', count: riskCounts.value.routine },
-])
-
-const visibleItems = computed(() =>
-  filter.value === 'all' ? items.value : items.value.filter((item) => item.risk === filter.value),
-)
-
-watch(
-  () => props.draft.material_id,
-  () => {
-    filter.value = 'all'
-  },
-)
-
-let origin: HTMLElement | undefined
-function locate(event: MouseEvent, section: string, blockId?: string) {
-  origin = event.currentTarget as HTMLElement
-  emit('locate', section, blockId)
-}
-function locateNext() {
-  const list = visibleItems.value
-  if (!list.length) return
-  const currentIdx = props.activeBlockId
-    ? list.findIndex((item) => item.block.block_id === props.activeBlockId)
-    : -1
-  const next = list[(currentIdx + 1) % list.length]
-  emit('locate', next.section, next.block.block_id)
-}
-function prioritizeRisk(risk: Exclude<RiskFilter, 'all'>) {
-  filter.value = risk
-  const first = items.value.find((item) => item.risk === risk)
-  if (first) emit('locate', first.section, first.block.block_id)
-}
 function focusQueue() {
-  const target = origin?.isConnected ? origin : queue.value
-  target?.focus({ preventScroll: true })
-  target?.scrollIntoView?.({ block: 'nearest' })
+  panelRoot.value?.focus({ preventScroll: true })
+  panelRoot.value?.scrollIntoView?.({ block: 'nearest' })
 }
 defineExpose({ focusQueue })
 </script>
 
 <template>
   <aside
-    aria-label="审核栏"
+    ref="panelRoot"
+    aria-label="原始资料与签署辅助栏"
     class="review-panel"
+    tabindex="-1"
   >
-    <section
-      ref="queue"
-      class="mq-card panel-card panel-progress"
-      tabindex="-1"
-      aria-label="核查清单"
-    >
+    <section class="mq-card panel-card">
       <div class="panel-head">
-        <h2>审核进度</h2>
-        <button
-          v-if="visibleItems.length"
-          type="button"
-          class="panel-next-btn"
-          data-testid="mdt-locate-next"
-          @click="locateNext"
-        >
-          下一项 ›
-        </button>
-      </div>
-      <progress
-        v-if="stats.total_blocks"
-        :value="stats.total_blocks - stats.pending_count"
-        :max="stats.total_blocks"
-        aria-label="无需待确认的句数"
-      />
-      <div
-        class="review-figures"
-        aria-live="polite"
-      >
-        <span :class="{ attention: stats.pending_count }">待确认 {{ stats.pending_count }}／{{ stats.total_blocks }} 句</span>
-        <span :class="{ 'attention--danger': stats.unread_alerts }">未阅异常 {{ stats.unread_alerts }} 项</span>
-      </div>
-      <div
-        v-if="items.length"
-        class="risk-breakdown"
-      >
-        <button
-          v-if="riskCounts.hard"
-          type="button"
-          class="risk-pill risk-pill--hard"
-          data-testid="mdt-risk-jump-hard"
-          title="筛选并优先定位冲突/异常项"
-          @click="prioritizeRisk('hard')"
-        >
-          冲突/异常 {{ riskCounts.hard }}
-        </button>
-        <button
-          v-if="riskCounts.verify"
-          type="button"
-          class="risk-pill risk-pill--verify"
-          data-testid="mdt-risk-jump-verify"
-          title="筛选并定位证据待核项"
-          @click="prioritizeRisk('verify')"
-        >
-          证据待核 {{ riskCounts.verify }}
-        </button>
-        <button
-          v-if="riskCounts.routine"
-          type="button"
-          class="risk-pill risk-pill--routine"
-          data-testid="mdt-risk-jump-routine"
-          title="筛选常规待审项"
-          @click="prioritizeRisk('routine')"
-        >
-          常规待审 {{ riskCounts.routine }}
-        </button>
+        <h2>整篇审阅与签署</h2>
       </div>
       <p v-if="draft.first_signed_at">
         首签 · {{ formatPaddedQcTaskDateTime(draft.first_signed_at) }}
       </p>
       <p v-if="draft.reviewed_at">
-        已审核 · {{ formatPaddedQcTaskDateTime(draft.reviewed_at) }}
+        已签署 · {{ formatPaddedQcTaskDateTime(draft.reviewed_at) }}
       </p>
-      <p>{{ signReason || '请核对本版材料后签署。' }}</p>
+      <p>{{ signReason || '请结合原始资料审阅材料，可直接编辑正文与讨论意见，确认无误后整篇签署。' }}</p>
       <p v-if="draft.pending_director && !draft.history_only">
         首签后正文已锁定，须由另一位获授权科主任复签。
       </p>
+      <button
+        type="button"
+        class="gap-link"
+        data-testid="mdt-jump-opinion"
+        @click="emit('locate', '6')"
+      >
+        前往第 06 部分填写 MDT 讨论意见 ›
+      </button>
     </section>
+
     <section
-      v-if="items.length"
-      class="mq-card panel-card panel-queue-card"
+      class="mq-card panel-card"
+      aria-label="原始临床资料速览"
     >
       <div class="panel-head">
-        <h2>核查清单</h2>
-        <span class="panel-count">{{ visibleItems.length }} 项</span>
+        <h2>原始临床资料速览</h2>
       </div>
-      <div
-        class="filter-tabs"
-        role="tablist"
-        aria-label="按风险筛选核查项"
-      >
+      <div class="raw-shortcut-list">
         <button
-          v-for="tab in filterTabs"
-          :key="tab.key"
+          v-for="item in rawShortcuts"
+          :key="item.label"
           type="button"
-          role="tab"
-          class="filter-tab"
-          :class="{ 'is-active': filter === tab.key }"
-          :aria-selected="filter === tab.key"
-          :disabled="tab.key !== 'all' && tab.count === 0"
-          @click="filter = tab.key"
+          class="raw-shortcut-row"
+          :data-testid="`mdt-shortcut-${item.rawPanel || 'diagnoses'}`"
+          @click="emit('locate', item.section, undefined, item.rawPanel)"
         >
-          {{ tab.label }}<span>{{ tab.count }}</span>
+          <span>{{ item.label }}</span>
+          <strong class="mq-mono">{{ item.count }}</strong>
         </button>
-      </div>
-      <div class="queue-list">
-        <button
-          v-for="(item, index) in visibleItems"
-          :key="item.block.block_id + index"
-          type="button"
-          class="review-row"
-          :class="[`review-row--${item.risk}`, { 'is-active': activeBlockId === item.block.block_id }]"
-          data-testid="mdt-review-item"
-          @click="locate($event, item.section, item.block.block_id)"
-        >
-          <span class="review-figures">
-            <strong :class="`risk-label--${item.risk}`">{{ item.label }}</strong>
-            <span class="section-tag">第 {{ item.section }} 节</span>
-          </span>
-          <span class="excerpt">{{ item.block.text }}</span>
-        </button>
-        <p
-          v-if="!visibleItems.length"
-          class="queue-empty"
-        >
-          当前筛选下暂无待核查项。
-        </p>
       </div>
     </section>
+
     <section
       v-if="canCompare"
       class="mq-card panel-card"
@@ -290,23 +170,27 @@ defineExpose({ focusQueue })
         </p>
       </template>
     </section>
+
     <section
-      v-if="gaps.qc.length || gaps.department_checklist.length"
+      v-if="gaps.qc.length || gaps.department_checklist.length || content.warnings?.length"
       class="mq-card panel-card"
     >
-      <h2>资料缺口</h2>
+      <h2>资料与来源提示</h2>
+      <p v-if="content.warnings?.length">
+        系统/取材提示 · {{ content.warnings.length }} 项
+      </p>
       <p v-if="gaps.qc.length">
-        质控缺口 · {{ gaps.qc.length }} 项
+        质控提示 · {{ gaps.qc.length }} 项
       </p>
       <p v-if="gaps.department_checklist.length">
-        科室清单未见 · {{ gaps.department_checklist.length }} 项
+        未见项提示 · {{ gaps.department_checklist.length }} 项
       </p>
       <button
         type="button"
         class="gap-link"
-        @click="locate($event, '9')"
+        @click="emit('locate', '5', undefined, 'gaps')"
       >
-        查看第 9 节
+        查看原始资料提示 ›
       </button>
     </section>
   </aside>

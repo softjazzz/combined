@@ -131,6 +131,7 @@ async def _generate(queue: JobQueue, lease: Lease):
             progress=progress,
             stats=info,
             staff_names=ctx.staff_names,
+            registration=ctx.registration,
         )
         result["evidence_json"]["segments"] = bundle.segments
         result["stats_json"].update(downgraded=bundle.downgraded, cache_hits=bundle.cache_hits)

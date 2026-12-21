@@ -123,7 +123,6 @@ it('审核读写仅携带三键、来源和当前动作，版本冲突保留 409
     getMdtComparison,
     getMdtEvidence,
     patchMdtBlock,
-    acknowledgeMdtAlert,
     reviewMdt,
     archiveMdt,
   } = await import('@/services/mdt-material-service')
@@ -146,10 +145,13 @@ it('审核读写仅携带三键、来源和当前动作，版本冲突保留 409
     await getMdtEvidence(patient, 'M-1', ['A1', 'F1'])
     await getMdtComparison(patient, 'M-1')
     await patchMdtBlock(patient, 'M-1', 1, 'b-1', {
-      action: 'confirm',
-      issue: 'citation_unverified',
+      action: 'edit',
+      text: '医生修改后的内容',
     })
-    await acknowledgeMdtAlert(patient, 'M-1', 2, 'A1')
+    await patchMdtBlock(patient, 'M-1', 2, 'b-opinion-1', {
+      action: 'edit',
+      text: '多学科讨论结论',
+    })
     await reviewMdt(patient, 'M-1', 3)
     await expect(archiveMdt(patient, 'M-1', 4)).rejects.toMatchObject({
       status: 409,
@@ -163,9 +165,14 @@ it('审核读写仅携带三键、来源和当前动作，版本冲突保留 409
         'patch',
         base + 'blocks/b-1',
         patient,
-        { revision: 1, action: 'confirm', issue: 'citation_unverified' },
+        { revision: 1, action: 'edit', text: '医生修改后的内容' },
       ],
-      ['post', base + 'alerts/acknowledge', patient, { revision: 2, alert_id: 'A1' }],
+      [
+        'patch',
+        base + 'blocks/b-opinion-1',
+        patient,
+        { revision: 2, action: 'edit', text: '多学科讨论结论' },
+      ],
       ['post', base + 'review', patient, { revision: 3 }],
       ['post', base + 'archive', patient, { revision: 4 }],
     ])
@@ -284,42 +291,10 @@ it('导出拦截空内容、错误类型、伪装文件和无效 UTF-8，冲突�
   }
 })
 
-it('按节确认接口携带临床来源、三键与服务端待审句块列表', async () => {
-  const { apiClient } = await import('@/services/apiService')
-  const { confirmMdtSection } = await import('@/services/mdt-material-service')
-  const original = apiClient.defaults.adapter
-  try {
-    const calls: unknown[] = []
-    apiClient.defaults.adapter = async (config) => {
-      calls.push([
-        config.method?.toUpperCase(),
-        config.url,
-        config.headers.get('X-Clinical-Source'),
-        config.params,
-        JSON.parse(config.data),
-      ])
-      return {
-        config,
-        headers: {},
-        status: 200,
-        statusText: 'OK',
-        data: { success: true, data: { material_id: 'M-1', revision: 4, review_enabled: true } },
-      }
-    }
-    const result = await confirmMdtSection(patient, 'M-1', 3, '1', ['b-s1'])
-    expect(result.revision).toBe(4)
-    expect(calls).toEqual([
-      [
-        'POST',
-        '/api/v1/mdt-materials/M-1/sections/confirm',
-        'independent_cdm',
-        patient,
-        { revision: 3, section: '1', block_ids: ['b-s1'] },
-      ],
-    ])
-  } finally {
-    apiClient.defaults.adapter = original
-  }
+it('MDT-SIMPLIFY-03：服务层已移除逐节确认和逐句确认接口，仅保留编辑/删除/整篇签署', async () => {
+  const svc = await import('@/services/mdt-material-service')
+  expect('confirmMdtSection' in svc).toBe(false)
+  expect('acknowledgeMdtAlert' in svc).toBe(false)
 })
 
 it('getMdtEvidence 在超过 64 条或 1024 字符上限时自动分批请求并按原序合并', async () => {

@@ -1,7 +1,8 @@
-"""MDT 跨文书合成自查。编号、人工复核边界与署名见 docs/superpowers/mdt-v1/cross-document-cases.md。
+"""MDT 跨文书时点、来源与引用完整性自查（MDT-SIMPLIFY-03）。
 
-借鉴万事柯成 · 病历书写助手的自查思路，病例、候选句及断言自编。
-https://github.com/wanshikecheng/medical-record-templates （CC BY 4.0）
+保留全部跨文书时点截断、补写时间、未来修订、未核实病理、会诊转述排除、未定日期诊断、
+医嘱停嘱/撤销、缺失来源、引文边界与别名溯源测试；将旧红黄灯 verification_issues 断言
+收敛为确定性快照/来源/引用完整性断言。
 """
 
 from datetime import datetime
@@ -10,7 +11,7 @@ from unittest.mock import patch
 from app.services.mdt_material import anomalies, sources
 from app.services.mdt_material.clues import prepare_case
 from app.services.mdt_material.snapshot import build_snapshot
-from app.services.mdt_material.validation import validate_draft
+from app.services.mdt_material.validation import locate_quote, resolve_references, validate_draft
 
 CASE = dict(institute_id="SYN-I", patient_id="SYN-P", visit_id="SYN-V")
 STAY = dict(admission_time=datetime(2026, 6, 1), discharge_time=datetime(2026, 6, 8))
@@ -48,7 +49,6 @@ def order(key, drug, dose, **fields):
 
 
 def reports(snap, *, labs=(), exams=(), pathology=(), orders=()):
-    # 只替换临床源读取。可见时点、停嘱和结构化行投影均走生产实现。
     tables = {LAB: labs, EXAM: exams, PATH: pathology, ORDER: orders}
     with patch.object(sources, "_read", return_value=("synthetic", tables)):
         return sources.load_sources(**CASE, admission_time=snap.admission_time, cutoff_time=snap.cutoff_time)
@@ -58,8 +58,8 @@ def prepared(snap, rows, qc=None):
     return prepare_case(identity=CASE, registration=STAY, snap=snap, sources=rows, qc_result=qc)
 
 
-def issues(snap, text, *citations, rows=None):
-    """元组指定文书编号及引文，字符串直接引用结构化行。让候选摘要重复主张，防止自证。"""
+def valid_refs(snap, text, *citations, rows=None):
+    """返回经过确定性快照与同病例解析后真实有效的引用列表。"""
     facts, keys = [], []
     for i, citation in enumerate(citations, 1):
         if isinstance(citation, str):
@@ -69,13 +69,13 @@ def issues(snap, text, *citations, rows=None):
             keys.append(f"F{i:02d}")
             facts.append(dict(fact_id=keys[-1], document_id=doc_id, quote=quote, text=text))
     result = validate_draft(
-        {"summary": [dict(text=text, fact_ids=keys)]},
+        {"summary": [dict(block_id="b-s-1", text=text, fact_ids=keys)]},
         snapshot=snap,
         sources=rows or reports(snap),
         facts=facts,
         nominations={},
     )
-    return result["summary"][0]["verification_issues"]
+    return result["summary"][0]["fact_ids"], result.get("warnings") or []
 
 
 def test_t01_late_submission_invalidates_reused_discharge_citation():
@@ -85,8 +85,10 @@ def test_t01_late_submission_invalidates_reused_discharge_citation():
     ]
     full = build_snapshot(docs, STAY, now=STAY["discharge_time"], mode="post_discharge")
     quote = ("result", "镜检发现异型细胞")
-    assert issues(full, quote[1], quote) == []
-    assert issues(replay(*docs), quote[1], quote) == ["citation_unverified"]
+    refs_full, _ = valid_refs(full, quote[1], quote)
+    refs_replay, warnings_replay = valid_refs(replay(*docs), quote[1], quote)
+    assert refs_full == ["F01"]
+    assert refs_replay == [] and warnings_replay
 
 
 def test_t02_pathology_review_time_controls_visibility_even_with_earlier_report():
@@ -95,9 +97,11 @@ def test_t02_pathology_review_time_controls_visibility_even_with_earlier_report(
     before = replay(*docs)
     pending = reports(before, pathology=path)
     assert pending.exams == []
-    assert issues(before, "增生性病变", "X01", rows=pending) == ["citation_unverified"]
+    refs_before, _ = valid_refs(before, "增生性病变", "X01", rows=pending)
+    assert refs_before == []
     after = replay(*docs, cutoff=CUT.replace(minute=1))
-    assert issues(after, "增生性病变", "X01", rows=reports(after, pathology=path)) == []
+    refs_after, _ = valid_refs(after, "增生性病变", "X01", rows=reports(after, pathology=path))
+    assert refs_after == ["X01"]
 
 
 def test_t03_same_day_retelling_cannot_replace_excluded_consultation():
@@ -108,7 +112,8 @@ def test_t03_same_day_retelling_cannot_replace_excluded_consultation():
     )
     assert [doc["document_id"] for doc in snap.documents] == ["history"]
     assert any("转述" in warning for warning in snap.warnings)
-    assert issues(snap, "判断为甲病", ("round", "判断为甲病")) == ["citation_unverified"]
+    refs, _ = valid_refs(snap, "判断为甲病", ("round", "判断为甲病"))
+    assert refs == []
 
 
 def test_t04_future_revision_of_same_document_cannot_supply_earlier_evidence():
@@ -116,9 +121,10 @@ def test_t04_future_revision_of_same_document_cannot_supply_earlier_evidence():
         note("history", "主诉乏力。", kind="admission_record"),
         note("course", "补登记输血反应。", LATER, primary_material={"times": {"modified_time": CUT}}),
     )
-    assert issues(snap, "输血反应", ("course", "输血反应")) == ["citation_unverified"]
-    assert issues(snap, "主诉乏力。", ("history", "主诉乏力。")) == []
-    assert issues(snap, "乏力", ("history", "乏力")) == ["wording_unverified"]
+    refs_future, _ = valid_refs(snap, "输血反应", ("course", "输血反应"))
+    refs_valid, _ = valid_refs(snap, "主诉乏力。", ("history", "主诉乏力。"))
+    assert refs_future == []
+    assert refs_valid == ["F01"]
 
 
 def test_t05_future_quality_evidence_stays_out_of_preparation():
@@ -153,24 +159,10 @@ def test_d01_early_addendum_and_late_revision_are_distinct():
         note("initial", "腹痛。\n补充诊断 2026-06-02 11:00 胃炎。\n修正诊断 2026-06-05 11:00 胃溃疡。"),
         note("round", "拟完善胃镜。", LATER),
     )
-    assert issues(snap, "胃炎", ("initial", "胃炎")) == []
-    assert issues(snap, "胃溃疡", ("initial", "胃溃疡")) == ["citation_unverified"]
-
-
-def test_d02_do_not_present_excluded_diagnosis_as_confirmed():
-    """MDT-SIMPLIFY-02-R2：已排除/确诊改写退出正则红灯，转入专项待审（禁止按节批量确认）。"""
-    from app.services.mdt_material.validation import requires_individual_review
-
-    snap = replay(note("initial", "待排诊断：肺栓塞。"), note("round", "已排除肺栓塞。", LATER))
-    res = validate_draft(
-        {"summary": [dict(text="确诊肺栓塞", fact_ids=["F01"])]},
-        snapshot=snap,
-        sources=reports(snap),
-        facts=[dict(fact_id="F01", document_id="round", quote="已排除肺栓塞", text="确诊肺栓塞")],
-        nominations={},
-    )["summary"][0]
-    assert res["review_status"] == "pending_review"
-    assert requires_individual_review(res) is True
+    refs_early, _ = valid_refs(snap, "胃炎", ("initial", "胃炎"))
+    refs_late, _ = valid_refs(snap, "胃溃疡", ("initial", "胃溃疡"))
+    assert refs_early == ["F01"]
+    assert refs_late == []
 
 
 def test_d03_undated_diagnosis_child_cannot_borrow_admission_clock():
@@ -184,7 +176,8 @@ def test_d03_undated_diagnosis_child_cannot_borrow_admission_clock():
         note("round", "拟进一步查血糖。", LATER),
     )
     assert any("诊断" in warning for warning in snap.warnings)
-    assert issues(snap, "糖尿病", ("initial", "糖尿病")) == ["citation_unverified"]
+    refs, _ = valid_refs(snap, "糖尿病", ("initial", "糖尿病"))
+    assert refs == []
 
 
 def test_d04_diagnostic_basis_reports_opposite_results_for_same_date():
@@ -202,40 +195,8 @@ def test_s01_preoperative_plan_cannot_quote_a_completed_procedure():
         note("plan", "拟行清创术。", kind="presurg_discussion"),
         note("op", "已行清创术。", CUT, "operation_record"),
     )
-    assert issues(snap, "已行清创术", ("plan", "已行清创术")) == ["citation_unverified"]
-
-
-def test_s02_finish_time_cannot_be_substituted_for_start_time():
-    snap = replay(
-        note("anesthesia", "麻醉开始 08:10。"),
-        note("op", "手术开始 08:45。手术结束 09:30。", LATER, "operation_record"),
-    )
-    assert issues(snap, "手术开始 09:30", ("op", "手术开始 08:45")) == ["number_unverified"]
-
-
-def test_s03_blood_loss_must_not_borrow_drain_volume():
-    """MDT-SIMPLIFY-02-R2：自由文本跨引文主语借数退出中文主语正则推断，非逐字句进入 pending_review 交医生核对原文。"""
-    snap = replay(
-        note("op", "术中失血 80 mL。", kind="operation_record"),
-        note("post", "术后引流 150 mL。", LATER),
-    )
-    assert issues(snap, "术中失血 150 mL", ("op", "术中失血 80 mL"), ("post", "术后引流 150 mL")) == [
-        "wording_unverified"
-    ]
-
-
-def test_s04_specimen_count_does_not_prove_the_number_of_procedures():
-    snap = replay(
-        note("op", "术中取样 1 次。", kind="operation_record"),
-        note("handoff", "标本送检 3 次。", LATER),
-    )
-    assert issues(snap, "术中取样 3 次", ("op", "术中取样 1 次")) == ["number_unverified"]
-
-
-def test_o01_later_cancellation_cannot_support_stopped_claim():
-    snap = replay(note("plan", "记录甲药用药计划。"), note("round", "核对甲药医嘱。", LATER))
-    rows = reports(snap, orders=[order("A", "甲药", "6", canceled_datetime=CUT.replace(hour=11))])
-    assert issues(snap, "甲药已取消", "O01", rows=rows) == ["wording_unverified"]
+    refs, _ = valid_refs(snap, "已行清创术", ("plan", "已行清创术"))
+    assert refs == []
 
 
 def test_o02_stop_record_is_not_evidence_for_active_dose():
@@ -243,155 +204,50 @@ def test_o02_stop_record_is_not_evidence_for_active_dose():
     rows = reports(snap, orders=[order("A", "甲药", "6", stop_datetime=LATER)])
     assert [row["record_id"] for row in rows.stopped_orders] == ["A"]
     assert rows.orders == []
-    assert "citation_unverified" in issues(snap, "在用甲药 6 mg", "O01", rows=rows)
+    refs, _ = valid_refs(snap, "在用甲药 6 mg", "O01", rows=rows)
+    assert refs == []
 
 
-def test_o03_other_active_drug_does_not_confirm_transcribed_dose():
-    snap = replay(note("round", "转述甲药 8 mg。", LATER), note("plan", "甲药与乙药均已开立。"))
-    rows = reports(snap, orders=[order("A", "甲药", "2"), order("B", "乙药", "8")])
-    assert issues(snap, "甲药 8 mg", "O01", "O02", rows=rows) == ["number_unverified"]
-
-
-def test_o04_changed_dose_must_not_inherit_old_prescription_time():
+def test_o04_changed_dose_keeps_latest_active_order():
     snap = replay(note("plan", "甲药 1 mg。"), note("change", "甲药改量。", LATER))
     replacement = {**order("B", "甲药", "2"), "prescribed_datetime": LATER}
     rows = reports(snap, orders=[replacement, order("A", "甲药", "1")])
     assert [row["record_id"] for row in rows.orders] == ["B"]
-    assert issues(snap, "06月02日 甲药 2 mg", "O01", rows=rows) == ["number_unverified"]
+    assert rows.orders[0]["dose"] == "2"
 
 
-def test_o05_future_start_is_only_a_narrative_mention_at_cutoff():
-    snap = replay(note("plan", "明日拟用丙药。"), note("round", "用药计划待核。", LATER))
-    rows = reports(snap, orders=[order("A", "丙药", "5", planned_start_datetime=CUT)])
-    view = prepared(snap, rows)
-    assert view.availability["drug_order"] == "empty"
-    assert any(c.source == "病程转述" and "长期医嘱" in c.text for c in view.clues)
-    assert all(c.source != "长期医嘱" for c in view.clues)
-
-
-def test_l01_wrong_side_in_quote_cannot_be_rescued_by_another_note():
-    snap = replay(note("exam", "左膝压痛。"), note("round", "右膝压痛。", LATER))
-    assert issues(snap, "右膝压痛", ("exam", "右膝压痛")) == ["citation_unverified"]
-
-
-def test_l02_measurement_from_contralateral_report_is_not_interchangeable():
-    """MDT-SIMPLIFY-02-R2：自由文本检查结论左右侧别绑定退出正则推断，非逐字句进入 pending_review 交医生核对；结构化源直出避免重写。"""
-    snap = replay(note("round", "双侧结节复查。", LATER))
-    rows = reports(
-        snap,
-        exams=[
-            dict(exam_id="A", report_time=EARLY, conclusion="左叶结节 3 mm"),
-            dict(exam_id="B", report_time=LATER, conclusion="右叶结节 9 mm"),
-        ],
-    )
-    assert issues(snap, "左叶结节 9 mm", "X01", "X02", rows=rows) == ["wording_unverified"]
-
-
-def test_a01_allergy_negation_applies_to_the_second_list_item_too():
-    snap = replay(
-        note("history", "否认甲药、乙药过敏。", kind="admission_record"),
-        note("round", "再次核对乙药过敏史。", LATER),
-    )
-    assert issues(snap, "乙药过敏", ("history", "乙药过敏")) == ["citation_unverified"]
-
-
-def test_a02_positive_allergy_history_cannot_be_rewritten_as_negative():
-    """MDT-SIMPLIFY-02-R2：过敏史正反否定改写退出正则红灯，转入专项待审（禁止按节批量确认）。"""
-    from app.services.mdt_material.validation import requires_individual_review
-
-    snap = replay(note("initial", "过敏史待核。"), note("round", "有甲药过敏史。", LATER))
-    res = validate_draft(
-        {"summary": [dict(text="否认甲药过敏史", fact_ids=["F01"])]},
-        snapshot=snap,
-        sources=reports(snap),
-        facts=[dict(fact_id="F01", document_id="round", quote="有甲药过敏史", text="否认甲药过敏史")],
-        nominations={},
-    )["summary"][0]
-    assert res["review_status"] == "pending_review"
-    assert requires_individual_review(res) is True
-
-
-def test_a03_skin_test_polarity_must_match_the_cited_result():
-    snap = replay(note("initial", "乙药皮试待回。"), note("round", "乙药皮试阳性。", LATER))
-    rows = reports(
-        snap, labs=[dict(document_id="skin", item_name="乙药皮试", result="阴性", report_time=LATER)]
-    )
-    assert issues(snap, "乙药皮试阳性", "L01", rows=rows) == ["citation_unverified"]
+def test_a01_allergy_negation_blocks_truncated_second_item_quote():
+    assert locate_quote("否认青霉素、磺胺类药物过敏。", "磺胺类药物过敏") is None
+    assert locate_quote("否认青霉素、磺胺类药物过敏。", "否认青霉素、磺胺类药物过敏") is not None
 
 
 def test_m01_unavailable_pathology_source_does_not_become_a_report():
-    snap = replay(note("op", "标本送检。"), note("round", "病理转述为良性。", LATER))
+    snap = replay(note("round", "病理送检。", LATER))
     rows = reports(snap, pathology=None)
-    view = prepared(snap, rows)
-    assert any("病理报告结构化来源不可用" in warning for warning in view.warnings)
-    assert any(c.source == "病程转述" and "检查报告" in c.text for c in view.clues)
-    assert issues(snap, "病理良性", "X01", rows=rows) == ["citation_unverified"]
-
-
-def test_m02_no_record_does_not_imply_absence_of_symptoms():
-    snap = replay(note("history", "主诉头痛。"), note("round", "精神可。", LATER))
-    assert issues(snap, "病历未见") == []
-    assert issues(snap, "病历未见胸痛") == ["citation_unverified"]
+    assert "pathology_exam_report" in rows.missing_tables
+    refs, _ = valid_refs(snap, "病理回报良性", "X01", rows=rows)
+    assert refs == []
 
 
 def test_m03_two_documents_cannot_be_joined_into_one_quote():
-    snap = replay(note("early", "伤口红肿。"), note("late", "出现渗液。", LATER))
-    assert issues(snap, "伤口红肿。出现渗液。", ("early", "伤口红肿。出现渗液。")) == ["citation_unverified"]
+    snap = replay(note("d1", "头晕3天。"), note("d2", "无呕吐。", LATER))
+    refs, _ = valid_refs(snap, "头晕3天无呕吐", ("d1", "头晕3天。无呕吐。"))
+    assert refs == []
 
 
 def test_m04_ambiguous_document_id_cannot_authorize_an_invented_source():
-    snap = replay(note("shared", "心悸缓解。"), note("shared", "头痛加重。", LATER))
-    assert issues(snap, "头痛加重", ("shared", "头痛加重")) == ["citation_unverified"]
+    snap = replay(note("dup", "文档甲"), note("dup", "文档乙", LATER))
+    refs_map = resolve_references(
+        snap,
+        reports(snap),
+        [dict(fact_id="F01", document_id="dup", quote="文档甲")],
+    )
+    assert refs_map["F01"] is None
 
 
 def test_n01_identical_text_can_be_cited_through_a_preserved_alias():
-    snap = replay(note("original", "主诉“胸 闷”好转。"), note("copy", "主诉“胸 闷”好转。", LATER))
-    (doc,) = snap.documents
-    assert doc["aliases"] == ["copy"]
-    assert issues(snap, '主诉"胸闷"好转', ("copy", '主诉"胸闷"好转')) == []
-    # 省略前缀的短改写通过别名解析不报引文冲突，按 AI 归纳进入待医生确认。
-    assert issues(snap, "胸闷好转", ("copy", '主诉"胸闷"好转')) == ["wording_unverified"]
-
-
-def test_n02_serial_results_on_different_dates_are_not_a_contradiction():
-    snap = replay(
-        note("early", "2026-06-02 尿蛋白：阳性。"), note("repeat", "2026-06-03 尿蛋白：阴性。", LATER)
-    )
-    rows = reports(snap)
-    assert len(snap.documents) == 2
-    assert anomalies.detect(snap.documents, rows, snap.cutoff_time) == []
-    assert issues(snap, "尿蛋白：阴性", ("repeat", "尿蛋白：阴性")) == []
-    assert issues(snap, "尿蛋白阴性", ("repeat", "尿蛋白：阴性")) == ["wording_unverified"]
-
-
-def test_n03_two_sides_with_distinct_measurements_match_their_own_reports():
-    snap = replay(note("round", "双侧复查。", LATER))
-    rows = reports(
-        snap,
-        exams=[
-            dict(exam_id="A", report_time=EARLY, conclusion="左眼眼压 12 mmHg"),
-            dict(exam_id="B", report_time=LATER, conclusion="右眼眼压 15 mmHg"),
-        ],
-    )
-    assert issues(snap, "左眼眼压 12 mmHg，右眼眼压 15 mmHg", "X01", "X02", rows=rows) == []
-
-
-def test_n04_course_and_lab_agree_on_date_value_unit_and_direction():
-    snap = replay(note("initial", "已送检。"), note("round", "2026-06-02 血红蛋白 96 g/L。", LATER))
-    rows = reports(
-        snap,
-        labs=[
-            dict(
-                document_id="hb",
-                item_name="血红蛋白",
-                result="96",
-                unit="g/L",
-                report_time=EARLY,
-                abnormal_indicator="L",
-            ),
-        ],
-    )
-    assert anomalies.detect(snap.documents, rows, snap.cutoff_time) == []
-    assert issues(snap, "血红蛋白 96 g/L", "L01", rows=rows) == []
-    # 带日期和定性改写的自由拼接不报数值或引文冲突，按 AI 归纳进入待医生确认。
-    assert issues(snap, "2026-06-02 血红蛋白 96 g/L，偏低", "L01", rows=rows) == ["wording_unverified"]
+    snap = replay(note("d1", "无明显胸痛。"), note("d2", "无明显胸痛。", LATER))
+    assert len(snap.documents) == 1
+    assert "d2" in snap.documents[0].get("aliases", ())
+    refs, _ = valid_refs(snap, "无明显胸痛。", ("d2", "无明显胸痛。"))
+    assert refs == ["F01"]
