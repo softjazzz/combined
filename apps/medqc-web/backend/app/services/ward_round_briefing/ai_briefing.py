@@ -24,7 +24,7 @@ from starlette.concurrency import run_in_threadpool
 
 from ..luxian_0609.structured_output import unwrap_complete_json_fence
 from ..patient_panorama_cache import PatientPanoramaCache, build_panorama_cache_key
-from .model import CORE_LAB_METRICS, BriefContext, Fact, canonical_lab_metric, stamp
+from .model import CORE_LAB_METRICS, BriefContext, Fact, stamp
 from .ranker import filter_clinical_orders
 from .render import render_fact_text, render_source
 from .sources import Row, hospital_now
@@ -33,6 +33,7 @@ logger = logging.getLogger(__name__)
 
 AI_BRIEFING_SCHEMA_VERSION = "wr-ai-briefing-v1"
 AI_BRIEFING_PROMPT_VERSION = "wr-ai-briefing-prompt-v3"
+AI_BRIEFING_CACHE_VERSION = "post-v2"
 AiBriefingMode = Literal["auto", "deep", "fast"]
 _AI_FAST_TIMEOUT_SECONDS = 25.0
 _AI_DEEP_TIMEOUT_SECONDS = 45.0
@@ -43,14 +44,15 @@ _AI_DEEP_CATALOG_THRESHOLD = 25
 _AI_DEEP_SPECIALTIES = frozenset({"重症"})
 _AI_SLOTS = BoundedSemaphore(2)
 
-_SECTION_CAPS: dict[str, int] = {
-    "clinical_problems": 5,
-    "clinical_changes": 4,
-    "plan_followup": 4,
-    "unresolved_issues": 4,
-    "round_focus": 3,
-    "bedside_questions": 4,
-}
+_SECTIONS: tuple[str, ...] = (
+    "clinical_problems",
+    "clinical_changes",
+    "plan_followup",
+    "unresolved_issues",
+    "round_focus",
+    "bedside_questions",
+)
+_SECTION_SAFETY_LIMIT = 50
 _VALID_PLAN_STATUSES = frozenset({"已见落实线索", "部分进展", "未见落实记录", "仅见开立医嘱，待核实执行"})
 _VALID_PROBLEM_STATUSES = frozenset({"危急", "加重", "新增", "持续", "改善", "待核实"})
 _VALID_CHECK_TYPES = frozenset({"查体", "观察", "问诊", "核对"})
@@ -512,352 +514,6 @@ def extract_lab_trends(ctx: BriefContext) -> list[Row]:
     return rows
 
 
-_NUMERIC_PAIR_RE = re.compile(
-    r"(?:(?<![:\d])(\d+(?:\.\d+)?)\s*(?:[A-Za-z%/μµ·]+\s*)?"
-    r"(?:→|->|-->|升至|上升至|增至|升高至|降至|下降至|减至|变至|变为)\s*(\d+(?:\.\d+)?)(?![:\d]))"
-    r"|(?:(?:由|从)\s*(\d+(?:\.\d+)?)\s*(?:[A-Za-z%/μµ·]+\s*)?(?:至|到)\s*(\d+(?:\.\d+)?)(?![:\d]))"
-)
-_CLAUSE_SPLIT_RE = re.compile(r"([，,。；;\n]+)")
-_DOUBLING_TOKEN_RE = re.compile(r"(?:均|都|双双)?(?:较前)?翻倍")
-_ASCII_METRIC_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9-]{1,10}(?![A-Za-z0-9])")
-_IGNORED_UNIT_TOKENS = frozenset(
-    {
-        "MG", "ML", "UG", "NG", "PG", "KG", "MMOL", "UMOL", "IU", "UL", "FL", "DL",
-        "MMHG", "KPA", "BPM", "MIN", "HR", "DAY", "IV", "PO", "QD", "BID", "TID", "PRN",
-        "CT", "MRI", "US", "DR", "ICU", "VTE",
-    }
-)
-_METRIC_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("CRP", ("超敏c反应蛋白", "全程c反应蛋白", "c反应蛋白", "hs-crp", "hscrp", "crp")),
-    ("PCT", ("降钙素原", "pct")),
-    ("WBC", ("白细胞计数", "白细胞", "wbc")),
-    ("HGB", ("血红蛋白", "hgb", "hb")),
-    ("PLT", ("血小板计数", "血小板", "plt")),
-    ("ALT", ("丙氨酸氨基转移酶", "丙氨酸转氨酶", "谷丙转氨酶", "alt")),
-    ("AST", ("天门冬氨酸氨基转移酶", "天冬氨酸氨基转移酶", "谷草转氨酶", "ast")),
-    ("TBIL", ("总胆红素", "tbil")),
-    ("DBIL", ("直接胆红素", "dbil")),
-    ("ALB", ("血清白蛋白", "白蛋白", "alb")),
-    ("CR", ("血肌酐", "肌酐", "scr", "crea", "cr")),
-    ("BUN", ("尿素氮", "尿素", "bun", "urea")),
-    ("K", ("血清钾", "血钾", "钾离子")),
-    ("NA", ("血清钠", "血钠", "钠离子")),
-    ("LAC", ("血乳酸", "乳酸", "lac")),
-    ("DDIMER", ("d-二聚体", "d二聚体", "d-dimer")),
-    ("BNP", ("nt-probnp", "probnp", "脑钠肽", "bnp")),
-    ("TROP", ("肌钙蛋白", "ctni", "ctnt")),
-    ("PCO2", ("二氧化碳分压", "paco2", "pco2")),
-    ("PO2", ("氧分压", "pao2", "po2")),
-    ("TRANSAMINASE", ("转氨酶", "肝酶")),
-    ("BILIRUBIN", ("胆红素",)),
-)
-_METRIC_FAMILY_EXPANSION: dict[str, frozenset[str]] = {
-    "TRANSAMINASE": frozenset({"ALT", "AST"}),
-    "BILIRUBIN": frozenset({"TBIL", "DBIL"}),
-}
-
-
-_PREFIX_DELIMITERS = frozenset(" \t\r\n，,。；;：:（）()[]【】、")
-
-
-def _match_exact_alias_metric(token: str) -> str | None:
-    lowered = token.lower()
-    for code, aliases in _METRIC_ALIASES:
-        if lowered in aliases:
-            return code
-    return None
-
-
-def _extract_metrics_from_text(segment: str) -> set[str]:
-    lowered = segment.lower()
-    found: set[str] = set()
-    for code, aliases in _METRIC_ALIASES:
-        for alias in aliases:
-            if alias.isascii():
-                if re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", lowered):
-                    found.add(code)
-                    break
-            elif alias in lowered:
-                found.add(code)
-                break
-    for raw_tok in _ASCII_METRIC_RE.findall(segment):
-        tok = raw_tok.upper()
-        if tok in _IGNORED_UNIT_TOKENS:
-            continue
-        if not any(tok == alias.upper() for _, aliases in _METRIC_ALIASES for alias in aliases if alias.isascii()):
-            found.add(tok)
-    return found
-
-
-def _trailing_numeric_pair(segment: str) -> tuple[re.Match[str], str] | None:
-    """仅当数值前后对（含可选单位）紧贴片段右边界时返回该匹配及其前文。"""
-    tail = segment.rstrip()
-    matches = list(_NUMERIC_PAIR_RE.finditer(tail))
-    if not matches:
-        return None
-    last = matches[-1]
-    after = tail[last.end() :].strip()
-    if not after or all(ch.isascii() and (ch.isalpha() or ch in "%/·^-") or ch in "μµ" for ch in after):
-        return last, tail[: last.start()]
-    return None
-
-
-def _trailing_claim_metric(
-    local_prefix: str,
-    structured_labs: Sequence[tuple[str, str, float, float, str, str]] = (),
-    *,
-    strip_from_chars: bool = False,
-) -> str | None:
-    """仅识别紧邻陈述/数值右边界的唯一明确指标，避免前缀中其他指标跨越中间文本被误绑。"""
-    tail = local_prefix.rstrip()
-    if strip_from_chars:
-        tail = tail.rstrip("由从").rstrip()
-    else:
-        trailing_pair = _trailing_numeric_pair(tail)
-        if trailing_pair is not None:
-            tail = trailing_pair[1].rstrip().rstrip("由从").rstrip()
-    if not tail:
-        return None
-
-    cut = max((tail.rfind(ch) for ch in _PREFIX_DELIMITERS), default=-1)
-    token = tail[cut + 1 :].strip()
-    if not token:
-        return None
-
-    # 1) 完整项目名（或去“测定”简称）精确相等时直达结构化权威 metric，严禁子串匹配
-    for auth_metric, disp, *_ in structured_labs:
-        short_disp = _short_item_label(disp, max_len=24)
-        if token == disp or (short_disp and token == short_disp):
-            return auth_metric
-
-    # 2) 整词匹配已知临床别名，防止“糖化血红蛋白”命中“血红蛋白”、“CRP升高且尿量”命中“CRP”
-    exact = _match_exact_alias_metric(token)
-    if exact:
-        return exact
-
-    # 3) 紧贴右边界的 ASCII 指标缩写（如“且ALT”中紧邻“翻倍”的 ALT），委托权威 canonical_lab_metric
-    ascii_matches = list(_ASCII_METRIC_RE.finditer(token))
-    if ascii_matches and ascii_matches[-1].end() == len(token):
-        tok = ascii_matches[-1].group(0)
-        tok_upper = tok.upper()
-        if tok_upper not in _IGNORED_UNIT_TOKENS:
-            alias_hit = _match_exact_alias_metric(tok)
-            if alias_hit:
-                return alias_hit
-            canon = canonical_lab_metric("", tok).strip().upper()
-            return canon or tok_upper
-
-    return None
-
-
-def _expand_metric_targets(targets: set[str], available_specific: set[str] | None = None) -> set[str]:
-    expanded: set[str] = set()
-    for code in targets:
-        members = _METRIC_FAMILY_EXPANSION.get(code)
-        if members:
-            narrowed = (members & available_specific) if available_specific else set()
-            expanded.update(narrowed or members)
-        else:
-            expanded.add(code)
-    return expanded
-
-
-def _extract_attributed_pairs(text_block: str) -> list[tuple[set[str], float, float, str, str]]:
-    """逐分句提取数值前后对，并仅归属给紧邻该数值对前的明确指标，防止跨指标串扰。"""
-    results: list[tuple[set[str], float, float, str, str]] = []
-    for clause in _CLAUSE_SPLIT_RE.split(text_block):
-        if not clause or _CLAUSE_SPLIT_RE.fullmatch(clause):
-            continue
-        prev_end = 0
-        for match in _NUMERIC_PAIR_RE.finditer(clause):
-            prev_s = match.group(1) or match.group(3) or ""
-            curr_s = match.group(2) or match.group(4) or ""
-            try:
-                prev_v, curr_v = float(prev_s), float(curr_s)
-            except ValueError:
-                prev_end = match.end()
-                continue
-            local_prefix = clause[prev_end : match.start()]
-            metric = _trailing_claim_metric(local_prefix, strip_from_chars=True)
-            if metric:
-                pair_metrics = {metric}
-            else:
-                raw_subject = local_prefix.rstrip().rstrip("由从").strip()
-                pair_metrics = {f"__RAW__:{raw_subject}"} if raw_subject else set()
-            results.append((pair_metrics, prev_v, curr_v, prev_s, curr_s))
-            prev_end = match.end()
-    return results
-
-
-def _objective_change_phrase(
-    prev_v: float,
-    curr_v: float,
-    prev_s: str,
-    curr_s: str,
-    *,
-    already_has_numbers: bool,
-) -> str:
-    if prev_v > 0 and curr_v > prev_v:
-        if already_has_numbers:
-            return "升高" if (curr_v / prev_v) >= 1.1 else "小幅升高"
-        return f"由{prev_s}升至{curr_s}"
-    if curr_v < prev_v:
-        return "下降" if already_has_numbers else f"由{prev_s}降至{curr_s}"
-    if curr_v == prev_v:
-        return "持平" if already_has_numbers else f"持平（{prev_s}→{curr_s}）"
-    return "变化" if already_has_numbers else f"由{prev_s}变至{curr_s}"
-
-
-def _match_structured_for_single_metric(
-    metric_codes: set[str],
-    structured_labs: Sequence[tuple[str, str, float, float, str, str]],
-) -> list[tuple[float, float, str, str]]:
-    """严格按权威结构化 metric 匹配前后值，严禁从展示名子串扩大身份或借用其他检验。"""
-    if not metric_codes:
-        return []
-    return [
-        (pv, cv, ps, cs)
-        for auth_metric, _disp, pv, cv, ps, cs in structured_labs
-        if auth_metric in metric_codes
-    ]
-
-
-def _resolve_metric_pairs(
-    raw_target: str,
-    structured_labs: Sequence[tuple[str, str, float, float, str, str]],
-    text_pairs: Sequence[tuple[set[str], float, float, str, str]],
-    text_specific_metrics: set[str],
-    *,
-    allow_unlabeled_fallback: bool = True,
-) -> list[tuple[float, float, str, str]]:
-    """为单个已识别指标查找对应前后数值对：权威结构化检验优先，其次同指标文本前后值。"""
-    expanded = _expand_metric_targets({raw_target}, text_specific_metrics)
-    if structured_labs:
-        s_hits = _match_structured_for_single_metric(expanded, structured_labs)
-        if s_hits:
-            return s_hits
-    if text_pairs:
-        labeled = [
-            (pv, cv, ps, cs)
-            for ms, pv, cv, ps, cs in text_pairs
-            if _expand_metric_targets(ms) & expanded
-        ]
-        if labeled:
-            return labeled
-        if allow_unlabeled_fallback:
-            unlabeled = [(pv, cv, ps, cs) for ms, pv, cv, ps, cs in text_pairs if not ms]
-            if unlabeled and len(unlabeled) == len(text_pairs):
-                return unlabeled
-    return []
-
-
-def _guard_doubling_claim(
-    text: str,
-    *reference_texts: str,
-    source_entries: Sequence[SourceCatalogEntry] = (),
-) -> str:
-    """P1 数值一致性护栏：严格按权威 metric 与紧邻主语核验“翻倍”，归属不清时统一中性降级。"""
-    if "翻倍" not in text:
-        return text
-
-    structured_labs: list[tuple[str, str, float, float, str, str]] = []
-    for entry in source_entries:
-        if entry.category != "lab" or entry.previous_num is None or entry.current_num is None:
-            continue
-        # 严格以权威结构化 metric 为唯一身份；仅当缺失时委托 canonical_lab_metric，绝不按展示名子串扩权
-        auth_metric = entry.metric.strip() or canonical_lab_metric("", entry.display_name).strip()
-        if not auth_metric:
-            continue
-        prev_s = entry.previous_raw or f"{entry.previous_num:g}"
-        curr_s = entry.current_raw or f"{entry.current_num:g}"
-        structured_labs.append((auth_metric.upper(), entry.display_name, entry.previous_num, entry.current_num, prev_s, curr_s))
-
-    text_pairs: list[tuple[set[str], float, float, str, str]] = []
-    for block in (text, *reference_texts):
-        if block:
-            text_pairs.extend(_extract_attributed_pairs(block))
-    text_specific_metrics = {m for ms, *_ in text_pairs for m in ms if m not in _METRIC_FAMILY_EXPANSION}
-
-    parts = _CLAUSE_SPLIT_RE.split(text)
-    out_parts: list[str] = []
-    for part in parts:
-        if not part or "翻倍" not in part:
-            out_parts.append(part)
-            continue
-
-        rebuilt: list[str] = []
-        cursor = 0
-        for match in _DOUBLING_TOKEN_RE.finditer(part):
-            local_prefix = part[cursor : match.start()]
-            token_text = match.group(0)
-            has_plural_quantifier = any(q in token_text for q in ("均", "都", "双双"))
-            trailing_metric = _trailing_claim_metric(local_prefix, structured_labs)
-            prefix_metrics = _extract_metrics_from_text(local_prefix)
-
-            # 场景 A：多指标合称（含“均/都/双双翻倍”或前缀出现多个不同指标如“CRP与ALT翻倍”），
-            # 须末尾主语可识别且所有列举指标各自达到 >=2.0 倍才放行，否则统一中性降级，严禁注入单一指标数值。
-            if has_plural_quantifier or len(prefix_metrics) > 1:
-                all_verified_doubled = bool(trailing_metric) and len(prefix_metrics) >= 2
-                if all_verified_doubled:
-                    for raw_code in sorted(prefix_metrics):
-                        per_pairs = _resolve_metric_pairs(
-                            raw_code,
-                            structured_labs,
-                            text_pairs,
-                            text_specific_metrics,
-                            allow_unlabeled_fallback=False,
-                        )
-                        if not per_pairs or not all(pv > 0 and (cv / pv) >= 2.0 for pv, cv, _, _ in per_pairs):
-                            all_verified_doubled = False
-                            break
-                rebuilt.append(local_prefix)
-                rebuilt.append(token_text if all_verified_doubled else "变化（数值待核对）")
-                cursor = match.end()
-                continue
-
-            # 场景 B：紧邻“翻倍”的唯一明确主语（如“CRP翻倍”“且ALT翻倍”“CRP 52.9→91.6 翻倍”）
-            if trailing_metric:
-                matched = _resolve_metric_pairs(
-                    trailing_metric, structured_labs, text_pairs, text_specific_metrics
-                )
-            else:
-                # 场景 C：无明确紧邻主语（如“尿量翻倍”“CRP升高且尿量翻倍”），仅允许紧贴“翻倍”前的内联数值对，
-                # 严禁从句首其他指标或结构化来源借用数值。
-                matched = []
-                trailing_pair = _trailing_numeric_pair(local_prefix)
-                if trailing_pair is not None:
-                    pair_match = trailing_pair[0]
-                    prev_s = pair_match.group(1) or pair_match.group(3) or ""
-                    curr_s = pair_match.group(2) or pair_match.group(4) or ""
-                    try:
-                        matched = [(float(prev_s), float(curr_s), prev_s, curr_s)]
-                    except ValueError:
-                        matched = []
-
-            rebuilt.append(local_prefix)
-            if matched:
-                unique_by_val: dict[tuple[float, float], tuple[float, float, str, str]] = {}
-                for pv, cv, ps, cs in matched:
-                    unique_by_val.setdefault((pv, cv), (pv, cv, ps, cs))
-                unique_pairs = list(unique_by_val.values())
-                if all(pv > 0 and (cv / pv) >= 2.0 for pv, cv, _, _ in unique_pairs):
-                    rebuilt.append(token_text)
-                elif len(unique_pairs) == 1:
-                    pv, cv, ps, cs = unique_pairs[0]
-                    has_nums = bool(ps and cs and ps in part and cs in part)
-                    rebuilt.append(_objective_change_phrase(pv, cv, ps, cs, already_has_numbers=has_nums))
-                else:
-                    rebuilt.append("变化（数值待核对）")
-            else:
-                rebuilt.append("变化（数值待核对）")
-            cursor = match.end()
-
-        rebuilt.append(part[cursor:])
-        out_parts.append("".join(rebuilt))
-
-    return "".join(out_parts)
-
-
 def _match_legacy_bedside_questions(
     focus_items: Sequence[Row],
     questions: Sequence[Row],
@@ -907,16 +563,18 @@ def verify_ai_briefing(
     stats = {
         "kept_items": 0,
         "dropped_invalid_source": 0,
+        "dropped_safety_limit": 0,
         "order_status_downgraded": 0,
         "pinned_critical_count": 0,
     }
-    verified: dict[str, list[Row]] = {section: [] for section in _SECTION_CAPS}
+    verified: dict[str, list[Row]] = {section: [] for section in _SECTIONS}
 
-    for section, cap in _SECTION_CAPS.items():
+    for section in _SECTIONS:
         raw_items = raw_obj.get(section)
         if not isinstance(raw_items, list):
             continue
         kept: list[Row] = []
+        section_safety_dropped = 0
         for item in raw_items:
             if not isinstance(item, Mapping):
                 continue
@@ -948,9 +606,6 @@ def verify_ai_briefing(
                 if check_type not in _VALID_CHECK_TYPES:
                     check_type = "核对"
                 if title and (current or bedside_check):
-                    title = _guard_doubling_claim(title, current, change_summary, source_entries=item_entries)
-                    current = _guard_doubling_claim(current, title, change_summary, source_entries=item_entries)
-                    change_summary = _guard_doubling_claim(change_summary, title, current, source_entries=item_entries)
                     built = {
                         "title": title,
                         "status": status,
@@ -976,7 +631,6 @@ def verify_ai_briefing(
                 ):
                     trend = "改善"
                 if summary:
-                    summary = _guard_doubling_claim(summary, source_entries=item_entries)
                     built = {"summary": summary, "trend": trend, "source_ids": good_sids, "sources": sources}
             elif section == "plan_followup":
                 plan = _clean_text(item.get("plan"))
@@ -1006,8 +660,6 @@ def verify_ai_briefing(
                 title = _clean_text(item.get("title"), max_len=80)
                 reason = _clean_text(item.get("reason"))
                 if title:
-                    title = _guard_doubling_claim(title, reason, source_entries=item_entries)
-                    reason = _guard_doubling_claim(reason, title, source_entries=item_entries)
                     built = {
                         "title": title,
                         "reason": reason,
@@ -1029,10 +681,19 @@ def verify_ai_briefing(
             if built is None:
                 stats["dropped_invalid_source"] += 1
                 continue
+            if len(kept) >= _SECTION_SAFETY_LIMIT:
+                stats["dropped_safety_limit"] += 1
+                section_safety_dropped += 1
+                continue
             kept.append(built)
             stats["kept_items"] += 1
-            if len(kept) >= cap:
-                break
+        if section_safety_dropped:
+            logger.warning(
+                "AI 查房要点板块 %s 有效条目超出安全上限 %d，已截断 %d 条",
+                section,
+                _SECTION_SAFETY_LIMIT,
+                section_safety_dropped,
+            )
         verified[section] = kept
 
     # 双向兼容投影：新 POMR 输出自动填充 round_focus / bedside_questions，旧输出自动合成 clinical_problems
@@ -1046,7 +707,7 @@ def verify_ai_briefing(
                     "sources": [dict(s) for s in p["sources"]],
                     "pinned_critical": bool(p.get("pinned_critical")),
                 }
-                for p in verified["clinical_problems"][: _SECTION_CAPS["round_focus"]]
+                for p in verified["clinical_problems"]
             ]
         if not verified["bedside_questions"]:
             verified["bedside_questions"] = [
@@ -1059,7 +720,7 @@ def verify_ai_briefing(
                 }
                 for p in verified["clinical_problems"]
                 if p.get("bedside_check")
-            ][: _SECTION_CAPS["bedside_questions"]]
+            ]
     elif verified["round_focus"]:
         matched_q = _match_legacy_bedside_questions(verified["round_focus"], verified["bedside_questions"])
         verified["clinical_problems"] = [
@@ -1114,12 +775,10 @@ def verify_ai_briefing(
                     }
                 )
         if pinned_focus:
-            verified["round_focus"] = (pinned_focus + verified["round_focus"])[: _SECTION_CAPS["round_focus"]]
-            stats["kept_items"] += min(len(pinned_focus), _SECTION_CAPS["round_focus"])
+            verified["round_focus"] = pinned_focus + verified["round_focus"]
+            stats["kept_items"] += len(pinned_focus)
         if pinned_problems:
-            verified["clinical_problems"] = (pinned_problems + verified["clinical_problems"])[
-                : _SECTION_CAPS["clinical_problems"]
-            ]
+            verified["clinical_problems"] = pinned_problems + verified["clinical_problems"]
 
     citations = _attach_citations(verified)
     verified["citations"] = citations
@@ -1141,7 +800,7 @@ def _extract_response_text(result: Any) -> str:
 
 
 def _empty_sections() -> dict[str, list[Row]]:
-    return {**{section: [] for section in _SECTION_CAPS}, "citations": [], "lab_trends": []}
+    return {**{section: [] for section in _SECTIONS}, "citations": [], "lab_trends": []}
 
 
 def _supports_json_object_format(client: Any) -> bool:
@@ -1185,7 +844,7 @@ async def _invoke_and_verify_once(
     if not isinstance(parsed, Mapping):
         raise ValueError("AI briefing JSON root is not an object")
     verified, verify_stats = verify_ai_briefing(parsed, catalog)
-    if not any(verified.get(sec) for sec in _SECTION_CAPS):
+    if not any(verified.get(sec) for sec in _SECTIONS):
         raise ValueError("AI briefing produced no verified items")
     model_name = (
         str(raw_resp.get("model") or getattr(client, "model", "") or "")
@@ -1244,7 +903,7 @@ async def generate_ai_briefing(
         }
 
     cache_key = build_panorama_cache_key(
-        schema_version=f"{AI_BRIEFING_SCHEMA_VERSION}|{AI_BRIEFING_PROMPT_VERSION}|{resolved_mode}",
+        schema_version=f"{AI_BRIEFING_SCHEMA_VERSION}|{AI_BRIEFING_PROMPT_VERSION}|{AI_BRIEFING_CACHE_VERSION}|{resolved_mode}",
         institute_id=ctx.case[0],
         patient_id=ctx.case[1],
         visit_id=ctx.case[2],

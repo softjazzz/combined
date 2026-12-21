@@ -685,6 +685,37 @@
   font-size: var(--mq-font-12);
 }
 
+.wr-section-expand {
+  display: flex;
+  justify-content: center;
+  margin-top: var(--mq-space-2);
+  padding-top: var(--mq-space-2);
+  border-top: 1px solid var(--mq-border);
+}
+
+.wr-section-expand__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--mq-space-1);
+  height: 28px;
+  padding: 0 var(--mq-space-3);
+  border: 1px solid var(--mq-border);
+  border-radius: 6px;
+  background: var(--mq-bg-surface);
+  color: var(--mq-brand-600);
+  font: inherit;
+  font-size: var(--mq-font-12);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.wr-section-expand__btn:hover {
+  border-color: var(--mq-brand-200);
+  background: var(--mq-brand-50);
+}
+
 /* ==================== 4. 右侧吸顶「病历原文」联动核验面板 ==================== */
 .wr-evidence-pane {
   position: sticky;

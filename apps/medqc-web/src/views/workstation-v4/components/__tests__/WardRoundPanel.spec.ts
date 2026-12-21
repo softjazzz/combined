@@ -827,4 +827,351 @@ describe('单病例查房', () => {
       '回放至 2026-09-13 09:15 前',
     ])
   })
+
+  it('未解决问题板块在非空时可见并联动右侧病历原文，空数组时完全隐藏', async () => {
+    const pSrc = {
+      ...source,
+      source_id: 'N1',
+      document_id: 'doc-p1',
+      title: '查房记录',
+      label: '主任医师查房记录',
+      snippet: '患者目前血压平稳，继续观察。',
+    }
+    const uSrc1 = {
+      ...source,
+      source_id: 'N2',
+      table: 'nursing_record',
+      document_id: 'doc-u1',
+      title: '护理记录',
+      label: '护理记录',
+      snippet: '24小时尿量偏少，继续观察出入量平衡。',
+    }
+    const uSrc2 = {
+      ...source,
+      source_id: 'N3',
+      table: 'daily_course_record',
+      document_id: 'doc-u2',
+      title: '日常病程记录',
+      label: '日常病程记录',
+      snippet: '已向家属告知低蛋白血症风险，家属暂缓输注白蛋白。',
+    }
+    let showUnresolved = true
+    post.mockImplementation((url: string) => {
+      if (url.endsWith('/ai-briefing')) {
+        return Promise.resolve(
+          response({
+            status: 'ready',
+            source_count: 3,
+            clinical_problems: [
+              {
+                title: '血压监测',
+                status: '持续',
+                current_situation: '目前血压平稳',
+                bedside_check: '复测卧立位血压',
+                check_type: '查体',
+                source_ids: ['N1'],
+                sources: [pSrc],
+              },
+            ],
+            clinical_changes: [],
+            plan_followup: [],
+            unresolved_issues: showUnresolved
+              ? [
+                  { issue: '利尿后尿量仍偏少，需核实出入量平衡', source_ids: ['N2'], sources: [uSrc1] },
+                  { issue: '家属暂缓输注白蛋白，需确认后续意愿', source_ids: ['N3'], sources: [uSrc2] },
+                ]
+              : [],
+            round_focus: [],
+            bedside_questions: [],
+          }),
+        )
+      }
+      return Promise.resolve(response({ status: 'ready', selection: 'local', questions: [] }))
+    })
+
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+
+    const aiSection = wrap.get('[aria-label="AI 查房前要点"]')
+    const unresolvedSec = aiSection.get('[aria-label="未解决问题"]')
+    expect(unresolvedSec.text()).toContain('未解决问题与待核实事项')
+    expect(unresolvedSec.text()).toContain('2 项')
+    expect(unresolvedSec.text()).toContain('利尿后尿量仍偏少，需核实出入量平衡')
+    expect(unresolvedSec.text()).toContain('家属暂缓输注白蛋白，需确认后续意愿')
+
+    // 未传 citations 时 allCitations 回退应收集 unresolved_issues.sources 并支持联动右侧原文面板
+    const citeBtns = unresolvedSec.findAll('.wr-cite-btn')
+    expect(citeBtns).toHaveLength(2)
+    await citeBtns[1].trigger('click')
+
+    const evidencePane = aiSection.get('[aria-label="病历原文证据预览"]')
+    expect(evidencePane.text()).toContain('日常病程记录')
+    expect(evidencePane.text()).toContain('家属暂缓输注白蛋白')
+    await evidencePane.get('.ai-src-btn').trigger('click')
+    expect(wrap.emitted('open-document')).toEqual([[{ documentId: 'doc-u2' }]])
+
+    // unresolved_issues 为空时完全隐藏该板块
+    showUnresolved = false
+    await wrap.setProps({ patientId: 'P-empty-u', visitId: 'V-empty-u' })
+    await flushPromises()
+    expect(wrap.find('[aria-label="未解决问题"]').exists()).toBe(false)
+    expect(wrap.text()).not.toContain('未解决问题与待核实事项')
+  })
+
+  it('各板块超出默认条数时首屏保持紧凑，支持展开剩余项、引用联动、收起与切床重置', async () => {
+    const makeCite = (index: number) => ({
+      index,
+      source_id: `S${index}`,
+      document_id: `doc-${index}`,
+      table: 'labtest_item_report',
+      title: `病历来源-${index}`,
+      label: `证据-${index}`,
+      time: '2026-04-03T07:00:00',
+      snippet: `原文摘录-${index}，用于核对第 ${index} 条临床记录。`,
+    })
+    const makeSrc = (index: number) => ({
+      ...source,
+      source_id: `S${index}`,
+      document_id: `doc-${index}`,
+      title: `病历来源-${index}`,
+      label: `证据-${index}`,
+      snippet: `原文摘录-${index}，用于核对第 ${index} 条临床记录。`,
+    })
+    const citations = Array.from({ length: 30 }, (_, i) => makeCite(i + 1))
+    const buildPayload = () => ({
+      status: 'ready',
+      source_count: 30,
+      citations,
+      clinical_problems: Array.from({ length: 6 }, (_, i) => ({
+        title: `临床问题-${i + 1}`,
+        status: '待核实',
+        current_situation: `当前情况-${i + 1}`,
+        bedside_check: `核对第 ${i + 1} 项床旁体征`,
+        check_type: '查体',
+        evidence_quote: `原文摘录-${i + 1}`,
+        source_ids: [`S${i + 1}`],
+        sources: [makeSrc(i + 1)],
+        citation_indices: [i + 1],
+      })),
+      plan_followup: Array.from({ length: 6 }, (_, i) => ({
+        plan: `计划落实-${i + 1}`,
+        status: i === 5 ? '仅见开立医嘱，待核实执行' : '已见落实线索',
+        detail: `计划详情-${i + 1}`,
+        source_ids: [`S${i + 7}`],
+        sources: [makeSrc(i + 7)],
+        citation_indices: [i + 7],
+      })),
+      clinical_changes: Array.from({ length: 6 }, (_, i) => ({
+        summary: `病情变化-${i + 1}`,
+        trend: '加重',
+        source_ids: [`S${i + 13}`],
+        sources: [makeSrc(i + 13)],
+        citation_indices: [i + 13],
+      })),
+      unresolved_issues: Array.from({ length: 6 }, (_, i) => ({
+        issue: `未解决问题-${i + 1}`,
+        source_ids: [`S${i + 19}`],
+        sources: [makeSrc(i + 19)],
+        citation_indices: [i + 19],
+      })),
+      round_focus: [],
+      bedside_questions: Array.from({ length: 6 }, (_, i) => ({
+        question: `补充追问-${i + 1}？`,
+        target: `追问目标-${i + 1}`,
+        source_ids: [`S${i + 25}`],
+        sources: [makeSrc(i + 25)],
+        citation_indices: [i + 25],
+      })),
+    })
+
+    post.mockImplementation((url: string) => {
+      if (url.endsWith('/ai-briefing')) return Promise.resolve(response(buildPayload()))
+      return Promise.resolve(response({ status: 'ready', selection: 'local', questions: [] }))
+    })
+
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+
+    const aiSection = wrap.get('[aria-label="AI 查房前要点"]')
+    const evidencePane = aiSection.get('[aria-label="病历原文证据预览"]')
+
+    // 1) 首屏默认条数：problems 5 / plan_followup 4 / clinical_changes 4 / unresolved_issues 4 / extraQuestions 4
+    const probSec = aiSection.get('[aria-label="本次查房重点"]')
+    expect(probSec.findAll('.wr-problem-card')).toHaveLength(5)
+    expect(probSec.text()).not.toContain('临床问题-6')
+    expect(probSec.get('.wr-section-expand__btn').text()).toContain('展开剩余 1 项')
+
+    const planSec = aiSection.get('[aria-label="上次计划落实"]')
+    expect(planSec.findAll('.wr-compact-row')).toHaveLength(4)
+    expect(planSec.text()).toContain('6 项')
+    expect(planSec.text()).not.toContain('计划落实-5')
+    expect(planSec.get('.wr-section-expand__btn').text()).toContain('展开剩余 2 项')
+
+    const changeSec = aiSection.get('[aria-label="核心病情变化"]')
+    expect(changeSec.findAll('.wr-compact-row')).toHaveLength(4)
+    expect(changeSec.text()).toContain('6 项')
+    expect(changeSec.text()).not.toContain('病情变化-5')
+    expect(changeSec.get('.wr-section-expand__btn').text()).toContain('展开剩余 2 项')
+
+    const unresolvedSec = aiSection.get('[aria-label="未解决问题"]')
+    expect(unresolvedSec.findAll('.wr-compact-row')).toHaveLength(4)
+    expect(unresolvedSec.text()).toContain('6 项')
+    expect(unresolvedSec.text()).not.toContain('未解决问题-5')
+    expect(unresolvedSec.get('.wr-section-expand__btn').text()).toContain('展开剩余 2 项')
+
+    const extraSec = aiSection.get('[aria-label="AI 个性化床旁追问"]')
+    expect(extraSec.findAll('.wr-compact-row')).toHaveLength(4)
+    expect(extraSec.text()).toContain('6 项')
+    expect(extraSec.text()).not.toContain('补充追问-5？')
+    expect(extraSec.get('.wr-section-expand__btn').text()).toContain('展开剩余 2 项')
+
+    // 2) 临床问题展开后选择第 6 项并勾选核实框，收起与再展开后索引状态保持一致
+    await probSec.get('.wr-section-expand__btn').trigger('click')
+    expect(probSec.findAll('.wr-problem-card')).toHaveLength(6)
+    expect(probSec.get('.wr-section-expand__btn').text()).toContain('收起')
+    const probCards = probSec.findAll('.wr-problem-card')
+    await probCards[5].trigger('click')
+    expect(probCards[5].classes()).toContain('is-selected')
+    expect(evidencePane.text()).toContain('证据-6')
+    expect(evidencePane.text()).toContain('原文摘录-6')
+    await probCards[5].get('input[type="checkbox"]').setValue(true)
+    expect(probCards[5].get('.wr-check-row').classes()).toContain('is-done')
+
+    await probSec.get('.wr-section-expand__btn').trigger('click')
+    expect(probSec.findAll('.wr-problem-card')).toHaveLength(5)
+    await probSec.get('.wr-section-expand__btn').trigger('click')
+    expect(probSec.findAll('.wr-problem-card')[5].classes()).toContain('is-selected')
+    expect(probSec.findAll('.wr-problem-card')[5].get('.wr-check-row').classes()).toContain('is-done')
+
+    // 3) 计划落实、病情变化、未解决问题、补充追问展开后均可点击剩余项引用并收起
+    await planSec.get('.wr-section-expand__btn').trigger('click')
+    expect(planSec.findAll('.wr-compact-row')).toHaveLength(6)
+    expect(planSec.text()).toContain('计划落实-6')
+    expect(planSec.text()).toContain('仅见开立医嘱，待核实执行')
+    await planSec.findAll('.wr-compact-row')[5].get('.wr-cite-btn').trigger('click')
+    expect(evidencePane.text()).toContain('证据-12')
+    expect(evidencePane.text()).toContain('原文摘录-12')
+    await planSec.get('.wr-section-expand__btn').trigger('click')
+    expect(planSec.findAll('.wr-compact-row')).toHaveLength(4)
+
+    await changeSec.get('.wr-section-expand__btn').trigger('click')
+    expect(changeSec.findAll('.wr-compact-row')).toHaveLength(6)
+    await changeSec.findAll('.wr-compact-row')[5].get('.wr-cite-btn').trigger('click')
+    expect(evidencePane.text()).toContain('证据-18')
+    await changeSec.get('.wr-section-expand__btn').trigger('click')
+    expect(changeSec.findAll('.wr-compact-row')).toHaveLength(4)
+
+    await unresolvedSec.get('.wr-section-expand__btn').trigger('click')
+    expect(unresolvedSec.findAll('.wr-compact-row')).toHaveLength(6)
+    await unresolvedSec.findAll('.wr-compact-row')[5].get('.wr-cite-btn').trigger('click')
+    expect(evidencePane.text()).toContain('证据-24')
+    await unresolvedSec.get('.wr-section-expand__btn').trigger('click')
+    expect(unresolvedSec.findAll('.wr-compact-row')).toHaveLength(4)
+
+    await extraSec.get('.wr-section-expand__btn').trigger('click')
+    expect(extraSec.findAll('.wr-compact-row')).toHaveLength(6)
+    await extraSec.findAll('.wr-compact-row')[5].get('.wr-cite-btn').trigger('click')
+    expect(evidencePane.text()).toContain('证据-30')
+
+    // 4) 保持多个板块展开后切换病例，应全部重置回首屏紧凑视图
+    await changeSec.get('.wr-section-expand__btn').trigger('click')
+    await unresolvedSec.get('.wr-section-expand__btn').trigger('click')
+    expect(changeSec.findAll('.wr-compact-row')).toHaveLength(6)
+    expect(unresolvedSec.findAll('.wr-compact-row')).toHaveLength(6)
+
+    await wrap.setProps({ patientId: 'P-switch', visitId: 'V-switch' })
+    await flushPromises()
+
+    expect(wrap.get('[aria-label="本次查房重点"]').findAll('.wr-problem-card')).toHaveLength(5)
+    expect(wrap.get('[aria-label="上次计划落实"]').findAll('.wr-compact-row')).toHaveLength(4)
+    expect(wrap.get('[aria-label="核心病情变化"]').findAll('.wr-compact-row')).toHaveLength(4)
+    expect(wrap.get('[aria-label="未解决问题"]').findAll('.wr-compact-row')).toHaveLength(4)
+    expect(wrap.get('[aria-label="AI 个性化床旁追问"]').findAll('.wr-compact-row')).toHaveLength(4)
+  })
+
+  it('旧格式多条聚焦与仅见开立医嘱状态保护在首屏紧凑与展开后均保持完整', async () => {
+    post.mockImplementation((url: string) => {
+      if (url.endsWith('/ai-briefing')) {
+        return Promise.resolve(
+          response({
+            status: 'ready',
+            source_count: 6,
+            clinical_changes: [],
+            plan_followup: Array.from({ length: 5 }, (_, i) => ({
+              plan: `旧格式计划-${i + 1}`,
+              status: i === 4 ? '仅见开立医嘱，待核实执行' : '已见落实线索',
+              detail: i === 4 ? '仅见非药品医嘱开立，未见执行回报' : '已见相关记录',
+              source_ids: [`O${i + 1}`],
+              sources: [
+                {
+                  ...source,
+                  source_id: `O${i + 1}`,
+                  document_id: `ord-${i + 1}`,
+                  title: '医嘱记录',
+                  label: `医嘱-${i + 1}`,
+                  snippet: `医嘱明细-${i + 1}`,
+                },
+              ],
+            })),
+            unresolved_issues: [
+              {
+                issue: '旧格式未决事项：待复查胸片结果回报',
+                source_ids: ['U1'],
+                sources: [
+                  {
+                    ...source,
+                    source_id: 'U1',
+                    document_id: 'exam-u1',
+                    title: '检查申请',
+                    label: '检查申请',
+                    snippet: '床旁胸片申请已提交，结果未回报。',
+                  },
+                ],
+              },
+            ],
+            round_focus: Array.from({ length: 6 }, (_, i) => ({
+              title: `旧格式重点-${i + 1}`,
+              reason: `旧格式依据-${i + 1}`,
+              source_ids: [`F${i + 1}`],
+              sources: [
+                {
+                  ...source,
+                  source_id: `F${i + 1}`,
+                  document_id: `focus-${i + 1}`,
+                  title: '查房记录',
+                  label: `重点来源-${i + 1}`,
+                  snippet: `重点原文-${i + 1}`,
+                },
+              ],
+            })),
+            bedside_questions: [],
+          }),
+        )
+      }
+      return Promise.resolve(response({ status: 'ready', selection: 'local', questions: [] }))
+    })
+
+    const wrap = mount(WardRoundPanel, { props })
+    await flushPromises()
+
+    const aiSection = wrap.get('[aria-label="AI 查房前要点"]')
+    const probSec = aiSection.get('[aria-label="本次查房重点"]')
+    expect(probSec.findAll('.wr-problem-card')).toHaveLength(5)
+    expect(probSec.text()).not.toContain('旧格式重点-6')
+    await probSec.get('.wr-section-expand__btn').trigger('click')
+    expect(probSec.findAll('.wr-problem-card')).toHaveLength(6)
+    expect(probSec.text()).toContain('旧格式重点-6')
+
+    const planSec = aiSection.get('[aria-label="上次计划落实"]')
+    expect(planSec.findAll('.wr-compact-row')).toHaveLength(4)
+    await planSec.get('.wr-section-expand__btn').trigger('click')
+    expect(planSec.findAll('.wr-compact-row')).toHaveLength(5)
+    expect(planSec.text()).toContain('旧格式计划-5')
+    expect(planSec.text()).toContain('仅见开立医嘱，待核实执行')
+
+    const unresolvedSec = aiSection.get('[aria-label="未解决问题"]')
+    expect(unresolvedSec.text()).toContain('旧格式未决事项：待复查胸片结果回报')
+    await unresolvedSec.get('.wr-cite-btn').trigger('click')
+    expect(aiSection.get('[aria-label="病历原文证据预览"]').text()).toContain('床旁胸片申请已提交')
+  })
 })

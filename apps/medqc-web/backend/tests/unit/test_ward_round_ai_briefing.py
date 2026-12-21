@@ -9,14 +9,18 @@ from types import SimpleNamespace
 import pytest
 
 from app.services import ward_round_briefing as ward
-from app.services.patient_panorama_cache import PatientPanoramaCache
+from app.services.patient_panorama_cache import PatientPanoramaCache, build_panorama_cache_key
+from app.services.ward_round_briefing import ai_briefing as ai_briefing_mod
 from app.services.ward_round_briefing.ai_briefing import (
+    AI_BRIEFING_CACHE_VERSION,
+    AI_BRIEFING_PROMPT_VERSION,
     AI_BRIEFING_SCHEMA_VERSION,
     SourceCatalogEntry,
-    _guard_doubling_claim,
+    _SECTION_SAFETY_LIMIT,
     _match_legacy_bedside_questions,
     build_ai_briefing_prompt,
     build_ai_source_pack,
+    extract_lab_trends,
     generate_ai_briefing,
     select_ai_thinking_mode,
     verify_ai_briefing,
@@ -541,59 +545,47 @@ async def test_pomr_clinical_problems_citations_snippet_and_lab_trends(ai_case_r
     assert res["plan_followup"][0]["status"] == "仅见开立医嘱，待核实执行"
 
 
-def test_guard_doubling_claim_strict_boundaries_multi_metric_and_structured_labs(ai_case_rows):
-    """P1-1 数值翻倍护栏全边界：1.9-2.0、下降、持平、微小上升、多指标混写与结构化检验优先校验。"""
-    # 1) 独立调用全边界矩阵
-    out_52 = _guard_doubling_claim("CRP翻倍", "52.9 → 91.6")
-    assert "翻倍" not in out_52 and "显著升高" not in out_52 and "52.9" in out_52 and "91.6" in out_52
-
-    out_195 = _guard_doubling_claim("CRP翻倍", "100 → 195")
-    assert "翻倍" not in out_195 and "显著升高" not in out_195 and "100" in out_195 and "195" in out_195
-
-    out_drop = _guard_doubling_claim("CRP翻倍", "100 → 80")
-    assert "翻倍" not in out_drop and "降至" in out_drop and "80" in out_drop
-
-    out_flat = _guard_doubling_claim("CRP翻倍", "100 → 100")
-    assert "翻倍" not in out_flat and "持平" in out_flat
-
-    out_tiny = _guard_doubling_claim("CRP翻倍", "100 → 101")
-    assert "翻倍" not in out_tiny and "显著升高" not in out_tiny and "101" in out_tiny
-
-    # 2) 多指标混写：CRP 真翻倍（2.0x）不受 ALT 20→25 干扰
-    out_multi = _guard_doubling_claim("CRP翻倍", "CRP 100→200，ALT 20→25")
-    assert out_multi == "CRP翻倍"
-
-    # 3) 仅存在其他指标数值时，不得借用 ALT 数值改写 CRP，也不得保留无依据“翻倍”或写“显著升高”
-    out_unmatched = _guard_doubling_claim("CRP翻倍", "ALT 20→25")
-    assert "翻倍" not in out_unmatched and "显著升高" not in out_unmatched and "25" not in out_unmatched
-
-    # 4) 优先使用结构化检验数据校验对应指标
-    crp_sub = SourceCatalogEntry(
-        "L_CRP", "lab", "C反应蛋白 91.6", (), "", metric="CRP", display_name="C反应蛋白",
-        previous_num=52.9, current_num=91.6, previous_raw="52.9", current_raw="91.6",
+def test_no_regex_text_rewriting_preserves_model_text_and_structured_lab_authority(ai_case_rows):
+    """WARD-ROUND-FINAL-01 Issue 1：彻底取消正则语义改写；模型文本原样保留，结构化检验权威与 lab_trends 完好。"""
+    deleted_symbols = (
+        "_NUMERIC_PAIR_RE",
+        "_CLAUSE_SPLIT_RE",
+        "_DOUBLING_TOKEN_RE",
+        "_ASCII_METRIC_RE",
+        "_IGNORED_UNIT_TOKENS",
+        "_METRIC_ALIASES",
+        "_METRIC_FAMILY_EXPANSION",
+        "_PREFIX_DELIMITERS",
+        "_match_exact_alias_metric",
+        "_extract_metrics_from_text",
+        "_trailing_numeric_pair",
+        "_trailing_claim_metric",
+        "_expand_metric_targets",
+        "_extract_attributed_pairs",
+        "_objective_change_phrase",
+        "_match_structured_for_single_metric",
+        "_resolve_metric_pairs",
+        "_guard_doubling_claim",
     )
-    alt_double = SourceCatalogEntry(
-        "L_ALT", "lab", "ALT 50", (), "", metric="ALT", display_name="谷丙转氨酶",
-        previous_num=20.0, current_num=50.0, previous_raw="20", current_raw="50",
-    )
-    out_struct = _guard_doubling_claim("CRP翻倍", "ALT 20→50", source_entries=[crp_sub, alt_double])
-    assert "翻倍" not in out_struct and "52.9" in out_struct and "91.6" in out_struct
+    for sym in deleted_symbols:
+        assert not hasattr(ai_briefing_mod, sym), f"{sym} should be deleted"
+    assert not hasattr(ai_briefing_mod, "_SECTION_CAPS")
 
-    crp_exact_double = SourceCatalogEntry(
-        "L_CRP2", "lab", "C反应蛋白 200", (), "", metric="CRP", display_name="C反应蛋白",
-        previous_num=100.0, current_num=200.0, previous_raw="100", current_raw="200",
-    )
-    assert _guard_doubling_claim("CRP翻倍", "ALT 20→25", source_entries=[crp_exact_double]) == "CRP翻倍"
+    ctx = _ctx()
+    _, catalog = build_ai_source_pack(ctx)
+    lab_entries = [e for e in catalog.values() if e.category == "lab"]
+    assert lab_entries
+    assert all(e.metric and e.display_name and e.current_num is not None for e in lab_entries)
+    trends = extract_lab_trends(ctx)
+    assert any(row["previous"] == "64" and row["current"] == "71" for row in trends)
 
-    # 5) 端到端 verify_ai_briefing 校验
-    _, catalog = build_ai_source_pack(_ctx())
     l_id = next(sid for sid in catalog if sid.startswith("L"))
     raw = {
         "clinical_problems": [
             {
                 "title": "感染指标进展（CRP翻倍）",
                 "status": "加重",
-                "current_situation": "CRP 由 52.9 升至 91.6 mg/L",
+                "current_situation": "CRP 由 52.9 升至 91.6 mg/L，未达翻倍",
                 "change_summary": "CRP 52.9→91.6 翻倍",
                 "bedside_check": "核查体温与感染灶",
                 "check_type": "查体",
@@ -609,12 +601,23 @@ def test_guard_doubling_claim_strict_boundaries_multi_metric_and_structured_labs
                 "source_ids": [l_id],
             },
         ],
+        "clinical_changes": [
+            {"summary": "CRP较前升高，未达翻倍", "trend": "加重", "source_ids": [l_id]},
+        ],
+        "round_focus": [
+            {"title": "核查炎症指标（未翻倍）", "reason": "动态复查未见翻倍趋势", "source_ids": [l_id]},
+        ],
     }
     verified, _ = verify_ai_briefing(raw, catalog)
     p0, p1 = verified["clinical_problems"]
-    assert "翻倍" not in p0["title"] and "显著升高" not in p0["title"] and "52.9" in p0["title"] and "91.6" in p0["title"]
-    assert "翻倍" not in p0["change_summary"]
-    assert "翻倍" in p1["title"]
+    assert p0["title"] == "感染指标进展（CRP翻倍）"
+    assert p0["current_situation"] == "CRP 由 52.9 升至 91.6 mg/L，未达翻倍"
+    assert p0["change_summary"] == "CRP 52.9→91.6 翻倍"
+    assert p1["title"] == "转氨酶翻倍"
+    assert verified["clinical_changes"][0]["summary"] == "CRP较前升高，未达翻倍"
+    assert verified["round_focus"][0]["title"] == "核查炎症指标（未翻倍）"
+    assert verified["round_focus"][0]["reason"] == "动态复查未见翻倍趋势"
+    assert "变化（数值待核对）" not in json.dumps(verified, ensure_ascii=False)
 
 
 def test_same_report_same_time_different_lab_items_keep_distinct_citations_and_snippets(ai_case_rows):
@@ -731,44 +734,53 @@ def test_legacy_round_focus_and_bedside_questions_never_pair_by_index(ai_case_ro
     assert {q["question"] for q in v_un["bedside_questions"]} == {"共享会诊歧义追问？", "独立医嘱追问？"}
 
 
-def test_guard_doubling_claim_blocks_same_clause_multi_metric_and_unknown_metric_bleed():
-    """R2 P1-1 回归：同分句多指标（均翻倍/且翻倍）逐项核验，未知指标严禁借用单条结构化检验数值。"""
+def test_verifier_never_rewrites_multi_metric_or_non_lab_claims_and_never_injects_lab_values():
+    """WARD-ROUND-FINAL-01 回归：多指标与非检验表述均原样保留，绝不跨指标注入检验数值或改写语义。"""
     crp_195 = SourceCatalogEntry(
-        "L_CRP", "lab", "C反应蛋白 195", (), "", metric="CRP", display_name="C反应蛋白",
-        previous_num=100.0, current_num=195.0, previous_raw="100", current_raw="195",
+        "L_CRP",
+        "lab",
+        "C反应蛋白 195",
+        ({"table": "labtest_item_report", "document_id": "lab-crp", "time": "2026-04-03 06:00", "role": "current"},),
+        "C反应蛋白 195（前值 100）",
+        metric="CRP",
+        display_name="C反应蛋白",
+        previous_num=100.0,
+        current_num=195.0,
+        previous_raw="100",
+        current_raw="195",
     )
     alt_50 = SourceCatalogEntry(
-        "L_ALT", "lab", "谷丙转氨酶 50", (), "", metric="ALT", display_name="谷丙转氨酶",
-        previous_num=20.0, current_num=50.0, previous_raw="20", current_raw="50",
+        "L_ALT",
+        "lab",
+        "谷丙转氨酶 50",
+        ({"table": "labtest_item_report", "document_id": "lab-alt", "time": "2026-04-03 06:00", "role": "current"},),
+        "谷丙转氨酶 50（前值 20）",
+        metric="ALT",
+        display_name="谷丙转氨酶",
+        previous_num=20.0,
+        current_num=50.0,
+        previous_raw="20",
+        current_raw="50",
     )
-    crp_220 = SourceCatalogEntry(
-        "L_CRP2", "lab", "C反应蛋白 220", (), "", metric="CRP", display_name="C反应蛋白",
-        previous_num=100.0, current_num=220.0, previous_raw="100", current_raw="220",
-    )
-
-    # 1) 同分句「均翻倍」必须全部指标均 >=2.0 才保留，否则降级待核对，不得跨指标注入单条数值
-    out_both_fail = _guard_doubling_claim("CRP与ALT均翻倍", source_entries=[crp_195, alt_50])
-    assert "翻倍" not in out_both_fail and "195" not in out_both_fail and "50" not in out_both_fail
-    assert "变化（数值待核对）" in out_both_fail
-
-    assert _guard_doubling_claim("CRP与ALT均翻倍", source_entries=[crp_220, alt_50]) == "CRP与ALT均翻倍"
-
-    # 含未知指标的“均翻倍”也不得放行
-    out_plural_unknown = _guard_doubling_claim("CRP与尿量均翻倍", source_entries=[crp_220])
-    assert "翻倍" not in out_plural_unknown and "变化（数值待核对）" in out_plural_unknown
-
-    # 2) 同分句「CRP翻倍且ALT翻倍」分别核验各自陈述
-    out_conj = _guard_doubling_claim("CRP翻倍且ALT翻倍", source_entries=[crp_195, alt_50])
-    assert out_conj == "CRP由100升至195且ALT翻倍"
-
-    # 3) 仅存在单条 CRP 结构化数据时，“尿量翻倍”严禁借用 CRP 数值
-    out_urine = _guard_doubling_claim("尿量翻倍", source_entries=[crp_195])
-    assert out_urine == "尿量变化（数值待核对）"
-    assert "100" not in out_urine and "195" not in out_urine
-
-    # 4) 多指标陈述不得被单条无标签文本数值放行
-    out_unlabeled_multi = _guard_doubling_claim("CRP与ALT均翻倍", "100→200")
-    assert "翻倍" not in out_unlabeled_multi and "变化（数值待核对）" in out_unlabeled_multi
+    catalog = {"L_CRP": crp_195, "L_ALT": alt_50}
+    claims = [
+        ("CRP与ALT均翻倍", ["L_CRP", "L_ALT"]),
+        ("CRP与尿量均翻倍", ["L_CRP"]),
+        ("CRP翻倍且ALT翻倍", ["L_CRP", "L_ALT"]),
+        ("尿量翻倍", ["L_CRP"]),
+    ]
+    raw = {
+        "clinical_changes": [
+            {"summary": claim, "trend": "加重", "source_ids": sids}
+            for claim, sids in claims
+        ]
+    }
+    verified, _ = verify_ai_briefing(raw, catalog)
+    summaries = [item["summary"] for item in verified["clinical_changes"]]
+    assert summaries == [claim for claim, _ in claims]
+    for out in summaries:
+        assert "变化（数值待核对）" not in out
+        assert "100" not in out and "195" not in out and "20" not in out and "50" not in out
 
 
 def test_legacy_bedside_question_target_source_conflict_never_falls_back_to_other_focus(ai_case_rows):
@@ -859,20 +871,20 @@ def test_recovered_lab_trend_guard_and_other_consumable_filter():
 
 
 @pytest.mark.parametrize(
-    "code,name,unit,old,new,claim,expect_numeric_rewrite",
+    "code,name,unit,old,new,claim",
     [
-        ("CRP", "C反应蛋白", "mg/L", "100", "195", "CRP翻倍", True),
-        ("CRP", "C反应蛋白", "mg/L", "100", "195", "尿量翻倍", False),
-        ("CRP", "C反应蛋白", "mg/L", "100", "195", "CRP升高，尿量翻倍", False),
-        ("CRP", "C反应蛋白", "mg/L", "100", "195", "CRP升高且尿量翻倍", False),
-        ("HBA1C", "糖化血红蛋白", "%", "6.3", "8.5", "血红蛋白翻倍", False),
-        ("PDW", "血小板分布宽度", "fL", "12", "14", "血小板翻倍", False),
+        ("CRP", "C反应蛋白", "mg/L", "100", "195", "CRP翻倍"),
+        ("CRP", "C反应蛋白", "mg/L", "100", "195", "尿量翻倍"),
+        ("CRP", "C反应蛋白", "mg/L", "100", "195", "CRP升高，尿量翻倍"),
+        ("CRP", "C反应蛋白", "mg/L", "100", "195", "CRP升高且尿量翻倍"),
+        ("HBA1C", "糖化血红蛋白", "%", "6.3", "8.5", "血红蛋白翻倍"),
+        ("PDW", "血小板分布宽度", "fL", "12", "14", "血小板翻倍"),
     ],
 )
 def test_end_to_end_doubling_guard_never_injects_cross_metric_or_substring_values(
-    ai_case_rows, code, name, unit, old, new, claim, expect_numeric_rewrite
+    ai_case_rows, code, name, unit, old, new, claim
 ):
-    """WARD-ROUND-NUMERIC-FIX-01 端到端永久回归（build_brief_context -> build_ai_source_pack -> verify_ai_briefing）。"""
+    """WARD-ROUND-FINAL-01 端到端永久回归：取消正则改写后文本原样保留、零跨指标数值注入，且结构化检验权威与 lab_trends 保持不变。"""
     ai_case_rows["labtest_item_report"] = [
         _lab(
             day,
@@ -887,19 +899,273 @@ def test_end_to_end_doubling_guard_never_injects_cross_metric_or_substring_value
         )
         for day, val in ((2, old), (3, new))
     ]
-    _, catalog = build_ai_source_pack(_ctx())
+    ctx = _ctx()
+    _, catalog = build_ai_source_pack(ctx)
     labs = [(sid, entry) for sid, entry in catalog.items() if entry.category == "lab"]
     assert len(labs) == 1
     sid, src = labs[0]
+    assert src.metric
     assert src.previous_num == float(old) and src.current_num == float(new)
+    trends = extract_lab_trends(ctx)
+    assert len(trends) == 1 and trends[0]["previous"] == old and trends[0]["current"] == new
 
     raw = {"clinical_problems": [{"title": "变化核对", "current_situation": claim, "source_ids": [sid]}]}
     verified, _ = verify_ai_briefing(raw, catalog)
     text = verified["clinical_problems"][0]["current_situation"]
 
-    assert "翻倍" not in text
-    if expect_numeric_rewrite:
-        assert old in text and new in text
-    else:
-        assert old not in text and new not in text
-        assert "变化（数值待核对）" in text
+    assert text == claim
+    assert "变化（数值待核对）" not in text
+    assert old not in text and new not in text
+
+
+@pytest.mark.parametrize(
+    "case_id,claim_text,lab_code,lab_name,lab_unit,old,new",
+    [
+        ("T22", "proBNP较前升高约21%，未达翻倍", "BNP", "N端脑钠肽前体", "pg/mL", "1000", "1210"),
+        ("W18", "HGB升约16g/L（未翻倍），头昏、乏力、气促较前减轻", "HGB", "血红蛋白", "g/L", "64", "80"),
+    ],
+)
+def test_t22_and_w18_negated_doubling_preserved_verbatim_with_note_and_lab_sources(
+    ai_case_rows, case_id, claim_text, lab_code, lab_name, lab_unit, old, new
+):
+    """WARD-ROUND-FINAL-01 永久回归：T22/W18 含否定“未达翻倍/未翻倍”在同时关联 note 与 lab 来源时必须逐字原样保留。"""
+    ai_case_rows["labtest_item_report"] = [
+        _lab(
+            day,
+            val,
+            document_id=f"{case_id.lower()}-lab-{day}",
+            test_id=f"T{day}",
+            item_name=lab_name,
+            item_code=lab_code,
+            unit=lab_unit,
+            abnormal_indicator="H" if lab_code == "BNP" else "L",
+            specimen="血清" if lab_code == "BNP" else "全血",
+        )
+        for day, val in ((2, old), (3, new))
+    ]
+    _, catalog = build_ai_source_pack(_ctx())
+    n_id = next(sid for sid in catalog if sid.startswith("N"))
+    l_id = next(sid for sid in catalog if sid.startswith("L"))
+
+    raw = {
+        "clinical_problems": [
+            {
+                "title": f"{case_id}核心问题",
+                "status": "持续",
+                "current_situation": claim_text,
+                "change_summary": claim_text,
+                "bedside_check": "床旁核对症状与检验复查",
+                "check_type": "问诊",
+                "source_ids": [n_id, l_id],
+            }
+        ],
+        "clinical_changes": [
+            {"summary": claim_text, "trend": "持续", "source_ids": [n_id, l_id]},
+        ],
+        "round_focus": [
+            {"title": claim_text, "reason": claim_text, "source_ids": [n_id, l_id]},
+        ],
+    }
+    verified, _ = verify_ai_briefing(raw, catalog)
+    assert verified["clinical_problems"][0]["current_situation"] == claim_text
+    assert verified["clinical_problems"][0]["change_summary"] == claim_text
+    assert verified["clinical_changes"][0]["summary"] == claim_text
+    assert verified["round_focus"][0]["title"] == claim_text
+    assert verified["round_focus"][0]["reason"] == claim_text
+    assert "变化（数值待核对）" not in json.dumps(verified, ensure_ascii=False)
+
+
+def test_position_invariance_and_no_business_section_caps_truncation(ai_case_rows):
+    """WARD-ROUND-FINAL-01 Issue 2：取消业务级 _SECTION_CAPS 截断，同一有效项位于第1位或第5位均保留，各板块超旧上限全部带引用保留。"""
+    _, catalog = build_ai_source_pack(_ctx())
+    l_id = next(sid for sid in catalog if sid.startswith("L"))
+    n_id = next(sid for sid in catalog if sid.startswith("N"))
+    p_id = next(sid for sid in catalog if sid.startswith("P"))
+    o_id = next(sid for sid in catalog if sid.startswith("O"))
+
+    target_change = {"summary": "关键变化：血小板由 50 降至 41×10^9/L", "trend": "加重", "source_ids": [l_id]}
+    other_changes = [
+        {"summary": f"常规变化项 #{idx}", "trend": "持续", "source_ids": [l_id]}
+        for idx in range(1, 8)
+    ]
+
+    v_pos1, _ = verify_ai_briefing({"clinical_changes": [target_change, *other_changes]}, catalog)
+    v_pos5, _ = verify_ai_briefing(
+        {"clinical_changes": [*other_changes[:4], target_change, *other_changes[4:]]},
+        catalog,
+    )
+    assert len(v_pos1["clinical_changes"]) == 8
+    assert len(v_pos5["clinical_changes"]) == 8
+    assert v_pos1["clinical_changes"][0]["summary"] == target_change["summary"]
+    assert v_pos5["clinical_changes"][4]["summary"] == target_change["summary"]
+    assert v_pos1["clinical_changes"][0]["citation_indices"]
+    assert v_pos5["clinical_changes"][4]["citation_indices"]
+
+    raw_full = {
+        "clinical_problems": [
+            {
+                "title": f"临床问题 #{idx}",
+                "status": "持续",
+                "current_situation": f"问题现状 #{idx}",
+                "change_summary": f"变化 #{idx}",
+                "bedside_check": f"床旁核实动作 #{idx}",
+                "check_type": "核对",
+                "source_ids": [n_id, l_id],
+            }
+            for idx in range(1, 7)
+        ],
+        "clinical_changes": [target_change, *other_changes],
+        "plan_followup": [
+            {"plan": f"随访计划 #{idx}", "status": "部分进展", "detail": f"进展依据 #{idx}", "source_ids": [p_id, l_id]}
+            for idx in range(1, 8)
+        ],
+        "unresolved_issues": [
+            {"issue": f"待核实事项 #{idx}", "source_ids": [n_id if idx % 2 else o_id]}
+            for idx in range(1, 7)
+        ],
+    }
+    verified, stats = verify_ai_briefing(raw_full, catalog)
+    assert len(verified["clinical_problems"]) == 6
+    assert len(verified["clinical_changes"]) == 8
+    assert len(verified["plan_followup"]) == 7
+    assert len(verified["unresolved_issues"]) == 6
+    # 兼容投影也不再按旧 [:3]/[:4] 截断
+    assert len(verified["round_focus"]) == 6
+    assert len(verified["bedside_questions"]) == 6
+    assert stats["dropped_safety_limit"] == 0
+    cite_indices = {c["index"] for c in verified["citations"]}
+    for sec in ("clinical_problems", "clinical_changes", "plan_followup", "unresolved_issues", "round_focus", "bedside_questions"):
+        for item in verified[sec]:
+            assert item["citation_indices"]
+            assert set(item["citation_indices"]) <= cite_indices
+
+
+def test_critical_pinning_prepends_without_evicting_valid_problems_or_round_focus(ai_case_rows):
+    """WARD-ROUND-FINAL-01 Issue 2：危急事件强置顶时必须前插，绝不挤出原有的 5+ 条有效临床问题或 round_focus。"""
+    ai_case_rows["crisis_value_record"] = [
+        _record(
+            3,
+            "危急值：血清钾 6.8 mmol/L，已电话通知值班医师。",
+            document_id="crit-no-evict",
+            record_datetime="2026-04-03T06:50:00",
+            submit_datetime="2026-04-03T06:51:00",
+            update_time="2026-04-03T06:51:00",
+            document_title="危急值记录",
+        )
+    ]
+    _, catalog = build_ai_source_pack(_ctx())
+    c_id = next(sid for sid in catalog if sid.startswith("C"))
+    n_id = next(sid for sid in catalog if sid.startswith("N"))
+    l_id = next(sid for sid in catalog if sid.startswith("L"))
+
+    raw = {
+        "clinical_problems": [
+            {
+                "title": f"原有有效问题 #{idx}",
+                "status": "持续",
+                "current_situation": f"客观现状 #{idx}",
+                "bedside_check": f"床旁核对 #{idx}",
+                "source_ids": [n_id, l_id],
+            }
+            for idx in range(1, 7)
+        ]
+    }
+    verified, stats = verify_ai_briefing(raw, catalog)
+    assert stats["pinned_critical_count"] == 1
+    assert stats["kept_items"] == 7
+    assert len(verified["clinical_problems"]) == 7
+    assert verified["clinical_problems"][0]["pinned_critical"] is True
+    assert verified["clinical_problems"][0]["source_ids"] == [c_id]
+    assert [p["title"] for p in verified["clinical_problems"][1:]] == [f"原有有效问题 #{idx}" for idx in range(1, 7)]
+
+    assert len(verified["round_focus"]) == 7
+    assert verified["round_focus"][0]["pinned_critical"] is True
+    assert verified["round_focus"][0]["source_ids"] == [c_id]
+    assert [f["title"] for f in verified["round_focus"][1:]] == [f"原有有效问题 #{idx}" for idx in range(1, 7)]
+
+
+def test_invalid_sources_still_rejected_and_safety_limit_caps_at_50(ai_case_rows, caplog):
+    """WARD-ROUND-FINAL-01 Issue 2：无效出处继续硬剔除，超过 50 条资源安全上限时截断并记录 dropped_safety_limit 与告警日志。"""
+    _, catalog = build_ai_source_pack(_ctx())
+    l_id = next(sid for sid in catalog if sid.startswith("L"))
+
+    items = [{"summary": "编造出处前置项", "trend": "持续", "source_ids": ["NO_SUCH_ID"]}]
+    items.extend(
+        {"summary": f"有效变化 #{idx}", "trend": "持续", "source_ids": [l_id]}
+        for idx in range(1, _SECTION_SAFETY_LIMIT + 4)
+    )
+    items.append({"summary": "编造出处尾项", "trend": "持续", "source_ids": ["BAD_ID_TAIL"]})
+
+    with caplog.at_level("WARNING"):
+        verified, stats = verify_ai_briefing({"clinical_changes": items}, catalog)
+
+    assert _SECTION_SAFETY_LIMIT == 50
+    assert len(verified["clinical_changes"]) == _SECTION_SAFETY_LIMIT
+    assert stats["kept_items"] == _SECTION_SAFETY_LIMIT
+    assert stats["dropped_invalid_source"] == 2
+    assert stats["dropped_safety_limit"] == 3
+    assert any("安全上限" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_cache_version_bump_invalidates_legacy_pre_fix_cache_entries(ai_case_rows, tmp_path):
+    """WARD-ROUND-FINAL-01 Issue 2：新增 AI_BRIEFING_CACHE_VERSION 隔离旧版缓存，且不改动 API schema_version。"""
+    assert AI_BRIEFING_CACHE_VERSION == "post-v2"
+    ctx = _ctx()
+    cache = PatientPanoramaCache(cache_dir=tmp_path)
+
+    # 预埋一条不带 AI_BRIEFING_CACHE_VERSION 的旧版缓存（当前 ai_case_rows 为重症专科 -> resolved_mode="deep"）
+    legacy_key = build_panorama_cache_key(
+        schema_version=f"{AI_BRIEFING_SCHEMA_VERSION}|{AI_BRIEFING_PROMPT_VERSION}|deep",
+        institute_id=ctx.case[0],
+        patient_id=ctx.case[1],
+        visit_id=ctx.case[2],
+        content_hash=ctx.version,
+    )
+    stale_payload = {
+        "status": "ready",
+        "schema_version": AI_BRIEFING_SCHEMA_VERSION,
+        "model": "stale-legacy-model",
+        "source_count": 1,
+        "clinical_problems": [],
+        "clinical_changes": [{"summary": "旧版被改写缓存：未达变化（数值待核对）", "trend": "持续", "source_ids": ["L1"], "sources": []}],
+        "plan_followup": [],
+        "unresolved_issues": [],
+        "round_focus": [],
+        "bedside_questions": [],
+        "citations": [],
+        "lab_trends": [],
+    }
+    await cache.get_or_compute(legacy_key, lambda: asyncio.sleep(0, result=stale_payload))
+
+    calls = 0
+
+    async def fresh_generate(prompt: str, **kwargs):
+        nonlocal calls
+        calls += 1
+        payload = {
+            "clinical_changes": [{"summary": "proBNP较前升高约21%，未达翻倍", "trend": "加重", "source_ids": ["L1"]}],
+            "plan_followup": [],
+            "unresolved_issues": [],
+        }
+        return {"model": "intranet-qwen", "content": json.dumps(payload, ensure_ascii=False)}
+
+    first = await generate_ai_briefing(
+        ctx,
+        cache,
+        lambda: SimpleNamespace(generate=fresh_generate, model="intranet-qwen"),
+    )
+    assert calls == 1
+    assert first["status"] == "ready"
+    assert first["cache_hit"] is False
+    assert first["schema_version"] == AI_BRIEFING_SCHEMA_VERSION
+    assert first["clinical_changes"][0]["summary"] == "proBNP较前升高约21%，未达翻倍"
+
+    second = await generate_ai_briefing(
+        ctx,
+        cache,
+        lambda: pytest.fail("命中新版 post-v2 缓存后不应再次调用模型"),
+    )
+    assert second["status"] == "ready"
+    assert second["cache_hit"] is True
+    assert second["clinical_changes"][0]["summary"] == "proBNP较前升高约21%，未达翻倍"
