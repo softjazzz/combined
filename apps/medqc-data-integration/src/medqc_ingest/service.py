@@ -198,7 +198,11 @@ class ExtractService:
                     counts["fetched"] += len(records)
                     continue
                 records = build_records(columns, rows, spec.key_fields)
-                if "source_revision" in spec.source_columns:
+                safecheck = bool(
+                    spec.name == "web.surgery_safecheck_record" and spec.publish
+                    and "surgeon_statement" in spec.publish.required_columns
+                )
+                if safecheck or "source_revision" in spec.source_columns:
                     # 在数据事务内提前验证，错误版本不得取代当前 raw 或推进水位。
                     for record in records:
                         project_record(spec,record.payload,window_start)
@@ -212,6 +216,7 @@ class ExtractService:
                         batch_id,
                         window_start,
                         window_end,
+                        **({"safecheck": True} if safecheck else {}),
                     )
                     for reason in ORDER_REVIEWS:
                         if part.get(reason):

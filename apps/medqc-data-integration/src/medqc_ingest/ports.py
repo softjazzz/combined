@@ -79,6 +79,8 @@ class IngestRepository(Protocol):
         batch_id: int,
         start: datetime,
         end: datetime,
+        *,
+        safecheck: bool = False,
     ) -> Mapping[str, int]: ...
 
     def advance_checkpoint(

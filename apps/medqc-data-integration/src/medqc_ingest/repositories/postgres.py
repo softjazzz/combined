@@ -269,13 +269,15 @@ class PostgresIngestRepository:
         batch_id: int,
         start: datetime,
         end: datetime,
+        *,
+        safecheck: bool = False,
     ) -> Mapping[str, int]:
         if not records:
             return {"inserted": 0, "updated": 0, "unchanged": 0}
         try:
             hashes = [record.source_key_hash for record in records]
             with self._data.cursor() as cursor:
-                guarded = self.review_enabled or interface in ORDERS
+                guarded = self.review_enabled or interface in ORDERS or safecheck
                 lock_orders = " FOR UPDATE" if guarded else ""
                 cursor.execute(
                     "SELECT source_key_hash,row_hash,schema_hash,source_window_start "
@@ -306,7 +308,13 @@ class PostgresIngestRepository:
                     )
                     incoming = {r.source_key_hash:r.payload for r in records}
                     for key, previous_payload, previous_window in cursor.fetchall():
-                        if interface in ORDERS:
+                        if safecheck:
+                            from medqc_ingest.safecheck import check_update
+
+                            if start < previous_window or existing[key][1] != schema_hash:
+                                raise IngestError(ErrorKind.KEY, "safecheck_window")
+                            check_update(previous_payload, incoming[key])
+                        elif interface in ORDERS:
                             if start < previous_window:
                                 reason = "order_older_window"
                             elif existing[key][1] != schema_hash:
