@@ -833,3 +833,51 @@ async def test_r2_group_c_llm_twice_returning_wrong_approved_is_still_blocked(te
     assert res.llm_call_count == 2
     assert res.model_failure_diagnostics is not None
     assert "approval_passage_lacks_disposition" in res.model_failure_diagnostics["validation_codes"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_r2_group_a_first_course_internal_subitems_allowed_but_sibling_blocked() -> None:
+    """首次病程病例特点内部含“4.体格检查：”“5.院内辅助检查：”编号子项须允许完整提取，仍拦截跨入“初步诊断：”。"""
+    fc_sub = "1.中年男性，反复咳嗽3天。4.体格检查：双肺呼吸音粗。5.院内辅助检查：胸部CT示右下肺炎。"
+    fc_with_subitems = f"新建S章节:本病例特点：:{fc_sub}   初步诊断：:1.社区获得性肺炎   诊疗计划：:抗感染。"
+    llm_sub_ok = _FakeLLM(
+        [
+            {
+                "status": "found",
+                "heading_text": "本病例特点：:",
+                "section_text": fc_sub,
+                "next_heading_text": "初步诊断：:",
+            }
+        ]
+    )
+    r_sub_ok = await locate_document_section_via_llm(
+        snapshot_hash="r2-sub-ok",
+        source_key="first_course_record",
+        document_id="FC-SUB-1",
+        record_content=fc_with_subitems,
+        section_label="病例特点",
+        llm_client=llm_sub_ok,
+    )
+    assert r_sub_ok.status == "found" and r_sub_ok.section_text == fc_sub
+
+    llm_sub_cross = _FakeLLM(
+        [
+            {
+                "status": "found",
+                "heading_text": "本病例特点：:",
+                "section_text": f"{fc_sub}   初步诊断：:1.社区获得性肺炎",
+                "next_heading_text": "诊疗计划：:",
+            }
+        ]
+    )
+    r_sub_cross = await locate_document_section_via_llm(
+        snapshot_hash="r2-sub-cross",
+        source_key="first_course_record",
+        document_id="FC-SUB-2",
+        record_content=fc_with_subitems,
+        section_label="病例特点",
+        llm_client=llm_sub_cross,
+    )
+    assert r_sub_cross.status == "verification_failed"
+    assert r_sub_cross.reason_code == "crosses_section_boundary"

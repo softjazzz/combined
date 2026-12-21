@@ -81,6 +81,21 @@ _BOUNDARY_HEADINGS: tuple[str, ...] = tuple(
         )
     )
 )
+_FIRST_COURSE_SIBLING_BOUNDARIES: tuple[str, ...] = (
+    "主诉",
+    "病例特点",
+    "拟诊讨论",
+    "初步诊断",
+    "入院诊断",
+    "中医诊断",
+    "西医诊断",
+    "诊断依据",
+    "鉴别诊断",
+    "诊疗计划",
+    "医师签名",
+    "住院医生签名",
+    "住院医师签名",
+)
 _HEADING_DECORATION_PREFIX_RE = re.compile(
     r"^(?:[（(]?(?:[一二三四五六七八九十]+|\d{1,2})[）)、.．]\s*)*[【\[]*"
 )
@@ -277,11 +292,15 @@ def _find_exact_occurrences(haystack: str, needle: str) -> list[tuple[int, int]]
     return hits
 
 
-def _scan_top_level_headings(text: str) -> tuple[_TopLevelHeading, ...]:
+def _scan_top_level_headings(
+    text: str,
+    *,
+    boundary_headings: tuple[str, ...] = _BOUNDARY_HEADINGS,
+) -> tuple[_TopLevelHeading, ...]:
     """复用既有纯结构边界分类器扫描顶层有效已知栏目标题（跳过引号/括号/外层冒号嵌套）。"""
     if not text:
         return ()
-    pattern, canonical_by_compact = _compiled_section_spec(_BOUNDARY_HEADINGS)
+    pattern, canonical_by_compact = _compiled_section_spec(boundary_headings)
     closed_parens = _closed_parenthesis_spans(text)
     paren_idx = 0
     prev_match: re.Match[str] | None = None
@@ -465,7 +484,14 @@ def _verify_section_attribution_and_boundaries(
 
     返回 (ok, reason_code, verified_heading_text)。
     """
-    headings = _scan_top_level_headings(body)
+    # 首次病程“病例特点”依 WS/T 500.37—2016 内部天然包含“4.体格检查：”“5.院内辅助检查：”等编号子项，
+    # 其顶层同级分节边界为拟诊讨论/初步诊断/诊断依据/鉴别诊断/诊疗计划/签名；其余栏目沿用全量边界集。
+    boundary_set = (
+        _FIRST_COURSE_SIBLING_BOUNDARIES
+        if section_label == "病例特点"
+        else _BOUNDARY_HEADINGS
+    )
+    headings = _scan_top_level_headings(body, boundary_headings=boundary_set)
     allowed_labels = _EQUIVALENT_TARGET_LABELS.get(section_label, frozenset({section_label}))
 
     # 1. 同文书若存在多个同目标顶层标准栏目标题，视为重复歧义，拒绝猜选。
@@ -523,10 +549,11 @@ def _verify_section_attribution_and_boundaries(
         if body[prev_h.body_start : start].strip():
             return False, "incomplete_section_prefix", ""
 
-    # 5. 核验尾部边界完整：禁止只截取栏目中间片段冒充完整栏目。
+    # 5. 核验尾部边界完整：禁止只截取栏目中间片段冒充完整栏目（仅忽略紧邻下一顶层标题前的纯空白与末尾句读）。
     upper_bound = next_h.token_start if next_h is not None else len(body)
     trailing = body[end:upper_bound].strip()
-    if trailing:
+    trailing_substantive = trailing.strip(" \t\r\n\u3000。；;，,、:：")
+    if trailing_substantive:
         next_clean = next_heading_text.strip()
         is_explicit_next_heading = bool(
             next_clean
@@ -576,7 +603,12 @@ def _section_locator_prompt(
         "严格要求：\n"
         "1. 只阅读下方提供的单篇文书原文，严禁虚构、改写、纠错、总结或补充任何原文中没有的字词。\n"
         f"2. 判断本篇文书本身是否包含正式的「{section_label}」栏目（兼容无换行单行文本、内部空格、非标准等价标题如“本病例特点：”及模板前缀）。\n"
-        "3. 严禁错栏：绝不能把“既往史”“诊断依据”“体格检查”“主诉”等其他栏目的正文当作目标栏目返回。\n"
+        + (
+            "   注意：首次病程「病例特点」内部常包含“4.体格检查：”“5.院内辅助检查：”“院外辅助检查：”等编号子项，这些均属于病例特点正文，须完整保留直至“拟诊讨论/初步诊断/诊断依据/鉴别诊断/诊疗计划”等下一顶层栏目之前。\n"
+            if section_label == "病例特点"
+            else ""
+        )
+        + "3. 严禁错栏：绝不能把“既往史”“诊断依据”“体格检查”“主诉”等其他栏目的正文当作目标栏目返回。\n"
         "4. 严禁把“外院病历摘录”、引号/括号内引述、既往病历引用或正文普通提及当作本院正式栏目。\n"
         "5. 若存在唯一明确的本院正式栏目，status 填 \"found\"：\n"
         "   - heading_text：紧邻该栏目正文之前的【原始栏目标题及分隔符逐字原样】（如“现病史：”“本病例特点：”“主  诉：”）；\n"
