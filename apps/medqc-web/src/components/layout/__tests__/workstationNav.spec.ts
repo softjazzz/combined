@@ -43,6 +43,7 @@ describe('workstationNav 选中项', () => {
     [route(`${B}/drg/payment`), 'drg'],
     [route(`${B}/grouper`), 'drg'],
     [route(`${B}/data`), 'data'],
+    [route(`${B}/discharge-styles`), 'discharge-styles'],
   ])('%o → %s', (r, key) => {
     expect(findActiveNav(WORKSTATION_NAV, r)?.item.key).toBe(key)
   })
@@ -110,6 +111,7 @@ describe('workstationNav 可见性', () => {
     [`${B}/qc-reference-catalogs`]: ['admin', 'qc_manager', 'qc_staff', 'sync_admin', 'super_admin'],
     [`${B}/customer-sample-validation/surgery-catalog`]: ['admin', 'qc_manager', 'qc_staff', 'sync_admin', 'super_admin'],
     [`${B}/rules/validation`]: ['admin', 'qc_manager'],
+    [`${B}/discharge-styles`]: ['admin', 'qc_manager', 'super_admin'],
   }
   const resolvePermission = (to: { path: string }) => permissions[to.path]
 
@@ -128,6 +130,7 @@ describe('workstationNav 可见性', () => {
     expect(visible).not.toContain('message-center')
     expect(visible).not.toContain('surgery-catalog')
     expect(visible).not.toContain('rule-validation')
+    expect(visible).not.toContain('discharge-styles')
     expect(visible).toContain('worklist')
   })
 
@@ -149,11 +152,12 @@ describe('workstationNav 可见性', () => {
         resolvePermission,
       }),
     )
-    // 保留业务线全部入口，并接入独立首页质控入口。
-    expect(visible).toHaveLength(27)
+    // 保留业务线全部入口，并接入独立首页质控与出院科室写法配置入口。
+    expect(visible).toHaveLength(28)
     expect(visible).toContain('feedback-worklist')
     expect(visible).toContain('frontpage-qc-v2')
     expect(visible).toContain('rule-validation')
+    expect(visible).toContain('discharge-styles')
   })
 
   it('super_admin 可见全部非演示专属导航入口，且不误显演示反馈入口', () => {
