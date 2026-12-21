@@ -321,3 +321,69 @@ it('按节确认接口携带临床来源、三键与服务端待审句块列表'
     apiClient.defaults.adapter = original
   }
 })
+
+it('getMdtEvidence 在超过 64 条或 1024 字符上限时自动分批请求并按原序合并', async () => {
+  const { apiClient } = await import('@/services/apiService')
+  const { getMdtEvidence } = await import('@/services/mdt-material-service')
+  const original = apiClient.defaults.adapter
+  const batches: string[][] = []
+  try {
+    apiClient.defaults.adapter = async (config) => {
+      const factIdsParam = String((config.params as Record<string, unknown>)?.fact_ids ?? '')
+      const ids = factIdsParam ? factIdsParam.split(',') : []
+      // 严格校验每一次出站请求都满足后端 /evidence 路由上限（<=64 条 且 <=1024 字符）
+      expect(ids.length).toBeGreaterThan(0)
+      expect(ids.length).toBeLessThanOrEqual(64)
+      expect(factIdsParam.length).toBeLessThanOrEqual(1024)
+      batches.push(ids)
+      return {
+        config,
+        headers: {},
+        status: 200,
+        statusText: 'OK',
+        data: {
+          success: true,
+          data: {
+            items: ids.map((fid) => ({
+              fact_id: fid,
+              available: true,
+              source: '检验报告',
+              time: '2026-07-16T08:00:00+08:00',
+              quote: `quote-${fid}`,
+              before: '',
+              after: '',
+            })),
+          },
+        },
+      }
+    }
+
+    // 1. 恰好 64 条：单次请求
+    const ids64 = Array.from({ length: 64 }, (_, i) => `L${String(i + 1).padStart(2, '0')}`)
+    const res64 = await getMdtEvidence(patient, 'M-64', ids64)
+    expect(batches).toHaveLength(1)
+    expect(res64.items.map((x) => x.fact_id)).toEqual(ids64)
+
+    // 2. 65 条（含重复）：自动拆为 64 + 1 并按原序合并
+    batches.length = 0
+    const ids65 = Array.from({ length: 65 }, (_, i) => `L${String(i + 1).padStart(2, '0')}`)
+    const res65 = await getMdtEvidence(patient, 'M-65', [...ids65, 'L01'])
+    expect(batches.map((b) => b.length)).toEqual([64, 1])
+    expect(res65.items.map((x) => x.fact_id)).toEqual(ids65)
+
+    // 3. 长编号触发 1024 字符上限：同样自动拆批不越界
+    batches.length = 0
+    const longIds = Array.from({ length: 50 }, (_, i) => `LONG_REF_ID_TOKEN_${String(i + 1).padStart(6, '0')}`)
+    const resLong = await getMdtEvidence(patient, 'M-LONG', longIds)
+    expect(batches.length).toBeGreaterThan(1)
+    expect(resLong.items.map((x) => x.fact_id)).toEqual(longIds)
+
+    // 4. 空数组不发请求
+    batches.length = 0
+    const resEmpty = await getMdtEvidence(patient, 'M-EMPTY', [])
+    expect(batches).toHaveLength(0)
+    expect(resEmpty.items).toEqual([])
+  } finally {
+    apiClient.defaults.adapter = original
+  }
+})

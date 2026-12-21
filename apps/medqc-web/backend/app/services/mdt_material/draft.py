@@ -7,6 +7,7 @@ import re
 
 from .extraction import checklist_department
 from .length import COUNTS, blocks
+from .structured_projection import dx_semantic_key
 from .validation import _NO_RECORD, clean_text, structured_evidence
 
 _LEADING_INDEX_OR_DX = re.compile(
@@ -60,41 +61,86 @@ def _diagnosis_norm(text: str) -> str:
     return compact.lower()
 
 
+_DANGLING_FRAGMENT_RE = re.compile(r"(?:为|是|的|及|与|和|、|：|:|，|,|；|;)$")
+_CONNECTIVE_FRAGMENT_RE = re.compile(
+    r"^(?:遂以|予以|加以|故以|并以|从而|因此|故拟|遂拟|拟行|拟予|考虑|建议|提示|以及|或者)$"
+)
+_DX_MULTI_SPLIT_RE = re.compile(r"[；;\n]+|(?<=\S)(?<!\d)\s*(?=\d{1,2}[、.．]\s*[\u4e00-\u9fff])")
+
+
+def _is_degenerate_fragment(text: str) -> bool:
+    stripped = str(text or "").strip().rstrip("。.")
+    if len(stripped) < 2:
+        return True
+    if _DANGLING_FRAGMENT_RE.search(stripped) or _CONNECTIVE_FRAGMENT_RE.fullmatch(stripped):
+        return True
+    return False
+
+
+def _split_raw_dx_items(text: str) -> list[str]:
+    """先按分号/换行/编号拆分复合诊断子项，清理尾部多余分隔符后再逐项处理。"""
+    parts = [p.strip().strip("；;，, ") for p in _DX_MULTI_SPLIT_RE.split(text or "") if p.strip().strip("；;，, ")]
+    if len(parts) > 1:
+        return parts
+    single = str(text or "").strip().strip("；; ")
+    return [single] if single else []
+
+
+def _dx_sub_keys(text: str) -> list[tuple[str, str, str, str]]:
+    keys = [dx_semantic_key(p) for p in _split_raw_dx_items(text)]
+    return [k for k in keys if len(k[0]) >= 2]
+
+
 def _dedupe_diagnoses(items: list[dict], facts: list[dict]) -> list[dict]:
-    """合并模型重复输出的相同诊断，再补充未覆盖的已抽取诊断，避免同一诊断反复出现。"""
+    """合并模型重复输出的语义相同诊断，再逐子项补充未覆盖的已抽取诊断。
+
+    统一处理顺序：
+    原始诊断事实（不因 fact_id 已使用而整条跳过）→ 拆分具有独立语义的诊断子项 → 逐项过滤无效残片
+    → 逐项按语义签名（区分确诊/待排、现病/既往、肯定/否定、不同限定条件与编号）判断是否已覆盖 → 保留未覆盖的有效诊断及原始引用。
+    """
     deduped: list[dict] = []
-    norm_to_idx: dict[str, int] = {}
+    key_to_idx: dict[tuple[str, str, str, str], int] = {}
+    covered_keys: set[tuple[str, str, str, str]] = set()
+
     for entry in items:
-        norm = _diagnosis_norm(entry["text"])
-        if norm and norm in norm_to_idx:
-            target = deduped[norm_to_idx[norm]]
+        if _is_degenerate_fragment(entry.get("text", "")):
+            continue
+        sem_key = dx_semantic_key(entry["text"])
+        if len(sem_key[0]) >= 2 and sem_key in key_to_idx:
+            target = deduped[key_to_idx[sem_key]]
             target["fact_ids"] = list(dict.fromkeys([*target["fact_ids"], *entry["fact_ids"]]))
             continue
-        if norm:
-            norm_to_idx[norm] = len(deduped)
+        if len(sem_key[0]) >= 2:
+            key_to_idx[sem_key] = len(deduped)
+            covered_keys.add(sem_key)
+        for sub_key in _dx_sub_keys(entry["text"]):
+            covered_keys.add(sub_key)
         deduped.append(entry)
 
-    diagnosed = {ref for entry in deduped for ref in entry["fact_ids"]}
-    existing_norms = [n for n in norm_to_idx if len(n) >= 2]
     for fact in facts:
-        if fact.get("category") != "诊断" or fact["fact_id"] in diagnosed:
+        if fact.get("category") != "诊断" or not fact.get("fact_id"):
             continue
-        f_norm = _diagnosis_norm(fact["quote"])
-        if f_norm and (
-            f_norm in norm_to_idx
-            or (len(f_norm) >= 4 and any(f_norm in ex for ex in existing_norms))
-        ):
-            diagnosed.add(fact["fact_id"])
+        quote = str(fact.get("quote") or "").strip()
+        if not quote:
             continue
-        entry = sentence(
-            {"text": fact["quote"], "fact_ids": [fact["fact_id"]]},
-            f"dx-{len(deduped) + 1}",
-        )
-        if f_norm:
-            norm_to_idx[f_norm] = len(deduped)
-            existing_norms.append(f_norm)
-        diagnosed.add(fact["fact_id"])
-        deduped.append(entry)
+        raw_parts = _split_raw_dx_items(quote)
+        if not raw_parts:
+            continue
+        for part_text in raw_parts:
+            if _is_degenerate_fragment(part_text):
+                continue
+            part_key = dx_semantic_key(part_text)
+            if len(part_key[0]) < 2:
+                continue
+            if part_key in covered_keys:
+                continue
+            entry = sentence(
+                {"text": part_text, "fact_ids": [fact["fact_id"]]},
+                f"dx-{len(deduped) + 1}",
+            )
+            key_to_idx[part_key] = len(deduped)
+            covered_keys.add(part_key)
+            deduped.append(entry)
 
     for i, entry in enumerate(deduped, 1):
         entry["block_id"] = f"b-dx-{i}"
@@ -106,6 +152,7 @@ def _reconcile_prior_consults(
     facts: list[dict],
     *,
     staff_names: tuple[str, ...] = (),
+    doc_depts: dict[str, str] | None = None,
 ) -> list[dict]:
     """按会诊文书聚合去重、修正日期漂移、剥离医师姓名并补齐遗漏的截止前会诊。"""
     fact_by_id = {f["fact_id"]: f for f in facts if isinstance(f, dict) and f.get("fact_id")}
@@ -165,7 +212,18 @@ def _reconcile_prior_consults(
         if not parts:
             continue
         body = _join_clauses(parts)
-        text = f"{doc_date}，{body}" if doc_date and not body.startswith(doc_date) else body
+        dept = (doc_depts or {}).get(doc_id, "") or next(
+            (str(f.get("consult_dept") or "").strip() for f in doc_facts if f.get("consult_dept")),
+            "",
+        )
+        prefix_label = f"{dept}会诊意见：" if dept else "会诊意见："
+        if dept and (body.startswith(f"{dept}会诊") or f"{dept}会诊" in body[:24]):
+            labeled = body
+        elif not dept and body.startswith("会诊意见"):
+            labeled = body
+        else:
+            labeled = f"{prefix_label}{body}"
+        text = f"{doc_date} {labeled}".strip() if doc_date and not labeled.startswith(doc_date) else labeled
         aggregated.append(
             {
                 "block_id": f"b-pc-{len(aggregated) + 1}",
@@ -230,7 +288,32 @@ def rows(raw: dict, key: str) -> list[dict]:
     return result
 
 
-def sentence(row, key, fields=("text",)) -> dict:
+def _expand_card_refs(
+    refs: list[str],
+    card_map: dict[str, dict] | None = None,
+    *,
+    allowed_refs: set[str] | None = None,
+) -> list[str]:
+    """将当前病例已登记的候选卡编号（LT/XT/PC/DX）确定性展开为底层原始 fact_ids；未知、越界或跨清单编号一律不展开。"""
+    expanded: list[str] = []
+    for ref in refs:
+        if card_map and ref in card_map:
+            card_fids = list(card_map[ref].get("fact_ids") or ())
+            if card_fids and (allowed_refs is None or set(card_fids).issubset(allowed_refs)):
+                expanded.extend(card_fids)
+                continue
+        expanded.append(ref)
+    return list(dict.fromkeys(expanded))
+
+
+def sentence(
+    row,
+    key,
+    fields=("text",),
+    *,
+    card_map: dict[str, dict] | None = None,
+    allowed_refs: set[str] | None = None,
+) -> dict:
     if isinstance(row, str):
         row = {"text": row}
     if not isinstance(row, dict):
@@ -249,13 +332,101 @@ def sentence(row, key, fields=("text",)) -> dict:
         "block_id": "b-" + key,
         "text": text,
         "inferred": row.get("inferred") is True,
-        "fact_ids": list(dict.fromkeys(refs)),
+        "fact_ids": _expand_card_refs(refs, card_map, allowed_refs=allowed_refs),
     }
 
 
-def _issues(raw: dict, inputs: dict) -> list[dict]:
+_POINT_INDEX_STR_RE = re.compile(r"^(?:[Qq#]\s*)?0*(\d+)$")
+
+
+def _parse_point_index(value: object) -> int | None:
+    if type(value) is int:
+        return value
+    if isinstance(value, str):
+        m = _POINT_INDEX_STR_RE.fullmatch(value.strip())
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def _merge_single_point_issues(issues: list[dict]) -> dict:
+    """单讨论议题被模型拆成顺序多条 issues 时安全归并，先逐条硬校验每条子项均带有效非空 fact_ids 与 evidence。"""
+    conflict_texts: list[str] = []
+    conflict_refs: list[str] = []
+    conflict_inferred = False
+    merged_evidence: list[dict] = []
+    asked: list[str] = []
+
+    for item in issues:
+        raw_conflict = item.get("conflict")
+        if isinstance(raw_conflict, str):
+            c_text = clean(raw_conflict)
+            c_refs = item.get("fact_ids", [])
+            c_inf = item.get("inferred") is True
+        elif isinstance(raw_conflict, dict):
+            c_text = clean(raw_conflict.get("text"))
+            c_refs = raw_conflict.get("fact_ids", [])
+            c_inf = raw_conflict.get("inferred") is True
+        else:
+            raise DraftError("discussion_mismatch")
+        if (
+            not c_text
+            or not isinstance(c_refs, list)
+            or not c_refs
+            or any(not isinstance(r, str) or not r.strip() for r in c_refs)
+        ):
+            raise DraftError("discussion_mismatch")
+        if c_text not in conflict_texts:
+            conflict_texts.append(c_text)
+        conflict_refs.extend(c_refs)
+        conflict_inferred = conflict_inferred or c_inf
+
+        ev = item.get("evidence")
+        if not isinstance(ev, list) or not ev or not all(isinstance(row, dict) for row in ev):
+            raise DraftError("missing_discussion_evidence")
+        merged_evidence.extend(ev)
+        raw_asked = item.get("ask_departments")
+        if isinstance(raw_asked, list):
+            asked.extend(d for d in raw_asked if isinstance(d, str))
+
+    return {
+        "point_index": 1,
+        "conflict": {
+            "text": _join_clauses(conflict_texts),
+            "fact_ids": list(dict.fromkeys(conflict_refs)),
+            "inferred": conflict_inferred,
+        },
+        "evidence": merged_evidence,
+        "ask_departments": list(dict.fromkeys(asked)),
+    }
+
+
+def _issues(
+    raw: dict,
+    inputs: dict,
+    *,
+    card_map: dict[str, dict] | None = None,
+    structured_ids_out: set[int] | None = None,
+) -> list[dict]:
     count = len(inputs["discussion_points"])
     issues = rows(raw, "issues")
+    if 1 <= count <= 5 and issues:
+        parsed = [_parse_point_index(item.get("point_index")) for item in issues]
+        issues = [
+            ({**item, "point_index": idx} if idx is not None else item)
+            for item, idx in zip(issues, parsed)
+        ]
+        if (
+            count == 1
+            and len(issues) > 1
+            and all(type(idx) is int for idx in parsed)
+            and sorted(parsed) == list(range(1, len(issues) + 1))
+        ):
+            issues = [_merge_single_point_issues(issues)]
+        elif len(issues) == count:
+            raw_indexes = [item.get("point_index") for item in issues]
+            if raw_indexes == list(range(0, count)) or (count == 1 and raw_indexes == [None]):
+                issues = [{**item, "point_index": i} for i, item in enumerate(issues, 1)]
     indexes = [item.get("point_index") for item in issues]
     if (
         not 1 <= count <= 5
@@ -266,8 +437,18 @@ def _issues(raw: dict, inputs: dict) -> list[dict]:
     result = []
     for issue in sorted(issues, key=lambda i: i["point_index"]):
         index = issue["point_index"]
-        evidence = rows(issue, "evidence")
-        if not evidence:
+        raw_evidence = rows(issue, "evidence")
+        if not raw_evidence:
+            raise DraftError("missing_discussion_evidence")
+        evidence_blocks = _resolve_section_items(
+            raw_evidence,
+            f"is-{index}",
+            ("text",),
+            slice_limit=None,
+            card_map=card_map,
+            structured_ids_out=structured_ids_out,
+        )
+        if not evidence_blocks:
             raise DraftError("missing_discussion_evidence")
         conflict = issue.get("conflict")
         if isinstance(conflict, str):
@@ -278,15 +459,23 @@ def _issues(raw: dict, inputs: dict) -> list[dict]:
         result.append(
             {
                 "point_index": index,
-                "conflict": sentence(conflict, f"is-{index}-conflict"),
-                "evidence": [sentence(row, f"is-{index}-{i}") for i, row in enumerate(evidence, 1)],
+                "conflict": sentence(conflict, f"is-{index}-conflict", card_map=card_map),
+                "evidence": evidence_blocks,
                 "ask_departments": [d for d in inputs["departments"] if d in asked],
             }
         )
     return result
 
 
-def _responses(raw: dict, candidates: list[dict], section: str, field: str, decision: str) -> list[dict]:
+def _responses(
+    raw: dict,
+    candidates: list[dict],
+    section: str,
+    field: str,
+    decision: str,
+    *,
+    card_map: dict[str, dict] | None = None,
+) -> list[dict]:
     items = rows(raw, section)
     expected = [r[field + "_id"] for r in candidates]
     if len(items) != len(expected) or any(i.get(field) not in expected for i in items):
@@ -300,7 +489,11 @@ def _responses(raw: dict, candidates: list[dict], section: str, field: str, deci
         if type(row.get(decision)) is not bool or not clean(row.get("reason")) or not clean(row.get("text")):
             raise DraftError("unanswered_nomination")
         result.append(
-            {**sentence(row, f"{field}-{i}", ("text", "reason")), field: key, decision: row[decision]}
+            {
+                **sentence(row, f"{field}-{i}", ("text", "reason"), card_map=card_map),
+                field: key,
+                decision: row[decision],
+            }
         )
     return result
 
@@ -310,8 +503,17 @@ def is_placeholder(text: str, check: str | None = None) -> bool:
     return not plain or plain == check or bool(_NO_RECORD.fullmatch(plain))
 
 
-def add_focus(draft: dict, raw: dict, allowed: dict, *, missing_refs=None, focus_matches=None) -> None:
-    """初稿和补写都只能使用命中该清单项的原始证据，不能借用无关事实填充。"""
+def add_focus(
+    draft: dict,
+    raw: dict,
+    allowed: dict,
+    *,
+    missing_refs=None,
+    focus_matches=None,
+    card_map: dict[str, dict] | None = None,
+    structured_block_ids_out: set[str] | None = None,
+) -> None:
+    """初稿和补写都只能使用命中该清单项的原始证据，不能借用无关事实填充；支持安全选卡直出。"""
     sections = {group["dept"]: group for group in draft["dept_focus"]}
     allowed_refs = missing_refs if missing_refs is not None else focus_matches
     for entry in rows(raw, "dept_focus"):
@@ -334,7 +536,36 @@ def add_focus(draft: dict, raw: dict, allowed: dict, *, missing_refs=None, focus
             previous = next((i for i in items if i["check"] == name), None)
             if previous and missing_refs is None:
                 continue
-            block = sentence(item, f"df-{prefix}-{len(items) + 1}")
+            valid_set = set(allowed_refs.get((dept, name), ())) if allowed_refs is not None else None
+            raw_cid = item.get("card_id") if isinstance(item, dict) else None
+            is_card = False
+            if isinstance(raw_cid, str) and raw_cid.strip():
+                cid = raw_cid.strip()
+                if card_map and cid in card_map:
+                    card = card_map[cid]
+                    block = {
+                        "block_id": f"b-df-{prefix}-{len(items) + 1}",
+                        "text": card["text"],
+                        "inferred": False,
+                        "fact_ids": list(card["fact_ids"]),
+                    }
+                    is_card = True
+                elif not clean(item.get("text")):
+                    continue
+                else:
+                    block = sentence(
+                        item,
+                        f"df-{prefix}-{len(items) + 1}",
+                        card_map=card_map,
+                        allowed_refs=valid_set,
+                    )
+            else:
+                block = sentence(
+                    item,
+                    f"df-{prefix}-{len(items) + 1}",
+                    card_map=card_map,
+                    allowed_refs=valid_set,
+                )
             # 占位文字不作为结果，是否有证据由清单匹配决定。
             if is_placeholder(block["text"], name):
                 continue
@@ -343,9 +574,58 @@ def add_focus(draft: dict, raw: dict, allowed: dict, *, missing_refs=None, focus
                 if not block["fact_ids"] or not set(block["fact_ids"]).issubset(valid):
                     continue
             if previous:
-                previous.update({**block, "block_id": previous["block_id"]})
+                bid = previous["block_id"]
+                previous.update({**block, "block_id": bid})
+                if is_card and structured_block_ids_out is not None:
+                    structured_block_ids_out.add(bid)
             else:
                 items.append({**block, "check": name})
+                if is_card and structured_block_ids_out is not None:
+                    structured_block_ids_out.add(block["block_id"])
+
+
+def _resolve_section_items(
+    source: list[dict],
+    prefix: str,
+    fields: tuple[str, ...],
+    *,
+    slice_limit: int | None,
+    card_map: dict[str, dict] | None = None,
+    ref_card_map: dict[str, dict] | None = None,
+    structured_ids_out: set[str] | None = None,
+) -> list[dict]:
+    """将模型输出项解析为标准句块；若命中只读 card_id 则由服务端直接渲染精确文本与 fact_ids。"""
+    resolved: list[dict] = []
+    seen_cards: set[str] = set()
+    expand_map = ref_card_map if ref_card_map is not None else card_map
+    for item in source:
+        if slice_limit is not None and len(resolved) >= slice_limit:
+            break
+        raw_cid = item.get("card_id") if isinstance(item, dict) else None
+        if isinstance(raw_cid, str) and raw_cid.strip():
+            cid = raw_cid.strip()
+            if card_map and cid in card_map:
+                if cid in seen_cards:
+                    continue
+                seen_cards.add(cid)
+                card = card_map[cid]
+                bid = f"b-{prefix}-{len(resolved) + 1}"
+                resolved.append(
+                    {
+                        "block_id": bid,
+                        "text": card["text"],
+                        "inferred": False,
+                        "fact_ids": list(card["fact_ids"]),
+                    }
+                )
+                if structured_ids_out is not None:
+                    structured_ids_out.add(id(resolved[-1]))
+                continue
+            # 未知 card_id 且无正文时忽略，不构造空块。
+            if not any(clean(item.get(f)) for f in (*fields, "text")):
+                continue
+        resolved.append(sentence(item, f"{prefix}-{len(resolved) + 1}", fields, card_map=expand_map))
+    return resolved
 
 
 def assemble(
@@ -357,10 +637,34 @@ def assemble(
     *,
     focus_matches=None,
     staff_names: tuple[str, ...] = (),
+    doc_depts: dict[str, str] | None = None,
+    key_finding_cards: dict[str, dict] | None = None,
+    prior_consult_cards: dict[str, dict] | None = None,
+    diagnosis_cards: dict[str, dict] | None = None,
+    structured_block_ids_out: set[str] | None = None,
 ) -> dict:
     if not isinstance(raw, dict) or not raw:
         raise DraftError("empty_draft")
-    result = {"title": sentence(raw.get("title"), "title-1"), "issues": _issues(raw, inputs)}
+    card_obj_ids: set[int] = set()
+    all_cards = {
+        **(key_finding_cards or {}),
+        **(prior_consult_cards or {}),
+        **(diagnosis_cards or {}),
+    }
+    result = {
+        "title": sentence(raw.get("title"), "title-1", card_map=all_cards or None),
+        "issues": _issues(
+            raw,
+            inputs,
+            card_map=all_cards or None,
+            structured_ids_out=card_obj_ids,
+        ),
+    }
+    card_maps = {
+        "key_findings": key_finding_cards,
+        "prior_consults": prior_consult_cards,
+        "diagnoses": diagnosis_cards,
+    }
     for section, (prefix, fields) in _SECTIONS.items():
         source = rows(raw, section)
         if not source and section in {"summary", "course", "diagnoses"}:
@@ -371,13 +675,29 @@ def assemble(
             source = sorted(source, key=lambda row: row["date"])
         # prior_consults 先完整收集再按文书聚合去重与截断，避免同一份会诊拆多条提前挤掉其他会诊。
         slice_limit = None if section == "prior_consults" else COUNTS.get(section)
-        result[section] = [
-            sentence(item, f"{prefix}-{i}", fields) for i, item in enumerate(source[:slice_limit], 1)
-        ]
+        result[section] = _resolve_section_items(
+            source,
+            prefix,
+            fields,
+            slice_limit=slice_limit,
+            card_map=card_maps.get(section),
+            ref_card_map=all_cards or None,
+            structured_ids_out=card_obj_ids,
+        )
     # 不让成稿遗漏已经抽取的诊断，同时合并重复诊断避免冗余审阅。
     result["diagnoses"] = _dedupe_diagnoses(result["diagnoses"], facts)
+    # 标题未带 fact_ids 时，仅按已装配诊断的精确完整诊断名确定性关联依据（不做模糊关键词补挂；无精确命中仍保持空以交校验拦截）。
+    if not result["title"]["fact_ids"]:
+        title_norm = _diagnosis_norm(result["title"]["text"])
+        matched_title_refs: list[str] = []
+        for dx_item in result["diagnoses"]:
+            dx_norm = _diagnosis_norm(dx_item["text"])
+            if len(dx_norm) >= 2 and dx_norm in title_norm:
+                matched_title_refs.extend(dx_item["fact_ids"])
+        if matched_title_refs:
+            result["title"]["fact_ids"] = list(dict.fromkeys(matched_title_refs))
     result["prior_consults"] = _reconcile_prior_consults(
-        result["prior_consults"], facts, staff_names=staff_names
+        result["prior_consults"], facts, staff_names=staff_names, doc_depts=doc_depts
     )
     if not result["treatment"]:
         result["treatment"] = [
@@ -386,14 +706,29 @@ def assemble(
                 [f for f in facts if f.get("category") == "治疗用药"][-COUNTS["treatment"] :], 1
             )
         ]
-    result["data_alerts"] = _responses(raw, nominations["anomalies"], "data_alerts", "alert", "is_error")
-    result["rule_hints"] = _responses(raw, nominations["rules"], "rule_hints", "rule", "applicable")
+    result["data_alerts"] = _responses(
+        raw, nominations["anomalies"], "data_alerts", "alert", "is_error", card_map=all_cards or None
+    )
+    result["rule_hints"] = _responses(
+        raw, nominations["rules"], "rule_hints", "rule", "applicable", card_map=all_cards or None
+    )
     result["dept_focus"] = [{"dept": d, "items": []} for d in dict.fromkeys(inputs["departments"])]
-    add_focus(result, raw, checklist, focus_matches=focus_matches)
+    add_focus(
+        result,
+        raw,
+        checklist,
+        focus_matches=focus_matches,
+        card_map=all_cards or None,
+        structured_block_ids_out=structured_block_ids_out,
+    )
     if staff_names:
         for sec, blk in blocks(result):
             if sec != "diagnoses":
                 blk["text"] = _scrub_physician_name(blk["text"], staff_names)
+    if structured_block_ids_out is not None and card_obj_ids:
+        for _, blk in blocks(result):
+            if id(blk) in card_obj_ids:
+                structured_block_ids_out.add(blk["block_id"])
     return result
 
 

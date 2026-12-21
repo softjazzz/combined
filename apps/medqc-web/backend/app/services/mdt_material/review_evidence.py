@@ -6,7 +6,7 @@ import hashlib
 import re
 from collections import defaultdict
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import date, datetime
 
 from ..bundles.current_view import load_current_documents
 from ..case_material_snapshot import source_binding
@@ -79,13 +79,47 @@ def _snippet(key, doc, span, *, scope_salt: str = ""):
     )
 
 
+def _fact_doc_date_valid(fact: Mapping, doc: Mapping) -> bool:
+    """校验事实记录日期与文书快照一致：允许合法回顾/相对时间事实，同时阻断篡改。"""
+    doc_dt = doc.get("dt")
+    if not isinstance(doc_dt, datetime):
+        return False
+    doc_day = doc_dt.date()
+    doc_iso = doc_day.isoformat()
+
+    raw_record_date = fact.get("record_date")
+    if raw_record_date is not None and not isinstance(raw_record_date, str):
+        return False
+    record_date = str(raw_record_date or "").strip()
+
+    raw_date = fact.get("date")
+    if raw_date is not None and not isinstance(raw_date, str):
+        return False
+
+    if record_date:
+        if record_date != doc_iso:
+            return False
+        event_date = str(raw_date or "").strip()
+        if not event_date:
+            return True
+        try:
+            parsed = date.fromisoformat(event_date)
+        except ValueError:
+            return False
+        return parsed <= doc_day
+
+    if raw_date is None:
+        return True
+    return raw_date.strip() == doc_iso
+
+
 def _fact(key, fact, doc, *, scope_salt: str = ""):
     text = doc["content"]
     start, end, quote = fact.get("start"), fact.get("end"), fact.get("quote")
     if type(start) is not int or type(end) is not int or not isinstance(quote, str):
         return _item(key)
     span = locate_quote(text, quote, start_at=start)
-    if span != (start, end) or fact.get("date", doc["dt"].date().isoformat()) != doc["dt"].date().isoformat():
+    if span != (start, end) or not _fact_doc_date_valid(fact, doc):
         return _item(key)
     return _snippet(key, doc, span, scope_salt=scope_salt)
 

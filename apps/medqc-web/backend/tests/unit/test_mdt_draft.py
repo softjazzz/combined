@@ -146,20 +146,16 @@ def test_incomplete_draft_fails_closed(setup, error):
         run(setup)
 
 
-def test_title_after_single_repair_is_verified_again(setup):
+def test_title_hard_conflict_never_triggers_auto_repair(setup):
+    """主链已彻底取消自动 repair：标题数值冲突保持 number_unverified，0 次 repair 调用。"""
     _, replies, calls = setup
     replies["draft"]["title"] = block("Dose 5 mg")
-    replies["repair"] = {
-        "patches": [
-            {"block_id": "b-title-1", "text": "Dose 60 mg"},
-            {"block_id": "b-summary-1", "text": "额外改写"},
-        ]
-    }
     out = run(setup)
     title = out["content_json"]["title"]
-    assert title["text"] == "Dose 60 mg" and title["verification_status"] == "number_unverified"
+    assert title["text"] == "Dose 5 mg" and title["verification_status"] == "number_unverified"
+    assert title["review_status"] == "hard_conflict"
     assert out["content_json"]["summary"][0]["text"] == "Dose 10 mg"
-    assert sum(c[0] == "repair" for c in calls) == 1
+    assert sum(c[0] == "repair" for c in calls) == 0
     assert out["stats_json"]["pending_count"] == 1 and "待核对" not in title["text"]
 
 
@@ -287,24 +283,24 @@ def test_unrelated_heart_rate_does_not_fill_ecg_in_draft_or_supplement(setup, ha
 
 
 @pytest.mark.parametrize("refs", [["F002"], ["F002", "F003"], ["F003"]])
-def test_focus_repair_cannot_use_another_checks_evidence(setup, refs):
+def test_focus_supplement_cannot_use_another_checks_evidence(setup, refs):
+    """专科核对补写同样严禁跨清单借用其他核对项的证据，且不触发自动 repair。"""
     args, replies, calls = setup
     args["inputs"]["departments"] = ["心内科"]
     add_heart_fact(args, "F002", "心率80次/分")
     add_heart_fact(args, "F003", "心电图窦性心律")
-    original = {"check": "心电图", "text": "心电图心率98次/分", "fact_ids": ["F003"]}
-    replies["draft"]["dept_focus"] = [{"dept": "心血管内科", "items": [original]}]
+    replies["draft"]["dept_focus"] = [{"dept": "心血管内科", "items": []}]
     text = "心率80次/分" if "F002" in refs else "心电图窦性心律"
-    replies["repair"] = {"patches": [{"block_id": "b-df-1-1", "text": text, "fact_ids": refs}]}
+    replies["supplement"] = {
+        "dept_focus": [{"dept": "心血管内科", "items": [{"check": "心电图", "text": text, "fact_ids": refs}]}]
+    }
     out = run(setup)
-    assert [call[0] for call in calls] == ["draft", "repair"]
-    (item,) = out["content_json"]["dept_focus"][0]["items"]
-    assert item["fact_ids"] == ["F003"]
+    assert [call[0] for call in calls] == ["draft", "supplement"]
+    items = out["content_json"]["dept_focus"][0]["items"]
     if "F002" in refs:
-        assert item["text"] == original["text"]
-        assert item["verification_issues"] and out["stats_json"]["pending_count"] == 1
+        assert items == []
     else:
-        assert item["text"] == text and item["verification_status"] == "verified"
+        assert len(items) == 1 and items[0]["fact_ids"] == ["F003"] and items[0]["verification_status"] == "verified"
 
 
 @pytest.mark.parametrize(
@@ -416,8 +412,7 @@ def test_repair_cannot_hide_diagnosis_or_nomination_decision(setup):
     }
 
 
-@pytest.mark.parametrize("compress", [True, False])
-def test_patch_protection_uses_sections_even_when_ids_change(setup, compress):
+def test_patch_protection_uses_sections_even_when_ids_change(setup):
     content = run(setup)["content_json"]
     protected = ["diagnoses", "data_alerts", "rule_hints"]
     for section in protected:
@@ -425,14 +420,14 @@ def test_patch_protection_uses_sections_even_when_ids_change(setup, compress):
     content["summary"] = [{"block_id": "b-dx-1", "text": "原始摘要，依据"}]
     selected = [*protected, "b-dx-1"]
     response = {"patches": [{"block_id": key, "text": "改写", "fact_ids": []} for key in selected]}
-    pipeline._patches(content, response, selected, compress=compress)
+    pipeline._apply_compress_patches(content, response, selected)
     for section in protected:
         assert content[section][0]["text"] == "保留结论，原始依据"
         assert content[section][0]["fact_ids"] == ["F001"]
     assert content["summary"][0]["text"] == "改写"
 
 
-def test_supplement_and_repair_use_real_privacy_boundary(setup, monkeypatch):
+def test_supplement_uses_real_privacy_boundary_without_auto_repair(setup, monkeypatch):
     from app.services.mdt_material.privacy import IdentityScope, call_json
 
     args, replies, _ = setup
@@ -452,7 +447,7 @@ def test_supplement_and_repair_use_real_privacy_boundary(setup, monkeypatch):
     replies["draft"]["title"] = block("Dose 5 mg")
     monkeypatch.setattr(pipeline, "call_json", call_json)
     result = run(setup)
-    assert set(result["model_info_json"]["stages"]) == {"draft", "supplement", "repair"}
+    assert set(result["model_info_json"]["stages"]) == {"draft", "supplement"}
 
 
 def test_p1_embedded_date_consult_aggregation_dx_dedupe_and_rule_punctuation():
