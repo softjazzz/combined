@@ -949,16 +949,23 @@ async def execute_luxian_0609_native_course_quality_rules(
                     return
             if rule_id == "LX0609-12-01-01":
                 copy_coverage = _rule_016_copy_coverage(typed_documents)
-                # P0-1 受控 LLM 原文栏目定位兜底：仅当结构化与确定性提取均无法形成有效比较对、
-                # 且两篇授权文书正文均完整可用时触发；LLM 只负责定位原文，正式复制判定算法完全不变。
-                if copy_coverage is None and llm_client is not None:
+                # P0-1 受控 LLM 原文栏目定位兜底：仅在正式材料复核态且结构化与确定性提取均无法形成有效比较对、
+                # 且两篇授权文书均具唯一非空 document_id 与完整正文时触发；LLM 只负责定位原文，正式复制判定算法完全不变。
+                if copy_coverage is None and llm_client is not None and material_review_active():
                     from .llm_section_locator import locate_document_section_via_llm
 
                     adm_pairs = evidence_materials.document_rows("admission_record", snapshot=evidence_snapshot)
                     fc_pairs = evidence_materials.document_rows("first_course_record", snapshot=evidence_snapshot)
                     adm_usable, adm_issue = usable_documents(row for _, row in adm_pairs)
                     fc_usable, fc_issue = usable_documents(row for _, row in fc_pairs)
-                    if not adm_issue and not fc_issue and len(adm_usable) == 1 and len(fc_usable) == 1:
+                    if (
+                        not adm_issue
+                        and not fc_issue
+                        and len(adm_usable) == 1
+                        and len(fc_usable) == 1
+                        and _clean(adm_usable[0].get("document_id"))
+                        and _clean(fc_usable[0].get("document_id"))
+                    ):
                         adm_ref, adm_row = next((ref, row) for ref, row in adm_pairs if row is adm_usable[0])
                         fc_ref, fc_row = next((ref, row) for ref, row in fc_pairs if row is fc_usable[0])
                         adm_hpi = _clean(adm_row.get("history_of_present_illness"))
@@ -1042,17 +1049,17 @@ async def execute_luxian_0609_native_course_quality_rules(
                 )
                 return
             if rule_id == "LX0609-01-01-02":
-                # P0-1 受控 LLM 原文栏目定位兜底：仅在结构化与确定性栏目提取均缺失、
-                # 且原文确实存在非嵌套非常规排版候选（非空栏目、非外院摘录嵌套、非根本未书写该栏目）时触发。
-                if llm_client is not None and len(typed_documents.get("admission_record") or ()) == 1:
+                # P0-1 受控 LLM 原文栏目定位兜底：仅在正式材料复核态、结构化与确定性栏目提取均缺失、
+                # 且原文具备有效 document_id 与非嵌套非常规排版候选时触发。
+                if (
+                    llm_client is not None
+                    and material_review_active()
+                    and len(typed_documents.get("admission_record") or ()) == 1
+                ):
                     adm_row = typed_documents["admission_record"][0]
                     adm_body = adm_row.get("record_content")
-                    if isinstance(adm_body, str) and adm_body.strip():
+                    if _clean(adm_row.get("document_id")) and isinstance(adm_body, str) and adm_body.strip():
                         from .llm_section_locator import locate_document_section_via_llm
-                        from .course_quality.rule_018 import (
-                            _lx018_complaint_text,
-                            _lx018_primary_diagnosis_resolution,
-                        )
                         from .cache_document_source_adapter import (
                             _NUMBERED,
                             explicit_sections as _explicit_sections,
