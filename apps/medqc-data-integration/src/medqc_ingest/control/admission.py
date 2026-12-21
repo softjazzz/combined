@@ -40,7 +40,10 @@ def validate_retry(catalog: ProfileCatalog, job: dict[str, Any]) -> None:
             raise ControlError("invalid_request", "daily_dual_job_origin", 400)
         request_copy(request)
         return
-    catalog.validate(request["profile"], request["interfaces"], request["mode"], origin)
+    from .diagnosis_followup import internal
+
+    if not internal(job, catalog):
+        catalog.validate(request["profile"], request["interfaces"], request["mode"], origin)
 
 
 def _day(value: Any) -> date:
