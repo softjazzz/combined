@@ -861,3 +861,176 @@ def test_real_submission_lock(databases, tmp_path):
     with pytest.raises(ControlError, match="binding_mismatch"):
         submit("b")
     assert len(queue.list_jobs()) == 1
+
+
+def test_publish_lock_lifetime(databases, monkeypatch):
+    """原控制连接保持打开，不能靠断开连接释放；检查重入次数和逆序清理。"""
+    from uuid import uuid4
+
+    db, _ = databases
+    s = prepare(db, "diagnosis")
+    r = extract(db, s, [item(s, 1)])
+    op = str(uuid4())
+    pub, ext = "publish:" + s.name, "extract:" + s.name
+    cls = PostgresIngestRepository
+    acquire, release, close = cls.acquire_lock, cls.release_lock, cls.close
+    events, sessions = [], []
+
+    def take(repo, key):
+        ok = acquire(repo, key)
+        if ok:
+            events.append(("take", key))
+        return ok
+
+    def free(repo, key):
+        events.append(("free", key))
+        release(repo, key)
+
+    def check(expected):
+        assert events == expected
+        assert len(sessions) == 1
+        repo = sessions.pop()
+        try:
+            assert not read(
+                db[0],
+                "SELECT 1 FROM pg_locks WHERE locktype='advisory' AND pid=%s",
+                (repo._control.get_backend_pid(),),
+            )
+            contender = cls(db[0])
+            contender.connect_control()
+            try:
+                for key in (ext, pub):
+                    assert acquire(contender, key)
+                    release(contender, key)
+            finally:
+                close(contender)
+        finally:
+            close(repo)
+        events.clear()
+
+    def interrupt(place):
+        if place == "before_cdm_commit":
+            raise RuntimeError("cut")
+
+    both = [("take", pub), ("take", ext)]
+    normal = both + [("take", ext), ("free", ext)] + [("free", ext), ("free", pub)]
+    with monkeypatch.context() as patch:
+        patch.setattr(cls, "acquire_lock", take)
+        patch.setattr(cls, "release_lock", free)
+        patch.setattr(cls, "close", lambda repo: sessions.append(repo))
+        with pytest.raises(RuntimeError, match="cut"):
+            publish(db, s, r, fault=interrupt)
+        check(normal)
+        assert publish(db, s, r, operation_id=op).written == 1
+        check(normal)
+        assert publish(db, s, r, operation_id=op).confirmed_after_recovery == 1
+        check(both + [("free", ext), ("free", pub)])
+        holder = cls(db[0])
+        holder.connect_control()
+        try:
+            for key, reason, expected in (
+                (pub, "publish_lock_busy", []),
+                (ext, "extract_lock_busy", [("take", pub), ("free", pub)]),
+            ):
+                assert acquire(holder, key)
+                with pytest.raises(IngestError) as err:
+                    publish(db, s, r)
+                assert err.value.location == reason
+                # 竞争者只能取得非冲突锁，持有方仍有自己的锁。
+                assert events == expected
+                loser = sessions.pop()
+                try:
+                    assert not acquire(loser, key)
+                    if key == ext:
+                        assert acquire(loser, pub)
+                        release(loser, pub)
+                finally:
+                    close(loser)
+                release(holder, key)
+                events.clear()
+        finally:
+            close(holder)
+    assert extract(db, s, [item(s, 1)]).counts["unchanged"] == 1
+
+
+def test_publish_lock_contention(databases, monkeypatch):
+    """在实际抽取、发布各自的临界区用独立连接竞争，不靠时延。"""
+    db, _ = databases
+    s = prepare(db, "diagnosis")
+    r = extract(db, s, [item(s, 1)])
+    events = []
+
+    def compete(place):
+        if place == "before_cdm_commit":
+            with pytest.raises(IngestError) as exc:
+                extract(db, s, [item(s, 2)])
+            events.append(exc.value.location)
+            other = PostgresIngestRepository(db[0])
+            other.connect_control()
+            try:
+                assert other.acquire_lock("extract:web.mr")
+                other.release_lock("extract:web.mr")
+            finally:
+                other.close()
+
+    assert publish(db, s, r, fault=compete).written == 1
+
+    def during_extract(self):
+        with pytest.raises(IngestError) as exc:
+            publish(db, s, r)
+        events.append(exc.value.location)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Source, "open", during_extract)
+        next_batch = extract(db, s, [item(s, 2)])
+    assert events == ["extract_lock_busy", "extract_lock_busy"]
+    assert publish(db, s, next_batch).written == 1
+
+
+def test_publish_lock_cleanup(databases, monkeypatch):
+    db, other = databases
+    s = prepare(db, "diagnosis")
+    r = extract(db, s, [item(s, 1)])
+    events = []
+    cls = PostgresIngestRepository
+    release, close, target_close = cls.release_lock, cls.close, PostgresCdmRepository.close
+
+    def fail_once(repo):
+        repo.drop_publish_data = lambda: drop(repo)
+        raise RuntimeError("cleanup")
+
+    drop = cls.drop_publish_data
+
+    def fail(repo):
+        raise RuntimeError("cleanup")
+
+    def free(repo, key):
+        events.append(key)
+        release(repo, key)
+
+    def finish(repo):
+        events.append("audit")
+        close(repo)
+
+    def finish_target(repo):
+        events.append("target")
+        target_close(repo)
+
+    def interrupt(place):
+        if place == "before_cdm_commit":
+            raise ValueError("original")
+
+    monkeypatch.setattr(cls, "release_lock", free)
+    monkeypatch.setattr(cls, "close", finish)
+    monkeypatch.setattr(PostgresCdmRepository, "close", finish_target)
+    with monkeypatch.context() as patch:
+        patch.setattr(cls, "drop_publish_data", fail_once)
+        with pytest.raises(ValueError, match="original"):
+            publish(db, s, r, fault=interrupt)
+    assert events[-4:] == ["extract:" + s.name, "publish:" + s.name, "target", "audit"]
+    events.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(PostgresCdmRepository, "begin", fail)
+        with pytest.raises(RuntimeError, match="cleanup"):
+            publish(db, other, r)
+    assert events == ["publish:" + other.name, "target", "audit"]
