@@ -207,11 +207,22 @@ def _capture_transaction(source, identity, cancellation_check, after_table_read=
                         state["read_contract"]["discharge_prescription_retained"] = True
                 if "automatic_material" in state:
                     from .cdm_publication_evidence import read_publication
+                    from .cdm_coverage_proof_068 import read_coverage_proof_068
                     publication = read_publication(connection, state["tables"])
                     state["automatic_material"]["publication"] = publication
                     for table, scope in state["automatic_material"]["sources"].items():
                         scope["publication_evidence"] = publication["rows"].get(table, [])
                         scope["publication_metadata_status"] = publication["status"]
+                    state["automatic_material"]["coverage_proof_068"] = read_coverage_proof_068(
+                        connection,
+                        identity=identity,
+                        schema=schema,
+                        tables=state["tables"],
+                        columns=state["columns"],
+                        publication=publication,
+                        primary_manifest=state.get("primary_material_manifest"),
+                        daily_manifest=state.get("daily_material_manifest"),
+                    )
                 # 旧程序取证需要完整结构化行，不能以Bundle文本投影代替。
                 state["programmatic_sources"] = capture_programmatic_sources(state, check)
                 arguments = {**coordinates, "source_schema": schema}

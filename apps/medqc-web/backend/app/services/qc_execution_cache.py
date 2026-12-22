@@ -92,6 +92,17 @@ def build_record_snapshot_hash(medical_record: dict[str, Any]) -> str:
             "evidence_payload": canonical_evidence_payload,
             "llm_sampling_params": canonical_sampling_params,
         }
+        from . import case_material_snapshot as _material_snapshot
+        from .cdm_coverage_proof_068 import coverage_proof_068_scope_ref
+
+        active_state = _material_snapshot.current()
+        if isinstance(active_state, Mapping):
+            proof_ref = coverage_proof_068_scope_ref(active_state.get("automatic_material"))
+            if proof_ref is not None:
+                payload["coverage_proof_068"] = _canonicalize_cache_value(proof_ref)
+                snapshot_fp = active_state.get("fingerprint")
+                if snapshot_fp:
+                    payload["material_snapshot_fingerprint"] = str(snapshot_fp)
         raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     except TypeError:
         # Fail closed when an unserializable runtime object is attached to the record:

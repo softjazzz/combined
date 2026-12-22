@@ -2312,7 +2312,9 @@ async def execute_discharge_family(
                             final_state, reason_code = "data_gap", "positive_assertion_not_explicit"
                         elif material_review_active():
                             coverage_complete, incomplete_reason = predischarge_approval_candidates_read(
-                                evidence_materials
+                                evidence_materials,
+                                discharge_time=discharge_time,
+                                discharge_time_source=discharge_time_source,
                             )
                             if coverage_complete:
                                 final_state, reason_code = "non_compliant", "requirement_violated"
