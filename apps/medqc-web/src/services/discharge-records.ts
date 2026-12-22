@@ -324,6 +324,7 @@ export interface PrepareResult {
   default_style_key?: string
   draft_revision?: number
   has_saved_session?: boolean
+  saved_session_updated_at?: string | null
 }
 
 export interface GenerateDraftOptions {
@@ -332,6 +333,7 @@ export interface GenerateDraftOptions {
   writing_instructions?: string[] | string
   confirmed_supplements?: ConfirmedSupplementInput[]
   draft_diagnosis_overrides?: Record<string, string>
+  confirm_overwrite_existing?: boolean
 }
 
 export interface ReviewOutput {
@@ -404,6 +406,22 @@ export interface DraftHistoryEntry {
   label?: string
 }
 
+export interface MaterialChangeFieldDiff {
+  key: string
+  title: string
+  saved_text: string
+  current_text: string
+  locked: boolean
+}
+
+export interface MaterialChangeDetails {
+  saved_version: string
+  current_version: string
+  affected_fields: string[]
+  locked_field_diffs: MaterialChangeFieldDiff[]
+  prescription_status?: Verification['prescription'] | string
+}
+
 export interface DraftSessionState {
   exists?: boolean
   draft_revision: number
@@ -415,6 +433,10 @@ export interface DraftSessionState {
   none_reason?: string
   history?: DraftHistoryEntry[]
   updated_at?: string
+  current_material_version?: string
+  material_changed?: boolean
+  material_change_details?: MaterialChangeDetails
+  prepared?: DischargeDraft
 }
 
 export interface SaveDraftSessionRequest extends DischargeCase {
@@ -447,6 +469,31 @@ export function normalizeStyleOptions(
     })
     .filter((item) => Boolean(item.key))
   return { activeKey, options }
+}
+
+export class SavedDraftExistsError extends Error {
+  status = 409
+  code = 'saved_draft_exists'
+  currentRevision: number
+  changedFields: string[]
+  materialVersion?: string
+  updatedAt?: string
+  detail?: unknown
+
+  constructor(
+    message: string,
+    currentRevision: number,
+    detail?: unknown,
+    opts?: { changedFields?: string[]; materialVersion?: string; updatedAt?: string },
+  ) {
+    super(message)
+    this.name = 'SavedDraftExistsError'
+    this.currentRevision = currentRevision
+    this.changedFields = opts?.changedFields ?? []
+    this.materialVersion = opts?.materialVersion
+    this.updatedAt = opts?.updatedAt
+    this.detail = detail
+  }
 }
 
 export class DraftRevisionConflictError extends Error {
@@ -490,6 +537,29 @@ async function post<T>(action: string, body: Record<string, unknown>, signal: Ab
     if (anyErr?.response?.status === 409) {
       const data = anyErr.response.data || {}
       const detail = (data.detail ?? data.data ?? data) as Record<string, unknown>
+      if (detail?.code === 'saved_draft_exists') {
+        const rev =
+          typeof detail?.current_revision === 'number'
+            ? detail.current_revision
+            : typeof detail?.draft_revision === 'number'
+              ? detail.draft_revision
+              : 1
+        const changedFields = Array.isArray(detail?.changed_fields)
+          ? detail.changed_fields.map((item) => String(item))
+          : []
+        const materialVersion =
+          typeof detail?.material_version === 'string' ? detail.material_version : undefined
+        const updatedAt = typeof detail?.updated_at === 'string' ? detail.updated_at : undefined
+        const msg = extractApiErrorMessageFromError(
+          err,
+          `当前病例已有已暂存草稿（修订 #${rev}），请先选择恢复已有草稿或确认重新生成`,
+        )
+        throw new SavedDraftExistsError(msg, rev, detail, {
+          changedFields,
+          materialVersion,
+          updatedAt,
+        })
+      }
       const serverRev =
         typeof detail?.current_revision === 'number'
           ? detail.current_revision
@@ -555,6 +625,9 @@ export function generateDraft(
   ) {
     payload.draft_diagnosis_overrides = modelOrOptions.draft_diagnosis_overrides
   }
+  if (modelOrOptions.confirm_overwrite_existing) {
+    payload.confirm_overwrite_existing = true
+  }
   return post<DischargeDraft>('generate', payload, signal)
 }
 
@@ -594,6 +667,29 @@ export async function saveDraftSession(
     if (anyErr?.response?.status === 409) {
       const data = anyErr.response.data || {}
       const detail = (data.detail ?? data.data ?? data) as Record<string, unknown>
+      if (detail?.code === 'saved_draft_exists') {
+        const rev =
+          typeof detail?.current_revision === 'number'
+            ? detail.current_revision
+            : typeof detail?.draft_revision === 'number'
+              ? detail.draft_revision
+              : 1
+        const changedFields = Array.isArray(detail?.changed_fields)
+          ? detail.changed_fields.map((item) => String(item))
+          : []
+        const materialVersion =
+          typeof detail?.material_version === 'string' ? detail.material_version : undefined
+        const updatedAt = typeof detail?.updated_at === 'string' ? detail.updated_at : undefined
+        const msg = extractApiErrorMessageFromError(
+          err,
+          `当前病例已有已暂存草稿（修订 #${rev}），请先选择恢复已有草稿或确认重新生成`,
+        )
+        throw new SavedDraftExistsError(msg, rev, detail, {
+          changedFields,
+          materialVersion,
+          updatedAt,
+        })
+      }
       const serverRev =
         typeof detail?.current_revision === 'number'
           ? detail.current_revision

@@ -59,7 +59,8 @@
           v-if="draft"
           :disabled="busy"
           :loading="regenerating"
-          @click="confirmReset = true"
+          data-testid="header-regenerate-btn"
+          @click="openOverwriteConfirmModal()"
         >
           重新生成
         </Button>
@@ -151,6 +152,66 @@
       @close="lateResponseNotice = ''"
     />
 
+    <section
+      v-if="draft && restoredMaterialMismatch"
+      class="material-mismatch-banner mq-inset"
+      data-testid="restored-material-mismatch-banner"
+    >
+      <div class="material-mismatch-banner__head">
+        <strong>检测到病历材料版本已变化，已完整保留您的原有手稿（未静默覆盖）</strong>
+        <span class="mq-status mq-status--danger">须核对后方可自检与审核</span>
+      </div>
+      <p class="material-mismatch-banner__desc">
+        暂存草稿对应材料版本 <code>{{ restoredMaterialMismatch.savedVersion.slice(0, 12) }}</code>，当前病历材料版本为
+        <code>{{ restoredMaterialMismatch.currentVersion.slice(0, 12) }}</code>。原自检、审核与带药确认已全部失效；在完成下方版本核对前，禁止自检及审核导出。
+        <template v-if="restoredMaterialMismatch.affectedFields.length">
+          受影响字段：{{ restoredMaterialMismatch.affectedFields.map((k) => SECTION_TITLES[k] || k).join('、') }}。
+        </template>
+      </p>
+      <div
+        v-if="restoredMaterialMismatch.lockedDiffs.length"
+        class="conflict-diff-list"
+        data-testid="material-mismatch-diff-list"
+      >
+        <div
+          v-for="diff in restoredMaterialMismatch.lockedDiffs"
+          :key="diff.key"
+          class="conflict-diff-item mq-soft"
+          :data-testid="`material-mismatch-diff-${diff.key}`"
+        >
+          <strong>{{ diff.title }}（{{ diff.locked ? '当前已锁定权威来源' : '结构化来源变化' }}）</strong>
+          <div class="conflict-diff-grid">
+            <div class="conflict-diff-col">
+              <span class="mq-status mq-status--info">已恢复旧稿内容</span>
+              <p class="text">{{ diff.saved_text || '（空）' }}</p>
+            </div>
+            <div class="conflict-diff-col">
+              <span class="mq-status mq-status--warning">当前权威材料内容</span>
+              <p class="text">{{ diff.current_text || '（空）' }}</p>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="material-mismatch-banner__actions">
+        <Button
+          type="primary"
+          :loading="savingDraft"
+          :disabled="busy"
+          data-testid="reconcile-material-continue-btn"
+          @click="reconcileRestoredMaterialAndContinue"
+        >
+          保留正文手稿并同步权威锁定字段，绑定新版本继续编辑
+        </Button>
+        <Button
+          :disabled="busy"
+          data-testid="reconcile-material-regen-btn"
+          @click="openOverwriteConfirmModal()"
+        >
+          按新材料重新生成（须二次确认）
+        </Button>
+      </div>
+    </section>
+
     <div
       v-if="!draft"
       class="empty"
@@ -165,7 +226,8 @@
           v-if="!busy"
           type="primary"
           size="large"
-          @click="generate()"
+          data-testid="empty-generate-btn"
+          @click="requestGenerate()"
         >
           {{ error ? '重试' : '生成草稿' }}
         </Button>
@@ -1350,13 +1412,40 @@
       v-model:open="confirmReset"
       title="重新生成出院记录"
       wrap-class-name="mq-modal"
-      ok-text="重新生成"
-      cancel-text="保留当前稿"
-      @ok="generate()"
+      ok-text="确认重新生成"
+      cancel-text="取消"
+      :ok-button-props="{ 'data-testid': 'confirm-reset-proceed-btn' }"
+      :cancel-button-props="{ 'data-testid': 'confirm-reset-cancel-btn' }"
+      data-testid="regenerate-confirm-modal"
+      @ok="confirmRegenerateProceed"
+      @cancel="cancelOverwriteConfirm"
     >
-      <p class="mq-soft">
-        成功后将替换当前稿，并清空本次编辑和审核结果。生成失败保留当前稿。
+      <p
+        class="mq-soft"
+        data-testid="confirm-reset-warning-text"
+      >
+        <template v-if="overwriteGuardContext?.hasSavedSession || knownSavedSessionRev > 0">
+          当前病例存在已暂存草稿（修订 #{{ overwriteGuardContext?.savedRevision || knownSavedSessionRev || serverDraftRevision }}
+          <template v-if="overwriteGuardContext?.updatedAt || knownSavedSessionUpdatedAt">
+            ，保存于 {{ overwriteGuardContext?.updatedAt || knownSavedSessionUpdatedAt }}
+          </template>
+          ）。确认重新生成将在成功后替换当前编辑视图并清空既有核对与审核状态；生成失败或取消均完整保留原草稿，绝不静默覆盖。
+        </template>
+        <template v-else>
+          成功后将替换当前稿，并清空本次编辑和审核结果。生成失败或取消均保留当前稿。
+        </template>
       </p>
+      <div class="overwrite-guard-restore-bar">
+        <Button
+          type="primary"
+          ghost
+          :disabled="busy"
+          data-testid="confirm-reset-restore-btn"
+          @click="restoreOrContinueFromOverwriteModal"
+        >
+          {{ !draft ? '恢复已有草稿（不调用模型）' : '继续编辑已有草稿' }}
+        </Button>
+      </div>
       <label class="model-choice">
         起草模型
         <select
@@ -1506,6 +1595,7 @@ import {
   prepareDraft,
   reviewDraft,
   reviseSection,
+  SavedDraftExistsError,
   SECTION_TITLES,
   saveDraftSession,
   type AvailableStylesCatalog,
@@ -1524,6 +1614,7 @@ import {
   type LabTrendItem,
   type LabTrendsResult,
   type ManualRange,
+  type MaterialChangeFieldDiff,
   type MaterialCoverage,
   type PrepareResult,
   type ProseFieldKey,
@@ -1641,6 +1732,25 @@ const conflictChangedFields = ref<string[]>([])
 const conflictServerValues = ref<Record<string, string>>({})
 const conflictConfirmOverwrite = ref(false)
 
+// R2.2 P0-2 / P0-3：材料版本变化核对门禁 & 已有草稿覆盖确认保护
+interface RestoredMaterialMismatchState {
+  savedVersion: string
+  currentVersion: string
+  affectedFields: string[]
+  lockedDiffs: MaterialChangeFieldDiff[]
+  prescriptionStatus?: string
+}
+const restoredMaterialMismatch = ref<RestoredMaterialMismatchState | null>(null)
+const knownSavedSessionRev = ref(0)
+const knownSavedSessionUpdatedAt = ref<string | null>(null)
+const pendingGenerateOptions = ref<GenerateDraftOptions | undefined>(undefined)
+const overwriteGuardContext = ref<{
+  hasSavedSession: boolean
+  savedRevision: number
+  updatedAt?: string | null
+  hasUnsavedLocalEdits: boolean
+} | null>(null)
+
 const autoSaveBadge = computed(() => {
   if (autoSaveStatus.value === 'conflict' || conflictPending.value) {
     return { cls: 'mq-status--danger', label: '版本冲突 · 自动保存已暂停' }
@@ -1688,7 +1798,7 @@ function clearAutoSaveTimer() {
 }
 
 function scheduleAutoSave() {
-  if (!draft.value?.can_review || conflictPending.value) return
+  if (!draft.value?.can_review || conflictPending.value || restoredMaterialMismatch.value) return
   autoSaveStatus.value = 'dirty'
   clearAutoSaveTimer()
   const scheduledKey = identityKey.value
@@ -1699,7 +1809,8 @@ function scheduleAutoSave() {
       scheduledKey !== identityKey.value ||
       busy.value ||
       savingDraft.value ||
-      conflictPending.value
+      conflictPending.value ||
+      restoredMaterialMismatch.value
     ) {
       return
     }
@@ -1989,6 +2100,11 @@ function resetPatientState() {
   conflictChangedFields.value = []
   conflictServerValues.value = {}
   conflictConfirmOverwrite.value = false
+  restoredMaterialMismatch.value = null
+  knownSavedSessionRev.value = 0
+  knownSavedSessionUpdatedAt.value = null
+  pendingGenerateOptions.value = undefined
+  overwriteGuardContext.value = null
   docKeyword.value = ''
   docCategory.value = ''
   expandedDocId.value = ''
@@ -2028,7 +2144,9 @@ const pendingDiagnosis = computed(
 )
 
 const hasBlockingDraftQc = computed(() => Boolean(draftQc.value?.must_fix?.length))
-const canExportReviewed = computed(() => Boolean(output.value && !hasBlockingDraftQc.value))
+const canExportReviewed = computed(
+  () => Boolean(output.value && !hasBlockingDraftQc.value && !restoredMaterialMismatch.value),
+)
 
 const problems = computed(() => {
   const data = draft.value
@@ -2132,6 +2250,7 @@ const allChecked = computed(
 )
 
 const workflowStageBadge = computed(() => {
+  if (restoredMaterialMismatch.value) return { cls: 'mq-status--danger', label: '材料已变 · 待核对' }
   if (canExportReviewed.value) return { cls: 'mq-status--success', label: '已审核' }
   if (problems.value.length || pendingDiagnosis.value) return { cls: 'mq-status--danger', label: '待补齐' }
   if (editResetNotice.value || courseTimelineStale.value) return { cls: 'mq-status--warning', label: '待重新自检' }
@@ -2146,6 +2265,7 @@ const workflowStageBadge = computed(() => {
 })
 
 const footerStatusHint = computed(() => {
+  if (restoredMaterialMismatch.value) return '病历材料版本已变化，请先在上方完成材料差异核对，再运行自检与审核'
   if (problems.value.length) return `尚有 ${problems.value.length} 项阻断问题，请先处理后再运行自检`
   if (pendingDiagnosis.value) return '在院拟稿需先核定并填写出院诊断，再运行自检'
   if (medicationImpactNotice.value) return '检测到用药或医嘱变动，请重新核对出院带药后运行自检'
@@ -2532,6 +2652,10 @@ async function loadPrepareData() {
     } else if (data.default_style_key) {
       selectedStyleKey.value = data.default_style_key
     }
+    if (data.has_saved_session) {
+      knownSavedSessionRev.value = Math.max(knownSavedSessionRev.value, Number(data.draft_revision || 1))
+      knownSavedSessionUpdatedAt.value = data.saved_session_updated_at ?? knownSavedSessionUpdatedAt.value
+    }
   } catch (e) {
     if (controller.signal.aborted || myKey !== identityKey.value) return
     error.value = extractApiErrorMessageFromError(e, '预检病历材料失败，请稍后重试')
@@ -2543,6 +2667,74 @@ async function loadPrepareData() {
 function openPreGenerateModal() {
   preGenOpen.value = true
   void loadPrepareData()
+}
+
+function hasProtectedDraftState(): boolean {
+  return Boolean(
+    knownSavedSessionRev.value > 0 ||
+      serverDraftRevision.value > 0 ||
+      prepareData.value?.has_saved_session ||
+      isDraftDirty.value ||
+      edited.value,
+  )
+}
+
+function openOverwriteConfirmModal(
+  options?: GenerateDraftOptions,
+  overrideCtx?: { hasSavedSession?: boolean; savedRevision?: number; updatedAt?: string | null },
+) {
+  pendingGenerateOptions.value = options ? { ...options } : undefined
+  const savedRev = Math.max(
+    overrideCtx?.savedRevision ?? 0,
+    knownSavedSessionRev.value,
+    serverDraftRevision.value,
+    prepareData.value?.has_saved_session ? Number(prepareData.value.draft_revision || 1) : 0,
+  )
+  overwriteGuardContext.value = {
+    hasSavedSession: Boolean(overrideCtx?.hasSavedSession || savedRev > 0 || prepareData.value?.has_saved_session),
+    savedRevision: savedRev,
+    updatedAt: overrideCtx?.updatedAt ?? knownSavedSessionUpdatedAt.value ?? prepareData.value?.saved_session_updated_at ?? null,
+    hasUnsavedLocalEdits: Boolean(isDraftDirty.value || edited.value),
+  }
+  confirmReset.value = true
+}
+
+function cancelOverwriteConfirm() {
+  confirmReset.value = false
+  pendingGenerateOptions.value = undefined
+  overwriteGuardContext.value = null
+}
+
+function restoreOrContinueFromOverwriteModal() {
+  const shouldRestoreFromServer = !draft.value
+  cancelOverwriteConfirm()
+  if (shouldRestoreFromServer) {
+    void restoreDraftSession()
+  }
+}
+
+function confirmRegenerateProceed() {
+  const baseOpts = pendingGenerateOptions.value ? { ...pendingGenerateOptions.value } : {}
+  if (!baseOpts.model && model.value) {
+    baseOpts.model = model.value
+  }
+  const confirmedOpts: GenerateDraftOptions = {
+    ...baseOpts,
+    confirm_overwrite_existing: true,
+  }
+  pendingGenerateOptions.value = undefined
+  overwriteGuardContext.value = null
+  confirmReset.value = false
+  void generate(confirmedOpts)
+}
+
+function requestGenerate(options?: GenerateDraftOptions) {
+  if (busy.value) return
+  if (hasProtectedDraftState()) {
+    openOverwriteConfirmModal(options)
+    return
+  }
+  void generate(options)
 }
 
 function handlePreGenerateConfirm(payload: {
@@ -2563,7 +2755,7 @@ function handlePreGenerateConfirm(payload: {
     confirmed_supplements: payload.confirmed_supplements.length ? payload.confirmed_supplements : undefined,
     draft_diagnosis_overrides: payload.draft_diagnosis_overrides,
   }
-  void generate(options)
+  requestGenerate(options)
 }
 
 async function refreshMaterialCoverage() {
@@ -2806,6 +2998,8 @@ async function saveDraftToServer(
       )
       if (controller.signal.aborted || myKey !== identityKey.value) return 'error'
       serverDraftRevision.value = saved.draft_revision
+      knownSavedSessionRev.value = Math.max(knownSavedSessionRev.value, saved.draft_revision)
+      knownSavedSessionUpdatedAt.value = saved.updated_at ?? knownSavedSessionUpdatedAt.value
       lastSavedEditSeq.value = savingSeq
       hasServerDraftRevision.value = true
       conflictPending.value = false
@@ -2915,36 +3109,181 @@ async function reloadServerDraftAfterConflict() {
   await restoreDraftSession()
 }
 
+async function reconcileRestoredMaterialAndContinue() {
+  if (!draft.value || !restoredMaterialMismatch.value || busy.value || savingDraft.value) return
+  const currentDraft = draft.value
+  // 保留全部医生手写正文与未锁定栏目，仅同步当前已锁定的权威字段（诊断/有效处方），并显式保存绑定至新材料版本
+  const nextVals = { ...values.value }
+  for (const field of currentDraft.fields) {
+    if (field.locked) {
+      nextVals[field.key] = field.text
+    }
+  }
+  values.value = nextVals
+  restoredMaterialMismatch.value = null
+  materialDiffNotice.value = ''
+  resetReview()
+  decision.value = 'pending'
+  reason.value = ''
+  localEditSeq.value += 1
+  const status = await saveDraftToServer('save', { silent: false })
+  if (status === 'saved') {
+    message.info('已按新材料版本完成差异核对并暂存，请重新核对出院带药后运行自检')
+  }
+}
+
 async function restoreDraftSession() {
   if (busy.value) return
+  const mySeq = ++requestSeq
   const myKey = identityKey.value
   busy.value = true
   error.value = ''
+  lateResponseNotice.value = ''
   try {
     const session = await loadDraftSession(props.identity, controller.signal)
-    if (controller.signal.aborted || myKey !== identityKey.value) return
+    if (controller.signal.aborted || myKey !== identityKey.value || mySeq !== requestSeq) return
     if (session.exists === false || !session.values || !Object.keys(session.values).length) {
       message.info('当前病例暂无已暂存的草稿')
       return
     }
-    values.value = { ...values.value, ...session.values }
-    if (session.confirmed_supplements) confirmedSupplements.value = session.confirmed_supplements
-    if (session.manual_ranges) manualRanges.value = session.manual_ranges
-    if (session.medication_decision) decision.value = session.medication_decision
-    if (typeof session.none_reason === 'string') {
-      reason.value = session.none_reason
-      preservedNoneReason.value = session.none_reason
+    // P0-1：从空态恢复时必须完整初始化 draft 上下文（优先使用 /draft-session/load 返回的确定性 prepared，缺省回退 /prepare，绝不调用 /generate 或模型）
+    let baseDraft: DischargeDraft | undefined = session.prepared
+    if (!baseDraft) {
+      if (draft.value && draft.value.fields?.length) {
+        baseDraft = draft.value
+      } else {
+        const prep = await prepareDraft(props.identity, controller.signal)
+        if (controller.signal.aborted || myKey !== identityKey.value || mySeq !== requestSeq) return
+        baseDraft = {
+          ...prep,
+          reminders: [],
+          notice: '',
+          method: 'restored',
+          draft_revision: session.draft_revision,
+        }
+      }
     }
+    if (!baseDraft || !baseDraft.fields?.length) {
+      throw new Error('未能加载当前病历编辑上下文，已保留服务端暂存内容，请稍后重试')
+    }
+
+    // 七字段逐值恢复：以服务端暂存的手稿为准，绝不静默用新材料覆盖医生手稿
+    const restoredValues: Record<string, string> = Object.fromEntries(
+      baseDraft.fields.map((field) => [field.key, field.text]),
+    )
+    for (const [k, v] of Object.entries(session.values)) {
+      if (typeof v === 'string') {
+        restoredValues[k] = v
+      }
+    }
+
+    // P0-2：核实当前 material_version 与暂存草稿 material_version 是否变化
+    const savedMatVer = String(session.material_version || '').trim()
+    const currentMatVer = String(session.current_material_version || baseDraft.version || '').trim()
+    const materialChanged = Boolean(
+      session.material_changed || (savedMatVer && currentMatVer && savedMatVer !== currentMatVer),
+    )
+
+    let lockedDiffs: MaterialChangeFieldDiff[] = session.material_change_details?.locked_field_diffs
+      ? [...session.material_change_details.locked_field_diffs]
+      : []
+    if (materialChanged && !lockedDiffs.length) {
+      for (const field of baseDraft.fields) {
+        if (field.locked || STRUCTURED_KEYS.has(field.key)) {
+          const savedText = restoredValues[field.key] ?? ''
+          if (savedText !== (field.text ?? '')) {
+            lockedDiffs.push({
+              key: field.key,
+              title: field.title,
+              saved_text: savedText,
+              current_text: field.text ?? '',
+              locked: Boolean(field.locked),
+            })
+          }
+        }
+      }
+    }
+    const affectedFields = session.material_change_details?.affected_fields?.length
+      ? [...session.material_change_details.affected_fields]
+      : lockedDiffs.map((d) => d.key)
+
+    clearAutoSaveTimer()
+    resetReview()
+    values.value = restoredValues
+    confirmedSupplements.value = session.confirmed_supplements ? [...session.confirmed_supplements] : []
+    manualRanges.value = session.manual_ranges ? { ...session.manual_ranges } : {}
+    selectionMap.value = {}
+    reviseResult.value = null
+    diagnosisDiffNotes.value = {}
+    editResetNotice.value = false
+    medicationImpactNotice.value = ''
+    lastCourseAppendUndo.value = null
+    highlightedSection.value = ''
+    pendingCursorId.value = ''
+    highlightedPendingId.value = ''
+    eventTimelineSource.value = {
+      course: restoredValues.course ?? '',
+      items: baseDraft.verification?.event_timeline ?? [],
+    }
+    if (baseDraft.coverage) coverage.value = baseDraft.coverage
+    if (baseDraft.lab_trends) labTrends.value = baseDraft.lab_trends
+    if (baseDraft.available_styles) availableStyles.value = baseDraft.available_styles
+    draftQc.value = baseDraft.draft_qc ?? null
+    conflictPending.value = false
+    conflictModalOpen.value = false
+    conflictConfirmOverwrite.value = false
+    conflictChangedFields.value = []
+    conflictServerValues.value = {}
+
     serverDraftRevision.value = session.draft_revision
-    localEditSeq.value += 1
+    knownSavedSessionRev.value = Math.max(knownSavedSessionRev.value, session.draft_revision)
+    knownSavedSessionUpdatedAt.value = session.updated_at ?? knownSavedSessionUpdatedAt.value
+    localEditSeq.value = Math.max(localEditSeq.value + 1, 1)
     lastSavedEditSeq.value = localEditSeq.value
     hasServerDraftRevision.value = true
     autoSaveStatus.value = 'saved'
-    resetReview()
-    message.success(`已恢复暂存草稿（修订 #${session.draft_revision}）`)
+    if (session.updated_at) {
+      const parsed = new Date(session.updated_at)
+      if (!Number.isNaN(parsed.getTime())) {
+        lastAutoSavedAt.value = `${String(parsed.getHours()).padStart(2, '0')}:${String(parsed.getMinutes()).padStart(2, '0')}`
+      }
+    }
+
+    if (materialChanged) {
+      // 材料版本已变化：强制重置用药/审核状态，保留医生手稿，展示差异并阻断自检/审核直至医生确认
+      decision.value = 'pending'
+      reason.value = ''
+      preservedNoneReason.value = typeof session.none_reason === 'string' ? session.none_reason : ''
+      restoredMaterialMismatch.value = {
+        savedVersion: savedMatVer,
+        currentVersion: currentMatVer,
+        affectedFields,
+        lockedDiffs,
+        prescriptionStatus: session.material_change_details?.prescription_status || baseDraft.verification?.prescription,
+      }
+      materialDiffNotice.value = affectedFields.length
+        ? `恢复草稿时检测到病历材料已变化（涉及：${affectedFields.map((k) => SECTION_TITLES[k] || k).join('、')}），已保留原手稿，请先核对差异后再自检与审核。`
+        : '恢复草稿时检测到病历材料版本已变化，已保留原手稿，请先核对差异后再自检与审核。'
+    } else {
+      restoredMaterialMismatch.value = null
+      materialDiffNotice.value = ''
+      decision.value = session.medication_decision || 'pending'
+      reason.value = typeof session.none_reason === 'string' ? session.none_reason : ''
+      preservedNoneReason.value = reason.value
+    }
+
+    current.value = baseDraft.fields.find((f) => f.key === 'course') || baseDraft.fields[0]
+    view.value = 'check'
+    draft.value = baseDraft
+
+    if (materialChanged) {
+      message.warning(`已恢复原有手稿（修订 #${session.draft_revision}），但病历材料已变化，请先核对差异`)
+    } else {
+      message.success(`已恢复暂存草稿（修订 #${session.draft_revision}）`)
+    }
   } catch (e) {
     if (controller.signal.aborted || myKey !== identityKey.value) return
-    error.value = extractApiErrorMessageFromError(e, '恢复暂存草稿失败')
+    error.value = extractApiErrorMessageFromError(e, '恢复暂存草稿失败，服务端暂存内容已保留，请稍后重试')
   } finally {
     if (myKey === identityKey.value) busy.value = false
   }
@@ -2952,6 +3291,10 @@ async function restoreDraftSession() {
 
 async function runCheck() {
   if (!draft.value?.can_review || busy.value) return
+  if (restoredMaterialMismatch.value) {
+    error.value = '恢复的草稿对应旧材料版本，请先在上方完成材料差异核对，再运行自检与审核'
+    return
+  }
   resetReview()
   view.value = 'check'
   busy.value = true
@@ -3039,11 +3382,15 @@ async function generate(options?: GenerateDraftOptions) {
     clearAutoSaveTimer()
     conflictPending.value = false
     conflictModalOpen.value = false
+    restoredMaterialMismatch.value = null
     autoSaveStatus.value = 'idle'
     if (typeof result.draft_revision === 'number') {
       serverDraftRevision.value = result.draft_revision
+      if (result.draft_revision > 0) {
+        knownSavedSessionRev.value = Math.max(knownSavedSessionRev.value, result.draft_revision)
+      }
       hasServerDraftRevision.value = true
-      // 若服务端已有旧暂存修订（>0），重新生成的新正文视为尚未覆盖落库的脏改动，自检前会先安全保存
+      // 若服务端已有旧暂存修订（>0），仅在医生明确确认重新生成后采用新稿，且不自动覆盖旧稿，待主动保存或自检前按乐观锁校验落库
       if (result.draft_revision > 0) {
         localEditSeq.value = 1
         lastSavedEditSeq.value = 0
@@ -3062,7 +3409,22 @@ async function generate(options?: GenerateDraftOptions) {
     draft.value = result
   } catch (e) {
     if (controller.signal.aborted || myKey !== identityKey.value) return
-    error.value = extractApiErrorMessageFromError(e, '生成失败，请重试') + (draft.value ? '（已保留当前稿）' : '')
+    if (e instanceof SavedDraftExistsError) {
+      knownSavedSessionRev.value = Math.max(knownSavedSessionRev.value, e.currentRevision)
+      knownSavedSessionUpdatedAt.value = e.updatedAt ?? knownSavedSessionUpdatedAt.value
+      openOverwriteConfirmModal(options, {
+        hasSavedSession: true,
+        savedRevision: e.currentRevision,
+        updatedAt: e.updatedAt,
+      })
+      return
+    }
+    const preserveHint = draft.value
+      ? '（已保留当前稿）'
+      : knownSavedSessionRev.value > 0
+        ? '（已保留原有暂存草稿，可点击「恢复暂存草稿」继续编辑）'
+        : ''
+    error.value = extractApiErrorMessageFromError(e, '生成失败，请重试') + preserveHint
   } finally {
     if (myKey === identityKey.value) {
       regenerating.value = false
@@ -3072,7 +3434,7 @@ async function generate(options?: GenerateDraftOptions) {
 }
 
 async function review() {
-  if (!draft.value?.can_review || busy.value || !allChecked.value || !confirmed.value || !checked.value) return
+  if (!draft.value?.can_review || busy.value || !allChecked.value || !confirmed.value || !checked.value || restoredMaterialMismatch.value) return
   const mySeq = ++requestSeq
   const myKey = identityKey.value
   const myEditSeq = localEditSeq.value
@@ -3817,6 +4179,37 @@ summary {
   justify-content: flex-end;
   gap: 8px;
   flex-wrap: wrap;
+}
+.material-mismatch-banner {
+  flex-shrink: 0;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--mq-warning-border, #f5c26b);
+  background: var(--mq-warning-bg, #fff8eb);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.material-mismatch-banner__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.material-mismatch-banner__desc {
+  margin: 0;
+  font-size: 13px;
+  color: var(--mq-text-secondary);
+  line-height: 1.5;
+}
+.material-mismatch-banner__actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.overwrite-guard-restore-bar {
+  margin: 10px 0 12px;
 }
 @media (max-width: 1180px) {
   .workspace {

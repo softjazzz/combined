@@ -100,6 +100,7 @@ class Generate(Case):
     draft_diagnosis_overrides: dict[
         Literal["admission_dx", "discharge_dx"], Annotated[str, Field(max_length=4000)]
     ] = Field(default_factory=dict)
+    confirm_overwrite_existing: bool = False
 
 
 class ReviseRequest(Case):
@@ -348,10 +349,12 @@ def prepare_workstation(
     tri_key = (payload.institute_id, payload.patient_id, payload.visit_id)
     draft_revision = 0
     has_saved_session = False
+    saved_session_updated_at = None
     if can_review and str(user.get("id") or "").strip():
         session = load_session(str(user["id"]), tri_key)
         draft_revision = int(session.get("draft_revision") or 0)
         has_saved_session = bool(session.get("exists"))
+        saved_session_updated_at = session.get("updated_at")
     return success_response({
         **rendered,
         "coverage": coverage,
@@ -360,6 +363,7 @@ def prepare_workstation(
         "can_review": can_review,
         "draft_revision": draft_revision,
         "has_saved_session": has_saved_session,
+        "saved_session_updated_at": saved_session_updated_at,
     })
 
 
@@ -395,8 +399,28 @@ async def generate(request: Request, response: Response, payload: Generate, user
     tri_key = (payload.institute_id, payload.patient_id, payload.visit_id)
     actor_id = str(user.get("id") or "")
     draft_revision = 0
+    existing_session: dict | None = None
     if can_review and actor_id.strip():
-        draft_revision = int(load_session(actor_id, tri_key).get("draft_revision") or 0)
+        existing_session = load_session(actor_id, tri_key)
+        draft_revision = int(existing_session.get("draft_revision") or 0)
+        # R2.2 P0-3：服务端已存在本人暂存草稿且未明确确认覆盖时，在调用任何模型前直接阻断并返回 409
+        if existing_session.get("exists") and not payload.confirm_overwrite_existing:
+            raise HTTPException(
+                409,
+                detail={
+                    "code": "saved_draft_exists",
+                    "message": (
+                        f"当前病例已有已暂存草稿（修订 #{draft_revision}），继续重新生成将替换原有手稿；"
+                        "请先选择恢复已有草稿，或明确确认重新生成"
+                    ),
+                    "has_saved_session": True,
+                    "current_revision": draft_revision,
+                    "draft_revision": draft_revision,
+                    "material_version": str(existing_session.get("material_version") or ""),
+                    "updated_at": existing_session.get("updated_at"),
+                    "changed_fields": list(existing_session.get("last_changed_fields") or []),
+                },
+            )
 
     try:
         validated_supplements = (
@@ -529,7 +553,7 @@ def load_draft_session(
     user=Depends(get_current_user),
 ):
     response.headers["Cache-Control"] = "no-store"
-    _, _, can_review = _read(request, user, payload)
+    material, draft, can_review = _read(request, user, payload)
     if not can_review:
         raise HTTPException(403, "仅限本人名下病历的主管医生读写本人草稿")
     try:
@@ -537,7 +561,55 @@ def load_draft_session(
             str(user.get("id") or ""),
             (payload.institute_id, payload.patient_id, payload.visit_id),
         )
-        return success_response(session)
+        # R2.2 P0-1/P0-2：零模型调用复用确定性 prepare(material) 装配编辑页上下文，并核对材料版本与权威锁定字段差异
+        rendered = draft.render()
+        current_version = str(draft.meta["version"])
+        saved_version = str(session.get("material_version") or "")
+        saved_values = dict(session.get("values") or {})
+        material_changed = bool(
+            session.get("exists") and saved_version and saved_version != current_version
+        )
+        locked_field_diffs = []
+        affected_fields = []
+        if session.get("exists"):
+            for field in rendered.get("fields", []):
+                key = str(field.get("key") or "")
+                current_text = str(field.get("text") or "")
+                saved_text = str(saved_values.get(key) or "")
+                is_locked = bool(field.get("locked"))
+                if material_changed and (is_locked or key in {"admission_dx", "discharge_dx", "medication"}):
+                    if saved_text != current_text:
+                        locked_field_diffs.append({
+                            "key": key,
+                            "title": str(field.get("title") or TITLES.get(key, key)),
+                            "saved_text": saved_text,
+                            "current_text": current_text,
+                            "locked": is_locked,
+                        })
+                        affected_fields.append(key)
+        rx_status = (draft.meta.get("verification") or {}).get("prescription")
+        prepared = {
+            **rendered,
+            "method": "restored",
+            "can_review": can_review,
+            "coverage": _build_coverage(material, draft),
+            "lab_trends": _build_lab_trends(material, draft, only_abnormal=False),
+            "available_styles": _available_styles_for_department(draft.meta.get("department")),
+            "draft_revision": int(session.get("draft_revision") or 0),
+        }
+        return success_response({
+            **session,
+            "current_material_version": current_version,
+            "material_changed": material_changed,
+            "material_change_details": {
+                "saved_version": saved_version,
+                "current_version": current_version,
+                "affected_fields": affected_fields,
+                "locked_field_diffs": locked_field_diffs,
+                "prescription_status": rx_status,
+            },
+            "prepared": prepared,
+        })
     except DraftAccessError as exc:
         raise HTTPException(403, str(exc)) from None
 
@@ -623,6 +695,26 @@ def _enforce_latest_draft_revision(user, payload: Check) -> None:
                 "expected_revision": client_rev,
                 "current_revision": server_rev,
                 "draft_revision": server_rev,
+                "changed_fields": list(session.get("last_changed_fields") or []),
+                "updated_at": session.get("updated_at"),
+                "server_values": dict(session.get("values") or {}),
+            },
+        )
+    saved_mat_ver = str(session.get("material_version") or "").strip()
+    if saved_mat_ver and saved_mat_ver != payload.version:
+        raise HTTPException(
+            409,
+            detail={
+                "code": "material_version_mismatch",
+                "message": (
+                    "已暂存草稿对应的病历材料版本已变化，禁止将旧草稿直接绑定新材料版本审核导出；"
+                    "请先核对材料差异并重新暂存后再自检与审核"
+                ),
+                "expected_revision": client_rev,
+                "current_revision": server_rev,
+                "draft_revision": server_rev,
+                "saved_material_version": saved_mat_ver,
+                "current_material_version": payload.version,
                 "changed_fields": list(session.get("last_changed_fields") or []),
                 "updated_at": session.get("updated_at"),
                 "server_values": dict(session.get("values") or {}),

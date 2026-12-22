@@ -743,4 +743,203 @@ describe('AI 医生工作台 V1.0 全闭环 UI', () => {
       vi.useRealTimers()
     }
   })
+
+  it('R2.2 P0-1/P0-2：空态恢复草稿直接进入编辑界面、七字段逐值一致且零模型调用；材料变化时保留手稿并阻断自检直至核对', async () => {
+    const savedValues = {
+      admission_dx: '社区获得性肺炎',
+      discharge_dx: '社区获得性肺炎（好转）',
+      medication: '阿莫西林 0.5g 口服 tid',
+      entry: '发热咳嗽3天入院。[MARK-ENTRY]',
+      course: '抗感染治疗好转。[MARK-COURSE]',
+      condition: '一般情况可。[MARK-COND]',
+      advice: '1周后复查。[MARK-ADVICE]',
+    }
+    const preparedDraft = makeRichDraft({
+      method: 'restored',
+      draft_revision: 2,
+      version: 'a'.repeat(64),
+    })
+
+    // 1. 正常空态恢复：仅调用 /draft-session/load，绝不调用 /generate，直接渲染编辑器且七字段逐值一致
+    post.mockResolvedValueOnce({
+      data: {
+        success: true,
+        data: {
+          exists: true,
+          draft_revision: 2,
+          material_version: 'a'.repeat(64),
+          current_material_version: 'a'.repeat(64),
+          material_changed: false,
+          values: savedValues,
+          medication_decision: 'verify',
+          none_reason: '',
+          confirmed_supplements: [{ category: 'doctor_confirmed_fact', field_key: 'course', text: '复查体温正常' }],
+          manual_ranges: { course: [{ start: 0, end: 8, field_key: 'course', label: '手改' }] },
+          prepared: preparedDraft,
+        },
+      },
+    })
+    const wrapper = mount(DischargeRecordPanel, {
+      props: { identity: identityA, documents: baseDocs },
+      global: { stubs: modalDrawerStubs },
+    })
+    expect(wrapper.find('.empty').exists()).toBe(true)
+    await wrapper.get('[data-testid="load-session-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(post.mock.calls[0][0]).toBe('/api/v1/discharge-records/draft-session/load')
+    expect(wrapper.find('.empty').exists()).toBe(false)
+    expect(wrapper.find('.workspace').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="draft-revision-badge"]').text()).toContain('服务端修订 #2')
+    expect((wrapper.get('[aria-label="入院情况"]').element as HTMLTextAreaElement).value).toBe(savedValues.entry)
+    expect((wrapper.get('[aria-label="诊疗经过"]').element as HTMLTextAreaElement).value).toBe(savedValues.course)
+    expect((wrapper.get('[aria-label="出院情况"]').element as HTMLTextAreaElement).value).toBe(savedValues.condition)
+    expect((wrapper.get('[aria-label="出院医嘱"]').element as HTMLTextAreaElement).value).toBe(savedValues.advice)
+    expect((wrapper.get('[aria-label="出院诊断"]').element as HTMLTextAreaElement).value).toBe(savedValues.discharge_dx)
+    expect(wrapper.find('[data-testid="export-docx-btn"]').exists()).toBe(false)
+    wrapper.unmount()
+
+    // 2. 材料版本变化恢复：保留旧手稿、展示差异横幅、阻断直接自检；点击核对并同步锁定字段后保存新版本方可自检
+    post.mockReset()
+    put.mockReset()
+    const preparedV2 = makeRichDraft({
+      method: 'restored',
+      draft_revision: 2,
+      version: 'b'.repeat(64),
+      fields: [
+        { key: 'admission_dx', title: '入院诊断', text: '社区获得性肺炎（修订）', locked: true, source: '诊断登记', evidence: [] },
+        { key: 'discharge_dx', title: '出院诊断', text: '社区获得性肺炎', locked: false, source: '', evidence: [] },
+        { key: 'medication', title: '出院带药', text: '左氧氟沙星 0.5g 口服 qd', locked: true, source: '有效处方', evidence: [] },
+        { key: 'entry', title: '入院情况', text: '默认入院', locked: false, source: '', evidence: [] },
+        { key: 'course', title: '诊疗经过', text: '默认经过', locked: false, source: '', evidence: [] },
+        { key: 'condition', title: '出院情况', text: '默认出院', locked: false, source: '', evidence: [] },
+        { key: 'advice', title: '出院医嘱', text: '默认医嘱', locked: false, source: '', evidence: [] },
+      ],
+    })
+    post.mockResolvedValueOnce({
+      data: {
+        success: true,
+        data: {
+          exists: true,
+          draft_revision: 2,
+          material_version: 'a'.repeat(64),
+          current_material_version: 'b'.repeat(64),
+          material_changed: true,
+          material_change_details: {
+            saved_version: 'a'.repeat(64),
+            current_version: 'b'.repeat(64),
+            affected_fields: ['admission_dx', 'medication'],
+            locked_field_diffs: [
+              {
+                key: 'medication',
+                title: '出院带药',
+                saved_text: savedValues.medication,
+                current_text: '左氧氟沙星 0.5g 口服 qd',
+                locked: true,
+              },
+            ],
+            prescription_status: 'available',
+          },
+          values: savedValues,
+          medication_decision: 'verify',
+          prepared: preparedV2,
+        },
+      },
+    })
+    const wrapperV2 = mount(DischargeRecordPanel, {
+      props: { identity: identityA, documents: baseDocs },
+      global: { stubs: modalDrawerStubs },
+    })
+    await wrapperV2.get('[data-testid="load-session-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapperV2.get('[data-testid="restored-material-mismatch-banner"]').exists()).toBe(true)
+    expect(wrapperV2.get('[data-testid="material-mismatch-diff-medication"]').text()).toContain('左氧氟沙星')
+    expect((wrapperV2.get('[aria-label="诊疗经过"]').element as HTMLTextAreaElement).value).toBe(savedValues.course)
+
+    // 未核对前点击自检被阻断，不得发 /check
+    await wrapperV2.get('footer button').trigger('click')
+    await flushPromises()
+    expect(post).toHaveBeenCalledTimes(1)
+
+    // 点击核对并绑定新版本 -> 保留正文手稿，同步锁定处方，保存为 rev=3
+    put.mockResolvedValueOnce({
+      data: { success: true, data: { draft_revision: 3, material_version: 'b'.repeat(64), values: {} } },
+    })
+    await wrapperV2.get('[data-testid="reconcile-material-continue-btn"]').trigger('click')
+    await flushPromises()
+    expect(put).toHaveBeenCalledTimes(1)
+    expect(put.mock.calls[0][1].material_version).toBe('b'.repeat(64))
+    expect(put.mock.calls[0][1].values.course).toBe(savedValues.course)
+    expect(put.mock.calls[0][1].values.medication).toBe('左氧氟沙星 0.5g 口服 qd')
+    expect(wrapperV2.find('[data-testid="restored-material-mismatch-banner"]').exists()).toBe(false)
+    wrapperV2.unmount()
+  })
+
+  it('R2.2 P0-3：已有草稿时从初始页生成、生成前弹窗生成均触发覆盖确认；取消不变、选择恢复不调生成、确认失败保留原稿', async () => {
+    // 场景 A：初始页点击「生成草稿」-> 服务端返回 409 saved_draft_exists -> 弹出确认框
+    post.mockRejectedValueOnce({
+      response: {
+        status: 409,
+        data: {
+          detail: {
+            code: 'saved_draft_exists',
+            message: '当前病例已有已暂存草稿（修订 #2）',
+            has_saved_session: true,
+            current_revision: 2,
+          },
+        },
+      },
+    })
+    const wrapper = mount(DischargeRecordPanel, {
+      props: { identity: identityA, documents: baseDocs },
+      global: { stubs: modalDrawerStubs },
+    })
+    await wrapper.get('[data-testid="empty-generate-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[data-modal-title="重新生成出院记录"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="confirm-reset-warning-text"]').text()).toContain('修订 #2')
+
+    // 点击「取消」：不发任何额外请求
+    await wrapper.get('[data-modal-title="重新生成出院记录"] .stub-modal-cancel').trigger('click')
+    await flushPromises()
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-modal-title="重新生成出院记录"]').exists()).toBe(false)
+
+    // 再次点击「生成草稿」：前端已知存在 rev=2，直接弹窗（不再发 /generate）-> 点击「恢复已有草稿」进入编辑器且零生成请求
+    await wrapper.get('[data-testid="empty-generate-btn"]').trigger('click')
+    await flushPromises()
+    expect(post).toHaveBeenCalledTimes(1)
+    post.mockResolvedValueOnce({
+      data: {
+        success: true,
+        data: {
+          exists: true,
+          draft_revision: 2,
+          material_version: 'a'.repeat(64),
+          current_material_version: 'a'.repeat(64),
+          material_changed: false,
+          values: { course: '被保护的既有手稿内容' },
+          prepared: makeRichDraft({ method: 'restored', draft_revision: 2 }),
+        },
+      },
+    })
+    await wrapper.get('[data-testid="confirm-reset-restore-btn"]').trigger('click')
+    await flushPromises()
+    expect(post).toHaveBeenCalledTimes(2)
+    expect(post.mock.calls[1][0]).toBe('/api/v1/discharge-records/draft-session/load')
+    expect((wrapper.get('[aria-label="诊疗经过"]').element as HTMLTextAreaElement).value).toBe('被保护的既有手稿内容')
+
+    // 场景 B：在编辑页点击「重新生成」-> 确认生成但服务端失败 -> 保留当前手稿
+    await wrapper.get('[data-testid="header-regenerate-btn"]').trigger('click')
+    post.mockRejectedValueOnce(new Error('模拟模型服务超时'))
+    await wrapper.get('[data-modal-title="重新生成出院记录"] .stub-modal-ok').trigger('click')
+    await flushPromises()
+    expect(post.mock.calls[2][1]).toMatchObject({ confirm_overwrite_existing: true })
+    expect((wrapper.get('[aria-label="诊疗经过"]').element as HTMLTextAreaElement).value).toBe('被保护的既有手稿内容')
+    expect(wrapper.text()).toContain('已保留当前稿')
+    wrapper.unmount()
+  })
 })

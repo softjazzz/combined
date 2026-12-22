@@ -25,6 +25,16 @@
       class="pregen-body"
       data-testid="pregen-modal-body"
     >
+      <div
+        v-if="prepareData.has_saved_session"
+        class="pregen-alert pregen-alert--warn"
+        data-testid="pregen-saved-session-notice"
+      >
+        <strong>检测到本病例已有已暂存草稿（修订 #{{ prepareData.draft_revision || 1 }}）：</strong>
+        <p>
+          点击「确认并生成草稿」后将弹出覆盖确认弹窗，不会静默覆盖原有手稿；您也可关闭此窗后直接点击「恢复暂存草稿」。
+        </p>
+      </div>
       <!-- 1. 分来源材料缺口预检 -->
       <section class="pregen-section">
         <div class="pregen-section__head">

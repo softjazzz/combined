@@ -552,3 +552,234 @@ def test_r2_1_p1_1_l2_model_init_and_privacy_failure_block_review_without_fallba
     assert chk_privacy["draft_qc"]["semantic_engine"] == "llm_failed"
     assert any("脱敏" in msg for msg in chk_privacy["issues"])
 
+
+# =====================================================================
+# R2.2 P0-1 / P0-2 / P0-3：草稿恢复完整上下文、材料变化门禁与覆盖保护
+# =====================================================================
+
+def test_r2_2_p0_1_draft_session_load_returns_prepared_context_without_llm(monkeypatch):
+    case = _make_case()
+    user = {"id": "doc-r22-p01", "roles": ["doctor"], "institute_id": KEY["institute_id"]}
+    client = _build_app(monkeypatch, case, user)
+
+    gen = client.post("/api/v1/discharge-records/generate", json=KEY).json()["data"]
+    ver = gen["version"]
+    saved_vals = _field_values(gen)
+    saved_vals["entry"] = saved_vals["entry"] + " [R22-ENTRY-MARK]"
+    saved_vals["course"] = saved_vals["course"] + " [R22-COURSE-MARK]"
+    saved_vals["condition"] = saved_vals["condition"] + " [R22-COND-MARK]"
+    saved_vals["advice"] = saved_vals["advice"] + " [R22-ADVICE-MARK]"
+
+    saved = client.put(
+        "/api/v1/discharge-records/draft-session",
+        json={
+            **KEY,
+            "expected_revision": 0,
+            "material_version": ver,
+            "values": saved_vals,
+            "medication_decision": "verify",
+            "confirmed_supplements": [
+                {"category": "doctor_confirmed_fact", "field_key": "course", "text": "患者出院前复查体温正常"},
+            ],
+            "manual_ranges": {
+                "course": [{"start": 0, "end": 12, "field_key": "course", "label": "手改区"}],
+            },
+        },
+    ).json()["data"]
+    assert saved["draft_revision"] == 1
+
+    # 恢复动作严禁触发 compose_qwen 或 select_facts
+    async def _forbid_llm(*a, **kw):
+        raise AssertionError("恢复草稿禁止调用模型或生成管线")
+
+    monkeypatch.setattr(api, "compose_qwen", _forbid_llm)
+    monkeypatch.setattr(api, "select_facts", _forbid_llm)
+
+    loaded = client.post("/api/v1/discharge-records/draft-session/load", json=KEY)
+    assert loaded.status_code == 200
+    data = loaded.json()["data"]
+    assert data["exists"] is True
+    assert data["draft_revision"] == 1
+    assert data["material_changed"] is False
+    assert data["current_material_version"] == ver
+    assert data["values"] == saved_vals
+    assert len(data["confirmed_supplements"]) == 1
+    assert data["manual_ranges"]["course"][0]["label"] == "手改区"
+
+    prepared = data["prepared"]
+    assert prepared["method"] == "restored"
+    assert prepared["can_review"] is True
+    assert prepared["version"] == ver
+    assert len(prepared["fields"]) == 7
+    assert prepared["coverage"]["sources"]
+    assert prepared["verification"]["prescription"] == "available"
+
+
+def test_r2_2_p0_2_material_version_change_detected_on_restore_and_blocks_check_review(monkeypatch):
+    from copy import deepcopy
+
+    case_v1 = _make_case()
+    case_v2 = deepcopy(case_v1)
+    case_v2.diagnoses.append(
+        dict(diagnosis_type="出院诊断", diagnosis_name="2型糖尿病（新增权威诊断）", diagnosis_no="2")
+    )
+    case_v2.prescriptions["prescriptions"][0]["items"] = [
+        dict(
+            drug_name="左氧氟沙星片",
+            single_dose="500",
+            single_dose_display="500 mg",
+            route="口服",
+            frequency="每日一次",
+        )
+    ]
+
+    active_case = {"current": case_v1}
+    user = {"id": "doc-r22-p02", "roles": ["doctor"], "institute_id": KEY["institute_id"]}
+    client = _build_app(monkeypatch, case_v1, user)
+    monkeypatch.setattr(api, "load_material", lambda ref: active_case["current"])
+
+    gen_v1 = client.post("/api/v1/discharge-records/generate", json=KEY).json()["data"]
+    ver_v1 = gen_v1["version"]
+    vals_v1 = _field_values(gen_v1)
+    vals_v1["course"] = vals_v1["course"] + " [R22-PRESERVE-MANUAL]"
+    saved = client.put(
+        "/api/v1/discharge-records/draft-session",
+        json={
+            **KEY,
+            "expected_revision": 0,
+            "material_version": ver_v1,
+            "values": vals_v1,
+            "medication_decision": "verify",
+        },
+    ).json()["data"]
+    assert saved["draft_revision"] == 1
+
+    # 底层材料更新至 V2
+    active_case["current"] = case_v2
+    loaded = client.post("/api/v1/discharge-records/draft-session/load", json=KEY)
+    assert loaded.status_code == 200
+    data = loaded.json()["data"]
+    ver_v2 = data["current_material_version"]
+    assert ver_v2 != ver_v1
+    assert data["material_changed"] is True
+    # 原手稿必须完整保留，不得被新材料静默覆盖
+    assert data["values"]["course"].endswith("[R22-PRESERVE-MANUAL]")
+    assert data["values"]["medication"] == vals_v1["medication"]
+    diff_keys = {item["key"] for item in data["material_change_details"]["locked_field_diffs"]}
+    assert "medication" in diff_keys or "discharge_dx" in diff_keys
+
+    # 未核对重存前，即使直接持新 version=ver_v2 + 旧 rev=1 调用 /check，服务端必须 409 拒绝
+    blocked_chk = client.post(
+        "/api/v1/discharge-records/check",
+        json={
+            **KEY,
+            "version": ver_v2,
+            "values": vals_v1,
+            "medication_decision": "verify",
+            "draft_revision": 1,
+        },
+    )
+    assert blocked_chk.status_code == 409
+    assert blocked_chk.json()["detail"]["code"] == "material_version_mismatch"
+
+    # 持旧 version=ver_v1 调用 /check 同样必须 409 拒绝
+    blocked_old = client.post(
+        "/api/v1/discharge-records/check",
+        json={
+            **KEY,
+            "version": ver_v1,
+            "values": vals_v1,
+            "medication_decision": "verify",
+            "draft_revision": 1,
+        },
+    )
+    assert blocked_old.status_code == 409
+
+    # 医生显式核对差异并同步锁定字段、按 ver_v2 保存为 rev=2 后，方可重新自检
+    reconciled_vals = {**vals_v1}
+    for field in data["prepared"]["fields"]:
+        if field["locked"]:
+            reconciled_vals[field["key"]] = field["text"]
+    assert reconciled_vals["course"].endswith("[R22-PRESERVE-MANUAL]")
+
+    s2 = client.put(
+        "/api/v1/discharge-records/draft-session",
+        json={
+            **KEY,
+            "expected_revision": 1,
+            "material_version": ver_v2,
+            "values": reconciled_vals,
+            "medication_decision": "pending",
+        },
+    )
+    assert s2.status_code == 200
+    assert s2.json()["data"]["draft_revision"] == 2
+
+    chk_v2 = client.post(
+        "/api/v1/discharge-records/check",
+        json={
+            **KEY,
+            "version": ver_v2,
+            "values": reconciled_vals,
+            "medication_decision": "verify",
+            "draft_revision": 2,
+        },
+    )
+    assert chk_v2.status_code == 200
+
+
+def test_r2_2_p0_3_generate_blocks_silent_overwrite_when_saved_draft_exists_without_llm(monkeypatch):
+    case = _make_case()
+    user = {"id": "doc-r22-p03", "roles": ["doctor"], "institute_id": KEY["institute_id"]}
+    client = _build_app(monkeypatch, case, user)
+
+    gen1 = client.post("/api/v1/discharge-records/generate", json=KEY).json()["data"]
+    vals1 = _field_values(gen1)
+    vals1["course"] = vals1["course"] + " [R22-PROTECTED-MANUAL]"
+    s1 = client.put(
+        "/api/v1/discharge-records/draft-session",
+        json={
+            **KEY,
+            "expected_revision": 0,
+            "material_version": gen1["version"],
+            "values": vals1,
+            "medication_decision": "verify",
+        },
+    ).json()["data"]
+    assert s1["draft_revision"] == 1
+
+    # 已有暂存草稿时，未携带 confirm_overwrite_existing=True 发起 /generate -> 必须在调用模型前直接 409 拦截
+    llm_called = []
+
+    async def _spy_select(*a, **kw):
+        llm_called.append("select_facts")
+        raise AssertionError("未确认覆盖前禁止进入 select_facts")
+
+    # 显式确认覆盖（confirm_overwrite_existing=True）后允许生成，且不会自动覆盖服务端 SQLite 中的旧 rev=1
+    orig_select = api.select_facts
+    monkeypatch.setattr(api, "select_facts", _spy_select)
+    blocked_gen = client.post("/api/v1/discharge-records/generate", json=KEY)
+    assert blocked_gen.status_code == 409
+    detail = blocked_gen.json()["detail"]
+    assert detail["code"] == "saved_draft_exists"
+    assert detail["current_revision"] == 1
+    assert not llm_called
+
+    # 验证已暂存草稿修订号与手工内容毫发无损
+    after_blocked = client.post("/api/v1/discharge-records/draft-session/load", json=KEY).json()["data"]
+    assert after_blocked["draft_revision"] == 1
+    assert after_blocked["values"]["course"].endswith("[R22-PROTECTED-MANUAL]")
+
+    # 显式确认覆盖（confirm_overwrite_existing=True）后允许生成，且仍不自动覆盖 SQLite 中的旧 rev=1
+    monkeypatch.setattr(api, "select_facts", orig_select)
+    confirmed_gen = client.post(
+        "/api/v1/discharge-records/generate",
+        json={**KEY, "confirm_overwrite_existing": True},
+    )
+    assert confirmed_gen.status_code == 200
+    assert confirmed_gen.json()["data"]["draft_revision"] == 1
+    still_stored = client.post("/api/v1/discharge-records/draft-session/load", json=KEY).json()["data"]
+    assert still_stored["draft_revision"] == 1
+    assert still_stored["values"]["course"].endswith("[R22-PROTECTED-MANUAL]")
+
+
