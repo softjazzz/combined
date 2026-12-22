@@ -452,12 +452,23 @@ export function normalizeStyleOptions(
 export class DraftRevisionConflictError extends Error {
   status = 409
   serverRevision?: number
+  changedFields: string[]
+  serverValues?: Record<string, string>
+  updatedAt?: string
   detail?: unknown
 
-  constructor(message: string, serverRevision?: number, detail?: unknown) {
+  constructor(
+    message: string,
+    serverRevision?: number,
+    detail?: unknown,
+    opts?: { changedFields?: string[]; serverValues?: Record<string, string>; updatedAt?: string },
+  ) {
     super(message)
     this.name = 'DraftRevisionConflictError'
     this.serverRevision = serverRevision
+    this.changedFields = opts?.changedFields ?? []
+    this.serverValues = opts?.serverValues
+    this.updatedAt = opts?.updatedAt
     this.detail = detail
   }
 }
@@ -551,13 +562,29 @@ export async function saveDraftSession(
       const data = anyErr.response.data || {}
       const detail = (data.detail ?? data.data ?? data) as Record<string, unknown>
       const serverRev =
-        typeof detail?.draft_revision === 'number'
-          ? detail.draft_revision
-          : typeof data.draft_revision === 'number'
-            ? data.draft_revision
-            : undefined
+        typeof detail?.current_revision === 'number'
+          ? detail.current_revision
+          : typeof detail?.draft_revision === 'number'
+            ? detail.draft_revision
+            : typeof data.draft_revision === 'number'
+              ? data.draft_revision
+              : undefined
+      const changedFields = Array.isArray(detail?.changed_fields)
+        ? detail.changed_fields.map((item) => String(item))
+        : []
+      const serverValues =
+        detail?.server_values && typeof detail.server_values === 'object'
+          ? Object.fromEntries(
+              Object.entries(detail.server_values as Record<string, unknown>).map(([k, v]) => [k, String(v ?? '')]),
+            )
+          : undefined
+      const updatedAt = typeof detail?.updated_at === 'string' ? detail.updated_at : undefined
       const msg = extractApiErrorMessageFromError(err, '草稿已在其他窗口更新，请核对后重新保存')
-      throw new DraftRevisionConflictError(msg, serverRev, detail)
+      throw new DraftRevisionConflictError(msg, serverRev, detail, {
+        changedFields,
+        serverValues,
+        updatedAt,
+      })
     }
     throw err
   }

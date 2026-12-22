@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import tempfile
 from threading import RLock
 from typing import Any, Mapping, Sequence
 
@@ -40,12 +41,14 @@ class DraftRevisionConflictError(RuntimeError):
         changed_fields: Sequence[str] = (),
         updated_at: str | None = None,
         material_version: str = "",
+        server_values: Mapping[str, str] | None = None,
     ):
         self.expected_revision = expected_revision
         self.current_revision = current_revision
         self.changed_fields = list(changed_fields)
         self.updated_at = updated_at
         self.material_version = material_version
+        self.server_values = {str(k): str(v or "") for k, v in (server_values or {}).items()}
         summary = f"（涉及栏目：{'、'.join(self.changed_fields)}）" if self.changed_fields else ""
         self.message = (
             f"草稿版本冲突：本地预期版本 {expected_revision}，服务端最新版本为 {current_revision}{summary}，"
@@ -58,9 +61,11 @@ class DraftRevisionConflictError(RuntimeError):
             "message": self.message,
             "expected_revision": self.expected_revision,
             "current_revision": self.current_revision,
+            "draft_revision": self.current_revision,
             "changed_fields": self.changed_fields,
             "updated_at": self.updated_at,
             "material_version": self.material_version,
+            "server_values": self.server_values,
         }
 
 
@@ -137,74 +142,243 @@ def _empty_session(actor_id: str, tri_key_str: str) -> dict[str, Any]:
 
 
 class DraftSessionStore:
-    """线程安全草稿会话存储（支持纯内存或运行期独立 SQLite 持久化）。"""
+    """线程安全且跨进程安全的草稿会话存储（SQLite 原子条件版本写入，支持纯内存测试模式）。"""
 
     def __init__(self, db_path: str | Path | None = None):
         self._lock = RLock()
         self._sessions: dict[tuple[str, str], dict[str, Any]] = {}
-        self._db_path = Path(db_path) if db_path else None
+        raw_path = str(db_path).strip() if db_path is not None else ""
+        self._db_path = Path(raw_path) if raw_path and raw_path != ":memory:" else None
         if self._db_path is not None:
             self._init_sqlite()
+
+    def _connect(self) -> sqlite3.Connection:
+        assert self._db_path is not None
+        conn = sqlite3.connect(str(self._db_path), timeout=5.0, isolation_level=None)
+        conn.execute("PRAGMA busy_timeout = 5000")
+        return conn
 
     def _init_sqlite(self) -> None:
         assert self._db_path is not None
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(str(self._db_path)) as conn:
+        conn = self._connect()
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS discharge_draft_sessions (
                     actor_id TEXT NOT NULL,
                     tri_key TEXT NOT NULL,
+                    draft_revision INTEGER NOT NULL DEFAULT 0,
                     payload_json TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (actor_id, tri_key)
                 )
                 """
             )
-            conn.commit()
+            cols = {
+                row[1]
+                for row in conn.execute("PRAGMA table_info(discharge_draft_sessions)").fetchall()
+            }
+            if "draft_revision" not in cols:
+                conn.execute(
+                    "ALTER TABLE discharge_draft_sessions ADD COLUMN draft_revision INTEGER NOT NULL DEFAULT 0"
+                )
+                rows = conn.execute(
+                    "SELECT actor_id, tri_key, payload_json FROM discharge_draft_sessions"
+                ).fetchall()
+                for actor_id, tri_key, payload_json in rows:
+                    try:
+                        rev = int(json.loads(payload_json).get("draft_revision") or 0)
+                    except Exception:
+                        rev = 0
+                    conn.execute(
+                        "UPDATE discharge_draft_sessions SET draft_revision = ? WHERE actor_id = ? AND tri_key = ?",
+                        (rev, actor_id, tri_key),
+                    )
+            conn.execute("COMMIT")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
 
-    def _read_raw(self, key: tuple[str, str]) -> dict[str, Any] | None:
-        if key in self._sessions:
-            return deepcopy(self._sessions[key])
-        if self._db_path is None:
-            return None
-        with sqlite3.connect(str(self._db_path)) as conn:
-            row = conn.execute(
-                "SELECT payload_json FROM discharge_draft_sessions WHERE actor_id = ? AND tri_key = ?",
-                key,
-            ).fetchone()
+    def _read_sqlite(self, conn: sqlite3.Connection, key: tuple[str, str]) -> dict[str, Any] | None:
+        row = conn.execute(
+            "SELECT draft_revision, payload_json FROM discharge_draft_sessions WHERE actor_id = ? AND tri_key = ?",
+            key,
+        ).fetchone()
         if not row:
             return None
-        loaded = json.loads(row[0])
-        self._sessions[key] = deepcopy(loaded)
+        loaded = json.loads(row[1])
+        loaded["draft_revision"] = int(row[0])
         return loaded
 
-    def _write_raw(self, key: tuple[str, str], record: dict[str, Any]) -> None:
-        self._sessions[key] = deepcopy(record)
-        if self._db_path is None:
-            return
-        with sqlite3.connect(str(self._db_path)) as conn:
-            conn.execute(
+    def _build_conflict(
+        self,
+        *,
+        expected_revision: int,
+        existing: dict[str, Any] | None,
+        candidate_values: Mapping[str, str] | None = None,
+    ) -> DraftRevisionConflictError:
+        current_rev = int(existing["draft_revision"]) if existing else 0
+        existing_values = existing.get("values", {}) if existing else {}
+        changed = (
+            _changed_field_keys(existing_values, candidate_values)
+            if candidate_values is not None
+            else (existing.get("last_changed_fields", []) if existing else [])
+        )
+        return DraftRevisionConflictError(
+            expected_revision=expected_revision,
+            current_revision=current_rev,
+            changed_fields=changed or (existing.get("last_changed_fields", []) if existing else []),
+            updated_at=existing.get("updated_at") if existing else None,
+            material_version=existing.get("material_version", "") if existing else "",
+            server_values=existing_values,
+        )
+
+    def _build_next_save_record(
+        self,
+        *,
+        actor: str,
+        tri_str: str,
+        existing: dict[str, Any] | None,
+        clean_material_ver: str,
+        clean_values: dict[str, str],
+        clean_supplements: list[dict[str, Any]],
+        clean_manual: dict[str, list[dict[str, Any]]],
+        clean_decision: str,
+        clean_none_reason: str,
+        action: str,
+    ) -> dict[str, Any]:
+        current_rev = int(existing["draft_revision"]) if existing else 0
+        history: list[dict[str, Any]] = list(existing.get("history", [])) if existing else []
+        if existing is not None:
+            snapshot = {
+                "draft_revision": current_rev,
+                "saved_at": existing.get("updated_at"),
+                "material_version": existing.get("material_version", ""),
+                "values": deepcopy(existing.get("values", {})),
+                "confirmed_supplements": deepcopy(existing.get("confirmed_supplements", [])),
+                "manual_ranges": deepcopy(existing.get("manual_ranges", {})),
+                "medication_decision": existing.get("medication_decision", "pending"),
+                "none_reason": existing.get("none_reason", ""),
+                "action": existing.get("last_action", "save"),
+            }
+            history.append(snapshot)
+            if len(history) > MAX_HISTORY:
+                history = history[-MAX_HISTORY:]
+
+        next_rev = current_rev + 1
+        now = _now_iso()
+        changed_fields = _changed_field_keys(
+            existing.get("values", {}) if existing else {},
+            clean_values,
+        )
+        return {
+            "exists": True,
+            "actor_id": actor,
+            "tri_key": tri_str,
+            "draft_revision": next_rev,
+            "material_version": clean_material_ver,
+            "values": clean_values,
+            "confirmed_supplements": clean_supplements,
+            "manual_ranges": clean_manual,
+            "medication_decision": clean_decision,
+            "none_reason": clean_none_reason,
+            "history": history,
+            "history_count": len(history),
+            "updated_at": now,
+            "last_changed_fields": changed_fields,
+            "last_action": action,
+        }
+
+    def _build_next_undo_record(
+        self,
+        *,
+        actor: str,
+        tri_str: str,
+        existing: dict[str, Any],
+        step_count: int,
+    ) -> dict[str, Any]:
+        current_rev = int(existing["draft_revision"])
+        history = list(existing["history"])
+        target = None
+        for _ in range(min(step_count, len(history))):
+            target = history.pop()
+        assert target is not None
+
+        next_rev = current_rev + 1
+        now = _now_iso()
+        changed_fields = _changed_field_keys(existing.get("values", {}), target.get("values", {}))
+        return {
+            "exists": True,
+            "actor_id": actor,
+            "tri_key": tri_str,
+            "draft_revision": next_rev,
+            "material_version": str(target.get("material_version") or existing.get("material_version") or ""),
+            "values": deepcopy(target.get("values", {})),
+            "confirmed_supplements": deepcopy(target.get("confirmed_supplements", [])),
+            "manual_ranges": deepcopy(target.get("manual_ranges", {})),
+            "medication_decision": str(target.get("medication_decision") or "pending"),
+            "none_reason": str(target.get("none_reason") or ""),
+            "history": history,
+            "history_count": len(history),
+            "updated_at": now,
+            "last_changed_fields": changed_fields,
+            "last_action": "undo",
+            "restored_from_revision": int(target.get("draft_revision") or 0),
+        }
+
+    def _write_sqlite_cas(
+        self,
+        conn: sqlite3.Connection,
+        key: tuple[str, str],
+        *,
+        expected_revision: int,
+        record: dict[str, Any],
+    ) -> bool:
+        payload_json = json.dumps(record, ensure_ascii=False, sort_keys=True)
+        updated_at = str(record.get("updated_at") or _now_iso())
+        next_rev = int(record["draft_revision"])
+        if expected_revision == 0:
+            cur = conn.execute(
                 """
-                INSERT INTO discharge_draft_sessions (actor_id, tri_key, payload_json, updated_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(actor_id, tri_key) DO UPDATE SET
-                    payload_json = excluded.payload_json,
-                    updated_at = excluded.updated_at
+                INSERT OR IGNORE INTO discharge_draft_sessions
+                    (actor_id, tri_key, draft_revision, payload_json, updated_at)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (
-                    key[0],
-                    key[1],
-                    json.dumps(record, ensure_ascii=False, sort_keys=True),
-                    str(record.get("updated_at") or _now_iso()),
-                ),
+                (key[0], key[1], next_rev, payload_json, updated_at),
             )
-            conn.commit()
+            return cur.rowcount == 1
+        cur = conn.execute(
+            """
+            UPDATE discharge_draft_sessions
+            SET draft_revision = ?, payload_json = ?, updated_at = ?
+            WHERE actor_id = ? AND tri_key = ? AND draft_revision = ?
+            """,
+            (next_rev, payload_json, updated_at, key[0], key[1], expected_revision),
+        )
+        return cur.rowcount == 1
 
     def load_session(self, actor_id: str, tri_key: Any) -> dict[str, Any]:
         actor, tri_str = _validate_scope(actor_id, tri_key)
         with self._lock:
-            existing = self._read_raw((actor, tri_str))
+            if self._db_path is not None:
+                # 跨进程安全：始终以 SQLite 最新提交行作为唯一真相，禁止读过期进程缓存
+                conn = self._connect()
+                try:
+                    existing = self._read_sqlite(conn, (actor, tri_str))
+                finally:
+                    conn.close()
+                if existing is None:
+                    return _empty_session(actor, tri_str)
+                return deepcopy(existing)
+            existing = self._sessions.get((actor, tri_str))
             if existing is None:
                 return _empty_session(actor, tri_str)
             return deepcopy(existing)
@@ -236,62 +410,79 @@ class DraftSessionStore:
         clean_material_ver = str(material_version or "")
 
         with self._lock:
-            existing = self._read_raw((actor, tri_str))
+            if self._db_path is not None:
+                conn = self._connect()
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    existing = self._read_sqlite(conn, (actor, tri_str))
+                    current_rev = int(existing["draft_revision"]) if existing else 0
+                    if exp_rev != current_rev:
+                        conn.execute("ROLLBACK")
+                        raise self._build_conflict(
+                            expected_revision=exp_rev,
+                            existing=existing,
+                            candidate_values=clean_values,
+                        )
+                    record = self._build_next_save_record(
+                        actor=actor,
+                        tri_str=tri_str,
+                        existing=existing,
+                        clean_material_ver=clean_material_ver,
+                        clean_values=clean_values,
+                        clean_supplements=clean_supplements,
+                        clean_manual=clean_manual,
+                        clean_decision=clean_decision,
+                        clean_none_reason=clean_none_reason,
+                        action=action,
+                    )
+                    ok = self._write_sqlite_cas(
+                        conn,
+                        (actor, tri_str),
+                        expected_revision=exp_rev,
+                        record=record,
+                    )
+                    if not ok:
+                        latest = self._read_sqlite(conn, (actor, tri_str))
+                        conn.execute("ROLLBACK")
+                        raise self._build_conflict(
+                            expected_revision=exp_rev,
+                            existing=latest,
+                            candidate_values=clean_values,
+                        )
+                    conn.execute("COMMIT")
+                    return deepcopy(record)
+                except DraftRevisionConflictError:
+                    raise
+                except Exception:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    raise
+                finally:
+                    conn.close()
+
+            existing = self._sessions.get((actor, tri_str))
             current_rev = int(existing["draft_revision"]) if existing else 0
             if exp_rev != current_rev:
-                changed = _changed_field_keys(
-                    existing.get("values", {}) if existing else {},
-                    clean_values,
-                )
-                raise DraftRevisionConflictError(
+                raise self._build_conflict(
                     expected_revision=exp_rev,
-                    current_revision=current_rev,
-                    changed_fields=changed or (existing.get("last_changed_fields", []) if existing else []),
-                    updated_at=existing.get("updated_at") if existing else None,
-                    material_version=existing.get("material_version", "") if existing else "",
+                    existing=existing,
+                    candidate_values=clean_values,
                 )
-
-            history: list[dict[str, Any]] = list(existing.get("history", [])) if existing else []
-            if existing is not None:
-                snapshot = {
-                    "draft_revision": current_rev,
-                    "saved_at": existing.get("updated_at"),
-                    "material_version": existing.get("material_version", ""),
-                    "values": deepcopy(existing.get("values", {})),
-                    "confirmed_supplements": deepcopy(existing.get("confirmed_supplements", [])),
-                    "manual_ranges": deepcopy(existing.get("manual_ranges", {})),
-                    "medication_decision": existing.get("medication_decision", "pending"),
-                    "none_reason": existing.get("none_reason", ""),
-                    "action": existing.get("last_action", "save"),
-                }
-                history.append(snapshot)
-                if len(history) > MAX_HISTORY:
-                    history = history[-MAX_HISTORY:]
-
-            next_rev = current_rev + 1
-            now = _now_iso()
-            changed_fields = _changed_field_keys(
-                existing.get("values", {}) if existing else {},
-                clean_values,
+            record = self._build_next_save_record(
+                actor=actor,
+                tri_str=tri_str,
+                existing=existing,
+                clean_material_ver=clean_material_ver,
+                clean_values=clean_values,
+                clean_supplements=clean_supplements,
+                clean_manual=clean_manual,
+                clean_decision=clean_decision,
+                clean_none_reason=clean_none_reason,
+                action=action,
             )
-            record = {
-                "exists": True,
-                "actor_id": actor,
-                "tri_key": tri_str,
-                "draft_revision": next_rev,
-                "material_version": clean_material_ver,
-                "values": clean_values,
-                "confirmed_supplements": clean_supplements,
-                "manual_ranges": clean_manual,
-                "medication_decision": clean_decision,
-                "none_reason": clean_none_reason,
-                "history": history,
-                "history_count": len(history),
-                "updated_at": now,
-                "last_changed_fields": changed_fields,
-                "last_action": action,
-            }
-            self._write_raw((actor, tri_str), record)
+            self._sessions[(actor, tri_str)] = deepcopy(record)
             return deepcopy(record)
 
     def undo_session(
@@ -307,61 +498,81 @@ class DraftSessionStore:
         exp_rev = int(expected_revision)
         step_count = max(1, int(steps or 1))
         with self._lock:
-            existing = self._read_raw((actor, tri_str))
+            if self._db_path is not None:
+                conn = self._connect()
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    existing = self._read_sqlite(conn, (actor, tri_str))
+                    current_rev = int(existing["draft_revision"]) if existing else 0
+                    if exp_rev != current_rev:
+                        conn.execute("ROLLBACK")
+                        raise self._build_conflict(expected_revision=exp_rev, existing=existing)
+                    if existing is None or not existing.get("history"):
+                        conn.execute("ROLLBACK")
+                        raise ValueError("当前没有可撤销的历史版本")
+                    record = self._build_next_undo_record(
+                        actor=actor,
+                        tri_str=tri_str,
+                        existing=existing,
+                        step_count=step_count,
+                    )
+                    ok = self._write_sqlite_cas(
+                        conn,
+                        (actor, tri_str),
+                        expected_revision=exp_rev,
+                        record=record,
+                    )
+                    if not ok:
+                        latest = self._read_sqlite(conn, (actor, tri_str))
+                        conn.execute("ROLLBACK")
+                        raise self._build_conflict(expected_revision=exp_rev, existing=latest)
+                    conn.execute("COMMIT")
+                    return deepcopy(record)
+                except (DraftRevisionConflictError, ValueError):
+                    raise
+                except Exception:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    raise
+                finally:
+                    conn.close()
+
+            existing = self._sessions.get((actor, tri_str))
             current_rev = int(existing["draft_revision"]) if existing else 0
             if exp_rev != current_rev:
-                raise DraftRevisionConflictError(
-                    expected_revision=exp_rev,
-                    current_revision=current_rev,
-                    changed_fields=existing.get("last_changed_fields", []) if existing else [],
-                    updated_at=existing.get("updated_at") if existing else None,
-                    material_version=existing.get("material_version", "") if existing else "",
-                )
+                raise self._build_conflict(expected_revision=exp_rev, existing=existing)
             if existing is None or not existing.get("history"):
                 raise ValueError("当前没有可撤销的历史版本")
-
-            history = list(existing["history"])
-            target = None
-            for _ in range(min(step_count, len(history))):
-                target = history.pop()
-            assert target is not None
-
-            next_rev = current_rev + 1
-            now = _now_iso()
-            changed_fields = _changed_field_keys(existing.get("values", {}), target.get("values", {}))
-            record = {
-                "exists": True,
-                "actor_id": actor,
-                "tri_key": tri_str,
-                "draft_revision": next_rev,
-                "material_version": str(target.get("material_version") or existing.get("material_version") or ""),
-                "values": deepcopy(target.get("values", {})),
-                "confirmed_supplements": deepcopy(target.get("confirmed_supplements", [])),
-                "manual_ranges": deepcopy(target.get("manual_ranges", {})),
-                "medication_decision": str(target.get("medication_decision") or "pending"),
-                "none_reason": str(target.get("none_reason") or ""),
-                "history": history,
-                "history_count": len(history),
-                "updated_at": now,
-                "last_changed_fields": changed_fields,
-                "last_action": "undo",
-                "restored_from_revision": int(target.get("draft_revision") or 0),
-            }
-            self._write_raw((actor, tri_str), record)
+            record = self._build_next_undo_record(
+                actor=actor,
+                tri_str=tri_str,
+                existing=existing,
+                step_count=step_count,
+            )
+            self._sessions[(actor, tri_str)] = deepcopy(record)
             return deepcopy(record)
 
     def clear(self) -> None:
         with self._lock:
             self._sessions.clear()
             if self._db_path is not None and self._db_path.exists():
-                with sqlite3.connect(str(self._db_path)) as conn:
+                conn = self._connect()
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
                     conn.execute("DELETE FROM discharge_draft_sessions")
-                    conn.commit()
+                    conn.execute("COMMIT")
+                finally:
+                    conn.close()
 
 
 def _resolve_default_db_path() -> str | None:
     configured = os.getenv("MEDQC_DISCHARGE_DRAFT_STORE_PATH", "").strip()
-    return configured or None
+    if configured:
+        return None if configured == ":memory:" else configured
+    # 默认落盘到运行期系统临时/数据目录（严禁写入 git 仓库），保障服务重启后草稿持久保留与跨进程一致性
+    return str(Path(tempfile.gettempdir()) / "medqc_runtime" / "discharge_draft_sessions.sqlite3")
 
 
 _DEFAULT_STORE = DraftSessionStore(db_path=_resolve_default_db_path())

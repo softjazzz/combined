@@ -28,6 +28,13 @@
         >
           修订 #{{ draftRevision }}
         </span>
+        <span
+          v-if="draft && draft.can_review && autoSaveBadge"
+          :class="['mq-status', autoSaveBadge.cls]"
+          data-testid="autosave-status-badge"
+        >
+          {{ autoSaveBadge.label }}
+        </span>
         <details
           v-if="draft"
           class="gen-details"
@@ -1367,24 +1374,83 @@
       @confirm="handlePreGenerateConfirm"
     />
 
-    <!-- 409 草稿版本并发冲突弹窗（保留医生当前手稿） -->
+    <!-- 409 草稿版本并发冲突弹窗（保留双方版本并明确展示逐字段差异，禁止静默覆盖） -->
     <Modal
       v-if="conflictModalOpen"
       v-model:open="conflictModalOpen"
       title="检测到并发编辑冲突（409）"
       wrap-class-name="mq-modal"
-      ok-text="保留当前本地稿"
-      cancel-text="加载服务端最新版本"
+      :width="720"
+      :footer="null"
       data-testid="draft-conflict-modal"
-      @ok="keepLocalDraftAfterConflict"
-      @cancel="reloadServerDraftAfterConflict"
+      @cancel="deferConflictKeepLocal"
     >
       <p class="mq-soft">
         {{ conflictMessage }}
       </p>
       <p class="muted-note">
-        为防止静默覆盖您的修改，当前页面手稿已完整保留。您可选择继续保留本地稿并覆盖保存，或放弃当前修改加载服务端最新版本。
+        为防止静默覆盖另一窗口的修改，自动保存已暂停，本地手稿与服务端最新修订（#{{ conflictServerRevision ?? '?' }}）均已保留。请先对照以下差异：
       </p>
+      <div
+        v-if="conflictDiffRows.length"
+        class="conflict-diff-list"
+        data-testid="conflict-diff-list"
+      >
+        <div
+          v-for="row in conflictDiffRows"
+          :key="row.key"
+          class="conflict-diff-item mq-inset"
+          :data-testid="`conflict-diff-${row.key}`"
+        >
+          <strong>{{ row.title }}</strong>
+          <div class="conflict-diff-grid">
+            <div class="conflict-diff-col">
+              <span class="mq-status mq-status--info">当前本地手稿</span>
+              <p class="text">
+                {{ row.localText || '（空）' }}
+              </p>
+            </div>
+            <div class="conflict-diff-col">
+              <span class="mq-status mq-status--warning">服务端最新修订 #{{ conflictServerRevision ?? '?' }}</span>
+              <p class="text">
+                {{ row.serverText || '（空）' }}
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="conflict-overwrite-guard">
+        <Checkbox
+          v-model:checked="conflictConfirmOverwrite"
+          data-testid="conflict-overwrite-checkbox"
+        >
+          我已逐项对照上述双方差异，确认以当前本地手稿覆盖服务端最新修订 #{{ conflictServerRevision ?? '?' }}
+        </Checkbox>
+      </div>
+      <div class="conflict-modal-actions">
+        <Button
+          data-testid="conflict-defer-btn"
+          @click="deferConflictKeepLocal"
+        >
+          暂不覆盖，保留本地核对
+        </Button>
+        <Button
+          data-testid="conflict-reload-server-btn"
+          @click="reloadServerDraftAfterConflict"
+        >
+          加载服务端最新版本
+        </Button>
+        <Button
+          type="primary"
+          danger
+          :disabled="!conflictConfirmOverwrite || savingDraft"
+          :loading="savingDraft"
+          data-testid="conflict-confirm-overwrite-btn"
+          @click="overwriteServerWithLocalAfterConflict"
+        >
+          确认覆盖服务端修订
+        </Button>
+      </div>
     </Modal>
 
     <!-- 单章 / 划词 AI 局部修改抽屉 -->
@@ -1428,6 +1494,7 @@ import {
   prepareDraft,
   reviewDraft,
   reviseSection,
+  SECTION_TITLES,
   saveDraftSession,
   type AvailableStylesCatalog,
   type CheckRequest,
@@ -1545,11 +1612,85 @@ const reviseResult = ref<ReviseSectionResult | null>(null)
 const reviseError = ref('')
 const lateResponseNotice = ref('')
 
-// 草稿服务端暂存与 409 冲突状态
+// 草稿服务端自动保存、暂存与 409 冲突状态
+const AUTO_SAVE_DEBOUNCE_MS = 1500
 const savingDraft = ref(false)
+const autoSaveStatus = ref<'idle' | 'dirty' | 'saving' | 'saved' | 'conflict' | 'error'>('idle')
+const lastAutoSavedAt = ref('')
+let autoSaveTimer: number | undefined
+const conflictPending = ref(false)
 const conflictModalOpen = ref(false)
 const conflictMessage = ref('')
 const conflictServerRevision = ref<number | undefined>()
+const conflictChangedFields = ref<string[]>([])
+const conflictServerValues = ref<Record<string, string>>({})
+const conflictConfirmOverwrite = ref(false)
+
+const autoSaveBadge = computed(() => {
+  if (autoSaveStatus.value === 'conflict' || conflictPending.value) {
+    return { cls: 'mq-status--danger', label: '版本冲突 · 自动保存已暂停' }
+  }
+  if (autoSaveStatus.value === 'saving') {
+    return { cls: 'mq-status--info', label: '自动保存中…' }
+  }
+  if (autoSaveStatus.value === 'dirty') {
+    return { cls: 'mq-status--warning', label: '有未保存改动' }
+  }
+  if (autoSaveStatus.value === 'saved') {
+    return {
+      cls: 'mq-status--success',
+      label: `已暂存 #${serverDraftRevision.value}${lastAutoSavedAt.value ? ` · ${lastAutoSavedAt.value}` : ''}`,
+    }
+  }
+  if (autoSaveStatus.value === 'error') {
+    return { cls: 'mq-status--warning', label: '自动保存失败 · 请手动暂存' }
+  }
+  return null
+})
+
+const conflictDiffRows = computed(() => {
+  const serverVals = conflictServerValues.value || {}
+  const keys = Array.from(
+    new Set([
+      ...conflictChangedFields.value,
+      ...Object.keys(values.value).filter((k) => (values.value[k] || '') !== (serverVals[k] || '')),
+      ...Object.keys(serverVals).filter((k) => (values.value[k] || '') !== (serverVals[k] || '')),
+    ]),
+  )
+  return keys.map((key) => ({
+    key,
+    title: SECTION_TITLES[key] || key,
+    localText: values.value[key] || '',
+    serverText: serverVals[key] || '',
+  }))
+})
+
+function clearAutoSaveTimer() {
+  if (autoSaveTimer !== undefined) {
+    window.clearTimeout(autoSaveTimer)
+    autoSaveTimer = undefined
+  }
+}
+
+function scheduleAutoSave() {
+  if (!draft.value?.can_review || conflictPending.value) return
+  autoSaveStatus.value = 'dirty'
+  clearAutoSaveTimer()
+  const scheduledKey = identityKey.value
+  autoSaveTimer = window.setTimeout(() => {
+    autoSaveTimer = undefined
+    if (
+      !draft.value?.can_review ||
+      scheduledKey !== identityKey.value ||
+      busy.value ||
+      savingDraft.value ||
+      conflictPending.value
+    ) {
+      return
+    }
+    void saveDraftToServer('save', { silent: true })
+  }, AUTO_SAVE_DEBOUNCE_MS)
+}
 
 const proseFields = computed(() => {
   const fields = draft.value?.fields || []
@@ -1821,9 +1962,16 @@ function resetPatientState() {
   reviseResult.value = null
   reviseError.value = ''
   lateResponseNotice.value = ''
+  clearAutoSaveTimer()
+  autoSaveStatus.value = 'idle'
+  lastAutoSavedAt.value = ''
+  conflictPending.value = false
   conflictModalOpen.value = false
   conflictMessage.value = ''
   conflictServerRevision.value = undefined
+  conflictChangedFields.value = []
+  conflictServerValues.value = {}
+  conflictConfirmOverwrite.value = false
   docKeyword.value = ''
   docCategory.value = ''
   expandedDocId.value = ''
@@ -1838,6 +1986,7 @@ watch(identityKey, (nextKey, prevKey) => {
 
 onBeforeUnmount(() => {
   controller.abort()
+  clearAutoSaveTimer()
   if (highlightTimer) window.clearTimeout(highlightTimer)
   if (locateTimer) window.clearTimeout(locateTimer)
 })
@@ -2265,6 +2414,7 @@ function edit(
   if (hadPriorConfirmation) {
     editResetNotice.value = true
   }
+  scheduleAutoSave()
 }
 
 function undoLastEdit(targetFieldKey?: string) {
@@ -2290,6 +2440,7 @@ function undoLastEdit(targetFieldKey?: string) {
   draftRevision.value += 1
   lastCourseAppendUndo.value = null
   if (hadPriorConfirmation) editResetNotice.value = true
+  scheduleAutoSave()
   message.info(`已撤销：${entry.label}`)
 }
 
@@ -2573,10 +2724,19 @@ function discardSectionRevision() {
   reviseError.value = ''
 }
 
-async function saveDraftToServer(action: 'save' | 'undo' = 'save') {
+async function saveDraftToServer(
+  action: 'save' | 'undo' = 'save',
+  opts: { silent?: boolean; forceExpectedRevision?: number } = {},
+) {
   if (!draft.value?.can_review || savingDraft.value) return
+  if (conflictPending.value && typeof opts.forceExpectedRevision !== 'number') {
+    conflictModalOpen.value = true
+    return
+  }
   const myKey = identityKey.value
+  clearAutoSaveTimer()
   savingDraft.value = true
+  autoSaveStatus.value = 'saving'
   try {
     const cleanManualRanges: Record<string, ManualRange[]> = {}
     for (const [k, list] of Object.entries(manualRanges.value)) {
@@ -2589,10 +2749,12 @@ async function saveDraftToServer(action: 'save' | 'undo' = 'save') {
         }))
       }
     }
+    const expectedRev =
+      typeof opts.forceExpectedRevision === 'number' ? opts.forceExpectedRevision : serverDraftRevision.value
     const saved = await saveDraftSession(
       {
         ...props.identity,
-        expected_revision: serverDraftRevision.value,
+        expected_revision: expectedRev,
         material_version: draft.value.version,
         values: { ...values.value },
         confirmed_supplements: confirmedSupplements.value,
@@ -2607,31 +2769,61 @@ async function saveDraftToServer(action: 'save' | 'undo' = 'save') {
     serverDraftRevision.value = saved.draft_revision
     draftRevision.value = Math.max(draftRevision.value, saved.draft_revision)
     hasServerDraftRevision.value = true
-    message.success(`草稿已暂存（修订 #${saved.draft_revision}）`)
+    conflictPending.value = false
+    conflictModalOpen.value = false
+    conflictConfirmOverwrite.value = false
+    conflictChangedFields.value = []
+    conflictServerValues.value = {}
+    autoSaveStatus.value = 'saved'
+    const now = new Date()
+    lastAutoSavedAt.value = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
+    if (!opts.silent) {
+      message.success(`草稿已暂存（修订 #${saved.draft_revision}）`)
+    }
   } catch (e) {
     if (controller.signal.aborted || myKey !== identityKey.value) return
     if (e instanceof DraftRevisionConflictError) {
+      conflictPending.value = true
+      autoSaveStatus.value = 'conflict'
       conflictMessage.value = e.message
       conflictServerRevision.value = e.serverRevision
+      conflictChangedFields.value = e.changedFields || []
+      conflictServerValues.value = e.serverValues || {}
+      conflictConfirmOverwrite.value = false
       conflictModalOpen.value = true
       return
     }
-    error.value = extractApiErrorMessageFromError(e, '草稿暂存失败，请稍后重试')
+    autoSaveStatus.value = 'error'
+    if (!opts.silent) {
+      error.value = extractApiErrorMessageFromError(e, '草稿暂存失败，请稍后重试')
+    }
   } finally {
     if (myKey === identityKey.value) savingDraft.value = false
   }
 }
 
-function keepLocalDraftAfterConflict() {
-  if (typeof conflictServerRevision.value === 'number') {
-    serverDraftRevision.value = conflictServerRevision.value
-  }
+function deferConflictKeepLocal() {
+  // 严禁静默推进 serverDraftRevision！保留本地手稿、暂停自动保存，防止误覆盖另一窗口修改
   conflictModalOpen.value = false
-  message.info('已保留当前本地手稿，下次暂存将基于最新修订号提交')
+  conflictConfirmOverwrite.value = false
+  message.warning('已保留本地手稿，自动保存已暂停；请确认差异后再决定覆盖或加载服务端版本')
+}
+
+async function overwriteServerWithLocalAfterConflict() {
+  if (!conflictConfirmOverwrite.value || typeof conflictServerRevision.value !== 'number') return
+  await saveDraftToServer('save', {
+    silent: false,
+    forceExpectedRevision: conflictServerRevision.value,
+  })
 }
 
 async function reloadServerDraftAfterConflict() {
+  // 先将当前本地冲突手稿压入撤销栈，确保医生不丢失任何已写内容
+  pushUndoSnapshot('course', '冲突前本地手稿备份')
   conflictModalOpen.value = false
+  conflictPending.value = false
+  conflictConfirmOverwrite.value = false
+  autoSaveStatus.value = 'idle'
   await restoreDraftSession()
 }
 
@@ -3476,6 +3668,41 @@ summary {
 }
 .footer-hint--warn {
   color: var(--mq-warning-text);
+}
+.conflict-diff-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 300px;
+  overflow-y: auto;
+  margin: 10px 0;
+}
+.conflict-diff-item {
+  padding: 10px 12px;
+  border-radius: 8px;
+}
+.conflict-diff-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 8px;
+}
+.conflict-diff-col {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.conflict-overwrite-guard {
+  margin: 12px 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--mq-bg-subtle);
+}
+.conflict-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 @media (max-width: 1180px) {
   .workspace {

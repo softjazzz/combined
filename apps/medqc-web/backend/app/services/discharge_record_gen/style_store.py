@@ -305,8 +305,12 @@ def _resolve_sections(
     return resolved
 
 
-def resolve_department_style(department: str | None) -> ResolvedDischargeStyle:
-    """按病例科室解析生效写法；任何读取异常或数据损坏均安全回退内置默认。"""
+def resolve_department_style(
+    department: str | None,
+    *,
+    profile_key: str | None = None,
+) -> ResolvedDischargeStyle:
+    """按显式 profile_key 或病例科室解析生效写法；任何读取异常或数据损坏均安全回退内置默认。"""
     try:
         raw = get_config(STYLE_CONFIG_NAMESPACE, STYLE_CONFIG_KEY)
         if raw is None:
@@ -333,9 +337,31 @@ def resolve_department_style(department: str | None) -> ResolvedDischargeStyle:
             else ()
         )
 
-        norm_dept = normalize_department_name(department)
+        requested_key = str(profile_key or "").strip()
+        if requested_key == "default":
+            if isinstance(default_cfg, Mapping):
+                return ResolvedDischargeStyle(
+                    source="default",
+                    profile_key="default",
+                    display_name="全院默认",
+                    detail_level=default_level,
+                    sections=_resolve_sections(None, default_sections),
+                    focus_keywords=_merge_keywords(default_keywords),
+                )
+            return _builtin_resolved()
+
         matched: Mapping[str, Any] | None = None
-        if norm_dept:
+        if requested_key:
+            norm_req = normalize_department_name(requested_key)
+            for key, cfg in catalog["departments"].items():
+                if not cfg.get("enabled", True):
+                    continue
+                if key == requested_key or (norm_req and normalize_department_name(key) == norm_req):
+                    matched = cfg
+                    break
+
+        norm_dept = normalize_department_name(department)
+        if matched is None and norm_dept:
             # 优先精确匹配 profile_key / display_name，再匹配 aliases
             for key, cfg in catalog["departments"].items():
                 if not cfg.get("enabled", True):

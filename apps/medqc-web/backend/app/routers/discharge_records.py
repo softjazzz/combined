@@ -43,7 +43,7 @@ from ..services.discharge_record_gen.supplements import (
     SupplementValidationError,
     classify_and_validate_supplements,
 )
-from ..services.discharge_record_gen.verification import preflight
+from ..services.discharge_record_gen.verification import compute_check_id, preflight
 from ..services.doctor_case_scope import DoctorCaseScope, get_case_access_scope
 from ..services.medical_records.detail_service import inspect_institute_scope
 from ..services.qc_workspace.result_role_projection import is_restricted_demo_account
@@ -181,16 +181,27 @@ def _build_lab_trends(material, draft, *, only_abnormal: bool = False):
         return {"items": [], "unmerged_notes": [], "total_count": 0, "abnormal_count": 0}
 
 
+def _resolve_l2_model_runner(material, draft):
+    try:
+        from ..services.discharge_record_gen.draft_qc import build_default_l2_model_runner
+
+        return build_default_l2_model_runner(material, draft)
+    except Exception:
+        return None
+
+
 def _evaluate_draft_qc(material, draft, values, preflight_result, *, confirmed_supplements=()):
     try:
         from ..services.discharge_record_gen.draft_qc import evaluate_draft_qc
 
+        runner = _resolve_l2_model_runner(material, draft)
         return evaluate_draft_qc(
             material,
             draft,
             values,
             preflight_result,
             confirmed_supplements=confirmed_supplements,
+            l2_model_runner=runner,
         )
     except ModuleNotFoundError:
         must_fix = [
@@ -404,7 +415,14 @@ async def generate(request: Request, response: Response, payload: Generate, user
         )
 
     if payload.model:
-        data = await compose_qwen(material, draft, payload.model)
+        qwen_kwargs = {}
+        if payload.style_profile_key is not None:
+            qwen_kwargs["style_profile_key"] = payload.style_profile_key
+        if payload.writing_instructions:
+            qwen_kwargs["writing_instructions"] = list(payload.writing_instructions)
+        if validated_supplements:
+            qwen_kwargs["confirmed_supplements"] = validated_supplements
+        data = await compose_qwen(material, draft, payload.model, **qwen_kwargs)
     else:
         selection, status = await select_facts(material, draft)
         data = {**draft.render(selection), "method": status}
@@ -568,10 +586,101 @@ def save_draft_session(
         raise HTTPException(422, str(exc)) from None
 
 
+def _enforce_latest_draft_revision(user, payload: Check) -> None:
+    """P0-1：若服务端已存在本人该病例的暂存修订，禁止持旧版本草稿跳过重检或绕过审核导出。"""
+    actor_id = str((user or {}).get("id") or "").strip()
+    if not actor_id:
+        return
+    tri_key = (payload.institute_id, payload.patient_id, payload.visit_id)
+    session = load_session(actor_id, tri_key)
+    if not session.get("exists"):
+        return
+    server_rev = int(session.get("draft_revision") or 0)
+    if server_rev <= 0:
+        return
+    client_rev = int(payload.draft_revision or 0)
+    if client_rev != server_rev:
+        raise HTTPException(
+            409,
+            detail={
+                "message": (
+                    f"草稿版本已过期（提交修订 #{client_rev}，服务端最新修订 #{server_rev}），"
+                    "请刷新最新草稿并重新自检后再审核"
+                ),
+                "expected_revision": client_rev,
+                "current_revision": server_rev,
+                "draft_revision": server_rev,
+                "changed_fields": list(session.get("last_changed_fields") or []),
+                "updated_at": session.get("updated_at"),
+                "server_values": dict(session.get("values") or {}),
+            },
+        )
+
+
+def _merge_l2_draft_qc_into_check(
+    result: dict,
+    draft_qc: dict,
+    *,
+    actor_id: str,
+    payload: Check,
+    validated_supplements: list[dict],
+) -> dict:
+    """P0-2：将 L2 草稿质控检出的阻断项（must_fix）与定向核对项（targeted_check）正式接入审核任务与 check_id。"""
+    merged_issues = list(result.get("issues") or [])
+    issue_set = set(merged_issues)
+    for item in draft_qc.get("must_fix") or ():
+        if str(item.get("source") or "") == "L1":
+            continue
+        msg = str(item.get("message") or "").strip()
+        if msg and msg not in issue_set:
+            merged_issues.append(msg)
+            issue_set.add(msg)
+
+    # 若 L2 必需规则（08-01-02/04/05）模型语义执行失败，禁止静默放行，要求核对或重试
+    for notice in draft_qc.get("notice_or_unassessed") or ():
+        if str(notice.get("sub_status") or "") == "execution_failed":
+            msg = str(notice.get("message") or "").strip()
+            if msg and msg not in issue_set:
+                merged_issues.append(msg)
+                issue_set.add(msg)
+
+    merged_tasks = dict(result.get("tasks") or {})
+    l2_added_tasks = False
+    for item in draft_qc.get("targeted_check") or ():
+        task_key = str(item.get("task_key") or "").strip()
+        msg = str(item.get("message") or "").strip()
+        if task_key and msg and task_key not in merged_tasks:
+            merged_tasks[task_key] = msg
+            l2_added_tasks = True
+
+    if l2_added_tasks or len(merged_issues) != len(result.get("issues") or []):
+        extra_fp = {
+            "draft_qc_fp": str(draft_qc.get("draft_consumed_fingerprint") or ""),
+            "l2_task_keys": sorted(k for k in merged_tasks if k not in (result.get("tasks") or {})),
+        }
+        new_check_id = compute_check_id(
+            actor_id,
+            payload,
+            merged_tasks,
+            validated_supplements=validated_supplements,
+            extra_fingerprint=extra_fp,
+        )
+    else:
+        new_check_id = result["check_id"]
+
+    return {
+        **result,
+        "issues": merged_issues,
+        "tasks": merged_tasks,
+        "check_id": new_check_id,
+    }
+
+
 def _check_with_material(request, user, payload):
     material, draft, _ = _read(request, user, payload)
     if draft.meta["version"] != payload.version:
         raise HTTPException(409, "病例材料已变化，请重新生成并核对")
+    _enforce_latest_draft_revision(user, payload)
     try:
         result = preflight(draft, payload, user["id"])
     except SupplementValidationError as exc:
@@ -579,8 +688,41 @@ def _check_with_material(request, user, payload):
     return material, draft, result
 
 
+def _run_unified_check(request, user, payload: Check):
+    """自检与审核共用统一 L1+L2 核算链路，确保 /check 与 /review 消费同一份草稿质控、任务与 check_id。"""
+    material, draft, base_result = _check_with_material(request, user, payload)
+    actor_id = str((user or {}).get("id") or "")
+    tri_key = (payload.institute_id, payload.patient_id, payload.visit_id)
+    raw_supplements = [s.model_dump() for s in payload.confirmed_supplements]
+    validated_supplements = (
+        classify_and_validate_supplements(
+            raw_supplements,
+            actor_id=actor_id,
+            tri_key=tri_key,
+            draft_revision=int(payload.draft_revision or 0),
+        )
+        if raw_supplements
+        else []
+    )
+    draft_qc = _evaluate_draft_qc(
+        material,
+        draft,
+        payload.values,
+        base_result,
+        confirmed_supplements=validated_supplements,
+    )
+    merged_result = _merge_l2_draft_qc_into_check(
+        base_result,
+        draft_qc,
+        actor_id=actor_id,
+        payload=payload,
+        validated_supplements=validated_supplements,
+    )
+    return material, draft, merged_result, draft_qc
+
+
 def _check(request, user, payload):
-    _, draft, result = _check_with_material(request, user, payload)
+    _, draft, result, _ = _run_unified_check(request, user, payload)
     return draft, result
 
 
@@ -618,14 +760,7 @@ def _compute_check_medication_impact(draft, payload: Check) -> bool:
 @router.post("/check")
 def check(request: Request, response: Response, payload: Check, user=Depends(get_current_user)):
     response.headers["Cache-Control"] = "no-store"
-    material, draft, result = _check_with_material(request, user, payload)
-    draft_qc = _evaluate_draft_qc(
-        material,
-        draft,
-        payload.values,
-        result,
-        confirmed_supplements=[s.model_dump() for s in payload.confirmed_supplements],
-    )
+    _, draft, result, draft_qc = _run_unified_check(request, user, payload)
     affects_med = _compute_check_medication_impact(draft, payload)
     return success_response({
         **result,
@@ -637,15 +772,15 @@ def check(request: Request, response: Response, payload: Check, user=Depends(get
 @router.post("/review")
 def review(request: Request, response: Response, payload: Review, user=Depends(get_current_user)):
     response.headers["Cache-Control"] = "no-store"
-    draft, result = _check(request, user, payload)
+    _, draft, result, draft_qc = _run_unified_check(request, user, payload)
     if result["pending"]:
-        return success_response({**result, "issues": [*result["issues"], "请先核定拟稿的出院诊断"]})
+        return success_response({**result, "draft_qc": draft_qc, "issues": [*result["issues"], "请先核定拟稿的出院诊断"]})
     if result["issues"]:
-        return success_response(result)
+        return success_response({**result, "draft_qc": draft_qc})
     if not compare_digest(result["check_id"], payload.check_id):
         raise HTTPException(409, "正文或核对内容已变化，请重新运行自检")
     if set(payload.acknowledged) != set(result["tasks"]):
-        return success_response({"issues": ["请完成全部定向核对后再审核"]})
+        return success_response({"issues": ["请完成全部定向核对后再审核"], "tasks": result["tasks"], "draft_qc": draft_qc})
     return success_response({"issues": [], "output": export_review(draft.meta, payload.values)})
 
 

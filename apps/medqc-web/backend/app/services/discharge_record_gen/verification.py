@@ -5,6 +5,7 @@ from decimal import Decimal
 import hmac
 import json
 import re
+from typing import Any
 import unicodedata
 
 from ...core.settings import get_settings
@@ -191,6 +192,32 @@ def medication_issues(advice, medication, none):
     return errors, list(dict.fromkeys(tasks))
 
 
+def compute_check_id(
+    actor: str,
+    payload: Any,
+    tasks: dict[str, str],
+    *,
+    validated_supplements: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    extra_fingerprint: dict[str, Any] | None = None,
+) -> str:
+    """基于审核主体、材料版本、七字段正文、带药决策、核对任务与可选草稿/L2指纹计算防篡改 check_id。"""
+    values = payload.values
+    decision = payload.medication_decision
+    draft_revision = getattr(payload, "draft_revision", None)
+    fingerprint: list[Any] = [actor, payload.version, values, decision, payload.none_reason, tasks]
+    has_revision = isinstance(draft_revision, int) and not isinstance(draft_revision, bool) and draft_revision > 0
+    if validated_supplements or has_revision or extra_fingerprint:
+        ext: dict[str, Any] = {
+            "draft_revision": int(draft_revision or 0),
+            "supplements_fp": supplements_fingerprint(validated_supplements),
+        }
+        if extra_fingerprint:
+            ext["extra"] = extra_fingerprint
+        fingerprint.append(ext)
+    data = json.dumps(fingerprint, sort_keys=True, ensure_ascii=False).encode()
+    return hmac.new(get_settings().JWT_SECRET.encode(), b"discharge-check-v1\0" + data, "sha256").hexdigest()
+
+
 def preflight(draft, payload, actor):
     """预检和最终审核共用。任何正文、材料、决策或医生变化都会使旧核对单失效。"""
     values = payload.values
@@ -264,14 +291,12 @@ def preflight(draft, payload, actor):
         if item["status"] == "ambiguous":
             day_text = f"（住院第{item['day']}天）" if item["day"] >= 1 else ""
             tasks[f"event_{index}"] = f"已核对 {item['date']}{day_text} {item['event']}事件：{item['note']}"
-    fingerprint = [actor, payload.version, values, decision, payload.none_reason, tasks]
-    if validated_supplements or (isinstance(draft_revision, int) and not isinstance(draft_revision, bool) and draft_revision > 0):
-        fingerprint.append({
-            "draft_revision": int(draft_revision or 0),
-            "supplements_fp": supplements_fingerprint(validated_supplements),
-        })
-    data = json.dumps(fingerprint, sort_keys=True, ensure_ascii=False).encode()
-    token = hmac.new(get_settings().JWT_SECRET.encode(), b"discharge-check-v1\0" + data, "sha256").hexdigest()
+    token = compute_check_id(
+        actor,
+        payload,
+        tasks,
+        validated_supplements=validated_supplements,
+    )
     result = dict(
         issues=list(dict.fromkeys(issues)),
         pending=pending,

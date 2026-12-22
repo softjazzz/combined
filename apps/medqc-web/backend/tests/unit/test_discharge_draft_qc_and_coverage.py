@@ -370,19 +370,20 @@ def test_ac10_inpatient_not_at_eval_point_and_model_execution_failed_never_passe
     assert ("LX0609-08-02-02", "not_at_eval_point") in notices
     # 08-01-03 必须保持 paused
     assert ("LX0609-08-01-03", "paused") in notices
-    # 模型异常：08-01-04 必须标 execution_failed，绝不标 passed
+    # 模型异常：08-01-04 与 08-01-05 均必须标 execution_failed，绝不标 passed
     assert ("LX0609-08-01-04", "execution_failed") in notices
+    assert ("LX0609-08-01-05", "execution_failed") in notices
 
     # 所有 notice 项的 can_ai_fix 必为 False
     assert all(n["can_ai_fix"] is False for n in qc["notice_or_unassessed"])
 
     # 未到时点 / 执行失败 / 暂停规则 严禁出现在 passed_rules
     passed_ids = {p["rule_id"] for p in qc["passed_rules"]}
-    for forbidden in ("LX0609-08-01-01", "LX0609-08-01-03", "LX0609-08-01-04", "LX0609-08-02-01", "LX0609-08-02-02"):
+    for forbidden in ("LX0609-08-01-01", "LX0609-08-01-03", "LX0609-08-01-04", "LX0609-08-01-05", "LX0609-08-02-01", "LX0609-08-02-02"):
         assert forbidden not in passed_ids
 
     assert qc["stats"]["not_at_eval_point"] == 3
-    assert qc["stats"]["execution_failed"] == 1
+    assert qc["stats"]["execution_failed"] == 2
     assert qc["stats"]["passed"] == len(qc["passed_rules"])
 
 

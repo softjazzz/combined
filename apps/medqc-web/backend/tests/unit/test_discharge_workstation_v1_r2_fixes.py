@@ -1,0 +1,418 @@
+"""AI 医生工作台 V1.0 R2 最小整改永久回归测试（覆盖 P0-1/P0-2/P0-3/P1-1/P1-3）。
+
+逐项回归 Codex R2 独立复审发现的全部后端问题：
+- P0-1：旧版本草稿不能绕过服务端最新 draft_revision 校验通过审核或自检导出（必须 409）
+- P0-2：新增 L2 质控（08-01-02/04/05）正式接入 /check 与 /review 出口，未确认 L2 任务（如 l2_course_elements）严禁导出
+- P0-3：跨进程/多实例共享同一 SQLite 数据库的原子条件版本更新（CAS），绝不互相覆盖手稿，且服务重启后持久化保留
+- P1-1：/generate 显式将 style_profile_key、writing_instructions、confirmed_supplements 透传至 compose_qwen 与 Prompt，且过脱敏门禁
+- P1-3：正式 /check 与 /review 路径接入 L2 医学语义 LLM 执行器（08-01-04 与 08-01-05），模型超时/异常 fail-closed 阻断放行
+"""
+from __future__ import annotations
+
+import asyncio
+
+from fastapi import Depends, FastAPI, Request
+from fastapi.testclient import TestClient
+import pytest
+
+from app.routers import discharge_records as api
+from app.services import doctor_case_scope as policy
+from app.services.discharge_record_gen import draft_qc, draft_store, qwen, style_store
+from app.services.discharge_record_gen.draft import prepare
+from app.services.discharge_record_gen.sources import Material
+
+KEY = dict(institute_id="UNIT-A", patient_id="PAT-R2", visit_id="VIS-R2")
+
+
+def _doc(kind: str, day: int, text: str, **extra):
+    return {
+        "doc_type": kind,
+        "document_type": kind,
+        "document_id": extra.pop("document_id", f"{kind}-{day}"),
+        "record_time": extra.pop("record_time", f"2026-03-{day:02d} 10:00:00"),
+        "document_title": extra.pop("document_title", "合成病历"),
+        "content": text,
+        **extra,
+    }
+
+
+def _make_case(*, oncology: bool = False) -> Material:
+    docs = [
+        _doc("admission_record", 1, "主诉：发热咳嗽3天。入院查体：神志清楚，双肺呼吸音粗。"),
+        _doc("daily_course_record", 2, "入院后予抗感染及对症支持治疗，体温逐渐降至37.0℃。"),
+        _doc("senior_course_record", 6, "病情好转，上级医师查房同意出院。出院后1周门诊复查。"),
+    ]
+    rx = {
+        "availability_status": "available",
+        "_draft_rows": (
+            [
+                dict(
+                    KEY,
+                    prescription_id="rx-1",
+                    order_status="执行",
+                    order_type="出院带药",
+                    prescribed_time="2026-03-06 08:30",
+                    reviewed_time="2026-03-06 09:00",
+                )
+            ],
+            [dict(KEY, prescription_id="rx-1", prescription_item_id="item-1")],
+        ),
+        "prescriptions": [
+            {
+                "items": [
+                    dict(
+                        drug_name="阿莫西林胶囊",
+                        single_dose="500",
+                        single_dose_display="500 mg",
+                        route="口服",
+                        frequency="每日三次",
+                    )
+                ]
+            }
+        ],
+    }
+    diagnoses = [
+        dict(diagnosis_type="入院诊断", diagnosis_name="社区获得性肺炎", diagnosis_no="1"),
+        dict(
+            diagnosis_type="出院主要诊断",
+            diagnosis_name="右肺恶性肿瘤" if oncology else "社区获得性肺炎",
+            diagnosis_code="C34.9" if oncology else "J18.9",
+            diagnosis_no="1",
+        ),
+    ]
+    return Material(
+        KEY,
+        dict(
+            name="测试患者",
+            admission_datetime="2026-03-01 09:00",
+            discharge_datetime="2026-03-06 11:00",
+            admission_dept_name="呼吸内科",
+            discharge_dept_name="呼吸内科",
+        ),
+        {},
+        diagnoses,
+        docs,
+        rx,
+    )
+
+
+def _field_values(payload: dict) -> dict[str, str]:
+    return {f["key"]: f["text"] for f in payload["fields"]}
+
+
+@pytest.fixture(autouse=True)
+def _clean_store():
+    draft_store.clear_sessions()
+    yield
+    draft_store.clear_sessions()
+
+
+def _build_app(monkeypatch, case: Material, user: dict):
+    scope = policy.DoctorCaseScope("UNIT-A", "呼吸内科", "张主管", (tuple(KEY.values()),))
+    monkeypatch.setattr(policy, "resolve_doctor_case_scope", lambda uid: scope)
+    monkeypatch.setattr(api, "load_material", lambda ref: case)
+
+    async def authorize(request: Request):
+        await policy.enforce_doctor_case_access(request, user)
+
+    app = FastAPI(dependencies=[Depends(authorize)])
+    app.dependency_overrides[api.get_current_user] = lambda: user
+    app.include_router(api.router)
+    return TestClient(app)
+
+
+# ---------------------------------------------------------------------------
+# P0-1：旧版本草稿严禁绕过服务端最新修订号通过自检或审核导出
+# ---------------------------------------------------------------------------
+def test_p0_1_stale_draft_revision_blocked_on_check_and_review(monkeypatch):
+    case = _make_case()
+    user = dict(id="doc-r2-1", roles=["doctor"], institute_id=KEY["institute_id"])
+    client = _build_app(monkeypatch, case, user)
+
+    gen = client.post("/api/v1/discharge-records/generate", json=KEY).json()["data"]
+    vals_v1 = _field_values(gen)
+    ver = gen["version"]
+
+    # 窗口 A 保存 rev=1 并完成自检取得 check_id_rev1
+    s1 = client.put(
+        "/api/v1/discharge-records/draft-session",
+        json={**KEY, "expected_revision": 0, "material_version": ver, "values": vals_v1, "medication_decision": "verify"},
+    )
+    assert s1.status_code == 200
+    assert s1.json()["data"]["draft_revision"] == 1
+
+    chk1 = client.post(
+        "/api/v1/discharge-records/check",
+        json={**KEY, "version": ver, "values": vals_v1, "medication_decision": "verify", "draft_revision": 1},
+    )
+    assert chk1.status_code == 200
+    chk1_data = chk1.json()["data"]
+    check_id_rev1 = chk1_data["check_id"]
+
+    # 窗口 B 修改并保存为 rev=2
+    vals_v2 = {**vals_v1, "condition": "窗口B最新病情记录，一般情况平稳。"}
+    s2 = client.put(
+        "/api/v1/discharge-records/draft-session",
+        json={**KEY, "expected_revision": 1, "material_version": ver, "values": vals_v2, "medication_decision": "verify"},
+    )
+    assert s2.status_code == 200
+    assert s2.json()["data"]["draft_revision"] == 2
+
+    # 窗口 A 持旧 rev=1 与原始 check_id 直接提交 /review -> 必须 409 拒绝且无导出
+    stale_review = client.post(
+        "/api/v1/discharge-records/review",
+        json={
+            **KEY,
+            "version": ver,
+            "values": vals_v1,
+            "medication_decision": "verify",
+            "draft_revision": 1,
+            "confirmed": True,
+            "check_id": check_id_rev1,
+            "acknowledged": list(chk1_data["tasks"]),
+        },
+    )
+    assert stale_review.status_code == 409
+    assert not stale_review.json().get("data", {}).get("output")
+    assert stale_review.json()["detail"]["current_revision"] == 2
+
+    # 窗口 A 持旧 rev=1 重新调用 /check -> 同样必须 409 拒绝
+    stale_check = client.post(
+        "/api/v1/discharge-records/check",
+        json={**KEY, "version": ver, "values": vals_v1, "medication_decision": "verify", "draft_revision": 1},
+    )
+    assert stale_check.status_code == 409
+
+    # 窗口 A 不传 draft_revision（默认 0）尝试绕过 -> 同样必须 409 拒绝
+    zero_rev_check = client.post(
+        "/api/v1/discharge-records/check",
+        json={**KEY, "version": ver, "values": vals_v1, "medication_decision": "verify"},
+    )
+    assert zero_rev_check.status_code == 409
+
+
+# ---------------------------------------------------------------------------
+# P0-2：新增 L2 质控（08-01-05 l2_course_elements）正式接入 /check 与 /review 出口
+# ---------------------------------------------------------------------------
+def test_p0_2_l2_draft_qc_enforced_in_review_gate(monkeypatch):
+    case = _make_case()
+    user = dict(id="doc-r2-2", roles=["doctor"], institute_id=KEY["institute_id"])
+    client = _build_app(monkeypatch, case, user)
+
+    gen = client.post("/api/v1/discharge-records/generate", json=KEY).json()["data"]
+    vals = _field_values(gen)
+    ver = gen["version"]
+
+    # 将诊疗经过改为极简缺要素文本（原 Codex 复现反例）
+    sparse_vals = {**vals, "course": "住院期间观察。", "condition": "一般情况可。"}
+    s1 = client.put(
+        "/api/v1/discharge-records/draft-session",
+        json={**KEY, "expected_revision": 0, "material_version": ver, "values": sparse_vals, "medication_decision": "verify"},
+    )
+    assert s1.status_code == 200
+    rev = s1.json()["data"]["draft_revision"]
+
+    chk = client.post(
+        "/api/v1/discharge-records/check",
+        json={**KEY, "version": ver, "values": sparse_vals, "medication_decision": "verify", "draft_revision": rev},
+    )
+    assert chk.status_code == 200
+    chk_data = chk.json()["data"]
+    # L2 检出的 l2_course_elements 必须已并入顶层 tasks
+    assert "l2_course_elements" in chk_data["tasks"]
+
+    # 医生仅确认原 L1 approval、未确认 l2_course_elements 时提交 /review -> 必须阻断，严禁返回 output
+    partial_ack = [k for k in chk_data["tasks"] if k != "l2_course_elements"]
+    blocked_rev = client.post(
+        "/api/v1/discharge-records/review",
+        json={
+            **KEY,
+            "version": ver,
+            "values": sparse_vals,
+            "medication_decision": "verify",
+            "draft_revision": rev,
+            "confirmed": True,
+            "check_id": chk_data["check_id"],
+            "acknowledged": partial_ack,
+        },
+    )
+    assert blocked_rev.status_code == 200
+    assert not blocked_rev.json()["data"].get("output")
+    assert any("定向核对" in msg for msg in blocked_rev.json()["data"]["issues"])
+
+    # 全部确认（含 l2_course_elements）后才允许审核输出
+    full_rev = client.post(
+        "/api/v1/discharge-records/review",
+        json={
+            **KEY,
+            "version": ver,
+            "values": sparse_vals,
+            "medication_decision": "verify",
+            "draft_revision": rev,
+            "confirmed": True,
+            "check_id": chk_data["check_id"],
+            "acknowledged": list(chk_data["tasks"]),
+        },
+    )
+    assert full_rev.status_code == 200
+    assert full_rev.json()["data"].get("output")
+
+
+# ---------------------------------------------------------------------------
+# P0-3：跨进程/多独立存储实例共享 SQLite 的原子条件版本保护（CAS）与重启持久化
+# ---------------------------------------------------------------------------
+def test_p0_3_cross_process_sqlite_cas_prevents_overwrite(tmp_path):
+    db_file = tmp_path / "cross_process_drafts.sqlite3"
+    store_a = draft_store.DraftSessionStore(db_path=db_file)
+    store_b = draft_store.DraftSessionStore(db_path=db_file)
+
+    tri = (KEY["institute_id"], KEY["patient_id"], KEY["visit_id"])
+
+    # 初始保存第 1 版
+    r1 = store_a.save_session(
+        "doc-cas",
+        tri,
+        expected_revision=0,
+        material_version="v-mat",
+        values={"course": "初始版本"},
+    )
+    assert r1["draft_revision"] == 1
+
+    # 窗口 B（独立实例）读取第 1 版
+    b_loaded = store_b.load_session("doc-cas", tri)
+    assert b_loaded["draft_revision"] == 1
+    assert b_loaded["values"]["course"] == "初始版本"
+
+    # 窗口 A 修改保存为第 2 版
+    r2 = store_a.save_session(
+        "doc-cas",
+        tri,
+        expected_revision=1,
+        material_version="v-mat",
+        values={"course": "窗口A最新修改"},
+    )
+    assert r2["draft_revision"] == 2
+
+    # 窗口 B 持过期 expected_revision=1 尝试保存 -> 必须抛 DraftRevisionConflictError，绝不可覆盖窗口 A！
+    with pytest.raises(draft_store.DraftRevisionConflictError) as exc_info:
+        store_b.save_session(
+            "doc-cas",
+            tri,
+            expected_revision=1,
+            material_version="v-mat",
+            values={"course": "窗口B旧版尝试覆写"},
+        )
+    detail = exc_info.value.to_detail()
+    assert detail["current_revision"] == 2
+    assert detail["server_values"]["course"] == "窗口A最新修改"
+
+    # 模拟服务重启：构造第三个全新实例，确认数据库内容完整保留为窗口 A 的第 2 版
+    store_restarted = draft_store.DraftSessionStore(db_path=db_file)
+    final_state = store_restarted.load_session("doc-cas", tri)
+    assert final_state["draft_revision"] == 2
+    assert final_state["values"]["course"] == "窗口A最新修改"
+
+
+# ---------------------------------------------------------------------------
+# P1-1：/generate 真正透传 style_profile_key、writing_instructions、confirmed_supplements 至 compose_qwen
+# ---------------------------------------------------------------------------
+def test_p1_1_generate_passes_style_instructions_and_supplements_to_compose_qwen(monkeypatch):
+    case = _make_case()
+    user = dict(id="doc-r2-p1", roles=["doctor"], institute_id=KEY["institute_id"])
+    client = _build_app(monkeypatch, case, user)
+
+    gen_base = client.post("/api/v1/discharge-records/generate", json=KEY).json()["data"]
+    captured: list[dict] = []
+
+    async def spy_compose_qwen(material, draft, model, **kwargs):
+        captured.append({"model": model, **kwargs})
+        return gen_base
+
+    monkeypatch.setattr(api, "compose_qwen", spy_compose_qwen)
+    resp = client.post(
+        "/api/v1/discharge-records/generate",
+        json={
+            **KEY,
+            "model": "qwen3.8-flash",
+            "style_profile_key": "STYLE-TEST",
+            "writing_instructions": ["精简诊疗经过", "突出抗感染治疗"],
+            "confirmed_supplements": [
+                {"category": "doctor_confirmed_fact", "text": "出院后两周呼吸科门诊复诊", "field_key": "advice"}
+            ],
+        },
+    )
+    assert resp.status_code == 200
+    assert len(captured) == 1
+    assert captured[0]["style_profile_key"] == "STYLE-TEST"
+    assert captured[0]["writing_instructions"] == ["精简诊疗经过", "突出抗感染治疗"]
+    assert len(captured[0]["confirmed_supplements"]) == 1
+    assert captured[0]["confirmed_supplements"][0]["text"] == "出院后两周呼吸科门诊复诊"
+
+    # 同时验证 build_flash_c_prompt 真实包含风格、写作指令与补充事实分类约束
+    prompt = qwen.build_flash_c_prompt(
+        {"病历材料": {"D1": {}}},
+        style=style_store._builtin_resolved(),
+        writing_instructions=["突出抗感染治疗"],
+        confirmed_supplements=[
+            {"category": "doctor_confirmed_fact", "text": "出院后两周门诊复诊", "field_key": "advice"},
+            {"category": "pending_intent", "text": "考虑停用阿司匹林", "field_key": "course"},
+        ],
+    )
+    assert "突出抗感染治疗" in prompt
+    assert "出院后两周门诊复诊" in prompt
+    assert "考虑停用阿司匹林" in prompt
+    assert "严禁改写为已停药" in prompt
+
+
+# ---------------------------------------------------------------------------
+# P1-3：正式 /check 与 /review 路径接入 L2 医学语义 LLM 执行器（含失败 fail-closed）
+# ---------------------------------------------------------------------------
+def test_p1_3_l2_semantic_model_runner_wired_in_check_and_review(monkeypatch):
+    case = _make_case(oncology=True)
+    user = dict(id="doc-r2-p13", roles=["doctor"], institute_id=KEY["institute_id"])
+    client = _build_app(monkeypatch, case, user)
+
+    gen = client.post("/api/v1/discharge-records/generate", json=KEY).json()["data"]
+    vals = _field_values(gen)
+    ver = gen["version"]
+    vals["advice"] = "出院后2周肿瘤科门诊复诊，按计划行后续化疗并定期随访。"
+
+    # 1. 注入 L2 语义模型执行器：08-01-05 语义检出缺少疗效转归 -> 进入 tasks 并阻断未确认导出
+    called_rules: list[str] = []
+
+    def fake_runner(*, rule_id, values, **kwargs):
+        called_rules.append(rule_id)
+        if rule_id == "LX0609-08-01-04":
+            return {"state": "compliant", "reason": "已明确肿瘤后续化疗及2周复诊随访计划", "missing_elements": []}
+        if rule_id == "LX0609-08-01-05":
+            return {"state": "incomplete", "reason": "语义核验：诊疗经过缺少疗效转归描述", "missing_elements": ["疗效转归"]}
+        return {"state": "compliant", "reason": "", "missing_elements": []}
+
+    monkeypatch.setattr(api, "_resolve_l2_model_runner", lambda material, draft: fake_runner)
+    chk = client.post(
+        "/api/v1/discharge-records/check",
+        json={**KEY, "version": ver, "values": vals, "medication_decision": "verify"},
+    )
+    assert chk.status_code == 200
+    chk_data = chk.json()["data"]
+    assert "LX0609-08-01-04" in called_rules
+    assert "LX0609-08-01-05" in called_rules
+    assert chk_data["draft_qc"]["semantic_engine"] == "llm"
+    assert "l2_course_elements" in chk_data["tasks"]
+
+    # 2. L2 语义执行器超时/异常 -> fail-closed 标 execution_failed 且阻断静默放行，不计入 passed_rules
+    def timeout_runner(*, rule_id, values, **kwargs):
+        raise TimeoutError("llm timeout")
+
+    monkeypatch.setattr(api, "_resolve_l2_model_runner", lambda material, draft: timeout_runner)
+    chk_fail = client.post(
+        "/api/v1/discharge-records/check",
+        json={**KEY, "version": ver, "values": vals, "medication_decision": "verify"},
+    )
+    assert chk_fail.status_code == 200
+    fail_data = chk_fail.json()["data"]
+    assert fail_data["draft_qc"]["stats"]["execution_failed"] >= 2
+    assert any("执行失败" in msg for msg in fail_data["issues"])
+    passed_ids = {p["rule_id"] for p in fail_data["draft_qc"]["passed_rules"]}
+    assert "LX0609-08-01-04" not in passed_ids
+    assert "LX0609-08-01-05" not in passed_ids

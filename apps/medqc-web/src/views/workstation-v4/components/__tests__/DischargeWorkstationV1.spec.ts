@@ -560,20 +560,100 @@ describe('AI 医生工作台 V1.0 全闭环 UI', () => {
     await wrapper.get('[data-testid="copy-section-course"]').trigger('click')
     expect(clipboardWrite).toHaveBeenCalledWith('已审核同源诊疗经过文本')
 
-    // 409 草稿并发冲突弹窗：保留当前手稿不静默覆盖
+    // 409 草稿并发冲突弹窗：保留双方版本并展示差异，禁止静默推进服务端修订号
     await wrapper.get('[aria-label="诊疗经过"]').setValue('本地最新手稿内容')
     put.mockRejectedValueOnce({
       response: {
         status: 409,
-        data: { detail: { message: '草稿已在另一窗口保存至修订 #5', draft_revision: 5 } },
+        data: {
+          detail: {
+            message: '草稿已在另一窗口保存至修订 #5',
+            current_revision: 5,
+            changed_fields: ['course'],
+            server_values: { course: '服务端窗口B已保存的修订5内容' },
+          },
+        },
       },
     })
     await wrapper.get('[data-testid="save-draft-btn"]').trigger('click')
     await flushPromises()
 
     expect(wrapper.get('[data-modal-title="检测到并发编辑冲突（409）"]').exists()).toBe(true)
-    await wrapper.get('[data-modal-title="检测到并发编辑冲突（409）"] .stub-modal-ok').trigger('click')
+    expect(wrapper.get('[data-testid="conflict-diff-course"]').text()).toContain('本地最新手稿内容')
+    expect(wrapper.get('[data-testid="conflict-diff-course"]').text()).toContain('服务端窗口B已保存的修订5内容')
+    // 未勾选确认框前，覆盖按钮必须禁用
+    expect((wrapper.get('[data-testid="conflict-confirm-overwrite-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    // 点击“暂不覆盖，保留本地核对”：保留手稿且绝不静默覆盖
+    await wrapper.get('[data-testid="conflict-defer-btn"]').trigger('click')
     expect((wrapper.get('[aria-label="诊疗经过"]').element as HTMLTextAreaElement).value).toBe('本地最新手稿内容')
+    expect(wrapper.get('[data-testid="autosave-status-badge"]').text()).toContain('自动保存已暂停')
     wrapper.unmount()
+  })
+
+  it('P1-2：防抖自动保存生效，且冲突解决支持显式二次确认覆盖或加载服务端版本并保留本地撤销备份', async () => {
+    vi.useFakeTimers()
+    try {
+      post.mockResolvedValueOnce({ data: { success: true, data: makeRichDraft() } })
+      const wrapper = mount(DischargeRecordPanel, {
+        props: { identity: identityA, documents: baseDocs },
+        global: { stubs: modalDrawerStubs },
+      })
+      await wrapper.get('.empty button').trigger('click')
+      await flushPromises()
+
+      // 编辑正文 -> 立即显示“有未保存改动”，1500ms 后自动调用 PUT /draft-session
+      put.mockResolvedValueOnce({
+        data: {
+          success: true,
+          data: { draft_revision: 2, material_version: 'v'.repeat(64), values: {} },
+        },
+      })
+      await wrapper.get('[aria-label="诊疗经过"]').setValue('自动保存触发的新诊疗经过内容。')
+      expect(wrapper.get('[data-testid="autosave-status-badge"]').text()).toContain('有未保存改动')
+
+      vi.advanceTimersByTime(1600)
+      await flushPromises()
+      expect(put).toHaveBeenCalledTimes(1)
+      expect(put.mock.calls[0][0]).toBe('/api/v1/discharge-records/draft-session')
+      expect(wrapper.get('[data-testid="autosave-status-badge"]').text()).toContain('已暂存 #2')
+
+      // 再次编辑触发 409 冲突 -> 必须展示双方差异，勾选确认后才允许提交基于 current_revision=4 的覆盖
+      put.mockRejectedValueOnce({
+        response: {
+          status: 409,
+          data: {
+            detail: {
+              message: '草稿版本冲突',
+              current_revision: 4,
+              changed_fields: ['course'],
+              server_values: { course: '另一窗口保存的第4版正文' },
+            },
+          },
+        },
+      })
+      await wrapper.get('[aria-label="诊疗经过"]').setValue('本地冲突手稿内容。')
+      vi.advanceTimersByTime(1600)
+      await flushPromises()
+
+      expect(wrapper.get('[data-testid="conflict-diff-course"]').text()).toContain('另一窗口保存的第4版正文')
+      expect((wrapper.get('[data-testid="conflict-confirm-overwrite-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+      await wrapper.get('[data-testid="conflict-overwrite-checkbox"]').setValue(true)
+      expect((wrapper.get('[data-testid="conflict-confirm-overwrite-btn"]').element as HTMLButtonElement).disabled).toBe(false)
+
+      put.mockResolvedValueOnce({
+        data: {
+          success: true,
+          data: { draft_revision: 5, material_version: 'v'.repeat(64), values: {} },
+        },
+      })
+      await wrapper.get('[data-testid="conflict-confirm-overwrite-btn"]').trigger('click')
+      await flushPromises()
+      expect(put.mock.calls[2][1].expected_revision).toBe(4)
+      expect(wrapper.get('[data-testid="autosave-status-badge"]').text()).toContain('已暂存 #5')
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

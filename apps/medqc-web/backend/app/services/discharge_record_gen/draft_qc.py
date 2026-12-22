@@ -948,17 +948,20 @@ def _evaluate_rule_08_01_04(
 
 def _evaluate_rule_08_01_05(
     collector: _QcCollector,
+    material: Material,
     draft: Draft,
     values: Mapping[str, str],
     live_timeline: Sequence[Mapping[str, Any]],
     coverage_by_key: Mapping[str, Mapping[str, Any]],
+    confirmed_supplements: Sequence[Mapping[str, Any]] = (),
+    l2_model_runner: Any = None,
 ) -> None:
-    """LX0609-08-01-05（诊疗经过完整性，直检当前草稿 values['course'] + 结构化事件 + 四要素）。"""
+    """LX0609-08-01-05（诊疗经过完整性，直检当前草稿 values['course'] + 结构化事件 + 医学语义要素）。"""
     rule_id = "LX0609-08-01-05"
     course_text = clean(values.get("course"))
     condition_text = clean(values.get("condition"))
 
-    # 1. 结构化事件覆盖（直接基于当前编辑草稿 values["course"] 重算结果）
+    # 1. 结构化事件覆盖（确定性核验，直接基于当前编辑草稿 values["course"] 重算结果）
     for idx, ev in enumerate(live_timeline):
         status = ev.get("status")
         ref = {
@@ -1002,7 +1005,7 @@ def _evaluate_rule_08_01_05(
         )
         return
 
-    # 3. 诊疗经过正文空缺/占位符
+    # 3. 诊疗经过正文空缺/占位符（确定性核验）
     if not course_text or PLACEHOLDER.search(course_text):
         collector.add_must_fix(
             rule_id=rule_id,
@@ -1014,7 +1017,86 @@ def _evaluate_rule_08_01_05(
         )
         return
 
-    # 4. 诊疗措施 / 病情演变 / 疗效转归 要素检查（消费当前草稿 course + condition）
+    # 4. 医学语义要素判断（诊疗措施、病情演变、疗效转归）：优先交由 l2_model_runner (LLM) 判定
+    if l2_model_runner is not None:
+        try:
+            outcome = _invoke_l2_model_runner(
+                l2_model_runner,
+                rule_id=rule_id,
+                material=material,
+                draft=draft,
+                values=values,
+                confirmed_supplements=confirmed_supplements,
+            )
+        except Exception as exc:
+            err_kind = "超时" if isinstance(exc, TimeoutError) else type(exc).__name__
+            collector.add_notice(
+                rule_id=rule_id,
+                sub_status="execution_failed",
+                field_key="course",
+                message=f"诊疗经过完整性 L2 语义校验执行失败（{err_kind}），未判定为通过，请人工核对诊疗经过",
+                next_step="请人工核对诊疗措施、病情演变与疗效转归是否完整，或稍后重试",
+            )
+            return
+
+        if isinstance(outcome, Mapping):
+            state = clean(outcome.get("state") or outcome.get("status")).lower()
+            reason = clean(outcome.get("reason") or outcome.get("message"))
+            missing_list = [
+                clean(x) for x in (outcome.get("missing_elements") or ()) if clean(x)
+            ]
+            if state in {"execution_failed", "error", "timeout", "technical_error"} or outcome.get("error"):
+                collector.add_notice(
+                    rule_id=rule_id,
+                    sub_status="execution_failed",
+                    field_key="course",
+                    message=reason or "诊疗经过完整性 L2 语义校验执行失败，未判定为通过，请人工核对",
+                    next_step="请人工核对诊疗措施、病情演变与疗效转归，或稍后重试",
+                )
+                return
+            if state in {"missing", "non_compliant", "fail", "must_fix"} or outcome.get("passed") is False:
+                detail = f"（缺少{'、'.join(missing_list)}）" if missing_list else ""
+                collector.add_must_fix(
+                    rule_id=rule_id,
+                    field_key="course",
+                    message=reason or f"当前编辑草稿诊疗经过关键语义要素不足{detail}，请补齐",
+                    source="L2",
+                    can_ai_fix=True,
+                    dedup_key="l2:course_elements",
+                )
+                return
+            if state in {"incomplete", "ambiguous", "uncertain", "unknown", "targeted_check"} or missing_list:
+                detail = f"可能缺少{'、'.join(missing_list)}交代" if missing_list else "要素交代可能不够充分"
+                collector.add_targeted_check(
+                    task_key="l2_course_elements",
+                    rule_id=rule_id,
+                    field_key="course",
+                    message=reason or f"当前编辑草稿诊疗经过{detail}，请核对病程记录并完善",
+                    can_ai_fix=True,
+                    dedup_key="l2:course_elements",
+                )
+                return
+            if state in {"complete", "compliant", "passed", "pass"} or outcome.get("passed") is True:
+                if not collector.has_blocking_or_pending_for_rule(rule_id):
+                    ev_note = f"且已覆盖全部 {len(live_timeline)} 项结构化重要事件" if live_timeline else "且核心诊疗语义要素完整"
+                    collector.add_passed(
+                        rule_id=rule_id,
+                        field_key="course",
+                        label="诊疗经过完整性",
+                        message=f"当前编辑草稿经语义核验诊疗措施、病情演变、疗效转归齐全，{ev_note}",
+                    )
+                return
+
+        collector.add_notice(
+            rule_id=rule_id,
+            sub_status="execution_failed",
+            field_key="course",
+            message="诊疗经过完整性 L2 语义校验返回格式不可解析，未判定为通过，请人工核对",
+            next_step="请人工核对诊疗措施、病情演变与疗效转归",
+        )
+        return
+
+    # 确定性回退路径（仅当未启用 LLM 模型时作为保守提示，不扩充关键词规则库）
     missing_elements: list[str] = []
     if not _COURSE_TREATMENT_RE.search(course_text):
         missing_elements.append("诊疗措施")
@@ -1179,6 +1261,140 @@ def _evaluate_deferred_and_paused_rules(collector: _QcCollector, draft: Draft) -
     )
 
 
+def build_default_l2_model_runner(
+    material: Material,
+    draft: Draft,
+    *,
+    model: str | None = None,
+) -> Any | None:
+    """构造默认 L2 医学语义 LLM 执行器（仅在已配置百炼出院模型且脱敏身份上下文完整时启用）。
+
+    - 承担 LX0609-08-01-04（恶性肿瘤后续治疗计划）与 LX0609-08-01-05（诊疗措施/病情演变/疗效转归）语义判断；
+    - 全程执行入站脱敏、出站隐私拦截与严格 JSON Schema；
+    - 未启用模型时返回 None（由调用方透明标注 deterministic_fallback，不伪装为 LLM 语义通过）。
+    """
+    import asyncio
+    import concurrent.futures
+    import json
+    import os
+
+    if os.getenv("MEDQC_DISCHARGE_PROVIDER", "").strip().lower() != "alibaba":
+        return None
+    if os.getenv("MEDQC_DISCHARGE_DRAFT_QC_LLM", "1").strip().lower() in {"0", "false", "off"}:
+        return None
+
+    from ..luxian_0609.llm_prompt_privacy import assert_no_known_identity
+    from ..luxian_0609.privacy_request_scope import luxian_0609_case_identity_scope
+    from ..luxian_0609.structured_output import unwrap_complete_json_fence
+    from .privacy import assert_safe_model_request, collect_discharge_identities, redact_for_flash_c
+    from .qwen import _client
+
+    target_model = (model or os.getenv("MEDQC_DISCHARGE_DRAFT_QC_MODEL", "qwen3.8-flash")).strip()
+    if target_model not in {"qwen3.8-flash", "qwen4-35b-a3b"}:
+        target_model = "qwen3.8-flash"
+
+    patient_names, identities, staff_names = collect_discharge_identities(material)
+    if not patient_names:
+        return None
+    try:
+        client = _client(target_model)  # type: ignore[arg-type]
+    except Exception:
+        return None
+
+    ids = material.identity
+    coords = (ids["institute_id"], ids["patient_id"], ids["visit_id"])
+    schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "state": {
+                "type": "string",
+                "enum": ["compliant", "incomplete", "non_compliant", "ambiguous"],
+            },
+            "reason": {"type": "string"},
+            "missing_elements": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["state", "reason", "missing_elements"],
+    }
+    response_format = {
+        "type": "json_schema",
+        "json_schema": {"name": "draft_qc_l2_semantic", "strict": True, "schema": schema},
+    }
+
+    def _run_sync(
+        *,
+        rule_id: str,
+        values: Mapping[str, str],
+        draft: Draft,
+        material: Material,
+        confirmed_supplements: Sequence[Mapping[str, Any]] = (),
+    ) -> dict[str, Any]:
+        scrub = lambda txt: redact_for_flash_c(
+            str(txt or ""),
+            identities=identities,
+            patient_names=patient_names,
+            staff_names=staff_names,
+        )
+        if rule_id == "LX0609-08-01-04":
+            prompt_payload = {
+                "规则": "LX0609-08-01-04 恶性肿瘤患者出院记录是否有明确的出院后肿瘤相关治疗或专科随访计划（含治疗/复查方向及时间节点）",
+                "出院诊断": scrub(values.get("discharge_dx", "")),
+                "出院医嘱": scrub(values.get("advice", "")),
+                "诊疗经过": scrub(values.get("course", ""))[:1200],
+            }
+            instruction = (
+                "请仅基于脱敏草稿客观判断恶性肿瘤患者出院医嘱中是否明确交代了出院后肿瘤相关治疗/专科随访计划及时间节点。"
+                "仅返回 JSON：{state: compliant|non_compliant|ambiguous, reason, missing_elements}。"
+                "若只有“不适随诊/定期复查”等泛化空话无具体肿瘤随访或治疗安排，判 non_compliant。"
+            )
+        else:
+            prompt_payload = {
+                "规则": "LX0609-08-01-05 出院记录诊疗经过是否完整交代诊疗措施、病情演变及疗效转归",
+                "诊疗经过": scrub(values.get("course", ""))[:2400],
+                "出院情况": scrub(values.get("condition", ""))[:800],
+            }
+            instruction = (
+                "请仅基于脱敏草稿客观判断诊疗经过与出院情况是否完整交代了“诊疗措施”“病情演变”“疗效转归”三项医学语义要素。"
+                "仅返回 JSON：{state: compliant|incomplete|non_compliant|ambiguous, reason, missing_elements}。"
+                "严禁虚构不存在的内容；若明显缺失某项要素，在 missing_elements 中列出缺失要素名并判 incomplete 或 non_compliant。"
+            )
+
+        prompt = f"{instruction}\n材料：{json.dumps(prompt_payload, ensure_ascii=False)}"
+        request_snapshot = {
+            "model": target_model,
+            "messages": [{"role": "user", "content": prompt}],
+            "response_format": response_format,
+        }
+
+        async def _call_async() -> dict[str, Any]:
+            with luxian_0609_case_identity_scope(case_coordinates=coords, identity_provider=lambda: identities):
+                assert_no_known_identity(prompt, identities)
+                assert_safe_model_request(request_snapshot, identities, staff_names=staff_names)
+                resp = await asyncio.wait_for(
+                    client.generate(
+                        prompt,
+                        enable_thinking=False,
+                        temperature=0.0,
+                        max_completion_tokens=512,
+                        response_format=response_format,
+                        allow_length_retry=False,
+                    ),
+                    timeout=25,
+                )
+            choice = resp["choices"][0]
+            content = choice["message"]["content"]
+            return json.loads(unwrap_complete_json_fence(content))
+
+        try:
+            asyncio.get_running_loop()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                return pool.submit(asyncio.run, _call_async()).result(timeout=30)
+        except RuntimeError:
+            return asyncio.run(_call_async())
+
+    return _run_sync
+
+
 def evaluate_draft_qc(
     material: Material,
     draft: Draft,
@@ -1225,7 +1441,16 @@ def evaluate_draft_qc(
         )
 
     if _in_scope("course", "condition"):
-        _evaluate_rule_08_01_05(collector, draft, norm_values, live_timeline, coverage_by_key)
+        _evaluate_rule_08_01_05(
+            collector,
+            material,
+            draft,
+            norm_values,
+            live_timeline,
+            coverage_by_key,
+            confirmed_supplements=confirmed_supplements,
+            l2_model_runner=l2_model_runner,
+        )
 
     # 3. 067/068 参考提示 + 24h 时限 + 暂停规则
     if _in_scope("course", "condition"):
@@ -1271,4 +1496,5 @@ def evaluate_draft_qc(
         "passed_rules": passed_rules,
         "stats": stats,
         "draft_consumed_fingerprint": fingerprint,
+        "semantic_engine": "llm" if l2_model_runner is not None else "deterministic_fallback",
     }
