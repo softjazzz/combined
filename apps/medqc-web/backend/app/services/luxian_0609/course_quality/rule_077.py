@@ -821,6 +821,19 @@ async def evaluate_rule_077(
             _decision(snapshot=snapshot, refs=(), status="data_gap", reason_code="source_truncated")
         )
     except EvidenceMaterialUnavailable:
+        child_obs = next(
+            (
+                obs
+                for obs in snapshot.observations
+                if obs.source_key == "first_course_record_diagnosis"
+            ),
+            None,
+        )
+        # 数据库查询故障（如 57014 超时）不得视为物理子表缺失，严禁回退继承父文书正文或触发模型调用。
+        if child_obs is not None and child_obs.query_state.value == "error":
+            return Rule077Execution(
+                _decision(snapshot=snapshot, refs=(), status="data_gap", reason_code="source_unavailable")
+            )
         # 子表不可用时，若首次病程本身存在结构化第一诊断或有受控 LLM 可作正文栏目定位兜底，
         # 不应在此处提前短路；若均不可行，下方仍按 source_unavailable 收口。
         has_inline_first_diag = any(

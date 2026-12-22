@@ -191,6 +191,29 @@ async def test_unverified_first_course_diagnosis_never_inherits_parent_scope(mon
 
 
 @pytest.mark.asyncio
+async def test_first_course_diagnosis_timeout_never_triggers_section_locator_or_parent_fallback(monkeypatch):
+    """诊断子表查询超时（57014）时，即便首次病程正文无显式栏目标题也不得触发栏目定位或语义模型调用。"""
+    child = "first_course_record_diagnosis"
+    tables = {
+        "first_course_record": [{"document_id": "F1", "record_content": "今日入院后考虑肺炎，拟进一步完善检查鉴别肺结核。"}],
+        "diagnosis": [],
+        child: [],
+    }
+    error = RuntimeError("synthetic timeout")
+    error.pgcode = "57014"
+    client = _Model({"relation_state": "related", "rationale_code": "same_clinical_problem",
+                     "evidence_id": "", "medical_analysis": ""})
+    _, raw, result = await _run_frozen(
+        DIFFERENTIAL_RULE,
+        _frozen(monkeypatch, DIFFERENTIAL_RULE, tables, statuses={child: "table_missing"}, errors={child: error}),
+        client,
+        expected_model_calls=0,
+    )
+    assert result.final_state.value == "data_gap"
+    assert raw.positive_document_refs == ()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("first_course,structured,expected,reason", [
     (HISTORY, None, "non_compliant", "requirement_violated"),
     (HISTORY.replace("3.5", "3.6"), None, "compliant", "requirement_satisfied"),
