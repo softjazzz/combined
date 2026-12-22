@@ -8,9 +8,21 @@ from starlette.concurrency import run_in_threadpool
 
 from ..core.response import success_response
 from ..core.security import get_current_user, require_roles
-from ..services.discharge_record_gen.draft import prepare
+from ..services.discharge_record_gen.draft import TITLES, prepare
+from ..services.discharge_record_gen.draft_store import (
+    DraftAccessError,
+    DraftRevisionConflictError,
+    load_session,
+    save_session,
+    undo_session,
+)
 from ..services.discharge_record_gen.export import export_review
 from ..services.discharge_record_gen.qwen import compose_qwen, QwenModel
+from ..services.discharge_record_gen.revision import (
+    affects_medication_confirmation,
+    has_core_clinical_documents,
+    revise_section,
+)
 from ..services.discharge_record_gen.selector import select_facts
 from ..services.discharge_record_gen.sources import load_material
 from ..services.discharge_record_gen.style_extractor import (
@@ -22,8 +34,14 @@ from ..services.discharge_record_gen.style_store import (
     RevisionConflictError,
     delete_department_profile,
     get_style_catalog,
+    resolve_department_style,
     save_default_profile,
     upsert_department_profile,
+)
+from ..services.discharge_record_gen.supplements import (
+    SupplementCategory,
+    SupplementValidationError,
+    classify_and_validate_supplements,
 )
 from ..services.discharge_record_gen.verification import preflight
 from ..services.doctor_case_scope import DoctorCaseScope, get_case_access_scope
@@ -42,8 +60,60 @@ class Case(BaseModel):
     visit_id: Coordinate
 
 
+class SupplementInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    supplement_id: str | None = Field(default=None, max_length=64)
+    category: Literal[
+        "writing_instruction", "pending_intent", "doctor_confirmed_fact", "emr_derived"
+    ] = "doctor_confirmed_fact"
+    text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+    field_key: Literal[
+        "admission_dx", "entry", "course", "discharge_dx", "condition", "advice", "medication"
+    ] | None = None
+    confirmed_at: str | None = Field(default=None, max_length=64)
+
+
+class ManualRangeInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    start: int = Field(ge=0)
+    end: int = Field(ge=0)
+    field_key: str | None = Field(default=None, max_length=32)
+    label: str | None = Field(default=None, max_length=64)
+
+
+class PrepareRequest(Case):
+    only_abnormal: bool = False
+
+
+class LabTrendsRequest(Case):
+    only_abnormal: bool = False
+
+
 class Generate(Case):
     model: QwenModel | None = None
+    style_profile_key: str | None = Field(default=None, max_length=64)
+    writing_instructions: list[
+        Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+    ] = Field(default_factory=list, max_length=10)
+    confirmed_supplements: list[SupplementInput] = Field(default_factory=list, max_length=30)
+    draft_diagnosis_overrides: dict[
+        Literal["admission_dx", "discharge_dx"], Annotated[str, Field(max_length=4000)]
+    ] = Field(default_factory=dict)
+
+
+class ReviseRequest(Case):
+    version: str = Field(pattern=r"^[0-9a-f]{64}$")
+    field_key: Literal[
+        "admission_dx", "entry", "course", "discharge_dx", "condition", "advice", "medication"
+    ]
+    values: dict[str, Annotated[str, Field(max_length=20000)]] = Field(max_length=7)
+    instruction: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
+    selection_start: int | None = Field(default=None, ge=0)
+    selection_end: int | None = Field(default=None, ge=0)
+    confirmed_supplements: list[SupplementInput] = Field(default_factory=list, max_length=30)
+    manual_ranges: list[ManualRangeInput] = Field(default_factory=list, max_length=100)
+    model: QwenModel | None = None
+    draft_revision: int = Field(default=0, ge=0)
 
 
 class Check(Case):
@@ -51,12 +121,166 @@ class Check(Case):
     values: dict[str, Annotated[str, Field(max_length=20000)]] = Field(max_length=7)
     medication_decision: Literal["pending", "verify", "none"] = "pending"
     none_reason: str = Field(default="", max_length=300)
+    confirmed_supplements: list[SupplementInput] = Field(default_factory=list, max_length=30)
+    draft_revision: int = Field(default=0, ge=0)
+    previous_values: dict[str, Annotated[str, Field(max_length=20000)]] | None = None
+    changed_field_key: str | None = Field(default=None, max_length=32)
 
 
 class Review(Check):
     confirmed: Literal[True]
     check_id: str = Field(pattern=r"^[0-9a-f]{64}$")
     acknowledged: list[Annotated[str, Field(max_length=40)]] = Field(max_length=500)
+
+
+class DraftSessionLoadRequest(Case):
+    pass
+
+
+class DraftSessionSaveRequest(Case):
+    expected_revision: int = Field(ge=0)
+    material_version: str = Field(default="", max_length=64)
+    values: dict[str, Annotated[str, Field(max_length=20000)]] = Field(max_length=7)
+    confirmed_supplements: list[SupplementInput] = Field(default_factory=list, max_length=30)
+    manual_ranges: dict[str, list[ManualRangeInput]] = Field(default_factory=dict)
+    medication_decision: Literal["pending", "verify", "none"] = "pending"
+    none_reason: str = Field(default="", max_length=300)
+    action: Literal["save", "undo"] = "save"
+
+
+def _build_coverage(material, draft):
+    try:
+        from ..services.discharge_record_gen.coverage import build_material_coverage
+
+        return build_material_coverage(material, draft)
+    except ModuleNotFoundError:
+        return {
+            "refreshed_at": "",
+            "refresh_mode": "cdm_reread",
+            "his_live_sync": {
+                "enabled": False,
+                "status": "pending_field_validation",
+                "label": "从院内系统更新（待现场同步验证，当前仅模拟状态）",
+            },
+            "inpatient_mode_notice": "",
+            "sources": [],
+            "summary_warnings": [],
+        }
+
+
+def _build_lab_trends(material, draft, *, only_abnormal: bool = False):
+    try:
+        from ..services.clinical_lab_trends import build_lab_trends
+
+        return build_lab_trends(
+            material.documents,
+            admitted_at=draft.meta.get("admission"),
+            only_abnormal=only_abnormal,
+        )
+    except ModuleNotFoundError:
+        return {"items": [], "unmerged_notes": [], "total_count": 0, "abnormal_count": 0}
+
+
+def _evaluate_draft_qc(material, draft, values, preflight_result, *, confirmed_supplements=()):
+    try:
+        from ..services.discharge_record_gen.draft_qc import evaluate_draft_qc
+
+        return evaluate_draft_qc(
+            material,
+            draft,
+            values,
+            preflight_result,
+            confirmed_supplements=confirmed_supplements,
+        )
+    except ModuleNotFoundError:
+        must_fix = [
+            {
+                "id": f"l1_{idx}",
+                "rule_id": "L1",
+                "field_key": "",
+                "message": msg,
+                "source": "L1",
+                "evidence_refs": [],
+                "can_ai_fix": False,
+            }
+            for idx, msg in enumerate(preflight_result.get("issues", ()))
+        ]
+        targeted = [
+            {
+                "id": f"task_{key}",
+                "task_key": key,
+                "rule_id": "L1",
+                "field_key": "",
+                "message": msg,
+                "evidence_refs": [],
+                "can_ai_fix": False,
+            }
+            for key, msg in (preflight_result.get("tasks") or {}).items()
+        ]
+        return {
+            "must_fix": must_fix,
+            "targeted_check": targeted,
+            "notice_or_unassessed": [],
+            "passed_rules": [],
+            "stats": {
+                "must_fix": len(must_fix),
+                "targeted_check": len(targeted),
+                "evidence_insufficient": 0,
+                "not_at_eval_point": 0,
+                "execution_failed": 0,
+                "passed": 0,
+            },
+            "draft_consumed_fingerprint": "",
+        }
+
+
+def _available_styles_for_department(department: str | None) -> dict:
+    try:
+        active = resolve_department_style(department)
+        catalog = get_style_catalog()
+        items = [
+            {
+                "profile_key": "default",
+                "display_name": "全院默认",
+                "detail_level": (catalog.get("default_profile") or {}).get("detail_level", "standard"),
+                "source": "default" if catalog.get("default_profile") else "builtin",
+            }
+        ]
+        for key, cfg in (catalog.get("departments") or {}).items():
+            if not cfg.get("enabled", True):
+                continue
+            items.append({
+                "profile_key": key,
+                "display_name": str(cfg.get("display_name") or key),
+                "detail_level": str(cfg.get("detail_level") or "standard"),
+                "source": "department",
+            })
+        return {
+            "active": {
+                "profile_key": active.profile_key,
+                "display_name": active.display_name,
+                "detail_level": active.detail_level,
+                "source": active.source,
+            },
+            "options": items,
+        }
+    except Exception:
+        return {
+            "active": {
+                "profile_key": "builtin",
+                "display_name": "全院默认（内置）",
+                "detail_level": "standard",
+                "source": "builtin",
+            },
+            "options": [
+                {
+                    "profile_key": "builtin",
+                    "display_name": "全院默认（内置）",
+                    "detail_level": "standard",
+                    "source": "builtin",
+                }
+            ],
+        }
 
 
 def _read(request, user, payload):
@@ -70,7 +294,10 @@ def _read(request, user, payload):
     if scope is None and not roles.intersection({"admin", "super_admin", "qc_manager", "sync_admin"}):
         raise HTTPException(403, "无法核验当前病例范围")
     can_review = "doctor" in roles and isinstance(scope, DoctorCaseScope)
-    if isinstance(payload, Check) and not can_review:
+    if isinstance(
+        payload,
+        (Check, ReviseRequest, DraftSessionLoadRequest, DraftSessionSaveRequest),
+    ) and not can_review:
         raise HTTPException(403, "仅限本人名下病历的主管医生审核")
     try:
         material = load_material(identity)
@@ -81,29 +308,330 @@ def _read(request, user, payload):
         raise HTTPException(503, "当前病历材料读取失败，请稍后重试") from None
 
 
+@router.post("/prepare")
+def prepare_workstation(
+    request: Request,
+    response: Response,
+    payload: PrepareRequest,
+    user=Depends(get_current_user),
+):
+    response.headers["Cache-Control"] = "no-store"
+    material, draft, can_review = _read(request, user, payload)
+    rendered = draft.render()
+    coverage = _build_coverage(material, draft)
+    lab_trends = _build_lab_trends(material, draft, only_abnormal=payload.only_abnormal)
+    available_styles = _available_styles_for_department(draft.meta.get("department"))
+    tri_key = (payload.institute_id, payload.patient_id, payload.visit_id)
+    draft_revision = 0
+    has_saved_session = False
+    if can_review and str(user.get("id") or "").strip():
+        session = load_session(str(user["id"]), tri_key)
+        draft_revision = int(session.get("draft_revision") or 0)
+        has_saved_session = bool(session.get("exists"))
+    return success_response({
+        **rendered,
+        "coverage": coverage,
+        "lab_trends": lab_trends,
+        "available_styles": available_styles,
+        "can_review": can_review,
+        "draft_revision": draft_revision,
+        "has_saved_session": has_saved_session,
+    })
+
+
+@router.post("/lab-trends")
+def get_lab_trends(
+    request: Request,
+    response: Response,
+    payload: LabTrendsRequest,
+    user=Depends(get_current_user),
+):
+    response.headers["Cache-Control"] = "no-store"
+    material, draft, _ = _read(request, user, payload)
+    return success_response(
+        _build_lab_trends(material, draft, only_abnormal=payload.only_abnormal)
+    )
+
+
 @router.post("/generate")
 async def generate(request: Request, response: Response, payload: Generate, user=Depends(get_current_user)):
     response.headers["Cache-Control"] = "no-store"
     material, draft, can_review = await run_in_threadpool(_read, request, user, payload)
+
+    # 严格保护：服务端已锁定的结构化诊断禁止改写或改序
+    if payload.draft_diagnosis_overrides:
+        for diag_key, override_text in payload.draft_diagnosis_overrides.items():
+            orig_val, lock_source = draft.direct.get(diag_key, ("", ""))
+            if lock_source and override_text != orig_val:
+                raise HTTPException(
+                    409,
+                    f"{TITLES[diag_key]}已由{lock_source}锁定，禁止修改内容或顺序",
+                )
+
+    tri_key = (payload.institute_id, payload.patient_id, payload.visit_id)
+    actor_id = str(user.get("id") or "")
+    draft_revision = 0
+    if can_review and actor_id.strip():
+        draft_revision = int(load_session(actor_id, tri_key).get("draft_revision") or 0)
+
+    try:
+        validated_supplements = (
+            classify_and_validate_supplements(
+                [s.model_dump() for s in payload.confirmed_supplements],
+                actor_id=actor_id,
+                tri_key=tri_key,
+                draft_revision=draft_revision,
+            )
+            if payload.confirmed_supplements
+            else []
+        )
+    except SupplementValidationError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+    has_confirmed_fact = any(
+        sup["category"] == SupplementCategory.DOCTOR_CONFIRMED_FACT.value
+        for sup in validated_supplements
+    )
+    # AC-03 无核心文书保护：无有效入院/病程核心文书且无医生确认事实时，禁止凭写作/风格指令虚构病历
+    if (
+        not has_core_clinical_documents(material, draft)
+        and (payload.writing_instructions or payload.model)
+        and not has_confirmed_fact
+    ):
+        raise HTTPException(
+            409,
+            "本次住院缺少有效入院或病程核心文书，禁止仅凭写作或风格指令生成虚构病历；可手工录入要点并暂存草稿",
+        )
+
     if payload.model:
         data = await compose_qwen(material, draft, payload.model)
-        return success_response({**data, "can_review": can_review})
-    selection, status = await select_facts(material, draft)
-    return success_response({**draft.render(selection), "method": status, "can_review": can_review})
+    else:
+        selection, status = await select_facts(material, draft)
+        data = {**draft.render(selection), "method": status}
+
+    if payload.draft_diagnosis_overrides:
+        for field in data.get("fields", []):
+            key = field.get("key")
+            if key in payload.draft_diagnosis_overrides and not field.get("locked"):
+                field["text"] = payload.draft_diagnosis_overrides[key]
+
+    generated_values = {f["key"]: f["text"] for f in data.get("fields", [])}
+    rx_status = (draft.meta.get("verification") or {}).get("prescription")
+    synth_check = Check(
+        institute_id=payload.institute_id,
+        patient_id=payload.patient_id,
+        visit_id=payload.visit_id,
+        version=draft.meta["version"],
+        values=generated_values,
+        medication_decision="verify" if rx_status == "available" else "pending",
+        none_reason="",
+        confirmed_supplements=payload.confirmed_supplements,
+        draft_revision=draft_revision,
+    )
+    try:
+        preflight_res = preflight(draft, synth_check, actor_id or "system")
+    except SupplementValidationError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+    coverage = _build_coverage(material, draft)
+    lab_trends = _build_lab_trends(material, draft, only_abnormal=False)
+    draft_qc = _evaluate_draft_qc(
+        material,
+        draft,
+        generated_values,
+        preflight_res,
+        confirmed_supplements=validated_supplements,
+    )
+    result = {
+        **data,
+        "can_review": can_review,
+        "coverage": coverage,
+        "lab_trends": lab_trends,
+        "draft_qc": draft_qc,
+        "draft_revision": draft_revision,
+    }
+    if payload.style_profile_key:
+        result["style_profile_key"] = payload.style_profile_key
+    if validated_supplements:
+        result["validated_supplements"] = validated_supplements
+    return success_response(result)
+
+
+@router.post("/revise")
+async def revise(
+    request: Request,
+    response: Response,
+    payload: ReviseRequest,
+    user=Depends(get_current_user),
+):
+    response.headers["Cache-Control"] = "no-store"
+    material, draft, can_review = await run_in_threadpool(_read, request, user, payload)
+    if not can_review:
+        raise HTTPException(403, "仅限本人名下病历的主管医生执行局部改写")
+    if draft.meta["version"] != payload.version:
+        raise HTTPException(409, "病例材料已变化，请重新生成并核对")
+    try:
+        revised = await revise_section(
+            material,
+            draft,
+            field_key=payload.field_key,
+            values=payload.values,
+            instruction=payload.instruction,
+            selection_start=payload.selection_start,
+            selection_end=payload.selection_end,
+            confirmed_supplements=[s.model_dump() for s in payload.confirmed_supplements],
+            manual_ranges=[r.model_dump() for r in payload.manual_ranges],
+            model=payload.model,
+            actor_id=str(user.get("id") or ""),
+            draft_revision=payload.draft_revision,
+        )
+        return success_response(revised)
+    except SupplementValidationError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+@router.post("/draft-session/load")
+def load_draft_session(
+    request: Request,
+    response: Response,
+    payload: DraftSessionLoadRequest,
+    user=Depends(get_current_user),
+):
+    response.headers["Cache-Control"] = "no-store"
+    _, _, can_review = _read(request, user, payload)
+    if not can_review:
+        raise HTTPException(403, "仅限本人名下病历的主管医生读写本人草稿")
+    try:
+        session = load_session(
+            str(user.get("id") or ""),
+            (payload.institute_id, payload.patient_id, payload.visit_id),
+        )
+        return success_response(session)
+    except DraftAccessError as exc:
+        raise HTTPException(403, str(exc)) from None
+
+
+@router.put("/draft-session")
+def save_draft_session(
+    request: Request,
+    response: Response,
+    payload: DraftSessionSaveRequest,
+    user=Depends(get_current_user),
+):
+    response.headers["Cache-Control"] = "no-store"
+    _, _, can_review = _read(request, user, payload)
+    if not can_review:
+        raise HTTPException(403, "仅限本人名下病历的主管医生读写本人草稿")
+    actor_id = str(user.get("id") or "")
+    tri_key = (payload.institute_id, payload.patient_id, payload.visit_id)
+    try:
+        if payload.action == "undo":
+            saved = undo_session(
+                actor_id,
+                tri_key,
+                expected_revision=payload.expected_revision,
+            )
+            return success_response(saved)
+        validated_supplements = (
+            classify_and_validate_supplements(
+                [s.model_dump() for s in payload.confirmed_supplements],
+                actor_id=actor_id,
+                tri_key=tri_key,
+                draft_revision=payload.expected_revision + 1,
+            )
+            if payload.confirmed_supplements
+            else []
+        )
+        saved = save_session(
+            actor_id,
+            tri_key,
+            expected_revision=payload.expected_revision,
+            material_version=payload.material_version,
+            values=payload.values,
+            confirmed_supplements=validated_supplements,
+            manual_ranges={
+                k: [item.model_dump() for item in items]
+                for k, items in payload.manual_ranges.items()
+            },
+            medication_decision=payload.medication_decision,
+            none_reason=payload.none_reason,
+            action=payload.action,
+        )
+        return success_response(saved)
+    except SupplementValidationError as exc:
+        raise HTTPException(422, str(exc)) from None
+    except DraftAccessError as exc:
+        raise HTTPException(403, str(exc)) from None
+    except DraftRevisionConflictError as exc:
+        raise HTTPException(409, detail=exc.to_detail()) from None
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+def _check_with_material(request, user, payload):
+    material, draft, _ = _read(request, user, payload)
+    if draft.meta["version"] != payload.version:
+        raise HTTPException(409, "病例材料已变化，请重新生成并核对")
+    try:
+        result = preflight(draft, payload, user["id"])
+    except SupplementValidationError as exc:
+        raise HTTPException(422, str(exc)) from None
+    return material, draft, result
 
 
 def _check(request, user, payload):
-    _, draft, _ = _read(request, user, payload)
-    if draft.meta["version"] != payload.version:
-        raise HTTPException(409, "病例材料已变化，请重新生成并核对")
-    return draft, preflight(draft, payload, user["id"])
+    _, draft, result = _check_with_material(request, user, payload)
+    return draft, result
+
+
+def _compute_check_medication_impact(draft, payload: Check) -> bool:
+    rx_drugs = [
+        line.split("，")[0].strip()
+        for line in str((draft.direct.get("medication") or ("", ""))[0] or "").splitlines()
+        if line.split("，")[0].strip()
+    ]
+    if payload.previous_values is None:
+        return payload.changed_field_key in {"advice", "medication"}
+    if payload.changed_field_key:
+        key = payload.changed_field_key
+        return affects_medication_confirmation(
+            key,
+            payload.previous_values.get(key, ""),
+            payload.values.get(key, ""),
+            supplements_changed=bool(payload.confirmed_supplements),
+            prescription_drugs=rx_drugs,
+        )
+    for key in set(payload.previous_values) | set(payload.values):
+        old_val = payload.previous_values.get(key, "")
+        new_val = payload.values.get(key, "")
+        if old_val != new_val and affects_medication_confirmation(
+            key,
+            old_val,
+            new_val,
+            supplements_changed=bool(payload.confirmed_supplements),
+            prescription_drugs=rx_drugs,
+        ):
+            return True
+    return False
 
 
 @router.post("/check")
 def check(request: Request, response: Response, payload: Check, user=Depends(get_current_user)):
     response.headers["Cache-Control"] = "no-store"
-    _, result = _check(request, user, payload)
-    return success_response(result)
+    material, draft, result = _check_with_material(request, user, payload)
+    draft_qc = _evaluate_draft_qc(
+        material,
+        draft,
+        payload.values,
+        result,
+        confirmed_supplements=[s.model_dump() for s in payload.confirmed_supplements],
+    )
+    affects_med = _compute_check_medication_impact(draft, payload)
+    return success_response({
+        **result,
+        "draft_qc": draft_qc,
+        "affects_medication_confirmation": affects_med,
+    })
 
 
 @router.post("/review")

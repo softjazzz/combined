@@ -42,5 +42,10 @@ def export_review(meta, values):
         story.append(Paragraph(escape(line), heading if title else body))
     doc.save(word)
     SimpleDocTemplate(pdf, pagesize=A4, title="出院记录").build(story)
-    return {"text": "\n".join(lines), "docx": b64encode(word.getvalue()).decode(),
-            "pdf": b64encode(pdf.getvalue()).decode()}
+    return {
+        "text": "\n".join(lines),
+        "docx": b64encode(word.getvalue()).decode(),
+        "pdf": b64encode(pdf.getvalue()).decode(),
+        "sections": {key: values[key] for key in TITLES},
+        "completed_at": completed,
+    }
