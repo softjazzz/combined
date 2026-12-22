@@ -85,6 +85,10 @@ def _r4_payload(*items: dict[str, Any]) -> dict[str, Any]:
                 },
             ),
         }
+        if "automatic_discharge_event_id" in raw:
+            item["automatic_discharge_event_id"] = raw["automatic_discharge_event_id"]
+        if "automatic_discharge_event_status" in raw:
+            item["automatic_discharge_event_status"] = raw["automatic_discharge_event_status"]
         normalized.append(item)
     return {"schema_version": PASSAGE_SCHEMA_VERSION, "items": normalized}
 
@@ -419,6 +423,8 @@ async def test_r4_group_c_cross_document_same_event_auto_discharge_assembly() ->
                 "risk_informed_or_dissuaded_passage_id": "doc_01:1",
                 "form_signed_passage_id": "",
             },
+            "automatic_discharge_event_id": "auto_event_1",
+            "automatic_discharge_event_status": "active",
         },
         {
             "local_doc_id": "doc_02",
@@ -431,6 +437,8 @@ async def test_r4_group_c_cross_document_same_event_auto_discharge_assembly() ->
                 "risk_informed_or_dissuaded_passage_id": "",
                 "form_signed_passage_id": "doc_02:1",
             },
+            "automatic_discharge_event_id": "auto_event_1",
+            "automatic_discharge_event_status": "active",
         },
     )])
     canonical, _ = await _run_068_formal_pipeline(rows, client, mode="pdf_verified")

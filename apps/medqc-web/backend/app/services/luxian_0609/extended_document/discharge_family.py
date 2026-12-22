@@ -2023,16 +2023,30 @@ async def execute_discharge_family(
                             )
                             if passage_spans:
                                 passage_facts["_approval_passages"] = passage_spans
-                            # 1. 普通上级同意或单文书已集齐三项手续的自动出院
+                            # 1. 普通上级同意或单文书已集齐三项独立证据且未撤回的自动出院（P0-1 纵深防御）
                             approvals = [
                                 (row_time, source_key, row, assertion.opinion)
                                 for source_key, row, row_time, assertion in extracted_candidates
                                 if row_time is not None
-                                and assertion.role == "senior"
-                                and assertion.opinion in {"approved", "automatic_discharge"}
+                                and (
+                                    (
+                                        assertion.role == "senior"
+                                        and assertion.opinion == "approved"
+                                        and assertion.discharge_context not in {"automatic", "transfer"}
+                                    )
+                                    or (
+                                        assertion.opinion == "automatic_discharge"
+                                        and assertion.automatic_discharge_evidence is not None
+                                        and assertion.automatic_discharge_evidence.is_complete
+                                        and assertion.automatic_discharge_event_status
+                                        not in {"revoked", "uncertain"}
+                                    )
+                                )
                             ]
-                            # 2. B2 跨文书同事件自动出院三项手续组合（须全部在授权出院前窗口内、身份一致、
-                            #    属于同一次自动出院事件且三项均具备已落地原文编号）
+                            # 2. P0-2 跨文书同事件自动出院三项手续组合：
+                            #    须同患者、同住院、同授权出院前窗、全部三项原文编号可核实，且显式具备一致的非空
+                            #    automatic_discharge_event_id 与 active 状态（无撤回/冲突/未决）。
+                            #    严禁仅凭同窗口直接拼接不同或未确认归属的自动出院事件。
                             auto_window_candidates = [
                                 (row_time, source_key, row, assertion)
                                 for source_key, row, row_time, assertion in extracted_candidates
@@ -2041,29 +2055,109 @@ async def execute_discharge_family(
                                 and assertion.automatic_discharge_evidence is not None
                                 and assertion.automatic_discharge_evidence.has_any
                             ]
+                            cross_doc_auto_unconfirmed = False
                             if not approvals and auto_window_candidates:
-                                has_consult = any(
-                                    a.automatic_discharge_evidence.senior_consulted_passage_id
-                                    for _, _, _, a in auto_window_candidates
-                                )
-                                has_risk = any(
-                                    a.automatic_discharge_evidence.risk_informed_or_dissuaded_passage_id
-                                    for _, _, _, a in auto_window_candidates
-                                )
-                                has_signed = any(
-                                    a.automatic_discharge_evidence.form_signed_passage_id
-                                    for _, _, _, a in auto_window_candidates
-                                )
-                                if has_consult and has_risk and has_signed:
-                                    latest_auto = max(auto_window_candidates, key=lambda item: item[0])
+                                revoked_event_ids = {
+                                    a.automatic_discharge_event_id
+                                    for _, _, _, a in extracted_candidates
+                                    if a.automatic_discharge_event_id
+                                    and (
+                                        a.automatic_discharge_event_status == "revoked"
+                                        or a.opinion == "denied"
+                                    )
+                                }
+                                uncertain_event_ids = {
+                                    a.automatic_discharge_event_id
+                                    for _, _, _, a in extracted_candidates
+                                    if a.automatic_discharge_event_id
+                                    and (
+                                        a.automatic_discharge_event_status == "uncertain"
+                                        or a.opinion == "conflicting"
+                                    )
+                                }
+                                active_by_event: dict[str, list[tuple[Any, str, Mapping[str, Any], Any]]] = {}
+                                for cand in auto_window_candidates:
+                                    _, _, _, a = cand
+                                    eid = a.automatic_discharge_event_id
+                                    if (
+                                        eid
+                                        and eid not in revoked_event_ids
+                                        and eid not in uncertain_event_ids
+                                        and a.automatic_discharge_event_status == "active"
+                                    ):
+                                        active_by_event.setdefault(eid, []).append(cand)
+                                matched_event_group = None
+                                for grp in active_by_event.values():
+                                    has_consult = any(
+                                        a.automatic_discharge_evidence.senior_consulted_passage_id
+                                        for _, _, _, a in grp
+                                        if a.automatic_discharge_evidence is not None
+                                    )
+                                    has_risk = any(
+                                        a.automatic_discharge_evidence.risk_informed_or_dissuaded_passage_id
+                                        for _, _, _, a in grp
+                                        if a.automatic_discharge_evidence is not None
+                                    )
+                                    has_signed = any(
+                                        a.automatic_discharge_evidence.form_signed_passage_id
+                                        for _, _, _, a in grp
+                                        if a.automatic_discharge_evidence is not None
+                                    )
+                                    if has_consult and has_risk and has_signed:
+                                        matched_event_group = grp
+                                        break
+                                if matched_event_group is not None:
+                                    latest_auto = max(matched_event_group, key=lambda item: item[0])
                                     approvals.append(
                                         (latest_auto[0], latest_auto[1], latest_auto[2], "automatic_discharge")
                                     )
                                     extra_selected_course_document_ids = tuple(
                                         (sk, doc_id)
-                                        for _, sk, r, _ in auto_window_candidates
+                                        for _, sk, r, _ in matched_event_group
                                         if (doc_id := _clean(r.get("document_id") or r.get("id")))
                                     )
+                                else:
+                                    # 若跨文书分散存在三项槽位但缺乏明确的同事件/不同事件归属证明（或存在 uncertain 事件），
+                                    # 不得错误拼接为合规，亦不得仅凭未确认关联误判不合规，保守停在 data_gap(association_failed)。
+                                    non_revoked_auto = [
+                                        cand for cand in auto_window_candidates
+                                        if cand[3].automatic_discharge_event_status != "revoked"
+                                        and (
+                                            not cand[3].automatic_discharge_event_id
+                                            or cand[3].automatic_discharge_event_id not in revoked_event_ids
+                                        )
+                                    ]
+                                    union_consult = any(
+                                        a.automatic_discharge_evidence.senior_consulted_passage_id
+                                        for _, _, _, a in non_revoked_auto
+                                        if a.automatic_discharge_evidence is not None
+                                    )
+                                    union_risk = any(
+                                        a.automatic_discharge_evidence.risk_informed_or_dissuaded_passage_id
+                                        for _, _, _, a in non_revoked_auto
+                                        if a.automatic_discharge_evidence is not None
+                                    )
+                                    union_signed = any(
+                                        a.automatic_discharge_evidence.form_signed_passage_id
+                                        for _, _, _, a in non_revoked_auto
+                                        if a.automatic_discharge_evidence is not None
+                                    )
+                                    has_uncertain_status = any(
+                                        a.automatic_discharge_event_status == "uncertain"
+                                        for _, _, _, a in auto_window_candidates
+                                    )
+                                    has_missing_event_link = any(
+                                        not a.automatic_discharge_event_id
+                                        for _, _, _, a in non_revoked_auto
+                                    )
+                                    if has_uncertain_status or (
+                                        len(non_revoked_auto) >= 2
+                                        and union_consult
+                                        and union_risk
+                                        and union_signed
+                                        and has_missing_event_link
+                                    ):
+                                        cross_doc_auto_unconfirmed = True
 
                             semantic_match = None
                             if approvals:
@@ -2082,7 +2176,7 @@ async def execute_discharge_family(
                                 else:
                                     path = "automatic_discharge" if opinion == "automatic_discharge" else "senior_approval"
                                     semantic_match = (source, path, approved_row)
-                            elif any(a.opinion == "conflicting" for a in in_window_assertions):
+                            elif cross_doc_auto_unconfirmed or any(a.opinion == "conflicting" for a in in_window_assertions):
                                 final_state, reason_code = "data_gap", "association_failed"
                                 approval_resolution_blocked = True
 
@@ -2090,8 +2184,20 @@ async def execute_discharge_family(
                                 (source_key, row)
                                 for source_key, row, row_time, assertion in extracted_candidates
                                 if row_time is None
-                                and assertion.role == "senior"
-                                and assertion.opinion in {"approved", "automatic_discharge"}
+                                and (
+                                    (
+                                        assertion.role == "senior"
+                                        and assertion.opinion == "approved"
+                                        and assertion.discharge_context not in {"automatic", "transfer"}
+                                    )
+                                    or (
+                                        assertion.opinion == "automatic_discharge"
+                                        and assertion.automatic_discharge_evidence is not None
+                                        and assertion.automatic_discharge_evidence.is_complete
+                                        and assertion.automatic_discharge_event_status
+                                        not in {"revoked", "uncertain"}
+                                    )
+                                )
                             )
                             if semantic_match is not None:
                                 approval_match = semantic_match
@@ -2188,14 +2294,21 @@ async def execute_discharge_family(
                             )
                         )
                     elif window_course_count:
-                        # 区分 unknown（模型无法可靠理解）与确定性缺失/否定/条件/患方要求/不全自动出院：
-                        # 1. 若窗内全部断言均为 unknown，模型未确认缺失，必须保守待核；
-                        # 2. 若模型明确得出 not_found/denied/conditional/patient_request/不全自动出院，
-                        #    由程序独立核验材料完整性后决定 non_compliant 还是保守 data_gap。
-                        all_unknown = bool(in_window_assertions) and all(
+                        # P0-3 语义未决状态保护：
+                        # 仅当全部相关窗内候选材料均已获得确定性语义判断（无漏返回、无空断言、无任何 unknown）
+                        # 且材料覆盖完整性已获正向证明时，才允许判定缺失不合规（non_compliant）；
+                        # 只要窗内存在任意未决 unknown（含 unknown+not_found、not_found+unknown、unknown+conditional 等）
+                        # 或断言数量覆盖不足，必须保守待核，绝不得据此证明缺失。
+                        dated_semantic_count = sum(1 for item in semantic_candidates if item[2] is not None)
+                        assertions_incomplete = (
+                            not in_window_assertions
+                            or len(in_window_assertions) < dated_semantic_count
+                        )
+                        any_unknown = any(
                             assertion.opinion == "unknown" for assertion in in_window_assertions
                         )
-                        if all_unknown and material_review_active():
+                        has_unresolved_absence = assertions_incomplete or any_unknown
+                        if has_unresolved_absence and material_review_active():
                             final_state, reason_code = "data_gap", "positive_assertion_not_explicit"
                         elif material_review_active():
                             coverage_complete, incomplete_reason = predischarge_approval_candidates_read(
@@ -2231,9 +2344,10 @@ async def execute_discharge_family(
                         elif observed:
                             daily_scope = source_scope("daily_course_record") or {}
                             senior_scope = source_scope("senior_course_record") or {}
-                            if (
-                                not all_unknown
-                                and daily_scope.get("can_judge_clinical_absence") is True
+                            if has_unresolved_absence:
+                                final_state, reason_code = "data_gap", "positive_assertion_not_explicit"
+                            elif (
+                                daily_scope.get("can_judge_clinical_absence") is True
                                 and senior_scope.get("can_judge_clinical_absence") is True
                             ):
                                 final_state, reason_code = "non_compliant", "requirement_violated"
@@ -2261,6 +2375,11 @@ async def execute_discharge_family(
                                     "checked_dates": checked_window,
                                     "window_course_count": window_course_count,
                                 }))
+                        elif assertions_incomplete or (
+                            any_unknown
+                            and any(a.opinion == "not_found" for a in in_window_assertions)
+                        ):
+                            final_state, reason_code = "data_gap", "positive_assertion_not_explicit"
                         else:
                             final_state, reason_code = (
                                 "non_compliant",

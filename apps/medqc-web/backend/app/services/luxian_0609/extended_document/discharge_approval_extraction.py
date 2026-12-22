@@ -37,6 +37,8 @@ _AUTO_DISCHARGE_EVIDENCE_KEYS = (
     "risk_informed_or_dissuaded_passage_id",
     "form_signed_passage_id",
 )
+_AUTO_DISCHARGE_EVENT_STATUSES = frozenset({"active", "revoked", "uncertain", "none"})
+_AUTO_DISCHARGE_EVENT_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 _QUOTE_SENTENCE_SPLIT = re.compile(r"[。！？!?；;\r\n]+")
 # B类辅助定位（仅用于日常病程身份佐证与高风险复核触发，绝不充当医学语义裁决器）。
 _SENIOR_ROLE_PATTERN = re.compile(
@@ -122,11 +124,18 @@ class DischargeApprovalAssertion:
     conflicting_quote: str = field(default="", repr=False)
     conflicting_span: tuple[int, int] | None = None
     automatic_discharge_evidence: AutomaticDischargeEvidence | None = None
+    automatic_discharge_event_id: str = ""
+    automatic_discharge_event_status: Literal["active", "revoked", "uncertain", "none"] = "none"
 
 
 @dataclass(frozen=True)
 class _RecoveryPlan:
-    kind: Literal["passage_reference_missing", "document_mapping_missing"]
+    kind: Literal[
+        "passage_reference_missing",
+        "document_mapping_missing",
+        "format_repair",
+        "automatic_evidence_missing",
+    ]
     target_ids: tuple[str, ...]
     verified_assertions: Mapping[str, DischargeApprovalAssertion] = field(repr=False)
 
@@ -442,7 +451,19 @@ def _response_format(
                 "form_signed_passage_id": enum(refs_or_empty),
             })
             if refs:
-                # 完整 R4 七字段分支（真实模型遵循 Prompt 优先输出）
+                # 完整 R4.1 九字段分支（含自动出院三项证据与跨文书同事件标识，真实模型优先输出）
+                options.append(item({
+                    "local_doc_id": enum([doc_id]),
+                    "discharge_context": enum(sorted(_DISCHARGE_CONTEXTS)),
+                    "opinion": enum(sorted(_PASSAGE_OPINIONS)),
+                    "role": enum(sorted(_PASSAGE_ROLES)),
+                    "passage_id": enum(refs),
+                    "conflicting_passage_id": enum(refs_or_empty),
+                    "automatic_discharge_evidence": auto_ev_schema,
+                    "automatic_discharge_event_id": {"type": "string", "maxLength": 64},
+                    "automatic_discharge_event_status": enum(sorted(_AUTO_DISCHARGE_EVENT_STATUSES)),
+                }))
+                # 兼容 R4 七字段分支（保留对 automatic_discharge_evidence 三项证据对象的严格约束）
                 options.append(item({
                     "local_doc_id": enum([doc_id]),
                     "discharge_context": enum(sorted(_DISCHARGE_CONTEXTS)),
@@ -452,13 +473,24 @@ def _response_format(
                     "conflicting_passage_id": enum(refs_or_empty),
                     "automatic_discharge_evidence": auto_ev_schema,
                 }))
-                # 兼容既有四字段分支（保留对空引文与越界引文的严格 Schema 约束）
+                # 兼容既有四字段分支（仅限非自动出院路径；严格禁止无证据对象直接输出 automatic_discharge）
                 options.append(item({
                     "local_doc_id": enum([doc_id]),
-                    "opinion": enum(sorted(_PASSAGE_OPINIONS)),
+                    "opinion": enum(sorted(_PASSAGE_OPINIONS - {"automatic_discharge"})),
                     "role": enum(sorted(_PASSAGE_ROLES)),
                     "passage_id": enum(refs),
                 }))
+            options.append(item({
+                "local_doc_id": enum([doc_id]),
+                "discharge_context": enum(sorted(_DISCHARGE_CONTEXTS)),
+                "opinion": enum(["not_found", "unknown"]),
+                "role": enum(["unknown"]),
+                "passage_id": enum([""]),
+                "conflicting_passage_id": enum(refs_or_empty),
+                "automatic_discharge_evidence": auto_ev_schema,
+                "automatic_discharge_event_id": {"type": "string", "maxLength": 64},
+                "automatic_discharge_event_status": enum(sorted(_AUTO_DISCHARGE_EVENT_STATUSES)),
+            }))
             options.append(item({
                 "local_doc_id": enum([doc_id]),
                 "discharge_context": enum(sorted(_DISCHARGE_CONTEXTS)),
@@ -547,10 +579,12 @@ def _passage_prompt(
         "- opinion：只允许 approved / automatic_discharge / denied / conditional / patient_request / not_found / conflicting / unknown；\n"
         "- passage_id：支持opinion的原文段编号（原样取自本篇passages[].id；仅opinion为not_found或unknown且无可定位段落时可填空字符串）；\n"
         "- conflicting_passage_id：同篇中明确反对、否定、撤回、暂缓或与approved相冲突的原文段编号（无冲突填空字符串）；\n"
-        "- automatic_discharge_evidence：对象，分别填本篇中对应三项自动出院手续的段落编号（缺失则填空字符串）："
+        "- automatic_discharge_evidence：对象，分别填本篇中对应三项自动出院手续的段落编号（缺失则填空字符串，凡涉及自动出院必须完整输出该对象）："
         "senior_consulted_passage_id（已请示上级医师）、"
-        "risk_informed_or_dissuaded_passage_id（已进行劝阻或明确风险告知）、"
-        "form_signed_passage_id（明确签署《自动出院书》/自动出院告知书；普通拒绝治疗签字、普通知情同意签字或转院签字不得填入form_signed_passage_id）。\n"
+        "risk_informed_or_dissuaded_passage_id（原文明确记载的医师劝阻行为或具体病情/离院风险告知事实；严禁仅凭签署任何文书/告知书/知情同意书的文件名称或签字行为本身推定已完成劝阻或风险告知，无独立可核实的劝阻/风险告知事实时必须填空字符串）、"
+        "form_signed_passage_id（明确签署自动出院书/自动出院告知书；普通拒绝治疗签字、普通知情同意签字或转院签字不得填入form_signed_passage_id）。\n"
+        "- automatic_discharge_event_id：字符串，标识本篇所属自动出院事件（如\"auto_event_1\"、\"auto_event_2\"）；非自动出院或无法确认事件归属时填空字符串\"\"；仅当多篇病程的原文充分证实属于同一次未撤回自动出院事件时才使用相同的非空event_id；若前次自动出院申请已撤回后再次提出新申请，必须分配不同event_id。\n"
+        "- automatic_discharge_event_status：active（当前有效自动出院事件）/ revoked（该次自动出院申请已被撤回或中止）/ uncertain（无法确认是否属同一次有效自动出院事件）/ none（非自动出院文书）。\n"
         "【判定口径 B1（上级同意或明确出院安排）】\n"
         "1. approved：必须有明确的上级医师同意、准予、予以、办理或实际安排本次出院的语义（不要求出现“同意出院”四字；"
         "遇到患者或家属要求出院时须继续核对同一文书后续段落中的处置，如“拟明日带药出院”“今日办理出院”“请示上级医生后办理出院手续”"
@@ -561,11 +595,12 @@ def _passage_prompt(
         "仅有上级查房标题而正文无出院意见、仅患者/家属要求出院（同篇无医师处置时才用patient_request）、"
         "仅下级/经治医师建议出院、尚待请示/审批/评估（如“待请示上级医生后才能办理出院手续”用conditional），"
         "或附有尚未满足的前提条件（如“若明日体温正常可出院”）；上级医师明确不同意出院用denied。\n"
-        "【判定口径 B2（自动出院三项独立证据）】\n"
-        "3. 若本篇属自动出院或放弃治疗离院情形（discharge_context=automatic），即使本篇仅记载三项手续中的1项或2项，也请将本篇已具备的对应段落编号分别填入automatic_discharge_evidence（以便跨同窗文书合并核实）；"
-        "三项子字段必须分别对应原文明确记载的独立事实，缺项必须留空字符串\"\"；严禁仅因出现《自动出院告知书》/签字字样就推定已实施劝阻或风险告知，也不得以普通《拒绝治疗/知情同意书》或《转院知情同意书》替代《自动出院书》；"
-        "仅当本篇同时具备全部三项手续（senior_consulted、risk_informed_or_dissuaded、form_signed均非空且已完成，非拟/待/未）且无矛盾时，本篇opinion才填automatic_discharge（role填senior）；"
-        "若缺少任一项，按本篇实际语义填patient_request/conditional/not_found（绝不得填automatic_discharge或approved）。\n"
+        "【判定口径 B2（自动出院三项独立证据与跨文书同事件关联）】\n"
+        "3. 若本篇属自动出院或放弃治疗离院情形（discharge_context=automatic），必须输出完整的automatic_discharge_evidence对象（三项子字段分别对应原文明确记载的独立事实，缺项必须留空字符串\"\"），同时如实填写automatic_discharge_event_id与automatic_discharge_event_status；"
+        "严禁仅凭签署任何文书/告知书的文件名称或签字行为推定已实施劝阻或风险告知（若原文仅载签字/文书名称而无独立可核实的劝阻或具体风险告知叙述，risk_informed_or_dissuaded_passage_id必须留空；无法确认是否另有风险告知事实时可将opinion记为unknown保留待核），也不得以普通拒绝治疗/知情同意签字或转院签字替代自动出院书；"
+        "仅当本篇同时具备全部三项独立可核实手续（三槽均非空且已完成，非拟/待/未）且本事件未撤回（event_status=active）无矛盾时，本篇opinion才填automatic_discharge（role填senior）；"
+        "若缺少任一项，按本篇实际语义填patient_request/conditional/not_found/unknown（绝不得填automatic_discharge或approved）；"
+        "跨多篇病程时，仅当原文充分证实多篇手续属于同一次未撤回的自动出院事件才填写相同的非空automatic_discharge_event_id且event_status=active；前次申请撤回后重新申请的必须分属不同event_id并将前次标为revoked；无法确认是否同一事件时标为uncertain且event_id留空。\n"
         "【判定口径 B3（全文时序、撤回与三态区分）】\n"
         "4. 通读全篇判断本次住院最终有效意见：若前文同意出院，但后文明确撤回出院决定、撤销出院医嘱、取消原定出院手续、撤回上述决定、暂缓出院或改要求继续住院，且后续无上级医师新的无条件明确批准，不得判approved（按实质判denied/conditional，或存在无法消解矛盾时判conflicting并填写conflicting_passage_id）；"
         "若撤回后仅出现附条件计划（如“若明日体温正常可出院”）或仅下级医师建议（如“住院医师提出拟明日出院”），不构成有效再批准，仍不得判approved；"
@@ -660,9 +695,10 @@ def _parse_single_item(
         conflict_part = _resolve_optional_passage_ref(
             conflict_ref, local_doc_id=local_doc_id, passages=passages
         )
+        has_auto_ev_key = "automatic_discharge_evidence" in item
         auto_ev_raw = item.get("automatic_discharge_evidence")
         auto_ev: AutomaticDischargeEvidence | None = None
-        if auto_ev_raw is not None:
+        if has_auto_ev_key:
             if not isinstance(auto_ev_raw, dict) or set(auto_ev_raw) != set(_AUTO_DISCHARGE_EVIDENCE_KEYS):
                 raise ValueError("invalid automatic_discharge_evidence fields")
             resolved_slots: dict[str, str] = {}
@@ -674,10 +710,30 @@ def _parse_single_item(
             auto_ev = AutomaticDischargeEvidence(**resolved_slots)
             if auto_ev.has_any and discharge_context == "ordinary":
                 discharge_context = "automatic"
-            # B2 确定性防线：单文书声称 automatic_discharge 时，三项独立原文编号缺一不可；
-            # 若有缺项则降格保留已落地部分证据供同窗跨文书组装，绝不单文书误放行。
-            if opinion == "automatic_discharge" and not auto_ev.is_complete:
-                opinion = "conditional" if auto_ev.has_any else "patient_request"
+        elif opinion == "automatic_discharge" or discharge_context == "automatic":
+            # P0-1 确定性防线：自动出院情形严禁在缺失 automatic_discharge_evidence 对象时直接放行。
+            raise ValueError("missing automatic_discharge_evidence")
+
+        event_id_raw = item.get("automatic_discharge_event_id", "")
+        event_status_raw = item.get("automatic_discharge_event_status", "none")
+        if not isinstance(event_id_raw, str) or (
+            event_id_raw and not _AUTO_DISCHARGE_EVENT_ID_RE.fullmatch(event_id_raw)
+        ):
+            raise ValueError("invalid automatic_discharge_event_id")
+        if not isinstance(event_status_raw, str) or event_status_raw not in _AUTO_DISCHARGE_EVENT_STATUSES:
+            raise ValueError("invalid automatic_discharge_event_status")
+        if event_status_raw == "none" and opinion == "automatic_discharge" and auto_ev is not None and auto_ev.is_complete:
+            event_status_raw = "active"
+
+        if opinion == "automatic_discharge":
+            # B2 确定性防线：单文书声称 automatic_discharge 时，三项独立原文编号缺一不可，且不得处于撤回/未决状态；
+            # 若有缺项则降格保留已落地部分证据供同窗跨文书同事件组装，绝不单文书误放行。
+            if event_status_raw == "revoked":
+                opinion = "denied"
+            elif event_status_raw == "uncertain":
+                opinion = "unknown"
+            elif auto_ev is None or not auto_ev.is_complete:
+                opinion = "conditional" if (auto_ev is not None and auto_ev.has_any) else "patient_request"
 
         quote = selected.safe_text if selected else ""
         # 身份确定性护栏：日常病程须在引文或文书标题中存在上级称谓，防止无上级标识的日常病程误归 senior（如 C27）。
@@ -705,6 +761,8 @@ def _parse_single_item(
             conflicting_quote=conflict_part.safe_text if conflict_part else "",
             conflicting_span=(conflict_part.start, conflict_part.end) if conflict_part else None,
             automatic_discharge_evidence=auto_ev,
+            automatic_discharge_event_id=event_id_raw,
+            automatic_discharge_event_status=event_status_raw,  # type: ignore[arg-type]
         )
     quote = item["quote"]
     if (
@@ -861,7 +919,11 @@ def _parse(
         "local_doc_id", "opinion", "role", "passage_id",
     }
     optional_fields = set() if passages is None else {
-        "discharge_context", "conflicting_passage_id", "automatic_discharge_evidence",
+        "discharge_context",
+        "conflicting_passage_id",
+        "automatic_discharge_evidence",
+        "automatic_discharge_event_id",
+        "automatic_discharge_event_status",
     }
     allowed_fields = required_fields | optional_fields
 
@@ -943,6 +1005,7 @@ def _parse(
 
     assertions: dict[str, DischargeApprovalAssertion] = {}
     missing_ref_ids: list[str] = []
+    missing_auto_ev_ids: list[str] = []
     for item in items:
         local_doc_id = item["local_doc_id"]
         document = documents_by_id[local_doc_id]
@@ -953,6 +1016,16 @@ def _parse(
             selected = next((part for part in passages[local_doc_id] if part.reference == ref), None)
             if selected is None and not ref and not (opinion in {"unknown", "not_found"} and role == "unknown"):
                 missing_ref_ids.append(local_doc_id)
+                continue
+            discharge_context = item.get(
+                "discharge_context",
+                "automatic" if opinion == "automatic_discharge" else "ordinary",
+            )
+            if (
+                (opinion == "automatic_discharge" or discharge_context == "automatic")
+                and "automatic_discharge_evidence" not in item
+            ):
+                missing_auto_ev_ids.append(local_doc_id)
                 continue
         assertions[local_doc_id] = _parse_single_item(
             item,
@@ -976,6 +1049,7 @@ def _parse(
         if (
             allow_recovery_plan
             and passages is not None
+            and not missing_auto_ev_ids
             and len(recoverable_ids) == len(missing_ref_ids)
             and bool(recoverable_ids)
         ):
@@ -988,6 +1062,24 @@ def _parse(
                 ),
             )
         raise ValueError("invalid passage reference")
+
+    if missing_auto_ev_ids:
+        target_id = missing_auto_ev_ids[0] if len(missing_auto_ev_ids) == 1 else None
+        logger.warning(
+            "LX0609 discharge_approval_rejected reason=automatic_evidence_missing local_doc_id=%s count=%d",
+            target_id if target_id is not None else "-",
+            len(missing_auto_ev_ids),
+        )
+        if allow_recovery_plan and passages is not None:
+            raise _RecoverableParseFailure(
+                "missing automatic_discharge_evidence",
+                _RecoveryPlan(
+                    kind="automatic_evidence_missing",
+                    target_ids=tuple(missing_auto_ev_ids),
+                    verified_assertions=assertions,
+                ),
+            )
+        raise ValueError("missing automatic_discharge_evidence")
 
     if set(assertions) != set(documents_by_id):
         _reject_output("incomplete extraction mapping", "document_mapping_incomplete")
@@ -1023,6 +1115,8 @@ async def _extract_discharge_approval_once(
     passage_reference_correction: bool = False,
     missing_mapping_correction: bool = False,
     format_repair_correction: bool = False,
+    automatic_evidence_correction: bool = False,
+    event_relation_correction: bool = False,
     numbered_passages: bool = False,
     allow_recovery_plan: bool = False,
 ) -> DischargeApprovalExtraction:
@@ -1103,6 +1197,19 @@ async def _extract_discharge_approval_once(
                 "\n【格式修复要求】上一轮输出为空或未能按合法 JSON 解析。"
                 "请严格仅输出单个合法 JSON 对象，不要包含解释文字或多余字符。"
                 if format_repair_correction else ""
+            ) + (
+                "\n【自动出院证据补核】上一轮返回涉及自动出院但缺少必需的 automatic_discharge_evidence 三项证据对象。"
+                "请完整输出 automatic_discharge_evidence（senior_consulted_passage_id、risk_informed_or_dissuaded_passage_id、"
+                "form_signed_passage_id；原文确无对应独立事实时填空字符串\"\"）以及 automatic_discharge_event_id 与 "
+                "automatic_discharge_event_status（active/revoked/uncertain/none）。"
+                if automatic_evidence_correction and numbered_passages else ""
+            ) + (
+                "\n【跨文书自动出院事件关联复核】多篇出院前病程分别出现部分自动出院手续，但尚未明确它们是否属于同一次未撤回的自动出院事件。"
+                "请结合全部输入病程逐篇明确填写 automatic_discharge_event_id 与 automatic_discharge_event_status："
+                "仅当原文充分证实属同一次未撤回自动出院事件时使用相同的非空 event_id 且均为 active；"
+                "若前次申请已撤回后重新申请，请分配不同 event_id 并将前次标为 revoked；"
+                "若无法可靠确认是否同一事件，请将 event_status 标为 uncertain 并将 event_id 留空。"
+                if event_relation_correction and numbered_passages else ""
             ),
             max_completion_tokens=MAX_COMPLETION_TOKENS,
             allow_length_retry=False,
@@ -1375,6 +1482,7 @@ async def extract_discharge_approval(
             passage_reference_correction=plan.kind == "passage_reference_missing",
             missing_mapping_correction=plan.kind == "document_mapping_missing",
             format_repair_correction=plan.kind == "format_repair",
+            automatic_evidence_correction=plan.kind == "automatic_evidence_missing",
             numbered_passages=numbered_passages,
             allow_recovery_plan=False,
         )
@@ -1481,13 +1589,59 @@ async def extract_discharge_approval(
             )
         )
     }
-    pending_ids = instruction_ids | auto_bypass_ids | conflict_ids | role_ids | condition_ids
+    # P0-2 跨文书自动出院事件关联复核触发器：仅当尚无单文书有效批准、多篇病程分散出现全部三项自动出院槽位、
+    # 且尚未明确给出同事件标识或明确区分为不同事件时，复用共享预算触发至多 1 次定向事件关联复核。
+    event_relation_ids: set[str] = set()
+    if numbered_passages and len(documents) >= 2:
+        has_single_doc_approval = any(
+            (
+                a.role == "senior"
+                and a.opinion == "approved"
+                and a.discharge_context not in {"automatic", "transfer"}
+            )
+            or (
+                a.opinion == "automatic_discharge"
+                and a.automatic_discharge_evidence is not None
+                and a.automatic_discharge_evidence.is_complete
+                and a.automatic_discharge_event_status not in {"revoked", "uncertain"}
+            )
+            for a in result.assertions
+        )
+        partial_auto_docs = [
+            a for a in result.assertions
+            if a.discharge_context == "automatic"
+            and a.automatic_discharge_evidence is not None
+            and a.automatic_discharge_evidence.has_any
+            and a.automatic_discharge_event_status != "revoked"
+        ]
+        if not has_single_doc_approval and len(partial_auto_docs) >= 2:
+            union_consult = any(a.automatic_discharge_evidence.senior_consulted_passage_id for a in partial_auto_docs if a.automatic_discharge_evidence)
+            union_risk = any(a.automatic_discharge_evidence.risk_informed_or_dissuaded_passage_id for a in partial_auto_docs if a.automatic_discharge_evidence)
+            union_signed = any(a.automatic_discharge_evidence.form_signed_passage_id for a in partial_auto_docs if a.automatic_discharge_evidence)
+            if union_consult and union_risk and union_signed:
+                by_event: dict[str, list[DischargeApprovalAssertion]] = {}
+                for a in partial_auto_docs:
+                    if a.automatic_discharge_event_id and a.automatic_discharge_event_status == "active":
+                        by_event.setdefault(a.automatic_discharge_event_id, []).append(a)
+                has_confirmed_same_event = any(
+                    any(x.automatic_discharge_evidence.senior_consulted_passage_id for x in grp if x.automatic_discharge_evidence)
+                    and any(x.automatic_discharge_evidence.risk_informed_or_dissuaded_passage_id for x in grp if x.automatic_discharge_evidence)
+                    and any(x.automatic_discharge_evidence.form_signed_passage_id for x in grp if x.automatic_discharge_evidence)
+                    for grp in by_event.values()
+                )
+                has_unlinked_auto = any(
+                    (not a.automatic_discharge_event_id) or a.automatic_discharge_event_status == "uncertain"
+                    for a in partial_auto_docs
+                )
+                if not has_confirmed_same_event and has_unlinked_auto:
+                    event_relation_ids = {a.local_doc_id for a in partial_auto_docs}
+    pending_ids = instruction_ids | auto_bypass_ids | conflict_ids | role_ids | condition_ids | event_relation_ids
     if pending_ids:
         if recovery_used:
             # 共享补核预算（最多 2 次调用）已耗尽：
-            # 若仅因存在未消解的正反冲突（conflict_ids）或自动/转院上下文绕过（auto_bypass_ids），直接保守降级；
-            # 若仍存在模板/主体/条件高风险未完成复核，维持未完成技术失败合同。
-            if pending_ids <= (conflict_ids | auto_bypass_ids):
+            # 若仅因存在未消解的正反冲突（conflict_ids）、自动/转院绕过（auto_bypass_ids）或未确认跨文书事件关联（event_relation_ids），
+            # 不强转脆弱 technical_error，直接交由规则层保守处理。
+            if pending_ids <= (conflict_ids | auto_bypass_ids | event_relation_ids):
                 downgraded = tuple(
                     replace(assertion, opinion="conflicting")
                     if assertion.local_doc_id in conflict_ids
@@ -1505,12 +1659,13 @@ async def extract_discharge_approval(
                 return replace(result, assertions=downgraded, recovery_plan=None)
             logger.warning(
                 "LX0609 discharge_approval_rejected reason=semantic_recheck_budget_exhausted local_doc_id=- "
-                "pending_count=%d instruction=%d conflict=%d role=%d condition=%d",
+                "pending_count=%d instruction=%d conflict=%d role=%d condition=%d event_relation=%d",
                 len(pending_ids),
                 len(instruction_ids),
                 len(conflict_ids),
                 len(role_ids),
                 len(condition_ids),
+                len(event_relation_ids),
             )
             return _finalize_extraction_diagnostics(
                 replace(
@@ -1535,6 +1690,7 @@ async def extract_discharge_approval(
             instruction_correction=bool(instruction_ids | auto_bypass_ids | conflict_ids),
             role_correction=bool(role_ids),
             condition_correction=bool(condition_ids),
+            event_relation_correction=bool(event_relation_ids),
             numbered_passages=numbered_passages,
             allow_recovery_plan=False,
         )

@@ -217,18 +217,22 @@ async def test_discharge_family_direct_matches_main_entry_and_duplicate_rows_pre
                 import json
 
                 payload = {
-                    "schema_version": "lx0609_discharge_approval_v1",
+                    "schema_version": "lx0609_discharge_approval_passages_v1",
                     "items": [
                         {
                             "local_doc_id": "doc_01",
+                            "discharge_context": "automatic",
                             "opinion": "automatic_discharge",
-                            "role": "other",
-                            "quote": "已请示上级医师，并已签署自动出院书，要求自动出院。",
+                            "role": "senior",
+                            "passage_id": "doc_01:1",
+                            "conflicting_passage_id": "",
                             "automatic_discharge_evidence": {
-                                "senior_consulted": "已请示上级医师",
-                                "risk_informed_or_dissuaded": "劝阻无效",
-                                "form_signed": "已签署自动出院书",
+                                "senior_consulted_passage_id": "doc_01:1",
+                                "risk_informed_or_dissuaded_passage_id": "doc_01:1",
+                                "form_signed_passage_id": "doc_01:1",
                             },
+                            "automatic_discharge_event_id": "auto_event_1",
+                            "automatic_discharge_event_status": "active",
                         }
                     ],
                 }
