@@ -45,6 +45,7 @@ interface Form {
   newKey: () => number
   sourceUnchanged: () => boolean
   handleError: (error: unknown) => boolean
+  expectedBase?: () => { materialId: string; revision: number } | undefined
 }
 
 // 管理当前病例和取材范围内的候选与任务。每类在途请求用独立序号隔离。
@@ -291,7 +292,16 @@ export function useMdtGeneration(form: Form) {
     discardOffers()
     try {
       const body = inputs()
-      const job = await submitMdt({ ...body, confirmed: true })
+      const expected = form.expectedBase?.()
+      const payload = expected
+        ? {
+            ...body,
+            expected_material_id: expected.materialId,
+            expected_revision: expected.revision,
+            confirmed: true as const,
+          }
+        : { ...body, confirmed: true as const }
+      const job = await submitMdt(payload)
       if (seq !== generation || !form.sourceUnchanged()) return
       if (!job.job_id || !job.material_id) throw new Error()
       confirmed.value = false

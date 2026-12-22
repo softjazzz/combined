@@ -634,3 +634,133 @@
     grid-template-columns: 1fr 1fr;
   }
 }
+
+/* AI 医生工作台 V1.5 临床病历纸嵌入式样式（对齐出院工作台 v2） */
+.review-page {
+  background: #f2f3f5;
+}
+.review-page--embedded {
+  height: 100%;
+  padding: 0;
+  gap: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: #f2f3f5;
+}
+.embedded-paper-bar {
+  height: 44px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 20px;
+  background: #f2f3f5;
+  border-bottom: 1px solid rgba(17, 24, 39, 0.06);
+}
+.embedded-paper-bar__left,
+.embedded-paper-bar__right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.embedded-save-dot {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: #4a5260;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.embedded-save-dot::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #15803d;
+  flex-shrink: 0;
+}
+.embedded-save-dot.is-dirty::before {
+  background: #f59e0b;
+}
+.embedded-save-dot.is-locked::before {
+  background: #0a6cff;
+}
+.embedded-ver-select {
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid rgba(17, 24, 39, 0.14);
+  border-radius: 6px;
+  background: #ffffff;
+  color: #1b1f24;
+  font-size: 12px;
+}
+.embedded-bar-btn {
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #1b1f24;
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: 0 0 0 1px rgba(17, 24, 39, 0.14);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.embedded-bar-btn:hover:not(:disabled) {
+  box-shadow: 0 0 0 1px #8a93a1;
+}
+.embedded-bar-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.embedded-bar-btn--primary {
+  background: #0a6cff;
+  color: #ffffff;
+  box-shadow: none;
+}
+.embedded-bar-btn--primary:hover:not(:disabled) {
+  background: #085fe0;
+}
+.embedded-feedback-strip {
+  padding: 6px 20px;
+  font-size: 12px;
+  color: #15803d;
+  background: #eefaf2;
+  border-bottom: 1px solid rgba(21, 128, 61, 0.15);
+}
+.embedded-feedback-strip strong {
+  color: #c8202f;
+}
+.review-layout--embedded {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 312px;
+  gap: 0;
+  align-items: stretch;
+}
+.embedded-desk {
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 24px 48px;
+}
+.standalone-desk {
+  min-width: 0;
+}
+.embedded-paper-notice {
+  max-width: 780px;
+  margin: 0 auto 10px;
+  text-align: center;
+  font-size: 12px;
+  color: #8a93a1;
+}
+@media (max-width: 1360px) {
+  .review-layout--embedded {
+    grid-template-columns: minmax(0, 1fr) 288px;
+  }
+}

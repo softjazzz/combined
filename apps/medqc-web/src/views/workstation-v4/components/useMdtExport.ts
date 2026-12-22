@@ -17,6 +17,7 @@ export function useMdtExport(
   const exporting = shallowRef<{ format: MdtExportFormat }>()
   const exportFailure = ref('')
   const copied = ref(false)
+  const copiedSectionLabel = ref('')
   const exportReason = computed(() => {
     const d = draft.value
     if (!d) return ''
@@ -35,6 +36,7 @@ export function useMdtExport(
   function clearFeedback() {
     exportFailure.value = ''
     copied.value = false
+    copiedSectionLabel.value = ''
   }
   watch(withAiAppendix, clearFeedback)
   // 换稿、撤权、切换临床来源及提交归档时立即作废请求，附录选择不跨版本。
@@ -85,5 +87,32 @@ export function useMdtExport(
       if (exporting.value === request) exporting.value = undefined
     }
   }
-  return { withAiAppendix, exporting, exportFailure, copied, exportReason, exportDisabled, runExport }
+  async function copySection(heading: string, bodyText: string) {
+    const d = draft.value
+    if (!d || exportDisabled.value || !current()) return
+    const cleaned = bodyText.trim()
+    if (!cleaned) return
+    clearFeedback()
+    try {
+      const payload = `${heading}\n${cleaned}\n\n（同源已审核内容 · 仅限本次会诊讨论 · 非电子签名）`
+      await navigator.clipboard.writeText(payload)
+      if (draft.value === d && current()) {
+        copiedSectionLabel.value = heading
+      }
+    } catch {
+      exportFailure.value = '复制失败，请检查剪贴板权限后重试。'
+    }
+  }
+
+  return {
+    withAiAppendix,
+    exporting,
+    exportFailure,
+    copied,
+    copiedSectionLabel,
+    exportReason,
+    exportDisabled,
+    runExport,
+    copySection,
+  }
 }

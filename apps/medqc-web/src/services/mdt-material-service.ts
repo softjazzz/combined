@@ -27,6 +27,25 @@ interface HistoryOnly {
   review_enabled: boolean
 }
 
+export type MdtCoverageStatus =
+  | 'available'
+  | 'empty_confirmed'
+  | 'pending_report'
+  | 'unknown_coverage'
+  | 'not_integrated'
+  | 'query_failed'
+  | 'unauthorized'
+
+export interface MdtSourceCoverageItem {
+  source_key: string
+  label: string
+  status: MdtCoverageStatus
+  status_label: string
+  count: number
+  latest_time?: string | null
+  basis?: string
+}
+
 export interface PreparedCase {
   history_only?: false
   generation_enabled?: boolean
@@ -48,6 +67,7 @@ export interface PreparedCase {
   selected: { mode: MdtMode; cutoff_time: string; anchor: Anchor | null }
   source_content_hash: string
   availability: Record<'lab' | 'exam' | 'drug_order', 'available' | 'empty' | 'missing'>
+  source_coverage?: MdtSourceCoverageItem[]
   estimated_counts: {
     intensive_docs: number
     light_docs: number
@@ -85,6 +105,8 @@ export interface MdtInputs extends PanoramaCaseRef {
   departments: string[]
   length: 'standard' | 'brief'
   scene: 'internal' | 'external' | 'remote'
+  expected_material_id?: string
+  expected_revision?: number
 }
 
 export interface MdtSuggestion {
@@ -371,6 +393,9 @@ async function request<T>(
     if (status === 409 && detail === 'mdt_source_outdated') {
       throw new MdtPrepareError('取材已变化，请核对更新后的资料。', status, true, detail)
     }
+    if (status === 409 && detail === 'mdt_revision_conflict') {
+      throw new MdtPrepareError('版本冲突，材料已更新，请重新加载后再操作。', status, false, detail)
+    }
     const notFoundCode =
       status === 404
         ? detail === '未找到对应句子' || detail === '未找到对应异常'
@@ -542,6 +567,7 @@ const exportMime = {
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   pdf: 'application/pdf',
   text: 'text/plain',
+  json: 'application/json',
 }
 export type MdtExportFormat = keyof typeof exportMime
 
@@ -569,6 +595,17 @@ function readExport(
     const text = new TextDecoder('utf-8', { fatal: true }).decode(data)
     if (/^\s*(?:<|\{|\[)/u.test(text) || !text.includes('仅限本次会诊讨论')) return
     return text
+  }
+  if (format === 'json') {
+    if (!/^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/u.test(contentType)) return
+    const raw = new TextDecoder('utf-8', { fatal: true }).decode(data)
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>
+      if (!parsed || typeof parsed !== 'object' || parsed.non_electronic_signature !== true) return
+    } catch {
+      return
+    }
+    return new Blob([data], { type: 'application/json; charset=utf-8' })
   }
   const magic = format === 'pdf' ? '%PDF-' : 'PK\x03\x04'
   if (data.byteLength <= magic.length) return

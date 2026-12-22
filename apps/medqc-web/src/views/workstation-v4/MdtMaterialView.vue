@@ -2,15 +2,32 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Modal as AModal } from 'ant-design-vue'
 import MqIcon from '@/components/icons/MqIcon.vue'
-import type { MdtBlock, MdtDraft, PanoramaCaseRef } from '@/services/mdt-material-service'
+import type { MdtBlock, MdtDraft, MdtVersion, PanoramaCaseRef } from '@/services/mdt-material-service'
 import { formatPaddedQcTaskDateTime } from './utils/qcTaskTime'
 import MdtMaterialBody, { mdtSections, type RawPanelKey } from './components/MdtMaterialBody.vue'
 import MdtReviewPanel from './components/MdtReviewPanel.vue'
 import { useMdtExport } from './components/useMdtExport'
 import { useMdtReview } from './components/useMdtReview'
 
-const props = defineProps<{ caseRef: PanoramaCaseRef; materialId: string }>()
-const emit = defineEmits<{ back: []; regenerate: [draft: MdtDraft, hint: string] }>()
+const props = withDefaults(
+  defineProps<{
+    caseRef: PanoramaCaseRef
+    materialId: string
+    embedded?: boolean
+    versions?: MdtVersion[]
+  }>(),
+  {
+    embedded: false,
+    versions: () => [],
+  },
+)
+const emit = defineEmits<{
+  back: []
+  regenerate: [draft: MdtDraft, hint: string]
+  reconfigure: []
+  'select-version': [materialId: string]
+  'draft-change': [draft: MdtDraft | undefined]
+}>()
 const review = useMdtReview(props)
 const {
   draft,
@@ -42,9 +59,18 @@ const {
   readEvidence,
   readComparison,
 } = review
-const { withAiAppendix, exporting, exportFailure, copied, exportReason, exportDisabled, runExport } =
-  useMdtExport(props, review)
-const exportLabels = { text: '复制纯文本', docx: 'Word', pdf: 'PDF' } as const
+const {
+  withAiAppendix,
+  exporting,
+  exportFailure,
+  copied,
+  copiedSectionLabel,
+  exportReason,
+  exportDisabled,
+  runExport,
+  copySection,
+} = useMdtExport(props, review)
+const exportLabels = { text: '复制纯文本', docx: 'Word', pdf: 'PDF', json: 'JSON' } as const
 const UNIFIED_NOTICE = 'AI 根据现有病历资料整理，仅供 MDT 讨论参考，请结合原始资料审核确认。'
 const declaration = computed(() => {
   const d = draft.value
@@ -327,6 +353,7 @@ async function toggleSide(name: 'contents' | 'panel') {
   else nav.value?.querySelector<HTMLButtonElement>('[aria-current]')?.focus()
 }
 watch(draft, (d) => {
+  emit('draft-change', d)
   if (!d) {
     side.value = undefined
     active.value = '1'
@@ -395,8 +422,12 @@ function cancel() {
 </script>
 
 <template>
-  <main class="mq-page review-page">
+  <main
+    class="mq-page review-page"
+    :class="{ 'review-page--embedded': embedded }"
+  >
     <header
+      v-if="!embedded"
       ref="headerEl"
       class="mq-page-head review-top-bar"
     >
@@ -498,7 +529,94 @@ function cancel() {
       </button>
     </div>
     <template v-else-if="draft">
+      <!-- 嵌入式工作台精简纸面顶条 -->
       <div
+        v-if="embedded"
+        class="embedded-paper-bar"
+        data-testid="mdt-embedded-toolbar"
+      >
+        <div class="embedded-paper-bar__left">
+          <span
+            class="embedded-save-dot"
+            :class="{
+              'is-locked': draft.status !== 'draft',
+              'is-dirty': draft.status === 'draft' && opinionDirty,
+            }"
+            role="status"
+          >
+            {{
+              draft.status === 'reviewed'
+                ? `已审核锁定 · V${draft.version} (r${draft.revision}) · 非电子签名`
+                : draft.status === 'archived'
+                  ? `已归档 · V${draft.version}`
+                  : opinionDirty
+                    ? `草稿 V${draft.version} (r${draft.revision}) · 第 6 部分有未保存意见`
+                    : `草稿已同步 · V${draft.version} (r${draft.revision})`
+            }}
+          </span>
+          <select
+            v-if="versions.length > 1"
+            class="embedded-ver-select"
+            aria-label="切换 MDT 版本"
+            :value="draft.material_id"
+            @change="emit('select-version', ($event.target as HTMLSelectElement).value)"
+          >
+            <option
+              v-for="v in versions"
+              :key="v.material_id"
+              :value="v.material_id"
+            >
+              V{{ v.version }} · {{ v.status === 'reviewed' ? '已审核' : v.status === 'archived' ? '已归档' : '草稿' }}
+            </option>
+          </select>
+        </div>
+        <div class="embedded-paper-bar__right">
+          <button
+            v-if="canRegenerate"
+            type="button"
+            class="embedded-bar-btn"
+            :disabled="busy || conflict"
+            data-testid="mdt-reconfigure-btn"
+            @click="emit('reconfigure')"
+          >
+            重新配置
+          </button>
+          <button
+            v-for="(label, format) in exportLabels"
+            :key="format"
+            type="button"
+            class="embedded-bar-btn"
+            :data-testid="`mdt-export-${format}`"
+            :disabled="exportDisabled"
+            :aria-busy="exporting?.format === format"
+            @click="runExport(format)"
+          >
+            {{ label }}
+          </button>
+          <button
+            v-if="draft.status === 'draft'"
+            type="button"
+            class="embedded-bar-btn embedded-bar-btn--primary"
+            data-testid="mdt-sign-btn"
+            :disabled="busy || !!signReason"
+            @click="dialog = 'sign'"
+          >
+            {{ signLabel }}
+          </button>
+          <button
+            v-else-if="canArchive"
+            type="button"
+            class="embedded-bar-btn"
+            :disabled="busy"
+            @click="dialog = 'archive'"
+          >
+            归档材料
+          </button>
+        </div>
+      </div>
+
+      <div
+        v-if="!embedded"
         class="mq-card unified-notice-banner"
         role="note"
         data-testid="mdt-unified-notice"
@@ -507,7 +625,7 @@ function cancel() {
       </div>
 
       <div
-        v-if="showStickyIdentity"
+        v-if="!embedded && showStickyIdentity"
         ref="stickyBarEl"
         class="review-sticky-bar"
         role="region"
@@ -587,6 +705,7 @@ function cancel() {
       </div>
 
       <section
+        v-if="!embedded"
         class="mq-card review-hero"
         aria-label="当前病例"
       >
@@ -655,7 +774,10 @@ function cancel() {
         </dl>
       </section>
 
-      <div class="review-meta-bar">
+      <div
+        v-if="!embedded"
+        class="review-meta-bar"
+      >
         <div class="review-meta">
           <span>{{ declaration }} · 仅限本次会诊讨论</span>
           <strong v-if="draft.source_outdated">病历已有更新，本版材料保持不变。</strong>
@@ -689,10 +811,31 @@ function cancel() {
             role="alert"
           >{{ exportFailure }}</strong>
           <span
-            v-else-if="exporting || copied"
+            v-else-if="exporting || copied || copiedSectionLabel"
             role="status"
-          >{{ exporting ? '正在准备' + exportLabels[exporting.format] + '…' : '纯文本已复制。' }}</span>
+          >{{
+            exporting
+              ? '正在准备' + exportLabels[exporting.format] + '…'
+              : copiedSectionLabel
+                ? `已复制「${copiedSectionLabel}」。`
+                : '纯文本已复制。'
+          }}</span>
         </div>
+      </div>
+
+      <div
+        v-if="embedded && (exportFailure || exporting || copied || copiedSectionLabel)"
+        class="embedded-feedback-strip"
+        role="status"
+      >
+        <strong v-if="exportFailure">{{ exportFailure }}</strong>
+        <span v-else>{{
+          exporting
+            ? '正在准备 ' + exportLabels[exporting.format] + '…'
+            : copiedSectionLabel
+              ? `已复制「${copiedSectionLabel}」（同源已审核内容 · 非电子签名）。`
+              : '纯文本已复制。'
+        }}</span>
       </div>
 
       <div
@@ -711,6 +854,7 @@ function cancel() {
       </div>
 
       <div
+        v-if="!embedded"
         ref="switcher"
         class="review-switch"
         :class="{ 'is-superseded': showStickyIdentity }"
@@ -735,12 +879,14 @@ function cancel() {
       <div
         class="review-layout"
         :class="{
-          'review-layout--dir-collapsed': directoryCollapsed,
-          'review-layout--sticky-active': showStickyIdentity,
+          'review-layout--embedded': embedded,
+          'review-layout--dir-collapsed': !embedded && directoryCollapsed,
+          'review-layout--sticky-active': !embedded && showStickyIdentity,
         }"
         @keydown.esc="closeSide"
       >
         <nav
+          v-if="!embedded"
           ref="nav"
           class="mq-card review-directory"
           aria-label="材料目录"
@@ -785,32 +931,49 @@ function cancel() {
           </template>
         </nav>
 
-        <MdtMaterialBody
-          ref="body"
-          :draft="draft"
-          :readonly="!editable"
-          :busy="busy"
-          :conflict="conflict"
-          :can-evidence="canEvidence"
-          :opinion-text="opinionText"
-          @edit="edit"
-          @update:opinion-text="setOpinionText"
-          @save-opinion="saveOpinion"
-          @evidence="openEvidence"
-          @adopt="regenerate"
-        />
+        <div :class="embedded ? 'embedded-desk' : 'standalone-desk'">
+          <p
+            v-if="embedded"
+            class="embedded-paper-notice"
+            data-testid="mdt-unified-notice"
+          >
+            {{ UNIFIED_NOTICE }}
+          </p>
+          <MdtMaterialBody
+            ref="body"
+            :draft="draft"
+            :readonly="!editable"
+            :busy="busy"
+            :conflict="conflict"
+            :can-evidence="canEvidence"
+            :opinion-text="opinionText"
+            :can-copy-section="!exportDisabled"
+            @edit="edit"
+            @update:opinion-text="setOpinionText"
+            @save-opinion="saveOpinion"
+            @evidence="openEvidence"
+            @adopt="regenerate"
+            @copy-section="copySection"
+          />
+        </div>
 
         <MdtReviewPanel
           ref="panel"
           :class="{ 'side-open': side === 'panel' }"
           :draft="draft"
           :sections="sections"
+          :active-section="active"
           :active-block-id="activeBlockId"
           :sign-reason="signReason"
+          :sign-label="signLabel"
+          :busy="busy"
+          :opinion-dirty="opinionDirty"
+          :embedded="embedded"
           :can-compare="!!canCompare"
           :comparison="comparison"
           @locate="locate"
           @compare="readComparison"
+          @sign="dialog = 'sign'"
         />
       </div>
 
