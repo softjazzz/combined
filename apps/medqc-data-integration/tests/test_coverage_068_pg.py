@@ -339,3 +339,144 @@ def test_invalidate(databases, change):
     sql(cd, D.read_text(encoding="utf8"))
     assert not sql(cd, VIEW)
     assert sql(cd, "select count(*) from sync_delivery.coverage_068_history") == [(2,)]
+
+
+# 与业务侧共用同一次正式发行上下文，消费器仅接收场景号。
+CASES = [
+    "A",
+    "B",
+    "C",
+    "D",
+    "E",
+    "F",
+    "G",
+    "H",
+    "G01",
+    "G02",
+    "G03",
+    "G04",
+    "G05",
+    "G06",
+    "G07",
+    "G08",
+    "G09",
+    "G09end",
+    "G10",
+    "null",
+    "string",
+    "number",
+    "float",
+    "filtered",
+    "cursor",
+]
+
+
+def run_r2(settings, case, consume=None):
+    from copy import deepcopy
+
+    from medqc_ingest.coverage_068 import verify_digest
+
+    snaps = setup(settings)
+    daily, senior, clinical = snaps[WEB[1]], snaps[WEB[2]], snaps[CLIN]
+    snaps[WEB[0]]["records"][0]["record_content"] = "病情平稳，今日出院。"
+    daily["records"][0]["record_content"] = "今日一般情况平稳，继续观察。"
+    row = senior["records"][0]
+    row["recordcontent"] = "上级医师查房，继续观察。"
+    if case == "C":
+        row["recordcontent"] = "上级医师查房，明确同意患者今日出院。"
+    row["submitdatetime"] = "2026-12-20 08:30:00"
+    clocks = senior["events"]
+    clocks["NOTE"] = "2026-12-20T08:30:00+08:00"
+    if case == "G02":
+        clocks["NOTE"] = "2026-12-19T10:00:00+08:00"
+        row["submitdatetime"] = "2026-12-21 00:05:00"
+    if case == "G03":
+        row["submitdatetime"] = "2026-12-22 15:00:00"
+    if case == "G04":
+        clocks["NOTE"] = "2026-12-18T23:59:59+08:00"
+    if case == "G05":
+        del senior["events"]
+    if case == "G06":
+        clocks["NOTE"] = None
+    if case == "G08":
+        clocks["NOTE"] = [clocks["NOTE"], "2026-12-19T11:00:00+08:00"]
+    if case == "G09":
+        clocks["NOTE"] = "2026-12-20T00:00:00+08:00"
+    if case == "G09end":
+        clocks["NOTE"] = "2026-12-21T00:00:00+08:00"
+    if case == "E":
+        del clinical["records"]
+    if case == "F":
+        clinical["records"] = {}
+    if case == "G":
+        clinical["total"] = False
+    if case == "H":
+        clinical.update(records=[{}], total=1)
+    if case in {"null", "string", "number"}:
+        clinical["records"] = {"null": None, "string": "", "number": 0}[case]
+    if case == "float":
+        clinical["total"] = 0.0
+    if case == "filtered":
+        clinical["filtered"] = False
+    if case == "cursor":
+        del clinical["next"]
+    source(settings, snaps)
+    batches = collect(settings, DAY)
+    run = f"R2-{case}-{uuid4().hex}"
+    cd = settings[1]
+    if case == "A":
+        assert not sql(cd, VIEW)
+        if consume:
+            consume(case)
+        return
+    if case in ("D", "G07"):
+        with issue(settings, DAY, batches, run + "-old") as old:
+            assert old["eligible"]
+        if case == "D":
+            daily["records"].append(dict(daily["records"][0], document_id="LATE"))
+            daily["events"]["LATE"] = daily["events"]["NOTE"]
+            daily["total"] = 2
+        else:
+            clocks["NOTE"] = "2026-12-19T09:10:00+08:00"
+        source(settings, snaps)
+        assert not sql(cd, VIEW)
+        if case == "G07":
+            with issue(settings, DAY, batches, run + "-stale") as stale:
+                assert not stale["eligible"]
+            batches = collect(settings, DAY)
+    with issue(settings, DAY, batches, run) as p:
+        assert p["eligible"] == (case in ("B", "C", "G01", "G02", "G03", "G07", "G09", "G10")), p
+        assert sql(cd, VIEW) == [(p["proof_id"], digest(p), p)]
+        verify_digest(p, digest(p))
+        if p["eligible"]:
+            item = p["sources"][WEB[2]]["rows"][0]
+            assert item["event_time"] == clocks["NOTE"]
+            assert item["submit_datetime"].replace("T", " ") == row["submitdatetime"]
+            if case == "G07":
+                before = old["sources"][WEB[2]]["rows"][0]
+                assert item["event_sha256"] != before["event_sha256"]
+                assert item["target_key_hash"] == before["target_key_hash"]
+                assert old["input_sha256"] != p["input_sha256"]
+            if case == "G10":
+                bad = deepcopy(p)
+                bad["sources"][WEB[2]]["rows"][0]["event_time"] = "2026-12-20T09:00:00+08:00"
+                for checksum, reason in [
+                    (digest(p), "proof_digest"),
+                    (digest(bad), "event_digest"),
+                ]:
+                    with pytest.raises(ValueError, match=reason):
+                        verify_digest(bad, checksum)
+        else:
+            assert p["reasons"]
+        if os.getenv("COV_OUTPUT"):
+            (Path(os.environ["COV_OUTPUT"]) / f"R2-{case}.json").write_text(
+                json.dumps({"proof": p, "proof_sha256": digest(p)}), encoding="utf8"
+            )
+        if consume:
+            consume(case)
+    assert not sql(cd, VIEW)
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_round_and_clinical(databases, case):
+    run_r2(databases[0], case)

@@ -86,7 +86,12 @@ def collect(settings, day, observations=None):
         snapshots = dict(c.fetchall())
     for src in (*WEB, CLIN):
         snap = snapshots.get(src)
-        if src == CLIN or not snap or snap.get("error"):
+        if (
+            src == CLIN
+            or not isinstance(snap, dict)
+            or not isinstance(snap.get("records"), list)
+            or "error" in snap
+        ):
             continue
         spec = specs[src]
         adapter = ClosedSource(spec, snap["records"], day)
@@ -137,6 +142,11 @@ def reconcile(i, c, spec, identity, day, snap, batch, info):
             for r in records
         )
     )
+    if name == WEB[2] and (
+        not isinstance(snap.get("events"), dict)
+        or set(snap["events"]) != {r.payload["documentid"] for r in records}
+    ):
+        fail("event_set")
     if len(expected) != len(records):
         fail("duplicate_key")
     if fetch(
@@ -320,25 +330,39 @@ def reconcile(i, c, spec, identity, day, snap, batch, info):
                 fail("anchor")
         else:
             # 查房业务时间仅采用试验源按完整键提供的事件时间，不把提交时间当作业务日期。
-            event = snap["events"].get(row["document_id"])
+            clocks = snap.get("events")
+            event = clocks.get(row["document_id"]) if isinstance(clocks, dict) else None
+            try:
+                moment = datetime.fromisoformat(event) if isinstance(event, str) else None
+            except ValueError:
+                moment = None
             if (
-                not event
-                or datetime.fromisoformat(event).utcoffset() != timedelta(hours=8)
-                or not bounds(day)[0] <= datetime.fromisoformat(event) < bounds(day)[1]
+                moment is None
+                or moment.utcoffset() != timedelta(hours=8)
+                or moment.isoformat() != event
             ):
+                fail("event_conflict" if isinstance(event, list) else "event_missing_or_invalid")
+                continue
+            if not bounds(day)[0] <= moment < bounds(day)[1]:
                 fail("event_window")
-            if name == WEB[1] and (
-                not event
-                or row.get("record_datetime") != datetime.fromisoformat(event).replace(tzinfo=None)
-            ):
+                continue
+            if name == WEB[1] and row.get("record_datetime") != moment.replace(tzinfo=None):
                 fail("event_clock")
         normalized = {x: v.isoformat() if hasattr(v, "isoformat") else v for x, v in row.items()}
         if target.get(k) != normalized:
             fail("target_drift")
             continue
-        info["rows"].append(
-            {"target_key_hash": k, "generation": g, "row_sha256": digest(target[k])}
-        )
+        evidence = {"target_key_hash": k, "generation": g, "row_sha256": digest(target[k])}
+        if name == WEB[2]:
+            evidence.update(
+                event_time=event,
+                event_source="isolated.closed_source.events",
+                event_semantic="senior_round",
+                submit_datetime=target[k].get("submit_datetime"),
+                time_status="verified",
+            )
+            evidence["event_sha256"] = digest(evidence)
+        info["rows"].append(evidence)
     info["rows"].sort(key=lambda r: r["target_key_hash"])
     info["published_sha256"] = digest(info["rows"])
 
@@ -362,8 +386,11 @@ def evaluate(i, c, identity, day, batches, run_id):
     if len(snapshots.get(WEB[0], {}).get("records", [])) != 1:
         errors.append("anchor_count")
     for name in (*WEB, CLIN):
-        s = snapshots.get(name, {})
-        rows = s.get("records", [])
+        s = snapshots.get(name)
+        if not isinstance(s, dict):
+            s = {}
+        valid_array = isinstance(s.get("records"), list)
+        rows = s["records"] if valid_array else []
         query = {
             "parameter": day,
             "start": s.get("start", ""),
@@ -372,18 +399,24 @@ def evaluate(i, c, identity, day, batches, run_id):
             "observation": "not_queried"
             if not s
             else "failed"
-            if s.get("error")
+            if "error" in s
             else "rows"
             if rows
             else "empty",
             "ended": bool(s)
-            and not s.get("error")
+            and "error" not in s
             and (name == CLIN or bool(batches.get(name, [None, False])[1])),
-            "page_complete": s.get("total") == len(rows) and s.get("next") is None and "next" in s,
+            "page_complete": valid_array
+            and type(s.get("total")) is int
+            and s["total"] == len(rows)
+            and s.get("next") is None
+            and "next" in s,
             "final": s.get("seal") == "closed-case-v1",
         }
-        if not s:
+        if not valid_array or not query["page_complete"]:
             query["ended"] = False
+            if s and not valid_array:
+                query["observation"] = "failed"
         query["ended"] = bool(query["ended"])
         info = {
             "keys_sha256": digest([]),
@@ -402,7 +435,7 @@ def evaluate(i, c, identity, day, batches, run_id):
         fail = info["reasons"].append
         if not s:
             fail("not_queried")
-        elif s.get("error"):
+        elif "error" in s:
             info["unresolved"]["failed"] += 1
             fail("query_failed")
         else:
@@ -417,15 +450,19 @@ def evaluate(i, c, identity, day, batches, run_id):
                 fail("pagination")
             if not query["final"]:
                 fail("finality_unknown")
-            if s.get("filtered") != 0:
+            if type(s.get("filtered")) is not int or s["filtered"] != 0:
                 fail("filtered")
+            if not valid_array:
+                fail("records_invalid")
             if s.get("outcomes") != []:
                 fail("unresolved")
-                for state in s.get("outcomes", []):
+                for state in s["outcomes"] if isinstance(s.get("outcomes"), list) else []:
                     info["unresolved"][state if state in KINDS else "conflict"] += 1
             if name == CLIN:
                 if rows:
                     fail("clinical_standard_ownership_unproven")
+                if s.get("events", {}) != {}:
+                    fail("clinical_event_mismatch")
                 if s.get("bindings") != [identity]:
                     fail("binding")
                 info["versions"] = {
@@ -436,7 +473,7 @@ def evaluate(i, c, identity, day, batches, run_id):
                 reconcile(i, c, specs[name], identity, day, s, batches.get(name), info)
         errors.extend(name + ":" + e for e in info["reasons"])
     return {
-        "protocol": "cdm-coverage-068-v1",
+        "protocol": "cdm-coverage-068-v2",
         "rule_id": "LX0609-08-02-02",
         "environment": "isolated",
         "proof_id": str(uuid4()),
@@ -458,6 +495,18 @@ def evaluate(i, c, identity, day, batches, run_id):
         "eligible": not errors,
         "reasons": sorted(set(errors)),
     }
+
+
+def verify_digest(payload, expected):
+    """复算历史行及其查房事件链，不接受只改时间或只改外层摘要。"""
+    if digest(payload) != expected or payload["protocol"] != "cdm-coverage-068-v2":
+        raise ValueError("proof_digest")
+    senior = payload["sources"][WEB[2]]
+    for row in senior["rows"]:
+        if row.get("event_sha256") != digest({k: v for k, v in row.items() if k != "event_sha256"}):
+            raise ValueError("event_digest")
+    if payload["eligible"] and senior["published_sha256"] != digest(senior["rows"]):
+        raise ValueError("published_digest")
 
 
 @contextmanager
@@ -513,5 +562,13 @@ def issue(settings, day, batches, run_id):
         )
         if not w.rowcount:
             raise ValueError("run_already_recorded")
+        w.execute(
+            "select payload,proof_sha256 from sync_delivery.coverage_068_history where run_id=%s",
+            (run_id,),
+        )
+        stored, checksum = w.fetchone()
+        verify_digest(stored, checksum)
+        if stored != proof:
+            raise ValueError("proof_drift")
         writer.commit()
         yield proof
