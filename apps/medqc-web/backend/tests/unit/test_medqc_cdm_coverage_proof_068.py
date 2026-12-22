@@ -211,6 +211,15 @@ def _build_matching_publication(
     }
 
 
+def _format_shanghai_iso_seconds(value: Any) -> str | None:
+    if value is None:
+        return None
+    dt = proof_mod._parse_shanghai_naive_datetime(value)
+    if dt is None:
+        return None
+    return dt.replace(microsecond=0, tzinfo=SH).isoformat()
+
+
 def _build_sync_payload(
     tables: Mapping[str, list[dict[str, Any]]],
     *,
@@ -233,7 +242,9 @@ def _build_sync_payload(
     activation: int = 1,
     generation: int = 1,
     run_id: str = "joint-run-001",
+    input_sha256: str = INPUT_SHA256,
     proof_id: str | None = None,
+    senior_event_times: Mapping[str, str | None] | None = None,
 ) -> tuple[str, str, dict[str, Any]]:
     pid = proof_id or str(uuid4())
     ident_obj = {
@@ -242,6 +253,9 @@ def _build_sync_payload(
         "visit_id": identity[2],
     }
     discharge_day = datetime.fromisoformat(discharge_at).astimezone(SH).date().isoformat()
+    effective_status = status
+    effective_eligible = eligible
+    effective_reasons = list(reasons or [])
     sources: dict[str, Any] = {}
     for interface, table in (
         ("web.discharge_record", "discharge_record"),
@@ -250,16 +264,47 @@ def _build_sync_payload(
     ):
         key_cols = pub_mod.KEYS[table]["keys"]
         row_items: list[dict[str, Any]] = []
+        source_reasons: list[str] = []
         for row in tables.get(table) or []:
             json_row = _canonical_json_row(row)
             tkh = pub_mod.target_hash({k: json_row[k] for k in key_cols})
-            row_items.append(
-                {
+            if interface == "web.senior_course_record" and protocol == proof_mod.PROTOCOL_068_V2:
+                doc_id = str(row.get("document_id") or "")
+                if senior_event_times is not None and doc_id in senior_event_times:
+                    ev_str = senior_event_times[doc_id]
+                else:
+                    # 严禁从 submit_datetime 伪造查房事件时间；仅在显式 record_time/record_datetime 存在时推导
+                    explicit_raw = row.get("record_time") or row.get("record_datetime")
+                    ev_str = _format_shanghai_iso_seconds(explicit_raw)
+                sub_raw = row.get("submit_datetime")
+                sub_str = _format_shanghai_iso_seconds(sub_raw) if sub_raw is not None else None
+                if ev_str is None:
+                    source_reasons.append("event_time_missing")
+                    if effective_status == "complete":
+                        effective_status = "partial"
+                    effective_eligible = False
+                    if "web.senior_course_record:event_time_missing" not in effective_reasons:
+                        effective_reasons.append("web.senior_course_record:event_time_missing")
+                row_body = {
                     "target_key_hash": tkh,
                     "generation": generation,
                     "row_sha256": pub_mod.target_hash(json_row),
+                    "event_time": ev_str,
+                    "event_source": proof_mod.SENIOR_EVENT_SOURCE_V2,
+                    "event_semantic": proof_mod.SENIOR_EVENT_SEMANTIC_V2,
+                    "submit_datetime": sub_str,
+                    "time_status": proof_mod.SENIOR_TIME_STATUS_VERIFIED if ev_str is not None else "missing",
                 }
-            )
+                row_body["event_sha256"] = pub_mod.target_hash(row_body)
+                row_items.append(row_body)
+            else:
+                row_items.append(
+                    {
+                        "target_key_hash": tkh,
+                        "generation": generation,
+                        "row_sha256": pub_mod.target_hash(json_row),
+                    }
+                )
         row_items.sort(key=lambda item: item["target_key_hash"])
         sources[interface] = {
             "keys_sha256": pub_mod.target_hash([r["target_key_hash"] for r in row_items]),
@@ -268,7 +313,7 @@ def _build_sync_payload(
             "raw": len(row_items),
             "published": len(row_items),
             "excluded": 0,
-            "reasons": [],
+            "reasons": source_reasons,
             "query": {
                 "parameter": discharge_day,
                 "start": window_start,
@@ -343,11 +388,11 @@ def _build_sync_payload(
         "generated_at": generated_at,
         "as_of": as_of,
         "expires_at": expires_at,
-        "input_sha256": INPUT_SHA256,
+        "input_sha256": input_sha256,
         "identity": ident_obj,
-        "status": status,
-        "eligible": eligible,
-        "reasons": list(reasons or []),
+        "status": effective_status,
+        "eligible": effective_eligible,
+        "reasons": effective_reasons,
         "sources": sources,
     }
     return pid, pub_mod.target_hash(payload), payload
@@ -1431,3 +1476,532 @@ async def test_s30_permission_denied_duplicate_rows_and_query_error_fail_closed(
         canonical, _, _ = await _run_068_with_frozen_state(state, _llm_not_found(2))
         assert canonical["status"] == "data_gap"
         assert canonical["reason_code"] == "source_readiness_unproven"
+
+
+# =============================================================================
+# R2 新增永久回归（场景 31-40）：查房权威时间保护、v2 契约升级、正式取材与缓存失效
+# =============================================================================
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_s31_v1_proof_rejected_for_new_negative_verdicts() -> None:
+    """31 旧版 cdm-coverage-068-v1 证明（含实时读取与历史冻结快照）均不得解锁新的负向判定。"""
+    tables = _build_default_tables()
+    pid, sha, payload_v1 = _build_sync_payload(tables, protocol=proof_mod.PROTOCOL_068_V1)
+    conn = _FakeProofConnection(
+        tables=tables,
+        proof_rows=[{"proof_id": pid, "proof_sha256": sha, "payload": payload_v1}],
+    )
+    state = _capture_and_freeze_state(tables=tables, conn=conn)
+    proof_rec = state["automatic_material"]["coverage_proof_068"]
+    assert proof_rec["verified"] is False
+    assert proof_rec["reason"] == "proof_protocol_unsupported"
+    assert proof_rec["observed_protocol"] == proof_mod.PROTOCOL_068_V1
+    canonical, _, _ = await _run_068_with_frozen_state(state, _llm_not_found(2))
+    assert canonical["status"] == "data_gap"
+    assert canonical["reason_code"] == "source_readiness_unproven"
+
+    # 即使历史冻结快照携带旧版 v1 verified=True，二次复验仍拒绝用于新的负向 non_compliant 判定
+    pid2, sha2, payload_v2 = _build_sync_payload(tables)
+    conn2 = _FakeProofConnection(
+        tables=tables,
+        proof_rows=[{"proof_id": pid2, "proof_sha256": sha2, "payload": payload_v2}],
+    )
+    frozen_v1 = _capture_and_freeze_state(tables=tables, conn=conn2)
+    frozen_v1["automatic_material"]["coverage_proof_068"]["protocol"] = proof_mod.PROTOCOL_068_V1
+    c_replay, _, _ = await _run_068_with_frozen_state(frozen_v1, _llm_not_found(2))
+    assert c_replay["status"] == "data_gap"
+    assert c_replay["reason_code"] == "source_readiness_unproven"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "submit_dt",
+    ["2026-12-20 08:30:00", "2026-12-21 00:05:00"],
+)
+async def test_s32_codex_time_probe_submit_only_never_non_compliant(submit_dt: str) -> None:
+    """32 Codex 时间反例：上级查房仅有 submit_datetime（窗内或跨日）且无查房事件时间 -> 绝不判 non_compliant。"""
+    tables = _build_default_tables()
+    srow = tables["senior_course_record"][0]
+    srow.pop("record_time")
+    srow["submit_datetime"] = submit_dt
+    pid, sha, payload = _build_sync_payload(tables)
+    conn = _FakeProofConnection(
+        tables=tables,
+        proof_rows=[{"proof_id": pid, "proof_sha256": sha, "payload": payload}],
+    )
+    state = _capture_and_freeze_state(tables=tables, conn=conn)
+    assert state["automatic_material"]["coverage_proof_068"]["verified"] is False
+    # 无权威查房时间时，senior 保留为 undated 候选，送入 LLM 共 2 份文书，最终必为 data_gap
+    canonical, _, _ = await _run_068_with_frozen_state(state, _llm_not_found(2))
+    assert canonical["status"] == "data_gap"
+    assert canonical["reason_code"] == "source_readiness_unproven"
+
+    # 若正文实际含上级同意但无权威查房时间，也绝不借 submit_datetime 放行合规
+    tables_pos = deepcopy(tables)
+    tables_pos["senior_course_record"][0]["record_content"] = "主任医师查房同意患者今日办理出院。"
+    pid_p, sha_p, payload_p = _build_sync_payload(tables_pos)
+    conn_p = _FakeProofConnection(
+        tables=tables_pos,
+        proof_rows=[{"proof_id": pid_p, "proof_sha256": sha_p, "payload": payload_p}],
+    )
+    state_p = _capture_and_freeze_state(tables=tables_pos, conn=conn_p)
+    approve_llm = _ScriptedLLM(
+        [
+            _r4_payload(
+                {"local_doc_id": "doc_01", "opinion": "not_found", "role": "unknown"},
+                {"local_doc_id": "doc_02", "opinion": "approved", "role": "senior", "passage_id": "doc_02:1"},
+            )
+        ]
+    )
+    canonical_p, _, _ = await _run_068_with_frozen_state(state_p, approve_llm)
+    assert canonical_p["status"] == "data_gap"
+    assert canonical_p["reason_code"] == "authoritative_time_missing"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_s33_senior_v2_event_time_tamper_boundary_and_conflict_rejected() -> None:
+    """33 查房事件时间篡改(G10)、格式/来源/状态错误、越界(G04/G09end)、submit 对账不符与显式时间冲突均拒绝。"""
+    tables = _build_default_tables()
+    tables["senior_course_record"][0].pop("record_time")
+    tables["senior_course_record"][0]["submit_datetime"] = "2026-12-20 08:30:00"
+
+    def _mutate_and_check(mutator, expected_reason: str) -> None:
+        pid, _, payload = _build_sync_payload(
+            tables,
+            senior_event_times={"senior-001": "2026-12-20T08:30:00+08:00"},
+        )
+        mutator(payload)
+        sha = pub_mod.target_hash(payload)
+        conn = _FakeProofConnection(
+            tables=tables,
+            proof_rows=[{"proof_id": pid, "proof_sha256": sha, "payload": payload}],
+        )
+        st = _capture_and_freeze_state(tables=tables, conn=conn)
+        assert st["automatic_material"]["coverage_proof_068"]["verified"] is False
+        assert st["automatic_material"]["coverage_proof_068"]["reason"] == expected_reason
+
+    def _rehash_senior(payload: dict[str, Any], **updates: Any) -> None:
+        src = payload["sources"]["web.senior_course_record"]
+        row = src["rows"][0]
+        row.update(updates)
+        body = {k: v for k, v in row.items() if k != "event_sha256"}
+        row["event_sha256"] = pub_mod.target_hash(body)
+        src["published_sha256"] = pub_mod.target_hash(src["rows"])
+
+    # 33a: G10 篡改 event_time 但未重算 event_sha256
+    def _tamper_event_time(p: dict[str, Any]) -> None:
+        src = p["sources"]["web.senior_course_record"]
+        src["rows"][0]["event_time"] = "2026-12-20T09:00:00+08:00"
+        src["published_sha256"] = pub_mod.target_hash(src["rows"])
+
+    _mutate_and_check(_tamper_event_time, "proof_senior_event_digest_mismatch")
+    # 33b: 错误 event_source / event_semantic / time_status
+    _mutate_and_check(lambda p: _rehash_senior(p, event_source="submit_fallback"), "proof_senior_event_source_invalid")
+    _mutate_and_check(lambda p: _rehash_senior(p, event_semantic="document_submit"), "proof_senior_event_semantic_invalid")
+    _mutate_and_check(lambda p: _rehash_senior(p, time_status="unverified"), "proof_senior_time_unverified")
+    # 33c: G04 窗前 1 秒与 G09end 次日零点（半开右端点）
+    _mutate_and_check(lambda p: _rehash_senior(p, event_time="2026-12-18T23:59:59+08:00"), "proof_senior_event_time_out_of_window")
+    _mutate_and_check(lambda p: _rehash_senior(p, event_time="2026-12-21T00:00:00+08:00"), "proof_senior_event_time_out_of_window")
+    # 33d: submit_datetime 对账不符
+    _mutate_and_check(lambda p: _rehash_senior(p, submit_datetime="2026-12-20T09:00:00+08:00"), "proof_senior_submit_time_mismatch")
+
+    # 33e: 行内显式 record_time 与证明 event_time 冲突
+    tables_conflict = _build_default_tables()
+    tables_conflict["senior_course_record"][0]["record_time"] = "2026-12-20 08:30:00"
+    pid_c, sha_c, payload_c = _build_sync_payload(
+        tables_conflict,
+        senior_event_times={"senior-001": "2026-12-19T10:00:00+08:00"},
+    )
+    conn_c = _FakeProofConnection(
+        tables=tables_conflict,
+        proof_rows=[{"proof_id": pid_c, "proof_sha256": sha_c, "payload": payload_c}],
+    )
+    st_c = _capture_and_freeze_state(tables=tables_conflict, conn=conn_c)
+    assert st_c["automatic_material"]["coverage_proof_068"]["verified"] is False
+    assert st_c["automatic_material"]["coverage_proof_068"]["reason"] == "proof_senior_event_time_conflict"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("event_time", "submit_dt"),
+    [
+        ("2026-12-19T10:00:00+08:00", "2026-12-21 00:05:00"),  # G02: 次日凌晨补提交
+        ("2026-12-20T08:30:00+08:00", "2026-12-22 15:00:00"),  # G03: 出院两天后补提交
+    ],
+)
+async def test_s34_scenario_i_in_window_event_time_with_late_submit_works(
+    event_time: str, submit_dt: str
+) -> None:
+    """34 场景 I（G02/G03）：查房发生于窗内、提交跨日 -> 依据权威 event_time 正确纳入窗口。"""
+    # 正向：含明确上级同意 -> compliant（不会因跨日 submit_datetime 被误过滤）
+    tables_pos = _build_default_tables(
+        senior_rows=[
+            {
+                "institute_id": IDENTITY[0],
+                "patient_id": IDENTITY[1],
+                "visit_id": IDENTITY[2],
+                "document_id": "senior-late-submit",
+                "submit_datetime": submit_dt,
+                "record_content": "主任医师查房，明确同意患者今日办理出院。",
+            }
+        ]
+    )
+    pid, sha, payload = _build_sync_payload(
+        tables_pos,
+        senior_event_times={"senior-late-submit": event_time},
+    )
+    conn = _FakeProofConnection(
+        tables=tables_pos,
+        proof_rows=[{"proof_id": pid, "proof_sha256": sha, "payload": payload}],
+    )
+    state_pos = _capture_and_freeze_state(tables=tables_pos, conn=conn)
+    assert state_pos["automatic_material"]["coverage_proof_068"]["verified"] is True
+    approve_llm = _ScriptedLLM(
+        [
+            _r4_payload(
+                {"local_doc_id": "doc_01", "opinion": "not_found", "role": "unknown"},
+                {"local_doc_id": "doc_02", "opinion": "approved", "role": "senior", "passage_id": "doc_02:1"},
+            )
+        ]
+    )
+    c_pos, _, _ = await _run_068_with_frozen_state(state_pos, approve_llm)
+    assert c_pos["status"] == "compliant"
+    assert c_pos["reason_code"] == "requirement_satisfied"
+
+    # 负向：中性查房正文 + 完整 v2 证明 -> non_compliant
+    tables_neg = deepcopy(tables_pos)
+    tables_neg["senior_course_record"][0]["record_content"] = "副主任医师查房，继续抗感染观察。"
+    pid2, sha2, payload2 = _build_sync_payload(
+        tables_neg,
+        senior_event_times={"senior-late-submit": event_time},
+    )
+    conn2 = _FakeProofConnection(
+        tables=tables_neg,
+        proof_rows=[{"proof_id": pid2, "proof_sha256": sha2, "payload": payload2}],
+    )
+    state_neg = _capture_and_freeze_state(tables=tables_neg, conn=conn2)
+    assert state_neg["automatic_material"]["coverage_proof_068"]["verified"] is True
+    c_neg, _, _ = await _run_068_with_frozen_state(state_neg, _llm_not_found(2))
+    assert c_neg["status"] == "non_compliant"
+    assert c_neg["reason_code"] == "requirement_violated"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_s35_scenario_j_out_of_window_round_with_in_window_submit_not_falsely_compliant() -> None:
+    """35 场景 J：查房发生于窗外（12-18）而提交时间落于窗内（12-20）-> 绝不误计入窗内合规。"""
+    tables = _build_default_tables(
+        senior_rows=[
+            {
+                "institute_id": IDENTITY[0],
+                "patient_id": IDENTITY[1],
+                "visit_id": IDENTITY[2],
+                "document_id": "senior-early-round",
+                "record_time": "2026-12-18 10:00:00",
+                "submit_datetime": "2026-12-20 08:30:00",
+                "record_content": "主任医师查房，同意好转后出院。",
+            }
+        ]
+    )
+    # 窗外事件导致上游无法出具窗内完整证明 -> 仅 daily 入窗；绝不得将 12-18 查房误判 compliant
+    conn = _FakeProofConnection(tables=tables, proof_rows=[])
+    state = _capture_and_freeze_state(tables=tables, conn=conn)
+    canonical, _, _ = await _run_068_with_frozen_state(state, _llm_not_found(1))
+    assert canonical["status"] == "data_gap"
+    assert canonical["reason_code"] == "source_readiness_unproven"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_s36_boundary_g09_midnight_inside_window_verified() -> None:
+    """36 边界 G09：event_time=2026-12-20T00:00:00+08:00 严格落于半开窗内 -> verified=True。"""
+    tables = _build_default_tables(
+        senior_rows=[
+            {
+                "institute_id": IDENTITY[0],
+                "patient_id": IDENTITY[1],
+                "visit_id": IDENTITY[2],
+                "document_id": "senior-midnight",
+                "submit_datetime": "2026-12-20 08:30:00",
+                "record_content": "副主任医师查房，继续观察。",
+            }
+        ]
+    )
+    pid, sha, payload = _build_sync_payload(
+        tables,
+        senior_event_times={"senior-midnight": "2026-12-20T00:00:00+08:00"},
+    )
+    conn = _FakeProofConnection(
+        tables=tables,
+        proof_rows=[{"proof_id": pid, "proof_sha256": sha, "payload": payload}],
+    )
+    state = _capture_and_freeze_state(tables=tables, conn=conn)
+    assert state["automatic_material"]["coverage_proof_068"]["verified"] is True
+    canonical, _, _ = await _run_068_with_frozen_state(state, _llm_not_found(2))
+    assert canonical["status"] == "non_compliant"
+    assert canonical["reason_code"] == "requirement_violated"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_s37_g07_time_only_revision_invalidates_snapshot_hash_and_cache() -> None:
+    """37 G07：正文不变仅查房 event_time 修订 -> event_sha256/input_sha256 变化，必然失效旧缓存。"""
+    tables = _build_default_tables(
+        senior_rows=[
+            {
+                "institute_id": IDENTITY[0],
+                "patient_id": IDENTITY[1],
+                "visit_id": IDENTITY[2],
+                "document_id": "senior-g07",
+                "submit_datetime": "2026-12-20 08:30:00",
+                "record_content": "副主任医师查房，继续观察。",
+            }
+        ]
+    )
+    pid1, sha1, payload1 = _build_sync_payload(
+        tables,
+        run_id="r2-g07-old",
+        input_sha256="1" * 64,
+        senior_event_times={"senior-g07": "2026-12-20T08:30:00+08:00"},
+    )
+    pid2, sha2, payload2 = _build_sync_payload(
+        tables,
+        run_id="r2-g07-new",
+        input_sha256="2" * 64,
+        senior_event_times={"senior-g07": "2026-12-19T09:10:00+08:00"},
+    )
+    state1 = _capture_and_freeze_state(
+        tables=tables,
+        conn=_FakeProofConnection(tables=tables, proof_rows=[{"proof_id": pid1, "proof_sha256": sha1, "payload": payload1}]),
+    )
+    state2 = _capture_and_freeze_state(
+        tables=tables,
+        conn=_FakeProofConnection(tables=tables, proof_rows=[{"proof_id": pid2, "proof_sha256": sha2, "payload": payload2}]),
+    )
+    ref1 = proof_mod.coverage_proof_068_scope_ref(state1["automatic_material"])
+    ref2 = proof_mod.coverage_proof_068_scope_ref(state2["automatic_material"])
+    assert ref1 is not None and ref2 is not None
+    assert ref1["senior_events_sha256"] != ref2["senior_events_sha256"]
+    assert ref1["input_sha256"] != ref2["input_sha256"]
+
+    rec = {
+        "id": "REC-G07",
+        "document_type": "discharge_record",
+        "content": "同份正文",
+        "institute_id": IDENTITY[0],
+        "patient_id": IDENTITY[1],
+        "visit_id": IDENTITY[2],
+        "source_schema": "cdm",
+    }
+    with snapshot_mod.activate(state1):
+        rh1 = build_record_snapshot_hash(rec)
+    with snapshot_mod.activate(state2):
+        rh2 = build_record_snapshot_hash(rec)
+    assert rh1 != rh2
+    _, _, ses1 = await _run_068_with_frozen_state(state1, _llm_not_found(2))
+    _, _, ses2 = await _run_068_with_frozen_state(state2, _llm_not_found(2))
+    assert ses1.snapshot.snapshot_hash != ses2.snapshot.snapshot_hash
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reason_code",
+    [
+        "clinical.public.daily_course_record:records_missing",
+        "clinical.public.daily_course_record:records_not_list",
+        "clinical.public.daily_course_record:total_bool",
+        "clinical.public.daily_course_record:nonempty_unverified",
+    ],
+)
+async def test_s38_sync_r2_illegal_empty_clinical_payloads_rejected(reason_code: str) -> None:
+    """38 同步端 #233 R2 非法 Clinical 空响应（E/F/G/H）-> 上游 eligible=False，消费端一律保持 data_gap。"""
+    tables = _build_default_tables()
+    pid, sha, payload = _build_sync_payload(
+        tables,
+        status="partial",
+        eligible=False,
+        reasons=[reason_code],
+    )
+    conn = _FakeProofConnection(
+        tables=tables,
+        proof_rows=[{"proof_id": pid, "proof_sha256": sha, "payload": payload}],
+    )
+    state = _capture_and_freeze_state(tables=tables, conn=conn)
+    assert state["automatic_material"]["coverage_proof_068"]["verified"] is False
+    canonical, _, _ = await _run_068_with_frozen_state(state, _llm_not_found(2))
+    assert canonical["status"] == "data_gap"
+    assert canonical["reason_code"] == "source_readiness_unproven"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_s39_formal_case_material_capture_entrypoint_invokes_proof_and_roundtrips() -> None:
+    """39 正式 case_material_capture.capture() 入口调用 read_coverage_proof_068、冻结并往返生效。"""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from app.services import case_material_capture as capture_mod
+    from app.services.bundles import assembly, current_view
+
+    tables = _build_default_tables(
+        senior_rows=[
+            {
+                "institute_id": IDENTITY[0],
+                "patient_id": IDENTITY[1],
+                "visit_id": IDENTITY[2],
+                "document_id": "senior-cap-01",
+                "submit_datetime": "2026-12-20 08:30:00",
+                "record_content": "副主任医师查房，继续抗感染观察。",
+            }
+        ]
+    )
+    pid, sha, payload = _build_sync_payload(
+        tables,
+        senior_event_times={"senior-cap-01": "2026-12-20T08:30:00+08:00"},
+    )
+    fake_conn = _FakeProofConnection(
+        tables=tables,
+        proof_rows=[{"proof_id": pid, "proof_sha256": sha, "payload": payload}],
+    )
+    pub = _build_matching_publication(tables)
+
+    class _TxConn:
+        def __init__(self, inner: _FakeProofConnection) -> None:
+            self._inner = inner
+
+        def execution_options(self, **_kw: Any) -> "_TxConn":
+            return self
+
+        @contextmanager
+        def begin(self):
+            yield self
+
+        def exec_driver_sql(self, _sql: str) -> None:
+            return None
+
+        def begin_nested(self):
+            return self._inner.begin_nested()
+
+        def execute(self, stmt: Any, params: Mapping[str, Any] | None = None):
+            sql = str(stmt)
+            if 'FROM "cdm".' in sql or "FROM cdm." in sql:
+                for tname in tables:
+                    if f'"{tname}"' in sql or f"cdm.{tname} " in sql or sql.endswith(f"cdm.{tname}"):
+                        if "to_jsonb(t)" not in sql:
+                            return _FakeResult(deepcopy(tables.get(tname, [])))
+            return self._inner.execute(stmt, params)
+
+    class _FakePool:
+        pass
+
+    class _FakeEngine:
+        pool = _FakePool()
+
+        @contextmanager
+        def connect(self):
+            yield _TxConn(fake_conn)
+
+    class _FakeInspector:
+        def has_table(self, table: str, schema: str | None = None) -> bool:
+            return table in tables
+
+        def get_columns(self, table: str, schema: str | None = None) -> list[dict[str, str]]:
+            rows = tables.get(table) or []
+            cols = tuple(rows[0].keys()) if rows else ("institute_id", "patient_id", "visit_id", "record_content")
+            return [{"name": c} for c in cols]
+
+    called = {"proof": 0}
+    real_read_proof = proof_mod.read_coverage_proof_068
+
+    def _spy_read_proof(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        called["proof"] += 1
+        kwargs.setdefault("now", DEFAULT_NOW)
+        return real_read_proof(*args, **kwargs)
+
+    fake_report = {
+        "ok": True,
+        "read_only": True,
+        "account_read_only": True,
+        "schema": "cdm",
+        "dependencies": [
+            {"table": t, "required": True, "status": "structure_ready", "missing_columns": []}
+            for t in tables
+        ],
+    }
+
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(
+        os.environ, {"QC_CASE_MATERIAL_DIR": tmp}
+    ), patch.object(
+        capture_mod, "_capture_source", return_value=(_FakeEngine(), "cdm", False)
+    ), patch.object(
+        capture_mod.clinical, "configured", return_value=True
+    ), patch.object(
+        capture_mod, "inspect", return_value=_FakeInspector()
+    ), patch.object(
+        snapshot_mod, "source_binding", lambda _i: "cdm-formal-capture-test"
+    ), patch(
+        "app.services.clinical_source_contract.inspect_source", return_value=fake_report
+    ), patch(
+        "app.services.cdm_publication_evidence.read_publication", return_value=pub
+    ), patch(
+        "app.services.cdm_coverage_proof_068.read_coverage_proof_068", side_effect=_spy_read_proof
+    ), patch.object(
+        assembly,
+        "select_capture_records",
+        side_effect=lambda *, schema, table, institute_id, patient_id, visit_id, limit=10001: deepcopy(
+            tables.get(table, [])
+        ),
+    ), patch.object(
+        current_view, "assemble_current_documents", return_value=[]
+    ), patch(
+        "app.services.sichuan_qc_service.SichuanQCService._resolve_primary_diagnosis_context",
+        return_value=None,
+    ):
+        captured = capture_mod.capture(identity=IDENTITY)
+        assert called["proof"] == 1
+        assert captured["automatic_material"]["coverage_proof_068"]["verified"] is True
+        assert captured["automatic_material"]["coverage_proof_068"]["protocol"] == proof_mod.PROTOCOL_068_V2
+        snapshot_mod.persist("formal-cap-job", captured)
+        reloaded = snapshot_mod.load("formal-cap-job", IDENTITY)
+        assert reloaded is not None
+        canonical, _, _ = await _run_068_with_frozen_state(reloaded, _llm_not_found(2))
+        assert canonical["status"] == "non_compliant"
+        assert canonical["reason_code"] == "requirement_violated"
+
+
+@pytest.mark.unit
+def test_s40_resolve_senior_time_helper_and_non_068_isolation() -> None:
+    """40 权威查房时间解析器：显式时间冲突拒绝、绝不回退 submit_datetime，且不改变通用时间字段定义。"""
+    from app.services.luxian_0609.source_evidence_reader import AUTHORITATIVE_DOCUMENT_TIME_FIELDS
+
+    # 通用 51 条规则时间优先级保持未修改
+    assert AUTHORITATIVE_DOCUMENT_TIME_FIELDS == (
+        "record_time",
+        "record_datetime",
+        "submit_time",
+        "submit_datetime",
+    )
+    # 仅 submit_datetime -> (None, "")
+    assert proof_mod.resolve_senior_course_authoritative_time_068(
+        {"document_id": "s1", "submit_datetime": "2026-12-20 08:30:00"}
+    ) == (None, "")
+    # record_time 与 record_datetime 冲突 -> authoritative_time_conflict
+    assert proof_mod.resolve_senior_course_authoritative_time_068(
+        {
+            "document_id": "s2",
+            "record_time": "2026-12-20 08:30:00",
+            "record_datetime": "2026-12-19 08:30:00",
+        }
+    ) == (None, "authoritative_time_conflict")
+    # 显式 record_time 有效 -> 正常返回
+    dt, issue = proof_mod.resolve_senior_course_authoritative_time_068(
+        {"document_id": "s3", "record_time": "2026-12-20 08:30:00", "submit_datetime": "2026-12-21 00:05:00"}
+    )
+    assert issue == ""
+    assert dt == datetime(2026, 12, 20, 8, 30, 0)

@@ -1943,6 +1943,25 @@ async def execute_discharge_family(
                 else:
                     final_state, reason_code = "not_applicable", "trigger_absent_complete"
             else:
+                from ... import case_material_snapshot as _case_material_snapshot
+                from ...cdm_coverage_proof_068 import resolve_senior_course_authoritative_time_068
+
+                active_snapshot_state = _case_material_snapshot.current()
+                senior_time_conflict = False
+                senior_time_cache: dict[int, datetime | None] = {}
+                for row in senior_rows:
+                    s_dt, s_issue = resolve_senior_course_authoritative_time_068(
+                        row, state=active_snapshot_state
+                    )
+                    if s_issue == "authoritative_time_conflict":
+                        senior_time_conflict = True
+                    senior_time_cache[id(row)] = s_dt
+
+                def _course_time_068(source_key: str, row: Mapping[str, Any]) -> datetime | None:
+                    if source_key == "senior_course_record":
+                        return senior_time_cache.get(id(row))
+                    return _row_time(row)
+
                 valid_dates = {
                     discharge_time.date(),
                     (discharge_time - timedelta(days=1)).date(),
@@ -1957,15 +1976,15 @@ async def execute_discharge_family(
                 extra_selected_course_document_ids: tuple[tuple[str, str], ...] = ()
                 if llm_client is not None:
                     semantic_candidates = tuple(
-                        (source_key, row, _row_time(row), text)
+                        (source_key, row, _course_time_068(source_key, row), text)
                         for source_key, rows in (
                             ("daily_course_record", daily_rows),
                             ("senior_course_record", senior_rows),
                         )
                         for row in rows
                         if (
-                            _row_time(row) is None
-                            or _row_time(row).date() in valid_dates
+                            _course_time_068(source_key, row) is None
+                            or _course_time_068(source_key, row).date() in valid_dates
                         )
                         if isinstance(text := row.get("record_content"), str)
                         and text.strip()
@@ -2252,10 +2271,13 @@ async def execute_discharge_family(
                 else:
                     window_rows = tuple(
                         row
-                        for rows in (daily_rows, senior_rows)
+                        for source_key, rows in (
+                            ("daily_course_record", daily_rows),
+                            ("senior_course_record", senior_rows),
+                        )
                         for row in rows
-                        if _row_time(row) is not None
-                        and _row_time(row).date() in valid_dates
+                        if _course_time_068(source_key, row) is not None
+                        and _course_time_068(source_key, row).date() in valid_dates
                     )
                     window_course_count = len(window_rows)
                     missing_body_count = sum(1 for row in window_rows if not _has_course_body(row))
@@ -2263,6 +2285,8 @@ async def execute_discharge_family(
                     if present:
                         final_state, reason_code = "compliant", "requirement_satisfied"
                         render_display = True
+                    elif senior_time_conflict:
+                        final_state, reason_code = "data_gap", "authoritative_time_conflict"
                     elif missing_body_count:
                         final_state, reason_code = "data_gap", "required_field_missing"
                         display.append(
@@ -2308,6 +2332,10 @@ async def execute_discharge_family(
                             assertion.opinion == "unknown" for assertion in in_window_assertions
                         )
                         has_unresolved_absence = assertions_incomplete or any_unknown
+                        has_undated_senior = any(
+                            _course_time_068("senior_course_record", row) is None
+                            for row in senior_rows
+                        )
                         if has_unresolved_absence and material_review_active():
                             final_state, reason_code = "data_gap", "positive_assertion_not_explicit"
                         elif material_review_active():
@@ -2325,8 +2353,8 @@ async def execute_discharge_family(
                                         ("senior_course_record", senior_rows),
                                     )
                                     for row in rows
-                                    if _row_time(row) is not None
-                                    and _row_time(row).date() in valid_dates
+                                    if _course_time_068(source_key, row) is not None
+                                    and _course_time_068(source_key, row).date() in valid_dates
                                     and (
                                         document_id := _clean(
                                             row.get("document_id") or row.get("id")
@@ -2348,6 +2376,8 @@ async def execute_discharge_family(
                             senior_scope = source_scope("senior_course_record") or {}
                             if has_unresolved_absence:
                                 final_state, reason_code = "data_gap", "positive_assertion_not_explicit"
+                            elif has_undated_senior:
+                                final_state, reason_code = "data_gap", "source_readiness_unproven"
                             elif (
                                 daily_scope.get("can_judge_clinical_absence") is True
                                 and senior_scope.get("can_judge_clinical_absence") is True
@@ -2360,8 +2390,8 @@ async def execute_discharge_family(
                                         ("senior_course_record", senior_rows),
                                     )
                                     for row in rows
-                                    if _row_time(row) is not None
-                                    and _row_time(row).date() in valid_dates
+                                    if _course_time_068(source_key, row) is not None
+                                    and _course_time_068(source_key, row).date() in valid_dates
                                     and (
                                         document_id := _clean(
                                             row.get("document_id") or row.get("id")
@@ -2377,6 +2407,8 @@ async def execute_discharge_family(
                                     "checked_dates": checked_window,
                                     "window_course_count": window_course_count,
                                 }))
+                        elif has_undated_senior:
+                            final_state, reason_code = "data_gap", "authoritative_time_missing"
                         elif assertions_incomplete or (
                             any_unknown
                             and any(a.opinion == "not_found" for a in in_window_assertions)
@@ -2394,8 +2426,8 @@ async def execute_discharge_family(
                                     ("senior_course_record", senior_rows),
                                 )
                                 for row in rows
-                                if _row_time(row) is not None
-                                and _row_time(row).date() in valid_dates
+                                if _course_time_068(source_key, row) is not None
+                                and _course_time_068(source_key, row).date() in valid_dates
                                 and (
                                     document_id := _clean(
                                         row.get("document_id") or row.get("id")
@@ -2403,6 +2435,8 @@ async def execute_discharge_family(
                                 )
                             )
                             render_display = True
+                    elif any(_course_time_068("senior_course_record", row) is None for row in senior_rows):
+                        final_state, reason_code = "data_gap", "authoritative_time_missing"
                     else:
                         final_state, reason_code = "data_gap", "source_empty"
                         display.append(

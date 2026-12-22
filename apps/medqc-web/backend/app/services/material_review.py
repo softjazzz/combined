@@ -393,7 +393,10 @@ def predischarge_approval_candidates_read(
     """
     from . import case_material_snapshot as material
     from .automatic_material_scope import bound_scope
-    from .cdm_coverage_proof_068 import verify_frozen_coverage_proof_068
+    from .cdm_coverage_proof_068 import (
+        resolve_senior_course_authoritative_time_068,
+        verify_frozen_coverage_proof_068,
+    )
     from .luxian_0609.basic_timeliness_facts import parse_authoritative_datetime
     from .luxian_0609.evidence_material import EvidenceMaterialTruncated, EvidenceMaterialUnavailable
     from .luxian_0609.positive_evidence_admission import usable_documents
@@ -514,12 +517,17 @@ def predischarge_approval_candidates_read(
             return False, "source_readiness_unproven"
         for row in rows:
             body = str(row.get("record_content") or "").strip()
-            moment = parse_authoritative_datetime(
-                row.get("record_time")
-                or row.get("record_datetime")
-                or row.get("submit_time")
-                or row.get("submit_datetime")
-            )
+            if key == "senior_course_record":
+                moment, time_issue = resolve_senior_course_authoritative_time_068(row, state=state)
+                if time_issue:
+                    return False, "source_readiness_unproven"
+            else:
+                moment = parse_authoritative_datetime(
+                    row.get("record_time")
+                    or row.get("record_datetime")
+                    or row.get("submit_time")
+                    or row.get("submit_datetime")
+                )
             if (
                 row.get("validation_material_state") in {"held", "version_review"}
                 or not body
