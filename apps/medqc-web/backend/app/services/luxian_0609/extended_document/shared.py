@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime, timedelta
 import re
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
@@ -12,6 +12,28 @@ from app.services.document_assembly.signatures import course_physician_signature
 
 
 _LX0609_HOSPITAL_TIMEZONE = ZoneInfo("Asia/Shanghai")
+_ISO_DATE_068_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_SENIOR_ROUND_BUSINESS_TIME_FIELDS = (
+    "record_time",
+    "record_datetime",
+    "round_time",
+    "round_datetime",
+)
+_DAILY_COURSE_BUSINESS_TIME_FIELDS = (
+    "record_time",
+    "record_datetime",
+)
+_PURE_SIGNATURE_OR_SHELL_LINE_068_RE = re.compile(
+    r"^(?:"
+    r"(?:(?:首次|日常|日常查房|术后首次|术后|出院前)?病程记录|"
+    r"(?:(?:上级|主治|住院|副主任|主任)(?:医师|医生)?)?查房记录|"
+    r"查房内容|记录内容|记录时间|查房时间)[:：]?"
+    r"(?:\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?(?:\s*\d{1,2}:\d{2}(?::\d{2})?)?)?"
+    r"|(?:(?:上级|主治|住院|副主任|主任|查房)?(?:医生|医师)|记录人)签名[:：]?"
+    r"(?:[\u4e00-\u9fff·]{1,6}(?:(?:副主任|主任|主治|住院)?(?:医师|医生))?)?"
+    r"|[:：\-—/\\]+"
+    r")$"
+)
 
 
 def _clean(value: Any) -> str:
@@ -19,6 +41,10 @@ def _clean(value: Any) -> str:
 
 
 def _parse_datetime(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            return value.astimezone(_LX0609_HOSPITAL_TIMEZONE).replace(tzinfo=None)
+        return value
     text = _clean(value)
     if not text:
         return None
@@ -33,6 +59,86 @@ def _parse_datetime(value: Any) -> datetime | None:
     if parsed.tzinfo is not None:
         parsed = parsed.astimezone(_LX0609_HOSPITAL_TIMEZONE).replace(tzinfo=None)
     return parsed
+
+
+def _parse_strict_business_datetime_068(value: Any) -> datetime | None:
+    """068 专用：仅接受精确到时分的权威业务时间，并统一转换至 Asia/Shanghai 无时区时间。"""
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            return value.astimezone(_LX0609_HOSPITAL_TIMEZONE).replace(tzinfo=None)
+        return value
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or not re.search(r"\d{1,2}:\d{2}", text):
+        return None
+    return _parse_datetime(text)
+
+
+def expected_068_window_dates(discharge_dt: Any) -> tuple[str, str] | None:
+    """严格基于权威出院时间（Asia/Shanghai）生成 D-1、D0 两自然日窗口。"""
+    if isinstance(discharge_dt, date) and not isinstance(discharge_dt, datetime):
+        d0 = discharge_dt
+    else:
+        parsed = _parse_datetime(discharge_dt)
+        if parsed is not None:
+            d0 = parsed.date()
+        else:
+            raw = _clean(discharge_dt)
+            if not _ISO_DATE_068_RE.fullmatch(raw):
+                return None
+            try:
+                d0 = date.fromisoformat(raw)
+            except ValueError:
+                return None
+    return ((d0 - timedelta(days=1)).isoformat(), d0.isoformat())
+
+
+def resolve_senior_round_event_time_strict(row: Mapping[str, Any]) -> datetime | None:
+    """068 上级医师查房权威业务时间解析（Asia/Shanghai）：
+    仅接受 record_time / record_datetime / round_time / round_datetime；
+    严禁将 submit_time / submit_datetime / last_modified_datetime / update_time 等技术时间冒充实际查房时间；
+    若高优先级业务时间字段非空但格式非法，直接返回 None，不静默回退。
+    """
+    for field in _SENIOR_ROUND_BUSINESS_TIME_FIELDS:
+        raw = row.get(field)
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            continue
+        return _parse_strict_business_datetime_068(raw)
+    return None
+
+
+def resolve_predischarge_course_business_time_068(
+    source_key: str,
+    row: Mapping[str, Any],
+) -> datetime | None:
+    """068 统一病程业务时间解析（Asia/Shanghai）：
+    - senior_course_record：仅接受权威查房业务时间，绝不回退 submit/update/last_modified；
+    - daily_course_record：仅接受 record_time / record_datetime，绝不回退 submit/update/last_modified。
+    """
+    if source_key == "senior_course_record":
+        return resolve_senior_round_event_time_strict(row)
+    for field in _DAILY_COURSE_BUSINESS_TIME_FIELDS:
+        raw = row.get(field)
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            continue
+        return _parse_strict_business_datetime_068(raw)
+    return None
+
+
+def has_substantive_course_body_068(row: Mapping[str, Any]) -> bool:
+    """068 专用实质正文检查：排除空正文、纯标题、纯时间头与纯签名行（含上级医师签名）。"""
+    body = _clean(row.get("record_content"))
+    if not body:
+        return False
+    for line in body.splitlines():
+        compact = "".join(line.split())
+        if not compact:
+            continue
+        if _PURE_SIGNATURE_OR_SHELL_LINE_068_RE.fullmatch(compact):
+            continue
+        return True
+    return False
 
 
 def _row_time(row: Mapping[str, Any]) -> datetime | None:

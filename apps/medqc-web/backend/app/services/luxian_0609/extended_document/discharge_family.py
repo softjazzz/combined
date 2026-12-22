@@ -17,7 +17,14 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any, Mapping, Sequence
 
-from ...automatic_material_scope import source_scope
+from ...automatic_material_scope import (
+    _automatic_material_active,
+    bound_scope,
+    source_scope,
+    source_scope_can_judge_absence_defect,
+    source_scope_coverage_sufficient,
+    source_scope_query_readable_or_unconfirmed_empty,
+)
 from ..affirmative_applicability_evidence import (
     is_empty_template_discharge_order,
     AffirmativeDeathExclusionCheck,
@@ -83,7 +90,14 @@ from .family_runtime import (
     source_rows,
 )
 from .rule_076 import death_times_from_body
-from .shared import _clean, _parse_datetime, _row_time
+from .shared import (
+    _clean,
+    _parse_datetime,
+    _row_time,
+    expected_068_window_dates,
+    has_substantive_course_body_068,
+    resolve_predischarge_course_business_time_068,
+)
 
 DISCHARGE_PENDING_DEFINITION_RULE_IDS = ("LX0609-08-01-03",)
 DISCHARGE_RULE_IDS = (
@@ -1597,6 +1611,14 @@ async def execute_discharge_family(
                 items, item_read_error = source_rows(
                     evidence_materials, "inpat_prescription_item", cache=cache
                 )
+                auto_active = _automatic_material_active()
+
+                def _rx_scope_allows_absence(source_key: str) -> bool:
+                    scope = bound_scope(source_key, evidence_materials)
+                    if scope is None:
+                        return not auto_active
+                    return source_scope_query_readable_or_unconfirmed_empty(scope)
+
                 affirmative_no_medications = (
                     not (
                         prescription_read_error
@@ -1609,8 +1631,7 @@ async def execute_discharge_family(
                     )
                     and (bool(prescription_rows) or not items)
                     and all(
-                        (source_scope(source) or {}).get("status")
-                        not in {"table_missing", "columns_missing"}
+                        _rx_scope_allows_absence(source)
                         for source in prescription_source_keys
                     )
                 )
@@ -1646,6 +1667,14 @@ async def execute_discharge_family(
                     tuple(range(len(discharge_rows))),
                     snapshot=evidence_snapshot,
                 )
+                auto_active = _automatic_material_active()
+
+                def _rx_scope_allows_no_med_fallback(source_key: str) -> bool:
+                    scope = bound_scope(source_key, evidence_materials)
+                    if scope is None:
+                        return not auto_active
+                    return source_scope_coverage_sufficient(scope)
+
                 if (
                     not (prescription_read_error or item_read_error)
                     and not any(
@@ -1654,8 +1683,7 @@ async def execute_discharge_family(
                     )
                     and (bool(prescription_rows) or not items)
                     and all(
-                        (source_scope(source) or {}).get("status")
-                        not in {"table_missing", "columns_missing"}
+                        _rx_scope_allows_no_med_fallback(source)
                         for source in prescription_source_keys
                     )
                     and len(all_discharge_refs) == len(discharge_rows)
@@ -1943,10 +1971,20 @@ async def execute_discharge_family(
                 else:
                     final_state, reason_code = "not_applicable", "trigger_absent_complete"
             else:
-                valid_dates = {
-                    discharge_time.date(),
-                    (discharge_time - timedelta(days=1)).date(),
-                }
+                expected_window = expected_068_window_dates(discharge_time)
+                valid_dates = (
+                    {datetime.fromisoformat(item).date() for item in expected_window}
+                    if expected_window
+                    else {
+                        discharge_time.date(),
+                        (discharge_time - timedelta(days=1)).date(),
+                    }
+                )
+                discharge_date_iso = (
+                    expected_window[1]
+                    if expected_window
+                    else discharge_time.date().isoformat()
+                )
                 # R4（方案 C）：删除旧 2 项自动出院正则旁路，所有出院前授权病程统一进入 LLM 语义抽取，
                 # 按负责人 B1/B2/B3 口径核实上级同意、自动出院三项独立手续（支持同窗跨文书组合）与冲突。
                 approval_match = None
@@ -1957,19 +1995,23 @@ async def execute_discharge_family(
                 extra_selected_course_document_ids: tuple[tuple[str, str], ...] = ()
                 if llm_client is not None:
                     semantic_candidates = tuple(
-                        (source_key, row, _row_time(row), text)
+                        (source_key, row, row_time, text)
                         for source_key, rows in (
                             ("daily_course_record", daily_rows),
                             ("senior_course_record", senior_rows),
                         )
                         for row in rows
+                        for row_time in (
+                            resolve_predischarge_course_business_time_068(source_key, row),
+                        )
                         if (
-                            _row_time(row) is None
-                            or _row_time(row).date() in valid_dates
+                            row_time is None
+                            or row_time.date() in valid_dates
                         )
                         if isinstance(text := row.get("record_content"), str)
                         and text.strip()
                         and _has_course_body(row)
+                        and has_substantive_course_body_068(row)
                     )
                     if semantic_candidates:
                         discharge_approval_extraction = (
@@ -2240,7 +2282,7 @@ async def execute_discharge_family(
                             rule_id,
                             {
                                 "failure_kind": "senior_discharge_approval_time_missing",
-                                "discharge_date": discharge_time.date().isoformat(),
+                                "discharge_date": discharge_date_iso,
                                 "checked_dates": tuple(
                                     sorted(item.isoformat() for item in valid_dates)
                                 ),
@@ -2252,13 +2294,32 @@ async def execute_discharge_family(
                 else:
                     window_rows = tuple(
                         row
-                        for rows in (daily_rows, senior_rows)
+                        for source_key, rows in (
+                            ("daily_course_record", daily_rows),
+                            ("senior_course_record", senior_rows),
+                        )
                         for row in rows
-                        if _row_time(row) is not None
-                        and _row_time(row).date() in valid_dates
+                        if (rt := resolve_predischarge_course_business_time_068(source_key, row))
+                        is not None
+                        and rt.date() in valid_dates
                     )
                     window_course_count = len(window_rows)
-                    missing_body_count = sum(1 for row in window_rows if not _has_course_body(row))
+                    missing_body_count = sum(
+                        1
+                        for row in window_rows
+                        if not (_has_course_body(row) and has_substantive_course_body_068(row))
+                    )
+                    undated_substantive_rows = tuple(
+                        (source_key, row)
+                        for source_key, rows in (
+                            ("daily_course_record", daily_rows),
+                            ("senior_course_record", senior_rows),
+                        )
+                        for row in rows
+                        if resolve_predischarge_course_business_time_068(source_key, row) is None
+                        and _has_course_body(row)
+                        and has_substantive_course_body_068(row)
+                    )
                     checked_window = tuple(sorted(item.isoformat() for item in valid_dates))
                     if present:
                         final_state, reason_code = "compliant", "requirement_satisfied"
@@ -2270,7 +2331,7 @@ async def execute_discharge_family(
                                 rule_id,
                                 {
                                     "failure_kind": "predischarge_approval_course_body_missing",
-                                    "discharge_date": discharge_time.date().isoformat(),
+                                    "discharge_date": discharge_date_iso,
                                     "checked_dates": checked_window,
                                     "window_course_count": window_course_count,
                                     "missing_body_count": missing_body_count,
@@ -2287,7 +2348,7 @@ async def execute_discharge_family(
                                 rule_id,
                                 {
                                     "failure_kind": "predischarge_approval_semantic_not_run",
-                                    "discharge_date": discharge_time.date().isoformat(),
+                                    "discharge_date": discharge_date_iso,
                                     "checked_dates": checked_window,
                                     "window_course_count": window_course_count,
                                 },
@@ -2323,8 +2384,9 @@ async def execute_discharge_family(
                                         ("senior_course_record", senior_rows),
                                     )
                                     for row in rows
-                                    if _row_time(row) is not None
-                                    and _row_time(row).date() in valid_dates
+                                    if (rt := resolve_predischarge_course_business_time_068(source_key, row))
+                                    is not None
+                                    and rt.date() in valid_dates
                                     and (
                                         document_id := _clean(
                                             row.get("document_id") or row.get("id")
@@ -2337,18 +2399,26 @@ async def execute_discharge_family(
                                 if incomplete_reason == "source_readiness_unproven":
                                     display.append((rule_id, {
                                         "failure_kind": "predischarge_approval_coverage_unproven",
-                                        "discharge_date": discharge_time.date().isoformat(),
+                                        "discharge_date": discharge_date_iso,
                                         "checked_dates": checked_window,
                                         "window_course_count": window_course_count,
                                     }))
                         elif observed:
-                            daily_scope = source_scope("daily_course_record") or {}
-                            senior_scope = source_scope("senior_course_record") or {}
+                            daily_scope = bound_scope("daily_course_record", evidence_materials)
+                            senior_scope = bound_scope("senior_course_record", evidence_materials)
                             if has_unresolved_absence:
                                 final_state, reason_code = "data_gap", "positive_assertion_not_explicit"
+                            elif undated_substantive_rows:
+                                final_state, reason_code = "data_gap", "authoritative_time_missing"
+                                display.append((rule_id, {
+                                    "failure_kind": "senior_discharge_approval_time_missing",
+                                    "discharge_date": discharge_date_iso,
+                                    "checked_dates": checked_window,
+                                    "missing_time_count": len(undated_substantive_rows),
+                                }))
                             elif (
-                                daily_scope.get("can_judge_clinical_absence") is True
-                                and senior_scope.get("can_judge_clinical_absence") is True
+                                source_scope_can_judge_absence_defect(daily_scope)
+                                and source_scope_can_judge_absence_defect(senior_scope)
                             ):
                                 final_state, reason_code = "non_compliant", "requirement_violated"
                                 selected_course_document_ids = tuple(
@@ -2358,8 +2428,9 @@ async def execute_discharge_family(
                                         ("senior_course_record", senior_rows),
                                     )
                                     for row in rows
-                                    if _row_time(row) is not None
-                                    and _row_time(row).date() in valid_dates
+                                    if (rt := resolve_predischarge_course_business_time_068(source_key, row))
+                                    is not None
+                                    and rt.date() in valid_dates
                                     and (
                                         document_id := _clean(
                                             row.get("document_id") or row.get("id")
@@ -2371,7 +2442,7 @@ async def execute_discharge_family(
                                 final_state, reason_code = "data_gap", "source_readiness_unproven"
                                 display.append((rule_id, {
                                     "failure_kind": "predischarge_approval_coverage_unproven",
-                                    "discharge_date": discharge_time.date().isoformat(),
+                                    "discharge_date": discharge_date_iso,
                                     "checked_dates": checked_window,
                                     "window_course_count": window_course_count,
                                 }))
@@ -2380,6 +2451,14 @@ async def execute_discharge_family(
                             and any(a.opinion == "not_found" for a in in_window_assertions)
                         ):
                             final_state, reason_code = "data_gap", "positive_assertion_not_explicit"
+                        elif undated_substantive_rows:
+                            final_state, reason_code = "data_gap", "authoritative_time_missing"
+                            display.append((rule_id, {
+                                "failure_kind": "senior_discharge_approval_time_missing",
+                                "discharge_date": discharge_date_iso,
+                                "checked_dates": checked_window,
+                                "missing_time_count": len(undated_substantive_rows),
+                            }))
                         else:
                             final_state, reason_code = (
                                 "non_compliant",
@@ -2392,8 +2471,9 @@ async def execute_discharge_family(
                                     ("senior_course_record", senior_rows),
                                 )
                                 for row in rows
-                                if _row_time(row) is not None
-                                and _row_time(row).date() in valid_dates
+                                if (rt := resolve_predischarge_course_business_time_068(source_key, row))
+                                is not None
+                                and rt.date() in valid_dates
                                 and (
                                     document_id := _clean(
                                         row.get("document_id") or row.get("id")
@@ -2408,7 +2488,7 @@ async def execute_discharge_family(
                                 rule_id,
                                 {
                                     "failure_kind": "predischarge_approval_window_course_missing",
-                                    "discharge_date": discharge_time.date().isoformat(),
+                                    "discharge_date": discharge_date_iso,
                                     "checked_dates": checked_window,
                                     "window_course_count": 0,
                                 },
@@ -2441,7 +2521,7 @@ async def execute_discharge_family(
                                     if present
                                     else "senior_discharge_approval_missing"
                                 ),
-                                "discharge_date": discharge_time.date().isoformat(),
+                                "discharge_date": discharge_date_iso,
                                 "checked_dates": tuple(
                                     sorted(item.isoformat() for item in valid_dates)
                                 ),

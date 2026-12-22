@@ -1,14 +1,200 @@
 """CDM 自动取材的来源范围；查询成功不等于上游临床材料完整。"""
 
-from app.services.material_review import material_review_active, reviewing_material
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 
-from dataclasses import replace
+from app.services.material_review import material_review_active, reviewing_material
 
 from . import case_material_snapshot as material
 
 PROTOCOL = "cdm-auto-v1"
 GAPS = frozenset({"table_missing", "columns_missing", "empty_unconfirmed", "not_supplied"})
 EVENT_LEDGER_RULES = frozenset({"LX0609-06-01-03", "LX0609-06-04-01"})
+
+# 来源查询健康与覆盖充分性的严格正向白名单（复用现有正式来源状态契约，禁止以“未命中失败黑名单”推导健康）。
+CONTRACT_READY_STATUSES = frozenset({"structure_ready", "rows_present", "zero_rows"})
+HEALTHY_QUERY_STATUSES = frozenset({"available", "body_empty", "empty", "rows_present", "zero_rows"})
+EMPTY_QUERY_STATUSES = frozenset({"empty", "zero_rows"})
+VERIFIED_PUBLICATION_STATES = frozenset({"verified", "receipt_verified"})
+VERIFIED_COVERAGE_STATES = frozenset({"complete", "registered_materials_complete"})
+UNHEALTHY_PUBLICATION_STATES = frozenset({
+    "failed",
+    "error",
+    "held",
+    "conflict",
+    "truncated",
+    "version_review",
+    "invalid",
+    "timeout",
+    "permission_denied",
+    "unauthorized",
+    "forbidden",
+    "unconfirmed",
+})
+UNHEALTHY_MATERIAL_STATES = frozenset({"held", "version_review", "conflict", "invalid"})
+UNHEALTHY_VERSION_STATES = frozenset({"mismatch", "conflict", "invalid", "unverified", "error"})
+
+
+@dataclass(frozen=True)
+class SourceScopeHealth:
+    """四维度显式拆分来源健康与充分性，禁止将查询成功或单行回执混同为覆盖完整。"""
+
+    query_success: bool
+    query_trusted: bool
+    coverage_sufficient: bool
+    can_judge_absence_defect: bool
+    status: str
+    reason: str
+
+
+def _clean_scope_token(value: object) -> str:
+    return value.strip().lower() if isinstance(value, str) else ""
+
+
+def _automatic_material_active() -> bool:
+    state = material.context()
+    return isinstance(state, Mapping) and state.get("automatic_material") is not None
+
+
+def assess_source_scope_health(scope: Mapping[str, object] | None) -> SourceScopeHealth:
+    """按严格正向白名单评估单个来源范围的查询成功、可信性、覆盖完整性及缺失判缺陷条件。
+
+    - None、非映射、空字典、缺少 status、empty_unconfirmed、unrecognized 或任何未知状态值一律拒绝；
+    - 截断/分页未完成、查询异常/超时/权限不足、版本异常、held/conflict 发布状态一律不视为可信；
+    - 查询成功（含 0 行）不自动等于来源覆盖完整；单行 receipt_verified 不自动等于指定范围/时间窗完整；
+    - 仅当 coverage 命中已验证完整集合且 can_judge_clinical_absence 为 True（且若存在 publication
+      字段须命中已核验发布集合）时，才认定 coverage_sufficient=True。
+    """
+    if not isinstance(scope, Mapping) or not scope:
+        return SourceScopeHealth(False, False, False, False, "", "scope_missing_or_empty")
+
+    raw_status = scope.get("status")
+    status = _clean_scope_token(raw_status)
+    if not status or status not in HEALTHY_QUERY_STATUSES:
+        return SourceScopeHealth(
+            False,
+            False,
+            False,
+            False,
+            status,
+            f"scope_status_unhealthy:{status or 'missing'}",
+        )
+
+    if (
+        scope.get("truncated") is True
+        or scope.get("pagination_incomplete") is True
+        or scope.get("has_more") is True
+    ):
+        return SourceScopeHealth(False, False, False, False, status, "scope_truncated")
+
+    if (
+        scope.get("query_error")
+        or scope.get("error")
+        or scope.get("timeout") is True
+        or scope.get("permission_denied") is True
+    ):
+        return SourceScopeHealth(False, False, False, False, status, "scope_query_failed")
+
+    if scope.get("known_integrity_gap") is True or scope.get("excluded_or_held_present") is True:
+        return SourceScopeHealth(True, False, False, False, status, "scope_integrity_gap")
+
+    material_state = _clean_scope_token(scope.get("validation_material_state"))
+    if material_state in UNHEALTHY_MATERIAL_STATES:
+        return SourceScopeHealth(True, False, False, False, status, "scope_material_state_unhealthy")
+
+    version_state = _clean_scope_token(
+        scope.get("version_status") or scope.get("source_version_status")
+    )
+    if version_state in UNHEALTHY_VERSION_STATES:
+        return SourceScopeHealth(
+            True,
+            False,
+            False,
+            False,
+            status,
+            f"scope_version_unhealthy:{version_state}",
+        )
+
+    raw_pub = scope.get("publication")
+    has_pub_field = "publication" in scope and raw_pub is not None
+    if isinstance(raw_pub, Mapping):
+        pub = _clean_scope_token(raw_pub.get("status"))
+    else:
+        pub = _clean_scope_token(raw_pub)
+    if has_pub_field and (not pub or pub in UNHEALTHY_PUBLICATION_STATES):
+        return SourceScopeHealth(
+            True,
+            False,
+            False,
+            False,
+            status,
+            f"scope_publication_unhealthy:{pub or 'invalid'}",
+        )
+
+    cov_raw = scope.get("coverage")
+    cov = _clean_scope_token(cov_raw)
+    if cov in {"incomplete", "partial", "truncated", "failed", "error"}:
+        return SourceScopeHealth(True, True, False, False, status, f"coverage_incomplete:{cov}")
+
+    absence_allowed = scope.get("can_judge_clinical_absence") is True
+    # 明确异常发布状态（failed/held/conflict/truncated/invalid 等）已在上文阻断；
+    # 此处若存在 publication，允许正式已核验态或 describe_source 兼容默认态 receipt_unverified（仅当 coverage 与 can_judge_clinical_absence 均显式证明完整时），
+    # 但单行 receipt_verified 在 coverage!=complete 或 can_judge_clinical_absence!=True 时仍严格为 False。
+    pub_allowed = (
+        pub in VERIFIED_PUBLICATION_STATES or pub == "receipt_unverified"
+    ) if has_pub_field else True
+    has_cov_str = isinstance(cov_raw, str) and bool(cov_raw.strip())
+    cov_verified = (cov in VERIFIED_COVERAGE_STATES) if has_cov_str else (
+        absence_allowed if (cov_raw is None or isinstance(cov_raw, Mapping)) else False
+    )
+
+    if absence_allowed and cov_verified and pub_allowed:
+        can_judge_defect = status != "body_empty"
+        return SourceScopeHealth(
+            True,
+            True,
+            True,
+            can_judge_defect,
+            status,
+            "coverage_verified",
+        )
+
+    reason = "empty_coverage_unproven" if status in EMPTY_QUERY_STATUSES else "coverage_unproven"
+    return SourceScopeHealth(True, True, False, False, status, reason)
+
+
+def source_scope_query_healthy(scope: Mapping[str, object] | None) -> bool:
+    """严格白名单判断来源查询是否成功且结果可信（用于正向证据可用性，不等于覆盖完整）。"""
+    health = assess_source_scope_health(scope)
+    return health.query_success and health.query_trusted
+
+
+def source_scope_query_readable_or_unconfirmed_empty(scope: Mapping[str, object] | None) -> bool:
+    """严格白名单判断来源是否已完成合法查询（含 empty_unconfirmed 仅用于已有独立正向文书交叉核对）。
+
+    绝不放行 None、{}、缺少 status、unrecognized、table_missing、columns_missing、not_supplied、
+    unknown、error、query_error、timeout、permission_denied、truncated、held 或版本异常。
+    """
+    if not isinstance(scope, Mapping) or not scope:
+        return False
+    status = _clean_scope_token(scope.get("status"))
+    if status == "empty_unconfirmed":
+        synthesized = dict(scope)
+        synthesized["status"] = "empty"
+        return source_scope_query_healthy(synthesized)
+    return source_scope_query_healthy(scope)
+
+
+def source_scope_coverage_sufficient(scope: Mapping[str, object] | None) -> bool:
+    """严格判断来源覆盖是否已证明完整（用于 0 行阴性/不适用边界）。"""
+    health = assess_source_scope_health(scope)
+    return health.query_success and health.query_trusted and health.coverage_sufficient
+
+
+def source_scope_can_judge_absence_defect(scope: Mapping[str, object] | None) -> bool:
+    """严格判断是否具备依据缺失材料判定临床缺陷的来源前提。"""
+    health = assess_source_scope_health(scope)
+    return health.can_judge_absence_defect
 
 
 def uses_observed_material(rule_id: str) -> bool:
@@ -71,8 +257,9 @@ def source_scope(source_key):
 
 
 def describe_source(columns, rows, status="structure_ready"):
-    if status not in {"table_missing", "columns_missing"}:
-        status = "available" if rows else "empty_unconfirmed"
+    normalized_status = _clean_scope_token(status)
+    if normalized_status in CONTRACT_READY_STATUSES:
+        resolved_status = "available" if rows else "empty_unconfirmed"
         # 只在真实正文列存在时标记，纯结构化表不能因没有 record_content 判空。
         body_fields = set(columns).intersection({"record_content", "surgery_process"})
         if (
@@ -82,10 +269,15 @@ def describe_source(columns, rows, status="structure_ready"):
                 str(row.get(key) or "").strip() for row in rows for key in body_fields
             )
         ):
-            status = "body_empty"
+            resolved_status = "body_empty"
+    elif normalized_status in {"table_missing", "columns_missing"}:
+        resolved_status = normalized_status
+    else:
+        # 禁止将未识别/失败状态经由黑名单未命中静默升级为 available 或 empty_unconfirmed。
+        resolved_status = "unavailable"
     return {
         "protocol": PROTOCOL,
-        "status": status,
+        "status": resolved_status,
         "coverage": "unknown",
         "can_judge_clinical_absence": False,
         "row_count": len(rows),
@@ -123,6 +315,18 @@ _UNPROVEN = "source_readiness_unproven"
 _ABSENCE_REASONS = {"required_document_missing", "requirement_violated", "defect_proven"}
 
 
+def _scope_has_unhealthy_status(scope: Mapping[str, object]) -> bool:
+    """区分明确异常/空对象范围与仅声明 can_judge_clinical_absence=False 的最小范围标记。"""
+    if not isinstance(scope, Mapping) or not scope:
+        return True
+    if "status" not in scope:
+        # 兼容仅声明 can_judge_clinical_absence=False 的最小范围对象：不破坏正向合规，但阻断缺失判缺陷。
+        if set(scope) == {"can_judge_clinical_absence"}:
+            return False
+        return True
+    return not source_scope_query_healthy(scope)
+
+
 def _legacy_source_reason(decision, source_keys, materials, read_issue):
     """历史执行入口专用。保留旧来源缺口优先级及首程超时口径。"""
     from .luxian_0609.decision_model import EvidenceState, QcDirection
@@ -132,7 +336,7 @@ def _legacy_source_reason(decision, source_keys, materials, read_issue):
     }
     if not scopes:
         return None
-    gap = any(scope.get("status") in GAPS for scope in scopes.values())
+    gap = any(_scope_has_unhealthy_status(scope) for scope in scopes.values())
     if gap and not decision.positive_document_refs and (
         decision.evidence_state is not EvidenceState.DATA_GAP
         or decision.reason_code in {"source_empty", "required_field_missing"}
@@ -153,7 +357,7 @@ def _legacy_source_reason(decision, source_keys, materials, read_issue):
         required = (v for k, v in scopes.items() if k.split(".")[0] == "first_course_record")
     else:
         return None
-    return _UNPROVEN if any(v.get("can_judge_clinical_absence") is not True for v in required) else None
+    return _UNPROVEN if any(not source_scope_can_judge_absence_defect(v) for v in required) else None
 
 
 def _material_source_reason(decision, observed, gap, observations, materials, source_keys):
@@ -206,12 +410,18 @@ def _material_source_reason(decision, observed, gap, observations, materials, so
     if observed or gap:
         return None
     if not observations:
-        return _UNPROVEN if any(
-            (bound_scope(key, materials) or {}).get("status") in GAPS for key in source_keys
-        ) else None
+        if any(
+            (scope := bound_scope(key, materials)) is not None and _scope_has_unhealthy_status(scope)
+            for key in source_keys
+        ):
+            return _UNPROVEN
+        return None
     if any(
         item.query_state.value == "available" and item.record_count
-        and (bound_scope(item.source_key, materials) or {}).get("status") not in GAPS
+        and (
+            (scope := bound_scope(item.source_key, materials)) is None
+            or not _scope_has_unhealthy_status(scope)
+        )
         for item in observations
     ):
         return None
@@ -260,8 +470,13 @@ def _guard_not_applicable_decision(decision, *, snapshot, materials, source_keys
             item.query_state is not QueryStatus.AVAILABLE or (
                 item.source_key not in controlled and (
                     materials is None or not materials.has_source(item.source_key)
-                    or ((scope := bound_scope(item.source_key, materials)) is not None
-                        and scope.get("status") not in AFFIRMATIVE_SCOPE_STATES)
+                    or (
+                        (scope := bound_scope(item.source_key, materials)) is not None
+                        and (
+                            not source_scope_query_healthy(scope)
+                            or scope.get("status") not in AFFIRMATIVE_SCOPE_STATES
+                        )
+                    )
                 )
             )
             for item in selected
@@ -271,7 +486,13 @@ def _guard_not_applicable_decision(decision, *, snapshot, materials, source_keys
         sources = TRIGGER_SOURCES[decision.rule_id]
         if trigger_rows_identifiable(decision.rule_id, materials, selected) and any(
             item.record_count and item.source_key in sources
-            and ((scope := bound_scope(item.source_key, materials)) is None or scope.get("status") in AFFIRMATIVE_SCOPE_STATES)
+            and (
+                (scope := bound_scope(item.source_key, materials)) is None
+                or (
+                    source_scope_query_healthy(scope)
+                    and scope.get("status") in AFFIRMATIVE_SCOPE_STATES
+                )
+            )
             for item in selected
         ):
             return replace(decision, evaluator_version=OBSERVED_TRIGGER_VERSION)
@@ -308,7 +529,10 @@ def _guard_not_applicable_decision(decision, *, snapshot, materials, source_keys
         reason = "source_empty" if all(item.query_state is QueryStatus.EMPTY for item in selected) else "source_readiness_unproven"
     elif reason is None and decision.rule_id not in EVENT_LEDGER_RULES and any(
         (scope := bound_scope(key, materials)) is not None
-        and (scope.get("can_judge_clinical_absence") is not True or scope.get("status") not in {*AFFIRMATIVE_SCOPE_STATES, "empty"})
+        and (
+            not source_scope_coverage_sufficient(scope)
+            or scope.get("status") not in {*AFFIRMATIVE_SCOPE_STATES, "empty"}
+        )
         for key in source_keys
     ):
         reason = "source_readiness_unproven"

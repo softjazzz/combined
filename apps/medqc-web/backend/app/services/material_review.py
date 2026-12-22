@@ -386,9 +386,12 @@ def predischarge_approval_candidates_read(materials) -> tuple[bool, str]:
     绝不伪造覆盖完整标记。
     """
     from . import case_material_snapshot as material
-    from .automatic_material_scope import bound_scope
-    from .luxian_0609.basic_timeliness_facts import parse_authoritative_datetime
+    from .automatic_material_scope import bound_scope, source_scope_can_judge_absence_defect
     from .luxian_0609.evidence_material import EvidenceMaterialTruncated, EvidenceMaterialUnavailable
+    from .luxian_0609.extended_document.shared import (
+        has_substantive_course_body_068,
+        resolve_predischarge_course_business_time_068,
+    )
     from .luxian_0609.positive_evidence_admission import usable_documents
 
     keys = ("daily_course_record", "senior_course_record")
@@ -428,7 +431,8 @@ def predischarge_approval_candidates_read(materials) -> tuple[bool, str]:
                     return False, "source_readiness_unproven"
             pub_val = scope.get("publication")
             if (
-                scope.get("coverage") != "complete"
+                not source_scope_can_judge_absence_defect(scope)
+                or scope.get("coverage") != "complete"
                 or scope.get("can_judge_clinical_absence") is not True
                 or not isinstance(pub_val, str)
                 or pub_val not in _VERIFIED_CDM_PUBLICATION_STATES
@@ -489,15 +493,11 @@ def predischarge_approval_candidates_read(materials) -> tuple[bool, str]:
             return False, "source_readiness_unproven"
         for row in rows:
             body = str(row.get("record_content") or "").strip()
-            moment = parse_authoritative_datetime(
-                row.get("record_time")
-                or row.get("record_datetime")
-                or row.get("submit_time")
-                or row.get("submit_datetime")
-            )
+            moment = resolve_predischarge_course_business_time_068(key, row)
             if (
                 row.get("validation_material_state") in {"held", "version_review"}
                 or not body
+                or not has_substantive_course_body_068(row)
                 or not moment
             ):
                 return False, "source_readiness_unproven"
