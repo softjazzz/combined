@@ -582,9 +582,11 @@ def test_discharge_contract(databases, case):
                     q.execute("select to_jsonb(t) from cdm.discharge_record t")
     if case in (16, 24):
         # 出院锚点不唯一时，应在生成任何证明之前立即拒绝。
-        with pytest.raises(ValueError, match="^anchor_identity$"):
-            with issue(settings, DAY, batches, uuid4().hex):
-                pytest.fail("缺失或多余目标不可进入签发窗口")
+        with (
+            pytest.raises(ValueError, match="^anchor_identity$"),
+            issue(settings, DAY, batches, uuid4().hex),
+        ):
+            pytest.fail("缺失或多余目标不可进入签发窗口")
         assert not sql(cd, VIEW)
         assert sql(cd, "select count(*) from sync_delivery.coverage_068_history") == [(0,)]
         return
