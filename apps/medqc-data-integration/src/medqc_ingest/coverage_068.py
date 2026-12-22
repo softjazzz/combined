@@ -116,6 +116,71 @@ def fetch(c, sql, args=()):
     return c.fetchall()
 
 
+# 仅限 068 隔离试点。锁定 discharge-time-v1 的合同，扩列需再次复核。
+_DISCHARGE_MAPPING = "3317e7feecdcd73aadb02cc474aed3cd2f902a739a0cb40f3e762a2c16dc4652"
+_DISCHARGE_EXTRA = {
+    **dict.fromkeys(
+        (
+            "admission_condition",
+            "positive_assist_exam",
+            "treatment_course",
+            "discharge_condition",
+            "discharge_order",
+            "v2_schema",
+        ),
+        "text",
+    ),
+    **dict.fromkeys(
+        (
+            "condition_transform",
+            "resident_physician_sign",
+            "attending_physician_sign",
+            "chief_physician_sign",
+            "age_year",
+            "age_month",
+        ),
+        "character varying(100)",
+    ),
+    "chief_physician_sign_datetime": "timestamp with time zone",
+}
+
+
+def _discharge_shape(c, spec, mapping):
+    """兼容旧 26 列及经过核验的 39 列，连全空列也验证实际数据库定义。"""
+    if mapping != _DISCHARGE_MAPPING:
+        return None
+    actual = {
+        n: (t, nn)
+        for n, t, nn in fetch(
+            c,
+            """
+        select attname,pg_catalog.format_type(atttypid,atttypmod),attnotnull
+        from pg_catalog.pg_attribute where attrelid='cdm.discharge_record'::regclass
+        and attnum>0 and not attisdropped""",
+            (),
+        )
+    }
+    owned = {v.target: v.target_type for v in spec.publish.mappings}
+    if len(owned) != 26 or not owned.keys() <= actual.keys():
+        return None
+    extra = actual.keys() - owned.keys()
+    if extra and (
+        extra != _DISCHARGE_EXTRA.keys()
+        or any(actual[k] != (t, False) for k, t in _DISCHARGE_EXTRA.items())
+    ):
+        return None
+    for k, kind in owned.items():
+        allowed = {
+            "text": {"text", "character varying(100)"} if k != "record_content" else {"text"},
+            "datetime": {"timestamp without time zone"},
+            "date": {"date"},
+        }[kind]
+        typ, required = actual[k]
+        if typ not in allowed or required != (k in spec.publish.primary_key):
+            return None
+    return extra
+
+
 def reconcile(i, c, spec, identity, day, snap, batch, info):
     """逐键比对封闭源、批次、Raw、当前版本、归属、实际投影及回执。"""
     name = spec.name
@@ -296,6 +361,10 @@ def reconcile(i, c, spec, identity, day, snap, batch, info):
         c, "select count(*) from sync_delivery.receipt where interface_name=%s", (name,)
     )[0][0] != len(expected):
         fail("receipt_set")
+    extra = _discharge_shape(c, spec, mapping) if name == WEB[0] else set()
+    if extra is None:
+        fail("target_schema")
+        return
     targets = fetch(c, f"select to_jsonb(t) from cdm.{spec.publish.table} t")
     pk = spec.publish.primary_key
     target = {digest({k: r[k] for k in pk}): r for (r,) in targets}
@@ -349,7 +418,12 @@ def reconcile(i, c, spec, identity, day, snap, batch, info):
             if name == WEB[1] and row.get("record_datetime") != moment.replace(tzinfo=None):
                 fail("event_clock")
         normalized = {x: v.isoformat() if hasattr(v, "isoformat") else v for x, v in row.items()}
-        if target.get(k) != normalized:
+        if (
+            k not in target
+            or target[k].keys() != normalized.keys() | extra
+            or any(target[k][field] is not None for field in extra)
+            or any(target[k][field] != value for field, value in normalized.items())
+        ):
             fail("target_drift")
             continue
         evidence = {"target_key_hash": k, "generation": g, "row_sha256": digest(target[k])}

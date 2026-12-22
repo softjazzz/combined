@@ -30,8 +30,10 @@ def sql(setting, stmt, params=()):
         return rows
 
 
-def setup(settings):
+def setup(settings, *, full39=False):
     specs = {name: prepare(settings, name.split(".")[1]) for name in WEB}
+    if full39:
+        sql(settings[1], Path(__file__).with_name("coverage_068_39.sql").read_text(encoding="utf8"))
     sql(settings[1], D.read_text(encoding="utf8"))
     sql(
         settings[1],
@@ -371,12 +373,12 @@ CASES = [
 ]
 
 
-def run_r2(settings, case, consume=None):
+def run_r2(settings, case, consume=None, *, full39=False):
     from copy import deepcopy
 
     from medqc_ingest.coverage_068 import verify_digest
 
-    snaps = setup(settings)
+    snaps = setup(settings, full39=full39)
     daily, senior, clinical = snaps[WEB[1]], snaps[WEB[2]], snaps[CLIN]
     snaps[WEB[0]]["records"][0]["record_content"] = "病情平稳，今日出院。"
     daily["records"][0]["record_content"] = "今日一般情况平稳，继续观察。"
@@ -480,3 +482,119 @@ def run_r2(settings, case, consume=None):
 @pytest.mark.parametrize("case", CASES)
 def test_round_and_clinical(databases, case):
     run_r2(databases[0], case)
+
+
+@pytest.mark.parametrize("case", range(1, 25), ids=lambda n: f"R3-T{n:02}")
+def test_discharge_contract(databases, case):
+    settings = databases[0]
+    cd = settings[1]
+    snaps = setup(settings)
+    rec = snaps[WEB[0]]["records"][0]
+    if case != 1:
+        sql(cd, Path(__file__).with_name("coverage_068_39.sql").read_text(encoding="utf8"))
+    if case == 9:
+        rec["admission_date"] = "2026-12-10"
+        rec["submit_datetime"] = "2026-12-19 18:13:17.123456"
+    if case == 19:
+        rec["document_status"] = "Save"
+    if case == 20:
+        snaps[CLIN].update(records=[{"id": "other"}], total=1)
+    source(settings, snaps)
+    batches = collect(settings, DAY)
+
+    def current():
+        return sql(cd, "select to_jsonb(t) from cdm.discharge_record t")[0][0]
+
+    before = current()
+    assert len(before) == (26 if case == 1 else 39)
+    assert "ward_name" in before and before["ward_name"] is None
+    if case == 9:
+        assert before["submit_datetime"] == "2026-12-19T18:13:17.123456"
+        assert before["admission_date"] == "2026-12-10"
+        assert before["discharge_time"] == "2026-12-20T11:30:00"
+    if case == 12:
+        with issue(settings, DAY, batches, uuid4().hex) as old:
+            assert old["eligible"] and old["sources"][WEB[0]]["rows"][0]["row_sha256"] == digest(
+                before
+            )
+        assert not sql(cd, VIEW)
+    effects = {
+        3: "update cdm.discharge_record set record_content='正文改变'",
+        4: "alter table cdm.discharge_record drop column record_content",
+        5: "alter table cdm.discharge_record drop column ward_name",
+        6: "update cdm.discharge_record set discharge_order='其他来源'",
+        7: "alter table cdm.discharge_record add column unexpected text",
+        8: "update sync_delivery.contract set activation=activation+1 "
+        "where interface_name='web.discharge_record'",
+        10: "update cdm.discharge_record set ward_name=''",
+        12: "update cdm.discharge_record set age_year=''",
+        14: "update sync_delivery.receipt set generation=generation+1 "
+        "where interface_name='web.discharge_record'",
+        15: "update cdm.discharge_record set document_id='different'",
+        16: "delete from cdm.discharge_record",
+        21: "alter table cdm.discharge_record alter column "
+        "chief_physician_sign_datetime type timestamp",
+        22: "alter table cdm.discharge_record alter column submit_datetime type timestamp(0)",
+        23: "alter table cdm.discharge_record drop column age_year",
+        24: "insert into cdm.discharge_record(institute_id,patient_id,visit_id) "
+        "values('I','P','V2')",
+    }
+    if case in effects:
+        sql(cd, effects[case])
+    if case == 12:
+        assert digest(before) != digest(current())
+    if case == 13:
+        from medqc_ingest.coverage_068 import (
+            REV,
+            AcceptedManualCatalog,
+            ClosedSource,
+            ExtractService,
+            PostgresIngestRepository,
+        )
+
+        rec["record_content"] = "新版正文"
+        source(settings, snaps)
+        spec = AcceptedManualCatalog(projection_revision=REV).get("accepted_manual").specs[WEB[0]]
+        snap = snaps[WEB[0]]
+        adapter = ClosedSource(spec, snap["records"], DAY)
+        from medqc_ingest.coverage_068 import RunMode, bounds
+
+        result = ExtractService(lambda: adapter, PostgresIngestRepository(settings[0]), 23).run(
+            spec, DAY, RunMode.REPLAY, *bounds(DAY, 0)
+        )
+        batches[WEB[0]] = (result.batch_id, adapter.ended, digest(snap), 0)
+        assert current() == before
+    if case in (17, 18):
+        role = "read068_" + uuid4().hex[:12]
+        cols = ",".join(k for k in before if k != "record_content" or case == 17)
+        sql(
+            cd,
+            f"create role {role} login;grant usage on schema cdm to {role};"
+            f"grant select({cols}) on cdm.discharge_record to {role}",
+        )
+        args = dict(cd.connection_kwargs(), user=role)
+        with closing(psycopg2.connect(**args)) as db, db.cursor() as q:
+            if case == 17:
+                q.execute("select to_jsonb(t) from cdm.discharge_record t")
+                assert q.fetchone()[0] == before
+            else:
+                with pytest.raises(psycopg2.errors.InsufficientPrivilege):
+                    q.execute("select to_jsonb(t) from cdm.discharge_record t")
+    if case in (16, 24):
+        # 出院锚点不唯一时，应在生成任何证明之前立即拒绝。
+        with pytest.raises(ValueError, match="^anchor_identity$"):
+            with issue(settings, DAY, batches, uuid4().hex):
+                pytest.fail("缺失或多余目标不可进入签发窗口")
+        assert not sql(cd, VIEW)
+        assert sql(cd, "select count(*) from sync_delivery.coverage_068_history") == [(0,)]
+        return
+    with issue(settings, DAY, batches, uuid4().hex) as proof:
+        assert proof["eligible"] == (case in (1, 2, 9, 11, 17, 18)), proof["reasons"]
+        if proof["eligible"]:
+            assert proof["sources"][WEB[0]]["rows"][0]["row_sha256"] == digest(before)
+        else:
+            assert any(x.startswith(WEB[0] if case != 20 else CLIN) for x in proof["reasons"])
+        if os.getenv("COV_OUTPUT"):
+            (Path(os.environ["COV_OUTPUT"]) / f"R3-T{case:02}.json").write_text(
+                json.dumps(proof), encoding="utf8"
+            )
