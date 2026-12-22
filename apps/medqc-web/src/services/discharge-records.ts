@@ -334,6 +334,7 @@ export interface GenerateDraftOptions {
   confirmed_supplements?: ConfirmedSupplementInput[]
   draft_diagnosis_overrides?: Record<string, string>
   confirm_overwrite_existing?: boolean
+  expected_revision?: number
 }
 
 export interface ReviewOutput {
@@ -627,6 +628,9 @@ export function generateDraft(
   }
   if (modelOrOptions.confirm_overwrite_existing) {
     payload.confirm_overwrite_existing = true
+  }
+  if (typeof modelOrOptions.expected_revision === 'number') {
+    payload.expected_revision = modelOrOptions.expected_revision
   }
   return post<DischargeDraft>('generate', payload, signal)
 }

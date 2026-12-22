@@ -937,9 +937,119 @@ describe('AI 医生工作台 V1.0 全闭环 UI', () => {
     post.mockRejectedValueOnce(new Error('模拟模型服务超时'))
     await wrapper.get('[data-modal-title="重新生成出院记录"] .stub-modal-ok').trigger('click')
     await flushPromises()
-    expect(post.mock.calls[2][1]).toMatchObject({ confirm_overwrite_existing: true })
+    expect(post.mock.calls[2][1]).toMatchObject({ confirm_overwrite_existing: true, expected_revision: 2 })
     expect((wrapper.get('[aria-label="诊疗经过"]').element as HTMLTextAreaElement).value).toBe('被保护的既有手稿内容')
     expect(wrapper.text()).toContain('已保留当前稿')
     wrapper.unmount()
+  })
+
+  it('R2.2 并发重新生成保护：确认携带 expected_revision，冲突返回 409 弹出差异并阻止隐式保存；生成期间另存不推进基准', async () => {
+    // 1. 恢复 rev=2 后点击重新生成 -> 期间 B 保存 rev=3 -> 确认重生成收到 409 -> 弹冲突差异框，绝不覆盖，点击自检也不发隐式 PUT
+    post.mockResolvedValueOnce({
+      data: {
+        success: true,
+        data: {
+          exists: true,
+          draft_revision: 2,
+          material_version: 'a'.repeat(64),
+          current_material_version: 'a'.repeat(64),
+          material_changed: false,
+          values: { entry: '窗口A本地手稿abc', course: '诊疗经过A' },
+          prepared: makeRichDraft({ method: 'restored', draft_revision: 2 }),
+        },
+      },
+    })
+    const wrapper = mount(DischargeRecordPanel, {
+      props: { identity: identityA, documents: baseDocs },
+      global: { stubs: modalDrawerStubs },
+    })
+    await wrapper.get('[data-testid="load-session-btn"]').trigger('click')
+    await flushPromises()
+
+    await wrapper.get('[data-testid="header-regenerate-btn"]').trigger('click')
+    post.mockRejectedValueOnce({
+      response: {
+        status: 409,
+        data: {
+          detail: {
+            code: 'draft_revision_conflict',
+            message: '重新生成确认已过期：确认时基于修订 #2，服务端已更新至修订 #3',
+            expected_revision: 2,
+            current_revision: 3,
+            changed_fields: ['entry'],
+            server_values: { entry: '窗口A本地手稿abcOTHEREDIT' },
+          },
+        },
+      },
+    })
+    await wrapper.get('[data-modal-title="重新生成出院记录"] .stub-modal-ok').trigger('click')
+    await flushPromises()
+
+    expect(post.mock.calls[1][1]).toMatchObject({ confirm_overwrite_existing: true, expected_revision: 2 })
+    expect(wrapper.get('[data-modal-title="检测到并发编辑冲突（409）"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="conflict-diff-entry"]').text()).toContain('OTHEREDIT')
+    expect((wrapper.get('[aria-label="入院情况"]').element as HTMLTextAreaElement).value).toBe('窗口A本地手稿abc')
+
+    // 冲突挂起状态下点击自检 -> 绝不发隐式 PUT 或 /check
+    await wrapper.get('[data-testid="conflict-defer-btn"]').trigger('click')
+    await wrapper.get('footer button').trigger('click')
+    await flushPromises()
+    expect(put).toHaveBeenCalledTimes(0)
+    expect(post).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+
+    // 2. 时序二：生成期间 B 另存导致响应携带较新 draft_revision=3 -> 前端锁定确认基准 expected_revision=2，后续自检保存仍以 2 触发 409
+    post.mockReset()
+    put.mockReset()
+    post.mockResolvedValueOnce({
+      data: {
+        success: true,
+        data: {
+          exists: true,
+          draft_revision: 2,
+          material_version: 'a'.repeat(64),
+          current_material_version: 'a'.repeat(64),
+          material_changed: false,
+          values: { entry: '旧稿内容' },
+          prepared: makeRichDraft({ method: 'restored', draft_revision: 2 }),
+        },
+      },
+    })
+    const wrapper2 = mount(DischargeRecordPanel, {
+      props: { identity: identityA, documents: baseDocs },
+      global: { stubs: modalDrawerStubs },
+    })
+    await wrapper2.get('[data-testid="load-session-btn"]').trigger('click')
+    await flushPromises()
+
+    await wrapper2.get('[data-testid="header-regenerate-btn"]').trigger('click')
+    post.mockResolvedValueOnce({
+      data: { success: true, data: makeRichDraft({ draft_revision: 3 }) },
+    })
+    await wrapper2.get('[data-modal-title="重新生成出院记录"] .stub-modal-ok').trigger('click')
+    await flushPromises()
+
+    // 修订徽章必须保持确认基准 #2，绝不被响应静默推进为 #3
+    expect(wrapper2.get('[data-testid="draft-revision-badge"]').text()).toContain('服务端修订 #2')
+    put.mockRejectedValueOnce({
+      response: {
+        status: 409,
+        data: {
+          detail: {
+            message: '草稿版本冲突：预期 2，当前 3',
+            current_revision: 3,
+            changed_fields: ['entry'],
+            server_values: { entry: 'B在生成期间保存的OTHEREDIT' },
+          },
+        },
+      },
+    })
+    await wrapper2.get('footer button').trigger('click')
+    await flushPromises()
+    expect(put).toHaveBeenCalledTimes(1)
+    expect(put.mock.calls[0][1].expected_revision).toBe(2)
+    expect(wrapper2.get('[data-modal-title="检测到并发编辑冲突（409）"]').exists()).toBe(true)
+    expect(wrapper2.get('[data-testid="conflict-diff-entry"]').text()).toContain('B在生成期间保存的OTHEREDIT')
+    wrapper2.unmount()
   })
 })

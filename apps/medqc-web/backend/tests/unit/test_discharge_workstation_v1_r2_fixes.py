@@ -770,16 +770,144 @@ def test_r2_2_p0_3_generate_blocks_silent_overwrite_when_saved_draft_exists_with
     assert after_blocked["draft_revision"] == 1
     assert after_blocked["values"]["course"].endswith("[R22-PROTECTED-MANUAL]")
 
-    # 显式确认覆盖（confirm_overwrite_existing=True）后允许生成，且仍不自动覆盖 SQLite 中的旧 rev=1
+    # 缺少 expected_revision 即使携带 confirm_overwrite_existing=True 同样 409 拒绝
+    monkeypatch.setattr(api, "select_facts", _spy_select)
+    missing_rev_gen = client.post(
+        "/api/v1/discharge-records/generate",
+        json={**KEY, "confirm_overwrite_existing": True},
+    )
+    assert missing_rev_gen.status_code == 409
+    assert missing_rev_gen.json()["detail"]["code"] == "draft_revision_conflict"
+    assert not llm_called
+
+    # 显式确认覆盖且携带当前预期版本号 expected_revision=1 后允许正常无竞争生成，且仍不自动覆盖 SQLite 中的旧 rev=1
     monkeypatch.setattr(api, "select_facts", orig_select)
     confirmed_gen = client.post(
         "/api/v1/discharge-records/generate",
-        json={**KEY, "confirm_overwrite_existing": True},
+        json={**KEY, "confirm_overwrite_existing": True, "expected_revision": 1},
     )
     assert confirmed_gen.status_code == 200
     assert confirmed_gen.json()["data"]["draft_revision"] == 1
     still_stored = client.post("/api/v1/discharge-records/draft-session/load", json=KEY).json()["data"]
     assert still_stored["draft_revision"] == 1
     assert still_stored["values"]["course"].endswith("[R22-PROTECTED-MANUAL]")
+
+
+def test_r2_2_concurrent_regenerate_expected_revision_both_timings_and_normal(monkeypatch):
+    """覆盖并发重新生成两种时序与无竞争正常生成：
+    1) 时序一（确认弹窗打开期间 B 保存）：A 携旧 expected_revision（含初次 0 与已有 2）调用 /generate -> 调用模型前即返回 409，双方手稿保留；
+    2) 时序二（/generate 执行期间 B 另存）：/generate 返回确认基准 rev，后续 PUT /draft-session 以确认时 expected_revision 写入 -> SQLite CAS 返回 409，B 标记不丢失；
+    3) 无竞争正常生成：初次 expected_revision=0 与已有草稿 expected_revision=current_rev 均正常 200。
+    """
+    case = _make_case()
+    user = {"id": "doc-r22-conc", "roles": ["doctor"], "institute_id": KEY["institute_id"]}
+    client = _build_app(monkeypatch, case, user)
+
+    # 无竞争初次生成（expected_revision=0）
+    g0 = client.post("/api/v1/discharge-records/generate", json={**KEY, "expected_revision": 0})
+    assert g0.status_code == 200
+    ver = g0.json()["data"]["version"]
+    vals0 = _field_values(g0.json()["data"])
+
+    # 保存 rev=1，再由会话 B 保存 rev=2（含 OTHEREDIT）
+    s1 = client.put(
+        "/api/v1/discharge-records/draft-session",
+        json={**KEY, "expected_revision": 0, "material_version": ver, "values": {**vals0, "entry": vals0["entry"] + "abc"}},
+    ).json()["data"]
+    assert s1["draft_revision"] == 1
+
+    # 时序一（初次无稿 0 过期）：A 基于 expected_revision=0 确认重新生成，但服务端已是 rev=1 -> 调用模型前 409
+    llm_called: list[str] = []
+    orig_select = api.select_facts
+
+    async def _forbid_select(*a, **kw):
+        llm_called.append("select_facts")
+        raise AssertionError("版本冲突时不得进入生成逻辑")
+
+    monkeypatch.setattr(api, "select_facts", _forbid_select)
+    stale_zero = client.post(
+        "/api/v1/discharge-records/generate",
+        json={**KEY, "confirm_overwrite_existing": True, "expected_revision": 0},
+    )
+    assert stale_zero.status_code == 409
+    assert stale_zero.json()["detail"]["current_revision"] == 1
+    assert "abc" in stale_zero.json()["detail"]["server_values"]["entry"]
+    assert not llm_called
+
+    # 窗口 A 看到 rev=1 打开确认窗，期间会话 B 保存 rev=2（OTHEREDIT）
+    s2 = client.put(
+        "/api/v1/discharge-records/draft-session",
+        json={**KEY, "expected_revision": 1, "material_version": ver, "values": {**vals0, "entry": vals0["entry"] + "abcOTHEREDIT"}},
+    ).json()["data"]
+    assert s2["draft_revision"] == 2
+
+    # 时序一（确认期间 B 另存 rev=2）：A 持 expected_revision=1 确认重新生成 -> 调用模型前 409，不调用模型，OTHEREDIT 完整保留
+    stale_rev1 = client.post(
+        "/api/v1/discharge-records/generate",
+        json={**KEY, "confirm_overwrite_existing": True, "expected_revision": 1},
+    )
+    assert stale_rev1.status_code == 409
+    detail1 = stale_rev1.json()["detail"]
+    assert detail1["code"] == "draft_revision_conflict"
+    assert detail1["expected_revision"] == 1
+    assert detail1["current_revision"] == 2
+    assert "OTHEREDIT" in detail1["server_values"]["entry"]
+    assert not llm_called
+
+    # 时序二（/generate 执行期间 B 另存 rev=3）：A 持 expected_revision=2 通过前置检查，生成期间 B 保存 rev=3（MID_GEN_B）
+    injected_mid = []
+
+    async def _mid_gen_select(material, draft):
+        if not injected_mid:
+            injected_mid.append(1)
+            r_mid = client.put(
+                "/api/v1/discharge-records/draft-session",
+                json={
+                    **KEY,
+                    "expected_revision": 2,
+                    "material_version": ver,
+                    "values": {**vals0, "entry": vals0["entry"] + "abcOTHEREDIT_MID_GEN_B"},
+                },
+            )
+            assert r_mid.status_code == 200
+            assert r_mid.json()["data"]["draft_revision"] == 3
+        return await orig_select(material, draft)
+
+    monkeypatch.setattr(api, "select_facts", _mid_gen_select)
+    g_mid = client.post(
+        "/api/v1/discharge-records/generate",
+        json={**KEY, "confirm_overwrite_existing": True, "expected_revision": 2},
+    )
+    assert g_mid.status_code == 200
+    # 响应必须坚守前置确认基准 rev=2，绝不可悄悄推进为 3
+    assert g_mid.json()["data"]["draft_revision"] == 2
+
+    # 窗口 A 后续以确认基准 expected_revision=2 落库保存 -> SQLite CAS 必须返回 409，B 的 MID_GEN_B 标记不被覆盖
+    new_vals = _field_values(g_mid.json()["data"])
+    save_after_mid = client.put(
+        "/api/v1/discharge-records/draft-session",
+        json={**KEY, "expected_revision": 2, "material_version": ver, "values": new_vals},
+    )
+    assert save_after_mid.status_code == 409
+    assert save_after_mid.json()["detail"]["current_revision"] == 3
+    latest = client.post("/api/v1/discharge-records/draft-session/load", json=KEY).json()["data"]
+    assert latest["draft_revision"] == 3
+    assert "MID_GEN_B" in latest["values"]["entry"]
+
+    # 无竞争正常重新生成：按最新 expected_revision=3 确认并落库 -> 200 且 rev=4
+    monkeypatch.setattr(api, "select_facts", orig_select)
+    g_ok = client.post(
+        "/api/v1/discharge-records/generate",
+        json={**KEY, "confirm_overwrite_existing": True, "expected_revision": 3},
+    )
+    assert g_ok.status_code == 200
+    assert g_ok.json()["data"]["draft_revision"] == 3
+    s_ok = client.put(
+        "/api/v1/discharge-records/draft-session",
+        json={**KEY, "expected_revision": 3, "material_version": ver, "values": _field_values(g_ok.json()["data"])},
+    )
+    assert s_ok.status_code == 200
+    assert s_ok.json()["data"]["draft_revision"] == 4
+
 
 

@@ -101,6 +101,7 @@ class Generate(Case):
         Literal["admission_dx", "discharge_dx"], Annotated[str, Field(max_length=4000)]
     ] = Field(default_factory=dict)
     confirm_overwrite_existing: bool = False
+    expected_revision: int | None = Field(default=None, ge=0)
 
 
 class ReviseRequest(Case):
@@ -403,6 +404,24 @@ async def generate(request: Request, response: Response, payload: Generate, user
     if can_review and actor_id.strip():
         existing_session = load_session(actor_id, tri_key)
         draft_revision = int(existing_session.get("draft_revision") or 0)
+        # R2.2 并发重新生成保护：调用模型前先核对用户确认时所见的 expected_revision（含初次无稿 0）
+        if payload.expected_revision is not None and payload.expected_revision != draft_revision:
+            raise HTTPException(
+                409,
+                detail={
+                    "code": "draft_revision_conflict",
+                    "message": (
+                        f"重新生成确认已过期：确认时基于修订 #{payload.expected_revision}，"
+                        f"服务端已更新至修订 #{draft_revision}，已保留双方手稿，请先对照差异后再决定"
+                    ),
+                    "expected_revision": payload.expected_revision,
+                    "current_revision": draft_revision,
+                    "draft_revision": draft_revision,
+                    "changed_fields": list(existing_session.get("last_changed_fields") or []),
+                    "updated_at": existing_session.get("updated_at"),
+                    "server_values": dict(existing_session.get("values") or {}),
+                },
+            )
         # R2.2 P0-3：服务端已存在本人暂存草稿且未明确确认覆盖时，在调用任何模型前直接阻断并返回 409
         if existing_session.get("exists") and not payload.confirm_overwrite_existing:
             raise HTTPException(
@@ -419,6 +438,24 @@ async def generate(request: Request, response: Response, payload: Generate, user
                     "material_version": str(existing_session.get("material_version") or ""),
                     "updated_at": existing_session.get("updated_at"),
                     "changed_fields": list(existing_session.get("last_changed_fields") or []),
+                },
+            )
+        # 已有暂存草稿且声明覆盖时，必须携带明确的 expected_revision 以防静默覆盖并发新版本
+        if existing_session.get("exists") and payload.confirm_overwrite_existing and payload.expected_revision is None:
+            raise HTTPException(
+                409,
+                detail={
+                    "code": "draft_revision_conflict",
+                    "message": (
+                        f"确认重新生成缺少预期草稿版本号（服务端当前为修订 #{draft_revision}），"
+                        "已保留双方手稿，请先核对最新版本后再确认"
+                    ),
+                    "expected_revision": None,
+                    "current_revision": draft_revision,
+                    "draft_revision": draft_revision,
+                    "changed_fields": list(existing_session.get("last_changed_fields") or []),
+                    "updated_at": existing_session.get("updated_at"),
+                    "server_values": dict(existing_session.get("values") or {}),
                 },
             )
 

@@ -2718,9 +2718,15 @@ function confirmRegenerateProceed() {
   if (!baseOpts.model && model.value) {
     baseOpts.model = model.value
   }
+  // 严格绑定弹窗展示给医生的预期修订号（含初次无稿 0），绝不允许静默覆盖确认期间产生的新版本
+  const expectedRev =
+    typeof overwriteGuardContext.value?.savedRevision === 'number'
+      ? overwriteGuardContext.value.savedRevision
+      : serverDraftRevision.value
   const confirmedOpts: GenerateDraftOptions = {
     ...baseOpts,
     confirm_overwrite_existing: true,
+    expected_revision: expectedRev,
   }
   pendingGenerateOptions.value = undefined
   overwriteGuardContext.value = null
@@ -3384,7 +3390,24 @@ async function generate(options?: GenerateDraftOptions) {
     conflictModalOpen.value = false
     restoredMaterialMismatch.value = null
     autoSaveStatus.value = 'idle'
-    if (typeof result.draft_revision === 'number') {
+    const pinnedExpectedRev =
+      typeof options?.expected_revision === 'number' ? options.expected_revision : undefined
+    if (typeof pinnedExpectedRev === 'number') {
+      // 严禁用响应中的修订号静默推进确认基准；若生成期间另一窗口另存新版本，后续落库仍按确认时基准触发 409
+      serverDraftRevision.value = pinnedExpectedRev
+      if (pinnedExpectedRev > 0) {
+        knownSavedSessionRev.value = Math.max(knownSavedSessionRev.value, pinnedExpectedRev)
+      }
+      hasServerDraftRevision.value = true
+      if (pinnedExpectedRev > 0) {
+        localEditSeq.value = 1
+        lastSavedEditSeq.value = 0
+        autoSaveStatus.value = 'dirty'
+      } else {
+        localEditSeq.value = 0
+        lastSavedEditSeq.value = 0
+      }
+    } else if (typeof result.draft_revision === 'number') {
       serverDraftRevision.value = result.draft_revision
       if (result.draft_revision > 0) {
         knownSavedSessionRev.value = Math.max(knownSavedSessionRev.value, result.draft_revision)
@@ -3417,6 +3440,10 @@ async function generate(options?: GenerateDraftOptions) {
         savedRevision: e.currentRevision,
         updatedAt: e.updatedAt,
       })
+      return
+    }
+    if (e instanceof DraftRevisionConflictError) {
+      openConflictDialog(e)
       return
     }
     const preserveHint = draft.value
