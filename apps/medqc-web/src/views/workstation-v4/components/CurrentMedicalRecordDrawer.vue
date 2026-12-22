@@ -149,8 +149,7 @@
 
 <script setup lang="ts">
 import { Alert, Button, Drawer, message } from 'ant-design-vue'
-import { computed, inject, nextTick, ref, watch } from 'vue'
-import { routeLocationKey, routerKey } from 'vue-router'
+import { computed, getCurrentInstance, nextTick, ref, watch } from 'vue'
 import HospitalLoading from '@/components/qc/HospitalLoading.vue'
 import MqIcon from '@/components/icons/MqIcon.vue'
 import { useMinimumLoading } from '@/composables/useMinimumLoading'
@@ -191,8 +190,9 @@ const workbenchRef = ref<{
 } | null>(null)
 const pendingPanoramaDoc = ref<PanoramaOpenDocumentPayload | null>(null)
 
-const router = inject(routerKey, null)
-const route = inject(routeLocationKey, null)
+const instance = getCurrentInstance()
+const router = instance?.appContext.config.globalProperties.$router ?? null
+const route = instance?.appContext.config.globalProperties.$route ?? null
 
 const canOpenPanorama = computed(
   () => Boolean(props.record?.visitId) && canActiveUserViewPatientPanorama(),

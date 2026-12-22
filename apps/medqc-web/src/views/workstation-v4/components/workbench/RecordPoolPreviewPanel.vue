@@ -112,8 +112,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { computed, getCurrentInstance } from 'vue'
 import { buildDoctorWorkstationLocation } from '../../utils/doctorWorkstationRoute'
 import { useQcResultVisibility } from '@/composables/useQcResultVisibility'
 import type { WorkbenchRow } from './BatchTablePanel.vue'
@@ -144,8 +143,9 @@ const emit = defineEmits<{
   'run-qc': [recordKey: string]
 }>()
 
-const router = useRouter()
-const route = useRoute()
+const instance = getCurrentInstance()
+const router = instance?.appContext.config.globalProperties.$router ?? null
+const route = instance?.appContext.config.globalProperties.$route ?? null
 const rowKey = computed(() => props.row?.recordKey || props.row?.id || '')
 const canOpenDoctorWorkstation = computed(() =>
   Boolean(props.row?.instituteId && props.row?.patientId && props.row?.visitId && router),
