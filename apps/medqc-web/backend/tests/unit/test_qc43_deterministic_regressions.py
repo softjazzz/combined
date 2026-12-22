@@ -7,7 +7,11 @@ from app.services.luxian_0609.course_quality.rules_008_009 import _severity_acti
 from app.services.luxian_0609.extended_document.transfer_documentation import evaluate_transfer_documentation
 from app.services.luxian_0609.extended_document.rule_076 import death_time_from_body
 from app.services.luxian_0609.extended_document.physician_handoff import evaluate_physician_handoff
-from app.services.luxian_0609.extended_document.discharge_family import _discharge_approval_path
+from app.services.luxian_0609.extended_document.discharge_approval_extraction import (
+    PASSAGE_SCHEMA_VERSION,
+    DischargeApprovalInput,
+    extract_discharge_approval,
+)
 
 
 def test_overlapping_severity_stop_does_not_end_other_order():
@@ -34,12 +38,38 @@ def test_chinese_death_datetime_without_space_is_valid():
     assert death_time_from_body({"record_content": "死亡时间：2026年01月01日10时30分。"}) == datetime(2026, 1, 1, 10, 30)
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("body", (
     "患者要求自动出院，未请示上级医师，已签署自动出院告知书。",
     "患者要求自动出院，拟请示上级医师，已签署自动出院告知书。",
 ))
-def test_automatic_discharge_requires_affirmative_consult(body):
-    assert _discharge_approval_path({"record_content": body}, source_key="daily_course_record") is None
+async def test_automatic_discharge_requires_affirmative_consult(body):
+    """R4（B2 迁移）：缺少 senior_consulted_passage_id 时确定性拦截，绝不放行 automatic_discharge。"""
+    import json
+
+    class _Stub:
+        def supports_strict_json_schema(self): return True
+        async def generate(self, prompt, **kw):
+            payload = {"schema_version": PASSAGE_SCHEMA_VERSION, "items": [{
+                "local_doc_id": "doc_01", "discharge_context": "automatic",
+                "opinion": "automatic_discharge", "role": "senior",
+                "passage_id": "doc_01:1", "conflicting_passage_id": "",
+                "automatic_discharge_evidence": {
+                    "senior_consulted_passage_id": "",
+                    "risk_informed_or_dissuaded_passage_id": "doc_01:1",
+                    "form_signed_passage_id": "doc_01:1",
+                },
+            }]}
+            return {"choices": [{"message": {"content": json.dumps(payload, ensure_ascii=False)}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 40, "completion_tokens": 25, "total_tokens": 65}}
+
+    res = await extract_discharge_approval(
+        (DischargeApprovalInput("doc_01", "daily_course_record", body),),
+        _Stub(),
+        numbered_passages=True,
+    )
+    assert res.state == "ready"
+    assert res.assertions[0].opinion != "automatic_discharge"
 
 
 @pytest.mark.parametrize("name,status", (("更换经治医师", "取消"), ("拟更换经治医师", "")))
