@@ -1244,6 +1244,19 @@
                     {{ sourceText(fact) }}
                   </p>
                 </details>
+                <div
+                  v-if="fact.document_id"
+                  class="inline-actions"
+                >
+                  <Button
+                    size="small"
+                    type="link"
+                    data-testid="evidence-locate-source-btn"
+                    @click="openSourceDocument(fact.document_id, fact.document_type)"
+                  >
+                    定位原文
+                  </Button>
+                </div>
               </article>
             </template>
             <details
@@ -1899,15 +1912,11 @@ function isProseFieldKey(key: string): key is ProseFieldKey {
 
 const admissionField = computed(() => draft.value?.fields.find((f) => f.key === 'admission_dx'))
 const dischargeDxField = computed(() => draft.value?.fields.find((f) => f.key === 'discharge_dx'))
-const hasProseContent = computed(() =>
-  proseFields.value.some((f) => Boolean((values.value[f.key] || '').trim())),
-)
 const showPrepareSheet = computed(() =>
   Boolean(
     props.autoBootstrap &&
       draft.value &&
       draft.value.method === 'prepared_only' &&
-      !hasProseContent.value &&
       !dismissPrepareSheet.value &&
       draft.value.can_review,
   ),
