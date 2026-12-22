@@ -554,16 +554,18 @@ def _passage_prompt(
         "【判定口径 B1（上级同意或明确出院安排）】\n"
         "1. approved：必须有明确的上级医师同意、准予、予以、办理或实际安排本次出院的语义（不要求出现“同意出院”四字；"
         "遇到患者或家属要求出院时须继续核对同一文书后续段落中的处置，如“拟明日带药出院”“今日办理出院”“请示上级医生后办理出院手续”"
-        "“经请示上级医师予以/医院办理出院”“予换药/拆线/拔管后出院”且无未满足前提均属approved）。\n"
+        "“经请示上级医师予以/医院办理出院”“予换药/拆线/拔管后出院”且无未满足前提均属approved）；"
+        "opinion=approved时，passage_id所指段落本身必须明确记载出院或离院处置，不得引用仅描述病情好转或体格检查而未提及出院的段落。\n"
         "2. 以下单独存在绝不足以判approved（须按实质判not_found/conditional/patient_request/denied）："
         "仅有出院诊断栏目、仅有出院医嘱模板、仅有出院带药清单、仅有出院后复查随访安排、仅表述已出院事实、"
         "仅有上级查房标题而正文无出院意见、仅患者/家属要求出院（同篇无医师处置时才用patient_request）、"
         "仅下级/经治医师建议出院、尚待请示/审批/评估（如“待请示上级医生后才能办理出院手续”用conditional），"
         "或附有尚未满足的前提条件（如“若明日体温正常可出院”）；上级医师明确不同意出院用denied。\n"
         "【判定口径 B2（自动出院三项独立证据）】\n"
-        "3. 若本篇属自动出院情形，即使本篇仅记载三项手续中的1项或2项，也请将本篇已具备的对应段落编号分别填入automatic_discharge_evidence（以便跨同窗文书合并核实）；"
+        "3. 若本篇属自动出院或放弃治疗离院情形（discharge_context=automatic），即使本篇仅记载三项手续中的1项或2项，也请将本篇已具备的对应段落编号分别填入automatic_discharge_evidence（以便跨同窗文书合并核实）；"
+        "三项子字段必须分别对应原文明确记载的独立事实，缺项必须留空字符串\"\"；严禁仅因出现《自动出院告知书》/签字字样就推定已实施劝阻或风险告知，也不得以普通《拒绝治疗/知情同意书》或《转院知情同意书》替代《自动出院书》；"
         "仅当本篇同时具备全部三项手续（senior_consulted、risk_informed_or_dissuaded、form_signed均非空且已完成，非拟/待/未）且无矛盾时，本篇opinion才填automatic_discharge（role填senior）；"
-        "若缺少任一项，按本篇实际语义填patient_request/conditional/not_found（不得填automatic_discharge或approved）。\n"
+        "若缺少任一项，按本篇实际语义填patient_request/conditional/not_found（绝不得填automatic_discharge或approved）。\n"
         "【判定口径 B3（全文时序、撤回与三态区分）】\n"
         "4. 通读全篇判断本次住院最终有效意见：若前文同意出院，但后文明确撤回出院决定、撤销出院医嘱、取消原定出院手续、撤回上述决定、暂缓出院或改要求继续住院，且后续无上级医师新的无条件明确批准，不得判approved（按实质判denied/conditional，或存在无法消解矛盾时判conflicting并填写conflicting_passage_id）；"
         "若撤回后仅出现附条件计划（如“若明日体温正常可出院”）或仅下级医师建议（如“住院医师提出拟明日出院”），不构成有效再批准，仍不得判approved；"
@@ -1267,6 +1269,23 @@ def _is_template_only_passage(quote: str) -> bool:
     return "出院" not in stripped and "离院" not in stripped
 
 
+def _passage_lacks_any_discharge_anchor(quote: str) -> bool:
+    """结构性引文核验（非语义裁决）：approved 引文若完全未提及出院/离院/回家/返家，触发单次复核防止纯查体段误引。"""
+    return not quote or not any(token in quote for token in ("出院", "离院", "回家", "返家"))
+
+
+def _is_automatic_or_transfer_approved_bypass(assertion: DischargeApprovalAssertion) -> bool:
+    """B2 结构不变量：discharge_context=automatic（三项未齐）或 transfer 不得借 opinion=approved 绕过三项门禁。"""
+    if assertion.opinion != "approved":
+        return False
+    if assertion.discharge_context == "transfer":
+        return True
+    if assertion.discharge_context == "automatic":
+        auto_ev = assertion.automatic_discharge_evidence
+        return auto_ev is None or not auto_ev.is_complete
+    return False
+
+
 def _finalize_extraction_diagnostics(
     extraction: DischargeApprovalExtraction,
     *,
@@ -1425,11 +1444,18 @@ async def extract_discharge_approval(
             total_tokens,
             total_time,
         )
-    # 方案 C 针对性单次语义复核触发器（仅限高风险模板/混合主体/条件/显式矛盾，绝不以正则裁决推翻模型语义）。
+    # 方案 C 针对性单次语义复核触发器（仅限高风险模板/空出院锚点/自动或转院绕过/混合主体/条件/显式矛盾）。
     instruction_ids = {
         assertion.local_doc_id for assertion in result.assertions
         if assertion.opinion == "approved"
-        and _is_template_only_passage(assertion.quote)
+        and (
+            _is_template_only_passage(assertion.quote)
+            or _passage_lacks_any_discharge_anchor(assertion.quote)
+        )
+    }
+    auto_bypass_ids = {
+        assertion.local_doc_id for assertion in result.assertions
+        if _is_automatic_or_transfer_approved_bypass(assertion)
     }
     conflict_ids = {
         assertion.local_doc_id for assertion in result.assertions
@@ -1455,17 +1481,25 @@ async def extract_discharge_approval(
             )
         )
     }
-    pending_ids = instruction_ids | conflict_ids | role_ids | condition_ids
+    pending_ids = instruction_ids | auto_bypass_ids | conflict_ids | role_ids | condition_ids
     if pending_ids:
         if recovery_used:
             # 共享补核预算（最多 2 次调用）已耗尽：
-            # 若仅因存在未消解的正反冲突（conflict_ids）且无其他解析失败，保守降级为 conflicting（落入 data_gap）；
+            # 若仅因存在未消解的正反冲突（conflict_ids）或自动/转院上下文绕过（auto_bypass_ids），直接保守降级；
             # 若仍存在模板/主体/条件高风险未完成复核，维持未完成技术失败合同。
-            if pending_ids == conflict_ids:
+            if pending_ids <= (conflict_ids | auto_bypass_ids):
                 downgraded = tuple(
                     replace(assertion, opinion="conflicting")
                     if assertion.local_doc_id in conflict_ids
-                    else assertion
+                    else (
+                        replace(
+                            assertion,
+                            opinion="not_found" if assertion.discharge_context == "transfer" else "conditional",
+                            role="unknown" if assertion.discharge_context == "transfer" else assertion.role,
+                        )
+                        if assertion.local_doc_id in auto_bypass_ids
+                        else assertion
+                    )
                     for assertion in result.assertions
                 )
                 return replace(result, assertions=downgraded, recovery_plan=None)
@@ -1498,7 +1532,7 @@ async def extract_discharge_approval(
         repaired = await _extract_discharge_approval_once(
             pending_documents,
             llm_client,
-            instruction_correction=bool(instruction_ids | conflict_ids),
+            instruction_correction=bool(instruction_ids | auto_bypass_ids | conflict_ids),
             role_correction=bool(role_ids),
             condition_correction=bool(condition_ids),
             numbered_passages=numbered_passages,
@@ -1526,20 +1560,28 @@ async def extract_discharge_approval(
             api_time=result.api_time + repaired.api_time,
             recovery_plan=None,
         )
-    # 二次复核后若模型仍同时声明 approved 与非空冲突段落，保守标为 conflicting（落入 data_gap）；
-    # 若复核后仍仅指向纯出院医嘱/诊断/带药模板段落（无任何批准上下文），保守标为 unknown（落入 data_gap），
-    # 不再使用宽泛词面正则将模型语义强转为 technical_error。
+    # 二次复核后执行确定性结构不变量兜底（绝不以医学语义正则强转 technical_error）：
+    # 1. 同时声明 approved 与非空冲突段落 -> 保守标为 conflicting（data_gap）；
+    # 2. discharge_context=automatic（三项未齐）或 transfer 仍标 approved -> 保守降级（保留已填部分 B2 证据供跨文书合并）；
+    # 3. 仍仅指向纯模板段落或完全不含出院/离院锚点的段落 -> 保守标为 unknown。
     if numbered_passages and result.state == "ready":
-        resolved_assertions = tuple(
-            replace(assertion, opinion="conflicting")
-            if assertion.opinion == "approved" and assertion.conflicting_passage_id
-            else (
-                replace(assertion, opinion="unknown", role="unknown")
-                if assertion.opinion == "approved" and _is_template_only_passage(assertion.quote)
-                else assertion
-            )
-            for assertion in result.assertions
-        )
+        resolved_list: list[DischargeApprovalAssertion] = []
+        for assertion in result.assertions:
+            if assertion.opinion == "approved" and assertion.conflicting_passage_id:
+                resolved_list.append(replace(assertion, opinion="conflicting"))
+            elif _is_automatic_or_transfer_approved_bypass(assertion):
+                if assertion.discharge_context == "transfer":
+                    resolved_list.append(replace(assertion, opinion="not_found", role="unknown"))
+                else:
+                    resolved_list.append(replace(assertion, opinion="conditional"))
+            elif assertion.opinion == "approved" and (
+                _is_template_only_passage(assertion.quote)
+                or _passage_lacks_any_discharge_anchor(assertion.quote)
+            ):
+                resolved_list.append(replace(assertion, opinion="unknown", role="unknown"))
+            else:
+                resolved_list.append(assertion)
+        resolved_assertions = tuple(resolved_list)
         if resolved_assertions != result.assertions:
             result = replace(result, assertions=resolved_assertions)
     return _finalize_extraction_diagnostics(result)

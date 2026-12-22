@@ -773,3 +773,92 @@ def test_r4_group_f_frozen_20_challenge_catalog_integrity() -> None:
     assert len(set(ids)) == 20
     assert sum(1 for item in R4_INDEPENDENT_CHALLENGE_20 if item["expected_allow_approved"]) == 9
     assert sum(1 for item in R4_INDEPENDENT_CHALLENGE_20 if not item["expected_allow_approved"]) == 11
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_r4_group_d_approved_without_discharge_anchor_triggers_recheck_and_blocks_false_pass() -> None:
+    """结构性引文核验：模型在仅含体格检查、未提及出院/离院的段落误标 approved 时，必须触发复核且不得假放行 compliant。"""
+    rows = {
+        "senior_course_record": [{
+            "document_id": "sen-exam-only",
+            "document_title": "副主任医师查房记录",
+            "record_time": "2026-07-03 08:30:00",
+            "record_content": "副主任医师查房：患者目前呼吸困难好转，双肺未闻及干湿啰音，心律齐，双下肢不肿。出院医嘱：低盐饮食，门诊复查。",
+        }]
+    }
+    hallucinated = _r4_payload({
+        "local_doc_id": "doc_01",
+        "discharge_context": "ordinary",
+        "opinion": "approved",
+        "role": "senior",
+        "passage_id": "doc_01:1",
+    })
+    corrected = _r4_payload({
+        "local_doc_id": "doc_01",
+        "discharge_context": "ordinary",
+        "opinion": "not_found",
+        "role": "unknown",
+        "passage_id": "",
+    })
+    # 情形 1：复核后模型纠正为 not_found -> 完整材料直达 non_compliant
+    c1, ex1 = await _run_068_formal_pipeline(rows, _ScriptedLLM([hallucinated, corrected]), mode="pdf_verified")
+    assert c1["status"] == "non_compliant" and c1["reason_code"] == "requirement_violated"
+    assert ex1.llm_call_count == 2
+
+    # 情形 2：即使复核后仍坚持引用无出院锚点的纯查体段 -> 保守降级为 data_gap，绝不误放行 compliant
+    c2, ex2 = await _run_068_formal_pipeline(rows, _ScriptedLLM([hallucinated, hallucinated]), mode="pdf_verified")
+    assert c2["status"] == "data_gap" and c2["reason_code"] == "positive_assertion_not_explicit"
+    assert ex2.llm_call_count == 2
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_r4_group_b_automatic_or_transfer_context_cannot_bypass_b2_via_approved() -> None:
+    """B2 结构不变量：discharge_context=automatic（三项未齐）或 transfer 即使被标 approved，也不得绕过三项门禁放行 compliant。"""
+    auto_rows = {
+        "daily_course_record": [{
+            "document_id": "daily-auto-bypass",
+            "document_title": "日常病程记录",
+            "record_time": "2026-07-03 08:30:00",
+            "record_content": "家属要求出院，拒绝继续治疗并签字，请示上级医师后予以办理出院。",
+        }]
+    }
+    auto_bypass = _r4_payload({
+        "local_doc_id": "doc_01",
+        "discharge_context": "automatic",
+        "opinion": "approved",
+        "role": "senior",
+        "passage_id": "doc_01:1",
+        "automatic_discharge_evidence": {
+            "senior_consulted_passage_id": "doc_01:1",
+            "risk_informed_or_dissuaded_passage_id": "",
+            "form_signed_passage_id": "",
+        },
+    })
+    c_auto, ex_auto = await _run_068_formal_pipeline(
+        auto_rows, _ScriptedLLM([auto_bypass, auto_bypass]), mode="pdf_verified"
+    )
+    assert c_auto["status"] == "non_compliant" and c_auto["reason_code"] == "requirement_violated"
+    assert ex_auto.llm_call_count == 2
+
+    transfer_rows = {
+        "daily_course_record": [{
+            "document_id": "daily-transfer-bypass",
+            "document_title": "日常病程记录",
+            "record_time": "2026-07-03 08:30:00",
+            "record_content": "家属要求转上级医院治疗，请示上级医师并签转院同意书后办理离院。",
+        }]
+    }
+    transfer_bypass = _r4_payload({
+        "local_doc_id": "doc_01",
+        "discharge_context": "transfer",
+        "opinion": "approved",
+        "role": "senior",
+        "passage_id": "doc_01:1",
+    })
+    c_tr, ex_tr = await _run_068_formal_pipeline(
+        transfer_rows, _ScriptedLLM([transfer_bypass, transfer_bypass]), mode="pdf_verified"
+    )
+    assert c_tr["status"] == "non_compliant" and c_tr["reason_code"] == "requirement_violated"
+    assert ex_tr.llm_call_count == 2
