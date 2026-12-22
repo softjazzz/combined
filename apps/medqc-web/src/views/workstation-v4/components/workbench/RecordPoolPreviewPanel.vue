@@ -114,6 +114,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { buildDoctorWorkstationLocation } from '../../utils/doctorWorkstationRoute'
 import { useQcResultVisibility } from '@/composables/useQcResultVisibility'
 import type { WorkbenchRow } from './BatchTablePanel.vue'
 import { patientAvatarSrc } from '../qc/patient-avatar'
@@ -152,20 +153,15 @@ const canOpenDoctorWorkstation = computed(() =>
 function openDoctorWorkstation() {
   const row = props.row
   if (!row || !row.instituteId || !row.patientId || !row.visitId || !router) return
-  void router.push({
-    name: 'WorkstationV5PatientWorkstation',
-    query: {
-      institute_id: row.instituteId,
-      patient_id: row.patientId,
-      visit_id: row.visitId,
-      name: row.patientName || '',
-      department: row.department || '',
-      admission: row.admissionDate || '',
-      discharge: row.dischargeDate || '',
+  void router.push(
+    buildDoctorWorkstationLocation({
+      instituteId: row.instituteId,
+      patientId: row.patientId,
+      visitId: row.visitId,
       tab: 'discharge',
       from: route?.fullPath || '/workstation-v5/worklist',
-    },
-  })
+    }),
+  )
 }
 // 住院状态与列表共用同一口径
 const status = computed(() => (props.row ? resolvedHospitalizationStatus(props.row) : 'unknown'))

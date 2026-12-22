@@ -1,5 +1,6 @@
 import { SAMPLE_RULE_SET_RUN_TIMEOUT_MS } from '@/config/requestTimeouts'
 import { serializeCaseRecordKey } from '../utils/caseRecordKey'
+import { buildDoctorWorkstationLocation } from '../utils/doctorWorkstationRoute'
 import { useWorkstationConfirmation } from '@/components/layout/workstationConfirmation'
 import { computed, h, onBeforeUnmount, onMounted, onUnmounted, ref } from 'vue'
 import { deferredComponent } from './deferredComponent'
@@ -1296,20 +1297,15 @@ export function useCustomerSampleValidationController() {
 
   function openPatientDoctorWorkstation(record: ManualSamplePoolRecord) {
     if (!record.matched_visit_id || !record.matched_patient_id || !record.matched_institute_id) return
-    void router.push({
-      name: 'WorkstationV5PatientWorkstation',
-      query: {
-        institute_id: record.matched_institute_id,
-        patient_id: record.matched_patient_id,
-        visit_id: record.matched_visit_id,
-        name: record.patient_name || '',
-        department: record.department || '',
-        admission: record.admission_time || '',
-        discharge: record.discharge_time || '',
+    void router.push(
+      buildDoctorWorkstationLocation({
+        instituteId: record.matched_institute_id,
+        patientId: record.matched_patient_id,
+        visitId: record.matched_visit_id,
         tab: 'discharge',
         from: '/workstation-v5/customer-sample-validation',
-      },
-    })
+      }),
+    )
   }
 
   function buildRecordActions(record: ManualSamplePoolRecord) {

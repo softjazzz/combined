@@ -162,6 +162,7 @@ import {
 import type { EditableMedicalRecordDocument } from '../customer-sample-validation/types'
 import QCRecordCompareWorkbench from '../semantic-rules/components/QCRecordCompareWorkbench.vue'
 import { buildCaseRecordKey } from '../utils/caseRecordKey'
+import { buildDoctorWorkstationLocation } from '../utils/doctorWorkstationRoute'
 import DischargeRecordPanel from './DischargeRecordPanel.vue'
 import PatientPanoramaPanel from './PatientPanoramaPanel.vue'
 import WardRoundPanel from './WardRoundPanel.vue'
@@ -204,26 +205,19 @@ function openFullscreenWorkstation() {
   const record = props.record
   if (!router || !record?.instituteId || !record?.patientId || !record?.visitId) return
   emit('close')
-  void router.push({
-    name: 'WorkstationV5PatientWorkstation',
-    query: {
-      institute_id: record.instituteId,
-      patient_id: record.patientId,
-      visit_id: record.visitId,
-      name: record.name || '',
-      sex: record.sex || '',
-      age: record.age != null ? String(record.age) : '',
-      department: record.department || '',
-      admission: record.admissionDate || '',
-      discharge: record.dischargeDate || '',
+  void router.push(
+    buildDoctorWorkstationLocation({
+      instituteId: record.instituteId,
+      patientId: record.patientId,
+      visitId: record.visitId,
       tab: activeDrawerTab.value === 'ward-round'
         ? 'ward-round'
         : activeDrawerTab.value === 'panorama'
           ? 'panorama'
           : 'discharge',
       from: route?.fullPath || '/workstation-v5/worklist',
-    },
-  })
+    }),
+  )
 }
 
 async function handleOpenPanoramaDocument(payload: PanoramaOpenDocumentPayload) {
