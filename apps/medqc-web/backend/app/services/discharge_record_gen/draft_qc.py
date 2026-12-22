@@ -1261,26 +1261,60 @@ def _evaluate_deferred_and_paused_rules(collector: _QcCollector, draft: Draft) -
     )
 
 
+class L2ModelInitError(RuntimeError):
+    """已启用 L2 语义模型，但初始化或脱敏前提不满足时的显式失败异常（严禁静默降级）。"""
+
+    def __init__(self, message: str, *, code: str = "client_init_failed"):
+        self.code = code
+        super().__init__(message)
+
+
+def is_l2_llm_enabled() -> bool:
+    """判断当前环境是否显式启用了出院记录 L2 语义 LLM 检查。"""
+    import os
+
+    if os.getenv("MEDQC_DISCHARGE_PROVIDER", "").strip().lower() != "alibaba":
+        return False
+    if os.getenv("MEDQC_DISCHARGE_DRAFT_QC_LLM", "1").strip().lower() in {"0", "false", "off"}:
+        return False
+    return True
+
+
+def make_failed_l2_model_runner(reason: str, *, code: str = "client_init_failed") -> Any:
+    """构造显式 fail-closed 的 L2 语义失败执行器：保留草稿、标 execution_failed 并阻断审核输出。"""
+
+    def _failed_runner(**_kwargs: Any) -> dict[str, Any]:
+        return {
+            "state": "execution_failed",
+            "error": code,
+            "reason": reason,
+        }
+
+    setattr(_failed_runner, "_is_failed_l2_runner", True)
+    setattr(_failed_runner, "_failure_code", code)
+    return _failed_runner
+
+
 def build_default_l2_model_runner(
     material: Material,
     draft: Draft,
     *,
     model: str | None = None,
 ) -> Any | None:
-    """构造默认 L2 医学语义 LLM 执行器（仅在已配置百炼出院模型且脱敏身份上下文完整时启用）。
+    """构造默认 L2 医学语义 LLM 执行器。
 
-    - 承担 LX0609-08-01-04（恶性肿瘤后续治疗计划）与 LX0609-08-01-05（诊疗措施/病情演变/疗效转归）语义判断；
-    - 全程执行入站脱敏、出站隐私拦截与严格 JSON Schema；
-    - 未启用模型时返回 None（由调用方透明标注 deterministic_fallback，不伪装为 LLM 语义通过）。
+    严格区分：
+    1) 明确关闭/未配置模型 -> 返回 None（允许走既定确定性检查）；
+    2) 已启用模型但缺少必要患者脱敏上下文 -> 抛 L2ModelInitError(code="missing_privacy_identity")；
+    3) 已启用模型但客户端初始化失败 -> 抛 L2ModelInitError(code="client_init_failed")；
+    严禁将已启用模型的运行故障或脱敏缺失静默降级为 deterministic_fallback。
     """
     import asyncio
     import concurrent.futures
     import json
     import os
 
-    if os.getenv("MEDQC_DISCHARGE_PROVIDER", "").strip().lower() != "alibaba":
-        return None
-    if os.getenv("MEDQC_DISCHARGE_DRAFT_QC_LLM", "1").strip().lower() in {"0", "false", "off"}:
+    if not is_l2_llm_enabled():
         return None
 
     from ..luxian_0609.llm_prompt_privacy import assert_no_known_identity
@@ -1295,11 +1329,17 @@ def build_default_l2_model_runner(
 
     patient_names, identities, staff_names = collect_discharge_identities(material)
     if not patient_names:
-        return None
+        raise L2ModelInitError(
+            "缺少必要患者身份脱敏上下文，已禁止调用 L2 语义模型，请核实住院登记或病案首页身份信息后重试",
+            code="missing_privacy_identity",
+        )
     try:
         client = _client(target_model)  # type: ignore[arg-type]
-    except Exception:
-        return None
+    except Exception as exc:
+        raise L2ModelInitError(
+            f"L2 语义模型客户端初始化失败（{type(exc).__name__}），已保留当前草稿并阻断审核输出，请检查模型配置或稍后重试",
+            code="client_init_failed",
+        ) from exc
 
     ids = material.identity
     coords = (ids["institute_id"], ids["patient_id"], ids["visit_id"])
@@ -1489,6 +1529,13 @@ def evaluate_draft_qc(
         "passed": len(passed_rules),
     }
 
+    if l2_model_runner is None:
+        semantic_engine = "deterministic_fallback"
+    elif getattr(l2_model_runner, "_is_failed_l2_runner", False) or stats["execution_failed"] > 0:
+        semantic_engine = "llm_failed"
+    else:
+        semantic_engine = "llm"
+
     return {
         "must_fix": collector.must_fix,
         "targeted_check": collector.targeted_check,
@@ -1496,5 +1543,5 @@ def evaluate_draft_qc(
         "passed_rules": passed_rules,
         "stats": stats,
         "draft_consumed_fingerprint": fingerprint,
-        "semantic_engine": "llm" if l2_model_runner is not None else "deterministic_fallback",
+        "semantic_engine": semantic_engine,
     }

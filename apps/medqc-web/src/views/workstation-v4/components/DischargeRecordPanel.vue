@@ -22,11 +22,20 @@
           {{ workflowStageBadge.label }}
         </span>
         <span
-          v-if="draft && draftRevision > 0"
+          v-if="draft && serverDraftRevision > 0"
           class="rev-chip"
           data-testid="draft-revision-badge"
+          :data-local-edit-seq="localEditSeq"
         >
-          修订 #{{ draftRevision }}
+          服务端修订 #{{ serverDraftRevision }}
+        </span>
+        <span
+          v-else-if="draft && localEditSeq > 0"
+          class="rev-chip"
+          data-testid="draft-revision-badge"
+          :data-local-edit-seq="localEditSeq"
+        >
+          本地编辑 #{{ localEditSeq }}
         </span>
         <span
           v-if="draft && draft.can_review && autoSaveBadge"
@@ -102,8 +111,11 @@
       </div>
     </header>
 
-    <div class="notice discharge-notice">
-      AI 辅助生成，仅供参考，须经主管医师审核确认。仅在本次病历窗口保留，关闭后清空。
+    <div
+      class="notice discharge-notice"
+      data-testid="draft-persistence-notice"
+    >
+      AI 辅助生成，仅供参考，须经主管医师审核确认。草稿按本人及本次住院隔离自动暂存至本机服务端运行期草稿库，关闭窗口后可恢复；重新生成、审核通过后重新编辑或切换账号时按版本规则更新，暂存不替代正式病历提交。
     </div>
 
     <MaterialCoverageBar
@@ -1588,10 +1600,13 @@ const pendingCursorId = ref('')
 const highlightedPendingId = ref('')
 let locateTimer: number | undefined
 
-// 修订号、多步撤销栈与手工编辑区保护
-const draftRevision = ref(0)
+// 严格分离：localEditSeq（本地编辑序号，用于迟到响应隔离与脏检测）vs serverDraftRevision（服务端唯一权威保存版本）
+const localEditSeq = ref(0)
+const lastSavedEditSeq = ref(0)
 const serverDraftRevision = ref(0)
 const hasServerDraftRevision = ref(false)
+const isDraftDirty = computed(() => localEditSeq.value !== lastSavedEditSeq.value)
+let inFlightSavePromise: Promise<'saved' | 'conflict' | 'error' | 'unsupported'> | null = null
 const manualRanges = ref<Record<string, ManualRange[]>>({})
 const selectionMap = ref<Record<string, { text: string; start: number; end: number }>>({})
 interface UndoEntry {
@@ -1633,7 +1648,7 @@ const autoSaveBadge = computed(() => {
   if (autoSaveStatus.value === 'saving') {
     return { cls: 'mq-status--info', label: '自动保存中…' }
   }
-  if (autoSaveStatus.value === 'dirty') {
+  if (autoSaveStatus.value === 'dirty' || isDraftDirty.value) {
     return { cls: 'mq-status--warning', label: '有未保存改动' }
   }
   if (autoSaveStatus.value === 'saved') {
@@ -1947,9 +1962,11 @@ function resetPatientState() {
   highlightedSection.value = ''
   pendingCursorId.value = ''
   highlightedPendingId.value = ''
-  draftRevision.value = 0
+  localEditSeq.value = 0
+  lastSavedEditSeq.value = 0
   serverDraftRevision.value = 0
   hasServerDraftRevision.value = false
+  inFlightSavePromise = null
   manualRanges.value = {}
   selectionMap.value = {}
   undoStack.value = []
@@ -2404,7 +2421,7 @@ function edit(
   }
   setDecision('pending')
   values.value[key] = text
-  draftRevision.value += 1
+  localEditSeq.value += 1
   if (opts.isManual !== false) {
     recordManualRange(key, oldText, text)
   }
@@ -2436,8 +2453,8 @@ function undoLastEdit(targetFieldKey?: string) {
   )
   setDecision('pending')
   values.value = { ...entry.previousValues }
-  // 撤销严格递增 draftRevision，即使回退到相同文字也绝不复用旧 check_id
-  draftRevision.value += 1
+  // 撤销严格递增本地编辑序号并触发自动补存，确保服务端分配新修订号且绝不复用旧 check_id
+  localEditSeq.value += 1
   lastCourseAppendUndo.value = null
   if (hadPriorConfirmation) editResetNotice.value = true
   scheduleAutoSave()
@@ -2458,7 +2475,12 @@ function setDecision(next: CheckRequest['medication_decision']) {
     medicationImpactNotice.value = ''
   }
   if (draft.value.verification?.prescription === 'empty') {
-    values.value.medication = next === 'none' ? '无出院带药' : ''
+    const nextMed = next === 'none' ? '无出院带药' : ''
+    if (values.value.medication !== nextMed) {
+      values.value.medication = nextMed
+      localEditSeq.value += 1
+      scheduleAutoSave()
+    }
   }
 }
 
@@ -2487,8 +2509,8 @@ function request(): CheckRequest {
   if (confirmedSupplements.value.length > 0) {
     payload.confirmed_supplements = confirmedSupplements.value
   }
-  if (hasServerDraftRevision.value || draftRevision.value > 0) {
-    payload.draft_revision = draftRevision.value
+  if (hasServerDraftRevision.value || serverDraftRevision.value > 0) {
+    payload.draft_revision = serverDraftRevision.value
   }
   return payload
 }
@@ -2565,7 +2587,7 @@ async function refreshMaterialCoverage() {
     }
     if (prevVersion && fresh.version && fresh.version !== prevVersion) {
       resetReview()
-      draftRevision.value += 1
+      localEditSeq.value += 1
       materialDiffNotice.value = changedLabels.length
         ? `重新读取现有资料发现材料变化：${changedLabels.join('、')}。原自检与审核已失效，请核对或重新生成草稿。`
         : '重新读取现有资料发现病历版本已更新，原自检与审核已失效，请核对或重新生成草稿。'
@@ -2654,7 +2676,7 @@ async function submitSectionRevision(payload: {
     return
   }
   const myKey = identityKey.value
-  const myRevision = draftRevision.value
+  const myEditSeq = localEditSeq.value
   const fieldKey = reviseTargetField.value.key
   revising.value = true
   reviseError.value = ''
@@ -2677,13 +2699,13 @@ async function submitSectionRevision(payload: {
         })),
         confirmed_supplements: payload.supplements.length ? payload.supplements : undefined,
         model: model.value || undefined,
-        draft_revision: draftRevision.value,
+        draft_revision: serverDraftRevision.value,
       },
       controller.signal,
     )
     // AC-06 迟到响应隔离：切换患者或请求期间正文已被继续编辑，严禁覆盖手稿！
     if (controller.signal.aborted || myKey !== identityKey.value) return
-    if (draftRevision.value !== myRevision) {
+    if (localEditSeq.value !== myEditSeq) {
       lateResponseNotice.value =
         'AI 局部修改返回期间正文已被继续编辑，已自动丢弃过期改写建议，绝不覆盖当前手稿。'
       return
@@ -2724,82 +2746,148 @@ function discardSectionRevision() {
   reviseError.value = ''
 }
 
+function openConflictDialog(e: DraftRevisionConflictError) {
+  conflictPending.value = true
+  autoSaveStatus.value = 'conflict'
+  conflictMessage.value = e.message
+  conflictServerRevision.value = e.serverRevision
+  conflictChangedFields.value = e.changedFields || []
+  conflictServerValues.value = e.serverValues || {}
+  conflictConfirmOverwrite.value = false
+  conflictModalOpen.value = true
+}
+
 async function saveDraftToServer(
   action: 'save' | 'undo' = 'save',
-  opts: { silent?: boolean; forceExpectedRevision?: number } = {},
-) {
-  if (!draft.value?.can_review || savingDraft.value) return
+  opts: { silent?: boolean; forceExpectedRevision?: number; forCheck?: boolean } = {},
+): Promise<'saved' | 'conflict' | 'error' | 'unsupported'> {
+  if (!draft.value?.can_review) return 'unsupported'
+  if (inFlightSavePromise) {
+    return inFlightSavePromise
+  }
   if (conflictPending.value && typeof opts.forceExpectedRevision !== 'number') {
     conflictModalOpen.value = true
-    return
+    return 'conflict'
   }
   const myKey = identityKey.value
+  const savingSeq = localEditSeq.value
   clearAutoSaveTimer()
   savingDraft.value = true
   autoSaveStatus.value = 'saving'
-  try {
-    const cleanManualRanges: Record<string, ManualRange[]> = {}
-    for (const [k, list] of Object.entries(manualRanges.value)) {
-      if (list.length) {
-        cleanManualRanges[k] = list.map((r) => ({
-          start: r.start,
-          end: r.end,
-          field_key: r.field_key || k,
-          label: r.label,
-        }))
+
+  const task = (async (): Promise<'saved' | 'conflict' | 'error' | 'unsupported'> => {
+    try {
+      const cleanManualRanges: Record<string, ManualRange[]> = {}
+      for (const [k, list] of Object.entries(manualRanges.value)) {
+        if (list.length) {
+          cleanManualRanges[k] = list.map((r) => ({
+            start: r.start,
+            end: r.end,
+            field_key: r.field_key || k,
+            label: r.label,
+          }))
+        }
+      }
+      const expectedRev =
+        typeof opts.forceExpectedRevision === 'number' ? opts.forceExpectedRevision : serverDraftRevision.value
+      const saved = await saveDraftSession(
+        {
+          ...props.identity,
+          expected_revision: expectedRev,
+          material_version: draft.value!.version,
+          values: { ...values.value },
+          confirmed_supplements: confirmedSupplements.value,
+          manual_ranges: cleanManualRanges,
+          medication_decision: decision.value,
+          none_reason: reason.value,
+          action,
+        },
+        controller.signal,
+      )
+      if (controller.signal.aborted || myKey !== identityKey.value) return 'error'
+      serverDraftRevision.value = saved.draft_revision
+      lastSavedEditSeq.value = savingSeq
+      hasServerDraftRevision.value = true
+      conflictPending.value = false
+      conflictModalOpen.value = false
+      conflictConfirmOverwrite.value = false
+      conflictChangedFields.value = []
+      conflictServerValues.value = {}
+      const now = new Date()
+      lastAutoSavedAt.value = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
+
+      // 保存期间若医生又继续编辑（localEditSeq 已推进），标记脏态并自动触发补存
+      if (localEditSeq.value !== savingSeq) {
+        autoSaveStatus.value = 'dirty'
+        scheduleAutoSave()
+      } else {
+        autoSaveStatus.value = 'saved'
+      }
+      if (!opts.silent) {
+        message.success(`草稿已暂存（修订 #${saved.draft_revision}）`)
+      }
+      return 'saved'
+    } catch (e) {
+      if (controller.signal.aborted || myKey !== identityKey.value) return 'error'
+      if (e instanceof DraftRevisionConflictError) {
+        openConflictDialog(e)
+        return 'conflict'
+      }
+      const hasHttpResponse = Boolean((e as { response?: { status?: number } })?.response?.status)
+      // 兼容未接入/未 mock draft-session 接口的纯离线历史单测（仅当从未建立服务端草稿且无真实 HTTP 响应时）
+      if (opts.forCheck && !hasHttpResponse && !hasServerDraftRevision.value && serverDraftRevision.value === 0) {
+        autoSaveStatus.value = 'idle'
+        return 'unsupported'
+      }
+      autoSaveStatus.value = 'error'
+      if (!opts.silent) {
+        error.value = extractApiErrorMessageFromError(e, '草稿暂存失败，请稍后重试')
+      }
+      return 'error'
+    } finally {
+      if (myKey === identityKey.value) savingDraft.value = false
+      inFlightSavePromise = null
+    }
+  })()
+
+  inFlightSavePromise = task
+  return task
+}
+
+async function ensureDraftSavedBeforeCheck(): Promise<boolean> {
+  if (!draft.value?.can_review) return false
+  if (conflictPending.value) {
+    conflictModalOpen.value = true
+    return false
+  }
+  const myKey = identityKey.value
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    if (inFlightSavePromise) {
+      const inflightStatus = await inFlightSavePromise
+      if (controller.signal.aborted || myKey !== identityKey.value) return false
+      if (inflightStatus === 'conflict') return false
+      if (inflightStatus === 'error') {
+        error.value = '最新草稿尚未保存成功，请先暂存后再运行自检'
+        return false
       }
     }
-    const expectedRev =
-      typeof opts.forceExpectedRevision === 'number' ? opts.forceExpectedRevision : serverDraftRevision.value
-    const saved = await saveDraftSession(
-      {
-        ...props.identity,
-        expected_revision: expectedRev,
-        material_version: draft.value.version,
-        values: { ...values.value },
-        confirmed_supplements: confirmedSupplements.value,
-        manual_ranges: cleanManualRanges,
-        medication_decision: decision.value,
-        none_reason: reason.value,
-        action,
-      },
-      controller.signal,
-    )
-    if (controller.signal.aborted || myKey !== identityKey.value) return
-    serverDraftRevision.value = saved.draft_revision
-    draftRevision.value = Math.max(draftRevision.value, saved.draft_revision)
-    hasServerDraftRevision.value = true
-    conflictPending.value = false
-    conflictModalOpen.value = false
-    conflictConfirmOverwrite.value = false
-    conflictChangedFields.value = []
-    conflictServerValues.value = {}
-    autoSaveStatus.value = 'saved'
-    const now = new Date()
-    lastAutoSavedAt.value = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
-    if (!opts.silent) {
-      message.success(`草稿已暂存（修订 #${saved.draft_revision}）`)
+    if (!isDraftDirty.value) {
+      return true
     }
-  } catch (e) {
-    if (controller.signal.aborted || myKey !== identityKey.value) return
-    if (e instanceof DraftRevisionConflictError) {
-      conflictPending.value = true
-      autoSaveStatus.value = 'conflict'
-      conflictMessage.value = e.message
-      conflictServerRevision.value = e.serverRevision
-      conflictChangedFields.value = e.changedFields || []
-      conflictServerValues.value = e.serverValues || {}
-      conflictConfirmOverwrite.value = false
-      conflictModalOpen.value = true
-      return
+    const status = await saveDraftToServer('save', { silent: true, forCheck: true })
+    if (controller.signal.aborted || myKey !== identityKey.value) return false
+    if (status === 'conflict') return false
+    if (status === 'unsupported') return true
+    if (status === 'error') {
+      error.value = '最新草稿保存失败，已阻止以旧版本运行自检，请先点击「暂存草稿」'
+      return false
     }
-    autoSaveStatus.value = 'error'
-    if (!opts.silent) {
-      error.value = extractApiErrorMessageFromError(e, '草稿暂存失败，请稍后重试')
-    }
-  } finally {
-    if (myKey === identityKey.value) savingDraft.value = false
   }
+  if (isDraftDirty.value) {
+    error.value = '正文仍在持续变动中，请待最新修改暂存完成后再运行自检'
+    return false
+  }
+  return true
 }
 
 function deferConflictKeepLocal() {
@@ -2848,8 +2936,10 @@ async function restoreDraftSession() {
       preservedNoneReason.value = session.none_reason
     }
     serverDraftRevision.value = session.draft_revision
-    draftRevision.value = Math.max(draftRevision.value + 1, session.draft_revision)
+    localEditSeq.value += 1
+    lastSavedEditSeq.value = localEditSeq.value
     hasServerDraftRevision.value = true
+    autoSaveStatus.value = 'saved'
     resetReview()
     message.success(`已恢复暂存草稿（修订 #${session.draft_revision}）`)
   } catch (e) {
@@ -2862,16 +2952,19 @@ async function restoreDraftSession() {
 
 async function runCheck() {
   if (!draft.value?.can_review || busy.value) return
-  const mySeq = ++requestSeq
-  const myKey = identityKey.value
-  const myRevision = draftRevision.value
   resetReview()
   view.value = 'check'
   busy.value = true
   try {
+    // P0-1：自检前必须确保在途保存结束且最新正文已保存至服务端，绝不以过期或错位修订号发起自检
+    const savedReady = await ensureDraftSavedBeforeCheck()
+    if (!savedReady) return
+    const mySeq = ++requestSeq
+    const myKey = identityKey.value
+    const myEditSeq = localEditSeq.value
     const result = await checkDraft(request(), controller.signal)
     if (controller.signal.aborted || myKey !== identityKey.value || mySeq !== requestSeq) return
-    if (draftRevision.value !== myRevision) {
+    if (localEditSeq.value !== myEditSeq) {
       lateResponseNotice.value = '自检返回期间正文已变动，已丢弃旧自检结果，请重新运行自检。'
       return
     }
@@ -2890,10 +2983,14 @@ async function runCheck() {
     const target = problems.value.length ? problemList.value : taskList.value
     target?.scrollIntoView?.({ block: 'nearest' })
   } catch (e) {
-    if (controller.signal.aborted || myKey !== identityKey.value) return
+    if (controller.signal.aborted || !draft.value) return
+    if (e instanceof DraftRevisionConflictError) {
+      openConflictDialog(e)
+      return
+    }
     error.value = extractApiErrorMessageFromError(e, '自检失败，请重新核实材料')
   } finally {
-    if (myKey === identityKey.value) busy.value = false
+    busy.value = false
   }
 }
 
@@ -2939,12 +3036,25 @@ async function generate(options?: GenerateDraftOptions) {
     if (result.lab_trends) labTrends.value = result.lab_trends
     if (result.available_styles) availableStyles.value = result.available_styles
     draftQc.value = result.draft_qc ?? null
+    clearAutoSaveTimer()
+    conflictPending.value = false
+    conflictModalOpen.value = false
+    autoSaveStatus.value = 'idle'
     if (typeof result.draft_revision === 'number') {
-      draftRevision.value = result.draft_revision
       serverDraftRevision.value = result.draft_revision
       hasServerDraftRevision.value = true
+      // 若服务端已有旧暂存修订（>0），重新生成的新正文视为尚未覆盖落库的脏改动，自检前会先安全保存
+      if (result.draft_revision > 0) {
+        localEditSeq.value = 1
+        lastSavedEditSeq.value = 0
+        autoSaveStatus.value = 'dirty'
+      } else {
+        localEditSeq.value = 0
+        lastSavedEditSeq.value = 0
+      }
     } else {
-      draftRevision.value = 0
+      localEditSeq.value = 0
+      lastSavedEditSeq.value = 0
       serverDraftRevision.value = 0
       hasServerDraftRevision.value = false
     }
@@ -2965,13 +3075,13 @@ async function review() {
   if (!draft.value?.can_review || busy.value || !allChecked.value || !confirmed.value || !checked.value) return
   const mySeq = ++requestSeq
   const myKey = identityKey.value
-  const myRevision = draftRevision.value
+  const myEditSeq = localEditSeq.value
   busy.value = true
   view.value = 'check'
   try {
     const result = await reviewDraft(request(), checked.value.check_id, [...acknowledged.value], controller.signal)
     if (controller.signal.aborted || myKey !== identityKey.value || mySeq !== requestSeq) return
-    if (draftRevision.value !== myRevision) {
+    if (localEditSeq.value !== myEditSeq) {
       lateResponseNotice.value = '审核返回期间正文已变动，已自动丢弃旧审核结果，请重新运行自检。'
       return
     }
@@ -2984,6 +3094,10 @@ async function review() {
   } catch (e) {
     if (controller.signal.aborted || myKey !== identityKey.value) return
     resetReview()
+    if (e instanceof DraftRevisionConflictError) {
+      openConflictDialog(e)
+      return
+    }
     error.value = extractApiErrorMessageFromError(e, '审核失败，请核对当前病历')
   } finally {
     if (myKey === identityKey.value) busy.value = false

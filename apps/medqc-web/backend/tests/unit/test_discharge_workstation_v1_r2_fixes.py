@@ -416,3 +416,139 @@ def test_p1_3_l2_semantic_model_runner_wired_in_check_and_review(monkeypatch):
     passed_ids = {p["rule_id"] for p in fail_data["draft_qc"]["passed_rules"]}
     assert "LX0609-08-01-04" not in passed_ids
     assert "LX0609-08-01-05" not in passed_ids
+
+
+# ---------------------------------------------------------------------------
+# R2.1 P0-2：审核计算期间另一窗口并发保存 -> 最终批准点原子条件确认返回 409 且无 output
+# ---------------------------------------------------------------------------
+def test_r2_1_p0_2_concurrent_save_during_review_blocked_with_409(monkeypatch, tmp_path):
+    db_file = tmp_path / "r21_review_race.sqlite3"
+    isolated_store = draft_store.DraftSessionStore(db_path=db_file)
+    monkeypatch.setattr(draft_store, "_DEFAULT_STORE", isolated_store)
+    monkeypatch.setenv("MEDQC_DISCHARGE_PROVIDER", "offline")
+
+    case = _make_case()
+    user = dict(id="doc-r21-race", roles=["doctor"], institute_id=KEY["institute_id"])
+    client = _build_app(monkeypatch, case, user)
+
+    gen = client.post("/api/v1/discharge-records/generate", json=KEY).json()["data"]
+    vals = _field_values(gen)
+    ver = gen["version"]
+
+    # 窗口 A 保存 rev=1 并完成自检
+    s1 = client.put(
+        "/api/v1/discharge-records/draft-session",
+        json={**KEY, "expected_revision": 0, "material_version": ver, "values": vals, "medication_decision": "verify"},
+    )
+    assert s1.status_code == 200
+    assert s1.json()["data"]["draft_revision"] == 1
+
+    chk = client.post(
+        "/api/v1/discharge-records/check",
+        json={**KEY, "version": ver, "values": vals, "medication_decision": "verify", "draft_revision": 1},
+    ).json()["data"]
+    assert not chk["issues"]
+
+    # 在 /review 执行 L2 质控计算期间，窗口 B 并发保存 rev=2
+    orig_eval = api._evaluate_draft_qc
+
+    def concurrent_window_b_save(*args, **kwargs):
+        s2 = client.put(
+            "/api/v1/discharge-records/draft-session",
+            json={
+                **KEY,
+                "expected_revision": 1,
+                "material_version": ver,
+                "values": {**vals, "condition": "窗口B在审核计算期间并发保存的新版正文"},
+                "medication_decision": "verify",
+            },
+        )
+        assert s2.status_code == 200
+        assert s2.json()["data"]["draft_revision"] == 2
+        return orig_eval(*args, **kwargs)
+
+    monkeypatch.setattr(api, "_evaluate_draft_qc", concurrent_window_b_save)
+    review_resp = client.post(
+        "/api/v1/discharge-records/review",
+        json={
+            **KEY,
+            "version": ver,
+            "values": vals,
+            "medication_decision": "verify",
+            "draft_revision": 1,
+            "confirmed": True,
+            "check_id": chk["check_id"],
+            "acknowledged": list(chk["tasks"]),
+        },
+    )
+    assert review_resp.status_code == 409
+    assert not review_resp.json().get("data", {}).get("output")
+    assert review_resp.json()["detail"]["current_revision"] == 2
+
+
+# ---------------------------------------------------------------------------
+# R2.1 P1-1：明确区分主动关闭 vs 客户端初始化失败 vs 缺脱敏身份，故障绝不静默降级
+# ---------------------------------------------------------------------------
+def test_r2_1_p1_1_l2_model_init_and_privacy_failure_block_review_without_fallback(monkeypatch):
+    case = _make_case()
+    user = dict(id="doc-r21-p11", roles=["doctor"], institute_id=KEY["institute_id"])
+    client = _build_app(monkeypatch, case, user)
+
+    gen = client.post("/api/v1/discharge-records/generate", json=KEY).json()["data"]
+    vals = _field_values(gen)
+    ver = gen["version"]
+
+    # 场景 1：显式关闭模型 -> 允许 deterministic_fallback 且无初始化阻断
+    monkeypatch.setenv("MEDQC_DISCHARGE_PROVIDER", "offline")
+    chk_off = client.post(
+        "/api/v1/discharge-records/check",
+        json={**KEY, "version": ver, "values": vals, "medication_decision": "verify"},
+    ).json()["data"]
+    assert chk_off["draft_qc"]["semantic_engine"] == "deterministic_fallback"
+    assert not chk_off["issues"]
+
+    # 场景 2：已启用百炼，但 build_default_l2_model_runner 抛客户端初始化异常 -> 必须标 llm_failed 且阻断导出
+    monkeypatch.setenv("MEDQC_DISCHARGE_PROVIDER", "alibaba")
+    monkeypatch.setenv("MEDQC_DISCHARGE_DRAFT_QC_LLM", "1")
+    monkeypatch.setattr(
+        draft_qc,
+        "build_default_l2_model_runner",
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("simulated client init failure")),
+    )
+    chk_init_err = client.post(
+        "/api/v1/discharge-records/check",
+        json={**KEY, "version": ver, "values": vals, "medication_decision": "verify"},
+    ).json()["data"]
+    assert chk_init_err["draft_qc"]["semantic_engine"] == "llm_failed"
+    assert any("初始化异常" in msg for msg in chk_init_err["issues"])
+    rev_blocked = client.post(
+        "/api/v1/discharge-records/review",
+        json={
+            **KEY,
+            "version": ver,
+            "values": vals,
+            "medication_decision": "verify",
+            "confirmed": True,
+            "check_id": chk_init_err["check_id"],
+            "acknowledged": list(chk_init_err["tasks"]),
+        },
+    ).json()["data"]
+    assert not rev_blocked.get("output")
+    assert rev_blocked["issues"]
+
+    # 场景 3：已启用百炼，但病例缺少必要患者身份脱敏上下文 -> 禁止调用模型，明确提示原因并阻断输出
+    monkeypatch.undo()
+    monkeypatch.setenv("MEDQC_DISCHARGE_PROVIDER", "alibaba")
+    monkeypatch.setenv("MEDQC_DISCHARGE_DRAFT_QC_LLM", "1")
+    no_name_case = _make_case()
+    no_name_case.registration["name"] = ""
+    client_no_name = _build_app(monkeypatch, no_name_case, user)
+    gen_no_name = client_no_name.post("/api/v1/discharge-records/generate", json=KEY).json()["data"]
+    vals_no_name = _field_values(gen_no_name)
+    chk_privacy = client_no_name.post(
+        "/api/v1/discharge-records/check",
+        json={**KEY, "version": gen_no_name["version"], "values": vals_no_name, "medication_decision": "verify"},
+    ).json()["data"]
+    assert chk_privacy["draft_qc"]["semantic_engine"] == "llm_failed"
+    assert any("脱敏" in msg for msg in chk_privacy["issues"])
+

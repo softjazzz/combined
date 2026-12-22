@@ -554,6 +554,121 @@ class DraftSessionStore:
             self._sessions[(actor, tri_str)] = deepcopy(record)
             return deepcopy(record)
 
+    def confirm_review_snapshot(
+        self,
+        actor_id: str,
+        tri_key: Any,
+        *,
+        expected_revision: int,
+        expected_values: Mapping[str, str],
+        check_id: str,
+    ) -> dict[str, Any]:
+        """P0-2：在审核最终批准输出点执行短事务原子条件版本确认（不跨模型调用持锁）。
+
+        - 若服务端存在已暂存草稿（draft_revision > 0），必须在 BEGIN IMMEDIATE 短事务内原子核对：
+          1) expected_revision == current_revision；
+          2) 审核正文 expected_values 与服务端最新保存正文逐字段一致；
+          3) 条件 UPDATE ... WHERE draft_revision = ? 写入审核记录并验证 rowcount == 1。
+        - 任意并发修改导致版本或内容不一致时，立即回滚并抛 DraftRevisionConflictError（409）。
+        """
+        actor, tri_str = _validate_scope(actor_id, tri_key)
+        exp_rev = int(expected_revision)
+        clean_expected = {str(k): str(v or "") for k, v in (expected_values or {}).items()}
+        now = _now_iso()
+
+        def _values_match(existing_record: Mapping[str, Any]) -> bool:
+            stored = existing_record.get("values") or {}
+            keys = set(stored.keys()) | set(clean_expected.keys())
+            return all(str(stored.get(k) or "") == str(clean_expected.get(k) or "") for k in keys)
+
+        with self._lock:
+            if self._db_path is not None:
+                conn = self._connect()
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    existing = self._read_sqlite(conn, (actor, tri_str))
+                    current_rev = int(existing["draft_revision"]) if existing else 0
+                    if existing is None or current_rev <= 0:
+                        if exp_rev != 0:
+                            conn.execute("ROLLBACK")
+                            raise self._build_conflict(
+                                expected_revision=exp_rev,
+                                existing=existing,
+                                candidate_values=clean_expected,
+                            )
+                        conn.execute("COMMIT")
+                        return {"confirmed": True, "draft_revision": 0, "reviewed_at": now}
+
+                    if exp_rev != current_rev or not _values_match(existing):
+                        conn.execute("ROLLBACK")
+                        raise self._build_conflict(
+                            expected_revision=exp_rev,
+                            existing=existing,
+                            candidate_values=clean_expected,
+                        )
+
+                    updated_record = deepcopy(existing)
+                    updated_record["last_reviewed_check_id"] = str(check_id or "")
+                    updated_record["last_reviewed_at"] = now
+                    cur = conn.execute(
+                        """
+                        UPDATE discharge_draft_sessions
+                        SET payload_json = ?, updated_at = ?
+                        WHERE actor_id = ? AND tri_key = ? AND draft_revision = ?
+                        """,
+                        (
+                            json.dumps(updated_record, ensure_ascii=False, sort_keys=True),
+                            now,
+                            actor,
+                            tri_str,
+                            exp_rev,
+                        ),
+                    )
+                    if cur.rowcount != 1:
+                        latest = self._read_sqlite(conn, (actor, tri_str))
+                        conn.execute("ROLLBACK")
+                        raise self._build_conflict(
+                            expected_revision=exp_rev,
+                            existing=latest,
+                            candidate_values=clean_expected,
+                        )
+                    conn.execute("COMMIT")
+                    return {
+                        "confirmed": True,
+                        "draft_revision": current_rev,
+                        "reviewed_at": now,
+                    }
+                except DraftRevisionConflictError:
+                    raise
+                except Exception:
+                    try:
+                        conn.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    raise
+                finally:
+                    conn.close()
+
+            existing = self._sessions.get((actor, tri_str))
+            current_rev = int(existing["draft_revision"]) if existing else 0
+            if existing is None or current_rev <= 0:
+                if exp_rev != 0:
+                    raise self._build_conflict(
+                        expected_revision=exp_rev,
+                        existing=existing,
+                        candidate_values=clean_expected,
+                    )
+                return {"confirmed": True, "draft_revision": 0, "reviewed_at": now}
+            if exp_rev != current_rev or not _values_match(existing):
+                raise self._build_conflict(
+                    expected_revision=exp_rev,
+                    existing=existing,
+                    candidate_values=clean_expected,
+                )
+            existing["last_reviewed_check_id"] = str(check_id or "")
+            existing["last_reviewed_at"] = now
+            return {"confirmed": True, "draft_revision": current_rev, "reviewed_at": now}
+
     def clear(self) -> None:
         with self._lock:
             self._sessions.clear()
@@ -621,6 +736,23 @@ def undo_session(
         tri_key,
         expected_revision=expected_revision,
         steps=steps,
+    )
+
+
+def confirm_review_snapshot(
+    actor_id: str,
+    tri_key: Any,
+    *,
+    expected_revision: int,
+    expected_values: Mapping[str, str],
+    check_id: str,
+) -> dict[str, Any]:
+    return _DEFAULT_STORE.confirm_review_snapshot(
+        actor_id,
+        tri_key,
+        expected_revision=expected_revision,
+        expected_values=expected_values,
+        check_id=check_id,
     )
 
 

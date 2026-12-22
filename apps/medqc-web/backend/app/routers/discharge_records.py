@@ -12,6 +12,7 @@ from ..services.discharge_record_gen.draft import TITLES, prepare
 from ..services.discharge_record_gen.draft_store import (
     DraftAccessError,
     DraftRevisionConflictError,
+    confirm_review_snapshot,
     load_session,
     save_session,
     undo_session,
@@ -182,12 +183,24 @@ def _build_lab_trends(material, draft, *, only_abnormal: bool = False):
 
 
 def _resolve_l2_model_runner(material, draft):
+    """解析 L2 医学语义执行器：显式关闭返回 None；已启用但初始化或脱敏失败必须返回 fail-closed 失败执行器，严禁静默降级。"""
     try:
-        from ..services.discharge_record_gen.draft_qc import build_default_l2_model_runner
-
-        return build_default_l2_model_runner(material, draft)
-    except Exception:
+        from ..services.discharge_record_gen import draft_qc as draft_qc_mod
+    except ModuleNotFoundError:
         return None
+
+    if not draft_qc_mod.is_l2_llm_enabled():
+        return None
+
+    try:
+        return draft_qc_mod.build_default_l2_model_runner(material, draft)
+    except draft_qc_mod.L2ModelInitError as exc:
+        return draft_qc_mod.make_failed_l2_model_runner(str(exc), code=exc.code)
+    except Exception as exc:
+        return draft_qc_mod.make_failed_l2_model_runner(
+            f"L2 语义模型初始化异常（{type(exc).__name__}），已保留当前草稿并阻断审核输出，请检查模型配置或稍后重试",
+            code="client_init_failed",
+        )
 
 
 def _evaluate_draft_qc(material, draft, values, preflight_result, *, confirmed_supplements=()):
@@ -781,6 +794,19 @@ def review(request: Request, response: Response, payload: Review, user=Depends(g
         raise HTTPException(409, "正文或核对内容已变化，请重新运行自检")
     if set(payload.acknowledged) != set(result["tasks"]):
         return success_response({"issues": ["请完成全部定向核对后再审核"], "tasks": result["tasks"], "draft_qc": draft_qc})
+    # P0-2：最终批准输出点执行短事务原子条件版本确认，封死审核计算期间并发保存导出旧稿的窗口
+    actor_id = str((user or {}).get("id") or "").strip()
+    if actor_id:
+        try:
+            confirm_review_snapshot(
+                actor_id,
+                (payload.institute_id, payload.patient_id, payload.visit_id),
+                expected_revision=int(payload.draft_revision or 0),
+                expected_values=payload.values,
+                check_id=result["check_id"],
+            )
+        except DraftRevisionConflictError as exc:
+            raise HTTPException(409, detail=exc.to_detail()) from None
     return success_response({"issues": [], "output": export_review(draft.meta, payload.values)})
 
 

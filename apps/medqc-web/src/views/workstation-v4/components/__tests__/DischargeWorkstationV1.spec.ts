@@ -47,7 +47,7 @@ function makeRichDraft(overrides: Record<string, unknown> = {}) {
     warnings: [],
     reminders: [],
     oncology: false,
-    draft_revision: 1,
+    draft_revision: 0,
     coverage: makeCoverage(),
     lab_trends: {
       items: [
@@ -272,12 +272,12 @@ describe('AI 医生工作台 V1.0 全闭环 UI', () => {
     for (let i = 1; i <= 11; i += 1) {
       await courseEditor.setValue(`第${i}次手稿修订内容。`)
     }
-    const revBeforeUndo = Number(wrapper.get('[data-testid="draft-revision-badge"]').text().replace(/\D/g, ''))
+    const revBeforeUndo = Number(wrapper.get('[data-testid="draft-revision-badge"]').attributes('data-local-edit-seq'))
     for (let i = 0; i < 10; i += 1) {
       await wrapper.get('[data-testid="global-undo-btn"]').trigger('click')
     }
     expect((courseEditor.element as HTMLTextAreaElement).value).toBe('第1次手稿修订内容。')
-    const revAfterUndo = Number(wrapper.get('[data-testid="draft-revision-badge"]').text().replace(/\D/g, ''))
+    const revAfterUndo = Number(wrapper.get('[data-testid="draft-revision-badge"]').attributes('data-local-edit-seq'))
     expect(revAfterUndo).toBe(revBeforeUndo + 10)
 
     // 打开 AI 局部修改抽屉并模拟返回涉及手工编辑区的 Diff
@@ -362,10 +362,15 @@ describe('AI 医生工作台 V1.0 全闭环 UI', () => {
     expect(wrapper.get('[data-testid="stale-response-notice"]').text()).toContain('丢弃过期改写建议')
 
     // 切换患者 B：立即 abort 在途请求并清空旧患者草稿
+    put.mockResolvedValueOnce({
+      data: { success: true, data: { draft_revision: 1, material_version: 'a'.repeat(64), values: {} } },
+    })
     let resolvePatA!: (val: unknown) => void
     post.mockReturnValueOnce(new Promise((resolve) => { resolvePatA = resolve }))
     await wrapper.get('footer button').trigger('click')
+    await flushPromises()
     const capturedSignal = post.mock.calls[post.mock.calls.length - 1][2].signal as AbortSignal
+    expect(post.mock.calls[post.mock.calls.length - 1][0]).toBe('/api/v1/discharge-records/check')
     expect(capturedSignal.aborted).toBe(false)
 
     await wrapper.setProps({ identity: identityB })
@@ -651,6 +656,88 @@ describe('AI 医生工作台 V1.0 全闭环 UI', () => {
       await flushPromises()
       expect(put.mock.calls[2][1].expected_revision).toBe(4)
       expect(wrapper.get('[data-testid="autosave-status-badge"]').text()).toContain('已暂存 #5')
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('R2.1 P0-1：连续输入后本地序号与服务端修订严格分离，自动保存与保存中继续编辑均能正常自检，且提示文案准确', async () => {
+    vi.useFakeTimers()
+    try {
+      post.mockResolvedValueOnce({
+        data: { success: true, data: makeRichDraft({ draft_revision: 0 }) },
+      })
+      const wrapper = mount(DischargeRecordPanel, {
+        props: { identity: identityA, documents: baseDocs },
+        global: { stubs: modalDrawerStubs },
+      })
+
+      // 暂存提示文案不再误写“关闭后清空”
+      const noticeText = wrapper.get('[data-testid="draft-persistence-notice"]').text()
+      expect(noticeText).not.toContain('关闭后清空')
+      expect(noticeText).toContain('自动暂存')
+
+      await wrapper.get('.empty button').trigger('click')
+      await flushPromises()
+
+      // 连续 3 次输入（模拟 walk693 连续敲击 a / ab / abc）
+      await wrapper.get('[aria-label="诊疗经过"]').setValue('入院后予抗感染治疗a')
+      await wrapper.get('[aria-label="诊疗经过"]').setValue('入院后予抗感染治疗ab')
+      await wrapper.get('[aria-label="诊疗经过"]').setValue('入院后予抗感染治疗abc')
+
+      put.mockResolvedValueOnce({
+        data: { success: true, data: { draft_revision: 1, material_version: 'v'.repeat(64), values: {} } },
+      })
+      vi.advanceTimersByTime(1600)
+      await flushPromises()
+
+      // 顶部修订号必须与服务端一致显示 #1，绝不同时出现“修订 #3 + 已暂存 #1”
+      expect(wrapper.get('[data-testid="draft-revision-badge"]').text()).toContain('服务端修订 #1')
+      expect(wrapper.get('[data-testid="autosave-status-badge"]').text()).toContain('已暂存 #1')
+
+      // 点击运行自检 -> 发给 /check 的 draft_revision 必须是权威服务端修订 1（绝非 3）
+      post.mockResolvedValueOnce({
+        data: {
+          success: true,
+          data: { issues: [], tasks: { approval: '核实出院决定' }, check_id: 'chk-r21-1' },
+        },
+      })
+      await wrapper.get('footer button').trigger('click')
+      await flushPromises()
+      const checkCall = post.mock.calls.find((c) => c[0] === '/api/v1/discharge-records/check')
+      expect(checkCall?.[1]?.draft_revision).toBe(1)
+
+      // 保存请求在途期间继续编辑 -> 返回后保持脏态并在自检前自动补存 rev=3 再发送 check(draft_revision=3)
+      let resolveInflightSave!: (v: unknown) => void
+      put.mockReturnValueOnce(new Promise((resolve) => { resolveInflightSave = resolve }))
+      await wrapper.get('[aria-label="诊疗经过"]').setValue('第一次在途编辑')
+      vi.advanceTimersByTime(1600)
+      await flushPromises()
+
+      // 在途保存尚未返回时医生继续敲字
+      await wrapper.get('[aria-label="诊疗经过"]').setValue('保存期间继续编辑的最新手稿')
+      resolveInflightSave({
+        data: { success: true, data: { draft_revision: 2, material_version: 'v'.repeat(64), values: {} } },
+      })
+      await flushPromises()
+      expect(wrapper.get('[data-testid="autosave-status-badge"]').text()).toContain('有未保存改动')
+
+      // 立即点自检（不等防抖）-> 自检前先自动补存为 rev=3，再以 draft_revision=3 调用 /check
+      put.mockResolvedValueOnce({
+        data: { success: true, data: { draft_revision: 3, material_version: 'v'.repeat(64), values: {} } },
+      })
+      post.mockResolvedValueOnce({
+        data: {
+          success: true,
+          data: { issues: [], tasks: { approval: '核实出院决定' }, check_id: 'chk-r21-3' },
+        },
+      })
+      await wrapper.get('footer button').trigger('click')
+      await flushPromises()
+      const checkCalls = post.mock.calls.filter((c) => c[0] === '/api/v1/discharge-records/check')
+      expect(checkCalls[checkCalls.length - 1][1].draft_revision).toBe(3)
+      expect(put).toHaveBeenCalledTimes(3)
       wrapper.unmount()
     } finally {
       vi.useRealTimers()

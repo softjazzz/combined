@@ -480,10 +480,43 @@ interface ReviewResult {
 
 async function post<T>(action: string, body: Record<string, unknown>, signal: AbortSignal): Promise<T> {
   const config: ApiRequestConfig = { timeout: DISCHARGE_RECORD_TIMEOUT_MS, signal, skipErrorToast: true }
-  const response = await apiClient.post('/api/v1/discharge-records/' + action, body, config)
-  const result = normalizeApiSuccess<T>(response.data)
-  if (!result.success || !result.data) throw new Error(result.message || '出院记录请求失败')
-  return result.data
+  try {
+    const response = await apiClient.post('/api/v1/discharge-records/' + action, body, config)
+    const result = normalizeApiSuccess<T>(response.data)
+    if (!result.success || !result.data) throw new Error(result.message || '出院记录请求失败')
+    return result.data
+  } catch (err: unknown) {
+    const anyErr = err as { response?: { status?: number; data?: Record<string, unknown> } }
+    if (anyErr?.response?.status === 409) {
+      const data = anyErr.response.data || {}
+      const detail = (data.detail ?? data.data ?? data) as Record<string, unknown>
+      const serverRev =
+        typeof detail?.current_revision === 'number'
+          ? detail.current_revision
+          : typeof detail?.draft_revision === 'number'
+            ? detail.draft_revision
+            : undefined
+      if (typeof serverRev === 'number') {
+        const changedFields = Array.isArray(detail?.changed_fields)
+          ? detail.changed_fields.map((item) => String(item))
+          : []
+        const serverValues =
+          detail?.server_values && typeof detail.server_values === 'object'
+            ? Object.fromEntries(
+                Object.entries(detail.server_values as Record<string, unknown>).map(([k, v]) => [k, String(v ?? '')]),
+              )
+            : undefined
+        const updatedAt = typeof detail?.updated_at === 'string' ? detail.updated_at : undefined
+        const msg = extractApiErrorMessageFromError(err, '草稿版本已过期，请核对最新修订后重新自检')
+        throw new DraftRevisionConflictError(msg, serverRev, detail, {
+          changedFields,
+          serverValues,
+          updatedAt,
+        })
+      }
+    }
+    throw err
+  }
 }
 
 export function prepareDraft(identity: DischargeCase, signal: AbortSignal) {
