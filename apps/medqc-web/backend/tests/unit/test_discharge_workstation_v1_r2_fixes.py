@@ -910,4 +910,38 @@ def test_r2_2_concurrent_regenerate_expected_revision_both_timings_and_normal(mo
     assert s_ok.json()["data"]["draft_revision"] == 4
 
 
+def test_clinical_sources_extracts_tri_key_for_all_workstation_discharge_routes():
+    """确保全部 8 个出院工作台路由（含 POST prepare/lab-trends/revise/draft-session/load 与 PUT draft-session）
+    在 prepare_task_material_request 中均能提取病例三键，防止 1026 样本病历误报 clinical_source_disabled。
+    """
+    import json
+    from types import SimpleNamespace
+    from app.services.clinical_sources import prepare_task_material_request
+
+    routes = [
+        ("POST", "/api/v1/discharge-records/prepare"),
+        ("POST", "/api/v1/discharge-records/generate"),
+        ("POST", "/api/v1/discharge-records/revise"),
+        ("POST", "/api/v1/discharge-records/check"),
+        ("POST", "/api/v1/discharge-records/review"),
+        ("POST", "/api/v1/discharge-records/draft-session/load"),
+        ("POST", "/api/v1/discharge-records/lab-trends"),
+        ("PUT", "/api/v1/discharge-records/draft-session"),
+    ]
+    sample_id = {"institute_id": "泸县人民医院", "patient_id": "pdfp_demo", "visit_id": "pdfv_demo"}
+    for method, path in routes:
+        state = SimpleNamespace()
+        async def _json():
+            return dict(sample_id)
+        fake_req = SimpleNamespace(
+            method=method,
+            url=SimpleNamespace(path=path),
+            state=state,
+            json=_json,
+        )
+        asyncio.run(prepare_task_material_request(fake_req))
+        assert getattr(state, "remediation_result_identity", None) == sample_id, f"Missing identity for {method} {path}"
+
+
+
 

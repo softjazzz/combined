@@ -191,13 +191,21 @@ def ordinary_snapshot():
 
 async def prepare_task_material_request(request: Request) -> None:
     """读取认证后需参与来源选择的正文信息，来源配置只从服务端取得。"""
-    if request.method != "POST" or request.url.path not in {
+    is_discharge_draft_write = (
+        request.method == "PUT" and request.url.path == "/api/v1/discharge-records/draft-session"
+    )
+    is_supported_post = request.method == "POST" and request.url.path in {
         "/api/v1/qc/sichuan/workspace/batch-jobs",
         "/api/v1/qc/sichuan/workspace/remediation-copy",
+        "/api/v1/discharge-records/prepare",
         "/api/v1/discharge-records/generate",
+        "/api/v1/discharge-records/revise",
         "/api/v1/discharge-records/check",
         "/api/v1/discharge-records/review",
-    }:
+        "/api/v1/discharge-records/draft-session/load",
+        "/api/v1/discharge-records/lab-trends",
+    }
+    if not is_supported_post and not is_discharge_draft_write:
         return
     try:
         payload = await request.json()
