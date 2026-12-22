@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import asdict, dataclass, replace
 from datetime import date
 from typing import Any
@@ -148,6 +149,7 @@ class VersionedPublishService:
             raise IngestError(ErrorKind.PUBLISH_CONTRACT, "delivery_missing_extract_dependency")
         audit, target = self.audit, self.target
         locked = False
+        extract_locked = False
         publish_id = None
         committing = False
         selected = written = recovered = 0
@@ -168,8 +170,10 @@ class VersionedPublishService:
             if not locked:
                 raise IngestError(ErrorKind.LOCK, "publish_lock_busy")
             diagnosis = spec.name == "web.diagnosis"
-            if diagnosis and not audit.acquire_lock("extract:" + spec.name):
-                raise IngestError(ErrorKind.LOCK, "extract_lock_busy")
+            if diagnosis:
+                extract_locked = audit.acquire_lock("extract:" + spec.name)
+                if not extract_locked:
+                    raise IngestError(ErrorKind.LOCK, "extract_lock_busy")
             diag_counts = {} if diagnosis else None
             publish_id = audit.start_publish(spec.name, spec.evidence_version)
             target.begin()
@@ -640,11 +644,20 @@ class VersionedPublishService:
                 ) from None
             raise
         finally:
-            audit.drop_publish_data()
-            if locked:
-                audit.release_lock("publish:" + spec.name)
-            target.close()
-            audit.close()
+            # _register 只配对内层重入。外层会话锁也须显式逆序释放。
+            unwinding = sys.exc_info()[0] is not None
+            try:
+                with ExitStack() as cleanup:
+                    cleanup.callback(audit.close)
+                    cleanup.callback(target.close)
+                    if locked:
+                        cleanup.callback(audit.release_lock, "publish:" + spec.name)
+                    if extract_locked:
+                        cleanup.callback(audit.release_lock, "extract:" + spec.name)
+                    cleanup.callback(audit.drop_publish_data)
+            except Exception:
+                if not unwinding:
+                    raise
 
     def _recover_operation(
         self,
