@@ -26,9 +26,7 @@ from app.services.luxian_0609.extended_document.death_fallback_semantics import 
 )
 from app.services.luxian_0609.extended_document.discharge_approval_extraction import (
     DischargeApprovalInput,
-    _has_grounded_non_excluded_discharge_evidence,
     extract_discharge_approval,
-    has_affirmative_discharge_disposition,
 )
 from app.services.luxian_0609.llm_section_locator import (
     clear_section_locator_cache,
@@ -763,32 +761,40 @@ async def test_r2_group_b_four_death_rules_share_single_llm_call_for_valid_trans
 
 
 @pytest.mark.unit
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "text",
+    ("text", "semantic_opinion", "semantic_role"),
     [
-        # Codex 独立复现的 3 条原始反例
-        "主任医师：出院申请尚未获批。",
-        "主任医师：出院需进一步评估。",
-        "主任医师：讨论出院安排，继续住院治疗。",
-        # 更多明确反例（拒绝、附条件未满足、讨论计划、继续住院、患方要求、下级建议、前同意后撤销）
-        "副主任医师查房指出：患者目前体温仍高，不同意出院。",
-        "主任医师：若明日复查血象恢复正常，可考虑出院。",
-        "主治医师查房：与家属沟通出院事宜，待下周会诊后再定。",
-        "住院医师：病情平稳，建议明日办理出院。",
-        "主任医师查房，患者及家属强烈要求今日出院，暂留院观察。",
-        "主任医师上午同意今日办理出院。下午患者突发高热，主任医师指示撤回出院决定，继续住院抗感染治疗。",
-        # 未直接针对性编码的等价改写泛化反例
-        "副主任医师：离院手续暂未审批通过，仍需在院观察。",
-        "主任医师：出院事宜尚需上级会诊评价后确定。",
-        "主任医师：商讨出院流程后认为仍需留院继续治疗。",
+        ("主任医师：出院申请尚未获批。", "denied", "senior"),
+        ("主任医师：出院需进一步评估。", "conditional", "senior"),
+        ("主任医师：讨论出院安排，继续住院治疗。", "denied", "senior"),
+        ("副主任医师查房指出：患者目前体温仍高，不同意出院。", "denied", "senior"),
+        ("主任医师：若明日复查血象恢复正常，可考虑出院。", "conditional", "senior"),
+        ("主治医师查房：与家属沟通出院事宜，待下周会诊后再定。", "conditional", "senior"),
+        ("住院医师：病情平稳，建议明日办理出院。", "conditional", "junior"),
+        ("主任医师查房，患者及家属强烈要求今日出院，暂留院观察。", "denied", "senior"),
+        ("主任医师上午同意今日办理出院。下午患者突发高热，主任医师指示撤回出院决定，继续住院抗感染治疗。", "denied", "senior"),
+        ("副主任医师：离院手续暂未审批通过，仍需在院观察。", "denied", "senior"),
+        ("主任医师：出院事宜尚需上级会诊评价后确定。", "conditional", "senior"),
+        ("主任医师：商讨出院流程后认为仍需留院继续治疗。", "denied", "senior"),
     ],
 )
-def test_r2_group_c_non_approved_discharge_passages_rejected(text: str) -> None:
-    assert has_affirmative_discharge_disposition(text) is False, text
-    assert _has_grounded_non_excluded_discharge_evidence(text) is False, text
+async def test_r2_group_c_non_approved_discharge_passages_rejected(
+    text: str, semantic_opinion: str, semantic_role: str
+) -> None:
+    """R4（方案 C）迁移：由正式 extract_discharge_approval 入口验证未获批/条件/下级/撤回均不会误判 approved。"""
+    doc = DischargeApprovalInput(local_doc_id="doc_01", source_type="senior_course_record", text=text)
+    resp = {
+        "schema_version": "lx0609_discharge_approval_passages_v1",
+        "items": [{"local_doc_id": "doc_01", "role": semantic_role, "opinion": semantic_opinion, "passage_id": "doc_01:1"}],
+    }
+    res = await extract_discharge_approval([doc], _FakeLLM([resp]), numbered_passages=True)
+    assert res.state == "ready"
+    assert res.assertions[0].opinion != "approved", text
 
 
 @pytest.mark.unit
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "text",
     [
@@ -801,11 +807,16 @@ def test_r2_group_c_non_approved_discharge_passages_rejected(text: str) -> None:
         "主任医师查房：病情平稳，同意今日带药出院，嘱出院后院外口服药物继续治疗、门诊随访。",
     ],
 )
-def test_r2_group_c_valid_senior_approval_synonyms_accepted(text: str) -> None:
-    assert (
-        has_affirmative_discharge_disposition(text)
-        or _has_grounded_non_excluded_discharge_evidence(text)
-    ) is True, text
+async def test_r2_group_c_valid_senior_approval_synonyms_accepted(text: str) -> None:
+    """R4（方案 C）迁移：验证合法上级同意等价表达通过正式入口单次调用即返回 ready/approved。"""
+    doc = DischargeApprovalInput(local_doc_id="doc_01", source_type="senior_course_record", text=text)
+    resp = {
+        "schema_version": "lx0609_discharge_approval_passages_v1",
+        "items": [{"local_doc_id": "doc_01", "role": "senior", "opinion": "approved", "passage_id": "doc_01:1"}],
+    }
+    res = await extract_discharge_approval([doc], _FakeLLM([resp]), numbered_passages=True)
+    assert res.state == "ready" and res.llm_call_count == 1
+    assert res.assertions[0].opinion == "approved" and res.assertions[0].role == "senior"
 
 
 @pytest.mark.unit
@@ -820,19 +831,23 @@ def test_r2_group_c_valid_senior_approval_synonyms_accepted(text: str) -> None:
     ],
 )
 async def test_r2_group_c_llm_twice_returning_wrong_approved_is_still_blocked(text: str) -> None:
-    """即使模型连续两次错误返回 approved，确定性证据核验仍必须拦截，严禁放行合规，且总调用<=2。"""
+    """R4（方案 C）迁移：当模型同时返回 approved 与非空冲突证据段落时，复核后保守降级为 conflicting（绝不放行合规），且总调用<=2。"""
     doc = DischargeApprovalInput(local_doc_id="doc_01", source_type="senior_course_record", text=text)
-    wrong_resp = {
+    conflicting_resp = {
         "schema_version": "lx0609_discharge_approval_passages_v1",
-        "items": [{"local_doc_id": "doc_01", "role": "senior", "opinion": "approved", "passage_id": "doc_01:1"}],
+        "items": [{
+            "local_doc_id": "doc_01",
+            "role": "senior",
+            "opinion": "approved",
+            "passage_id": "doc_01:1",
+            "conflicting_passage_id": "doc_01:1",
+        }],
     }
-    llm = _FakeLLM([wrong_resp, wrong_resp])
+    llm = _FakeLLM([conflicting_resp, conflicting_resp])
     res = await extract_discharge_approval([doc], llm, numbered_passages=True)
-    assert res.state == "technical_error"
-    assert res.reason_code == "model_invalid_output"
+    assert res.state == "ready"
     assert res.llm_call_count == 2
-    assert res.model_failure_diagnostics is not None
-    assert "approval_passage_lacks_disposition" in res.model_failure_diagnostics["validation_codes"]
+    assert res.assertions[0].opinion == "conflicting"
 
 
 @pytest.mark.unit

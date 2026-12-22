@@ -6,7 +6,11 @@
 
 from __future__ import annotations
 
-from app.services.material_review import material_review_active, submitted_sample_has_sources
+from app.services.material_review import (
+    material_review_active,
+    predischarge_approval_candidates_read,
+    submitted_sample_has_sources,
+)
 
 import re
 from dataclasses import dataclass, replace
@@ -137,18 +141,6 @@ def _is_explicit_no_discharge_medication_text(text: str) -> bool:
         or (has_heading and bool(_EXPLICIT_NO_DISCHARGE_MEDICATION_SHORT_AFTER_HEADING_PATTERN.fullmatch(body)))
         for body, has_heading in meaningful_clauses
     )
-_AUTOMATIC_DISCHARGE_PATTERN = re.compile(r"自动出院")
-_SENIOR_PHYSICIAN_CONSULTED_PATTERN = re.compile(
-    r"(?:请示|报请|报告).{0,12}"
-    r"(?:上级医师|上级医生|主治医师|副主任医师|主任医师|[\u4e00-\u9fff]{1,4}(?:主任|主治))"
-)
-_AUTOMATIC_DISCHARGE_SIGNED_PATTERN = re.compile(
-    r"(?:签署|签订|签字|签)[《\"“]?自动出院(?:书|协议|知情同意书|告知书)[》\"”]?"
-)
-_AUTOMATIC_DISCHARGE_UNSIGNED_PATTERN = re.compile(
-    r"(?:未|未予|尚未|拒绝|拒不).{0,8}"
-    r"(?:签署|签订|签字|签)[《\"“]?自动出院(?:书|协议|知情同意书|告知书)"
-)
 # 院方口径（2026-10-10）：片剂、胶囊、糖浆（及名称已写明口服的制剂）未写给药途径时按剂型
 # 默认口服；2026-10-20 用户确认口服颗粒剂沿用该口径，外用、冲洗等用途不推定。
 _ORAL_DOSAGE_FORM_PATTERN = re.compile(r"(?:片|胶囊|糖浆|口服液|口服溶液|颗粒)")
@@ -156,50 +148,6 @@ _NON_ORAL_TABLET_PATTERN = re.compile(r"(?:舌下片|含片|阴道片|泡腾片|
 _NON_ORAL_GRANULE_PATTERN = re.compile(
     r"(?:外用|外洗|冲洗|含漱|漱口|灌肠|阴道|直肠|外敷|湿敷)"
 )
-
-
-def _discharge_approval_path(
-    row: Mapping[str, Any],
-    *,
-    source_key: str,
-) -> str | None:
-    text = row_text(row)
-    if not text:
-        return None
-
-    if (
-        _AUTOMATIC_DISCHARGE_PATTERN.search(text)
-        and _affirmative_discharge_clause(text, _SENIOR_PHYSICIAN_CONSULTED_PATTERN)
-        and _affirmative_discharge_clause(text, _AUTOMATIC_DISCHARGE_SIGNED_PATTERN)
-        and not _AUTOMATIC_DISCHARGE_UNSIGNED_PATTERN.search(text)
-    ):
-        return "automatic_discharge"
-
-    # 上级同意出院一律交模型抽取，不再由正则直接认定（用户口径 2026-10-22）。
-    return None
-
-
-def _affirmative_discharge_clause(text: str, pattern: re.Pattern[str]) -> bool:
-    """只接受同分句已发生事实，否定、计划及既往叙述不能证明本次已完成。"""
-    # 比较局部情态的先后，允许“已”后有方式修饰，后续否定/计划仍覆盖肯定。
-    pending_action = re.compile(r"未|无|不|拒绝|拟|计划|准备|待|取消|撤销")
-    # “现”只接受动作前的现行表达，不将发现/出现等复合词尾字视为时态。
-    completed_action = re.compile(r"已经?|(?<![发出体实呈表再显])现(?:行)?\s*$")
-    history = re.compile(r"既往|此前|曾经|曾")
-    current_scope = re.compile(r"本次|此次|今日|目前|现在|现")
-    for clause in re.split(r"[，,。；;\n]|但是|但|然而|不过", text):
-        for match in pattern.finditer(clause):
-            prefix = clause[: match.start()]
-            pending = tuple(pending_action.finditer(prefix))
-            completed = tuple(completed_action.finditer(prefix))
-            if pending and (not completed or pending[-1].start() > completed[-1].start()):
-                continue
-            histories = tuple(history.finditer(prefix))
-            currents = tuple(current_scope.finditer(prefix))
-            if histories and (not currents or currents[-1].start() < histories[-1].start()):
-                continue
-            return True
-    return False
 
 
 def _selected_course_document_refs(
@@ -1999,23 +1947,15 @@ async def execute_discharge_family(
                     discharge_time.date(),
                     (discharge_time - timedelta(days=1)).date(),
                 }
-                # 旧入口维持自动出院手续的原合同。新任务交同一次语义抽取判断，不能凭局部关键词跳过后文。
-                legacy_automatic = () if observed else tuple(
-                    (source, row)
-                    for source, rows in (("daily_course_record", daily_rows), ("senior_course_record", senior_rows))
-                    for row in rows if _discharge_approval_path(row, source_key=source)
-                )
-                approval_match = next((
-                    (source, "automatic_discharge", row) for source, row in legacy_automatic
-                    if (at := _row_time(row)) and at.date() in valid_dates
-                ), None)
-                present = approval_match is not None
-                # 已识别的同意出院意见若缺时间，只能说明无法确认窗口，不能说未读到意见。
-                undated_approvals = tuple(
-                    (source, row) for source, row in legacy_automatic if _row_time(row) is None
-                ) if not present else ()
+                # R4（方案 C）：删除旧 2 项自动出院正则旁路，所有出院前授权病程统一进入 LLM 语义抽取，
+                # 按负责人 B1/B2/B3 口径核实上级同意、自动出院三项独立手续（支持同窗跨文书组合）与冲突。
+                approval_match = None
+                present = False
+                undated_approvals: tuple[tuple[str, Mapping[str, Any]], ...] = ()
                 approval_resolution_blocked = False
-                if not present and not undated_approvals and llm_client is not None:
+                in_window_assertions: tuple[Any, ...] = ()
+                extra_selected_course_document_ids: tuple[tuple[str, str], ...] = ()
+                if llm_client is not None:
                     semantic_candidates = tuple(
                         (source_key, row, _row_time(row), text)
                         for source_key, rows in (
@@ -2036,9 +1976,14 @@ async def execute_discharge_family(
                             await extract_discharge_approval(
                                 tuple(
                                     DischargeApprovalInput(
-                                        f"doc_{index:02d}", source_key, text
+                                        f"doc_{index:02d}",
+                                        source_key,
+                                        text,
+                                        document_title=_clean(
+                                            row.get("document_title") or row.get("title")
+                                        ),
                                     )
-                                    for index, (source_key, _row, _time, text) in enumerate(
+                                    for index, (source_key, row, _time, text) in enumerate(
                                         semantic_candidates, start=1
                                     )
                                 ),
@@ -2059,6 +2004,11 @@ async def execute_discharge_family(
                                 )
                                 if (assertion := assertions_by_id.get(f"doc_{index:02d}")) is not None
                             )
+                            in_window_assertions = tuple(
+                                assertion
+                                for _, _, row_time, assertion in extracted_candidates
+                                if row_time is not None
+                            )
                             passage_spans = tuple(
                                 (source_key, version, *assertion.source_span)
                                 for source_key, row, _, assertion in extracted_candidates
@@ -2073,7 +2023,7 @@ async def execute_discharge_family(
                             )
                             if passage_spans:
                                 passage_facts["_approval_passages"] = passage_spans
-                            # 同一窗口的多份意见按实际记录时间核对，不能因输入行序先看到批准而忽略撤回。
+                            # 1. 普通上级同意或单文书已集齐三项手续的自动出院
                             approvals = [
                                 (row_time, source_key, row, assertion.opinion)
                                 for source_key, row, row_time, assertion in extracted_candidates
@@ -2081,11 +2031,48 @@ async def execute_discharge_family(
                                 and assertion.role == "senior"
                                 and assertion.opinion in {"approved", "automatic_discharge"}
                             ]
+                            # 2. B2 跨文书同事件自动出院三项手续组合（须全部在授权出院前窗口内、身份一致、
+                            #    属于同一次自动出院事件且三项均具备已落地原文编号）
+                            auto_window_candidates = [
+                                (row_time, source_key, row, assertion)
+                                for source_key, row, row_time, assertion in extracted_candidates
+                                if row_time is not None
+                                and assertion.discharge_context == "automatic"
+                                and assertion.automatic_discharge_evidence is not None
+                                and assertion.automatic_discharge_evidence.has_any
+                            ]
+                            if not approvals and auto_window_candidates:
+                                has_consult = any(
+                                    a.automatic_discharge_evidence.senior_consulted_passage_id
+                                    for _, _, _, a in auto_window_candidates
+                                )
+                                has_risk = any(
+                                    a.automatic_discharge_evidence.risk_informed_or_dissuaded_passage_id
+                                    for _, _, _, a in auto_window_candidates
+                                )
+                                has_signed = any(
+                                    a.automatic_discharge_evidence.form_signed_passage_id
+                                    for _, _, _, a in auto_window_candidates
+                                )
+                                if has_consult and has_risk and has_signed:
+                                    latest_auto = max(auto_window_candidates, key=lambda item: item[0])
+                                    approvals.append(
+                                        (latest_auto[0], latest_auto[1], latest_auto[2], "automatic_discharge")
+                                    )
+                                    extra_selected_course_document_ids = tuple(
+                                        (sk, doc_id)
+                                        for _, sk, r, _ in auto_window_candidates
+                                        if (doc_id := _clean(r.get("document_id") or r.get("id")))
+                                    )
+
                             semantic_match = None
                             if approvals:
                                 latest, source, approved_row, opinion = max(approvals, key=lambda item: item[0])
                                 conflict = any(
-                                    assertion.role == "senior" and assertion.opinion == "denied"
+                                    (
+                                        assertion.opinion == "conflicting"
+                                        or (assertion.role == "senior" and assertion.opinion == "denied")
+                                    )
                                     and (row_time is None or row_time >= latest)
                                     for _, _, row_time, assertion in extracted_candidates
                                 )
@@ -2095,6 +2082,10 @@ async def execute_discharge_family(
                                 else:
                                     path = "automatic_discharge" if opinion == "automatic_discharge" else "senior_approval"
                                     semantic_match = (source, path, approved_row)
+                            elif any(a.opinion == "conflicting" for a in in_window_assertions):
+                                final_state, reason_code = "data_gap", "association_failed"
+                                approval_resolution_blocked = True
+
                             semantic_undated = tuple(
                                 (source_key, row)
                                 for source_key, row, row_time, assertion in extracted_candidates
@@ -2105,7 +2096,7 @@ async def execute_discharge_family(
                             if semantic_match is not None:
                                 approval_match = semantic_match
                                 present = True
-                            elif semantic_undated:
+                            elif semantic_undated and not approval_resolution_blocked:
                                 undated_approvals = (
                                     *undated_approvals,
                                     *(
@@ -2118,10 +2109,6 @@ async def execute_discharge_family(
                                     ),
                                 )
                         elif discharge_approval_extraction.state == "technical_error":
-                            # 08-02-02 规则合同（luxian_0609_rule_master_v1 / engine_judgment_v1）
-                            # 仅定义窗口内文书完整核验后的合规/不合规口径，未授权在同批存在补核失败文书
-                            # （failed_doc_ids 非空）时仅凭其他已核验断言（assertions）自行推定合规；
-                            # 因此保留 technical_error 待复核/重跑，新口径须按规则总表要求单独确认验收。
                             final_state = "technical_error"
                             reason_code = discharge_approval_extraction.reason_code
                             approval_resolution_blocked = True
@@ -2200,39 +2187,101 @@ async def execute_discharge_family(
                                 },
                             )
                         )
-                    elif window_course_count and material_review_active():
-                        # “拟请示”不能说明已经同意，也不能证明整段病程从未记录同意意见。
-                        final_state, reason_code = "data_gap", "positive_assertion_not_explicit"
-                    elif window_course_count and observed:
-                        # 旧版自动取材调用保留原有原因和窗口信息，兼容旧结果合同。
-                        final_state, reason_code = "data_gap", "source_readiness_unproven"
-                        display.append((rule_id, {
-                            "failure_kind": "predischarge_approval_coverage_unproven",
-                            "discharge_date": discharge_time.date().isoformat(),
-                            "checked_dates": checked_window,
-                            "window_course_count": window_course_count,
-                        }))
                     elif window_course_count:
-                        final_state, reason_code = (
-                            "non_compliant",
-                            "requirement_violated",
+                        # 区分 unknown（模型无法可靠理解）与确定性缺失/否定/条件/患方要求/不全自动出院：
+                        # 1. 若窗内全部断言均为 unknown，模型未确认缺失，必须保守待核；
+                        # 2. 若模型明确得出 not_found/denied/conditional/patient_request/不全自动出院，
+                        #    由程序独立核验材料完整性后决定 non_compliant 还是保守 data_gap。
+                        all_unknown = bool(in_window_assertions) and all(
+                            assertion.opinion == "unknown" for assertion in in_window_assertions
                         )
-                        selected_course_document_ids = tuple(
-                            (source_key, document_id)
-                            for source_key, rows in (
-                                ("daily_course_record", daily_rows),
-                                ("senior_course_record", senior_rows),
+                        if all_unknown and material_review_active():
+                            final_state, reason_code = "data_gap", "positive_assertion_not_explicit"
+                        elif material_review_active():
+                            coverage_complete, incomplete_reason = predischarge_approval_candidates_read(
+                                evidence_materials
                             )
-                            for row in rows
-                            if _row_time(row) is not None
-                            and _row_time(row).date() in valid_dates
-                            and (
-                                document_id := _clean(
-                                    row.get("document_id") or row.get("id")
+                            if coverage_complete:
+                                final_state, reason_code = "non_compliant", "requirement_violated"
+                                selected_course_document_ids = tuple(
+                                    (source_key, document_id)
+                                    for source_key, rows in (
+                                        ("daily_course_record", daily_rows),
+                                        ("senior_course_record", senior_rows),
+                                    )
+                                    for row in rows
+                                    if _row_time(row) is not None
+                                    and _row_time(row).date() in valid_dates
+                                    and (
+                                        document_id := _clean(
+                                            row.get("document_id") or row.get("id")
+                                        )
+                                    )
+                                )
+                                render_display = True
+                            else:
+                                final_state, reason_code = "data_gap", incomplete_reason
+                                if incomplete_reason == "source_readiness_unproven":
+                                    display.append((rule_id, {
+                                        "failure_kind": "predischarge_approval_coverage_unproven",
+                                        "discharge_date": discharge_time.date().isoformat(),
+                                        "checked_dates": checked_window,
+                                        "window_course_count": window_course_count,
+                                    }))
+                        elif observed:
+                            daily_scope = source_scope("daily_course_record") or {}
+                            senior_scope = source_scope("senior_course_record") or {}
+                            if (
+                                not all_unknown
+                                and daily_scope.get("can_judge_clinical_absence") is True
+                                and senior_scope.get("can_judge_clinical_absence") is True
+                            ):
+                                final_state, reason_code = "non_compliant", "requirement_violated"
+                                selected_course_document_ids = tuple(
+                                    (source_key, document_id)
+                                    for source_key, rows in (
+                                        ("daily_course_record", daily_rows),
+                                        ("senior_course_record", senior_rows),
+                                    )
+                                    for row in rows
+                                    if _row_time(row) is not None
+                                    and _row_time(row).date() in valid_dates
+                                    and (
+                                        document_id := _clean(
+                                            row.get("document_id") or row.get("id")
+                                        )
+                                    )
+                                )
+                                render_display = True
+                            else:
+                                final_state, reason_code = "data_gap", "source_readiness_unproven"
+                                display.append((rule_id, {
+                                    "failure_kind": "predischarge_approval_coverage_unproven",
+                                    "discharge_date": discharge_time.date().isoformat(),
+                                    "checked_dates": checked_window,
+                                    "window_course_count": window_course_count,
+                                }))
+                        else:
+                            final_state, reason_code = (
+                                "non_compliant",
+                                "requirement_violated",
+                            )
+                            selected_course_document_ids = tuple(
+                                (source_key, document_id)
+                                for source_key, rows in (
+                                    ("daily_course_record", daily_rows),
+                                    ("senior_course_record", senior_rows),
+                                )
+                                for row in rows
+                                if _row_time(row) is not None
+                                and _row_time(row).date() in valid_dates
+                                and (
+                                    document_id := _clean(
+                                        row.get("document_id") or row.get("id")
+                                    )
                                 )
                             )
-                        )
-                        render_display = True
+                            render_display = True
                     else:
                         final_state, reason_code = "data_gap", "source_empty"
                         display.append(
@@ -2254,7 +2303,9 @@ async def execute_discharge_family(
                             approval_match[2].get("document_id")
                             or approval_match[2].get("id")
                         )
-                        if document_id:
+                        if extra_selected_course_document_ids:
+                            selected_course_document_ids = extra_selected_course_document_ids
+                        elif document_id:
                             selected_course_document_ids = (
                                 (approval_match[0], document_id),
                             )

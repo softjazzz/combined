@@ -249,10 +249,10 @@ async def test_08_02_02_end_to_end_mapping_recovery_reaches_compliant_with_verif
             [],
             1,
         ),
-        # 缺一项但已返回项缺处置依据 -> 不触发补核，1 次拒绝
+        # 缺一项且已返回项引用越界 -> 不触发补核，1 次拒绝
         (
             [
-                {"local_doc_id": "doc_01", "opinion": "approved", "role": "senior", "passage_id": "doc_01:1"},
+                {"local_doc_id": "doc_01", "opinion": "approved", "role": "senior", "passage_id": "doc_01:99"},
             ],
             [],
             1,
@@ -277,7 +277,7 @@ async def test_08_02_02_end_to_end_mapping_recovery_reaches_compliant_with_verif
             ],
             2,
         ),
-        # 段落引用补核后命中无处置依据段落 -> 共享预算不触发第 3 次，严格拒绝
+        # 段落引用补核后命中纯模板段落 -> 共享预算耗尽不触发第 3 次，严格拒绝
         (
             [
                 {"local_doc_id": "doc_01", "opinion": "unknown", "role": "unknown", "passage_id": ""},
@@ -298,11 +298,11 @@ async def test_08_02_02_end_to_end_mapping_recovery_reaches_compliant_with_verif
             ],
             2,
         ),
-        # 结构非法（非 JSON） -> 不触发补核，1 次拒绝
+        # 结构非法（非 JSON） -> 共享预算内至多 1 次格式修复，仍失败则 2 次严格拒绝
         (
             "{bad-json",
             [],
-            1,
+            2,
         ),
     ],
     ids=[
@@ -326,7 +326,7 @@ async def test_08_02_02_strict_contract_rejections_and_shared_budget(
             "doc_01", "senior_course_record", "姓名：合成甲；主任医师查房：病情平稳。"
         ),
         approval.DischargeApprovalInput(
-            "doc_02", "senior_course_record", "副主任医师查房：体温正常。今日可办理出院。"
+            "doc_02", "senior_course_record", "出院医嘱：定期随访。今日可办理出院。"
         ),
     )
     client = _ScriptedApprovalClient([first_reply, second_reply])

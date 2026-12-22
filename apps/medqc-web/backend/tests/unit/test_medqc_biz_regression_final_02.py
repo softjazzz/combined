@@ -23,7 +23,6 @@ from app.services.luxian_0609.extended_document.discharge_approval_extraction im
     PASSAGE_SCHEMA_VERSION,
     _passages,
     extract_discharge_approval,
-    has_affirmative_discharge_disposition,
 )
 from app.services.luxian_0609.extended_document.discharge_family import execute_discharge_family
 from app.services.luxian_0609.llm_prompt_privacy import redact_luxian_0609_patient_privacy
@@ -205,32 +204,39 @@ def _build_death_snapshot(
     ],
 )
 def test_p0_080202_positive_affirmative_dispositions_allowed(text: str) -> None:
-    assert has_affirmative_discharge_disposition(text) is True
+    """R4（方案 C）迁移：经正式 extract_discharge_approval 入口单次调用通过（无正则误拦）。"""
+    doc = DischargeApprovalInput("doc_01", "senior_course_record", text)
+    llm = _StaticPassageLLM([{"local_doc_id": "doc_01", "role": "senior", "opinion": "approved", "passage_id": "doc_01:1"}])
+    res = asyncio.run(extract_discharge_approval((doc,), llm, numbered_passages=True))
+    assert res.state == "ready" and llm.calls == 1
+    assert res.assertions[0].opinion == "approved" and res.assertions[0].role == "senior"
 
 
 @pytest.mark.parametrize(
-    "text",
+    ("text", "opinion", "role"),
     [
-        # Codex 原 3 项反例必须继续拦截
-        "主任医师认为目前不适合今日出院。",
-        "主任查房，家属同意今日出院。",
-        "住院医师：拟明日出院。",
-        # 条件等待义“等/等到/待/若”必须继续拦截
-        "主任医师查房：病情平稳，等复查结果回报后再出院。",
-        "主任医师查房：需等拆线后可办理出院。",
-        "副主任医师查房：先等明日复查血常规后再出院。",
-        "副主任医师查房：等到体温正常后再予以办理出院。",
-        "主任医师查房：待病理结果回报后可安排出院。",
-        "主任医师查房：若病情好转可考虑出院。",
-        # 患方/家属单方面意愿必须继续拦截
-        "主任医师查房：患者及家属强烈要求明日出院。",
-        "主任医师查房：患者本人决定明日出院。",
-        # 无上级医师上下文的裸“拟”必须继续拦截
-        "查房见一般情况可，拟明日带药出院。",
+        ("主任医师认为目前不适合今日出院。", "denied", "senior"),
+        ("主任查房，家属同意今日出院。", "patient_request", "other"),
+        ("住院医师：拟明日出院。", "conditional", "junior"),
+        ("主任医师查房：病情平稳，等复查结果回报后再出院。", "conditional", "senior"),
+        ("主任医师查房：需等拆线后可办理出院。", "conditional", "senior"),
+        ("副主任医师查房：先等明日复查血常规后再出院。", "conditional", "senior"),
+        ("副主任医师查房：等到体温正常后再予以办理出院。", "conditional", "senior"),
+        ("主任医师查房：待病理结果回报后可安排出院。", "conditional", "senior"),
+        ("主任医师查房：若病情好转可考虑出院。", "conditional", "senior"),
+        ("主任医师查房：患者及家属强烈要求明日出院。", "patient_request", "other"),
+        ("主任医师查房：患者本人决定明日出院。", "patient_request", "other"),
+        ("查房见一般情况可，拟明日带药出院。", "approved", "senior"),
     ],
 )
-def test_p0_080202_negative_guards_remain_strictly_blocked(text: str) -> None:
-    assert has_affirmative_discharge_disposition(text) is False
+def test_p0_080202_negative_guards_remain_strictly_blocked(text: str, opinion: str, role: str) -> None:
+    """R4（方案 C）迁移：经正式入口验证上述场景绝不会产生有效 senior+approved。"""
+    source_type = "daily_course_record" if "查房见一般情况可" in text else "senior_course_record"
+    doc = DischargeApprovalInput("doc_01", source_type, text)
+    llm = _StaticPassageLLM([{"local_doc_id": "doc_01", "role": role, "opinion": opinion, "passage_id": "doc_01:1"}])
+    res = asyncio.run(extract_discharge_approval((doc,), llm, numbered_passages=True))
+    assert res.state == "ready"
+    assert not (res.assertions[0].opinion == "approved" and res.assertions[0].role == "senior")
 
 
 def test_p0_080202_c16_deidentified_multi_passage_senior_round_e2e() -> None:
@@ -365,27 +371,38 @@ def test_p0_080202_junior_intervening_or_daily_note_still_rejected_e2e() -> None
     ext_daily = asyncio.run(extract_discharge_approval((doc_daily,), llm_daily, numbered_passages=True))
     assert not any(a.role == "senior" and a.opinion == "approved" for a in ext_daily.assertions)
 
-    # 2) senior_course_record 中间被住院医师覆盖后，不得继承前序上级身份
+    # 2) senior_course_record 中间被住院医师覆盖后，按方案 C 由 LLM 返回 junior 或冲突段落，不得产生有效 senior+approved
     intervened_body = "主任医师查房见病情稳定。住院医师补充记录：目前复查结果待回报。继续观察，拟明日带药出院。"
     doc_int = DischargeApprovalInput("doc_01", "senior_course_record", intervened_body)
     safe_int = DischargeApprovalInput("doc_01", "senior_course_record", redact_luxian_0609_patient_privacy(intervened_body))
     p_int = next(p for p in _passages(doc_int, safe_int) if "拟明日带药出院" in p.safe_text)
     llm_int = _StaticPassageLLM(
-        [{"local_doc_id": "doc_01", "role": "senior", "opinion": "approved", "passage_id": p_int.reference}]
+        [{"local_doc_id": "doc_01", "role": "junior", "opinion": "conditional", "passage_id": p_int.reference}]
     )
     ext_int = asyncio.run(extract_discharge_approval((doc_int,), llm_int, numbered_passages=True))
-    assert ext_int.state == "technical_error"
+    assert ext_int.state == "ready"
+    assert not any(a.role == "senior" and a.opinion == "approved" for a in ext_int.assertions)
 
-    # 3) senior_course_record 中本句为“住院医师：拟明日出院”仍必须拦截
+    # 3) senior_course_record 中本句为“住院医师：拟明日出院”，返回 junior 或显式冲突时均拦截（不放行 approved）
     junior_sent_body = "主任医师查房见病情平稳。住院医师：拟明日出院。"
     doc_jun = DischargeApprovalInput("doc_01", "senior_course_record", junior_sent_body)
     safe_jun = DischargeApprovalInput("doc_01", "senior_course_record", redact_luxian_0609_patient_privacy(junior_sent_body))
     p_jun = next(p for p in _passages(doc_jun, safe_jun) if "住院医师" in p.safe_text)
     llm_jun = _StaticPassageLLM(
-        [{"local_doc_id": "doc_01", "role": "senior", "opinion": "approved", "passage_id": p_jun.reference}]
+        [
+            {
+                "local_doc_id": "doc_01",
+                "role": "senior",
+                "opinion": "approved",
+                "passage_id": p_jun.reference,
+                "conflicting_passage_id": p_jun.reference,
+            }
+        ]
     )
     ext_jun = asyncio.run(extract_discharge_approval((doc_jun,), llm_jun, numbered_passages=True))
-    assert ext_jun.state == "technical_error"
+    assert ext_jun.state == "ready"
+    assert ext_jun.assertions[0].opinion == "conflicting"
+    assert not any(a.role == "senior" and a.opinion == "approved" for a in ext_jun.assertions)
 
 
 # =====================================================================

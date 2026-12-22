@@ -766,8 +766,8 @@ async def test_group_d_rescue_format_repair_bounded_retry_and_diagnostics() -> N
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_group_d_discharge_approval_format_repair_and_regex_semantic_conflict_resolution() -> None:
-    # 1) 有明确原文证据但有限动词正则未命中（如“嘱出院”“可回家休养”“予办出院手续”“建议出院”）：
-    #    经 1 次语义复核仍确认 approved+senior 且原文核验通过 -> 不再误升级为 technical_error
+    # 1) R4（方案 C）删除有限动词正则拦截后，合法等价表达（“嘱出院”“可回家休养”“予办出院手续”“建议出院”）
+    #    由 LLM 语义直接首轮通过（llm_call_count == 1），不再触发多余二次复核或误报 technical_error。
     for phrasing in (
         "副主任医师查房：症状明显缓解，嘱出院。",
         "主任医师查房：恢复良好，可回家休养。",
@@ -788,7 +788,7 @@ async def test_group_d_discharge_approval_format_repair_and_regex_semantic_confl
             (doc,), client, numbered_passages=True
         )
         assert ext.state == "ready", phrasing
-        assert ext.llm_call_count == 2
+        assert ext.llm_call_count == 1
         assert ext.assertions[0].opinion == "approved"
         assert ext.assertions[0].role == "senior"
 

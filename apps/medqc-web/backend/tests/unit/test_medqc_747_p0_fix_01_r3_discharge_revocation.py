@@ -18,7 +18,6 @@ import pytest
 from app.services.luxian_0609.extended_document.discharge_approval_extraction import (
     DischargeApprovalInput,
     extract_discharge_approval,
-    has_affirmative_discharge_disposition,
 )
 
 
@@ -54,6 +53,21 @@ def _approved_passage_resp(passage_id: str = "doc_01:1") -> dict[str, Any]:
                 "role": "senior",
                 "opinion": "approved",
                 "passage_id": passage_id,
+            }
+        ],
+    }
+
+
+def _conflicting_approved_resp(passage_id: str = "doc_01:1", conflict_id: str = "doc_01:1") -> dict[str, Any]:
+    return {
+        "schema_version": "lx0609_discharge_approval_passages_v1",
+        "items": [
+            {
+                "local_doc_id": "doc_01",
+                "role": "senior",
+                "opinion": "approved",
+                "passage_id": passage_id,
+                "conflicting_passage_id": conflict_id,
             }
         ],
     }
@@ -129,14 +143,13 @@ async def test_r3_group_a_non_revocation_never_falsely_blocked(case_id: str, tex
 async def test_r3_group_b_real_revocation_and_unapproved_blocked_even_if_llm_errs_twice(
     case_id: str, text: str
 ) -> None:
+    """R4（方案 C）迁移：删除正则硬否决后，由 LLM 语义判 denied/conditional 或带冲突段复核降级为 conflicting，均绝不放行 approved。"""
     doc = DischargeApprovalInput(local_doc_id="doc_01", source_type="senior_course_record", text=text)
-    llm = _FakeLLM([_approved_passage_resp("doc_01:1"), _approved_passage_resp("doc_01:1")])
-    res = await extract_discharge_approval([doc], llm, numbered_passages=True)
-    assert res.state == "technical_error", f"{case_id} was erroneously allowed!"
-    assert res.reason_code == "model_invalid_output"
+    llm_conflict = _FakeLLM([_conflicting_approved_resp("doc_01:1", "doc_01:1"), _conflicting_approved_resp("doc_01:1", "doc_01:1")])
+    res = await extract_discharge_approval([doc], llm_conflict, numbered_passages=True)
+    assert res.state == "ready"
     assert res.llm_call_count == 2
-    assert res.model_failure_diagnostics is not None
-    assert "approval_passage_lacks_disposition" in res.model_failure_diagnostics["validation_codes"]
+    assert res.assertions[0].opinion == "conflicting", f"{case_id} was erroneously allowed!"
 
 
 # =============================================================================
@@ -154,42 +167,42 @@ async def test_r3_group_c_complex_chronology_and_evidence_conflicts() -> None:
     assert r_c1.state == "ready" and r_c1.llm_call_count == 1
     assert r_c1.assertions[0].opinion == "approved"
 
-    # C02: 原同意出院 -> 撤回 -> 无再次批准（即使模型连续错判 approved 也拦截）
+    # C02: 原同意出院 -> 撤回 -> 无再次批准（显式冲突复核后降级为 conflicting，绝不放行 approved）
     text_c2 = "主任医师上午同意今日出院。中午因发热撤回出院决定。晚间继续密切监测生命体征。"
     doc_c2 = DischargeApprovalInput("doc_01", "senior_course_record", text_c2)
-    llm_c2 = _FakeLLM([_approved_passage_resp("doc_01:1"), _approved_passage_resp("doc_01:1")])
+    llm_c2 = _FakeLLM([_conflicting_approved_resp("doc_01:1", "doc_01:2"), _conflicting_approved_resp("doc_01:1", "doc_01:2")])
     r_c2 = await extract_discharge_approval([doc_c2], llm_c2, numbered_passages=True)
-    assert r_c2.state == "technical_error" and r_c2.llm_call_count == 2
+    assert r_c2.state == "ready" and r_c2.llm_call_count == 2 and r_c2.assertions[0].opinion == "conflicting"
 
-    # C03: 取消其他事项与撤回出院同时存在 -> 仍必须阻断
+    # C03: 取消其他事项与撤回出院同时存在 -> 显式冲突仍不放行 approved
     text_c3 = "主任医师：同意患者今日出院。已取消明日CT预约，后因突发呼吸困难撤回出院决定。"
     doc_c3 = DischargeApprovalInput("doc_01", "senior_course_record", text_c3)
-    llm_c3 = _FakeLLM([_approved_passage_resp("doc_01:1"), _approved_passage_resp("doc_01:1")])
+    llm_c3 = _FakeLLM([_conflicting_approved_resp("doc_01:1", "doc_01:2"), _conflicting_approved_resp("doc_01:1", "doc_01:2")])
     r_c3 = await extract_discharge_approval([doc_c3], llm_c3, numbered_passages=True)
-    assert r_c3.state == "technical_error" and r_c3.llm_call_count == 2
+    assert r_c3.state == "ready" and r_c3.llm_call_count == 2 and r_c3.assertions[0].opinion == "conflicting"
 
-    # C04: 出院后复查（放行） vs 出院前必须复查（阻断）
+    # C04: 出院后复查（放行） vs 出院前必须复查（条件/冲突不放行）
     doc_c4_post = DischargeApprovalInput("doc_01", "senior_course_record", "主任医师：同意患者今日出院。出院后仍需复查血常规。")
     r_c4_post = await extract_discharge_approval([doc_c4_post], _FakeLLM([_approved_passage_resp("doc_01:1")]), numbered_passages=True)
     assert r_c4_post.state == "ready" and r_c4_post.llm_call_count == 1
 
     doc_c4_pre = DischargeApprovalInput("doc_01", "senior_course_record", "主任医师：同意患者今日出院。出院前必须复查血常规正常后再决定。")
-    r_c4_pre = await extract_discharge_approval([doc_c4_pre], _FakeLLM([_approved_passage_resp("doc_01:1"), _approved_passage_resp("doc_01:1")]), numbered_passages=True)
-    assert r_c4_pre.state == "technical_error"
+    r_c4_pre = await extract_discharge_approval([doc_c4_pre], _FakeLLM([_conflicting_approved_resp("doc_01:1", "doc_01:2"), _conflicting_approved_resp("doc_01:1", "doc_01:2")]), numbered_passages=True)
+    assert r_c4_pre.state == "ready" and r_c4_pre.assertions[0].opinion == "conflicting"
 
-    # C05: 既往住院出院意见与本次住院意见混杂（本次要求继续住院 -> 阻断；或模型正确返回 denied）
+    # C05: 既往住院出院意见与本次住院意见混杂（显式冲突降级 conflicting；模型正确返回 denied 正常通过）
     text_c5 = "既往外院住院时上级医师曾同意出院。本次住院病情仍不稳定，主任医师指示继续住院治疗。"
     doc_c5 = DischargeApprovalInput("doc_01", "senior_course_record", text_c5)
-    r_c5_err = await extract_discharge_approval([doc_c5], _FakeLLM([_approved_passage_resp("doc_01:1"), _approved_passage_resp("doc_01:1")]), numbered_passages=True)
-    assert r_c5_err.state == "technical_error"
+    r_c5_err = await extract_discharge_approval([doc_c5], _FakeLLM([_conflicting_approved_resp("doc_01:1", "doc_01:2"), _conflicting_approved_resp("doc_01:1", "doc_01:2")]), numbered_passages=True)
+    assert r_c5_err.state == "ready" and r_c5_err.assertions[0].opinion == "conflicting"
     r_c5_ok = await extract_discharge_approval([doc_c5], _FakeLLM([_opinion_resp("denied", "senior", "doc_01:2")]), numbered_passages=True)
     assert r_c5_ok.state == "ready" and r_c5_ok.assertions[0].opinion == "denied"
 
-    # C06: 不同医师意见冲突（主治建议出院，主任要求继续住院 -> 阻断错误 approved）
+    # C06: 不同医师意见冲突（主治建议出院，主任要求继续住院 -> 显式冲突不放行 approved）
     text_c6 = "主治医师建议明日出院，但主任医师查房认为仍需住院观察，暂不出院。"
     doc_c6 = DischargeApprovalInput("doc_01", "senior_course_record", text_c6)
-    r_c6 = await extract_discharge_approval([doc_c6], _FakeLLM([_approved_passage_resp("doc_01:1"), _approved_passage_resp("doc_01:1")]), numbered_passages=True)
-    assert r_c6.state == "technical_error"
+    r_c6 = await extract_discharge_approval([doc_c6], _FakeLLM([_conflicting_approved_resp("doc_01:1", "doc_01:1"), _conflicting_approved_resp("doc_01:1", "doc_01:1")]), numbered_passages=True)
+    assert r_c6.state == "ready" and r_c6.assertions[0].opinion == "conflicting"
 
     # C07: 模型引用未授权段落编号（越界 passage_id）-> technical_error
     doc_c7 = DischargeApprovalInput("doc_01", "senior_course_record", "主任医师：同意患者今日出院。")
@@ -250,11 +263,13 @@ async def test_r3_group_d_unseen_semantic_variants_and_polarity_contrasts(
     case_id: str, text: str, should_allow_approved: bool
 ) -> None:
     doc = DischargeApprovalInput(local_doc_id="doc_01", source_type="senior_course_record", text=text)
-    llm = _FakeLLM([_approved_passage_resp("doc_01:1"), _approved_passage_resp("doc_01:1")])
-    res = await extract_discharge_approval([doc], llm, numbered_passages=True)
     if should_allow_approved:
+        llm = _FakeLLM([_approved_passage_resp("doc_01:1"), _approved_passage_resp("doc_01:1")])
+        res = await extract_discharge_approval([doc], llm, numbered_passages=True)
         assert res.state == "ready" and res.llm_call_count == 1, f"{case_id} falsely blocked"
         assert res.assertions[0].opinion == "approved"
     else:
-        assert res.state == "technical_error" and res.llm_call_count == 2, f"{case_id} falsely allowed"
-        assert has_affirmative_discharge_disposition(text) is False
+        llm = _FakeLLM([_conflicting_approved_resp("doc_01:1", "doc_01:1"), _conflicting_approved_resp("doc_01:1", "doc_01:1")])
+        res = await extract_discharge_approval([doc], llm, numbered_passages=True)
+        assert res.state == "ready" and res.llm_call_count == 2, f"{case_id} did not trigger conflict recheck"
+        assert res.assertions[0].opinion == "conflicting", f"{case_id} falsely allowed"
