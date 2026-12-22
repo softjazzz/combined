@@ -881,6 +881,8 @@ def _parse(
 ) -> tuple[DischargeApprovalAssertion, ...]:
     raw = content
     if not isinstance(raw, str) or not raw.strip():
+        if isinstance(raw, str):
+            _log_json_rejection(json.JSONDecodeError("Expecting value", raw, 0), content)
         if allow_recovery_plan:
             raise _RecoverableParseFailure(
                 "empty extraction response",
