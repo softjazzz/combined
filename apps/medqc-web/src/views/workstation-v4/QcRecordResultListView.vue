@@ -335,6 +335,7 @@
               @open-full="handleOpenResult"
               @open-record="handleOpenMedicalRecord"
               @open-brief="handleOpenRecordBrief"
+              @open-workstation="handleOpenDoctorWorkstation"
               :show-brief-action="canOpenRecordBrief"
               @update:selected-record-keys="updateSelectedRecordKeys"
             />
@@ -466,6 +467,7 @@ const props = defineProps<{
 }>()
 
 const route = useRoute()
+const router = getCurrentInstance()?.appContext.config.globalProperties.$router
 const authStore = getActivePinia() ? useAuthStore() : null
 const readonlyDepartmentMode = computed(() =>
   isDepartmentReadonlyRoles(authStore?.userRoles ?? []),
@@ -1029,6 +1031,30 @@ function routeQueryText(name: string): string {
 const medicalRecordFocus = ref<PatientRecord | null>(null)
 const medicalRecordInitialTab = ref<'documents' | 'panorama'>('documents')
 const canOpenRecordBrief = canActiveUserViewPatientPanorama()
+
+/** 列表行「医生工作台」：全屏打开独立患者工作台（出院记录 / 查房要点 / 全景 / 文书） */
+function handleOpenDoctorWorkstation(recordKey: string) {
+  const record = allRecords.value.find(
+    (candidate) => candidate.recordKey === recordKey && hasCompleteRecordIdentity(candidate),
+  )
+  if (!record || !router) return
+  void router.push({
+    name: 'WorkstationV5PatientWorkstation',
+    query: {
+      institute_id: record.instituteId || '',
+      patient_id: record.patientId || '',
+      visit_id: record.visitId || '',
+      name: record.name || '',
+      sex: record.sex || '',
+      age: record.age ? String(record.age) : '',
+      department: record.department || '',
+      admission: record.admissionDate || '',
+      discharge: record.dischargeDate || '',
+      tab: 'discharge',
+      from: route.fullPath,
+    },
+  })
+}
 
 /** 列表行「AI 速读」：打开同一病历抽屉并直接进入速读视图 */
 function handleOpenRecordBrief(recordKey: string) {

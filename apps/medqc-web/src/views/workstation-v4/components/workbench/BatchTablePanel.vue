@@ -319,6 +319,8 @@ import patientIconWoman from '@/assets/avatar-icons/patient-icon-woman.png'
 export interface WorkbenchRow {
   id: string
   recordKey?: string
+  instituteId?: string
+  patientId?: string
   patientName: string
   patientSex?: string
   patientAge?: number

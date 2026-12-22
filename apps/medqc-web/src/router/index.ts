@@ -803,6 +803,25 @@ const routes: RouteRecordRaw[] = [
       title: '工作台登录',
     },
   },
+  // 全屏 AI 医生工作台（出院记录 / 查房要点 / 全景 / 原始文书独立全屏视图）
+  {
+    path: '/workstation-v5/patient-workstation',
+    name: 'WorkstationV5PatientWorkstation',
+    component: () => import('@/views/workstation-v4/PatientDoctorWorkstationView.vue'),
+    meta: {
+      requiresAuth: true,
+      title: 'AI 医生工作台',
+      permission: [
+        'admin',
+        'qc_manager',
+        'dept_qc',
+        'dept_director',
+        'doctor',
+        'sync_admin',
+        'super_admin',
+      ],
+    },
+  },
   // 现行 V5 使用 workstation-v4 源码目录；V4 URL 保留为兼容别名。
   {
     path: '/workstation-v5',

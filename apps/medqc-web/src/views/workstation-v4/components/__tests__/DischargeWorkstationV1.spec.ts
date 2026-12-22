@@ -1,5 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { buildReviewedJsonPayload } from '@/services/discharge-records'
 import DischargeRecordPanel from '../DischargeRecordPanel.vue'
 
 const post = vi.hoisted(() => vi.fn())
@@ -149,7 +150,7 @@ describe('AI 医生工作台 V1.0 全闭环 UI', () => {
     await wrapper.get('.empty button').trigger('click')
     await flushPromises()
 
-    expect(wrapper.get('[data-testid="material-coverage-bar"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="material-coverage-bar"]').exists()).toBe(true)
     expect(wrapper.get('[data-testid="coverage-source-diagnoses"]').text()).toContain('覆盖未知')
     expect(wrapper.get('[data-testid="coverage-source-pathology_reports"]').text()).toContain('确认无记录')
     expect(wrapper.get('[data-testid="coverage-source-pathology_reports"]').text()).not.toContain('已送检待回报')
@@ -306,7 +307,7 @@ describe('AI 医生工作台 V1.0 全闭环 UI', () => {
     await flushPromises()
 
     // 涉及手工编辑区：警告出现、授权框默认不勾选、采纳按钮禁用
-    expect(wrapper.get('[data-testid="manual-overwrite-warning"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="manual-overwrite-warning"]').exists()).toBe(true)
     expect(wrapper.get('[data-testid="revise-diff-view"]').findAll('[data-diff-op="delete"]')).toHaveLength(1)
     expect(wrapper.get('[data-testid="revise-diff-view"]').findAll('[data-diff-op="insert"]')).toHaveLength(1)
     expect(wrapper.get('[data-testid="adopt-revision-btn"]').attributes('disabled')).toBeDefined()
@@ -583,7 +584,7 @@ describe('AI 医生工作台 V1.0 全闭环 UI', () => {
     await wrapper.get('[data-testid="save-draft-btn"]').trigger('click')
     await flushPromises()
 
-    expect(wrapper.get('[data-modal-title="检测到并发编辑冲突（409）"]').exists()).toBe(true)
+    expect(wrapper.find('[data-modal-title="检测到并发编辑冲突（409）"]').exists()).toBe(true)
     expect(wrapper.get('[data-testid="conflict-diff-course"]').text()).toContain('本地最新手稿内容')
     expect(wrapper.get('[data-testid="conflict-diff-course"]').text()).toContain('服务端窗口B已保存的修订5内容')
     // 未勾选确认框前，覆盖按钮必须禁用
@@ -854,7 +855,7 @@ describe('AI 医生工作台 V1.0 全闭环 UI', () => {
     await wrapperV2.get('[data-testid="load-session-btn"]').trigger('click')
     await flushPromises()
 
-    expect(wrapperV2.get('[data-testid="restored-material-mismatch-banner"]').exists()).toBe(true)
+    expect(wrapperV2.find('[data-testid="restored-material-mismatch-banner"]').exists()).toBe(true)
     expect(wrapperV2.get('[data-testid="material-mismatch-diff-medication"]').text()).toContain('左氧氟沙星')
     expect((wrapperV2.get('[aria-label="诊疗经过"]').element as HTMLTextAreaElement).value).toBe(savedValues.course)
 
@@ -899,7 +900,7 @@ describe('AI 医生工作台 V1.0 全闭环 UI', () => {
     await wrapper.get('[data-testid="empty-generate-btn"]').trigger('click')
     await flushPromises()
 
-    expect(wrapper.get('[data-modal-title="重新生成出院记录"]').exists()).toBe(true)
+    expect(wrapper.find('[data-modal-title="重新生成出院记录"]').exists()).toBe(true)
     expect(wrapper.get('[data-testid="confirm-reset-warning-text"]').text()).toContain('修订 #2')
 
     // 点击「取消」：不发任何额外请求
@@ -986,7 +987,7 @@ describe('AI 医生工作台 V1.0 全闭环 UI', () => {
     await flushPromises()
 
     expect(post.mock.calls[1][1]).toMatchObject({ confirm_overwrite_existing: true, expected_revision: 2 })
-    expect(wrapper.get('[data-modal-title="检测到并发编辑冲突（409）"]').exists()).toBe(true)
+    expect(wrapper.find('[data-modal-title="检测到并发编辑冲突（409）"]').exists()).toBe(true)
     expect(wrapper.get('[data-testid="conflict-diff-entry"]').text()).toContain('OTHEREDIT')
     expect((wrapper.get('[aria-label="入院情况"]').element as HTMLTextAreaElement).value).toBe('窗口A本地手稿abc')
 
@@ -1048,8 +1049,182 @@ describe('AI 医生工作台 V1.0 全闭环 UI', () => {
     await flushPromises()
     expect(put).toHaveBeenCalledTimes(1)
     expect(put.mock.calls[0][1].expected_revision).toBe(2)
-    expect(wrapper2.get('[data-modal-title="检测到并发编辑冲突（409）"]').exists()).toBe(true)
+    expect(wrapper2.find('[data-modal-title="检测到并发编辑冲突（409）"]').exists()).toBe(true)
     expect(wrapper2.get('[data-testid="conflict-diff-entry"]').text()).toContain('B在生成期间保存的OTHEREDIT')
     wrapper2.unmount()
+  })
+
+  it('v2 纸面内起草前确认 + 底部命令栏就地改写（范围跟随、手工保护、迟到丢弃）与只读 403 无感回退', async () => {
+    // 1. autoBootstrap 无暂存 -> 直接进入纸面内起草前确认 PrepareSheet（零模型调用）
+    const emptyPrepared = makeRichDraft({
+      method: 'prepared_only',
+      fields: [
+        { key: 'admission_dx', title: '入院诊断', text: '社区获得性肺炎', locked: true, source: '诊断登记', evidence: [] },
+        { key: 'discharge_dx', title: '出院诊断', text: '肺炎\n高血压', locked: false, source: '', evidence: [] },
+        { key: 'medication', title: '出院带药', text: '阿莫西林', locked: true, source: '有效处方', evidence: [] },
+        { key: 'entry', title: '入院情况', text: '', locked: false, source: '', evidence: [] },
+        { key: 'course', title: '诊疗经过', text: '', locked: false, source: '', evidence: [] },
+        { key: 'condition', title: '出院情况', text: '', locked: false, source: '', evidence: [] },
+        { key: 'advice', title: '出院医嘱', text: '', locked: false, source: '', evidence: [] },
+      ],
+      available_styles: {
+        active: { profile_key: 'respiratory_builtin', display_name: '呼吸科标准（内置）' },
+        options: [{ profile_key: 'default', display_name: '全院默认' }],
+      },
+    })
+    post.mockResolvedValueOnce({
+      data: { success: true, data: { exists: false, draft_revision: 0, prepared: emptyPrepared } },
+    })
+    const wrapper = mount(DischargeRecordPanel, {
+      props: { identity: identityA, documents: baseDocs, autoBootstrap: true },
+      global: { stubs: modalDrawerStubs },
+    })
+    await flushPromises()
+
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(post.mock.calls[0][0]).toBe('/api/v1/discharge-records/draft-session/load')
+    expect(wrapper.find('[data-testid="in-paper-prepare-sheet"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="patient-facts-rail"]').exists()).toBe(true)
+    // 验证 normalizeStyleOptions 自动补齐 active 风格，下拉框非空白
+    expect((wrapper.get('[data-testid="prep-style-select"]').element as HTMLSelectElement).value).toBe('respiratory_builtin')
+
+    await wrapper.get('[data-testid="prep-writing-instructions-input"]').setValue('精简时间线')
+    await wrapper.get('[data-testid="prep-supplement-input"]').setValue('出院后 2 周门诊复诊')
+    await wrapper.get('[data-testid="prep-add-supplement-btn"]').trigger('click')
+
+    post.mockResolvedValueOnce({ data: { success: true, data: makeRichDraft() } })
+    await wrapper.get('[data-testid="prep-confirm-generate-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(post.mock.calls[1][0]).toBe('/api/v1/discharge-records/generate')
+    expect(post.mock.calls[1][1]).toMatchObject({
+      style_profile_key: 'respiratory_builtin',
+      writing_instructions: ['精简时间线'],
+    })
+    expect(wrapper.find('[data-testid="in-paper-prepare-sheet"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="ai-command-bar"]').exists()).toBe(true)
+
+    // 2. 点击「出院情况」段落 -> 底部命令栏范围自动切换为 condition，发起改写并在纸面展示就地 Diff 与手工保护
+    await wrapper.get('[data-section="condition"]').trigger('click')
+    expect((wrapper.get('[data-testid="command-bar-scope"]').element as HTMLSelectElement).value).toBe('condition')
+    await wrapper.get('[data-testid="command-bar-input"]').setValue('补充退热时长')
+    post.mockResolvedValueOnce({
+      data: {
+        success: true,
+        data: {
+          field_key: 'condition',
+          original_text: '一般情况可，无发热。',
+          revised_text: '一般情况可，体温正常5天。',
+          diff_ops: [
+            { op: 'equal', text: '一般情况可，' },
+            { op: 'delete', text: '无发热' },
+            { op: 'insert', text: '体温正常5天' },
+            { op: 'equal', text: '。' },
+          ],
+          touched_manual_ranges: [{ start: 6, end: 9 }],
+          requires_manual_overwrite_confirm: true,
+          l1_issues: [],
+          rejected_unconfirmed_expansions: [],
+          affects_medication_confirmation: false,
+          draft_revision: 0,
+        },
+      },
+    })
+    await wrapper.get('[data-testid="command-bar-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="inline-command-diffbox"]').exists()).toBe(true)
+    expect((wrapper.get('[data-testid="inline-diff-adopt"]').element as HTMLButtonElement).disabled).toBe(true)
+    await wrapper.get('[data-testid="inline-diff-allow-manual"]').setValue(true)
+    await wrapper.get('[data-testid="inline-diff-adopt"]').trigger('click')
+    expect((wrapper.get('[aria-label="出院情况"]').element as HTMLTextAreaElement).value).toBe('一般情况可，体温正常5天。')
+
+    // 3. 迟到响应隔离：命令栏改写进行中继续手动编辑 -> 返回后丢弃，不覆盖手稿
+    let resolveLate!: (v: unknown) => void
+    post.mockImplementationOnce(() => new Promise((r) => { resolveLate = r }))
+    await wrapper.get('[data-testid="command-bar-input"]').setValue('再精简')
+    await wrapper.get('[data-testid="command-bar-submit"]').trigger('click')
+    await wrapper.get('[aria-label="出院情况"]').setValue('医生手工最新手稿')
+    resolveLate({
+      data: {
+        success: true,
+        data: {
+          field_key: 'condition',
+          original_text: '一般情况可，体温正常5天。',
+          revised_text: '迟到的AI覆盖文本',
+          diff_ops: [],
+          touched_manual_ranges: [],
+          requires_manual_overwrite_confirm: false,
+          l1_issues: [],
+          rejected_unconfirmed_expansions: [],
+          affects_medication_confirmation: false,
+          draft_revision: 0,
+        },
+      },
+    })
+    await flushPromises()
+    expect((wrapper.get('[aria-label="出院情况"]').element as HTMLTextAreaElement).value).toBe('医生手工最新手稿')
+    expect(wrapper.get('[data-testid="stale-response-notice"]').text()).toContain('丢弃过期改写建议')
+    wrapper.unmount()
+
+    // 4. 只读角色 403 无感回退 /prepare，无红条报错
+    post.mockReset()
+    post.mockRejectedValueOnce({ response: { status: 403, data: { detail: '仅主管医师可保存草稿' } } })
+    post.mockResolvedValueOnce({
+      data: { success: true, data: makeRichDraft({ can_review: false, method: 'prepared_only' }) },
+    })
+    const roWrapper = mount(DischargeRecordPanel, {
+      props: { identity: identityB, documents: baseDocs, autoBootstrap: true },
+      global: { stubs: modalDrawerStubs },
+    })
+    await flushPromises()
+    expect(roWrapper.find('.ant-alert-error').exists()).toBe(false)
+    expect(roWrapper.find('[data-testid="ai-command-bar"]').exists()).toBe(false)
+    expect(roWrapper.find('[data-testid="discharge-paper"]').exists()).toBe(true)
+    roWrapper.unmount()
+  })
+
+  it('同源结构化 JSON 导出严格来自已审核 output 七字段，未审核时隐藏出口', async () => {
+    const payload = buildReviewedJsonPayload({
+      text: '【入院诊断】\n社区获得性肺炎\n【出院医嘱】\n两周后复诊\n审核完成时间：2026-12-22 23:30（非电子签名）',
+      docx: 'ZG9jeA==',
+      pdf: 'cGRm',
+      completed_at: '2026-12-22 23:30',
+      sections: {
+        admission_dx: '社区获得性肺炎',
+        entry: '咳嗽发热3天入院。',
+        course: '予抗感染治疗后体温正常。',
+        discharge_dx: '社区获得性肺炎（已好转）',
+        condition: '一般情况可，体温正常。',
+        advice: '两周后门诊复诊。',
+        medication: '左氧氟沙星片 0.5g 口服 qd',
+      },
+    })
+    expect(payload.schema).toBe('medqc.discharge_record.reviewed.v1')
+    expect(payload.non_electronic_signature).toBe(true)
+    expect(Object.keys(payload.sections)).toEqual([
+      'admission_dx',
+      'entry',
+      'course',
+      'discharge_dx',
+      'condition',
+      'advice',
+      'medication',
+    ])
+    expect(payload.sections.medication).toBe('左氧氟沙星片 0.5g 口服 qd')
+    expect(payload.completed_at).toBe('2026-12-22 23:30')
+
+    // 未通过审核时 JSON / Word / PDF / 复制按钮全部隐藏
+    post.mockResolvedValueOnce({ data: { success: true, data: makeRichDraft() } })
+    const wrapper = mount(DischargeRecordPanel, {
+      props: { identity: identityA, documents: baseDocs },
+      global: { stubs: modalDrawerStubs },
+    })
+    await wrapper.get('.empty button').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="export-json-btn"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="export-pdf-btn"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="export-docx-btn"]').exists()).toBe(false)
+    wrapper.unmount()
   })
 })

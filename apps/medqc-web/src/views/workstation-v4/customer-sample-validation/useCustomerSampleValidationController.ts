@@ -1294,8 +1294,40 @@ export function useCustomerSampleValidationController() {
     return '当前还没有可识别的文书范围。'
   }
 
+  function openPatientDoctorWorkstation(record: ManualSamplePoolRecord) {
+    if (!record.matched_visit_id || !record.matched_patient_id || !record.matched_institute_id) return
+    void router.push({
+      name: 'WorkstationV5PatientWorkstation',
+      query: {
+        institute_id: record.matched_institute_id,
+        patient_id: record.matched_patient_id,
+        visit_id: record.matched_visit_id,
+        name: record.patient_name || '',
+        department: record.department || '',
+        admission: record.admission_time || '',
+        discharge: record.discharge_time || '',
+        tab: 'discharge',
+        from: '/workstation-v5/customer-sample-validation',
+      },
+    })
+  }
+
   function buildRecordActions(record: ManualSamplePoolRecord) {
     const actions = []
+    if (record.matched_visit_id && record.matched_patient_id && record.matched_institute_id) {
+      actions.push(
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'customer-sample-secondary-link is-primary',
+            'data-testid': 'open-fullscreen-workstation-btn',
+            onClick: () => openPatientDoctorWorkstation(record),
+          },
+          '医生工作台',
+        ),
+      )
+    }
     if (record.matched_visit_id) {
       actions.push(
         h(
@@ -4214,6 +4246,7 @@ export function useCustomerSampleValidationController() {
     openCurrentTaskResult,
     openCustomerSampleGuide,
     openLuxianAggregateChildJob,
+    openPatientDoctorWorkstation,
     openPoolManagement,
     openSyncDetailDrawer,
     openTaskHistoryPage,

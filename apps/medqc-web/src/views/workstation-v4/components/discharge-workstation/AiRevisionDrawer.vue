@@ -51,7 +51,7 @@
 
         <div class="revise-options">
           <label
-            v-if="styleOptions?.length"
+            v-if="normalizedStyleOptions.length"
             class="revise-style"
           >
             <span>参考风格</span>

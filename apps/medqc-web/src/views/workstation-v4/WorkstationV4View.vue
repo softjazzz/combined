@@ -1031,6 +1031,8 @@ const workbenchRows = computed<WorkbenchRow[]>(() => {
   if (isAggregatedStageMode.value) {
     return stageWorklistItems.value.map((item) => ({
       id: getCompleteRecordKey(item) || item.visitId,
+      instituteId: item.instituteId,
+      patientId: item.patientId,
       patientName: item.patientName,
       patientSex: item.patientSex,
       patientAge: item.patientAge,
@@ -1059,6 +1061,8 @@ const workbenchRows = computed<WorkbenchRow[]>(() => {
   return listRecords.value.map((record) => ({
     id: getRecordNavigationKey(record),
     recordKey: getCompleteRecordKey(record),
+    instituteId: record.instituteId,
+    patientId: record.patientId,
     patientName: displayRecordName(record),
     patientSex: record.sex,
     patientAge: record.age,

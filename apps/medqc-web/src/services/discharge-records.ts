@@ -456,9 +456,10 @@ export function normalizeStyleOptions(
 ): { activeKey: string; options: { key: string; display_name: string; is_default?: boolean }[] } {
   if (!input) return { activeKey: '', options: [] }
   const rawList = Array.isArray(input) ? input : input.options || []
+  const activeObj = Array.isArray(input) ? undefined : input.active || undefined
   const activeKey = Array.isArray(input)
     ? rawList.find((item) => item.is_default)?.profile_key || rawList.find((item) => item.is_default)?.key || ''
-    : input.active?.profile_key || input.active?.key || ''
+    : activeObj?.profile_key || activeObj?.key || ''
   const options = rawList
     .map((item) => {
       const key = item.profile_key || item.key || ''
@@ -469,6 +470,13 @@ export function normalizeStyleOptions(
       }
     })
     .filter((item) => Boolean(item.key))
+  if (activeKey && !options.some((item) => item.key === activeKey)) {
+    options.unshift({
+      key: activeKey,
+      display_name: activeObj?.display_name || activeKey,
+      is_default: true,
+    })
+  }
   return { activeKey, options }
 }
 
@@ -730,6 +738,50 @@ export function downloadReviewed(output: ReviewOutput, format: 'pdf' | 'docx') {
   const link = document.createElement('a')
   link.href = url
   link.download = '出院记录.' + format
+  link.click()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+const REVIEWED_SEVEN_FIELD_KEYS = [
+  'admission_dx',
+  'entry',
+  'course',
+  'discharge_dx',
+  'condition',
+  'advice',
+  'medication',
+] as const
+
+export interface ReviewedJsonPayload {
+  schema: 'medqc.discharge_record.reviewed.v1'
+  completed_at: string
+  non_electronic_signature: true
+  sections: Record<string, string>
+  text: string
+}
+
+/** 严格从已审核 output 构造七字段同源 JSON，绝不读取未审核草稿状态。 */
+export function buildReviewedJsonPayload(output: ReviewOutput): ReviewedJsonPayload {
+  const sections: Record<string, string> = {}
+  for (const key of REVIEWED_SEVEN_FIELD_KEYS) {
+    sections[key] = extractReviewedSectionText(output, key)
+  }
+  return {
+    schema: 'medqc.discharge_record.reviewed.v1',
+    completed_at: output.completed_at ?? '',
+    non_electronic_signature: true,
+    sections,
+    text: output.text,
+  }
+}
+
+export function downloadReviewedJson(output: ReviewOutput) {
+  const payload = buildReviewedJsonPayload(output)
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = '出院记录.json'
   link.click()
   window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }

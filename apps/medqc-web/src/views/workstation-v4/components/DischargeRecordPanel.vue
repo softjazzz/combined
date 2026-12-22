@@ -5,141 +5,14 @@
     @copy="guardCopy"
     @cut="guardCopy"
   >
-    <header class="toolbar discharge-header">
-      <div class="header-main">
-        <strong>标准出院记录</strong>
-        <span
-          v-if="draft"
-          class="mq-status mq-status--info"
-        >
-          {{ draft.mode === 'replay' ? '已出院回放' : '在院拟出院' }}
-        </span>
-        <span
-          v-if="draft"
-          :class="['mq-status', workflowStageBadge.cls]"
-          data-testid="workflow-stage-badge"
-        >
-          {{ workflowStageBadge.label }}
-        </span>
-        <span
-          v-if="draft && serverDraftRevision > 0"
-          class="rev-chip"
-          data-testid="draft-revision-badge"
-          :data-local-edit-seq="localEditSeq"
-        >
-          服务端修订 #{{ serverDraftRevision }}
-        </span>
-        <span
-          v-else-if="draft && localEditSeq > 0"
-          class="rev-chip"
-          data-testid="draft-revision-badge"
-          :data-local-edit-seq="localEditSeq"
-        >
-          本地编辑 #{{ localEditSeq }}
-        </span>
-        <span
-          v-if="draft && draft.can_review && autoSaveBadge"
-          :class="['mq-status', autoSaveBadge.cls]"
-          data-testid="autosave-status-badge"
-        >
-          {{ autoSaveBadge.label }}
-        </span>
-        <details
-          v-if="draft"
-          class="gen-details"
-        >
-          <summary>生成详情</summary>
-          <span class="gen-details__body">
-            {{ draft.method }}<template v-if="draft.generation"> · {{ (draft.generation.elapsed_ms / 1000).toFixed(1) }} 秒</template>
-          </span>
-        </details>
-      </div>
-      <div class="header-actions">
-        <Button
-          v-if="draft"
-          :disabled="busy"
-          :loading="regenerating"
-          data-testid="header-regenerate-btn"
-          @click="openOverwriteConfirmModal()"
-        >
-          重新生成
-        </Button>
-        <Button
-          v-if="draft"
-          :disabled="busy"
-          data-testid="header-pregen-btn"
-          @click="openPreGenerateModal"
-        >
-          生成前核对
-        </Button>
-        <Button
-          v-if="draft && draft.can_review"
-          :disabled="busy || savingDraft"
-          :loading="savingDraft"
-          data-testid="save-draft-btn"
-          @click="saveDraftToServer('save')"
-        >
-          暂存草稿
-        </Button>
-        <Button
-          v-if="draft && draft.can_review && undoStack.length > 0"
-          :disabled="busy"
-          data-testid="global-undo-btn"
-          @click="undoLastEdit()"
-        >
-          撤销（{{ undoStack.length }}）
-        </Button>
-        <template v-if="canExportReviewed && output">
-          <Button
-            data-testid="copy-full-text-btn"
-            @click="copyText"
-          >
-            复制纯文本
-          </Button>
-          <Button
-            data-testid="export-docx-btn"
-            @click="downloadReviewed(output, 'docx')"
-          >
-            Word
-          </Button>
-          <Button
-            data-testid="export-pdf-btn"
-            @click="downloadReviewed(output, 'pdf')"
-          >
-            PDF
-          </Button>
-        </template>
-      </div>
-    </header>
-
-    <div
-      class="notice discharge-notice"
-      data-testid="draft-persistence-notice"
-    >
-      AI 辅助生成，仅供参考，须经主管医师审核确认。草稿按本人及本次住院隔离自动暂存至本机服务端运行期草稿库，关闭窗口后可恢复；重新生成、审核通过后重新编辑或切换账号时按版本规则更新，暂存不替代正式病历提交。
-    </div>
-
-    <MaterialCoverageBar
-      v-if="draft"
-      :coverage="coverage"
-      :mode="draft.mode"
-      :department="draft.department"
-      :admission="draft.admission"
-      :discharge="draft.discharge"
-      :discharge-source="draft.discharge_source"
-      :loading="refreshingCoverage"
-      :diff-notice="materialDiffNotice"
-      :can-refresh="!busy"
-      @refresh-cdm="refreshMaterialCoverage"
-      @dismiss-diff="materialDiffNotice = ''"
-    />
-
     <Alert
       v-if="error"
       type="error"
       :message="error"
+      closable
       show-icon
       class="discharge-alert"
+      @close="error = ''"
     />
     <Alert
       v-if="lateResponseNotice"
@@ -213,250 +86,375 @@
     </section>
 
     <div
-      v-if="!draft"
+      v-if="!draft && autoBootstrap"
+      class="bootstrap-state"
+      data-testid="workstation-bootstrap-state"
+    >
+      <div class="empty-card">
+        <template v-if="bootstrapping || busy">
+          <Spin />
+          <strong class="empty-title">正在装配病历诊断、处方与暂存草稿…</strong>
+          <p class="empty-desc">
+            自动核对当前住院材料并检查本人暂存记录，不触发模型调用。
+          </p>
+        </template>
+        <template v-else>
+          <strong class="empty-title">病历工作台加载失败</strong>
+          <p class="empty-desc">
+            {{ error || '未能获取当前病历材料，请重试。' }}
+          </p>
+          <div class="empty-actions">
+            <Button
+              type="primary"
+              data-testid="retry-bootstrap-btn"
+              @click="bootstrapWorkstation()"
+            >
+              重新加载工作台
+            </Button>
+          </div>
+        </template>
+        <p
+          class="empty-footnote"
+          data-testid="draft-persistence-notice"
+        >
+          AI 辅助生成，仅供参考，须经主管医师审核确认。草稿按本人及本次住院隔离自动暂存至本机服务端运行期草稿库，关闭窗口后可恢复；重新生成、审核通过后重新编辑或切换账号时按版本规则更新，暂存不替代正式病历提交。
+        </p>
+      </div>
+    </div>
+
+    <div
+      v-else-if="!draft"
       class="empty"
     >
-      <Spin v-if="busy" />
-      <strong>{{ busy ? '正在核对登记、文书和出院处方…' : '生成出院记录' }}</strong>
-      <p class="empty-desc">
-        根据本次住院期间的病历材料起草出院记录，生成后可编辑正文、查看原文依据并逐项核对。自动排除原出院记录，死亡及特殊模板请另行书写。
-      </p>
-      <div class="empty-actions">
-        <Button
-          v-if="!busy"
-          type="primary"
-          size="large"
-          data-testid="empty-generate-btn"
-          @click="requestGenerate()"
-        >
-          {{ error ? '重试' : '生成草稿' }}
-        </Button>
-        <Button
-          v-if="!busy"
-          size="large"
-          data-testid="open-pregen-btn"
-          @click="openPreGenerateModal"
-        >
-          生成前确认与设置
-        </Button>
-        <Button
-          v-if="!busy"
-          size="large"
-          data-testid="load-session-btn"
-          @click="restoreDraftSession"
-        >
-          恢复暂存草稿
-        </Button>
-      </div>
-      <details class="empty-settings">
-        <summary>生成设置</summary>
-        <div class="empty-settings__body">
-          <label class="model-choice">
-            起草模型
-            <select
-              v-model="model"
-              :disabled="busy"
-            >
-              <option
-                v-for="item in modelOptions"
-                :key="item.value"
-                :value="item.value"
-              >
-                {{ item.label }}
-              </option>
-            </select>
-          </label>
-          <span
-            class="notice"
-            data-testid="model-pipeline-notice"
-          >采用脱敏完整病历一次成文，诊断、日期、带药由本地装配，出院医嘱与专项事件由独立质控核验。</span>
+      <div class="empty-card">
+        <Spin v-if="busy" />
+        <strong class="empty-title">{{ busy ? '正在核对登记、文书和出院处方…' : '生成出院记录' }}</strong>
+        <p class="empty-desc">
+          根据本次住院期间的病历材料起草出院记录，生成后可编辑正文、查看原文依据并逐项核对。自动排除原出院记录，死亡及特殊模板请另行书写。
+        </p>
+        <div class="empty-actions">
+          <Button
+            v-if="!busy"
+            type="primary"
+            size="large"
+            data-testid="empty-generate-btn"
+            @click="requestGenerate()"
+          >
+            {{ error ? '重试' : '生成草稿' }}
+          </Button>
+          <Button
+            v-if="!busy"
+            size="large"
+            data-testid="open-pregen-btn"
+            @click="openPreGenerateModal"
+          >
+            生成前确认与设置
+          </Button>
+          <Button
+            v-if="!busy"
+            size="large"
+            data-testid="load-session-btn"
+            @click="restoreDraftSession"
+          >
+            恢复暂存草稿
+          </Button>
         </div>
-      </details>
+        <details class="empty-settings">
+          <summary>生成设置</summary>
+          <div class="empty-settings__body">
+            <label class="model-choice">
+              起草模型
+              <select
+                v-model="model"
+                :disabled="busy"
+              >
+                <option
+                  v-for="item in modelOptions"
+                  :key="item.value"
+                  :value="item.value"
+                >
+                  {{ item.label }}
+                </option>
+              </select>
+            </label>
+            <span
+              class="notice"
+              data-testid="model-pipeline-notice"
+            >采用脱敏完整病历一次成文，诊断、日期、带药由本地装配，出院医嘱与专项事件由独立质控核验。</span>
+          </div>
+        </details>
+        <p
+          class="empty-footnote"
+          data-testid="draft-persistence-notice"
+        >
+          AI 辅助生成，仅供参考，须经主管医师审核确认。草稿按本人及本次住院隔离自动暂存至本机服务端运行期草稿库，关闭窗口后可恢复；重新生成、审核通过后重新编辑或切换账号时按版本规则更新，暂存不替代正式病历提交。
+        </p>
+      </div>
     </div>
 
     <div
       v-else
-      class="workspace"
+      class="workspace v2-stage"
     >
-      <main
-        ref="paper"
-        class="paper"
-      >
-        <div class="dates">
-          <span>{{ draft.department || '科室未提供' }}</span>
-          <span>入院 {{ draft.admission || '未取得' }}</span>
-          <span>出院 {{ draft.discharge || '尚未登记' }} {{ draft.discharge_source }}</span>
+      <!-- 左栏：常驻患者资料（诊断、7类资料与刷新、检验趋势、医生补充） -->
+      <PatientFactsRail
+        :admission-dx-text="values.admission_dx || admissionField?.text || ''"
+        :discharge-dx-text="values.discharge_dx || dischargeDxField?.text || ''"
+        :discharge-dx-locked="Boolean(dischargeDxField?.locked)"
+        :department="draft.department || patientMeta?.department || ''"
+        :coverage="coverage"
+        :loading-coverage="refreshingCoverage"
+        :diff-notice="materialDiffNotice"
+        :can-refresh="!busy"
+        :lab-trends="labTrends"
+        :loading-lab-trends="loadingLabTrends"
+        :can-insert-trend="Boolean(draft.can_review && !busy && !showPrepareSheet)"
+        :confirmed-supplements="confirmedSupplements"
+        :can-review="Boolean(draft.can_review)"
+        @locate-section="locateSectionKey"
+        @refresh-cdm="refreshMaterialCoverage"
+        @dismiss-diff="materialDiffNotice = ''"
+        @insert-trend="insertTrendSnippetFromRail"
+        @open-lab-tab="switchTab('labs')"
+        @update:confirmed-supplements="confirmedSupplements = $event"
+      />
+
+      <!-- 中栏：病历纸主工作区 + 底部命令栏 -->
+      <section class="v2-center">
+        <header class="toolbar v2-toolbar">
+          <div class="v2-toolbar__left">
+            <span
+              v-if="showPrepareSheet"
+              class="v2-save-txt"
+            >尚未起草 · 确认下方信息后开始</span>
+            <template v-else>
+              <span
+                class="v2-save-dot"
+                :class="{
+                  'is-dirty': isDraftDirty || autoSaveStatus === 'dirty' || autoSaveStatus === 'saving',
+                  'is-err': conflictPending || autoSaveStatus === 'error',
+                }"
+              />
+              <span
+                v-if="draft.can_review && autoSaveBadge"
+                class="v2-save-txt"
+                data-testid="autosave-status-badge"
+              >{{ autoSaveBadge.label }}</span>
+              <span
+                v-else-if="canExportReviewed"
+                class="v2-save-txt"
+              >已审核（非电子签名）</span>
+              <span
+                v-else-if="!draft.can_review"
+                class="v2-save-txt"
+              >只读预览 · 由主管医生审核导出</span>
+              <span
+                v-else
+                class="v2-save-txt"
+              >已加载病历草稿</span>
+            </template>
+
+            <span
+              :class="['mq-status', workflowStageBadge.cls]"
+              data-testid="workflow-stage-badge"
+            >
+              {{ workflowStageBadge.label }}
+            </span>
+
+            <span
+              v-if="serverDraftRevision > 0"
+              class="rev-chip"
+              data-testid="draft-revision-badge"
+              :data-local-edit-seq="localEditSeq"
+            >
+              服务端修订 #{{ serverDraftRevision }}
+            </span>
+            <span
+              v-else-if="localEditSeq > 0"
+              class="rev-chip"
+              data-testid="draft-revision-badge"
+              :data-local-edit-seq="localEditSeq"
+            >
+              本地编辑 #{{ localEditSeq }}
+            </span>
+          </div>
+
+          <div class="v2-toolbar__right">
+            <Button
+              v-if="draft && !showPrepareSheet && (!autoBootstrap || draft.can_review)"
+              size="small"
+              :disabled="busy"
+              :loading="regenerating"
+              data-testid="header-regenerate-btn"
+              @click="openOverwriteConfirmModal()"
+            >
+              ✦ 重新起草
+            </Button>
+            <Button
+              v-if="draft && !autoBootstrap"
+              size="small"
+              :disabled="busy"
+              data-testid="header-pregen-btn"
+              @click="openPreGenerateModal"
+            >
+              生成前核对
+            </Button>
+            <Button
+              v-if="draft.can_review && !showPrepareSheet"
+              size="small"
+              :disabled="busy || savingDraft"
+              :loading="savingDraft"
+              data-testid="save-draft-btn"
+              @click="saveDraftToServer('save')"
+            >
+              暂存草稿
+            </Button>
+            <Button
+              v-if="draft.can_review && undoStack.length > 0"
+              size="small"
+              :disabled="busy"
+              data-testid="global-undo-btn"
+              @click="undoLastEdit()"
+            >
+              撤销（{{ undoStack.length }}）
+            </Button>
+            <template v-if="canExportReviewed && output">
+              <Button
+                size="small"
+                data-testid="copy-full-text-btn"
+                @click="copyText"
+              >
+                复制纯文本
+              </Button>
+              <Button
+                size="small"
+                data-testid="export-docx-btn"
+                @click="downloadReviewed(output, 'docx')"
+              >
+                Word
+              </Button>
+              <Button
+                size="small"
+                type="primary"
+                data-testid="export-pdf-btn"
+                @click="downloadReviewed(output, 'pdf')"
+              >
+                PDF
+              </Button>
+              <Button
+                size="small"
+                data-testid="export-json-btn"
+                @click="downloadReviewedJson(output)"
+              >
+                JSON
+              </Button>
+            </template>
+          </div>
+        </header>
+
+        <div
+          ref="paper"
+          class="v2-desk"
+        >
+          <article class="paper v2-a4">
+            <PrepareSheet
+              v-if="showPrepareSheet"
+              :fields="draft.fields"
+              :values="values"
+              :coverage="coverage"
+              :prescription-status="draft.verification?.prescription || 'unavailable'"
+              :available-styles="availableStyles"
+              :selected-style-key="selectedStyleKey"
+              :selected-model="model"
+              :model-options="modelOptions"
+              :confirmed-supplements="confirmedSupplements"
+              :deadline="draft.deadline"
+              :can-review="Boolean(draft.can_review)"
+              :busy="busy"
+              @update:selected-style-key="selectedStyleKey = $event"
+              @update:selected-model="model = $event"
+              @update:confirmed-supplements="confirmedSupplements = $event"
+              @manual-write="dismissPrepareSheet = true"
+              @generate="handlePrepareSheetGenerate"
+            />
+            <DischargePaper
+              v-else
+              :draft="draft"
+              :prose-fields="proseFields"
+              :values="values"
+              :patient-meta="patientMeta"
+              :current-key="current?.key"
+              :focused-prose-key="focusedProseKey"
+              :highlighted-section="highlightedSection"
+              :medication-label="medicationLabel"
+              :decision="decision"
+              :can-export-reviewed="canExportReviewed"
+              :output="output"
+              :diff-notes="diagnosisDiffNotes"
+              :busy="busy"
+              :advice-blocked="adviceBlocked"
+              :advice-all-blocked="adviceAllBlocked"
+              :advice-unverified-count="adviceAdmission?.unverified_items?.length || 0"
+              :advice-blocked-text="ADVICE_BLOCKED_TEXT"
+              :course-timeline-stale="courseTimelineStale"
+              :pending-events-count="pendingEvents.length"
+              :last-course-append-undo="lastCourseAppendUndo"
+              :can-undo-field="canUndoField"
+              :inline-diff="inlineCommandDiff"
+              :inline-diff-allow-manual="inlineDiffAllowManual"
+              @edit="edit"
+              @select-field="current = $event"
+              @focus-field="focus"
+              @focus-prose="focusedProseKey = $event"
+              @open-medication-check="switchTab('check', true)"
+              @update-diff-note="updateDiagnosisDiffNote"
+              @copy-section="copySectionText"
+              @open-revise-drawer="openReviseDrawer"
+              @undo-field="undoLastEdit"
+              @undo-course-append="undoLastCourseAppend"
+              @capture-selection="captureSelection"
+              @open-evidence="handleOpenEvidenceCitation"
+              @update:inline-diff-allow-manual="inlineDiffAllowManual = $event"
+              @adopt-inline-diff="adoptInlineCommandDiff"
+              @discard-inline-diff="discardInlineCommandDiff"
+            />
+          </article>
         </div>
 
-        <!-- 上区：3 个独立结构化核对区（入院诊断、出院诊断、出院带药） -->
-        <StructuredCheckCards
-          :fields="draft.fields"
-          :values="values"
-          :draft-mode="draft.mode"
-          :can-review="draft.can_review"
+        <CommandBar
+          v-if="draft.can_review && !showPrepareSheet && !canExportReviewed"
+          ref="commandBarRef"
+          :target-field-key="focusedProseKey"
           :busy="busy"
-          :current-key="current?.key"
-          :highlighted-section="highlightedSection"
-          :medication-label="medicationLabel"
-          :decision="decision"
-          :output="canExportReviewed ? output : undefined"
-          :diff-notes="diagnosisDiffNotes"
-          @edit="edit"
-          @focus-field="focus"
-          @select-field="current = $event"
-          @open-medication-check="switchTab('check', true)"
-          @update-diff-note="updateDiagnosisDiffNote"
-          @copy-section="copySectionText"
+          :revising="inlineCommandRevising"
+          @update:target-field-key="focusedProseKey = $event"
+          @submit="submitInlineCommandRevision"
         />
+      </section>
 
-        <!-- 下区：4 个独立正文章节编辑器（入院情况、诊疗经过、出院情况、出院医嘱） -->
-        <div
-          v-if="proseFields.length"
-          class="prose-section-group"
-          data-testid="prose-editor-group"
-        >
-          <section
-            v-for="field in proseFields"
-            :key="field.key"
-            class="field"
-            :data-section="field.key"
-            :class="{
-              active: current?.key === field.key,
-              'is-highlighted': highlightedSection === field.key,
-              'is-warning-field': isWarningField(field),
-            }"
-            @focusin="current = field"
-          >
-            <div class="field-head">
-              <strong class="field-title">{{ field.title }}</strong>
-              <span
-                v-if="field.locked"
-                class="field-tag field-tag--locked"
-              >来源已锁定</span>
-              <span
-                v-else-if="values[field.key] !== field.text"
-                class="field-tag field-tag--edited"
-              >已修改</span>
-              <span
-                v-else-if="field.key === 'advice' && adviceAllBlocked"
-                class="mq-status mq-status--warning"
-                data-testid="advice-blocked-badge"
-              >{{ adviceBlocked ? '已拦截自动生成 · 需补录' : '模型医嘱已全部拦截 · 请对照补录' }}</span>
-              <span
-                v-else-if="field.key === 'advice' && adviceAdmission?.unverified_items?.length"
-                class="field-tag field-tag--warn"
-              >已拦截 {{ adviceAdmission.unverified_items.length }} 条</span>
-              <span
-                v-else-if="field.key === 'course' && !courseTimelineStale && pendingEvents.length"
-                class="field-tag field-tag--warn"
-              >待核对 {{ pendingEvents.length }} 项事件</span>
-              <span
-                v-else-if="!field.text"
-                class="field-tag field-tag--warn"
-              >待补录</span>
-
-              <div class="field-actions">
-                <button
-                  v-if="draft.can_review && !field.locked && isProseFieldKey(field.key)"
-                  type="button"
-                  class="link-btn"
-                  :disabled="busy"
-                  :data-testid="`ai-revise-btn-${field.key}`"
-                  @click="openReviseDrawer(field)"
-                >
-                  AI 局部修改
-                </button>
-                <button
-                  v-if="draft.can_review && canUndoField(field.key)"
-                  type="button"
-                  class="link-btn"
-                  :disabled="busy"
-                  :data-testid="`section-undo-btn-${field.key}`"
-                  @click="undoLastEdit(field.key)"
-                >
-                  撤销
-                </button>
-                <button
-                  v-if="canExportReviewed && output"
-                  type="button"
-                  class="link-btn"
-                  :data-testid="`copy-section-${field.key}`"
-                  @click="copySectionText(field)"
-                >
-                  复制本节
-                </button>
-                <button
-                  class="source"
-                  type="button"
-                  @click="focus(field)"
-                >
-                  {{ field.source || (field.evidence.length ? field.evidence.length + ' 条依据' : '核对来源') }}
-                </button>
-              </div>
-            </div>
-
-            <div
-              v-if="field.key === 'course' && lastCourseAppendUndo"
-              class="append-feedback"
-              data-testid="course-append-undo-bar"
-            >
-              <span>已补入「{{ lastCourseAppendUndo.label }}」，原自检与带药确认已重置，请重新自检。</span>
+      <aside class="review v2-check-rail">
+        <div class="v2-check-head">
+          <div class="v2-check-head__title">
+            <span>{{ canExportReviewed ? '审核' : '草稿自查' }}</span>
+            <small v-if="!canExportReviewed">不代表终末质控</small>
+          </div>
+          <div class="tab-bar">
+            <div class="mq-segmented">
               <button
+                v-for="tab in tabs"
+                :key="tab.key"
                 type="button"
-                class="link-btn"
-                data-testid="course-append-undo-btn"
-                @click="undoLastCourseAppend"
+                class="mq-segmented__item"
+                :class="{ 'is-active': view === tab.key }"
+                :data-tab-key="tab.key"
+                @click="switchTab(tab.key)"
               >
-                撤销本次补入
+                {{ tab.label }}
+                <template v-if="tab.key === 'check' && pendingSummaryCount > 0">
+                  · {{ pendingSummaryCount }}
+                </template>
               </button>
             </div>
-            <p
-              v-if="field.key === 'advice' && adviceBlocked"
-              class="advice-notice"
-              data-testid="advice-blocked-banner"
-            >
-              {{ ADVICE_BLOCKED_TEXT }}
-            </p>
-            <p
-              v-if="field.locked"
-              class="text locked-text"
-            >
-              {{ field.text }}
-            </p>
-            <Input.TextArea
-              v-else
-              class="paper-editor"
-              :value="values[field.key]"
-              :aria-label="field.title"
-              :disabled="busy || !draft.can_review"
-              :maxlength="20000"
-              :auto-size="{ minRows: 2, maxRows: 14 }"
-              placeholder="未提取到明确依据，请核对后补录"
-              @update:value="edit(field.key, $event)"
-              @select="captureSelection(field.key, $event)"
-              @mouseup="captureSelection(field.key, $event)"
-            />
-          </section>
-        </div>
-      </main>
-
-      <aside class="review">
-        <div class="tab-bar">
-          <div class="mq-segmented">
-            <button
-              v-for="tab in tabs"
-              :key="tab.key"
-              type="button"
-              class="mq-segmented__item"
-              :class="{ 'is-active': view === tab.key }"
-              :data-tab-key="tab.key"
-              @click="switchTab(tab.key)"
-            >
-              {{ tab.label }}
-              <template v-if="tab.key === 'check' && pendingSummaryCount > 0">
-                · {{ pendingSummaryCount }}
-              </template>
-            </button>
           </div>
         </div>
         <div
@@ -464,9 +462,23 @@
           class="review-body"
         >
           <div
-            v-if="view === 'check'"
+            v-if="showPrepareSheet && view === 'check'"
+            class="v2-prep-rail-empty"
+          >
+            起草后自动检查。<br>每次修改都会立即重检，处理完必须修正项后即可审核。
+          </div>
+          <div
+            v-else-if="view === 'check'"
             class="checks"
           >
+            <div
+              v-if="canExportReviewed"
+              class="v2-done-card"
+            >
+              <b>✓ 已审核完成</b>
+              <span>修订 #{{ serverDraftRevision }} · 导出内容与审核版本一致；再次编辑会使审核失效。</span>
+            </div>
+
             <div class="check-overview">
               <div class="check-overview__title">
                 <h3>{{ canExportReviewed ? '已审核' : '审核前核对' }}</h3>
@@ -511,7 +523,7 @@
               role="alert"
               class="problem"
             >
-              <strong>暂不能导出</strong>
+              <strong>必须修正（处理后才能审核）</strong>
               <p
                 v-for="item in problems"
                 :key="item"
@@ -1350,62 +1362,75 @@
             </details>
           </template>
         </div>
+
+        <footer
+          v-if="draft"
+          class="review-footer v2-check-foot"
+        >
+          <span
+            v-if="!draft.can_review"
+            class="footer-hint"
+          >只读预览 · 仅本人名下病历的主管医生可审核导出</span>
+          <span
+            v-else-if="canExportReviewed"
+            class="footer-hint"
+          >本稿已审核，导出的 Word / PDF 附带非电子签名声明；修改后须重新确认。</span>
+          <template v-else-if="showPrepareSheet">
+            <Button
+              type="primary"
+              block
+              disabled
+            >
+              审核完成
+            </Button>
+          </template>
+          <template v-else>
+            <template v-if="!checked || problems.length || pendingDiagnosis">
+              <span
+                class="footer-hint"
+                :class="{ 'footer-hint--warn': Boolean(problems.length || pendingDiagnosis || editResetNotice || medicationImpactNotice) }"
+                data-testid="footer-status-hint"
+              >
+                {{ footerStatusHint }}
+              </span>
+              <Button
+                type="primary"
+                block
+                :loading="busy"
+                @click="runCheck"
+              >
+                运行自检
+              </Button>
+            </template>
+            <template v-else>
+              <Checkbox
+                v-model:checked="confirmed"
+                class="v2-confirm-check"
+                :disabled="busy || !allChecked"
+              >
+                我已逐栏核实原始材料、人工修改及全部提示，确认本稿内容
+              </Checkbox>
+              <span
+                v-if="footerBlockReason"
+                class="footer-hint footer-hint--warn"
+                data-testid="footer-block-reason"
+              >
+                {{ footerBlockReason }}
+              </span>
+              <Button
+                type="primary"
+                block
+                :loading="busy"
+                :disabled="!confirmed || !allChecked"
+                @click="review"
+              >
+                审核并准备导出
+              </Button>
+            </template>
+          </template>
+        </footer>
       </aside>
     </div>
-
-    <footer
-      v-if="draft"
-      class="toolbar review-footer"
-    >
-      <span v-if="!draft.can_review">只读预览 · 仅本人名下病历的主管医生可审核导出</span>
-      <span
-        v-else-if="canExportReviewed"
-        class="mq-status mq-status--success"
-      >本稿已审核，修改后须重新确认</span>
-      <template v-else>
-        <template v-if="!checked || problems.length || pendingDiagnosis">
-          <span
-            class="footer-hint"
-            :class="{ 'footer-hint--warn': Boolean(problems.length || pendingDiagnosis || editResetNotice || medicationImpactNotice) }"
-            data-testid="footer-status-hint"
-          >
-            {{ footerStatusHint }}
-          </span>
-          <span class="spacer" />
-          <Button
-            type="primary"
-            :loading="busy"
-            @click="runCheck"
-          >
-            运行自检
-          </Button>
-        </template>
-        <template v-else>
-          <Checkbox
-            v-model:checked="confirmed"
-            :disabled="busy || !allChecked"
-          >
-            我已逐栏核实原始材料、人工修改及全部提示，确认本稿内容
-          </Checkbox>
-          <span class="spacer" />
-          <span
-            v-if="footerBlockReason"
-            class="footer-hint footer-hint--warn"
-            data-testid="footer-block-reason"
-          >
-            {{ footerBlockReason }}
-          </span>
-          <Button
-            type="primary"
-            :loading="busy"
-            :disabled="!confirmed || !allChecked"
-            @click="review"
-          >
-            审核并准备导出
-          </Button>
-        </template>
-      </template>
-    </footer>
 
     <!-- 保持第一个 Modal 为重新生成确认弹窗（兼容既有单测） -->
     <Modal
@@ -1414,8 +1439,8 @@
       wrap-class-name="mq-modal"
       ok-text="确认重新生成"
       cancel-text="取消"
-      :ok-button-props="{ 'data-testid': 'confirm-reset-proceed-btn' }"
-      :cancel-button-props="{ 'data-testid': 'confirm-reset-cancel-btn' }"
+      :ok-button-props="({ 'data-testid': 'confirm-reset-proceed-btn' } as any)"
+      :cancel-button-props="({ 'data-testid': 'confirm-reset-cancel-btn' } as any)"
       data-testid="regenerate-confirm-modal"
       @ok="confirmRegenerateProceed"
       @cancel="cancelOverwriteConfirm"
@@ -1579,13 +1604,14 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, watchEffect } from 'vue'
 import { Alert, Button, Checkbox, Input, message, Modal, Spin } from 'ant-design-vue'
 import { extractApiErrorMessageFromError } from '@/utils/api-envelope'
 import {
   checkDraft,
   detectMedicationImpact,
   downloadReviewed,
+  downloadReviewedJson,
   DraftRevisionConflictError,
   extractReviewedSectionText,
   fetchLabTrends,
@@ -1608,6 +1634,7 @@ import {
   type DocumentIndexItem,
   type DraftField,
   type DraftQcResult,
+  type DraftSessionState,
   type EventTimelineItem,
   type Evidence,
   type GenerateDraftOptions,
@@ -1623,22 +1650,55 @@ import {
   type StyleProfileOption,
 } from '@/services/discharge-records'
 import type { EditableMedicalRecordDocument } from '../customer-sample-validation/types'
-import MaterialCoverageBar from './discharge-workstation/MaterialCoverageBar.vue'
 import PreGenerateConfirmModal from './discharge-workstation/PreGenerateConfirmModal.vue'
-import StructuredCheckCards from './discharge-workstation/StructuredCheckCards.vue'
 import AiRevisionDrawer from './discharge-workstation/AiRevisionDrawer.vue'
 import LabTrendPanel from './discharge-workstation/LabTrendPanel.vue'
 import DraftQcSidebar from './discharge-workstation/DraftQcSidebar.vue'
+import PatientFactsRail from './discharge-workstation/PatientFactsRail.vue'
+import PrepareSheet from './discharge-workstation/PrepareSheet.vue'
+import CommandBar from './discharge-workstation/CommandBar.vue'
+import DischargePaper, { type PaperPatientMeta } from './discharge-workstation/DischargePaper.vue'
 
 const ADVICE_BLOCKED_TEXT = '末期未见明确院外医嘱线索，已拦截自动生成，请核对后补录'
 const STRUCTURED_KEYS = new Set(['admission_dx', 'discharge_dx', 'medication'])
 const PROSE_ORDER: ProseFieldKey[] = ['entry', 'course', 'condition', 'advice']
 const MAX_UNDO_STEPS = 20
 
-const props = defineProps<{ identity: DischargeCase; documents: EditableMedicalRecordDocument[] }>()
+const props = withDefaults(
+  defineProps<{
+    identity: DischargeCase
+    documents: EditableMedicalRecordDocument[]
+    autoBootstrap?: boolean
+    patientMeta?: PaperPatientMeta | null
+  }>(),
+  {
+    autoBootstrap: false,
+    patientMeta: null,
+  },
+)
 const emit = defineEmits<{
   'open-document': [payload: { documentId: string; documentType?: string }]
+  'status-change': [
+    payload: {
+      badge: { label: string; tone: 'red' | 'green' | 'blue' | 'neutral' } | null
+      deadline: string
+      mode?: 'inpatient' | 'replay'
+      refreshing: boolean
+    },
+  ]
 }>()
+
+const bootstrapping = ref(false)
+const dismissPrepareSheet = ref(false)
+const focusedProseKey = ref<ProseFieldKey>('course')
+const commandBarRef = ref<{ clear?: () => void } | null>(null)
+const inlineCommandRevising = ref(false)
+const inlineCommandDiff = ref<{
+  fieldKey: ProseFieldKey
+  instruction: string
+  result: ReviseSectionResult
+} | null>(null)
+const inlineDiffAllowManual = ref(false)
 
 // 并发与患者切换隔离控制（AC-06）
 let controller = new AbortController()
@@ -1838,6 +1898,20 @@ function isProseFieldKey(key: string): key is ProseFieldKey {
 }
 
 const admissionField = computed(() => draft.value?.fields.find((f) => f.key === 'admission_dx'))
+const dischargeDxField = computed(() => draft.value?.fields.find((f) => f.key === 'discharge_dx'))
+const hasProseContent = computed(() =>
+  proseFields.value.some((f) => Boolean((values.value[f.key] || '').trim())),
+)
+const showPrepareSheet = computed(() =>
+  Boolean(
+    props.autoBootstrap &&
+      draft.value &&
+      draft.value.method === 'prepared_only' &&
+      !hasProseContent.value &&
+      !dismissPrepareSheet.value &&
+      draft.value.can_review,
+  ),
+)
 const admissionLocked = computed(() => admissionField.value?.locked)
 const hasAdmissionDxField = computed(() => Boolean(admissionField.value))
 const currentAdmissionDx = computed(() => (values.value.admission_dx || '').trim())
@@ -2109,11 +2183,25 @@ function resetPatientState() {
   docCategory.value = ''
   expandedDocId.value = ''
   view.value = 'check'
+  dismissPrepareSheet.value = false
+  focusedProseKey.value = 'course'
+  inlineCommandRevising.value = false
+  inlineCommandDiff.value = null
+  inlineDiffAllowManual.value = false
 }
 
 watch(identityKey, (nextKey, prevKey) => {
   if (prevKey !== undefined && nextKey !== prevKey) {
     resetPatientState()
+    if (props.autoBootstrap) {
+      void bootstrapWorkstation()
+    }
+  }
+})
+
+onMounted(() => {
+  if (props.autoBootstrap && !draft.value) {
+    void bootstrapWorkstation()
   }
 })
 
@@ -2764,6 +2852,232 @@ function handlePreGenerateConfirm(payload: {
   requestGenerate(options)
 }
 
+function handlePrepareSheetGenerate(payload: {
+  model?: DischargeModel
+  style_profile_key?: string
+  writing_instructions?: string
+  confirmed_supplements: ConfirmedSupplementInput[]
+  draft_diagnosis_overrides?: Record<string, string>
+}) {
+  dismissPrepareSheet.value = true
+  if (payload.model !== undefined) model.value = payload.model
+  if (payload.style_profile_key !== undefined) selectedStyleKey.value = payload.style_profile_key
+  confirmedSupplements.value = [...payload.confirmed_supplements]
+  const options: GenerateDraftOptions = {
+    model: payload.model,
+    style_profile_key: payload.style_profile_key,
+    writing_instructions: payload.writing_instructions,
+    confirmed_supplements: payload.confirmed_supplements.length ? payload.confirmed_supplements : undefined,
+    draft_diagnosis_overrides: payload.draft_diagnosis_overrides,
+  }
+  requestGenerate(options)
+}
+
+function insertTrendSnippetFromRail(payload: { fieldKey: 'course' | 'condition'; text: string }) {
+  if (busy.value || !draft.value?.can_review) return
+  const targetField = draft.value.fields.find((f) => f.key === payload.fieldKey)
+  if (!targetField || targetField.locked) return
+  const snippet = (payload.text || '').trim()
+  if (!snippet) return
+  const existing = values.value[payload.fieldKey] || ''
+  if (existing.includes(snippet)) {
+    message.info(`${targetField.title}已包含该检验趋势`)
+    locateSectionKey(payload.fieldKey)
+    return
+  }
+  const trimmed = existing.trimEnd()
+  const nextText = trimmed
+    ? `${trimmed}${/[。；;！？!?\n]$/.test(trimmed) ? '\n' : '。\n'}${snippet}`
+    : snippet
+  edit(payload.fieldKey, nextText, { label: `插入检验趋势至${targetField.title}`, isManual: false })
+  locateSectionKey(payload.fieldKey)
+  message.success(`已插入趋势至${targetField.title}`)
+}
+
+function handleOpenEvidenceCitation(payload: { field: DraftField; evidence: Evidence }) {
+  current.value = payload.field
+  view.value = 'source'
+  if (payload.evidence.document_id) {
+    expandedDocId.value = payload.evidence.document_id
+  }
+}
+
+async function submitInlineCommandRevision(payload: { fieldKey: ProseFieldKey; instruction: string }) {
+  if (!draft.value || !draft.value.can_review || busy.value || inlineCommandRevising.value) return
+  const field = draft.value.fields.find((f) => f.key === payload.fieldKey)
+  if (!field || field.locked) return
+  const myKey = identityKey.value
+  const myEditSeq = localEditSeq.value
+  inlineCommandRevising.value = true
+  inlineCommandDiff.value = null
+  inlineDiffAllowManual.value = false
+  error.value = ''
+  try {
+    const res = await reviseSection(
+      {
+        ...props.identity,
+        version: draft.value.version,
+        field_key: payload.fieldKey,
+        values: { ...values.value },
+        instruction: payload.instruction,
+        manual_ranges: (manualRanges.value[payload.fieldKey] || []).map((r) => ({
+          start: r.start,
+          end: r.end,
+          field_key: r.field_key || payload.fieldKey,
+          label: r.label,
+        })),
+        confirmed_supplements: confirmedSupplements.value.length ? confirmedSupplements.value : undefined,
+        model: model.value || undefined,
+        draft_revision: serverDraftRevision.value,
+      },
+      controller.signal,
+    )
+    if (controller.signal.aborted || myKey !== identityKey.value) return
+    if (localEditSeq.value !== myEditSeq) {
+      lateResponseNotice.value =
+        'AI 局部修改返回期间正文已被继续编辑，已自动丢弃过期改写建议，绝不覆盖当前手稿。'
+      return
+    }
+    inlineCommandDiff.value = {
+      fieldKey: payload.fieldKey,
+      instruction: payload.instruction,
+      result: res,
+    }
+    locateSectionKey(payload.fieldKey)
+  } catch (e) {
+    if (controller.signal.aborted || myKey !== identityKey.value) return
+    error.value = extractApiErrorMessageFromError(e, 'AI 局部修改请求失败，请重试')
+  } finally {
+    if (myKey === identityKey.value) inlineCommandRevising.value = false
+  }
+}
+
+function adoptInlineCommandDiff() {
+  const active = inlineCommandDiff.value
+  if (!active || !draft.value) return
+  const touchesManual = Boolean(
+    active.result.requires_manual_overwrite_confirm || active.result.touched_manual_ranges?.length,
+  )
+  if (touchesManual && !inlineDiffAllowManual.value) return
+  const field = draft.value.fields.find((f) => f.key === active.fieldKey)
+  const nextText = active.result.revised_text ?? active.result.candidate_text ?? ''
+  edit(active.fieldKey, nextText, {
+    label: `采纳 AI 改写（${field?.title || active.fieldKey}）`,
+    isManual: false,
+    forceMedImpact: Boolean(active.result.affects_medication_confirmation),
+  })
+  inlineCommandDiff.value = null
+  inlineDiffAllowManual.value = false
+  commandBarRef.value?.clear?.()
+  locateSectionKey(active.fieldKey)
+  message.success(`已采纳「${field?.title || active.fieldKey}」修改建议`)
+}
+
+function discardInlineCommandDiff() {
+  inlineCommandDiff.value = null
+  inlineDiffAllowManual.value = false
+}
+
+async function applyPreparedAsDraft(prep: PrepareResult) {
+  prepareData.value = prep
+  const assembled: DischargeDraft = {
+    ...prep,
+    reminders: [],
+    notice: '',
+    method: 'prepared_only',
+    draft_revision: 0,
+  }
+  const initialValues = Object.fromEntries(assembled.fields.map((f) => [f.key, f.text]))
+  clearAutoSaveTimer()
+  resetReview()
+  values.value = initialValues
+  confirmedSupplements.value = []
+  manualRanges.value = {}
+  selectionMap.value = {}
+  reviseResult.value = null
+  inlineCommandDiff.value = null
+  diagnosisDiffNotes.value = {}
+  editResetNotice.value = false
+  medicationImpactNotice.value = ''
+  lastCourseAppendUndo.value = null
+  eventTimelineSource.value = {
+    course: initialValues.course ?? '',
+    items: assembled.verification?.event_timeline ?? [],
+  }
+  if (assembled.coverage) coverage.value = assembled.coverage
+  if (assembled.lab_trends) labTrends.value = assembled.lab_trends
+  if (assembled.available_styles) {
+    availableStyles.value = assembled.available_styles
+    const { activeKey } = normalizeStyleOptions(assembled.available_styles)
+    if (!selectedStyleKey.value && activeKey) selectedStyleKey.value = activeKey
+  }
+  draftQc.value = assembled.draft_qc ?? null
+  serverDraftRevision.value = 0
+  localEditSeq.value = 0
+  lastSavedEditSeq.value = 0
+  hasServerDraftRevision.value = false
+  autoSaveStatus.value = 'idle'
+  current.value = assembled.fields.find((f) => f.key === 'course') || assembled.fields[0]
+  view.value = assembled.can_review ? 'check' : 'source'
+  draft.value = assembled
+}
+
+async function bootstrapWorkstation() {
+  if (busy.value || bootstrapping.value) return
+  const mySeq = ++requestSeq
+  const myKey = identityKey.value
+  bootstrapping.value = true
+  busy.value = true
+  error.value = ''
+  lateResponseNotice.value = ''
+  try {
+    let session: DraftSessionState | null = null
+    try {
+      session = await loadDraftSession(props.identity, controller.signal)
+    } catch (err) {
+      if (controller.signal.aborted || myKey !== identityKey.value || mySeq !== requestSeq) return
+      const status = (err as { response?: { status?: number } })?.response?.status
+      if (status !== 403 && status !== 404) {
+        throw err
+      }
+    }
+    if (controller.signal.aborted || myKey !== identityKey.value || mySeq !== requestSeq) return
+    if (session && session.exists !== false && session.values && Object.keys(session.values).length) {
+      let baseDraft: DischargeDraft | undefined = session.prepared
+      if (!baseDraft) {
+        const prep = await prepareDraft(props.identity, controller.signal)
+        if (controller.signal.aborted || myKey !== identityKey.value || mySeq !== requestSeq) return
+        baseDraft = {
+          ...prep,
+          reminders: [],
+          notice: '',
+          method: 'restored',
+          draft_revision: session.draft_revision,
+        }
+      }
+      if (baseDraft && baseDraft.fields?.length) {
+        applyRestoredSessionData(session, baseDraft, { silent: true })
+        return
+      }
+    }
+    if (session?.prepared && session.prepared.fields?.length) {
+      await applyPreparedAsDraft(session.prepared as unknown as PrepareResult)
+      return
+    }
+    const prep = await prepareDraft(props.identity, controller.signal)
+    if (controller.signal.aborted || myKey !== identityKey.value || mySeq !== requestSeq) return
+    await applyPreparedAsDraft(prep)
+  } catch (e) {
+    if (controller.signal.aborted || myKey !== identityKey.value) return
+    error.value = extractApiErrorMessageFromError(e, '加载出院记录工作台失败，请重试')
+  } finally {
+    if (myKey === identityKey.value) {
+      bootstrapping.value = false
+      busy.value = false
+    }
+  }
+}
+
 async function refreshMaterialCoverage() {
   if (busy.value || refreshingCoverage.value) return
   const myKey = identityKey.value
@@ -3138,6 +3452,134 @@ async function reconcileRestoredMaterialAndContinue() {
   }
 }
 
+function applyRestoredSessionData(
+  session: DraftSessionState,
+  baseDraft: DischargeDraft,
+  opts: { silent?: boolean } = {},
+) {
+  // 七字段逐值恢复：以服务端暂存的手稿为准，绝不静默用新材料覆盖医生手稿
+  const restoredValues: Record<string, string> = Object.fromEntries(
+    baseDraft.fields.map((field) => [field.key, field.text]),
+  )
+  for (const [k, v] of Object.entries(session.values || {})) {
+    if (typeof v === 'string') {
+      restoredValues[k] = v
+    }
+  }
+
+  // P0-2：核实当前 material_version 与暂存草稿 material_version 是否变化
+  const savedMatVer = String(session.material_version || '').trim()
+  const currentMatVer = String(session.current_material_version || baseDraft.version || '').trim()
+  const materialChanged = Boolean(
+    session.material_changed || (savedMatVer && currentMatVer && savedMatVer !== currentMatVer),
+  )
+
+  let lockedDiffs: MaterialChangeFieldDiff[] = session.material_change_details?.locked_field_diffs
+    ? [...session.material_change_details.locked_field_diffs]
+    : []
+  if (materialChanged && !lockedDiffs.length) {
+    for (const field of baseDraft.fields) {
+      if (field.locked || STRUCTURED_KEYS.has(field.key)) {
+        const savedText = restoredValues[field.key] ?? ''
+        if (savedText !== (field.text ?? '')) {
+          lockedDiffs.push({
+            key: field.key,
+            title: field.title,
+            saved_text: savedText,
+            current_text: field.text ?? '',
+            locked: Boolean(field.locked),
+          })
+        }
+      }
+    }
+  }
+  const affectedFields = session.material_change_details?.affected_fields?.length
+    ? [...session.material_change_details.affected_fields]
+    : lockedDiffs.map((d) => d.key)
+
+  clearAutoSaveTimer()
+  resetReview()
+  values.value = restoredValues
+  confirmedSupplements.value = session.confirmed_supplements ? [...session.confirmed_supplements] : []
+  manualRanges.value = session.manual_ranges ? { ...session.manual_ranges } : {}
+  selectionMap.value = {}
+  reviseResult.value = null
+  inlineCommandDiff.value = null
+  diagnosisDiffNotes.value = {}
+  editResetNotice.value = false
+  medicationImpactNotice.value = ''
+  lastCourseAppendUndo.value = null
+  highlightedSection.value = ''
+  pendingCursorId.value = ''
+  highlightedPendingId.value = ''
+  eventTimelineSource.value = {
+    course: restoredValues.course ?? '',
+    items: baseDraft.verification?.event_timeline ?? [],
+  }
+  if (baseDraft.coverage) coverage.value = baseDraft.coverage
+  if (baseDraft.lab_trends) labTrends.value = baseDraft.lab_trends
+  if (baseDraft.available_styles) {
+    availableStyles.value = baseDraft.available_styles
+    const { activeKey } = normalizeStyleOptions(baseDraft.available_styles)
+    if (!selectedStyleKey.value && activeKey) selectedStyleKey.value = activeKey
+  }
+  draftQc.value = baseDraft.draft_qc ?? null
+  conflictPending.value = false
+  conflictModalOpen.value = false
+  conflictConfirmOverwrite.value = false
+  conflictChangedFields.value = []
+  conflictServerValues.value = {}
+
+  serverDraftRevision.value = session.draft_revision
+  knownSavedSessionRev.value = Math.max(knownSavedSessionRev.value, session.draft_revision)
+  knownSavedSessionUpdatedAt.value = session.updated_at ?? knownSavedSessionUpdatedAt.value
+  localEditSeq.value = Math.max(localEditSeq.value + 1, 1)
+  lastSavedEditSeq.value = localEditSeq.value
+  hasServerDraftRevision.value = true
+  autoSaveStatus.value = 'saved'
+  if (session.updated_at) {
+    const parsed = new Date(session.updated_at)
+    if (!Number.isNaN(parsed.getTime())) {
+      lastAutoSavedAt.value = `${String(parsed.getHours()).padStart(2, '0')}:${String(parsed.getMinutes()).padStart(2, '0')}`
+    }
+  }
+
+  if (materialChanged) {
+    decision.value = 'pending'
+    reason.value = ''
+    preservedNoneReason.value = typeof session.none_reason === 'string' ? session.none_reason : ''
+    restoredMaterialMismatch.value = {
+      savedVersion: savedMatVer,
+      currentVersion: currentMatVer,
+      affectedFields,
+      lockedDiffs,
+      prescriptionStatus: session.material_change_details?.prescription_status || baseDraft.verification?.prescription,
+    }
+    materialDiffNotice.value = affectedFields.length
+      ? `恢复草稿时检测到病历材料已变化（涉及：${affectedFields.map((k) => SECTION_TITLES[k] || k).join('、')}），已保留原手稿，请先核对差异后再自检与审核。`
+      : '恢复草稿时检测到病历材料版本已变化，已保留原手稿，请先核对差异后再自检与审核。'
+  } else {
+    restoredMaterialMismatch.value = null
+    materialDiffNotice.value = ''
+    decision.value = session.medication_decision || 'pending'
+    reason.value = typeof session.none_reason === 'string' ? session.none_reason : ''
+    preservedNoneReason.value = reason.value
+  }
+
+  current.value = baseDraft.fields.find((f) => f.key === 'course') || baseDraft.fields[0]
+  view.value = 'check'
+  dismissPrepareSheet.value = true
+  draft.value = baseDraft
+
+  if (!opts.silent) {
+    if (materialChanged) {
+      message.warning(`已恢复原有手稿（修订 #${session.draft_revision}），但病历材料已变化，请先核对差异`)
+    } else {
+      message.success(`已恢复暂存草稿（修订 #${session.draft_revision}）`)
+    }
+  }
+}
+
 async function restoreDraftSession() {
   if (busy.value) return
   const mySeq = ++requestSeq
@@ -3152,7 +3594,6 @@ async function restoreDraftSession() {
       message.info('当前病例暂无已暂存的草稿')
       return
     }
-    // P0-1：从空态恢复时必须完整初始化 draft 上下文（优先使用 /draft-session/load 返回的确定性 prepared，缺省回退 /prepare，绝不调用 /generate 或模型）
     let baseDraft: DischargeDraft | undefined = session.prepared
     if (!baseDraft) {
       if (draft.value && draft.value.fields?.length) {
@@ -3172,121 +3613,7 @@ async function restoreDraftSession() {
     if (!baseDraft || !baseDraft.fields?.length) {
       throw new Error('未能加载当前病历编辑上下文，已保留服务端暂存内容，请稍后重试')
     }
-
-    // 七字段逐值恢复：以服务端暂存的手稿为准，绝不静默用新材料覆盖医生手稿
-    const restoredValues: Record<string, string> = Object.fromEntries(
-      baseDraft.fields.map((field) => [field.key, field.text]),
-    )
-    for (const [k, v] of Object.entries(session.values)) {
-      if (typeof v === 'string') {
-        restoredValues[k] = v
-      }
-    }
-
-    // P0-2：核实当前 material_version 与暂存草稿 material_version 是否变化
-    const savedMatVer = String(session.material_version || '').trim()
-    const currentMatVer = String(session.current_material_version || baseDraft.version || '').trim()
-    const materialChanged = Boolean(
-      session.material_changed || (savedMatVer && currentMatVer && savedMatVer !== currentMatVer),
-    )
-
-    let lockedDiffs: MaterialChangeFieldDiff[] = session.material_change_details?.locked_field_diffs
-      ? [...session.material_change_details.locked_field_diffs]
-      : []
-    if (materialChanged && !lockedDiffs.length) {
-      for (const field of baseDraft.fields) {
-        if (field.locked || STRUCTURED_KEYS.has(field.key)) {
-          const savedText = restoredValues[field.key] ?? ''
-          if (savedText !== (field.text ?? '')) {
-            lockedDiffs.push({
-              key: field.key,
-              title: field.title,
-              saved_text: savedText,
-              current_text: field.text ?? '',
-              locked: Boolean(field.locked),
-            })
-          }
-        }
-      }
-    }
-    const affectedFields = session.material_change_details?.affected_fields?.length
-      ? [...session.material_change_details.affected_fields]
-      : lockedDiffs.map((d) => d.key)
-
-    clearAutoSaveTimer()
-    resetReview()
-    values.value = restoredValues
-    confirmedSupplements.value = session.confirmed_supplements ? [...session.confirmed_supplements] : []
-    manualRanges.value = session.manual_ranges ? { ...session.manual_ranges } : {}
-    selectionMap.value = {}
-    reviseResult.value = null
-    diagnosisDiffNotes.value = {}
-    editResetNotice.value = false
-    medicationImpactNotice.value = ''
-    lastCourseAppendUndo.value = null
-    highlightedSection.value = ''
-    pendingCursorId.value = ''
-    highlightedPendingId.value = ''
-    eventTimelineSource.value = {
-      course: restoredValues.course ?? '',
-      items: baseDraft.verification?.event_timeline ?? [],
-    }
-    if (baseDraft.coverage) coverage.value = baseDraft.coverage
-    if (baseDraft.lab_trends) labTrends.value = baseDraft.lab_trends
-    if (baseDraft.available_styles) availableStyles.value = baseDraft.available_styles
-    draftQc.value = baseDraft.draft_qc ?? null
-    conflictPending.value = false
-    conflictModalOpen.value = false
-    conflictConfirmOverwrite.value = false
-    conflictChangedFields.value = []
-    conflictServerValues.value = {}
-
-    serverDraftRevision.value = session.draft_revision
-    knownSavedSessionRev.value = Math.max(knownSavedSessionRev.value, session.draft_revision)
-    knownSavedSessionUpdatedAt.value = session.updated_at ?? knownSavedSessionUpdatedAt.value
-    localEditSeq.value = Math.max(localEditSeq.value + 1, 1)
-    lastSavedEditSeq.value = localEditSeq.value
-    hasServerDraftRevision.value = true
-    autoSaveStatus.value = 'saved'
-    if (session.updated_at) {
-      const parsed = new Date(session.updated_at)
-      if (!Number.isNaN(parsed.getTime())) {
-        lastAutoSavedAt.value = `${String(parsed.getHours()).padStart(2, '0')}:${String(parsed.getMinutes()).padStart(2, '0')}`
-      }
-    }
-
-    if (materialChanged) {
-      // 材料版本已变化：强制重置用药/审核状态，保留医生手稿，展示差异并阻断自检/审核直至医生确认
-      decision.value = 'pending'
-      reason.value = ''
-      preservedNoneReason.value = typeof session.none_reason === 'string' ? session.none_reason : ''
-      restoredMaterialMismatch.value = {
-        savedVersion: savedMatVer,
-        currentVersion: currentMatVer,
-        affectedFields,
-        lockedDiffs,
-        prescriptionStatus: session.material_change_details?.prescription_status || baseDraft.verification?.prescription,
-      }
-      materialDiffNotice.value = affectedFields.length
-        ? `恢复草稿时检测到病历材料已变化（涉及：${affectedFields.map((k) => SECTION_TITLES[k] || k).join('、')}），已保留原手稿，请先核对差异后再自检与审核。`
-        : '恢复草稿时检测到病历材料版本已变化，已保留原手稿，请先核对差异后再自检与审核。'
-    } else {
-      restoredMaterialMismatch.value = null
-      materialDiffNotice.value = ''
-      decision.value = session.medication_decision || 'pending'
-      reason.value = typeof session.none_reason === 'string' ? session.none_reason : ''
-      preservedNoneReason.value = reason.value
-    }
-
-    current.value = baseDraft.fields.find((f) => f.key === 'course') || baseDraft.fields[0]
-    view.value = 'check'
-    draft.value = baseDraft
-
-    if (materialChanged) {
-      message.warning(`已恢复原有手稿（修订 #${session.draft_revision}），但病历材料已变化，请先核对差异`)
-    } else {
-      message.success(`已恢复暂存草稿（修订 #${session.draft_revision}）`)
-    }
+    applyRestoredSessionData(session, baseDraft, { silent: false })
   } catch (e) {
     if (controller.signal.aborted || myKey !== identityKey.value) return
     error.value = extractApiErrorMessageFromError(e, '恢复暂存草稿失败，服务端暂存内容已保留，请稍后重试')
@@ -3521,6 +3848,27 @@ async function copySectionText(field: DraftField) {
     message.warning('无法访问剪贴板，请下载审核稿')
   }
 }
+watchEffect(() => {
+  if (!draft.value) {
+    emit('status-change', { badge: null, deadline: '', mode: undefined, refreshing: refreshingCoverage.value })
+    return
+  }
+  const badge: { label: string; tone: 'red' | 'green' | 'blue' | 'neutral' } = showPrepareSheet.value
+    ? { label: '待起草', tone: 'blue' }
+    : canExportReviewed.value
+      ? { label: '已审核', tone: 'green' }
+      : problems.value.length > 0
+        ? { label: `${problems.value.length} 项必须修正`, tone: 'red' }
+        : { label: '待审核', tone: 'blue' }
+  emit('status-change', {
+    badge,
+    deadline: draft.value.deadline || '',
+    mode: draft.value.mode,
+    refreshing: refreshingCoverage.value,
+  })
+})
+
+defineExpose({ refreshMaterialCoverage })
 </script>
 
 <style scoped>
@@ -3528,86 +3876,53 @@ async function copySectionText(field: DraftField) {
   display: flex;
   flex: 1 1 0;
   flex-direction: column;
+  min-width: 0;
   min-height: 0;
+  width: 100%;
+  max-width: 100%;
   overflow: hidden;
-  gap: 10px;
-  padding: 0 20px 14px;
-  color: var(--mq-text-primary);
+  background: #f2f3f5;
+  color: #1b1f24;
 }
-.discharge-header,
-.discharge-notice,
-.discharge-alert,
-.review-footer {
+.discharge-alert {
   flex-shrink: 0;
+  margin: 8px 16px 0;
 }
-.toolbar,
-.field-head,
-.dates {
+.empty,
+.bootstrap-state {
   display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px 14px;
-}
-.discharge-header {
-  justify-content: space-between;
-}
-.header-main,
-.header-actions {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px 10px;
-}
-.header-main > strong {
-  font-size: 18px;
-  font-weight: 600;
-}
-.rev-chip {
-  font-family: var(--mq-font-mono);
-  font-size: 11px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--mq-bg-muted);
-  color: var(--mq-text-secondary);
-}
-.gen-details {
-  font-size: 12px;
-  color: var(--mq-text-tertiary);
-}
-.gen-details summary {
-  color: var(--mq-text-secondary);
-  min-height: auto;
-  cursor: pointer;
-}
-.gen-details__body {
-  margin-left: 6px;
-}
-.spacer {
   flex: 1;
-}
-.notice,
-.dates,
-article div {
-  color: var(--mq-text-secondary);
-  font-size: 13px;
-}
-.empty {
-  display: grid;
-  flex: 1;
-  gap: 14px;
-  justify-items: center;
-  align-content: center;
-  text-align: center;
+  align-items: center;
+  justify-content: center;
   padding: 24px 16px;
+  min-height: 0;
+  overflow-y: auto;
 }
-.empty strong {
-  font-size: 20px;
+.empty-card {
+  width: 100%;
+  max-width: 620px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  padding: 32px 36px 26px;
+  text-align: center;
+  border-radius: 14px;
+  background: #ffffff;
+  box-shadow:
+    0 0 0 1px rgba(17, 24, 39, 0.06),
+    0 6px 20px rgba(17, 24, 39, 0.05);
+}
+.empty-title {
+  font-size: 19px;
+  font-weight: 700;
+  color: #1b1f24;
 }
 .empty-desc {
-  max-width: 520px;
+  max-width: 500px;
   margin: 0;
-  color: var(--mq-text-secondary);
-  font-size: 14px;
+  color: #4a5260;
+  font-size: 13.5px;
   line-height: 1.7;
 }
 .empty-actions {
@@ -3618,14 +3933,17 @@ article div {
   gap: 10px;
 }
 .empty-settings {
-  margin-top: 4px;
-  color: var(--mq-text-secondary);
+  width: 100%;
+  margin-top: 6px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(17, 24, 39, 0.08);
+  color: #4a5260;
   font-size: 13px;
 }
 .empty-settings summary {
   cursor: pointer;
-  min-height: 28px;
-  color: var(--mq-text-secondary);
+  min-height: 26px;
+  color: #4a5260;
 }
 .empty-settings__body {
   display: flex;
@@ -3635,61 +3953,148 @@ article div {
   margin-top: 10px;
   padding: 12px 16px;
   border-radius: 10px;
-  background: var(--mq-bg-subtle);
-  border: 1px solid var(--mq-border);
+  background: #f7f8fa;
+}
+.empty-footnote {
+  margin: 4px 0 0;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: #8a93a1;
 }
 .model-choice {
   display: inline-flex;
   align-items: center;
   gap: 10px;
-  color: var(--mq-text-primary);
+  color: #1b1f24;
 }
 .model-choice select {
-  background: var(--mq-glass-bg-strong);
-  color: var(--mq-text-primary);
-  min-height: 36px;
+  background: #ffffff;
+  color: #1b1f24;
+  min-height: 32px;
   min-width: 190px;
   padding: 0 10px;
-  border: 1px solid var(--mq-border);
-  border-radius: 8px;
+  border: 1px solid rgba(17, 24, 39, 0.15);
+  border-radius: 7px;
 }
 
-/* 固定工作区：双栏各自独立纵向滚动 */
-.workspace {
+/* v2 三栏主舞台：左(常驻患者资料) | 中(A4病历纸 + 悬浮命令栏) | 右(草稿自查与审核) */
+.workspace.v2-stage {
   display: grid;
-  grid-template-columns: minmax(0, 1.62fr) minmax(340px, 1fr);
+  grid-template-columns: 280px minmax(0, 1fr) 336px;
   grid-template-rows: minmax(0, 1fr);
-  gap: 16px;
-  min-height: 0;
   flex: 1 1 0;
-  overflow: hidden;
-}
-.paper,
-.review {
   min-width: 0;
   min-height: 0;
-  background: var(--mq-bg-surface);
-  border: 1px solid var(--mq-border);
-  border-radius: 12px;
-  box-shadow: var(--mq-shadow-sm);
-  overflow-wrap: anywhere;
+  overflow: hidden;
+  background: #f2f3f5;
 }
-.paper {
-  padding: 18px 24px 24px;
-  overflow-y: auto;
-  overflow-x: hidden;
-  line-height: 1.75;
-}
-.review {
+.v2-center {
+  position: relative;
   display: flex;
   flex-direction: column;
+  min-width: 0;
+  min-height: 0;
   overflow: hidden;
 }
-.tab-bar {
+.v2-toolbar {
+  height: 44px;
   flex-shrink: 0;
-  padding: 12px 16px 10px;
-  border-bottom: 1px solid var(--mq-border);
-  background: var(--mq-bg-surface);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 20px;
+  background: #f2f3f5;
+  min-width: 0;
+}
+.v2-toolbar__left,
+.v2-toolbar__right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+}
+.v2-save-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #15803d;
+  flex-shrink: 0;
+}
+.v2-save-dot.is-dirty {
+  background: #f59e0b;
+}
+.v2-save-dot.is-err {
+  background: #c8202f;
+}
+.v2-save-txt {
+  font-size: 12px;
+  color: #4a5260;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.rev-chip {
+  font-family: var(--mq-font-mono, ui-monospace, monospace);
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(17, 24, 39, 0.06);
+  color: #4a5260;
+}
+.v2-desk {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 4px 24px 104px;
+}
+.paper.v2-a4 {
+  max-width: 780px;
+  margin: 0 auto;
+  background: #ffffff;
+  border-radius: 4px;
+  box-shadow:
+    0 0 0 1px rgba(17, 24, 39, 0.06),
+    0 1px 2px -1px rgba(17, 24, 39, 0.06),
+    0 6px 20px rgba(17, 24, 39, 0.05);
+  padding: 36px 48px 42px;
+  overflow-wrap: anywhere;
+}
+
+/* 右栏：草稿自查与审核 */
+.review.v2-check-rail {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: #ffffff;
+  border-left: 1px solid rgba(17, 24, 39, 0.08);
+  overflow: hidden;
+}
+.v2-check-head {
+  flex-shrink: 0;
+  border-bottom: 1px solid rgba(17, 24, 39, 0.08);
+  background: #ffffff;
+}
+.v2-check-head__title {
+  height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 16px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #1b1f24;
+  border-bottom: 1px solid rgba(17, 24, 39, 0.06);
+}
+.v2-check-head__title small {
+  font-weight: 400;
+  font-size: 12px;
+  color: #8a93a1;
+}
+.tab-bar {
+  padding: 7px 12px;
   overflow-x: auto;
 }
 .review-body {
@@ -3697,8 +4102,51 @@ article div {
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 14px 16px 20px;
-  line-height: 1.65;
+  padding: 12px 16px 20px;
+  line-height: 1.6;
+}
+.v2-prep-rail-empty {
+  padding: 40px 18px;
+  color: #8a93a1;
+  font-size: 12px;
+  line-height: 1.8;
+  text-align: center;
+}
+.v2-done-card {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #eefaf2;
+  color: #15803d;
+}
+.v2-done-card b {
+  display: block;
+  font-size: 13.5px;
+}
+.v2-done-card span {
+  font-size: 12px;
+  color: #4a5260;
+}
+.v2-check-foot {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px;
+  border-top: 1px solid rgba(17, 24, 39, 0.08);
+  background: #ffffff;
+}
+.v2-confirm-check {
+  font-size: 12px;
+  line-height: 1.5;
+}
+.spacer {
+  flex: 1;
+}
+.notice,
+article div {
+  color: #4a5260;
+  font-size: 13px;
 }
 .dates {
   padding-bottom: 10px;
@@ -4238,22 +4686,23 @@ summary {
 .overwrite-guard-restore-bar {
   margin: 10px 0 12px;
 }
-@media (max-width: 1180px) {
-  .workspace {
-    grid-template-columns: minmax(0, 1.45fr) minmax(320px, 1fr);
-    gap: 12px;
+@media (max-width: 1360px) {
+  .workspace.v2-stage {
+    grid-template-columns: 248px minmax(0, 1fr) 312px;
+  }
+  .paper.v2-a4 {
+    padding: 30px 34px 38px;
   }
 }
-@media (max-width: 900px) {
+@media (max-width: 1020px) {
   .discharge {
     overflow: auto;
-    padding-inline: 12px;
   }
-  .workspace {
+  .workspace.v2-stage {
     display: block;
     overflow: visible;
   }
-  .paper,
+  .v2-desk,
   .review,
   .review-body {
     overflow: visible;
