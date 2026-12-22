@@ -16,6 +16,25 @@ from pydantic import (
 Mode = Literal["live", "replay", "post_discharge"]
 AnchorType = Literal["consultation", "presurg_discussion", "diffcase_discussion", "manual"]
 Availability = Literal["available", "missing", "empty"]
+CoverageStatus = Literal[
+    "available",
+    "empty_confirmed",
+    "pending_report",
+    "unknown_coverage",
+    "not_integrated",
+    "query_failed",
+    "unauthorized",
+]
+
+
+class SourceCoverageItem(BaseModel):
+    source_key: str
+    label: str
+    status: CoverageStatus
+    status_label: str
+    count: int = 0
+    latest_time: datetime | None = None
+    basis: str = ""
 
 
 class Anchor(BaseModel):
@@ -74,6 +93,7 @@ class PreparedCase(BaseModel):
     source_content_hash: str
     legacy_source_content_hash: str = Field(default="", exclude=True)
     availability: dict[str, Availability]
+    source_coverage: list[SourceCoverageItem] = Field(default_factory=list)
     estimated_counts: PlanCounts
     consultation_requests: list[ConsultationRequest] = Field(default_factory=list)
     prefill_reason: str
@@ -132,11 +152,15 @@ class SuggestionRequest(BaseModel):
 class GenerateRequest(SuggestionRequest):
     discussion_points: list[DiscussionPoint] = Field(min_length=1, max_length=5)
     confirmed: StrictBool
+    expected_material_id: Identifier | None = None
+    expected_revision: StrictInt | None = Field(default=None, ge=1, le=2147483647)
 
     @model_validator(mode="after")
     def check_confirmation(self):
         if not self.confirmed:
             raise ValueError("请核对并确认讨论点")
+        if (self.expected_material_id is None) != (self.expected_revision is None):
+            raise ValueError("并发版本基准须同时提供材料编号与修订号")
         return self
 
 

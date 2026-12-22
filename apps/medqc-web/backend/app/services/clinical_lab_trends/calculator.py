@@ -470,8 +470,9 @@ def build_lab_trends(
     admitted_dt = _parse_datetime(admitted_at)
     admitted_date = admitted_dt.date() if admitted_dt is not None else None
 
-    # 预提取 labtest_master 标本信息，用于补全仅含 test_id 的明细行
-    master_specimens: dict[str, str] = {}
+    # 预提取 labtest_master 标本集合（按 test_id 顺序无关聚合，防止多主表或主从矛盾时受输入顺序影响）
+    _CONFLICT_SPECIMEN = "来源冲突（待核）"
+    master_specimens_by_tid: dict[str, set[str]] = defaultdict(set)
     for doc in documents or ():
         if not isinstance(doc, Mapping):
             continue
@@ -481,7 +482,7 @@ def build_lab_trends(
             tid = _pick_str(doc, raw, "test_id", "report_no")
             spec = normalize_specimen(_pick_str(doc, raw, "specimen", "specimen_name", "sample_type", "sample_name"))
             if tid and spec:
-                master_specimens[tid] = spec
+                master_specimens_by_tid[tid].add(spec)
 
     parsed_points: list[_ParsedPoint] = []
     for idx, doc in enumerate(documents or ()):
@@ -530,7 +531,22 @@ def build_lab_trends(
 
         test_id = _pick_str(doc, raw, "test_id", "report_no")
         raw_specimen = _pick_str(doc, raw, "specimen", "specimen_name", "sample_type", "sample_name")
-        norm_specimen = normalize_specimen(raw_specimen) or master_specimens.get(test_id, "")
+        detail_specimen = normalize_specimen(raw_specimen)
+        master_specs = master_specimens_by_tid.get(test_id, set()) if test_id else set()
+        explicit_conflict = _pick_str(doc, raw, "specimen_status").lower() == "conflict"
+        has_specimen_conflict = (
+            explicit_conflict
+            or len(master_specs) > 1
+            or (bool(detail_specimen) and len(master_specs) == 1 and detail_specimen not in master_specs)
+        )
+        if has_specimen_conflict:
+            norm_specimen = _CONFLICT_SPECIMEN
+        elif detail_specimen:
+            norm_specimen = detail_specimen
+        elif len(master_specs) == 1:
+            norm_specimen = next(iter(master_specs))
+        else:
+            norm_specimen = ""
 
         ref_range = _pick_str(doc, raw, "reference_range", "ref_range", "reference", "normal_range")
         abnormal_indicator = _pick_str(doc, raw, "abnormal_indicator", "abnormal_flag", "flag", "result_flag", "prompt")
@@ -604,6 +620,8 @@ def build_lab_trends(
         is_abnormal_series = any(p.is_abnormal for p in pts)
 
         warnings: list[str] = []
+        if specimen == _CONFLICT_SPECIMEN:
+            warnings.append("同检验单主从标本存在冲突，已按“来源冲突（待核）”独立归组，未合并至单一标本趋势")
         # 参考区间变化检测
         ref_sigs: list[tuple[str, str]] = []
         seen_ref_sigs: set[str] = set()
@@ -672,6 +690,7 @@ def build_lab_trends(
             "canonical_name": canonical_name,
             "raw_names": raw_names,
             "specimen": specimen,
+            **({"specimen_status": "conflict"} if specimen == _CONFLICT_SPECIMEN else {}),
             "unit": unit,
             "is_abnormal_series": is_abnormal_series,
             "point_count": point_count,

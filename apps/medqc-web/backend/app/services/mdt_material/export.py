@@ -24,7 +24,7 @@ _COORDINATES = re.compile(rf"[\[【（(]\s*{_COORDINATE}\s*[\]】）)]|{_COORDIN
 
 @dataclass(frozen=True)
 class ExportOptions:
-    format: Literal["docx", "pdf", "text"]
+    format: Literal["docx", "pdf", "text", "json"]
     revision: int
     with_ai_appendix: bool = False
 
@@ -420,6 +420,35 @@ def render_export(view: ExportView, format: str) -> bytes:
         from .export_pdf import render_pdf
 
         return render_pdf(view)
+    if format == "json":
+        import json
+
+        payload = {
+            "title": view.title,
+            "scope": view.scope,
+            "declaration": view.declaration,
+            "watermark": view.watermark,
+            "non_electronic_signature": True,
+            "export_scope": {
+                "default_excluded_fields": ["extra_hints", "rule_hints", "gaps", "warnings"],
+            },
+            "sections": [
+                {
+                    "heading": part.heading,
+                    "paragraphs": list(part.paragraphs),
+                    "tables": [
+                        {
+                            "caption": tbl.caption,
+                            "headers": list(tbl.headers),
+                            "rows": [list(r) for r in tbl.rows],
+                        }
+                        for tbl in part.tables
+                    ],
+                }
+                for part in view.sections
+            ],
+        }
+        return json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
     if format != "text":
         raise ExportBlocked()
     lines = [view.title, view.scope, view.declaration, view.watermark]

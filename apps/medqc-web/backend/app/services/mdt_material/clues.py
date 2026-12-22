@@ -4,7 +4,15 @@ import re
 from collections import defaultdict
 from datetime import timedelta, timezone
 
-from ...schemas.mdt_material import Clue, Gaps, PlanCounts, PreparedCase, SelectedScope
+from ...schemas.mdt_material import (
+    Clue,
+    CoverageStatus,
+    Gaps,
+    PlanCounts,
+    PreparedCase,
+    SelectedScope,
+    SourceCoverageItem,
+)
 from ..case_material_snapshot import fingerprint
 from .privacy import has_private_marker, preflight_document
 from .snapshot import Snapshot, parse_time
@@ -111,6 +119,296 @@ def _lab_groups(rows: list[dict]) -> dict:
         key = ("code", row["item_code"]) if row["item_code"] else ("name", row["item_name"])
         groups[(*key, row["unit"])].append(row)
     return groups
+
+
+_COVERAGE_LABELS: dict[CoverageStatus, str] = {
+    "available": "已获取",
+    "empty_confirmed": "确认无记录",
+    "pending_report": "已送检待回报",
+    "unknown_coverage": "覆盖未知",
+    "not_integrated": "暂未接入",
+    "query_failed": "查询失败",
+    "unauthorized": "无权限",
+}
+_DIAG_TABLE_NAMES = frozenset(
+    {
+        "diagnosis",
+        "admission_record_diagnosis",
+        "first_course_record_diagnosis",
+        "discharge_record_diagnosis",
+        "mr_diagnosis",
+    }
+)
+
+
+def _coverage_item(
+    source_key: str,
+    label: str,
+    status: CoverageStatus,
+    *,
+    count: int = 0,
+    latest_time=None,
+    basis: str = "",
+) -> SourceCoverageItem:
+    return SourceCoverageItem(
+        source_key=source_key,
+        label=label,
+        status=status,
+        status_label=_COVERAGE_LABELS[status],
+        count=count,
+        latest_time=latest_time,
+        basis=basis,
+    )
+
+
+def _max_dt(items: list[dict], key: str):
+    times = [row.get(key) for row in items if row.get(key) is not None]
+    return max(times) if times else None
+
+
+def _build_source_coverage(snap: Snapshot, sources: SourceSet) -> list[SourceCoverageItem]:
+    """按 7 态覆盖契约诚实输出 8 类 MDT 临床材料来源状态，不将缺表或未查到混淆为齐全。"""
+    missing = set(sources.missing_tables or ())
+    avail = sources.availability or {}
+    docs = list(snap.documents or ())
+
+    admission_docs = [
+        d
+        for d in docs
+        if d.get("category") == "admission"
+        or d.get("kind") in {"admission_record", "first_course_record"}
+    ]
+    course_docs = [d for d in docs if d.get("category") == "course"]
+    consult_docs = [d for d in docs if d.get("category") == "consultation"]
+    diagnoses = list(getattr(sources, "diagnoses", ()) or ())
+    path_exams = [e for e in sources.exams if e.get("source_table") == "pathology_exam_report"]
+    regular_exams = [e for e in sources.exams if e.get("source_table") != "pathology_exam_report"]
+
+    items: list[SourceCoverageItem] = []
+
+    # 1. 入院记录 / 首次病程
+    if admission_docs:
+        items.append(
+            _coverage_item(
+                "admission_record",
+                "入院记录/首次病程",
+                "available",
+                count=len(admission_docs),
+                latest_time=_max_dt(admission_docs, "dt"),
+                basis=f"截止时点前已获取 {len(admission_docs)} 份入院/首程文书",
+            )
+        )
+    else:
+        items.append(
+            _coverage_item(
+                "admission_record",
+                "入院记录/首次病程",
+                "empty_confirmed" if docs else "unknown_coverage",
+                basis="截止时点前未见入院记录或首次病程" if docs else "当前范围未读取到任何病历文书",
+            )
+        )
+
+    # 2. 日常 / 上级查房及病程记录
+    if course_docs:
+        items.append(
+            _coverage_item(
+                "course_records",
+                "病程与查房记录",
+                "available",
+                count=len(course_docs),
+                latest_time=_max_dt(course_docs, "dt"),
+                basis=f"截止时点前已获取 {len(course_docs)} 份病程/查房文书",
+            )
+        )
+    else:
+        items.append(
+            _coverage_item(
+                "course_records",
+                "病程与查房记录",
+                "empty_confirmed" if docs else "unknown_coverage",
+                basis="截止时点前未见病程记录" if docs else "当前范围未读取到任何病历文书",
+            )
+        )
+
+    # 3. 诊断信息
+    if diagnoses:
+        items.append(
+            _coverage_item(
+                "diagnoses",
+                "诊断信息",
+                "available",
+                count=len(diagnoses),
+                basis=f"已获取 {len(diagnoses)} 条结构化原始诊断",
+            )
+        )
+    elif _DIAG_TABLE_NAMES <= missing:
+        items.append(
+            _coverage_item(
+                "diagnoses",
+                "诊断信息",
+                "not_integrated",
+                basis="结构化诊断表暂未接入",
+            )
+        )
+    elif missing & _DIAG_TABLE_NAMES:
+        items.append(
+            _coverage_item(
+                "diagnoses",
+                "诊断信息",
+                "unknown_coverage",
+                basis="部分诊断表缺失，无法确认诊断覆盖完整性",
+            )
+        )
+    else:
+        items.append(
+            _coverage_item(
+                "diagnoses",
+                "诊断信息",
+                "empty_confirmed",
+                basis="截止时点前结构化诊断表无记录",
+            )
+        )
+
+    # 4. 检验报告
+    lab_state = avail.get("lab")
+    if sources.labs or lab_state == "available":
+        items.append(
+            _coverage_item(
+                "lab_reports",
+                "检验报告",
+                "available",
+                count=len(sources.labs),
+                latest_time=_max_dt(sources.labs, "available_at"),
+                basis=f"已获取 {len(sources.labs)} 条检验明细",
+            )
+        )
+    elif lab_state == "missing":
+        items.append(
+            _coverage_item("lab_reports", "检验报告", "not_integrated", basis="检验报告结构化来源未接入")
+        )
+    elif lab_state == "empty":
+        items.append(
+            _coverage_item("lab_reports", "检验报告", "empty_confirmed", basis="截止时点前确认无有效检验报告")
+        )
+    else:
+        items.append(
+            _coverage_item("lab_reports", "检验报告", "unknown_coverage", basis="检验报告来源状态未知")
+        )
+
+    # 5. 病理报告（无明确送检依据时绝不猜测为 pending_report）
+    if path_exams:
+        items.append(
+            _coverage_item(
+                "pathology_reports",
+                "病理报告",
+                "available",
+                count=len(path_exams),
+                latest_time=_max_dt(path_exams, "available_at"),
+                basis=f"已获取 {len(path_exams)} 份病理报告",
+            )
+        )
+    elif "pathology_exam_report" in missing:
+        items.append(
+            _coverage_item(
+                "pathology_reports",
+                "病理报告",
+                "not_integrated",
+                basis="病理报告结构化来源未接入",
+            )
+        )
+    else:
+        items.append(
+            _coverage_item(
+                "pathology_reports",
+                "病理报告",
+                "empty_confirmed",
+                basis="截止时点前未见病理报告记录",
+            )
+        )
+
+    # 6. 影像 / 辅助检查
+    if regular_exams:
+        items.append(
+            _coverage_item(
+                "exam_reports",
+                "影像/辅助检查",
+                "available",
+                count=len(regular_exams),
+                latest_time=_max_dt(regular_exams, "available_at"),
+                basis=f"已获取 {len(regular_exams)} 份检查报告",
+            )
+        )
+    elif "exam_item_report" in missing:
+        items.append(
+            _coverage_item(
+                "exam_reports",
+                "影像/辅助检查",
+                "not_integrated",
+                basis="常规检查报告结构化来源未接入",
+            )
+        )
+    elif avail.get("exam") == "empty" or (avail.get("exam") == "available" and not regular_exams):
+        items.append(
+            _coverage_item(
+                "exam_reports",
+                "影像/辅助检查",
+                "empty_confirmed",
+                basis="截止时点前确认无常规影像/检查报告",
+            )
+        )
+    else:
+        items.append(
+            _coverage_item("exam_reports", "影像/辅助检查", "unknown_coverage", basis="检查报告来源状态未知")
+        )
+
+    # 7. 在用长期医嘱
+    order_state = avail.get("drug_order")
+    if sources.orders or order_state == "available":
+        items.append(
+            _coverage_item(
+                "drug_orders",
+                "在用长期医嘱",
+                "available",
+                count=len(sources.orders),
+                basis=f"截止时点有 {len(sources.orders)} 项在用长期医嘱",
+            )
+        )
+    elif order_state == "missing":
+        items.append(
+            _coverage_item("drug_orders", "在用长期医嘱", "not_integrated", basis="住院用药医嘱表暂未接入")
+        )
+    elif order_state == "empty":
+        items.append(
+            _coverage_item("drug_orders", "在用长期医嘱", "empty_confirmed", basis="截止时点前无在用长期医嘱")
+        )
+    else:
+        items.append(
+            _coverage_item("drug_orders", "在用长期医嘱", "unknown_coverage", basis="长期医嘱来源状态未知")
+        )
+
+    # 8. 既往会诊记录
+    if consult_docs:
+        items.append(
+            _coverage_item(
+                "consultations",
+                "既往会诊记录",
+                "available",
+                count=len(consult_docs),
+                latest_time=_max_dt(consult_docs, "dt"),
+                basis=f"截止时点前已获取 {len(consult_docs)} 份会诊记录",
+            )
+        )
+    else:
+        items.append(
+            _coverage_item(
+                "consultations",
+                "既往会诊记录",
+                "empty_confirmed" if docs else "unknown_coverage",
+                basis="截止时点前未见既往会诊记录" if docs else "当前范围未读取到任何病历文书",
+            )
+        )
+
+    return items
 
 
 def prepare_case(
@@ -276,6 +574,7 @@ def prepare_case(
         source_content_hash=digest,
         legacy_source_content_hash=legacy_digest,
         availability=sources.availability,
+        source_coverage=_build_source_coverage(snap, sources),
         estimated_counts=PlanCounts(
             intensive_docs=intensive,
             light_docs=len(snap.documents) - intensive,
