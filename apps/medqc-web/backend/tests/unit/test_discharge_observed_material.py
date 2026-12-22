@@ -155,11 +155,20 @@ async def test_unproven_prescription_item_cannot_accuse_omission(override):
 
 @pytest.mark.parametrize("opinion,expected", [("automatic_discharge", "compliant"), ("denied", "data_gap")])
 async def test_automatic_discharge_uses_verified_passage_instead_of_keyword(opinion, expected):
-    text = "患者申请自动出院，已请示上级医师，已签署自动出院书并办理出院。"
+    """R4.1（P0-1 对齐）：自动出院须经正式 LLM 提供完整三项 automatic_discharge_evidence 方可合规。"""
+    text = "患者申请自动出院，已反复劝阻告知风险，已请示上级医师，已签署自动出院书并办理出院。"
     if opinion == "denied":
         text += "以上为历史情况，今日上级医师明确不同意出院。"
     quote = text.split("。")[0 if opinion == "automatic_discharge" else 1] + "。"
-    client = _Client(_item("doc_01", opinion=opinion, quote=quote))
+    item = _item("doc_01", opinion=opinion, quote=quote)
+    if opinion == "automatic_discharge":
+        item["discharge_context"] = "automatic"
+        item["automatic_discharge_evidence"] = {
+            "senior_consulted": "已请示上级医师",
+            "risk_informed_or_dissuaded": "已反复劝阻告知风险",
+            "form_signed": "已签署自动出院书",
+        }
+    client = _Client(item)
     final, _ = await evaluate("02-02", {
         "discharge_record": [DISCHARGE], "daily_course_record": [{**COURSE, "record_content": text}],
     }, client)

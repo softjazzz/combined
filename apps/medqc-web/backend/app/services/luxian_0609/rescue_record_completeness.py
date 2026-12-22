@@ -387,14 +387,53 @@ def _response_format(count: int) -> dict[str, Any]:
     }}
 
 
+class _RecoverableFormatError(ValueError):
+    """明确可修复的模型格式或整句编号边界错误（最多允许 1 次有界修复重试）。"""
+
+    def __init__(self, message: str, *, validation_code: str, stage: str) -> None:
+        super().__init__(message)
+        self.validation_code = validation_code
+        self.stage = stage
+
+
+def _classify_rescue_parse_error(
+    parse_err: Exception,
+    response: Mapping[str, Any],
+    finish_reason: str,
+) -> tuple[str, str, str, bool]:
+    """返回 (execution_stage, error_subtype, validation_code, response_truncated)。"""
+    if finish_reason == "length":
+        return "response_parse", "model_output_truncated", "output_truncated", True
+    if isinstance(parse_err, _RecoverableFormatError):
+        return parse_err.stage, "model_invalid_output", parse_err.validation_code, False
+    if isinstance(parse_err, json.JSONDecodeError):
+        return "response_parse", "model_invalid_output", "json_decode_error", False
+    msg = str(parse_err)
+    if "field coverage" in msg or "payload" in msg or "invalid rescue document" in msg or "invalid rescue atom" in msg or "invalid rescue occurrence" in msg:
+        return "schema_validation", "model_invalid_output", "schema_mismatch", False
+    if "unverifiable" in msg:
+        return "response_parse", "model_invalid_output", "evidence_grounding_failed", False
+    if "quote" in msg or "sentence" in msg:
+        return "evidence_validation", "model_invalid_output", "evidence_grounding_failed", False
+    return "response_parse", "model_invalid_output", "rescue_parse_failed", False
+
+
 def _check_quote_boundary(body: str, start: int, end: int) -> None:
     # 换行、冒号、分号均可能连接条件和动作，不能视为独立证据边界。
     before = body[:start].rstrip()
     terminal = "。！？!?"
     if before and before[-1] not in terminal:
-        raise ValueError("partial rescue quote start")
+        raise _RecoverableFormatError(
+            "partial rescue quote start",
+            validation_code="quote_boundary_invalid",
+            stage="evidence_validation",
+        )
     if body[end:].strip() and body[start:end].rstrip()[-1] not in terminal:
-        raise ValueError("partial rescue quote end")
+        raise _RecoverableFormatError(
+            "partial rescue quote end",
+            validation_code="quote_boundary_invalid",
+            stage="evidence_validation",
+        )
 
 
 def _parse_rescue_occurrence(
@@ -444,8 +483,33 @@ def _parse(
 ) -> dict[str, dict[str, Any]]:
     raw = response.get("content") or response.get("text")
     if not raw:
-        raw = response["choices"][0]["message"]["content"]
-    payload = json.loads(unwrap_complete_json_fence(raw)) if isinstance(raw, str) else raw
+        choices = response.get("choices")
+        if isinstance(choices, (list, tuple)) and choices and isinstance(choices[0], Mapping):
+            msg = choices[0].get("message")
+            raw = msg.get("content") if isinstance(msg, Mapping) else None
+    if isinstance(raw, str):
+        if not raw.strip():
+            raise _RecoverableFormatError(
+                "empty rescue model content",
+                validation_code="empty_response",
+                stage="response_parse",
+            )
+        try:
+            payload = json.loads(unwrap_complete_json_fence(raw))
+        except json.JSONDecodeError as exc:
+            raise _RecoverableFormatError(
+                f"invalid rescue json: {exc.msg}",
+                validation_code="json_decode_error",
+                stage="response_parse",
+            ) from exc
+    elif raw is None:
+        raise _RecoverableFormatError(
+            "empty rescue model content",
+            validation_code="empty_response",
+            stage="response_parse",
+        )
+    else:
+        payload = raw
     if not isinstance(payload, dict) or set(payload) != {"schema_version", "documents"}:
         raise ValueError("invalid rescue content payload")
     items = payload["documents"]
@@ -933,6 +997,124 @@ def execute_rescue_record_completeness(
                     ),
                 )
             return _result(snapshot, documents=documents, resolved=resolved, usage=usage, materials=materials)
+        except _RecoverableFormatError as fmt_err:
+            import logging
+            from ..qc_workspace.execution_failure import (
+                build_model_failure_diagnostics,
+                extract_finish_reason_from_response,
+                extract_http_status_from_error,
+            )
+            from .llm_prompt_privacy import describe_luxian_0609_llm_parse_failure
+
+            first_finish = extract_finish_reason_from_response(response)
+            if first_finish == "length":
+                logging.getLogger(__name__).warning(
+                    "LX0609 rescue_record_parse_failed stage=initial_truncated detail=%s",
+                    describe_luxian_0609_llm_parse_failure(fmt_err, response),
+                )
+                return _result(
+                    snapshot,
+                    documents=documents,
+                    failure="model_output_truncated",
+                    reason="semantic_extraction_unresolved",
+                    usage=usage,
+                    materials=materials,
+                    model_failure_diagnostics=build_model_failure_diagnostics(
+                        rule_id=RESCUE_COMPLETENESS_RULE_ID,
+                        execution_stage="response_parse",
+                        error_subtype="model_output_truncated",
+                        model_called=True,
+                        finish_reason=first_finish,
+                        prompt_tokens=usage[1],
+                        completion_tokens=usage[2],
+                        validation_codes=("output_truncated",),
+                        executor_type="llm",
+                        retry_triggered=False,
+                        response_truncated=True,
+                        evidence_verified=False,
+                    ),
+                )
+            # 明确可修复的空回复 / JSON 语法错误 / 整句编号边界错误：最多执行 1 次受控修复重试（总调用 <= 2）
+            repair_hint = (
+                "\n【格式修复要求】上一轮输出未能通过格式或整句边界校验（"
+                f"{fmt_err.validation_code}）。请严格仅输出符合 schema_version=\"{_SCHEMA_VERSION}\" "
+                "的合法 JSON 对象；若 rescue_occurred.status=\"occurred\"，quote 必须使用目录中的完整句子编号"
+                "（如 D1-S1 或连续相邻编号 D1-S1,D1-S2）或完整原文句，严禁截断半句或输出额外说明文字。"
+            )
+            retry_started = time.perf_counter()
+            try:
+                retry_response = await llm_client.generate(
+                    _prompt(candidates, prompt_body_by_ref=prompt_body_by_ref) + repair_hint,
+                    **kwargs,
+                )
+            except Exception as error:
+                retry_usage = (1, 0, 0, 0, time.perf_counter() - retry_started)
+                merged_usage = _merge_usage(usage, retry_usage)
+                fail_code = (
+                    classify_luxian_0609_llm_call_failure(error) if material_review_active()
+                    else luxian_0609_llm_call_failure_reason(error)
+                )
+                return _result(
+                    snapshot,
+                    documents=documents,
+                    failure=fail_code,
+                    reason="semantic_extraction_unresolved",
+                    usage=merged_usage,
+                    materials=materials,
+                    model_failure_diagnostics=build_model_failure_diagnostics(
+                        rule_id=RESCUE_COMPLETENESS_RULE_ID,
+                        execution_stage="model_call",
+                        error_subtype=fail_code,
+                        model_called=True,
+                        prompt_tokens=merged_usage[1],
+                        completion_tokens=merged_usage[2],
+                        http_status=extract_http_status_from_error(error),
+                        validation_codes=("format_repair_failed",),
+                        executor_type="llm",
+                        retry_triggered=True,
+                        response_truncated=False,
+                        evidence_verified=False,
+                    ),
+                )
+            try:
+                usage = _merge_usage(usage, _response_usage(retry_response, retry_started))
+                resolved = _parse(
+                    retry_response,
+                    candidates,
+                    prompt_body_by_ref=prompt_body_by_ref,
+                )
+            except (KeyError, IndexError, AttributeError, TypeError, ValueError) as parse_err:
+                finish_reason = extract_finish_reason_from_response(retry_response)
+                stage, fail_subtype, vcode, truncated = _classify_rescue_parse_error(
+                    parse_err, retry_response, finish_reason
+                )
+                logging.getLogger(__name__).warning(
+                    "LX0609 rescue_record_parse_failed stage=format_repair_retry detail=%s",
+                    describe_luxian_0609_llm_parse_failure(parse_err, retry_response),
+                )
+                return _result(
+                    snapshot,
+                    documents=documents,
+                    failure=fail_subtype,
+                    reason="semantic_extraction_unresolved",
+                    usage=usage,
+                    materials=materials,
+                    model_failure_diagnostics=build_model_failure_diagnostics(
+                        rule_id=RESCUE_COMPLETENESS_RULE_ID,
+                        execution_stage=stage,
+                        error_subtype=fail_subtype,
+                        model_called=True,
+                        finish_reason=finish_reason,
+                        prompt_tokens=usage[1],
+                        completion_tokens=usage[2],
+                        validation_codes=(vcode, "format_repair_failed"),
+                        executor_type="llm",
+                        retry_triggered=True,
+                        response_truncated=truncated,
+                        evidence_verified=False,
+                    ),
+                )
+            return _result(snapshot, documents=documents, resolved=resolved, usage=usage, materials=materials)
         except (KeyError, IndexError, AttributeError, TypeError, ValueError) as parse_err:
             import logging
             from ..qc_workspace.execution_failure import (
@@ -942,7 +1124,9 @@ def execute_rescue_record_completeness(
             from .llm_prompt_privacy import describe_luxian_0609_llm_parse_failure
 
             finish_reason = extract_finish_reason_from_response(response)
-            fail_subtype = "model_output_truncated" if finish_reason == "length" else "model_invalid_output"
+            stage, fail_subtype, vcode, truncated = _classify_rescue_parse_error(
+                parse_err, response, finish_reason
+            )
             logging.getLogger(__name__).warning(
                 "LX0609 rescue_record_parse_failed stage=initial detail=%s",
                 describe_luxian_0609_llm_parse_failure(parse_err, response),
@@ -956,13 +1140,17 @@ def execute_rescue_record_completeness(
                 materials=materials,
                 model_failure_diagnostics=build_model_failure_diagnostics(
                     rule_id=RESCUE_COMPLETENESS_RULE_ID,
-                    execution_stage="response_parse",
+                    execution_stage=stage,
                     error_subtype=fail_subtype,
                     model_called=True,
                     finish_reason=finish_reason,
                     prompt_tokens=usage[1],
                     completion_tokens=usage[2],
-                    validation_codes=("rescue_parse_failed",),
+                    validation_codes=(vcode,),
+                    executor_type="llm",
+                    retry_triggered=False,
+                    response_truncated=truncated,
+                    evidence_verified=False,
                 ),
             )
         return _result(snapshot, documents=documents, resolved=resolved, usage=usage, materials=materials)

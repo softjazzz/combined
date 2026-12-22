@@ -803,10 +803,7 @@ async def evaluate_rule_077(
     llm_client: Rule077LLMClient | None,
 ) -> Rule077Execution:
     try:
-        material_rows = {
-            source_key: materials.document_rows(source_key, snapshot=snapshot)
-            for source_key in SOURCE_KEYS
-        }
+        first_course_rows_raw = materials.document_rows("first_course_record", snapshot=snapshot)
     except EvidenceMaterialTruncated:
         return Rule077Execution(
             _decision(snapshot=snapshot, refs=(), status="data_gap", reason_code="source_truncated")
@@ -815,6 +812,48 @@ async def evaluate_rule_077(
         return Rule077Execution(
             _decision(snapshot=snapshot, refs=(), status="data_gap", reason_code="source_unavailable")
         )
+
+    child_diag_unavailable = False
+    try:
+        child_diag_rows_raw = materials.document_rows("first_course_record_diagnosis", snapshot=snapshot)
+    except EvidenceMaterialTruncated:
+        return Rule077Execution(
+            _decision(snapshot=snapshot, refs=(), status="data_gap", reason_code="source_truncated")
+        )
+    except EvidenceMaterialUnavailable:
+        child_obs = next(
+            (
+                obs
+                for obs in snapshot.observations
+                if obs.source_key == "first_course_record_diagnosis"
+            ),
+            None,
+        )
+        # 数据库查询故障（如 57014 超时）不得视为物理子表缺失，严禁回退继承父文书正文或触发模型调用。
+        if child_obs is not None and child_obs.query_state.value == "error":
+            return Rule077Execution(
+                _decision(snapshot=snapshot, refs=(), status="data_gap", reason_code="source_unavailable")
+            )
+        # 子表不可用时，若首次病程本身存在结构化第一诊断或有受控 LLM 可作正文栏目定位兜底，
+        # 不应在此处提前短路；若均不可行，下方仍按 source_unavailable 收口。
+        has_inline_first_diag = any(
+            bool(_first_course_row_diagnosis(row)) for _, row in first_course_rows_raw
+        )
+        has_nonempty_body = any(
+            isinstance(row.get("record_content"), str) and row["record_content"].strip()
+            for _, row in first_course_rows_raw
+        )
+        if not (has_inline_first_diag or (llm_client is not None and has_nonempty_body)):
+            return Rule077Execution(
+                _decision(snapshot=snapshot, refs=(), status="data_gap", reason_code="source_unavailable")
+            )
+        child_diag_rows_raw = ()
+        child_diag_unavailable = True
+
+    material_rows = {
+        "first_course_record": first_course_rows_raw,
+        "first_course_record_diagnosis": child_diag_rows_raw,
+    }
 
     first_course_pairs = material_rows["first_course_record"]
     usable, issue = usable_documents(row for _, row in first_course_pairs)
@@ -894,9 +933,93 @@ async def evaluate_rule_077(
         if differential_conflict or not chosen_diffs
         else chosen_diffs[0]
     )
+    locator_calls = 0
+    locator_pt = 0
+    locator_ct = 0
+    locator_tt = 0
+    locator_time = 0.0
+    # P0-1 受控 LLM 原文栏目定位兜底：仅在单篇完整首次病程无冲突、结构化与确定性提取均缺失时触发。
+    if (
+        llm_client is not None
+        and not differential_conflict
+        and len(first_course_pairs) == 1
+        and (diagnosis_evidence.state != "available" or not differential)
+    ):
+        fc_ref, fc_row = first_course_pairs[0]
+        fc_body = fc_row.get("record_content")
+        if isinstance(fc_body, str) and fc_body.strip():
+            from ..llm_section_locator import locate_document_section_via_llm
+
+            case_id_key_077 = "|".join(
+                (
+                    clean_text(getattr(snapshot, "institute_id", "")),
+                    clean_text(getattr(snapshot, "patient_id", "")),
+                    clean_text(getattr(snapshot, "visit_id", "")),
+                )
+            )
+            if (
+                diagnosis_evidence.state != "available"
+                and diagnosis_evidence.reason_code == "required_field_missing"
+            ):
+                loc_diag = await locate_document_section_via_llm(
+                    snapshot_hash=snapshot.snapshot_hash,
+                    source_key="first_course_record",
+                    document_id=clean_text(fc_row.get("document_id")),
+                    record_content=fc_body,
+                    section_label="初步诊断",
+                    llm_client=llm_client,
+                    allowed_scope_tag="LX0609-01-02-02",
+                    case_identity=case_id_key_077,
+                )
+                locator_calls += loc_diag.llm_call_count
+                locator_pt += loc_diag.prompt_tokens
+                locator_ct += loc_diag.completion_tokens
+                locator_tt += loc_diag.total_tokens
+                locator_time += loc_diag.api_time
+                if loc_diag.status == "found" and loc_diag.section_text.strip():
+                    diag_items = _diagnosis_items(loc_diag.section_text.strip())
+                    if diag_items:
+                        patched_fc = {**dict(fc_row), "first_diagnosis": loc_diag.section_text.strip()}
+                        diagnosis_evidence = _first_diagnosis_evidence(
+                            ((fc_ref, patched_fc),),
+                            first_course_diagnosis_pairs,
+                        )
+                        refs = diagnosis_evidence.refs
+            if not differential:
+                loc_diff = await locate_document_section_via_llm(
+                    snapshot_hash=snapshot.snapshot_hash,
+                    source_key="first_course_record",
+                    document_id=clean_text(fc_row.get("document_id")),
+                    record_content=fc_body,
+                    section_label="鉴别诊断",
+                    llm_client=llm_client,
+                    allowed_scope_tag="LX0609-01-02-02",
+                    case_identity=case_id_key_077,
+                )
+                locator_calls += loc_diff.llm_call_count
+                locator_pt += loc_diff.prompt_tokens
+                locator_ct += loc_diff.completion_tokens
+                locator_tt += loc_diff.total_tokens
+                locator_time += loc_diff.api_time
+                if loc_diff.status == "found" and loc_diff.section_text.strip():
+                    if len(loc_diff.section_text.strip()) > _MAX_DIFFERENTIAL_CHARS:
+                        return Rule077Execution(
+                            _decision(snapshot=snapshot, refs=refs, status="data_gap", reason_code="source_truncated"),
+                            llm_call_count=locator_calls,
+                            prompt_tokens=locator_pt,
+                            completion_tokens=locator_ct,
+                            total_tokens=locator_tt,
+                            api_time=locator_time,
+                        )
+                    differential_ref, differential = fc_ref, loc_diff.section_text.strip()
+                    if not refs:
+                        refs = (fc_ref,)
+
     if diagnosis_evidence.state != "available" or differential_conflict or not differential:
         reason_code = (
-            diagnosis_evidence.reason_code
+            "source_unavailable"
+            if (child_diag_unavailable and diagnosis_evidence.state != "available")
+            else diagnosis_evidence.reason_code
             if diagnosis_evidence.state != "available"
             else "linkage_unresolved"
             if differential_conflict
@@ -915,7 +1038,12 @@ async def evaluate_rule_077(
                 status="data_gap",
                 reason_code=reason_code,
                 criterion=criterion,
-            )
+            ),
+            llm_call_count=locator_calls,
+            prompt_tokens=locator_pt,
+            completion_tokens=locator_ct,
+            total_tokens=locator_tt,
+            api_time=locator_time,
         )
     child_source = "first_course_record_diagnosis"
     if (
@@ -968,11 +1096,11 @@ async def evaluate_rule_077(
     if not context_truncated:
         evidence_fields.extend((ref, value) for ref, _, value in background_fields)
     evidence_passages = _evidence_passages(evidence_fields)
-    total_calls = 0
-    prompt_tokens = 0
-    completion_tokens = 0
-    total_tokens = 0
-    api_time = 0.0
+    total_calls = locator_calls
+    prompt_tokens = locator_pt
+    completion_tokens = locator_ct
+    total_tokens = locator_tt
+    api_time = locator_time
     rationale_matches_state = {
         "related": "same_clinical_problem",
         "unrelated": "no_related_item",

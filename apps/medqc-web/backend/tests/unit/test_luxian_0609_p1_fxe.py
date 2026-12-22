@@ -86,16 +86,319 @@ async def test_transfusion_purpose_improvement_is_not_a_posttransfusion_effect()
 @pytest.mark.asyncio
 async def test_automatic_discharge_notice_is_accepted_as_signed_automatic_document():
     from test_luxian_0609_native_extended_document_execution import _evaluate_selected
+    from test_medqc_747_p0_fix_01_r4_option_c_068 import _ScriptedLLM, _r4_payload
 
+    # R4（方案 C）已移除无 LLM 正则旁路；此处为完整三项自动出院原文提供符合 R4.1 合同的结构化语义抽取响应。
+    llm = _ScriptedLLM([
+        _r4_payload({
+            "local_doc_id": "doc_01",
+            "discharge_context": "automatic",
+            "opinion": "automatic_discharge",
+            "role": "senior",
+            "passage_id": "doc_01:1",
+            "automatic_discharge_evidence": {
+                "senior_consulted_passage_id": "doc_01:1",
+                "risk_informed_or_dissuaded_passage_id": "doc_01:1",
+                "form_signed_passage_id": "doc_01:1",
+            },
+            "automatic_discharge_event_id": "auto_1",
+            "automatic_discharge_event_status": "active",
+        })
+    ])
     _, _, result, _ = await _evaluate_selected(("LX0609-08-02-02",), {
         "inpat_registration": [{"discharge_datetime": "2026-06-02 12:00:00"}],
         "daily_course_record": [{
             "document_id": "synthetic-automatic-discharge", "record_time": "2026-06-02 10:00:00",
             "record_content": "家属要求自动出院，告知出院风险，家属理解仍要求自动出院，请示主治医师和签署《自动出院告知书》后办理出院。",
         }],
-    })
+    }, llm_client=llm)
     assert result.decisions[0].reason_code == "requirement_satisfied"
     assert dict(result.customer_display_facts)["LX0609-08-02-02"]["approval_path"] == "automatic_discharge"
+
+
+@pytest.mark.asyncio
+async def test_automatic_discharge_without_llm_stays_unresolved_no_regex_bypass():
+    """R4 方案 C 保护：未提供 LLM 时不再通过关键词正则旁路直接判合规。"""
+    from test_luxian_0609_native_extended_document_execution import _evaluate_selected
+
+    _, _, result, _ = await _evaluate_selected(("LX0609-08-02-02",), {
+        "inpat_registration": [{"discharge_datetime": "2026-06-02 12:00:00"}],
+        "daily_course_record": [{
+            "document_id": "synthetic-automatic-discharge-nollm", "record_time": "2026-06-02 10:00:00",
+            "record_content": "家属要求自动出院，告知出院风险，家属理解仍要求自动出院，请示主治医师和签署《自动出院告知书》后办理出院。",
+        }],
+    })
+    assert result.decisions[0].reason_code == "semantic_extraction_unresolved"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case_id,docs,responses,expected_status,expected_reason", [
+    (
+        "01-complete-single-event",
+        [{"document_id": "ad-1", "record_time": "2026-07-03 10:00:00",
+          "record_content": "家属要求自动出院，已请示主治医师，充分告知离院风险并劝阻无效，家属签署《自动出院告知书》离院。"}],
+        [{
+            "local_doc_id": "doc_01", "discharge_context": "automatic", "opinion": "automatic_discharge",
+            "role": "senior", "passage_id": "doc_01:1",
+            "automatic_discharge_evidence": {
+                "senior_consulted_passage_id": "doc_01:1",
+                "risk_informed_or_dissuaded_passage_id": "doc_01:1",
+                "form_signed_passage_id": "doc_01:1",
+            },
+            "automatic_discharge_event_id": "auto_1", "automatic_discharge_event_status": "active",
+        }],
+        "compliant", "requirement_satisfied",
+    ),
+    (
+        "02-notice-title-only-no-risk-fact",
+        [{"document_id": "ad-2", "record_time": "2026-07-03 10:00:00",
+          "record_content": "家属放弃治疗，请示主治医师，签署《自动出院告知书》后离院。"}],
+        [{
+            "local_doc_id": "doc_01", "discharge_context": "automatic", "opinion": "automatic_discharge",
+            "role": "senior", "passage_id": "doc_01:1",
+            "automatic_discharge_evidence": {
+                "senior_consulted_passage_id": "doc_01:1",
+                "risk_informed_or_dissuaded_passage_id": "",
+                "form_signed_passage_id": "doc_01:1",
+            },
+            "automatic_discharge_event_id": "auto_1", "automatic_discharge_event_status": "active",
+        }],
+        "non_compliant", "requirement_violated",
+    ),
+    (
+        "03-missing-senior-consult",
+        [{"document_id": "ad-3", "record_time": "2026-07-03 10:00:00",
+          "record_content": "家属要求自动出院，已告知风险并反复劝阻，家属签署自动出院书离院。"}],
+        [{
+            "local_doc_id": "doc_01", "discharge_context": "automatic", "opinion": "automatic_discharge",
+            "role": "other", "passage_id": "doc_01:1",
+            "automatic_discharge_evidence": {
+                "senior_consulted_passage_id": "",
+                "risk_informed_or_dissuaded_passage_id": "doc_01:1",
+                "form_signed_passage_id": "doc_01:1",
+            },
+            "automatic_discharge_event_id": "auto_1", "automatic_discharge_event_status": "active",
+        }],
+        "non_compliant", "requirement_violated",
+    ),
+    (
+        "04-missing-signed-form",
+        [{"document_id": "ad-4", "record_time": "2026-07-03 10:00:00",
+          "record_content": "家属要求自动出院，已请示主任医师并充分告知风险及劝阻。"}],
+        [{
+            "local_doc_id": "doc_01", "discharge_context": "automatic", "opinion": "automatic_discharge",
+            "role": "senior", "passage_id": "doc_01:1",
+            "automatic_discharge_evidence": {
+                "senior_consulted_passage_id": "doc_01:1",
+                "risk_informed_or_dissuaded_passage_id": "doc_01:1",
+                "form_signed_passage_id": "",
+            },
+            "automatic_discharge_event_id": "auto_1", "automatic_discharge_event_status": "active",
+        }],
+        "non_compliant", "requirement_violated",
+    ),
+    (
+        "05-missing-risk-or-dissuasion",
+        [{"document_id": "ad-5", "record_time": "2026-07-03 10:00:00",
+          "record_content": "家属要求自动出院，请示上级医师，家属签字离院。"}],
+        [{
+            "local_doc_id": "doc_01", "discharge_context": "automatic", "opinion": "automatic_discharge",
+            "role": "senior", "passage_id": "doc_01:1",
+            "automatic_discharge_evidence": {
+                "senior_consulted_passage_id": "doc_01:1",
+                "risk_informed_or_dissuaded_passage_id": "",
+                "form_signed_passage_id": "doc_01:1",
+            },
+            "automatic_discharge_event_id": "auto_1", "automatic_discharge_event_status": "active",
+        }],
+        "non_compliant", "requirement_violated",
+    ),
+    (
+        "08-same-event-cross-doc",
+        [
+            {"document_id": "ad-8a", "record_time": "2026-07-02 16:00:00",
+             "record_content": "家属要求自动出院，已请示主任医师并反复劝阻告知病情恶化风险。"},
+            {"document_id": "ad-8b", "record_time": "2026-07-03 09:00:00",
+             "record_content": "家属坚持昨日自动出院要求，签署《自动出院告知书》后离院。"},
+        ],
+        [
+            {
+                "local_doc_id": "doc_01", "discharge_context": "automatic", "opinion": "conditional",
+                "role": "other", "passage_id": "doc_01:1",
+                "automatic_discharge_evidence": {
+                    "senior_consulted_passage_id": "doc_01:1",
+                    "risk_informed_or_dissuaded_passage_id": "doc_01:1",
+                    "form_signed_passage_id": "",
+                },
+                "automatic_discharge_event_id": "auto_same", "automatic_discharge_event_status": "active",
+            },
+            {
+                "local_doc_id": "doc_02", "discharge_context": "automatic", "opinion": "patient_request",
+                "role": "other", "passage_id": "doc_02:1",
+                "automatic_discharge_evidence": {
+                    "senior_consulted_passage_id": "",
+                    "risk_informed_or_dissuaded_passage_id": "",
+                    "form_signed_passage_id": "doc_02:1",
+                },
+                "automatic_discharge_event_id": "auto_same", "automatic_discharge_event_status": "active",
+            },
+        ],
+        "compliant", "requirement_satisfied",
+    ),
+    (
+        "09-different-events-no-stitch",
+        [
+            {"document_id": "ad-9a", "record_time": "2026-07-02 16:00:00",
+             "record_content": "首次提出自动出院，请示主任医师并告知风险。"},
+            {"document_id": "ad-9b", "record_time": "2026-07-03 09:00:00",
+             "record_content": "次日另一次自动出院申请，仅签署告知书。"},
+        ],
+        [
+            {
+                "local_doc_id": "doc_01", "discharge_context": "automatic", "opinion": "conditional",
+                "role": "other", "passage_id": "doc_01:1",
+                "automatic_discharge_evidence": {
+                    "senior_consulted_passage_id": "doc_01:1",
+                    "risk_informed_or_dissuaded_passage_id": "doc_01:1",
+                    "form_signed_passage_id": "",
+                },
+                "automatic_discharge_event_id": "auto_e1", "automatic_discharge_event_status": "active",
+            },
+            {
+                "local_doc_id": "doc_02", "discharge_context": "automatic", "opinion": "patient_request",
+                "role": "other", "passage_id": "doc_02:1",
+                "automatic_discharge_evidence": {
+                    "senior_consulted_passage_id": "",
+                    "risk_informed_or_dissuaded_passage_id": "",
+                    "form_signed_passage_id": "doc_02:1",
+                },
+                "automatic_discharge_event_id": "auto_e2", "automatic_discharge_event_status": "active",
+            },
+        ],
+        "non_compliant", "requirement_violated",
+    ),
+    (
+        "10-revoked-then-reapplied-no-stitch",
+        [
+            {"document_id": "ad-10a", "record_time": "2026-07-02 16:00:00",
+             "record_content": "家属提出自动出院，请示上级医师并告知风险，后家属撤回自动出院申请。"},
+            {"document_id": "ad-10b", "record_time": "2026-07-03 09:00:00",
+             "record_content": "家属再次要求自动出院，签署告知书离院。"},
+        ],
+        [
+            {
+                "local_doc_id": "doc_01", "discharge_context": "automatic", "opinion": "denied",
+                "role": "other", "passage_id": "doc_01:1",
+                "automatic_discharge_evidence": {
+                    "senior_consulted_passage_id": "doc_01:1",
+                    "risk_informed_or_dissuaded_passage_id": "doc_01:1",
+                    "form_signed_passage_id": "",
+                },
+                "automatic_discharge_event_id": "auto_prev", "automatic_discharge_event_status": "revoked",
+            },
+            {
+                "local_doc_id": "doc_02", "discharge_context": "automatic", "opinion": "patient_request",
+                "role": "other", "passage_id": "doc_02:1",
+                "automatic_discharge_evidence": {
+                    "senior_consulted_passage_id": "",
+                    "risk_informed_or_dissuaded_passage_id": "",
+                    "form_signed_passage_id": "doc_02:1",
+                },
+                "automatic_discharge_event_id": "auto_new", "automatic_discharge_event_status": "active",
+            },
+        ],
+        "non_compliant", "requirement_violated",
+    ),
+    (
+        "11-unknown-mixed-assertion",
+        [
+            {"document_id": "ad-11a", "record_time": "2026-07-02 16:00:00",
+             "record_content": "患者病情稳定，继续观察。"},
+            {"document_id": "ad-11b", "record_time": "2026-07-03 09:00:00",
+             "record_content": "家属提及可能自动出院，具体手续记录不清。"},
+        ],
+        [
+            {"local_doc_id": "doc_01", "opinion": "not_found", "role": "unknown", "passage_id": ""},
+            {"local_doc_id": "doc_02", "discharge_context": "automatic", "opinion": "unknown", "role": "unknown", "passage_id": "",
+             "automatic_discharge_evidence": {
+                 "senior_consulted_passage_id": "", "risk_informed_or_dissuaded_passage_id": "", "form_signed_passage_id": "",
+             }},
+        ],
+        "data_gap", "positive_assertion_not_explicit",
+    ),
+])
+async def test_automatic_discharge_r4_1_protection_matrix(
+    case_id, docs, responses, expected_status, expected_reason,
+):
+    """覆盖任务书第四节自动出院核心保护矩阵（条目 1-5、8-11）。"""
+    from test_medqc_747_p0_fix_01_r4_option_c_068 import (
+        _ScriptedLLM, _r4_payload, _run_068_formal_pipeline,
+    )
+
+    canonical, _ = await _run_068_formal_pipeline(
+        {"daily_course_record": docs},
+        _ScriptedLLM([_r4_payload(*responses)]),
+        mode="pdf_verified",
+    )
+    assert canonical["status"] == expected_status, f"{case_id}: {canonical}"
+    assert canonical["reason_code"] == expected_reason, f"{case_id}: {canonical}"
+
+
+@pytest.mark.asyncio
+async def test_automatic_discharge_r4_1_protection_matrix_technical_guards():
+    """覆盖任务书第四节条目 6（缺证据对象）、7（引文无法定位）、12（模型异常/格式错误）。"""
+    from test_medqc_747_p0_fix_01_r4_option_c_068 import (
+        _ScriptedLLM, _r4_payload, _run_068_formal_pipeline,
+    )
+
+    rows = {
+        "daily_course_record": [{
+            "document_id": "ad-tech-1", "record_time": "2026-07-03 10:00:00",
+            "record_content": "家属要求自动出院，请示主治医师并签字离院。",
+        }]
+    }
+    # 6. 缺少 automatic_discharge_evidence 对象
+    missing_obj = _r4_payload({
+        "local_doc_id": "doc_01", "discharge_context": "automatic",
+        "opinion": "automatic_discharge", "role": "senior", "passage_id": "doc_01:1",
+    })
+    del missing_obj["items"][0]["automatic_discharge_evidence"]
+    c6, _ = await _run_068_formal_pipeline(
+        rows, _ScriptedLLM([missing_obj, missing_obj]),
+        mode="pdf_verified",
+    )
+    assert c6["status"] == "technical_error" and c6["reason_code"] == "model_invalid_output"
+
+    # 7. 原文引文无法定位（越界 passage_id）
+    bad_ref = _r4_payload({
+        "local_doc_id": "doc_01", "discharge_context": "automatic",
+        "opinion": "automatic_discharge", "role": "senior", "passage_id": "doc_01:1",
+        "automatic_discharge_evidence": {
+            "senior_consulted_passage_id": "doc_01:9",
+            "risk_informed_or_dissuaded_passage_id": "doc_01:1",
+            "form_signed_passage_id": "doc_01:1",
+        },
+        "automatic_discharge_event_id": "auto_1", "automatic_discharge_event_status": "active",
+    })
+    c7, _ = await _run_068_formal_pipeline(
+        rows, _ScriptedLLM([bad_ref, bad_ref]),
+        mode="pdf_verified",
+    )
+    assert c7["status"] == "technical_error" and c7["reason_code"] == "model_invalid_output"
+
+    # 12a. 模型超时异常
+    c12a, _ = await _run_068_formal_pipeline(
+        rows, _ScriptedLLM([TimeoutError("llm timeout")]),
+        mode="pdf_verified",
+    )
+    assert c12a["status"] == "technical_error"
+
+    # 12b. 模型返回非法 JSON 格式
+    c12b, _ = await _run_068_formal_pipeline(
+        rows, _ScriptedLLM(["{invalid-json", "{invalid-json"]),
+        mode="pdf_verified",
+    )
+    assert c12b["status"] == "technical_error" and c12b["reason_code"] == "model_invalid_output"
 
 
 @pytest.mark.asyncio

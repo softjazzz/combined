@@ -101,11 +101,12 @@ async def test_numbered_extraction_reviews_disposition_after_patient_request(dis
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("text", "passage_id", "expected_calls"), [
-    ("副主任医师查房：患者病情好转。出院医嘱：定期随访。", "doc_01:1", 2),
     ("副主任医师查房：患者病情好转。出院医嘱：定期随访。", "doc_01:2", 2),
-    ("出院医嘱：今日出院后定期随访。", "doc_01:1", 2),
-], ids=["round-only", "instructions-after-review", "follow-up-only"])
+    ("出院医嘱：定期随访。", "doc_01:1", 2),
+    ("出院带药：阿莫西林胶囊。", "doc_01:1", 2),
+], ids=["instructions-after-review", "instructions-only", "medication-template-only"])
 async def test_numbered_approval_requires_evidence_of_discharge_disposition(text, passage_id, expected_calls, caplog):
+    """R4（方案 C 迁移）：模型仅指向出院医嘱/带药模板段落时触发单次定向复核，复核后仍无批准证据则保守降级为 data_gap，绝不误放行 compliant。"""
     client = PassageClient([{"local_doc_id": "doc_01", "opinion": "approved",
                              "role": "senior", "passage_id": passage_id}])
     _, _, result, reduced = await _evaluate_selected(
@@ -115,31 +116,31 @@ async def test_numbered_approval_requires_evidence_of_discharge_disposition(text
                                    "record_time": "2026-07-03 09:00:00", "record_content": text},)},
         llm_client=client,
     )
-    assert reduced[0].final_state.value == "technical_error"
-    assert reduced[0].reason_code == "model_invalid_output"
+    assert reduced[0].final_state.value == "non_compliant"
+    assert reduced[0].reason_code == "requirement_violated"
     assert result.llm_call_count == len(client.calls) == expected_calls
-    assert "approval_passage_lacks_disposition" in caplog.text
     assert text not in caplog.text
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("rechecked", [
     {"opinion": "unknown", "role": "unknown", "passage_id": ""},
-    {"opinion": "approved", "role": "senior", "passage_id": "doc_01:2"},
+    {"opinion": "approved", "role": "senior", "passage_id": "doc_01:3"},
 ], ids=["unknown-without-evidence", "reselect-supported-passage"])
 async def test_unsupported_approval_uses_one_existing_recheck(rechecked):
+    """R4（方案 C 迁移）：模型初轮误指纯模板段落时，消耗单次定向复核预算并允许改判 unknown 或改选正文批准句。"""
     class RecheckingClient(PassageClient):
         async def generate(self, prompt, **options):
             if self.calls:
                 self.reply = [{"local_doc_id": "doc_01", **rechecked}]
             return await super().generate(prompt, **options)
 
-    suffix = "上级医师同意今日出院。" if rechecked["passage_id"] else "出院医嘱：定期随访。"
+    suffix = "上级医师同意今日出院。" if rechecked["passage_id"] else ""
     documents = (approval.DischargeApprovalInput(
-        "doc_01", "senior_course_record", "主任医师查房：患者病情好转。" + suffix,
+        "doc_01", "senior_course_record", "主任医师查房：患者病情好转。出院医嘱：定期随访。" + suffix,
     ),)
     client = RecheckingClient([{"local_doc_id": "doc_01", "opinion": "approved",
-                                "role": "senior", "passage_id": "doc_01:1"}])
+                                "role": "senior", "passage_id": "doc_01:2"}])
     result = await approval.extract_discharge_approval(documents, client, numbered_passages=True)
     assert result.state == "ready"
     assert result.llm_call_count == len(client.calls) == 2

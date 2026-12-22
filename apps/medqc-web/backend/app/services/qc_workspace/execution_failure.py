@@ -120,8 +120,17 @@ _ALLOWED_MODEL_DIAG_VALIDATION_CODES = frozenset(
         "rescue_field_coverage_incomplete",
         "rescue_atom_unverifiable",
         "json_decode_error",
+        # 公共细粒度模型响应/证据/修复诊断码（P0-3）
+        "empty_response",
+        "schema_mismatch",
+        "evidence_grounding_failed",
+        "quote_boundary_invalid",
+        "regex_semantic_conflict",
+        "format_repair_failed",
+        "semantic_unresolved",
     }
 )
+_ALLOWED_MODEL_DIAG_EXECUTOR_TYPES = frozenset({"llm", "hybrid", "program"})
 _ALLOWED_MODEL_DIAG_FINISH_REASONS = frozenset(
     {"stop", "length", "content_filter", "tool_calls", "function_call", "end_turn", "max_tokens", "unknown"}
 )
@@ -481,6 +490,16 @@ def sanitize_model_failure_diagnostics(
             safe_codes.append(cleaned)
         if safe_codes:
             result["validation_codes"] = safe_codes
+    if "executor_type" in raw and raw["executor_type"] is not None:
+        raw_exec = raw["executor_type"]
+        if not isinstance(raw_exec, str) or raw_exec.strip().lower() not in _ALLOWED_MODEL_DIAG_EXECUTOR_TYPES:
+            return None
+        result["executor_type"] = raw_exec.strip().lower()
+    for bool_key in ("retry_triggered", "response_truncated", "evidence_verified"):
+        if bool_key in raw and raw[bool_key] is not None:
+            if type(raw[bool_key]) is not bool:
+                return None
+            result[bool_key] = raw[bool_key]
     return result
 
 
@@ -522,6 +541,10 @@ def build_model_failure_diagnostics(
     completion_tokens: Optional[int] = None,
     http_status: Optional[int] = None,
     validation_codes: Optional[Sequence[str]] = None,
+    executor_type: Optional[str] = None,
+    retry_triggered: Optional[bool] = None,
+    response_truncated: Optional[bool] = None,
+    evidence_verified: Optional[bool] = None,
 ) -> Optional[Dict[str, Any]]:
     """构造并即时执行闭合白名单脱敏，确保执行器侧只产出最小受控诊断对象。"""
     payload: Dict[str, Any] = {
@@ -545,6 +568,14 @@ def build_model_failure_diagnostics(
         ][:16]
         if cleaned:
             payload["validation_codes"] = cleaned
+    if isinstance(executor_type, str) and executor_type.strip().lower() in _ALLOWED_MODEL_DIAG_EXECUTOR_TYPES:
+        payload["executor_type"] = executor_type.strip().lower()
+    if type(retry_triggered) is bool:
+        payload["retry_triggered"] = retry_triggered
+    if type(response_truncated) is bool:
+        payload["response_truncated"] = response_truncated
+    if type(evidence_verified) is bool:
+        payload["evidence_verified"] = evidence_verified
     return sanitize_model_failure_diagnostics(payload, expected_rule_id=rule_id)
 
 

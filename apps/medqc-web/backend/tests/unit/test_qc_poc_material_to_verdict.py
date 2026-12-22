@@ -241,9 +241,80 @@ async def test_semantic(case):
         states = {"C03": {GAP}, "C07": {GAP}, "C09": {ERR}}
         assert result[APPROVE]["status"] in states.get(case, {OK}), actual
     if case == "C03":
-        assert result[APPROVE]["reason_code"] == "positive_assertion_not_explicit", actual
+        # cdm-auto-v1 模式下模型已确定性判为 conditional（非 unknown），但病程来源覆盖未获证明，
+        # 按 R4/R4.1 正式优先级归因为 source_readiness_unproven；非自动取材无副本对照保持 positive_assertion_not_explicit。
+        assert result[APPROVE]["reason_code"] == "source_readiness_unproven", actual
+        assert legacy[APPROVE]["reason_code"] == "positive_assertion_not_explicit", legacy[APPROVE]
     if case == "C04":
         assert len(client.prompts) >= 2
+
+
+async def test_068_reason_code_distinguishes_semantic_insufficiency_from_unproven_coverage():
+    """显式区分两类 068 待核原因：来源完整但语义证据不足 vs 来源完整性不足无法安全判断缺失。"""
+    # 1) 来源完整（cdm-auto-v1 正向发布覆盖完整）但模型返回 unknown（语义证据不足）-> positive_assertion_not_explicit
+    rows_complete = course_rows("C03")
+    rows_complete["senior_course_record"] = []
+    complete_scopes = {
+        "daily_course_record": {
+            "protocol": "cdm-auto-v1", "status": "available", "coverage": "complete",
+            "can_judge_clinical_absence": True, "publication": "verified",
+            "publication_metadata_status": "metadata_available", "row_count": 1,
+        },
+        "senior_course_record": {
+            "protocol": "cdm-auto-v1", "status": "empty", "coverage": "complete",
+            "can_judge_clinical_absence": True, "publication": "verified",
+            "publication_metadata_status": "metadata_available", "row_count": 0,
+        },
+    }
+
+    def read_complete(**params):
+        k = params["source_key"]
+        docs = rows_complete.get(k, [])
+        scope = complete_scopes.get(k, _unknown_scope(status="available" if docs else "empty_unconfirmed", row_count=len(docs)))
+        return SnapshotSourceRows.create(
+            source_key=k, rows=tuple(docs), truncated=False, limit_rows=200, material_scope=scope,
+        )
+
+    ctx_complete = {
+        "tables": {
+            "daily_course_record": list(rows_complete["daily_course_record"]),
+            "senior_course_record": [],
+        },
+        "automatic_material": {
+            "protocol": "cdm-auto-v1",
+            "publication": {"status": "metadata_available", "rows": {}},
+            "sources": complete_scopes,
+        },
+    }
+    unknown_client = _Client(_item("doc_01", opinion="unknown", quote=""))
+    with material_review(), case_material_snapshot.activate(ctx_complete):
+        session = build_luxian_0609_evidence_read_session(
+            selected_rule_ids=(APPROVE,), institute_id="I", patient_id="P", visit_id="V",
+            source_schema="cdm", created_at="2026-06-05T12:00:00+08:00",
+            evaluation_as_of_date="2026-06-05", evaluation_horizon_policy="frozen_task_date",
+            row_reader=read_complete,
+        )
+        output = await execute_luxian_0609_native_extended_document_rules(
+            rule_ids=(APPROVE,), decision_rule_ids=(APPROVE,),
+            evidence_snapshot=session.snapshot, evidence_materials=session.materials,
+            llm_client=unknown_client,
+        )
+        reduced = bind_and_reduce_luxian_0609_rule_decisions(
+            decisions=output.decisions, expected_rule_ids=(APPROVE,),
+            snapshot=session.snapshot, evidence_materials=session.materials,
+        )
+        res_complete = aggregate_luxian_0609_results(
+            wrapper_rules=[{"rule_id": APPROVE, "rule_code": APPROVE, "name": APPROVE}],
+            execution_results=[], reduced_decisions=reduced, delivery_mode=CANONICAL_RESULT_DELIVERY_MODE,
+            customer_display_facts=output.customer_display_facts,
+            audit_context={"evidence_snapshot": session.snapshot, "evidence_materials": session.materials},
+        )[0]
+    assert (res_complete["status"], res_complete["reason_code"]) == (GAP, "positive_assertion_not_explicit")
+
+    # 2) 来源完整性不足（cdm-auto-v1 覆盖未知）且模型已确定性排除批准（not_found）-> source_readiness_unproven
+    not_found_client = _Client(_item("doc_01", opinion="not_found", quote=""))
+    res_unproven = (await exercise((APPROVE,), course_rows("C03"), not_found_client))[APPROVE]
+    assert (res_unproven["status"], res_unproven["reason_code"]) == (GAP, "source_readiness_unproven")
 
 
 def imaging_rows():
