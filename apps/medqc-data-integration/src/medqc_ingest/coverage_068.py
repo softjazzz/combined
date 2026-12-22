@@ -2,11 +2,13 @@
 
 import hashlib
 import json
+import os
 from contextlib import closing, contextmanager
 from datetime import datetime, time, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from .config import PassfilePostgresSettings, PostgresSettings
 from .control.accepted import AcceptedManualCatalog
 from .delivery import VersionedPublishService, contract_identity
 from .domain import RunMode, build_records, project_record
@@ -29,24 +31,49 @@ def digest(value):
     ).hexdigest()
 
 
+def _isolated(settings, prefixes):
+    # 只使用仓库支持的冻结配置。拒绝 libpq 从环境变量另选地址或服务。
+    if (
+        type(settings) not in (PostgresSettings, PassfilePostgresSettings)
+        or settings.host != "127.0.0.1"
+        or settings.port != 62996
+        or not isinstance(settings.database, str)
+        or not settings.database.startswith(prefixes)
+        or os.environ.get("PGHOSTADDR")
+        or os.environ.get("PGSERVICE")
+    ):
+        raise ValueError("isolated_only")
+
+
+def _pair(settings):
+    # 固定两侧对象，预检后不再读取调用者的可变列表。
+    ingest, cdm = settings[0], settings[1]
+    _isolated(ingest, "delivery_ingest_")
+    _isolated(cdm, "delivery_cdm_")
+    return ingest, cdm
+
+
 def connect(settings):
     import psycopg2
 
-    args = settings.connection_kwargs()
-    if (
-        args.get("host") != "127.0.0.1"
-        or args.get("port") != 62996
-        or not str(args["dbname"]).startswith(("delivery_ingest_", "delivery_cdm_"))
-    ):
-        raise ValueError("isolated_only")
-    c = psycopg2.connect(**args)
-    with c.cursor() as q:
-        q.execute("select current_setting('cluster_name')")
-        if q.fetchone()[0] != "delivery_synthetic":
-            c.close()
-            raise ValueError("wrong_cluster")
-        q.execute("set time zone 'Asia/Shanghai'")
-    return c
+    _isolated(settings, ("delivery_ingest_", "delivery_cdm_"))
+    c = psycopg2.connect(**settings.connection_kwargs())
+    try:
+        with c.cursor() as q:
+            q.execute(
+                "select current_setting('cluster_name'), current_database(), "
+                "host(inet_server_addr()), inet_server_port()"
+            )
+            cluster, database, host, port = q.fetchone()
+            if cluster != "delivery_synthetic":
+                raise ValueError("wrong_cluster")
+            if (database, host, port) != (settings.database, settings.host, settings.port):
+                raise ValueError("isolated_only")
+            q.execute("set time zone 'Asia/Shanghai'")
+        return c
+    except BaseException:
+        c.close()
+        raise
 
 
 class ClosedSource:
@@ -79,9 +106,10 @@ class ClosedSource:
 
 def collect(settings, day, observations=None):
     """读独立封闭源的登记范围及行。只对这个实验合同认定全集。"""
+    ingest, cdm = _pair(settings)
     specs = AcceptedManualCatalog(projection_revision=REV).get("accepted_manual").specs
     result = {} if observations is None else observations
-    with closing(connect(settings[1])) as db, db.cursor() as c:
+    with closing(connect(ingest)), closing(connect(cdm)) as db, db.cursor() as c:
         c.execute("select source, snapshot from proof_input.closed_source")
         snapshots = dict(c.fetchall())
     for src in (*WEB, CLIN):
@@ -96,11 +124,11 @@ def collect(settings, day, observations=None):
         spec = specs[src]
         adapter = ClosedSource(spec, snap["records"], day)
         r = ExtractService(
-            lambda adapter=adapter: adapter, PostgresIngestRepository(settings[0]), 23
+            lambda adapter=adapter: adapter, PostgresIngestRepository(ingest), 23
         ).run(spec, day, RunMode.REPLAY, *bounds(day, 0))
         result[src] = (r.batch_id, adapter.ended, digest(snap), 0)
         outcome = VersionedPublishService(
-            PostgresIngestRepository(settings[0]), PostgresCdmRepository(settings[1]), revision=REV
+            PostgresIngestRepository(ingest), PostgresCdmRepository(cdm), revision=REV
         ).run(spec, source_date=datetime.fromisoformat(day).date(), batch_ids=[r.batch_id])
         result[src] = (r.batch_id, adapter.ended, digest(snap), outcome.written)
     return result
@@ -586,10 +614,11 @@ def verify_digest(payload, expected):
 @contextmanager
 def issue(settings, day, batches, run_id):
     """仅供独立验收三库。持有两侧只读窗口时消费，任一事务结束即失效。"""
+    ingest, cdm = _pair(settings)
     with (
-        closing(connect(settings[0])) as ing,
-        closing(connect(settings[1])) as target,
-        closing(connect(settings[1])) as writer,
+        closing(connect(ingest)) as ing,
+        closing(connect(cdm)) as target,
+        closing(connect(cdm)) as writer,
         ing.cursor() as i,
         target.cursor() as c,
         writer.cursor() as w,
