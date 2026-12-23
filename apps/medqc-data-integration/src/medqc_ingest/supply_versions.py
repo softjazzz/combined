@@ -163,6 +163,77 @@ def order_conflict(
     return None
 
 
+# 两个接口都没有源修订号。只比较同名、可比的源钟，不能用事件时间或到达次序破平。
+DUAL_CLOCK = {"web.labtest_master": "labtest_result_status", "web.anesthesia_record": "document_status"}
+_CLOCKS = ("last_modified_datetime", "update_time")
+_STAMP = re.compile(
+    r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d{1,6})?"
+    r"(?:Z|[+-](?:(?:0\d|1[0-3]):?[0-5]\d|14:?00))?"
+)
+
+
+def supply_time(row, key):
+    value = denormalize(row.get(key))
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if isinstance(value, str) and not _STAMP.fullmatch(value.strip()):
+        raise IngestError(ErrorKind.KEY, "dual_invalid_time")
+    try:
+        result = _clock(row, key)
+    except (IngestError, OverflowError, ValueError):
+        raise IngestError(ErrorKind.KEY, "dual_invalid_time") from None
+    if result is None or not 1900 <= result.year <= 2100:
+        raise IngestError(ErrorKind.KEY, "dual_invalid_time")
+    return result
+
+
+def dual_reason(interface, old, new):
+    try:
+        after = [supply_time(new, k) for k in _CLOCKS]
+        if old is None:
+            return None
+        before = [supply_time(old, k) for k in _CLOCKS]
+    except IngestError as exc:
+        return exc.location
+    if old == new:
+        return None
+    pairs = [(a, b) for a, b in zip(before, after) if a is not None and b is not None]
+    if not pairs or any(a is not None and b is None for a, b in zip(before, after)):
+        return "dual_clock_missing"
+    ahead = any(b > a for a, b in pairs)
+    if any(b < a for a, b in pairs):
+        return "dual_clock_conflict" if ahead else "dual_older"
+    if not ahead:
+        return "dual_same_clock"
+    status = DUAL_CLOCK[interface]
+    # 没有正式状态变迁合同，不自动接受状态切换或终态改写。
+    if old.get(status) != new.get(status) or _status(old.get(status)) in _TERMINAL:
+        return "dual_status"
+    for key, value in old.items():
+        if _status(value) not in (None, "") and _status(new.get(key)) in (None, ""):
+            return "dual_clear"
+    return None
+
+
+def _dual_sql(table, columns):
+    status = DUAL_CLOCK["web." + table]
+    if not {*_CLOCKS, status} <= set(columns) or not all(
+        re.fullmatch("[a-z][a-z0-9_]*", k) for k in columns
+    ):
+        raise IngestError(ErrorKind.PUBLISH_CONTRACT, "supply_column")
+    # 固定字符常量，避免在每列重复解析 chr 拼接表达式。
+    pad = "'" + _STATUS_PADDING + "'"
+    advance = " OR ".join(f"EXCLUDED.{k}>cdm_row.{k}" for k in _CLOCKS)
+    terms = [f"({advance})", f"cdm_row.{status} IS NOT DISTINCT FROM EXCLUDED.{status}",
+             f"coalesce(btrim(cdm_row.{status},{pad}), '') NOT IN {_TERMINAL}"]
+    for k in _CLOCKS:
+        terms.append(f"(cdm_row.{k} IS NULL OR EXCLUDED.{k}>=cdm_row.{k})")
+    for k in columns:
+        terms.append(f"(NULLIF(btrim(cdm_row.{k}::text,{pad}),'') IS NULL OR "
+                     f"NULLIF(btrim(EXCLUDED.{k}::text,{pad}),'') IS NOT NULL)")
+    return " AND ".join(terms)
+
+
 def check_change(interface: str, old: Mapping[str, Any], new: Mapping[str, Any]) -> None:
     if "source_revision" in new and "source_revision" not in old:
         # 升级首版只能在原载荷逐列相同的前提下追加字段，不猜测旧版本顺序。
@@ -177,6 +248,9 @@ def check_change(interface: str, old: Mapping[str, Any], new: Mapping[str, Any])
             raise IngestError(ErrorKind.KEY, "registration_event_changed")
         if revision(new.get("source_revision")) <= revision(old.get("source_revision")):
             raise IngestError(ErrorKind.KEY, "supply_version_not_newer")
+    elif interface in DUAL_CLOCK:
+        if reason := dual_reason(interface, old, new):
+            raise IngestError(ErrorKind.KEY, reason)
     elif interface == "web.exam_item_report":
         from medqc_ingest.exam_duplicates import ALLOWED_VARIATIONS
 
@@ -190,6 +264,8 @@ def check_change(interface: str, old: Mapping[str, Any], new: Mapping[str, Any])
 
 
 def target_guard(table: str, columns: tuple[str, ...]) -> str:
+    if "web." + table in DUAL_CLOCK and "source_revision" not in columns:
+        return _dual_sql(table, columns)
     if table == "surgery_safecheck_record" and "surgeon_statement" in columns:
         from medqc_ingest.safecheck import FIELDS
 

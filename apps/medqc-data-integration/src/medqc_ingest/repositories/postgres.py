@@ -26,7 +26,7 @@ from medqc_ingest.domain import (
 from medqc_ingest.exam_duplicates import POLICY, ExamSelection
 from medqc_ingest.inspection import SnapshotRecord
 from medqc_ingest.profiling import ProfileSnapshotRow
-from medqc_ingest.supply_versions import ORDERS, check_change, order_conflict, target_guard
+from medqc_ingest.supply_versions import DUAL_CLOCK, ORDERS, check_change, order_conflict, target_guard
 
 
 def _psycopg() -> Any:
@@ -277,7 +277,8 @@ class PostgresIngestRepository:
         try:
             hashes = [record.source_key_hash for record in records]
             with self._data.cursor() as cursor:
-                guarded = self.review_enabled or interface in ORDERS or safecheck
+                dual = interface in DUAL_CLOCK and "source_revision" not in records[0].payload
+                guarded = dual or self.review_enabled or interface in ORDERS or safecheck
                 lock_orders = " FOR UPDATE" if guarded else ""
                 cursor.execute(
                     "SELECT source_key_hash,row_hash,schema_hash,source_window_start "
@@ -308,7 +309,16 @@ class PostgresIngestRepository:
                     )
                     incoming = {r.source_key_hash:r.payload for r in records}
                     for key, previous_payload, previous_window in cursor.fetchall():
-                        if safecheck:
+                        if dual:
+                            if existing[key][1] != schema_hash:
+                                raise IngestError(ErrorKind.SCHEMA, "dual_schema")
+                            try:
+                                check_change(interface, previous_payload, incoming[key])
+                            except IngestError as exc:
+                                if exc.kind != ErrorKind.KEY or not exc.location.startswith("dual_"):
+                                    raise
+                                held[key] = exc.location
+                        elif safecheck:
                             from medqc_ingest.safecheck import check_update
 
                             if existing[key][1] != schema_hash:
@@ -357,7 +367,7 @@ class PostgresIngestRepository:
                 for record in records:
                     if record.source_key_hash in held:
                         reason = held[record.source_key_hash]
-                        if self.review_enabled or safecheck:
+                        if dual or self.review_enabled or safecheck:
                             self.record_review(batch_id, interface, record.source_key_hash,
                                                record.row_hash, reason, 1)
                             counts["review_keys"] = counts.get("review_keys", 0) + 1

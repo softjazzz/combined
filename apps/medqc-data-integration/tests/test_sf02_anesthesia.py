@@ -50,6 +50,10 @@ def test_anesthesia(databases, monkeypatch):  # noqa: F811
         amended = []
         for row in rows:
             vals = list(row)
+            # 让 B 是可入 Raw 的真实较新修订，确保删除回执反例仍走到目标归属检查。
+            stamp = "2026-11-03 01:00:00" if vals[columns.index("name")] == "B" else "2026-11-01 01:00:00"
+            for field in ("last_modified_datetime", "update_time"):
+                vals[columns.index(field)] = stamp
             vals[columns.index("anesthesia_method")] = (
                 "  合成原值 " + vals[columns.index("patient_id")] + " "
             )

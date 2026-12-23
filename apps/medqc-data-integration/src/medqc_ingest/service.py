@@ -33,7 +33,7 @@ from medqc_ingest.ports import (
     PublishAuditRepository,
     SourceAdapter,
 )
-from medqc_ingest.supply_versions import ORDER_REVIEWS, REVIEW_INTERFACES
+from medqc_ingest.supply_versions import DUAL_CLOCK, ORDER_REVIEWS, REVIEW_INTERFACES, dual_reason
 
 
 @dataclass(frozen=True)
@@ -60,11 +60,18 @@ def _partition(observations, exam, repository, batch_id, interface, counts):
     selected = []
     for key, group in observations.groups.items():
         total = observations.counts[key]
-        if total == 1:
+        if interface in DUAL_CLOCK and len(group) == 1:
+            ordinal, record = next(iter(group.values()))
+            reason = dual_reason(interface, None, record.payload)
+            if not reason:
+                selected.append(ExamSelection(ordinal, record, total))
+                continue
+        elif total == 1:
             ordinal, record = next(iter(group.values()))
             selected.append(ExamSelection(ordinal, record, 1))
             continue
-        reason = "duplicate_key"
+        else:
+            reason = "duplicate_key"
         if exam:
             one = ExamObservations()
             one.groups[key], one.counts[key] = group, total
@@ -152,6 +159,8 @@ class ExtractService:
                     or (mode is RunMode.DRY and self._preview_review)
                 )
             )
+            dual = spec.name in DUAL_CLOCK and "source_revision" not in spec.source_columns
+            split = split or dual
             exam = spec.name == EXAM_INTERFACE
             observations = ExamObservations() if exam or split else None
             if (exam and observations is not None and repository is not None
@@ -303,7 +312,7 @@ class ExtractService:
             if repository is not None and batch_id is not None:
                 # 日批按日期回放；连续增量遇待核保留原窗口，不能跳过未解决的键。
                 if mode.advances_checkpoint and not (
-                    spec.name == "web.surgery_safecheck_record" and counts.get("review_rows")
+                    (dual or spec.name == "web.surgery_safecheck_record") and counts.get("review_rows")
                 ):
                     advanced = repository.advance_checkpoint(
                         spec.name, window_start, window_end, batch_id
