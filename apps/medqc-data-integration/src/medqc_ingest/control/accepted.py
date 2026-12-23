@@ -12,6 +12,7 @@ from typing import Any
 from medqc_ingest.control.models import ControlError
 from medqc_ingest.control.profiles import Profile, ProfileCatalog
 from medqc_ingest.domain import DerivedDocumentId, FieldMapping, InterfaceSpec, PublishSpec
+from medqc_ingest.safecheck import FIELDS, NAME, REVISION as SAFECHECK_REVISION
 
 PROFILE = "accepted_manual"
 CONTRACT_SHA = "dd8c921621f39febc62590278a9a0d053309bb68e1531ba5b5c413d7dc3d3ce8"
@@ -27,7 +28,7 @@ SUPPLY_OVERLAYS = {
     LAB_REVISION: ("web.labtest_master",),
     BOTH_REVISION: ("web.exam_item_report", "web.labtest_master"),
 }
-OVERLAY_REVISIONS = (DISCHARGE_TIME_REVISION, ANESTHESIA_REVISION, *SUPPLY_OVERLAYS)
+OVERLAY_REVISIONS = (DISCHARGE_TIME_REVISION, ANESTHESIA_REVISION, SAFECHECK_REVISION, *SUPPLY_OVERLAYS)
 DISCHARGE_TIME_CONTRACT_SHA = "8d5e6c419be9d76a1652cde3b6b94291d6892ba7ff90945608b773a3895231bd"
 INGEST = "medqc_remaining_ingest_20261102111152"
 CDM = "medqc_remaining_cdm_20261102111152"
@@ -89,6 +90,9 @@ class AcceptedManualCatalog(ProfileCatalog):
             mappings.insert(index + 1, overlay["add_mapping"])
             item["publish"]["required_columns"].append("discharge_time")
             item["evidence_version"] += ";projection:" + DISCHARGE_TIME_REVISION
+            safecheck = projection_revision == SAFECHECK_REVISION
+            if safecheck:
+                projection_revision = UNIFIED_REVISION
             if projection_revision in (ANESTHESIA_REVISION, UNIFIED_REVISION):
                 # 保留冻结的四十接口与出院时间投影，仅变更麻醉单的目标合同。
                 self.document["version"] += "+anesthesia-method-v1"
@@ -117,6 +121,17 @@ class AcceptedManualCatalog(ProfileCatalog):
                         pub["required_columns"].append(col)
                         pub["mappings"].append({"source": col, "target": col, "target_type": kind})
                     entry["evidence_version"] += ";projection:" + projection_revision
+            if safecheck:
+                projection_revision = SAFECHECK_REVISION
+                self.document["version"] = projection_revision
+                entry = next(x for x in self.document["interfaces"] if x["name"] == NAME)
+                pub = entry["publish"]
+                for col in FIELDS:
+                    if col not in entry["source_columns"] or col in pub["required_columns"]:
+                        raise ControlError("configuration_error", "safecheck_column", 503)
+                    pub["required_columns"].append(col)
+                    pub["mappings"].append({"source": col, "target": col, "target_type": "text"})
+                entry["evidence_version"] += ";projection:safecheck-v1"
         specs = {}
         for item in self.document["interfaces"]:
             p = item["publish"]

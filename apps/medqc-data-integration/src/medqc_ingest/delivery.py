@@ -182,6 +182,12 @@ class VersionedPublishService:
             from medqc_ingest.field_restore import fields_for
 
             extra = fields_for(spec.name, effective)
+            from medqc_ingest import safecheck
+
+            if spec.name == safecheck.NAME and "surgeon_statement" in effective.required_columns:
+                if self.revision != "discharge-time-v1:delivery-1":
+                    raise IngestError(ErrorKind.CONFIGURATION, "safecheck_incremental_only")
+                extra = safecheck.FIELDS
             anesthesia = (
                 spec.name == "web.anesthesia_record"
                 and "anesthesia_method" in effective.required_columns

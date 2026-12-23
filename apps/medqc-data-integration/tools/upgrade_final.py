@@ -8,6 +8,7 @@ from pathlib import Path
 from medqc_ingest.control.accepted import (
     DISCHARGE_TIME_REVISION,
     PROFILE,
+    SAFECHECK_REVISION,
     UNIFIED_REVISION,
     AcceptedManualCatalog,
 )
@@ -119,7 +120,7 @@ def queue(mapping, activation):
     return sha256_hex(canonical_json([mapping, activation]))
 
 
-def transition(ingest, cdm, *, apply=False):
+def transition(ingest, cdm, *, apply=False, safecheck=False):
     """两个外层事务由维护窗口调用方管理。先全量核验，后创建空增量路由。"""
     if apply:
         for q in (ingest, cdm):
@@ -137,7 +138,12 @@ def transition(ingest, cdm, *, apply=False):
     (source,) = ingest.fetchone()
     cdm.execute("SELECT epoch::text FROM sync_delivery.identity")
     (dest,) = cdm.fetchone()
-    old, new = specs(DISCHARGE_TIME_REVISION), specs(UNIFIED_REVISION)
+    if safecheck:
+        old, new = specs(UNIFIED_REVISION), specs(SAFECHECK_REVISION)
+        changed = ("web.surgery_safecheck_record",)
+    else:
+        old, new = specs(DISCHARGE_TIME_REVISION), specs(UNIFIED_REVISION)
+        changed = CHANGED
     require(old.keys() == new.keys() and len(old) == 40, "catalog")
     from medqc_ingest.record_lifecycle import record_contracts
 
@@ -159,7 +165,7 @@ def transition(ingest, cdm, *, apply=False):
 
         left, right = effective(old[name]), effective(new[name])
         a, b = [contract_identity(s, DELIVERY) for s in (left, right)]
-        require((a != b) == (name in CHANGED), "scope")
+        require((a != b) == (name in changed), "scope")
         cdm.execute(
             "SELECT source_epoch::text,mapping_hash,activation,bootstrap_required "
             "FROM sync_delivery.contract WHERE interface_name=%s",
@@ -167,7 +173,7 @@ def transition(ingest, cdm, *, apply=False):
         )
         row = cdm.fetchone()
         require(row and row[0] == source and not row[3], "epoch_or_bootstrap")
-        if name not in CHANGED:
+        if name not in changed:
             require(row[1] == a, "unchanged_mapping")
             continue
         require(row[1] in (a, b), "mapping_drift")
