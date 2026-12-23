@@ -185,14 +185,18 @@ def plan_state(content: str, sentences: tuple[str, ...], *, document: Mapping[st
         raise ValueError("invalid oncology plan")
 
     if state == "not_documented":
-        # 只核对已读全文中的内容缺项，不能由残篇、空栏目或无关句子推定计划缺失。
+        # #12 B（用户确认口径）：只要已读出院记录正文完整有效（未截断/非空模板），
+        # 即使结构化 discharge_order 字段为空，也不得将明确未记载计划的 not_documented 降级为 unknown。
         from .extended_document.discharge_documentation import discharge_narrative_issue
         from .positive_evidence_admission import has_substantive_clinical_content
 
+        has_complete_body = (
+            has_substantive_clinical_content(document.get("record_content"))
+            or has_substantive_clinical_content(document.get("treatment_course"))
+        )
+        if discharge_narrative_issue((document,)) or not has_complete_body:
+            return "unknown"
         advice = document.get("discharge_order")
-        if (discharge_narrative_issue((document,))
-                or not has_substantive_clinical_content(document.get("record_content"))
-                or not has_substantive_clinical_content(advice)
-                or not _quote_matches_discharge_order(resolved_quote, advice)):
+        if has_substantive_clinical_content(advice) and not _quote_matches_discharge_order(resolved_quote, advice):
             return "unknown"
     return state

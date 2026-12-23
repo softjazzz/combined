@@ -2812,14 +2812,8 @@ def _typed_terminal_outcome(
                     _clean(row.get("anesthesia_method")) in _LOCAL_ANESTHESIA_VALUES
                     for row in procedures
                 ):
-                    for row in procedures:
-                        labels = _ANESTHESIA_METHOD_LABEL_PATTERN.findall(_clean(row.get("record_content")))
-                        method, sep, _ = _clean(row.get("surgery_process")).partition("下")
-                        # 术程起首另列“某麻醉方式下”时，两处结构化信息必须一致。
-                        if sep and method.endswith(("麻", "麻醉")):
-                            labels.append(method)
-                        if any(label not in _LOCAL_ANESTHESIA_VALUES for label in labels):
-                            return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
+                    # 删除 _ANESTHESIA_METHOD_LABEL_PATTERN / partition("下") 正则预拦截；
+                    # 后续统一由 verify_anesthesia_method_semantics LLM 核验正文实际麻醉方式。
                     refs = _typed_document_refs(
                         materials=materials, snapshot=snapshot, source_key="surgery_record",
                     )
@@ -2836,7 +2830,10 @@ def _typed_terminal_outcome(
                 from .perioperative_trigger_absence import is_verified_non_local_anesthesia_absent
                 if is_verified_non_local_anesthesia_absent(snapshot, materials):
                     return _SurgeryDocumentOutcome(rule_id, "not_applicable", "performed_anesthesia_absent", "program")
-            if issue := surgery_document_issue(anesthetics, require_body=True):
+            from .surgery_applicability import surgery_document_issue_detail
+
+            issue, _detail_kind = surgery_document_issue_detail(anesthetics, require_body=True)
+            if issue:
                 return _SurgeryDocumentOutcome(rule_id, "data_gap", issue, "program")
             if len(procedures) == len(anesthetics) == 1:
                 procedure, record = procedures[0], anesthetics[0]
@@ -2884,9 +2881,11 @@ def _typed_terminal_outcome(
             return _SurgeryDocumentOutcome(
                 rule_id, "not_applicable", "local_anesthesia_exception", "program"
             )
-        if not anesthesia_method:
+        if not anesthesia_method and not (
+            rule_id == "LX0609-04-04-03" and anesthesia_trigger_source == "anesthesia_record"
+        ):
             return _SurgeryDocumentOutcome(
-                rule_id, "data_gap", "anesthesia_method_unavailable", "program"
+                rule_id, "data_gap", "anesthesia_method_unavailable", "program",
             )
 
     if rule_id in _ANESTHESIA_CONSENT_RULE_IDS:
@@ -3488,24 +3487,32 @@ def _typed_029_trigger_display_facts(*, performed_triggered: bool) -> dict[str, 
     }
 
 
-# 院方口径（2026-10-10）：纤维支气管镜下活检、内镜下息肉切除等自然腔道内镜操作不需要
-# 术前小结；腹腔镜、胸腔镜、关节镜等镜下手术仍按手术核对。
-_ENDOSCOPIC_PROCEDURE_PATTERN = re.compile(r"支气管镜|纤支镜|胃镜|肠镜|十二指肠镜|内镜|内窥镜")
-_SURGICAL_SCOPE_PATTERN = re.compile(r"腹腔镜|胸腔镜|关节镜|宫腔镜|膀胱镜|输尿管镜|椎间孔镜|鼻内镜|耳内镜")
+_SUPPLEMENT_NON_SURGERY_ENDOSCOPY_NAMES = frozenset({
+    "纤维支气管镜下肺活检",
+    "纤维支气管镜肺活检",
+    "支气管镜下肺活检",
+    "电子支气管镜下肺活检",
+})
 
 
 def _only_endoscopic_procedures(materials: Luxian0609EvidenceMaterialStore) -> bool:
+    """使用官方手术/操作目录（及精确诊断性内镜活检补充名录）判定纯非手术内镜操作，删除脆弱正则预拦截。"""
     try:
         rows = materials.rows("surgery_record")
     except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated, KeyError, ValueError):
         return False
-    return bool(rows) and all(
-        (name := _clean(row.get("surgery_name") or row.get("operation_name") or row.get("procedure_name")))
-        and _ENDOSCOPIC_PROCEDURE_PATTERN.search(name)
-        and not _SURGICAL_SCOPE_PATTERN.search(name)
-        and catalog_surgery_state(row) is not True
-        for row in rows
-    )
+    if not rows:
+        return False
+    for row in rows:
+        state = catalog_surgery_state(row)
+        if state is False:
+            continue
+        if state is True:
+            return False
+        name = _clean(row.get("surgery_name") or row.get("operation_name") or row.get("procedure_name"))
+        if name not in _SUPPLEMENT_NON_SURGERY_ENDOSCOPY_NAMES:
+            return False
+    return True
 
 
 def _typed_029_order_only_gate(
@@ -3552,6 +3559,35 @@ async def _typed_029_outcome(
         materials=materials,
         observed_material=observed,
     )
+    # #08 B：仅存在明确取消且未实施的手术医嘱时，区分：
+    # 1) 开具后立即撤销且未进入正式术前准备 -> not_applicable；
+    # 2) 已进入正式术前准备并达到书写义务时点后取消 -> 仍需核查术前小结；
+    # 3) 无法确定取消时间及准备阶段 -> data_gap（严禁自行发明“提前一天”硬期限）。
+    # 若同住院存在其他已实施手术，evaluate_cancelled_surgery_04_01_01_state 返回 None，绝不连带排除。
+    from .perioperative_trigger_absence import evaluate_cancelled_surgery_04_01_01_state
+
+    cancelled_029 = evaluate_cancelled_surgery_04_01_01_state(snapshot, materials)
+    if cancelled_029 is not None:
+        cancel_status, cancel_reason = cancelled_029
+        if cancel_status == "not_applicable":
+            return (
+                _SurgeryDocumentOutcome(
+                    "LX0609-04-01-01", "not_applicable", "performed_surgery_absent", "program",
+                    fact_refs=order_refs,
+                ),
+                0, 0, 0, 0, 0.0,
+            )
+        if cancel_status == "data_gap":
+            return (
+                _SurgeryDocumentOutcome(
+                    "LX0609-04-01-01", "data_gap", cancel_reason, "program",
+                    fact_refs=order_refs,
+                ),
+                0, 0, 0, 0, 0.0,
+            )
+        # cancel_status == "applicable"：已进入正式术前准备并达到书写义务时点，继续核查 presurg_summary
+        order_state = "applicable"
+
     # 术前小结的适用条件包括有效手术医嘱。只有医嘱时可确认已见小结，但不推断实施或缺陷。
     if observed and not performed_applicability.is_performed_surgery and order_state != "technical_error" and (
         order_state != "applicable" or performed_applicability.reason_code not in {"source_empty", "source_unavailable"}

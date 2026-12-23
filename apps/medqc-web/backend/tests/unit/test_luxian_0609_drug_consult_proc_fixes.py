@@ -466,7 +466,9 @@ async def test_03_01_05_pure_boilerplate_feedback_skips_followup_and_stays_non_c
         snapshot=session.snapshot,
         evidence_materials=session.materials,
     )[0]
-    assert client.calls == 2
+    # #14 B（MEDQC-611 确认口径）：会诊记录仅写“遵会诊意见执行”时仍须核实至出院前后续病程/查房有无具体书面落实
+    # （触发第 3 次后续核实调用），无合法具体书面落实时仍判 NON_COMPLIANT。
+    assert client.calls == 3
     assert reduced.final_state is CustomerFinalState.NON_COMPLIANT
 
 

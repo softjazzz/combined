@@ -489,7 +489,7 @@ def test_inspect_ordinary_discharge_refs_boundaries(
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_e2e_risk_warning_discharge_uses_single_fallback_llm_for_all_four_death_rules():
-    quote = "目前患者病情危重，随时有死亡可能，家属要求自动出院"
+    quote = "目前患者病情危重，随时有死亡可能，家属要求自动出院，请示上级医师及签《自动出院书》后办理出院"
     tables = {
         "inpat_registration": [{}],
         "admission_record": [
@@ -510,7 +510,7 @@ async def test_e2e_risk_warning_discharge_uses_single_fallback_llm_for_all_four_
                 "discharge_date": "2026-07-22",
                 "discharge_condition": "患者生命体征稳定，呈浅昏迷状态。",
                 "discharge_order": "院外继续治疗。随访方式：电话随访。",
-                "record_content": f"经积极治疗，{quote}，请示上级医师及签《自动出院书》后办理出院。",
+                "record_content": f"经积极治疗，{quote}。",
             }
         ],
     }

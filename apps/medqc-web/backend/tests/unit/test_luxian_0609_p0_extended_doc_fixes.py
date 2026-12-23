@@ -309,9 +309,14 @@ async def test_p0_1_unrelated_routine_course_does_not_mask_genuine_missing_handl
     }
     _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows)
     timing = finals["LX0609-06-04-01"]
-    assert (timing["status"], timing["reason_code"]) == ("data_gap", "source_empty")
-    assert [event["outcome"] for event in timing["customer_display_facts"]["event_results"]] == ["unhandled"]
+    # #05 B（MEDQC-611 确认口径）：覆盖已证且完全无危急值处置记录时，由 06-04-02 主责判 non_compliant，
+    # 06-04-01 关联免重扣判 not_applicable / eligibility_not_met（取代旧 data_gap / source_empty）。
+    assert (timing["status"], timing["reason_code"]) == ("not_applicable", "eligibility_not_met")
     assert finals["LX0609-06-04-02"]["status"] == "non_compliant"
+    assert [
+        event["outcome"]
+        for event in finals["LX0609-06-04-02"]["customer_display_facts"]["event_results"]
+    ] == ["unhandled"]
 
 
 @pytest.mark.asyncio

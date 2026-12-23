@@ -12,6 +12,19 @@ from ..course_row_material import course_row_has_material
 from .shared import _clean, _row_time
 
 
+_SIGNATURE_LINE_PATTERN = re.compile(
+    r"(?:医生|医师)签名\s*[:：]\s*"
+    r"(?:[\u4e00-\u9fff·]{1,6}\s*(?:(?:副主任|主任|主治|住院)?医师)?)?"
+    r"\s*"
+)
+
+
+def _has_signature_marker(row: Mapping[str, Any]) -> bool:
+    """确认正文确含签名栏/签名行（区分纯签名壳与纯标题无签名壳）。"""
+    body = _clean(row.get("record_content"))
+    return bool(body and _SIGNATURE_LINE_PATTERN.search("".join(body.split())))
+
+
 def _has_course_body(row: Mapping[str, Any]) -> bool:
     """只排除空正文、纯文书标题与签名行，不评价临床正文长短。"""
     body = _clean(row.get("record_content"))
@@ -120,6 +133,32 @@ def evaluate_predischarge_course_presence(
         return PredischargeCourseOutcome("data_gap", "semantic_extraction_unresolved")
 
     if not present and indexed_matched:
+        # 第八节.4（08-02-01）：确认完整窗口内仅有纯签名且无其他实质病程时判 non_compliant；
+        # 纯标题无签名空壳、纯空白内容或窗口覆盖未证实完整时，继续保留 data_gap 保护。
+        all_pure_signature_only = all(
+            bool(_clean(row.get("record_content")))
+            and _has_signature_marker(row)
+            and not _has_course_body(row)
+            and states.get((source, ordinal)) in {"absent", "empty", "template_only", None}
+            for source, ordinal, row in indexed_matched
+        )
+        matched_refs = [
+            {"source_type": source_key, "source_document_id": document_id}
+            for source_key, _, row in indexed_matched
+            if (document_id := _clean(row.get("document_id") or row.get("id")))
+        ]
+        if daily_scope_complete and all_pure_signature_only:
+            return PredischargeCourseOutcome(
+                "non_compliant",
+                "required_document_missing",
+                {
+                    "verification_kind": "predischarge_course_presence_check",
+                    "discharge_date": discharge_time.date().isoformat(),
+                    "checked_dates": sorted(item.isoformat() for item in valid_dates),
+                    "course_present": False,
+                    "source_document_refs": matched_refs,
+                },
+            )
         return PredischargeCourseOutcome(
             "data_gap",
             "required_field_missing",
@@ -128,11 +167,7 @@ def evaluate_predischarge_course_presence(
                 "discharge_date": discharge_time.date().isoformat(),
                 "checked_dates": sorted(item.isoformat() for item in valid_dates),
                 "missing_body_count": len(indexed_matched),
-                "source_document_refs": [
-                    {"source_type": source_key, "source_document_id": document_id}
-                    for source_key, _, row in indexed_matched
-                    if (document_id := _clean(row.get("document_id") or row.get("id")))
-                ],
+                "source_document_refs": matched_refs,
             },
         )
 

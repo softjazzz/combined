@@ -927,12 +927,13 @@ async def _execute_extended_document_group(
         # 本次住院存在，死亡/出院三类权威来源均已完整读取且无死亡事实。
         death_state = "absent"
     # 只看普通出院的正向凭据。死亡讨论可阻止错误排除，但不能充当死亡记录或死亡时刻。
+    # 四条死亡规则（04-02-06/08/09, 09-02-01）统一消费单一共享住院转归核验结果。
     death_rules = {"LX0609-09-02-01", "LX0609-04-02-06", "LX0609-04-02-08", "LX0609-04-02-09"}
     ordinary_refs: tuple[str, ...] = ()
     death_fallback_outcome = None
     if (
         material_review_active() and death_rules.intersection(selected)
-        and death_state == "absent" and not discussion_rows
+        and death_state in {"absent", "unknown"} and not death_rows and not discussion_rows
         and not (death_error or discussion_error or registration_error or discharge_error)
     ):
         from .affirmative_applicability_evidence import inspect_ordinary_discharge_refs
@@ -1853,13 +1854,35 @@ async def _execute_extended_document_group(
                     horizon_rows=effective_horizon_rows,
                     horizon_error=horizon_error,
                 )
+                def _death_discussion_absence_proven() -> bool:
+                    if not material_review_active():
+                        return evidence_materials.permits_absence("death_discussion")
+                    from .. import case_material_snapshot as _material
+                    from ..automatic_material_scope import bound_scope, source_scope_can_judge_absence_defect
+
+                    state = _material.current()
+                    if not state or "automatic_material" not in state:
+                        # 人工提交 PDF 副本可能未附死亡讨论记录，继续保留缺失保护。
+                        return False
+                    scope = bound_scope("death_discussion", evidence_materials)
+                    if not isinstance(scope, Mapping):
+                        return False
+                    pub = scope.get("publication")
+                    return (
+                        source_scope_can_judge_absence_defect(scope)
+                        and scope.get("coverage") == "complete"
+                        and scope.get("can_judge_clinical_absence") is True
+                        and isinstance(pub, str)
+                        and pub in {"verified", "receipt_verified"}
+                    )
+
                 if (
                     outcome.final_state == "non_compliant"
                     and outcome.reason_code == "required_document_missing"
                     and not discussion_rows
-                    and (material_review_active() or not evidence_materials.permits_absence("death_discussion"))
+                    and not _death_discussion_absence_proven()
                 ):
-                    # 死亡事实与评价窗已核实。仅能确认提交材料中未见讨论，不能指控医生漏写。
+                    # 死亡事实与评价窗已核实。来源覆盖未证实完整时不能指控医生漏写。
                     outcome = replace(
                         outcome,
                         final_state="data_gap",
@@ -1955,16 +1978,18 @@ async def _execute_extended_document_group(
                 continue
 
             if rule_id == "LX0609-10-01-01":
-                excluded_non_routine_indices: frozenset[int] = frozenset()
-                ambiguous_daily_candidates = collect_ambiguous_daily_course_candidates(
-                    physician_change_rows=physician_change_rows,
-                    nondrug_order_rows=nondrug_order_rows,
-                    daily_course_rows=daily_rows,
-                    daily_course_error=daily_error,
-                )
-                if ambiguous_daily_candidates and llm_client is not None:
-                    handoff_course_classification = await classify_non_routine_daily_courses(
-                        ambiguous_daily_candidates,
+                from ..material_review import source_coverage_proven
+                from .extended_document.physician_handoff_llm import extract_physician_takeover_events
+
+                llm_takeover_events: tuple[Mapping[str, Any], ...] = ()
+                if (
+                    not physician_change_rows
+                    and not daily_error
+                    and daily_rows
+                    and llm_client is not None
+                ):
+                    handoff_course_classification = await extract_physician_takeover_events(
+                        daily_rows,
                         llm_client=llm_client,
                     )
                     if handoff_course_classification.privacy_blocked:
@@ -1978,7 +2003,13 @@ async def _execute_extended_document_group(
                             )
                         )
                         continue
-                    excluded_non_routine_indices = handoff_course_classification.non_routine_indices
+                    llm_takeover_events = handoff_course_classification.takeover_change_rows
+                handoff_scope_complete = source_coverage_proven(
+                    evidence_materials, "handoff_record", "handover_record"
+                )
+                physician_change_scope_complete = source_coverage_proven(
+                    evidence_materials, "physician_change_event"
+                )
                 outcome = evaluate_physician_handoff(
                     physician_change_rows=physician_change_rows,
                     physician_change_error=physician_change_error,
@@ -1993,7 +2024,9 @@ async def _execute_extended_document_group(
                     handover_error=handover_error,
                     evaluation_horizon_datetime=antimicrobial_evaluation_horizon,
                     evaluation_horizon_error=antimicrobial_horizon_error or "",
-                    excluded_non_routine_indices=excluded_non_routine_indices,
+                    llm_takeover_events=llm_takeover_events,
+                    handoff_scope_complete=handoff_scope_complete,
+                    physician_change_scope_complete=physician_change_scope_complete,
                 )
                 if outcome.display_facts is not None:
                     display.append((rule_id, outcome.display_facts))
@@ -2006,30 +2039,6 @@ async def _execute_extended_document_group(
                     daily_course_rows=daily_rows,
                 )
                 stable_daily_refs: tuple[str, ...] = ()
-                if (
-                    outcome.final_state == "not_applicable"
-                    and outcome.reason_code == "trigger_absent_complete"
-                    and outcome.change_source_key == "daily_course_record"
-                    and material_review_active()
-                    and excluded_non_routine_indices
-                    and sample_has_stable_daily_signatures(
-                        evidence_materials,
-                        excluded_non_routine_indices=excluded_non_routine_indices,
-                    )
-                ):
-                    stable_rows = routine_daily_course_rows(
-                        daily_rows,
-                        excluded_non_routine_indices=excluded_non_routine_indices,
-                    )
-                    stable_binding = bind_consumed_continuity_document_rows(
-                        snapshot=evidence_snapshot,
-                        materials=evidence_materials,
-                        consumed_rows=tuple(
-                            ("daily_course_record", row) for row in stable_rows
-                        ),
-                    )
-                    if not stable_binding.binding_failed and stable_binding.document_refs:
-                        stable_daily_refs = stable_binding.document_refs
                 pending_handoff_refs: tuple[str, ...] = ()
                 if outcome.pending_change_rows and outcome.pending_binding_facts:
                     pending_facts = outcome.pending_binding_facts

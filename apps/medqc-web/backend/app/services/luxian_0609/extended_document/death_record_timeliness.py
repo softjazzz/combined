@@ -44,6 +44,55 @@ def _clock(value: Any) -> datetime | None:
     return _parse_datetime(value)
 
 
+_REVISION_OVERWRITE_STATUSES = frozenset({"修订", "已修订", "撤回", "已撤回", "撤销", "作废"})
+
+
+def _completion_clock_scheme_b(row: Mapping[str, Any]) -> tuple[datetime | None, str]:
+    """方案 B 文书完成时间：优先 record_time/record_datetime，缺失时支持有效 submit_datetime。
+
+    严禁使用 last_modified_datetime 替代首次提交时间；若存在明确修订覆写/撤回重提证据则 fail-closed。
+    """
+    for field in ("record_time", "record_datetime"):
+        raw = row.get(field)
+        if raw is not None and str(raw).strip():
+            parsed = _clock(raw)
+            return (parsed, "" if parsed is not None else "authoritative_time_missing")
+    # 明确存在修订覆写首次提交时间或撤回重提标记时，不得将 submit_datetime 视为首次完成时间。
+    if any(
+        bool(row.get(flag))
+        for flag in (
+            "revision_overwrote_submit",
+            "submit_overwritten_by_modification",
+            "is_revised_submission",
+        )
+    ):
+        return None, "authoritative_time_missing"
+    status = str(row.get("document_status") or "").strip()
+    if status in _REVISION_OVERWRITE_STATUSES:
+        return None, "authoritative_time_missing"
+    submit_raw = row.get("submit_time") or row.get("submit_datetime")
+    if submit_raw is None or not str(submit_raw).strip():
+        return None, "authoritative_time_missing"
+    submit_clock = _clock(submit_raw)
+    if submit_clock is None:
+        return None, "authoritative_time_missing"
+    # 若显式记录了多次修订（revision_count>0 或 version_count>1）且 last_modified_datetime 与 submit_datetime 相同，
+    # 说明 submit_datetime 可能已被修订覆写，保守返回缺失。
+    try:
+        revision_count = int(row.get("revision_count") or 0)
+    except (TypeError, ValueError):
+        revision_count = 0
+    try:
+        version_count = int(row.get("version_count") or 0)
+    except (TypeError, ValueError):
+        version_count = 0
+    last_mod_raw = row.get("last_modified_datetime") or row.get("update_time")
+    last_mod_clock = _clock(last_mod_raw) if last_mod_raw is not None and str(last_mod_raw).strip() else None
+    if (revision_count > 0 or version_count > 1) and last_mod_clock is not None and last_mod_clock == submit_clock:
+        return None, "authoritative_time_missing"
+    return submit_clock, ""
+
+
 def evaluate_death_record_timeliness(
     *, death_rows: Sequence[Mapping[str, Any]],
     discharge_rows: Sequence[Mapping[str, Any]] = (),
@@ -60,7 +109,7 @@ def evaluate_death_record_timeliness(
         # 先固定可见范围，再识别终末类型、死亡锚点及最后版本；未知时间不能当未来排除。
         death_rows, discharge_rows = tuple(
             tuple(row for row in rows
-                  if (clock := _clock(authoritative_document_time_value(row))) is None
+                  if (clock := _completion_clock_scheme_b(row)[0]) is None
                   or clock <= boundary)
             for rows in (death_rows, discharge_rows)
         )
@@ -99,7 +148,7 @@ def evaluate_death_record_timeliness(
     if len(set(clocks)) != 1:
         return DeathRecordTimelinessOutcome("data_gap", "authoritative_time_conflict")
     death_clock = clocks[0]
-    timed = tuple((_clock(authoritative_document_time_value(row)), source, row) for source, row in records)
+    timed = tuple((_completion_clock_scheme_b(row)[0], source, row) for source, row in records)
     if any(clock is None for clock, _, _ in timed):
         return DeathRecordTimelinessOutcome("data_gap", "authoritative_time_missing")
     # 与既有出院记录一致取最后权威时间，同一时刻以文书ID固定顺序。

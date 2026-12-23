@@ -402,6 +402,7 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "rescue_record",
         "senior_course_record",
         "transfer_in_record",
+        "discharge_record",
     ),
     "LX0609-06-01-05": (
         "evaluation_context.horizon",
@@ -414,6 +415,7 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "rescue_record",
         "senior_course_record",
         "transfer_in_record",
+        "discharge_record",
     ),
     "LX0609-06-03-03": (
         "consultation_record",
@@ -427,6 +429,7 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "rescue_record",
         "senior_course_record",
         "transfer_in_record",
+        "discharge_record",
     ),
     "LX0609-06-03-04": (
         "consultation_record",
@@ -440,12 +443,14 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "rescue_record",
         "senior_course_record",
         "transfer_in_record",
+        "discharge_record",
     ),
     # 病理/肿瘤规则的适用触发来源也必须参与 RuleDecision 引用绑定。
     "LX0609-06-02-03": ("pathology_exam_master", "pathology_exam_report", "senior_course_record", "evaluation_context.horizon", "inpat_registration", "inpat_registration.discharge_horizon"),
     "LX0609-06-02-02": (
         "pathology_exam_master",
         "pathology_exam_report",
+        "senior_course_record",
         "postsurg_firstcourse_record",
         "surgery_application",
         "anesthesia_record",

@@ -407,6 +407,7 @@ async def test_071_invalid_business_handoff_time_does_not_fall_back_to_record_ti
 
 @pytest.mark.asyncio
 async def test_071_complete_stable_daily_signature_is_not_applicable() -> None:
+    """MEDQC-611 U1：无显式变更表且仅见普通病程签名一致，不能证明未发生经治变更，应返 data_gap。"""
     result = await _execute(
         {
             "daily_course_record": (
@@ -418,8 +419,9 @@ async def test_071_complete_stable_daily_signature_is_not_applicable() -> None:
     )
 
     decision = result.decisions[0]
-    assert decision.applicability is ApplicabilityState.NOT_APPLICABLE
-    assert decision.reason_code == "trigger_absent_complete"
+    assert decision.applicability is ApplicabilityState.UNKNOWN
+    assert decision.evidence_state is EvidenceState.DATA_GAP
+    assert decision.reason_code == "source_unavailable"
 
 
 @pytest.mark.asyncio
@@ -440,6 +442,7 @@ async def test_071_unavailable_daily_signature_source_is_data_gap() -> None:
 
 @pytest.mark.asyncio
 async def test_071_excludes_surgery_course_from_signature_timeline() -> None:
+    """MEDQC-611 U1：不再通过病程签名序列推定经治变更，变更源不可用时返回 data_gap。"""
     result = await _execute(
         {
             "daily_course_record": (
@@ -456,11 +459,13 @@ async def test_071_excludes_surgery_course_from_signature_timeline() -> None:
         unavailable_sources={"physician_change_event", "inpat_nondrug_order"},
     )
 
-    assert result.decisions[0].applicability is ApplicabilityState.NOT_APPLICABLE
+    assert result.decisions[0].evidence_state is EvidenceState.DATA_GAP
+    assert result.decisions[0].reason_code == "source_unavailable"
 
 
 @pytest.mark.asyncio
 async def test_071_single_foreign_signature_does_not_trigger_change() -> None:
+    """MEDQC-611 U1：异名签名绝不触发经治变更。"""
     result = await _execute(
         {
             "daily_course_record": (
@@ -473,11 +478,13 @@ async def test_071_single_foreign_signature_does_not_trigger_change() -> None:
         unavailable_sources={"physician_change_event", "inpat_nondrug_order"},
     )
 
-    assert result.decisions[0].applicability is ApplicabilityState.NOT_APPLICABLE
+    assert result.decisions[0].applicability is ApplicabilityState.UNKNOWN
+    assert result.decisions[0].evidence_state is EvidenceState.DATA_GAP
 
 
 @pytest.mark.asyncio
 async def test_071_stable_signature_change_without_handoff_is_non_compliant() -> None:
+    """MEDQC-611 U1：删除病程签名不同自动触发经治变更逻辑，仅签名变化不得判 non_compliant。"""
     result = await _execute(
         {
             "daily_course_record": (
@@ -491,22 +498,15 @@ async def test_071_stable_signature_change_without_handoff_is_non_compliant() ->
     )
 
     decision = result.decisions[0]
-    assert decision.applicability is ApplicabilityState.APPLICABLE
-    assert decision.evidence_state is EvidenceState.SUFFICIENT
-    assert decision.qc_direction is QcDirection.DEFECT
-    assert decision.reason_code == "requirement_violated"
-    facts = dict(result.customer_display_facts)["LX0609-10-01-01"]
-    assert facts["change_time"] == "2026-08-22 08:00:00"
-    assert facts["source_document_refs"] == [
-        {
-            "source_type": "daily_course_record",
-            "source_document_id": "DAILY-B-1",
-        }
-    ]
+    assert decision.applicability is ApplicabilityState.UNKNOWN
+    assert decision.evidence_state is EvidenceState.DATA_GAP
+    assert decision.qc_direction is QcDirection.UNKNOWN
+    assert decision.reason_code == "source_unavailable"
 
 
 @pytest.mark.asyncio
 async def test_071_stable_signature_change_with_timely_matching_records_is_compliant() -> None:
+    """MEDQC-611 U1：仅靠签名变化不构成正式经治变更触发；须由显式变更表、变更医嘱或 LLM 语义接管识别。"""
     result = await _execute(
         {
             "daily_course_record": (
@@ -530,8 +530,8 @@ async def test_071_stable_signature_change_with_timely_matching_records_is_compl
     )
 
     decision = result.decisions[0]
-    assert decision.qc_direction is QcDirection.SATISFIED
-    assert decision.reason_code == "requirement_satisfied"
+    assert decision.evidence_state is EvidenceState.DATA_GAP
+    assert decision.reason_code == "source_unavailable"
 
 
 @pytest.mark.asyncio
@@ -553,31 +553,36 @@ async def test_071_incomplete_daily_signature_timeline_is_data_gap(
 
     decision = result.decisions[0]
     assert decision.evidence_state is EvidenceState.DATA_GAP
-    assert decision.reason_code == "required_field_missing"
+    assert decision.reason_code == "source_unavailable"
 
 
 @pytest.mark.asyncio
 async def test_071_multiple_stable_signature_changes_are_checked_independently() -> None:
+    """MEDQC-611 U1：多次显式经治变更（通过变更表）各自独立核对。"""
     result = await _execute(
         {
-            "daily_course_record": (
-                _daily("DAILY-A-1", "2026-08-20 08:00:00", "张甲"),
-                _daily("DAILY-A-2", "2026-08-21 08:00:00", "张甲"),
-                _daily("DAILY-B-1", "2026-08-22 08:00:00", "李乙"),
-                _daily("DAILY-B-2", "2026-08-23 08:00:00", "李乙"),
-                _daily("DAILY-C-1", "2026-08-24 08:00:00", "王丙"),
-                _daily("DAILY-C-2", "2026-08-25 08:00:00", "王丙"),
+            "physician_change_event": (
+                {
+                    "change_datetime": "2026-08-22 08:00:00",
+                    "old_physician_name": "张甲",
+                    "new_physician_name": "李乙",
+                },
+                {
+                    "change_datetime": "2026-08-24 08:00:00",
+                    "old_physician_name": "李乙",
+                    "new_physician_name": "王丙",
+                },
             ),
             "handoff_record": (
-                {"document_id": "H-A", "handoff_doctor": "张甲", "record_time": "2026-08-22 07:30:00"},
-                {"document_id": "H-B", "handoff_doctor": "李乙", "record_time": "2026-08-24 07:30:00"},
+                {"document_id": "H-A", "shift_time": "2026-08-22 08:00:00", "handoff_doctor": "张甲", "record_time": "2026-08-22 07:30:00"},
+                {"document_id": "H-B", "shift_time": "2026-08-24 08:00:00", "handoff_doctor": "李乙", "record_time": "2026-08-24 07:30:00"},
             ),
             "handover_record": (
-                {"document_id": "R-B", "handover_doctor": "李乙", "record_time": "2026-08-22 10:00:00"},
-                {"document_id": "R-C", "handover_doctor": "王丙", "record_time": "2026-08-24 10:00:00"},
+                {"document_id": "R-B", "shift_time": "2026-08-22 08:00:00", "handover_doctor": "李乙", "record_time": "2026-08-22 10:00:00"},
+                {"document_id": "R-C", "shift_time": "2026-08-24 08:00:00", "handover_doctor": "王丙", "record_time": "2026-08-24 10:00:00"},
             ),
         },
-        unavailable_sources={"physician_change_event", "inpat_nondrug_order"},
+        unavailable_sources={"inpat_nondrug_order"},
     )
 
     decision = result.decisions[0]
@@ -598,10 +603,10 @@ def _body_signed(document_id: str, time: str, signer: str, submitter: str | None
 @pytest.mark.parametrize(
     ("submitter", "expected_reason"),
     [
-        # 正文已明确签名，提交人不是签名成立的前置条件。
-        ("张甲", "trigger_absent_complete"),
-        ("李乙", "trigger_absent_complete"),
-        (None, "trigger_absent_complete"),
+        # MEDQC-611 U1：无显式变更表时不再以病程签名一致推定未变更，返回 data_gap。
+        ("张甲", "source_unavailable"),
+        ("李乙", "source_unavailable"),
+        (None, "source_unavailable"),
     ],
 )
 async def test_071_explicit_body_signature_does_not_require_matching_submitter(
@@ -622,7 +627,7 @@ async def test_071_explicit_body_signature_does_not_require_matching_submitter(
 
 @pytest.mark.asyncio
 async def test_071_untitled_courses_join_timeline_and_blank_courses_are_skipped() -> None:
-    """用户口径（2026-10-21）：标题不是质控要求，缺标题病程按签名进入序列，空白病程跳过。"""
+    """MEDQC-611 U1：无显式变更来源且无接管语义线索时，不能凭病程签名一致假判 NA，返回 data_gap。"""
     untitled = _daily("DAILY-U-1", "2026-08-21 08:00:00", "张甲", title=None)
     blank = {**_daily("DAILY-U-2", None, None, title=None), "record_content": "医师签名:"}
     surgery = _daily("DAILY-S-1", "2026-08-22 08:00:00", "李乙", title="术后病程记录")
@@ -637,7 +642,8 @@ async def test_071_untitled_courses_join_timeline_and_blank_courses_are_skipped(
         unavailable_sources={"physician_change_event", "inpat_nondrug_order"},
     )
 
-    assert result.decisions[0].reason_code == "trigger_absent_complete"
+    assert result.decisions[0].evidence_state is EvidenceState.DATA_GAP
+    assert result.decisions[0].reason_code == "source_unavailable"
 
 
 @pytest.mark.asyncio
@@ -659,7 +665,7 @@ async def test_071_untitled_course_signature_change_is_detected() -> None:
 
 @pytest.mark.asyncio
 async def test_071_single_leading_foreign_signature_does_not_set_baseline() -> None:
-    """开头单份异名病程（如值班医师危急值记录）不能确立起始经治医师。"""
+    """MEDQC-611 U1：无显式变更来源且无接管语义线索时返回 data_gap，不靠签名序列猜基准。"""
     result = await _execute(
         {
             "daily_course_record": (
@@ -671,4 +677,5 @@ async def test_071_single_leading_foreign_signature_does_not_set_baseline() -> N
         unavailable_sources={"physician_change_event", "inpat_nondrug_order"},
     )
 
-    assert result.decisions[0].reason_code == "trigger_absent_complete"
+    assert result.decisions[0].evidence_state is EvidenceState.DATA_GAP
+    assert result.decisions[0].reason_code == "source_unavailable"

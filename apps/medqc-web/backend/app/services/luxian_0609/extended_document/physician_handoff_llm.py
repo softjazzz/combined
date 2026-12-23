@@ -26,9 +26,42 @@ from .shared import _clean
 
 
 CANONICAL_ROUTINE_DAILY_TITLE = "日常病程记录"
-MAX_DOCS_PER_CHUNK = 20
-MAX_DOC_CHARS = 800
+MAX_DOCS_PER_CHUNK = 12
+MAX_DOC_CHARS = 8000  # 取消 800 字硬截断，保留完整病程正文用于接管/交接/代班语义识别
 MIN_QUOTE_NORM_LEN = 3
+TAKEOVER_SCHEMA_VERSION = "lx0609-physician-takeover-semantics-v1"
+_TAKEOVER_KINDS = frozenset(
+    {
+        "attending_change_or_takeover",
+        "duty_cover_or_temporary_care",
+        "routine_care_no_change",
+        "uncertain",
+    }
+)
+
+
+@dataclass(frozen=True)
+class PhysicianTakeoverCandidate:
+    slot_id: str
+    row_index: int
+    record_time: str
+    raw_title: str
+    raw_body: str
+    redacted_title: str
+    redacted_body: str
+    row: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class PhysicianTakeoverExtractionResult:
+    takeover_change_rows: tuple[Mapping[str, Any], ...] = ()
+    ambiguous_indices: frozenset[int] = frozenset()
+    llm_call_count: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    api_time: float = 0.0
+    privacy_blocked: bool = False
 
 
 def _normalize_for_match(value: str) -> str:
@@ -315,6 +348,254 @@ async def classify_non_routine_daily_courses(
 
     return DailyCourseClassificationResult(
         non_routine_indices=frozenset(excluded),
+        llm_call_count=calls,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens,
+        api_time=api_time,
+    )
+
+
+def build_takeover_candidates(
+    daily_course_rows: Sequence[Mapping[str, Any]],
+) -> tuple[tuple[PhysicianTakeoverCandidate, ...], ...]:
+    """将全部非空病程记录完整脱敏分块（取消 800 字硬截断），用于接管/交接/代班语义识别。"""
+    items: list[tuple[int, Mapping[str, Any], str, str, str]] = []
+    for idx, row in enumerate(daily_course_rows):
+        if not isinstance(row, Mapping):
+            continue
+        raw_title = _clean(row.get("document_title"))
+        raw_body = _clean(row.get("record_content"))
+        if not raw_body:
+            continue
+        rtime = _clean(
+            row.get("record_time")
+            or row.get("record_datetime")
+            or row.get("submit_datetime")
+        )
+        items.append((idx, row, rtime, raw_title, raw_body))
+    if not items:
+        return ()
+    chunks: list[tuple[PhysicianTakeoverCandidate, ...]] = []
+    for start in range(0, len(items), MAX_DOCS_PER_CHUNK):
+        chunk_docs: list[PhysicianTakeoverCandidate] = []
+        for local_i, (idx, row, rtime, raw_title, raw_body) in enumerate(
+            items[start : start + MAX_DOCS_PER_CHUNK], 1
+        ):
+            chunk_docs.append(
+                PhysicianTakeoverCandidate(
+                    slot_id=f"C{local_i}",
+                    row_index=idx,
+                    record_time=rtime,
+                    raw_title=raw_title,
+                    raw_body=raw_body,
+                    redacted_title=redact_luxian_0609_patient_privacy(raw_title)[:160],
+                    redacted_body=redact_luxian_0609_patient_privacy(raw_body)[:MAX_DOC_CHARS],
+                    row=row,
+                )
+            )
+        chunks.append(tuple(chunk_docs))
+    return tuple(chunks)
+
+
+def _build_takeover_prompt(chunk: Sequence[PhysicianTakeoverCandidate]) -> str:
+    docs_payload = [
+        {
+            "doc_id": doc.slot_id,
+            "record_time": doc.record_time,
+            "title": doc.redacted_title,
+            "content": doc.redacted_body,
+        }
+        for doc in chunk
+    ]
+    return (
+        "你是医院临床病历质控语义分析助手。当前任务为核对经治医师变更交接班（LX0609-10-01-01）。\n"
+        "严禁根据不同病程的签名姓名不同推断经治医师变更！请通读下方完整病程正文，逐篇严格区分：\n"
+        "1. kind=\"attending_change_or_takeover\"（真实经治/主管医师变更、交接或接管）：\n"
+        "   - 正文或标题明确记载经治/主管/管床医师发生变更、正式交班/接班、新主管医师接管患者"
+        "（如“今日接管患者”“主管医师变更”“由X医师交班予Y医师”“接班记录”“交班记录”等）；\n"
+        "   - 必须提供逐字摘自该文书 title 或 content 的 evidence_quote（至少3字）。\n"
+        "2. kind=\"duty_cover_or_temporary_care\"（值班代班、临时诊疗或上级查房）：\n"
+        "   - 仅属于夜班/周末值班医师代写病程、临时处理发热/危急值/疼痛、会诊或上级医师查房，并未发生主管/经治医师变更。\n"
+        "3. kind=\"routine_care_no_change\"（常规日常病情记录，未涉及经治医师变更或交接）。\n"
+        "4. kind=\"uncertain\"（表述歧义，无法确定是否为正式经治医师变更）。\n\n"
+        f"待分析病程：\n{json.dumps({'documents': docs_payload}, ensure_ascii=False, indent=2)}\n\n"
+        f'请只返回严格 JSON：{{"schema_version": "{TAKEOVER_SCHEMA_VERSION}", "results": '
+        '[{"doc_id": "C1", "kind": "attending_change_or_takeover|duty_cover_or_temporary_care|routine_care_no_change|uncertain", '
+        '"evidence_quote": "原文连续片段或空", "old_physician": "", "new_physician": ""}]}}'
+    )
+
+
+def _takeover_response_format(chunk: Sequence[PhysicianTakeoverCandidate]) -> dict[str, Any]:
+    doc_ids = [doc.slot_id for doc in chunk]
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "luxian_0609_physician_takeover_semantics",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["schema_version", "results"],
+                "properties": {
+                    "schema_version": {"type": "string", "enum": [TAKEOVER_SCHEMA_VERSION]},
+                    "results": {
+                        "type": "array",
+                        "maxItems": len(doc_ids),
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["doc_id", "kind", "evidence_quote", "old_physician", "new_physician"],
+                            "properties": {
+                                "doc_id": {"type": "string", "enum": doc_ids},
+                                "kind": {"type": "string", "enum": sorted(_TAKEOVER_KINDS)},
+                                "evidence_quote": {"type": "string", "maxLength": 240},
+                                "old_physician": {"type": "string", "maxLength": 64},
+                                "new_physician": {"type": "string", "maxLength": 64},
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+
+def validate_takeover_payload(
+    chunk: Sequence[PhysicianTakeoverCandidate],
+    raw_payload: Mapping[str, Any] | None,
+) -> tuple[tuple[Mapping[str, Any], ...], frozenset[int]]:
+    """Python 硬边界核验：仅接纳原文逐字命中且无重复冲突的 attending_change_or_takeover。"""
+    if not isinstance(raw_payload, Mapping):
+        return (), frozenset()
+    if raw_payload.get("schema_version") not in {None, TAKEOVER_SCHEMA_VERSION}:
+        return (), frozenset()
+    raw_results = raw_payload.get("results")
+    if not isinstance(raw_results, list):
+        return (), frozenset()
+
+    docs_by_id = {doc.slot_id: doc for doc in chunk}
+    entries_by_doc: dict[str, list[Mapping[str, Any]]] = {}
+    for entry in raw_results:
+        if isinstance(entry, Mapping):
+            doc_id = entry.get("doc_id")
+            if isinstance(doc_id, str) and doc_id in docs_by_id:
+                entries_by_doc.setdefault(doc_id, []).append(entry)
+
+    change_rows: list[Mapping[str, Any]] = []
+    ambiguous: set[int] = set()
+    for doc_id, entries in entries_by_doc.items():
+        if len(entries) != 1:
+            continue
+        entry = entries[0]
+        kind = entry.get("kind")
+        doc = docs_by_id[doc_id]
+        if kind == "uncertain":
+            ambiguous.add(doc.row_index)
+            continue
+        if kind != "attending_change_or_takeover":
+            continue
+        quote = entry.get("evidence_quote")
+        if not isinstance(quote, str):
+            continue
+        norm_quote = _normalize_for_match(quote)
+        if len(norm_quote) < MIN_QUOTE_NORM_LEN:
+            continue
+        haystack = _normalize_for_match(f"{doc.raw_title}\n{doc.raw_body}")
+        redacted_haystack = _normalize_for_match(f"{doc.redacted_title}\n{doc.redacted_body}")
+        if norm_quote not in haystack and norm_quote not in redacted_haystack:
+            continue
+        old_doc = _clean(entry.get("old_physician"))
+        new_doc = _clean(entry.get("new_physician"))
+        change_rows.append(
+            {
+                "change_datetime": doc.record_time,
+                "old_physician_name": old_doc,
+                "new_physician_name": new_doc,
+                "document_id": doc.row.get("document_id") or doc.row.get("id"),
+                "evidence_quote": quote.strip(),
+                "source_kind": "llm_takeover_semantics",
+            }
+        )
+    return tuple(change_rows), frozenset(ambiguous)
+
+
+async def extract_physician_takeover_events(
+    daily_course_rows: Sequence[Mapping[str, Any]],
+    *,
+    llm_client: Any,
+) -> PhysicianTakeoverExtractionResult:
+    """用 LLM 识别病程正文中的真实接管/交接/经治变更语义（严禁以签名不同触发变更）。"""
+    if not daily_course_rows or llm_client is None:
+        return PhysicianTakeoverExtractionResult()
+    chunks = build_takeover_candidates(daily_course_rows)
+    if not chunks:
+        return PhysicianTakeoverExtractionResult()
+
+    change_rows: list[Mapping[str, Any]] = []
+    ambiguous: set[int] = set()
+    calls = prompt_tokens = completion_tokens = total_tokens = 0
+    api_time = 0.0
+    for chunk in chunks:
+        calls += 1
+        prompt = _build_takeover_prompt(chunk)
+        response_format = _takeover_response_format(chunk)
+        try:
+            if _supports_strict_schema(llm_client):
+                response = await llm_client.generate(
+                    prompt,
+                    response_format=response_format,
+                    allow_length_retry=False,
+                    **structured_output_kwargs(llm_client),
+                )
+            else:
+                response = await llm_client.generate(prompt, allow_length_retry=False)
+        except PatientPrivacyViolation:
+            return PhysicianTakeoverExtractionResult(
+                llm_call_count=calls,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                api_time=api_time,
+                privacy_blocked=True,
+            )
+        except Exception as error:  # noqa: BLE001
+            from ...llm_token_budget import is_budget_error
+            from ..llm_prompt_privacy import is_luxian_0609_privacy_block
+
+            if is_luxian_0609_privacy_block(error):
+                return PhysicianTakeoverExtractionResult(
+                    llm_call_count=calls,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    total_tokens=total_tokens,
+                    api_time=api_time,
+                    privacy_blocked=True,
+                )
+            if is_budget_error(error):
+                raise
+            continue
+
+        up, uc, ut, utime = _extract_usage(response)
+        prompt_tokens += up
+        completion_tokens += uc
+        total_tokens += ut
+        api_time += utime
+        raw_text = _extract_text(response).strip()
+        if raw_text.startswith("```"):
+            raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.I | re.S).strip()
+        try:
+            parsed = json.loads(raw_text)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(parsed, Mapping):
+            chunk_changes, chunk_amb = validate_takeover_payload(chunk, parsed)
+            change_rows.extend(chunk_changes)
+            ambiguous.update(chunk_amb)
+
+    return PhysicianTakeoverExtractionResult(
+        takeover_change_rows=tuple(change_rows),
+        ambiguous_indices=frozenset(ambiguous),
         llm_call_count=calls,
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,

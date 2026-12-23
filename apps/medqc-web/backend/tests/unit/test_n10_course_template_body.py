@@ -20,8 +20,14 @@ from test_luxian_0609_round2_document_boundaries import _final, _surgery
 )
 async def test_title_and_signature_only_are_not_clinical_body(rule, body):
     final = await _run(rule, body)
-    assert final["status"] == "data_gap"
-    assert final["reason_code"] == "required_field_missing"
+    # MEDQC-611 第八节.4：08-02-01 完整窗口内仅有纯签名且无其他实质病程时判 non_compliant；
+    # 04-05-02 与纯标题无签名空壳保留 data_gap / required_field_missing。
+    if rule == "LX0609-08-02-01" and ("医生签名" in body or "医师签名" in body):
+        assert final["status"] == "non_compliant"
+        assert final["reason_code"] == "required_document_missing"
+    else:
+        assert final["status"] == "data_gap"
+        assert final["reason_code"] == "required_field_missing"
 
 
 async def _run(rule, body):

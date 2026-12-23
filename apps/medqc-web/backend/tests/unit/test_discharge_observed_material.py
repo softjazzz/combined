@@ -205,21 +205,22 @@ LATE = "2026-06-04 17:00:00"
 TIMELY = "2026-06-03 17:00:00"
 
 
-@pytest.mark.parametrize("override,expected", [
-    ({"record_time": None, "submit_datetime": LATE}, "authoritative_time_missing"),
-    ({"record_time": None, "submit_time": TIMELY}, "authoritative_time_missing"),
-    ({"record_datetime": TIMELY}, "authoritative_time_conflict"),
-    ({"record_datetime": "2026-06-03"}, "authoritative_time_missing"),
-    ({"document_id": ""}, "association_failed"),
-    ({"record_content": ""}, "required_field_missing"),
-    ({"record_content": "请输入病历内容"}, "required_field_missing"),
-    ({"document_status": "作废"}, "association_failed"),
-    ({"content_truncated": True}, "source_truncated"),
+@pytest.mark.parametrize("override,expected_status,expected", [
+    # 方案 B（MEDQC-611 确认口径）：08-01-01 出院记录完成时限无修订覆写风险时对称采信 submit_datetime/submit_time。
+    ({"record_time": None, "submit_datetime": LATE}, "non_compliant", "threshold_exceeded"),
+    ({"record_time": None, "submit_time": TIMELY}, "compliant", "requirement_within_threshold"),
+    ({"record_datetime": TIMELY}, "data_gap", "authoritative_time_conflict"),
+    ({"record_datetime": "2026-06-03"}, "data_gap", "authoritative_time_missing"),
+    ({"document_id": ""}, "data_gap", "association_failed"),
+    ({"record_content": ""}, "data_gap", "required_field_missing"),
+    ({"record_content": "请输入病历内容"}, "data_gap", "required_field_missing"),
+    ({"document_status": "作废"}, "data_gap", "association_failed"),
+    ({"content_truncated": True}, "data_gap", "source_truncated"),
 ])
-async def test_discharge_timeliness_requires_actual_document_and_unambiguous_time(override, expected):
+async def test_discharge_timeliness_requires_actual_document_and_unambiguous_time(override, expected_status, expected):
     row = {**DISCHARGE, "record_time": LATE, **override}
     final, decision = await evaluate("01-01", {"discharge_record": [row]})
-    assert (final["status"], final["reason_code"]) == ("data_gap", expected)
+    assert (final["status"], final["reason_code"]) == (expected_status, expected)
     assert decision.reason_code == expected
 
 

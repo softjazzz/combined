@@ -36,6 +36,7 @@ def test_mentions_role_signatures_and_ambiguous_lists_are_not_single_author(body
 
 @pytest.mark.asyncio
 async def test_body_signatures_preserve_handoff_change_and_missing_record_checks():
+    # MEDQC-611 U1 确认口径：废除病程签名不同自动触发经治变更；权威变更源不可用时返回 data_gap / source_unavailable。
     rows = (
         _body_signed("A1", "2026-08-20 08:00:00", "张甲", "代录人"),
         _body_signed("A2", "2026-08-21 08:00:00", "张甲", None),
@@ -46,16 +47,17 @@ async def test_body_signatures_preserve_handoff_change_and_missing_record_checks
         {"daily_course_record": rows},
         unavailable_sources={"physician_change_event", "inpat_nondrug_order"},
     )
-    assert result.decisions[0].reason_code == "requirement_violated"
+    assert result.decisions[0].reason_code == "source_unavailable"
     assert result.llm_call_count == result.total_tokens == 0
 
 
 @pytest.mark.asyncio
 async def test_ambiguous_body_signature_keeps_handoff_timeline_unresolved():
+    # MEDQC-611 U1：权威变更源不可用时直接返回 data_gap / source_unavailable，不以病程签名触发时间线校验。
     row = _body_signed("A1", "2026-08-20 08:00:00", "张甲 李乙", "张甲")
     result = await _execute(
         {"daily_course_record": (row,)},
         unavailable_sources={"physician_change_event", "inpat_nondrug_order"},
     )
-    assert result.decisions[0].reason_code == "required_field_missing"
+    assert result.decisions[0].reason_code == "source_unavailable"
     assert result.llm_call_count == result.total_tokens == 0

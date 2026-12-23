@@ -448,6 +448,38 @@ def _copy_fast_similarity(left: frozenset[str], right: frozenset[str]) -> float:
     return (2.0 * len(left.intersection(right))) / (len(left) + len(right))
 
 
+_LEADING_COURSE_DATETIME_RE = re.compile(
+    r"^\s*(?:新建S章节\s*[:：]\s*)?(?P<dt>\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?(?:\s+\d{1,2}[:：]\d{2}(?:[:：]\d{2})?)?)"
+)
+
+
+def _copy_course_time(row: Mapping[str, Any], content: str) -> datetime | None:
+    """12-01-02 合法病程时间解析：优先权威文书时间，缺失时兼容上级查房/病程正文首行明确日期时间（修复 C28 仅查房候选 2 行）。"""
+    parsed = _authoritative_course_time(authoritative_document_time_value(row))
+    if parsed is not None:
+        return parsed
+    for alt_field in ("round_time", "round_datetime", "course_time", "ward_round_time"):
+        if (alt := _authoritative_course_time(row.get(alt_field))) is not None:
+            return alt
+    raw_head = str(row.get("record_content") or content or "").strip()[:80]
+    match = _LEADING_COURSE_DATETIME_RE.match(raw_head)
+    if match is not None:
+        dt_text = (
+            match.group("dt")
+            .replace("年", "-")
+            .replace("月", "-")
+            .replace("日", "")
+            .replace("/", "-")
+            .replace(".", "-")
+            .replace("：", ":")
+            .strip()
+        )
+        if re.fullmatch(r"\d{4}-\d{1,2}-\d{1,2}", dt_text):
+            dt_text = f"{dt_text} 00:00:00"
+        return _authoritative_course_time(dt_text)
+    return None
+
+
 def _assess_copy(
     documents: Mapping[str, Any],
     *,
@@ -481,9 +513,7 @@ def _assess_copy(
         normalized = _normalized_for_similarity(content)
         if len(normalized) < _MIN_COMPARABLE_CHARS:
             continue
-        record_time = _authoritative_course_time(
-            authoritative_document_time_value(row)
-        )
+        record_time = _copy_course_time(row, content)
         if record_time is None:
             missing_time_count += 1
             continue
@@ -531,10 +561,23 @@ def _assess_copy(
     screened_pair_count = 0
     for left_index in range(len(ordered) - 1):
         for right_index in range(left_index + 1, len(ordered)):
-            # 017 的可比边界是同一次住院内两份独立病程的权威记录时间，
-            # 不是自然日。相同日期但先后完成的两份文书仍需比较；完全同一
-            # 时间戳则没有权威先后关系，不能借内存排序伪造相邻顺序。
-            if ordered[left_index][0] >= ordered[right_index][0]:
+            # 017 的可比边界是同一次住院内两份独立病程；
+            # 若仅有查房记录候选（如 C28 日常空、查房 2 行）且两份独立文书 document_id 不同但落库时间相同
+            # （常见于缺 record_time 回退同批 submit_datetime），仍按精确相似度算法比对。
+            same_clock_distinct_senior = (
+                ordered[left_index][0] == ordered[right_index][0]
+                and ordered[left_index][1] == "senior_course_record"
+                and ordered[right_index][1] == "senior_course_record"
+                and bool(ordered[left_index][5])
+                and bool(ordered[right_index][5])
+                and ordered[left_index][5] != ordered[right_index][5]
+                and not any(
+                    _clean(item[6].get(f))
+                    for item in (ordered[left_index], ordered[right_index])
+                    for f in ("record_time", "record_datetime")
+                )
+            )
+            if ordered[left_index][0] >= ordered[right_index][0] and not same_clock_distinct_senior:
                 continue
             screened_pair_count += 1
             fast_score = _copy_fast_similarity(
@@ -988,9 +1031,7 @@ def _selected_copy_document_refs(
                     in outcome.excluded_special_daily_keys
                 ):
                     continue
-                record_time = _authoritative_course_time(
-                    authoritative_document_time_value(row)
-                )
+                record_time = _copy_course_time(row, row_content)
                 if record_time is None:
                     continue
                 coordinate = (

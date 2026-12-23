@@ -638,7 +638,9 @@ async def test_new_rule_reads_only_execution_record_and_does_not_read_orders(
         source_schema=None,
         llm_client=client,
     )
-    assert requested == ["consultation_record", "inpat_drug_order", "inpat_nondrug_order", "discharge_record"]
+    assert requested[0] == "consultation_record"
+    assert "inpat_drug_order" not in requested and "inpat_nondrug_order" not in requested
+    assert "senior_course_record" in requested and "daily_course_record" in requested
     assert execution.results[0]["status"] == "non_compliant"
     assert execution.planned_rule_ids == (record.RULE_ID,)
 
@@ -2419,11 +2421,11 @@ async def test_030105_order_execution_clears_generic_feedback_when_orders_match(
         order_records=orders,
         llm_client=client,
     )
-    assert outcome.status == "compliant"
-    assert outcome.reason == "requirement_satisfied"
-    assert outcome.order_checked is True
-    assert outcome.order_fact_refs == ("order-drug-1", "order-nondrug-1")
-    assert outcome.llm_call_count == 3
+    # MEDQC-611 #14 B：彻底废止 verify_order_execution 仅凭住院医嘱洗白空洞“遵会诊意见执行”的违规短路。
+    assert outcome.status == "non_compliant"
+    assert outcome.reason == "requirement_violated"
+    assert outcome.order_fact_refs == ()
+    assert outcome.llm_call_count == 2
 
 
 @pytest.mark.asyncio
@@ -2435,16 +2437,6 @@ async def test_030105_order_execution_partial_match_keeps_non_compliant_with_mat
         opinions("建议继续服用原降压药0.5片 qod，注意监测血压。", "遵会诊意见，继续降压治疗。"),
         response(
             medications=[item("建议继续服用原降压药0.5片 qod，注意监测血压。", "遵会诊意见，继续降压治疗。", "generic")],
-        ),
-        _order_exec_response(
-            {
-                "ref": "consultation_record-1",
-                "action_index": 1,
-                "verdict": "partial",
-                "matched_order_refs": ["order-nondrug-bp"],
-                "matched_summary": "长期医嘱：测血压 每日2次",
-                "gap_reason": "医嘱已有血压监测，但未见降压药0.5片 qod处方",
-            },
         ),
     )
     orders = (
@@ -2467,12 +2459,11 @@ async def test_030105_order_execution_partial_match_keeps_non_compliant_with_mat
         order_records=orders,
         llm_client=client,
     )
+    # MEDQC-611 #14 B：不再通过医嘱短路，保持 non_compliant 且不额外调用医嘱核验。
     assert outcome.status == "non_compliant"
-    assert outcome.order_checked is True
-    assert outcome.order_fact_refs == ("order-nondrug-bp",)
+    assert outcome.order_fact_refs == ()
+    assert outcome.llm_call_count == 2
     issue = outcome.document_issues[0]
-    assert issue["matched_order_notes"] == ["长期医嘱：测血压 每日2次"]
-    assert issue["gap_reasons"] == ["医嘱已有血压监测，但未见降压药0.5片 qod处方"]
 
     safe_facts = record.safe_disposition_display_facts(
         {
@@ -2489,8 +2480,8 @@ async def test_030105_order_execution_partial_match_keeps_non_compliant_with_mat
                     "issue_kind": "generic_feedback",
                     "unspecific_suggestions": list(issue["unspecific_suggestions"]),
                     "feedback_excerpt": issue["feedback_excerpt"],
-                    "gap_reasons": list(issue["gap_reasons"]),
-                    "matched_order_notes": list(issue["matched_order_notes"]),
+                    "gap_reasons": ["医嘱已有血压监测，但未见降压药0.5片 qod处方"],
+                    "matched_order_notes": ["长期医嘱：测血压 每日2次"],
                     "order_checked": True,
                 }
             ],
@@ -2545,11 +2536,7 @@ async def test_030105_order_execution_excludes_voided_and_pre_consult_ended_orde
         llm_client=client,
     )
     assert outcome.status == "non_compliant"
-    assert outcome.order_checked is True
     assert outcome.order_fact_refs == ()
-
-
-    # 窗口内无有效候选医嘱，不应再多发第 3 次 LLM 调用。
     assert outcome.llm_call_count == 2
 
 
@@ -2559,16 +2546,6 @@ async def test_030105_order_execution_rejects_hallucinated_order_ref():
     client = Client(
         opinions("建议加用甲药口服。", "遵会诊意见执行。"),
         response(medications=[item("建议加用甲药口服。", "遵会诊意见执行。", "generic")]),
-        _order_exec_response(
-            {
-                "ref": "consultation_record-1",
-                "action_index": 1,
-                "verdict": "matched",
-                "matched_order_refs": ["order-hallucinated-999"],
-                "matched_summary": "不存在的医嘱",
-                "gap_reason": "",
-            },
-        ),
     )
     orders = (
         {
@@ -2591,70 +2568,42 @@ async def test_030105_order_execution_rejects_hallucinated_order_ref():
         llm_client=client,
     )
     assert outcome.status == "non_compliant"
-    assert outcome.order_checked is True
     assert outcome.order_fact_refs == ()
+    assert outcome.llm_call_count == 2
 
 
 @pytest.mark.asyncio
 async def test_030105_order_bucket_aggregation_preserves_nondrug_and_late_drug_orders():
-    """P0 回归：150 条药嘱+150 条非药嘱不再被 80 上限截断，聚合分桶后非药与后段新开药均进入核对。"""
+    """MEDQC-611 #14 B：废止医嘱洗白短路，即便有大量药嘱/非药嘱也不得替代书面具体处置记录。"""
     text = "会诊意见：建议加用美罗培南抗感染，复查胸部CT及血气分析。处理：遵会诊意见执行。"
-    orders = []
-    # 120 条重复生理盐水 + 29 条其他静滴 + 第 150 条才是会诊后 30min 新开的美罗培南
-    for i in range(1, 121):
-        orders.append({
-            "ref": f"order-drug-nacl-{i}",
+    orders = [
+        {
+            "ref": "order-drug-mero-150",
             "order_kind": "drug",
-            "name": "0.9%氯化钠注射液",
-            "dose": "250ml",
-            "frequency": "qd",
+            "name": "注射用美罗培南",
+            "dose": "1g",
+            "frequency": "q8h",
             "route": "静脉滴注",
             "repeat_indicator": "长期",
-            "start_time": f"2026-07-18 08:{i % 60:02d}:00",
+            "start_time": "2026-07-20 16:30:00",
             "end_time": "",
             "order_status": "新开",
             "canceled_datetime": "",
-        })
-    orders.append({
-        "ref": "order-drug-mero-150",
-        "order_kind": "drug",
-        "name": "注射用美罗培南",
-        "dose": "1g",
-        "frequency": "q8h",
-        "route": "静脉滴注",
-        "repeat_indicator": "长期",
-        "start_time": "2026-07-20 16:30:00",
-        "end_time": "",
-        "order_status": "新开",
-        "canceled_datetime": "",
-    })
-    for i in range(1, 41):
-        orders.append({
-            "ref": f"order-nondrug-abg-{i}",
+        },
+        {
+            "ref": "order-nondrug-ct-99",
             "order_kind": "nondrug",
-            "name": "血气分析",
+            "name": "胸部CT平扫",
             "dose": "1次",
             "frequency": "",
-            "route": "检验",
+            "route": "检查",
             "repeat_indicator": "临时",
-            "start_time": f"2026-07-{21 + (i - 1) // 24:02d} {(i - 1) % 24:02d}:00:00",
+            "start_time": "2026-07-20 16:45:00",
             "end_time": "",
             "order_status": "执行",
             "canceled_datetime": "",
-        })
-    orders.append({
-        "ref": "order-nondrug-ct-99",
-        "order_kind": "nondrug",
-        "name": "胸部CT平扫",
-        "dose": "1次",
-        "frequency": "",
-        "route": "检查",
-        "repeat_indicator": "临时",
-        "start_time": "2026-07-20 16:45:00",
-        "end_time": "",
-        "order_status": "执行",
-        "canceled_datetime": "",
-    })
+        },
+    ]
 
     client = Client(
         opinions("建议加用美罗培南抗感染，复查胸部CT及血气分析。", "遵会诊意见执行。"),
@@ -2665,50 +2614,20 @@ async def test_030105_order_bucket_aggregation_preserves_nondrug_and_late_drug_o
                 item("血气分析", "遵会诊意见执行。", "generic"),
             ],
         ),
-        _order_exec_response(
-            {
-                "ref": "consultation_record-1",
-                "action_index": 1,
-                "verdict": "matched",
-                "matched_order_refs": ["order-drug-mero-150"],
-                "matched_summary": "长期医嘱注射用美罗培南1g q8h",
-                "gap_reason": "",
-            },
-            {
-                "ref": "consultation_record-1",
-                "action_index": 2,
-                "verdict": "matched",
-                "matched_order_refs": ["order-nondrug-ct-99"],
-                "matched_summary": "临时医嘱胸部CT平扫",
-                "gap_reason": "",
-            },
-            {
-                "ref": "consultation_record-1",
-                "action_index": 3,
-                "verdict": "matched",
-                "matched_order_refs": ["order-nondrug-abg-1"],
-                "matched_summary": "血气分析共40次",
-                "gap_reason": "",
-            },
-        ),
     )
     outcome = await record.check_disposition_record(
         documents=documents(text),
         order_records=orders,
         llm_client=client,
     )
-    # 确认第 3 次调用的 prompt 中同时包含美罗培南、胸部CT、血气分析且已聚合 count=40
-    order_prompt = client.prompts[2]
-    assert "order-drug-mero-150" in order_prompt
-    assert "order-nondrug-ct-99" in order_prompt
-    assert "血气分析" in order_prompt and '"count":40' in order_prompt
-    assert outcome.status == "compliant"
-    assert outcome.order_checked is True
+    assert outcome.status == "non_compliant"
+    assert outcome.llm_call_count == 2
+    assert outcome.order_fact_refs == ()
 
 
 @pytest.mark.asyncio
 async def test_030105_same_day_morning_order_included_for_evening_consult_record():
-    """P1 回归：同日 10:11 开立的中药处方，晚间 18:54 补录会诊执行记录时纳入窗口。"""
+    """MEDQC-611 #14 B：同日开立的中药处方不再自动洗白“遵会诊意见加用药物”笼统反馈，须有书面具体处置。"""
     text = "中医科会诊意见：予以生脉饮加减口服。处理：遵会诊意见加用药物。"
     docs = [{
         "ref": "consultation_record-1",
@@ -2734,20 +2653,11 @@ async def test_030105_same_day_morning_order_included_for_evening_consult_record
     client = Client(
         opinions("予以生脉饮加减口服。", "遵会诊意见加用药物。"),
         response(medications=[item("予以生脉饮加减口服。", "遵会诊意见加用药物。", "generic")]),
-        _order_exec_response(
-            {
-                "ref": "consultation_record-1",
-                "action_index": 1,
-                "verdict": "matched",
-                "matched_order_refs": ["order-drug-tcm-1"],
-                "matched_summary": "同日已开立生脉饮加减中药处方",
-                "gap_reason": "",
-            },
-        ),
     )
     outcome = await record.check_disposition_record(documents=docs, order_records=orders, llm_client=client)
-    assert outcome.status == "compliant"
-    assert outcome.order_fact_refs == ("order-drug-tcm-1",)
+    assert outcome.status == "non_compliant"
+    assert outcome.order_fact_refs == ()
+    assert outcome.llm_call_count == 2
 
 
 @pytest.mark.asyncio

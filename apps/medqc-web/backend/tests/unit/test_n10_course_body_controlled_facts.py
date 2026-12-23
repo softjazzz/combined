@@ -56,7 +56,17 @@ async def test_frozen_body_facts_keep_original_medical_expectations(rule, body, 
         row["document_title"] = "主任医师查房记录"
     client = FrozenCourseBodyClient({body: (state, quote)})
     final, execution = await _run(rule, (row,), client)
-    assert (final["status"], final["reason_code"]) == (status, reason)
+    # MEDQC-611 第八节.4：08-02-01 确认完整窗口内仅有纯签名且无其他实质病程时判 non_compliant；
+    # 04-05-02 与纯标题无签名空壳仍保留 data_gap / required_field_missing。
+    expected_status, expected_reason = status, reason
+    if (
+        rule == "LX0609-08-02-01"
+        and legacy
+        and state == "absent"
+        and ("医生签名" in body or "医师签名" in body)
+    ):
+        expected_status, expected_reason = "non_compliant", "required_document_missing"
+    assert (final["status"], final["reason_code"]) == (expected_status, expected_reason)
     assert client.fixture_error is None
     assert execution.llm_call_count == len(client.calls) == len(client.payloads) == 1
     assert execution.total_tokens == 15

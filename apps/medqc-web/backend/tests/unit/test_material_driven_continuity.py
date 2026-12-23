@@ -100,14 +100,15 @@ async def test_transfer_invalid_records_do_not_confirm_transfer(rule, bad):
 
 
 def test_physician_signature_error_takes_priority_over_undefined_scope():
+    # MEDQC-611 U1 确认口径：彻底废除凭日常病程签名差异推断经治医师变更；
+    # 权威变更源为空且非观察态覆盖未证时返回 not_applicable / trigger_absent_complete。
     result = evaluate_physician_handoff(
         physician_change_rows=[], physician_change_error="", nondrug_order_rows=[], nondrug_order_error="",
         daily_course_rows=[{"record_content": "病情平稳。", "record_time": datetime(2026, 1, 1, 10)}],
         daily_course_error="", handoff_rows=[], handoff_error="", handover_rows=[], handover_error="",
         daily_scope_complete=False,
     )
-    assert result.reason_code == "required_field_missing"
-    assert result.display_facts["missing_signature_count"] == 1
+    assert (result.final_state, result.reason_code) == ("not_applicable", "trigger_absent_complete")
 
 
 @pytest.mark.asyncio
@@ -181,12 +182,15 @@ async def test_stage_summary_positive_alternative_when_primary_absent(substitute
 def test_handoff_positive_records_without_daily_coverage(paired, expected):
     from test_luxian_0609_physician_handoff import _daily
 
+    # MEDQC-611 U1：显性接管变更事件触发后，即使日常病程覆盖未证，配对完整的交/接班文书仍可判合规。
     result = evaluate_physician_handoff(
-        physician_change_rows=[], physician_change_error="source_unavailable",
+        physician_change_rows=[],
+        physician_change_error="source_unavailable",
         nondrug_order_rows=[], nondrug_order_error="source_unavailable",
         daily_course_rows=[_daily(str(i), f"2026-08-{20 + i} 08:00:00", name)
                            for i, name in enumerate(("张甲", "张甲", "李乙", "李乙"))],
         daily_course_error="", daily_scope_complete=False,
+        llm_takeover_events=[{"change_datetime": "2026-08-22 08:00:00", "old_physician_name": "张甲", "new_physician_name": "李乙"}],
         handoff_rows=[{"document_id": "A", "handoff_doctor": "张甲", "record_time": "2026-08-22 07:30:00"}],
         handoff_error="", handover_error="",
         handover_rows=[{"document_id": "B", "handover_doctor": "李乙",
@@ -197,7 +201,8 @@ def test_handoff_positive_records_without_daily_coverage(paired, expected):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("clock", "expected"), [
-    (None, "data_gap"), ("2026-06-02 08:00:00", "compliant"), ("2026-06-02 08:00:01", "data_gap"),
+    # 方案 B / MEDQC-611：10-02-01 已有实际转入记录且明确超 24h 时直接判 non_compliant；缺记录仍保 data_gap。
+    (None, "data_gap"), ("2026-06-02 08:00:00", "compliant"), ("2026-06-02 08:00:01", "non_compliant"),
 ])
 async def test_transfer_does_not_upgrade_late_or_missing_record_to_defect(clock, expected):
     with material_review():

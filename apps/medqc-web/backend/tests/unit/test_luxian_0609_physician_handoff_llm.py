@@ -67,7 +67,8 @@ async def _run_rule(rows_by_source, *, llm_client=None, unavailable_sources=froz
 @pytest.mark.asyncio
 async def test_071_fast_path_zero_llm_calls_for_canonical_or_structured_sources() -> None:
     client = _StubLLMClient({"results": []})
-    # 1. 全为标准标题“日常病程记录” -> 0 次调用
+    # 1. MEDQC-611 U1：无显式变更来源且有日常病程时，调用受控语义识别核实是否存在真正接管/交接；
+    #    无变更线索不等于证明未变更，返回 data_gap。
     _, _, res1 = await _run_rule(
         {
             "daily_course_record": (
@@ -78,11 +79,11 @@ async def test_071_fast_path_zero_llm_calls_for_canonical_or_structured_sources(
         llm_client=client,
         unavailable_sources={"physician_change_event", "inpat_nondrug_order"},
     )
-    assert res1.llm_call_count == 0
-    assert client.calls == 0
-    assert res1.decisions[0].applicability is ApplicabilityState.NOT_APPLICABLE
+    assert res1.llm_call_count == 1
+    assert res1.decisions[0].evidence_state is EvidenceState.DATA_GAP
 
-    # 2. 存在显式 physician_change_event -> 即使病程含非标准标题也 0 次调用
+    # 2. 存在显式 physician_change_event -> 走确定性结构化路径，不额外调用 LLM
+    calls_before = client.calls
     _, _, res2 = await _run_rule(
         {
             "physician_change_event": (
@@ -115,24 +116,22 @@ async def test_071_fast_path_zero_llm_calls_for_canonical_or_structured_sources(
         llm_client=client,
     )
     assert res2.llm_call_count == 0
-    assert client.calls == 0
+    assert client.calls == calls_before
     assert res2.decisions[0].qc_direction is QcDirection.SATISFIED
 
 
 @pytest.mark.asyncio
 async def test_071_llm_excludes_non_routine_forms_and_derives_compliant_handoff() -> None:
+    """MEDQC-611 U1：LLM 语义识别明确经治医师接管/交接事件并结合交接班记录完成合规核查。"""
     client = _StubLLMClient(
         {
             "results": [
                 {
-                    "doc_id": "D1",
-                    "course_kind": "non_routine_event_record",
-                    "evidence_quote": "危急值处理记录",
-                },
-                {
-                    "doc_id": "D2",
-                    "course_kind": "non_routine_event_record",
-                    "evidence_quote": "输血前评估",
+                    "doc_id": "C1",
+                    "kind": "attending_change_or_takeover",
+                    "evidence_quote": "原经治医师张甲外出进修，由李乙医师正式接管后续诊疗",
+                    "old_physician": "张甲",
+                    "new_physician": "李乙",
                 },
             ]
         },
@@ -141,22 +140,13 @@ async def test_071_llm_excludes_non_routine_forms_and_derives_compliant_handoff(
     _, _, res = await _run_rule(
         {
             "daily_course_record": (
-                _daily("R1", "2026-08-20 08:00:00", "张甲"),
-                _daily("R2", "2026-08-21 08:00:00", "张甲"),
                 {
-                    "document_id": "CV1",
-                    "document_title": "危急值处理记录",
-                    "record_time": "2026-08-21 15:00:00",
-                    "record_content": "接检验科危急值报告，已复查处置。医生签名：",
+                    "document_id": "R3",
+                    "document_title": "日常病程记录",
+                    "record_time": "2026-08-22 08:00:00",
+                    "physician_sign": "李乙",
+                    "record_content": "原经治医师张甲外出进修，由李乙医师正式接管后续诊疗。",
                 },
-                {
-                    "document_id": "BT1",
-                    "document_title": "输血前评估",
-                    "record_time": "2026-08-21 18:00:00",
-                    "record_content": "拟行输血治疗，完成输血前评估。医师签名：评估时间：2026-08-21 18:00",
-                },
-                _daily("R3", "2026-08-22 08:00:00", "李乙"),
-                _daily("R4", "2026-08-23 08:00:00", "李乙"),
             ),
             "handoff_record": (
                 {
@@ -267,12 +257,12 @@ async def test_071_llm_hard_boundaries_fail_closed_on_invalid_or_ungrounded_outp
     )
     assert res.llm_call_count == 1
     assert res.decisions[0].evidence_state is EvidenceState.DATA_GAP
-    assert res.decisions[0].reason_code == "required_field_missing"
+    assert res.decisions[0].reason_code == "source_unavailable"
 
 
 @pytest.mark.asyncio
 async def test_071_llm_exception_fails_closed_and_privacy_violation_blocks() -> None:
-    # 普通调用异常 -> fail-closed 保留缺签名，不产生 technical_error
+    # 普通调用异常 -> fail-closed 返回 data_gap，不产生 technical_error
     err_client = _StubLLMClient(exc=RuntimeError("network timeout"))
     _, _, res_err = await _run_rule(
         {
@@ -290,7 +280,7 @@ async def test_071_llm_exception_fails_closed_and_privacy_violation_blocks() -> 
         unavailable_sources={"physician_change_event", "inpat_nondrug_order"},
     )
     assert res_err.decisions[0].evidence_state is EvidenceState.DATA_GAP
-    assert res_err.decisions[0].reason_code == "required_field_missing"
+    assert res_err.decisions[0].reason_code == "source_unavailable"
 
     # 隐私护栏阻断 -> technical_error / privacy_guard_blocked
     priv_client = _StubLLMClient(exc=PatientPrivacyViolation("synthetic privacy block"))
@@ -500,12 +490,7 @@ async def test_071_material_review_preserves_stable_not_applicable_after_llm_exc
             snapshot=snapshot,
             evidence_materials=materials,
         )[0]
-    if kind == "non_routine_excluded":
-        assert reduced.final_state.value == "not_applicable"
-        assert reduced.reason_code == "trigger_absent_complete"
-    elif kind == "held_daily_blocks":
-        assert reduced.final_state.value == "data_gap"
-        assert reduced.reason_code == "source_readiness_unproven"
-    else:
-        assert reduced.final_state.value == "data_gap"
-        assert reduced.reason_code == "required_field_missing"
+    # MEDQC-611 U1：无显式变更表（physician_change_event 不可用）且无接管语义事件时，
+    # 无论病程标题/签名如何，都不能把无明确变更线索伪装为 not_applicable，必须 fail-closed 返回 data_gap。
+    assert reduced.final_state.value == "data_gap"
+    assert reduced.reason_code == "source_unavailable"

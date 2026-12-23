@@ -169,6 +169,7 @@ async def test_missing_change_source_and_no_signature_timeline_is_not_absence(
 
 @pytest.mark.asyncio
 async def test_confirmed_stable_signature_fallback_still_proves_no_handoff():
+    # MEDQC-611 U1 确认口径：废除凭病程签名推断经治变更；权威变更源缺失时，稳定签名不能证明未变更，应返回 data_gap。
     result = await pipeline(
         "LX0609-10-01-01",
         {
@@ -179,7 +180,7 @@ async def test_confirmed_stable_signature_fallback_still_proves_no_handoff():
         },
         unavailable=("physician_change_event", "inpat_nondrug_order"),
     )
-    assert result["status"] == "not_applicable"
+    assert result["status"] == "data_gap"
 
 
 @pytest.mark.asyncio

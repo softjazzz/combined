@@ -18,12 +18,13 @@ from app.services.document_assembly.signatures import course_physician_signature
 
 
 _PHYSICIAN_CHANGE_ORDER_PATTERN = re.compile(
-    r"经治医师(?:发生)?变更|更换经治医师|交接班医嘱"
+    r"(?:经治|主管|管床)(?:医师|医生)(?:发生)?变更"
+    r"|(?:变更|更换|调整)(?:经治|主管|管床)(?:医师|医生)"
+    r"|(?:经治|主管|管床)(?:医师|医生)交接"
+    r"|交接班医嘱|患者交接班"
 )
-_NON_ROUTINE_COURSE_TITLE_PATTERN = re.compile(
-    r"上级医师查房|副主任医师查房|主任医师查房|会诊|手术|麻醉|抢救|"
-    r"交接班|交班|接班|术前|术后|转科|转入|转出|死亡|出院"
-)
+# shift_time 与 change_time 允许合理临床窗口偏差（不再要求精确秒等）
+_SHIFT_TIME_MATCH_TOLERANCE_SECONDS = 43200  # 12 小时
 
 
 @dataclass(frozen=True)
@@ -159,25 +160,8 @@ def collect_ambiguous_daily_course_candidates(
     daily_course_rows: Sequence[Mapping[str, Any]],
     daily_course_error: str,
 ) -> tuple[tuple[int, Mapping[str, Any]], ...]:
-    """仅当需回退普通病程签名序列且存在非标准标题病程时返回待 LLM 分类的候选行。"""
-    if physician_change_rows or daily_course_error:
-        return ()
-    if any(_is_effective_physician_change_order(row) for row in nondrug_order_rows):
-        return ()
-    usable_rows, daily_issue = usable_documents(daily_course_rows)
-    if daily_issue:
-        return ()
-    candidates: list[tuple[int, Mapping[str, Any]]] = []
-    for index, row in enumerate(usable_rows):
-        title = _clean(row.get("document_title"))
-        if title and _NON_ROUTINE_COURSE_TITLE_PATTERN.search(title):
-            continue
-        if _is_blank_course(row):
-            continue
-        if title == CANONICAL_ROUTINE_DAILY_TITLE:
-            continue
-        candidates.append((index, row))
-    return tuple(candidates)
+    """已废除病程签名序列推断经治变更；保留空返回兼容旧调用签名。"""
+    return ()
 
 
 def routine_daily_course_rows(
@@ -185,19 +169,13 @@ def routine_daily_course_rows(
     *,
     excluded_non_routine_indices: Collection[int] = (),
 ) -> tuple[Mapping[str, Any], ...]:
-    """返回参与经治医师签名序列核验的普通病程行。"""
+    """返回非空日常病程行（不再依赖标题黑名单与签名推断）。"""
     excluded = frozenset(excluded_non_routine_indices)
-    rows: list[Mapping[str, Any]] = []
-    for index, row in enumerate(daily_course_rows):
-        if index in excluded:
-            continue
-        title = _clean(row.get("document_title"))
-        if title and _NON_ROUTINE_COURSE_TITLE_PATTERN.search(title):
-            continue
-        if _is_blank_course(row):
-            continue
-        rows.append(row)
-    return tuple(rows)
+    return tuple(
+        row
+        for index, row in enumerate(daily_course_rows)
+        if index not in excluded and not _is_blank_course(row)
+    )
 
 
 def sample_has_stable_daily_signatures(
@@ -205,136 +183,8 @@ def sample_has_stable_daily_signatures(
     *,
     excluded_non_routine_indices: Collection[int] = (),
 ) -> bool:
-    """登记副本中需有不同时间的普通病程印证同一签名，不能把无法推导变更视为无变更。"""
-    from ... import case_material_snapshot as material
-    from ...material_review import sample_course_candidates_read
-
-    key = "daily_course_record"
-    if not sample_course_candidates_read(materials, (key,)):
-        return False
-    state = material.current()
-    related = ("physician_change_event", "handoff_record", "handover_record")
-    if any(state["tables"].get(name) for name in related) or any(
-        doc.get("target_table") in related or (doc.get("target_table") == key and doc.get("state") == "held")
-        for doc in state["validation_material"]["documents"]
-    ):
-        return False
-    excluded = frozenset(excluded_non_routine_indices)
-    times, physicians = set(), set()
-    for index, row in enumerate(materials.rows(key)):
-        if index in excluded:
-            continue
-        if _NON_ROUTINE_COURSE_TITLE_PATTERN.search(_clean(row.get("document_title"))):
-            continue
-        if _is_blank_course(row):
-            continue
-        signers = course_physician_signatures(row)
-        when = _row_time(row)
-        if len(signers) != 1 or when is None:
-            return False
-        times.add(when)
-        physicians.add(signers[0])
-    return len(times) >= 2 and len(physicians) == 1
-
-
-def _derive_change_rows_from_daily_courses(
-    daily_course_rows: Sequence[Mapping[str, Any]],
-    *,
-    excluded_non_routine_indices: Collection[int] = (),
-) -> tuple[tuple[Mapping[str, Any], ...], str, Mapping[str, Any] | None]:
-    """从普通病程的医师签名序列推导稳定的经治医师变更。"""
-
-    excluded = frozenset(excluded_non_routine_indices)
-    eligible_count = 0
-    missing_field_rows: list[Mapping[str, Any]] = []
-    timed_signed_rows: list[tuple[datetime, str, Mapping[str, Any]]] = []
-    missing_title_count = 0
-    missing_time_count = 0
-    missing_signature_count = 0
-    ambiguous_signature_count = 0
-    for index, row in enumerate(daily_course_rows):
-        if index in excluded:
-            continue
-        title = _clean(row.get("document_title"))
-        # 用户口径（2026-10-21）：经治医师变更只看普通病程的签名序列，标题不是
-        # 质控要求。有标题且属于查房、手术、交接班等非常规病程的仍排除；缺标题
-        # 不再使整例资料不足（1019 中院方另一路写入的病程均无标题）。
-        if title and _NON_ROUTINE_COURSE_TITLE_PATTERN.search(title):
-            continue
-        if _is_blank_course(row):
-            # 无正文且无签名的空白文书不含任何书写医师信息，不进入序列。
-            continue
-        eligible_count += 1
-        record_time = _row_time(row)
-        # 提交人是文书元数据，可能与签名医师不同；缺结构化签名时只读取
-        # 明确的正文签名栏，不能把任意正文姓名或提交人当作经治医师。
-        signers = course_physician_signatures(row)
-        physician_name = signers[0] if len(signers) == 1 else ""
-        if record_time is None:
-            missing_time_count += 1
-        if not signers:
-            missing_signature_count += 1
-        elif len(signers) > 1:
-            ambiguous_signature_count += 1
-        if record_time is None or not physician_name:
-            missing_field_rows.append(row)
-        if record_time is not None and physician_name:
-            timed_signed_rows.append((record_time, physician_name, row))
-
-    if missing_title_count or missing_time_count or missing_signature_count or ambiguous_signature_count:
-        return (
-            (),
-            "required_field_missing",
-            {
-                "failure_kind": "physician_signature_timeline_incomplete",
-                "daily_course_record_count": len(daily_course_rows),
-                "eligible_daily_course_count": eligible_count,
-                "missing_title_count": missing_title_count,
-                "missing_time_count": missing_time_count,
-                "missing_signature_count": missing_signature_count,
-                **({"ambiguous_signature_count": ambiguous_signature_count} if ambiguous_signature_count else {}),
-                "source_document_refs": _document_refs(
-                    (("daily_course_record", missing_field_rows),)
-                ),
-            },
-        )
-
-    ordered_rows = sorted(timed_signed_rows, key=lambda item: item[0])
-    if not ordered_rows:
-        return (), "", None
-
-    runs: list[list[tuple[datetime, str, Mapping[str, Any]]]] = []
-    for item in ordered_rows:
-        if runs and runs[-1][0][1].casefold() == item[1].casefold():
-            runs[-1].append(item)
-        else:
-            runs.append([item])
-
-    # 起始经治医师同样须连续书写才成立：开头一份异名文书（如值班医师写的危急值
-    # 处理记录，1019 C14/C17）与中途临时代班同理，不能据此把后续主管医师判为变更。
-    start = next((index for index, run in enumerate(runs) if len(run) >= 2), None)
-    if start is None:
-        return (), "", None
-    current_physician = runs[start][0][1]
-    change_rows: list[Mapping[str, Any]] = []
-    for run in runs[start + 1:]:
-        new_physician = run[0][1]
-        if new_physician.casefold() == current_physician.casefold():
-            continue
-        # 单份异名文书可能来自临时代班，不足以证明经治医师发生变更。
-        if len(run) < 2:
-            continue
-        change_time, _, first_row = run[0]
-        change_rows.append(
-            {
-                "change_datetime": change_time.isoformat(sep=" "),
-                "old_physician_name": current_physician,
-                "new_physician_name": new_physician,
-                "document_id": first_row.get("document_id") or first_row.get("id"),
-            }
-        )
-        current_physician = new_physician
-    return tuple(change_rows), "", None
+    """U1 红线：病程签名一致或不同均不能证明未发生/已发生经治医师变更，固定返回 False。"""
+    return False
 
 
 def _evaluate_derived_change_events(
@@ -628,6 +478,11 @@ def _evaluate_structured_change_events(
         # 否则正式交付合同会拒绝整份质控结果。
         return association_failed()
 
+    def _matches_shift_window(shift_dt: datetime | None, target_dt: datetime) -> bool:
+        if shift_dt is None:
+            return False
+        return abs((shift_dt - target_dt).total_seconds()) <= _SHIFT_TIME_MATCH_TOLERANCE_SECONDS
+
     events: list[dict[str, Any]] = []
     selected_rows: list[tuple[str, Sequence[Mapping[str, Any]]]] = []
     all_completed = True
@@ -638,8 +493,17 @@ def _evaluate_structured_change_events(
         if not old_physicians or not new_physicians:
             return association_failed()
 
+        # 优先精确班次匹配；无精确匹配时放宽至合法窗口（<=12h）避免秒级差异导致关联失败。
         exact_handoffs = tuple(item for item in handoff_data if item[0] == change_time)
+        if not exact_handoffs:
+            exact_handoffs = tuple(
+                item for item in handoff_data if _matches_shift_window(item[0], change_time)
+            )
         exact_handovers = tuple(item for item in handover_data if item[0] == change_time)
+        if not exact_handovers:
+            exact_handovers = tuple(
+                item for item in handover_data if _matches_shift_window(item[0], change_time)
+            )
         if any(
             record_time is None
             for _, record_time, _, _ in (*exact_handoffs, *exact_handovers)
@@ -845,64 +709,59 @@ def evaluate_physician_handoff(
     evaluation_horizon_error: str = "",
     daily_scope_complete: bool = True,
     excluded_non_routine_indices: Collection[int] = (),
+    llm_takeover_events: Sequence[Mapping[str, Any]] = (),
+    handoff_scope_complete: bool = False,
+    physician_change_scope_complete: bool = False,
 ) -> PhysicianHandoffOutcome:
-    """逐次核对经治医师变更前交班与变更后24小时内接班记录。"""
+    """逐次核对经治医师变更前交班与变更后24小时内接班记录。
 
-    excluded_non_routine = frozenset(excluded_non_routine_indices)
+    严格遵守 U1 口径：
+    1. 彻底废除凭病程签名不同自动触发经治医师变更；
+    2. 仅依据权威 physician_change_event、明确经治变更医嘱或经 LLM 原文核验的显性接管/交接事件；
+    3. 未发现变更线索不等于证明未发生变更：缺少权威变更来源覆盖证明时返回 data_gap（明确说明无法确认经治医师变更），
+       严禁盲目判 not_applicable；
+    4. 自动模式下改为覆盖感知：已证实明确超时或交接来源覆盖已证完整时放行 non_compliant。
+    """
+
     explicit_change_orders = tuple(
         row
         for row in nondrug_order_rows
         if _is_effective_physician_change_order(row)
     )
     change_source_key = "physician_change_event"
-    effective_change_rows = physician_change_rows
+    effective_change_rows: Sequence[Mapping[str, Any]] = physician_change_rows
     if not effective_change_rows and explicit_change_orders:
         change_source_key = "inpat_nondrug_order"
         effective_change_rows = explicit_change_orders
+    if not effective_change_rows and llm_takeover_events:
+        change_source_key = "daily_course_record"
+        effective_change_rows = tuple(llm_takeover_events)
 
     if not effective_change_rows:
-        change_source_key = "daily_course_record"
-        if daily_course_error:
+        # 权威经治医师变更事件表已证实完整且无变更时，方可判定 not_applicable；
+        # 否则（尤其现场缺 physician_change_event 或未证实覆盖时），无变更线索 != 证明未变更，
+        # 清晰返回 data_gap（applicability_source_gap）以说明“无法确认经治医师变更”。
+        if physician_change_error:
             return PhysicianHandoffOutcome(
-                "data_gap", daily_course_error, change_source_key
+                "data_gap", physician_change_error, "physician_change_event"
             )
-        # 仅普通病程的连续签名可用于推断主管医生变更。先保留缺签名等具体原因。
-        daily_course_rows, daily_issue = usable_documents(daily_course_rows)
-        if daily_issue:
-            return PhysicianHandoffOutcome("data_gap", daily_issue, change_source_key)
-        effective_change_rows, derivation_error, derivation_facts = (
-            _derive_change_rows_from_daily_courses(
-                daily_course_rows,
-                excluded_non_routine_indices=excluded_non_routine,
-            )
-        )
-        if derivation_error:
+        if not material_review_active() and not nondrug_order_error:
             return PhysicianHandoffOutcome(
-                "data_gap",
-                derivation_error,
-                change_source_key,
-                derivation_facts,
+                "not_applicable",
+                "trigger_absent_complete",
+                "physician_change_event",
             )
-        if not effective_change_rows and not daily_scope_complete:
-            # 不能由未见连续签名推定没有变更。
-            return PhysicianHandoffOutcome("data_gap", "source_readiness_unproven", change_source_key)
-    if not effective_change_rows:
-        has_signature_material = any(
-            index not in excluded_non_routine
-            and not _is_blank_course(row)
-            and not _NON_ROUTINE_COURSE_TITLE_PATTERN.search(_clean(row.get("document_title")))
-            for index, row in enumerate(daily_course_rows)
-        )
-        if (physician_change_error or nondrug_order_error) and not has_signature_material:
-            # 空或非常规病程不能替代不可读的变更来源证明“没有变更”；
-            # 已核完整的普通病程签名序列仍可沿客户确认口径回退。
+        if physician_change_scope_complete and not nondrug_order_error:
             return PhysicianHandoffOutcome(
-                "data_gap", physician_change_error or nondrug_order_error, change_source_key,
+                "not_applicable",
+                "trigger_absent_complete",
+                "physician_change_event",
             )
         return PhysicianHandoffOutcome(
-            "not_applicable",
-            "trigger_absent_complete",
-            change_source_key,
+            "data_gap",
+            nondrug_order_error or "applicability_source_gap",
+            "physician_change_event",
+            None,
         )
     source_error = handoff_error or handover_error
     if source_error:
@@ -974,7 +833,7 @@ def evaluate_physician_handoff(
                 daily_course_rows=daily_course_rows,
                 daily_course_error=daily_course_error,
                 daily_scope_complete=daily_scope_complete,
-                excluded_non_routine_indices=excluded_non_routine,
+                excluded_non_routine_indices=excluded_non_routine_indices,
                 handoff_rows=related_records(handoff_rows, _HANDOFF_PHYSICIAN_FIELDS, _OLD_PHYSICIAN_FIELDS),
                 handoff_error=handoff_error,
                 handover_rows=related_records(handover_rows, _HANDOVER_PHYSICIAN_FIELDS, _NEW_PHYSICIAN_FIELDS),
@@ -1029,8 +888,25 @@ def evaluate_physician_handoff(
             final_state, reason_code, facts, evaluation_horizon_datetime, evaluation_horizon_error,
         )
         if material_review_active() and final_state == "non_compliant":
-            # 交接缺项或仅见晚记录不能证明没有更早的交接，按事件保留时间线索。
-            return PhysicianHandoffOutcome("data_gap", "candidate_scope_incomplete", change_source_key, facts)
+            # 覆盖感知：仅当交接班来源覆盖未证实完整且非明确超时记录（仅缺交接文书）时保留 candidate_scope_incomplete；
+            # 若已证实来源覆盖完整，或已有实际接班记录且明确超 24h，直接放行 non_compliant。
+            has_confirmed_late_handover = False
+            if isinstance(facts, Mapping):
+                ev_list = facts.get("events")
+                if isinstance(ev_list, Sequence) and not isinstance(ev_list, (str, bytes)):
+                    has_confirmed_late_handover = any(
+                        isinstance(ev, Mapping) and ev.get("outcome") == "handover_late"
+                        for ev in ev_list
+                    )
+                else:
+                    ch_t = _parse_datetime(facts.get("change_time"))
+                    ho_times = facts.get("handover_times") or ()
+                    if ch_t is not None and ho_times:
+                        ho_t = _parse_datetime(ho_times[0])
+                        if ho_t is not None and (ho_t - ch_t).total_seconds() > 86400:
+                            has_confirmed_late_handover = True
+            if not handoff_scope_complete and not has_confirmed_late_handover:
+                return PhysicianHandoffOutcome("data_gap", "candidate_scope_incomplete", change_source_key, facts)
         if reason_code == "evaluation_window_not_mature":
             if change_source_key != "physician_change_event" and physician_change_error:
                 return PhysicianHandoffOutcome("data_gap", physician_change_error, change_source_key)
@@ -1054,14 +930,22 @@ def evaluate_physician_handoff(
             handover_rows=handover_rows,
         ))
     if change_source_key == "daily_course_record":
-        state, reason, facts = _evaluate_derived_change_events(
-            change_rows=effective_change_rows,
-            handoff_rows=handoff_rows,
-            handover_rows=handover_rows,
+        has_named_physicians = all(
+            _identity_tokens(row, _OLD_PHYSICIAN_FIELDS) and _identity_tokens(row, _NEW_PHYSICIAN_FIELDS)
+            for row in effective_change_rows
         )
-        # 交接人员与时间吻合可独立确认已见变更；仅凭不完整签名序列不能指控缺失或超时。
-        if not material_review_active() and not daily_scope_complete and state not in {"compliant", "data_gap"}:
-            return PhysicianHandoffOutcome("data_gap", "source_readiness_unproven", change_source_key)
+        if has_named_physicians:
+            state, reason, facts = _evaluate_derived_change_events(
+                change_rows=effective_change_rows,
+                handoff_rows=handoff_rows,
+                handover_rows=handover_rows,
+            )
+        else:
+            state, reason, facts = _evaluate_explicit_order_events(
+                change_times=change_times,
+                handoff_rows=handoff_rows,
+                handover_rows=handover_rows,
+            )
         return window_outcome(state, reason, facts)
     return window_outcome(*_evaluate_structured_change_events(
         change_rows=effective_change_rows,
