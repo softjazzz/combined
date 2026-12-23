@@ -23,6 +23,21 @@ export interface DischargeCase {
   visit_id: string
 }
 
+export interface AuthorizedPatientIdentity extends DischargeCase {
+  name: string
+  sex: string
+  age: string
+  department: string
+  admission: string
+  discharge: string
+  stay_days?: number | null
+  mode?: 'inpatient' | 'replay' | string
+  hospitalization_status?: 'inpatient' | 'discharged' | string
+  inpat_no?: string
+  mr_no?: string
+  source?: string
+}
+
 export interface Evidence {
   document_id: string
   document_type: string
@@ -297,6 +312,7 @@ export interface DischargeDraft {
   fields: DraftField[]
   warnings: string[]
   blockers: string[]
+  patient_identity?: AuthorizedPatientIdentity
   coverage?: MaterialCoverage
   lab_trends?: LabTrendsResult
   draft_qc?: DraftQcResult
@@ -318,6 +334,7 @@ export interface PrepareResult {
   verification: Verification
   warnings: string[]
   blockers: string[]
+  patient_identity?: AuthorizedPatientIdentity
   coverage?: MaterialCoverage
   lab_trends?: LabTrendsResult
   available_styles?: StyleProfileOption[] | AvailableStylesCatalog
@@ -438,6 +455,7 @@ export interface DraftSessionState {
   material_changed?: boolean
   material_change_details?: MaterialChangeDetails
   prepared?: DischargeDraft
+  patient_identity?: AuthorizedPatientIdentity
 }
 
 export interface SaveDraftSessionRequest extends DischargeCase {

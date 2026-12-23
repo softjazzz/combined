@@ -185,6 +185,43 @@ def _rstrip_index(text: str, end: int, chars: str) -> int:
     return idx
 
 
+_DOCUMENT_ROOT_TITLES = frozenset(
+    {
+        "入院记录",
+        "24小时内入出院记录",
+        "首次病程记录",
+        "首次病程",
+        "病程记录",
+        "日常病程记录",
+        "上级医师查房记录",
+        "出院记录",
+        "出院小结",
+        "抢救记录",
+        "死亡记录",
+        "死亡病例讨论记录",
+        "手术记录",
+        "术前小结",
+        "术前讨论记录",
+        "术后首次病程记录",
+        "转入记录",
+        "转出记录",
+        "交班记录",
+        "接班记录",
+        "阶段小结",
+        "会诊记录",
+    }
+)
+
+
+def _is_document_root_title_prefix(text: str, before_colons_end: int) -> bool:
+    """判断文首冒号前是否为本院标准文书根标题（如“入院记录：主诉：...”），绝不放行外院摘录/正文引述。"""
+    prefix = text[:before_colons_end].strip(f"{_HORIZ_SPACE_CHARS}\r\n")
+    if not prefix or "\n" in prefix or "\r" in prefix:
+        return False
+    compact = _compact_heading_key(prefix)
+    return compact in _DOCUMENT_ROOT_TITLES
+
+
 def _colon_preceded_by_valid_boundary(
     text: str,
     before_colons_end: int,
@@ -193,11 +230,13 @@ def _colon_preceded_by_valid_boundary(
 ) -> bool:
     """冒号紧邻候选标题前（允许冒号后水平空白/换行）时的外层嵌套归属校验。
 
-    仅当冒号前为文首、句末标点或紧邻已生效的空壳标准栏目时才视为合法顶层栏目；
-    若冒号前为任意未识别外层标签（无论后续标题是否带方括号、编号或换行），均判定为嵌套子标题并拒绝。
+    仅当冒号前为文首、文首标准文书根标题、句末标点或紧邻已生效的空壳标准栏目时才视为合法顶层栏目；
+    若冒号前为外院摘录或任意未识别外层标签（无论后续标题是否带方括号、编号或换行），均判定为嵌套子标题并拒绝。
     """
     stripped_end = _rstrip_index(text, before_colons_end, f"{_HORIZ_SPACE_CHARS}\r\n")
     if stripped_end == 0:
+        return True
+    if _is_document_root_title_prefix(text, stripped_end):
         return True
     if text[stripped_end - 1] in _SENTENCE_BOUNDARY_CHARS:
         return True

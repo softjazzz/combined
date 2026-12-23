@@ -190,6 +190,13 @@ def check_change(interface: str, old: Mapping[str, Any], new: Mapping[str, Any])
 
 
 def target_guard(table: str, columns: tuple[str, ...]) -> str:
+    if table == "surgery_safecheck_record" and "surgeon_statement" in columns:
+        from medqc_ingest.safecheck import FIELDS
+
+        return "EXCLUDED.last_modified_datetime > cdm_row.last_modified_datetime AND " + " AND ".join(
+            f"(NULLIF(btrim(cdm_row.{k}, {_SQL_PADDING}), '') IS NULL OR "
+            f"NULLIF(btrim(EXCLUDED.{k}, {_SQL_PADDING}), '') IS NOT NULL)" for k in FIELDS
+        )
     if "source_revision" in columns:
         version = "EXCLUDED.source_revision::bigint > cdm_row.source_revision::bigint"
         if table == "inpat_registration":

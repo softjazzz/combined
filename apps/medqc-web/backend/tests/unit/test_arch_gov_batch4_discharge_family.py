@@ -208,24 +208,58 @@ async def test_discharge_family_direct_matches_main_entry_and_duplicate_rows_pre
         "LX0609-08-02-01",
         "LX0609-08-02-02",
     )
+    class _DischargeFamilyRoutedClient:
+        def __init__(self) -> None:
+            self._course = FrozenCourseBodyClient(COURSE_BODY_FACTS)
+
+        async def generate(self, prompt: str, **kwargs):
+            if "出院的医学语义事实" in prompt or "出院的意见事实" in prompt:
+                import json
+
+                payload = {
+                    "schema_version": "lx0609_discharge_approval_passages_v1",
+                    "items": [
+                        {
+                            "local_doc_id": "doc_01",
+                            "discharge_context": "automatic",
+                            "opinion": "automatic_discharge",
+                            "role": "senior",
+                            "passage_id": "doc_01:1",
+                            "conflicting_passage_id": "",
+                            "automatic_discharge_evidence": {
+                                "senior_consulted_passage_id": "doc_01:1",
+                                "risk_informed_or_dissuaded_passage_id": "doc_01:1",
+                                "form_signed_passage_id": "doc_01:1",
+                            },
+                            "automatic_discharge_event_id": "auto_event_1",
+                            "automatic_discharge_event_status": "active",
+                        }
+                    ],
+                }
+                return {
+                    "choices": [{"message": {"content": json.dumps(payload, ensure_ascii=False)}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                }
+            return await self._course.generate(prompt, **kwargs)
+
     via_main = await execute_luxian_0609_native_extended_document_rules(
         rule_ids=rules,
         evidence_snapshot=snapshot,
         evidence_materials=materials,
         decision_rule_ids=rules,
-        llm_client=FrozenCourseBodyClient(COURSE_BODY_FACTS),
+        llm_client=_DischargeFamilyRoutedClient(),
     )
     direct = await execute_discharge_family(
         rule_ids=rules,
         evidence_snapshot=snapshot,
         evidence_materials=materials,
-        llm_client=FrozenCourseBodyClient(COURSE_BODY_FACTS),
+        llm_client=_DischargeFamilyRoutedClient(),
     )
     assert direct.decisions == via_main.decisions
     assert direct.display_facts == via_main.customer_display_facts
     assert direct.pending_results == via_main.results
-    assert direct.llm_call_count == via_main.llm_call_count == 1
-    assert direct.total_tokens == via_main.total_tokens == 15
+    assert direct.llm_call_count == via_main.llm_call_count == 2
+    assert direct.total_tokens == via_main.total_tokens == 30
 
     # 08-01-02 精确选中两条重复行各自独立的 document_ref（不因内容相同而失配）
     dec_02 = next(d for d in direct.decisions if d.rule_id == "LX0609-08-01-02")

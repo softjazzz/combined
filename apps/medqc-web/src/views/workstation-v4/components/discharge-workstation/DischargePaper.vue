@@ -7,32 +7,48 @@
       出院记录
     </h1>
 
-    <div class="v2-paper__meta">
-      <div v-if="patientMeta?.name">
-        姓名 <b>{{ patientMeta.name }}</b>
+    <div
+      class="v2-paper__meta"
+      data-testid="paper-patient-meta"
+    >
+      <div
+        v-if="patientMeta?.name || strictAuthoritativeIdentity"
+        data-testid="paper-meta-name"
+      >
+        姓名 <b>{{ patientMeta?.name || '未提供' }}</b>
       </div>
-      <div v-if="patientMeta?.sex">
-        性别 <b>{{ patientMeta.sex }}</b>
+      <div
+        v-if="patientMeta?.sex || strictAuthoritativeIdentity"
+        data-testid="paper-meta-sex"
+      >
+        性别 <b>{{ patientMeta?.sex || '未提供' }}</b>
       </div>
-      <div v-if="patientMeta?.age">
-        年龄 <b>{{ patientMeta.age }}</b>
+      <div
+        v-if="formattedAge || strictAuthoritativeIdentity"
+        data-testid="paper-meta-age"
+      >
+        年龄 <b>{{ formattedAge || '未提供' }}</b>
       </div>
       <div
         v-if="patientMeta?.visitId"
         :title="`住院号 ${patientMeta.visitId}`"
+        data-testid="paper-meta-visit"
       >
         住院号 <b>{{ shortVisitId }}</b>
       </div>
-      <div>
-        科室 <b>{{ draft.department || patientMeta?.department || '—' }}</b>
+      <div data-testid="paper-meta-dept">
+        科室 <b>{{ draft.department || patientMeta?.department || '未提供' }}</b>
       </div>
-      <div>
-        入院 <b>{{ shortDate(draft.admission || patientMeta?.admission) || '未取得' }}</b>
+      <div data-testid="paper-meta-admission">
+        入院 <b>{{ shortDate(draft.admission || patientMeta?.admission) || '未提供' }}</b>
       </div>
-      <div>
-        出院 <b>{{ shortDate(draft.discharge || patientMeta?.discharge) || '尚未登记' }}</b>
+      <div data-testid="paper-meta-discharge">
+        出院 <b>{{ shortDate(draft.discharge || patientMeta?.discharge) || (draft.mode === 'inpatient' ? '在院未出院' : '尚未登记') }}</b>
       </div>
-      <div v-if="stayDays > 0">
+      <div
+        v-if="stayDays > 0"
+        data-testid="paper-meta-stay-days"
+      >
         住院天数 <b>{{ stayDays }}天</b>
       </div>
     </div>
@@ -437,6 +453,7 @@ export interface PaperPatientMeta {
   department?: string
   admission?: string
   discharge?: string
+  stayDays?: number | null
 }
 
 const CLINICAL_ORDER: Record<string, number> = {
@@ -457,6 +474,7 @@ const props = withDefaults(
     proseFields: DraftField[]
     values: Record<string, string>
     patientMeta?: PaperPatientMeta | null
+    strictAuthoritativeIdentity?: boolean
     currentKey?: string
     focusedProseKey?: ProseFieldKey
     highlightedSection?: string
@@ -479,6 +497,7 @@ const props = withDefaults(
   }>(),
   {
     patientMeta: null,
+    strictAuthoritativeIdentity: false,
     currentKey: '',
     focusedProseKey: 'course',
     highlightedSection: '',
@@ -525,7 +544,18 @@ const structuredFields = computed(() =>
   ),
 )
 
+const formattedAge = computed(() => {
+  const raw = props.patientMeta?.age
+  if (raw === undefined || raw === null) return ''
+  const text = String(raw).trim()
+  if (!text) return ''
+  return /^\d+(?:\.\d+)?$/.test(text) ? `${text}岁` : text
+})
+
 const stayDays = computed(() => {
+  if (typeof props.patientMeta?.stayDays === 'number' && props.patientMeta.stayDays > 0) {
+    return props.patientMeta.stayDays
+  }
   const adm = props.draft.admission || props.patientMeta?.admission || ''
   const dis = props.draft.discharge || props.patientMeta?.discharge || ''
   if (!adm || !dis) return 0

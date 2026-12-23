@@ -269,13 +269,15 @@ class PostgresIngestRepository:
         batch_id: int,
         start: datetime,
         end: datetime,
+        *,
+        safecheck: bool = False,
     ) -> Mapping[str, int]:
         if not records:
             return {"inserted": 0, "updated": 0, "unchanged": 0}
         try:
             hashes = [record.source_key_hash for record in records]
             with self._data.cursor() as cursor:
-                guarded = self.review_enabled or interface in ORDERS
+                guarded = self.review_enabled or interface in ORDERS or safecheck
                 lock_orders = " FOR UPDATE" if guarded else ""
                 cursor.execute(
                     "SELECT source_key_hash,row_hash,schema_hash,source_window_start "
@@ -306,7 +308,24 @@ class PostgresIngestRepository:
                     )
                     incoming = {r.source_key_hash:r.payload for r in records}
                     for key, previous_payload, previous_window in cursor.fetchall():
-                        if interface in ORDERS:
+                        if safecheck:
+                            from medqc_ingest.safecheck import check_update
+
+                            if existing[key][1] != schema_hash:
+                                raise IngestError(ErrorKind.SCHEMA, "safecheck_schema")
+                            if start < previous_window:
+                                held[key] = "safecheck_window"
+                                continue
+                            try:
+                                check_update(previous_payload, incoming[key])
+                            except IngestError as exc:
+                                if exc.kind != ErrorKind.KEY or exc.location not in {
+                                    "safecheck_status", "safecheck_clock", "safecheck_empty",
+                                    "safecheck_older", "safecheck_same_clock",
+                                }:
+                                    raise
+                                held[key] = exc.location
+                        elif interface in ORDERS:
                             if start < previous_window:
                                 reason = "order_older_window"
                             elif existing[key][1] != schema_hash:
@@ -338,7 +357,7 @@ class PostgresIngestRepository:
                 for record in records:
                     if record.source_key_hash in held:
                         reason = held[record.source_key_hash]
-                        if self.review_enabled:
+                        if self.review_enabled or safecheck:
                             self.record_review(batch_id, interface, record.source_key_hash,
                                                record.row_hash, reason, 1)
                             counts["review_keys"] = counts.get("review_keys", 0) + 1

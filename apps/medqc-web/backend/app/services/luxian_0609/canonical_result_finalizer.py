@@ -139,6 +139,16 @@ _RULE_DATA_GAP_EXPLANATIONS = {
     ("LX0609-04-05-02", "candidate_scope_incomplete"): {"reason_label": "病程正文核对范围不足", "missing_sources": [], "missing_fields": []},
     ("LX0609-08-02-01", "semantic_extraction_unresolved"): {"reason_label": "病程正文抽取待确认", "missing_sources": [], "missing_fields": []},
     ("LX0609-08-02-01", "candidate_scope_incomplete"): {"reason_label": "病程正文核对范围不足", "missing_sources": [], "missing_fields": []},
+    ("LX0609-08-02-02", "positive_assertion_not_explicit"): {
+        "reason_label": "出院前上级医师同意意见待核实",
+        "missing_sources": [],
+        "missing_fields": ["出院前一天或当天病程中明确的上级医师同意出院意见或完整自动出院三项手续"],
+    },
+    ("LX0609-08-02-02", "association_failed"): {
+        "reason_label": "出院意见存在语义冲突待核实",
+        "missing_sources": [],
+        "missing_fields": ["相互一致的出院前上级医师最终意见"],
+    },
     ("LX0609-07-01-03", "semantic_extraction_unresolved"): {"reason_label": '实施事实抽取待确认', "missing_sources": [], "missing_fields": []},
     ("LX0609-04-01-02", "semantic_extraction_unresolved"): {"reason_label": "手术实施目的资料不足或记录冲突", "missing_sources": [], "missing_fields": []},
     ("LX0609-04-01-02", "candidate_scope_incomplete"): {"reason_label": "手术实施目的核对范围不足", "missing_sources": [], "missing_fields": []},

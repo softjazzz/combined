@@ -86,7 +86,29 @@
     </section>
 
     <div
-      v-if="!draft && autoBootstrap"
+      v-if="identityConflictError"
+      class="bootstrap-state"
+      data-testid="identity-conflict-block"
+    >
+      <div class="empty-card">
+        <strong class="empty-title">患者身份核验冲突，已停止展示与操作</strong>
+        <p class="empty-desc">
+          {{ identityConflictError }}
+        </p>
+        <div class="empty-actions">
+          <Button
+            type="primary"
+            data-testid="retry-identity-verify-btn"
+            @click="bootstrapWorkstation()"
+          >
+            重新核验当前病例
+          </Button>
+        </div>
+      </div>
+    </div>
+
+    <div
+      v-else-if="!draft && autoBootstrap"
       class="bootstrap-state"
       data-testid="workstation-bootstrap-state"
     >
@@ -201,7 +223,7 @@
         :admission-dx-text="values.admission_dx || admissionField?.text || ''"
         :discharge-dx-text="values.discharge_dx || dischargeDxField?.text || ''"
         :discharge-dx-locked="Boolean(dischargeDxField?.locked)"
-        :department="draft.department || patientMeta?.department || ''"
+        :department="resolvedPaperPatientMeta?.department || draft.department || ''"
         :coverage="coverage"
         :loading-coverage="refreshingCoverage"
         :diff-notice="materialDiffNotice"
@@ -382,7 +404,8 @@
               :draft="draft"
               :prose-fields="proseFields"
               :values="values"
-              :patient-meta="patientMeta"
+              :patient-meta="resolvedPaperPatientMeta"
+              :strict-authoritative-identity="strictAuthoritativeIdentity"
               :current-key="current?.key"
               :focused-prose-key="focusedProseKey"
               :highlighted-section="highlightedSection"
@@ -1244,6 +1267,19 @@
                     {{ sourceText(fact) }}
                   </p>
                 </details>
+                <div
+                  v-if="fact.document_id"
+                  class="inline-actions"
+                >
+                  <Button
+                    size="small"
+                    type="link"
+                    data-testid="evidence-locate-source-btn"
+                    @click="openSourceDocument(fact.document_id, fact.document_type)"
+                  >
+                    定位原文
+                  </Button>
+                </div>
               </article>
             </template>
             <details
@@ -1624,6 +1660,7 @@ import {
   SavedDraftExistsError,
   SECTION_TITLES,
   saveDraftSession,
+  type AuthorizedPatientIdentity,
   type AvailableStylesCatalog,
   type CheckRequest,
   type CheckResult,
@@ -1670,16 +1707,26 @@ const props = withDefaults(
     documents: EditableMedicalRecordDocument[]
     autoBootstrap?: boolean
     patientMeta?: PaperPatientMeta | null
+    strictAuthoritativeIdentity?: boolean
   }>(),
   {
     autoBootstrap: false,
     patientMeta: null,
+    strictAuthoritativeIdentity: false,
   },
 )
+export interface PanelIdentityStatePayload {
+  caseKey: string
+  status: 'loading' | 'ready' | 'mismatch' | 'unauthorized' | 'error'
+  error: string
+  identity: AuthorizedPatientIdentity | null
+}
 const emit = defineEmits<{
   'open-document': [payload: { documentId: string; documentType?: string }]
+  'identity-state': [payload: PanelIdentityStatePayload]
   'status-change': [
     payload: {
+      caseKey: string
       badge: { label: string; tone: 'red' | 'green' | 'blue' | 'neutral' } | null
       deadline: string
       mode?: 'inpatient' | 'replay'
@@ -1687,6 +1734,9 @@ const emit = defineEmits<{
     },
   ]
 }>()
+
+const authorizedIdentity = ref<AuthorizedPatientIdentity | null>(null)
+const identityConflictError = ref('')
 
 const bootstrapping = ref(false)
 const dismissPrepareSheet = ref(false)
@@ -1897,17 +1947,102 @@ function isProseFieldKey(key: string): key is ProseFieldKey {
   return (PROSE_ORDER as string[]).includes(key)
 }
 
+const resolvedPaperPatientMeta = computed<PaperPatientMeta | null>(() => {
+  const auth = authorizedIdentity.value
+  if (auth) {
+    return {
+      name: auth.name || undefined,
+      sex: auth.sex || undefined,
+      age: auth.age || undefined,
+      visitId: auth.visit_id || props.identity.visit_id || undefined,
+      department: auth.department || draft.value?.department || undefined,
+      admission: auth.admission || draft.value?.admission || undefined,
+      discharge: auth.discharge || draft.value?.discharge || undefined,
+      stayDays: typeof auth.stay_days === 'number' ? auth.stay_days : undefined,
+    }
+  }
+  if (props.strictAuthoritativeIdentity) {
+    if (!draft.value) return null
+    return {
+      visitId: props.identity.visit_id || undefined,
+      department: draft.value.department || undefined,
+      admission: draft.value.admission || undefined,
+      discharge: draft.value.discharge || undefined,
+    }
+  }
+  return props.patientMeta
+})
+
+function verifyAndApplyPatientIdentity(
+  candidate: AuthorizedPatientIdentity | undefined | null,
+  fallbackDraft?: { department?: string; admission?: string; discharge?: string; mode?: 'inpatient' | 'replay' },
+): boolean {
+  if (candidate) {
+    const instMatch = String(candidate.institute_id || '').trim() === props.identity.institute_id.trim()
+    const patMatch = String(candidate.patient_id || '').trim() === props.identity.patient_id.trim()
+    const visitMatch = String(candidate.visit_id || '').trim() === props.identity.visit_id.trim()
+    if (!instMatch || !patMatch || !visitMatch) {
+      const msg = '服务端返回的患者住院身份与当前请求三键不一致，已停止展示与操作，请核实后重新进入。'
+      identityConflictError.value = msg
+      authorizedIdentity.value = null
+      draft.value = undefined
+      prepareData.value = null
+      values.value = {}
+      checked.value = undefined
+      output.value = undefined
+      error.value = msg
+      emit('identity-state', {
+        caseKey: identityKey.value,
+        status: 'mismatch',
+        error: msg,
+        identity: null,
+      })
+      return false
+    }
+    identityConflictError.value = ''
+    authorizedIdentity.value = { ...candidate }
+    emit('identity-state', {
+      caseKey: identityKey.value,
+      status: 'ready',
+      error: '',
+      identity: { ...candidate },
+    })
+    return true
+  }
+  if (props.strictAuthoritativeIdentity && fallbackDraft) {
+    const fallback: AuthorizedPatientIdentity = {
+      institute_id: props.identity.institute_id,
+      patient_id: props.identity.patient_id,
+      visit_id: props.identity.visit_id,
+      name: '',
+      sex: '',
+      age: '',
+      department: fallbackDraft.department || '',
+      admission: fallbackDraft.admission || '',
+      discharge: fallbackDraft.discharge || '',
+      mode: fallbackDraft.mode || '',
+      hospitalization_status: fallbackDraft.mode === 'replay' ? 'discharged' : 'inpatient',
+      source: 'authorized_draft_meta',
+    }
+    identityConflictError.value = ''
+    authorizedIdentity.value = fallback
+    emit('identity-state', {
+      caseKey: identityKey.value,
+      status: 'ready',
+      error: '',
+      identity: fallback,
+    })
+  }
+  return true
+}
+
 const admissionField = computed(() => draft.value?.fields.find((f) => f.key === 'admission_dx'))
 const dischargeDxField = computed(() => draft.value?.fields.find((f) => f.key === 'discharge_dx'))
-const hasProseContent = computed(() =>
-  proseFields.value.some((f) => Boolean((values.value[f.key] || '').trim())),
-)
 const showPrepareSheet = computed(() =>
   Boolean(
     props.autoBootstrap &&
       draft.value &&
       draft.value.method === 'prepared_only' &&
-      !hasProseContent.value &&
       !dismissPrepareSheet.value &&
       draft.value.can_review,
   ),
@@ -2184,6 +2319,14 @@ function resetPatientState() {
   expandedDocId.value = ''
   view.value = 'check'
   dismissPrepareSheet.value = false
+  authorizedIdentity.value = null
+  identityConflictError.value = ''
+  emit('identity-state', {
+    caseKey: identityKey.value,
+    status: 'loading',
+    error: '',
+    identity: null,
+  })
   focusedProseKey.value = 'course'
   inlineCommandRevising.value = false
   inlineCommandDiff.value = null
@@ -2979,6 +3122,7 @@ function discardInlineCommandDiff() {
 }
 
 async function applyPreparedAsDraft(prep: PrepareResult) {
+  if (!verifyAndApplyPatientIdentity(prep.patient_identity, prep)) return
   prepareData.value = prep
   const assembled: DischargeDraft = {
     ...prep,
@@ -3029,7 +3173,14 @@ async function bootstrapWorkstation() {
   bootstrapping.value = true
   busy.value = true
   error.value = ''
+  identityConflictError.value = ''
   lateResponseNotice.value = ''
+  emit('identity-state', {
+    caseKey: myKey,
+    status: 'loading',
+    error: '',
+    identity: null,
+  })
   try {
     let session: DraftSessionState | null = null
     try {
@@ -3042,11 +3193,15 @@ async function bootstrapWorkstation() {
       }
     }
     if (controller.signal.aborted || myKey !== identityKey.value || mySeq !== requestSeq) return
+    if (session?.patient_identity && !verifyAndApplyPatientIdentity(session.patient_identity)) {
+      return
+    }
     if (session && session.exists !== false && session.values && Object.keys(session.values).length) {
       let baseDraft: DischargeDraft | undefined = session.prepared
       if (!baseDraft) {
         const prep = await prepareDraft(props.identity, controller.signal)
         if (controller.signal.aborted || myKey !== identityKey.value || mySeq !== requestSeq) return
+        if (!verifyAndApplyPatientIdentity(prep.patient_identity, prep)) return
         baseDraft = {
           ...prep,
           reminders: [],
@@ -3056,12 +3211,16 @@ async function bootstrapWorkstation() {
         }
       }
       if (baseDraft && baseDraft.fields?.length) {
+        if (!verifyAndApplyPatientIdentity(session.patient_identity || baseDraft.patient_identity, baseDraft)) return
         applyRestoredSessionData(session, baseDraft, { silent: true })
         return
       }
     }
     if (session?.prepared && session.prepared.fields?.length) {
-      await applyPreparedAsDraft(session.prepared as unknown as PrepareResult)
+      await applyPreparedAsDraft({
+        ...(session.prepared as unknown as PrepareResult),
+        patient_identity: session.patient_identity || session.prepared.patient_identity,
+      })
       return
     }
     const prep = await prepareDraft(props.identity, controller.signal)
@@ -3069,7 +3228,17 @@ async function bootstrapWorkstation() {
     await applyPreparedAsDraft(prep)
   } catch (e) {
     if (controller.signal.aborted || myKey !== identityKey.value) return
-    error.value = extractApiErrorMessageFromError(e, '加载出院记录工作台失败，请重试')
+    const status = (e as { response?: { status?: number } })?.response?.status
+    const msg = extractApiErrorMessageFromError(e, '加载出院记录工作台失败，请重试')
+    error.value = msg
+    authorizedIdentity.value = null
+    draft.value = undefined
+    emit('identity-state', {
+      caseKey: myKey,
+      status: status === 403 ? 'unauthorized' : 'error',
+      error: msg,
+      identity: null,
+    })
   } finally {
     if (myKey === identityKey.value) {
       bootstrapping.value = false
@@ -3087,6 +3256,7 @@ async function refreshMaterialCoverage() {
   try {
     const fresh = await prepareDraft(props.identity, controller.signal)
     if (controller.signal.aborted || myKey !== identityKey.value) return
+    if (!verifyAndApplyPatientIdentity(fresh.patient_identity, fresh)) return
     prepareData.value = fresh
     if (fresh.coverage) coverage.value = fresh.coverage
     if (fresh.lab_trends) labTrends.value = fresh.lab_trends
@@ -3613,6 +3783,7 @@ async function restoreDraftSession() {
     if (!baseDraft || !baseDraft.fields?.length) {
       throw new Error('未能加载当前病历编辑上下文，已保留服务端暂存内容，请稍后重试')
     }
+    if (!verifyAndApplyPatientIdentity(session.patient_identity || baseDraft.patient_identity, baseDraft)) return
     applyRestoredSessionData(session, baseDraft, { silent: false })
   } catch (e) {
     if (controller.signal.aborted || myKey !== identityKey.value) return
@@ -3683,6 +3854,7 @@ async function generate(options?: GenerateDraftOptions) {
     const arg = options ?? (model.value || undefined)
     const result = await generateDraft(props.identity, controller.signal, arg)
     if (controller.signal.aborted || myKey !== identityKey.value || mySeq !== requestSeq) return
+    if (!verifyAndApplyPatientIdentity(result.patient_identity, result)) return
     decision.value = 'pending'
     reason.value = ''
     preservedNoneReason.value = ''
@@ -3850,7 +4022,13 @@ async function copySectionText(field: DraftField) {
 }
 watchEffect(() => {
   if (!draft.value) {
-    emit('status-change', { badge: null, deadline: '', mode: undefined, refreshing: refreshingCoverage.value })
+    emit('status-change', {
+      caseKey: identityKey.value,
+      badge: null,
+      deadline: '',
+      mode: undefined,
+      refreshing: refreshingCoverage.value,
+    })
     return
   }
   const badge: { label: string; tone: 'red' | 'green' | 'blue' | 'neutral' } = showPrepareSheet.value
@@ -3861,6 +4039,7 @@ watchEffect(() => {
         ? { label: `${problems.value.length} 项必须修正`, tone: 'red' }
         : { label: '待审核', tone: 'blue' }
   emit('status-change', {
+    caseKey: identityKey.value,
     badge,
     deadline: draft.value.deadline || '',
     mode: draft.value.mode,
@@ -3868,7 +4047,7 @@ watchEffect(() => {
   })
 })
 
-defineExpose({ refreshMaterialCoverage })
+defineExpose({ refreshMaterialCoverage, bootstrapWorkstation })
 </script>
 
 <style scoped>

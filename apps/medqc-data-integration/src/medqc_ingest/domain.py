@@ -481,6 +481,10 @@ def project_record(
     for field in publish.primary_key:
         if projected.get(field) in (None, ""):
             raise IngestError(ErrorKind.PUBLISH_CONTRACT, f"missing_target_key:{field}")
+    if spec.name == "web.surgery_safecheck_record" and "surgeon_statement" in publish.required_columns:
+        from medqc_ingest.safecheck import validate
+
+        validate(payload)
     return projected
 
 

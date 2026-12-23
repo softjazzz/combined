@@ -434,6 +434,7 @@ import QcRunSelectedControl, {
 import BatchQcResultsPanel from './components/workbench/BatchQcResultsPanel.vue'
 import type { SichuanBatchJob } from './semantic-rules/types'
 import { buildCaseRecordKey } from './utils/caseRecordKey'
+import { buildDoctorWorkstationLocation } from './utils/doctorWorkstationRoute'
 import {
   resolveBatchResultRecords,
   toComparisonFocusFromBatchItem,
@@ -1032,28 +1033,21 @@ const medicalRecordFocus = ref<PatientRecord | null>(null)
 const medicalRecordInitialTab = ref<'documents' | 'panorama'>('documents')
 const canOpenRecordBrief = canActiveUserViewPatientPanorama()
 
-/** 列表行「医生工作台」：全屏打开独立患者工作台（出院记录 / 查房要点 / 全景 / 文书） */
+/** 列表行「医生工作台」：全屏打开独立患者工作台（仅传递三键与清洗后返回路径，不携带患者展示信息） */
 function handleOpenDoctorWorkstation(recordKey: string) {
   const record = allRecords.value.find(
     (candidate) => candidate.recordKey === recordKey && hasCompleteRecordIdentity(candidate),
   )
-  if (!record || !router) return
-  void router.push({
-    name: 'WorkstationV5PatientWorkstation',
-    query: {
-      institute_id: record.instituteId || '',
-      patient_id: record.patientId || '',
-      visit_id: record.visitId || '',
-      name: record.name || '',
-      sex: record.sex || '',
-      age: record.age ? String(record.age) : '',
-      department: record.department || '',
-      admission: record.admissionDate || '',
-      discharge: record.dischargeDate || '',
+  if (!record || !router || !record.instituteId || !record.patientId || !record.visitId) return
+  void router.push(
+    buildDoctorWorkstationLocation({
+      instituteId: record.instituteId,
+      patientId: record.patientId,
+      visitId: record.visitId,
       tab: 'discharge',
       from: route.fullPath,
-    },
-  })
+    }),
+  )
 }
 
 /** 列表行「AI 速读」：打开同一病历抽屉并直接进入速读视图 */

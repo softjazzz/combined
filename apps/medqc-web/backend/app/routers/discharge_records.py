@@ -1,6 +1,8 @@
 """会话内标准出院记录。各入口均先核验病例，自检和审核重取材料且不重跑模型。"""
+from datetime import date, datetime
 from hmac import compare_digest
-from typing import Annotated, Literal
+import re
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
@@ -309,6 +311,122 @@ def _available_styles_for_department(department: str | None) -> dict:
         }
 
 
+def _clean_identity_text(value: Any) -> str:
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def _normalize_sex_label(raw: Any) -> str:
+    text = _clean_identity_text(raw)
+    if not text:
+        return ""
+    if text in {"1", "M", "m", "male", "Male", "男性"}:
+        return "男"
+    if text in {"2", "F", "f", "female", "Female", "女性"}:
+        return "女"
+    return text
+
+
+def _parse_iso_datetime_or_date(raw: Any) -> datetime | date | None:
+    if isinstance(raw, datetime):
+        return raw
+    if isinstance(raw, date):
+        return raw
+    text = _clean_identity_text(raw)
+    if not text:
+        return None
+    normalized = text.replace("T", " ").strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            parsed = datetime.strptime(normalized[: len(fmt) + 2].strip(), fmt)
+            return parsed if "H" in fmt else parsed.date()
+        except ValueError:
+            continue
+    match = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})", normalized)
+    if match:
+        try:
+            return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+        except ValueError:
+            return None
+    return None
+
+
+def _resolve_patient_age(reg: dict[str, Any], page: dict[str, Any], admission: str) -> str:
+    for row in (reg, page):
+        raw_age = _clean_identity_text(row.get("age"))
+        if raw_age:
+            return f"{raw_age}岁" if re.fullmatch(r"\d+(?:\.\d+)?", raw_age) else raw_age
+        raw_year = _clean_identity_text(row.get("age_year"))
+        if raw_year:
+            return f"{raw_year}岁" if re.fullmatch(r"\d+(?:\.\d+)?", raw_year) else raw_year
+        raw_month = _clean_identity_text(row.get("age_month"))
+        if raw_month:
+            return f"{raw_month}月" if re.fullmatch(r"\d+(?:\.\d+)?", raw_month) else raw_month
+    # 当结构化年龄为空时，仅按权威出生日期与本次入院日期统一计算，绝不依赖前端或 URL 传入
+    birth_raw = reg.get("birthday") or page.get("birthday")
+    birth_parsed = _parse_iso_datetime_or_date(birth_raw)
+    adm_parsed = _parse_iso_datetime_or_date(admission)
+    if birth_parsed and adm_parsed:
+        b_date = birth_parsed.date() if isinstance(birth_parsed, datetime) else birth_parsed
+        a_date = adm_parsed.date() if isinstance(adm_parsed, datetime) else adm_parsed
+        if a_date >= b_date:
+            years = a_date.year - b_date.year - ((a_date.month, a_date.day) < (b_date.month, b_date.day))
+            if years >= 0:
+                return f"{years}岁"
+    return ""
+
+
+def _compute_stay_days(admission: str, discharge: str) -> int | None:
+    start = _parse_iso_datetime_or_date(admission)
+    end = _parse_iso_datetime_or_date(discharge)
+    if not start or not end:
+        return None
+    start_dt = start if isinstance(start, datetime) else datetime(start.year, start.month, start.day)
+    end_dt = end if isinstance(end, datetime) else datetime(end.year, end.month, end.day)
+    if end_dt < start_dt:
+        return None
+    return max(1, round((end_dt - start_dt).total_seconds() / 86400))
+
+
+def _build_patient_identity(material, draft) -> dict[str, Any]:
+    """基于已完成三键授权核验的住院登记与首页材料，生成唯一权威患者身份元数据。"""
+    reg = dict(material.registration or {})
+    page = dict(material.frontpage or {})
+    identity = dict(material.identity or {})
+    name = (
+        _clean_identity_text(reg.get("name"))
+        or _clean_identity_text(reg.get("patient_name"))
+        or _clean_identity_text(reg.get("pat_name"))
+        or _clean_identity_text(page.get("name"))
+        or _clean_identity_text(page.get("patient_name"))
+        or _clean_identity_text(page.get("pat_name"))
+    )
+    sex = _normalize_sex_label(reg.get("sex") or page.get("sex"))
+    admission = _clean_identity_text(draft.meta.get("admission"))
+    discharge = _clean_identity_text(draft.meta.get("discharge"))
+    department = _clean_identity_text(draft.meta.get("department"))
+    age = _resolve_patient_age(reg, page, admission)
+    mode = _clean_identity_text(draft.meta.get("mode"))
+    return {
+        "institute_id": _clean_identity_text(identity.get("institute_id")),
+        "patient_id": _clean_identity_text(identity.get("patient_id")),
+        "visit_id": _clean_identity_text(identity.get("visit_id")),
+        "name": name,
+        "sex": sex,
+        "age": age,
+        "department": department,
+        "admission": admission,
+        "discharge": discharge,
+        "stay_days": _compute_stay_days(admission, discharge),
+        "mode": mode,
+        "hospitalization_status": "discharged" if mode == "replay" else "inpatient",
+        "inpat_no": _clean_identity_text(reg.get("inpat_no")) or _clean_identity_text(page.get("inpat_no")),
+        "mr_no": _clean_identity_text(reg.get("mr_no")) or _clean_identity_text(page.get("mr_no")),
+        "source": "authorized_material",
+    }
+
+
 def _read(request, user, payload):
     identity = {k: getattr(payload, k) for k in ("institute_id", "patient_id", "visit_id")}
     _, _, _, roles = _resolve_authorized_tri_key(request, user, **identity)
@@ -356,8 +474,10 @@ def prepare_workstation(
         draft_revision = int(session.get("draft_revision") or 0)
         has_saved_session = bool(session.get("exists"))
         saved_session_updated_at = session.get("updated_at")
+    patient_identity = _build_patient_identity(material, draft)
     return success_response({
         **rendered,
+        "patient_identity": patient_identity,
         "coverage": coverage,
         "lab_trends": lab_trends,
         "available_styles": available_styles,
@@ -534,8 +654,10 @@ async def generate(request: Request, response: Response, payload: Generate, user
         preflight_res,
         confirmed_supplements=validated_supplements,
     )
+    patient_identity = _build_patient_identity(material, draft)
     result = {
         **data,
+        "patient_identity": patient_identity,
         "can_review": can_review,
         "coverage": coverage,
         "lab_trends": lab_trends,
@@ -625,8 +747,10 @@ def load_draft_session(
                         })
                         affected_fields.append(key)
         rx_status = (draft.meta.get("verification") or {}).get("prescription")
+        patient_identity = _build_patient_identity(material, draft)
         prepared = {
             **rendered,
+            "patient_identity": patient_identity,
             "method": "restored",
             "can_review": can_review,
             "coverage": _build_coverage(material, draft),
@@ -636,6 +760,7 @@ def load_draft_session(
         }
         return success_response({
             **session,
+            "patient_identity": patient_identity,
             "current_material_version": current_version,
             "material_changed": material_changed,
             "material_change_details": {

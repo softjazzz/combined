@@ -78,6 +78,8 @@ NEW = {
 def policy_for(root):
     manifest = json.loads((root / "MANIFEST.json").read_bytes())
     expected = (manifest.get("cdm_reader_gate") or {}).get("policy_sha256")
+    if not expected and manifest.get("projection_revision") == "final04+safecheck-v1":
+        raise ValueError("safecheck_policy")
     if not expected and manifest.get("package_revision") != "SYNC-UPGRADE-FINAL-04":
         return None
     data = (root / POLICY).read_bytes()
@@ -88,6 +90,13 @@ def policy_for(root):
         or not (set(NEW) | {HEADER, ITEM}) <= policy["sources"].keys()
     ):
         raise ValueError("reader_policy")
+    if manifest.get("projection_revision") == "final04+safecheck-v1":
+        from medqc_ingest.safecheck import FIELDS
+
+        name = "surgery_safecheck_record"
+        if not policy["sources"].get(name, {}).get("full"):
+            raise ValueError("safecheck_policy")
+        policy["additions"] = {name: set(FIELDS)}
     return policy
 
 
@@ -164,7 +173,7 @@ def check_access(q, tables, policy, phase):
         if spec["alias"] and "document_status" not in available and "documentstatus" in available:
             selected.add("documentstatus")
         required = set(spec["required"])
-        added = NEW.get(table, set())
+        added = NEW.get(table, set()) | policy.get("additions", {}).get(table, set())
         selected = selected | ((required | added) & available)
         row["contract_gaps"] = sorted(set(spec["declared"]) - available - required)
         row["optional"] = spec["optional"]
@@ -310,7 +319,8 @@ def require_report(root, path):
                     row["status"] == "readable"
                     and not row["denied"]
                     and not row["missing"]
-                    and (set(policy["sources"][key]["required"]) | NEW.get(key, set()))
+                    and (set(policy["sources"][key]["required"]) | NEW.get(key, set())
+                         | policy.get("additions", {}).get(key, set()))
                     <= set(row["projection"])
                 )
             if not valid:

@@ -3601,6 +3601,7 @@ describe('CustomerSampleValidationView', () => {
     expect(wrapper.find('.record-actions').text()).not.toContain('已就绪')
     expect(wrapper.find('.record-actions').text()).not.toContain('查看详情')
     expect(wrapper.findAll('.customer-sample-secondary-link').map((node) => node.text())).toEqual([
+      '医生工作台',
       '查看病历',
       '查看结果',
       '创建副本',
