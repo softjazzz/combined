@@ -319,13 +319,15 @@ export function useMdtGeneration(form: Form) {
       selection.value = next
       return next
     } catch (error) {
-      if (seq === generation && form.sourceUnchanged() && !form.handleError(error)) {
+      if (seq === generation && form.sourceUnchanged()) {
         confirmed.value = false
-        submitHint.value =
-          error instanceof MdtPrepareError && error.status === 422
-            ? error.message
-            : '提交结果未确认，请先核对最近任务。'
-        void refreshVersions()
+        if (!form.handleError(error)) {
+          submitHint.value =
+            error instanceof MdtPrepareError && error.status === 422
+              ? error.message
+              : '提交结果未确认，请先核对最近任务。'
+          void refreshVersions()
+        }
       }
       return undefined
     } finally {

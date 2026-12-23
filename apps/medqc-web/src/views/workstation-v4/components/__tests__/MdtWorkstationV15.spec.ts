@@ -920,4 +920,87 @@ describe('AI 医生工作台 V1.5 MDT 接入与 Codex 复审反例永久回归',
     expect(wrapper.get('[data-testid="mdt-cov-exam_reports"]').attributes('data-status')).toBe('unknown_coverage')
     wrapper.unmount()
   })
+
+  it('R2.1 P1-2B：起草提交期间病历资料更新返回 409 mdt_source_outdated 时撤销旧确认并清理失效会诊与 AI 派生议题，保留医生手工议题且保持原取材范围', async () => {
+    const draft = editableDraft()
+    draft.source_outdated = false
+    draft.content_json.discussion_points = [
+      { text: '医生手工议题', origin: 'doctor' },
+      { text: '原会诊目的', origin: 'consultation' },
+      { text: '原材料AI议题', origin: 'ai', ai_original: '原材料AI议题' },
+    ]
+    const refreshedPrepared = samplePrepared({
+      source_content_hash: 'a'.repeat(64),
+      consultation_requests: [],
+    })
+
+    vi.mocked(prepareMdt)
+      .mockResolvedValueOnce(samplePrepared())
+      .mockResolvedValueOnce(refreshedPrepared)
+    vi.mocked(listMdtVersions).mockResolvedValue({
+      materials: [
+        {
+          job_id: 'J1',
+          material_id: draft.material_id,
+          version: draft.version,
+          status: 'draft',
+          cutoff_time: draft.cutoff_time,
+          mode: draft.mode,
+          created_at: draft.cutoff_time,
+        },
+      ],
+    })
+    vi.mocked(getMdtDraft).mockResolvedValue(draft)
+    vi.mocked(submitMdt)
+      .mockRejectedValueOnce(new MdtPrepareError('取材已变化，请核对更新后的资料。', 409, true, 'mdt_source_outdated'))
+      .mockResolvedValueOnce({ job_id: 'J2', material_id: 'M-V15-2' })
+    vi.mocked(getMdtJob).mockResolvedValueOnce({
+      job_id: 'J2',
+      material_id: 'M-V15-2',
+      status: 'succeeded',
+      stage: 'S7',
+      percent: 100,
+    })
+
+    const wrapper = mount(MdtWorkstationTab, { props: { identity, active: true }, global: globalStubs })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="mdt-reconfigure-btn"]').trigger('click')
+    await flushPromises()
+
+    await wrapper.get('[data-testid="mdt-prep-confirm-checkbox"]').setValue(true)
+    await wrapper.get('[data-testid="mdt-prep-submit-btn"]').trigger('click')
+    await flushPromises()
+
+    // 1. 已触发按原取材范围的自动刷新，且刷新后必须撤销旧确认并禁用提交按钮
+    expect(prepareMdt).toHaveBeenCalledTimes(2)
+    expect(vi.mocked(prepareMdt).mock.calls[1][0]).toMatchObject({
+      mode: draft.mode,
+      cutoff_time: draft.cutoff_time,
+      anchor_type: 'consultation',
+      anchor_record_id: 'C1',
+    })
+    expect(submitMdt).toHaveBeenCalledTimes(1)
+    expect((wrapper.get('[data-testid="mdt-prep-confirm-checkbox"]').element as HTMLInputElement).checked).toBe(false)
+    expect((wrapper.get('[data-testid="mdt-prep-submit-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect(wrapper.find('[data-testid="mdt-scope-stale-notice"]').exists()).toBe(true)
+
+    // 2. 未重新勾选前直接点击提交不得发出第二次请求
+    await wrapper.get('[data-testid="mdt-prep-submit-btn"]').trigger('click')
+    await flushPromises()
+    expect(submitMdt).toHaveBeenCalledTimes(1)
+
+    // 3. 医生重新勾选确认后再次提交：使用最新材料哈希，仅保留医生手工议题，已清理过期会诊与 AI 派生议题
+    await wrapper.get('[data-testid="mdt-prep-confirm-checkbox"]').setValue(true)
+    await wrapper.get('[data-testid="mdt-prep-submit-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(submitMdt).toHaveBeenCalledTimes(2)
+    expect(vi.mocked(submitMdt).mock.calls[1][0]).toMatchObject({
+      source_content_hash: 'a'.repeat(64),
+      confirmed: true,
+      discussion_points: [{ text: '医生手工议题', origin: 'doctor' }],
+    })
+    wrapper.unmount()
+  })
 })

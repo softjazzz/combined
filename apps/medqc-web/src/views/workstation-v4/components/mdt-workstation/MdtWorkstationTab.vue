@@ -743,17 +743,29 @@ function sourceUnchanged() {
 function handleError(error: unknown): boolean {
   if (!(error instanceof MdtPrepareError)) return false
   if (error.status === 409 && error.code === 'mdt_revision_conflict') {
+    confirmed.value = false
     revisionConflict.value = true
     submitHint.value = error.message
     return true
   }
   if (error.status === 409 && error.outdated && prepared.value) {
+    confirmed.value = false
+    stripNonDoctorQuestions()
+    scopeStaleNotice.value =
+      '提交期间病历资料已更新，已撤销旧确认并清理失效的旧会诊及 AI 派生议题（医生手工议题已保留），请核对最新资料后重新确认提交。'
     submitHint.value = '取材已变化，请重新核对资料与讨论议题后再提交。'
-    void refreshMaterialCoverage({
+    const refreshScope: TargetScope = {
       mode: prepared.value.selected.mode,
       cutoff_time: prepared.value.selected.cutoff_time,
-      ...(prepared.value.selected.anchor || {}),
-    })
+      ...(prepared.value.selected.anchor
+        ? {
+            anchor_type: prepared.value.selected.anchor.anchor_type,
+            anchor_record_id: prepared.value.selected.anchor.anchor_record_id ?? null,
+          }
+        : {}),
+    }
+    prepared.value = undefined
+    void refreshMaterialCoverage(refreshScope)
     return true
   }
   if (error.status && [401, 403, 404].includes(error.status)) {
