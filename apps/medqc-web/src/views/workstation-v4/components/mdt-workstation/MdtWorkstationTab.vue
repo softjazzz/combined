@@ -3,7 +3,7 @@
     class="mdt-ws-stage"
     data-testid="mdt-workstation-tab"
   >
-    <!-- 左侧 280px 共享患者资料栏（原始诊断 + 8 类 7 态覆盖 + 公共检验趋势底座） -->
+    <!-- 左侧 280px 共享患者资料栏（原始诊断 + 8 类 7 态覆盖 + 截止时点检验趋势） -->
     <aside
       class="mdt-ws-side"
       aria-label="MDT 患者临床资料"
@@ -11,7 +11,7 @@
     >
       <div class="mdt-ws-side__head">
         <span>患者资料</span>
-        <small>与工作台同源</small>
+        <small>按当前取材时点对齐</small>
       </div>
       <div class="mdt-ws-side__body">
         <section class="mdt-ws-blk">
@@ -34,7 +34,7 @@
             v-else
             class="mdt-ws-empty"
           >
-            {{ activeDraft ? '本例暂无独立结构化诊断记录' : '生成或打开草稿后同步展示结构化诊断' }}
+            {{ activeDraft ? '本例截止时点暂无独立结构化诊断记录' : '生成或打开草稿后同步展示结构化诊断' }}
           </p>
         </section>
 
@@ -44,7 +44,9 @@
         >
           <h4>
             <span>本次住院资料</span>
-            <span class="mdt-ws-blk__r">7 态覆盖</span>
+            <span class="mdt-ws-blk__r">
+              {{ activeCutoffShort ? `截至 ${activeCutoffShort}` : '7 态覆盖' }}
+            </span>
           </h4>
           <div
             v-if="coverageItems.length"
@@ -79,7 +81,7 @@
           <div class="mdt-ws-src-acts">
             <button
               type="button"
-              class="mdt-ws-btn"
+              class="mq-btn mdt-ws-btn"
               :disabled="loading"
               data-testid="mdt-refresh-coverage-btn"
               @click="refreshMaterialCoverage()"
@@ -95,17 +97,19 @@
         >
           <h4>
             <span>关键检验趋势</span>
-            <span class="mdt-ws-blk__r">公共趋势底座</span>
+            <span class="mdt-ws-blk__r">
+              {{ activeCutoffShort ? `≤ ${activeCutoffShort}` : '公共趋势底座' }}
+            </span>
           </h4>
           <p
-            v-if="loadingTrends"
+            v-if="loading && !displayedTrendItems.length"
             class="mdt-ws-empty"
           >
-            正在读取检验趋势…
+            正在按取材时点计算检验趋势…
           </p>
-          <template v-else-if="labTrends && labTrends.items.length">
+          <template v-else-if="displayedTrendItems.length">
             <div
-              v-for="item in labTrends.items.slice(0, 4)"
+              v-for="item in displayedTrendItems.slice(0, 4)"
               :key="item.trend_key"
               class="mdt-ws-trend"
             >
@@ -129,7 +133,10 @@
             v-else
             class="mdt-ws-empty"
           >
-            暂未读取到可计算趋势的结构化检验结果
+            {{
+              trendUnavailableHint
+                || '当前取值截止时点前暂未读取到可展示的结构化检验趋势'
+            }}
           </p>
         </section>
       </div>
@@ -148,7 +155,7 @@
           <p>{{ blockedReason }}</p>
           <button
             type="button"
-            class="mdt-ws-btn"
+            class="mq-btn mdt-ws-btn"
             @click="bootstrap()"
           >
             重新加载
@@ -163,7 +170,7 @@
         :case-ref="identity"
         :material-id="activeMaterialId"
         :versions="versions"
-        @reconfigure="openPrepare()"
+        @reconfigure="openPrepare"
         @regenerate="openRegenerate"
         @select-version="selectVersion"
         @draft-change="handleDraftChange"
@@ -187,7 +194,7 @@
               {{ jobError }}
               <button
                 type="button"
-                class="mdt-ws-btn"
+                class="mq-btn mdt-ws-btn"
                 @click="openPrepare()"
               >
                 返回配置
@@ -242,7 +249,7 @@
             <button
               v-if="versions.length"
               type="button"
-              class="mdt-ws-btn"
+              class="mq-btn mdt-ws-btn"
               @click="selectVersion(versions[0].material_id)"
             >
               返回最新草稿 V{{ versions[0].version }}
@@ -267,7 +274,7 @@
               <p class="mdt-ws-prep-lead">{{ failure }}</p>
               <button
                 type="button"
-                class="mdt-ws-btn mdt-ws-btn--primary"
+                class="mq-btn mq-btn--primary mdt-ws-btn--primary"
                 @click="bootstrap()"
               >
                 重试
@@ -284,7 +291,16 @@
                 class="mdt-ws-notice"
                 data-testid="mdt-regen-lock-notice"
               >
-                正在基于 V{{ regenBase.version }}（r{{ regenBase.revision }}）重新生成新版本，已锁定并发版本基准；如期间被他人修改将拒绝覆盖。
+                正在基于 V{{ regenBase.version }}（r{{ regenBase.revision }}）重新配置或生成新版本，已锁定并发版本基准；如期间原稿被修改将拒绝提交并提示冲突。
+              </div>
+
+              <div
+                v-if="adoptNotice"
+                class="mdt-ws-notice"
+                role="status"
+                data-testid="mdt-adopt-notice"
+              >
+                {{ adoptNotice }}
               </div>
 
               <div class="mdt-ws-step">
@@ -338,7 +354,7 @@
                     >
                     <button
                       type="button"
-                      class="mdt-ws-btn"
+                      class="mq-btn mdt-ws-btn"
                       :disabled="!customDept.trim()"
                       @click="addCustomDepartment"
                     >
@@ -357,18 +373,26 @@
                     :key="q.key"
                     class="mdt-ws-q-row"
                   >
-                    <textarea
-                      v-model="q.text"
-                      rows="2"
-                      maxlength="500"
-                      :aria-label="`讨论议题 ${idx + 1}`"
-                      placeholder="请用中性临床问题表述本次需要多学科讨论的重点…"
-                      @input="confirmed = false"
-                    />
+                    <div class="mdt-ws-q-field">
+                      <span
+                        v-if="q.aiOriginal || q.requestId"
+                        class="mdt-ws-origin-tag"
+                      >
+                        {{ q.aiOriginal ? 'AI 补充建议' : '会诊申请预填' }}
+                      </span>
+                      <textarea
+                        v-model="q.text"
+                        rows="2"
+                        maxlength="500"
+                        :aria-label="`讨论议题 ${idx + 1}`"
+                        placeholder="请用中性临床问题表述本次需要多学科讨论的重点…"
+                        @input="confirmed = false"
+                      />
+                    </div>
                     <button
                       v-if="questions.length > 1"
                       type="button"
-                      class="mdt-ws-btn"
+                      class="mq-btn mdt-ws-btn"
                       @click="removeQuestion(q.key)"
                     >
                       移除
@@ -378,14 +402,14 @@
                     <button
                       v-if="questions.length < 5"
                       type="button"
-                      class="mdt-ws-btn"
+                      class="mq-btn mdt-ws-btn"
                       @click="addQuestion()"
                     >
                       + 追加议题
                     </button>
                     <button
                       type="button"
-                      class="mdt-ws-btn"
+                      class="mq-btn mdt-ws-btn"
                       :disabled="suggesting || !enabled"
                       @click="suggest()"
                     >
@@ -410,7 +434,7 @@
                       <span>[{{ item.kind }}] {{ item.text }}</span>
                       <button
                         type="button"
-                        class="mdt-ws-btn"
+                        class="mq-btn mdt-ws-btn"
                         :disabled="!canAdopt(item)"
                         @click="adopt(item)"
                       >
@@ -457,15 +481,25 @@
                 v-if="submitHint || inputError"
                 class="mdt-ws-alert"
                 role="alert"
+                data-testid="mdt-prep-submit-alert"
               >
-                {{ submitHint || inputError }}
+                <span>{{ submitHint || inputError }}</span>
+                <button
+                  v-if="revisionConflict"
+                  type="button"
+                  class="mq-btn mdt-ws-btn"
+                  data-testid="mdt-conflict-reload-btn"
+                  @click="bootstrap()"
+                >
+                  重新加载最新版本
+                </button>
               </div>
 
               <div class="mdt-ws-prep-foot">
                 <span class="mdt-ws-empty">生成后自动进入纸面审阅 · 全程零红黄灯</span>
                 <button
                   type="button"
-                  class="mdt-ws-btn mdt-ws-btn--primary"
+                  class="mq-btn mq-btn--primary mdt-ws-btn--primary"
                   data-testid="mdt-prep-submit-btn"
                   :disabled="!canSubmit"
                   @click="submitAndTrack()"
@@ -527,14 +561,17 @@ import {
   type MdtVersion,
   type PanoramaCaseRef,
   type PreparedCase,
+  type PrepareRequest,
 } from '@/services/mdt-material-service'
-import { fetchLabTrends, type LabTrendsResult } from '@/services/discharge-records'
+import type { LabTrendItem } from '@/services/discharge-records'
 import { clinicalSourceForRequest, MDT_PREPARE_PATH } from '@/utils/clinical-source'
+import { buildCaseRecordKey } from '../../utils/caseRecordKey'
 import { formatPaddedQcTaskDateTime } from '../../utils/qcTaskTime'
 import MdtMaterialView from '../../MdtMaterialView.vue'
 import { useMdtGeneration, type MdtQuestion } from '../useMdtGeneration'
 
 export interface MdtTabStatusPayload {
+  caseKey?: string
   available: boolean
   badge: { label: string; tone: 'green' | 'blue' | 'amber' | 'neutral' } | null
   refreshing: boolean
@@ -553,6 +590,7 @@ const JOB_STAGES: Record<string, string> = {
 
 const props = defineProps<{
   identity: PanoramaCaseRef
+  caseKey?: string
   active?: boolean
 }>()
 
@@ -560,14 +598,20 @@ const emit = defineEmits<{
   'status-change': [payload: MdtTabStatusPayload]
 }>()
 
+const resolvedCaseKey = computed(
+  () =>
+    props.caseKey ||
+    buildCaseRecordKey(props.identity.institute_id, props.identity.patient_id, props.identity.visit_id),
+)
+
 const prepared = shallowRef<PreparedCase>()
 const activeDraft = shallowRef<MdtDraft>()
-const labTrends = shallowRef<LabTrendsResult | null>(null)
 const loading = ref(false)
-const loadingTrends = ref(false)
 const historyOnly = ref(false)
 const blockedReason = ref('')
 const failure = ref('')
+const adoptNotice = ref('')
+const revisionConflict = ref(false)
 const viewMode = ref<'prepare' | 'progress' | 'review'>('prepare')
 const activeMaterialId = ref('')
 const regenBase = shallowRef<{ materialId: string; revision: number; version: number } | undefined>()
@@ -582,10 +626,10 @@ const confirmed = ref(false)
 const jobState = shallowRef<MdtJob>()
 const jobError = ref('')
 let pollTimer: ReturnType<typeof setTimeout> | undefined
-let trendsAbort: AbortController | null = null
 let questionSeq = 1
 let initialSource = clinicalSourceForRequest(MDT_PREPARE_PATH)
 let loadSeq = 0
+let pollSeq = 0
 
 function sourceUnchanged() {
   return initialSource === clinicalSourceForRequest(MDT_PREPARE_PATH)
@@ -594,7 +638,17 @@ function sourceUnchanged() {
 function handleError(error: unknown): boolean {
   if (!(error instanceof MdtPrepareError)) return false
   if (error.status === 409 && error.code === 'mdt_revision_conflict') {
+    revisionConflict.value = true
     submitHint.value = error.message
+    return true
+  }
+  if (error.status === 409 && error.outdated && prepared.value) {
+    submitHint.value = '取材已变化，请重新核对资料与讨论议题后再提交。'
+    void refreshMaterialCoverage({
+      mode: prepared.value.selected.mode,
+      cutoff_time: prepared.value.selected.cutoff_time,
+      ...(prepared.value.selected.anchor || {}),
+    })
     return true
   }
   if (error.status && [401, 403, 404].includes(error.status)) {
@@ -654,8 +708,96 @@ const jobStageLabel = computed(() => {
   return stage ? `${prefix} · ${stage}` : prefix
 })
 
-const coverageItems = computed<MdtSourceCoverageItem[]>(() => prepared.value?.source_coverage || [])
+const activeCutoffIso = computed(() => {
+  if (viewMode.value === 'review' && activeDraft.value?.cutoff_time) {
+    return activeDraft.value.cutoff_time
+  }
+  return prepared.value?.selected?.cutoff_time || ''
+})
+
+const activeCutoffShort = computed(() => {
+  const raw = activeCutoffIso.value
+  if (!raw) return ''
+  const formatted = formatPaddedQcTaskDateTime(raw)
+  const m = formatted.match(/^\d{4}-(\d{2}-\d{2}\s+\d{2}:\d{2})/)
+  return m ? m[1] : formatted
+})
+
+function parseIsoMs(raw?: string | null): number {
+  if (!raw) return Number.NaN
+  return Date.parse(raw.trim().replace(' ', 'T'))
+}
+
+function buildFallbackCoverageFromDraft(draft: MdtDraft): MdtSourceCoverageItem[] {
+  const avail = draft.content_json.source_availability || {}
+  const mapStatus = (v?: string): { status: MdtCoverageStatus; label: string } => {
+    if (v === 'available') return { status: 'available', label: '已获取' }
+    if (v === 'missing') return { status: 'not_integrated', label: '暂未接入' }
+    if (v === 'empty') return { status: 'empty_confirmed', label: '确认无记录' }
+    return { status: 'unknown_coverage', label: '覆盖未知' }
+  }
+  const labS = mapStatus(avail.lab)
+  const examS = mapStatus(avail.exam)
+  const ordS = mapStatus(avail.drug_order)
+  return [
+    { source_key: 'lab_reports', label: '检验报告', status: labS.status, status_label: labS.label, count: (draft.content_json.labs || []).length },
+    { source_key: 'exam_reports', label: '影像/辅助检查', status: examS.status, status_label: examS.label, count: (draft.content_json.exams || []).length },
+    { source_key: 'drug_orders', label: '在用长期医嘱', status: ordS.status, status_label: ordS.label, count: (draft.content_json.orders || []).length },
+  ]
+}
+
+const coverageItems = computed<MdtSourceCoverageItem[]>(() => {
+  if (viewMode.value === 'review' && activeDraft.value) {
+    if (activeDraft.value.source_coverage?.length) {
+      return activeDraft.value.source_coverage
+    }
+    // 仅当当前查看版本与 prepared 处于同一取材截止时点时复用 prepared.source_coverage，避免历史版本串入最新覆盖
+    if (
+      prepared.value?.source_coverage?.length &&
+      parseIsoMs(prepared.value.selected.cutoff_time) === parseIsoMs(activeDraft.value.cutoff_time)
+    ) {
+      return prepared.value.source_coverage
+    }
+    return buildFallbackCoverageFromDraft(activeDraft.value)
+  }
+  return prepared.value?.source_coverage || []
+})
+
 const railDiagnoses = computed(() => activeDraft.value?.content_json.raw_diagnoses || [])
+
+const rawTrendBundle = computed(() => {
+  if (viewMode.value === 'review' && activeDraft.value) {
+    return activeDraft.value.lab_trends ?? null
+  }
+  return prepared.value?.lab_trends ?? null
+})
+
+const trendUnavailableHint = computed(() => {
+  if (viewMode.value === 'review' && activeDraft.value && activeDraft.value.lab_trends == null) {
+    return '当前历史版本未附带截止时点检验趋势，为避免混入截止后资料已暂不展示。'
+  }
+  if (!activeCutoffIso.value) {
+    return '尚未确认取材截止时点，检验趋势暂不可用。'
+  }
+  return ''
+})
+
+// 仅消费服务端按当前 MDT cutoff_time 裁剪计算的趋势，再做一层截止时点兜底防御，绝不展示截止之后的化验值
+const displayedTrendItems = computed<LabTrendItem[]>(() => {
+  const bundle = rawTrendBundle.value
+  if (!bundle?.items?.length) return []
+  const cutoffMs = parseIsoMs(activeCutoffIso.value)
+  if (!Number.isFinite(cutoffMs)) return []
+  return bundle.items.filter((item) => {
+    const pts = item.points || []
+    if (!pts.length) return true
+    return pts.every((pt) => {
+      const t = parseIsoMs(pt.time)
+      return !Number.isFinite(t) || t <= cutoffMs
+    })
+  })
+})
+
 const suggestedDeptPool = computed(() =>
   Array.from(new Set([...(prepared.value?.default_departments || []), ...departments.value, ...COMMON_DEPTS])),
 )
@@ -702,7 +844,7 @@ function emitStatus(available = true) {
       badge = { label: '未起草', tone: 'neutral' }
     }
   }
-  emit('status-change', { available, badge, refreshing: loading.value })
+  emit('status-change', { caseKey: resolvedCaseKey.value, available, badge, refreshing: loading.value })
 }
 
 function toggleDepartment(dept: string) {
@@ -735,14 +877,18 @@ function removeQuestion(key: number) {
 }
 
 function clearPoll() {
+  ++pollSeq
   clearTimeout(pollTimer)
   pollTimer = undefined
 }
 
-async function pollJob(jobId: string, materialId: string) {
-  clearPoll()
+async function pollJob(jobId: string, materialId: string, ticket: number) {
+  clearTimeout(pollTimer)
+  pollTimer = undefined
+  const activeLoad = loadSeq
   try {
     const res = await getMdtJob(props.identity, jobId)
+    if (ticket !== pollSeq || activeLoad !== loadSeq) return
     jobState.value = res
     if (res.status === 'failed') {
       jobError.value = '生成任务失败，请返回起草配置核对后重试。'
@@ -750,14 +896,18 @@ async function pollJob(jobId: string, materialId: string) {
     }
     if (res.status === 'succeeded') {
       await refreshVersions()
+      if (ticket !== pollSeq || activeLoad !== loadSeq) return
       activeMaterialId.value = materialId
       viewMode.value = 'review'
       regenBase.value = undefined
+      adoptNotice.value = ''
+      revisionConflict.value = false
       emitStatus(true)
       return
     }
-    pollTimer = setTimeout(() => void pollJob(jobId, materialId), 2500)
+    pollTimer = setTimeout(() => void pollJob(jobId, materialId, ticket), 2500)
   } catch {
+    if (ticket !== pollSeq || activeLoad !== loadSeq) return
     jobError.value = '读取生成进度失败，请返回查看版本列表或重试。'
   }
 }
@@ -765,44 +915,96 @@ async function pollJob(jobId: string, materialId: string) {
 async function submitAndTrack() {
   jobError.value = ''
   jobState.value = undefined
-  await submit()
-  if (selection.value) {
-    viewMode.value = 'progress'
-    emitStatus(true)
-    void pollJob(selection.value.job_id, selection.value.material_id)
-  }
+  revisionConflict.value = false
+  // 严格以本次提交成功响应决定是否进入进度页，409/失败时绝不重新轮询旧任务
+  const created = await submit()
+  if (!created) return
+  viewMode.value = 'progress'
+  emitStatus(true)
+  const ticket = ++pollSeq
+  void pollJob(created.job_id, created.material_id, ticket)
 }
 
 function selectVersion(materialId: string) {
   clearPoll()
   regenBase.value = undefined
+  adoptNotice.value = ''
+  revisionConflict.value = false
   activeMaterialId.value = materialId
   viewMode.value = 'review'
   emitStatus(true)
 }
 
-function openPrepare() {
-  clearPoll()
-  regenBase.value = undefined
-  confirmed.value = false
-  viewMode.value = 'prepare'
-  emitStatus(true)
-}
-
-function openRegenerate(draft: MdtDraft) {
-  clearPoll()
+function hydrateFormFromDraft(draft: MdtDraft, hintId = '') {
   regenBase.value = {
     materialId: draft.material_id,
     revision: draft.revision,
     version: draft.version,
   }
-  questions.value = draft.content_json.discussion_points.length
-    ? draft.content_json.discussion_points.map((pt) => ({ key: ++questionSeq, text: pt.text }))
-    : [{ key: ++questionSeq, text: '' }]
+  revisionConflict.value = false
+  submitHint.value = ''
+  adoptNotice.value = ''
+
+  const restored: MdtQuestion[] = (draft.content_json.discussion_points || []).map((item) => ({
+    key: ++questionSeq,
+    text: item.text,
+    aiOriginal: item.origin === 'ai' ? item.ai_original || item.text : undefined,
+    requestId: item.origin === 'consultation' ? 'prior' : undefined,
+  }))
+  if (hintId) {
+    const hint = (draft.content_json.extra_hints || []).find((h) => h.block_id === hintId)
+    if (!hint) {
+      adoptNotice.value = '未找到可采纳的补充讨论提示，请核对现有讨论议题。'
+    } else if (restored.some((q) => q.text.trim() === hint.text.trim())) {
+      adoptNotice.value = '该补充讨论点已在当前议题列表中。'
+    } else if (restored.length >= 5) {
+      adoptNotice.value = '讨论点已达到 5 条上限，未能自动追加补充提示，请精简后再添加。'
+    } else {
+      restored.push({ key: ++questionSeq, text: hint.text, aiOriginal: hint.text })
+      adoptNotice.value = '已将 AI 补充讨论点加入议题列表并保留原稿取材参数，请核对后重新生成。'
+    }
+  }
+  questions.value = restored.length ? restored : [{ key: ++questionSeq, text: '' }]
   departments.value = [...(draft.content_json.departments || [])]
   length.value = draft.length
   scene.value = draft.scene
   confirmed.value = false
+
+  // 若历史原稿的取材模式、截止时点或锚点与当前 prepared 不一致，按原稿参数重新核对取材范围，不静默切到最新时点
+  const curSel = prepared.value?.selected
+  const scopeDiffers =
+    !curSel ||
+    curSel.mode !== draft.mode ||
+    parseIsoMs(curSel.cutoff_time) !== parseIsoMs(draft.cutoff_time) ||
+    curSel.anchor?.anchor_type !== draft.anchor?.anchor_type ||
+    curSel.anchor?.anchor_record_id !== draft.anchor?.anchor_record_id
+  if (scopeDiffers) {
+    void refreshMaterialCoverage({
+      mode: draft.mode,
+      cutoff_time: draft.cutoff_time,
+      ...(draft.anchor || {}),
+    })
+  }
+}
+
+function openPrepare(sourceDraft?: MdtDraft) {
+  clearPoll()
+  const base = sourceDraft || activeDraft.value
+  if (base) {
+    hydrateFormFromDraft(base)
+  } else {
+    regenBase.value = undefined
+    adoptNotice.value = ''
+    revisionConflict.value = false
+    confirmed.value = false
+  }
+  viewMode.value = 'prepare'
+  emitStatus(true)
+}
+
+function openRegenerate(draft: MdtDraft, hintId = '') {
+  clearPoll()
+  hydrateFormFromDraft(draft, hintId)
   viewMode.value = 'prepare'
   emitStatus(true)
 }
@@ -812,27 +1014,12 @@ function handleDraftChange(draft: MdtDraft | undefined) {
   emitStatus(true)
 }
 
-async function loadTrends() {
-  trendsAbort?.abort()
-  trendsAbort = new AbortController()
-  loadingTrends.value = true
-  try {
-    const res = await fetchLabTrends(props.identity, trendsAbort.signal, false)
-    labTrends.value = res
-  } catch {
-    // 趋势底座读取失败不阻断 MDT 主流程
-    labTrends.value = null
-  } finally {
-    loadingTrends.value = false
-  }
-}
-
-async function refreshMaterialCoverage() {
+async function refreshMaterialCoverage(scope?: Omit<PrepareRequest, keyof PanoramaCaseRef>) {
   const seq = ++loadSeq
   loading.value = true
   emitStatus(true)
   try {
-    const res = await prepareMdt({ ...props.identity })
+    const res = await prepareMdt({ ...props.identity, ...(scope || {}) })
     if (seq !== loadSeq) return
     if (res.history_only === true) {
       historyOnly.value = true
@@ -841,7 +1028,6 @@ async function refreshMaterialCoverage() {
       historyOnly.value = false
       prepared.value = res
     }
-    void loadTrends()
   } catch (err) {
     if (seq === loadSeq) handleError(err)
   } finally {
@@ -859,11 +1045,15 @@ async function bootstrap() {
   initialSource = clinicalSourceForRequest(MDT_PREPARE_PATH)
   blockedReason.value = ''
   failure.value = ''
+  adoptNotice.value = ''
+  revisionConflict.value = false
   historyOnly.value = false
   prepared.value = undefined
   activeDraft.value = undefined
   activeMaterialId.value = ''
   regenBase.value = undefined
+  questions.value = [{ key: ++questionSeq, text: '' }]
+  departments.value = []
   loading.value = true
   emitStatus(true)
 
@@ -879,9 +1069,16 @@ async function bootstrap() {
     } else {
       prepared.value = prepRes
       departments.value = [...(prepRes.default_departments || [])]
-      if (!questions.value.some((q) => q.text.trim())) {
-        const firstPurpose = prepRes.consultation_requests?.[0]?.purpose?.trim() || ''
-        questions.value = [{ key: ++questionSeq, text: firstPurpose }]
+      const firstReq = prepRes.consultation_requests?.[0]
+      if (firstReq?.purpose?.trim()) {
+        // 自动预填会诊申请目的时必须保留 requestId，确保来源准确记录为 consultation 而非 doctor
+        questions.value = [
+          {
+            key: ++questionSeq,
+            text: firstReq.purpose.trim(),
+            requestId: firstReq.record_id || 'consultation-prefill',
+          },
+        ]
       }
     }
     versions.value = verRes.materials || []
@@ -892,7 +1089,6 @@ async function bootstrap() {
     } else {
       viewMode.value = 'prepare'
     }
-    void loadTrends()
     emitStatus(true)
   } catch (err) {
     if (seq !== loadSeq) return
@@ -910,7 +1106,7 @@ async function bootstrap() {
 }
 
 watch(
-  () => `${props.identity.institute_id}::${props.identity.patient_id}::${props.identity.visit_id}`,
+  resolvedCaseKey,
   () => {
     if (props.identity.institute_id && props.identity.patient_id && props.identity.visit_id) {
       void bootstrap()
@@ -920,8 +1116,8 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  ++loadSeq
   clearPoll()
-  trendsAbort?.abort()
 })
 
 defineExpose({ refreshMaterialCoverage })
@@ -933,15 +1129,15 @@ defineExpose({ refreshMaterialCoverage })
   min-height: 0;
   display: grid;
   grid-template-columns: 280px minmax(0, 1fr);
-  background: #f2f3f5;
-  color: #1b1f24;
+  background: var(--mq-bg-page);
+  color: var(--mq-text-primary);
 }
 .mdt-ws-side {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: #ffffff;
-  border-right: 1px solid rgba(17, 24, 39, 0.08);
+  background: var(--mq-bg-surface);
+  border-right: 1px solid var(--mq-border);
 }
 .mdt-ws-side__head {
   height: 44px;
@@ -950,14 +1146,14 @@ defineExpose({ refreshMaterialCoverage })
   align-items: center;
   gap: 8px;
   padding: 0 16px;
-  border-bottom: 1px solid rgba(17, 24, 39, 0.08);
+  border-bottom: 1px solid var(--mq-border);
   font-weight: 600;
-  font-size: 13px;
+  font-size: var(--mq-font-13);
 }
 .mdt-ws-side__head small {
   font-weight: 400;
-  font-size: 12px;
-  color: #8a93a1;
+  font-size: var(--mq-font-12);
+  color: var(--mq-text-tertiary);
 }
 .mdt-ws-side__body {
   flex: 1;
@@ -966,16 +1162,16 @@ defineExpose({ refreshMaterialCoverage })
 }
 .mdt-ws-blk {
   padding: 14px 16px;
-  border-bottom: 1px solid rgba(17, 24, 39, 0.08);
+  border-bottom: 1px solid var(--mq-border);
 }
 .mdt-ws-blk:last-child {
   border-bottom: 0;
 }
 .mdt-ws-blk h4 {
   margin: 0 0 8px;
-  font-size: 12px;
+  font-size: var(--mq-font-12);
   font-weight: 600;
-  color: #8a93a1;
+  color: var(--mq-text-tertiary);
   display: flex;
   align-items: center;
   gap: 6px;
@@ -988,7 +1184,7 @@ defineExpose({ refreshMaterialCoverage })
 .mdt-ws-dxl {
   margin: 0;
   padding-left: 1.4em;
-  font-size: 13px;
+  font-size: var(--mq-font-13);
   line-height: 1.7;
 }
 .mdt-ws-dxl li:first-child {
@@ -996,15 +1192,15 @@ defineExpose({ refreshMaterialCoverage })
 }
 .mdt-ws-empty {
   margin: 0;
-  font-size: 12px;
-  color: #8a93a1;
+  font-size: var(--mq-font-12);
+  color: var(--mq-text-tertiary);
   line-height: 1.5;
 }
 .mdt-ws-srcs {
   display: flex;
   flex-direction: column;
   gap: 5px;
-  font-size: 12px;
+  font-size: var(--mq-font-12);
 }
 .mdt-ws-src-row {
   display: flex;
@@ -1013,23 +1209,23 @@ defineExpose({ refreshMaterialCoverage })
   gap: 8px;
 }
 .mdt-ws-src-row span {
-  color: #4a5260;
+  color: var(--mq-text-secondary);
 }
 .mdt-ws-src-row em {
   font-style: normal;
-  color: #8a93a1;
+  color: var(--mq-text-tertiary);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 .mdt-ws-src-row em.is-ok {
-  color: #1b1f24;
+  color: var(--mq-text-primary);
 }
 .mdt-ws-src-row em.is-warn {
-  color: #b45309;
+  color: var(--mq-warning-text);
   font-weight: 500;
 }
 .mdt-ws-src-row em.is-bad {
-  color: #c8202f;
+  color: var(--mq-danger-text);
   font-weight: 500;
 }
 .mdt-ws-src-acts {
@@ -1037,7 +1233,7 @@ defineExpose({ refreshMaterialCoverage })
 }
 .mdt-ws-trend {
   padding: 9px 0;
-  border-top: 1px solid rgba(17, 24, 39, 0.08);
+  border-top: 1px solid var(--mq-border);
 }
 .mdt-ws-trend:first-of-type {
   border-top: 0;
@@ -1051,8 +1247,8 @@ defineExpose({ refreshMaterialCoverage })
 }
 .mdt-ws-trend__nm {
   font-weight: 500;
-  font-size: 12.5px;
-  color: #1b1f24;
+  font-size: var(--mq-font-12);
+  color: var(--mq-text-primary);
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1060,21 +1256,21 @@ defineExpose({ refreshMaterialCoverage })
 }
 .mdt-ws-trend__sp {
   font-size: 11px;
-  color: #8a93a1;
+  color: var(--mq-text-tertiary);
   white-space: nowrap;
   flex-shrink: 0;
 }
 .mdt-ws-trend__sp.is-conflict {
-  background: #fff7e8;
-  color: #b45309;
+  background: var(--mq-warning-bg);
+  color: var(--mq-warning-text);
   padding: 0 5px;
-  border-radius: 4px;
+  border-radius: var(--mq-radius-tag);
   font-weight: 500;
 }
 .mdt-ws-trend__v {
   margin-left: auto;
   font-size: 11.5px;
-  color: #4a5260;
+  color: var(--mq-text-secondary);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   flex-shrink: 0;
@@ -1088,9 +1284,9 @@ defineExpose({ refreshMaterialCoverage })
 }
 .mdt-ws-trend__layers span {
   padding: 1px 6px;
-  border-radius: 4px;
-  background: #f7f8fa;
-  color: #4a5260;
+  border-radius: var(--mq-radius-tag);
+  background: var(--mq-bg-page);
+  color: var(--mq-text-secondary);
 }
 .mdt-ws-main {
   min-width: 0;
@@ -1106,15 +1302,16 @@ defineExpose({ refreshMaterialCoverage })
 }
 .mdt-ws-msg-card {
   max-width: 420px;
-  background: #ffffff;
-  border-radius: 10px;
+  background: var(--mq-bg-surface);
+  border: 1px solid var(--mq-border);
+  border-radius: var(--mq-workbench-radius-card);
   padding: 24px 28px;
   text-align: center;
-  box-shadow: 0 0 0 1px rgba(17, 24, 39, 0.08);
+  box-shadow: var(--mq-workbench-shadow);
 }
 .mdt-ws-msg-card p {
-  color: #4a5260;
-  font-size: 13px;
+  color: var(--mq-text-secondary);
+  font-size: var(--mq-font-13);
   margin: 8px 0 16px;
 }
 .mdt-ws-prep-layout {
@@ -1133,20 +1330,19 @@ defineExpose({ refreshMaterialCoverage })
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 12px;
-  color: #8a93a1;
+  font-size: var(--mq-font-12);
+  color: var(--mq-text-tertiary);
   max-width: 780px;
   margin: 0 auto;
 }
 .mdt-ws-prep-paper {
   max-width: 780px;
   margin: 0 auto;
-  background: #ffffff;
-  border-radius: 4px;
+  background: var(--mq-bg-surface);
+  border: 1px solid var(--mq-border);
+  border-radius: var(--mq-radius-control);
   padding: 32px 44px 38px;
-  box-shadow:
-    0 0 0 1px rgba(17, 24, 39, 0.06),
-    0 6px 20px rgba(17, 24, 39, 0.05);
+  box-shadow: var(--mq-workbench-shadow);
 }
 .mdt-ws-prep-paper h2 {
   margin: 0;
@@ -1154,25 +1350,25 @@ defineExpose({ refreshMaterialCoverage })
 }
 .mdt-ws-prep-lead {
   margin: 6px 0 18px;
-  font-size: 13px;
-  color: #4a5260;
+  font-size: var(--mq-font-13);
+  color: var(--mq-text-secondary);
 }
 .mdt-ws-notice {
   margin-bottom: 14px;
   padding: 8px 12px;
-  border-radius: 7px;
-  background: #fff7e8;
-  border: 1px solid #f3d49b;
-  color: #b45309;
-  font-size: 12.5px;
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-warning-bg);
+  border: 1px solid var(--mq-warning-border);
+  color: var(--mq-warning-text);
+  font-size: var(--mq-font-12);
 }
 .mdt-ws-alert {
   margin-top: 12px;
   padding: 8px 12px;
-  border-radius: 7px;
-  background: #fff1f2;
-  color: #c8202f;
-  font-size: 12.5px;
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-danger-bg);
+  color: var(--mq-danger-text);
+  font-size: var(--mq-font-12);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1183,22 +1379,22 @@ defineExpose({ refreshMaterialCoverage })
   grid-template-columns: 26px 1fr;
   gap: 0 10px;
   padding: 14px 0;
-  border-top: 1px solid rgba(17, 24, 39, 0.08);
+  border-top: 1px solid var(--mq-border);
 }
 .mdt-ws-step__n {
   width: 22px;
   height: 22px;
   border-radius: 50%;
-  background: rgba(10, 108, 255, 0.08);
-  color: #0a6cff;
-  font-size: 12px;
+  background: var(--mq-brand-50);
+  color: var(--mq-brand-600);
+  font-size: var(--mq-font-12);
   font-weight: 600;
   display: grid;
   place-items: center;
 }
 .mdt-ws-step__bd h3 {
   margin: 0 0 8px;
-  font-size: 14px;
+  font-size: var(--mq-font-14);
   font-weight: 600;
   display: flex;
   align-items: center;
@@ -1207,8 +1403,8 @@ defineExpose({ refreshMaterialCoverage })
 }
 .mdt-ws-step__bd h3 small {
   font-weight: 400;
-  font-size: 12px;
-  color: #8a93a1;
+  font-size: var(--mq-font-12);
+  color: var(--mq-text-tertiary);
 }
 .mdt-ws-srcgrid {
   display: grid;
@@ -1217,24 +1413,24 @@ defineExpose({ refreshMaterialCoverage })
 }
 .mdt-ws-srcgrid > div {
   padding: 7px 9px;
-  border-radius: 7px;
-  background: #f7f8fa;
-  font-size: 12px;
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-bg-page);
+  font-size: var(--mq-font-12);
 }
 .mdt-ws-srcgrid > div.is-warn {
-  background: #fff7e8;
+  background: var(--mq-warning-bg);
 }
 .mdt-ws-srcgrid b {
   display: block;
   font-weight: 500;
-  color: #1b1f24;
+  color: var(--mq-text-primary);
 }
 .mdt-ws-srcgrid span {
   font-size: 11.5px;
-  color: #8a93a1;
+  color: var(--mq-text-tertiary);
 }
 .mdt-ws-srcgrid > div.is-warn span {
-  color: #b45309;
+  color: var(--mq-warning-text);
 }
 .mdt-ws-chips {
   display: flex;
@@ -1242,19 +1438,18 @@ defineExpose({ refreshMaterialCoverage })
   gap: 6px;
 }
 .mdt-ws-chip {
-  border: 0;
+  border: 1px solid var(--mq-border);
   padding: 4px 10px;
   border-radius: 999px;
-  font-size: 12px;
-  background: #f7f8fa;
-  color: #4a5260;
-  box-shadow: inset 0 0 0 1px rgba(17, 24, 39, 0.08);
+  font-size: var(--mq-font-12);
+  background: var(--mq-bg-page);
+  color: var(--mq-text-secondary);
   cursor: pointer;
 }
 .mdt-ws-chip.is-on {
-  background: rgba(10, 108, 255, 0.08);
-  color: #0a6cff;
-  box-shadow: inset 0 0 0 1px rgba(10, 108, 255, 0.25);
+  background: var(--mq-brand-50);
+  color: var(--mq-brand-600);
+  border-color: var(--mq-brand-200);
   font-weight: 500;
 }
 .mdt-ws-add-dept {
@@ -1265,10 +1460,12 @@ defineExpose({ refreshMaterialCoverage })
 .mdt-ws-add-dept input {
   flex: 1;
   height: 30px;
-  border: 1px solid rgba(17, 24, 39, 0.14);
-  border-radius: 6px;
+  border: 1px solid var(--mq-border-strong);
+  border-radius: var(--mq-radius-control);
   padding: 0 10px;
-  font-size: 12.5px;
+  font-size: var(--mq-font-12);
+  background: var(--mq-bg-surface);
+  color: var(--mq-text-primary);
 }
 .mdt-ws-q-row {
   display: flex;
@@ -1276,19 +1473,34 @@ defineExpose({ refreshMaterialCoverage })
   margin-bottom: 8px;
   align-items: flex-start;
 }
-.mdt-ws-q-row textarea {
+.mdt-ws-q-field {
   flex: 1;
-  border: 1px solid rgba(17, 24, 39, 0.14);
-  border-radius: 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.mdt-ws-origin-tag {
+  align-self: flex-start;
+  padding: 1px 6px;
+  border-radius: var(--mq-radius-tag);
+  background: var(--mq-info-bg);
+  color: var(--mq-info-text);
+  font-size: 11px;
+}
+.mdt-ws-q-row textarea {
+  width: 100%;
+  border: 1px solid var(--mq-border-strong);
+  border-radius: var(--mq-radius-control);
   padding: 7px 10px;
-  background: #f4f6f9;
-  font-size: 13px;
+  background: var(--mq-bg-page);
+  color: var(--mq-text-primary);
+  font-size: var(--mq-font-13);
   line-height: 1.55;
   resize: vertical;
 }
 .mdt-ws-q-row textarea:focus {
-  background: #ffffff;
-  border-color: #0a6cff;
+  background: var(--mq-bg-surface);
+  border-color: var(--mq-brand-600);
   outline: none;
 }
 .mdt-ws-q-acts {
@@ -1308,30 +1520,31 @@ defineExpose({ refreshMaterialCoverage })
   justify-content: space-between;
   gap: 8px;
   padding: 7px 10px;
-  border-radius: 6px;
-  background: #f7f8fa;
-  font-size: 12px;
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-bg-page);
+  font-size: var(--mq-font-12);
 }
 .mdt-ws-opt-row {
   display: flex;
   gap: 16px;
   flex-wrap: wrap;
   margin-bottom: 10px;
-  font-size: 12.5px;
+  font-size: var(--mq-font-12);
 }
 .mdt-ws-opt-row select {
   height: 28px;
-  border: 1px solid rgba(17, 24, 39, 0.14);
-  border-radius: 6px;
+  border: 1px solid var(--mq-border-strong);
+  border-radius: var(--mq-radius-control);
   padding: 0 8px;
-  background: #ffffff;
+  background: var(--mq-bg-surface);
+  color: var(--mq-text-primary);
 }
 .mdt-ws-confirm-check {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 12.5px;
-  color: #1b1f24;
+  font-size: var(--mq-font-12);
+  color: var(--mq-text-primary);
   cursor: pointer;
 }
 .mdt-ws-prep-foot {
@@ -1341,11 +1554,11 @@ defineExpose({ refreshMaterialCoverage })
   gap: 12px;
   padding-top: 14px;
   margin-top: 8px;
-  border-top: 1px solid rgba(17, 24, 39, 0.08);
+  border-top: 1px solid var(--mq-border);
 }
 .mdt-ws-prep-rail {
-  background: #ffffff;
-  border-left: 1px solid rgba(17, 24, 39, 0.08);
+  background: var(--mq-bg-surface);
+  border-left: 1px solid var(--mq-border);
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -1357,14 +1570,14 @@ defineExpose({ refreshMaterialCoverage })
   align-items: center;
   justify-content: space-between;
   padding: 0 16px;
-  border-bottom: 1px solid rgba(17, 24, 39, 0.08);
+  border-bottom: 1px solid var(--mq-border);
   font-weight: 600;
-  font-size: 13px;
+  font-size: var(--mq-font-13);
 }
 .mdt-ws-rail-head small {
   font-weight: 400;
-  color: #8a93a1;
-  font-size: 12px;
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
 }
 .mdt-ws-rail-body {
   flex: 1;
@@ -1377,9 +1590,9 @@ defineExpose({ refreshMaterialCoverage })
 }
 .mdt-ws-ver-item {
   width: 100%;
-  border: 1px solid rgba(17, 24, 39, 0.08);
-  background: #f7f8fa;
-  border-radius: 7px;
+  border: 1px solid var(--mq-border);
+  background: var(--mq-bg-page);
+  border-radius: var(--mq-radius-control);
   padding: 9px 11px;
   text-align: left;
   display: flex;
@@ -1389,21 +1602,21 @@ defineExpose({ refreshMaterialCoverage })
   cursor: pointer;
 }
 .mdt-ws-ver-item:hover {
-  border-color: rgba(10, 108, 255, 0.3);
-  background: #f2f7ff;
+  border-color: var(--mq-brand-200);
+  background: var(--mq-brand-50);
 }
 .mdt-ws-ver-item strong {
   display: block;
-  font-size: 12.5px;
-  color: #1b1f24;
+  font-size: var(--mq-font-12);
+  color: var(--mq-text-primary);
 }
 .mdt-ws-ver-item small {
   font-size: 11px;
-  color: #8a93a1;
+  color: var(--mq-text-tertiary);
 }
 .mdt-ws-ver-arrow {
-  font-size: 12px;
-  color: #0a6cff;
+  font-size: var(--mq-font-12);
+  color: var(--mq-brand-600);
 }
 .mdt-ws-progress-box {
   display: flex;
@@ -1414,7 +1627,7 @@ defineExpose({ refreshMaterialCoverage })
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 13px;
+  font-size: var(--mq-font-13);
 }
 .mdt-ws-progress-bar {
   width: 100%;
@@ -1423,33 +1636,13 @@ defineExpose({ refreshMaterialCoverage })
 .mdt-ws-btn {
   height: 28px;
   padding: 0 11px;
-  border: 0;
-  border-radius: 6px;
-  background: #ffffff;
-  color: #1b1f24;
-  font-size: 12px;
-  font-weight: 500;
-  box-shadow: 0 0 0 1px rgba(17, 24, 39, 0.14);
-  cursor: pointer;
+  font-size: var(--mq-font-12);
   white-space: nowrap;
 }
-.mdt-ws-btn:hover:not(:disabled) {
-  box-shadow: 0 0 0 1px #8a93a1;
-}
-.mdt-ws-btn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
 .mdt-ws-btn--primary {
-  background: #0a6cff;
-  color: #ffffff;
-  box-shadow: none;
   height: 34px;
   padding: 0 16px;
-  font-size: 13px;
-}
-.mdt-ws-btn--primary:hover:not(:disabled) {
-  background: #085fe0;
+  font-size: var(--mq-font-13);
 }
 @media (max-width: 1360px) {
   .mdt-ws-stage {

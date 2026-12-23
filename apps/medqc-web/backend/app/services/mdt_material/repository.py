@@ -21,6 +21,10 @@ _SCOPE = """
 _SUMMARY = "material_id,job_id,version,status,created_at,mode,cutoff_time"
 
 
+class RevisionConflictError(Exception):
+    """基准材料版本在并发修改后已漂移，禁止静默覆盖重新生成。"""
+
+
 def as_json(value: dict) -> str:
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
@@ -88,7 +92,17 @@ class MaterialRepository:
             raise RuntimeError("mdt_postgresql_required")
         self.engine = engine
 
-    def submit_material(self, *, actor_id: str, source_id: str, binding: str, request: dict) -> dict:
+    def submit_material(
+        self,
+        *,
+        actor_id: str,
+        source_id: str,
+        binding: str,
+        request: dict,
+        expected_material_id: str | None = None,
+        expected_revision: int | None = None,
+        director: bool = False,
+    ) -> dict:
         """按病例串行分配版本；活跃去重键含时点、锚点、原输入、来源和发起人。"""
         params = _scope(actor_id, source_id, binding, request)
         if request.get("confirmed") is not True or not request.get("source_content_hash"):
@@ -100,6 +114,29 @@ class MaterialRepository:
                 text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"),
                 {"key": "mdt:case:" + case_key},
             )
+            if expected_material_id is not None and expected_revision is not None:
+                # 在同一事务内对基准材料加行锁并核验病例三键、来源绑定、权限及修订号，消除并发竞态窗口。
+                base_row = (
+                    session.execute(
+                        text("""
+                    SELECT revision, status FROM qc.mdt_material
+                    WHERE source_id=:source_id AND source_binding=:binding
+                      AND institute_id=:institute_id AND patient_id=:patient_id AND visit_id=:visit_id
+                      AND (:director OR created_by=:actor_id)
+                      AND material_id=:expected_mid
+                    FOR UPDATE
+                """),
+                        dict(params, director=director, expected_mid=expected_material_id),
+                    )
+                    .mappings()
+                    .first()
+                )
+                if (
+                    not base_row
+                    or base_row["status"] == "archived"
+                    or base_row["revision"] != expected_revision
+                ):
+                    raise RevisionConflictError("mdt_revision_conflict")
             existing = (
                 session.execute(
                     text("""

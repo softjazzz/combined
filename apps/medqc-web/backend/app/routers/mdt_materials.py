@@ -35,7 +35,7 @@ from ..services.mdt_material.access import (
 from ..services.mdt_material.export import ExportOptions
 from ..services.mdt_material.export_service import export_reviewed
 from ..services.mdt_material.privacy import ModelFailure, PrivacyBlocked
-from ..services.mdt_material.repository import MaterialRepository
+from ..services.mdt_material.repository import MaterialRepository, RevisionConflictError
 from ..services.mdt_material.review import ReviewService, sanitize_doctor_stats, validated_inputs
 from ..services.mdt_material.suggestions import suggest
 
@@ -165,11 +165,20 @@ def submit(
         data["cutoff_time"] = ctx.snapshot.cutoff_time.isoformat()
         reauthorize(owner["actor_id"], case)
         repo = repository()
-        if expected_mid is not None and expected_rev is not None:
-            current_row = repo.get_material(expected_mid, **owner, identity=case)
-            if not current_row or current_row["revision"] != expected_rev:
-                raise HTTPException(409, "mdt_revision_conflict")
-        ref = repo.submit_material(**owner, request=data)
+        director = "dept_director" in roles
+        try:
+            if expected_mid is not None and expected_rev is not None:
+                ref = repo.submit_material(
+                    **owner,
+                    request=data,
+                    expected_material_id=expected_mid,
+                    expected_revision=expected_rev,
+                    director=director,
+                )
+            else:
+                ref = repo.submit_material(**owner, request=data)
+        except RevisionConflictError:
+            raise HTTPException(409, "mdt_revision_conflict") from None
         return _result(request, response, ref)
 
 

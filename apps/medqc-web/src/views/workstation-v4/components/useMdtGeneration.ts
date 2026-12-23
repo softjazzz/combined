@@ -284,11 +284,12 @@ export function useMdtGeneration(form: Form) {
       questions.value.length <= 5 &&
       questions.value.every((q) => q.text.trim()),
   )
-  async function submit() {
-    if (!canSubmit.value || !form.sourceUnchanged()) return
+  async function submit(): Promise<MdtSelection | undefined> {
+    if (!canSubmit.value || !form.sourceUnchanged()) return undefined
     const seq = generation
     submitting.value = true
     submitHint.value = ''
+    selection.value = undefined
     discardOffers()
     try {
       const body = inputs()
@@ -302,10 +303,12 @@ export function useMdtGeneration(form: Form) {
           }
         : { ...body, confirmed: true as const }
       const job = await submitMdt(payload)
-      if (seq !== generation || !form.sourceUnchanged()) return
+      if (seq !== generation || !form.sourceUnchanged()) return undefined
       if (!job.job_id || !job.material_id) throw new Error()
       confirmed.value = false
-      selection.value = { ...job, mode: body.mode, cutoff_time: body.cutoff_time }
+      const next: MdtSelection = { ...job, mode: body.mode, cutoff_time: body.cutoff_time }
+      selection.value = next
+      return next
     } catch (error) {
       if (seq === generation && form.sourceUnchanged() && !form.handleError(error)) {
         confirmed.value = false
@@ -315,6 +318,7 @@ export function useMdtGeneration(form: Form) {
             : '提交结果未确认，请先核对最近任务。'
         void refreshVersions()
       }
+      return undefined
     } finally {
       if (seq === generation) submitting.value = false
     }
