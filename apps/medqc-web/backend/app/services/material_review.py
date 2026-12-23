@@ -370,23 +370,33 @@ def pathology_sampling_candidates_read(materials, keys) -> bool:
     return seen
 
 
-def predischarge_approval_candidates_read(materials) -> tuple[bool, str]:
+def predischarge_approval_candidates_read(
+    materials,
+    *,
+    discharge_time=None,
+    discharge_time_source: str = "",
+) -> tuple[bool, str]:
     """LX0609-08-02-02（068）专用：核验出院前日常病程与上级查房来源是否具备可证明的完整覆盖。
 
-    仅在以下两类来源覆盖成立且无去重排除/截断/无正文/无时间缺陷时返回 ``(True, "")``：
+    仅在以下来源覆盖成立且无去重排除/截断/无正文/无时间缺陷时返回 ``(True, "")``：
     1. 已登记客户提交副本（``pdf-material-v1``）中完整具备 ``daily_course_record`` 与
        ``senior_course_record``，且 ``validation_material.excluded_document_ids`` 对两表均为空
        （避免将去重/版本审核剔除文书误当作医生漏写）；
-    2. CDM 自动取材模式（``cdm-auto-v1``）下同时满足严格正向发布证明：
-       全局 ``publication.status == "metadata_available"``，且两表均具备
-       ``coverage == "complete"``、``can_judge_clinical_absence is True``、
-       ``publication`` 属正向核验集合且逐行发布回执无异常。
+    2. CDM 自动取材模式（``cdm-auto-v1``）：
+       - 优先消费独立冻结的 ``automatic_material.coverage_proof_068``（``cdm-coverage-068-v1``），
+         二次独立核验协议、身份、出院窗口、有效期、四源集合摘要、合同与逐行回执一致性；
+       - 未携带 ``coverage_proof_068`` 时沿用严格正向发布证明检查，并强制要求非空表
+         ``publication.rows`` 与来源级 ``publication_evidence`` 条数和内容一致、空表无伪造回执。
 
     任何来源未证完整、存在被排除病程、截断或缺失权威时间，均返回 ``(False, reason_code)``，
     绝不伪造覆盖完整标记。
     """
     from . import case_material_snapshot as material
     from .automatic_material_scope import bound_scope
+    from .cdm_coverage_proof_068 import (
+        resolve_senior_course_authoritative_time_068,
+        verify_frozen_coverage_proof_068,
+    )
     from .luxian_0609.basic_timeliness_facts import parse_authoritative_datetime
     from .luxian_0609.evidence_material import EvidenceMaterialTruncated, EvidenceMaterialUnavailable
     from .luxian_0609.positive_evidence_admission import usable_documents
@@ -400,69 +410,85 @@ def predischarge_approval_candidates_read(materials) -> tuple[bool, str]:
 
     is_automatic = "automatic_material" in state
     tables = state.get("tables") or {}
+    verified_by_068_proof = False
     if is_automatic:
         automatic = state.get("automatic_material")
         if not isinstance(automatic, Mapping):
             return False, "source_readiness_unproven"
-        global_pub = automatic.get("publication")
-        if not isinstance(global_pub, Mapping):
-            return False, "source_readiness_unproven"
-        global_status = global_pub.get("status")
-        global_pub_rows = global_pub.get("rows")
-        if (
-            not isinstance(global_status, str)
-            or global_status not in _VERIFIED_CDM_METADATA_STATES
-            or not isinstance(global_pub_rows, Mapping)
-        ):
-            return False, "source_readiness_unproven"
-        auto_sources = automatic.get("sources")
-        if not isinstance(auto_sources, Mapping):
-            return False, "source_readiness_unproven"
-        for key in keys:
-            scope = bound_scope(key, materials)
-            state_scope = auto_sources.get(key)
-            if not isinstance(scope, Mapping) or not isinstance(state_scope, Mapping):
+        if automatic.get("coverage_proof_068") is not None:
+            proof_ok, proof_reason = verify_frozen_coverage_proof_068(
+                state,
+                materials,
+                discharge_time=discharge_time,
+                discharge_time_source=discharge_time_source,
+            )
+            if not proof_ok:
+                return False, proof_reason
+            verified_by_068_proof = True
+        else:
+            global_pub = automatic.get("publication")
+            if not isinstance(global_pub, Mapping):
                 return False, "source_readiness_unproven"
-            for field in ("coverage", "can_judge_clinical_absence", "status", "publication"):
-                if scope.get(field) != state_scope.get(field):
-                    return False, "source_readiness_unproven"
-            pub_val = scope.get("publication")
+            global_status = global_pub.get("status")
+            global_pub_rows = global_pub.get("rows")
             if (
-                scope.get("coverage") != "complete"
-                or scope.get("can_judge_clinical_absence") is not True
-                or not isinstance(pub_val, str)
-                or pub_val not in _VERIFIED_CDM_PUBLICATION_STATES
+                not isinstance(global_status, str)
+                or global_status not in _VERIFIED_CDM_METADATA_STATES
+                or not isinstance(global_pub_rows, Mapping)
             ):
                 return False, "source_readiness_unproven"
-            meta_status = scope.get("publication_metadata_status")
-            if meta_status is not None and (
-                not isinstance(meta_status, str)
-                or meta_status not in _VERIFIED_CDM_METADATA_STATES
-            ):
+            auto_sources = automatic.get("sources")
+            if not isinstance(auto_sources, Mapping):
                 return False, "source_readiness_unproven"
-            table_rows = tables.get(key)
-            if not isinstance(table_rows, (list, tuple)):
-                return False, "source_readiness_unproven"
-            expected_status = "available" if table_rows else "empty"
-            if scope.get("status") != expected_status:
-                return False, "source_readiness_unproven"
-            scope_ev = scope.get("publication_evidence")
-            if scope_ev is not None:
+            for key in keys:
+                scope = bound_scope(key, materials)
+                state_scope = auto_sources.get(key)
+                if not isinstance(scope, Mapping) or not isinstance(state_scope, Mapping):
+                    return False, "source_readiness_unproven"
+                for field in ("coverage", "can_judge_clinical_absence", "status", "publication"):
+                    if scope.get(field) != state_scope.get(field):
+                        return False, "source_readiness_unproven"
+                pub_val = scope.get("publication")
                 if (
-                    isinstance(scope_ev, (str, bytes))
-                    or not isinstance(scope_ev, (list, tuple))
-                    or (table_rows and len(scope_ev) != len(table_rows))
-                    or not all(_cdm_publication_entry_verified(entry) for entry in scope_ev)
+                    scope.get("coverage") != "complete"
+                    or scope.get("can_judge_clinical_absence") is not True
+                    or not isinstance(pub_val, str)
+                    or pub_val not in _VERIFIED_CDM_PUBLICATION_STATES
                 ):
                     return False, "source_readiness_unproven"
-            global_entries = global_pub_rows.get(key)
-            if global_entries is not None:
-                if (
-                    isinstance(global_entries, (str, bytes))
-                    or not isinstance(global_entries, (list, tuple))
-                    or not all(_cdm_publication_entry_verified(entry) for entry in global_entries)
+                meta_status = scope.get("publication_metadata_status")
+                if meta_status is not None and (
+                    not isinstance(meta_status, str)
+                    or meta_status not in _VERIFIED_CDM_METADATA_STATES
                 ):
                     return False, "source_readiness_unproven"
+                table_rows = tables.get(key)
+                if not isinstance(table_rows, (list, tuple)):
+                    return False, "source_readiness_unproven"
+                expected_status = "available" if table_rows else "empty"
+                if scope.get("status") != expected_status:
+                    return False, "source_readiness_unproven"
+                scope_ev = scope.get("publication_evidence")
+                global_entries = global_pub_rows.get(key)
+                if table_rows:
+                    if (
+                        isinstance(scope_ev, (str, bytes))
+                        or not isinstance(scope_ev, (list, tuple))
+                        or len(scope_ev) != len(table_rows)
+                        or not all(_cdm_publication_entry_verified(entry) for entry in scope_ev)
+                    ):
+                        return False, "source_readiness_unproven"
+                    if (
+                        isinstance(global_entries, (str, bytes))
+                        or not isinstance(global_entries, (list, tuple))
+                        or len(global_entries) != len(table_rows)
+                        or not all(_cdm_publication_entry_verified(entry) for entry in global_entries)
+                        or list(scope_ev) != list(global_entries)
+                    ):
+                        return False, "source_readiness_unproven"
+                else:
+                    if scope_ev or global_entries:
+                        return False, "source_readiness_unproven"
     else:
         if not submitted_sample_has_sources(*keys):
             return False, "positive_assertion_not_explicit"
@@ -474,7 +500,9 @@ def predischarge_approval_candidates_read(materials) -> tuple[bool, str]:
 
     seen = False
     for key in keys:
-        if not materials.has_source(key) or not materials.permits_absence(key):
+        if not materials.has_source(key):
+            return False, "source_readiness_unproven"
+        if not verified_by_068_proof and not materials.permits_absence(key):
             return False, "source_readiness_unproven"
         try:
             rows = materials.rows(key)
@@ -489,12 +517,17 @@ def predischarge_approval_candidates_read(materials) -> tuple[bool, str]:
             return False, "source_readiness_unproven"
         for row in rows:
             body = str(row.get("record_content") or "").strip()
-            moment = parse_authoritative_datetime(
-                row.get("record_time")
-                or row.get("record_datetime")
-                or row.get("submit_time")
-                or row.get("submit_datetime")
-            )
+            if key == "senior_course_record":
+                moment, time_issue = resolve_senior_course_authoritative_time_068(row, state=state)
+                if time_issue:
+                    return False, "source_readiness_unproven"
+            else:
+                moment = parse_authoritative_datetime(
+                    row.get("record_time")
+                    or row.get("record_datetime")
+                    or row.get("submit_time")
+                    or row.get("submit_datetime")
+                )
             if (
                 row.get("validation_material_state") in {"held", "version_review"}
                 or not body

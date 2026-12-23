@@ -67,7 +67,17 @@ def source_scope(source_key):
 
         return {**scope(source_key), "status": "available"}
     sources = automatic["sources"]
-    return sources.get(source_key, sources.get(source_key.split(".")[0]))
+    base_scope = sources.get(source_key, sources.get(source_key.split(".")[0]))
+    if (
+        isinstance(base_scope, dict)
+        and source_key in {"discharge_record", "daily_course_record", "senior_course_record"}
+    ):
+        from .cdm_coverage_proof_068 import coverage_proof_068_scope_ref
+
+        proof_ref = coverage_proof_068_scope_ref(automatic)
+        if proof_ref is not None:
+            return {**base_scope, "coverage_proof_068_ref": proof_ref}
+    return base_scope
 
 
 def describe_source(columns, rows, status="structure_ready"):
