@@ -14,7 +14,7 @@ from ..validation_material_source import (
 )
 
 Row = dict[str, Any]
-BASIC = """name patient_name pat_name sex age age_year admission_datetime discharge_datetime
+BASIC = """name patient_name pat_name sex birthday age age_year age_month admission_datetime discharge_datetime
 admission_dept_name discharge_dept_name leaving_hospital_way death_datetime death_time
 patient_status discharge_status discharge_type mr_no inpat_no id_card_no contact_name
 contact_number contact_telephone currentaddress phone mobile""".split()

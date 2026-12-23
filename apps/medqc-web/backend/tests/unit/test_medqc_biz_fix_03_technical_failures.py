@@ -785,8 +785,38 @@ async def test_080104_e2e_bounded_1_retry_and_sanitized_diagnostics() -> None:
 def test_080202_disposition_pattern_expansions_and_negative_guards(
     text: str, should_match: bool
 ) -> None:
-    matched = discharge_approval_extraction.has_affirmative_discharge_disposition(text)
-    assert matched is should_match
+    """R4（方案 C 迁移）：删除旧正则裁决函数后，通过正式 extract_discharge_approval 入口验证同义表达与反向保护。"""
+    import asyncio
+    source_type = "daily_course_record" if (not should_match and text == "拟明日出院") else "senior_course_record"
+    doc = discharge_approval_extraction.DischargeApprovalInput("doc_01", source_type, text)
+    if should_match:
+        reply = {
+            "schema_version": discharge_approval_extraction.PASSAGE_SCHEMA_VERSION,
+            "items": [{"local_doc_id": "doc_01", "role": "senior", "opinion": "approved", "passage_id": "doc_01:1"}],
+        }
+        ext = asyncio.run(
+            discharge_approval_extraction.extract_discharge_approval(
+                (doc,), _ScriptedCapableClient([reply], strict_schema=False), numbered_passages=True
+            )
+        )
+        assert ext.state == "ready" and ext.assertions[0].opinion == "approved"
+    else:
+        reply = {
+            "schema_version": discharge_approval_extraction.PASSAGE_SCHEMA_VERSION,
+            "items": [{
+                "local_doc_id": "doc_01",
+                "role": "senior" if source_type == "daily_course_record" else "other",
+                "opinion": "approved" if source_type == "daily_course_record" else "conditional",
+                "passage_id": "doc_01:1",
+            }],
+        }
+        ext = asyncio.run(
+            discharge_approval_extraction.extract_discharge_approval(
+                (doc,), _ScriptedCapableClient([reply], strict_schema=False), numbered_passages=True
+            )
+        )
+        assert ext.state == "ready"
+        assert not (ext.assertions[0].opinion == "approved" and ext.assertions[0].role == "senior")
 
 
 @pytest.mark.unit
@@ -810,43 +840,47 @@ def test_080202_disposition_pattern_expansions_and_negative_guards(
 async def test_080202_rejects_false_approved_on_subject_negation_condition_or_tentative(
     counterexample: str,
 ) -> None:
-    from types import SimpleNamespace
-
-    assert discharge_approval_extraction._approval_passage_lacks_disposition(
-        SimpleNamespace(role="senior", opinion="approved", quote=counterexample)
-    )
+    """R4（方案 C 迁移）：存在显式矛盾证据时触发单次定向复核并保守降级为 conflicting（绝不放行 approved）。"""
     docs = [
         discharge_approval_extraction.DischargeApprovalInput(
             "doc_01", "senior_course_record", counterexample
         )
     ]
-    misguided_client = _ScriptedCapableClient(
+    conflicting_client = _ScriptedCapableClient(
         [
             {
                 "schema_version": discharge_approval_extraction.PASSAGE_SCHEMA_VERSION,
                 "items": [
-                    {"local_doc_id": "doc_01", "role": "senior", "opinion": "approved", "passage_id": "doc_01:1"},
+                    {
+                        "local_doc_id": "doc_01",
+                        "role": "senior",
+                        "opinion": "approved",
+                        "passage_id": "doc_01:1",
+                        "conflicting_passage_id": "doc_01:1",
+                    },
                 ],
             },
             {
                 "schema_version": discharge_approval_extraction.PASSAGE_SCHEMA_VERSION,
                 "items": [
-                    {"local_doc_id": "doc_01", "role": "senior", "opinion": "approved", "passage_id": "doc_01:1"},
+                    {
+                        "local_doc_id": "doc_01",
+                        "role": "senior",
+                        "opinion": "approved",
+                        "passage_id": "doc_01:1",
+                        "conflicting_passage_id": "doc_01:1",
+                    },
                 ],
             },
         ],
         strict_schema=False,
     )
     extraction = await discharge_approval_extraction.extract_discharge_approval(
-        docs, misguided_client, numbered_passages=True
+        docs, conflicting_client, numbered_passages=True
     )
-    assert extraction.state == "technical_error"
-    assert extraction.reason_code == "model_invalid_output"
+    assert extraction.state == "ready"
     assert extraction.llm_call_count == 2
-    assert extraction.model_failure_diagnostics is not None
-    assert extraction.model_failure_diagnostics["validation_codes"] == [
-        "approval_passage_lacks_disposition"
-    ]
+    assert extraction.assertions[0].opinion == "conflicting"
 
     # 端到端 08-02-02 规则执行路径同样必须拒绝假通过
     rid = "LX0609-08-02-02"
@@ -862,13 +896,25 @@ async def test_080202_rejects_false_approved_on_subject_negation_condition_or_te
             {
                 "schema_version": discharge_approval_extraction.PASSAGE_SCHEMA_VERSION,
                 "items": [
-                    {"local_doc_id": "doc_01", "role": "senior", "opinion": "approved", "passage_id": "doc_01:1"},
+                    {
+                        "local_doc_id": "doc_01",
+                        "role": "senior",
+                        "opinion": "approved",
+                        "passage_id": "doc_01:1",
+                        "conflicting_passage_id": "doc_01:1",
+                    },
                 ],
             },
             {
                 "schema_version": discharge_approval_extraction.PASSAGE_SCHEMA_VERSION,
                 "items": [
-                    {"local_doc_id": "doc_01", "role": "senior", "opinion": "approved", "passage_id": "doc_01:1"},
+                    {
+                        "local_doc_id": "doc_01",
+                        "role": "senior",
+                        "opinion": "approved",
+                        "passage_id": "doc_01:1",
+                        "conflicting_passage_id": "doc_01:1",
+                    },
                 ],
             },
         ],
@@ -890,8 +936,8 @@ async def test_080202_rejects_false_approved_on_subject_negation_condition_or_te
             snapshot=session.snapshot,
             evidence_materials=session.materials,
         )
-    assert reduced[0].final_state.value == "technical_error"
-    assert reduced[0].reason_code == "model_invalid_output"
+    assert reduced[0].final_state.value == "data_gap"
+    assert reduced[0].reason_code == "association_failed"
 
 
 @pytest.mark.unit

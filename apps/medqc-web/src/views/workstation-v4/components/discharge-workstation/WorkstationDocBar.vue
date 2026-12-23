@@ -6,8 +6,10 @@
   >
     <button
       type="button"
+      role="tab"
       class="v2-doc"
       :class="{ 'is-active': activeTab === 'discharge' }"
+      :aria-selected="activeTab === 'discharge'"
       data-testid="docbar-tab-discharge"
       @click="emit('select-tab', 'discharge')"
     >
@@ -24,8 +26,10 @@
 
     <button
       type="button"
+      role="tab"
       class="v2-doc"
       :class="{ 'is-active': activeTab === 'ward-round' }"
+      :aria-selected="activeTab === 'ward-round'"
       data-testid="docbar-tab-ward-round"
       @click="emit('select-tab', 'ward-round')"
     >
@@ -47,8 +51,10 @@
 
     <button
       type="button"
+      role="tab"
       class="v2-doc"
       :class="{ 'is-active': activeTab === 'panorama' }"
+      :aria-selected="activeTab === 'panorama'"
       data-testid="docbar-tab-panorama"
       @click="emit('select-tab', 'panorama')"
     >
@@ -58,8 +64,10 @@
 
     <button
       type="button"
+      role="tab"
       class="v2-doc"
       :class="{ 'is-active': activeTab === 'documents' }"
+      :aria-selected="activeTab === 'documents'"
       data-testid="docbar-tab-documents"
       @click="emit('select-tab', 'documents')"
     >

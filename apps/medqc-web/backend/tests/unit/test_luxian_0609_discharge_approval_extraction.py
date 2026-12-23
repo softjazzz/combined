@@ -49,8 +49,33 @@ def numbered_reply(prompt, items):
         doc = next((d for d in docs if d["local_doc_id"] == doc_id), {})
         parts = [p for p in doc.get("passages", ()) if quote and quote in p["text"]]
         role = "unknown" if not quote else "other" if item["opinion"] == "patient_request" else "senior"
-        answers.append({"local_doc_id": doc_id, "opinion": item["opinion"], "role": role,
-                        "passage_id": parts[0]["id"] if len(parts) == 1 else "invalid" if quote else ""})
+        entry: dict[str, object] = {
+            "local_doc_id": doc_id,
+            "opinion": item["opinion"],
+            "role": role,
+            "passage_id": parts[0]["id"] if len(parts) == 1 else "invalid" if quote else "",
+        }
+        if "automatic_discharge_evidence" in item:
+            raw_ev = item["automatic_discharge_evidence"]
+            if isinstance(raw_ev, dict):
+                def _find_pid(snippet: object) -> str:
+                    if not isinstance(snippet, str) or not snippet:
+                        return ""
+                    matched = [p for p in doc.get("passages", ()) if snippet in p["text"]]
+                    return matched[0]["id"] if matched else snippet
+                entry["discharge_context"] = item.get("discharge_context", "automatic")
+                entry["automatic_discharge_evidence"] = {
+                    "senior_consulted_passage_id": _find_pid(
+                        raw_ev.get("senior_consulted_passage_id", raw_ev.get("senior_consulted", ""))
+                    ),
+                    "risk_informed_or_dissuaded_passage_id": _find_pid(
+                        raw_ev.get("risk_informed_or_dissuaded_passage_id", raw_ev.get("risk_informed_or_dissuaded", ""))
+                    ),
+                    "form_signed_passage_id": _find_pid(
+                        raw_ev.get("form_signed_passage_id", raw_ev.get("form_signed", ""))
+                    ),
+                }
+        answers.append(entry)
     return {"schema_version": PASSAGE_SCHEMA_VERSION, "items": answers}
 
 
