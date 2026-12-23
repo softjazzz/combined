@@ -99,7 +99,7 @@
           </p>
           <p class="pipeline-note">
             {{ catalog ? `单次最多 ${catalog.session.max_manual_days} 天，最晚 ${catalog.session.last_complete_date}（${catalog.session.timezone}）` : '日期范围与操作权限待服务检查后确认' }}。
-            同步成功不代表完整住院期资料已就绪，不联动质控。
+            {{ SYNC_STATUS_UNIFIED_NOTE }}
           </p>
           <div class="pipeline-fields">
             <label data-testid="pipeline-start">
@@ -193,42 +193,81 @@
               服务未返回本链路任务记录。
             </p>
             <article
-              v-for="job in jobs"
-              :key="job.job_id"
+              v-for="item in presentedJobs"
+              :key="item.job.job_id"
               class="pipeline-job"
+              :data-testid="`pipeline-job-${item.job.job_id}`"
             >
-              <div>
-                <strong>{{ statusLabels[job.status] }}</strong><span>{{ job.mode === 'dry' ? '预检任务' : '同步任务' }}</span>
-                <span>{{ job.updated_at || job.created_at || '时间未返回' }}</span>
+              <div class="pipeline-job__head">
+                <span class="pipeline-job__mode">{{ item.job.mode === 'dry' ? '预检任务' : '同步任务' }}</span>
+                <span class="pipeline-job__id mq-mono">任务 {{ item.job.job_id }}</span>
+                <span class="pipeline-job__time">{{ item.job.updated_at || item.job.created_at || '时间未返回' }}</span>
               </div>
-              <p>任务 {{ job.job_id }}</p>
-              <p>
-                日期单元：{{ job.counts.units_completed ?? '未返回' }} /
-                {{ job.counts.units_total ?? '未返回' }}；发布行数：{{
-                  job.counts.written ?? '未返回'
-                }}
+              <dl class="pipeline-job__dimensions">
+                <div class="pipeline-job__dimension">
+                  <dt>同步执行</dt>
+                  <dd>
+                    <span
+                      :class="statusPillClass(item.view.execution.tone)"
+                      data-testid="sync-dimension-execution"
+                    >{{ item.view.execution.label }}</span>
+                    <span class="pipeline-job__meta">{{ item.view.execution.unitSummaryText }}</span>
+                  </dd>
+                </div>
+                <div class="pipeline-job__dimension">
+                  <dt>数据完整性</dt>
+                  <dd>
+                    <span
+                      :class="statusPillClass(item.view.completeness.tone)"
+                      data-testid="sync-dimension-completeness"
+                      :title="item.view.completeness.detail"
+                    >{{ item.view.completeness.compactLabel }}</span>
+                    <span
+                      v-if="item.view.completeness.code === 'source_limited_unverified'"
+                      class="pipeline-job__meta"
+                    >存在来源受限单元，未证明住院资料齐全</span>
+                  </dd>
+                </div>
+                <div class="pipeline-job__dimension">
+                  <dt>病历质控</dt>
+                  <dd>
+                    <span
+                      :class="statusPillClass(item.view.qc.tone)"
+                      data-testid="sync-dimension-qc"
+                    >{{ item.view.qc.label }}</span>
+                  </dd>
+                </div>
+              </dl>
+              <p
+                v-if="item.view.zeroRowsNote"
+                class="pipeline-job__hint"
+              >
+                {{ item.view.zeroRowsNote }}
               </p>
-              <p v-if="job.error?.code">
-                失败原因：{{ job.error.code }}
+              <p
+                v-if="item.job.error?.code"
+                class="pipeline-job__error"
+              >
+                失败原因：{{ item.job.error.code }}
               </p>
               <div class="pipeline-toolbar">
                 <a-button
-                  v-if="['queued', 'running', 'recovery_required'].includes(job.status)"
-                  :disabled="busy || job.cancel_requested || !canRun"
-                  @click="act(job, 'cancel')"
+                  v-if="['queued', 'running', 'recovery_required'].includes(item.job.status)"
+                  :disabled="busy || item.job.cancel_requested || !canRun"
+                  @click="act(item.job, 'cancel')"
                 >
-                  {{ job.cancel_requested ? '取消已请求' : '取消任务' }}
+                  {{ item.job.cancel_requested ? '取消已请求' : '取消任务' }}
                 </a-button>
                 <a-button
-                  v-if="['failed', 'recovery_required'].includes(job.status)"
+                  v-if="['failed', 'recovery_required'].includes(item.job.status)"
                   :disabled="busy || !configuration.settings.independent_enabled || !canRun"
-                  @click="act(job, 'retry')"
+                  @click="act(item.job, 'retry')"
                 >
                   重试未完成单元
                 </a-button>
                 <a-button
                   :disabled="busy"
-                  @click="detailId = job.job_id"
+                  @click="detailId = item.job.job_id"
                 >
                   查看日期单元
                 </a-button>
@@ -261,6 +300,11 @@ import { isAxiosError } from 'axios'
 import { useAuthStore } from '@/stores/auth'
 import SyncJobDetailDrawer from './SyncJobDetailDrawer.vue'
 import SyncScheduleDraftPanel from './SyncScheduleDraftPanel.vue'
+import {
+  presentIndependentSyncJob,
+  statusPillClass,
+  SYNC_STATUS_UNIFIED_NOTE,
+} from './syncStatusPresentation'
 import {
   dataPipelinesApi,
   type DataPipeline,
@@ -299,6 +343,7 @@ function isDateAfterLastComplete(date: Dayjs) {
 }
 const detailId = ref<string | null>(null), catalogGeneration = ref(0)
 const jobs = ref<IndependentSyncJob[] | null>(null)
+const historyStale = ref(false)
 const startDate = ref(''),
   endDate = ref(''),
   interfaces = ref<string[]>([]),
@@ -308,15 +353,12 @@ const unresolvedOperation = ref<IndependentSyncRequest | null>(null)
 const scopeLocked = computed(() => busy.value || unresolvedOperation.value !== null)
 let epoch = 0,
   loadId = 0
-const statusLabels: Record<IndependentSyncJob['status'], string> = {
-  queued: '排队中',
-  running: '执行中',
-  recovery_required: '等待恢复',
-  succeeded: '已完成',
-  completed_with_source_limitations: '完成（来源受限）',
-  failed: '执行失败',
-  cancelled: '已取消',
-}
+const presentedJobs = computed(() =>
+  (jobs.value || []).map((job) => ({
+    job,
+    view: presentIndependentSyncJob(job, { stale: historyStale.value }),
+  })),
+)
 const canSubmit = computed(() =>
   Boolean(
     configuration.value?.settings.independent_enabled &&
@@ -435,15 +477,21 @@ async function refresh() {
   historyError.value = ''
   try {
     const data = await dataPipelinesApi.jobs()
-    if (generation === epoch) jobs.value = data
+    if (generation === epoch) {
+      jobs.value = data
+      historyStale.value = false
+    }
   } catch {
-    if (generation === epoch)
-      historyError.value = '任务记录读取失败；保留上次已读取状态，请重试刷新。'
+    if (generation === epoch) {
+      historyStale.value = true
+      historyError.value = '任务记录读取失败；保留上次已读取状态（不作为当前成功确认依据），请重试刷新。'
+    }
   } finally {
     if (generation === epoch) refreshing.value = false
   }
 }
 function remember(job: IndependentSyncJob) {
+  historyStale.value = false
   jobs.value = [job, ...(jobs.value || []).filter((item) => item.job_id !== job.job_id)]
 }
 async function submit() {
@@ -508,6 +556,7 @@ watch(
     configuration.value = null
     catalog.value = null
     jobs.value = null
+    historyStale.value = false
     detailId.value = null
     draftLocked.value = false
     unresolvedOperation.value = null
@@ -626,9 +675,73 @@ onUnmounted(() => {
 .pipeline-job p {
   margin: 6px 0;
 }
+.pipeline-job__head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.pipeline-job__mode {
+  font-weight: 600;
+  color: var(--mq-text-primary);
+}
+.pipeline-job__id,
+.pipeline-job__time {
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
+}
+.pipeline-job__dimensions {
+  display: grid;
+  gap: 8px;
+  margin: 8px 0 10px;
+  padding: 12px 14px;
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-bg-subtle);
+  border: 1px solid var(--mq-border);
+}
+.pipeline-job__dimension {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+}
+.pipeline-job__dimension dt {
+  margin: 0;
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
+  font-weight: 600;
+}
+.pipeline-job__dimension dd {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.pipeline-job__meta {
+  color: var(--mq-text-secondary);
+  font-size: var(--mq-font-13);
+  line-height: 1.5;
+}
+.pipeline-job__hint {
+  color: var(--mq-text-secondary);
+  font-size: var(--mq-font-12);
+  line-height: 1.5;
+}
+.pipeline-job__error {
+  color: var(--mq-danger-text);
+  font-size: var(--mq-font-13);
+  font-weight: 500;
+}
 @media (max-width: 760px) {
   .pipeline-options {
     grid-template-columns: 1fr;
+  }
+  .pipeline-job__dimension {
+    grid-template-columns: 1fr;
+    gap: 4px;
   }
 }
 </style>
