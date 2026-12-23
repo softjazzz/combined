@@ -225,7 +225,7 @@
                     <span
                       v-if="item.view.completeness.code === 'source_limited_unverified'"
                       class="pipeline-job__meta"
-                    >存在来源受限接口，未证明住院资料齐全</span>
+                    >存在来源受限单元，未证明住院资料齐全</span>
                   </dd>
                 </div>
                 <div class="pipeline-job__dimension">

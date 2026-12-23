@@ -311,7 +311,7 @@
 
 <script setup lang="ts">
 import { DatePicker as ADatePicker } from 'ant-design-vue'
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { CheckCircle2, RefreshCw, X } from 'lucide-vue-next'
 
 import {
@@ -323,6 +323,7 @@ import {
 import { getSichuanWorkspaceBatchJob } from '@/services/sichuan-rule-workspace-service'
 import { useAuthStore } from '@/stores/auth'
 import {
+  extractLinkedQcJobInputFromBatchJob,
   resolveDataCompletenessStatus,
   resolveQcLinkageStatus,
   resolveSyncExecutionStatus,
@@ -407,6 +408,8 @@ const finalDateWindowUsesDefault = ref(false)
 const dateRangeError = ref('')
 const retryableQcPayload = ref<AutoQcSyncTriggerPayload | null>(null)
 const syncExecutionRawStatus = ref<string>('queued')
+const syncExecutionConfirmed = ref(false)
+const activeQcJobId = ref<string | null>(null)
 const latestAutoQcSummary = ref<SyncAutoQcSummary | null>(null)
 const latestLinkedQcJob = ref<LinkedQcJobInput | null>(null)
 const qcTriggerFailed = ref(false)
@@ -415,6 +418,7 @@ let pollTimer: number | null = null
 let syncStatusPollTimer: number | null = null
 let jobPollFailureCount = 0
 let enqueueingConfirmationCount = 0
+let activeWorkflowSeq = 0
 let disposed = false
 
 const scene = computed<'running' | 'final'>(() =>
@@ -708,6 +712,8 @@ function resetProgress() {
   progressSummary.value = ''
   enqueueingConfirmationCount = 0
   syncExecutionRawStatus.value = 'queued'
+  syncExecutionConfirmed.value = false
+  activeQcJobId.value = null
   latestAutoQcSummary.value = null
   latestLinkedQcJob.value = null
   qcTriggerFailed.value = false
@@ -986,48 +992,16 @@ function getAutoQcSummary(response: SyncTriggerResponse): SyncAutoQcSummary | nu
   return isRecord(response.auto_qc) ? (response.auto_qc as SyncAutoQcSummary) : null
 }
 
-function optionalCount(value: unknown): number | null {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : null
-}
-
-function extractLinkedQcJobInput(raw: unknown): LinkedQcJobInput {
-  if (!isRecord(raw)) return {}
-  const summary = isRecord(raw.summary) ? raw.summary : null
-  return {
-    jobId: textValue(raw.id) || undefined,
-    status: textValue(raw.status) || undefined,
-    executionStatus:
-      textValue(raw.execution_status) || textValue(summary?.execution_status) || undefined,
-    errorMessage: textValue(raw.error_message) || undefined,
-    totalRecords: optionalCount(raw.total_records ?? summary?.total_records),
-    executedRules: optionalCount(
-      raw.rule_count ?? summary?.completed_rule_count ?? summary?.total_rules,
-    ),
-    compliantCount: optionalCount(raw.compliant_records ?? summary?.compliant_count),
-    nonCompliantCount: optionalCount(
-      summary?.non_compliant_count ?? summary?.issue_count ?? raw.issue_records,
-    ),
-    dataGapCount: optionalCount(
-      raw.data_gap_count ?? summary?.data_gap_count ?? summary?.uncertain_count,
-    ),
-    technicalFailureCount: optionalCount(
-      raw.technical_failure_count ?? summary?.technical_failure_count,
-    ),
-    notApplicableCount: optionalCount(
-      raw.not_applicable_count ?? summary?.not_applicable_count,
-    ),
-    failedRecordCount: optionalCount(raw.failed_count ?? summary?.failed_count),
-  }
-}
-
 function finalizeCompletedJob(batchJobData?: unknown) {
   clearPollingTimers()
   clearPersistedJob()
   retryableQcPayload.value = null
   qcPollFailed.value = false
-  syncExecutionRawStatus.value = 'succeeded'
+  if (syncExecutionConfirmed.value) {
+    syncExecutionRawStatus.value = 'succeeded'
+  }
   if (batchJobData !== undefined) {
-    latestLinkedQcJob.value = extractLinkedQcJobInput(batchJobData)
+    latestLinkedQcJob.value = extractLinkedQcJobInputFromBatchJob(batchJobData)
   }
   completeStepsThrough(4)
   progressState.value = 'completed'
@@ -1049,7 +1023,9 @@ function finalizeNoEligibleRecord() {
   clearPollingTimers()
   clearPersistedJob()
   retryableQcPayload.value = null
-  syncExecutionRawStatus.value = 'succeeded'
+  if (syncExecutionConfirmed.value) {
+    syncExecutionRawStatus.value = 'succeeded'
+  }
   completeStepsThrough(2)
   markPendingStepsAsSkipped(3)
   progressState.value = 'empty'
@@ -1059,7 +1035,9 @@ function finalizeNoEligibleRecord() {
 function finalizeRetryableEnqueueFailure(payload: AutoQcSyncTriggerPayload) {
   clearPollingTimers()
   retryableQcPayload.value = payload
-  syncExecutionRawStatus.value = 'succeeded'
+  if (syncExecutionConfirmed.value) {
+    syncExecutionRawStatus.value = 'succeeded'
+  }
   qcTriggerFailed.value = true
   completeStepsThrough(2)
   setStepStatus(3, 'failed')
@@ -1072,48 +1050,74 @@ function finalizeFailure(message: string, failedStepIndex: number) {
   clearPollingTimers()
   clearPersistedJob()
   retryableQcPayload.value = null
+  // 严禁仅靠失败步骤编号反向推导同步成功；仅当已收到明确同步成功证据时才保留 succeeded。
   if (failedStepIndex <= 1) {
+    syncExecutionConfirmed.value = false
     syncExecutionRawStatus.value = 'failed'
-  } else if (failedStepIndex >= 2) {
+  } else if (syncExecutionConfirmed.value) {
     syncExecutionRawStatus.value = 'succeeded'
+  } else {
+    syncExecutionRawStatus.value = 'unknown'
   }
   setStepStatus(failedStepIndex, 'failed')
   progressState.value = 'failed'
   progressSummary.value = message
 }
 
-function scheduleJobPoll(jobId: string) {
+function scheduleJobPoll(jobId: string, workflowSeq: number) {
   clearPollTimer()
   pollTimer = window.setTimeout(() => {
-    void pollBatchJob(jobId)
+    void pollBatchJob(jobId, workflowSeq)
   }, JOB_POLL_INTERVAL_MS)
 }
 
-function handleJobPollFailure(jobId: string) {
+function handleJobPollFailure(jobId: string, workflowSeq: number, failureMessage?: string) {
+  if (disposed || workflowSeq !== activeWorkflowSeq || activeQcJobId.value !== jobId) return
   jobPollFailureCount += 1
   if (jobPollFailureCount >= MAX_CONSECUTIVE_JOB_POLL_FAILURES) {
     latestLinkedQcJob.value = null
     qcPollFailed.value = true
-    finalizeFailure('质控任务状态连续获取失败，请稍后刷新结果页查看。', 3)
+    finalizeFailure(failureMessage || '质控任务状态连续获取失败，请稍后刷新结果页查看。', 3)
     return
   }
+  // 轮询失败时不得保留上一次成功态作为当前已确认结果。
+  if (
+    latestLinkedQcJob.value?.status === 'completed' ||
+    latestLinkedQcJob.value?.status === 'succeeded'
+  ) {
+    latestLinkedQcJob.value = null
+    qcPollFailed.value = true
+  }
   progressSummary.value = '正在等待质控任务状态更新。'
-  scheduleJobPoll(jobId)
+  scheduleJobPoll(jobId, workflowSeq)
 }
 
-async function pollBatchJob(jobId: string) {
-  if (polling.value || disposed) return
+async function pollBatchJob(jobId: string, workflowSeq: number = activeWorkflowSeq) {
+  if (polling.value || disposed || workflowSeq !== activeWorkflowSeq || activeQcJobId.value !== jobId) {
+    return
+  }
   polling.value = true
   try {
     const response = await getSichuanWorkspaceBatchJob(jobId)
-    if (disposed) return
-    if (!response.success || !response.data) {
-      handleJobPollFailure(jobId)
+    if (disposed || workflowSeq !== activeWorkflowSeq || activeQcJobId.value !== jobId) return
+    if (!response || response.success !== true || !isRecord(response.data)) {
+      handleJobPollFailure(jobId, workflowSeq)
+      return
+    }
+    const returnedId = textValue(response.data.id) || textValue(response.data.job_id)
+    if (returnedId && returnedId !== jobId) {
+      latestLinkedQcJob.value = null
+      qcPollFailed.value = true
+      handleJobPollFailure(
+        jobId,
+        workflowSeq,
+        '返回质控任务标识与当前任务不一致，已停止展示该结果，请刷新结果页核对。',
+      )
       return
     }
     jobPollFailureCount = 0
     qcPollFailed.value = false
-    latestLinkedQcJob.value = extractLinkedQcJobInput(response.data)
+    latestLinkedQcJob.value = extractLinkedQcJobInputFromBatchJob(response.data)
 
     const status = String(response.data.status || '')
       .trim()
@@ -1124,38 +1128,44 @@ async function pollBatchJob(jobId: string) {
     }
     if (['failed', 'canceled', 'cancelled'].includes(status)) {
       clearPersistedJob()
-      finalizeFailure(response.data.error_message || '质控未完成，请稍后在结果页重新查看。', 3)
+      finalizeFailure(textValue(response.data.error_message) || '质控未完成，请稍后在结果页重新查看。', 3)
       return
     }
 
     progressState.value = 'qc'
-    syncExecutionRawStatus.value = 'succeeded'
+    if (syncExecutionConfirmed.value) {
+      syncExecutionRawStatus.value = 'succeeded'
+    }
     completeStepsThrough(2)
     setStepStatus(3, 'active')
     progressSummary.value = '正在执行质控，完成后会自动刷新当前结果页。'
-    scheduleJobPoll(jobId)
+    scheduleJobPoll(jobId, workflowSeq)
   } catch {
-    if (!disposed) {
-      handleJobPollFailure(jobId)
+    if (!disposed && workflowSeq === activeWorkflowSeq && activeQcJobId.value === jobId) {
+      handleJobPollFailure(jobId, workflowSeq)
     }
   } finally {
     polling.value = false
   }
 }
 
-async function beginBatchJobTracking(jobId: string) {
+async function beginBatchJobTracking(jobId: string, workflowSeq: number = activeWorkflowSeq) {
+  if (disposed || workflowSeq !== activeWorkflowSeq) return
   clearSyncStatusPollTimer()
   jobPollFailureCount = 0
   qcTriggerFailed.value = false
   qcPollFailed.value = false
-  syncExecutionRawStatus.value = 'succeeded'
+  activeQcJobId.value = jobId
+  if (syncExecutionConfirmed.value) {
+    syncExecutionRawStatus.value = 'succeeded'
+  }
   latestLinkedQcJob.value = { jobId, status: 'running' }
   persistJob(jobId)
   progressState.value = 'qc'
   completeStepsThrough(2)
   setStepStatus(3, 'active')
   progressSummary.value = '正在执行质控，完成后会自动刷新当前结果页。'
-  await pollBatchJob(jobId)
+  await pollBatchJob(jobId, workflowSeq)
 }
 
 function createTriggerPayload(): AutoQcSyncTriggerPayload {
@@ -1176,74 +1186,108 @@ function createTriggerPayload(): AutoQcSyncTriggerPayload {
   }
 }
 
-function scheduleSyncStatusPoll(payload: AutoQcSyncTriggerPayload) {
+function scheduleSyncStatusPoll(payload: AutoQcSyncTriggerPayload, workflowSeq: number) {
   clearSyncStatusPollTimer()
   syncStatusPollTimer = window.setTimeout(() => {
-    void pollSyncStatus(payload)
+    void pollSyncStatus(payload, workflowSeq)
   }, JOB_POLL_INTERVAL_MS)
 }
 
-async function pollSyncStatus(payload: AutoQcSyncTriggerPayload) {
-  if (syncStatusPolling.value || disposed) return
+async function pollSyncStatus(
+  payload: AutoQcSyncTriggerPayload,
+  workflowSeq: number = activeWorkflowSeq,
+) {
+  if (syncStatusPolling.value || disposed || workflowSeq !== activeWorkflowSeq) return
   syncStatusPolling.value = true
   try {
     const statusResponse = await syncApi.getStatus()
-    if (disposed) return
+    if (disposed || workflowSeq !== activeWorkflowSeq) return
     if (isSyncRunning(statusResponse)) {
       progressSummary.value = '同步仍在后台执行，正在等待同步完成。'
-      scheduleSyncStatusPoll(payload)
+      scheduleSyncStatusPoll(payload, workflowSeq)
       return
     }
     progressSummary.value = '同步已结束，正在确认质控任务。'
-    await requestSyncResult(payload)
+    await requestSyncResult(payload, workflowSeq)
   } catch {
-    if (!disposed) {
+    if (!disposed && workflowSeq === activeWorkflowSeq) {
       progressSummary.value = '同步仍在后台执行，正在等待同步状态更新。'
-      scheduleSyncStatusPoll(payload)
+      scheduleSyncStatusPoll(payload, workflowSeq)
     }
   } finally {
     syncStatusPolling.value = false
   }
 }
 
-function waitForBackgroundSync(payload: AutoQcSyncTriggerPayload, pollImmediately: boolean) {
+function waitForBackgroundSync(
+  payload: AutoQcSyncTriggerPayload,
+  pollImmediately: boolean,
+  workflowSeq: number = activeWorkflowSeq,
+) {
+  if (disposed || workflowSeq !== activeWorkflowSeq) return
   progressState.value = 'syncing'
+  syncExecutionConfirmed.value = false
   syncExecutionRawStatus.value = 'running'
   completeStepsThrough(0)
   setStepStatus(1, 'active')
   setStepStatus(2, 'pending')
   progressSummary.value = '同步仍在后台执行，正在等待同步完成。'
   if (pollImmediately) {
-    void pollSyncStatus(payload)
+    void pollSyncStatus(payload, workflowSeq)
     return
   }
-  scheduleSyncStatusPoll(payload)
+  scheduleSyncStatusPoll(payload, workflowSeq)
 }
 
 async function handleTriggerResponse(
   response: SyncTriggerResponse,
   payload: AutoQcSyncTriggerPayload,
+  workflowSeq: number = activeWorkflowSeq,
 ) {
+  if (disposed || workflowSeq !== activeWorkflowSeq) return
+  if (!isRecord(response)) {
+    syncExecutionConfirmed.value = false
+    syncExecutionRawStatus.value = 'unknown'
+    finalizeFailure('同步接口返回异常响应，未启动质控，请稍后重试。', 1)
+    return
+  }
   if (response.success === false && isPendingSyncResponse(response)) {
-    waitForBackgroundSync(payload, false)
+    waitForBackgroundSync(payload, false, workflowSeq)
     return
   }
   if (response.success === false) {
+    syncExecutionConfirmed.value = false
     syncExecutionRawStatus.value = 'failed'
     finalizeFailure(`同步未完成，未启动质控：${getResponseError(response, '请稍后重试。')}`, 1)
     return
   }
+  if (response.success !== true) {
+    if (isPendingSyncResponse(response)) {
+      waitForBackgroundSync(payload, false, workflowSeq)
+      return
+    }
+    syncExecutionConfirmed.value = false
+    syncExecutionRawStatus.value = 'unknown'
+    finalizeFailure(
+      `同步结果未确认，未启动质控：${getResponseError(response, '服务端未返回明确成功状态。')}`,
+      1,
+    )
+    return
+  }
 
+  // 仅当 response.success === true 且非后台进行中时，才确认同步执行成功。
+  const autoQc = getAutoQcSummary(response)
+  if (!autoQc && isPendingSyncResponse(response)) {
+    waitForBackgroundSync(payload, false, workflowSeq)
+    return
+  }
+
+  syncExecutionConfirmed.value = true
   syncExecutionRawStatus.value = 'succeeded'
   completeStepsThrough(1)
   setStepStatus(2, 'active')
-  const autoQc = getAutoQcSummary(response)
   latestAutoQcSummary.value = autoQc
   if (!autoQc) {
-    if (isPendingSyncResponse(response)) {
-      waitForBackgroundSync(payload, false)
-      return
-    }
     qcTriggerFailed.value = false
     finalizeFailure('同步已完成，但未收到自动质控状态，请稍后刷新结果页查看。', 2)
     return
@@ -1255,7 +1299,7 @@ async function handleTriggerResponse(
       finalizeFailure('质控任务创建或恢复超时，请稍后重试。', 3)
       return
     }
-    waitForBackgroundSync(payload, false)
+    waitForBackgroundSync(payload, false, workflowSeq)
     progressSummary.value = '质控任务正在创建或恢复，请耐心等待。'
     return
   }
@@ -1270,7 +1314,7 @@ async function handleTriggerResponse(
     return
   }
   if (isAutoQcPending(autoQc)) {
-    waitForBackgroundSync(payload, false)
+    waitForBackgroundSync(payload, false, workflowSeq)
     return
   }
   if (isNoEligibleRecord(autoQc)) {
@@ -1283,18 +1327,24 @@ async function handleTriggerResponse(
     finalizeFailure('同步已完成，但未收到质控任务状态，请稍后刷新结果页查看。', 2)
     return
   }
-  await beginBatchJobTracking(jobId)
+  await beginBatchJobTracking(jobId, workflowSeq)
 }
 
-async function requestSyncResult(payload: AutoQcSyncTriggerPayload) {
+async function requestSyncResult(
+  payload: AutoQcSyncTriggerPayload,
+  workflowSeq: number = activeWorkflowSeq,
+) {
   try {
     const response = await syncApi.triggerSync(payload)
-    await handleTriggerResponse(response, payload)
+    if (disposed || workflowSeq !== activeWorkflowSeq) return
+    await handleTriggerResponse(response, payload, workflowSeq)
   } catch (error) {
+    if (disposed || workflowSeq !== activeWorkflowSeq) return
     if (isTimeoutError(error)) {
-      waitForBackgroundSync(payload, true)
+      waitForBackgroundSync(payload, true, workflowSeq)
       return
     }
+    syncExecutionConfirmed.value = false
     finalizeFailure(`同步未完成，未启动质控：${getErrorMessage(error, '请稍后重试。')}`, 1)
   }
 }
@@ -1303,21 +1353,27 @@ async function retryQcCreation() {
   const payload = retryableQcPayload.value
   if (!payload || isBusy.value) return
 
+  const workflowSeq = ++activeWorkflowSeq
   clearPollingTimers()
   persistSyncPayload(payload)
   retryableQcPayload.value = null
+  activeQcJobId.value = null
+  qcTriggerFailed.value = false
+  qcPollFailed.value = false
   progressVisible.value = true
   progressState.value = 'syncing'
   completeStepsThrough(2)
   setStepStatus(3, 'active')
   setStepStatus(4, 'pending')
   progressSummary.value = '正在重试创建质控任务。'
-  await requestSyncResult(payload)
+  await requestSyncResult(payload, workflowSeq)
 }
 
 async function startSyncAndQc() {
   if (isBusy.value) return
   if (!validateFinalDateWindow()) return
+  const workflowSeq = ++activeWorkflowSeq
+  clearPollingTimers()
   confirmationOpen.value = false
   progressVisible.value = true
   retryableQcPayload.value = null
@@ -1328,17 +1384,20 @@ async function startSyncAndQc() {
   progressSummary.value = '正在检查同步条件。'
 
   await nextTick()
+  if (disposed || workflowSeq !== activeWorkflowSeq) return
   setStepStatus(0, 'completed')
   setStepStatus(1, 'active')
   progressSummary.value = '正在同步病历资料。'
   const payload = createTriggerPayload()
   persistSyncPayload(payload)
-  await requestSyncResult(payload)
+  await requestSyncResult(payload, workflowSeq)
 }
 
 async function restorePersistedJob() {
   const persisted = readPersistedWorkflow()
   if (!persisted) return
+  const workflowSeq = ++activeWorkflowSeq
+  clearPollingTimers()
   progressVisible.value = true
   resetProgress()
   if (persisted.stage === 'syncing') {
@@ -1347,17 +1406,32 @@ async function restorePersistedJob() {
     completeStepsThrough(0)
     setStepStatus(1, 'active')
     progressSummary.value = '正在恢复此前的同步进度。'
-    await pollSyncStatus(persisted.payload)
+    await pollSyncStatus(persisted.payload, workflowSeq)
     return
   }
   progressState.value = 'qc'
+  syncExecutionConfirmed.value = true
   syncExecutionRawStatus.value = 'succeeded'
+  activeQcJobId.value = persisted.jobId
   latestLinkedQcJob.value = { jobId: persisted.jobId, status: 'running' }
   completeStepsThrough(2)
   setStepStatus(3, 'active')
   progressSummary.value = '正在恢复此前的质控进度。'
-  await pollBatchJob(persisted.jobId)
+  await pollBatchJob(persisted.jobId, workflowSeq)
 }
+
+watch(
+  () => props.carePhase,
+  () => {
+    activeWorkflowSeq += 1
+    clearPollingTimers()
+    progressVisible.value = false
+    progressState.value = 'idle'
+    retryableQcPayload.value = null
+    resetProgress()
+    void restorePersistedJob()
+  },
+)
 
 onMounted(() => {
   void restorePersistedJob()
@@ -1365,6 +1439,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   disposed = true
+  activeWorkflowSeq += 1
   clearPollingTimers()
 })
 </script>

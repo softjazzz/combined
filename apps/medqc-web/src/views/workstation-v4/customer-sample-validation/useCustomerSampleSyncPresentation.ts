@@ -166,6 +166,8 @@ export function useCustomerSampleSyncPresentation(
     const rowsUpserted = Number(progress.total_rows_upserted ?? summary.total_rows_upserted ?? 0)
     if (normalizedStatus === 'failed') {
       return {
+        kind: 'error' as const,
+        canRetry: true,
         title: '同步失败',
         description: customerFacingSyncError(job.error_message),
         className: 'border-rose-200 bg-rose-50 text-rose-700',
@@ -173,6 +175,8 @@ export function useCustomerSampleSyncPresentation(
     }
     if (normalizedStatus === 'completed' && totalCandidates === 0) {
       return {
+        kind: 'warning' as const,
+        canRetry: true,
         title: '没有找到可同步样本',
         description:
           '当前筛选条件下没有进入同步的样本病历，请检查是否被“仅内涵/仅首批”过滤，或先执行病历匹配。',
@@ -181,6 +185,8 @@ export function useCustomerSampleSyncPresentation(
     }
     if (normalizedStatus === 'completed' && eligibleVisits === 0) {
       return {
+        kind: 'warning' as const,
+        canRetry: true,
         title: '未匹配到可同步病历',
         description:
           '同步任务已结束，但没有找到对应病历。请检查住院号或就诊标识是否正确，并确认医院数据源配置可用。',
@@ -189,6 +195,8 @@ export function useCustomerSampleSyncPresentation(
     }
     if (normalizedStatus === 'completed' && rowsUpserted === 0) {
       return {
+        kind: 'info' as const,
+        canRetry: false,
         title: '同步执行成功（无新增写入）',
         description:
           '本次同步任务已按配置执行结束，未发现新增写入记录；不代表全部住院资料已齐全。',
@@ -200,6 +208,8 @@ export function useCustomerSampleSyncPresentation(
       normalizedStatus === 'source_limited'
     ) {
       return {
+        kind: 'warning' as const,
+        canRetry: true,
         title: '执行完成（来源受限）',
         description: '存在来源受限接口，数据完整性尚未核验，请结合实际质控任务核对。',
         className: 'border-amber-200 bg-amber-50 text-amber-800',
@@ -258,19 +268,26 @@ export function useCustomerSampleSyncPresentation(
     }
     if (normalizedStatus === 'completed' || normalizedStatus === 'succeeded') {
       const notice = syncResultNotice.value
-      const hasWarningNotice =
-        Boolean(notice) && !notice?.title.startsWith('同步执行成功')
+      // 使用显式结构化字段决定警示态与重试能力，不依赖标题文案匹配。
+      const isWarningNotice = notice?.kind === 'warning' || notice?.kind === 'error'
+      const isNeutralInfoNotice = notice?.kind === 'info'
       return {
         title: notice?.title || '同步执行成功',
         summary: notice?.description || progressSummary,
         description: notice
           ? `${progressSummary} · 数据完整性：尚未核验`
           : '执行成功不代表全部住院资料已经齐全（数据完整性：尚未核验）。',
-        className: hasWarningNotice
+        className: isWarningNotice
           ? 'border-amber-200 bg-amber-50/70 text-amber-800'
-          : 'border-emerald-200 bg-emerald-50/60 text-emerald-700',
-        dotClassName: hasWarningNotice ? 'bg-amber-500' : 'bg-emerald-500',
-        canRetry: hasWarningNotice,
+          : isNeutralInfoNotice
+            ? 'border-slate-200 bg-slate-50 text-slate-700'
+            : 'border-emerald-200 bg-emerald-50/60 text-emerald-700',
+        dotClassName: isWarningNotice
+          ? 'bg-amber-500'
+          : isNeutralInfoNotice
+            ? 'bg-slate-400'
+            : 'bg-emerald-500',
+        canRetry: Boolean(notice?.canRetry),
         canDismiss: true,
       }
     }
