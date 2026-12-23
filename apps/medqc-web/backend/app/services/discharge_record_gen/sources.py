@@ -4,11 +4,13 @@ from typing import Any
 
 from fastapi import HTTPException
 from sqlalchemy import column, select, table
+from sqlalchemy.exc import ProgrammingError
 
 from .. import case_material_snapshot
 from ..bundles import assembly
 from ..bundles.current_view import load_current_documents
 from ..bundles.discharge_prescriptions import load_current_discharge_prescriptions
+from ..clinical_read import optional_frontpage_unavailable
 from ..validation_material_source import (
     is_explicitly_invalid_document_status, material_source_schema,
 )
@@ -25,6 +27,16 @@ anesthesia_method surgery_begin_datetime surgery_end_datetime
 surgeon first_assistant second_assistant anesthesiologist""".split()
 
 
+IDENTITY_FIELDS = """name patient_name pat_name sex birthday age age_year age_month
+mr_no inpat_no id_card_no contact_name contact_number contact_telephone currentaddress phone mobile""".split()
+IDENTITY_DOC_FALLBACK_TABLES = (
+    "admission_record",
+    "first_course_record",
+    "daily_course_record",
+    "senior_course_record",
+)
+
+
 @dataclass
 class Material:
     identity: dict[str, str]
@@ -36,6 +48,7 @@ class Material:
     admission_anchor: str = ""
     binding: str = ""
     admission_sources: list[Row] = field(default_factory=list)
+    patient_info: Row = field(default_factory=dict)
 
 
 def valid(row: Row) -> bool:
@@ -62,6 +75,52 @@ def _read(schema, identity, name, fields, limit=1):
     return [dict(row) for row in rows if valid(row)]
 
 
+def _has_patient_name(row: Row) -> bool:
+    return any(str(row.get(k) or "").strip() for k in ("name", "patient_name", "pat_name"))
+
+
+def _read_patient_info_fallback(schema, identity: dict[str, str]) -> Row:
+    """在登记表与病案首页缺患者姓名/基础身份时，按授权范围读取 patient_information 及同就诊非出院文书头字段。"""
+    merged: Row = {}
+
+    def _merge(row: Row) -> None:
+        for key in IDENTITY_FIELDS:
+            if not str(merged.get(key) or "").strip() and str(row.get(key) or "").strip():
+                merged[key] = row[key]
+
+    # 1. 优先读取患者主索引表 patient_information（按 institute_id + patient_id 严格隔离）
+    pi_keys = {"institute_id": identity["institute_id"], "patient_id": identity["patient_id"]}
+    try:
+        pi_rows = _read(schema, pi_keys, "patient_information", IDENTITY_FIELDS, 1)
+        if pi_rows:
+            _merge(pi_rows[0])
+    except ProgrammingError as exc:
+        if not optional_frontpage_unavailable(exc):
+            raise
+    except HTTPException:
+        # 仅当 patient_information 缺字段或多行不唯一时忽略降级，绝不放宽三键校验
+        pass
+
+    # 2. 若仍缺少患者姓名，按完整病例三键读取同就诊已授权的非出院文书头身份字段（绝不读 discharge_record）
+    if not _has_patient_name(merged):
+        for doc_table in IDENTITY_DOC_FALLBACK_TABLES:
+            try:
+                rows = _read(schema, identity, doc_table, IDENTITY_FIELDS, 20)
+            except ProgrammingError as exc:
+                if not optional_frontpage_unavailable(exc):
+                    raise
+                continue
+            except HTTPException:
+                continue
+            for row in rows:
+                _merge(row)
+                if _has_patient_name(merged):
+                    break
+            if _has_patient_name(merged):
+                break
+    return merged
+
+
 def load_material(identity: dict[str, str]) -> Material:
     schema = material_source_schema(
         strict=assembly.clinical_connection.configured(),
@@ -71,11 +130,19 @@ def load_material(identity: dict[str, str]) -> Material:
     frontpage = _read(schema, identity, "mr", BASIC)
     if not registration and not frontpage:
         raise HTTPException(404, "未找到匹配的住院登记或首页")
+    reg_row = next(iter(registration), {})
+    page_row = next(iter(frontpage), {})
+    patient_info: Row = {}
+    if not (_has_patient_name(reg_row) or _has_patient_name(page_row)):
+        patient_info = _read_patient_info_fallback(schema, identity)
     diagnoses = []
     for name in ("mr_diagnosis", "diagnosis"):
-        if name == "mr_diagnosis" and schema == "cdm" and assembly.clinical_connection.configured():
-            continue
-        rows = _read(schema, identity, name, DIAGNOSIS, 1000)
+        try:
+            rows = _read(schema, identity, name, DIAGNOSIS, 1000)
+        except ProgrammingError as exc:
+            if name == "mr_diagnosis" and optional_frontpage_unavailable(exc):
+                continue
+            raise
         diagnoses.extend({**row, "table": name} for row in rows)
     admission_sources = []
     for name in ("admission_record", "first_course_record"):
@@ -128,8 +195,9 @@ def load_material(identity: dict[str, str]) -> Material:
             raise
         prescriptions = {"availability_status": "unavailable"}
     return Material(
-        identity, next(iter(registration), {}), next(iter(frontpage), {}), diagnoses,
+        identity, reg_row, page_row, diagnoses,
         documents, prescriptions, (current.get("current_record") or {}).get("admission_time", ""),
         case_material_snapshot.source_binding(tuple(identity[k] for k in ("institute_id", "patient_id", "visit_id"))),
         admission_sources,
+        patient_info,
     )

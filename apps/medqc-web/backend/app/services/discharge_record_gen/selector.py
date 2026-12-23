@@ -14,6 +14,7 @@ from ..luxian_0609.privacy_request_scope import luxian_0609_case_identity_scope
 from ..luxian_0609.structured_output import unwrap_complete_json_fence
 from ..patient_panorama_service import collect_case_identity_values, _scrub_known_identifiers
 from .facts import LIMITS
+from .privacy import collect_discharge_identities
 
 _SLOT = BoundedSemaphore(1)
 
@@ -46,9 +47,8 @@ def independent_client():
 async def select_facts(material, draft, factory=independent_client):
     ids = material.identity
     coords = (ids["institute_id"], ids["patient_id"], ids["visit_id"])
-    rows = (material.registration, material.frontpage)
-    names = {str(r.get(k) or "").strip() for r in rows for k in ("name", "patient_name", "pat_name")}
-    names.discard("")
+    patient_names, all_identities, _staff_names = collect_discharge_identities(material)
+    names = set(patient_names)
     if not names:
         return None, "患者身份上下文不完整，未调用模型"
     if not _SLOT.acquire(blocking=False):
@@ -57,9 +57,7 @@ async def select_facts(material, draft, factory=independent_client):
         client = await asyncio.to_thread(factory)
         if not client:
             return None, "本地摘录 · 未启用独立模型"
-        identities = (*names, coords[0], *collect_case_identity_values(
-            patient_id=coords[1], visit_id=coords[2], documents=rows,
-        ))
+        identities = all_identities
         candidates = {i: f for i, f in enumerate(draft.facts)
                       if not f["event"] and f["section"] in {"entry", "course", "condition", "advice"}}
         if not candidates or len(candidates) > 180:

@@ -18,6 +18,14 @@ _INVASIVE_MR_SURGERY = re.compile(
     re.I,
 )
 _TRANSFER_DOCS = frozenset({"transfer_in_record", "transfer_out_record"})
+_SAME_DAY_DISCHARGE_COURSES = frozenset({"senior_course_record", "daily_course_record"})
+_SAME_DAY_DISCHARGE_COURSE_GRACE = timedelta(hours=4)
+_TRANSFER_EVENT_TIME_RE = re.compile(
+    r"(?:(?:于|在)\s*(?P<d1>(?:19|20)\d{2}\s*[-/.年]\s*\d{1,2}\s*[-/.月]\s*\d{1,2}日?"
+    r"(?:[ T]+\d{1,2}[:：]\d{2}(?:[:：]\d{2})?)?)\s*[^，,。；;\n]{0,16}(?:由[^，,。；;\n]{1,12})?转(?:入|出|至|往|科))"
+    r"|(?:转(?:入|出|科)(?:日期|时间)\s*[:：]\s*(?P<d2>(?:19|20)\d{2}\s*[-/.年]\s*\d{1,2}\s*[-/.月]\s*\d{1,2}日?"
+    r"(?:[ T]+\d{1,2}[:：]\d{2}(?:[:：]\d{2})?)?))"
+)
 EVENT_PATTERNS = {
     "手术": re.compile(
         r"手术|术式|术后|术中|切除术|成形术|固定术|植入术|修补术|重建术|置换术|"
@@ -199,6 +207,82 @@ def eligible(material: Material):
     return result
 
 
+def _parse_cn_datetime_expr(expr: str):
+    """将文书内明确记载的 YYYY年MM月DD日 [HH:MM[:SS]] 或 ISO 日期解析为医院业务时间。"""
+    text = str(expr or "").strip()
+    if not text:
+        return None
+    normalized = re.sub(r"年|月", "-", text)
+    normalized = normalized.replace("日", " ").replace("/", "-").replace(".", "-").replace("：", ":")
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    m = re.fullmatch(
+        r"(\d{4})-(\d{1,2})-(\d{1,2})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?",
+        normalized,
+    )
+    if not m:
+        return None
+    y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if m.group(4) is not None:
+        hh, mm, ss = int(m.group(4)), int(m.group(5)), int(m.group(6) or 0)
+        iso = f"{y:04d}-{mo:02d}-{d:02d} {hh:02d}:{mm:02d}:{ss:02d}"
+    else:
+        iso = f"{y:04d}-{mo:02d}-{d:02d}"
+    return stamp(iso)
+
+
+def _resolve_transfer_event_time(raw, content: str, *, admitted, cutoff: datetime, submit_when):
+    """转入/转出文书优先取真实业务转科发生时间，避免补录提交时间把事件错锚到数日之后。"""
+    upper_bound = cutoff
+    if submit_when is not None:
+        sub_clock = instant(submit_when, end=True)
+        if sub_clock < upper_bound:
+            upper_bound = sub_clock
+    lower_date = instant(admitted).date() if admitted else None
+
+    def _in_bounds(candidate) -> bool:
+        if candidate is None:
+            return False
+        cand_clock = instant(candidate)
+        if cand_clock > upper_bound:
+            return False
+        if lower_date and cand_clock.date() < lower_date:
+            return False
+        return True
+
+    for key in ("transfer_datetime", "transfer_time", "transfer_date"):
+        parsed = stamp(raw.get(key))
+        if _in_bounds(parsed):
+            return parsed
+
+    # 仅在文书缺少结构化记录时间（退回 submit_datetime）时，从文书内明确记载的转科时间校准发生时间。
+    if content:
+        for match in _TRANSFER_EVENT_TIME_RE.finditer(content[:800]):
+            raw_expr = match.group("d1") or match.group("d2") or ""
+            parsed = _parse_cn_datetime_expr(raw_expr)
+            if _in_bounds(parsed):
+                return parsed
+    return None
+
+
+def is_same_day_discharge_round_eligible(
+    kind: str,
+    clock: datetime,
+    content: str,
+    discharged,
+    *,
+    has_prior_same_day_course: bool,
+) -> bool:
+    """判定出院当日略晚于行政登记出院时刻的正常查房/出院评估记录是否纳入（严禁放宽至当日 23:59 或跨日）。"""
+    if not isinstance(discharged, datetime) or kind not in _SAME_DAY_DISCHARGE_COURSES:
+        return False
+    if has_prior_same_day_course:
+        return False
+    if clock.date() != discharged.date():
+        return False
+    grace_limit = min(instant(discharged.date(), end=True), discharged + _SAME_DAY_DISCHARGE_COURSE_GRACE)
+    return discharged < clock <= grace_limit and bool(DISPOSITION.search(content or ""))
+
+
 def collect_dated_documents(material, admitted, discharged):
     """按住院时间窗筛选并排序本次有效取材文书，排除目标出院记录与时间不明/超时文书。"""
     now = datetime.now(HOSPITAL_TIMEZONE).replace(tzinfo=None)
@@ -206,6 +290,7 @@ def collect_dated_documents(material, admitted, discharged):
     missing_time = False
     late_advice = False
     dated = []
+    deferred_same_day_courses: list[tuple[datetime, object, dict]] = []
     for doc in eligible(material):
         raw, kind = doc["raw"], doc["document_type"]
         when = stamp(raw.get("record_time") or raw.get("report_time") or raw.get("document_time")
@@ -221,6 +306,20 @@ def collect_dated_documents(material, admitted, discharged):
             ):
                 when = surg_begin
         time_source = raw.get("record_time_source")
+        # 转入/转出文书优先取显式业务转科时间；仅在缺结构化业务时间且源表退回 submit_datetime 时从文书明确转科时间校准。
+        if kind in _TRANSFER_DOCS:
+            resolved_tx = _resolve_transfer_event_time(
+                raw,
+                doc.get("content") or "",
+                admitted=admitted,
+                cutoff=cutoff,
+                submit_when=when if time_source == "source_submit_time" else stamp(raw.get("submit_datetime")),
+            )
+            if resolved_tx is not None and (
+                time_source == "source_submit_time"
+                or any(raw.get(k) for k in ("transfer_datetime", "transfer_time", "transfer_date"))
+            ):
+                when = resolved_tx
         # 常规病程仍严禁使用 source_submit_time；转入/转出文书在源表普遍缺业务时间时，仅允许落在住院区间内的 submit_datetime。
         if when is None or time_source == "fallback_display_time" or (
             time_source == "source_submit_time" and kind not in _TRANSFER_DOCS
@@ -229,11 +328,37 @@ def collect_dated_documents(material, admitted, discharged):
             continue
         clock = instant(when)
         if clock > cutoff or (admitted and clock.date() < instant(admitted).date()):
+            if (
+                isinstance(discharged, datetime)
+                and clock > cutoff
+                and clock.date() == cutoff.date()
+                and kind in _SAME_DAY_DISCHARGE_COURSES
+            ):
+                deferred_same_day_courses.append((clock, when, doc))
+                continue
             if (discharged and clock > cutoff and clock.date() == cutoff.date()
                     and kind in COURSES and PLAN.search(doc["content"])):
                 late_advice = True
             continue
         dated.append((clock, when, doc))
+    if deferred_same_day_courses and isinstance(discharged, datetime):
+        has_prior_same_day_course = any(
+            d_clock.date() == discharged.date() and d_doc["document_type"] in _SAME_DAY_DISCHARGE_COURSES
+            for d_clock, _, d_doc in dated
+        )
+        for clock, when, doc in sorted(deferred_same_day_courses, key=lambda item: item[0]):
+            kind = doc["document_type"]
+            if is_same_day_discharge_round_eligible(
+                kind,
+                clock,
+                doc.get("content") or "",
+                discharged,
+                has_prior_same_day_course=has_prior_same_day_course,
+            ):
+                dated.append((clock, when, doc))
+                has_prior_same_day_course = True
+            elif PLAN.search(doc.get("content") or ""):
+                late_advice = True
     # 若同一份手术记录存在多版本行（document_id 同前缀且术式相同，其中一行无手术经过），保留实质版本避免重复计次。
     substantive_surgeries: set[tuple[str, str]] = set()
     for _, _, doc in dated:
@@ -274,6 +399,11 @@ def collect(material, admitted, discharged, warnings, review):
     dated, cutoff, missing_time, late_advice = collect_dated_documents(material, admitted, discharged)
     if late_advice:
         warnings.append("出院当日截止时点后另有病程含随访线索，未自动纳入，请核对时间及最终医嘱")
+    if isinstance(discharged, datetime) and any(
+        clock > cutoff and clock.date() == cutoff.date() and doc["document_type"] in _SAME_DAY_DISCHARGE_COURSES
+        for clock, _, doc in dated
+    ):
+        warnings.append("出院当日查房/出院评估记录晚于登记出院时刻，已按出院当日查房口径纳入，请核对时间")
     if isinstance(review, dict):
         review["dated_docs"] = dated
     facts, seen, admission_texts = [], set(), []
@@ -315,8 +445,26 @@ def collect(material, admitted, discharged, warnings, review):
         found_event = False
         fallback_event_quote = ""
         event_primary_re = EVENT_PATTERNS.get(event) if event else None
-        for part in re.split(r"(?<=[。！？])|[\r\n]+", doc["content"]):
-            quote = part.strip()
+        raw_parts = [p.strip() for p in re.split(r"(?<=[。！？])|[\r\n]+", doc["content"]) if p.strip()]
+        expanded_parts: list[tuple[str, bool]] = []
+        for part in raw_parts:
+            # 长条分号并列出院嘱托（如“嘱:1...;2...;3...;4...。”超过 260 字）按分号逐条拆出，避免整段医嘱被长度上限静默丢弃。
+            if (
+                not event
+                and kind in COURSES
+                and advice_window
+                and len(part) > 260
+                and is_affirmative_advice_quote(part)
+                and not PLACEHOLDER.search(part)
+                and not TARGET.search(part)
+            ):
+                for sub in re.split(r"(?<=[；;])", part):
+                    sub_clean = sub.strip()
+                    if sub_clean:
+                        expanded_parts.append((sub_clean, True))
+            else:
+                expanded_parts.append((part, False))
+        for quote, inherited_advice in expanded_parts:
             if not (4 <= len(quote) <= 260) or PLACEHOLDER.search(quote) or TARGET.search(quote):
                 continue
             if re.search(r"姓名|签名|身份证|病案号|住院号|电话|住址|记录时间|签字|医师：|^【[^】]+】$", quote):
@@ -328,6 +476,10 @@ def collect(material, admitted, discharged, warnings, review):
                 if found_event:
                     continue
                 if event_primary_re and event_primary_re.search(quote):
+                    section, found_event = "course", True
+                elif kind in _TRANSFER_DOCS and (
+                    EVENT_PATTERNS["转入"].search(quote) or EVENT_PATTERNS["转出"].search(quote)
+                ):
                     section, found_event = "course", True
                 else:
                     if not fallback_event_quote and re.search(
@@ -343,7 +495,14 @@ def collect(material, admitted, discharged, warnings, review):
             elif kind in COURSES:
                 if recent and re.search(r"出院诊断|修正诊断|补充诊断|目前诊断", quote):
                     section = "discharge_dx"
-                elif advice_window and is_affirmative_advice_quote(quote):
+                elif advice_window and (
+                    is_affirmative_advice_quote(quote)
+                    or (
+                        inherited_advice
+                        and not _HISTORY.search(quote)
+                        and not _NEGATED_ADVICE_CLAUSE.search(quote)
+                    )
+                ):
                     section = "advice"
                 elif recent and STATE.search(quote):
                     section = "condition"
@@ -357,9 +516,12 @@ def collect(material, admitted, discharged, warnings, review):
             if key in seen:
                 continue
             seen.add(key)
-            facts.append(dict(section=section, quote=quote, time=str(when), event=event,
-                              title=doc["title"], document_id=doc["document_id"],
-                              document_type=kind))
+            fact_item = dict(section=section, quote=quote, time=str(when), event=event,
+                             title=doc["title"], document_id=doc["document_id"],
+                             document_type=kind)
+            if section == "advice" and inherited_advice:
+                fact_item["advice_block_inherited"] = True
+            facts.append(fact_item)
         if event and not found_event and fallback_event_quote:
             # 严禁向 quote 拼接系统标签（如“转出记录：”），保留真实原文片段供时间线诚实核对与前端回查。
             key = ("course", fallback_event_quote, str(when))

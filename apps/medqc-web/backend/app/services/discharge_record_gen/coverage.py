@@ -14,7 +14,7 @@ from typing import Any, Mapping, Sequence
 from ..discharge_time import HOSPITAL_TIMEZONE
 from ..frontpage_qc_v2.loader import is_discharge_diagnosis_type
 from .draft import Draft, clean
-from .facts import TARGET, instant, stamp
+from .facts import TARGET, instant, is_same_day_discharge_round_eligible, stamp
 from .sources import Material, valid
 
 COVERAGE_STATUS_LABELS: dict[str, str] = {
@@ -591,10 +591,38 @@ def build_material_coverage(
     else:
         refreshed_iso = datetime.now(HOSPITAL_TIMEZONE).isoformat(timespec="seconds")
 
-    valid_docs = [
+    raw_valid_docs = [
         doc for doc in material.documents
         if isinstance(doc, Mapping) and valid(doc) and not _is_target_doc(doc)
     ]
+    # 已出院回放模式下按住院截点过滤超时文书（例如次日回报的胃息肉病理空诊断行绝不泄漏进本次覆盖元数据）。
+    discharge_dt = stamp(draft.meta.get("discharge")) if draft.meta.get("mode") == "replay" else None
+    if discharge_dt is not None:
+        cutoff = instant(discharge_dt, end=True)
+        has_prior_same_day_course = any(
+            _doc_kind(doc) in {"senior_course_record", "daily_course_record"}
+            and (dt := _doc_time(doc)[0]) is not None
+            and dt.date() == cutoff.date()
+            and dt <= cutoff
+            for doc in raw_valid_docs
+        )
+        valid_docs = []
+        for doc in raw_valid_docs:
+            dt, _ = _doc_time(doc)
+            if dt is not None and dt > cutoff:
+                if is_same_day_discharge_round_eligible(
+                    _doc_kind(doc),
+                    dt,
+                    _doc_text(doc),
+                    discharge_dt,
+                    has_prior_same_day_course=has_prior_same_day_course,
+                ):
+                    valid_docs.append(doc)
+                    has_prior_same_day_course = True
+                continue
+            valid_docs.append(doc)
+    else:
+        valid_docs = raw_valid_docs
 
     summary_warnings: list[str] = []
     sources: list[dict[str, Any]] = []
