@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
+import re
 from typing import Any
 
 from ..bundles import assembly
@@ -10,7 +11,7 @@ from ..validation_material_source import material_source_schema
 from ..luxian_0609.basic_timeliness_facts import parse_authoritative_datetime as parse_time
 from ..luxian_0609.source_evidence_reader import authoritative_document_time_value
 from ..luxian_0609.course_quality.rule_007 import _is_round_record
-from .model import SourceRef, SourceRole
+from .model import Fact, SourceRef, SourceRole, make_stable_id, stamp, validate_source_times
 
 Case = tuple[str, str, str]
 Row = dict[str, Any]
@@ -27,6 +28,8 @@ BEDSIDE_ONLY = {
 LABELS = {
     **BEDSIDE_ONLY,
     "inpat_registration": "住院登记", "admission_record": "入院记录",
+    "admission_record_diagnosis": "入院诊断", "first_course_record_diagnosis": "首次病程诊断",
+    "diagnosis": "住院诊断", "surgery_record": "手术记录",
     "discharge_record": "出院记录", "mr": "病案首页",
     "senior_course_record": "上级查房", "daily_course_record": "日常病程",
     "consultation_record": "会诊", "nursing_record": "护理记录",
@@ -37,7 +40,8 @@ LABELS = {
 }
 LIMITS = {key: 500 for key in LABELS}
 LIMITS.update(inpat_registration=2, discharge_record=4, mr=2, labtest_item_report=5000, exam_item_report=2000,
-              inpat_drug_order=5000, inpat_nondrug_order=5000)
+              inpat_drug_order=5000, inpat_nondrug_order=5000, surgery_record=50,
+              admission_record_diagnosis=100, first_course_record_diagnosis=100, diagnosis=200)
 
 
 def hospital_now() -> datetime:
@@ -88,7 +92,40 @@ class Event:
 
     @property
     def body(self) -> str:
-        return first(self.row, "record_content", "content")
+        raw = first(self.row, "record_content", "content")
+        if raw:
+            return raw
+        if self.table == "transfer_in_record":
+            parts: list[str] = []
+            from_dept = first(self.row, "transferout_department")
+            to_dept = first(self.row, "transferin_department")
+            if from_dept or to_dept:
+                parts.append(f"转科：{from_dept or '原科室'}转入{to_dept or '本科'}")
+            for field, prefix in (
+                ("current_situation", "转入情况："),
+                ("transfer_treatment_plan", "诊疗计划："),
+                ("treatment_course", "诊疗经过："),
+            ):
+                val = first(self.row, field)
+                if val:
+                    parts.append(f"{prefix}{val}")
+            return "。".join(parts)
+        if self.table == "surgery_record":
+            parts = []
+            sname = first(self.row, "surgery_name")
+            if sname:
+                parts.append(f"手术名称：{sname}")
+            for field, prefix in (
+                ("postoperative_diagnosis", "术后诊断："),
+                ("intraoperative_diagnosis", "术中诊断："),
+                ("anesthesia_method", "麻醉方式："),
+                ("surgery_process", "手术经过："),
+            ):
+                val = first(self.row, field)
+                if val:
+                    parts.append(f"{prefix}{val}")
+            return "。".join(parts)
+        return ""
 
     def source_ref(self, role: SourceRole = "current", span: tuple[int, int] | None = None) -> SourceRef:
         return SourceRef(
@@ -153,10 +190,23 @@ def _event_sort_key(event: Event) -> tuple:
     return (event.time, event.table, content, event.doc_id)
 
 
+_NON_EVENT_TABLES = frozenset({
+    "inpat_registration",
+    "admission_record",
+    "admission_record_diagnosis",
+    "first_course_record_diagnosis",
+    "diagnosis",
+    "surgery_record",
+    "discharge_record",
+    "mr",
+    "labtest_master",
+})
+
+
 def collect_events(rows: dict[str, list[Row]], gaps: list[str], *, replay: bool) -> list[Event]:
     events = []
     for table, items in rows.items():
-        if table not in LABELS or table in ("inpat_registration", "admission_record", "discharge_record", "mr", "labtest_master"):
+        if table not in LABELS or table in _NON_EVENT_TABLES:
             continue
         for row in items:
             if any(first(row, field) in _INACTIVE for field in ("report_status", "exam_result_status", "document_status")):
@@ -169,6 +219,14 @@ def collect_events(rows: dict[str, list[Row]], gaps: list[str], *, replay: bool)
                 raw = first(row, "consultation_time", "record_time", "submit_datetime")
             elif table == "nursing_record":
                 raw = authoritative_document_time_value(row) or row.get("nurse_sign_datetime")
+            elif table == "postsurg_firstcourse_record":
+                raw = authoritative_document_time_value(row) or first(
+                    row, "submit_datetime", "submit_time", "physician_sign_datetime"
+                )
+            elif table == "transfer_in_record":
+                raw = authoritative_document_time_value(row) or first(
+                    row, "submit_datetime", "submit_time", "physician_sign_datetime", "transfer_date"
+                )
             else:
                 raw = row.get("round_datetime") or authoritative_document_time_value(row)
             time = parse_time(raw)
@@ -228,3 +286,317 @@ def submitted_round_time(
         if title and _is_round_record(row, source_key=table):
             times.append(recorded)
     return max(times, default=None)
+
+
+def _before_cutoff(dt: datetime, end: datetime, *, replay: bool) -> bool:
+    return dt < end if replay else dt <= end
+
+
+def collect_completed_surgeries(
+    rows: dict[str, list[Row]],
+    admission: datetime | None,
+    end: datetime,
+    *,
+    replay: bool,
+) -> list[Fact]:
+    """提取严格早于截点的已完成手术结构化事实，区分手术发生时间与晚到的归档/修改时间。
+
+    - 回放模式下严格要求手术实际发生时间与初始提交/记录时间均 < end，绝不泄露未来手术；
+    - 若手术记录发生与提交均 < end 但 last_modified_datetime / update_time 晚于截点（如出院后归档），
+      仅保留不可变的结构化手术事实（手术日期、术式、麻醉方式），不输出可能被后续修改的正文段落。
+    """
+    surgeries: list[Fact] = []
+    seen: set[tuple[str, str]] = set()
+
+    for row in rows.get("surgery_record", []):
+        if any(first(row, k) in _INACTIVE for k in ("document_status", "report_status", "exam_result_status")):
+            continue
+        begin_dt = parse_time(row.get("surgery_begin_time"))
+        end_dt = parse_time(row.get("surgery_end_time"))
+        rec_dt = parse_time(authoritative_document_time_value(row))
+        sub_dt = parse_time(first(row, "submit_datetime", "submit_time", "physician_sign_datetime"))
+        event_dt = end_dt or begin_dt or rec_dt or sub_dt
+        if not event_dt or not _before_cutoff(event_dt, end, replay=replay):
+            continue
+        if begin_dt and not _before_cutoff(begin_dt, end, replay=replay):
+            continue
+        if admission and event_dt < admission:
+            continue
+        # 必须具备早于截点的发生/提交/记录依据；若提交时间或创建时间晚于截点则严禁泄露。
+        if sub_dt and not _before_cutoff(sub_dt, end, replay=replay):
+            continue
+        create_dt = parse_time(row.get("create_time"))
+        if replay and create_dt and not _before_cutoff(create_dt, end, replay=replay):
+            continue
+        if replay and not (begin_dt or end_dt or rec_dt or sub_dt):
+            continue
+        mod_times = [
+            parse_time(row.get(k))
+            for k in ("last_modified_datetime", "update_time", "create_time", "review_datetime", "available_at")
+            if row.get(k)
+        ]
+        fully_visible = all(dt is not None and _before_cutoff(dt, end, replay=replay) for dt in mod_times)
+        visible_dt = max(
+            [event_dt] + [dt for dt in (sub_dt, rec_dt) if dt is not None and _before_cutoff(dt, end, replay=replay)]
+        )
+        if fully_visible and mod_times:
+            visible_dt = max(visible_dt, *(dt for dt in mod_times if dt is not None))
+
+        doc_id = first(row, "document_id", "order_id")
+        surgery_name = first(row, "surgery_name")
+        anesthesia = first(row, "anesthesia_method")
+        if not surgery_name and fully_visible:
+            surgery_name = first(row, "document_title") or "已完成手术"
+        if not surgery_name:
+            surgery_name = "已完成手术"
+
+        parts = [f"{event_dt:%Y-%m-%d} 行{surgery_name}"]
+        if anesthesia:
+            parts.append(f"麻醉方式：{anesthesia}")
+        if fully_visible:
+            post_dx = first(row, "postoperative_diagnosis", "intraoperative_diagnosis")
+            if post_dx:
+                parts.append(f"术中/术后诊断：{post_dx[:120]}")
+        text = "；".join(parts)[:240]
+        dedup_key = (event_dt.date().isoformat(), re.sub(r"\s+", "", surgery_name))
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        fact = Fact(
+            fact_id=make_stable_id("surg", doc_id, stamp(event_dt), surgery_name),
+            kind="手术记录",
+            event_time=event_dt,
+            sources=(
+                SourceRef(
+                    table="surgery_record",
+                    document_id=doc_id,
+                    title=first(row, "document_title") or "手术记录",
+                    event_time=event_dt,
+                    visible_time=visible_dt,
+                    role="current",
+                ),
+            ),
+            display_name=surgery_name[:120],
+            local_text=text,
+        )
+        if validate_source_times(fact, end, replay=replay):
+            surgeries.append(fact)
+
+    for row in rows.get("postsurg_firstcourse_record", []):
+        if any(first(row, k) in _INACTIVE for k in ("document_status", "report_status", "exam_result_status")):
+            continue
+        rec_dt = parse_time(
+            authoritative_document_time_value(row)
+            or first(row, "submit_datetime", "submit_time", "physician_sign_datetime")
+        )
+        if not rec_dt or not _before_cutoff(rec_dt, end, replay=replay):
+            continue
+        if admission and rec_dt < admission:
+            continue
+        sub_dt = parse_time(first(row, "submit_datetime", "submit_time", "physician_sign_datetime"))
+        if sub_dt and not _before_cutoff(sub_dt, end, replay=replay):
+            continue
+        mod_times = [
+            parse_time(row.get(k))
+            for k in ("last_modified_datetime", "update_time", "create_time", "review_datetime", "available_at")
+            if row.get(k)
+        ]
+        fully_visible = bool(mod_times) and all(
+            dt is not None and _before_cutoff(dt, end, replay=replay) for dt in mod_times
+        )
+        if replay and not fully_visible and not (sub_dt and _before_cutoff(sub_dt, end, replay=replay)):
+            continue
+        visible_dt = max(
+            [rec_dt] + [dt for dt in (sub_dt,) if dt is not None and _before_cutoff(dt, end, replay=replay)]
+        )
+        if fully_visible:
+            visible_dt = max(visible_dt, *(dt for dt in mod_times if dt is not None))
+        # 若同日已有结构化 surgery_record，不重复添加泛化条目
+        if any(s.event_time.date() == rec_dt.date() for s in surgeries):
+            continue
+        doc_id = first(row, "document_id")
+        title = first(row, "document_title") or "术后首次病程"
+        snippet = first(row, "record_content", "content")[:180] if fully_visible else ""
+        text = f"{rec_dt:%Y-%m-%d} 术后首次病程" + (f"：{snippet}" if snippet else "（已完成手术）")
+        fact = Fact(
+            fact_id=make_stable_id("postsurg", doc_id, stamp(rec_dt)),
+            kind="术后首次病程",
+            event_time=rec_dt,
+            sources=(
+                SourceRef(
+                    table="postsurg_firstcourse_record",
+                    document_id=doc_id,
+                    title=title,
+                    event_time=rec_dt,
+                    visible_time=visible_dt,
+                    role="current",
+                ),
+            ),
+            display_name=title[:80],
+            local_text=text[:240],
+        )
+        if validate_source_times(fact, end, replay=replay):
+            surgeries.append(fact)
+
+    surgeries.sort(key=lambda f: f.event_time, reverse=True)
+    return surgeries
+
+
+_DIAG_EXCLUDE_TYPES = ("出院", "死亡", "尸检", "病理")
+_DIAG_PREFIX_NOISE = re.compile(r"^[0-9０-９]+[、.．)）]\s*")
+
+
+def _clean_diag_name(name: str) -> str:
+    return _DIAG_PREFIX_NOISE.sub("", " ".join(str(name or "").split())).strip()
+
+
+def _extract_doc_diagnosis_lines(row: Row) -> list[str]:
+    out: list[str] = []
+    for field in (
+        "confirmed_diagnosis",
+        "preliminary_diagnosis",
+        "admission_diagnosis",
+        "primary_diagnosis",
+        "diagnosis",
+    ):
+        val = first(row, field)
+        if val:
+            for part in re.split(r"[\n；;]", val):
+                cleaned = _clean_diag_name(part)
+                if 2 <= len(cleaned) <= 80:
+                    out.append(cleaned)
+    return out
+
+
+def collect_inpatient_diagnoses(
+    rows: dict[str, list[Row]],
+    events: list[Event],
+    admission: datetime | None,
+    end: datetime,
+    *,
+    replay: bool,
+) -> list[Fact]:
+    """提取截点前合法可见的在院诊断背景（严格排除出院诊断与晚于截点的修改版本）。"""
+    diagnoses: list[Fact] = []
+    seen_names: set[str] = set()
+
+    def _add(name: str, *, table: str, doc_id: str, title: str, event_dt: datetime, visible_dt: datetime) -> None:
+        cleaned = _clean_diag_name(name)
+        if not 2 <= len(cleaned) <= 100:
+            return
+        norm = re.sub(r"[\s，,。；;：:（）()\-—]+", "", cleaned).lower()
+        if not norm or norm in seen_names:
+            return
+        fact = Fact(
+            fact_id=make_stable_id("diag", table, doc_id, norm),
+            kind="在院诊断",
+            event_time=event_dt,
+            sources=(
+                SourceRef(
+                    table=table,
+                    document_id=doc_id,
+                    title=title,
+                    event_time=event_dt,
+                    visible_time=visible_dt,
+                    role="current",
+                ),
+            ),
+            display_name=cleaned,
+            local_text=cleaned,
+        )
+        if validate_source_times(fact, end, replay=replay):
+            seen_names.add(norm)
+            diagnoses.append(fact)
+
+    # 1) 结构化在院诊断表（仅入院/首次病程/非出院诊断，严守回放可见时间）
+    for table in ("first_course_record_diagnosis", "admission_record_diagnosis", "diagnosis"):
+        for row in rows.get(table, []):
+            dtype = first(row, "diagnosis_type")
+            if any(tok in dtype for tok in _DIAG_EXCLUDE_TYPES):
+                continue
+            dname = first(row, "diagnosis_name", "diag_name", "name")
+            if not dname or dname == first(row, "patient_name"):
+                continue
+            # 防止 diagnosis.name 字段误作患者姓名（仅认 diagnosis_name/diag_name）
+            if not first(row, "diagnosis_name", "diag_name"):
+                continue
+            event_dt = parse_time(
+                first(row, "diagnosis_datetime", "record_time", "record_datetime", "submit_datetime", "create_time")
+            )
+            if not event_dt:
+                if table in ("admission_record_diagnosis", "first_course_record_diagnosis") and admission and not replay:
+                    event_dt = admission
+                else:
+                    continue
+            if not _before_cutoff(event_dt, end, replay=replay):
+                continue
+            if admission and event_dt < admission - timedelta(hours=24):
+                continue
+            vis_fields = ["submit_datetime", "submit_time", "available_at"]
+            if replay:
+                vis_fields.extend(("diagnosis_updatetime", "last_modified_datetime", "update_time", "create_time"))
+            vis_times = [parse_time(row.get(k)) for k in vis_fields if row.get(k)]
+            if replay and (None in vis_times or not vis_times):
+                continue
+            visible_dt = max([event_dt] + [dt for dt in vis_times if dt is not None])
+            if not _before_cutoff(visible_dt, end, replay=replay):
+                continue
+            doc_id = first(row, "document_id", "diagnosis_id")
+            _add(
+                dname,
+                table=table,
+                doc_id=doc_id,
+                title=LABELS.get(table, "住院诊断"),
+                event_dt=event_dt,
+                visible_dt=visible_dt,
+            )
+
+    # 2) 可见的入院记录 / 首次病程结构化诊断字段
+    for table in ("first_course_record", "admission_record"):
+        for row in rows.get(table, []):
+            if any(first(row, k) in _INACTIVE for k in ("document_status", "report_status")):
+                continue
+            event_dt = parse_time(authoritative_document_time_value(row))
+            if not event_dt or not _before_cutoff(event_dt, end, replay=replay):
+                continue
+            vis_fields = ["submit_datetime", "submit_time", "physician_sign_datetime", "available_at"]
+            if replay:
+                vis_fields.extend(("last_modified_datetime", "update_time", "create_time"))
+            vis_times = [parse_time(row.get(k)) for k in vis_fields if row.get(k)]
+            if replay and (None in vis_times or not vis_times):
+                continue
+            visible_dt = max([event_dt] + [dt for dt in vis_times if dt is not None])
+            if not _before_cutoff(visible_dt, end, replay=replay):
+                continue
+            doc_id = first(row, "document_id")
+            for dline in _extract_doc_diagnosis_lines(row):
+                _add(
+                    dline,
+                    table=table,
+                    doc_id=doc_id,
+                    title=LABELS.get(table, table),
+                    event_dt=event_dt,
+                    visible_dt=visible_dt,
+                )
+
+    # 3) 截点前 7 天内已可见专科会诊核心意见（补齐因晚提交上次查房被排空时的多学科住院主诊线索，如普外会诊）
+    consult_cutoff = end - timedelta(days=7)
+    for event in reversed(events):
+        if event.table != "consultation_record" or event.time < consult_cutoff:
+            continue
+        body = event.body.strip()
+        if not body:
+            continue
+        snippet = body[:200]
+        _add(
+            f"会诊背景（{event.time:%m-%d %H:%M}）：{snippet}",
+            table=event.table,
+            doc_id=event.doc_id,
+            title=event.title,
+            event_dt=event.time,
+            visible_dt=event.visible,
+        )
+        if len(diagnoses) >= 12:
+            break
+
+    return diagnoses[:12]

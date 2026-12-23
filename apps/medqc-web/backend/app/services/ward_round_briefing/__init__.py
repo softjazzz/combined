@@ -13,7 +13,13 @@ from ..luxian_0609.basic_timeliness_facts import extract_admission_anchor
 from .availability import availability, material_window
 from .bedside import observations
 from .continuity import continuing_items
-from .facts import changes, deadlines, lab_masters
+from .facts import (
+    changes,
+    deadlines,
+    detect_reported_labs_missing_details,
+    extract_recent_lab_baselines,
+    lab_masters,
+)
 from .model import (
     BriefContext,
     Fact,
@@ -32,7 +38,9 @@ from .sources import (
     REPORTS,
     Case,
     Row,
+    collect_completed_surgeries,
     collect_events,
+    collect_inpatient_diagnoses,
     first,
     hospital_now,
     load_rows,
@@ -242,6 +250,28 @@ def build_brief_context(
 
     core = [e for e in events if e.table not in BEDSIDE_ONLY]
     facts_raw = changes(core, start, anchor, masters, gaps, end=end, replay=replay)
+    recent_surgeries_valid = [
+        item
+        for item in collect_completed_surgeries(rows, admission, end, replay=replay)
+        if validate_source_times(item, end, replay=replay)
+    ]
+    active_diagnoses_valid = [
+        item
+        for item in collect_inpatient_diagnoses(rows, events, admission, end, replay=replay)
+        if validate_source_times(item, end, replay=replay)
+    ]
+    recent_lab_baselines_valid = [
+        item
+        for item in extract_recent_lab_baselines(core, start, anchor, masters, facts_raw, end=end, replay=replay)
+        if validate_source_times(item, end, replay=replay)
+    ]
+    reported_missing_labs_valid = [
+        item
+        for item in detect_reported_labs_missing_details(masters, core, start, end, replay=replay)
+        if validate_source_times(item, end, replay=replay)
+    ]
+    if reported_missing_labs_valid:
+        gaps.append("检验主表显示部分检验已于截点前回报，但检验明细表缺失对应数值，请在 LIS 核对结果")
     plan_events = core + [e for e in events if e.table == "transfer_in_record"]
     tasks_valid = [
         item
@@ -270,6 +300,7 @@ def build_brief_context(
         start=start,
         anchor=anchor,
         long_window=long_window,
+        surgeries=recent_surgeries_valid,
     )
 
     materials = list(material_window(events, start, anchor, end, long_window))
@@ -298,7 +329,7 @@ def build_brief_context(
     )
     stable_start = stamp(start) if window == "round" and (anchor or admission) else None
     version_material = [
-        "ward-round-v8",
+        "ward-round-v9",
         case,
         mode,
         window,
@@ -309,6 +340,10 @@ def build_brief_context(
         _stable_value(tagged_bedside),
         _stable_value(history_valid),
         _stable_value(review_bundle),
+        _stable_value(recent_surgeries_valid),
+        _stable_value(active_diagnoses_valid),
+        _stable_value(recent_lab_baselines_valid),
+        _stable_value(reported_missing_labs_valid),
         replay_conflicts,
     ]
     version = hashlib.sha256(json.dumps(version_material, ensure_ascii=False, sort_keys=True).encode("utf8")).hexdigest()
@@ -332,6 +367,10 @@ def build_brief_context(
         reminders=tuple(alerts),
         gaps=tuple(dict.fromkeys(gaps)),
         replay_conflicts=tuple(replay_conflicts),
+        recent_surgeries=tuple(recent_surgeries_valid),
+        active_diagnoses=tuple(active_diagnoses_valid),
+        recent_lab_baselines=tuple(recent_lab_baselines_valid),
+        reported_labs_missing_details=tuple(reported_missing_labs_valid),
     )
 
 
