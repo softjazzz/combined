@@ -1046,12 +1046,19 @@ function finalizeRetryableEnqueueFailure(payload: AutoQcSyncTriggerPayload) {
   progressSummary.value = '同步已完成，但质控任务创建失败。请重试创建质控。'
 }
 
-function finalizeFailure(message: string, failedStepIndex: number) {
+function finalizeFailure(
+  message: string,
+  failedStepIndex: number,
+  syncStatusOverride?: 'failed' | 'unknown',
+) {
   clearPollingTimers()
   clearPersistedJob()
   retryableQcPayload.value = null
-  // 严禁仅靠失败步骤编号反向推导同步成功；仅当已收到明确同步成功证据时才保留 succeeded。
-  if (failedStepIndex <= 1) {
+  // 严禁仅靠失败步骤编号反向推导同步成功；未知或畸形响应保持 unknown（状态未知），不得覆盖为确定失败。
+  if (syncStatusOverride) {
+    syncExecutionConfirmed.value = false
+    syncExecutionRawStatus.value = syncStatusOverride
+  } else if (failedStepIndex <= 1) {
     syncExecutionConfirmed.value = false
     syncExecutionRawStatus.value = 'failed'
   } else if (syncExecutionConfirmed.value) {
@@ -1246,9 +1253,7 @@ async function handleTriggerResponse(
 ) {
   if (disposed || workflowSeq !== activeWorkflowSeq) return
   if (!isRecord(response)) {
-    syncExecutionConfirmed.value = false
-    syncExecutionRawStatus.value = 'unknown'
-    finalizeFailure('同步接口返回异常响应，未启动质控，请稍后重试。', 1)
+    finalizeFailure('同步接口返回异常响应，当前同步状态未确认，未启动质控，请稍后核对。', 1, 'unknown')
     return
   }
   if (response.success === false && isPendingSyncResponse(response)) {
@@ -1256,9 +1261,7 @@ async function handleTriggerResponse(
     return
   }
   if (response.success === false) {
-    syncExecutionConfirmed.value = false
-    syncExecutionRawStatus.value = 'failed'
-    finalizeFailure(`同步未完成，未启动质控：${getResponseError(response, '请稍后重试。')}`, 1)
+    finalizeFailure(`同步未完成，未启动质控：${getResponseError(response, '请稍后重试。')}`, 1, 'failed')
     return
   }
   if (response.success !== true) {
@@ -1266,11 +1269,10 @@ async function handleTriggerResponse(
       waitForBackgroundSync(payload, false, workflowSeq)
       return
     }
-    syncExecutionConfirmed.value = false
-    syncExecutionRawStatus.value = 'unknown'
     finalizeFailure(
-      `同步结果未确认，未启动质控：${getResponseError(response, '服务端未返回明确成功状态。')}`,
+      `同步结果未确认，未启动质控：${getResponseError(response, '服务端未返回明确状态。')}`,
       1,
+      'unknown',
     )
     return
   }

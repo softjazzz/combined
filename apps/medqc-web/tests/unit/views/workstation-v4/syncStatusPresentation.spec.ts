@@ -678,7 +678,7 @@ describe('MEDQC-SYNC-STATUS-UI-FIX-01 永久回归测试（R1+R2：执行口径�
   })
 
   describe('P1：异常响应、跨任务身份、竞态与文案解耦保护', () => {
-    it('P1-1/2：triggerSync 返回空对象或缺少 success===true 时绝不标为同步执行成功', async () => {
+    it('P1-1/2：triggerSync 返回空对象或缺少明确成功/失败标志时显示状态未知（既不误判执行成功，也不覆盖为确定执行失败）', async () => {
       syncApiMock.triggerSync.mockResolvedValueOnce({} as unknown as Record<string, unknown>)
       const wrapper = mount(QcSyncAndRunControl, {
         props: { carePhase: 'inpatient', department: '心内科' },
@@ -687,10 +687,29 @@ describe('MEDQC-SYNC-STATUS-UI-FIX-01 永久回归测试（R1+R2：执行口径�
       await wrapper.get('[data-testid="sync-and-qc-confirm"]').trigger('click')
       await flushPromises()
 
-      expect(wrapper.get('[data-testid="sync-and-qc-dim-sync"]').text()).toBe('执行失败')
-      expect(wrapper.get('[data-testid="sync-and-qc-dim-sync"]').text()).not.toBe('执行成功')
+      const syncBadge = wrapper.get('[data-testid="sync-and-qc-dim-sync"]')
+      expect(syncBadge.text()).toBe('状态未知')
+      expect(syncBadge.classes()).not.toContain('mq-status--success')
+      expect(syncBadge.classes()).not.toContain('mq-status--danger')
       expect(wrapper.get('[data-testid="sync-and-qc-dim-completeness"]').text()).toBe('尚未核验')
       wrapper.unmount()
+
+      // 明确 success===false 时才显示确定的“执行失败”
+      syncApiMock.triggerSync.mockResolvedValueOnce({
+        success: false,
+        error: '源库连接被拒绝',
+      })
+      const failedWrapper = mount(QcSyncAndRunControl, {
+        props: { carePhase: 'inpatient', department: '心内科' },
+      })
+      await failedWrapper.get('[data-testid="sync-and-qc-trigger"]').trigger('click')
+      await failedWrapper.get('[data-testid="sync-and-qc-confirm"]').trigger('click')
+      await flushPromises()
+
+      const failedBadge = failedWrapper.get('[data-testid="sync-and-qc-dim-sync"]')
+      expect(failedBadge.text()).toBe('执行失败')
+      expect(failedBadge.classes()).toContain('mq-status--danger')
+      failedWrapper.unmount()
     })
 
     it('P1-3：轮询质控任务返回了其他任务 ID 时拒绝混用，不把任务B的结果展示给任务A', async () => {

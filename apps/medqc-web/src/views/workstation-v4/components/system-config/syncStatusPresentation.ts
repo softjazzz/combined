@@ -257,10 +257,13 @@ export function resolveSyncUnitStatus(status?: string | null): {
     case 'cancelled':
     case 'canceled':
       return { code: 'cancelled', label: '已取消', tone: 'neutral' }
+    case '':
+    case 'unknown':
+      return { code: 'unknown', label: '状态未知', tone: 'neutral' }
     default:
       return {
-        code: token || 'unknown',
-        label: raw ? `状态未知（${raw}）` : '状态未知',
+        code: token,
+        label: `状态未知（${raw}）`,
         tone: 'neutral',
       }
   }
