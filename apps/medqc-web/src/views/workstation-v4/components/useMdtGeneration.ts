@@ -46,6 +46,8 @@ interface Form {
   sourceUnchanged: () => boolean
   handleError: (error: unknown) => boolean
   expectedBase?: () => { materialId: string; revision: number } | undefined
+  loading?: Ref<boolean>
+  scopeValid?: () => boolean
 }
 
 // 管理当前病例和取材范围内的候选与任务。每类在途请求用独立序号隔离。
@@ -276,6 +278,8 @@ export function useMdtGeneration(form: Form) {
   const canSubmit = computed(
     () =>
       enabled.value &&
+      !form.loading?.value &&
+      (form.scopeValid ? form.scopeValid() : true) &&
       !inputError.value &&
       !suggesting.value &&
       confirmed.value &&
@@ -285,7 +289,12 @@ export function useMdtGeneration(form: Form) {
       questions.value.every((q) => q.text.trim()),
   )
   async function submit(): Promise<MdtSelection | undefined> {
-    if (!canSubmit.value || !form.sourceUnchanged()) return undefined
+    if (!form.sourceUnchanged()) return undefined
+    if (form.loading?.value || (form.scopeValid && !form.scopeValid())) {
+      submitHint.value = '目标取材范围尚未就绪或与原稿不一致，已禁止提交。'
+      return undefined
+    }
+    if (!canSubmit.value) return undefined
     const seq = generation
     submitting.value = true
     submitHint.value = ''

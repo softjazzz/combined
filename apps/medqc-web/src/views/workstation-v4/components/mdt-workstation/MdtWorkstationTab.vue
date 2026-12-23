@@ -82,11 +82,11 @@
             <button
               type="button"
               class="mq-btn mdt-ws-btn"
-              :disabled="loading"
+              :disabled="loading || viewMode === 'progress'"
               data-testid="mdt-refresh-coverage-btn"
               @click="refreshMaterialCoverage()"
             >
-              {{ loading ? '读取中…' : '重新读取资料' }}
+              {{ viewMode === 'progress' ? '生成进行中…' : loading ? '读取中…' : '重新读取资料' }}
             </button>
           </div>
         </section>
@@ -228,6 +228,7 @@
               :key="ver.material_id"
               type="button"
               class="mdt-ws-ver-item"
+              :disabled="!isReadableVersionStatus(ver.status)"
               @click="selectVersion(ver.material_id)"
             >
               <strong>V{{ ver.version }}</strong>
@@ -247,12 +248,13 @@
           <div class="mdt-ws-prep-bar">
             <span>MDT 起草前确认 · 左侧患者资料实时对照</span>
             <button
-              v-if="versions.length"
+              v-if="readableVersions.length"
               type="button"
               class="mq-btn mdt-ws-btn"
-              @click="selectVersion(versions[0].material_id)"
+              data-testid="mdt-back-latest-readable-btn"
+              @click="selectVersion(readableVersions[0].material_id)"
             >
-              返回最新草稿 V{{ versions[0].version }}
+              返回最新{{ readableVersions[0].status === 'reviewed' ? '已审核版' : readableVersions[0].status === 'archived' ? '归档版' : '草稿' }} V{{ readableVersions[0].version }}
             </button>
           </div>
 
@@ -268,6 +270,40 @@
               <p class="mdt-ws-prep-lead">
                 正在读取当前病例在授权取材范围内的文书、检验、检查与医嘱状态。
               </p>
+            </template>
+            <template v-else-if="scopeError && !prepared">
+              <div data-testid="mdt-scope-error-card">
+                <h2>目标取材范围读取失败</h2>
+                <p class="mdt-ws-prep-lead">
+                  {{ scopeError }}
+                </p>
+                <p
+                  v-if="targetScope"
+                  class="mdt-ws-notice"
+                >
+                  锁定取材范围：{{ modeLabel(targetScope.mode) }} · 截至 {{ formatPaddedQcTaskDateTime(targetScope.cutoff_time) }}。为防止旧版本修订号与最新取材范围混用，当前已禁止提交。
+                </p>
+                <div class="mdt-ws-q-acts">
+                  <button
+                    type="button"
+                    class="mq-btn mq-btn--primary mdt-ws-btn--primary"
+                    data-testid="mdt-retry-target-scope-btn"
+                    :disabled="loading"
+                    @click="retryTargetScope()"
+                  >
+                    重试读取目标取材范围
+                  </button>
+                  <button
+                    type="button"
+                    class="mq-btn mdt-ws-btn"
+                    data-testid="mdt-switch-latest-scope-btn"
+                    :disabled="loading"
+                    @click="switchToLatestScope()"
+                  >
+                    改用最新取材范围重新准备
+                  </button>
+                </div>
+              </div>
             </template>
             <template v-else-if="failure">
               <h2>读取病例资料失败</h2>
@@ -292,6 +328,15 @@
                 data-testid="mdt-regen-lock-notice"
               >
                 正在基于 V{{ regenBase.version }}（r{{ regenBase.revision }}）重新配置或生成新版本，已锁定并发版本基准；如期间原稿被修改将拒绝提交并提示冲突。
+              </div>
+
+              <div
+                v-if="scopeStaleNotice"
+                class="mdt-ws-notice"
+                role="status"
+                data-testid="mdt-scope-stale-notice"
+              >
+                {{ scopeStaleNotice }}
               </div>
 
               <div
@@ -523,13 +568,14 @@
                 :key="ver.material_id"
                 type="button"
                 class="mdt-ws-ver-item"
+                :disabled="!isReadableVersionStatus(ver.status)"
                 @click="selectVersion(ver.material_id)"
               >
                 <div>
                   <strong>V{{ ver.version }} · {{ versionStatusLabel(ver.status) }}</strong>
                   <small>{{ formatPaddedQcTaskDateTime(ver.cutoff_time) }}</small>
                 </div>
-                <span class="mdt-ws-ver-arrow">打开 ›</span>
+                <span class="mdt-ws-ver-arrow">{{ isReadableVersionStatus(ver.status) ? '打开 ›' : '不可打开' }}</span>
               </button>
             </template>
             <p
@@ -610,11 +656,21 @@ const loading = ref(false)
 const historyOnly = ref(false)
 const blockedReason = ref('')
 const failure = ref('')
+const scopeError = ref('')
+const scopeStaleNotice = ref('')
 const adoptNotice = ref('')
 const revisionConflict = ref(false)
 const viewMode = ref<'prepare' | 'progress' | 'review'>('prepare')
 const activeMaterialId = ref('')
 const regenBase = shallowRef<{ materialId: string; revision: number; version: number } | undefined>()
+
+type TargetScope = {
+  mode: MdtMode
+  cutoff_time: string
+  anchor_type?: PrepareRequest['anchor_type']
+  anchor_record_id?: string | null
+}
+const targetScope = shallowRef<TargetScope | undefined>()
 
 const questions = ref<MdtQuestion[]>([{ key: 1, text: '' }])
 const departments = ref<string[]>([])
@@ -628,8 +684,57 @@ const jobError = ref('')
 let pollTimer: ReturnType<typeof setTimeout> | undefined
 let questionSeq = 1
 let initialSource = clinicalSourceForRequest(MDT_PREPARE_PATH)
-let loadSeq = 0
+// 病例级序号与资料刷新序号解耦，避免生成中点击刷新资料误中断有效任务轮询。
+let caseSeq = 0
+let coverageSeq = 0
 let pollSeq = 0
+
+function isReadableVersionStatus(status: string): boolean {
+  return status === 'draft' || status === 'reviewed' || status === 'archived'
+}
+
+function scopeFromDraft(draft: MdtDraft): TargetScope {
+  return {
+    mode: draft.mode,
+    cutoff_time: draft.cutoff_time,
+    ...(draft.anchor
+      ? {
+          anchor_type: draft.anchor.anchor_type,
+          anchor_record_id: draft.anchor.anchor_record_id ?? null,
+        }
+      : {}),
+  }
+}
+
+function matchesTargetScope(prep: PreparedCase | undefined, target: TargetScope | undefined): boolean {
+  if (!prep?.source_token) return false
+  if (!target) return true
+  const sel = prep.selected
+  if (!sel || sel.mode !== target.mode) return false
+  const selMs = parseIsoMs(sel.cutoff_time)
+  const tgtMs = parseIsoMs(target.cutoff_time)
+  const timeMatches =
+    Number.isFinite(selMs) && Number.isFinite(tgtMs)
+      ? selMs === tgtMs
+      : sel.cutoff_time === target.cutoff_time
+  if (!timeMatches) return false
+  if (target.anchor_type || target.anchor_record_id) {
+    if (sel.anchor?.anchor_type !== target.anchor_type) return false
+    if ((sel.anchor?.anchor_record_id ?? null) !== (target.anchor_record_id ?? null)) return false
+  } else if (sel.anchor?.anchor_type || sel.anchor?.anchor_record_id) {
+    return false
+  }
+  return true
+}
+
+function stripNonDoctorQuestions() {
+  const kept = questions.value.flatMap((q) => {
+    let original: MdtQuestion | undefined = q
+    while (original?.aiOriginal) original = original.previous
+    return original && !original.requestId ? [original] : []
+  })
+  questions.value = kept.length ? kept : [{ key: ++questionSeq, text: '' }]
+}
 
 function sourceUnchanged() {
   return initialSource === clinicalSourceForRequest(MDT_PREPARE_PATH)
@@ -698,7 +803,13 @@ const {
     regenBase.value
       ? { materialId: regenBase.value.materialId, revision: regenBase.value.revision }
       : undefined,
+  loading,
+  scopeValid: () => !scopeError.value && matchesTargetScope(prepared.value, targetScope.value),
 })
+
+const readableVersions = computed(() =>
+  versions.value.filter((v) => isReadableVersionStatus(v.status)),
+)
 
 const activeJob = computed(() => selection.value)
 const jobStageLabel = computed(() => {
@@ -730,6 +841,7 @@ function parseIsoMs(raw?: string | null): number {
 
 function buildFallbackCoverageFromDraft(draft: MdtDraft): MdtSourceCoverageItem[] {
   const avail = draft.content_json.source_availability || {}
+  const missingTables = new Set(draft.content_json.missing_tables || [])
   const mapStatus = (v?: string): { status: MdtCoverageStatus; label: string } => {
     if (v === 'available') return { status: 'available', label: '已获取' }
     if (v === 'missing') return { status: 'not_integrated', label: '暂未接入' }
@@ -737,11 +849,34 @@ function buildFallbackCoverageFromDraft(draft: MdtDraft): MdtSourceCoverageItem[
     return { status: 'unknown_coverage', label: '覆盖未知' }
   }
   const labS = mapStatus(avail.lab)
-  const examS = mapStatus(avail.exam)
   const ordS = mapStatus(avail.drug_order)
+  // 旧历史稿缺少正式 source_coverage 时，仅依据结构化 source_table 拆分病理与影像检查，禁止文本关键词猜测；无法证明时保守标为覆盖未知。
+  const exams = draft.content_json.exams || []
+  const pathologyCount = exams.filter((row) => row.source_table === 'pathology_exam_report').length
+  const imagingCount = exams.filter((row) => row.source_table === 'exam_item_report').length
+
+  const pathologyItem: MdtSourceCoverageItem =
+    pathologyCount > 0
+      ? { source_key: 'pathology_reports', label: '病理报告', status: 'available', status_label: '已获取', count: pathologyCount }
+      : missingTables.has('pathology_exam_report') || avail.exam === 'missing'
+        ? { source_key: 'pathology_reports', label: '病理报告', status: 'not_integrated', status_label: '暂未接入', count: 0 }
+        : avail.exam === 'empty' && exams.length === 0
+          ? { source_key: 'pathology_reports', label: '病理报告', status: 'empty_confirmed', status_label: '确认无记录', count: 0 }
+          : { source_key: 'pathology_reports', label: '病理报告', status: 'unknown_coverage', status_label: '覆盖未知', count: 0 }
+
+  const examItem: MdtSourceCoverageItem =
+    imagingCount > 0
+      ? { source_key: 'exam_reports', label: '影像/辅助检查', status: 'available', status_label: '已获取', count: imagingCount }
+      : missingTables.has('exam_item_report') || avail.exam === 'missing'
+        ? { source_key: 'exam_reports', label: '影像/辅助检查', status: 'not_integrated', status_label: '暂未接入', count: 0 }
+        : avail.exam === 'empty' && exams.length === 0
+          ? { source_key: 'exam_reports', label: '影像/辅助检查', status: 'empty_confirmed', status_label: '确认无记录', count: 0 }
+          : { source_key: 'exam_reports', label: '影像/辅助检查', status: 'unknown_coverage', status_label: '覆盖未知', count: 0 }
+
   return [
     { source_key: 'lab_reports', label: '检验报告', status: labS.status, status_label: labS.label, count: (draft.content_json.labs || []).length },
-    { source_key: 'exam_reports', label: '影像/辅助检查', status: examS.status, status_label: examS.label, count: (draft.content_json.exams || []).length },
+    pathologyItem,
+    examItem,
     { source_key: 'drug_orders', label: '在用长期医嘱', status: ordS.status, status_label: ordS.label, count: (draft.content_json.orders || []).length },
   ]
 }
@@ -820,18 +955,19 @@ function modeLabel(mode: MdtMode) {
   return mode === 'live' ? '在院实时' : mode === 'replay' ? '出院回放' : '出院后复盘'
 }
 
-function versionStatusLabel(status: MdtVersion['status']) {
+function versionStatusLabel(status: string) {
+  if (status === 'draft') return '草稿'
   if (status === 'reviewed') return '已审核'
   if (status === 'archived') return '已归档'
-  if (status === 'generating') return '生成中'
-  if (status === 'failed') return '失败'
-  return '草稿'
+  if (status === 'generating' || status === 'queued' || status === 'running') return '生成中（暂不可打开）'
+  if (status === 'failed') return '生成失败（不可打开）'
+  return '不可打开'
 }
 
 function emitStatus(available = true) {
   let badge: MdtTabStatusPayload['badge'] = null
   if (available) {
-    const latest = activeDraft.value || versions.value[0]
+    const latest = activeDraft.value || readableVersions.value[0]
     if (viewMode.value === 'progress') {
       badge = { label: '生成中', tone: 'blue' }
     } else if (latest?.status === 'reviewed') {
@@ -885,10 +1021,10 @@ function clearPoll() {
 async function pollJob(jobId: string, materialId: string, ticket: number) {
   clearTimeout(pollTimer)
   pollTimer = undefined
-  const activeLoad = loadSeq
+  const activeCase = caseSeq
   try {
     const res = await getMdtJob(props.identity, jobId)
-    if (ticket !== pollSeq || activeLoad !== loadSeq) return
+    if (ticket !== pollSeq || activeCase !== caseSeq) return
     jobState.value = res
     if (res.status === 'failed') {
       jobError.value = '生成任务失败，请返回起草配置核对后重试。'
@@ -896,10 +1032,13 @@ async function pollJob(jobId: string, materialId: string, ticket: number) {
     }
     if (res.status === 'succeeded') {
       await refreshVersions()
-      if (ticket !== pollSeq || activeLoad !== loadSeq) return
+      if (ticket !== pollSeq || activeCase !== caseSeq) return
       activeMaterialId.value = materialId
       viewMode.value = 'review'
       regenBase.value = undefined
+      targetScope.value = undefined
+      scopeError.value = ''
+      scopeStaleNotice.value = ''
       adoptNotice.value = ''
       revisionConflict.value = false
       emitStatus(true)
@@ -907,7 +1046,7 @@ async function pollJob(jobId: string, materialId: string, ticket: number) {
     }
     pollTimer = setTimeout(() => void pollJob(jobId, materialId, ticket), 2500)
   } catch {
-    if (ticket !== pollSeq || activeLoad !== loadSeq) return
+    if (ticket !== pollSeq || activeCase !== caseSeq) return
     jobError.value = '读取生成进度失败，请返回查看版本列表或重试。'
   }
 }
@@ -926,8 +1065,13 @@ async function submitAndTrack() {
 }
 
 function selectVersion(materialId: string) {
+  const target = versions.value.find((v) => v.material_id === materialId)
+  if (target && !isReadableVersionStatus(target.status)) return
   clearPoll()
   regenBase.value = undefined
+  targetScope.value = undefined
+  scopeError.value = ''
+  scopeStaleNotice.value = ''
   adoptNotice.value = ''
   revisionConflict.value = false
   activeMaterialId.value = materialId
@@ -941,27 +1085,46 @@ function hydrateFormFromDraft(draft: MdtDraft, hintId = '') {
     revision: draft.revision,
     version: draft.version,
   }
+  const desiredScope = scopeFromDraft(draft)
+  targetScope.value = desiredScope
+  scopeError.value = ''
+  scopeStaleNotice.value = ''
   revisionConflict.value = false
   submitHint.value = ''
   adoptNotice.value = ''
 
-  const restored: MdtQuestion[] = (draft.content_json.discussion_points || []).map((item) => ({
+  const stale = Boolean(draft.source_outdated)
+  const rawPoints = draft.content_json.discussion_points || []
+  const keptPoints = stale ? rawPoints.filter((item) => item.origin === 'doctor') : rawPoints
+  const droppedStaleCount = rawPoints.length - keptPoints.length
+
+  const restored: MdtQuestion[] = keptPoints.map((item) => ({
     key: ++questionSeq,
     text: item.text,
     aiOriginal: item.origin === 'ai' ? item.ai_original || item.text : undefined,
     requestId: item.origin === 'consultation' ? 'prior' : undefined,
   }))
+
+  if (stale && droppedStaleCount > 0) {
+    scopeStaleNotice.value =
+      '原稿依赖的病历来源已更新，已保留医生手工讨论议题，未自动带入已失效的旧会诊或 AI 派生议题，请核对后提交。'
+  }
+
   if (hintId) {
-    const hint = (draft.content_json.extra_hints || []).find((h) => h.block_id === hintId)
-    if (!hint) {
-      adoptNotice.value = '未找到可采纳的补充讨论提示，请核对现有讨论议题。'
-    } else if (restored.some((q) => q.text.trim() === hint.text.trim())) {
-      adoptNotice.value = '该补充讨论点已在当前议题列表中。'
-    } else if (restored.length >= 5) {
-      adoptNotice.value = '讨论点已达到 5 条上限，未能自动追加补充提示，请精简后再添加。'
+    if (stale) {
+      adoptNotice.value = '原稿所依赖病历来源已更新，暂不自动带入旧 AI 补充提示，请核对最新资料后手动确认。'
     } else {
-      restored.push({ key: ++questionSeq, text: hint.text, aiOriginal: hint.text })
-      adoptNotice.value = '已将 AI 补充讨论点加入议题列表并保留原稿取材参数，请核对后重新生成。'
+      const hint = (draft.content_json.extra_hints || []).find((h) => h.block_id === hintId)
+      if (!hint) {
+        adoptNotice.value = '未找到可采纳的补充讨论提示，请核对现有讨论议题。'
+      } else if (restored.some((q) => q.text.trim() === hint.text.trim())) {
+        adoptNotice.value = '该补充讨论点已在当前议题列表中。'
+      } else if (restored.length >= 5) {
+        adoptNotice.value = '讨论点已达到 5 条上限，未能自动追加补充提示，请精简后再添加。'
+      } else {
+        restored.push({ key: ++questionSeq, text: hint.text, aiOriginal: hint.text })
+        adoptNotice.value = '已将 AI 补充讨论点加入议题列表并保留原稿取材参数，请核对后重新生成。'
+      }
     }
   }
   questions.value = restored.length ? restored : [{ key: ++questionSeq, text: '' }]
@@ -970,21 +1133,31 @@ function hydrateFormFromDraft(draft: MdtDraft, hintId = '') {
   scene.value = draft.scene
   confirmed.value = false
 
-  // 若历史原稿的取材模式、截止时点或锚点与当前 prepared 不一致，按原稿参数重新核对取材范围，不静默切到最新时点
-  const curSel = prepared.value?.selected
-  const scopeDiffers =
-    !curSel ||
-    curSel.mode !== draft.mode ||
-    parseIsoMs(curSel.cutoff_time) !== parseIsoMs(draft.cutoff_time) ||
-    curSel.anchor?.anchor_type !== draft.anchor?.anchor_type ||
-    curSel.anchor?.anchor_record_id !== draft.anchor?.anchor_record_id
-  if (scopeDiffers) {
-    void refreshMaterialCoverage({
-      mode: draft.mode,
-      cutoff_time: draft.cutoff_time,
-      ...(draft.anchor || {}),
-    })
+  // 若历史原稿的取材范围与当前 prepared 不一致，或原稿来源已过期，必须立即清空旧 prepared 并按原稿范围重新核对，严禁混用旧 prepared 提交。
+  const scopeDiffers = !matchesTargetScope(prepared.value, desiredScope)
+  if (scopeDiffers || stale) {
+    prepared.value = undefined
+    void refreshMaterialCoverage(desiredScope)
   }
+}
+
+function retryTargetScope() {
+  if (!targetScope.value) {
+    void refreshMaterialCoverage({})
+    return
+  }
+  void refreshMaterialCoverage(targetScope.value)
+}
+
+function switchToLatestScope() {
+  targetScope.value = undefined
+  scopeError.value = ''
+  confirmed.value = false
+  stripNonDoctorQuestions()
+  scopeStaleNotice.value =
+    '已主动切换至最新取材范围，已保留医生手工议题并清理旧来源派生议题，请核对最新资料后再提交。'
+  prepared.value = undefined
+  void refreshMaterialCoverage({})
 }
 
 function openPrepare(sourceDraft?: MdtDraft) {
@@ -994,6 +1167,9 @@ function openPrepare(sourceDraft?: MdtDraft) {
     hydrateFormFromDraft(base)
   } else {
     regenBase.value = undefined
+    targetScope.value = undefined
+    scopeError.value = ''
+    scopeStaleNotice.value = ''
     adoptNotice.value = ''
     revisionConflict.value = false
     confirmed.value = false
@@ -1015,23 +1191,45 @@ function handleDraftChange(draft: MdtDraft | undefined) {
 }
 
 async function refreshMaterialCoverage(scope?: Omit<PrepareRequest, keyof PanoramaCaseRef>) {
-  const seq = ++loadSeq
+  if (viewMode.value === 'progress' && scope === undefined) return
+  const activeCase = caseSeq
+  const seq = ++coverageSeq
+  const effectiveScope = scope !== undefined ? scope : targetScope.value
+  if (targetScope.value && !matchesTargetScope(prepared.value, targetScope.value)) {
+    prepared.value = undefined
+  }
+  scopeError.value = ''
   loading.value = true
   emitStatus(true)
   try {
-    const res = await prepareMdt({ ...props.identity, ...(scope || {}) })
-    if (seq !== loadSeq) return
+    const res = await prepareMdt({ ...props.identity, ...(effectiveScope || {}) })
+    if (seq !== coverageSeq || activeCase !== caseSeq) return
     if (res.history_only === true) {
       historyOnly.value = true
       prepared.value = undefined
+    } else if (targetScope.value && !matchesTargetScope(res, targetScope.value)) {
+      historyOnly.value = false
+      prepared.value = undefined
+      scopeError.value = '服务端返回的取材范围与历史原稿不一致，已禁止按不匹配范围提交，请重试或切换至最新取材范围。'
     } else {
       historyOnly.value = false
       prepared.value = res
+      scopeError.value = ''
     }
   } catch (err) {
-    if (seq === loadSeq) handleError(err)
+    if (seq === coverageSeq && activeCase === caseSeq) {
+      if (targetScope.value) {
+        prepared.value = undefined
+      }
+      if (!handleError(err) && targetScope.value) {
+        scopeError.value =
+          err instanceof MdtPrepareError
+            ? `${err.message}（目标取材范围未就绪，已禁止提交）`
+            : '读取目标取材范围失败，已禁止提交，请重试或切换至最新取材范围。'
+      }
+    }
   } finally {
-    if (seq === loadSeq) {
+    if (seq === coverageSeq && activeCase === caseSeq) {
       loading.value = false
       emitStatus(!blockedReason.value)
     }
@@ -1039,12 +1237,15 @@ async function refreshMaterialCoverage(scope?: Omit<PrepareRequest, keyof Panora
 }
 
 async function bootstrap() {
-  const seq = ++loadSeq
+  const activeCase = ++caseSeq
+  const seq = ++coverageSeq
   clearPoll()
   resetGeneration()
   initialSource = clinicalSourceForRequest(MDT_PREPARE_PATH)
   blockedReason.value = ''
   failure.value = ''
+  scopeError.value = ''
+  scopeStaleNotice.value = ''
   adoptNotice.value = ''
   revisionConflict.value = false
   historyOnly.value = false
@@ -1052,6 +1253,7 @@ async function bootstrap() {
   activeDraft.value = undefined
   activeMaterialId.value = ''
   regenBase.value = undefined
+  targetScope.value = undefined
   questions.value = [{ key: ++questionSeq, text: '' }]
   departments.value = []
   loading.value = true
@@ -1062,7 +1264,7 @@ async function bootstrap() {
       prepareMdt({ ...props.identity }),
       Promise.resolve(listMdtVersions(props.identity)).catch(() => ({ materials: [] as MdtVersion[] })),
     ])
-    if (seq !== loadSeq) return
+    if (seq !== coverageSeq || activeCase !== caseSeq) return
     if (prepRes.history_only === true) {
       historyOnly.value = true
       prepared.value = undefined
@@ -1082,7 +1284,7 @@ async function bootstrap() {
       }
     }
     versions.value = verRes.materials || []
-    const ready = versions.value.find((v) => v.status === 'draft' || v.status === 'reviewed' || v.status === 'archived')
+    const ready = versions.value.find((v) => isReadableVersionStatus(v.status))
     if (ready) {
       activeMaterialId.value = ready.material_id
       viewMode.value = 'review'
@@ -1091,14 +1293,14 @@ async function bootstrap() {
     }
     emitStatus(true)
   } catch (err) {
-    if (seq !== loadSeq) return
+    if (seq !== coverageSeq || activeCase !== caseSeq) return
     if (!handleError(err)) {
       failure.value = err instanceof MdtPrepareError ? err.message : '读取病例资料失败，请重试。'
       viewMode.value = 'prepare'
       emitStatus(true)
     }
   } finally {
-    if (seq === loadSeq) {
+    if (seq === coverageSeq && activeCase === caseSeq) {
       loading.value = false
       emitStatus(!blockedReason.value)
     }
@@ -1116,7 +1318,8 @@ watch(
 )
 
 onBeforeUnmount(() => {
-  ++loadSeq
+  ++caseSeq
+  ++coverageSeq
   clearPoll()
 })
 
@@ -1601,9 +1804,13 @@ defineExpose({ refreshMaterialCoverage })
   gap: 8px;
   cursor: pointer;
 }
-.mdt-ws-ver-item:hover {
+.mdt-ws-ver-item:hover:not(:disabled) {
   border-color: var(--mq-brand-200);
   background: var(--mq-brand-50);
+}
+.mdt-ws-ver-item:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 .mdt-ws-ver-item strong {
   display: block;

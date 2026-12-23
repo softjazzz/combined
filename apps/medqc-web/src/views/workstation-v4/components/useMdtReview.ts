@@ -98,6 +98,17 @@ export function useMdtReview(props: Input) {
   )
   const serverOpinionText = computed(() => (draft.value?.content_json.mdt_opinion?.text ?? '').trim())
   const opinionDirty = computed(() => opinionText.value.trim() !== serverOpinionText.value)
+  // 未保存离开保护独立于版本冲突状态，避免 409 锁定时因 editable=false 绕过保护而丢失医生本地意见。
+  const hasUnsavedOpinion = computed(() =>
+    Boolean(
+      draft.value?.review_enabled &&
+        !draft.value.history_only &&
+        draft.value.status === 'draft' &&
+        !draft.value.pending_director &&
+        draft.value.permissions.can_edit &&
+        opinionDirty.value,
+    ),
+  )
 
   function syncOpinionFromDraft(
     next?: MdtDraft,
@@ -407,6 +418,7 @@ export function useMdtReview(props: Input) {
     input,
     opinionText,
     opinionDirty,
+    hasUnsavedOpinion,
     evidence,
     comparison,
     editable,

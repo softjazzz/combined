@@ -41,6 +41,7 @@ const {
   input,
   opinionText,
   opinionDirty,
+  hasUnsavedOpinion,
   evidence,
   comparison,
   editable,
@@ -385,23 +386,42 @@ type PendingLeaveAction =
   | { kind: 'reconfigure'; draft: MdtDraft }
   | { kind: 'select-version'; materialId: string }
   | { kind: 'regenerate'; draft: MdtDraft; hintId: string }
+  | { kind: 'reload' }
 
 const pendingLeave = ref<PendingLeaveAction | null>(null)
 const versionSelectEl = ref<HTMLSelectElement | null>(null)
+const copyLocalOpinionStatus = ref('')
+
+function isReadableVersionStatus(status: string): boolean {
+  return status === 'draft' || status === 'reviewed' || status === 'archived'
+}
+
+function versionOptionLabel(status: string): string {
+  if (status === 'draft') return '草稿'
+  if (status === 'reviewed') return '已审核'
+  if (status === 'archived') return '已归档'
+  if (status === 'generating' || status === 'queued' || status === 'running') return '生成中（暂不可打开）'
+  if (status === 'failed') return '生成失败（不可打开）'
+  return '不可打开'
+}
 
 function executeLeave(action: PendingLeaveAction) {
   pendingLeave.value = null
+  copyLocalOpinionStatus.value = ''
   if (action.kind === 'reconfigure') {
     emit('reconfigure', action.draft)
   } else if (action.kind === 'select-version') {
     emit('select-version', action.materialId)
   } else if (action.kind === 'regenerate') {
     emit('regenerate', action.draft, action.hintId)
+  } else if (action.kind === 'reload') {
+    void load()
   }
 }
 
 function requestLeave(action: PendingLeaveAction) {
-  if (editable.value && opinionDirty.value) {
+  if (hasUnsavedOpinion.value) {
+    copyLocalOpinionStatus.value = ''
     pendingLeave.value = action
     // 还原版本下拉框显示，避免在医生决定前误显示目标版本
     if (action.kind === 'select-version' && versionSelectEl.value && draft.value) {
@@ -412,6 +432,29 @@ function requestLeave(action: PendingLeaveAction) {
   executeLeave(action)
 }
 
+function handleReloadClick() {
+  if (busy.value) return
+  if (hasUnsavedOpinion.value && dialog.value) {
+    close()
+  }
+  requestLeave({ kind: 'reload' })
+}
+
+async function copyLocalOpinion() {
+  const text = opinionText.value
+  if (!text.trim()) return
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      copyLocalOpinionStatus.value = '已复制当前本地讨论意见，可在重新加载后粘贴合并。'
+      return
+    }
+  } catch {
+    // 降级提示用户手动复制
+  }
+  copyLocalOpinionStatus.value = '无法直接写入剪贴板，请取消后手动复制第 6 部分内容。'
+}
+
 function handleReconfigureClick() {
   if (!draft.value || busy.value || conflict.value || !review.current()) return
   requestLeave({ kind: 'reconfigure', draft: draft.value })
@@ -420,12 +463,17 @@ function handleReconfigureClick() {
 function handleVersionChange(event: Event) {
   const nextId = (event.target as HTMLSelectElement).value
   if (!draft.value || !nextId || nextId === draft.value.material_id) return
+  const targetVersion = props.versions.find((v) => v.material_id === nextId)
+  if (targetVersion && !isReadableVersionStatus(targetVersion.status)) {
+    if (versionSelectEl.value) versionSelectEl.value.value = draft.value.material_id
+    return
+  }
   requestLeave({ kind: 'select-version', materialId: nextId })
 }
 
 async function confirmLeaveWithSave() {
   const action = pendingLeave.value
-  if (!action || busy.value) return
+  if (!action || busy.value || conflict.value) return
   const ok = await saveOpinion(opinionText.value)
   if (!ok || !draft.value) return
   if (action.kind === 'reconfigure') {
@@ -445,6 +493,7 @@ function confirmLeaveDiscard() {
 
 function cancelPendingLeave() {
   if (busy.value) return
+  copyLocalOpinionStatus.value = ''
   pendingLeave.value = null
 }
 
@@ -634,8 +683,9 @@ function cancel() {
               v-for="v in versions"
               :key="v.material_id"
               :value="v.material_id"
+              :disabled="!isReadableVersionStatus(v.status)"
             >
-              V{{ v.version }} · {{ v.status === 'reviewed' ? '已审核' : v.status === 'archived' ? '已归档' : '草稿' }}
+              V{{ v.version }} · {{ versionOptionLabel(v.status) }}
             </option>
           </select>
         </div>
@@ -916,7 +966,8 @@ function cancel() {
         <button
           v-if="conflict"
           class="mq-btn"
-          @click="load"
+          data-testid="mdt-conflict-reload"
+          @click="handleReloadClick"
         >
           重新加载
         </button>
@@ -1212,10 +1263,10 @@ function cancel() {
               role="alert"
               class="review-message"
             >
-              版本冲突，材料已更新。重新加载将放弃本次未保存的修改。
+              版本冲突，材料已更新。重新加载前请先确认是否保留本地未保存的修改。
               <button
                 class="mq-btn"
-                @click="load"
+                @click="handleReloadClick"
               >
                 重新加载
               </button>
@@ -1280,14 +1331,18 @@ function cancel() {
           data-testid="mdt-unsaved-leave-dialog"
         >
           <p>
-            当前第 6 部分 MDT 讨论意见存在未保存改动。直接离开将丢失本次未保存内容，请选择处理方式：
+            {{
+              conflict
+                ? '当前材料已发生版本冲突，无法直接覆盖服务端最新版本；您输入的第 6 部分 MDT 讨论意见已保留。可先复制本地意见，或取消后留在本页核对：'
+                : '当前第 6 部分 MDT 讨论意见存在未保存改动。直接离开将丢失本次未保存内容，请选择处理方式：'
+            }}
           </p>
           <div
             v-if="conflict"
             role="alert"
             class="review-message"
           >
-            版本冲突，材料已更新，请先留在当前页面核对，您的输入已保留。
+            版本冲突，材料已更新。您的本地输入已保留，不会自动覆盖其他医生提交的新版本。
           </div>
           <div
             v-else-if="error"
@@ -1296,6 +1351,14 @@ function cancel() {
           >
             {{ error }}
           </div>
+          <p
+            v-if="copyLocalOpinionStatus"
+            role="status"
+            class="mq-field__hint"
+            data-testid="mdt-unsaved-copy-status"
+          >
+            {{ copyLocalOpinionStatus }}
+          </p>
           <div class="review-dialog-actions">
             <button
               type="button"
@@ -1307,6 +1370,16 @@ function cancel() {
               取消
             </button>
             <button
+              v-if="conflict && opinionText.trim()"
+              type="button"
+              class="mq-btn"
+              data-testid="mdt-unsaved-copy-local"
+              :disabled="busy"
+              @click="copyLocalOpinion"
+            >
+              复制本地意见
+            </button>
+            <button
               type="button"
               class="mq-btn"
               data-testid="mdt-unsaved-discard-continue"
@@ -1316,10 +1389,11 @@ function cancel() {
               放弃未保存意见并继续
             </button>
             <button
+              v-if="!conflict"
               type="button"
               class="mq-btn mq-btn--primary"
               data-testid="mdt-unsaved-save-continue"
-              :disabled="busy || conflict"
+              :disabled="busy"
               @click="confirmLeaveWithSave"
             >
               {{ busy ? '正在保存…' : '保存意见并继续' }}
