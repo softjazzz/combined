@@ -23,8 +23,11 @@ from ..qc_execution_errors import safe_model_output_reason
 from .positive_evidence_admission import document_validity_issue, document_content_integrity_issue
 
 from .llm_prompt_privacy import (
+    LUXIAN_0609_REDACTION_PLACEHOLDER,
+    classify_luxian_0609_llm_call_failure,
     describe_luxian_0609_llm_parse_failure,
     is_luxian_0609_privacy_block,
+    locate_luxian_0609_redacted_quote,
     luxian_0609_llm_call_failure_reason,
     redact_luxian_0609_patient_privacy,
 )
@@ -33,7 +36,13 @@ from .structured_output import (
     supports_strict_json_schema,
     unwrap_complete_json_fence,
 )
-from ..llm_token_budget import budget_guarded_executor, is_budget_error
+from ..llm_token_budget import (
+    BudgetError,
+    budget_guarded_executor,
+    budget_rule_scope,
+    client_probe,
+    is_budget_error,
+)
 
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -490,60 +499,56 @@ def _discharge_narrative_text(material: SourceMaterial) -> str:
 
 
 _NARRATIVE_MALIGNANCY_CONFLICT_SCHEMA = "lx0609_08_01_04_narrative_conflict_v1"
-_NARRATIVE_MALIGNANCY_CONFLICT_MAX_CHARS = 4500
+# 复用本模块既有安全上下文字符预算（_MAX_CONTEXT_CHARS = 18000）；
+# 仅在完整脱敏正文可安全放入预算内时执行单次完整核验，超预算时 fail-closed 返回
+# data_gap(source_truncated)，严禁静默截断正文后输出 not_applicable。
+_NARRATIVE_MALIGNANCY_CONFLICT_SAFE_BUDGET_CHARS = _MAX_CONTEXT_CHARS
 _NARRATIVE_MALIGNANCY_CONFLICT_MAX_TOKENS = 256
 
 
 @dataclass(frozen=True)
 class _NarrativeMalignancyConflictOutcome:
-    state: str  # "no_conflict" | "conflict" | "uncertain" | "ungrounded" | "technical_error"
+    state: str  # "no_conflict" | "conflict" | "uncertain" | "ungrounded" | "truncated" | "technical_error"
     reason_code: str
     llm_call_count: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
     api_time: float = 0.0
+    full_narrative_verified: bool = False
 
 
 def _normalize_conflict_quote(value: str) -> str:
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", value)).replace("－", "-")
 
 
-def _conflict_quote_grounded(quote: Any, raw_text: str) -> bool:
+def _conflict_quote_grounded(
+    quote: Any,
+    raw_text: str,
+    *,
+    sent_text: str | None = None,
+) -> bool:
+    """核验模型引文既逐字出自本次实际发送给模型的正文，又可唯一回映到当前病例原文。"""
     if not isinstance(quote, str):
         return False
     norm_quote = _normalize_conflict_quote(quote)
     if len(norm_quote) < 2:
         return False
-    return norm_quote in _normalize_conflict_quote(raw_text)
+    effective_sent = raw_text if sent_text is None else sent_text
+    if norm_quote not in _normalize_conflict_quote(effective_sent):
+        return False
+    if norm_quote in _normalize_conflict_quote(raw_text):
+        return True
+    if LUXIAN_0609_REDACTION_PLACEHOLDER.search(quote):
+        return locate_luxian_0609_redacted_quote(quote, raw_text) is not None
+    return False
 
 
-async def _verify_discharge_narrative_malignancy_conflict(
-    *,
-    discharge_material: SourceMaterial,
-    reviewed_sources: Sequence[MalignancySource],
-    llm_client: Any,
-) -> _NarrativeMalignancyConflictOutcome:
-    """结构化诊断判为非恶性时，调用项目现有 LLM 核验出院记录正文是否存在恶性/待定冲突。
-
-    仅使用模型进行医学语义判断与原文引文定位，不堆积医学正则或关键词；
-    模型异常、输出非法、语义不确定、原文引文不存在或存在冲突时一律 fail-closed，绝不放行不适用。
-    """
-    raw_narrative = _discharge_narrative_text(discharge_material).strip()
-    if not raw_narrative or llm_client is None or not callable(getattr(llm_client, "generate", None)):
-        return _NarrativeMalignancyConflictOutcome("no_conflict", "malignant_diagnosis_absent")
-
-    diag_items: list[str] = []
-    for src in reviewed_sources:
-        for row in src.rows:
-            name = _clean(row.get("diagnosis_name") or row.get("diagnosis") or row.get("pathology_diagnosis"))
-            code = _clean(row.get("diagnosis_code") or row.get("icd_code"))
-            item = " ".join(part for part in (name, code) if part)
-            if item and item not in diag_items:
-                diag_items.append(item)
-
-    redacted_narrative = redact_luxian_0609_patient_privacy(raw_narrative)[:_NARRATIVE_MALIGNANCY_CONFLICT_MAX_CHARS]
-    prompt = (
+def _build_narrative_malignancy_conflict_prompt(
+    diag_items: Sequence[str],
+    redacted_narrative: str,
+) -> str:
+    return (
         "你是医院病历质控语义核对助手。当前病例结构化诊断被判为非恶性肿瘤，请仅依据下方《出院记录》正文，"
         "核查正文与非恶性结构化诊断是否存在医学语义冲突。\n"
         "请严格选择唯一 state：\n"
@@ -554,11 +559,142 @@ async def _verify_discharge_narrative_malignancy_conflict(
         "病理提示恶性，或存在肿瘤性质待定、疑似恶性、占位/肿物待排、尚未排除恶性等线索，与结构化非恶性诊断存在冲突。\n"
         "3. uncertain：正文诊断/病情信息残缺、表述矛盾模糊或无法可靠确认是否无恶性冲突。\n"
         "无论返回 no_conflict 还是 conflict_malignant_or_suspicious，evidence_quote 必须是从下方正文原样连续截取的支撑原文片段。\n\n"
-        f"结构化诊断列表：{json.dumps(diag_items, ensure_ascii=False)}\n"
+        f"结构化诊断列表：{json.dumps(list(diag_items), ensure_ascii=False)}\n"
         f"出院记录正文：\n{redacted_narrative}\n\n"
         f'仅返回严格 JSON：{{"schema_version":"{_NARRATIVE_MALIGNANCY_CONFLICT_SCHEMA}",'
         '"state":"no_conflict|conflict_malignant_or_suspicious|uncertain","evidence_quote":"原文连续片段或空"}'
     )
+
+
+def _validate_narrative_conflict_payload(
+    *,
+    payload: Any,
+    raw_narrative: str,
+    redacted_narrative: str,
+    sent_narrative: str,
+    full_narrative_sent: bool,
+    llm_call_count: int = 1,
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+    total_tokens: int = 0,
+    api_time: float = 0.0,
+) -> _NarrativeMalignancyConflictOutcome:
+    if (
+        not isinstance(payload, Mapping)
+        or payload.get("schema_version") != _NARRATIVE_MALIGNANCY_CONFLICT_SCHEMA
+    ):
+        return _NarrativeMalignancyConflictOutcome(
+            "technical_error",
+            "malignancy_llm_invalid",
+            llm_call_count,
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            api_time,
+            full_narrative_verified=False,
+        )
+    state = payload.get("state")
+    quote = payload.get("evidence_quote")
+    if state not in {"no_conflict", "conflict_malignant_or_suspicious", "uncertain"}:
+        return _NarrativeMalignancyConflictOutcome(
+            "technical_error",
+            "malignancy_llm_invalid",
+            llm_call_count,
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            api_time,
+            full_narrative_verified=False,
+        )
+    if state == "conflict_malignant_or_suspicious":
+        return _NarrativeMalignancyConflictOutcome(
+            "conflict",
+            "association_failed",
+            llm_call_count,
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            api_time,
+            full_narrative_verified=False,
+        )
+    if state == "uncertain":
+        return _NarrativeMalignancyConflictOutcome(
+            "uncertain",
+            "malignancy_semantics_uncertain",
+            llm_call_count,
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            api_time,
+            full_narrative_verified=False,
+        )
+    if not full_narrative_sent or not sent_narrative or sent_narrative != redacted_narrative:
+        return _NarrativeMalignancyConflictOutcome(
+            "truncated",
+            "source_truncated",
+            llm_call_count,
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            api_time,
+            full_narrative_verified=False,
+        )
+    if not _conflict_quote_grounded(quote, raw_narrative, sent_text=sent_narrative):
+        return _NarrativeMalignancyConflictOutcome(
+            "ungrounded",
+            "semantic_extraction_unresolved",
+            llm_call_count,
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            api_time,
+            full_narrative_verified=False,
+        )
+    return _NarrativeMalignancyConflictOutcome(
+        "no_conflict",
+        "malignant_diagnosis_absent",
+        llm_call_count,
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+        api_time,
+        full_narrative_verified=True,
+    )
+
+
+async def _verify_discharge_narrative_malignancy_conflict(
+    *,
+    discharge_material: SourceMaterial,
+    reviewed_sources: Sequence[MalignancySource],
+    llm_client: Any,
+) -> _NarrativeMalignancyConflictOutcome:
+    """结构化诊断判为非恶性时，调用项目现有 LLM 完整核验出院记录正文是否存在恶性/待定冲突。
+
+    仅使用模型进行医学语义判断与原文引文定位，不堆积医学正则或关键词；
+    严禁静默截断正文：仅当完整脱敏正文可安全放入上下文预算时发送单次请求，
+    超预算、模型异常、输出非法、语义不确定、原文引文无效或存在冲突时一律 fail-closed，绝不放行不适用。
+    """
+    raw_narrative = _discharge_narrative_text(discharge_material).strip()
+    if not raw_narrative or llm_client is None or not callable(getattr(llm_client, "generate", None)):
+        return _NarrativeMalignancyConflictOutcome(
+            "no_conflict", "malignant_diagnosis_absent", full_narrative_verified=True
+        )
+
+    diag_items: list[str] = []
+    for src in reviewed_sources:
+        for row in src.rows:
+            name = _clean(row.get("diagnosis_name") or row.get("diagnosis") or row.get("pathology_diagnosis"))
+            code = _clean(row.get("diagnosis_code") or row.get("icd_code"))
+            item = " ".join(part for part in (name, code) if part)
+            if item and item not in diag_items:
+                diag_items.append(item)
+
+    redacted_narrative = redact_luxian_0609_patient_privacy(raw_narrative)
+    if not redacted_narrative.strip():
+        return _NarrativeMalignancyConflictOutcome(
+            "uncertain", "required_field_missing", full_narrative_verified=False
+        )
+    prompt = _build_narrative_malignancy_conflict_prompt(diag_items, redacted_narrative)
     response_format = {
         "type": "json_schema",
         "json_schema": {
@@ -579,67 +715,89 @@ async def _verify_discharge_narrative_malignancy_conflict(
             },
         },
     }
-    started = perf_counter()
-    try:
-        options = structured_output_kwargs(llm_client)
-        if supports_strict_json_schema(llm_client):
-            options["response_format"] = response_format
-        response = await llm_client.generate(
-            prompt,
-            max_completion_tokens=_NARRATIVE_MALIGNANCY_CONFLICT_MAX_TOKENS,
-            allow_length_retry=False,
-            **options,
-        )
-    except Exception as error:  # noqa: BLE001
-        if is_luxian_0609_privacy_block(error) or is_budget_error(error):
-            raise
-        reason = luxian_0609_llm_call_failure_reason(error, "malignancy_llm_transport_error")
+    options = structured_output_kwargs(llm_client)
+    if supports_strict_json_schema(llm_client):
+        options["response_format"] = response_format
+
+    probe_verdict = client_probe(
+        llm_client,
+        prompt,
+        max_completion_tokens=_NARRATIVE_MALIGNANCY_CONFLICT_MAX_TOKENS,
+        **options,
+    )
+    if probe_verdict is not None and probe_verdict.status != "ACCEPT":
+        if probe_verdict.status == "OVER_BUDGET":
+            return _NarrativeMalignancyConflictOutcome(
+                "truncated", "source_truncated", full_narrative_verified=False
+            )
         return _NarrativeMalignancyConflictOutcome(
-            "technical_error", reason, 1, 0, 0, 0, perf_counter() - started
+            "technical_error", BudgetError(probe_verdict).code, full_narrative_verified=False
+        )
+    if len(prompt) > _NARRATIVE_MALIGNANCY_CONFLICT_SAFE_BUDGET_CHARS:
+        return _NarrativeMalignancyConflictOutcome(
+            "truncated", "source_truncated", full_narrative_verified=False
         )
 
+    sent_narrative = redacted_narrative
+    full_narrative_sent = bool(sent_narrative) and (sent_narrative == redacted_narrative) and (sent_narrative in prompt)
+    started = perf_counter()
+    budget_errors: list[Any] = []
+    call_error: Exception | None = None
+    response: Any = None
+    with budget_rule_scope(budget_errors.append):
+        try:
+            response = await llm_client.generate(
+                prompt,
+                max_completion_tokens=_NARRATIVE_MALIGNANCY_CONFLICT_MAX_TOKENS,
+                allow_length_retry=False,
+                **options,
+            )
+        except Exception as error:  # noqa: BLE001
+            if is_budget_error(error):
+                raise
+            if is_luxian_0609_privacy_block(error):
+                raise
+            call_error = error
+
     elapsed = perf_counter() - started
+    if budget_errors:
+        err = budget_errors[0]
+        call_count = 1 if getattr(err, "request_started", False) else 0
+        reason = str(getattr(err, "code", "") or "llm_context_budget_exhausted")
+        return _NarrativeMalignancyConflictOutcome(
+            "technical_error", reason, call_count, 0, 0, 0, elapsed, full_narrative_verified=False
+        )
+    if call_error is not None:
+        reason = classify_luxian_0609_llm_call_failure(call_error)
+        return _NarrativeMalignancyConflictOutcome(
+            "technical_error", reason, 1, 0, 0, 0, elapsed, full_narrative_verified=False
+        )
+
     pt, ct, tt, api_t = _usage(response)
     if api_t <= 0:
         api_t = elapsed
     raw_content = _response_text(response).strip()
     if not raw_content:
         return _NarrativeMalignancyConflictOutcome(
-            "technical_error", "malignancy_llm_invalid", 1, pt, ct, tt, api_t
+            "technical_error", "malignancy_llm_invalid", 1, pt, ct, tt, api_t, full_narrative_verified=False
         )
     try:
         payload = json.loads(unwrap_complete_json_fence(raw_content))
     except (TypeError, ValueError):
         return _NarrativeMalignancyConflictOutcome(
-            "technical_error", "malignancy_llm_invalid", 1, pt, ct, tt, api_t
+            "technical_error", "malignancy_llm_invalid", 1, pt, ct, tt, api_t, full_narrative_verified=False
         )
-    if (
-        not isinstance(payload, Mapping)
-        or payload.get("schema_version") != _NARRATIVE_MALIGNANCY_CONFLICT_SCHEMA
-    ):
-        return _NarrativeMalignancyConflictOutcome(
-            "technical_error", "malignancy_llm_invalid", 1, pt, ct, tt, api_t
-        )
-    state = payload.get("state")
-    quote = payload.get("evidence_quote")
-    if state not in {"no_conflict", "conflict_malignant_or_suspicious", "uncertain"}:
-        return _NarrativeMalignancyConflictOutcome(
-            "technical_error", "malignancy_llm_invalid", 1, pt, ct, tt, api_t
-        )
-    if state == "conflict_malignant_or_suspicious":
-        return _NarrativeMalignancyConflictOutcome(
-            "conflict", "association_failed", 1, pt, ct, tt, api_t
-        )
-    if state == "uncertain":
-        return _NarrativeMalignancyConflictOutcome(
-            "uncertain", "malignancy_semantics_uncertain", 1, pt, ct, tt, api_t
-        )
-    if not _conflict_quote_grounded(quote, raw_narrative):
-        return _NarrativeMalignancyConflictOutcome(
-            "ungrounded", "semantic_extraction_unresolved", 1, pt, ct, tt, api_t
-        )
-    return _NarrativeMalignancyConflictOutcome(
-        "no_conflict", "malignant_diagnosis_absent", 1, pt, ct, tt, api_t
+    return _validate_narrative_conflict_payload(
+        payload=payload,
+        raw_narrative=raw_narrative,
+        redacted_narrative=redacted_narrative,
+        sent_narrative=sent_narrative,
+        full_narrative_sent=full_narrative_sent,
+        llm_call_count=1,
+        prompt_tokens=pt,
+        completion_tokens=ct,
+        total_tokens=tt,
+        api_time=api_t,
     )
 
 
@@ -3165,20 +3323,26 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                             completion_tokens += conflict_check.completion_tokens
                             total_tokens += conflict_check.total_tokens
                             api_time += conflict_check.api_time
+                            conflict_executor = "llm" if conflict_check.llm_call_count else "program"
                             if conflict_check.state == "technical_error":
                                 emit_outcome(
                                     rule_id,
                                     "technical_error",
                                     conflict_check.reason_code,
-                                    executor_type="llm",
+                                    executor_type=conflict_executor,
                                 )
                                 continue
-                            if conflict_check.state != "no_conflict":
+                            if (
+                                conflict_check.state != "no_conflict"
+                                or not conflict_check.full_narrative_verified
+                            ):
                                 emit_outcome(
                                     rule_id,
                                     "data_gap",
-                                    conflict_check.reason_code,
-                                    executor_type="llm",
+                                    conflict_check.reason_code
+                                    if conflict_check.state != "no_conflict"
+                                    else "source_truncated",
+                                    executor_type=conflict_executor,
                                 )
                                 continue
                     elif _has_explicit_malignancy_suspicion(
