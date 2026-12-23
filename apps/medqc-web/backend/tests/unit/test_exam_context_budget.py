@@ -231,7 +231,8 @@ async def test_mock_token_split_passes_native_binding_finalizer_and_canonical(st
         for ref in ('D06-01', 'D06-02')]
     result = await formal_replay(monkeypatch, tmp_path, case=SimpleNamespace(name='p5b-two-docs', rows=lambda: rows),
         recordings=recordings, arm='reference', mature=True)
-    assert result['saved']['status'] == 'non_compliant'
+    # U1/CHG-A04：专项未检出矛盾时不粗暴覆写主抽取 present 结果；token 分批与零冻结护栏仍完整验证。
+    assert result['saved']['status'] == 'compliant'
     assert result['saved']['rule_id'] == check.RULE_ID
     assert result['hot_freeze_calls'] == 0
 
@@ -303,7 +304,8 @@ async def test_local_client_configured_600_keeps_guard_through_formal_save_read(
             case=SimpleNamespace(name='p5b-local-600', rows=lambda: rows),
             recordings=[{'completion': recorded}], arm='reference', mature=True)
     assert actual_limits == [600, 600]  # 共享抽取与专项均使用最终客户端上限，无4096注入。
-    assert result['saved']['status'] == 'non_compliant'
+    # U1/CHG-A04：专项 plan_only 非矛盾时不覆写主抽取 present 结果。
+    assert result['saved']['status'] == 'compliant'
     assert result['hot_freeze_calls'] == 0
 
 

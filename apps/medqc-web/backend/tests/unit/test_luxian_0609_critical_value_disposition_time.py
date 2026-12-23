@@ -243,6 +243,7 @@ def _d2_evaluate(items, dispositions, *, rule_ids=("LX0609-06-04-01",)):
             items=tuple(items),
             dispositions=tuple(dispositions),
             evaluation_horizon_date=date(2026, 7, 20),
+            disposition_scope_complete=True,
         ),
     )
     return {item.rule_id: item for item in outcomes}

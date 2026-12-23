@@ -524,7 +524,8 @@ async def test_real_native_binding_finalizer_and_saved_result_preserved_across_r
                                                             projection=p, outcome=outcome)
             final = finalize_luxian_0609_reduced_customer_result(decision=reduced,
                 raw_customer_display_facts=display, evidence_snapshot=snapshot, evidence_materials=materials)
-            assert final["status"] == "non_compliant" and final["customer_evidence"]
+            # U1/CHG-A04：专项无矛盾时不覆写主抽取 present 结论，四条路由（off/shadow/cascade/upgrade）保存结果完全一致。
+            assert final["status"] == "compliant" and final["customer_evidence"]
             [published] = aggregate_luxian_0609_results(wrapper_rules=[get_luxian_0609_rule(check.RULE_ID)],
                 execution_results=[], canonical_results=(final,), delivery_mode=CANONICAL_RESULT_DELIVERY_MODE)
             job_id = "synthetic-dual-" + mode
