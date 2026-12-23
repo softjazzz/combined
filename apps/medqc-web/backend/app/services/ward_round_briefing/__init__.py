@@ -10,12 +10,13 @@ from difflib import SequenceMatcher
 from typing import Any, Literal
 
 from ..clinical_lab_trends import build_lab_trends
+from ..frontpage_qc_v2.loader import is_discharge_diagnosis_type
 from ..luxian_0609.basic_timeliness_facts import extract_admission_anchor
 from .availability import availability, material_window
 from .bedside import observations
 from .continuity import continuing_items
 from .coverage import build_ward_round_coverage
-from .facts import changes, deadlines, lab_masters
+from .facts import changes, deadlines, lab_masters, lab_masters_from_rows, visible_lab_master_rows
 from .model import (
     BriefContext,
     Fact,
@@ -37,11 +38,16 @@ from .sources import (
     collect_events,
     first,
     hospital_now,
+    is_row_inactive,
     load_rows,
+    load_rows_with_status,
     parse_time,
+    record_event_and_visible_time,
     submitted_round_time,
 )
 from .topics import build_topics
+
+_DEFAULT_LOAD_ROWS = load_rows
 
 Window = Literal["round", "24", "48", "72"]
 
@@ -108,6 +114,86 @@ def _stable_value(obj: Any) -> Any:
     return obj
 
 
+def _dx_sort_key(row: Row, idx: int) -> tuple[int, int, int]:
+    main_flag = str(row.get("main_diagnosis_flag") or row.get("main_flag") or row.get("is_main") or "").strip().lower()
+    is_main = 0 if main_flag in ("1", "true", "y", "yes", "是", "主诊断", "主要诊断") else 1
+    no_raw = first(row, "diagnosis_no", "diag_no", "seq_no", "sort_no")
+    try:
+        seq = int(no_raw) if no_raw else 9999
+    except ValueError:
+        seq = 9999
+    return (is_main, seq, idx)
+
+
+def _build_visible_diagnoses(
+    rows: dict[str, list[Row]],
+    *,
+    mode: Literal["live", "discharged", "replay"],
+    end: datetime,
+    replay: bool,
+) -> dict[str, Any]:
+    """按权限与回放截点提取左侧患者资料栏可见诊断；历史回放严禁提前透出后续出院诊断。"""
+    adm_items: list[tuple[tuple[int, int, int], str]] = []
+    dis_items: list[tuple[tuple[int, int, int], str]] = []
+
+    for idx, raw_row in enumerate(rows.get("diagnosis", [])):
+        row = dict(raw_row)
+        if is_row_inactive(row):
+            continue
+        name = first(row, "diagnosis_name", "diag_name", "disease_name", "diagnosis_desc", "diagnosis")
+        if not name:
+            continue
+        dtype = first(row, "diagnosis_type", "diag_type", "type_name")
+        ev_t, vis_t = record_event_and_visible_time(
+            row,
+            event_fields=("diagnosis_datetime", "diagnosis_time", "record_datetime", "document_time", "create_time"),
+            replay=replay,
+        )
+        if replay:
+            if ev_t is None or vis_t is None or ev_t >= end or vis_t >= end:
+                continue
+        elif vis_t is not None and vis_t > end:
+            continue
+
+        if is_discharge_diagnosis_type(dtype):
+            if not replay:
+                dis_items.append((_dx_sort_key(row, idx), name))
+        elif "入院" in dtype or dtype in ("初步诊断", "门急诊诊断", "修正诊断"):
+            adm_items.append((_dx_sort_key(row, idx), name))
+
+    adm_list = list(dict.fromkeys(text for _, text in sorted(adm_items, key=lambda x: x[0])))
+    dis_list = list(dict.fromkeys(text for _, text in sorted(dis_items, key=lambda x: x[0])))
+
+    if not adm_list:
+        for raw_row in rows.get("admission_record", []):
+            row = dict(raw_row)
+            if is_row_inactive(row):
+                continue
+            ev_t, vis_t = record_event_and_visible_time(
+                row,
+                event_fields=("record_datetime", "document_time", "record_time", "admission_datetime"),
+                replay=replay,
+            )
+            if ev_t is None or vis_t is None:
+                continue
+            if (vis_t >= end or ev_t >= end) if replay else (vis_t > end or ev_t > end):
+                continue
+            raw_adm = first(row, "admission_diagnosis", "preliminary_diagnosis", "initial_diagnosis")
+            if raw_adm:
+                adm_list = [seg.strip() for seg in re.split(r"[\r\n；;]+", raw_adm) if seg.strip()]
+                break
+
+    return {
+        "admission_dx": "\n".join(adm_list),
+        "discharge_dx": "" if replay else "\n".join(dis_list),
+        "discharge_dx_locked": bool(dis_list) and not replay,
+        "admission_dx_count": len(adm_list),
+        "discharge_dx_count": 0 if replay else len(dis_list),
+        "discharge_dx_hidden_for_replay": replay,
+        "mode": mode,
+    }
+
+
 def build_brief_context(
     case: Case,
     window: Window,
@@ -116,7 +202,19 @@ def build_brief_context(
     now: datetime | None = None,
 ) -> BriefContext:
     """GET 与 POST 唯一共享构建函数：产出内部结构化 BriefContext，不做提前展示字典转换。"""
-    rows, gaps = load_rows(case)
+    table_statuses: dict[str, dict[str, Any]] = {}
+    source_statuses: dict[str, dict[str, Any]] = {}
+    if load_rows is _DEFAULT_LOAD_ROWS:
+        rows, gaps, table_statuses = load_rows_with_status(case)
+    else:
+        rows, gaps = load_rows(case)
+        if isinstance(rows, dict):
+            raw_ts = rows.get("__table_statuses__")
+            if isinstance(raw_ts, dict):
+                table_statuses = dict(raw_ts)
+            raw_ss = rows.get("__source_statuses__")
+            if isinstance(raw_ss, dict):
+                source_statuses = dict(raw_ss)
     now = now or hospital_now()
     registrations = rows.get("inpat_registration", [])
     admission = extract_admission_anchor(
@@ -237,14 +335,14 @@ def build_brief_context(
         if key in rows and not any(e.table == key for e in events):
             gaps.append(f"未取得{LABELS[key]}数据")
 
-    masters = lab_masters(rows.get("labtest_master", []), end, replay)
+    visible_master_rows = visible_lab_master_rows(rows.get("labtest_master", []), end, replay)
+    masters = lab_masters_from_rows(visible_master_rows)
     visible_lab_docs: list[Row] = [
         {
             **m,
             "document_type": "labtest_master",
         }
-        for m in rows.get("labtest_master", [])
-        if first(m, "test_id", "report_no") in masters
+        for m in visible_master_rows
     ]
     for e in events:
         if e.table == "labtest_item_report":
@@ -319,7 +417,11 @@ def build_brief_context(
         end=end,
         replay=replay,
         refreshed_at=now,
+        anchor=anchor,
+        table_statuses=table_statuses,
+        source_statuses=source_statuses,
     )
+    visible_diagnoses = _build_visible_diagnoses(rows, mode=mode, end=end, replay=replay)
     review_bundle = ReviewBundle(
         specialty=specialty,
         stage=stage,
@@ -367,6 +469,7 @@ def build_brief_context(
         replay_conflicts=tuple(replay_conflicts),
         lab_trends=unified_lab_trends,
         material_coverage=material_coverage,
+        diagnoses=visible_diagnoses,
     )
 
 

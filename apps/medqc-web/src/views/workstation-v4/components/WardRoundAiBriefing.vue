@@ -114,7 +114,7 @@
           >
             <div class="wr-sub-section-head">
               <h4>查房重点</h4>
-              <span>{{ problems.length }} 项<template v-if="!readonly"> · 已核 {{ checkedCount }}/{{ problems.length }}</template></span>
+              <span>{{ problems.length }} 项<template v-if="!readonly && actionableCount > 0"> · 已核 {{ checkedCount }}/{{ actionableCount }}</template></span>
             </div>
             <article
               v-for="(item, idx) in visibleProblems"
@@ -180,14 +180,15 @@
                     >{{ item.check_type }}</span>
                   </div>
                   <label
-                    v-if="!readonly && item.bedside_check"
+                    v-if="!readonly && item.bedside_check?.trim()"
                     class="wr-check-row"
                     :class="{ 'is-done': checkedMap[idx] }"
-                    @click.stop
+                    @click.stop="selectProblem(idx)"
                   >
                     <input
                       v-model="checkedMap[idx]"
                       type="checkbox"
+                      @change="selectProblem(idx)"
                     >
                     <span>{{ item.bedside_check }}</span>
                   </label>
@@ -252,7 +253,15 @@
                     >{{ lab.specimen }}</span>
                   </td>
                   <td class="wr-lab-val">
-                    {{ formatLabNumericChange(lab) }}
+                    <div>{{ formatLabNumericChange(lab) }}</div>
+                    <div
+                      v-if="lab.course_numeric_change && lab.course_numeric_change !== lab.numeric_change && (lab.point_count ?? 0) > 2"
+                      class="wr-lab-course"
+                    >
+                      住院全程：{{ lab.course_numeric_change }}<template v-if="lab.course_clinical_direction">
+                        （{{ lab.course_clinical_direction }}）
+                      </template>
+                    </div>
                   </td>
                   <td>{{ lab.reference_shift || lab.reference || '-' }}</td>
                   <td :class="labDirectionClass(lab)">
@@ -597,13 +606,13 @@
         </div>
 
         <div
-          v-if="!readonly && problems.length"
+          v-if="!readonly && actionableCount > 0"
           class="wr-evidence-progress"
           data-testid="wr-checked-progress"
         >
-          <span>床旁核实 已核 {{ checkedCount }}/{{ problems.length }}</span>
+          <span>床旁核实 已核 {{ checkedCount }}/{{ actionableCount }}</span>
           <div class="wr-evidence-progress__bar">
-            <i :style="{ width: `${(checkedCount / problems.length) * 100}%` }" />
+            <i :style="{ width: `${(checkedCount / actionableCount) * 100}%` }" />
           </div>
         </div>
         <div
@@ -668,6 +677,7 @@ const emit = defineEmits<{
   open: [documentId: string]
   refresh: []
   'change-mode': [mode: AiBriefingMode]
+  'check-progress': [payload: { totalActions: number; checkedActions: number; pendingActions: number }]
 }>()
 
 const modeOptions: { value: AiBriefingMode; label: string; hint: string }[] = [
@@ -1010,7 +1020,26 @@ watch(
   { immediate: true },
 )
 
-const checkedCount = computed(() => problems.value.filter((_, i) => checkedMap[i]).length)
+const actionableIndices = computed<number[]>(() =>
+  problems.value
+    .map((item, idx) => (item.bedside_check?.trim() ? idx : -1))
+    .filter((idx) => idx >= 0),
+)
+const actionableCount = computed(() => actionableIndices.value.length)
+const checkedCount = computed(() => actionableIndices.value.filter((idx) => Boolean(checkedMap[idx])).length)
+const pendingActionCount = computed(() => Math.max(0, actionableCount.value - checkedCount.value))
+
+watch(
+  [actionableCount, checkedCount, pendingActionCount, () => props.readonly],
+  () => {
+    emit('check-progress', {
+      totalActions: props.readonly ? 0 : actionableCount.value,
+      checkedActions: props.readonly ? 0 : checkedCount.value,
+      pendingActions: props.readonly ? 0 : pendingActionCount.value,
+    })
+  },
+  { immediate: true },
+)
 
 function selectProblem(idx: number) {
   selectedProblemIdx.value = idx
@@ -1099,10 +1128,11 @@ function formatLabNumericChange(lab: {
   current: string
   delta: string
   unit: string
+  is_comparable?: boolean
 }): string {
   if (lab.numeric_change) return lab.numeric_change
   const unitPart = lab.unit ? ` ${lab.unit}` : ''
-  const deltaPart = lab.delta ? `（${lab.delta}）` : ''
+  const deltaPart = lab.is_comparable !== false && lab.delta ? `（${lab.delta}）` : ''
   return `${lab.previous} → ${lab.current}${unitPart}${deltaPart}`
 }
 

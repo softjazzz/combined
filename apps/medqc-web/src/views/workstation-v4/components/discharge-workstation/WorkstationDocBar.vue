@@ -46,7 +46,7 @@
         v-else
         class="v2-doc__st"
         data-testid="docbar-ward-round-status"
-      >已接入</span>
+      >{{ wardRoundLoaded ? '已接入' : '待读取' }}</span>
     </button>
 
     <button
@@ -118,12 +118,14 @@ const props = withDefaults(
     activeTab: WorkstationDocTab
     dischargeBadge?: { label: string; tone: 'red' | 'green' | 'blue' | 'neutral' } | null
     wardRoundBadge?: { label: string; tone: 'red' | 'green' | 'blue' | 'neutral' } | null
+    wardRoundLoaded?: boolean
     deadline?: string
     documentCount?: number
   }>(),
   {
     dischargeBadge: null,
     wardRoundBadge: null,
+    wardRoundLoaded: true,
     deadline: '',
     documentCount: 0,
   },

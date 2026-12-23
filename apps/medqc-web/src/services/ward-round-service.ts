@@ -68,6 +68,27 @@ export interface RoundStatusSummary {
   task_count: number
 }
 
+export interface RoundDiagnosesSummary {
+  admission_dx: string
+  discharge_dx: string
+  discharge_dx_locked: boolean
+  admission_dx_count: number
+  discharge_dx_count: number
+  discharge_dx_hidden_for_replay?: boolean
+  mode?: 'live' | 'discharged' | 'replay'
+}
+
+export interface WardRoundWorkstationStatus {
+  caseKey: string
+  loaded: boolean
+  mode?: 'live' | 'discharged' | 'replay'
+  badge: { label: string; tone: 'red' | 'green' | 'blue' | 'neutral' } | null
+  refreshing: boolean
+  coverage: MaterialCoverage | null
+  labTrends: LabTrendsResult | null
+  diagnoses: RoundDiagnosesSummary | null
+}
+
 export interface RoundBrief {
   review?: RoundReview
   mode: 'live' | 'discharged' | 'replay'
@@ -86,6 +107,7 @@ export interface RoundBrief {
   status_summary?: RoundStatusSummary
   lab_trends?: LabTrendsResult
   material_coverage?: MaterialCoverage
+  diagnoses?: RoundDiagnosesSummary
 }
 
 export interface RoundFocus {
@@ -128,6 +150,7 @@ export interface RoundAiLabTrend {
   name: string
   canonical_name?: string
   specimen?: string
+  specimen_status?: string
   previous: string
   current: string
   delta: string
@@ -136,9 +159,16 @@ export interface RoundAiLabTrend {
   reference?: string
   time: string
   document_id: string
+  comparison_basis?: 'previous_to_latest' | 'course'
+  is_comparable?: boolean
+  comparability_blocked_reason?: string
   numeric_change?: string
   reference_shift?: string
   clinical_direction?: string
+  point_count?: number
+  course_numeric_change?: string
+  course_reference_shift?: string
+  course_clinical_direction?: string
   is_abnormal_series?: boolean
   warnings?: string[]
 }

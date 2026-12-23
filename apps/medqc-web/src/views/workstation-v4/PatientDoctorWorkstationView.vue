@@ -84,6 +84,7 @@
       :active-tab="activeTab"
       :discharge-badge="identityState === 'ready' ? dischargeStatus.badge : null"
       :ward-round-badge="identityState === 'ready' ? wardRoundStatus.badge : null"
+      :ward-round-loaded="identityState === 'ready' && wardRoundStatus.loaded"
       :deadline="identityState === 'ready' ? dischargeStatus.deadline : ''"
       :document-count="identityBlocked ? 0 : documents.length"
       @select-tab="handleSelectTab"
@@ -157,7 +158,12 @@
             class="v2-ward-round-rail"
           >
             <PatientFactsRail
+              mode="ward-round"
               :department="authorizedIdentity?.department || ''"
+              :admission-dx-text="wardRoundAdmissionDx"
+              :discharge-dx-text="wardRoundDischargeDx"
+              :discharge-dx-locked="wardRoundDischargeDxLocked"
+              :discharge-dx-empty-text="wardRoundDischargeDxEmptyText"
               :coverage="wardRoundStatus.coverage"
               :loading-coverage="wardRoundStatus.refreshing"
               :can-refresh="!wardRoundStatus.refreshing"
@@ -166,6 +172,7 @@
               :can-insert-trend="false"
               :can-review="false"
               @refresh-cdm="wardRoundRef?.reload?.()"
+              @open-lab-tab="showAllLabTrendsModal = true"
             />
           </div>
           <div class="v2-ward-round-main">
@@ -259,6 +266,98 @@
         </div>
       </template>
     </main>
+
+    <!-- 全部检验趋势查看弹窗（由左栏“查看全部 N 项趋势”触发，统一消费权威公共检验趋势） -->
+    <div
+      v-if="showAllLabTrendsModal && identityState === 'ready' && wardRoundStatus.labTrends?.items?.length"
+      class="v2-lab-modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="全部检验趋势"
+      data-testid="ward-round-all-lab-trends-modal"
+      @click.self="showAllLabTrendsModal = false"
+    >
+      <div class="v2-lab-modal">
+        <header class="v2-lab-modal__head">
+          <div>
+            <h3 class="v2-lab-modal__title">
+              全部检验趋势（{{ wardRoundStatus.labTrends.items.length }} 项）
+            </h3>
+            <p class="v2-lab-modal__sub">
+              统一按（项目归一、标本、单位）严格分序列计算；标本冲突与缺可比条件仅展示原值
+            </p>
+          </div>
+          <button
+            type="button"
+            class="v2-top-btn"
+            data-testid="close-all-lab-trends-btn"
+            @click="showAllLabTrendsModal = false"
+          >
+            关闭
+          </button>
+        </header>
+        <div class="v2-lab-modal__body">
+          <div
+            v-if="wardRoundStatus.labTrends.unmerged_notes?.length"
+            class="v2-lab-modal__notes"
+          >
+            <div
+              v-for="(note, nIdx) in wardRoundStatus.labTrends.unmerged_notes"
+              :key="nIdx"
+            >
+              {{ note }}
+            </div>
+          </div>
+          <table class="v2-lab-modal__table">
+            <thead>
+              <tr>
+                <th>检验项目</th>
+                <th>数值变化</th>
+                <th>参考状态</th>
+                <th>临床方向</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="item in wardRoundStatus.labTrends.items"
+                :key="item.trend_key"
+              >
+                <td>
+                  <strong>{{ item.canonical_name }}</strong>
+                  <span
+                    v-if="item.specimen"
+                    class="v2-lab-modal__spec"
+                    :class="{ 'v2-lab-modal__spec--conflict': item.specimen.includes('冲突') }"
+                  >{{ item.specimen }}</span>
+                  <div
+                    v-if="item.warnings?.length"
+                    class="v2-lab-modal__warn"
+                  >
+                    {{ item.warnings.join('；') }}
+                  </div>
+                </td>
+                <td>{{ item.numeric_change }}</td>
+                <td>{{ item.reference_shift || '-' }}</td>
+                <td :class="modalTrendDirClass(item.clinical_direction)">
+                  {{ item.clinical_direction || '-' }}
+                </td>
+                <td>
+                  <button
+                    v-if="item.source_document_ids?.length"
+                    type="button"
+                    class="v2-top-btn"
+                    @click="openTrendSourceDocument(item.source_document_ids[item.source_document_ids.length - 1])"
+                  >
+                    查看原文
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -272,11 +371,13 @@ import type { PanoramaOpenDocumentPayload } from '@/services/patient-panorama-se
 import type { EditableMedicalRecordDocument } from './customer-sample-validation/types'
 import QCRecordCompareWorkbench from './semantic-rules/components/QCRecordCompareWorkbench.vue'
 import DischargeRecordPanel, { type PanelIdentityStatePayload } from './components/DischargeRecordPanel.vue'
-import WardRoundPanel, { type WardRoundWorkstationStatus } from './components/WardRoundPanel.vue'
+import WardRoundPanel from './components/WardRoundPanel.vue'
 import PatientPanoramaPanel from './components/PatientPanoramaPanel.vue'
 import PatientFactsRail from './components/discharge-workstation/PatientFactsRail.vue'
 import WorkstationDocBar, { type WorkstationDocTab } from './components/discharge-workstation/WorkstationDocBar.vue'
 import type { LabTrendsResult, MaterialCoverage } from '@/services/discharge-records'
+import type { RoundDiagnosesSummary, WardRoundWorkstationStatus } from '@/services/ward-round-service'
+import { buildCaseRecordKey } from './utils/caseRecordKey'
 import {
   buildSanitizedWorkstationQuery,
   hasLegacyPatientQueryParams,
@@ -378,6 +479,7 @@ const initialTab = computed<WorkstationDocTab>(() => {
 const activeTab = ref<WorkstationDocTab>(initialTab.value)
 const wardRoundMounted = ref(initialTab.value === 'ward-round')
 const showWardRoundFacts = ref(true)
+const showAllLabTrendsModal = ref(false)
 const documents = ref<EditableMedicalRecordDocument[]>([])
 const docsLoading = ref(false)
 const dischargeRef = ref<{
@@ -390,23 +492,79 @@ const workbenchRef = ref<{
 } | null>(null)
 const pendingDoc = ref<PanoramaOpenDocumentPayload | null>(null)
 
+const wardRoundCaseKey = computed(() =>
+  buildCaseRecordKey(identity.value.institute_id, identity.value.patient_id, identity.value.visit_id),
+)
+
 const wardRoundStatus = reactive<{
+  loaded: boolean
+  mode?: 'live' | 'discharged' | 'replay'
   badge: { label: string; tone: 'red' | 'green' | 'blue' | 'neutral' } | null
   refreshing: boolean
   coverage: MaterialCoverage | null
   labTrends: LabTrendsResult | null
+  diagnoses: RoundDiagnosesSummary | null
 }>({
+  loaded: false,
+  mode: undefined,
   badge: null,
   refreshing: false,
   coverage: null,
   labTrends: null,
+  diagnoses: null,
 })
 
 function handleWardRoundStatus(payload: WardRoundWorkstationStatus) {
+  if (payload.caseKey && payload.caseKey !== wardRoundCaseKey.value) return
+  wardRoundStatus.loaded = payload.loaded
+  wardRoundStatus.mode = payload.mode
   wardRoundStatus.badge = payload.badge
   wardRoundStatus.refreshing = payload.refreshing
   wardRoundStatus.coverage = payload.coverage
   wardRoundStatus.labTrends = payload.labTrends
+  wardRoundStatus.diagnoses = payload.diagnoses
+}
+
+const wardRoundAdmissionDx = computed(() => {
+  if (wardRoundStatus.diagnoses) return wardRoundStatus.diagnoses.admission_dx || ''
+  if (wardRoundStatus.mode === 'replay') return ''
+  return dischargeStatus.admissionDxText
+})
+
+const wardRoundDischargeDx = computed(() => {
+  // 历史回放严禁提前展示后续出院诊断
+  if (wardRoundStatus.mode === 'replay' || wardRoundStatus.diagnoses?.discharge_dx_hidden_for_replay) return ''
+  if (wardRoundStatus.diagnoses) return wardRoundStatus.diagnoses.discharge_dx || ''
+  if (wardRoundStatus.mode === 'live') return ''
+  return dischargeStatus.dischargeDxText
+})
+
+const wardRoundDischargeDxLocked = computed(() => {
+  if (wardRoundStatus.mode === 'replay' || wardRoundStatus.diagnoses?.discharge_dx_hidden_for_replay) return false
+  if (wardRoundStatus.diagnoses) return Boolean(wardRoundStatus.diagnoses.discharge_dx_locked)
+  return Boolean(dischargeStatus.dischargeDxLocked)
+})
+
+const wardRoundDischargeDxEmptyText = computed(() => {
+  if (wardRoundStatus.mode === 'replay' || wardRoundStatus.diagnoses?.discharge_dx_hidden_for_replay) {
+    return '历史回放不展示截点之后形成的出院诊断'
+  }
+  if (wardRoundStatus.mode === 'live') {
+    return '在院期间尚未形成正式出院诊断'
+  }
+  return '尚未获取结构化出院诊断'
+})
+
+function modalTrendDirClass(dir?: string): string {
+  const text = dir || ''
+  if (text.includes('正常') || text.includes('改善') || text.includes('回落')) return 'v2-lab-modal__dir--good'
+  if (text.includes('加重') || text.includes('持续异常') || text.includes('新发异常')) return 'v2-lab-modal__dir--danger'
+  return ''
+}
+
+function openTrendSourceDocument(documentId: string) {
+  showAllLabTrendsModal.value = false
+  void handleOpenDocument({ documentId })
 }
 
 watch(activeTab, (tab) => {
@@ -418,11 +576,17 @@ const dischargeStatus = reactive<{
   deadline: string
   mode?: 'inpatient' | 'replay'
   refreshing: boolean
+  admissionDxText: string
+  dischargeDxText: string
+  dischargeDxLocked: boolean
 }>({
   badge: null,
   deadline: '',
   mode: undefined,
   refreshing: false,
+  admissionDxText: '',
+  dischargeDxText: '',
+  dischargeDxLocked: false,
 })
 
 const modeLabel = computed(() => {
@@ -463,12 +627,18 @@ function handleDischargeStatus(payload: {
   deadline: string
   mode?: 'inpatient' | 'replay'
   refreshing: boolean
+  admissionDxText?: string
+  dischargeDxText?: string
+  dischargeDxLocked?: boolean
 }) {
   if (payload.caseKey !== caseKey.value) return
   dischargeStatus.badge = payload.badge
   dischargeStatus.deadline = payload.deadline
   dischargeStatus.mode = payload.mode
   dischargeStatus.refreshing = payload.refreshing
+  if (payload.admissionDxText !== undefined) dischargeStatus.admissionDxText = payload.admissionDxText
+  if (payload.dischargeDxText !== undefined) dischargeStatus.dischargeDxText = payload.dischargeDxText
+  if (payload.dischargeDxLocked !== undefined) dischargeStatus.dischargeDxLocked = payload.dischargeDxLocked
 }
 
 async function handleOpenDocument(payload: PanoramaOpenDocumentPayload) {
@@ -526,13 +696,20 @@ watch(
     dischargeStatus.deadline = ''
     dischargeStatus.mode = undefined
     dischargeStatus.refreshing = false
+    dischargeStatus.admissionDxText = ''
+    dischargeStatus.dischargeDxText = ''
+    dischargeStatus.dischargeDxLocked = false
     activeTab.value = initialTab.value
     wardRoundMounted.value = initialTab.value === 'ward-round'
     showWardRoundFacts.value = true
+    showAllLabTrendsModal.value = false
+    wardRoundStatus.loaded = false
+    wardRoundStatus.mode = undefined
     wardRoundStatus.badge = null
     wardRoundStatus.refreshing = false
     wardRoundStatus.coverage = null
     wardRoundStatus.labTrends = null
+    wardRoundStatus.diagnoses = null
     documents.value = []
     pendingDoc.value = null
     if (!hasValidIdentity.value) return
@@ -572,232 +749,4 @@ watch(
 )
 </script>
 
-<style scoped>
-.v2-fullscreen-shell {
-  height: 100vh;
-  width: 100vw;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  background: #f2f3f5;
-  color: #1b1f24;
-  font-family: var(--mq-font-family, "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif);
-}
-.v2-patient-bar {
-  height: 54px;
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  padding: 0 20px;
-  background: #ffffff;
-  border-bottom: 1px solid rgba(17, 24, 39, 0.06);
-  min-width: 0;
-}
-.v2-back-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 5px 10px;
-  border-radius: 7px;
-  border: 1px solid rgba(17, 24, 39, 0.14);
-  background: #ffffff;
-  color: #4a5260;
-  font-size: 13px;
-  font-weight: 500;
-  cursor: pointer;
-  flex-shrink: 0;
-}
-.v2-back-btn:hover {
-  background: #f7f8fa;
-  color: #1b1f24;
-}
-.v2-avatar {
-  width: 32px;
-  height: 32px;
-  border-radius: 50%;
-  background: #eef4ff;
-  color: #1677ff;
-  display: grid;
-  place-items: center;
-  font-weight: 700;
-  font-size: 14px;
-  flex-shrink: 0;
-}
-.v2-who {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
-  min-width: 0;
-  overflow: hidden;
-}
-.v2-who strong {
-  font-size: 15.5px;
-  font-weight: 700;
-  color: #1b1f24;
-  white-space: nowrap;
-}
-.v2-who span {
-  font-size: 13px;
-  color: #4a5260;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.v2-facts {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  margin-left: 8px;
-  font-size: 12.5px;
-  color: #8a93a1;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-.v2-facts b {
-  color: #1b1f24;
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
-}
-.v2-mode-pill {
-  font-size: 11.5px;
-  color: #4a5260;
-  padding: 2px 8px;
-  border-radius: 5px;
-  border: 1px solid rgba(17, 24, 39, 0.1);
-  background: #f7f8fa;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-.v2-patient-bar__right {
-  margin-left: auto;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-}
-.v2-top-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 12px;
-  border-radius: 7px;
-  border: 1px solid rgba(17, 24, 39, 0.14);
-  background: #ffffff;
-  color: #1b1f24;
-  font-size: 13px;
-  font-weight: 500;
-  cursor: pointer;
-}
-.v2-top-btn:hover:not(:disabled) {
-  background: #f7f8fa;
-}
-.v2-top-btn:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
-.v2-top-btn--primary {
-  background: #1677ff;
-  border-color: #1677ff;
-  color: #ffffff;
-}
-.v2-top-btn--primary:hover:not(:disabled) {
-  background: #1064db;
-}
-.v2-main-area {
-  flex: 1 1 0;
-  min-height: 0;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-.v2-pane-fill {
-  flex: 1 1 0;
-  min-height: 0;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-.v2-ward-round-stage {
-  flex: 1 1 0;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  overflow: hidden;
-  background: #f2f3f5;
-}
-.v2-ward-round-rail {
-  flex: none;
-  width: 280px;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-}
-.v2-ward-round-rail > * {
-  flex: 1 1 0;
-  min-height: 0;
-}
-.v2-ward-round-main {
-  flex: 1 1 0;
-  min-width: 0;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 14px 20px 24px;
-}
-.v2-pane-docs {
-  background: #ffffff;
-  padding: 12px 16px;
-}
-.v2-pane-scroll {
-  flex: 1 1 0;
-  min-height: 0;
-  min-width: 0;
-  overflow-y: auto;
-  padding: 16px 24px 28px;
-  background: #f2f3f5;
-}
-.v2-invalid-box {
-  flex: 1;
-  display: grid;
-  place-items: center;
-  padding: 24px;
-}
-.v2-invalid-card {
-  max-width: 440px;
-  padding: 28px 32px;
-  border-radius: 12px;
-  background: #ffffff;
-  box-shadow:
-    0 0 0 1px rgba(17, 24, 39, 0.06),
-    0 6px 18px rgba(17, 24, 39, 0.05);
-  text-align: center;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
-}
-.v2-invalid-card strong {
-  font-size: 16px;
-  color: #1b1f24;
-}
-.v2-invalid-card p {
-  margin: 0;
-  font-size: 13px;
-  color: #4a5260;
-  line-height: 1.65;
-}
-.v2-invalid-actions {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-top: 6px;
-}
-
-@media (max-width: 1200px) {
-  .v2-facts {
-    display: none;
-  }
-}
-</style>
+<style scoped src="./styles/patient-doctor-workstation.css"></style>

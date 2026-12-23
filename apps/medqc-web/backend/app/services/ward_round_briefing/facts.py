@@ -22,7 +22,18 @@ from .model import (
     stamp,
     validate_source_times,
 )
-from .sources import COURSES, LABELS, ORDERS, REPORTS, Event, Row, first, parse_time, visible_order_status
+from .sources import (
+    COURSES,
+    LABELS,
+    ORDERS,
+    REPORTS,
+    Event,
+    Row,
+    first,
+    is_row_inactive,
+    parse_time,
+    visible_order_status,
+)
 
 _ABNORMAL = ABNORMAL_FLAGS
 _POSITIVE = re.compile(r"(?<![未非无])阳性|(?<![未无不])(?:检出|查见|发现)|^\+{1,4}$")
@@ -355,20 +366,63 @@ def changes(
     return sorted(facts, key=_sort_key)
 
 
-def lab_masters(rows: list[Row], end: datetime, replay: bool) -> dict[str, Row]:
-    masters: dict[str, Row] = {}
+def visible_lab_master_rows(rows: list[Row], end: datetime, replay: bool) -> list[Row]:
+    """严格按截点过滤检验申请主表，只返回当时合法可见的具体行（回放严禁透出后续修订）。"""
+    visible: list[Row] = []
     for row in rows:
-        key = first(row, "test_id")
+        if is_row_inactive(row):
+            continue
+        key = first(row, "test_id", "report_no")
+        if not key:
+            continue
         request = parse_time(row.get("request_datetime"))
-        if not key or (request and (request > end or (replay and request == end))):
+        if row.get("request_datetime") and request is None:
+            continue
+        if request and (request > end or (replay and request == end)):
+            continue
+        non_replay_vis_fields = ("submit_datetime", "submit_time", "review_datetime", "available_at")
+        non_replay_times = [parse_time(row[k]) for k in non_replay_vis_fields if row.get(k)]
+        if any(t is None or (t >= end if replay else t > end) for t in non_replay_times):
             continue
         if replay:
-            times = [
-                parse_time(row[k])
-                for k in ("update_time", "last_modified_datetime", "request_datetime")
-                if row.get(k)
-            ]
-            if not row.get("update_time") or any(t is None or t >= end for t in times):
+            replay_fields = ("update_time", "last_modified_datetime", "create_time", "request_datetime")
+            replay_times = [parse_time(row[k]) for k in replay_fields if row.get(k)]
+            has_replay_vis = any(
+                row.get(k)
+                for k in ("update_time", "last_modified_datetime", "available_at", "submit_datetime", "submit_time", "review_datetime")
+            )
+            if not has_replay_vis or any(t is None or t >= end for t in replay_times):
                 continue
-        masters[key] = {} if key in masters else row
+        visible.append(row)
+    return visible
+
+
+def lab_masters_from_rows(visible_rows: list[Row]) -> dict[str, Row]:
+    """基于已过滤主表行确定性构建 test_id -> master 映射；同号多行存在不同标本时不按顺序猜测。"""
+    grouped: dict[str, list[Row]] = {}
+    for row in visible_rows:
+        key = first(row, "test_id", "report_no")
+        if key:
+            grouped.setdefault(key, []).append(row)
+    masters: dict[str, Row] = {}
+    for key, items in grouped.items():
+        if len(items) == 1:
+            masters[key] = items[0]
+        else:
+            specimens = {first(r, "specimen", "specimen_name", "sample_type", "sample_name") for r in items}
+            specimens.discard("")
+            if len(specimens) > 1:
+                masters[key] = {}
+            else:
+                masters[key] = sorted(
+                    items,
+                    key=lambda r: (
+                        first(r, "update_time", "last_modified_datetime", "request_datetime"),
+                        first(r, "labtest_subject", "specimen", "specimen_name"),
+                    ),
+                )[-1]
     return masters
+
+
+def lab_masters(rows: list[Row], end: datetime, replay: bool) -> dict[str, Row]:
+    return lab_masters_from_rows(visible_lab_master_rows(rows, end, replay))

@@ -209,6 +209,8 @@ def render_brief(ctx: BriefContext) -> Row:
         data["lab_trends"] = dict(ctx.lab_trends)
     if ctx.material_coverage:
         data["material_coverage"] = dict(ctx.material_coverage)
+    if ctx.diagnoses:
+        data["diagnoses"] = dict(ctx.diagnoses)
     if ctx.replay_conflicts:
         data["replay_conflicts"] = [dict(c) for c in ctx.replay_conflicts]
     return data

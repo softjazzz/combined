@@ -27,7 +27,7 @@ BEDSIDE_ONLY = {
 LABELS = {
     **BEDSIDE_ONLY,
     "inpat_registration": "住院登记", "admission_record": "入院记录",
-    "discharge_record": "出院记录", "mr": "病案首页",
+    "discharge_record": "出院记录", "mr": "病案首页", "diagnosis": "诊断记录",
     "senior_course_record": "上级查房", "daily_course_record": "日常病程",
     "consultation_record": "会诊", "nursing_record": "护理记录",
     "crisis_value_record": "危急值", "rescue_record": "抢救记录",
@@ -44,24 +44,43 @@ def hospital_now() -> datetime:
     return datetime.now(timezone(timedelta(hours=8))).replace(tzinfo=None, microsecond=0)
 
 
-def load_rows(case: Case) -> tuple[dict[str, list[Row]], list[str]]:
+def load_rows_with_status(case: Case) -> tuple[dict[str, list[Row]], list[str], dict[str, dict[str, Any]]]:
+    """读取单病例多源表并输出结构化源表状态（供 coverage 直接消费，禁止反向解析中文文案）。"""
     coordinates = dict(zip(("institute_id", "patient_id", "visit_id"), case))
     schema = material_source_schema(default_schema=assembly._default_source_schema(), **coordinates)
     snapshot = assembly._build_material_snapshot(
         **coordinates, source_schema=schema, table_limits={k: n + 1 for k, n in LIMITS.items()},
     )
-    rows, gaps = {}, []
+    rows, gaps, table_statuses = {}, [], {}
     for key, limit in LIMITS.items():
         raw = snapshot.rows_by_table.get(key, [])
-        if key in snapshot.errors_by_table or any(
+        err = snapshot.errors_by_table.get(key)
+        coord_mismatch = any(
             any(str(row.get(field) or "").strip() != value for field, value in coordinates.items())
             for row in raw
-        ):
+        )
+        if err is not None or coord_mismatch:
             gaps.append(f"{LABELS[key]}读取受限")
+            err_text = str(err or "").lower()
+            if err is not None and any(tok in err_text for tok in ("permission", "unauthorized", "forbidden", "privilege")):
+                table_statuses[key] = {"status": "unauthorized", "reason": "permission_denied"}
+            elif err is not None and any(tok in err_text for tok in ("undefinedtable", "does not exist", "no such table")):
+                table_statuses[key] = {"status": "not_integrated", "reason": "table_unavailable"}
+            else:
+                table_statuses[key] = {
+                    "status": "query_failed",
+                    "reason": "coordinate_mismatch" if coord_mismatch else "query_error",
+                }
             continue
         if len(raw) > limit:
             gaps.append(f"{LABELS[key]}仅读取部分记录")
         rows[key] = raw[:limit]
+        table_statuses[key] = {"status": "ok", "count": len(rows[key])}
+    return rows, gaps, table_statuses
+
+
+def load_rows(case: Case) -> tuple[dict[str, list[Row]], list[str]]:
+    rows, gaps, _ = load_rows_with_status(case)
     return rows, gaps
 
 
@@ -102,7 +121,63 @@ class Event:
         )
 
 
-_INACTIVE = {"已撤销", "撤销", "作废", "已作废", "取消", "已取消", "草稿", "未审核", "未发布"}
+_INACTIVE = {
+    "已撤销", "撤销", "作废", "已作废", "作废报告", "作废重发", "取消", "已取消",
+    "草稿", "未审核", "待审核", "未发布", "未复核", "退回", "已退回",
+    "删除", "已删除", "无效", "旧版", "已替代",
+    "invalid", "void", "cancelled", "canceled", "draft", "unaudited",
+    "unverified", "deleted", "revoked", "superseded",
+}
+_TRUE_STRINGS = frozenset({"1", "true", "yes", "y", "是"})
+_VISIBILITY_BASE_FIELDS = (
+    "submit_datetime", "submit_time", "physician_sign_datetime",
+    "nurse_sign_datetime", "seniorphy_sign_datetime", "review_datetime", "available_at",
+)
+_REPLAY_VISIBILITY_REQUIRED_FIELDS = (
+    "available_at", "submit_datetime", "submit_time", "review_datetime",
+    "update_time", "last_modified_datetime", "physician_sign_datetime",
+    "nurse_sign_datetime", "seniorphy_sign_datetime",
+)
+
+
+def is_row_inactive(row: Row) -> bool:
+    """统一排除已删除、作废、被替代、未审核或无效记录。"""
+    if row.get("is_valid") is False or row.get("valid") is False:
+        return True
+    if row.get("material_selected") is False or row.get("material_rule_usable") is False:
+        return True
+    for flag_key in ("is_deleted", "deleted", "is_superseded", "superseded", "is_void"):
+        val = row.get(flag_key)
+        if val is True or str(val or "").strip().lower() in _TRUE_STRINGS:
+            return True
+    for field in ("report_status", "exam_result_status", "document_status", "audit_status", "review_status", "status"):
+        val = first(row, field)
+        if val and (val in _INACTIVE or val.lower() in _INACTIVE):
+            return True
+    return False
+
+
+def record_event_and_visible_time(
+    row: Row,
+    *,
+    event_fields: tuple[str, ...],
+    replay: bool,
+) -> tuple[datetime | None, datetime | None]:
+    """区分记录/事件时间与提交/审核/修订可见时间，回放严格要求存在可靠可见时间。"""
+    event_time = parse_time(first(row, *event_fields))
+    vis_fields = list(_VISIBILITY_BASE_FIELDS)
+    if replay:
+        vis_fields.extend(("last_modified_datetime", "update_time", "create_time"))
+    parsed_vis: list[datetime | None] = [parse_time(row[k]) for k in vis_fields if row.get(k)]
+    if replay:
+        if None in parsed_vis or not any(row.get(k) for k in _REPLAY_VISIBILITY_REQUIRED_FIELDS):
+            return None, None
+    valid_vis = [dt for dt in parsed_vis if dt is not None]
+    candidates = ([event_time] if event_time is not None else []) + valid_vis
+    if not candidates:
+        return None, None
+    visible = max(candidates)
+    return event_time or visible, visible
 _POST_ORDER_STATUS = {
     "执行", "已执行", "执行中", "完成", "已完成",
     "停止", "已停止", "停用", "已停用", "终止", "已终止",
@@ -156,10 +231,10 @@ def _event_sort_key(event: Event) -> tuple:
 def collect_events(rows: dict[str, list[Row]], gaps: list[str], *, replay: bool) -> list[Event]:
     events = []
     for table, items in rows.items():
-        if table not in LABELS or table in ("inpat_registration", "admission_record", "discharge_record", "mr", "labtest_master"):
+        if table not in LABELS or table in ("inpat_registration", "admission_record", "discharge_record", "mr", "diagnosis", "labtest_master"):
             continue
         for row in items:
-            if any(first(row, field) in _INACTIVE for field in ("report_status", "exam_result_status", "document_status")):
+            if is_row_inactive(row):
                 continue
             if table in REPORTS:
                 raw = first(row, "report_time", "report_datetime")

@@ -196,6 +196,7 @@ class BriefContext:
     replay_conflicts: tuple[dict[str, str], ...] = ()
     lab_trends: Mapping[str, Any] = field(default_factory=dict)
     material_coverage: Mapping[str, Any] = field(default_factory=dict)
+    diagnoses: Mapping[str, Any] = field(default_factory=dict)
 
 
 def all_sources(item: Fact | FocusEntry) -> tuple[SourceRef, ...]:

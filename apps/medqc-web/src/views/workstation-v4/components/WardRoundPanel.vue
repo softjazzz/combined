@@ -206,7 +206,7 @@
                   <td>{{ src.label }}</td>
                   <td>
                     <span
-                      class="wr-tag"
+                      class="mq-status wr-tag"
                       :class="coverageStatusClass(src.status)"
                     >{{ src.status_label }}<template v-if="src.status === 'available' && src.count > 0">（{{ src.count }}）</template></span>
                   </td>
@@ -276,6 +276,7 @@
         @open="open"
         @refresh="reloadAiBriefing(true)"
         @change-mode="setAiMode"
+        @check-progress="handleBedsideCheckProgress"
       />
 
       <details
@@ -559,20 +560,15 @@ import {
   type RoundBrief,
   type RoundFocus,
   type RoundWindow,
+  type WardRoundWorkstationStatus,
 } from '@/services/ward-round-service'
-import type { LabTrendsResult, MaterialCoverage } from '@/services/discharge-records'
 import type { PanoramaOpenDocumentPayload } from '@/services/patient-panorama-service'
 import { buildCaseRecordKey } from '../utils/caseRecordKey'
 import RoundSources from './WardRoundSources.vue'
 import WardRoundAiBriefing from './WardRoundAiBriefing.vue'
 import WardRoundTopics from './WardRoundTopics.vue'
 
-export interface WardRoundWorkstationStatus {
-  badge: { label: string; tone: 'red' | 'green' | 'blue' | 'neutral' } | null
-  refreshing: boolean
-  coverage: MaterialCoverage | null
-  labTrends: LabTrendsResult | null
-}
+export type { WardRoundWorkstationStatus }
 
 const props = defineProps<{
   visitId?: string
@@ -675,8 +671,30 @@ function triggerHisLiveSyncNotice() {
     '从院内系统更新（待现场同步验证，当前仅模拟状态；当前已展示 CDM 最近读取快照）'
 }
 
+const caseKey = computed(() =>
+  buildCaseRecordKey(props.instituteId, props.patientId, props.visitId),
+)
+
 function activeScopeKey(): string {
   return `${caseKey.value}::${windowKey.value}::${target.value}`
+}
+
+const bedsideCheckProgress = ref<{
+  totalActions: number
+  checkedActions: number
+  pendingActions: number
+}>({
+  totalActions: 0,
+  checkedActions: 0,
+  pendingActions: 0,
+})
+
+function handleBedsideCheckProgress(payload: {
+  totalActions: number
+  checkedActions: number
+  pendingActions: number
+}) {
+  bedsideCheckProgress.value = { ...payload }
 }
 
 const workstationBadge = computed<{ label: string; tone: 'red' | 'green' | 'blue' | 'neutral' } | null>(() => {
@@ -686,6 +704,12 @@ const workstationBadge = computed<{ label: string; tone: 'red' | 'green' | 'blue
   if (critCount > 0) return { label: `危急 ${critCount}`, tone: 'red' }
   const ai = aiBriefing.value
   if (ai?.status === 'ready') {
+    if (b.mode === 'live' && bedsideCheckProgress.value.totalActions > 0) {
+      if (bedsideCheckProgress.value.pendingActions > 0) {
+        return { label: `待核 ${bedsideCheckProgress.value.pendingActions}`, tone: 'blue' }
+      }
+      return { label: '已核清', tone: 'green' }
+    }
     const probCount = (ai.clinical_problems?.length ?? 0) || (ai.round_focus?.length ?? 0)
     if (probCount > 0) return { label: `${probCount} 个问题`, tone: 'blue' }
   }
@@ -696,13 +720,17 @@ const workstationBadge = computed<{ label: string; tone: 'red' | 'green' | 'blue
 })
 
 watch(
-  [workstationBadge, loading, brief],
+  [caseKey, workstationBadge, loading, brief],
   () => {
     emit('status-change', {
+      caseKey: caseKey.value,
+      loaded: Boolean(brief.value),
+      mode: brief.value?.mode,
       badge: workstationBadge.value,
       refreshing: loading.value,
       coverage: brief.value?.material_coverage ?? null,
       labTrends: brief.value?.lab_trends ?? null,
+      diagnoses: brief.value?.diagnoses ?? null,
     })
   },
   { immediate: true },
@@ -796,6 +824,7 @@ async function load() {
   focus.value = undefined
   aiBriefing.value = undefined
   aiLoading.value = false
+  bedsideCheckProgress.value = { totalActions: 0, checkedActions: 0, pendingActions: 0 }
   rawUserToggled.value = null
   gapsOpen.value = false
   kind.value = ''
@@ -846,9 +875,6 @@ async function load() {
 watch(kind, () => {
   limit.value = 8
 })
-const caseKey = computed(() =>
-  buildCaseRecordKey(props.instituteId, props.patientId, props.visitId),
-)
 watch(
   caseKey,
   () => {

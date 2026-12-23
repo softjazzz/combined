@@ -27,7 +27,7 @@ from ..patient_panorama_cache import PatientPanoramaCache, build_panorama_cache_
 from .model import CORE_LAB_METRICS, BriefContext, Fact, stamp
 from .ranker import filter_clinical_orders
 from .render import render_fact_text, render_source
-from .sources import Row, hospital_now
+from .sources import Row, hospital_now, parse_time
 
 logger = logging.getLogger(__name__)
 
@@ -487,9 +487,11 @@ def _format_decimal_delta(prev_num: Any, curr_num: Any, *, blocked: bool) -> str
 
 def extract_lab_trends(ctx: BriefContext) -> list[Row]:
     """确定性提取窗口内具备前后可比数值的结构化检验变化表（零模型，统一消费公共 clinical_lab_trends）。"""
-    unified_items = ctx.lab_trends.get("items") if isinstance(ctx.lab_trends, Mapping) else None
-    if isinstance(unified_items, list) and unified_items:
-        start_iso = stamp(ctx.start)
+    has_unified = isinstance(ctx.lab_trends, Mapping) and "items" in ctx.lab_trends
+    if has_unified:
+        unified_items = ctx.lab_trends.get("items")
+        if not isinstance(unified_items, list):
+            return []
         rows: list[Row] = []
         for item in unified_items:
             if not isinstance(item, Mapping):
@@ -500,39 +502,61 @@ def extract_lab_trends(ctx: BriefContext) -> list[Row]:
             latest = points[-1]
             prev = points[-2]
             latest_time = str(latest.get("time") or "")
-            if latest_time and latest_time < start_iso:
+            latest_dt = parse_time(latest_time)
+            if latest_dt is None or latest_dt < ctx.start:
                 continue
             warnings = list(item.get("warnings") or ())
-            blocked_delta = any("严禁计算" in w or "冲突结果" in w for w in warnings)
-            delta = _format_decimal_delta(prev.get("value_num"), latest.get("value_num"), blocked=blocked_delta)
+            latest_comp = item.get("latest_comparison") if isinstance(item.get("latest_comparison"), Mapping) else None
+            if latest_comp is not None:
+                is_comparable = bool(latest_comp.get("is_comparable"))
+                blocked_reason = str(latest_comp.get("blocked_reason") or "")
+                delta = str(latest_comp.get("delta") or "") if is_comparable else ""
+                numeric_change = str(latest_comp.get("numeric_change") or "")
+                reference_shift = str(latest_comp.get("reference_shift") or "")
+                clinical_direction = str(latest_comp.get("clinical_direction") or "")
+            else:
+                # 仅兼容未携带 latest_comparison 的极简外部结构，仍依据结构化布尔标志而非中文文案判断
+                is_comparable = bool(item.get("is_comparable", False))
+                blocked_reason = str(item.get("comparability_blocked_reason") or "")
+                delta = _format_decimal_delta(prev.get("value_num"), latest.get("value_num"), blocked=not is_comparable)
+                numeric_change = str(item.get("numeric_change") or "")
+                reference_shift = str(item.get("reference_shift") or "")
+                clinical_direction = str(item.get("clinical_direction") or "")
             canonical_name = str(item.get("canonical_name") or "")
-            rows.append(
-                {
-                    "trend_key": str(item.get("trend_key") or ""),
-                    "name": _short_item_label(canonical_name, max_len=16) or canonical_name,
-                    "canonical_name": canonical_name,
-                    "specimen": str(item.get("specimen") or ""),
-                    "previous": str(prev.get("value_raw") or ""),
-                    "current": str(latest.get("value_raw") or ""),
-                    "delta": delta,
-                    "unit": str(item.get("unit") or ""),
-                    "flag": str(latest.get("abnormal_indicator") or ""),
-                    "reference": str(latest.get("reference_range") or ""),
-                    "time": latest_time,
-                    "document_id": str(latest.get("document_id") or ""),
-                    "numeric_change": str(item.get("numeric_change") or ""),
-                    "reference_shift": str(item.get("reference_shift") or ""),
-                    "clinical_direction": str(item.get("clinical_direction") or ""),
-                    "is_abnormal_series": bool(item.get("is_abnormal_series")),
-                    "warnings": warnings,
-                }
-            )
+            row_entry: Row = {
+                "trend_key": str(item.get("trend_key") or ""),
+                "name": _short_item_label(canonical_name, max_len=16) or canonical_name,
+                "canonical_name": canonical_name,
+                "specimen": str(item.get("specimen") or ""),
+                "specimen_status": str(item.get("specimen_status") or ""),
+                "previous": str(prev.get("value_raw") or ""),
+                "current": str(latest.get("value_raw") or ""),
+                "delta": delta,
+                "unit": str(item.get("unit") or ""),
+                "flag": str(latest.get("abnormal_indicator") or ""),
+                "reference": str(latest.get("reference_range") or ""),
+                "time": latest_time,
+                "document_id": str(latest.get("document_id") or ""),
+                "comparison_basis": "previous_to_latest",
+                "is_comparable": is_comparable,
+                "comparability_blocked_reason": blocked_reason,
+                "numeric_change": numeric_change,
+                "reference_shift": reference_shift,
+                "clinical_direction": clinical_direction,
+                "point_count": len(points),
+                "course_numeric_change": str(item.get("numeric_change") or ""),
+                "course_reference_shift": str(item.get("reference_shift") or ""),
+                "course_clinical_direction": str(item.get("clinical_direction") or ""),
+                "is_abnormal_series": bool(item.get("is_abnormal_series")),
+                "warnings": warnings,
+            }
+            rows.append(row_entry)
             if len(rows) >= 8:
                 break
-        if rows:
-            return rows
+        # 公共计算器已执行时绝不回退旧 facts 重建（防止被排除的作废/删除记录重新进入趋势）
+        return rows
 
-    # 兜底：供直接构造最小 BriefContext（未填充 lab_trends）的单元测试兼容。
+    # 兜底：仅用于直接构造最小 BriefContext（未运行公共计算器、lab_trends 为空字典）的单元测试兼容。
     comparable = [
         fact
         for fact in ctx.facts
