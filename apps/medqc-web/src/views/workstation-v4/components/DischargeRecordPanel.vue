@@ -1,10 +1,5 @@
 <template>
-  <section
-    class="discharge"
-    aria-label="出院记录起草"
-    @copy="guardCopy"
-    @cut="guardCopy"
-  >
+  <section class="discharge" aria-label="出院记录起草" @copy="guardCopy" @cut="guardCopy">
     <Alert
       v-if="error"
       type="error"
@@ -35,10 +30,13 @@
         <span class="mq-status mq-status--danger">须核对后方可自检与审核</span>
       </div>
       <p class="material-mismatch-banner__desc">
-        暂存草稿对应材料版本 <code>{{ restoredMaterialMismatch.savedVersion.slice(0, 12) }}</code>，当前病历材料版本为
-        <code>{{ restoredMaterialMismatch.currentVersion.slice(0, 12) }}</code>。原自检、审核与带药确认已全部失效；在完成下方版本核对前，禁止自检及审核导出。
+        暂存草稿对应材料版本 <code>{{ restoredMaterialMismatch.savedVersion.slice(0, 12) }}</code
+        >，当前病历材料版本为 <code>{{ restoredMaterialMismatch.currentVersion.slice(0, 12) }}</code
+        >。原自检、审核与带药确认已全部失效；在完成下方版本核对前，禁止自检及审核导出。
         <template v-if="restoredMaterialMismatch.affectedFields.length">
-          受影响字段：{{ restoredMaterialMismatch.affectedFields.map((k) => SECTION_TITLES[k] || k).join('、') }}。
+          受影响字段：{{
+            restoredMaterialMismatch.affectedFields.map((k) => SECTION_TITLES[k] || k).join('、')
+          }}。
         </template>
       </p>
       <div
@@ -52,15 +50,21 @@
           class="conflict-diff-item mq-soft"
           :data-testid="`material-mismatch-diff-${diff.key}`"
         >
-          <strong>{{ diff.title }}（{{ diff.locked ? '当前已锁定权威来源' : '结构化来源变化' }}）</strong>
+          <strong
+            >{{ diff.title }}（{{ diff.locked ? '当前已锁定权威来源' : '结构化来源变化' }}）</strong
+          >
           <div class="conflict-diff-grid">
             <div class="conflict-diff-col">
               <span class="mq-status mq-status--info">已恢复旧稿内容</span>
-              <p class="text">{{ diff.saved_text || '（空）' }}</p>
+              <p class="text">
+                {{ diff.saved_text || '（空）' }}
+              </p>
             </div>
             <div class="conflict-diff-col">
               <span class="mq-status mq-status--warning">当前权威材料内容</span>
-              <p class="text">{{ diff.current_text || '（空）' }}</p>
+              <p class="text">
+                {{ diff.current_text || '（空）' }}
+              </p>
             </div>
           </div>
         </div>
@@ -85,11 +89,7 @@
       </div>
     </section>
 
-    <div
-      v-if="identityConflictError"
-      class="bootstrap-state"
-      data-testid="identity-conflict-block"
-    >
+    <div v-if="identityConflictError" class="bootstrap-state" data-testid="identity-conflict-block">
       <div class="empty-card">
         <strong class="empty-title">患者身份核验冲突，已停止展示与操作</strong>
         <p class="empty-desc">
@@ -116,9 +116,7 @@
         <template v-if="bootstrapping || busy">
           <Spin />
           <strong class="empty-title">正在装配病历诊断、处方与暂存草稿…</strong>
-          <p class="empty-desc">
-            自动核对当前住院材料并检查本人暂存记录，不触发模型调用。
-          </p>
+          <p class="empty-desc">自动核对当前住院材料并检查本人暂存记录，不触发模型调用。</p>
         </template>
         <template v-else>
           <strong class="empty-title">病历工作台加载失败</strong>
@@ -135,22 +133,19 @@
             </Button>
           </div>
         </template>
-        <p
-          class="empty-footnote"
-          data-testid="draft-persistence-notice"
-        >
-          AI 辅助生成，仅供参考，须经主管医师审核确认。草稿按本人及本次住院隔离自动暂存至本机服务端运行期草稿库，关闭窗口后可恢复；重新生成、审核通过后重新编辑或切换账号时按版本规则更新，暂存不替代正式病历提交。
+        <p class="empty-footnote" data-testid="draft-persistence-notice">
+          AI
+          辅助生成，仅供参考，须经主管医师审核确认。草稿按本人及本次住院隔离自动暂存至本机服务端运行期草稿库，关闭窗口后可恢复；重新生成、审核通过后重新编辑或切换账号时按版本规则更新，暂存不替代正式病历提交。
         </p>
       </div>
     </div>
 
-    <div
-      v-else-if="!draft"
-      class="empty"
-    >
+    <div v-else-if="!draft" class="empty">
       <div class="empty-card">
         <Spin v-if="busy" />
-        <strong class="empty-title">{{ busy ? '正在核对登记、文书和出院处方…' : '生成出院记录' }}</strong>
+        <strong class="empty-title">{{
+          busy ? '正在核对登记、文书和出院处方…' : '生成出院记录'
+        }}</strong>
         <p class="empty-desc">
           根据本次住院期间的病历材料起草出院记录，生成后可编辑正文、查看原文依据并逐项核对。自动排除原出院记录，死亡及特殊模板请另行书写。
         </p>
@@ -186,38 +181,25 @@
           <div class="empty-settings__body">
             <label class="model-choice">
               起草模型
-              <select
-                v-model="model"
-                :disabled="busy"
-              >
-                <option
-                  v-for="item in modelOptions"
-                  :key="item.value"
-                  :value="item.value"
-                >
+              <select v-model="model" :disabled="busy">
+                <option v-for="item in modelOptions" :key="item.value" :value="item.value">
                   {{ item.label }}
                 </option>
               </select>
             </label>
-            <span
-              class="notice"
-              data-testid="model-pipeline-notice"
-            >采用脱敏完整病历一次成文，诊断、日期、带药由本地装配，出院医嘱与专项事件由独立质控核验。</span>
+            <span class="notice" data-testid="model-pipeline-notice"
+              >采用脱敏完整病历一次成文，诊断、日期、带药由本地装配，出院医嘱与专项事件由独立质控核验。</span
+            >
           </div>
         </details>
-        <p
-          class="empty-footnote"
-          data-testid="draft-persistence-notice"
-        >
-          AI 辅助生成，仅供参考，须经主管医师审核确认。草稿按本人及本次住院隔离自动暂存至本机服务端运行期草稿库，关闭窗口后可恢复；重新生成、审核通过后重新编辑或切换账号时按版本规则更新，暂存不替代正式病历提交。
+        <p class="empty-footnote" data-testid="draft-persistence-notice">
+          AI
+          辅助生成，仅供参考，须经主管医师审核确认。草稿按本人及本次住院隔离自动暂存至本机服务端运行期草稿库，关闭窗口后可恢复；重新生成、审核通过后重新编辑或切换账号时按版本规则更新，暂存不替代正式病历提交。
         </p>
       </div>
     </div>
 
-    <div
-      v-else
-      class="workspace v2-stage"
-    >
+    <div v-else class="workspace v2-stage">
       <!-- 左栏：常驻患者资料（诊断、7类资料与刷新、检验趋势、医生补充） -->
       <PatientFactsRail
         :admission-dx-text="values.admission_dx || admissionField?.text || ''"
@@ -245,15 +227,13 @@
       <section class="v2-center">
         <header class="toolbar v2-toolbar">
           <div class="v2-toolbar__left">
-            <span
-              v-if="showPrepareSheet"
-              class="v2-save-txt"
-            >尚未起草 · 确认下方信息后开始</span>
+            <span v-if="showPrepareSheet" class="v2-save-txt">尚未起草 · 确认下方信息后开始</span>
             <template v-else>
               <span
                 class="v2-save-dot"
                 :class="{
-                  'is-dirty': isDraftDirty || autoSaveStatus === 'dirty' || autoSaveStatus === 'saving',
+                  'is-dirty':
+                    isDraftDirty || autoSaveStatus === 'dirty' || autoSaveStatus === 'saving',
                   'is-err': conflictPending || autoSaveStatus === 'error',
                 }"
               />
@@ -261,25 +241,16 @@
                 v-if="draft.can_review && autoSaveBadge"
                 class="v2-save-txt"
                 data-testid="autosave-status-badge"
-              >{{ autoSaveBadge.label }}</span>
-              <span
-                v-else-if="canExportReviewed"
-                class="v2-save-txt"
-              >已审核（非电子签名）</span>
-              <span
-                v-else-if="!draft.can_review"
-                class="v2-save-txt"
-              >只读预览 · 由主管医生审核导出</span>
-              <span
-                v-else
-                class="v2-save-txt"
-              >已加载病历草稿</span>
+                >{{ autoSaveBadge.label }}</span
+              >
+              <span v-else-if="canExportReviewed" class="v2-save-txt">已审核（非电子签名）</span>
+              <span v-else-if="!draft.can_review" class="v2-save-txt"
+                >只读预览 · 由主管医生审核导出</span
+              >
+              <span v-else class="v2-save-txt">已加载病历草稿</span>
             </template>
 
-            <span
-              :class="['mq-status', workflowStageBadge.cls]"
-              data-testid="workflow-stage-badge"
-            >
+            <span :class="['mq-status', workflowStageBadge.cls]" data-testid="workflow-stage-badge">
               {{ workflowStageBadge.label }}
             </span>
 
@@ -341,11 +312,7 @@
               撤销（{{ undoStack.length }}）
             </Button>
             <template v-if="canExportReviewed && output">
-              <Button
-                size="small"
-                data-testid="copy-full-text-btn"
-                @click="copyText"
-              >
+              <Button size="small" data-testid="copy-full-text-btn" @click="copyText">
                 复制纯文本
               </Button>
               <Button
@@ -374,10 +341,7 @@
           </div>
         </header>
 
-        <div
-          ref="paper"
-          class="v2-desk"
-        >
+        <div ref="paper" class="v2-desk">
           <article class="paper v2-a4">
             <PrepareSheet
               v-if="showPrepareSheet"
@@ -480,26 +444,17 @@
             </div>
           </div>
         </div>
-        <div
-          ref="sidebar"
-          class="review-body"
-        >
-          <div
-            v-if="showPrepareSheet && view === 'check'"
-            class="v2-prep-rail-empty"
-          >
-            起草后自动检查。<br>每次修改都会立即重检，处理完必须修正项后即可审核。
+        <div ref="sidebar" class="review-body">
+          <div v-if="showPrepareSheet && view === 'check'" class="v2-prep-rail-empty">
+            起草后自动检查。<br />每次修改都会立即重检，处理完必须修正项后即可审核。
           </div>
-          <div
-            v-else-if="view === 'check'"
-            class="checks"
-          >
-            <div
-              v-if="canExportReviewed"
-              class="v2-done-card"
-            >
+          <div v-else-if="view === 'check'" class="checks">
+            <div v-if="canExportReviewed" class="v2-done-card">
               <b>✓ 已审核完成</b>
-              <span>修订 #{{ serverDraftRevision }} · 导出内容与审核版本一致；再次编辑会使审核失效。</span>
+              <span
+                >修订 #{{ serverDraftRevision }} ·
+                导出内容与审核版本一致；再次编辑会使审核失效。</span
+              >
             </div>
 
             <div class="check-overview">
@@ -507,7 +462,10 @@
                 <h3>{{ canExportReviewed ? '已审核' : '审核前核对' }}</h3>
                 <span
                   v-if="!canExportReviewed"
-                  :class="['mq-status', pendingSummaryCount ? 'mq-status--warning' : 'mq-status--success']"
+                  :class="[
+                    'mq-status',
+                    pendingSummaryCount ? 'mq-status--warning' : 'mq-status--success',
+                  ]"
                   data-testid="pending-summary-badge"
                 >
                   {{ pendingSummaryCount ? `待处理 ${pendingSummaryCount} 项` : '待处理项已清零' }}
@@ -532,25 +490,13 @@
               <span>{{ medicationImpactNotice }}</span>
             </div>
 
-            <div
-              v-if="editResetNotice"
-              class="advice-notice"
-              data-testid="edit-reset-notice"
-            >
+            <div v-if="editResetNotice" class="advice-notice" data-testid="edit-reset-notice">
               <span>正文已修改，原自检与带药确认已重置，请重新核对并运行自检。</span>
             </div>
 
-            <div
-              v-if="problems.length"
-              ref="problemList"
-              role="alert"
-              class="problem"
-            >
+            <div v-if="problems.length" ref="problemList" role="alert" class="problem">
               <strong>必须修正（处理后才能审核）</strong>
-              <p
-                v-for="item in problems"
-                :key="item"
-              >
+              <p v-for="item in problems" :key="item">
                 {{ item }}
               </p>
             </div>
@@ -562,11 +508,7 @@
               data-testid="pending-diagnosis-notice"
             >
               在院拟稿 · 出院诊断待核定，请核对病程依据并填写后再审核。
-              <button
-                type="button"
-                class="link-btn"
-                @click="locateSectionKey('discharge_dx')"
-              >
+              <button type="button" class="link-btn" @click="locateSectionKey('discharge_dx')">
                 去填写
               </button>
             </p>
@@ -592,11 +534,19 @@
               class="review-item review-item--priority"
             >
               <div class="section-head">
-                <strong>请逐项确认 · {{ acknowledged.length }}/{{ Object.keys(checked.tasks).length }}</strong>
+                <strong
+                  >请逐项确认 · {{ acknowledged.length }}/{{
+                    Object.keys(checked.tasks).length
+                  }}</strong
+                >
                 <span
                   :class="['mq-status', allChecked ? 'mq-status--success' : 'mq-status--warning']"
                 >
-                  {{ allChecked ? '已全部确认' : `剩余 ${Object.keys(checked.tasks).length - acknowledged.length} 项` }}
+                  {{
+                    allChecked
+                      ? '已全部确认'
+                      : `剩余 ${Object.keys(checked.tasks).length - acknowledged.length} 项`
+                  }}
                 </span>
               </div>
               <div
@@ -636,9 +586,7 @@
                 </span>
               </div>
               <template v-if="draft.verification.prescription === 'available'">
-                <p class="muted-note">
-                  有效处方已锁定，请核对以下明细。
-                </p>
+                <p class="muted-note">有效处方已锁定，请核对以下明细。</p>
                 <p class="text rx-lines">
                   {{ values.medication }}
                 </p>
@@ -651,9 +599,7 @@
                 </Checkbox>
               </template>
               <template v-else-if="draft.verification.prescription === 'empty'">
-                <p class="changed">
-                  未见处方行。尚未取得处方时请保留待核实状态。
-                </p>
+                <p class="changed">未见处方行。尚未取得处方时请保留待核实状态。</p>
                 <Checkbox
                   :disabled="busy || !draft.can_review"
                   :checked="decision === 'none'"
@@ -671,12 +617,7 @@
                   @update:value="setReason"
                 />
               </template>
-              <p
-                v-else
-                class="changed"
-              >
-                处方来源或时间待核实，请重新取材。当前不能确认无带药。
-              </p>
+              <p v-else class="changed">处方来源或时间待核实，请重新取材。当前不能确认无带药。</p>
             </section>
 
             <section
@@ -694,14 +635,17 @@
                 >
                   待复检 · 共 {{ eventTimeline.length }} 项
                 </span>
-                <span
-                  v-else
-                  class="muted-note"
-                >
+                <span v-else class="muted-note">
                   共 {{ eventTimeline.length }} 项 · 已覆盖 {{ eventCounts.covered }}
-                  <template v-if="eventCounts.ambiguous"> · 待确认 {{ eventCounts.ambiguous }}</template>
-                  <template v-if="eventCounts.conflict"> · 事实冲突 {{ eventCounts.conflict }}</template>
-                  <template v-if="eventCounts.missing"> · 疑似遗漏 {{ eventCounts.missing }}</template>
+                  <template v-if="eventCounts.ambiguous">
+                    · 待确认 {{ eventCounts.ambiguous }}</template
+                  >
+                  <template v-if="eventCounts.conflict">
+                    · 事实冲突 {{ eventCounts.conflict }}</template
+                  >
+                  <template v-if="eventCounts.missing">
+                    · 疑似遗漏 {{ eventCounts.missing }}</template
+                  >
                 </span>
               </div>
               <p
@@ -709,7 +653,8 @@
                 class="advice-notice"
                 data-testid="event-timeline-stale-notice"
               >
-                诊疗经过已修改，原 {{ eventTimeline.length }} 项事件覆盖结果已失效，请重新运行自检确认。
+                诊疗经过已修改，原
+                {{ eventTimeline.length }} 项事件覆盖结果已失效，请重新运行自检确认。
               </p>
 
               <details
@@ -731,31 +676,21 @@
                   >
                     <div class="timeline-head">
                       <span class="timeline-meta">
-                        <span
-                          v-if="item.day > 0"
-                          class="timeline-day"
-                        >住院第 {{ item.day }} 天</span>
+                        <span v-if="item.day > 0" class="timeline-day"
+                          >住院第 {{ item.day }} 天</span
+                        >
                         <span>{{ item.date || item.time }}</span>
                         <strong>{{ item.event }}</strong>
                       </span>
                       <span class="mq-status mq-status--warning">待复检</span>
                     </div>
-                    <p
-                      v-if="item.title && item.title !== item.event"
-                      class="timeline-title"
-                    >
+                    <p v-if="item.title && item.title !== item.event" class="timeline-title">
                       {{ item.title }}
                     </p>
-                    <p
-                      v-if="item.quote"
-                      class="timeline-quote"
-                    >
+                    <p v-if="item.quote" class="timeline-quote">
                       {{ item.quote }}
                     </p>
-                    <div
-                      v-if="item.document_id"
-                      class="inline-actions"
-                    >
+                    <div v-if="item.document_id" class="inline-actions">
                       <Button
                         size="small"
                         data-testid="event-locate-btn"
@@ -763,11 +698,7 @@
                       >
                         定位原文
                       </Button>
-                      <button
-                        type="button"
-                        class="link-btn"
-                        @click="locateSectionKey('course')"
-                      >
+                      <button type="button" class="link-btn" @click="locateSectionKey('course')">
                         定位诊疗经过
                       </button>
                     </div>
@@ -776,10 +707,7 @@
               </details>
 
               <template v-else>
-                <div
-                  v-if="pendingEvents.length"
-                  class="timeline-list"
-                >
+                <div v-if="pendingEvents.length" class="timeline-list">
                   <div
                     v-for="item in pendingEvents"
                     :key="eventKeyOf(item)"
@@ -790,35 +718,31 @@
                   >
                     <div class="timeline-head">
                       <span class="timeline-meta">
-                        <span
-                          v-if="item.day > 0"
-                          class="timeline-day"
-                        >住院第 {{ item.day }} 天</span>
+                        <span v-if="item.day > 0" class="timeline-day"
+                          >住院第 {{ item.day }} 天</span
+                        >
                         <span>{{ item.date || item.time }}</span>
                         <strong>{{ item.event }}</strong>
                       </span>
-                      <span :class="['mq-status', eventStatusClass(item.status)]">{{ eventStatusLabel(item.status) }}</span>
+                      <span :class="['mq-status', eventStatusClass(item.status)]">{{
+                        eventStatusLabel(item.status)
+                      }}</span>
                     </div>
-                    <p
-                      v-if="item.title && item.title !== item.event"
-                      class="timeline-title"
-                    >
+                    <p v-if="item.title && item.title !== item.event" class="timeline-title">
                       {{ item.title }}
                     </p>
-                    <p
-                      v-if="item.note"
-                      class="muted-note"
-                    >
+                    <p v-if="item.note" class="muted-note">
                       {{ item.note }}
                     </p>
-                    <p
-                      v-if="item.quote"
-                      class="timeline-quote"
-                    >
+                    <p v-if="item.quote" class="timeline-quote">
                       {{ item.quote }}
                     </p>
                     <div
-                      v-if="(item.status === 'missing' || item.status === 'conflict') && canEditCourse && formatEventSnippet(item)"
+                      v-if="
+                        (item.status === 'missing' || item.status === 'conflict') &&
+                        canEditCourse &&
+                        formatEventSnippet(item)
+                      "
                       class="append-preview"
                       data-testid="event-append-preview"
                     >
@@ -837,7 +761,9 @@
                         定位原文
                       </Button>
                       <Button
-                        v-if="(item.status === 'missing' || item.status === 'conflict') && canEditCourse"
+                        v-if="
+                          (item.status === 'missing' || item.status === 'conflict') && canEditCourse
+                        "
                         size="small"
                         type="primary"
                         ghost
@@ -847,11 +773,7 @@
                       >
                         一键补入诊疗经过
                       </Button>
-                      <button
-                        type="button"
-                        class="link-btn"
-                        @click="locateSectionKey('course')"
-                      >
+                      <button type="button" class="link-btn" @click="locateSectionKey('course')">
                         定位正文
                       </button>
                     </div>
@@ -868,7 +790,8 @@
                     <span
                       class="mq-status mq-status--info"
                       data-testid="covered-events-system-badge"
-                    >系统已检出</span>
+                      >系统已检出</span
+                    >
                   </summary>
                   <div class="timeline-list">
                     <div
@@ -880,31 +803,21 @@
                     >
                       <div class="timeline-head">
                         <span class="timeline-meta">
-                          <span
-                            v-if="item.day > 0"
-                            class="timeline-day"
-                          >住院第 {{ item.day }} 天</span>
+                          <span v-if="item.day > 0" class="timeline-day"
+                            >住院第 {{ item.day }} 天</span
+                          >
                           <span>{{ item.date || item.time }}</span>
                           <strong>{{ item.event }}</strong>
                         </span>
                         <span class="mq-status mq-status--success">已覆盖</span>
                       </div>
-                      <p
-                        v-if="item.title && item.title !== item.event"
-                        class="timeline-title"
-                      >
+                      <p v-if="item.title && item.title !== item.event" class="timeline-title">
                         {{ item.title }}
                       </p>
-                      <p
-                        v-if="item.note"
-                        class="muted-note"
-                      >
+                      <p v-if="item.note" class="muted-note">
                         {{ item.note }}
                       </p>
-                      <p
-                        v-if="item.quote"
-                        class="timeline-quote"
-                      >
+                      <p v-if="item.quote" class="timeline-quote">
                         {{ item.quote }}
                       </p>
                     </div>
@@ -942,26 +855,16 @@
                   {{ adviceAdmission.reason }}
                 </p>
                 <div class="inline-actions">
-                  <button
-                    type="button"
-                    class="link-btn"
-                    @click="locateSectionKey('advice')"
-                  >
+                  <button type="button" class="link-btn" @click="locateSectionKey('advice')">
                     定位出院医嘱
                   </button>
                 </div>
               </template>
               <template v-else>
-                <p
-                  v-if="adviceAdmission.reason"
-                  class="muted-note"
-                >
+                <p v-if="adviceAdmission.reason" class="muted-note">
                   {{ adviceAdmission.reason }}
                 </p>
-                <p
-                  v-if="!adviceAdmission.candidates.length"
-                  class="muted-note"
-                >
+                <p v-if="!adviceAdmission.candidates.length" class="muted-note">
                   末期存在院外医嘱线索，请核对出院医嘱内容。
                 </p>
                 <div
@@ -969,7 +872,13 @@
                   class="advice-notice"
                   data-testid="advice-unverified-notice"
                 >
-                  <p>已拦截 {{ adviceAdmission.unverified_items.length }} 条与原文不一致或无依据的模型医嘱建议，请对照原句确认：</p>
+                  <p>
+                    已拦截
+                    {{
+                      adviceAdmission.unverified_items.length
+                    }}
+                    条与原文不一致或无依据的模型医嘱建议，请对照原句确认：
+                  </p>
                   <p
                     v-for="(item, idx) in adviceAdmission.unverified_items"
                     :key="`unverified-${idx}`"
@@ -981,17 +890,18 @@
                 <details
                   v-for="(candidate, idx) in adviceAdmission.candidates"
                   :key="`${candidate.document_id}-${idx}`"
-                  :open="idx === 0 && (adviceNeedsAttention || adviceAdmission.candidates.length === 1)"
+                  :open="
+                    idx === 0 && (adviceNeedsAttention || adviceAdmission.candidates.length === 1)
+                  "
                   data-testid="advice-candidate-item"
                 >
-                  <summary>{{ candidate.title || candidate.event || '末期医嘱线索' }} {{ candidate.time }}</summary>
+                  <summary>
+                    {{ candidate.title || candidate.event || '末期医嘱线索' }} {{ candidate.time }}
+                  </summary>
                   <p class="text">
                     {{ candidate.quote }}
                   </p>
-                  <div
-                    v-if="candidate.document_id"
-                    class="inline-actions"
-                  >
+                  <div v-if="candidate.document_id" class="inline-actions">
                     <Button
                       size="small"
                       type="link"
@@ -1002,11 +912,7 @@
                   </div>
                 </details>
                 <div class="inline-actions">
-                  <button
-                    type="button"
-                    class="link-btn"
-                    @click="locateSectionKey('advice')"
-                  >
+                  <button type="button" class="link-btn" @click="locateSectionKey('advice')">
                     定位左侧出院医嘱
                   </button>
                 </div>
@@ -1057,7 +963,11 @@
                       {{ candidate.text }}
                     </p>
                     <Button
-                      v-if="draft.can_review && !admissionLocked && values.admission_dx !== candidate.text"
+                      v-if="
+                        draft.can_review &&
+                        !admissionLocked &&
+                        values.admission_dx !== candidate.text
+                      "
                       size="small"
                       :disabled="busy"
                       @click="edit('admission_dx', candidate.text)"
@@ -1068,16 +978,12 @@
                 </div>
               </details>
 
-              <details
-                class="fold-block"
-                :open="hasOpinionTimingWarning"
-              >
+              <details class="fold-block" :open="hasOpinionTimingWarning">
                 <summary>
                   <span>出院决定 · 病程线索（{{ draft.verification.opinions.length }} 条）</span>
-                  <span
-                    v-if="hasOpinionTimingWarning"
-                    class="mq-status mq-status--warning"
-                  >时点待核实</span>
+                  <span v-if="hasOpinionTimingWarning" class="mq-status mq-status--warning"
+                    >时点待核实</span
+                  >
                 </summary>
                 <div class="fold-block__body">
                   <p v-if="!draft.verification.opinions.length">
@@ -1088,20 +994,20 @@
                     :key="i"
                     :open="i === 0"
                   >
-                    <summary>{{ opinion.suggested ? 'AI 提示 · ' : '' }}{{ opinion.title }} {{ opinion.time }}</summary>
+                    <summary>
+                      {{ opinion.suggested ? 'AI 提示 · ' : '' }}{{ opinion.title }}
+                      {{ opinion.time }}
+                    </summary>
                     <p class="text">
                       {{ opinion.quote }}
                     </p>
-                    <p
-                      v-if="opinion.timing !== 'within'"
-                      class="changed"
-                    >
-                      {{ opinion.timing === 'late' ? '文书版本晚于取材时间' : '文书版本时点未核实' }}
+                    <p v-if="opinion.timing !== 'within'" class="changed">
+                      {{
+                        opinion.timing === 'late' ? '文书版本晚于取材时间' : '文书版本时点未核实'
+                      }}
                     </p>
                   </details>
-                  <p class="muted-note">
-                    请核实决定人和前提条件。患方申请不能代替上级医师意见。
-                  </p>
+                  <p class="muted-note">请核实决定人和前提条件。患方申请不能代替上级医师意见。</p>
                 </div>
               </details>
             </template>
@@ -1125,31 +1031,17 @@
                     </span>
                   </button>
                 </div>
-                <p
-                  v-if="draft.deadline"
-                  class="muted-note"
-                >
+                <p v-if="draft.deadline" class="muted-note">
                   按出院后 24 小时计算，原文书完成期限为 {{ draft.deadline }}。
                 </p>
-                <p
-                  v-if="draft.oncology"
-                  class="changed"
-                >
+                <p v-if="draft.oncology" class="changed">
                   请核实肿瘤后续诊疗计划、治疗安排、复诊时间和随访要求。
                 </p>
-                <p
-                  v-for="item in draft.warnings"
-                  :key="item"
-                  class="changed"
-                >
+                <p v-for="item in draft.warnings" :key="item" class="changed">
                   {{ item }}
                 </p>
                 <template v-if="!output && !edited">
-                  <p
-                    v-for="reminder in reminders"
-                    :key="reminder"
-                    class="changed"
-                  >
+                  <p v-for="reminder in reminders" :key="reminder" class="changed">
                     {{ reminder }}
                   </p>
                 </template>
@@ -1175,14 +1067,8 @@
 
           <template v-else-if="view === 'original'">
             <h3>原出院记录 · 仅供对照</h3>
-            <p v-if="!originals.length">
-              当前病历未返回原出院记录正文。
-            </p>
-            <p
-              v-for="doc in originals"
-              :key="doc.key"
-              class="text"
-            >
+            <p v-if="!originals.length">当前病历未返回原出院记录正文。</p>
+            <p v-for="doc in originals" :key="doc.key" class="text">
               {{ doc.content }}
             </p>
           </template>
@@ -1191,18 +1077,11 @@
             <template v-if="current">
               <div class="section-head source-header">
                 <h3>{{ current.title }} · 生成依据</h3>
-                <button
-                  type="button"
-                  class="link-btn"
-                  @click="locateSectionKey(current.key)"
-                >
+                <button type="button" class="link-btn" @click="locateSectionKey(current.key)">
                   定位正文
                 </button>
               </div>
-              <p
-                v-if="values[current.key] !== current.text"
-                class="changed"
-              >
+              <p v-if="values[current.key] !== current.text" class="changed">
                 已人工编辑，原始依据仅对应生成版本。
               </p>
               <p
@@ -1212,17 +1091,22 @@
               >
                 {{ ADVICE_BLOCKED_TEXT }}
               </p>
-              <p
-                v-if="current.source"
-                class="text"
-              >
+              <p v-if="current.source" class="text">
                 {{ current.source }}{{ '\n' }}{{ current.text }}
               </p>
-              <p v-else-if="!current.evidence.length && !(current.key === 'advice' && adviceAdmission)">
+              <p
+                v-else-if="
+                  !current.evidence.length && !(current.key === 'advice' && adviceAdmission)
+                "
+              >
                 缺少明确来源，请返回文书对比核实。
               </p>
               <section
-                v-if="current.key === 'advice' && adviceAdmission?.admitted && adviceAdmission.candidates.length"
+                v-if="
+                  current.key === 'advice' &&
+                  adviceAdmission?.admitted &&
+                  adviceAdmission.candidates.length
+                "
                 class="source-candidates"
                 data-testid="source-advice-candidates"
               >
@@ -1240,10 +1124,7 @@
                       {{ sourceText(candidate) }}
                     </p>
                   </details>
-                  <div
-                    v-if="candidate.document_id"
-                    class="inline-actions"
-                  >
+                  <div v-if="candidate.document_id" class="inline-actions">
                     <Button
                       size="small"
                       type="link"
@@ -1254,10 +1135,7 @@
                   </div>
                 </article>
               </section>
-              <article
-                v-for="(fact, index) in currentEvidence"
-                :key="index"
-              >
+              <article v-for="(fact, index) in currentEvidence" :key="index">
                 <strong>{{ fact.event || fact.title }}</strong>
                 <div>{{ fact.time }}</div>
                 <p>{{ fact.quote }}</p>
@@ -1267,10 +1145,7 @@
                     {{ sourceText(fact) }}
                   </p>
                 </details>
-                <div
-                  v-if="fact.document_id"
-                  class="inline-actions"
-                >
+                <div v-if="fact.document_id" class="inline-actions">
                   <Button
                     size="small"
                     type="link"
@@ -1290,7 +1165,9 @@
             >
               <summary>
                 <span>按需定位原文</span>
-                <span class="muted-note">{{ filteredDocumentIndex.length }}/{{ documentIndex.length }} 份</span>
+                <span class="muted-note"
+                  >{{ filteredDocumentIndex.length }}/{{ documentIndex.length }} 份</span
+                >
               </summary>
               <div class="doc-locator">
                 <input
@@ -1300,7 +1177,7 @@
                   placeholder="按标题、摘要、日期或类别过滤…"
                   aria-label="按关键词过滤原文"
                   data-testid="doc-index-keyword"
-                >
+                />
                 <div
                   v-if="documentCategories.length"
                   class="doc-locator__cats"
@@ -1328,10 +1205,7 @@
                     {{ cat }}
                   </button>
                 </div>
-                <p
-                  v-if="!filteredDocumentIndex.length"
-                  class="muted-note"
-                >
+                <p v-if="!filteredDocumentIndex.length" class="muted-note">
                   未匹配到符合条件的原始文书。
                 </p>
                 <div
@@ -1349,19 +1223,13 @@
                   >
                     <div class="doc-index-title">
                       <strong>{{ doc.title || doc.document_type }}</strong>
-                      <span
-                        v-if="doc.category"
-                        class="mq-status"
-                      >{{ doc.category }}</span>
+                      <span v-if="doc.category" class="mq-status">{{ doc.category }}</span>
                     </div>
                     <div class="doc-index-meta">
                       <span v-if="doc.day > 0">第 {{ doc.day }} 天</span>
                       <span>{{ doc.time }}</span>
                     </div>
-                    <p
-                      v-if="doc.excerpt"
-                      class="doc-index-excerpt"
-                    >
+                    <p v-if="doc.excerpt" class="doc-index-excerpt">
                       {{ doc.excerpt }}
                     </p>
                   </button>
@@ -1380,16 +1248,10 @@
                     class="doc-index-content"
                     data-testid="doc-index-content"
                   >
-                    <p
-                      v-if="rawDocumentContent(doc.document_id, doc.document_type)"
-                      class="text"
-                    >
+                    <p v-if="rawDocumentContent(doc.document_id, doc.document_type)" class="text">
                       {{ rawDocumentContent(doc.document_id, doc.document_type) }}
                     </p>
-                    <p
-                      v-else
-                      class="muted-note"
-                    >
+                    <p v-else class="muted-note">
                       当前视图未缓存该文书全文，可点击上方「定位原文」切换至原病历查看。
                     </p>
                   </div>
@@ -1399,44 +1261,33 @@
           </template>
         </div>
 
-        <footer
-          v-if="draft"
-          class="review-footer v2-check-foot"
-        >
-          <span
-            v-if="!draft.can_review"
-            class="footer-hint"
-          >只读预览 · 仅本人名下病历的主管医生可审核导出</span>
-          <span
-            v-else-if="canExportReviewed"
-            class="footer-hint"
-          >本稿已审核，导出的 Word / PDF 附带非电子签名声明；修改后须重新确认。</span>
+        <footer v-if="draft" class="review-footer v2-check-foot">
+          <span v-if="!draft.can_review" class="footer-hint"
+            >只读预览 · 仅本人名下病历的主管医生可审核导出</span
+          >
+          <span v-else-if="canExportReviewed" class="footer-hint"
+            >本稿已审核，导出的 Word / PDF 附带非电子签名声明；修改后须重新确认。</span
+          >
           <template v-else-if="showPrepareSheet">
-            <Button
-              type="primary"
-              block
-              disabled
-            >
-              审核完成
-            </Button>
+            <Button type="primary" block disabled> 审核完成 </Button>
           </template>
           <template v-else>
             <template v-if="!checked || problems.length || pendingDiagnosis">
               <span
                 class="footer-hint"
-                :class="{ 'footer-hint--warn': Boolean(problems.length || pendingDiagnosis || editResetNotice || medicationImpactNotice) }"
+                :class="{
+                  'footer-hint--warn': Boolean(
+                    problems.length ||
+                      pendingDiagnosis ||
+                      editResetNotice ||
+                      medicationImpactNotice,
+                  ),
+                }"
                 data-testid="footer-status-hint"
               >
                 {{ footerStatusHint }}
               </span>
-              <Button
-                type="primary"
-                block
-                :loading="busy"
-                @click="runCheck"
-              >
-                运行自检
-              </Button>
+              <Button type="primary" block :loading="busy" @click="runCheck"> 运行自检 </Button>
             </template>
             <template v-else>
               <Checkbox
@@ -1475,18 +1326,17 @@
       wrap-class-name="mq-modal"
       ok-text="确认重新生成"
       cancel-text="取消"
-      :ok-button-props="({ 'data-testid': 'confirm-reset-proceed-btn' } as any)"
-      :cancel-button-props="({ 'data-testid': 'confirm-reset-cancel-btn' } as any)"
+      :ok-button-props="{ 'data-testid': 'confirm-reset-proceed-btn' } as any"
+      :cancel-button-props="{ 'data-testid': 'confirm-reset-cancel-btn' } as any"
       data-testid="regenerate-confirm-modal"
       @ok="confirmRegenerateProceed"
       @cancel="cancelOverwriteConfirm"
     >
-      <p
-        class="mq-soft"
-        data-testid="confirm-reset-warning-text"
-      >
+      <p class="mq-soft" data-testid="confirm-reset-warning-text">
         <template v-if="overwriteGuardContext?.hasSavedSession || knownSavedSessionRev > 0">
-          当前病例存在已暂存草稿（修订 #{{ overwriteGuardContext?.savedRevision || knownSavedSessionRev || serverDraftRevision }}
+          当前病例存在已暂存草稿（修订 #{{
+            overwriteGuardContext?.savedRevision || knownSavedSessionRev || serverDraftRevision
+          }}
           <template v-if="overwriteGuardContext?.updatedAt || knownSavedSessionUpdatedAt">
             ，保存于 {{ overwriteGuardContext?.updatedAt || knownSavedSessionUpdatedAt }}
           </template>
@@ -1509,15 +1359,8 @@
       </div>
       <label class="model-choice">
         起草模型
-        <select
-          v-model="model"
-          :disabled="busy"
-        >
-          <option
-            v-for="item in modelOptions"
-            :key="item.value"
-            :value="item.value"
-          >
+        <select v-model="model" :disabled="busy">
+          <option v-for="item in modelOptions" :key="item.value" :value="item.value">
             {{ item.label }}
           </option>
         </select>
@@ -1551,7 +1394,9 @@
         {{ conflictMessage }}
       </p>
       <p class="muted-note">
-        为防止静默覆盖另一窗口的修改，自动保存已暂停，本地手稿与服务端最新修订（#{{ conflictServerRevision ?? '?' }}）均已保留。请先对照以下差异：
+        为防止静默覆盖另一窗口的修改，自动保存已暂停，本地手稿与服务端最新修订（#{{
+          conflictServerRevision ?? '?'
+        }}）均已保留。请先对照以下差异：
       </p>
       <div
         v-if="conflictDiffRows.length"
@@ -1573,7 +1418,9 @@
               </p>
             </div>
             <div class="conflict-diff-col">
-              <span class="mq-status mq-status--warning">服务端最新修订 #{{ conflictServerRevision ?? '?' }}</span>
+              <span class="mq-status mq-status--warning"
+                >服务端最新修订 #{{ conflictServerRevision ?? '?' }}</span
+              >
               <p class="text">
                 {{ row.serverText || '（空）' }}
               </p>
@@ -1586,20 +1433,16 @@
           v-model:checked="conflictConfirmOverwrite"
           data-testid="conflict-overwrite-checkbox"
         >
-          我已逐项对照上述双方差异，确认以当前本地手稿覆盖服务端最新修订 #{{ conflictServerRevision ?? '?' }}
+          我已逐项对照上述双方差异，确认以当前本地手稿覆盖服务端最新修订 #{{
+            conflictServerRevision ?? '?'
+          }}
         </Checkbox>
       </div>
       <div class="conflict-modal-actions">
-        <Button
-          data-testid="conflict-defer-btn"
-          @click="deferConflictKeepLocal"
-        >
+        <Button data-testid="conflict-defer-btn" @click="deferConflictKeepLocal">
           暂不覆盖，保留本地核对
         </Button>
-        <Button
-          data-testid="conflict-reload-server-btn"
-          @click="reloadServerDraftAfterConflict"
-        >
+        <Button data-testid="conflict-reload-server-btn" @click="reloadServerDraftAfterConflict">
           加载服务端最新版本
         </Button>
         <Button
@@ -1954,7 +1797,8 @@ const resolvedPaperPatientMeta = computed<PaperPatientMeta | null>(() => {
       name: auth.name || undefined,
       sex: auth.sex || undefined,
       age: auth.age || undefined,
-      visitId: auth.visit_id || props.identity.visit_id || undefined,
+      inpatNo: auth.inpat_no ?? undefined,
+      visitId: auth.visit_id || undefined,
       department: auth.department || draft.value?.department || undefined,
       admission: auth.admission || draft.value?.admission || undefined,
       discharge: auth.discharge || draft.value?.discharge || undefined,
@@ -1975,14 +1819,21 @@ const resolvedPaperPatientMeta = computed<PaperPatientMeta | null>(() => {
 
 function verifyAndApplyPatientIdentity(
   candidate: AuthorizedPatientIdentity | undefined | null,
-  fallbackDraft?: { department?: string; admission?: string; discharge?: string; mode?: 'inpatient' | 'replay' },
+  fallbackDraft?: {
+    department?: string
+    admission?: string
+    discharge?: string
+    mode?: 'inpatient' | 'replay'
+  },
 ): boolean {
   if (candidate) {
-    const instMatch = String(candidate.institute_id || '').trim() === props.identity.institute_id.trim()
+    const instMatch =
+      String(candidate.institute_id || '').trim() === props.identity.institute_id.trim()
     const patMatch = String(candidate.patient_id || '').trim() === props.identity.patient_id.trim()
     const visitMatch = String(candidate.visit_id || '').trim() === props.identity.visit_id.trim()
     if (!instMatch || !patMatch || !visitMatch) {
-      const msg = '服务端返回的患者住院身份与当前请求三键不一致，已停止展示与操作，请核实后重新进入。'
+      const msg =
+        '服务端返回的患者住院身份与当前请求三键不一致，已停止展示与操作，请核实后重新进入。'
       identityConflictError.value = msg
       authorizedIdentity.value = null
       draft.value = undefined
@@ -2062,7 +1913,12 @@ function normalizeDiagnosisTerms(text: string): string[] {
   return (text || '')
     .split(/\r?\n/)
     .filter((line) => line.trim().length > 0)
-    .map((line) => line.normalize('NFKC').trim().replace(/^\d{1,2}[、.](?!\d)/, ''))
+    .map((line) =>
+      line
+        .normalize('NFKC')
+        .trim()
+        .replace(/^\d{1,2}[、.](?!\d)/, ''),
+    )
 }
 function diagnosisTermsEqual(a: string, b: string): boolean {
   const ta = normalizeDiagnosisTerms(a)
@@ -2093,9 +1949,14 @@ const adviceAdmissionBadge = computed(() => {
   const candidateCount = adm.candidate_count || adm.candidates.length
   const verifiedCount = adm.verified_items?.length ?? 0
   const unverifiedCount = adm.unverified_items?.length ?? 0
-  const allBlocked = Boolean(draft.value?.generation?.advice_blocked) || (unverifiedCount > 0 && verifiedCount === 0)
+  const allBlocked =
+    Boolean(draft.value?.generation?.advice_blocked) || (unverifiedCount > 0 && verifiedCount === 0)
   if (allBlocked) {
-    return { cls: 'mq-status--warning', label: `候选 ${candidateCount} 条 · 全部拦截`, allBlocked: true }
+    return {
+      cls: 'mq-status--warning',
+      label: `候选 ${candidateCount} 条 · 全部拦截`,
+      allBlocked: true,
+    }
   }
   if (unverifiedCount > 0) {
     return {
@@ -2106,11 +1967,21 @@ const adviceAdmissionBadge = computed(() => {
   }
   const draftAdviceText = draft.value?.fields.find((f) => f.key === 'advice')?.text?.trim() || ''
   if (!draftAdviceText) {
-    return { cls: 'mq-status--warning', label: `候选 ${candidateCount} 条 · 待补录`, allBlocked: false }
+    return {
+      cls: 'mq-status--warning',
+      label: `候选 ${candidateCount} 条 · 待补录`,
+      allBlocked: false,
+    }
   }
-  return { cls: 'mq-status--success', label: `已准入 · ${candidateCount} 条线索`, allBlocked: false }
+  return {
+    cls: 'mq-status--success',
+    label: `已准入 · ${candidateCount} 条线索`,
+    allBlocked: false,
+  }
 })
-const adviceAllBlocked = computed(() => Boolean(adviceAdmission.value && adviceAdmissionBadge.value.allBlocked))
+const adviceAllBlocked = computed(() =>
+  Boolean(adviceAdmission.value && adviceAdmissionBadge.value.allBlocked),
+)
 const adviceNeedsAttention = computed(() =>
   Boolean(
     adviceAdmission.value &&
@@ -2123,15 +1994,23 @@ const adviceNeedsAttention = computed(() =>
 const currentEvidence = computed(() => {
   const field = current.value
   if (!field) return []
-  if (field.key === 'advice' && adviceAdmission.value?.admitted && adviceAdmission.value.candidates.length) {
-    const shown = new Set(adviceAdmission.value.candidates.map((c) => `${c.document_id}\0${c.quote}`))
+  if (
+    field.key === 'advice' &&
+    adviceAdmission.value?.admitted &&
+    adviceAdmission.value.candidates.length
+  ) {
+    const shown = new Set(
+      adviceAdmission.value.candidates.map((c) => `${c.document_id}\0${c.quote}`),
+    )
     return field.evidence.filter((fact) => !shown.has(`${fact.document_id}\0${fact.quote}`))
   }
   return field.evidence
 })
 const eventTimeline = computed<EventTimelineItem[]>(() => eventTimelineSource.value?.items ?? [])
 const courseTimelineStale = computed(() =>
-  Boolean(eventTimelineSource.value && (values.value.course ?? '') !== eventTimelineSource.value.course),
+  Boolean(
+    eventTimelineSource.value && (values.value.course ?? '') !== eventTimelineSource.value.course,
+  ),
 )
 const pendingEvents = computed(() => eventTimeline.value.filter((i) => i.status !== 'covered'))
 const coveredEvents = computed(() => eventTimeline.value.filter((i) => i.status === 'covered'))
@@ -2155,13 +2034,15 @@ const diagnosisSummaryBadge = computed(() => {
 const hasOpinionTimingWarning = computed(() =>
   Boolean(draft.value?.verification?.opinions?.some((item) => item.timing !== 'within')),
 )
-const documentIndex = computed<DocumentIndexItem[]>(() => draft.value?.verification?.document_index ?? [])
+const documentIndex = computed<DocumentIndexItem[]>(
+  () => draft.value?.verification?.document_index ?? [],
+)
 const docKeyword = ref('')
 const docCategory = ref('')
 const expandedDocId = ref('')
-const documentCategories = computed(
-  () => [...new Set(documentIndex.value.map((i) => i.category?.trim()).filter(Boolean) as string[])],
-)
+const documentCategories = computed(() => [
+  ...new Set(documentIndex.value.map((i) => i.category?.trim()).filter(Boolean) as string[]),
+])
 const filteredDocumentIndex = computed(() => {
   const kw = docKeyword.value.trim().toLowerCase()
   const cat = docCategory.value
@@ -2169,9 +2050,14 @@ const filteredDocumentIndex = computed(() => {
     (item) =>
       (!cat || item.category === cat) &&
       (!kw ||
-        [item.title, item.category, item.excerpt, item.time, item.document_type, item.day > 0 ? `第${item.day}天` : ''].some(
-          (text) => text?.toLowerCase().includes(kw),
-        )),
+        [
+          item.title,
+          item.category,
+          item.excerpt,
+          item.time,
+          item.document_type,
+          item.day > 0 ? `第${item.day}天` : '',
+        ].some((text) => text?.toLowerCase().includes(kw))),
   )
 })
 
@@ -2197,7 +2083,8 @@ const noMedicationVerified = computed(() =>
 const medicationReadyForCheck = computed(() => {
   if (!draft.value?.verification) return true
   if (decision.value === 'verify') return true
-  if (decision.value === 'none') return Boolean(reason.value.trim()) && !hasMedicationCheckIssue.value
+  if (decision.value === 'none')
+    return Boolean(reason.value.trim()) && !hasMedicationCheckIssue.value
   return false
 })
 const medicationNeedsAttention = computed(() =>
@@ -2225,21 +2112,27 @@ const medicationLabel = computed(() => {
 
 function isWarningField(field: DraftField) {
   if (field.key === 'advice' && adviceAllBlocked.value) return true
-  if (field.key === 'course' && !courseTimelineStale.value && pendingEvents.value.length > 0) return true
+  if (field.key === 'course' && !courseTimelineStale.value && pendingEvents.value.length > 0)
+    return true
   if (!field.locked && field.key !== 'medication' && !values.value[field.key]?.trim()) return true
   return false
 }
 
 function fieldStatus(field: DraftField) {
   if (field.key === 'medication' && !field.locked) return medicationLabel.value
-  if (field.key === 'advice' && adviceBlocked.value && !values.value[field.key]?.trim()) return '已拦截 · 需补录'
+  if (field.key === 'advice' && adviceBlocked.value && !values.value[field.key]?.trim())
+    return '已拦截 · 需补录'
   if (!values.value[field.key]?.trim()) return '需补录'
   if (values.value[field.key] !== field.text) return '人工编辑'
   return field.source || field.evidence.length + ' 条依据'
 }
 
-const edited = computed(() => draft.value?.fields.some((field) => field.text !== values.value[field.key]))
-const reminders = computed(() => draft.value?.reminders?.filter((text) => !text.endsWith('缺失或含占位符')) || [])
+const edited = computed(() =>
+  draft.value?.fields.some((field) => field.text !== values.value[field.key]),
+)
+const reminders = computed(
+  () => draft.value?.reminders?.filter((text) => !text.endsWith('缺失或含占位符')) || [],
+)
 
 // 切换患者三键时立刻中止在途请求并清空所有状态（AC-06）
 function resetPatientState() {
@@ -2363,20 +2256,23 @@ const tabs = computed(() => [
   { key: 'labs', label: '检验趋势' },
 ])
 
-const originals = computed(() => props.documents.filter((d) => d.document_type === 'discharge_record' && d.content))
+const originals = computed(() =>
+  props.documents.filter((d) => d.document_type === 'discharge_record' && d.content),
+)
 
 const pendingDiagnosis = computed(
   () =>
     checked.value?.pending?.includes('discharge_dx') ||
     (draft.value?.mode === 'inpatient' &&
       draft.value.fields.some(
-        (field) => field.key === 'discharge_dx' && !field.locked && !values.value.discharge_dx?.trim(),
+        (field) =>
+          field.key === 'discharge_dx' && !field.locked && !values.value.discharge_dx?.trim(),
       )),
 )
 
 const hasBlockingDraftQc = computed(() => Boolean(draftQc.value?.must_fix?.length))
-const canExportReviewed = computed(
-  () => Boolean(output.value && !hasBlockingDraftQc.value && !restoredMaterialMismatch.value),
+const canExportReviewed = computed(() =>
+  Boolean(output.value && !hasBlockingDraftQc.value && !restoredMaterialMismatch.value),
 )
 
 const problems = computed(() => {
@@ -2481,10 +2377,13 @@ const allChecked = computed(
 )
 
 const workflowStageBadge = computed(() => {
-  if (restoredMaterialMismatch.value) return { cls: 'mq-status--danger', label: '材料已变 · 待核对' }
+  if (restoredMaterialMismatch.value)
+    return { cls: 'mq-status--danger', label: '材料已变 · 待核对' }
   if (canExportReviewed.value) return { cls: 'mq-status--success', label: '已审核' }
-  if (problems.value.length || pendingDiagnosis.value) return { cls: 'mq-status--danger', label: '待补齐' }
-  if (editResetNotice.value || courseTimelineStale.value) return { cls: 'mq-status--warning', label: '待重新自检' }
+  if (problems.value.length || pendingDiagnosis.value)
+    return { cls: 'mq-status--danger', label: '待补齐' }
+  if (editResetNotice.value || courseTimelineStale.value)
+    return { cls: 'mq-status--warning', label: '待重新自检' }
   if (checked.value && allChecked.value) return { cls: 'mq-status--success', label: '待确认审核' }
   if (checked.value) {
     return {
@@ -2496,7 +2395,8 @@ const workflowStageBadge = computed(() => {
 })
 
 const footerStatusHint = computed(() => {
-  if (restoredMaterialMismatch.value) return '病历材料版本已变化，请先在上方完成材料差异核对，再运行自检与审核'
+  if (restoredMaterialMismatch.value)
+    return '病历材料版本已变化，请先在上方完成材料差异核对，再运行自检与审核'
   if (problems.value.length) return `尚有 ${problems.value.length} 项阻断问题，请先处理后再运行自检`
   if (pendingDiagnosis.value) return '在院拟稿需先核定并填写出院诊断，再运行自检'
   if (medicationImpactNotice.value) return '检测到用药或医嘱变动，请重新核对出院带药后运行自检'
@@ -2552,9 +2452,9 @@ function flashSection(sectionKey: string) {
 function locateSectionKey(sectionKey: string) {
   const field = draft.value?.fields.find((item) => item.key === sectionKey)
   if (field) current.value = field
-  const target = Array.from(paper.value?.querySelectorAll<HTMLElement>('[data-section]') || []).find(
-    (element) => element.dataset.section === sectionKey,
-  )
+  const target = Array.from(
+    paper.value?.querySelectorAll<HTMLElement>('[data-section]') || [],
+  ).find((element) => element.dataset.section === sectionKey)
   target?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
   flashSection(sectionKey)
 }
@@ -2591,7 +2491,8 @@ function locateNextPending() {
   const queue = pendingQueue.value
   if (!queue.length) return
   const currentIdx = queue.findIndex((item) => item.id === pendingCursorId.value)
-  const target = currentIdx >= 0 && queue.length > 1 ? queue[(currentIdx + 1) % queue.length] : queue[0]
+  const target =
+    currentIdx >= 0 && queue.length > 1 ? queue[(currentIdx + 1) % queue.length] : queue[0]
   locatePendingItem(target)
 }
 
@@ -2603,7 +2504,9 @@ function findRawDocument(documentId: string, documentType?: string) {
     doc.key === documentId ||
     Boolean(doc.source_document_aliases?.some((alias) => alias.source_document_id === documentId))
   if (documentType) {
-    const exact = props.documents.find((doc) => doc.document_type === documentType && matchesId(doc))
+    const exact = props.documents.find(
+      (doc) => doc.document_type === documentType && matchesId(doc),
+    )
     if (exact) return exact
   }
   return props.documents.find(matchesId)
@@ -2658,7 +2561,9 @@ function recordManualRange(key: string, oldText: string, newText: string) {
     start,
     end: Math.max(start, newEnd),
     field_key: key,
-    label: (inserted || newText.slice(Math.max(0, start - 6), Math.min(newText.length, start + 12))).slice(0, 48),
+    label: (
+      inserted || newText.slice(Math.max(0, start - 6), Math.min(newText.length, start + 12))
+    ).slice(0, 48),
   }
   manualRanges.value = {
     ...manualRanges.value,
@@ -2694,7 +2599,10 @@ function appendEventToCourse(item: EventTimelineItem) {
   const nextCourse = trimmed
     ? `${trimmed}${/[。；;！？!?\n]$/.test(trimmed) ? '\n' : '。\n'}${snippet}`
     : snippet
-  edit('course', nextCourse, { label: `补入事件：${item.event || item.title || '专项事件'}`, isManual: false })
+  edit('course', nextCourse, {
+    label: `补入事件：${item.event || item.title || '专项事件'}`,
+    isManual: false,
+  })
   lastCourseAppendUndo.value = { previous: existing, label: item.event || item.title || '专项事件' }
   locateSectionKey('course')
 }
@@ -2884,8 +2792,12 @@ async function loadPrepareData() {
       selectedStyleKey.value = data.default_style_key
     }
     if (data.has_saved_session) {
-      knownSavedSessionRev.value = Math.max(knownSavedSessionRev.value, Number(data.draft_revision || 1))
-      knownSavedSessionUpdatedAt.value = data.saved_session_updated_at ?? knownSavedSessionUpdatedAt.value
+      knownSavedSessionRev.value = Math.max(
+        knownSavedSessionRev.value,
+        Number(data.draft_revision || 1),
+      )
+      knownSavedSessionUpdatedAt.value =
+        data.saved_session_updated_at ?? knownSavedSessionUpdatedAt.value
     }
   } catch (e) {
     if (controller.signal.aborted || myKey !== identityKey.value) return
@@ -2922,9 +2834,15 @@ function openOverwriteConfirmModal(
     prepareData.value?.has_saved_session ? Number(prepareData.value.draft_revision || 1) : 0,
   )
   overwriteGuardContext.value = {
-    hasSavedSession: Boolean(overrideCtx?.hasSavedSession || savedRev > 0 || prepareData.value?.has_saved_session),
+    hasSavedSession: Boolean(
+      overrideCtx?.hasSavedSession || savedRev > 0 || prepareData.value?.has_saved_session,
+    ),
     savedRevision: savedRev,
-    updatedAt: overrideCtx?.updatedAt ?? knownSavedSessionUpdatedAt.value ?? prepareData.value?.saved_session_updated_at ?? null,
+    updatedAt:
+      overrideCtx?.updatedAt ??
+      knownSavedSessionUpdatedAt.value ??
+      prepareData.value?.saved_session_updated_at ??
+      null,
     hasUnsavedLocalEdits: Boolean(isDraftDirty.value || edited.value),
   }
   confirmReset.value = true
@@ -2989,7 +2907,9 @@ function handlePreGenerateConfirm(payload: {
     model: payload.model,
     style_profile_key: payload.style_profile_key,
     writing_instructions: payload.writing_instructions,
-    confirmed_supplements: payload.confirmed_supplements.length ? payload.confirmed_supplements : undefined,
+    confirmed_supplements: payload.confirmed_supplements.length
+      ? payload.confirmed_supplements
+      : undefined,
     draft_diagnosis_overrides: payload.draft_diagnosis_overrides,
   }
   requestGenerate(options)
@@ -3010,7 +2930,9 @@ function handlePrepareSheetGenerate(payload: {
     model: payload.model,
     style_profile_key: payload.style_profile_key,
     writing_instructions: payload.writing_instructions,
-    confirmed_supplements: payload.confirmed_supplements.length ? payload.confirmed_supplements : undefined,
+    confirmed_supplements: payload.confirmed_supplements.length
+      ? payload.confirmed_supplements
+      : undefined,
     draft_diagnosis_overrides: payload.draft_diagnosis_overrides,
   }
   requestGenerate(options)
@@ -3045,7 +2967,10 @@ function handleOpenEvidenceCitation(payload: { field: DraftField; evidence: Evid
   }
 }
 
-async function submitInlineCommandRevision(payload: { fieldKey: ProseFieldKey; instruction: string }) {
+async function submitInlineCommandRevision(payload: {
+  fieldKey: ProseFieldKey
+  instruction: string
+}) {
   if (!draft.value || !draft.value.can_review || busy.value || inlineCommandRevising.value) return
   const field = draft.value.fields.find((f) => f.key === payload.fieldKey)
   if (!field || field.locked) return
@@ -3069,7 +2994,9 @@ async function submitInlineCommandRevision(payload: { fieldKey: ProseFieldKey; i
           field_key: r.field_key || payload.fieldKey,
           label: r.label,
         })),
-        confirmed_supplements: confirmedSupplements.value.length ? confirmedSupplements.value : undefined,
+        confirmed_supplements: confirmedSupplements.value.length
+          ? confirmedSupplements.value
+          : undefined,
         model: model.value || undefined,
         draft_revision: serverDraftRevision.value,
       },
@@ -3196,7 +3123,12 @@ async function bootstrapWorkstation() {
     if (session?.patient_identity && !verifyAndApplyPatientIdentity(session.patient_identity)) {
       return
     }
-    if (session && session.exists !== false && session.values && Object.keys(session.values).length) {
+    if (
+      session &&
+      session.exists !== false &&
+      session.values &&
+      Object.keys(session.values).length
+    ) {
       let baseDraft: DischargeDraft | undefined = session.prepared
       if (!baseDraft) {
         const prep = await prepareDraft(props.identity, controller.signal)
@@ -3211,7 +3143,13 @@ async function bootstrapWorkstation() {
         }
       }
       if (baseDraft && baseDraft.fields?.length) {
-        if (!verifyAndApplyPatientIdentity(session.patient_identity || baseDraft.patient_identity, baseDraft)) return
+        if (
+          !verifyAndApplyPatientIdentity(
+            session.patient_identity || baseDraft.patient_identity,
+            baseDraft,
+          )
+        )
+          return
         applyRestoredSessionData(session, baseDraft, { silent: true })
         return
       }
@@ -3251,7 +3189,9 @@ async function refreshMaterialCoverage() {
   if (busy.value || refreshingCoverage.value) return
   const myKey = identityKey.value
   const prevVersion = draft.value?.version
-  const prevCounts = new Map((coverage.value?.sources || []).map((s) => [s.source_key, `${s.status}:${s.count ?? ''}`]))
+  const prevCounts = new Map(
+    (coverage.value?.sources || []).map((s) => [s.source_key, `${s.status}:${s.count ?? ''}`]),
+  )
   refreshingCoverage.value = true
   try {
     const fresh = await prepareDraft(props.identity, controller.signal)
@@ -3323,7 +3263,10 @@ function insertLabTrendToField(payload: { item: LabTrendItem; target: 'course' |
   const nextText = trimmed
     ? `${trimmed}${/[。；;！？!?\n]$/.test(trimmed) ? '\n' : '。\n'}${snippet}`
     : snippet
-  edit(payload.target, nextText, { label: `插入检验趋势：${payload.item.canonical_name}`, isManual: false })
+  edit(payload.target, nextText, {
+    label: `插入检验趋势：${payload.item.canonical_name}`,
+    isManual: false,
+  })
   locateSectionKey(payload.target)
   message.success(`已插入「${payload.item.canonical_name}」趋势至${targetField.title}`)
 }
@@ -3354,7 +3297,12 @@ async function submitSectionRevision(payload: {
   style_profile_key?: string
   supplements: ConfirmedSupplementInput[]
 }) {
-  if (!draft.value || !reviseTargetField.value || !isProseFieldKey(reviseTargetField.value.key) || revising.value) {
+  if (
+    !draft.value ||
+    !reviseTargetField.value ||
+    !isProseFieldKey(reviseTargetField.value.key) ||
+    revising.value
+  ) {
     return
   }
   const myKey = identityKey.value
@@ -3471,7 +3419,9 @@ async function saveDraftToServer(
         }
       }
       const expectedRev =
-        typeof opts.forceExpectedRevision === 'number' ? opts.forceExpectedRevision : serverDraftRevision.value
+        typeof opts.forceExpectedRevision === 'number'
+          ? opts.forceExpectedRevision
+          : serverDraftRevision.value
       const saved = await saveDraftSession(
         {
           ...props.identity,
@@ -3519,7 +3469,12 @@ async function saveDraftToServer(
       }
       const hasHttpResponse = Boolean((e as { response?: { status?: number } })?.response?.status)
       // 兼容未接入/未 mock draft-session 接口的纯离线历史单测（仅当从未建立服务端草稿且无真实 HTTP 响应时）
-      if (opts.forCheck && !hasHttpResponse && !hasServerDraftRevision.value && serverDraftRevision.value === 0) {
+      if (
+        opts.forCheck &&
+        !hasHttpResponse &&
+        !hasServerDraftRevision.value &&
+        serverDraftRevision.value === 0
+      ) {
         autoSaveStatus.value = 'idle'
         return 'unsupported'
       }
@@ -3670,7 +3625,9 @@ function applyRestoredSessionData(
   clearAutoSaveTimer()
   resetReview()
   values.value = restoredValues
-  confirmedSupplements.value = session.confirmed_supplements ? [...session.confirmed_supplements] : []
+  confirmedSupplements.value = session.confirmed_supplements
+    ? [...session.confirmed_supplements]
+    : []
   manualRanges.value = session.manual_ranges ? { ...session.manual_ranges } : {}
   selectionMap.value = {}
   reviseResult.value = null
@@ -3723,7 +3680,9 @@ function applyRestoredSessionData(
       currentVersion: currentMatVer,
       affectedFields,
       lockedDiffs,
-      prescriptionStatus: session.material_change_details?.prescription_status || baseDraft.verification?.prescription,
+      prescriptionStatus:
+        session.material_change_details?.prescription_status ||
+        baseDraft.verification?.prescription,
     }
     materialDiffNotice.value = affectedFields.length
       ? `恢复草稿时检测到病历材料已变化（涉及：${affectedFields.map((k) => SECTION_TITLES[k] || k).join('、')}），已保留原手稿，请先核对差异后再自检与审核。`
@@ -3743,7 +3702,9 @@ function applyRestoredSessionData(
 
   if (!opts.silent) {
     if (materialChanged) {
-      message.warning(`已恢复原有手稿（修订 #${session.draft_revision}），但病历材料已变化，请先核对差异`)
+      message.warning(
+        `已恢复原有手稿（修订 #${session.draft_revision}），但病历材料已变化，请先核对差异`,
+      )
     } else {
       message.success(`已恢复暂存草稿（修订 #${session.draft_revision}）`)
     }
@@ -3783,11 +3744,20 @@ async function restoreDraftSession() {
     if (!baseDraft || !baseDraft.fields?.length) {
       throw new Error('未能加载当前病历编辑上下文，已保留服务端暂存内容，请稍后重试')
     }
-    if (!verifyAndApplyPatientIdentity(session.patient_identity || baseDraft.patient_identity, baseDraft)) return
+    if (
+      !verifyAndApplyPatientIdentity(
+        session.patient_identity || baseDraft.patient_identity,
+        baseDraft,
+      )
+    )
+      return
     applyRestoredSessionData(session, baseDraft, { silent: false })
   } catch (e) {
     if (controller.signal.aborted || myKey !== identityKey.value) return
-    error.value = extractApiErrorMessageFromError(e, '恢复暂存草稿失败，服务端暂存内容已保留，请稍后重试')
+    error.value = extractApiErrorMessageFromError(
+      e,
+      '恢复暂存草稿失败，服务端暂存内容已保留，请稍后重试',
+    )
   } finally {
     if (myKey === identityKey.value) busy.value = false
   }
@@ -3824,7 +3794,10 @@ async function runCheck() {
     pendingCursorId.value = ''
     highlightedPendingId.value = ''
     if (result.event_timeline) {
-      eventTimelineSource.value = { course: values.value.course ?? '', items: result.event_timeline }
+      eventTimelineSource.value = {
+        course: values.value.course ?? '',
+        items: result.event_timeline,
+      }
     }
     await nextTick()
     const target = problems.value.length ? problemList.value : taskList.value
@@ -3960,14 +3933,27 @@ async function generate(options?: GenerateDraftOptions) {
 }
 
 async function review() {
-  if (!draft.value?.can_review || busy.value || !allChecked.value || !confirmed.value || !checked.value || restoredMaterialMismatch.value) return
+  if (
+    !draft.value?.can_review ||
+    busy.value ||
+    !allChecked.value ||
+    !confirmed.value ||
+    !checked.value ||
+    restoredMaterialMismatch.value
+  )
+    return
   const mySeq = ++requestSeq
   const myKey = identityKey.value
   const myEditSeq = localEditSeq.value
   busy.value = true
   view.value = 'check'
   try {
-    const result = await reviewDraft(request(), checked.value.check_id, [...acknowledged.value], controller.signal)
+    const result = await reviewDraft(
+      request(),
+      checked.value.check_id,
+      [...acknowledged.value],
+      controller.signal,
+    )
     if (controller.signal.aborted || myKey !== identityKey.value || mySeq !== requestSeq) return
     if (localEditSeq.value !== myEditSeq) {
       lateResponseNotice.value = '审核返回期间正文已变动，已自动丢弃旧审核结果，请重新运行自检。'
@@ -4031,13 +4017,14 @@ watchEffect(() => {
     })
     return
   }
-  const badge: { label: string; tone: 'red' | 'green' | 'blue' | 'neutral' } = showPrepareSheet.value
-    ? { label: '待起草', tone: 'blue' }
-    : canExportReviewed.value
-      ? { label: '已审核', tone: 'green' }
-      : problems.value.length > 0
-        ? { label: `${problems.value.length} 项必须修正`, tone: 'red' }
-        : { label: '待审核', tone: 'blue' }
+  const badge: { label: string; tone: 'red' | 'green' | 'blue' | 'neutral' } =
+    showPrepareSheet.value
+      ? { label: '待起草', tone: 'blue' }
+      : canExportReviewed.value
+        ? { label: '已审核', tone: 'green' }
+        : problems.value.length > 0
+          ? { label: `${problems.value.length} 项必须修正`, tone: 'red' }
+          : { label: '待审核', tone: 'blue' }
   emit('status-change', {
     caseKey: identityKey.value,
     badge,
@@ -4338,7 +4325,9 @@ article div {
   padding: 14px 10px;
   margin: 0 -10px;
   border-radius: 8px;
-  transition: background-color 0.2s ease, box-shadow 0.2s ease;
+  transition:
+    background-color 0.2s ease,
+    box-shadow 0.2s ease;
 }
 .prose-section-group > .field:first-of-type {
   border-top: 0;
@@ -4400,7 +4389,10 @@ article div {
   border-color: transparent;
   border-radius: 8px;
   padding: 8px 10px;
-  transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
+  transition:
+    border-color 0.15s ease,
+    background-color 0.15s ease,
+    box-shadow 0.15s ease;
 }
 .paper-editor :deep(textarea.ant-input:hover),
 :deep(.paper-editor.ant-input:hover) {
@@ -4549,11 +4541,15 @@ summary {
 .review-task {
   padding: 4px 6px;
   border-radius: 6px;
-  transition: background-color 0.2s ease, box-shadow 0.2s ease;
+  transition:
+    background-color 0.2s ease,
+    box-shadow 0.2s ease;
 }
 .is-located {
   background: var(--mq-brand-tint-10) !important;
-  box-shadow: inset 3px 0 0 var(--mq-brand-600), 0 0 0 1px var(--mq-brand-200);
+  box-shadow:
+    inset 3px 0 0 var(--mq-brand-600),
+    0 0 0 1px var(--mq-brand-200);
 }
 .diag-baseline {
   margin: 0 0 8px;
