@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest'
 import {
   clinicalSourceForRequest,
+  formatClinicalSourceErrorMessage,
   resetClinicalSourceMode,
   setClinicalSourceMode,
   setPageClinicalSource,
@@ -74,5 +75,19 @@ describe('固定东华来源，历史与材料专用入口保持中立', () => {
     expect(clinicalSourceForRequest(url)).toBe('legacy_pg')
     window.history.replaceState({}, '', '/workstation-v5/stats?source_id=independent_cdm')
     expect(clinicalSourceForRequest(url)).toBe('independent_cdm')
+  })
+
+  it('出院记录科室风格配置接口不附加独立 CDM 头，且临床源英文错误码转译为清晰中文', () => {
+    expect(clinicalSourceForRequest('/api/v1/discharge-records/style-profiles', 'GET')).toBeUndefined()
+    expect(clinicalSourceForRequest('/api/v1/discharge-records/style-profiles/default', 'PUT')).toBeUndefined()
+    expect(clinicalSourceForRequest('/api/v1/discharge-records/style-profiles/extract', 'POST')).toBeUndefined()
+    expect(clinicalSourceForRequest('/api/v1/discharge-records/style-profiles/呼吸内科', 'DELETE')).toBeUndefined()
+    // 普通病例起草接口仍保持默认临床源策略
+    expect(clinicalSourceForRequest('/api/v1/discharge-records/generate', 'POST')).toBe('independent_cdm')
+
+    const localized = formatClinicalSourceErrorMessage('clinical_source_disabled')
+    expect(localized).toContain('当前临床数据源未启用')
+    expect(localized).not.toBe('clinical_source_disabled')
+    expect(formatClinicalSourceErrorMessage('自定义中文错误')).toBe('自定义中文错误')
   })
 })

@@ -943,5 +943,73 @@ def test_clinical_sources_extracts_tri_key_for_all_workstation_discharge_routes(
         assert getattr(state, "remediation_result_identity", None) == sample_id, f"Missing identity for {method} {path}"
 
 
+def test_clinical_sources_exempts_discharge_style_profile_config_routes(monkeypatch):
+    """出院记录科室风格配置仅读写业务库 sync_config_registry，在固定东华 CDM 且未启用独立 CDM 时
+    不得误报 409 clinical_source_disabled；但普通非样本病例起草仍须严格受独立 CDM 开关约束。
+    """
+    from types import SimpleNamespace
+    from fastapi import HTTPException
+    from app.services import clinical_sources as cs
+
+    monkeypatch.setenv("MEDQC_CLINICAL_SOURCE_MODE", "fixed_donghua_cdm")
+    monkeypatch.setattr(
+        cs,
+        "configuration",
+        lambda: cs.SourceSettings(
+            default_source="independent_cdm",
+            legacy_enabled=False,
+            cdm=cs.CDMProfile(enabled=False),
+        ),
+    )
+
+    for method, path in [
+        ("GET", "/api/v1/discharge-records/style-profiles"),
+        ("PUT", "/api/v1/discharge-records/style-profiles/default"),
+        ("POST", "/api/v1/discharge-records/style-profiles/extract"),
+        ("PUT", "/api/v1/discharge-records/style-profiles/呼吸内科"),
+        ("DELETE", "/api/v1/discharge-records/style-profiles/呼吸内科"),
+    ]:
+        state = SimpleNamespace()
+        req = SimpleNamespace(
+            method=method,
+            url=SimpleNamespace(path=path),
+            headers={},
+            query_params={},
+            path_params={},
+            state=state,
+        )
+        cs.prepare_request(req)
+        assert state.clinical_source["id"] == "legacy_pg"
+
+    # 非法/冲突临床来源参数仍须 422 拦截
+    conflict_req = SimpleNamespace(
+        method="GET",
+        url=SimpleNamespace(path="/api/v1/discharge-records/style-profiles"),
+        headers={"x-clinical-source": "independent_cdm"},
+        query_params={"source_id": "legacy_pg"},
+        path_params={},
+        state=SimpleNamespace(),
+    )
+    with pytest.raises(HTTPException) as conflict_err:
+        cs.prepare_request(conflict_req)
+    assert conflict_err.value.status_code == 422
+    assert conflict_err.value.detail == "clinical_source_selection_conflict"
+
+    # 普通非样本病例的临床起草路由在独立 CDM 未启用时仍须严格返回 409 clinical_source_disabled
+    ordinary_state = SimpleNamespace(
+        remediation_result_identity={"institute_id": "HOSP-REAL", "patient_id": "P100606", "visit_id": "V100606"}
+    )
+    ordinary_req = SimpleNamespace(
+        method="POST",
+        url=SimpleNamespace(path="/api/v1/discharge-records/generate"),
+        headers={},
+        query_params={},
+        path_params={},
+        state=ordinary_state,
+    )
+    with pytest.raises(HTTPException) as disabled_err:
+        cs.prepare_request(ordinary_req)
+    assert disabled_err.value.status_code == 409
+    assert disabled_err.value.detail == "clinical_source_disabled"
 
 

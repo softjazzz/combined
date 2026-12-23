@@ -97,6 +97,12 @@ export function clinicalSourceForRequest(
       return undefined
     }
     if (
+      request.pathname === '/api/v1/discharge-records/style-profiles' ||
+      request.pathname.startsWith('/api/v1/discharge-records/style-profiles/')
+    ) {
+      return undefined
+    }
+    if (
       request.pathname.includes('/workspace/batch-jobs/') ||
       request.searchParams.has('job_id') ||
       hasJobIdParam
@@ -138,4 +144,33 @@ export function setPageClinicalSource(source: string): void {
   url.searchParams.set('source_id', target)
   window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`)
   notifySourceChange()
+}
+
+const CLINICAL_SOURCE_ERROR_MESSAGES: Record<string, string> = {
+  clinical_source_disabled:
+    '当前临床数据源未启用，无法读取该病历。请先在「数据源配置」中启用东华 CDM，或使用已登记的样本病历入口。',
+  ordinary_source_fixed_donghua_cdm:
+    '当前部署已固定使用东华 CDM 数据源，不能切换至原有数据源。',
+  clinical_source_credentials_unavailable:
+    '临床数据源访问凭据不可用，请联系管理员核查服务端配置。',
+  clinical_source_configuration_unavailable:
+    '临床数据源配置暂不可用，请稍后重试或联系管理员。',
+  clinical_source_configuration_invalid:
+    '临床数据源配置无效，请联系管理员核查数据源设置。',
+  clinical_source_selection_conflict:
+    '临床数据源选择参数冲突，请刷新页面后重试。',
+  unknown_clinical_source:
+    '所选临床数据源无效，请刷新页面后重试。',
+  clinical_material_identity_not_registered:
+    '当前样本病历尚未完成本地材料登记，无法直接读取，请先同步或选择已登记样本。',
+  clinical_material_identity_incomplete:
+    '病历三键身份信息不完整，无法读取临床材料。',
+  clinical_material_identity_unavailable:
+    '当前病历材料身份不可用，请返回列表重新打开。',
+}
+
+/** 将后端临床数据源英文错误码转为面向医生的中文说明；非已知错误码原样透传。 */
+export function formatClinicalSourceErrorMessage(rawMessage: string): string {
+  const key = rawMessage.trim()
+  return CLINICAL_SOURCE_ERROR_MESSAGES[key] ?? rawMessage
 }

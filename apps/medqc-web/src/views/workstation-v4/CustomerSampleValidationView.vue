@@ -1270,7 +1270,7 @@
     <a-modal
       v-model:open="editableCopyOpen"
       :title="null"
-      :width="editableCopyReadonly ? '100vw' : 'min(1720px, calc(100vw - 24px))'"
+      :width="editableCopyReadonly ? '100%' : 'min(1720px, calc(100% - 24px))'"
       :style="editableCopyReadonly ? { top: '0', paddingBottom: '0', maxWidth: 'none' } : undefined"
       :body-style="
         editableCopyReadonly ? { height: '100%', padding: 0, overflow: 'hidden' } : undefined
