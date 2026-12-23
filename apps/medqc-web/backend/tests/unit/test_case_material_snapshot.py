@@ -480,8 +480,9 @@ def test_dependency_inventory_covers_physical_readers():
     assert "inpat_registration" in OPTIONAL and "daily_course_record" not in OPTIONAL
 
 
+# U1 / CHG-A04（MEDQC-611）：取消 06-01-04 专项未检出明确矛盾时粗暴覆写主抽取 present 结论，reference 夹具固定回放为 compliant。
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case_index,mature,expected", [(0,True,"compliant"),(1,True,"non_compliant"),(1,False,"data_gap")])
+@pytest.mark.parametrize("case_index,mature,expected", [(0,True,"compliant"),(1,True,"compliant"),(1,False,"compliant")])
 async def test_frozen_material_survives_native_binding_and_canonical(monkeypatch, tmp_path, case_index, mature, expected):
     # 主抽取与专项均为固定夹具；只验材料重放/正式结果合同，不声称医学模型准确性。
     from tests.unit import test_exam_poc_acceptance as acceptance
