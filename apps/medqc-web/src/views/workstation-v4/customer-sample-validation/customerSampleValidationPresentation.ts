@@ -155,16 +155,28 @@ export function getBatchJobStatusTagClass(status?: string): string {
 }
 
 export function syncJobStatusText(status?: string): string {
-  const normalized = String(status || '').toLowerCase()
-  if (normalized === 'completed') return '已完成'
+  const normalized = String(status || '').trim().toLowerCase()
+  if (normalized === 'completed' || normalized === 'succeeded') return '执行成功'
+  if (normalized === 'completed_with_source_limitations') return '执行完成（来源受限）'
+  if (normalized === 'source_limited') return '来源受限'
+  if (normalized === 'recovery_required') return '等待恢复'
   if (normalized === 'running') return '执行中'
-  if (normalized === 'failed') return '失败'
-  return '排队中'
+  if (normalized === 'failed') return '执行失败'
+  if (normalized === 'queued') return '排队中'
+  if (normalized === 'cancelled' || normalized === 'canceled') return '已取消'
+  return '状态未知'
 }
 
 export function syncJobStatusColor(status?: string): string {
-  const normalized = String(status || '').toLowerCase()
-  if (normalized === 'completed') return 'success'
+  const normalized = String(status || '').trim().toLowerCase()
+  if (normalized === 'completed' || normalized === 'succeeded') return 'success'
+  if (
+    normalized === 'completed_with_source_limitations' ||
+    normalized === 'source_limited' ||
+    normalized === 'recovery_required'
+  ) {
+    return 'warning'
+  }
   if (normalized === 'running') return 'processing'
   if (normalized === 'failed') return 'error'
   return 'default'

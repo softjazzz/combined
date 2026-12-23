@@ -36,12 +36,17 @@ export function useCustomerSampleSyncPresentation(
       ['primary_visible', 'detail_sync', 'bundle_refresh', 'completed'].includes(syncPhase.value),
   )
   const syncCustomerStepText = computed(() => {
-    const status = String(syncJobDetail.value?.status || '').toLowerCase()
-    if (status === 'completed') return '文书已就绪'
-    if (status === 'failed') return '同步未完成，已保留现有病历'
+    const status = String(syncJobDetail.value?.status || '').trim().toLowerCase()
+    if (status === 'completed' || status === 'succeeded') return '同步执行成功（资料完整性尚未核验）'
+    if (status === 'completed_with_source_limitations') return '执行完成（来源受限，资料完整性尚未核验）'
+    if (status === 'source_limited') return '来源受限（资料完整性尚未核验）'
+    if (status === 'recovery_required') return '等待恢复'
+    if (status === 'failed') return '执行失败，已保留现有病历'
+    if (status === 'cancelled' || status === 'canceled') return '已取消'
     if (syncPrimaryVisible.value) return '病历已进入样本池，文书整理中'
     if (status === 'running') return '正在同步病历基本信息'
-    return '等待同步开始'
+    if (status === 'queued' || !status) return '排队中，等待同步开始'
+    return '状态未知'
   })
   const syncHospitalizationSummary = computed(() => {
     const hospitalization = syncJobDetail.value?.summary?.hospitalization_scope
@@ -184,9 +189,20 @@ export function useCustomerSampleSyncPresentation(
     }
     if (normalizedStatus === 'completed' && rowsUpserted === 0) {
       return {
-        title: '文书已就绪',
-        description: '已完成病历核对，本次未发现需要更新的内容。',
-        className: 'border-emerald-200 bg-emerald-50 text-emerald-700',
+        title: '同步执行成功（无新增写入）',
+        description:
+          '本次同步任务已按配置执行结束，未发现新增写入记录；不代表全部住院资料已齐全。',
+        className: 'border-slate-200 bg-slate-50 text-slate-700',
+      }
+    }
+    if (
+      normalizedStatus === 'completed_with_source_limitations' ||
+      normalizedStatus === 'source_limited'
+    ) {
+      return {
+        title: '执行完成（来源受限）',
+        description: '存在来源受限接口，数据完整性尚未核验，请结合实际质控任务核对。',
+        className: 'border-amber-200 bg-amber-50 text-amber-800',
       }
     }
     return null
@@ -205,26 +221,67 @@ export function useCustomerSampleSyncPresentation(
 
     if (normalizedStatus === 'failed') {
       return {
-        title: '同步失败',
+        title: '执行失败',
         summary: customerFacingSyncError(job?.error_message),
-        description: '',
+        description: '数据完整性：尚未核验；本次同步不联动质控。',
         className: 'border-rose-200 bg-rose-50/70 text-rose-700',
         dotClassName: 'bg-rose-500',
         canRetry: true,
         canDismiss: true,
       }
     }
-    if (normalizedStatus === 'completed') {
+    if (
+      normalizedStatus === 'completed_with_source_limitations' ||
+      normalizedStatus === 'source_limited'
+    ) {
       const notice = syncResultNotice.value
       return {
-        title: notice?.title || '文书已就绪',
+        title: notice?.title || '执行完成（来源受限）',
         summary: notice?.description || progressSummary,
-        description: notice ? progressSummary : '',
-        className: notice
+        description: `${progressSummary} · 数据完整性：来源受限，尚未核验`,
+        className: 'border-amber-200 bg-amber-50/70 text-amber-800',
+        dotClassName: 'bg-amber-500',
+        canRetry: true,
+        canDismiss: true,
+      }
+    }
+    if (normalizedStatus === 'recovery_required') {
+      return {
+        title: '等待恢复',
+        summary: progressSummary,
+        description: '存在未完成同步单元，数据完整性：尚未核验。',
+        className: 'border-amber-200 bg-amber-50/70 text-amber-800',
+        dotClassName: 'bg-amber-500',
+        canRetry: true,
+        canDismiss: true,
+      }
+    }
+    if (normalizedStatus === 'completed' || normalizedStatus === 'succeeded') {
+      const notice = syncResultNotice.value
+      const hasWarningNotice =
+        Boolean(notice) && !notice?.title.startsWith('同步执行成功')
+      return {
+        title: notice?.title || '同步执行成功',
+        summary: notice?.description || progressSummary,
+        description: notice
+          ? `${progressSummary} · 数据完整性：尚未核验`
+          : '执行成功不代表全部住院资料已经齐全（数据完整性：尚未核验）。',
+        className: hasWarningNotice
           ? 'border-amber-200 bg-amber-50/70 text-amber-800'
           : 'border-emerald-200 bg-emerald-50/60 text-emerald-700',
-        dotClassName: notice ? 'bg-amber-500' : 'bg-emerald-500',
-        canRetry: Boolean(notice),
+        dotClassName: hasWarningNotice ? 'bg-amber-500' : 'bg-emerald-500',
+        canRetry: hasWarningNotice,
+        canDismiss: true,
+      }
+    }
+    if (normalizedStatus && !['queued', 'running'].includes(normalizedStatus)) {
+      return {
+        title: normalizedStatus === 'cancelled' || normalizedStatus === 'canceled' ? '已取消' : '状态未知',
+        summary: progressSummary,
+        description: '数据完整性：尚未核验；未将未知状态视为执行成功。',
+        className: 'border-slate-200 bg-slate-50 text-slate-700',
+        dotClassName: 'bg-slate-400',
+        canRetry: false,
         canDismiss: true,
       }
     }

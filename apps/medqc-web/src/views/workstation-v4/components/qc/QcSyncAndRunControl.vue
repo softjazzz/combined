@@ -223,12 +223,55 @@
           </li>
         </ol>
 
+        <dl
+          class="qc-sync-and-run-control__dimensions"
+          aria-label="三维度状态概览"
+          data-testid="sync-and-qc-dimensions"
+        >
+          <div class="qc-sync-and-run-control__dimension">
+            <dt>同步执行</dt>
+            <dd>
+              <span
+                :class="statusPillClass(syncDimensionView.tone)"
+                data-testid="sync-and-qc-dim-sync"
+              >{{ syncDimensionView.label }}</span>
+            </dd>
+          </div>
+          <div class="qc-sync-and-run-control__dimension">
+            <dt>数据完整性</dt>
+            <dd>
+              <span
+                :class="statusPillClass(completenessDimensionView.tone)"
+                data-testid="sync-and-qc-dim-completeness"
+              >{{ completenessDimensionView.compactLabel }}</span>
+            </dd>
+          </div>
+          <div class="qc-sync-and-run-control__dimension">
+            <dt>病历质控</dt>
+            <dd>
+              <span
+                :class="statusPillClass(qcDimensionView.tone)"
+                data-testid="sync-and-qc-dim-qc"
+              >{{ qcDimensionView.label }}</span>
+              <span
+                v-if="qcDimensionView.metricsText"
+                class="qc-sync-and-run-control__dimension-metrics"
+                data-testid="sync-and-qc-dim-qc-metrics"
+              >{{ qcDimensionView.metricsText }}</span>
+            </dd>
+          </div>
+        </dl>
+
         <p
           class="qc-sync-and-run-control__progress-summary"
           :class="{ 'is-error': progressState === 'failed', 'is-empty': progressState === 'empty' }"
           role="status"
         >
           {{ progressSummary }}
+        </p>
+
+        <p class="qc-sync-and-run-control__boundary-note">
+          {{ SYNC_STATUS_UNIFIED_NOTE }}
         </p>
 
         <footer
@@ -279,6 +322,14 @@ import {
 } from '@/api/sync'
 import { getSichuanWorkspaceBatchJob } from '@/services/sichuan-rule-workspace-service'
 import { useAuthStore } from '@/stores/auth'
+import {
+  resolveDataCompletenessStatus,
+  resolveQcLinkageStatus,
+  resolveSyncExecutionStatus,
+  statusPillClass,
+  SYNC_STATUS_UNIFIED_NOTE,
+  type LinkedQcJobInput,
+} from '@/views/workstation-v4/components/system-config/syncStatusPresentation'
 
 import type { QcRecordCarePhase } from './QcRecordResultTable.vue'
 
@@ -355,6 +406,11 @@ const selectedEndDate = ref('')
 const finalDateWindowUsesDefault = ref(false)
 const dateRangeError = ref('')
 const retryableQcPayload = ref<AutoQcSyncTriggerPayload | null>(null)
+const syncExecutionRawStatus = ref<string>('queued')
+const latestAutoQcSummary = ref<SyncAutoQcSummary | null>(null)
+const latestLinkedQcJob = ref<LinkedQcJobInput | null>(null)
+const qcTriggerFailed = ref(false)
+const qcPollFailed = ref(false)
 let pollTimer: number | null = null
 let syncStatusPollTimer: number | null = null
 let jobPollFailureCount = 0
@@ -394,9 +450,28 @@ const finalDateRangeHint = computed(() =>
     ? '未提供完整结果筛选日期，已默认最近7天（含今日），可按需调整。'
     : '已沿用当前结果筛选日期，可按需调整。',
 )
+const syncDimensionView = computed(() =>
+  resolveSyncExecutionStatus({ status: syncExecutionRawStatus.value }),
+)
+const completenessDimensionView = computed(() =>
+  resolveDataCompletenessStatus({ executionStatus: syncExecutionRawStatus.value }),
+)
+const qcDimensionView = computed(() =>
+  resolveQcLinkageStatus({
+    mode: 'linked_qc',
+    autoQc: latestAutoQcSummary.value,
+    linkedJob: latestLinkedQcJob.value,
+    qcTriggerFailed: qcTriggerFailed.value,
+    requestFailed: qcPollFailed.value,
+  }),
+)
 const progressTitle = computed(() => {
-  if (progressState.value === 'completed') return '质控已完成'
-  if (progressState.value === 'empty') return '同步已完成'
+  if (progressState.value === 'completed') {
+    if (qcDimensionView.value.code === 'results_with_data_gap') return '已出结果（存在待核实）'
+    if (qcDimensionView.value.code === 'partial_failed') return '部分执行失败'
+    return '质控已出结果'
+  }
+  if (progressState.value === 'empty') return '同步执行成功（未启动质控）'
   if (progressState.value === 'failed') return '未能完成'
   return '正在同步并质控'
 })
@@ -632,6 +707,11 @@ function resetProgress() {
   progressSteps.value = createProgressSteps()
   progressSummary.value = ''
   enqueueingConfirmationCount = 0
+  syncExecutionRawStatus.value = 'queued'
+  latestAutoQcSummary.value = null
+  latestLinkedQcJob.value = null
+  qcTriggerFailed.value = false
+  qcPollFailed.value = false
 }
 
 function setStepStatus(index: number, status: ProgressStepStatus) {
@@ -906,13 +986,62 @@ function getAutoQcSummary(response: SyncTriggerResponse): SyncAutoQcSummary | nu
   return isRecord(response.auto_qc) ? (response.auto_qc as SyncAutoQcSummary) : null
 }
 
-function finalizeCompletedJob() {
+function optionalCount(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : null
+}
+
+function extractLinkedQcJobInput(raw: unknown): LinkedQcJobInput {
+  if (!isRecord(raw)) return {}
+  const summary = isRecord(raw.summary) ? raw.summary : null
+  return {
+    jobId: textValue(raw.id) || undefined,
+    status: textValue(raw.status) || undefined,
+    executionStatus:
+      textValue(raw.execution_status) || textValue(summary?.execution_status) || undefined,
+    errorMessage: textValue(raw.error_message) || undefined,
+    totalRecords: optionalCount(raw.total_records ?? summary?.total_records),
+    executedRules: optionalCount(
+      raw.rule_count ?? summary?.completed_rule_count ?? summary?.total_rules,
+    ),
+    compliantCount: optionalCount(raw.compliant_records ?? summary?.compliant_count),
+    nonCompliantCount: optionalCount(
+      summary?.non_compliant_count ?? summary?.issue_count ?? raw.issue_records,
+    ),
+    dataGapCount: optionalCount(
+      raw.data_gap_count ?? summary?.data_gap_count ?? summary?.uncertain_count,
+    ),
+    technicalFailureCount: optionalCount(
+      raw.technical_failure_count ?? summary?.technical_failure_count,
+    ),
+    notApplicableCount: optionalCount(
+      raw.not_applicable_count ?? summary?.not_applicable_count,
+    ),
+    failedRecordCount: optionalCount(raw.failed_count ?? summary?.failed_count),
+  }
+}
+
+function finalizeCompletedJob(batchJobData?: unknown) {
   clearPollingTimers()
   clearPersistedJob()
   retryableQcPayload.value = null
+  qcPollFailed.value = false
+  syncExecutionRawStatus.value = 'succeeded'
+  if (batchJobData !== undefined) {
+    latestLinkedQcJob.value = extractLinkedQcJobInput(batchJobData)
+  }
   completeStepsThrough(4)
   progressState.value = 'completed'
-  progressSummary.value = '质控已完成，结果已刷新。'
+  const qcView = qcDimensionView.value
+  if (qcView.code === 'partial_failed') {
+    progressSummary.value =
+      '质控已完成，结果已刷新（部分执行失败，技术失败与待核实已分别统计；不代表全部病历合规或资料完整）。'
+  } else if (qcView.code === 'results_with_data_gap') {
+    progressSummary.value =
+      '质控已完成，结果已刷新（存在待核实项，不代表全部规则已完成有效医学判断或资料齐全）。'
+  } else {
+    progressSummary.value =
+      '质控已完成，结果已刷新。本次仅表示质控任务已出结果，不代表全部病历合规或住院资料已齐全。'
+  }
   emit('completed')
 }
 
@@ -920,6 +1049,7 @@ function finalizeNoEligibleRecord() {
   clearPollingTimers()
   clearPersistedJob()
   retryableQcPayload.value = null
+  syncExecutionRawStatus.value = 'succeeded'
   completeStepsThrough(2)
   markPendingStepsAsSkipped(3)
   progressState.value = 'empty'
@@ -929,6 +1059,8 @@ function finalizeNoEligibleRecord() {
 function finalizeRetryableEnqueueFailure(payload: AutoQcSyncTriggerPayload) {
   clearPollingTimers()
   retryableQcPayload.value = payload
+  syncExecutionRawStatus.value = 'succeeded'
+  qcTriggerFailed.value = true
   completeStepsThrough(2)
   setStepStatus(3, 'failed')
   setStepStatus(4, 'pending')
@@ -940,6 +1072,11 @@ function finalizeFailure(message: string, failedStepIndex: number) {
   clearPollingTimers()
   clearPersistedJob()
   retryableQcPayload.value = null
+  if (failedStepIndex <= 1) {
+    syncExecutionRawStatus.value = 'failed'
+  } else if (failedStepIndex >= 2) {
+    syncExecutionRawStatus.value = 'succeeded'
+  }
   setStepStatus(failedStepIndex, 'failed')
   progressState.value = 'failed'
   progressSummary.value = message
@@ -955,6 +1092,8 @@ function scheduleJobPoll(jobId: string) {
 function handleJobPollFailure(jobId: string) {
   jobPollFailureCount += 1
   if (jobPollFailureCount >= MAX_CONSECUTIVE_JOB_POLL_FAILURES) {
+    latestLinkedQcJob.value = null
+    qcPollFailed.value = true
     finalizeFailure('质控任务状态连续获取失败，请稍后刷新结果页查看。', 3)
     return
   }
@@ -973,12 +1112,14 @@ async function pollBatchJob(jobId: string) {
       return
     }
     jobPollFailureCount = 0
+    qcPollFailed.value = false
+    latestLinkedQcJob.value = extractLinkedQcJobInput(response.data)
 
     const status = String(response.data.status || '')
       .trim()
       .toLowerCase()
     if (status === 'completed') {
-      finalizeCompletedJob()
+      finalizeCompletedJob(response.data)
       return
     }
     if (['failed', 'canceled', 'cancelled'].includes(status)) {
@@ -988,6 +1129,7 @@ async function pollBatchJob(jobId: string) {
     }
 
     progressState.value = 'qc'
+    syncExecutionRawStatus.value = 'succeeded'
     completeStepsThrough(2)
     setStepStatus(3, 'active')
     progressSummary.value = '正在执行质控，完成后会自动刷新当前结果页。'
@@ -1004,6 +1146,10 @@ async function pollBatchJob(jobId: string) {
 async function beginBatchJobTracking(jobId: string) {
   clearSyncStatusPollTimer()
   jobPollFailureCount = 0
+  qcTriggerFailed.value = false
+  qcPollFailed.value = false
+  syncExecutionRawStatus.value = 'succeeded'
+  latestLinkedQcJob.value = { jobId, status: 'running' }
   persistJob(jobId)
   progressState.value = 'qc'
   completeStepsThrough(2)
@@ -1062,6 +1208,7 @@ async function pollSyncStatus(payload: AutoQcSyncTriggerPayload) {
 
 function waitForBackgroundSync(payload: AutoQcSyncTriggerPayload, pollImmediately: boolean) {
   progressState.value = 'syncing'
+  syncExecutionRawStatus.value = 'running'
   completeStepsThrough(0)
   setStepStatus(1, 'active')
   setStepStatus(2, 'pending')
@@ -1082,24 +1229,29 @@ async function handleTriggerResponse(
     return
   }
   if (response.success === false) {
+    syncExecutionRawStatus.value = 'failed'
     finalizeFailure(`同步未完成，未启动质控：${getResponseError(response, '请稍后重试。')}`, 1)
     return
   }
 
+  syncExecutionRawStatus.value = 'succeeded'
   completeStepsThrough(1)
   setStepStatus(2, 'active')
   const autoQc = getAutoQcSummary(response)
+  latestAutoQcSummary.value = autoQc
   if (!autoQc) {
     if (isPendingSyncResponse(response)) {
       waitForBackgroundSync(payload, false)
       return
     }
+    qcTriggerFailed.value = false
     finalizeFailure('同步已完成，但未收到自动质控状态，请稍后刷新结果页查看。', 2)
     return
   }
   if (isAutoQcEnqueueing(autoQc) && !textValue(autoQc.job_id)) {
     enqueueingConfirmationCount += 1
     if (enqueueingConfirmationCount >= MAX_ENQUEUEING_CONFIRMATIONS) {
+      qcTriggerFailed.value = true
       finalizeFailure('质控任务创建或恢复超时，请稍后重试。', 3)
       return
     }
@@ -1113,6 +1265,7 @@ async function handleTriggerResponse(
     return
   }
   if (isAutoQcFailure(autoQc)) {
+    qcTriggerFailed.value = true
     finalizeFailure('同步已完成，但未能启动质控，请稍后重试。', 3)
     return
   }
@@ -1170,6 +1323,7 @@ async function startSyncAndQc() {
   retryableQcPayload.value = null
   resetProgress()
   progressState.value = 'syncing'
+  syncExecutionRawStatus.value = 'running'
   setStepStatus(0, 'active')
   progressSummary.value = '正在检查同步条件。'
 
@@ -1189,6 +1343,7 @@ async function restorePersistedJob() {
   resetProgress()
   if (persisted.stage === 'syncing') {
     progressState.value = 'syncing'
+    syncExecutionRawStatus.value = 'running'
     completeStepsThrough(0)
     setStepStatus(1, 'active')
     progressSummary.value = '正在恢复此前的同步进度。'
@@ -1196,6 +1351,8 @@ async function restorePersistedJob() {
     return
   }
   progressState.value = 'qc'
+  syncExecutionRawStatus.value = 'succeeded'
+  latestLinkedQcJob.value = { jobId: persisted.jobId, status: 'running' }
   completeStepsThrough(2)
   setStepStatus(3, 'active')
   progressSummary.value = '正在恢复此前的质控进度。'
@@ -1557,6 +1714,51 @@ onUnmounted(() => {
   color: inherit;
   font-size: 11px;
   font-weight: 500;
+}
+
+.qc-sync-and-run-control__dimensions {
+  display: grid;
+  gap: 8px;
+  margin: 10px 22px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--mq-border);
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-bg-subtle);
+}
+
+.qc-sync-and-run-control__dimension {
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+
+.qc-sync-and-run-control__dimension dt {
+  margin: 0;
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
+  font-weight: 600;
+}
+
+.qc-sync-and-run-control__dimension dd {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.qc-sync-and-run-control__dimension-metrics {
+  color: var(--mq-text-secondary);
+  font-size: var(--mq-font-12);
+  line-height: 1.5;
+}
+
+.qc-sync-and-run-control__boundary-note {
+  margin: 8px 22px 0;
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
+  line-height: 1.6;
 }
 
 .qc-sync-and-run-control__progress-summary {
