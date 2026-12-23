@@ -19,6 +19,13 @@ from typing import Any
 from weakref import WeakKeyDictionary
 
 from ..material_review import material_review_active
+from .clinical_fact_reuse_telemetry import (
+    record_actual_llm_calls,
+    record_consumed,
+    record_generated,
+    record_logical_request,
+    record_reuse_hit,
+)
 from .course_body_fact_extraction import _restore_whitespace_quote
 from .exam_report_identity import report_status_blocks_release
 from .llm_prompt_privacy import (
@@ -335,6 +342,9 @@ async def verify_pathology_reports_substance(
             )
             cached_states = session_cache.get(cache_key)
             if cached_states is not None and len(cached_states) == len(candidates):
+                record_logical_request("pathology_report_substance")
+                record_consumed("pathology_report_substance")
+                record_reuse_hit("pathology_report_substance")
                 return PathologyReportSubstanceResult(
                     {
                         id(row): state
@@ -505,6 +515,11 @@ async def verify_pathology_reports_substance(
             else {id(row): "uncertain_or_conflict" for row in batch_rows}
         )
 
+    record_logical_request("pathology_report_substance")
+    record_actual_llm_calls("pathology_report_substance", calls)
+    if all_resolved:
+        record_generated("pathology_report_substance")
+        record_consumed("pathology_report_substance")
     if all_resolved and session_cache is not None and cache_key is not None:
         session_cache[cache_key] = tuple(
             all_verdicts.get(id(row), "uncertain_or_conflict") for row in candidates
@@ -544,7 +559,12 @@ def _report_exists(
 
 
 _IN_PROGRESS_REPORT_STATUSES = frozenset({"待报告", "待审核", "审核中", "未完成"})
+_FINAL_RELEASED_REPORT_STATUSES = frozenset({"审核", "已审核", "已发布", "终审", "已终审", "正式", "已签发"})
 _IN_PROGRESS_SUBSTANCE_VERDICTS = frozenset({"not_yet_issued", "placeholder_or_in_process"})
+_REPORT_PENDING_OR_ADDON_TEXT = re.compile(
+    r"(?:待报告|待回报|结果待出|报告未出|尚未报告|未完成|待补充|暂未回报|尚未出具|待出报告|报告待出"
+    r"|待补|免疫组化待|分子检测待|基因检测待|待复核|审核中|待审核|待出结果|等待结果|待进一步)"
+)
 
 
 def _parse_iso_dt_or_date(value: Any) -> datetime | None:
@@ -577,12 +597,25 @@ def _event_within_formal_report_cycle(
        且评价时点尚未超过该正式周期截止时刻。
     """
     for row in report:
-        if _text(row.get("report_status")) in _IN_PROGRESS_REPORT_STATUSES:
-            return True
-        if report_verdicts is not None and report_verdicts.get(id(row)) in _IN_PROGRESS_SUBSTANCE_VERDICTS:
+        report_status = _text(row.get("report_status"))
+        if report_status in _IN_PROGRESS_REPORT_STATUSES:
             return True
         segments = _report_text_segments(row)
-        if segments and all(_REPORT_PENDING_TEXT.search(text) for _, text in segments):
+        has_pending_text = bool(
+            segments and any(_REPORT_PENDING_OR_ADDON_TEXT.search(text) for _, text in segments)
+        )
+        verdict = report_verdicts.get(id(row)) if report_verdicts is not None else None
+        if verdict == "not_yet_issued":
+            return True
+        if verdict == "placeholder_or_in_process":
+            # 已有明确终态审核/发布状态且正文无待报/补充检测待回字样时，实质为已审核但内容不完整
+            # （交由外层归为 pathology_report_content_unproven），而非“尚未到期（evaluation_window_not_mature）”。
+            if report_status not in _FINAL_RELEASED_REPORT_STATUSES or has_pending_text:
+                return True
+        if segments and (
+            all(_REPORT_PENDING_TEXT.search(text) for _, text in segments)
+            or (report_status not in _FINAL_RELEASED_REPORT_STATUSES and has_pending_text)
+        ):
             return True
 
     eval_dt = _parse_iso_dt_or_date(evaluation_time) if evaluation_time is not None else None

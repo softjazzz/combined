@@ -1151,7 +1151,9 @@ def _typed_003_decision(
             if verified_non_surgical:
                 from .perioperative_trigger_absence import collect_perioperative_affirmative_refs
 
-                aff_refs = collect_perioperative_affirmative_refs(snapshot, materials)
+                aff_refs = collect_perioperative_affirmative_refs(
+                    snapshot, materials, rule_id="LX0609-04-02-01"
+                )
                 if aff_refs:
                     return decision(
                         "not_applicable",

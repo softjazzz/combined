@@ -2849,9 +2849,10 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
     api_time = 0.0
 
     sample_no_pathology = False
-    if any(r in selected for r in (
-        "LX0609-06-02-01", "LX0609-06-02-02", "LX0609-06-02-03",
-    )):
+    pathology_absence_rules = [
+        r for r in ("LX0609-06-02-01", "LX0609-06-02-02", "LX0609-06-02-03") if r in selected
+    ]
+    for _rid in pathology_absence_rules:
         absence_resolution = await resolve_sample_without_pathology_trigger(
             snapshot=evidence_snapshot,
             materials=evidence_materials,
@@ -2863,6 +2864,12 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
         completion_tokens += absence_resolution.completion_tokens
         total_tokens += absence_resolution.total_tokens
         api_time += absence_resolution.api_time
+        if (
+            not absence_resolution.from_cache
+            and not absence_resolution.cache_stored
+            and absence_resolution.llm_call_count > 0
+        ):
+            break
     for rule_id in selected:
         typed_rule = rule_id in typed_requested
         source_for_rule = typed_source if typed_rule else source

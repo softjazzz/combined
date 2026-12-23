@@ -2836,7 +2836,9 @@ def _typed_terminal_outcome(
                     is_verified_non_local_anesthesia_absent,
                 )
                 if is_verified_non_local_anesthesia_absent(snapshot, materials):
-                    aff_refs = collect_perioperative_affirmative_refs(snapshot, materials)
+                    aff_refs = collect_perioperative_affirmative_refs(
+                        snapshot, materials, rule_id=rule_id
+                    )
                     if aff_refs:
                         return _SurgeryDocumentOutcome(
                             rule_id, "not_applicable", "performed_anesthesia_absent", "program",
@@ -2890,7 +2892,9 @@ def _typed_terminal_outcome(
                 is_verified_non_local_anesthesia_absent,
             )
             if is_verified_non_local_anesthesia_absent(snapshot, materials):
-                aff_refs = collect_perioperative_affirmative_refs(snapshot, materials)
+                aff_refs = collect_perioperative_affirmative_refs(
+                    snapshot, materials, rule_id=rule_id
+                )
                 if aff_refs:
                     return _SurgeryDocumentOutcome(
                         rule_id, "not_applicable", "performed_anesthesia_absent", "program",
@@ -3601,9 +3605,23 @@ async def _typed_029_outcome(
     # 若同住院存在其他已实施手术，evaluate_cancelled_surgery_04_01_01_state 返回 None，绝不连带排除。
     from .perioperative_trigger_absence import evaluate_cancelled_surgery_04_01_01_state
 
-    cancelled_029 = evaluate_cancelled_surgery_04_01_01_state(snapshot, materials)
+    cancelled_after_preop_prep = False
+    cancelled_029 = (
+        None
+        if order_state == "technical_error"
+        else evaluate_cancelled_surgery_04_01_01_state(snapshot, materials)
+    )
     if cancelled_029 is not None:
         cancel_status, cancel_reason = cancelled_029
+        if not order_refs and materials.has_source("inpat_nondrug_order"):
+            try:
+                order_refs = tuple(
+                    ref
+                    for ref, row in materials.document_rows("inpat_nondrug_order", snapshot=snapshot)
+                    if _clean(row.get("order_type")) == "手术"
+                )
+            except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable, KeyError, ValueError):
+                pass
         if cancel_status == "not_applicable":
             return (
                 _SurgeryDocumentOutcome(
@@ -3624,10 +3642,18 @@ async def _typed_029_outcome(
             )
         # cancel_status == "applicable"：已进入正式术前准备并达到书写义务时点，继续核查 presurg_summary
         order_state = "applicable"
+        cancelled_after_preop_prep = True
 
     # 术前小结的适用条件包括有效手术医嘱。只有医嘱时可确认已见小结，但不推断实施或缺陷。
-    if observed and not performed_applicability.is_performed_surgery and order_state != "technical_error" and (
-        order_state != "applicable" or performed_applicability.reason_code not in {"source_empty", "source_unavailable"}
+    if (
+        observed
+        and not cancelled_after_preop_prep
+        and not performed_applicability.is_performed_surgery
+        and order_state != "technical_error"
+        and (
+            order_state != "applicable"
+            or performed_applicability.reason_code not in {"source_empty", "source_unavailable"}
+        )
     ):
         if performed_applicability.state == "not_applicable":
             from .perioperative_trigger_absence import (
@@ -3635,7 +3661,9 @@ async def _typed_029_outcome(
                 is_verified_non_surgical_visit,
             )
             if is_verified_non_surgical_visit(snapshot, materials):
-                aff_refs = collect_perioperative_affirmative_refs(snapshot, materials)
+                aff_refs = collect_perioperative_affirmative_refs(
+                    snapshot, materials, rule_id="LX0609-04-01-01"
+                )
                 if aff_refs:
                     return (
                         _SurgeryDocumentOutcome(
@@ -3714,7 +3742,9 @@ async def _typed_029_outcome(
                 is_verified_non_surgical_visit,
             )
             if observed and is_verified_non_surgical_visit(snapshot, materials):
-                aff_refs = collect_perioperative_affirmative_refs(snapshot, materials)
+                aff_refs = collect_perioperative_affirmative_refs(
+                    snapshot, materials, rule_id="LX0609-04-01-01"
+                )
                 if aff_refs:
                     outcome = _SurgeryDocumentOutcome(
                         "LX0609-04-01-01", "not_applicable", "performed_surgery_absent", "program",
@@ -3749,19 +3779,22 @@ async def _typed_029_outcome(
     if target_gate is not None:
         return replace(target_gate, fact_refs=order_refs), 0, 0, 0, 0, 0.0
     if _typed_observation_state(snapshot, "presurg_summary") == "empty":
-        if observed:
+        if observed and not (
+            cancelled_after_preop_prep and materials.permits_absence("presurg_summary")
+        ):
             return (_SurgeryDocumentOutcome(
                 "LX0609-04-01-01", "data_gap", "source_empty", "program"
             ), 0, 0, 0, 0, 0.0)
         if not materials.permits_absence("presurg_summary"):
             return (_SurgeryDocumentOutcome("LX0609-04-01-01", "data_gap",
                     "preop_summary_source_unavailable", "program", None, order_refs), 0, 0, 0, 0, 0.0)
-        order_gate = _typed_029_order_only_gate(
-            snapshot=snapshot, materials=materials,
-            performed_triggered=performed_triggered, fact_refs=order_refs,
-        )
-        if order_gate is not None:
-            return order_gate, 0, 0, 0, 0, 0.0
+        if not cancelled_after_preop_prep:
+            order_gate = _typed_029_order_only_gate(
+                snapshot=snapshot, materials=materials,
+                performed_triggered=performed_triggered, fact_refs=order_refs,
+            )
+            if order_gate is not None:
+                return order_gate, 0, 0, 0, 0, 0.0
         return (
             _SurgeryDocumentOutcome(
                 "LX0609-04-01-01",
@@ -4342,16 +4375,22 @@ async def execute_luxian_0609_native_surgery_document_rules(
         except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable):
             has_surgery_rows = True
         if not has_surgery_rows:
-            absence = await resolve_perioperative_trigger_absence(
-                snapshot=evidence_snapshot,
-                materials=evidence_materials,
-                llm_client=llm_client,
-            )
-            llm_call_count += absence.llm_call_count
-            prompt_tokens += absence.prompt_tokens
-            completion_tokens += absence.completion_tokens
-            total_tokens += absence.total_tokens
-            api_time += absence.api_time
+            periop_rules = [
+                rid for rid in ("LX0609-04-01-01", "LX0609-04-04-03") if rid in typed_requested
+            ]
+            for _rid in periop_rules:
+                absence = await resolve_perioperative_trigger_absence(
+                    snapshot=evidence_snapshot,
+                    materials=evidence_materials,
+                    llm_client=llm_client,
+                )
+                llm_call_count += absence.llm_call_count
+                prompt_tokens += absence.prompt_tokens
+                completion_tokens += absence.completion_tokens
+                total_tokens += absence.total_tokens
+                api_time += absence.api_time
+                if not absence.from_cache and not absence.cache_stored and absence.llm_call_count > 0:
+                    break
 
     for rule_id in selected:
         if rule_id in typed_requested:
