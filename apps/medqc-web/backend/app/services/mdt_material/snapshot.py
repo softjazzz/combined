@@ -91,7 +91,6 @@ _SURGICAL_DOC_KINDS = frozenset(
     {
         "surgery_record",
         "operation_record",
-        "anesthesia_record",
         "postsurg_firstcourse_record",
     }
 )
@@ -101,11 +100,13 @@ _POST_DISCHARGE_ARCHIVE_WARNING = (
 
 
 def _is_surgical_doc(kind: str, title: str, category: str) -> bool:
+    if kind in _SURGICAL_DOC_KINDS:
+        return True
+    if any(ex in kind for ex in ("safecheck", "inventory", "anesthesia", "consent", "nursing")):
+        return False
     return (
         category == "surgery"
-        or kind in _SURGICAL_DOC_KINDS
-        or any(k in kind for k in ("surgery", "operation", "anesthesia", "postsurg"))
-        or any(k in title for k in ("手术记录", "操作记录", "麻醉记录", "术后首次病程"))
+        or any(k in title for k in ("手术记录", "操作记录", "术后首次病程"))
     )
 
 
@@ -218,14 +219,18 @@ def _inventory(
             continue
         anchor_type = _anchor_type(kind, title)
         # 视图会将提交、排序时间回填到 record_time，这种记录不能作为锚点；
-        # 非锚点文书（如术后首程、麻醉记录）若缺独立 record_time 但具备明确提交时间，可按提交时间作为记录时间。
+        # 临床手术叙事与术后首次病程若缺独立 record_time 但具备明确提交时间，可按提交时间作为记录时间；
+        # 麻醉单/核查表/清点单等非临床叙事表不扩大 submit_datetime 回退范围。
         clock = _first(raw, "record_time", "record_datetime")
         if raw.get("record_time_source") not in (None, "", "source_record_time"):
             clock = None
-        if clock is None and not anchor_type:
-            clock = _first(raw, "document_time", "available_at", "submit_datetime", "submit_time")
-        recorded = parse_time(clock)
         surgical = _is_surgical_doc(kind, title, category)
+        if clock is None and not anchor_type:
+            if surgical:
+                clock = _first(raw, "document_time", "available_at", "submit_datetime", "submit_time")
+            else:
+                clock = _first(raw, "document_time", "available_at")
+        recorded = parse_time(clock)
         available = _available_at(
             raw,
             recorded,

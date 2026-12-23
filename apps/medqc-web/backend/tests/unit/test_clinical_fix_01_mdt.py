@@ -697,3 +697,66 @@ def test_c4_5_diagnosis_cleanup_strips_numbers_dedupes_fullwidth_and_excludes_pr
     assert dx_texts == ["右肺上叶腺癌术后", "心律失常(频发房早、频发室早)", "胸腔积液"]
     # 无残留编号、无全半角重复、无术前阶段性判断句、术后阶段不回填术前未确诊旧条目
     assert all(not t.startswith(("1、", "3.", "8.", "诊断:")) for t in dx_texts)
+
+
+def test_c4_6_submit_time_fallback_limited_to_surgical_narratives():
+    """麻醉单、安全核查表、器械清点单缺 record_time 时不得经 submit_datetime 回退拉入，临床手术/术后首程保持纳入。"""
+    docs = [
+        {
+            "document_id": "D-ADM",
+            "document_type": "admission_record",
+            "title": "入院记录",
+            "category": "admission",
+            "record_time": "2026-07-01T08:00:00+08:00",
+            "record_time_source": "source_record_time",
+            "submit_datetime": "2026-07-01T09:00:00+08:00",
+            "content": "患者因胸痛入院。",
+        },
+        {
+            "document_id": "D-SURG",
+            "document_type": "surgery_record",
+            "title": "手术记录",
+            "category": "surgery",
+            "record_time_source": "source_submit_time",
+            "submit_datetime": "2026-07-01T18:30:00+08:00",
+            "content": "行胸腔镜手术，过程顺利。",
+        },
+        {
+            "document_id": "D-POST",
+            "document_type": "postsurg_firstcourse_record",
+            "title": "术后首次病程记录",
+            "category": "course",
+            "record_time_source": "source_submit_time",
+            "submit_datetime": "2026-07-01T19:30:00+08:00",
+            "content": "术后生命体征平稳，冰冻病理提示腺癌。",
+        },
+        {
+            "document_id": "D-ANES",
+            "document_type": "anesthesia_record",
+            "title": "麻醉记录",
+            "category": "other",
+            "record_time_source": "source_submit_time",
+            "submit_datetime": "2026-07-01T18:51:57+08:00",
+            "content": "麻醉单行政表单内容。",
+        },
+        {
+            "document_id": "D-SAFE",
+            "document_type": "surgery_safecheck_record",
+            "title": "手术安全核查表",
+            "category": "other",
+            "record_time_source": "source_submit_time",
+            "submit_datetime": "2026-07-01T18:55:00+08:00",
+            "content": "三方核查表单。",
+        },
+    ]
+    reg = {"admission_datetime": "2026-07-01 08:00:00", "discharge_datetime": "2026-07-25 10:00:00"}
+    snap = build_snapshot(
+        docs,
+        reg,
+        mode="post_discharge",
+        now=_dt("2026-07-26T00:00:00"),
+    )
+    included = {d["document_id"] for d in snap.documents}
+    assert {"D-ADM", "D-SURG", "D-POST"} <= included
+    assert "D-ANES" not in included
+    assert "D-SAFE" not in included
