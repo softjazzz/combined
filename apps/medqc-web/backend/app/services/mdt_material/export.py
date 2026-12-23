@@ -430,10 +430,12 @@ def render_export(view: ExportView, format: str) -> bytes:
             "watermark": view.watermark,
             "non_electronic_signature": True,
             "export_scope": {
-                "default_excluded_fields": ["extra_hints", "rule_hints", "gaps", "warnings"],
+                "default_excluded_fields": ["extra_hints", "rule_hints"],
+                "included_clinical_notices": ["gaps", "warnings"],
             },
             "sections": [
                 {
+                    "section_index": idx,
                     "heading": part.heading,
                     "paragraphs": list(part.paragraphs),
                     "tables": [
@@ -445,7 +447,7 @@ def render_export(view: ExportView, format: str) -> bytes:
                         for tbl in part.tables
                     ],
                 }
-                for part in view.sections
+                for idx, part in enumerate(view.sections, 1)
             ],
         }
         return json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")

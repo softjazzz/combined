@@ -1,6 +1,7 @@
 import axios, { AxiosHeaders, type AxiosResponse } from 'axios'
 import { LONG_REQUEST_TIMEOUT_MS, STANDARD_REQUEST_TIMEOUT_MS } from '@/config/requestTimeouts'
 import { apiClient, type ApiRequestConfig } from '@/services/apiService'
+import type { LabTrendsResult } from '@/services/discharge-records'
 import type { PanoramaCaseRef } from '@/services/patient-panorama-service'
 import { normalizeApiSuccess } from '@/utils/api-envelope'
 import { MDT_PATH, MDT_PREPARE_PATH } from '@/utils/clinical-source'
@@ -68,6 +69,7 @@ export interface PreparedCase {
   source_content_hash: string
   availability: Record<'lab' | 'exam' | 'drug_order', 'available' | 'empty' | 'missing'>
   source_coverage?: MdtSourceCoverageItem[]
+  lab_trends?: LabTrendsResult | null
   estimated_counts: {
     intensive_docs: number
     light_docs: number
@@ -335,6 +337,8 @@ export interface MdtDraft
   block_actions: Record<string, { can_delete: boolean; confirmable_issues?: string[] }>
   source_outdated: boolean
   content_json: DraftContent
+  lab_trends?: LabTrendsResult | null
+  source_coverage?: MdtSourceCoverageItem[]
   stats_json: {
     pending_count?: number
     unread_alerts?: number
@@ -646,4 +650,62 @@ export async function exportMdt(
     throw new MdtPrepareError((status && messages[status]) || '导出失败，请稍后重试。', status)
   }
   throw new MdtPrepareError('未取得有效导出内容，请重试。')
+}
+
+export interface MdtExportJsonSection {
+  section_index?: number
+  heading: string
+  paragraphs: string[]
+  tables: Array<{ caption: string; headers: string[]; rows: string[][] }>
+}
+
+export interface MdtExportJsonPayload {
+  title: string
+  scope: string
+  declaration: string
+  watermark: string
+  non_electronic_signature: true
+  export_scope?: {
+    default_excluded_fields?: string[]
+    included_clinical_notices?: string[]
+  }
+  sections: MdtExportJsonSection[]
+}
+
+export async function parseMdtExportJsonResult(result: Blob | string): Promise<MdtExportJsonPayload> {
+  let rawText = ''
+  if (typeof result === 'string') {
+    rawText = result
+  } else if (result instanceof Blob) {
+    if (typeof result.text === 'function') {
+      rawText = await result.text()
+    } else if (typeof FileReader !== 'undefined') {
+      rawText = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '')
+        reader.onerror = () => reject(reader.error || new Error('blob read failed'))
+        reader.readAsText(result, 'utf-8')
+      })
+    } else {
+      rawText = await new Response(result).text()
+    }
+  }
+  if (!rawText.trim()) {
+    throw new MdtPrepareError('未取得有效导出内容，请重试。')
+  }
+  let parsed: MdtExportJsonPayload
+  try {
+    parsed = JSON.parse(rawText) as MdtExportJsonPayload
+  } catch {
+    throw new MdtPrepareError('导出内容格式无效，请重试。')
+  }
+  if (
+    !parsed ||
+    typeof parsed !== 'object' ||
+    parsed.non_electronic_signature !== true ||
+    !Array.isArray(parsed.sections)
+  ) {
+    throw new MdtPrepareError('未取得有效导出内容，请重试。')
+  }
+  return parsed
 }

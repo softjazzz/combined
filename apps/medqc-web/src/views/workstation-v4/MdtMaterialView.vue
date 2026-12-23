@@ -24,7 +24,7 @@ const props = withDefaults(
 const emit = defineEmits<{
   back: []
   regenerate: [draft: MdtDraft, hint: string]
-  reconfigure: []
+  reconfigure: [draft: MdtDraft]
   'select-version': [materialId: string]
   'draft-change': [draft: MdtDraft | undefined]
 }>()
@@ -381,9 +381,77 @@ async function onMetricClick(key: string) {
   else if (key === 'exams') await locate('5', undefined, 'exams')
   else if (key === 'gaps') await locate('5', undefined, 'gaps')
 }
+type PendingLeaveAction =
+  | { kind: 'reconfigure'; draft: MdtDraft }
+  | { kind: 'select-version'; materialId: string }
+  | { kind: 'regenerate'; draft: MdtDraft; hintId: string }
+
+const pendingLeave = ref<PendingLeaveAction | null>(null)
+const versionSelectEl = ref<HTMLSelectElement | null>(null)
+
+function executeLeave(action: PendingLeaveAction) {
+  pendingLeave.value = null
+  if (action.kind === 'reconfigure') {
+    emit('reconfigure', action.draft)
+  } else if (action.kind === 'select-version') {
+    emit('select-version', action.materialId)
+  } else if (action.kind === 'regenerate') {
+    emit('regenerate', action.draft, action.hintId)
+  }
+}
+
+function requestLeave(action: PendingLeaveAction) {
+  if (editable.value && opinionDirty.value) {
+    pendingLeave.value = action
+    // 还原版本下拉框显示，避免在医生决定前误显示目标版本
+    if (action.kind === 'select-version' && versionSelectEl.value && draft.value) {
+      versionSelectEl.value.value = draft.value.material_id
+    }
+    return
+  }
+  executeLeave(action)
+}
+
+function handleReconfigureClick() {
+  if (!draft.value || busy.value || conflict.value || !review.current()) return
+  requestLeave({ kind: 'reconfigure', draft: draft.value })
+}
+
+function handleVersionChange(event: Event) {
+  const nextId = (event.target as HTMLSelectElement).value
+  if (!draft.value || !nextId || nextId === draft.value.material_id) return
+  requestLeave({ kind: 'select-version', materialId: nextId })
+}
+
+async function confirmLeaveWithSave() {
+  const action = pendingLeave.value
+  if (!action || busy.value) return
+  const ok = await saveOpinion(opinionText.value)
+  if (!ok || !draft.value) return
+  if (action.kind === 'reconfigure') {
+    executeLeave({ kind: 'reconfigure', draft: draft.value })
+  } else if (action.kind === 'regenerate') {
+    executeLeave({ kind: 'regenerate', draft: draft.value, hintId: action.hintId })
+  } else {
+    executeLeave(action)
+  }
+}
+
+function confirmLeaveDiscard() {
+  const action = pendingLeave.value
+  if (!action || busy.value) return
+  executeLeave(action)
+}
+
+function cancelPendingLeave() {
+  if (busy.value) return
+  pendingLeave.value = null
+}
+
 function regenerate(hint?: MdtBlock) {
-  if (draft.value && canRegenerate.value && !busy.value && !conflict.value && review.current())
-    emit('regenerate', draft.value, hint?.block_id ?? '')
+  if (draft.value && canRegenerate.value && !busy.value && !conflict.value && review.current()) {
+    requestLeave({ kind: 'regenerate', draft: draft.value, hintId: hint?.block_id ?? '' })
+  }
 }
 const signLabel = computed(() =>
   draft.value?.pending_director
@@ -556,10 +624,11 @@ function cancel() {
           </span>
           <select
             v-if="versions.length > 1"
+            ref="versionSelectEl"
             class="embedded-ver-select"
             aria-label="切换 MDT 版本"
             :value="draft.material_id"
-            @change="emit('select-version', ($event.target as HTMLSelectElement).value)"
+            @change="handleVersionChange"
           >
             <option
               v-for="v in versions"
@@ -577,7 +646,7 @@ function cancel() {
             class="embedded-bar-btn"
             :disabled="busy || conflict"
             data-testid="mdt-reconfigure-btn"
-            @click="emit('reconfigure')"
+            @click="handleReconfigureClick"
           >
             重新配置
           </button>
@@ -1186,6 +1255,76 @@ function cancel() {
               </button>
             </div>
           </template>
+        </div>
+      </a-modal>
+
+      <!-- 第六部分未保存讨论意见离开保护弹窗 -->
+      <a-modal
+        :open="!!pendingLeave"
+        :width="520"
+        wrap-class-name="mq-modal mdt-review-modal"
+        :footer="null"
+        :mask-closable="false"
+        :closable="!busy"
+        :keyboard="!busy"
+        @cancel="cancelPendingLeave"
+      >
+        <template #title>
+          <div class="review-modal-title">
+            <MqIcon name="doc" />第六部分 MDT 讨论意见尚未保存
+          </div>
+        </template>
+        <div
+          v-if="pendingLeave"
+          class="review-dialog"
+          data-testid="mdt-unsaved-leave-dialog"
+        >
+          <p>
+            当前第 6 部分 MDT 讨论意见存在未保存改动。直接离开将丢失本次未保存内容，请选择处理方式：
+          </p>
+          <div
+            v-if="conflict"
+            role="alert"
+            class="review-message"
+          >
+            版本冲突，材料已更新，请先留在当前页面核对，您的输入已保留。
+          </div>
+          <div
+            v-else-if="error"
+            role="alert"
+            class="review-message"
+          >
+            {{ error }}
+          </div>
+          <div class="review-dialog-actions">
+            <button
+              type="button"
+              class="mq-btn"
+              data-testid="mdt-unsaved-cancel"
+              :disabled="busy"
+              @click="cancelPendingLeave"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              class="mq-btn"
+              data-testid="mdt-unsaved-discard-continue"
+              :disabled="busy"
+              @click="confirmLeaveDiscard"
+            >
+              放弃未保存意见并继续
+            </button>
+            <button
+              type="button"
+              class="mq-btn mq-btn--primary"
+              data-testid="mdt-unsaved-save-continue"
+              :disabled="busy || conflict"
+              @click="confirmLeaveWithSave"
+            >
+              {{ busy ? '正在保存…' : '保存意见并继续' }}
+            </button>
+          </div>
         </div>
       </a-modal>
     </template>

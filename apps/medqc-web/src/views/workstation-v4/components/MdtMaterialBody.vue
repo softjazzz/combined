@@ -127,7 +127,7 @@ const emit = defineEmits<{
   'save-opinion': [text: string]
   evidence: [factIds: string[]]
   adopt: [block: MdtBlock]
-  'copy-section': [heading: string, text: string]
+  'copy-section': [sectionId: string, heading: string]
 }>()
 
 const content = computed(() => props.draft.content_json)
@@ -371,31 +371,8 @@ function saveOpinion() {
   emit('save-opinion', opinionText.value)
 }
 
-function sectionCopyText(sectionId: string): string {
-  const sec = sections.value.find((item) => item.id === sectionId)
-  if (!sec) return ''
-  if (sectionId === '1') {
-    const dxLines = rawDiagnoses.value.length
-      ? rawDiagnoses.value.map((d) => `${d.diagnosis_type || '临床诊断'}：${d.diagnosis_name}`).join('\n')
-      : legacyDiagnoses.value.map((b) => b.text).join('\n')
-    const meta = [
-      patientInfo.value?.department ? `就诊科室：${patientInfo.value.department}` : '',
-      patientInfo.value?.sex || patientInfo.value?.age
-        ? `性别/年龄：${[patientInfo.value?.sex, patientInfo.value?.age].filter(Boolean).join(' · ')}`
-        : '',
-      content.value.departments.length ? `拟邀科室：${content.value.departments.join('、')}` : '',
-    ]
-      .filter(Boolean)
-      .join('；')
-    return [meta, dxLines].filter(Boolean).join('\n')
-  }
-  if (sectionId === '6') {
-    return (content.value.mdt_opinion?.text ?? '').trim()
-  }
-  return sec.blocks
-    .map((b) => b.text.trim())
-    .filter(Boolean)
-    .join('\n')
+function canCopySectionId(sectionId: string): boolean {
+  return Boolean(props.canCopySection && sectionId !== '5')
 }
 </script>
 
@@ -448,11 +425,11 @@ function sectionCopyText(sectionId: string): string {
             </button>
           </h3>
           <button
-            v-if="canCopySection && section.id !== '5' && sectionCopyText(section.id)"
+            v-if="canCopySectionId(section.id)"
             type="button"
             class="chapter-copy-btn"
             :data-testid="`mdt-copy-section-${section.id}`"
-            @click="emit('copy-section', `0${section.id} ${section.title}`, sectionCopyText(section.id))"
+            @click="emit('copy-section', section.id, `0${section.id} ${section.title}`)"
           >
             复制本节
           </button>
@@ -1373,8 +1350,8 @@ function sectionCopyText(sectionId: string): string {
 <style scoped>
 .material-body {
   min-width: 0;
-  color: #1b1f24;
-  font-size: 14px;
+  color: var(--mq-text-primary);
+  font-size: var(--mq-font-14);
   line-height: 1.8;
   overflow-wrap: anywhere;
 }
@@ -1383,13 +1360,10 @@ function sectionCopyText(sectionId: string): string {
   max-width: 780px;
   width: 100%;
   margin: 0 auto;
-  background: #ffffff;
-  border: 0;
-  border-radius: 4px;
-  box-shadow:
-    0 0 0 1px rgba(17, 24, 39, 0.06),
-    0 1px 2px -1px rgba(17, 24, 39, 0.06),
-    0 6px 20px rgba(17, 24, 39, 0.05);
+  background: var(--mq-bg-surface);
+  border: 1px solid var(--mq-border);
+  border-radius: var(--mq-radius-control);
+  box-shadow: var(--mq-workbench-shadow);
   padding: 32px 44px 40px;
 }
 
@@ -1397,7 +1371,7 @@ function sectionCopyText(sectionId: string): string {
   text-align: center;
   padding-bottom: 14px;
   margin-bottom: 6px;
-  border-bottom: 1.5px solid #1b1f24;
+  border-bottom: 1.5px solid var(--mq-text-primary);
 }
 
 .paper-title {
@@ -1407,22 +1381,22 @@ function sectionCopyText(sectionId: string): string {
   font-weight: 700;
   letter-spacing: 0.2em;
   padding-left: 0.2em;
-  color: #1b1f24;
+  color: var(--mq-text-primary);
 }
 
 .paper-subtitle {
   margin-top: 6px;
-  font-size: 12.5px;
-  color: #4a5260;
+  font-size: var(--mq-font-12);
+  color: var(--mq-text-secondary);
 }
 
 .mdt-tier-divider {
   margin: 18px 0 4px;
-  border-top: 2px double #1b1f24;
+  border-top: 2px double var(--mq-text-primary);
   padding-top: 6px;
-  font-size: 11px;
+  font-size: var(--mq-font-12);
   letter-spacing: 0.06em;
-  color: #8a93a1;
+  color: var(--mq-text-tertiary);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1435,7 +1409,7 @@ function sectionCopyText(sectionId: string): string {
 }
 
 .chapter + .chapter {
-  border-top: 1px solid rgba(17, 24, 39, 0.08);
+  border-top: 1px solid var(--mq-border);
 }
 
 .chapter--readonly-tier {
@@ -1446,17 +1420,17 @@ function sectionCopyText(sectionId: string): string {
 .chapter-copy-btn {
   flex-shrink: 0;
   border: 0;
-  background: rgba(10, 108, 255, 0.07);
-  color: #0a6cff;
-  border-radius: 5px;
+  background: var(--mq-brand-50);
+  color: var(--mq-brand-600);
+  border-radius: var(--mq-radius-tag);
   padding: 2px 8px;
-  font-size: 11.5px;
+  font-size: var(--mq-font-12);
   font-weight: 500;
   cursor: pointer;
 }
 
 .chapter-copy-btn:hover {
-  background: rgba(10, 108, 255, 0.14);
+  background: var(--mq-brand-tint-10);
 }
 
 h3,
@@ -1522,21 +1496,21 @@ small {
 
 .basic-meta-item {
   padding: 8px 10px;
-  border: 1px solid rgba(17, 24, 39, 0.07);
-  border-radius: 6px;
-  background: #f7f8fa;
+  border: 1px solid var(--mq-border);
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-bg-page);
 }
 
 .basic-meta-item dt {
-  font-size: 11.5px;
-  color: #8a93a1;
+  font-size: var(--mq-font-12);
+  color: var(--mq-text-tertiary);
 }
 
 .basic-meta-item dd {
   margin: 3px 0 0;
   font-weight: 600;
-  font-size: 13px;
-  color: #1b1f24;
+  font-size: var(--mq-font-13);
+  color: var(--mq-text-primary);
 }
 
 .basic-dx-box {
@@ -1549,19 +1523,19 @@ small {
   padding: 6px 10px;
   margin-inline: -10px;
   border: 1px solid transparent;
-  border-radius: 6px;
+  border-radius: var(--mq-radius-control);
   background: transparent;
   transition: background-color 140ms ease, border-color 140ms ease;
 }
 
 .sentence:hover,
 .sentence:focus-within {
-  background: #f7f8fa;
-  border-color: rgba(17, 24, 39, 0.08);
+  background: var(--mq-bg-page);
+  border-color: var(--mq-border);
 }
 
 .sentence--edited {
-  border-left: 2.5px solid #0a6cff;
+  border-left: 2.5px solid var(--mq-brand-600);
   padding-left: 10px;
 }
 
@@ -1574,27 +1548,27 @@ small {
 }
 
 .sentence-label {
-  font-size: 12px;
-  color: #4a5260;
+  font-size: var(--mq-font-12);
+  color: var(--mq-text-secondary);
   margin-inline-end: 2px;
 }
 
 .sentence-chip {
-  background: #f2f4f7;
-  color: #4a5260;
+  background: var(--mq-neutral-bg);
+  color: var(--mq-text-secondary);
   border-color: transparent;
-  font-size: 11px;
+  font-size: var(--mq-font-12);
   white-space: nowrap;
 }
 
 .sentence-chip--conflict {
-  background: #fff7e8;
-  color: #b45309;
+  background: var(--mq-warning-bg);
+  color: var(--mq-warning-text);
   font-weight: 600;
 }
 
 .sentence-text {
-  color: #1b1f24;
+  color: var(--mq-text-primary);
   font-family: "Songti SC", "Noto Serif SC", "Source Han Serif SC", "SimSun", serif;
   font-size: 15px;
   line-height: 1.9;
@@ -1789,20 +1763,20 @@ small {
   width: 100%;
   min-height: 104px;
   resize: vertical;
-  background: #f4f6f9;
-  border: 1px solid rgba(17, 24, 39, 0.14);
-  border-radius: 8px;
+  background: var(--mq-bg-page);
+  border: 1px solid var(--mq-border-strong);
+  border-radius: var(--mq-radius-control);
   padding: 10px 12px;
   font-family: "Songti SC", "Noto Serif SC", "Source Han Serif SC", "SimSun", serif;
   font-size: 14.5px;
   line-height: 1.85;
-  color: #1b1f24;
+  color: var(--mq-text-primary);
 }
 
 .opinion-textarea:focus {
-  background: #ffffff;
-  border-color: #0a6cff;
-  box-shadow: 0 0 0 3px rgba(10, 108, 255, 0.08);
+  background: var(--mq-bg-surface);
+  border-color: var(--mq-brand-600);
+  box-shadow: 0 0 0 3px var(--mq-brand-50);
   outline: none;
 }
 
@@ -1815,13 +1789,13 @@ small {
 .opinion-readonly {
   padding: 12px 14px;
   white-space: pre-wrap;
-  background: #f7f8fa;
-  border-left: 3px solid #15803d;
-  border-radius: 6px;
+  background: var(--mq-bg-page);
+  border-left: 3px solid var(--mq-success-text);
+  border-radius: var(--mq-radius-control);
   font-family: "Songti SC", "Noto Serif SC", "Source Han Serif SC", "SimSun", serif;
   font-size: 15px;
   line-height: 1.9;
-  color: #1b1f24;
+  color: var(--mq-text-primary);
 }
 
 .warning {
