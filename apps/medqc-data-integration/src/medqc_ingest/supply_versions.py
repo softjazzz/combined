@@ -187,6 +187,18 @@ def supply_time(row, key):
     return result
 
 
+# 仅双钟接口防清空使用。固定 Unicode White_Space 和 Python 额外的四个空白分隔符。
+_DUAL_BLANK = (
+    "\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\xa0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000"
+)
+
+
+def _dual_blank(value):
+    return value is None or (isinstance(value, str) and not value.strip(_DUAL_BLANK))
+
+
 def dual_reason(interface, old, new):
     try:
         after = [supply_time(new, k) for k in _CLOCKS]
@@ -210,7 +222,7 @@ def dual_reason(interface, old, new):
     if old.get(status) != new.get(status) or _status(old.get(status)) in _TERMINAL:
         return "dual_status"
     for key, value in old.items():
-        if _status(value) not in (None, "") and _status(new.get(key)) in (None, ""):
+        if not _dual_blank(value) and _dual_blank(new.get(key)):
             return "dual_clear"
     return None
 
@@ -228,9 +240,13 @@ def _dual_sql(table, columns):
              f"coalesce(btrim(cdm_row.{status},{pad}), '') NOT IN {_TERMINAL}"]
     for k in _CLOCKS:
         terms.append(f"(cdm_row.{k} IS NULL OR EXCLUDED.{k}>=cdm_row.{k})")
+    # 仅检查长度，不使用排序规则比较空串，也不改写投影值。
+    blank = "'" + _DUAL_BLANK + "'"
     for k in columns:
-        terms.append(f"(NULLIF(btrim(cdm_row.{k}::text,{pad}),'') IS NULL OR "
-                     f"NULLIF(btrim(EXCLUDED.{k}::text,{pad}),'') IS NOT NULL)")
+        terms.append(
+            f"(coalesce(length(btrim(cdm_row.{k}::text,{blank})),0)=0 OR "
+            f"length(btrim(EXCLUDED.{k}::text,{blank}))>0)"
+        )
     return " AND ".join(terms)
 
 
