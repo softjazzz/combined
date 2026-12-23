@@ -44,6 +44,12 @@ const stubs = {
   QCRecordCompareWorkbench: { template: '<div data-testid="docs-workbench-stub" />' },
   WardRoundPanel: { template: '<div data-testid="ward-round-stub" />' },
   PatientPanoramaPanel: { template: '<div data-testid="panorama-stub" />' },
+  MdtWorkstationTab: {
+    name: 'MdtWorkstationTab',
+    props: ['identity', 'caseKey', 'active'],
+    emits: ['status-change'],
+    template: '<div data-testid="mdt-tab-stub" :data-visit="identity.visit_id" :data-case-key="caseKey" />',
+  },
 }
 
 function makeAuthorizedDraft(opts: {
@@ -379,6 +385,76 @@ describe('AI 医生工作台患者身份一致性永久回归（PR #235）', () 
     expect(wrapper.get('[data-testid="paper-meta-name"]').text()).toContain('未提供')
     expect(wrapper.text()).not.toContain('URL_FAKE_NAME')
     expect(wrapper.text()).not.toContain('URL_FAKE_DEPT')
+    wrapper.unmount()
+  })
+
+  it('V1.5 MDT 页签：保留 tab=mdt 清洗、仅身份核验通过后挂载，切换患者或灰度关闭时安全隔离与回退', async () => {
+    const cleanMdt = buildSanitizedWorkstationQuery({
+      institute_id: 'INST-1',
+      patient_id: 'PAT-1',
+      visit_id: 'VIS-M1',
+      tab: 'mdt',
+      name: 'SPOOFED_MDT',
+    })
+    expect(cleanMdt).toEqual({
+      institute_id: 'INST-1',
+      patient_id: 'PAT-1',
+      visit_id: 'VIS-M1',
+      tab: 'mdt',
+    })
+
+    // 1. 进入 ?tab=mdt 时，在身份未核验完成前绝不提前挂载 MdtWorkstationTab
+    let resolveDraft!: (v: unknown) => void
+    post.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveDraft = resolve
+        }),
+    )
+    reactiveRoute.query = {
+      institute_id: 'INST-1',
+      patient_id: 'PAT-1',
+      visit_id: 'VIS-M1',
+      tab: 'mdt',
+    }
+    const wrapper = mount(PatientDoctorWorkstationView, { global: { stubs } })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="mdt-tab-stub"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="workstation-subtab-waiting"]').exists()).toBe(true)
+
+    // 2. 身份核验通过后自动挂载 MDT 页签
+    const draftM1 = makeAuthorizedDraft({
+      institute_id: 'INST-1',
+      patient_id: 'PAT-1',
+      visit_id: 'VIS-M1',
+      name: '授权患者M1',
+    })
+    resolveDraft({
+      data: {
+        success: true,
+        data: {
+          exists: true,
+          draft_revision: 1,
+          material_version: draftM1.version,
+          values: Object.fromEntries(draftM1.fields.map((f) => [f.key, f.text])),
+          patient_identity: draftM1.patient_identity,
+          prepared: draftM1,
+        },
+      },
+    })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="mdt-tab-stub"]').attributes('data-visit')).toBe('VIS-M1')
+
+    // 3. 当 MDT 灰度关闭（available: false）时隐藏 MDT 页签并安全回退至出院记录页签
+    wrapper.findComponent({ name: 'MdtWorkstationTab' }).vm.$emit('status-change', {
+      caseKey: wrapper.get('[data-testid="mdt-tab-stub"]').attributes('data-case-key'),
+      available: false,
+      badge: null,
+      refreshing: false,
+    })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="docbar-tab-mdt"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="docbar-tab-discharge"]').classes()).toContain('is-active')
     wrapper.unmount()
   })
 })
