@@ -114,6 +114,7 @@ class DefectExportService:
         "location": "缺陷位置",
         "suggestion": "修改建议",
         "status": "处理状态",
+        "dedup_note": "联动防重扣说明",
         "created_at": "发现时间",
         "remediated_at": "整改时间",
         "approved_at": "审核时间",
@@ -252,6 +253,40 @@ class DefectExportService:
         stream.seek(0)
         return stream
 
+    def annotate_cross_rule_dedup(self, defects: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """按病历维度标注跨规则同事件防重扣提示，保留关联规则透明轨迹而不重复扣分。"""
+        from .scoring_service import resolve_cross_rule_deduplication
+
+        by_record: Dict[str, List[Dict[str, Any]]] = {}
+        for row in defects:
+            rec_id = str(row.get("record_id") or "").strip()
+            by_record.setdefault(rec_id, []).append(row)
+
+        dedup_by_record: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        for rec_id, rec_rows in by_record.items():
+            normalized = [
+                {
+                    **row,
+                    "rule_id": row.get("rule_id") or row.get("rule_code") or "",
+                    "is_confirmed_issue": True,
+                }
+                for row in rec_rows
+            ]
+            dedup_by_record[rec_id] = resolve_cross_rule_deduplication(normalized)
+
+        annotated: List[Dict[str, Any]] = []
+        for row in defects:
+            rec_id = str(row.get("record_id") or "").strip()
+            rule_id = str(row.get("rule_id") or row.get("rule_code") or "").strip().upper()
+            link = dedup_by_record.get(rec_id, {}).get(rule_id)
+            copy_row = dict(row)
+            if link:
+                copy_row["dedup_note"] = link["suppression_note"]
+            elif not copy_row.get("dedup_note"):
+                copy_row["dedup_note"] = ""
+            annotated.append(copy_row)
+        return annotated
+
     async def export(
         self,
         format: str = "xlsx",
@@ -265,7 +300,8 @@ class DefectExportService:
         """
         filters = filters or {}
         defects = await self._fetch_defects(filters, max_rows)
-        translated_rows = [self._translate_row(d) for d in defects]
+        annotated = self.annotate_cross_rule_dedup(defects)
+        translated_rows = [self._translate_row(d) for d in annotated]
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
         if format == "csv":

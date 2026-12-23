@@ -118,15 +118,20 @@ const metrics = computed(() => {
     },
     {
       key: 'data-gap',
-      label: '需补充资料',
+      label: '数据不足',
       value: pillValue('data_gap'),
       unit: '条',
       tone: 'warning',
-      hint: '资料不全，暂无法判定',
+      hint: [
+        pillValue('uncertain') > 0 ? `需人工复核 ${pillValue('uncertain')} 条` : '',
+        pillValue('technical_error') > 0 ? `技术异常 ${pillValue('technical_error')} 条` : '',
+      ]
+        .filter(Boolean)
+        .join(' · ') || '不计入医生临床缺陷',
     },
     {
       key: 'compliant',
-      label: '合格',
+      label: '合规',
       value: pillValue('compliant'),
       unit: '条',
       tone: 'success',

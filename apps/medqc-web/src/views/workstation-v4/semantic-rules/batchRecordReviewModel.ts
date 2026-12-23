@@ -30,11 +30,11 @@ export const REVIEW_STATUS_ORDER: ReviewStatusKey[] = [
 
 export const REVIEW_STATUS_LABELS: Record<ReviewStatusKey, string> = {
   ...AI_REVIEW_LABELS,
-  non_compliant: '问题',
-  data_gap: '需补资料',
-  compliant: '合格',
+  non_compliant: '不合规',
+  data_gap: '数据不足',
+  compliant: '合规',
   not_applicable: '不适用',
-  pending: '未完成判定',
+  pending: '需人工复核 / 技术异常',
   paused: '暂停占位',
 }
 

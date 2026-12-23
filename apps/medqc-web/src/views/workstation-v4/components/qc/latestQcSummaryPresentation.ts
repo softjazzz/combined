@@ -132,7 +132,7 @@ export function resolveResultPresentation(
           failed: summary.failedRuleCount ?? null,
         }),
         nonCompliant ? `${QC_RESULT_STATUS_LABELS.non_compliant} ${nonCompliant}` : '',
-        dataGap ? `待核实 ${dataGap}` : '',
+        dataGap ? `${QC_RESULT_STATUS_LABELS.data_gap} ${dataGap}` : '',
         uncertain ? `${QC_RESULT_STATUS_LABELS.uncertain} ${uncertain}` : '',
       ].filter(Boolean).join(' · '),
       latestQcTime: formatQcCompletedAt(summary.completedAt),
@@ -166,11 +166,21 @@ export function resolveResultPresentation(
     }
   }
 
+  const technicalError = statusCount(statusCounts, 'technical_error')
+  const rawSummary = summary as unknown as Record<string, unknown>
+  const scoreDisplay =
+    typeof rawSummary.scoreDisplay === 'string'
+      ? rawSummary.scoreDisplay.trim()
+      : typeof rawSummary.score_display === 'string'
+        ? rawSummary.score_display.trim()
+        : ''
   const issueSummary =
     [
+      scoreDisplay,
       nonCompliant > 0 ? `${QC_RESULT_STATUS_LABELS.non_compliant} ${nonCompliant}` : '',
-      dataGap > 0 ? `待核实 ${dataGap}` : '',
+      dataGap > 0 ? `${QC_RESULT_STATUS_LABELS.data_gap} ${dataGap}` : '',
       uncertain > 0 ? `${QC_RESULT_STATUS_LABELS.uncertain} ${uncertain}` : '',
+      technicalError > 0 ? `${QC_RESULT_STATUS_LABELS.technical_error} ${technicalError}` : '',
     ]
       .filter(Boolean)
       .join(' · ') || '未发现确定问题'

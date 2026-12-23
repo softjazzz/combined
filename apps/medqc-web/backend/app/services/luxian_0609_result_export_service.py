@@ -125,6 +125,52 @@ def _evidence_text(item: Mapping[str, Any]) -> str:
     return customer_evidence_summary(list(item.get("evidence") or []), facts=item.get("customer_display_facts"))
 
 
+def _item_seven_state(item: Mapping[str, Any]) -> dict[str, Any]:
+    from .luxian_0609.customer_renderer import project_seven_state_status
+
+    return project_seven_state_status(item)
+
+
+def _item_coverage_summary(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    from .scoring_service import evaluate_coverage_and_grade_protection
+
+    return evaluate_coverage_and_grade_protection(items)
+
+
+def _item_dedup_links(items: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    from .scoring_service import resolve_cross_rule_deduplication
+
+    normalized = [
+        {
+            **dict(item),
+            "is_confirmed_issue": (
+                item.get("is_confirmed_issue")
+                if type(item.get("is_confirmed_issue")) is bool
+                else _text(item.get("status")).lower() == "non_compliant"
+            ),
+        }
+        for item in items
+        if isinstance(item, Mapping)
+    ]
+    return resolve_cross_rule_deduplication(normalized)
+
+
+def _dedup_note_for(item: Mapping[str, Any], dedup_links: Mapping[str, Mapping[str, Any]]) -> str:
+    rule_id = _text(item.get("rule_id") or item.get("rule_code")).upper()
+    link = dedup_links.get(rule_id)
+    if link:
+        return _text(link.get("suppression_note"))
+    facts = item.get("customer_display_facts")
+    if isinstance(facts, Mapping) and facts.get("is_deduction_counted") is False:
+        primary = _text(facts.get("linked_primary_rule_id")).upper()
+        note = _text(facts.get("linked_defect_note"))
+        if note:
+            return note
+        if primary:
+            return f"已由主责规则 {primary} 扣分，不重复扣分"
+    return ""
+
+
 def _status_counts(items: Sequence[Mapping[str, Any]]) -> Counter[str]:
     return Counter(_text(item.get("status")).lower() for item in items)
 
@@ -138,24 +184,49 @@ def export_single_record_result_html(
         raise ValueError("只有通过读取校验的已保存结果可以导出")
     items = [item for item in result.get("items") or [] if isinstance(item, Mapping)]
     counts = _status_counts(items)
+    coverage = _item_coverage_summary(items)
+    seven_counts = coverage["seven_state_counts"]
+    dedup_links = _item_dedup_links(items)
     groups: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
     for item in items:
         groups[_text(item.get("source_document")) or "其他质控点"].append(item)
 
     metrics = "".join(
-        f'<span class="metric"><strong>{_escape(label)} {counts.get(status, 0)}</strong></span>'
-        for status, label in (
-            ("non_compliant", "确定问题"),
-            ("data_gap", "资料待核实"),
-            ("uncertain", "待判断"),
-            ("compliant", "合规"),
+        f'<span class="metric"><strong>{_escape(label)} {value}</strong></span>'
+        for label, value in (
+            ("确定问题", seven_counts["S02"]),
+            ("数据不足", seven_counts["S04"]),
+            ("需人工复核", seven_counts["S05"]),
+            ("暂未到评价时点", seven_counts["S06"]),
+            ("技术异常", seven_counts["S07"]),
+            ("不适用", seven_counts["S03"]),
+            ("合规", seven_counts["S01"]),
         )
     )
+    score_badge = ""
+    if coverage["grade_withheld"]:
+        raw_score = result.get("score")
+        score_prefix = (
+            f"暂计{raw_score:g}分｜暂未评级"
+            if isinstance(raw_score, (int, float))
+            else "暂未评级"
+        )
+        score_badge = (
+            f'<p class="coverage-banner" role="status"><b>{_escape(score_prefix)}</b>'
+            f' · {_escape(coverage["coverage_summary"])}</p>'
+        )
+    else:
+        score_badge = (
+            f'<p class="coverage-banner"><b>{_escape(coverage["coverage_summary"])}</b></p>'
+        )
     sections: list[str] = []
     for source_document, group_items in groups.items():
         cards: list[str] = []
         for item in group_items:
             status = _text(item.get("status")).lower()
+            seven = _item_seven_state(item)
+            badge_text = seven["business_reason_summary"] or seven["business_status_label"]
+            dedup_note = _dedup_note_for(item, dedup_links)
             evidence = _evidence_text(item)
             facts = "".join(
                 f'<div><span>{_escape(label)}</span><strong>{_escape(value)}</strong></div>'
@@ -167,10 +238,11 @@ def export_single_record_result_html(
             )
             cards.append(
                 '<article class="result-card">'
-                f'<header><span class="status status-{_escape(status)}">{_escape(_status_label(status))}</span>'
+                f'<header><span class="status status-{_escape(status)}">{_escape(badge_text)}</span>'
                 f'<code>{_escape(item.get("rule_id"))}</code></header>'
                 f'<h3>{_escape(item.get("qc_point") or item.get("rule_name"))}</h3>'
                 f'<p class="conclusion">{_escape(item.get("conclusion") or item.get("detail")) or "—"}</p>'
+                + (f'<p class="dedup-note"><b>联动扣分说明：</b>{_escape(dedup_note)}</p>' if dedup_note else "")
                 + (f'<div class="facts">{facts}</div>' if facts else "")
                 + (f'<p><b>关键证据：</b>{_escape(evidence)}</p>' if evidence else "")
                 + (
@@ -223,6 +295,7 @@ def export_single_record_result_html(
     <div class="meta">{_escape(record.get("patient_name") or "患者信息待核实")} · {_escape(record.get("department") or "未分科室")} · 住院号 {_escape(record.get("visit_id") or "-")}</div>
     <div class="meta">规则版本 {_escape(result.get("rule_set_version") or "-")} · 导出时间 {_escape(generated_at)}</div>
     {execution_notice}
+    {score_badge}
     <div class="metrics">{metrics}</div>
   </div>
   {"".join(sections)}
@@ -293,7 +366,25 @@ def export_filtered_record_results_workbook(
 
     summary = workbook.create_sheet("病历汇总")
     summary.append(
-        ["患者", "住院号", "科室", "主管医师", "入院日期", "出院日期", "最新质控结果", "确定问题", "资料待核实", "待判断", "合规"]
+        [
+            "患者",
+            "住院号",
+            "科室",
+            "主管医师",
+            "入院日期",
+            "出院日期",
+            "最新质控结果",
+            "确定问题",
+            "数据不足",
+            "需人工复核",
+            "合规",
+            "不适用",
+            "暂未到评价时点",
+            "技术异常",
+            "可评价覆盖率",
+            "评级状态",
+            "覆盖与保护说明",
+        ]
     )
     issues = workbook.create_sheet("需处理明细")
     details = workbook.create_sheet("全部规则结果")
@@ -310,6 +401,9 @@ def export_filtered_record_results_workbook(
         "判定标准",
         "关键证据",
         "处理建议",
+        "七态分类",
+        "具体原因说明",
+        "联动扣分说明",
     ]
     issues.append(detail_headers)
     details.append(detail_headers)
@@ -322,6 +416,15 @@ def export_filtered_record_results_workbook(
         )
         result = results.get(identity, {"state": "not_found", "items": []})
         label, counts = _result_summary(result)
+        items = [item for item in result.get("items") or [] if isinstance(item, Mapping)]
+        coverage = _item_coverage_summary(items)
+        seven_counts = coverage["seven_state_counts"]
+        dedup_links = _item_dedup_links(items)
+        grade_state = (
+            "暂未评级"
+            if coverage["grade_withheld"]
+            else (_text(result.get("grade")) or "具备评级条件")
+        )
         summary.append(
             [
                 _excel_text(record.get("patient_name")),
@@ -331,15 +434,21 @@ def export_filtered_record_results_workbook(
                 _excel_text(record.get("admission_date")),
                 _excel_text(record.get("discharge_date")),
                 label,
-                counts.get("non_compliant", 0),
-                counts.get("data_gap", 0),
-                counts.get("uncertain", 0) + counts.get("evaluation_unknown", 0),
-                counts.get("compliant", 0),
+                seven_counts["S02"],
+                seven_counts["S04"],
+                seven_counts["S05"],
+                seven_counts["S01"],
+                seven_counts["S03"],
+                seven_counts["S06"],
+                seven_counts["S07"],
+                f'{coverage["evaluable_coverage_pct"]:.1f}%',
+                grade_state,
+                _excel_text(coverage["coverage_summary"]),
             ]
         )
-        for item in result.get("items") or []:
-            if not isinstance(item, Mapping):
-                continue
+        for item in items:
+            seven = _item_seven_state(item)
+            dedup_note = _dedup_note_for(item, dedup_links)
             row = [
                 _excel_text(record.get("patient_name")),
                 _excel_text(identity[2]),
@@ -347,12 +456,19 @@ def export_filtered_record_results_workbook(
                 _excel_text(item.get("rule_id")),
                 _excel_text(item.get("source_document")),
                 _excel_text(item.get("qc_point") or item.get("rule_name")),
-                _status_label(item.get("status")),
+                seven["business_status_label"],
                 _excel_text(item.get("conclusion") or item.get("detail")),
                 _excel_text(item.get("actual")),
                 _excel_text(item.get("standard")),
                 _excel_text(_evidence_text(item)),
                 _excel_text(item.get("suggestion")),
+                _excel_text(
+                    f'{seven["business_status_code"]} {seven["business_status_label"]}'
+                    if seven["business_status_code"]
+                    else seven["business_status_label"]
+                ),
+                _excel_text(seven["business_reason_summary"]),
+                _excel_text(dedup_note),
             ]
             append_complete_workbook_row(details, row)
             if _text(item.get("status")).lower() in _ATTENTION_STATUSES:

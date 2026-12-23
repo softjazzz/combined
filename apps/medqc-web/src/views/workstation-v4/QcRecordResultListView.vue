@@ -594,7 +594,7 @@ const metricItems = computed<QcRecordMetricItem[]>(() => [
   ...(!confirmedResultsOnly.value
     ? [{
         key: 'dataGap' as const,
-        label: '资料待核实',
+        label: '数据不足',
         value: statusCount(qcSummary.value.statusCounts, 'data_gap'),
       }]
     : []),

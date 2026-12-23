@@ -91,9 +91,13 @@ def test_only_confirmed_issues_are_deducted():
         },  # 非布尔 True 不算确定问题
     ]
     result = score_result(items, standard())
+    # 口径 #15 B：本例仅 1/3 规则完成明确评价（覆盖率 33.3% < 80%），分数仍仅扣确认缺陷（97.0），
+    # 但最终等级必须暂缓出具（grade=None, grade_withheld=True），不得输出正式“甲级”。
     assert (
         result["score"] == 97.0
-        and result["grade"] == "甲"
+        and result["grade"] is None
+        and result["grade_withheld"] is True
+        and result["grade_display"] == "暂未评级"
         and result["veto_hit"] is False
     )
     assert result["deductions"] == [

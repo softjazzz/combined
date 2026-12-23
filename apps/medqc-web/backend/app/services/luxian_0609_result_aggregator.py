@@ -215,6 +215,11 @@ def aggregate_luxian_0609_results(
 
 
 def summarize_luxian_0609_results(results: list[dict[str, Any]]) -> dict[str, Any]:
+    from .scoring_service import (
+        evaluate_coverage_and_grade_protection,
+        resolve_cross_rule_deduplication,
+    )
+
     status_counts: dict[str, int] = {status: 0 for status in CANONICAL_RESULT_STATUSES}
     for item in results:
         # 汇总层只消费 Canonical 结果；不再从 is_compliant 推断临床状态。
@@ -236,10 +241,15 @@ def summarize_luxian_0609_results(results: list[dict[str, Any]]) -> dict[str, An
         if compliance_denominator
         else None
     )
+    coverage = evaluate_coverage_and_grade_protection(results)
+    dedup_links = resolve_cross_rule_deduplication(results)
     return {
         "customer_rule_count": total,
         "status_counts": status_counts,
+        "seven_state_counts": coverage["seven_state_counts"],
         "defect_count": status_counts["non_compliant"],
+        "suppressed_deduction_count": len(dedup_links),
+        "dedup_links": dedup_links,
         "ai_suggested_non_compliant_count": ai_suggested_non_compliant,
         "ai_suggested_compliant_count": ai_suggested_compliant,
         "not_applicable_count": not_applicable,
@@ -254,4 +264,11 @@ def summarize_luxian_0609_results(results: list[dict[str, Any]]) -> dict[str, An
         "compliance_rate_calculable": compliance_denominator > 0,
         "confirmed_compliance_rate": confirmed_compliance_rate,
         "compliance_rate": confirmed_compliance_rate,
+        # #15 B 可评价覆盖率与暂未评级保护
+        "evaluable_coverage": coverage["evaluable_coverage"],
+        "evaluable_coverage_pct": coverage["evaluable_coverage_pct"],
+        "evaluable_denominator": coverage["evaluable_denominator"],
+        "grade_withheld": coverage["grade_withheld"],
+        "grade_withheld_reasons": coverage["grade_withheld_reasons"],
+        "coverage_summary": coverage["coverage_summary"],
     }

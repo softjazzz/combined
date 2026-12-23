@@ -148,6 +148,16 @@
             >{{ stat.label }} {{ stat.count }}</span>
           </div>
           <p
+            v-if="!confirmedResultsOnly && previewCoverageInfo && viewItems.length > 0"
+            class="preview-conclusion__coverage"
+            data-testid="preview-coverage-banner"
+          >
+            <strong v-if="previewCoverageInfo.gradeWithheld">{{
+              previewCoverageInfo.scoreDisplay
+            }}</strong>
+            <span>{{ previewCoverageInfo.coverageSummary }}</span>
+          </p>
+          <p
             v-else
             class="preview-conclusion__note"
           >
@@ -293,6 +303,8 @@
 
 <script setup lang="ts">
 import { ArrowRight, ArrowUpRight, ClipboardCheck, FileText, RotateCcw } from 'lucide-vue-next'
+import { evaluateCaseCoverageSummary } from '@/domain/customer-qc/sevenStateProjection'
+import { QC_RESULT_STATUS_LABELS } from '../../utils/qcResultStatusLabels'
 import { Select } from 'ant-design-vue'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useQcResultVisibility } from '@/composables/useQcResultVisibility'
@@ -362,22 +374,25 @@ const tabs = computed(() =>
 const previewIssueCount = computed(
   () => tabs.value.find((tab) => tab.key === 'non_compliant')?.count || 0,
 )
-const PREVIEW_STAT_TONES: Record<string, string> = {
-  pending: 'warning',
-  compliant: 'success',
-}
-const previewStats = computed(() =>
-  confirmedResultsOnly.value
-    ? []
-    : tabs.value
-        .filter((tab) => tab.key !== 'non_compliant' && tab.key !== 'all' && tab.count > 0)
-        .map((tab) => ({
-          key: tab.key,
-          label: tab.label,
-          count: tab.count,
-          tone: PREVIEW_STAT_TONES[tab.key] || '',
-        })),
-)
+const previewCoverageInfo = computed(() => {
+  if (!items.value.length) return null
+  const raw = loadedResult.value as unknown as Record<string, unknown> | null
+  const score = typeof raw?.score === 'number' ? raw.score : null
+  const grade = typeof raw?.grade === 'string' ? raw.grade : null
+  return evaluateCaseCoverageSummary(items.value, { score, grade })
+})
+const previewStats = computed(() => {
+  if (confirmedResultsOnly.value || !previewCoverageInfo.value) return []
+  const c = previewCoverageInfo.value.sevenStateCounts
+  return [
+    { key: 'S04', label: QC_RESULT_STATUS_LABELS.data_gap, count: c.S04, tone: 'warning' },
+    { key: 'S05', label: QC_RESULT_STATUS_LABELS.uncertain, count: c.S05, tone: 'info' },
+    { key: 'S06', label: QC_RESULT_STATUS_LABELS.evaluation_pending, count: c.S06, tone: 'info' },
+    { key: 'S07', label: QC_RESULT_STATUS_LABELS.technical_error, count: c.S07, tone: 'danger' },
+    { key: 'S03', label: '不适用', count: c.S03, tone: '' },
+    { key: 'S01', label: '合规', count: c.S01, tone: 'success' },
+  ].filter((stat) => stat.count > 0)
+})
 const filteredItems = computed(() =>
   confirmedResultsOnly.value
     ? viewItems.value
@@ -895,10 +910,29 @@ summary:focus-visible {
 /* 预览结论卡：与结果抽屉一致的蓝色数字块 */
 .preview-conclusion {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  gap: 10px 12px;
   margin: 0 0 12px;
   padding: 10px;
+}
+.preview-conclusion__coverage {
+  display: flex;
+  flex: 1 1 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 6px 9px;
+  border: 1px solid rgba(217, 119, 6, 0.25);
+  border-radius: 8px;
+  background: rgba(254, 243, 199, 0.52);
+  color: #92400e;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.preview-conclusion__coverage strong {
+  font-weight: 700;
 }
 .preview-conclusion__num {
   display: flex;
