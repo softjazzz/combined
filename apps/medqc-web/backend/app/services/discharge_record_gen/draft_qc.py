@@ -24,6 +24,7 @@ from ..luxian_0609.extended_document.discharge_family import (
 from ..luxian_0609.extended_document.discharge_medication_details import (
     medication_assessment,
 )
+from ..frontpage_qc_v2.loader import is_discharge_diagnosis_type
 from .coverage import build_material_coverage
 from .draft import CANCER, Draft, TITLES, clean
 from .facts import PLACEHOLDER, TARGET, instant, stamp
@@ -744,38 +745,50 @@ def _invoke_l2_model_runner(
         "draft_meta": dict(draft.meta),
         "confirmed_supplements": list(confirmed_supplements),
     }
+    args: tuple[Any, ...] = ()
+    kwargs: dict[str, Any] = {}
     try:
         sig = inspect.signature(fn)
+    except (ValueError, TypeError):
+        args = (rule_id, values)
+    else:
         params = sig.parameters
         if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-            return fn(
-                rule_id=rule_id,
-                values=values,
-                draft=draft,
-                material=material,
-                confirmed_supplements=confirmed_supplements,
-            )
-        kwargs: dict[str, Any] = {}
-        available = {
-            "rule_id": rule_id,
-            "values": values,
-            "draft": draft,
-            "material": material,
-            "payload": payload,
-            "confirmed_supplements": confirmed_supplements,
-        }
-        for name in params:
-            if name in available:
-                kwargs[name] = available[name]
-        if kwargs:
-            return fn(**kwargs)
-        if len(params) == 1:
-            return fn(payload)
-        if len(params) == 2:
-            return fn(rule_id, values)
-        return fn(rule_id, values, draft)
-    except (ValueError, TypeError):
-        return fn(rule_id, values)
+            kwargs = {
+                "rule_id": rule_id,
+                "values": values,
+                "draft": draft,
+                "material": material,
+                "confirmed_supplements": confirmed_supplements,
+            }
+        else:
+            available = {
+                "rule_id": rule_id,
+                "values": values,
+                "draft": draft,
+                "material": material,
+                "payload": payload,
+                "confirmed_supplements": confirmed_supplements,
+            }
+            matched = {name: available[name] for name in params if name in available}
+            if matched:
+                kwargs = matched
+            elif len(params) == 1:
+                args = (payload,)
+            elif len(params) == 2:
+                args = (rule_id, values)
+            else:
+                args = (rule_id, values, draft)
+        # 仅在签名绑定阶段做适配回退；绝不在函数体抛出 TypeError/ValueError 后重调，保留真实失败原因。
+        try:
+            sig.bind(*args, **kwargs)
+        except TypeError:
+            try:
+                sig.bind(rule_id, values)
+                args, kwargs = (rule_id, values), {}
+            except TypeError:
+                pass
+    return fn(*args, **kwargs)
 
 
 def _has_substantive_oncology_plan(advice_text: str) -> bool:
@@ -817,6 +830,22 @@ def _evaluate_rule_08_01_04(
                     break
 
     if not is_oncology:
+        has_structured_discharge_dx = any(
+            valid(row)
+            and not TARGET.search(clean(row.get("diagnosis_source")))
+            and is_discharge_diagnosis_type(row.get("diagnosis_type"))
+            and clean(row.get("diagnosis_name"))
+            for row in material.diagnoses
+        )
+        if not discharge_dx and not has_structured_discharge_dx:
+            collector.add_notice(
+                rule_id=rule_id,
+                sub_status="evidence_insufficient",
+                field_key="discharge_dx",
+                message="当前未取得出院诊断（待医生补充），暂无法排除恶性肿瘤或判定肿瘤后续治疗计划规则是否适用",
+                next_step="请先核实并补齐出院诊断，再重新运行质控判定恶性肿瘤后续治疗计划适用性",
+            )
+            return
         collector.add_notice(
             rule_id=rule_id,
             sub_status="not_applicable",
@@ -1369,8 +1398,10 @@ def build_default_l2_model_runner(
         material: Material,
         confirmed_supplements: Sequence[Mapping[str, Any]] = (),
     ) -> dict[str, Any]:
+        admission_dt = stamp(((getattr(draft, "meta", None) or {})).get("admission"))
         scrub = lambda txt: redact_for_flash_c(
             str(txt or ""),
+            admission=admission_dt,
             identities=identities,
             patient_names=patient_names,
             staff_names=staff_names,

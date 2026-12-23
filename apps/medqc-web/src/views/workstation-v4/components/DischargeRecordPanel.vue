@@ -393,6 +393,7 @@
               :deadline="draft.deadline"
               :can-review="Boolean(draft.can_review)"
               :busy="busy"
+              :identity-block-reason="prepareIdentityBlockReason"
               @update:selected-style-key="selectedStyleKey = $event"
               @update:selected-model="model = $event"
               @update:confirmed-supplements="confirmedSupplements = $event"
@@ -2047,6 +2048,16 @@ const showPrepareSheet = computed(() =>
       draft.value.can_review,
   ),
 )
+const prepareIdentityBlockReason = computed(() => {
+  const gate = (
+    (prepareData.value as unknown as { generation_gate?: { ready?: boolean; blocking_reason?: string } })?.generation_gate
+    ?? (draft.value as unknown as { generation_gate?: { ready?: boolean; blocking_reason?: string } })?.generation_gate
+  )
+  if (gate && gate.ready === false) {
+    return gate.blocking_reason || '患者身份上下文不完整，未调用模型'
+  }
+  return ''
+})
 const admissionLocked = computed(() => admissionField.value?.locked)
 const hasAdmissionDxField = computed(() => Boolean(admissionField.value))
 const currentAdmissionDx = computed(() => (values.value.admission_dx || '').trim())
@@ -3002,7 +3013,6 @@ function handlePrepareSheetGenerate(payload: {
   confirmed_supplements: ConfirmedSupplementInput[]
   draft_diagnosis_overrides?: Record<string, string>
 }) {
-  dismissPrepareSheet.value = true
   if (payload.model !== undefined) model.value = payload.model
   if (payload.style_profile_key !== undefined) selectedStyleKey.value = payload.style_profile_key
   confirmedSupplements.value = [...payload.confirmed_supplements]
@@ -3928,6 +3938,7 @@ async function generate(options?: GenerateDraftOptions) {
       hasServerDraftRevision.value = false
     }
     current.value = result.fields.find((f) => f.key === 'course')
+    dismissPrepareSheet.value = true
     draft.value = result
   } catch (e) {
     if (controller.signal.aborted || myKey !== identityKey.value) return

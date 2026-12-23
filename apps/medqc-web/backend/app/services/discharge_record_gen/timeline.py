@@ -8,6 +8,7 @@ from typing import Any, Mapping, Sequence
 import unicodedata
 
 from .facts import EVENT_PATTERNS, is_affirmative_advice_quote, instant, stamp
+from .privacy import _mask_unstructured_clinician_names
 
 DOC_CATEGORIES: dict[str, str] = {
     "admission_record": "入院",
@@ -273,16 +274,17 @@ def _split_advice_items(advice_text: str) -> list[str]:
     if not text:
         return []
     expanded = re.sub(
-        r"(?<=[。；;！!\s])(?=(?:[（(]\d{1,2}[）)]|\d{1,2}[、）)]|\d{1,2}\.(?!\d)))",
+        r"(?<=[。；;！!\s:：])(?=(?:[（(]\d{1,2}[）)]|\d{1,2}[、）)]|\d{1,2}\.(?!\d)))",
         "\n",
         text,
     )
     items: list[str] = []
     for chunk in re.split(r"[\r\n。；;！!]+", expanded):
+        cleaned = re.sub(r"^\s*(?:出院医嘱|出院指导|医嘱|嘱)\s*[:：]\s*", "", chunk)
         cleaned = re.sub(
             r"^\s*(?:[（(]\d{1,2}[）)]|\d{1,2}[、）)]|\d{1,2}\.(?!\d)|[-•·])\s*",
             "",
-            chunk,
+            cleaned,
         ).strip()
         if cleaned:
             items.append(cleaned)
@@ -327,7 +329,11 @@ def _split_top_level_commas(text: str) -> list[str]:
     return parts
 
 
-def _build_advice_candidate_units(candidates: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+def _build_advice_candidate_units(
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    staff_names: Sequence[str] = (),
+) -> list[dict[str, Any]]:
     """从末期有效医嘱原句构造肯定型原子安排单元：
     1. 剔除否定/取消分句（如“无需复查肝功能”绝不进入肯定候选）；
     2. 含条件词的复合句保持完整原子性，绝不拆出无条件后果动作；
@@ -347,6 +353,28 @@ def _build_advice_candidate_units(candidates: Sequence[Mapping[str, Any]]) -> li
             "norm": norm,
             "times": _extract_advice_time_labels(text),
         })
+        # 若原句含被入站脱敏门禁屏蔽的医护姓名（模型严禁输出该姓名或脱敏占位符），
+        # 允许合法去名版本与原句等价匹配，绝不放宽药名、剂量、频次、时点或条件校验。
+        masked = text
+        for staff in staff_names:
+            clean_staff = str(staff or "").strip()
+            if clean_staff and clean_staff in masked:
+                masked = masked.replace(clean_staff, "[医务人员已脱敏]")
+        masked = _mask_unstructured_clinician_names(masked)
+        if masked != text and "[医务人员已脱敏]" in masked:
+            for variant in (
+                masked.replace("[医务人员已脱敏]", ""),
+                re.sub(r"[（(][^）)]*\[医务人员已脱敏\][^）)]*[）)]", "", masked),
+            ):
+                v_clean = variant.strip()
+                v_norm = _normalize_advice_text(v_clean)
+                if v_norm and not _ADVICE_FRAGMENT_STRIP_RE.fullmatch(v_norm) and v_norm not in seen_norms:
+                    seen_norms.add(v_norm)
+                    units.append({
+                        "text": v_clean,
+                        "norm": v_norm,
+                        "times": _extract_advice_time_labels(v_clean),
+                    })
 
     for cand in candidates:
         quote = str(cand.get("quote") or "").strip()
@@ -396,13 +424,15 @@ def _build_advice_candidate_units(candidates: Sequence[Mapping[str, Any]]) -> li
 def verify_advice_items(
     advice_text: str,
     candidates: Sequence[Mapping[str, Any]],
+    *,
+    staff_names: Sequence[str] = (),
 ) -> dict[str, Any]:
     """按单条来源原句严格对齐核验出院医嘱：禁止拆句放行半句、禁止跨条拼接、禁止改药名/方向/条件。"""
     items = _split_advice_items(advice_text)
     if not items:
         return {"verified_items": [], "unverified_items": [], "conflicts": []}
 
-    units = _build_advice_candidate_units(candidates)
+    units = _build_advice_candidate_units(candidates, staff_names=staff_names)
     unit_norms = {u["norm"] for u in units}
     all_cand_times = list(dict.fromkeys(t for u in units for t in u["times"]))
 
@@ -467,12 +497,22 @@ def verify_advice_items(
 def evaluate_advice_admission(
     facts: Sequence[Mapping[str, Any]],
     generated_advice: str | None = None,
+    *,
+    staff_names: Sequence[str] = (),
 ) -> dict[str, Any]:
     """程序级出院医嘱准入：过滤否定/取消候选，并在模型成文时按单条原句严格对齐核验。"""
     candidates = [
         dict(f)
         for f in facts
-        if f.get("section") == "advice" and is_affirmative_advice_quote(str(f.get("quote") or ""))
+        if f.get("section") == "advice"
+        and (
+            is_affirmative_advice_quote(str(f.get("quote") or ""))
+            or (
+                bool(f.get("advice_block_inherited"))
+                and bool(str(f.get("quote") or "").strip())
+                and not _ADVICE_NEGATED_RE.search(str(f.get("quote") or ""))
+            )
+        )
     ]
     admitted = bool(candidates)
     verified_items: list[str] = []
@@ -483,7 +523,7 @@ def evaluate_advice_admission(
         if not str(generated_advice).strip():
             reason = f"末期检出 {len(candidates)} 条院外医嘱线索，模型未生成出院医嘱，请对照原句补录"
         else:
-            check = verify_advice_items(generated_advice, candidates)
+            check = verify_advice_items(generated_advice, candidates, staff_names=staff_names)
             verified_items = check["verified_items"]
             unverified_items = check["unverified_items"]
             if unverified_items and verified_items:

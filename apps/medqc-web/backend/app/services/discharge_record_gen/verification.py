@@ -280,7 +280,11 @@ def preflight(draft, payload, actor):
                 issues.append(rej["reason"])
             else:
                 tasks[f"supplement_expansion_{rej_idx}"] = f"已核实补充扩写差异：{rej['reason']}"
-    advice_check = verify_advice_items(advice, advice_candidates)
+    advice_check = verify_advice_items(
+        advice,
+        advice_candidates,
+        staff_names=getattr(draft, "staff_names", ()),
+    )
     advice_task_idx = 0
     for item in advice_check["unverified_items"]:
         if validated_supplements and is_clause_confirmed_by_supplement(item["text"], validated_supplements):
