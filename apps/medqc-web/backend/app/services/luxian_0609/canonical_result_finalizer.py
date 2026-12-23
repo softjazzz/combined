@@ -1534,7 +1534,7 @@ def _attach_safe_readiness_gap_context(
     from .applicability_receipt import consumed_source_keys
     from .source_registry import allowed_source_keys as _allowed_source_keys
     from .evidence_snapshot import Luxian0609EvidenceSnapshot
-    from ..automatic_material_scope import GAPS, bound_scope
+    from ..automatic_material_scope import bound_scope, source_scope_query_healthy
 
     active = material_review_active()
     details = dict(result.get("data_gap_details")) if isinstance(result.get("data_gap_details"), Mapping) else {}
@@ -1582,7 +1582,7 @@ def _attach_safe_readiness_gap_context(
                 continue
             if scope is not None and (
                 (not active and scope.get("can_judge_clinical_absence") is not True)
-                or scope.get("status") in GAPS
+                or not source_scope_query_healthy(scope)
             ):
                 if label not in unproven_keys:
                     unproven_keys.append(label)
