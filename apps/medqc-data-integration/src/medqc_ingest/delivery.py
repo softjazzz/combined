@@ -169,8 +169,11 @@ class VersionedPublishService:
             locked = audit.acquire_lock("publish:" + spec.name)
             if not locked:
                 raise IngestError(ErrorKind.LOCK, "publish_lock_busy")
+            from medqc_ingest.supply_versions import DUAL_CLOCK
+
+            dual = spec.name in DUAL_CLOCK and "source_revision" not in spec.source_columns
             diagnosis = spec.name == "web.diagnosis"
-            if diagnosis:
+            if diagnosis or dual:
                 extract_locked = audit.acquire_lock("extract:" + spec.name)
                 if not extract_locked:
                     raise IngestError(ErrorKind.LOCK, "extract_lock_busy")
@@ -323,7 +326,7 @@ class VersionedPublishService:
                 self._recover_operation(
                     operation_id, destination, queue_hash, spec.name, publish_id, previous[7]
                 )
-                if diagnosis:
+                if diagnosis or dual:
                     # 已提交 operation 只包含成功项，遗留未确认键不得在恢复时虚报全批成功。
                     with ic.cursor() as c:
                         c.execute(
@@ -372,7 +375,7 @@ class VersionedPublishService:
                         "WHERE m.interface_name=p.interface_name AND "
                         "m.source_key_hash=p.source_key_hash AND m.source_date=%s "
                         "AND m.batch_id=ANY(%s)"
-                        + (" AND m.generation=p.desired" if diagnosis else "") + ")"
+                        + (" AND m.generation=p.desired" if diagnosis or dual else "") + ")"
                     )
                     arguments.extend([source_date, batch_ids])
                 cursor.execute(
@@ -540,7 +543,25 @@ class VersionedPublishService:
                                                     projected[k] for k in effective.primary_key
                                                 ),
                                             )
-                                        changed = target.upsert_target(effective, [projected])
+                                        try:
+                                            changed = target.upsert_target(effective, [projected])
+                                        except IngestError as exc:
+                                            # 单行条件写未命中且回读不一致。保留 pending，不登记成功项。
+                                            if not dual or exc.location != "supply_version_target":
+                                                raise
+                                            with audit._publish_data.cursor() as review:
+                                                review.execute(
+                                                    "INSERT INTO cache_raw.replay_review "
+                                                    "(batch_id,interface_name,source_key_hash,row_hash,"
+                                                    "reason,observations) VALUES (%s,%s,%s,%s,%s,1) "
+                                                    "ON CONFLICT DO NOTHING",
+                                                    (batch, spec.name, key, row_hash, exc.location),
+                                                )
+                                            if diag_counts is None:
+                                                diag_counts = {"review_rows": 0}
+                                            diag_counts["review_rows"] += 1
+                                            selected -= 1
+                                            continue
                                         written += changed
                                         if diagnosis:
                                             diag_counts["diag_update" if key in diag_present else "diag_insert"] += changed
