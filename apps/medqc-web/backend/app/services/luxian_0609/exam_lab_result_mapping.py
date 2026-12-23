@@ -398,6 +398,10 @@ def safe_exam_lab_customer_display_facts(
         "event_results",
         "source_document_ids",
         "source_document_refs",
+        "dedup_group_key",
+        "linked_primary_rule_id",
+        "is_deduction_counted",
+        "linked_defect_note",
     }
     if normalized_rule_id == "LX0609-06-01-02":
         allowed_event_keys.update(
@@ -438,6 +442,7 @@ def safe_exam_lab_customer_display_facts(
         allowed_source_types = {
             "exam_master",
             "exam_item_report",
+            "inpat_nondrug_order.exam_lab_order",
             "labtest_master",
             "labtest_item_report",
             "first_course_record",
@@ -445,6 +450,7 @@ def safe_exam_lab_customer_display_facts(
             "senior_course_record",
             "rescue_record",
             "transfer_in_record",
+            "discharge_record",
         }
         for item in source_document_refs:
             if (
@@ -548,13 +554,23 @@ def safe_exam_lab_customer_display_facts(
     reviewed_record_scope = raw.get("reviewed_record_scope")
     if reviewed_record_scope is not None:
         allowed_scopes = (
-            {"首次病程记录及后续病程记录", "检查前48小时内病程记录"}
+            {"首次病程记录及后续病程记录", "检查前48小时内病程记录", "本次住院开具医嘱前病程记录"}
             if normalized_rule_id == "LX0609-06-01-02"
-            else {"首次病程记录及后续病程记录"}
+            else {"首次病程记录及后续病程记录", "首次病程记录、后续病程记录及出院记录"}
         )
         if reviewed_record_scope not in allowed_scopes:
             return None
         facts["reviewed_record_scope"] = reviewed_record_scope
+    for dedup_str_key in ("dedup_group_key", "linked_primary_rule_id", "linked_defect_note"):
+        if dedup_str_key in raw:
+            val = raw[dedup_str_key]
+            if not isinstance(val, str) or not val.strip() or len(val) > 200 or "\n" in val or "\r" in val:
+                return None
+            facts[dedup_str_key] = val.strip()
+    if "is_deduction_counted" in raw:
+        if type(raw["is_deduction_counted"]) is not bool:
+            return None
+        facts["is_deduction_counted"] = raw["is_deduction_counted"]
     if _CONFLICT_TIMES_KEY in raw:
         conflict_times = _safe_conflict_times(raw[_CONFLICT_TIMES_KEY])
         if conflict_times is None:
@@ -834,7 +850,7 @@ def build_exam_lab_rule_decision(
             "evaluation_window_not_mature"
             if outcome.reason_code == "evaluation_window_not_mature"
             else "eligibility_not_met"
-            if outcome.reason_code == "admission_window_exempt"
+            if outcome.reason_code in {"admission_window_exempt", "eligibility_not_met", "post_discharge_report", "linked_primary_defect"}
             else "trigger_absent_complete",
         )
     elif outcome.status == "data_gap":

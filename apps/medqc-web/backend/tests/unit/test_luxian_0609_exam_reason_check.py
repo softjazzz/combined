@@ -21,7 +21,8 @@ REASON = "患者咳嗽伴发热，完善胸部CT了解肺部感染情况。"
 
 def _projection(*, in_window=REASON, with_window_doc=True):
     course = [
-        # 开单前 3 天：窗口外，即使写了原因也不交给模型。
+        # U1（MEDQC-611 确认口径）：06-01-02 取消 48h 硬限制，窗口为[本次住院开始, prescribed_datetime]；
+        # 入院前（早于 admission_datetime）病程属于窗口外，即使写了原因也不交给模型。
         {"record_time": "2026-08-15 09:00:00", "record_content": "入院后完善胸部CT了解肺部情况。"},
         # 开单后、报告后：窗口外（首次病程常在开单后书写）。
         {"record_time": "2026-08-18 20:00:00", "record_content": "胸部CT示右下肺炎，继续抗感染。"},
@@ -29,6 +30,7 @@ def _projection(*, in_window=REASON, with_window_doc=True):
     if with_window_doc:
         course.append({"record_time": "2026-08-18 08:00:00", "record_content": in_window})
     return build_exam_lab_text_projection(rows_by_source={
+        "inpat_registration": ({"admission_datetime": "2026-08-16 00:00:00"},),
         "inpat_nondrug_order.exam_lab_order": (
             {"order_id": "V||10", "order_name": "胸部螺旋CT平扫(含膈上肋骨)", "order_status": "新开",
              "prescribed_datetime": "2026-08-18 10:00:00"},

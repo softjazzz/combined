@@ -177,9 +177,11 @@ def _two_exam_normal_rows(*, zero_note_first: bool = True) -> dict[str, list[dic
         sem_order_time, sem_report_time = "2026-08-09 09:30:00", "2026-08-09 13:00:00"
         sem_course_time = "2026-08-08 15:00:00"
     else:
+        # U1 取消 48h 限制后（全住院开单前窗），仍令 E-SEM 报告在先（位置 1）且 E-ZERO 开单早于唯一病程，
+        # 确保 E-ZERO 确实无开单前病程、位置仍在后，继续严测“确定 0 病程缺陷不被后续事件超时遮蔽”。
         sem_order_time, sem_report_time = "2026-08-05 09:30:00", "2026-08-05 13:00:00"
-        sem_course_time = "2026-08-04 15:00:00"
-        zero_order_time, zero_report_time = "2026-08-09 10:00:00", "2026-08-09 14:00:00"
+        sem_course_time = "2026-08-05 09:00:00"
+        zero_order_time, zero_report_time = "2026-08-04 10:00:00", "2026-08-09 14:00:00"
 
     return {
         "inpat_registration": [{"admission_datetime": "2026-08-01 08:00:00"}],

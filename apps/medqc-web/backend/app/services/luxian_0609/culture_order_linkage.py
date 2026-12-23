@@ -6,8 +6,9 @@
 1. 绝不覆盖已有显式 order_id；
 2. 加收项与匹配项严格互斥，冲突即拒；
 3. 严格 1 对 1 匹配（单份报告绝不复用给两条医嘱）；
-4. 申请时间与医嘱开立/执行时间差不超过 60 分钟，且医嘱不晚于报告发布；
-5. 模型未提供或输出非法时严格 fail-closed，保持原台账不变。
+4. 仅在开单后 24 小时（86400 秒）候选搜索范围内寻找同标本、同项目、同住院的唯一可靠匹配
+   （24 小时仅为候选搜索范围，绝不视为医疗时限）；严禁用报告时间替代标本采集/申请时间；
+5. 多候选、跨院区/跨就诊身份冲突、时间矛盾、模型未提供或输出非法时严格 fail-closed，保持原台账不变。
 """
 
 from __future__ import annotations
@@ -17,12 +18,18 @@ from datetime import datetime, timedelta, timezone
 import json
 from typing import Any, Mapping, Sequence
 
+from .exam_order_linkage import scope_coordinates_conflict
 from .exam_report_identity import clean
 from .handbook_exam_lab import HandbookEvent, HandbookLedger, _names
 from .llm_prompt_privacy import redact_luxian_0609_patient_privacy
 
 
-CULTURE_TIME_LINK_MAX_SECONDS = 3600
+# #04 B（用户确认口径）：无可靠申请单号/医嘱编号时，允许在开单后 24 小时（86400 秒）内
+# 寻找同标本、同项目、同住院的唯一可靠匹配候选。该 24 小时仅为候选搜索范围，非医疗时限。
+CULTURE_TIME_LINK_MAX_SECONDS = 86400
+# 允许极少数医嘱开立与检验申请录入存在同批次小幅时钟偏差（如预申请/分钟级同步），
+# 但绝不允许采样/申请早于开单超过 1 小时或晚于开单超过 24 小时，且绝不允许开单晚于报告时间。
+_CULTURE_PRE_ORDER_TOLERANCE_SECONDS = 3600
 
 
 def _parse_datetime_naive(value: Any) -> datetime | None:
@@ -62,6 +69,7 @@ class CultureReportCandidate:
     item_names: tuple[str, ...]
     request_time: datetime
     report_time: datetime | None
+    master_rows: tuple[tuple[str, Mapping[str, Any]], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -103,7 +111,8 @@ def build_culture_linkage_plan(ledger: HandbookLedger) -> CultureLinkagePlan:
             )
             continue
 
-        # 绝不覆盖已有显式 order_id 的培养主表；仅接受已出正式报告且有明确 request_datetime 的报告。
+        # 绝不覆盖已有显式 order_id 的培养主表；仅接受已出正式报告且有明确申请/采集时间的报告。
+        # 严禁使用 report_datetime / report_time 替代标本采集/申请时间。
         if (
             ev.orders
             or not ev.rows
@@ -116,16 +125,34 @@ def build_culture_linkage_plan(ledger: HandbookLedger) -> CultureLinkagePlan:
         req_times = {
             dt
             for _, row in ev.rows
+            for field in ("specimen_collection_datetime", "sample_datetime", "request_datetime")
+            if (dt := _parse_datetime_naive(row.get(field))) is not None
+        }
+        # 若同一主表行同时带 sample_datetime 与 request_datetime，优先以采样时间为准但两者冲突时不猜配。
+        sample_times = {
+            dt
+            for _, row in ev.rows
+            for field in ("specimen_collection_datetime", "sample_datetime")
+            if (dt := _parse_datetime_naive(row.get(field))) is not None
+        }
+        request_only_times = {
+            dt
+            for _, row in ev.rows
             if (dt := _parse_datetime_naive(row.get("request_datetime"))) is not None
         }
-        if len(req_times) != 1:
+        if len(sample_times) == 1:
+            req_time = next(iter(sample_times))
+        elif not sample_times and len(request_only_times) == 1:
+            req_time = next(iter(request_only_times))
+        else:
             continue
-        req_time = next(iter(req_times))
         rpt_times = [
             dt
             for _, row in (*ev.rows, *ev.reports)
             if (dt := _parse_datetime_naive(row.get("report_datetime") or row.get("report_time"))) is not None
         ]
+        if rpt_times and req_time > min(rpt_times):
+            continue
         subjects = tuple(dict.fromkeys(clean(row.get("labtest_subject")) for _, row in ev.rows if clean(row.get("labtest_subject"))))
         specimens = tuple(dict.fromkeys(clean(row.get("specimen")) for _, row in ev.rows if clean(row.get("specimen"))))
         item_names = tuple(
@@ -144,6 +171,7 @@ def build_culture_linkage_plan(ledger: HandbookLedger) -> CultureLinkagePlan:
                 item_names=item_names,
                 request_time=req_time,
                 report_time=min(rpt_times) if rpt_times else None,
+                master_rows=ev.rows,
             )
         )
 
@@ -185,7 +213,8 @@ def build_culture_linkage_prompt(plan: CultureLinkagePlan) -> str:
         "   - 培养种类必须一致：需氧培养与厌氧培养不能互配；一般细菌培养与真菌培养不能互配；结核/分枝杆菌培养与一般细菌或真菌培养不能互配。\n"
         "   - 注意：报告 item_names 中带 MS法/MS数字 的固定质谱模板槽位不是该报告的主培养类型，请以报告中的真实培养主项目和标本为准。\n"
         "   - 同一时间点开立多瓶同类血培养（如 2 条全血需氧 + 2 条全血厌氧）且有对应份数同类报告时，按同类 1 对 1 配对。\n"
-        "   - 仅配对申请时间与医嘱开立/执行时间接近（通常在 60 分钟以内）的同一批次申请；若无对应报告或不确定，不要强行配对，直接留空。\n"
+        "   - 仅在医嘱开立/执行后 24 小时候选搜索范围内配对同标本、同项目、同住院的唯一可靠匹配（24 小时仅为候选搜索范围，不是医疗时限）；"
+        "若存在多条同类候选无法唯一区分、或时间/标本/项目矛盾，严禁强行配对，直接留空。\n"
         "   - 每条 order_id 和每份 report_id 最多只能出现一次，且 surcharge_order_ids 与 matches 不能重叠。\n\n"
         f"待核对清单：\n{payload}\n\n"
         '请只返回 JSON：{"surcharge_order_ids": ["O..."], "matches": [{"order_id": "O...", "report_id": "R..."}]}'
@@ -283,10 +312,17 @@ def apply_culture_linkage_result(
         report = reports_by_id[rid]
         if not order.order_times:
             continue
+        if any(
+            scope_coordinates_conflict(order_row, master_row)
+            for _, order_row in order.order_rows
+            for _, master_row in report.master_rows
+        ):
+            continue
         if report.report_time is not None and min(order.order_times) > report.report_time:
             continue
-        min_delta = min(abs((report.request_time - ot).total_seconds()) for ot in order.order_times)
-        if min_delta > CULTURE_TIME_LINK_MAX_SECONDS:
+        # 开单后 24 小时（86400s）为候选搜索范围（非医疗时限）；禁止采样/申请早于开单超过容差或晚于开单超过 24 小时。
+        deltas = [(report.request_time - ot).total_seconds() for ot in order.order_times]
+        if not any(-_CULTURE_PRE_ORDER_TOLERANCE_SECONDS <= delta <= CULTURE_TIME_LINK_MAX_SECONDS for delta in deltas):
             continue
         accepted_matches[report.event_index] = order
         removed_order_indices.add(order.event_index)

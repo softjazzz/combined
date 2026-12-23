@@ -86,7 +86,8 @@ async def test_documented_disposition_time_gap_survives_delivery(time, reason):
 @pytest.mark.parametrize(
     "times,expected",
     [
-        ([], ("data_gap", "non_compliant")),
+        # #05 B（MEDQC-611 确认口径）：覆盖已证确认完全无处置记录，由 06-04-02 主责判违规，06-04-01 关联免重扣返回 not_applicable。
+        ([], ("not_applicable", "non_compliant")),
         (["2026-06-01 16:00:00"], ("compliant", "compliant")),
         (["2026-06-01 21:00:00"], ("data_gap", "compliant")),
         ([None, "2026-06-01 16:00:00"], ("compliant", "compliant")),

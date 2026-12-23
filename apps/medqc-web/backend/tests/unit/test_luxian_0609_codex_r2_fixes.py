@@ -169,7 +169,7 @@ async def test_codex_r2_1a_crisis_rules_end_to_end_negated_conditional_and_execu
     assert (timing["status"], timing["reason_code"]) == (
         ("compliant", "requirement_within_threshold")
         if expected_status == "compliant"
-        else ("data_gap", "source_empty")
+        else ("not_applicable", "eligibility_not_met")
     )
     assert finals["LX0609-06-04-02"]["status"] == expected_status
 
@@ -336,7 +336,7 @@ async def test_codex_r2_1b_two_potassium_reports_glucose_2_5_never_credits_secon
     )
     _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows, llm_client=client)
     timing = finals["LX0609-06-04-01"]
-    assert (timing["status"], timing["reason_code"]) == ("data_gap", "source_empty")
+    assert (timing["status"], timing["reason_code"]) == ("not_applicable", "eligibility_not_met")
     assert [event["outcome"] for event in timing["customer_display_facts"]["event_results"]] == [
         "timely",
         "unhandled",

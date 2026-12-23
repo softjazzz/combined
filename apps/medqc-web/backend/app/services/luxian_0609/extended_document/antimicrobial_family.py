@@ -10,7 +10,14 @@
 
 from __future__ import annotations
 
-from app.services.material_review import material_review_active, reviewing_material, sample_course_candidates_read
+from app.services.material_review import (
+    course_candidates_sufficient,
+    material_review_active,
+    reviewing_material,
+    sample_course_candidates_read,
+    source_coverage_proven,
+    window_course_records_minimally_sufficient,
+)
 
 from datetime import date, datetime, timedelta
 import re
@@ -1016,8 +1023,15 @@ async def execute_antimicrobial_family(
         elif consultation_error or senior_error or daily_error == "source_truncated":
             final_state, reason_code = "data_gap", consultation_error or senior_error or daily_error
         elif late or mature_missing:
-            if material_review_active():
-                # 仅见晚会诊或未见会诊，均不足以证明当时未获批准。
+            # 05-01-06：解除自动模式无条件死锁；优先核查上级查房/会诊专家资质，
+            # 覆盖已证（PDF 登记样本或 CDM 已核验完整覆盖）时放行违规，未证保留保护。
+            approval_coverage_proven = source_coverage_proven(
+                evidence_materials,
+                "consultation_record",
+                "senior_course_record",
+                "daily_course_record",
+            )
+            if material_review_active() and not approval_coverage_proven:
                 return "data_gap", "positive_assertion_not_explicit" if late else "source_empty", None, tuple(evidence)
             final_state, reason_code = "non_compliant", "requirement_violated" if late else "required_document_missing"
         elif antimicrobial_horizon_error or antimicrobial_evaluation_horizon is None:
@@ -1463,28 +1477,51 @@ async def execute_antimicrobial_family(
                                     )
                     # 口径调整（2026-12-09）：仅疗效评价作为合规否决条件；安全性评价缺失降为附带提醒。
                     unmatched_names = list(dict.fromkeys(unmatched_effect_names))
-                    # 已有药物确定缺评价（有权威时间、窗口内无评价）时直接判不合规，不因其他药物
-                    # 评价不确定而降为资料不足；与054“缺失优先于不明”一致（2026-10-23，C08）。
+                    # #10 B（05-01-03）：拆分 unknown（语义/归属不明 -> data_gap）与 absent（窗内有最小充分完整病程
+                    # 或覆盖已证且确认无任何有效评价 -> non_compliant）；窗内 0 份病程且覆盖未证仍守 data_gap。
+                    effect_coverage_proven = source_coverage_proven(
+                        evidence_materials, "daily_course_record", "senior_course_record"
+                    )
                     can_infer_missing = (
-                        not reviewing_material(rule_id) and daily_scope_complete
+                        (not reviewing_material(rule_id) or effect_coverage_proven)
+                        and daily_scope_complete
                         and evidence_materials.permits_absence("senior_course_record")
                         and not (daily_error or senior_error)
                         and len(course_rows) == len(daily_rows) + len(senior_rows)
                     )
                     if (
-                        reviewing_material(rule_id) and unmatched_names and not (daily_error or senior_error)
+                        not can_infer_missing
+                        and reviewing_material(rule_id)
+                        and unmatched_names
+                        and not (daily_error or senior_error)
                         and not has_untimed_match
                         and len(course_rows) == len(daily_rows) + len(senior_rows)
-                        and sample_course_candidates_read(evidence_materials, ("daily_course_record", "senior_course_record"))
                     ):
                         reviewed = _reviewed_effect_windows(
                             mature_events, effect_course_rows, targets, extraction.assertions, unmatched_names,
                         )
-                        if reviewed:
-                            # 其他疗程无病程或无评价依据，不能把它们计入本次缺项。
+                        reviewed_rows = tuple(
+                            row for group in reviewed.values() for row in group
+                        )
+                        minimal_window_ok = (
+                            bool(reviewed_rows)
+                            and (
+                                sample_course_candidates_read(evidence_materials, ("daily_course_record", "senior_course_record"))
+                                or course_candidates_sufficient(evidence_materials, ("daily_course_record", "senior_course_record"))
+                                or window_course_records_minimally_sufficient(
+                                    evidence_materials,
+                                    ("daily_course_record", "senior_course_record"),
+                                    window_rows=reviewed_rows,
+                                    min_complete_rows=1,
+                                )
+                            )
+                        )
+                        if minimal_window_ok:
+                            # 窗内确有 >=1 份完整合法病程且全部经 LLM 确认 absent（非 unknown/regimen），
+                            # 恢复 absent -> non_compliant；其余无窗内病程且未证覆盖的疗程不计入本次缺项。
                             unmatched_names = unmatched_effect_names = list(reviewed)
                             unmatched_safety_names = [name for name in unmatched_safety_names if name in reviewed]
-                            selected_antimicrobial_evidence_rows.extend(row for group in reviewed.values() for row in group)
+                            selected_antimicrobial_evidence_rows.extend(reviewed_rows)
                             can_infer_missing = True
                     confirmed_missing = bool(unmatched_names) and not has_untimed_match and can_infer_missing
                     if has_unresolved_unknown and not confirmed_missing:
@@ -1511,8 +1548,8 @@ async def execute_antimicrobial_family(
                         final_state, reason_code = "data_gap", "authoritative_time_missing"
                     elif not can_infer_missing:
                         final_state = "data_gap"
-                        reason_code = "semantic_extraction_unresolved" if reviewing_material(rule_id) else "source_readiness_unproven"
-                        evaluation_resolution = "unknown"
+                        reason_code = "source_readiness_unproven"
+                        evaluation_resolution = "unavailable"
                     else:
                         final_state, reason_code = "non_compliant", "threshold_exceeded"
                 if final_state == "data_gap" and reason_code in {

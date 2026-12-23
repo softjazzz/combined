@@ -4923,7 +4923,7 @@ async def test_052_mature_missing_disposition_stays_non_compliant_while_053_is_u
     )
 
     assert [(item.final_state, item.reason_code) for item in reduced] == [
-        (CustomerFinalState.DATA_GAP, "source_empty"),
+        (CustomerFinalState.NOT_APPLICABLE, "eligibility_not_met"),
         (CustomerFinalState.NON_COMPLIANT, "required_document_missing"),
     ]
 
@@ -5002,6 +5002,8 @@ async def test_052_window_not_mature_survives_binding_aggregator_and_renderer() 
                 "outcome": "unhandled",
                 "event_status": "non_compliant",
             }],
+            "dedup_group_key": "critical_value:unhandled",
+            "is_deduction_counted": True,
         },
     )
 
@@ -5017,7 +5019,7 @@ async def test_critical_value_without_disposition_is_non_compliant(rule_id: str)
         },)},
     )
     expected_state = (
-        CustomerFinalState.DATA_GAP
+        CustomerFinalState.NOT_APPLICABLE
         if rule_id == "LX0609-06-04-01"
         else CustomerFinalState.NON_COMPLIANT
     )
@@ -5061,8 +5063,8 @@ async def test_critical_value_accepts_customer_abnormal_indicator() -> None:
             "report_time": "2026-06-01 14:00:00",
         },)},
     )
-    assert reduced.final_state is CustomerFinalState.DATA_GAP
-    assert reduced.reason_code == "source_empty"
+    assert reduced.final_state is CustomerFinalState.NOT_APPLICABLE
+    assert reduced.reason_code == "eligibility_not_met"
     assert dict(result.customer_display_facts)["LX0609-06-04-01"]["critical_item_names"] == ["白细胞计数"]
 
 
@@ -5167,11 +5169,11 @@ async def test_critical_value_disposition_cannot_cover_two_distinct_reports() ->
     )
 
     assert [item.final_state for item in reduced] == [
-        CustomerFinalState.DATA_GAP,
+        CustomerFinalState.NOT_APPLICABLE,
         CustomerFinalState.NON_COMPLIANT,
     ]
     assert [item.reason_code for item in reduced] == [
-        "source_empty",
+        "eligibility_not_met",
         "required_document_missing",
     ]
     expected_event_results = {
@@ -5375,11 +5377,11 @@ async def test_critical_value_report_id_overrides_shared_test_id_for_association
     )
 
     assert [item.final_state for item in reduced] == [
-        CustomerFinalState.DATA_GAP,
+        CustomerFinalState.NOT_APPLICABLE,
         CustomerFinalState.NON_COMPLIANT,
     ]
     assert [item.reason_code for item in reduced] == [
-        "source_empty",
+        "eligibility_not_met",
         "required_document_missing",
     ]
     for rule_id in ("LX0609-06-04-01", "LX0609-06-04-02"):
@@ -5411,9 +5413,13 @@ async def test_critical_value_text_marker_survives_canonical_customer_projection
         execution_results=[],
         reduced_decisions=reduced,
         customer_display_facts=execution.customer_display_facts,
+        audit_context={
+            "evidence_snapshot": _snapshot,
+            "evidence_materials": _materials,
+        },
     )
 
-    assert [item["status"] for item in canonical] == ["data_gap", "non_compliant"]
+    assert [item["status"] for item in canonical] == ["not_applicable", "non_compliant"]
     for item in canonical:
         assert item["customer_display_facts"]["critical_flags"] == ["PH"]
         assert item["customer_display_facts"]["event_results"][0]["critical_flags"] == ["PH"]
@@ -5878,8 +5884,8 @@ async def test_critical_value_detail_gap_only_projects_confirmed_master_fact_ref
                 },),
             },
             frozenset(),
-            (CustomerFinalState.DATA_GAP, CustomerFinalState.NON_COMPLIANT),
-            ("source_empty", "required_document_missing"),
+            (CustomerFinalState.NOT_APPLICABLE, CustomerFinalState.NON_COMPLIANT),
+            ("eligibility_not_met", "required_document_missing"),
         ),
         (
             {
@@ -5966,11 +5972,11 @@ async def test_critical_value_rules_recognize_all_existing_text_markers(
 
     assert result.planned_rule_ids == ("LX0609-06-04-01", "LX0609-06-04-02")
     assert [item.final_state for item in reduced] == [
-        CustomerFinalState.DATA_GAP,
+        CustomerFinalState.NOT_APPLICABLE,
         CustomerFinalState.NON_COMPLIANT,
     ]
     assert [item.reason_code for item in reduced] == [
-        "source_empty",
+        "eligibility_not_met",
         "required_document_missing",
     ]
     display = dict(result.customer_display_facts)
@@ -6061,7 +6067,7 @@ async def test_critical_marker_after_128_normal_items_is_not_discarded() -> None
           "result_flag": "PH", "report_time": "2026-06-01 14:00:00"},)},
     )
     assert [item.final_state for item in reduced] == [
-        CustomerFinalState.DATA_GAP,
+        CustomerFinalState.NOT_APPLICABLE,
         CustomerFinalState.NON_COMPLIANT,
     ]
     assert dict(result.customer_display_facts)["LX0609-06-04-01"]["critical_item_names"] == ["血钾"]

@@ -64,10 +64,13 @@ def test_uncertain_semantics_is_not_a_clinical_defect():
 
 
 def test_executed_exam_absent_from_complete_course_scope_is_non_compliant():
-    """院方口径：病程来源完整而全程未记载已执行检查，判不合规。"""
+    """#01 B（MEDQC-611 确认口径）：确认完全无相应病程记录时判 not_applicable（eligibility_not_met），
+    明确说明“无可比对记录，由检查结果记录规则评价”，交 06-01-04 独立判违规，杜绝虚增合规与重复扣分。"""
     result = evaluate_ct_review(_review(), _payload("absent", clauses=[]))
-    assert (result.status, result.reason_code) == ("non_compliant", "requirement_violated")
+    assert (result.status, result.reason_code) == ("not_applicable", "eligibility_not_met")
     assert result.display_facts["event_results"][0]["issue_kind"] == "course_record_missing"
+    assert result.display_facts["linked_primary_rule_id"] == "LX0609-06-01-04"
+    assert result.display_facts["is_deduction_counted"] is False
     assert validate_ct_display_facts(result.display_facts) == result.display_facts
 
 
@@ -78,7 +81,8 @@ def test_absent_exam_with_incomplete_course_scope_stays_data_gap():
 
 @pytest.mark.parametrize("horizon,expected", [
     ("2026-09-01T20:00:00", ("not_applicable", "evaluation_window_not_mature")),
-    ("2026-09-03T00:00:00", ("non_compliant", "requirement_violated")),
+    # #01 B（MEDQC-611 确认口径）：窗口成熟且确认无相应病程记录时判 not_applicable（交 06-01-04 评价）。
+    ("2026-09-03T00:00:00", ("not_applicable", "eligibility_not_met")),
 ])
 def test_running_record_absent_course_waits_24_hours_after_report(horizon, expected):
     from datetime import datetime
@@ -92,7 +96,9 @@ def test_running_record_absent_course_waits_24_hours_after_report(horizon, expec
 @pytest.mark.parametrize("text,expected", [
     ("EXAM-001医嘱为左膝CT，实际完成右膝CT。", "non_compliant"),
     ("ORDER-001医嘱为左膝CT，实际完成右膝CT。", "non_compliant"),
-    ("完成右膝CT。", "data_gap"),
+    # #01 B（MEDQC-611 确认口径）：删除字面 order_id/exam_id 硬门槛，单检查住院内实质矛盾允许判 non_compliant；
+    # 显式点名其他检查编号（EXAM-0012）仍 fail-closed 保留 data_gap。
+    ("完成右膝CT。", "non_compliant"),
     ("EXAM-0012完成右膝CT。", "data_gap"),
 ])
 def test_conflict_cannot_force_association_to_another_exam(text, expected):
@@ -405,8 +411,8 @@ def test_gaps_stop_model_and_prevent_false_compliance(change):
         rows[ORDER_SOURCE] = []
         rows["exam_master"][0]["exam_name"] = "左膝CT"
     review = _project(rows, ("daily_course_record",) if change == "unproven_course" else ())
-    # 病程来源完整但没有任何病程：已执行检查未被记载，按院方口径判不合规。
-    expected = "non_compliant" if change == "empty_course" else "data_gap"
+    # #01 B（MEDQC-611 确认口径）：病程来源完整但没有任何病程，确认无可比对记录时判 not_applicable（交 06-01-04 评价）。
+    expected = "not_applicable" if change == "empty_course" else "data_gap"
     assert not review.needs_model
     assert evaluate_ct_review(review).status == expected
 
@@ -1169,7 +1175,9 @@ async def test_long_admission_trimmed_absent_never_becomes_non_compliant_without
         evidence_materials=material,
     )
     assert len(client_missing.prompts) == 2
-    assert res_missing.decisions[0].qc_direction.value == "defect"
+    # #01 B（MEDQC-611 确认口径）：完整复核后确认无相应病程记录，06-01-01 判 not_applicable（eligibility_not_met）交 06-01-04 评价。
+    assert res_missing.decisions[0].applicability.value == "not_applicable"
+    assert res_missing.decisions[0].reason_code == "eligibility_not_met"
 
 
 def test_long_admission_rejects_omitted_clause_id_in_events_and_unmatched():

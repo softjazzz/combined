@@ -219,14 +219,14 @@ def test_060302_hard_boundary_rejects_surcharge_and_match_overlap():
 @pytest.mark.parametrize(
     ("prescribed", "request_dt", "report_dt"),
     [
-        # 超过 60 分钟时间窗
-        ("2026-08-01 08:00:00", "2026-08-01 09:30:00", "2026-08-03 10:00:00"),
+        # #04 B（MEDQC-611 确认口径）：候选搜索范围放宽至 24 小时（86400s），超过 24 小时仍由 Python 硬边界拦截
+        ("2026-08-01 08:00:00", "2026-08-02 09:00:00", "2026-08-03 10:00:00"),
         # 医嘱晚于报告发布时间
         ("2026-08-03 10:05:00", "2026-08-03 10:00:00", "2026-08-03 10:01:00"),
     ],
 )
 def test_060302_hard_boundary_rejects_out_of_window_or_post_report_order(prescribed, request_dt, report_dt):
-    """对抗测试：即使 LLM 返回匹配，超 60 分钟窗或晚于报告发布的医嘱仍被 Python 硬边界拦截。"""
+    """对抗测试：即使 LLM 返回匹配，超 24 小时候选搜索范围或晚于报告发布的医嘱仍被 Python 硬边界拦截。"""
     rows = {
         ORDER_SOURCE: (
             {"order_id": "O1", "order_name": "痰一般细菌培养", "order_status": "新开", "prescribed_datetime": prescribed},

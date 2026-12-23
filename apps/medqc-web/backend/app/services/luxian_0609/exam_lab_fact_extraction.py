@@ -127,6 +127,13 @@ class ExamLabSingleEvent:
     report_result_texts: tuple[str, ...] = ()
     # 仅作检查引用身份校验，不以检查名称或诊断推断编号。
     source_exam_ids: tuple[str, ...] = ()
+    # U1（06-01-02）：本次住院入院时间（用于 [本次住院开始, prescribed_datetime] 窗，取消 48h 硬限）。
+    admission_time: datetime | None = None
+    # U1（06-01-02）：仅由有效未撤销医嘱构造（缺 exam_master/exam_item_report 时供 06-01-02 独立评价，
+    # 绝不作为 06-01-03/04/05 已实施检查证据）。
+    order_only: bool = False
+    # 存在关联目标医嘱但缺少 prescribed_datetime：严禁回退 carried_datetime 或 report_time。
+    order_prescribed_time_missing: bool = False
 
     def __repr__(self) -> str:
         return (
@@ -171,6 +178,10 @@ class ExamLabTextProjection:
     comparison_events: tuple[ExamLabSingleEvent, ...] | None = None
     # 实验材料外发允许目录；不缩小程序校验/报告独有性比较。None沿用来源授权范围。
     comparison_context_refs: frozenset[tuple[str, ...]] | None = None
+    # #02 B：记录受控评价终点依据（discharge_date / evaluation_as_of），区分出院后报告 NA 与运行中时间冲突。
+    horizon_basis: str = ""
+    # #02 B：报告出具后 <24h 出院时允许作为补充证明的 discharge_record 文书引用集合。
+    discharge_record_refs: frozenset[str] = frozenset()
 
     def __repr__(self) -> str:
         return (
@@ -244,18 +255,20 @@ def _course_refs_for_rule_event(
         return tuple(
             ref
             for ref in refs
-            if (course_time := projection.course_times.get(ref)) is not None
+            if ref not in projection.discharge_record_refs
+            and (course_time := projection.course_times.get(ref)) is not None
             and window[0] <= course_time <= window[1]
         )
 
-    # 010为了判断检查原因会读取检查前48小时全部病程；其他规则继续沿用原有
-    # 结果记录窗口，避免同批调用时把较早病程错误开放给011/012/014/015。
+    # 010为了判断检查原因会读取本次住院开具医嘱前全部合法病程；其他规则继续沿用
+    # 结果记录窗口，并在报告出具后 <24h 即出院时条件性纳入 discharge_record 补充证明。
     selected_refs: set[str] = set()
     if event.exam_time is not None:
         before_exam = tuple(
             (ref, course_time)
             for ref in refs
-            if (course_time := projection.course_times.get(ref)) is not None
+            if ref not in projection.discharge_record_refs
+            and (course_time := projection.course_times.get(ref)) is not None
             and course_time <= event.exam_time
         )
         if before_exam:
@@ -265,7 +278,8 @@ def _course_refs_for_rule_event(
         after_report = tuple(
             (ref, course_time)
             for ref in refs
-            if (course_time := projection.course_times.get(ref)) is not None
+            if ref not in projection.discharge_record_refs
+            and (course_time := projection.course_times.get(ref)) is not None
             and course_time >= event.report_time
         )
         selected_refs.update(
@@ -278,12 +292,31 @@ def _course_refs_for_rule_event(
         )
         if late_refs:
             selected_refs.add(min(late_refs, key=lambda item: item[1])[0])
+        # #02 B：报告出具后不足 24 小时即出院时，允许 06-01-04/05 与 06-03-03/04 读取出院记录补充证明。
+        if (
+            projection.discharge_record_refs
+            and not projection.horizon_conflict
+            and projection.horizon_basis == "discharge_date"
+            and (
+                (
+                    projection.precise_horizon is not None
+                    and timedelta(0) <= projection.precise_horizon - event.report_time < timedelta(hours=24)
+                )
+                or (
+                    projection.precise_horizon is None
+                    and projection.horizon_date is not None
+                    and 0 <= (projection.horizon_date - event.report_time.date()).days <= 1
+                )
+            )
+        ):
+            selected_refs.update(ref for ref in refs if ref in projection.discharge_record_refs)
         record_times = projection.course_record_times or {}
         submit_times = projection.course_submit_times or {}
         conflict_candidates = [
             (ref, submit_times[ref])
             for ref in refs
-            if is_time_conflict_candidate(
+            if ref not in projection.discharge_record_refs
+            and is_time_conflict_candidate(
                 record_times.get(ref), submit_times.get(ref), event.report_time
             )
         ]
@@ -556,9 +589,17 @@ _EXAM_ORDER_SOURCE_KEY = "inpat_nondrug_order.exam_lab_order"
 
 
 def exam_reason_anchor_time(event: "ExamLabSingleEvent") -> datetime | None:
-    """010 检查前病程窗口的起算锚点：医嘱开立时间优先，其次检查时间、报告时间。"""
+    """U1（06-01-02）：统一以医生开具医嘱时间 prescribed_datetime 为评价锚点；
 
-    return event.order_time or event.exam_time or event.report_time
+    存在关联目标医嘱但缺少 prescribed_datetime 时返回 None（严禁回退 carried_datetime 或 report_time）；
+    仅在无医嘱行（历史纯主表合成测试场景）时兼容回退 exam_time / report_time。
+    """
+
+    if event.order_time is not None:
+        return event.order_time
+    if event.order_prescribed_time_missing or event.order_only:
+        return None
+    return event.exam_time or event.report_time
 
 
 def exam_reason_anchor_has_conflict(event: "ExamLabSingleEvent") -> bool:
@@ -566,7 +607,7 @@ def exam_reason_anchor_has_conflict(event: "ExamLabSingleEvent") -> bool:
 
     if "order_time" in event.conflict_roles:
         return True
-    if event.order_time is None and (
+    if event.order_time is None and not event.order_prescribed_time_missing and (
         "exam_time" in event.conflict_roles or "report_time" in event.conflict_roles
     ):
         return True
@@ -574,23 +615,35 @@ def exam_reason_anchor_has_conflict(event: "ExamLabSingleEvent") -> bool:
 
 
 def exam_reason_window(event: "ExamLabSingleEvent") -> tuple[datetime, datetime] | None:
-    """010 检查前病程窗口。
+    """U1 / CHG-A02（06-01-02）：检查前病程窗口。
 
-    院方口径（2026-10-10）：以关联 CT/MRI 医嘱开立时间为锚点，取开立前 48 小时起；
-    检查发生在开立与报告之间，源库检查主记录普遍不回传检查时间，故窗口截至报告
-    时间。来源提供检查时间时截至检查时间；无关联医嘱时以检查/报告时间为锚点。
+    锚点统一为 prescribed_datetime，窗口放宽为 [本次住院开始, prescribed_datetime]，
+    取消 48 小时硬限制；不依赖 exam_time/exam_master/报告时间/carried_datetime。
     """
 
     anchor = exam_reason_anchor_time(event)
     if anchor is None:
         return None
-    if event.exam_time is not None:
-        end = event.exam_time
-    elif event.order_time is not None and event.report_time is not None:
-        end = max(event.report_time, event.order_time)
-    else:
-        end = anchor
-    return anchor - timedelta(hours=48), end
+    if event.order_time is not None or event.admission_time is not None or event.exam_time is not None:
+        start = event.admission_time if event.admission_time is not None else datetime.min
+        if start > anchor:
+            start = datetime.min
+        return start, anchor
+    # 纯历史报告时间合成事件（无医嘱开立时间、无入院锚点且无检查时间）沿用检查前 48 小时窗，避免跨数周病程并集溢出分批上限。
+    return anchor - timedelta(hours=48), anchor
+
+
+_EXCLUDED_EXAM_ORDER_STATUS_RE = re.compile(
+    r"取消|撤销|作废|未执行|未实施|计划|拟行|待执行|预约|cancelled|canceled|planned",
+    re.IGNORECASE,
+)
+
+
+def _is_excluded_exam_order(row: Mapping[str, Any]) -> bool:
+    if _clean(row.get("canceled_datetime") or row.get("cancel_datetime") or row.get("revoke_time")):
+        return True
+    status = _clean(row.get("order_status"))
+    return bool(status and _EXCLUDED_EXAM_ORDER_STATUS_RE.search(status))
 
 
 def _linked_exam_order_names(
@@ -605,30 +658,46 @@ def _linked_exam_order_names(
     }
     return tuple(dict.fromkeys(
         name for row in order_rows
-        if _clean(row.get("order_id")) in linked and (name := _clean(row.get("order_name")))
+        if _clean(row.get("order_id")) in linked and not _is_excluded_exam_order(row)
+        and (name := _clean(row.get("order_name")))
     ))
 
 
-def _linked_exam_order_time(
+def _linked_exam_order_time_info(
     rows: Sequence[Mapping[str, Any]],
     order_rows: Sequence[Mapping[str, Any]],
-) -> datetime | None:
+) -> tuple[datetime | None, bool]:
     known = tuple(_clean(row.get("order_id")) for row in order_rows if _clean(row.get("order_id")))
     linked = {
         order_id
         for row in rows
         for order_id in resolve_exam_master_order_ids(row, known_order_ids=known)
     }
+    matched_orders = [
+        row for row in order_rows
+        if _clean(row.get("order_id")) in linked and not _is_excluded_exam_order(row)
+    ]
+    if not matched_orders:
+        return None, False
     times = [
         parsed
-        for row in order_rows
-        if _clean(row.get("order_id")) in linked
-        and (parsed := _parse_datetime(
+        for row in matched_orders
+        # 严格以 prescribed_datetime（兼容旧夹具 order_time/start_time）为锚点，严禁回退 carried_datetime。
+        if (parsed := _parse_datetime(
             row.get("prescribed_datetime") or row.get("order_time") or row.get("start_time")
         )) is not None
     ]
+    if not times:
+        return None, True
     # 合并检查可覆盖多条医嘱；检查原因须在最早一条医嘱开立前已记录。
-    return min(times) if times else None
+    return min(times), False
+
+
+def _linked_exam_order_time(
+    rows: Sequence[Mapping[str, Any]],
+    order_rows: Sequence[Mapping[str, Any]],
+) -> datetime | None:
+    return _linked_exam_order_time_info(rows, order_rows)[0]
 
 
 def _unique_role_time(
@@ -697,7 +766,7 @@ def build_exam_lab_text_projection(
     source_order = (
         "exam_master", "exam_item_report", "labtest_master", "labtest_item_report",
         "first_course_record", "daily_course_record", "senior_course_record", "rescue_record",
-        "transfer_in_record",
+        "transfer_in_record", "discharge_record",
     )
     refs: set[str] = set()
     safe_refs: dict[str, str] = {}
@@ -715,6 +784,7 @@ def build_exam_lab_text_projection(
         str, tuple[str, str, int, Mapping[str, Any], str]
     ] = {}
     course_entries: list[tuple[int, str, int, Mapping[str, Any], str]] = []
+    discharge_entries: list[tuple[int, str, int, Mapping[str, Any], str]] = []
     material_document_refs = _material_document_refs_by_row(rows_by_source)
     admission_anchor = extract_admission_anchor(
         registration_rows=tuple(rows_by_source.get("inpat_registration", ())),
@@ -735,6 +805,14 @@ def build_exam_lab_text_projection(
             if not isinstance(row, Mapping):
                 continue
             text = _row_text(row)
+            if source_key == "discharge_record":
+                if material_review_active() and (
+                    document_validity_issue(row) or document_content_integrity_issue(row, texts=(text,))
+                ):
+                    continue
+                if text:
+                    discharge_entries.append((source_position, source_key, row_index, row, text))
+                continue
             if source_key in COURSE_SOURCE_KEYS:
                 if material_review_active() and (
                     document_validity_issue(row) or document_content_integrity_issue(row, texts=(text,))
@@ -833,8 +911,12 @@ def build_exam_lab_text_projection(
             row for row in rows_by_source.get(_EXAM_ORDER_SOURCE_KEY, ())
             if isinstance(row, Mapping)
         )
-        order_time = _linked_exam_order_time(rows, exam_order_rows) if family == "exam" else None
-        order_names = _linked_exam_order_names(rows, exam_order_rows) if family == "exam" else ()
+        if family == "exam":
+            order_time, order_prescribed_time_missing = _linked_exam_order_time_info(rows, exam_order_rows)
+            order_names = _linked_exam_order_names(rows, exam_order_rows)
+        else:
+            order_time, order_prescribed_time_missing = None, False
+            order_names = ()
         material = " ".join(_row_text(row) for row in rows)
         identity_text = " ".join(
             dict.fromkeys(
@@ -1010,11 +1092,18 @@ def build_exam_lab_text_projection(
             if family == "exam"
             else _EXPLICIT_NON_TARGET_CULTURE_PATTERN
         )
-        reason_anchor_time = order_time or exam_time or report_time
+        reason_anchor_time = (
+            order_time
+            if order_time is not None
+            else None
+            if order_prescribed_time_missing
+            else (exam_time or report_time)
+        )
         anchor_time_conflict = (
             "order_time" in conflicts
             or (
                 order_time is None
+                and not order_prescribed_time_missing
                 and ("exam_time" in conflicts or "report_time" in conflicts)
             )
         )
@@ -1067,6 +1156,8 @@ def build_exam_lab_text_projection(
                 if isinstance(row.get(key), (str, int)) and not isinstance(row.get(key), bool)
                 and str(row[key]).strip()
             )) if family == 'exam' else (),
+            admission_time=admission_time,
+            order_prescribed_time_missing=order_prescribed_time_missing,
             guidance_only=(
                 family == "exam"
                 and not identity_conflict
@@ -1157,6 +1248,12 @@ def build_exam_lab_text_projection(
         )
 
     horizon_rows = tuple(rows_by_source.get("evaluation_context.horizon", ()))
+    horizon_bases = {
+        _clean(row.get("basis"))
+        for row in horizon_rows
+        if isinstance(row, Mapping) and _clean(row.get("basis"))
+    }
+    horizon_basis = next(iter(horizon_bases)) if len(horizon_bases) == 1 else ""
     precise_horizon, precise_horizon_conflict = _unique_role_time(
         horizon_rows, ("horizon_datetime",)
     )
@@ -1175,12 +1272,21 @@ def build_exam_lab_text_projection(
             and horizon_date is not None
             and precise_horizon.date() != horizon_date
         )
+        or (
+            horizon_basis == "discharge_date"
+            and admission_time is not None
+            and precise_horizon is not None
+            and precise_horizon < admission_time
+        )
     )
 
     def culture_event_within_horizon(event: ExamLabSingleEvent) -> bool:
-        """只剔除可确认晚于受控评价终点的培养报告事件。"""
+        """保留出院后培养报告事件，交由 exam_lab_window 统一映射为 POST_DISCHARGE_NA (#02 B)；
+        在院评估时若无明确出院终点仍沿用既有截断保护。"""
 
         if horizon_conflict or event.report_time is None:
+            return True
+        if horizon_basis == "discharge_date":
             return True
         if precise_horizon is not None:
             return event.report_time <= precise_horizon
@@ -1189,6 +1295,65 @@ def build_exam_lab_text_projection(
         return True
 
     imaging_events = build_events("exam")
+    # U1 / CHG-A01（06-01-02）：当 exam_master / exam_item_report 无已确认目标事件且无已检出的
+    # 主从关联冲突（event_binding）时，若存在有效未撤销 CT/MRI 医嘱，为 06-01-02 构建 order_only=True 事件
+    # （锚点严格取 prescribed_datetime）；严禁覆盖已存在但带 event_binding 冲突的主从检查事件。
+    if not any(ev.target_confirmed or "event_binding" in ev.conflict_roles for ev in imaging_events):
+        order_only_events: list[ExamLabSingleEvent] = []
+        raw_exam_orders = tuple(rows_by_source.get(_EXAM_ORDER_SOURCE_KEY, ()))
+        for o_idx, order_row in enumerate(raw_exam_orders, start=1):
+            if not isinstance(order_row, Mapping):
+                continue
+            if _is_excluded_exam_order(order_row):
+                continue
+            order_name = _clean(order_row.get("order_name"))
+            if not order_name or is_imaging_supply(order_name) or not IMAGING_PATTERN.search(order_name):
+                continue
+            doc_ref = f"O00-{o_idx:02d}"
+            order_text = _clean(" ".join(
+                _clean(order_row.get(f)) for f in ("order_name", "order_type", "order_status")
+                if _clean(order_row.get(f))
+            ))
+            non_course_entries[doc_ref] = ("exam", _EXAM_ORDER_SOURCE_KEY, o_idx, order_row, order_text)
+            family_refs["exam"].append(doc_ref)
+            prescribed_dt = _parse_datetime(
+                order_row.get("prescribed_datetime") or order_row.get("order_time") or order_row.get("start_time")
+            )
+            within_adm = (
+                admission_time is not None
+                and prescribed_dt is not None
+                and prescribed_dt <= admission_time + timedelta(hours=24)
+            )
+            order_only_events.append(
+                ExamLabSingleEvent(
+                    family="exam",
+                    document_refs=(doc_ref,),
+                    exam_time=None,
+                    report_time=None,
+                    conflict_roles=frozenset(),
+                    positive_hint="unknown",
+                    target_confirmed=True,
+                    target_explicitly_absent=False,
+                    readable_text=bool(order_text),
+                    identity_text=order_name,
+                    result_text_available=False,
+                    result_texts=(),
+                    guidance_only=False,
+                    order_time=prescribed_dt,
+                    within_admission_window=within_adm,
+                    order_names=(order_name,),
+                    admission_time=admission_time,
+                    order_only=True,
+                    order_prescribed_time_missing=prescribed_dt is None,
+                )
+            )
+        if order_only_events:
+            imaging_events = tuple(
+                sorted(
+                    order_only_events,
+                    key=lambda ev: (ev.order_time or datetime.max, ev.document_refs),
+                )
+            )
     culture_events = tuple(
         event
         for event in build_events("culture")
@@ -1308,6 +1473,24 @@ def build_exam_lab_text_projection(
                 keys.update((item[0], item[1], item[2]) for item in within_window)
                 if first_late is not None:
                     keys.add((first_late[0], first_late[1], first_late[2]))
+                # #02 B：报告出具后 <24h 出院时，条件性纳入出院记录补充证明（06-01-04/05、06-03-03/04）。
+                if (
+                    discharge_entries
+                    and not horizon_conflict
+                    and horizon_basis == "discharge_date"
+                    and (
+                        (
+                            precise_horizon is not None
+                            and timedelta(0) <= precise_horizon - event.report_time < timedelta(hours=24)
+                        )
+                        or (
+                            precise_horizon is None
+                            and horizon_date is not None
+                            and 0 <= (horizon_date - event.report_time.date()).days <= 1
+                        )
+                    )
+                ):
+                    keys.update((item[0], item[1], item[2]) for item in discharge_entries)
                 # 记录时间早于报告、提交时间不早于报告的文书是时间冲突候选：不能因时间
                 # 筛选被静默排除，由执行器判为时间冲突/无法对账（数量有上限）。
                 conflict_candidates = []
@@ -1343,8 +1526,10 @@ def build_exam_lab_text_projection(
                 min(
                     (abs((entry_by_key[key][5] - anchor).total_seconds()) for anchor in anchors),
                     default=0,
-                ),
-                entry_by_key[key][5],
+                )
+                if key in entry_by_key
+                else 0,
+                entry_by_key[key][5] if key in entry_by_key else datetime.max,
                 key,
             ),
         )[:max_course_rows])
@@ -1358,19 +1543,26 @@ def build_exam_lab_text_projection(
             start=1,
         )
     }
-    for source_position, source_key, row_index, row, text in course_entries:
+    all_doc_entries = (*course_entries, *discharge_entries)
+    discharge_record_refs: set[str] = set()
+    for source_position, source_key, row_index, row, text in all_doc_entries:
         entry_key = (source_position, source_key, row_index)
         if entry_key not in selected_course_entries:
             continue
         doc_ref = f"D{source_position:02d}-{row_index:02d}"
         refs.add(doc_ref)
+        if source_key == "discharge_record":
+            discharge_record_refs.add(doc_ref)
         safe_refs[doc_ref] = material_document_refs.get(
             (source_key, row_index), _safe_ref(source_key, row_index, row)
         )
         document_id = _clean(row.get("document_id"))
         if document_id:
             source_document_refs[doc_ref] = (source_key, document_id)
-        course_times[doc_ref] = _course_datetime(row)
+        doc_time = _course_datetime(row)
+        if source_key == "discharge_record" and doc_time is None:
+            doc_time = _parse_datetime(row.get("discharge_datetime") or row.get("discharge_time")) or precise_horizon
+        course_times[doc_ref] = doc_time
         course_record_times[doc_ref], course_submit_times[doc_ref] = _course_time_parts(row)
         course_texts[doc_ref] = text
         parts.append(
@@ -1419,8 +1611,10 @@ def build_exam_lab_text_projection(
             f"D{source_position:02d}-{row_index:02d}": (
                 text, *_course_time_parts(row)
             )
-            for source_position, _source_key, row_index, row, text in course_entries
+            for source_position, _source_key, row_index, row, text in all_doc_entries
         },
+        horizon_basis=horizon_basis,
+        discharge_record_refs=frozenset(discharge_record_refs),
     )
 
 
@@ -1671,7 +1865,7 @@ def build_exam_lab_fact_prompt(
 本次必须恰好覆盖这些规则ID，不得遗漏、重复、增加或改名：{json.dumps(selected, ensure_ascii=False)}。
 LX0609-06-01-02=CT/MRI检查前原因；LX0609-06-01-04=CT/MRI报告后记录结果；LX0609-06-01-05=检出异常病灶或异常征象的CT/MRI结果分析；LX0609-06-03-03=培养报告后记录结果；LX0609-06-03-04=阳性菌/药敏分析处置。
 CT/MRI不包括超声、X线、内镜、心电；仅拟行/申请未实施不适用。送检、培养中、待报告、污染可能、无生长不得标阳性。LX0609-06-03-04依据已报告的阳性菌评价分析、临床意义或处理，不以药敏报告齐全为前提；已明确检出菌名但药敏待出，仍应评价对已有阳性结果的分析。培养报告同一事件的细菌结果/菌种鉴定栏中已填写明确菌名，即已有阳性菌结果；其他备选菌栏、备注或培养总栏为空，不得将这个已填写菌名的结果降为unknown或negative。具体抗菌药物是否符合药敏不在LX0609-06-03-04判定范围内。LX0609-06-03-04中，仅记录阳性结果后写“待结合病情观察”“必要时调整”等待定或条件性安排，不是已完成的分析或处置，为absent；据结果实际选用、继续或调整抗感染药物（即使未写“调整”“抗感染”等字样）为present。
-Python已按业务键拆分事件。逐规则事件目录={json.dumps(rule_event_catalog, ensure_ascii=False, separators=(',', ':'))}。LX0609-06-01-02目录中的病程已由Python严格裁剪为对应检查前48小时；你只判断该次检查的原因或目的是否被实质记录。用户口径（2026-10-11）：写明检查部位并说明要了解或观察的具体情况（如“完善胸部CT了解肺部情况”“复查胸部CT观察患肺复张情况”）即为present；只写“完善相关检查”“完善CT”“复查MRI”而无部位或目的、单纯提及检查或复述既往结果，不等于写明原因。病程文书按COURSE_DOC字典序固定编号，全局位置为COURSE_DOC_POSITION={json.dumps(list(range(1, len(course_refs_in_position_order) + 1)), ensure_ascii=False)}。每条事实只能使用对应规则、对应事件course_doc_positions列出的病程；判断该规则时必须忽略目录外正文，即使它因同批其他规则而出现在材料中，也不得据此改变semantic_state或作为间接依据。
+Python已按业务键拆分事件。逐规则事件目录={json.dumps(rule_event_catalog, ensure_ascii=False, separators=(',', ':'))}。LX0609-06-01-02目录中的病程已由Python严格限定为本次住院期间医嘱开立前的合法病程（取消48小时限制，且严格排除入院记录与申请单）；你只判断该次检查的临床原因、医学目的或临床指征是否被实质记录。U1口径：病程结合患者症状/体征/病情变化/拟诊/鉴别诊断说明排查或评估目的即为present（如“完善胸部CT了解肺部情况”“复查胸部CT观察患肺复张情况”“突发头痛呕吐拟排查颅内病变”），无需字面出现“CT/MRI”字样；只写“完善相关检查”“完善CT”“复查MRI”而无具体临床目的或病情指征、单纯提及检查或复述既往结果，不等于写明原因。病程文书按COURSE_DOC字典序固定编号，全局位置为COURSE_DOC_POSITION={json.dumps(list(range(1, len(course_refs_in_position_order) + 1)), ensure_ascii=False)}。每条事实只能使用对应规则、对应事件course_doc_positions列出的病程；判断该规则时必须忽略目录外正文，即使它因同批其他规则而出现在材料中，也不得据此改变semantic_state或作为间接依据。若报告出具后不足24小时即出院，目录中可能包含出院记录（SOURCE=discharge_record）作为补充证明：06-01-04/06-03-03认可出院记录载明结果，06-01-05/06-03-04须具备实质分析或处置意见（单纯摘录结果不算分析）。
 模型只能输出 {"event_position 和 " if multi_event_schema else ""}course_doc_positions（均为1开始的整数位置），不能输出 EVENT_DOC/COURSE_DOC ID、course_doc_refs、evidence_refs 或任何其他引用字段。EVENT_DOC由Python按事件目录自动绑定。
 semantic_state=present时，course_doc_positions必须非空；semantic_state=absent或unknown时course_doc_positions必须为空。
 若COURSE_DOC为空，所有规则都不得输出semantic_state=present；目标事件已实施但没有匹配病程时，LX0609-06-01-02/LX0609-06-01-04/LX0609-06-03-03以及阳性的LX0609-06-01-05/LX0609-06-03-04应输出applicable+absent，不得虚构文书引用，也不得把“未记录”写成not_applicable。
@@ -1835,24 +2029,9 @@ def parse_exam_lab_fact_response(
         )
         family = "exam" if rule_id in EXAM_RULE_IDS else "culture"
         event = events_for_family(projection, family)[event_position - 1]
-        if rule_id == "LX0609-06-01-02" and multi_event_schema and normalized_course:
-            cross_event_positions = {
-                position
-                for position in course_positions
-                if len(shared_course_events.get(position, ())) > 1
-            }
-            if any(
-                not _event_identity_mentions_course(
-                    event,
-                    (projection.course_texts or {}).get(
-                        course_refs_in_position_order[position - 1], ""
-                    ),
-                )
-                for position in cross_event_positions
-            ):
-                normalized_course = ()
-                semantic = "unknown"
-                applicability = "unknown"
+        # DEL-02 / U1（06-01-02）：删除多事件病程中要求正文精确字面命中模态词+中文部位词的
+        # _event_identity_mentions_course 前置拦截，交 LLM 结合本次住院开具医嘱前的合法病程
+        # 识别检查原因（症状/拟诊/鉴别/检查目的），严守时间与来源白名单硬边界。
         allowed_event_course = set(_course_refs_for_rule_event(
             projection,
             rule_id=rule_id,

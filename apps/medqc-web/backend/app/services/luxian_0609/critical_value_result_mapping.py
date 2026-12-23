@@ -104,7 +104,7 @@ def _safe_events(*, value: Any, timing_rule: bool) -> list[dict[str, Any]] | Non
             )
             allowed_ev_statuses = (
                 {"not_applicable", "data_gap"}
-                if outcome == "window_not_mature"
+                if outcome == "window_not_mature" or (timing_rule and outcome == "unhandled")
                 else {expected_ev_status}
             )
             if type(ev_status) is not str or ev_status not in allowed_ev_statuses:
@@ -232,6 +232,29 @@ def _safe_horizon_unavailable(raw: Mapping[str, Any]) -> dict[str, Any] | None:
     return dict(raw)
 
 
+_DEDUP_OPTIONAL_KEYS = frozenset({
+    "dedup_group_key",
+    "linked_primary_rule_id",
+    "is_deduction_counted",
+    "linked_defect_note",
+})
+
+
+def _extract_safe_dedup_fields(raw: Mapping[str, Any]) -> dict[str, Any] | None:
+    dedup: dict[str, Any] = {}
+    for key in ("dedup_group_key", "linked_primary_rule_id", "linked_defect_note"):
+        if key in raw:
+            val = raw[key]
+            if not isinstance(val, str) or not val.strip() or len(val) > 200 or "\n" in val or "\r" in val:
+                return None
+            dedup[key] = val.strip()
+    if "is_deduction_counted" in raw:
+        if type(raw["is_deduction_counted"]) is not bool:
+            return None
+        dedup["is_deduction_counted"] = raw["is_deduction_counted"]
+    return dedup
+
+
 def _safe_052(raw: Mapping[str, Any]) -> dict[str, Any] | None:
     if raw.get("failure_kind") == "critical_value_report_time_conflict":
         return _safe_report_time_conflict(raw)
@@ -294,8 +317,13 @@ def _safe_052(raw: Mapping[str, Any]) -> dict[str, Any] | None:
         "actual_interval_hours": [round(float(value), 2) for value in intervals],
         "event_results": events,
     }
+    dedup = _extract_safe_dedup_fields(raw)
+    if dedup is None:
+        return None
+    safe.update(dedup)
+    non_dedup_keys = set(raw) - _DEDUP_OPTIONAL_KEYS
     if "evaluation_window_mature" not in raw:
-        return safe if set(raw) == base_keys else None
+        return safe if non_dedup_keys == base_keys else None
     evaluation_time = raw.get("evaluation_time")
     evaluation_date = raw.get("evaluation_date")
     deadlines = raw.get("deadline_times")
@@ -310,7 +338,7 @@ def _safe_052(raw: Mapping[str, Any]) -> dict[str, Any] | None:
         ),
     }
     if (
-        set(raw) != expected_keys
+        non_dedup_keys != expected_keys
         or raw.get("evaluation_window_mature") is not False
         or not isinstance(deadlines, (list, tuple))
         or len(deadlines) != len(events)
@@ -386,8 +414,10 @@ def _safe_053(raw: Mapping[str, Any]) -> dict[str, Any] | None:
         raw.get("disposition_times"), minimum=0, maximum=100, item_maximum=160
     )
     events = _safe_events(value=raw.get("event_results"), timing_rule=False)
+    dedup = _extract_safe_dedup_fields(raw)
     if (
-        set(raw) != expected_keys
+        dedup is None
+        or (set(raw) - _DEDUP_OPTIONAL_KEYS) != expected_keys
         or raw.get("verification_kind") != "critical_value_disposition_presence_check"
         or names is None
         or not isinstance(flags, (list, tuple))
@@ -404,6 +434,7 @@ def _safe_053(raw: Mapping[str, Any]) -> dict[str, Any] | None:
         "report_times": report_times,
         "disposition_times": disposition_times,
         "event_results": events,
+        **dedup,
     }
 
 
@@ -567,7 +598,7 @@ def _published_events(value: Any, *, timing_rule: bool) -> bool:
             )
             allowed_ev_statuses = (
                 {"not_applicable", "data_gap"}
-                if outcome == "window_not_mature"
+                if outcome == "window_not_mature" or (timing_rule and outcome == "unhandled")
                 else {expected_ev_status}
             )
             if type(ev_status) is not str or ev_status not in allowed_ev_statuses:
@@ -621,9 +652,12 @@ def _published_052(raw: dict[str, Any]) -> bool:
             or any(not _published_number(value) for value in raw["actual_interval_hours"])
             or not _published_events(raw["event_results"], timing_rule=True)):
         return False
-    if set(raw) == base:
+    if _extract_safe_dedup_fields(raw) is None:
+        return False
+    non_dedup = set(raw) - _DEDUP_OPTIONAL_KEYS
+    if non_dedup == base:
         return True
-    extra = set(raw) - base
+    extra = non_dedup - base
     if extra not in ({"evaluation_window_mature", "deadline_times", "evaluation_time"},
                      {"evaluation_window_mature", "deadline_times", "evaluation_date"}):
         return False
@@ -652,7 +686,9 @@ def _published_053(raw: dict[str, Any]) -> bool:
                 and raw["missing_source"] == "labtest_item_report")
     expected = {"verification_kind", "critical_item_names", "critical_flags", "report_times",
                 "disposition_times", "event_results"}
-    return (set(raw) == expected and raw["verification_kind"] == "critical_value_disposition_presence_check"
+    return (_extract_safe_dedup_fields(raw) is not None
+            and (set(raw) - _DEDUP_OPTIONAL_KEYS) == expected
+            and raw["verification_kind"] == "critical_value_disposition_presence_check"
             and _published_text_list(raw["critical_item_names"], minimum=1)
             and type(raw["critical_flags"]) is list
             and all(type(flag) is str and flag in {"PL", "PH"} for flag in raw["critical_flags"])
@@ -750,6 +786,15 @@ def critical_value_customer_fact_status_is_valid(
                for value in outcomes):
         return normalized_status == "data_gap"
     if "late_disposition_unconfirmed" in outcomes or "unperformed_only" in outcomes or "unhandled" in outcomes:
+        # #05 B：覆盖已证确认完全无处置记录时，06-04-02 主责判违规，06-04-01 关联免重扣返回 not_applicable；
+        # canonical_result_finalizer 校验前会先剥离 4 个联动字段，因此当全部未处置事件均为 unhandled
+        # 且无 late_disposition_unconfirmed / unperformed_only 时，同时允许 not_applicable（已证联动免重扣）与 data_gap（未证/历史）。
+        if (
+            "unhandled" in outcomes
+            and "late_disposition_unconfirmed" not in outcomes
+            and "unperformed_only" not in outcomes
+        ):
+            return normalized_status in {"not_applicable", "data_gap"}
         return normalized_status == "data_gap"
     if "window_not_mature" in outcomes:
         return (

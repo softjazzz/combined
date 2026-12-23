@@ -386,7 +386,8 @@ async def test_course_only_clock_does_not_prove_next_day_implementation(source):
     client = _ScriptedFakeLlmClient([reply(("cv1", [action]))], model=f"calendar-{source}")
     timing = (await exercise((TIME, HAS), rows, client))[TIME]
     assert timing["status"] == GAP
-    assert timing["reason_code"] == "source_empty" and not client.calls
+    # #05 B（MEDQC-611 确认口径）：覆盖未证时已成熟未处置报 candidate_scope_incomplete（不再错报 source_empty）。
+    assert timing["reason_code"] == "candidate_scope_incomplete" and not client.calls
 
 
 @pytest.mark.parametrize("flag", ["UNK", "HH", "LL", "危急值"])

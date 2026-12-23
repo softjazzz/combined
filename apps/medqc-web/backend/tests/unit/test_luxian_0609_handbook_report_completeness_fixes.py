@@ -373,7 +373,8 @@ async def test_06_01_03_two_matched_events_across_order_master_report_counted_on
 
 @pytest.mark.asyncio
 async def test_06_01_03_two_matched_events_without_master_deduped_by_order_id() -> None:
-    """exam_master 缺失时即使医嘱表与报告表均完整且两条医嘱已匹配，仍保持 data_gap 并保留已见 2 份正式报告。"""
+    """U1（MEDQC-611 确认口径）：解除缺 exam_master 忽略已有正式 exam_item_report 的硬阻断；
+    医嘱表与报告表均完整且两条已实施医嘱均匹配正式报告时整例合规且计数为 2。"""
     rows = {
         ORDER_SOURCE: (_ct_order_1(), _mri_order_2()),
         "exam_item_report": (_ct_report_1(), _mri_report_2()),
@@ -388,14 +389,12 @@ async def test_06_01_03_two_matched_events_without_master_deduped_by_order_id() 
         scopes_by_source=scopes,
         unavailable_sources=frozenset({"exam_master"}),
     )
-    assert (reduced.final_state.value, reduced.reason_code) == ("data_gap", "source_unavailable")
+    assert (reduced.final_state.value, reduced.reason_code) == ("compliant", "requirement_satisfied")
     assert final["customer_display_facts"]["event_count"] == 2
     assert [(ev["event_status"], ev["issue_kind"]) for ev in final["customer_display_facts"]["event_results"]] == [
         ("compliant", "report_present"),
         ("compliant", "report_present"),
     ]
-    assert "均找到" not in final["findings"]
-    assert "本次材料中已见 2 份CT/MRI正式报告" in final["findings"]
 
 
 @pytest.mark.asyncio
@@ -447,7 +446,7 @@ async def test_06_01_03_existing_protections_and_cancelled_or_scheduled_orders()
     )
     assert (r_ambig.final_state.value, r_ambig.reason_code) == ("data_gap", "association_failed")
 
-    # 5. 已取消或仅预约医嘱不冒充已执行检查（exam_master 缺失时仍保留已见正式报告，但不判整例齐全）
+    # 5. 已取消或仅预约医嘱不冒充已执行检查（U1：缺 exam_master 时已有正式报告覆盖唯一实际实施医嘱即合规）
     for non_exec in (
         {"order_id": "ORD-CANCEL", "order_name": "头颅MRI平扫", "order_status": "已取消"},
         {"order_id": "ORD-PLAN", "order_name": "头颅MRI平扫", "order_status": "预约"},
@@ -460,14 +459,12 @@ async def test_06_01_03_existing_protections_and_cancelled_or_scheduled_orders()
             },
             unavailable_sources=frozenset({"exam_master"}),
         )
-        assert (r_ok.final_state.value, r_ok.reason_code) == ("data_gap", "source_unavailable")
+        assert (r_ok.final_state.value, r_ok.reason_code) == ("compliant", "requirement_satisfied")
         event_results = f_ok["customer_display_facts"]["event_results"]
         assert [(ev["event_status"], ev["issue_kind"]) for ev in event_results] == [
             ("compliant", "report_present"),
             ("not_applicable", "no_performed_event"),
         ]
-        assert "本次材料中已见 1 份胸部CT平扫正式报告" in f_ok["findings"]
-        assert "均找到" not in f_ok["findings"]
 
 
 def _unrelated_us_report() -> dict[str, Any]:
@@ -957,11 +954,11 @@ async def test_06_01_03_normal_capture_entry_multi_detail_multi_exam_and_unprove
     ]
     assert "均找到" not in f_no_key["findings"]
 
-    # 显式医嘱键已投影时可以直接核对单项，不补推整次执行清单。
+    # U1（MEDQC-611 确认口径）：显式医嘱键已投影且正式报告完整覆盖时，不再因缺 exam_master 阻断合规。
     linked, linked_facts = await _run_via_normal_capture(
         orders=(mri_done_order,), reports=(mri_detail_1, mri_detail_2), masters=None,
     )
-    assert (linked.final_state.value, linked.reason_code) == ("data_gap", "source_unavailable")
+    assert (linked.final_state.value, linked.reason_code) == ("compliant", "requirement_satisfied")
     assert linked_facts["customer_display_facts"]["event_count"] == 1
     assert linked_facts["customer_display_facts"]["event_results"][0]["issue_kind"] == "report_present"
 

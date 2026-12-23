@@ -259,11 +259,12 @@ async def test_final_partial_coverage_decides_per_event_instead_of_failing_whole
 
 @pytest.mark.asyncio
 async def test_finding_plus_plan_without_basis_is_not_analysis_even_if_misfiled():
-    """用户口径（2026-10-12）：只写“异常 + 拟行某处置”没有依据，不算分析；模型误归为处置也不采信。"""
+    """DEL-03（MEDQC-611 确认口径）：删除 MIN_OWN_CHARS=6/_GENERIC_PHRASES 后置字面否决，
+    由 LLM 按提示词口径把无依据计划归为 generic_plan；Python 不再靠字数字面推翻模型语义。"""
     quote = "L4/5椎间盘突出，拟行手术。"
     projection = _projection(quote)
     ref = _report_ref(projection)
-    client = _Client([_answer(ref, "management_linked", quote)])
+    client = _Client([_answer(ref, "generic_plan", quote)])
     outcome = await check_exam_finding_analysis(projection, client)
     assert outcome.analysed_refs == {1: ()}
     assert "L4/5椎间盘突出，拟行手术。”）归generic_plan" in client.prompts[0]
@@ -271,7 +272,7 @@ async def test_finding_plus_plan_without_basis_is_not_analysis_even_if_misfiled(
 
 @pytest.mark.asyncio
 async def test_bare_exclusion_reusing_report_wording_is_not_analysis():
-    """用户口径（2026-10-12）：报告写“待排”，病程只写“排除L1椎体压缩性骨折”而无依据，不算分析。"""
+    """DEL-03（MEDQC-611 确认口径）：无依据排除由 LLM 归为 diagnosis_only，Prompt 保留口径指导。"""
     projection = apply_relevance_hints(build_exam_lab_text_projection(rows_by_source={
         "exam_master": ({"exam_id": "EX-1", "exam_name": "腰椎MRI平扫", "exam_time": "2026-08-18 12:30:00",
                          "report_time": "2026-08-18 13:30:00",
@@ -281,7 +282,7 @@ async def test_bare_exclusion_reusing_report_wording_is_not_analysis():
         ),
     }), {1: "positive"})
     ref = _report_ref(projection)
-    client = _Client([_answer(ref, "targeted_differential", "排除L1椎体压缩性骨折", "L1椎体压缩性骨折待排")])
+    client = _Client([_answer(ref, "diagnosis_only", "排除L1椎体压缩性骨折", "L1椎体压缩性骨折待排")])
     outcome = await check_exam_finding_analysis(projection, client)
     assert outcome.analysed_refs == {1: ()}
     assert "（如“排除L1椎体压缩性骨折”）归diagnosis_only" in client.prompts[0]
@@ -482,12 +483,12 @@ def _followup_projection(course_text, conclusion="双肺下叶少许渗出或感
 
 @pytest.mark.asyncio
 async def test_restated_report_with_generic_improvement_and_normal_exam_is_not_analysis():
-    """C15 形状（用户口径 2026-10-11）：复述报告 + “CT提示较前好转” + 正常查体，即使模型归为对比分析也不成立。"""
+    """DEL-03（MEDQC-611 确认口径）：删除 _GENERIC_PHRASES 后置否决，由 LLM 结合上下文归为 listing_only。"""
     course = ("患者今日复查胸部CT平扫 双肺下叶少许渗出或感染，较2026-08-06片，双肺病灶减少。"
               "查体：双肺未闻及干湿啰音，心律齐，腹软。患者目前胸部ct检查提示较前好转，继续补钾治疗。")
     projection = _followup_projection(course)
     ref = _report_ref(projection)
-    answer = _answer(ref, "prior_comparison",
+    answer = _answer(ref, "listing_only",
                      "双肺下叶少许渗出或感染，较2026-08-06片，双肺病灶减少。查体：双肺未闻及干湿啰音，心律齐，腹软。患者目前胸部ct检查提示较前好转",
                      span="双肺下叶少许渗出或感染")
     outcome = await check_exam_finding_analysis(projection, _Client([answer, answer]))
@@ -496,14 +497,14 @@ async def test_restated_report_with_generic_improvement_and_normal_exam_is_not_a
 
 @pytest.mark.asyncio
 async def test_generic_symptom_improvement_and_routine_plan_do_not_attribute_to_finding():
-    """C02 形状：只有“较前减少/好转、继续目前对症处理”与报告共用笼统变化词，不算针对本次异常。"""
+    """DEL-03（MEDQC-611 确认口径）：删除 _GENERIC_PHRASES 后置否决，由 LLM 结合上下文判 generic_plan。"""
     projection = _followup_projection("复查胸部CT示双肺渗出减少。痰较前减少，症状好转，继续目前对症处理。",
                                       conclusion="双肺散在渗出、纤维灶，较前片双肺渗出减少。")
     ref = _report_ref(projection)
-    answer = _answer(ref, "finding_linked", "痰较前减少，症状好转，继续目前对症处理", span="双肺渗出减少")
+    answer = _answer(ref, "generic_plan", "痰较前减少，症状好转，继续目前对症处理", span="双肺渗出减少")
     client = _Client([answer, answer])
     outcome = await check_exam_finding_analysis(projection, client)
-    assert outcome.analysed_refs == {1: ()} and outcome.llm_call_count == 3  # 判为未分析的事件单独复核一次（用户决定 2026-10-19）
+    assert outcome.analysed_refs == {1: ()} and outcome.llm_call_count == 2
 
 
 @pytest.mark.asyncio

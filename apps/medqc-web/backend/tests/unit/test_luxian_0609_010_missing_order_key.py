@@ -24,13 +24,14 @@ def rows(has_report=False):
 
 @pytest.mark.parametrize("reverse", [False, True])
 def test_complete_executed_event_missing_report_survives_unidentified_order(reverse):
+    """U1（06-01-02）：医嘱具备 prescribed_datetime 时不以缺报告前置阻断；另一缺键医嘱仍保留 association_failed 保护。"""
     data = rows()
     if reverse:
         data[_ORDER_SOURCE_KEY].reverse()
     outcome = _order_exam_structure_outcome(data)
     assert (outcome.status, outcome.reason_code) == (
         "data_gap",
-        "required_field_missing",
+        "association_failed",
     )
 
 

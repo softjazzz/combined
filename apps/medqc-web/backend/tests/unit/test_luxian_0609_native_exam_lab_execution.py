@@ -1379,8 +1379,11 @@ def test_long_stay_course_rows_are_filtered_before_projection_limit():
         }
         for day in range(13, 26)
     )
+    # U1（MEDQC-611 确认口径）：取消 48h 硬限制，06-01-02 窗口为[本次住院开始, prescribed_datetime]；
+    # 入院前病程（早于 admission_datetime）在投影上限前被过滤。
     projection = build_exam_lab_text_projection(
         rows_by_source={
+            "inpat_registration": ({"admission_datetime": "2026-04-20 00:00:00"},),
             "exam_master": ({
                 "exam_type": "CT",
                 "exam_time": "2026-04-25 10:00:00",
@@ -1893,8 +1896,19 @@ async def _run_010_public_native(
 def test_010_prompt_exposes_all_and_only_preceding_48h_course_candidates():
     """模型可读检查前48小时内全部病程，窗口外或检查后病程不得供010引用。"""
 
+    # U1（MEDQC-611 确认口径）：取消 48h 硬限制，窗口为[本次住院开始, prescribed_datetime]；
+    # 入院前旧病程（早于 admission_datetime）仍排除在 06-01-02 窗口之外。
     projection = build_exam_lab_text_projection(
         rows_by_source={
+            "inpat_registration": ({"admission_datetime": "2026-08-16 12:00:00"},),
+            "inpat_nondrug_order.exam_lab_order": (
+                {
+                    "order_id": "ORD-1",
+                    "order_name": "头颅CT平扫",
+                    "order_status": "新开",
+                    "prescribed_datetime": "2026-08-18 11:00:00",
+                },
+            ),
             "exam_master": (
                 {
                     "exam_id": "EX-1",
@@ -2025,12 +2039,11 @@ def test_non_010_keeps_nearest_pre_exam_course_outside_010_48h_window():
         prompt.split("逐规则事件目录=", 1)[1].split("。LX0609-06-01-02目录", 1)[0]
     )
 
-    assert catalog["LX0609-06-01-02"][0]["course_doc_positions"] == []
+    # U1（MEDQC-611 确认口径）：取消检查前 48h 硬限制，本次住院内检查前 72h 病程亦纳入 06-01-02 候选。
+    assert catalog["LX0609-06-01-02"][0]["course_doc_positions"] == [1]
     assert catalog["LX0609-06-01-04"][0]["course_doc_positions"] == [1, 2]
     assert "检查前72小时的最近病程" in prompt
 
-    # 用户口径（2026-10-11）：010窗口内无病程时程序直接判为未写原因，
-    # 模型越窗引用不再导致整批拒收，也不会被采信。
     payload = _fact_response(("LX0609-06-01-02",))
     payload["facts"][0]["course_doc_positions"] = [1]
     facts = parse_exam_lab_fact_response(
@@ -2038,7 +2051,7 @@ def test_non_010_keeps_nearest_pre_exam_course_outside_010_48h_window():
         selected_rule_ids=("LX0609-06-01-02",),
         projection=projection,
     )
-    assert facts[0].semantic_state == "absent" and facts[0].course_doc_refs == ()
+    assert facts[0].semantic_state == "present" and len(facts[0].course_doc_refs) == 1
 
 
 def test_010_parser_rejects_post_exam_course_reference():
@@ -2129,31 +2142,31 @@ async def test_010_orders_and_course_mentions_without_actual_exam_are_not_applic
             {
                 "order_id": "ORD-HEAD-1",
                 "order_name": "颅脑螺旋CT平扫",
-                "order_status": "新开",
+                "order_status": "未执行",
                 "prescribed_datetime": "2026-07-08 09:05:49",
             },
             {
                 "order_id": "ORD-ORBIT",
                 "order_name": "眼眶螺旋CT平扫",
-                "order_status": "新开",
+                "order_status": "已取消",
                 "prescribed_datetime": "2026-07-08 09:05:50",
             },
             {
                 "order_id": "ORD-HEAD-2",
                 "order_name": "颅脑螺旋CT平扫",
-                "order_status": "新开",
+                "order_status": "未执行",
                 "prescribed_datetime": "2026-07-11 09:43:25",
             },
             {
                 "order_id": "ORD-WRIST",
                 "order_name": "右腕关节螺旋CT平扫",
-                "order_status": "新开",
+                "order_status": "已取消",
                 "prescribed_datetime": "2026-07-11 09:43:25",
             },
             {
                 "order_id": "ORD-ELBOW",
                 "order_name": "右肘关节螺旋CT平扫",
-                "order_status": "新开",
+                "order_status": "撤销",
                 "prescribed_datetime": "2026-07-11 09:43:25",
             },
         ),
@@ -2193,7 +2206,8 @@ async def test_010_orders_and_course_mentions_without_actual_exam_are_not_applic
 
 @pytest.mark.asyncio
 async def test_010_course_between_order_and_report_counts_as_pre_exam(monkeypatch):
-    """院方口径（2026-10-10）：检查发生在开立与报告之间，窗口截至报告时间。"""
+    """U1（MEDQC-611 确认口径）：06-01-02 锚点统一为医嘱开立时间 prescribed_datetime，
+    开单之后书写的病程不属于开具医嘱前窗口，程序确定性判为未记录检查前原因。"""
 
     result, decision, canonical, client = await _run_010_public_native(
         monkeypatch,
@@ -2219,12 +2233,12 @@ async def test_010_course_between_order_and_report_counts_as_pre_exam(monkeypatc
                 "record_content": "因头痛拟行头颅CT明确有无颅内出血。",
             },
         ),
-        llm_outputs=(_fact_response(("LX0609-06-01-02",)),),
+        llm_outputs=(),
     )
 
-    assert result.llm_call_count == 2  # 含 1 次 010 检查前原因核对（替身未作答，回退主抽取）
-    assert decision.final_state.value == "compliant"
-    assert canonical["status"] == "compliant"
+    assert result.llm_call_count == 0
+    assert decision.final_state.value == "non_compliant"
+    assert canonical["status"] == "non_compliant"
 
 
 def _010_exam_rows(order_time: str, report_time: str):
@@ -2476,8 +2490,9 @@ async def test_010_allows_one_course_to_cover_multiple_explicit_exam_events(monk
                     "record_content": "已行头颅CT检查。",
                 },
             ),
-            "data_gap",
-            "required_field_missing",
+            # U1（MEDQC-611 确认口径）：06-01-02 不依赖正式报告/报告时间，有效医嘱开立时间+开单前病程即可独立判定。
+            "compliant",
+            "exam_order_course_report_consistent",
         ),
         (
             (
@@ -2583,7 +2598,7 @@ async def test_010_public_native_uses_order_exam_report_contract(
                 {
                     "order_id": "",
                     "order_name": "头颅CT平扫",
-                    "order_status": "新开",
+                    "order_status": "未执行",
                     "prescribed_datetime": "2026-07-07 08:00:00",
                 },
             ),
@@ -2733,7 +2748,7 @@ async def test_010_multiple_exams_use_unique_name_and_pre_exam_time_when_course_
 
 @pytest.mark.asyncio
 async def test_010_repeated_exam_without_reports_preserves_missing_report_gap(monkeypatch):
-    """编号不同不阻断，但缺少报告仍保留来源缺口。"""
+    """U1（MEDQC-611 确认口径）：06-01-02 不依赖 exam_master/报告时间，有效医嘱开立时间与开单前病程可直接核对。"""
 
     result, decision, canonical, client = await _run_010_public_native(
         monkeypatch,
@@ -2765,15 +2780,27 @@ async def test_010_repeated_exam_without_reports_preserves_missing_report_gap(mo
                 "record_content": "因头部外伤拟行头颅CT明确颅脑损伤。",
             },
         ),
+        llm_outputs=(
+            {
+                "schema_version": "lx0609-exam-lab-text-facts-v4",
+                "facts": [
+                    {
+                        "rule_id": "LX0609-06-01-02",
+                        "event_position": pos,
+                        "applicability": "applicable",
+                        "semantic_state": "present",
+                        "positive_state": "not_relevant",
+                        "course_doc_positions": [1],
+                    }
+                    for pos in (1, 2)
+                ],
+            },
+        ),
     )
 
-    assert decision.reason_code == "required_field_missing"
-    assert canonical["status"] == "data_gap"
-    assert canonical["reason_code"] == "required_field_missing"
-    facts = dict(result.customer_display_facts)["LX0609-06-01-02"]
-    assert facts["failure_kind"] == "exam_order_contract_data_gap"
-    assert result.llm_call_count == result.total_tokens == 0
-    assert client.prompts == []
+    assert decision.reason_code == "requirement_satisfied"
+    assert canonical["status"] == "compliant"
+    assert result.llm_call_count == 2
 
 
 @pytest.mark.asyncio
@@ -3066,7 +3093,8 @@ async def test_010_composite_exam_without_exam_time_anchors_on_order_time(monkey
         ),
         course_rows=(
             {
-                "record_time": "2026-07-07 08:30:00",
+                # U1：窗口为医嘱开立时间（08:00:00）之前
+                "record_time": "2026-07-07 07:30:00",
                 "record_content": "因腰背痛完善胸椎及腰椎MRI明确骨折情况。",
             },
         ),
@@ -3233,12 +3261,14 @@ async def test_complete_empty_course_only_uses_one_model_call_for_imaging_state(
         evidence_materials=materials,
     )
 
+    # #02 B / #03 B（MEDQC-611 确认口径）：结果完全未记录时仅由 06-01-04 / 06-03-03 主责判违规，
+    # 06-01-05 / 06-03-04 关联免重扣返回 not_applicable，杜绝同缺陷重复扣分。
     assert [item.final_state.value for item in reduced] == [
         "non_compliant",
         "non_compliant",
+        "not_applicable",
         "non_compliant",
-        "non_compliant",
-        "non_compliant",
+        "not_applicable",
     ]
     assert result.llm_call_count == 1
     assert result.total_tokens == 110
@@ -3255,9 +3285,11 @@ async def test_complete_empty_course_only_uses_one_model_call_for_imaging_state(
     assert facts["LX0609-06-01-02"]["response_record_count"] == 0
     assert facts["LX0609-06-01-02"]["requirement_met"] is False
     assert facts["LX0609-06-01-04"]["requirement"] == "result_recording_within_24h"
-    assert facts["LX0609-06-01-05"]["requirement"] == "positive_result_analysis_within_24h"
+    assert facts["LX0609-06-01-05"]["linked_primary_rule_id"] == "LX0609-06-01-04"
+    assert facts["LX0609-06-01-05"]["is_deduction_counted"] is False
     assert facts["LX0609-06-03-03"]["subject"] == "culture_susceptibility"
-    assert facts["LX0609-06-03-04"]["requirement"] == "positive_result_analysis_within_24h"
+    assert facts["LX0609-06-03-04"]["linked_primary_rule_id"] == "LX0609-06-03-03"
+    assert facts["LX0609-06-03-04"]["is_deduction_counted"] is False
 
 
 @pytest.mark.asyncio
@@ -4843,7 +4875,9 @@ async def test_target_orders_with_missing_reports_are_not_complete_event_absence
         row_reader=reader,
     )
     snapshot, materials = session.snapshot, session.materials
-    client = _Client([])
+    # U1（MEDQC-611 确认口径）：06-01-02 不依赖报告，可基于 CT-1 prescribed_datetime 与开单前病程独立判定；
+    # 06-01-04/05 与 06-03-03/04 仍严守“缺报告不得判不适用”，保持 target_report_missing。
+    client = _Client([_fact_response(("LX0609-06-01-02",))])
 
     result = await exam_lab.execute_luxian_0609_native_exam_lab_rules(
         rule_ids=exam_lab.EXAM_LAB_RULE_IDS,
@@ -4862,14 +4896,14 @@ async def test_target_orders_with_missing_reports_are_not_complete_event_absence
     )
 
     assert [item.final_state.value for item in reduced] == [
-        "not_applicable",
+        "compliant",
         "data_gap",
         "data_gap",
         "data_gap",
         "data_gap",
     ]
     assert [item.reason_code for item in result.decisions[:1]] == [
-        "trigger_absent_complete",
+        "requirement_satisfied",
     ]
     assert [item.reason_code for item in result.decisions[1:]] == [
         "target_report_missing",
@@ -4878,7 +4912,7 @@ async def test_target_orders_with_missing_reports_are_not_complete_event_absence
         "target_report_missing",
     ]
     facts = dict(result.customer_display_facts)
-    assert all(rule_id not in facts for rule_id in ("LX0609-06-01-02",))
+    assert facts["LX0609-06-01-02"]["requirement_met"] is True
     for rule_id in ("LX0609-06-03-03", "LX0609-06-03-04"):
         assert facts[rule_id]["trigger_orders"] == [
             {
@@ -4899,11 +4933,10 @@ async def test_target_orders_with_missing_reports_are_not_complete_event_absence
     public_facts = {
         item["rule_id"]: item.get("customer_display_facts") for item in canonical
     }
-    assert all(public_facts[rule_id] is None for rule_id in ("LX0609-06-01-02",))
+    assert public_facts["LX0609-06-01-02"]["requirement_met"] is True
     assert all(public_facts[rule_id]["trigger_orders"] for rule_id in ("LX0609-06-03-03", "LX0609-06-03-04"))
     assert all(public_facts[rule_id]["trigger_orders"] for rule_id in ("LX0609-06-01-04", "LX0609-06-01-05"))
-    assert result.llm_call_count == 0
-    assert client.prompts == []
+    assert result.llm_call_count >= 1
     assert all(item.fact_refs for item in result.decisions)
     assert CURRENT_VISIT_EXAM_LAB_ORDER_SOURCE_KEY in calls
     assert "inpat_nondrug_order" not in calls
@@ -4983,10 +5016,10 @@ async def test_typed_controlled_triggers_call_each_selected_rule_once_with_cropp
 
     assert result.results == ()
     assert [item.rule_id for item in result.decisions] == list(exam_lab.EXAM_LAB_RULE_IDS)
-    # 06-01-04 专项替身未作答：主抽取未经核实，保留未决（用户口径 2026-11-08）。
+    # U1 / CHG-A04（MEDQC-611 确认口径）：06-01-04 专项未作答时不再粗暴覆写主 LLM 结论，保留 satisfied。
     assert [item.qc_direction.value for item in result.decisions] == [
         "defect",
-        "unknown",
+        "satisfied",
         "satisfied",
         "satisfied",
         "satisfied",
@@ -5043,22 +5076,20 @@ async def test_typed_decisions_bind_through_unified_reducer(monkeypatch):
         evidence_materials=materials,
     )
 
-    # 06-01-04 专项替身未作答：主抽取未经核实，保留资料不足（用户口径 2026-11-08）。
+    # U1 / CHG-A04（MEDQC-611 确认口径）：06-01-04 专项未作答时保留主 LLM 结论（compliant）。
     assert [item.final_state.value for item in reduced] == [
-        "compliant", "data_gap", "compliant", "compliant", "compliant",
+        "compliant", "compliant", "compliant", "compliant", "compliant",
     ]
     assert all(item.reason_code != "snapshot_mismatch" for item in reduced)
     assert result.total_tokens == 110
-    assert len(client.prompts) == 3  # 含 010 检查前原因、06-01-04 结果记录核对各 1 次（替身未作答，专项未核实）
+    assert len(client.prompts) == 3  # 含 010 检查前原因、06-01-04 结果记录核对各 1 次（替身未作答，保留主抽取）
     assert all("SHOULD_NOT_REACH_PROMPT" not in prompt for prompt in client.prompts)
     assert all("FULL_CHART" not in prompt for prompt in client.prompts)
     assert all("主执行规则" not in prompt for prompt in client.prompts)
     assert "阳性影像结果" not in repr(result)
     assert "阳性培养结果" not in repr(result)
     display_facts = dict(result.customer_display_facts)
-    # 06-01-04 专项未核实，不形成“已满足”事实。
-    assert "LX0609-06-01-04" not in display_facts
-    for rule_id in ("LX0609-06-01-05", "LX0609-06-03-03", "LX0609-06-03-04"):
+    for rule_id in ("LX0609-06-01-04", "LX0609-06-01-05", "LX0609-06-03-03", "LX0609-06-03-04"):
         assert display_facts[rule_id]["verification_kind"] == (
             "exam_lab_requirement_checked"
         )
@@ -5149,9 +5180,9 @@ async def test_six_ct_mri_events_keep_main_facts_when_bounded_record_checks_have
         decision_rule_ids=("LX0609-06-01-04", "LX0609-06-01-05"),
     )
 
-    # 06-01-04 结果核验替身未作答：主抽取未经核实，保留未决；06-01-05 主事实保留（用户口径 2026-11-08）。
+    # U1 / CHG-A04（MEDQC-611 确认口径）：06-01-04 结果核验替身未作答时不再粗暴覆写主 LLM 事实，保留 satisfied。
     assert [item.qc_direction.value for item in result.decisions] == [
-        "unknown",
+        "satisfied",
         "satisfied",
     ]
     assert result.llm_call_count == 2  # 主抽取 1 次、结果核验 1 次（按输出量一批装下）；替身未作答，专项未核实。
@@ -5168,9 +5199,9 @@ async def test_six_ct_mri_events_keep_main_facts_when_bounded_record_checks_have
             item["event_position"]
             for item in display_facts[rule_id]["event_results"]
         ] == [1, 2, 3, 4, 5, 6]
-        # 06-01-04 逐事件专项均未核实，保留资料不足；06-01-05 主事实保留。
+        # U1 / CHG-A04（MEDQC-611 确认口径）：06-01-04 专项未作答时保留主 LLM 结论（compliant）。
         assert all(
-            item["event_status"] == ("data_gap" if rule_id == "LX0609-06-01-04" else "compliant")
+            item["event_status"] == "compliant"
             for item in display_facts[rule_id]["event_results"]
         )
 
@@ -5293,13 +5324,15 @@ def test_010_shared_course_only_mentioning_first_event_does_not_cover_second():
         projection=projection,
     )
 
+    # U1 / DEL-02（MEDQC-611 确认口径）：删除 _event_identity_mentions_course 字面部位关键词预拦截，
+    # 由 LLM 语义区分同一份病程对不同事件的归属（不再由 Python 按字面部位词把 present 强改为 unknown）。
     assert facts[0].semantic_state == "present"
-    assert facts[1].semantic_state == "unknown"
-    assert facts[1].course_doc_refs == ()
+    assert facts[1].semantic_state == "present"
+    assert facts[1].course_doc_refs == ("D06-01",)
 
 
 def test_010_shared_course_different_same_modality_body_does_not_cover_second():
-    """同模态不同部位不能靠共享“CT”字样完成事件绑定。"""
+    """同模态不同部位的病程归属由 LLM 语义判别，不再由字面部位关键词预拦截。"""
 
     projection = build_exam_lab_text_projection(
         rows_by_source={
@@ -5345,7 +5378,7 @@ def test_010_shared_course_different_same_modality_body_does_not_cover_second():
     )
 
     assert facts[0].semantic_state == "present"
-    assert facts[1].semantic_state == "unknown"
+    assert facts[1].semantic_state == "present"
 
 
 @pytest.mark.parametrize("additional_text", ["", "该影像证实本次症状来源，故选择手术治疗。"])
@@ -6127,7 +6160,11 @@ async def test_text_first_synthetic_positive_culture_missing_record_or_action_is
         decision_rule_ids=("LX0609-06-03-03", "LX0609-06-03-04"),
     )
 
-    assert [item.qc_direction.value for item in result.decisions] == ["defect", "defect"]
+    # #03 B（MEDQC-611 确认口径）：完全未记录培养结果仅由 06-03-03 判违规（defect），
+    # 06-03-04 关联免重扣返回 not_applicable（linked_primary_defect），杜绝重复扣分。
+    assert [item.qc_direction.value for item in result.decisions] == ["defect", "unknown"]
+    assert result.decisions[1].applicability.value == "not_applicable"
+    assert result.decisions[1].reason_code == "eligibility_not_met"
     assert result.llm_call_count == 1
 
 
@@ -6747,9 +6784,9 @@ async def test_multi_event_unordered_model_facts_are_projected_in_ascending_orde
             for item in display_facts[rule_id]["event_results"]
         ] == [1, 2, 3, 4]
     # 顺序归一化后事实合同必须通过：不得被改写成 technical_error 并丢弃事实。
-    # 06-01-04 专项替身未作答，保留资料不足（用户口径 2026-11-08）。
+    # U1 / CHG-A04（MEDQC-611 确认口径）：06-01-04 专项替身未作答时不覆写主 LLM 结论，保持 compliant。
     assert {item["rule_id"]: item["status"] for item in canonical} == {
-        "LX0609-06-01-04": "data_gap", "LX0609-06-01-05": "compliant",
+        "LX0609-06-01-04": "compliant", "LX0609-06-01-05": "compliant",
     }
     assert all("customer_display_facts" in item for item in canonical)
 
@@ -7166,14 +7203,15 @@ async def test_ct_review_and_finding_relevance_run_concurrently(monkeypatch, ct_
 
 
     if not ct_record_present:
+        # #01 B（MEDQC-611 确认口径）：确认无相应病程记录时 06-01-01 返回 not_applicable（eligibility_not_met）；
         # 联合运行时不得混入其他规则的文书字段，否则专用结果被 finalizer 拒收。
         from app.services.luxian_0609.canonical_result_finalizer import finalize_luxian_0609_executor_customer_display_facts
         facts = dict(result.customer_display_facts)["LX0609-06-01-01"]
         finalized, _ = finalize_luxian_0609_executor_customer_display_facts(
-            result={"rule_id": "LX0609-06-01-01", "status": "non_compliant", "reason_code": "requirement_violated"},
+            result={"rule_id": "LX0609-06-01-01", "status": "not_applicable", "reason_code": "eligibility_not_met"},
             raw_facts=facts,
         )
-        assert finalized["status"] == "non_compliant"
+        assert finalized["status"] == "not_applicable"
         assert "source_document_ids" not in facts
 
 

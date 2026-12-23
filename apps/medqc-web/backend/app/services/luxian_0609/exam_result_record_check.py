@@ -308,11 +308,14 @@ def _targets(projection: ExamLabTextProjection) -> dict[int, tuple[str, tuple[st
         if not report.strip():
             continue
         refs = _course_refs_for_rule_event(projection, rule_id=RULE_ID, event_position=position)
-        # 白名单可能含报告前最近一份病程；结果记录不可能早于报告。
+        # 白名单可能含报告前最近一份病程；结果记录不可能早于报告；
+        # 但报告出具后 <24h 出院时的补充出院记录（discharge_record_refs）允许参与核对。
         if event.report_time is not None:
             refs = tuple(
                 ref for ref in refs
-                if (course_time := projection.course_times.get(ref)) is None or course_time >= event.report_time
+                if ref in projection.discharge_record_refs
+                or (course_time := projection.course_times.get(ref)) is None
+                or course_time >= event.report_time
             )
         targets[position] = (report, tuple(ref for ref in refs if _course_text(projection, ref).strip()))
     return targets
@@ -830,44 +833,48 @@ def apply_result_record(
     facts: Sequence[ExamLabEventFact], outcome: ResultRecordOutcome,
     *, partial_in_window_positions: frozenset[int] = frozenset(),
 ) -> tuple[ExamLabEventFact, ...]:
-    """用逐份核对结论固定 06-01-04 的病程事实。
+    """用逐份核对结果辅助补充 06-01-04 事实，取消专项核对粗暴覆写主 LLM 结果。
 
-    用户口径（2026-11-08）：专项未能确认归属的事件，主抽取未经独立核实的结论（已记录或
-    未记录）都不能作为确定依据，改为未决（资料不足），不改成确定“未记录”。
-    - 专项整体失败：所有已适用事件均未决；
-    - 专项未核完的事件：有独立核实的窗口内证据时采用该证据，否则未决
-      （“早期失败、晚期成功”不能制造确定超时）；
-    - 已核完的事件及其他事件的成功结论照常采用。
+    U1 / CHG-A04 整改口径：
+    - 专项整体跳过、失败或单事件未核完时，保留主 LLM 已有事实，不再将主结论覆写为
+      specialty_unverified（data_gap）；
+    - 专项确认存在明确正向记录（recorded_refs 非空）时，采用或合并其病程引用；
+    - 主 LLM 已基于上下文概括识别为 present 且专项未检出明确实质矛盾（conflict_refs）时，
+      不因专项字面匹配未命中而粗暴改写为 absent。
     """
-    def unresolved(fact: ExamLabEventFact) -> ExamLabEventFact:
-        if fact.applicability != "applicable" or fact.semantic_state not in {"present", "absent"}:
-            return fact
-        return replace(fact, semantic_state=UNVERIFIED_STATE)
-
-    if outcome.state == "skipped":
+    if outcome.state not in {"ready", "partial"}:
         return tuple(facts)
-    if outcome.state != "ready":
-        return tuple(unresolved(fact) if fact.rule_id == RULE_ID else fact for fact in facts)
     result = []
     for fact in facts:
-        refs = outcome.recorded_refs.get(fact.event_position)
         if fact.rule_id != RULE_ID:
             result.append(fact)
             continue
+        refs = outcome.recorded_refs.get(fact.event_position)
+        conflicts = set(outcome.conflict_refs.get(fact.event_position, ()))
         if fact.event_position in outcome.incomplete_event_positions:
-            if fact.event_position not in partial_in_window_positions:
-                result.append(unresolved(fact))
+            if fact.event_position not in partial_in_window_positions or not refs:
+                result.append(fact)
                 continue
         elif refs is None:
             result.append(fact)
             continue
+        if not refs:
+            # 主 LLM 已识别有效概括记录且非专项确认矛盾时，保留主 LLM 结果不粗暴覆写。
+            if (
+                fact.semantic_state == "present"
+                and fact.course_doc_refs
+                and not (conflicts and set(fact.course_doc_refs).issubset(conflicts))
+            ):
+                result.append(fact)
+                continue
         event_refs = tuple(ref for ref in fact.evidence_refs if ref not in fact.course_doc_refs)
+        final_refs = tuple(sorted(refs))
         result.append(replace(
             fact,
             applicability="applicable",
-            semantic_state="present" if refs else "absent",
+            semantic_state="present" if final_refs else "absent",
             positive_state="not_relevant",
-            course_doc_refs=tuple(sorted(refs)),
-            evidence_refs=tuple(sorted((*event_refs, *refs))),
+            course_doc_refs=final_refs,
+            evidence_refs=tuple(sorted((*event_refs, *final_refs))),
         ))
     return tuple(result)
