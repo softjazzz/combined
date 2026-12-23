@@ -17,6 +17,7 @@ from uuid import UUID, uuid4
 from medqc_ingest.config import source_zone
 from medqc_ingest.control.models import ControlError
 from medqc_ingest.control.senior_counts import SENIOR_COUNTS
+from medqc_ingest.diagnosis import COUNTS as DIAG_COUNTS
 from medqc_ingest.supply_versions import ORDER_REVIEWS, REVIEW_COUNTS
 
 ACTIVE = frozenset({"running", "recovery_required"})
@@ -187,7 +188,7 @@ def safe_result(value: Mapping[str, Any] | None) -> dict[str, Any]:
                 "daily_binding_conflicts",
                 "daily_binding_missing",
                 "daily_withdrawn",
-                *ORDER_REVIEWS, *REVIEW_COUNTS,
+                *ORDER_REVIEWS, *REVIEW_COUNTS, *DIAG_COUNTS,
                 "daily_excluded",
                 "daily_pending_review",
                 "periop_conflicts",
@@ -427,6 +428,13 @@ class MemoryJobRepository:
                 raise ControlError("invalid_source", "control.partial_day_submission", 400)
         digest = hashlib.sha256(canonical(request).encode()).hexdigest()
         with self._lock:
+            if idempotency_key.startswith("schedule:diagnosis-followup:"):
+                prefix, _, day = idempotency_key.rsplit(":", 2)
+                for job in self.jobs.values():
+                    other = job["idempotency_key"]
+                    if (other.startswith(prefix + ":") and other.endswith(":" + day)
+                            and (other != idempotency_key or job["actor_id"] != actor_id)):
+                        raise ControlError("binding_mismatch", "diagnosis_followup_identity")
             existing = next(
                 (j for j in self.jobs.values() if j["idempotency_key"] == idempotency_key), None
             )
@@ -750,7 +758,8 @@ class MemoryJobRepository:
                     self._event("automatic_retry_due", job_id=candidate["job_id"])
             queued = sorted(
                 (j for j in self.jobs.values() if j["status"] == "queued"),
-                key=lambda j: (j["created_at"], j["job_id"]),
+                key=lambda j: (j["idempotency_key"].startswith("schedule:diagnosis-followup:"),
+                               j["created_at"], j["job_id"]),
             )
             if not queued:
                 return None

@@ -392,7 +392,11 @@ class _RoutedClient:
         self.course_client, self.approval_client = course_client, approval_client
 
     async def generate(self, prompt, **kwargs):
-        target = self.approval_client if "出院的意见事实" in prompt else self.course_client
+        target = (
+            self.approval_client
+            if ("出院的意见事实" in prompt or "出院的医学语义事实" in prompt)
+            else self.course_client
+        )
         return await target.generate(prompt, **kwargs)
 
 
@@ -2171,6 +2175,23 @@ async def test_068_missing_senior_discharge_opinion_exposes_checked_dates() -> N
 
 @pytest.mark.asyncio
 async def test_068_accepts_complete_automatic_discharge_process_in_daily_course() -> None:
+    """R4（方案 C / B2 迁移）：自动出院 3 项完整手续经正式 LLM 通道抽取并通过程序核验后判合规。"""
+    auto_client = _DischargeApprovalClient(
+        {
+            "local_doc_id": "doc_01",
+            "opinion": "automatic_discharge",
+            "role": "other",
+            "quote": (
+                "目前患者病情危重，家属要求自动出院，劝阻无效，"
+                "请示上级医师及签《自动出院书》后办理出院。"
+            ),
+            "automatic_discharge_evidence": {
+                "senior_consulted": "请示上级医师",
+                "risk_informed_or_dissuaded": "劝阻无效",
+                "form_signed": "签《自动出院书》",
+            },
+        }
+    )
     result, reduced = await _evaluate(
         "LX0609-08-02-02",
         {
@@ -2191,6 +2212,7 @@ async def test_068_accepts_complete_automatic_discharge_process_in_daily_course(
                 },
             ),
         },
+        llm_client=auto_client,
     )
 
     assert reduced.final_state is CustomerFinalState.COMPLIANT
@@ -2201,11 +2223,29 @@ async def test_068_accepts_complete_automatic_discharge_process_in_daily_course(
         "checked_source": "daily_course_record",
         "approval_present": True,
         "approval_path": "automatic_discharge",
+        "_approval_passages": (("daily_course_record", "daily-auto-discharge", 0, 44),),
     }
 
 
 @pytest.mark.asyncio
 async def test_068_automatic_discharge_preserves_canonical_customer_delivery() -> None:
+    """R4（方案 C / B2 迁移）：经正式 LLM 通道确认自动出院 3 项手续完整后保留完整客户证据交付合同。"""
+    auto_client = _DischargeApprovalClient(
+        {
+            "local_doc_id": "doc_01",
+            "opinion": "automatic_discharge",
+            "role": "other",
+            "quote": (
+                "目前患者病情危重，家属要求自动出院，劝阻无效，"
+                "请示上级医师及签《自动出院书》后办理出院。"
+            ),
+            "automatic_discharge_evidence": {
+                "senior_consulted": "请示上级医师",
+                "risk_informed_or_dissuaded": "劝阻无效",
+                "form_signed": "签《自动出院书》",
+            },
+        }
+    )
     snapshot, materials, execution, reduced = await _evaluate_selected(
         ("LX0609-08-02-02",),
         {
@@ -2229,6 +2269,7 @@ async def test_068_automatic_discharge_preserves_canonical_customer_delivery() -
                 },
             ),
         },
+        llm_client=auto_client,
     )
 
     canonical = aggregate_luxian_0609_results(
@@ -2255,20 +2296,37 @@ async def test_068_automatic_discharge_preserves_canonical_customer_delivery() -
             "source_type": "daily_course_record",
             "source_document_id": "daily-auto-discharge",
             "record_time": "2026-07-03 08:00:00",
-            "field_path": "record_content",
+            "field_path": "record_content_span_0_44",
             "evidence_excerpt": (
                 "目前患者病情危重，家属要求自动出院，劝阻无效，"
                 "请示上级医师及签《自动出院书》后办理出院。"
             ),
-            "excerpt_kind": "文书级依据",
+            "excerpt_kind": "字段级依据",
         }
     ]
-    assert execution.llm_call_count == 0
-    assert execution.total_tokens == 0
+    assert execution.llm_call_count == 1
+    assert execution.total_tokens == 100
 
 
 @pytest.mark.asyncio
 async def test_068_accepts_daily_course_evidence_when_senior_source_is_unavailable() -> None:
+    """R4（方案 C / B2 迁移）：senior_course_record 不可用时，若日常病程经 LLM 证实 3 项自动出院手续完整仍可判合规。"""
+    auto_client = _DischargeApprovalClient(
+        {
+            "local_doc_id": "doc_01",
+            "opinion": "automatic_discharge",
+            "role": "other",
+            "quote": (
+                "患者病情危重，家属要求自动出院，劝阻无效，"
+                "请示上级医师及签《自动出院书》后办理出院。"
+            ),
+            "automatic_discharge_evidence": {
+                "senior_consulted": "请示上级医师",
+                "risk_informed_or_dissuaded": "劝阻无效",
+                "form_signed": "签《自动出院书》",
+            },
+        }
+    )
     _, reduced = await _evaluate(
         "LX0609-08-02-02",
         {
@@ -2289,6 +2347,7 @@ async def test_068_accepts_daily_course_evidence_when_senior_source_is_unavailab
             ),
         },
         unavailable_sources=frozenset({"senior_course_record"}),
+        llm_client=auto_client,
     )
 
     assert reduced.final_state is CustomerFinalState.COMPLIANT

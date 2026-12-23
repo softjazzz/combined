@@ -1293,40 +1293,43 @@ class SichuanQCService:
 
         executable_rules = prepared_rules
         resolved_visit_id = str(source_visit_id or "").strip()
-        executable_rules, luxian_context = await prepare_luxian_0609_execution(
-            rule_set_key=normalized_rule_set_key,
-            prepared_rules=prepared_rules,
-            visit_id=resolved_visit_id,
-            medical_text=content,
-            evidence_payload=evidence_payload,
-            llm_client=self.adjudicator_client,
-            settings=settings,
-            execution_concurrency=self._luxian_0609_execution_policy(),
-            institute_id=str(source_institute_id or ""),
-            patient_id=str(source_patient_id or ""),
-            source_schema=source_schema,
-        )
+        from .luxian_0609.llm_section_locator import section_locator_session
 
-        orchestrated = await self.rule_orchestrator.evaluate_rules(
-            rules=executable_rules,
-            medical_record=medical_record,
-            llm_evaluate=_llm_evaluate,
-            llm_batch_evaluate=self._llm_evaluate_batch_compact,
-            prompt_strategy="batch_compact_v1",
-            batch_pack_candidates=(3, 5, 8, 10, 12, 15),
-            batch_pack_max_size=15,
-            enable_pack_probe=bool(enable_pack_probe),
-            evidence_source=evidence_source,
-            llm_concurrency=llm_concurrency,
-            model_version=model_version,
-            bucket_strategy=bucket_strategy,
-            quality_profile=quality_profile_normalized,
-            batch_output_mode=batch_output_mode_normalized,
-            refine_confidence_threshold=refine_confidence_threshold,
-            execution_cache=self.execution_cache if use_execution_cache else None,
-            cache_ttl_seconds=1800,
-            cancellation_check=cancellation_check,
-        )
+        with section_locator_session(enabled=bool(use_execution_cache)):
+            executable_rules, luxian_context = await prepare_luxian_0609_execution(
+                rule_set_key=normalized_rule_set_key,
+                prepared_rules=prepared_rules,
+                visit_id=resolved_visit_id,
+                medical_text=content,
+                evidence_payload=evidence_payload,
+                llm_client=self.adjudicator_client,
+                settings=settings,
+                execution_concurrency=self._luxian_0609_execution_policy(),
+                institute_id=str(source_institute_id or ""),
+                patient_id=str(source_patient_id or ""),
+                source_schema=source_schema,
+            )
+
+            orchestrated = await self.rule_orchestrator.evaluate_rules(
+                rules=executable_rules,
+                medical_record=medical_record,
+                llm_evaluate=_llm_evaluate,
+                llm_batch_evaluate=self._llm_evaluate_batch_compact,
+                prompt_strategy="batch_compact_v1",
+                batch_pack_candidates=(3, 5, 8, 10, 12, 15),
+                batch_pack_max_size=15,
+                enable_pack_probe=bool(enable_pack_probe),
+                evidence_source=evidence_source,
+                llm_concurrency=llm_concurrency,
+                model_version=model_version,
+                bucket_strategy=bucket_strategy,
+                quality_profile=quality_profile_normalized,
+                batch_output_mode=batch_output_mode_normalized,
+                refine_confidence_threshold=refine_confidence_threshold,
+                execution_cache=self.execution_cache if use_execution_cache else None,
+                cache_ttl_seconds=1800,
+                cancellation_check=cancellation_check,
+            )
         orchestrated["quality_profile"] = quality_profile_normalized
         orchestrated["batch_output_mode"] = batch_output_mode_normalized
         if is_luxian_0609:

@@ -163,6 +163,11 @@ class ExtractService:
                 data_started = True
                 repository.write_schema(spec.name, schema_hash, columns)
 
+            from medqc_ingest.diagnosis import DiagnosisBatch, NAME
+            from time import monotonic
+
+            started = monotonic()
+            diagnosis = DiagnosisBatch() if spec.name == NAME else None
             tracker = KeyTracker()
             while True:
                 rows = cursor.fetchmany(self._chunk_size)
@@ -181,6 +186,10 @@ class ExtractService:
                     ]
                     excluded += len(rows) - len(filtered)
                     rows = filtered
+                if diagnosis is not None:
+                    diagnosis.add(spec, columns, rows)
+                    counts["fetched"] += len(rows)
+                    continue
                 if observations is not None:
                     if any(len(row) != len(columns) for row in rows):
                         raise IngestError(ErrorKind.SCHEMA, "row_width_mismatch")
@@ -249,6 +258,17 @@ class ExtractService:
                     for name in ("inserted", "updated", "unchanged"):
                         counts[name] += int(part[name])
 
+            if diagnosis is not None:
+                accepted = diagnosis.choose(spec, repository, batch_id, schema_hash, counts, window_start)
+                if repository is not None and batch_id is not None:
+                    for offset in range(0, len(accepted), self._chunk_size):
+                        part = repository.upsert_raw(
+                            spec.name, schema_hash, accepted[offset : offset + self._chunk_size],
+                            batch_id, window_start, window_end,
+                        )
+                        for name in ("inserted", "updated", "unchanged"):
+                            counts[name] += int(part[name])
+                counts["diag_ms"] = int((monotonic() - started) * 1000)
             if observations is not None:
                 if exam and repository is not None and batch_id is not None:
                     repository.complete_exam_capture(batch_id, observations.total)

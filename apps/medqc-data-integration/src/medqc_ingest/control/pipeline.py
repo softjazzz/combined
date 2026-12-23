@@ -283,6 +283,11 @@ class PipelineExecutor:
                 job, self.bindings.get("daily_dual"), self.bindings.get("clinical_primary_pilot")
             )
         elif origin == "schedule" and profile_id == "accepted_manual":
+            from .diagnosis_followup import internal, PREFIX
+
+            follow = job.get("actor_id", "").startswith(PREFIX) and internal(
+                job, self.catalog, self.execution_identity(job)
+            )
             interfaces = request.get("interfaces")
             profile = self.catalog.get(profile_id)
             if (
@@ -292,12 +297,13 @@ class PipelineExecutor:
                 or not isinstance(interfaces, list)
                 or not all(isinstance(name, str) for name in interfaces)
                 or interface not in interfaces
-                or not profile.is_cache_schedule_scope(interfaces)
+                or (not follow and not profile.is_cache_schedule_scope(interfaces))
                 or profile.full_cache_schedule
                 and not _full_cache_unit_matches(request, unit)
             ):
                 raise ControlError("invalid_job_request", "pipeline_daily_cache_schedule_scope")
-            self.catalog.validate(profile_id, interfaces, mode, origin)
+            if not follow:
+                self.catalog.validate(profile_id, interfaces, mode, origin)
         else:
             self.catalog.validate(profile_id, [interface], mode, origin)
         if profile_id == "clinical_primary_pilot":
@@ -410,6 +416,9 @@ class PipelineExecutor:
                         daily_contract = self.bindings["clinical_primary_pilot"].contracts[
                             "daily_course_record"
                         ]
+                    from time import monotonic
+
+                    started = monotonic()
                     publication = VersionedPublishService(
                         repository,
                         versioned_target,
@@ -428,6 +437,10 @@ class PipelineExecutor:
                     )
                     return safe_result(
                         {
+                            **({"counts": publication.diagnosis_counts,
+                                "elapsed_ms": int((monotonic() - started) * 1000),
+                                "source_limited": bool(publication.diagnosis_counts["review_rows"])}
+                               if getattr(publication, "diagnosis_counts", None) else {}),
                             "publish_batch_id": publication.publish_batch_id,
                             "selected": publication.selected,
                             "written": publication.written,

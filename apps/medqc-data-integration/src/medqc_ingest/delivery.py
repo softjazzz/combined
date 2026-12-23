@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import asdict, dataclass, replace
 from datetime import date
 from typing import Any
@@ -110,6 +111,7 @@ class DeliveryResult:
     written: int
     confirmed_after_recovery: int
     schema_hash: str
+    diagnosis_counts: dict[str, int] | None = None
 
 
 class VersionedPublishService:
@@ -147,6 +149,7 @@ class VersionedPublishService:
             raise IngestError(ErrorKind.PUBLISH_CONTRACT, "delivery_missing_extract_dependency")
         audit, target = self.audit, self.target
         locked = False
+        extract_locked = False
         publish_id = None
         committing = False
         selected = written = recovered = 0
@@ -166,6 +169,12 @@ class VersionedPublishService:
             locked = audit.acquire_lock("publish:" + spec.name)
             if not locked:
                 raise IngestError(ErrorKind.LOCK, "publish_lock_busy")
+            diagnosis = spec.name == "web.diagnosis"
+            if diagnosis:
+                extract_locked = audit.acquire_lock("extract:" + spec.name)
+                if not extract_locked:
+                    raise IngestError(ErrorKind.LOCK, "extract_lock_busy")
+            diag_counts = {} if diagnosis else None
             publish_id = audit.start_publish(spec.name, spec.evidence_version)
             target.begin()
             effective = target.prepare_target_contract(spec.publish)
@@ -314,9 +323,21 @@ class VersionedPublishService:
                 self._recover_operation(
                     operation_id, destination, queue_hash, spec.name, publish_id, previous[7]
                 )
+                if diagnosis:
+                    # 已提交 operation 只包含成功项，遗留未确认键不得在恢复时虚报全批成功。
+                    with ic.cursor() as c:
+                        c.execute(
+                            "SELECT count(*) FROM sync_delivery.pending p WHERE destination=%s "
+                            "AND interface_name=%s AND mapping_hash=%s AND desired>acknowledged "
+                            "AND (%s::bigint[] IS NULL OR EXISTS (SELECT 1 FROM "
+                            "sync_delivery.membership m WHERE m.generation=p.desired "
+                            "AND m.batch_id=ANY(%s::bigint[])))",
+                            (destination, spec.name, queue_hash, batch_ids, batch_ids),
+                        )
+                        diag_counts = {"review_rows": c.fetchone()[0]}
                 audit.mark_publish_succeeded(publish_id, schema_hash, previous[3], previous[4])
                 return DeliveryResult(
-                    publish_id, previous[3], previous[4], previous[3], schema_hash
+                    publish_id, previous[3], previous[4], previous[3], schema_hash, diag_counts
                 )
             if source_date is not None:
                 with ic.cursor() as c:
@@ -350,7 +371,8 @@ class VersionedPublishService:
                         " AND EXISTS(SELECT 1 FROM sync_delivery.membership m "
                         "WHERE m.interface_name=p.interface_name AND "
                         "m.source_key_hash=p.source_key_hash AND m.source_date=%s "
-                        "AND m.batch_id=ANY(%s))"
+                        "AND m.batch_id=ANY(%s)"
+                        + (" AND m.generation=p.desired" if diagnosis else "") + ")"
                     )
                     arguments.extend([source_date, batch_ids])
                 cursor.execute(
@@ -364,7 +386,20 @@ class VersionedPublishService:
                 keys = KeyTracker()
                 confirmed_batches: set[int] = set()
                 audit.begin_publish_data()
-                while rows := cursor.fetchmany(self.chunk_size):
+                if diagnosis:
+                    from medqc_ingest.diagnosis import target_checks
+                    from collections import Counter
+
+                    frozen = cursor.fetchall()
+                    held, diag_present = target_checks(
+                        read, tc, audit, replace(spec, publish=effective), frozen,
+                        source, mapping, activation, queue_hash,
+                    )
+                    diag_counts.update(Counter(held.values()))
+                    diag_counts.update(review_rows=len(held), diag_insert=0, diag_update=0)
+                while rows := (frozen if diagnosis else cursor.fetchmany(self.chunk_size)):
+                    if diagnosis:
+                        frozen = []
                     for generation, key, payload, completed, batch, row_hash, actual_schema in rows:
                         if member_guard is not None:
                             member_guard(payload, row_hash)
@@ -413,29 +448,32 @@ class VersionedPublishService:
                                 ErrorKind.PUBLISH_CONTRACT, "raw_content_hash_mismatch"
                             )
                         projected = project_record(spec, payload, completed)
-                        # 查全局 current 的键归属索引，包含窗口外/尚未发布的键。
-                        with read.cursor() as ownership:
-                            ownership.execute(
-                                "SELECT EXISTS(SELECT 1 FROM sync_delivery.key_owner WHERE "
-                                "interface_name=%s AND mapping_hash=%s AND source_key_hash=%s), "
-                                "EXISTS(SELECT 1 FROM sync_delivery.key_owner a "
-                                "JOIN sync_delivery.key_owner b ON "
-                                "b.interface_name=a.interface_name AND "
-                                "b.mapping_hash=a.mapping_hash AND b.key_hash=a.key_hash "
-                                "AND b.source_key_hash<>a.source_key_hash "
-                                "WHERE a.interface_name=%s AND a.mapping_hash=%s "
-                                "AND a.source_key_hash=%s)",
-                                (spec.name, queue_hash, key, spec.name, queue_hash, key),
-                            )
-                            present, collision = ownership.fetchone()
-                            if not present:
-                                raise IngestError(
-                                    ErrorKind.CONFIGURATION, "delivery_key_ownership_missing"
+                        if diagnosis and key in held:
+                            continue
+                        if not diagnosis:  # 诊断已按相同规则批量核对并隔离冲突键。
+                            # 查全局 current 的键归属索引，包含窗口外/尚未发布的键。
+                            with read.cursor() as ownership:
+                                ownership.execute(
+                                    "SELECT EXISTS(SELECT 1 FROM sync_delivery.key_owner WHERE "
+                                    "interface_name=%s AND mapping_hash=%s AND source_key_hash=%s), "
+                                    "EXISTS(SELECT 1 FROM sync_delivery.key_owner a "
+                                    "JOIN sync_delivery.key_owner b ON "
+                                    "b.interface_name=a.interface_name AND "
+                                    "b.mapping_hash=a.mapping_hash AND b.key_hash=a.key_hash "
+                                    "AND b.source_key_hash<>a.source_key_hash "
+                                    "WHERE a.interface_name=%s AND a.mapping_hash=%s "
+                                    "AND a.source_key_hash=%s)",
+                                    (spec.name, queue_hash, key, spec.name, queue_hash, key),
                                 )
-                            if collision:
-                                raise IngestError(
-                                    ErrorKind.PUBLISH_CONTRACT, "target_key_not_unique"
-                                )
+                                present, collision = ownership.fetchone()
+                                if not present:
+                                    raise IngestError(
+                                        ErrorKind.CONFIGURATION, "delivery_key_ownership_missing"
+                                    )
+                                if collision:
+                                    raise IngestError(
+                                        ErrorKind.PUBLISH_CONTRACT, "target_key_not_unique"
+                                    )
                         keys.extend(
                             [
                                 sha256_hex(
@@ -502,7 +540,10 @@ class VersionedPublishService:
                                                     projected[k] for k in effective.primary_key
                                                 ),
                                             )
-                                        written += target.upsert_target(effective, [projected])
+                                        changed = target.upsert_target(effective, [projected])
+                                        written += changed
+                                        if diagnosis:
+                                            diag_counts["diag_update" if key in diag_present else "diag_insert"] += changed
                                     if daily_guard is not None or periop_guard is not None:
                                         from medqc_ingest.daily_dual import cache_readback
 
@@ -592,7 +633,7 @@ class VersionedPublishService:
             audit.commit_publish_data()
             self.fault("after_ingest_commit")
             audit.mark_publish_succeeded(publish_id, schema_hash, selected, written)
-            return DeliveryResult(publish_id, selected, written, recovered, schema_hash)
+            return DeliveryResult(publish_id, selected, written, recovered, schema_hash, diag_counts)
         except Exception as error:
             target.rollback()
             audit.rollback_publish_data()
@@ -609,11 +650,20 @@ class VersionedPublishService:
                 ) from None
             raise
         finally:
-            audit.drop_publish_data()
-            if locked:
-                audit.release_lock("publish:" + spec.name)
-            target.close()
-            audit.close()
+            # _register 只配对内层重入。外层会话锁也须显式逆序释放。
+            unwinding = sys.exc_info()[0] is not None
+            try:
+                with ExitStack() as cleanup:
+                    cleanup.callback(audit.close)
+                    cleanup.callback(target.close)
+                    if locked:
+                        cleanup.callback(audit.release_lock, "publish:" + spec.name)
+                    if extract_locked:
+                        cleanup.callback(audit.release_lock, "extract:" + spec.name)
+                    cleanup.callback(audit.drop_publish_data)
+            except Exception:
+                if not unwinding:
+                    raise
 
     def _recover_operation(
         self,

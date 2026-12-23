@@ -238,6 +238,13 @@ def target_guard(table: str, columns: tuple[str, ...]) -> str:
                 for k in ("last_modified_datetime", "update_time")
             )
         )
+    if table == "diagnosis":
+        return (
+            "EXCLUDED.diagnosis_updatetime > cdm_row.diagnosis_updatetime AND "
+            "EXCLUDED.last_modified_datetime > cdm_row.last_modified_datetime AND "
+            "(EXCLUDED.update_time >= cdm_row.update_time OR "
+            "(EXCLUDED.update_time IS NULL AND cdm_row.update_time IS NULL))"
+        )
     if "web." + table in ORDERS:
         current = f"btrim(cdm_row.order_status, {_SQL_PADDING})"
         incoming = f"btrim(EXCLUDED.order_status, {_SQL_PADDING})"
