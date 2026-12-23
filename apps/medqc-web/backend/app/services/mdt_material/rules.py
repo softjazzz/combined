@@ -109,7 +109,7 @@ def _mentions(pattern, text, *, history):
         yield hit[0].upper(), prefix
 
 
-def _candidate(rule, records, orders, stopped, snapshot, availability):
+def _candidate(rule, records, orders, stopped, snapshot, availability, *, order_stop_info_available: bool = True):
     drug_rx, problem_rx = _PATTERNS[rule.key]
     cutoff = snapshot.cutoff_time
     ids, problems, mentions, active, ended = [], set(), {}, set(), {}
@@ -147,7 +147,7 @@ def _candidate(rule, records, orders, stopped, snapshot, availability):
     for name, when in sorted(mentions.items()):
         status = "unknown"
         if name in active:
-            status = "active"
+            status = "active" if order_stop_info_available else "prescribed_unconfirmed"
         elif name in ended and availability != "missing" and when <= ended[name]:
             # 停药后又出现药名可能为重新使用，不能据旧停嘱断定仍处于停用状态。
             status = "stopped"
@@ -209,6 +209,7 @@ def nominate(snapshot: Snapshot, sources: SourceSet) -> dict:
             sources.stopped_orders,
             snapshot,
             sources.availability["drug_order"],
+            order_stop_info_available=bool(getattr(sources, "order_stop_info_available", True)),
         )
         if candidate:
             (excluded if "excluded_reason" in candidate else rules).append(candidate)

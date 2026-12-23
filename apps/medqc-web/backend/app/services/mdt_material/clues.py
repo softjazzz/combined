@@ -405,16 +405,23 @@ def _build_source_coverage(snap: Snapshot, sources: SourceSet) -> list[SourceCov
             _coverage_item("exam_reports", "影像/辅助检查", "unknown_coverage", basis="检查报告来源状态未知")
         )
 
-    # 7. 在用长期医嘱
+    # 7. 在用长期医嘱（若源表缺失停嘱同步则客观声明仅见开立记录）
     order_state = avail.get("drug_order")
+    order_stop_available = bool(getattr(sources, "order_stop_info_available", True))
+    order_label = "在用长期医嘱" if order_stop_available else "长期医嘱（缺停嘱同步）"
     if sources.orders or order_state == "available":
+        order_basis = (
+            f"截止时点有 {len(sources.orders)} 项在用长期医嘱"
+            if order_stop_available
+            else f"截止时点有 {len(sources.orders)} 项已开立长期医嘱（源表未同步停嘱时间，是否仍在用待核）"
+        )
         items.append(
             _coverage_item(
                 "drug_orders",
-                "在用长期医嘱",
+                order_label,
                 "available",
                 count=len(sources.orders),
-                basis=f"截止时点有 {len(sources.orders)} 项在用长期医嘱",
+                basis=order_basis,
             )
         )
     elif order_state == "missing":
@@ -486,10 +493,16 @@ def prepare_case(
             )
         )
     if sources.orders:
+        order_stop_available = bool(getattr(sources, "order_stop_info_available", True))
+        order_clue_text = (
+            f"截止时点有 {len(sources.orders)} 项在用长期用药医嘱，实际执行情况需另核。"
+            if order_stop_available
+            else f"截止时点有 {len(sources.orders)} 项已开立长期用药医嘱（源表未同步停嘱与执行时间，是否仍在用须结合病程核实）。"
+        )
         clues.append(
             Clue(
                 source="长期医嘱",
-                text=f"截止时点有 {len(sources.orders)} 项在用长期用药医嘱，实际执行情况需另核。",
+                text=order_clue_text,
             )
         )
     for key, status in sources.availability.items():

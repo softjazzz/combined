@@ -299,15 +299,30 @@ _LIMITS = {
 }
 
 
+class _DuplicateJsonKeyError(ValueError):
+    """JSON 对象包含重复键时触发的非敏感标记异常。"""
+
+
 def _object(pairs):
     result = dict(pairs)
     if len(result) != len(pairs):
-        raise ValueError
+        raise _DuplicateJsonKeyError("duplicate_json_key")
     return result
 
 
 def _invalid_constant(value):
-    raise ValueError
+    raise ValueError("invalid_json_constant")
+
+
+_JSON_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*([\s\S]*?)\s*```\s*$", re.I)
+
+
+def _strip_json_fence(content: object) -> str:
+    if not isinstance(content, str):
+        return ""
+    stripped = content.strip()
+    m = _JSON_FENCE_RE.fullmatch(stripped)
+    return m.group(1).strip() if m else stripped
 
 
 async def call_json(
@@ -384,13 +399,21 @@ async def call_json(
                 if type(count) is int and count >= 0:
                     info[key] += count
         choice = response["choices"][0]
-        if response.get("_mock") or choice.get("finish_reason") not in ("stop", None):
-            raise ValueError
+        finish_reason = choice.get("finish_reason")
+        if stats is not None:
+            info["last_finish_reason"] = str(finish_reason) if finish_reason is not None else "none"
+        if response.get("_mock") or finish_reason not in ("stop", None):
+            if stats is not None:
+                info["last_parse_error"] = "mock_response" if response.get("_mock") else f"finish_reason_{finish_reason}"
+            raise ValueError("invalid_finish_reason")
+        raw_content = _strip_json_fence(choice["message"]["content"])
         result = json.loads(
-            choice["message"]["content"], object_pairs_hook=_object, parse_constant=_invalid_constant
+            raw_content, object_pairs_hook=_object, parse_constant=_invalid_constant
         )
         if not isinstance(result, dict):
-            raise ValueError
+            if stats is not None:
+                info["last_parse_error"] = "non_dict_root"
+            raise ValueError("non_dict_root")
         assert_no_known_identity(result, effective)
         if scrub(result, effective) != result:
             raise PrivacyBlocked()
@@ -398,4 +421,11 @@ async def call_json(
     except Exception as exc:
         if is_luxian_0609_privacy_block(exc) or isinstance(exc, PrivacyBlocked):
             raise PrivacyBlocked() from None
+        if stats is not None and "last_parse_error" not in info:
+            if isinstance(exc, _DuplicateJsonKeyError):
+                info["last_parse_error"] = "duplicate_json_key"
+            elif isinstance(exc, json.JSONDecodeError):
+                info["last_parse_error"] = "json_decode_error"
+            else:
+                info["last_parse_error"] = "response_parse_error"
         raise ModelFailure() from None

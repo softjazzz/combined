@@ -290,8 +290,16 @@ class JobQueue:
             store.JOB_STATUS_SUCCEEDED,
         )
 
-    def fail(self, lease: Lease, error_code: str) -> bool:
+    def fail(self, lease: Lease, error_code: str, *, diagnostic: dict | None = None) -> bool:
         code = error_code if error_code in _ALLOWED_ERRORS else "generation_failed"
+        if isinstance(diagnostic, dict) and diagnostic:
+            return self._update(
+                lease,
+                "status='failed',error_code=:code,lease_token=NULL,lease_until=NULL,model_active=0,model_waiting=0,"
+                "model_info_json=cast(:diag as jsonb)",
+                {"code": code, "diag": as_json({"failure_diagnostic": diagnostic})},
+                store.JOB_STATUS_FAILED,
+            )
         return self._update(
             lease,
             "status='failed',error_code=:code,lease_token=NULL,lease_until=NULL,model_active=0,model_waiting=0",
