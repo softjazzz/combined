@@ -8,10 +8,15 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any, Mapping, Sequence
 
-from ...material_review import material_review_active
+from ...automatic_material_scope import source_scope, source_scope_can_judge_absence_defect
+from ...material_review import material_review_active, submitted_sample_has_sources
 from .continuity_document import continuity_document_issue
 from ..positive_evidence_admission import document_validity_issue, usable_documents
-from ..basic_timeliness_facts import parse_authoritative_datetime, parse_authoritative_date
+from ..basic_timeliness_facts import (
+    parse_authoritative_date,
+    parse_authoritative_datetime,
+    resolve_document_completion_time_scheme_b,
+)
 from ..source_evidence_reader import authoritative_document_time_value
 from .shared import _clean
 from .transfer_llm_association import TransferAssociationPlan
@@ -377,6 +382,46 @@ def _transfer_window_state(
     return evaluation_horizon_date > (order_time + timedelta(hours=24)).date(), None
 
 
+_VERIFIED_TRANSFER_COVERAGE = frozenset({"complete", "registered_materials_complete"})
+_VERIFIED_TRANSFER_PUBLICATION = frozenset({"verified", "receipt_verified"})
+
+
+def _transfer_missing_sources_coverage_proven(
+    missing_sources: Sequence[str],
+    explicit_override: bool | None = None,
+) -> bool:
+    if explicit_override is not None:
+        return bool(explicit_override)
+    if not material_review_active():
+        return True
+    if not missing_sources:
+        return False
+    if submitted_sample_has_sources(*missing_sources):
+        return True
+    for key in missing_sources:
+        scope = source_scope(key)
+        if not isinstance(scope, Mapping):
+            return False
+        cov = str(scope.get("coverage") or "").strip().lower()
+        pub = str(scope.get("publication") or "").strip().lower()
+        if (
+            not source_scope_can_judge_absence_defect(scope)
+            or cov not in _VERIFIED_TRANSFER_COVERAGE
+            or scope.get("can_judge_clinical_absence") is not True
+            or pub not in _VERIFIED_TRANSFER_PUBLICATION
+        ):
+            return False
+    return True
+
+
+def _transfer_doc_completion_time(row: Mapping[str, Any]) -> datetime | None:
+    """转科文书完成时间（方案 B）：优先 record_time/record_datetime，缺失时用合法有效 submit_datetime。"""
+    if material_review_active():
+        resolution = resolve_document_completion_time_scheme_b(row)
+        return resolution.completion_time
+    return _precise_datetime(authoritative_document_time_value(row))
+
+
 def evaluate_transfer_documentation(
     *,
     rule_id: str,
@@ -391,6 +436,7 @@ def evaluate_transfer_documentation(
     evaluation_horizon_error: str | None = None,
     evaluation_visibility_date: date | None = None,
     skip_department_conflict: bool = False,
+    source_coverage_complete: bool | None = None,
 ) -> TransferDocumentationOutcome:
     """逐次关联转科记录；不同事件不能复用同一份文书。"""
 
@@ -448,20 +494,50 @@ def evaluate_transfer_documentation(
                 evaluation_horizon_datetime=evaluation_horizon_datetime,
                 evaluation_horizon_error=evaluation_horizon_error,
                 evaluation_visibility_date=evaluation_visibility_date,
+                source_coverage_complete=source_coverage_complete,
             )
             consumed.extend(merged_outcome.consumed_rows)
             return outcome(merged_outcome.final_state, merged_outcome.reason_code, merged_outcome.display_facts)
-        # 不同目标或有中间转入记录均保留多次转科；缺时间时不能任意拆分近邻事件。
+        # 不同目标或有中间转入记录均保留多次转科；支持时间严格递增且各文书可唯一归属的多转科（含两入一出）配对。
+        all_records_timed = all(
+            _precise_datetime(authoritative_document_time_value(row)) is not None
+            for row in (*transfer_in_rows, *transfer_out_rows)
+        )
         department_ownership = (
             all(_target_department(order) for _, order in grouped)
-            and all(_precise_datetime(authoritative_document_time_value(row)) is not None
-                    for row in (*transfer_in_rows, *transfer_out_rows))
+            and all_records_timed
             and all(sum(_departments_correspond(row, order) for _, order in grouped) == 1
                     for row in (*transfer_in_rows, *transfer_out_rows))
         )
+        # 两入一出等多次转科场景：即使两次转科间隔 <= 24h，只要存在至少与事件数相等的转入记录、
+        # 转科医嘱间隔 >= 1h（排除数分钟内改签/作废替代医嘱交 LLM 语义关联）、全部文书带精确时间，
+        # 且每份转入文书均有唯一时段归属且不与目标科室冲突，才允许确定性逐次事件配对。
+        chronological_separable = (
+            len(transfer_in_rows) >= len(grouped)
+            and all_records_timed
+            and all(
+                later[0] >= earlier[0] + timedelta(hours=1)
+                for earlier, later in zip(grouped, grouped[1:])
+            )
+            and all(
+                sum(
+                    1
+                    for idx, (start, ord_row) in enumerate(grouped)
+                    if not _departments_conflict(row, ord_row)
+                    and start <= _precise_datetime(authoritative_document_time_value(row))
+                    and (
+                        idx + 1 == len(grouped)
+                        or _precise_datetime(authoritative_document_time_value(row)) < grouped[idx + 1][0]
+                    )
+                ) == 1
+                for row in transfer_in_rows
+            )
+        )
         if len({value for value, _ in grouped}) == len(grouped) and (
             all(later[0] > earlier[0] + timedelta(hours=24)
-                for earlier, later in zip(grouped, grouped[1:])) or department_ownership
+                for earlier, later in zip(grouped, grouped[1:]))
+            or department_ownership
+            or chronological_separable
         ):
             outcomes = []
             out_records_by_event: list[list[Mapping[str, Any]]] = [[] for _ in grouped]
@@ -536,6 +612,7 @@ def evaluate_transfer_documentation(
                     evaluation_horizon_datetime=evaluation_horizon_datetime,
                     evaluation_horizon_error=evaluation_horizon_error,
                     evaluation_visibility_date=evaluation_visibility_date,
+                    source_coverage_complete=source_coverage_complete,
                 ))
             for event_outcome in outcomes:
                 consumed.extend(event_outcome.consumed_rows)
@@ -584,7 +661,11 @@ def evaluate_transfer_documentation(
     consumed.extend(("transfer_out_record", row) for row in selected_out)
     if material_review_active():
         for row in (*selected_in, *selected_out):
-            if issue := continuity_document_issue(row, timing=rule_id == "LX0609-10-02-01"):
+            if issue := continuity_document_issue(
+                row,
+                timing=rule_id == "LX0609-10-02-01",
+                allow_submit_completion_time=True,
+            ):
                 return outcome("data_gap", issue)
     facts = _display_facts(
         rule_id=rule_id,
@@ -612,7 +693,18 @@ def evaluate_transfer_documentation(
                 return outcome(
                     "not_applicable", "evaluation_window_not_mature", facts
                 )
-        if material_review_active():
+        missing_sources = tuple(
+            src_key
+            for src_key, st in (
+                ("transfer_in_record", transfer_in_state),
+                ("transfer_out_record", transfer_out_state),
+            )
+            if st in {"missing", *_NON_CURRENT_TRANSFER_STATES}
+        )
+        if not _transfer_missing_sources_coverage_proven(
+            missing_sources,
+            explicit_override=source_coverage_complete,
+        ):
             return outcome("data_gap", "candidate_scope_incomplete", facts)
         return outcome(
             "non_compliant", "required_document_missing", facts
@@ -633,9 +725,6 @@ def evaluate_transfer_documentation(
         (transfer_out_time - order_time).total_seconds() / 3600,
     )
     compliant = 0 <= intervals[0] <= 24 and -24 <= intervals[1] <= 24
-    if material_review_active() and not compliant:
-        # 只有一份较晚文书，不能确认它就是本次转科的首次记录。
-        return outcome("data_gap", "positive_assertion_not_explicit", facts)
     return outcome(
         "compliant" if compliant else "non_compliant",
         "requirement_within_threshold" if compliant else "threshold_exceeded",

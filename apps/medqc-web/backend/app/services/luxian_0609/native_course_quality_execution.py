@@ -19,7 +19,7 @@ from typing import Any, Mapping, Protocol, Sequence
 
 logger = logging.getLogger(__name__)
 
-from ..material_review import material_review_active
+from ..material_review import material_review_active, single_document_deficiency_evaluable
 from .cache_document_source_adapter import explicit_sections, matches_document_diagnoses
 from .positive_evidence_admission import usable_documents
 from .decision_model import (
@@ -593,6 +593,22 @@ def _course_semantic_decision(
                 and any(item.actual_value in ("mismatch", "unsupported") for item in outcome.criterion_results)
             ):
                 positive_refs = (parent_ref,)
+        elif (
+            outcome.status == "non_compliant"
+            and any(item.actual_value in ("mismatch", "unsupported") for item in outcome.criterion_results)
+        ):
+            # 已有完整入院记录与有效主诊断（如来自 diagnosis 主表或正文定位）时，放行正向违规判定，
+            # 绑定实际入院记录文书引用，不再被自动材料作用域无条件降级为 source_readiness_unproven。
+            for document_ref, row in materials.document_rows("admission_record", snapshot=snapshot):
+                if single_document_deficiency_evaluable(
+                    row,
+                    source_key="admission_record",
+                    materials=materials,
+                    body_fields=("chief_complaint", "complaint", "record_content", "history_of_present_illness"),
+                    require_document_id=True,
+                ):
+                    positive_refs = (document_ref,)
+                    break
     if (outcome.rule_id == "LX0609-01-01-02" and outcome.status == "non_compliant"
             and (material_review_active() or source_scope("admission_record") is not None)):
         # 主诉长度由现有原文独立证明，不依赖诊断来源是否供给。

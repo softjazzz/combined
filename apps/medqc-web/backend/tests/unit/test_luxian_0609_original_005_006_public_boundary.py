@@ -132,6 +132,12 @@ def test_005_006_existing_executor_results_project_once(monkeypatch):
     )
     assert results == [
         {
+            # WP-E 七态业务投影向后兼容字段（底层 status/result_status/is_compliant 保持不变）
+            "business_dimension": "clinical",
+            "business_reason_summary": "合规",
+            "business_status": "compliant",
+            "business_status_code": "S01",
+            "business_status_label": "合规",
             "confidence": 1.0,
             "criterion_results": [],
             "customer_display_facts": {
@@ -153,6 +159,7 @@ def test_005_006_existing_executor_results_project_once(monkeypatch):
                 "source_document_id": "SR-1",
                 "source_type": "senior_course_record",
             }],
+            "data_gap_subcode": None,
             "evidence": "已根据受控证据完成判断。",
             "evidence_items": [],
             "findings": expected_findings[index],
@@ -263,10 +270,11 @@ def test_006_standard_round_preserves_published_fact_shape_without_model(monkeyp
     session = _typed_basic_session(
         {
             "inpat_registration": [{"admission_datetime": "2026-07-15 13:48:49"}],
+            # #07 B：禁止仅凭通用标题“上级医师查房记录”判满足 72h 最高级别查房，需核实副高/主任医师及以上职称。
             "senior_course_record": [{
-                "document_id": "safe-upper-round-ref", "document_title": "上级医师查房记录",
+                "document_id": "safe-upper-round-ref", "document_title": "副主任医师查房记录",
                 "record_time": "2026-07-16 10:30:02",
-                "record_content": "今日上级医师查房，分析病情与治疗计划。",
+                "record_content": "今日张某副主任医师查房，分析病情与治疗计划。",
             }],
         },
         selected_rule_ids=(rule_id,), evaluation_as_of_date="2026-07-20",

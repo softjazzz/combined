@@ -7,7 +7,14 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any, Callable, Mapping
 
-from ..basic_timeliness_facts import CourseRoundRole, classify_course_round_role, extract_admission_anchor, AdmissionAnchorState
+from ..basic_timeliness_facts import (
+    AdmissionAnchorState,
+    CourseRoundRole,
+    classify_course_round_role,
+    extract_admission_anchor,
+    parse_authoritative_datetime as _typed_course_time,
+    resolve_ward_round_time,
+)
 from ..affirmative_applicability_evidence import resolve_affirmative_short_stay_refs
 from ..decision_model import (
     ApplicabilityState,
@@ -22,15 +29,22 @@ from ..evidence_material import (
     build_material_document_refs,
 )
 from ... import daily_material_projection
-from ...material_review import material_review_active
-from ..positive_evidence_admission import usable_documents
+from ...material_review import (
+    material_review_active,
+    observed_nondrug_refs,
+    source_coverage_proven,
+)
+from ..extended_document.shared import has_substantive_course_body_068
+from ..positive_evidence_admission import (
+    has_substantive_clinical_content,
+    usable_documents,
+)
 from ..evidence_snapshot import Luxian0609EvidenceSnapshot
 from ..source_evidence_reader import (
     EVALUATION_HORIZON_SOURCE_KEY,
     authoritative_document_time_value,
 )
 from .shared import authoritative_course_time, row_text
-from ..basic_timeliness_facts import parse_authoritative_datetime as _typed_course_time
 
 
 RULE_007_RECORD_SOURCES = ("daily_course_record", "senior_course_record")
@@ -111,27 +125,72 @@ def _daily_round_content_is_substantive(content: str) -> bool:
     )
 
 
-def _is_round_record(row: Mapping[str, Any], *, source_key: str) -> bool:
-    """排除明确标成其他用途的病程；标题缺失时保留来源表既有语义。"""
+_OTHER_PURPOSE_TITLE_MARKERS = (
+    "会诊记录",
+    "抢救记录",
+    "术前讨论",
+    "术前小结",
+    "手术记录",
+    "出院记录",
+    "死亡记录",
+    "死亡讨论",
+    "入院记录",
+    "阶段小结",
+    "交班记录",
+    "接班记录",
+    "转科记录",
+    "转入记录",
+    "转出记录",
+    "知情同意",
+    "麻醉记录",
+    "输血记录",
+    "首次病程记录",
+)
+_UNPERFORMED_OR_NONCURRENT_BODY_RE = re.compile(
+    r"^(?:"
+    r"(?:计划|拟|预计)明日查房"
+    r"|今日未查房"
+    r"|今日查房未进行"
+    r"|昨日记录\s*[:：]"
+    r"|患者转述\s*[:：]"
+    r"|(?:查房内容\s*[:：]+\s*)?今日查房\s*[:：,，]?\s*(?:未进行|未完成|取消|$)"
+    r"|查房内容\s*[:：]+\s*(?:未进行|未完成|取消|计划|暂缓|昨日查房|明日查房|$)"
+    r")"
+)
 
+
+def _is_round_record(row: Mapping[str, Any], *, source_key: str) -> bool:
+    """#07 B：删除僵硬前缀过滤，承认含实质内容的日常病程与上级医师查房均计入稳定期一般病程；
+    同时排除其他用途文书、明确未执行/非当日模板、空模板及纯签名壳。
+    """
     title = "".join(
         "".join(str(row.get(field) or "").split())
         for field in ("document_title", "title")
     )
-    if not title:
-        return True
-    if source_key == "daily_course_record" and title == "日常病程记录":
-        # 日常病程的固定“查房内容”前缀后可能直接进入术后天数/病情，
-        # 不能只要求出现“今日查房”，否则会漏掉有权威时间的明确查房记录。
-        body = str(row.get("record_content") or row.get("content") or "").strip()
+    if title and any(marker in title for marker in _OTHER_PURPOSE_TITLE_MARKERS):
+        return False
+    # 明确错放于 senior_course_record 且标为日常病程记录时保持来源边界。
+    if source_key == "senior_course_record" and title == "日常病程记录":
+        return False
+    body = str(row.get("record_content") or row.get("content") or "").strip()
+    if body:
+        if _UNPERFORMED_OR_NONCURRENT_BODY_RE.search(body):
+            return False
         current = re.match(r"^(?:查房内容\s*[：:]+\s*)?今日查房\s*[：:,，]\s*(.+)", body)
         if current:
             return _daily_round_content_is_substantive(current.group(1))
         prefixed = _DAILY_ROUND_CONTENT_PREFIX.match(body)
         if prefixed:
             return _daily_round_content_is_substantive(prefixed.group("content"))
-    role = classify_course_round_role(row, source_key=source_key)
-    return "查房" in title and role is not CourseRoundRole.NONE
+        if material_review_active() or "签名" in body:
+            if not has_substantive_course_body_068(row) or not has_substantive_clinical_content(body):
+                return False
+        return True
+    # 缺正文/空正文行保留用于识别存在查房文书（阻止短住院提前判不适用）；
+    # 实际计入合规时间线时由主循环再校验实质正文。
+    if not body:
+        return True
+    return True
 
 
 @dataclass(frozen=True)
@@ -635,6 +694,7 @@ def evaluate_rule_007_typed(
     any_round = False
     missing_time_count = 0
     substantive_record_without_time = False
+    has_submit_only_round_time = False
     for source_key in RULE_007_RECORD_SOURCES:
         observation = observations[source_key]
         assert observation is not None
@@ -700,10 +760,28 @@ def evaluate_rule_007_typed(
             if not _is_round_record(row, source_key=source_key):
                 continue
             any_round = True
-            parsed = _typed_course_time(
-                authoritative_document_time_value(row)
-            )
+            raw_body = str(row.get("record_content") or row.get("content") or "").strip()
+            has_body_key = "record_content" in row or "content" in row
+            if material_review_active() and has_body_key and not raw_body:
+                # 存在无正文查房行：已设置 any_round=True 阻断短住院误判 NA，但不计入有效合规时间点。
+                continue
+            time_res = resolve_ward_round_time(row)
+            if time_res.conflict:
+                document_ref = document_refs_by_row.get(id(row))
+                if document_ref:
+                    refs.add(document_ref)
+                return decision(
+                    applicability=ApplicabilityState.APPLICABLE,
+                    evidence_state=EvidenceState.DATA_GAP,
+                    qc_direction=QcDirection.UNKNOWN,
+                    reason_code="authoritative_time_conflict",
+                    refs=refs,
+                    confidence=None,
+                )
+            parsed = time_res.event_time
             if parsed is not None:
+                if time_res.is_submit_fallback:
+                    has_submit_only_round_time = True
                 document_ref = document_refs_by_row.get(id(row))
                 if document_ref:
                     record_refs_by_time.setdefault(parsed, set()).add(document_ref)
@@ -735,16 +813,57 @@ def evaluate_rule_007_typed(
         for document_refs in bounded_record_refs_by_time.values()
         for document_ref in document_refs
     )
-    # 住院区间与查房候选只读一次。未到 72 小时可独立判断，不能借空医嘱认定患者病情稳定。
-    from ...material_review import sample_course_candidates_read, sample_named_orders
-    # 仅核对已见查房之间的间隔。空医嘱、未识别医嘱、缺时或没有查房候选均不放行。
+    # 解除 PDF 独占锁（#07 B）：允许已观测到有效非病危/病重医嘱（含 CDM 自动取材）或已证覆盖时放行判定，
+    # 仍严守空医嘱表且未证覆盖时不得推定稳定（未到 72h 短住院可独立排不适用）。
+    from ... import case_material_snapshot as case_material
+    from ...material_review import _identifiable_rows, sample_course_candidates_read, sample_named_orders
+    observed_nondrug = bool(observed_nondrug_refs(snapshot, materials)) or bool(sample_named_orders())
+    if not observed_nondrug and materials.has_source("inpat_nondrug_order"):
+        try:
+            nd_rows = materials.rows("inpat_nondrug_order")
+            if nd_rows and (unstable_scope or {}).get("status") not in {
+                "table_missing", "columns_missing", "unavailable", "error",
+            }:
+                observed_nondrug = True
+        except Exception:
+            pass
+    if not observed_nondrug and material_review_active():
+        # CDM 自动取材下，02-01-03 仅注册了派生源 inpat_nondrug_order.unstable_order；
+        # 若冻结病例快照中 inpat_nondrug_order 状态健康且包含可识别的有效非病危/病重医嘱，
+        # 说明已实际读到本次有效医嘱，允许进入正向合规判断（严禁空医嘱表放行）。
+        current_state = case_material.current()
+        if isinstance(current_state, Mapping):
+            auto_sources = (current_state.get("automatic_material") or {}).get("sources") or {}
+            nd_scope = auto_sources.get("inpat_nondrug_order") if isinstance(auto_sources, Mapping) else None
+            nd_rows = (current_state.get("tables") or {}).get("inpat_nondrug_order")
+            if (
+                isinstance(nd_rows, (list, tuple))
+                and nd_rows
+                and (nd_scope is None or nd_scope.get("status") in {"available", "rows_present"})
+                and _identifiable_rows("inpat_nondrug_order", nd_rows)
+            ):
+                observed_nondrug = True
+    unstable_absence_proven = (
+        (unstable_scope is not None and unstable_scope.get("can_judge_clinical_absence") is True)
+        or source_coverage_proven(materials, "inpat_nondrug_order")
+    )
+    unstable_scope_unhealthy = (
+        unstable_scope is not None
+        and unstable_scope.get("status") in {"table_missing", "columns_missing", "unavailable", "error"}
+    )
     scoped_intervals = (
         len(ordered_times) >= 2 and not missing_time_count
         and sample_course_candidates_read(materials, RULE_007_RECORD_SOURCES)
         and bool(sample_named_orders())
     )
-    if (material_review_active() and not scoped_intervals) or (
-        unstable_scope is not None and unstable_scope.get("can_judge_clinical_absence") is not True
+    can_evaluate_positive = (
+        not unstable_scope_unhealthy
+        and (unstable_absence_proven or observed_nondrug)
+    )
+    if (material_review_active() and not scoped_intervals and not can_evaluate_positive) or (
+        not material_review_active()
+        and unstable_scope is not None
+        and unstable_scope.get("can_judge_clinical_absence") is not True
     ):
         if not any_round and (unstable_scope or {}).get("status") not in {"table_missing", "columns_missing"}:
             short_refs = resolve_affirmative_short_stay_refs(
@@ -767,7 +886,10 @@ def evaluate_rule_007_typed(
             refs=refs, confidence=None,
         )
 
-    complete_records = all(materials.permits_absence(key) for key in RULE_007_RECORD_SOURCES)
+    complete_records = (
+        (not material_review_active() and all(materials.permits_absence(key) for key in RULE_007_RECORD_SOURCES))
+        or source_coverage_proven(materials, *RULE_007_RECORD_SOURCES)
+    )
 
     def missing_scope_decision():
         return decision(applicability=ApplicabilityState.APPLICABLE,
@@ -891,6 +1013,16 @@ def evaluate_rule_007_typed(
         and (tail_time_ambiguous or same_day_horizon_candidate)
         and not interval_over_72h
     ):
+        return decision(
+            applicability=ApplicabilityState.APPLICABLE,
+            evidence_state=EvidenceState.DATA_GAP,
+            qc_direction=QcDirection.UNKNOWN,
+            reason_code="authoritative_time_missing",
+            refs=refs,
+            confidence=None,
+        )
+    if interval_over_72h and has_submit_only_round_time:
+        # 严守红线：绝不因 submit_datetime 晚提交而判查房间隔超 72h 违规。
         return decision(
             applicability=ApplicabilityState.APPLICABLE,
             evidence_state=EvidenceState.DATA_GAP,

@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
-from app.services.material_review import material_review_active, observed_nondrug_refs, reviewing_material
+from app.services.material_review import (
+    material_review_active,
+    observed_nondrug_refs,
+    reviewing_material,
+    source_coverage_proven,
+)
 from .course_row_material import usable_course_records
+from .extended_document.shared import has_substantive_course_body_068
 from .affirmative_applicability_evidence import (
     affirmative_row_validity_issue,
     has_conflicting_duplicate_identity,
@@ -29,12 +35,16 @@ from .basic_timeliness_facts import (
     DocumentEvent,
     associate_timeliness_event,
     classify_course_round_role,
+    classify_course_round_role_detail,
     extract_admission_anchor,
     extract_document_events,
     extract_rescue_events,
     is_generic_upper_physician_round,
     parse_authoritative_datetime,
     resolve_admission_record_completion_time,
+    resolve_document_completion_time_scheme_b,
+    resolve_ward_round_time,
+    submit_datetime_revision_risk_issue,
 )
 from .basic_timeliness_customer_projection import (
     safe_basic_timeliness_customer_display_facts,
@@ -991,7 +1001,14 @@ def _typed_basic_decisions(
     ) -> str:
         if not reviewing_material(rule):
             return ""
-        if any(document_time_basis(row) == "submit" for _, _, row in events):
+        # 方案 B 文书完成类规则（01-01-01 / 01-02-01）：优先 record_time/record_datetime，
+        # 缺失时采用有效 submit_datetime 对称判定合规与超时；严格排除修订覆写、撤回重提、错误版本与时间冲突。
+        if rule in {"LX0609-01-01-01", "LX0609-01-02-01"}:
+            for _, _, row in events:
+                resolution = resolve_document_completion_time_scheme_b(row)
+                if resolution.issue:
+                    return resolution.issue
+        elif any(document_time_basis(row) == "submit" for _, _, row in events):
             return "document_completion_time_missing"
         # 冻结行的内部摘要不能代替保存后可定位的具体文书。
         counts = count_source_business_identities((source, row) for row in rows(source))
@@ -1096,7 +1113,7 @@ def _typed_basic_decisions(
                     anchor=anchor,
                     threshold=timedelta(hours=8),
                 )
-                if reviewing_material(rule_id):
+                if reviewing_material(rule_id) and not source_coverage_proven(materials, "first_course_record"):
                     missing_decision = missing_decision or gap(rule_id, "source_empty")
                 decisions.append(
                     missing_decision
@@ -1104,6 +1121,13 @@ def _typed_basic_decisions(
                         rule_id,
                         QcDirection.DEFECT,
                         "required_document_missing",
+                        sources=(
+                            consumed_timeliness_sources(
+                                rule_id, anchor_source, "first_course_record",
+                            )
+                            if reviewing_material(rule_id)
+                            else None
+                        ),
                     )
                 )
                 if missing_decision is None:
@@ -1121,13 +1145,28 @@ def _typed_basic_decisions(
                 continue
             complete_events: list[tuple[datetime, str | None, Mapping[str, Any]]] = []
             incomplete = False
+            submit_risk_issue = ""
             for event in first_courses:
                 row = event.row
-                record_time = event.observed_time
                 substantive = any(
                     _is_substantive_first_course_text(row.get(field))
                     for field in _FIRST_COURSE_BODY_FIELDS
+                ) and (
+                    not material_review_active()
+                    or not str(row.get("record_content") or "").strip()
+                    or has_substantive_course_body_068(row)
                 )
+                if material_review_active():
+                    resolution = resolve_document_completion_time_scheme_b(row)
+                    if resolution.issue == "authoritative_time_conflict":
+                        first_conflict = first_conflict or row
+                        continue
+                    if resolution.issue == "document_completion_time_missing":
+                        submit_risk_issue = submit_risk_issue or resolution.issue
+                        continue
+                    record_time = resolution.completion_time
+                else:
+                    record_time = event.observed_time
                 if record_time is None or not substantive:
                     incomplete = True
                 else:
@@ -1180,6 +1219,8 @@ def _typed_basic_decisions(
                 )
             elif first_conflict is not None:
                 decisions.append(clock_conflict(rule_id, "first_course_record", first_conflict))
+            elif submit_risk_issue and not complete_events:
+                decisions.append(gap(rule_id, submit_risk_issue))
             elif incomplete:
                 decisions.append(gap(rule_id, "required_field_missing"))
             elif any(item[0] < anchor for item in complete_events):
@@ -1572,7 +1613,7 @@ def _typed_basic_decisions(
                     # 行已存在但实质正文未供给，不能据此断言临床没有入院记录。
                     decisions.append(gap(rule_id, "required_field_missing"))
                     continue
-                if reviewing_material(rule_id):
+                if reviewing_material(rule_id) and not source_coverage_proven(materials, "admission_record"):
                     decisions.append(gap(rule_id, "source_empty"))
                     continue
                 decision = conclusive(
@@ -1612,22 +1653,53 @@ def _typed_basic_decisions(
             ):
                 decisions.append(anchor_gap or gap(rule_id, "authoritative_time_missing"))
                 continue
+            adm_submit_risk_issue = ""
+            adm_time_conflict_row: Mapping[str, Any] | None = None
+            filtered_admission_events: list[tuple[datetime, str | None, Mapping[str, Any]]] = []
+            for observed_time, doc_id, row in admission_record_events:
+                if material_review_active():
+                    resolution = resolve_document_completion_time_scheme_b(
+                        row, allow_body_record_time=False,
+                    )
+                    if resolution.issue == "authoritative_time_conflict":
+                        adm_time_conflict_row = adm_time_conflict_row or row
+                        continue
+                    if resolution.issue == "document_completion_time_missing":
+                        # 若后期修订刷新了 submit_datetime，先尝试采信合法正文初始落款时间；
+                        # 若无法还原初始落款则严格排除修订覆写风险。
+                        resolved_from_body = resolve_admission_record_completion_time(
+                            row,
+                            structured_time=observed_time,
+                            anchor_time=anchor,
+                            anchor_date=anchor_date,
+                        )
+                        if resolved_from_body is not None and resolved_from_body < observed_time:
+                            filtered_admission_events.append((resolved_from_body, doc_id, row))
+                        else:
+                            adm_submit_risk_issue = adm_submit_risk_issue or resolution.issue
+                        continue
+                    effective_time = resolution.completion_time or observed_time
+                else:
+                    effective_time = observed_time
+                resolved_time = (
+                    resolve_admission_record_completion_time(
+                        row,
+                        structured_time=effective_time,
+                        anchor_time=anchor,
+                        anchor_date=anchor_date,
+                    )
+                    or effective_time
+                )
+                filtered_admission_events.append((resolved_time, doc_id, row))
+            if not filtered_admission_events:
+                if adm_time_conflict_row is not None:
+                    decisions.append(clock_conflict(rule_id, "admission_record", adm_time_conflict_row))
+                else:
+                    decisions.append(gap(rule_id, adm_submit_risk_issue or "authoritative_time_missing"))
+                continue
             resolved_admission_events = tuple(
                 sorted(
-                    (
-                        (
-                            resolve_admission_record_completion_time(
-                                row,
-                                structured_time=observed_time,
-                                anchor_time=anchor,
-                                anchor_date=anchor_date,
-                            )
-                            or observed_time,
-                            doc_id,
-                            row,
-                        )
-                        for observed_time, doc_id, row in admission_record_events
-                    ),
+                    filtered_admission_events,
                     key=lambda item: (item[0], item[1] or ""),
                 )
             )
@@ -1777,9 +1849,11 @@ def _typed_basic_decisions(
         course_issue = source_issue(source_keys)
         # 未见早期查房不等于未查房。已见及时查房可独立证实，判断缺失时才需要排除遗漏。
         from ..material_review import sample_course_candidates_read
-        missing_round_unproven = material_review_active() or not all(
-            materials.permits_absence(key) for key in source_keys
+        proven_course_coverage = (
+            (not material_review_active() and all(materials.permits_absence(key) for key in source_keys))
+            or source_coverage_proven(materials, *source_keys)
         )
+        missing_round_unproven = not proven_course_coverage
         round_issue = ""
         try:
             course_events = []
@@ -1806,7 +1880,9 @@ def _typed_basic_decisions(
                 }
             return role is CourseRoundRole.SENIOR
 
-        qualifying_events: list[tuple[datetime, str | None, str, Mapping[str, Any]]] = []
+        # 元组结构：(event_time, document_id, source_key, row, is_submit_fallback)
+        qualifying_events: list[tuple[datetime, str | None, str, Mapping[str, Any], bool]] = []
+        generic_upper_without_title_rows: list[tuple[str, Mapping[str, Any]]] = []
         round_conflict = None
         qualifying_missing_time = False
         ambiguous_round = False
@@ -1814,20 +1890,30 @@ def _typed_basic_decisions(
         threshold = timedelta(hours=48 if rule_id == "LX0609-02-01-01" else 72)
         inconsistent_record = False
         for source_key, event in course_events:
-            event_time = event.observed_time
+            # 纯签名/空模板无效（有正文但仅为标题+签名壳时直接排除，记入 round_issue）
+            raw_body = str(event.row.get("record_content") or event.row.get("content") or "").strip()
+            if raw_body and not has_substantive_course_body_068(event.row):
+                round_issue = round_issue or "required_field_missing"
+                continue
+            time_res = resolve_ward_round_time(event.row)
+            if time_res.conflict:
+                round_conflict = (source_key, event.row)
+                continue
+            event_time = time_res.event_time
             if document_validity_issue(event.row) or not within_frozen_horizon(event_time):
                 inconsistent_record = True
                 continue
             if anchor is not None and event_time is not None and event_time < anchor:
                 inconsistent_record = True
-            role = classify_course_round_role(event.row, source_key=source_key)
-            # 客户确认：标准上级医师查房文书已能证明本次查房身份，
-            # 006 不再要求正文额外提供姓名和具体职称。
-            customer_upper_round = (
-                rule_id == "LX0609-02-01-02"
-                and is_generic_upper_physician_round(event.row, source_key=source_key)
-            )
-            if qualifies(role) or customer_upper_round:
+            role_detail = classify_course_round_role_detail(event.row, source_key=source_key)
+            role = role_detail.role
+            # #07 B：严禁仅凭通用标题“上级医师查房记录”直接判满足 02-01-02（72h 副高/主任医师及以上查房）！
+            # 通用“上级医师查房记录”缺少具体副高/主任职称依据时，仅可计入 02-01-01（48h 主治及以上），
+            # 在 02-01-02 中单列为缺少查房医师职称依据（data_gap: required_field_missing）。
+            if rule_id == "LX0609-02-01-02" and role_detail.is_generic_upper_without_title:
+                generic_upper_without_title_rows.append((source_key, event.row))
+                continue
+            if qualifies(role):
                 if material_review_active() and _document_completion_clock(event.row)[1]:
                     round_conflict = (source_key, event.row)
                     continue
@@ -1836,7 +1922,7 @@ def _typed_basic_decisions(
                     qualifying_missing_time = True
                 else:
                     qualifying_events.append(
-                        (parsed, event.document_id, source_key, event.row)
+                        (parsed, event.document_id, source_key, event.row, time_res.is_submit_fallback)
                     )
             elif role is CourseRoundRole.AMBIGUOUS:
                 ambiguous_round = True
@@ -1867,7 +1953,7 @@ def _typed_basic_decisions(
                 for value in qualifying_times
             )
         if "within" in elapsed_states:
-            observed, source_document_id, selected_source_key, selected_row = min(
+            observed, source_document_id, selected_source_key, selected_row, _is_submit = min(
                 (
                     event
                     for event, state in zip(qualifying_events, elapsed_states)
@@ -1917,6 +2003,12 @@ def _typed_basic_decisions(
             decisions.append(gap(rule_id, reason, technical=technical))
         elif round_conflict is not None:
             decisions.append(clock_conflict(rule_id, *round_conflict))
+        elif rule_id == "LX0609-02-01-02" and generic_upper_without_title_rows:
+            # #07 B：存在通用“上级医师查房记录”但无法核实副高/主任医师及以上职称 -> 数据不足（缺少查房医师职称依据）
+            pending = gap(rule_id, "required_field_missing")
+            for src, row in generic_upper_without_title_rows:
+                pending = attach_selected_row(pending, source_key=src, row=row)
+            decisions.append(pending)
         elif round_issue and not qualifying_events:
             decisions.append(gap(rule_id, round_issue))
         elif missing_round_unproven and not (
@@ -1949,7 +2041,7 @@ def _typed_basic_decisions(
                 elif material_review_active():
                     # 只看见较晚查房或未见符合级别的记录，不能反推首次查房时间。
                     pending = gap(rule_id, "positive_assertion_not_explicit")
-                    for _, _, source, row in qualifying_events:
+                    for _, _, source, row, _is_sub in qualifying_events:
                         pending = attach_selected_row(pending, source_key=source, row=row)
                     decisions.append(pending)
                 else:
@@ -1979,12 +2071,21 @@ def _typed_basic_decisions(
         elif ambiguous_before_deadline:
             decisions.append(gap(rule_id, "required_field_missing"))
         elif elapsed_states:
-            observed, source_document_id, selected_source_key, selected_row = min(
-                (
-                    event
-                    for event, state in zip(qualifying_events, elapsed_states)
-                    if state == "over"
-                ),
+            late_candidates = [
+                event
+                for event, state in zip(qualifying_events, elapsed_states)
+                if state == "over"
+            ]
+            # 严守红线（#07 B / 第六节）：实际查房时刻绝对不得用 submit_datetime > deadline 判查房超时！
+            if any(event[4] for event in late_candidates):
+                pending = gap(rule_id, "authoritative_time_missing")
+                for _, _, src, row, is_sub in late_candidates:
+                    if is_sub:
+                        pending = attach_selected_row(pending, source_key=src, row=row)
+                decisions.append(pending)
+                continue
+            observed, source_document_id, selected_source_key, selected_row, _is_submit = min(
+                late_candidates,
                 key=lambda item: item[0],
             )
             decision = attach_selected_row(

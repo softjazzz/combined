@@ -15,9 +15,18 @@ from ..llm_prompt_privacy import (
 )
 from ..structured_output import structured_output_kwargs, supports_strict_json_schema
 from ..course_row_material import course_row_has_material, usable_course_records
-from ...material_review import material_review_active, observed_nondrug_refs
+from ...material_review import (
+    material_review_active,
+    observed_nondrug_refs,
+    source_coverage_proven,
+)
+from ..extended_document.shared import has_substantive_course_body_068
 from ..positive_evidence_admission import usable_documents
-from ..basic_timeliness_facts import parse_authoritative_datetime, parse_authoritative_date
+from ..basic_timeliness_facts import (
+    parse_authoritative_date,
+    parse_authoritative_datetime,
+    resolve_ward_round_time,
+)
 from ..decision_model import (
     ApplicabilityState,
     EvidenceState,
@@ -685,6 +694,7 @@ def _rule_008_009_decision(
 
     timed_record_points: list[tuple[date, str]] = []
     course_issue = ""
+    has_submit_only_course_time = False
     for source_key in _RULE_007_RECORD_SOURCES:
         observation = observations[source_key]
         assert observation is not None
@@ -753,8 +763,23 @@ def _rule_008_009_decision(
             )
         for row in rows:
             document_ref = course_document_refs.get(id(row))
-            parsed_date = natural_date(
-                authoritative_document_time_value(row)
+            time_res = resolve_ward_round_time(row)
+            if time_res.conflict:
+                if document_ref:
+                    refs.add(document_ref)
+                return decision(
+                    applicability=ApplicabilityState.APPLICABLE,
+                    evidence_state=EvidenceState.DATA_GAP,
+                    qc_direction=QcDirection.UNKNOWN,
+                    reason_code="authoritative_time_conflict",
+                    refs=refs,
+                    confidence=None,
+                )
+            resolved_clock = time_res.event_time
+            parsed_date = (
+                resolved_clock.date()
+                if resolved_clock is not None
+                else natural_date(authoritative_document_time_value(row))
             )
             if parsed_date is None:
                 # 无正文、签名、标题或JSON的无时间行不构成待定病程。
@@ -770,8 +795,10 @@ def _rule_008_009_decision(
                     refs=refs,
                     confidence=None,
                 )
+            if time_res.is_submit_fallback:
+                has_submit_only_course_time = True
             if rule_id == "LX0609-02-01-05" or (material_review_active() and horizon_time is not None):
-                clock = parse_authoritative_datetime(authoritative_document_time_value(row))
+                clock = resolved_clock or parse_authoritative_datetime(authoritative_document_time_value(row))
                 if clock is None and course_row_has_material(row):
                     if document_ref:
                         refs.add(document_ref)
@@ -783,18 +810,22 @@ def _rule_008_009_decision(
                 # 每日频次沿用自然日覆盖；精确终点之后的记录不能倒填已结束窗口。
                 if clock is not None and horizon_time is not None and clock > horizon_time:
                     continue
-            # 008与009都必须有实际正文，时间戳/模板壳不能证明已写病程。
-            if _date_in_active_intervals(parsed_date, active_intervals) and (
-                bool(_rule_009_substantive_text(row))
-            ):
+            # 008与009都必须有实际正文，时间戳/纯签名/模板壳不能证明已写病程。
+            raw_body = str(row.get("record_content") or row.get("content") or "")
+            substantive_body = bool(_rule_009_substantive_text(row)) and (
+                has_substantive_course_body_068(row)
+                if (material_review_active() or "签名" in raw_body)
+                else True
+            )
+            if _date_in_active_intervals(parsed_date, active_intervals) and substantive_body:
                 if document_ref:
                     timed_record_points.append((parsed_date, document_ref))
 
-    # 日常病程与查房记录共同补足病程。只见前后两条，不能断言中间未记录。
+    # 日常病程与查房记录共同补足病程。支持 PDF 登记提交样本 OR CDM 合法已验证覆盖。
     from ...material_review import sample_course_candidates_read
     complete_records = (
         not material_review_active() and all(materials.permits_absence(key) for key in _RULE_007_RECORD_SOURCES)
-    ) or (
+    ) or source_coverage_proven(materials, *_RULE_007_RECORD_SOURCES) or (
         rule_id == "LX0609-02-01-04" and not course_issue and bool(timed_record_points)
         and sample_course_candidates_read(materials, _RULE_007_RECORD_SOURCES)
     )
@@ -836,6 +867,16 @@ def _rule_008_009_decision(
             )
         exceeded_interval = next(iter(interval_candidates), None)
         interval_exceeded = exceeded_interval is not None
+        if interval_exceeded and has_submit_only_course_time:
+            # 严守红线：绝不因 submit_datetime 晚提交误判病重查房间隔违规。
+            return decision(
+                applicability=ApplicabilityState.APPLICABLE,
+                evidence_state=EvidenceState.DATA_GAP,
+                qc_direction=QcDirection.UNKNOWN,
+                reason_code="authoritative_time_missing",
+                refs=refs,
+                confidence=None,
+            )
         if interval_exceeded and not complete_records:
             return decision(applicability=ApplicabilityState.APPLICABLE,
                             evidence_state=EvidenceState.DATA_GAP, qc_direction=QcDirection.UNKNOWN,
@@ -912,6 +953,16 @@ def _rule_008_009_decision(
     pending_dates.difference_update(expected_dates)
     expected_dates.update(pending_dates.intersection(timed_record_dates))
     missing_dates = tuple(sorted(expected_dates.difference(timed_record_dates)))
+    if missing_dates and has_submit_only_course_time:
+        # 严守红线：绝不因 submit_datetime 晚提交误判病危当日查房缺失违规。
+        return decision(
+            applicability=ApplicabilityState.APPLICABLE,
+            evidence_state=EvidenceState.DATA_GAP,
+            qc_direction=QcDirection.UNKNOWN,
+            reason_code="authoritative_time_missing",
+            refs=refs,
+            confidence=None,
+        )
     if missing_dates and not complete_records:
         return decision(applicability=ApplicabilityState.APPLICABLE,
                         evidence_state=EvidenceState.DATA_GAP, qc_direction=QcDirection.UNKNOWN,

@@ -16,7 +16,10 @@ from ..positive_evidence_admission import (
     has_unique_business_identity,
     is_discharge_course_empty_or_template_shell,
 )
-from ..basic_timeliness_facts import parse_authoritative_datetime
+from ..basic_timeliness_facts import (
+    parse_authoritative_datetime,
+    resolve_document_completion_time_scheme_b,
+)
 
 
 @dataclass(frozen=True)
@@ -77,25 +80,17 @@ def _body_record_times(row: Mapping[str, Any]) -> set[datetime]:
 def _completion_times(
     rows: Sequence[Mapping[str, Any]], *, observed: bool,
 ) -> tuple[list[datetime], str]:
-    """同一份文书的记录时间必须一致。提交或修订时间不能替代记录时间。"""
+    """方案 B 文书完成时间：优先 record_time/record_datetime -> 正文记录时间 -> 有效 submit_datetime。"""
     times = []
     for row in rows:
         if observed:
-            values = {
-                parse_authoritative_datetime(row[key]) for key in ("record_time", "record_datetime")
-                if row.get(key) is not None and str(row[key]).strip()
-            }
-            if not values:
-                body_values = _body_record_times(row)
-                if len(body_values) > 1:
-                    return [], "authoritative_time_conflict"
-                if body_values:
-                    values = body_values
-            if not values or None in values:
-                return [], "authoritative_time_missing"
-            if len(values) > 1:
-                return [], "authoritative_time_conflict"
-            times.append(values.pop())
+            resolution = resolve_document_completion_time_scheme_b(
+                row,
+                allow_body_record_time=True,
+            )
+            if resolution.issue or resolution.completion_time is None:
+                return [], resolution.issue or "authoritative_time_missing"
+            times.append(resolution.completion_time)
         else:
             # 兼容历史非材料入口的提交时间回退。
             value = _discharge_record_completion_time(row)

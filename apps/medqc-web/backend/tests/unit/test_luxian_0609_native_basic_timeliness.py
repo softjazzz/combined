@@ -2784,8 +2784,10 @@ def test_005_006_accept_customer_standard_upper_physician_round_without_rank_rep
         execution, session, rule_id="LX0609-02-01-01", source_key="senior_course_record",
         document_id="safe-upper-round-ref",
     )
-    # 客户确认：标准上级医师查房文书直接作为006的查房证据。
-    assert reduced[1].final_state is CustomerFinalState.COMPLIANT
+    # #07 B（MEDQC-611 确认口径）：通用“上级医师查房记录”缺少副高/主任医师及以上职称依据，
+    # 02-01-01（48h 主治及以上）可合规，02-01-02（72h 最高级别）必须输出数据不足（缺少查房医师职称依据）。
+    assert reduced[1].final_state is CustomerFinalState.DATA_GAP
+    assert reduced[1].reason_code == "required_field_missing"
 
 
 @pytest.mark.unit
@@ -2821,11 +2823,9 @@ def test_005_accepts_senior_course_source_without_redundant_document_title():
         execution, session, rule_id="LX0609-02-01-01", source_key="senior_course_record",
         document_id="upper-round-without-title",
     )
-    assert reduced[1].final_state is CustomerFinalState.COMPLIANT
-
-
-@pytest.mark.unit
-def test_006_explicit_senior_round_remains_zero_llm_call():
+    # #07 B：无标题且无副高/主任职称依据的 senior_course_record 不得直接判 02-01-02 合规。
+    assert reduced[1].final_state is CustomerFinalState.DATA_GAP
+    assert reduced[1].reason_code == "required_field_missing"
     class _LLM:
         async def generate(self, _prompt: str) -> dict:
             raise AssertionError("结构化职称已明确时不应调用模型")
@@ -2964,9 +2964,10 @@ def test_006_recognizes_explicit_senior_round_role_from_customer_record_body():
     ("daily_course_record", "上级医师查房记录", "拟请相关专科主任医师会诊。"),
 ])
 def test_006_customer_upper_round_identity_requires_no_name_title_or_model(source_key, title, body):
+    """#07 B：通用标题“上级医师查房记录”缺少副高/主任医师及以上资质依据时，02-01-02 严禁直接判合规，必须输出数据不足。"""
     class NoModel:
         async def generate(self, *args, **kwargs):
-            raise AssertionError("标准上级医师查房不应再次抽取职称")
+            raise AssertionError("确定性职称缺口判定不应调用未注册模型")
 
     selected = ("LX0609-02-01-02",)
     session = _typed_basic_session({
@@ -2982,10 +2983,8 @@ def test_006_customer_upper_round_identity_requires_no_name_title_or_model(sourc
     )
     assert not hasattr(execution, "__await__")
     assert getattr(execution, "llm_call_count", 0) == 0
-    assert execution.decisions[0].qc_direction is QcDirection.SATISFIED
-    facts = dict(execution.customer_display_facts)[selected[0]]
-    assert facts["source_label"] == "上级医师首次查房记录"
-    assert facts["elapsed_hours"] == 20.69
+    assert execution.decisions[0].evidence_state.value == "data_gap"
+    assert execution.decisions[0].reason_code == "required_field_missing"
     _assert_selected_document_ref(execution, session, rule_id=selected[0],
                                   source_key=source_key, document_id="safe-upper-round-ref")
 
@@ -2997,11 +2996,12 @@ def test_006_customer_upper_round_identity_requires_no_name_title_or_model(sourc
     (None, "authoritative_time_missing"),
 ])
 def test_006_customer_upper_round_keeps_72_hour_and_authoritative_time_checks(record_time, reason):
+    """#07 B：核实为副高/主任医师查房后，严格保留 72 小时精确界线与权威时间缺失校验。"""
     selected = ("LX0609-02-01-02",)
     session = _typed_basic_session({
         "inpat_registration": [{"admission_datetime": "2026-07-15 13:48:49"}],
         "admission_record": [], "daily_course_record": [],
-        "senior_course_record": [{"document_title": "上级医师查房记录", "record_time": record_time}],
+        "senior_course_record": [{"document_title": "副主任医师查房记录", "record_time": record_time}],
     }, selected_rule_ids=selected, evaluation_as_of_date="2026-07-20")
     execution, reduced = _reduce_typed_basic(session, selected)
     assert not hasattr(execution, "__await__")

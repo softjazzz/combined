@@ -145,7 +145,8 @@ def test_source_registry_declares_all_parity_sources_independently() -> None:
     assert "postsurg_firstcourse_record" in declared_019
     assert "surgery_application" in declared_019
     assert "anesthesia_record" in declared_019
-    assert "senior_course_record" not in declared_019
+    # CHG-B03（MEDQC-611）：06-02-02 正式纳入 senior_course_record 以读取上级查房记录中的病理取材/送检说明。
+    assert "senior_course_record" in declared_019
     assert "surgery_master" not in declared_019
 
     for rule_id in ("LX0609-06-04-01", "LX0609-06-04-02"):
