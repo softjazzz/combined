@@ -1109,15 +1109,16 @@ def test_invalid_sources_still_rejected_and_safety_limit_caps_at_50(ai_case_rows
 
 @pytest.mark.asyncio
 async def test_cache_version_bump_invalidates_legacy_pre_fix_cache_entries(ai_case_rows, tmp_path):
-    """WARD-ROUND-FINAL-01-R2：递增 AI_BRIEFING_CACHE_VERSION 至 post-v3 隔离旧版与 post-v2 缓存，且不改动 API schema_version。"""
-    assert AI_BRIEFING_CACHE_VERSION == "post-v3"
+    """WARD-ROUND-V15：递增 AI_BRIEFING_CACHE_VERSION 至 post-v4 隔离旧版及 post-v2/v3 缓存，且不改动 API schema_version。"""
+    assert AI_BRIEFING_CACHE_VERSION == "post-v4"
     ctx = _ctx()
     cache = PatientPanoramaCache(cache_dir=tmp_path)
 
-    # 预埋不带缓存版本以及 post-v2 两个旧版缓存（当前 ai_case_rows 为重症专科 -> resolved_mode="deep"）
+    # 预埋不带缓存版本以及 post-v2 / post-v3 旧版缓存（当前 ai_case_rows 为重症专科 -> resolved_mode="deep"）
     for old_schema in (
         f"{AI_BRIEFING_SCHEMA_VERSION}|{AI_BRIEFING_PROMPT_VERSION}|deep",
         f"{AI_BRIEFING_SCHEMA_VERSION}|{AI_BRIEFING_PROMPT_VERSION}|post-v2|deep",
+        f"{AI_BRIEFING_SCHEMA_VERSION}|{AI_BRIEFING_PROMPT_VERSION}|post-v3|deep",
     ):
         old_key = build_panorama_cache_key(
             schema_version=old_schema,
@@ -1168,7 +1169,7 @@ async def test_cache_version_bump_invalidates_legacy_pre_fix_cache_entries(ai_ca
     second = await generate_ai_briefing(
         ctx,
         cache,
-        lambda: pytest.fail("命中新版 post-v3 缓存后不应再次调用模型"),
+        lambda: pytest.fail("命中新版 post-v4 缓存后不应再次调用模型"),
     )
     assert second["status"] == "ready"
     assert second["cache_hit"] is True
@@ -1275,3 +1276,111 @@ def test_multiple_critical_events_preserve_relative_order_and_mix_cited_with_unc
     # 引用编号随排序结果从首位危急项开始分配
     assert problems[0]["citation_indices"] == [1]
     assert verified["citations"][0]["source_id"] == "C1"
+
+
+def test_ward_round_unified_clinical_lab_trends_three_layers_and_safety_guards(ai_case_rows):
+    """WARD-ROUND-V15 阶段1：查房要点检验趋势统一接入 clinical_lab_trends，保护 L→正常、同名异单位/异标本不合并及不等号禁算差值。"""
+    ai_case_rows["labtest_item_report"] = [
+        # 1. HGB 由偏低恢复正常（L -> N）：不得标为加重
+        dict(
+            institute_id="H", patient_id="P", visit_id="V",
+            document_id="lab-hgb-1", item_name="血红蛋白", item_code="HGB",
+            result="90", unit="g/L", reference_range="115-150", abnormal_indicator="L",
+            specimen="全血", report_datetime="2026-04-02T07:00:00",
+        ),
+        dict(
+            institute_id="H", patient_id="P", visit_id="V",
+            document_id="lab-hgb-2", item_name="血红蛋白", item_code="HGB",
+            result="125", unit="g/L", reference_range="115-150", abnormal_indicator="N",
+            specimen="全血", report_datetime="2026-04-03T06:00:00",
+        ),
+        # 2. 同名异单位（mg/L vs ug/L）：严禁合并，且产出 unmerged_notes
+        dict(
+            institute_id="H", patient_id="P", visit_id="V",
+            document_id="lab-crp-1", item_name="C反应蛋白", item_code="CRP",
+            result="12", unit="mg/L", reference_range="0-10", abnormal_indicator="H",
+            specimen="血清", report_datetime="2026-04-02T07:00:00",
+        ),
+        dict(
+            institute_id="H", patient_id="P", visit_id="V",
+            document_id="lab-crp-2", item_name="C反应蛋白", item_code="CRP",
+            result="18000", unit="ug/L", reference_range="0-10000", abnormal_indicator="H",
+            specimen="血清", report_datetime="2026-04-03T06:00:00",
+        ),
+        # 3. 不等号结果（<0.01 -> 0.05）：严禁计算涨跌差值/倍数
+        dict(
+            institute_id="H", patient_id="P", visit_id="V",
+            document_id="lab-pct-1", item_name="降钙素原", item_code="PCT",
+            result="<0.01", unit="ng/mL", reference_range="<0.05", abnormal_indicator="N",
+            specimen="血清", report_datetime="2026-04-02T07:00:00",
+        ),
+        dict(
+            institute_id="H", patient_id="P", visit_id="V",
+            document_id="lab-pct-2", item_name="降钙素原", item_code="PCT",
+            result="0.08", unit="ng/mL", reference_range="<0.05", abnormal_indicator="H",
+            specimen="血清", report_datetime="2026-04-03T06:00:00",
+        ),
+    ]
+    ctx = _ctx()
+    # BriefContext 上携带完整公共趋势结构
+    assert ctx.lab_trends["total_count"] >= 3
+    assert any("不同单位" in note for note in ctx.lab_trends["unmerged_notes"])
+
+    trends = extract_lab_trends(ctx)
+    hgb = next(row for row in trends if "血红蛋白" in row["name"])
+    assert hgb["previous"] == "90" and hgb["current"] == "125"
+    assert hgb["numeric_change"] and hgb["reference_shift"] and hgb["clinical_direction"]
+    assert "正常" in hgb["clinical_direction"] or "改善" in hgb["clinical_direction"]
+    assert "加重" not in hgb["clinical_direction"]
+
+    # CRP 因单位不同被隔离为两个单点序列，不会合并进可比趋势表
+    assert not any("C反应蛋白" in row["name"] or row.get("canonical_name") == "C反应蛋白" for row in trends)
+
+    pct = next(row for row in trends if "降钙素原" in row["name"])
+    assert pct["delta"] == ""
+    assert any("不等号" in w for w in pct["warnings"])
+
+
+def test_ward_round_seven_state_material_coverage_and_status_summary(ai_case_rows, monkeypatch):
+    """WARD-ROUND-V15 阶段1：查房要点输出 7 态分来源覆盖（无送检线索病理不标 pending_report，读取受限标 query_failed）与轻量状态摘要。"""
+    from app.services.ward_round_briefing import build_brief
+
+    # 1) 默认场景：病理为空且无送检线索 -> unknown_coverage（绝非 pending_report）
+    brief = build_brief(("H", "P", "V"), "round", now=datetime(2026, 4, 3, 8, 0))
+    cov = brief["material_coverage"]
+    by_key = {src["source_key"]: src for src in cov["sources"]}
+    assert cov["refresh_mode"] == "cdm_reread"
+    assert cov["his_live_sync"]["enabled"] is False
+    assert by_key["course_records"]["status"] == "available"
+    assert by_key["lab_reports"]["status"] == "available"
+    assert by_key["pathology_reports"]["status"] == "unknown_coverage"
+    assert brief["status_summary"]["mode"] == "live"
+    assert "critical_count" in brief["status_summary"]
+
+    # 2) 明确送检线索 -> pathology_reports 变为 pending_report
+    ai_case_rows["daily_course_record"].append(
+        dict(
+            institute_id="H", patient_id="P", visit_id="V",
+            document_id="doc-path-sample", document_title="日常病程记录",
+            record_datetime="2026-04-03T06:30:00", submit_datetime="2026-04-03T06:31:00",
+            record_content="今日行支气管镜下活检，切取病灶组织已送病理检查，待结果回报。",
+        )
+    )
+    brief_pending = build_brief(("H", "P", "V"), "round", now=datetime(2026, 4, 3, 8, 0))
+    by_key_pending = {src["source_key"]: src for src in brief_pending["material_coverage"]["sources"]}
+    assert by_key_pending["pathology_reports"]["status"] == "pending_report"
+    assert "送病理" in by_key_pending["pathology_reports"]["basis"]
+
+    # 3) 表读取受限 -> 精确标为 query_failed（与未查到严格区分）
+    orig_load = __import__("app.services.ward_round_briefing", fromlist=["load_rows"]).load_rows
+
+    def restricted_load(case):
+        rows, gaps = orig_load(case)
+        rows = dict(rows)
+        rows.pop("labtest_item_report", None)
+        return rows, [*gaps, "检验读取受限"]
+
+    monkeypatch.setattr("app.services.ward_round_briefing.load_rows", restricted_load)
+    brief_failed = build_brief(("H", "P", "V"), "round", now=datetime(2026, 4, 3, 8, 0))
+    by_key_failed = {src["source_key"]: src for src in brief_failed["material_coverage"]["sources"]}
+    assert by_key_failed["lab_reports"]["status"] == "query_failed"

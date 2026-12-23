@@ -3,9 +3,15 @@
     class="wr-shell"
     aria-label="查房要点"
   >
-    <header class="wr-toolbar">
+    <header
+      class="wr-toolbar"
+      :class="{ 'wr-toolbar--embedded': embeddedInWorkstation }"
+    >
       <div class="wr-toolbar__left">
-        <div class="wr-toolbar__title-row">
+        <div
+          v-if="!embeddedInWorkstation"
+          class="wr-toolbar__title-row"
+        >
           <h2 class="wr-title">
             查房要点
           </h2>
@@ -38,6 +44,12 @@
           v-if="brief"
           class="wr-toolbar__meta"
         >
+          <span
+            v-if="embeddedInWorkstation && brief.mode === 'replay'"
+            class="wr-tag wr-tag--blue"
+          >
+            查房前回放
+          </span>
           <span>{{ brief.anchor }} · {{ formatWardRoundTime(brief.start) }} 至 {{ formatWardRoundTime(brief.end) }}</span>
           <template v-if="aiBriefing?.generated_at">
             <span class="wr-toolbar__sep">|</span>
@@ -84,12 +96,13 @@
           </option>
         </select>
         <button
+          v-if="!embeddedInWorkstation"
           type="button"
           class="wr-btn"
           :disabled="loading"
           @click="load"
         >
-          刷新
+          重新读取资料
         </button>
         <button
           v-if="brief"
@@ -152,20 +165,88 @@
       </p>
 
       <details
-        v-if="brief.gaps.length"
+        v-if="coverageSources.length || brief.gaps.length"
         class="wr-integrity"
         :open="gapsOpen"
+        data-testid="ward-round-coverage-panel"
         @toggle="onToggleGaps"
       >
         <summary class="wr-integrity__summary">
           <div class="wr-integrity__lead">
-            <strong>资料范围有限 · {{ brief.gaps.length }} 项待核实</strong>
+            <strong v-if="coverageSources.length">
+              资料覆盖 · {{ coverageAvailableCount }}/{{ coverageSources.length }} 类已获取<template v-if="coverageAlertCount"> · {{ coverageAlertCount }} 类待核实</template>
+            </strong>
+            <strong v-else>资料范围有限 · {{ brief.gaps.length }} 项待核实</strong>
             <span class="wr-integrity__hint">缺失不代表无异常，部分分析结果可能受限</span>
           </div>
           <span class="wr-integrity__toggle">{{ gapsOpen ? '收起详情 ▴' : '查看详情 ▾' }}</span>
         </summary>
         <div class="wr-integrity__body">
-          <table class="wr-gap-table">
+          <template v-if="coverageSources.length">
+            <p
+              v-if="brief.material_coverage?.inpatient_mode_notice"
+              class="wr-cov-mode"
+            >
+              {{ brief.material_coverage.inpatient_mode_notice }}
+            </p>
+            <table class="wr-gap-table">
+              <thead>
+                <tr>
+                  <th>资料来源</th>
+                  <th>覆盖状态</th>
+                  <th>最新时点 / 说明</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr
+                  v-for="src in coverageSources"
+                  :key="src.source_key"
+                  :data-testid="`wr-coverage-${src.source_key}`"
+                >
+                  <td>{{ src.label }}</td>
+                  <td>
+                    <span
+                      class="wr-tag"
+                      :class="coverageStatusClass(src.status)"
+                    >{{ src.status_label }}<template v-if="src.status === 'available' && src.count > 0">（{{ src.count }}）</template></span>
+                  </td>
+                  <td>
+                    <span v-if="src.latest_time">{{ formatWardRoundShortTime(src.latest_time) }} · </span>{{ src.basis }}
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+            <div class="wr-cov-actions">
+              <button
+                type="button"
+                class="wr-btn wr-btn--sm"
+                :disabled="loading"
+                @click="load"
+              >
+                重新读取现有资料
+              </button>
+              <button
+                type="button"
+                class="wr-btn wr-btn--sm"
+                data-testid="wr-his-live-sync-btn"
+                @click="triggerHisLiveSyncNotice"
+              >
+                从院内系统更新
+              </button>
+            </div>
+            <p
+              v-if="hisSyncNotice"
+              class="wr-cov-sim-notice"
+              role="status"
+              data-testid="wr-his-sync-notice"
+            >
+              {{ hisSyncNotice }}
+            </p>
+          </template>
+          <table
+            v-if="brief.gaps.length"
+            class="wr-gap-table"
+          >
             <thead>
               <tr>
                 <th>核实项说明</th>
@@ -191,6 +272,7 @@
         :loading="aiLoading"
         :selected-mode="aiMode"
         :readonly="brief.mode !== 'live'"
+        :meta-items="metaItems"
         @open="open"
         @refresh="reloadAiBriefing(true)"
         @change-mode="setAiMode"
@@ -478,14 +560,30 @@ import {
   type RoundFocus,
   type RoundWindow,
 } from '@/services/ward-round-service'
+import type { LabTrendsResult, MaterialCoverage } from '@/services/discharge-records'
 import type { PanoramaOpenDocumentPayload } from '@/services/patient-panorama-service'
 import { buildCaseRecordKey } from '../utils/caseRecordKey'
 import RoundSources from './WardRoundSources.vue'
 import WardRoundAiBriefing from './WardRoundAiBriefing.vue'
 import WardRoundTopics from './WardRoundTopics.vue'
 
-const props = defineProps<{ visitId?: string; instituteId?: string; patientId?: string }>()
-const emit = defineEmits<{ 'open-document': [payload: PanoramaOpenDocumentPayload] }>()
+export interface WardRoundWorkstationStatus {
+  badge: { label: string; tone: 'red' | 'green' | 'blue' | 'neutral' } | null
+  refreshing: boolean
+  coverage: MaterialCoverage | null
+  labTrends: LabTrendsResult | null
+}
+
+const props = defineProps<{
+  visitId?: string
+  instituteId?: string
+  patientId?: string
+  embeddedInWorkstation?: boolean
+}>()
+const emit = defineEmits<{
+  'open-document': [payload: PanoramaOpenDocumentPayload]
+  'status-change': [payload: WardRoundWorkstationStatus]
+}>()
 const views = ['管床医生', '上级查房']
 const role = ref(views[0])
 const sections = computed(() => (role.value === views[0] ? ['tasks', 'focus'] : ['focus', 'tasks']))
@@ -532,7 +630,83 @@ const focusMessage = computed(() => {
 })
 let controller: AbortController | undefined
 let aiController: AbortController | undefined
+let loadSeq = 0
+let aiSeq = 0
 const copyNotice = ref('')
+const hisSyncNotice = ref('')
+const coverageSources = computed(() => brief.value?.material_coverage?.sources ?? [])
+const coverageAvailableCount = computed(
+  () => coverageSources.value.filter((src) => src.status === 'available').length,
+)
+const coverageAlertCount = computed(
+  () => coverageSources.value.filter((src) => src.status !== 'available' && src.status !== 'empty_confirmed').length,
+)
+const metaItems = computed(() => {
+  const b = brief.value
+  if (!b) return []
+  const ai = aiBriefing.value
+  const modeText =
+    ai?.thinking_mode === 'deep' ? '深度分析' : ai?.thinking_mode === 'fast' ? '快速分析' : '—'
+  return [
+    { label: '查房窗口', value: `${formatWardRoundTime(b.start)} 至 ${formatWardRoundTime(b.end)}`, wide: true },
+    { label: '住院', value: b.day ? `第 ${b.day} 天` : '—' },
+    { label: '分析', value: modeText },
+    { label: '起点', value: b.anchor || '—', wide: true },
+    { label: '原文来源', value: `${ai?.citations?.length ?? 0} 条` },
+    {
+      label: '覆盖',
+      value: coverageSources.value.length
+        ? `${coverageAvailableCount.value}/${coverageSources.value.length} 类`
+        : '—',
+    },
+  ]
+})
+
+function coverageStatusClass(status: string): string {
+  if (status === 'available') return 'wr-tag--success'
+  if (status === 'query_failed' || status === 'unauthorized') return 'wr-tag--danger'
+  if (status === 'pending_report' || status === 'unknown_coverage') return 'wr-tag--warn'
+  return 'wr-tag--neutral'
+}
+
+function triggerHisLiveSyncNotice() {
+  hisSyncNotice.value =
+    brief.value?.material_coverage?.his_live_sync?.label ||
+    '从院内系统更新（待现场同步验证，当前仅模拟状态；当前已展示 CDM 最近读取快照）'
+}
+
+function activeScopeKey(): string {
+  return `${caseKey.value}::${windowKey.value}::${target.value}`
+}
+
+const workstationBadge = computed<{ label: string; tone: 'red' | 'green' | 'blue' | 'neutral' } | null>(() => {
+  const b = brief.value
+  if (!b) return null
+  const critCount = b.status_summary?.critical_count ?? critical.value.length
+  if (critCount > 0) return { label: `危急 ${critCount}`, tone: 'red' }
+  const ai = aiBriefing.value
+  if (ai?.status === 'ready') {
+    const probCount = (ai.clinical_problems?.length ?? 0) || (ai.round_focus?.length ?? 0)
+    if (probCount > 0) return { label: `${probCount} 个问题`, tone: 'blue' }
+  }
+  if (b.mode === 'replay') return { label: '回放', tone: 'neutral' }
+  const changeCount = b.status_summary?.change_count ?? changes.value.length
+  if (changeCount > 0) return { label: `${changeCount} 项变化`, tone: 'blue' }
+  return null
+})
+
+watch(
+  [workstationBadge, loading, brief],
+  () => {
+    emit('status-change', {
+      badge: workstationBadge.value,
+      refreshing: loading.value,
+      coverage: brief.value?.material_coverage ?? null,
+      labTrends: brief.value?.lab_trends ?? null,
+    })
+  },
+  { immediate: true },
+)
 function onToggleRaw(event: Event) {
   rawUserToggled.value = Boolean((event.target as HTMLDetailsElement | null)?.open)
 }
@@ -569,6 +743,8 @@ async function reloadAiBriefing(forceRefresh = false, mode: AiBriefingMode = aiM
   aiController?.abort()
   aiController = new AbortController()
   const { signal } = aiController
+  const reqSeq = ++aiSeq
+  const reqScope = activeScopeKey()
   const request = {
     visitId: props.visitId || '',
     patient_id: props.patientId || '',
@@ -579,11 +755,16 @@ async function reloadAiBriefing(forceRefresh = false, mode: AiBriefingMode = aiM
   aiLoading.value = true
   try {
     const generated = await loadAiBriefing(request, currentBrief.version, signal, forceRefresh, mode)
-    if (!signal.aborted && brief.value?.version === currentBrief.version) {
+    if (
+      !signal.aborted &&
+      reqSeq === aiSeq &&
+      reqScope === activeScopeKey() &&
+      brief.value?.version === currentBrief.version
+    ) {
       aiBriefing.value = generated
     }
   } catch (cause) {
-    if (signal.aborted) return
+    if (signal.aborted || reqSeq !== aiSeq || reqScope !== activeScopeKey()) return
     const status = isAxiosError(cause) ? cause.response?.status : undefined
     if (brief.value?.version === currentBrief.version) {
       aiBriefing.value = {
@@ -596,7 +777,7 @@ async function reloadAiBriefing(forceRefresh = false, mode: AiBriefingMode = aiM
       }
     }
   } finally {
-    if (!signal.aborted) aiLoading.value = false
+    if (!signal.aborted && reqSeq === aiSeq && reqScope === activeScopeKey()) aiLoading.value = false
   }
 }
 
@@ -605,7 +786,11 @@ async function load() {
   aiController?.abort()
   controller = new AbortController()
   const { signal } = controller
+  const reqSeq = ++loadSeq
+  aiSeq += 1
+  const reqScope = activeScopeKey()
   copyNotice.value = ''
+  hisSyncNotice.value = ''
   error.value = ''
   brief.value = undefined
   focus.value = undefined
@@ -630,7 +815,7 @@ async function load() {
   loading.value = true
   try {
     const result = await loadRound(request, signal)
-    if (signal.aborted) return
+    if (signal.aborted || reqSeq !== loadSeq || reqScope !== activeScopeKey()) return
     brief.value = result
     if (!request.replay_at) rounds.value = Array.from(new Set(result.round_times))
     loading.value = false
@@ -644,9 +829,9 @@ async function load() {
     }
     if (hasAiInput) void reloadAiBriefing(false)
     const generated = await loadFocus(request, result.version, signal)
-    if (!signal.aborted) focus.value = generated
+    if (!signal.aborted && reqSeq === loadSeq && reqScope === activeScopeKey()) focus.value = generated
   } catch (cause) {
-    if (signal.aborted) return
+    if (signal.aborted || reqSeq !== loadSeq || reqScope !== activeScopeKey()) return
     const status = isAxiosError(cause) ? cause.response?.status : undefined
     if (!brief.value || status === 403 || status === 401) {
       brief.value = undefined
@@ -655,7 +840,7 @@ async function load() {
       focus.value = { status: status === 409 ? 'stale' : 'failed', questions: [] }
     }
   } finally {
-    if (!signal.aborted) loading.value = false
+    if (!signal.aborted && reqSeq === loadSeq && reqScope === activeScopeKey()) loading.value = false
   }
 }
 watch(kind, () => {
@@ -678,6 +863,7 @@ onBeforeUnmount(() => {
   controller?.abort()
   aiController?.abort()
 })
+defineExpose({ reload: load })
 </script>
 
 <style scoped src="../styles/ward-round.css"></style>

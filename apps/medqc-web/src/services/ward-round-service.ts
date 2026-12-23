@@ -3,6 +3,7 @@ import {
   WARD_ROUND_FOCUS_TIMEOUT_MS,
 } from '@/config/requestTimeouts'
 import { apiClient, type ApiRequestConfig } from '@/services/apiService'
+import type { LabTrendsResult, MaterialCoverage } from '@/services/discharge-records'
 import { normalizeApiSuccess } from '@/utils/api-envelope'
 
 export type RoundWindow = 'round' | '24' | '48' | '72'
@@ -60,6 +61,13 @@ export interface RoundReview {
   availability?: { reports: number; notes: number; orders: number; plans: number; history: number }
 }
 
+export interface RoundStatusSummary {
+  mode: 'live' | 'discharged' | 'replay'
+  critical_count: number
+  change_count: number
+  task_count: number
+}
+
 export interface RoundBrief {
   review?: RoundReview
   mode: 'live' | 'discharged' | 'replay'
@@ -75,6 +83,9 @@ export interface RoundBrief {
   history?: RoundFact[]
   reminders: string[]
   gaps: string[]
+  status_summary?: RoundStatusSummary
+  lab_trends?: LabTrendsResult
+  material_coverage?: MaterialCoverage
 }
 
 export interface RoundFocus {
@@ -113,7 +124,9 @@ export interface RoundAiProblem {
 }
 
 export interface RoundAiLabTrend {
+  trend_key?: string
   name: string
+  canonical_name?: string
   specimen?: string
   previous: string
   current: string
@@ -123,6 +136,11 @@ export interface RoundAiLabTrend {
   reference?: string
   time: string
   document_id: string
+  numeric_change?: string
+  reference_shift?: string
+  clinical_direction?: string
+  is_abnormal_series?: boolean
+  warnings?: string[]
 }
 
 export interface RoundAiChange {

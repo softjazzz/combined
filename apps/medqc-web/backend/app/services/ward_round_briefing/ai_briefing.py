@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 AI_BRIEFING_SCHEMA_VERSION = "wr-ai-briefing-v1"
 AI_BRIEFING_PROMPT_VERSION = "wr-ai-briefing-prompt-v3"
-AI_BRIEFING_CACHE_VERSION = "post-v3"
+AI_BRIEFING_CACHE_VERSION = "post-v4"
 AiBriefingMode = Literal["auto", "deep", "fast"]
 _AI_FAST_TIMEOUT_SECONDS = 25.0
 _AI_DEEP_TIMEOUT_SECONDS = 45.0
@@ -474,8 +474,65 @@ def _attach_citations(verified: dict[str, list[Row]]) -> list[Row]:
     return citations
 
 
+def _format_decimal_delta(prev_num: Any, curr_num: Any, *, blocked: bool) -> str:
+    if blocked or prev_num is None or curr_num is None:
+        return ""
+    try:
+        diff = round(float(curr_num) - float(prev_num), 4)
+    except (TypeError, ValueError):
+        return ""
+    text = f"{diff:+g}"
+    return text
+
+
 def extract_lab_trends(ctx: BriefContext) -> list[Row]:
-    """确定性提取窗口内具备前后可比数值的结构化检验变化表（零模型，100% 数值保真）。"""
+    """确定性提取窗口内具备前后可比数值的结构化检验变化表（零模型，统一消费公共 clinical_lab_trends）。"""
+    unified_items = ctx.lab_trends.get("items") if isinstance(ctx.lab_trends, Mapping) else None
+    if isinstance(unified_items, list) and unified_items:
+        start_iso = stamp(ctx.start)
+        rows: list[Row] = []
+        for item in unified_items:
+            if not isinstance(item, Mapping):
+                continue
+            points = item.get("points")
+            if not isinstance(points, list) or len(points) < 2:
+                continue
+            latest = points[-1]
+            prev = points[-2]
+            latest_time = str(latest.get("time") or "")
+            if latest_time and latest_time < start_iso:
+                continue
+            warnings = list(item.get("warnings") or ())
+            blocked_delta = any("严禁计算" in w or "冲突结果" in w for w in warnings)
+            delta = _format_decimal_delta(prev.get("value_num"), latest.get("value_num"), blocked=blocked_delta)
+            canonical_name = str(item.get("canonical_name") or "")
+            rows.append(
+                {
+                    "trend_key": str(item.get("trend_key") or ""),
+                    "name": _short_item_label(canonical_name, max_len=16) or canonical_name,
+                    "canonical_name": canonical_name,
+                    "specimen": str(item.get("specimen") or ""),
+                    "previous": str(prev.get("value_raw") or ""),
+                    "current": str(latest.get("value_raw") or ""),
+                    "delta": delta,
+                    "unit": str(item.get("unit") or ""),
+                    "flag": str(latest.get("abnormal_indicator") or ""),
+                    "reference": str(latest.get("reference_range") or ""),
+                    "time": latest_time,
+                    "document_id": str(latest.get("document_id") or ""),
+                    "numeric_change": str(item.get("numeric_change") or ""),
+                    "reference_shift": str(item.get("reference_shift") or ""),
+                    "clinical_direction": str(item.get("clinical_direction") or ""),
+                    "is_abnormal_series": bool(item.get("is_abnormal_series")),
+                    "warnings": warnings,
+                }
+            )
+            if len(rows) >= 8:
+                break
+        if rows:
+            return rows
+
+    # 兜底：供直接构造最小 BriefContext（未填充 lab_trends）的单元测试兼容。
     comparable = [
         fact
         for fact in ctx.facts
@@ -494,7 +551,7 @@ def extract_lab_trends(ctx: BriefContext) -> list[Row]:
             f.display_name,
         )
     )
-    rows: list[Row] = []
+    rows = []
     for fact in comparable[:8]:
         src = fact.sources[0] if fact.sources else None
         rows.append(

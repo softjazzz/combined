@@ -48,6 +48,25 @@
         >
           {{ dischargeStatus.refreshing ? '读取中…' : '重新读取资料' }}
         </button>
+        <template v-else-if="activeTab === 'ward-round'">
+          <button
+            type="button"
+            class="v2-top-btn"
+            data-testid="ward-round-facts-toggle"
+            @click="showWardRoundFacts = !showWardRoundFacts"
+          >
+            {{ showWardRoundFacts ? '收起患者资料' : '患者资料' }}
+          </button>
+          <button
+            type="button"
+            class="v2-top-btn"
+            :disabled="wardRoundStatus.refreshing"
+            data-testid="ward-round-refresh-btn"
+            @click="wardRoundRef?.reload?.()"
+          >
+            {{ wardRoundStatus.refreshing ? '读取中…' : '重新读取资料' }}
+          </button>
+        </template>
       </div>
     </header>
 
@@ -55,6 +74,7 @@
     <WorkstationDocBar
       :active-tab="activeTab"
       :discharge-badge="dischargeStatus.badge"
+      :ward-round-badge="wardRoundStatus.badge"
       :deadline="dischargeStatus.deadline"
       :document-count="documents.length"
       @select-tab="activeTab = $event"
@@ -97,19 +117,42 @@
         </div>
 
         <div
-          v-if="activeTab === 'ward-round'"
-          class="v2-pane-scroll"
+          v-if="wardRoundMounted"
+          v-show="activeTab === 'ward-round'"
+          class="v2-ward-round-stage"
+          data-testid="workstation-ward-round-stage"
         >
-          <WardRoundPanel
-            :visit-id="identity.visit_id"
-            :institute-id="identity.institute_id"
-            :patient-id="identity.patient_id"
-            @open-document="handleOpenDocument"
-          />
+          <div
+            v-if="showWardRoundFacts"
+            class="v2-ward-round-rail"
+          >
+            <PatientFactsRail
+              :department="patientMeta.department || ''"
+              :coverage="wardRoundStatus.coverage"
+              :loading-coverage="wardRoundStatus.refreshing"
+              :can-refresh="!wardRoundStatus.refreshing"
+              :lab-trends="wardRoundStatus.labTrends"
+              :loading-lab-trends="wardRoundStatus.refreshing"
+              :can-insert-trend="false"
+              :can-review="false"
+              @refresh-cdm="wardRoundRef?.reload?.()"
+            />
+          </div>
+          <div class="v2-ward-round-main">
+            <WardRoundPanel
+              ref="wardRoundRef"
+              :visit-id="identity.visit_id"
+              :institute-id="identity.institute_id"
+              :patient-id="identity.patient_id"
+              embedded-in-workstation
+              @open-document="handleOpenDocument"
+              @status-change="handleWardRoundStatus"
+            />
+          </div>
         </div>
 
         <div
-          v-else-if="activeTab === 'panorama'"
+          v-if="activeTab === 'panorama'"
           class="v2-pane-scroll"
         >
           <PatientPanoramaPanel
@@ -161,10 +204,12 @@ import type { PanoramaOpenDocumentPayload } from '@/services/patient-panorama-se
 import type { EditableMedicalRecordDocument } from './customer-sample-validation/types'
 import QCRecordCompareWorkbench from './semantic-rules/components/QCRecordCompareWorkbench.vue'
 import DischargeRecordPanel from './components/DischargeRecordPanel.vue'
-import WardRoundPanel from './components/WardRoundPanel.vue'
+import WardRoundPanel, { type WardRoundWorkstationStatus } from './components/WardRoundPanel.vue'
 import PatientPanoramaPanel from './components/PatientPanoramaPanel.vue'
+import PatientFactsRail from './components/discharge-workstation/PatientFactsRail.vue'
 import WorkstationDocBar, { type WorkstationDocTab } from './components/discharge-workstation/WorkstationDocBar.vue'
 import type { PaperPatientMeta } from './components/discharge-workstation/DischargePaper.vue'
+import type { LabTrendsResult, MaterialCoverage } from '@/services/discharge-records'
 
 const route = useRoute()
 const router = useRouter()
@@ -241,13 +286,39 @@ const initialTab = computed<WorkstationDocTab>(() => {
 })
 
 const activeTab = ref<WorkstationDocTab>(initialTab.value)
+const wardRoundMounted = ref(initialTab.value === 'ward-round')
+const showWardRoundFacts = ref(true)
 const documents = ref<EditableMedicalRecordDocument[]>([])
 const docsLoading = ref(false)
 const dischargeRef = ref<{ refreshMaterialCoverage?: () => Promise<void> } | null>(null)
+const wardRoundRef = ref<{ reload?: () => Promise<void> } | null>(null)
 const workbenchRef = ref<{
   focusDocumentById?: (documentId: string, documentType?: string) => Promise<boolean>
 } | null>(null)
 const pendingDoc = ref<PanoramaOpenDocumentPayload | null>(null)
+
+const wardRoundStatus = reactive<{
+  badge: { label: string; tone: 'red' | 'green' | 'blue' | 'neutral' } | null
+  refreshing: boolean
+  coverage: MaterialCoverage | null
+  labTrends: LabTrendsResult | null
+}>({
+  badge: null,
+  refreshing: false,
+  coverage: null,
+  labTrends: null,
+})
+
+function handleWardRoundStatus(payload: WardRoundWorkstationStatus) {
+  wardRoundStatus.badge = payload.badge
+  wardRoundStatus.refreshing = payload.refreshing
+  wardRoundStatus.coverage = payload.coverage
+  wardRoundStatus.labTrends = payload.labTrends
+}
+
+watch(activeTab, (tab) => {
+  if (tab === 'ward-round') wardRoundMounted.value = true
+})
 
 const dischargeStatus = reactive<{
   badge: { label: string; tone: 'red' | 'green' | 'blue' | 'neutral' } | null
@@ -310,6 +381,12 @@ watch(
       active = false
     })
     activeTab.value = initialTab.value
+    wardRoundMounted.value = initialTab.value === 'ward-round'
+    showWardRoundFacts.value = true
+    wardRoundStatus.badge = null
+    wardRoundStatus.refreshing = false
+    wardRoundStatus.coverage = null
+    wardRoundStatus.labTrends = null
     documents.value = []
     pendingDoc.value = null
     if (!hasValidIdentity.value) return
@@ -488,6 +565,32 @@ watch(
   overflow-y: auto;
   padding: 16px 20px 24px;
   background: #f2f3f5;
+}
+.v2-ward-round-stage {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+  background: #f2f3f5;
+}
+.v2-ward-round-rail {
+  flex: none;
+  width: 280px;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.v2-ward-round-rail > * {
+  flex: 1 1 0;
+  min-height: 0;
+}
+.v2-ward-round-main {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 20px 24px;
 }
 .v2-pane-docs {
   background: #ffffff;

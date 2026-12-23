@@ -9,10 +9,12 @@ from decimal import Decimal
 from difflib import SequenceMatcher
 from typing import Any, Literal
 
+from ..clinical_lab_trends import build_lab_trends
 from ..luxian_0609.basic_timeliness_facts import extract_admission_anchor
 from .availability import availability, material_window
 from .bedside import observations
 from .continuity import continuing_items
+from .coverage import build_ward_round_coverage
 from .facts import changes, deadlines, lab_masters
 from .model import (
     BriefContext,
@@ -236,6 +238,27 @@ def build_brief_context(
             gaps.append(f"未取得{LABELS[key]}数据")
 
     masters = lab_masters(rows.get("labtest_master", []), end, replay)
+    visible_lab_docs: list[Row] = [
+        {
+            **m,
+            "document_type": "labtest_master",
+        }
+        for m in rows.get("labtest_master", [])
+        if first(m, "test_id", "report_no") in masters
+    ]
+    for e in events:
+        if e.table == "labtest_item_report":
+            visible_lab_docs.append(
+                {
+                    **e.row,
+                    "document_type": "labtest_item_report",
+                    "report_time": stamp(e.time),
+                    "document_id": e.doc_id,
+                    "source_title": e.title,
+                }
+            )
+    unified_lab_trends = build_lab_trends(visible_lab_docs, admitted_at=admission, only_abnormal=False)
+
     bedside_raw, history_raw = observations(events, start, anchor, last)
     bedside_valid = [item for item in bedside_raw if validate_source_times(item, end, replay=replay)]
     history_valid = [item for item in history_raw if validate_source_times(item, end, replay=replay)]
@@ -287,6 +310,16 @@ def build_brief_context(
     mode: Literal["live", "discharged", "replay"] = (
         "replay" if replay else ("discharged" if is_discharged else "live")
     )
+    material_coverage = build_ward_round_coverage(
+        rows,
+        events,
+        gaps=gaps,
+        mode=mode,
+        start=start,
+        end=end,
+        replay=replay,
+        refreshed_at=now,
+    )
     review_bundle = ReviewBundle(
         specialty=specialty,
         stage=stage,
@@ -332,6 +365,8 @@ def build_brief_context(
         reminders=tuple(alerts),
         gaps=tuple(dict.fromkeys(gaps)),
         replay_conflicts=tuple(replay_conflicts),
+        lab_trends=unified_lab_trends,
+        material_coverage=material_coverage,
     )
 
 
