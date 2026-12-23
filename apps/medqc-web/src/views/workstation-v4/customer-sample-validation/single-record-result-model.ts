@@ -1,7 +1,7 @@
 import { isAiSuggestion } from '@/domain/customer-qc/status-policy'
 import {
   projectSevenState,
-  resolveDedupSuppressionNote,
+  resolveDedupDecision,
   type SevenStateCode,
   type SevenStateKey,
 } from '@/domain/customer-qc/sevenStateProjection'
@@ -190,6 +190,13 @@ export interface SingleRecordQcResultItem {
   linked_primary_rule_id?: string
   is_deduction_counted?: boolean
   linked_defect_note?: string
+  event_key?: string
+  dedup_event_key?: string
+  event_ref?: string
+  exam_id?: string
+  lab_id?: string
+  critical_value_id?: string
+  independent_defect?: boolean
   conclusion?: string
   detail?: string
   actual?: string
@@ -237,6 +244,22 @@ export interface SingleRecordQcResultPayload {
   completed_rule_count?: number
   failed_rule_count?: number
   failed_rule_ids?: string[]
+  /** 后端权威评分与评级保护摘要（存在时前端必须以此为准，绝不被本地重算覆盖） */
+  score?: number | null
+  grade?: string | null
+  grade_withheld?: boolean | null
+  grade_withheld_reasons?: string[] | null
+  grade_display?: string | null
+  score_display?: string | null
+  evaluable_coverage?: number | null
+  evaluable_coverage_pct?: number | null
+  evaluable_numerator?: number | null
+  evaluable_denominator?: number | null
+  coverage_summary?: string | null
+  seven_state_counts?: Partial<Record<SevenStateCode, number>> | null
+  critical_rule_config_status?: string | null
+  critical_rule_config_gap?: string | null
+  unevaluated_critical_rule_ids?: string[] | null
 }
 
 /** 只传服务端的任务计数。展示过滤会改变 items 数量，不能据此反推规则执行进度。 */
@@ -314,6 +337,8 @@ export interface SingleRecordQcResultViewItem extends SingleRecordQcResultItem {
   businessStatusLabel: string
   businessReasonSummary: string
   dedupNote: string
+  dedupEvidenceStatus?: string
+  dedupEvidenceNote?: string
   tone: SingleRecordQcResultTone
   sortOrder: number
   conclusionText: string
@@ -589,7 +614,9 @@ export function toSingleRecordQcResultViewItem(
         : seven.code === 'S03'
           ? 'neutral'
           : 'warning'
-  const dedupNote = resolveDedupSuppressionNote(item, allItems)
+  const dedupDecision = resolveDedupDecision(item, allItems)
+  const dedupNote = dedupDecision.suppressed ? dedupDecision.suppressionNote : ''
+  const dedupEvidenceNote = !dedupDecision.suppressed ? dedupDecision.dedupEvidenceNote : ''
   const preferredBadge =
     seven.code === 'S04' || seven.code === 'S05' || seven.code === 'S06' || seven.code === 'S07'
       ? seven.reasonSummary
@@ -606,6 +633,8 @@ export function toSingleRecordQcResultViewItem(
     businessStatusLabel: seven.label,
     businessReasonSummary: seven.reasonSummary,
     dedupNote,
+    dedupEvidenceStatus: dedupDecision.dedupEvidenceStatus,
+    dedupEvidenceNote,
     tone: seven.code ? sevenTone : presentation.tone,
     sortOrder: presentation.sortOrder,
     conclusionText: text(item.conclusion),

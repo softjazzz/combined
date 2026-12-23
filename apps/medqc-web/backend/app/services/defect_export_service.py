@@ -254,15 +254,18 @@ class DefectExportService:
         return stream
 
     def annotate_cross_rule_dedup(self, defects: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """按病历维度标注跨规则同事件防重扣提示，保留关联规则透明轨迹而不重复扣分。"""
-        from .scoring_service import resolve_cross_rule_deduplication
+        """按病历及医疗事件维度标注跨规则防重扣提示，保留关联规则透明轨迹而不误免扣。"""
+        from .scoring_service import (
+            resolve_event_level_deduplication,
+            resolve_item_dedup_note,
+        )
 
         by_record: Dict[str, List[Dict[str, Any]]] = {}
         for row in defects:
             rec_id = str(row.get("record_id") or "").strip()
             by_record.setdefault(rec_id, []).append(row)
 
-        dedup_by_record: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        dedup_by_record: Dict[str, Dict[str, Any]] = {}
         for rec_id, rec_rows in by_record.items():
             normalized = [
                 {
@@ -272,16 +275,24 @@ class DefectExportService:
                 }
                 for row in rec_rows
             ]
-            dedup_by_record[rec_id] = resolve_cross_rule_deduplication(normalized)
+            dedup_by_record[rec_id] = resolve_event_level_deduplication(normalized)
 
         annotated: List[Dict[str, Any]] = []
         for row in defects:
             rec_id = str(row.get("record_id") or "").strip()
-            rule_id = str(row.get("rule_id") or row.get("rule_code") or "").strip().upper()
-            link = dedup_by_record.get(rec_id, {}).get(rule_id)
+            normalized_row = {
+                **row,
+                "rule_id": row.get("rule_id") or row.get("rule_code") or "",
+                "is_confirmed_issue": True,
+            }
+            suppression_note, evidence_note = resolve_item_dedup_note(
+                normalized_row, dedup_by_record.get(rec_id) or {}
+            )
             copy_row = dict(row)
-            if link:
-                copy_row["dedup_note"] = link["suppression_note"]
+            if suppression_note:
+                copy_row["dedup_note"] = suppression_note
+            elif evidence_note:
+                copy_row["dedup_note"] = evidence_note
             elif not copy_row.get("dedup_note"):
                 copy_row["dedup_note"] = ""
             annotated.append(copy_row)

@@ -10,13 +10,33 @@ _COVERAGE_THRESHOLD = Decimal("0.80")
 _PCT_QUANT = Decimal("0.1")
 _RATIO_QUANT = Decimal("0.0001")
 
-# 内置确定性跨规则同事件防重扣映射（仅在主责规则同病例确诊且未显式标为独立事件时生效；
+# 内置确定性跨规则同事件防重扣映射（仅在主责规则同病例确诊、且双方具备可验证同事件身份时生效；
 # 严禁将独立临床缺陷如死亡记录缺失 04-02-06 与 7 天死亡讨论缺失 09-02-01 误合并）。
 _BUILTIN_DEDUP_GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("ct_mri_result_recording", "LX0609-06-01-04", ("LX0609-06-01-01", "LX0609-06-01-05")),
     ("culture_result_recording", "LX0609-06-03-03", ("LX0609-06-03-04",)),
     ("critical_value_disposition", "LX0609-06-04-02", ("LX0609-06-04-01",)),
     ("death_record_missing", "LX0609-04-02-06", ("LX0609-04-02-08", "LX0609-04-02-09")),
+)
+
+_DEATH_RECORD_SINGLETON_RULES: frozenset[str] = frozenset(
+    {"LX0609-04-02-06", "LX0609-04-02-08", "LX0609-04-02-09"}
+)
+_DEATH_RECORD_SINGLETON_EVENT_KEY = "same_visit_singleton_death_record"
+
+# 独立临床缺陷禁合并对（任何路径均绝不允许互免扣分）
+_FORBIDDEN_MERGE_PAIRS: frozenset[frozenset[str]] = frozenset(
+    {
+        frozenset({"LX0609-04-02-06", "LX0609-09-02-01"}),
+    }
+)
+
+_EVENT_IDENTITY_UNPROVEN_STATUS = "event_identity_unproven"
+_EVENT_IDENTITY_UNPROVEN_NOTE = (
+    "缺少同事件唯一标识，无法确认是否同一医疗事件，暂不自动免重复扣分"
+)
+_PLACEHOLDER_EVENT_KEYS: frozenset[str] = frozenset(
+    {"", "none", "null", "unknown", "n/a", "na", "-"}
 )
 
 _BUILTIN_PRIMARY_BY_SECONDARY: dict[str, tuple[str, str]] = {
@@ -31,6 +51,54 @@ _BUILTIN_PRIMARY_SET: frozenset[str] = frozenset(
 
 def _norm_rule_id(value: Any) -> str:
     return str(value or "").strip().upper()
+
+
+def _is_forbidden_merge_pair(rule_a: str, rule_b: str) -> bool:
+    return frozenset({rule_a, rule_b}) in _FORBIDDEN_MERGE_PAIRS
+
+
+def _norm_event_token(value: Any) -> str:
+    if value is None or isinstance(value, bool):
+        return ""
+    if isinstance(value, (int, float)):
+        text = str(value).strip()
+    elif isinstance(value, str):
+        text = value.strip()
+    else:
+        return ""
+    if text.lower() in _PLACEHOLDER_EVENT_KEYS:
+        return ""
+    return text
+
+
+def _extract_reliable_event_key(sources: Sequence[Mapping[str, Any]]) -> str:
+    """提取可靠医疗事件唯一标识（绝不把不同病程文书的 document_id/source_ref 当作事件标识）。"""
+    for key in (
+        "dedup_event_key",
+        "event_key",
+        "event_ref",
+        "medical_event_key",
+        "medical_event_id",
+        "event_id",
+    ):
+        for src in sources:
+            val = _norm_event_token(src.get(key))
+            if val:
+                return val
+
+    typed_groups: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("exam", ("exam_id", "exam_no", "exam_event_id", "study_id")),
+        ("lab", ("lab_id", "lab_no", "culture_id", "lab_event_id", "specimen_id")),
+        ("cv", ("critical_value_id", "crisis_value_id", "cv_id", "critical_event_id")),
+        ("death", ("death_event_id",)),
+    )
+    for prefix, keys in typed_groups:
+        for key in keys:
+            for src in sources:
+                val = _norm_event_token(src.get(key))
+                if val:
+                    return f"{prefix}:{val}"
+    return ""
 
 
 def _extract_linkage_meta(item: Mapping[str, Any]) -> dict[str, Any]:
@@ -57,16 +125,48 @@ def _extract_linkage_meta(item: Mapping[str, Any]) -> dict[str, Any]:
                     return val
         return None
 
+    rule_id = _norm_rule_id(item.get("rule_id") or item.get("rule_code"))
+    event_key = _extract_reliable_event_key(sources)
+    independent_defect = _first_bool("independent_defect") is True
+    effective_event_key = event_key
+    if (
+        not effective_event_key
+        and not independent_defect
+        and rule_id in _DEATH_RECORD_SINGLETON_RULES
+    ):
+        effective_event_key = _DEATH_RECORD_SINGLETON_EVENT_KEY
+
     return {
+        "rule_id": rule_id,
         "dedup_group_key": _first_str("dedup_group_key"),
         "linked_primary_rule_id": _norm_rule_id(
             _first_str("linked_primary_rule_id", "primary_defect_rule_id", "dedup_primary_rule_id")
         ),
         "is_deduction_counted": _first_bool("is_deduction_counted"),
         "linked_defect_note": _first_str("linked_defect_note", "deduction_suppression_note"),
-        "event_key": _first_str("dedup_event_key", "event_key"),
-        "independent_defect": _first_bool("independent_defect") is True,
+        "event_key": event_key,
+        "effective_event_key": effective_event_key,
+        "independent_defect": independent_defect,
     }
+
+
+def _merge_slot_meta(existing: dict[str, Any], incoming: dict[str, Any]) -> None:
+    """顺序无关地合并同 (rule_id, effective_event_key) 槽位元数据。"""
+    for str_key in ("dedup_group_key", "linked_primary_rule_id", "linked_defect_note", "event_key"):
+        a = existing.get(str_key) or ""
+        b = incoming.get(str_key) or ""
+        if b and (not a or b < a):
+            existing[str_key] = b
+    # is_deduction_counted: True 优先于 False 优先于 None（保守不轻易免扣）
+    cur_bool = existing.get("is_deduction_counted")
+    inc_bool = incoming.get("is_deduction_counted")
+    if cur_bool is True or inc_bool is True:
+        existing["is_deduction_counted"] = True
+    elif cur_bool is False or inc_bool is False:
+        existing["is_deduction_counted"] = False
+    existing["independent_defect"] = bool(existing.get("independent_defect")) or bool(
+        incoming.get("independent_defect")
+    )
 
 
 def _default_suppression_note(primary_rule_id: str, custom_note: str = "") -> str:
@@ -75,63 +175,77 @@ def _default_suppression_note(primary_rule_id: str, custom_note: str = "") -> st
     return f"已由主责规则 {primary_rule_id} 扣分，不重复扣分"
 
 
-def resolve_cross_rule_deduplication(
+def resolve_event_level_deduplication(
     items: Iterable[Mapping[str, Any]],
     *,
     configured: Mapping[str, Mapping[str, Any]] | None = None,
-) -> dict[str, dict[str, Any]]:
-    """确定性、顺序无关的跨规则同事件防重复扣分解析。
+) -> dict[str, Any]:
+    """确定性、顺序无关的事件级跨规则防重复扣分解析。
 
-    返回被免除重复扣分的关联规则映射：
-    `secondary_rule_id -> {linked_primary_rule_id, dedup_group_key, suppression_note}`。
-    同一缺陷仅主责规则扣分一次；独立临床缺陷（如 04-02-06 vs 09-02-01）绝不误合并。
+    仅在可靠证据证明属于同一医疗事件与同一缺陷时允许免重复扣分；
+    当事件标识单侧或双侧缺失时，绝不静默免扣，保留各自独立扣分并标注
+    `dedup_evidence_status="event_identity_unproven"`。
     """
-    confirmed_meta: dict[str, dict[str, Any]] = {}
+    slots: dict[tuple[str, str], dict[str, Any]] = {}
+    confirmed_by_rule: dict[str, set[str]] = {}
     for item in items:
         if not isinstance(item, Mapping):
             continue
         if item.get("is_confirmed_issue") is not True:
             continue
-        rule_id = _norm_rule_id(item.get("rule_id") or item.get("rule_code"))
+        meta = _extract_linkage_meta(item)
+        rule_id = meta["rule_id"]
         if not rule_id:
             continue
-        meta = _extract_linkage_meta(item)
-        if rule_id not in confirmed_meta:
-            confirmed_meta[rule_id] = meta
+        ekey = meta["effective_event_key"]
+        slot_key = (rule_id, ekey)
+        if slot_key not in slots:
+            slots[slot_key] = dict(meta)
         else:
-            existing = confirmed_meta[rule_id]
-            for key, val in meta.items():
-                if val and not existing.get(key):
-                    existing[key] = val
+            _merge_slot_meta(slots[slot_key], meta)
+        confirmed_by_rule.setdefault(rule_id, set()).add(ekey)
 
-    if not confirmed_meta:
-        return {}
+    if not slots:
+        return {
+            "suppressed_events": {},
+            "unproven_events": {},
+            "fully_suppressed_rules": {},
+            "active_rules": [],
+            "rule_evidence_notes": {},
+        }
 
-    suppressed: dict[str, dict[str, Any]] = {}
+    suppressed_events: dict[tuple[str, str], dict[str, Any]] = {}
+    unproven_events: dict[tuple[str, str], dict[str, Any]] = {}
 
-    # 1. 显式 linked_primary_rule_id / is_deduction_counted=False
-    for rule_id in sorted(confirmed_meta):
-        meta = confirmed_meta[rule_id]
-        primary = meta["linked_primary_rule_id"]
-        if (
-            primary
-            and primary != rule_id
-            and (primary in confirmed_meta or meta["is_deduction_counted"] is False)
-        ):
-            suppressed[rule_id] = {
-                "linked_primary_rule_id": primary,
-                "dedup_group_key": meta["dedup_group_key"] or f"linked:{primary}",
-                "suppression_note": _default_suppression_note(primary, meta["linked_defect_note"]),
+    def _record_unproven(
+        slot_key: tuple[str, str],
+        *,
+        candidate_primary_rule_id: str = "",
+        dedup_group_key: str = "",
+    ) -> None:
+        if slot_key in suppressed_events:
+            return
+        existing = unproven_events.get(slot_key)
+        if existing is None:
+            unproven_events[slot_key] = {
+                "rule_id": slot_key[0],
+                "event_key": slot_key[1],
+                "dedup_evidence_status": _EVENT_IDENTITY_UNPROVEN_STATUS,
+                "dedup_evidence_note": _EVENT_IDENTITY_UNPROVEN_NOTE,
+                "candidate_primary_rule_id": candidate_primary_rule_id,
+                "dedup_group_key": dedup_group_key,
             }
-
-    # 2. 显式共享 dedup_group_key 的多条确诊规则（按主责标记 > 内置主责 > 扣分高 > 规则号字典序确定主责）
-    by_group: dict[str, list[str]] = {}
-    for rule_id in sorted(confirmed_meta):
-        if rule_id in suppressed:
-            continue
-        gkey = confirmed_meta[rule_id]["dedup_group_key"]
-        if gkey:
-            by_group.setdefault(gkey, []).append(rule_id)
+        else:
+            if candidate_primary_rule_id and (
+                not existing["candidate_primary_rule_id"]
+                or candidate_primary_rule_id < existing["candidate_primary_rule_id"]
+            ):
+                existing["candidate_primary_rule_id"] = candidate_primary_rule_id
+            if dedup_group_key and (
+                not existing["dedup_group_key"]
+                or dedup_group_key < existing["dedup_group_key"]
+            ):
+                existing["dedup_group_key"] = dedup_group_key
 
     def _deduction_weight(rid: str) -> Decimal:
         if configured and rid in configured:
@@ -141,63 +255,249 @@ def resolve_cross_rule_deduplication(
                 return Decimal("0")
         return Decimal("0")
 
-    for gkey, members in sorted(by_group.items()):
+    # 1. 显式 linked_primary_rule_id：仅当主责规则确实形成有效违规且无事件身份冲突/单侧缺失时生效
+    for slot_key in sorted(slots):
+        rule_id, ekey = slot_key
+        meta = slots[slot_key]
+        if meta["independent_defect"] or meta["is_deduction_counted"] is True:
+            continue
+        primary = meta["linked_primary_rule_id"]
+        if not primary or primary == rule_id:
+            continue
+        if _is_forbidden_merge_pair(rule_id, primary):
+            continue
+        primary_ekeys = confirmed_by_rule.get(primary)
+        if not primary_ekeys:
+            # 主责规则未形成有效违规，严禁关联规则凭空免扣
+            continue
+
+        if ekey:
+            if (primary, ekey) in slots and (primary, ekey) not in suppressed_events:
+                suppressed_events[slot_key] = {
+                    "rule_id": rule_id,
+                    "event_key": ekey,
+                    "linked_primary_rule_id": primary,
+                    "dedup_group_key": meta["dedup_group_key"] or f"linked:{primary}",
+                    "suppression_note": _default_suppression_note(
+                        primary, meta["linked_defect_note"]
+                    ),
+                    "dedup_evidence_status": "same_event_verified",
+                }
+            elif "" in primary_ekeys:
+                _record_unproven(
+                    slot_key,
+                    candidate_primary_rule_id=primary,
+                    dedup_group_key=meta["dedup_group_key"] or f"linked:{primary}",
+                )
+        else:
+            # 双方均无 event_key 时，仅在显式 is_deduction_counted=False 且主责槽位亦无冲突 event_key 时生效
+            if meta["is_deduction_counted"] is False and (primary, "") in slots:
+                if (primary, "") not in suppressed_events:
+                    suppressed_events[slot_key] = {
+                        "rule_id": rule_id,
+                        "event_key": "",
+                        "linked_primary_rule_id": primary,
+                        "dedup_group_key": meta["dedup_group_key"] or f"linked:{primary}",
+                        "suppression_note": _default_suppression_note(
+                            primary, meta["linked_defect_note"]
+                        ),
+                        "dedup_evidence_status": "explicit_primary_link_verified",
+                    }
+            else:
+                _record_unproven(
+                    slot_key,
+                    candidate_primary_rule_id=primary,
+                    dedup_group_key=meta["dedup_group_key"] or f"linked:{primary}",
+                )
+
+    # 2. 显式共享 dedup_group_key：仅当双方均具备非空且完全一致的可靠事件标识时合并
+    by_group_and_event: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    by_group_all: dict[str, list[tuple[str, str]]] = {}
+    for slot_key in sorted(slots):
+        if slot_key in suppressed_events:
+            continue
+        rule_id, ekey = slot_key
+        meta = slots[slot_key]
+        if meta["independent_defect"]:
+            continue
+        gkey = meta["dedup_group_key"]
+        if not gkey:
+            continue
+        by_group_all.setdefault(gkey, []).append(slot_key)
+        if ekey:
+            by_group_and_event.setdefault((gkey, ekey), []).append(slot_key)
+
+    for (gkey, ekey), members in sorted(by_group_and_event.items()):
         if len(members) < 2:
             continue
-        primary = sorted(
+        primary_slot = sorted(
             members,
-            key=lambda rid: (
-                0 if confirmed_meta[rid]["is_deduction_counted"] is True else 1,
-                0 if rid in _BUILTIN_PRIMARY_SET else 1,
-                -_deduction_weight(rid),
-                rid,
+            key=lambda sk: (
+                0 if slots[sk]["is_deduction_counted"] is True else 1,
+                0 if sk[0] in _BUILTIN_PRIMARY_SET else 1,
+                -_deduction_weight(sk[0]),
+                sk[0],
             ),
         )[0]
-        for rid in members:
-            if rid == primary:
+        primary_rule = primary_slot[0]
+        for sk in members:
+            if sk == primary_slot:
                 continue
-            suppressed[rid] = {
-                "linked_primary_rule_id": primary,
+            if _is_forbidden_merge_pair(sk[0], primary_rule):
+                continue
+            suppressed_events[sk] = {
+                "rule_id": sk[0],
+                "event_key": ekey,
+                "linked_primary_rule_id": primary_rule,
                 "dedup_group_key": gkey,
                 "suppression_note": _default_suppression_note(
-                    primary, confirmed_meta[rid]["linked_defect_note"]
+                    primary_rule, slots[sk]["linked_defect_note"]
                 ),
+                "dedup_evidence_status": "same_event_verified",
             }
 
-    # 3. 内置确定性规则组兜底防重（未携带冲突独立事件键时生效）
-    for rule_id in sorted(confirmed_meta):
-        if rule_id in suppressed:
+    # 共享同一 dedup_group_key 但存在空 event_key 的跨规则候选项：不合并，标注事件身份未证实
+    for gkey, members in sorted(by_group_all.items()):
+        distinct_rules = {sk[0] for sk in members}
+        if len(distinct_rules) < 2:
             continue
-        meta = confirmed_meta[rule_id]
-        if meta["independent_defect"]:
+        has_missing_ekey = any(sk[1] == "" and sk not in suppressed_events for sk in members)
+        if not has_missing_ekey:
+            continue
+        for sk in members:
+            if sk in suppressed_events:
+                continue
+            other_rules = sorted(
+                r for r in distinct_rules if r != sk[0] and not _is_forbidden_merge_pair(sk[0], r)
+            )
+            if not other_rules:
+                continue
+            if sk[1] == "" or any(
+                other_sk[0] != sk[0]
+                and other_sk[1] == ""
+                and other_sk not in suppressed_events
+                and not _is_forbidden_merge_pair(sk[0], other_sk[0])
+                for other_sk in members
+            ):
+                _record_unproven(
+                    sk,
+                    candidate_primary_rule_id=other_rules[0],
+                    dedup_group_key=gkey,
+                )
+
+    # 3. 内置确定性规则组兜底防重：仅当双方具备非空且完全一致的可靠事件标识（含死亡记录同住院唯一特例）
+    for slot_key in sorted(slots):
+        if slot_key in suppressed_events:
+            continue
+        rule_id, ekey = slot_key
+        meta = slots[slot_key]
+        if meta["independent_defect"] or meta["is_deduction_counted"] is True:
             continue
         builtin = _BUILTIN_PRIMARY_BY_SECONDARY.get(rule_id)
         if builtin is None:
             continue
         group_key, primary = builtin
-        if primary not in confirmed_meta or primary in suppressed:
+        if _is_forbidden_merge_pair(rule_id, primary):
             continue
-        primary_meta = confirmed_meta[primary]
-        # 若双方携带了不同的显式事件键或不同的显式防重分组键，说明属不同事件，绝不误合并
-        if (
-            meta["event_key"]
-            and primary_meta["event_key"]
-            and meta["event_key"] != primary_meta["event_key"]
-        ):
+        primary_ekeys = confirmed_by_rule.get(primary)
+        if not primary_ekeys:
             continue
-        if (
-            meta["dedup_group_key"]
-            and primary_meta["dedup_group_key"]
-            and meta["dedup_group_key"] != primary_meta["dedup_group_key"]
-        ):
-            continue
-        suppressed[rule_id] = {
-            "linked_primary_rule_id": primary,
-            "dedup_group_key": meta["dedup_group_key"] or primary_meta["dedup_group_key"] or group_key,
-            "suppression_note": _default_suppression_note(primary, meta["linked_defect_note"]),
-        }
 
-    return suppressed
+        if ekey and (primary, ekey) in slots and (primary, ekey) not in suppressed_events:
+            primary_meta = slots[(primary, ekey)]
+            if (
+                meta["dedup_group_key"]
+                and primary_meta["dedup_group_key"]
+                and meta["dedup_group_key"] != primary_meta["dedup_group_key"]
+            ):
+                continue
+            suppressed_events[slot_key] = {
+                "rule_id": rule_id,
+                "event_key": ekey,
+                "linked_primary_rule_id": primary,
+                "dedup_group_key": (
+                    meta["dedup_group_key"] or primary_meta["dedup_group_key"] or group_key
+                ),
+                "suppression_note": _default_suppression_note(
+                    primary, meta["linked_defect_note"]
+                ),
+                "dedup_evidence_status": "same_event_verified",
+            }
+        elif not ekey or "" in primary_ekeys:
+            # 单侧或双侧缺失可靠 event_key：绝不静默免扣，保留各自扣分并标注事件身份未证实
+            _record_unproven(
+                slot_key,
+                candidate_primary_rule_id=primary,
+                dedup_group_key=meta["dedup_group_key"] or group_key,
+            )
+
+    fully_suppressed_rules: dict[str, dict[str, Any]] = {}
+    active_rules: list[str] = []
+    rule_evidence_notes: dict[str, dict[str, Any]] = {}
+
+    for rule_id in sorted(confirmed_by_rule):
+        rule_slots = [(rule_id, ek) for ek in sorted(confirmed_by_rule[rule_id])]
+        unsuppressed_slots = [sk for sk in rule_slots if sk not in suppressed_events]
+        if not unsuppressed_slots:
+            # 该规则的全部确诊事件均已被主责规则覆盖免扣
+            first_link = suppressed_events[rule_slots[0]]
+            fully_suppressed_rules[rule_id] = {
+                "linked_primary_rule_id": first_link["linked_primary_rule_id"],
+                "dedup_group_key": first_link["dedup_group_key"],
+                "suppression_note": first_link["suppression_note"],
+                "event_key": first_link["event_key"],
+                "dedup_evidence_status": first_link["dedup_evidence_status"],
+            }
+        else:
+            active_rules.append(rule_id)
+            for sk in unsuppressed_slots:
+                if sk in unproven_events:
+                    rule_evidence_notes[rule_id] = dict(unproven_events[sk])
+                    break
+
+    return {
+        "suppressed_events": suppressed_events,
+        "unproven_events": unproven_events,
+        "fully_suppressed_rules": fully_suppressed_rules,
+        "active_rules": active_rules,
+        "rule_evidence_notes": rule_evidence_notes,
+    }
+
+
+def resolve_item_dedup_note(
+    item: Mapping[str, Any],
+    event_resolution: Mapping[str, Any],
+) -> tuple[str, str]:
+    """按具体条目 (rule_id, effective_event_key) 解析 (免扣说明, 未证实事件身份说明)。"""
+    meta = _extract_linkage_meta(item)
+    rule_id = meta["rule_id"]
+    if not rule_id:
+        return "", ""
+    slot_key = (rule_id, meta["effective_event_key"])
+    suppressed = event_resolution.get("suppressed_events") or {}
+    if slot_key in suppressed:
+        return str(suppressed[slot_key].get("suppression_note") or ""), ""
+    unproven = event_resolution.get("unproven_events") or {}
+    if slot_key in unproven:
+        return "", str(unproven[slot_key].get("dedup_evidence_note") or "")
+    return "", ""
+
+
+def resolve_cross_rule_deduplication(
+    items: Iterable[Mapping[str, Any]],
+    *,
+    configured: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """确定性、顺序无关的跨规则同事件防重复扣分解析（规则级兼容摘要）。
+
+    返回全部确诊事件均被免除重复扣分的关联规则映射：
+    `secondary_rule_id -> {linked_primary_rule_id, dedup_group_key, suppression_note, ...}`。
+    同一缺陷仅在具备可靠同事件标识时由主责规则扣分一次；
+    独立临床缺陷（如 04-02-06 vs 09-02-01）与缺失事件标识的候选项绝不误合并。
+    """
+    return resolve_event_level_deduplication(items, configured=configured)[
+        "fully_suppressed_rules"
+    ]
 
 
 def _format_score_number(score: Decimal | float) -> str:
@@ -239,6 +539,7 @@ def evaluate_coverage_and_grade_protection(
         None: 0,
     }
     by_rule: dict[str, dict[str, Any]] = {}
+    rule_all_codes: dict[str, set[str | None]] = {}
     for raw in items:
         if not isinstance(raw, Mapping):
             continue
@@ -246,6 +547,7 @@ def evaluate_coverage_and_grade_protection(
         if not rule_id:
             continue
         projected = project_seven_state_status(raw)
+        rule_all_codes.setdefault(rule_id, set()).add(projected["business_status_code"])
         existing = by_rule.get(rule_id)
         if existing is None or state_priority.get(projected["business_status_code"], 0) > state_priority.get(
             existing["business_status_code"], 0
@@ -282,6 +584,7 @@ def evaluate_coverage_and_grade_protection(
     evaluable_denominator = total_included - confirmed_not_applicable_count
 
     withheld_reasons: list[str] = []
+    coverage_pct_text = "0.0%"
     if evaluable_denominator <= 0:
         coverage_dec = Decimal("0")
         coverage_pct_dec = Decimal("0.0")
@@ -291,6 +594,18 @@ def evaluate_coverage_and_grade_protection(
         coverage_pct_dec = (coverage_dec * Decimal("100")).quantize(_PCT_QUANT, rounding=ROUND_HALF_UP)
         if coverage_dec < _COVERAGE_THRESHOLD:
             withheld_reasons.append("low_evaluable_coverage")
+            # 防止 79.99% 等低于 80% 边界值因 1 位小数四舍五入显示成 80.0%
+            if coverage_pct_dec >= Decimal("80.0"):
+                coverage_pct_dec = (coverage_dec * Decimal("100")).quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_UP
+                )
+                if coverage_pct_dec >= Decimal("80.00"):
+                    coverage_pct_dec = Decimal("79.99")
+                coverage_pct_text = f"{coverage_pct_dec:.2f}%"
+            else:
+                coverage_pct_text = f"{coverage_pct_dec:.1f}%"
+        else:
+            coverage_pct_text = f"{coverage_pct_dec:.1f}%"
 
     # 仅读取现有正式评分标准中配置的关键/否决规则（is_veto / is_critical），绝不自行发明名单
     formal_critical_rules: list[str] = []
@@ -321,7 +636,12 @@ def evaluate_coverage_and_grade_protection(
         critical_rule_config_gap = None
         for rid in formal_critical_rules:
             proj = by_rule.get(rid)
-            if proj is None or proj["business_status_code"] not in {"S01", "S02", "S03"}:
+            all_codes = rule_all_codes.get(rid) or set()
+            if (
+                proj is None
+                or proj["business_status_code"] not in {"S01", "S02", "S03"}
+                or any(code not in {"S01", "S02", "S03"} for code in all_codes)
+            ):
                 unevaluated_critical_rule_ids.append(rid)
         if unevaluated_critical_rule_ids:
             withheld_reasons.append("critical_rule_not_evaluated")
@@ -338,7 +658,7 @@ def evaluate_coverage_and_grade_protection(
     evaluable_coverage = float(coverage_dec.quantize(_RATIO_QUANT, rounding=ROUND_HALF_UP))
     evaluable_coverage_pct = float(coverage_pct_dec)
 
-    summary_parts = [f"可评价覆盖率{evaluable_coverage_pct:.1f}%"]
+    summary_parts = [f"可评价覆盖率{coverage_pct_text}"]
     if evaluable_denominator <= 0:
         summary_parts[0] = "可评价覆盖率0.0%（无可评价规则）"
     if insufficient_data_count > 0:
@@ -476,34 +796,40 @@ def score_result(
         }
     )
 
-    dedup_links = resolve_cross_rule_deduplication(item_list, configured=configured)
+    event_dedup = resolve_event_level_deduplication(item_list, configured=configured)
+    dedup_links = event_dedup["fully_suppressed_rules"]
+    suppressed_events = event_dedup["suppressed_events"]
+    rule_evidence_notes = event_dedup["rule_evidence_notes"]
     deductions: list[dict[str, Any]] = []
     suppressed_deductions: list[dict[str, Any]] = []
     unscored: list[str] = []
     raw_by_group: dict[str, Decimal] = {}
     veto_hit = False
-    for rule_id in confirmed:
+
+    for (rule_id, ekey), link in sorted(suppressed_events.items()):
         config = configured.get(rule_id)
-        if rule_id in dedup_links:
-            link = dedup_links[rule_id]
-            original_amount = (
-                _float(_decimal(config["deduction"]))
-                if config is not None and config.get("enabled", True)
-                else 0.0
-            )
-            suppressed_deductions.append(
-                {
-                    "rule_id": rule_id,
-                    "group_name": str(config["group_name"]) if config is not None else "",
-                    "linked_primary_rule_id": link["linked_primary_rule_id"],
-                    "dedup_group_key": link["dedup_group_key"],
-                    "original_deduction": original_amount,
-                    "applied_deduction": 0.0,
-                    "deduction_suppressed": True,
-                    "suppression_note": link["suppression_note"],
-                }
-            )
-            continue
+        original_amount = (
+            _float(_decimal(config["deduction"]))
+            if config is not None and config.get("enabled", True)
+            else 0.0
+        )
+        suppressed_deductions.append(
+            {
+                "rule_id": rule_id,
+                "event_key": ekey,
+                "group_name": str(config["group_name"]) if config is not None else "",
+                "linked_primary_rule_id": link["linked_primary_rule_id"],
+                "dedup_group_key": link["dedup_group_key"],
+                "original_deduction": original_amount,
+                "applied_deduction": 0.0,
+                "deduction_suppressed": True,
+                "suppression_note": link["suppression_note"],
+                "dedup_evidence_status": link["dedup_evidence_status"],
+            }
+        )
+
+    for rule_id in event_dedup["active_rules"]:
+        config = configured.get(rule_id)
         if config is None:
             unscored.append(rule_id)
             continue
@@ -520,14 +846,17 @@ def score_result(
         is_veto = bool(config.get("is_veto"))
         veto_hit = veto_hit or is_veto
         raw_by_group[group_name] = raw_by_group.get(group_name, Decimal("0")) + amount
-        deductions.append(
-            {
-                "rule_id": rule_id,
-                "group_name": group_name,
-                "deduction": _float(amount),
-                "is_veto": is_veto,
-            }
-        )
+        deduction_entry: dict[str, Any] = {
+            "rule_id": rule_id,
+            "group_name": group_name,
+            "deduction": _float(amount),
+            "is_veto": is_veto,
+        }
+        evidence_info = rule_evidence_notes.get(rule_id)
+        if evidence_info:
+            deduction_entry["dedup_evidence_status"] = evidence_info["dedup_evidence_status"]
+            deduction_entry["dedup_evidence_note"] = evidence_info["dedup_evidence_note"]
+        deductions.append(deduction_entry)
 
     def group_order(name: str) -> tuple[int, str]:
         group = groups.get(name) or {}
@@ -594,6 +923,7 @@ def score_result(
         "deductions": deductions,
         "suppressed_deductions": suppressed_deductions,
         "dedup_links": dedup_links,
+        "dedup_evidence_notes": rule_evidence_notes,
         "group_deductions": group_deductions,
         "unscored_rule_ids": unscored,
         "standard_id": standard.get("id"),

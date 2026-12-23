@@ -6,49 +6,67 @@
  */
 import type { BatchJobRecordIdentity } from '@/services/sichuan-rule-workspace-service'
 
+import {
+  evaluateCaseCoverageSummary,
+  projectSevenState,
+  resolveDedupDecision,
+  type CaseCoverageSummary,
+  type SevenStateCode,
+  type SevenStateInput,
+  type SevenStateProjection,
+} from '@/domain/customer-qc/sevenStateProjection'
 import { AI_REVIEW_LABELS, isAiSuggestion } from '@/domain/customer-qc/status-policy'
+import { QC_RESULT_STATUS_LABELS } from '@/views/workstation-v4/utils/qcResultStatusLabels'
 
 export type ReviewStatusKey =
   | keyof typeof AI_REVIEW_LABELS
   | 'non_compliant'
   | 'data_gap'
+  | 'manual_review'
+  | 'evaluation_pending'
+  | 'technical_error'
   | 'compliant'
   | 'not_applicable'
-  | 'pending'
   | 'paused'
 
 export const REVIEW_STATUS_ORDER: ReviewStatusKey[] = [
   'non_compliant',
   'data_gap',
+  'manual_review',
+  'evaluation_pending',
+  'technical_error',
   'ai_suggested_non_compliant',
   'ai_suggested_compliant',
   'compliant',
   'not_applicable',
-  'pending',
   'paused',
 ]
 
 export const REVIEW_STATUS_LABELS: Record<ReviewStatusKey, string> = {
   ...AI_REVIEW_LABELS,
   non_compliant: '不合规',
-  data_gap: '数据不足',
-  compliant: '合规',
-  not_applicable: '不适用',
-  pending: '需人工复核 / 技术异常',
+  data_gap: QC_RESULT_STATUS_LABELS.data_gap,
+  manual_review: QC_RESULT_STATUS_LABELS.uncertain,
+  evaluation_pending: QC_RESULT_STATUS_LABELS.evaluation_pending,
+  technical_error: QC_RESULT_STATUS_LABELS.technical_error,
+  compliant: QC_RESULT_STATUS_LABELS.compliant,
+  not_applicable: QC_RESULT_STATUS_LABELS.not_applicable,
   paused: '暂停占位',
 }
 
 export const REVIEW_STATUS_TONES: Record<
   ReviewStatusKey,
-  'danger' | 'warning' | 'success' | 'neutral'
+  'danger' | 'warning' | 'success' | 'info' | 'neutral'
 > = {
   ai_suggested_non_compliant: 'warning',
   ai_suggested_compliant: 'neutral',
   non_compliant: 'danger',
   data_gap: 'warning',
+  manual_review: 'info',
+  evaluation_pending: 'info',
+  technical_error: 'danger',
   compliant: 'success',
   not_applicable: 'neutral',
-  pending: 'neutral',
   paused: 'neutral',
 }
 
@@ -79,6 +97,11 @@ export type ReviewItem = {
   summary: string
   suggestion: string
   evidence: ReviewEvidence[]
+  businessStatusCode?: SevenStateCode | null
+  businessStatusLabel?: string
+  businessReasonSummary?: string
+  dedupNote?: string
+  dedupEvidenceNote?: string
 }
 
 export type ReviewChapterGroup = { chapter: string; items: ReviewItem[] }
@@ -95,19 +118,101 @@ export type ReviewRecord = {
   counts: Record<ReviewStatusKey, number>
   failedCount: number
   items: ReviewItem[]
+  coverageSummary?: CaseCoverageSummary | null
 }
 
 export type TopIssueRule = { ruleCode: string; title: string; recordCount: number }
 
-export function reviewStatusOf(canonicalStatus: string): ReviewStatusKey {
-  if (isAiSuggestion(canonicalStatus)) return canonicalStatus
-  if (canonicalStatus === 'non_compliant') return 'non_compliant'
-  // 与服务端 paused_placeholder_count 一致，失败或未知状态仍单独展示。
-  if (canonicalStatus === 'not_executed') return 'paused'
-  if (canonicalStatus === 'data_gap') return 'data_gap'
-  if (canonicalStatus === 'compliant') return 'compliant'
-  if (canonicalStatus === 'not_applicable') return 'not_applicable'
-  return 'pending'
+export function reviewStatusFromSevenState(
+  projection: SevenStateProjection,
+  fallbackStatus?: string,
+): ReviewStatusKey {
+  if (fallbackStatus && isAiSuggestion(fallbackStatus) && projection.code === 'S05') {
+    return fallbackStatus
+  }
+  switch (projection.code) {
+    case 'S01':
+      return 'compliant'
+    case 'S02':
+      return 'non_compliant'
+    case 'S03':
+      return 'not_applicable'
+    case 'S04':
+      return 'data_gap'
+    case 'S05':
+      return 'manual_review'
+    case 'S06':
+      return 'evaluation_pending'
+    case 'S07':
+      return 'technical_error'
+    default:
+      return projection.key === 'not_executed' ? 'paused' : 'data_gap'
+  }
+}
+
+export function reviewStatusOf(input: string | SevenStateInput): ReviewStatusKey {
+  if (input && typeof input === 'object') {
+    const rawStatus = String(input.status || input.result_status || '').trim().toLowerCase()
+    const proj = projectSevenState(input)
+    return reviewStatusFromSevenState(proj, rawStatus)
+  }
+  const normalized = String(input || '').trim().toLowerCase()
+  if (isAiSuggestion(normalized)) return normalized
+  if (normalized === 'non_compliant') return 'non_compliant'
+  // 与服务端 paused_placeholder_count 一致，技术异常、需人工复核、暂未到评价时点严格分离。
+  if (normalized === 'not_executed') return 'paused'
+  if (normalized === 'data_gap' || normalized === 'insufficient_data') return 'data_gap'
+  if (normalized === 'evaluation_pending') return 'evaluation_pending'
+  if (
+    [
+      'technical_error',
+      'technical_failure',
+      'failed',
+      'error',
+      'technical_error_internal',
+      'rejected_by_system',
+    ].includes(normalized)
+  ) {
+    return 'technical_error'
+  }
+  if (['uncertain', 'evaluation_unknown', 'manual_review'].includes(normalized)) {
+    return 'manual_review'
+  }
+  if (normalized === 'compliant') return 'compliant'
+  if (normalized === 'not_applicable') return 'not_applicable'
+  return reviewStatusFromSevenState(projectSevenState({ status: normalized }))
+}
+
+function isSevenStateLike(value: unknown): value is SevenStateInput {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const rec = value as Record<string, unknown>
+  return (
+    typeof rec.status === 'string' ||
+    typeof rec.result_status === 'string' ||
+    typeof rec.reason_code === 'string' ||
+    typeof rec.business_status_code === 'string'
+  )
+}
+
+export function enrichReviewItemWithSevenState(
+  reviewItem: ReviewItem,
+  rawItem: SevenStateInput | undefined,
+  recordRawItems: readonly SevenStateInput[] = [],
+): ReviewItem {
+  if (!rawItem) return reviewItem
+  const projection = projectSevenState(rawItem)
+  const rawStatus = String(rawItem.status || rawItem.result_status || '').trim().toLowerCase()
+  const mappedStatus = reviewStatusFromSevenState(projection, rawStatus)
+  const dedup = resolveDedupDecision(rawItem, recordRawItems.length ? recordRawItems : [rawItem])
+  return {
+    ...reviewItem,
+    status: mappedStatus,
+    businessStatusCode: projection.code,
+    businessStatusLabel: projection.label,
+    businessReasonSummary: projection.reasonSummary,
+    dedupNote: dedup.suppressed ? dedup.suppressionNote : '',
+    dedupEvidenceNote: !dedup.suppressed ? dedup.dedupEvidenceNote : '',
+  }
 }
 
 export function ruleChapterName(ruleCode: string): string {
@@ -126,8 +231,16 @@ export function cleanRuleTitle(name: string): string {
 
 export function emptyReviewCounts(): Record<ReviewStatusKey, number> {
   return {
-    non_compliant: 0, data_gap: 0, compliant: 0, not_applicable: 0, pending: 0, paused: 0,
-    ai_suggested_non_compliant: 0, ai_suggested_compliant: 0,
+    non_compliant: 0,
+    data_gap: 0,
+    manual_review: 0,
+    evaluation_pending: 0,
+    technical_error: 0,
+    compliant: 0,
+    not_applicable: 0,
+    paused: 0,
+    ai_suggested_non_compliant: 0,
+    ai_suggested_compliant: 0,
   }
 }
 
@@ -146,27 +259,34 @@ export function buildReviewRecords<T>(
     failedRecordRefs?: readonly string[]
   },
 ): ReviewRecord[] {
-  const grouped = new Map<string, ReviewItem[]>()
+  const groupedRaw = new Map<string, T[]>()
   // 先用本轮已授权病例范围建立完整入口，避免仅含确定问题的 items 投影挡住零问题病例。
   for (const recordRef of options.identities.keys()) {
     const key = String(recordRef || '').trim()
-    if (key && !grouped.has(key)) grouped.set(key, [])
+    if (key && !groupedRaw.has(key)) groupedRaw.set(key, [])
   }
   const failedCounts = new Map<string, number>()
   for (const rawRef of options.failedRecordRefs || []) {
     const key = String(rawRef || '').trim()
     if (!key) continue
-    if (!grouped.has(key)) grouped.set(key, [])
+    if (!groupedRaw.has(key)) groupedRaw.set(key, [])
     failedCounts.set(key, (failedCounts.get(key) || 0) + 1)
   }
   for (const item of items) {
     const key = options.recordKey(item)
-    if (!grouped.has(key)) grouped.set(key, [])
-    grouped.get(key)?.push(options.toReviewItem(item))
+    if (!groupedRaw.has(key)) groupedRaw.set(key, [])
+    groupedRaw.get(key)?.push(item)
   }
-  const records = Array.from(grouped.entries()).map(([key, reviewItems], index) => {
+  const records = Array.from(groupedRaw.entries()).map(([key, rawItems], index) => {
     const identity = options.identities.get(key)
     const sequence = identity?.sequence || index + 1
+    const sevenStateRawItems = rawItems.filter(isSevenStateLike)
+    const reviewItems = rawItems.map((raw) => {
+      const base = options.toReviewItem(raw)
+      return isSevenStateLike(raw)
+        ? enrichReviewItemWithSevenState(base, raw, sevenStateRawItems)
+        : base
+    })
     const counts = emptyReviewCounts()
     for (const item of reviewItems) counts[item.status] += 1
     return {
@@ -181,6 +301,9 @@ export function buildReviewRecords<T>(
       counts,
       failedCount: failedCounts.get(key) || 0,
       items: reviewItems,
+      coverageSummary: sevenStateRawItems.length
+        ? evaluateCaseCoverageSummary(sevenStateRawItems)
+        : null,
     }
   })
   // 问题多的病历排前；同数按任务中的病历顺序。

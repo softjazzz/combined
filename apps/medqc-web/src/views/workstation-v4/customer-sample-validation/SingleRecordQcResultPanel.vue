@@ -35,12 +35,14 @@
             >
           </div>
           <div
-            v-if="!confirmedResultsOnly && coverageInfo && viewItems.length > 0"
+            v-if="!confirmedResultsOnly && coverageInfo && (viewItems.length > 0 || coverageInfo.source === 'backend')"
             class="result-coverage-banner"
             :class="{ 'is-withheld': coverageInfo.gradeWithheld }"
             data-testid="single-record-coverage-banner"
           >
-            <strong v-if="coverageInfo.gradeWithheld">{{ coverageInfo.scoreDisplay }}</strong>
+            <strong v-if="coverageInfo.gradeWithheld || coverageInfo.source === 'backend'">{{
+              coverageInfo.scoreDisplay
+            }}</strong>
             <span>{{ coverageInfo.coverageSummary }}</span>
           </div>
           <div class="result-conclusion__foot">
@@ -255,6 +257,12 @@
                 class="result-dedup-badge"
                 data-testid="single-record-dedup-note"
                 >{{ item.dedupNote }}</span
+              >
+              <span
+                v-else-if="item.dedupEvidenceNote"
+                class="result-dedup-badge is-unproven"
+                data-testid="single-record-dedup-evidence-note"
+                >{{ item.dedupEvidenceNote }}</span
               >
             </span>
             <span
@@ -669,7 +677,10 @@
 
 <script setup lang="ts">
 import { message } from 'ant-design-vue'
-import { evaluateCaseCoverageSummary } from '@/domain/customer-qc/sevenStateProjection'
+import {
+  evaluateCaseCoverageSummary,
+  type AuthoritativeCaseCoverage,
+} from '@/domain/customer-qc/sevenStateProjection'
 import { QC_RESULT_STATUS_LABELS } from '../utils/qcResultStatusLabels'
 import {
   ArrowRight,
@@ -729,6 +740,8 @@ const props = withDefaults(
     items: SingleRecordQcResultItem[]
     copyDocumentTitle?: (evidence: SingleRecordQcEvidence) => string
     executionCounts?: SingleRecordExecutionCounts
+    coverageSummary?: AuthoritativeCaseCoverage | null
+    criticalRuleIds?: string[]
     selectedKey?: string
     presentationMode?: 'flat' | 'grouped'
     loading?: boolean
@@ -1229,8 +1242,13 @@ const conclusionHeadline = computed(() => {
   return `集中在${unique.slice(0, 2).join('、')}${unique.length > 2 ? '等' : ''}`
 })
 const coverageInfo = computed(() => {
-  if (!props.items.length) return null
-  return evaluateCaseCoverageSummary(props.items)
+  const hasBackendSummary = Boolean(props.coverageSummary)
+  if (!props.items.length && !hasBackendSummary) return null
+  const options: AuthoritativeCaseCoverage = {
+    ...(props.coverageSummary || {}),
+    ...(props.criticalRuleIds?.length ? { critical_rule_ids: props.criticalRuleIds } : {}),
+  }
+  return evaluateCaseCoverageSummary(props.items, options)
 })
 const conclusionStats = computed(() => {
   if (confirmedResultsOnly.value) return []

@@ -569,7 +569,12 @@
                 <td>{{ formatTime(row.completed_at) }}</td>
                 <td>
                   <template v-if="row.grade_withheld">
-                    <strong>{{ row.score_display || `暂计${scoreText(row.score)}分｜暂未评级` }}</strong>
+                    <strong>{{
+                      row.score_display ||
+                      (row.score == null
+                        ? row.grade_display || '暂未评级'
+                        : `暂计${scoreText(row.score)}分｜暂未评级`)
+                    }}</strong>
                     <small v-if="row.coverage_summary">{{ row.coverage_summary }}</small>
                   </template>
                   <template v-else>

@@ -275,11 +275,11 @@ def test_finalizer_accepts_wp_c_dedup_linkage_keys_in_display_facts() -> None:
 
 
 def test_cross_rule_dedup_ct_mri_culture_critical_value_and_explicit_links() -> None:
-    # CT/MRI 06-01-01/04/05 -> 仅 06-01-04 扣一次 (3.0)
+    # CT/MRI 同一次检查 06-01-01/04/05 -> 仅 06-01-04 扣一次 (3.0)
     ct_items = [
-        _item("LX0609-06-01-01", "non_compliant"),
-        _item("LX0609-06-01-04", "non_compliant"),
-        _item("LX0609-06-01-05", "non_compliant"),
+        _item("LX0609-06-01-01", "non_compliant", customer_display_facts={"event_key": "exam-001"}),
+        _item("LX0609-06-01-04", "non_compliant", customer_display_facts={"event_key": "exam-001"}),
+        _item("LX0609-06-01-05", "non_compliant", customer_display_facts={"event_key": "exam-001"}),
     ]
     ct_scored = score_result(ct_items, _standard())
     assert ct_scored["score"] == 97.0
@@ -295,9 +295,12 @@ def test_cross_rule_dedup_ct_mri_culture_critical_value_and_explicit_links() -> 
     # 顺序无关
     assert score_result(list(reversed(ct_items)), _standard()) == ct_scored
 
-    # 培养 06-03-03/04 -> 仅 06-03-03 扣一次 (3.0)
+    # 培养同一次检验 06-03-03/04 -> 仅 06-03-03 扣一次 (3.0)
     culture_scored = score_result(
-        [_item("LX0609-06-03-03", "non_compliant"), _item("LX0609-06-03-04", "non_compliant")],
+        [
+            _item("LX0609-06-03-03", "non_compliant", customer_display_facts={"lab_id": "LAB-01"}),
+            _item("LX0609-06-03-04", "non_compliant", customer_display_facts={"lab_id": "LAB-01"}),
+        ],
         _standard(),
     )
     assert culture_scored["score"] == 97.0
@@ -306,16 +309,22 @@ def test_cross_rule_dedup_ct_mri_culture_critical_value_and_explicit_links() -> 
 
     # 若仅 06-03-04 违规（03 已合规，说明已记结果但未分析）-> 06-03-04 独立正常扣分 (2.0)
     culture_04_only = score_result(
-        [_item("LX0609-06-03-03", "compliant"), _item("LX0609-06-03-04", "non_compliant")],
+        [
+            _item("LX0609-06-03-03", "compliant", customer_display_facts={"lab_id": "LAB-01"}),
+            _item("LX0609-06-03-04", "non_compliant", customer_display_facts={"lab_id": "LAB-01"}),
+        ],
         _standard(),
     )
     assert culture_04_only["score"] == 98.0
     assert [d["rule_id"] for d in culture_04_only["deductions"]] == ["LX0609-06-03-04"]
     assert culture_04_only["suppressed_deductions"] == []
 
-    # 危急值 06-04-01/02 -> 仅 06-04-02 扣一次 (4.0)
+    # 危急值同一次事件 06-04-01/02 -> 仅 06-04-02 扣一次 (4.0)
     cv_scored = score_result(
-        [_item("LX0609-06-04-01", "non_compliant"), _item("LX0609-06-04-02", "non_compliant")],
+        [
+            _item("LX0609-06-04-01", "non_compliant", customer_display_facts={"critical_value_id": "CV-01"}),
+            _item("LX0609-06-04-02", "non_compliant", customer_display_facts={"critical_value_id": "CV-01"}),
+        ],
         _standard(),
     )
     assert cv_scored["score"] == 96.0
@@ -494,8 +503,8 @@ def test_full_chain_consistency_scoring_report_aggregator_and_all_exports(monkey
     monkeypatch.setattr(report, "authorized_report_institute", lambda actor_id: None)
     std = _standard()
     case_items = [
-        _item("LX0609-06-01-04", "non_compliant", conclusion="CT报告后24小时未记录病程"),
-        _item("LX0609-06-01-05", "non_compliant", conclusion="阳性CT结果未分析"),
+        _item("LX0609-06-01-04", "non_compliant", conclusion="CT报告后24小时未记录病程", customer_display_facts={"event_key": "exam-101"}),
+        _item("LX0609-06-01-05", "non_compliant", conclusion="阳性CT结果未分析", customer_display_facts={"event_key": "exam-101"}),
         _item("LX0609-06-02-01", "data_gap", reason_code="evaluation_window_not_mature", conclusion="病理报告尚未到期"),
         _item("LX0609-10-01-01", "data_gap", reason_code="source_empty", conclusion="未取得经治医师变更记录"),
         _item("LX0609-08-01-04", "data_gap", reason_code="manual_review_required", conclusion="恶性肿瘤诊断存在冲突"),
@@ -638,8 +647,8 @@ def test_full_chain_consistency_scoring_report_aggregator_and_all_exports(monkey
     defect_svc = DefectExportService()
     annotated = defect_svc.annotate_cross_rule_dedup(
         [
-            {"record_id": "V1", "rule_id": "LX0609-06-01-04", "rule_name": "CT24h记录", "description": "未记"},
-            {"record_id": "V1", "rule_id": "LX0609-06-01-05", "rule_name": "CT阳性分析", "description": "未分析"},
+            {"record_id": "V1", "rule_id": "LX0609-06-01-04", "rule_name": "CT24h记录", "description": "未记", "event_key": "exam-101"},
+            {"record_id": "V1", "rule_id": "LX0609-06-01-05", "rule_name": "CT阳性分析", "description": "未分析", "event_key": "exam-101"},
         ]
     )
     translated = [defect_svc._translate_row(row) for row in annotated]

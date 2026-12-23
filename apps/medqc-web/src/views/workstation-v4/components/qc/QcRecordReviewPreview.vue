@@ -148,11 +148,15 @@
             >{{ stat.label }} {{ stat.count }}</span>
           </div>
           <p
-            v-if="!confirmedResultsOnly && previewCoverageInfo && viewItems.length > 0"
+            v-if="
+              !confirmedResultsOnly &&
+              previewCoverageInfo &&
+              (viewItems.length > 0 || previewCoverageInfo.source === 'backend')
+            "
             class="preview-conclusion__coverage"
             data-testid="preview-coverage-banner"
           >
-            <strong v-if="previewCoverageInfo.gradeWithheld">{{
+            <strong v-if="previewCoverageInfo.gradeWithheld || previewCoverageInfo.source === 'backend'">{{
               previewCoverageInfo.scoreDisplay
             }}</strong>
             <span>{{ previewCoverageInfo.coverageSummary }}</span>
@@ -303,7 +307,11 @@
 
 <script setup lang="ts">
 import { ArrowRight, ArrowUpRight, ClipboardCheck, FileText, RotateCcw } from 'lucide-vue-next'
-import { evaluateCaseCoverageSummary } from '@/domain/customer-qc/sevenStateProjection'
+import {
+  evaluateCaseCoverageSummary,
+  type AuthoritativeCaseCoverage,
+  type SevenStateCode,
+} from '@/domain/customer-qc/sevenStateProjection'
 import { QC_RESULT_STATUS_LABELS } from '../../utils/qcResultStatusLabels'
 import { Select } from 'ant-design-vue'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
@@ -375,11 +383,49 @@ const previewIssueCount = computed(
   () => tabs.value.find((tab) => tab.key === 'non_compliant')?.count || 0,
 )
 const previewCoverageInfo = computed(() => {
-  if (!items.value.length) return null
   const raw = loadedResult.value as unknown as Record<string, unknown> | null
-  const score = typeof raw?.score === 'number' ? raw.score : null
-  const grade = typeof raw?.grade === 'string' ? raw.grade : null
-  return evaluateCaseCoverageSummary(items.value, { score, grade })
+  const hasBackendAuth = Boolean(
+    raw &&
+      (typeof raw.grade_withheld === 'boolean' ||
+        Array.isArray(raw.grade_withheld_reasons) ||
+        Array.isArray(raw.unevaluated_critical_rule_ids) ||
+        (typeof raw.score_display === 'string' && raw.score_display.trim()) ||
+        (typeof raw.coverage_summary === 'string' && raw.coverage_summary.trim())),
+  )
+  if (!items.value.length && !hasBackendAuth) return null
+  const authoritative: AuthoritativeCaseCoverage = {
+    score: typeof raw?.score === 'number' ? raw.score : null,
+    grade: typeof raw?.grade === 'string' ? raw.grade : null,
+    grade_withheld: typeof raw?.grade_withheld === 'boolean' ? raw.grade_withheld : undefined,
+    grade_withheld_reasons: Array.isArray(raw?.grade_withheld_reasons)
+      ? (raw.grade_withheld_reasons as string[])
+      : undefined,
+    grade_display: typeof raw?.grade_display === 'string' ? raw.grade_display : undefined,
+    score_display: typeof raw?.score_display === 'string' ? raw.score_display : undefined,
+    evaluable_coverage:
+      typeof raw?.evaluable_coverage === 'number' ? raw.evaluable_coverage : undefined,
+    evaluable_coverage_pct:
+      typeof raw?.evaluable_coverage_pct === 'number' ? raw.evaluable_coverage_pct : undefined,
+    evaluable_numerator:
+      typeof raw?.evaluable_numerator === 'number' ? raw.evaluable_numerator : undefined,
+    evaluable_denominator:
+      typeof raw?.evaluable_denominator === 'number' ? raw.evaluable_denominator : undefined,
+    coverage_summary: typeof raw?.coverage_summary === 'string' ? raw.coverage_summary : undefined,
+    seven_state_counts:
+      raw?.seven_state_counts && typeof raw.seven_state_counts === 'object'
+        ? (raw.seven_state_counts as Partial<Record<SevenStateCode, number>>)
+        : undefined,
+    critical_rule_config_status:
+      typeof raw?.critical_rule_config_status === 'string'
+        ? raw.critical_rule_config_status
+        : undefined,
+    critical_rule_config_gap:
+      typeof raw?.critical_rule_config_gap === 'string' ? raw.critical_rule_config_gap : undefined,
+    unevaluated_critical_rule_ids: Array.isArray(raw?.unevaluated_critical_rule_ids)
+      ? (raw.unevaluated_critical_rule_ids as string[])
+      : undefined,
+  }
+  return evaluateCaseCoverageSummary(items.value, authoritative)
 })
 const previewStats = computed(() => {
   if (confirmedResultsOnly.value || !previewCoverageInfo.value) return []

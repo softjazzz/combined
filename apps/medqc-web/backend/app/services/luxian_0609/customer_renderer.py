@@ -655,6 +655,10 @@ _FINALIZER_RULE_DATA_GAP_CUSTOMER_MESSAGES = {
         "LX0609-07-04-01",
         "transfusion_comparison_fields_unavailable",
     ): "已确认存在术中输血，但三份文书的比对资料不完整，暂时无法完成一致性核对。",
+    (
+        "LX0609-06-02-01",
+        "evaluation_window_not_mature",
+    ): "病理检查报告尚未到期，暂未到评价时点，本次暂不判定病理报告缺失。",
 }
 _DEFAULT_FINALIZER_DATA_GAP_CUSTOMER_MESSAGE = (
     "现有资料不足，暂时无法完成本项质控；请补充或同步相关资料后重新评估。"
@@ -1773,6 +1777,11 @@ _RULE_NOT_APPLICABLE_MESSAGES = {
         "阳性细菌培养结果的 24 小时评价窗口尚未结束",
         "截至本次冻结评价时点，阳性培养报告出具后尚未满 24 小时，本次暂不判定分析缺失。",
         "无需提前补写；请在评价窗口结束后按届时病历资料重新评估。",
+    ),
+    ("LX0609-06-02-01", "evaluation_window_not_mature"): (
+        "病理检查报告尚未到期，暂不判定报告缺失",
+        "截至本次冻结评价时点，病理检查报告尚未达到评价时限，本次暂不判定病理报告缺失。",
+        "无需提前补写；请在病理报告出具或到期后按届时病历资料重新评估。",
     ),
     ("LX0609-06-02-02", "trigger_absent_complete"): (
         "本次未发现病理取材事件",
@@ -6508,6 +6517,10 @@ def handbook_customer_message(
         if normalized_rule_id == "LX0609-06-02-01":
             # 病理事件中还包含取消和关联未决的申请，事件总数不能充当报告份数。
             if normalized_status == "data_gap":
+                if str(facts.get("reason_code") or "").strip().lower() == "evaluation_window_not_mature":
+                    return _RULE_NOT_APPLICABLE_MESSAGES[
+                        ("LX0609-06-02-01", "evaluation_window_not_mature")
+                    ]
                 if event_count == 0:
                     return (
                         "本次未见可核对的病理检查或报告，暂无法判断报告是否齐全。",

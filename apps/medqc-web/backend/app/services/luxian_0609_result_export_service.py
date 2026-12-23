@@ -131,14 +131,64 @@ def _item_seven_state(item: Mapping[str, Any]) -> dict[str, Any]:
     return project_seven_state_status(item)
 
 
-def _item_coverage_summary(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def _item_coverage_summary(
+    items: Sequence[Mapping[str, Any]],
+    result: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     from .scoring_service import evaluate_coverage_and_grade_protection
 
-    return evaluate_coverage_and_grade_protection(items)
+    local = evaluate_coverage_and_grade_protection(items)
+    if not isinstance(result, Mapping):
+        return local
+    # 若后端评分摘要已返回权威评级保护结论，导出必须以权威结论为准，绝不被本地重算覆盖
+    has_auth_withheld = type(result.get("grade_withheld")) is bool
+    auth_reasons = (
+        [str(r).strip() for r in result.get("grade_withheld_reasons") or [] if str(r).strip()]
+        if isinstance(result.get("grade_withheld_reasons"), list)
+        else None
+    )
+    auth_uneval_crit = (
+        [str(r).strip().upper() for r in result.get("unevaluated_critical_rule_ids") or [] if str(r).strip()]
+        if isinstance(result.get("unevaluated_critical_rule_ids"), list)
+        else None
+    )
+    merged = dict(local)
+    if auth_uneval_crit is not None:
+        merged["unevaluated_critical_rule_ids"] = auth_uneval_crit
+    if auth_reasons is not None:
+        merged["grade_withheld_reasons"] = list(auth_reasons)
+        if auth_uneval_crit and "critical_rule_not_evaluated" not in merged["grade_withheld_reasons"]:
+            merged["grade_withheld_reasons"].append("critical_rule_not_evaluated")
+    if has_auth_withheld:
+        merged["grade_withheld"] = bool(
+            result.get("grade_withheld")
+            or (auth_uneval_crit and len(auth_uneval_crit) > 0)
+            or (auth_reasons and len(auth_reasons) > 0)
+        )
+    elif merged.get("unevaluated_critical_rule_ids"):
+        merged["grade_withheld"] = True
+        if "critical_rule_not_evaluated" not in merged["grade_withheld_reasons"]:
+            merged["grade_withheld_reasons"] = [
+                *merged["grade_withheld_reasons"],
+                "critical_rule_not_evaluated",
+            ]
+    if isinstance(result.get("coverage_summary"), str) and result["coverage_summary"].strip():
+        merged["coverage_summary"] = result["coverage_summary"].strip()
+    elif merged.get("unevaluated_critical_rule_ids") and "关键/否决规则未完成评价" not in merged["coverage_summary"]:
+        merged["coverage_summary"] = (
+            f"{merged['coverage_summary']}，{len(merged['unevaluated_critical_rule_ids'])}项关键/否决规则未完成评价"
+        )
+    if isinstance(result.get("evaluable_coverage_pct"), (int, float)):
+        merged["evaluable_coverage_pct"] = float(result["evaluable_coverage_pct"])
+    if isinstance(result.get("score_display"), str) and result["score_display"].strip():
+        merged["score_display"] = result["score_display"].strip()
+    if isinstance(result.get("grade_display"), str) and result["grade_display"].strip():
+        merged["grade_display"] = result["grade_display"].strip()
+    return merged
 
 
-def _item_dedup_links(items: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
-    from .scoring_service import resolve_cross_rule_deduplication
+def _item_event_dedup(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    from .scoring_service import resolve_event_level_deduplication
 
     normalized = [
         {
@@ -152,22 +202,17 @@ def _item_dedup_links(items: Sequence[Mapping[str, Any]]) -> dict[str, dict[str,
         for item in items
         if isinstance(item, Mapping)
     ]
-    return resolve_cross_rule_deduplication(normalized)
+    return resolve_event_level_deduplication(normalized)
 
 
-def _dedup_note_for(item: Mapping[str, Any], dedup_links: Mapping[str, Mapping[str, Any]]) -> str:
-    rule_id = _text(item.get("rule_id") or item.get("rule_code")).upper()
-    link = dedup_links.get(rule_id)
-    if link:
-        return _text(link.get("suppression_note"))
-    facts = item.get("customer_display_facts")
-    if isinstance(facts, Mapping) and facts.get("is_deduction_counted") is False:
-        primary = _text(facts.get("linked_primary_rule_id")).upper()
-        note = _text(facts.get("linked_defect_note"))
-        if note:
-            return note
-        if primary:
-            return f"已由主责规则 {primary} 扣分，不重复扣分"
+def _dedup_note_for(item: Mapping[str, Any], event_dedup: Mapping[str, Any]) -> str:
+    from .scoring_service import resolve_item_dedup_note
+
+    suppression_note, evidence_note = resolve_item_dedup_note(item, event_dedup)
+    if suppression_note:
+        return suppression_note
+    if evidence_note:
+        return evidence_note
     return ""
 
 
@@ -184,9 +229,9 @@ def export_single_record_result_html(
         raise ValueError("只有通过读取校验的已保存结果可以导出")
     items = [item for item in result.get("items") or [] if isinstance(item, Mapping)]
     counts = _status_counts(items)
-    coverage = _item_coverage_summary(items)
+    coverage = _item_coverage_summary(items, result)
     seven_counts = coverage["seven_state_counts"]
-    dedup_links = _item_dedup_links(items)
+    event_dedup = _item_event_dedup(items)
     groups: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
     for item in items:
         groups[_text(item.get("source_document")) or "其他质控点"].append(item)
@@ -206,7 +251,7 @@ def export_single_record_result_html(
     score_badge = ""
     if coverage["grade_withheld"]:
         raw_score = result.get("score")
-        score_prefix = (
+        score_prefix = _text(coverage.get("score_display")) or (
             f"暂计{raw_score:g}分｜暂未评级"
             if isinstance(raw_score, (int, float))
             else "暂未评级"
@@ -216,8 +261,11 @@ def export_single_record_result_html(
             f' · {_escape(coverage["coverage_summary"])}</p>'
         )
     else:
+        auth_score_display = _text(coverage.get("score_display"))
         score_badge = (
-            f'<p class="coverage-banner"><b>{_escape(coverage["coverage_summary"])}</b></p>'
+            f'<p class="coverage-banner"><b>{_escape(auth_score_display)}</b> · {_escape(coverage["coverage_summary"])}</p>'
+            if auth_score_display
+            else f'<p class="coverage-banner"><b>{_escape(coverage["coverage_summary"])}</b></p>'
         )
     sections: list[str] = []
     for source_document, group_items in groups.items():
@@ -226,7 +274,7 @@ def export_single_record_result_html(
             status = _text(item.get("status")).lower()
             seven = _item_seven_state(item)
             badge_text = seven["business_reason_summary"] or seven["business_status_label"]
-            dedup_note = _dedup_note_for(item, dedup_links)
+            dedup_note = _dedup_note_for(item, event_dedup)
             evidence = _evidence_text(item)
             facts = "".join(
                 f'<div><span>{_escape(label)}</span><strong>{_escape(value)}</strong></div>'
@@ -417,13 +465,13 @@ def export_filtered_record_results_workbook(
         result = results.get(identity, {"state": "not_found", "items": []})
         label, counts = _result_summary(result)
         items = [item for item in result.get("items") or [] if isinstance(item, Mapping)]
-        coverage = _item_coverage_summary(items)
+        coverage = _item_coverage_summary(items, result)
         seven_counts = coverage["seven_state_counts"]
-        dedup_links = _item_dedup_links(items)
+        event_dedup = _item_event_dedup(items)
         grade_state = (
             "暂未评级"
             if coverage["grade_withheld"]
-            else (_text(result.get("grade")) or "具备评级条件")
+            else (_text(coverage.get("grade_display")) or _text(result.get("grade")) or "具备评级条件")
         )
         summary.append(
             [
@@ -448,7 +496,7 @@ def export_filtered_record_results_workbook(
         )
         for item in items:
             seven = _item_seven_state(item)
-            dedup_note = _dedup_note_for(item, dedup_links)
+            dedup_note = _dedup_note_for(item, event_dedup)
             row = [
                 _excel_text(record.get("patient_name")),
                 _excel_text(identity[2]),

@@ -49,15 +49,18 @@ def _seven_state_and_dedup_columns(
     items: Sequence[Dict[str, Any]],
 ) -> List[tuple[str, str, str]]:
     from ..luxian_0609.customer_renderer import project_seven_state_status
-    from ..scoring_service import resolve_cross_rule_deduplication
+    from ..scoring_service import (
+        resolve_event_level_deduplication,
+        resolve_item_dedup_note,
+    )
 
-    # 按 record_ref 分组防重，避免跨病历误关联
+    # 按 record_ref 与医疗事件分组防重，避免跨病历/跨事件误关联
     by_record: Dict[str, List[Dict[str, Any]]] = {}
     for item in items:
         rec = str(item.get("record_ref") or "").strip()
         by_record.setdefault(rec, []).append(item)
-    dedup_by_record: Dict[str, Dict[str, Dict[str, Any]]] = {
-        rec: resolve_cross_rule_deduplication(rec_items)
+    dedup_by_record: Dict[str, Dict[str, Any]] = {
+        rec: resolve_event_level_deduplication(rec_items)
         for rec, rec_items in by_record.items()
     }
     extras: List[tuple[str, str, str]] = []
@@ -68,9 +71,10 @@ def _seven_state_and_dedup_columns(
         seven_tag = f"{code} {label}" if code else label
         reason_summary = str(seven.get("business_reason_summary") or label)
         rec = str(item.get("record_ref") or "").strip()
-        rid = str(item.get("rule_id") or item.get("rule_code") or "").strip().upper()
-        link = dedup_by_record.get(rec, {}).get(rid)
-        dedup_note = str(link.get("suppression_note") or "") if link else ""
+        suppression_note, evidence_note = resolve_item_dedup_note(
+            item, dedup_by_record.get(rec) or {}
+        )
+        dedup_note = suppression_note or evidence_note
         extras.append((seven_tag, reason_summary, dedup_note))
     return extras
 

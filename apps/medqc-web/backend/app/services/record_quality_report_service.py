@@ -200,6 +200,8 @@ class CaseRow:
     seven_state_counts: dict[str, int] = field(default_factory=dict)
     critical_rule_config_status: str | None = None
     critical_rule_config_gap: str | None = None
+    unevaluated_critical_rule_ids: list[str] = field(default_factory=list)
+    dedup_evidence_notes: dict[str, dict[str, Any]] = field(default_factory=dict)
     veto_rule_ids: list[str] = field(default_factory=list)
     score_status: str = "no_standard"
     review_state: str | None = None
@@ -312,7 +314,7 @@ def build_report_context(
     """读取并装配报表病例行；只在这里访问各 owner，汇总与下钻共用同一病例集。"""
     from .scoring_service import (
         evaluate_coverage_and_grade_protection,
-        resolve_cross_rule_deduplication,
+        resolve_event_level_deduplication,
         score_result,
     )
     from .workstation.luxian_0609_result_analysis_service import (
@@ -448,7 +450,8 @@ def build_report_context(
                     )
                     version_classifications[version_key] = {}
             classifications = version_classifications[version_key]
-        dedup_links = resolve_cross_rule_deduplication(projected)
+        event_dedup = resolve_event_level_deduplication(projected)
+        dedup_links = event_dedup["fully_suppressed_rules"]
         coverage_snapshot = evaluate_coverage_and_grade_protection(projected)
         rows.append(
             CaseRow(
@@ -457,21 +460,14 @@ def build_report_context(
                 department=_text(record.get("department"), "未分科室"),
                 doctor=_text(record.get("attending_physician"), "未登记主治医师"),
                 completed_at=_text(raw.get("completed_at")),
-                auto_defect_rule_ids=sorted(
-                    {
-                        _text(item.get("rule_id")).upper()
-                        for item in projected
-                        if item.get("is_confirmed_issue") is True
-                        and _text(item.get("rule_id"))
-                        and _text(item.get("rule_id")).upper() not in dedup_links
-                    }
-                ),
+                auto_defect_rule_ids=list(event_dedup["active_rules"]),
                 grade_withheld=coverage_snapshot["grade_withheld"],
                 grade_display="暂未评级" if coverage_snapshot["grade_withheld"] else None,
                 evaluable_coverage=coverage_snapshot["evaluable_coverage"],
                 coverage_summary=coverage_snapshot["coverage_summary"],
                 grade_withheld_reasons=list(coverage_snapshot["grade_withheld_reasons"]),
                 dedup_links=dedup_links,
+                dedup_evidence_notes=dict(event_dedup["rule_evidence_notes"]),
                 seven_state_counts=dict(coverage_snapshot["seven_state_counts"]),
                 rule_statuses=_projected_rule_statuses(projected),
                 classifications=classifications,
@@ -542,9 +538,22 @@ def build_report_context(
         row.grade_withheld_reasons = list(scored["grade_withheld_reasons"])
         row.suppressed_deductions = list(scored["suppressed_deductions"])
         row.dedup_links = dict(scored["dedup_links"])
+        row.dedup_evidence_notes = dict(scored.get("dedup_evidence_notes") or {})
+        row.auto_defect_rule_ids = sorted(
+            {
+                _text(item.get("rule_id")).upper()
+                for item in projected_by_identity[row.identity]
+                if item.get("is_confirmed_issue") is True
+                and _text(item.get("rule_id"))
+                and _text(item.get("rule_id")).upper() not in row.dedup_links
+            }
+        )
         row.seven_state_counts = dict(scored["seven_state_counts"])
         row.critical_rule_config_status = scored["critical_rule_config_status"]
         row.critical_rule_config_gap = scored["critical_rule_config_gap"]
+        row.unevaluated_critical_rule_ids = list(
+            scored.get("unevaluated_critical_rule_ids") or []
+        )
         row.veto_rule_ids = sorted(
             {d["rule_id"] for d in scored["deductions"] if d.get("is_veto")}
         )
@@ -1193,7 +1202,13 @@ def _record_item(ctx: ReportContext, row: CaseRow) -> dict[str, Any]:
         "evaluable_coverage": row.evaluable_coverage,
         "coverage_summary": row.coverage_summary,
         "grade_withheld_reasons": list(row.grade_withheld_reasons),
-        "suppressed_defect_count": len(row.dedup_links),
+        "unevaluated_critical_rule_ids": list(row.unevaluated_critical_rule_ids),
+        "suppressed_defect_count": (
+            len(row.suppressed_deductions)
+            if row.score_status == "scored"
+            else len(row.dedup_links)
+        ),
+        "dedup_evidence_notes": dict(row.dedup_evidence_notes),
         "score_status": row.score_status,
         "veto_hit": bool(row.veto_rule_ids) if row.score_status == "scored" else None,
         "review_state": row.review_state,
