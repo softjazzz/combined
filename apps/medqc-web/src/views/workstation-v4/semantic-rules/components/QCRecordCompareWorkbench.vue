@@ -227,6 +227,60 @@
                   : '查看医嘱'
             }}
           </button>
+          <div
+            v-if="showPaperReaderControls"
+            class="emr-reader-controls"
+            data-testid="emr-reader-controls"
+          >
+            <div
+              v-if="canToggleRawView"
+              class="mq-segmented mq-segmented--sm"
+              role="tablist"
+              aria-label="病历阅读视图切换"
+            >
+              <button
+                type="button"
+                role="tab"
+                class="mq-segmented__item"
+                data-testid="emr-mode-structured"
+                :aria-selected="effectivePaperViewMode === 'structured'"
+                :class="{ 'is-active': effectivePaperViewMode === 'structured' }"
+                @click="setPaperViewMode('structured')"
+              >
+                结构化阅读
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="mq-segmented__item"
+                data-testid="emr-mode-raw"
+                :aria-selected="effectivePaperViewMode === 'raw'"
+                :class="{ 'is-active': effectivePaperViewMode === 'raw' }"
+                @click="setPaperViewMode('raw')"
+              >
+                原始内容
+              </button>
+            </div>
+            <div
+              class="mq-segmented mq-segmented--sm emr-font-segmented"
+              role="group"
+              aria-label="病历正文字号"
+            >
+              <button
+                v-for="opt in PAPER_FONT_OPTIONS"
+                :key="opt.size"
+                type="button"
+                class="mq-segmented__item"
+                :data-testid="`emr-font-${opt.size}`"
+                :aria-pressed="paperFontSize === opt.size"
+                :class="{ 'is-active': paperFontSize === opt.size }"
+                :title="`正文字号 ${opt.size}px`"
+                @click="paperFontSize = opt.size"
+              >
+                {{ opt.label }}
+              </button>
+            </div>
+          </div>
           <span
             v-if="!documentOnly || showLocationFeedback"
             class="record-location-chip"
@@ -291,6 +345,7 @@
           v-else-if="selectedDocument"
           ref="recordScroller"
           class="record-content-scroll"
+          :class="{ 'is-clinical-paper': isClinicalPaperDocument }"
           tabindex="0"
         >
           <ReadonlyMedicalOrderTable
@@ -305,58 +360,123 @@
             "
             :display="selectedDocument.frontpage_display"
           />
-          <div
-            v-else-if="documentSectionViews.length"
-            class="record-content-sections"
+          <ReadonlyMedicalDocumentContent
+            v-else-if="hasStructuredReportFallback(selectedDocument)"
+            :document="selectedDocument"
+          />
+          <article
+            v-else
+            class="emr-paper-sheet"
+            :style="{ '--emr-font-size': `${paperFontSize}px` }"
+            data-testid="emr-paper-sheet"
           >
-            <section
-              v-for="section in documentSectionViews"
-              :key="section.key"
-              class="record-content-section"
-              :class="{
-                'is-evidence-target': section.isMatchedSection,
-                'has-block-highlight': section.isBlockHighlight,
-              }"
-              :data-section-key="section.key"
+            <header class="emr-paper-header">
+              <h2 class="emr-paper-title">
+                {{ resolveDocumentDisplayTitle(selectedDocument) }}
+              </h2>
+              <div
+                v-if="paperHeaderMetaItems.length"
+                class="emr-paper-meta"
+              >
+                <div
+                  v-for="item in paperHeaderMetaItems"
+                  :key="item.key"
+                  class="emr-paper-meta-item"
+                  :class="{ 'is-missing': item.isMissing }"
+                >
+                  <span>{{ item.label }}</span>
+                  <b>{{ item.value }}</b>
+                </div>
+              </div>
+            </header>
+
+            <div
+              v-if="effectivePaperViewMode === 'structured' && documentSectionViews.length"
+              class="record-content-sections"
             >
-              <h3 class="record-content-section-title">
-                {{ section.displayLabel }}
-              </h3>
-              <p class="record-content-section-text">
-                <span>{{ section.parts.before }}</span><mark
-                  v-if="section.parts.match"
+              <section
+                v-for="section in documentSectionViews"
+                :key="section.key"
+                class="record-content-section"
+                :class="{
+                  'is-evidence-target': section.isMatchedSection,
+                  'has-block-highlight': section.isBlockHighlight,
+                  'is-unclassified': section.isUnclassified,
+                }"
+                :data-section-key="section.key"
+              >
+                <h3 class="record-content-section-title">
+                  <template v-if="section.headingParts.match || section.separatorParts.match">
+                    <span>{{ section.headingParts.before }}</span><mark
+                      v-if="section.headingParts.match"
+                      :ref="setHighlightElement"
+                      class="record-evidence-highlight"
+                      :class="{ 'is-interactive': Boolean(selectedIssueKey) }"
+                      :tabindex="selectedIssueKey ? 0 : undefined"
+                      @click="selectedIssueKey ? emitSelectedIssue() : undefined"
+                      @keydown.enter="selectedIssueKey ? emitSelectedIssue() : undefined"
+                    >{{ section.headingParts.match }}</mark><span>{{ section.headingParts.after }}</span><template v-if="section.separatorParts.match"><span>{{ section.separatorParts.before }}</span><mark
+                      :ref="setHighlightElement"
+                      class="record-evidence-highlight"
+                      :class="{ 'is-interactive': Boolean(selectedIssueKey) }"
+                      :tabindex="selectedIssueKey ? 0 : undefined"
+                      @click="selectedIssueKey ? emitSelectedIssue() : undefined"
+                      @keydown.enter="selectedIssueKey ? emitSelectedIssue() : undefined"
+                    >{{ section.separatorParts.match }}</mark><span>{{ section.separatorParts.after }}</span></template>
+                  </template>
+                  <template v-else>{{ section.displayLabel }}</template>
+                </h3>
+                <p class="record-content-section-text">
+                  <span>{{ section.parts.before }}</span><mark
+                    v-if="section.parts.match"
+                    :ref="setHighlightElement"
+                    class="record-evidence-highlight"
+                    :class="{
+                      'is-block-highlight': section.isBlockHighlight,
+                      'is-interactive': Boolean(selectedIssueKey),
+                    }"
+                    :tabindex="selectedIssueKey ? 0 : undefined"
+                    @click="selectedIssueKey ? emitSelectedIssue() : undefined"
+                    @keydown.enter="selectedIssueKey ? emitSelectedIssue() : undefined"
+                  >{{ section.parts.match }}</mark><span>{{ section.parts.after }}</span>
+                </p>
+              </section>
+            </div>
+            <template v-else-if="hasUsableRawContent || documentTextParts.before || documentTextParts.match">
+              <div
+                v-if="effectivePaperViewMode === 'raw' && rawTextMetrics.totalChars > 0"
+                class="emr-raw-meta-strip"
+                data-testid="emr-raw-meta-strip"
+              >
+                <span>原始内容只读展示（保留源文本逻辑结构，零改写零删减）</span>
+                <span>总字数 <b>{{ rawTextMetrics.totalChars }}</b></span>
+                <span>LF=<b>{{ rawTextMetrics.lfCount }}</b> · CR=<b>{{ rawTextMetrics.crCount }}</b> · Tab=<b>{{ rawTextMetrics.tabCount }}</b></span>
+              </div>
+              <pre
+                class="record-content-text"
+                :class="{ 'is-raw-mode': effectivePaperViewMode === 'raw' }"
+              ><span>{{ documentTextParts.before }}</span><mark
+                  v-if="documentTextParts.match"
                   :ref="setHighlightElement"
                   class="record-evidence-highlight"
                   :class="{
-                    'is-block-highlight': section.isBlockHighlight,
+                    'is-block-highlight': documentTextIsBlockHighlight,
                     'is-interactive': Boolean(selectedIssueKey),
                   }"
                   :tabindex="selectedIssueKey ? 0 : undefined"
                   @click="selectedIssueKey ? emitSelectedIssue() : undefined"
                   @keydown.enter="selectedIssueKey ? emitSelectedIssue() : undefined"
-                >{{ section.parts.match }}</mark><span>{{ section.parts.after }}</span>
-              </p>
-            </section>
-          </div>
-          <ReadonlyMedicalDocumentContent
-            v-else-if="hasStructuredReportFallback(selectedDocument)"
-            :document="selectedDocument"
-          />
-          <pre
-            v-else
-            class="record-content-text"
-          ><span>{{ documentTextParts.before }}</span><mark
-                v-if="documentTextParts.match"
-                :ref="setHighlightElement"
-                class="record-evidence-highlight"
-                :class="{
-                  'is-block-highlight': documentTextIsBlockHighlight,
-                  'is-interactive': Boolean(selectedIssueKey),
-                }"
-                :tabindex="selectedIssueKey ? 0 : undefined"
-                @click="selectedIssueKey ? emitSelectedIssue() : undefined"
-                @keydown.enter="selectedIssueKey ? emitSelectedIssue() : undefined"
-          >{{ documentTextParts.match }}</mark><span>{{ documentTextParts.after }}</span></pre>
+              >{{ documentTextParts.match }}</mark><span>{{ documentTextParts.after }}</span></pre>
+            </template>
+            <div
+              v-else
+              class="record-content-empty emr-paper-empty"
+              data-testid="emr-paper-empty"
+            >
+              <strong>当前文书暂无正文内容</strong>
+              <span>该文书在当前快照中未包含可展示的结构化章节或原始正文。</span>
+            </div>
+          </article>
         </div>
         <div
           v-else-if="lazyResultDocuments && !loadError && (documents.length || ordersLoadState)"
@@ -646,6 +766,12 @@ import type {
 } from '@/views/workstation-v4/customer-sample-validation/types'
 import { groupPdfDocumentVersions } from '@/views/workstation-v4/customer-sample-validation/pdfDocumentVersions'
 import {
+  buildSectionEvidenceHighlights,
+  inspectRawTextLayoutMetrics,
+  parseContinuousClinicalSections,
+  verifyClinicalSlicesLossless,
+} from '@/views/workstation-v4/customer-sample-validation/clinicalPaperSections'
+import {
   buildSingleRecordQcResultItems,
   displayQcRuleName,
   recommendationEvidenceForSingleRecord,
@@ -755,6 +881,13 @@ const expandedIssueKey = ref('')
 const matchedRange = ref<{ start: number; end: number } | null>(null)
 const matchedSectionKey = ref('')
 const locationState = ref<LocationState>('idle')
+const paperViewMode = ref<'structured' | 'raw'>('structured')
+const paperFontSize = ref<14 | 16 | 18>(16)
+const PAPER_FONT_OPTIONS: Array<{ size: 14 | 16 | 18; label: string }> = [
+  { size: 14, label: '小' },
+  { size: 16, label: '标' },
+  { size: 18, label: '大' },
+]
 const mobileTab = ref<'record' | 'result'>('record')
 const recordScroller = ref<HTMLElement | null>(null)
 const highlightElement = ref<HTMLElement | null>(null)
@@ -930,16 +1063,140 @@ const documentTextParts = computed(() => {
 })
 const documentTextIsBlockHighlight = computed(() => isBlockEvidenceMatch(documentTextParts.value))
 
+const isClinicalPaperDocument = computed(() => {
+  const doc = selectedDocument.value
+  if (!doc || isDischargePrescriptionSelected.value) return false
+  if (isMedicalOrderDocument(doc)) return false
+  if (doc.document_type === 'mr' && Boolean(doc.frontpage_display)) return false
+  if (hasStructuredReportFallback(doc)) return false
+  return true
+})
+
+const rawTextMetrics = computed(() =>
+  inspectRawTextLayoutMetrics(selectedDocument.value?.content || ''),
+)
+
+const paperHeaderMetaItems = computed(() => {
+  const doc = selectedDocument.value
+  if (!doc) return []
+  const items: Array<{ key: string; label: string; value: string; isMissing?: boolean }> = []
+  const recordTime = resolveDocumentTime(doc)
+  items.push({
+    key: 'record-time',
+    label: resolveMedicalDocumentTimeLabel(doc),
+    value:
+      doc.directory_time_source === 'missing'
+        ? '缺失权威时间'
+        : formatDocumentTime(recordTime),
+    isMissing: !recordTime || doc.directory_time_source === 'missing',
+  })
+  if (doc.directory_time_source && doc.directory_time_source !== 'submit' && doc.submit_time) {
+    items.push({
+      key: 'submit-time',
+      label: '提交时间',
+      value: formatSeniorClock(doc.submit_time),
+    })
+  }
+  if (props.admissionTime) {
+    items.push({
+      key: 'admission-time',
+      label: '入院时间',
+      value: formatDocumentTime(props.admissionTime),
+    })
+  }
+  if (props.dischargeTime) {
+    items.push({
+      key: 'discharge-time',
+      label: '出院时间',
+      value: formatDocumentTime(props.dischargeTime),
+    })
+  }
+  return items
+})
+
+const hasUsableRawContent = computed(() => Boolean(selectedDocument.value?.content?.trim()))
+
+const EMPTY_EVIDENCE_PARTS = { before: '', match: '', after: '' }
+
+const parsedContinuousSectionBundle = computed(() => {
+  const document = selectedDocument.value
+  if (!document) return null
+  const rawSections = deduplicateMedicalDocumentSections(document.sections || [])
+  const content = document.content || ''
+  const isSingleRawBodySection =
+    rawSections.length === 1 &&
+    [rawSections[0]?.source_field, rawSections[0]?.key]
+      .map(normalizeReference)
+      .includes('record_content')
+
+  if (rawSections.length && !isSingleRawBodySection) return null
+
+  const sourceText = isSingleRawBodySection
+    ? displayMedicalDocumentSectionText(rawSections[0]!)
+    : content
+  if (!sourceText.trim()) return null
+
+  // 严禁使用 Math.max(0, indexOf(...)) 将无法定位的正文错误绑定到偏移 0
+  let baseOffset = 0
+  if (isSingleRawBodySection) {
+    if (!content) {
+      baseOffset = 0
+    } else {
+      const idx = content.indexOf(sourceText)
+      if (idx < 0 || idx !== content.lastIndexOf(sourceText)) {
+        return null
+      }
+      baseOffset = idx
+    }
+  }
+
+  const slices = parseContinuousClinicalSections(sourceText)
+  if (slices.length < 2 || !verifyClinicalSlicesLossless(sourceText, slices)) {
+    return null
+  }
+  return {
+    slices,
+    baseOffset,
+    sourceText,
+    singleSectionKey: isSingleRawBodySection ? rawSections[0]?.key || '' : '',
+  }
+})
+
 const documentSectionViews = computed(() => {
   const document = selectedDocument.value
-  const sections = deduplicateMedicalDocumentSections(document?.sections || [])
-  if (!document || !sections.length) return []
+  if (!document) return []
+  const rawSections = deduplicateMedicalDocumentSections(document.sections || [])
   const content = document.content || ''
   const range = matchedRange.value
+
+  const continuousBundle = parsedContinuousSectionBundle.value
+  if (continuousBundle) {
+    return continuousBundle.slices.map((slice) => {
+      const hl = buildSectionEvidenceHighlights(slice, continuousBundle.baseOffset, range)
+      return {
+        key: slice.key,
+        label: slice.label,
+        text: slice.text,
+        displayLabel: slice.label,
+        isMatchedSection:
+          matchedSectionKey.value === slice.key ||
+          (Boolean(continuousBundle.singleSectionKey) &&
+            matchedSectionKey.value === continuousBundle.singleSectionKey),
+        isBlockHighlight: !hl.headingParts.match && !hl.separatorParts.match && isBlockEvidenceMatch(hl.bodyParts),
+        isUnclassified: Boolean(slice.unclassified),
+        headingParts: hl.headingParts,
+        separatorParts: hl.separatorParts,
+        parts: hl.bodyParts,
+        matchedText: hl.matchedText,
+      }
+    })
+  }
+
+  if (!rawSections.length) return []
   let cursor = 0
-  return sections.map((section) => {
+  return rawSections.map((section) => {
     const text = displayMedicalDocumentSectionText(section)
-    const sectionStart = content.indexOf(text, cursor)
+    const sectionStart = content ? content.indexOf(text, cursor) : -1
     if (sectionStart >= 0) cursor = sectionStart + text.length
     const localStart =
       range &&
@@ -975,10 +1232,74 @@ const documentSectionViews = computed(() => {
       displayLabel: displaySectionLabel(preliminary?.label || section.label),
       isMatchedSection: matchedSectionKey.value === section.key,
       isBlockHighlight: isBlockEvidenceMatch(parts),
+      isUnclassified: false,
+      headingParts: EMPTY_EVIDENCE_PARTS,
+      separatorParts: EMPTY_EVIDENCE_PARTS,
       parts,
+      matchedText: parts.match,
     }
   })
 })
+
+/**
+ * 连续正文解析视图中，若当前证据区间无法被结构化视图完整覆盖（例如落在纯空白前导），
+ * 则安全回退至原始内容视图以完整保留精确高亮。
+ */
+const continuousMappingIncompleteForRange = computed(() => {
+  const bundle = parsedContinuousSectionBundle.value
+  const range = matchedRange.value
+  if (!bundle || !range || !hasUsableRawContent.value) return false
+  const expected = (selectedDocument.value?.content || '').slice(range.start, range.end)
+  if (!expected) return false
+  const rendered = documentSectionViews.value.map((sec) => sec.matchedText).join('')
+  return rendered !== expected
+})
+
+const effectivePaperViewMode = computed<'structured' | 'raw'>(() => {
+  if (continuousMappingIncompleteForRange.value && hasUsableRawContent.value) {
+    return 'raw'
+  }
+  if (paperViewMode.value === 'raw') {
+    // 仅有 sections、无有效 content 时自动回退结构化视图，杜绝跨文书切换空白页
+    if (!hasUsableRawContent.value && documentSectionViews.value.length > 0) {
+      return 'structured'
+    }
+    return 'raw'
+  }
+  if (!documentSectionViews.value.length && hasUsableRawContent.value) {
+    return 'raw'
+  }
+  return 'structured'
+})
+
+const canToggleRawView = computed(
+  () =>
+    isClinicalPaperDocument.value &&
+    documentSectionViews.value.length > 0 &&
+    hasUsableRawContent.value,
+)
+
+const showPaperReaderControls = computed(
+  () => isClinicalPaperDocument.value && !loading.value && !contentLoading.value,
+)
+
+function scrollPrimaryHighlightIntoView() {
+  const primaryMark =
+    recordScroller.value?.querySelector<HTMLElement>('mark.record-evidence-highlight') ||
+    highlightElement.value
+  primaryMark?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+}
+
+async function setPaperViewMode(mode: 'structured' | 'raw') {
+  if (mode === 'raw' && !hasUsableRawContent.value) return
+  if (mode === 'structured' && !documentSectionViews.value.length) return
+  if (paperViewMode.value === mode) return
+  paperViewMode.value = mode
+  await nextTick()
+  if (matchedRange.value) {
+    scrollPrimaryHighlightIntoView()
+  }
+}
 
 function formatDocumentTime(value?: string) {
   return formatMedicalDocumentTime(value)
@@ -1568,9 +1889,9 @@ async function applyLocatedDocument(
   matchedRange.value = supportsInlineHighlight ? range : null
   let hasVisibleQuoteHighlight = false
   if (matchedRange.value) {
-    if (documentSectionViews.value.length) {
+    if (effectivePaperViewMode.value === 'structured' && documentSectionViews.value.length) {
       hasVisibleQuoteHighlight = documentSectionViews.value.some((section) =>
-        Boolean(section.parts.match),
+        Boolean(section.matchedText),
       )
     } else {
       hasVisibleQuoteHighlight = Boolean(documentTextParts.value.match)
@@ -1606,7 +1927,7 @@ async function applyLocatedDocument(
     }
     activeOrderRow?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
   } else if (hasVisibleQuoteHighlight) {
-    highlightElement.value?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+    scrollPrimaryHighlightIntoView()
   } else if (effectiveSectionKey) {
     const sectionElement = Array.from(
       recordScroller.value?.querySelectorAll<HTMLElement>('[data-section-key]') || [],
@@ -2122,8 +2443,9 @@ function setHighlightElement(value: unknown) {
 }
 
 async function selectDocument(documentKey: string) {
-  ++documentSelectionSequence
+  const sequence = ++documentSelectionSequence
   selectedDocumentKey.value = documentKey
+  paperViewMode.value = 'structured'
   contentLoadError.value = ''
   historicalDischargeRecordNotice.value = ''
   dischargeRecordMissingNotice.value = ''
@@ -2139,6 +2461,10 @@ async function selectDocument(documentKey: string) {
   const summary = documents.value.find((document) => document.key === documentKey)
   if (summary && isMedicalOrderDocument(summary)) return
   await ensureDocumentLoaded(documentKey)
+  if (sequence === documentSelectionSequence) {
+    await nextTick()
+    recordScroller.value?.scrollTo?.({ top: 0 })
+  }
 }
 
 function isAdmissionRecordDocument(document: EditableMedicalRecordDocument) {
@@ -2690,37 +3016,160 @@ defineExpose({
   padding: 24px 30px 54px;
   scroll-behavior: smooth;
 }
+.record-content-scroll.is-clinical-paper {
+  background: var(--mq-bg-page);
+  padding: 18px 22px 56px;
+}
+.emr-reader-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+.emr-reader-controls + .record-location-chip {
+  margin-left: 4px;
+}
+.emr-font-segmented .mq-segmented__item {
+  padding: 0 9px;
+}
+.emr-paper-empty {
+  min-height: 160px;
+}
+.emr-paper-sheet {
+  --emr-font-size: 16px;
+  --emr-serif: 'Songti SC', 'Noto Serif SC', 'Source Han Serif SC', 'STSong', 'SimSun', serif;
+  width: 100%;
+  max-width: 880px;
+  margin: 0 auto;
+  padding: 34px 44px 44px;
+  border-radius: 4px;
+  background: var(--mq-bg-surface);
+  box-shadow:
+    0 0 0 1px var(--mq-border),
+    var(--mq-float-shadow);
+  color: var(--mq-text-primary);
+  font-family: var(--emr-serif);
+  font-size: var(--emr-font-size);
+  line-height: 1.9;
+}
+.emr-paper-header {
+  margin-bottom: 18px;
+  padding-bottom: 14px;
+  border-bottom: 1.5px solid var(--mq-text-primary);
+}
+.emr-paper-title {
+  margin: 0 0 14px;
+  color: var(--mq-text-primary);
+  font-family: var(--emr-serif);
+  font-size: 21px;
+  font-weight: 700;
+  line-height: 1.35;
+  letter-spacing: 0.14em;
+  text-align: center;
+}
+.emr-paper-meta {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 6px 18px;
+  font-family: var(--mq-font-family);
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--mq-text-tertiary);
+}
+.emr-paper-meta-item {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+.emr-paper-meta-item span {
+  flex: none;
+  color: var(--mq-text-tertiary);
+}
+.emr-paper-meta-item b {
+  color: var(--mq-text-primary);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.emr-paper-meta-item.is-missing b {
+  color: var(--mq-warning-text);
+  font-weight: 600;
+}
+.emr-raw-meta-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  margin-bottom: 14px;
+  padding: 7px 12px;
+  border: 1px solid var(--mq-border);
+  border-radius: 6px;
+  background: var(--mq-bg-page);
+  color: var(--mq-text-secondary);
+  font-family: var(--mq-font-family);
+  font-size: 12px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+.emr-raw-meta-strip span:first-child {
+  margin-right: auto;
+}
+.emr-raw-meta-strip b {
+  color: var(--mq-text-primary);
+  font-weight: 600;
+}
 .record-content-text {
-  max-width: 820px;
+  max-width: 100%;
   margin: 0;
-  color: #202124;
-  font-family: inherit;
-  font-size: 14px;
-  font-weight: 450;
-  line-height: 2;
+  color: var(--mq-text-primary);
+  font-family: var(--emr-serif);
+  font-size: var(--emr-font-size, 16px);
+  font-weight: 400;
+  line-height: 1.9;
   white-space: pre-wrap;
   word-break: break-word;
 }
+.record-content-text.is-raw-mode {
+  padding: 14px 16px;
+  border: 1px solid var(--mq-border);
+  border-radius: 6px;
+  background: var(--mq-bg-subtle);
+}
 .record-content-sections {
-  max-width: 820px;
+  max-width: 100%;
   margin: 0;
   display: grid;
   gap: 0;
 }
 .record-content-section {
+  display: grid;
+  grid-template-columns: 98px minmax(0, 1fr);
+  gap: 0 24px;
+  align-items: baseline;
   padding: 16px 0;
   border-bottom: 1px solid var(--mq-border);
   transition:
     background 240ms ease,
     box-shadow 240ms ease;
 }
+.record-content-section.is-unclassified {
+  margin-top: 8px;
+  padding: 14px 14px;
+  border: 1px dashed var(--mq-warning-border);
+  border-radius: 6px;
+  background: var(--mq-warning-bg);
+}
 .record-content-section.is-evidence-target {
   margin: 0 -14px;
   padding-right: 14px;
   padding-left: 14px;
-  border: 1px solid #bfdbfe;
-  border-radius: 10px;
-  background: #edf4ff;
+  border: 1px solid var(--mq-info-border);
+  border-radius: 8px;
+  background: var(--mq-info-bg);
   box-shadow: none;
 }
 .record-content-section.is-evidence-target.has-block-highlight {
@@ -2732,42 +3181,48 @@ defineExpose({
   box-shadow: none;
 }
 .record-content-section.is-evidence-target .record-content-section-title {
-  color: #1d4ed8;
+  color: var(--mq-brand-600);
 }
 .record-content-section:first-child {
-  padding-top: 2px;
+  padding-top: 4px;
 }
 .record-content-section:last-child {
   border-bottom: 0;
 }
 .record-content-section-title {
-  position: relative;
-  margin: 0 0 6px;
-  padding-inline-start: 10px;
+  margin: 0;
+  padding: 0;
   color: var(--mq-text-primary);
-  font-size: var(--mq-font-16);
-  font-weight: 700;
-  line-height: 24px;
+  font-family: var(--mq-font-family);
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.9;
+  letter-spacing: 0.03em;
 }
-.record-content-section-title::before {
-  position: absolute;
-  inset-block-start: 5px;
-  inset-inline-start: 0;
-  inline-size: 3px;
-  block-size: 14px;
-  border-radius: 2px;
-  background: currentColor;
-  opacity: 0.42;
-  content: '';
+.record-content-section.is-unclassified .record-content-section-title {
+  color: var(--mq-warning-text);
 }
 .record-content-section-text {
   margin: 0;
-  color: #202124;
-  font-size: 14px;
+  color: var(--mq-text-primary);
+  font-family: var(--emr-serif);
+  font-size: var(--emr-font-size, 16px);
   font-weight: 400;
-  line-height: 1.85;
+  line-height: 1.9;
   white-space: pre-wrap;
   word-break: break-word;
+}
+@media (max-width: 1380px) {
+  .record-content-scroll.is-clinical-paper {
+    padding: 14px 14px 48px;
+  }
+  .emr-paper-sheet {
+    padding: 24px 26px 34px;
+  }
+  .record-content-section {
+    grid-template-columns: 84px minmax(0, 1fr);
+    gap: 0 14px;
+  }
 }
 .record-evidence-highlight {
   padding: 2px 5px;
