@@ -191,6 +191,16 @@
                 查看结果
               </button>
               <button
+                v-if="compactReview && showBriefAction && row.visitId && row.patientId && row.instituteId"
+                class="qc-record-result-table__view-button"
+                data-testid="open-doctor-workstation"
+                type="button"
+                :aria-label="`进入${row.patientName || row.visitId || '当前病历'}医生工作台`"
+                @click.stop="emit('open-workstation', row.recordKey)"
+              >
+                医生工作台
+              </button>
+              <button
                 v-if="compactReview && showBriefAction && row.visitId"
                 class="qc-record-result-table__view-button qc-record-result-table__view-button--brief"
                 data-testid="open-ai-brief"
@@ -293,6 +303,7 @@ const emit = defineEmits<{
   'open-full': [recordKey: string]
   'open-record': [recordKey: string]
   'open-brief': [recordKey: string]
+  'open-workstation': [recordKey: string]
   'update:selectedRecordKeys': [recordKeys: string[]]
 }>()
 

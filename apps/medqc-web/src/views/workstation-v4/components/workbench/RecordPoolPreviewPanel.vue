@@ -74,6 +74,15 @@
 
       <footer class="pool-preview__actions">
         <button
+          v-if="canOpenDoctorWorkstation"
+          type="button"
+          class="mq-btn"
+          data-testid="record-pool-preview-workstation"
+          @click="openDoctorWorkstation"
+        >
+          医生工作台
+        </button>
+        <button
           type="button"
           class="mq-btn"
           data-testid="record-pool-preview-open"
@@ -103,7 +112,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, getCurrentInstance } from 'vue'
+import { buildDoctorWorkstationLocation } from '../../utils/doctorWorkstationRoute'
 import { useQcResultVisibility } from '@/composables/useQcResultVisibility'
 import type { WorkbenchRow } from './BatchTablePanel.vue'
 import { patientAvatarSrc } from '../qc/patient-avatar'
@@ -133,7 +143,26 @@ const emit = defineEmits<{
   'run-qc': [recordKey: string]
 }>()
 
+const instance = getCurrentInstance()
+const router = instance?.appContext.config.globalProperties.$router ?? null
+const route = instance?.appContext.config.globalProperties.$route ?? null
 const rowKey = computed(() => props.row?.recordKey || props.row?.id || '')
+const canOpenDoctorWorkstation = computed(() =>
+  Boolean(props.row?.instituteId && props.row?.patientId && props.row?.visitId && router),
+)
+function openDoctorWorkstation() {
+  const row = props.row
+  if (!row || !row.instituteId || !row.patientId || !row.visitId || !router) return
+  void router.push(
+    buildDoctorWorkstationLocation({
+      instituteId: row.instituteId,
+      patientId: row.patientId,
+      visitId: row.visitId,
+      tab: 'discharge',
+      from: route?.fullPath || '/workstation-v5/worklist',
+    }),
+  )
+}
 // 住院状态与列表共用同一口径
 const status = computed(() => (props.row ? resolvedHospitalizationStatus(props.row) : 'unknown'))
 const isDischarged = computed(() => status.value === 'discharged')

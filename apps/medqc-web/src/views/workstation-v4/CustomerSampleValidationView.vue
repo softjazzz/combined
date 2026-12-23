@@ -1340,6 +1340,15 @@
             >
               出院记录起草
             </button>
+            <button
+              v-if="editableCopySourceRecord"
+              type="button"
+              class="editable-copy-tab-link"
+              data-testid="sample-readonly-open-workstation"
+              @click="editableCopyOpen = false; openPatientDoctorWorkstation(editableCopySourceRecord)"
+            >
+              全屏医生工作台
+            </button>
           </div>
         </div>
         <header v-else class="editable-copy-hero">
@@ -1415,6 +1424,14 @@
               visit_id: editableCopySourceRecord.matched_visit_id || '',
             }"
             :documents="editableCopyDraft?.documents || []"
+            :patient-meta="{
+              name: editableCopySourceRecord.patient_name || undefined,
+              visitId: editableCopySourceRecord.matched_visit_id || undefined,
+              department: editableCopySourceRecord.department || undefined,
+              admission: editableCopySourceRecord.admission_time || undefined,
+              discharge: editableCopySourceRecord.discharge_time || undefined,
+            }"
+            auto-bootstrap
             @open-document="handleOpenSampleWardRoundDocument"
           />
         </div>
@@ -2183,6 +2200,7 @@ const {
   openCurrentTaskResult,
   openCustomerSampleGuide,
   openLuxianAggregateChildJob,
+  openPatientDoctorWorkstation,
   openPoolManagement,
   openSyncDetailDrawer,
   openTaskHistoryPage,

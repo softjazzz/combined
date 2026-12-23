@@ -15,6 +15,15 @@
         <ReadonlyMedicalRecordHeader :context="recordContext" />
         <template v-if="canOpenPanorama">
           <button
+            v-if="canOpenFullscreenWorkstation"
+            class="mq-btn current-medical-record-drawer__brief-btn"
+            type="button"
+            data-testid="drawer-open-workstation"
+            @click="openFullscreenWorkstation"
+          >
+            全屏工作台
+          </button>
+          <button
             v-if="activeDrawerTab === 'documents' && recordKey"
             class="mq-btn current-medical-record-drawer__brief-btn"
             type="button"
@@ -63,6 +72,16 @@
       :key="recordKey"
       :identity="{ institute_id: record.instituteId || '', patient_id: record.patientId || '', visit_id: record.visitId || '' }"
       :documents="documents"
+      :patient-meta="{
+        name: record.name || undefined,
+        sex: record.sex || undefined,
+        age: record.age || undefined,
+        visitId: record.visitId || undefined,
+        department: record.department || undefined,
+        admission: record.admissionDate || undefined,
+        discharge: record.dischargeDate || undefined,
+      }"
+      auto-bootstrap
       @open-document="handleOpenPanoramaDocument"
     />
     <div
@@ -130,7 +149,7 @@
 
 <script setup lang="ts">
 import { Alert, Button, Drawer, message } from 'ant-design-vue'
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, getCurrentInstance, nextTick, ref, watch } from 'vue'
 import HospitalLoading from '@/components/qc/HospitalLoading.vue'
 import MqIcon from '@/components/icons/MqIcon.vue'
 import { useMinimumLoading } from '@/composables/useMinimumLoading'
@@ -142,6 +161,7 @@ import {
 import type { EditableMedicalRecordDocument } from '../customer-sample-validation/types'
 import QCRecordCompareWorkbench from '../semantic-rules/components/QCRecordCompareWorkbench.vue'
 import { buildCaseRecordKey } from '../utils/caseRecordKey'
+import { buildDoctorWorkstationLocation } from '../utils/doctorWorkstationRoute'
 import DischargeRecordPanel from './DischargeRecordPanel.vue'
 import PatientPanoramaPanel from './PatientPanoramaPanel.vue'
 import WardRoundPanel from './WardRoundPanel.vue'
@@ -170,9 +190,35 @@ const workbenchRef = ref<{
 } | null>(null)
 const pendingPanoramaDoc = ref<PanoramaOpenDocumentPayload | null>(null)
 
+const instance = getCurrentInstance()
+const router = instance?.appContext.config.globalProperties.$router ?? null
+const route = instance?.appContext.config.globalProperties.$route ?? null
+
 const canOpenPanorama = computed(
   () => Boolean(props.record?.visitId) && canActiveUserViewPatientPanorama(),
 )
+const canOpenFullscreenWorkstation = computed(
+  () => Boolean(router && props.record?.instituteId && props.record?.patientId && props.record?.visitId),
+)
+
+function openFullscreenWorkstation() {
+  const record = props.record
+  if (!router || !record?.instituteId || !record?.patientId || !record?.visitId) return
+  emit('close')
+  void router.push(
+    buildDoctorWorkstationLocation({
+      instituteId: record.instituteId,
+      patientId: record.patientId,
+      visitId: record.visitId,
+      tab: activeDrawerTab.value === 'ward-round'
+        ? 'ward-round'
+        : activeDrawerTab.value === 'panorama'
+          ? 'panorama'
+          : 'discharge',
+      from: route?.fullPath || '/workstation-v5/worklist',
+    }),
+  )
+}
 
 async function handleOpenPanoramaDocument(payload: PanoramaOpenDocumentPayload) {
   if (activeDrawerTab.value === 'ward-round') {

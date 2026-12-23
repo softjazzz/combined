@@ -600,11 +600,43 @@ def build_flash_c_prompt(
     payload: Mapping[str, Any],
     *,
     style: ResolvedDischargeStyle | None = None,
+    writing_instructions: Sequence[str] = (),
+    confirmed_supplements: Sequence[Mapping[str, Any]] = (),
 ) -> str:
-    """组装 Flash C 完整提示词（定稿中文写作 Skill + 科室/院内书写习惯 + 脱敏住院病历）。"""
+    """组装 Flash C 完整提示词（定稿中文写作 Skill + 科室/院内书写习惯 + 医生写作指令与补充事实 + 脱敏住院病历）。"""
     compact_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     style_block = format_style_block(style)
-    return f"{FLASH_C_SKILL}\n\n{style_block}\n\n{FLASH_C_INSTRUCTION}{compact_json}"
+    extra_blocks: list[str] = []
+    clean_instr = [str(item or "").strip() for item in writing_instructions if str(item or "").strip()]
+    if clean_instr:
+        lines = [
+            "以下为医生在生成前提供的写作指令（仅用于调整表达、详略与重点呈现，严禁据此虚构原病历中不存在的新临床事实、检查结果或处方用药）：",
+            *(f"- {text}" for text in clean_instr),
+        ]
+        extra_blocks.append("\n".join(lines))
+    sup_lines: list[str] = []
+    for item in confirmed_supplements:
+        if not isinstance(item, Mapping):
+            continue
+        text = str(item.get("text") or "").strip()
+        if not text:
+            continue
+        cat = str(item.get("category") or "doctor_confirmed_fact").strip()
+        fkey = str(item.get("field_key") or "").strip()
+        target_label = f"[目标栏:{fkey}] " if fkey else ""
+        if cat == "doctor_confirmed_fact":
+            sup_lines.append(f"- 【医生明确确认补充】{target_label}{text}（仅限如实写入该条目本身，严禁自行扩展额外药名、剂量、检查或科室）")
+        elif cat == "pending_intent":
+            sup_lines.append(f"- 【医生待确认意向】{target_label}{text}（必须保留考虑/待定等条件语气，严禁改写为已停药、已诊断或已执行）")
+        elif cat == "writing_instruction":
+            sup_lines.append(f"- 【写作指令】{target_label}{text}（仅调整结构表达，禁止新增事实）")
+    if sup_lines:
+        extra_blocks.append(
+            "以下为医生在生成前提交的结构化补充项（严格遵守分类红线，严禁越权扩写）：\n"
+            + "\n".join(sup_lines)
+        )
+    middle = "\n\n".join([style_block, *extra_blocks])
+    return f"{FLASH_C_SKILL}\n\n{middle}\n\n{FLASH_C_INSTRUCTION}{compact_json}"
 
 
 def _validate_flash_c_json(result: Any) -> dict[str, str]:
@@ -709,7 +741,15 @@ def _assemble_flash_c(
     return result
 
 
-async def compose_qwen(material: Any, draft: Any, model: QwenModel) -> dict[str, Any]:
+async def compose_qwen(
+    material: Any,
+    draft: Any,
+    model: QwenModel,
+    *,
+    style_profile_key: str | None = None,
+    writing_instructions: Sequence[str] = (),
+    confirmed_supplements: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, Any]:
     """显式调用千问 Flash C 基线起草标准出院记录，全程执行入站脱敏、出站与输出隐私门禁。"""
     ids = material.identity
     coords = (ids["institute_id"], ids["patient_id"], ids["visit_id"])
@@ -717,7 +757,14 @@ async def compose_qwen(material: Any, draft: Any, model: QwenModel) -> dict[str,
     if not patient_names:
         raise HTTPException(409, "患者身份上下文不完整，未调用模型")
 
-    resolved_style = resolve_department_style(draft.meta.get("department"))
+    resolved_style = (
+        resolve_department_style(
+            draft.meta.get("department"),
+            profile_key=style_profile_key,
+        )
+        if style_profile_key is not None
+        else resolve_department_style(draft.meta.get("department"))
+    )
     payload = build_flash_c_payload(
         material,
         draft,
@@ -729,7 +776,40 @@ async def compose_qwen(material: Any, draft: Any, model: QwenModel) -> dict[str,
     if not payload["病历材料"]:
         raise HTTPException(409, "无可供模型起草的病历材料")
 
-    prompt = build_flash_c_prompt(payload, style=resolved_style)
+    # 医生新输入的写作指令与补充事实同样走脱敏门禁，禁止 PII 绕过
+    scrubbed_instructions = [
+        redact_for_flash_c(
+            str(item or "").strip(),
+            identities=identities,
+            patient_names=patient_names,
+            staff_names=staff_names,
+        )
+        for item in writing_instructions
+        if str(item or "").strip()
+    ]
+    scrubbed_supplements: list[dict[str, Any]] = []
+    for item in confirmed_supplements:
+        if not isinstance(item, Mapping):
+            continue
+        raw_text = str(item.get("text") or "").strip()
+        if not raw_text:
+            continue
+        scrubbed_supplements.append({
+            **dict(item),
+            "text": redact_for_flash_c(
+                raw_text,
+                identities=identities,
+                patient_names=patient_names,
+                staff_names=staff_names,
+            ),
+        })
+
+    prompt = build_flash_c_prompt(
+        payload,
+        style=resolved_style,
+        writing_instructions=scrubbed_instructions,
+        confirmed_supplements=scrubbed_supplements,
+    )
     if len(prompt) > MAX_PROMPT_CHARS:
         raise HTTPException(409, "脱敏材料超出起草上限，请使用本地摘录")
 
@@ -767,7 +847,33 @@ async def compose_qwen(material: Any, draft: Any, model: QwenModel) -> dict[str,
         generated = _validate_flash_c_json(parsed)
         assert_safe_model_output(generated, identities=identities, staff_names=staff_names)
         elapsed_ms = round(1000 * (monotonic() - start))
-        return _assemble_flash_c(draft, generated, model, elapsed_ms, applied_style=resolved_style)
+        assembled = _assemble_flash_c(draft, generated, model, elapsed_ms, applied_style=resolved_style)
+        # 若医生明确确认补充了出院医嘱事实，仅允许该确认条目本身纳入 advice（模型扩写一律拒绝）
+        advice_confirmed_facts = [
+            str(s.get("text") or "").strip()
+            for s in confirmed_supplements
+            if isinstance(s, Mapping)
+            and str(s.get("category") or "") == "doctor_confirmed_fact"
+            and str(s.get("field_key") or "advice") in {"advice", ""}
+            and str(s.get("text") or "").strip()
+        ]
+        if advice_confirmed_facts:
+            from .supplements import verify_supplements_against_output
+
+            sup_check = verify_supplements_against_output(
+                generated.get("advice", ""),
+                confirmed_supplements,
+                advice_candidates=(assembled.get("verification", {}).get("advice_admission") or {}).get("candidates", ()),
+            )
+            assembled["rejected_unconfirmed_expansions"] = sup_check.get("rejected_unconfirmed_expansions", [])
+            for field_item in assembled.get("fields", []):
+                if field_item.get("key") == "advice":
+                    existing_advice = str(field_item.get("text") or "").strip()
+                    additions = [t for t in advice_confirmed_facts if t not in existing_advice]
+                    if additions:
+                        field_item["text"] = "\n".join(filter(None, [existing_advice, *additions]))
+                    break
+        return assembled
     except (PatientPrivacyViolation, PrivacyIdentityContextError):
         raise HTTPException(409, "隐私校验未通过，已阻止起草") from None
     except HTTPException:

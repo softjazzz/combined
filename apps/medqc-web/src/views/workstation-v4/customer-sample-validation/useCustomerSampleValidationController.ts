@@ -1,5 +1,6 @@
 import { SAMPLE_RULE_SET_RUN_TIMEOUT_MS } from '@/config/requestTimeouts'
 import { serializeCaseRecordKey } from '../utils/caseRecordKey'
+import { buildDoctorWorkstationLocation } from '../utils/doctorWorkstationRoute'
 import { useWorkstationConfirmation } from '@/components/layout/workstationConfirmation'
 import { computed, h, onBeforeUnmount, onMounted, onUnmounted, ref } from 'vue'
 import { deferredComponent } from './deferredComponent'
@@ -1294,8 +1295,35 @@ export function useCustomerSampleValidationController() {
     return '当前还没有可识别的文书范围。'
   }
 
+  function openPatientDoctorWorkstation(record: ManualSamplePoolRecord) {
+    if (!record.matched_visit_id || !record.matched_patient_id || !record.matched_institute_id) return
+    void router.push(
+      buildDoctorWorkstationLocation({
+        instituteId: record.matched_institute_id,
+        patientId: record.matched_patient_id,
+        visitId: record.matched_visit_id,
+        tab: 'discharge',
+        from: '/workstation-v5/customer-sample-validation',
+      }),
+    )
+  }
+
   function buildRecordActions(record: ManualSamplePoolRecord) {
     const actions = []
+    if (record.matched_visit_id && record.matched_patient_id && record.matched_institute_id) {
+      actions.push(
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'customer-sample-secondary-link is-primary',
+            'data-testid': 'open-fullscreen-workstation-btn',
+            onClick: () => openPatientDoctorWorkstation(record),
+          },
+          '医生工作台',
+        ),
+      )
+    }
     if (record.matched_visit_id) {
       actions.push(
         h(
@@ -4214,6 +4242,7 @@ export function useCustomerSampleValidationController() {
     openCurrentTaskResult,
     openCustomerSampleGuide,
     openLuxianAggregateChildJob,
+    openPatientDoctorWorkstation,
     openPoolManagement,
     openSyncDetailDrawer,
     openTaskHistoryPage,
