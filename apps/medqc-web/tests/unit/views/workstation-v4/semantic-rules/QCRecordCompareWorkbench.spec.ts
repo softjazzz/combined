@@ -2320,3 +2320,113 @@ describe('证据字符区间 span 定位', () => {
     wrapper.unmount()
   })
 })
+
+describe('中间白纸式结构化病历阅读器', () => {
+  it('连续无换行入院记录默认在白纸阅读器中结构化分节，切换原始内容保留完整原文与证据高亮', async () => {
+    const targetQuote = '患者6天前受凉后出现咳嗽、咳黄脓痰伴发热，最高体温38.8℃。'
+    const rawContent =
+      `主  诉 :反复咳嗽6天。现病史 :${targetQuote}既往史 :否认糖尿病及冠心病史。个人史 :生于本地，否认吸烟史。`
+
+    getDocumentsMock.mockResolvedValueOnce({
+      success: true,
+      data: {
+        documents: [
+          {
+            key: 'adm-continuous-1',
+            source_document_id: 'doc-adm-continuous-1',
+            source_ref: 'src_adm_continuous_001',
+            source_table: 'admission_record',
+            document_type: 'admission_record',
+            title: '入院记录',
+            record_time: '2026-06-01 10:40:00',
+            content: rawContent,
+          },
+        ],
+      },
+    })
+
+    const wrapper = mount(QCRecordCompareWorkbench, {
+      props: {
+        visitId: 'visit-paper-1',
+        admissionTime: '2026-06-01 09:15:00',
+        issues: [
+          {
+            ...issues[1]!,
+            key: 'issue-paper-1',
+            target_document_type: 'admission_record',
+            evidences: [
+              {
+                key: 'ev-paper-1',
+                source_ref: 'src_adm_continuous_001',
+                source_document_type: 'admission_record',
+                quote: targetQuote,
+              },
+            ],
+          },
+        ],
+      },
+    })
+
+    await flushPromises()
+    expect(wrapper.find('[data-testid="emr-paper-sheet"]').exists()).toBe(true)
+    const sectionTitles = wrapper
+      .findAll('.record-content-section-title')
+      .map((el) => el.text().trim())
+    expect(sectionTitles).toEqual(['主诉', '现病史', '既往史', '个人史'])
+    expect(wrapper.get('.record-content-section mark.record-evidence-highlight').text()).toBe(
+      targetQuote,
+    )
+
+    // 切换至原始内容模式：零改写完整展示且保留同一句高亮
+    await wrapper.get('[data-testid="emr-mode-raw"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="emr-raw-meta-strip"]').text()).toContain('LF=0')
+    expect(wrapper.get('.record-content-text').text()).toBe(rawContent)
+    expect(wrapper.get('.record-content-text mark.record-evidence-highlight').text()).toBe(
+      targetQuote,
+    )
+
+    // 切回结构化阅读并切换字号
+    await wrapper.get('[data-testid="emr-mode-structured"]').trigger('click')
+    await wrapper.get('[data-testid="emr-font-18"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="emr-paper-sheet"]').attributes('style')).toContain(
+      '--emr-font-size: 18px',
+    )
+    expect(wrapper.get('.record-content-section mark.record-evidence-highlight').text()).toBe(
+      targetQuote,
+    )
+    wrapper.unmount()
+  })
+
+  it('documentOnly 查看病历模式下同样仅渲染白纸中心区且保留左侧原有文书目录与字号控制', async () => {
+    const wrapper = mount(QCRecordCompareWorkbench, {
+      props: {
+        visitId: 'visit-paper-doc-only',
+        documentOnly: true,
+        issues: [],
+        providedDocuments: [
+          {
+            key: 'fc-continuous-1',
+            document_type: 'first_course_record',
+            title: '首次病程记录',
+            record_time: '2026-06-01 14:20:00',
+            content:
+              '病 例 特 点 ：:1. 老年女性。 2. 咳嗽6天。 3. 体格检查：双肺呼吸音粗。拟诊讨论 :社区获得性肺炎。诊疗计划 :抗感染治疗。',
+          },
+        ],
+      },
+    })
+
+    await flushPromises()
+    expect(wrapper.find('.readonly-medical-document-directory').exists()).toBe(true)
+    expect(wrapper.find('.record-result-column').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="emr-paper-sheet"]').exists()).toBe(true)
+    const sectionTitles = wrapper
+      .findAll('.record-content-section-title')
+      .map((el) => el.text().trim())
+    expect(sectionTitles).toEqual(['病例特点', '拟诊讨论', '诊疗计划'])
+    expect(wrapper.find('.record-content-section-text').text()).toContain('3. 体格检查：双肺呼吸音粗。')
+    wrapper.unmount()
+  })
+})
