@@ -36,6 +36,7 @@ class SourceSet:
     missing_tables: tuple[str, ...] = ()
     stopped_orders: list[dict] = field(default_factory=list)
     diagnoses: list[dict] = field(default_factory=list)
+    missing_optional_tables: tuple[str, ...] = ()
 
 
 _REG = "inpat_registration"
@@ -825,6 +826,7 @@ def load_sources(
         allowed_doc_ids=allowed_doc_ids,
     )
     missing = tuple(name for name in core_names if tables.get(name) is None)
+    missing_optional = tuple(name for name in (_LAB_MASTER, *_DIAG_TABLES) if tables.get(name) is None)
     availability = {
         key: "available" if rows else "missing" if name in missing else "empty"
         for key, name, rows in (("lab", _LAB, labs), ("exam", _EXAM, exams), ("drug_order", _ORDER, orders))
@@ -838,4 +840,5 @@ def load_sources(
         missing,
         sorted(stopped, key=_sort_key),
         diagnoses,
+        missing_optional,
     )

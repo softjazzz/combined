@@ -2,15 +2,32 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Modal as AModal } from 'ant-design-vue'
 import MqIcon from '@/components/icons/MqIcon.vue'
-import type { MdtBlock, MdtDraft, PanoramaCaseRef } from '@/services/mdt-material-service'
+import type { MdtBlock, MdtDraft, MdtVersion, PanoramaCaseRef } from '@/services/mdt-material-service'
 import { formatPaddedQcTaskDateTime } from './utils/qcTaskTime'
 import MdtMaterialBody, { mdtSections, type RawPanelKey } from './components/MdtMaterialBody.vue'
 import MdtReviewPanel from './components/MdtReviewPanel.vue'
 import { useMdtExport } from './components/useMdtExport'
 import { useMdtReview } from './components/useMdtReview'
 
-const props = defineProps<{ caseRef: PanoramaCaseRef; materialId: string }>()
-const emit = defineEmits<{ back: []; regenerate: [draft: MdtDraft, hint: string] }>()
+const props = withDefaults(
+  defineProps<{
+    caseRef: PanoramaCaseRef
+    materialId: string
+    embedded?: boolean
+    versions?: MdtVersion[]
+  }>(),
+  {
+    embedded: false,
+    versions: () => [],
+  },
+)
+const emit = defineEmits<{
+  back: []
+  regenerate: [draft: MdtDraft, hint: string]
+  reconfigure: [draft: MdtDraft]
+  'select-version': [materialId: string]
+  'draft-change': [draft: MdtDraft | undefined]
+}>()
 const review = useMdtReview(props)
 const {
   draft,
@@ -24,6 +41,7 @@ const {
   input,
   opinionText,
   opinionDirty,
+  hasUnsavedOpinion,
   evidence,
   comparison,
   editable,
@@ -42,9 +60,18 @@ const {
   readEvidence,
   readComparison,
 } = review
-const { withAiAppendix, exporting, exportFailure, copied, exportReason, exportDisabled, runExport } =
-  useMdtExport(props, review)
-const exportLabels = { text: '复制纯文本', docx: 'Word', pdf: 'PDF' } as const
+const {
+  withAiAppendix,
+  exporting,
+  exportFailure,
+  copied,
+  copiedSectionLabel,
+  exportReason,
+  exportDisabled,
+  runExport,
+  copySection,
+} = useMdtExport(props, review)
+const exportLabels = { text: '复制纯文本', docx: 'Word', pdf: 'PDF', json: 'JSON' } as const
 const UNIFIED_NOTICE = 'AI 根据现有病历资料整理，仅供 MDT 讨论参考，请结合原始资料审核确认。'
 const declaration = computed(() => {
   const d = draft.value
@@ -327,6 +354,7 @@ async function toggleSide(name: 'contents' | 'panel') {
   else nav.value?.querySelector<HTMLButtonElement>('[aria-current]')?.focus()
 }
 watch(draft, (d) => {
+  emit('draft-change', d)
   if (!d) {
     side.value = undefined
     active.value = '1'
@@ -354,9 +382,125 @@ async function onMetricClick(key: string) {
   else if (key === 'exams') await locate('5', undefined, 'exams')
   else if (key === 'gaps') await locate('5', undefined, 'gaps')
 }
+type PendingLeaveAction =
+  | { kind: 'reconfigure'; draft: MdtDraft }
+  | { kind: 'select-version'; materialId: string }
+  | { kind: 'regenerate'; draft: MdtDraft; hintId: string }
+  | { kind: 'reload' }
+
+const pendingLeave = ref<PendingLeaveAction | null>(null)
+const versionSelectEl = ref<HTMLSelectElement | null>(null)
+const copyLocalOpinionStatus = ref('')
+
+function isReadableVersionStatus(status: string): boolean {
+  return status === 'draft' || status === 'reviewed' || status === 'archived'
+}
+
+function versionOptionLabel(status: string): string {
+  if (status === 'draft') return '草稿'
+  if (status === 'reviewed') return '已审核'
+  if (status === 'archived') return '已归档'
+  if (status === 'generating' || status === 'queued' || status === 'running') return '生成中（暂不可打开）'
+  if (status === 'failed') return '生成失败（不可打开）'
+  return '不可打开'
+}
+
+function executeLeave(action: PendingLeaveAction) {
+  pendingLeave.value = null
+  copyLocalOpinionStatus.value = ''
+  if (action.kind === 'reconfigure') {
+    emit('reconfigure', action.draft)
+  } else if (action.kind === 'select-version') {
+    emit('select-version', action.materialId)
+  } else if (action.kind === 'regenerate') {
+    emit('regenerate', action.draft, action.hintId)
+  } else if (action.kind === 'reload') {
+    void load()
+  }
+}
+
+function requestLeave(action: PendingLeaveAction) {
+  if (hasUnsavedOpinion.value) {
+    copyLocalOpinionStatus.value = ''
+    pendingLeave.value = action
+    // 还原版本下拉框显示，避免在医生决定前误显示目标版本
+    if (action.kind === 'select-version' && versionSelectEl.value && draft.value) {
+      versionSelectEl.value.value = draft.value.material_id
+    }
+    return
+  }
+  executeLeave(action)
+}
+
+function handleReloadClick() {
+  if (busy.value) return
+  if (hasUnsavedOpinion.value && dialog.value) {
+    close()
+  }
+  requestLeave({ kind: 'reload' })
+}
+
+async function copyLocalOpinion() {
+  const text = opinionText.value
+  if (!text.trim()) return
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      copyLocalOpinionStatus.value = '已复制当前本地讨论意见，可在重新加载后粘贴合并。'
+      return
+    }
+  } catch {
+    // 降级提示用户手动复制
+  }
+  copyLocalOpinionStatus.value = '无法直接写入剪贴板，请取消后手动复制第 6 部分内容。'
+}
+
+function handleReconfigureClick() {
+  if (!draft.value || busy.value || conflict.value || !review.current()) return
+  requestLeave({ kind: 'reconfigure', draft: draft.value })
+}
+
+function handleVersionChange(event: Event) {
+  const nextId = (event.target as HTMLSelectElement).value
+  if (!draft.value || !nextId || nextId === draft.value.material_id) return
+  const targetVersion = props.versions.find((v) => v.material_id === nextId)
+  if (targetVersion && !isReadableVersionStatus(targetVersion.status)) {
+    if (versionSelectEl.value) versionSelectEl.value.value = draft.value.material_id
+    return
+  }
+  requestLeave({ kind: 'select-version', materialId: nextId })
+}
+
+async function confirmLeaveWithSave() {
+  const action = pendingLeave.value
+  if (!action || busy.value || conflict.value) return
+  const ok = await saveOpinion(opinionText.value)
+  if (!ok || !draft.value) return
+  if (action.kind === 'reconfigure') {
+    executeLeave({ kind: 'reconfigure', draft: draft.value })
+  } else if (action.kind === 'regenerate') {
+    executeLeave({ kind: 'regenerate', draft: draft.value, hintId: action.hintId })
+  } else {
+    executeLeave(action)
+  }
+}
+
+function confirmLeaveDiscard() {
+  const action = pendingLeave.value
+  if (!action || busy.value) return
+  executeLeave(action)
+}
+
+function cancelPendingLeave() {
+  if (busy.value) return
+  copyLocalOpinionStatus.value = ''
+  pendingLeave.value = null
+}
+
 function regenerate(hint?: MdtBlock) {
-  if (draft.value && canRegenerate.value && !busy.value && !conflict.value && review.current())
-    emit('regenerate', draft.value, hint?.block_id ?? '')
+  if (draft.value && canRegenerate.value && !busy.value && !conflict.value && review.current()) {
+    requestLeave({ kind: 'regenerate', draft: draft.value, hintId: hint?.block_id ?? '' })
+  }
 }
 const signLabel = computed(() =>
   draft.value?.pending_director
@@ -395,8 +539,12 @@ function cancel() {
 </script>
 
 <template>
-  <main class="mq-page review-page">
+  <main
+    class="mq-page review-page"
+    :class="{ 'review-page--embedded': embedded }"
+  >
     <header
+      v-if="!embedded"
       ref="headerEl"
       class="mq-page-head review-top-bar"
     >
@@ -498,7 +646,96 @@ function cancel() {
       </button>
     </div>
     <template v-else-if="draft">
+      <!-- 嵌入式工作台精简纸面顶条 -->
       <div
+        v-if="embedded"
+        class="embedded-paper-bar"
+        data-testid="mdt-embedded-toolbar"
+      >
+        <div class="embedded-paper-bar__left">
+          <span
+            class="embedded-save-dot"
+            :class="{
+              'is-locked': draft.status !== 'draft',
+              'is-dirty': draft.status === 'draft' && opinionDirty,
+            }"
+            role="status"
+          >
+            {{
+              draft.status === 'reviewed'
+                ? `已审核锁定 · V${draft.version} (r${draft.revision}) · 非电子签名`
+                : draft.status === 'archived'
+                  ? `已归档 · V${draft.version}`
+                  : opinionDirty
+                    ? `草稿 V${draft.version} (r${draft.revision}) · 第 6 部分有未保存意见`
+                    : `草稿已同步 · V${draft.version} (r${draft.revision})`
+            }}
+          </span>
+          <select
+            v-if="versions.length > 1"
+            ref="versionSelectEl"
+            class="embedded-ver-select"
+            aria-label="切换 MDT 版本"
+            :value="draft.material_id"
+            @change="handleVersionChange"
+          >
+            <option
+              v-for="v in versions"
+              :key="v.material_id"
+              :value="v.material_id"
+              :disabled="!isReadableVersionStatus(v.status)"
+            >
+              V{{ v.version }} · {{ versionOptionLabel(v.status) }}
+            </option>
+          </select>
+        </div>
+        <div class="embedded-paper-bar__right">
+          <button
+            v-if="canRegenerate"
+            type="button"
+            class="embedded-bar-btn"
+            :disabled="busy || conflict"
+            data-testid="mdt-reconfigure-btn"
+            @click="handleReconfigureClick"
+          >
+            重新配置
+          </button>
+          <button
+            v-for="(label, format) in exportLabels"
+            :key="format"
+            type="button"
+            class="embedded-bar-btn"
+            :data-testid="`mdt-export-${format}`"
+            :disabled="exportDisabled"
+            :aria-busy="exporting?.format === format"
+            @click="runExport(format)"
+          >
+            {{ label }}
+          </button>
+          <button
+            v-if="draft.status === 'draft'"
+            type="button"
+            class="embedded-bar-btn embedded-bar-btn--primary"
+            data-testid="mdt-sign-btn"
+            :disabled="busy || !!signReason"
+            @click="dialog = 'sign'"
+          >
+            {{ signLabel }}
+          </button>
+          <button
+            v-else-if="canArchive"
+            type="button"
+            class="embedded-bar-btn"
+            :disabled="busy"
+            @click="dialog = 'archive'"
+          >
+            归档材料
+          </button>
+        </div>
+      </div>
+
+      <div
+        v-if="!embedded"
         class="mq-card unified-notice-banner"
         role="note"
         data-testid="mdt-unified-notice"
@@ -507,7 +744,7 @@ function cancel() {
       </div>
 
       <div
-        v-if="showStickyIdentity"
+        v-if="!embedded && showStickyIdentity"
         ref="stickyBarEl"
         class="review-sticky-bar"
         role="region"
@@ -587,6 +824,7 @@ function cancel() {
       </div>
 
       <section
+        v-if="!embedded"
         class="mq-card review-hero"
         aria-label="当前病例"
       >
@@ -655,7 +893,10 @@ function cancel() {
         </dl>
       </section>
 
-      <div class="review-meta-bar">
+      <div
+        v-if="!embedded"
+        class="review-meta-bar"
+      >
         <div class="review-meta">
           <span>{{ declaration }} · 仅限本次会诊讨论</span>
           <strong v-if="draft.source_outdated">病历已有更新，本版材料保持不变。</strong>
@@ -689,10 +930,31 @@ function cancel() {
             role="alert"
           >{{ exportFailure }}</strong>
           <span
-            v-else-if="exporting || copied"
+            v-else-if="exporting || copied || copiedSectionLabel"
             role="status"
-          >{{ exporting ? '正在准备' + exportLabels[exporting.format] + '…' : '纯文本已复制。' }}</span>
+          >{{
+            exporting
+              ? '正在准备' + exportLabels[exporting.format] + '…'
+              : copiedSectionLabel
+                ? `已复制「${copiedSectionLabel}」。`
+                : '纯文本已复制。'
+          }}</span>
         </div>
+      </div>
+
+      <div
+        v-if="embedded && (exportFailure || exporting || copied || copiedSectionLabel)"
+        class="embedded-feedback-strip"
+        role="status"
+      >
+        <strong v-if="exportFailure">{{ exportFailure }}</strong>
+        <span v-else>{{
+          exporting
+            ? '正在准备 ' + exportLabels[exporting.format] + '…'
+            : copiedSectionLabel
+              ? `已复制「${copiedSectionLabel}」（同源已审核内容 · 非电子签名）。`
+              : '纯文本已复制。'
+        }}</span>
       </div>
 
       <div
@@ -704,13 +966,15 @@ function cancel() {
         <button
           v-if="conflict"
           class="mq-btn"
-          @click="load"
+          data-testid="mdt-conflict-reload"
+          @click="handleReloadClick"
         >
           重新加载
         </button>
       </div>
 
       <div
+        v-if="!embedded"
         ref="switcher"
         class="review-switch"
         :class="{ 'is-superseded': showStickyIdentity }"
@@ -735,12 +999,14 @@ function cancel() {
       <div
         class="review-layout"
         :class="{
-          'review-layout--dir-collapsed': directoryCollapsed,
-          'review-layout--sticky-active': showStickyIdentity,
+          'review-layout--embedded': embedded,
+          'review-layout--dir-collapsed': !embedded && directoryCollapsed,
+          'review-layout--sticky-active': !embedded && showStickyIdentity,
         }"
         @keydown.esc="closeSide"
       >
         <nav
+          v-if="!embedded"
           ref="nav"
           class="mq-card review-directory"
           aria-label="材料目录"
@@ -785,32 +1051,49 @@ function cancel() {
           </template>
         </nav>
 
-        <MdtMaterialBody
-          ref="body"
-          :draft="draft"
-          :readonly="!editable"
-          :busy="busy"
-          :conflict="conflict"
-          :can-evidence="canEvidence"
-          :opinion-text="opinionText"
-          @edit="edit"
-          @update:opinion-text="setOpinionText"
-          @save-opinion="saveOpinion"
-          @evidence="openEvidence"
-          @adopt="regenerate"
-        />
+        <div :class="embedded ? 'embedded-desk' : 'standalone-desk'">
+          <p
+            v-if="embedded"
+            class="embedded-paper-notice"
+            data-testid="mdt-unified-notice"
+          >
+            {{ UNIFIED_NOTICE }}
+          </p>
+          <MdtMaterialBody
+            ref="body"
+            :draft="draft"
+            :readonly="!editable"
+            :busy="busy"
+            :conflict="conflict"
+            :can-evidence="canEvidence"
+            :opinion-text="opinionText"
+            :can-copy-section="!exportDisabled"
+            @edit="edit"
+            @update:opinion-text="setOpinionText"
+            @save-opinion="saveOpinion"
+            @evidence="openEvidence"
+            @adopt="regenerate"
+            @copy-section="copySection"
+          />
+        </div>
 
         <MdtReviewPanel
           ref="panel"
           :class="{ 'side-open': side === 'panel' }"
           :draft="draft"
           :sections="sections"
+          :active-section="active"
           :active-block-id="activeBlockId"
           :sign-reason="signReason"
+          :sign-label="signLabel"
+          :busy="busy"
+          :opinion-dirty="opinionDirty"
+          :embedded="embedded"
           :can-compare="!!canCompare"
           :comparison="comparison"
           @locate="locate"
           @compare="readComparison"
+          @sign="dialog = 'sign'"
         />
       </div>
 
@@ -980,10 +1263,10 @@ function cancel() {
               role="alert"
               class="review-message"
             >
-              版本冲突，材料已更新。重新加载将放弃本次未保存的修改。
+              版本冲突，材料已更新。重新加载前请先确认是否保留本地未保存的修改。
               <button
                 class="mq-btn"
-                @click="load"
+                @click="handleReloadClick"
               >
                 重新加载
               </button>
@@ -1023,6 +1306,99 @@ function cancel() {
               </button>
             </div>
           </template>
+        </div>
+      </a-modal>
+
+      <!-- 第六部分未保存讨论意见离开保护弹窗 -->
+      <a-modal
+        :open="!!pendingLeave"
+        :width="520"
+        wrap-class-name="mq-modal mdt-review-modal"
+        :footer="null"
+        :mask-closable="false"
+        :closable="!busy"
+        :keyboard="!busy"
+        @cancel="cancelPendingLeave"
+      >
+        <template #title>
+          <div class="review-modal-title">
+            <MqIcon name="doc" />第六部分 MDT 讨论意见尚未保存
+          </div>
+        </template>
+        <div
+          v-if="pendingLeave"
+          class="review-dialog"
+          data-testid="mdt-unsaved-leave-dialog"
+        >
+          <p>
+            {{
+              conflict
+                ? '当前材料已发生版本冲突，无法直接覆盖服务端最新版本；您输入的第 6 部分 MDT 讨论意见已保留。可先复制本地意见，或取消后留在本页核对：'
+                : '当前第 6 部分 MDT 讨论意见存在未保存改动。直接离开将丢失本次未保存内容，请选择处理方式：'
+            }}
+          </p>
+          <div
+            v-if="conflict"
+            role="alert"
+            class="review-message"
+          >
+            版本冲突，材料已更新。您的本地输入已保留，不会自动覆盖其他医生提交的新版本。
+          </div>
+          <div
+            v-else-if="error"
+            role="alert"
+            class="review-message"
+          >
+            {{ error }}
+          </div>
+          <p
+            v-if="copyLocalOpinionStatus"
+            role="status"
+            class="mq-field__hint"
+            data-testid="mdt-unsaved-copy-status"
+          >
+            {{ copyLocalOpinionStatus }}
+          </p>
+          <div class="review-dialog-actions">
+            <button
+              type="button"
+              class="mq-btn"
+              data-testid="mdt-unsaved-cancel"
+              :disabled="busy"
+              @click="cancelPendingLeave"
+            >
+              取消
+            </button>
+            <button
+              v-if="conflict && opinionText.trim()"
+              type="button"
+              class="mq-btn"
+              data-testid="mdt-unsaved-copy-local"
+              :disabled="busy"
+              @click="copyLocalOpinion"
+            >
+              复制本地意见
+            </button>
+            <button
+              type="button"
+              class="mq-btn"
+              data-testid="mdt-unsaved-discard-continue"
+              :disabled="busy"
+              @click="confirmLeaveDiscard"
+            >
+              放弃未保存意见并继续
+            </button>
+            <button
+              v-if="!conflict"
+              type="button"
+              class="mq-btn mq-btn--primary"
+              data-testid="mdt-unsaved-save-continue"
+              :disabled="busy"
+              @click="confirmLeaveWithSave"
+            >
+              {{ busy ? '正在保存…' : '保存意见并继续' }}
+            </button>
+          </div>
         </div>
       </a-modal>
     </template>

@@ -45,6 +45,9 @@ interface Form {
   newKey: () => number
   sourceUnchanged: () => boolean
   handleError: (error: unknown) => boolean
+  expectedBase?: () => { materialId: string; revision: number } | undefined
+  loading?: Ref<boolean>
+  scopeValid?: () => boolean
 }
 
 // 管理当前病例和取材范围内的候选与任务。每类在途请求用独立序号隔离。
@@ -275,6 +278,8 @@ export function useMdtGeneration(form: Form) {
   const canSubmit = computed(
     () =>
       enabled.value &&
+      !form.loading?.value &&
+      (form.scopeValid ? form.scopeValid() : true) &&
       !inputError.value &&
       !suggesting.value &&
       confirmed.value &&
@@ -283,28 +288,48 @@ export function useMdtGeneration(form: Form) {
       questions.value.length <= 5 &&
       questions.value.every((q) => q.text.trim()),
   )
-  async function submit() {
-    if (!canSubmit.value || !form.sourceUnchanged()) return
+  async function submit(): Promise<MdtSelection | undefined> {
+    if (!form.sourceUnchanged()) return undefined
+    if (form.loading?.value || (form.scopeValid && !form.scopeValid())) {
+      submitHint.value = '目标取材范围尚未就绪或与原稿不一致，已禁止提交。'
+      return undefined
+    }
+    if (!canSubmit.value) return undefined
     const seq = generation
     submitting.value = true
     submitHint.value = ''
+    selection.value = undefined
     discardOffers()
     try {
       const body = inputs()
-      const job = await submitMdt({ ...body, confirmed: true })
-      if (seq !== generation || !form.sourceUnchanged()) return
+      const expected = form.expectedBase?.()
+      const payload = expected
+        ? {
+            ...body,
+            expected_material_id: expected.materialId,
+            expected_revision: expected.revision,
+            confirmed: true as const,
+          }
+        : { ...body, confirmed: true as const }
+      const job = await submitMdt(payload)
+      if (seq !== generation || !form.sourceUnchanged()) return undefined
       if (!job.job_id || !job.material_id) throw new Error()
       confirmed.value = false
-      selection.value = { ...job, mode: body.mode, cutoff_time: body.cutoff_time }
+      const next: MdtSelection = { ...job, mode: body.mode, cutoff_time: body.cutoff_time }
+      selection.value = next
+      return next
     } catch (error) {
-      if (seq === generation && form.sourceUnchanged() && !form.handleError(error)) {
+      if (seq === generation && form.sourceUnchanged()) {
         confirmed.value = false
-        submitHint.value =
-          error instanceof MdtPrepareError && error.status === 422
-            ? error.message
-            : '提交结果未确认，请先核对最近任务。'
-        void refreshVersions()
+        if (!form.handleError(error)) {
+          submitHint.value =
+            error instanceof MdtPrepareError && error.status === 422
+              ? error.message
+              : '提交结果未确认，请先核对最近任务。'
+          void refreshVersions()
+        }
       }
+      return undefined
     } finally {
       if (seq === generation) submitting.value = false
     }

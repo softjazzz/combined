@@ -38,6 +38,27 @@
     </button>
 
     <button
+      v-if="showMdtTab"
+      type="button"
+      role="tab"
+      class="v2-doc"
+      :class="{ 'is-active': activeTab === 'mdt' }"
+      :aria-selected="activeTab === 'mdt'"
+      data-testid="docbar-tab-mdt"
+      @click="emit('select-tab', 'mdt')"
+    >
+      <span>MDT 讨论材料</span>
+      <span
+        v-if="mdtBadge"
+        class="v2-doc__st"
+        :class="mdtBadge.tone"
+        data-testid="docbar-mdt-status"
+      >
+        {{ mdtBadge.label }}
+      </span>
+    </button>
+
+    <button
       type="button"
       role="tab"
       class="v2-doc"
@@ -46,7 +67,7 @@
       data-testid="docbar-tab-panorama"
       @click="emit('select-tab', 'panorama')"
     >
-      <span>患者全景 / MDT</span>
+      <span>患者全景</span>
       <span class="v2-doc__st">已接入</span>
     </button>
 
@@ -97,7 +118,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 
-export type WorkstationDocTab = 'discharge' | 'ward-round' | 'panorama' | 'documents'
+export type WorkstationDocTab = 'discharge' | 'ward-round' | 'mdt' | 'panorama' | 'documents'
 
 const PLANNED_DOCS = ['首次病程', '日常病程', '阶段小结']
 
@@ -105,11 +126,15 @@ const props = withDefaults(
   defineProps<{
     activeTab: WorkstationDocTab
     dischargeBadge?: { label: string; tone: 'red' | 'green' | 'blue' | 'neutral' } | null
+    showMdtTab?: boolean
+    mdtBadge?: { label: string; tone: 'red' | 'green' | 'blue' | 'amber' | 'neutral' } | null
     deadline?: string
     documentCount?: number
   }>(),
   {
     dischargeBadge: null,
+    showMdtTab: true,
+    mdtBadge: null,
     deadline: '',
     documentCount: 0,
   },
@@ -182,6 +207,10 @@ const shortDeadline = computed(() => {
   background: rgba(10, 108, 255, 0.08);
   color: #0a6cff;
 }
+.v2-doc__st.amber {
+  background: var(--mq-warning-bg);
+  color: var(--mq-warning-text);
+}
 .v2-doc.is-planned {
   color: #b9c0cb;
   cursor: default;
@@ -216,6 +245,10 @@ const shortDeadline = computed(() => {
   .v2-doc {
     padding: 0 8px;
     font-size: 12.5px;
+  }
+  .v2-doc.is-planned,
+  .v2-docbar__sep {
+    display: none;
   }
   .v2-docbar__deadline-prefix {
     display: none;
