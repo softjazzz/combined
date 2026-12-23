@@ -1371,3 +1371,173 @@ def test_wp_d_12_01_02_c28_two_senior_round_candidates_and_exact_70pct_similarit
     }
     outcome_distinct = _assess_copy(distinct_docs)
     assert outcome_distinct.status == "compliant"
+
+
+# =============================================================================
+# 7. P0 回归防护：cdm-auto-v1（can_judge_clinical_absence=False）下围手术期 4 规则
+#    与病理 3 规则非手术/非病理 LLM 排除完整跑通终审 applicability_receipt（7/7 NA, 0 technical_error）
+# =============================================================================
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_wp_d_p0_cdm_auto_perioperative_4_and_pathology_3_pass_applicability_receipt_e2e() -> None:
+    """端到端校验：cdm-auto-v1（can_judge_clinical_absence=False）下围手术期 4 规则 + 病理 3 规则
+    经共享 LLM 正向排除后，通过 bind_and_reduce + finalize_luxian_0609_reduced_customer_result（含 _with_applicability_receipt），
+    7/7 全部返回 status == 'not_applicable' 且 0 technical_error。"""
+    from app.services.luxian_0609.canonical_result_finalizer import (
+        finalize_luxian_0609_reduced_customer_result,
+    )
+
+    quote = "入院后予内科降糖、调脂及抗感染对症支持治疗，病情平稳，症状明显好转后办理出院。"
+    rows = {
+        "inpat_registration": [{"admission_datetime": "2026-10-01 08:00:00", "discharge_datetime": "2026-10-05 10:00:00"}],
+        "discharge_record": [
+            {
+                "document_id": "DIS-E2E-7",
+                "document_status": "Save",
+                "discharge_datetime": "2026-10-05 10:00:00",
+                "treatment_course": quote,
+                "record_content": f"诊疗经过：{quote}",
+            }
+        ],
+        "daily_course_record": [],
+        "senior_course_record": [],
+        "first_course_record": [],
+        "surgery_record": [],
+        "anesthesia_record": [],
+        "surgery_application": [],
+        "surgery_safecheck_record": [],
+        "surgery_risk_assessment": [],
+        "presurg_summary": [],
+        "postsurg_firstcourse_record": [],
+        "inpat_nondrug_order": [],
+        "pathology_exam_master": [],
+        "pathology_exam_report": [],
+    }
+    # 严格模拟真实 cdm-auto-v1：所有空表均 can_judge_clinical_absence=False（empty_unconfirmed），
+    # 仅非空 discharge_record 为 available（coverage="unknown", can_judge_clinical_absence=False）！
+    state = _cdm_auto_state(rows, verified_sources=())
+
+    periop_rules = ("LX0609-04-01-01", "LX0609-04-02-01", "LX0609-04-04-03", "LX0609-04-05-03")
+    patho_rules = ("LX0609-06-02-01", "LX0609-06-02-02", "LX0609-06-02-03")
+    all_7_rules = (*periop_rules, *patho_rules)
+
+    periop_llm = _StubLLM(
+        [
+            {
+                "schema_version": periop_absence.SCHEMA_VERSION,
+                "orders": [],
+                "documents": [],
+                "visit_surgery_status": "confirmed_non_surgical",
+                "narrative_quote": quote,
+            }
+        ]
+    )
+    patho_llm = _StubLLM(
+        [
+            {
+                "schema_version": patho_absence.SCHEMA_VERSION,
+                "orders": [],
+                "snippets": [],
+                "visit_pathology_status": "confirmed_no_pathology",
+                "narrative_quote": quote,
+            }
+        ]
+    )
+
+    with material.activate(state), material_review():
+        session = _build_session(
+            all_7_rules,
+            rows,
+            verified_sources=(),
+            discharge_datetime="2026-10-05 10:00:00",
+        )
+        # 1) 04-01-01, 04-04-03 (surgery_document)
+        ex_doc = await surgery_doc.execute_luxian_0609_native_surgery_document_rules(
+            rule_ids=("LX0609-04-01-01", "LX0609-04-04-03"),
+            wrapper_rules=[],
+            evidence_payload=None,
+            llm_client=periop_llm,
+            evidence_snapshot=session.snapshot,
+            evidence_materials=session.materials,
+            decision_rule_ids=("LX0609-04-01-01", "LX0609-04-04-03"),
+        )
+        # 2) 04-02-01 (surgery_gate)
+        ex_gate = await surgery_gate.execute_luxian_0609_native_surgery_gate_rules(
+            rule_ids=("LX0609-04-02-01",),
+            wrapper_rules=[],
+            evidence_payload={},
+            institute_id="SYN-I",
+            patient_id="SYN-P",
+            visit_id="SYN-V",
+            source_schema=None,
+            llm_client=periop_llm,
+            evidence_snapshot=session.snapshot,
+            evidence_materials=session.materials,
+            decision_rule_ids=("LX0609-04-02-01",),
+        )
+        # 3) 04-05-03 (extended_document -> postoperative_family)
+        ex_ext = await execute_luxian_0609_native_extended_document_rules(
+            rule_ids=("LX0609-04-05-03",),
+            decision_rule_ids=("LX0609-04-05-03",),
+            evidence_snapshot=session.snapshot,
+            evidence_materials=session.materials,
+            llm_client=periop_llm,
+        )
+        # 4) 06-02-01, 06-02-02, 06-02-03 (tumor_pathology)
+        ex_patho = await tumor.execute_luxian_0609_native_tumor_pathology_rules(
+            rule_ids=patho_rules,
+            wrapper_rules=[],
+            evidence_payload={},
+            institute_id="SYN-I",
+            patient_id="SYN-P",
+            visit_id="SYN-V",
+            source_schema=None,
+            llm_client=patho_llm,
+            evidence_snapshot=session.snapshot,
+            evidence_materials=session.materials,
+            decision_rule_ids=patho_rules,
+        )
+
+        all_decisions = (
+            *ex_doc.decisions,
+            *ex_gate.decisions,
+            *ex_ext.decisions,
+            *ex_patho.decisions,
+        )
+        all_display = {
+            **dict(ex_doc.customer_display_facts),
+            **dict(ex_gate.customer_display_facts),
+            **dict(ex_ext.customer_display_facts),
+            **dict(ex_patho.customer_display_facts),
+        }
+        reduced = bind_and_reduce_luxian_0609_rule_decisions(
+            decisions=all_decisions,
+            expected_rule_ids=all_7_rules,
+            snapshot=session.snapshot,
+            evidence_materials=session.materials,
+        )
+        finals = {
+            item.rule_id: finalize_luxian_0609_reduced_customer_result(
+                decision=item,
+                raw_customer_display_facts=all_display.get(item.rule_id),
+                evidence_snapshot=session.snapshot,
+                evidence_materials=session.materials,
+            )
+            for item in reduced
+        }
+
+    assert len(finals) == 7
+    for rid in all_7_rules:
+        item = finals[rid]
+        assert item["status"] == "not_applicable", f"{rid}: {item}"
+        receipt = item.get("applicability_receipt")
+        assert isinstance(receipt, dict), f"{rid} missing applicability_receipt"
+        assert receipt.get("affirmative_applicability") is True, f"{rid} receipt not affirmative"
+        depended = [c for c in receipt["source_checks"] if c["depended_on"]]
+        assert depended, f"{rid} no depended_on checks"
+        assert all(c["query_state"] == "available" for c in depended), f"{rid} non-available dep: {depended}"
+    # 共享缓存生效：围手术期 4 规则共 1 次 LLM 调用，病理 3 规则共 1 次 LLM 调用
+    assert periop_llm.calls == 1
+    assert patho_llm.calls == 1

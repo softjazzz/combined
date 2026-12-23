@@ -990,6 +990,7 @@ def _typed_003_decision(
         positive_document_refs: tuple[str, ...] = (),
         exact_document_refs: bool = False,
         source_refs: tuple[str, ...] = refs,
+        affirmative_applicability: bool = False,
     ) -> RuleDecision:
         if display_facts is not None and customer_display_facts is not None:
             customer_display_facts.append(("LX0609-04-02-01", display_facts))
@@ -1004,6 +1005,7 @@ def _typed_003_decision(
             # 独立阳性及已证时间冲突只绑定实际文书；缺失型结论仍保留来源覆盖引用。
             fact_refs=tuple(dict.fromkeys((*selected_document_refs, *(() if positive_document_refs or exact_document_refs else source_refs)))),
             positive_document_refs=positive_document_refs,
+            affirmative_applicability=affirmative_applicability,
             evaluator_version=_TYPED_003_EVALUATOR_VERSION,
             confidence=None,
         )
@@ -1146,6 +1148,24 @@ def _typed_003_decision(
             not support_rows["surgery_application"]
             and not has_surgery_order
         ):
+            if verified_non_surgical:
+                from .perioperative_trigger_absence import collect_perioperative_affirmative_refs
+
+                aff_refs = collect_perioperative_affirmative_refs(snapshot, materials)
+                if aff_refs:
+                    return decision(
+                        "not_applicable",
+                        "performed_event_absent",
+                        {
+                            "failure_kind": "surgery_not_performed",
+                            "performed_surgery_confirmed": False,
+                        },
+                        selected_document_refs=aff_refs,
+                        exact_document_refs=True,
+                        affirmative_applicability=True,
+                    )
+                if not materials.permits_absence("surgery_record"):
+                    return decision("data_gap", "source_empty")
             return decision(
                 "not_applicable",
                 "performed_event_absent",

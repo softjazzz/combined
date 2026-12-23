@@ -917,3 +917,353 @@ def test_05_02_01_chemotherapy_official_catalog_policy_and_boundaries():
     assert classify_chemotherapy_order_eligibility(
         [{"order_id": "N1", "drug_name": "氯化钠注射液"}], hospital_catalog=policy
     ).state == "not_applicable"
+
+
+@pytest.mark.asyncio
+async def test_long_stay_five_rules_isolate_reason_window_and_paginate_without_truncation():
+    """#91 P1 回归防线：长住院病例（>32 篇开单前病程 + 多事件）不得触发 source_truncated。
+
+    1. 45 篇开单前病程（超 32 篇单批上限），真实检查原因写在第 3 篇（较早批，验证绝不静默丢文书）；
+    2. 同一次调用同时评估 06-01-02 / 06-01-04 / 06-01-05 / 06-03-03 / 06-03-04：
+       - 06-01-02 在独立无裁剪全局投影上按倒序分 2 批安全查完并命中第 3 篇原因 -> compliant；
+       - 06-01-04/05 与 06-03-03/04 以 include_reason_window=False 隔离 06-01-02 全住院病程，
+         仅消费各自报告后 24h 病程 -> 全部 compliant，0 项 source_truncated；
+    3. 反例：单篇病程本身即超过 32000 字时仍 fail-closed 返回 data_gap / source_truncated（零静默截断）。
+    """
+    from datetime import timedelta
+
+    adm = datetime(2026, 8, 1, 8, 0, 0)
+    pre_courses: list[dict[str, Any]] = []
+    for idx in range(45):
+        stamp = adm + timedelta(hours=6 + idx * 12)
+        body = (
+            "患者反复咳嗽咳痰伴发热加重，拟完善胸部CT平扫明确肺部感染范围及病变性质。"
+            if idx == 2
+            else f"日常查房第{idx + 1}次：生命体征平稳，继续常规对症支持治疗。"
+        )
+        pre_courses.append(
+            {
+                "document_id": f"C-PRE-{idx + 1:02d}",
+                "record_time": stamp.strftime("%Y-%m-%d %H:%M:%S"),
+                "record_content": body,
+            }
+        )
+    # 培养（第 20 天）及其 24h 内结果记录与分析病程
+    culture_report_dt = adm + timedelta(days=19, hours=8)
+    culture_course = {
+        "document_id": "C-CUL-POST",
+        "record_time": (culture_report_dt + timedelta(hours=3)).strftime("%Y-%m-%d %H:%M:%S"),
+        "record_content": "血培养回报检出大肠埃希菌阳性，结合发热及炎症指标升高考虑血流感染，予美罗培南抗感染治疗。",
+    }
+    # CT（第 25 天，晚于全部 45 篇开单前病程）及其 24h 内结果记录与分析病程
+    ct_order_dt = adm + timedelta(days=24, hours=10)
+    ct_report_dt = adm + timedelta(days=24, hours=12)
+    ct_course = {
+        "document_id": "C-CT-POST",
+        "record_time": (ct_report_dt + timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S"),
+        "record_content": "胸部CT示右肺下叶大片实变伴胸腔积液，结合发热及白细胞升高考虑社区获得性肺炎合并胸腔积液，予调整抗感染方案并动态复查。",
+    }
+    rows_long_stay: dict[str, tuple[dict[str, Any], ...]] = {
+        "inpat_registration": ({"admission_datetime": adm.strftime("%Y-%m-%d %H:%M:%S")},),
+        "evaluation_context.horizon": (
+            {
+                "basis": "discharge_date",
+                "horizon_date": "2026-08-30",
+                "horizon_datetime": "2026-08-30 10:00:00",
+            },
+        ),
+        ORDER_KEY: (
+            {
+                "order_id": "ORD-CT-LONG",
+                "order_name": "胸部CT平扫",
+                "order_status": "已完成",
+                "prescribed_datetime": ct_order_dt.strftime("%Y-%m-%d %H:%M:%S"),
+            },
+            {
+                "order_id": "ORD-CUL-LONG",
+                "order_name": "血培养",
+                "order_status": "已完成",
+                "prescribed_datetime": (culture_report_dt - timedelta(hours=4)).strftime("%Y-%m-%d %H:%M:%S"),
+            },
+        ),
+        "exam_master": (
+            {
+                "exam_id": "EX-CT-LONG",
+                "order_id": "ORD-CT-LONG",
+                "exam_type": "CT",
+                "exam_name": "胸部CT平扫",
+                "exam_time": (ct_order_dt + timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S"),
+                "report_time": ct_report_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                "exam_conclusion": "右肺下叶大片实变伴胸腔积液。",
+            },
+        ),
+        "exam_item_report": (
+            {
+                "document_id": "R-CT-LONG",
+                "exam_id": "EX-CT-LONG",
+                "order_id": "ORD-CT-LONG",
+                "exam_type": "CT",
+                "exam_name": "胸部CT平扫",
+                "report_time": ct_report_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                "exam_conclusion": "右肺下叶大片实变伴胸腔积液。",
+            },
+        ),
+        "labtest_master": (
+            {
+                "test_id": "LAB-CUL-LONG",
+                "order_id": "ORD-CUL-LONG",
+                "test_type": "血培养",
+                "specimen_collection_datetime": (culture_report_dt - timedelta(hours=3)).strftime("%Y-%m-%d %H:%M:%S"),
+                "report_time": culture_report_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                "result": "血培养阳性：检出大肠埃希菌。",
+            },
+        ),
+        "labtest_item_report": (
+            {
+                "document_id": "R-CUL-LONG",
+                "test_id": "LAB-CUL-LONG",
+                "item_name": "血培养",
+                "report_time": culture_report_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                "result": "血培养阳性：检出大肠埃希菌。",
+            },
+        ),
+        "daily_course_record": tuple([*pre_courses, culture_course, ct_course]),
+    }
+
+    class _LongStayClient:
+        def __init__(self) -> None:
+            self.reason_batches_seen = 0
+            self.seen_course_markers: set[str] = set()
+
+        async def generate(self, prompt: str, **_kwargs: Any) -> dict[str, Any]:
+            # 1) 06-01-05 阳性临床相关性前置分类
+            if "lx0609-exam-finding-relevance-v1" in prompt:
+                return {
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": {"content": json.dumps({
+                            "schema_version": "lx0609-exam-finding-relevance-v1",
+                            "events": [{"event_position": 1, "relevance": "related_abnormal"}],
+                        }, ensure_ascii=False)},
+                    }],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                }
+            # 2) 06-01-02 专项原因核对 / 06-01-04 专项结果核对 / 06-01-05 专项分析核对
+            if "EVENTS_JSON=" in prompt:
+                if "lx0609-exam-reason-check-v1" in prompt:
+                    raw = prompt.split("EVENTS_JSON=", 1)[1].split("\n", 1)[0]
+                    payload = json.loads(raw)
+                    docs_out = []
+                    for ev in payload["events"]:
+                        for doc in ev["course_docs"]:
+                            txt = doc["text"]
+                            if "明确肺部感染范围及病变性质" in txt:
+                                docs_out.append({
+                                    "event_position": ev["event_position"],
+                                    "course_doc_ref": doc["course_doc_ref"],
+                                    "quote_type": "reason_stated",
+                                    "quote": "拟完善胸部CT平扫明确肺部感染范围及病变性质",
+                                })
+                            else:
+                                docs_out.append({
+                                    "event_position": ev["event_position"],
+                                    "course_doc_ref": doc["course_doc_ref"],
+                                    "quote_type": "none",
+                                    "quote": "",
+                                })
+                    return {
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": {"content": json.dumps({
+                                "schema_version": "lx0609-exam-reason-check-v1",
+                                "docs": docs_out,
+                            }, ensure_ascii=False)},
+                        }],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                    }
+                if "lx0609-exam-result-record-v1" in prompt:
+                    raw = prompt.split("EVENTS_JSON=", 1)[1].split("\n", 1)[0]
+                    payload = json.loads(raw)
+                    docs_out = []
+                    for ev in payload["events"]:
+                        for doc in ev["course_docs"]:
+                            has_ct = "右肺下叶大片实变伴胸腔积液" in doc["text"]
+                            docs_out.append({
+                                "event_position": ev["event_position"],
+                                "course_doc_ref": doc["course_doc_ref"],
+                                "quote_type": "result_recorded" if has_ct else "none",
+                                "quote": "胸部CT示右肺下叶大片实变伴胸腔积液" if has_ct else "",
+                                "report_span": "右肺下叶大片实变伴胸腔积液" if has_ct else "",
+                            })
+                    return {
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": {"content": json.dumps({
+                                "schema_version": "lx0609-exam-result-record-v1",
+                                "docs": docs_out,
+                            }, ensure_ascii=False)},
+                        }],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                    }
+                if "lx0609-exam-finding-analysis-v1" in prompt:
+                    raw = prompt.split("EVENTS_JSON=", 1)[1].split("\n", 1)[0]
+                    payload = json.loads(raw)
+                    docs_out = []
+                    for ev in payload["events"]:
+                        for doc in ev["course_docs"]:
+                            has_ana = "考虑社区获得性肺炎合并胸腔积液" in doc["text"]
+                            docs_out.append({
+                                "event_position": ev["event_position"],
+                                "course_doc_ref": doc["course_doc_ref"],
+                                "quote_type": "management_linked" if has_ana else "none",
+                                "quote": "胸部CT示右肺下叶大片实变伴胸腔积液，结合发热及白细胞升高考虑社区获得性肺炎合并胸腔积液，予调整抗感染方案并动态复查。" if has_ana else "",
+                                "report_span": "右肺下叶大片实变伴胸腔积液" if has_ana else "",
+                            })
+                    return {
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": {"content": json.dumps({
+                                "schema_version": "lx0609-exam-finding-analysis-v1",
+                                "docs": docs_out,
+                            }, ensure_ascii=False)},
+                        }],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                    }
+
+            # 3) 主抽取调用
+            template = json.loads(prompt.splitlines()[-1])
+            course_lines = [
+                line for line in prompt.splitlines() if line.startswith("[COURSE_DOC_POSITION=")
+            ]
+            pos_by_marker: dict[str, int] = {}
+            for line in course_lines:
+                pos_str = line.split("COURSE_DOC_POSITION=", 1)[1].split("|", 1)[0]
+                pos = int(pos_str)
+                if "明确肺部感染范围及病变性质" in line:
+                    pos_by_marker["ct_reason"] = pos
+                if "右肺下叶大片实变伴胸腔积液" in line:
+                    pos_by_marker["ct_post"] = pos
+                if "检出大肠埃希菌阳性" in line:
+                    pos_by_marker["cul_post"] = pos
+                if "日常查房第" in line:
+                    self.seen_course_markers.add(line.split("日常查房第", 1)[1].split("次", 1)[0])
+            for fact in template["facts"]:
+                rid = fact["rule_id"]
+                if rid == "LX0609-06-01-02":
+                    self.reason_batches_seen += 1
+                    if "ct_reason" in pos_by_marker:
+                        fact.update(
+                            applicability="applicable",
+                            semantic_state="present",
+                            positive_state="not_relevant",
+                            course_doc_positions=[pos_by_marker["ct_reason"]],
+                        )
+                    else:
+                        fact.update(
+                            applicability="applicable",
+                            semantic_state="absent",
+                            positive_state="not_relevant",
+                            course_doc_positions=[],
+                        )
+                elif rid == "LX0609-06-01-04":
+                    fact.update(
+                        applicability="applicable",
+                        semantic_state="present",
+                        positive_state="not_relevant",
+                        course_doc_positions=[pos_by_marker["ct_post"]],
+                    )
+                elif rid == "LX0609-06-01-05":
+                    fact.update(
+                        applicability="applicable",
+                        semantic_state="present",
+                        positive_state="positive",
+                        course_doc_positions=[pos_by_marker["ct_post"]],
+                    )
+                elif rid == "LX0609-06-03-03":
+                    fact.update(
+                        applicability="applicable",
+                        semantic_state="present",
+                        positive_state="not_relevant",
+                        course_doc_positions=[pos_by_marker["cul_post"]],
+                    )
+                elif rid == "LX0609-06-03-04":
+                    fact.update(
+                        applicability="applicable",
+                        semantic_state="present",
+                        positive_state="positive",
+                        course_doc_positions=[pos_by_marker["cul_post"]],
+                    )
+            return {
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"content": json.dumps(template, ensure_ascii=False)},
+                }],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30},
+            }
+
+    rule_ids = (
+        "LX0609-06-01-02",
+        "LX0609-06-01-04",
+        "LX0609-06-01-05",
+        "LX0609-06-03-03",
+        "LX0609-06-03-04",
+    )
+    snap, mat = _session(rule_ids, rows_long_stay, as_of_date="2026-08-30")
+    client = _LongStayClient()
+    result = await exam_lab.execute_luxian_0609_native_exam_lab_rules(
+        rule_ids=rule_ids,
+        wrapper_rules=(),
+        evidence_payload=None,
+        llm_client=client,
+        evidence_snapshot=snap,
+        evidence_materials=mat,
+        decision_rule_ids=rule_ids,
+    )
+    reduced = bind_and_reduce_luxian_0609_rule_decisions(
+        decisions=result.decisions,
+        expected_rule_ids=rule_ids,
+        snapshot=snap,
+        evidence_materials=mat,
+    )
+    canonical = aggregate_luxian_0609_results(
+        wrapper_rules=[{"rule_id": rid} for rid in rule_ids],
+        execution_results=[],
+        reduced_decisions=reduced,
+        customer_display_facts=result.customer_display_facts,
+        audit_context={"evidence_snapshot": snap, "evidence_materials": mat},
+    )
+    by_rule = {item["rule_id"]: item for item in canonical}
+    for rid in rule_ids:
+        assert by_rule[rid]["status"] == "compliant", f"{rid} -> {by_rule[rid]}"
+        assert by_rule[rid]["reason_code"] != "source_truncated"
+    # 06-01-02 实际走完第 1 批（最近 32 篇）并翻页到第 2 批（含第 3 篇原因），证明绝无静默截断。
+    assert client.reason_batches_seen == 2
+
+    # 反例：单篇病程本身即超过 32000 字上限 -> 仍严格 fail-closed 为 data_gap / source_truncated
+    oversized_rows = {
+        **rows_long_stay,
+        "daily_course_record": (
+            {
+                "document_id": "C-GIANT",
+                "record_time": (adm + timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S"),
+                "record_content": "长病程正文。" + "甲" * 35000,
+            },
+        ),
+    }
+    snap_ov, mat_ov = _session(("LX0609-06-01-02",), oversized_rows, as_of_date="2026-08-30")
+    res_ov = await exam_lab.execute_luxian_0609_native_exam_lab_rules(
+        rule_ids=("LX0609-06-01-02",),
+        wrapper_rules=(),
+        evidence_payload=None,
+        llm_client=_LongStayClient(),
+        evidence_snapshot=snap_ov,
+        evidence_materials=mat_ov,
+        decision_rule_ids=("LX0609-06-01-02",),
+    )
+    red_ov = bind_and_reduce_luxian_0609_rule_decisions(
+        decisions=res_ov.decisions,
+        expected_rule_ids=("LX0609-06-01-02",),
+        snapshot=snap_ov,
+        evidence_materials=mat_ov,
+    )[0]
+    assert (red_ov.final_state.value, red_ov.reason_code) == ("data_gap", "source_truncated")

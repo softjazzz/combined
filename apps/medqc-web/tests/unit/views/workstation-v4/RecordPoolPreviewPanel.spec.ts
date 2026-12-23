@@ -53,7 +53,7 @@ describe('RecordPoolPreviewPanel 病历池右侧预览', () => {
     expect(text).toContain('神经内科')
     expect(text).toContain('7 天')
     expect(text).toContain('需优先复核')
-    expect(text).toContain('确定问题 2 · 待核实 1')
+    expect(text).toContain('确定问题 2 · 数据不足 1')
   })
 
   it('查看病历与质控此病历沿用病历池原有事件', async () => {

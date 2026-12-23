@@ -301,6 +301,10 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "surgery_record",
         "surgery_application",
         "inpat_nondrug_order",
+        "discharge_record",
+        "daily_course_record",
+        "senior_course_record",
+        "first_course_record",
     ),
     "LX0609-01-01-01": (
         "evaluation_context.horizon",
@@ -362,7 +366,14 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "surgery_record",
     ),
     "LX0609-09-01-02": ("rescue_record", "inpat_nondrug_order.rescue_order", "inpat_nondrug_order"),
-    "LX0609-06-02-01": ("pathology_exam_master", "pathology_exam_report"),
+    "LX0609-06-02-01": (
+        "pathology_exam_master",
+        "pathology_exam_report",
+        "discharge_record",
+        "daily_course_record",
+        "senior_course_record",
+        "first_course_record",
+    ),
     "LX0609-06-01-01": (
         # 时限未到（在院运行中）与出院终末须区分评价。
         "evaluation_context.horizon", "inpat_registration.discharge_horizon",
@@ -446,11 +457,22 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "discharge_record",
     ),
     # 病理/肿瘤规则的适用触发来源也必须参与 RuleDecision 引用绑定。
-    "LX0609-06-02-03": ("pathology_exam_master", "pathology_exam_report", "senior_course_record", "evaluation_context.horizon", "inpat_registration", "inpat_registration.discharge_horizon"),
+    "LX0609-06-02-03": (
+        "pathology_exam_master",
+        "pathology_exam_report",
+        "senior_course_record",
+        "discharge_record",
+        "first_course_record",
+        "evaluation_context.horizon",
+        "inpat_registration",
+        "inpat_registration.discharge_horizon",
+    ),
     "LX0609-06-02-02": (
         "pathology_exam_master",
         "pathology_exam_report",
         "senior_course_record",
+        "discharge_record",
+        "first_course_record",
         "postsurg_firstcourse_record",
         "surgery_application",
         "anesthesia_record",
@@ -488,7 +510,16 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
     # 029 的新增适用触发仅为结构化手术医嘱；严格已实施手术仍由执行器
     # 复用既有 surgery_record 事实。申请单不参与本次判定。
     # 仅医嘱触发、缺小结时与 030 共用评价终点判断计划是否到期（用户口径 2026-11-08）。
-    "LX0609-04-01-01": ("inpat_nondrug_order", "evaluation_context.horizon", "inpat_registration", "inpat_registration.discharge_horizon"),
+    "LX0609-04-01-01": (
+        "inpat_nondrug_order",
+        "evaluation_context.horizon",
+        "inpat_registration",
+        "inpat_registration.discharge_horizon",
+        "discharge_record",
+        "daily_course_record",
+        "senior_course_record",
+        "first_course_record",
+    ),
     # 030 以结构化手术医嘱触发“有医嘱但无手术记录”，必须在同一快照
     # 绑定命中的医嘱行，不能退回来源级观察引用。
     "LX0609-04-02-02": ("inpat_nondrug_order", "evaluation_context.horizon", "inpat_registration", "inpat_registration.discharge_horizon"),
@@ -512,7 +543,14 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
     ),
     # 038 的客户目录历史上误写为 consent_form；麻醉记录单本身是
     # 本规则的权威判定资料，必须在单规则 Evidence Session 中读取。
-    "LX0609-04-04-03": ("surgery_record", "anesthesia_record"),
+    "LX0609-04-04-03": (
+        "surgery_record",
+        "anesthesia_record",
+        "discharge_record",
+        "daily_course_record",
+        "senior_course_record",
+        "first_course_record",
+    ),
     # 039 必须同时绑定严格手术事实与急救例外来源，不能只看术前讨论表。
     # 复用当前证据快照中的同台手术记录、抢救记录、相关病程、术前小结及出院记录核实实施目的。
     "LX0609-04-01-02": ("surgery_record", "rescue_record", "daily_course_record", "presurg_summary", "discharge_record"),
@@ -690,7 +728,15 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "inpat_nondrug_order",
     ),
     "LX0609-04-05-02": ("evaluation_context.horizon", "surgery_record"),
-    "LX0609-04-05-03": ("surgery_record", "anesthesia_record", "surgery_safecheck_record"),
+    "LX0609-04-05-03": (
+        "surgery_record",
+        "anesthesia_record",
+        "surgery_safecheck_record",
+        "discharge_record",
+        "daily_course_record",
+        "senior_course_record",
+        "first_course_record",
+    ),
     # 070 的九项必须属于本次住院、且早于每一笔实际输血；住院登记、输血事件
     # 与检验结果均需进入同一 Evidence Session。
     "LX0609-07-01-03": (

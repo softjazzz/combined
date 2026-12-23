@@ -614,6 +614,9 @@ def exam_reason_anchor_has_conflict(event: "ExamLabSingleEvent") -> bool:
     return False
 
 
+_SAFE_EXAM_REASON_WINDOW_START = datetime(1900, 1, 1, 0, 0, 0)
+
+
 def exam_reason_window(event: "ExamLabSingleEvent") -> tuple[datetime, datetime] | None:
     """U1 / CHG-A02（06-01-02）：检查前病程窗口。
 
@@ -625,9 +628,9 @@ def exam_reason_window(event: "ExamLabSingleEvent") -> tuple[datetime, datetime]
     if anchor is None:
         return None
     if event.order_time is not None or event.admission_time is not None or event.exam_time is not None:
-        start = event.admission_time if event.admission_time is not None else datetime.min
+        start = event.admission_time if event.admission_time is not None else _SAFE_EXAM_REASON_WINDOW_START
         if start > anchor:
-            start = datetime.min
+            start = _SAFE_EXAM_REASON_WINDOW_START
         return start, anchor
     # 纯历史报告时间合成事件（无医嘱开立时间、无入院锚点且无检查时间）沿用检查前 48 小时窗，避免跨数周病程并集溢出分批上限。
     return anchor - timedelta(hours=48), anchor
@@ -760,6 +763,7 @@ def build_exam_lab_text_projection(
     max_course_rows: int | None = 32,
     max_row_chars: int | None = 2000,
     max_context_chars: int | None = 32000,
+    include_reason_window: bool = True,
 ) -> ExamLabTextProjection:
     """从本次就诊白名单来源按业务键构造影像与培养事件序列。"""
 
@@ -1412,9 +1416,14 @@ def build_exam_lab_text_projection(
     for family, events in (("exam", imaging_events), ("culture", culture_events)):
         for event_position, event in enumerate(events, start=1):
             keys: set[tuple[int, str, int]] = set()
-            reason_window = exam_reason_window(event) if family == "exam" else None
+            reason_window = (
+                exam_reason_window(event)
+                if (family == "exam" and include_reason_window)
+                else None
+            )
             if reason_window is not None:
-                # 010 窗口内全部病程（医嘱开立前 48 小时至报告时间）。
+                # 010 窗口内全部病程（本次住院开始至医嘱开立时间）；仅在包含 010 时纳入，
+                # 避免长住院病例 010 全住院病程并集连带撑爆 06-01-04/05 与 06-03-03/04。
                 keys.update(
                     (item[0], item[1], item[2])
                     for item in parsed_course_entries

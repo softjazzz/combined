@@ -15,8 +15,8 @@ from app.services.luxian_0609.source_rule_mapping import (
 
 
 EXPECTED_REGISTRY_VERSION = "lx0609-source-registry-v39-primary-documents"
-# 物理查询版本未变。合并补充 06-02-02 上级查房取材来源、06-01-04/05 与 06-03-03/04 出院记录兜底来源（MEDQC-611-BUSINESS-FIX-01）。
-EXPECTED_MAPPING_DIGEST = "221a12840b593da08224db7ae6851359c9a89c69013b79e088bf303f8dab843c"
+# 物理查询版本未变。合并补充 06-02-02 上级查房取材来源、06-01-04/05 与 06-03-03/04 出院记录兜底来源，及围术期/病理正向临床经过支撑来源（MEDQC-611-BUSINESS-FIX-01）。
+EXPECTED_MAPPING_DIGEST = "f4801dc58a431878c66d8204527cfe2dbccd25e9d9ff03431144698921dd4f9b"
 
 
 def test_mapping_binds_source_registry_version_and_digest() -> None:

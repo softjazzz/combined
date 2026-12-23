@@ -116,7 +116,7 @@ describe('QcRecordReviewPreview', () => {
     getLatestResult.mockResolvedValue({ success: true, data })
     const wrapper = mount(QcRecordReviewPreview, { props: { row } })
     await flushPromises()
-    expect(wrapper.get('.status-label').text()).toBe('确定问题')
+    expect(wrapper.get('.status-label').text()).toBe('不合规')
     expect(wrapper.text()).not.toContain('non_compliant')
     expect(wrapper.getComponent(Select).props('value')).toBe('non_compliant')
     wrapper.unmount()

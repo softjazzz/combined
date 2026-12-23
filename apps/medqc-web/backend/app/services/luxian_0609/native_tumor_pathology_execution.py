@@ -15,7 +15,10 @@ from ..material_review import (
     sample_course_candidates_read,
     sample_without_pathology_trigger,
 )
-from .pathology_trigger_absence import resolve_sample_without_pathology_trigger
+from .pathology_trigger_absence import (
+    collect_pathology_affirmative_refs,
+    resolve_sample_without_pathology_trigger,
+)
 from .medication_course import medication_course_rows
 from .oncology_plan_facts import VERSION as ONCOLOGY_PLAN_VERSION
 from .oncology_plan_facts import plan_sentences, plan_state, read_plan
@@ -2906,15 +2909,41 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                 document_refs=lambda key, rows: typed_document_refs((key, rows)),
                 evaluation_time=eval_time_for_06_02_01,
             )
+            status_060201 = outcome.status
+            reason_060201 = outcome.reason_code
+            refs_060201 = outcome.fact_refs
+            aff_060201 = False
+            if (
+                status_060201 == "not_applicable"
+                and sample_no_pathology
+                and not refs_060201
+            ):
+                aff_refs = collect_pathology_affirmative_refs(
+                    evidence_snapshot, evidence_materials
+                )
+                if aff_refs:
+                    refs_060201 = aff_refs
+                    aff_060201 = True
+                elif (
+                    material_review_active()
+                    and evidence_materials is not None
+                    and not all(
+                        evidence_materials.permits_absence(k)
+                        for k in PATHOLOGY_COMPLETENESS_SOURCES
+                    )
+                ):
+                    status_060201 = "data_gap"
+                    reason_060201 = "source_empty"
             emit_outcome(
                 rule_id,
-                outcome.status,
-                outcome.reason_code,
+                status_060201,
+                reason_060201,
                 executor_type="llm"
                 if (substance_result.llm_call_count or substance_result.from_cache)
                 else "program",
-                display_facts=outcome.display_facts,
-                fact_refs=outcome.fact_refs,
+                display_facts=outcome.display_facts if status_060201 == outcome.status else None,
+                fact_refs=refs_060201,
+                affirmative_applicability=aff_060201,
             )
             continue
         if rule_id in {"LX0609-06-02-03", "LX0609-06-02-02"}:
@@ -2950,6 +2979,35 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                     material.state in {"unavailable", "error", "truncated"}
                     for material in (master, report)
                 )
+                if not source_failed and sample_no_pathology and typed_rule:
+                    aff_refs = collect_pathology_affirmative_refs(
+                        evidence_snapshot, evidence_materials
+                    )
+                    if aff_refs:
+                        emit_outcome(
+                            rule_id,
+                            "not_applicable",
+                            "pathology_fact_absent",
+                            executor_type="program",
+                            fact_refs=aff_refs,
+                            affirmative_applicability=True,
+                        )
+                        continue
+                    if (
+                        material_review_active()
+                        and evidence_materials is not None
+                        and not all(
+                            evidence_materials.permits_absence(k)
+                            for k in ("pathology_exam_master", "pathology_exam_report")
+                        )
+                    ):
+                        emit_outcome(
+                            rule_id,
+                            "data_gap",
+                            "source_empty",
+                            executor_type="program",
+                        )
+                        continue
                 emit_outcome(
                     rule_id,
                     "data_gap" if source_failed else "not_applicable",

@@ -300,6 +300,7 @@ class _SurgeryDocumentOutcome:
     customer_display_facts: Mapping[str, Any] | None = None
     fact_refs: tuple[str, ...] = ()
     exact_fact_refs: bool = False
+    affirmative_applicability: bool = False
 
 
 def _typed_decision_from_outcome(
@@ -408,9 +409,12 @@ def _typed_decision_from_outcome(
         fact_refs=refs,
         evaluator_version=_TYPED_EVALUATOR_VERSION,
         affirmative_applicability=(
-            outcome.rule_id == "LX0609-04-04-03"
-            and outcome.reason_code == "local_anesthesia_exception"
-            and outcome.exact_fact_refs and bool(outcome.fact_refs)
+            (outcome.affirmative_applicability and bool(outcome.fact_refs))
+            or (
+                outcome.rule_id == "LX0609-04-04-03"
+                and outcome.reason_code == "local_anesthesia_exception"
+                and outcome.exact_fact_refs and bool(outcome.fact_refs)
+            )
         ),
         confidence=None,
     )
@@ -2827,8 +2831,22 @@ def _typed_terminal_outcome(
                             fact_refs=refs, exact_fact_refs=True,
                         )
             if not procedures and not anesthetics:
-                from .perioperative_trigger_absence import is_verified_non_local_anesthesia_absent
+                from .perioperative_trigger_absence import (
+                    collect_perioperative_affirmative_refs,
+                    is_verified_non_local_anesthesia_absent,
+                )
                 if is_verified_non_local_anesthesia_absent(snapshot, materials):
+                    aff_refs = collect_perioperative_affirmative_refs(snapshot, materials)
+                    if aff_refs:
+                        return _SurgeryDocumentOutcome(
+                            rule_id, "not_applicable", "performed_anesthesia_absent", "program",
+                            fact_refs=aff_refs, exact_fact_refs=True, affirmative_applicability=True,
+                        )
+                    if not (
+                        materials.permits_absence("surgery_record")
+                        and materials.permits_absence("anesthesia_record")
+                    ):
+                        return _SurgeryDocumentOutcome(rule_id, "data_gap", "source_empty", "program")
                     return _SurgeryDocumentOutcome(rule_id, "not_applicable", "performed_anesthesia_absent", "program")
             from .surgery_applicability import surgery_document_issue_detail
 
@@ -2866,6 +2884,23 @@ def _typed_terminal_outcome(
         _typed_anesthesia_trigger(snapshot, materials)
     )
     if anesthesia_state == "absent":
+        if material_review_active() and materials is not None:
+            from .perioperative_trigger_absence import (
+                collect_perioperative_affirmative_refs,
+                is_verified_non_local_anesthesia_absent,
+            )
+            if is_verified_non_local_anesthesia_absent(snapshot, materials):
+                aff_refs = collect_perioperative_affirmative_refs(snapshot, materials)
+                if aff_refs:
+                    return _SurgeryDocumentOutcome(
+                        rule_id, "not_applicable", "performed_anesthesia_absent", "program",
+                        fact_refs=aff_refs, exact_fact_refs=True, affirmative_applicability=True,
+                    )
+                if not (
+                    materials.permits_absence("surgery_record")
+                    and materials.permits_absence("anesthesia_record")
+                ):
+                    return _SurgeryDocumentOutcome(rule_id, "data_gap", "source_empty", "program")
         return _SurgeryDocumentOutcome(
             rule_id, "not_applicable", "performed_anesthesia_absent", "program"
         )
@@ -3574,6 +3609,8 @@ async def _typed_029_outcome(
                 _SurgeryDocumentOutcome(
                     "LX0609-04-01-01", "not_applicable", "performed_surgery_absent", "program",
                     fact_refs=order_refs,
+                    exact_fact_refs=bool(order_refs),
+                    affirmative_applicability=bool(order_refs),
                 ),
                 0, 0, 0, 0, 0.0,
             )
@@ -3592,6 +3629,28 @@ async def _typed_029_outcome(
     if observed and not performed_applicability.is_performed_surgery and order_state != "technical_error" and (
         order_state != "applicable" or performed_applicability.reason_code not in {"source_empty", "source_unavailable"}
     ):
+        if performed_applicability.state == "not_applicable":
+            from .perioperative_trigger_absence import (
+                collect_perioperative_affirmative_refs,
+                is_verified_non_surgical_visit,
+            )
+            if is_verified_non_surgical_visit(snapshot, materials):
+                aff_refs = collect_perioperative_affirmative_refs(snapshot, materials)
+                if aff_refs:
+                    return (
+                        _SurgeryDocumentOutcome(
+                            "LX0609-04-01-01", "not_applicable", "performed_surgery_absent", "program",
+                            fact_refs=aff_refs, exact_fact_refs=True, affirmative_applicability=True,
+                        ),
+                        0, 0, 0, 0, 0.0,
+                    )
+                if not materials.permits_absence("surgery_record"):
+                    return (
+                        _SurgeryDocumentOutcome(
+                            "LX0609-04-01-01", "data_gap", "source_empty", "program", fact_refs=order_refs,
+                        ),
+                        0, 0, 0, 0, 0.0,
+                    )
         return (_SurgeryDocumentOutcome(
             "LX0609-04-01-01", performed_applicability.state,
             performed_applicability.reason_code, "program", fact_refs=order_refs,
@@ -3650,9 +3709,29 @@ async def _typed_029_outcome(
             order_state == "not_applicable"
             and performed_applicability.state == "not_applicable"
         ):
-            outcome = _SurgeryDocumentOutcome(
-                "LX0609-04-01-01", "not_applicable", "performed_surgery_absent", "program"
+            from .perioperative_trigger_absence import (
+                collect_perioperative_affirmative_refs,
+                is_verified_non_surgical_visit,
             )
+            if observed and is_verified_non_surgical_visit(snapshot, materials):
+                aff_refs = collect_perioperative_affirmative_refs(snapshot, materials)
+                if aff_refs:
+                    outcome = _SurgeryDocumentOutcome(
+                        "LX0609-04-01-01", "not_applicable", "performed_surgery_absent", "program",
+                        fact_refs=aff_refs, exact_fact_refs=True, affirmative_applicability=True,
+                    )
+                elif not materials.permits_absence("surgery_record"):
+                    outcome = _SurgeryDocumentOutcome(
+                        "LX0609-04-01-01", "data_gap", "source_empty", "program"
+                    )
+                else:
+                    outcome = _SurgeryDocumentOutcome(
+                        "LX0609-04-01-01", "not_applicable", "performed_surgery_absent", "program"
+                    )
+            else:
+                outcome = _SurgeryDocumentOutcome(
+                    "LX0609-04-01-01", "not_applicable", "performed_surgery_absent", "program"
+                )
         else:
             outcome = _SurgeryDocumentOutcome(
                 "LX0609-04-01-01", "data_gap", "applicability_source_gap", "program"

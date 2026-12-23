@@ -1102,6 +1102,52 @@ async def resolve_perioperative_trigger_absence(
     )
 
 
+def collect_perioperative_affirmative_refs(
+    snapshot: Luxian0609EvidenceSnapshot | None,
+    materials: Luxian0609EvidenceMaterialStore | None,
+) -> tuple[str, ...]:
+    """仅收集当前快照内 available+complete 且作用域合法的正向临床经过文档引用，供非手术不适用回执绑定。"""
+    if snapshot is None or materials is None or materials.snapshot_hash != snapshot.snapshot_hash:
+        return ()
+    from .evidence_material import EvidenceMaterialTruncated, EvidenceMaterialUnavailable
+    from .evidence_snapshot import SourceCompleteness
+    from .source_manifest import QueryStatus
+
+    obs_by_key = {item.source_key: item for item in snapshot.observations}
+    doc_ref_set = frozenset(snapshot.document_refs)
+    collected: list[str] = []
+    for table_name, fields in _NARRATIVE_EVIDENCE_TABLES:
+        obs = obs_by_key.get(table_name)
+        if (
+            obs is None
+            or obs.query_state is not QueryStatus.AVAILABLE
+            or obs.completeness is not SourceCompleteness.COMPLETE
+            or not obs.record_count
+            or not materials.has_source(table_name)
+        ):
+            continue
+        scope = materials.scope(table_name) if hasattr(materials, "scope") else None
+        if isinstance(scope, Mapping) and scope.get("status") not in {"available", "body_empty"}:
+            continue
+        try:
+            doc_rows = materials.document_rows(table_name, snapshot=snapshot)
+        except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable, KeyError, ValueError):
+            continue
+        for ref, row in doc_rows:
+            if ref not in doc_ref_set or ref in collected:
+                continue
+            if document_validity_issue(row) or document_content_integrity_issue(row):
+                continue
+            if not any(_clean_text(row.get(field)) for field in fields):
+                continue
+            collected.append(ref)
+            if len(collected) >= 16:
+                return tuple(collected)
+        if collected:
+            break
+    return tuple(collected)
+
+
 __all__ = [
     "CandidatePerioperativeDoc",
     "CandidatePerioperativeOrder",
@@ -1109,6 +1155,7 @@ __all__ = [
     "PerioperativeTriggerCandidates",
     "SCHEMA_VERSION",
     "assess_perioperative_trigger_candidates",
+    "collect_perioperative_affirmative_refs",
     "evaluate_cancelled_surgery_04_01_01_state",
     "is_verified_non_local_anesthesia_absent",
     "is_verified_non_surgical_visit",

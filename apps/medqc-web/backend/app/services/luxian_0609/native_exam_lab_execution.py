@@ -56,7 +56,9 @@ from .decision_model import ALLOWED_REASON_CODES_BY_FINAL_STATE
 from .exam_lab_projection_batching import (
     ExamLabProjectionBatch,
     build_exam_lab_projection_batches,
+    select_exam_lab_event_course_chunk,
     select_exam_lab_projection_batch,
+    split_exam_lab_event_course_chunks,
 )
 from .exam_analysis_freeze import freeze_key, load_payload, save_payload
 from .validated_fact_freeze import fact_freeze_key, load_facts, save_facts
@@ -3928,15 +3930,21 @@ async def execute_luxian_0609_native_exam_lab_rules(
                     eligible_rule_ids.remove("LX0609-06-01-02")
             projection_batches: tuple[ExamLabProjectionBatch, ...] = ()
             projection_gap_reason = "exam_lab_projection_unavailable"
+            horizon_observation = next(
+                (
+                    item
+                    for item in evidence_snapshot.observations
+                    if item.source_key == EVALUATION_HORIZON_SOURCE_KEY
+                ),
+                None,
+            )
+            horizon_reason = (
+                horizon_observation.reason_code
+                if horizon_observation is not None and horizon_observation.reason_code
+                else None
+            )
+            wants_reason_window = "LX0609-06-01-02" in eligible_rule_ids
             try:
-                horizon_observation = next(
-                    (
-                        item
-                        for item in evidence_snapshot.observations
-                        if item.source_key == EVALUATION_HORIZON_SOURCE_KEY
-                    ),
-                    None,
-                )
                 projection = build_exam_lab_text_projection(
                     # 事件级窗口选择由事实投影模块统一完成。旧的最早医嘱预筛
                     # 最多只保留4份病程，会系统性丢失后续检查事件。
@@ -3946,12 +3954,8 @@ async def execute_luxian_0609_native_exam_lab_rules(
                     max_row_chars=None,
                     **({"max_course_rows": None, "max_context_chars": None}
                        if token_split_active(llm_client) else {}),
-                    horizon_unavailable_reason=(
-                        horizon_observation.reason_code
-                        if horizon_observation is not None
-                        and horizon_observation.reason_code
-                        else None
-                    ),
+                    horizon_unavailable_reason=horizon_reason,
+                    include_reason_window=wants_reason_window,
                 )
             except ValueError as error:
                 if str(error) == "exam lab text projection truncated":
@@ -3964,15 +3968,272 @@ async def execute_luxian_0609_native_exam_lab_rules(
                 try:
                     plan = build_exam_lab_projection_batches(
                         rows_by_source=rows_by_source,
-                        horizon_unavailable_reason=(
-                            horizon_observation.reason_code if horizon_observation is not None else None
-                        ),
+                        horizon_unavailable_reason=horizon_reason,
+                        include_reason_window=wants_reason_window,
                     )
                     projection = plan.projection
                     projection_batches = plan.batches
                 except ValueError:
                     projection = None
                     projection_gap_reason = "course_projection_incomplete"
+            # 长住院病例中 06-01-02 全住院开单前病程可能超出单批 32 篇/32000 字上限：
+            # 1) 对 06-01-02 单独在无裁剪全局投影上按事件+病程倒序安全分批（绝不静默丢文书）；
+            # 2) 对 06-01-04/05 与 06-03-03/04 以 include_reason_window=False 独立构建报告后 24h 投影，
+            #    彻底隔离 06-01-02 全住院前病程并集，避免连带触发 source_truncated。
+            if projection is None and projection_gap_reason == "course_projection_incomplete" and wants_reason_window:
+                active_course_keys_for_010 = tuple(
+                    key for key in _COURSE_SOURCE_KEYS
+                    if key not in _OPTIONAL_WHEN_UNOBSERVED_COURSE_KEYS
+                    or loaded_sources.get(key, _TypedSource("missing")).state != "missing"
+                )
+                reason_projection = build_exam_lab_text_projection(
+                    rows_by_source=rows_by_source,
+                    horizon_unavailable_reason=horizon_reason,
+                    max_course_rows=None,
+                    max_row_chars=None,
+                    max_context_chars=None,
+                    include_reason_window=True,
+                )
+                reason_scope_complete = (
+                    not material_review_active() and evidence_materials.permits_absence("daily_course_record")
+                ) or (
+                    bool(reason_projection.course_texts) and not reason_projection.course_projection_truncated
+                    and not reason_projection.course_time_incomplete
+                    and (
+                        sample_course_candidates_read(evidence_materials, active_course_keys_for_010)
+                        or course_candidates_sufficient(evidence_materials, active_course_keys_for_010)
+                    )
+                    and all(key in rows_by_source for key in active_course_keys_for_010)
+                )
+                reason_projection = replace(reason_projection, course_scope_complete=reason_scope_complete)
+                reason_events = events_for_family(reason_projection, "exam")
+                if not reason_events:
+                    emit_typed("LX0609-06-01-02", "not_applicable", "trigger_absent_complete")
+                    typed_processed.add("LX0609-06-01-02")
+                else:
+                    det_facts_010, sem_positions_010 = _partition_lx010_events(reason_projection)
+                    if not sem_positions_010:
+                        all_facts_010 = tuple(det_facts_010[pos] for pos in range(1, len(reason_events) + 1))
+                        outcome_010 = _text_fact_outcome(
+                            rule_id="LX0609-06-01-02",
+                            facts=all_facts_010,
+                            projection=reason_projection,
+                        )
+                        emit_typed(
+                            "LX0609-06-01-02",
+                            outcome_010.status,
+                            outcome_010.reason_code,
+                            outcome_010.fact_refs,
+                            display_facts=_display_facts_for_text_outcome(
+                                rule_id="LX0609-06-01-02",
+                                facts=all_facts_010,
+                                projection=reason_projection,
+                                outcome=outcome_010,
+                            ),
+                        )
+                        typed_processed.add("LX0609-06-01-02")
+                    elif llm_client is None:
+                        outcome_010, failure_df_010 = _resolve_lx010_extraction_failure(
+                            projection=reason_projection,
+                            det_facts=det_facts_010,
+                            sem_positions=sem_positions_010,
+                            failure_reason="exam_lab_llm_failure",
+                            event_failure_reason="exam_lab_llm_unavailable",
+                            allow_gap_fallback=True,
+                        )
+                        emit_typed(
+                            "LX0609-06-01-02",
+                            outcome_010.status,
+                            outcome_010.reason_code,
+                            outcome_010.fact_refs,
+                            display_facts=failure_df_010,
+                        )
+                        typed_processed.add("LX0609-06-01-02")
+                    else:
+                        merged_facts_010 = dict(det_facts_010)
+                        failed_positions_010: list[int] = []
+                        failure_reason_010 = ""
+                        truncated_010 = False
+                        model_rule_count += 1
+                        rule_010_had_failure = False
+                        for pos in sem_positions_010:
+                            allowed_refs = _course_refs_for_rule_event(
+                                reason_projection,
+                                rule_id="LX0609-06-01-02",
+                                event_position=pos,
+                            )
+                            try:
+                                event_chunks = (
+                                    split_exam_lab_event_course_chunks(
+                                        reason_projection,
+                                        family="exam",
+                                        event_position=pos,
+                                        course_refs=allowed_refs,
+                                    )
+                                    if allowed_refs
+                                    else (
+                                        select_exam_lab_event_course_chunk(
+                                            reason_projection,
+                                            family="exam",
+                                            event_position=pos,
+                                            course_refs=(),
+                                        ),
+                                    )
+                                )
+                            except ValueError:
+                                truncated_010 = True
+                                break
+                            found_fact: ExamLabEventFact | None = None
+                            saw_unknown = False
+                            event_failed = False
+                            for chunk in event_chunks:
+                                chunk_proj = replace(
+                                    chunk.projection,
+                                    course_scope_complete=reason_scope_complete,
+                                )
+                                chunk_res = await _extract_exam_lab_batch(
+                                    projection=chunk_proj,
+                                    eligible_rule_ids=("LX0609-06-01-02",),
+                                    llm_client=llm_client,
+                                )
+                                llm_call_count += chunk_res.llm_call_count
+                                prompt_tokens += chunk_res.prompt_tokens
+                                completion_tokens += chunk_res.completion_tokens
+                                total_tokens += chunk_res.total_tokens
+                                api_time += chunk_res.api_time
+                                parse_failure_kinds.extend(chunk_res.parse_failure_kinds)
+                                if (
+                                    chunk_res.facts is None
+                                    or "LX0609-06-01-02" in chunk_res.rule_failures
+                                ):
+                                    event_failed = True
+                                    rule_010_had_failure = True
+                                    failure_reason_010 = (
+                                        chunk_res.budget_rule_failures.get("LX0609-06-01-02")
+                                        or (
+                                            "exam_lab_llm_failure"
+                                            if "LX0609-06-01-02" in chunk_res.transport_rule_ids
+                                            else "exam_lab_llm_invalid_output"
+                                        )
+                                    )
+                                    failed_positions_010.append(pos)
+                                    break
+                                chunk_fact = next(
+                                    (f for f in chunk_res.facts if f.rule_id == "LX0609-06-01-02"),
+                                    None,
+                                )
+                                if chunk_fact is None:
+                                    saw_unknown = True
+                                    continue
+                                if (
+                                    chunk_fact.applicability == "applicable"
+                                    and chunk_fact.semantic_state == "present"
+                                    and chunk_fact.course_doc_refs
+                                ):
+                                    found_fact = replace(chunk_fact, event_position=pos)
+                                    break
+                                if chunk_fact.applicability == "not_applicable":
+                                    found_fact = replace(chunk_fact, event_position=pos)
+                                    break
+                                if chunk_fact.semantic_state != "absent" or chunk_fact.applicability != "applicable":
+                                    saw_unknown = True
+                            if event_failed:
+                                continue
+                            if found_fact is not None:
+                                merged_facts_010[pos] = found_fact
+                            elif saw_unknown:
+                                merged_facts_010[pos] = ExamLabEventFact(
+                                    rule_id="LX0609-06-01-02",
+                                    applicability="unknown",
+                                    semantic_state="unknown",
+                                    positive_state="not_relevant",
+                                    course_doc_refs=(),
+                                    evidence_refs=reason_events[pos - 1].document_refs,
+                                    event_position=pos,
+                                )
+                            else:
+                                merged_facts_010[pos] = ExamLabEventFact(
+                                    rule_id="LX0609-06-01-02",
+                                    applicability="applicable",
+                                    semantic_state="absent",
+                                    positive_state="not_relevant",
+                                    course_doc_refs=(),
+                                    evidence_refs=reason_events[pos - 1].document_refs,
+                                    event_position=pos,
+                                )
+                        if truncated_010:
+                            emit_typed("LX0609-06-01-02", "data_gap", "course_projection_incomplete")
+                        elif failed_positions_010:
+                            outcome_010, failure_df_010 = _resolve_lx010_extraction_failure(
+                                projection=reason_projection,
+                                det_facts=merged_facts_010,
+                                sem_positions=tuple(failed_positions_010),
+                                failure_reason=failure_reason_010 or "exam_lab_llm_failure",
+                                allow_gap_fallback=False,
+                            )
+                            emit_typed(
+                                "LX0609-06-01-02",
+                                outcome_010.status,
+                                outcome_010.reason_code,
+                                outcome_010.fact_refs,
+                                display_facts=failure_df_010,
+                            )
+                        else:
+                            if not rule_010_had_failure:
+                                first_success_count += 1
+                            all_facts_010 = tuple(
+                                merged_facts_010[pos]
+                                for pos in range(1, len(reason_events) + 1)
+                                if pos in merged_facts_010
+                            )
+                            outcome_010 = _text_fact_outcome(
+                                rule_id="LX0609-06-01-02",
+                                facts=all_facts_010,
+                                projection=reason_projection,
+                            )
+                            emit_typed(
+                                "LX0609-06-01-02",
+                                outcome_010.status,
+                                outcome_010.reason_code,
+                                outcome_010.fact_refs,
+                                display_facts=_display_facts_for_text_outcome(
+                                    rule_id="LX0609-06-01-02",
+                                    facts=all_facts_010,
+                                    projection=reason_projection,
+                                    outcome=outcome_010,
+                                ),
+                            )
+                        typed_processed.add("LX0609-06-01-02")
+                eligible_rule_ids = [rid for rid in eligible_rule_ids if rid != "LX0609-06-01-02"]
+                if eligible_rule_ids:
+                    projection_gap_reason = "exam_lab_projection_unavailable"
+                    try:
+                        projection = build_exam_lab_text_projection(
+                            rows_by_source=rows_by_source,
+                            max_row_chars=None,
+                            **({"max_course_rows": None, "max_context_chars": None}
+                               if token_split_active(llm_client) else {}),
+                            horizon_unavailable_reason=horizon_reason,
+                            include_reason_window=False,
+                        )
+                    except ValueError as error:
+                        if str(error) == "exam lab text projection truncated":
+                            projection_gap_reason = "course_projection_incomplete"
+                        projection = None
+                    if (projection is not None and projection.course_projection_truncated) or (
+                        projection is None and projection_gap_reason == "course_projection_incomplete"
+                    ):
+                        try:
+                            plan = build_exam_lab_projection_batches(
+                                rows_by_source=rows_by_source,
+                                horizon_unavailable_reason=horizon_reason,
+                                include_reason_window=False,
+                            )
+                            projection = plan.projection
+                            projection_batches = plan.batches
+                        except ValueError:
+                            projection = None
+                            projection_gap_reason = "course_projection_incomplete"
             lx010_partial_semantic: tuple[dict[int, ExamLabEventFact], tuple[int, ...]] | None = None
             if projection is not None:
                 active_course_keys = tuple(

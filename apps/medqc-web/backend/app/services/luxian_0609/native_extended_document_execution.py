@@ -667,6 +667,48 @@ async def execute_luxian_0609_native_extended_document_rules(
     )
 
 
+def _bind_non_surgical_04_05_03_affirmative_decisions(
+    rule_decisions: Sequence[RuleDecision],
+    *,
+    snapshot: Luxian0609EvidenceSnapshot,
+    materials: Luxian0609EvidenceMaterialStore,
+) -> tuple[RuleDecision, ...]:
+    """cdm-auto-v1 下 04-05-03 经共享非手术 LLM 排除时，绑定纯 available 正向临床经过引用并置 affirmative_applicability=True。"""
+    from .perioperative_trigger_absence import (
+        collect_perioperative_affirmative_refs,
+        is_verified_non_surgical_visit,
+    )
+
+    updated: list[RuleDecision] = []
+    for item in rule_decisions:
+        if (
+            item.rule_id == "LX0609-04-05-03"
+            and item.applicability is ApplicabilityState.NOT_APPLICABLE
+            and not item.affirmative_applicability
+            and material_review_active()
+            and is_verified_non_surgical_visit(snapshot, materials)
+        ):
+            aff_refs = collect_perioperative_affirmative_refs(snapshot, materials)
+            if aff_refs:
+                updated.append(
+                    replace(item, fact_refs=aff_refs, affirmative_applicability=True)
+                )
+                continue
+            if not materials.permits_absence("surgery_record"):
+                updated.append(
+                    _decision(
+                        rule_id="LX0609-04-05-03",
+                        snapshot=snapshot,
+                        source_keys=("surgery_record",),
+                        final_state="data_gap",
+                        reason_code="source_empty",
+                    )
+                )
+                continue
+        updated.append(item)
+    return tuple(updated)
+
+
 async def _execute_extended_document_group(
     *,
     rule_ids: Sequence[str],
@@ -734,7 +776,11 @@ async def _execute_extended_document_group(
         return NativeExtendedDocumentExecutionResult(
             results=(),
             planned_rule_ids=selected,
-            decisions=postoperative_only.decisions,
+            decisions=_bind_non_surgical_04_05_03_affirmative_decisions(
+                postoperative_only.decisions,
+                snapshot=evidence_snapshot,
+                materials=evidence_materials,
+            ),
             customer_display_facts=postoperative_only.display_facts,
             llm_call_count=postoperative_only.llm_call_count,
             prompt_tokens=postoperative_only.prompt_tokens,
@@ -1935,7 +1981,13 @@ async def _execute_extended_document_group(
                 )
                 postoperative_outcomes.append(postoperative_outcome)
                 display.extend(postoperative_outcome.display_facts)
-                decisions.extend(postoperative_outcome.decisions)
+                decisions.extend(
+                    _bind_non_surgical_04_05_03_affirmative_decisions(
+                        postoperative_outcome.decisions,
+                        snapshot=evidence_snapshot,
+                        materials=evidence_materials,
+                    )
+                )
                 continue
 
             if rule_id == "LX0609-04-02-07":
