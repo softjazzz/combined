@@ -289,6 +289,20 @@ def prepare_request(request: Request) -> None:
     if request.method == "POST" and path == "/api/v1/qc/sichuan/workspace/batch-jobs" and getattr(request.state, "registered_pdf_task_source", None):
         request.state.clinical_source = request.state.registered_pdf_task_source
         return
+    is_discharge_style_config = (
+        path == "/api/v1/discharge-records/style-profiles"
+        or path.startswith("/api/v1/discharge-records/style-profiles/")
+    )
+    if is_discharge_style_config:
+        # 出院记录科室风格配置仅读写业务库 sync_config_registry，不涉及任何临床患者表读取。
+        header = request.headers.get("x-clinical-source")
+        query = request.query_params.get("source_id")
+        if header and query and header != query:
+            raise HTTPException(422, "clinical_source_selection_conflict")
+        if (header or query) and (header or query) not in IDS:
+            raise HTTPException(422, "unknown_clinical_source")
+        request.state.clinical_source = legacy_snapshot()
+        return
     result_case = getattr(request.state, "remediation_result_identity", None)
     if (
         (request.method == "GET" and path in WORKSPACE_METADATA_GET_PATHS)

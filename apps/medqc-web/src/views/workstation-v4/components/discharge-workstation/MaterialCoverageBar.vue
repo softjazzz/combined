@@ -233,6 +233,10 @@ function handleHisSyncClick() {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   padding: 10px 14px;
   border-radius: 12px;
   border: 1px solid var(--mq-border);
@@ -245,12 +249,14 @@ function handleHisSyncClick() {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px 12px;
+  min-width: 0;
 }
 .coverage-bar__context {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 6px 12px;
+  min-width: 0;
   font-size: var(--mq-font-13);
   color: var(--mq-text-secondary);
 }
@@ -266,6 +272,8 @@ function handleHisSyncClick() {
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
+  max-width: 100%;
+  min-width: 0;
 }
 .coverage-banner {
   display: flex;

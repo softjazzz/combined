@@ -3,7 +3,7 @@
     v-if="record"
     open
     root-class-name="current-medical-record-drawer"
-    width="min(1400px, 100vw)"
+    width="min(1400px, 100%)"
     :body-style="{ display: 'flex', flexDirection: 'column', minHeight: 0, overflow: 'hidden', padding: showLoading ? 0 : '16px 0 0' }"
     @close="emit('close')"
   >

@@ -1227,4 +1227,23 @@ describe('AI 医生工作台 V1.0 全闭环 UI', () => {
     expect(wrapper.find('[data-testid="export-docx-btn"]').exists()).toBe(false)
     wrapper.unmount()
   })
+
+  it('后端返回 clinical_source_disabled 时展示清晰中文提示而非原始英文错误码', async () => {
+    post.mockRejectedValueOnce({
+      response: {
+        status: 409,
+        data: { detail: 'clinical_source_disabled' },
+      },
+    })
+    const wrapper = mount(DischargeRecordPanel, {
+      props: { identity: identityA, documents: baseDocs },
+      global: { stubs: modalDrawerStubs },
+    })
+    await wrapper.get('[data-testid="empty-generate-btn"]').trigger('click')
+    await flushPromises()
+    const text = wrapper.text()
+    expect(text).toContain('当前临床数据源未启用')
+    expect(text).not.toContain('clinical_source_disabled')
+    wrapper.unmount()
+  })
 })

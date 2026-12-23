@@ -1643,6 +1643,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, watchEffect } from 'vue'
 import { Alert, Button, Checkbox, Input, message, Modal, Spin } from 'ant-design-vue'
 import { extractApiErrorMessageFromError } from '@/utils/api-envelope'
+import { formatClinicalSourceErrorMessage } from '@/utils/clinical-source'
 import {
   checkDraft,
   detectMedicationImpact,
@@ -2866,6 +2867,10 @@ function request(): CheckRequest {
   return payload
 }
 
+function extractDischargeError(e: unknown, fallback: string): string {
+  return formatClinicalSourceErrorMessage(extractApiErrorMessageFromError(e, fallback))
+}
+
 async function loadPrepareData() {
   const mySeq = ++requestSeq
   const myKey = identityKey.value
@@ -2889,7 +2894,7 @@ async function loadPrepareData() {
     }
   } catch (e) {
     if (controller.signal.aborted || myKey !== identityKey.value) return
-    error.value = extractApiErrorMessageFromError(e, '预检病历材料失败，请稍后重试')
+    error.value = extractDischargeError(e, '预检病历材料失败，请稍后重试')
   } finally {
     if (myKey === identityKey.value) loadingPrepare.value = false
   }
@@ -3089,7 +3094,7 @@ async function submitInlineCommandRevision(payload: { fieldKey: ProseFieldKey; i
     locateSectionKey(payload.fieldKey)
   } catch (e) {
     if (controller.signal.aborted || myKey !== identityKey.value) return
-    error.value = extractApiErrorMessageFromError(e, 'AI 局部修改请求失败，请重试')
+    error.value = extractDischargeError(e, 'AI 局部修改请求失败，请重试')
   } finally {
     if (myKey === identityKey.value) inlineCommandRevising.value = false
   }
@@ -3229,7 +3234,7 @@ async function bootstrapWorkstation() {
   } catch (e) {
     if (controller.signal.aborted || myKey !== identityKey.value) return
     const status = (e as { response?: { status?: number } })?.response?.status
-    const msg = extractApiErrorMessageFromError(e, '加载出院记录工作台失败，请重试')
+    const msg = extractDischargeError(e, '加载出院记录工作台失败，请重试')
     error.value = msg
     authorizedIdentity.value = null
     draft.value = undefined
@@ -3280,7 +3285,7 @@ async function refreshMaterialCoverage() {
     }
   } catch (e) {
     if (controller.signal.aborted || myKey !== identityKey.value) return
-    error.value = extractApiErrorMessageFromError(e, '重新读取现有资料失败，请稍后重试')
+    error.value = extractDischargeError(e, '重新读取现有资料失败，请稍后重试')
   } finally {
     if (myKey === identityKey.value) refreshingCoverage.value = false
   }
@@ -3297,7 +3302,7 @@ async function loadLabTrendsData(force = false) {
     labTrends.value = res
   } catch (e) {
     if (controller.signal.aborted || myKey !== identityKey.value) return
-    error.value = extractApiErrorMessageFromError(e, '加载检验趋势失败')
+    error.value = extractDischargeError(e, '加载检验趋势失败')
   } finally {
     if (myKey === identityKey.value) loadingLabTrends.value = false
   }
@@ -3395,7 +3400,7 @@ async function submitSectionRevision(payload: {
     reviseResult.value = res
   } catch (e) {
     if (controller.signal.aborted || myKey !== identityKey.value) return
-    reviseError.value = extractApiErrorMessageFromError(e, 'AI 局部修改请求失败，请重试')
+    reviseError.value = extractDischargeError(e, 'AI 局部修改请求失败，请重试')
   } finally {
     if (myKey === identityKey.value) revising.value = false
   }
@@ -3525,7 +3530,7 @@ async function saveDraftToServer(
       }
       autoSaveStatus.value = 'error'
       if (!opts.silent) {
-        error.value = extractApiErrorMessageFromError(e, '草稿暂存失败，请稍后重试')
+        error.value = extractDischargeError(e, '草稿暂存失败，请稍后重试')
       }
       return 'error'
     } finally {
@@ -3787,7 +3792,7 @@ async function restoreDraftSession() {
     applyRestoredSessionData(session, baseDraft, { silent: false })
   } catch (e) {
     if (controller.signal.aborted || myKey !== identityKey.value) return
-    error.value = extractApiErrorMessageFromError(e, '恢复暂存草稿失败，服务端暂存内容已保留，请稍后重试')
+    error.value = extractDischargeError(e, '恢复暂存草稿失败，服务端暂存内容已保留，请稍后重试')
   } finally {
     if (myKey === identityKey.value) busy.value = false
   }
@@ -3835,7 +3840,7 @@ async function runCheck() {
       openConflictDialog(e)
       return
     }
-    error.value = extractApiErrorMessageFromError(e, '自检失败，请重新核实材料')
+    error.value = extractDischargeError(e, '自检失败，请重新核实材料')
   } finally {
     busy.value = false
   }
@@ -3950,7 +3955,7 @@ async function generate(options?: GenerateDraftOptions) {
       : knownSavedSessionRev.value > 0
         ? '（已保留原有暂存草稿，可点击「恢复暂存草稿」继续编辑）'
         : ''
-    error.value = extractApiErrorMessageFromError(e, '生成失败，请重试') + preserveHint
+    error.value = extractDischargeError(e, '生成失败，请重试') + preserveHint
   } finally {
     if (myKey === identityKey.value) {
       regenerating.value = false
@@ -3986,7 +3991,7 @@ async function review() {
       openConflictDialog(e)
       return
     }
-    error.value = extractApiErrorMessageFromError(e, '审核失败，请核对当前病历')
+    error.value = extractDischargeError(e, '审核失败，请核对当前病历')
   } finally {
     if (myKey === identityKey.value) busy.value = false
   }
@@ -4176,15 +4181,17 @@ defineExpose({ refreshMaterialCoverage, bootstrapWorkstation })
   overflow: hidden;
 }
 .v2-toolbar {
-  height: 44px;
+  min-height: 44px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 0 20px;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 6px 20px;
   background: #f2f3f5;
   min-width: 0;
+  box-sizing: border-box;
 }
 .v2-toolbar__left,
 .v2-toolbar__right {
@@ -4871,6 +4878,23 @@ summary {
   }
   .paper.v2-a4 {
     padding: 30px 34px 38px;
+  }
+}
+@media (max-width: 1180px) {
+  .workspace.v2-stage {
+    grid-template-columns: 220px minmax(0, 1fr) 300px;
+  }
+  .tab-bar {
+    padding: 7px 8px;
+  }
+  .tab-bar :deep(.ant-segmented-item-label) {
+    padding: 0 8px;
+  }
+  .v2-desk {
+    padding: 4px 14px 104px;
+  }
+  .paper.v2-a4 {
+    padding: 24px 24px 32px;
   }
 }
 @media (max-width: 1020px) {
