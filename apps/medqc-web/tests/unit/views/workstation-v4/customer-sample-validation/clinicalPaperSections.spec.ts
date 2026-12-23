@@ -1,71 +1,185 @@
 import { describe, expect, it } from 'vitest'
 import {
+  buildSectionEvidenceHighlights,
   inspectRawTextLayoutMetrics,
   parseContinuousClinicalSections,
+  reconstructRawFromClinicalSlices,
   sliceTextWithEvidenceRange,
+  verifyClinicalSlicesLossless,
 } from '@/views/workstation-v4/customer-sample-validation/clinicalPaperSections'
 
-describe('clinicalPaperSections', () => {
-  it('能将东华 Caché 连续无换行入院记录（含内部空白与无总标题体格检查）无损映射为结构化分节', () => {
+describe('clinicalPaperSections 永久回归集', () => {
+  it('1/2/3/4. 精确高亮仅标题、标题与正文混合、跨两栏及跨三栏证据，且原文无损还原', () => {
+    const raw = '主  诉：头痛。现病史：发热。既往史：无。'
+    const slices = parseContinuousClinicalSections(raw)
+    expect(verifyClinicalSlicesLossless(raw, slices)).toBe(true)
+    expect(reconstructRawFromClinicalSlices(slices)).toBe(raw)
+    expect(slices.map((s) => s.label)).toEqual(['主诉', '现病史', '既往史'])
+
+    const checkQuote = (quote: string) => {
+      const start = raw.indexOf(quote)
+      expect(start).toBeGreaterThanOrEqual(0)
+      const end = start + quote.length
+      const joined = slices
+        .map((s) => buildSectionEvidenceHighlights(s, 0, { start, end }).matchedText)
+        .join('')
+      expect(joined).toBe(quote)
+    }
+
+    checkQuote('发热') // 仅正文
+    checkQuote('现病史') // 仅标题
+    checkQuote('主  诉') // 内部空格标题
+    checkQuote('现病史：发热') // 标题 + 分隔符 + 正文
+    checkQuote('头痛。现病史：发热') // 跨两栏（正文 + 标题 + 分隔符 + 正文）
+    checkQuote('主  诉：头痛。现病史：发热。既往史：无。') // 跨三栏全覆盖
+  })
+
+  it('5/6. 兼容内部空白标题、双冒号及全角半角分隔符，并完整无损还原', () => {
     const raw =
-      '主  诉 :反复咳嗽、咳黄脓痰伴发热6天，加重伴气促2天。' +
-      '现病史 :患者6天前受凉后出现咳嗽，伴发热，最高体温38.8℃。' +
-      '既往史 :既往有高血压病史10年，否认糖尿病史。' +
-      '个人史 :生于本地，否认吸烟饮酒史。 ' +
+      '主  诉 ：:反复咳嗽6天。现 病 史: 患者受凉后发热。既 往 史： 无特殊。辅 助 检 查::血常规正常。'
+    const slices = parseContinuousClinicalSections(raw)
+    expect(slices.map((s) => s.label)).toEqual(['主诉', '现病史', '既往史', '辅助检查'])
+    expect(verifyClinicalSlicesLossless(raw, slices)).toBe(true)
+    expect(slices[0]!.rawHeading).toBe('主  诉')
+    expect(slices[0]!.rawSeparator).toBe(' ：:')
+
+    const q = '主  诉 ：:反复咳嗽'
+    const s = raw.indexOf(q)
+    const hl = buildSectionEvidenceHighlights(slices[0]!, 0, { start: s, end: s + q.length })
+    expect(hl.headingParts.match).toBe('主  诉')
+    expect(hl.separatorParts.match).toBe(' ：:')
+    expect(hl.bodyParts.match).toBe('反复咳嗽')
+    expect(hl.matchedText).toBe(q)
+  })
+
+  it('7. 重复正文精确偏移定位：仅高亮目标偏移对应的第二处，不误亮第一处', () => {
+    const raw = '现病史 :患者发热38.8℃。诊疗经过 :患者发热38.8℃。出院情况 :体温正常。'
+    const slices = parseContinuousClinicalSections(raw)
+    expect(verifyClinicalSlicesLossless(raw, slices)).toBe(true)
+    const secondStart = raw.indexOf('患者发热38.8℃', slices[1]!.bodyStart)
+    const range = { start: secondStart, end: secondStart + '患者发热38.8℃'.length }
+
+    expect(buildSectionEvidenceHighlights(slices[0]!, 0, range).matchedText).toBe('')
+    expect(buildSectionEvidenceHighlights(slices[1]!, 0, range).matchedText).toBe('患者发热38.8℃')
+    expect(buildSectionEvidenceHighlights(slices[2]!, 0, range).matchedText).toBe('')
+  })
+
+  it('8. 未归类前导原文完整保留并支持证据精确高亮', () => {
+    const raw =
+      '前导摘要：急诊转入，病历号已脱敏。入院情况 :患者咳嗽6天。诊疗经过 :予抗感染治疗。'
+    const slices = parseContinuousClinicalSections(raw)
+    expect(verifyClinicalSlicesLossless(raw, slices)).toBe(true)
+    expect(slices[0]!.label).toBe('未归类原文')
+    expect(slices[0]!.unclassified).toBe(true)
+    expect(slices[0]!.rawHeading).toBe('')
+
+    const q = '急诊转入'
+    const start = raw.indexOf(q)
+    const hl = buildSectionEvidenceHighlights(slices[0]!, 0, { start, end: start + q.length })
+    expect(hl.headingParts.match).toBe('')
+    expect(hl.bodyParts.match).toBe('急诊转入')
+  })
+
+  it('16. 现场反例1：正确识别“本病例特点”栏目并保留原始标题与正文偏移', () => {
+    const raw = '本病例特点：咳嗽。诊断依据：发热。鉴别诊断：待查。诊疗计划：观察。'
+    const slices = parseContinuousClinicalSections(raw)
+    expect(verifyClinicalSlicesLossless(raw, slices)).toBe(true)
+    expect(slices.map((s) => s.label)).toEqual(['病例特点', '诊断依据', '鉴别诊断', '诊疗计划'])
+    expect(slices[0]!.unclassified).toBeFalsy()
+    expect(slices[0]!.rawHeading).toBe('本病例特点')
+    expect(slices[0]!.text).toBe('咳嗽。')
+
+    // 证据落在“本病例特点”标题上也能完整高亮
+    const hl = buildSectionEvidenceHighlights(slices[0]!, 0, { start: 0, end: 5 })
+    expect(hl.headingParts.match).toBe('本病例特点')
+  })
+
+  it('17. 现场反例2：病例特点内全形态编号子项（紧接冒号、无空格、顿号、全角点、括号、修饰词）不被误拆', () => {
+    const cases = [
+      '病例特点：1. 体格检查：正常。诊疗计划：观察。',
+      '病例特点：1.体格检查：正常。2. 辅助检查：WBC正常。诊疗计划：观察。',
+      '本病例特点：1. 老年女性。2、辅助检查：CT正常。3、体格检查：双肺清。4．院内辅助检查：CRP正常。鉴别诊断：待排。',
+      '病例特点：（1）体格检查：生命体征平稳。（2）辅助检查：心电图正常。诊疗计划：随访。',
+      '病例特点：(1) 体格检查：腹软。①辅助检查：正常。诊疗计划：继续观察。',
+    ]
+
+    for (const raw of cases) {
+      const slices = parseContinuousClinicalSections(raw)
+      expect(verifyClinicalSlicesLossless(raw, slices)).toBe(true)
+      expect(slices.map((s) => s.label)).not.toContain('体格检查')
+      expect(slices.map((s) => s.label)).not.toContain('辅助检查')
+      expect(slices[0]!.label).toBe('病例特点')
+    }
+  })
+
+  it('18. 现场反例3：中英文括号、引号、嵌套括号及病史叙述中的生命体征均不误拆为独立体格检查', () => {
+    const protectedCases = [
+      '主诉：头痛。家族史：无（曾测 T 38℃ P 80）。',
+      '主诉：发热。既往史：无(曾测 T 38.2℃, P 88次/分)。辅助检查：正常。',
+      '主诉：咳嗽。个人史：否认吸烟（外院记录（急诊测 T 37.9℃ P 90））。辅助检查：正常。',
+      '主诉：咳嗽。既往史：患者诉“曾测 T 38.5℃, P 92次/分”。辅助检查：正常。',
+      '主诉：咳嗽。既往史：外院"T 38.1℃ P 86"。辅助检查：正常。',
+      '主诉：咳嗽。家族史：无特殊，院外曾测 T 38.0℃, P 84次/分。辅助检查：正常。',
+      '主诉：咳嗽。既往史：曾记“体格检查：无异常”，否认外伤史。辅助检查：正常。',
+    ]
+
+    for (const raw of protectedCases) {
+      const slices = parseContinuousClinicalSections(raw)
+      expect(verifyClinicalSlicesLossless(raw, slices)).toBe(true)
+      expect(slices.map((s) => s.label)).not.toContain('体格检查')
+    }
+  })
+
+  it('19. 合法的无体格检查总标题现场排版可正确识别，且推断标题绝不参与原文高亮', () => {
+    const raw =
+      '主  诉 :反复咳嗽6天。现病史 :6天前受凉起病。个人史 :生于本地，否认吸烟饮酒史。 ' +
       'T 38.4℃，P 96次/分，R 22次/分，BP 134/82mmHg。神志清楚，双肺呼吸音粗。' +
-      '辅助检查 :2026-06-01 血常规WBC 13.4×10^9/L。' +
-      '初步诊断 :1.社区获得性肺炎 2.高血压2级。'
+      '辅助检查 :血常规WBC 13.4×10^9/L。初步诊断 :1.社区获得性肺炎。'
 
     const metrics = inspectRawTextLayoutMetrics(raw)
     expect(metrics.isSingleLine).toBe(true)
     expect(metrics.lfCount).toBe(0)
-    expect(metrics.crCount).toBe(0)
 
-    const sections = parseContinuousClinicalSections(raw)
-    expect(sections.map((s) => s.label)).toEqual([
+    const slices = parseContinuousClinicalSections(raw)
+    expect(verifyClinicalSlicesLossless(raw, slices)).toBe(true)
+    expect(slices.map((s) => s.label)).toEqual([
       '主诉',
       '现病史',
-      '既往史',
       '个人史',
       '体格检查',
       '辅助检查',
       '初步诊断',
     ])
-    expect(sections[0]!.text).toContain('反复咳嗽')
-    expect(sections[4]!.inferredBoundary).toBe(true)
-    expect(sections[4]!.text.startsWith('T 38.4℃')).toBe(true)
+    const pe = slices[3]!
+    expect(pe.inferredBoundary).toBe(true)
+    expect(pe.rawHeading).toBe('')
 
-    // 校验偏移映射与原文精确一致
-    for (const sec of sections) {
-      expect(raw.slice(sec.bodyStart, sec.bodyEnd)).toBe(sec.text)
-    }
+    // 即使证据覆盖体格检查正文起点，推断标题本身不会被高亮
+    const q = 'T 38.4℃，P 96次/分'
+    const start = raw.indexOf(q)
+    const hl = buildSectionEvidenceHighlights(pe, 0, { start, end: start + q.length })
+    expect(hl.headingParts.match).toBe('')
+    expect(hl.bodyParts.match).toBe(q)
   })
 
-  it('保留首次病程病例特点内部的 1./2./3./4. 编号子项，不将其误拆为独立顶层栏目', () => {
-    const raw =
-      '病 例 特 点 ：:1. 老年女性，68岁。 2. 患者6天前受凉后出现咳嗽。 3. 体格检查：T 38.4℃，R 22次/分。 4. 辅助检查：WBC 13.4×10^9/L。' +
-      '拟诊讨论 :考虑社区获得性肺炎。' +
-      '鉴别诊断 :需与肺结核鉴别。' +
-      '诊疗计划 :1.完善痰培养；2.抗感染治疗。'
+  it('20/21/22. 长篇连续无换行、含前导空白、换行及特殊 Unicode 字符偏移完全无损还原', () => {
+    const longBody = '患者6天前受凉后出现咳嗽、咳黄脓痰，体温波动37.8℃～39.2℃，SpO₂ 94%（未吸氧），CRP 86.5mg/L。'.repeat(12)
+    const raw = `  主  诉：咳嗽伴发热6天。\n现病史：${longBody}既往史：否认糖尿病（HbA1c 5.4%）。辅助检查：胸部CT示右下肺斑片影（2.6×2.1cm）。初步诊断：1.社区获得性肺炎；2.高血压2级。`
+    const slices = parseContinuousClinicalSections(raw)
+    expect(slices.length).toBe(5)
+    expect(verifyClinicalSlicesLossless(raw, slices)).toBe(true)
+    expect(reconstructRawFromClinicalSlices(slices)).toBe(raw)
 
-    const sections = parseContinuousClinicalSections(raw)
-    expect(sections.map((s) => s.label)).toEqual(['病例特点', '拟诊讨论', '鉴别诊断', '诊疗计划'])
-    expect(sections[0]!.text).toContain('3. 体格检查：T 38.4℃')
-    expect(sections[0]!.text).toContain('4. 辅助检查：WBC 13.4×10^9/L')
-  })
-
-  it('忽略引号或括号内部提及的栏目名称，并完整保留首栏之前的前导未归类原文', () => {
-    const raw =
-      '前导说明：本院转入摘要。' +
-      '入院情况 :患者因“主诉：反复咳嗽”收治入院（详见外院“现病史：3月前起病”记录）。' +
-      '诊疗经过 :入院后予抗感染及对症支持治疗。'
-
-    const sections = parseContinuousClinicalSections(raw)
-    expect(sections.map((s) => s.label)).toEqual(['未归类原文', '入院情况', '诊疗经过'])
-    expect(sections[0]!.unclassified).toBe(true)
-    expect(sections[0]!.text).toBe('前导说明：本院转入摘要。')
-    expect(sections[1]!.text).toContain('“主诉：反复咳嗽”')
-    expect(sections[1]!.text).toContain('“现病史：3月前起病”')
+    // 校验特殊符号 SpO₂、℃、× 附近的精准切片
+    const target = 'SpO₂ 94%（未吸氧），CRP 86.5mg/L。'
+    const idx = raw.lastIndexOf(target)
+    const hit = sliceTextWithEvidenceRange(
+      slices[1]!.text,
+      slices[1]!.bodyStart,
+      slices[1]!.bodyEnd,
+      { start: idx, end: idx + target.length },
+    )
+    expect(hit.match).toBe(target)
   })
 
   it('普通无栏目日常病程或少于2个栏目标题的短文本保持不拆分', () => {
@@ -75,28 +189,5 @@ describe('clinicalPaperSections', () => {
         '2026-07-10 首次查房记录：\n主任医师查房：同意今日出院。\n2026-07-12 复核：\n同意出院。',
       ),
     ).toEqual([])
-  })
-
-  it('sliceTextWithEvidenceRange 在相同引文出现两次时只精准高亮目标偏移区间', () => {
-    const raw = '现病史 :患者发热。诊疗经过 :患者发热。'
-    const sections = parseContinuousClinicalSections(raw)
-    const secondSec = sections[1]!
-    const targetStart = raw.indexOf('患者发热', secondSec.bodyStart)
-    const targetEnd = targetStart + '患者发热'.length
-
-    const firstSlice = sliceTextWithEvidenceRange(
-      sections[0]!.text,
-      sections[0]!.bodyStart,
-      sections[0]!.bodyEnd,
-      { start: targetStart, end: targetEnd },
-    )
-    const secondSlice = sliceTextWithEvidenceRange(
-      secondSec.text,
-      secondSec.bodyStart,
-      secondSec.bodyEnd,
-      { start: targetStart, end: targetEnd },
-    )
-    expect(firstSlice.match).toBe('')
-    expect(secondSlice.match).toBe('患者发热')
   })
 })

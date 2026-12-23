@@ -234,16 +234,17 @@
           >
             <div
               v-if="canToggleRawView"
-              class="emr-seg-ctrl"
+              class="mq-segmented mq-segmented--sm"
               role="tablist"
               aria-label="病历阅读视图切换"
             >
               <button
                 type="button"
                 role="tab"
+                class="mq-segmented__item"
                 data-testid="emr-mode-structured"
-                :aria-selected="paperViewMode === 'structured'"
-                :class="{ 'is-active': paperViewMode === 'structured' }"
+                :aria-selected="effectivePaperViewMode === 'structured'"
+                :class="{ 'is-active': effectivePaperViewMode === 'structured' }"
                 @click="setPaperViewMode('structured')"
               >
                 结构化阅读
@@ -251,16 +252,17 @@
               <button
                 type="button"
                 role="tab"
+                class="mq-segmented__item"
                 data-testid="emr-mode-raw"
-                :aria-selected="paperViewMode === 'raw'"
-                :class="{ 'is-active': paperViewMode === 'raw' }"
+                :aria-selected="effectivePaperViewMode === 'raw'"
+                :class="{ 'is-active': effectivePaperViewMode === 'raw' }"
                 @click="setPaperViewMode('raw')"
               >
                 原始内容
               </button>
             </div>
             <div
-              class="emr-seg-ctrl"
+              class="mq-segmented mq-segmented--sm emr-font-segmented"
               role="group"
               aria-label="病历正文字号"
             >
@@ -268,6 +270,7 @@
                 v-for="opt in PAPER_FONT_OPTIONS"
                 :key="opt.size"
                 type="button"
+                class="mq-segmented__item"
                 :data-testid="`emr-font-${opt.size}`"
                 :aria-pressed="paperFontSize === opt.size"
                 :class="{ 'is-active': paperFontSize === opt.size }"
@@ -388,7 +391,7 @@
             </header>
 
             <div
-              v-if="paperViewMode === 'structured' && documentSectionViews.length"
+              v-if="effectivePaperViewMode === 'structured' && documentSectionViews.length"
               class="record-content-sections"
             >
               <section
@@ -403,7 +406,25 @@
                 :data-section-key="section.key"
               >
                 <h3 class="record-content-section-title">
-                  {{ section.displayLabel }}
+                  <template v-if="section.headingParts.match || section.separatorParts.match">
+                    <span>{{ section.headingParts.before }}</span><mark
+                      v-if="section.headingParts.match"
+                      :ref="setHighlightElement"
+                      class="record-evidence-highlight"
+                      :class="{ 'is-interactive': Boolean(selectedIssueKey) }"
+                      :tabindex="selectedIssueKey ? 0 : undefined"
+                      @click="selectedIssueKey ? emitSelectedIssue() : undefined"
+                      @keydown.enter="selectedIssueKey ? emitSelectedIssue() : undefined"
+                    >{{ section.headingParts.match }}</mark><span>{{ section.headingParts.after }}</span><template v-if="section.separatorParts.match"><span>{{ section.separatorParts.before }}</span><mark
+                      :ref="setHighlightElement"
+                      class="record-evidence-highlight"
+                      :class="{ 'is-interactive': Boolean(selectedIssueKey) }"
+                      :tabindex="selectedIssueKey ? 0 : undefined"
+                      @click="selectedIssueKey ? emitSelectedIssue() : undefined"
+                      @keydown.enter="selectedIssueKey ? emitSelectedIssue() : undefined"
+                    >{{ section.separatorParts.match }}</mark><span>{{ section.separatorParts.after }}</span></template>
+                  </template>
+                  <template v-else>{{ section.displayLabel }}</template>
                 </h3>
                 <p class="record-content-section-text">
                   <span>{{ section.parts.before }}</span><mark
@@ -421,9 +442,9 @@
                 </p>
               </section>
             </div>
-            <template v-else>
+            <template v-else-if="hasUsableRawContent || documentTextParts.before || documentTextParts.match">
               <div
-                v-if="paperViewMode === 'raw' && rawTextMetrics.totalChars > 0"
+                v-if="effectivePaperViewMode === 'raw' && rawTextMetrics.totalChars > 0"
                 class="emr-raw-meta-strip"
                 data-testid="emr-raw-meta-strip"
               >
@@ -433,7 +454,7 @@
               </div>
               <pre
                 class="record-content-text"
-                :class="{ 'is-raw-mode': paperViewMode === 'raw' }"
+                :class="{ 'is-raw-mode': effectivePaperViewMode === 'raw' }"
               ><span>{{ documentTextParts.before }}</span><mark
                   v-if="documentTextParts.match"
                   :ref="setHighlightElement"
@@ -447,6 +468,14 @@
                   @keydown.enter="selectedIssueKey ? emitSelectedIssue() : undefined"
               >{{ documentTextParts.match }}</mark><span>{{ documentTextParts.after }}</span></pre>
             </template>
+            <div
+              v-else
+              class="record-content-empty emr-paper-empty"
+              data-testid="emr-paper-empty"
+            >
+              <strong>当前文书暂无正文内容</strong>
+              <span>该文书在当前快照中未包含可展示的结构化章节或原始正文。</span>
+            </div>
           </article>
         </div>
         <div
@@ -737,9 +766,10 @@ import type {
 } from '@/views/workstation-v4/customer-sample-validation/types'
 import { groupPdfDocumentVersions } from '@/views/workstation-v4/customer-sample-validation/pdfDocumentVersions'
 import {
+  buildSectionEvidenceHighlights,
   inspectRawTextLayoutMetrics,
   parseContinuousClinicalSections,
-  sliceTextWithEvidenceRange,
+  verifyClinicalSlicesLossless,
 } from '@/views/workstation-v4/customer-sample-validation/clinicalPaperSections'
 import {
   buildSingleRecordQcResultItems,
@@ -1084,6 +1114,54 @@ const paperHeaderMetaItems = computed(() => {
   return items
 })
 
+const hasUsableRawContent = computed(() => Boolean(selectedDocument.value?.content?.trim()))
+
+const EMPTY_EVIDENCE_PARTS = { before: '', match: '', after: '' }
+
+const parsedContinuousSectionBundle = computed(() => {
+  const document = selectedDocument.value
+  if (!document) return null
+  const rawSections = deduplicateMedicalDocumentSections(document.sections || [])
+  const content = document.content || ''
+  const isSingleRawBodySection =
+    rawSections.length === 1 &&
+    [rawSections[0]?.source_field, rawSections[0]?.key]
+      .map(normalizeReference)
+      .includes('record_content')
+
+  if (rawSections.length && !isSingleRawBodySection) return null
+
+  const sourceText = isSingleRawBodySection
+    ? displayMedicalDocumentSectionText(rawSections[0]!)
+    : content
+  if (!sourceText.trim()) return null
+
+  // 严禁使用 Math.max(0, indexOf(...)) 将无法定位的正文错误绑定到偏移 0
+  let baseOffset = 0
+  if (isSingleRawBodySection) {
+    if (!content) {
+      baseOffset = 0
+    } else {
+      const idx = content.indexOf(sourceText)
+      if (idx < 0 || idx !== content.lastIndexOf(sourceText)) {
+        return null
+      }
+      baseOffset = idx
+    }
+  }
+
+  const slices = parseContinuousClinicalSections(sourceText)
+  if (slices.length < 2 || !verifyClinicalSlicesLossless(sourceText, slices)) {
+    return null
+  }
+  return {
+    slices,
+    baseOffset,
+    sourceText,
+    singleSectionKey: isSingleRawBodySection ? rawSections[0]?.key || '' : '',
+  }
+})
+
 const documentSectionViews = computed(() => {
   const document = selectedDocument.value
   if (!document) return []
@@ -1091,45 +1169,34 @@ const documentSectionViews = computed(() => {
   const content = document.content || ''
   const range = matchedRange.value
 
-  // 若文书无结构化分节，或仅有单段 record_content 连续长文，尝试无损解析东华 Caché 连续无换行栏目边界
-  const isSingleRawBodySection =
-    rawSections.length === 1 &&
-    [rawSections[0]?.source_field, rawSections[0]?.key]
-      .map(normalizeReference)
-      .includes('record_content')
-
-  if (!rawSections.length || isSingleRawBodySection) {
-    const sourceText = isSingleRawBodySection
-      ? displayMedicalDocumentSectionText(rawSections[0]!)
-      : content
-    const baseOffset = isSingleRawBodySection ? Math.max(0, content.indexOf(sourceText)) : 0
-    const parsedSlices = parseContinuousClinicalSections(sourceText)
-    if (parsedSlices.length >= 2) {
-      return parsedSlices.map((slice) => {
-        const absStart = baseOffset + slice.bodyStart
-        const absEnd = baseOffset + slice.bodyEnd
-        const parts = sliceTextWithEvidenceRange(slice.text, absStart, absEnd, range)
-        return {
-          key: slice.key,
-          label: slice.label,
-          text: slice.text,
-          displayLabel: slice.label,
-          isMatchedSection:
-            matchedSectionKey.value === slice.key ||
-            (isSingleRawBodySection && matchedSectionKey.value === rawSections[0]?.key),
-          isBlockHighlight: isBlockEvidenceMatch(parts),
-          isUnclassified: Boolean(slice.unclassified),
-          parts,
-        }
-      })
-    }
+  const continuousBundle = parsedContinuousSectionBundle.value
+  if (continuousBundle) {
+    return continuousBundle.slices.map((slice) => {
+      const hl = buildSectionEvidenceHighlights(slice, continuousBundle.baseOffset, range)
+      return {
+        key: slice.key,
+        label: slice.label,
+        text: slice.text,
+        displayLabel: slice.label,
+        isMatchedSection:
+          matchedSectionKey.value === slice.key ||
+          (Boolean(continuousBundle.singleSectionKey) &&
+            matchedSectionKey.value === continuousBundle.singleSectionKey),
+        isBlockHighlight: !hl.headingParts.match && !hl.separatorParts.match && isBlockEvidenceMatch(hl.bodyParts),
+        isUnclassified: Boolean(slice.unclassified),
+        headingParts: hl.headingParts,
+        separatorParts: hl.separatorParts,
+        parts: hl.bodyParts,
+        matchedText: hl.matchedText,
+      }
+    })
   }
 
   if (!rawSections.length) return []
   let cursor = 0
   return rawSections.map((section) => {
     const text = displayMedicalDocumentSectionText(section)
-    const sectionStart = content.indexOf(text, cursor)
+    const sectionStart = content ? content.indexOf(text, cursor) : -1
     if (sectionStart >= 0) cursor = sectionStart + text.length
     const localStart =
       range &&
@@ -1166,28 +1233,71 @@ const documentSectionViews = computed(() => {
       isMatchedSection: matchedSectionKey.value === section.key,
       isBlockHighlight: isBlockEvidenceMatch(parts),
       isUnclassified: false,
+      headingParts: EMPTY_EVIDENCE_PARTS,
+      separatorParts: EMPTY_EVIDENCE_PARTS,
       parts,
+      matchedText: parts.match,
     }
   })
+})
+
+/**
+ * 连续正文解析视图中，若当前证据区间无法被结构化视图完整覆盖（例如落在纯空白前导），
+ * 则安全回退至原始内容视图以完整保留精确高亮。
+ */
+const continuousMappingIncompleteForRange = computed(() => {
+  const bundle = parsedContinuousSectionBundle.value
+  const range = matchedRange.value
+  if (!bundle || !range || !hasUsableRawContent.value) return false
+  const expected = (selectedDocument.value?.content || '').slice(range.start, range.end)
+  if (!expected) return false
+  const rendered = documentSectionViews.value.map((sec) => sec.matchedText).join('')
+  return rendered !== expected
+})
+
+const effectivePaperViewMode = computed<'structured' | 'raw'>(() => {
+  if (continuousMappingIncompleteForRange.value && hasUsableRawContent.value) {
+    return 'raw'
+  }
+  if (paperViewMode.value === 'raw') {
+    // 仅有 sections、无有效 content 时自动回退结构化视图，杜绝跨文书切换空白页
+    if (!hasUsableRawContent.value && documentSectionViews.value.length > 0) {
+      return 'structured'
+    }
+    return 'raw'
+  }
+  if (!documentSectionViews.value.length && hasUsableRawContent.value) {
+    return 'raw'
+  }
+  return 'structured'
 })
 
 const canToggleRawView = computed(
   () =>
     isClinicalPaperDocument.value &&
     documentSectionViews.value.length > 0 &&
-    Boolean(selectedDocument.value?.content?.trim()),
+    hasUsableRawContent.value,
 )
 
 const showPaperReaderControls = computed(
   () => isClinicalPaperDocument.value && !loading.value && !contentLoading.value,
 )
 
+function scrollPrimaryHighlightIntoView() {
+  const primaryMark =
+    recordScroller.value?.querySelector<HTMLElement>('mark.record-evidence-highlight') ||
+    highlightElement.value
+  primaryMark?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+}
+
 async function setPaperViewMode(mode: 'structured' | 'raw') {
+  if (mode === 'raw' && !hasUsableRawContent.value) return
+  if (mode === 'structured' && !documentSectionViews.value.length) return
   if (paperViewMode.value === mode) return
   paperViewMode.value = mode
   await nextTick()
   if (matchedRange.value) {
-    highlightElement.value?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+    scrollPrimaryHighlightIntoView()
   }
 }
 
@@ -1779,9 +1889,9 @@ async function applyLocatedDocument(
   matchedRange.value = supportsInlineHighlight ? range : null
   let hasVisibleQuoteHighlight = false
   if (matchedRange.value) {
-    if (paperViewMode.value === 'structured' && documentSectionViews.value.length) {
+    if (effectivePaperViewMode.value === 'structured' && documentSectionViews.value.length) {
       hasVisibleQuoteHighlight = documentSectionViews.value.some((section) =>
-        Boolean(section.parts.match),
+        Boolean(section.matchedText),
       )
     } else {
       hasVisibleQuoteHighlight = Boolean(documentTextParts.value.match)
@@ -1817,7 +1927,7 @@ async function applyLocatedDocument(
     }
     activeOrderRow?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
   } else if (hasVisibleQuoteHighlight) {
-    highlightElement.value?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+    scrollPrimaryHighlightIntoView()
   } else if (effectiveSectionKey) {
     const sectionElement = Array.from(
       recordScroller.value?.querySelectorAll<HTMLElement>('[data-section-key]') || [],
@@ -2333,8 +2443,9 @@ function setHighlightElement(value: unknown) {
 }
 
 async function selectDocument(documentKey: string) {
-  ++documentSelectionSequence
+  const sequence = ++documentSelectionSequence
   selectedDocumentKey.value = documentKey
+  paperViewMode.value = 'structured'
   contentLoadError.value = ''
   historicalDischargeRecordNotice.value = ''
   dischargeRecordMissingNotice.value = ''
@@ -2350,6 +2461,10 @@ async function selectDocument(documentKey: string) {
   const summary = documents.value.find((document) => document.key === documentKey)
   if (summary && isMedicalOrderDocument(summary)) return
   await ensureDocumentLoaded(documentKey)
+  if (sequence === documentSelectionSequence) {
+    await nextTick()
+    recordScroller.value?.scrollTo?.({ top: 0 })
+  }
 }
 
 function isAdmissionRecordDocument(document: EditableMedicalRecordDocument) {
@@ -2915,39 +3030,11 @@ defineExpose({
 .emr-reader-controls + .record-location-chip {
   margin-left: 4px;
 }
-.emr-seg-ctrl {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 2px;
-  border-radius: 7px;
-  background: var(--mq-bg-muted);
-}
-.emr-seg-ctrl button {
-  height: 24px;
+.emr-font-segmented .mq-segmented__item {
   padding: 0 9px;
-  border: 0;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--mq-text-secondary);
-  font-size: 12px;
-  font-weight: 500;
-  line-height: 1;
-  cursor: pointer;
-  white-space: nowrap;
-  transition:
-    background-color 140ms ease,
-    color 140ms ease,
-    box-shadow 140ms ease;
 }
-.emr-seg-ctrl button:hover {
-  color: var(--mq-text-primary);
-}
-.emr-seg-ctrl button.is-active {
-  background: var(--mq-bg-surface);
-  color: var(--mq-brand-600);
-  font-weight: 600;
-  box-shadow: var(--mq-float-shadow);
+.emr-paper-empty {
+  min-height: 160px;
 }
 .emr-paper-sheet {
   --emr-font-size: 16px;
