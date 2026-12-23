@@ -485,4 +485,439 @@ describe('AI 医生工作台 V1.5 MDT 接入与 Codex 复审反例永久回归',
     expect(wrapper.find('[data-testid="mdt-workstation-blocked"]').exists()).toBe(true)
     wrapper.unmount()
   })
+
+  it('R2 P1-1A：保存讨论意见返回 409 冲突后点击重新加载受未保存保护，支持复制本地意见、取消保留与明确放弃重载', async () => {
+    const v1 = editableDraft()
+    const v2 = editableDraft()
+    v2.material_id = 'M-V15-2'
+    v2.version = 2
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+
+    vi.mocked(prepareMdt).mockResolvedValue(samplePrepared())
+    vi.mocked(listMdtVersions).mockResolvedValue({
+      materials: [
+        { job_id: 'J1', material_id: v1.material_id, version: 1, status: 'draft', cutoff_time: v1.cutoff_time, mode: v1.mode, created_at: v1.cutoff_time },
+        { job_id: 'J2', material_id: v2.material_id, version: 2, status: 'draft', cutoff_time: v2.cutoff_time, mode: v2.mode, created_at: v2.cutoff_time },
+      ],
+    })
+    vi.mocked(getMdtDraft).mockImplementation(async (_ref, mid) => (mid === v2.material_id ? v2 : v1))
+    vi.mocked(patchMdtBlock).mockRejectedValueOnce(new MdtPrepareError('版本冲突', 409, false, 'mdt_revision_conflict'))
+
+    const wrapper = mount(MdtWorkstationTab, { props: { identity, active: true }, global: globalStubs })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="mdt-opinion-input"]').setValue('合成尚未保存的本地意见')
+    await wrapper.get('[data-testid="mdt-opinion-save"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('版本冲突')
+    expect(vi.mocked(getMdtDraft)).toHaveBeenCalledTimes(1)
+
+    // 点击冲突提示中的重新加载，必须弹出未保存保护弹窗且不提供强制覆盖保存
+    await wrapper.get('[data-testid="mdt-conflict-reload"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="mdt-unsaved-leave-dialog"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="mdt-unsaved-save-continue"]').exists()).toBe(false)
+    expect(vi.mocked(getMdtDraft)).toHaveBeenCalledTimes(1)
+
+    // 复制当前本地意见
+    await wrapper.get('[data-testid="mdt-unsaved-copy-local"]').trigger('click')
+    await flushPromises()
+    expect(writeText).toHaveBeenCalledWith('合成尚未保存的本地意见')
+    expect(wrapper.find('[data-testid="mdt-unsaved-copy-status"]').text()).toContain('已复制')
+
+    // 取消后留在当前页，本地输入完整保留
+    await wrapper.get('[data-testid="mdt-unsaved-cancel"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="mdt-unsaved-leave-dialog"]').exists()).toBe(false)
+    expect((wrapper.get('[data-testid="mdt-opinion-input"]').element as HTMLTextAreaElement).value).toBe('合成尚未保存的本地意见')
+    expect(vi.mocked(getMdtDraft)).toHaveBeenCalledTimes(1)
+
+    // 再次点击重新加载并明确放弃，才允许重新拉取服务端版本
+    await wrapper.get('[data-testid="mdt-conflict-reload"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="mdt-unsaved-discard-continue"]').trigger('click')
+    await flushPromises()
+    expect(vi.mocked(getMdtDraft)).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it('R2 P1-1B：保存讨论意见返回 409 冲突后切换历史版本受未保存保护，取消后还原版本选择并保留本地输入', async () => {
+    const v1 = editableDraft()
+    const v2 = editableDraft()
+    v2.material_id = 'M-V15-2'
+    v2.version = 2
+
+    vi.mocked(prepareMdt).mockResolvedValue(samplePrepared())
+    vi.mocked(listMdtVersions).mockResolvedValue({
+      materials: [
+        { job_id: 'J1', material_id: v1.material_id, version: 1, status: 'draft', cutoff_time: v1.cutoff_time, mode: v1.mode, created_at: v1.cutoff_time },
+        { job_id: 'J2', material_id: v2.material_id, version: 2, status: 'draft', cutoff_time: v2.cutoff_time, mode: v2.mode, created_at: v2.cutoff_time },
+      ],
+    })
+    vi.mocked(getMdtDraft).mockImplementation(async (_ref, mid) => (mid === v2.material_id ? v2 : v1))
+    vi.mocked(patchMdtBlock).mockRejectedValueOnce(new MdtPrepareError('版本冲突', 409, false, 'mdt_revision_conflict'))
+
+    const wrapper = mount(MdtWorkstationTab, { props: { identity, active: true }, global: globalStubs })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="mdt-opinion-input"]').setValue('合成尚未保存的本地意见')
+    await wrapper.get('[data-testid="mdt-opinion-save"]').trigger('click')
+    await flushPromises()
+
+    const selectEl = wrapper.get('select[aria-label="切换 MDT 版本"]')
+    await selectEl.setValue(v2.material_id)
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="mdt-unsaved-leave-dialog"]').exists()).toBe(true)
+    expect(vi.mocked(getMdtDraft)).toHaveBeenCalledTimes(1)
+    expect((selectEl.element as HTMLSelectElement).value).toBe(v1.material_id)
+
+    await wrapper.get('[data-testid="mdt-unsaved-cancel"]').trigger('click')
+    await flushPromises()
+    expect((wrapper.get('[data-testid="mdt-opinion-input"]').element as HTMLTextAreaElement).value).toBe('合成尚未保存的本地意见')
+
+    // 明确放弃后才切换到 V2
+    await selectEl.setValue(v2.material_id)
+    await flushPromises()
+    await wrapper.get('[data-testid="mdt-unsaved-discard-continue"]').trigger('click')
+    await flushPromises()
+    expect(vi.mocked(getMdtDraft)).toHaveBeenLastCalledWith(identity, v2.material_id)
+    wrapper.unmount()
+  })
+
+  it('R2 P1-2A：历史稿重新配置时目标取材失败或范围不匹配严禁提交，重试保持原稿范围且成功后按原稿时点与锚点提交', async () => {
+    const historicalDraft = editableDraft()
+    historicalDraft.cutoff_time = '2026-08-18T08:00:00+08:00'
+    historicalDraft.anchor = { anchor_type: 'consultation', anchor_record_id: 'C0' }
+
+    const historicalPrepared = samplePrepared({
+      source_token: 'tok-hist-c0',
+      selected: {
+        mode: 'replay',
+        cutoff_time: '2026-08-18T08:00:00+08:00',
+        anchor: { anchor_type: 'consultation', anchor_record_id: 'C0' },
+      },
+    })
+
+    vi.mocked(prepareMdt)
+      .mockResolvedValueOnce(samplePrepared())
+      .mockRejectedValueOnce(new MdtPrepareError('历史取材读取失败', 500))
+      .mockResolvedValueOnce(samplePrepared()) // 返回不匹配的最新范围，仍应禁止提交
+      .mockResolvedValueOnce(historicalPrepared)
+    vi.mocked(listMdtVersions).mockResolvedValue({
+      materials: [
+        {
+          job_id: 'J1',
+          material_id: historicalDraft.material_id,
+          version: historicalDraft.version,
+          status: 'draft',
+          cutoff_time: historicalDraft.cutoff_time,
+          mode: historicalDraft.mode,
+          created_at: historicalDraft.cutoff_time,
+        },
+      ],
+    })
+    vi.mocked(getMdtDraft).mockResolvedValue(historicalDraft)
+    vi.mocked(submitMdt).mockResolvedValueOnce({ job_id: 'J-HIST', material_id: 'M-HIST-2' })
+    vi.mocked(getMdtJob).mockResolvedValueOnce({ job_id: 'J-HIST', material_id: 'M-HIST-2', status: 'succeeded', stage: 'S7', percent: 100 })
+
+    const wrapper = mount(MdtWorkstationTab, { props: { identity, active: true }, global: globalStubs })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="mdt-reconfigure-btn"]').trigger('click')
+    await flushPromises()
+
+    // 500 失败后必须禁止提交且不复用前一次最新 prepared
+    expect(wrapper.find('[data-testid="mdt-scope-error-card"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="mdt-prep-submit-btn"]').exists()).toBe(false)
+    expect(submitMdt).not.toHaveBeenCalled()
+
+    // 点击「重新读取资料」仍保持历史目标范围，且服务端返回不匹配范围时依然阻断提交
+    await wrapper.get('[data-testid="mdt-refresh-coverage-btn"]').trigger('click')
+    await flushPromises()
+    expect(vi.mocked(prepareMdt).mock.calls[2][0]).toMatchObject({
+      mode: 'replay',
+      cutoff_time: '2026-08-18T08:00:00+08:00',
+      anchor_type: 'consultation',
+      anchor_record_id: 'C0',
+    })
+    expect(wrapper.find('[data-testid="mdt-scope-error-card"]').text()).toContain('不一致')
+    expect(submitMdt).not.toHaveBeenCalled()
+
+    // 重试读取目标取材范围成功后，提交载荷严格锁定历史时点、锚点与原稿修订号
+    await wrapper.get('[data-testid="mdt-retry-target-scope-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="mdt-prep-confirm-checkbox"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="mdt-prep-confirm-checkbox"]').setValue(true)
+    await wrapper.get('[data-testid="mdt-prep-submit-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(submitMdt).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(submitMdt).mock.calls[0][0]).toMatchObject({
+      cutoff_time: '2026-08-18T08:00:00+08:00',
+      anchor: { anchor_type: 'consultation', anchor_record_id: 'C0' },
+      expected_material_id: historicalDraft.material_id,
+      expected_revision: historicalDraft.revision,
+    })
+    wrapper.unmount()
+  })
+
+  it('R2 P1-2A 正对照：历史取材失败后仅在医生明确点击「改用最新取材范围重新准备」时切换至最新范围并清理旧来源派生议题', async () => {
+    const historicalDraft = editableDraft()
+    historicalDraft.cutoff_time = '2026-08-18T08:00:00+08:00'
+    historicalDraft.anchor = { anchor_type: 'consultation', anchor_record_id: 'C0' }
+    historicalDraft.content_json.discussion_points = [
+      { text: '医生手工议题保留', origin: 'doctor' },
+      { text: '历史会诊议题待清理', origin: 'consultation' },
+    ]
+
+    vi.mocked(prepareMdt)
+      .mockResolvedValueOnce(samplePrepared())
+      .mockRejectedValueOnce(new MdtPrepareError('历史取材读取失败', 500))
+      .mockResolvedValueOnce(samplePrepared())
+    vi.mocked(listMdtVersions).mockResolvedValue({
+      materials: [
+        {
+          job_id: 'J1',
+          material_id: historicalDraft.material_id,
+          version: 1,
+          status: 'draft',
+          cutoff_time: historicalDraft.cutoff_time,
+          mode: historicalDraft.mode,
+          created_at: historicalDraft.cutoff_time,
+        },
+      ],
+    })
+    vi.mocked(getMdtDraft).mockResolvedValue(historicalDraft)
+    vi.mocked(submitMdt).mockResolvedValueOnce({ job_id: 'J-NEW', material_id: 'M-NEW' })
+    vi.mocked(getMdtJob).mockResolvedValueOnce({ job_id: 'J-NEW', material_id: 'M-NEW', status: 'succeeded', stage: 'S7', percent: 100 })
+
+    const wrapper = mount(MdtWorkstationTab, { props: { identity, active: true }, global: globalStubs })
+    await flushPromises()
+    await wrapper.get('[data-testid="mdt-reconfigure-btn"]').trigger('click')
+    await flushPromises()
+
+    await wrapper.get('[data-testid="mdt-switch-latest-scope-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="mdt-scope-stale-notice"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="mdt-prep-confirm-checkbox"]').setValue(true)
+    await wrapper.get('[data-testid="mdt-prep-submit-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(submitMdt).toHaveBeenCalledTimes(1)
+    const submitted = vi.mocked(submitMdt).mock.calls[0][0]
+    expect(submitted.cutoff_time).toBe('2026-08-19T20:00:00+08:00')
+    expect(submitted.discussion_points).toEqual([{ text: '医生手工议题保留', origin: 'doctor' }])
+    wrapper.unmount()
+  })
+
+  it('R2 P1-2B：来源过期（source_outdated=true）历史稿重新配置时不自动带入旧会诊或 AI 派生议题，仅保留医生手工议题', async () => {
+    const outdated = editableDraft()
+    outdated.source_outdated = true
+    outdated.content_json.discussion_points = [
+      { text: '术后抗凝时机？', origin: 'doctor' },
+      { text: '旧会诊目的', origin: 'consultation' },
+      { text: '旧 AI 派生议题', origin: 'ai', ai_original: '旧 AI 派生议题' },
+    ]
+
+    vi.mocked(prepareMdt).mockResolvedValue(samplePrepared())
+    vi.mocked(listMdtVersions).mockResolvedValue({
+      materials: [
+        {
+          job_id: 'J1',
+          material_id: outdated.material_id,
+          version: 1,
+          status: 'draft',
+          cutoff_time: outdated.cutoff_time,
+          mode: outdated.mode,
+          created_at: outdated.cutoff_time,
+        },
+      ],
+    })
+    vi.mocked(getMdtDraft).mockResolvedValue(outdated)
+    vi.mocked(submitMdt).mockResolvedValueOnce({ job_id: 'J2', material_id: 'M2' })
+    vi.mocked(getMdtJob).mockResolvedValueOnce({ job_id: 'J2', material_id: 'M2', status: 'succeeded', stage: 'S7', percent: 100 })
+
+    const wrapper = mount(MdtWorkstationTab, { props: { identity, active: true }, global: globalStubs })
+    await flushPromises()
+    await wrapper.get('[data-testid="mdt-reconfigure-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="mdt-scope-stale-notice"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="mdt-prep-confirm-checkbox"]').setValue(true)
+    await wrapper.get('[data-testid="mdt-prep-submit-btn"]').trigger('click')
+    await flushPromises()
+
+    const payload = vi.mocked(submitMdt).mock.calls[0][0]
+    expect(payload.discussion_points).toEqual([{ text: '术后抗凝时机？', origin: 'doctor' }])
+    wrapper.unmount()
+  })
+
+  it('R2 P2-1A：生成任务轮询期间禁用刷新资料且刷新调用不中断有效任务，任务完成后正常打开目标草稿', async () => {
+    const draft = editableDraft()
+    let resolveJob: (val: Awaited<ReturnType<typeof getMdtJob>>) => void = () => {}
+    vi.mocked(prepareMdt).mockResolvedValue(samplePrepared())
+    vi.mocked(listMdtVersions)
+      .mockResolvedValueOnce({ materials: [] })
+      .mockResolvedValue({
+        materials: [
+          {
+            job_id: 'J-POLL',
+            material_id: draft.material_id,
+            version: 1,
+            status: 'draft',
+            cutoff_time: draft.cutoff_time,
+            mode: draft.mode,
+            created_at: draft.cutoff_time,
+          },
+        ],
+      })
+    vi.mocked(submitMdt).mockResolvedValueOnce({ job_id: 'J-POLL', material_id: draft.material_id })
+    vi.mocked(getMdtJob).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveJob = resolve
+        }),
+    )
+    vi.mocked(getMdtDraft).mockResolvedValue(draft)
+
+    const wrapper = mount(MdtWorkstationTab, { props: { identity, active: true }, global: globalStubs })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="mdt-prep-confirm-checkbox"]').setValue(true)
+    await wrapper.get('[data-testid="mdt-prep-submit-btn"]').trigger('click')
+    await flushPromises()
+
+    const refreshBtn = wrapper.get('[data-testid="mdt-refresh-coverage-btn"]')
+    expect((refreshBtn.element as HTMLButtonElement).disabled).toBe(true)
+    // 即使程序化触发覆盖刷新，也不应中断正在进行的 pollJob
+    await (wrapper.vm as { refreshMaterialCoverage: (scope?: object) => Promise<void> }).refreshMaterialCoverage({})
+    await flushPromises()
+
+    resolveJob({ job_id: 'J-POLL', material_id: draft.material_id, status: 'succeeded', stage: 'S7', percent: 100 })
+    await flushPromises()
+
+    expect(vi.mocked(getMdtDraft)).toHaveBeenCalledWith(identity, draft.material_id)
+    expect(wrapper.find('[data-testid="mdt-opinion-input"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('R2 P2-1B：版本列表中失败与生成中任务不得标为草稿或打开，返回最新可读入口自动跳过不可读版本', async () => {
+    const v1 = editableDraft()
+    vi.mocked(prepareMdt).mockResolvedValue(samplePrepared())
+    vi.mocked(listMdtVersions).mockResolvedValue({
+      materials: [
+        { job_id: 'J3', material_id: 'M-FAIL', version: 3, status: 'failed', cutoff_time: v1.cutoff_time, mode: v1.mode, created_at: v1.cutoff_time },
+        { job_id: 'J2', material_id: 'M-RUN', version: 2, status: 'generating', cutoff_time: v1.cutoff_time, mode: v1.mode, created_at: v1.cutoff_time },
+        { job_id: 'J1', material_id: v1.material_id, version: 1, status: 'draft', cutoff_time: v1.cutoff_time, mode: v1.mode, created_at: v1.cutoff_time },
+      ],
+    })
+    vi.mocked(getMdtDraft).mockResolvedValue(v1)
+
+    const wrapper = mount(MdtWorkstationTab, { props: { identity, active: true }, global: globalStubs })
+    await flushPromises()
+
+    // 自动打开的是可读版本 V1，而非失败版本 V3
+    expect(vi.mocked(getMdtDraft)).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(getMdtDraft)).toHaveBeenCalledWith(identity, v1.material_id)
+
+    const failedOpt = wrapper.get('select[aria-label="切换 MDT 版本"] option[value="M-FAIL"]')
+    const runningOpt = wrapper.get('select[aria-label="切换 MDT 版本"] option[value="M-RUN"]')
+    expect(failedOpt.text()).toContain('生成失败（不可打开）')
+    expect(failedOpt.text()).not.toContain('草稿')
+    expect((failedOpt.element as HTMLOptionElement).disabled).toBe(true)
+    expect(runningOpt.text()).toContain('生成中')
+    expect((runningOpt.element as HTMLOptionElement).disabled).toBe(true)
+
+    // 进入起草配置页检查右侧版本列表与「返回最新草稿」按钮均不指向失败版本
+    await wrapper.get('[data-testid="mdt-reconfigure-btn"]').trigger('click')
+    await flushPromises()
+    const backBtn = wrapper.get('[data-testid="mdt-back-latest-readable-btn"]')
+    expect(backBtn.text()).toContain('V1')
+    const railButtons = wrapper.findAll('.mdt-ws-ver-item')
+    expect((railButtons[0].element as HTMLButtonElement).disabled).toBe(true)
+    expect(railButtons[0].text()).toContain('不可打开')
+    expect((railButtons[1].element as HTMLButtonElement).disabled).toBe(true)
+    expect((railButtons[2].element as HTMLButtonElement).disabled).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('R2 P2-2：无正式 source_coverage 的旧历史稿严格按 source_table 区分病理与影像，不误报影像已获取', async () => {
+    const pathOnly = makeDraft()
+    pathOnly.history_only = true
+    pathOnly.source_coverage = []
+    pathOnly.cutoff_time = '2026-08-18T08:00:00+08:00'
+    pathOnly.content_json.source_availability = { lab: 'empty', exam: 'available', drug_order: 'empty' }
+    pathOnly.content_json.exams = [
+      {
+        fact_id: 'P1',
+        exam_name: '组织病理检查',
+        source_table: 'pathology_exam_report',
+        report_time: '2026-08-17T10:00:00+08:00',
+        conclusion: '合成腺癌结果',
+      },
+    ]
+
+    const mixed = makeDraft()
+    mixed.material_id = 'M-MIXED'
+    mixed.version = 2
+    mixed.history_only = true
+    mixed.source_coverage = []
+    mixed.cutoff_time = '2026-08-18T09:00:00+08:00'
+    mixed.content_json.source_availability = { lab: 'empty', exam: 'available', drug_order: 'empty' }
+    mixed.content_json.exams = [
+      { fact_id: 'P1', exam_name: '病理检查', source_table: 'pathology_exam_report', report_time: '2026-08-17T10:00:00+08:00', conclusion: '合成病理' },
+      { fact_id: 'E1', exam_name: '胸部CT', source_table: 'exam_item_report', report_time: '2026-08-17T11:00:00+08:00', conclusion: '合成影像1' },
+      { fact_id: 'E2', exam_name: '超声', source_table: 'exam_item_report', report_time: '2026-08-17T12:00:00+08:00', conclusion: '合成影像2' },
+    ]
+
+    const unclassified = makeDraft()
+    unclassified.material_id = 'M-UNK'
+    unclassified.version = 3
+    unclassified.history_only = true
+    unclassified.source_coverage = []
+    unclassified.cutoff_time = '2026-08-18T10:00:00+08:00'
+    unclassified.content_json.source_availability = { lab: 'empty', exam: 'available', drug_order: 'empty' }
+    unclassified.content_json.exams = [
+      { fact_id: 'U1', exam_name: '胸部CT增强', report_time: '2026-08-17T12:00:00+08:00', conclusion: '无结构化表来源' },
+    ]
+
+    vi.mocked(prepareMdt).mockResolvedValue(samplePrepared())
+    vi.mocked(listMdtVersions).mockResolvedValue({
+      materials: [
+        { job_id: 'J1', material_id: pathOnly.material_id, version: 1, status: 'reviewed', cutoff_time: pathOnly.cutoff_time, mode: pathOnly.mode, created_at: pathOnly.cutoff_time },
+        { job_id: 'J2', material_id: mixed.material_id, version: 2, status: 'reviewed', cutoff_time: mixed.cutoff_time, mode: mixed.mode, created_at: mixed.cutoff_time },
+        { job_id: 'J3', material_id: unclassified.material_id, version: 3, status: 'reviewed', cutoff_time: unclassified.cutoff_time, mode: unclassified.mode, created_at: unclassified.cutoff_time },
+      ],
+    })
+    vi.mocked(getMdtDraft).mockImplementation(async (_ref, mid) => {
+      if (mid === mixed.material_id) return mixed
+      if (mid === unclassified.material_id) return unclassified
+      return pathOnly
+    })
+
+    const wrapper = mount(MdtWorkstationTab, { props: { identity, active: true }, global: globalStubs })
+    await flushPromises()
+
+    // 1. 仅病理：病理已获取 1，影像为覆盖未知（绝不误标已获取）
+    expect(wrapper.get('[data-testid="mdt-cov-pathology_reports"]').text()).toContain('已获取 1')
+    expect(wrapper.get('[data-testid="mdt-cov-exam_reports"]').attributes('data-status')).toBe('unknown_coverage')
+    expect(wrapper.get('[data-testid="mdt-cov-exam_reports"]').text()).not.toContain('已获取')
+
+    // 2. 病理+影像混合：分别精确计数，不混计
+    await wrapper.get('select[aria-label="切换 MDT 版本"]').setValue(mixed.material_id)
+    await flushPromises()
+    expect(wrapper.get('[data-testid="mdt-cov-pathology_reports"]').text()).toContain('已获取 1')
+    expect(wrapper.get('[data-testid="mdt-cov-exam_reports"]').text()).toContain('已获取 2')
+
+    // 3. 缺失 source_table：保守展示覆盖未知，不按项目名称关键词猜测
+    await wrapper.get('select[aria-label="切换 MDT 版本"]').setValue(unclassified.material_id)
+    await flushPromises()
+    expect(wrapper.get('[data-testid="mdt-cov-pathology_reports"]').attributes('data-status')).toBe('unknown_coverage')
+    expect(wrapper.get('[data-testid="mdt-cov-exam_reports"]').attributes('data-status')).toBe('unknown_coverage')
+    wrapper.unmount()
+  })
 })
