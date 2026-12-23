@@ -710,6 +710,110 @@ describe('MEDQC-SYNC-STATUS-UI-FIX-01 永久回归测试（R1+R2：执行口径�
       expect(failedBadge.text()).toBe('执行失败')
       expect(failedBadge.classes()).toContain('mq-status--danger')
       failedWrapper.unmount()
+
+      // null / 非法响应与缺少 success 字段：均显示中性“状态未知”
+      for (const malformed of [null, { message: 'missing success flag' }]) {
+        syncApiMock.triggerSync.mockResolvedValueOnce(malformed as unknown as Record<string, unknown>)
+        const malformedWrapper = mount(QcSyncAndRunControl, {
+          props: { carePhase: 'inpatient', department: '心内科' },
+        })
+        await malformedWrapper.get('[data-testid="sync-and-qc-trigger"]').trigger('click')
+        await malformedWrapper.get('[data-testid="sync-and-qc-confirm"]').trigger('click')
+        await flushPromises()
+        const badge = malformedWrapper.get('[data-testid="sync-and-qc-dim-sync"]')
+        expect(badge.text()).toBe('状态未知')
+        expect(badge.classes()).not.toContain('mq-status--danger')
+        expect(badge.classes()).not.toContain('mq-status--success')
+        malformedWrapper.unmount()
+      }
+
+      // 网络中断/连接异常（无服务端业务失败回执）：显示中性“状态未知”，不误判“执行失败”且不自动重复触发同步
+      const networkErr = Object.assign(new Error('Network Error'), { code: 'ERR_NETWORK' })
+      syncApiMock.triggerSync.mockRejectedValueOnce(networkErr)
+      const callsBeforeNetErr = syncApiMock.triggerSync.mock.calls.length
+      const netWrapper = mount(QcSyncAndRunControl, {
+        props: { carePhase: 'inpatient', department: '心内科' },
+      })
+      await netWrapper.get('[data-testid="sync-and-qc-trigger"]').trigger('click')
+      await netWrapper.get('[data-testid="sync-and-qc-confirm"]').trigger('click')
+      await flushPromises()
+      const netBadge = netWrapper.get('[data-testid="sync-and-qc-dim-sync"]')
+      expect(netBadge.text()).toBe('状态未知')
+      expect(netBadge.classes()).not.toContain('mq-status--danger')
+      expect(netBadge.classes()).not.toContain('mq-status--success')
+      expect(netWrapper.text()).toContain('当前同步状态未确认')
+      expect(syncApiMock.triggerSync.mock.calls.length).toBe(callsBeforeNetErr + 1)
+      netWrapper.unmount()
+
+      // 服务端 HTTP 4xx/业务失败回执：显示确定的“执行失败”
+      const serverRejectErr = {
+        message: '参数校验失败',
+        response: { status: 400, data: { success: false, error: '科室参数无效' } },
+      }
+      syncApiMock.triggerSync.mockRejectedValueOnce(serverRejectErr)
+      const rejectWrapper = mount(QcSyncAndRunControl, {
+        props: { carePhase: 'inpatient', department: '心内科' },
+      })
+      await rejectWrapper.get('[data-testid="sync-and-qc-trigger"]').trigger('click')
+      await rejectWrapper.get('[data-testid="sync-and-qc-confirm"]').trigger('click')
+      await flushPromises()
+      const rejectBadge = rejectWrapper.get('[data-testid="sync-and-qc-dim-sync"]')
+      expect(rejectBadge.text()).toBe('执行失败')
+      expect(rejectBadge.classes()).toContain('mq-status--danger')
+      rejectWrapper.unmount()
+    })
+
+    it('P1-2b：请求超时转入后台状态轮询（执行中），不提前显示成功或失败；同步成功后质控轮询异常保留同步执行成功', async () => {
+      vi.useFakeTimers()
+      try {
+        // 1) 请求超时：保持执行中，不误判成功或失败
+        syncApiMock.triggerSync.mockRejectedValueOnce({
+          code: 'ECONNABORTED',
+          message: 'timeout of 30000ms exceeded',
+        })
+        syncApiMock.getStatus.mockResolvedValueOnce({ pg_sync: { is_running: true } })
+        const timeoutWrapper = mount(QcSyncAndRunControl, {
+          props: { carePhase: 'inpatient', department: '心内科' },
+        })
+        await timeoutWrapper.get('[data-testid="sync-and-qc-trigger"]').trigger('click')
+        await timeoutWrapper.get('[data-testid="sync-and-qc-confirm"]').trigger('click')
+        await flushPromises()
+        expect(timeoutWrapper.get('[data-testid="sync-and-qc-dim-sync"]').text()).toBe('执行中')
+        timeoutWrapper.unmount()
+        window.sessionStorage.clear()
+
+        // 2) 同步已明确成功，后续质控轮询连续失败：保留同步“执行成功”，质控显示“质控状态未知”
+        syncApiMock.triggerSync.mockResolvedValueOnce({
+          success: true,
+          auto_qc: {
+            status: 'queued',
+            scene: 'running',
+            eligible_records: 2,
+            queued_records: 2,
+            job_id: 'qc-job-poll-err',
+          },
+        })
+        batchJobMock.getSichuanWorkspaceBatchJob
+          .mockRejectedValueOnce(new Error('503'))
+          .mockRejectedValueOnce(new Error('503'))
+          .mockRejectedValueOnce(new Error('503'))
+        const pollErrWrapper = mount(QcSyncAndRunControl, {
+          props: { carePhase: 'inpatient', department: '心内科' },
+        })
+        await pollErrWrapper.get('[data-testid="sync-and-qc-trigger"]').trigger('click')
+        await pollErrWrapper.get('[data-testid="sync-and-qc-confirm"]').trigger('click')
+        await flushPromises()
+        await vi.advanceTimersByTimeAsync(3000)
+        await flushPromises()
+        await vi.advanceTimersByTimeAsync(3000)
+        await flushPromises()
+
+        expect(pollErrWrapper.get('[data-testid="sync-and-qc-dim-sync"]').text()).toBe('执行成功')
+        expect(pollErrWrapper.get('[data-testid="sync-and-qc-dim-qc"]').text()).toBe('质控状态未知')
+        pollErrWrapper.unmount()
+      } finally {
+        vi.useRealTimers()
+      }
     })
 
     it('P1-3：轮询质控任务返回了其他任务 ID 时拒绝混用，不把任务B的结果展示给任务A', async () => {

@@ -1332,6 +1332,14 @@ async function handleTriggerResponse(
   await beginBatchJobTracking(jobId, workflowSeq)
 }
 
+function isConfirmedServerSyncFailure(error: unknown): boolean {
+  if (!isRecord(error) || !isRecord(error.response)) return false
+  const status = error.response.status
+  const data = error.response.data
+  if (isRecord(data) && data.success === false) return true
+  return typeof status === 'number' && Number.isFinite(status) && status >= 400 && status < 500
+}
+
 async function requestSyncResult(
   payload: AutoQcSyncTriggerPayload,
   workflowSeq: number = activeWorkflowSeq,
@@ -1347,7 +1355,15 @@ async function requestSyncResult(
       return
     }
     syncExecutionConfirmed.value = false
-    finalizeFailure(`同步未完成，未启动质控：${getErrorMessage(error, '请稍后重试。')}`, 1)
+    if (isConfirmedServerSyncFailure(error)) {
+      finalizeFailure(`同步未完成，未启动质控：${getErrorMessage(error, '请稍后重试。')}`, 1, 'failed')
+      return
+    }
+    finalizeFailure(
+      `同步请求异常，当前同步状态未确认，未启动质控：${getErrorMessage(error, '请稍后核对任务状态。')}`,
+      1,
+      'unknown',
+    )
   }
 }
 
