@@ -458,10 +458,10 @@ async def test_06_01_04_and_05_post_discharge_na_short_discharge_supplement_dedu
     out_concise = await check_exam_finding_analysis(proj_concise, client_concise)
     assert out_concise.state == "ready" and out_concise.analysed_refs == {1: (c_ref,)}
 
-    # 4) 取消专项核对失败时粗暴覆写主 LLM 结果
+    # 4) R2 P0-01：专项核验失败时不得无条件采信未经核实的主 LLM present 结论，恢复 specialty_unverified
     main_fact = ExamLabEventFact("LX0609-06-01-04", "applicable", "present", "not_relevant", ("D1",), ("R1", "D1"), 1)
     kept = apply_result_record((main_fact,), ResultRecordOutcome("failed", {}))
-    assert kept[0].semantic_state == "present" and kept[0].course_doc_refs == ("D1",)
+    assert kept[0].semantic_state == "specialty_unverified" and kept[0].course_doc_refs == ("D1",)
 
 
 # =============================================================================
@@ -743,15 +743,21 @@ async def test_05_01_03_cdm_auto_absent_restores_non_compliant_and_keeps_unknown
         "senior_course_record": (),
         "evaluation_context.horizon": ({"basis": "discharge_date", "horizon_date": "2026-08-06", "horizon_datetime": "2026-08-06 10:00:00"},),
     }
-    scopes_min = {
+    scopes_unproven = {
         "inpat_drug_order": _verified_scope("available", 1),
         "daily_course_record": _unproven_scope("available", 1),
         "senior_course_record": _unproven_scope("empty", 0),
     }
-    snap, mat = _session(("LX0609-05-01-03",), base_rows, scopes=scopes_min)
+    scopes_proven = {
+        "inpat_drug_order": _verified_scope("available", 1),
+        "daily_course_record": _verified_scope("available", 1),
+        "senior_course_record": _verified_scope("empty", 0),
+    }
+    snap_unproven, mat_unproven = _session(("LX0609-05-01-03",), base_rows, scopes=scopes_unproven)
+    snap_proven, mat_proven = _session(("LX0609-05-01-03",), base_rows, scopes=scopes_proven)
 
-    # 1) 窗内有最小充分完整病程且 LLM 明确判 absent（仅写“继续抗感染治疗”）-> CDM 自动模式恢复 non_compliant
-    client_absent = _StubLlmClient([{
+    # 1a) R2 P0-03：覆盖未证时仅凭窗内 1 份无评价病程不得推定整窗无评价判违规 -> 严格 fail-closed data_gap
+    client_absent_unproven = _StubLlmClient([{
         "schema_version": "lx0609-antimicrobial-effect-safety-facts-v2",
         "assertions": [{
             "row_index": 0,
@@ -762,22 +768,50 @@ async def test_05_01_03_cdm_auto_absent_restores_non_compliant_and_keeps_unknown
             "target_quote": "",
         }],
     }])
-    with _cdm_auto_context(base_rows, scopes_min):
+    with _cdm_auto_context(base_rows, scopes_unproven):
+        res_unproven = await execute_luxian_0609_native_extended_document_rules(
+            rule_ids=("LX0609-05-01-03",),
+            wrapper_rules=(),
+            evidence_snapshot=snap_unproven,
+            evidence_materials=mat_unproven,
+            llm_client=client_absent_unproven,
+            decision_rule_ids=("LX0609-05-01-03",),
+        )
+    red_unproven = bind_and_reduce_luxian_0609_rule_decisions(
+        decisions=res_unproven.decisions, expected_rule_ids=("LX0609-05-01-03",),
+        snapshot=snap_unproven, evidence_materials=mat_unproven,
+    )[0]
+    assert red_unproven.final_state.value == "data_gap"
+    assert red_unproven.reason_code == "source_readiness_unproven"
+
+    # 1b) R2 P0-03：全部病程来源覆盖已证明且 LLM 明确判 absent（仅写“继续抗感染治疗”）-> non_compliant
+    client_absent_proven = _StubLlmClient([{
+        "schema_version": "lx0609-antimicrobial-effect-safety-facts-v2",
+        "assertions": [{
+            "row_index": 0,
+            "target_index": 0,
+            "effect_state": "absent",
+            "safety_state": "absent",
+            "quote": "",
+            "target_quote": "",
+        }],
+    }])
+    with _cdm_auto_context(base_rows, scopes_proven):
         res_abs = await execute_luxian_0609_native_extended_document_rules(
             rule_ids=("LX0609-05-01-03",),
             wrapper_rules=(),
-            evidence_snapshot=snap,
-            evidence_materials=mat,
-            llm_client=client_absent,
+            evidence_snapshot=snap_proven,
+            evidence_materials=mat_proven,
+            llm_client=client_absent_proven,
             decision_rule_ids=("LX0609-05-01-03",),
         )
     red_abs = bind_and_reduce_luxian_0609_rule_decisions(
         decisions=res_abs.decisions, expected_rule_ids=("LX0609-05-01-03",),
-        snapshot=snap, evidence_materials=mat,
+        snapshot=snap_proven, evidence_materials=mat_proven,
     )[0]
     assert red_abs.final_state.value == "non_compliant"
 
-    # 2) LLM 判 unknown（拆分 unknown vs absent）-> 仍保持 data_gap
+    # 2) LLM 判 unknown（拆分 unknown vs absent）-> 即使覆盖已证仍保持 data_gap
     client_unk = _StubLlmClient([{
         "schema_version": "lx0609-antimicrobial-effect-safety-facts-v2",
         "assertions": [{
@@ -789,18 +823,18 @@ async def test_05_01_03_cdm_auto_absent_restores_non_compliant_and_keeps_unknown
             "target_quote": "",
         }],
     }])
-    with _cdm_auto_context(base_rows, scopes_min):
+    with _cdm_auto_context(base_rows, scopes_proven):
         res_unk = await execute_luxian_0609_native_extended_document_rules(
             rule_ids=("LX0609-05-01-03",),
             wrapper_rules=(),
-            evidence_snapshot=snap,
-            evidence_materials=mat,
+            evidence_snapshot=snap_proven,
+            evidence_materials=mat_proven,
             llm_client=client_unk,
             decision_rule_ids=("LX0609-05-01-03",),
         )
     red_unk = bind_and_reduce_luxian_0609_rule_decisions(
         decisions=res_unk.decisions, expected_rule_ids=("LX0609-05-01-03",),
-        snapshot=snap, evidence_materials=mat,
+        snapshot=snap_proven, evidence_materials=mat_proven,
     )[0]
     assert red_unk.final_state.value == "data_gap"
 

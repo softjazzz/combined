@@ -28,6 +28,7 @@ from ..material_review import material_review_active
 from .basic_timeliness_facts import AdmissionAnchorState, extract_admission_anchor
 from .exam_lab_course_time import (
     course_restates_event_result,
+    has_submit_revision_risk,
     is_time_conflict_candidate,
     limit_conflict_candidates,
 )
@@ -182,6 +183,10 @@ class ExamLabTextProjection:
     horizon_basis: str = ""
     # #02 B：报告出具后 <24h 出院时允许作为补充证明的 discharge_record 文书引用集合。
     discharge_record_refs: frozenset[str] = frozenset()
+    # P0-02 方案 B：无独立记录时间但存在后期修订覆盖首次有效提交风险的病程引用（含未入选候选）。
+    course_submit_revision_risk_refs: frozenset[str] = frozenset()
+    # P0-02 方案 B：单份病程内部同类时间字段（record_time/record_datetime 或 submit_time/submit_datetime）自相冲突。
+    course_time_conflict_refs: frozenset[str] = frozenset()
 
     def __repr__(self) -> str:
         return (
@@ -498,6 +503,21 @@ def _course_time_parts(
         row.get("submit_datetime")
     )
     return record, submit
+
+
+def _course_time_has_internal_conflict(row: Mapping[str, Any]) -> bool:
+    """检测单份病程内部同类时间字段是否出现互相矛盾的多个时间值。"""
+    for pair in (("record_time", "record_datetime"), ("submit_time", "submit_datetime")):
+        parsed = {
+            value
+            for field in pair
+            if row.get(field) is not None
+            and str(row.get(field)).strip()
+            and (value := _parse_datetime(row.get(field))) is not None
+        }
+        if len(parsed) > 1:
+            return True
+    return False
 
 
 def _course_datetime(row: Mapping[str, Any]) -> datetime | None:
@@ -1582,6 +1602,16 @@ def build_exam_lab_text_projection(
             "</UNTRUSTED_CLINICAL_TEXT>"
         )
 
+    course_submit_revision_risk_refs: set[str] = set()
+    course_time_conflict_refs: set[str] = set()
+    for source_position, _source_key, row_index, row, _text in all_doc_entries:
+        candidate_ref = f"D{source_position:02d}-{row_index:02d}"
+        if _course_time_has_internal_conflict(row):
+            course_time_conflict_refs.add(candidate_ref)
+        record_val, submit_val = _course_time_parts(row)
+        if record_val is None and submit_val is not None and has_submit_revision_risk(row, submit_dt=submit_val):
+            course_submit_revision_risk_refs.add(candidate_ref)
+
     context = "\n".join(parts)
     if max_context_chars is not None and len(context) > max_context_chars:
         raise ValueError("exam lab text projection truncated")
@@ -1624,6 +1654,8 @@ def build_exam_lab_text_projection(
         },
         horizon_basis=horizon_basis,
         discharge_record_refs=frozenset(discharge_record_refs),
+        course_submit_revision_risk_refs=frozenset(course_submit_revision_risk_refs),
+        course_time_conflict_refs=frozenset(course_time_conflict_refs),
     )
 
 

@@ -279,10 +279,11 @@ def test_wp_b_layered_helpers_single_doc_window_course_and_narrative_exclusion()
             require_document_id=True,
         ) is False
 
-        # ③ 窗口内最小充分病程判定：窗内 >=1 完整合法病程 True；0 份或仅纯签名 False
+        # ③ R2 P0-03：覆盖未证明（verified=False / empty_unconfirmed / metadata_unavailable）时，
+        # 即使窗内有 1 份完整合法病程也严禁放行整窗缺失判定 -> 必须返回 False！
         assert window_course_records_minimally_sufficient(
             sess.materials, ("daily_course_record", "senior_course_record"),
-        ) is True
+        ) is False
         assert window_course_records_minimally_sufficient(
             sess.materials, ("daily_course_record", "senior_course_record"), window_rows=(),
         ) is False
@@ -290,7 +291,7 @@ def test_wp_b_layered_helpers_single_doc_window_course_and_narrative_exclusion()
             sess.materials, ("daily_course_record", "senior_course_record"), window_rows=(shell_row,),
         ) is False
 
-        # ④ 正向证据直通 & 正文驱动非事件排除（严禁空表直接判 NA）
+        # ④ 正向证据直通 & 正文驱动非事件排除（严禁空表直接判 NA，且不受 ③ 覆盖收紧误伤）
         assert positive_evidence_sufficient(
             sess.materials, ("daily_course_record",), rows=(course_row,), require_substantive_body=True,
         ) is True
@@ -305,9 +306,33 @@ def test_wp_b_layered_helpers_single_doc_window_course_and_narrative_exclusion()
             require_discharge_record=False,
         ) is True
 
-    # 来源为 table_missing 时窗口最小充分判定必须失败关闭
-    bad_scopes = {**scopes, "senior_course_record": _cdm_scope(rows=[], status="table_missing")}
-    with material.activate(_cdm_state(rows, bad_scopes, publication_status="metadata_unavailable")), material_review():
+    # 覆盖已证明（verified=True + metadata_available）且窗内 >=1 完整合法实质病程 -> 返回 True；
+    # 0 份或纯签名壳子仍返回 False。
+    verified_scopes = {
+        "inpat_registration": _cdm_scope(rows=rows["inpat_registration"], verified=True),
+        "daily_course_record": _cdm_scope(rows=rows["daily_course_record"], verified=True),
+        "senior_course_record": _cdm_scope(rows=[], verified=True),
+        "discharge_record": _cdm_scope(rows=[], verified=True),
+    }
+    with material.activate(_cdm_state(rows, verified_scopes, publication_status="metadata_available")), material_review():
+        sess_ok = _build_session(
+            rule_ids=("LX0609-02-01-01",),
+            rows_by_source=rows,
+            scopes_by_source=verified_scopes,
+        )
+        assert window_course_records_minimally_sufficient(
+            sess_ok.materials, ("daily_course_record", "senior_course_record"),
+        ) is True
+        assert window_course_records_minimally_sufficient(
+            sess_ok.materials, ("daily_course_record", "senior_course_record"), window_rows=(),
+        ) is False
+        assert window_course_records_minimally_sufficient(
+            sess_ok.materials, ("daily_course_record", "senior_course_record"), window_rows=(shell_row,),
+        ) is False
+
+    # 来源为 table_missing 时窗口充分判定必须失败关闭
+    bad_scopes = {**verified_scopes, "senior_course_record": _cdm_scope(rows=[], status="table_missing")}
+    with material.activate(_cdm_state(rows, bad_scopes, publication_status="metadata_available")), material_review():
         sess_bad = _build_session(
             rule_ids=("LX0609-02-01-01",),
             rows_by_source=rows,

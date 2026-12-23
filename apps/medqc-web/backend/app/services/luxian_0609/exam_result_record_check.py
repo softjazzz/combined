@@ -833,40 +833,41 @@ def apply_result_record(
     facts: Sequence[ExamLabEventFact], outcome: ResultRecordOutcome,
     *, partial_in_window_positions: frozenset[int] = frozenset(),
 ) -> tuple[ExamLabEventFact, ...]:
-    """用逐份核对结果辅助补充 06-01-04 事实，取消专项核对粗暴覆写主 LLM 结果。
+    """用逐份核对结论固定 06-01-04 的病程事实。
 
-    U1 / CHG-A04 整改口径：
-    - 专项整体跳过、失败或单事件未核完时，保留主 LLM 已有事实，不再将主结论覆写为
-      specialty_unverified（data_gap）；
-    - 专项确认存在明确正向记录（recorded_refs 非空）时，采用或合并其病程引用；
-    - 主 LLM 已基于上下文概括识别为 present 且专项未检出明确实质矛盾（conflict_refs）时，
-      不因专项字面匹配未命中而粗暴改写为 absent。
+    安全防线（MEDQC-611-R2 P0-01，恢复专项独立核实口径）：
+    - 主模型 present 绝不能无条件覆盖专项核验的明确反证；
+    - 专项完整覆盖某事件且返回 other_exam / mention_only / plan_only / none /
+      result_conflicting（recorded_refs 为空）时，必须按专项核验结论覆盖为 absent
+      （实质矛盾同时保留在 outcome.conflict_refs 中供一致性提示与判 non_compliant）；
+    - 专项存在已独立核实的充分正向证据（recorded_refs 非空）时，仅采用这些有效正向引用；
+    - 专项未完成（outcome.state not in {"ready", "partial", "skipped"}，或事件在
+      incomplete_event_positions 中且无已独立核实的窗内正向证据）时，不得继续采用未经
+      核实的主模型结论，恢复 UNVERIFIED_STATE（specialty_unverified -> data_gap）；
+    - 专项 skipped（无待核目标/缺正文等，缺正文另由执行器按 unknown/data_gap 处理）保留原事实。
     """
-    if outcome.state not in {"ready", "partial"}:
+    def unresolved(fact: ExamLabEventFact) -> ExamLabEventFact:
+        if fact.applicability != "applicable" or fact.semantic_state not in {"present", "absent"}:
+            return fact
+        return replace(fact, semantic_state=UNVERIFIED_STATE)
+
+    if outcome.state == "skipped":
         return tuple(facts)
+    if outcome.state not in {"ready", "partial"}:
+        return tuple(unresolved(fact) if fact.rule_id == RULE_ID else fact for fact in facts)
     result = []
     for fact in facts:
         if fact.rule_id != RULE_ID:
             result.append(fact)
             continue
         refs = outcome.recorded_refs.get(fact.event_position)
-        conflicts = set(outcome.conflict_refs.get(fact.event_position, ()))
         if fact.event_position in outcome.incomplete_event_positions:
             if fact.event_position not in partial_in_window_positions or not refs:
-                result.append(fact)
+                result.append(unresolved(fact))
                 continue
         elif refs is None:
-            result.append(fact)
+            result.append(unresolved(fact) if outcome.state == "partial" else fact)
             continue
-        if not refs:
-            # 主 LLM 已识别有效概括记录且非专项确认矛盾时，保留主 LLM 结果不粗暴覆写。
-            if (
-                fact.semantic_state == "present"
-                and fact.course_doc_refs
-                and not (conflicts and set(fact.course_doc_refs).issubset(conflicts))
-            ):
-                result.append(fact)
-                continue
         event_refs = tuple(ref for ref in fact.evidence_refs if ref not in fact.course_doc_refs)
         final_refs = tuple(sorted(refs))
         result.append(replace(

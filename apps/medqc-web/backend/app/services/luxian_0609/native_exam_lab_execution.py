@@ -15,7 +15,6 @@ from app.services.material_review import (
     reviewing_material,
     sample_course_candidates_read,
     source_coverage_proven,
-    window_course_records_minimally_sufficient,
 )
 
 from .llm_prompt_privacy import classify_luxian_0609_llm_call_failure, is_luxian_0609_privacy_block, luxian_0609_llm_call_failure_reason
@@ -1529,8 +1528,9 @@ def _post_report_response_outcome(
         # 记录时间早于报告、提交时间不早于报告：时间无法对账。逐字确认正文含结果的是
         # “时间冲突”；未能逐字确认的同样不能据此认定未记录，只返回资料不足。
         return _ExamLabOutcome(rule_id, "data_gap", "multiple_event_or_time_conflict", refs)
-    if any(item.kind == "submit_unconfirmed" for item in responses):
-        # 提交时间在 24 小时内，但正文未确认承载本事件结果：不能自动证明已及时记录。
+    if any(item.kind in {"submit_unconfirmed", "submit_revision_risk"} for item in responses):
+        # 提交时间在 24 小时内但正文未确认承载结果，或存在后期修订覆盖首次有效提交风险：
+        # 均不得作确定合规/超时结论，保守返回资料不足。
         return _ExamLabOutcome(rule_id, "data_gap", "course_record_time_unproven", refs)
     late = tuple(item for item in responses if item.kind == "late")
 
@@ -1539,10 +1539,18 @@ def _post_report_response_outcome(
             event, (projection.course_texts or {}).get(ref, "")
         )
 
-    if any(item.basis == "submit" and _mentions_event(item.ref) for item in late):
-        # 仅凭提交时间兜底超过 24 小时，不能证明超时，也不能证明已记录。
-        return _ExamLabOutcome(rule_id, "data_gap", "course_record_time_unproven", refs)
-    if any(item.basis == "record" for item in late):
+    if any(item.basis == "record" for item in late) or any(
+        item.basis == "submit" and _mentions_event(item.ref) for item in late
+    ):
+        # 方案 B 对称判定（仅限 06-01-04/05、06-03-03/04 报告后病程书写时限）：
+        # 先确认未入选候选不存在时间冲突/缺时间/修订覆盖风险，再确认评价窗无时间冲突。
+        unplaced = _unplaced_record_gap_outcome(
+            rule_id=rule_id, projection=projection, event=event, refs=refs
+        )
+        if unplaced is not None:
+            return unplaced
+        if window_state is EvaluationWindowState.CONFLICT:
+            return _ExamLabOutcome(rule_id, "data_gap", _evaluation_window_gap_reason(window_state), refs)
         return _ExamLabOutcome(rule_id, "non_compliant", "exam_lab_text_fact", refs)
     unplaced = _unplaced_record_gap_outcome(
         rule_id=rule_id, projection=projection, event=event, refs=refs
@@ -3219,7 +3227,7 @@ async def _extract_exam_lab_batch_uncached(
                     if (check_outcome.state not in {"ready", "skipped"}
                             or isinstance(check_outcome, ResultRecordOutcome) and check_outcome.incomplete_event_positions):
                         incomplete_specialty_rule_ids.add(rule_id)
-                    if isinstance(check_outcome, ResultRecordOutcome) and check_outcome.state == "ready":
+                    if isinstance(check_outcome, ResultRecordOutcome) and check_outcome.state in {"ready", "partial"}:
                         result_conflicts = check_outcome.conflict_refs
                     if isinstance(check_outcome, FindingAnalysisOutcome) and check_outcome.state == "ready":
                         analysis_gaps = check_outcome.gap_refs
@@ -3335,6 +3343,18 @@ async def _extract_exam_lab_batches_legacy(
         current = select_exam_lab_projection_batch(
             projection, tuple((family, global_pos) for (family, _), global_pos in batch.event_positions.items()),
         )
+        if (
+            projection.course_submit_revision_risk_refs
+            or projection.course_time_conflict_refs
+        ):
+            current = replace(
+                current,
+                projection=replace(
+                    current.projection,
+                    course_submit_revision_risk_refs=projection.course_submit_revision_risk_refs,
+                    course_time_conflict_refs=projection.course_time_conflict_refs,
+                ),
+            )
         rules = tuple(rule for rule in eligible_rule_ids if events_for_family(
             current.projection, "exam" if rule in EXAM_RULE_IDS else "culture",
         ))
@@ -4248,7 +4268,11 @@ async def execute_luxian_0609_native_exam_lab_rules(
                     and not projection.course_time_incomplete
                     and (
                         sample_course_candidates_read(evidence_materials, active_course_keys)
-                        or course_candidates_sufficient(evidence_materials, active_course_keys)
+                        or course_candidates_sufficient(
+                            evidence_materials,
+                            active_course_keys,
+                            allow_submit_time_fallback=True,
+                        )
                     )
                     and all(key in rows_by_source for key in active_course_keys)
                 )

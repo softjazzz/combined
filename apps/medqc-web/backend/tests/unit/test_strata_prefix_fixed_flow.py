@@ -225,8 +225,7 @@ async def test_actual_checker_original_recheck_and_fact_application_match_cold(m
     assert original.rpartition("\nEVENTS_JSON=")[2] == retry.rpartition("\nEVENTS_JSON=")[2]
     fact = ExamLabEventFact(check.RULE_ID, "applicable", "present", "not_relevant", (ref,), (ref,))
     [applied] = check.apply_result_record((fact,), outcome)
-    # U1/CHG-A04：专项无明确矛盾时不粗暴覆写主抽取已识别的 present 结论。
-    assert applied.semantic_state == "present" and applied.course_doc_refs == (ref,)
+    assert applied.semantic_state == "absent" and applied.course_doc_refs == ()
     assert await app.state.gateway_runtime.shutdown()
 
 
@@ -333,9 +332,8 @@ async def test_fixed_response_facts_survive_formal_binding_finalizer_and_sqlite_
                 decision=reduced, raw_customer_display_facts=display,
                 evidence_snapshot=snapshot, evidence_materials=materials,
             )
-            # U1/CHG-A04：专项无明确矛盾时不粗暴覆写主抽取 present 结论，off 与 prefix 路线结果严格等价。
-            assert final["status"] == "compliant"
-            assert reduced.reason_code == final["reason_code"] == "requirement_satisfied"
+            assert final["status"] == "non_compliant"
+            assert reduced.reason_code == final["reason_code"] == "requirement_violated"
             assert final["customer_evidence"]
             [published] = aggregate_luxian_0609_results(
                 wrapper_rules=[get_luxian_0609_rule(check.RULE_ID)], execution_results=[],

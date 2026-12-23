@@ -238,9 +238,8 @@ def test_unknown_role_fails_closed():
         normalize_task_roles({'arbitrary': spec()})
 
 
-# U1 / CHG-A04（MEDQC-611）：取消 06-01-04 专项未检出明确矛盾时粗暴覆写主抽取 present 结论，CASES[1] 固定回放为 compliant。
 @pytest.mark.asyncio
-@pytest.mark.parametrize('case_index,expected', [(0, 'compliant'), (1, 'compliant')])
+@pytest.mark.parametrize('case_index,expected', [(0, 'compliant'), (1, 'non_compliant')])
 async def test_actual_extraction_and_verification_models_through_canonical_save(monkeypatch, tmp_path, case_index, expected):
     """实际Gateway固定出口→Native→Binding→Finalizer→Canonical内存保存读取。"""
     from app.services.sichuan_qc_service import SichuanQCService

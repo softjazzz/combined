@@ -459,15 +459,20 @@ def window_course_records_minimally_sufficient(
     min_complete_rows: int = 1,
     allow_submit_time_fallback: bool = False,
 ) -> bool:
-    """分层接口 ③：窗口内最小充分病程判定。
+    """分层接口 ③：窗口内病程充分性判定（带严格覆盖充分性保护）。
 
-    当目标病程来源均非 failed/table_missing/truncated/held，且目标窗口内已实际采集到 >= min_complete_rows
-    份完整合法、含实质临床内容的病程记录时返回 True，用于区分“窗内确有病程但未做规定评价/记录”
-    与“窗内 0 份病程且来源覆盖未知”。窗内 0 份病程一律返回 False。
+    严禁在来源覆盖未证明（unproven / empty_unconfirmed / metadata_unavailable /
+    can_judge_clinical_absence != True）时仅凭窗口内采集到 1 份完整病程就推定“整个时间窗
+    没有任何相关评价/记录”并放行 non_compliant！
+    仅在满足以下全部条件时返回 True：
+    1. 全部必要来源的覆盖已证明（source_coverage_proven）或为已登记完整提交样本
+       （sample_course_candidates_read），且无 empty_unconfirmed/缺表/读取失败/截断/版本冲突；
+    2. 目标窗口内实际存在 >= min_complete_rows 份完整合法、含实质临床内容的病程记录。
+    窗内 0 份病程或来源覆盖未证明一律返回 False。
     """
     from .automatic_material_scope import (
         bound_scope,
-        source_scope_query_readable_or_unconfirmed_empty,
+        source_scope_can_judge_absence_defect,
     )
     from .luxian_0609.basic_timeliness_facts import parse_authoritative_datetime
     from .luxian_0609.evidence_material import EvidenceMaterialTruncated, EvidenceMaterialUnavailable
@@ -480,14 +485,19 @@ def window_course_records_minimally_sufficient(
 
     if materials is None or not source_keys or min_complete_rows < 1:
         return False
+    if not (
+        source_coverage_proven(materials, *source_keys)
+        or sample_course_candidates_read(materials, source_keys)
+    ):
+        return False
 
     collected_rows: list[Mapping[str, Any]] = []
     for key in source_keys:
         scope = bound_scope(key, materials)
-        if scope is not None and not source_scope_query_readable_or_unconfirmed_empty(scope):
+        if scope is not None and not source_scope_can_judge_absence_defect(scope):
             return False
-        if not materials.has_source(key):
-            continue
+        if not materials.has_source(key) or not materials.permits_absence(key):
+            return False
         try:
             rows = materials.rows(key)
         except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable):

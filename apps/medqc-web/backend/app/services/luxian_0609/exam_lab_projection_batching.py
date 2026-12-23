@@ -58,8 +58,9 @@ def select_exam_lab_projection_batch(
         )
         if event_match:
             ref, family, position = event_match.groups()
-            if ref in event_refs:
-                local = local_by_global[(family, int(position))]
+            key = (family, int(position))
+            if ref in event_refs and key in local_by_global:
+                local = local_by_global[key]
                 lines.append(
                     re.sub(
                         r"\|EVENT_POSITION=\d+\|",

@@ -432,9 +432,10 @@ def _material_source_reason(decision, observed, gap, observations, materials, so
                 and decision.reason_code == "requirement_violated"
                 and decision.fact_refs
             ):
-                course_keys = ("daily_course_record", "senior_course_record", "first_course_record")
+                course_keys = ("daily_course_record", "senior_course_record")
                 if (
-                    source_coverage_proven(materials, "daily_course_record", "senior_course_record")
+                    sample_course_candidates_read(materials, course_keys)
+                    or source_coverage_proven(materials, *course_keys)
                     or window_course_records_minimally_sufficient(
                         materials, course_keys, allow_submit_time_fallback=True,
                     )

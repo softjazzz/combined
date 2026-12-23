@@ -87,8 +87,7 @@ async def test_previous_negative_freeze_is_not_reused_or_deleted(monkeypatch, tm
     try:
         for _ in range(2):
             batch = await native._extract_exam_lab_batch(projection=p, eligible_rule_ids=[check.RULE_ID], llm_client=client)
-            # U1/CHG-A04：专项未核完时不粗暴覆写主抽取 present 结果，但仍标记 incomplete_specialty_rule_ids 且绝不冻结/复写旧负向缓存。
-            assert batch.llm_call_count == 2 and batch.facts[0].semantic_state == "present"
+            assert batch.llm_call_count == 2 and batch.facts[0].semantic_state == "specialty_unverified"
             assert batch.incomplete_specialty_rule_ids == frozenset({check.RULE_ID})
         assert len(sent) == 4
         assert freeze.load_payload("main", old_key) == old_payload

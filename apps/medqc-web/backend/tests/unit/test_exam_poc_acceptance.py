@@ -174,8 +174,7 @@ async def replay_recording(monkeypatch, tmp_path, payload):
             with monkeypatch.context() as patch:
                 row = await formal_replay(patch, tmp_path / f"{CASES.index(case)}{result['arm'][0]}{int(mature)}",
                     case=case, recordings=recordings, arm=result["arm"], mature=mature)
-            # U1/CHG-A04：formal_replay 固定主抽取为 present，专项无矛盾时保留 compliant，不粗暴覆写主结论。
-            expected = "compliant"
+            expected = "compliant" if case.expected_kind == "result_recorded" else "non_compliant" if mature else "data_gap"
             assert row["native_status"] == expected
             report["formal_chain"].append(row)
     for case in CASES[:len(report["arms"]) // 2]:
@@ -296,14 +295,14 @@ async def test_hard_categories_and_conflicts_survive_formal_save(monkeypatch, tm
     assert inspected["pairs"][0]["source_document"] == ["daily_course_record", "SYN-DOC-1"]
     row = await formal_replay(monkeypatch, tmp_path, case=case,
         recordings=[{"completion": completion}], arm="cascade", mature=True)
-    # U1/CHG-A04：仅专项检出明确实质矛盾（result_conflicting）时推翻主抽取 present 判 non_compliant；
-    # 无矛盾的 other_exam/mention_only 保留主抽取结论，同时仍完整记录专项识别分类。
-    assert row["saved"]["status"] == ("non_compliant" if kind == "result_conflicting" else "compliant")
+    assert row["saved"]["status"] == "non_compliant"
     if kind == "result_conflicting":
         assert row["conflict_refs"] == {1: ("D06-01",)}
         assert row["saved"]["customer_display_facts"]["result_conflict_record_times"] == ["2026-01-02 15:00:00"]
     else:
         assert not row["conflict_refs"]
+        if kind == "other_exam":
+            assert row["facts"][0]["course_doc_refs"] == ()
 
 
 @pytest.mark.asyncio
@@ -411,9 +410,9 @@ async def test_long_negative_cannot_override_correct_main_or_freeze(monkeypatch,
     partial_negative = completion_for(case.projection(), "none")
     row = await formal_replay(monkeypatch, tmp_path, case=case, recordings=[{"completion": partial_negative}],
         arm=arm, mature=True, allow_incomplete=True, specialty_targets=["reference.test"])
-    # U1/CHG-A04：长否定不能覆盖主抽取 present，保留 compliant，同时仍标记未核完且绝不冻结。
-    assert row["saved"]["status"] == "compliant"
-    assert row["facts"][0]["semantic_state"] == "present"
+    # 用户口径（2026-11-08 / R2 P0-01）：长否定不能覆盖主抽取，但未核实的主抽取也不能单独证明合规。
+    assert row["saved"]["status"] == "data_gap"
+    assert row["facts"][0]["semantic_state"] == "specialty_unverified"
     assert row["incomplete_specialty_rule_ids"] == [check.RULE_ID]
     assert row["frozen_files"] == []
 
@@ -435,9 +434,8 @@ async def test_complete_other_event_still_applies_when_one_document_is_partial(m
         case=SimpleNamespace(name="partial-mixed-events", rows=lambda: rows),
         recordings=[{"completion": completion_for(p, "none")}], arm="cascade", mature=True,
         allow_incomplete=True, specialty_targets=["reference.test"], main_payload=main_payload)
-    # U1/CHG-A04：事件 1 专项未核完保留主抽取 present，事件 2 无矛盾保留主抽取 present；整批仍不冻结。
-    assert row["saved"]["status"] == "compliant"
-    assert [(f["event_position"], f["semantic_state"]) for f in row["facts"]] == [(1, "present"), (2, "present")]
+    assert row["saved"]["status"] == "non_compliant"
+    assert [(f["event_position"], f["semantic_state"]) for f in row["facts"]] == [(1, "specialty_unverified"), (2, "absent")]
     assert row["incomplete_specialty_rule_ids"] == [check.RULE_ID] and not row["frozen_files"]
 
 
@@ -471,8 +469,8 @@ async def test_upgrade_failure_keeps_incomplete_and_is_not_frozen(monkeypatch, t
         for _ in range(2):
             batch = await native._extract_exam_lab_batch(projection=p, eligible_rule_ids=[check.RULE_ID], llm_client=client)
             assert batch.incomplete_specialty_rule_ids == frozenset({check.RULE_ID})
-            # U1/CHG-A04：专项升级失败不覆写主抽取（此处主抽取本身为 absent），且仍标记未核完不冻结。
-            assert batch.facts and batch.facts[0].semantic_state == "absent"
+            assert batch.facts and batch.facts[0].semantic_state == (
+                "absent" if failure == "truncated" else "specialty_unverified")
             if failure == "truncated":
                 assert batch.budget_rule_failures == {check.RULE_ID: "llm_context_budget_exhausted"}
                 assert batch.llm_call_count == 2  # 第三次HTTP以技术失败退出，不交付为完整抽取。

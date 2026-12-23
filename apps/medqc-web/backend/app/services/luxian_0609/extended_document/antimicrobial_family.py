@@ -1477,13 +1477,22 @@ async def execute_antimicrobial_family(
                                     )
                     # 口径调整（2026-12-09）：仅疗效评价作为合规否决条件；安全性评价缺失降为附带提醒。
                     unmatched_names = list(dict.fromkeys(unmatched_effect_names))
-                    # #10 B（05-01-03）：拆分 unknown（语义/归属不明 -> data_gap）与 absent（窗内有最小充分完整病程
-                    # 或覆盖已证且确认无任何有效评价 -> non_compliant）；窗内 0 份病程且覆盖未证仍守 data_gap。
+                    # P0-03（05-01-03 覆盖充分性保护）：
+                    # - 正向存在性判断：任一合法有效病程（日常病程或上级查房）包含 48-72h 实质性疗效评价
+                    #   即可支持 compliant（即使来源覆盖未证，因为 unmatched_names 已为空）；
+                    # - 整窗缺失判断：严禁在来源覆盖未证明时仅凭窗内 1 份无评价病程推定整个 48-72h 窗无评价
+                    #   而判 non_compliant！必须具备必要来源（daily_course_record 与 senior_course_record）的
+                    #   充分覆盖依据（source_coverage_proven 或提交样本完整读取 sample_course_candidates_read）
+                    #   且无 empty_unconfirmed/缺表/读取失败/截断/版本冲突，覆盖未知一律 fail-closed -> data_gap。
+                    effect_course_sources = ("daily_course_record", "senior_course_record")
                     effect_coverage_proven = source_coverage_proven(
-                        evidence_materials, "daily_course_record", "senior_course_record"
+                        evidence_materials, *effect_course_sources
+                    )
+                    effect_sample_read = sample_course_candidates_read(
+                        evidence_materials, effect_course_sources
                     )
                     can_infer_missing = (
-                        (not reviewing_material(rule_id) or effect_coverage_proven)
+                        (effect_coverage_proven or effect_sample_read)
                         and daily_scope_complete
                         and evidence_materials.permits_absence("senior_course_record")
                         and not (daily_error or senior_error)
@@ -1503,22 +1512,27 @@ async def execute_antimicrobial_family(
                         reviewed_rows = tuple(
                             row for group in reviewed.values() for row in group
                         )
-                        minimal_window_ok = (
+                        proven_window_ok = (
                             bool(reviewed_rows)
                             and (
-                                sample_course_candidates_read(evidence_materials, ("daily_course_record", "senior_course_record"))
-                                or course_candidates_sufficient(evidence_materials, ("daily_course_record", "senior_course_record"))
+                                effect_sample_read
+                                or course_candidates_sufficient(
+                                    evidence_materials,
+                                    effect_course_sources,
+                                    allow_submit_time_fallback=True,
+                                )
                                 or window_course_records_minimally_sufficient(
                                     evidence_materials,
-                                    ("daily_course_record", "senior_course_record"),
+                                    effect_course_sources,
                                     window_rows=reviewed_rows,
                                     min_complete_rows=1,
+                                    allow_submit_time_fallback=True,
                                 )
                             )
                         )
-                        if minimal_window_ok:
-                            # 窗内确有 >=1 份完整合法病程且全部经 LLM 确认 absent（非 unknown/regimen），
-                            # 恢复 absent -> non_compliant；其余无窗内病程且未证覆盖的疗程不计入本次缺项。
+                        if proven_window_ok:
+                            # 仅在来源覆盖已证明或提交样本完整读取的前提下，窗内病程全部经 LLM 确认 absent，
+                            # 才允许判 non_compliant；未证覆盖一律保持 fail-closed（data_gap）。
                             unmatched_names = unmatched_effect_names = list(reviewed)
                             unmatched_safety_names = [name for name in unmatched_safety_names if name in reviewed]
                             selected_antimicrobial_evidence_rows.extend(reviewed_rows)

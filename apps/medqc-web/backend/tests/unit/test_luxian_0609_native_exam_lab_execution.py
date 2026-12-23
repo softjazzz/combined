@@ -5016,10 +5016,10 @@ async def test_typed_controlled_triggers_call_each_selected_rule_once_with_cropp
 
     assert result.results == ()
     assert [item.rule_id for item in result.decisions] == list(exam_lab.EXAM_LAB_RULE_IDS)
-    # U1 / CHG-A04（MEDQC-611 确认口径）：06-01-04 专项未作答时不再粗暴覆写主 LLM 结论，保留 satisfied。
+    # 06-01-04 专项替身未作答：主抽取未经核实，保留未决（用户口径 2026-11-08 / R2 P0-01）。
     assert [item.qc_direction.value for item in result.decisions] == [
         "defect",
-        "satisfied",
+        "unknown",
         "satisfied",
         "satisfied",
         "satisfied",
@@ -5076,20 +5076,22 @@ async def test_typed_decisions_bind_through_unified_reducer(monkeypatch):
         evidence_materials=materials,
     )
 
-    # U1 / CHG-A04（MEDQC-611 确认口径）：06-01-04 专项未作答时保留主 LLM 结论（compliant）。
+    # 06-01-04 专项替身未作答：主抽取未经核实，保留资料不足（用户口径 2026-11-08 / R2 P0-01）。
     assert [item.final_state.value for item in reduced] == [
-        "compliant", "compliant", "compliant", "compliant", "compliant",
+        "compliant", "data_gap", "compliant", "compliant", "compliant",
     ]
     assert all(item.reason_code != "snapshot_mismatch" for item in reduced)
     assert result.total_tokens == 110
-    assert len(client.prompts) == 3  # 含 010 检查前原因、06-01-04 结果记录核对各 1 次（替身未作答，保留主抽取）
+    assert len(client.prompts) == 3  # 含 010 检查前原因、06-01-04 结果记录核对各 1 次（替身未作答，专项未核实）
     assert all("SHOULD_NOT_REACH_PROMPT" not in prompt for prompt in client.prompts)
     assert all("FULL_CHART" not in prompt for prompt in client.prompts)
     assert all("主执行规则" not in prompt for prompt in client.prompts)
     assert "阳性影像结果" not in repr(result)
     assert "阳性培养结果" not in repr(result)
     display_facts = dict(result.customer_display_facts)
-    for rule_id in ("LX0609-06-01-04", "LX0609-06-01-05", "LX0609-06-03-03", "LX0609-06-03-04"):
+    # 06-01-04 专项未核实，不形成“已满足”事实。
+    assert "LX0609-06-01-04" not in display_facts
+    for rule_id in ("LX0609-06-01-05", "LX0609-06-03-03", "LX0609-06-03-04"):
         assert display_facts[rule_id]["verification_kind"] == (
             "exam_lab_requirement_checked"
         )
@@ -5180,9 +5182,9 @@ async def test_six_ct_mri_events_keep_main_facts_when_bounded_record_checks_have
         decision_rule_ids=("LX0609-06-01-04", "LX0609-06-01-05"),
     )
 
-    # U1 / CHG-A04（MEDQC-611 确认口径）：06-01-04 结果核验替身未作答时不再粗暴覆写主 LLM 事实，保留 satisfied。
+    # 06-01-04 结果核验替身未作答：主抽取未经核实，保留未决；06-01-05 主事实保留（用户口径 2026-11-08 / R2 P0-01）。
     assert [item.qc_direction.value for item in result.decisions] == [
-        "satisfied",
+        "unknown",
         "satisfied",
     ]
     assert result.llm_call_count == 2  # 主抽取 1 次、结果核验 1 次（按输出量一批装下）；替身未作答，专项未核实。
@@ -5199,9 +5201,9 @@ async def test_six_ct_mri_events_keep_main_facts_when_bounded_record_checks_have
             item["event_position"]
             for item in display_facts[rule_id]["event_results"]
         ] == [1, 2, 3, 4, 5, 6]
-        # U1 / CHG-A04（MEDQC-611 确认口径）：06-01-04 专项未作答时保留主 LLM 结论（compliant）。
+        # 06-01-04 逐事件专项均未核实，保留资料不足；06-01-05 主事实保留。
         assert all(
-            item["event_status"] == "compliant"
+            item["event_status"] == ("data_gap" if rule_id == "LX0609-06-01-04" else "compliant")
             for item in display_facts[rule_id]["event_results"]
         )
 
@@ -6784,9 +6786,9 @@ async def test_multi_event_unordered_model_facts_are_projected_in_ascending_orde
             for item in display_facts[rule_id]["event_results"]
         ] == [1, 2, 3, 4]
     # 顺序归一化后事实合同必须通过：不得被改写成 technical_error 并丢弃事实。
-    # U1 / CHG-A04（MEDQC-611 确认口径）：06-01-04 专项替身未作答时不覆写主 LLM 结论，保持 compliant。
+    # 06-01-04 专项替身未作答，保留资料不足（用户口径 2026-11-08 / R2 P0-01）。
     assert {item["rule_id"]: item["status"] for item in canonical} == {
-        "LX0609-06-01-04": "compliant", "LX0609-06-01-05": "compliant",
+        "LX0609-06-01-04": "data_gap", "LX0609-06-01-05": "compliant",
     }
     assert all("customer_display_facts" in item for item in canonical)
 
