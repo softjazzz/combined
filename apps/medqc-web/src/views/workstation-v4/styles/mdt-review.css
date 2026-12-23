@@ -635,9 +635,9 @@
   }
 }
 
-/* AI 医生工作台 V1.5 临床病历纸嵌入式样式（对齐出院工作台 v2） */
+/* AI 医生工作台 V1.5 临床病历纸嵌入式样式（对齐出院工作台 v2 与 --mq-* Token） */
 .review-page {
-  background: #f2f3f5;
+  background: var(--mq-bg-page);
 }
 .review-page--embedded {
   height: 100%;
@@ -646,7 +646,7 @@
   display: flex;
   flex-direction: column;
   min-height: 0;
-  background: #f2f3f5;
+  background: var(--mq-bg-page);
 }
 .embedded-paper-bar {
   height: 44px;
@@ -656,8 +656,8 @@
   justify-content: space-between;
   gap: 10px;
   padding: 0 20px;
-  background: #f2f3f5;
-  border-bottom: 1px solid rgba(17, 24, 39, 0.06);
+  background: var(--mq-bg-page);
+  border-bottom: 1px solid var(--mq-border);
 }
 .embedded-paper-bar__left,
 .embedded-paper-bar__right {
@@ -670,8 +670,8 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 12px;
-  color: #4a5260;
+  font-size: var(--mq-font-12);
+  color: var(--mq-text-secondary);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -680,61 +680,63 @@
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: #15803d;
+  background: var(--mq-success-text);
   flex-shrink: 0;
 }
 .embedded-save-dot.is-dirty::before {
-  background: #f59e0b;
+  background: var(--mq-warning-text);
 }
 .embedded-save-dot.is-locked::before {
-  background: #0a6cff;
+  background: var(--mq-brand-600);
 }
 .embedded-ver-select {
   height: 26px;
   padding: 0 8px;
-  border: 1px solid rgba(17, 24, 39, 0.14);
-  border-radius: 6px;
-  background: #ffffff;
-  color: #1b1f24;
-  font-size: 12px;
+  border: 1px solid var(--mq-border-strong);
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-bg-surface);
+  color: var(--mq-text-primary);
+  font-size: var(--mq-font-12);
 }
 .embedded-bar-btn {
   height: 28px;
   padding: 0 10px;
-  border: 0;
-  border-radius: 6px;
-  background: #ffffff;
-  color: #1b1f24;
-  font-size: 12px;
+  border: 1px solid var(--mq-border-strong);
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-bg-surface);
+  color: var(--mq-text-primary);
+  font-size: var(--mq-font-12);
   font-weight: 500;
-  box-shadow: 0 0 0 1px rgba(17, 24, 39, 0.14);
   cursor: pointer;
   white-space: nowrap;
 }
 .embedded-bar-btn:hover:not(:disabled) {
-  box-shadow: 0 0 0 1px #8a93a1;
+  border-color: var(--mq-brand-200);
+  color: var(--mq-brand-700);
 }
 .embedded-bar-btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
 }
 .embedded-bar-btn--primary {
-  background: #0a6cff;
-  color: #ffffff;
-  box-shadow: none;
+  background: var(--mq-brand-600);
+  border-color: var(--mq-brand-600);
+  color: var(--mq-text-inverse);
 }
 .embedded-bar-btn--primary:hover:not(:disabled) {
-  background: #085fe0;
+  background: var(--mq-brand-700);
+  border-color: var(--mq-brand-700);
+  color: var(--mq-text-inverse);
 }
 .embedded-feedback-strip {
   padding: 6px 20px;
-  font-size: 12px;
-  color: #15803d;
-  background: #eefaf2;
-  border-bottom: 1px solid rgba(21, 128, 61, 0.15);
+  font-size: var(--mq-font-12);
+  color: var(--mq-success-text);
+  background: var(--mq-success-bg);
+  border-bottom: 1px solid var(--mq-border);
 }
 .embedded-feedback-strip strong {
-  color: #c8202f;
+  color: var(--mq-danger-text);
 }
 .review-layout--embedded {
   flex: 1;
@@ -756,8 +758,8 @@
   max-width: 780px;
   margin: 0 auto 10px;
   text-align: center;
-  font-size: 12px;
-  color: #8a93a1;
+  font-size: var(--mq-font-12);
+  color: var(--mq-text-tertiary);
 }
 @media (max-width: 1360px) {
   .review-layout--embedded {

@@ -94,6 +94,7 @@ class PreparedCase(BaseModel):
     legacy_source_content_hash: str = Field(default="", exclude=True)
     availability: dict[str, Availability]
     source_coverage: list[SourceCoverageItem] = Field(default_factory=list)
+    lab_trends: dict | None = None
     estimated_counts: PlanCounts
     consultation_requests: list[ConsultationRequest] = Field(default_factory=list)
     prefill_reason: str

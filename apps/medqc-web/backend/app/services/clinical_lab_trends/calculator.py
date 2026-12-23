@@ -579,11 +579,16 @@ def build_lab_trends(
             )
         )
 
-    # 按（项目归一ID, 标本, 单位）严格分组
-    grouped: dict[tuple[str, str, str], list[_ParsedPoint]] = defaultdict(list)
+    # 按（项目归一ID, 标本, 单位）严格分组；标本来源冲突的检验单绝不跨单合并成趋势
+    grouped: dict[tuple[str, str, str, str], list[_ParsedPoint]] = defaultdict(list)
     by_canonical: dict[str, list[_ParsedPoint]] = defaultdict(list)
     for pt in parsed_points:
-        key = (pt.item.canonical_id, pt.specimen, pt.unit)
+        conflict_scope = (
+            pt.test_id or pt.document_id or f"conflict-{pt.time_str}-{pt.value_raw}"
+            if pt.specimen == _CONFLICT_SPECIMEN
+            else ""
+        )
+        key = (pt.item.canonical_id, pt.specimen, pt.unit, conflict_scope)
         grouped[key].append(pt)
         by_canonical[pt.item.canonical_id].append(pt)
 
@@ -606,7 +611,7 @@ def build_lab_trends(
             )
 
     all_items: list[dict[str, Any]] = []
-    for (canonical_id, specimen, unit), raw_pts in grouped.items():
+    for (canonical_id, specimen, unit, conflict_scope), raw_pts in grouped.items():
         pts, same_time_conflict = _resolve_version_conflicts(raw_pts)
         if not pts:
             continue
@@ -614,14 +619,15 @@ def build_lab_trends(
         last_pt = pts[-1]
         point_count = len(pts)
         canonical_name = first_pt.item.canonical_name
+        is_specimen_conflict = specimen == _CONFLICT_SPECIMEN
 
         raw_names = list(dict.fromkeys(p.raw_name for p in pts if p.raw_name))
         source_document_ids = list(dict.fromkeys(p.document_id for p in pts if p.document_id))
         is_abnormal_series = any(p.is_abnormal for p in pts)
 
         warnings: list[str] = []
-        if specimen == _CONFLICT_SPECIMEN:
-            warnings.append("同检验单主从标本存在冲突，已按“来源冲突（待核）”独立归组，未合并至单一标本趋势")
+        if is_specimen_conflict:
+            warnings.append("同检验单主从标本存在冲突，已隔离为“来源冲突（待核）”且仅展示原值，禁止计算趋势涨跌与临床方向")
         # 参考区间变化检测
         ref_sigs: list[tuple[str, str]] = []
         seen_ref_sigs: set[str] = set()
@@ -638,7 +644,7 @@ def build_lab_trends(
         if same_time_conflict:
             warnings.append("同一时间点存在无版本区分的冲突结果，已保留原值且不计算涨跌比例")
 
-        if point_count >= 2:
+        if not is_specimen_conflict and point_count >= 2:
             if first_pt.value_kind == "inequality" or last_pt.value_kind == "inequality":
                 warnings.append("结果含不等号，严禁计算倍数或百分比，仅展示原值")
             elif first_pt.value_num is None or last_pt.value_num is None:
@@ -646,25 +652,32 @@ def build_lab_trends(
             elif first_pt.value_num == 0:
                 warnings.append("基数前值为0，严禁计算倍数或百分比，仅展示原值")
 
-        # 仅当首尾同时存在且无未解冲突时才按首尾计算变化
-        numeric_change = format_numeric_change(
-            first_pt.value_raw,
-            last_pt.value_raw,
-            first_pt.value_num,
-            last_pt.value_num,
-            unit,
-            point_count=point_count,
-            first_kind=first_pt.value_kind,
-            last_kind=last_pt.value_kind,
-            has_same_time_conflict=same_time_conflict and len({p.dt for p in pts}) == 1,
-        )
-        reference_shift = format_reference_shift(first_pt.status, last_pt.status, point_count=point_count)
-        clinical_direction = _determine_clinical_direction(
-            first_pt,
-            last_pt,
-            point_count=point_count,
-            has_same_time_conflict=same_time_conflict and len({p.dt for p in pts}) == 1,
-        )
+        if is_specimen_conflict:
+            # 标本冲突严禁计算涨跌比例、倍数、临床方向或可插入趋势文本，仅展示原值与冲突状态
+            raw_vals = list(dict.fromkeys(f"{p.value_raw} {unit}".strip() for p in pts))
+            numeric_change = "；".join(raw_vals)
+            reference_shift = "来源冲突（待核）"
+            clinical_direction = "仅展示原值"
+        else:
+            # 仅当首尾同时存在且无未解冲突时才按首尾计算变化
+            numeric_change = format_numeric_change(
+                first_pt.value_raw,
+                last_pt.value_raw,
+                first_pt.value_num,
+                last_pt.value_num,
+                unit,
+                point_count=point_count,
+                first_kind=first_pt.value_kind,
+                last_kind=last_pt.value_kind,
+                has_same_time_conflict=same_time_conflict and len({p.dt for p in pts}) == 1,
+            )
+            reference_shift = format_reference_shift(first_pt.status, last_pt.status, point_count=point_count)
+            clinical_direction = _determine_clinical_direction(
+                first_pt,
+                last_pt,
+                point_count=point_count,
+                has_same_time_conflict=same_time_conflict and len({p.dt for p in pts}) == 1,
+            )
 
         serialized_points = [
             {
@@ -683,7 +696,11 @@ def build_lab_trends(
             for p in pts
         ]
 
-        trend_key = f"{canonical_id}|{specimen or 'UNSPECIFIED'}|{unit or 'UNITLESS'}"
+        trend_key = (
+            f"{canonical_id}|{specimen or 'UNSPECIFIED'}|{unit or 'UNITLESS'}|{conflict_scope}"
+            if conflict_scope
+            else f"{canonical_id}|{specimen or 'UNSPECIFIED'}|{unit or 'UNITLESS'}"
+        )
         item_obj: dict[str, Any] = {
             "trend_key": trend_key,
             "canonical_id": canonical_id,
@@ -704,7 +721,7 @@ def build_lab_trends(
             "_sort_is_core": first_pt.item.is_core,
             "_sort_latest_ts": last_pt.dt.timestamp(),
         }
-        item_obj["insert_text"] = format_trend_insertion(item_obj)
+        item_obj["insert_text"] = "" if is_specimen_conflict else format_trend_insertion(item_obj)
         all_items.append(item_obj)
 
     all_items.sort(

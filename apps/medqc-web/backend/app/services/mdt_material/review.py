@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from ...schemas.mdt_material import GenerateRequest
 from .. import doctor_case_scope
 from ..case_material_snapshot import fingerprint
-from . import context, review_blocks, review_evidence
+from . import clues, context, review_blocks, review_evidence
 from .access import history_only, reauthorize, review_enabled
 from .handoff import attending, grants
 from .length import blocks
@@ -221,6 +221,22 @@ class ReviewService:
         elif draft and not (self.director or attending(row["institute_id"], self.actor)):
             reasons.append("未核定签署资格，请由本院获授权的主治及以上医师或科主任签署。")
         editable = full_access and draft and not pending and not outdated
+        display_content = _display_content(row) if full_access else row["content_json"]
+        admission_for_trends = (
+            ctx.snapshot.admission_time
+            if ctx is not None
+            else (display_content.get("patient_info") or {}).get("admission_time")
+        )
+        draft_lab_trends = clues.build_mdt_lab_trends(
+            display_content.get("labs") or [],
+            admission_time=admission_for_trends,
+            cutoff_time=row["cutoff_time"],
+        )
+        draft_source_coverage = (
+            [item.model_dump(mode="json") for item in ctx.prepared.source_coverage]
+            if ctx is not None
+            else []
+        )
         return {
             **{
                 k: row[k]
@@ -235,7 +251,9 @@ class ReviewService:
                 )
             },
             **{k: inputs.get(k) for k in ("scene", "length", "anchor")},
-            "content_json": _display_content(row) if full_access else row["content_json"],
+            "content_json": display_content,
+            "lab_trends": draft_lab_trends,
+            "source_coverage": draft_source_coverage,
             "rule_details": [] if self.history_only or grant == "view" else review_evidence.rule_details(row),
             "history_only": self.history_only,
             "stats_json": stats,

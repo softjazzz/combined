@@ -208,8 +208,8 @@ const shortDeadline = computed(() => {
   color: #0a6cff;
 }
 .v2-doc__st.amber {
-  background: #fff7e8;
-  color: #b45309;
+  background: var(--mq-warning-bg);
+  color: var(--mq-warning-text);
 }
 .v2-doc.is-planned {
   color: #b9c0cb;

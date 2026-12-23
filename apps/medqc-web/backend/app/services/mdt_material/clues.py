@@ -14,6 +14,7 @@ from ...schemas.mdt_material import (
     SourceCoverageItem,
 )
 from ..case_material_snapshot import fingerprint
+from ..clinical_lab_trends import build_lab_trends
 from .privacy import has_private_marker, preflight_document
 from .snapshot import Snapshot, parse_time
 from .sources import SourceSet
@@ -166,9 +167,52 @@ def _max_dt(items: list[dict], key: str):
     return max(times) if times else None
 
 
+def build_mdt_lab_trends(
+    labs: list[dict],
+    *,
+    admission_time=None,
+    cutoff_time=None,
+) -> dict:
+    """仅基于已裁剪到 MDT 合法截止时点内的检验记录计算趋势，严禁混入截止后记录。"""
+    cutoff_dt = parse_time(cutoff_time) if cutoff_time is not None else None
+    admitted_dt = parse_time(admission_time) if admission_time is not None else None
+    flat_rows: list[dict] = []
+    for idx, row in enumerate(labs or ()):
+        if not isinstance(row, dict):
+            continue
+        raw_time = row.get("report_time") or row.get("available_at")
+        row_dt = parse_time(raw_time)
+        if cutoff_dt is not None and (row_dt is None or row_dt > cutoff_dt):
+            continue
+        if admitted_dt is not None and row_dt is not None and row_dt < admitted_dt:
+            continue
+        is_conflict = row.get("specimen_status") == "conflict"
+        specimen = "来源冲突（待核）" if is_conflict else str(row.get("specimen") or "").strip()
+        time_iso = row_dt.isoformat() if row_dt is not None else str(raw_time or "")
+        doc_id = str(row.get("fact_id") or row.get("document_id") or f"mdt-lab-{idx}")
+        flat_rows.append(
+            {
+                "doc_type": "labtest_item_report",
+                "document_id": doc_id,
+                "source_title": "检验报告",
+                "item_name": str(row.get("item_name") or "").strip(),
+                "item_code": str(row.get("item_code") or "").strip(),
+                "value": str(row.get("value") or "").strip(),
+                "unit": str(row.get("unit") or "").strip(),
+                "specimen": specimen,
+                "record_time": time_iso,
+                "reference_range": str(row.get("reference_range") or "").strip(),
+                "abnormal_indicator": str(row.get("abnormal_indicator") or "").strip(),
+                "test_id": str(row.get("test_id") or doc_id),
+            }
+        )
+    admitted_str = admitted_dt.isoformat() if admitted_dt is not None else None
+    return build_lab_trends(flat_rows, admitted_at=admitted_str)
+
+
 def _build_source_coverage(snap: Snapshot, sources: SourceSet) -> list[SourceCoverageItem]:
     """按 7 态覆盖契约诚实输出 8 类 MDT 临床材料来源状态，不将缺表或未查到混淆为齐全。"""
-    missing = set(sources.missing_tables or ())
+    missing = set(sources.missing_tables or ()) | set(getattr(sources, "missing_optional_tables", ()) or ())
     avail = sources.availability or {}
     docs = list(snap.documents or ())
 
@@ -186,7 +230,7 @@ def _build_source_coverage(snap: Snapshot, sources: SourceSet) -> list[SourceCov
 
     items: list[SourceCoverageItem] = []
 
-    # 1. 入院记录 / 首次病程
+    # 1. 入院记录 / 首次病程（不因其他类型文书存在而臆断本来源已确认无记录）
     if admission_docs:
         items.append(
             _coverage_item(
@@ -203,8 +247,8 @@ def _build_source_coverage(snap: Snapshot, sources: SourceSet) -> list[SourceCov
             _coverage_item(
                 "admission_record",
                 "入院记录/首次病程",
-                "empty_confirmed" if docs else "unknown_coverage",
-                basis="截止时点前未见入院记录或首次病程" if docs else "当前范围未读取到任何病历文书",
+                "unknown_coverage",
+                basis="截止时点前未见入院记录或首次病程，当前文书投影无法单独确认该表完整性",
             )
         )
 
@@ -225,8 +269,8 @@ def _build_source_coverage(snap: Snapshot, sources: SourceSet) -> list[SourceCov
             _coverage_item(
                 "course_records",
                 "病程与查房记录",
-                "empty_confirmed" if docs else "unknown_coverage",
-                basis="截止时点前未见病程记录" if docs else "当前范围未读取到任何病历文书",
+                "unknown_coverage",
+                basis="截止时点前未见病程记录，当前文书投影无法单独确认该表完整性",
             )
         )
 
@@ -386,7 +430,7 @@ def _build_source_coverage(snap: Snapshot, sources: SourceSet) -> list[SourceCov
             _coverage_item("drug_orders", "在用长期医嘱", "unknown_coverage", basis="长期医嘱来源状态未知")
         )
 
-    # 8. 既往会诊记录
+    # 8. 既往会诊记录（不因其他文书存在而推断会诊表已确认无记录）
     if consult_docs:
         items.append(
             _coverage_item(
@@ -403,8 +447,8 @@ def _build_source_coverage(snap: Snapshot, sources: SourceSet) -> list[SourceCov
             _coverage_item(
                 "consultations",
                 "既往会诊记录",
-                "empty_confirmed" if docs else "unknown_coverage",
-                basis="截止时点前未见既往会诊记录" if docs else "当前范围未读取到任何病历文书",
+                "unknown_coverage",
+                basis="截止时点前未见既往会诊记录，当前文书投影无法单独确认会诊覆盖完整性",
             )
         )
 
@@ -575,6 +619,11 @@ def prepare_case(
         legacy_source_content_hash=legacy_digest,
         availability=sources.availability,
         source_coverage=_build_source_coverage(snap, sources),
+        lab_trends=build_mdt_lab_trends(
+            sources.labs,
+            admission_time=snap.admission_time,
+            cutoff_time=snap.cutoff_time,
+        ),
         estimated_counts=PlanCounts(
             intensive_docs=intensive,
             light_docs=len(snap.documents) - intensive,
