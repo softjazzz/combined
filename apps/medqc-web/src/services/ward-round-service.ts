@@ -3,6 +3,7 @@ import {
   WARD_ROUND_FOCUS_TIMEOUT_MS,
 } from '@/config/requestTimeouts'
 import { apiClient, type ApiRequestConfig } from '@/services/apiService'
+import type { LabTrendsResult, MaterialCoverage } from '@/services/discharge-records'
 import { normalizeApiSuccess } from '@/utils/api-envelope'
 
 export type RoundWindow = 'round' | '24' | '48' | '72'
@@ -60,6 +61,34 @@ export interface RoundReview {
   availability?: { reports: number; notes: number; orders: number; plans: number; history: number }
 }
 
+export interface RoundStatusSummary {
+  mode: 'live' | 'discharged' | 'replay'
+  critical_count: number
+  change_count: number
+  task_count: number
+}
+
+export interface RoundDiagnosesSummary {
+  admission_dx: string
+  discharge_dx: string
+  discharge_dx_locked: boolean
+  admission_dx_count: number
+  discharge_dx_count: number
+  discharge_dx_hidden_for_replay?: boolean
+  mode?: 'live' | 'discharged' | 'replay'
+}
+
+export interface WardRoundWorkstationStatus {
+  caseKey: string
+  loaded: boolean
+  mode?: 'live' | 'discharged' | 'replay'
+  badge: { label: string; tone: 'red' | 'green' | 'blue' | 'neutral' } | null
+  refreshing: boolean
+  coverage: MaterialCoverage | null
+  labTrends: LabTrendsResult | null
+  diagnoses: RoundDiagnosesSummary | null
+}
+
 export interface RoundBrief {
   review?: RoundReview
   mode: 'live' | 'discharged' | 'replay'
@@ -75,6 +104,10 @@ export interface RoundBrief {
   history?: RoundFact[]
   reminders: string[]
   gaps: string[]
+  status_summary?: RoundStatusSummary
+  lab_trends?: LabTrendsResult
+  material_coverage?: MaterialCoverage
+  diagnoses?: RoundDiagnosesSummary
 }
 
 export interface RoundFocus {
@@ -113,8 +146,11 @@ export interface RoundAiProblem {
 }
 
 export interface RoundAiLabTrend {
+  trend_key?: string
   name: string
+  canonical_name?: string
   specimen?: string
+  specimen_status?: string
   previous: string
   current: string
   delta: string
@@ -123,6 +159,18 @@ export interface RoundAiLabTrend {
   reference?: string
   time: string
   document_id: string
+  comparison_basis?: 'previous_to_latest' | 'course'
+  is_comparable?: boolean
+  comparability_blocked_reason?: string
+  numeric_change?: string
+  reference_shift?: string
+  clinical_direction?: string
+  point_count?: number
+  course_numeric_change?: string
+  course_reference_shift?: string
+  course_clinical_direction?: string
+  is_abnormal_series?: boolean
+  warnings?: string[]
 }
 
 export interface RoundAiChange {

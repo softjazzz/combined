@@ -740,3 +740,64 @@ class TestNegationGuardAndModuleConsistency:
         assert lym["reference_shift"] == "持续偏低(L)"
         assert lym["clinical_direction"] == "加重"
 
+    def test_specimen_conflict_isolated_and_multiple_conflicts_never_compute_trend(self):
+        """主从标本冲突独立归入“来源冲突（待核）”，且多条冲突记录之间绝不互相计算涨跌比例或改善加重。"""
+        docs = [
+            {"document_id": "m1", "document_type": "labtest_master", "raw": {"test_id": "T1", "specimen_name": "血清"}},
+            {"document_id": "m2", "document_type": "labtest_master", "raw": {"test_id": "T2", "specimen_name": "尿液"}},
+            {"document_id": "m3", "document_type": "labtest_master", "raw": {"test_id": "T3", "specimen_name": "尿液"}},
+            _wrapped_lab("k1", "钾", "3.1", unit="mmol/L", specimen="血清", report_time="2026-03-01 08:00:00", reference_range="3.5-5.5", abnormal_indicator="L", extra={"test_id": "T1"}),
+            _wrapped_lab("k2", "钾", "4.8", unit="mmol/L", specimen="血清", report_time="2026-03-02 08:00:00", reference_range="3.5-5.5", abnormal_indicator="N", extra={"test_id": "T2"}),
+            _wrapped_lab("k3", "钾", "5.9", unit="mmol/L", specimen="血清", report_time="2026-03-03 08:00:00", reference_range="3.5-5.5", abnormal_indicator="H", extra={"test_id": "T3"}),
+        ]
+        res = build_lab_trends(docs)
+        by_spec = {item["specimen"]: item for item in res["items"]}
+        assert "血清" in by_spec and by_spec["血清"]["point_count"] == 1
+        conflict = by_spec["来源冲突（待核）"]
+        assert conflict["specimen_status"] == "conflict"
+        assert conflict["point_count"] == 2
+        assert conflict["is_comparable"] is False
+        assert conflict["comparability_blocked_reason"] == "specimen_conflict"
+        assert conflict["clinical_direction"] == "仅展示原值"
+        assert "%" not in conflict["numeric_change"]
+        assert conflict["latest_comparison"]["is_comparable"] is False
+        assert conflict["latest_comparison"]["delta"] == ""
+        assert "%" not in conflict["latest_comparison"]["numeric_change"]
+
+        # 三方模块（出院记录/MDT/查房要点）对冲突数据口径完全一致
+        comp = compare_trends_for_modules(docs)
+        assert comp["consistent"] is True
+
+    def test_missing_specimen_and_unit_never_computes_trend(self):
+        """同时缺少标本和单位时不具备可比条件，仅保留原值，严禁生成涨跌百分比或加重结论。"""
+        docs = [
+            _wrapped_lab("u1", "血红蛋白", "90", unit="", specimen="", report_time="2026-03-01 08:00:00", abnormal_indicator="L"),
+            _wrapped_lab("u2", "血红蛋白", "78", unit="", specimen="", report_time="2026-03-02 08:00:00", abnormal_indicator="L"),
+        ]
+        res = build_lab_trends(docs)
+        item = res["items"][0]
+        assert item["is_comparable"] is False
+        assert item["comparability_blocked_reason"] == "missing_comparability"
+        assert item["clinical_direction"] == "仅展示原值"
+        assert "%" not in item["numeric_change"]
+        assert item["latest_comparison"]["delta"] == ""
+        assert item["latest_comparison"]["clinical_direction"] == "仅展示原值"
+
+    def test_three_point_series_exposes_consistent_latest_and_course_comparisons(self):
+        """90 -> 140 -> 125 三点序列：全程变化 90->125 与最近较前变化 140->125 分别按同一比较对一致输出。"""
+        docs = [
+            _wrapped_lab("p1", "血红蛋白", "90", unit="g/L", specimen="全血", report_time="2026-03-01 08:00:00", reference_range="110-150", abnormal_indicator="L"),
+            _wrapped_lab("p2", "血红蛋白", "140", unit="g/L", specimen="全血", report_time="2026-03-02 08:00:00", reference_range="110-150", abnormal_indicator="N"),
+            _wrapped_lab("p3", "血红蛋白", "125", unit="g/L", specimen="全血", report_time="2026-03-03 08:00:00", reference_range="110-150", abnormal_indicator="N"),
+        ]
+        item = build_lab_trends(docs)["items"][0]
+        assert item["numeric_change"].startswith("90 -> 125 g/L")
+        assert item["clinical_direction"] == "回升至正常"
+        latest = item["latest_comparison"]
+        assert latest["is_comparable"] is True
+        assert latest["previous"] == "140" and latest["current"] == "125"
+        assert latest["delta"] == "-15"
+        assert "140 -> 125 g/L (-15 g/L" in latest["numeric_change"]
+        assert latest["reference_shift"] == "正常 -> 正常"
+        assert latest["clinical_direction"] == "稳定"
+

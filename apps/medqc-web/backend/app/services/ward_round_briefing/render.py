@@ -181,6 +181,8 @@ def render_review(review: ReviewBundle) -> Row:
 
 def render_brief(ctx: BriefContext) -> Row:
     """GET /ward-round 单一展示投影：不包含内部对象与身份材料。"""
+    critical_count = sum(1 for f in ctx.facts if f.is_critical)
+    change_count = sum(1 for f in ctx.facts if not f.is_critical)
     data: Row = {
         "mode": ctx.mode,
         "start": stamp(ctx.start),
@@ -196,7 +198,19 @@ def render_brief(ctx: BriefContext) -> Row:
         "review": render_review(ctx.review),
         "reminders": list(ctx.reminders),
         "gaps": list(ctx.gaps),
+        "status_summary": {
+            "mode": ctx.mode,
+            "critical_count": critical_count,
+            "change_count": change_count,
+            "task_count": len(ctx.tasks),
+        },
     }
+    if ctx.lab_trends:
+        data["lab_trends"] = dict(ctx.lab_trends)
+    if ctx.material_coverage:
+        data["material_coverage"] = dict(ctx.material_coverage)
+    if ctx.diagnoses:
+        data["diagnoses"] = dict(ctx.diagnoses)
     if ctx.replay_conflicts:
         data["replay_conflicts"] = [dict(c) for c in ctx.replay_conflicts]
     return data

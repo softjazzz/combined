@@ -10,17 +10,21 @@
     </div>
 
     <div class="facts-rail__body">
-      <!-- 1. 出院诊断概览 -->
-      <section class="facts-blk">
+      <!-- 1. 诊断概览（查房模式不渲染无效出院定位按钮，按时点诚实展示入院/出院诊断） -->
+      <section
+        class="facts-blk"
+        data-testid="facts-diagnoses-section"
+      >
         <h4>
           <span>出院诊断</span>
           <span class="facts-blk__r">
-            <span class="facts-tag">{{ dischargeDxLocked ? '诊断登记 · 已锁定' : '草稿待核定' }}</span>
+            <span class="facts-tag">{{ dischargeDxLocked ? '诊断登记 · 已锁定' : (mode === 'ward-round' ? '当前参考' : '草稿待核定') }}</span>
           </span>
         </h4>
         <ol
           v-if="dischargeDxList.length"
           class="facts-dxl"
+          data-testid="facts-discharge-dx-list"
         >
           <li
             v-for="(item, idx) in visibleDischargeDx"
@@ -32,11 +36,47 @@
         <p
           v-else
           class="facts-empty"
+          data-testid="facts-discharge-dx-empty"
         >
-          尚未获取结构化出院诊断
+          {{ dischargeDxEmptyText }}
         </p>
+        <template v-if="mode === 'ward-round'">
+          <button
+            v-if="dischargeDxList.length > 4"
+            type="button"
+            class="facts-link"
+            @click="expandDischargeDx = !expandDischargeDx"
+          >
+            {{ expandDischargeDx ? '收起出院诊断' : `展开其余 ${dischargeDxList.length - 4} 条出院诊断` }}
+          </button>
+          <div
+            v-if="admissionDxList.length"
+            class="facts-adm-dx"
+            data-testid="facts-admission-dx-list"
+          >
+            <div class="facts-adm-dx__head">
+              入院诊断（{{ admissionDxList.length }}）
+            </div>
+            <ol class="facts-dxl">
+              <li
+                v-for="(item, idx) in (expandAdmissionDx ? admissionDxList : admissionDxList.slice(0, 3))"
+                :key="`adm-${idx}-${item}`"
+              >
+                {{ item }}
+              </li>
+            </ol>
+            <button
+              v-if="admissionDxList.length > 3"
+              type="button"
+              class="facts-link"
+              @click="expandAdmissionDx = !expandAdmissionDx"
+            >
+              {{ expandAdmissionDx ? '收起入院诊断' : `展开其余 ${admissionDxList.length - 3} 条入院诊断` }}
+            </button>
+          </div>
+        </template>
         <button
-          v-if="dischargeDxList.length > 4 || admissionDxList.length > 0"
+          v-else-if="dischargeDxList.length > 4 || admissionDxList.length > 0"
           type="button"
           class="facts-link"
           @click="emit('locate-section', 'discharge_dx')"
@@ -46,7 +86,10 @@
           </template>
           入院诊断 {{ admissionDxList.length }} 条
         </button>
-        <div class="facts-sub">
+        <div
+          v-if="dischargeDxList.length || mode !== 'ward-round'"
+          class="facts-sub"
+        >
           主要诊断排第 1 位。如需修改原始诊断，请回 HIS 更正后重新读取。
         </div>
       </section>
@@ -226,8 +269,11 @@
         </p>
       </section>
 
-      <!-- 4. 医生补充事实 -->
-      <section class="facts-blk">
+      <!-- 4. 医生补充事实（出院记录起草专用；查房模式隐藏以避免无用占位） -->
+      <section
+        v-if="mode !== 'ward-round'"
+        class="facts-blk"
+      >
         <h4>
           <span>医生补充</span>
           <button
@@ -337,9 +383,11 @@ import {
 
 const props = withDefaults(
   defineProps<{
+    mode?: 'discharge' | 'ward-round'
     admissionDxText?: string
     dischargeDxText?: string
     dischargeDxLocked?: boolean
+    dischargeDxEmptyText?: string
     department?: string
     coverage?: MaterialCoverage | null
     loadingCoverage?: boolean
@@ -352,9 +400,11 @@ const props = withDefaults(
     canReview?: boolean
   }>(),
   {
+    mode: 'discharge',
     admissionDxText: '',
     dischargeDxText: '',
     dischargeDxLocked: false,
+    dischargeDxEmptyText: '尚未获取结构化出院诊断',
     department: '',
     coverage: null,
     loadingCoverage: false,
@@ -379,6 +429,8 @@ const emit = defineEmits<{
 }>()
 
 const hisSimNotice = ref('')
+const expandDischargeDx = ref(false)
+const expandAdmissionDx = ref(false)
 const addingSupplement = ref(false)
 const newCategory = ref<'doctor_confirmed_fact' | 'pending_intent'>('doctor_confirmed_fact')
 const newField = ref<ProseFieldKey>('advice')
@@ -406,7 +458,9 @@ function splitDiagnosisLines(raw?: string): string[] {
 
 const admissionDxList = computed(() => splitDiagnosisLines(props.admissionDxText))
 const dischargeDxList = computed(() => splitDiagnosisLines(props.dischargeDxText))
-const visibleDischargeDx = computed(() => dischargeDxList.value.slice(0, 4))
+const visibleDischargeDx = computed(() =>
+  expandDischargeDx.value ? dischargeDxList.value : dischargeDxList.value.slice(0, 4),
+)
 
 const shortRefreshedAt = computed(() => {
   const raw = (props.coverage?.refreshed_at || '').trim()
@@ -582,6 +636,17 @@ function removeSupplement(idx: number) {
 }
 .facts-dxl li:first-child {
   font-weight: 600;
+}
+.facts-adm-dx {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--mq-border);
+}
+.facts-adm-dx__head {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--mq-text-secondary);
+  margin-bottom: 4px;
 }
 .facts-link {
   border: 0;
