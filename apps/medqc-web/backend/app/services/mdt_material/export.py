@@ -242,9 +242,14 @@ def build_export_view(material: ReviewedMaterial, options: ExportOptions) -> Exp
             (("时间", "report_time"), ("检查项目", "exam_name"), ("报告结论", "conclusion")),
             (20, 24, 56),
         )
+        orders_title = (
+            "在用长期医嘱（截止时点原始记录）"
+            if body.get("orders_stop_info_available", True)
+            else "长期医嘱（截止前开立记录，源表未同步停嘱时间，是否仍在用待核）"
+        )
         orders = table(
             "orders",
-            "在用长期医嘱（截止时点原始记录）",
+            orders_title,
             (
                 ("开立时间", "prescribed_datetime"),
                 ("药品", "drug_name"),

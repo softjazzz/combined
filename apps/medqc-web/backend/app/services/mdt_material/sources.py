@@ -37,6 +37,7 @@ class SourceSet:
     stopped_orders: list[dict] = field(default_factory=list)
     diagnoses: list[dict] = field(default_factory=list)
     missing_optional_tables: tuple[str, ...] = ()
+    order_stop_info_available: bool = True
 
 
 _REG = "inpat_registration"
@@ -810,7 +811,14 @@ def load_sources(
         exams = [row for row in exams if row["report_time"] >= admission_time]
     latest = {}
     stopped = []
-    for row in tables[_ORDER] or []:
+    raw_order_rows = tables[_ORDER] or []
+    has_any_stop_signal = any(
+        any(_value(r, k) for k in (*_STOPS, "canceled_datetime"))
+        or _value(r, "order_status") in {"已停", "停止", "已停止", "停嘱", "已停嘱", "已结束", "已撤销"}
+        for r in raw_order_rows
+    )
+    order_stop_info_available = (not raw_order_rows) or has_any_stop_signal
+    for row in raw_order_rows:
         item = _order(row, cutoff_time)
         if item is not None and "stopped_at" in item:
             stopped.append(item)
@@ -841,4 +849,5 @@ def load_sources(
         sorted(stopped, key=_sort_key),
         diagnoses,
         missing_optional,
+        order_stop_info_available,
     )

@@ -320,6 +320,10 @@ const stoppedOrderRows = computed(() =>
   })),
 )
 
+const ordersStopInfoAvailable = computed(
+  () => (content.value as unknown as Record<string, unknown>).orders_stop_info_available !== false,
+)
+
 const rawConsultations = computed(() => content.value.raw_consultations || [])
 const surgeries = computed(() => content.value.surgeries || [])
 
@@ -1026,7 +1030,13 @@ function canCopySectionId(sectionId: string): boolean {
               @click="toggleRaw('orders')"
             >
               <strong>重要用药及原始医嘱</strong>
-              <span class="raw-group-meta">在用 {{ orderRows.length }} 条 · 已停 {{ stoppedOrderRows.length }} 条</span>
+              <span class="raw-group-meta">
+                {{
+                  ordersStopInfoAvailable
+                    ? `在用 ${orderRows.length} 条 · 已停 ${stoppedOrderRows.length} 条`
+                    : `已开立 ${orderRows.length} 条（缺停嘱同步，是否仍在用待核）`
+                }}
+              </span>
               <small>{{ expandedRaw.has('orders') ? '收起' : '展开查看' }}</small>
             </button>
             <div
@@ -1034,7 +1044,13 @@ function canCopySectionId(sectionId: string): boolean {
               class="raw-group-body"
             >
               <template v-if="orderRows.length">
-                <h4>在用长期医嘱（截止时点有效）</h4>
+                <h4>
+                  {{
+                    ordersStopInfoAvailable
+                      ? '在用长期医嘱（截止时点有效）'
+                      : '长期医嘱（截止前开立记录，源表未同步停嘱时间，是否仍在用待核）'
+                  }}
+                </h4>
                 <div class="table-scroll">
                   <table class="mq-table order-table">
                     <thead>
