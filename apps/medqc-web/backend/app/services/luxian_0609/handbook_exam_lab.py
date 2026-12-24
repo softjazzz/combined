@@ -337,8 +337,16 @@ def extract_exam_report_fact(
         )
         excluded = (has_excluded_status or has_cancel_time) and not has_conflict_non_excluded
     else:
-        # 培养检验等非 CT/MRI 路径严格保持原有口径。
-        excluded = bool(_EXCLUDED.search(" ".join(all_statuses))) or bool(clean(row.get("canceled_datetime")))
+        # 培养检验及直调台账路径同样严格区分“未撤销/未作废/未取消/未删除”与真实撤销/作废，
+        # 并且对“已执行 + canceled_datetime”等明确状态冲突不静默排除。
+        non_guard_statuses = tuple(
+            s for s in all_statuses if s not in _EXACT_NOT_EXCLUDED_GUARD_STATUSES
+        )
+        has_guard_status = any(s in _EXACT_NOT_EXCLUDED_GUARD_STATUSES for s in all_statuses)
+        excluded = (
+            bool(_EXCLUDED.search(" ".join(non_guard_statuses)))
+            or bool(clean(row.get("canceled_datetime")))
+        ) and not has_guard_status
     pending = any(s in _PENDING_REPORT_STATES for s in doc_statuses) or has_pending_body_clause(row)
     has_body = any(
         substantive_report_value(value)

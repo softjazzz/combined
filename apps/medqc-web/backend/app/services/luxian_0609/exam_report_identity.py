@@ -128,12 +128,19 @@ def report_status_blocks_release(row: Mapping[str, Any], *, imaging_report: bool
         and any(substantive_report_value(clean(row.get(key)))
                 for key in ("exam_conclusion", "exam_impression", "exam_result", "exam_findings"))
     )
+    from .exam_trigger_absence import classify_exam_report_status
+
+    # 与 #253 状态分类器一致：“未作废/未撤销”不视为已作废，但也绝不单独证明已审核；
+    # 仅当同记录经 classify_exam_report_status 确认为 formal_active（如兼具已审核/已发布且未作废）时，
+    # 放行该否定作废列；仅有“未作废”而无正式终审态时仍保持 release_blocked=True。
+    not_void_formal_report = classify_exam_report_status(row) == "formal_active"
     return any(
         state not in FINAL_REPORT_STATES
         and state != "正常"
         and not is_formal_audited_report_status(row, key=key, state=state)
         for key in DOCUMENT_STATUS_FIELDS
         if not (key == "document_status" and report_with_time)
+        if not (not_void_formal_report and key in {"report_status", "exam_result_status", "document_status", "record_status"})
         if (state := clean(row.get(key)).lower())
     )
 

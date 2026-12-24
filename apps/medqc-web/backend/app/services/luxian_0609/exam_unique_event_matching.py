@@ -4,13 +4,16 @@
 同时满足全部 8 项硬边界时才建立匹配：
   1. 同患者同住院（无院区/患者/就诊号坐标冲突）；
   2. 模态严格一致（CT vs MRI）；
-  3. 部位/侧别/范围医学语义一致（结构化确定性校验 + 可选受控语义等价回调/LLM）；
-  4. 平扫/增强及特殊扫描方式相符；
+  3. 部位/侧别/范围医学语义一致（区分具体器官与大范围解剖区域：不同器官硬阻断、大范围医嘱与局部器官报告硬阻断、
+     局部器官医嘱与包含大范围报告仅交受控 LLM 语义核验，绝不直接等价）；
+  4. 平扫/增强及 MRI 具体检查序列严格相符（保留 DWI/PWI/MRS/DTI/SWI/FLAIR/ASL/DCE/DKI 及未知序列差异，
+     严禁归并为统一 special；复合序列仅在证据确证包含目标序列且对比/血管模式一致时放行）；
   5. 时间顺序合理（正式报告时间 >= 开单时间，若有检查时间则 检查时间 >= 开单时间 且 报告时间 >= 检查时间；
      严禁使用 carried_datetime 作为实际检查完成时间）；
   6. 报告为正式有效报告且含实质结果/意见；
   7. 候选中双向严格 1 对 1 唯一（deg(order)==1 且 deg(report)==1）；
-  8. 无撤销/作废/复查/多候选/执行冲突及显式编号冲突。
+  8. 复用 #253 正式状态分类器（classify_exam_order_status / classify_exam_report_status），
+     严格区分已撤销与未撤销、已作废与未作废、未执行、草稿、未知与冲突状态。
 
 严禁：按总数量凑数、按最近时间强配、把开单当已做、把 carried_datetime 当实际检查完成时间。
 """
@@ -26,12 +29,16 @@ import unicodedata
 
 from .exam_order_linkage import scope_coordinates_conflict
 from .exam_report_identity import (
-    DOCUMENT_STATUS_FIELDS,
     REPORT_FIELDS,
     clean,
     conflicting_order_label,
     imaging_link_conflict,
     substantive_report_value,
+)
+from .exam_trigger_absence import (
+    classify_exam_order_status,
+    classify_exam_report_status,
+    has_valid_cancel_datetime,
 )
 from .llm_prompt_privacy import redact_luxian_0609_patient_privacy
 from .structured_output import structured_output_kwargs, supports_strict_json_schema
@@ -39,62 +46,166 @@ from .structured_output import structured_output_kwargs, supports_strict_json_sc
 
 _CT_PATTERN = re.compile(r"(?<![A-Za-z])CTA?(?![A-Za-z])|计算机断层", re.I)
 _MRI_PATTERN = re.compile(r"(?<![A-Za-z])MR[IAVP]?(?![A-Za-z])|磁共振|核磁", re.I)
-_CANCEL_OR_CONFLICT_STATUS = re.compile(
-    r"取消|撤销|作废|未执行|未实施|退检|退费|拒绝|未做|cancelled|canceled|void|revoked",
-    re.I,
-)
 _REPORT_NOT_DONE_BODY = re.compile(
-    r"(?:未行|未做|取消|撤销|退检|拒绝检查|未完成检查)",
+    r"(?<!未)(?:未行(?:检查|扫描)?|未做(?:检查|扫描)?|已取消(?:检查)?|已撤销(?:检查)?|退检|拒绝检查|未完成检查)",
     re.I,
 )
 _REEXAM_MARKER = re.compile(r"复查|复扫|再次(?:行)?(?:CT|MR|磁共振|检查)", re.I)
 
-_LEFT_PATTERN = re.compile(r"左侧|左(?=[肺胸上中下肢膝肩髋腕踝肘手足足踝足背眼眶耳肾肾上腺颞颌乳胸壁股骨胫骨腓骨肱骨尺骨桡骨锁骨肋骨])")
-_RIGHT_PATTERN = re.compile(r"右侧|右(?=[肺胸上中下肢膝肩髋腕踝肘手足足踝足背眼眶耳肾肾上腺颞颌乳胸壁股骨胫骨腓骨肱骨尺骨桡骨锁骨肋骨])")
+_LEFT_PATTERN = re.compile(
+    r"左侧|左(?=[肺胸上中下肢膝肩髋腕踝肘手足足踝足背眼眶耳肾肾上腺颞颌乳胸壁股骨胫骨腓骨肱骨尺骨桡骨锁骨肋骨])"
+)
+_RIGHT_PATTERN = re.compile(
+    r"右侧|右(?=[肺胸上中下肢膝肩髋腕踝肘手足足踝足背眼眶耳肾肾上腺颞颌乳胸壁股骨胫骨腓骨肱骨尺骨桡骨锁骨肋骨])"
+)
 _BILATERAL_PATTERN = re.compile(r"双侧|双(?=[肺膝肩髋腕踝肘手足眼眶耳肾肾上腺乳下肢上肢])")
 
+# ---- 检查方式 / MRI 具体序列识别（绝不合并为单一 special） ----
 _ENHANCED_PATTERN = re.compile(r"增强|强化|造影剂|动态增强|多期增强|三期增强")
 _PLAIN_PATTERN = re.compile(r"平扫|常规扫")
-_ANGIO_PATTERN = re.compile(r"(?<![A-Za-z])(?:CTA|MRA|MRV|CTV)(?![A-Za-z])|血管成像|血管造影|冠脉成像")
-_MRCP_PATTERN = re.compile(r"(?<![A-Za-z])MRCP(?![A-Za-z])|胰胆管水成像|胆道水成像", re.I)
-_DWI_PWI_MRS_PATTERN = re.compile(r"(?<![A-Za-z])(?:DWI|PWI|MRS|DTI|SWI)(?![A-Za-z])|弥散|灌注|波谱", re.I)
+_PROTOCOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("mrcp", re.compile(r"(?<![A-Za-z])MRCP(?![A-Za-z])|胰胆管水成像|胆道水成像", re.I)),
+    ("ctu", re.compile(r"(?<![A-Za-z])CTU(?![A-Za-z])|CT尿路(?:造影|成像)", re.I)),
+    ("mru", re.compile(r"(?<![A-Za-z])MRU(?![A-Za-z])|MR尿路(?:造影|成像)", re.I)),
+    ("cta", re.compile(r"(?<![A-Za-z])CTA(?![A-Za-z])", re.I)),
+    ("ctv", re.compile(r"(?<![A-Za-z])CTV(?![A-Za-z])", re.I)),
+    ("mra", re.compile(r"(?<![A-Za-z])MRA(?![A-Za-z])", re.I)),
+    ("mrv", re.compile(r"(?<![A-Za-z])MRV(?![A-Za-z])", re.I)),
+    ("angio_generic", re.compile(r"血管成像|血管造影|冠脉成像")),
+    ("dti", re.compile(r"(?<![A-Za-z])DTI(?![A-Za-z])|弥散张量|扩散张量", re.I)),
+    ("dki", re.compile(r"(?<![A-Za-z])DKI(?![A-Za-z])|扩散峰度|弥散峰度", re.I)),
+    ("dwi", re.compile(r"(?<![A-Za-z])DWI(?![A-Za-z])|弥散加权|扩散加权|(?<![张峰])弥散(?!张量|峰度)|(?<![张峰])扩散(?!张量|峰度)", re.I)),
+    ("pwi", re.compile(r"(?<![A-Za-z])PWI(?![A-Za-z])|灌注加权|灌注成像", re.I)),
+    ("mrs", re.compile(r"(?<![A-Za-z])MRS(?![A-Za-z])|磁共振波谱|波谱成像|波谱", re.I)),
+    ("swi", re.compile(r"(?<![A-Za-z])SWI(?![A-Za-z])|磁敏感加权|磁敏感", re.I)),
+    ("asl", re.compile(r"(?<![A-Za-z])ASL(?![A-Za-z])|动脉自旋标记", re.I)),
+    ("dce", re.compile(r"(?<![A-Za-z])DCE(?![A-Za-z])|动态对比增强", re.I)),
+    ("flair", re.compile(r"(?<![A-Za-z])FLAIR(?![A-Za-z])|液体衰减反转恢复", re.I)),
+    ("fmri", re.compile(r"(?<![A-Za-z])fMRI(?![A-Za-z])|功能磁共振", re.I)),
+)
+_KNOWN_SEQUENCE_ABBREVS = frozenset({
+    "CT", "CTA", "CTV", "CTU", "MR", "MRI", "MRA", "MRV", "MRU", "MRCP",
+    "DWI", "PWI", "MRS", "DTI", "SWI", "ASL", "DCE", "DKI", "FLAIR", "FMRI",
+    "T1", "T2", "T1W", "T2W", "T1WI", "T2WI", "PD", "PDW", "PDWI",
+    "2D", "3D", "HD", "HR", "HRCT", "LDCT", "PET", "DR", "CR", "US",
+})
+_UNKNOWN_MRI_SEQ_TOKEN = re.compile(r"(?<![A-Za-z0-9])([A-Z]{2,6})(?![A-Za-z0-9])")
 
-# 规范解剖部位同义词组（仅用于结构化确定性比对；未知部位不硬判冲突，可交受控语义回调）
-_REGION_GROUPS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("head_brain", re.compile(r"头颅|颅脑|脑部|头部|大脑|颅内|脑血管|脑干|鞍区|垂体")),
+# 必须严格一致的对比/血管/水成像协议集合（绝不跨类匹配或用平扫混同增强/血管成像）
+_STRICT_CONTRAST_VASCULAR_PROTOCOLS = frozenset({
+    "enhanced", "cta", "ctv", "mra", "mrv", "angio_generic", "mrcp", "ctu", "mru", "dce",
+})
+
+# ---- 解剖部位分层模型：严格区分大范围解剖区域与具体器官 ----
+# 1) 复合多器官简写展开（如“肝胆胰脾”拆解为具体器官集合）
+_COMPOSITE_ORGAN_EXPANSIONS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
+    (re.compile(r"肝胆胰脾"), ("liver", "gallbladder", "pancreas", "spleen")),
+    (re.compile(r"肝胆胰"), ("liver", "gallbladder", "pancreas")),
+    (re.compile(r"肝胆脾"), ("liver", "gallbladder", "spleen")),
+    (re.compile(r"肝胆(?!胰|脾)"), ("liver", "gallbladder")),
+    (re.compile(r"肝脾"), ("liver", "spleen")),
+    (re.compile(r"胆胰"), ("gallbladder", "pancreas")),
+    (re.compile(r"胰脾"), ("pancreas", "spleen")),
+)
+
+# 2) 具体器官与细分子部位（不同器官彼此互斥，绝不合并为同一代码）
+_SPECIFIC_ORGAN_GROUPS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    # 上腹部具体器官
+    ("liver", re.compile(r"肝脏|(?<![肝胆胰脾])肝(?!胆|脾|门静脉)")),
+    ("gallbladder", re.compile(r"胆囊|胆道(?!水成像)|胆管(?!水成像)")),
+    ("pancreas", re.compile(r"胰腺|(?<![肝胆])胰(?!胆管|脾)")),
+    ("spleen", re.compile(r"脾脏|(?<![肝胆胰])脾")),
+    # 泌尿系具体器官
+    ("adrenal", re.compile(r"肾上腺")),
+    ("kidney", re.compile(r"双肾|左肾|右肾|肾脏|(?<!双)(?<!左)(?<!右)肾(?!上腺)")),
+    ("ureter", re.compile(r"输尿管")),
+    ("bladder", re.compile(r"膀胱")),
+    # 盆腔具体器官
+    ("uterus_adnexa", re.compile(r"子宫|附件|卵巢")),
+    ("prostate", re.compile(r"前列腺")),
+    ("rectum", re.compile(r"直肠")),
+    # 颈部具体器官
+    ("thyroid", re.compile(r"甲状腺")),
+    ("larynx_pharynx", re.compile(r"喉部|咽喉|(?<!咽)喉")),
+    # 胸部细分子部位
+    ("mediastinum", re.compile(r"纵隔")),
+    ("rib", re.compile(r"肋骨")),
+    ("pleura", re.compile(r"胸膜")),
+    ("breast", re.compile(r"乳腺|乳房")),
+    # 头颅细分子部位
+    ("pituitary_sella", re.compile(r"垂体|鞍区")),
+    ("brainstem", re.compile(r"脑干")),
+    ("cerebral_vessels", re.compile(r"脑血管|颅内动脉|颅内血管")),
+    # 颌面细分子部位
+    ("parotid", re.compile(r"腮腺")),
+    ("mandible", re.compile(r"下颌")),
+    ("maxilla", re.compile(r"上颌")),
+    ("oral_cavity", re.compile(r"口腔")),
+    # 肢体具体骨骼
+    ("humerus", re.compile(r"肱骨")),
+    ("radius_ulna", re.compile(r"尺骨|桡骨|尺桡骨")),
+    ("femur", re.compile(r"股骨(?!头)")),
+    ("tibia_fibula", re.compile(r"胫骨|腓骨|胫腓骨")),
+)
+
+# 3) 解剖大区与独立标准部位（大区与下属具体器官严格分开编码）
+_MACRO_AND_STANDARD_REGION_GROUPS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("head_brain", re.compile(r"头颅|颅脑|脑部|头部|大脑|颅内(?!动脉|血管)")),
     ("sinus", re.compile(r"副鼻窦|鼻窦|鼻咽")),
     ("orbit", re.compile(r"眼眶|眼球|视神经")),
     ("temporal_ear", re.compile(r"颞骨|中耳|内耳|乳突")),
-    ("maxillofacial", re.compile(r"颌面|上颌|下颌|口腔|腮腺")),
-    ("neck", re.compile(r"颈部|甲状腺|喉部|咽喉")),
+    ("maxillofacial", re.compile(r"颌面")),
+    ("neck", re.compile(r"颈部")),
     ("cervical_spine", re.compile(r"颈椎")),
     ("thoracic_spine", re.compile(r"胸椎")),
     ("lumbar_spine", re.compile(r"腰椎|腰骶椎")),
     ("sacral_spine", re.compile(r"骶椎|骶尾椎|骶髂")),
-    ("chest", re.compile(r"胸部|肺部|双肺|左肺|右肺|纵隔|胸廓|胸膜|肋骨")),
+    ("chest", re.compile(r"胸部|肺部|双肺|左肺|右肺|胸廓")),
     ("coronary_heart", re.compile(r"心脏|冠脉|冠状动脉")),
     ("pulmonary_artery", re.compile(r"肺动脉")),
     ("aorta", re.compile(r"主动脉")),
-    ("upper_abdomen", re.compile(r"上腹(?:部)?|肝胆胰脾|肝脏|胆囊|胰腺|脾脏")),
+    ("upper_abdomen", re.compile(r"上腹(?:部)?")),
     ("lower_abdomen", re.compile(r"下腹(?:部)?")),
     ("full_abdomen", re.compile(r"全腹(?:部)?|中下腹(?:部)?|全消化道")),
     ("abdomen_generic", re.compile(r"(?<![上下全])腹(?:部|腔)")),
-    ("pelvis", re.compile(r"盆腔|骨盆|子宫|附件|前列腺|直肠")),
-    ("urinary", re.compile(r"泌尿系|双肾|左肾|右肾|肾脏|输尿管|膀胱|肾上腺|CTU|MRU")),
+    ("pelvis", re.compile(r"盆腔|骨盆")),
+    ("urinary_tract", re.compile(r"泌尿系|CTU|MRU")),
     ("shoulder", re.compile(r"肩关节|肩部|左肩|右肩")),
     ("elbow", re.compile(r"肘关节|肘部|左肘|右肘")),
     ("wrist_hand", re.compile(r"腕关节|腕部|手部|左手|右手|手腕")),
     ("hip", re.compile(r"髋关节|髋部|左髋|右髋|股骨头")),
     ("knee", re.compile(r"膝关节|膝部|左膝|右膝")),
     ("ankle_foot", re.compile(r"踝关节|踝部|足部|左足|右足|左踝|右踝|跟骨")),
-    ("upper_limb", re.compile(r"上肢|肱骨|尺骨|桡骨|前臂|上臂")),
-    ("lower_limb", re.compile(r"下肢|股骨(?!头)|胫骨|腓骨|大腿|小腿")),
+    ("upper_limb", re.compile(r"上肢|前臂|上臂")),
+    ("lower_limb", re.compile(r"下肢|大腿|小腿")),
 )
+
+# 大范围解剖区域与其下属具体器官/子区域包含关系：
+# - 大范围医嘱 vs 局部器官报告（如 上腹部 vs 胆囊）：报告范围不足，硬判 conflict；
+# - 局部器官医嘱 vs 包含大范围报告（如 肝脏 vs 上腹部）：绝不直接等价，返回 uncertain 仅允许受控 LLM 核验包含关系。
+_MACRO_CONTAINS_SUBS: Mapping[str, frozenset[str]] = {
+    "upper_abdomen": frozenset({"liver", "gallbladder", "pancreas", "spleen"}),
+    "full_abdomen": frozenset({"upper_abdomen", "lower_abdomen", "liver", "gallbladder", "pancreas", "spleen"}),
+    "abdomen_generic": frozenset({"upper_abdomen", "lower_abdomen", "full_abdomen", "liver", "gallbladder", "pancreas", "spleen"}),
+    "urinary_tract": frozenset({"kidney", "adrenal", "ureter", "bladder"}),
+    "pelvis": frozenset({"uterus_adnexa", "prostate", "rectum"}),
+    "neck": frozenset({"thyroid", "larynx_pharynx"}),
+    "chest": frozenset({"mediastinum", "rib", "pleura"}),
+    "head_brain": frozenset({"pituitary_sella", "brainstem", "cerebral_vessels"}),
+    "maxillofacial": frozenset({"parotid", "mandible", "maxilla", "oral_cavity"}),
+    "upper_limb": frozenset({"humerus", "radius_ulna"}),
+    "lower_limb": frozenset({"femur", "tibia_fibula"}),
+}
 
 _ORDER_TIME_FIELDS = ("prescribed_datetime", "order_time", "start_time", "planned_start_datetime")
 _REPORT_TIME_FIELDS = ("report_datetime", "report_time")
 _EXAM_TIME_FIELDS = ("exam_datetime", "exam_time", "performed_datetime")
-_NAME_FIELDS = ("exam_name", "order_name", "exam_item_name", "item_name", "exam_type", "modality")
+
+# 复用 #253 状态分类器的受控准入集合：
+# - 医嘱仅允许 active / not_cancelled / empty（严格拦截 cancelled / unexecuted / unknown / conflict）；
+# - 报告仅允许 formal_active / not_void / empty（严格拦截 void / pending_or_draft / unknown / conflict）。
+_ALLOWED_ORDER_STATUS_CLASSES = frozenset({"active", "not_cancelled", "empty"})
+_ALLOWED_REPORT_STATUS_CLASSES = frozenset({"formal_active", "not_void", "empty"})
 
 
 SemanticEquivalenceFn = Callable[[str, str, str], bool | None]
@@ -105,8 +216,9 @@ class _ExamSiteProfile:
     modality: str
     regions: frozenset[str]
     laterality: str  # "left" | "right" | "bilateral" | "conflict" | ""
-    protocol: str  # "plain" | "enhanced" | "plain_and_enhanced" | "angio" | "mrcp" | "special" | "unspecified"
+    protocols: frozenset[str]  # 具体检查方式与 MRI 序列集合（保留全部具体序列差异）
     display_name: str
+    body_text: str = ""
 
 
 def _norm_text(value: Any) -> str:
@@ -164,6 +276,16 @@ def _extract_name_text(rows: Sequence[tuple[str, Mapping[str, Any]]]) -> str:
     return " ".join(parts)
 
 
+def _extract_body_text(rows: Sequence[tuple[str, Mapping[str, Any]]]) -> str:
+    parts: list[str] = []
+    for _, row in rows:
+        for field in REPORT_FIELDS:
+            val = _norm_text(row.get(field))
+            if val and val not in parts:
+                parts.append(val)
+    return " ".join(parts)[:1200]
+
+
 def _extract_laterality(text: str) -> str:
     has_left = bool(_LEFT_PATTERN.search(text))
     has_right = bool(_RIGHT_PATTERN.search(text))
@@ -179,36 +301,46 @@ def _extract_laterality(text: str) -> str:
     return ""
 
 
-def _extract_protocol(text: str) -> str:
-    if _MRCP_PATTERN.search(text):
-        return "mrcp"
-    if _ANGIO_PATTERN.search(text):
-        return "angio"
-    has_plain = bool(_PLAIN_PATTERN.search(text))
-    has_enh = bool(_ENHANCED_PATTERN.search(text))
-    if has_plain and has_enh:
-        return "plain_and_enhanced"
-    if has_enh:
-        return "enhanced"
-    if has_plain:
-        return "plain"
-    if _DWI_PWI_MRS_PATTERN.search(text):
-        return "special"
-    return "unspecified"
+def _extract_protocols(text: str, *, modality: str) -> frozenset[str]:
+    """提取全部具体检查方式及 MRI 序列标签，严禁将不同序列归并为统一 special。"""
+    found: set[str] = set()
+    if _PLAIN_PATTERN.search(text):
+        found.add("plain")
+    if _ENHANCED_PATTERN.search(text):
+        found.add("enhanced")
+    for code, pattern in _PROTOCOL_PATTERNS:
+        if pattern.search(text):
+            found.add(code)
+    # 血管成像若已明确为 CTA/CTV/MRA/MRV，不再冗余叠加 angio_generic
+    if found & {"cta", "ctv", "mra", "mrv"}:
+        found.discard("angio_generic")
+    # 未知 MRI 英文序列缩写（如 QSM/IVIM/CEST/CISS/SPACE/VWI 等）原样保留，防止不同序列误判等价
+    if modality == "MRI":
+        for match in _UNKNOWN_MRI_SEQ_TOKEN.finditer(text):
+            tok = match.group(1).upper()
+            if tok not in _KNOWN_SEQUENCE_ABBREVS:
+                found.add(f"seq:{tok.lower()}")
+    return frozenset(found)
 
 
 def _extract_regions(text: str) -> frozenset[str]:
+    """提取解剖部位集合，严格区分大范围解剖区域与具体器官。"""
     found: set[str] = set()
-    for code, pattern in _REGION_GROUPS:
+    for pattern, expanded_codes in _COMPOSITE_ORGAN_EXPANSIONS:
+        if pattern.search(text):
+            found.update(expanded_codes)
+    for code, pattern in _SPECIFIC_ORGAN_GROUPS:
         if pattern.search(text):
             found.add(code)
-    # 若同时匹配具体上/下/全腹和泛称腹部，保留具体腹部范围避免重复
+    for code, pattern in _MACRO_AND_STANDARD_REGION_GROUPS:
+        if pattern.search(text):
+            found.add(code)
     if found & {"upper_abdomen", "lower_abdomen", "full_abdomen"}:
         found.discard("abdomen_generic")
     return frozenset(found)
 
 
-def _build_site_profile(rows: Sequence[tuple[str, Mapping[str, Any]]]) -> _ExamSiteProfile | None:
+def _build_site_profile(rows: Sequence[tuple[str, Mapping[str, Any]]], *, include_body: bool = False) -> _ExamSiteProfile | None:
     modality = _extract_modality(rows)
     if modality not in {"CT", "MRI"}:
         return None
@@ -222,19 +354,68 @@ def _build_site_profile(rows: Sequence[tuple[str, Mapping[str, Any]]]) -> _ExamS
         modality=modality,
         regions=_extract_regions(text),
         laterality=laterality,
-        protocol=_extract_protocol(text),
+        protocols=_extract_protocols(text, modality=modality),
         display_name=text[:200],
+        body_text=_extract_body_text(rows) if include_body else "",
     )
 
 
-def _protocols_compatible(order_proto: str, report_proto: str) -> bool:
-    """平扫/增强及特殊方式相符校验；增强/平扫+增强/血管成像/MRCP 绝不与普通平扫混淆。"""
-    if order_proto == report_proto:
+def _protocol_token_pattern(proto: str) -> re.Pattern[str] | None:
+    if proto.startswith("seq:"):
+        tok = re.escape(proto[4:])
+        return re.compile(rf"(?<![A-Za-z0-9]){tok}(?![A-Za-z0-9])", re.I)
+    for code, pattern in _PROTOCOL_PATTERNS:
+        if code == proto:
+            return pattern
+    return None
+
+
+def _report_evidences_composite_sequences(
+    order_protos: frozenset[str],
+    report_profile: _ExamSiteProfile,
+) -> bool:
+    """复合检查序列包含核验：报告名称已包含目标序列且正文或报告名具有明确对应证据。"""
+    special_ordered = order_protos - {"plain"}
+    if not special_ordered:
+        return False
+    combined = f"{report_profile.display_name} {report_profile.body_text}"
+    for proto in special_ordered:
+        pat = _protocol_token_pattern(proto)
+        if pat is None or not pat.search(combined):
+            return False
+    return True
+
+
+def _protocols_compatible(
+    order_profile: _ExamSiteProfile,
+    report_profile: _ExamSiteProfile,
+) -> bool:
+    """检查方式及具体 MRI 序列相符校验。
+
+    1. 完全一致（含 DWI==DWI、平扫==平扫、平扫+增强==平扫+增强）放行；
+    2. 未写方式 vs 仅平扫 兼容（如 胸部CT vs 胸部CT平扫）；
+    3. 对比/血管/水成像模式（增强、CTA/CTV、MRA/MRV、MRCP、CTU/MRU、DCE）必须严格一致；
+    4. 不同 MRI 具体序列（如 DWI vs SWI、DWI vs PWI、未知序列 QSM vs DWI）严格阻断；
+    5. 复合检查序列仅在对比/血管模式完全一致、报告序列真包含医嘱全部目标序列且存在对应证据时允许关联。
+    """
+    order_protos = order_profile.protocols
+    report_protos = report_profile.protocols
+    if order_protos == report_protos:
         return True
-    # 医嘱仅写“胸部CT”（unspecified）而报告写“胸部CT平扫”（plain）或反之可兼容；
-    # 增强、平扫+增强、血管成像、MRCP、DWI/PWI/MRS 必须明确相符。
-    if {order_proto, report_proto} == {"plain", "unspecified"}:
+    if {order_protos, report_protos} == {frozenset(), frozenset({"plain"})}:
         return True
+    if (order_protos & _STRICT_CONTRAST_VASCULAR_PROTOCOLS) != (
+        report_protos & _STRICT_CONTRAST_VASCULAR_PROTOCOLS
+    ):
+        return False
+    # 复合检查序列包含：医嘱要求的具体序列必须全部被报告复合序列显式包含且有证据支撑；
+    # 反向（医嘱要求复合序列 DWI+SWI 而报告仅有 DWI）严格阻断。
+    if order_protos and order_protos < report_protos:
+        # 医嘱仅写“平扫”时允许匹配“平扫+DWI”等常规叠加序列仅当医嘱与报告均为同模态常规覆盖；
+        # 但若医嘱未指定具体序列且报告仅含特殊功能序列（如仅 DWI 无平扫），不放行。
+        if order_protos == frozenset({"plain"}):
+            return "plain" in report_protos
+        return _report_evidences_composite_sequences(order_protos, report_profile)
     return False
 
 
@@ -244,38 +425,66 @@ def _laterality_compatible(order_lat: str, report_lat: str) -> bool:
     return order_lat == report_lat
 
 
+def _macro_covers_target(macro_code: str, target_regions: frozenset[str]) -> bool:
+    subs = _MACRO_CONTAINS_SUBS.get(macro_code)
+    return bool(subs) and bool(target_regions) and target_regions <= subs
+
+
 def _regions_relation(order_regions: frozenset[str], report_regions: frozenset[str]) -> str:
     """返回 'exact_match' | 'conflict' | 'uncertain'。
 
-    - 多部位联扫与单部位报告（如 胸部+上腹部 vs 仅胸部）严格判 'conflict'；
-    - 腹部细分区（上腹 vs 下腹 vs 全腹）不相等严格判 'conflict'；
-    - 两侧均有明确识别部位且集合完全一致判 'exact_match'；
-    - 任一侧未识别出规范部位则返回 'uncertain'（可交受控语义等价回调/LLM 核验）。
+    - 两侧均有明确识别部位且集合完全一致 -> 'exact_match'；
+    - 任一侧未识别出规范部位 -> 'uncertain'（不直接关联，可交受控语义回调/LLM）；
+    - 大范围解剖区域医嘱 vs 局部器官报告（如 上腹部 vs 胆囊、全腹 vs 上腹）-> 范围不足，硬判 'conflict'；
+    - 局部器官医嘱 vs 包含该器官的大范围报告（如 肝脏 vs 上腹部、上腹 vs 全腹）-> 'uncertain'（绝不直接等价，
+      仅允许经受控 LLM 结合报告正文核验是否实际覆盖目标器官）；
+    - 明确不同器官（如 肝脏 vs 脾脏、肝脏 vs 胆囊、肾脏 vs 膀胱）-> 硬判 'conflict'（LLM 不得覆盖）。
     """
     if not order_regions or not report_regions:
         return "uncertain"
     if order_regions == report_regions:
         return "exact_match"
-    # 允许“腹部(泛称)”与具体腹部进一步核查，但不直接判确定一致
-    abdomen_set = {"upper_abdomen", "lower_abdomen", "full_abdomen", "abdomen_generic"}
-    if order_regions <= abdomen_set and report_regions <= abdomen_set:
-        if "abdomen_generic" in (order_regions | report_regions):
+
+    # 1) 医嘱为大范围区域，报告仅为其下属局部器官/子区 -> 范围不足，明确阻断（CE03）
+    if len(order_regions) == 1:
+        order_only = next(iter(order_regions))
+        if _macro_covers_target(order_only, report_regions):
+            # 泛称“腹部”vs 具体上/下/全腹仍留待语义核验；具体大区（如上腹部）对单器官（如胆囊）硬阻断
+            if order_only == "abdomen_generic":
+                return "uncertain"
+            return "conflict"
+
+    # 2) 报告为单一包含大范围区域，医嘱为该大范围下属具体器官/子区（如 肝脏 vs 上腹部，或 肝胆胰脾 vs 上腹部）
+    #    绝不直接判定 exact_match；交由受控 LLM 语义核验包含关系。
+    if len(report_regions) == 1:
+        report_only = next(iter(report_regions))
+        if _macro_covers_target(report_only, order_regions):
             return "uncertain"
-        return "conflict"
+
     return "conflict"
 
 
 def _row_has_cancel_or_execution_conflict(row: Mapping[str, Any], *, is_report: bool) -> bool:
-    if clean(row.get("canceled_datetime") or row.get("cancel_datetime") or row.get("revoke_time")):
+    """复用 #253 正式状态分类器检查医嘱或报告是否存在撤销/作废/未执行/草稿/未知/冲突状态。
+
+    严格区分：
+    - 医嘱：仅 active / not_cancelled / empty 放行；cancelled / unexecuted / unknown / conflict 一律阻断；
+      “未撤销”不视为已撤销，亦不单独证明已执行；
+    - 报告：仅 formal_active / not_void / empty 放行；void / pending_or_draft / unknown / conflict 一律阻断；
+      “未作废”不视为已作废，亦不单独证明已审核（仍须正式报告时间及实质正文）。
+    """
+    if not is_report:
+        order_cls = classify_exam_order_status(row)
+        return order_cls not in _ALLOWED_ORDER_STATUS_CLASSES
+
+    if has_valid_cancel_datetime(row):
         return True
-    for field in ("order_status", *DOCUMENT_STATUS_FIELDS):
-        val = clean(row.get(field))
-        if val and _CANCEL_OR_CONFLICT_STATUS.search(val):
-            return True
-    if is_report:
-        body = " ".join(clean(row.get(field)) for field in REPORT_FIELDS if clean(row.get(field)))
-        if body and _REPORT_NOT_DONE_BODY.search(body):
-            return True
+    report_cls = classify_exam_report_status(row)
+    if report_cls not in _ALLOWED_REPORT_STATUS_CLASSES:
+        return True
+    body = " ".join(clean(row.get(field)) for field in REPORT_FIELDS if clean(row.get(field)))
+    if body and _REPORT_NOT_DONE_BODY.search(body):
+        return True
     return False
 
 
@@ -289,7 +498,6 @@ def _order_prescribed_time(rows: Sequence[tuple[str, Mapping[str, Any]]]) -> dat
     }
     if not times:
         return None
-    # 同一医嘱多字段给出不同开单时刻时以最早开单时刻为准（前提是相差不超过 24h，否则冲突）
     earliest, latest = min(times), max(times)
     if (latest - earliest).total_seconds() > 86400:
         return None
@@ -392,7 +600,7 @@ def _pair_hard_gate(
         for _, r_row in record_rows
     ):
         return None
-    # ⑧ 显式编号冲突或撤销/作废/执行冲突
+    # ⑧ 显式编号冲突或撤销/作废/未执行/草稿/未知/冲突状态
     if _explicit_ids_conflict(order_rows, record_rows):
         return None
     if any(_row_has_cancel_or_execution_conflict(row, is_report=False) for _, row in order_rows):
@@ -401,8 +609,8 @@ def _pair_hard_gate(
         return None
 
     # ② 模态一致（CT vs MRI）
-    o_profile = _build_site_profile(order_rows)
-    r_profile = _build_site_profile(record_rows)
+    o_profile = _build_site_profile(order_rows, include_body=False)
+    r_profile = _build_site_profile(record_rows, include_body=True)
     if o_profile is None or r_profile is None or o_profile.modality != r_profile.modality:
         return None
 
@@ -416,8 +624,8 @@ def _pair_hard_gate(
     ):
         return None
 
-    # ④ 平扫/增强及方式相符
-    if not _protocols_compatible(o_profile.protocol, r_profile.protocol):
+    # ④ 平扫/增强及 MRI 具体检查序列相符
+    if not _protocols_compatible(o_profile, r_profile):
         return None
 
     # ⑤ 报告时间 >= 开单时间顺序合理（绝不把 carried_datetime 当完成时间）
@@ -448,8 +656,6 @@ def _eligible_unlinked_indices(events: Sequence[Any]) -> tuple[list[int], list[i
                 order_indices.append(idx)
             continue
         if not ev.orders and _event_has_substantive_formal_report(ev):
-            # 仅缺正式关联编号（或缺失 exam_id 但单份正式报告无冲突）时允许参与唯一事件匹配；
-            # 显式多报告拆分键 (:report:) 或带明确不匹配 order_id 的事件保留待核。
             if ":report:" in ev.key:
                 continue
             if any(clean(row.get("order_id")) for _, row in (*ev.rows, *ev.reports)):
@@ -466,7 +672,7 @@ def _has_repeat_order_ambiguity(
 ) -> set[int]:
     """检测复查/同模态同部位多条无关联编号医嘱，防止复查场景误配。"""
     blocked: set[int] = set()
-    sig_to_indices: dict[tuple[str, frozenset[str], str, str], list[int]] = {}
+    sig_to_indices: dict[tuple[str, frozenset[str], str, frozenset[str]], list[int]] = {}
     for idx in order_indices:
         ev = events[idx]
         profile = _build_site_profile(ev.orders)
@@ -476,7 +682,7 @@ def _has_repeat_order_ambiguity(
         if _REEXAM_MARKER.search(profile.display_name):
             blocked.add(idx)
             continue
-        sig = (profile.modality, profile.regions, profile.laterality, profile.protocol)
+        sig = (profile.modality, profile.regions, profile.laterality, profile.protocols)
         sig_to_indices.setdefault(sig, []).append(idx)
     for idxs in sig_to_indices.values():
         if len(idxs) > 1:
@@ -525,8 +731,6 @@ def match_unlinked_exam_events(
     if not exam_events:
         return ledger
 
-    # 必须确认三张核心检查表（医嘱、检查主表、检查报告）均完整可读且未缺失/截断/出错，
-    # 否则不得声称“候选中双向严格 1 对 1 唯一”。
     sources = getattr(ledger, "sources", None) or {}
     for req_key in ("inpat_nondrug_order.exam_lab_order", "exam_master", "exam_item_report"):
         src = sources.get(req_key)
@@ -537,7 +741,7 @@ def match_unlinked_exam_events(
     if not order_indices or not report_indices:
         return ledger
 
-    # 第一优先：正式 application_id 严格 1 对 1 匹配（同住院、无模态/标签/时间冲突）
+    # 第一优先：正式 application_id 严格 1 对 1 匹配（同住院、无模态/标签/时间/状态冲突）
     app_edges: list[tuple[int, int]] = []
     for o_idx in order_indices:
         for r_idx in report_indices:
@@ -637,15 +841,17 @@ async def resolve_unlinked_exam_events_with_llm(
             "modality": o_prof.modality,
             "order_name": redact_luxian_0609_patient_privacy(o_prof.display_name)[:160],
             "report_name": redact_luxian_0609_patient_privacy(r_prof.display_name)[:160],
+            "report_excerpt": redact_luxian_0609_patient_privacy(r_prof.body_text)[:320],
         }
         for slot, _, _, o_prof, r_prof in uncertain_pairs
     ]
     prompt = (
         "你是医学影像质控语义核对助手。请判断下列同患者、同住院、同模态（CT或MRI）、"
-        "扫描方式相符且时间顺序合理的医嘱名称与报告名称，其检查部位、侧别与解剖范围在医学语义上是否完全等价对应。\n"
+        "扫描方式相符且时间顺序合理的医嘱名称与报告名称，其检查部位、侧别与解剖范围在医学语义上是否完全对应或报告范围实质覆盖医嘱目标部位。\n"
         "严格要求：\n"
-        "1. 只有部位、侧别、范围完全对应时才返回 equivalent=true；\n"
-        "2. 部位不同、侧别不同（左/右/双侧）、范围不等（如上腹 vs 全腹、单部位 vs 多部位联扫）或无法确认时，一律返回 equivalent=false。\n"
+        "1. 只有部位、侧别、范围完全同义对应，或大范围报告正文实质完整覆盖了医嘱要求的局部目标器官时，才返回 equivalent=true；\n"
+        "2. 不同器官（如肝脏 vs 脾脏/胆囊）、大范围医嘱对单一局部器官报告（如上腹部 vs 仅胆囊）、"
+        "侧别不同（左/右/双侧）、单部位与多部位联扫不匹配或无法确认时，一律返回 equivalent=false。\n"
         f"待核对列表：\n{json.dumps(items_payload, ensure_ascii=False, indent=2)}\n\n"
         '只返回严格 JSON：{"results": [{"pair_id": "P1", "equivalent": true}]}'
     )
