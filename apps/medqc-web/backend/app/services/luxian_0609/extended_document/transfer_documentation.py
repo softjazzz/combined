@@ -11,14 +11,18 @@ from typing import Any, Mapping, Sequence
 from ...automatic_material_scope import source_scope, source_scope_can_judge_absence_defect
 from ...material_review import material_review_active, submitted_sample_has_sources
 from .continuity_document import continuity_document_issue
-from ..positive_evidence_admission import document_validity_issue, usable_documents
+from ..positive_evidence_admission import (
+    document_validity_issue,
+    has_substantive_clinical_content,
+    usable_documents,
+)
 from ..basic_timeliness_facts import (
     parse_authoritative_date,
     parse_authoritative_datetime,
     resolve_document_completion_time_scheme_b,
 )
 from ..source_evidence_reader import authoritative_document_time_value
-from .shared import _clean
+from .shared import _clean, has_substantive_course_body_068
 from .transfer_llm_association import TransferAssociationPlan
 
 
@@ -103,6 +107,229 @@ def _date_value(value: Any) -> date | None:
 
 
 _NON_CURRENT_TRANSFER_STATES = frozenset({"historical", "other_event"})
+_DAILY_TRANSFER_DISALLOWED_TITLE_MARKERS = (
+    "出院记录",
+    "出院小结",
+    "死亡记录",
+    "死亡讨论",
+    "阶段小结",
+    "交班记录",
+    "接班记录",
+    "会诊记录",
+    "手术记录",
+    "麻醉记录",
+    "抢救记录",
+    "首次病程",
+    "入院记录",
+)
+_DAILY_TRANSFER_OUT_TITLE_RE = re.compile(r"(?:转出记录|转科转出记录|科间转出记录|转出小结)")
+_DAILY_TRANSFER_IN_TITLE_RE = re.compile(r"(?:转入记录|转科转入记录|科间转入记录)")
+_DAILY_TRANSFER_GENERIC_TITLES = frozenset({"", "病程记录", "日常病程记录", "转科记录", "转科病程记录"})
+_DAILY_TRANSFER_OUT_HEADING_RE = re.compile(
+    r"^[\s【\[\(（]*(?:转出记录|转科转出记录|科间转出记录|转出小结)(?:[\s】\]\)）:：\-]|$)"
+)
+_DAILY_TRANSFER_IN_HEADING_RE = re.compile(
+    r"^[\s【\[\(（]*(?:转入记录|转科转入记录|科间转入记录)(?:[\s】\]\)）:：\-]|$)"
+)
+_DAILY_TRANSFER_OUT_DEPT_PATTERNS = (
+    re.compile(r"(?:转出科室|原科室|原所在科室)\s*[:：]\s*([^\n\r，,。；;]{2,24})"),
+    re.compile(r"(?:由|自|从)\s*([\u4e00-\u9fffA-Za-z0-9（）()]{2,20}?(?:科|ICU|病区))\s*(?:转出|转入|转往|转至)"),
+)
+_DAILY_TRANSFER_IN_DEPT_PATTERNS = (
+    re.compile(r"(?:转入科室|目的科室|拟转入科室|目标科室)\s*[:：]\s*([^\n\r，,。；;]{2,24})"),
+    re.compile(r"(?:拟?转入|转往|转至|转科至|转科到)\s*[:：]?\s*([\u4e00-\u9fffA-Za-z0-9（）()]{2,20}?(?:科|ICU|病区))"),
+)
+_DAILY_TRANSFER_COURSE_ELEMENT_RE = re.compile(
+    r"(?:诊疗经过|诊治经过|入院情况|入院经过|住院经过|住院期间|病史摘要|入院后|经[^，,。；;\n]{2,30}治疗)"
+)
+_DAILY_TRANSFER_REASON_ELEMENT_RE = re.compile(
+    r"(?:转科原因|转出原因|转入原因|转科目的|转出目的|因[^，,。；;\n]{2,30}(?:转科|转出|转入|转往|转至))"
+)
+_DAILY_TRANSFER_STATUS_ELEMENT_RE = re.compile(
+    r"(?:目前情况|当前病情|目前病情|转出情况|转入情况|查体|目前诊断|转出诊断|转入诊断|初步诊断|生命体征|注意事项)"
+)
+_DAILY_TRANSFER_PLAN_ELEMENT_RE = re.compile(
+    r"(?:转入(?:诊疗|治疗)?计划|诊疗计划|治疗计划|下一步(?:诊疗|治疗|处理)|处理计划|转入后(?:诊疗|治疗|拟)|拟行[^，,。；;\n]{2,24}|继续予[^，,。；;\n]{2,24})"
+)
+_MIN_DAILY_TRANSFER_BODY_CHARS = 25
+
+
+def _transfer_record_time_value(row: Mapping[str, Any]) -> Any:
+    """正式转科表优先读 record_time/record_datetime/submit_time/submit_datetime，缺失时支持 WP-A 投影的 physician_sign_datetime；
+    日常病程跨表替代文书严格只读真实记录时间 record_time/record_datetime（严禁使用 submit_datetime）。
+    """
+    if row.get("_daily_course_transfer_fallback"):
+        for field in ("record_time", "record_datetime"):
+            value = row.get(field)
+            if value is not None and str(value).strip():
+                return value
+        return None
+    primary = authoritative_document_time_value(row)
+    if primary is not None and str(primary).strip():
+        return primary
+    sign_dt = row.get("physician_sign_datetime")
+    if sign_dt is not None and str(sign_dt).strip():
+        return sign_dt
+    return None
+
+
+def _daily_transfer_real_record_time(row: Mapping[str, Any]) -> tuple[datetime | None, bool]:
+    """日常病程转科替代文书严格仅采信 record_time/record_datetime，绝不以 submit_datetime 替代。"""
+    raw_values = [
+        row[field]
+        for field in ("record_time", "record_datetime")
+        if row.get(field) is not None and str(row[field]).strip()
+    ]
+    if not raw_values:
+        return None, False
+    parsed = {_precise_datetime(val) for val in raw_values}
+    if None in parsed:
+        return None, False
+    if len(parsed) > 1:
+        return None, True
+    return parsed.pop(), False
+
+
+def _extract_department_from_body(body: str, patterns: Sequence[re.Pattern[str]]) -> str:
+    for pattern in patterns:
+        match = pattern.search(body)
+        if match:
+            candidate = _clean(match.group(1)).strip("：:，,。；; ")
+            if candidate:
+                return candidate
+    return ""
+
+
+def _daily_transfer_elements_complete(body: str, *, kind: str) -> bool:
+    """核实日常病程中独立转入/转出记录是否具备完整规范要素，绝不放行一句话简述。"""
+    compact = re.sub(r"\s+", "", body)
+    if len(compact) < _MIN_DAILY_TRANSFER_BODY_CHARS:
+        return False
+    has_course = bool(_DAILY_TRANSFER_COURSE_ELEMENT_RE.search(body))
+    has_status = bool(_DAILY_TRANSFER_STATUS_ELEMENT_RE.search(body))
+    if kind == "transfer_out":
+        has_reason = bool(_DAILY_TRANSFER_REASON_ELEMENT_RE.search(body))
+        return has_course and has_reason and has_status
+    has_plan = bool(_DAILY_TRANSFER_PLAN_ELEMENT_RE.search(body))
+    has_course_or_reason = has_course or bool(_DAILY_TRANSFER_REASON_ELEMENT_RE.search(body))
+    return has_course_or_reason and has_status and has_plan
+
+
+def extract_daily_course_transfer_records(
+    daily_course_rows: Sequence[Mapping[str, Any]],
+    *,
+    kind: str,
+) -> tuple[tuple[Mapping[str, Any], Mapping[str, Any]], ...]:
+    """H10：当专用转科表为空时，从 daily_course_record 识别独立、完整、规范的转入/转出记录。
+
+    返回 ``((adapted_row, original_row), ...)``；绝不采信出院记录简述，绝不以 submit_datetime 替代真实记录时间。
+    """
+    if kind not in {"transfer_in", "transfer_out"} or not daily_course_rows:
+        return ()
+    usable_rows, _ = usable_documents(daily_course_rows)
+    title_re = _DAILY_TRANSFER_OUT_TITLE_RE if kind == "transfer_out" else _DAILY_TRANSFER_IN_TITLE_RE
+    opposite_re = _DAILY_TRANSFER_IN_TITLE_RE if kind == "transfer_out" else _DAILY_TRANSFER_OUT_TITLE_RE
+    heading_re = _DAILY_TRANSFER_OUT_HEADING_RE if kind == "transfer_out" else _DAILY_TRANSFER_IN_HEADING_RE
+
+    matched: list[tuple[Mapping[str, Any], Mapping[str, Any]]] = []
+    for row in usable_rows:
+        if not _clean(row.get("document_id") or row.get("id")):
+            continue
+        title = re.sub(r"\s+", "", _clean(row.get("document_title") or row.get("title")))
+        if any(marker in title for marker in _DAILY_TRANSFER_DISALLOWED_TITLE_MARKERS):
+            continue
+        body = str(row.get("record_content") or row.get("content") or "").strip()
+        if not body or not has_substantive_clinical_content(body) or not has_substantive_course_body_068(row):
+            continue
+        first_line = body.splitlines()[0].strip() if body.splitlines() else ""
+        if title_re.search(title):
+            if opposite_re.search(title) and not heading_re.search(first_line):
+                continue
+        elif title in _DAILY_TRANSFER_GENERIC_TITLES and heading_re.search(first_line):
+            pass
+        else:
+            continue
+
+        out_dept = _clean(row.get("transferout_department")) or _extract_department_from_body(
+            body, _DAILY_TRANSFER_OUT_DEPT_PATTERNS
+        )
+        in_dept = _clean(row.get("transferin_department")) or _extract_department_from_body(
+            body, _DAILY_TRANSFER_IN_DEPT_PATTERNS
+        )
+        if not out_dept or not in_dept:
+            continue
+        if not _daily_transfer_elements_complete(body, kind=kind):
+            continue
+
+        # 剥离 submit_time/submit_datetime，彻底杜绝以提交时间替代真实转科记录时间。
+        adapted = {
+            k: v
+            for k, v in row.items()
+            if k not in {"submit_time", "submit_datetime", "physician_sign_datetime"}
+        }
+        adapted["transferout_department"] = out_dept
+        adapted["transferin_department"] = in_dept
+        adapted["_daily_course_transfer_fallback"] = True
+        matched.append((adapted, row))
+    return tuple(matched)
+
+
+def _transfer_continuity_issue(
+    row: Mapping[str, Any],
+    *,
+    timing: bool,
+) -> str:
+    """核验转科文书实质内容与完成时间：
+    - 专用表支持 WP-A 投影字段 treatment_course/current_situation 及 physician_sign_datetime 备选；
+    - 日常病程替代文书严守真实记录时间 record_time/record_datetime，严禁 submit_datetime 替代。
+    """
+    if row.get("_daily_course_transfer_fallback"):
+        issue = continuity_document_issue(
+            row,
+            timing=timing,
+            allow_submit_completion_time=False,
+        )
+        return issue
+
+    if not str(row.get("document_id") or "").strip():
+        return "required_field_missing"
+    has_substantive_field = any(
+        has_substantive_clinical_content(row.get(field))
+        for field in (
+            "record_content",
+            "transfer_purpose",
+            "transfer_treatment_plan",
+            "treatment_course",
+            "current_situation",
+        )
+    )
+    if not has_substantive_field:
+        return "required_field_missing"
+    if str(row.get("record_content") or "").strip() and not (
+        has_substantive_course_body_068(row)
+        or any(
+            has_substantive_clinical_content(row.get(field))
+            for field in (
+                "transfer_purpose",
+                "transfer_treatment_plan",
+                "treatment_course",
+                "current_situation",
+            )
+        )
+    ):
+        return "required_field_missing"
+    if not timing:
+        return ""
+    resolution = resolve_document_completion_time_scheme_b(row)
+    if not resolution.issue:
+        return ""
+    if (
+        resolution.issue == "authoritative_time_missing"
+        and parse_authoritative_datetime(row.get("physician_sign_datetime")) is not None
+        and not document_validity_issue(row)
+    ):
+        return ""
+    return resolution.issue
 
 
 def _candidate_for_order(
@@ -120,7 +347,7 @@ def _candidate_for_order(
         if transfer_date > (order_time + timedelta(hours=24)).date():
             return _TransferRecordCandidate("other_event", row=row)
 
-    document_value = authoritative_document_time_value(row)
+    document_value = _transfer_record_time_value(row)
     document_time = _precise_datetime(document_value)
     if document_time is not None:
         if transfer_date is not None and document_time.date() < transfer_date:
@@ -173,7 +400,7 @@ def _record_state(
     # 主控代定口径（2026-10-18，待客户复核），基线072/073：
     # 提前不超过24小时的转出须科室对应且为唯一候选，不能只凭时间接受。
     early = tuple((row, moment) for row in records
-                  if (moment := _precise_datetime(authoritative_document_time_value(row))) is not None
+                  if (moment := _precise_datetime(_transfer_record_time_value(row))) is not None
                   and order_time - timedelta(hours=24) <= moment < order_time
                   and (_date_value(row.get("transfer_date")) is None
                        or _date_value(row.get("transfer_date")) == order_time.date()))
@@ -206,10 +433,12 @@ def _record_state(
 
 
 def _unique_order_time(row: Mapping[str, Any]) -> tuple[datetime | None, bool]:
-    """同一医嘱的多个正式时间必须一致，不能按字段顺序静默择一。"""
+    """同一医嘱的多个正式时间必须一致，不能按字段顺序静默择一；主时间全缺时支持 planned_start_datetime 备选。"""
 
     raw_values = tuple(row[field] for field in ("start_time", "order_time", "prescribed_datetime")
                        if row.get(field) is not None and str(row[field]).strip())
+    if not raw_values and row.get("planned_start_datetime") is not None and str(row["planned_start_datetime"]).strip():
+        raw_values = (row["planned_start_datetime"],)
     values = tuple(_precise_datetime(value) for value in raw_values)
     if any(value is None for value in values):
         return None, False
@@ -298,7 +527,7 @@ def _group_transfer_orders(
     groups = []
     previous_time = None
     previous_target = ""
-    in_times = tuple(_precise_datetime(authoritative_document_time_value(row)) for row in transfer_in_rows)
+    in_times = tuple(_precise_datetime(_transfer_record_time_value(row)) for row in transfer_in_rows)
     for moment, order in ordered:
         target = _target_department(order)
         merge = (previous_time is not None and target and target == previous_target
@@ -431,6 +660,7 @@ def evaluate_transfer_documentation(
     nondrug_order_rows: Sequence[Mapping[str, Any]],
     transfer_in_rows: Sequence[Mapping[str, Any]],
     transfer_out_rows: Sequence[Mapping[str, Any]],
+    daily_course_rows: Sequence[Mapping[str, Any]] = (),
     evaluation_horizon_date: date | None = None,
     evaluation_horizon_datetime: datetime | None = None,
     evaluation_horizon_error: str | None = None,
@@ -438,9 +668,19 @@ def evaluate_transfer_documentation(
     skip_department_conflict: bool = False,
     source_coverage_complete: bool | None = None,
 ) -> TransferDocumentationOutcome:
-    """逐次关联转科记录；不同事件不能复用同一份文书。"""
+    """逐次关联转科记录；不同事件不能复用同一份文书。
+
+    H10：优先读取正式 transfer_in_record / transfer_out_record；当专用表为空时，允许识别
+    daily_course_record 中独立、完整、规范且带真实 record_time/record_datetime 的转入/转出记录。
+    """
 
     consumed: list[tuple[str, Mapping[str, Any]]] = []
+    daily_origin_by_id: dict[int, Mapping[str, Any]] = {}
+
+    def record_consumed(default_source: str, row: Mapping[str, Any]) -> tuple[str, Mapping[str, Any]]:
+        if id(row) in daily_origin_by_id:
+            return ("daily_course_record", daily_origin_by_id[id(row)])
+        return (default_source, row)
 
     def outcome(state, reason, facts=None):
         return TransferDocumentationOutcome(state, reason, facts, tuple(consumed))
@@ -457,12 +697,24 @@ def evaluate_transfer_documentation(
                 return outcome("data_gap", "source_empty")
         return outcome("not_applicable", "trigger_absent_complete")
     consumed.extend(("inpat_nondrug_order", row) for row in orders)
+    if not transfer_in_rows and daily_course_rows:
+        daily_in = extract_daily_course_transfer_records(daily_course_rows, kind="transfer_in")
+        if daily_in:
+            transfer_in_rows = tuple(adapted for adapted, _orig in daily_in)
+            for adapted, orig in daily_in:
+                daily_origin_by_id[id(adapted)] = orig
+    if not transfer_out_rows and daily_course_rows:
+        daily_out = extract_daily_course_transfer_records(daily_course_rows, kind="transfer_out")
+        if daily_out:
+            transfer_out_rows = tuple(adapted for adapted, _orig in daily_out)
+            for adapted, orig in daily_out:
+                daily_origin_by_id[id(adapted)] = orig
     if rule_id == "LX0609-10-02-01":
         def visible(row):
             if evaluation_horizon_error or (evaluation_horizon_date is None and evaluation_horizon_datetime is None):
                 return True
-            clock = _precise_datetime(authoritative_document_time_value(row))
-            if clock is None and not _clean(authoritative_document_time_value(row)):
+            clock = _precise_datetime(_transfer_record_time_value(row))
+            if clock is None and not _clean(_transfer_record_time_value(row)):
                 clock = _precise_datetime(row.get("transfer_date"))
             if clock is None:
                 return True
@@ -478,6 +730,12 @@ def evaluate_transfer_documentation(
     transfer_out_rows, out_issue = usable_documents(transfer_out_rows)
     if in_issue or out_issue:
         return outcome("data_gap", in_issue or out_issue)
+    # 日常病程替代文书若同时存在 record_time 与 record_datetime 且不一致，直接报权威时间冲突。
+    for row in (*transfer_in_rows, *transfer_out_rows):
+        if row.get("_daily_course_transfer_fallback"):
+            _, daily_conflict = _daily_transfer_real_record_time(row)
+            if daily_conflict:
+                return outcome("data_gap", "authoritative_time_conflict")
     if len(orders) != 1:
         times = [_unique_order_time(order) for order in orders]
         if any(conflict for _, conflict in times):
@@ -496,11 +754,13 @@ def evaluate_transfer_documentation(
                 evaluation_visibility_date=evaluation_visibility_date,
                 source_coverage_complete=source_coverage_complete,
             )
-            consumed.extend(merged_outcome.consumed_rows)
+            consumed.extend(
+                record_consumed(src, r) for src, r in merged_outcome.consumed_rows
+            )
             return outcome(merged_outcome.final_state, merged_outcome.reason_code, merged_outcome.display_facts)
         # 不同目标或有中间转入记录均保留多次转科；支持时间严格递增且各文书可唯一归属的多转科（含两入一出）配对。
         all_records_timed = all(
-            _precise_datetime(authoritative_document_time_value(row)) is not None
+            _precise_datetime(_transfer_record_time_value(row)) is not None
             for row in (*transfer_in_rows, *transfer_out_rows)
         )
         department_ownership = (
@@ -524,10 +784,10 @@ def evaluate_transfer_documentation(
                     1
                     for idx, (start, ord_row) in enumerate(grouped)
                     if not _departments_conflict(row, ord_row)
-                    and start <= _precise_datetime(authoritative_document_time_value(row))
+                    and start <= _precise_datetime(_transfer_record_time_value(row))
                     and (
                         idx + 1 == len(grouped)
-                        or _precise_datetime(authoritative_document_time_value(row)) < grouped[idx + 1][0]
+                        or _precise_datetime(_transfer_record_time_value(row)) < grouped[idx + 1][0]
                     )
                 ) == 1
                 for row in transfer_in_rows
@@ -547,7 +807,7 @@ def evaluate_transfer_documentation(
                                  if _departments_correspond(row, order))
                     out_records_by_event[owner].append(row)
                     continue
-                moment = _precise_datetime(authoritative_document_time_value(row))
+                moment = _precise_datetime(_transfer_record_time_value(row))
                 if moment is None:
                     for selected_rows in out_records_by_event:
                         selected_rows.append(row)
@@ -615,7 +875,9 @@ def evaluate_transfer_documentation(
                     source_coverage_complete=source_coverage_complete,
                 ))
             for event_outcome in outcomes:
-                consumed.extend(event_outcome.consumed_rows)
+                consumed.extend(
+                    record_consumed(src, r) for src, r in event_outcome.consumed_rows
+                )
             # 已明确的一次缺文书/超时足以证明不合规；其余事件仍逐项保留。
             priority = {"non_compliant": 0, "data_gap": 1, "not_applicable": 2, "compliant": 3}
             selected = min(outcomes, key=lambda outcome: priority[outcome.final_state])
@@ -625,8 +887,8 @@ def evaluate_transfer_documentation(
                  "event_checks": [{"status": outcome.final_state, "reason_code": outcome.reason_code,
                                    **(outcome.display_facts or {})} for outcome in outcomes]},
             )
-        consumed.extend(("transfer_in_record", row) for row in transfer_in_rows)
-        consumed.extend(("transfer_out_record", row) for row in transfer_out_rows)
+        consumed.extend(record_consumed("transfer_in_record", row) for row in transfer_in_rows)
+        consumed.extend(record_consumed("transfer_out_record", row) for row in transfer_out_rows)
         return outcome(
             "data_gap",
             "association_failed",
@@ -657,14 +919,13 @@ def evaluate_transfer_documentation(
         order=orders[0],
         skip_department_conflict=skip_department_conflict,
     )
-    consumed.extend(("transfer_in_record", row) for row in selected_in)
-    consumed.extend(("transfer_out_record", row) for row in selected_out)
+    consumed.extend(record_consumed("transfer_in_record", row) for row in selected_in)
+    consumed.extend(record_consumed("transfer_out_record", row) for row in selected_out)
     if material_review_active():
         for row in (*selected_in, *selected_out):
-            if issue := continuity_document_issue(
+            if issue := _transfer_continuity_issue(
                 row,
                 timing=rule_id == "LX0609-10-02-01",
-                allow_submit_completion_time=True,
             ):
                 return outcome("data_gap", issue)
     facts = _display_facts(
@@ -741,6 +1002,7 @@ def prepare_transfer_llm_association_inputs(
     nondrug_order_rows: Sequence[Mapping[str, Any]],
     transfer_in_rows: Sequence[Mapping[str, Any]],
     transfer_out_rows: Sequence[Mapping[str, Any]],
+    daily_course_rows: Sequence[Mapping[str, Any]] = (),
     evaluation_horizon_date: date | None = None,
     evaluation_horizon_datetime: datetime | None = None,
     evaluation_horizon_error: str | None = None,
@@ -756,12 +1018,20 @@ def prepare_transfer_llm_association_inputs(
     orders = select_transfer_order_rows(nondrug_order_rows)
     if not orders:
         return None
+    if not transfer_in_rows and daily_course_rows:
+        daily_in = extract_daily_course_transfer_records(daily_course_rows, kind="transfer_in")
+        if daily_in:
+            transfer_in_rows = tuple(adapted for adapted, _orig in daily_in)
+    if not transfer_out_rows and daily_course_rows:
+        daily_out = extract_daily_course_transfer_records(daily_course_rows, kind="transfer_out")
+        if daily_out:
+            transfer_out_rows = tuple(adapted for adapted, _orig in daily_out)
     if rule_id == "LX0609-10-02-01":
         def visible(row: Mapping[str, Any]) -> bool:
             if evaluation_horizon_error or (evaluation_horizon_date is None and evaluation_horizon_datetime is None):
                 return True
-            clock = _precise_datetime(authoritative_document_time_value(row))
-            if clock is None and not _clean(authoritative_document_time_value(row)):
+            clock = _precise_datetime(_transfer_record_time_value(row))
+            if clock is None and not _clean(_transfer_record_time_value(row)):
                 clock = _precise_datetime(row.get("transfer_date"))
             if clock is None:
                 return True
