@@ -100,20 +100,38 @@ def _dx_sub_keys(text: str) -> list[tuple[str, str, str, str]]:
     return [k for k in keys if len(k[0]) >= 2]
 
 
-def _dedupe_diagnoses(items: list[dict], facts: list[dict]) -> list[dict]:
-    """合并模型重复输出的语义相同诊断，再逐子项补充未覆盖的已抽取诊断。
+_LEADING_DX_DISPLAY_PREFIX = re.compile(
+    r"^(?:(?:(?:初步|入院|出院|修正|补充|主要|其他|临床)?诊断)\s*[:：]\s*|[（(]?\d{1,2}[）)、.．]\s*)+"
+)
+_CARD_ID_TOKEN_RE = re.compile(r"^(?:LT|XT|PC|DX)\d{2,}$")
+
+
+def _clean_dx_display_text(text: str) -> str:
+    cleaned = _LEADING_DX_DISPLAY_PREFIX.sub("", str(text or "").strip()).strip().rstrip("；;")
+    return cleaned
+
+
+def _dedupe_diagnoses(
+    items: list[dict],
+    facts: list[dict],
+    *,
+    post_op_date: str | None = None,
+) -> list[dict]:
+    """合并模型重复输出的语义相同诊断，清理残留编号，并逐子项补充未覆盖的已抽取诊断。
 
     统一处理顺序：
-    原始诊断事实（不因 fact_id 已使用而整条跳过）→ 拆分具有独立语义的诊断子项 → 逐项过滤无效残片
-    → 逐项按语义签名（区分确诊/待排、现病/既往、肯定/否定、不同限定条件与编号）判断是否已覆盖 → 保留未覆盖的有效诊断及原始引用。
+    清洗前导编号与标签 → 过滤无效残片及阶段性查房判断句 → 按规范化语义签名去重
+    → 补充未覆盖的有效诊断（术后阶段不自动回填术前未确诊/拟诊旧条目以免与术后诊断冲突）。
     """
     deduped: list[dict] = []
     key_to_idx: dict[tuple[str, str, str, str], int] = {}
     covered_keys: set[tuple[str, str, str, str]] = set()
 
     for entry in items:
-        if _is_degenerate_fragment(entry.get("text", "")) or is_noise_or_differential_diagnosis(entry.get("text", "")):
+        clean_entry_text = _clean_dx_display_text(entry.get("text", ""))
+        if _is_degenerate_fragment(clean_entry_text) or is_noise_or_differential_diagnosis(clean_entry_text):
             continue
+        entry = {**entry, "text": clean_entry_text}
         sem_key = dx_semantic_key(entry["text"])
         if len(sem_key[0]) >= 2 and sem_key in key_to_idx:
             target = deduped[key_to_idx[sem_key]]
@@ -126,26 +144,39 @@ def _dedupe_diagnoses(items: list[dict], facts: list[dict]) -> list[dict]:
             covered_keys.add(sub_key)
         deduped.append(entry)
 
+    has_curated_model_items = bool(deduped)
     for fact in facts:
         if fact.get("category") != "诊断" or not fact.get("fact_id"):
             continue
         quote = str(fact.get("quote") or "").strip()
         if not quote or is_noise_or_differential_diagnosis(quote):
             continue
+        fact_date = str(fact.get("date") or "")
         raw_parts = _split_raw_dx_items(quote)
         if not raw_parts:
             continue
         for part_text in raw_parts:
-            if _is_degenerate_fragment(part_text) or is_noise_or_differential_diagnosis(part_text):
+            clean_part = _clean_dx_display_text(part_text)
+            if _is_degenerate_fragment(clean_part) or is_noise_or_differential_diagnosis(clean_part):
                 continue
-            part_key = dx_semantic_key(part_text)
+            part_key = dx_semantic_key(clean_part)
             if len(part_key[0]) < 2:
+                continue
+            # 术后阶段且模型已给出梳理诊断时，不再自动回填术前旧拟诊/待排条目，避免术前阶段性判断污染术后诊断列表。
+            if (
+                post_op_date
+                and has_curated_model_items
+                and fact_date
+                and fact_date < post_op_date
+                and part_key[1] == "suspected"
+            ):
                 continue
             if part_key in covered_keys:
                 continue
             entry = sentence(
-                {"text": part_text, "fact_ids": [fact["fact_id"]]},
+                {"text": clean_part, "fact_ids": [fact["fact_id"]]},
                 f"dx-{len(deduped) + 1}",
+                field_path="diagnoses",
             )
             key_to_idx[part_key] = len(deduped)
             covered_keys.add(part_key)
@@ -162,13 +193,19 @@ def _reconcile_prior_consults(
     *,
     staff_names: tuple[str, ...] = (),
     doc_depts: dict[str, str] | None = None,
+    consult_doc_ids: set[str] | None = None,
 ) -> list[dict]:
-    """按会诊文书聚合去重、修正日期漂移、剥离医师姓名并补齐遗漏的截止前会诊。"""
+    """按会诊文书聚合去重、修正日期漂移、剥离医师姓名并补齐遗漏的截止前正式会诊。"""
     fact_by_id = {f["fact_id"]: f for f in facts if isinstance(f, dict) and f.get("fact_id")}
     consult_facts_by_doc: dict[str, list[dict]] = {}
     for fact in facts:
-        if fact.get("category") == "会诊意见" and fact.get("document_id"):
-            consult_facts_by_doc.setdefault(fact["document_id"], []).append(fact)
+        doc_id = fact.get("document_id")
+        if fact.get("category") != "会诊意见" or not doc_id:
+            continue
+        # 已知快照会诊文书集合时，严禁把日常/上级查房记录中的拟行计划误回填为正式会诊意见。
+        if consult_doc_ids is not None and doc_id not in consult_doc_ids:
+            continue
+        consult_facts_by_doc.setdefault(doc_id, []).append(fact)
 
     aggregated: list[dict] = []
     doc_to_idx: dict[str, int] = {}
@@ -178,6 +215,10 @@ def _reconcile_prior_consults(
         if is_consult_request_or_non_opinion(entry["text"]):
             continue
         ref_facts = [fact_by_id[fid] for fid in entry["fact_ids"] if fid in fact_by_id]
+        if consult_doc_ids and ref_facts:
+            ref_doc_set = {f.get("document_id") for f in ref_facts if f.get("document_id")}
+            if ref_doc_set and not (ref_doc_set & consult_doc_ids):
+                continue
         # 若所引全部事实来自同一天，修正模型写偏的句首日期。
         ref_dates = list(dict.fromkeys(str(f.get("date") or "") for f in ref_facts if f.get("date")))
         if len(ref_dates) == 1:
@@ -191,7 +232,7 @@ def _reconcile_prior_consults(
             target["fact_ids"] = list(dict.fromkeys([*target["fact_ids"], *entry["fact_ids"]]))
             # 若已有条目不包含新条目的关键短句且合并后不过长，则平滑合并，否则仅合并引用不重复占行。
             new_body = _DATE_TOKEN.sub("", entry["text"]).lstrip("，,：: ")
-            if new_body and new_body not in target["text"] and len(target["text"]) + len(new_body) <= 130:
+            if new_body and new_body not in target["text"] and len(target["text"]) + len(new_body) <= 360:
                 target["text"] = _join_clauses([target["text"], new_body])
             continue
         if doc_key:
@@ -216,7 +257,7 @@ def _reconcile_prior_consults(
             q = _scrub_physician_name(clean(f.get("quote")), staff_names)
             if not q or q in parts or is_consult_request_or_non_opinion(q):
                 continue
-            if parts and sum(len(p) for p in parts) + len(q) > 95:
+            if parts and sum(len(p) for p in parts) + len(q) > 360:
                 break
             parts.append(q)
             used_ids.append(f["fact_id"])
@@ -294,7 +335,57 @@ _DIRECT = {
 
 
 class DraftError(ValueError):
-    """只允许固定错误码离开成稿层。"""
+    """只允许固定错误码离开成稿层；附带非敏感结构化诊断元数据（不含病历原文、完整回复或患者标识）。"""
+
+    def __init__(
+        self,
+        code: str,
+        *,
+        stage: str = "S5",
+        field_path: str = "",
+        missing_fields: list[str] | tuple[str, ...] = (),
+        expected_count: int | None = None,
+        actual_count: int | None = None,
+    ):
+        super().__init__(code)
+        self.code = code
+        self.stage = stage
+        self.field_path = field_path
+        self.missing_fields = [str(f) for f in missing_fields if f]
+        self.expected_count = expected_count
+        self.actual_count = actual_count
+
+    def diagnostic(
+        self,
+        *,
+        attempt: int | None = None,
+        finish_reason: str | None = None,
+        token_stats: dict | None = None,
+    ) -> dict:
+        payload: dict[str, object] = {
+            "stage": self.stage,
+            "error_code": self.code,
+            "field_path": self.field_path or "root",
+        }
+        if attempt is not None:
+            payload["attempt"] = attempt
+        if self.missing_fields:
+            payload["missing_fields"] = list(self.missing_fields)
+        if self.expected_count is not None:
+            payload["expected_count"] = self.expected_count
+        if self.actual_count is not None:
+            payload["actual_count"] = self.actual_count
+        if finish_reason is not None:
+            payload["finish_reason"] = finish_reason
+        if isinstance(token_stats, dict):
+            safe_tokens = {
+                k: token_stats[k]
+                for k in ("calls", "prompt_tokens", "completion_tokens")
+                if isinstance(token_stats.get(k), int)
+            }
+            if safe_tokens:
+                payload["token_stats"] = safe_tokens
+        return payload
 
 
 def clean(text: object) -> str:
@@ -303,11 +394,33 @@ def clean(text: object) -> str:
     return clean_text(text)
 
 
-def rows(raw: dict, key: str) -> list[dict]:
+def rows(
+    raw: dict,
+    key: str,
+    *,
+    field_path: str | None = None,
+    allow_card_strings: bool = False,
+    drop_non_dict: bool = False,
+) -> list[dict]:
+    path = field_path or key
     result = raw.get(key, [])
-    if not isinstance(result, list) or not all(isinstance(row, dict) for row in result):
-        raise DraftError("invalid_section")
-    return result
+    if result is None:
+        return []
+    if not isinstance(result, list):
+        raise DraftError("invalid_section", field_path=path)
+    normalized: list[dict] = []
+    for row in result:
+        if isinstance(row, dict):
+            normalized.append(row)
+        elif allow_card_strings and isinstance(row, str) and _CARD_ID_TOKEN_RE.fullmatch(row.strip()):
+            normalized.append({"card_id": row.strip()})
+        elif drop_non_dict:
+            continue
+        else:
+            raise DraftError("invalid_section", field_path=path, actual_count=len(result))
+    if result and not normalized and drop_non_dict:
+        raise DraftError("invalid_section", field_path=path, actual_count=len(result))
+    return normalized
 
 
 def _expand_card_refs(
@@ -335,21 +448,27 @@ def sentence(
     *,
     card_map: dict[str, dict] | None = None,
     allowed_refs: set[str] | None = None,
+    field_path: str = "",
 ) -> dict:
+    path = field_path or key
     if isinstance(row, str):
         row = {"text": row}
     if not isinstance(row, dict):
-        raise DraftError("invalid_block")
+        raise DraftError("invalid_block", field_path=path)
     if "text" not in fields and not any(
         clean(row.get(name)) for name in fields if name not in ("date", "status", "dept", "implemented")
     ):
         fields = ("text",)
     text = _join_clauses([clean(row.get(name)) for name in fields])
     if not text:
-        raise DraftError("empty_block")
+        raise DraftError("empty_block", field_path=path, missing_fields=["text"])
     refs = row.get("fact_ids", [])
-    if not isinstance(refs, list) or any(not isinstance(key, str) for key in refs):
-        raise DraftError("invalid_references")
+    if refs is None:
+        refs = []
+    elif isinstance(refs, str):
+        refs = [refs.strip()] if refs.strip() else []
+    if not isinstance(refs, list) or any(not isinstance(item, str) for item in refs):
+        raise DraftError("invalid_references", field_path=f"{path}.fact_ids")
     return {
         "block_id": "b-" + key,
         "text": text,
@@ -431,7 +550,7 @@ def _issues(
     structured_ids_out: set[int] | None = None,
 ) -> list[dict]:
     count = len(inputs["discussion_points"])
-    issues = rows(raw, "issues")
+    issues = rows(raw, "issues", field_path="issues")
     if 1 <= count <= 5 and issues:
         parsed = [_parse_point_index(item.get("point_index")) for item in issues]
         issues = [
@@ -455,13 +574,28 @@ def _issues(
         or not all(type(i) is int for i in indexes)
         or sorted(indexes) != list(range(1, count + 1))
     ):
-        raise DraftError("discussion_mismatch")
+        raise DraftError(
+            "discussion_mismatch",
+            field_path="issues",
+            expected_count=count,
+            actual_count=len(issues),
+        )
     result = []
     for issue in sorted(issues, key=lambda i: i["point_index"]):
         index = issue["point_index"]
-        raw_evidence = rows(issue, "evidence")
+        raw_evidence = rows(
+            issue,
+            "evidence",
+            field_path=f"issues[{index}].evidence",
+            allow_card_strings=True,
+        )
         if not raw_evidence:
-            raise DraftError("missing_discussion_evidence")
+            raise DraftError(
+                "missing_discussion_evidence",
+                field_path=f"issues[{index}].evidence",
+                expected_count=1,
+                actual_count=0,
+            )
         evidence_blocks = _resolve_section_items(
             raw_evidence,
             f"is-{index}",
@@ -469,19 +603,34 @@ def _issues(
             slice_limit=None,
             card_map=card_map,
             structured_ids_out=structured_ids_out,
+            field_path=f"issues[{index}].evidence",
         )
         if not evidence_blocks:
-            raise DraftError("missing_discussion_evidence")
+            raise DraftError(
+                "missing_discussion_evidence",
+                field_path=f"issues[{index}].evidence",
+                expected_count=1,
+                actual_count=0,
+            )
         conflict = issue.get("conflict")
         if isinstance(conflict, str):
             conflict = {**issue, "text": conflict}
         asked = issue.get("ask_departments", [])
+        if asked is None:
+            asked = []
+        elif isinstance(asked, str):
+            asked = [asked.strip()] if asked.strip() else []
         if not isinstance(asked, list):
-            raise DraftError("invalid_departments")
+            raise DraftError("invalid_departments", field_path=f"issues[{index}].ask_departments")
         result.append(
             {
                 "point_index": index,
-                "conflict": sentence(conflict, f"is-{index}-conflict", card_map=card_map),
+                "conflict": sentence(
+                    conflict,
+                    f"is-{index}-conflict",
+                    card_map=card_map,
+                    field_path=f"issues[{index}].conflict",
+                ),
                 "evidence": evidence_blocks,
                 "ask_departments": [d for d in inputs["departments"] if d in asked],
             }
@@ -498,21 +647,60 @@ def _responses(
     *,
     card_map: dict[str, dict] | None = None,
 ) -> list[dict]:
-    items = rows(raw, section)
+    items = rows(raw, section, field_path=section, drop_non_dict=True)
     expected = [r[field + "_id"] for r in candidates]
-    if len(items) != len(expected) or any(i.get(field) not in expected for i in items):
-        raise DraftError("nomination_mismatch")
-    by_id = {r[field]: r for r in items}
-    if len(by_id) != len(expected):
-        raise DraftError("duplicate_nomination")
+    by_id: dict[str, dict] = {}
+    for row in items:
+        key_val = row.get(field) if row.get(field) not in (None, "") else row.get(field + "_id")
+        if key_val not in expected:
+            raise DraftError(
+                "nomination_mismatch",
+                field_path=section,
+                expected_count=len(expected),
+                actual_count=len(items),
+            )
+        if key_val in by_id:
+            raise DraftError(
+                "duplicate_nomination",
+                field_path=section,
+                expected_count=len(expected),
+                actual_count=len(items),
+            )
+        by_id[key_val] = row
+    missing_ids = [key for key in expected if key not in by_id]
+    if missing_ids:
+        raise DraftError(
+            "nomination_mismatch",
+            field_path=section,
+            missing_fields=missing_ids,
+            expected_count=len(expected),
+            actual_count=len(by_id),
+        )
     result = []
     for i, key in enumerate(expected, 1):
         row = by_id[key]
-        if type(row.get(decision)) is not bool or not clean(row.get("reason")) or not clean(row.get("text")):
-            raise DraftError("unanswered_nomination")
+        has_text = bool(clean(row.get("text")))
+        has_reason = bool(clean(row.get("reason")))
+        if type(row.get(decision)) is not bool or not (has_text or has_reason):
+            missing = []
+            if type(row.get(decision)) is not bool:
+                missing.append(decision)
+            if not (has_text or has_reason):
+                missing.append("text_or_reason")
+            raise DraftError(
+                "unanswered_nomination",
+                field_path=f"{section}[{key}]",
+                missing_fields=missing,
+            )
         result.append(
             {
-                **sentence(row, f"{field}-{i}", ("text", "reason"), card_map=card_map),
+                **sentence(
+                    row,
+                    f"{field}-{i}",
+                    ("text", "reason"),
+                    card_map=card_map,
+                    field_path=f"{section}[{key}]",
+                ),
                 field: key,
                 decision: row[decision],
             }
@@ -538,7 +726,7 @@ def add_focus(
     """初稿和补写都只能使用命中该清单项的原始证据，不能借用无关事实填充；支持安全选卡直出。"""
     sections = {group["dept"]: group for group in draft["dept_focus"]}
     allowed_refs = missing_refs if missing_refs is not None else focus_matches
-    for entry in rows(raw, "dept_focus"):
+    for entry in rows(raw, "dept_focus", field_path="dept_focus", drop_non_dict=True):
         dept = entry.get("dept")
         if not isinstance(dept, str):
             continue
@@ -551,7 +739,7 @@ def add_focus(
         section = sections[dept]
         items = section["items"]
         prefix = list(sections).index(dept) + 1
-        for item in rows(entry, "items"):
+        for item in rows(entry, "items", field_path=f"dept_focus[{dept}].items", drop_non_dict=True):
             name = item.get("check")
             if name not in allowed.get(dept, []):
                 continue
@@ -580,13 +768,17 @@ def add_focus(
                         f"df-{prefix}-{len(items) + 1}",
                         card_map=card_map,
                         allowed_refs=valid_set,
+                        field_path=f"dept_focus[{dept}].{name}",
                     )
             else:
+                if not clean(item.get("text")):
+                    continue
                 block = sentence(
                     item,
                     f"df-{prefix}-{len(items) + 1}",
                     card_map=card_map,
                     allowed_refs=valid_set,
+                    field_path=f"dept_focus[{dept}].{name}",
                 )
             # 占位文字不作为结果，是否有证据由清单匹配决定。
             if is_placeholder(block["text"], name):
@@ -615,12 +807,14 @@ def _resolve_section_items(
     card_map: dict[str, dict] | None = None,
     ref_card_map: dict[str, dict] | None = None,
     structured_ids_out: set[str] | None = None,
+    field_path: str = "",
+    skip_empty_items: bool = False,
 ) -> list[dict]:
     """将模型输出项解析为标准句块；若命中只读 card_id 则由服务端直接渲染精确文本与 fact_ids。"""
     resolved: list[dict] = []
     seen_cards: set[str] = set()
     expand_map = ref_card_map if ref_card_map is not None else card_map
-    for item in source:
+    for idx, item in enumerate(source, 1):
         if slice_limit is not None and len(resolved) >= slice_limit:
             break
         raw_cid = item.get("card_id") if isinstance(item, dict) else None
@@ -646,7 +840,18 @@ def _resolve_section_items(
             # 未知 card_id 且无正文时忽略，不构造空块。
             if not any(clean(item.get(f)) for f in (*fields, "text")):
                 continue
-        resolved.append(sentence(item, f"{prefix}-{len(resolved) + 1}", fields, card_map=expand_map))
+        if skip_empty_items and isinstance(item, dict) and not any(clean(item.get(f)) for f in (*fields, "text")):
+            continue
+        item_path = f"{field_path}[{idx}]" if field_path else f"{prefix}-{idx}"
+        resolved.append(
+            sentence(
+                item,
+                f"{prefix}-{len(resolved) + 1}",
+                fields,
+                card_map=expand_map,
+                field_path=item_path,
+            )
+        )
     return resolved
 
 
@@ -660,13 +865,15 @@ def assemble(
     focus_matches=None,
     staff_names: tuple[str, ...] = (),
     doc_depts: dict[str, str] | None = None,
+    consult_doc_ids: set[str] | None = None,
+    post_op_date: str | None = None,
     key_finding_cards: dict[str, dict] | None = None,
     prior_consult_cards: dict[str, dict] | None = None,
     diagnosis_cards: dict[str, dict] | None = None,
     structured_block_ids_out: set[str] | None = None,
 ) -> dict:
     if not isinstance(raw, dict) or not raw:
-        raise DraftError("empty_draft")
+        raise DraftError("empty_draft", field_path="root")
     card_obj_ids: set[int] = set()
     all_cards = {
         **(key_finding_cards or {}),
@@ -674,7 +881,7 @@ def assemble(
         **(diagnosis_cards or {}),
     }
     result = {
-        "title": sentence(raw.get("title"), "title-1", card_map=all_cards or None),
+        "title": sentence(raw.get("title"), "title-1", card_map=all_cards or None, field_path="title"),
         "issues": _issues(
             raw,
             inputs,
@@ -687,10 +894,23 @@ def assemble(
         "prior_consults": prior_consult_cards,
         "diagnoses": diagnosis_cards,
     }
+    optional_sections = frozenset({"key_findings", "diagnoses", "treatment", "prior_consults", "extra_hints"})
     for section, (prefix, fields) in _SECTIONS.items():
-        source = rows(raw, section)
+        source = rows(
+            raw,
+            section,
+            field_path=section,
+            allow_card_strings=section in card_maps,
+            drop_non_dict=section in optional_sections,
+        )
         if not source and section in {"summary", "course"}:
-            raise DraftError("missing_key_section")
+            raise DraftError(
+                "missing_key_section",
+                field_path=section,
+                missing_fields=[section],
+                expected_count=1,
+                actual_count=0,
+            )
         if section == "course" and all(
             row.get("date") and isinstance(row.get("date"), str) for row in source
         ):
@@ -705,9 +925,19 @@ def assemble(
             card_map=card_maps.get(section),
             ref_card_map=all_cards or None,
             structured_ids_out=card_obj_ids,
+            field_path=section,
+            skip_empty_items=section in optional_sections,
         )
-    # 合并重复诊断并补充已抽取的有效诊断（过滤鉴别诊断定义与排除性表述）。
-    result["diagnoses"] = _dedupe_diagnoses(result["diagnoses"], facts)
+        if not result[section] and section in {"summary", "course"}:
+            raise DraftError(
+                "missing_key_section",
+                field_path=section,
+                missing_fields=[section],
+                expected_count=1,
+                actual_count=0,
+            )
+    # 合并重复诊断并补充已抽取的有效诊断（过滤鉴别诊断定义、排除性表述与阶段性查房判断句）。
+    result["diagnoses"] = _dedupe_diagnoses(result["diagnoses"], facts, post_op_date=post_op_date)
     # 标题未带 fact_ids 时，仅按已装配诊断的精确完整诊断名确定性关联依据（不做模糊关键词补挂；无精确命中仍保持空以交校验拦截）。
     if not result["title"]["fact_ids"]:
         title_norm = _diagnosis_norm(result["title"]["text"])
@@ -719,7 +949,11 @@ def assemble(
         if matched_title_refs:
             result["title"]["fact_ids"] = list(dict.fromkeys(matched_title_refs))
     result["prior_consults"] = _reconcile_prior_consults(
-        result["prior_consults"], facts, staff_names=staff_names, doc_depts=doc_depts
+        result["prior_consults"],
+        facts,
+        staff_names=staff_names,
+        doc_depts=doc_depts,
+        consult_doc_ids=consult_doc_ids,
     )
     if not result["treatment"]:
         result["treatment"] = [
@@ -828,6 +1062,12 @@ def raw_clinical_appendix(sources, snapshot, *, facts=None, scrub_fn=None) -> di
         scrub_fn=scrub_fn,
     )
     raw_diagnoses = list(getattr(sources, "diagnoses", None) or [])
+    order_stop_available = bool(getattr(sources, "order_stop_info_available", True))
+    orders_status_note = (
+        ""
+        if order_stop_available
+        else "源医嘱表未同步停嘱时间与执行记录，以下仅反映截止前已开立的长期医嘱，不能直接视为当前持续在用，请结合病程核实停用状态。"
+    )
     return {
         "raw_diagnoses": raw_diagnoses,
         "stopped_orders": stopped,
@@ -835,16 +1075,19 @@ def raw_clinical_appendix(sources, snapshot, *, facts=None, scrub_fn=None) -> di
         "surgeries": surgeries,
         "source_availability": dict(getattr(sources, "availability", None) or {}),
         "missing_tables": list(getattr(sources, "missing_tables", None) or ()),
+        "orders_stop_info_available": order_stop_available,
+        "orders_status_note": orders_status_note,
     }
 
 
-def attach_sources(draft: dict, tables: dict) -> None:
+def attach_sources(draft: dict, tables: dict, *, order_stop_info_available: bool = True) -> None:
     structured = {row["fact_id"] for rows in tables.values() for row in rows}
+    order_label = "在用长期医嘱" if order_stop_info_available else "长期医嘱（开立记录，停用待核）"
     for section, block in blocks(draft):
         ids = block["fact_ids"]
         if section in ("key_findings", "treatment"):
             labels = []
-            for prefix, name in (("X", "检查报告"), ("L", "检验报告"), ("O", "在用长期医嘱")):
+            for prefix, name in (("X", "检查报告"), ("L", "检验报告"), ("O", order_label)):
                 if any(ref.startswith(prefix) and ref in structured for ref in ids):
                     labels.append(name)
             if any(ref.startswith("F") for ref in ids):

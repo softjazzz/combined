@@ -514,7 +514,8 @@ async def extract_facts(
             if cost > remaining:
                 raise ExtractionFailed("mdt_extraction_budget")
         remaining -= cost
-        req_max_tokens = min(8192, max(output, 2400)) if remaining >= 20000 else output
+        floor_tokens = 3600 if len(batch) > 1 else 2400
+        req_max_tokens = min(8192, max(output, floor_tokens)) if remaining >= 20000 else output
         try:
             response = await call_json(
                 "extract", _payload(batch, retry=retry), identity, client=client, stats=stats, max_tokens=req_max_tokens
