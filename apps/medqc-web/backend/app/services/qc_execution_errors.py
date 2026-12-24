@@ -119,12 +119,14 @@ class SafeExecutionError(RuntimeError):
     """不携带响应正文、URL、凭据或患者内容的异常。"""
 
     def __init__(self, reason_code: str, *, status_code: int | None = None,
-                 retryable: bool | None = None) -> None:
+                 retryable: bool | None = None,
+                 transport_retry_managed: bool = False) -> None:
         failure = safe_failure_projection({"reason_code": reason_code, "retryable": retryable})
         self.reason_code = failure["reason_code"]
         self.error_category = failure["error_category"]
         self.retryable = failure["retryable"]
         self.status_code = status_code if type(status_code) is int and 100 <= status_code <= 599 else None
+        self.transport_retry_managed = bool(transport_retry_managed)
         super().__init__(failure["error"])
 
 
