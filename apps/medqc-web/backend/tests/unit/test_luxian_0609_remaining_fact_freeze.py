@@ -80,9 +80,11 @@ async def test_ct_model_change_invalidates_freeze():
 @pytest.mark.asyncio
 async def test_ct_invalid_output_is_not_frozen():
     client = identified(CtClient({"bad": True}))
-    await ct_execute(client)
-    await ct_execute(client)
-    assert client.calls == 2
+    for _ in range(2):
+        result = await ct_execute(client)
+        assert result.decisions[0].evidence_state.value == "technical_error"
+        assert result.llm_call_count == 2
+    assert client.calls == 4
 
 
 @pytest.mark.asyncio
@@ -104,9 +106,11 @@ async def test_ct_source_or_prompt_change_invalidates(monkeypatch, change):
 async def test_privacy_wrapper_configuration_is_used_and_unknown_ct_facts_are_not_frozen():
     from app.services.luxian_0609.llm_prompt_privacy import wrap_luxian_0609_llm_client
     from test_luxian_0609_ct_order_course_consistency import _payload as ct_payload
-    client = identified(CtClient(ct_payload("unknown")))
+    client = identified(CtClient(ct_payload("unknown", clauses=[])))
     for _ in range(2):
-        await ct_execute(wrap_luxian_0609_llm_client(client))
+        result = await ct_execute(wrap_luxian_0609_llm_client(client))
+        assert result.decisions[0].evidence_state.value != "technical_error"
+        assert result.llm_call_count == 1
     assert client.calls == 2
 
 

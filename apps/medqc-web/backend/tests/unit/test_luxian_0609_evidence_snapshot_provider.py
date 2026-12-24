@@ -546,26 +546,25 @@ def test_027_projects_terminal_and_discharge_records_into_the_same_evidence_sess
         row_reader=reader,
     )
 
-    assert calls == [
+    expected_sources = [
+        "daily_course_record",
         "death_record",
         "diagnosis",
         "discharge_record",
         "discharge_record_diagnosis",
+        "first_course_record",
+        "inpat_drug_order",
         "inpat_registration.discharge_horizon",
         "pathology_exam_report",
+        "senior_course_record",
+        "surgery_record",
     ]
+    assert calls == expected_sources
     assert all(
         session.materials.has_source(source_key)
         for source_key in calls
     )
-    assert tuple(item.source_key for item in session.snapshot.observations) == (
-        "death_record",
-        "diagnosis",
-        "discharge_record",
-        "discharge_record_diagnosis",
-        "inpat_registration.discharge_horizon",
-        "pathology_exam_report",
-    )
+    assert tuple(item.source_key for item in session.snapshot.observations) == tuple(expected_sources)
     assert "synthetic-discharge" not in repr(session.snapshot.to_safe_dict())
 
 

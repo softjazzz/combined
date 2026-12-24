@@ -307,8 +307,11 @@ def _prompt(
         "明确区分：已实际实施抢救（包括抢救成功或抢救无效）为 occurred；"
         "拟实施/计划实施、拒绝/取消/未实施、既往抢救史、普通监护或常规治疗、单独出现药品名称或生命体征为 not_occurred；"
         "证据不足或表述矛盾为 unknown。"
-        "evidence_sentences 给出完整句编号、句首提示和在 body 中的 [起点,终点) 字符区间（从0起）。occurred 时请优先在 rescue_occurred.quote 仅填写本篇 evidence_sentences 中证明实际实施的完整句编号，"
-        "例如 D1-S2，不输出编号之外的任何字符。编号仅限事件依据，六项 fields 仍须逐字引用正文。"
+        "evidence_sentences 给出完整句编号、句首提示和在 body 中的 [起点,终点) 字符区间（从0起）。"
+        "occurred 时请优先在 rescue_occurred.quote 仅填写本篇 evidence_sentences 中证明实际实施的单个完整句编号（如 D1-S2）"
+        "或严格连续相邻的完整句编号（如 D1-S1,D1-S2），不输出编号之外的任何字符；"
+        "严禁跳句填写非连续编号（如 D1-S1,D1-S3,D1-S4 均无效），严禁引用其他文书的句子编号（如在本篇为 D1 时引用 D2-S1）。"
+        "编号仅限事件依据，六项 fields 仍须逐字引用正文。"
         "如果单句不足或重复，quote 必须逐字引用本篇 body 中唯一、连续、完整的多句抢救实施依据，保留否定、计划与条件上下文。"
         "从正文开头或句末标点（。！？!?）之后开始，至句末标点（含标点）或正文末尾。"
         "换行不截句；重复句请连同相邻完整句引用，无句末标点时引用全文。不得自行改写或提供坐标。"
@@ -405,7 +408,12 @@ def _classify_rescue_parse_error(
     if finish_reason == "length":
         return "response_parse", "model_output_truncated", "output_truncated", True
     if isinstance(parse_err, _RecoverableFormatError):
-        return parse_err.stage, "model_invalid_output", parse_err.validation_code, False
+        vcode = (
+            "evidence_grounding_failed"
+            if parse_err.validation_code == "non_contiguous_sentence_ids"
+            else parse_err.validation_code
+        )
+        return parse_err.stage, "model_invalid_output", vcode, False
     if isinstance(parse_err, json.JSONDecodeError):
         return "response_parse", "model_invalid_output", "json_decode_error", False
     msg = str(parse_err)
@@ -546,7 +554,11 @@ def _parse(
                 visible_text = prompt_body_by_ref[ref]
                 options = _sentence_options(visible_text, list(by_ref).index(ref) + 1)
                 if any(tok not in options for tok in id_tokens):
-                    raise ValueError("invalid rescue evidence sentence")
+                    raise _RecoverableFormatError(
+                        "invalid rescue evidence sentence",
+                        validation_code="evidence_grounding_failed",
+                        stage="evidence_validation",
+                    )
                 if len(id_tokens) == 1:
                     expanded = options[id_tokens[0]]
                 else:
@@ -558,7 +570,11 @@ def _parse(
                     # 仅允许严格连续相邻句子（句间最多只隔空白），禁止跨句拼接。
                     for idx_s in range(len(spans) - 1):
                         if visible_text[spans[idx_s][1]:spans[idx_s + 1][0]].strip():
-                            raise ValueError("invalid rescue evidence sentence")
+                            raise _RecoverableFormatError(
+                                "invalid rescue evidence sentence: non-contiguous sentence ids",
+                                validation_code="non_contiguous_sentence_ids",
+                                stage="evidence_validation",
+                            )
                     expanded = visible_text[spans[0][0]:spans[-1][1]]
                 raw_occurrence = {**raw_occurrence, "quote": expanded}
         occurrence = _parse_rescue_occurrence(
@@ -1035,12 +1051,22 @@ def execute_rescue_record_completeness(
                     ),
                 )
             # 明确可修复的空回复 / JSON 语法错误 / 整句编号边界错误：最多执行 1 次受控修复重试（总调用 <= 2）
-            repair_hint = (
-                "\n【格式修复要求】上一轮输出未能通过格式或整句边界校验（"
-                f"{fmt_err.validation_code}）。请严格仅输出符合 schema_version=\"{_SCHEMA_VERSION}\" "
-                "的合法 JSON 对象；若 rescue_occurred.status=\"occurred\"，quote 必须使用目录中的完整句子编号"
-                "（如 D1-S1 或连续相邻编号 D1-S1,D1-S2）或完整原文句，严禁截断半句或输出额外说明文字。"
-            )
+            if fmt_err.validation_code in {"non_contiguous_sentence_ids", "evidence_grounding_failed"}:
+                repair_hint = (
+                    "\n【格式修复要求】上一轮输出中 rescue_occurred.quote 的句子编号未通过原文锚定校验（"
+                    f"{fmt_err.validation_code}）。请严格仅输出符合 schema_version=\"{_SCHEMA_VERSION}\" "
+                    "的合法 JSON 对象；若 rescue_occurred.status=\"occurred\"，quote 必须仅从本篇文书自身的 "
+                    "evidence_sentences 目录中选择单个有效句子编号（如 D1-S1）或严格连续相邻的句子编号"
+                    "（如 D1-S1,D1-S2），严禁跳句拼接非连续编号（如 D1-S1,D1-S3,D1-S4），严禁填写不存在的编号"
+                    "或引用其他文书的句子编号，且不得输出额外说明文字。"
+                )
+            else:
+                repair_hint = (
+                    "\n【格式修复要求】上一轮输出未能通过格式或整句边界校验（"
+                    f"{fmt_err.validation_code}）。请严格仅输出符合 schema_version=\"{_SCHEMA_VERSION}\" "
+                    "的合法 JSON 对象；若 rescue_occurred.status=\"occurred\"，quote 必须使用目录中的完整句子编号"
+                    "（如 D1-S1 或连续相邻编号 D1-S1,D1-S2）或完整原文句，严禁截断半句或输出额外说明文字。"
+                )
             retry_started = time.perf_counter()
             try:
                 retry_response = await llm_client.generate(

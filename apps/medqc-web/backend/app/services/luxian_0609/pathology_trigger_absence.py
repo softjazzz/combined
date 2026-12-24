@@ -318,6 +318,7 @@ class PathologyTriggerAbsenceResolution:
     integrity_risk_sources: tuple[str, ...] = ()
     integrity_risk_reasons: tuple[str, ...] = ()
     has_truncated_narrative: bool = False
+    privacy_blocked: bool = False
 
 
 def _clean_text(value: Any) -> str:
@@ -1833,12 +1834,39 @@ async def _execute_pathology_resolution_uncached(
                 require_narrative_verdict=chunk_require_narrative,
             )
 
-        probe_verdict = client_probe(
-            llm_client,
-            prompt,
-            max_completion_tokens=_MAX_COMPLETION_TOKENS,
-            **options,
-        )
+        try:
+            probe_verdict = client_probe(
+                llm_client,
+                prompt,
+                max_completion_tokens=_MAX_COMPLETION_TOKENS,
+                **options,
+            )
+        except Exception as error:
+            if is_luxian_0609_privacy_block(error):
+                return (
+                    PathologyTriggerAbsenceResolution(
+                        confirmed_absent=False,
+                        used_llm=llm_call_count > 0,
+                        llm_call_count=llm_call_count,
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                        total_tokens=total_tokens,
+                        api_time=api_time,
+                        candidate_doc_count=candidate_doc_count,
+                        processed_doc_count=len(completed_doc_indices),
+                        raw_total_chars=raw_total_chars,
+                        sent_total_chars=sent_total_chars,
+                        chunk_count=chunk_total,
+                        uncovered_doc_count=max(0, candidate_doc_count - len(completed_doc_indices)),
+                        uncovered_chars=max(0, raw_total_chars - covered_raw_chars),
+                        narrative_quote=first_verified_quote,
+                        narrative_source_table=first_verified_table,
+                        narrative_quote_verified=any_quote_verified,
+                        privacy_blocked=True,
+                    ),
+                    False,
+                )
+            raise
         if probe_verdict is not None and probe_verdict.status != "ACCEPT":
             if probe_verdict.status == "OVER_BUDGET":
                 return (
@@ -1878,7 +1906,31 @@ async def _execute_pathology_resolution_uncached(
                     **options,
                 )
             except Exception as error:
-                if is_luxian_0609_privacy_block(error) or is_budget_error(error):
+                if is_luxian_0609_privacy_block(error):
+                    return (
+                        PathologyTriggerAbsenceResolution(
+                            confirmed_absent=False,
+                            used_llm=llm_call_count > 0,
+                            llm_call_count=llm_call_count,
+                            prompt_tokens=prompt_tokens,
+                            completion_tokens=completion_tokens,
+                            total_tokens=total_tokens,
+                            api_time=api_time,
+                            candidate_doc_count=candidate_doc_count,
+                            processed_doc_count=len(completed_doc_indices),
+                            raw_total_chars=raw_total_chars,
+                            sent_total_chars=sent_total_chars,
+                            chunk_count=chunk_total,
+                            uncovered_doc_count=max(0, candidate_doc_count - len(completed_doc_indices)),
+                            uncovered_chars=max(0, raw_total_chars - covered_raw_chars),
+                            narrative_quote=first_verified_quote,
+                            narrative_source_table=first_verified_table,
+                            narrative_quote_verified=any_quote_verified,
+                            privacy_blocked=True,
+                        ),
+                        False,
+                    )
+                if is_budget_error(error):
                     raise
                 logger.warning(
                     "pathology_trigger_absence llm chunk %d/%d failed orders=%d snippets=%d",

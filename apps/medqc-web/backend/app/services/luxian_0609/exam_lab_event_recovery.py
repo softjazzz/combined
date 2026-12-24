@@ -164,18 +164,34 @@ async def recover_exam_lab_rule_by_event(
         [Sequence[str], ExamLabTextProjection], Awaitable[Mapping[str, Any]]
     ],
     strict_parser: Callable[..., tuple[ExamLabEventFact, ...]],
+    failed_event_positions: Sequence[int] | None = None,
+    preserved_facts: Sequence[ExamLabEventFact] = (),
 ) -> ExamLabEventRecoveryResult:
-    """逐事件做一次恢复调用；不对任何事件重复重试。"""
+    """逐事件做一次恢复调用；不对任何事件重复重试，且保留已通过的事件事实不重问。"""
 
     family = _family_for_rule(rule_id)
     events = events_for_family(projection, family)
     if len(events) <= 1:
         raise ValueError("event recovery requires multiple events")
 
-    facts: list[ExamLabEventFact] = []
+    preserved_by_pos: dict[int, ExamLabEventFact] = {
+        fact.event_position: fact
+        for fact in preserved_facts
+        if fact.rule_id == rule_id and 1 <= fact.event_position <= len(events)
+    }
+    if failed_event_positions is not None:
+        target_positions = tuple(
+            pos for pos in range(1, len(events) + 1)
+            if pos in set(failed_event_positions) or pos not in preserved_by_pos
+        )
+    else:
+        target_positions = tuple(range(1, len(events) + 1))
+        preserved_by_pos.clear()
+
+    recovered_by_pos: dict[int, ExamLabEventFact] = dict(preserved_by_pos)
     responses: list[Mapping[str, Any]] = []
     attempted_call_count = 0
-    for original_position in range(1, len(events) + 1):
+    for original_position in target_positions:
         event_projection = _event_projection(
             projection,
             rule_id=rule_id,
@@ -212,10 +228,13 @@ async def recover_exam_lab_rule_by_event(
                     else "value"
                 ),
             )
-        facts.append(replace(partition.facts[0], event_position=original_position))
+        recovered_by_pos[original_position] = replace(
+            partition.facts[0], event_position=original_position,
+        )
 
+    ordered_facts = tuple(recovered_by_pos[pos] for pos in range(1, len(events) + 1))
     return ExamLabEventRecoveryResult(
-        facts=tuple(facts),
+        facts=ordered_facts,
         responses=tuple(responses),
         attempted_call_count=attempted_call_count,
     )

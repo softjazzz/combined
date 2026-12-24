@@ -2499,6 +2499,7 @@ async def execute_luxian_0609_native_surgery_gate_rules(
             ))
             continue
         if rule_id == "LX0609-04-02-01":
+            periop_privacy_blocked = False
             if material_review_active() and evidence_snapshot is not None and evidence_materials is not None:
                 from .perioperative_trigger_absence import resolve_perioperative_trigger_absence
                 try:
@@ -2511,11 +2512,29 @@ async def execute_luxian_0609_native_surgery_gate_rules(
                         materials=evidence_materials,
                         llm_client=llm_client,
                     )
+                    periop_privacy_blocked = absence.privacy_blocked
                     llm_call_count += absence.llm_call_count
                     prompt_tokens += absence.prompt_tokens
                     completion_tokens += absence.completion_tokens
                     total_tokens += absence.total_tokens
                     api_time += absence.api_time
+            if periop_privacy_blocked and evidence_snapshot is not None:
+                applicability, evidence_state, qc_direction = STANDARD_DIMENSIONS["technical_error"]
+                decisions.append(
+                    RuleDecision(
+                        rule_id="LX0609-04-02-01",
+                        snapshot_hash=evidence_snapshot.snapshot_hash,
+                        applicability=applicability,
+                        evidence_state=evidence_state,
+                        qc_direction=qc_direction,
+                        reason_code="privacy_guard_blocked",
+                        fact_refs=(),
+                        positive_document_refs=(),
+                        evaluator_version=_TYPED_003_EVALUATOR_VERSION,
+                        confidence=None,
+                    )
+                )
+                continue
             decisions.append(
                 _typed_003_decision(
                     snapshot=evidence_snapshot,

@@ -4668,6 +4668,8 @@ async def execute_luxian_0609_native_surgery_document_rules(
         total_tokens += preop_content.total_tokens
         api_time += preop_content.api_time
 
+    periop_privacy_blocked = False
+    periop_checked_no_surgery = False
     if (
         material_review_active()
         and evidence_snapshot is not None
@@ -4680,6 +4682,7 @@ async def execute_luxian_0609_native_surgery_document_rules(
         except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable):
             has_surgery_rows = True
         if not has_surgery_rows:
+            periop_checked_no_surgery = True
             periop_rules = [
                 rid for rid in ("LX0609-04-01-01", "LX0609-04-04-03") if rid in typed_requested
             ]
@@ -4689,11 +4692,14 @@ async def execute_luxian_0609_native_surgery_document_rules(
                     materials=evidence_materials,
                     llm_client=llm_client,
                 )
+                periop_privacy_blocked = periop_privacy_blocked or absence.privacy_blocked
                 llm_call_count += absence.llm_call_count
                 prompt_tokens += absence.prompt_tokens
                 completion_tokens += absence.completion_tokens
                 total_tokens += absence.total_tokens
                 api_time += absence.api_time
+                if absence.privacy_blocked:
+                    break
                 if not absence.from_cache and not absence.cache_stored and absence.llm_call_count > 0:
                     break
 
@@ -4706,72 +4712,34 @@ async def execute_luxian_0609_native_surgery_document_rules(
                     customer_display_facts.append((rule_id, safe_facts))
                 continue
             assert evidence_snapshot is not None
-            if rule_id == "LX0609-04-01-01":
-                assert evidence_materials is not None
-                (
-                    outcome,
-                    calls,
-                    prompt,
-                    completion,
-                    total,
-                    elapsed,
-                ) = await _typed_029_outcome(
-                    snapshot=evidence_snapshot,
-                    materials=evidence_materials,
-                    llm_client=llm_client,
-                )
-                llm_call_count += calls
-                prompt_tokens += prompt
-                completion_tokens += completion
-                total_tokens += total
-                api_time += elapsed
-                if outcome.customer_display_facts is not None:
-                    customer_display_facts.append(
-                        (rule_id, outcome.customer_display_facts)
+            if (
+                rule_id in {"LX0609-04-01-01", "LX0609-04-04-03"}
+                and periop_privacy_blocked
+                and periop_checked_no_surgery
+            ):
+                decisions.append(
+                    _typed_decision_from_outcome(
+                        outcome=_SurgeryDocumentOutcome(
+                            rule_id=rule_id,
+                            status="technical_error",
+                            reason_code="privacy_guard_blocked",
+                            executor_type="program",
+                        ),
+                        snapshot=evidence_snapshot,
                     )
-            elif rule_id == "LX0609-04-01-02":
-                assert evidence_materials is not None
-                (
-                    outcome,
-                    calls,
-                    prompt,
-                    completion,
-                    total,
-                    elapsed,
-                ) = await _typed_039_controlled_outcome(
-                    snapshot=evidence_snapshot,
-                    materials=evidence_materials,
-                    llm_client=llm_client,
                 )
-                llm_call_count += calls
-                prompt_tokens += prompt
-                completion_tokens += completion
-                total_tokens += total
-                api_time += elapsed
-                if outcome.customer_display_facts is not None:
-                    customer_display_facts.append(
-                        (rule_id, outcome.customer_display_facts)
-                    )
-            else:
-                outcome = _typed_terminal_outcome(
-                    rule_id=rule_id,
-                    snapshot=evidence_snapshot,
-                    materials=evidence_materials,
-                )
-                if rule_id == "LX0609-04-04-02":
+                continue
+            try:
+                if rule_id == "LX0609-04-01-01":
                     assert evidence_materials is not None
-                    outcome, calls, prompt, completion, total, elapsed = await _typed_037_controlled_outcome(
-                        outcome=outcome, snapshot=evidence_snapshot, materials=evidence_materials, llm_client=llm_client,
-                    )
-                    llm_call_count += calls
-                    prompt_tokens += prompt
-                    completion_tokens += completion
-                    total_tokens += total
-                    api_time += elapsed
-                elif rule_id == "LX0609-04-04-03":
-                    assert evidence_materials is not None
-                    outcome, calls, prompt, completion, total, elapsed = await _typed_038_verify_local_anesthesia_semantics(
-                        outcome=outcome,
+                    (
+                        outcome,
+                        calls,
+                        prompt,
+                        completion,
+                        total,
+                        elapsed,
+                    ) = await _typed_029_outcome(
                         snapshot=evidence_snapshot,
                         materials=evidence_materials,
                         llm_client=llm_client,
@@ -4781,12 +4749,85 @@ async def execute_luxian_0609_native_surgery_document_rules(
                     completion_tokens += completion
                     total_tokens += total
                     api_time += elapsed
-                if (
-                    outcome.customer_display_facts is not None
-                ):
-                    customer_display_facts.append(
-                        (rule_id, outcome.customer_display_facts)
+                    if outcome.customer_display_facts is not None:
+                        customer_display_facts.append(
+                            (rule_id, outcome.customer_display_facts)
+                        )
+                elif rule_id == "LX0609-04-01-02":
+                    assert evidence_materials is not None
+                    (
+                        outcome,
+                        calls,
+                        prompt,
+                        completion,
+                        total,
+                        elapsed,
+                    ) = await _typed_039_controlled_outcome(
+                        snapshot=evidence_snapshot,
+                        materials=evidence_materials,
+                        llm_client=llm_client,
                     )
+                    llm_call_count += calls
+                    prompt_tokens += prompt
+                    completion_tokens += completion
+                    total_tokens += total
+                    api_time += elapsed
+                    if outcome.customer_display_facts is not None:
+                        customer_display_facts.append(
+                            (rule_id, outcome.customer_display_facts)
+                        )
+                else:
+                    outcome = _typed_terminal_outcome(
+                        rule_id=rule_id,
+                        snapshot=evidence_snapshot,
+                        materials=evidence_materials,
+                    )
+                    if rule_id == "LX0609-04-04-02":
+                        assert evidence_materials is not None
+                        outcome, calls, prompt, completion, total, elapsed = await _typed_037_controlled_outcome(
+                            outcome=outcome, snapshot=evidence_snapshot, materials=evidence_materials, llm_client=llm_client,
+                        )
+                        llm_call_count += calls
+                        prompt_tokens += prompt
+                        completion_tokens += completion
+                        total_tokens += total
+                        api_time += elapsed
+                    elif rule_id == "LX0609-04-04-03":
+                        assert evidence_materials is not None
+                        outcome, calls, prompt, completion, total, elapsed = await _typed_038_verify_local_anesthesia_semantics(
+                            outcome=outcome,
+                            snapshot=evidence_snapshot,
+                            materials=evidence_materials,
+                            llm_client=llm_client,
+                        )
+                        llm_call_count += calls
+                        prompt_tokens += prompt
+                        completion_tokens += completion
+                        total_tokens += total
+                        api_time += elapsed
+                    if (
+                        outcome.customer_display_facts is not None
+                    ):
+                        customer_display_facts.append(
+                            (rule_id, outcome.customer_display_facts)
+                        )
+            except Exception as error:  # noqa: BLE001
+                from .llm_prompt_privacy import is_luxian_0609_privacy_block
+
+                if is_luxian_0609_privacy_block(error):
+                    decisions.append(
+                        _typed_decision_from_outcome(
+                            outcome=_SurgeryDocumentOutcome(
+                                rule_id=rule_id,
+                                status="technical_error",
+                                reason_code="privacy_guard_blocked",
+                                executor_type="llm",
+                            ),
+                            snapshot=evidence_snapshot,
+                        )
+                    )
+                    continue
+                raise
             assert evidence_materials is not None
             outcome = replace(
                 outcome,

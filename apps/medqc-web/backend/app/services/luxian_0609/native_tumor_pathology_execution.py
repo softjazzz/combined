@@ -415,7 +415,12 @@ def _typed_decision_from_outcome(
     elif outcome.status == "non_compliant":
         dimensions = (*DecisionDimensions.DEFECT, "requirement_violated")
     elif outcome.status == "not_applicable":
-        dimensions = (*DecisionDimensions.NOT_APPLICABLE, "trigger_absent_complete")
+        not_applicable_reason = (
+            "eligibility_not_met"
+            if outcome.rule_id == "LX0609-08-01-04" and outcome.reason_code == "eligibility_not_met"
+            else "trigger_absent_complete"
+        )
+        dimensions = (*DecisionDimensions.NOT_APPLICABLE, not_applicable_reason)
     elif outcome.status == "data_gap":
         # 字段名中带 unavailable 不等于来源未接入。013 已读取到具体病理报告，
         # 只是同一报告缺最终诊断或有效报告时间，必须保留为字段缺口。
@@ -734,12 +739,26 @@ async def _verify_discharge_narrative_malignancy_conflict(
     if supports_strict_json_schema(llm_client):
         options["response_format"] = response_format
 
-    probe_verdict = client_probe(
-        llm_client,
-        prompt,
-        max_completion_tokens=_NARRATIVE_MALIGNANCY_CONFLICT_MAX_TOKENS,
-        **options,
-    )
+    try:
+        probe_verdict = client_probe(
+            llm_client,
+            prompt,
+            max_completion_tokens=_NARRATIVE_MALIGNANCY_CONFLICT_MAX_TOKENS,
+            **options,
+        )
+    except Exception as error:  # noqa: BLE001
+        if is_luxian_0609_privacy_block(error):
+            return _NarrativeMalignancyConflictOutcome(
+                "technical_error",
+                "privacy_guard_blocked",
+                0,
+                0,
+                0,
+                0,
+                0.0,
+                full_narrative_verified=False,
+            )
+        raise
     if probe_verdict is not None and probe_verdict.status != "ACCEPT":
         if probe_verdict.status == "OVER_BUDGET":
             return _NarrativeMalignancyConflictOutcome(
@@ -771,7 +790,16 @@ async def _verify_discharge_narrative_malignancy_conflict(
             if is_budget_error(error):
                 raise
             if is_luxian_0609_privacy_block(error):
-                raise
+                return _NarrativeMalignancyConflictOutcome(
+                    "technical_error",
+                    "privacy_guard_blocked",
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.0,
+                    full_narrative_verified=False,
+                )
             call_error = error
 
     elapsed = perf_counter() - started
@@ -3149,6 +3177,7 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
 
     sample_no_pathology = False
     sample_pathology_truncated = False
+    sample_pathology_privacy_blocked = False
     pathology_absence_rules = [
         r for r in ("LX0609-06-02-01", "LX0609-06-02-02", "LX0609-06-02-03") if r in selected
     ]
@@ -3162,11 +3191,16 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
         sample_pathology_truncated = (
             sample_pathology_truncated or absence_resolution.has_truncated_narrative
         )
+        sample_pathology_privacy_blocked = (
+            sample_pathology_privacy_blocked or absence_resolution.privacy_blocked
+        )
         llm_call_count += absence_resolution.llm_call_count
         prompt_tokens += absence_resolution.prompt_tokens
         completion_tokens += absence_resolution.completion_tokens
         total_tokens += absence_resolution.total_tokens
         api_time += absence_resolution.api_time
+        if absence_resolution.privacy_blocked:
+            break
         if (
             not absence_resolution.from_cache
             and not absence_resolution.cache_stored
@@ -3195,12 +3229,23 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                 for item in evidence_snapshot.observations
                 if item.source_key in PATHOLOGY_COMPLETENESS_SOURCES
             } if session_available else {}
-            substance_result = await verify_pathology_reports_substance(
-                report_rows=materials["pathology_exam_report"].rows,
-                llm_client=llm_client,
-                evidence_materials=evidence_materials if session_available else None,
-                snapshot_hash=evidence_snapshot.snapshot_hash if session_available else "",
-            )
+            try:
+                substance_result = await verify_pathology_reports_substance(
+                    report_rows=materials["pathology_exam_report"].rows,
+                    llm_client=llm_client,
+                    evidence_materials=evidence_materials if session_available else None,
+                    snapshot_hash=evidence_snapshot.snapshot_hash if session_available else "",
+                )
+            except Exception as error:  # noqa: BLE001
+                if is_luxian_0609_privacy_block(error):
+                    emit_outcome(
+                        rule_id,
+                        "technical_error",
+                        "privacy_guard_blocked",
+                        executor_type="llm",
+                    )
+                    continue
+                raise
             llm_call_count += substance_result.llm_call_count
             prompt_tokens += substance_result.prompt_tokens
             completion_tokens += substance_result.completion_tokens
@@ -3224,6 +3269,13 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
             refs_060201 = outcome.fact_refs
             aff_060201 = False
             if (
+                status_060201 == "data_gap"
+                and reason_060201 == "source_empty"
+                and sample_pathology_privacy_blocked
+            ):
+                status_060201 = "technical_error"
+                reason_060201 = "privacy_guard_blocked"
+            elif (
                 status_060201 == "data_gap"
                 and reason_060201 == "source_empty"
                 and sample_pathology_truncated
@@ -3289,6 +3341,14 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
             pathology_present = master.state == "present" or report.state == "present"
             if not pathology_present:
                 if typed_rule and material_review_active() and not sample_no_pathology and master.state == report.state == "empty":
+                    if sample_pathology_privacy_blocked:
+                        emit_outcome(
+                            rule_id,
+                            "technical_error",
+                            "privacy_guard_blocked",
+                            executor_type="program",
+                        )
+                        continue
                     emit_outcome(
                         rule_id,
                         "data_gap",
@@ -4402,6 +4462,75 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                     emit_outcome(rule_id, "data_gap", "semantic_extraction_unresolved", executor_type="llm", fact_refs=refs)
                     continue
                 missing = plan in {"explicit_no_plan", "not_documented"}
+                if missing:
+                    # 方案 B（LX0609-08-01-04 确认口径）：未见正式肿瘤出院治疗/随访计划时，
+                    # 若存在自动出院/拒绝继续诊疗线索，经共享受控医学语义核验确认全部三项条件且
+                    # 无相反证据及材料缺口，判定 S03 not_applicable（绝不判 compliant）。
+                    from .early_discharge_semantics import (
+                        build_discharge_docs_for_early_semantics,
+                        evaluate_08_01_04_early_discharge_decision,
+                        has_early_discharge_or_refusal_signal,
+                        resolve_shared_early_discharge_semantics,
+                    )
+
+                    assert evidence_snapshot is not None
+                    assert evidence_materials is not None
+                    discharge_doc_pairs = evidence_materials.document_rows(
+                        "discharge_record", snapshot=evidence_snapshot
+                    )
+                    early_docs = build_discharge_docs_for_early_semantics(
+                        discharge_rows=discharge_doc_pairs
+                    )
+                    if has_early_discharge_or_refusal_signal([d["text"] for d in early_docs]):
+                        early_assessment = await resolve_shared_early_discharge_semantics(
+                            snapshot=evidence_snapshot,
+                            materials=evidence_materials,
+                            discharge_docs=early_docs,
+                            llm_client=llm_client,
+                        )
+                        llm_call_count += early_assessment.llm_call_count
+                        prompt_tokens += early_assessment.prompt_tokens
+                        completion_tokens += early_assessment.completion_tokens
+                        total_tokens += early_assessment.total_tokens
+                        api_time += early_assessment.api_time
+                        early_action, early_reason = evaluate_08_01_04_early_discharge_decision(
+                            early_assessment
+                        )
+                        if early_action == "not_applicable":
+                            emit_outcome(
+                                rule_id,
+                                "not_applicable",
+                                early_reason,
+                                executor_type="llm",
+                                display_facts={
+                                    "verification_kind": "malignant_discharge_plan_early_discharge_not_applicable",
+                                    "malignant_diagnosis_present": True,
+                                    "early_discharge_confirmed": True,
+                                    "antitumor_treatment_performed": False,
+                                    "external_continued_care_advised": True,
+                                },
+                                fact_refs=refs,
+                                affirmative_applicability=True,
+                            )
+                            continue
+                        if early_action == "data_gap":
+                            emit_outcome(
+                                rule_id,
+                                "data_gap",
+                                early_reason,
+                                executor_type="llm",
+                                fact_refs=refs,
+                            )
+                            continue
+                        if early_action == "technical_error":
+                            emit_outcome(
+                                rule_id,
+                                "technical_error",
+                                early_reason,
+                                executor_type="llm",
+                                fact_refs=refs,
+                            )
+                            continue
                 outcome = _discharge_plan_outcome(
                     plan in {"treatment", "both"}, plan in {"follow_up", "both"},
                     not missing, discharge.rows if missing else (),

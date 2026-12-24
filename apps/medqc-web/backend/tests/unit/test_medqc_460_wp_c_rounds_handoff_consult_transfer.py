@@ -671,7 +671,8 @@ async def test_h02_10_01_01_explicit_facts_senior_takeover_duty_cover_and_s04_mi
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_h03_03_01_05_cdm_c09_complete_record_not_downgraded_by_pdf_lock() -> None:
-    """H03 C09 解阻：CDM 自动模式下完整有效 consultation_record 判 non_compliant，不再被 PDF 专属锁误降级。"""
+    """H03 C09 解阻：CDM 自动模式下完整有效 consultation_record 缺书面处置（missing_feedback）在后续病程覆盖已证时判 non_compliant，
+    未证覆盖时保持 data_gap；而单篇完整记录显性笼统反馈遵循主干 #258 口径直接判 non_compliant。"""
     rows = {
         "consultation_record": [
             {
@@ -679,7 +680,7 @@ async def test_h03_03_01_05_cdm_c09_complete_record_not_downgraded_by_pdf_lock()
                 "document_title": "请会诊执行记录",
                 "record_time": "2026-10-02 15:30:00",
                 "physician_sign": "李医师",
-                "record_content": "请心内科会诊示：建议加用酒石酸美托洛尔片25mg每日两次口服，复查心电图。本科室处理：遵会诊意见执行。",
+                "record_content": "请心内科会诊示：建议加用酒石酸美托洛尔片25mg每日两次口服，复查心电图。",
             }
         ],
         "daily_course_record": [],
@@ -699,7 +700,7 @@ async def test_h03_03_01_05_cdm_c09_complete_record_not_downgraded_by_pdf_lock()
                             "scope": "ordinary",
                             "suggestion_state": "present",
                             "opinion_quotes": ["建议加用酒石酸美托洛尔片25mg每日两次口服，复查心电图。"],
-                            "feedback_quotes": ["遵会诊意见执行。"],
+                            "feedback_quotes": [],
                         }
                     ],
                 },
@@ -711,19 +712,19 @@ async def test_h03_03_01_05_cdm_c09_complete_record_not_downgraded_by_pdf_lock()
                             "medications": [
                                 {
                                     "action_quote": "建议加用酒石酸美托洛尔片25mg每日两次口服",
-                                    "feedback_quote": "遵会诊意见执行。",
-                                    "feedback_kind": "generic",
+                                    "feedback_quote": "",
+                                    "feedback_kind": "missing",
                                     "referent_quote": "",
-                                    "gap_reason": "仅写遵会诊意见执行未写具体用药处置",
+                                    "gap_reason": "会诊后未见书面用药处置记录",
                                 }
                             ],
                             "examinations": [
                                 {
                                     "action_quote": "复查心电图",
-                                    "feedback_quote": "遵会诊意见执行。",
-                                    "feedback_kind": "generic",
+                                    "feedback_quote": "",
+                                    "feedback_kind": "missing",
                                     "referent_quote": "",
-                                    "gap_reason": "仅写遵会诊意见执行未写具体检查安排",
+                                    "gap_reason": "会诊后未见书面检查安排记录",
                                 }
                             ],
                             "therapies": [],
@@ -787,6 +788,83 @@ async def test_h03_03_01_05_cdm_c09_complete_record_not_downgraded_by_pdf_lock()
             evidence_materials=session_unproven.materials,
         )
     assert reduced_unproven.final_state.value == "data_gap"
+
+    # 3) 主干 #258 优先口径：单篇完整会诊记录明确书写尾部笼统套话（本科室处理：遵会诊意见执行。），
+    #    属自身明确缺陷，即使未提供三源覆盖证明也直接判 non_compliant。
+    rows_generic = {
+        **rows,
+        "consultation_record": [
+            {
+                **rows["consultation_record"][0],
+                "record_content": "请心内科会诊示：建议加用酒石酸美托洛尔片25mg每日两次口服，复查心电图。本科室处理：遵会诊意见执行。",
+            }
+        ],
+    }
+    stub_generic = _StubLLM(
+        [
+            {
+                "schema_version": f"{consult_rec.SCHEMA_VERSION}-opinions",
+                "documents": [
+                    {
+                        "ref": "consultation_record-1",
+                        "scope": "ordinary",
+                        "suggestion_state": "present",
+                        "opinion_quotes": ["建议加用酒石酸美托洛尔片25mg每日两次口服，复查心电图。"],
+                        "feedback_quotes": ["遵会诊意见执行。"],
+                    }
+                ],
+            },
+            {
+                "schema_version": consult_rec.SCHEMA_VERSION,
+                "documents": [
+                    {
+                        "ref": "consultation_record-1",
+                        "medications": [
+                            {
+                                "action_quote": "建议加用酒石酸美托洛尔片25mg每日两次口服",
+                                "feedback_quote": "遵会诊意见执行。",
+                                "feedback_kind": "generic",
+                                "referent_quote": "",
+                                "gap_reason": "仅写遵会诊意见执行未写具体用药处置",
+                            }
+                        ],
+                        "examinations": [
+                            {
+                                "action_quote": "复查心电图",
+                                "feedback_quote": "遵会诊意见执行。",
+                                "feedback_kind": "generic",
+                                "referent_quote": "",
+                                "gap_reason": "仅写遵会诊意见执行未写具体检查安排",
+                            }
+                        ],
+                        "therapies": [],
+                        "other_actions": [],
+                    }
+                ],
+            },
+        ]
+    )
+    with case_material.activate(_cdm_auto_state(rows_generic)), material_review():
+        session_generic = _build_session((consult_rec.RULE_ID,), rows_generic)
+        exec_generic = await consult_exec.execute_luxian_0609_native_consultation_episode_rules(
+            rule_ids=(consult_rec.RULE_ID,),
+            decision_rule_ids=(consult_rec.RULE_ID,),
+            institute_id="INST-C",
+            patient_id="PAT-C",
+            visit_id="VIS-C",
+            source_schema=None,
+            evidence_snapshot=session_generic.snapshot,
+            evidence_materials=session_generic.materials,
+            llm_client=stub_generic,
+        )
+        reduced_generic, = bind_and_reduce_luxian_0609_rule_decisions(
+            decisions=exec_generic.decisions,
+            expected_rule_ids=(consult_rec.RULE_ID,),
+            snapshot=session_generic.snapshot,
+            evidence_materials=session_generic.materials,
+        )
+    assert reduced_generic.final_state.value == "non_compliant"
+    assert reduced_generic.reason_code == "requirement_violated"
 
 
 @pytest.mark.unit

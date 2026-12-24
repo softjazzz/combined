@@ -6951,21 +6951,41 @@ async def _execute_disposition_rule(
     evidence_materials, evidence_snapshot, decision_rule_ids,
 ) -> NativeConsultationEpisodeExecutionResult:
     typed = frozenset(decision_rule_ids)
-    from ..automatic_material_scope import source_scope
+    from ..automatic_material_scope import source_scope, source_scope_query_healthy
     from ..material_review import (
         material_review_active,
         single_document_deficiency_evaluable,
+        source_coverage_proven,
         submitted_sample_has_sources,
     )
-    from .consultation_disposition_record import DispositionRecordOutcome
+    from .consultation_disposition_record import (
+        DispositionRecordOutcome,
+        has_active_consultation_order_rows,
+    )
     from .positive_evidence_admission import usable_documents
 
     positive_document_refs = ()
+    no_consultation_order_verified = False
     try:
         rows, document_issue = usable_documents(_read_rows(
             institute_id=institute_id, patient_id=patient_id, visit_id=visit_id, source_schema=source_schema,
             evidence_materials=evidence_materials, evidence_snapshot=evidence_snapshot))
         documents = _documents(rows)
+        # 仅对 LX0609-03-01-05：当权威记录/提交时间为空但 CDM 存在 consultation_time 时，
+        # 仅用于会诊后病程时间窗排序与防跨事件借用，不改写 03-01-01..04 共享的 _documents 契约。
+        if documents:
+            row_consult_time_by_idx: dict[str, str] = {}
+            for idx, row in enumerate(rows, start=1):
+                ctime = _clean(row.get("consultation_time"))
+                if ctime:
+                    row_consult_time_by_idx[f"{_SOURCE_KEY}-{idx}"] = ctime
+            if row_consult_time_by_idx:
+                documents = tuple(
+                    {**doc, "time": row_consult_time_by_idx[doc["ref"]]}
+                    if not doc.get("time") and doc["ref"] in row_consult_time_by_idx
+                    else doc
+                    for doc in documents
+                )
         rows_by_doc_ref: dict[str, Mapping[str, Any]] = {
             f"{_SOURCE_KEY}-{idx}": row for idx, row in enumerate(rows, start=1)
         }
@@ -6977,12 +6997,9 @@ async def _execute_disposition_rule(
         affirmative_absence_na = False
 
         if not documents and not document_issue:
-            # H03：consultation_record 为空时的分支处理：
-            # 1) 若日常病程/上级查房含会诊线索 -> 允许可靠还原会诊科室、完整意见与逐项书面落实；
-            # 2) 若仅见有效会诊医嘱而病程无可靠还原 -> 绝不认定已完成会诊，返回 data_gap；
-            # 3) 若零有效会诊医嘱、零有效 consultation_record 且具备非空有效病程/出院记录 ->
-            #    由受控 LLM 正向确认本次住院未发生院内会诊并记录 verified absence 放行 not_applicable。
-            nd_orders: tuple[Mapping[str, Any], ...] = ()
+            # 零会诊记录时优先遵循主干 #258 精确非子串会诊医嘱撤销保护与双源覆盖证明，
+            # 同时保留 #254 H03 病程会诊还原及未证覆盖时的受控无会诊正向核验。
+            nondrug_rows: tuple[Mapping[str, Any], ...] | None = None
             nd_order_unhealthy = False
             try:
                 raw_nd = _read_rows(
@@ -6995,11 +7012,16 @@ async def _execute_disposition_rule(
                     evidence_snapshot=evidence_snapshot,
                     allow_truncated=False,
                 )
-                nd_orders = tuple(raw_nd)
+                nondrug_rows = tuple(raw_nd)
             except (_SourceGap, _SourceTechnical):
                 nd_order_unhealthy = True
-            effective_consult_orders = tuple(
-                row for row in nd_orders if is_effective_consultation_order(row)
+            has_active_consult_orders = bool(
+                nondrug_rows is not None and has_active_consultation_order_rows(nondrug_rows)
+            )
+            effective_consult_orders = (
+                tuple(row for row in nondrug_rows if has_active_consultation_order_rows((row,)))
+                if nondrug_rows is not None
+                else ()
             )
             for src_key in ("senior_course_record", "daily_course_record", "discharge_record"):
                 try:
@@ -7056,16 +7078,23 @@ async def _execute_disposition_rule(
                 if (
                     outcome.status == "not_applicable"
                     and outcome.reason == "trigger_absent_complete"
-                    and not effective_consult_orders
+                    and not has_active_consult_orders
                     and not nd_order_unhealthy
                 ):
                     record_verified_consultation_absence(
                         snapshot=evidence_snapshot,
                         materials=evidence_materials,
                     )
-            elif effective_consult_orders:
-                # 仅见会诊医嘱绝不认定已完成会诊，也不判无会诊不适用。
-                outcome = DispositionRecordOutcome("data_gap", "positive_assertion_not_explicit")
+            elif has_active_consult_orders:
+                # 存在未撤销会诊医嘱时（以主干 #258 精确非子串撤销保护为准），绝不得判不适用。
+                outcome = DispositionRecordOutcome("data_gap", "source_empty")
+            elif (
+                nondrug_rows is not None
+                and evidence_materials is not None
+                and source_coverage_proven(evidence_materials, _SOURCE_KEY, "inpat_nondrug_order")
+            ):
+                no_consultation_order_verified = True
+                outcome = await check_disposition_record(documents=documents, llm_client=llm_client)
             elif (
                 material_review_active()
                 and evidence_snapshot is not None
@@ -7214,10 +7243,27 @@ async def _execute_disposition_rule(
                     materials=evidence_materials,
                 )
             )
+        consult_scope = (
+            evidence_materials.scope(_SOURCE_KEY)
+            if evidence_materials is not None and hasattr(evidence_materials, "scope")
+            else source_scope(_SOURCE_KEY)
+        )
+        consult_scope_healthy = consult_scope is None or source_scope_query_healthy(consult_scope)
+        docs_by_ref_for_identity = {doc["ref"]: doc for doc in documents}
+        eligible_post_opinion_generic_refs = (
+            tuple(
+                ref
+                for ref in outcome.post_opinion_generic_defect_refs
+                if _clean((docs_by_ref_for_identity.get(ref) or {}).get("document_id"))
+            )
+            if (not document_issue and consult_scope_healthy)
+            else ()
+        )
         verified_defect_refs = tuple(
             dict.fromkeys(
                 (
                     *outcome.generic_feedback_refs,
+                    *eligible_post_opinion_generic_refs,
                     *(
                         ()
                         if document_issue
@@ -7247,6 +7293,12 @@ async def _execute_disposition_rule(
             DISPOSITION_RECORD_RULE_ID in typed
             and verified_defect_refs
             and verified_defect_refs != outcome.fact_refs
+            and not source_coverage_proven(
+                evidence_materials,
+                _SOURCE_KEY,
+                "daily_course_record",
+                "senior_course_record",
+            )
         ):
             if material_review_active() or (
                 (scope := source_scope(_SOURCE_KEY)) is not None
@@ -7354,8 +7406,13 @@ async def _execute_disposition_rule(
                 else:
                     outcome = replace(outcome, status="data_gap", reason="source_empty", fact_refs=())
             else:
+                target_obs_sources = (
+                    {_SOURCE_KEY, "inpat_nondrug_order"}
+                    if no_consultation_order_verified
+                    else {_SOURCE_KEY}
+                )
                 refs = tuple(item.snapshot_ref.removeprefix("sha256:")
-                             for item in evidence_snapshot.observations if item.source_key == _SOURCE_KEY) if evidence_snapshot is not None else ()
+                             for item in evidence_snapshot.observations if item.source_key in target_obs_sources) if evidence_snapshot is not None else ()
                 outcome = replace(outcome, fact_refs=refs)
         elif DISPOSITION_RECORD_RULE_ID in typed and outcome.fact_refs:
             try:

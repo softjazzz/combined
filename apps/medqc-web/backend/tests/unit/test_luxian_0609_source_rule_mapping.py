@@ -15,8 +15,8 @@ from app.services.luxian_0609.source_rule_mapping import (
 
 
 EXPECTED_REGISTRY_VERSION = "lx0609-source-registry-v39-primary-documents"
-# 物理查询版本未变。合并补充 06-02-02 上级查房取材来源、06-01-04/05 与 06-03-03/04 出院记录兜底来源、围术期/病理正向临床经过支撑来源（MEDQC-611-BUSINESS-FIX-01），CT/MRI 06-01-01~05 方案 B 核验来源（MEDQC-CTMRI-FIX-01），以及 06-03-02 零培养方案 B 正向核验出院/病程来源（MEDQC-460-ALTERNATIVE-EVIDENCE-FIX-01）。
-EXPECTED_MAPPING_DIGEST = "d86cab851b80cd3d7ccda228f9eb963c9c33af4d224c828e95a402daf06eec02"
+# 物理查询版本未变。合并补充 06-02-02 上级查房取材来源、06-01-04/05 与 06-03-03/04 出院记录兜底来源、围术期/病理正向临床经过支撑来源（MEDQC-611-BUSINESS-FIX-01），CT/MRI 06-01-01~05 方案 B 核验来源（MEDQC-CTMRI-FIX-01），08-01-04/08-01-05 自动出院方案 B 临床治疗与病程交叉核验来源（MEDQC-ONCOLOGY-DISCHARGE-PLAN-FIX-01），以及 06-03-02 零培养方案 B 正向核验出院/病程来源（MEDQC-460-ALTERNATIVE-EVIDENCE-FIX-01）。
+EXPECTED_MAPPING_DIGEST = "6df58be0d8c43cef7d41cd7783eb07bfb565dea3e5925ebc02f55d3d4c5a0247"
 
 
 def test_mapping_binds_source_registry_version_and_digest() -> None:
@@ -79,6 +79,12 @@ def test_observed_material_supports_course_and_discharge_exclusions() -> None:
         "LX0609-06-03-03",
         "LX0609-06-03-04",
     } <= set(entries["discharge_record"].decision_support_rules)
+    # 锁定 MEDQC-ONCOLOGY-DISCHARGE-PLAN-FIX-01 自动出院方案 B 临床治疗与病程交叉核验来源。
+    assert {"LX0609-08-01-04", "LX0609-08-01-05"} <= set(entries["inpat_drug_order"].decision_support_rules)
+    assert {"LX0609-08-01-04", "LX0609-08-01-05"} <= set(entries["daily_course_record"].decision_support_rules)
+    assert {"LX0609-08-01-04", "LX0609-08-01-05"} <= set(entries["senior_course_record"].decision_support_rules)
+    assert {"LX0609-08-01-04", "LX0609-08-01-05"} <= set(entries["first_course_record"].decision_support_rules)
+    assert "LX0609-08-01-04" in entries["surgery_record"].decision_support_rules
 
 
 def test_mapping_covers_all_three_dependency_categories_without_loss() -> None:

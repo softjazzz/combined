@@ -18,6 +18,11 @@ from ..evidence_material import EvidenceMaterialTruncated, EvidenceMaterialUnava
 from ...qc_execution_errors import safe_model_output_reason
 from ..llm_prompt_privacy import classify_luxian_0609_llm_call_failure, redact_luxian_0609_patient_privacy
 from ..positive_evidence_admission import document_content_integrity_issue, document_validity_issue
+from ..early_discharge_semantics import (
+    evaluate_08_01_05_treatment_scheme_b,
+    has_early_discharge_or_refusal_signal,
+    resolve_shared_early_discharge_semantics,
+)
 from .discharge_documentation import discharge_narrative_issue
 from ..structured_output import structured_output_kwargs
 
@@ -423,6 +428,113 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
         [{"document_index": d["document_index"], "state": "uncertain", "start": None, "end": None}
          for d in discharges] for _ in events], [])
     docs_by_index = {d["document_index"]: d for d in docs}
+    # 方案 B（LX0609-08-01-05 补充口径）：仅作用于“具体诊疗措施（treatment）”单一要素。
+    # 患者主动提前出院且实际仅完成诊断性检查检验时，共享受控医学语义核验可认定 treatment=present；
+    # 严禁改判整条规则为不适用，病情演变/疗效转归/结构化重要事件均保持完全独立核查，
+    # 且严格保护 S02/S03/S04/S05/S07/S08/S09/S12/S14。
+    early_discharge_gap_reason = ""
+    early_discharge_tech_error = ""
+    early_treatment_forced_missing_refs: list[str] = []
+    if discharges and has_early_discharge_or_refusal_signal([d["text"] for d in discharges]):
+        early_assessment = await resolve_shared_early_discharge_semantics(
+            snapshot=snapshot,
+            materials=materials,
+            discharge_docs=discharges,
+            llm_client=llm_client,
+        )
+        metrics["llm_call_count"] += early_assessment.llm_call_count
+        metrics["prompt_tokens"] += early_assessment.prompt_tokens
+        metrics["completion_tokens"] += early_assessment.completion_tokens
+        metrics["total_tokens"] += early_assessment.total_tokens
+        metrics["api_time"] += early_assessment.api_time
+        scheme_b_action, scheme_b_reason = evaluate_08_01_05_treatment_scheme_b(early_assessment)
+        if scheme_b_action == "upgrade_present":
+            span = early_assessment.grounded_diagnostic_workup_span or early_assessment.grounded_self_discharge_span
+            for check in checks:
+                if check["field"] != "treatment":
+                    continue
+                target_doc = docs_by_index.get(check["document_index"])
+                if target_doc is None:
+                    continue
+                doc_text = target_doc["text"]
+                start = span.start if (span is not None and span.document_index == check["document_index"]) else None
+                end = span.end if (span is not None and span.document_index == check["document_index"]) else None
+                if (
+                    not isinstance(start, int)
+                    or not isinstance(end, int)
+                    or not (0 <= start < end <= len(doc_text))
+                ):
+                    quote_text = span.quote if span is not None else ""
+                    pos = doc_text.find(quote_text) if quote_text else -1
+                    if pos >= 0 and quote_text:
+                        start, end = pos, pos + len(quote_text)
+                    else:
+                        segs = [s for s in stages.segments(doc_text) if s["text"].strip()]
+                        if segs:
+                            start, end = int(segs[0]["start"]), int(segs[0]["end"])
+                if isinstance(start, int) and isinstance(end, int) and 0 <= start < end <= len(doc_text):
+                    check["state"] = "present"
+                    check["start"] = start
+                    check["end"] = end
+                    check["basis"] = stages.clean_basis(
+                        "患者主动提前出院，住院期间仅完成所列检查检验，出院记录已具体记载检查项目及提前终止诊疗经过，无已实施重要治疗遗漏证据"
+                    )
+                    excerpt = stages.compact_excerpt(doc_text[start:end])
+                    if excerpt:
+                        check["excerpt"] = excerpt
+                    # 同步清理该 check 原可能携带的冲突项，保证与 present 合同自洽。
+                    check_idx = checks.index(check)
+                    conflicts = [c for c in conflicts if c.get("check_index") != check_idx]
+        elif scheme_b_action == "force_missing":
+            tx_quote = (
+                stages.compact_excerpt(early_assessment.grounded_actual_treatment_span.quote, limit=48)
+                if early_assessment.grounded_actual_treatment_span is not None
+                else ""
+            )
+            forced_basis = stages.clean_basis(
+                f"临床资料证实住院期间已实施重要治疗（{tx_quote}），但出院记录未如实记载具体治疗措施"
+                if tx_quote
+                else "临床资料证实住院期间已实施重要治疗措施，但出院记录未如实记载"
+            )
+            for idx_c, check in enumerate(checks):
+                if check["field"] != "treatment":
+                    continue
+                check["state"] = "missing"
+                check["start"] = None
+                check["end"] = None
+                check["basis"] = forced_basis
+                check.pop("excerpt", None)
+                conflicts = [c for c in conflicts if c.get("check_index") != idx_c]
+                dref = docs_by_index[check["document_index"]]["document_ref"]
+                if dref not in early_treatment_forced_missing_refs:
+                    early_treatment_forced_missing_refs.append(dref)
+        elif scheme_b_action == "deny_exemption":
+            # S02 保护：若患者确系仅完成检查检验且出院记录仅笼统表述（未具体列明检查项目），
+            # 即使 Stage A 宽松标为 present，也不得放行，仍须判为缺失。
+            if (
+                early_assessment.status == "resolved"
+                and early_assessment.self_discharge_status == "confirmed"
+                and early_assessment.actual_treatment_status == "diagnostic_only_confirmed"
+                and not early_assessment.diagnostic_workup_concretely_documented
+            ):
+                for idx_c, check in enumerate(checks):
+                    if check["field"] != "treatment" or check["state"] != "present":
+                        continue
+                    check["state"] = "missing"
+                    check["start"] = None
+                    check["end"] = None
+                    check["basis"] = stages.clean_basis(
+                        "患者主动出院但出院记录仅笼统表述检查过程，未具体写明实际完成的检查检验项目"
+                    )
+                    check.pop("excerpt", None)
+                    conflicts = [c for c in conflicts if c.get("check_index") != idx_c]
+                    dref = docs_by_index[check["document_index"]]["document_ref"]
+                    if dref not in early_treatment_forced_missing_refs:
+                        early_treatment_forced_missing_refs.append(dref)
+        elif scheme_b_action == "block_source_gap":
+            early_discharge_gap_reason = scheme_b_reason or "source_readiness_unproven"
+        elif scheme_b_action == "block_technical_error":
+            early_discharge_tech_error = scheme_b_reason or "model_invalid_output"
     # #13 B / P0-2：当 discharge_record 完整有效且前提客观临床事件来自权威记录（非 uncertain）时，
     # 解除 automatic 模式下把 Stage C 明确 missing 无条件降级为 unresolved -> linkage_unresolved 的锁死。
     discharges_complete = bool(discharges) and all(
@@ -490,8 +602,18 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
     positive_refs = tuple(dict.fromkeys((
         *(docs_by_index[check["document_index"]]["document_ref"]
           for check in checks if check["state"] == "missing" and automatic),
+        *early_treatment_forced_missing_refs,
         *c_missing_discharge_refs,
     )))
+    has_independent_non_treatment_defect = any(
+        check["field"] != "treatment" and check["state"] == "missing" for check in checks
+    ) or any(
+        match["state"] == "missing" for event in published_events for match in event["matches"]
+    )
+    if early_discharge_tech_error and not has_independent_non_treatment_defect:
+        return CourseOutcome("technical_error", early_discharge_tech_error, tuple(refs), facts, **metrics)
+    if early_discharge_gap_reason and not has_independent_non_treatment_defect:
+        return CourseOutcome("data_gap", early_discharge_gap_reason, tuple(refs), **metrics)
     if material_review_active() and stage_errors and not positive_refs:
         # A 的独立缺陷继续交付，其余情况区分模型故障与语义不确定。
         return CourseOutcome("technical_error", stage_errors.get("A") or stage_errors["C"], tuple(refs), facts, **metrics)

@@ -18,6 +18,12 @@ TUMOR_PATHOLOGY_CUSTOMER_RULE_IDS = frozenset(
 _PATHOLOGY_SOURCES = frozenset({"pathology_exam_master", "pathology_exam_report"})
 _TARGET_SOURCES = ("surgery_record", "daily_course_record")
 _LX019_TARGET_SOURCES = (*_TARGET_SOURCES, "senior_course_record")
+_LX019_ALLOWED_CHECKED_TARGET_COMBINATIONS = (
+    ("surgery_record",),
+    ("surgery_record", "senior_course_record"),
+    ("surgery_record", "daily_course_record"),
+    _LX019_TARGET_SOURCES,
+)
 _DATETIME = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
 _DOCUMENT_REF = re.compile(r"[a-f0-9]{64}")
 _COMPLETENESS_STATUSES = frozenset({"compliant", "non_compliant", "not_applicable", "data_gap"})
@@ -237,17 +243,12 @@ def _safe_019(raw: Mapping[str, Any]) -> dict[str, Any] | None:
     if raw.get("verification_kind") == "pathology_report_field_gap":
         return _safe_013(raw)
     raw_checked = raw.get("checked_target_sources")
-    checked = _safe_checked_sources(
-        raw_checked,
-        expected=(
-            _LX019_TARGET_SOURCES
-            if isinstance(raw_checked, list) and len(raw_checked) == 3
-            # 有手术记录时 019 只核对手术记录。
-            else ("surgery_record",)
-            if isinstance(raw_checked, list) and len(raw_checked) == 1
-            else _TARGET_SOURCES
-        ),
-    )
+    checked: list[dict[str, str]] | None = None
+    if isinstance(raw_checked, list):
+        for expected in _LX019_ALLOWED_CHECKED_TARGET_COMBINATIONS:
+            checked = _safe_checked_sources(raw_checked, expected=expected)
+            if checked is not None:
+                break
     if raw.get("verification_kind") == "pathology_sampling_documentation_check":
         triggers = _safe_sources(
             raw.get("pathology_trigger_sources"),
@@ -364,6 +365,29 @@ def _safe_027(raw: Mapping[str, Any]) -> dict[str, Any] | None:
             return None
         return {"verification_kind": "malignant_diagnosis_applicability_uncertain",
                 "malignancy_state": "unknown", "uncertain_diagnosis_count": count}
+    if raw.get("verification_kind") == "malignant_discharge_plan_early_discharge_not_applicable":
+        if (
+            set(raw)
+            != {
+                "verification_kind",
+                "malignant_diagnosis_present",
+                "early_discharge_confirmed",
+                "antitumor_treatment_performed",
+                "external_continued_care_advised",
+            }
+            or raw.get("malignant_diagnosis_present") is not True
+            or raw.get("early_discharge_confirmed") is not True
+            or raw.get("antitumor_treatment_performed") is not False
+            or raw.get("external_continued_care_advised") is not True
+        ):
+            return None
+        return {
+            "verification_kind": "malignant_discharge_plan_early_discharge_not_applicable",
+            "malignant_diagnosis_present": True,
+            "early_discharge_confirmed": True,
+            "antitumor_treatment_performed": False,
+            "external_continued_care_advised": True,
+        }
     plan_items = raw.get("plan_items")
     required = ("future_plan", "tumor_treatment", "follow_up")
     if (
@@ -429,6 +453,8 @@ def tumor_pathology_customer_fact_status_is_valid(
         # 该事实是**纯展示事实**，不参与判定，故接受 `data_gap` 不放松任何判据。
         # 作用域仅限 `LX0609-08-01-04`，`013`/`019`/`026` 不受影响。
         return normalized_status in {"uncertain", "data_gap"}
+    if normalized_rule_id == "LX0609-08-01-04" and safe_facts.get("verification_kind") == "malignant_discharge_plan_early_discharge_not_applicable":
+        return normalized_status == "not_applicable"
     if normalized_rule_id in {"LX0609-06-02-03", "LX0609-08-01-04"}:
         if (
             normalized_rule_id == "LX0609-06-02-03"

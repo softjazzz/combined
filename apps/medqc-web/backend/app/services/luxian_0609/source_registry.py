@@ -495,10 +495,13 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
     "LX0609-01-02-02": ("first_course_record_diagnosis",),
     "LX0609-04-01-04": ("presurg_summary", "surgery_record", "senior_course_record"),
     "LX0609-04-01-05": ("presurg_discussion",),
-    # 027 需要同一快照内的病历阶段、互斥死亡终末事实、恶性事实与正式出院记录。
+    # 027 需要同一快照内的病历阶段、互斥死亡终末事实、恶性事实、正式出院记录，
+    # 以及自动出院方案 B 核验所需的临床治疗/病程交叉核验来源。
     "LX0609-08-01-04": (
         "diagnosis", "discharge_record_diagnosis", "pathology_exam_report",
         "inpat_registration.discharge_horizon", "discharge_record", "death_record",
+        "inpat_drug_order", "surgery_record", "daily_course_record",
+        "senior_course_record", "first_course_record",
     ),
     # 028 的客户文书范围只有病程，必须额外绑定严格已实施手术事实，
     # 禁止从病程关键词推断当前手术。
@@ -718,12 +721,15 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "discharge_record", "inpat_registration", "death_record",
         "evaluation_context.horizon",
     ),
-    # 用户口径（2026-10-11）：重要住院事件按结构化来源由程序确定，不再读病程。
+    # 用户口径（2026-10-11）：重要住院事件按结构化来源由程序确定；
+    # 自动出院方案 B（仅作用于具体诊疗措施要素）补充医嘱与病程交叉核验以防止遗漏已实施重要治疗或把材料缺失误判为未治疗。
     # 死亡与普通出院互斥，允许绑定同次住院的死亡记录作为正向不适用依据。
     "LX0609-08-01-05": ("discharge_record", "inpat_registration", "death_record",
                         "surgery_record", "pathology_exam_report",
                         "bloodtrans_record", "rescue_record", "transfer_out_record", "transfer_in_record",
-                        "crisis_value_record", "inpat_nondrug_order", "discharge_record_diagnosis"),
+                        "crisis_value_record", "inpat_nondrug_order", "discharge_record_diagnosis",
+                        "inpat_drug_order", "daily_course_record", "senior_course_record",
+                        "first_course_record"),
     "LX0609-04-05-01": (
         "evaluation_context.horizon", "surgery_record", "postsurg_firstcourse_record",
     ),

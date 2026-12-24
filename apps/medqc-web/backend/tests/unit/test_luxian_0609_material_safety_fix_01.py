@@ -335,19 +335,46 @@ async def test_group_a_06_out_of_window_round_in_window_submit_is_not_compliant(
 
 @pytest.mark.asyncio
 async def test_group_a_07_submit_datetime_only_never_masquerades_as_round_time() -> None:
-    final, _, _ = await _run_068_formal(
-        senior_rows=(
+    """方案 B（MEDQC-D2-068-TECH-FIX-01）：上级查房缺真实业务时间时允许 submit_datetime 作代理，
+    但必须显式标注 approval_time_basis='submit_time_proxy' 且严禁伪装为真实查房时间；日常病程禁用代理。"""
+    from app.services.luxian_0609.extended_document.shared import (
+        resolve_predischarge_course_business_time_068,
+        resolve_senior_round_event_time_strict,
+    )
+
+    senior_row = {
+        "document_id": "SR-SUB-ONLY",
+        "record_time": None,
+        "record_datetime": None,
+        "submit_time": "2026-07-03 08:30:00",
+        "submit_datetime": "2026-07-03 08:30:00",
+        "record_content": "主任医师查房后同意患者今日出院。",
+    }
+    # 严禁将 submit_datetime 伪装为真实查房业务时间
+    assert resolve_senior_round_event_time_strict(senior_row) is None
+    assert resolve_predischarge_course_business_time_068("senior_course_record", senior_row) is None
+
+    final, _, _ = await _run_068_formal(senior_rows=(senior_row,))
+    assert (final["status"], final["reason_code"]) == ("compliant", "requirement_satisfied")
+    facts = final.get("customer_display_facts") or {}
+    assert facts.get("approval_time_basis") == "submit_time_proxy"
+
+    # 日常病程仍严禁使用 submit_datetime 代理
+    daily_only_final, _, _ = await _run_068_formal(
+        daily_rows=(
             {
-                "document_id": "SR-SUB-ONLY",
+                "document_id": "DR-SUB-ONLY",
                 "record_time": None,
                 "record_datetime": None,
-                "submit_time": "2026-07-03 08:30:00",
                 "submit_datetime": "2026-07-03 08:30:00",
-                "record_content": "主任医师查房后同意患者今日出院。",
+                "record_content": "上级医师查房同意患者今日出院。",
             },
         ),
     )
-    assert (final["status"], final["reason_code"]) == ("data_gap", "authoritative_time_missing")
+    assert (daily_only_final["status"], daily_only_final["reason_code"]) == (
+        "data_gap",
+        "authoritative_time_missing",
+    )
 
 
 @pytest.mark.asyncio

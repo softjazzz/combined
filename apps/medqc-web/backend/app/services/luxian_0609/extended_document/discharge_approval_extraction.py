@@ -136,6 +136,7 @@ class _RecoveryPlan:
         "passage_reference_missing",
         "document_mapping_missing",
         "format_repair",
+        "schema_repair",
         "automatic_evidence_missing",
     ]
     target_ids: tuple[str, ...]
@@ -950,6 +951,7 @@ def _parse(
     passages: Mapping[str, tuple[_Passage, ...]] | None = None,
     *,
     allow_recovery_plan: bool = False,
+    allow_schema_repair: bool = False,
 ) -> tuple[DischargeApprovalAssertion, ...]:
     raw = content
     if not isinstance(raw, str) or not raw.strip():
@@ -985,7 +987,18 @@ def _parse(
     if not isinstance(payload, dict) or set(payload) != {"schema_version", "items"}:
         raise ValueError("invalid extraction fields")
     version = PASSAGE_SCHEMA_VERSION if passages is not None else SCHEMA_VERSION
-    if payload["schema_version"] != version or not isinstance(payload["items"], list):
+    if not isinstance(payload["items"], list):
+        raise ValueError("invalid extraction schema")
+    if payload["schema_version"] != version:
+        if (allow_recovery_plan or allow_schema_repair) and passages is not None:
+            raise _RecoverableParseFailure(
+                "invalid extraction schema",
+                _RecoveryPlan(
+                    kind="schema_repair",
+                    target_ids=tuple(item.local_doc_id for item in documents),
+                    verified_assertions={},
+                ),
+            )
         raise ValueError("invalid extraction schema")
     items = payload["items"]
     documents_by_id = {item.local_doc_id: item for item in documents}
@@ -1190,10 +1203,12 @@ async def _extract_discharge_approval_once(
     passage_reference_correction: bool = False,
     missing_mapping_correction: bool = False,
     format_repair_correction: bool = False,
+    schema_repair_correction: bool = False,
     automatic_evidence_correction: bool = False,
     event_relation_correction: bool = False,
     numbered_passages: bool = False,
     allow_recovery_plan: bool = False,
+    allow_schema_repair: bool = False,
 ) -> DischargeApprovalExtraction:
     try:
         validated = _validated_documents(documents)
@@ -1274,6 +1289,11 @@ async def _extract_discharge_approval_once(
                 "请严格仅输出单个合法 JSON 对象，不要包含解释文字或多余字符。"
                 if format_repair_correction else ""
             ) + (
+                f"\n【schema_version 修复要求】上一轮返回的顶层 schema_version 与协议要求不一致。"
+                f"请严格将顶层 schema_version 原样设为\"{PASSAGE_SCHEMA_VERSION if passages is not None else SCHEMA_VERSION}\""
+                "（逐字符一致，不得改写或拼错版本号），并仅输出单个合法 JSON 对象。"
+                if schema_repair_correction else ""
+            ) + (
                 "\n【自动出院证据补核】上一轮返回涉及自动出院但缺少必需的 automatic_discharge_evidence 三项证据对象。"
                 "请完整输出 automatic_discharge_evidence（senior_consulted_passage_id、risk_informed_or_dissuaded_passage_id、"
                 "form_signed_passage_id；原文确无对应独立事实时填空字符串\"\"）以及 automatic_discharge_event_id 与 "
@@ -1349,6 +1369,7 @@ async def _extract_discharge_approval_once(
             safe_documents,
             passages,
             allow_recovery_plan=allow_recovery_plan,
+            allow_schema_repair=allow_schema_repair,
         )
     except _RecoverableParseFailure as error:
         from ...qc_workspace.execution_failure import (
@@ -1360,6 +1381,7 @@ async def _extract_discharge_approval_once(
         finish_reason = extract_finish_reason_from_response(response)
         logger.warning("LX0609 discharge_approval_invalid %s",
                        describe_luxian_0609_llm_parse_failure(error, response))
+        is_schema_repair = error.plan.kind == "schema_repair"
         return DischargeApprovalExtraction(
             "technical_error",
             reason,
@@ -1372,13 +1394,27 @@ async def _extract_discharge_approval_once(
             recovery_plan=error.plan,
             model_failure_diagnostics=build_model_failure_diagnostics(
                 rule_id="LX0609-08-02-02",
-                execution_stage="evidence_validation",
+                execution_stage="schema_validation" if is_schema_repair else "evidence_validation",
                 error_subtype=reason,
                 model_called=True,
                 finish_reason=finish_reason,
                 prompt_tokens=usage_values[0],
                 completion_tokens=usage_values[1],
-                validation_codes=(error.plan.kind,),
+                validation_codes=("schema_mismatch",) if is_schema_repair else (error.plan.kind,),
+                executor_type="llm",
+                retry_triggered=bool(
+                    format_repair_correction
+                    or schema_repair_correction
+                    or passage_reference_correction
+                    or missing_mapping_correction
+                    or instruction_correction
+                    or role_correction
+                    or condition_correction
+                    or automatic_evidence_correction
+                    or event_relation_correction
+                ),
+                response_truncated=finish_reason == "length",
+                evidence_verified=False,
             ),
         )
     except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError) as error:
@@ -1429,7 +1465,17 @@ async def _extract_discharge_approval_once(
                 completion_tokens=usage_values[1],
                 validation_codes=(vcode,),
                 executor_type="llm",
-                retry_triggered=bool(format_repair_correction or passage_reference_correction or missing_mapping_correction or instruction_correction or role_correction or condition_correction),
+                retry_triggered=bool(
+                    format_repair_correction
+                    or schema_repair_correction
+                    or passage_reference_correction
+                    or missing_mapping_correction
+                    or instruction_correction
+                    or role_correction
+                    or condition_correction
+                    or automatic_evidence_correction
+                    or event_relation_correction
+                ),
                 response_truncated=is_truncated,
                 evidence_verified=False,
             ),
@@ -1558,15 +1604,47 @@ async def extract_discharge_approval(
             passage_reference_correction=plan.kind == "passage_reference_missing",
             missing_mapping_correction=plan.kind == "document_mapping_missing",
             format_repair_correction=plan.kind == "format_repair",
+            schema_repair_correction=plan.kind == "schema_repair",
             automatic_evidence_correction=plan.kind == "automatic_evidence_missing",
             numbered_passages=numbered_passages,
             allow_recovery_plan=False,
+            allow_schema_repair=plan.kind != "schema_repair",
         )
         total_calls = result.llm_call_count + repaired.llm_call_count
         total_prompt = result.prompt_tokens + repaired.prompt_tokens
         total_completion = result.completion_tokens + repaired.completion_tokens
         total_tokens = result.total_tokens + repaired.total_tokens
         total_time = result.api_time + repaired.api_time
+        if (
+            repaired.state != "ready"
+            and plan.kind != "schema_repair"
+            and repaired.recovery_plan is not None
+            and repaired.recovery_plan.kind == "schema_repair"
+        ):
+            logger.info(
+                "LX0609 discharge_approval_schema_repair_retry parent_kind=%s target_count=%d verified_count=%d",
+                plan.kind,
+                len(target_documents),
+                len(plan.verified_assertions),
+            )
+            schema_repaired = await _extract_discharge_approval_once(
+                target_documents,
+                llm_client,
+                passage_reference_correction=plan.kind == "passage_reference_missing",
+                missing_mapping_correction=plan.kind == "document_mapping_missing",
+                format_repair_correction=plan.kind == "format_repair",
+                schema_repair_correction=True,
+                automatic_evidence_correction=plan.kind == "automatic_evidence_missing",
+                numbered_passages=numbered_passages,
+                allow_recovery_plan=False,
+                allow_schema_repair=False,
+            )
+            total_calls += schema_repaired.llm_call_count
+            total_prompt += schema_repaired.prompt_tokens
+            total_completion += schema_repaired.completion_tokens
+            total_tokens += schema_repaired.total_tokens
+            total_time += schema_repaired.api_time
+            repaired = schema_repaired
         if repaired.state != "ready":
             return _finalize_extraction_diagnostics(
                 DischargeApprovalExtraction(
@@ -1769,7 +1847,41 @@ async def extract_discharge_approval(
             event_relation_correction=bool(event_relation_ids),
             numbered_passages=numbered_passages,
             allow_recovery_plan=False,
+            allow_schema_repair=True,
         )
+        recheck_calls = repaired.llm_call_count
+        recheck_prompt = repaired.prompt_tokens
+        recheck_completion = repaired.completion_tokens
+        recheck_tokens = repaired.total_tokens
+        recheck_time = repaired.api_time
+        if (
+            repaired.state != "ready"
+            and repaired.recovery_plan is not None
+            and repaired.recovery_plan.kind == "schema_repair"
+        ):
+            logger.info(
+                "LX0609 discharge_approval_schema_repair_retry parent_kind=semantic_recheck target_count=%d verified_count=%d",
+                len(pending_documents),
+                len(result.assertions) - len(pending_ids),
+            )
+            schema_repaired = await _extract_discharge_approval_once(
+                pending_documents,
+                llm_client,
+                instruction_correction=bool(instruction_ids | auto_bypass_ids | conflict_ids),
+                role_correction=bool(role_ids),
+                condition_correction=bool(condition_ids),
+                event_relation_correction=bool(event_relation_ids),
+                schema_repair_correction=True,
+                numbered_passages=numbered_passages,
+                allow_recovery_plan=False,
+                allow_schema_repair=False,
+            )
+            recheck_calls += schema_repaired.llm_call_count
+            recheck_prompt += schema_repaired.prompt_tokens
+            recheck_completion += schema_repaired.completion_tokens
+            recheck_tokens += schema_repaired.total_tokens
+            recheck_time += schema_repaired.api_time
+            repaired = schema_repaired
         if repaired.state == "ready":
             by_id = {assertion.local_doc_id: assertion for assertion in repaired.assertions}
             merged_assertions = tuple(
@@ -1785,11 +1897,11 @@ async def extract_discharge_approval(
             repaired,
             assertions=merged_assertions,
             failed_doc_ids=failed_doc_ids,
-            llm_call_count=result.llm_call_count + repaired.llm_call_count,
-            prompt_tokens=result.prompt_tokens + repaired.prompt_tokens,
-            completion_tokens=result.completion_tokens + repaired.completion_tokens,
-            total_tokens=result.total_tokens + repaired.total_tokens,
-            api_time=result.api_time + repaired.api_time,
+            llm_call_count=result.llm_call_count + recheck_calls,
+            prompt_tokens=result.prompt_tokens + recheck_prompt,
+            completion_tokens=result.completion_tokens + recheck_completion,
+            total_tokens=result.total_tokens + recheck_tokens,
+            api_time=result.api_time + recheck_time,
             recovery_plan=None,
         )
     # 二次复核后执行确定性结构不变量兜底（绝不以医学语义正则强转 technical_error）：

@@ -2006,6 +2006,11 @@ _RULE_NOT_APPLICABLE_MESSAGES = {
         "现有出院诊断未表明本次属于需要核对后续肿瘤治疗计划的病例。",
         "无需按本质控点处理。",
     ),
+    ("LX0609-08-01-04", "eligibility_not_met"): (
+        "患者主动提前出院且尚未开展抗肿瘤治疗，不适用肿瘤出院治疗计划核对",
+        "患者本人或家属主动要求提前出院，本次住院尚未开展实质性抗肿瘤治疗，且出院记录已写明院外继续诊治建议，按院方口径本条规则不适用。",
+        "无需按本质控点判定缺陷。",
+    ),
     ("LX0609-04-01-01", "eligibility_not_met"): (
         "本次实施的为内镜操作，按院方口径不要求术前小结",
         "纤维支气管镜下活检、内镜下息肉切除等自然腔道内镜操作不属于需书写术前小结的手术。",
@@ -2357,7 +2362,7 @@ _RULE_COMPLIANT_FINDINGS = {
     "LX0609-06-03-05": "已找到完整血常规结果或可核验门诊转抄。",
     "LX0609-06-03-06": "已找到完整尿常规结果或可核验门诊转抄。",
     "LX0609-10-04-01": "已逐周期核对阶段小结或真实交接/转科替代记录，未发现超过30天的缺口。",
-    "LX0609-03-01-05": "已结合请会诊执行记录与本次住院有效医嘱逐条核对会诊建议，本科室均已具体记录处置、有对应有效医嘱落实或注明未采纳原因。",
+    "LX0609-03-01-05": "已结合会诊记录及后续相关病程逐条核对会诊建议，本科室均已具体记录处置措施或注明暂缓、不采纳原因。",
     "LX0609-08-01-05": "已核对出院诊疗经过的具体措施、病情演变及疗效转归，未发现所核查重要事件遗漏。",
     "LX0609-01-01-01": "已确认入院记录在入院后 24 小时内完成。",
     "LX0609-01-02-01": "已确认首次病程记录在入院后 8 小时内完成。",
@@ -5403,6 +5408,9 @@ def _transfusion_finding(rule_id: str, facts: Mapping[str, Any], kind: str, stat
 def _discharge_finding(rule_id: str, facts: Mapping[str, Any], kind: str, status: str | None) -> str:
     if rule_id == "LX0609-08-01-04" and kind == "malignant_diagnosis_applicability_uncertain":
         return f"已读取诊断，其中{facts.get('uncertain_diagnosis_count')}条的恶性性质尚不明确，暂不能确定本条出院治疗计划质控是否适用。请通过证据定位复核相关诊断。"
+
+    if rule_id == "LX0609-08-01-04" and kind == "malignant_discharge_plan_early_discharge_not_applicable":
+        return "已核对出院记录及相关诊疗资料：患者主动要求提前出院、本次住院尚未开展实质性抗肿瘤治疗，且出院记录已载明院外继续诊治建议，本条肿瘤出院治疗计划规则不适用。"
 
     if rule_id == "LX0609-08-01-04" and kind == "malignant_discharge_plan_check":
         if facts.get("requirement_met") is False:
