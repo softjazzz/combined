@@ -6966,6 +6966,7 @@ async def _execute_disposition_rule(
 
     positive_document_refs = ()
     no_consultation_order_verified = False
+    affirmative_absence_na = False
     try:
         rows, document_issue = usable_documents(_read_rows(
             institute_id=institute_id, patient_id=patient_id, visit_id=visit_id, source_schema=source_schema,
@@ -6994,7 +6995,6 @@ async def _execute_disposition_rule(
         reconstructed_course_docs: list[dict[str, str]] = []
         discharge_narrative_docs: list[dict[str, str]] = []
         has_near_discharge = False
-        affirmative_absence_na = False
 
         if not documents and not document_issue:
             # 零会诊记录时优先遵循主干 #258 精确非子串会诊医嘱撤销保护与双源覆盖证明，
