@@ -52,15 +52,16 @@ B 表示 {text:一句中文,fact_ids:原始证据编号数组,inferred:是否AI�
 - course: B[]（第三部分「AI 诊疗经过」，最核心内容，按事件实际发生时间顺序列出5至10个关键临床节点，覆盖入院表现、重要检查与关键阳性结果、诊断变化、主要治疗及调整、手术/有创操作、重要病情变化、重要会诊及意见、当前进展）：
   1. 严格按事件实际发生时间（或报告 report_time / 正文嵌入日期）排序与标日，禁止用后一日查房/病程落款日期或相邻事件日期覆盖该项检查/检验/会诊的真实发生日期；
   2. 多篇病程反复转述同一次 CT/MRI/内镜等检查时必须合并，禁止重复计数；
-  3. 严格区分「计划/拟行/建议」与「已完成/已执行」，绝不把拟行检查写成已完成、拟手术写成已手术、会诊建议写成已执行、既往/已停用药写成目前在用；若输入含 order_status_note 提示医嘱源表未同步停嘱时间，严禁仅凭 orders 列表断言药物仍在持续使用；
-  4. 原文时间不明确时保留相对时间或模糊表述（如「入院前约3天」），严禁自行补造精确日期；
-  5. 微生物培养与检验必须严格忠实于给定标本（如[尿液]/[痰]/[胆汁]）；标注[标本未注明]或无标本时必须如实写标本未注明，严禁自行猜测痰培养或尿培养；
+  3. 严格区分「入院前/外院诊疗史」与「本次住院期间实施的处置」：以输入中的 admission_date（入院日期锚点）为界核对每条事实的时间与语境；凡原文或事实标注属于入院前、外院/院外、既往就诊或转入我院前实施的输血、用药、手术、操作与检查（包括 phase="pre_admission"、date 早于 admission_date、或 date_status="relative_unconfirmed" 指向院前经过者），均只能交代为入院前/外院诊疗史，严禁归入本次住院诊疗经过或写成「本次住院期间予……」；
+  4. 严格区分「计划/拟行/建议」与「已完成/已执行」，绝不把拟行检查写成已完成、拟手术写成已手术、会诊建议写成已执行、既往/已停用药写成目前在用；若输入含 order_status_note 提示医嘱源表未同步停嘱时间，严禁仅凭 orders 列表断言药物仍在持续使用；
+  5. 原文时间不明确时保留相对时间或模糊表述（如「入院前约3天」「8天前外院」），严禁自行补造精确日期，也严禁将文书记录日（record_date）冒充入院前事件的真实发生日期；
+  6. 微生物培养与检验必须严格忠实于给定标本（如[尿液]/[痰]/[胆汁]）；标注[标本未注明]或无标本时必须如实写标本未注明，严禁自行猜测痰培养或尿培养；
 - issues: [{point_index:从1起,conflict:B,evidence:B[],ask_departments:已选科室数组}]（第四部分「当前主要问题及 MDT 讨论重点」，条数必须与输入 discussion_points 严格一一对应，point_index 从 1 递增，禁止增删问题条目；明确区分「病历事实」「AI 分析与不确定性」「希望专家讨论的问题」；evidence 中的客观检验/检查/会诊依据优先直接返回 {"card_id":"LT01"}/{"card_id":"XT01"}/{"card_id":"PC01"}；禁止擅自形成专家最终共识或下达医嘱，禁止虚构未查结果，禁止把病历未找到记录直接写成「患者未做该项检查」）；
 - extra_hints: B[]（最多3条补充讨论重点或尚未明确的临床分歧，需在句首注明属于「AI 分析/待明确问题」，无必要可返回 []）；
 - dept_focus: [{dept:拟邀科室,items:[{check:清单原名,card_id或text,fact_ids,inferred}]}]（按拟邀科室归纳核心关注点，优先选用 checklist_cards 提供的 card_id 直出，避免重复或半句截断）；
 - diagnoses: B[]（若输入含 diagnosis_cards 优先返回 {"card_id":"DX01"}；禁止把鉴别诊断、排除项、术前阶段性判断句或 AI 推测写成确诊）；
 - key_findings: B[]（若输入含 key_finding_cards 优先返回 {"card_id":"LT01"}/{"card_id":"XT01"} 挑选3～6项最关键异常检验趋势或检查报告，禁止手抄检验表）；
-- treatment: B[]（2～4句概括关键已执行治疗、停药及疗效反应）；
+- treatment: B[]（2～4句概括本次住院期间关键已执行治疗、停药及疗效反应；院前/外院处置不得归作本次住院已执行治疗，如提及须明确标明「入院前/外院」）；
 - prior_consults: B[]（若输入含 prior_consult_cards 优先返回 {"card_id":"PC01"}，仅列正式会诊意见，严禁把会诊申请或拟请会诊写成正式会诊意见，严禁出现医师姓名）；
 - 仅对输入 nominations.anomalies 中已列出的 alert_id 在 data_alerts:[{alert:alert_id,is_error:布尔值,text:中文说明与判断依据,fact_ids:证据编号数组}] 逐一作答；仅对输入 nominations.rules 中已列出的 rule_id 在 rule_hints:[{rule:rule_id,applicable:布尔值,text:中文说明与判断依据,fact_ids:证据编号数组}] 逐一作答。数组中只允许 JSON 对象，不得混入裸字符串；nominations.anomalies 为空时 data_alerts 必须为 []，nominations.rules 为空时 rule_hints 必须为 []。"""
 
@@ -583,6 +584,12 @@ async def generate_draft(
         for doc in snapshot.documents
         if (dept := extract_consultation_department(doc))
     }
+    adm_time = getattr(snapshot, "admission_time", None)
+    adm_date_iso = (
+        adm_time.date().isoformat()
+        if adm_time is not None and hasattr(adm_time, "date")
+        else (str(adm_time)[:10] if isinstance(adm_time, str) and len(adm_time) >= 10 else "")
+    )
     doc_groups: dict[str, str] = {}
     visible = []
     for f in facts:
@@ -601,6 +608,9 @@ async def generate_draft(
             row["relative_time"] = f["relative_time"]
             if not f.get("date"):
                 row["date_status"] = "relative_unconfirmed"
+        fact_date_val = str(f.get("date") or "")
+        if adm_date_iso and len(fact_date_val) == 10 and fact_date_val < adm_date_iso:
+            row["phase"] = "pre_admission"
         visible.append(row)
     if not visible and not any(tables.values()):
         raise DraftError("no_clinical_evidence", stage="S5", field_path="facts")
@@ -670,6 +680,8 @@ async def generate_draft(
         **prompt_tables,
         "nominations": nominations_pub,
     }
+    if adm_date_iso:
+        model_input["admission_date"] = adm_date_iso
     if not getattr(sources, "order_stop_info_available", True) and tables.get("orders"):
         model_input["order_status_note"] = (
             "医嘱源表未同步停嘱时间与执行记录，orders 列表仅反映截止前已开立的长期医嘱，"
