@@ -61,32 +61,71 @@ def _digest(keys):
     return sha256_hex(canonical_json(dict(zip(KEYS, keys, strict=True))))
 
 
-def _validate(settings):
+def _validate_isolated_db(cfg):
+    require(
+        cfg.database != "clinical_data"
+        and not os.getenv("PGHOSTADDR")
+        and not os.getenv("PGSERVICE")
+        and cfg.host == "127.0.0.1"
+        and cfg.port == 62996,
+        "consult_isolated_only",
+    )
+    with closing(_connect(cfg, ErrorKind.SOURCE_CONNECT, "consult_probe", readonly=True)) as conn:
+        with conn.cursor() as q:
+            q.execute(
+                "SELECT current_setting('cluster_name'),current_database(),"
+                "host(inet_server_addr()),inet_server_port()"
+            )
+            require(
+                q.fetchone() == ("delivery_synthetic", cfg.database, cfg.host, cfg.port),
+                "consult_cluster",
+            )
+
+
+def _validate(settings, index_source=None):
     i, c, source = settings
     require_isolated_target(i, "ingest")
     require_isolated_target(c, "cdm")
     clinical_source_database(source)
-    require(source.database != "clinical_data" and not os.getenv("PGHOSTADDR")
-            and not os.getenv("PGSERVICE")
-            and all(x.host == "127.0.0.1" and x.port == 62996 for x in settings),
-            "consult_isolated_only")
-    for cfg in settings:
-        with closing(_connect(cfg, ErrorKind.SOURCE_CONNECT, "consult_probe", readonly=True)) as conn:
-            with conn.cursor() as q:
-                q.execute("SELECT current_setting('cluster_name'),current_database(),"
-                          "host(inet_server_addr()),inet_server_port()")
-                require(q.fetchone() == ("delivery_synthetic", cfg.database, cfg.host, cfg.port),
-                        "consult_cluster")
+    for cfg in (*settings, *((index_source,) if index_source is not None else ())):
+        _validate_isolated_db(cfg)
 
 
-def _resolve(q, source, policy, host):
+def _visit_index_available(index_source):
+    """核实索引连接上是否存在且可读 cache.clinical_patient_visit_cache_data，不假定归属 clinical_data。"""
+    with closing(_connect(index_source, ErrorKind.SOURCE_CONNECT, "consult_index_probe", readonly=True)) as conn:
+        with conn.cursor() as q:
+            q.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            q.execute("SET LOCAL statement_timeout='15s'")
+            q.execute(
+                "SELECT EXISTS(SELECT 1 FROM pg_namespace WHERE nspname='cache')"
+            )
+            if q.fetchone() != (True,):
+                return False
+            q.execute("SELECT has_schema_privilege(current_user, 'cache', 'USAGE')")
+            if q.fetchone() != (True,):
+                return False
+            q.execute("SELECT to_regclass('cache.clinical_patient_visit_cache_data')")
+            if q.fetchone()[0] is None:
+                return False
+            q.execute(
+                "SELECT has_table_privilege(current_user, 'cache.clinical_patient_visit_cache_data', 'SELECT')"
+            )
+            return q.fetchone() == (True,)
+
+
+def _resolve(q, index_source, policy, host):
     native = (policy.clinical_institute, *host[1:])
     existing = daily_dual.binding_rows(q, host, native)
     if existing:
-        return native if existing == [(*host, *native)] else None
-    raw = binding_csv(source, {host}, policy)
+        return ("bound", native) if existing == [(*host, *native)] else ("binding_review", None)
+    if index_source is None or not _visit_index_available(index_source):
+        return ("visit_index_unavailable", None)
+    raw = binding_csv(index_source, {host}, policy)
     resolved, ambiguous = _parse_bindings(raw, sha256_hex(raw.decode("utf-8")))
-    return native if not ambiguous and resolved == {host: native} else None
+    if not ambiguous and resolved == {host: native}:
+        return ("bound", native)
+    return ("binding_review", None)
 
 
 class _Member:
@@ -193,14 +232,15 @@ def _one(settings, iq, cq, day, host, native, values):
     return "inserted"
 
 
-def collect(settings, policy, day: date, proof, *, enabled=False):
-    """独立出院批次，既有绑定或唯一索引，首版缺行新增。未接生产调度。"""
+def collect(settings, policy, day: date, proof, *, enabled=False, index_source=None):
+    """独立出院批次，既有绑定或独立住院索引连接（不硬编码归属 clinical_data），首版缺行新增。未接生产调度。"""
     require(enabled is True and policy.target == "isolated", "consult_disabled")
     policy = VisitIndexPolicy.load(vars(policy))
     require(day.isoformat() >= policy.first_discharge_day, "consult_scope")
     settings = tuple(settings)
-    _validate(settings)
+    _validate(settings, index_source=index_source)
     i, c, source = settings
+    idx_cfg = source if index_source is None else index_source
     counts = Counter()
     with (closing(_connect(i, ErrorKind.SOURCE_CONNECT, "consult_raw", readonly=True)) as ic,
           closing(_connect(c, ErrorKind.SOURCE_CONNECT, "consult_cdm", readonly=True)) as cc,
@@ -216,9 +256,9 @@ def collect(settings, policy, day: date, proof, *, enabled=False):
             if host[0] != policy.business_institute:
                 counts["institution_mismatch"] += 1
                 continue
-            native = _resolve(cq, source, policy, host)
+            status, native = _resolve(cq, idx_cfg, policy, host)
             if not native:
-                counts["binding_review"] += 1
+                counts[status] += 1
                 continue
             sq.execute("SELECT " + ",".join(FIELDS) + " FROM public.consultation_record "
                        "WHERE (institute_id,patient_id,visit_id)=(%s,%s,%s) ORDER BY document_id "

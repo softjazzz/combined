@@ -214,3 +214,40 @@ def test_40_plus_4_catalog_unchanged():
     assert NAME not in specs
     assert "web.consultation_record" in specs
     assert len(specs) == 40
+
+
+def test_separate_index_source_without_cache_schema_on_clinical_source(setup):
+    """现场 clinical_data 无 cache schema 时，通过独立 index_source 连接完成住院核验与落库。"""
+    (i, c, s), _, proof, _ = setup
+    # 彻底移除会诊源库上的 cache schema，验证不硬编码假定 clinical_data 存在该表
+    write(s, "DROP SCHEMA cache CASCADE")
+    add(s, "N1", "会诊意见：建议加用阿司匹林。我科已执行具体医嘱。")
+    # 将住院索引表建在独立连接（本例为 CDM 库），显式通过 index_source 传入
+    write(c, "CREATE SCHEMA IF NOT EXISTS cache")
+    write(c, "CREATE TABLE cache.clinical_patient_visit_cache_data(institute_id text,patient_id text,visit_id text)")
+    write(c, "INSERT INTO cache.clinical_patient_visit_cache_data VALUES(%s,%s,%s)", NATIVE)
+
+    assert collect(setup[0], POLICY, date.fromisoformat(DAY), proof, enabled=True, index_source=c) == {"inserted": 1}
+    assert collect(setup[0], POLICY, date.fromisoformat(DAY), proof, enabled=True, index_source=c) == {"unchanged": 1}
+    assert read(c, "SELECT * FROM sync_material.daily_dual_binding") == [(*HOST, *NATIVE)]
+    assert read(c, "SELECT document_id,record_content FROM cdm.consultation_record") == [
+        ("N1", "会诊意见：建议加用阿司匹林。我科已执行具体医嘱。")
+    ]
+
+
+def test_missing_visit_index_table_fail_closed_and_reuses_existing_binding(setup):
+    """源库及索引连接均无 cache.clinical_patient_visit_cache_data 时：无绑定安全隔离，有绑定正常复用。"""
+    (i, c, s), _, proof, _ = setup
+    write(s, "DROP SCHEMA cache CASCADE")
+    add(s, "N1", "会诊意见：建议复查电解质。")
+
+    # 1) 无既有绑定且索引表不可用 -> fail-closed 隔离为 visit_index_unavailable，不猜键、不写 CDM/Raw
+    assert run(setup) == {"visit_index_unavailable": 1}
+    assert read(c, "SELECT count(*) FROM cdm.consultation_record") == [(0,)]
+    assert read(i, "SELECT count(*) FROM cache_raw.source_record WHERE interface_name=%s", (NAME,)) == [(0,)]
+    assert read(c, "SELECT count(*) FROM sync_material.daily_dual_binding") == [(0,)]
+
+    # 2) 存在既有有效 daily_dual_binding 时，即使源库无 cache schema 仍可正常复用绑定并落库
+    write(c, "INSERT INTO sync_material.daily_dual_binding VALUES(%s,%s,%s,%s,%s,%s)", (*HOST, *NATIVE))
+    assert run(setup) == {"inserted": 1}
+    assert read(c, "SELECT document_id FROM cdm.consultation_record") == [("N1",)]
