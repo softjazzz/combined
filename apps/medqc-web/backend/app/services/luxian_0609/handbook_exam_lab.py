@@ -59,7 +59,65 @@ ISSUE_KINDS = frozenset({
 HORIZON_SOURCE = "evaluation_context.horizon"
 _CT_MODALITY = re.compile(r"(?<![A-Za-z])CTA?(?![A-Za-z])|计算机断层", re.I)
 _MRI_MODALITY = re.compile(r"(?<![A-Za-z])MR[IA]?(?![A-Za-z])|磁共振|核磁", re.I)
-_EXCLUDED = re.compile(r"取消|撤销|作废|未执行|未实施|计划|拟行|待执行|预约|cancelled|canceled|planned", re.I)
+_EXACT_EXCLUDED_STATUSES = frozenset(
+    {
+        "取消",
+        "已取消",
+        "撤销",
+        "已撤销",
+        "作废",
+        "已作废",
+        "撤回",
+        "已撤回",
+        "删除",
+        "已删除",
+        "废稿",
+        "废除",
+        "已废除",
+        "未执行",
+        "未实施",
+        "计划",
+        "拟行",
+        "待执行",
+        "预约",
+        "cancelled",
+        "canceled",
+        "revoked",
+        "void",
+        "voided",
+        "deleted",
+        "planned",
+    }
+)
+_EXACT_NOT_EXCLUDED_GUARD_STATUSES = frozenset(
+    {
+        "未撤销",
+        "未取消",
+        "未作废",
+        "未删除",
+        "未撤回",
+        "已执行",
+        "执行完成",
+        "已完成",
+        "完成",
+        "执行中",
+        "已发布",
+        "已审核",
+        "已报告",
+        "not_cancelled",
+        "not_canceled",
+        "not_revoked",
+        "not_void",
+        "not_deleted",
+        "executed",
+        "performed",
+        "completed",
+        "final",
+        "finalized",
+        "reported",
+        "released",
+    }
+)
 _PERFORMED = frozenset({"已执行", "已完成", "完成", "已报告", "已审核", "已发布", "performed", "completed", "final", "finalized", "reported", "released"})
 _PENDING_REPORT_STATES = frozenset(
     {
@@ -256,7 +314,10 @@ def extract_exam_report_fact(ref: str, row: Mapping[str, Any], *, imaging: bool 
         for field in DOCUMENT_STATUS_FIELDS
         if clean(row.get(field))
     )
-    excluded = bool(_EXCLUDED.search(" ".join(all_statuses))) or bool(clean(row.get("canceled_datetime")))
+    has_cancel_time = bool(clean(row.get("canceled_datetime")))
+    has_excluded_status = any(s in _EXACT_EXCLUDED_STATUSES for s in all_statuses)
+    has_conflict_non_excluded = any(s in _EXACT_NOT_EXCLUDED_GUARD_STATUSES for s in all_statuses)
+    excluded = (has_excluded_status or has_cancel_time) and not has_conflict_non_excluded
     pending = any(s in _PENDING_REPORT_STATES for s in doc_statuses) or has_pending_body_clause(row)
     has_body = any(
         substantive_report_value(value)

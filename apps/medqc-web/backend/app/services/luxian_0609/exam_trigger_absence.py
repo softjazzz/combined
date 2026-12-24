@@ -60,7 +60,7 @@ from .evidence_material import (
     Luxian0609EvidenceMaterialStore,
 )
 from .evidence_snapshot import Luxian0609EvidenceSnapshot, SourceCompleteness
-from .exam_lab_fact_extraction import IMAGING_PATTERN, is_imaging_supply
+from .exam_report_identity import IMAGING_PATTERN, is_imaging_supply
 from .fact_schema import Assertion, CurrentVisitRelevance, EventStatus, TriggerScope
 from .llm_prompt_privacy import (
     LUXIAN_0609_REDACTION_PLACEHOLDER,
@@ -149,8 +149,210 @@ _UNHEALTHY_PUBLICATION_STATUSES = frozenset(
 )
 _AFFIRMATIVE_SCOPE_STATES = frozenset({"available", "body_empty"})
 
-_CANCELLED_ORDER_RE = re.compile(r"撤销|取消|作废|退费|未执行|撤回|删除")
-_VOID_REPORT_RE = re.compile(r"作废|撤回|撤销|取消|删除|废稿")
+# 确定性结构化状态白名单（严禁对撤销/作废使用子串匹配，防止“未撤销”“未作废”“未执行”被反向误判）。
+_ORDER_STATUS_FIELDS = ("order_status", "status", "exec_status", "perform_status", "execute_status")
+_ORDER_CANCEL_TIME_FIELDS = ("canceled_datetime", "cancel_datetime", "revoke_time", "cancel_time")
+_REPORT_STATUS_FIELDS = (
+    "report_status",
+    "exam_result_status",
+    "document_status",
+    "documentstatus",
+    "record_status",
+    "result_status",
+    "status",
+)
+
+_EXACT_CANCELLED_ORDER_STATUSES = frozenset(
+    {
+        "撤销",
+        "已撤销",
+        "取消",
+        "已取消",
+        "作废",
+        "已作废",
+        "撤回",
+        "已撤回",
+        "删除",
+        "已删除",
+        "退费",
+        "已退费",
+        "废除",
+        "已废除",
+        "cancelled",
+        "canceled",
+        "revoked",
+        "void",
+        "voided",
+        "deleted",
+        "refunded",
+    }
+)
+_EXACT_NOT_CANCELLED_ORDER_STATUSES = frozenset(
+    {
+        "未撤销",
+        "未取消",
+        "未作废",
+        "未删除",
+        "未撤回",
+        "未退费",
+        "not_cancelled",
+        "not_canceled",
+        "not_revoked",
+        "not_void",
+        "not_deleted",
+    }
+)
+_EXACT_ACTIVE_ORDER_STATUSES = frozenset(
+    {
+        "有效",
+        "正常",
+        "新开",
+        "开立",
+        "已开立",
+        "执行",
+        "已执行",
+        "执行中",
+        "执行完成",
+        "已完成",
+        "完成",
+        "active",
+        "valid",
+        "normal",
+        "ordered",
+        "executed",
+        "performed",
+        "in_progress",
+        "in progress",
+        "completed",
+    }
+)
+# 与取消时间戳同现时构成明确冲突的医嘱状态（已执行/执行完成/显式未撤销等不得因时间戳被静默当已撤销）
+_CANCEL_TIME_CONFLICT_ORDER_STATUSES = frozenset(
+    {
+        "已执行",
+        "执行中",
+        "执行完成",
+        "已完成",
+        "完成",
+        "executed",
+        "performed",
+        "in_progress",
+        "in progress",
+        "completed",
+    }
+) | _EXACT_NOT_CANCELLED_ORDER_STATUSES
+_EXACT_UNEXECUTED_ORDER_STATUSES = frozenset(
+    {
+        "未执行",
+        "尚未执行",
+        "未实施",
+        "待执行",
+        "待检查",
+        "预约",
+        "已预约",
+        "计划",
+        "拟行",
+        "暂缓",
+        "暂停",
+        "unexecuted",
+        "not_executed",
+        "unperformed",
+        "not_performed",
+        "pending",
+        "scheduled",
+        "planned",
+    }
+)
+
+_EXACT_VOID_REPORT_STATUSES = frozenset(
+    {
+        "作废",
+        "已作废",
+        "撤销",
+        "已撤销",
+        "取消",
+        "已取消",
+        "删除",
+        "已删除",
+        "废稿",
+        "废除",
+        "已废除",
+        "void",
+        "voided",
+        "revoked",
+        "cancelled",
+        "canceled",
+        "deleted",
+    }
+)
+_EXACT_NOT_VOID_REPORT_STATUSES = frozenset(
+    {
+        "未作废",
+        "未撤销",
+        "未取消",
+        "未删除",
+        "未撤回",
+        "not_void",
+        "not_cancelled",
+        "not_canceled",
+        "not_revoked",
+        "not_deleted",
+    }
+)
+_EXACT_FORMAL_ACTIVE_REPORT_STATUSES = frozenset(
+    {
+        "正常",
+        "有效",
+        "已发布",
+        "已审核",
+        "审核",
+        "已报告",
+        "已完成",
+        "完成",
+        "执行完成",
+        "已执行",
+        "save",
+        "normal",
+        "valid",
+        "final",
+        "finalized",
+        "completed",
+        "reported",
+        "released",
+    }
+)
+_EXACT_PENDING_OR_DRAFT_REPORT_STATUSES = frozenset(
+    {
+        "草稿",
+        "暂存",
+        "撤回",
+        "已撤回",
+        "未发布",
+        "待发布",
+        "待报",
+        "待报告",
+        "待回报",
+        "待审核",
+        "待审",
+        "未审核",
+        "未完成",
+        "未执行",
+        "待执行",
+        "执行中",
+        "初步报告",
+        "初步结果",
+        "draft",
+        "pending",
+        "preliminary",
+        "in_progress",
+        "in progress",
+        "unexecuted",
+    }
+)
+_EXPLICIT_VOID_TITLE_RE = re.compile(
+    r"(?<!未)(?:已)?(?:作废|撤销|取消|删除|废稿|废除)|\b(?:void|voided|revoked|cancelled|canceled|deleted)\b",
+    re.IGNORECASE,
+)
 _NON_TARGET_MODALITY_RE = re.compile(
     r"^(?:US|DR|CR|DX|XR|ECG|EEG|EMG|B超|彩超|超声|心电图|脑电图|X线|胸片)$",
     re.IGNORECASE,
@@ -219,23 +421,162 @@ def _scope_has_unhealthy_metadata(scope: Mapping[str, Any] | None) -> str | None
     return None
 
 
+def _norm_status_token(value: Any) -> str:
+    return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", str(value or ""))).strip().lower()
+
+
+def classify_exam_order_status(row: Mapping[str, Any]) -> str:
+    """确定性识别检查医嘱状态，严格区分已撤销、未撤销、未执行、有效、空状态、未知与冲突。
+
+    返回值：
+    - ``"cancelled"``：明确已撤销/已取消/已作废/已删除/已退费，或具备无冲突取消时间戳；
+    - ``"not_cancelled"``：明确未撤销/未取消/未作废/未删除；
+    - ``"active"``：明确有效/新开/执行/已执行/执行中/执行完成；
+    - ``"unexecuted"``：明确未执行/待执行/计划/拟行/预约（严禁等同于已撤销）；
+    - ``"empty"``：状态字段均为空且无取消时间戳（按有效医嘱处理）；
+    - ``"unknown"``：未登记的未知状态值（严禁擅自当已撤销）；
+    - ``"conflict"``：同行多状态列或状态列与取消时间戳相互矛盾（严禁放行方案 B）。
+    """
+    has_cancel_time = any(_clean_text(row.get(f)) for f in _ORDER_CANCEL_TIME_FIELDS)
+    raw_tokens = tuple(
+        tok
+        for field in _ORDER_STATUS_FIELDS
+        if (tok := _norm_status_token(row.get(field)))
+    )
+    if not raw_tokens:
+        return "cancelled" if has_cancel_time else "empty"
+
+    classes: set[str] = set()
+    for tok in raw_tokens:
+        if tok in _EXACT_CANCELLED_ORDER_STATUSES:
+            classes.add("cancelled")
+        elif tok in _EXACT_NOT_CANCELLED_ORDER_STATUSES:
+            classes.add("not_cancelled")
+        elif tok in _EXACT_ACTIVE_ORDER_STATUSES:
+            classes.add("active")
+        elif tok in _EXACT_UNEXECUTED_ORDER_STATUSES:
+            classes.add("unexecuted")
+        else:
+            classes.add("unknown")
+
+    if "cancelled" in classes and (classes - {"cancelled"}):
+        return "conflict"
+    if has_cancel_time:
+        if any(tok in _CANCEL_TIME_CONFLICT_ORDER_STATUSES for tok in raw_tokens) or "unknown" in classes:
+            return "conflict"
+        return "cancelled"
+    if len(classes) == 1:
+        return next(iter(classes))
+    if classes <= {"active", "not_cancelled"}:
+        return "active"
+    if classes <= {"unexecuted", "not_cancelled"}:
+        return "unexecuted"
+    return "conflict"
+
+
+def classify_exam_report_status(row: Mapping[str, Any]) -> str:
+    """确定性识别检查报告/主表记录状态，严格区分已作废、未作废、有效、草稿/待报、空、未知与冲突。
+
+    仅当全部显式状态信号一致明确为作废/撤销/撤回/取消/删除时返回 ``"void"``；
+    ``"未作废"``、``"未撤销"``、``"未取消"``、``"未删除"``、草稿/待审、未知及冲突状态绝不返回 ``"void"``。
+    """
+    raw_tokens = tuple(
+        tok
+        for field in _REPORT_STATUS_FIELDS
+        if (tok := _norm_status_token(row.get(field)))
+    )
+    has_void_title = any(
+        _EXPLICIT_VOID_TITLE_RE.search(_norm_status_token(row.get(field)))
+        for field in ("document_title", "title")
+    )
+    if not raw_tokens:
+        return "void" if has_void_title else "empty"
+
+    classes: set[str] = set()
+    for tok in raw_tokens:
+        if tok in _EXACT_VOID_REPORT_STATUSES:
+            classes.add("void")
+        elif tok in _EXACT_NOT_VOID_REPORT_STATUSES:
+            classes.add("not_void")
+        elif tok in _EXACT_FORMAL_ACTIVE_REPORT_STATUSES:
+            classes.add("formal_active")
+        elif tok in _EXACT_PENDING_OR_DRAFT_REPORT_STATUSES:
+            classes.add("pending_or_draft")
+        else:
+            classes.add("unknown")
+
+    if "void" in classes and (classes - {"void"}):
+        return "conflict"
+    if has_void_title and classes != {"void"}:
+        return "conflict"
+    if len(classes) == 1:
+        return next(iter(classes))
+    if classes <= {"formal_active", "not_void"}:
+        return "formal_active"
+    if classes <= {"pending_or_draft", "not_void"}:
+        return "pending_or_draft"
+    return "conflict"
+
+
 def _is_cancelled_order(row: Mapping[str, Any]) -> bool:
-    for field in ("canceled_datetime", "cancel_datetime", "revoke_time", "cancel_time"):
-        if _clean_text(row.get(field)):
-            return True
-    for field in ("order_status", "status", "exec_status"):
-        if _CANCELLED_ORDER_RE.search(_clean_text(row.get(field))):
-            return True
-    return False
+    return classify_exam_order_status(row) == "cancelled"
 
 
 def _is_void_exam_row(row: Mapping[str, Any]) -> bool:
-    if document_validity_issue(row):
-        return True
-    for field in ("report_status", "exam_result_status", "document_status", "status"):
-        if _VOID_REPORT_RE.search(_clean_text(row.get(field))):
+    return classify_exam_report_status(row) == "void"
+
+
+def has_blocking_ctmri_structured_event(
+    rows_by_source: Mapping[str, Sequence[Mapping[str, Any]]],
+) -> bool:
+    """判断给定结构化来源中是否存在未明确撤销/作废的 CT/MRI 医嘱、报告或主表记录。"""
+    for row in rows_by_source.get(CT_MRI_ORDER_SOURCE, ()):
+        if isinstance(row, Mapping) and _is_ctmri_order_row(row) and not _is_cancelled_order(row):
             return True
+    for source_key in (CT_MRI_REPORT_SOURCE, CT_MRI_MASTER_SOURCE):
+        for row in rows_by_source.get(source_key, ()):
+            if isinstance(row, Mapping) and _is_ctmri_exam_row(row):
+                return True
     return False
+
+
+def has_blocking_ctmri_snapshot_event(
+    snapshot: Luxian0609EvidenceSnapshot | None,
+    materials: Luxian0609EvidenceMaterialStore | None,
+) -> bool:
+    """检查当前冻结快照中是否存在未明确撤销/作废的 CT/MRI 医嘱、报告或主表记录。"""
+    if snapshot is None or materials is None or materials.snapshot_hash != snapshot.snapshot_hash:
+        return False
+    rows_by_source: dict[str, tuple[Mapping[str, Any], ...]] = {}
+    for source_key in (CT_MRI_ORDER_SOURCE, CT_MRI_REPORT_SOURCE, CT_MRI_MASTER_SOURCE):
+        if not materials.has_source(source_key):
+            continue
+        try:
+            doc_rows = materials.document_rows(source_key, snapshot=snapshot)
+        except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated, KeyError, ValueError):
+            continue
+        rows_by_source[source_key] = tuple(
+            row for _, row in doc_rows if isinstance(row, Mapping)
+        )
+    return has_blocking_ctmri_structured_event(rows_by_source)
+
+
+def is_explicitly_excluded_order_status(row: Mapping[str, Any], *, exclude_unexecuted: bool = True) -> bool:
+    """供 06-01-01/02/03 复用的确定性医嘱排除判断：严禁将未撤销/未取消/未作废/未知/冲突误判为已撤销。"""
+    status_class = classify_exam_order_status(row)
+    if status_class == "cancelled":
+        return True
+    if exclude_unexecuted and status_class == "unexecuted":
+        return True
+    return False
+
+
+def is_explicitly_void_or_nonfinal_report_status(value: Any) -> bool:
+    """确定性识别单值报告非终版/作废状态，绝不将“未作废”“未撤销”“未取消”“未删除”反向匹配。"""
+    tok = _norm_status_token(value)
+    if not tok:
+        return False
+    return tok in _EXACT_VOID_REPORT_STATUSES or tok in _EXACT_PENDING_OR_DRAFT_REPORT_STATUSES
 
 
 def _is_ctmri_exam_row(row: Mapping[str, Any]) -> bool:
@@ -419,7 +760,8 @@ def _assess_candidates(
     for _, row in order_rows:
         if not isinstance(row, Mapping) or not _is_ctmri_order_row(row):
             continue
-        if _is_cancelled_order(row):
+        order_status_class = classify_exam_order_status(row)
+        if order_status_class == "cancelled":
             cancelled_orders.append(
                 {
                     "order_name": _clean_text(row.get("order_name"))[:120],
@@ -430,11 +772,12 @@ def _assess_candidates(
                 }
             )
             continue
-        return _blocked("active_ctmri_order_present")
+        return _blocked(f"active_or_unresolved_ctmri_order_present:{order_status_class}")
 
     for _, row in report_rows:
         if isinstance(row, Mapping) and _is_ctmri_exam_row(row):
-            return _blocked("ctmri_report_present")
+            report_status_class = classify_exam_report_status(row)
+            return _blocked(f"ctmri_report_present:{report_status_class}")
 
     if (
         master_obs is not None
@@ -447,7 +790,8 @@ def _assess_candidates(
             return _blocked(f"exam_master_read_error:{type(exc).__name__}")
         for _, row in master_rows:
             if isinstance(row, Mapping) and _is_ctmri_exam_row(row):
-                return _blocked("ctmri_master_present")
+                master_status_class = classify_exam_report_status(row)
+                return _blocked(f"ctmri_master_present:{master_status_class}")
 
     # 4. 收集全部已观察临床正文来源（严禁静默截断或跳过异常来源）
     doc_ref_set = frozenset(snapshot.document_refs)

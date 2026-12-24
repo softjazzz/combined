@@ -1342,3 +1342,498 @@ async def test_mode_a_060101_postponed_due_to_clinical_risk_never_flagged_non_co
     )
     assert res["LX0609-06-01-01"]["status"] == "data_gap"
     assert res["LX0609-06-01-01"]["reason_code"] == "linkage_unresolved"
+
+
+# ---------------------------------------------------------------------------
+# 4. MEDQC-CTMRI-FIX-01-R2：医嘱撤销与报告作废确定性状态保护专项永久回归
+# ---------------------------------------------------------------------------
+
+
+def _r2_scheme_b_base_rows() -> tuple[str, dict[str, tuple[dict[str, Any], ...]]]:
+    quote = "入院后完善血常规、肝肾功能、心电图及腹部彩超检查，未行CT及MRI检查，予抗感染护胃治疗好转出院。"
+    rows: dict[str, tuple[dict[str, Any], ...]] = {
+        ORDER_SOURCE: (
+            {"order_id": "US-1", "order_name": "腹部彩色多普勒超声", "order_status": "执行"},
+        ),
+        "exam_item_report": (
+            {
+                "document_id": "RPT-US",
+                "exam_id": "EX-US",
+                "modality": "US",
+                "exam_name": "腹部彩色多普勒超声",
+                "report_time": "2026-06-02 11:00:00",
+                "exam_impression": "肝胆胰脾未见明显异常。",
+            },
+        ),
+        "admission_record": (
+            {
+                "document_id": "ADM-1",
+                "record_content": "既往外院3个月前行胸部CT示陈旧性病变。本次因急性胃肠炎入院。",
+            },
+        ),
+        "discharge_record": (
+            {
+                "document_id": "DIS-1",
+                "treatment_course": quote,
+            },
+        ),
+    }
+    return quote, rows
+
+
+def _r2_scheme_b_positive_handler(quote: str):
+    def _handler(prompt: str, _idx: int) -> dict[str, Any]:
+        kind = _protocol_kind(prompt)
+        if kind == "scheme_b":
+            return {
+                "schema_version": trigger_absence.SCHEMA_VERSION,
+                "visit_ctmri_status": "confirmed_no_ctmri_performed",
+                "positive_evidence_doc_id": "N1",
+                "positive_evidence_quote": quote,
+                "ctmri_mentions": [
+                    {
+                        "doc_id": "N2",
+                        "quote": "既往外院3个月前行胸部CT示陈旧性病变",
+                        "classification": "prior_or_external",
+                    }
+                ],
+            }
+        if kind == "rel_05":
+            return {
+                "schema_version": finding_analysis.RELEVANCE_SCHEMA_VERSION,
+                "events": [{"event_position": 1, "relevance": "positive"}],
+            }
+        return {
+            "schema_version": fact_ext.SCHEMA_VERSION,
+            "items": [
+                {
+                    "rule_id": "LX0609-06-01-05",
+                    "event_position": 1,
+                    "applicability": "applicable",
+                    "semantic_state": "absent",
+                    "positive_state": "positive",
+                    "course_doc_positions": [],
+                }
+            ],
+        }
+
+    return _handler
+
+
+@pytest.mark.parametrize(
+    ("row", "expected_class", "expected_cancelled"),
+    [
+        ({"order_status": "已撤销"}, "cancelled", True),
+        ({"order_status": "撤销"}, "cancelled", True),
+        ({"order_status": "已取消"}, "cancelled", True),
+        ({"order_status": "取消"}, "cancelled", True),
+        ({"order_status": "已作废"}, "cancelled", True),
+        ({"order_status": "作废"}, "cancelled", True),
+        ({"order_status": "已删除"}, "cancelled", True),
+        ({"order_status": "删除"}, "cancelled", True),
+        ({"order_status": "cancelled"}, "cancelled", True),
+        ({"order_status": "新开", "canceled_datetime": "2026-06-02 10:15:00"}, "cancelled", True),
+        ({"order_status": "未撤销"}, "not_cancelled", False),
+        ({"order_status": "未取消"}, "not_cancelled", False),
+        ({"order_status": "未作废"}, "not_cancelled", False),
+        ({"order_status": "未删除"}, "not_cancelled", False),
+        ({"order_status": "未撤回"}, "not_cancelled", False),
+        ({"order_status": "not_cancelled"}, "not_cancelled", False),
+        ({"order_status": "已执行"}, "active", False),
+        ({"order_status": "执行"}, "active", False),
+        ({"order_status": "执行中"}, "active", False),
+        ({"order_status": "执行完成"}, "active", False),
+        ({"order_status": "已完成"}, "active", False),
+        ({"order_status": "新开"}, "active", False),
+        ({"order_status": "未执行"}, "unexecuted", False),
+        ({"order_status": "待执行"}, "unexecuted", False),
+        ({"order_status": "尚未执行"}, "unexecuted", False),
+        ({"order_status": "计划"}, "unexecuted", False),
+        ({}, "empty", False),
+        ({"order_status": ""}, "empty", False),
+        ({"order_status": "人工复核中"}, "unknown", False),
+        ({"order_status": "部分撤销"}, "unknown", False),
+        ({"order_status": "已撤销", "exec_status": "已执行"}, "conflict", False),
+        ({"order_status": "已撤销", "status": "未撤销"}, "conflict", False),
+        ({"order_status": "已执行", "canceled_datetime": "2026-06-02 10:15:00"}, "conflict", False),
+        ({"order_status": "执行完成", "canceled_datetime": "2026-06-02 10:15:00"}, "conflict", False),
+        ({"order_status": "未撤销", "canceled_datetime": "2026-06-02 10:15:00"}, "conflict", False),
+    ],
+)
+def test_r2_order_status_deterministic_classification_matrix(
+    row: Mapping[str, Any],
+    expected_class: str,
+    expected_cancelled: bool,
+) -> None:
+    """R2 医嘱状态确定性分类矩阵：仅明确无冲突的已撤销/已取消/已作废/已删除才允许排除。"""
+    assert trigger_absence.classify_exam_order_status(row) == expected_class
+    assert trigger_absence._is_cancelled_order(row) is expected_cancelled
+
+
+@pytest.mark.parametrize(
+    ("row", "expected_class", "expected_void"),
+    [
+        ({"report_status": "已作废"}, "void", True),
+        ({"report_status": "作废"}, "void", True),
+        ({"report_status": "已撤销"}, "void", True),
+        ({"report_status": "撤销"}, "void", True),
+        ({"report_status": "已取消"}, "void", True),
+        ({"report_status": "取消"}, "void", True),
+        ({"report_status": "已删除"}, "void", True),
+        ({"report_status": "删除"}, "void", True),
+        ({"report_status": "voided"}, "void", True),
+        ({"report_status": "未作废"}, "not_void", False),
+        ({"report_status": "未撤销"}, "not_void", False),
+        ({"report_status": "未取消"}, "not_void", False),
+        ({"report_status": "未删除"}, "not_void", False),
+        ({"report_status": "not_void"}, "not_void", False),
+        ({"report_status": "已发布"}, "formal_active", False),
+        ({"report_status": "已审核"}, "formal_active", False),
+        ({"report_status": "审核"}, "formal_active", False),
+        ({"report_status": "正常"}, "formal_active", False),
+        ({"document_status": "Save"}, "formal_active", False),
+        ({"report_status": "草稿"}, "pending_or_draft", False),
+        ({"report_status": "暂存"}, "pending_or_draft", False),
+        ({"report_status": "已撤回"}, "pending_or_draft", False),
+        ({"report_status": "未发布"}, "pending_or_draft", False),
+        ({"report_status": "待审核"}, "pending_or_draft", False),
+        ({"report_status": "未执行"}, "pending_or_draft", False),
+        ({"report_status": "待执行"}, "pending_or_draft", False),
+        ({"report_status": "执行中"}, "pending_or_draft", False),
+        ({}, "empty", False),
+        ({"report_status": ""}, "empty", False),
+        ({"report_status": "院外同步中"}, "unknown", False),
+        ({"report_status": "部分作废"}, "unknown", False),
+        ({"report_status": "已作废", "document_status": "已发布"}, "conflict", False),
+        ({"report_status": "已作废", "document_status": "未作废"}, "conflict", False),
+        ({"report_status": "已发布", "document_title": "胸部CT平扫（已作废）"}, "conflict", False),
+    ],
+)
+def test_r2_report_status_deterministic_classification_matrix(
+    row: Mapping[str, Any],
+    expected_class: str,
+    expected_void: bool,
+) -> None:
+    """R2 报告状态确定性分类矩阵：仅明确无冲突的已作废/已撤销/已取消/已删除才允许排除。"""
+    assert trigger_absence.classify_exam_report_status(row) == expected_class
+    assert trigger_absence._is_void_exam_row(row) is expected_void
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exam_master_unavailable", [True, False])
+@pytest.mark.parametrize(
+    ("case_id", "extra_orders", "extra_reports"),
+    [
+        (
+            "CE-R2-01-order-not-cancelled",
+            (
+                {
+                    "order_id": "CT-2",
+                    "order_name": "胸部CT平扫",
+                    "order_status": "未撤销",
+                    "prescribed_datetime": "2026-06-02 10:00:00",
+                },
+            ),
+            (),
+        ),
+        (
+            "CE-R2-02-order-unexecuted",
+            (
+                {
+                    "order_id": "CT-2",
+                    "order_name": "胸部CT平扫",
+                    "order_status": "未执行",
+                    "prescribed_datetime": "2026-06-02 10:00:00",
+                },
+            ),
+            (),
+        ),
+        (
+            "CE-R2-03-report-not-void",
+            (),
+            (
+                {
+                    "document_id": "R2",
+                    "exam_id": "E2",
+                    "modality": "CT",
+                    "exam_name": "胸部CT平扫",
+                    "report_status": "未作废",
+                    "report_time": "2026-06-02 10:00:00",
+                    "exam_impression": "双肺纹理增多。",
+                },
+            ),
+        ),
+        (
+            "CE-R2-04-report-not-cancelled",
+            (),
+            (
+                {
+                    "document_id": "R2",
+                    "exam_id": "E2",
+                    "modality": "CT",
+                    "exam_name": "胸部CT平扫",
+                    "report_status": "未撤销",
+                    "report_time": "2026-06-02 10:00:00",
+                    "exam_impression": "双肺纹理增多。",
+                },
+            ),
+        ),
+    ],
+)
+async def test_r2_codex_four_counterexamples_all_five_rules_protected(
+    case_id: str,
+    extra_orders: tuple[dict[str, Any], ...],
+    extra_reports: tuple[dict[str, Any], ...],
+    exam_master_unavailable: bool,
+) -> None:
+    """Codex 4 项独立反例：无论 exam_master 缺失还是空表，5 条规则均严禁误判 not_applicable，且不触发方案 B。"""
+    quote, rows = _r2_scheme_b_base_rows()
+    rows[ORDER_SOURCE] = (*rows[ORDER_SOURCE], *extra_orders)
+    rows["exam_item_report"] = (*rows["exam_item_report"], *extra_reports)
+    client = _DispatchLlmClient(_r2_scheme_b_positive_handler(quote))
+    by_rule, execution = await _run_five_rules(
+        rows_by_source=rows,
+        llm_client=client,
+        unavailable_sources=frozenset({"exam_master"}) if exam_master_unavailable else frozenset(),
+        coverage="unknown" if exam_master_unavailable else "complete",
+        visit_id=f"VIS-{case_id}-{'UNAVAIL' if exam_master_unavailable else 'EMPTY'}",
+    )
+    for rid in ALL_FIVE_RULES:
+        assert by_rule[rid]["status"] != "not_applicable", (case_id, rid, by_rule[rid])
+    scheme_b_calls = [c for c in client.calls if _protocol_kind(c["prompt"]) == "scheme_b"]
+    assert len(scheme_b_calls) == 0
+    assert execution.llm_call_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case_id", "extra_orders", "extra_reports"),
+    [
+        ("order-not-canceled", ({"order_id": "CT-N1", "order_name": "胸部CT平扫", "order_status": "未取消", "prescribed_datetime": "2026-06-02 10:00:00"},), ()),
+        ("order-not-void", ({"order_id": "CT-N2", "order_name": "胸部CT平扫", "order_status": "未作废", "prescribed_datetime": "2026-06-02 10:00:00"},), ()),
+        ("order-not-deleted", ({"order_id": "CT-N3", "order_name": "胸部CT平扫", "order_status": "未删除", "prescribed_datetime": "2026-06-02 10:00:00"},), ()),
+        ("order-pending", ({"order_id": "CT-P1", "order_name": "胸部CT平扫", "order_status": "待执行", "prescribed_datetime": "2026-06-02 10:00:00"},), ()),
+        ("order-empty", ({"order_id": "CT-E1", "order_name": "胸部CT平扫", "order_status": "", "prescribed_datetime": "2026-06-02 10:00:00"},), ()),
+        ("order-unknown", ({"order_id": "CT-U1", "order_name": "胸部CT平扫", "order_status": "待确认状态", "prescribed_datetime": "2026-06-02 10:00:00"},), ()),
+        ("order-conflict-time", ({"order_id": "CT-C1", "order_name": "胸部CT平扫", "order_status": "已执行", "canceled_datetime": "2026-06-02 10:30:00", "prescribed_datetime": "2026-06-02 10:00:00"},), ()),
+        ("order-conflict-cols", ({"order_id": "CT-C2", "order_name": "胸部CT平扫", "order_status": "已撤销", "exec_status": "已执行", "prescribed_datetime": "2026-06-02 10:00:00"},), ()),
+        ("report-not-canceled", (), ({"document_id": "RN1", "exam_id": "EN1", "modality": "CT", "exam_name": "胸部CT平扫", "report_status": "未取消", "report_time": "2026-06-02 10:00:00", "exam_impression": "双肺纹理增多。"},)),
+        ("report-not-deleted", (), ({"document_id": "RN2", "exam_id": "EN2", "modality": "CT", "exam_name": "胸部CT平扫", "report_status": "未删除", "report_time": "2026-06-02 10:00:00", "exam_impression": "双肺纹理增多。"},)),
+        ("report-retracted", (), ({"document_id": "RP1", "exam_id": "EP1", "modality": "CT", "exam_name": "胸部CT平扫", "report_status": "已撤回", "report_time": "2026-06-02 10:00:00", "exam_impression": "双肺纹理增多。"},)),
+        ("report-draft", (), ({"document_id": "RP2", "exam_id": "EP2", "modality": "CT", "exam_name": "胸部CT平扫", "report_status": "草稿", "report_time": "2026-06-02 10:00:00", "exam_impression": "双肺纹理增多。"},)),
+        ("report-empty", (), ({"document_id": "RE1", "exam_id": "EE1", "modality": "CT", "exam_name": "胸部CT平扫", "report_status": "", "report_time": "2026-06-02 10:00:00", "exam_impression": "双肺纹理增多。"},)),
+        ("report-unknown", (), ({"document_id": "RU1", "exam_id": "EU1", "modality": "CT", "exam_name": "胸部CT平扫", "report_status": "异常中间态", "report_time": "2026-06-02 10:00:00", "exam_impression": "双肺纹理增多。"},)),
+        ("report-conflict-cols", (), ({"document_id": "RC1", "exam_id": "EC1", "modality": "CT", "exam_name": "胸部CT平扫", "report_status": "已作废", "document_status": "已发布", "report_time": "2026-06-02 10:00:00", "exam_impression": "双肺纹理增多。"},)),
+    ],
+)
+async def test_r2_negated_unknown_conflict_empty_statuses_veto_scheme_b(
+    case_id: str,
+    extra_orders: tuple[dict[str, Any], ...],
+    extra_reports: tuple[dict[str, Any], ...],
+) -> None:
+    """否定态、未执行/待执行/草稿/撤回、空状态、未知状态及冲突状态一律否决方案 B，5 条规则均不可判 not_applicable。"""
+    quote, rows = _r2_scheme_b_base_rows()
+    rows[ORDER_SOURCE] = (*rows[ORDER_SOURCE], *extra_orders)
+    rows["exam_item_report"] = (*rows["exam_item_report"], *extra_reports)
+    client = _DispatchLlmClient(_r2_scheme_b_positive_handler(quote))
+    by_rule, _ = await _run_five_rules(
+        rows_by_source=rows,
+        llm_client=client,
+        visit_id=f"VIS-R2-GUARD-{case_id}",
+    )
+    for rid in ALL_FIVE_RULES:
+        assert by_rule[rid]["status"] != "not_applicable", (case_id, rid, by_rule[rid])
+    scheme_b_calls = [c for c in client.calls if _protocol_kind(c["prompt"]) == "scheme_b"]
+    assert len(scheme_b_calls) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exam_master_unavailable", [True, False])
+async def test_r2_true_cancelled_order_and_true_void_report_control_allows_scheme_b(
+    exam_master_unavailable: bool,
+) -> None:
+    """真已撤销医嘱 + 真已作废/已删除报告对照：无有效 CT/MRI 触发事件且正文证实未行检查时，5 条规则正常走方案 B 判不适用。"""
+    quote, rows = _r2_scheme_b_base_rows()
+    rows[ORDER_SOURCE] = (
+        *rows[ORDER_SOURCE],
+        {
+            "order_id": "CT-CAN1",
+            "order_name": "胸部CT平扫",
+            "order_status": "已撤销",
+            "canceled_datetime": "2026-06-02 10:05:00",
+            "prescribed_datetime": "2026-06-02 10:00:00",
+        },
+        {
+            "order_id": "MRI-DEL1",
+            "order_name": "头颅MRI平扫",
+            "order_status": "已删除",
+            "prescribed_datetime": "2026-06-02 10:10:00",
+        },
+    )
+    rows["exam_item_report"] = (
+        *rows["exam_item_report"],
+        {
+            "document_id": "R-VOID1",
+            "exam_id": "E-VOID1",
+            "modality": "CT",
+            "exam_name": "胸部CT平扫",
+            "report_status": "已作废",
+            "report_time": "2026-06-02 10:20:00",
+            "exam_impression": "误传作废记录。",
+        },
+    )
+    client = _DispatchLlmClient(_r2_scheme_b_positive_handler(quote))
+    by_rule, execution = await _run_five_rules(
+        rows_by_source=rows,
+        llm_client=client,
+        unavailable_sources=frozenset({"exam_master"}) if exam_master_unavailable else frozenset(),
+        coverage="unknown" if exam_master_unavailable else "complete",
+        visit_id=f"VIS-R2-TRUE-VOID-{'UNAVAIL' if exam_master_unavailable else 'EMPTY'}",
+    )
+    for rid in ALL_FIVE_RULES:
+        assert by_rule[rid]["status"] == "not_applicable", (rid, by_rule[rid])
+        assert by_rule[rid]["reason_code"] == "trigger_absent_complete"
+    assert len(client.calls) == 1
+    assert execution.llm_call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_r2_cancelled_order_with_valid_report_and_mixed_orders_protection() -> None:
+    """组合保护：1) 已撤销医嘱 + 同就诊有效 CT 报告不得判不适用；2) 已撤销与未撤销/执行医嘱共存时有效医嘱仍触发质控。"""
+    quote, base_rows = _r2_scheme_b_base_rows()
+
+    # 1) 已撤销 CT 医嘱 + 有效正式 CT 报告 -> 严禁方案 B 判不适用
+    rows_cancel_plus_valid_rpt = {
+        **base_rows,
+        ORDER_SOURCE: (
+            *base_rows[ORDER_SOURCE],
+            {
+                "order_id": "CT-CAN-ONLY",
+                "order_name": "胸部CT平扫",
+                "order_status": "已撤销",
+                "prescribed_datetime": "2026-06-02 09:00:00",
+            },
+        ),
+        "exam_item_report": (
+            *base_rows["exam_item_report"],
+            {
+                "document_id": "R-VALID-1",
+                "exam_id": "E-VALID-1",
+                "modality": "CT",
+                "exam_name": "胸部CT平扫",
+                "report_status": "已发布",
+                "report_time": "2026-06-02 11:00:00",
+                "exam_impression": "右下肺炎性实变。",
+            },
+        ),
+    }
+    client1 = _DispatchLlmClient(_r2_scheme_b_positive_handler(quote))
+    by_rule_1, _ = await _run_five_rules(
+        rows_by_source=rows_cancel_plus_valid_rpt,
+        llm_client=client1,
+        visit_id="VIS-R2-CANCEL-PLUS-REPORT",
+    )
+    for rid in ALL_FIVE_RULES:
+        assert by_rule_1[rid]["status"] != "not_applicable", (rid, by_rule_1[rid])
+    scheme_b_calls_1 = [c for c in client1.calls if _protocol_kind(c["prompt"]) == "scheme_b"]
+    assert len(scheme_b_calls_1) == 0
+
+    # 2) 已撤销 CT 医嘱 + 未撤销 CT 医嘱共存 -> 不得误判不适用；若同时有正式关联报告则正常评为合规
+    rows_mixed_orders_eval = {
+        ORDER_SOURCE: (
+            {
+                "order_id": "V8||1",
+                "order_name": "头颅CT平扫",
+                "order_status": "已撤销",
+                "canceled_datetime": "2026-06-02 09:05:00",
+                "prescribed_datetime": "2026-06-02 09:00:00",
+            },
+            {
+                "order_id": "V8||2",
+                "order_name": "胸部CT平扫",
+                "order_status": "未撤销",
+                "prescribed_datetime": "2026-06-02 09:10:00",
+            },
+        ),
+        "exam_item_report": (
+            {
+                "document_id": "R-MIX-1",
+                "exam_id": "E-MIX-1",
+                "order_id": "V8||2",
+                "modality": "CT",
+                "exam_name": "胸部CT平扫",
+                "report_status": "已发布",
+                "report_time": "2026-06-02 12:00:00",
+                "exam_impression": "双肺未见明显异常。",
+            },
+        ),
+    }
+    res_mix, _ = await _run_five_rules(
+        rows_by_source=rows_mixed_orders_eval,
+        llm_client=_DispatchLlmClient(lambda _p, _i: {}),
+        rule_ids=("LX0609-06-01-03",),
+        visit_id="VIS-R2-MIXED-ORDERS-03",
+    )
+    assert res_mix["LX0609-06-01-03"]["status"] == "compliant"
+
+
+@pytest.mark.asyncio
+async def test_r2_normal_executed_composite_and_narrative_vs_structured_conflict() -> None:
+    """1) 正常已执行+复合医嘱正式报告正常通过实质质控（非无条件 data_gap）；2) 正文称未做CT但结构化有效CT存在时，结构化证据否决方案 B。"""
+    # 1) 正常已执行/执行完成复合医嘱 + 正式报告 -> 06-01-03 合规（证明未以无条件 data_gap 掩盖）
+    rows_composite_ok = {
+        ORDER_SOURCE: (
+            {
+                "order_id": "V11||1",
+                "order_name": "胸部CT平扫",
+                "order_status": "已执行",
+                "prescribed_datetime": "2026-06-02 09:00:00",
+            },
+            {
+                "order_id": "V11||2",
+                "order_name": "上腹部CT平扫",
+                "order_status": "执行完成",
+                "prescribed_datetime": "2026-06-02 09:00:00",
+            },
+        ),
+        "exam_item_report": (
+            {
+                "document_id": "R-COMP-1",
+                "exam_id": "E-COMP-1",
+                "order_id": "V11||1+V11||2",
+                "modality": "CT",
+                "exam_name": "胸部+上腹部CT平扫",
+                "report_status": "已发布",
+                "report_time": "2026-06-02 12:30:00",
+                "exam_impression": "双肺及上腹部未见明显异常。",
+            },
+        ),
+    }
+    res_comp, _ = await _run_five_rules(
+        rows_by_source=rows_composite_ok,
+        llm_client=_DispatchLlmClient(lambda _p, _i: {}),
+        rule_ids=("LX0609-06-01-03",),
+        visit_id="VIS-R2-COMPOSITE-OK",
+    )
+    assert res_comp["LX0609-06-01-03"]["status"] == "compliant"
+
+    # 2) 正文声称“未行CT及MRI检查”且模拟LLM正向排除，但结构化存在执行完成CT医嘱 -> 强制否决方案 B
+    quote, rows_conflict = _r2_scheme_b_base_rows()
+    rows_conflict[ORDER_SOURCE] = (
+        *rows_conflict[ORDER_SOURCE],
+        {
+            "order_id": "CT-REAL-1",
+            "order_name": "头颅MRI平扫",
+            "order_status": "执行完成",
+            "prescribed_datetime": "2026-06-03 08:30:00",
+        },
+    )
+    client_conflict = _DispatchLlmClient(_r2_scheme_b_positive_handler(quote))
+    by_rule_conflict, _ = await _run_five_rules(
+        rows_by_source=rows_conflict,
+        llm_client=client_conflict,
+        visit_id="VIS-R2-NARRATIVE-VS-STRUCTURED",
+    )
+    for rid in ALL_FIVE_RULES:
+        assert by_rule_conflict[rid]["status"] != "not_applicable", (rid, by_rule_conflict[rid])
+    assert len(client_conflict.calls) == 0
