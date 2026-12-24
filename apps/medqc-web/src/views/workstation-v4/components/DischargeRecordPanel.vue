@@ -1486,6 +1486,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, watchEffect } from 'vue'
 import { Alert, Button, Checkbox, Input, message, Modal, Spin } from 'ant-design-vue'
 import { extractApiErrorMessageFromError } from '@/utils/api-envelope'
+import { formatClinicalSourceErrorMessage } from '@/utils/clinical-source'
 import {
   checkDraft,
   detectMedicationImpact,
@@ -2777,6 +2778,10 @@ function request(): CheckRequest {
   return payload
 }
 
+function extractDischargeError(e: unknown, fallback: string): string {
+  return formatClinicalSourceErrorMessage(extractApiErrorMessageFromError(e, fallback))
+}
+
 async function loadPrepareData() {
   const mySeq = ++requestSeq
   const myKey = identityKey.value
@@ -2804,7 +2809,7 @@ async function loadPrepareData() {
     }
   } catch (e) {
     if (controller.signal.aborted || myKey !== identityKey.value) return
-    error.value = extractApiErrorMessageFromError(e, '预检病历材料失败，请稍后重试')
+    error.value = extractDischargeError(e, '预检病历材料失败，请稍后重试')
   } finally {
     if (myKey === identityKey.value) loadingPrepare.value = false
   }
@@ -3019,7 +3024,7 @@ async function submitInlineCommandRevision(payload: {
     locateSectionKey(payload.fieldKey)
   } catch (e) {
     if (controller.signal.aborted || myKey !== identityKey.value) return
-    error.value = extractApiErrorMessageFromError(e, 'AI 局部修改请求失败，请重试')
+    error.value = extractDischargeError(e, 'AI 局部修改请求失败，请重试')
   } finally {
     if (myKey === identityKey.value) inlineCommandRevising.value = false
   }
@@ -3170,7 +3175,7 @@ async function bootstrapWorkstation() {
   } catch (e) {
     if (controller.signal.aborted || myKey !== identityKey.value) return
     const status = (e as { response?: { status?: number } })?.response?.status
-    const msg = extractApiErrorMessageFromError(e, '加载出院记录工作台失败，请重试')
+    const msg = extractDischargeError(e, '加载出院记录工作台失败，请重试')
     error.value = msg
     authorizedIdentity.value = null
     draft.value = undefined
@@ -3223,7 +3228,7 @@ async function refreshMaterialCoverage() {
     }
   } catch (e) {
     if (controller.signal.aborted || myKey !== identityKey.value) return
-    error.value = extractApiErrorMessageFromError(e, '重新读取现有资料失败，请稍后重试')
+    error.value = extractDischargeError(e, '重新读取现有资料失败，请稍后重试')
   } finally {
     if (myKey === identityKey.value) refreshingCoverage.value = false
   }
@@ -3240,7 +3245,7 @@ async function loadLabTrendsData(force = false) {
     labTrends.value = res
   } catch (e) {
     if (controller.signal.aborted || myKey !== identityKey.value) return
-    error.value = extractApiErrorMessageFromError(e, '加载检验趋势失败')
+    error.value = extractDischargeError(e, '加载检验趋势失败')
   } finally {
     if (myKey === identityKey.value) loadingLabTrends.value = false
   }
@@ -3346,7 +3351,7 @@ async function submitSectionRevision(payload: {
     reviseResult.value = res
   } catch (e) {
     if (controller.signal.aborted || myKey !== identityKey.value) return
-    reviseError.value = extractApiErrorMessageFromError(e, 'AI 局部修改请求失败，请重试')
+    reviseError.value = extractDischargeError(e, 'AI 局部修改请求失败，请重试')
   } finally {
     if (myKey === identityKey.value) revising.value = false
   }
@@ -3483,7 +3488,7 @@ async function saveDraftToServer(
       }
       autoSaveStatus.value = 'error'
       if (!opts.silent) {
-        error.value = extractApiErrorMessageFromError(e, '草稿暂存失败，请稍后重试')
+        error.value = extractDischargeError(e, '草稿暂存失败，请稍后重试')
       }
       return 'error'
     } finally {
@@ -3757,10 +3762,7 @@ async function restoreDraftSession() {
     applyRestoredSessionData(session, baseDraft, { silent: false })
   } catch (e) {
     if (controller.signal.aborted || myKey !== identityKey.value) return
-    error.value = extractApiErrorMessageFromError(
-      e,
-      '恢复暂存草稿失败，服务端暂存内容已保留，请稍后重试',
-    )
+    error.value = extractDischargeError(e, '恢复暂存草稿失败，服务端暂存内容已保留，请稍后重试')
   } finally {
     if (myKey === identityKey.value) busy.value = false
   }
@@ -3811,7 +3813,7 @@ async function runCheck() {
       openConflictDialog(e)
       return
     }
-    error.value = extractApiErrorMessageFromError(e, '自检失败，请重新核实材料')
+    error.value = extractDischargeError(e, '自检失败，请重新核实材料')
   } finally {
     busy.value = false
   }
@@ -3926,7 +3928,7 @@ async function generate(options?: GenerateDraftOptions) {
       : knownSavedSessionRev.value > 0
         ? '（已保留原有暂存草稿，可点击「恢复暂存草稿」继续编辑）'
         : ''
-    error.value = extractApiErrorMessageFromError(e, '生成失败，请重试') + preserveHint
+    error.value = extractDischargeError(e, '生成失败，请重试') + preserveHint
   } finally {
     if (myKey === identityKey.value) {
       regenerating.value = false
@@ -3975,7 +3977,7 @@ async function review() {
       openConflictDialog(e)
       return
     }
-    error.value = extractApiErrorMessageFromError(e, '审核失败，请核对当前病历')
+    error.value = extractDischargeError(e, '审核失败，请核对当前病历')
   } finally {
     if (myKey === identityKey.value) busy.value = false
   }
@@ -4170,15 +4172,17 @@ defineExpose({ refreshMaterialCoverage, bootstrapWorkstation })
   overflow: hidden;
 }
 .v2-toolbar {
-  height: 44px;
+  min-height: 44px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 0 20px;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 6px 20px;
   background: #f2f3f5;
   min-width: 0;
+  box-sizing: border-box;
 }
 .v2-toolbar__left,
 .v2-toolbar__right {
@@ -4235,20 +4239,20 @@ defineExpose({ refreshMaterialCoverage, bootstrapWorkstation })
   overflow-wrap: anywhere;
 }
 
-/* 右栏：草稿自查与审核 */
+/* 右栏：草稿自查与审核（对齐左栏 PatientFactsRail / DraftQcSidebar 的静谧细线医疗排版） */
 .review.v2-check-rail {
   display: flex;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  background: #ffffff;
-  border-left: 1px solid rgba(17, 24, 39, 0.08);
+  background: var(--mq-bg-surface);
+  border-left: 1px solid var(--mq-border);
   overflow: hidden;
 }
 .v2-check-head {
   flex-shrink: 0;
-  border-bottom: 1px solid rgba(17, 24, 39, 0.08);
-  background: #ffffff;
+  border-bottom: 1px solid var(--mq-border);
+  background: var(--mq-bg-surface);
 }
 .v2-check-head__title {
   height: 44px;
@@ -4258,17 +4262,80 @@ defineExpose({ refreshMaterialCoverage, bootstrapWorkstation })
   padding: 0 16px;
   font-size: 13px;
   font-weight: 600;
-  color: #1b1f24;
-  border-bottom: 1px solid rgba(17, 24, 39, 0.06);
+  color: var(--mq-text-primary);
+  border-bottom: 1px solid var(--mq-border);
 }
 .v2-check-head__title small {
   font-weight: 400;
   font-size: 12px;
-  color: #8a93a1;
+  color: var(--mq-text-tertiary);
 }
 .tab-bar {
-  padding: 7px 12px;
+  padding: 0 12px;
   overflow-x: auto;
+  scrollbar-width: none;
+}
+.tab-bar::-webkit-scrollbar {
+  display: none;
+}
+.v2-check-rail .tab-bar .mq-segmented {
+  display: flex;
+  width: 100%;
+  gap: 0;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+}
+.v2-check-rail .tab-bar .mq-segmented__item {
+  position: relative;
+  flex: 1 1 auto;
+  justify-content: center;
+  height: 36px;
+  padding: 0 6px;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  font-size: 12.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--mq-text-tertiary);
+  transition: color 0.15s ease;
+}
+.v2-check-rail .tab-bar .mq-segmented__item:hover {
+  color: var(--mq-text-primary);
+}
+.v2-check-rail .tab-bar .mq-segmented__item.is-active {
+  background: transparent;
+  box-shadow: none;
+  color: var(--mq-text-primary);
+  font-weight: 600;
+}
+.v2-check-rail .tab-bar .mq-segmented__item.is-active::after {
+  content: '';
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 0;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+  background: var(--mq-brand-600);
+}
+.v2-check-rail .mq-status {
+  gap: 5px;
+  padding: 1px 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+}
+.v2-check-rail .mq-status::before {
+  width: 5px;
+  height: 5px;
+}
+.v2-check-rail .mq-soft,
+.v2-check-rail .mq-inset {
+  border-radius: 8px;
 }
 .review-body {
   flex: 1 1 0;
@@ -4280,7 +4347,7 @@ defineExpose({ refreshMaterialCoverage, bootstrapWorkstation })
 }
 .v2-prep-rail-empty {
   padding: 40px 18px;
-  color: #8a93a1;
+  color: var(--mq-text-tertiary);
   font-size: 12px;
   line-height: 1.8;
   text-align: center;
@@ -4288,30 +4355,40 @@ defineExpose({ refreshMaterialCoverage, bootstrapWorkstation })
 .v2-done-card {
   margin-bottom: 12px;
   padding: 10px 12px;
-  border-radius: 10px;
-  background: #eefaf2;
-  color: #15803d;
+  border-radius: 8px;
+  border: 1px solid var(--mq-success-border);
+  background: var(--mq-success-bg);
+  color: var(--mq-success-text);
 }
 .v2-done-card b {
   display: block;
-  font-size: 13.5px;
+  font-size: 13px;
 }
 .v2-done-card span {
   font-size: 12px;
-  color: #4a5260;
+  color: var(--mq-text-secondary);
 }
 .v2-check-foot {
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 12px 16px;
-  border-top: 1px solid rgba(17, 24, 39, 0.08);
-  background: #ffffff;
+  gap: 9px;
+  padding: 12px 16px 14px;
+  border-top: 1px solid var(--mq-border);
+  background: var(--mq-bg-surface);
+  box-shadow: 0 -4px 12px rgba(17, 24, 39, 0.025);
+}
+.v2-check-foot :deep(.ant-btn-primary) {
+  height: 36px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
 }
 .v2-confirm-check {
   font-size: 12px;
   line-height: 1.5;
+  color: var(--mq-text-secondary);
 }
 .spacer {
   flex: 1;
@@ -4464,7 +4541,9 @@ summary {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-bottom: 10px;
+  padding-bottom: 10px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--mq-border);
 }
 .check-overview__title {
   display: flex;
@@ -4473,20 +4552,37 @@ summary {
   flex-wrap: wrap;
 }
 .review-body h3 {
-  font-size: 15px;
+  font-size: 12.5px;
   font-weight: 600;
+  color: var(--mq-text-secondary);
+  letter-spacing: 0.02em;
   margin: 0;
+}
+.check-overview .link-btn {
+  padding: 2px 6px;
+  border-radius: 5px;
+  font-weight: 500;
+  transition: background-color 0.15s ease;
+}
+.check-overview .link-btn:hover {
+  text-decoration: none;
+  background: var(--mq-brand-tint-6);
 }
 .source-header {
   margin-bottom: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--mq-border);
 }
 .rx-lines {
   max-height: 9em;
   overflow-y: auto;
   padding: 8px 10px;
-  background: var(--mq-bg-muted);
-  border-radius: 8px;
-  font-size: 13px;
+  background: var(--mq-bg-subtle);
+  border: 1px solid var(--mq-border);
+  border-radius: 7px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--mq-text-primary);
 }
 .review-item,
 .problem {
@@ -4503,13 +4599,50 @@ summary {
   padding: 12px 0;
   border-top: 1px solid var(--mq-border);
 }
+.review-item .section-head > strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--mq-text-primary);
+}
 .review-item--priority {
-  padding: 12px;
-  margin: 8px 0;
+  padding: 12px 13px;
+  margin: 0 0 12px;
+  border: 1px solid var(--mq-border-strong);
+  border-radius: 8px;
+  background: var(--mq-bg-surface);
+  box-shadow: 0 1px 2px rgba(17, 24, 39, 0.035);
+}
+.review-item > p.changed {
+  color: var(--mq-text-secondary);
+  font-size: 12.5px;
+  line-height: 1.55;
+  margin: 7px 0 9px;
+}
+.review-item > :deep(.ant-checkbox-wrapper) {
+  display: flex;
+  align-items: flex-start;
+  width: 100%;
+  margin: 6px 0 0;
+  padding: 7px 10px;
+  border-radius: 6px;
+  background: var(--mq-bg-subtle);
   border: 1px solid var(--mq-border);
-  border-left: 3px solid var(--mq-warning-icon);
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--mq-warning-icon) 4%, var(--mq-bg-surface));
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--mq-text-primary);
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+.review-item > :deep(.ant-checkbox-wrapper .ant-checkbox) {
+  top: 0;
+  margin-top: 2px;
+}
+.review-item > :deep(.ant-checkbox-wrapper:hover) {
+  border-color: var(--mq-border-strong);
+  background: var(--mq-bg-surface);
+}
+.review-item > :deep(.ant-checkbox-wrapper-checked) {
+  border-color: var(--mq-brand-200);
+  background: var(--mq-brand-tint-6);
 }
 .review-item p,
 .review-item textarea,
@@ -4517,40 +4650,83 @@ summary {
   margin: 6px 0;
 }
 .review-item details {
-  margin-top: 6px;
+  margin-top: 8px;
 }
 .fold-block {
-  margin-top: 10px;
-  border: 1px solid var(--mq-border);
-  border-radius: 10px;
-  background: var(--mq-bg-subtle);
-  padding: 8px 12px;
+  margin-top: 0;
+  border: 0;
+  border-top: 1px solid var(--mq-border);
+  border-radius: 0;
+  background: transparent;
+  padding: 0;
+}
+.fold-block:last-of-type {
+  border-bottom: 1px solid var(--mq-border);
+}
+.review-item--priority + .fold-block,
+.problem + .fold-block {
+  margin-top: 4px;
 }
 .fold-block > summary {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  gap: 7px;
   list-style: none;
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 500;
   color: var(--mq-text-primary);
-  min-height: 28px;
+  min-height: 38px;
+  padding: 6px 6px;
+  margin: 0 -6px;
+  border-radius: 6px;
+  transition: background-color 0.15s ease;
+}
+.fold-block > summary:hover {
+  background: var(--mq-bg-subtle);
+}
+.fold-block > summary::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  flex-shrink: 0;
+  border-right: 1.5px solid var(--mq-text-tertiary);
+  border-bottom: 1.5px solid var(--mq-text-tertiary);
+  transform: rotate(-45deg);
+  transition: transform 0.16s ease, border-color 0.16s ease;
+  margin-right: 2px;
+}
+.fold-block[open] > summary::before {
+  transform: rotate(45deg);
+  border-color: var(--mq-text-secondary);
 }
 .fold-block > summary::-webkit-details-marker {
   display: none;
 }
+.fold-block > summary > :last-child:not(:first-child) {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+.fold-block > summary .muted-note {
+  margin: 0;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--mq-text-tertiary);
+}
 .fold-block__body {
-  margin-top: 10px;
-  padding-top: 8px;
-  border-top: 1px solid var(--mq-border);
+  margin-top: 0;
+  padding: 4px 0 12px 14px;
+  border-top: 0;
 }
 .review-task {
-  padding: 4px 6px;
+  padding: 5px 7px;
   border-radius: 6px;
+  font-size: 12.5px;
   transition:
     background-color 0.2s ease,
     box-shadow 0.2s ease;
+}
+.review-task:hover {
+  background: var(--mq-bg-subtle);
 }
 .is-located {
   background: var(--mq-brand-tint-10) !important;
@@ -4585,21 +4761,61 @@ summary {
   justify-content: space-between;
   cursor: pointer;
   color: var(--mq-text-secondary);
-  font-size: 13px;
+  font-size: 12.5px;
+  padding: 0 4px;
+  border-radius: 4px;
 }
 .index button:hover {
   color: var(--mq-brand-600);
   background: var(--mq-brand-tint-6);
 }
 .problem {
-  background: var(--mq-danger-bg);
-  color: var(--mq-danger-text);
-  border-radius: 10px;
+  background: color-mix(in srgb, var(--mq-danger-icon) 5%, var(--mq-bg-surface));
+  border: 1px solid color-mix(in srgb, var(--mq-danger-icon) 22%, transparent);
+  color: var(--mq-text-primary);
+  border-radius: 8px;
   padding: 10px 12px;
-  margin-bottom: 10px;
+  margin-bottom: 12px;
+}
+.problem strong {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--mq-danger-text);
+  line-height: 1.4;
+}
+.problem strong::before {
+  content: '!';
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  background: var(--mq-danger-icon);
+  color: var(--mq-bg-surface);
+  font-size: 10px;
+  font-weight: 700;
 }
 .problem p {
-  margin: 4px 0 0;
+  position: relative;
+  margin: 5px 0 0;
+  padding-left: 23px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--mq-text-primary);
+}
+.problem p::before {
+  content: '';
+  position: absolute;
+  left: 6px;
+  top: 8px;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--mq-danger-icon) 55%, transparent);
 }
 .section-head {
   display: flex;
@@ -4614,13 +4830,14 @@ summary {
   margin: 4px 0;
 }
 .advice-notice {
-  margin: 6px 0 8px;
+  margin: 6px 0 10px;
   padding: 8px 10px;
-  border-radius: var(--mq-radius-control);
-  background: var(--mq-warning-bg);
-  border: 1px solid var(--mq-warning-border);
-  color: var(--mq-warning-text);
-  font-size: var(--mq-font-13);
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--mq-warning-icon) 6%, var(--mq-bg-surface));
+  border: 1px solid color-mix(in srgb, var(--mq-warning-icon) 24%, transparent);
+  color: var(--mq-text-primary);
+  font-size: 12px;
+  line-height: 1.55;
 }
 .inline-actions {
   display: flex;
@@ -4791,16 +5008,28 @@ summary {
   font-size: var(--mq-font-13);
 }
 .review-footer {
-  padding-top: 10px;
   border-top: 1px solid var(--mq-border);
   background: var(--mq-bg-surface);
 }
 .footer-hint {
-  font-size: 13px;
+  font-size: 12px;
+  line-height: 1.45;
   color: var(--mq-text-secondary);
 }
 .footer-hint--warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
   color: var(--mq-warning-text);
+}
+.footer-hint--warn::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  margin-top: 5px;
+  background: var(--mq-warning-icon);
 }
 .conflict-diff-list {
   display: flex;
@@ -4874,6 +5103,24 @@ summary {
   }
   .paper.v2-a4 {
     padding: 30px 34px 38px;
+  }
+}
+@media (max-width: 1180px) {
+  .workspace.v2-stage {
+    grid-template-columns: 220px minmax(0, 1fr) 300px;
+  }
+  .tab-bar {
+    padding: 0 8px;
+  }
+  .v2-check-rail .tab-bar .mq-segmented__item {
+    padding: 0 4px;
+    font-size: 12px;
+  }
+  .v2-desk {
+    padding: 4px 14px 104px;
+  }
+  .paper.v2-a4 {
+    padding: 24px 24px 32px;
   }
 }
 @media (max-width: 1020px) {

@@ -1534,11 +1534,16 @@
 
 :global(.editable-copy-workstation-modal-wrap.is-readonly-fullscreen .ant-modal) {
   top: 0;
-  max-width: none;
+  width: 100% !important;
+  max-width: 100%;
+  margin: 0;
   padding-bottom: 0;
 }
 
 :global(.editable-copy-workstation-modal-wrap.is-readonly-fullscreen .ant-modal-content) {
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
   height: 100dvh;
   overflow: hidden;
   padding: 0;
@@ -3138,7 +3143,10 @@
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px 12px;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
   padding: 10px 20px;
   padding-inline-end: 60px;
   background: var(--mq-bg-surface);
@@ -3153,8 +3161,10 @@
 .editable-copy-readonly-tabs {
   display: inline-flex;
   align-items: center;
-  gap: 20px;
-  flex-shrink: 0;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  max-width: 100%;
+  flex-shrink: 1;
 }
 
 .editable-copy-tab-link {
@@ -3168,6 +3178,7 @@
   font: inherit;
   font-size: var(--mq-font-14);
   font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
 }
 
