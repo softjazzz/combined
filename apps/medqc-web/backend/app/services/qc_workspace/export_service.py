@@ -90,11 +90,14 @@ def _seven_state_summary_rows(
     )
 
     counts: Dict[str, int] | None = None
-    raw_counts = summary.get("seven_state_counts") if isinstance(summary, dict) else None
-    if isinstance(raw_counts, dict) and any(code in raw_counts for code in SEVEN_STATE_ORDER):
-        counts = {code: int(raw_counts.get(code) or 0) for code in SEVEN_STATE_ORDER}
-    elif items is not None:
+    if items:
         counts = summarize_seven_state_counts(items)
+    else:
+        raw_counts = summary.get("seven_state_counts") if isinstance(summary, dict) else None
+        if isinstance(raw_counts, dict) and any(code in raw_counts for code in SEVEN_STATE_ORDER):
+            counts = {code: int(raw_counts.get(code) or 0) for code in SEVEN_STATE_ORDER}
+        elif items is not None:
+            counts = summarize_seven_state_counts(items)
     if counts is None:
         return []
     return [
@@ -161,7 +164,7 @@ def map_item_status_label(status: Any, is_compliant: Any) -> str:
         return "不适用"
     if key == "not_executed":
         return "未执行"
-    if key == "technical_error":
+    if key in {"technical_error", "technical_failure"}:
         return "技术异常"
     if key == "uncertain":
         return "AI判断"
@@ -189,6 +192,7 @@ def _status_css_class(status: Any) -> str:
         "not_applicable": "not-applicable",
         "not_executed": "not-executed",
         "technical_error": "technical-error",
+        "technical_failure": "technical-error",
         "failed": "technical-error",
     }.get(key, "unknown")
 

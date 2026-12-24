@@ -343,25 +343,85 @@ def _specific_s04_reason(
     return _DATA_GAP_SUBCODE_LABELS.get(subcode, "缺少必要受控资料")
 
 
+_TECHNICAL_ERROR_RAW_STATUSES = frozenset(
+    {
+        "technical_error",
+        "technical_failure",
+        "failed",
+        "error",
+        "technical_error_internal",
+        "rejected_by_system",
+    }
+)
+
+_FORBIDDEN_GENERIC_SUMMARY_DETAILS = frozenset(
+    {
+        "待核实",
+        "资料待核实",
+        "现有数据不足",
+        "合规",
+        "不合规",
+        "不适用",
+    }
+)
+
+
+def _safe_str_field(value: Any) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _is_valid_persisted_seven_state_summary(
+    summary: str,
+    *,
+    label: str,
+    code: str | None,
+) -> bool:
+    if not summary or "待核实" in summary:
+        return False
+    if code in {"S01", "S02", "S03"}:
+        return summary == label
+    if code == "S06" and summary == label:
+        return True
+    for sep in ("·", " · "):
+        prefix = f"{label}{sep}"
+        if summary.startswith(prefix):
+            detail = summary[len(prefix):].strip()
+            return bool(detail) and detail not in _FORBIDDEN_GENERIC_SUMMARY_DETAILS
+    return False
+
+
 def project_seven_state_status(item: Mapping[str, Any]) -> dict[str, Any]:
     """将任意 Canonical 或历史质控条目投影为统一七态（S01–S07）及具体原因说明。
 
     不修改底层 `status` / `result_status` / `display_status` / `is_compliant`，
     确保向后兼容 Canonical 存储与历史接口；严禁把技术异常投成不合规或人工复核。
     """
+    if not isinstance(item, Mapping):
+        meta = SEVEN_STATE_META["S04"]
+        return {
+            "business_status_code": meta["code"],
+            "business_status": meta["status"],
+            "business_status_label": meta["label"],
+            "business_reason_summary": f"{meta['label']}·缺少必要受控资料",
+            "business_dimension": meta["dimension"],
+            "data_gap_subcode": "D08",
+        }
 
-    rule_id = str(
-        item.get("rule_id") or item.get("rule_code") or item.get("qc_point_id") or ""
-    ).strip().upper()
-    raw_status = str(
-        item.get("status") or item.get("result_status") or ""
-    ).strip().lower()
+    rule_id = (
+        _safe_str_field(item.get("rule_id"))
+        or _safe_str_field(item.get("rule_code"))
+        or _safe_str_field(item.get("qc_point_id"))
+    ).upper()
+    raw_status = (
+        _safe_str_field(item.get("status"))
+        or _safe_str_field(item.get("result_status"))
+    ).lower()
     if not raw_status:
         if item.get("is_confirmed_issue") is True or item.get("is_compliant") is False:
             raw_status = "non_compliant"
         elif item.get("is_compliant") is True:
             raw_status = "compliant"
-    reason_code = str(item.get("reason_code") or "").strip().lower()
+    reason_code = _safe_str_field(item.get("reason_code")).lower()
     diag_codes = _collect_diagnostic_codes(item)
     facts = item.get("customer_display_facts")
     if not isinstance(facts, Mapping):
@@ -369,19 +429,19 @@ def project_seven_state_status(item: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(facts, Mapping):
         facts = item.get("facts_json")
     failure_kind = (
-        str(facts.get("failure_kind") or "").strip().lower()
+        _safe_str_field(facts.get("failure_kind")).lower()
         if isinstance(facts, Mapping)
         else ""
     )
     verification_kind = (
-        str(facts.get("verification_kind") or "").strip().lower()
+        _safe_str_field(facts.get("verification_kind")).lower()
         if isinstance(facts, Mapping)
         else ""
     )
 
     # 1. 技术异常硬红线：绝不误判为医生违规(S02)或推给医生人工复核(S05)
     if (
-        raw_status in {"technical_error", "failed", "error", "technical_error_internal", "rejected_by_system"}
+        raw_status in _TECHNICAL_ERROR_RAW_STATUSES
         or reason_code in _TECHNICAL_ERROR_REASON_CODES
         or any(code in _TECHNICAL_ERROR_REASON_CODES for code in diag_codes)
     ):
@@ -519,63 +579,92 @@ def project_seven_state_status(item: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def ensure_seven_state_fields(item: Mapping[str, Any]) -> dict[str, Any]:
-    """优先复用已持久化的合法七状态字段；历史记录缺失或不一致时只读安全重建。"""
+    """优先复用与当前权威投影完全一致的已持久化七状态字段；历史缺失、字段残缺或状态冲突时安全重建。"""
 
-    raw_status = str(item.get("status") or item.get("result_status") or "").strip().lower()
-    reason_code = str(item.get("reason_code") or "").strip().lower()
+    authoritative = project_seven_state_status(item)
+    if not isinstance(item, Mapping):
+        return authoritative
+
+    reason_code = _safe_str_field(item.get("reason_code")).lower()
     code_raw = item.get("business_status_code")
-    code = str(code_raw).strip().upper() if isinstance(code_raw, str) and code_raw.strip() else None
-    status_val = str(item.get("business_status") or "").strip().lower()
-    label = str(item.get("business_status_label") or "").strip()
-    summary = str(item.get("business_reason_summary") or "").strip()
-    dimension = str(item.get("business_dimension") or "").strip().lower()
+    status_raw = item.get("business_status")
+    label_raw = item.get("business_status_label")
+    summary_raw = item.get("business_reason_summary")
+    dimension_raw = item.get("business_dimension")
     subcode_raw = item.get("data_gap_subcode")
-    subcode = str(subcode_raw).strip().upper() if isinstance(subcode_raw, str) and subcode_raw.strip() else None
 
-    if raw_status == "not_executed" and reason_code == "policy_definition_pending":
-        if code is None and status_val == "not_executed" and label and summary and dimension == "system_material":
-            return {
-                "business_status_code": None,
-                "business_status": "not_executed",
-                "business_status_label": label,
-                "business_reason_summary": summary,
-                "business_dimension": "system_material",
-                "data_gap_subcode": None,
-            }
-        return project_seven_state_status(item)
+    auth_code = authoritative.get("business_status_code")
+    auth_status = str(authoritative.get("business_status") or "")
+    auth_label = str(authoritative.get("business_status_label") or "")
+    auth_dimension = str(authoritative.get("business_dimension") or "")
+    auth_subcode = authoritative.get("data_gap_subcode")
 
-    meta = SEVEN_STATE_META.get(code or "")
-    if meta is not None:
-        raw_consistent = True
-        if raw_status == "compliant" and code != "S01":
-            raw_consistent = False
-        elif raw_status == "non_compliant" and code != "S02":
-            raw_consistent = False
-        elif raw_status == "not_applicable" and code != "S03":
-            raw_consistent = False
-        elif raw_status in {"technical_error", "failed", "error", "technical_error_internal", "rejected_by_system"} and code != "S07":
-            raw_consistent = False
-        elif code == "S04" and subcode not in _DATA_GAP_SUBCODE_LABELS:
-            raw_consistent = False
-        elif code != "S04" and subcode is not None:
-            raw_consistent = False
-
+    # 1. 暂停规则占位（not_executed + policy_definition_pending）
+    if auth_code is None and auth_status == "not_executed":
+        status_val = _safe_str_field(status_raw).lower()
+        label = _safe_str_field(label_raw)
+        summary = _safe_str_field(summary_raw)
+        dimension = _safe_str_field(dimension_raw).lower()
         if (
-            raw_consistent
-            and status_val == meta["status"]
-            and label == meta["label"]
-            and summary
-            and dimension == meta["dimension"]
+            code_raw is None
+            and subcode_raw is None
+            and status_val == auth_status
+            and label == auth_label
+            and dimension == auth_dimension
+            and _is_valid_persisted_seven_state_summary(summary, label=auth_label, code=None)
         ):
             return {
-                "business_status_code": code,
+                "business_status_code": None,
                 "business_status": status_val,
                 "business_status_label": label,
                 "business_reason_summary": summary,
                 "business_dimension": dimension,
-                "data_gap_subcode": subcode if code == "S04" else None,
+                "data_gap_subcode": None,
             }
-    return project_seven_state_status(item)
+        return authoritative
+
+    # 2. 标准七态（S01–S07）：强校验原始状态/原因码权威投影与持久化字段完全一致，严禁跨态复用或误显合规
+    code = _safe_str_field(code_raw).upper() if isinstance(code_raw, str) else ""
+    status_val = _safe_str_field(status_raw).lower()
+    label = _safe_str_field(label_raw)
+    summary = _safe_str_field(summary_raw)
+    dimension = _safe_str_field(dimension_raw).lower()
+
+    if (
+        code != auth_code
+        or status_val != auth_status
+        or label != auth_label
+        or dimension != auth_dimension
+        or not _is_valid_persisted_seven_state_summary(summary, label=auth_label, code=auth_code)
+    ):
+        return authoritative
+
+    if auth_code == "S04":
+        subcode = _safe_str_field(subcode_raw).upper() if isinstance(subcode_raw, str) else ""
+        if subcode not in _DATA_GAP_SUBCODE_LABELS:
+            return authoritative
+        if reason_code and subcode != auth_subcode:
+            return authoritative
+        return {
+            "business_status_code": code,
+            "business_status": status_val,
+            "business_status_label": label,
+            "business_reason_summary": summary,
+            "business_dimension": dimension,
+            "data_gap_subcode": subcode,
+        }
+
+    if subcode_raw is not None:
+        return authoritative
+
+    return {
+        "business_status_code": code,
+        "business_status": status_val,
+        "business_status_label": label,
+        "business_reason_summary": summary,
+        "business_dimension": dimension,
+        "data_gap_subcode": None,
+    }
 
 
 def summarize_seven_state_counts(items: Sequence[Mapping[str, Any]]) -> dict[str, int]:

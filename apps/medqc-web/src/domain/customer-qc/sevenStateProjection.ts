@@ -500,50 +500,79 @@ function toneForCode(code: SevenStateCode | null): SevenStateTone {
   }
 }
 
-export function projectSevenState(item: SevenStateInput): SevenStateProjection {
-  const backendCode = norm(item.business_status_code).toUpperCase()
-  const backendLabel = norm(item.business_status_label)
-  const backendSummary = norm(item.business_reason_summary)
-  const backendKey = norm(item.business_status) as SevenStateKey
-  if (
-    ['S01', 'S02', 'S03', 'S04', 'S05', 'S06', 'S07'].includes(backendCode) &&
-    backendLabel
-  ) {
-    const code = backendCode as SevenStateCode
+function strictString(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+const TECHNICAL_RAW_STATUSES = new Set([
+  'technical_error',
+  'technical_failure',
+  'failed',
+  'error',
+  'technical_error_internal',
+  'rejected_by_system',
+])
+
+const FORBIDDEN_GENERIC_SUMMARY_DETAILS = new Set([
+  '待核实',
+  '资料待核实',
+  '现有数据不足',
+  '合规',
+  '不合规',
+  '不适用',
+])
+
+function isValidPersistedSummary(
+  summary: string,
+  label: string,
+  code: SevenStateCode | null,
+): boolean {
+  if (!summary || summary.includes('待核实')) return false
+  if (code === 'S01' || code === 'S02' || code === 'S03') {
+    return summary === label
+  }
+  if (code === 'S06' && summary === label) return true
+  for (const sep of ['·', ' · ']) {
+    const prefix = `${label}${sep}`
+    if (summary.startsWith(prefix)) {
+      const detail = summary.slice(prefix.length).trim()
+      return Boolean(detail) && !FORBIDDEN_GENERIC_SUMMARY_DETAILS.has(detail)
+    }
+  }
+  return false
+}
+
+function computeAuthoritativeSevenState(item: SevenStateInput): SevenStateProjection {
+  if (!item || typeof item !== 'object') {
     return {
-      code,
-      key: backendKey || 'insufficient_data',
-      label: backendLabel,
-      reasonSummary: backendSummary || backendLabel,
-      dimension:
-        item.business_dimension === 'clinical' || ['S01', 'S02', 'S03', 'S05'].includes(code)
-          ? 'clinical'
-          : 'system_material',
-      tone: toneForCode(code),
-      dataGapSubcode: norm(item.data_gap_subcode) || null,
+      code: 'S04',
+      key: 'insufficient_data',
+      label: '数据不足',
+      reasonSummary: '数据不足·缺少必要受控资料',
+      dimension: 'system_material',
+      tone: 'warning',
+      dataGapSubcode: 'D08',
     }
   }
 
-  const ruleId = norm(item.rule_id || item.rule_code).toUpperCase()
-  let status = norm(item.status || item.result_status).toLowerCase()
+  const ruleId = (strictString(item.rule_id) || strictString(item.rule_code)).toUpperCase()
+  let status = (strictString(item.status) || strictString(item.result_status)).toLowerCase()
   if (!status) {
     if (item.is_confirmed_issue === true || item.is_compliant === false) status = 'non_compliant'
     else if (item.is_compliant === true) status = 'compliant'
   }
-  const reasonCode = norm(item.reason_code).toLowerCase()
+  const reasonCode = strictString(item.reason_code).toLowerCase()
   const diagCodes = collectDiagnosticCodes(item)
   const facts =
     (item.customer_display_facts && typeof item.customer_display_facts === 'object'
       ? item.customer_display_facts
       : null) ||
     (item.decision_facts && typeof item.decision_facts === 'object' ? item.decision_facts : null)
-  const failureKind = norm(facts?.failure_kind).toLowerCase()
-  const verificationKind = norm(facts?.verification_kind).toLowerCase()
+  const failureKind = strictString(facts?.failure_kind).toLowerCase()
+  const verificationKind = strictString(facts?.verification_kind).toLowerCase()
 
   if (
-    ['technical_error', 'failed', 'error', 'technical_error_internal', 'rejected_by_system'].includes(
-      status,
-    ) ||
+    TECHNICAL_RAW_STATUSES.has(status) ||
     TECHNICAL_REASON_CODES.has(reasonCode) ||
     Array.from(diagCodes).some((code) => TECHNICAL_REASON_CODES.has(code))
   ) {
@@ -718,6 +747,83 @@ export function projectSevenState(item: SevenStateInput): SevenStateProjection {
     dimension: 'system_material',
     tone: 'warning',
     dataGapSubcode: subcode,
+  }
+}
+
+export function projectSevenState(item: SevenStateInput): SevenStateProjection {
+  const authoritative = computeAuthoritativeSevenState(item)
+  if (!item || typeof item !== 'object') return authoritative
+
+  const reasonCode = strictString(item.reason_code).toLowerCase()
+  const backendCode = strictString(item.business_status_code).toUpperCase()
+  const backendKey = strictString(item.business_status).toLowerCase()
+  const backendLabel = strictString(item.business_status_label)
+  const backendSummary = strictString(item.business_reason_summary)
+  const backendDimension = strictString(item.business_dimension).toLowerCase()
+
+  if (authoritative.code === null && authoritative.key === 'not_executed') {
+    if (
+      item.business_status_code == null &&
+      item.data_gap_subcode == null &&
+      backendKey === authoritative.key &&
+      backendLabel === authoritative.label &&
+      backendDimension === authoritative.dimension &&
+      isValidPersistedSummary(backendSummary, authoritative.label, null)
+    ) {
+      return {
+        code: null,
+        key: 'not_executed',
+        label: backendLabel,
+        reasonSummary: backendSummary,
+        dimension: 'system_material',
+        tone: toneForCode(null),
+        dataGapSubcode: null,
+      }
+    }
+    return authoritative
+  }
+
+  if (
+    backendCode !== authoritative.code ||
+    backendKey !== authoritative.key ||
+    backendLabel !== authoritative.label ||
+    backendDimension !== authoritative.dimension ||
+    !isValidPersistedSummary(backendSummary, authoritative.label, authoritative.code)
+  ) {
+    return authoritative
+  }
+
+  if (authoritative.code === 'S04') {
+    const subcode = strictString(item.data_gap_subcode).toUpperCase()
+    if (!Object.prototype.hasOwnProperty.call(DATA_GAP_SUBCODE_LABELS, subcode)) {
+      return authoritative
+    }
+    if (reasonCode && subcode !== authoritative.dataGapSubcode) {
+      return authoritative
+    }
+    return {
+      code: 'S04',
+      key: 'insufficient_data',
+      label: backendLabel,
+      reasonSummary: backendSummary,
+      dimension: 'system_material',
+      tone: toneForCode('S04'),
+      dataGapSubcode: subcode,
+    }
+  }
+
+  if (item.data_gap_subcode != null) {
+    return authoritative
+  }
+
+  return {
+    code: authoritative.code,
+    key: authoritative.key,
+    label: backendLabel,
+    reasonSummary: backendSummary,
+    dimension: authoritative.dimension,
+    tone: toneForCode(authoritative.code),
+    dataGapSubcode: null,
   }
 }
 

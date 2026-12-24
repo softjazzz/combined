@@ -21,6 +21,7 @@ from app.services.luxian_0609.customer_renderer import (
     SEVEN_STATE_FIELD_KEYS,
     SEVEN_STATE_ORDER,
     ensure_seven_state_fields,
+    project_seven_state_status,
     summarize_seven_state_counts,
 )
 from app.services.luxian_0609_result_schema import CUSTOMER_SCHEMA_VERSION
@@ -32,6 +33,7 @@ from app.services.qc_workspace.canonical_result_store import (
     envelope_item_from_rule_result,
 )
 from app.services.qc_workspace.export_service import (
+    _seven_state_and_dedup_columns,
     render_customer_safe_csv,
     render_customer_safe_html,
     render_customer_safe_workbook,
@@ -529,3 +531,273 @@ def test_qc_analytics_evaluation_items_and_workstation_demo_trimming():
     assert dist_by_code["S02"] == 2
     assert dist_by_code["S04"] == 0
     assert dist_by_code["S07"] == 0
+
+
+def test_r2_codex_stale_compliant_counterexamples_rejected_across_projection_store_and_exports():
+    """R2 永久回归：Codex 三项独立反例（残留 S01 合规 + 状态已变）在投影、持久化读取与全量导出中均不得误显合规。"""
+    stale_s01 = project_seven_state_status(
+        {"status": "compliant", "reason_code": "requirement_satisfied"}
+    )
+    assert stale_s01["business_status_code"] == "S01"
+
+    cases = [
+        ("data_gap", "source_empty", "S04", "数据不足", "D08"),
+        ("technical_failure", "model_invalid_output", "S07", "技术异常", None),
+        ("data_gap", "evaluation_window_not_mature", "S06", "暂未到评价时点", None),
+    ]
+    stale_items: list[dict] = []
+    for idx, (st, reason, expected_code, expected_label, expected_subcode) in enumerate(cases, start=1):
+        item = {
+            "schema_version": CUSTOMER_SCHEMA_VERSION,
+            "rule_id": f"LX0609-01-01-0{idx}",
+            "rule_name": f"一致性反例规则{idx}",
+            "record_ref": "rec_r2_stale_001",
+            "status": st,
+            "result_status": st,
+            "display_status": st,
+            "reason_code": reason,
+            "conclusion": "测试结论",
+            **stale_s01,
+        }
+        ensured = ensure_seven_state_fields(item)
+        projected = project_seven_state_status(item)
+        exported = _seven_state_and_dedup_columns([item])
+
+        assert ensured["business_status_code"] == expected_code
+        assert ensured["business_status_label"] == expected_label
+        assert ensured["data_gap_subcode"] == expected_subcode
+        assert projected["business_status_code"] == expected_code
+        assert exported[0][0] == f"{expected_code} {expected_label}"
+        assert exported[0][3] == expected_label
+        assert "合规" not in exported[0][0]
+        assert "待核实" not in exported[0][1]
+        stale_items.append(item)
+
+    # 1) CanonicalResultStore 读取含残留 S01 的历史 envelope 时必须自动纠偏
+    engine = create_engine("sqlite:///:memory:")
+    table = _create_envelope_table(engine)
+    factory = sessionmaker(bind=engine)
+    store = CanonicalResultStore(table)
+    with factory() as session:
+        session.execute(
+            table.insert(),
+            {
+                "id": "env-stale-r2-1",
+                "job_id": "job-stale-r2",
+                "root_job_id": "job-stale-r2",
+                "created_by": "tester",
+                "record_id": "V_STALE",
+                "institute_id": "H1",
+                "patient_id": "P_STALE",
+                "visit_id": "V_STALE",
+                "rule_set_key": "luxian_0609_qc_v1",
+                "rule_set_version": "v1",
+                "envelope_json": json.dumps(
+                    {
+                        "schema_version": RECORD_RESULT_ENVELOPE_SCHEMA,
+                        "delivery_mode": CANONICAL_RESULT_DELIVERY_MODE,
+                        "record_id": "V_STALE",
+                        "record_ref": "rec_r2_stale_001",
+                        "job_id": "job-stale-r2",
+                        "root_job_id": "job-stale-r2",
+                        "rule_set_key": "luxian_0609_qc_v1",
+                        "rule_set_version": "v1",
+                        "items": stale_items,
+                    },
+                    ensure_ascii=False,
+                ),
+                "result_count": len(stale_items),
+                "created_at": datetime(2026, 12, 24, 12, 0, 0),
+                "updated_at": datetime(2026, 12, 24, 12, 0, 0),
+            },
+        )
+        session.commit()
+        loaded = store.load_selected(
+            session,
+            root_job_id="job-stale-r2",
+            institute_id="H1",
+            patient_id="P_STALE",
+            visit_id="V_STALE",
+            rule_set_key="luxian_0609_qc_v1",
+            rule_set_version="v1",
+        )
+        assert [row["business_status_code"] for row in loaded["items"]] == ["S04", "S07", "S06"]
+
+    # 2) CSV / XLSX / HTML 导出均以权威重建结果为准，且覆盖摘要中的残留 S01 计数
+    rows = [
+        [item["record_ref"], item["rule_id"], item["rule_name"], "合规", item["reason_code"], "测试结论", "", ""]
+        for item in stale_items
+    ]
+    stale_summary = {
+        "operation_ref": "op_stale_r2",
+        "record_count": 1,
+        "result_count": len(stale_items),
+        "issue_records": 0,
+        "status_counts": {"data_gap": 2, "technical_failure": 1},
+        "seven_state_counts": {"S01": 3, "S02": 0, "S03": 0, "S04": 0, "S05": 0, "S06": 0, "S07": 0},
+    }
+    csv_buf = render_customer_safe_csv(rows=rows, summary=stale_summary, items=stale_items)
+    csv_rows = list(csv.reader(io.StringIO(csv_buf.getvalue().lstrip("\ufeff"))))
+    header_idx = next(i for i, r in enumerate(csv_rows) if r and "业务七态" in r)
+    seven_col = csv_rows[header_idx].index("业务七态")
+    detail_rows = [r for r in csv_rows[header_idx + 1 :] if r]
+    assert [r[seven_col] for r in detail_rows] == ["S04 数据不足", "S07 技术异常", "S06 暂未到评价时点"]
+    assert all(r[3] != "合规" for r in detail_rows)
+    csv_summary_map = {r[0]: r[1] for r in csv_rows[:header_idx] if len(r) >= 2}
+    assert csv_summary_map["业务七态-S01 合规"] == "0"
+    assert csv_summary_map["业务七态-S04 数据不足"] == "1"
+    assert csv_summary_map["业务七态-S06 暂未到评价时点"] == "1"
+    assert csv_summary_map["业务七态-S07 技术异常"] == "1"
+
+    wb = openpyxl.load_workbook(
+        render_customer_safe_workbook(items=stale_items, rows=rows, summary=stale_summary)
+    )
+    summary_map = {row[0]: row[1] for row in wb["管理摘要"].iter_rows(values_only=True) if row[0]}
+    assert summary_map["业务七态-S01 合规"] == 0
+    assert summary_map["业务七态-S04 数据不足"] == 1
+    assert summary_map["业务七态-S06 暂未到评价时点"] == 1
+    assert summary_map["业务七态-S07 技术异常"] == 1
+
+    html_doc = render_customer_safe_html(items=stale_items, rows=rows, summary=stale_summary)
+    assert "S01 合规" not in html_doc
+    assert "数据不足·" in html_doc
+    assert "技术异常·" in html_doc
+    assert "暂未到评价时点·" in html_doc
+
+
+def test_r2_cross_state_s04_s05_s06_s07_conflicts_and_unknown_malformed_protection():
+    """R2 永久回归：防 S04/S05/S06/S07 跨态残留复用、technical_failure 裸状态、未知/残缺字段绝不误显 S01-S03，并保留合法持久化证据。"""
+    stale_s04 = project_seven_state_status(
+        {"rule_id": "LX0609-01-01-01", "status": "data_gap", "reason_code": "source_empty"}
+    )
+    stale_s05 = project_seven_state_status(
+        {"rule_id": "LX0609-08-01-04", "status": "data_gap", "reason_code": "manual_review_required"}
+    )
+    stale_s06 = project_seven_state_status(
+        {"rule_id": "LX0609-06-02-01", "status": "data_gap", "reason_code": "evaluation_window_not_mature"}
+    )
+
+    # S04/S05/S06 跨态冲突全部拒绝残留并重建
+    assert ensure_seven_state_fields(
+        {"rule_id": "LX0609-06-02-01", "status": "data_gap", "reason_code": "evaluation_window_not_mature", **stale_s04}
+    )["business_status_code"] == "S06"
+    assert ensure_seven_state_fields(
+        {"rule_id": "LX0609-08-01-04", "status": "data_gap", "reason_code": "manual_review_required", **stale_s04}
+    )["business_status_code"] == "S05"
+    assert ensure_seven_state_fields(
+        {"rule_id": "LX0609-03-01-05", "status": "data_gap", "reason_code": "source_empty", **stale_s05}
+    )["business_status_code"] == "S04"
+    assert ensure_seven_state_fields(
+        {"rule_id": "LX0609-03-01-05", "status": "data_gap", "reason_code": "source_empty", **stale_s06}
+    )["business_status_code"] == "S04"
+
+    # 诊断码触发 S07 时不得复用残留 S04/S05/S06
+    diag_s07 = ensure_seven_state_fields(
+        {
+            "rule_id": "LX0609-08-02-02",
+            "status": "data_gap",
+            "reason_code": "source_empty",
+            "metadata": {"delivery_contract_diagnostics": {"validation_codes": ["evidence_grounding_failed"]}},
+            **stale_s04,
+        }
+    )
+    assert diag_s07["business_status_code"] == "S07"
+    assert diag_s07["data_gap_subcode"] is None
+
+    # technical_failure 即使无 reason_code 也必须为 S07
+    bare_tf = ensure_seven_state_fields({"status": "technical_failure", "reason_code": "", **stale_s04})
+    assert bare_tf["business_status_code"] == "S07"
+    assert bare_tf["business_status_label"] == "技术异常"
+
+    # S04 子码冲突与异常摘要（含"待核实"/错前缀/无具体原因）必须安全重建
+    wrong_subcode = ensure_seven_state_fields(
+        {
+            "rule_id": "LX0609-02-01-01",
+            "status": "data_gap",
+            "reason_code": "document_completion_time_missing",
+            "business_status_code": "S04",
+            "business_status": "insufficient_data",
+            "business_status_label": "数据不足",
+            "business_reason_summary": "数据不足·旧原因",
+            "business_dimension": "system_material",
+            "data_gap_subcode": "D01",
+        }
+    )
+    assert wrong_subcode["data_gap_subcode"] == "D05"
+
+    vague_summary = ensure_seven_state_fields(
+        {
+            "rule_id": "LX0609-03-01-05",
+            "status": "data_gap",
+            "reason_code": "source_empty",
+            "business_status_code": "S04",
+            "business_status": "insufficient_data",
+            "business_status_label": "数据不足",
+            "business_reason_summary": "数据不足·待核实",
+            "business_dimension": "system_material",
+            "data_gap_subcode": "D03",
+        }
+    )
+    assert "待核实" not in vague_summary["business_reason_summary"]
+
+    # 未知状态、空状态、异常类型与不完整字段绝不得误显 S01/S02/S03
+    for stale_claim in ("S01", "S02", "S03"):
+        stale_meta = project_seven_state_status(
+            {"status": {"S01": "compliant", "S02": "non_compliant", "S03": "not_applicable"}[stale_claim]}
+        )
+        for bad_status in ("weird_unknown_status", "", None, 123, ["compliant"]):
+            res = ensure_seven_state_fields({"status": bad_status, **stale_meta})
+            assert res["business_status_code"] not in {"S01", "S02", "S03"}
+            assert res["business_status_code"] == "S04"
+
+    # 不完整/异常类型持久化字段（如 S01 挂着 D01 或 business_status_code 为数字）安全重建
+    malformed_s01 = ensure_seven_state_fields(
+        {
+            "status": "compliant",
+            "reason_code": "requirement_satisfied",
+            "business_status_code": "S01",
+            "business_status": "compliant",
+            "business_status_label": "合规",
+            "business_reason_summary": "数据不足·残留文案",
+            "business_dimension": "clinical",
+            "data_gap_subcode": "D01",
+        }
+    )
+    assert malformed_s01["business_status_code"] == "S01"
+    assert malformed_s01["business_reason_summary"] == "合规"
+    assert malformed_s01["data_gap_subcode"] is None
+
+    # 合法且一致的已持久化七态证据与历史记录继续完整保留
+    valid_persisted = ensure_seven_state_fields(
+        {
+            "rule_id": "LX0609-03-01-05",
+            "status": "data_gap",
+            "reason_code": "source_empty",
+            "business_status_code": "S04",
+            "business_status": "insufficient_data",
+            "business_status_label": "数据不足",
+            "business_reason_summary": "数据不足·经核实未取得会诊记录",
+            "business_dimension": "system_material",
+            "data_gap_subcode": "D03",
+        }
+    )
+    assert valid_persisted["business_status_code"] == "S04"
+    assert valid_persisted["business_reason_summary"] == "数据不足·经核实未取得会诊记录"
+    assert valid_persisted["data_gap_subcode"] == "D03"
+
+    # 历史记录无 reason_code 但具备合法持久化的 D05 与具体原因摘要时予以保留
+    historical_valid = ensure_seven_state_fields(
+        {
+            "status": "data_gap",
+            "reason_code": "",
+            "business_status_code": "S04",
+            "business_status": "insufficient_data",
+            "business_status_label": "数据不足",
+            "business_reason_summary": "数据不足·缺少查房时间",
+            "business_dimension": "system_material",
+            "data_gap_subcode": "D05",
+        }
+    )
+    assert historical_valid["business_status_code"] == "S04"
+    assert historical_valid["business_reason_summary"] == "数据不足·缺少查房时间"
+    assert historical_valid["data_gap_subcode"] == "D05"
