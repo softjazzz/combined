@@ -514,6 +514,49 @@ def _guard_not_applicable_decision(decision, *, snapshot, materials, source_keys
     from .luxian_0609.source_manifest import QueryStatus
     from .material_review import OBSERVED_TRIGGER_VERSION, TRIGGER_SOURCES, trigger_rows_identifiable
 
+    from .luxian_0609.exam_trigger_absence import (
+        CT_MRI_RULE_IDS,
+        is_verified_ctmri_absence,
+    )
+
+    if (
+        decision.rule_id in CT_MRI_RULE_IDS
+        and decision.reason_code in {"performed_event_absent", "trigger_absent_complete", "exam_fact_absent"}
+        and is_verified_ctmri_absence(snapshot=snapshot, materials=materials)
+        and source_keys
+        and len(selected) == len(source_keys)
+        and not any(item.query_state is QueryStatus.ERROR for item in selected)
+        and not any(item.completeness is SourceCompleteness.TRUNCATED for item in selected)
+        and not any(
+            item.source_key != "exam_master"
+            and (
+                item.query_state is QueryStatus.UNAVAILABLE
+                or item.completeness is not SourceCompleteness.COMPLETE
+            )
+            for item in selected
+        )
+        and bool(set(decision.fact_refs) & set(snapshot.document_refs))
+    ):
+        return decision
+
+    if (
+        decision.rule_id in {"LX0609-06-03-02", "LX0609-06-03-03", "LX0609-06-03-04"}
+        and decision.reason_code == "trigger_absent_complete"
+        and source_keys
+        and len(selected) == len(source_keys)
+        and not any(item.query_state is QueryStatus.ERROR for item in selected)
+        and not any(item.completeness is SourceCompleteness.TRUNCATED for item in selected)
+        and not any(
+            item.query_state is QueryStatus.UNAVAILABLE
+            or item.completeness is not SourceCompleteness.COMPLETE
+            for item in selected
+        )
+        and bool(set(decision.fact_refs) & set(snapshot.document_refs))
+    ):
+        from .luxian_0609.culture_trigger_absence import is_verified_culture_absence
+        if is_verified_culture_absence(snapshot=snapshot, materials=materials):
+            return decision
+
     reason = (
         "source_query_error" if any(item.query_state is QueryStatus.ERROR for item in selected)
         else "source_readiness_unproven" if not source_keys or len(selected) != len(source_keys)
@@ -598,18 +641,6 @@ def _guard_not_applicable_decision(decision, *, snapshot, materials, source_keys
             except ImportError:
                 is_verified_consultation_absence = None
             if is_verified_consultation_absence is not None and is_verified_consultation_absence(
-                snapshot=snapshot, materials=materials,
-            ):
-                return decision
-        if (
-            decision.rule_id in {"LX0609-06-03-02", "LX0609-06-03-03", "LX0609-06-03-04"}
-            and decision.reason_code == "trigger_absent_complete"
-        ):
-            try:
-                from .luxian_0609.culture_trigger_absence import is_verified_culture_absence
-            except ImportError:
-                is_verified_culture_absence = None
-            if is_verified_culture_absence is not None and is_verified_culture_absence(
                 snapshot=snapshot, materials=materials,
             ):
                 return decision
