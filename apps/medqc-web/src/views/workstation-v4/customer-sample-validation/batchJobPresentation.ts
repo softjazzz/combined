@@ -1,4 +1,5 @@
 import { QC_RESULT_STATUS_LABELS } from '../utils/qcResultStatusLabels'
+import { projectSevenState } from '@/domain/customer-qc/sevenStateProjection'
 import type {
   SichuanBatchIssueItem,
   SichuanBatchJob,
@@ -109,6 +110,18 @@ const STATUS_META: Array<{
     attention: true,
   },
   {
+    key: 'manual_review',
+    label: '需人工复核',
+    className: 'is-review',
+    attention: true,
+  },
+  {
+    key: 'evaluation_pending',
+    label: '暂未到评价时点',
+    className: 'is-muted',
+    attention: true,
+  },
+  {
     key: 'uncertain',
     label: QC_RESULT_STATUS_LABELS.uncertain,
     className: 'is-review',
@@ -205,6 +218,29 @@ function resolveStatusCounts(job: SichuanBatchJob): Record<string, number> {
   const summary = asRecord(job.summary)
   const postprocessSummary = asRecord(summary.postprocess_summary)
   const resultAggregation = asRecord(summary.result_aggregation)
+  const rawSeven = asRecord(summary.seven_state_counts)
+  const sevenCodeToKey: Array<[string, string]> = [
+    ['S07', 'technical_error'],
+    ['S02', 'non_compliant'],
+    ['S04', 'data_gap'],
+    ['S05', 'manual_review'],
+    ['S06', 'evaluation_pending'],
+    ['S01', 'compliant'],
+    ['S03', 'not_applicable'],
+  ]
+  const hasSevenKeys = sevenCodeToKey.some(([code]) => Object.prototype.hasOwnProperty.call(rawSeven, code))
+  if (hasSevenKeys) {
+    const sevenMapped: Record<string, number> = {}
+    for (const [code, key] of sevenCodeToKey) {
+      const count = numeric(rawSeven[code])
+      if (count > 0) sevenMapped[key] = count
+    }
+    const rawFallbackCounts = normalizeStatusCounts(summary.display_status_counts)
+    if (numeric(rawFallbackCounts.not_executed) > 0) {
+      sevenMapped.not_executed = numeric(rawFallbackCounts.not_executed)
+    }
+    if (Object.keys(sevenMapped).length) return sevenMapped
+  }
   const candidates = [
     summary.display_status_counts,
     summary.status_breakdown,
@@ -311,14 +347,43 @@ function resolveLiveResultLines(
     .map((item, index) => {
       const ruleId = String(item.qc_point_id || item.rule_code || item.rule_id || '').trim()
       const status = resolveIssueStatus(item)
+      const isLegacySpecial =
+        status === 'data_quality_gap' ||
+        status === 'ai_suggested_non_compliant' ||
+        status === 'ai_suggested_compliant' ||
+        status === 'not_executed'
       const statusMeta = STATUS_META_BY_KEY.get(status)
+      let statusLabel = statusMeta?.label || '结果已回写'
+      let className = statusMeta?.className || 'is-muted'
+      if (!isLegacySpecial && status) {
+        const seven = projectSevenState(item as never)
+        if (seven.code === 'S02') {
+          statusLabel = statusMeta?.label || seven.label
+          className = 'is-danger'
+        } else if (seven.code === 'S07') {
+          statusLabel = seven.label
+          className = 'is-danger'
+        } else if (seven.code === 'S04') {
+          statusLabel = seven.label
+          className = 'is-warning'
+        } else if (seven.code === 'S05') {
+          statusLabel = seven.label
+          className = 'is-review'
+        } else if (seven.code === 'S01') {
+          statusLabel = seven.label
+          className = 'is-success'
+        } else {
+          statusLabel = seven.label
+          className = 'is-muted'
+        }
+      }
       const text = resolveLiveResultText(item, ruleId)
       if (!text) return null
       return {
         key: `${ruleId || 'result'}|${status || 'unknown'}|${text}|${index}`,
         ruleId: ruleId || '质控结果',
-        statusLabel: statusMeta?.label || '结果已回写',
-        className: statusMeta?.className || 'is-muted',
+        statusLabel,
+        className,
         text,
       }
     })

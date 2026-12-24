@@ -151,7 +151,8 @@ def _project_rows(container: dict, key: str, restricted: bool) -> None:
             _strip_diagnostics(item)
             for private_key in _RESTRICTED_ITEM_PRIVATE_KEYS:
                 item.pop(private_key, None)
-            item.pop("data_gap_subcode", None)
+            if "data_gap_subcode" in item:
+                item["data_gap_subcode"] = None
             if any(k in item for k in ("business_status_code", "business_status", "business_status_label", "business_reason_summary", "business_dimension")):
                 item["business_status_code"] = "S02"
                 item["business_status"] = "non_compliant"

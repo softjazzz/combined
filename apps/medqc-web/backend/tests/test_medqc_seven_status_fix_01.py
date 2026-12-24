@@ -801,3 +801,183 @@ def test_r2_cross_state_s04_s05_s06_s07_conflicts_and_unknown_malformed_protecti
     assert historical_valid["business_status_code"] == "S04"
     assert historical_valid["business_reason_summary"] == "数据不足·缺少查房时间"
     assert historical_valid["data_gap_subcode"] == "D05"
+
+
+def test_r3_mixed_s04_s05_s06_s07_worklist_aggregation_and_historical_compat():
+    """R3 永久回归：首页/科室/医生统计不得将 S05 需人工复核、S06 暂未到评价时点、S07 技术异常混计入 S04 数据不足，并兼容历史五态摘要。"""
+    from app.services.workstation.worklist_service import WorkstationAggregationService
+
+    # 1) 单病历权威信封摘要应带出精确 seven_state_counts（区分同为 status=data_gap 的 S04/S05/S06/S07）
+    raw_envelope_items = [
+        {
+            "rule_id": "LX0609-03-01-05",
+            "rule_name": "会诊意见记录",
+            "status": "data_gap",
+            "result_status": "data_gap",
+            "display_status": "data_gap",
+            "is_compliant": None,
+            "reason_code": "source_empty",
+            "conclusion": "未取得会诊记录",
+            "schema_version": CUSTOMER_SCHEMA_VERSION,
+        },
+        {
+            "rule_id": "LX0609-08-01-04",
+            "rule_name": "肿瘤后续治疗计划",
+            "status": "data_gap",
+            "result_status": "data_gap",
+            "display_status": "data_gap",
+            "is_compliant": None,
+            "reason_code": "manual_review_required",
+            "conclusion": "恶性肿瘤诊断存在冲突",
+            "schema_version": CUSTOMER_SCHEMA_VERSION,
+        },
+        {
+            "rule_id": "LX0609-06-02-01",
+            "rule_name": "病理报告完整性",
+            "status": "data_gap",
+            "result_status": "data_gap",
+            "display_status": "data_gap",
+            "is_compliant": None,
+            "reason_code": "evaluation_window_not_mature",
+            "conclusion": "病理观察窗尚未届满",
+            "schema_version": CUSTOMER_SCHEMA_VERSION,
+        },
+        {
+            "rule_id": "LX0609-08-02-02",
+            "rule_name": "上级医师同意出院",
+            "status": "data_gap",
+            "result_status": "data_gap",
+            "display_status": "data_gap",
+            "is_compliant": None,
+            "reason_code": "model_invalid_output",
+            "conclusion": "模型输出格式异常",
+            "schema_version": CUSTOMER_SCHEMA_VERSION,
+        },
+    ]
+    envelope_items = []
+    for env_item in raw_envelope_items:
+        rule_def = get_luxian_0609_rule(env_item["rule_id"]) or {}
+        if rule_def.get("rule_version"):
+            env_item["rule_version"] = str(rule_def["rule_version"])
+        envelope_items.append(envelope_item_from_rule_result(env_item))
+    envelope_row = {
+        "envelope_json": json.dumps(
+            {
+                "schema_version": RECORD_RESULT_ENVELOPE_SCHEMA,
+                "delivery_mode": CANONICAL_RESULT_DELIVERY_MODE,
+                "record_ref": "rec_mixed_001",
+                "items": envelope_items,
+            },
+            ensure_ascii=False,
+        )
+    }
+    record_summary = workspace_service_module.CustomQCWorkspaceService._summarize_completed_record_result_envelope(
+        envelope_row=envelope_row,
+        completed_at="2026-12-24T10:00:00+08:00",
+    )
+    assert record_summary["status"] == "ready"
+    assert record_summary["seven_state_counts"] == {
+        "S01": 0,
+        "S02": 0,
+        "S03": 0,
+        "S04": 1,
+        "S05": 1,
+        "S06": 1,
+        "S07": 1,
+    }
+
+    # 2) _aggregate_luxian_0609_summary_records：各病例分别只有 S04 / S05 / S06 / S07 / 历史五态
+    svc = WorkstationAggregationService.__new__(WorkstationAggregationService)
+    records = [
+        {"institute_id": "H1", "patient_id": "P1", "visit_id": "V_S04", "department": "呼吸内科", "attending_physician": "王医师"},
+        {"institute_id": "H1", "patient_id": "P2", "visit_id": "V_S05", "department": "呼吸内科", "attending_physician": "王医师"},
+        {"institute_id": "H1", "patient_id": "P3", "visit_id": "V_S06", "department": "呼吸内科", "attending_physician": "王医师"},
+        {"institute_id": "H1", "patient_id": "P4", "visit_id": "V_S07", "department": "呼吸内科", "attending_physician": "王医师"},
+        {"institute_id": "H1", "patient_id": "P5", "visit_id": "V_LEGACY", "department": "神经外科", "attending_physician": "李医师"},
+    ]
+    summaries = {
+        ("H1", "P1", "V_S04"): {
+            "status": "ready",
+            "status_counts": {"data_gap": 1},
+            "seven_state_counts": {"S01": 0, "S02": 0, "S03": 0, "S04": 1, "S05": 0, "S06": 0, "S07": 0},
+        },
+        ("H1", "P2", "V_S05"): {
+            "status": "ready",
+            "status_counts": {"data_gap": 1},
+            "seven_state_counts": {"S01": 0, "S02": 0, "S03": 0, "S04": 0, "S05": 1, "S06": 0, "S07": 0},
+        },
+        ("H1", "P3", "V_S06"): {
+            "status": "ready",
+            "status_counts": {"data_gap": 1},
+            "seven_state_counts": {"S01": 0, "S02": 0, "S03": 0, "S04": 0, "S05": 0, "S06": 1, "S07": 0},
+        },
+        ("H1", "P4", "V_S07"): {
+            "status": "ready",
+            "status_counts": {"data_gap": 1},
+            "seven_state_counts": {"S01": 0, "S02": 0, "S03": 0, "S04": 0, "S05": 0, "S06": 0, "S07": 1},
+        },
+        # 历史五态摘要（无 seven_state_counts）：兼容既有口径
+        ("H1", "P5", "V_LEGACY"): {
+            "status": "ready",
+            "status_counts": {"data_gap": 2, "compliant": 10},
+        },
+    }
+    agg = svc._aggregate_luxian_0609_summary_records(records, summaries, priority_limit=10)
+    resp_dept = agg["department_distribution"]["呼吸内科"]
+    resp_doc = agg["physician_distribution"]["王医师"]
+    legacy_dept = agg["department_distribution"]["神经外科"]
+
+    # 呼吸内科 4 例中仅 V_S04 计入 data_gap_record_total；V_S05 计入 uncertain_record_total；V_S06/V_S07 均不混入 S04/S05/高风险
+    assert resp_dept["data_gap_record_total"] == 1
+    assert resp_dept["uncertain_record_total"] == 1
+    assert resp_dept["high_risk_review_total"] == 0
+    assert resp_doc["data_gap_record_total"] == 1
+    assert resp_doc["uncertain_record_total"] == 1
+    assert agg["seven_state_counts"] == {
+        "S01": 0,
+        "S02": 0,
+        "S03": 0,
+        "S04": 1,
+        "S05": 1,
+        "S06": 1,
+        "S07": 1,
+    }
+    # 历史五态摘要兼容
+    assert legacy_dept["data_gap_record_total"] == 1
+
+
+def test_r3_doctor_role_projection_preserves_none_subcode_parity_and_never_leaks_subcodes():
+    """R3 永久回归：受限角色 S02 确认缺陷保留 data_gap_subcode=None 与 admin 结构一致，且绝不泄露任何 D01-D10 子码。"""
+    s02_clean = {
+        "rule_id": "LX0609-06-01-01",
+        "status": "non_compliant",
+        "result_status": "non_compliant",
+        "is_compliant": False,
+        "reason_code": "requirement_violated",
+        "business_status_code": "S02",
+        "business_status": "non_compliant",
+        "business_status_label": "不合规",
+        "business_reason_summary": "不合规",
+        "business_dimension": "clinical",
+        "data_gap_subcode": None,
+    }
+    s02_dirty_subcode = {**s02_clean, "data_gap_subcode": "D05"}
+    s04_item = {
+        "rule_id": "LX0609-03-01-05",
+        "status": "data_gap",
+        "result_status": "data_gap",
+        "reason_code": "source_empty",
+        "business_status_code": "S04",
+        "data_gap_subcode": "D03",
+    }
+
+    admin_view = project_saved_result({"items": [s02_clean]}, restricted=False)
+    doctor_view = project_saved_result({"items": [s02_clean, s04_item]}, restricted=True)
+    assert doctor_view["items"] == admin_view["items"]
+    assert "data_gap_subcode" in doctor_view["items"][0]
+    assert doctor_view["items"][0]["data_gap_subcode"] is None
+
+    # 即使输入脏数据在 S02 上误挂了 D05，受限角色必须清零/剔除，绝不暴露子码
+    doctor_dirty = project_saved_result({"items": [s02_dirty_subcode]}, restricted=True)
+    assert doctor_dirty["items"][0].get("data_gap_subcode") is None
+    assert "D05" not in json.dumps(doctor_dirty, ensure_ascii=False)

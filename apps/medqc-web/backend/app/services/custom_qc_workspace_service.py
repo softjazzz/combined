@@ -5925,6 +5925,7 @@ class CustomQCWorkspaceService:
                         for item in visible_partial_items:
                             item_status = _safe_text(item.get("status"), "unknown")
                             status_counts[item_status] = status_counts.get(item_status, 0) + 1
+                        from .luxian_0609.customer_renderer import summarize_seven_state_counts
                         projection_result = {
                             "status": "ready" if visible_partial_items else "failed",
                             "completed_at": (
@@ -5934,6 +5935,7 @@ class CustomQCWorkspaceService:
                             ),
                             "total_rule_count": len(visible_partial_items),
                             "status_counts": dict(sorted(status_counts.items())),
+                            "seven_state_counts": summarize_seven_state_counts(visible_partial_items),
                             "non_compliant_rule_ids": _non_compliant_rule_ids(visible_partial_items),
                             "data_origin": "saved_partial_task",
                             "job_id": selected_job_id,
@@ -6139,6 +6141,7 @@ class CustomQCWorkspaceService:
         for item in visible_items:
             status = _safe_text(item.get("status"))
             status_counts[status] = status_counts.get(status, 0) + 1
+        from .luxian_0609.customer_renderer import summarize_seven_state_counts
         if isinstance(completed_at, datetime):
             completed_at_value = completed_at.isoformat()
         else:
@@ -6148,6 +6151,7 @@ class CustomQCWorkspaceService:
             "completed_at": completed_at_value or None,
             "total_rule_count": len(visible_items),
             "status_counts": dict(sorted(status_counts.items())),
+            "seven_state_counts": summarize_seven_state_counts(visible_items),
             "non_compliant_rule_ids": _non_compliant_rule_ids(visible_items),
         }
         if selected_job and rule_set_key == LUXIAN_0609_RULE_SET_KEY:
