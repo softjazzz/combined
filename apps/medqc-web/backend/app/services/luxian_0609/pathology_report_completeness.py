@@ -637,8 +637,12 @@ def _event_within_formal_report_cycle(
                 cycle_days = 0.0
             if cycle_days > 0:
                 anchor = _parse_iso_dt_or_date(
-                    row.get("specimen_receive_datetime")
+                    row.get("specimen_received_time")
+                    or row.get("specimen_receive_datetime")
+                    or row.get("specimen_invitro_time")
+                    or row.get("specimen_fixation_time")
                     or row.get("sampling_datetime")
+                    or row.get("request_datetime")
                     or row.get("apply_datetime")
                     or row.get("order_time")
                     or row.get("record_time")

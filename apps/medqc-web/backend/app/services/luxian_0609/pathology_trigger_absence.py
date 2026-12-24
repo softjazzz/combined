@@ -82,11 +82,17 @@ _TEXT_CLUE_TERMS = (
     "活检",
     "切片",
     "术中冰冻",
+    "冰冻切片",
+    "快速病理",
+    "送快速病理",
     "送检病理",
     "病理送检",
     "病理科",
     "取材",
     "病理标本",
+    "标本送检",
+    "切除标本送检",
+    "组织送检",
     "免疫组化",
 )
 _NARRATIVE_EVIDENCE_TABLES = (
@@ -831,7 +837,11 @@ def assess_sample_pathology_trigger_candidates(
             doc_id = _clean_text(row.get("document_id") or row.get("id"))
             body = " ".join(
                 part
-                for part in (str(row.get("record_content") or ""), str(row.get("treatment_course") or ""))
+                for part in (
+                    str(row.get("record_content") or ""),
+                    str(row.get("treatment_course") or ""),
+                    str(row.get("surgery_process") or ""),
+                )
                 if part.strip()
             )
             if not is_narrative_table:
@@ -852,7 +862,7 @@ def assess_sample_pathology_trigger_candidates(
                 if _is_explicit_void_or_deleted_document(row):
                     continue
                 trunc_issue, is_trunc = _row_truncation_or_integrity_issue(
-                    row, ("record_content", "treatment_course")
+                    row, ("record_content", "treatment_course", "surgery_process")
                 )
                 if trunc_issue:
                     excluded_docs.append(
@@ -884,7 +894,32 @@ def assess_sample_pathology_trigger_candidates(
 
     narrative_snippets: tuple[CandidateSnippet, ...] = ()
     if is_automatic:
-        narrative_snippets = narrative_audit.narrative_snippets
+        # H07-3：将手术记录 surgery_process 纳入自动模式叙事核验，确保 LLM 核实术中是否送检标本
+        combined_narratives = list(narrative_audit.narrative_snippets)
+        for row in tables.get("surgery_record") or ():
+            if not isinstance(row, Mapping):
+                continue
+            if _row_has_version_or_material_conflict(row) or _is_explicit_void_or_deleted_document(row):
+                continue
+            if _row_truncation_or_integrity_issue(row, ("surgery_process", "record_content"))[0]:
+                continue
+            if document_validity_issue(row):
+                continue
+            proc_text = _preserve_paragraph_text(row.get("surgery_process"))
+            if not proc_text:
+                continue
+            combined_narratives.append(
+                CandidateSnippet(
+                    slot_id=f"N{len(combined_narratives) + 1}",
+                    source_label=_clean_text(row.get("document_title") or "手术记录"),
+                    record_time=_clean_text(
+                        row.get("surgery_begin_time") or row.get("record_time") or row.get("record_datetime")
+                    ),
+                    excerpt=proc_text,
+                    source_table="surgery_record",
+                )
+            )
+        narrative_snippets = tuple(combined_narratives)
         if not narrative_snippets:
             # 严禁仅凭空病理表判 NA：缺少正向非病理诊疗经过时必须 fail-closed。
             return _blocked(

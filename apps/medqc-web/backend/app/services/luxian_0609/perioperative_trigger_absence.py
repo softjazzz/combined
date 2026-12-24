@@ -179,12 +179,13 @@ _VOID_OR_DELETED_DOCUMENT_STATUSES = frozenset(
         "canceled",
     }
 )
+# H07-1：移除空表 surgery_risk_assessment 的强健康必检阻断；
+# 当该表存在行时仍作为 _CONFLICT_TRIGGER_SURGERY_TABLES 交由 LLM 冲突核验。
 _PERIOP_REQUIRED_SCOPE_TABLES = (
     "surgery_record",
     "anesthesia_record",
     "surgery_safecheck_record",
     "surgery_application",
-    "surgery_risk_assessment",
     "inpat_nondrug_order",
     "discharge_record",
     "daily_course_record",
@@ -1377,7 +1378,7 @@ def assess_perioperative_trigger_candidates(
     if not is_automatic and not submitted_sample_has_sources(*_SAMPLE_SURGERY_SOURCES):
         return _blocked()
 
-    if tables.get("mr_surgery") or any(tables.get(name) for name in _HARD_BLOCK_SURGERY_TABLES):
+    if any(tables.get(name) for name in _HARD_BLOCK_SURGERY_TABLES):
         return _blocked()
 
     validation_docs = (state.get("validation_material") or {}).get("documents") or ()
@@ -1395,7 +1396,43 @@ def assess_perioperative_trigger_candidates(
     app_rows = tuple(tables.get("surgery_application") or ())
     has_cancelled_surgery = False
     has_conflict_trigger = False
+    mr_surgery_blocks_anesthesia_absence = False
     candidate_docs: list[CandidatePerioperativeDoc] = []
+
+    # H07-1：病案首页 mr_surgery 仅在官方目录确认为外科手术/介入治疗时硬阻断；
+    # 目录确认的非手术操作或未收录操作降级为 LLM 冲突核验线索（严禁零调用快放行），
+    # 若该操作涉及非局部麻醉则严格隔离 04-04-03（不得判麻醉不适用）。
+    for row in tuple(tables.get("mr_surgery") or ()):
+        if not isinstance(row, Mapping):
+            return _blocked()
+        catalog_verdict = _doc_catalog_surgery_verdict(row)
+        if catalog_verdict is True:
+            return _blocked()
+        anes_method = _clean_text(row.get("anesthesia_method") or row.get("method"))
+        if anes_method and not _is_exact_local_anesthesia(anes_method):
+            mr_surgery_blocks_anesthesia_absence = True
+        has_conflict_trigger = True
+        excerpt = _preserve_paragraph_text(
+            " ".join(
+                part
+                for part in (
+                    _clean_text(row.get("surgery_name") or row.get("operation_name") or row.get("procedure_name")),
+                    _clean_text(row.get("surgery_code") or row.get("operation_code")),
+                    f"麻醉方式：{anes_method}" if anes_method else "",
+                    _clean_text(row.get("record_content")),
+                )
+                if part
+            )
+            or "mr_surgery"
+        )
+        candidate_docs.append(
+            CandidatePerioperativeDoc(
+                slot_id=f"D{len(candidate_docs) + 1}",
+                source_table="mr_surgery",
+                document_title=_clean_text(row.get("document_title") or "病案首页手术操作记录"),
+                excerpt=excerpt,
+            )
+        )
     for row in app_rows:
         if not isinstance(row, Mapping):
             return PerioperativeTriggerCandidates(hard_blocked=True)
@@ -1490,7 +1527,7 @@ def assess_perioperative_trigger_candidates(
         if isinstance(doc, Mapping) and doc.get("target_table") in _INSPECTABLE_ANESTHESIA_TABLES
     ]
     has_anes_or_safecheck = bool(anes_rows or safecheck_rows or vm_anes_docs)
-    anesthesia_absent_possible = not has_anes_or_safecheck
+    anesthesia_absent_possible = not has_anes_or_safecheck and not mr_surgery_blocks_anesthesia_absence
 
     if has_anes_or_safecheck:
         if vm_anes_docs:
