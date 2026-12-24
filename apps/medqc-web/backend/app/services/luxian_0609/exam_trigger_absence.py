@@ -1285,6 +1285,18 @@ async def _execute_uncached(
                 chunk_count=batch_index,
             ), False
         except Exception as exc:  # noqa: BLE001
+            if is_luxian_0609_privacy_block(exc):
+                logger.warning("CT/MRI 无检查方案 B 模型调用触发隐私出境拦截: %s", type(exc).__name__)
+                return ExamTriggerAbsenceResolution(
+                    confirmed_absent=False,
+                    reason="llm_privacy_blocked",
+                    llm_call_count=llm_calls,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    total_tokens=total_tokens,
+                    api_time=api_time,
+                    chunk_count=batch_index,
+                ), False
             if is_budget_error(exc):
                 return ExamTriggerAbsenceResolution(
                     confirmed_absent=False,
