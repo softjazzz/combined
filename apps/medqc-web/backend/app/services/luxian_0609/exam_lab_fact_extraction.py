@@ -24,7 +24,7 @@ from .exam_report_identity import (
     IMAGING_PATTERN, imaging_link_conflict, is_imaging_supply,
     report_groups, report_status_blocks_release,
 )
-from .exam_trigger_absence import classify_exam_report_status
+from .exam_trigger_absence import classify_exam_order_status, classify_exam_report_status
 from ..material_review import material_review_active
 from .basic_timeliness_facts import AdmissionAnchorState, extract_admission_anchor
 from .exam_lab_course_time import (
@@ -659,65 +659,8 @@ def exam_reason_window(event: "ExamLabSingleEvent") -> tuple[datetime, datetime]
     return anchor - timedelta(hours=48), anchor
 
 
-_EXCLUDED_EXAM_ORDER_EXACT_STATUSES = frozenset(
-    {
-        "取消",
-        "已取消",
-        "撤销",
-        "已撤销",
-        "作废",
-        "已作废",
-        "撤回",
-        "已撤回",
-        "删除",
-        "已删除",
-        "退费",
-        "已退费",
-        "未执行",
-        "未实施",
-        "计划",
-        "拟行",
-        "待执行",
-        "预约",
-        "cancelled",
-        "canceled",
-        "revoked",
-        "void",
-        "voided",
-        "deleted",
-        "planned",
-    }
-)
-_NON_CANCELLED_CONFLICT_ORDER_STATUSES = frozenset(
-    {
-        "未撤销",
-        "未取消",
-        "未作废",
-        "未删除",
-        "未撤回",
-        "已执行",
-        "执行完成",
-        "已完成",
-        "完成",
-        "执行中",
-        "not_cancelled",
-        "not_canceled",
-        "not_revoked",
-        "not_void",
-        "executed",
-        "performed",
-        "completed",
-    }
-)
-
-
 def _is_excluded_exam_order(row: Mapping[str, Any]) -> bool:
-    status = _clean(row.get("order_status")).lower()
-    if status in _NON_CANCELLED_CONFLICT_ORDER_STATUSES:
-        return False
-    if _clean(row.get("canceled_datetime") or row.get("cancel_datetime") or row.get("revoke_time")):
-        return True
-    return status in _EXCLUDED_EXAM_ORDER_EXACT_STATUSES
+    return classify_exam_order_status(row) in {"cancelled", "unexecuted"}
 
 
 def _linked_exam_order_names(

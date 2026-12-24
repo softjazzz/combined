@@ -29,6 +29,7 @@ from .exam_order_linkage import (
     scope_coordinates_conflict,
 )
 from .structured_field_conflict import detect_document_structured_conflicts
+from .exam_trigger_absence import has_valid_cancel_datetime, has_valid_order_exec_datetime
 from .exam_report_identity import (
     DOCUMENT_STATUS_FIELDS, FINAL_REPORT_STATES, IMAGING_PATTERN,
     clean, conflicting_order_label, imaging_link_conflict, is_formal_audited_report_status,
@@ -59,6 +60,7 @@ ISSUE_KINDS = frozenset({
 HORIZON_SOURCE = "evaluation_context.horizon"
 _CT_MODALITY = re.compile(r"(?<![A-Za-z])CTA?(?![A-Za-z])|计算机断层", re.I)
 _MRI_MODALITY = re.compile(r"(?<![A-Za-z])MR[IA]?(?![A-Za-z])|磁共振|核磁", re.I)
+_EXCLUDED = re.compile(r"取消|撤销|作废|未执行|未实施|计划|拟行|待执行|预约|cancelled|canceled|planned", re.I)
 _EXACT_EXCLUDED_STATUSES = frozenset(
     {
         "取消",
@@ -96,6 +98,7 @@ _EXACT_NOT_EXCLUDED_GUARD_STATUSES = frozenset(
         "未作废",
         "未删除",
         "未撤回",
+        "执行",
         "已执行",
         "执行完成",
         "已完成",
@@ -109,8 +112,10 @@ _EXACT_NOT_EXCLUDED_GUARD_STATUSES = frozenset(
         "not_revoked",
         "not_void",
         "not_deleted",
+        "execute",
         "executed",
         "performed",
+        "performing",
         "completed",
         "final",
         "finalized",
@@ -314,10 +319,18 @@ def extract_exam_report_fact(ref: str, row: Mapping[str, Any], *, imaging: bool 
         for field in DOCUMENT_STATUS_FIELDS
         if clean(row.get(field))
     )
-    has_cancel_time = bool(clean(row.get("canceled_datetime")))
-    has_excluded_status = any(s in _EXACT_EXCLUDED_STATUSES for s in all_statuses)
-    has_conflict_non_excluded = any(s in _EXACT_NOT_EXCLUDED_GUARD_STATUSES for s in all_statuses)
-    excluded = (has_excluded_status or has_cancel_time) and not has_conflict_non_excluded
+    if imaging:
+        has_cancel_time = has_valid_cancel_datetime(row)
+        has_exec_time = has_valid_order_exec_datetime(row)
+        has_excluded_status = any(s in _EXACT_EXCLUDED_STATUSES for s in all_statuses)
+        has_conflict_non_excluded = (
+            has_exec_time
+            or any(s in _EXACT_NOT_EXCLUDED_GUARD_STATUSES for s in all_statuses)
+        )
+        excluded = (has_excluded_status or has_cancel_time) and not has_conflict_non_excluded
+    else:
+        # 培养检验等非 CT/MRI 路径严格保持原有口径。
+        excluded = bool(_EXCLUDED.search(" ".join(all_statuses))) or bool(clean(row.get("canceled_datetime")))
     pending = any(s in _PENDING_REPORT_STATES for s in doc_statuses) or has_pending_body_clause(row)
     has_body = any(
         substantive_report_value(value)

@@ -313,41 +313,10 @@ _CULTURE_CONTROLLED_FIELDS = (
     "lab_item_name",
 )
 _CULTURE_TRIGGER_PATTERN = re.compile(r"(?:细菌|真菌|血|痰|尿|分泌物)?培养|药敏")
-_EXACT_EXCLUDED_ORDER_STATUSES = frozenset(
-    {
-        "撤销",
-        "已撤销",
-        "作废",
-        "已作废",
-        "取消",
-        "已取消",
-        "撤回",
-        "已撤回",
-        "删除",
-        "已删除",
-        "退费",
-        "已退费",
-        "未执行",
-        "未实施",
-        "计划",
-        "拟行",
-        "待执行",
-        "预约",
-        "cancelled",
-        "canceled",
-        "revoked",
-        "void",
-        "voided",
-        "deleted",
-        "planned",
-    }
+_CANCELLED_ORDER_PATTERN = re.compile(
+    r"撤销|作废|取消|未执行|未实施|计划|拟行|待执行|预约|cancelled|canceled|planned",
+    re.IGNORECASE,
 )
-
-
-def _is_cancelled_or_excluded_order_status(value: Any) -> bool:
-    """确定性识别已撤销/未执行等排除态，严禁子串匹配把“未撤销”“未取消”“未作废”反向误判。"""
-    tok = _clean(value).lower()
-    return bool(tok and tok in _EXACT_EXCLUDED_ORDER_STATUSES)
 _RESULT_COURSE_PATTERN = re.compile(
     r"提示|显示|结果|结合|诊断意见|未见|发现|阳性|阴性|无生长|检出|分离|"
     r"血肿|出血|梗死|骨折|异常|菌|\d+\+|敏感|耐药"
@@ -589,7 +558,7 @@ def _controlled_trigger_from_rows(
             if fact_kind == "exam" and source.source_key == _ORDER_SOURCE_KEY:
                 if classify_exam_order_status(row) in {"cancelled", "unexecuted"}:
                     continue
-            elif _is_cancelled_or_excluded_order_status(row.get("order_status")):
+            elif _CANCELLED_ORDER_PATTERN.search(_clean(row.get("order_status"))):
                 continue
             if (
                 fact_kind == "exam"
@@ -782,7 +751,14 @@ def _effective_target_orders(
         )
         for row in rows_by_source.get(_ORDER_SOURCE_KEY, ())
         if isinstance(row, Mapping)
-        and classify_exam_order_status(row) not in {"cancelled", "unexecuted"}
+        and (
+            classify_exam_order_status(row) not in {"cancelled", "unexecuted"}
+            if fact_kind == "exam"
+            else (
+                not _clean(row.get("canceled_datetime") or row.get("cancel_datetime") or row.get("revoke_time"))
+                and not _CANCELLED_ORDER_PATTERN.search(_clean(row.get("order_status")))
+            )
+        )
         and not (
             fact_kind == "exam"
             and _is_pure_exam_film_supply_order(row)
@@ -1222,7 +1198,11 @@ def _target_order_material_refs(
         materials=materials,
         source_key=_ORDER_SOURCE_KEY,
         predicate=lambda row: (
-            not _is_cancelled_or_excluded_order_status(row.get("order_status"))
+            (
+                classify_exam_order_status(row) not in {"cancelled", "unexecuted"}
+                if fact_kind == "exam"
+                else not _CANCELLED_ORDER_PATTERN.search(_clean(row.get("order_status")))
+            )
             and not (
                 fact_kind == "exam"
                 and _is_pure_exam_film_supply_order(row)
@@ -2370,7 +2350,7 @@ def _missing_detail_culture_master_rows(
             for field in ("status", "document_status", "report_status", "labtest_result_status")
             if _clean(row.get(field))
         )
-        if status_text and _is_cancelled_or_excluded_order_status(status_text):
+        if status_text and _CANCELLED_ORDER_PATTERN.search(status_text):
             continue
         row_keys = {_clean(row.get(f)) for f in ("test_id", "test_no") if _clean(row.get(f))}
         if row_keys and (row_keys & item_keys):

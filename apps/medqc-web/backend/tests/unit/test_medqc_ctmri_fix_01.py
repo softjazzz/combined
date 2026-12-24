@@ -1506,7 +1506,11 @@ def test_r2_order_status_deterministic_classification_matrix(
         ({"report_status": "部分作废"}, "unknown", False),
         ({"report_status": "已作废", "document_status": "已发布"}, "conflict", False),
         ({"report_status": "已作废", "document_status": "未作废"}, "conflict", False),
-        ({"report_status": "已发布", "document_title": "胸部CT平扫（已作废）"}, "conflict", False),
+        # R3：绝不凭标题文本中的作废/撤销字样排除有效报告或触发反向识别
+        ({"report_status": "", "document_title": "胸部CT报告（非作废）"}, "empty", False),
+        ({"report_status": "", "document_title": "胸部CT报告（未被撤销）"}, "empty", False),
+        ({"report_status": "", "document_title": "胸部CT报告（已作废）"}, "empty", False),
+        ({"report_status": "已发布", "document_title": "胸部CT平扫（已作废）"}, "formal_active", False),
     ],
 )
 def test_r2_report_status_deterministic_classification_matrix(
@@ -1837,3 +1841,284 @@ async def test_r2_normal_executed_composite_and_narrative_vs_structured_conflict
     for rid in ALL_FIVE_RULES:
         assert by_rule_conflict[rid]["status"] != "not_applicable", (rid, by_rule_conflict[rid])
     assert len(client_conflict.calls) == 0
+
+
+# ---------------------------------------------------------------------------
+# 5. MEDQC-CTMRI-FIX-01-R3：取消时间解析、执行态冲突、标题保护与培养检验兼容性永久回归
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected_valid"),
+    [
+        ("2026-06-02 11:00:00", True),
+        ("2026-06-02T11:00:00+08:00", True),
+        ("2026-06-02 11:00", True),
+        ("2026/06/02 11:00:00", True),
+        ("2026-06-02", True),
+        ("", False),
+        ("   ", False),
+        (None, False),
+        ("无", False),
+        ("暂无", False),
+        ("-", False),
+        ("--", False),
+        ("N/A", False),
+        ("null", False),
+        ("None", False),
+        ("abc", False),
+        ("0000-00-00 00:00:00", False),
+        ("1900-01-01 00:00:00", False),
+        ("1970-01-01 00:00:00", False),
+        ("9999-12-31 23:59:59", False),
+        ("2026-02-30 10:00:00", False),
+        ("2026-13-01 10:00:00", False),
+        ("2026-06-02 25:00:00", False),
+        (True, False),
+        (12345, False),
+    ],
+)
+def test_r3_cancel_datetime_strict_parsing_matrix(raw_value: Any, expected_valid: bool) -> None:
+    """R3 取消时间严格日期时间解析矩阵：拒绝占位值、空白、非法日历及异常年份。"""
+    assert trigger_absence.is_valid_cancel_datetime(raw_value) is expected_valid
+
+
+@pytest.mark.parametrize(
+    ("row", "expected_class", "expected_cancelled"),
+    [
+        # 占位/非法取消时间不得将有效或新开医嘱判为已撤销
+        ({"order_status": "执行", "canceled_datetime": "无"}, "active", False),
+        ({"order_status": "已执行", "canceled_datetime": "无"}, "active", False),
+        ({"order_status": "执行中", "canceled_datetime": "暂无"}, "active", False),
+        ({"order_status": "执行完成", "canceled_datetime": "2026-02-30 10:00:00"}, "active", False),
+        ({"order_status": "新开", "canceled_datetime": "无"}, "active", False),
+        ({"order_status": "新开", "cancel_datetime": "1900-01-01 00:00:00"}, "active", False),
+        ({"order_status": "", "canceled_datetime": "无"}, "empty", False),
+        # 执行、已执行、执行中、执行完成与合法取消时间同现 -> 统一冲突，禁止放行方案 B
+        ({"order_status": "执行", "canceled_datetime": "2026-06-02 11:00:00"}, "conflict", False),
+        ({"order_status": "已执行", "canceled_datetime": "2026-06-02 11:00:00"}, "conflict", False),
+        ({"order_status": "执行中", "canceled_datetime": "2026-06-02 11:00:00"}, "conflict", False),
+        ({"order_status": "执行完成", "canceled_datetime": "2026-06-02 11:00:00"}, "conflict", False),
+        ({"order_status": "已完成", "revoke_time": "2026-06-02 11:00:00"}, "conflict", False),
+        # 有效执行时间戳与已撤销状态同现 -> 冲突（不将医嘱执行时间当作检查实际完成时间）
+        ({"order_status": "已撤销", "performed_datetime": "2026-06-02 10:30:00"}, "conflict", False),
+        # 合法无冲突取消场景仍正常支持
+        ({"order_status": "新开", "canceled_datetime": "2026-06-02 10:15:00"}, "cancelled", True),
+        ({"order_status": "新开", "cancel_time": "2026/06/02 10:15:00"}, "cancelled", True),
+        ({"order_status": "已撤销", "canceled_datetime": "无"}, "cancelled", True),
+        ({"order_status": "已撤销", "canceled_datetime": "2026-06-02 10:15:00"}, "cancelled", True),
+    ],
+)
+def test_r3_order_exec_and_cancel_time_conflict_matrix(
+    row: Mapping[str, Any],
+    expected_class: str,
+    expected_cancelled: bool,
+) -> None:
+    """R3 取消时间与执行状态冲突矩阵：执行/已执行/执行中/执行完成口径完全一致。"""
+    assert trigger_absence.classify_exam_order_status(row) == expected_class
+    assert trigger_absence._is_cancelled_order(row) is expected_cancelled
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exam_master_unavailable", [True, False])
+@pytest.mark.parametrize(
+    ("case_id", "extra_orders", "extra_reports"),
+    [
+        (
+            "CE-R3-01-exec-placeholder-cancel-time",
+            (
+                {
+                    "order_id": "CT-2",
+                    "order_name": "胸部CT平扫",
+                    "order_status": "执行",
+                    "prescribed_datetime": "2026-06-02 10:00:00",
+                    "canceled_datetime": "无",
+                },
+            ),
+            (),
+        ),
+        (
+            "CE-R3-02-exec-valid-cancel-time-conflict",
+            (
+                {
+                    "order_id": "CT-2",
+                    "order_name": "胸部CT平扫",
+                    "order_status": "执行",
+                    "prescribed_datetime": "2026-06-02 10:00:00",
+                    "canceled_datetime": "2026-06-02 11:00:00",
+                },
+            ),
+            (),
+        ),
+        (
+            "CE-R3-02-ctrl-executed-valid-cancel-time-conflict",
+            (
+                {
+                    "order_id": "CT-2",
+                    "order_name": "胸部CT平扫",
+                    "order_status": "已执行",
+                    "prescribed_datetime": "2026-06-02 10:00:00",
+                    "canceled_datetime": "2026-06-02 11:00:00",
+                },
+            ),
+            (),
+        ),
+        (
+            "CE-R3-03-report-title-non-void",
+            (),
+            (
+                {
+                    "document_id": "R2",
+                    "exam_id": "E2",
+                    "modality": "CT",
+                    "exam_name": "胸部CT平扫",
+                    "report_status": "",
+                    "document_title": "胸部CT报告（非作废）",
+                    "report_time": "2026-06-02 10:00:00",
+                    "exam_impression": "双肺纹理增多。",
+                },
+            ),
+        ),
+        (
+            "CE-R3-04-report-title-not-revoked",
+            (),
+            (
+                {
+                    "document_id": "R2",
+                    "exam_id": "E2",
+                    "modality": "CT",
+                    "exam_name": "胸部CT平扫",
+                    "report_status": "",
+                    "document_title": "胸部CT报告（未被撤销）",
+                    "report_time": "2026-06-02 10:00:00",
+                    "exam_impression": "双肺纹理增多。",
+                },
+            ),
+        ),
+        (
+            "CE-R3-04B-report-title-only-void-without-status",
+            (),
+            (
+                {
+                    "document_id": "R2",
+                    "exam_id": "E2",
+                    "modality": "CT",
+                    "exam_name": "胸部CT平扫",
+                    "report_status": "",
+                    "document_title": "胸部CT报告（已作废）",
+                    "report_time": "2026-06-02 10:00:00",
+                    "exam_impression": "双肺纹理增多。",
+                },
+            ),
+        ),
+    ],
+)
+async def test_r3_codex_issue1_and_issue2_counterexamples_all_five_rules_protected(
+    case_id: str,
+    extra_orders: tuple[dict[str, Any], ...],
+    extra_reports: tuple[dict[str, Any], ...],
+    exam_master_unavailable: bool,
+) -> None:
+    """Codex R3 问题1与问题2全部独立反例：无论 exam_master 缺失还是空表，5 条规则均严禁误判 not_applicable，0 次方案 B 调用。"""
+    quote, rows = _r2_scheme_b_base_rows()
+    rows[ORDER_SOURCE] = (*rows[ORDER_SOURCE], *extra_orders)
+    rows["exam_item_report"] = (*rows["exam_item_report"], *extra_reports)
+    client = _DispatchLlmClient(_r2_scheme_b_positive_handler(quote))
+    by_rule, _ = await _run_five_rules(
+        rows_by_source=rows,
+        llm_client=client,
+        unavailable_sources=frozenset({"exam_master"}) if exam_master_unavailable else frozenset(),
+        coverage="unknown" if exam_master_unavailable else "complete",
+        visit_id=f"VIS-{case_id}-{'UNAVAIL' if exam_master_unavailable else 'EMPTY'}",
+    )
+    for rid in ALL_FIVE_RULES:
+        assert by_rule[rid]["status"] != "not_applicable", (case_id, rid, by_rule[rid])
+    scheme_b_calls = [c for c in client.calls if _protocol_kind(c["prompt"]) == "scheme_b"]
+    assert len(scheme_b_calls) == 0
+
+
+@pytest.mark.asyncio
+async def test_r3_exec_order_with_placeholder_cancel_time_still_evaluates_compliant() -> None:
+    """正向实质对照：order_status=执行 且 canceled_datetime=无 搭配正式报告时，06-01-03 正常判合规（非无条件 data_gap）。"""
+    rows = {
+        ORDER_SOURCE: (
+            {
+                "order_id": "CT-EXEC-1",
+                "order_name": "胸部CT平扫",
+                "order_status": "执行",
+                "prescribed_datetime": "2026-06-02 09:00:00",
+                "canceled_datetime": "无",
+            },
+        ),
+        "exam_item_report": (
+            {
+                "document_id": "R-EXEC-1",
+                "exam_id": "E-EXEC-1",
+                "order_id": "CT-EXEC-1",
+                "modality": "CT",
+                "exam_name": "胸部CT平扫",
+                "report_status": "已发布",
+                "report_time": "2026-06-02 12:00:00",
+                "exam_impression": "双肺未见明显异常。",
+            },
+        ),
+    }
+    res, _ = await _run_five_rules(
+        rows_by_source=rows,
+        llm_client=_DispatchLlmClient(lambda _p, _i: {}),
+        rule_ids=("LX0609-06-01-03",),
+        visit_id="VIS-R3-EXEC-PLACEHOLDER-COMPLIANT",
+    )
+    assert res["LX0609-06-01-03"]["status"] == "compliant"
+
+
+def test_r3_culture_multistatus_compatibility_restored_to_r1() -> None:
+    """R3 问题3培养检验兼容性回归：多状态拼接与培养分支严格恢复 R1 原有行为，不受 CT/MRI 状态分类器影响。"""
+    from types import SimpleNamespace
+    from app.services.luxian_0609 import handbook_exam_lab
+    from app.services.luxian_0609 import native_exam_lab_execution as native_exec
+
+    proj = SimpleNamespace(precise_horizon=None, horizon_date=None)
+
+    # 1) Codex 独立复现：status=已撤销 + document_status in ("", "已撤销", "Save") 均应正常排除
+    for doc_status in ("", "已撤销", "Save", "已发布"):
+        cancelled_master = {
+            "item_name": "血培养",
+            "lab_item_name": "血培养",
+            "status": "已撤销",
+            "document_status": doc_status,
+            "report_time": "2026-06-02 11:00:00",
+        }
+        assert native_exec._missing_detail_culture_master_rows(
+            rows_by_source={"labtest_master": [cancelled_master]},
+            projection=proj,
+        ) == (), doc_status
+
+    # 2) 对照：有效无明细血培养主表仍正常检出缺失明细
+    active_master = {
+        "item_name": "血培养",
+        "lab_item_name": "血培养",
+        "status": "已审核",
+        "document_status": "Save",
+        "report_time": "2026-06-02 11:00:00",
+    }
+    missing = native_exec._missing_detail_culture_master_rows(
+        rows_by_source={"labtest_master": [active_master]},
+        projection=proj,
+    )
+    assert len(missing) == 1
+
+    # 3) _effective_target_orders(fact_kind="culture") 与 handbook_exam_lab(imaging=False) 保持 R1 原口径
+    culture_orders = (
+        {"order_id": "CUL-1", "order_name": "血培养", "order_status": "已执行", "prescribed_datetime": "2026-06-02 09:00:00"},
+        {"order_id": "CUL-2", "order_name": "痰培养", "order_status": "已撤销", "prescribed_datetime": "2026-06-02 09:10:00"},
+    )
+    eff_cul = native_exec._effective_target_orders({ORDER_SOURCE: culture_orders}, fact_kind="culture")
+    assert [row["order_id"] for _, row in eff_cul] == ["CUL-1"]
+
+    fact_cul_cancelled = handbook_exam_lab.extract_exam_report_fact(
+        "L01",
+        {"lab_item_name": "血培养", "report_status": "已撤销", "document_status": "Save"},
+        imaging=False,
+    )
+    assert fact_cul_cancelled.excluded is True

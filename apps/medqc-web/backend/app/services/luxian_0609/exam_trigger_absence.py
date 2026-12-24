@@ -37,6 +37,7 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass, replace
+from datetime import date, datetime
 import hashlib
 import json
 import logging
@@ -47,6 +48,7 @@ import unicodedata
 import weakref
 
 from ..llm_token_budget import BudgetError, budget_rule_scope, is_budget_error
+from .basic_timeliness_facts import parse_authoritative_date, parse_authoritative_datetime
 from .clinical_fact_reuse_telemetry import (
     record_actual_llm_calls,
     record_consumed,
@@ -152,6 +154,13 @@ _AFFIRMATIVE_SCOPE_STATES = frozenset({"available", "body_empty"})
 # 确定性结构化状态白名单（严禁对撤销/作废使用子串匹配，防止“未撤销”“未作废”“未执行”被反向误判）。
 _ORDER_STATUS_FIELDS = ("order_status", "status", "exec_status", "perform_status", "execute_status")
 _ORDER_CANCEL_TIME_FIELDS = ("canceled_datetime", "cancel_datetime", "revoke_time", "cancel_time")
+_ORDER_EXEC_TIME_FIELDS = ("performed_datetime", "executed_datetime", "execute_time")
+_VALID_CANCEL_DATE_SLASH_RE = re.compile(
+    r"^(\d{4})/(\d{2})/(\d{2})(?:([ T])(\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?))?$"
+)
+_VALID_CANCEL_MINUTE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2})$")
+_MIN_VALID_CANCEL_YEAR = 1990
+_MAX_VALID_CANCEL_YEAR = 2100
 _REPORT_STATUS_FIELDS = (
     "report_status",
     "exam_result_status",
@@ -229,13 +238,16 @@ _EXACT_ACTIVE_ORDER_STATUSES = frozenset(
 # 与取消时间戳同现时构成明确冲突的医嘱状态（已执行/执行完成/显式未撤销等不得因时间戳被静默当已撤销）
 _CANCEL_TIME_CONFLICT_ORDER_STATUSES = frozenset(
     {
+        "执行",
         "已执行",
         "执行中",
         "执行完成",
         "已完成",
         "完成",
+        "execute",
         "executed",
         "performed",
+        "performing",
         "in_progress",
         "in progress",
         "completed",
@@ -349,10 +361,6 @@ _EXACT_PENDING_OR_DRAFT_REPORT_STATUSES = frozenset(
         "unexecuted",
     }
 )
-_EXPLICIT_VOID_TITLE_RE = re.compile(
-    r"(?<!未)(?:已)?(?:作废|撤销|取消|删除|废稿|废除)|\b(?:void|voided|revoked|cancelled|canceled|deleted)\b",
-    re.IGNORECASE,
-)
 _NON_TARGET_MODALITY_RE = re.compile(
     r"^(?:US|DR|CR|DX|XR|ECG|EEG|EMG|B超|彩超|超声|心电图|脑电图|X线|胸片)$",
     re.IGNORECASE,
@@ -425,25 +433,70 @@ def _norm_status_token(value: Any) -> str:
     return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", str(value or ""))).strip().lower()
 
 
+def is_valid_cancel_datetime(value: Any) -> bool:
+    """严格校验取消/执行时间字段是否为真实合法的日期或日期时间。
+
+    拒绝“无”、空白、占位符（如 - / N/A / null）、非法日历日期（如 2026-02-30）及异常占位年份
+    （如 0000 / 1900 / 1970 / 9999），禁止仅按字符串非空认定为有效取消时间。
+    """
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, datetime):
+        return _MIN_VALID_CANCEL_YEAR <= value.year <= _MAX_VALID_CANCEL_YEAR
+    if isinstance(value, date):
+        return _MIN_VALID_CANCEL_YEAR <= value.year <= _MAX_VALID_CANCEL_YEAR
+    if not isinstance(value, str):
+        return False
+    normalized = unicodedata.normalize("NFKC", value).strip()
+    if not normalized:
+        return False
+    slash_match = _VALID_CANCEL_DATE_SLASH_RE.fullmatch(normalized)
+    if slash_match is not None:
+        yyyy, mm, dd, sep, time_part = slash_match.groups()
+        normalized = f"{yyyy}-{mm}-{dd}{sep}{time_part}" if time_part else f"{yyyy}-{mm}-{dd}"
+    if _VALID_CANCEL_MINUTE_RE.fullmatch(normalized):
+        normalized = f"{normalized}:00"
+    parsed_dt = parse_authoritative_datetime(normalized)
+    if parsed_dt is not None:
+        return _MIN_VALID_CANCEL_YEAR <= parsed_dt.year <= _MAX_VALID_CANCEL_YEAR
+    parsed_d = parse_authoritative_date(normalized)
+    if parsed_d is not None:
+        return _MIN_VALID_CANCEL_YEAR <= parsed_d.year <= _MAX_VALID_CANCEL_YEAR
+    return False
+
+
+def has_valid_cancel_datetime(row: Mapping[str, Any]) -> bool:
+    """检查医嘱记录是否包含经合法日期时间解析确认的取消时间。"""
+    return any(is_valid_cancel_datetime(row.get(field)) for field in _ORDER_CANCEL_TIME_FIELDS)
+
+
+def has_valid_order_exec_datetime(row: Mapping[str, Any]) -> bool:
+    """检查医嘱记录是否包含经合法日期时间解析确认的执行时间（仅用于冲突保护，不作检查完成时间）。"""
+    return any(is_valid_cancel_datetime(row.get(field)) for field in _ORDER_EXEC_TIME_FIELDS)
+
+
 def classify_exam_order_status(row: Mapping[str, Any]) -> str:
     """确定性识别检查医嘱状态，严格区分已撤销、未撤销、未执行、有效、空状态、未知与冲突。
 
     返回值：
-    - ``"cancelled"``：明确已撤销/已取消/已作废/已删除/已退费，或具备无冲突取消时间戳；
+    - ``"cancelled"``：明确已撤销/已取消/已作废/已删除/已退费，或具备无冲突的合法取消日期时间；
     - ``"not_cancelled"``：明确未撤销/未取消/未作废/未删除；
     - ``"active"``：明确有效/新开/执行/已执行/执行中/执行完成；
     - ``"unexecuted"``：明确未执行/待执行/计划/拟行/预约（严禁等同于已撤销）；
-    - ``"empty"``：状态字段均为空且无取消时间戳（按有效医嘱处理）；
+    - ``"empty"``：状态字段均为空且无合法取消时间（按有效医嘱处理）；
     - ``"unknown"``：未登记的未知状态值（严禁擅自当已撤销）；
-    - ``"conflict"``：同行多状态列或状态列与取消时间戳相互矛盾（严禁放行方案 B）。
+    - ``"conflict"``：同行多状态列、执行状态/执行时间与取消状态/取消时间相互矛盾（严禁放行方案 B）。
     """
-    has_cancel_time = any(_clean_text(row.get(f)) for f in _ORDER_CANCEL_TIME_FIELDS)
+    has_cancel_time = has_valid_cancel_datetime(row)
+    has_exec_time = has_valid_order_exec_datetime(row)
     raw_tokens = tuple(
         tok
         for field in _ORDER_STATUS_FIELDS
         if (tok := _norm_status_token(row.get(field)))
     )
     if not raw_tokens:
+        if has_cancel_time and has_exec_time:
+            return "conflict"
         return "cancelled" if has_cancel_time else "empty"
 
     classes: set[str] = set()
@@ -461,8 +514,14 @@ def classify_exam_order_status(row: Mapping[str, Any]) -> str:
 
     if "cancelled" in classes and (classes - {"cancelled"}):
         return "conflict"
+    if "cancelled" in classes and has_exec_time:
+        return "conflict"
     if has_cancel_time:
-        if any(tok in _CANCEL_TIME_CONFLICT_ORDER_STATUSES for tok in raw_tokens) or "unknown" in classes:
+        if (
+            has_exec_time
+            or any(tok in _CANCEL_TIME_CONFLICT_ORDER_STATUSES for tok in raw_tokens)
+            or "unknown" in classes
+        ):
             return "conflict"
         return "cancelled"
     if len(classes) == 1:
@@ -477,20 +536,16 @@ def classify_exam_order_status(row: Mapping[str, Any]) -> str:
 def classify_exam_report_status(row: Mapping[str, Any]) -> str:
     """确定性识别检查报告/主表记录状态，严格区分已作废、未作废、有效、草稿/待报、空、未知与冲突。
 
-    仅当全部显式状态信号一致明确为作废/撤销/撤回/取消/删除时返回 ``"void"``；
-    ``"未作废"``、``"未撤销"``、``"未取消"``、``"未删除"``、草稿/待审、未知及冲突状态绝不返回 ``"void"``。
+    仅依据可靠结构化状态字段判定 ``"void"``；绝不凭报告标题文本中的“作废/撤销”等字样反向排除
+    有效报告（如“非作废”“未被撤销”或仅标题提及而无结构化作废状态）。
     """
     raw_tokens = tuple(
         tok
         for field in _REPORT_STATUS_FIELDS
         if (tok := _norm_status_token(row.get(field)))
     )
-    has_void_title = any(
-        _EXPLICIT_VOID_TITLE_RE.search(_norm_status_token(row.get(field)))
-        for field in ("document_title", "title")
-    )
     if not raw_tokens:
-        return "void" if has_void_title else "empty"
+        return "empty"
 
     classes: set[str] = set()
     for tok in raw_tokens:
@@ -506,8 +561,6 @@ def classify_exam_report_status(row: Mapping[str, Any]) -> str:
             classes.add("unknown")
 
     if "void" in classes and (classes - {"void"}):
-        return "conflict"
-    if has_void_title and classes != {"void"}:
         return "conflict"
     if len(classes) == 1:
         return next(iter(classes))
