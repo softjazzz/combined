@@ -849,8 +849,11 @@ def test_fix02_m01_order_stop_availability_scoped_to_pre_cutoff_long_term_orders
     assert _eval([o1_long, o3_pre_temp_stopped]) == (False, "prescribed_unconfirmed")
     assert _eval([o1_long, o4_long_future_stop]) == (False, "prescribed_unconfirmed")
 
-    # 2. 正对照：存在截点前合法停嘱的同类长期医嘱 -> 停嘱同步可用，O1 判为 active
-    assert _eval([o1_long, o5_long_pre_stopped]) == (True, "active")
+    # 2. SIMPLIFY-01 纠偏：存在无关药物的截点前停嘱记录，绝不跨药物把无执行证明的“新开”医嘱 O1 提升为 active；
+    #    仅当 O1 自身携带明确在用/执行证据（如 order_status="已执行" 或 carried_datetime < cutoff）时才判为 active。
+    assert _eval([o1_long, o5_long_pre_stopped]) == (False, "prescribed_unconfirmed")
+    o1_executed = dict(o1_long, order_status="已执行")
+    assert _eval([o1_executed]) == (True, "active")
 
 
 def test_fix02_m02_title_does_not_auto_attach_diagnosis_by_substring_and_keeps_valid_refs():

@@ -96,7 +96,7 @@ _CARD_ID_TOKEN_RE = re.compile(r"^(?:LT|XT|PC|DX)\d{2,}$")
 
 
 def _clean_dx_display_text(text: str) -> str:
-    cleaned = _LEADING_DX_DISPLAY_PREFIX.sub("", str(text or "").strip()).strip().rstrip("；;")
+    cleaned = _LEADING_DX_DISPLAY_PREFIX.sub("", str(text or "").strip()).strip().lstrip(".。、，,;；:： ").rstrip("；;")
     return cleaned
 
 
