@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 import re
-from typing import Any, Mapping
+from typing import Any, Literal, Mapping
 from zoneinfo import ZoneInfo
 
 from ..source_evidence_reader import authoritative_document_time_value
@@ -22,6 +22,10 @@ _SENIOR_ROUND_BUSINESS_TIME_FIELDS = (
 _DAILY_COURSE_BUSINESS_TIME_FIELDS = (
     "record_time",
     "record_datetime",
+)
+_SENIOR_ROUND_SUBMIT_TIME_PROXY_FIELDS_068 = (
+    "submit_datetime",
+    "submit_time",
 )
 _PURE_SIGNATURE_OR_SHELL_LINE_068_RE = re.compile(
     r"^(?:"
@@ -124,6 +128,45 @@ def resolve_predischarge_course_business_time_068(
             continue
         return _parse_strict_business_datetime_068(raw)
     return None
+
+
+def resolve_predischarge_course_evaluation_time_068(
+    source_key: str,
+    row: Mapping[str, Any],
+) -> tuple[datetime | None, Literal["business_time", "submit_time_proxy", "missing"]]:
+    """068 专用评估时间解析（方案 B，仅限 LX0609-08-02-02）：
+    1. 真实业务时间字段始终优先；任一真实业务时间字段非空时，合法即返回 ("business_time")，
+       非法/格式缺失（如纯日期无时分）直接返回 (None, "missing")，绝不静默回退 submit_datetime；
+    2. 仅当 source_key == "senior_course_record" 且全部真实业务时间字段均为空时，
+       才按院方确认方案 B 使用 submit_datetime（次选 submit_time）作为评估代理时间，
+       返回 (dt, "submit_time_proxy")，绝不使用 last_modified_datetime / update_time；
+    3. daily_course_record 严禁使用 submit_datetime 代理。
+    """
+    business_fields = (
+        _SENIOR_ROUND_BUSINESS_TIME_FIELDS
+        if source_key == "senior_course_record"
+        else _DAILY_COURSE_BUSINESS_TIME_FIELDS
+    )
+    for field in business_fields:
+        raw = row.get(field)
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            continue
+        parsed = _parse_strict_business_datetime_068(raw)
+        if parsed is not None:
+            return parsed, "business_time"
+        return None, "missing"
+
+    if source_key == "senior_course_record":
+        for field in _SENIOR_ROUND_SUBMIT_TIME_PROXY_FIELDS_068:
+            raw = row.get(field)
+            if raw is None or (isinstance(raw, str) and not raw.strip()):
+                continue
+            parsed = _parse_strict_business_datetime_068(raw)
+            if parsed is not None:
+                return parsed, "submit_time_proxy"
+            return None, "missing"
+
+    return None, "missing"
 
 
 def has_substantive_course_body_068(row: Mapping[str, Any]) -> bool:
