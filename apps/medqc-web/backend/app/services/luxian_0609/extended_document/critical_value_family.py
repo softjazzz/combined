@@ -35,7 +35,11 @@ from ..extended_document_critical_value import (
 )
 from ..positive_evidence_admission import is_template_or_non_clinical_text, usable_documents
 from ..source_manifest import QueryStatus
-from .critical_value_disposition_extraction import _deterministic_execution_state
+from .critical_value_disposition_extraction import (
+    _deterministic_execution_state,
+    _extract_first_disposition_from_content,
+    _extract_performed_times_from_content,
+)
 from .critical_value_llm_matching import (
     build_critical_value_matching_chunks,
     run_critical_value_llm_matching,
@@ -303,10 +307,15 @@ def _canonical_row_sort_key(
     )
 
 
-def _extract_doc_stamp(row: Mapping[str, Any]) -> datetime | None:
-    """优先取唯一有效 record_time/record_datetime；缺失时回退有效 submit_datetime/submit_time。
+def _extract_doc_stamp(
+    row: Mapping[str, Any],
+    *,
+    allow_physician_sign_fallback: bool = False,
+) -> datetime | None:
+    """优先取唯一有效 record_time/record_datetime；缺失时回退有效 submit_datetime/submit_time；
+    对 crisis_value_record 缺失前两类时间时，受控回退至 WP-A 补投影的 physician_sign_datetime（仅作辅助书写/签字时间证据）。
 
-    绝不再静默丢弃缺 record_time 但具备有效 submit_datetime 的病程记录，
+    绝不再静默丢弃缺 record_time 但具备有效 submit_datetime/physician_sign_datetime 的处置记录，
     同时严格排除 last_modified_datetime 及互相矛盾的多时间戳。
     """
     stamps = {
@@ -323,9 +332,56 @@ def _extract_doc_stamp(row: Mapping[str, Any]) -> datetime | None:
         for field in ("submit_datetime", "submit_time")
         if _clean(row.get(field))
     }
-    if len(submit_stamps) != 1:
+    if submit_stamps:
+        if len(submit_stamps) != 1:
+            return None
+        return next(iter(submit_stamps))
+    if allow_physician_sign_fallback:
+        sign_dt = _parse_datetime(row.get("physician_sign_datetime"))
+        if sign_dt is not None:
+            return sign_dt
+    return None
+
+
+def _extract_body_disposition_action(
+    *,
+    body: str,
+    stamp: datetime | None,
+    reported: datetime,
+    event_key: str,
+) -> CriticalValueDisposition | None:
+    """从病程/危急值处置正文提取明确记载的实际处置时刻（严格区分实际处置时间与书写时间）。
+
+    - 仅在正文确认已实施（非计划/未处置/纯接报）且正文明确记载有效处置时刻（>= 报告时间）时返回；
+    - 明确声明首次有效处置时刻时置 is_first_disposition=True（可支持超时判定）；
+    - 普通已执行处置时刻置 is_first_disposition=False（6h 内可证按时，超 6h 不猜超时）；
+    - 无具体处置时刻返回 None，绝不猜测按时或超时。
+    """
+    if not body:
         return None
-    return next(iter(submit_stamps))
+    if _deterministic_execution_state(content=body, has_structured_credential=False) != "performed":
+        return None
+    first_dt, first_state, _ = _extract_first_disposition_from_content(body, stamp)
+    if (
+        first_dt is not None
+        and first_state == "confirmed"
+        and effective_disposition_elapsed_seconds(first_dt, reported) is not None
+    ):
+        return CriticalValueDisposition(
+            event_key=event_key,
+            disposition_time=first_dt,
+            is_first_disposition=True,
+            first_disposition_state="confirmed",
+        )
+    perf_dt, _ = _extract_performed_times_from_content(body, stamp)
+    if perf_dt is not None and effective_disposition_elapsed_seconds(perf_dt, reported) is not None:
+        return CriticalValueDisposition(
+            event_key=event_key,
+            disposition_time=perf_dt,
+            is_first_disposition=False,
+            first_disposition_state=first_state if first_state == "not_first" else "unknown",
+        )
+    return None
 
 
 def _extract_notice_clock(body: str) -> str | None:
@@ -383,7 +439,7 @@ async def _resolve_course_and_crisis_records(
         structured = source == "crisis_value_record"
         first = _parse_datetime(row.get("first_disposition_time")) if structured else None
         actual = _parse_datetime(row.get("disposition_time")) if structured else None
-        stamp = _extract_doc_stamp(row)
+        stamp = _extract_doc_stamp(row, allow_physician_sign_fallback=structured)
         notice_clock = _extract_notice_clock(body) if (structured or is_dedicated_heading) else None
         detail: dict[str, str | None] = {"record_time": stamp.isoformat(sep=" ") if stamp else None}
         if notice_clock:
@@ -446,6 +502,13 @@ async def _resolve_course_and_crisis_records(
                                 is_first_disposition=instant == first and flag not in {"false", "0", "否", "no"},
                             )))
                             explicitly_bound_keys.add(bound)
+                if not (first or actual) and body:
+                    body_action = _extract_body_disposition_action(
+                        body=body, stamp=stamp, reported=reported, event_key=bound,
+                    )
+                    if body_action is not None:
+                        actions.append((ref, body_action))
+                        explicitly_bound_keys.add(bound)
                 if stamp is not None and effective_disposition_elapsed_seconds(stamp, reported) is not None:
                     detail["report_time"] = reported.isoformat(sep=" ")
                     written_times[bound] = min(written_times.get(bound, stamp), stamp)
@@ -518,6 +581,16 @@ async def _resolve_course_and_crisis_records(
             written_times[decision.event_key] = min(
                 written_times.get(decision.event_key, doc.stamp), doc.stamp
             )
+            heading = _COURSE_HEADING.match(doc.raw_body)
+            doc_body = doc.raw_body[heading.end() :].strip() if heading else doc.raw_body
+            body_action = _extract_body_disposition_action(
+                body=doc_body,
+                stamp=doc.stamp,
+                reported=decision.report_time,
+                event_key=decision.event_key,
+            )
+            if body_action is not None:
+                actions.append((doc.ref, body_action))
             existing = records.get(doc.ref)
             detail = (
                 dict(existing[2])

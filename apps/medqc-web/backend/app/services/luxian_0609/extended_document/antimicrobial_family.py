@@ -570,11 +570,36 @@ def _is_microbiology_lab_master(row: Mapping[str, Any]) -> bool:
     return _clean(row.get("labtest_subject")) == "微生物实验室"
 
 
+def _received_proves_pre_order_specimen(
+    row: Mapping[str, Any],
+    first_order: datetime,
+) -> bool:
+    """H08（05-01-04）：真实 sample_datetime 缺失时，同一标本可靠关联且 received_datetime <= first_order
+    （且 request_datetime <= received_datetime 若存在，且不晚于 report_datetime 若存在）时，
+    确定性证明采样必然发生在用药前。严禁将 received_datetime > first_order 或 request_datetime > first_order
+    反推为采样晚于用药！"""
+    if _precise_datetime(row.get("sample_datetime")) is not None:
+        return False
+    if document_validity_issue(row):
+        return False
+    received_time = _precise_datetime(row.get("received_datetime"))
+    if received_time is None or received_time > first_order:
+        return False
+    request_time = _precise_datetime(row.get("request_datetime"))
+    if request_time is not None and request_time > received_time:
+        return False
+    report_time = _precise_datetime(row.get("report_datetime") or row.get("report_time"))
+    if report_time is not None and received_time > report_time:
+        return False
+    return True
+
+
 def _report_proves_pre_order_specimen(
     row: Mapping[str, Any],
     first_order: datetime,
 ) -> bool:
-    """采样时间缺失时，仅当有效检验报告时间早于或等于首次用药时间（且不早于申请时间）才可由物理因果证明采样在用药前。"""
+    """采样时间缺失时，仅当有效检验报告时间早于或等于首次用药时间（且不早于申请/签收时间）才可由物理因果证明采样在用药前；
+    绝不以 report_datetime 替代采样时间用于判晚于用药。"""
     if _precise_datetime(row.get("sample_datetime")) is not None:
         return False
     if document_validity_issue(row):
@@ -584,6 +609,9 @@ def _report_proves_pre_order_specimen(
         return False
     request_time = _precise_datetime(row.get("request_datetime"))
     if request_time is not None and request_time > report_time:
+        return False
+    received_time = _precise_datetime(row.get("received_datetime"))
+    if received_time is not None and received_time > report_time:
         return False
     return True
 
@@ -1645,6 +1673,20 @@ async def execute_antimicrobial_family(
                         if (value := _precise_datetime(row.get("sample_datetime")))
                         is not None
                     )
+                    received_proven_rows = (
+                        ()
+                        if first_order is None
+                        else tuple(
+                            row
+                            for row in pathogen_rows
+                            if _received_proves_pre_order_specimen(row, first_order)
+                        )
+                    )
+                    received_proven_test_ids = {
+                        test_id
+                        for row in received_proven_rows
+                        if (test_id := _clean(row.get("test_id")))
+                    }
                     report_proven_rows = (
                         ()
                         if first_order is None
@@ -1659,10 +1701,12 @@ async def execute_antimicrobial_family(
                         for row in report_proven_rows
                         if (test_id := _clean(row.get("test_id")))
                     }
+                    upper_bound_proven_test_ids = received_proven_test_ids | report_proven_test_ids
                     has_pre_specimen = (
                         first_order is not None
                         and (
                             any(value <= first_order for value in specimen_times)
+                            or bool(received_proven_rows)
                             or bool(report_proven_rows)
                         )
                     )
@@ -1672,7 +1716,7 @@ async def execute_antimicrobial_family(
                         if (test_id := _clean(row.get("test_id")))
                         and (
                             _precise_datetime(row.get("sample_datetime")) is not None
-                            or test_id in report_proven_test_ids
+                            or test_id in upper_bound_proven_test_ids
                         )
                     }
                     has_unlinked_pathogen_item = (
@@ -1699,7 +1743,7 @@ async def execute_antimicrobial_family(
                         final_state, reason_code = "data_gap", "authoritative_time_conflict"
                     else:
                         complete = has_pre_specimen
-                        # 056 的结论依赖具体重点药和采样时间（或早于用药起点的已完成报告），不能只保留药品表级引用。
+                        # 056 的结论依赖具体重点药和采样时间（或早于用药起点的签收/完成报告），不能只保留药品表级引用。
                         selected_antimicrobial_evidence_rows.extend(special_orders)
                         selected_antimicrobial_evidence_rows.extend(pathogen_rows)
                         selected_antimicrobial_evidence_rows.extend(
@@ -1707,8 +1751,8 @@ async def execute_antimicrobial_family(
                             if (
                                 (row in pathogen_items and _clean(row.get("test_id")) in matched_pathogen_test_ids)
                                 or (
-                                    report_proven_test_ids
-                                    and _clean(row.get("test_id")) in report_proven_test_ids
+                                    upper_bound_proven_test_ids
+                                    and _clean(row.get("test_id")) in upper_bound_proven_test_ids
                                 )
                             )
                         )
