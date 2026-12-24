@@ -838,7 +838,7 @@ async def compose_qwen(
     ids = material.identity
     coords = (ids["institute_id"], ids["patient_id"], ids["visit_id"])
     patient_names, identities, staff_names = collect_discharge_identities(material)
-    readiness = evaluate_identity_readiness(material)
+    readiness = evaluate_identity_readiness(material, patient_names=patient_names)
     if not readiness["ready"]:
         raise HTTPException(409, readiness["blocking_reason"])
 

@@ -14,7 +14,13 @@ from typing import Any, Mapping, Sequence
 from ..discharge_time import HOSPITAL_TIMEZONE
 from ..frontpage_qc_v2.loader import is_discharge_diagnosis_type
 from .draft import Draft, clean
-from .facts import TARGET, instant, is_same_day_discharge_round_eligible, stamp
+from .facts import (
+    TARGET,
+    instant,
+    is_post_cutoff_diagnosis,
+    select_same_day_post_cutoff_grace_items,
+    stamp,
+)
 from .sources import Material, valid
 
 COVERAGE_STATUS_LABELS: dict[str, str] = {
@@ -242,16 +248,18 @@ def _evaluate_diagnoses_source(
         r for r in material.diagnoses
         if valid(r) and not TARGET.search(clean(r.get("diagnosis_source")))
     ]
-    discharge_dx_rows = [r for r in valid_dx if is_discharge_diagnosis_type(r.get("diagnosis_type"))]
+    discharge_dt = stamp(draft.meta.get("discharge")) if draft.meta.get("mode") == "replay" else None
+    in_window_dx = [r for r in valid_dx if not is_post_cutoff_diagnosis(r, discharge_dt)]
+    discharge_dx_rows = [r for r in in_window_dx if is_discharge_diagnosis_type(r.get("diagnosis_type"))]
     admission_dx_rows = [
-        r for r in valid_dx
+        r for r in in_window_dx
         if "入院" in clean(r.get("diagnosis_type")) or clean(r.get("diagnosis_type")) == "初步诊断"
     ]
     has_discharge_dx = bool(discharge_dx_rows) or bool(clean((draft.direct.get("discharge_dx") or ("", ""))[0]))
 
     latest_dt: datetime | None = None
     latest_str = ""
-    for row in valid_dx:
+    for row in in_window_dx:
         for k in ("diagnosis_time", "diagnosis_datetime"):
             parsed = stamp(row.get(k))
             if parsed is not None:
@@ -271,18 +279,20 @@ def _evaluate_diagnoses_source(
             )
         else:
             basis = "未取得结构化入院或出院诊断；诊断源端可能存在迟到新增或同键修订，当前覆盖未知"
+        if late_dx:
+            basis += "；检出晚于出院时点的诊断记录（回放模式已排除），请核对历史版本"
         summary_warnings.append("诊断信息尚未取得结构化出院诊断（源端可能存在迟到新增或同键修订），请核实诊断口径")
         return _make_entry(
             "diagnoses",
             label,
             "unknown_coverage",
-            count=len(valid_dx),
+            count=len(in_window_dx),
             latest_time=latest_str,
             basis=basis,
         )
 
     basis = (
-        f"已读取结构化诊断共 {len(valid_dx)} 条（含出院诊断 {len(discharge_dx_rows)} 条）；"
+        f"已读取结构化诊断共 {len(in_window_dx)} 条（含出院诊断 {len(discharge_dx_rows)} 条）；"
         "注意：诊断源端仍可能存在迟到新增或同键修订，请以主管医师核定口径为准"
     )
     if late_dx:
@@ -294,7 +304,7 @@ def _evaluate_diagnoses_source(
         "diagnoses",
         label,
         "available",
-        count=len(valid_dx),
+        count=len(in_window_dx),
         latest_time=latest_str,
         basis=basis,
     )
@@ -595,32 +605,28 @@ def build_material_coverage(
         doc for doc in material.documents
         if isinstance(doc, Mapping) and valid(doc) and not _is_target_doc(doc)
     ]
-    # 已出院回放模式下按住院截点过滤超时文书（例如次日回报的胃息肉病理空诊断行绝不泄漏进本次覆盖元数据）。
+    # 已出院回放模式下按住院截点过滤超时文书（与 facts.py 共用同一同日宽限筛选 helper，避免双份口径漂移）。
     discharge_dt = stamp(draft.meta.get("discharge")) if draft.meta.get("mode") == "replay" else None
     if discharge_dt is not None:
         cutoff = instant(discharge_dt, end=True)
-        has_prior_same_day_course = any(
-            _doc_kind(doc) in {"senior_course_record", "daily_course_record"}
-            and (dt := _doc_time(doc)[0]) is not None
-            and dt.date() == cutoff.date()
-            and dt <= cutoff
-            for doc in raw_valid_docs
-        )
-        valid_docs = []
+        in_window_timed: list[tuple[datetime, str, Mapping[str, Any]]] = []
+        post_cutoff_timed: list[tuple[datetime, str, str, Mapping[str, Any]]] = []
+        valid_docs: list[Mapping[str, Any]] = []
         for doc in raw_valid_docs:
             dt, _ = _doc_time(doc)
+            kind = _doc_kind(doc)
             if dt is not None and dt > cutoff:
-                if is_same_day_discharge_round_eligible(
-                    _doc_kind(doc),
-                    dt,
-                    _doc_text(doc),
-                    discharge_dt,
-                    has_prior_same_day_course=has_prior_same_day_course,
-                ):
-                    valid_docs.append(doc)
-                    has_prior_same_day_course = True
+                post_cutoff_timed.append((dt, kind, _doc_text(doc), doc))
                 continue
             valid_docs.append(doc)
+            if dt is not None:
+                in_window_timed.append((dt, kind, doc))
+        admitted_grace, _ = select_same_day_post_cutoff_grace_items(
+            in_window_timed,
+            post_cutoff_timed,
+            discharge_dt,
+        )
+        valid_docs.extend(admitted_grace)
     else:
         valid_docs = raw_valid_docs
 

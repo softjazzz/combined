@@ -528,7 +528,7 @@ def test_b4_long_advice_block_verified_and_single_unverified_item_does_not_wipe_
         "course": "住院期间完成检查与治疗。",
         "condition": "病情平稳，同意出院。",
         "advice": (
-            "1. 胸外科门诊随访，注意休息，加强营养，适当活动。\n"
+            "1. 胸外科门诊随访（每周一门诊），注意休息，加强营养，适当活动。\n"
             "2. 肿瘤科门诊随访，建议完善肺癌基因检测，术后3周行术后辅助化疗。\n"
             "3. 术后1月复查胸部增强CT，术后1年内每3个月复查一次，术后第2年每半年复查一次，以后每1年复查一次。\n"
             "4. 每天坚持慢跑5公里并自行加服维生素。"
@@ -712,3 +712,248 @@ def test_b6_prepare_and_generate_share_identical_identity_gate_when_identity_gen
     sel_ids, sel_status = asyncio.run(selector.select_facts(mat_missing_id, draft))
     assert sel_ids is None
     assert "患者身份上下文不完整" in sel_status
+
+
+# ---------------------------------------------------------------------------
+# FIX-02 专项 B 永久回归：D01 / D02 / D03 与 Standards 单一事实源去重
+# ---------------------------------------------------------------------------
+
+
+def test_fix02_d01_transfer_without_event_clock_and_backfilled_case_a_day_anchoring():
+    """D01 + ERR-A-01：无转科时钟+既往史严禁拼出转科事件；补录转科文书按正文真实转科日归入 D4 且不放行截点后文书。"""
+    # 1. 反例（Codex D01）：仅 source_submit_time + 既往史文本，无结构化转科时间也无正文转科时间 -> 严禁产出转科事件
+    mat_no_clock = _make_material()
+    mat_no_clock.documents.append(
+        _doc(
+            "transfer_out_record",
+            "2026-06-06 10:00:00",
+            "既往诊断慢性支气管炎。",
+            record_time_source="source_submit_time",
+            submit_datetime="2026-06-06 10:00:00",
+        )
+    )
+    draft_no_clock = draft_mod.prepare(mat_no_clock)
+    assert [f for f in draft_no_clock.facts if f.get("document_type") == "transfer_out_record"] == []
+    assert all(
+        d["document_type"] != "transfer_out_record"
+        for d in draft_no_clock.meta["verification"]["document_index"]
+    )
+
+    # 2. 反例（纵深防御）：即使存在结构化 record_time，也不得将既往史句子回退抽取为转科事件摘录
+    mat_hist = _make_material()
+    mat_hist.documents.append(
+        _doc("transfer_out_record", "2026-06-06 10:00:00", "既往诊断慢性支气管炎。")
+    )
+    draft_hist = draft_mod.prepare(mat_hist)
+    assert [f for f in draft_hist.facts if f.get("document_type") == "transfer_out_record"] == []
+
+    # 3. 正对照（Case-A ERR-A-01）：D6/D17 晚补录的转出/转入文书在 dated_docs、facts、病历材料中全部归入真实转科日 D4
+    #    同时附带 1 份出院截点后补录的转科文书，验证绝不放行截点后文书
+    mat_case_a = _make_material(
+        reg={
+            "name": "合成患者丙",
+            "admission_datetime": "2026-06-28 17:44:00",
+            "discharge_datetime": "2026-07-22 22:40:00",
+            "discharge_dept_name": "重症医学科",
+        },
+        documents=[
+            _doc("admission_record", "2026-06-28 18:00:00", "主诉：腹痛伴发热1天。"),
+            _doc(
+                "transfer_out_record",
+                "2026-07-03 08:17:06",
+                "合成患者丙，男，79岁。于2026年06月28日入住老年科，现因穿孔于2026年07月01日 11:53由老年科转入普通外科。",
+                document_id="tx-out-d6",
+                record_time_source="source_submit_time",
+                submit_datetime="2026-07-03 08:17:06",
+            ),
+            _doc(
+                "transfer_in_record",
+                "2026-07-14 16:57:12",
+                "合成患者丙，男，79岁。于2026年06月28日入住老年科，现因手术治疗于2026年07月01日11:53由老年科转入普通外科。",
+                document_id="tx-in-d17",
+                record_time_source="source_submit_time",
+                submit_datetime="2026-07-14 16:57:12",
+            ),
+            _doc(
+                "transfer_out_record",
+                "2026-07-25 10:00:00",
+                "于2026年07月02日 09:00由普通外科转入重症医学科。",
+                document_id="tx-post-cutoff",
+                record_time_source="source_submit_time",
+                submit_datetime="2026-07-25 10:00:00",
+            ),
+        ],
+    )
+    draft_a = draft_mod.prepare(mat_case_a)
+    doc_index = draft_a.meta["verification"]["document_index"]
+    tx_index = [d for d in doc_index if d["document_type"] in {"transfer_out_record", "transfer_in_record"}]
+    assert [d["document_id"] for d in tx_index] == ["tx-out-d6", "tx-in-d17"]
+    assert all(d["day"] == 4 and d["time"].startswith("2026-07-01 11:53") for d in tx_index)
+    assert all(d["document_id"] != "tx-post-cutoff" for d in doc_index)
+
+    pnames, idents, staff = privacy.collect_discharge_identities(mat_case_a)
+    payload = qwen.build_flash_c_payload(
+        mat_case_a, draft_a, identities=idents, patient_names=pnames, staff_names=staff,
+    )
+    assert "D4" in payload["病历材料"]
+    assert "转出" in payload["病历材料"]["D4"] and "转入" in payload["病历材料"]["D4"]
+    assert "D6" not in payload["病历材料"]
+    assert "D17" not in payload["病历材料"]
+
+
+def test_fix02_d02_replay_excludes_post_cutoff_diagnosis_and_preserves_valid_controls():
+    """D02：回放模式严格排除截点后形成的诊断（不得填 discharge_dx 或置 oncology=True），截点前与无时间戳诊断不受误伤。"""
+    # 1. 正对照 A：无时间戳首页/出院诊断保留
+    mat_no_ts = _make_material()
+    draft_no_ts = draft_mod.prepare(mat_no_ts)
+    assert draft_no_ts.direct["discharge_dx"] == ("合成肺部恶性肿瘤", "首页诊断")
+    assert draft_no_ts.meta["oncology"] is True
+    assert draft_no_ts.meta["verification"]["late_diagnosis"] is False
+
+    # 2. 正对照 B：截点前诊断保留
+    mat_before = _make_material()
+    mat_before.diagnoses[0]["diagnosis_time"] = "2026-06-10 08:00:00"
+    draft_before = draft_mod.prepare(mat_before)
+    assert draft_before.direct["discharge_dx"] == ("合成肺部恶性肿瘤", "首页诊断")
+    assert draft_before.meta["oncology"] is True
+    assert draft_before.meta["verification"]["late_diagnosis"] is False
+
+    # 3. 反例（Codex D02）：截点后诊断在回放模式严禁填入 discharge_dx 或触发 oncology=True，但保留晚发待核提示
+    mat_late = _make_material()
+    mat_late.diagnoses[0]["diagnosis_time"] = "2026-06-15 10:00:00"
+    draft_late = draft_mod.prepare(mat_late)
+    assert draft_late.meta["mode"] == "replay"
+    assert draft_late.direct["discharge_dx"] == ("", "")
+    assert draft_late.meta["oncology"] is False
+    assert draft_late.meta["verification"]["late_diagnosis"] is True
+    assert any("晚于出院时点" in w for w in draft_late.meta["warnings"])
+    cov_late = coverage.build_material_coverage(mat_late, draft_late)
+    dx_cov = next(s for s in cov_late["sources"] if s["source_key"] == "diagnoses")
+    assert dx_cov["status"] == "unknown_coverage"
+
+    # 4. 混合对照：保留截点前良性出院诊断，排除截点后肿瘤诊断
+    mat_mixed = _make_material(
+        diagnoses=[
+            {
+                "table": "mr_diagnosis", "diagnosis_type": "出院主要诊断", "diagnosis_no": "1",
+                "diagnosis_main": "是", "diagnosis_name": "合成肺部感染", "diagnosis_code": "J18.9",
+                "diagnosis_time": "2026-06-09 10:00:00",
+            },
+            {
+                "table": "mr_diagnosis", "diagnosis_type": "出院其他诊断", "diagnosis_no": "2",
+                "diagnosis_main": "否", "diagnosis_name": "合成肺部恶性肿瘤", "diagnosis_code": "C34.9",
+                "diagnosis_time": "2026-06-15 10:00:00",
+            },
+        ]
+    )
+    draft_mixed = draft_mod.prepare(mat_mixed)
+    assert draft_mixed.direct["discharge_dx"] == ("合成肺部感染", "首页诊断")
+    assert draft_mixed.meta["oncology"] is False
+    assert draft_mixed.meta["verification"]["late_diagnosis"] is True
+
+
+def test_fix02_d03_advice_staff_redaction_preserves_parenthetical_follow_up_details():
+    """D03：脱敏医护姓名时仅清理姓名/紧邻职称，严禁删除括号内随访时间/地点/剂量/条件；漏随访时间必拦截。"""
+    original = "复查血常规（出院后一周，合成甲医师门诊）"
+    cand = [{"quote": original}]
+
+    # 1. 反例：丢掉括号内随访时间或改写随访时间必须拦截
+    dropped_all = timeline.verify_advice_items("复查血常规", cand, staff_names=["合成甲"])
+    assert dropped_all["verified_items"] == []
+    assert dropped_all["unverified_items"]
+
+    dropped_time = timeline.verify_advice_items("复查血常规（门诊复查）", cand, staff_names=["合成甲"])
+    assert dropped_time["verified_items"] == []
+
+    wrong_time = timeline.verify_advice_items("复查血常规（出院后两周，门诊复查）", cand, staff_names=["合成甲"])
+    assert wrong_time["verified_items"] == []
+    assert wrong_time["conflicts"][0]["status"] == "time_conflict"
+
+    # 2. 正对照：保留完整随访时间与门诊信息（含脱敏去名变体）均通过核验
+    for ok_text in (
+        original,
+        "复查血常规（出院后一周，门诊复查）",
+        "复查血常规（出院后一周，门诊）",
+        "复查血常规（出院后一周，医师门诊）",
+    ):
+        res = timeline.verify_advice_items(ok_text, cand, staff_names=["合成甲"])
+        assert res["verified_items"] == [ok_text], f"expected pass for {ok_text!r}, got {res}"
+        assert res["unverified_items"] == []
+
+    # 3. 括号含剂量/条件时同样严禁删括号；仅含纯医护姓名+职称的括号去名后允许收拢空括号
+    dose_orig = "口服合成药（每日1次，每次5mg，合成甲医师调整）"
+    assert timeline.verify_advice_items("口服合成药", [{"quote": dose_orig}], staff_names=["合成甲"])["verified_items"] == []
+    assert timeline.verify_advice_items(
+        "口服合成药（每日1次，每次5mg，调整）", [{"quote": dose_orig}], staff_names=["合成甲"]
+    )["verified_items"]
+
+    staff_only_orig = "复查血常规（合成甲医师）"
+    assert timeline.verify_advice_items("复查血常规", [{"quote": staff_only_orig}], staff_names=["合成甲"])["verified_items"] == ["复查血常规"]
+
+
+def test_fix02_standards_single_source_of_truth_grace_and_identity_readiness(monkeypatch):
+    """Standards 单一事实源去重回归：facts/coverage 共用同日宽限 helper；selector/privacy 共用 evaluate_identity_readiness。"""
+    # 1. coverage 与 facts 共用 select_same_day_post_cutoff_grace_items，乱序双份出院后查房均只取最早 1 份
+    assert coverage.select_same_day_post_cutoff_grace_items is facts_mod.select_same_day_post_cutoff_grace_items
+    mat = _make_material(
+        reg={
+            "name": "合成宽限患者",
+            "admission_datetime": "2026-08-06 08:23:41",
+            "discharge_datetime": "2026-08-20 08:17:23",
+            "discharge_dept_name": "胸外科",
+        },
+        documents=[
+            _doc("admission_record", "2026-08-06 10:00:00", "主诉：咳嗽。"),
+            # 故意把更晚的 10:30 放在 09:20 前面，验证两者按时间排序一致仅纳入最早 09:20
+            _doc(
+                "senior_course_record",
+                "2026-08-20 10:30:00",
+                "今日查房，病情平稳，同意出院。",
+                document_id="sr-later-grace",
+            ),
+            _doc(
+                "senior_course_record",
+                "2026-08-20 09:20:00",
+                "今日查房，一般情况可，予以办理出院。",
+                document_id="sr-earlier-grace",
+            ),
+        ],
+    )
+    draft = draft_mod.prepare(mat)
+    idx_ids = [d["document_id"] for d in draft.meta["verification"]["document_index"]]
+    assert "sr-earlier-grace" in idx_ids
+    assert "sr-later-grace" not in idx_ids
+
+    cov = coverage.build_material_coverage(mat, draft)
+    course_cov = next(s for s in cov["sources"] if s["source_key"] == "course_records")
+    assert course_cov["count"] == 1
+    assert course_cov["latest_time"].startswith("2026-08-20 09:20")
+
+    # 2. selector.select_facts 直接复用 privacy.evaluate_identity_readiness
+    assert selector.evaluate_identity_readiness is privacy.evaluate_identity_readiness
+    calls: list[Any] = []
+    orig_eval = privacy.evaluate_identity_readiness
+
+    def spy_eval(material_arg, *, patient_names=None):
+        calls.append(patient_names)
+        return orig_eval(material_arg, patient_names=patient_names)
+
+    monkeypatch.setattr(selector, "evaluate_identity_readiness", spy_eval)
+    mat_missing = _make_material(
+        reg={"admission_datetime": "2026-06-01 08:30:00", "discharge_datetime": "2026-06-10 09:00:00"},
+        frontpage={},
+        patient_info={},
+    )
+    draft_missing = draft_mod.prepare(mat_missing)
+    sel_ids, sel_status = asyncio.run(selector.select_facts(mat_missing, draft_missing))
+    assert sel_ids is None
+    assert sel_status == orig_eval(mat_missing)["blocking_reason"]
+    assert len(calls) == 1
+
+    # 3. 确认 privacy.py 原有隐私拦截强度 100% 未放松
+    bad_rules = privacy.inspect_model_output_privacy(
+        {"course": "患者合成宽限患者于2026-08-06在成都华西医院由王明医师诊治。"},
+        identities=("SYN-INST", "SYN-PAT-01", "SYN-VIS-01", "合成宽限患者"),
+        staff_names=("王明",),
+    )
+    assert {"known_identity", "known_staff_name", "absolute_date", "specific_hospital_name"}.issubset(set(bad_rules))

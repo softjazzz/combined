@@ -14,7 +14,7 @@ from ..luxian_0609.privacy_request_scope import luxian_0609_case_identity_scope
 from ..luxian_0609.structured_output import unwrap_complete_json_fence
 from ..patient_panorama_service import collect_case_identity_values, _scrub_known_identifiers
 from .facts import LIMITS
-from .privacy import collect_discharge_identities
+from .privacy import collect_discharge_identities, evaluate_identity_readiness
 
 _SLOT = BoundedSemaphore(1)
 
@@ -48,9 +48,10 @@ async def select_facts(material, draft, factory=independent_client):
     ids = material.identity
     coords = (ids["institute_id"], ids["patient_id"], ids["visit_id"])
     patient_names, all_identities, _staff_names = collect_discharge_identities(material)
+    readiness = evaluate_identity_readiness(material, patient_names=patient_names)
+    if not readiness["ready"]:
+        return None, readiness["blocking_reason"]
     names = set(patient_names)
-    if not names:
-        return None, "患者身份上下文不完整，未调用模型"
     if not _SLOT.acquire(blocking=False):
         return None, "起草模型忙，已使用本地摘录"
     try:
