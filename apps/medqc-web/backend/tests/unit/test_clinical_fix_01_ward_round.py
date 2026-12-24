@@ -772,6 +772,7 @@ def test_a4_3_reported_exam_matched_to_order_prevents_false_downgrade_and_preser
         "exam_item_report": [
             dict(
                 document_id="ex-ct-0851",
+                exam_item_name="胸部CT平扫",
                 report_time=datetime(2025, 8, 17, 8, 51, 0),
                 update_time=datetime(2025, 8, 17, 8, 52, 0),
                 exam_conclusion="右肺上叶切除术后改变，双肺散在炎症，双侧胸腔少量积液。",
@@ -1066,3 +1067,264 @@ def test_a5_sanitizes_internal_ids_and_json_keys_while_preserving_citations_and_
     assert "L1" not in prob["change_summary"]
     assert "O3" not in prob["bedside_check"]
     assert len(prob["citation_indices"]) == 3
+
+
+# ============================================================================
+# FIX-02 W01: 严格检查医嘱与报告关联（拒绝 order_id 冲突/跨模态/弱主题匹配，保护合法正对照）
+# ============================================================================
+
+
+def test_fix02_w01_order_exam_matching_rejects_conflict_cross_modality_weak_topic_and_keeps_valid_matches(
+    monkeypatch,
+):
+    t_adm = datetime(2025, 8, 6, 8, 23, 0)
+    t_prev = datetime(2025, 8, 16, 8, 52, 0)
+    t_target = datetime(2025, 8, 17, 10, 9, 0)
+    t_order = datetime(2025, 8, 17, 8, 11, 0)
+    t_report = datetime(2025, 8, 17, 8, 51, 0)
+
+    def _run(order_row: dict, exam_row: dict):
+        fake_rows = {
+            "inpat_registration": [dict(admission_datetime=t_adm)],
+            "senior_course_record": [
+                dict(
+                    document_id="sr-0",
+                    document_title="上级医师查房记录",
+                    round_datetime=t_prev,
+                    submit_datetime=t_prev,
+                    update_time=t_prev,
+                    record_content="复查胸部CT。",
+                ),
+                dict(
+                    document_id="sr-1",
+                    document_title="上级医师查房记录",
+                    round_datetime=t_target,
+                    submit_datetime=t_target,
+                    update_time=t_target,
+                    record_content="目标查房。",
+                ),
+            ],
+            "inpat_nondrug_order": [order_row],
+            "exam_item_report": [exam_row],
+        }
+        monkeypatch.setattr(ward, "load_rows", lambda _case: (fake_rows, []))
+        ctx = ward.build_brief_context(("ORG-B", "P-B", "V-B"), "round", t_target.isoformat(), now=t_target)
+        return build_ai_source_pack(ctx)
+
+    ct_order = dict(
+        order_id="ct-1",
+        order_name="胸部螺旋CT平扫",
+        order_status="新开",
+        prescribed_datetime=t_order,
+        submit_datetime=t_order,
+        update_time=t_order,
+    )
+
+    # 1) 反例1（W01 原型）：同主题 CT 医嘱 vs DR 报告且 order_id 冲突 -> 严禁关联，且严禁自动升级计划状态
+    pack_dr, catalog_dr = _run(
+        ct_order,
+        dict(
+            order_id="xray-2",
+            document_id="ex-dr-02",
+            exam_item_name="胸部正位DR",
+            exam_conclusion="双侧胸腔积液。",
+            report_time=t_report,
+            update_time=t_report,
+        ),
+    )
+    order_dr = next(o for o in pack_dr["key_orders_not_yet_proven_executed"] if "CT" in o["name"])
+    assert not order_dr.get("matched_report_source_id")
+    assert "report_status" not in order_dr
+    p_sid = next(sid for sid in catalog_dr if sid.startswith("P"))
+    o_sid = order_dr["source_id"]
+    verified_dr, stats_dr = verify_ai_briefing(
+        {
+            "plan_followup": [
+                {
+                    "plan": "复查胸部CT",
+                    "status": "已见落实线索",
+                    "detail": "已开立胸部CT医嘱",
+                    "source_ids": [p_sid, o_sid],
+                },
+                {
+                    "plan": "复查胸部CT（保守状态）",
+                    "status": "仅见开立医嘱，待核实执行",
+                    "detail": "仅见开立胸部CT医嘱",
+                    "source_ids": [p_sid, o_sid],
+                },
+            ]
+        },
+        catalog_dr,
+    )
+    by_plan_dr = {item["plan"]: item for item in verified_dr["plan_followup"]}
+    assert by_plan_dr["复查胸部CT"]["status"] == "仅见开立医嘱，待核实执行"
+    assert by_plan_dr["复查胸部CT（保守状态）"]["status"] == "仅见开立医嘱，待核实执行"
+    assert all(not sid.startswith("E") for sid in by_plan_dr["复查胸部CT"]["source_ids"])
+    assert stats_dr["order_status_downgraded"] == 1
+
+    # 2) 反例2：同模态胸部CT，但双方均有正式 order_id 且不一致 -> 严禁关联
+    pack_conflict_id, _ = _run(
+        ct_order,
+        dict(
+            order_id="ct-other-99",
+            document_id="ex-ct-99",
+            exam_item_name="胸部CT平扫",
+            exam_conclusion="双肺散在炎症。",
+            report_time=t_report,
+            update_time=t_report,
+        ),
+    )
+    order_conflict = next(o for o in pack_conflict_id["key_orders_not_yet_proven_executed"] if "CT" in o["name"])
+    assert not order_conflict.get("matched_report_source_id")
+
+    # 3) 反例3：报告无 order_id 且无结构化项目名/模态，仅结论共享泛主题“胸部影像” -> 弱线索严禁关联
+    pack_weak, _ = _run(
+        ct_order,
+        dict(
+            document_id="ex-weak-03",
+            exam_conclusion="双侧胸腔积液。",
+            report_time=t_report,
+            update_time=t_report,
+        ),
+    )
+    order_weak = next(o for o in pack_weak["key_orders_not_yet_proven_executed"] if "CT" in o["name"])
+    assert not order_weak.get("matched_report_source_id")
+
+    # 4) 反例4：报告无 order_id 但模态为 DR（与 CT 跨模态）-> 严禁关联
+    pack_cross_mod, _ = _run(
+        ct_order,
+        dict(
+            document_id="ex-dr-noid",
+            exam_item_name="胸部正位DR",
+            exam_conclusion="双侧胸腔积液。",
+            report_time=t_report,
+            update_time=t_report,
+        ),
+    )
+    order_cross = next(o for o in pack_cross_mod["key_orders_not_yet_proven_executed"] if "CT" in o["name"])
+    assert not order_cross.get("matched_report_source_id")
+
+    # 5) 正对照1：双方正式 order_id 完全一致（即便报告缺少 exam_item_name）-> 正常建立正式报告关联
+    pack_same_id, _ = _run(
+        ct_order,
+        dict(
+            order_id="ct-1",
+            document_id="ex-ct-01",
+            exam_conclusion="双肺散在炎症，双侧胸腔少量积液。",
+            report_time=t_report,
+            update_time=t_report,
+        ),
+    )
+    order_same_id = next(o for o in pack_same_id["key_orders_not_yet_proven_executed"] if "CT" in o["name"])
+    assert order_same_id.get("matched_report_source_id") == "E1"
+
+    # 6) 正对照2：报告无 order_id（无冲突），结构化项目与模态同为“胸部CT” -> 正常建立正式报告关联
+    pack_same_mod, _ = _run(
+        ct_order,
+        dict(
+            document_id="ex-ct-same-mod",
+            exam_item_name="胸部CT平扫",
+            exam_conclusion="双肺散在炎症，双侧胸腔少量积液。",
+            report_time=t_report,
+            update_time=t_report,
+        ),
+    )
+    order_same_mod = next(o for o in pack_same_mod["key_orders_not_yet_proven_executed"] if "CT" in o["name"])
+    assert order_same_mod.get("matched_report_source_id") == "E1"
+
+
+# ============================================================================
+# FIX-02 W02: 持续用药基线仅限药品医嘱，严禁将重复非药品检验/检查医嘱标为持续续配
+# ============================================================================
+
+
+def test_fix02_w02_continuous_renewal_restricted_to_drug_orders_only(monkeypatch):
+    t_adm = datetime(2025, 8, 6, 8, 23, 0)
+    t_prev = datetime(2025, 8, 16, 8, 52, 0)
+    t_target = datetime(2025, 8, 17, 10, 9, 0)
+    t_pre_ord = datetime(2025, 8, 16, 8, 11, 0)
+    t_win_ord = datetime(2025, 8, 17, 8, 11, 0)
+
+    fake_rows = {
+        "inpat_registration": [dict(admission_datetime=t_adm)],
+        "senior_course_record": [
+            dict(
+                document_id="sr-0",
+                document_title="上级医师查房记录",
+                round_datetime=t_prev,
+                submit_datetime=t_prev,
+                update_time=t_prev,
+                record_content="复查白蛋白，继续人血白蛋白支持。",
+            ),
+            dict(
+                document_id="sr-1",
+                document_title="上级医师查房记录",
+                round_datetime=t_target,
+                submit_datetime=t_target,
+                update_time=t_target,
+                record_content="目标查房。",
+            ),
+        ],
+        "inpat_nondrug_order": [
+            dict(
+                order_id="lab-alb-0",
+                order_name="白蛋白测定(Alb)",
+                order_status="新开",
+                prescribed_datetime=t_pre_ord,
+                submit_datetime=t_pre_ord,
+                update_time=t_pre_ord,
+            ),
+            dict(
+                order_id="lab-alb-1",
+                order_name="白蛋白测定(Alb)",
+                order_status="新开",
+                prescribed_datetime=t_win_ord,
+                submit_datetime=t_win_ord,
+                update_time=t_win_ord,
+            ),
+        ],
+        "inpat_drug_order": [
+            dict(
+                order_id="drug-alb-0",
+                order_name="人血白蛋白注射液(10g)",
+                order_status="新开",
+                prescribed_datetime=t_pre_ord,
+                submit_datetime=t_pre_ord,
+                update_time=t_pre_ord,
+            ),
+            dict(
+                order_id="drug-alb-1",
+                order_name="人血白蛋白注射液(10g)",
+                order_status="新开",
+                prescribed_datetime=t_win_ord,
+                submit_datetime=t_win_ord,
+                update_time=t_win_ord,
+            ),
+        ],
+    }
+    monkeypatch.setattr(ward, "load_rows", lambda _case: (fake_rows, []))
+
+    ctx = ward.build_brief_context(("ORG-B", "P-B", "V-B"), "round", t_target.isoformat(), now=t_target)
+    nondrug_fact = next(f for f in ctx.facts if f.kind == "非药品医嘱" and "白蛋白测定" in f.display_name)
+    drug_fact = next(f for f in ctx.facts if f.kind == "药品医嘱" and "人血白蛋白" in f.display_name)
+
+    # 1) 非药品检验医嘱：order_is_continuation 必须为 False，绝不生成持续用药续配基线
+    assert nondrug_fact.order_is_continuation is False
+    # 2) 药品医嘱正对照：order_is_continuation 必须为 True
+    assert drug_fact.order_is_continuation is True
+
+    pack, _ = build_ai_source_pack(ctx)
+    nondrug_pack = next(
+        o for o in pack["key_orders_not_yet_proven_executed"] if o["kind"] == "非药品医嘱" and "白蛋白测定" in o["name"]
+    )
+    drug_pack = next(
+        o for o in pack["key_orders_not_yet_proven_executed"] if o["kind"] == "药品医嘱" and "人血白蛋白" in o["name"]
+    )
+
+    assert not nondrug_pack.get("prior_use_baseline", {}).get("is_continuous_renewal")
+    assert "prior_use_baseline" not in nondrug_pack
+    assert "常规续配" not in json.dumps(nondrug_pack, ensure_ascii=False)
+    assert nondrug_pack["prior_order_history"]["prior_order_count"] == 1
+
+    assert drug_pack["prior_use_baseline"]["is_continuous_renewal"] is True
+    assert "常规续配" in drug_pack["prior_use_baseline"]["note"]

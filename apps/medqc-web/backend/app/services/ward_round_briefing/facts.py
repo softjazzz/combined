@@ -279,17 +279,19 @@ def changes(
                 )
             )
             if pre_name and not is_visible_canceled:
-                ok = normalize_order_key(row, pre_name)
-                if ok:
-                    repeat_raw = first(row, "repeat_indicator", "order_type", "order_class", "long_term_flag")
-                    stop_dt = parse_time(row.get("stop_datetime") or row.get("end_datetime"))
-                    is_visible_stopped = bool(
-                        stop_dt is not None
-                        and (end is None or (stop_dt < end if replay else stop_dt <= end))
-                        and stop_dt < start
-                    )
-                    is_active_long_term = ("长期" in repeat_raw or repeat_raw == "1") and not is_visible_stopped
-                    prior_orders.setdefault((table, ok), []).append((event.time, is_active_long_term))
+                order_key = normalize_order_key(row, pre_name)
+                if order_key:
+                    is_active_long_term = False
+                    if table == "inpat_drug_order":
+                        repeat_raw = first(row, "repeat_indicator", "order_type", "order_class", "long_term_flag")
+                        stop_dt = parse_time(row.get("stop_datetime") or row.get("end_datetime"))
+                        is_visible_stopped = bool(
+                            stop_dt is not None
+                            and (end is None or (stop_dt < end if replay else stop_dt <= end))
+                            and stop_dt < start
+                        )
+                        is_active_long_term = ("长期" in repeat_raw or repeat_raw == "1") and not is_visible_stopped
+                    prior_orders.setdefault((table, order_key), []).append((event.time, is_active_long_term))
             if event.time < start <= event.visible:
                 late += 1
             continue
@@ -345,24 +347,27 @@ def changes(
             # 纯计费/床位/空调/诊查费及结构化材料/耗材非药品医嘱直接过滤，避免污染左侧原始事实明细。
             if table == "inpat_nondrug_order" and order_category == "consumable":
                 continue
-            ok = normalize_order_key(row, display_name)
-            prev_entries = prior_orders.get((table, ok), ()) if ok else ()
+            order_key = normalize_order_key(row, display_name)
+            prev_entries = prior_orders.get((table, order_key), ()) if order_key else ()
             if prev_entries:
                 prev_times = [dt for dt, _ in prev_entries]
-                has_active_lt = any(flag for _, flag in prev_entries)
                 order_prior_count = len(prev_times)
                 order_prior_days = len({dt.date() for dt in prev_times})
                 order_prior_first_time = min(prev_times)
                 order_prior_last_time = max(prev_times)
-                gap_since_last = event.time - order_prior_last_time
-                order_is_continuation = (
-                    has_active_lt
-                    or gap_since_last <= timedelta(hours=48)
-                    or (order_prior_days >= 2 and gap_since_last <= timedelta(hours=72))
-                )
+                # 持续用药续配仅适用于药品医嘱；非药品医嘱（检查/检验/护理复查）绝不标为持续续配。
+                if table == "inpat_drug_order":
+                    has_active_lt = any(flag for _, flag in prev_entries)
+                    gap_since_last = event.time - order_prior_last_time
+                    order_is_continuation = (
+                        has_active_lt
+                        or gap_since_last <= timedelta(hours=48)
+                        or (order_prior_days >= 2 and gap_since_last <= timedelta(hours=72))
+                    )
             local_text = " · ".join(filter(None, (display_name, order_status)))
         elif table in REPORTS:
-            display_name = first(row, "exam_item_name", "exam_name", "item_name", "specimen_name")
+            display_name = first(row, "exam_item_name", "exam_name", "item_name", "specimen_name", "exam_type")
+            order_id_val = first(row, "order_id")
             conclusion = first(
                 row,
                 "exam_conclusion",
