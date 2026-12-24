@@ -27,6 +27,8 @@ from ..automatic_material_scope import (
     source_scope_query_healthy,
 )
 from ..qc_execution_errors import safe_model_output_reason
+from ..luxian_0609_trigger_gate import _CHEMO_STRONG_PATTERNS
+from .chemotherapy_administration_facts import classify_chemotherapy_order_eligibility
 from .course_quality.shared import response_json_payload
 from .evidence_material import EvidenceMaterialTruncated, EvidenceMaterialUnavailable
 from .evidence_snapshot import SourceCompleteness
@@ -45,9 +47,9 @@ from .structured_output import structured_output_kwargs, supports_strict_json_sc
 SCHEMA_VERSION = "lx0609-early-discharge-semantics-v1"
 _MAX_CACHE_ENTRIES = 64
 _MAX_DISCHARGE_SPANS = 160
-_MAX_CLINICAL_SPANS = 140
+_MAX_CLINICAL_SPANS = 200
 _MAX_TOTAL_CONTEXT_CHARS = 48000
-_MAX_CLINICAL_ROW_CHARS = 600
+_CLINICAL_CHUNK_TARGET_CHARS = 1500
 _PROTOCOL_ATTEMPTS = 2
 
 # 召回优先路由信号：仅用于决定是否启动共享早期出院语义核验，严禁直接作为医学裁决依据。
@@ -169,6 +171,7 @@ def _discharge_row_text(row: Mapping[str, Any]) -> str:
 
 
 def _clinical_row_text(source_key: str, row: Mapping[str, Any]) -> str:
+    """保留临床核验记录完整脱敏正文，禁止静默截断正文后段重要治疗证据。"""
     fields = {
         "inpat_drug_order": (
             "order_name", "drug_name", "dose", "dosage", "route", "frequency",
@@ -187,9 +190,43 @@ def _clinical_row_text(source_key: str, row: Mapping[str, Any]) -> str:
     }.get(source_key, ("document_title", "order_name", "record_content"))
     parts = [f"{key}：{str(row.get(key)).strip()}" for key in fields if str(row.get(key) or "").strip()]
     joined = "；".join(parts)
-    if len(joined) > _MAX_CLINICAL_ROW_CHARS:
-        joined = joined[: _MAX_CLINICAL_ROW_CHARS - 1].rstrip() + "…"
     return redact_luxian_0609_patient_privacy(joined)
+
+
+def _split_clinical_text_chunks(text: str, *, target_chars: int = _CLINICAL_CHUNK_TARGET_CHARS) -> list[str]:
+    """按句边界将超长临床正文无损切分为连续片段，确保全量正文参与模型判断且零丢字。"""
+    stripped = text.strip()
+    if not stripped:
+        return []
+    if len(stripped) <= target_chars:
+        return [stripped]
+    chunks: list[str] = []
+    buf: list[str] = []
+    buf_len = 0
+    for seg in course_stages.segments(stripped):
+        piece = seg["text"]
+        if not piece:
+            continue
+        if len(piece) > target_chars:
+            if buf:
+                chunks.append("".join(buf).strip())
+                buf, buf_len = [], 0
+            for offset in range(0, len(piece), target_chars):
+                part = piece[offset : offset + target_chars].strip()
+                if part:
+                    chunks.append(part)
+            continue
+        if buf_len + len(piece) > target_chars and buf:
+            chunks.append("".join(buf).strip())
+            buf, buf_len = [piece], len(piece)
+        else:
+            buf.append(piece)
+            buf_len += len(piece)
+    if buf:
+        tail = "".join(buf).strip()
+        if tail:
+            chunks.append(tail)
+    return chunks
 
 
 def _is_authoritative_surgery_row(row: Mapping[str, Any]) -> bool:
@@ -215,17 +252,29 @@ def _is_valid_drug_order_row(row: Mapping[str, Any]) -> bool:
 
 
 def _has_deterministic_antitumor_drug_order(rows: Sequence[Mapping[str, Any]]) -> bool:
-    """复用项目正式抗肿瘤/化疗药识别器做确定性安全复核，避免遗漏已执行化疗。"""
+    """复用项目现有正式化疗识别器做确定性安全复核；严禁捕获异常静默返回 False。"""
     active_rows = [row for row in rows if _is_valid_drug_order_row(row)]
     if not active_rows:
         return False
-    try:
-        from .chemotherapy_administration_facts import classify_chemotherapy_orders
-
-        classified = classify_chemotherapy_orders(active_rows)
-        return classified.state == "applicable" and bool(classified.chemotherapy_orders)
-    except Exception:
-        return False
+    classified = classify_chemotherapy_order_eligibility(active_rows)
+    if classified.state == "applicable" and bool(classified.eligible_orders):
+        return True
+    if classified.state == "applicability_evidence_insufficient" and bool(classified.unconfirmed_catalog_orders):
+        return True
+    # 针对缺少 drug_type/drug_class 目录字段、仅含药名的住院用药医嘱，复用项目既有强化疗药识别器做反证保护，
+    # 同时尊重正式分类器已排除的普通抗肿瘤辅助用药。
+    excluded_ids = {id(row) for row in classified.excluded_adjuvant_orders}
+    for row in active_rows:
+        if id(row) in excluded_ids:
+            continue
+        order_text = " ".join(
+            str(row.get(field) or "").strip()
+            for field in ("generic_name", "drug_name", "brand_name", "order_name")
+            if str(row.get(field) or "").strip()
+        )
+        if order_text and any(pattern.search(order_text) for pattern in _CHEMO_STRONG_PATTERNS):
+            return True
+    return False
 
 
 def _assess_clinical_verification_scope(
@@ -362,25 +411,28 @@ def _build_span_catalogs(
     c_idx = 0
     if not truncated:
         for source_key, doc_ref, row in clinical_rows:
-            text = _clinical_row_text(source_key, row)
-            if not text.strip():
+            full_text = _clinical_row_text(source_key, row)
+            if not full_text.strip():
                 continue
-            c_idx += 1
-            if c_idx > _MAX_CLINICAL_SPANS or total_chars + len(text) > _MAX_TOTAL_CONTEXT_CHARS:
-                truncated = True
+            for chunk in _split_clinical_text_chunks(full_text):
+                c_idx += 1
+                if c_idx > _MAX_CLINICAL_SPANS or total_chars + len(chunk) > _MAX_TOTAL_CONTEXT_CHARS:
+                    truncated = True
+                    break
+                sid = f"C{c_idx:02d}"
+                total_chars += len(chunk)
+                catalog[sid] = GroundedSpanRef(
+                    span_id=sid,
+                    source_key=source_key,
+                    document_index=None,
+                    document_ref=doc_ref,
+                    start=None,
+                    end=None,
+                    quote=chunk,
+                )
+                clinical_payload.append({"id": sid, "source": source_key, "text": chunk})
+            if truncated:
                 break
-            sid = f"C{c_idx:02d}"
-            total_chars += len(text)
-            catalog[sid] = GroundedSpanRef(
-                span_id=sid,
-                source_key=source_key,
-                document_index=None,
-                document_ref=doc_ref,
-                start=None,
-                end=None,
-                quote=text,
-            )
-            clinical_payload.append({"id": sid, "source": source_key, "text": text})
 
     return catalog, discharge_payload, clinical_payload, truncated
 

@@ -216,6 +216,7 @@ class _RouterClient:
         self.early_calls = 0
         self.stage_a_calls = 0
         self.stage_c_calls = 0
+        self.early_prompts: list[str] = []
 
     def supports_strict_json_schema(self) -> bool:
         return True
@@ -224,6 +225,7 @@ class _RouterClient:
         usage = {"prompt_tokens": 100, "completion_tokens": 40, "total_tokens": 140}
         if eds.SCHEMA_VERSION in prompt:
             self.early_calls += 1
+            self.early_prompts.append(prompt)
             assert self.early_payload is not None
             payload = dict(self.early_payload)
             # 若测试夹具未手工硬编码随字段拼接变动的外部建议/自出院/检查 span_id，
@@ -782,3 +784,109 @@ def test_08_01_04_early_discharge_display_facts_contract_forbids_compliant() -> 
     assert tumor_pathology_customer_fact_status_is_valid(rule_id=RULE_04, status="not_applicable", safe_facts=safe)
     assert not tumor_pathology_customer_fact_status_is_valid(rule_id=RULE_04, status="compliant", safe_facts=safe)
     assert not tumor_pathology_customer_fact_status_is_valid(rule_id=RULE_04, status="non_compliant", safe_facts=safe)
+
+
+# ---------------------------------------------------------------------------
+# R2 专项永久回归：确定性化疗反证保护 & 长临床正文后段零静默截断/超预算显式阻断
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "drug_row",
+    [
+        {"document_id": "ord-chemo-name", "order_name": "紫杉醇注射液", "dose": "210mg", "route": "静滴", "order_status": "已执行"},
+        {"document_id": "ord-chemo-catalog", "order_name": "院内化疗方案药", "drug_type": "化疗药", "order_status": "已执行"},
+        {"document_id": "ord-chemo-unconfirmed", "order_name": "抗肿瘤新药", "drug_class": "抗肿瘤", "order_status": "已执行"},
+    ],
+)
+async def test_r2_deterministic_chemo_guard_blocks_false_exemption_even_when_llm_misses(
+    drug_row: Mapping[str, Any],
+) -> None:
+    """即便模型误判 diagnostic_only_confirmed，正式化疗识别器仍必须阻止 04/05 错误豁免。"""
+    rows = _standard_early_discharge_rows(extra={"inpat_drug_order": (drug_row,)})
+    session = _build_session(rows_by_source=rows)
+    client = _RouterClient(
+        early_payload=_early_payload(external_care_span_id="D06"),
+        stage_a=_stage_a_payload(treatment="missing", evolution="present", outcome="present"),
+    )
+    res04 = await _run_04(session, client)
+    res05 = await _run_05(session, client)
+    assert res04["final"]["status"] == "non_compliant"
+    assert res04["final"]["business_status_code"] == "S02"
+    assert res05["final"]["status"] == "non_compliant"
+    assert res05["final"]["business_status_code"] == "S02"
+
+
+def test_r2_chemo_classifier_exception_is_never_silently_swallowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _boom(_rows: Any) -> Any:
+        raise RuntimeError("classifier failure")
+
+    monkeypatch.setattr(eds, "classify_chemotherapy_order_eligibility", _boom)
+    with pytest.raises(RuntimeError, match="classifier failure"):
+        eds._has_deterministic_antitumor_drug_order(
+            [{"document_id": "ord-1", "order_name": "生理盐水", "order_status": "已执行"}]
+        )
+
+
+@pytest.mark.asyncio
+async def test_r2_long_clinical_text_after_750_chars_is_preserved_and_grounded() -> None:
+    """病程正文超过 600/750 字符后段的化疗证据不得被静默截断，须完整送入模型并支持逐字定位阻断豁免。"""
+    tail_evidence = "本次住院已实施紫杉醇联合顺铂化疗。"
+    long_course = "观察。" * 250 + tail_evidence
+    rows = _standard_early_discharge_rows(
+        extra={
+            "daily_course_record": (
+                {
+                    "document_id": "doc-daily-long",
+                    "record_time": "2026-12-20 10:00:00",
+                    "record_content": long_course,
+                },
+            )
+        }
+    )
+    session = _build_session(rows_by_source=rows)
+    client = _RouterClient(
+        early_payload=_early_payload(
+            actual_treatment_status="antitumor_performed",
+            actual_treatment_span_id="C01",
+            actual_treatment_quote=tail_evidence,
+            omitted_important_treatment_in_discharge=True,
+            external_care_span_id="D06",
+        ),
+        stage_a=_stage_a_payload(treatment="missing", evolution="present", outcome="present"),
+    )
+    res04 = await _run_04(session, client)
+    res05 = await _run_05(session, client)
+    assert client.early_calls == 1
+    assert tail_evidence in client.early_prompts[0]
+    assert res04["final"]["status"] == "non_compliant"
+    assert res05["final"]["status"] == "non_compliant"
+
+
+@pytest.mark.asyncio
+async def test_r2_clinical_text_exceeding_total_budget_fails_closed_as_source_truncated() -> None:
+    """临床正文确需截断（超过安全总预算）时，必须显式标记 source_truncated 并禁止错误豁免。"""
+    huge_course = "常规查房观察无特殊。" * 5200  # > 48000 字符总预算
+    rows = _standard_early_discharge_rows(
+        extra={
+            "daily_course_record": (
+                {
+                    "document_id": "doc-daily-huge",
+                    "record_time": "2026-12-20 10:00:00",
+                    "record_content": huge_course,
+                },
+            )
+        }
+    )
+    session = _build_session(rows_by_source=rows)
+    client = _RouterClient(
+        early_payload=_early_payload(external_care_span_id="D06"),
+        stage_a=_stage_a_payload(treatment="missing", evolution="present", outcome="present"),
+    )
+    res04 = await _run_04(session, client)
+    res05 = await _run_05(session, client)
+    assert client.early_calls == 0
+    assert res04["final"]["status"] == "data_gap"
+    assert res04["final"]["reason_code"] == "source_truncated"
+    assert res05["final"]["status"] == "data_gap"
+    assert res05["final"]["reason_code"] == "source_truncated"
