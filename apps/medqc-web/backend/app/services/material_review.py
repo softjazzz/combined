@@ -451,6 +451,111 @@ def document_deficiency_evaluable_rows(
     )
 
 
+# H01 业务口径：按具体质控点划分四类材料充分性原型，严禁一刀切要求整表覆盖，亦严禁批量设 coverage=True。
+H01_SINGLE_DOCUMENT_CONTENT_RULES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "LX0609-01-01-02": ("admission_record", ("chief_complaint", "record_content")),
+    "LX0609-01-02-02": ("first_course_record", ("differential_diagnosis", "diagnosis_discussion", "record_content")),
+    "LX0609-04-02-08": ("death_record", ("record_content", "death_reason", "treatment_course")),
+    "LX0609-08-01-02": ("discharge_record", ("discharge_order", "discharge_medications", "record_content")),
+    "LX0609-08-01-04": ("discharge_record", ("discharge_order", "treatment_course", "record_content")),
+    "LX0609-08-01-05": ("discharge_record", ("treatment_course", "record_content")),
+    "LX0609-09-01-02": ("rescue_record", ("record_content",)),
+}
+H01_MULTI_DOCUMENT_ANY_OF_RULES = frozenset({
+    "LX0609-03-01-05",
+    "LX0609-06-02-02",
+    "LX0609-06-02-03",
+    "LX0609-06-03-05",
+    "LX0609-06-03-06",
+    "LX0609-06-04-01",
+    "LX0609-06-04-02",
+    "LX0609-10-02-01",
+    "LX0609-10-02-02",
+})
+H01_FULL_EVENT_SET_RULES = frozenset({
+    "LX0609-04-01-01",
+    "LX0609-04-02-01",
+    "LX0609-04-04-03",
+    "LX0609-04-05-03",
+    "LX0609-05-02-01",
+    "LX0609-06-01-01",
+    "LX0609-06-01-02",
+    "LX0609-06-01-03",
+    "LX0609-06-01-04",
+    "LX0609-06-01-05",
+    "LX0609-06-02-01",
+    "LX0609-06-03-02",
+    "LX0609-06-03-03",
+    "LX0609-06-03-04",
+    "LX0609-10-01-01",
+})
+H01_FULL_TIME_WINDOW_RULES = frozenset({
+    "LX0609-02-01-01",
+    "LX0609-02-01-02",
+    "LX0609-02-01-03",
+    "LX0609-02-01-04",
+    "LX0609-02-01-05",
+    "LX0609-05-01-03",
+    "LX0609-05-01-04",
+    "LX0609-05-01-06",
+    "LX0609-08-02-01",
+    "LX0609-08-02-02",
+})
+
+
+def rule_material_sufficiency_archetype(rule_id: str) -> str:
+    """返回规则所属 H01 材料充分性原型（四分类）。"""
+    if rule_id in H01_SINGLE_DOCUMENT_CONTENT_RULES:
+        return "single_document_content"
+    if rule_id in H01_MULTI_DOCUMENT_ANY_OF_RULES:
+        return "multi_document_any_of"
+    if rule_id in H01_FULL_EVENT_SET_RULES:
+        return "full_event_set"
+    if rule_id in H01_FULL_TIME_WINDOW_RULES:
+        return "full_time_window"
+    return "other"
+
+
+def single_document_content_defect_evaluable(
+    rule_id: str,
+    materials,
+    *,
+    source_key: str | None = None,
+    rows: Sequence[Mapping[str, Any]] | None = None,
+) -> bool:
+    """H01-1 单份文书内容型规则充分性判定：
+
+    已取得身份可靠、正式有效、内容完整、未截断的目标文书时，允许直接进入内容缺失判违规，
+    无需额外要求无关病程表提供整表覆盖证明；绝不伪造 coverage=True。
+    """
+    from .luxian_0609.evidence_material import EvidenceMaterialTruncated, EvidenceMaterialUnavailable
+
+    spec = H01_SINGLE_DOCUMENT_CONTENT_RULES.get(rule_id)
+    if spec is None or materials is None:
+        return False
+    expected_key, body_fields = spec
+    key = source_key or expected_key
+    if key != expected_key:
+        return False
+    if rows is None:
+        if not materials.has_source(key):
+            return False
+        try:
+            rows = materials.rows(key)
+        except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable):
+            return False
+    if not rows:
+        return False
+    valid = document_deficiency_evaluable_rows(
+        rows,
+        source_key=key,
+        materials=materials,
+        body_fields=body_fields,
+        require_document_id=True,
+    )
+    return bool(valid) and len(valid) == len(rows)
+
+
 def window_course_records_minimally_sufficient(
     materials,
     source_keys: Sequence[str] = ("daily_course_record", "senior_course_record"),
