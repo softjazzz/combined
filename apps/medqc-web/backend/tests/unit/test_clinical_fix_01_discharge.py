@@ -400,7 +400,7 @@ def test_b2_empty_discharge_dx_never_marks_oncology_rule_not_applicable():
 
 
 def test_b3_backfilled_transfer_records_anchor_to_clinical_transfer_time_not_submit_time():
-    """补录的转出/转入文书若缺 record_time，应按文书内明确转科时间锚定至 D4，而非按提交时间误锚到 D6/D17。"""
+    """补录的转出/转入文书若含结构化 transfer_datetime 或显式抬头“转科时间：”，应锚定至 D4，而非提交日 D6/D17。"""
     mat = _make_material(
         reg={
             "name": "合成患者乙",
@@ -413,16 +413,17 @@ def test_b3_backfilled_transfer_records_anchor_to_clinical_transfer_time_not_sub
             _doc(
                 "transfer_out_record",
                 "2026-07-03 08:17:06",
-                "合成患者乙，男，79岁。于2026年06月28日入住老年科，现因穿孔于2026年07月01日 11:53由老年科转入普通外科。",
+                "转出时间：2026年07月01日 11:53。合成患者乙，男，79岁。由老年科转入普通外科。",
                 record_time_source="source_submit_time",
                 submit_datetime="2026-07-03 08:17:06",
             ),
             _doc(
                 "transfer_in_record",
                 "2026-07-14 16:57:12",
-                "合成患者乙，男，79岁，于2026年06月28日入住老年科，现因手术治疗于2026年07月01日 11:53由老年科转入普通外科。",
+                "合成患者乙，男，79岁，由老年科转入普通外科。",
                 record_time_source="source_submit_time",
                 submit_datetime="2026-07-14 16:57:12",
+                transfer_datetime="2026-07-01 11:53:00",
             ),
         ],
     )
@@ -431,7 +432,6 @@ def test_b3_backfilled_transfer_records_anchor_to_clinical_transfer_time_not_sub
     assert len(tx_facts) == 2
     for fact in tx_facts:
         assert fact["time"].startswith("2026-07-01 11:53"), fact
-        assert "2026年07月01日 11:53" in fact["quote"]
 
 
 def test_b3_same_day_discharge_round_admitted_without_leaking_next_day_pathology_or_late_notes():
@@ -761,7 +761,7 @@ def test_fix02_d01_transfer_without_event_clock_and_backfilled_case_a_day_anchor
             _doc(
                 "transfer_out_record",
                 "2026-07-03 08:17:06",
-                "合成患者丙，男，79岁。于2026年06月28日入住老年科，现因穿孔于2026年07月01日 11:53由老年科转入普通外科。",
+                "转出时间：2026年07月01日 11:53。合成患者丙，男，79岁。由老年科转入普通外科。",
                 document_id="tx-out-d6",
                 record_time_source="source_submit_time",
                 submit_datetime="2026-07-03 08:17:06",
@@ -769,7 +769,7 @@ def test_fix02_d01_transfer_without_event_clock_and_backfilled_case_a_day_anchor
             _doc(
                 "transfer_in_record",
                 "2026-07-14 16:57:12",
-                "合成患者丙，男，79岁。于2026年06月28日入住老年科，现因手术治疗于2026年07月01日11:53由老年科转入普通外科。",
+                "转入时间：2026年07月01日 11:53。合成患者丙，男，79岁。由老年科转入普通外科。",
                 document_id="tx-in-d17",
                 record_time_source="source_submit_time",
                 submit_datetime="2026-07-14 16:57:12",
@@ -777,7 +777,7 @@ def test_fix02_d01_transfer_without_event_clock_and_backfilled_case_a_day_anchor
             _doc(
                 "transfer_out_record",
                 "2026-07-25 10:00:00",
-                "于2026年07月02日 09:00由普通外科转入重症医学科。",
+                "转出时间：2026年07月02日 09:00。由普通外科转入重症医学科。",
                 document_id="tx-post-cutoff",
                 record_time_source="source_submit_time",
                 submit_datetime="2026-07-25 10:00:00",
@@ -869,10 +869,9 @@ def test_fix02_d03_advice_staff_redaction_preserves_parenthetical_follow_up_deta
     assert wrong_time["verified_items"] == []
     assert wrong_time["conflicts"][0]["status"] == "time_conflict"
 
-    # 2. 正对照：保留完整随访时间与门诊信息（含脱敏去名变体）均通过核验
+    # 2. 正对照：保留完整随访时间与门诊信息（仅最小去名脱敏，不再合成“门诊复查”同义改写）均通过核验
     for ok_text in (
         original,
-        "复查血常规（出院后一周，门诊复查）",
         "复查血常规（出院后一周，门诊）",
         "复查血常规（出院后一周，医师门诊）",
     ):

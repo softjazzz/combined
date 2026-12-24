@@ -965,7 +965,14 @@ async def compose_qwen(
                         field_item["text"] = "\n".join(filter(None, [existing_advice, *additions]))
                     break
         return assembled
-    except (PatientPrivacyViolation, PrivacyIdentityContextError):
+    except (PatientPrivacyViolation, PrivacyIdentityContextError) as exc:
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "出院记录隐私校验拦截: exc=%s detail=%s",
+            type(exc).__name__,
+            getattr(exc, "code", None) or getattr(exc, "reason", None) or "privacy_guard",
+        )
         raise HTTPException(409, "隐私校验未通过，已阻止起草") from None
     except HTTPException:
         raise

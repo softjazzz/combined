@@ -477,7 +477,7 @@ def prepare(material: Material) -> Draft:
     direct = {}
     candidates = admission_candidates(material, evidence, warnings)
     if candidates:
-        fallback, source = _diagnoses(diagnoses, False, warnings, [])
+        fallback, source = _diagnoses(in_window_diagnoses, False, warnings, [])
         if fallback:
             candidates.append(dict(title=source, document_id="", text=fallback))
         first = candidates[0]
