@@ -124,6 +124,7 @@ class Draft:
     d1_corpus: str = field(default="", repr=False)
     post_d1_docs: list = field(default_factory=list, repr=False)
     has_in_stay_pathology_dx: bool = field(default=True, repr=False)
+    has_pathology_submission: bool = field(default=False, repr=False)
     staff_names: tuple[str, ...] = field(default_factory=tuple, repr=False)
 
     def assemble_fields(self, *, narrative_overrides=None, selection=None, edits=None, advice_admission=None):
@@ -356,6 +357,49 @@ def _check_entry_future_leak(
 _PATHOLOGY_PENDING_RE = re.compile(
     r"未见(?:正式)?(?:病理|病检|回报|报告|诊断|结论)|尚未|待回报|待出|未回报|未回|未出|送检(?:病理|病检)?待"
 )
+_PATHOLOGY_SUBMISSION_RE = re.compile(
+    r"送检病理|送病理|送病检|行(?:多点|组织|穿刺|内镜下)?活检|病理活检|冰冻切片|石蜡切片|术后病检|标本[^，,。；;\n]{0,8}送病理"
+)
+_ORAL_SOLID_MED_RE = re.compile(r"片|粒|胶囊|丸|缓释|控释|肠溶|分散片")
+_STAT_FREQ_RE = re.compile(r"^(?:st|stat|立即|顿服|即刻)$", re.I)
+
+
+def _detect_pathology_submission(dated_docs, oncology: bool) -> bool:
+    """判断本次住院是否实际涉及肿瘤或送检病理/活检，避免在无病理内科病历中误注入病理提示。"""
+    if oncology:
+        return True
+    for _, _, doc in dated_docs:
+        if str(doc.get("document_type") or "") == "pathology_exam_report":
+            return True
+        body = str(doc.get("content") or "")
+        if body and _PATHOLOGY_SUBMISSION_RE.search(body):
+            return True
+    return False
+
+
+def _check_discharge_medication_frequency_risk(rx: dict) -> list[str]:
+    """核查结构化出院带药处方中口服固体制剂误标为 St（顿服）的高危频次异常，以非阻塞安全提醒告知主管医师。"""
+    if not isinstance(rx, dict) or rx.get("availability_status") != "available":
+        return []
+    risks: list[str] = []
+    seen: set[str] = set()
+    for group in rx.get("prescriptions", []):
+        for item in group.get("items", []):
+            drug = clean(item.get("drug_name"))
+            route = clean(item.get("route"))
+            freq = clean(item.get("frequency"))
+            if not drug or not freq:
+                continue
+            if _STAT_FREQ_RE.fullmatch(freq) and ("口服" in route or _ORAL_SOLID_MED_RE.search(drug)):
+                short_name = re.sub(r"^(?:[（(][^）)]{1,12}[）)])+", "", drug)
+                short_name = re.sub(r"[（(][^）)]{1,24}[）)]$", "", short_name).strip() or drug
+                if short_name in seen:
+                    continue
+                seen.add(short_name)
+                risks.append(
+                    f"出院带药「{short_name}」处方频次为 {freq}（单次顿服），请主管医师核实是否为长期口服频次误录"
+                )
+    return risks
 _IN_STAY_PATHOLOGY_DX_RE = re.compile(
     r"(?:病理|病检)(?:诊断|回报|结果|提示|示|证实|考虑)(?:为|示|提示|[：:])?[^，,。；;\n]{0,16}"
     r"(?:癌|瘤|肉瘤|恶性|良性|增生|炎症|结核|病变|阳性|阴性|腺|鳞|分化|浸润|转移)"
@@ -447,6 +491,8 @@ def prepare(material: Material) -> Draft:
     meds = _medications(material.prescriptions, warnings, blockers) if rx_info != "unavailable" else ""
     if not meds and rx_info == "available":
         rx_info = "unavailable"
+    if rx_info == "available":
+        warnings.extend(_check_discharge_medication_frequency_risk(material.prescriptions))
     review = review_material(evidence, diagnoses, candidates, direct["admission_dx"][0], end, warnings)
     if any(row["differs"] for row in candidates):
         # 来源冲突时保留首选值，允许医生在对照区裁决。最终必须确认核对任务。
@@ -488,6 +534,7 @@ def prepare(material: Material) -> Draft:
             post_d1_docs.append((day, _norm_leak_text(body)))
     post_d1_docs.sort(key=lambda pair: pair[0])
     has_in_stay_pathology_dx = _detect_in_stay_pathology_dx(evidence.get("dated_docs", ()))
+    has_pathology_submission = _detect_pathology_submission(evidence.get("dated_docs", ()), meta["oncology"])
     _, _, staff_names = collect_discharge_identities(material)
     draft = Draft(
         meta,
@@ -497,6 +544,7 @@ def prepare(material: Material) -> Draft:
         d1_corpus="\n".join(d1_parts),
         post_d1_docs=post_d1_docs,
         has_in_stay_pathology_dx=has_in_stay_pathology_dx,
+        has_pathology_submission=has_pathology_submission,
         staff_names=staff_names,
     )
     # 绑定所有实际参与起草、自检和审核的有效在窗非目标文书、结构化列与处方/诊断来源，

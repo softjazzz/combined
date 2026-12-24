@@ -418,6 +418,10 @@ def _build_advice_candidate_units(
             if len(merged_clauses) >= 2:
                 for c in merged_clauses:
                     _add(c)
+                # 允许非条件并列肯定句按相邻连续子句合法组合（如“注意休息，低脂饮食”），仍严格限定于同一原句内。
+                for start_i in range(len(merged_clauses)):
+                    for end_i in range(start_i + 2, len(merged_clauses) + 1):
+                        _add("，".join(merged_clauses[start_i:end_i]))
     return units
 
 
