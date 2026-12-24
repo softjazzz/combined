@@ -8,9 +8,7 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Mapping
-from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import Depends, HTTPException
@@ -104,25 +102,10 @@ def require_non_demo_mutation(
     return _guard
 
 
-def _is_business_agent_access_file_configured() -> bool:
-    configured = str(os.getenv("MEDQC_AGENT_ACCESS_FILE") or "").strip()
-    if not configured:
-        return False
-    path = Path(configured)
-    if not path.is_absolute():
-        path = Path(__file__).resolve().parents[2] / path
-    try:
-        return path.is_file()
-    except OSError:
-        return False
-
-
-def _is_business_agent_runtime_configured() -> bool:
-    return bool(str(os.getenv("MEDQC_AGENT_RUNTIME_KEY") or "").strip())
-
-
 def build_demo_capabilities(current_user: Optional[Mapping[str, Any]]) -> dict[str, bool]:
     """服务端生成的只读能力视图，供前端对齐展示边界（最终授权始终由后端接口裁决）。"""
+    from ..services.mdt_material import access as mdt_access
+
     roles = extract_normalized_roles(current_user)
     is_demo = is_demo_principal(current_user)
     full_demo = is_demo_business_full_access(current_user)
@@ -148,7 +131,5 @@ def build_demo_capabilities(current_user: Optional[Mapping[str, Any]]) -> dict[s
         "can_use_custom_qc_demo": can_custom_qc,
         "can_view_sync_and_system_readonly": can_sync_readonly,
         "production_mutations_blocked": mutations_blocked,
-        "business_agent_configured": _is_business_agent_access_file_configured(),
-        "business_agent_runtime_configured": _is_business_agent_runtime_configured(),
-        "mdt_prepare_enabled": os.getenv("MEDQC_MDT_PREPARE_ENABLED") == "1",
+        "mdt_prepare_enabled": mdt_access.enabled(),
     }

@@ -61,20 +61,31 @@ def resolve_demo_mdt_scope(user: Mapping[str, Any]) -> DemoMdtCaseScope | None:
     )
 
 
+_EXPLICIT_DISABLED_VALUES = frozenset({"0", "false", "no", "off", "disabled"})
+
+
+def _is_explicitly_disabled(env_name: str) -> bool:
+    raw = os.getenv(env_name)
+    return raw is not None and raw.strip().lower() in _EXPLICIT_DISABLED_VALUES
+
+
 def enabled() -> bool:
-    return os.getenv("MEDQC_MDT_PREPARE_ENABLED") == "1"
+    """MDT 随正式业务授权与账号权限默认开放；仅在显式配置禁用值时关闭。"""
+    return not _is_explicitly_disabled("MEDQC_MDT_ENABLED") and not _is_explicitly_disabled(
+        "MEDQC_MDT_PREPARE_ENABLED"
+    )
 
 
 def generation_enabled() -> bool:
-    return enabled() and os.getenv("MEDQC_MDT_GENERATION_ENABLED") == "1"
+    return enabled() and not _is_explicitly_disabled("MEDQC_MDT_GENERATION_ENABLED")
 
 
 def review_enabled() -> bool:
-    return generation_enabled() and os.getenv("MEDQC_MDT_REVIEW_ENABLED") == "1"
+    return generation_enabled() and not _is_explicitly_disabled("MEDQC_MDT_REVIEW_ENABLED")
 
 
 def export_enabled() -> bool:
-    return review_enabled() and os.getenv("MEDQC_MDT_EXPORT_ENABLED") == "1"
+    return review_enabled() and not _is_explicitly_disabled("MEDQC_MDT_EXPORT_ENABLED")
 
 
 def _unique_sites(pairs):
@@ -85,9 +96,16 @@ def _unique_sites(pairs):
 
 
 def history_only(scope) -> bool:
-    """灰度范围只认持久账号的授权机构和科室。没有明确放行时保留历史只读。"""
+    """默认不再要求额外灰度配置（由产品授权、账号角色与机构范围统一控制）。
+    若现场显式配置了 MEDQC_MDT_ROLLOUT（如 "{}" 或院科白名单），继续保留其严格禁用/只读语义。
+    """
+    if not scope:
+        return True
+    raw_policy = os.getenv("MEDQC_MDT_ROLLOUT")
+    if raw_policy is None or not raw_policy.strip():
+        return False
     try:
-        policy = os.getenv("MEDQC_MDT_ROLLOUT", "{}")
+        policy = raw_policy.strip()
         if policy.startswith("@"):
             # API 和独立 worker 可挂载同一份只读配置。逐次读取，故障时不能复用旧的放行结果。
             path = Path(policy[1:])
@@ -97,7 +115,7 @@ def history_only(scope) -> bool:
         sites = json.loads(policy, object_pairs_hook=_unique_sites)
     except (OSError, ValueError, RecursionError):
         return True
-    if not isinstance(sites, dict) or not scope:
+    if not isinstance(sites, dict):
         return True
     for site, departments in sites.items():
         if (
@@ -129,12 +147,13 @@ def require_active(scope) -> None:
 
 def reauthorize(actor_id, case, *, director=False, history_read=False):
     """慢操作之后用持久授权重查，不能沿用请求开始时的账号范围。"""
-    from ..auth_store import resolve_auth_store_user_by_subject
     from ..doctor_case_scope import DepartmentCaseScope, resolve_case_access_scope
 
     scope = resolve_case_access_scope(actor_id, clinical_author_only=True)
     if scope is None:
-        user = resolve_auth_store_user_by_subject(actor_id)
+        from ..auth_store import resolve_user_by_subject
+
+        user = resolve_user_by_subject(actor_id)
         if user is not None and is_demo_business_full_access(user):
             scope = resolve_demo_mdt_scope(user)
     if scope is None or (

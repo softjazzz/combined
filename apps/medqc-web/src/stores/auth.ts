@@ -15,8 +15,6 @@ export interface DemoCapabilities {
   can_use_custom_qc_demo: boolean
   can_view_sync_and_system_readonly: boolean
   production_mutations_blocked: boolean
-  business_agent_configured: boolean
-  business_agent_runtime_configured: boolean
   mdt_prepare_enabled: boolean
 }
 

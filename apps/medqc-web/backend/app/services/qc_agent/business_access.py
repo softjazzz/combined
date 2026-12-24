@@ -100,70 +100,15 @@ class BusinessAccess:
         }
 
 
-def _resolve_access_file_path(configured: str) -> Path:
-    path = Path(configured)
-    if not path.is_absolute():
-        path = Path(__file__).resolve().parents[3] / path
-    return path
-
-
-def business_access_status() -> dict[str, object]:
-    """只读配置状态探测，不返回敏感路径或凭据，不绕过任何授权校验。"""
-    configured = str(os.getenv("MEDQC_AGENT_ACCESS_FILE") or "").strip()
-    runtime_configured = bool(str(os.getenv("MEDQC_AGENT_RUNTIME_KEY") or "").strip())
-    if not configured:
-        return {
-            "configured": False,
-            "reason": "access_file_not_configured",
-            "runtime_configured": runtime_configured,
-        }
-    path = _resolve_access_file_path(configured)
-    try:
-        AccessFile.model_validate(json.loads(path.read_text(encoding="utf-8")))
-    except OSError:
-        return {
-            "configured": False,
-            "reason": "access_file_unreadable",
-            "runtime_configured": runtime_configured,
-        }
-    except (ValueError, ValidationError):
-        return {
-            "configured": False,
-            "reason": "access_file_invalid",
-            "runtime_configured": runtime_configured,
-        }
-    return {
-        "configured": True,
-        "reason": "ok",
-        "runtime_configured": runtime_configured,
-    }
-
-
 def get_business_access() -> BusinessAccess:
     # 不缓存授权文件：撤销后下一次恢复、查询和引用读取立即重新校验。
-    configured = str(os.getenv("MEDQC_AGENT_ACCESS_FILE") or "").strip()
-    if not configured:
-        raise HTTPException(
-            503,
-            "业务助手授权范围尚未配置（需在现场配置 MEDQC_AGENT_ACCESS_FILE 授权文件）",
-        )
-    path = _resolve_access_file_path(configured)
+    configured = os.getenv("MEDQC_AGENT_ACCESS_FILE", "")
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except OSError as exc:
-        raise HTTPException(
-            503,
-            "业务助手授权文件缺失或不可读，请核对 MEDQC_AGENT_ACCESS_FILE 部署配置",
-        ) from exc
-    except ValueError as exc:
-        raise HTTPException(
-            503,
-            "业务助手授权文件 JSON 格式无效，请核对 MEDQC_AGENT_ACCESS_FILE 配置内容",
-        ) from exc
-    try:
-        return BusinessAccess(raw)
-    except ValidationError as exc:
-        raise HTTPException(
-            503,
-            "业务助手授权范围配置无效（禁止使用通配符 * 或缺失必要字段）",
-        ) from exc
+        if not configured:
+            raise ValueError("missing_access_file")
+        path = Path(configured)
+        if not path.is_absolute():
+            path = Path(__file__).resolve().parents[3] / path
+        return BusinessAccess(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError, ValidationError) as exc:
+        raise HTTPException(503, "业务助手授权范围尚未配置或配置无效") from exc

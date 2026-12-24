@@ -160,7 +160,7 @@ def test_department_director_and_input_contract(prepared, monkeypatch):
     assert get(params={**CASE, "job_id": "incompatible"}).status_code == 422
     assert get(params={**CASE, "source_id": "unknown"}).status_code == 422
     assert get(params={**CASE, "cutoff_time": "2026-04-01"}).status_code == 422
-    monkeypatch.delenv("MEDQC_MDT_PREPARE_ENABLED")
+    monkeypatch.setenv("MEDQC_MDT_PREPARE_ENABLED", "0")
     assert get().status_code == 404
     assert not calls
 
@@ -192,7 +192,7 @@ def test_skeleton_advertises_only_enabled_clinicians(prepared, monkeypatch):
 
     assert advertised("doctor-a") and advertised("dept-dir")
     assert not advertised("admin-u") and not advertised("dept-qc")
-    monkeypatch.delenv("MEDQC_MDT_PREPARE_ENABLED")
+    monkeypatch.setenv("MEDQC_MDT_PREPARE_ENABLED", "0")
     assert not advertised("doctor-a")
 
 

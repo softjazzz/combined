@@ -140,7 +140,6 @@ def create_app() -> FastAPI:
     logger.info("LLM diagnostics at startup: %s", settings.llm_diagnostics())
 
     from .services.clinical_sources import bind_request
-    from .services.mdt_material.access import enabled as mdt_prepare_enabled
     app = FastAPI(
         title="医疗质控系统API",
         description="模块化后端应用（重构入口）",
@@ -377,9 +376,8 @@ def create_app() -> FastAPI:
     app.include_router(clinical_completeness_router.router)
     # 患者全病程 30 秒诊疗全景时间轴
     app.include_router(patient_panorama_router.router)
-    if mdt_prepare_enabled():
-        from .routers import mdt_materials
-        app.include_router(mdt_materials.router)
+    from .routers import mdt_materials
+    app.include_router(mdt_materials.router)
     app.include_router(discharge_records.router)
     # 事前自动模拟入组
     app.include_router(pre_grouping_router.router)
@@ -442,8 +440,11 @@ def create_app() -> FastAPI:
             app.state.startup_mode = "normal"
             logger.info("服务器必要结构只读校验通过；启动预热和后台恢复已关闭")
             from .services.daily_qc.runner import start as start_daily_qc
+            from .services.mdt_material.runner import start as start_mdt_worker
 
             start_daily_qc(app)
+            app.state.mdt_worker_managed = True
+            start_mdt_worker(app)
             return
 
         try:
@@ -489,8 +490,11 @@ def create_app() -> FastAPI:
                 raise
 
         from .services.daily_qc.runner import start as start_daily_qc
+        from .services.mdt_material.runner import start as start_mdt_worker
 
         start_daily_qc(app)
+        app.state.mdt_worker_managed = True
+        start_mdt_worker(app)
 
     @app.on_event("shutdown")
     async def shutdown_event():
@@ -502,7 +506,9 @@ def create_app() -> FastAPI:
             logger.warning("停止 SC 规则来源巡检任务失败", exc_info=True)
         finally:
             from .services.daily_qc.runner import stop as stop_daily_qc
+            from .services.mdt_material.runner import stop as stop_mdt_worker
 
+            await stop_mdt_worker(app)
             await stop_daily_qc(app)
             close_shared_http_resources()
 

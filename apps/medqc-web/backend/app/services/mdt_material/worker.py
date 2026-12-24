@@ -15,8 +15,9 @@ from .. import clinical_sources, doctor_case_scope
 from ..case_material_snapshot import source_binding
 from ..clinical_source_contract import KEYS
 from ..detached_task_runner import submit_detached_task
+from ..product_activation import ProductActivationError, get_product_activation_service
 from . import context
-from .access import generation_enabled, reauthorize
+from .access import DemoMdtCaseScope, generation_enabled, reauthorize
 from .draft import DraftError
 from .extraction import Budget, ExtractionFailed, extract_facts
 from .jobs import JobQueue, Lease
@@ -43,9 +44,19 @@ def _selection(lease: Lease, case: dict):
 def _authorize(lease: Lease, case: dict):
     if not generation_enabled():
         raise PermissionError
+    try:
+        get_product_activation_service().enforce()
+    except ProductActivationError:
+        raise PermissionError from None
     if source_binding(tuple(case[k] for k in KEYS)) != lease.binding:
         raise HTTPException(409, "mdt_source_changed")
     scope = reauthorize(lease.actor_id, case)
+    if isinstance(scope, DemoMdtCaseScope):
+        actor = dict(scope.actor)
+        actor["id"] = lease.actor_id
+        if not actor.get("roles"):
+            actor["roles"] = ["admin"]
+        return actor
     role = "dept_director" if isinstance(scope, doctor_case_scope.DepartmentCaseScope) else "doctor"
     return {"id": lease.actor_id, "roles": [role]}
 

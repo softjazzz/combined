@@ -63,7 +63,7 @@ def environment(prepared, pg, monkeypatch):  # noqa: F811
     # 审核用例复用同一病例。隔离用例之间的进程缓存，保留同一用例内的命中行为。
     monkeypatch.setattr(extraction, "FACT_CACHE", MemoryCache(capacity=32, ttl=600))
     monkeypatch.setattr(suggestions, "SUGGESTION_CACHE", MemoryCache(capacity=32, ttl=600))
-    monkeypatch.delenv("MEDQC_MDT_REVIEW_ENABLED", raising=False)
+    monkeypatch.setenv("MEDQC_MDT_REVIEW_ENABLED", "0")
     monkeypatch.setenv("MEDQC_MDT_GENERATION_ENABLED", "1")
     monkeypatch.setenv("MEDQC_MDT_ROLLOUT", '{"H-A":["内科"]}')
     monkeypatch.setenv("MEDQC_CLINICAL_SOURCE_MODE", "legacy_compat")
@@ -117,7 +117,7 @@ def test_protected_contract_and_no_external_work_until_confirmed(environment, mo
     assert post({}, {**CASE, "job_id": "old"}).status_code == 422
     for url in [ROOT, ROOT + "/jobs/J", ROOT + "/M"]:
         assert client.get(url, params={**CASE, "institute_id": "other"}).status_code == 403
-    monkeypatch.delenv("MEDQC_MDT_GENERATION_ENABLED")
+    monkeypatch.setenv("MEDQC_MDT_GENERATION_ENABLED", "0")
     assert post({}).status_code == 404
     for suffix in ("", "/jobs/J", "/M", "/jobs/bad.id", "/" + "a" * 129):
         assert client.get(ROOT + suffix, params=CASE).status_code == 404

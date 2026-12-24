@@ -209,6 +209,8 @@ async def _get_llm_health_cached(supabase) -> bool:
 @router.get("/health")
 async def health(request: Request):
     """健康检查接口"""
+    from ..services.mdt_material.runner import status_snapshot as mdt_worker_status
+
     settings = get_settings()
     supabase = get_supabase()
     supabase_ok = supabase is not None
@@ -224,6 +226,7 @@ async def health(request: Request):
                 "supabase": supabase_ok,
                 "llm": llm_ok,
             },
+            "mdt_worker": mdt_worker_status(request.app),
             "llm_config": settings.llm_diagnostics(),
             "env": settings.ENV,
         },

@@ -13,8 +13,8 @@
 10. 非法批量质控参数拒绝（record_ids、重复 record_refs、空坐标、acceptance_only、场景未知、today_inpatient 均 422）
 11. 演示草稿与真实医生草稿严格隔离（actor_id 独立主键 + 非电子签名）
 12. 七状态完整展示及统计（S01-S07 全保留，不向演示账号隐藏 S04-S07）
-13. AI 业务助手合法授权及缺失/非法授权场景（503/403/200）
-14. MDT 开关启用及关闭、灰度配置缺失及命中场景（404/403/200）
+13. MDT 默认随正式授权开通（零手工配置）、显式禁用安全语义、产品授权 423 保护与嵌入式后台消费器自动执行
+14. MDT 演示账号机构隔离、非演示管理员仍拒绝、演示审核非正式电子签名声明与隔离导出
 15. 现场五项报错（403/422/503）及“机构号”桥接验证
 16. 产品授权失效时不得绕过授权（423 Locked）
 17. 演示账号破坏性生产写操作保护（改密/账号维护/激活/正式规则发布/同步配置写/系统配置写均 403）
@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -62,9 +63,10 @@ from app.routers import (
 from app.services import clinical_sources as clinical_sources_service
 from app.services.discharge_record_gen import draft_store
 from app.services.doctor_case_scope import DoctorCaseScope, enforce_doctor_case_access
-from app.services.mdt_material import access as mdt_access
+from app.services.mdt_material import access as mdt_access, runner as mdt_runner, worker as mdt_worker
+from app.services.mdt_material.export_service import review_declaration
 from app.services.medical_records.detail_service import ResolvedInstituteScope
-from app.services.qc_agent.business_access import business_access_status, get_business_access
+from app.services.product_activation import ProductActivationError
 from app.services.qc_workspace.result_role_projection import (
     is_restricted_demo_account,
     is_restricted_result_viewer,
@@ -252,8 +254,15 @@ def test_forged_demo_flag_on_normal_doctor_does_not_grant_full_access():
 
 
 def test_auth_me_payload_includes_server_computed_demo_capabilities(monkeypatch):
-    monkeypatch.delenv("MEDQC_AGENT_ACCESS_FILE", raising=False)
-    monkeypatch.delenv("MEDQC_MDT_PREPARE_ENABLED", raising=False)
+    for var in (
+        "MEDQC_MDT_ENABLED",
+        "MEDQC_MDT_PREPARE_ENABLED",
+        "MEDQC_MDT_GENERATION_ENABLED",
+        "MEDQC_MDT_REVIEW_ENABLED",
+        "MEDQC_MDT_EXPORT_ENABLED",
+        "MEDQC_MDT_ROLLOUT",
+    ):
+        monkeypatch.delenv(var, raising=False)
     full_user = {
         **DEMO_ADMIN,
         "avatar": "",
@@ -273,8 +282,12 @@ def test_auth_me_payload_includes_server_computed_demo_capabilities(monkeypatch)
     assert caps["can_use_custom_qc_demo"] is True
     assert caps["can_view_sync_and_system_readonly"] is True
     assert caps["production_mutations_blocked"] is True
-    assert caps["business_agent_configured"] is False
-    assert caps["mdt_prepare_enabled"] is False
+    assert "business_agent_configured" not in caps
+    assert "business_agent_runtime_configured" not in caps
+    assert caps["mdt_prepare_enabled"] is True
+
+    monkeypatch.setenv("MEDQC_MDT_ENABLED", "0")
+    assert auth_router._user_payload(full_user)["demo_capabilities"]["mdt_prepare_enabled"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -478,94 +491,51 @@ def test_discharge_prepare_and_draft_session_demo_allowed_and_isolated_from_real
 
 
 # ---------------------------------------------------------------------------
-# 13: AI 业务助手 503 / 403 / 200（绝不伪造授权或开放通配符）
-# ---------------------------------------------------------------------------
-
-
-def test_business_agent_access_503_403_and_200(monkeypatch, tmp_path):
-    # 1) 缺失配置 -> 503
-    monkeypatch.delenv("MEDQC_AGENT_ACCESS_FILE", raising=False)
-    status_missing = business_access_status()
-    assert status_missing["configured"] is False
-    assert status_missing["reason"] == "access_file_not_configured"
-    with pytest.raises(HTTPException) as exc_503:
-        get_business_access()
-    assert exc_503.value.status_code == 503
-    assert "MEDQC_AGENT_ACCESS_FILE" in str(exc_503.value.detail)
-
-    # 2) 包含非法通配符 * -> 503
-    wildcard_file = tmp_path / "wildcard_access.json"
-    wildcard_file.write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "accounts": {
-                    "admin-001": {
-                        "doctor_cases": [{"institute_id": "*", "patient_id": "P1", "visit_id": "V1"}],
-                        "manager_scopes": [],
-                    }
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("MEDQC_AGENT_ACCESS_FILE", str(wildcard_file))
-    assert business_access_status()["reason"] == "access_file_invalid"
-    with pytest.raises(HTTPException) as exc_wc:
-        get_business_access()
-    assert exc_wc.value.status_code == 503
-
-    # 3) 合法授权文件：已授权演示账号 200，未授权账号 403
-    valid_file = tmp_path / "valid_access.json"
-    valid_file.write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "accounts": {
-                    "admin-001": {
-                        "doctor_cases": [{"institute_id": "机构号", "patient_id": "P-1", "visit_id": "V-1"}],
-                        "manager_scopes": [{"institute_id": "机构号", "department": "呼吸内科"}],
-                    }
-                },
-            },
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("MEDQC_AGENT_ACCESS_FILE", str(valid_file))
-    assert business_access_status()["configured"] is True
-    access = get_business_access()
-    scope = access.visible_scope(DEMO_ADMIN)
-    assert scope["doctor_case_count"] == 1
-    assert len(scope["manager_scopes"]) == 1
-
-    with pytest.raises(HTTPException) as exc_403:
-        access.visible_scope(REAL_DOCTOR)
-    assert exc_403.value.status_code == 403
-
-
-# ---------------------------------------------------------------------------
-# 14: MDT 开关启用/关闭、灰度配置、演示账号机构隔离、非演示管理员仍拒绝
+# 13 & 14: MDT 简化开关（零手工配置默认开通 + 显式禁用安全语义 + 产品授权 + 演示隔离 + 嵌入式 Worker）
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_mdt_flag_rollout_and_role_isolation(monkeypatch):
+    for var in (
+        "MEDQC_MDT_ENABLED",
+        "MEDQC_MDT_PREPARE_ENABLED",
+        "MEDQC_MDT_GENERATION_ENABLED",
+        "MEDQC_MDT_REVIEW_ENABLED",
+        "MEDQC_MDT_EXPORT_ENABLED",
+        "MEDQC_MDT_ROLLOUT",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
     req = _make_request(
         "/api/v1/mdt-materials/prepare",
         "GET",
         "institute_id=%E6%9C%BA%E6%9E%84%E5%8F%B7&patient_id=P-1&visit_id=V-1",
     )
 
-    # 1) MEDQC_MDT_PREPARE_ENABLED 未启用 -> 404
-    monkeypatch.delenv("MEDQC_MDT_PREPARE_ENABLED", raising=False)
+    # 1) 客户无新增任何 MEDQC_MDT_* 手工配置 -> 默认随正式授权开通
+    assert mdt_access.enabled() is True
+    assert mdt_access.generation_enabled() is True
+    assert mdt_access.review_enabled() is True
+    assert mdt_access.export_enabled() is True
+    mdt_access.require_open_route(req)
+
+    # 2) 保留显式禁用配置的安全语义（MEDQC_MDT_ENABLED=0 或旧分项开关=0 -> 404）
+    monkeypatch.setenv("MEDQC_MDT_ENABLED", "0")
+    assert mdt_access.enabled() is False
+    assert mdt_access.generation_enabled() is False
     with pytest.raises(HTTPException) as exc_off:
         mdt_access.require_open_route(req)
     assert exc_off.value.status_code == 404
+    monkeypatch.delenv("MEDQC_MDT_ENABLED", raising=False)
 
-    # 2) 开启开关，但正式非演示管理员仍拒绝 403
-    monkeypatch.setenv("MEDQC_MDT_PREPARE_ENABLED", "1")
-    monkeypatch.setenv("MEDQC_MDT_GENERATION_ENABLED", "1")
+    monkeypatch.setenv("MEDQC_MDT_PREPARE_ENABLED", "0")
+    with pytest.raises(HTTPException) as exc_legacy_off:
+        mdt_access.require_open_route(req)
+    assert exc_legacy_off.value.status_code == 404
+    monkeypatch.delenv("MEDQC_MDT_PREPARE_ENABLED", raising=False)
+
+    # 3) 正式非演示管理员仍拒绝 403，不得扩大权限
     monkeypatch.setattr(
         "app.services.medical_records.detail_service.inspect_institute_scope",
         lambda _u: ResolvedInstituteScope(kind="institute", institute_id="泸县人民医院"),
@@ -580,7 +550,7 @@ async def test_mdt_flag_rollout_and_role_isolation(monkeypatch):
         await enforce_doctor_case_access(req, REAL_ADMIN)
     assert exc_real_admin.value.status_code == 403
 
-    # 3) 演示全业务账号：获得机构隔离 DemoMdtCaseScope
+    # 4) 演示全业务账号：无须额外配置 MEDQC_MDT_ROLLOUT 即可在授权机构内使用，跨院区仍 403
     demo_req = _make_request(
         "/api/v1/mdt-materials/prepare",
         "GET",
@@ -589,18 +559,17 @@ async def test_mdt_flag_rollout_and_role_isolation(monkeypatch):
     await enforce_doctor_case_access(demo_req, DEMO_ADMIN)
     demo_scope = demo_req.state.case_access_scope
     assert isinstance(demo_scope, mdt_access.DemoMdtCaseScope)
-
-    # 未配置 MEDQC_MDT_ROLLOUT -> fail-closed history_only=True
-    monkeypatch.delenv("MEDQC_MDT_ROLLOUT", raising=False)
-    assert mdt_access.history_only(demo_scope) is True
-
-    # 配置合法 MEDQC_MDT_ROLLOUT -> 放行本院区且跨院区仍 403
-    monkeypatch.setenv("MEDQC_MDT_ROLLOUT", json.dumps({"泸县人民医院": ["*"]}, ensure_ascii=False))
     assert mdt_access.history_only(demo_scope) is False
+
     roles = mdt_access.authorize(
         demo_req, DEMO_ADMIN, {"institute_id": "机构号", "patient_id": "P-1", "visit_id": "V-1"}
     )
     assert "admin" in roles
+
+    # 显式配置 MEDQC_MDT_ROLLOUT="{}" 时仍保留严格 history_only=True 安全语义
+    monkeypatch.setenv("MEDQC_MDT_ROLLOUT", "{}")
+    assert mdt_access.history_only(demo_scope) is True
+    monkeypatch.delenv("MEDQC_MDT_ROLLOUT", raising=False)
 
     cross_req = _make_request(
         "/api/v1/mdt-materials/prepare",
@@ -615,6 +584,88 @@ async def test_mdt_flag_rollout_and_role_isolation(monkeypatch):
             {"institute_id": "OTHER_HOSP", "patient_id": "P-1", "visit_id": "V-1"},
         )
     assert exc_cross_mdt.value.status_code == 403
+
+    # 5) 演示账号审核声明明确标注“非正式电子签名”
+    decl = review_declaration(
+        {
+            "status": "reviewed",
+            "signature": {"signer_role": "功能演示审核"},
+            "inputs_json": {"scene": "internal"},
+            "reviewed_by": DEMO_ADMIN["id"],
+        }
+    )
+    assert "非正式电子签名" in decl
+
+
+@pytest.mark.asyncio
+async def test_mdt_product_activation_and_embedded_worker_lifecycle(monkeypatch):
+    from app.routers import mdt_materials
+    from app.services.mdt_material.jobs import Lease
+
+    for var in ("MEDQC_MDT_ENABLED", "MEDQC_MDT_GENERATION_ENABLED", "MEDQC_MDT_EMBEDDED_WORKER_ENABLED"):
+        monkeypatch.delenv(var, raising=False)
+
+    # 1) MDT 路由绑定 require_product_activation，worker 也不可绕过产品授权
+    dep_calls = [getattr(d, "dependency", None) for d in mdt_materials.router.dependencies]
+    assert any(getattr(fn, "__name__", "") == "require_product_activation" for fn in dep_calls)
+
+    class _BlockedActivation:
+        def enforce(self):
+            raise ProductActivationError("产品尚未激活", code="missing")
+
+    monkeypatch.setattr(mdt_worker, "get_product_activation_service", lambda: _BlockedActivation())
+    lease = Lease("j1", "m1", DEMO_ADMIN["id"], "independent_cdm", "b1", "tok", {})
+    with pytest.raises(PermissionError):
+        mdt_worker._authorize(lease, {"institute_id": "机构号", "patient_id": "P-1", "visit_id": "V-1"})
+
+    # 2) 嵌入式 MDT Worker 默认启用，支持显式切换 external/disabled，且在模拟队列上自动领取执行
+    assert mdt_runner.embedded_worker_enabled() is True
+    monkeypatch.setenv("MEDQC_MDT_EMBEDDED_WORKER_ENABLED", "0")
+    assert mdt_runner.embedded_worker_enabled() is False
+    app_ext = SimpleNamespace(state=SimpleNamespace())
+    assert mdt_runner.start(app_ext) is False
+    assert mdt_runner.status_snapshot(app_ext)["mode"] == "external"
+    monkeypatch.delenv("MEDQC_MDT_EMBEDDED_WORKER_ENABLED", raising=False)
+
+    claimed_leases: list[Lease] = []
+    executed_leases: list[str] = []
+    done_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    class _FakeQueue:
+        def __init__(self, _repo, max_active=2):
+            self.max_active = max_active
+            self._given = False
+
+        def claim(self):
+            if not self._given:
+                self._given = True
+                claimed_leases.append(lease)
+                return lease
+            return None
+
+    async def _fake_run_lease(_queue, item):
+        executed_leases.append(item.job_id)
+        loop.call_soon_threadsafe(done_event.set)
+        return True
+
+    monkeypatch.setattr(mdt_runner, "_get_engine", lambda: SimpleNamespace(dialect=SimpleNamespace(name="postgresql")))
+    monkeypatch.setattr(mdt_runner, "_queue_schema_ready", lambda _eng: True)
+    monkeypatch.setattr(mdt_runner, "MaterialRepository", lambda _eng: SimpleNamespace(engine=_eng))
+    monkeypatch.setattr(mdt_runner, "JobQueue", _FakeQueue)
+    monkeypatch.setattr(mdt_runner, "run_lease", _fake_run_lease)
+    monkeypatch.setenv("MEDQC_MDT_WORKER_POLL_SECONDS", "0.2")
+
+    app_live = SimpleNamespace(state=SimpleNamespace(mdt_worker_managed=True))
+    assert mdt_runner.start(app_live) is True
+    await asyncio.wait_for(done_event.wait(), timeout=3.0)
+    snap = mdt_runner.status_snapshot(app_live)
+    assert snap["mode"] == "embedded"
+    assert snap["running"] is True
+    assert snap["claimed_total"] == 1
+    assert executed_leases == ["j1"]
+    await mdt_runner.stop(app_live)
+    assert mdt_runner.status_snapshot(app_live)["running"] is False
 
 
 # ---------------------------------------------------------------------------

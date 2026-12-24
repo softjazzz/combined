@@ -60,11 +60,6 @@ async function refreshAccess() {
   if (!hasEligibleBusinessAgentRole()) {
     return
   }
-  if (authStore?.user?.demo_capabilities?.business_agent_configured === false) {
-    authorized.value = false
-    visible.value = false
-    return
-  }
   try {
     const access = await businessAgentApi.access()
     if (seq !== requestSeq) return
