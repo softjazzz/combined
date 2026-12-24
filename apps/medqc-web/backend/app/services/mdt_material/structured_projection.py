@@ -20,7 +20,12 @@ from .snapshot import parse_time
 from .validation import clean_text
 
 _NUM_VALUE_RE = re.compile(r"^[<>≤≥]?\s*([-+]?\d+(?:\.\d+)?)$")
-_ABNORMAL_INDICATORS = frozenset({"H", "HH", "L", "LL", "↑", "↓", "偏高", "偏低", "高", "低", "阳性", "异常", "A", "+", "++", "+++"})
+# 与院方权威危急值字典（luxian_0609/course_quality/rules_008_009.py、extended_document_critical_value.py）保持一致，
+# 完整覆盖 PH/PL 危急高/危急低标志。
+_CRITICAL_INDICATORS = frozenset({"HH", "LL", "PH", "PL"})
+_ABNORMAL_INDICATORS = frozenset(
+    {"H", "HH", "PH", "L", "LL", "PL", "↑", "↓", "偏高", "偏低", "高", "低", "阳性", "异常", "A", "+", "++", "+++"}
+)
 _ABNORMAL_TEXT_RE = re.compile(r"阳性|弱阳性|\+{1,4}|检出|查见|异常|危急")
 _KEY_CLINICAL_METRIC_RE = re.compile(
     r"血红蛋白|HGB|Hb|白细胞|WBC|血小板|PLT|中性粒|NEUT|C反应蛋白|CRP|降钙素原|PCT|"
@@ -333,7 +338,7 @@ def build_lab_trend_cards(labs: list[dict], *, max_cards: int = 20) -> list[dict
         if not text:
             continue
         has_critical = any(
-            str(r.get("abnormal_indicator") or "").strip().upper() in {"HH", "LL"}
+            str(r.get("abnormal_indicator") or "").strip().upper() in _CRITICAL_INDICATORS
             or "危急" in str(r.get("abnormal_indicator") or "")
             or "危急" in str(r.get("value") or "")
             for r in deduped
@@ -428,7 +433,7 @@ def build_key_finding_cards(tables: dict, *, max_lab_cards: int = 20) -> tuple[l
 _CONSULT_DEPT_GENERIC = frozenset(
     {"贵科", "我科", "本科", "他科", "相关科", "多学科", "临床科", "各科", "全科", "该科", "本病区", "申请科", "邀请科"}
 )
-_CONSULT_DEPT_ATOM = r"[\u4e00-\u9fff]{2,12}(?:医学科|内科|外科|科|病区|中心|室)"
+_CONSULT_DEPT_ATOM = r"[\u4e00-\u9fff]{1,12}(?:医学科|内科|外科|科|病区|中心|室)"
 # 结构化标签行：仅认明确表示实际会诊科室的键值（排除“申请科室/邀请科室”）。
 _CONSULT_LABEL_FIELD_RE = re.compile(
     rf"(?:^|[\n。；;！!])\s*(?:实际)?会诊科室\s*[:：]\s*({_CONSULT_DEPT_ATOM})(?=$|[\n\s，,。；;！!）)])"
@@ -436,9 +441,13 @@ _CONSULT_LABEL_FIELD_RE = re.compile(
 # 文书抬头/标题级实际出具会诊归属：必须位于文书或独立句首，且紧跟“会诊记录/会诊查房/会诊意见”并到达句末或冒号。
 # 严格排除正文转述（“会诊意见：...”之后不再扫描抬头）与单纯邀请（“请/拟请XX会诊”不含实际会诊医师查房记录）。
 _CONSULT_AUTHOR_RECORD_RE = re.compile(
-    rf"(?:^|[\n。；;！!])\s*({_CONSULT_DEPT_ATOM})"
-    rf"(?:[\u4e00-\u9fff]{{0,6}}?(?:副主任医师|主任医师|主治医师|住院医师|医师))?"
-    rf"会诊(?:记录|查房|意见)(?=\s*[:：]|$)"
+    rf"(?:^|[\n。；;！!\[【])\s*({_CONSULT_DEPT_ATOM})"
+    rf"(?:会诊)?(?:[\u4e00-\u9fff]{{0,6}}?(?:副主任医师|主任医师|主治医师|住院医师|医师))?"
+    rf"[\]】]?\s*会诊(?:后指示|记录|查房|意见|建议)?(?=\s*[:：]|$)"
+)
+# 院端常见正式会诊记录内含的“请<科室>会诊协助诊治...会诊意见：”抬头，仅当同文书确含正式会诊意见标题时才采信。
+_CONSULT_SAME_DOC_INVITE_DEPT_RE = re.compile(
+    rf"(?:故|遂|急|先|现|特)?请({_CONSULT_DEPT_ATOM})会诊(?:协助诊治|协诊)?"
 )
 # 院端模板“请<科室><医师姓名><职称>会诊查房/会诊意见[:：]”属实际已执行的会诊记录抬头（必须具备具体医师职称与冒号），
 # 而纯“请呼吸内科会诊”或正文内“拟请呼吸内科会诊”不满足该结构，绝不被误认为实际会诊科室。
@@ -502,6 +511,12 @@ def _extract_header_consult_depts(doc: dict) -> list[str]:
             for m in pat.finditer(text):
                 _add(m.group(1))
 
+    # 2.1 若同一份会诊文书确实包含正式会诊意见/指示标题，且抬头仍未命中科室，允许读取其抬头区“请<科室>会诊协助诊治”中的受邀科室；
+    #     无正式会诊意见标题的纯申请单绝不采信，避免把申请科/拟请他科误标为已回复科室。
+    if not found and _CONSULT_OFFICIAL_HEADING_RE.search(content):
+        for m in _CONSULT_SAME_DOC_INVITE_DEPT_RE.finditer(header_slice):
+            _add(m.group(1))
+
     # 3. 若全文末尾存在独立签署行（仅末行 <= 60 字），纳入核验。
     tail_line = content.strip().rsplit("\n", 1)[-1].strip() if "\n" in content.strip() else ""
     if tail_line and len(tail_line) <= 60:
@@ -562,7 +577,13 @@ _CONSULT_BARE_HEADER_RE = re.compile(
     r"^(?:请)?[\u4e00-\u9fff]{2,18}(?:主任医师|副主任医师|主治医师|住院医师)(?:会诊查房|会诊|查房)?$"
 )
 _CONSULT_OFFICIAL_HEADING_RE = re.compile(
-    r"(?:会诊(?:医师|医生)?(?:意见|建议|结论)|会诊查房|目前我科(?:意见|建议)|我科(?:会诊)?(?:意见|建议))\s*[:：]"
+    r"(?:"
+    r"会诊(?:医师|医生)?(?:意见|建议|结论|后指示)"
+    r"|会诊查房"
+    r"|目前我科(?:意见|建议)"
+    r"|我科(?:会诊)?(?:意见|建议)"
+    r"|(?:副主任医师|主任医师|主治医师|住院医师|医师)[\]】]?会诊(?:后指示|意见|建议|查房)?"
+    r")\s*[:：]"
 )
 _CONSULT_STUB_STRIP_RE = re.compile(r"(?:患者|医生签名|医师签名|签名|[:：\s])+")
 _CONSULT_OPINION_STOP_RE = re.compile(
@@ -699,7 +720,7 @@ def build_prior_consult_cards(
             date_part = item["time"][:10] if item["time"] else ""
             dept = "" if item["department"] == "未注明科室" else item["department"]
             prefix_label = f"{dept}会诊意见：" if dept else "会诊意见："
-            opinion_text = _trim_exam_conclusion(item["opinion"], max_len=500)
+            opinion_text = _trim_exam_conclusion(item["opinion"], max_len=900)
             labeled = f"{prefix_label}{opinion_text}" if not opinion_text.startswith(prefix_label) else opinion_text
             text = f"{date_part} {labeled}".strip() if date_part else labeled
             cards.append(

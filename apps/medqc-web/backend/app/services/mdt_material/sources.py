@@ -88,6 +88,7 @@ _REPORT_TIMES = ("report_time", "report_datetime")
 _REPORT_EDITS = ("review_datetime", "submit_datetime", "last_modified_datetime", "available_at")
 _REPORT_STATUS = ("report_status", "document_status", "documentstatus")
 _REPORT = (*_REPORT_TIMES, *_REPORT_EDITS, *_REPORT_STATUS, "document_id")
+_ACTIVE_ORDER_STATUSES = frozenset({"执行", "已执行", "在执行", "执行中", "进行中", "在用", "active"})
 _STOPS = ("stop_datetime", "stop_time", "order_stop_datetime", "end_datetime", "planned_end_datetime")
 _FIELDS = {
     _REG: (
@@ -173,6 +174,7 @@ _FIELDS = {
         "prescribed_datetime",
         "planned_start_datetime",
         "start_time",
+        "carried_datetime",
         *_STOPS,
         "available_at",
         "last_modified_datetime",
@@ -667,6 +669,9 @@ def _order(row, cutoff):
     planned_end = parse_time(row.get("planned_end_datetime"))
     if planned_end is not None and planned_end < cutoff:
         return None
+    carried_at = parse_time(row.get("carried_datetime"))
+    carried_before_cutoff = carried_at is not None and opened <= carried_at < cutoff
+    order_confirmed_active = bool(carried_before_cutoff or status.lower() in _ACTIVE_ORDER_STATUSES or status in _ACTIVE_ORDER_STATUSES)
     return {
         "record_id": _value(row, "order_id"),
         "source_table": _ORDER,
@@ -678,6 +683,7 @@ def _order(row, cutoff):
         "unit": _value(row, "single_dose_unit"),
         "frequency": _value(row, "drug_frequency"),
         "route": _value(row, "drug_apply_method"),
+        "order_confirmed_active": order_confirmed_active,
     }
 
 
@@ -760,7 +766,7 @@ def _extract_structured_diagnoses(
             is_main = main_raw in {"是", "1", "true", "y", "yes", "主诊断", "主要诊断"}
             parts = [p.strip() for p in _DIAG_MULTI_SPLIT.split(raw_name) if p.strip()]
             for part in parts:
-                clean_name = _DIAG_LEADING_NUM.sub("", part).strip().rstrip("；;。")
+                clean_name = _DIAG_LEADING_NUM.sub("", part).strip().lstrip(".。、，,;；:： ").rstrip("；;。")
                 if len(clean_name) < 2:
                     continue
                 dedup_key = (diag_type, diag_source, "".join(clean_name.split()).lower())
@@ -821,9 +827,9 @@ def load_sources(
             if key not in latest or _sort_key(item) > _sort_key(latest[key]):
                 latest[key] = item
     orders = sorted(latest.values(), key=_sort_key)
-    # 仅依据截点前合法可见的同类长期医嘱停嘱证据（prescribed_datetime < cutoff 且 stopped_at < cutoff）
-    # 判断长期医嘱停嘱同步是否可用；严禁扫描截点后记录或借临时医嘱停嘱推断长期医嘱为 active。
-    order_stop_info_available = (not orders) or bool(stopped)
+    # 严禁根据无关药物存在停嘱记录跨药物提升其他“新开/无执行证据”医嘱为在用（active）；
+    # 每条医嘱状态只由其自身结构化执行/在用证据决定。
+    order_stop_info_available = (not orders) or all(bool(item.get("order_confirmed_active")) for item in orders)
     diagnoses = _extract_structured_diagnoses(
         tables,
         cutoff_time=cutoff_time,

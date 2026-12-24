@@ -112,7 +112,7 @@ def _mentions(pattern, text, *, history):
 def _candidate(rule, records, orders, stopped, snapshot, availability, *, order_stop_info_available: bool = True):
     drug_rx, problem_rx = _PATTERNS[rule.key]
     cutoff = snapshot.cutoff_time
-    ids, problems, mentions, active, ended = [], set(), {}, set(), {}
+    ids, problems, mentions, active_confirmed, active_unconfirmed, ended = [], set(), {}, set(), set(), {}
     planned = recent = done = False
     for source_id, when, text in records:
         for name, _ in _mentions(drug_rx, text, history=True):
@@ -138,7 +138,14 @@ def _candidate(rule, records, orders, stopped, snapshot, availability, *, order_
                 if is_stopped:
                     ended[drug] = max(when, ended.get(drug, when))
                 else:
-                    active.add(drug)
+                    if "order_confirmed_active" in row:
+                        is_row_active = bool(row["order_confirmed_active"])
+                    else:
+                        is_row_active = bool(order_stop_info_available)
+                    if is_row_active:
+                        active_confirmed.add(drug)
+                    else:
+                        active_unconfirmed.add(drug)
                 mentions[drug] = max(when, mentions.get(drug, when))
                 ids.append(row["record_id"])
     if not mentions:
@@ -146,8 +153,10 @@ def _candidate(rule, records, orders, stopped, snapshot, availability, *, order_
     timeline = []
     for name, when in sorted(mentions.items()):
         status = "unknown"
-        if name in active:
-            status = "active" if order_stop_info_available else "prescribed_unconfirmed"
+        if name in active_confirmed:
+            status = "active"
+        elif name in active_unconfirmed:
+            status = "prescribed_unconfirmed"
         elif name in ended and availability != "missing" and when <= ended[name]:
             # 停药后又出现药名可能为重新使用，不能据旧停嘱断定仍处于停用状态。
             status = "stopped"
