@@ -501,6 +501,10 @@ class VersionedPublishService:
                             if receipt and receipt[2] == activation and receipt[0] >= generation:
                                 recovered += 1
                             else:
+                                if spec.name == "web.consultation_record":
+                                    from medqc_ingest.clinical_consult import guard_cache
+
+                                    guard_cache(c, projected)
                                 allow_write = daily_guard is None or daily_guard.cache_before_write(
                                     c,
                                     audit._settings,
