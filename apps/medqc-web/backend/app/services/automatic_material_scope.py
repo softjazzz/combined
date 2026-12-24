@@ -507,6 +507,31 @@ def _guard_not_applicable_decision(decision, *, snapshot, materials, source_keys
     from .luxian_0609.source_manifest import QueryStatus
     from .material_review import OBSERVED_TRIGGER_VERSION, TRIGGER_SOURCES, trigger_rows_identifiable
 
+    from .luxian_0609.exam_trigger_absence import (
+        CT_MRI_RULE_IDS,
+        is_verified_ctmri_absence,
+    )
+
+    if (
+        decision.rule_id in CT_MRI_RULE_IDS
+        and decision.reason_code in {"performed_event_absent", "trigger_absent_complete", "exam_fact_absent"}
+        and is_verified_ctmri_absence(snapshot=snapshot, materials=materials)
+        and source_keys
+        and len(selected) == len(source_keys)
+        and not any(item.query_state is QueryStatus.ERROR for item in selected)
+        and not any(item.completeness is SourceCompleteness.TRUNCATED for item in selected)
+        and not any(
+            item.source_key != "exam_master"
+            and (
+                item.query_state is QueryStatus.UNAVAILABLE
+                or item.completeness is not SourceCompleteness.COMPLETE
+            )
+            for item in selected
+        )
+        and bool(set(decision.fact_refs) & set(snapshot.document_refs))
+    ):
+        return decision
+
     reason = (
         "source_query_error" if any(item.query_state is QueryStatus.ERROR for item in selected)
         else "source_readiness_unproven" if not source_keys or len(selected) != len(source_keys)

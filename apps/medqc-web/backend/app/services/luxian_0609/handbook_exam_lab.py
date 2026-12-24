@@ -935,6 +935,15 @@ def _evaluate_ct_mri_report_completeness(
     elif master_src.unavailable:
         if order_src.truncated:
             complete, incomplete_reason, scope_gap_kind = False, "source_truncated", "order_source_truncated"
+        elif (
+            order_src.query_complete
+            and report_src.query_complete
+            and any(ev.reports and ev.formal_report_present and not ev.excluded for ev in exam_events)
+            and any(ev.orders and not ev.reports and not ev.excluded for ev in exam_events)
+        ):
+            # 现场模式 A：已有正式 CT/MRI 报告及有效 CT/MRI 医嘱但缺 exam_master 与 report.order_id 外键，
+            # 严禁按数量配对或猜配，明确标注 association_failed 保留待核。
+            complete, incomplete_reason, scope_gap_kind = False, "association_failed", "exam_master_missing"
         else:
             complete, incomplete_reason, scope_gap_kind = False, "source_unavailable", "exam_master_missing"
     elif orphan_formal_report:

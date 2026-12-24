@@ -375,14 +375,17 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "first_course_record",
     ),
     "LX0609-06-01-01": (
-        # 时限未到（在院运行中）与出院终末须区分评价。
+        # 时限未到（在院运行中）与出院终末须区分评价；无检查方案 B 核验需同快照读取入院与出院正文。
         "evaluation_context.horizon", "inpat_registration.discharge_horizon",
         "inpat_nondrug_order.exam_lab_order", "exam_master", "exam_item_report",
+        "admission_record", "discharge_record",
         "first_course_record", "daily_course_record", "senior_course_record", "rescue_record",
         "transfer_in_record",
     ),
     "LX0609-06-01-03": (
         "inpat_nondrug_order.exam_lab_order", "exam_master", "exam_item_report",
+        "admission_record", "discharge_record",
+        "first_course_record", "daily_course_record", "senior_course_record",
     ),
     "LX0609-06-03-02": (
         # 时限未到（在院运行中）与出院终末须区分评价。
@@ -398,6 +401,7 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "rescue_record",
         "senior_course_record",
         "transfer_in_record",
+        "discharge_record",
         # 入院 24 小时内开立的检查豁免需要入院锚点。
         "inpat_registration",
         "admission_record",
@@ -408,6 +412,7 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "inpat_nondrug_order.exam_lab_order",
         "exam_master",
         "exam_item_report",
+        "admission_record",
         "daily_course_record",
         "first_course_record",
         "rescue_record",
@@ -421,6 +426,7 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "inpat_nondrug_order.exam_lab_order",
         "exam_master",
         "exam_item_report",
+        "admission_record",
         "daily_course_record",
         "first_course_record",
         "rescue_record",
