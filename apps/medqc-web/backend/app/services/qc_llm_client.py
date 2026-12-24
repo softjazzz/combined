@@ -4,11 +4,13 @@ QC LLM client.
 Wraps network calls to LLM API and keeps stats for QC workflows.
 """
 
+import asyncio
 from collections.abc import Mapping
 from copy import deepcopy
 import hashlib
 import logging
 import math
+import random
 import re
 import time
 import httpx
@@ -52,6 +54,10 @@ class SichuanQCLLMClient:
     THINKING_LARGE_RULES_MAX_TOKENS = 24576
     MAX_TOKENS_HARD_CAP = 32768
     DEEPSEEK_BASE_URL_PREFIX = "https://api.deepseek.com"
+    RATE_LIMIT_MAX_RETRIES = 3
+    RATE_LIMIT_BASE_DELAY_SECONDS = 1.5
+    RATE_LIMIT_MAX_DELAY_SECONDS = 15.0
+    RATE_LIMIT_JITTER_MAX_SECONDS = 0.5
 
     def __init__(
         self,
@@ -538,10 +544,11 @@ class SichuanQCLLMClient:
         max_tokens = payload["max_tokens"]
 
         try:
+            active_payload = payload
             attempt_no += 1
             try:
                 result, attempt_usage = await self._perform_observed_attempt(
-                    logical_call_id=logical_call_id, attempt_no=attempt_no, headers=headers, payload=payload,
+                    logical_call_id=logical_call_id, attempt_no=attempt_no, headers=headers, payload=active_payload,
                 )
             except Exception as error:
                 if (not self.strata_p9b or getattr(error, 'code', None) != 'strata_structured_output_failed'
@@ -550,15 +557,64 @@ class SichuanQCLLMClient:
                 # 仅撤下服务端格式约束，原Prompt、证据、输出预算和严格事实解析器不变。
                 # 第二次失败直接退出；每次尝试仍经过最终准入、剩余时间和调用次数检查。
                 raise_if_cancelled()
-                retry_payload = deepcopy(payload)
-                retry_payload.pop('response_format')
+                active_payload = deepcopy(payload)
+                active_payload.pop('response_format')
                 attempt_no += 1
                 result, attempt_usage = await self._perform_observed_attempt(
-                    logical_call_id=logical_call_id, attempt_no=attempt_no, headers=headers, payload=retry_payload,
+                    logical_call_id=logical_call_id, attempt_no=attempt_no, headers=headers, payload=active_payload,
                 )
-            if attempt_usage is not None:
+            rate_limit_retries_used = 0
+            rate_limit_retry_exhausted = False
+            while (
+                self.dispatch_mode == "direct"
+                and isinstance(result, dict)
+                and result.get("__error__") is True
+                and result.get("__status__") == 429
+            ):
+                max_rl_retries = self._resolve_rate_limit_max_retries()
+                if rate_limit_retries_used >= max_rl_retries:
+                    rate_limit_retry_exhausted = True
+                    break
+                delay_seconds = self._compute_rate_limit_backoff(
+                    rate_limit_retries_used,
+                    retry_after=result.get("__retry_after__"),
+                )
+                from .luxian_0609.execution_time_budget import retry_fits
+
+                if not retry_fits(
+                    delay_seconds=delay_seconds,
+                    attempt_seconds=float(self.timeout_seconds),
+                ):
+                    rate_limit_retry_exhausted = True
+                    break
+                raise_if_cancelled()
+                logger.warning(
+                    "LLM upstream 429 rate limited; backing off %.2fs before retry %d/%d "
+                    "(model=%s logical_call_id=%s attempt_no=%d)",
+                    delay_seconds,
+                    rate_limit_retries_used + 1,
+                    max_rl_retries,
+                    self.model,
+                    logical_call_id,
+                    attempt_no + 1,
+                )
+                if delay_seconds > 0:
+                    await asyncio.sleep(delay_seconds)
+                raise_if_cancelled()
+                rate_limit_retries_used += 1
+                attempt_no += 1
+                result, attempt_usage = await self._perform_observed_attempt(
+                    logical_call_id=logical_call_id,
+                    attempt_no=attempt_no,
+                    headers=headers,
+                    payload=active_payload,
+                )
+            if attempt_usage is not None and not (isinstance(result, dict) and result.get("__error__") is True):
                 attempt_usages.append(attempt_usage)
-            self._raise_for_upstream_error(result)
+            self._raise_for_upstream_error(
+                result,
+                transport_retry_managed=rate_limit_retry_exhausted,
+            )
             cot_observation = self._detect_cot_observation(result, payload=payload)
             self._strip_think_content_inplace(result)
 
@@ -863,14 +919,52 @@ class SichuanQCLLMClient:
         except Exception:
             return ""
 
-    def _raise_for_upstream_error(self, result: Dict[str, Any]) -> None:
+    def _resolve_rate_limit_max_retries(self) -> int:
+        raw = None
+        custom = getattr(self, "custom_parameters", None)
+        if isinstance(custom, Mapping) and "rate_limit_max_retries" in custom:
+            raw = custom.get("rate_limit_max_retries")
+        if raw is None or isinstance(raw, bool):
+            return int(self.RATE_LIMIT_MAX_RETRIES)
+        try:
+            parsed = int(raw)
+        except (TypeError, ValueError):
+            return int(self.RATE_LIMIT_MAX_RETRIES)
+        return max(0, min(parsed, 5))
+
+    def _compute_rate_limit_backoff(
+        self,
+        retry_index: int,
+        *,
+        retry_after: Any = None,
+    ) -> float:
+        base = float(self.RATE_LIMIT_BASE_DELAY_SECONDS)
+        cap = float(self.RATE_LIMIT_MAX_DELAY_SECONDS)
+        jitter_cap = float(self.RATE_LIMIT_JITTER_MAX_SECONDS)
+        exp_delay = base * (2 ** max(0, int(retry_index)))
+        floor_delay = 0.0
+        if isinstance(retry_after, (int, float)) and not isinstance(retry_after, bool) and math.isfinite(retry_after):
+            floor_delay = max(0.0, float(retry_after))
+        jitter = random.uniform(0.0, jitter_cap) if jitter_cap > 0 else 0.0
+        return max(0.0, min(max(exp_delay, floor_delay) + jitter, cap))
+
+    def _raise_for_upstream_error(
+        self,
+        result: Dict[str, Any],
+        *,
+        transport_retry_managed: bool = False,
+    ) -> None:
         if not isinstance(result, dict) or result.get("__error__") is not True:
             return
         from .qc_execution_errors import SafeExecutionError, http_failure
 
         status = result.get("__status__")
         failure = http_failure(status)
-        raise SafeExecutionError(failure["reason_code"], status_code=status) from None
+        raise SafeExecutionError(
+            failure["reason_code"],
+            status_code=status,
+            transport_retry_managed=transport_retry_managed,
+        ) from None
 
     def _is_thinking_model(self) -> bool:
         model = (self.model or "").lower()

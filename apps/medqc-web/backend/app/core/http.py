@@ -1,5 +1,8 @@
 import asyncio
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import ipaddress
+import math
 import os
 import socket
 import threading
@@ -415,6 +418,34 @@ def _is_disconnected_without_response(error: httpx.RemoteProtocolError) -> bool:
     return "without sending a response" in str(error)
 
 
+def _parse_retry_after_seconds(value: Any, *, max_seconds: float = 30.0) -> Optional[float]:
+    """安全解析 HTTP Retry-After 响应头（秒数或 HTTP-date），非法值返回 None。"""
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw or len(raw) > 128:
+        return None
+    try:
+        seconds = float(raw)
+        if not math.isfinite(seconds):
+            return None
+        return max(0.0, min(seconds, max_seconds))
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    delta = (dt - datetime.now(timezone.utc)).total_seconds()
+    if not math.isfinite(delta):
+        return None
+    return max(0.0, min(delta, max_seconds))
+
+
 def _post_json(
     client: httpx.Client,
     url: str,
@@ -461,7 +492,19 @@ def _post_json(
     except Exception:
         body = {"text": resp.text}
     if resp.status_code >= 400 or (reject_redirects and resp.status_code >= 300):
-        return {"__status__": resp.status_code, "__error__": True, "body": body}
+        error_payload: Dict[str, Any] = {
+            "__status__": resp.status_code,
+            "__error__": True,
+            "body": body,
+        }
+        if resp.status_code in {429, 503}:
+            resp_headers = getattr(resp, "headers", None)
+            retry_after = _parse_retry_after_seconds(
+                resp_headers.get("retry-after") if hasattr(resp_headers, "get") else None
+            )
+            if retry_after is not None:
+                error_payload["__retry_after__"] = retry_after
+        return error_payload
     return body
 
 

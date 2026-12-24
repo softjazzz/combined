@@ -141,25 +141,23 @@ async def test_cross_event_citation_recovers_with_event_isolated_context(monkeyp
 
     result, rows, client = await _execute(
         monkeypatch,
-        [bad, _single_event_answer("LX0609-06-01-04"), _single_event_answer("LX0609-06-01-04")],
+        [bad, _single_event_answer("LX0609-06-01-04")],
         report_texts=(
             "阳性：第一事件异常。\nONLY_EVENT_ONE",
             "阳性：第二事件异常。\nONLY_EVENT_TWO",
         ),
     )
 
-    assert result.llm_call_count == 4  # 含 1 次 06-01-04 结果记录核对（替身未作答：专项未核实，06-01-04 保留资料不足，用户口径 2026-11-08）
+    # 局部事件恢复保留已通过的事件 1，仅重问失败的事件 2（主抽取1 + 局部恢复事件2 1 + 06-01-04 专项1 = 3）。
+    assert result.llm_call_count == 3
     assert rows["LX0609-06-01-04"]["status"] == "data_gap"
     assert rows["LX0609-06-01-05"]["status"] == "compliant"
-    assert "EVENT_DOC=E01-01" in client.prompts[1]
-    assert "EVENT_DOC=E01-02" not in client.prompts[1]
-    assert "EVENT_DOC=E01-02" in client.prompts[2]
-    assert "EVENT_DOC=E01-01" not in client.prompts[2]
-    assert "ONLY_EVENT_TWO" not in client.prompts[1]
-    assert "ONLY_EVENT_ONE" not in client.prompts[2]
+    assert len(client.prompts) == 2
+    assert "EVENT_DOC=E01-02" in client.prompts[1]
+    assert "EVENT_DOC=E01-01" not in client.prompts[1]
+    assert "ONLY_EVENT_ONE" not in client.prompts[1]
     assert client.call_options == [
         {},
-        {"enable_thinking": False},
         {"enable_thinking": False},
     ]
     assert client.specialty_call_options == [
@@ -175,13 +173,14 @@ async def test_complex_assessment_event_recovery_keeps_configured_thinking(monke
 
     result, rows, client = await _execute(
         monkeypatch,
-        [bad, _single_event_answer("LX0609-06-01-05"), _single_event_answer("LX0609-06-01-05")],
+        [bad, _single_event_answer("LX0609-06-01-05")],
     )
 
-    assert result.llm_call_count == 4  # 含 1 次 06-01-04 结果记录核对（替身未作答：专项未核实，06-01-04 保留资料不足，用户口径 2026-11-08）
+    # 仅重问失败的事件 2，保留已通过的事件 1（主抽取1 + 局部恢复1 + 06-01-04 专项1 = 3）。
+    assert result.llm_call_count == 3
     assert rows["LX0609-06-01-04"]["status"] == "data_gap"
     assert rows["LX0609-06-01-05"]["status"] == "compliant"
-    assert client.call_options == [{}, {}, {}]
+    assert client.call_options == [{}, {}]
     assert client.specialty_call_options == [
         # 06-01-04 结果记录核对（并发启动，严格 JSON 抽取，限制输出长度）。
         {"allow_length_retry": False, "max_completion_tokens": 4096},
@@ -196,11 +195,11 @@ async def test_persistent_cross_event_citation_is_failure_not_missing_field(monk
         monkeypatch,
         [
             bad,
-            _single_event_answer("LX0609-06-01-04"),
             {"schema_version": "wrong", "facts": []},
         ],
     )
-    assert result.llm_call_count == 4  # 含 1 次并发启动并已执行的 06-01-04 专项核验调用
+    # 局部恢复仅重问失败的事件 2；事件 2 仍失败时保留技术异常，不降级为缺字段。
+    assert result.llm_call_count == 3
     assert result.parse_failure_kinds == ("evidence_ref",)
     assert rows["LX0609-06-01-04"]["status"] == "technical_error"
     assert rows["LX0609-06-01-04"]["reason_code"] != "required_field_missing"
@@ -223,9 +222,9 @@ async def test_repaired_citation_preserves_other_rules_first_answer(monkeypatch)
     bad["facts"][1]["course_doc_positions"] = [1]
     result, rows, _ = await _execute(
         monkeypatch,
-        [bad, _single_event_answer("LX0609-06-01-04"), _single_event_answer("LX0609-06-01-04")],
+        [bad, _single_event_answer("LX0609-06-01-04")],
     )
-    assert result.llm_call_count == 4  # 含 1 次 06-01-04 结果记录核对（替身未作答：专项未核实，06-01-04 保留资料不足，用户口径 2026-11-08）
+    assert result.llm_call_count == 3
     assert {rule: row["status"] for rule, row in rows.items()} == {
         "LX0609-06-01-04": "data_gap", "LX0609-06-01-05": "compliant",
     }

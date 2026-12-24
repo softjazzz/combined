@@ -438,10 +438,17 @@ def _log_invalid_fact_key(rule_id, event_position, expected, expected_pairs, cov
 class ExamLabFactParseError(ValueError):
     """不含模型正文的受控解析失败类别，仅用于运行诊断。"""
 
-    def __init__(self, failure_kind: str, *, details: Sequence[str] = ()) -> None:
+    def __init__(
+        self,
+        failure_kind: str,
+        *,
+        details: Sequence[str] = (),
+        diagnostic_subcode: str | None = None,
+    ) -> None:
         if failure_kind not in _PARSE_FAILURE_KINDS:
             raise ValueError("unsupported exam lab parse failure kind")
         self.failure_kind = failure_kind
+        self.diagnostic_subcode = diagnostic_subcode or failure_kind
         # 失败位置（规则、事件序号、字段与引用位置），仅供定向补核回显；不含模型正文。
         self.details = tuple(details)
         legacy_message = {
@@ -469,6 +476,12 @@ class ExamLabFactParsePartition:
     rule_failures: Mapping[str, str]
     # 每条失败规则的失败位置，仅供定向补核回显；不影响失败类别与判定。
     rule_failure_details: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    # 细分子因（仅脱敏枚举），便于区分字段缺失、非法引用、事件遗漏等。
+    rule_failure_subcodes: Mapping[str, str] = field(default_factory=dict)
+    # 多事件规则仅个别事件 evidence_ref 失败时，记录具体失败事件位置以便局部恢复，不重问已通过事件。
+    rule_failed_event_positions: Mapping[str, tuple[int, ...]] = field(default_factory=dict)
+    # 与 rule_failed_event_positions 配套的同规则已通过事件事实。
+    partial_rule_facts: Mapping[str, tuple[ExamLabEventFact, ...]] = field(default_factory=dict)
 
 
 def _clean(value: Any) -> str:
@@ -1992,29 +2005,53 @@ unknown只用于材料自身含混或互相冲突；完整投影里单纯未找�
 def _decode_exam_lab_fact_payload(
     *, response: Mapping[str, Any], projection: ExamLabTextProjection
 ) -> Mapping[str, Any]:
-    """解析共享响应外壳；外壳错误始终是整批失败。"""
+    """解析共享响应外壳；兼容 Markdown 围栏与外围说明，外壳错误仍整批失败。"""
+    from .ct_order_course_consistency import (
+        _response_finish_reason,
+        extract_json_object_from_model_text,
+    )
 
-    cleaned = re.sub(
-        r"<think>[\s\S]*?</think>", "", _response_text(response), flags=re.I
-    ).strip()
-    match = re.search(r"\{[\s\S]*\}", cleaned)
-    if not match:
-        raise ExamLabFactParseError("not_json")
-    try:
-        payload = json.loads(match.group(0))
-    except (TypeError, ValueError) as exc:
-        raise ExamLabFactParseError("json_decode") from exc
-    if (
-        not isinstance(payload, Mapping)
-        or set(payload) != {"schema_version", "facts"}
-        or payload.get("schema_version") != (
-            MULTI_EVENT_SCHEMA_VERSION
-            if _uses_multi_event_schema(projection)
-            else SCHEMA_VERSION
+    payload, err_kind = extract_json_object_from_model_text(
+        _response_text(response),
+        preferred_keys=("schema_version", "facts"),
+    )
+    if payload is None:
+        finish_reason = _response_finish_reason(response)
+        if err_kind == "empty_response":
+            raise ExamLabFactParseError(
+                "not_json",
+                diagnostic_subcode=(
+                    "output_truncated" if finish_reason == "length" else "empty_response"
+                ),
+            )
+        if err_kind == "not_json":
+            raise ExamLabFactParseError(
+                "not_json",
+                diagnostic_subcode=(
+                    "output_truncated" if finish_reason == "length" else "not_json"
+                ),
+            )
+        raise ExamLabFactParseError(
+            "json_decode",
+            diagnostic_subcode=(
+                "output_truncated" if finish_reason == "length" else "json_decode"
+            ),
         )
-        or not isinstance(payload.get("facts"), list)
-    ):
-        raise ExamLabFactParseError("schema_version")
+    expected_version = (
+        MULTI_EVENT_SCHEMA_VERSION
+        if _uses_multi_event_schema(projection)
+        else SCHEMA_VERSION
+    )
+    if not isinstance(payload, Mapping) or set(payload) != {"schema_version", "facts"}:
+        raise ExamLabFactParseError(
+            "schema_version",
+            diagnostic_subcode="schema_envelope",
+        )
+    if payload.get("schema_version") != expected_version or not isinstance(payload.get("facts"), list):
+        raise ExamLabFactParseError(
+            "schema_version",
+            diagnostic_subcode="schema_version",
+        )
     return payload
 
 
@@ -2437,20 +2474,32 @@ def parse_exam_lab_fact_response_isolated(
     covered: set[tuple[str, int]] = set()
     rule_failures: dict[str, str] = {}
     rule_failure_details: dict[str, list[str]] = {}
+    rule_failure_subcodes: dict[str, str] = {}
+    rule_failed_event_positions: dict[str, list[int]] = {}
+    partial_rule_facts: dict[str, tuple[ExamLabEventFact, ...]] = {}
     allowed_course = set(projection.course_times)
     course_refs_in_position_order = tuple(sorted(projection.course_times))
 
     for index, raw in enumerate(payload["facts"], 1):
         if not isinstance(raw, Mapping):
             # 无法从非对象确定归属，必须整批失败。
-            raise ExamLabFactParseError("value", details=(f"facts第{index}项：须为对象",))
+            raise ExamLabFactParseError(
+                "value",
+                details=(f"facts第{index}项：须为对象",),
+                diagnostic_subcode="invalid_fact_item_type",
+            )
         rule_id = str(raw.get("rule_id") or "").strip().upper()
         if rule_id not in ALLOWED_RULE_IDS:
             _log_invalid_fact_key(rule_id, None, expected, expected_pairs, covered)
             # 已知但未请求的同族规则仍沿用公开解析器的冗余忽略；未知 ID
             # 不能被归并到任何重试请求。
-            raise ExamLabFactParseError("scope", details=(
-                f"facts第{index}项 rule_id={rule_id}：不是本次可用的规则ID，须原样使用{','.join(expected)}",))
+            raise ExamLabFactParseError(
+                "scope",
+                details=(
+                    f"facts第{index}项 rule_id={rule_id}：不是本次可用的规则ID，须原样使用{','.join(expected)}",
+                ),
+                diagnostic_subcode="rule_outside_catalog",
+            )
         if rule_id not in rows_by_rule:
             continue
         event_position = raw.get("event_position") if multi_event_schema else 1
@@ -2463,9 +2512,16 @@ def parse_exam_lab_fact_response_isolated(
         ):
             _log_invalid_fact_key(rule_id, event_position, expected, expected_pairs, covered)
             # 事件身份错误/重复不能安全分配给单条 value 重试。
-            raise ExamLabFactParseError("scope", details=(
-                f"facts第{index}项 rule_id={rule_id} event_position={event_position}："
-                "规则与事件须来自本次目录且每对只输出一次",))
+            raise ExamLabFactParseError(
+                "scope",
+                details=(
+                    f"facts第{index}项 rule_id={rule_id} event_position={event_position}："
+                    "规则与事件须来自本次目录且每对只输出一次",
+                ),
+                diagnostic_subcode=(
+                    "duplicate_rule_event" if fact_key in covered else "event_outside_catalog"
+                ),
+            )
         covered.add(fact_key)
         rows_by_rule[rule_id].append(raw)
 
@@ -2486,9 +2542,14 @@ def parse_exam_lab_fact_response_isolated(
                 for position in course_positions
             )
         ):
-            raise ExamLabFactParseError("evidence_ref", details=(
-                f"facts第{index}项 rule_id={rule_id} event_position={event_position}："
-                f"course_doc_positions={course_positions} 须为1至{len(allowed_course)}之间不重复的整数位置",))
+            raise ExamLabFactParseError(
+                "evidence_ref",
+                details=(
+                    f"facts第{index}项 rule_id={rule_id} event_position={event_position}："
+                    f"course_doc_positions={course_positions} 须为1至{len(allowed_course)}之间不重复的整数位置",
+                ),
+                diagnostic_subcode="invalid_evidence_ref",
+            )
 
         # 011/012/014/015 的病程引用必须落在该事件的 Python 白名单内；
         # 010 的既有多事件共享病程语义仍由公开解析器单独处理。
@@ -2504,6 +2565,8 @@ def parse_exam_lab_fact_response_isolated(
             }
             if not referenced.issubset(allowed_event_course):
                 rule_failures[rule_id] = "evidence_ref"
+                rule_failure_subcodes[rule_id] = "out_of_scope_evidence_ref"
+                rule_failed_event_positions.setdefault(rule_id, []).append(event_position)
                 allowed_positions = sorted(
                     course_refs_in_position_order.index(ref) + 1 for ref in allowed_event_course
                     if ref in course_refs_in_position_order
@@ -2518,16 +2581,69 @@ def parse_exam_lab_fact_response_isolated(
             "exam_lab_scope_rejected kind=missing_rule_event expected=%d covered=%d",
             len(expected_pairs), len(covered),
         )
-        raise ExamLabFactParseError("scope", details=tuple(
-            f"遗漏 rule_id={rule_id} event_position={position}：须补齐该条事实"
-            for rule_id, position in sorted(expected_pairs - covered)
-        ))
+        raise ExamLabFactParseError(
+            "scope",
+            details=tuple(
+                f"遗漏 rule_id={rule_id} event_position={position}：须补齐该条事实"
+                for rule_id, position in sorted(expected_pairs - covered)
+            ),
+            diagnostic_subcode="missing_rule_event",
+        )
 
     strict_parser = _strict_parser or parse_exam_lab_fact_response
     facts: list[ExamLabEventFact] = []
     schema_version = payload["schema_version"]
     for rule_id in expected:
         if rule_id in rule_failures:
+            # 多事件 evidence_ref 失败时，先用严格解析器筛出同规则内已经合法的事件事实，
+            # 供事件级受控恢复保留，避免重复请求已成功的事件。
+            if (
+                multi_event_schema
+                and rule_failures.get(rule_id) == "evidence_ref"
+                and rule_id in rule_failed_event_positions
+            ):
+                failed_pos_set = set(rule_failed_event_positions[rule_id])
+                kept_facts: list[ExamLabEventFact] = []
+                for raw_item in rows_by_rule[rule_id]:
+                    ev_pos = raw_item.get("event_position")
+                    if not isinstance(ev_pos, int) or ev_pos in failed_pos_set:
+                        continue
+                    try:
+                        # 用单事件克隆投影验证该单条事实是否完全合法
+                        from .exam_lab_event_recovery import _event_projection
+                        ev_proj = _event_projection(
+                            projection, rule_id=rule_id, event_position=ev_pos,
+                        )
+                        ev_course_order = tuple(sorted(ev_proj.course_times))
+                        remapped_positions = [
+                            ev_course_order.index(course_refs_in_position_order[pos - 1]) + 1
+                            for pos in raw_item.get("course_doc_positions", ())
+                        ]
+                        single_row = {
+                            "rule_id": rule_id,
+                            "applicability": raw_item.get("applicability"),
+                            "semantic_state": raw_item.get("semantic_state"),
+                            "positive_state": raw_item.get("positive_state"),
+                            "course_doc_positions": remapped_positions,
+                        }
+                        single_parsed = strict_parser(
+                            response={
+                                "content": json.dumps(
+                                    {"schema_version": SCHEMA_VERSION, "facts": [single_row]},
+                                    ensure_ascii=False,
+                                    separators=(",", ":"),
+                                )
+                            },
+                            selected_rule_ids=(rule_id,),
+                            projection=ev_proj,
+                        )
+                        if len(single_parsed) == 1:
+                            from dataclasses import replace as _dc_replace
+                            kept_facts.append(_dc_replace(single_parsed[0], event_position=ev_pos))
+                    except Exception:  # noqa: BLE001
+                        rule_failed_event_positions[rule_id].append(ev_pos)
+                if kept_facts:
+                    partial_rule_facts[rule_id] = tuple(kept_facts)
             continue
         rule_payload = {
             "schema_version": schema_version,
@@ -2574,6 +2690,7 @@ def parse_exam_lab_fact_response_isolated(
                 # 源时间/正文缺口由执行器先行判定。合法输出仍未形成确定事实，
                 # 属模型未完成判定，不能借旧 unknown 映射伪装为 required_field_missing。
                 rule_failures[rule_id] = "semantic_unknown"
+                rule_failure_subcodes[rule_id] = "semantic_unknown"
                 rule_failure_details[rule_id] = [
                     f"rule_id={rule_id} event_position={fact.event_position}：报告与病程完整，"
                     "仍返回unknown；须按材料判定present或absent，确实含混冲突才保留unknown"
@@ -2586,6 +2703,13 @@ def parse_exam_lab_fact_response_isolated(
             if exc.failure_kind != "value":
                 raise
             rule_failures[rule_id] = exc.failure_kind
+            rule_failure_subcodes[rule_id] = (
+                "missing_or_extra_fields"
+                if any("字段须恰好为" in d for d in exc.details)
+                else "invalid_enum_value"
+                if any("须取规定枚举值" in d for d in exc.details)
+                else exc.diagnostic_subcode
+            )
             rule_failure_details[rule_id] = list(exc.details)
         except ValueError:
             # 公开解析器内部的非受控 ValueError 不是可归属的模型字段错误，
@@ -2597,6 +2721,21 @@ def parse_exam_lab_fact_response_isolated(
         rule_failure_details={
             rule_id: tuple(details)
             for rule_id, details in rule_failure_details.items()
+            if rule_id in rule_failures
+        },
+        rule_failure_subcodes={
+            rule_id: subcode
+            for rule_id, subcode in rule_failure_subcodes.items()
+            if rule_id in rule_failures
+        },
+        rule_failed_event_positions={
+            rule_id: tuple(sorted(set(positions)))
+            for rule_id, positions in rule_failed_event_positions.items()
+            if rule_id in rule_failures
+        },
+        partial_rule_facts={
+            rule_id: kept
+            for rule_id, kept in partial_rule_facts.items()
             if rule_id in rule_failures
         },
     )

@@ -124,11 +124,20 @@ from .ct_order_course_consistency import (
     COURSE_SOURCES as CT_COURSE_SOURCES,
     build_ct_review_input,
     build_ct_fact_prompt,
+    build_ct_repair_prompt,
     ct_fact_response_format,
+    ct_fact_repair_response_format,
+    decode_ct_fact_payload,
     evaluate_ct_review,
+    merge_ct_repair_payload,
     needs_ct_full_context_verification,
     CtEvidenceBudgetExceeded,
+    CtFactParseError,
+    _event_orders as _ct_event_orders,
+    _response_finish_reason as _ct_response_finish_reason,
 )
+from .execution_time_budget import follow_up_fits
+from ..qc_execution_errors import safe_model_output_reason
 from .native_execution import build_luxian_0609_native_result
 from .routine_lab_presence import (
     OPTIONAL_ORDER_SOURCES as ROUTINE_OPTIONAL_ORDER_SOURCES,
@@ -403,6 +412,8 @@ class NativeExamLabExecutionResult:
     api_time: float = 0.0
     # 仅保留受控枚举，不保存 Prompt、模型正文或病历内容。
     parse_failure_kinds: tuple[str, ...] = ()
+    parse_failure_diagnostics: tuple[Mapping[str, Any], ...] = ()
+    diagnostic_semantic_snapshot: Mapping[str, Any] | None = None
     model_execution_stats: Mapping[str, int | float | None] = dataclass_field(default_factory=dict)
 
 
@@ -2760,6 +2771,7 @@ class _ExamLabBatchResult:
     retried_rule_count: int = 0
     recovered_rule_count: int = 0
     parse_failure_kinds: tuple[str, ...] = ()
+    parse_failure_diagnostics: tuple[Mapping[str, Any], ...] = ()
     transport_rule_ids: frozenset[str] = frozenset()
 
 
@@ -2916,6 +2928,7 @@ async def _extract_exam_lab_batch_uncached(
     first_success_count = retried_rule_count = recovered_rule_count = 0
     api_time = 0.0
     parse_failure_kinds: list[str] = []
+    parse_failure_diagnostics: list[dict[str, Any]] = []
     budget_rule_failures = {}
 
     async def _guarded_specialty_check(check):
@@ -3069,9 +3082,27 @@ async def _extract_exam_lab_batch_uncached(
                     )) > 1
                     for rule_id in retry_rule_ids
                 )
-                if use_event_recovery:
+                if not follow_up_fits(llm_client):
+                    retried_rule_count -= len(retry_rule_ids)
                     for rule_id in retry_rule_ids:
-                        # 逐事件投影的病程位置重新编号，不回显整批位置与上次输出，只说明失败原因。
+                        subcode = partition.rule_failure_subcodes.get(
+                            rule_id, isolated_rule_failures[rule_id]
+                        )
+                        if safe_model_output_reason(response) == "model_output_truncated":
+                            budget_rule_failures[rule_id] = "model_output_truncated"
+                        parse_failure_diagnostics.append({
+                            "rule_id": rule_id,
+                            "failure_kind": isolated_rule_failures[rule_id],
+                            "diagnostic_subcode": subcode,
+                            "finish_reason": _ct_response_finish_reason(response) or "unknown",
+                            "retried": False,
+                            "recovered": False,
+                            "skipped_reason": "execution_budget_exhausted",
+                        })
+                elif use_event_recovery:
+                    for rule_id in retry_rule_ids:
+                        # 逐事件投影的病程位置重新编号，不回显整批位置与上次输出，只说明失败原因；
+                        # 仅重问失败的事件，同规则内已通过校验的事件保留不重发。
                         event_hint = _exam_lab_retry_hint(
                             failure_kinds=("evidence_ref",),
                             details=(
@@ -3080,6 +3111,8 @@ async def _extract_exam_lab_batch_uncached(
                             ),
                             include_previous=False,
                         )
+                        failed_positions = partition.rule_failed_event_positions.get(rule_id)
+                        preserved = partition.partial_rule_facts.get(rule_id, ())
                         recovery = await recover_exam_lab_rule_by_event(
                             rule_id=rule_id,
                             projection=projection,
@@ -3100,6 +3133,8 @@ async def _extract_exam_lab_batch_uncached(
                                 )
                             ),
                             strict_parser=parse_exam_lab_fact_response,
+                            failed_event_positions=failed_positions,
+                            preserved_facts=preserved,
                         )
                         llm_call_count += recovery.call_count
                         for recovery_response in recovery.responses:
@@ -3110,24 +3145,59 @@ async def _extract_exam_lab_batch_uncached(
                             completion_tokens += retry_completion
                             total_tokens += retry_total
                             api_time += retry_elapsed
+                        subcode = partition.rule_failure_subcodes.get(rule_id, "evidence_ref")
                         if recovery.failure_kind in ALLOWED_REASON_CODES_BY_FINAL_STATE["technical_error"]:
                             # 补核调用失败保留安全原因，不降级成模型格式错误。
                             isolated_rule_failures[rule_id] = "value"
                             budget_rule_failures[rule_id] = recovery.failure_kind
+                            parse_failure_diagnostics.append({
+                                "rule_id": rule_id,
+                                "failure_kind": "evidence_ref",
+                                "diagnostic_subcode": subcode,
+                                "final_failure_kind": recovery.failure_kind,
+                                "finish_reason": _ct_response_finish_reason(recovery.responses[-1]) if recovery.responses else "unknown",
+                                "retried": True,
+                                "recovered": False,
+                                "partial_repair": bool(preserved),
+                            })
                         elif recovery.failure_kind is None:
                             text_facts = tuple((*text_facts, *recovery.facts))
                             isolated_rule_failures.pop(rule_id, None)
                             recovered_rule_count += 1
+                            parse_failure_diagnostics.append({
+                                "rule_id": rule_id,
+                                "failure_kind": "evidence_ref",
+                                "diagnostic_subcode": subcode,
+                                "finish_reason": _ct_response_finish_reason(response) or "unknown",
+                                "retried": True,
+                                "recovered": True,
+                                "partial_repair": bool(preserved),
+                            })
                         else:
                             isolated_rule_failures[rule_id] = recovery.failure_kind
+                            last_rec_resp = recovery.responses[-1] if recovery.responses else response
+                            if safe_model_output_reason(last_rec_resp) == "model_output_truncated":
+                                budget_rule_failures[rule_id] = "model_output_truncated"
+                            parse_failure_diagnostics.append({
+                                "rule_id": rule_id,
+                                "failure_kind": "evidence_ref",
+                                "diagnostic_subcode": subcode,
+                                "final_failure_kind": recovery.failure_kind,
+                                "finish_reason": _ct_response_finish_reason(last_rec_resp) or "unknown",
+                                "retried": True,
+                                "recovered": False,
+                                "partial_repair": bool(preserved),
+                            })
                             logger.warning(
-                                "exam_lab_fact_event_recovery_failed rule_id=%s failure_kind=%s",
+                                "exam_lab_fact_event_recovery_failed rule_id=%s failure_kind=%s diagnostic_subcode=%s",
                                 rule_id,
                                 recovery.failure_kind,
+                                subcode,
                             )
                 else:
                     llm_call_count += 1
                     retry_response_received = False
+                    retry_response: Mapping[str, Any] | None = None
                     try:
                         # 只重问失败规则，并指明各规则失败位置、附上次输出中这些规则的事实。
                         retry_response = await _generate_exam_lab_fact_response(
@@ -3161,7 +3231,33 @@ async def _extract_exam_lab_batch_uncached(
                             (*text_facts, *retry_partition.facts)
                         )
                         for rule_id in retry_rule_ids:
-                            isolated_rule_failures.pop(rule_id, None)
+                            initial_kind = isolated_rule_failures.pop(rule_id, "value")
+                            initial_sub = partition.rule_failure_subcodes.get(rule_id, initial_kind)
+                            final_kind = retry_partition.rule_failures.get(rule_id)
+                            if final_kind is not None:
+                                if safe_model_output_reason(retry_response) == "model_output_truncated":
+                                    budget_rule_failures[rule_id] = "model_output_truncated"
+                                parse_failure_diagnostics.append({
+                                    "rule_id": rule_id,
+                                    "failure_kind": initial_kind,
+                                    "diagnostic_subcode": initial_sub,
+                                    "final_failure_kind": final_kind,
+                                    "final_diagnostic_subcode": retry_partition.rule_failure_subcodes.get(rule_id, final_kind),
+                                    "finish_reason": _ct_response_finish_reason(retry_response) or "unknown",
+                                    "retried": True,
+                                    "recovered": False,
+                                    "partial_repair": len(retry_rule_ids) < len(eligible_rule_ids),
+                                })
+                            else:
+                                parse_failure_diagnostics.append({
+                                    "rule_id": rule_id,
+                                    "failure_kind": initial_kind,
+                                    "diagnostic_subcode": initial_sub,
+                                    "finish_reason": _ct_response_finish_reason(response) or "unknown",
+                                    "retried": True,
+                                    "recovered": True,
+                                    "partial_repair": len(retry_rule_ids) < len(eligible_rule_ids),
+                                })
                         isolated_rule_failures.update(
                             retry_partition.rule_failures
                         )
@@ -3169,8 +3265,15 @@ async def _extract_exam_lab_batch_uncached(
                     except Exception as retry_exc:  # noqa: BLE001
                         # 重试响应的顶层/范围错误仍闭合失败规则；首轮
                         # 已通过的其它规则保留，不把异常扩散回它们。
+                        retry_sub = getattr(retry_exc, "diagnostic_subcode", getattr(retry_exc, "failure_kind", "value"))
                         logger.warning("exam_lab_fact_retry_failed")
+                        logger.warning(
+                            "medqc_exam_lab_retry_diagnostic diagnostic_subcode=%s finish_reason=%s",
+                            retry_sub,
+                            _ct_response_finish_reason(retry_response) if retry_response is not None else "unknown",
+                        )
                         for rule_id in retry_rule_ids:
+                            initial_kind = isolated_rule_failures.get(rule_id, "value")
                             isolated_rule_failures.setdefault(
                                 rule_id,
                                 getattr(retry_exc, "failure_kind", "value"),
@@ -3181,61 +3284,128 @@ async def _extract_exam_lab_batch_uncached(
                                     if isinstance(retry_exc, asyncio.TimeoutError)
                                     else classify_luxian_0609_llm_call_failure(retry_exc)
                                 )
+                            elif safe_model_output_reason(retry_response) == "model_output_truncated":
+                                budget_rule_failures[rule_id] = "model_output_truncated"
+                            parse_failure_diagnostics.append({
+                                "rule_id": rule_id,
+                                "failure_kind": initial_kind,
+                                "diagnostic_subcode": partition.rule_failure_subcodes.get(rule_id, initial_kind),
+                                "final_failure_kind": getattr(retry_exc, "failure_kind", "value"),
+                                "final_diagnostic_subcode": retry_sub,
+                                "finish_reason": _ct_response_finish_reason(retry_response) if retry_response is not None else "unknown",
+                                "retried": True,
+                                "recovered": False,
+                                "partial_repair": len(retry_rule_ids) < len(eligible_rule_ids),
+                            })
         except (ExamLabFactParseError, ValueError) as exc:
             # 顶层 JSON/schema、规则/事件身份、引用范围错误，以及
             # 非受控 ValueError，仍按原合同让整批进入一次重试。
             failure_kind = getattr(exc, "failure_kind", "value")
+            failure_subcode = getattr(exc, "diagnostic_subcode", failure_kind)
             parse_failure_kinds.append(failure_kind)
-            retried_rule_count += len(eligible_rule_ids)
             logger.warning(
                 "exam_lab_fact_parse_failed parse_failure_kind=%s",
                 failure_kind,
             )
-            logger.warning(
-                "exam_lab_fact_parse_failed parse_failure_kind=%s; retrying once",
-                failure_kind,
-            )
-            llm_call_count += 1
-            retry_response_received = False
-            try:
-                # 整批补核不再原样重发：指明失败类别与位置，附脱敏后的上次输出。
-                retry_response = await _generate_exam_lab_fact_response(
-                    llm_client=llm_client,
-                    selected_rule_ids=eligible_rule_ids,
-                    projection=projection,
-                    retry_hint=_exam_lab_retry_hint(
-                        failure_kinds=(failure_kind,),
-                        details=getattr(exc, "details", ()),
-                        response=response,
-                        rule_ids=eligible_rule_ids,
-                    ),
-                )
-                retry_response_received = True
-                retry_prompt, retry_completion, retry_total, retry_elapsed = _usage(retry_response)
-                prompt_tokens += retry_prompt
-                completion_tokens += retry_completion
-                total_tokens += retry_total
-                api_time += retry_elapsed
-                retry_partition = parse_exam_lab_fact_response_isolated(
-                    response=retry_response,
-                    selected_rule_ids=eligible_rule_ids,
-                    projection=projection,
-                    _strict_parser=parse_exam_lab_fact_response,
-                )
-                text_facts = retry_partition.facts
-                isolated_rule_failures = dict(retry_partition.rule_failures)
-                parse_failure_kinds.extend(isolated_rule_failures.values())
-                recovered_rule_count += len(eligible_rule_ids) - len(isolated_rule_failures)
-            except Exception as retry_exc:  # noqa: BLE001
-                logger.warning("exam_lab_fact_retry_failed")
+            if not follow_up_fits(llm_client):
                 text_facts = None
-                if not retry_response_received:
-                    budget_rule_failures = dict.fromkeys(
-                        eligible_rule_ids,
-                        "model_timeout"
-                        if isinstance(retry_exc, asyncio.TimeoutError)
-                        else classify_luxian_0609_llm_call_failure(retry_exc),
+                if safe_model_output_reason(response) == "model_output_truncated":
+                    budget_rule_failures = dict.fromkeys(eligible_rule_ids, "model_output_truncated")
+                for rule_id in eligible_rule_ids:
+                    parse_failure_diagnostics.append({
+                        "rule_id": rule_id,
+                        "failure_kind": failure_kind,
+                        "diagnostic_subcode": failure_subcode,
+                        "finish_reason": _ct_response_finish_reason(response) or "unknown",
+                        "retried": False,
+                        "recovered": False,
+                        "skipped_reason": "execution_budget_exhausted",
+                    })
+            else:
+                retried_rule_count += len(eligible_rule_ids)
+                logger.warning(
+                    "exam_lab_fact_parse_failed parse_failure_kind=%s; retrying once",
+                    failure_kind,
+                )
+                llm_call_count += 1
+                retry_response_received = False
+                retry_response_batch: Mapping[str, Any] | None = None
+                try:
+                    # 整批补核不再原样重发：指明失败类别与位置，附脱敏后的上次输出。
+                    retry_response_batch = await _generate_exam_lab_fact_response(
+                        llm_client=llm_client,
+                        selected_rule_ids=eligible_rule_ids,
+                        projection=projection,
+                        retry_hint=_exam_lab_retry_hint(
+                            failure_kinds=(failure_kind,),
+                            details=getattr(exc, "details", ()),
+                            response=response,
+                            rule_ids=eligible_rule_ids,
+                        ),
                     )
+                    retry_response_received = True
+                    retry_prompt, retry_completion, retry_total, retry_elapsed = _usage(retry_response_batch)
+                    prompt_tokens += retry_prompt
+                    completion_tokens += retry_completion
+                    total_tokens += retry_total
+                    api_time += retry_elapsed
+                    retry_partition = parse_exam_lab_fact_response_isolated(
+                        response=retry_response_batch,
+                        selected_rule_ids=eligible_rule_ids,
+                        projection=projection,
+                        _strict_parser=parse_exam_lab_fact_response,
+                    )
+                    text_facts = retry_partition.facts
+                    isolated_rule_failures = dict(retry_partition.rule_failures)
+                    parse_failure_kinds.extend(isolated_rule_failures.values())
+                    recovered_rule_count += len(eligible_rule_ids) - len(isolated_rule_failures)
+                    for rule_id in eligible_rule_ids:
+                        final_kind = isolated_rule_failures.get(rule_id)
+                        if final_kind is not None and safe_model_output_reason(retry_response_batch) == "model_output_truncated":
+                            budget_rule_failures[rule_id] = "model_output_truncated"
+                        parse_failure_diagnostics.append({
+                            "rule_id": rule_id,
+                            "failure_kind": failure_kind,
+                            "diagnostic_subcode": failure_subcode,
+                            **({
+                                "final_failure_kind": final_kind,
+                                "final_diagnostic_subcode": retry_partition.rule_failure_subcodes.get(rule_id, final_kind),
+                            } if final_kind is not None else {}),
+                            "finish_reason": _ct_response_finish_reason(retry_response_batch) or "unknown",
+                            "retried": True,
+                            "recovered": final_kind is None,
+                            "partial_repair": False,
+                        })
+                except Exception as retry_exc:  # noqa: BLE001
+                    retry_sub = getattr(retry_exc, "diagnostic_subcode", getattr(retry_exc, "failure_kind", "value"))
+                    logger.warning("exam_lab_fact_retry_failed")
+                    logger.warning(
+                        "medqc_exam_lab_retry_diagnostic diagnostic_subcode=%s finish_reason=%s",
+                        retry_sub,
+                        _ct_response_finish_reason(retry_response_batch) if retry_response_batch is not None else "unknown",
+                    )
+                    text_facts = None
+                    if not retry_response_received:
+                        budget_rule_failures = dict.fromkeys(
+                            eligible_rule_ids,
+                            "model_timeout"
+                            if isinstance(retry_exc, asyncio.TimeoutError)
+                            else classify_luxian_0609_llm_call_failure(retry_exc),
+                        )
+                    elif safe_model_output_reason(retry_response_batch) == "model_output_truncated":
+                        budget_rule_failures = dict.fromkeys(eligible_rule_ids, "model_output_truncated")
+                    for rule_id in eligible_rule_ids:
+                        parse_failure_diagnostics.append({
+                            "rule_id": rule_id,
+                            "failure_kind": failure_kind,
+                            "diagnostic_subcode": failure_subcode,
+                            "final_failure_kind": getattr(retry_exc, "failure_kind", "value"),
+                            "final_diagnostic_subcode": retry_sub,
+                            "finish_reason": _ct_response_finish_reason(retry_response_batch) if retry_response_batch is not None else "unknown",
+                            "retried": True,
+                            "recovered": False,
+                            "partial_repair": False,
+                        })
         result_conflicts: Mapping[int, tuple[str, ...]] = {}
         analysis_gaps: Mapping[int, tuple[tuple[str, str], ...]] = {}
         incomplete_specialty_rule_ids: set[str] = set()
@@ -3332,6 +3502,7 @@ async def _extract_exam_lab_batch_uncached(
         completion_tokens=completion_tokens, total_tokens=total_tokens, api_time=api_time,
         first_success_count=first_success_count, retried_rule_count=retried_rule_count,
         recovered_rule_count=recovered_rule_count, parse_failure_kinds=tuple(parse_failure_kinds),
+        parse_failure_diagnostics=tuple(parse_failure_diagnostics),
     )
 
 
@@ -3375,6 +3546,7 @@ async def _extract_exam_lab_batches_legacy(
     incomplete_specialty_rules: set[str] = set()
     transport_rules: set[str] = set()
     failure_kinds: list[str] = []
+    failure_diagnostics: list[Mapping[str, Any]] = []
     counts = dict.fromkeys(("llm_call_count", "prompt_tokens", "completion_tokens", "total_tokens",
                            "first_success_count", "retried_rule_count", "recovered_rule_count"), 0)
     api_time = 0.0
@@ -3419,6 +3591,7 @@ async def _extract_exam_lab_batches_legacy(
             counts[key] += getattr(result, key)
         api_time += result.api_time
         failure_kinds.extend(result.parse_failure_kinds)
+        failure_diagnostics.extend(result.parse_failure_diagnostics)
         transport_rules.update(result.transport_rule_ids)
         failures.update(result.rule_failures)
         budget_failures.update(result.budget_rule_failures)
@@ -3439,7 +3612,8 @@ async def _extract_exam_lab_batches_legacy(
         incomplete_specialty_rule_ids=frozenset(incomplete_specialty_rules),
         result_conflicts=conflicts, analysis_gaps=gaps,
         transport_rule_ids=frozenset(transport_rules), api_time=api_time,
-        parse_failure_kinds=tuple(failure_kinds), **counts,
+        parse_failure_kinds=tuple(failure_kinds),
+        parse_failure_diagnostics=tuple(failure_diagnostics), **counts,
     ), requested_rule_count
 
 
@@ -3574,6 +3748,7 @@ async def execute_luxian_0609_native_exam_lab_rules(
     llm_call_count = prompt_tokens = completion_tokens = total_tokens = 0
     api_time = 0.0
     parse_failure_kinds: list[str] = []
+    parse_failure_diagnostics: list[Mapping[str, Any]] = []
     model_rule_count = first_success_count = retried_rule_count = recovered_rule_count = 0
     ct_review: Any | None = None
     ct_response_task: asyncio.Task[Mapping[str, Any]] | None = None
@@ -3893,22 +4068,35 @@ async def execute_luxian_0609_native_exam_lab_rules(
                     elif ct_frozen_payload is None:
                         llm_call_count += 1
 
-                        async def generate_ct_response(*, full_context: bool = False) -> Mapping[str, Any]:
+                        async def generate_ct_response(
+                            *,
+                            full_context: bool = False,
+                            prompt_override: str | None = None,
+                            response_format_override: Mapping[str, Any] | None = None,
+                        ) -> Mapping[str, Any]:
                             prompt_text = (
-                                build_ct_fact_prompt(ct_review, full_context=True)
+                                prompt_override
+                                if prompt_override is not None
+                                else build_ct_fact_prompt(ct_review, full_context=True)
                                 if full_context
                                 else build_ct_fact_prompt(ct_review)
                             )
+                            extra_kwargs = structured_output_kwargs(llm_client)
                             if _supports_strict_json_schema(llm_client):
                                 return await cast(_SinglePassCtClient, llm_client).generate(
                                     prompt_text,
-                                    response_format=ct_fact_response_format(ct_review),
+                                    response_format=(
+                                        response_format_override
+                                        if response_format_override is not None
+                                        else ct_fact_response_format(ct_review)
+                                    ),
                                     allow_length_retry=False,
-                                    **structured_output_kwargs(llm_client),
+                                    **extra_kwargs,
                                 )
                             return await cast(_SinglePassCtClient, llm_client).generate(
                                 prompt_text,
                                 allow_length_retry=False,
+                                **extra_kwargs,
                             )
 
                         # 06-01-01 的 CT/医嘱一致性与其余检查检验规则不共享
@@ -5432,6 +5620,7 @@ async def execute_luxian_0609_native_exam_lab_rules(
                 retried_rule_count += batch_result.retried_rule_count
                 recovered_rule_count += batch_result.recovered_rule_count
                 parse_failure_kinds.extend(batch_result.parse_failure_kinds)
+                parse_failure_diagnostics.extend(batch_result.parse_failure_diagnostics)
                 text_facts = batch_result.facts
                 isolated_rule_failures = batch_result.rule_failures
                 result_conflicts = batch_result.result_conflicts
@@ -5603,6 +5792,190 @@ async def execute_luxian_0609_native_exam_lab_rules(
 
     if ct_review is not None:
         ct_payload = ct_frozen_payload
+        ct_last_response: Mapping[str, Any] | None = None
+        ct_retried = False
+        ct_recovered = False
+        ct_used_full_context = False
+
+        async def _decode_and_evaluate_ct_with_repair(
+            raw_response: Mapping[str, Any],
+            *,
+            full_context: bool,
+        ) -> tuple[Any | None, Mapping[str, Any] | None, str | None]:
+            nonlocal llm_call_count, prompt_tokens, completion_tokens, total_tokens, api_time
+            nonlocal retried_rule_count, recovered_rule_count, ct_retried, ct_recovered, ct_last_response
+
+            ct_last_response = raw_response
+            try:
+                parsed_payload = decode_ct_fact_payload(raw_response)
+                evaluated = evaluate_ct_review(ct_review, parsed_payload, full_context=full_context)
+                return evaluated, parsed_payload, None
+            except CtEvidenceBudgetExceeded:
+                return None, None, "ct_evidence_budget_exceeded"
+            except (CtFactParseError, TypeError, ValueError) as first_err:
+                initial_kind = (
+                    first_err.failure_kind
+                    if isinstance(first_err, CtFactParseError)
+                    else "value"
+                )
+                initial_finish = _ct_response_finish_reason(raw_response) or "unknown"
+                parse_failure_kinds.append(initial_kind)
+                logger.warning(
+                    "ct_order_consistency_parse_failed rule_id=%s failure_kind=%s finish_reason=%s "
+                    "valid_pairs=%d failed_pairs=%d full_context=%s",
+                    CT_CONSISTENCY_RULE,
+                    initial_kind,
+                    initial_finish,
+                    len(first_err.valid_event_items) if isinstance(first_err, CtFactParseError) else 0,
+                    len(first_err.failed_identities) if isinstance(first_err, CtFactParseError) else 0,
+                    full_context,
+                )
+                can_repair = (
+                    isinstance(first_err, CtFactParseError)
+                    and not ct_retried
+                    and ct_response_task is not None
+                    and llm_client is not None
+                    and follow_up_fits(llm_client)
+                )
+                if not can_repair:
+                    reason = safe_model_output_reason(raw_response)
+                    parse_failure_diagnostics.append({
+                        "rule_id": CT_CONSISTENCY_RULE,
+                        "failure_kind": initial_kind,
+                        "diagnostic_subcode": initial_kind,
+                        "finish_reason": initial_finish,
+                        "retried": False,
+                        "recovered": False,
+                        "full_context": full_context,
+                    })
+                    return None, None, (
+                        "model_output_truncated"
+                        if reason == "model_output_truncated"
+                        else "exam_lab_llm_invalid_output"
+                    )
+
+                ct_retried = True
+                retried_rule_count += 1
+                repair_prompt, repair_identities, include_unmatched = build_ct_repair_prompt(
+                    ct_review, first_err, full_context=full_context,
+                )
+                expected_total = sum(
+                    len(_ct_event_orders(ct_review.events[pos - 1]))
+                    for pos in ct_review.eligible_positions
+                )
+                is_partial_repair = (
+                    bool(first_err.valid_event_items)
+                    and (
+                        (bool(repair_identities) and len(repair_identities) < expected_total)
+                        or (not repair_identities and include_unmatched)
+                    )
+                )
+                llm_call_count += 1
+                try:
+                    repair_response = await generate_ct_response(
+                        full_context=full_context,
+                        prompt_override=repair_prompt,
+                        response_format_override=(
+                            ct_fact_repair_response_format(target_identities=repair_identities)
+                            if is_partial_repair
+                            else None
+                        ),
+                    )
+                    ct_last_response = repair_response
+                    used_p, used_c, used_t, used_tm = _usage(repair_response)
+                    prompt_tokens += used_p
+                    completion_tokens += used_c
+                    total_tokens += used_t
+                    api_time += used_tm
+                except Exception as repair_call_err:  # noqa: BLE001
+                    from ..llm_token_budget import is_budget_error
+                    from ..qc_execution_errors import safe_exception_failure
+
+                    if is_budget_error(repair_call_err):
+                        raise
+                    call_reason = safe_exception_failure(repair_call_err)["reason_code"]
+                    parse_failure_diagnostics.append({
+                        "rule_id": CT_CONSISTENCY_RULE,
+                        "failure_kind": initial_kind,
+                        "diagnostic_subcode": initial_kind,
+                        "final_failure_kind": call_reason,
+                        "finish_reason": initial_finish,
+                        "retried": True,
+                        "recovered": False,
+                        "partial_repair": is_partial_repair,
+                        "repaired_pair_count": len(repair_identities),
+                        "full_context": full_context,
+                    })
+                    return None, None, call_reason
+
+                try:
+                    repair_payload = decode_ct_fact_payload(repair_response)
+                    if is_partial_repair:
+                        final_payload = merge_ct_repair_payload(
+                            base_valid_events=first_err.valid_event_items,
+                            base_unmatched=first_err.unmatched_valid,
+                            repair_payload=repair_payload,
+                            expected_repair_identities=repair_identities,
+                            include_unmatched=include_unmatched,
+                        )
+                    else:
+                        final_payload = repair_payload
+                    evaluated = evaluate_ct_review(
+                        ct_review, final_payload, full_context=full_context,
+                    )
+                    ct_recovered = True
+                    recovered_rule_count += 1
+                    parse_failure_diagnostics.append({
+                        "rule_id": CT_CONSISTENCY_RULE,
+                        "failure_kind": initial_kind,
+                        "diagnostic_subcode": initial_kind,
+                        "finish_reason": initial_finish,
+                        "retried": True,
+                        "recovered": True,
+                        "partial_repair": is_partial_repair,
+                        "repaired_pair_count": len(repair_identities),
+                        "full_context": full_context,
+                    })
+                    return evaluated, final_payload, None
+                except CtEvidenceBudgetExceeded:
+                    return None, None, "ct_evidence_budget_exceeded"
+                except (CtFactParseError, TypeError, ValueError) as repair_parse_err:
+                    final_kind = (
+                        repair_parse_err.failure_kind
+                        if isinstance(repair_parse_err, CtFactParseError)
+                        else "value"
+                    )
+                    final_finish = _ct_response_finish_reason(repair_response) or "unknown"
+                    parse_failure_kinds.append(final_kind)
+                    logger.warning(
+                        "ct_order_consistency_repair_failed rule_id=%s initial_kind=%s final_kind=%s "
+                        "finish_reason=%s partial_repair=%s",
+                        CT_CONSISTENCY_RULE,
+                        initial_kind,
+                        final_kind,
+                        final_finish,
+                        is_partial_repair,
+                    )
+                    parse_failure_diagnostics.append({
+                        "rule_id": CT_CONSISTENCY_RULE,
+                        "failure_kind": initial_kind,
+                        "diagnostic_subcode": initial_kind,
+                        "final_failure_kind": final_kind,
+                        "final_diagnostic_subcode": final_kind,
+                        "finish_reason": final_finish,
+                        "retried": True,
+                        "recovered": False,
+                        "partial_repair": is_partial_repair,
+                        "repaired_pair_count": len(repair_identities),
+                        "full_context": full_context,
+                    })
+                    reason = safe_model_output_reason(repair_response)
+                    return None, None, (
+                        "model_output_truncated"
+                        if reason == "model_output_truncated"
+                        else "exam_lab_llm_invalid_output"
+                    )
+
         if ct_response_task is not None:
             try:
                 ct_response = await ct_response_task
@@ -5623,11 +5996,9 @@ async def execute_luxian_0609_native_exam_lab_rules(
                     raise
                 ct_model_failure = safe_exception_failure(error)["reason_code"]
             if ct_model_failure is None:
-                try:
-                    ct_payload = json.loads(_response_text(ct_response))
-                except (TypeError, ValueError):
-                    ct_model_failure = "exam_lab_llm_invalid_output"
-        ct_used_full_context = False
+                ct_evaluation, ct_payload, ct_model_failure = await _decode_and_evaluate_ct_with_repair(
+                    ct_response, full_context=False,
+                )
         if (
             ct_model_failure is None
             and ct_response_task is not None
@@ -5635,6 +6006,7 @@ async def execute_luxian_0609_native_exam_lab_rules(
             and needs_ct_full_context_verification(ct_review, ct_payload)
         ):
             # 长病程筛选模式下若存在未覆盖的 absent，须用完整病程复核一次后才能形成最终判定。
+            ct_evaluation = None
             llm_call_count += 1
             try:
                 ct_full_response = await generate_ct_response(full_context=True)
@@ -5652,18 +6024,28 @@ async def execute_luxian_0609_native_exam_lab_rules(
                 if is_budget_error(error):
                     raise
                 ct_model_failure = safe_exception_failure(error)["reason_code"]
-            if ct_model_failure is None:
-                try:
-                    ct_payload = json.loads(_response_text(ct_full_response))
-                except (TypeError, ValueError):
-                    ct_model_failure = "exam_lab_llm_invalid_output"
             ct_used_full_context = True
+            if ct_model_failure is None:
+                ct_evaluation, ct_payload, ct_model_failure = await _decode_and_evaluate_ct_with_repair(
+                    ct_full_response, full_context=True,
+                )
         if ct_model_failure is None and ct_evaluation is None:
             try:
                 ct_evaluation = evaluate_ct_review(ct_review, ct_payload, full_context=ct_used_full_context)
             except CtEvidenceBudgetExceeded:
                 ct_model_failure = "ct_evidence_budget_exceeded"
-            except (TypeError, ValueError):
+            except (CtFactParseError, TypeError, ValueError) as eval_err:
+                fail_kind = eval_err.failure_kind if isinstance(eval_err, CtFactParseError) else "value"
+                parse_failure_kinds.append(fail_kind)
+                parse_failure_diagnostics.append({
+                    "rule_id": CT_CONSISTENCY_RULE,
+                    "failure_kind": fail_kind,
+                    "diagnostic_subcode": fail_kind,
+                    "finish_reason": _ct_response_finish_reason(ct_last_response) if ct_last_response else "unknown",
+                    "retried": ct_retried,
+                    "recovered": False,
+                    "full_context": ct_used_full_context,
+                })
                 ct_model_failure = "exam_lab_llm_invalid_output"
 
         display_count_before_ct = len(customer_display_facts)
@@ -5688,7 +6070,8 @@ async def execute_luxian_0609_native_exam_lab_rules(
                     else ct_freeze_key
                 )
                 save_facts("ct_order_consistency", save_key, ct_payload)
-            first_success_count += int(ct_review.needs_model)
+            if not ct_retried:
+                first_success_count += int(ct_review.needs_model)
             if (
                 not any(not ev.excluded for ev in handbook_ledger.events["exam"])
                 and ct_evaluation.status in {"data_gap", "not_applicable"}
@@ -5815,6 +6198,18 @@ async def execute_luxian_0609_native_exam_lab_rules(
             _result(rule_id, status, "exam_lab_customer_prompt", executor_type="llm")
         )
 
+    unique_parse_failure_kinds = tuple(dict.fromkeys(parse_failure_kinds))
+    diagnostic_semantic_snapshot = (
+        {
+            "schema_version": "exam-lab-parse-diagnostic-v1",
+            "stage": "model_output_validation",
+            "parse_failure_kinds": list(unique_parse_failure_kinds),
+            "parse_failure_diagnostics": [dict(item) for item in parse_failure_diagnostics],
+        }
+        if parse_failure_diagnostics
+        else None
+    )
+
     return NativeExamLabExecutionResult(
         results=tuple(results),
         planned_rule_ids=selected,
@@ -5830,7 +6225,9 @@ async def execute_luxian_0609_native_exam_lab_rules(
         completion_tokens=completion_tokens,
         total_tokens=total_tokens,
         api_time=api_time,
-        parse_failure_kinds=tuple(dict.fromkeys(parse_failure_kinds)),
+        parse_failure_kinds=unique_parse_failure_kinds,
+        parse_failure_diagnostics=tuple(parse_failure_diagnostics),
+        diagnostic_semantic_snapshot=diagnostic_semantic_snapshot,
         model_execution_stats={
             "requested_rule_count": model_rule_count,
             "first_success_rule_count": first_success_count,

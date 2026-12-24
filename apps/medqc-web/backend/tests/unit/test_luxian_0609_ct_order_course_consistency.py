@@ -524,8 +524,11 @@ async def test_native_execution_shares_ledger_and_isolates_bad_model_from_report
     by_rule = {d.rule_id: d for d in result.decisions}
     assert by_rule[RULE_ID].reason_code == "model_invalid_output"
     assert by_rule[REPORT_RULE_ID].reason_code == "requirement_satisfied"
-    assert client.calls == result.llm_call_count == 1
-    assert result.total_tokens == 120
+    # 首次无效输出后最多触发 1 次受控修正重试，仍无效时保留 model_invalid_output 且不污染 06-01-03。
+    assert client.calls == result.llm_call_count == 2
+    assert result.total_tokens == 240
+    assert result.model_execution_stats["retried_rule_count"] == 1
+    assert result.model_execution_stats["recovered_rule_count"] == 0
 
 
 @pytest.mark.asyncio
