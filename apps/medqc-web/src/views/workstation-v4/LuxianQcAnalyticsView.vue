@@ -252,7 +252,7 @@
                 <span class="panel-note">{{
                   confirmedResultsOnly
                     ? '仅统计确定问题病历'
-                    : '红：确定问题 · 橙：资料待核实 · 灰：待判断'
+                    : '红：确定问题 · 橙：数据不足 · 灰：需人工复核'
                 }}</span>
               </header>
               <div
@@ -408,11 +408,11 @@
                         <em
                           v-if="!confirmedResultsOnly && item.data_gap_count"
                           class="is-warning"
-                        >待核实 {{ item.data_gap_count.toLocaleString() }}</em>
+                        >数据不足 {{ item.data_gap_count.toLocaleString() }}</em>
                         <em
                           v-if="!confirmedResultsOnly && item.uncertain_count"
                           class="is-neutral"
-                        >待判断 {{ item.uncertain_count.toLocaleString() }}</em>
+                        >需人工复核 {{ item.uncertain_count.toLocaleString() }}</em>
                       </span>
                     </span>
                     <span class="rule-count">
@@ -511,6 +511,13 @@ interface AnalyticsPayload {
     canonical_invalid_or_missing_total: number
   }
   status_distribution: Array<{ status: Status; count: number }>
+  seven_state_counts?: Record<string, number>
+  seven_state_distribution?: Array<{
+    code: string
+    status: string
+    label: string
+    count: number
+  }>
   department_options?: string[]
   department_distribution: Array<RiskDistributionMetrics & { department: string }>
   physician_distribution: Array<RiskDistributionMetrics & { physician: string }>
@@ -713,20 +720,52 @@ const departmentOptions = computed(() => {
   ]
   return merged.map((dept) => ({ label: dept, value: dept }))
 })
-const statusItems = computed(() =>
-  STATUS_META.filter((meta) => !confirmedResultsOnly.value || !DEMO_HIDDEN_STATUSES.has(meta.status))
+const SEVEN_STATE_COLOR_BY_CODE: Record<string, string> = {
+  S01: '#10b981',
+  S02: '#ef4444',
+  S03: '#94a3b8',
+  S04: '#f59e0b',
+  S05: '#64748b',
+  S06: '#3b82f6',
+  S07: '#dc2626',
+}
+const DEMO_HIDDEN_SEVEN_STATES = new Set(['S04', 'S05', 'S06', 'S07'])
+
+const statusItems = computed(() => {
+  const sevenDist = payload.value?.seven_state_distribution
+  if (Array.isArray(sevenDist) && sevenDist.length > 0) {
+    return sevenDist
+      .filter((item) => !confirmedResultsOnly.value || !DEMO_HIDDEN_SEVEN_STATES.has(item.code))
+      .map((item) => ({
+        status: item.status || item.code,
+        code: item.code,
+        label: item.label || item.code,
+        color: SEVEN_STATE_COLOR_BY_CODE[item.code] || '#94a3b8',
+        count: Number(item.count || 0),
+      }))
+      .filter((item) => item.count > 0)
+  }
+  return STATUS_META.filter(
+    (meta) => !confirmedResultsOnly.value || !DEMO_HIDDEN_STATUSES.has(meta.status),
+  )
     .map((meta) => ({
       ...meta,
+      code: '',
       count: Number(
         payload.value?.status_distribution.find((item) => item.status === meta.status)?.count || 0,
       ),
     }))
-    .filter((item) => item.count > 0),
-)
+    .filter((item) => item.count > 0)
+})
 const statusTotal = computed(() => statusItems.value.reduce((total, item) => total + item.count, 0))
 const primaryConcernTotal = computed(() =>
   statusItems.value
-    .filter((item) => ['non_compliant', 'data_gap', 'uncertain'].includes(item.status))
+    .filter(
+      (item) =>
+        ['non_compliant', 'data_gap', 'uncertain', 'manual_review', 'technical_error'].includes(
+          item.status,
+        ) || ['S02', 'S04', 'S05', 'S07'].includes(item.code),
+    )
     .reduce((total, item) => total + item.count, 0),
 )
 const statusRingBackground = computed(() => {
@@ -849,9 +888,9 @@ const kpiCards = computed(() => {
   ]
   if (!confirmedResultsOnly.value) {
     cards.push({
-      label: '资料待核实',
+      label: '数据不足',
       value: payload.value?.kpis.records_with_data_gap || 0,
-      detail: '至少一项资料待核实',
+      detail: '至少一项数据不足',
       tone: 'warning',
     })
   }
@@ -874,7 +913,7 @@ function riskBarAriaLabel(name: string, item: ResolvedRiskMetrics) {
   if (confirmedResultsOnly.value) {
     return `${name}风险分布：共 ${item.problemTotal.toLocaleString()} 份确定问题病历`
   }
-  return `${name}风险分布：共 ${item.problemTotal.toLocaleString()} 份问题病历（确定问题 ${item.primaryNonCompliant.toLocaleString()}，资料待核实 ${item.primaryDataGap.toLocaleString()}，待判断 ${item.primaryUncertain.toLocaleString()}）`
+  return `${name}风险分布：共 ${item.problemTotal.toLocaleString()} 份问题病历（确定问题 ${item.primaryNonCompliant.toLocaleString()}，数据不足 ${item.primaryDataGap.toLocaleString()}，需人工复核 ${item.primaryUncertain.toLocaleString()}）`
 }
 function ruleEventConcernTotal(item: AnalyticsPayload['rule_distribution'][number]) {
   if (confirmedResultsOnly.value) return nonNegativeCount(item.non_compliant_count)

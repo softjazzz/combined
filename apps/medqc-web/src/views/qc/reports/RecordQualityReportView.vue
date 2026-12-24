@@ -345,6 +345,21 @@
               </template>
               <p v-else class="empty">不可用</p>
             </div>
+            <div
+              v-if="!confirmedResultsOnly && sevenStateDistribution.length"
+              class="data-panel mq-card"
+              data-testid="seven-state-distribution"
+            >
+              <h3>七态分布</h3>
+              <div
+                v-for="item in sevenStateDistribution"
+                :key="item.code"
+                class="data-row"
+              >
+                <span>{{ item.label }}</span
+                ><strong>{{ item.count }}</strong>
+              </div>
+            </div>
           </div>
           <div class="top-panel mq-card">
             <div class="top-head">
@@ -785,6 +800,26 @@ const defectTypeDistribution = computed(() =>
   filterDistribution(report.value?.defect_type_distribution),
 )
 const documentDistribution = computed(() => filterDistribution(report.value?.document_distribution))
+const SEVEN_STATE_ORDER: Array<{ code: string; label: string }> = [
+  { code: 'S01', label: '合规' },
+  { code: 'S02', label: '不合规' },
+  { code: 'S03', label: '不适用' },
+  { code: 'S04', label: '数据不足' },
+  { code: 'S05', label: '需人工复核' },
+  { code: 'S06', label: '暂未到评价时点' },
+  { code: 'S07', label: '技术异常' },
+]
+const sevenStateDistribution = computed(() => {
+  const counts = report.value?.kpis.seven_state_counts
+  if (!counts || typeof counts !== 'object') return []
+  const hasAnyKey = SEVEN_STATE_ORDER.some((entry) => typeof counts[entry.code] === 'number')
+  if (!hasAnyKey) return []
+  return SEVEN_STATE_ORDER.map((entry) => ({
+    code: entry.code,
+    label: entry.label,
+    count: Number(counts[entry.code] || 0),
+  }))
+})
 const optionalColumns = computed<Array<{ key: ColumnKey; label: string }>>(() => [
   ...baseColumns.map((column) => ({
     ...column,

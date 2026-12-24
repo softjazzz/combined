@@ -12,6 +12,7 @@ export interface JobRuleBreakdownRow {
   not_executed: number
   tokens_total: number
   defect_rate: number
+  seven_state_counts?: Record<string, number>
 }
 
 export interface JobRuleBreakdownResponse {
@@ -20,6 +21,7 @@ export interface JobRuleBreakdownResponse {
   total_rules: number
   total_items: number
   total_defects: number
+  seven_state_counts?: Record<string, number>
   rules: JobRuleBreakdownRow[]
 }
 
@@ -35,6 +37,12 @@ export interface EvaluationItemRow {
   rule_name: string
   status: string
   reason_code: string
+  business_status_code?: string
+  business_status?: string
+  business_status_label?: string
+  business_reason_summary?: string
+  business_dimension?: string
+  data_gap_subcode?: string | null
   defect_level: string
   score_deduct: number
   executor_type: string
@@ -59,6 +67,7 @@ export interface DepartmentDefectGroup {
   defect_items: number
   data_gap_items: number
   defect_rate: number
+  seven_state_counts?: Record<string, number>
 }
 
 export interface DepartmentDefectSummaryResponse {
@@ -68,6 +77,7 @@ export interface DepartmentDefectSummaryResponse {
   rule_set_key: string | null
   days: number | null
   total_groups: number
+  seven_state_counts?: Record<string, number>
   groups: DepartmentDefectGroup[]
 }
 

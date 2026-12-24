@@ -104,7 +104,7 @@ const STATUS_META: Array<{
   },
   {
     key: 'data_quality_gap',
-    label: '资料待核实',
+    label: QC_RESULT_STATUS_LABELS.data_gap,
     className: 'is-warning',
     attention: true,
   },

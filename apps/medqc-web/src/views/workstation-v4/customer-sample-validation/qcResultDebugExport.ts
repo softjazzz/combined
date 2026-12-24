@@ -89,15 +89,26 @@ function appendContext(lines: string[], context: QcResultDebugContext | undefine
 
 function appendStatusSummary(lines: string[], items: QcDebugResultItem[]) {
   const counts = new Map<string, number>()
+  const sevenCounts = new Map<string, number>()
   items.forEach((item) => {
     const status = text(item.status) || 'unknown'
     counts.set(status, (counts.get(status) || 0) + 1)
+    const code = text(item.business_status_code)
+    if (code) {
+      sevenCounts.set(code, (sevenCounts.get(code) || 0) + 1)
+    }
   })
   if (!counts.size) return
   lines.push('', '状态分布：')
   Array.from(counts.entries())
     .sort(([left], [right]) => left.localeCompare(right))
     .forEach(([status, count]) => lines.push(`- ${status}：${count}`))
+  if (sevenCounts.size) {
+    lines.push('', '业务七态分布：')
+    Array.from(sevenCounts.entries())
+      .sort(([left], [right]) => left.localeCompare(right))
+      .forEach(([code, count]) => lines.push(`- ${code}：${count}`))
+  }
 }
 
 function buildRuleDebugSection(item: QcDebugResultItem, index: number): string {
@@ -107,6 +118,10 @@ function buildRuleDebugSection(item: QcDebugResultItem, index: number): string {
   appendTextSection(lines, '适用文书', item.source_document)
   appendTextSection(lines, '质控点说明', item.qc_point)
   appendTextSection(lines, '客户展示状态', item.displayStatus || item.display_status)
+  appendTextSection(lines, '业务七态编码', item.business_status_code)
+  appendTextSection(lines, '业务七态状态', item.business_status_label)
+  appendTextSection(lines, '业务原因摘要', item.business_reason_summary)
+  appendTextSection(lines, '数据不足子码', item.data_gap_subcode)
   appendTextSection(lines, '原始状态', item.status)
   appendTextSection(lines, '原因码', item.reason_code)
   appendTextSection(lines, '质控结论', item.conclusion)
@@ -170,6 +185,12 @@ export function buildQcResultDebugText(
     missing_fields: item.missing_fields,
     status: item.status,
     display_status: item.displayStatus || item.display_status,
+    business_status_code: item.business_status_code,
+    business_status: item.business_status,
+    business_status_label: item.business_status_label,
+    business_reason_summary: item.business_reason_summary,
+    business_dimension: item.business_dimension,
+    data_gap_subcode: item.data_gap_subcode,
     reason_code: item.reason_code,
     source_document: item.source_document,
     qc_point: item.qc_point,

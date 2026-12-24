@@ -67,6 +67,17 @@ CUSTOMER_RESULT_KEYS = frozenset(
     }
 )
 
+SEVEN_STATE_FIELD_KEYS: tuple[str, ...] = (
+    "business_status_code",
+    "business_status",
+    "business_status_label",
+    "business_reason_summary",
+    "business_dimension",
+    "data_gap_subcode",
+)
+
+SEVEN_STATE_ORDER: tuple[str, ...] = ("S01", "S02", "S03", "S04", "S05", "S06", "S07")
+
 SEVEN_STATE_META: dict[str, dict[str, str]] = {
     "S01": {"code": "S01", "status": "compliant", "label": "合规", "dimension": "clinical"},
     "S02": {"code": "S02", "status": "non_compliant", "label": "不合规", "dimension": "clinical"},
@@ -353,6 +364,10 @@ def project_seven_state_status(item: Mapping[str, Any]) -> dict[str, Any]:
     reason_code = str(item.get("reason_code") or "").strip().lower()
     diag_codes = _collect_diagnostic_codes(item)
     facts = item.get("customer_display_facts")
+    if not isinstance(facts, Mapping):
+        facts = item.get("decision_facts")
+    if not isinstance(facts, Mapping):
+        facts = item.get("facts_json")
     failure_kind = (
         str(facts.get("failure_kind") or "").strip().lower()
         if isinstance(facts, Mapping)
@@ -501,6 +516,80 @@ def project_seven_state_status(item: Mapping[str, Any]) -> dict[str, Any]:
         "business_dimension": meta["dimension"],
         "data_gap_subcode": subcode,
     }
+
+
+def ensure_seven_state_fields(item: Mapping[str, Any]) -> dict[str, Any]:
+    """优先复用已持久化的合法七状态字段；历史记录缺失或不一致时只读安全重建。"""
+
+    raw_status = str(item.get("status") or item.get("result_status") or "").strip().lower()
+    reason_code = str(item.get("reason_code") or "").strip().lower()
+    code_raw = item.get("business_status_code")
+    code = str(code_raw).strip().upper() if isinstance(code_raw, str) and code_raw.strip() else None
+    status_val = str(item.get("business_status") or "").strip().lower()
+    label = str(item.get("business_status_label") or "").strip()
+    summary = str(item.get("business_reason_summary") or "").strip()
+    dimension = str(item.get("business_dimension") or "").strip().lower()
+    subcode_raw = item.get("data_gap_subcode")
+    subcode = str(subcode_raw).strip().upper() if isinstance(subcode_raw, str) and subcode_raw.strip() else None
+
+    if raw_status == "not_executed" and reason_code == "policy_definition_pending":
+        if code is None and status_val == "not_executed" and label and summary and dimension == "system_material":
+            return {
+                "business_status_code": None,
+                "business_status": "not_executed",
+                "business_status_label": label,
+                "business_reason_summary": summary,
+                "business_dimension": "system_material",
+                "data_gap_subcode": None,
+            }
+        return project_seven_state_status(item)
+
+    meta = SEVEN_STATE_META.get(code or "")
+    if meta is not None:
+        raw_consistent = True
+        if raw_status == "compliant" and code != "S01":
+            raw_consistent = False
+        elif raw_status == "non_compliant" and code != "S02":
+            raw_consistent = False
+        elif raw_status == "not_applicable" and code != "S03":
+            raw_consistent = False
+        elif raw_status in {"technical_error", "failed", "error", "technical_error_internal", "rejected_by_system"} and code != "S07":
+            raw_consistent = False
+        elif code == "S04" and subcode not in _DATA_GAP_SUBCODE_LABELS:
+            raw_consistent = False
+        elif code != "S04" and subcode is not None:
+            raw_consistent = False
+
+        if (
+            raw_consistent
+            and status_val == meta["status"]
+            and label == meta["label"]
+            and summary
+            and dimension == meta["dimension"]
+        ):
+            return {
+                "business_status_code": code,
+                "business_status": status_val,
+                "business_status_label": label,
+                "business_reason_summary": summary,
+                "business_dimension": dimension,
+                "data_gap_subcode": subcode if code == "S04" else None,
+            }
+    return project_seven_state_status(item)
+
+
+def summarize_seven_state_counts(items: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    """统一汇总七状态计数（S01–S07），供 API、统计报表与导出共用。"""
+
+    counts: dict[str, int] = {code: 0 for code in SEVEN_STATE_ORDER}
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        seven = ensure_seven_state_fields(item)
+        code = seven.get("business_status_code")
+        if code in counts:
+            counts[code] += 1
+    return counts
 
 _SAFE_CODE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 _CUSTOMER_MESSAGES = {

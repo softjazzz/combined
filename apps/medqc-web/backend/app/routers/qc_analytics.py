@@ -41,6 +41,10 @@ from ..core.security import (
 from ..core.settings import get_settings
 from ..database import connection as db_conn
 from ..services.defect_rectification_service import RectificationError
+from ..services.luxian_0609.customer_renderer import (
+    SEVEN_STATE_ORDER,
+    project_seven_state_status,
+)
 from ..services.qc_workspace.evaluation_items_store import (
     is_evaluation_items_table_ready,
     query_department_defect_summary,
@@ -125,6 +129,30 @@ def _project_safe_evaluation_item(
 ) -> Dict[str, Any]:
     """Strict allowlist projection: replaces 3-coordinates with HMAC record_ref and omits facts_json."""
     evaluated_at = item.get("evaluated_at")
+    facts_raw = item.get("facts_json")
+    if isinstance(facts_raw, str):
+        try:
+            facts_raw = json.loads(facts_raw)
+        except Exception:
+            facts_raw = None
+    if restricted:
+        seven = {
+            "business_status_code": "S02",
+            "business_status": "non_compliant",
+            "business_status_label": "不合规",
+            "business_reason_summary": "不合规",
+            "business_dimension": "clinical",
+            "data_gap_subcode": None,
+        }
+    else:
+        seven = project_seven_state_status(
+            {
+                "rule_id": str(item.get("rule_id") or ""),
+                "status": str(item.get("status") or ""),
+                "reason_code": str(item.get("reason_code") or ""),
+                "customer_display_facts": facts_raw if isinstance(facts_raw, dict) else None,
+            }
+        )
     return {
         "id": str(item.get("id") or ""),
         "job_id": str(item.get("job_id") or ""),
@@ -143,6 +171,7 @@ def _project_safe_evaluation_item(
         "tokens_total": 0 if restricted else int(item.get("tokens_total") or 0),
         "duration_seconds": 0.0 if restricted else float(item.get("duration_seconds") or 0.0),
         "evaluated_at": evaluated_at.isoformat() if isinstance(evaluated_at, datetime) else str(evaluated_at or ""),
+        **seven,
     }
 
 
@@ -293,6 +322,7 @@ async def get_job_rule_breakdown(
                     "total_rules": 0,
                     "total_items": 0,
                     "total_defects": 0,
+                    "seven_state_counts": {code: 0 for code in SEVEN_STATE_ORDER},
                     "rules": [],
                 }
             rules = query_job_rule_breakdown(
@@ -322,15 +352,28 @@ async def get_job_rule_breakdown(
                             "not_executed": 0,
                             "tokens_total": 0,
                             "defect_rate": None,
+                            "seven_state_counts": {"S02": nc},
                         }
                     )
                 rules = trimmed
+            total_seven_state_counts = (
+                {"S02": sum(r["non_compliant"] for r in rules)}
+                if restricted_viewer
+                else {
+                    code: sum(
+                        int((r.get("seven_state_counts") or {}).get(code) or 0)
+                        for r in rules
+                    )
+                    for code in SEVEN_STATE_ORDER
+                }
+            )
             return {
                 "job_id": job_id,
                 "source": "qc_evaluation_items",
                 "total_rules": len(rules),
                 "total_items": sum(r["total_count"] for r in rules),
                 "total_defects": sum(r["non_compliant"] for r in rules),
+                "seven_state_counts": total_seven_state_counts,
                 "rules": rules,
             }
 
@@ -451,7 +494,14 @@ async def get_department_defect_summary(
                 since=since_dt,
             )
             if demo_restricted:
-                groups = [{**g, "data_gap_items": 0} for g in groups]
+                groups = [
+                    {
+                        **g,
+                        "data_gap_items": 0,
+                        "seven_state_counts": {"S02": int(g.get("defect_items") or 0)},
+                    }
+                    for g in groups
+                ]
             return {
                 "source": "qc_evaluation_items",
                 "institute_id": effective_inst,

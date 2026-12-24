@@ -50,6 +50,13 @@ export interface LuxianQcResultAnalysisPayload {
     unavailable_result_total: number
   }
   status_distribution: Array<{ status: LuxianQcAnalysisStatus; count: number }>
+  seven_state_counts?: Record<string, number>
+  seven_state_distribution?: Array<{
+    code: string
+    status: string
+    label: string
+    count: number
+  }>
   rule_distribution: LuxianQcAnalysisRuleItem[]
   physician_distribution: Array<{
     physician: string

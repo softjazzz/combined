@@ -980,7 +980,13 @@ class WorkstationAggregationService:
             "not_applicable",
             "not_executed",
         )
+        from ..luxian_0609.customer_renderer import (
+            SEVEN_STATE_META,
+            SEVEN_STATE_ORDER,
+            ensure_seven_state_fields,
+        )
         status_counts = {status: 0 for status in status_order}
+        seven_state_counts = {code: 0 for code in SEVEN_STATE_ORDER}
         rule_counts: Dict[str, Dict[str, int]] = {}
         rule_problem_records: Dict[str, set[tuple[str, str, str]]] = {}
         rule_non_compliant_records: Dict[str, set[tuple[str, str, str]]] = {}
@@ -1023,7 +1029,7 @@ class WorkstationAggregationService:
                 continue
             department_name = _normalized_department_label(event.get("department"))
             event_statuses = set()
-            validated_items: list[tuple[str, str]] = []
+            validated_items: list[tuple[str, str, Mapping[str, Any]]] = []
             valid_event = True
             delivered_rule_ids: set[str] = set()
             for item in event.get("items", []):
@@ -1048,7 +1054,7 @@ class WorkstationAggregationService:
                     valid_event = False
                     break
                 delivered_rule_ids.add(rule_id)
-                validated_items.append((rule_id, status))
+                validated_items.append((rule_id, status, item))
             if not valid_event:
                 invalid_total += 1
                 continue
@@ -1057,8 +1063,12 @@ class WorkstationAggregationService:
             department_records.setdefault(department_name, set()).add(identity)
             physician_name = _safe_text(event.get("attending_physician")).strip() or "未登记主治医师"
             physician_records.setdefault(physician_name, set()).add(identity)
-            for rule_id, status in validated_items:
+            for rule_id, status, raw_item in validated_items:
                 status_counts[status] += 1
+                seven = ensure_seven_state_fields(raw_item)
+                seven_code = seven.get("business_status_code")
+                if seven_code in seven_state_counts:
+                    seven_state_counts[seven_code] += 1
                 event_statuses.add(status)
                 bucket = rule_counts.setdefault(
                     rule_id,
@@ -1211,6 +1221,17 @@ class WorkstationAggregationService:
             "status_distribution": [
                 {"status": status, "count": status_counts[status]}
                 for status in status_order
+            ],
+            "seven_state_counts": seven_state_counts,
+            "seven_state_distribution": [
+                {
+                    "code": code,
+                    "status": SEVEN_STATE_META[code]["status"],
+                    "label": SEVEN_STATE_META[code]["label"],
+                    "dimension": SEVEN_STATE_META[code]["dimension"],
+                    "count": seven_state_counts[code],
+                }
+                for code in SEVEN_STATE_ORDER
             ],
             "department_options": department_options,
             "department_distribution": department_distribution,

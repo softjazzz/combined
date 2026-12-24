@@ -813,12 +813,24 @@ def _group_metrics(
         if scores_complete
         else None
     )
+    seven_state_counts = {
+        code: sum(int((row.seven_state_counts or {}).get(code) or 0) for row in rows)
+        for code in ("S01", "S02", "S03", "S04", "S05", "S06", "S07")
+    }
     return {
         "record_total": record_total,
         "qc_ready_total": len(rows),
         "scored_total": len(scored) if configured else None,
         "graded_total": graded_total,
         "grade_withheld_total": grade_withheld_total,
+        "seven_state_counts": seven_state_counts,
+        "s01_count": seven_state_counts["S01"],
+        "s02_count": seven_state_counts["S02"],
+        "s03_count": seven_state_counts["S03"],
+        "s04_count": seven_state_counts["S04"],
+        "s05_count": seven_state_counts["S05"],
+        "s06_count": seven_state_counts["S06"],
+        "s07_count": seven_state_counts["S07"],
         "average_score": _mean(scored) if configured else None,
         "top_grade_rate": (
             _rate(
@@ -1254,6 +1266,17 @@ def _record_item(ctx: ReportContext, row: CaseRow) -> dict[str, Any]:
         "score_display": row.score_display,
         "evaluable_coverage": row.evaluable_coverage,
         "coverage_summary": row.coverage_summary,
+        "seven_state_counts": {
+            code: int((row.seven_state_counts or {}).get(code) or 0)
+            for code in ("S01", "S02", "S03", "S04", "S05", "S06", "S07")
+        },
+        "s01_count": int((row.seven_state_counts or {}).get("S01") or 0),
+        "s02_count": int((row.seven_state_counts or {}).get("S02") or 0),
+        "s03_count": int((row.seven_state_counts or {}).get("S03") or 0),
+        "s04_count": int((row.seven_state_counts or {}).get("S04") or 0),
+        "s05_count": int((row.seven_state_counts or {}).get("S05") or 0),
+        "s06_count": int((row.seven_state_counts or {}).get("S06") or 0),
+        "s07_count": int((row.seven_state_counts or {}).get("S07") or 0),
         "formal_included_count": row.formal_included_count,
         "missing_result_count": row.missing_result_count,
         "missing_result_rule_ids": list(row.missing_result_rule_ids),
@@ -1350,6 +1373,13 @@ _CSV_HEADERS = {
     "grade_display": "评级展示",
     "evaluable_coverage": "可评价覆盖率",
     "coverage_summary": "覆盖与保护说明",
+    "s01_count": "合规(S01)",
+    "s02_count": "不合规(S02)",
+    "s03_count": "不适用(S03)",
+    "s04_count": "数据不足(S04)",
+    "s05_count": "需人工复核(S05)",
+    "s06_count": "暂未到评价时点(S06)",
+    "s07_count": "技术异常(S07)",
     "score_status": "计分状态",
     "veto_hit": "单否命中",
     "review_state": "审核状态",
@@ -1447,6 +1477,13 @@ def export_csv(
             "grade_display",
             "evaluable_coverage",
             "coverage_summary",
+            "s01_count",
+            "s02_count",
+            "s03_count",
+            "s04_count",
+            "s05_count",
+            "s06_count",
+            "s07_count",
             "score_status",
             "veto_hit",
             "review_state",
@@ -1488,6 +1525,13 @@ def export_csv(
             "defect_total",
             "average_defect_total",
             "veto_record_total",
+            "s01_count",
+            "s02_count",
+            "s03_count",
+            "s04_count",
+            "s05_count",
+            "s06_count",
+            "s07_count",
         )
         grade_fields = tuple(
             f"grade_rate:{band['name']}"

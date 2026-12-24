@@ -58,7 +58,7 @@
             <div class="insights-rule-foot">
               <span>不合规 {{ rule.non_compliant }}</span>
               <span>合规 {{ rule.compliant }}</span>
-              <span v-if="!confirmedResultsOnly">资料缺口 {{ rule.data_gap }}</span>
+              <span v-if="!confirmedResultsOnly">数据不足 {{ rule.data_gap }}</span>
               <span>Token {{ formatCompactNumber(rule.tokens_total) }}</span>
             </div>
           </button>
@@ -117,9 +117,9 @@
                   <td>
                     <span
                       class="insights-status-pill"
-                      :class="`is-${item.status}`"
+                      :class="`is-${item.business_status || item.status}`"
                     >
-                      {{ statusLabel(item.status) }}
+                      {{ item.business_reason_summary || item.business_status_label || statusLabel(item.status) }}
                     </span>
                   </td>
                   <td class="is-mono is-muted">
@@ -390,7 +390,7 @@ const jobStatusTabs = computed(() => {
     { value: '', label: '全部' },
   ]
   if (!props.confirmedResultsOnly) {
-    base.splice(1, 0, { value: 'data_gap', label: '资料缺口' })
+    base.splice(1, 0, { value: 'data_gap', label: '数据不足' })
   }
   return base
 })
@@ -477,10 +477,12 @@ function statusLabel(status: string): string {
   const map: Record<string, string> = {
     non_compliant: '不合规',
     compliant: '合规',
-    data_gap: '资料缺口',
+    data_gap: '数据不足',
     not_applicable: '不适用',
     not_executed: '未执行',
-    uncertain: '待判断',
+    uncertain: '需人工复核',
+    manual_review: '需人工复核',
+    evaluation_pending: '暂未到评价时点',
     technical_error: '技术异常',
   }
   return map[status] || status

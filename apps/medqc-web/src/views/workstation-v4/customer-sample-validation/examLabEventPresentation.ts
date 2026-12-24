@@ -111,7 +111,11 @@ export function buildExamLabEventPresentation(
           ? '已分析的 CT/MRI 阳性结果'
           : eventStatus === 'not_applicable'
             ? '待评价的 CT/MRI 阳性结果'
-            : '待核实的 CT/MRI 阳性结果'
+            : eventStatus === 'technical_error'
+              ? '技术异常的 CT/MRI 阳性结果'
+              : eventStatus === 'uncertain' || eventStatus === 'evaluation_unknown'
+                ? '需人工复核的 CT/MRI 阳性结果'
+                : '数据不足的 CT/MRI 阳性结果'
 
     const positive = positiveState === 'positive'
     const responseRecordTime =
@@ -153,17 +157,35 @@ export function buildExamLabEventPresentation(
         })
         continue
       }
+      const fallbackStatusLabel =
+        eventStatus === 'not_applicable'
+          ? '不适用'
+          : eventStatus === 'technical_error'
+            ? '技术异常'
+            : eventStatus === 'uncertain' || eventStatus === 'evaluation_unknown'
+              ? '需人工复核'
+              : '数据不足'
+      const fallbackDescription =
+        eventStatus === 'not_applicable'
+          ? '本次事件不适用'
+          : eventStatus === 'technical_error'
+            ? '系统执行或校验异常，暂未能确认报告结果是否已记录'
+            : eventStatus === 'uncertain' || eventStatus === 'evaluation_unknown'
+              ? '存在医学或证据歧义，需人工复核报告结果是否已记录'
+              : '数据不足，暂无法确认报告结果是否已记录'
       events.push({
         eventPosition,
         reportTime,
         positive: false,
         eventStatus,
-        tone: eventStatus === 'not_applicable' ? 'neutral' : 'warning',
-        statusLabel: eventStatus === 'not_applicable' ? '不适用' : '待核实',
-        description:
+        tone:
           eventStatus === 'not_applicable'
-            ? '本次事件不适用'
-            : '资料待核实，暂无法确认报告结果是否已记录',
+            ? 'neutral'
+            : eventStatus === 'technical_error'
+              ? 'danger'
+              : 'warning',
+        statusLabel: fallbackStatusLabel,
+        description: fallbackDescription,
         reportResultLabel: '',
         reportResultTexts: [],
       })
@@ -219,14 +241,26 @@ export function buildExamLabEventPresentation(
       })
       continue
     }
+    const fallbackAnalysisLabel =
+      eventStatus === 'technical_error'
+        ? '技术异常'
+        : eventStatus === 'uncertain' || eventStatus === 'evaluation_unknown'
+          ? '需人工复核'
+          : '数据不足'
+    const fallbackAnalysisDescription =
+      eventStatus === 'technical_error'
+        ? '系统执行或校验异常，暂未能完成分析记录核对'
+        : eventStatus === 'uncertain' || eventStatus === 'evaluation_unknown'
+          ? '存在医学或证据歧义，需人工复核分析记录'
+          : '当前数据不足，暂无法完成分析记录核对'
     events.push({
       eventPosition,
       reportTime,
       positive,
       eventStatus,
-      tone: 'warning',
-      statusLabel: '待核实',
-      description: '当前资料不足，暂无法完成分析记录核对',
+      tone: eventStatus === 'technical_error' ? 'danger' : 'warning',
+      statusLabel: fallbackAnalysisLabel,
+      description: fallbackAnalysisDescription,
       reportResultLabel,
       reportResultTexts,
     })

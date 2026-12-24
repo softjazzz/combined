@@ -106,10 +106,83 @@ const MANUAL_REVIEW_CODES = new Set([
   'clinical_judgment_required',
 ])
 
+const DATA_GAP_SUBCODE_LABELS: Record<string, string> = {
+  D01: '来源未接入',
+  D02: '来源查询失败或权限不足',
+  D03: '必要文书未取得',
+  D04: '必要字段缺失',
+  D05: '权威时间缺失',
+  D06: '事件关联无法确定',
+  D07: '数据版本或时间冲突',
+  D08: '材料覆盖范围未证明',
+  D09: '数据迟到或尚未发布',
+  D10: '数据质量异常',
+}
+
+const DATA_GAP_SUBCODE_BY_REASON: Record<string, string> = {
+  source_unavailable: 'D01',
+  source_query_failed: 'D02',
+  target_report_missing: 'D03',
+  rescue_record_missing_after_trigger: 'D03',
+  required_field_missing: 'D04',
+  transfusion_comparison_fields_unavailable: 'D04',
+  authoritative_time_missing: 'D05',
+  authoritative_report_time_missing: 'D05',
+  document_completion_time_missing: 'D05',
+  rescue_end_time_missing: 'D05',
+  positive_assertion_not_explicit: 'D05',
+  association_failed: 'D06',
+  linkage_unresolved: 'D06',
+  authoritative_time_conflict: 'D07',
+  source_empty: 'D08',
+  source_truncated: 'D08',
+  source_readiness_unproven: 'D08',
+  applicability_source_gap: 'D08',
+  candidate_scope_incomplete: 'D08',
+  diagnosis_scope_uncertain: 'D08',
+  report_not_final: 'D09',
+  data_late_arrival: 'D09',
+}
+
+const SPECIFIC_S04_BY_RULE_AND_CODE: Record<string, string> = {
+  'LX0609-06-01-01::source_unavailable': '缺少检查报告',
+  'LX0609-06-01-01::source_empty': '缺少检查报告',
+  'LX0609-06-01-01::target_report_missing': '缺少检查报告',
+  'LX0609-06-01-02::source_unavailable': '缺少检查医嘱或检查前病程依据',
+  'LX0609-06-01-03::source_unavailable': '缺少检查报告',
+  'LX0609-06-01-03::source_empty': '缺少检查报告',
+  'LX0609-06-01-03::target_report_missing': '缺少检查报告',
+  'LX0609-06-01-04::source_unavailable': '缺少检查报告',
+  'LX0609-06-01-04::source_empty': '缺少检查报告',
+  'LX0609-06-01-04::target_report_missing': '缺少检查报告',
+  'LX0609-06-01-04::authoritative_report_time_missing': '缺少检查报告权威时间',
+  'LX0609-06-01-04::association_failed': '检查医嘱与报告关联无法确定',
+  'LX0609-06-01-05::source_unavailable': '缺少检查报告',
+  'LX0609-06-01-05::source_empty': '缺少检查报告',
+  'LX0609-06-01-05::target_report_missing': '缺少检查报告',
+  'LX0609-06-03-02::target_report_missing': '缺少微生物培养报告',
+  'LX0609-06-03-03::target_report_missing': '缺少微生物培养报告',
+  'LX0609-06-03-04::target_report_missing': '缺少微生物培养报告',
+  'LX0609-06-02-01::target_report_missing': '缺少病理检查报告',
+  'LX0609-06-02-01::source_empty': '缺少病理检查报告',
+  'LX0609-02-01-02::positive_assertion_not_explicit': '缺少查房医师职称依据',
+  'LX0609-02-01-02::required_field_missing': '缺少查房医师职称依据',
+  'LX0609-02-01-02::physician_title_missing': '缺少查房医师职称依据',
+  'LX0609-02-01-02::source_readiness_unproven': '缺少查房医师职称依据',
+  'LX0609-02-01-02::source_empty': '缺少查房医师职称依据',
+  'LX0609-02-01-01::positive_assertion_not_explicit': '缺少主治医师查房时间或职称依据',
+  'LX0609-01-02-01::document_completion_time_missing': '缺少首次病程记录完成时间',
+  'LX0609-01-01-01::document_completion_time_missing': '缺少入院记录完成时间',
+  'LX0609-01-01-01::authoritative_time_missing': '缺少入院时间或入院记录时间',
+  'LX0609-08-01-01::authoritative_time_missing': '缺少出院时间或出院记录完成时间',
+  'LX0609-05-01-04::authoritative_time_missing': '缺少病原学标本采样时间',
+}
+
 const SPECIFIC_S04_BY_RULE: Record<string, string> = {
   'LX0609-10-01-01': '无法确认经治医师变更',
   'LX0609-02-01-02': '缺少查房医师职称依据',
   'LX0609-03-01-01': '未取得有效会诊意见',
+  'LX0609-03-01-02': '未取得有效会诊申请资料',
   'LX0609-03-01-03': '未取得有效会诊意见',
   'LX0609-03-01-04': '未取得有效会诊意见',
   'LX0609-03-01-05': '未取得有效会诊意见',
@@ -127,9 +200,73 @@ const SPECIFIC_S04_BY_RULE: Record<string, string> = {
   'LX0609-04-02-08': '缺少死亡记录或死亡时间依据',
   'LX0609-04-02-09': '缺少死亡记录权威时间依据',
   'LX0609-09-02-01': '缺少住院转归或死亡讨论依据',
+  'LX0609-04-01-01': '缺少手术资料覆盖范围证明',
+  'LX0609-04-02-01': '缺少手术记录或手术时间依据',
+  'LX0609-04-04-03': '缺少麻醉方式或麻醉记录单依据',
+  'LX0609-04-05-03': '缺少手术或术后首次病程依据',
   'LX0609-06-04-01': '缺少危急值报告时间或处置来源证明',
   'LX0609-06-04-02': '缺少危急值处置来源覆盖证明',
   'LX0609-05-02-01': '缺少院方正式化疗药品目录或医嘱依据',
+  'LX0609-08-01-02': '缺少出院带药处方或带药明细依据',
+}
+
+function collectDiagnosticCodes(item: SevenStateInput): Set<string> {
+  const codes = new Set<string>()
+  const sources: Array<Record<string, unknown>> = [item as Record<string, unknown>]
+  const meta = item.metadata
+  if (meta && typeof meta === 'object' && !Array.isArray(meta)) {
+    sources.push(meta)
+    for (const diagKey of ['model_failure_diagnostics', 'delivery_contract_diagnostics']) {
+      const diag = meta[diagKey]
+      if (diag && typeof diag === 'object' && !Array.isArray(diag)) {
+        sources.push(diag as Record<string, unknown>)
+      }
+    }
+  }
+  const raw = item as Record<string, unknown>
+  for (const diagKey of ['model_failure_diagnostics', 'delivery_contract_diagnostics']) {
+    const diag = raw[diagKey]
+    if (diag && typeof diag === 'object' && !Array.isArray(diag)) {
+      sources.push(diag as Record<string, unknown>)
+    }
+  }
+  for (const src of sources) {
+    for (const key of ['reason_code', 'failure_kind', 'error_code', 'error_kind', 'validation_code']) {
+      const val = norm(src[key]).toLowerCase()
+      if (val) codes.add(val)
+    }
+    const valCodes = src.validation_codes
+    if (Array.isArray(valCodes)) {
+      for (const vc of valCodes) {
+        const t = norm(vc).toLowerCase()
+        if (t) codes.add(t)
+      }
+    }
+  }
+  return codes
+}
+
+function specificS07Reason(reasonCode: string, diagCodes: Set<string>): string {
+  const allCodes = new Set<string>(diagCodes)
+  if (reasonCode) allCodes.add(reasonCode)
+  const arr = Array.from(allCodes)
+  if (arr.some((c) => c.includes('grounding'))) return '模型引用证据校验失败'
+  if (arr.some((c) => ['schema_mismatch', 'model_invalid_output', 'json_parse_error'].includes(c))) {
+    return '模型输出格式校验失败'
+  }
+  if (arr.some((c) => c.includes('timeout'))) return '模型调用超时'
+  if (arr.some((c) => c.includes('rate_limit'))) return '模型服务限流'
+  if (arr.some((c) => ['source_query_error', 'source_query_failed'].includes(c))) {
+    return '数据来源查询异常'
+  }
+  if (
+    arr.some((c) =>
+      ['customer_result_contract_violation', 'decision_contract_violation'].includes(c),
+    )
+  ) {
+    return '结果交付合同校验失败'
+  }
+  return '模型或系统执行异常'
 }
 
 const SPECIFIC_S06_BY_RULE: Record<string, string> = {
@@ -388,24 +525,29 @@ export function projectSevenState(item: SevenStateInput): SevenStateProjection {
   }
 
   const ruleId = norm(item.rule_id || item.rule_code).toUpperCase()
-  const status = norm(item.status || item.result_status).toLowerCase()
+  let status = norm(item.status || item.result_status).toLowerCase()
+  if (!status) {
+    if (item.is_confirmed_issue === true || item.is_compliant === false) status = 'non_compliant'
+    else if (item.is_compliant === true) status = 'compliant'
+  }
   const reasonCode = norm(item.reason_code).toLowerCase()
-  const failureKind = norm(item.customer_display_facts?.failure_kind).toLowerCase()
-  const verificationKind = norm(item.customer_display_facts?.verification_kind).toLowerCase()
+  const diagCodes = collectDiagnosticCodes(item)
+  const facts =
+    (item.customer_display_facts && typeof item.customer_display_facts === 'object'
+      ? item.customer_display_facts
+      : null) ||
+    (item.decision_facts && typeof item.decision_facts === 'object' ? item.decision_facts : null)
+  const failureKind = norm(facts?.failure_kind).toLowerCase()
+  const verificationKind = norm(facts?.verification_kind).toLowerCase()
 
   if (
     ['technical_error', 'failed', 'error', 'technical_error_internal', 'rejected_by_system'].includes(
       status,
     ) ||
-    TECHNICAL_REASON_CODES.has(reasonCode)
+    TECHNICAL_REASON_CODES.has(reasonCode) ||
+    Array.from(diagCodes).some((code) => TECHNICAL_REASON_CODES.has(code))
   ) {
-    let detail = '模型或系统执行异常'
-    if (reasonCode.includes('grounding')) detail = '模型引用证据校验失败'
-    else if (['schema_mismatch', 'model_invalid_output', 'json_parse_error'].includes(reasonCode)) {
-      detail = '模型输出格式校验失败'
-    } else if (reasonCode.includes('timeout')) detail = '模型调用超时'
-    else if (reasonCode.includes('rate_limit')) detail = '模型服务限流'
-    else if (reasonCode.includes('contract')) detail = '结果交付合同校验失败'
+    const detail = specificS07Reason(reasonCode, diagCodes)
     return {
       code: 'S07',
       key: 'technical_failure',
@@ -475,6 +617,9 @@ export function projectSevenState(item: SevenStateInput): SevenStateProjection {
   if (
     isMalignancyConflict ||
     MANUAL_REVIEW_CODES.has(reasonCode) ||
+    ['rescue_evidence_conflict', 'diagnosis_conflict', 'malignancy_diagnosis_conflict'].includes(
+      failureKind,
+    ) ||
     ['uncertain', 'evaluation_unknown', 'ai_suggested_non_compliant', 'ai_suggested_compliant'].includes(
       status,
     )
@@ -497,28 +642,74 @@ export function projectSevenState(item: SevenStateInput): SevenStateProjection {
       dataGapSubcode: null,
     }
   }
-  if (status === 'not_executed' && reasonCode === 'policy_definition_pending') {
-    return {
-      code: null,
-      key: 'not_executed',
-      label: '未执行',
-      reasonSummary: '未执行·规则口径待明确暂停',
-      dimension: 'system_material',
-      tone: 'neutral',
-      dataGapSubcode: null,
+  if (status === 'not_executed') {
+    if (reasonCode === 'policy_definition_pending') {
+      return {
+        code: null,
+        key: 'not_executed',
+        label: '未执行',
+        reasonSummary: '未执行·规则口径待明确暂停',
+        dimension: 'system_material',
+        tone: 'neutral',
+        dataGapSubcode: null,
+      }
     }
+    return {
+      code: 'S04',
+      key: 'insufficient_data',
+      label: '数据不足',
+      reasonSummary: '数据不足·该项本次未完成执行',
+      dimension: 'system_material',
+      tone: 'warning',
+      dataGapSubcode: 'D08',
+    }
+  }
+
+  let subcode = DATA_GAP_SUBCODE_BY_REASON[reasonCode] || 'D08'
+  if (
+    ruleId === 'LX0609-10-01-01' &&
+    (reasonCode === 'source_empty' || reasonCode === 'source_readiness_unproven')
+  ) {
+    subcode = reasonCode === 'source_empty' ? 'D01' : 'D08'
+  } else if (
+    ruleId === 'LX0609-02-01-02' &&
+    (reasonCode === 'positive_assertion_not_explicit' || reasonCode === 'required_field_missing')
+  ) {
+    subcode = 'D04'
+  } else if (
+    ['LX0609-03-01-01', 'LX0609-03-01-03', 'LX0609-03-01-04', 'LX0609-03-01-05'].includes(
+      ruleId,
+    ) &&
+    (reasonCode === 'source_empty' || reasonCode === 'source_unavailable')
+  ) {
+    subcode = 'D03'
   }
 
   const missingSources = item.missing_sources || item.data_gap_details?.missing_sources || []
   const missingFields = item.missing_fields || item.data_gap_details?.missing_fields || []
-  const detail =
-    SPECIFIC_S04_BY_RULE[ruleId] ||
-    (missingSources.length ? `缺少${missingSources.slice(0, 2).join('、')}` : '') ||
-    (missingFields.length ? `缺少${missingFields.slice(0, 2).join('、')}` : '') ||
-    (norm(item.data_gap_details?.reason_label) &&
-    !['待核实', '资料待核实'].includes(norm(item.data_gap_details?.reason_label))
-      ? norm(item.data_gap_details?.reason_label)
-      : '材料覆盖范围未证明')
+  let detail = ''
+  if (failureKind.includes('title') || failureKind.includes('physician_title')) {
+    detail = '缺少查房医师职称依据'
+  } else if (failureKind.includes('handoff') || failureKind.includes('physician_change')) {
+    detail = '无法确认经治医师变更'
+  } else if (failureKind.includes('consultation') && failureKind.includes('opinion')) {
+    detail = '未取得有效会诊意见'
+  } else if (
+    failureKind.includes('chemotherapy_catalog') ||
+    failureKind.includes('catalog_unconfirmed')
+  ) {
+    detail = '缺少院方正式化疗药品目录依据'
+  } else {
+    detail =
+      SPECIFIC_S04_BY_RULE_AND_CODE[`${ruleId}::${reasonCode}`] ||
+      SPECIFIC_S04_BY_RULE[ruleId] ||
+      (missingSources.length ? `缺少${missingSources.slice(0, 2).join('、')}` : '') ||
+      (missingFields.length ? `缺少${missingFields.slice(0, 2).join('、')}` : '') ||
+      (norm(item.data_gap_details?.reason_label) &&
+      !['待核实', '资料待核实', '现有数据不足'].includes(norm(item.data_gap_details?.reason_label))
+        ? norm(item.data_gap_details?.reason_label)
+        : DATA_GAP_SUBCODE_LABELS[subcode] || '缺少必要受控资料')
+  }
   return {
     code: 'S04',
     key: 'insufficient_data',
@@ -526,7 +717,7 @@ export function projectSevenState(item: SevenStateInput): SevenStateProjection {
     reasonSummary: `数据不足·${detail}`,
     dimension: 'system_material',
     tone: 'warning',
-    dataGapSubcode: 'D08',
+    dataGapSubcode: subcode,
   }
 }
 

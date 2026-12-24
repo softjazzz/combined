@@ -254,12 +254,14 @@ function statusLabel(status: string) {
     compliant: '合规',
     data_gap: '数据不足',
     not_applicable: '不适用',
-    evaluation_unknown: '待确认',
+    evaluation_pending: '暂未到评价时点',
+    evaluation_unknown: '需人工复核',
     not_executed: '未执行',
     technical_error: '技术异常',
-    uncertain: '资料待核实',
+    uncertain: '需人工复核',
+    manual_review: '需人工复核',
   }
-  return labels[status] || '待核实'
+  return labels[status] || '数据不足'
 }
 
 const dateFormatter = new Intl.DateTimeFormat('zh-CN', {
