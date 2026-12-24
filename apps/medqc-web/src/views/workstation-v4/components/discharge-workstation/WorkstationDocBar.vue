@@ -34,7 +34,19 @@
       @click="emit('select-tab', 'ward-round')"
     >
       <span>查房要点</span>
-      <span class="v2-doc__st">已接入</span>
+      <span
+        v-if="wardRoundBadge"
+        class="v2-doc__st"
+        :class="wardRoundBadge.tone"
+        data-testid="docbar-ward-round-status"
+      >
+        {{ wardRoundBadge.label }}
+      </span>
+      <span
+        v-else
+        class="v2-doc__st"
+        data-testid="docbar-ward-round-status"
+      >{{ wardRoundLoaded ? '已接入' : '待读取' }}</span>
     </button>
 
     <button
@@ -128,6 +140,8 @@ const props = withDefaults(
     dischargeBadge?: { label: string; tone: 'red' | 'green' | 'blue' | 'neutral' } | null
     showMdtTab?: boolean
     mdtBadge?: { label: string; tone: 'red' | 'green' | 'blue' | 'amber' | 'neutral' } | null
+    wardRoundBadge?: { label: string; tone: 'red' | 'green' | 'blue' | 'neutral' } | null
+    wardRoundLoaded?: boolean
     deadline?: string
     documentCount?: number
   }>(),
@@ -135,6 +149,8 @@ const props = withDefaults(
     dischargeBadge: null,
     showMdtTab: true,
     mdtBadge: null,
+    wardRoundBadge: null,
+    wardRoundLoaded: true,
     deadline: '',
     documentCount: 0,
   },

@@ -4,10 +4,10 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Any, Literal
+from typing import Any, Literal, Mapping
 
 SourceRole = Literal["current", "previous", "narrative", "followup"]
 OrderCategory = Literal["clinical", "blood_prep", "consumable", "routine_care"]
@@ -194,6 +194,9 @@ class BriefContext:
     reminders: tuple[str, ...]
     gaps: tuple[str, ...]
     replay_conflicts: tuple[dict[str, str], ...] = ()
+    lab_trends: Mapping[str, Any] = field(default_factory=dict)
+    material_coverage: Mapping[str, Any] = field(default_factory=dict)
+    diagnoses: Mapping[str, Any] = field(default_factory=dict)
 
 
 def all_sources(item: Fact | FocusEntry) -> tuple[SourceRef, ...]:

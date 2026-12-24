@@ -1574,6 +1574,9 @@ const emit = defineEmits<{
       deadline: string
       mode?: 'inpatient' | 'replay'
       refreshing: boolean
+      admissionDxText?: string
+      dischargeDxText?: string
+      dischargeDxLocked?: boolean
     },
   ]
 }>()
@@ -4017,20 +4020,24 @@ watchEffect(() => {
     })
     return
   }
-  const badge: { label: string; tone: 'red' | 'green' | 'blue' | 'neutral' } =
-    showPrepareSheet.value
-      ? { label: '待起草', tone: 'blue' }
-      : canExportReviewed.value
-        ? { label: '已审核', tone: 'green' }
-        : problems.value.length > 0
-          ? { label: `${problems.value.length} 项必须修正`, tone: 'red' }
-          : { label: '待审核', tone: 'blue' }
+  const badge: { label: string; tone: 'red' | 'green' | 'blue' | 'neutral' } = showPrepareSheet.value
+    ? { label: '待起草', tone: 'blue' }
+    : canExportReviewed.value
+      ? { label: '已审核', tone: 'green' }
+      : problems.value.length > 0
+        ? { label: `${problems.value.length} 项必须修正`, tone: 'red' }
+        : { label: '待审核', tone: 'blue' }
+  const admField = draft.value.fields.find((f) => f.key === 'admission_dx')
+  const disField = draft.value.fields.find((f) => f.key === 'discharge_dx')
   emit('status-change', {
     caseKey: identityKey.value,
     badge,
     deadline: draft.value.deadline || '',
     mode: draft.value.mode,
     refreshing: refreshingCoverage.value,
+    admissionDxText: values.value.admission_dx || admField?.text || '',
+    dischargeDxText: values.value.discharge_dx || disField?.text || '',
+    dischargeDxLocked: Boolean(disField?.locked),
   })
 })
 

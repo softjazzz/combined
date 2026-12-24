@@ -1,6 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import WardRoundPanel from '../WardRoundPanel.vue'
+import WorkstationDocBar from '../discharge-workstation/WorkstationDocBar.vue'
 import { buildRoundCopy } from '@/services/ward-round-service'
 import type { RoundBrief, RoundFact } from '@/services/ward-round-service'
 
@@ -1271,5 +1272,171 @@ describe('单病例查房', () => {
 
       wrap.unmount()
     }
+  })
+
+  it('WARD-ROUND-V15 阶段1：展示 7 态分来源材料覆盖、三层检验趋势与院内更新模拟提示', async () => {
+    const richBrief: RoundBrief = {
+      ...data,
+      gaps: [],
+      status_summary: { mode: 'live', critical_count: 1, change_count: 1, task_count: 1 },
+      material_coverage: {
+        refreshed_at: '2026-04-03T08:00:00',
+        refresh_mode: 'cdm_reread',
+        his_live_sync: {
+          enabled: false,
+          status: 'pending_field_validation',
+          label: '从院内系统更新（待现场同步验证，当前仅模拟状态）',
+        },
+        inpatient_mode_notice: '当前为在院查房模式：距上次读取时间仅作查询时效提示，不代表各来源资料齐全。',
+        sources: [
+          {
+            source_key: 'course_records',
+            label: '日常/上级查房及病程',
+            status: 'available',
+            status_label: '已获取',
+            count: 3,
+            latest_time: '2026-04-03T07:30:00',
+            basis: '截点前已获取日常/上级查房及病程记录 3 份',
+          },
+          {
+            source_key: 'lab_reports',
+            label: '检验报告',
+            status: 'query_failed',
+            status_label: '查询失败',
+            count: 0,
+            latest_time: '',
+            basis: '检验读取失败或越界受限，无法确认该来源覆盖',
+          },
+          {
+            source_key: 'pathology_reports',
+            label: '病理报告',
+            status_label: '覆盖未知',
+            status: 'unknown_coverage',
+            count: 0,
+            latest_time: '',
+            basis: '未查到病理报告且无明确送检线索，覆盖状态未知（不默认视为已送检）',
+          },
+        ],
+        summary_warnings: ['检验读取失败或越界受限，无法确认该来源覆盖'],
+      },
+    }
+    get.mockResolvedValue(response(richBrief))
+    post.mockImplementation((url: string) => {
+      if (url.includes('/ward-round/ai-briefing')) {
+        return Promise.resolve(
+          response({
+            status: 'ready',
+            source_count: 2,
+            clinical_problems: [
+              {
+                title: '贫血恢复核对',
+                status: '改善',
+                current_situation: '血红蛋白由 90 升至 125 g/L',
+                bedside_check: '复查头晕与睑结膜色泽',
+                source_ids: ['L1'],
+                sources: [{ ...source, source_id: 'L1', snippet: '血红蛋白 125 g/L' }],
+                citation_indices: [1],
+              },
+            ],
+            lab_trends: [
+              {
+                trend_key: 'HGB|全血|g/L',
+                name: '血红蛋白',
+                canonical_name: '血红蛋白',
+                specimen: '全血',
+                previous: '90',
+                current: '125',
+                delta: '+35',
+                unit: 'g/L',
+                flag: 'N',
+                time: '2026-04-03T06:00:00',
+                document_id: 'lab-hgb-2',
+                numeric_change: '90 → 125 g/L（+35 g/L）',
+                reference_shift: '偏低(L) → 正常',
+                clinical_direction: '改善（恢复正常）',
+                is_abnormal_series: true,
+                warnings: [],
+              },
+            ],
+            clinical_changes: [],
+            plan_followup: [],
+            unresolved_issues: [],
+            round_focus: [],
+            bedside_questions: [],
+          }),
+        )
+      }
+      return Promise.resolve(response({ status: 'ready', selection: 'local', questions: [] }))
+    })
+
+    const wrap = mount(WardRoundPanel, {
+      props: { ...props, embeddedInWorkstation: true },
+    })
+    await flushPromises()
+
+    // 嵌入工作台时隐藏重复大标题
+    expect(wrap.find('h2.wr-title').exists()).toBe(false)
+
+    // 7 态覆盖面板严格区分 查询失败 与 覆盖未知，并展示院内更新模拟提示
+    const covPanel = wrap.get('[data-testid="ward-round-coverage-panel"]')
+    expect(covPanel.text()).toContain('资料覆盖 · 1/3 类已获取 · 2 类待核实')
+    expect(covPanel.get('[data-testid="wr-coverage-lab_reports"]').text()).toContain('查询失败')
+    expect(covPanel.get('[data-testid="wr-coverage-pathology_reports"]').text()).toContain('覆盖未知')
+    await covPanel.get('[data-testid="wr-his-live-sync-btn"]').trigger('click')
+    expect(covPanel.get('[data-testid="wr-his-sync-notice"]').text()).toContain('待现场同步验证')
+
+    // 三层检验趋势清晰渲染且 L->正常 标为改善绿态
+    const labSec = wrap.get('[aria-label="关键检验变化"]')
+    expect(labSec.text()).toContain('全血')
+    expect(labSec.text()).toContain('90 → 125 g/L（+35 g/L）')
+    expect(labSec.text()).toContain('偏低(L) → 正常')
+    expect(labSec.get('.wr-lab-dir--good').text()).toContain('改善（恢复正常）')
+
+    // status-change 正确向宿主上报红色危急徽标，WorkstationDocBar 正确渲染
+    const emitted = wrap.emitted('status-change') ?? []
+    const lastStatus = emitted[emitted.length - 1]?.[0] as {
+      badge: { label: string; tone: 'red' | 'green' | 'blue' | 'neutral' } | null
+    }
+    expect(lastStatus.badge).toEqual({ label: '危急 1', tone: 'red' })
+
+    const bar = mount(WorkstationDocBar, {
+      props: { activeTab: 'ward-round', wardRoundBadge: lastStatus.badge },
+    })
+    const badgeEl = bar.get('[data-testid="docbar-ward-round-status"]')
+    expect(badgeEl.text()).toBe('危急 1')
+    expect(badgeEl.classes()).toContain('red')
+  })
+
+  it('WARD-ROUND-V15 阶段1（AC-06）：切换住院病例时，先发后至的旧病例响应必须被隔离丢弃，严禁串病例覆盖', async () => {
+    let resolveCaseA!: (value: unknown) => void
+    let resolveCaseB!: (value: unknown) => void
+
+    get.mockImplementation((url: string) => {
+      if (url.includes('/V-A/')) {
+        return new Promise((resolve) => {
+          resolveCaseA = resolve
+        })
+      }
+      return new Promise((resolve) => {
+        resolveCaseB = resolve
+      })
+    })
+    post.mockResolvedValue(response({ status: 'empty', questions: [], clinical_changes: [], plan_followup: [], unresolved_issues: [], round_focus: [], bedside_questions: [] }))
+
+    const wrap = mount(WardRoundPanel, {
+      props: { visitId: 'V-A', patientId: 'P-A', instituteId: 'H-1' },
+    })
+    // 尚未收到 V-A 响应即切换至 V-B
+    await wrap.setProps({ visitId: 'V-B', patientId: 'P-B', instituteId: 'H-1' })
+
+    // 先返回 V-B，再迟到返回 V-A（模拟底层忽略 AbortSignal 的极端迟到响应）
+    resolveCaseB(response({ ...data, version: 'v-b', anchor: '患者B查房锚点' }))
+    await flushPromises()
+    expect(wrap.text()).toContain('患者B查房锚点')
+
+    resolveCaseA(response({ ...data, version: 'v-a', anchor: '患者A迟到污染锚点' }))
+    await flushPromises()
+    expect(wrap.text()).toContain('患者B查房锚点')
+    expect(wrap.text()).not.toContain('患者A迟到污染锚点')
   })
 })

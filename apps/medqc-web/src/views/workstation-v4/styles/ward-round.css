@@ -716,6 +716,57 @@
   background: var(--mq-brand-50);
 }
 
+.wr-lab-specimen {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--mq-bg-subtle);
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
+  font-weight: 400;
+}
+
+.wr-lab-course {
+  margin-top: 2px;
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
+  font-weight: 400;
+}
+
+.wr-lab-dir--good {
+  color: var(--mq-success-text);
+  font-weight: 600;
+}
+
+.wr-lab-dir--danger {
+  color: var(--mq-danger-text);
+  font-weight: 600;
+}
+
+.wr-cov-mode {
+  margin: 0 0 var(--mq-space-2);
+  color: var(--mq-text-secondary);
+  font-size: var(--mq-font-12);
+  line-height: 1.5;
+}
+
+.wr-cov-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--mq-space-2);
+  margin-top: var(--mq-space-2);
+}
+
+.wr-cov-sim-notice {
+  margin: var(--mq-space-2) 0 0;
+  padding: 6px 10px;
+  border: 1px solid var(--mq-brand-200);
+  border-radius: 6px;
+  background: var(--mq-brand-50);
+  color: var(--mq-brand-700, var(--mq-brand-600));
+  font-size: var(--mq-font-12);
+}
+
 /* ==================== 4. 右侧吸顶「病历原文」联动核验面板 ==================== */
 .wr-evidence-pane {
   position: sticky;
@@ -1056,6 +1107,374 @@
   margin: var(--mq-space-3) 0 0;
   color: var(--mq-text-tertiary);
   font-size: var(--mq-font-12);
+}
+
+/* ==================== v2 查房前要点单（与出院 / MDT 工作台 v2 同源的病历纸语法） ==================== */
+.wr-pomr-workbench {
+  grid-template-columns: minmax(0, 1fr) 312px;
+  gap: var(--mq-space-4);
+}
+
+.wr-paper-bar .wr-pomr-head {
+  margin-bottom: var(--mq-space-2);
+  padding: 0 2px;
+}
+
+.wr-paper {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 780px;
+  margin: 0 auto;
+  padding: 38px 50px 44px;
+  border-radius: 4px;
+  background: var(--mq-bg-surface);
+  box-shadow:
+    0 0 0 1px var(--mq-border),
+    0 6px 20px color-mix(in srgb, var(--mq-text-primary) 5%, transparent);
+  color: var(--mq-text-primary);
+  font-family: 'Songti SC', 'Noto Serif SC', 'Source Han Serif SC', SimSun, serif;
+  font-size: 15px;
+  line-height: 1.95;
+}
+
+.wr-paper__notice {
+  margin: -14px 0 14px;
+  color: var(--mq-text-tertiary);
+  font-family: var(--mq-font-family);
+  font-size: var(--mq-font-12);
+  line-height: 1.5;
+  text-align: center;
+}
+
+.wr-paper__title {
+  margin: 0 0 18px;
+  padding-left: 0.22em;
+  color: var(--mq-text-primary);
+  font-size: 21px;
+  font-weight: 700;
+  letter-spacing: 0.22em;
+  text-align: center;
+  text-wrap: balance;
+}
+
+.wr-paper__meta {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px 14px;
+  margin: 0 0 8px;
+  padding-bottom: 14px;
+  border-bottom: 1.5px solid var(--mq-text-primary);
+  color: var(--mq-text-secondary);
+  font-family: var(--mq-font-family);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.wr-paper__meta-item {
+  display: flex;
+  gap: 6px;
+  min-width: 0;
+}
+
+.wr-paper__meta-item.is-wide {
+  grid-column: span 2;
+}
+
+.wr-paper__meta dt {
+  flex: none;
+  color: var(--mq-text-tertiary);
+}
+
+.wr-paper__meta dd {
+  margin: 0;
+  min-width: 0;
+  color: var(--mq-text-primary);
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+}
+
+/* 纸面内章节：左侧 86px 栏目标题 + 右侧连续正文，零卡片套卡片 */
+.wr-paper .wr-panel-box,
+.wr-paper .wr-problem-list {
+  display: grid;
+  grid-template-columns: 86px minmax(0, 1fr);
+  column-gap: 14px;
+  row-gap: 0;
+  margin: 0 -10px;
+  padding: 14px 10px;
+  border: 0;
+  border-top: 1px solid var(--mq-border);
+  border-radius: 6px;
+  background: none;
+}
+
+.wr-paper__meta + .wr-problem-list {
+  border-top: 0;
+}
+
+.wr-paper .wr-sub-section-head {
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-start;
+  align-self: start;
+  grid-column: 1;
+  grid-row: 1 / span 40;
+  gap: 2px;
+  margin: 0;
+  font-family: var(--mq-font-family);
+}
+
+.wr-paper .wr-sub-section-head h4 {
+  font-size: var(--mq-font-13);
+  line-height: 1.8;
+}
+
+.wr-paper .wr-sub-section-head span {
+  color: var(--mq-text-tertiary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+}
+
+.wr-paper .wr-panel-box > :not(.wr-sub-section-head),
+.wr-paper .wr-problem-list > :not(.wr-sub-section-head) {
+  grid-column: 2;
+  min-width: 0;
+}
+
+.wr-paper .wr-tag,
+.wr-paper .wr-lab-table,
+.wr-paper .wr-section-expand__btn {
+  font-family: var(--mq-font-family);
+}
+
+/* 次序：查房重点 → 计划 → 变化 → 未解决 → 追问 → 双线分界后的程序直读检验附件 */
+.wr-paper [aria-label='关键检验变化'] {
+  order: 9;
+  margin-top: 18px;
+  padding-top: 8px;
+  border-top: 2px double var(--mq-text-primary);
+}
+
+.wr-paper [aria-label='关键检验变化']::before {
+  content: '以下为程序直读客观附件（零模型，只读）';
+  grid-column: 1 / -1;
+  grid-row: 1;
+  margin-bottom: 6px;
+  color: var(--mq-text-tertiary);
+  font-family: var(--mq-font-family);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  line-height: 1.5;
+}
+
+.wr-paper [aria-label='关键检验变化'] > .wr-sub-section-head {
+  grid-row: 2 / span 40;
+}
+
+/* 句段：平时如印刷病历，悬停浮现微弱边框，选中浅蓝 */
+.wr-paper .wr-problem-card {
+  margin: 0 -8px 4px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  box-shadow: none;
+  transition:
+    background-color 0.15s cubic-bezier(0.23, 1, 0.32, 1),
+    box-shadow 0.15s cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.wr-paper .wr-problem-card:hover {
+  background: color-mix(in srgb, var(--mq-bg-page) 70%, var(--mq-bg-surface));
+  box-shadow: 0 0 0 1px var(--mq-border);
+}
+
+.wr-paper .wr-problem-card.is-selected {
+  background: var(--mq-brand-50);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--mq-brand-600) 16%, transparent);
+}
+
+.wr-paper .wr-problem-card--critical,
+.wr-paper .wr-problem-card--critical:hover,
+.wr-paper .wr-problem-card--critical.is-selected {
+  margin-left: -10px;
+  padding-left: 10px;
+  border-left: 2px solid var(--mq-danger-icon);
+  border-radius: 5px;
+  background: var(--mq-danger-bg);
+  box-shadow: none;
+}
+
+.wr-paper .wr-problem-card--critical.is-selected {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mq-danger-icon) 24%, transparent);
+}
+
+.wr-paper .wr-problem-card__top {
+  margin-bottom: 0;
+  font-family: var(--mq-font-family);
+}
+
+.wr-paper .wr-problem-card__title {
+  font-size: 13.5px;
+  line-height: 1.7;
+}
+
+.wr-paper .wr-problem-card__num {
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.wr-paper .wr-problem-card__cols {
+  display: block;
+  margin-left: 24px;
+}
+
+/* 纸面内「当前情况」标签仅保留给读屏器，避免每条多占一行 */
+.wr-paper .wr-problem-col:not(.wr-problem-col--check) .wr-problem-col__label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.wr-paper .wr-problem-col--check {
+  margin-top: 4px;
+  padding: 0;
+  border: 0;
+}
+
+.wr-paper .wr-problem-col__label {
+  margin-bottom: 0;
+  font-family: var(--mq-font-family);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.wr-paper .wr-problem-col__text {
+  color: var(--mq-text-primary);
+  font-size: 15px;
+  line-height: 1.95;
+}
+
+.wr-paper .wr-problem-col__delta {
+  margin: 2px 0 0;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--mq-bg-muted);
+  color: var(--mq-text-secondary);
+  display: inline-block;
+  font-family: var(--mq-font-family);
+  font-size: 11px;
+}
+
+.wr-paper .wr-check-row {
+  font-family: var(--mq-font-family);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.wr-paper .wr-cite-btn {
+  position: relative;
+  min-width: 24px;
+  height: 20px;
+  padding: 0 5px;
+  border: 0;
+  border-radius: 4px;
+  background: var(--mq-brand-tint-10);
+  font-size: var(--mq-font-12);
+  line-height: 1;
+}
+
+/* 保持纸面紧凑排版同时通过透明伪元素将实际点击触控热区扩展至 >= 36px */
+.wr-paper .wr-cite-btn::after {
+  content: '';
+  position: absolute;
+  inset: -8px -6px;
+  min-width: var(--mq-control-height, 36px);
+  min-height: var(--mq-control-height, 36px);
+}
+
+.wr-paper .wr-cite-btn:hover,
+.wr-paper .wr-cite-btn.is-active {
+  border: 0;
+  background: var(--mq-brand-600);
+  color: var(--mq-bg-surface);
+}
+
+.wr-paper .wr-compact-list {
+  gap: 0;
+}
+
+.wr-paper .wr-compact-row {
+  margin: 0 -8px 4px;
+  padding: 4px 8px;
+  border-bottom: 0;
+  border-radius: 5px;
+}
+
+.wr-paper .wr-compact-row__head {
+  font-size: 15px;
+  line-height: 1.95;
+}
+
+.wr-paper .wr-compact-row__sub {
+  font-family: var(--mq-font-family);
+}
+
+/* 工作台内嵌时的扁平工具条 + 右栏原文伴随栏进度 */
+.wr-toolbar--embedded {
+  padding: 6px 2px;
+  border: 0;
+  background: none;
+}
+
+.wr-evidence-progress {
+  display: flex;
+  align-items: center;
+  gap: var(--mq-space-2);
+  padding: var(--mq-space-3) var(--mq-space-4) 0;
+  color: var(--mq-text-secondary);
+  font-size: var(--mq-font-12);
+  font-variant-numeric: tabular-nums;
+}
+
+.wr-evidence-progress__bar {
+  flex: 1;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--mq-border-strong);
+}
+
+.wr-evidence-progress__bar i {
+  display: block;
+  height: 100%;
+  background: var(--mq-brand-600);
+  transition: width 0.18s cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+@media (max-width: 1360px) {
+  .wr-pomr-workbench {
+    grid-template-columns: minmax(0, 1fr) 288px;
+  }
+
+  .wr-paper-bar .wr-mode-desc {
+    display: none;
+  }
+
+  .wr-paper {
+    padding: 28px 32px 38px;
+  }
+
+  .wr-paper .wr-panel-box,
+  .wr-paper .wr-problem-list {
+    grid-template-columns: 76px minmax(0, 1fr);
+  }
 }
 
 @media (max-width: 1040px) {
