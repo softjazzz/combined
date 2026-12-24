@@ -59,18 +59,6 @@ _VALID_CHECK_TYPES = frozenset({"查体", "观察", "问诊", "核对"})
 _VALID_CHANGE_TRENDS = frozenset({"改善", "加重", "持续", "新增"})
 _EXECUTION_PROOF_CATEGORIES = frozenset({"critical", "note", "lab", "exam", "surgery"})
 _ORDER_ONLY_PLAN_STATUS = "仅见开立医嘱，待核实执行"
-_EXAM_LEADING_TAG_RE = re.compile(r"^(?:[（(][^()（）]{1,12}[)）])+")
-_EXAM_MODALITY_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("NUCLEAR", re.compile(r"(?<![A-Z])(?:PET|SPECT|ECT)(?![A-Z])|骨显像|核素")),
-    ("MRI", re.compile(r"(?<![A-Z])(?:MRI|MRA|MRV|MRCP|MR)(?![A-Z])|磁共振|核磁")),
-    ("CTA", re.compile(r"(?<![A-Z])CT[AV](?![A-Z])")),
-    ("CT", re.compile(r"(?<![A-Z])(?:HR)?CT(?![A-Z])")),
-    ("DR", re.compile(r"(?<![A-Z])(?:DR|CR)(?![A-Z])|X线|X光|胸片|平片|摄片")),
-    ("US", re.compile(r"超声|彩超|B超|心动图")),
-    ("ECG", re.compile(r"(?<![A-Z])(?:ECG|HOLTER)(?![A-Z])|心电图")),
-    ("ENDOSCOPY", re.compile(r"胃镜|肠镜|支气管镜|喉镜|膀胱镜|内镜")),
-    ("PATHOLOGY", re.compile(r"病理|活检")),
-)
 _INTERNAL_JSON_KEY_LABELS: tuple[tuple[str, str], ...] = (
     ("key_orders_not_yet_proven_executed", "新开医嘱"),
     ("inpatient_diagnoses_and_background", "在院诊断与背景"),
@@ -201,54 +189,21 @@ def select_ai_thinking_mode(
     return False, None, _AI_FAST_MAX_COMPLETION_TOKENS, "fast", "常规快速模式"
 
 
-def _normalize_exam_core(display_name: str) -> str:
-    clean = str(display_name or "").strip()
-    if not clean:
-        return ""
-    clean = _EXAM_LEADING_TAG_RE.sub("", clean).strip()
-    head = re.split(r"[（(]", clean, maxsplit=1)[0].strip()
-    candidate = head if len(head) >= 2 else clean
-    return re.sub(r"[\s（）()\-—*·•_]+", "", candidate).upper()
-
-
-def _extract_exam_modality(display_name: str, kind: str = "") -> str:
-    upper = str(display_name or "").strip().upper()
-    if upper:
-        for modality, pattern in _EXAM_MODALITY_RULES:
-            if pattern.search(upper):
-                return modality
-    if kind == "病理":
-        return "PATHOLOGY"
-    return ""
-
-
-def _extract_exam_site_prefix(core: str, modality: str) -> str:
-    if not core or not modality:
-        return ""
-    for mod_name, pattern in _EXAM_MODALITY_RULES:
-        if mod_name == modality:
-            match = pattern.search(core)
-            return core[: match.start()].strip() if match else ""
-    return ""
-
-
 def _match_order_to_exam(
     order: Fact,
     exam_facts: Sequence[tuple[str, Fact]],
 ) -> str:
-    """仅按可靠业务键（order_id）或无冲突 order_id 下的结构化项目/明确模态一致匹配在窗已回报检查/病理报告。
+    """仅按可靠业务键（order_id 完全一致）匹配在窗已回报检查/病理报告。
 
-    严禁按共享泛主题弱线索关联，严禁把 CT 医嘱配给 DR/X线/超声/MRI 等不同模态报告，
-    且双方均存在正式 order_id 但不一致时严禁关联。
+    无共享可靠 order_id 时一律不自动关联，避免把未建立关联的增强/平扫、同部位或同名检查误判为同一回报。
     """
     if order.kind != "非药品医嘱":
         return ""
     order_id = (order.order_id or "").strip()
-    order_core = _normalize_exam_core(order.display_name)
-    order_mod = _extract_exam_modality(order.display_name)
-    order_site = _extract_exam_site_prefix(order_core, order_mod)
+    if not order_id:
+        return ""
     best_sid = ""
-    best_key: tuple[int, float] = (-1, float("-inf"))
+    best_delta = float("inf")
     for sid, exam in exam_facts:
         if exam.event_time < order.event_time:
             continue
@@ -256,40 +211,9 @@ def _match_order_to_exam(
         if delta_sec > 36 * 3600:
             continue
         exam_id = (exam.order_id or "").strip()
-        if order_id and exam_id:
-            if order_id != exam_id:
-                continue
-            score = 3
-        else:
-            exam_core = _normalize_exam_core(exam.display_name)
-            if not order_core or not exam_core:
-                continue
-            exam_mod = _extract_exam_modality(exam.display_name, exam.kind)
-            if (order_mod or exam_mod) and order_mod != exam_mod:
-                continue
-            score = 0
-            if len(order_core) >= 2 and order_core == exam_core:
-                score = 2
-            elif order_mod and order_mod == exam_mod:
-                exam_site = _extract_exam_site_prefix(exam_core, exam_mod)
-                if (
-                    len(order_site) >= 2
-                    and len(exam_site) >= 2
-                    and (order_site == exam_site or order_site in exam_site or exam_site in order_site)
-                ):
-                    score = 2
-            elif (
-                not order_mod
-                and not exam_mod
-                and min(len(order_core), len(exam_core)) >= 3
-                and (order_core in exam_core or exam_core in order_core)
-            ):
-                score = 2
-        if score > 0:
-            cand_key = (score, -delta_sec)
-            if cand_key > best_key:
-                best_key = cand_key
-                best_sid = sid
+        if exam_id and exam_id == order_id and delta_sec < best_delta:
+            best_delta = delta_sec
+            best_sid = sid
     return best_sid
 
 
@@ -636,15 +560,16 @@ def build_ai_source_pack(ctx: BriefContext) -> tuple[dict[str, Any], dict[str, S
                     "last_prior_order_time": last_str,
                     "prior_order_count": order.order_prior_count,
                     "prior_active_days": order.order_prior_days,
+                    "order_status": order.order_status,
                     "note": (
-                        "窗口前已有持续同类药品医嘱，本条属常规续配/续开，非首次启用"
+                        "窗口前已有多次同类药品开立记录（仅反映客观开立历史，请结合病程判断是否属持续用药）"
                         if is_cont
-                        else "窗口前曾开立同类药品医嘱，仅反映开立历史，无法仅凭本条确认首次启用"
+                        else "窗口前曾开立同类药品医嘱（仅反映开立历史，无法仅凭本条确认首次启用）"
                     ),
                 }
                 if is_cont:
                     snippet_parts.append(
-                        f"窗前已持续开立（首次 {first_str}，窗前 {order.order_prior_count} 次/{order.order_prior_days} 天）"
+                        f"窗前已多次开立（首次 {first_str}，窗前 {order.order_prior_count} 次/{order.order_prior_days} 天）"
                     )
             else:
                 order_entry["prior_order_history"] = {
@@ -683,8 +608,8 @@ _PROMPT_HEADER = (
     "必须严格遵守：\n"
     "1. 严禁编造材料中未出现的症状、体征、数值、诊断或治疗；材料不足的板块输出空数组 []。\n"
     "2. 每一条输出必须附带实际支撑它的 source_ids（只能使用输入 JSON 中已有的 source_id，可关联多条跨源证据）。\n"
-    "3. 严禁把“开立医嘱”或“备血/检查申请”说成“已完成/已执行”，仅见医嘱时状态必须写“仅见开立医嘱，待核实执行”；但若医嘱已标注 matched_report_source_id（已有正式检查/病理报告回报），必须直接引用对应报告陈述已回报结果，严禁仍写为“待追踪结果”或“仅见开立医嘱”。\n"
-    "4. 持续用药防误判：凡药品医嘱带有 prior_use_baseline 且 is_continuous_renewal=true 或存在窗前同类用药记录，均属持续治疗常规续配/续开，严禁推断为“首次启用”“治疗升级”或“血流动力学突然恶化”，更不得仅凭续配医嘱置顶为“危急”问题；无法确认首次启用时，仅客观陈述本窗在用/续开医嘱事实；非药品检验/检查医嘱的重复开立属常规复查，严禁误称为“持续用药续配”。\n"
+    "3. 严禁把“开立医嘱”或“备血/检查申请”说成“已完成/已执行”，仅见医嘱时状态必须写“仅见开立医嘱，待核实执行”；若医嘱已通过可靠业务键标注 matched_report_source_id，可直接结合对应报告陈述结果；若检查医嘱与检查报告未建立业务键关联，应分开客观呈现，严禁强行宣称该医嘱已回报正式报告。\n"
+    "4. 重复用药客观呈现：凡药品医嘱带有 prior_use_baseline（含首次开立时间、窗前开立次数与天数及 is_continuous_renewal 标记），应结合病程与既有开立历史客观判断，严禁仅凭窗内重复开立医嘱即推断为“首次启用”“治疗升级”或“血流动力学突然恶化”，更不得仅凭重复开立置顶为“危急”问题；无法确认临床变更时仅客观陈述本窗开立记录；非药品检验/检查医嘱的重复开立属常规复查，严禁误称为“持续用药续配”。\n"
     "5. 兼顾在院主诊与持续线索：结合 inpatient_diagnoses_and_background、recent_surgeries、continuing_issues 与窗前近期异常检验基线（window_scope）把握核心住院主诊、术后分期及重要合并症（如血栓、电解质紊乱）；若 reported_labs_missing_details 提示主表已回报但明细缺失，应诚实提示在 LIS 核查具体数值，严禁捏造检验结果或误报为未出报告。\n"
     "6. 若较早会诊/病程转述与较新检验数值方向相反，必须并列说明两处时点与数值，不可互相覆盖；plan_followup 仅围绕 previous_plans 核对落实情况，勿把与上次计划无关的常规临时医嘱混入 plan_followup。\n"
     "7. 优先按临床问题聚合（clinical_problems 最多 5 项，危急事件必须排第 1）：把同一问题的当前情况、较前变化与床旁核实聚在同一条里，避免在不同板块反复重复同一件事。\n"
