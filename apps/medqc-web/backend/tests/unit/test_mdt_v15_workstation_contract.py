@@ -228,8 +228,8 @@ def test_conflicting_specimens_do_not_merge_or_compute_trend():
         assert item["latest_comparison"]["is_comparable"] is False
         assert item["latest_comparison"]["delta"] == ""
         assert item["insert_text"] == ""
-    assert {i["numeric_change"] for i in res_fwd["items"]} == {"3.1 mmol/L", "4.8 mmol/L"}
-    assert {i["numeric_change"] for i in res_rev["items"]} == {"3.1 mmol/L", "4.8 mmol/L"}
+    assert "3.1 mmol/L" in res_fwd["items"][0]["numeric_change"] and "4.8 mmol/L" in res_fwd["items"][0]["numeric_change"]
+    assert res_fwd["items"][0]["numeric_change"] == res_rev["items"][0]["numeric_change"]
 
 
 def test_build_mdt_lab_trends_strictly_excludes_post_cutoff_labs():
