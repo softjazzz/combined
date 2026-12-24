@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 AI_BRIEFING_SCHEMA_VERSION = "wr-ai-briefing-v1"
 AI_BRIEFING_PROMPT_VERSION = "wr-ai-briefing-prompt-v4"
-AI_BRIEFING_CACHE_VERSION = "post-v5"
+AI_BRIEFING_CACHE_VERSION = "post-v4"
 AiBriefingMode = Literal["auto", "deep", "fast"]
 _AI_FAST_TIMEOUT_SECONDS = 25.0
 _AI_DEEP_TIMEOUT_SECONDS = 45.0

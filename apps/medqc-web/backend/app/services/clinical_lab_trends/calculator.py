@@ -665,16 +665,11 @@ def build_lab_trends(
             )
         )
 
-    # 按（项目归一ID, 标本, 单位）严格分组；标本来源冲突的检验单绝不跨单合并成趋势
-    grouped: dict[tuple[str, str, str, str], list[_ParsedPoint]] = defaultdict(list)
+    # 按（项目归一ID, 标本, 单位）严格分组；标本冲突项统一归入“来源冲突（待核）”组且禁止计算任何涨跌趋势
+    grouped: dict[tuple[str, str, str], list[_ParsedPoint]] = defaultdict(list)
     by_canonical: dict[str, list[_ParsedPoint]] = defaultdict(list)
     for pt in parsed_points:
-        conflict_scope = (
-            pt.test_id or pt.document_id or f"conflict-{pt.time_str}-{pt.value_raw}"
-            if pt.specimen == _CONFLICT_SPECIMEN
-            else ""
-        )
-        key = (pt.item.canonical_id, pt.specimen, pt.unit, conflict_scope)
+        key = (pt.item.canonical_id, pt.specimen, pt.unit)
         grouped[key].append(pt)
         by_canonical[pt.item.canonical_id].append(pt)
 
@@ -697,7 +692,7 @@ def build_lab_trends(
             )
 
     all_items: list[dict[str, Any]] = []
-    for (canonical_id, specimen, unit, conflict_scope), raw_pts in grouped.items():
+    for (canonical_id, specimen, unit), raw_pts in grouped.items():
         pts, same_time_conflict = _resolve_version_conflicts(raw_pts)
         if not pts:
             continue
@@ -800,11 +795,7 @@ def build_lab_trends(
             for p in pts
         ]
 
-        trend_key = (
-            f"{canonical_id}|{specimen or 'UNSPECIFIED'}|{unit or 'UNITLESS'}|{conflict_scope}"
-            if conflict_scope
-            else f"{canonical_id}|{specimen or 'UNSPECIFIED'}|{unit or 'UNITLESS'}"
-        )
+        trend_key = f"{canonical_id}|{specimen or 'UNSPECIFIED'}|{unit or 'UNITLESS'}"
         item_obj: dict[str, Any] = {
             "trend_key": trend_key,
             "canonical_id": canonical_id,

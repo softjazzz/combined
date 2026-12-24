@@ -45,7 +45,7 @@ def test_pr211_non_oncology_without_pathology_submission_omits_pathology_hint():
                 "content": "主诉：胸痛3小时。查体平稳。",
             }
         ],
-        prescriptions={"availability_status": "unavailable", "prescriptions": [], "_draft_rows": ()},
+        prescriptions={"availability_status": "unavailable", "prescriptions": [], "_draft_rows": ([], [])},
     )
     draft = prepare(mat)
     assert draft.has_pathology_submission is False
