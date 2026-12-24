@@ -16,7 +16,7 @@ from ..database import clinical_connection
 from ..database.connection import SessionLocal
 from ..services import clinical_sources as sources
 from ..services.data_pipeline_settings import PipelineError
-from .data_pipelines import require_pipeline_admin
+from .data_pipelines import require_pipeline_admin, require_pipeline_reader
 
 router = APIRouter(prefix="/api/v1/clinical-sources", tags=["clinical-sources"])
 
@@ -45,7 +45,7 @@ def options(_user: dict = Depends(get_current_user)):
 
 
 @router.get("")
-def configuration(_actor: dict = Depends(require_pipeline_admin)):
+def configuration(_actor: dict = Depends(require_pipeline_reader)):
     try:
         return success_response(data=sources.configuration().model_dump())
     except PipelineError as error:

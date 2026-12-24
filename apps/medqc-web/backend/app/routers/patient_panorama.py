@@ -16,8 +16,10 @@ from sqlalchemy import text as sql_text
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
+from ..core.demo_policy import is_demo_business_full_access
 from ..core.response import get_trace_id, success_response
 from ..core.security import get_current_user
+from ..database import clinical_connection
 from ..database.connection import engine
 from ..database.models.cdm import MedicalRecordFrontpage
 from ..services.clinical_read import clinical_query, clinical_table_sql
@@ -35,6 +37,7 @@ from ..services.medical_records.detail_service import (
     _GLOBAL_INSTITUTE_ROLES,
     _normalize_user_roles,
     enforce_institute_access,
+    inspect_institute_scope,
     resolve_non_global_institute_scope,
 )
 from ..services.patient_panorama_cache import get_patient_panorama_cache
@@ -92,6 +95,45 @@ def _actor_id(current_user: Mapping[str, Any]) -> str:
     return str(current_user.get("id") or current_user.get("user_id") or "").strip()
 
 
+def _active_clinical_engine():
+    return clinical_connection.get_engine() or engine
+
+
+def _enforce_panorama_institute_access(
+    current_user: Mapping[str, Any],
+    inst_scope: Optional[str],
+    target_institute_id: Optional[str],
+    *,
+    patient_id: str = "",
+    visit_id: str = "",
+) -> None:
+    if inst_scope is None:
+        return
+    try:
+        enforce_institute_access(
+            inst_scope,
+            target_institute_id,
+            visit_id=visit_id,
+            patient_id=patient_id,
+        )
+        return
+    except HTTPException as exc:
+        if exc.status_code != 403:
+            raise
+    if target_institute_id and patient_id and visit_id:
+        from ..services.ordinary_case_owner import verified_current_institute
+
+        verified_current_institute(
+            current_user,
+            inst_scope,
+            target_institute_id,
+            patient_id,
+            visit_id,
+        )
+        return
+    raise HTTPException(status_code=403, detail="无权访问其他机构病历数据")
+
+
 def _resolve_authorized_tri_key(
     request: Request,
     current_user: Dict[str, Any],
@@ -131,25 +173,35 @@ def _resolve_authorized_tri_key(
         pid = str(own_identity.get("patient_id") or "").strip()
         vid = str(own_identity.get("visit_id") or "").strip()
 
-    is_global = bool(roles & _GLOBAL_INSTITUTE_ROLES)
+    resolved_inst_scope = inspect_institute_scope(current_user)
+    is_global = resolved_inst_scope.kind == "global"
     inst_scope: Optional[str] = None
+    institute_verified = False
     if not is_global:
-        inst_scope = resolve_non_global_institute_scope(current_user)
-        if not inst_scope:
+        if resolved_inst_scope.kind != "institute" or not resolved_inst_scope.institute_id:
             raise HTTPException(status_code=403, detail="账号缺少可信机构范围")
-        if iid:
-            enforce_institute_access(inst_scope, iid, visit_id=vid, patient_id=pid)
-        else:
+        inst_scope = resolved_inst_scope.institute_id
+        if iid and pid:
+            _enforce_panorama_institute_access(
+                current_user,
+                inst_scope,
+                iid,
+                patient_id=pid,
+                visit_id=vid,
+            )
+            institute_verified = True
+        elif not iid:
             iid = inst_scope
 
     # 缺省三坐标时在授权院区内唯一解析，多院/多患者重号 fail-closed 409
     if not (iid and pid):
-        if engine is None:
+        active_engine = _active_clinical_engine()
+        if active_engine is None:
             raise HTTPException(
                 status_code=400,
                 detail="缺少完整病例三坐标 (institute_id, patient_id, visit_id)",
             )
-        with Session(engine) as session:
+        with Session(active_engine) as session:
             q = clinical_query(
                 session,
                 MedicalRecordFrontpage.institute_id,
@@ -208,8 +260,14 @@ def _resolve_authorized_tri_key(
             detail="无法唯一确定完整病例三坐标 (institute_id, patient_id, visit_id)",
         )
 
-    if not is_global and inst_scope:
-        enforce_institute_access(inst_scope, iid, visit_id=vid, patient_id=pid)
+    if not is_global and inst_scope and not institute_verified:
+        _enforce_panorama_institute_access(
+            current_user,
+            inst_scope,
+            iid,
+            patient_id=pid,
+            visit_id=vid,
+        )
 
     # 纵深防御：科室只读角色与医生角色强制校验逐病例范围（含 qc_staff + dept_qc 兼任）
     case_scope = get_case_access_scope(request) or get_doctor_case_scope(request)
@@ -273,9 +331,10 @@ def _load_case_documents_and_registration(
             logger.warning("诊疗全景回退读取当前文书失败: error=%s", type(exc).__name__)
 
     registration: dict[str, Any] = {}
-    if engine is not None:
+    active_engine = _active_clinical_engine()
+    if active_engine is not None:
         try:
-            with Session(engine) as session:
+            with Session(active_engine) as session:
                 reg_row = (
                     session.execute(
                         sql_text(
@@ -294,7 +353,7 @@ def _load_case_documents_and_registration(
 
         if not registration:
             try:
-                with Session(engine) as session:
+                with Session(active_engine) as session:
                     fp_row = (
                         session.execute(
                             sql_text(
@@ -445,7 +504,9 @@ async def get_patient_panorama_skeleton(
         llm_available=llm_client is not None,
         cache=get_patient_panorama_cache(),
     )
-    if mdt_access.enabled() and roles & mdt_access.AUTHOR_ROLES:
+    if mdt_access.enabled() and (
+        bool(roles & mdt_access.AUTHOR_ROLES) or is_demo_business_full_access(current_user)
+    ):
         skeleton["can_prepare_mdt"] = True
     return success_response(
         data=skeleton,

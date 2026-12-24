@@ -14,6 +14,7 @@ from pydantic import (
     field_validator,
 )
 
+from ..core.demo_policy import reject_demo_production_mutation
 from ..core.security import get_current_user
 from ..services.account_management_service import AccountManagementService
 from ..services.account_registration_service import AccountRegistrationService
@@ -110,11 +111,13 @@ def list_accounts(
 
 @router.post("")
 def create(body: Create, user=Depends(get_current_user)):
+    reject_demo_production_mutation(user, "演示账号禁止新增或修改系统账号")
     return _call(user, service.create, body.model_dump())
 
 
 @router.put("/{user_id}")
 def update(user_id: str, body: Update, user=Depends(get_current_user)):
+    reject_demo_production_mutation(user, "演示账号禁止修改系统账号配置")
     return _call(user, service.update, user_id, body.model_dump())
 
 
@@ -122,6 +125,7 @@ def update(user_id: str, body: Update, user=Depends(get_current_user)):
 def reset_password(
     account_id: str, body: ResetPassword, user=Depends(get_current_user)
 ):
+    reject_demo_production_mutation(user, "演示账号禁止重置用户密码")
     return _call(
         user,
         service.reset_password,
@@ -148,4 +152,5 @@ def registration_detail(user_id: str, user=Depends(get_current_user)):
 
 @router.post("/registrations/{user_id}/review")
 def review_registration(user_id: str, body: RegistrationReview, user=Depends(get_current_user)):
+    reject_demo_production_mutation(user, "演示账号禁止审批账号注册")
     return _call(user, registration_service.review, user_id, body.model_dump())

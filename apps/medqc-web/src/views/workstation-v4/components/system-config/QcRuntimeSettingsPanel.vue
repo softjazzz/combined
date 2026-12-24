@@ -17,7 +17,7 @@
           <p>关闭时仍可质控，由 Web 后端执行；开启后由独立 QC Worker 执行新任务。</p>
         </div>
         <label class="runtime-toggle">
-          <input v-model="enabled" type="checkbox" role="switch" :disabled="busy"
+          <input v-model="enabled" type="checkbox" role="switch" :disabled="busy || !canManage"
             :aria-checked="enabled" aria-label="启用 RabbitMQ 任务分发" />
           {{ enabled ? '开启' : '关闭' }}
         </label>
@@ -46,10 +46,11 @@
       </div>
       <p class="runtime-hint">启用前需部署 RabbitMQ、Publisher、QC Worker 和 LLM Gateway，并完成相应迁移。各进程必须共享运行配置目录。此开关不会安装或启动服务。</p>
       <p class="runtime-hint">本期开关适用于正式 LX0609 单个执行任务；多规则族父子任务暂不支持 MQ。关闭后，已入队任务仍需保留 Publisher 和 Worker 直至完成。</p>
-      <div class="runtime-actions">
+      <div v-if="canManage" class="runtime-actions">
         <button class="mq-btn mq-btn--ghost" :disabled="busy" @click="run('check')">检查配套服务</button>
         <button class="mq-btn mq-btn--primary" :disabled="busy || enabled === config.rabbitmq_enabled" @click="run('save')">{{ busy ? '处理中…' : '保存设置' }}</button>
       </div>
+      <p v-else class="runtime-hint" data-testid="demo-runtime-readonly-hint">演示账号当前为只读查看模式，禁止修改生产任务分发配置。</p>
     </template>
     <QcRemediationCopyToggle variant="card" />
   </div>
@@ -80,6 +81,11 @@ const checks: { key: keyof QcRuntimeSettings['readiness']['checks']; label: stri
   { key: 'worker', label: 'QC Worker 就绪心跳' },
   { key: 'gateway', label: 'Gateway 健康及授权' },
 ]
+const canRead = computed(
+  () =>
+    auth.user?.demo_capabilities?.can_view_sync_and_system_readonly === true ||
+    auth.userRoles.some((role: string) => ['admin', 'sync_admin', 'super_admin'].includes(role)),
+)
 const canManage = computed(() => auth.userRoles.some((role: string) => ['admin', 'sync_admin', 'super_admin'].includes(role)) &&
   (auth.user?.is_demo_account !== true || auth.userRoles.some((role: string) => ['sync_admin', 'super_admin'].includes(role))))
 const identity = computed(() => JSON.stringify([auth.user?.id, auth.userRoles, auth.user?.is_demo_account]))
@@ -98,7 +104,8 @@ function extractConflictReadiness(cause: unknown): QcRuntimeSettings['readiness'
 }
 
 async function run(action: 'load' | 'check' | 'save') {
-  if (!canManage.value || busy.value) return
+  if (action === 'load' ? !canRead.value : !canManage.value) return
+  if (busy.value) return
   const request = ++generation
   controller?.abort()
   controller = new AbortController()
@@ -110,7 +117,7 @@ async function run(action: 'load' | 'check' | 'save') {
       ? await saveQcRuntimeSettings(enabled.value, config.value.revision, controller.signal)
       : action === 'check' ? await checkQcRuntimeSettings(controller.signal)
         : await getQcRuntimeSettings(controller.signal)
-    if (request !== generation || !canManage.value) return
+    if (request !== generation || (action === 'load' ? !canRead.value : !canManage.value)) return
     config.value = result
     if (action !== 'check') {
       enabled.value = result.rabbitmq_enabled
@@ -151,7 +158,7 @@ watch(identity, () => {
   busy.value = false
   error.value = ''
   notice.value = ''
-  if (canManage.value) void run('load')
+  if (canRead.value) void run('load')
 }, { immediate: true })
 onBeforeUnmount(() => { generation++; controller?.abort() })
 </script>

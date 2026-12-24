@@ -240,10 +240,16 @@ def require_sync_read_access(current_user: dict = Depends(get_current_user)) -> 
 
 
 def require_sync_write_access(current_user: dict = Depends(get_current_user)) -> dict:
+    from ..core.demo_policy import reject_demo_production_mutation
+
+    reject_demo_production_mutation(current_user, "演示账号禁止修改生产数据同步配置")
     return verify_global_system_admin(current_user)
 
 
 def require_sync_trigger_access(current_user: dict = Depends(get_current_user)) -> dict:
+    from ..core.demo_policy import reject_demo_production_mutation
+
+    reject_demo_production_mutation(current_user, "演示账号禁止触发正式生产数据同步")
     roles = _extract_roles(current_user)
     if not roles.intersection({"admin", "qc_manager", "sync_admin", "super_admin"}):
         raise HTTPException(

@@ -108,7 +108,10 @@ def update_db_config(request: Request, data: dict):
     Body: { remote_host, remote_port, remote_database, remote_username, remote_password }
     如果 remote_password 为空字符串，则保留原密码不变
     """
+    from ..core.demo_policy import reject_demo_production_mutation
     from ..services.etl_sync import load_db_config, save_db_config, test_remote_connection
+
+    reject_demo_production_mutation(getattr(request.state, "current_user", None), "演示账号禁止修改生产数据库配置")
     _reject_legacy_write_endpoint("/api/system/db/config")
 
     # 合并配置（密码为空则保留原值）
@@ -166,7 +169,10 @@ def trigger_sync(
     - 指定日期：CALL web.mr('2025-06-01')
     - 指定表：tables=mr,diagnosis
     """
+    from ..core.demo_policy import reject_demo_production_mutation
     from ..services.etl_sync import run_sync, get_sync_state
+
+    reject_demo_production_mutation(getattr(request.state, "current_user", None), "演示账号禁止触发正式生产数据同步")
     _reject_legacy_write_endpoint("/api/system/sync/trigger")
 
     state = get_sync_state()

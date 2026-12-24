@@ -234,6 +234,9 @@ function recordPoolDateField(value: string): 'visit' | 'admission' | 'discharge'
   if (normalized === 'visit' || normalized === 'admission' || normalized === 'discharge') {
     return normalized
   }
+  if (normalized === 'updated') {
+    return 'admission'
+  }
   return null
 }
 

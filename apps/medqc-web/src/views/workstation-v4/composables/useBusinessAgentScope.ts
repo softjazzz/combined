@@ -133,11 +133,23 @@ export function useBusinessAgentScope(props: ScopeHost, open: Ref<boolean>) {
         if (props.allowCaseSelection)
           selectedView.value = result.manager_scopes.length ? 'manager' : 'doctor'
         syncScope()
-      } catch {
+      } catch (cause: any) {
         if (epoch === accessGeneration) {
           // 读取失败不沿用旧身份或旧范围。
           clearAccess()
-          loadError.value = '访问范围读取失败，请确认账号授权配置。'
+          const status = cause?.response?.status
+          const detail =
+            typeof cause?.response?.data?.detail === 'string'
+              ? cause.response.data.detail.trim()
+              : ''
+          if (status === 503) {
+            loadError.value =
+              detail || 'AI 业务助手现场授权配置或运行时服务尚未就绪，请联系实施人员配置。'
+          } else if (status === 403) {
+            loadError.value = detail || '当前账号尚未配置 AI 业务助手访问范围。'
+          } else {
+            loadError.value = detail || '访问范围读取失败，请确认账号授权配置。'
+          }
         }
       } finally {
         if (epoch === accessGeneration) accessLoading.value = false

@@ -82,7 +82,7 @@ def _session_factory():
 
 
 def _is_restricted_demo_account(current_user: Optional[Dict[str, Any]]) -> bool:
-    return is_restricted_demo_account(current_user)
+    return is_restricted_result_viewer(current_user)
 
 
 def _resolve_strict_institute_scope(current_user: Dict[str, Any]) -> Optional[str]:

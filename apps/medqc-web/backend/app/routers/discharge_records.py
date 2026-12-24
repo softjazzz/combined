@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from starlette.concurrency import run_in_threadpool
 
+from ..core.demo_policy import is_demo_business_full_access, reject_demo_production_mutation
 from ..core.response import success_response
 from ..core.security import get_current_user, require_roles
 from ..services.discharge_record_gen.draft import TITLES, prepare
@@ -430,14 +431,13 @@ def _build_patient_identity(material, draft) -> dict[str, Any]:
 def _read(request, user, payload):
     identity = {k: getattr(payload, k) for k in ("institute_id", "patient_id", "visit_id")}
     _, _, _, roles = _resolve_authorized_tri_key(request, user, **identity)
-    if roles.intersection({"admin", "super_admin"}):
-        institute = inspect_institute_scope(user)
-        if institute.kind != "global" and institute.institute_id != payload.institute_id:
-            raise HTTPException(403, "无权访问该院区病历")
     scope = get_case_access_scope(request)
     if scope is None and not roles.intersection({"admin", "super_admin", "qc_manager", "sync_admin"}):
         raise HTTPException(403, "无法核验当前病例范围")
-    can_review = "doctor" in roles and isinstance(scope, DoctorCaseScope)
+    can_review = (
+        ("doctor" in roles and isinstance(scope, DoctorCaseScope))
+        or is_demo_business_full_access(user)
+    )
     if isinstance(
         payload,
         (Check, ReviseRequest, DraftSessionLoadRequest, DraftSessionSaveRequest),
@@ -1069,7 +1069,12 @@ _require_style_roles = require_roles(*_STYLE_CONFIG_ROLES)
 
 
 async def _require_style_config_user(user=Depends(_require_style_roles)) -> dict:
-    if is_restricted_demo_account(user):
+    reject_demo_production_mutation(user, "演示账号禁止修改科室写法生产配置")
+    return user
+
+
+async def _require_style_read_user(user=Depends(_require_style_roles)) -> dict:
+    if not is_demo_business_full_access(user) and is_restricted_demo_account(user):
         raise HTTPException(403, "受限演示账号无权访问科室写法配置")
     return user
 
@@ -1096,7 +1101,7 @@ class StyleExtractRequest(BaseModel):
 
 
 @router.get("/style-profiles")
-def list_style_profiles(response: Response, _user=Depends(_require_style_config_user)):
+def list_style_profiles(response: Response, _user=Depends(_require_style_read_user)):
     response.headers["Cache-Control"] = "no-store"
     return success_response(get_style_catalog())
 

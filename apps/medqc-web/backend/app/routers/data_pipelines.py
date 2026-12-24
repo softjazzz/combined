@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from ..core.audit import audit_event
+from ..core.demo_policy import is_demo_business_full_access, reject_demo_production_mutation
 from ..core.response import success_response
 from ..core.security import get_current_user, is_global_system_admin_principal
 from ..database.connection import SessionLocal
@@ -20,8 +21,16 @@ from ..services.product_activation import require_product_activation
 router = APIRouter(prefix="/api/v1/sync/pipelines", tags=["data-pipelines"])
 
 
+def require_pipeline_reader(current: dict = Depends(get_current_user)) -> dict:
+    """允许持久全局管理员或后端可信全业务演示账号只读查看同步状态与执行历史。"""
+    if is_demo_business_full_access(current):
+        return current
+    return require_pipeline_admin(current)
+
+
 def require_pipeline_admin(current: dict = Depends(get_current_user)) -> dict:
     """外部控制面token是全局能力，必须由有效的持久全局管理员持有应用入口。"""
+    reject_demo_production_mutation(current, "演示账号禁止修改同步链路配置或触发正式同步任务")
     if SessionLocal is None:
         raise HTTPException(503, "data_pipeline_account_owner_unavailable")
     actor_id = current.get("id") or current.get("user_id")
@@ -70,7 +79,7 @@ def configuration_payload(value: settings.PipelineSettings) -> dict:
 
 
 @router.get("")
-def get_configuration(_actor: dict = Depends(require_pipeline_admin)):
+def get_configuration(_actor: dict = Depends(require_pipeline_reader)):
     try:
         return success_response(data=configuration_payload(load_configuration()))
     except settings.PipelineError as error:
@@ -133,7 +142,7 @@ async def create_job(payload: CreateJob, request: Request, actor: dict = Depends
 
 
 @router.get("/independent/jobs")
-async def list_jobs(limit: int = Query(20, ge=1, le=100), _actor: dict = Depends(require_pipeline_admin)):
+async def list_jobs(limit: int = Query(20, ge=1, le=100), _actor: dict = Depends(require_pipeline_reader)):
     try:
         raw = await control.request("GET", f"/v1/jobs?limit={limit}")
         items = raw.get("jobs")
@@ -155,7 +164,7 @@ async def bound_job(job_id: UUID) -> dict:
 
 
 @router.get("/independent/jobs/{job_id}")
-async def get_job(job_id: UUID, _actor: dict = Depends(require_pipeline_admin)):
+async def get_job(job_id: UUID, _actor: dict = Depends(require_pipeline_reader)):
     try:
         return success_response(data=control.public_job(await bound_job(job_id)))
     except settings.PipelineError as error:
@@ -203,7 +212,7 @@ async def bound_schedule(schedule_id: UUID) -> dict:
 
 
 @router.get("/independent/schedules")
-async def list_schedules(_actor: dict = Depends(require_pipeline_admin)):
+async def list_schedules(_actor: dict = Depends(require_pipeline_reader)):
     try:
         raw = await control.request("GET", "/v1/schedules")
         if not isinstance(raw.get("schedules"), list):
@@ -217,7 +226,7 @@ async def list_schedules(_actor: dict = Depends(require_pipeline_admin)):
 
 
 @router.get("/independent/schedules/{schedule_id}")
-async def get_schedule(schedule_id: UUID, _actor: dict = Depends(require_pipeline_admin)):
+async def get_schedule(schedule_id: UUID, _actor: dict = Depends(require_pipeline_reader)):
     try:
         return success_response(data=control.public_schedule(await bound_schedule(schedule_id)))
     except settings.PipelineError as error:

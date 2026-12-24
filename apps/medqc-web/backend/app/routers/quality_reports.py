@@ -54,20 +54,10 @@ _DEMO_DROP_KEYS = frozenset({"reason_code", "source_reason"})
 
 
 def _is_restricted_demo_account(current_user: dict | None) -> bool:
-    """仅对显式 is_demo_account is True 且非特权角色的受限演示账号生效。"""
-    if not isinstance(current_user, dict):
-        return False
-    if current_user.get("is_demo_account") is not True:
-        return False
-    roles = {
-        str(role).strip().lower()
-        for role in (current_user.get("roles") or [])
-        if isinstance(role, str) and role.strip()
-    }
-    single_role = current_user.get("role")
-    if isinstance(single_role, str) and single_role.strip():
-        roles.add(single_role.strip().lower())
-    return not bool(roles & _DEMO_PRIVILEGED_ROLES)
+    """统一委托后端结果可见性策略：全业务演示账号可看完整七状态报表，受限演示/纯医生维持隔离。"""
+    from ..services.qc_workspace.result_role_projection import is_restricted_result_viewer
+
+    return is_restricted_result_viewer(current_user)
 
 
 def _strip_diagnostic_fields(value: Any) -> Any:

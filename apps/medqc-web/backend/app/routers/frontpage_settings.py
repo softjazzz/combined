@@ -56,17 +56,21 @@ async def get_frontpage_settings():
 @router.put("", response_model=FrontpageSettingsResponse)
 async def put_frontpage_settings(
     payload: FrontpageSettingsUpdateRequest,
-    _admin_user: dict = Depends(require_global_system_admin),
+    admin_user: dict = Depends(require_global_system_admin),
 ):
-    del _admin_user
+    from ..core.demo_policy import reject_demo_production_mutation
+
+    reject_demo_production_mutation(admin_user, "演示账号禁止修改病案首页生产配置")
     updated = update_frontpage_settings(payload.model_dump(exclude_none=True))
     return FrontpageSettingsResponse(settings=updated, source="file")
 
 
 @router.post("/reset", response_model=FrontpageSettingsResponse)
 async def post_frontpage_settings_reset(
-    _admin_user: dict = Depends(require_global_system_admin),
+    admin_user: dict = Depends(require_global_system_admin),
 ):
-    del _admin_user
+    from ..core.demo_policy import reject_demo_production_mutation
+
+    reject_demo_production_mutation(admin_user, "演示账号禁止重置病案首页生产配置")
     settings, source = reset_frontpage_settings()
     return FrontpageSettingsResponse(settings=settings, source=source)

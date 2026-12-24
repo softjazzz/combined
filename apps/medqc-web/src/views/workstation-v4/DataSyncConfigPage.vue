@@ -164,10 +164,14 @@ const canManageAccounts = computed(() =>
 const isObservabilityOperationalAdmin = computed(() =>
   authStore.userRoles.some((role) => role === 'sync_admin' || role === 'super_admin'),
 )
+const canViewDemoReadonlySystem = computed(
+  () => authStore.user?.demo_capabilities?.can_view_sync_and_system_readonly === true,
+)
 const canViewLlmObservability = computed(
   () =>
-    canManageLlmConfig.value &&
-    (authStore.user?.is_demo_account !== true || isObservabilityOperationalAdmin.value),
+    canViewDemoReadonlySystem.value ||
+    (canManageLlmConfig.value &&
+      (authStore.user?.is_demo_account !== true || isObservabilityOperationalAdmin.value)),
 )
 
 // 页签：显示条件与原 a-tab-pane 的 v-if 一致

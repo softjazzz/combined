@@ -517,6 +517,9 @@ async def save_config(
     payload: Dict[str, Any],
     admin_user: dict = Depends(require_global_system_admin),
 ):
+    from ..core.demo_policy import reject_demo_production_mutation
+
+    reject_demo_production_mutation(admin_user, "演示账号禁止修改生产模型配置")
     _assert_allowed_target_user_id(payload.get("user_id"), admin_user)
     result = await _save_config_internal(payload, request)
     return success_response(data=_project_config_row(result), trace_id=get_trace_id(request))
@@ -755,7 +758,9 @@ async def reset_default_config(
     request: Request,
     admin_user: dict = Depends(require_global_system_admin),
 ):
-    del admin_user
+    from ..core.demo_policy import reject_demo_production_mutation
+
+    reject_demo_production_mutation(admin_user, "演示账号禁止重置生产模型配置")
     try:
         default_provider = get_default_provider_code()
         runtime = build_provider_runtime_config(default_provider)

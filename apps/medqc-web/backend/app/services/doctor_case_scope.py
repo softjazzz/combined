@@ -496,11 +496,18 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
         for role in (user.get("roles") or [])
         if str(role).strip()
     }
-    if not (user_roles & _SCOPED_ACCESS_ROLES):
-        return
     path = request.url.path.rstrip("/")
     if is_material_request(request):
+        from ..core.demo_policy import is_demo_business_full_access
+        from .mdt_material.access import resolve_demo_mdt_scope
+
         if not user_roles & AUTHOR_ROLES:
+            if is_demo_business_full_access(user):
+                demo_scope = await run_in_threadpool(resolve_demo_mdt_scope, user)
+                if demo_scope is None:
+                    raise HTTPException(403, "未取得演示病例授权范围")
+                request.state.case_access_scope = demo_scope
+                return
             raise HTTPException(403, "无权准备 MDT 材料")
         scope = await run_in_threadpool(
             resolve_case_access_scope, str(user.get("id") or ""), clinical_author_only=True,
@@ -509,6 +516,8 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
             raise HTTPException(403, "未取得临床病例范围")
         request.state.case_access_scope = scope
         return  # 路由在取材前核验完整三键
+    if not (user_roles & _SCOPED_ACCESS_ROLES):
+        return
     is_dept_readonly = bool(user_roles & DEPARTMENT_READONLY_ROLES)
     is_latest_result_read = (
         is_dept_readonly

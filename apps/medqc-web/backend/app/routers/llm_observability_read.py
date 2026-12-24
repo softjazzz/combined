@@ -6,8 +6,9 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, status
 
+from ..core.demo_policy import is_demo_business_full_access
 from ..core.response import get_trace_id, success_response
-from ..core.security import require_global_system_admin
+from ..core.security import get_current_user, require_global_system_admin
 from ..services.llm_observability_read import (
     LLMObservabilityFilters,
     LLMObservabilityReadService,
@@ -63,8 +64,11 @@ def _build_filters(
 
 
 async def require_llm_observability_user(
-    current_user: dict = Depends(require_global_system_admin),
+    current_user: dict = Depends(get_current_user),
 ) -> dict:
+    if is_demo_business_full_access(current_user):
+        return current_user
+    current_user = await require_global_system_admin(current_user)
     normalized_email = str(current_user.get("email") or "").strip().lower()
     role_names = {
         str(role or "").strip().lower()
