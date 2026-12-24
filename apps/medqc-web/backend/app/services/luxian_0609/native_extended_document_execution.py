@@ -789,10 +789,19 @@ async def _execute_extended_document_group(
             api_time=postoperative_only.api_time,
         )
     if set(selected).issubset(DISCHARGE_RULE_IDS):
-        if "LX0609-08-02-02" in selected:
-            from ..qc_workspace.execution_failure import model_failure_diagnostic_scope
+        try:
+            if "LX0609-08-02-02" in selected:
+                from ..qc_workspace.execution_failure import model_failure_diagnostic_scope
 
-            with model_failure_diagnostic_scope(evidence_snapshot.snapshot_hash):
+                with model_failure_diagnostic_scope(evidence_snapshot.snapshot_hash):
+                    discharge_only = await execute_discharge_family(
+                        rule_ids=selected,
+                        evidence_snapshot=evidence_snapshot,
+                        evidence_materials=evidence_materials,
+                        llm_client=llm_client,
+                        source_cache=group_source_cache,
+                    )
+            else:
                 discharge_only = await execute_discharge_family(
                     rule_ids=selected,
                     evidence_snapshot=evidence_snapshot,
@@ -800,13 +809,74 @@ async def _execute_extended_document_group(
                     llm_client=llm_client,
                     source_cache=group_source_cache,
                 )
-        else:
-            discharge_only = await execute_discharge_family(
-                rule_ids=selected,
-                evidence_snapshot=evidence_snapshot,
-                evidence_materials=evidence_materials,
-                llm_client=llm_client,
-                source_cache=group_source_cache,
+        except Exception as error:  # noqa: BLE001
+            from .llm_prompt_privacy import (
+                is_luxian_0609_privacy_block,
+                safe_privacy_diagnostic_info,
+            )
+
+            if not is_luxian_0609_privacy_block(error):
+                raise
+            logger.warning(
+                "LX0609 discharge subfamily falling back to per-rule privacy isolation: %s",
+                safe_privacy_diagnostic_info(error),
+            )
+            isolated_pending: list[Mapping[str, Any]] = []
+            isolated_decisions: list[RuleDecision] = []
+            isolated_display: list[tuple[str, Mapping[str, Any]]] = []
+            iso_calls = iso_pt = iso_ct = iso_tt = 0
+            iso_api_time = 0.0
+            for rid in selected:
+                try:
+                    if rid == "LX0609-08-02-02":
+                        from ..qc_workspace.execution_failure import model_failure_diagnostic_scope
+
+                        with model_failure_diagnostic_scope(evidence_snapshot.snapshot_hash):
+                            part = await execute_discharge_family(
+                                rule_ids=(rid,),
+                                evidence_snapshot=evidence_snapshot,
+                                evidence_materials=evidence_materials,
+                                llm_client=llm_client,
+                                source_cache=group_source_cache,
+                            )
+                    else:
+                        part = await execute_discharge_family(
+                            rule_ids=(rid,),
+                            evidence_snapshot=evidence_snapshot,
+                            evidence_materials=evidence_materials,
+                            llm_client=llm_client,
+                            source_cache=group_source_cache,
+                        )
+                    isolated_pending.extend(part.pending_results)
+                    isolated_decisions.extend(part.decisions)
+                    isolated_display.extend(part.display_facts)
+                    iso_calls += part.llm_call_count
+                    iso_pt += part.prompt_tokens
+                    iso_ct += part.completion_tokens
+                    iso_tt += part.total_tokens
+                    iso_api_time += part.api_time
+                except Exception as inner_error:  # noqa: BLE001
+                    if not is_luxian_0609_privacy_block(inner_error):
+                        raise
+                    isolated_decisions.append(
+                        _decision(
+                            rule_id=rid,
+                            snapshot=evidence_snapshot,
+                            source_keys=(),
+                            final_state="technical_error",
+                            reason_code="privacy_guard_blocked",
+                        )
+                    )
+            return NativeExtendedDocumentExecutionResult(
+                results=tuple(isolated_pending),
+                planned_rule_ids=selected,
+                decisions=tuple(isolated_decisions),
+                customer_display_facts=tuple(isolated_display),
+                llm_call_count=iso_calls,
+                prompt_tokens=iso_pt,
+                completion_tokens=iso_ct,
+                total_tokens=iso_tt,
+                api_time=iso_api_time,
             )
         return NativeExtendedDocumentExecutionResult(
             results=discharge_only.pending_results,
@@ -1008,54 +1078,90 @@ async def _execute_extended_document_group(
     critical_value_rules = tuple(
         rule_id for rule_id in selected if rule_id in CRITICAL_VALUE_RULE_IDS
     )
-    critical_value_family_outcome = (
-        await execute_critical_value_family(
-            rule_ids=critical_value_rules,
-            evidence_snapshot=evidence_snapshot,
-            evidence_materials=evidence_materials,
-            horizon_rows=horizon_rows,
-            horizon_error=horizon_error,
-            llm_client=llm_client,
-            source_cache=group_source_cache,
-        )
-        if critical_value_rules
-        else None
-    )
-    critical_value_decisions_by_rule = (
-        {item.rule_id: item for item in critical_value_family_outcome.decisions}
-        if critical_value_family_outcome is not None
-        else {}
-    )
-    critical_value_display_by_rule = (
-        dict(critical_value_family_outcome.display_facts)
-        if critical_value_family_outcome is not None
-        else {}
-    )
+    critical_value_family_outcome = None
+    critical_value_decisions_by_rule: dict[str, RuleDecision] = {}
+    critical_value_display_by_rule: dict[str, Mapping[str, Any]] = {}
+    if critical_value_rules:
+        try:
+            critical_value_family_outcome = await execute_critical_value_family(
+                rule_ids=critical_value_rules,
+                evidence_snapshot=evidence_snapshot,
+                evidence_materials=evidence_materials,
+                horizon_rows=horizon_rows,
+                horizon_error=horizon_error,
+                llm_client=llm_client,
+                source_cache=group_source_cache,
+            )
+            critical_value_decisions_by_rule = {
+                item.rule_id: item for item in critical_value_family_outcome.decisions
+            }
+            critical_value_display_by_rule = dict(critical_value_family_outcome.display_facts)
+        except Exception as error:  # noqa: BLE001
+            from .llm_prompt_privacy import (
+                is_luxian_0609_privacy_block,
+                safe_privacy_diagnostic_info,
+            )
+
+            if is_luxian_0609_privacy_block(error):
+                logger.warning(
+                    "LX0609 critical_value subfamily isolated on privacy guard block: %s",
+                    safe_privacy_diagnostic_info(error),
+                )
+                critical_value_decisions_by_rule = {
+                    rid: _decision(
+                        rule_id=rid,
+                        snapshot=evidence_snapshot,
+                        source_keys=(),
+                        final_state="technical_error",
+                        reason_code="privacy_guard_blocked",
+                    )
+                    for rid in critical_value_rules
+                }
+            else:
+                raise
 
     antimicrobial_rules = tuple(
         rule_id for rule_id in selected if rule_id in ANTIMICROBIAL_RULE_IDS
     )
-    antimicrobial_family_outcome = (
-        await execute_antimicrobial_family(
-            rule_ids=antimicrobial_rules,
-            evidence_snapshot=evidence_snapshot,
-            evidence_materials=evidence_materials,
-            llm_client=llm_client,
-            source_cache=group_source_cache,
-        )
-        if antimicrobial_rules
-        else None
-    )
-    antimicrobial_decisions_by_rule = (
-        {item.rule_id: item for item in antimicrobial_family_outcome.decisions}
-        if antimicrobial_family_outcome is not None
-        else {}
-    )
-    antimicrobial_display_by_rule = (
-        dict(antimicrobial_family_outcome.display_facts)
-        if antimicrobial_family_outcome is not None
-        else {}
-    )
+    antimicrobial_family_outcome = None
+    antimicrobial_decisions_by_rule: dict[str, RuleDecision] = {}
+    antimicrobial_display_by_rule: dict[str, Mapping[str, Any]] = {}
+    if antimicrobial_rules:
+        try:
+            antimicrobial_family_outcome = await execute_antimicrobial_family(
+                rule_ids=antimicrobial_rules,
+                evidence_snapshot=evidence_snapshot,
+                evidence_materials=evidence_materials,
+                llm_client=llm_client,
+                source_cache=group_source_cache,
+            )
+            antimicrobial_decisions_by_rule = {
+                item.rule_id: item for item in antimicrobial_family_outcome.decisions
+            }
+            antimicrobial_display_by_rule = dict(antimicrobial_family_outcome.display_facts)
+        except Exception as error:  # noqa: BLE001
+            from .llm_prompt_privacy import (
+                is_luxian_0609_privacy_block,
+                safe_privacy_diagnostic_info,
+            )
+
+            if is_luxian_0609_privacy_block(error):
+                logger.warning(
+                    "LX0609 antimicrobial subfamily isolated on privacy guard block: %s",
+                    safe_privacy_diagnostic_info(error),
+                )
+                antimicrobial_decisions_by_rule = {
+                    rid: _decision(
+                        rule_id=rid,
+                        snapshot=evidence_snapshot,
+                        source_keys=(),
+                        final_state="technical_error",
+                        reason_code="privacy_guard_blocked",
+                    )
+                    for rid in antimicrobial_rules
+                }
+            else:
+                raise
 
     postoperative_outcomes: list[Any] = []
     discharge_outcomes: list[Any] = []
@@ -1663,6 +1769,17 @@ async def _execute_extended_document_group(
                     ),
                     final_state="not_applicable", reason_code="trigger_absent_complete",
                     document_refs=ordinary_refs, exact_document_refs=True, affirmative_applicability=True,
+                ))
+                continue
+            if (
+                rule_id in death_rules
+                and death_fallback_outcome is not None
+                and death_fallback_outcome.status == "privacy_guard_blocked"
+            ):
+                decisions.append(_decision(
+                    rule_id=rule_id, snapshot=evidence_snapshot,
+                    source_keys=("death_record", "discharge_record"),
+                    final_state="technical_error", reason_code="privacy_guard_blocked",
                 ))
                 continue
             if (
@@ -2280,11 +2397,38 @@ async def _execute_extended_document_group(
                 )
             )
 
+    async def _run_extended_rule_isolated(target_rule_id: str) -> None:
+        try:
+            await _run_extended_rule(target_rule_id)
+        except Exception as error:  # noqa: BLE001
+            from .llm_prompt_privacy import (
+                is_luxian_0609_privacy_block,
+                safe_privacy_diagnostic_info,
+            )
+
+            if is_luxian_0609_privacy_block(error):
+                logger.warning(
+                    "LX0609 extended_document rule %s isolated on privacy guard block: %s",
+                    target_rule_id,
+                    safe_privacy_diagnostic_info(error),
+                )
+                decisions.append(
+                    _decision(
+                        rule_id=target_rule_id,
+                        snapshot=evidence_snapshot,
+                        source_keys=(),
+                        final_state="technical_error",
+                        reason_code="privacy_guard_blocked",
+                    )
+                )
+                return
+            raise
+
     if len(selected) <= 1:
         for rule_id in selected:
-            await _run_extended_rule(rule_id)
+            await _run_extended_rule_isolated(rule_id)
     else:
-        rule_tasks = [asyncio.create_task(_run_extended_rule(rule_id)) for rule_id in selected]
+        rule_tasks = [asyncio.create_task(_run_extended_rule_isolated(rule_id)) for rule_id in selected]
         try:
             await asyncio.gather(*rule_tasks)
         except BaseException:

@@ -592,8 +592,15 @@ async def _check_result_batch(projection, llm_client, targets, budget: CallBudge
         selected, target = route.selected(input_complete=input_complete) if route is not None else (llm_client, "reference")
         output_options = _output_options(selected, expected)
         if active(selected):
-            verdict = client_probe(selected, prompt, max_completion_tokens=MAX_COMPLETION_TOKENS,
-                                   **output_options)
+            try:
+                verdict = client_probe(selected, prompt, max_completion_tokens=MAX_COMPLETION_TOKENS,
+                                       **output_options)
+            except Exception as error:  # noqa: BLE001
+                if is_luxian_0609_privacy_block(error):
+                    budget_failure = "privacy_guard_blocked"
+                    state = "budget_failed"
+                    break
+                raise
             if verdict is None or verdict.status != "ACCEPT":
                 budget_failure = BudgetError(verdict).code if verdict is not None else "llm_context_count_unavailable"
                 state = "over_budget" if verdict is not None and verdict.status == "OVER_BUDGET" else "budget_failed"

@@ -738,12 +738,26 @@ async def _verify_discharge_narrative_malignancy_conflict(
     if supports_strict_json_schema(llm_client):
         options["response_format"] = response_format
 
-    probe_verdict = client_probe(
-        llm_client,
-        prompt,
-        max_completion_tokens=_NARRATIVE_MALIGNANCY_CONFLICT_MAX_TOKENS,
-        **options,
-    )
+    try:
+        probe_verdict = client_probe(
+            llm_client,
+            prompt,
+            max_completion_tokens=_NARRATIVE_MALIGNANCY_CONFLICT_MAX_TOKENS,
+            **options,
+        )
+    except Exception as error:  # noqa: BLE001
+        if is_luxian_0609_privacy_block(error):
+            return _NarrativeMalignancyConflictOutcome(
+                "technical_error",
+                "privacy_guard_blocked",
+                0,
+                0,
+                0,
+                0,
+                0.0,
+                full_narrative_verified=False,
+            )
+        raise
     if probe_verdict is not None and probe_verdict.status != "ACCEPT":
         if probe_verdict.status == "OVER_BUDGET":
             return _NarrativeMalignancyConflictOutcome(
@@ -775,7 +789,16 @@ async def _verify_discharge_narrative_malignancy_conflict(
             if is_budget_error(error):
                 raise
             if is_luxian_0609_privacy_block(error):
-                raise
+                return _NarrativeMalignancyConflictOutcome(
+                    "technical_error",
+                    "privacy_guard_blocked",
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.0,
+                    full_narrative_verified=False,
+                )
             call_error = error
 
     elapsed = perf_counter() - started
@@ -2855,6 +2878,7 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
 
     sample_no_pathology = False
     sample_pathology_truncated = False
+    sample_pathology_privacy_blocked = False
     pathology_absence_rules = [
         r for r in ("LX0609-06-02-01", "LX0609-06-02-02", "LX0609-06-02-03") if r in selected
     ]
@@ -2868,11 +2892,16 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
         sample_pathology_truncated = (
             sample_pathology_truncated or absence_resolution.has_truncated_narrative
         )
+        sample_pathology_privacy_blocked = (
+            sample_pathology_privacy_blocked or absence_resolution.privacy_blocked
+        )
         llm_call_count += absence_resolution.llm_call_count
         prompt_tokens += absence_resolution.prompt_tokens
         completion_tokens += absence_resolution.completion_tokens
         total_tokens += absence_resolution.total_tokens
         api_time += absence_resolution.api_time
+        if absence_resolution.privacy_blocked:
+            break
         if (
             not absence_resolution.from_cache
             and not absence_resolution.cache_stored
@@ -2901,12 +2930,23 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                 for item in evidence_snapshot.observations
                 if item.source_key in PATHOLOGY_COMPLETENESS_SOURCES
             } if session_available else {}
-            substance_result = await verify_pathology_reports_substance(
-                report_rows=materials["pathology_exam_report"].rows,
-                llm_client=llm_client,
-                evidence_materials=evidence_materials if session_available else None,
-                snapshot_hash=evidence_snapshot.snapshot_hash if session_available else "",
-            )
+            try:
+                substance_result = await verify_pathology_reports_substance(
+                    report_rows=materials["pathology_exam_report"].rows,
+                    llm_client=llm_client,
+                    evidence_materials=evidence_materials if session_available else None,
+                    snapshot_hash=evidence_snapshot.snapshot_hash if session_available else "",
+                )
+            except Exception as error:  # noqa: BLE001
+                if is_luxian_0609_privacy_block(error):
+                    emit_outcome(
+                        rule_id,
+                        "technical_error",
+                        "privacy_guard_blocked",
+                        executor_type="llm",
+                    )
+                    continue
+                raise
             llm_call_count += substance_result.llm_call_count
             prompt_tokens += substance_result.prompt_tokens
             completion_tokens += substance_result.completion_tokens
@@ -2930,6 +2970,13 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
             refs_060201 = outcome.fact_refs
             aff_060201 = False
             if (
+                status_060201 == "data_gap"
+                and reason_060201 == "source_empty"
+                and sample_pathology_privacy_blocked
+            ):
+                status_060201 = "technical_error"
+                reason_060201 = "privacy_guard_blocked"
+            elif (
                 status_060201 == "data_gap"
                 and reason_060201 == "source_empty"
                 and sample_pathology_truncated
@@ -2995,6 +3042,14 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
             pathology_present = master.state == "present" or report.state == "present"
             if not pathology_present:
                 if typed_rule and material_review_active() and not sample_no_pathology and master.state == report.state == "empty":
+                    if sample_pathology_privacy_blocked:
+                        emit_outcome(
+                            rule_id,
+                            "technical_error",
+                            "privacy_guard_blocked",
+                            executor_type="program",
+                        )
+                        continue
                     emit_outcome(
                         rule_id,
                         "data_gap",

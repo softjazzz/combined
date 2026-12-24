@@ -767,6 +767,7 @@ async def execute_postoperative_family(
     )
     absence_calls = absence_prompt = absence_completion = absence_total = 0
     absence_api_time = 0.0
+    absence_privacy_blocked = False
     if (
         material_review_active()
         and "LX0609-04-05-03" in selected_set
@@ -779,6 +780,7 @@ async def execute_postoperative_family(
             materials=evidence_materials,
             llm_client=llm_client,
         )
+        absence_privacy_blocked = absence.privacy_blocked
         absence_calls = absence.llm_call_count
         absence_prompt = absence.prompt_tokens
         absence_completion = absence.completion_tokens
@@ -850,6 +852,8 @@ async def execute_postoperative_family(
                 if fallback_event is not None:
                     gate_outcome = None
                     surgery_events = (fallback_event,)
+            if absence_privacy_blocked and gate_outcome == ("data_gap", "source_empty"):
+                gate_outcome = ("technical_error", "privacy_guard_blocked")
             if gate_outcome is not None:
                 final_state, reason_code = gate_outcome
             else:

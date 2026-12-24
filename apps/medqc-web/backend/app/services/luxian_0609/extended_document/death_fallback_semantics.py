@@ -252,7 +252,9 @@ async def _call_json_llm(
         from ...llm_token_budget import is_budget_error
         from ..llm_prompt_privacy import is_luxian_0609_privacy_block
 
-        if is_luxian_0609_privacy_block(error) or is_budget_error(error):
+        if is_luxian_0609_privacy_block(error):
+            return {"__privacy_guard_blocked__": True}, 0, 0, 0, 0, 0.0, False
+        if is_budget_error(error):
             raise
         return None, 1, 0, 0, 0, perf_counter() - started, False
     elapsed = perf_counter() - started
@@ -356,6 +358,21 @@ async def verify_ordinary_alive_discharge_semantics(
         llm_client, base_prompt, response_format
     )
     retry_triggered = False
+
+    if isinstance(parsed, Mapping) and parsed.get("__privacy_guard_blocked__"):
+        outcome = DeathFallbackSemanticOutcome(
+            False,
+            "privacy_guard_blocked",
+            llm_call_count=0,
+            prompt_tokens=0,
+            completion_tokens=0,
+            total_tokens=0,
+            api_time=0.0,
+            retry_triggered=False,
+            evidence_verified=False,
+        )
+        _record_death_metric(outcome)
+        return outcome
 
     if parsed is None:
         outcome = DeathFallbackSemanticOutcome(
