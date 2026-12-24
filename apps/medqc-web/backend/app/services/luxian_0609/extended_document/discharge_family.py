@@ -1749,13 +1749,10 @@ async def execute_discharge_family(
                 )
                 dis_scope_080102 = bound_scope("discharge_record", evidence_materials)
                 discharge_scope_ready = submitted_ok_080102 or (
-                    dis_scope_080102 is None
-                    if not auto_active
-                    else (
-                        dis_scope_080102 is not None
-                        and source_scope_query_healthy(dis_scope_080102)
-                        and dis_scope_080102.get("status") in AFFIRMATIVE_SCOPE_STATES
-                    )
+                    auto_active
+                    and dis_scope_080102 is not None
+                    and source_scope_query_healthy(dis_scope_080102)
+                    and dis_scope_080102.get("status") in AFFIRMATIVE_SCOPE_STATES
                 )
                 rx_obs_healthy = all(
                     observation.query_state.value not in {"error", "unavailable"}
