@@ -24,7 +24,7 @@ _CLINICIAN_NAME_LABEL = re.compile(
     rf"(?P<value>{_PERSON_NAME})"
 )
 _PATIENT_NAME_LABEL = re.compile(
-    rf"(?P<label>(?:患者姓名|病人姓名|患者名字|病人名字|姓名)[ \t]*[:：][ \t]*)"
+    rf"(?P<label>(?:患者姓名|病人姓名|患者名字|病人名字|患者本人|患者签字|患者签名|患方签字|患方签名|姓名)[ \t]*[:：][ \t]*)"
     rf"(?P<value>{_PERSON_NAME})"
 )
 _COMMON_SURNAME = (
@@ -69,9 +69,14 @@ _KNOWN_DEMOGRAPHIC_LABEL = (
     r'(?P<label>(?:(?<=^)|(?<=[\n\r；;。：:"])|(?<=\\n)|(?<=\\r)|(?<=\\")|(?<=[ \t　]))[ \t]*'
     r"(?:(?:[一二三四五六七八九十]+|\d+)[、.．][ \t]*)?)"
 )
-_SEX_VALUE_END = r'(?=[\s，,、；;。\"}]|$)'
+_SEX_VALUE_END = r'(?=[\s，,、；;。\)）"\}]|$)'
 _DEMOGRAPHIC_FOLLOW = (
     rf"(?=[ \t]*[，,、][ \t]*(?:{_LABELLED_SEX}|(?:(?:老年|中年|青年|成年|幼年)?[男女]性?){_SEX_VALUE_END}|\d{{1,3}}[ \t]*岁|年龄))"
+)
+# 仅对已知患者姓名额外支持空格/括号连接的人口学描述（如“张三 男 65岁”“张三（男，65岁）”）；
+# 未知姓名保持严格标点锚点，避免误伤病名或医务人员。
+_KNOWN_DEMOGRAPHIC_FOLLOW = (
+    rf"(?=(?:[ \t]*[，,、(\（][ \t]*|[ \t]+)(?:{_LABELLED_SEX}|(?:(?:老年|中年|青年|成年|幼年)?[男女]性?){_SEX_VALUE_END}|\d{{1,3}}[ \t]*岁|年龄))"
 )
 _DEMOGRAPHIC_NAME = re.compile(
     _DEMOGRAPHIC_LABEL
@@ -79,10 +84,12 @@ _DEMOGRAPHIC_NAME = re.compile(
     + _DEMOGRAPHIC_FOLLOW,
     flags=re.MULTILINE,
 )
-# 无“患者”字样的人口学介绍（“某某，男，79岁”或“某某，70岁，女”）也需取已知身份辅助识别。
-_DEMOGRAPHIC_HINT = re.compile(r"[，,、][ \t]*(?:[男女]|\d{1,3}[ \t]*岁)[ \t]*[，,、]")
+# 无“患者”字样的人口学介绍（“某某，男，79岁”“某某（男，65岁）”“某某 男 65岁”）也需取已知身份辅助识别。
+_DEMOGRAPHIC_HINT = re.compile(
+    r"(?:[，,、(\（][ \t]*(?:[男女]|\d{1,3}[ \t]*岁)|[ \t]+[男女][ \t]+\d{1,3}[ \t]*岁)"
+)
 _CONTACT_NAME = re.compile(
-    rf"(?P<label>(?:联系人|家属)(?:姓名)?[ \t]*[:：][ \t]*)"
+    rf"(?P<label>(?:联系人|家属|委托人|受托人|监护人|代理人)(?:姓名|签字|签名)?[ \t]*[:：][ \t]*)"
     rf"(?P<value>{_PERSON_NAME})"
 )
 _ID_CARD = re.compile(r"(?<![0-9A-Za-z])(?:\d{17}[0-9Xx]|\d{15})(?![0-9A-Za-z])")
@@ -103,11 +110,22 @@ _ADDRESS = re.compile(
     r"工作单位地址|详细地址|住址|地址)\s*[:：]\s*)"
     rf"(?P<value>{_ALREADY_REDACTED}{_FREE_TEXT_CHAR}{{2,160}})"
 )
+_MEDICAL_IDENTIFIER_LABEL = (
+    r"(?:住院号|住院ID|病历号|病例号|病案号|门诊号|就诊号|就诊ID|就诊标识|登记号|"
+    r"体检号|挂号号|医保号|社保号|患者ID|ID号|"
+    r"patient_id|visit_id|mr_no|inpat_no|outpat_no|admission_no|case_no|patient_no|visit_no)"
+)
+_MEDICAL_ID_CHAR = r'''(?:(?!\\[\\"/bfnrtu])[^\s，,；;。！？!?\)\]\[}{"'])'''
 _MEDICAL_IDENTIFIER = re.compile(
-    r"(?P<label>(?:住院号|病历号|门诊号|就诊号|医保号|社保号|患者ID|"
-    r"patient_id|visit_id|mr_no)"
-    r"\s*[:：=]\s*)"
-    r"(?P<value>[^\s，,；;\]\[}\{]{2,80})",
+    rf"(?P<label>{_MEDICAL_IDENTIFIER_LABEL}['\"]?[ \t]*[:：=][ \t]*['\"]?)"
+    rf"(?P<value>{_ALREADY_REDACTED}(?!(?:null|none|true|false|string|object|array)\b){_MEDICAL_ID_CHAR}{{2,80}})",
+    flags=re.IGNORECASE,
+)
+# 支持空格分隔的明确就诊/住院标识（如“本次就诊标识 SYNTH-VISIT-0001。”“住院号 ZY20260001”），
+# 仅匹配含数字的 ASCII/连字符标识串，避免误伤普通中文叙述。
+_MEDICAL_IDENTIFIER_SPACED = re.compile(
+    rf"(?P<label>{_MEDICAL_IDENTIFIER_LABEL}[ \t]+)"
+    rf"(?P<value>{_ALREADY_REDACTED}(?=[A-Za-z0-9_.\-]*\d)[A-Za-z0-9][A-Za-z0-9_.\-]{{3,79}})",
     flags=re.IGNORECASE,
 )
 _BIRTH_DATE = re.compile(
@@ -186,12 +204,14 @@ def redact_luxian_0609_patient_privacy(
     if known_names:
         known_intro = re.compile(
             r"(?P<label>(?:患者|病人|患儿)[ \t]*[，,：:]?[ \t]*)"
-            + r"(?P<value>" + "|".join(known_names) + r")(?=[\s，,、；;。]|因|$)"
+            + r"(?P<value>"
+            + "|".join(known_names)
+            + r")(?=[\s，,、；;。：:（）()\"'\\]|因|于|系|诉|自|今|拟|已|未|无|行|经|由|在|为|及|与|和|向|本人|家属|$)"
         )
-        # 已知姓名出现在句首/冒号后并紧跟性别、年龄（如“新建S章节:某某，男，79岁”），
+        # 已知姓名出现在句首/冒号后并紧跟性别、年龄（如“新建S章节:某某，男，79岁”“某某 男 79岁”“某某（男，79岁）”），
         # 同样是患者介绍；姓氏不在常见表时只能靠已知身份识别。
         known_demographic = re.compile(
-            _KNOWN_DEMOGRAPHIC_LABEL + r"(?P<value>" + "|".join(known_names) + r")" + _DEMOGRAPHIC_FOLLOW,
+            _KNOWN_DEMOGRAPHIC_LABEL + r"(?P<value>" + "|".join(known_names) + r")" + _KNOWN_DEMOGRAPHIC_FOLLOW,
             flags=re.MULTILINE,
         )
         name_patterns = (*name_patterns, known_intro, known_demographic)
@@ -245,6 +265,11 @@ def redact_luxian_0609_patient_privacy(
         redacted,
         "[就诊标识已脱敏]",
     )
+    redacted = _replace_labelled(
+        _MEDICAL_IDENTIFIER_SPACED,
+        redacted,
+        "[就诊标识已脱敏]",
+    )
     redacted = _EMAIL.sub("[电子邮箱已脱敏]", redacted)
     for marker, original in protected_clinicians:
         redacted = redacted.replace(marker, original)
@@ -252,11 +277,80 @@ def redact_luxian_0609_patient_privacy(
 
 
 class PatientPrivacyViolation(RuntimeError):
-    """已知患者身份仍存在于待发送内容；异常不得携带原值。"""
+    """已知患者身份仍存在于待发送内容；异常及诊断仅携带受控类别，严禁携带原值。"""
+
+    def __init__(
+        self,
+        message: str = "Patient identity remains in model request",
+        *,
+        identity_kind: str = "unknown",
+        match_layer: str = "unknown",
+        request_field: str = "request",
+        stage: str = "check",
+    ) -> None:
+        super().__init__(message)
+        self.diagnostic_info: dict[str, str] = {
+            "error_kind": "PatientPrivacyViolation",
+            "identity_kind": str(identity_kind or "unknown"),
+            "match_layer": str(match_layer or "unknown"),
+            "request_field": str(request_field or "request"),
+            "stage": str(stage or "check"),
+        }
 
 
 class PrivacyIdentityContextError(RuntimeError):
     """无法安全取得或核查本次身份上下文，禁止继续发送。"""
+
+    def __init__(
+        self,
+        message: str = "Patient identity context is unavailable",
+        *,
+        identity_kind: str = "context_unavailable",
+        match_layer: str = "context",
+        request_field: str = "request",
+        stage: str = "context",
+    ) -> None:
+        super().__init__(message)
+        self.diagnostic_info: dict[str, str] = {
+            "error_kind": "PrivacyIdentityContextError",
+            "identity_kind": str(identity_kind or "context_unavailable"),
+            "match_layer": str(match_layer or "context"),
+            "request_field": str(request_field or "request"),
+            "stage": str(stage or "context"),
+        }
+
+
+def _classify_identity_kind(identity: str) -> str:
+    """仅返回脱敏类别标签，绝不输出任何身份字符或长度原值。"""
+    if _KNOWN_CJK_NAME.fullmatch(identity):
+        return "cjk_name"
+    if _ID_CARD.fullmatch(identity) or _MOBILE.fullmatch(identity):
+        return "phone_or_id_like"
+    if identity.isdigit():
+        return "digit_identifier"
+    if identity.isascii():
+        return "ascii_identifier"
+    return "other_identifier"
+
+
+def safe_privacy_diagnostic_info(error: BaseException, *, stage: str = "") -> dict[str, str]:
+    """提取脱敏隐私拦截诊断元数据；不包含任何患者身份原值或病历正文。"""
+    raw = getattr(error, "diagnostic_info", None)
+    info = {
+        "error_kind": type(error).__name__,
+        "identity_kind": "unknown",
+        "match_layer": "unknown",
+        "request_field": "request",
+        "stage": stage or "unknown",
+    }
+    if isinstance(raw, Mapping):
+        for key in ("identity_kind", "match_layer", "request_field", "stage"):
+            val = raw.get(key)
+            if isinstance(val, str) and val.isascii() and len(val) <= 48:
+                info[key] = val
+    if stage:
+        info["stage"] = stage
+    return info
 
 
 def _freeze_identity_values(values: Iterable[str]) -> tuple[str, ...]:
@@ -319,22 +413,35 @@ def _check_identity_residue(
     depth: int = 0,
     *,
     reject_ambiguous_cause_intro: bool = False,
+    request_field: str = "request",
 ) -> None:
     if depth > _MAX_REQUEST_DEPTH:
-        raise PrivacyIdentityContextError("Model request cannot be checked safely")
+        raise PrivacyIdentityContextError(
+            "Model request cannot be checked safely",
+            identity_kind="depth_limit",
+            match_layer="structure",
+            request_field=request_field,
+        )
     if isinstance(value, Mapping):
         for key, item in value.items():
+            child_field = (
+                key
+                if isinstance(key, str) and key in {"messages", "response_format", "prompt", "kwargs", "content", "system", "tools"}
+                else request_field
+            )
             _check_identity_residue(
                 key,
                 identities,
                 depth + 1,
                 reject_ambiguous_cause_intro=reject_ambiguous_cause_intro,
+                request_field=child_field,
             )
             _check_identity_residue(
                 item,
                 identities,
                 depth + 1,
                 reject_ambiguous_cause_intro=reject_ambiguous_cause_intro,
+                request_field=child_field,
             )
         return
     if isinstance(value, (tuple, list)):
@@ -344,6 +451,7 @@ def _check_identity_residue(
                 identities,
                 depth + 1,
                 reject_ambiguous_cause_intro=reject_ambiguous_cause_intro,
+                request_field=request_field,
             )
         return
     if value is None:
@@ -352,9 +460,14 @@ def _check_identity_residue(
         value = str(value)
     if not isinstance(value, str):
         # 不调用任意对象的 __str__/repr；不能核查的发送参数安全拒绝。
-        raise PrivacyIdentityContextError("Model request cannot be checked safely")
+        raise PrivacyIdentityContextError(
+            "Model request cannot be checked safely",
+            identity_kind="unsafe_value_type",
+            match_layer="type",
+            request_field=request_field,
+        )
     current = value
-    for _ in range(_MAX_DECODE_LAYERS + 1):
+    for layer in range(_MAX_DECODE_LAYERS + 1):
         decoded = _UNICODE_ESCAPE.sub(
             lambda match: chr(int(match.group(1), 16)), current
         )
@@ -363,20 +476,29 @@ def _check_identity_residue(
             lambda m: chr(0x10000 + ((ord(m[1]) - 0xD800) << 10) + ord(m[2]) - 0xDC00),
             decoded,
         )
-        candidate_texts = (current, decoded, _decode_json_simple_escapes(decoded))
-        if any(
-            _contains_identity(text, identity)
-            for identity in identities
-            for text in candidate_texts
-        ):
-            raise PatientPrivacyViolation("Patient identity remains in model request")
-        if reject_ambiguous_cause_intro and any(
-            _contains_ambiguous_patient_cause_intro(text)
-            for text in candidate_texts
-        ):
-            raise PrivacyIdentityContextError(
-                "Ambiguous patient introduction without known patient name"
-            )
+        candidate_pairs = (
+            ("nested_json" if layer > 0 else "raw", current),
+            ("unicode_decoded", decoded),
+            ("json_unescaped", _decode_json_simple_escapes(decoded)),
+        )
+        for identity in identities:
+            for layer_name, text in candidate_pairs:
+                if _contains_identity(text, identity):
+                    raise PatientPrivacyViolation(
+                        "Patient identity remains in model request",
+                        identity_kind=_classify_identity_kind(identity),
+                        match_layer=layer_name,
+                        request_field=request_field,
+                    )
+        if reject_ambiguous_cause_intro:
+            for layer_name, text in candidate_pairs:
+                if _contains_ambiguous_patient_cause_intro(text):
+                    raise PrivacyIdentityContextError(
+                        "Ambiguous patient introduction without known patient name",
+                        identity_kind="ambiguous_cause_intro",
+                        match_layer=layer_name,
+                        request_field=request_field,
+                    )
         try:
             parsed = json.loads(current)
         except (ValueError, TypeError):
@@ -395,10 +517,14 @@ def _check_identity_residue(
                 identities,
                 depth + 1,
                 reject_ambiguous_cause_intro=reject_ambiguous_cause_intro,
+                request_field=request_field,
             )
         return
     raise PrivacyIdentityContextError(
-        "Model request encoding exceeds privacy check limit"
+        "Model request encoding exceeds privacy check limit",
+        identity_kind="encoding_limit",
+        match_layer="decode",
+        request_field=request_field,
     )
 
 
@@ -629,8 +755,8 @@ def describe_luxian_0609_llm_parse_failure(error: BaseException, response: Any) 
     )
 
 
-def _log_privacy_guard_block(error: BaseException) -> None:
-    """隐私护栏拦截只记录异常类别与脱敏观测上下文，不记录提示词或身份值。"""
+def _log_privacy_guard_block(error: BaseException, *, stage: str = "prepare_request") -> None:
+    """隐私护栏拦截只记录异常类别、脱敏身份分类与观测上下文，严禁记录提示词或身份原值。"""
 
     try:
         from ..llm_observability import current_llm_observation_context
@@ -640,9 +766,15 @@ def _log_privacy_guard_block(error: BaseException) -> None:
         record_key_hash = context.record_key_hash or "unknown"
     except Exception:
         executor_key = record_key_hash = "unknown"
+    diag = safe_privacy_diagnostic_info(error, stage=stage)
     logger.warning(
-        "LX0609 隐私护栏拦截模型请求: error_kind=%s executor_key=%s record_key_hash=%s",
-        type(error).__name__,
+        "LX0609 隐私护栏拦截模型请求: error_kind=%s stage=%s identity_kind=%s "
+        "match_layer=%s request_field=%s executor_key=%s record_key_hash=%s",
+        diag["error_kind"],
+        diag["stage"],
+        diag["identity_kind"],
+        diag["match_layer"],
+        diag["request_field"],
         executor_key,
         record_key_hash,
     )
@@ -664,7 +796,7 @@ class _Luxian0609PrivacyRedactingLLMClient:
     def model_role(self):
         return getattr(self.delegate, "model_role", "adjudicator")
 
-    def _prepare_request(self, prompt, kwargs):
+    def _prepare_request(self, prompt, kwargs, *, stage: str = "generate"):
         try:
             identities = set(self.identity_values)
             for provider in self.identity_providers:
@@ -672,7 +804,11 @@ class _Luxian0609PrivacyRedactingLLMClient:
                     identities.update(_freeze_identity_values(provider()))
                 except Exception:
                     raise PrivacyIdentityContextError(
-                        "Patient identity context is unavailable"
+                        "Patient identity context is unavailable",
+                        identity_kind="context_unavailable",
+                        match_layer="provider",
+                        request_field="context",
+                        stage=stage,
                     ) from None
             redacted = redact_luxian_0609_patient_privacy(prompt, identity_values=identities)
             assert_no_known_identity(redacted, identities)
@@ -682,14 +818,16 @@ class _Luxian0609PrivacyRedactingLLMClient:
                     redacted,
                     (),
                     reject_ambiguous_cause_intro=True,
+                    request_field="prompt",
                 )
                 _check_identity_residue(
                     _project_model_request_for_privacy(kwargs),
                     (),
                     reject_ambiguous_cause_intro=True,
+                    request_field="kwargs",
                 )
         except (PatientPrivacyViolation, PrivacyIdentityContextError) as error:
-            _log_privacy_guard_block(error)
+            _log_privacy_guard_block(error, stage=stage)
             raise
         if "temperature" not in kwargs and _accepts_temperature(self.delegate):
             configured_temperature = self.structured_output_temperature()
@@ -704,12 +842,12 @@ class _Luxian0609PrivacyRedactingLLMClient:
         return redacted, kwargs
 
     def probe_context_budget(self, prompt: str, **kwargs: Any):
-        redacted, kwargs = self._prepare_request(prompt, kwargs)
+        redacted, kwargs = self._prepare_request(prompt, kwargs, stage="probe_context_budget")
         probe = getattr(self.delegate, "probe_context_budget", None)
         return probe(redacted, **kwargs) if callable(probe) else None
 
     async def generate(self, prompt: str, **kwargs: Any) -> Any:
-        redacted, kwargs = self._prepare_request(prompt, kwargs)
+        redacted, kwargs = self._prepare_request(prompt, kwargs, stage="generate")
         from .exam_token_budget import model_call_scope
         with model_call_scope():
             for _ in range(TRANSPORT_RETRY_ATTEMPTS):

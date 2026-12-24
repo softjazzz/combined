@@ -27,6 +27,7 @@ from .executor_registry import (
     ExecutorRegistration,
     Luxian0609ExecutorRegistry,
 )
+from .llm_prompt_privacy import is_luxian_0609_privacy_block, safe_privacy_diagnostic_info
 from .rule_contracts import Luxian0609RuleContract
 from .transfusion_extraction_scope import with_transfusion_extraction_scope
 
@@ -336,12 +337,25 @@ class Luxian0609ExecutionEngine:
                         failure_kind = "cancelled"
                     except Exception as error:
                         code = getattr(error, "code", None)
-                        if isinstance(code, str) and code in CONTEXT_FAILURE_REASON_CODES:
-                            execution_reason = code
-                        logger.exception(
-                            "LX0609 规则族执行适配失败: executor_key=%s",
-                            executor_key,
-                        )
+                        if is_luxian_0609_privacy_block(error):
+                            execution_reason = "privacy_guard_blocked"
+                            diag = safe_privacy_diagnostic_info(error, stage="engine_run_family")
+                            logger.warning(
+                                "LX0609 规则族执行隐私拦截兜底收敛: executor_key=%s error_kind=%s "
+                                "identity_kind=%s match_layer=%s request_field=%s",
+                                executor_key,
+                                diag["error_kind"],
+                                diag["identity_kind"],
+                                diag["match_layer"],
+                                diag["request_field"],
+                            )
+                        else:
+                            if isinstance(code, str) and code in CONTEXT_FAILURE_REASON_CODES:
+                                execution_reason = code
+                            logger.exception(
+                                "LX0609 规则族执行适配失败: executor_key=%s",
+                                executor_key,
+                            )
                         failure_kind = "exception"
                     else:
                         if not isinstance(payload, FamilyExecutionEnvelope):

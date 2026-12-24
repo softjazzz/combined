@@ -3767,7 +3767,10 @@ async def execute_luxian_0609_native_exam_lab_rules(
 
                 if is_budget_error(error):
                     raise
-                outcome = RoutineLabOutcome("technical_error", "executor_exception")
+                if is_luxian_0609_privacy_block(error):
+                    outcome = RoutineLabOutcome("technical_error", "privacy_guard_blocked")
+                else:
+                    outcome = RoutineLabOutcome("technical_error", "executor_exception")
             decisions.append(
                 routine_lab_decision(
                     routine_id,
