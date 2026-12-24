@@ -506,12 +506,13 @@ def test_a2_continuous_pre_window_drug_orders_attach_baseline_and_prompt_guards(
     assert ne_pack["prior_use_baseline"]["is_continuous_renewal"] is True
     assert ne_pack["prior_use_baseline"]["prior_order_count"] == 10
     assert ne_pack["prior_use_baseline"]["prior_active_days"] == 10
-    assert "常规续配" in ne_pack["prior_use_baseline"]["note"]
+    assert "常规续配" not in ne_pack["prior_use_baseline"]["note"]
+    assert "客观开立历史" in ne_pack["prior_use_baseline"]["note"]
     assert "阿托伐他汀" not in json.dumps(pack, ensure_ascii=False)
 
     prompt = build_ai_briefing_prompt(pack)
-    assert "is_continuous_renewal=true" in prompt
-    assert "严禁推断为“首次启用”" in prompt
+    assert "is_continuous_renewal" in prompt
+    assert "严禁仅凭窗内重复开立医嘱即推断为“首次启用”" in prompt
 
 
 # ============================================================================
@@ -771,6 +772,7 @@ def test_a4_3_reported_exam_matched_to_order_prevents_false_downgrade_and_preser
         ],
         "exam_item_report": [
             dict(
+                order_id="ord-ct",
                 document_id="ex-ct-0851",
                 exam_item_name="胸部CT平扫",
                 report_time=datetime(2025, 8, 17, 8, 51, 0),
@@ -1218,8 +1220,8 @@ def test_fix02_w01_order_exam_matching_rejects_conflict_cross_modality_weak_topi
     order_same_id = next(o for o in pack_same_id["key_orders_not_yet_proven_executed"] if "CT" in o["name"])
     assert order_same_id.get("matched_report_source_id") == "E1"
 
-    # 6) 正对照2：报告无 order_id（无冲突），结构化项目与模态同为“胸部CT” -> 正常建立正式报告关联
-    pack_same_mod, _ = _run(
+    # 6) SIMPLIFY-01 纠偏：报告无 order_id 时，即便名称/模态接近（如增强 CT vs 平扫 CT）也绝不自动关联，避免错配
+    pack_unlinked_same_mod, _ = _run(
         ct_order,
         dict(
             document_id="ex-ct-same-mod",
@@ -1229,8 +1231,8 @@ def test_fix02_w01_order_exam_matching_rejects_conflict_cross_modality_weak_topi
             update_time=t_report,
         ),
     )
-    order_same_mod = next(o for o in pack_same_mod["key_orders_not_yet_proven_executed"] if "CT" in o["name"])
-    assert order_same_mod.get("matched_report_source_id") == "E1"
+    order_unlinked = next(o for o in pack_unlinked_same_mod["key_orders_not_yet_proven_executed"] if "CT" in o["name"])
+    assert not order_unlinked.get("matched_report_source_id")
 
 
 # ============================================================================
@@ -1327,4 +1329,5 @@ def test_fix02_w02_continuous_renewal_restricted_to_drug_orders_only(monkeypatch
     assert nondrug_pack["prior_order_history"]["prior_order_count"] == 1
 
     assert drug_pack["prior_use_baseline"]["is_continuous_renewal"] is True
-    assert "常规续配" in drug_pack["prior_use_baseline"]["note"]
+    assert "常规续配" not in drug_pack["prior_use_baseline"]["note"]
+    assert "客观开立历史" in drug_pack["prior_use_baseline"]["note"]
