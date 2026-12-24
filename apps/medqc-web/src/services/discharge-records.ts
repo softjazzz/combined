@@ -33,7 +33,7 @@ export interface AuthorizedPatientIdentity extends DischargeCase {
   stay_days?: number | null
   mode?: 'inpatient' | 'replay' | string
   hospitalization_status?: 'inpatient' | 'discharged' | string
-  inpat_no?: string
+  inpat_no?: string | null
   mr_no?: string
   source?: string
 }
@@ -305,7 +305,13 @@ export interface DischargeDraft {
     elapsed_ms: number
     pipeline?: 'flash_c' | 'selector'
     advice_blocked?: boolean
-    event_summary?: { total: number; covered: number; ambiguous: number; missing: number; conflict?: number }
+    event_summary?: {
+      total: number
+      covered: number
+      ambiguous: number
+      missing: number
+      conflict?: number
+    }
   }
   can_review: boolean
   version: string
@@ -476,7 +482,9 @@ export function normalizeStyleOptions(
   const rawList = Array.isArray(input) ? input : input.options || []
   const activeObj = Array.isArray(input) ? undefined : input.active || undefined
   const activeKey = Array.isArray(input)
-    ? rawList.find((item) => item.is_default)?.profile_key || rawList.find((item) => item.is_default)?.key || ''
+    ? rawList.find((item) => item.is_default)?.profile_key ||
+      rawList.find((item) => item.is_default)?.key ||
+      ''
     : activeObj?.profile_key || activeObj?.key || ''
   const options = rawList
     .map((item) => {
@@ -552,8 +560,16 @@ interface ReviewResult {
   output?: ReviewOutput
 }
 
-async function post<T>(action: string, body: Record<string, unknown>, signal: AbortSignal): Promise<T> {
-  const config: ApiRequestConfig = { timeout: DISCHARGE_RECORD_TIMEOUT_MS, signal, skipErrorToast: true }
+async function post<T>(
+  action: string,
+  body: Record<string, unknown>,
+  signal: AbortSignal,
+): Promise<T> {
+  const config: ApiRequestConfig = {
+    timeout: DISCHARGE_RECORD_TIMEOUT_MS,
+    signal,
+    skipErrorToast: true,
+  }
   try {
     const response = await apiClient.post('/api/v1/discharge-records/' + action, body, config)
     const result = normalizeApiSuccess<T>(response.data)
@@ -600,7 +616,10 @@ async function post<T>(action: string, body: Record<string, unknown>, signal: Ab
         const serverValues =
           detail?.server_values && typeof detail.server_values === 'object'
             ? Object.fromEntries(
-                Object.entries(detail.server_values as Record<string, unknown>).map(([k, v]) => [k, String(v ?? '')]),
+                Object.entries(detail.server_values as Record<string, unknown>).map(([k, v]) => [
+                  k,
+                  String(v ?? ''),
+                ]),
               )
             : undefined
         const updatedAt = typeof detail?.updated_at === 'string' ? detail.updated_at : undefined
@@ -637,7 +656,10 @@ export function generateDraft(
   if (Array.isArray(modelOrOptions.writing_instructions)) {
     const cleaned = modelOrOptions.writing_instructions.map((s) => s.trim()).filter(Boolean)
     if (cleaned.length) payload.writing_instructions = cleaned
-  } else if (typeof modelOrOptions.writing_instructions === 'string' && modelOrOptions.writing_instructions.trim()) {
+  } else if (
+    typeof modelOrOptions.writing_instructions === 'string' &&
+    modelOrOptions.writing_instructions.trim()
+  ) {
     payload.writing_instructions = modelOrOptions.writing_instructions
       .split(/\r?\n/)
       .map((s) => s.trim())
@@ -669,7 +691,12 @@ export function checkDraft(body: CheckRequest, signal: AbortSignal) {
   return post<CheckResult>('check', body as unknown as Record<string, unknown>, signal)
 }
 
-export function reviewDraft(request: CheckRequest, checkId: string, acknowledged: string[], signal: AbortSignal) {
+export function reviewDraft(
+  request: CheckRequest,
+  checkId: string,
+  acknowledged: string[],
+  signal: AbortSignal,
+) {
   const body = { ...request, confirmed: true, check_id: checkId, acknowledged }
   return post<ReviewResult>('review', body as unknown as Record<string, unknown>, signal)
 }
@@ -686,7 +713,11 @@ export async function saveDraftSession(
   body: SaveDraftSessionRequest,
   signal: AbortSignal,
 ): Promise<DraftSessionState> {
-  const config: ApiRequestConfig = { timeout: DISCHARGE_RECORD_TIMEOUT_MS, signal, skipErrorToast: true }
+  const config: ApiRequestConfig = {
+    timeout: DISCHARGE_RECORD_TIMEOUT_MS,
+    signal,
+    skipErrorToast: true,
+  }
   try {
     const response = await apiClient.put('/api/v1/discharge-records/draft-session', body, config)
     const result = normalizeApiSuccess<DraftSessionState>(response.data)
@@ -734,7 +765,10 @@ export async function saveDraftSession(
       const serverValues =
         detail?.server_values && typeof detail.server_values === 'object'
           ? Object.fromEntries(
-              Object.entries(detail.server_values as Record<string, unknown>).map(([k, v]) => [k, String(v ?? '')]),
+              Object.entries(detail.server_values as Record<string, unknown>).map(([k, v]) => [
+                k,
+                String(v ?? ''),
+              ]),
             )
           : undefined
       const updatedAt = typeof detail?.updated_at === 'string' ? detail.updated_at : undefined
@@ -751,7 +785,10 @@ export async function saveDraftSession(
 
 export function downloadReviewed(output: ReviewOutput, format: 'pdf' | 'docx') {
   const bytes = Uint8Array.from(atob(output[format]), (char) => char.charCodeAt(0))
-  const type = format === 'pdf' ? 'application/pdf' : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+  const type =
+    format === 'pdf'
+      ? 'application/pdf'
+      : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
   const url = URL.createObjectURL(new Blob([bytes], { type }))
   const link = document.createElement('a')
   link.href = url
@@ -795,7 +832,9 @@ export function buildReviewedJsonPayload(output: ReviewOutput): ReviewedJsonPayl
 
 export function downloadReviewedJson(output: ReviewOutput) {
   const payload = buildReviewedJsonPayload(output)
-  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' })
+  const blob = new Blob([JSON.stringify(payload, null, 2)], {
+    type: 'application/json;charset=utf-8',
+  })
   const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
   link.href = url
@@ -808,7 +847,11 @@ export function downloadReviewedJson(output: ReviewOutput) {
  * 严格从已审核 output.sections[key] 读取分章文本；
  * 若旧后端暂未返回 sections，则仅从已审核 output.text 解析对应【章节标题】段，绝不读取未审核草稿。
  */
-export function extractReviewedSectionText(output: ReviewOutput, key: string, title?: string): string {
+export function extractReviewedSectionText(
+  output: ReviewOutput,
+  key: string,
+  title?: string,
+): string {
   if (output.sections && Object.prototype.hasOwnProperty.call(output.sections, key)) {
     return output.sections[key] ?? ''
   }
@@ -835,11 +878,25 @@ const MEDICATION_IMPACT_RE =
  * - advice / medication 任意改动直接返回 true
  * - 其他正文章节（course / condition / entry）若增删文本涉及停药/换药/调量/带药/处方等关键词，返回 true
  */
-export function detectMedicationImpact(fieldKey: string, oldText: string, newText: string): boolean {
+export function detectMedicationImpact(
+  fieldKey: string,
+  oldText: string,
+  newText: string,
+): boolean {
   if (fieldKey === 'advice' || fieldKey === 'medication') return true
   if (oldText === newText) return false
-  const oldLines = new Set((oldText || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean))
-  const newLines = new Set((newText || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean))
+  const oldLines = new Set(
+    (oldText || '')
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean),
+  )
+  const newLines = new Set(
+    (newText || '')
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean),
+  )
   const changedSegments: string[] = []
   for (const line of newLines) {
     if (!oldLines.has(line)) changedSegments.push(line)

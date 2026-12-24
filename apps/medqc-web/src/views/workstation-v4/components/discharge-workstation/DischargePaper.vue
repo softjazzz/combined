@@ -1,40 +1,24 @@
 <template>
-  <div
-    class="v2-paper-wrap"
-    data-testid="discharge-paper"
-  >
-    <h1 class="v2-paper__h1">
-      出院记录
-    </h1>
+  <div class="v2-paper-wrap" data-testid="discharge-paper">
+    <h1 class="v2-paper__h1">出院记录</h1>
 
-    <div
-      class="v2-paper__meta"
-      data-testid="paper-patient-meta"
-    >
-      <div
-        v-if="patientMeta?.name || strictAuthoritativeIdentity"
-        data-testid="paper-meta-name"
-      >
+    <div class="v2-paper__meta" data-testid="paper-patient-meta">
+      <div v-if="patientMeta?.name || strictAuthoritativeIdentity" data-testid="paper-meta-name">
         姓名 <b>{{ patientMeta?.name || '未提供' }}</b>
       </div>
-      <div
-        v-if="patientMeta?.sex || strictAuthoritativeIdentity"
-        data-testid="paper-meta-sex"
-      >
+      <div v-if="patientMeta?.sex || strictAuthoritativeIdentity" data-testid="paper-meta-sex">
         性别 <b>{{ patientMeta?.sex || '未提供' }}</b>
       </div>
-      <div
-        v-if="formattedAge || strictAuthoritativeIdentity"
-        data-testid="paper-meta-age"
-      >
+      <div v-if="formattedAge || strictAuthoritativeIdentity" data-testid="paper-meta-age">
         年龄 <b>{{ formattedAge || '未提供' }}</b>
       </div>
       <div
-        v-if="patientMeta?.visitId"
-        :title="`住院号 ${patientMeta.visitId}`"
+        v-if="admissionIdentifier"
+        :title="admissionIdentifier.text"
+        :data-identifier-kind="admissionIdentifier.kind"
         data-testid="paper-meta-visit"
       >
-        住院号 <b>{{ shortVisitId }}</b>
+        {{ admissionIdentifier.label }} <b>{{ admissionIdentifier.value }}</b>
       </div>
       <div data-testid="paper-meta-dept">
         科室 <b>{{ draft.department || patientMeta?.department || '未提供' }}</b>
@@ -43,12 +27,13 @@
         入院 <b>{{ shortDate(draft.admission || patientMeta?.admission) || '未提供' }}</b>
       </div>
       <div data-testid="paper-meta-discharge">
-        出院 <b>{{ shortDate(draft.discharge || patientMeta?.discharge) || (draft.mode === 'inpatient' ? '在院未出院' : '尚未登记') }}</b>
+        出院
+        <b>{{
+          shortDate(draft.discharge || patientMeta?.discharge) ||
+          (draft.mode === 'inpatient' ? '在院未出院' : '尚未登记')
+        }}</b>
       </div>
-      <div
-        v-if="stayDays > 0"
-        data-testid="paper-meta-stay-days"
-      >
+      <div v-if="stayDays > 0" data-testid="paper-meta-stay-days">
         住院天数 <b>{{ stayDays }}天</b>
       </div>
     </div>
@@ -56,10 +41,7 @@
     <!-- CSS flex + display:contents + order：视觉严格遵循临床病历标准顺序，同时保持 DOM 结构兼容原有单测契约 -->
     <div class="v2-paper__sections">
       <!-- 结构化核对区 3 栏：admission_dx (2), discharge_dx (4), medication (7) -->
-      <div
-        class="v2-group-contents"
-        data-testid="structured-check-cards"
-      >
+      <div class="v2-group-contents" data-testid="structured-check-cards">
         <section
           v-for="field in structuredFields"
           :key="field.key"
@@ -75,15 +57,15 @@
         >
           <div class="v2-sec__lb">
             <span class="v2-sec__title">{{ field.title }}</span>
-            <small v-if="field.locked">{{ field.source || (field.key === 'medication' ? '处方' : '诊断登记') }}</small>
-            <small
-              v-else-if="field.key === 'medication'"
-              class="is-warn-txt"
-            >{{ medicationLabel }}</small>
-            <small
-              v-else-if="!values[field.key]?.trim()"
-              class="is-warn-txt"
-            >{{ field.key === 'discharge_dx' && draft.mode === 'inpatient' ? '待核定' : '待补录' }}</small>
+            <small v-if="field.locked">{{
+              field.source || (field.key === 'medication' ? '处方' : '诊断登记')
+            }}</small>
+            <small v-else-if="field.key === 'medication'" class="is-warn-txt">{{
+              medicationLabel
+            }}</small>
+            <small v-else-if="!values[field.key]?.trim()" class="is-warn-txt">{{
+              field.key === 'discharge_dx' && draft.mode === 'inpatient' ? '待核定' : '待补录'
+            }}</small>
 
             <div class="v2-sec__tools">
               <button
@@ -93,7 +75,13 @@
                 :data-testid="`toggle-diff-note-${field.key}`"
                 @click="toggleNote(field.key)"
               >
-                {{ openNoteKeys[field.key] ? '收起备注' : (diffNotes[field.key] ? '差异备注' : '提差异') }}
+                {{
+                  openNoteKeys[field.key]
+                    ? '收起备注'
+                    : diffNotes[field.key]
+                      ? '差异备注'
+                      : '提差异'
+                }}
               </button>
               <button
                 v-if="canExportReviewed && output"
@@ -110,7 +98,10 @@
                 :data-testid="`structured-source-${field.key}`"
                 @click="emit('focus-field', field)"
               >
-                {{ field.source || (field.evidence.length ? `${field.evidence.length} 条依据` : '来源') }}
+                {{
+                  field.source ||
+                  (field.evidence.length ? `${field.evidence.length} 条依据` : '来源')
+                }}
               </button>
             </div>
           </div>
@@ -123,18 +114,11 @@
                 class="v2-dx"
                 :data-testid="`locked-value-${field.key}`"
               >
-                <li
-                  v-for="(line, idx) in splitDxLines(field.text)"
-                  :key="`${field.key}-${idx}`"
-                >
+                <li v-for="(line, idx) in splitDxLines(field.text)" :key="`${field.key}-${idx}`">
                   {{ line }}
                 </li>
               </ol>
-              <p
-                v-else
-                class="v2-locked-p"
-                :data-testid="`locked-value-${field.key}`"
-              >
+              <p v-else class="v2-locked-p" :data-testid="`locked-value-${field.key}`">
                 {{ field.text }}
               </p>
 
@@ -150,26 +134,21 @@
                   :disabled="busy || !draft.can_review"
                   :aria-label="`${field.title}差异备注`"
                   placeholder="记录与 HIS 诊断的差异说明…"
-                  @input="emit('update-diff-note', field.key, ($event.target as HTMLInputElement).value)"
-                >
+                  @input="
+                    emit('update-diff-note', field.key, ($event.target as HTMLInputElement).value)
+                  "
+                />
               </div>
             </template>
 
             <!-- 未锁定出院带药 -->
             <template v-else-if="field.key === 'medication'">
-              <p
-                v-if="decision === 'none'"
-                class="v2-med-confirmed"
-              >
+              <p v-if="decision === 'none'" class="v2-med-confirmed">
                 本次无出院带药
                 <span>（医生已明确确认）</span>
               </p>
               <p v-else>
-                <button
-                  type="button"
-                  class="v2-todo-token"
-                  @click="emit('open-medication-check')"
-                >
+                <button type="button" class="v2-todo-token" @click="emit('open-medication-check')">
                   【待核实：暂未取得可用处方，请前往右侧核对】
                 </button>
               </p>
@@ -192,10 +171,7 @@
       </div>
 
       <!-- 正文章节 4 栏：entry (1), course (3), condition (5), advice (6) -->
-      <div
-        class="v2-group-contents"
-        data-testid="prose-editor-group"
-      >
+      <div class="v2-group-contents" data-testid="prose-editor-group">
         <section
           v-for="field in proseFields"
           :key="field.key"
@@ -231,10 +207,7 @@
             >
               待核对 {{ pendingEventsCount }} 项事件
             </small>
-            <small
-              v-else-if="values[field.key] !== field.text"
-              class="is-edited-txt"
-            >
+            <small v-else-if="values[field.key] !== field.text" class="is-edited-txt">
               已修改
             </small>
 
@@ -268,11 +241,7 @@
               >
                 复制
               </button>
-              <button
-                type="button"
-                class="v2-tool source"
-                @click.stop="emit('focus-field', field)"
-              >
+              <button type="button" class="v2-tool source" @click.stop="emit('focus-field', field)">
                 {{ field.evidence.length ? `${field.evidence.length} 条依据` : '核对来源' }}
               </button>
             </div>
@@ -303,10 +272,7 @@
               <span>【待补充：出院医嘱】{{ adviceBlockedText }}</span>
             </div>
 
-            <p
-              v-if="field.locked"
-              class="v2-locked-p"
-            >
+            <p v-if="field.locked" class="v2-locked-p">
               {{ field.text }}
             </p>
             <Input.TextArea
@@ -317,7 +283,11 @@
               :disabled="busy || !draft.can_review"
               :maxlength="20000"
               :auto-size="{ minRows: 2, maxRows: 16 }"
-              :placeholder="field.key === 'advice' ? '【待补充：出院医嘱 — 请对照末次病程补写】' : '未提取到明确依据，请核对后补录'"
+              :placeholder="
+                field.key === 'advice'
+                  ? '【待补充：出院医嘱 — 请对照末次病程补写】'
+                  : '未提取到明确依据，请核对后补录'
+              "
               @update:value="emit('edit', field.key, $event)"
               @select="emit('capture-selection', field.key, $event)"
               @mouseup="emit('capture-selection', field.key, $event)"
@@ -338,12 +308,14 @@
                 @mouseenter="showCitePopover(ev, $event)"
                 @mouseleave="scheduleHidePopover"
                 @click.stop="emit('open-evidence', { field, evidence: ev })"
-              >{{ idx + 1 }}</sup>
+                >{{ idx + 1 }}</sup
+              >
               <span
                 v-if="field.evidence.length > 8"
                 class="v2-cites__more"
                 @click.stop="emit('focus-field', field)"
-              >+{{ field.evidence.length - 8 }}</span>
+                >+{{ field.evidence.length - 8 }}</span
+              >
             </div>
 
             <!-- 底部命令栏触发的就地 Diff 对比卡 -->
@@ -355,30 +327,39 @@
               <div class="v2-diffbox__head">
                 <span>「{{ inlineDiff.instruction }}」· 仅改写本段</span>
                 <span
-                  v-if="inlineDiff.result.requires_manual_overwrite_confirm || inlineDiff.result.touched_manual_ranges?.length"
+                  v-if="
+                    inlineDiff.result.requires_manual_overwrite_confirm ||
+                    inlineDiff.result.touched_manual_ranges?.length
+                  "
                   class="v2-diffbox__warn"
-                >将触及你的手工修改</span>
+                  >将触及你的手工修改</span
+                >
               </div>
               <div class="v2-diffbox__body">
-                <template
-                  v-for="(seg, idx) in inlineDiff.result.diff_ops"
-                  :key="idx"
-                >
+                <template v-for="(seg, idx) in inlineDiff.result.diff_ops" :key="idx">
                   <del v-if="seg.op === 'delete'">{{ seg.text }}</del>
                   <ins v-else-if="seg.op === 'insert'">{{ seg.text }}</ins>
                   <span v-else>{{ seg.text }}</span>
                 </template>
               </div>
               <label
-                v-if="inlineDiff.result.requires_manual_overwrite_confirm || inlineDiff.result.touched_manual_ranges?.length"
+                v-if="
+                  inlineDiff.result.requires_manual_overwrite_confirm ||
+                  inlineDiff.result.touched_manual_ranges?.length
+                "
                 class="v2-diffbox__guard"
               >
                 <input
                   type="checkbox"
                   :checked="inlineDiffAllowManual"
                   data-testid="inline-diff-allow-manual"
-                  @change="emit('update:inlineDiffAllowManual', ($event.target as HTMLInputElement).checked)"
-                >
+                  @change="
+                    emit(
+                      'update:inlineDiffAllowManual',
+                      ($event.target as HTMLInputElement).checked,
+                    )
+                  "
+                />
                 我确认允许覆盖上述手工修改区间
               </label>
               <div class="v2-diffbox__actions">
@@ -393,7 +374,11 @@
                 <button
                   type="button"
                   class="v2-dbtn v2-dbtn--primary"
-                  :disabled="(inlineDiff.result.requires_manual_overwrite_confirm || Boolean(inlineDiff.result.touched_manual_ranges?.length)) && !inlineDiffAllowManual"
+                  :disabled="
+                    (inlineDiff.result.requires_manual_overwrite_confirm ||
+                      Boolean(inlineDiff.result.touched_manual_ranges?.length)) &&
+                    !inlineDiffAllowManual
+                  "
                   data-testid="inline-diff-adopt"
                   @click="emit('adopt-inline-diff')"
                 >
@@ -406,11 +391,9 @@
       </div>
     </div>
 
-    <p
-      class="v2-paper__footnote"
-      data-testid="draft-persistence-notice"
-    >
-      AI 辅助生成，仅供参考，须经主管医师审核确认。草稿按本人及本次住院隔离自动暂存至本机服务端运行期草稿库，关闭窗口后可恢复；重新生成、审核通过后重新编辑或切换账号时按版本规则更新，暂存不替代正式病历提交。
+    <p class="v2-paper__footnote" data-testid="draft-persistence-notice">
+      AI
+      辅助生成，仅供参考，须经主管医师审核确认。草稿按本人及本次住院隔离自动暂存至本机服务端运行期草稿库，关闭窗口后可恢复；重新生成、审核通过后重新编辑或切换账号时按版本规则更新，暂存不替代正式病历提交。
     </p>
 
     <!-- 文献角标悬停原文浮窗 -->
@@ -423,7 +406,9 @@
         @mouseleave="scheduleHidePopover"
       >
         <div class="v2-cite-pop__head">
-          <span class="v2-cite-pop__doc">{{ hoverCite.evidence.title || hoverCite.evidence.document_type || '病历原文' }}</span>
+          <span class="v2-cite-pop__doc">{{
+            hoverCite.evidence.title || hoverCite.evidence.document_type || '病历原文'
+          }}</span>
           <span class="v2-cite-pop__tm">{{ hoverCite.evidence.time }}</span>
         </div>
         <blockquote>{{ hoverCite.evidence.quote || '（无摘录，点击查看来源）' }}</blockquote>
@@ -445,11 +430,14 @@ import type {
   ReviewOutput,
 } from '@/services/discharge-records'
 
+import { resolveAdmissionIdentifierDisplay } from '../../utils/patientAdmissionIdentifier'
+
 export interface PaperPatientMeta {
   name?: string
   sex?: string
   age?: string | number
-  visitId?: string
+  inpatNo?: string | null
+  visitId?: string | null
   department?: string
   admission?: string
   discharge?: string
@@ -492,7 +480,11 @@ const props = withDefaults(
     pendingEventsCount?: number
     lastCourseAppendUndo?: { previous: string; label: string } | null
     canUndoField: (key: string) => boolean
-    inlineDiff?: { fieldKey: ProseFieldKey; instruction: string; result: ReviseSectionResult } | null
+    inlineDiff?: {
+      fieldKey: ProseFieldKey
+      instruction: string
+      result: ReviseSectionResult
+    } | null
     inlineDiffAllowManual?: boolean
   }>(),
   {
@@ -565,11 +557,12 @@ const stayDays = computed(() => {
   return Math.max(1, Math.round((t2 - t1) / 86400000))
 })
 
-const shortVisitId = computed(() => {
-  const raw = (props.patientMeta?.visitId || '').trim()
-  if (raw.length > 16) return `${raw.slice(0, 12)}…`
-  return raw
-})
+const admissionIdentifier = computed(() =>
+  resolveAdmissionIdentifierDisplay({
+    inpatNo: props.patientMeta?.inpatNo,
+    visitId: props.patientMeta?.visitId,
+  }),
+)
 
 function shortDate(raw?: string) {
   if (!raw) return ''
@@ -580,9 +573,15 @@ function shortDate(raw?: string) {
 function splitDxLines(text?: string): string[] {
   const clean = (text || '').trim()
   if (!clean) return []
-  const byNewline = clean.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+  const byNewline = clean
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean)
   if (byNewline.length > 1) return byNewline.map((l) => l.replace(/^\d{1,2}[、.．]\s*/, ''))
-  const bySemi = clean.split(/[；;]/).map((s) => s.trim()).filter(Boolean)
+  const bySemi = clean
+    .split(/[；;]/)
+    .map((s) => s.trim())
+    .filter(Boolean)
   if (bySemi.length > 1) return bySemi.map((l) => l.replace(/^\d{1,2}[、.．]\s*/, ''))
   return [clean]
 }
@@ -593,7 +592,12 @@ function toggleNote(key: string) {
 
 function handleProseFocus(field: DraftField) {
   emit('select-field', field)
-  if (field.key === 'entry' || field.key === 'course' || field.key === 'condition' || field.key === 'advice') {
+  if (
+    field.key === 'entry' ||
+    field.key === 'course' ||
+    field.key === 'condition' ||
+    field.key === 'advice'
+  ) {
     emit('focus-prose', field.key)
   }
 }
@@ -605,9 +609,10 @@ function showCitePopover(evidence: Evidence, event: MouseEvent) {
   const rect = target.getBoundingClientRect()
   const left = Math.max(12, Math.min(rect.left - 20, window.innerWidth - 360))
   const estimatedHeight = 128
-  const top = rect.bottom + 8 + estimatedHeight < window.innerHeight - 16
-    ? rect.bottom + 8
-    : Math.max(12, rect.top - estimatedHeight - 8)
+  const top =
+    rect.bottom + 8 + estimatedHeight < window.innerHeight - 16
+      ? rect.bottom + 8
+      : Math.max(12, rect.top - estimatedHeight - 8)
   hoverCite.value = { evidence, left, top }
 }
 
@@ -624,7 +629,7 @@ function scheduleHidePopover() {
 
 <style scoped>
 .v2-paper-wrap {
-  font-family: "Songti SC", "Noto Serif SC", "Source Han Serif SC", "SimSun", Georgia, serif;
+  font-family: 'Songti SC', 'Noto Serif SC', 'Source Han Serif SC', 'SimSun', Georgia, serif;
   font-size: 15px;
   line-height: 1.95;
   color: #1b1f24;
@@ -642,7 +647,7 @@ function scheduleHidePopover() {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 4px 14px;
-  font-family: var(--mq-font-family, "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif);
+  font-family: var(--mq-font-family, 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif);
   font-size: 12.5px;
   color: #4a5260;
   padding-bottom: 14px;
@@ -653,6 +658,12 @@ function scheduleHidePopover() {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.v2-paper__meta > div[data-testid='paper-meta-visit'] {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  overflow-wrap: anywhere;
 }
 .v2-paper__meta b {
   font-weight: 500;
@@ -683,7 +694,7 @@ function scheduleHidePopover() {
   background: rgba(10, 108, 255, 0.07);
 }
 .v2-sec__lb {
-  font-family: var(--mq-font-family, "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif);
+  font-family: var(--mq-font-family, 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif);
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -843,7 +854,7 @@ function scheduleHidePopover() {
 /* 无边框纸面编辑器：平时如纸面排印，悬停/聚焦显露细框 */
 .v2-editor :deep(textarea.ant-input),
 :deep(.v2-editor.ant-input) {
-  font-family: "Songti SC", "Noto Serif SC", "Source Han Serif SC", "SimSun", Georgia, serif;
+  font-family: 'Songti SC', 'Noto Serif SC', 'Source Han Serif SC', 'SimSun', Georgia, serif;
   font-size: 15px;
   line-height: 1.95;
   color: #1b1f24;
@@ -854,7 +865,10 @@ function scheduleHidePopover() {
   margin: -2px -6px;
   width: calc(100% + 12px);
   box-shadow: none;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
+  transition:
+    border-color 0.15s ease,
+    box-shadow 0.15s ease,
+    background-color 0.15s ease;
 }
 .v2-editor :deep(textarea.ant-input:hover:not(:disabled)),
 :deep(.v2-editor.ant-input:hover:not(:disabled)) {
@@ -901,7 +915,9 @@ function scheduleHidePopover() {
   cursor: pointer;
   user-select: none;
   top: 0;
-  transition: background-color 0.12s ease, color 0.12s ease;
+  transition:
+    background-color 0.12s ease,
+    color 0.12s ease;
 }
 .v2-cite:hover {
   background: #0a6cff;
@@ -938,7 +954,7 @@ function scheduleHidePopover() {
   font-size: 11px;
 }
 .v2-diffbox__body {
-  font-family: "Songti SC", "Noto Serif SC", "SimSun", serif;
+  font-family: 'Songti SC', 'Noto Serif SC', 'SimSun', serif;
   font-size: 14px;
   line-height: 1.85;
   margin-top: 6px;
@@ -1018,7 +1034,7 @@ function scheduleHidePopover() {
   box-shadow:
     0 0 0 1px rgba(17, 24, 39, 0.08),
     0 14px 36px rgba(17, 24, 39, 0.14);
-  font-family: "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  font-family: 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif;
   font-size: 12px;
   color: #1b1f24;
 }
