@@ -46,7 +46,7 @@ _KINDS = frozenset(
 )
 _SPECIFIC = frozenset({"performed", "planned", "declined"})
 _GENERIC = re.compile(
-    r"^(?:以上|均|已|予以|予|现|其余|余|全部|一律|处理|治疗|继续|医嘱|按医嘱|遵执|遵照|遵嘱|尊嘱|遵医嘱|遵会诊意见|尊会诊意见|遵意见|尊意见|执行|按会诊意见|按意见|落实|办理|照办|同前|上述治疗|当前治疗|方案|康复理疗|康复治疗|对症|[，,。；;：:！!\s])+$"
+    r"^(?:我科|本科室|本科|申请科室|以上|均|已|予以|予|现|其余|余|全部|一律|处理|治疗|继续|医嘱|按医嘱|遵执|遵照|遵嘱|尊嘱|遵医嘱|遵会诊意见|尊会诊意见|遵意见|尊意见|执行|按会诊意见|按意见|落实|办理|照办|同前|上述治疗|当前治疗|方案|康复理疗|康复治疗|对症|[，,。；;：:！!\s])+$"
 )
 _GENERIC_REMAINDER = re.compile(
     r"(?:其余|其他|余下|余)(?:建议|意见|处理|治疗)?(?:均|已|予以|予)?(?:遵嘱|遵照|遵医嘱|遵会诊意见|尊会诊意见|按会诊意见|按建议)"
@@ -502,7 +502,7 @@ def build_prompt(documents: Sequence[Mapping[str, Any]]) -> str:
         "与该项对应的连续反馈原话。严禁用会诊医师的建议证明本科室已经记载处置。\n"
         "feedback_kind取performed/planned/declined/generic/missing/unknown：具体处理为performed，明确具体安排为planned，"
         "写明不采纳或暂缓项目及原因（包括患者或家属拒绝手术、胃肠镜等侵入性检查、转科、转院等）为declined；仅写“与患者/家属进一步沟通某检查”而未写明沟通结果（同意、预约或拒绝）不算具体安排，按generic或missing核对；"
-        "只写遵执、遵嘱、遵照执行、尊会诊意见执行、医嘱已执行、已执行、对症治疗、康复理疗而未说明具体项目为generic；"
+        "只写遵执、遵嘱、遵照执行、尊会诊意见执行、医嘱已执行、已执行、我科已执行、本科已执行、对症治疗、康复理疗而未说明具体项目为generic；"
         "完全未说明该项处置为missing，无法对应为unknown。安排不代表已经执行。\n"
         "当反馈以“遵会诊意见/以上已遵嘱执行/遵嘱”开头并紧跟具体药物、检查、沟通结论或操作时，feedback_quote须引用含具体措施的整句并标performed/planned/declined，不得只截开头套话判generic。\n"
         "微示例1：意见「加用甲药，我科随访」+反馈「遵会诊意见，已加用甲药」-> 仅列「加用甲药」，feedback_quote取「遵会诊意见，已加用甲药」标performed，「我科随访」不列项。\n"
@@ -909,10 +909,12 @@ def _parse_document_facts(
 
 def build_opinion_prompt(documents: Sequence[Mapping[str, str]]) -> str:
     return (
-        "从会诊执行记录中区分两种说话者，只摘原文，不拆动作、不判断是否执行。\n"
-        "opinion_quotes：普通专科会诊医师提出的诊治建议原文段落；不摘病史检查结果、本科室反馈，也不摘结尾客套语（如“我科随访”“谢邀”）。\n"
-        "feedback_quotes：本科室对上述意见的处置回应原文段落，包括遵执、遵嘱、遵照执行、尊会诊意见执行、医嘱已执行、已执行、已处理、拟安排、患者拒绝等。\n"
-        "注意：句尾的“遵执。”“遵嘱。”“以上已遵嘱执行。”“医嘱已执行。”等属于本科室feedback_quotes，绝不可并入opinion_quotes，也绝不可用作opinion_quotes的end锚点。\n"
+        "从同一份会诊记录正文中区分三段角色（会诊申请、会诊医师意见、申请科室执行反馈），只摘原文，不拆动作、不判断是否执行。\n"
+        "会诊申请部分（如申请科室、申请医师、病情简介、病史摘要、会诊目的、申请方自述当前/既往治疗及拟请协助诊治事项）既不属于opinion_quotes，也不属于feedback_quotes；绝不可把会诊申请内容误作会诊意见或执行反馈。\n"
+        "opinion_quotes：普通专科会诊医师提出的诊治建议原文段落；不摘会诊申请、病史检查结果、本科室反馈，也不摘结尾客套语（如“我科随访”“谢邀”）。\n"
+        "feedback_quotes：申请科室/主管医师在会诊意见之后对上述意见的处置回应原文段落（可能位于正文末尾或处理/执行栏目中，也可能紧接会诊意见后无栏目标题），包括具体处置、暂缓/不采纳及原因，以及遵执、遵嘱、遵照执行、尊会诊意见执行、医嘱已执行、已执行、我科已执行、本科已执行、已处理、拟安排、患者拒绝等。\n"
+        "注意：句尾的“遵执。”“遵嘱。”“以上已遵嘱执行。”“医嘱已执行。”“已执行。”“我科已执行。”等属于申请科室feedback_quotes，绝不可并入opinion_quotes，也绝不可用作opinion_quotes的end锚点。\n"
+        "若整篇正文仅含会诊申请而无会诊医师意见正文，须判scope=ordinary且suggestion_state=unavailable（不得判no_action）。\n"
         "抗菌药权限会诊中，前文“本病人建议使用【某药】、使用目的、指征...”属于申请科室的会诊申请，不是会诊意见；"
         "其后“某科某医师...病史敬悉/同意使用/建议...”才是会诊医师的opinion_quotes，末尾“遵嘱/遵执/已加用...”才是本科室feedback_quotes。\n"
         "注意我科处理之后通常是本科室反馈；谢邀、我科愿随访通常仍为会诊医师结语。"
@@ -1492,7 +1494,9 @@ def _followup_refusal_prompt(
         "1. concrete_disposition_documented（后续书面病程/查房已具体落实或明确不采纳理由）：\n"
         "   - 必须在 allowed_followup_refs 中的后续日常病程或上级医师查房记录中，针对同次会诊的该条具体建议写明实质性书面处置："
         "具体落实措施、具体诊疗/用药调整、具体检查/检验安排、后续治疗计划，或明确的医学不采纳理由；\n"
-        "   - **严禁把空洞套话（如“遵会诊意见执行”“遵嘱”“已执行”“已按会诊意见处理”而无具体措施）判为 concrete_disposition_documented！**\n"
+        "   - **严禁把空洞套话（如“遵会诊意见执行”“遵嘱”“已执行”“我科已执行”“已按会诊意见处理”而无具体措施）判为 concrete_disposition_documented！**\n"
+        "   - **严禁跨会诊事件借用证据**：同次住院若存在多次会诊（multi_consultation_stay=true），每篇会诊（ref）必须独立核对；A次会诊的处置、不采纳或拒绝记录绝不得借用于B次会诊；后续病程中的同一处置原句不得同时用于消除两篇不同会诊的缺口。\n"
+        "   - **无结构化会诊时间时的严格核实**：若某篇会诊标记 time_unproven=true（缺少结构化记录/会诊时间），仅当后续病程/查房明确指向该次会诊（如明确提及对应会诊科室、该次会诊意见及具体落实措施）时方可判为 concrete_disposition_documented 或 patient_refused；属于会诊前既往/入院常规记录、无法确认先后顺序或事件归属不明的病程句子，一律填 unresolved。\n"
         "   - 此时 refusal_quote 必须是从该 followup_ref 正文中逐字连续截取的具体书面落实或不采纳理由原文（不超过160字），consultation_comm_quote 填空字符串。\n"
         "2. patient_refused：会诊反馈或后续病程明确记载与患方沟通该检查/治疗，且 allowed_followup_refs 中的后续文书明确记载患者或家属拒绝、暂拒绝、不同意或放弃该检查/治疗。\n"
         "3. dependent_on_refused：该项本身是依附于同篇会诊中已被 patient_refused 的主检查/主治疗的条件性前置建议，因主检查被患方拒绝而自然失效免除。\n"
@@ -1669,7 +1673,11 @@ async def _verify_followup_patient_refusal(
                 used_followup_refs_order.append(fref)
         defects_payload.append({
             "ref": ref,
+            "document_title": _compact_safe_excerpt(str(doc.get("document_title") or ""), limit=32),
+            "event_group_ref": str(doc.get("event_group_ref") or ""),
             "time": str(doc.get("time") or ""),
+            "time_unproven": consult_time is None,
+            "multi_consultation_stay": len(documents) > 1,
             "has_near_discharge": near_discharge,
             "opinion_quotes": list(role.get("opinion_quotes") or ()),
             "feedback_quotes": list(role.get("feedback_quotes") or ()),
@@ -1727,7 +1735,7 @@ async def _verify_followup_patient_refusal(
         ):
             raise ValueError("invalid followup refusal schema")
         seen_pairs: set[tuple[str, int]] = set()
-        verified_by_ref: dict[str, dict[int, tuple[str, str]]] = {}
+        verified_by_ref: dict[str, dict[int, tuple[str, str, str]]] = {}
         for item in payload["items"]:
             if (
                 not isinstance(item, dict)
@@ -1761,7 +1769,7 @@ async def _verify_followup_patient_refusal(
             if resolution == "unresolved":
                 continue
             if resolution == "concrete_disposition_documented":
-                # 硬边界：后续病程仅写空洞“遵会诊意见执行/遵嘱/已执行”绝不得洗白，必须有具体书面落实措施或明确不采纳理由；
+                # 硬边界：后续病程仅写空洞“遵会诊意见执行/遵嘱/已执行/我科已执行”绝不得洗白，必须有具体书面落实措施或明确不采纳理由；
                 # 且核实来源仅限后续合法日常病程与上级医师查房记录。
                 if followup_by_ref.get(fref, ("", ""))[1] not in {"daily_course_record", "senior_course_record"}:
                     continue
@@ -1792,11 +1800,36 @@ async def _verify_followup_patient_refusal(
             ):
                 continue
             orig_ftext, red_ftext = followup_by_ref[fref][4], followup_by_ref[fref][5]
-            if _normalized(refusal_quote) not in _normalized(red_ftext) or _normalized(refusal_quote) not in _normalized(orig_ftext):
+            norm_quote = _normalized(refusal_quote)
+            if norm_quote not in _normalized(red_ftext) or norm_quote not in _normalized(orig_ftext):
                 continue
-            verified_by_ref.setdefault(ref, {})[action_idx] = (resolution, fref)
+            verified_by_ref.setdefault(ref, {})[action_idx] = (resolution, fref, norm_quote)
         if seen_pairs != set(expected_pairs):
             raise ValueError("incomplete followup refusal coverage")
+        # 禁止跨会诊事件借用同一后续病程引文：不同会诊事件（不同 event_group_ref 或各自独立 ref）
+        # 不得共用同一 followup_ref 中完全相同或相互包含的处置原句。
+        # （同次会诊的多个动作可共用同一句综合处置；近出院自动出院免责例外不受跨事件处置引文限制。）
+        event_key_by_ref = {
+            ref: str((docs_by_ref.get(ref) or {}).get("event_group_ref") or "").strip() or ref
+            for ref in verified_by_ref
+        }
+        cross_event_claims: list[tuple[str, str, int, str, str]] = []
+        for ref, action_map in verified_by_ref.items():
+            ev_key = event_key_by_ref[ref]
+            for action_idx, (res, fref, norm_quote) in action_map.items():
+                if res == "discharged_before_followup":
+                    continue
+                cross_event_claims.append((ev_key, ref, action_idx, fref, norm_quote))
+        colliding_pairs: set[tuple[str, int]] = set()
+        for i, (ev1, ref1, idx1, fref1, q1) in enumerate(cross_event_claims):
+            for ev2, ref2, idx2, fref2, q2 in cross_event_claims[i + 1:]:
+                if ev1 == ev2 or fref1 != fref2:
+                    continue
+                if q1 == q2 or (q1 and q2 and (q1 in q2 or q2 in q1)):
+                    colliding_pairs.add((ref1, idx1))
+                    colliding_pairs.add((ref2, idx2))
+        for bad_ref, bad_idx in colliding_pairs:
+            verified_by_ref.get(bad_ref, {}).pop(bad_idx, None)
     except (ValueError, TypeError, KeyError, IndexError, AttributeError):
         return outcome
 
@@ -1810,11 +1843,11 @@ async def _verify_followup_patient_refusal(
             and len(resolved_map) == total_actions
             and any(
                 res in {"concrete_disposition_documented", "patient_refused", "discharged_before_followup"}
-                for res, _ in resolved_map.values()
+                for res, _fref, _q in resolved_map.values()
             )
         ):
             cleared_refs.add(ref)
-            for _res, fref in resolved_map.values():
+            for _res, fref, _q in resolved_map.values():
                 if fref not in used_frefs:
                     used_frefs.append(fref)
 
@@ -1874,6 +1907,26 @@ def _is_voided_order_record(order: Mapping[str, Any]) -> bool:
         return True
     if str(order.get("canceled_datetime") or "").strip():
         return True
+    return False
+
+
+def has_active_consultation_order_rows(rows: Sequence[Mapping[str, Any]]) -> bool:
+    """确定性检查非药品医嘱中是否存在未撤销/未作废的会诊医嘱（仅用于阻止零会诊文书误判不适用）。
+
+    绝不将医嘱执行状态当作书面处置合规依据；仅用于判断“存在会诊医嘱触发但缺少会诊记录”。
+    """
+    from .positive_evidence_admission import document_validity_issue
+
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        if _is_voided_order_record(row) or document_validity_issue(row):
+            continue
+        primary = f"{row.get('order_name') or ''} {row.get('order_type') or ''}".strip()
+        if "会诊" in primary:
+            return True
+        if not primary and "会诊" in str(row.get("record_content") or ""):
+            return True
     return False
 
 

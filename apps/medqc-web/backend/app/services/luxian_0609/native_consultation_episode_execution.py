@@ -6939,17 +6939,61 @@ async def _execute_disposition_rule(
 ) -> NativeConsultationEpisodeExecutionResult:
     typed = frozenset(decision_rule_ids)
     from ..automatic_material_scope import source_scope
-    from ..material_review import material_review_active
-    from .consultation_disposition_record import DispositionRecordOutcome
+    from ..material_review import material_review_active, source_coverage_proven
+    from .consultation_disposition_record import (
+        DispositionRecordOutcome,
+        has_active_consultation_order_rows,
+    )
     from .positive_evidence_admission import usable_documents
 
     positive_document_refs = ()
+    no_consultation_order_verified = False
     try:
         rows, document_issue = usable_documents(_read_rows(
             institute_id=institute_id, patient_id=patient_id, visit_id=visit_id, source_schema=source_schema,
             evidence_materials=evidence_materials, evidence_snapshot=evidence_snapshot))
         documents = _documents(rows)
+        # 仅对 LX0609-03-01-05：当权威记录/提交时间为空但 CDM 存在 consultation_time 时，
+        # 仅用于会诊后病程时间窗排序与防跨事件借用，不改写 03-01-01..04 共享的 _documents 契约。
+        if documents:
+            row_consult_time_by_idx: dict[str, str] = {}
+            for idx, row in enumerate(rows, start=1):
+                ctime = _clean(row.get("consultation_time"))
+                if ctime:
+                    row_consult_time_by_idx[f"{_SOURCE_KEY}-{idx}"] = ctime
+            if row_consult_time_by_idx:
+                documents = tuple(
+                    {**doc, "time": row_consult_time_by_idx[doc["ref"]]}
+                    if not doc.get("time") and doc["ref"] in row_consult_time_by_idx
+                    else doc
+                    for doc in documents
+                )
         outcome = await check_disposition_record(documents=documents, llm_client=llm_client)
+        # 零会诊记录时交叉核验非药品医嘱：若存在未撤销的会诊医嘱，绝不得判为不适用，必须退回 data_gap。
+        if (
+            not documents
+            and not document_issue
+            and outcome.status == "not_applicable"
+            and evidence_materials is not None
+        ):
+            try:
+                nondrug_rows = _read_rows(
+                    source_key="inpat_nondrug_order",
+                    institute_id=institute_id,
+                    patient_id=patient_id,
+                    visit_id=visit_id,
+                    source_schema=source_schema,
+                    evidence_materials=evidence_materials,
+                    evidence_snapshot=evidence_snapshot,
+                )
+            except (_SourceGap, _SourceTechnical):
+                nondrug_rows = None
+            if nondrug_rows is not None and has_active_consultation_order_rows(nondrug_rows):
+                outcome = DispositionRecordOutcome("data_gap", "source_empty")
+            elif nondrug_rows is not None and source_coverage_proven(
+                evidence_materials, _SOURCE_KEY, "inpat_nondrug_order"
+            ):
+                no_consultation_order_verified = True
         # #14 B：彻底废止 verify_order_execution 仅凭住院医嘱洗白空洞“遵会诊意见执行”或无书面处置的违规短路。
         # 核实范围：从正式会诊意见形成后至本次出院，综合后续合法日常病程 + 上级查房记录（及近出院时的出院记录）
         # 逐项核实同次会诊、同一临床议题的具体书面落实（不设无依据 24h/48h 硬限制）。
@@ -7070,6 +7114,12 @@ async def _execute_disposition_rule(
             DISPOSITION_RECORD_RULE_ID in typed
             and verified_defect_refs
             and verified_defect_refs != outcome.fact_refs
+            and not source_coverage_proven(
+                evidence_materials,
+                _SOURCE_KEY,
+                "daily_course_record",
+                "senior_course_record",
+            )
         ):
             if material_review_active() or (
                 (scope := source_scope(_SOURCE_KEY)) is not None
@@ -7157,8 +7207,13 @@ async def _execute_disposition_rule(
                 except ValueError:
                     outcome = replace(outcome, status="technical_error", reason="snapshot_mismatch", fact_refs=())
             else:
+                target_obs_sources = (
+                    {_SOURCE_KEY, "inpat_nondrug_order"}
+                    if no_consultation_order_verified
+                    else {_SOURCE_KEY}
+                )
                 refs = tuple(item.snapshot_ref.removeprefix("sha256:")
-                             for item in evidence_snapshot.observations if item.source_key == _SOURCE_KEY) if evidence_snapshot is not None else ()
+                             for item in evidence_snapshot.observations if item.source_key in target_obs_sources) if evidence_snapshot is not None else ()
                 outcome = replace(outcome, fact_refs=refs)
         elif DISPOSITION_RECORD_RULE_ID in typed and outcome.fact_refs:
             try:

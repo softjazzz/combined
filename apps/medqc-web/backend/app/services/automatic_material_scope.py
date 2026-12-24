@@ -462,6 +462,21 @@ def _material_source_reason(decision, observed, gap, observations, materials, so
                     required_keys = ("surgery_record", "daily_course_record")
                 if pathology_sampling_candidates_read(materials, required_keys):
                     return None
+            if (
+                decision.rule_id == "LX0609-03-01-05"
+                and decision.reason_code == "requirement_violated"
+                and decision.fact_refs
+            ):
+                # 03-01-05 在无单篇正面缺陷证据时，仅当会诊记录及后续日常/上级查房三类应查来源
+                # 均具备完整覆盖证明（且已核查仍无具体书面处置）才允许判不合规，否则 fail-closed。
+                if source_coverage_proven(
+                    materials,
+                    "consultation_record",
+                    "daily_course_record",
+                    "senior_course_record",
+                ):
+                    return None
+                return _UNPROVEN
             if decision.fact_refs and target_keys and source_coverage_proven(materials, *target_keys):
                 return None
             return _UNPROVEN
@@ -581,8 +596,27 @@ def _guard_not_applicable_decision(decision, *, snapshot, materials, source_keys
             return replace(decision, evaluator_version=OBSERVED_TRIGGER_VERSION)
         reason = "source_unavailable" if any(item.record_count and item.source_key in sources for item in selected) else "source_empty"
     elif reason is None and material_review_active():
-        from .material_review import sample_has_only_non_surgery_orders, sample_without_pathology_trigger
+        from .material_review import (
+            sample_has_only_non_surgery_orders,
+            sample_without_pathology_trigger,
+            source_coverage_proven,
+        )
         if decision.reason_code == "trigger_absent_complete":
+            if decision.rule_id == "LX0609-03-01-05":
+                if (
+                    bool(set(decision.fact_refs) & set(snapshot.document_refs))
+                    and source_coverage_proven(materials, "consultation_record")
+                ):
+                    return decision
+                if source_coverage_proven(materials, "consultation_record", "inpat_nondrug_order"):
+                    from .luxian_0609.consultation_disposition_record import has_active_consultation_order_rows
+                    from .luxian_0609.evidence_material import EvidenceMaterialTruncated, EvidenceMaterialUnavailable
+                    try:
+                        nondrug_rows = materials.rows("inpat_nondrug_order") if materials is not None else ()
+                    except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable):
+                        nondrug_rows = None
+                    if nondrug_rows is not None and not has_active_consultation_order_rows(nondrug_rows):
+                        return decision
             if decision.rule_id in {"LX0609-06-02-01", "LX0609-06-02-02", "LX0609-06-02-03"}:
                 from .luxian_0609.pathology_trigger_absence import is_verified_pathology_absence
                 if sample_without_pathology_trigger() or is_verified_pathology_absence(
