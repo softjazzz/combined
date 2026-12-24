@@ -6938,7 +6938,7 @@ async def _execute_disposition_rule(
     evidence_materials, evidence_snapshot, decision_rule_ids,
 ) -> NativeConsultationEpisodeExecutionResult:
     typed = frozenset(decision_rule_ids)
-    from ..automatic_material_scope import source_scope
+    from ..automatic_material_scope import source_scope, source_scope_query_healthy
     from ..material_review import material_review_active, source_coverage_proven
     from .consultation_disposition_record import (
         DispositionRecordOutcome,
@@ -7080,10 +7080,27 @@ async def _execute_disposition_rule(
                 )
         if document_issue and outcome.status in {"not_applicable", "compliant"}:
             outcome = replace(outcome, status="data_gap", reason=document_issue)
+        consult_scope = (
+            evidence_materials.scope(_SOURCE_KEY)
+            if evidence_materials is not None and hasattr(evidence_materials, "scope")
+            else source_scope(_SOURCE_KEY)
+        )
+        consult_scope_healthy = consult_scope is None or source_scope_query_healthy(consult_scope)
+        docs_by_ref_for_identity = {doc["ref"]: doc for doc in documents}
+        eligible_post_opinion_generic_refs = (
+            tuple(
+                ref
+                for ref in outcome.post_opinion_generic_defect_refs
+                if _clean((docs_by_ref_for_identity.get(ref) or {}).get("document_id"))
+            )
+            if (not document_issue and consult_scope_healthy)
+            else ()
+        )
         verified_defect_refs = tuple(
             dict.fromkeys(
                 (
                     *outcome.generic_feedback_refs,
+                    *eligible_post_opinion_generic_refs,
                     *(
                         ()
                         if document_issue

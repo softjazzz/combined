@@ -40,7 +40,27 @@ _ORDER_NONDRUG_BUCKET_CAP = 120
 _ORDER_MAX_PROMPT_CHARS = 60000
 _ORDER_PRE_CONSULT_TOLERANCE = timedelta(hours=2)
 _ORDER_NEAR_POST_WINDOW = timedelta(hours=48)
-_ORDER_VOID_MARKERS = ("作废", "撤销", "取消", "未执行")
+_EXPLICIT_CANCELLED_ORDER_STATUSES = frozenset({
+    "撤销",
+    "已撤销",
+    "撤回",
+    "已撤回",
+    "取消",
+    "已取消",
+    "作废",
+    "已作废",
+    "cancelled",
+    "canceled",
+    "revoked",
+    "void",
+    "voided",
+})
+_ORDER_STATUS_CONFLICT_FIELDS = (
+    "order_status",
+    "status",
+    "execute_status",
+    "perform_status",
+)
 _KINDS = frozenset(
     {"performed", "planned", "declined", "generic", "missing", "unknown"}
 )
@@ -97,6 +117,7 @@ class DispositionRecordOutcome:
     total_tokens: int = 0
     api_time: float = 0.0
     generic_feedback_refs: tuple[str, ...] = ()
+    post_opinion_generic_defect_refs: tuple[str, ...] = ()
     submitted_complete_defect_refs: tuple[str, ...] = ()
     document_issues: tuple[Mapping[str, Any], ...] = ()
     followup_fact_refs: tuple[str, ...] = ()
@@ -174,6 +195,89 @@ def _has_complete_generic_feedback(source: str, role: Mapping[str, Any], title: 
         rf"{boundary}{re.escape(response)}[{_ROLE_SENTENCE_BOUNDARY}]*",
         _normalized(source),
     ))
+
+
+def _has_complete_post_opinion_generic_feedback(
+    source: str,
+    role: Mapping[str, Any],
+) -> bool:
+    """确认混合单篇会诊正文在会诊意见之后仅写笼统执行反馈、无被遗漏的实质处置正文。
+
+    用于 Clinical 等“申请+意见+尾部笼统反馈（如我科已执行/已执行/遵嘱执行）”单篇完整文书的
+    自身明确缺陷判定：
+    - 必须同时存在非空会诊意见引文与非空本科室反馈引文（完全未写反馈一律返回 False）；
+    - 全部本科室反馈引文均须为纯笼统表述（不含具体措施、不含否定词）；
+    - 会诊意见结尾至正文结束（或唯一文末医生签名）之间不得夹杂任何未被第一阶段引用的实质文本，
+      仅允许标点、已知会诊结语套话及可选本科室处理栏目标签。
+    """
+    raw_opinions = role.get("opinion_quotes")
+    raw_feedbacks = role.get("feedback_quotes")
+    if (
+        not isinstance(raw_opinions, Sequence)
+        or not isinstance(raw_feedbacks, Sequence)
+        or not raw_opinions
+        or not raw_feedbacks
+    ):
+        return False
+    opinions = [
+        _normalized(q)
+        for q in raw_opinions
+        if isinstance(q, str) and _normalized(q)
+    ]
+    feedbacks = [
+        _normalized(q)
+        for q in raw_feedbacks
+        if isinstance(q, str) and _normalized(q)
+    ]
+    if len(opinions) != len(raw_opinions) or len(feedbacks) != len(raw_feedbacks):
+        return False
+    for fb in feedbacks:
+        cleaned_fb = re.sub(rf"^{_FEEDBACK_ROLE_LABEL}", "", fb).strip(
+            _ROLE_SENTENCE_BOUNDARY
+        )
+        if (
+            not cleaned_fb
+            or not any(char.isalnum() for char in cleaned_fb)
+            or not _GENERIC.fullmatch(cleaned_fb.removeprefix("以上会诊意见"))
+        ):
+            return False
+
+    text = _normalized(source)
+    if text.count("医生签名") > 1:
+        return False
+    tail = _SUBMITTED_SIGNATURE_TAIL_RE.search(text)
+    if text.count("医生签名") == 1 and tail is None:
+        return False
+    body = text[: tail.start()] if tail is not None else text
+
+    # 自末尾向前逐段匹配本科室笼统反馈，确保反馈之后无任何未引用具体处置正文。
+    rest = body.rstrip(_SUBMITTED_TAIL_PUNCT)
+    fb_start = len(rest)
+    for fb in reversed(feedbacks):
+        fb_clean = fb.strip(_SUBMITTED_TAIL_PUNCT)
+        if not fb_clean or not rest.endswith(fb_clean):
+            return False
+        fb_start = len(rest) - len(fb_clean)
+        rest = rest[:fb_start].rstrip(_SUBMITTED_TAIL_PUNCT)
+
+    prefix = body[:fb_start]
+    if any(op not in prefix for op in opinions):
+        return False
+    last_op = opinions[-1]
+    if prefix.count(last_op) != 1:
+        return False
+    op_end = prefix.find(last_op) + len(last_op)
+
+    gap = body[op_end:fb_start].lstrip(_SUBMITTED_TAIL_PUNCT)
+    gap = _SUBMITTED_FEEDBACK_LABEL_RE.sub("", gap).strip(_SUBMITTED_TAIL_PUNCT)
+    if not gap:
+        return True
+    clauses = [
+        c.strip(_SUBMITTED_TAIL_PUNCT)
+        for c in re.split(r"[，,；;。！!？?]", gap)
+        if c.strip(_SUBMITTED_TAIL_PUNCT)
+    ]
+    return bool(clauses) and all(_SIGNOFF_ONLY_ACTION_RE.fullmatch(c) for c in clauses)
 
 
 def _has_complete_submitted_disposition_evidence(
@@ -620,6 +724,9 @@ def _parse_facts(
         return DispositionRecordOutcome(
             "non_compliant", "requirement_violated", defects,
             generic_feedback_refs=tuple(ref for item in outcomes for ref in item.generic_feedback_refs),
+            post_opinion_generic_defect_refs=tuple(
+                ref for item in outcomes for ref in item.post_opinion_generic_defect_refs
+            ),
             submitted_complete_defect_refs=tuple(
                 ref for item in outcomes for ref in item.submitted_complete_defect_refs
             ),
@@ -660,6 +767,7 @@ def _parse_document_facts(
     seen: set[str] = set()
     defects: list[str] = []
     generic_feedback_refs: list[str] = []
+    docs_with_unresolved_conflict: set[str] = set()
     doc_issues_by_ref: dict[str, dict[str, Any]] = {}
     unresolved_actions_by_ref: dict[str, tuple[str, ...]] = {}
     applicable: list[str] = []
@@ -712,6 +820,7 @@ def _parse_document_facts(
         doc_generic_feedbacks: list[str] = []
         doc_gap_reasons: list[str] = []
         doc_raw_unresolved_actions: list[str] = []
+        doc_unresolved = False
         for item_index, (group, item) in enumerate(items, 1):
             if (
                 not isinstance(item, dict)
@@ -733,6 +842,7 @@ def _parse_document_facts(
             raw_gap_reason = item.get("gap_reason", "")
             if kind not in _KINDS:
                 unresolved = True
+                doc_unresolved = True
                 continue
             position = f"ref={ref}.{group}第{item_index}项"
             if review_issues is not None:
@@ -746,7 +856,9 @@ def _parse_document_facts(
                             "须逐字摘自对应角色引文的单个连续片段，不得拼接、改写或跨说话者借用"))
             if not _in_quotes(action, role["opinion_quotes"]):
                 # 本科室后来新增的安排不属于本次会诊建议，不要求再次回应。
-                unresolved |= not _in_quotes(action, role["feedback_quotes"])
+                if not _in_quotes(action, role["feedback_quotes"]):
+                    unresolved = True
+                    doc_unresolved = True
                 continue
             if (
                 _in_quotes(action, role["feedback_quotes"])
@@ -754,6 +866,7 @@ def _parse_document_facts(
             ):
                 # 同一处本科室回应不能再被当作一条新会诊建议报告缺项。
                 unresolved = True
+                doc_unresolved = True
                 continue
             if "复查" in action and (
                 group == "medications"
@@ -764,6 +877,7 @@ def _parse_document_facts(
                     review_issues.append(_ReviewIssue("merged followup action", position + ".action_quote", action,
                         "给药与复查是两个独立动作：复查须单独列入examinations并单独核对反馈"))
                 unresolved = True
+                doc_unresolved = True
                 continue
             if group == "examinations":
                 covered_followups.update(
@@ -786,6 +900,7 @@ def _parse_document_facts(
                 referent and not _in_quotes(referent, role["opinion_quotes"])
             ):
                 unresolved = True
+                doc_unresolved = True
                 continue
             if (
                 feedback
@@ -793,6 +908,7 @@ def _parse_document_facts(
                 and _normalized(sources[ref]).count(_normalized(feedback)) < 2
             ):
                 unresolved = True
+                doc_unresolved = True
                 continue
             if feedback and (
                 _GENERIC.fullmatch(_normalized(feedback))
@@ -844,7 +960,11 @@ def _parse_document_facts(
                 generic_feedback_refs.append(ref)
                 if fb_excerpt := _compact_safe_excerpt(feedback, limit=40):
                     doc_generic_feedbacks.append(fb_excerpt)
-            unresolved |= kind == "unknown"
+            if kind == "unknown":
+                unresolved = True
+                doc_unresolved = True
+        if doc_unresolved:
+            docs_with_unresolved_conflict.add(ref)
         if doc_raw_unresolved_actions:
             unresolved_actions_by_ref[ref] = tuple(dict.fromkeys(doc_raw_unresolved_actions))
         if doc_generic_actions or doc_missing_actions:
@@ -884,6 +1004,11 @@ def _parse_document_facts(
                     sources[ref], roles[ref],
                     next((doc.get("document_title", "") for doc in documents if doc["ref"] == ref), ""),
                 )
+            ),
+            post_opinion_generic_defect_refs=tuple(
+                ref for ref in dict.fromkeys(generic_feedback_refs)
+                if ref not in docs_with_unresolved_conflict
+                and _has_complete_post_opinion_generic_feedback(sources[ref], roles[ref])
             ),
             submitted_complete_defect_refs=tuple(
                 ref for ref in unique_defects
@@ -1200,6 +1325,9 @@ def _merge_outcomes(
     }
     if defects:
         generic_refs = tuple(dict.fromkeys(ref for item in outcomes for ref in item.generic_feedback_refs))
+        post_opinion_generic_refs = tuple(
+            dict.fromkeys(ref for item in outcomes for ref in item.post_opinion_generic_defect_refs)
+        )
         submitted_refs = tuple(
             dict.fromkeys(ref for item in outcomes for ref in item.submitted_complete_defect_refs)
         )
@@ -1215,6 +1343,7 @@ def _merge_outcomes(
             "non_compliant", "requirement_violated", defects,
             calls, pt, ct, tt, elapsed,
             generic_feedback_refs=generic_refs,
+            post_opinion_generic_defect_refs=post_opinion_generic_refs,
             submitted_complete_defect_refs=submitted_refs,
             document_issues=tuple(merged_issues[ref] for ref in defects if ref in merged_issues),
             applicable_refs=all_applicable,
@@ -1386,6 +1515,7 @@ async def _check_disposition_chunk(
                         outcome.document_issues,
                         outcome.generic_feedback_refs,
                         outcome.submitted_complete_defect_refs,
+                        outcome.post_opinion_generic_defect_refs,
                     ),
                 )
             if issues and outcome.status == "data_gap":
@@ -1398,11 +1528,13 @@ async def _check_disposition_chunk(
                         outcome.document_issues,
                         outcome.generic_feedback_refs,
                         outcome.submitted_complete_defect_refs,
+                        outcome.post_opinion_generic_defect_refs,
                     ),
                 )
             return DispositionRecordOutcome(
                 outcome.status, outcome.reason, outcome.fact_refs, calls, *totals, elapsed,
                 generic_feedback_refs=outcome.generic_feedback_refs,
+                post_opinion_generic_defect_refs=outcome.post_opinion_generic_defect_refs,
                 submitted_complete_defect_refs=outcome.submitted_complete_defect_refs,
                 document_issues=outcome.document_issues,
                 applicable_refs=outcome.applicable_refs,
@@ -1455,9 +1587,11 @@ async def _check_disposition_chunk(
                     fb_doc_issues = fallback[3] if len(fallback) > 3 else ()
                     fb_generic_refs = fallback[4] if len(fallback) > 4 else ()
                     fb_submitted_refs = fallback[5] if len(fallback) > 5 else ()
+                    fb_post_opinion_generic_refs = fallback[6] if len(fallback) > 6 else ()
                     return DispositionRecordOutcome(
                         fb_status, fb_reason, fb_refs, calls, *totals, elapsed,
                         generic_feedback_refs=fb_generic_refs,
+                        post_opinion_generic_defect_refs=fb_post_opinion_generic_refs,
                         submitted_complete_defect_refs=fb_submitted_refs,
                         document_issues=fb_doc_issues,
                     )
@@ -1886,6 +2020,9 @@ async def _verify_followup_patient_refusal(
         remaining_defects,
         new_calls, new_pt, new_ct, new_tt, new_elapsed,
         generic_feedback_refs=tuple(r for r in outcome.generic_feedback_refs if r in remaining_set),
+        post_opinion_generic_defect_refs=tuple(
+            r for r in outcome.post_opinion_generic_defect_refs if r in remaining_set
+        ),
         submitted_complete_defect_refs=tuple(r for r in outcome.submitted_complete_defect_refs if r in remaining_set),
         document_issues=tuple(
             issue for issue in outcome.document_issues if str(issue.get("ref") or "") in remaining_set
@@ -1901,26 +2038,46 @@ async def _verify_followup_patient_refusal(
     )
 
 
+def _is_explicitly_cancelled_order(order: Mapping[str, Any]) -> bool:
+    """精确识别无冲突的明确撤销/取消/作废医嘱，禁止中文子串误判。
+
+    - 仅接受完整词匹配（撤销/已撤销/撤回/已撤回/取消/已取消/作废/已作废及对应英文词）；
+    - 未撤销、未取消、未作废、未执行、待执行、未知、混合/冲突状态一律返回 False；
+    - 多状态字段互相冲突，或存在撤销时间但状态为非撤销/待执行/未知，或存在执行时间但无撤销时间，
+      均按冲突处理返回 False，绝不据此排除会诊事件。
+    """
+    present_statuses: list[str] = []
+    for field in _ORDER_STATUS_CONFLICT_FIELDS:
+        raw = str(order.get(field) or "").strip()
+        if raw:
+            present_statuses.append(raw.lower())
+
+    canceled_dt = str(order.get("canceled_datetime") or "").strip()
+    carried_dt = str(order.get("carried_datetime") or "").strip()
+
+    if present_statuses:
+        if any(token not in _EXPLICIT_CANCELLED_ORDER_STATUSES for token in present_statuses):
+            return False
+        if carried_dt and not canceled_dt:
+            return False
+        return True
+
+    return bool(canceled_dt and not carried_dt)
+
+
 def _is_voided_order_record(order: Mapping[str, Any]) -> bool:
-    status = str(order.get("order_status") or "").strip()
-    if status and any(marker in status for marker in _ORDER_VOID_MARKERS):
-        return True
-    if str(order.get("canceled_datetime") or "").strip():
-        return True
-    return False
+    return _is_explicitly_cancelled_order(order)
 
 
 def has_active_consultation_order_rows(rows: Sequence[Mapping[str, Any]]) -> bool:
-    """确定性检查非药品医嘱中是否存在未撤销/未作废的会诊医嘱（仅用于阻止零会诊文书误判不适用）。
+    """确定性检查非药品医嘱中是否存在未明确撤销的会诊医嘱（仅用于阻止零会诊文书误判不适用）。
 
-    绝不将医嘱执行状态当作书面处置合规依据；仅用于判断“存在会诊医嘱触发但缺少会诊记录”。
+    绝不将医嘱执行状态当作书面处置合规依据；仅用于判断“存在未明确撤销的会诊医嘱但缺少会诊记录”。
     """
-    from .positive_evidence_admission import document_validity_issue
-
     for row in rows:
         if not isinstance(row, Mapping):
             continue
-        if _is_voided_order_record(row) or document_validity_issue(row):
+        if _is_explicitly_cancelled_order(row):
             continue
         primary = f"{row.get('order_name') or ''} {row.get('order_type') or ''}".strip()
         if "会诊" in primary:

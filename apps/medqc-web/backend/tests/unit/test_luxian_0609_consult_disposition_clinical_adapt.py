@@ -91,6 +91,7 @@ def _clinical_consult_row(
     doc_id: str,
     record_content: str,
     document_status: str | None = None,
+    record_time: str | None = None,
     submit_datetime: str | None = None,
     consultation_time: str | None = None,
 ) -> dict[str, Any]:
@@ -99,7 +100,7 @@ def _clinical_consult_row(
         "document_id": doc_id,
         "document_title": None,
         "document_status": document_status,
-        "record_time": None,
+        "record_time": record_time,
         "record_datetime": None,
         "submit_time": None,
         "submit_datetime": submit_datetime,
@@ -115,6 +116,7 @@ def _cdm_auto_env(
     rows_by_source: Mapping[str, Sequence[Mapping[str, Any]]],
     *,
     verified_sources: Sequence[str] = (),
+    visit_id: str = "SYN-VIS",
 ):
     verified = set(verified_sources)
     sources_scope: dict[str, dict[str, Any]] = {}
@@ -170,7 +172,7 @@ def _cdm_auto_env(
         selected_rule_ids=(RULE_ID,),
         institute_id="SYN-INST",
         patient_id="SYN-PAT",
-        visit_id="SYN-VIS",
+        visit_id=visit_id,
         source_schema="cdm",
         created_at="2026-12-20T12:00:00+08:00",
         row_reader=reader,
@@ -183,15 +185,18 @@ async def _run_rule(
     *,
     verified_sources: Sequence[str] = (),
     llm_client: Any,
+    visit_id: str = "SYN-VIS",
 ):
-    state, session = _cdm_auto_env(rows_by_source, verified_sources=verified_sources)
+    state, session = _cdm_auto_env(
+        rows_by_source, verified_sources=verified_sources, visit_id=visit_id,
+    )
     with material.activate(state), material_review():
         exec_res = await episode.execute_luxian_0609_native_consultation_episode_rules(
             rule_ids=(RULE_ID,),
             decision_rule_ids=(RULE_ID,),
             institute_id="SYN-INST",
             patient_id="SYN-PAT",
-            visit_id="SYN-VIS",
+            visit_id=visit_id,
             source_schema="cdm",
             evidence_materials=session.materials,
             evidence_snapshot=session.snapshot,
@@ -1018,3 +1023,293 @@ def test_030105_sync_cdm_contract_sql_read_roundtrip(monkeypatch) -> None:
     assert by_id["CLIN-DOC-1"]["submit_datetime"] == "2026-12-10 15:00:00"
     assert "阿司匹林100mg qd" in by_id["CLIN-DOC-1"]["record_content"]
     assert by_id["CLIN-DOC-2"]["document_status"] == "删除"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("generic_tail", ["我科已执行。", "遵嘱执行。", "已执行。"])
+async def test_030105_r2_clinical_shape_generic_feedback_non_compliant_without_three_source_proof(
+    generic_tail: str,
+) -> None:
+    """R2-1：现场 Clinical 形态（record_time 有值，title/status/submit_time/consultation_time 均为空），
+    单篇完整文书仅写笼统反馈且后续病程未补足时，不强制依赖三来源全局完整性证明即可判 non_compliant；
+    若后续病程补足具体措施或合理暂缓，仍保留补足机制判 compliant。
+    """
+    body = (
+        "申请科室：神经内科。病情简介：反复发热，请感染科会诊。"
+        f"会诊意见：建议加用头孢哌酮舒巴坦钠3g q8h静滴抗感染，3日后复查血常规及CRP。{generic_tail}"
+    )
+    consult_row = _clinical_consult_row(
+        doc_id="CLIN-R2-GEN",
+        record_content=body,
+        record_time="2026-12-10 10:00:00",
+        document_status=None,
+        submit_datetime=None,
+        consultation_time=None,
+    )
+    rows_unfilled = {
+        "consultation_record": [consult_row],
+        "daily_course_record": [{
+            "document_id": "DAY-R2-1",
+            "document_title": "日常病程记录",
+            "record_time": "2026-12-11 09:00:00",
+            "record_content": "患者今日精神尚可，继续目前治疗观察。",
+        }],
+        "senior_course_record": [],
+    }
+    client_unfilled = _StubLLM(
+        _opinion_payload({
+            "ref": "consultation_record-1",
+            "scope": "ordinary",
+            "suggestion_state": "present",
+            "opinion_quotes": ["建议加用头孢哌酮舒巴坦钠3g q8h静滴抗感染，3日后复查血常规及CRP。"],
+            "feedback_quotes": [generic_tail],
+        }),
+        _action_payload({
+            "ref": "consultation_record-1",
+            "medications": [{
+                "action_quote": "建议加用头孢哌酮舒巴坦钠3g q8h静滴抗感染",
+                "feedback_quote": generic_tail,
+                "feedback_kind": "generic",
+                "referent_quote": "",
+            }],
+            "examinations": [{
+                "action_quote": "3日后复查血常规及CRP",
+                "feedback_quote": generic_tail,
+                "feedback_kind": "generic",
+                "referent_quote": "",
+            }],
+            "therapies": [],
+            "other_actions": [],
+        }),
+        _followup_payload(
+            {
+                "ref": "consultation_record-1",
+                "action_index": 1,
+                "resolution": "unresolved",
+                "consultation_comm_quote": "",
+                "followup_ref": "",
+                "refusal_quote": "",
+            },
+            {
+                "ref": "consultation_record-1",
+                "action_index": 2,
+                "resolution": "unresolved",
+                "consultation_comm_quote": "",
+                "followup_ref": "",
+                "refusal_quote": "",
+            },
+        ),
+    )
+    # 关键：verified_sources=()（无三源全局完整性证明），仍依据文书自身明确缺陷判 non_compliant
+    _e1, r1, f1, _s1 = await _run_rule(
+        rows_unfilled,
+        verified_sources=(),
+        llm_client=client_unfilled,
+    )
+    assert r1.final_state.value == "non_compliant"
+    assert r1.reason_code == "requirement_violated"
+    assert f1["business_status_code"] == "S02"
+
+    # 后续上级查房补足具体处置及合理暂缓原因 -> 仍保留补足机制判 compliant
+    rows_filled = {
+        "consultation_record": [consult_row],
+        "daily_course_record": [],
+        "senior_course_record": [{
+            "document_id": "SEN-R2-OK",
+            "document_title": "上级医师查房记录",
+            "record_time": "2026-12-11 08:30:00",
+            "record_content": (
+                "已落实感染科会诊意见，予头孢哌酮舒巴坦钠3g q8h静滴抗感染，"
+                "并已开立3日后复查血常规及CRP计划。"
+            ),
+        }],
+    }
+    client_filled = _StubLLM(
+        _opinion_payload({
+            "ref": "consultation_record-1",
+            "scope": "ordinary",
+            "suggestion_state": "present",
+            "opinion_quotes": ["建议加用头孢哌酮舒巴坦钠3g q8h静滴抗感染，3日后复查血常规及CRP。"],
+            "feedback_quotes": [generic_tail],
+        }),
+        _action_payload({
+            "ref": "consultation_record-1",
+            "medications": [{
+                "action_quote": "建议加用头孢哌酮舒巴坦钠3g q8h静滴抗感染",
+                "feedback_quote": generic_tail,
+                "feedback_kind": "generic",
+                "referent_quote": "",
+            }],
+            "examinations": [{
+                "action_quote": "3日后复查血常规及CRP",
+                "feedback_quote": generic_tail,
+                "feedback_kind": "generic",
+                "referent_quote": "",
+            }],
+            "therapies": [],
+            "other_actions": [],
+        }),
+        _followup_payload(
+            {
+                "ref": "consultation_record-1",
+                "action_index": 1,
+                "resolution": "concrete_disposition_documented",
+                "consultation_comm_quote": "",
+                "followup_ref": "followup-senior_course_record-1",
+                "refusal_quote": "予头孢哌酮舒巴坦钠3g q8h静滴抗感染",
+            },
+            {
+                "ref": "consultation_record-1",
+                "action_index": 2,
+                "resolution": "concrete_disposition_documented",
+                "consultation_comm_quote": "",
+                "followup_ref": "followup-senior_course_record-1",
+                "refusal_quote": "已开立3日后复查血常规及CRP计划",
+            },
+        ),
+    )
+    _e2, r2, f2, _s2 = await _run_rule(
+        rows_filled,
+        verified_sources=(),
+        llm_client=client_filled,
+        visit_id="SYN-VIS-R2-FILLED",
+    )
+    assert r2.final_state.value == "compliant"
+    assert f2["business_status_code"] == "S01"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guard_case", ["truncated_sibling", "missing_identity", "unquoted_middle", "action_unknown_conflict"])
+async def test_030105_r2_generic_feedback_preserves_truncation_identity_and_conflict_guards(
+    guard_case: str,
+) -> None:
+    """R2-1 安全保护：文书截断、身份不明、中间遗漏具体处置正文或同文书动作冲突时，绝不越权判不合规。"""
+    middle = "我科已加用头孢哌酮舒巴坦钠3g q8h静滴。" if guard_case == "unquoted_middle" else ""
+    body = (
+        "申请科室：神经内科。请感染科会诊。"
+        f"会诊意见：建议加用头孢哌酮舒巴坦钠3g q8h静滴抗感染，3日后复查CRP。{middle}我科已执行。"
+    )
+    doc_id = "" if guard_case == "missing_identity" else "CLIN-R2-GUARD"
+    consult_rows = [
+        _clinical_consult_row(
+            doc_id=doc_id,
+            record_content=body,
+            record_time="2026-12-10 10:00:00",
+        )
+    ]
+    if guard_case == "truncated_sibling":
+        consult_rows.append(
+            _clinical_consult_row(
+                doc_id="CLIN-R2-TRUNC",
+                record_content="另一篇会诊记录[截断]",
+                record_time="2026-12-10 11:00:00",
+            )
+        )
+    exam_kind = "unknown" if guard_case == "action_unknown_conflict" else "generic"
+    client = _StubLLM(
+        _opinion_payload({
+            "ref": "consultation_record-1",
+            "scope": "ordinary",
+            "suggestion_state": "present",
+            "opinion_quotes": ["建议加用头孢哌酮舒巴坦钠3g q8h静滴抗感染，3日后复查CRP。"],
+            "feedback_quotes": ["我科已执行。"],
+        }),
+        _action_payload({
+            "ref": "consultation_record-1",
+            "medications": [{
+                "action_quote": "建议加用头孢哌酮舒巴坦钠3g q8h静滴抗感染",
+                "feedback_quote": "我科已执行。",
+                "feedback_kind": "generic",
+                "referent_quote": "",
+            }],
+            "examinations": [{
+                "action_quote": "3日后复查CRP",
+                "feedback_quote": "我科已执行。" if exam_kind == "generic" else "",
+                "feedback_kind": exam_kind,
+                "referent_quote": "",
+            }],
+            "therapies": [],
+            "other_actions": [],
+        }),
+    )
+    _exec, reduced, _fin, _sess = await _run_rule(
+        {"consultation_record": consult_rows},
+        verified_sources=(),
+        llm_client=client,
+    )
+    assert reduced.final_state.value == "data_gap"
+    assert reduced.reason_code == "source_readiness_unproven"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("order_row", "expected_state", "expected_reason"),
+    [
+        # 未明确撤销/否定词/未执行/待执行/未知/冲突状态 -> 绝不得排除，保持 data_gap
+        ({"order_id": "O1", "order_name": "普通会诊（心内科）", "order_status": "执行"}, "data_gap", "source_empty"),
+        ({"order_id": "O2", "order_name": "普通会诊（心内科）", "order_status": "未撤销"}, "data_gap", "source_empty"),
+        ({"order_id": "O3", "order_name": "普通会诊（心内科）", "order_status": "未取消"}, "data_gap", "source_empty"),
+        ({"order_id": "O4", "order_name": "普通会诊（心内科）", "order_status": "未作废"}, "data_gap", "source_empty"),
+        ({"order_id": "O5", "order_name": "普通会诊（心内科）", "order_status": "未执行"}, "data_gap", "source_empty"),
+        ({"order_id": "O6", "order_name": "普通会诊（心内科）", "order_status": "待执行"}, "data_gap", "source_empty"),
+        ({"order_id": "O7", "order_name": "普通会诊（心内科）", "order_status": "未知"}, "data_gap", "source_empty"),
+        ({"order_id": "O8", "order_name": "普通会诊（心内科）", "order_status": "撤销/执行"}, "data_gap", "source_empty"),
+        (
+            {
+                "order_id": "O9",
+                "order_name": "普通会诊（心内科）",
+                "order_status": "执行",
+                "canceled_datetime": "2026-12-10 10:00:00",
+            },
+            "data_gap",
+            "source_empty",
+        ),
+        (
+            {
+                "order_id": "O10",
+                "order_name": "普通会诊（心内科）",
+                "order_status": "撤销",
+                "carried_datetime": "2026-12-10 10:00:00",
+            },
+            "data_gap",
+            "source_empty",
+        ),
+        (
+            {
+                "order_id": "O11",
+                "order_name": "普通会诊（心内科）",
+                "order_status": "撤销",
+                "execute_status": "已执行",
+            },
+            "data_gap",
+            "source_empty",
+        ),
+        # 明确撤销/取消/作废且无冲突 -> 允许排除并判 not_applicable
+        ({"order_id": "O12", "order_name": "普通会诊（心内科）", "order_status": "撤销"}, "not_applicable", "trigger_absent_complete"),
+        ({"order_id": "O13", "order_name": "普通会诊（心内科）", "order_status": "已取消"}, "not_applicable", "trigger_absent_complete"),
+        ({"order_id": "O14", "order_name": "普通会诊（心内科）", "order_status": "已作废"}, "not_applicable", "trigger_absent_complete"),
+        (
+            {
+                "order_id": "O15",
+                "order_name": "普通会诊（心内科）",
+                "order_status": "撤销",
+                "canceled_datetime": "2026-12-10 09:30:00",
+            },
+            "not_applicable",
+            "trigger_absent_complete",
+        ),
+    ],
+)
+async def test_030105_r2_consultation_order_cancellation_exact_and_conflict_matrix(
+    order_row: Mapping[str, Any],
+    expected_state: str,
+    expected_reason: str,
+) -> None:
+    """R2-2：会诊医嘱撤销状态精确识别与冲突保护（禁止子串误判“未撤销/未取消/未作废/未执行”）。"""
+    _exec, reduced, _fin, _sess = await _run_rule(
+        {"consultation_record": [], "inpat_nondrug_order": [dict(order_row)]},
+        verified_sources=("consultation_record", "inpat_nondrug_order"),
+        llm_client=_StubLLM(),
+    )
+    assert reduced.final_state.value == expected_state
+    assert reduced.reason_code == expected_reason
