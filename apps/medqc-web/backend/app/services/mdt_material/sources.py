@@ -812,12 +812,6 @@ def load_sources(
     latest = {}
     stopped = []
     raw_order_rows = tables[_ORDER] or []
-    has_any_stop_signal = any(
-        any(_value(r, k) for k in (*_STOPS, "canceled_datetime"))
-        or _value(r, "order_status") in {"已停", "停止", "已停止", "停嘱", "已停嘱", "已结束", "已撤销"}
-        for r in raw_order_rows
-    )
-    order_stop_info_available = (not raw_order_rows) or has_any_stop_signal
     for row in raw_order_rows:
         item = _order(row, cutoff_time)
         if item is not None and "stopped_at" in item:
@@ -827,6 +821,9 @@ def load_sources(
             if key not in latest or _sort_key(item) > _sort_key(latest[key]):
                 latest[key] = item
     orders = sorted(latest.values(), key=_sort_key)
+    # 仅依据截点前合法可见的同类长期医嘱停嘱证据（prescribed_datetime < cutoff 且 stopped_at < cutoff）
+    # 判断长期医嘱停嘱同步是否可用；严禁扫描截点后记录或借临时医嘱停嘱推断长期医嘱为 active。
+    order_stop_info_available = (not orders) or bool(stopped)
     diagnoses = _extract_structured_diagnoses(
         tables,
         cutoff_time=cutoff_time,

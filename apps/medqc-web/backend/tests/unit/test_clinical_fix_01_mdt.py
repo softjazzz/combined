@@ -24,6 +24,7 @@ from app.services.mdt_material.export import ExportOptions, ReviewedMaterial, bu
 from app.services.mdt_material.snapshot import build_snapshot
 from app.services.mdt_material.sources import SourceSet
 from app.services.mdt_material.structured_projection import (
+    build_lab_trend_cards,
     build_prior_consult_cards,
     dx_semantic_key,
     extract_consultation_department,
@@ -760,3 +761,306 @@ def test_c4_6_submit_time_fallback_limited_to_surgical_narratives():
     assert {"D-ADM", "D-SURG", "D-POST"} <= included
     assert "D-ANES" not in included
     assert "D-SAFE" not in included
+
+
+# ==================== FIX-02 专项 C 永久回归（M01 / M02 / C1 / 长病历危急指标） ====================
+
+
+def test_fix02_m01_order_stop_availability_scoped_to_pre_cutoff_long_term_orders(monkeypatch):
+    """M01：停嘱可用性仅按截点前合法可见的同类长期医嘱判定，截点后或临时已停医嘱绝不改变历史长期医嘱状态。"""
+    monkeypatch.setattr(material, "source_binding", lambda identity: "syn-bind")
+    monkeypatch.setattr(sources.assembly, "default_source_schema", lambda: "cdm")
+    cutoff = _dt("2025-08-19T20:00:00")
+    o1_long = {
+        **CASE,
+        "order_id": "O1",
+        "prescribed_datetime": "2025-08-16 09:00:00",
+        "generic_name": "依诺肝素钠注射液",
+        "repeat_indicator": "长期",
+        "order_status": "新开",
+        "single_dose": "4000",
+        "single_dose_unit": "IU",
+    }
+    o2_future_temp_stopped = {
+        **o1_long,
+        "order_id": "O2",
+        "prescribed_datetime": "2025-08-20 10:00:00",
+        "generic_name": "其他药甲",
+        "repeat_indicator": "临时",
+        "order_status": "已停",
+        "stop_datetime": "2025-08-20 11:00:00",
+    }
+    o3_pre_temp_stopped = {
+        **o1_long,
+        "order_id": "O3",
+        "prescribed_datetime": "2025-08-17 09:00:00",
+        "generic_name": "其他药乙",
+        "repeat_indicator": "临时",
+        "order_status": "已停",
+        "stop_datetime": "2025-08-17 12:00:00",
+    }
+    o4_long_future_stop = {
+        **o1_long,
+        "order_id": "O4",
+        "prescribed_datetime": "2025-08-16 10:00:00",
+        "generic_name": "合成降压药",
+        "repeat_indicator": "长期",
+        "order_status": "已停",
+        "stop_datetime": "2025-08-20 08:00:00",
+    }
+    o5_long_pre_stopped = {
+        **o1_long,
+        "order_id": "O5",
+        "prescribed_datetime": "2025-08-15 09:00:00",
+        "generic_name": "合成抗菌药",
+        "repeat_indicator": "长期",
+        "order_status": "已停",
+        "stop_datetime": "2025-08-18 10:00:00",
+    }
+
+    def _eval(rows):
+        tables = {
+            "labtest_item_report": [],
+            "exam_item_report": [],
+            "pathology_exam_report": [],
+            "inpat_drug_order": rows,
+        }
+        capture = {
+            "binding": "syn-bind",
+            "identity": list(CASE.values()),
+            "schema": "cdm",
+            "tables": tables,
+            "columns": {k: tuple(rows[-1].keys() if v else CASE.keys()) for k, v in tables.items()},
+        }
+        with material.activate(capture):
+            src = sources.load_sources(**CASE, cutoff_time=cutoff)
+        snap = build_snapshot(
+            [{"document_id": "D1", "document_type": "daily_course_record", "record_time": "2025-08-17 10:00:00", "content": "患者存在轻度贫血。"}],
+            {"admission_datetime": "2025-08-06 08:00:00"},
+            now=_dt("2025-08-21T12:00:00"),
+            cutoff_time=cutoff,
+        )
+        r03 = next(r for r in rules.nominate(snap, src)["rules"] if r["rule_id"] == "R03")
+        return src.order_stop_info_available, r03["timeline"][0]["status"]
+
+    # 1. 基线、新增截点后临时已停、新增截点前临时已停、新增截点后停嘱的长期医嘱 -> 均保持不可确认
+    assert _eval([o1_long]) == (False, "prescribed_unconfirmed")
+    assert _eval([o1_long, o2_future_temp_stopped]) == (False, "prescribed_unconfirmed")
+    assert _eval([o1_long, o3_pre_temp_stopped]) == (False, "prescribed_unconfirmed")
+    assert _eval([o1_long, o4_long_future_stop]) == (False, "prescribed_unconfirmed")
+
+    # 2. 正对照：存在截点前合法停嘱的同类长期医嘱 -> 停嘱同步可用，O1 判为 active
+    assert _eval([o1_long, o5_long_pre_stopped]) == (True, "active")
+
+
+def test_fix02_m02_title_does_not_auto_attach_diagnosis_by_substring_and_keeps_valid_refs():
+    """M02：疑似诊断绝不因字面子串重合自动补挂到确诊标题；模型本身提供的合法标题引用正常保留。"""
+    _, _, _, inputs, facts = _base_setup()
+    facts[0].update(category="诊断", quote="待排肺癌")
+    raw_unsupported = {
+        "title": {"text": "肺癌已确诊", "fact_ids": []},
+        "diagnoses": [_block("待排肺癌", ["F001"])],
+        "summary": [_block()],
+        "course": [_block()],
+        "issues": [{"point_index": 1, "conflict": _block(), "evidence": [_block()]}],
+        "data_alerts": [],
+        "rule_hints": [],
+    }
+    assembled_empty = assemble(raw_unsupported, inputs, {"anomalies": [], "rules": []}, {}, facts)
+    assert assembled_empty["title"]["fact_ids"] == []
+
+    # 正对照：模型显式给出合法原始引用或诊断卡编号时原样保留
+    raw_supported = {
+        **raw_unsupported,
+        "title": {"text": "右肺占位待排肺癌评估", "fact_ids": ["F001"]},
+    }
+    assembled_ok = assemble(raw_supported, inputs, {"anomalies": [], "rules": []}, {}, facts)
+    assert assembled_ok["title"]["fact_ids"] == ["F001"]
+
+    dx_cards = {"DX01": {"card_id": "DX01", "kind": "diagnosis", "text": "待排肺癌", "fact_ids": ["F001"]}}
+    raw_card = {
+        **raw_unsupported,
+        "title": {"text": "待排肺癌多学科讨论", "fact_ids": ["DX01"]},
+    }
+    assembled_card = assemble(raw_card, inputs, {"anomalies": [], "rules": []}, {}, facts, diagnosis_cards=dx_cards)
+    assert assembled_card["title"]["fact_ids"] == ["F001"]
+
+
+def test_fix02_c1_pre_admission_outside_treatment_prompt_and_time_boundaries(monkeypatch):
+    """C1（NEW-C-01）：S4 强制保留院前/外院时空前缀且相对时间不回落住院日，S5 传递入院日锚点与 pre_admission 阶段标注。"""
+    # 1. S4 抽取指令明确约束保留院前/外院/既往前缀
+    seg = extraction._Segment("D1.1", 0, "8天前患者遂于院外就诊，经输血、抗感染等治疗后转入我院。", "intensive", "8天前患者遂于院外就诊，经输血、抗感染等治疗后转入我院。")
+    s4_payload = extraction._payload([seg])
+    assert "入院前" in s4_payload["instruction"] and "外院" in s4_payload["instruction"] and "时空限定前缀" in s4_payload["instruction"]
+
+    # 2. 保留相对时间前缀后，时间解析绝不将“8天前院外输血”落为本次住院文书日期；明确“入院前3天”严格早于入院日
+    adm_dt = datetime(2025, 8, 6, 8, 0, 0)
+    doc_date = adm_dt.date()
+    t_rel = extraction._resolve_fact_time_info(
+        doc_date,
+        "8天前患者遂于院外就诊，经输血、抗感染等治疗后转入我院。",
+        0,
+        "8天前院外就诊，经输血、抗感染等治疗",
+        "治疗用药",
+        adm_dt,
+    )
+    assert t_rel == {"date": "", "record_date": "2025-08-06", "relative_time": "8天前"}
+
+    t_exact = extraction._resolve_fact_time_info(
+        doc_date,
+        "入院前3天于外院行输血治疗。",
+        0,
+        "入院前3天于外院行输血治疗",
+        "治疗用药",
+        adm_dt,
+    )
+    assert t_exact == {"date": "2025-08-03", "record_date": "2025-08-06", "relative_time": "入院前3天"}
+
+    # 3. S5 携带 admission_date 锚点、pre_admission 阶段标注、relative_unconfirmed 标记与严格区分院前/住院处置提示词
+    docs = [
+        {
+            "document_id": "DOC-FC",
+            "document_type": "first_course_record",
+            "record_time": "2025-08-06 11:00:00",
+            "content": "8天前院外就诊，经输血、抗感染等治疗。入院前3天于外院行输血治疗。入院后予补液观察。",
+        }
+    ]
+    snap = build_snapshot(docs, {"admission_datetime": "2025-08-06 08:00:00"}, now=datetime(2025, 8, 10))
+    facts = [
+        {
+            "fact_id": "F001",
+            "document_id": "DOC-FC",
+            "date": "",
+            "record_date": "2025-08-06",
+            "relative_time": "8天前",
+            "quote": "8天前院外就诊，经输血、抗感染等治疗",
+            "category": "病史",
+        },
+        {
+            "fact_id": "F002",
+            "document_id": "DOC-FC",
+            "date": "2025-08-03",
+            "record_date": "2025-08-06",
+            "relative_time": "入院前3天",
+            "quote": "入院前3天于外院行输血治疗",
+            "category": "治疗用药",
+        },
+        {
+            "fact_id": "F003",
+            "document_id": "DOC-FC",
+            "date": "2025-08-06",
+            "quote": "入院后予补液观察",
+            "category": "治疗用药",
+        },
+    ]
+    captured_payload: dict = {}
+
+    async def capture_gateway(stage, payload, identity, *, client, thinking=False, stats=None):
+        captured_payload.update(payload)
+        return {
+            "title": _block("贫血待查多学科评估", ["F003"]),
+            "summary": [_block("患者入院前8天于外院曾行输血及抗感染治疗，本次入院后予补液观察。", ["F001", "F003"])],
+            "course": [_block("2025-08-06 入院后予补液观察。", ["F003"])],
+            "issues": [{"point_index": 1, "conflict": _block("贫血病因评估", ["F003"]), "evidence": [_block("依据", ["F003"])]}],
+        }
+
+    monkeypatch.setattr(pipeline, "call_json", capture_gateway)
+    src = SourceSet({"lab": "empty", "exam": "empty", "drug_order": "empty"}, [], [], [], "syn")
+    prepared = SimpleNamespace(department="消化内科", warnings=[], gaps=SimpleNamespace(qc=[], department_checklist=[]))
+    inputs = {"discussion_points": [{"text": "明确贫血病因", "origin": "doctor"}], "departments": [], "length": "standard", "scene": "internal"}
+    asyncio.run(
+        pipeline.generate_draft(
+            snapshot=snap,
+            sources=src,
+            prepared=prepared,
+            inputs=inputs,
+            facts=facts,
+            nominations={"rules": [], "anomalies": []},
+            identity=object(),
+            client=object(),
+        )
+    )
+    assert captured_payload["admission_date"] == "2025-08-06"
+    assert "入院前/外院诊疗史" in captured_payload["instructions"]
+    assert "admission_date" in captured_payload["instructions"]
+    by_id = {row["fact_id"]: row for row in captured_payload["facts"]}
+    assert by_id["F001"]["date_status"] == "relative_unconfirmed"
+    assert by_id["F001"]["relative_time"] == "8天前"
+    assert "date" not in by_id["F001"]
+    assert by_id["F002"]["phase"] == "pre_admission"
+    assert "phase" not in by_id["F003"]
+
+
+def test_fix02_long_icu_lab_trends_retain_critical_low_and_key_metrics():
+    """长病历（24天 ICU）存在大量异常次要指标时，结构化检验趋势仍优先保留危急低值/关键指标与首末极值。"""
+    rows = []
+    fid = 1
+    # 65 个次要常规异常动态指标（时间戳更新至第 24 天）
+    for m in range(65):
+        for day, val in ((1, "11.0"), (24, "14.5")):
+            dt = _dt(f"2026-07-{day:02d}T08:00:00")
+            rows.append(
+                {
+                    "fact_id": f"L{fid:04d}",
+                    "record_id": f"R{fid}",
+                    "item_code": f"MIN{m:02d}",
+                    "item_name": f"次要指标{m:02d}",
+                    "value": val,
+                    "unit": "%",
+                    "abnormal_indicator": "H",
+                    "reference_range": "0-10",
+                    "report_time": dt,
+                    "available_at": dt,
+                }
+            )
+            fid += 1
+
+    # 危急低值血红蛋白（第 10 天低谷 52 g/L，第 1/10/18 天变化）
+    for day, val, abn in ((1, "105", "L"), (10, "52", "LL"), (18, "84", "L")):
+        dt = _dt(f"2026-07-{day:02d}T09:00:00")
+        rows.append(
+            {
+                "fact_id": f"L{fid:04d}",
+                "record_id": f"R{fid}",
+                "item_code": "HGB",
+                "item_name": "血红蛋白",
+                "value": val,
+                "unit": "g/L",
+                "abnormal_indicator": abn,
+                "reference_range": "115-150",
+                "report_time": dt,
+                "available_at": dt,
+            }
+        )
+        fid += 1
+
+    # 单点危急乳酸高值（HH）与单点阳性血培养（时间均早于第 24 天）
+    for name, code, val, unit, abn, spec in (
+        ("全血乳酸", "LAC", "9.8", "mmol/L", "HH", "动脉血"),
+        ("需氧血培养", "BC", "检出肺炎克雷伯菌", "", "阳性", "全血"),
+    ):
+        dt = _dt("2026-07-12T10:00:00")
+        rows.append(
+            {
+                "fact_id": f"L{fid:04d}",
+                "record_id": f"R{fid}",
+                "item_code": code,
+                "item_name": name,
+                "value": val,
+                "unit": unit,
+                "abnormal_indicator": abn,
+                "specimen": spec,
+                "report_time": dt,
+                "available_at": dt,
+            }
+        )
+        fid += 1
+
+    cards = build_lab_trend_cards(rows, max_cards=60)
+    assert len(cards) == 60
+    metrics = [c["metric"] for c in cards]
+    assert "血红蛋白" in metrics[:5]
+    assert "全血乳酸" in metrics[:5]
+    assert "需氧血培养" in metrics[:5]
+    hb_card = next(c for c in cards if c["metric"] == "血红蛋白")
+    assert "105g/L" in hb_card["text"] and "52g/L" in hb_card["text"] and "84g/L" in hb_card["text"]

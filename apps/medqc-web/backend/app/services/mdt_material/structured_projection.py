@@ -332,9 +332,18 @@ def build_lab_trend_cards(labs: list[dict], *, max_cards: int = 20) -> list[dict
         )
         if not text:
             continue
-        # 优先排：异常且动态变化 > 异常关键指标 > 异常单点 > 动态变化 > 关键常规指标
+        has_critical = any(
+            str(r.get("abnormal_indicator") or "").strip().upper() in {"HH", "LL"}
+            or "危急" in str(r.get("abnormal_indicator") or "")
+            or "危急" in str(r.get("value") or "")
+            for r in deduped
+        )
+        # 优先排：危急/阳性微生物异常 > 异常关键临床指标 > 异常动态指标 > 异常单点 > 正常动态 > 正常关键指标，
+        # 确保长病历（如 24 天 ICU）截断时绝不因次要常规动态指标挤掉危急低值或关键临床指标。
         priority = (
             1 if has_abn else 0,
+            1 if (has_abn and (has_critical or is_positive_micro)) else 0,
+            1 if (has_abn and is_key_metric) else 0,
             1 if is_dynamic else 0,
             1 if is_key_metric else 0,
             str(displayed[-1].get("report_time") or displayed[-1].get("available_at") or ""),

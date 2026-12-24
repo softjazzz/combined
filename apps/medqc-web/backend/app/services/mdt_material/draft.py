@@ -15,10 +15,6 @@ from .structured_projection import (
 )
 from .validation import _NO_RECORD, clean_text, structured_evidence
 
-_LEADING_INDEX_OR_DX = re.compile(
-    r"^(?:(?:既有|初步|入院|出院|修正|补充|主要|其他|待排|拟|临床)?诊断[:：]?|"
-    r"(?:已确诊|确诊|拟诊|疑诊|待排|考虑)[:：]?|[（(]?\d+[）).、．]\s*)+"
-)
 _DOCTOR_TITLE = r"(?:副主任|主任|主治|住院|经治|会诊|值班|管床)医师"
 _NON_NAME_PREFIX = (
     "内科|外科|骨科|儿科|妇科|产科|眼科|皮肤|中医|急诊|重症|神经|消化|呼吸|心内|肾内|肿瘤|康复|麻醉|检验|影像|病理|超声|药学|护理|"
@@ -61,13 +57,6 @@ def _scrub_physician_name(text: str, staff_names: tuple[str, ...] = ()) -> str:
             cleaned = re.sub(rf"{esc}", "相关医师", cleaned)
     cleaned = _DEPT_PHYSICIAN_NAME_WITH_TITLE.sub("", cleaned)
     return _PHYSICIAN_NAME_WITH_TITLE.sub("", cleaned)
-
-
-def _diagnosis_norm(text: str) -> str:
-    compact = "".join(text.split())
-    compact = _LEADING_INDEX_OR_DX.sub("", compact)
-    compact = compact.strip("。.;；，,、:：（）()\"' ")
-    return compact.lower()
 
 
 _DANGLING_FRAGMENT_RE = re.compile(r"(?:为|是|的|及|与|和|、|：|:|，|,|；|;)$")
@@ -938,16 +927,7 @@ def assemble(
             )
     # 合并重复诊断并补充已抽取的有效诊断（过滤鉴别诊断定义、排除性表述与阶段性查房判断句）。
     result["diagnoses"] = _dedupe_diagnoses(result["diagnoses"], facts, post_op_date=post_op_date)
-    # 标题未带 fact_ids 时，仅按已装配诊断的精确完整诊断名确定性关联依据（不做模糊关键词补挂；无精确命中仍保持空以交校验拦截）。
-    if not result["title"]["fact_ids"]:
-        title_norm = _diagnosis_norm(result["title"]["text"])
-        matched_title_refs: list[str] = []
-        for dx_item in result["diagnoses"]:
-            dx_norm = _diagnosis_norm(dx_item["text"])
-            if len(dx_norm) >= 2 and dx_norm in title_norm:
-                matched_title_refs.extend(dx_item["fact_ids"])
-        if matched_title_refs:
-            result["title"]["fact_ids"] = list(dict.fromkeys(matched_title_refs))
+    # 标题严格仅保留模型本身输出的合法 fact_ids，绝不凭诊断子串重合自动补挂支持证据；空引用留交系统提示与医生审阅。
     result["prior_consults"] = _reconcile_prior_consults(
         result["prior_consults"],
         facts,
