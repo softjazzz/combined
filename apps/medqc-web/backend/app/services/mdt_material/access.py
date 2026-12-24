@@ -53,7 +53,7 @@ def resolve_demo_mdt_scope(user: Mapping[str, Any]) -> DemoMdtCaseScope | None:
     resolved = inspect_institute_scope(dict(user))
     if resolved.kind == "missing":
         return None
-    dept = str(user.get("department") or "").strip() or "*"
+    dept = str(user.get("department") or "").strip()
     return DemoMdtCaseScope(
         actor=dict(user),
         institute_id=resolved.institute_id if resolved.kind == "institute" else None,
@@ -127,16 +127,15 @@ def history_only(scope) -> bool:
             or ("*" in departments and departments != ["*"])
         ):
             return True
-    if isinstance(scope, DemoMdtCaseScope):
-        if not sites:
-            return True
-        if scope.institute_id is None:
-            return not any(bool(depts) for depts in sites.values())
-        allowed = sites.get(scope.institute_id, [])
-        return not bool(allowed)
-    if not scope.department or not scope.institute_id:
+    if not scope.institute_id:
         return True
     allowed = sites.get(scope.institute_id, [])
+    if isinstance(scope, DemoMdtCaseScope):
+        if allowed == ["*"]:
+            return False
+        return not scope.department or scope.department not in allowed
+    if not scope.department:
+        return True
     return allowed != ["*"] and scope.department not in allowed
 
 

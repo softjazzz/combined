@@ -847,3 +847,104 @@ async def test_demo_production_mutations_blocked_while_readonly_allowed(monkeypa
     # 9) 正式非演示管理员与 sync_admin 不受演示写拦截
     reject_demo_production_mutation(REAL_ADMIN)
     reject_demo_production_mutation(SYNC_ADMIN)
+
+
+def test_demo_mdt_rollout_enforces_department_whitelist_and_boundaries(monkeypatch):
+    """MEDQC-DEMO-FULL-ACCESS-FIX-01-R3: 显式配置院区/科室白名单时，演示账号必须严格遵守限制。"""
+    from app.services.medical_records.detail_service import ResolvedInstituteScope
+
+    for var in (
+        "MEDQC_MDT_ENABLED",
+        "MEDQC_MDT_PREPARE_ENABLED",
+        "MEDQC_MDT_GENERATION_ENABLED",
+        "MEDQC_MDT_REVIEW_ENABLED",
+        "MEDQC_MDT_EXPORT_ENABLED",
+        "MEDQC_MDT_ROLLOUT",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    def _scope_for(user):
+        inst = user.get("institute_id")
+        if inst:
+            return ResolvedInstituteScope(kind="institute", institute_id=inst)
+        return ResolvedInstituteScope(kind="all", institute_id=None)
+
+    monkeypatch.setattr(
+        "app.services.medical_records.detail_service.inspect_institute_scope",
+        _scope_for,
+    )
+
+    demo_cardio = {**DEMO_ADMIN, "id": "demo-cardio", "institute_id": "H-A", "department": "cardiology"}
+    demo_surgery = {**DEMO_ADMIN, "id": "demo-surgery", "institute_id": "H-A", "department": "surgery"}
+    demo_no_dept = {**DEMO_ADMIN, "id": "demo-nodept", "institute_id": "H-A", "department": ""}
+    demo_other_site = {**DEMO_ADMIN, "id": "demo-hb", "institute_id": "H-B", "department": "cardiology"}
+    demo_no_site = {**DEMO_ADMIN, "id": "demo-nosite", "institute_id": None, "department": "cardiology"}
+
+    scope_cardio = mdt_access.resolve_demo_mdt_scope(demo_cardio)
+    scope_surgery = mdt_access.resolve_demo_mdt_scope(demo_surgery)
+    scope_no_dept = mdt_access.resolve_demo_mdt_scope(demo_no_dept)
+    scope_other_site = mdt_access.resolve_demo_mdt_scope(demo_other_site)
+    scope_no_site = mdt_access.resolve_demo_mdt_scope(demo_no_site)
+
+    assert scope_cardio is not None and scope_cardio.department == "cardiology"
+    assert scope_surgery is not None and scope_surgery.department == "surgery"
+    assert scope_no_dept is not None and scope_no_dept.department == ""
+    assert scope_other_site is not None and scope_other_site.institute_id == "H-B"
+    assert scope_no_site is not None and scope_no_site.institute_id is None
+
+    # 1) 未配置 MEDQC_MDT_ROLLOUT 时保留授权范围内默认开放
+    assert mdt_access.history_only(scope_cardio) is False
+    assert mdt_access.history_only(scope_surgery) is False
+    assert mdt_access.history_only(scope_no_dept) is False
+
+    # 2) Codex 独立反例：显式配置 {"H-A":["cardiology"]}
+    monkeypatch.setenv("MEDQC_MDT_ROLLOUT", '{"H-A":["cardiology"]}')
+    assert mdt_access.history_only(scope_cardio) is False
+    assert mdt_access.history_only(scope_surgery) is True
+    assert mdt_access.history_only(scope_no_dept) is True
+    assert mdt_access.history_only(scope_other_site) is True
+    assert mdt_access.history_only(scope_no_site) is True
+
+    # 通过 authorize() 端到端校验：心内科可提交生成；外科禁止生成(403)但允许历史只读列表
+    case = {"institute_id": "H-A", "patient_id": "P-1", "visit_id": "V-1"}
+    qs = "institute_id=H-A&patient_id=P-1&visit_id=V-1"
+
+    post_cardio = _make_request("/api/v1/mdt-materials", "POST", qs)
+    post_cardio.state.case_access_scope = scope_cardio
+    assert "admin" in mdt_access.authorize(post_cardio, demo_cardio, case)
+
+    post_surgery = _make_request("/api/v1/mdt-materials", "POST", qs)
+    post_surgery.state.case_access_scope = scope_surgery
+    with pytest.raises(HTTPException) as exc_surgery_post:
+        mdt_access.authorize(post_surgery, demo_surgery, case)
+    assert exc_surgery_post.value.status_code == 403
+
+    list_surgery = _make_request("/api/v1/mdt-materials", "GET", qs)
+    list_surgery.state.case_access_scope = scope_surgery
+    assert "admin" in mdt_access.authorize(list_surgery, demo_surgery, case)
+
+    export_surgery = _make_request("/api/v1/mdt-materials/mat-1/export", "GET", qs)
+    export_surgery.state.case_access_scope = scope_surgery
+    with pytest.raises(HTTPException) as exc_surgery_export:
+        mdt_access.authorize(export_surgery, demo_surgery, case)
+    assert exc_surgery_export.value.status_code == 403
+
+    # 3) 显式配置全院通配 {"H-A":["*"]}：H-A 各科及无科室演示账号放行，跨院 H-B 与无院区仍阻断
+    monkeypatch.setenv("MEDQC_MDT_ROLLOUT", '{"H-A":["*"]}')
+    assert mdt_access.history_only(scope_cardio) is False
+    assert mdt_access.history_only(scope_surgery) is False
+    assert mdt_access.history_only(scope_no_dept) is False
+    assert mdt_access.history_only(scope_other_site) is True
+    assert mdt_access.history_only(scope_no_site) is True
+
+    # 4) 空配置、空科室列表、配置异常与相对路径均严格 fail-closed -> history_only=True
+    for bad_policy in ("{}", '{"H-A":[]}', "{invalid-json", "@relative/rollout.json"):
+        monkeypatch.setenv("MEDQC_MDT_ROLLOUT", bad_policy)
+        assert mdt_access.history_only(scope_cardio) is True, bad_policy
+
+    # 5) 显式禁用语义保持不变
+    monkeypatch.setenv("MEDQC_MDT_ROLLOUT", '{"H-A":["cardiology"]}')
+    monkeypatch.setenv("MEDQC_MDT_GENERATION_ENABLED", "0")
+    with pytest.raises(HTTPException) as exc_disabled:
+        mdt_access.require_active(scope_cardio)
+    assert exc_disabled.value.status_code == 403
