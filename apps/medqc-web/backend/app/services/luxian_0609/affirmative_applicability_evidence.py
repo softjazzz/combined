@@ -71,7 +71,16 @@ _HARD_DEATH_NARRATIVE_PATTERN = re.compile(
     r"宣告(?:临床)?死亡|宣布(?:临床)?死亡|确认(?:临床)?死亡|证实(?:临床)?死亡|临床死亡|"
     r"(?:经)?抢救无效[，,、\s]*(?:宣告|宣布|确认)?(?:临床)?死亡|抢救无效[，,、\s]*病故|"
     r"死亡出院|院内死亡|患者(?:已)?(?:死亡|病故|去世)|病人(?:已)?(?:死亡|病故|去世)|"
-    r"已(?:死亡|病故|去世)|尸体料理|死亡时间\s*[:：]|死亡原因\s*[:：]|死亡诊断\s*[:：]|"
+    r"尸体料理|"
+    r"死亡时间\s*[:：]\s*(?:19|20)\d{2}\s*[-/年.]\s*\d{1,2}\s*[-/月.]\s*\d{1,2}"
+    r")"
+)
+# 高误杀表述（家族史如“父亲已病故/去世”、既往心肺复苏史、空模板标签如“死亡时间：”）
+# 绝不走零调用快路径，一律降级为 needs_semantics 送入 death_fallback_semantics 由 LLM 结合全文区分。
+_SOFT_DEATH_NARRATIVE_PATTERN = re.compile(
+    r"(?:"
+    r"已(?:死亡|病故|去世)|"
+    r"死亡时间\s*[:：]|死亡原因\s*[:：]|死亡诊断\s*[:：]|"
     r"心跳呼吸停止|呼吸心跳停止|心跳[、及与和]?呼吸(?:均)?(?:已)?停止|呼吸[、及与和]?心跳(?:均)?(?:已)?停止|"
     r"心电图(?:示|呈)?直线|自主呼吸(?:及心跳)?消失"
     r")"
@@ -858,7 +867,8 @@ def _evaluate_ordinary_discharge_outcome_safety(
         needs_semantics = True
     if any(
         text and (
-            _AMBIGUOUS_NARRATIVE_OUTCOME_PATTERN.search(text)
+            _SOFT_DEATH_NARRATIVE_PATTERN.search(text)
+            or _AMBIGUOUS_NARRATIVE_OUTCOME_PATTERN.search(text)
             or _AMBIGUOUS_CONDITION_NARRATIVE_PATTERN.search(text)
         )
         for text in (resolved_condition, resolved_order, record_content, treatment_course)
@@ -987,7 +997,7 @@ def inspect_ordinary_discharge_refs(
     documented = parse_authoritative_datetime(doc.get("discharge_time") or doc.get("discharge_datetime"))
     frozen = parse_authoritative_datetime(snapshot.created_at)
 
-    # 校验同一行内的成对时间列（datetime / time）不得互相冲突。
+    # 校验同一行内的成对时间列（datetime / time）不得互相冲突或含不可解析脏值。
     if any(
         _clean(source.get(key)) and parse_authoritative_datetime(source[key]) != expected
         for source, keys, expected in (
@@ -999,6 +1009,31 @@ def inspect_ordinary_discharge_refs(
         for key in keys
     ):
         return empty
+    for raw_key in ("admission_datetime", "admission_time", "discharge_datetime", "discharge_time"):
+        if _clean(reg.get(raw_key)) and parse_authoritative_datetime(reg[raw_key]) is None:
+            return empty
+
+    # 若 discharge_record 仅有明确 discharge_date 而无具体时分（discharge_time/discharge_datetime 为空或纯日期），
+    # 允许在身份可靠、死亡表健康为空且正文完整无死亡冲突时进入受控 LLM 存活核验（绝不走快路径）。
+    documented_date: date | None = None
+    if documented is None:
+        parsed_doc_dates: set[date] = set()
+        for key in ("discharge_time", "discharge_datetime", "discharge_date"):
+            raw_val = _clean(doc.get(key))
+            if not raw_val:
+                continue
+            parsed_d = parse_authoritative_date(raw_val)
+            if parsed_d is None:
+                return empty
+            parsed_doc_dates.add(parsed_d)
+        if len(parsed_doc_dates) > 1:
+            return empty
+        if len(parsed_doc_dates) == 1:
+            if not _clean(doc.get("document_id")):
+                return empty
+            documented_date = next(iter(parsed_doc_dates))
+            if outcome_safety == "fast_pass":
+                outcome_safety = "needs_semantics"
 
     participating_rows: list[Mapping[str, Any]] = [doc]
     if reg_ref is not None:
@@ -1007,7 +1042,7 @@ def inspect_ordinary_discharge_refs(
     # 登记表缺行或仅登记基本信息（无时间）时，改用同次住院有效入院记录与出院记录构成正向证据；
     # 保留登记中的任何冲突或不可解析时间，不以正文关键词推算时间。
     extra_refs: tuple[str, ...] = ()
-    if documented and not any(_clean(reg.get(k)) for k in (
+    if (documented is not None or documented_date is not None) and not any(_clean(reg.get(k)) for k in (
         "admission_datetime", "admission_time", "discharge_datetime", "discharge_time",
     )):
         if not submitted_ok and not _cdm_auto_ordinary_discharge_sources_ready(
@@ -1031,7 +1066,9 @@ def inspect_ordinary_discharge_refs(
             for source, keys, expected in (
                 (row, ("admission_datetime", "admission_time"), admission),
                 (doc, ("discharge_datetime", "discharge_time"), documented),
-            ) for key in keys
+            )
+            if expected is not None
+            for key in keys
         ):
             return empty
         participating_rows.append(row)
@@ -1052,21 +1089,47 @@ def inspect_ordinary_discharge_refs(
         if _has_visit_identity_mismatch(snapshot, (*participating_rows, *valid_adm_rows)):
             return empty
         other_adm_times = _exact_admission_datetimes(valid_adm_rows)
-        if admission is not None and other_adm_times and any(t != admission for t in other_adm_times):
+        # 允许登记表与入院记录间因系统落库产生的同日/分钟级微小时间差（<=24h，与出院时间容差对称），超24h视为明确冲突。
+        if (
+            admission is not None
+            and other_adm_times
+            and any(abs((t - admission).total_seconds()) > 86400 for t in other_adm_times)
+        ):
             return empty
 
     if _has_visit_identity_mismatch(snapshot, participating_rows):
         return empty
-    if not admission or not end or end < admission or not documented or documented < admission:
-        return empty
-    # 允许登记表与出院记录间因系统落库产生的同日/分钟级微小时间差（<=24h），超24h视为明确冲突。
-    if abs((documented - end).total_seconds()) > 86400:
-        return empty
-    if frozen and (end > frozen or documented > frozen):
-        return empty
-    for key, expected in (("admission_date", admission), ("discharge_date", documented)):
-        if _clean(doc.get(key)) and parse_authoritative_date(doc[key]) != expected.date():
+    if documented is not None:
+        if not admission or not end or end < admission or documented < admission:
             return empty
+        # 允许登记表与出院记录间因系统落库产生的同日/分钟级微小时间差（<=24h），超24h视为明确冲突。
+        if abs((documented - end).total_seconds()) > 86400:
+            return empty
+        if frozen and (end > frozen or documented > frozen):
+            return empty
+        expected_discharge_date = documented.date()
+    elif documented_date is not None:
+        if not admission or documented_date < admission.date():
+            return empty
+        if end is not None:
+            if end < admission or abs((documented_date - end.date()).days) > 1:
+                return empty
+            if frozen and end > frozen:
+                return empty
+        elif reg_ref is not None and any(
+            _clean(reg.get(k)) for k in ("admission_datetime", "admission_time")
+        ):
+            # 登记表已录入入院时间但无出院时间（可能在院），不可仅凭纯日期出院记录认定已离院。
+            return empty
+        if frozen and documented_date > frozen.date():
+            return empty
+        expected_discharge_date = documented_date
+    else:
+        return empty
+    if _clean(doc.get("admission_date")) and parse_authoritative_date(doc["admission_date"]) != admission.date():
+        return empty
+    if _clean(doc.get("discharge_date")) and parse_authoritative_date(doc["discharge_date"]) != expected_discharge_date:
+        return empty
 
     refs = (reg_ref, doc_ref, *extra_refs) if reg_ref is not None else (doc_ref, *extra_refs)
     return OrdinaryDischargeRefCheck(

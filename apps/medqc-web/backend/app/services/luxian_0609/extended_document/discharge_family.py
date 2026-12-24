@@ -915,9 +915,9 @@ async def _resolve_discharge_medication_documents(
         full_body_fallback = _clean(row.get("record_content")) or _clean(row.get("treatment_course"))
         has_structure = row.get("discharge_medications") is not None
         if not (text or has_structure):
-            # 08-01-02 整改：完整出院记录 + 有效处方且配置了 LLM 时，即使结构化 discharge_order 为空，
-            # 亦将完整出院正文直接送 LLM 核查带药明细（确未书写详细带药直接判 non_compliant）。
-            if llm_client is not None and prescriptions and full_body_fallback and not discharge_narrative_issue((row,)):
+            # 08-01-02 整改：完整出院记录且配置了 LLM 时，即使结构化 discharge_order 为空且 inpat_prescription 为空
+            # （如无换行单行正文未切出独立出院医嘱栏），仍允许将完整出院正文送 LLM 核查带药明细。
+            if llm_client is not None and full_body_fallback and not discharge_narrative_issue((row,)):
                 has_advice = True
                 selected.append(index)
                 raw_texts[index] = full_body_fallback
@@ -928,7 +928,16 @@ async def _resolve_discharge_medication_documents(
             _reconcile_formal_discharge_medications((), prescriptions, (text,))[1]
         )
         # 存在有效处方且出院记录完整（且配置了 LLM）时，删除对 _DISCHARGE_MEDICATION_SIGNAL_PATTERN 的僵硬预过滤，
-        # 直接送 LLM 核查出院医嘱/出院正文是否写全带药明细；无 LLM 时保留 compare_advice 确定性漏药比对路径。
+        # 直接送 LLM 核查出院医嘱/出院正文是否写全带药明细；结构化医嘱仅为空模板但正文完整时亦回退全文抽取。
+        empty_template_body_fallback = (
+            llm_client is not None
+            and not indexes
+            and not has_structure
+            and is_empty_template_discharge_order(text)
+            and bool(full_body_fallback)
+            and not is_empty_template_discharge_order(full_body_fallback)
+            and not discharge_narrative_issue((row,))
+        )
         direct_llm_with_prescriptions = (
             llm_client is not None
             and not indexes
@@ -938,12 +947,12 @@ async def _resolve_discharge_medication_documents(
             and not is_empty_template_discharge_order(text or full_body_fallback)
             and not discharge_narrative_issue((row,))
         )
-        if not (indexes or named_in_text or direct_llm_with_prescriptions):
+        if not (indexes or named_in_text or direct_llm_with_prescriptions or empty_template_body_fallback):
             continue
         selected.append(index)
         if has_structure and error:
             invalid_structured = True
-        elif error or named_in_text or direct_llm_with_prescriptions:
+        elif error or named_in_text or direct_llm_with_prescriptions or empty_template_body_fallback:
             raw_texts[index] = text if (text and not is_empty_template_discharge_order(text)) else (full_body_fallback or text)
         else:
             documents.append(_DischargeMedicationDocument(
@@ -1433,7 +1442,15 @@ async def execute_discharge_family(
                 # 结构化出院医嘱和同篇正文提取的医嘱等价。只缺可选处方表时仍核对已见带药。
                 (any(_clean(row.get("discharge_order_source")).startswith("record_content:")
                      for row in discharge_rows)
-                 or (observed and len(discharge_rows) == 1 and _clean(discharge_rows[0].get("discharge_order"))
+                 or (observed and len(discharge_rows) == 1
+                     and (
+                         _clean(discharge_rows[0].get("discharge_order"))
+                         or (
+                             llm_client is not None
+                             and _clean(discharge_rows[0].get("record_content"))
+                             and not discharge_narrative_issue((discharge_rows[0],))
+                         )
+                     )
                      and all((source_scope(key) or {}).get("status") == "table_missing"
                              for key in prescription_source_keys)))
                 and not formal_prescription_medications
@@ -1692,18 +1709,29 @@ async def execute_discharge_family(
                 and not medication_error
                 and not formal_prescription_medications
                 and not formal_prescription_error
-                and submitted_sample_has_sources("discharge_record", *prescription_source_keys)
                 and discharge_rows
                 and all(
                     _clean(row.get("document_id"))
                     and _clean(row.get("record_content"))
-                    and _clean(row.get("discharge_order"))
                     and not document_validity_issue(row)
+                    and not document_content_integrity_issue(
+                        row,
+                        texts=(row.get("record_content"), row.get("discharge_order")),
+                    )
                     and not is_discharge_course_empty_or_template_shell(row)
-                    and not is_empty_template_discharge_order(row.get("discharge_order"))
+                    and (
+                        (
+                            bool(_clean(row.get("discharge_order")))
+                            and not is_empty_template_discharge_order(row.get("discharge_order"))
+                        )
+                        or not discharge_narrative_issue((row,))
+                    )
                     for row in discharge_rows
                 )
             ):
+                from ...automatic_material_scope import source_scope_query_healthy
+                from ..applicability_receipt import AFFIRMATIVE_SCOPE_STATES
+
                 prescription_rows, prescription_read_error = source_rows(
                     evidence_materials, "inpat_prescription", cache=cache
                 )
@@ -1716,15 +1744,36 @@ async def execute_discharge_family(
                     snapshot=evidence_snapshot,
                 )
                 auto_active = _automatic_material_active()
+                submitted_ok_080102 = submitted_sample_has_sources(
+                    "discharge_record", *prescription_source_keys
+                )
+                dis_scope_080102 = bound_scope("discharge_record", evidence_materials)
+                discharge_scope_ready = submitted_ok_080102 or (
+                    dis_scope_080102 is None
+                    if not auto_active
+                    else (
+                        dis_scope_080102 is not None
+                        and source_scope_query_healthy(dis_scope_080102)
+                        and dis_scope_080102.get("status") in AFFIRMATIVE_SCOPE_STATES
+                    )
+                )
+                rx_obs_healthy = all(
+                    observation.query_state.value not in {"error", "unavailable"}
+                    and observation.completeness is not SourceCompleteness.TRUNCATED
+                    for observation in evidence_snapshot.observations
+                    if observation.source_key in prescription_source_keys
+                )
 
                 def _rx_scope_allows_no_med_fallback(source_key: str) -> bool:
                     scope = bound_scope(source_key, evidence_materials)
                     if scope is None:
                         return not auto_active
-                    return source_scope_coverage_sufficient(scope)
+                    return source_scope_query_readable_or_unconfirmed_empty(scope)
 
                 if (
-                    not (prescription_read_error or item_read_error)
+                    discharge_scope_ready
+                    and rx_obs_healthy
+                    and not (prescription_read_error or item_read_error)
                     and not any(
                         _is_effective_discharge_prescription(row)
                         for row in prescription_rows
@@ -1770,8 +1819,17 @@ async def execute_discharge_family(
                             senior_course_rows=ctx_senior_courses,
                             daily_course_rows=ctx_daily_courses,
                         )
+                        no_med_discharge_rows = tuple(
+                            row
+                            if (
+                                _clean(row.get("discharge_order"))
+                                and not is_empty_template_discharge_order(row.get("discharge_order"))
+                            )
+                            else {**dict(row), "discharge_order": _clean(row.get("record_content"))}
+                            for row in discharge_rows
+                        )
                         no_med_check = await verify_discharge_order_no_medications(
-                            discharge_rows=discharge_rows,
+                            discharge_rows=no_med_discharge_rows,
                             llm_client=llm_client,
                             predischarge_course_rows=predischarge_courses,
                         )
