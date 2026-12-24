@@ -381,7 +381,7 @@
                 >
                   质控缺陷分析
                 </h2>
-                <p>{{ confirmedResultsOnly ? '缺陷仅统计确定问题。' : '缺陷仅统计确定问题，资料待核实与待判断不计入缺陷数。' }}</p>
+                <p>{{ confirmedResultsOnly ? '缺陷仅统计确定问题。' : '缺陷仅统计确定问题，数据不足与需人工复核不计入缺陷数。' }}</p>
               </div>
               <!-- 一个分段控件切统计对象；指标与排序收进下拉 -->
               <div class="qc-home-defect-analysis__toolbar">
@@ -447,7 +447,7 @@
                       v-if="!confirmedResultsOnly"
                       value="gap"
                     >
-                      资料待核实
+                      数据不足
                     </option>
                   </select>
                   <svg
@@ -516,7 +516,7 @@
                   <span
                     v-if="!confirmedResultsOnly"
                     :class="{ 'is-zero': !item.dataGapRecordTotal }"
-                  >待核实 {{ item.dataGapRecordTotal }}</span>
+                  >数据不足 {{ item.dataGapRecordTotal }}</span>
                 </div>
                 <svg
                   v-if="analysisObject === 'department'"

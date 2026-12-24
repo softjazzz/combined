@@ -53,6 +53,14 @@ export interface ReportMetrics {
   veto_defect_total: number | null
   veto_record_total?: number | null
   records_with_defect?: number | null
+  seven_state_counts?: Record<string, number>
+  s01_count?: number
+  s02_count?: number
+  s03_count?: number
+  s04_count?: number
+  s05_count?: number
+  s06_count?: number
+  s07_count?: number
 }
 
 export interface ReportGroupRow extends ReportMetrics {
@@ -129,6 +137,14 @@ export interface ReportCaseRow {
   review_state: string | null
   auto_defect_total: number | null
   manual_defect_total: number | null
+  seven_state_counts?: Record<string, number>
+  s01_count?: number
+  s02_count?: number
+  s03_count?: number
+  s04_count?: number
+  s05_count?: number
+  s06_count?: number
+  s07_count?: number
 }
 
 export interface RecordQualityRecordsPage {

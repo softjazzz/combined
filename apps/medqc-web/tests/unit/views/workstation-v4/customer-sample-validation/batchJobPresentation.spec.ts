@@ -441,17 +441,95 @@ describe('batchJobPresentation', () => {
       '32 个 LX0916 质控点：LX0916-001、LX0916-002、LX0916-003 +29',
     )
     expect(model.statusChips.map((chip) => [chip.key, chip.label, chip.value])).toEqual([
-      ['data_quality_gap', '资料待核实', 4],
+      ['data_quality_gap', '数据不足', 4],
       ['compliant', '合规', 28],
     ])
-    expect(model.overviewText).toBe('发现需关注结果：资料待核实 4')
+    expect(model.overviewText).toBe('发现需关注结果：数据不足 4')
     expect(model.diagnosticRuleFailureCount).toBe(2)
     expect(model.issueSummaryText).toBe('问题点：LX0916-001 入院记录内容完整性')
     expect(model.liveResultLines).toEqual([
       expect.objectContaining({
         ruleId: 'LX0916-001',
-        statusLabel: '资料待核实',
+        statusLabel: '数据不足',
       }),
+    ])
+  })
+
+  it('混合 S04/S05/S06/S07 批量任务按七状态精确分列，不把需人工复核、暂未到评价时点或技术异常混计入数据不足', () => {
+    const model = buildBatchJobPresentation(
+      buildJob({
+        summary: {
+          total_records: 1,
+          success_count: 1,
+          failed_count: 0,
+          issue_records: 1,
+          compliant_records: 0,
+          display_status_counts: {
+            non_compliant: 1,
+            data_gap: 3,
+            technical_error: 1,
+            compliant: 2,
+          },
+          seven_state_counts: {
+            S01: 2,
+            S02: 1,
+            S03: 0,
+            S04: 1,
+            S05: 1,
+            S06: 1,
+            S07: 1,
+          },
+        } as never,
+        items: [
+          {
+            rule_id: 'LX0609-03-01-05',
+            rule_name: '会诊意见记录',
+            status: 'data_gap',
+            reason_code: 'source_empty',
+            conclusion: '未取得会诊记录',
+          },
+          {
+            rule_id: 'LX0609-08-01-04',
+            rule_name: '肿瘤后续治疗计划',
+            status: 'data_gap',
+            reason_code: 'manual_review_required',
+            conclusion: '恶性肿瘤诊断存在冲突',
+          },
+          {
+            rule_id: 'LX0609-06-02-01',
+            rule_name: '病理报告完整性',
+            status: 'data_gap',
+            reason_code: 'evaluation_window_not_mature',
+            conclusion: '观察窗未届满',
+          },
+          {
+            rule_id: 'LX0609-08-02-02',
+            rule_name: '上级医师同意出院',
+            status: 'technical_failure',
+            reason_code: 'model_invalid_output',
+            conclusion: '模型输出格式异常',
+          },
+        ] as never,
+      }),
+    )
+
+    expect(model.statusChips.map((chip) => [chip.key, chip.label, chip.value])).toEqual([
+      ['technical_error', '技术异常', 1],
+      ['non_compliant', '确定问题', 1],
+      ['data_gap', '数据不足', 1],
+      ['manual_review', '需人工复核', 1],
+      ['evaluation_pending', '暂未到评价时点', 1],
+      ['compliant', '合规', 2],
+    ])
+    expect(model.overviewText).toContain('技术异常 1')
+    expect(model.overviewText).toContain('数据不足 1')
+    expect(model.overviewText).toContain('需人工复核 1')
+    expect(model.overviewText).toContain('暂未到评价时点 1')
+    expect(model.liveResultLines.map((line) => [line.ruleId, line.statusLabel])).toEqual([
+      ['LX0609-08-02-02', '技术异常'],
+      ['LX0609-06-02-01', '暂未到评价时点'],
+      ['LX0609-08-01-04', '需人工复核'],
+      ['LX0609-03-01-05', '数据不足'],
     ])
   })
 

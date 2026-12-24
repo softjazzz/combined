@@ -846,7 +846,7 @@ class Luxian0609ResultAnalysisService:
                 unavailable_result_total += 1
                 continue
             delivered_rule_ids: set[str] = set()
-            normalized_items: list[dict[str, str]] = []
+            normalized_items: list[dict[str, Any]] = []
             for raw_item in raw_items:
                 if not isinstance(raw_item, Mapping):
                     normalized_items = []
@@ -862,7 +862,7 @@ class Luxian0609ResultAnalysisService:
                     break
                 delivered_rule_ids.add(current_rule_id)
                 normalized_items.append(
-                    {"rule_id": current_rule_id, "status": current_status}
+                    {"rule_id": current_rule_id, "status": current_status, "item": raw_item}
                 )
             if not normalized_items:
                 unavailable_result_total += 1
@@ -886,9 +886,27 @@ class Luxian0609ResultAnalysisService:
             for item in base_items
             if not normalized_rule_id or item["rule_id"] == normalized_rule_id
         ]
+        from ..luxian_0609.customer_renderer import (
+            SEVEN_STATE_META,
+            SEVEN_STATE_ORDER,
+            ensure_seven_state_fields,
+        )
+
         status_counts = {status: 0 for status in _RESULT_STATUSES}
+        seven_state_counts = {code: 0 for code in SEVEN_STATE_ORDER}
         for item in rule_scoped_items:
             status_counts[item["status"]] += 1
+            raw_item = item.get("item") if isinstance(item.get("item"), Mapping) else item
+            seven = ensure_seven_state_fields(
+                {
+                    **(dict(raw_item) if isinstance(raw_item, Mapping) else {}),
+                    "rule_id": item["rule_id"],
+                    "status": item["status"],
+                }
+            )
+            code = seven.get("business_status_code")
+            if code in seven_state_counts:
+                seven_state_counts[code] += 1
         filtered_items = [
             item
             for item in rule_scoped_items
@@ -932,6 +950,17 @@ class Luxian0609ResultAnalysisService:
             "status_distribution": [
                 {"status": status, "count": status_counts[status]}
                 for status in _RESULT_STATUSES
+            ],
+            "seven_state_counts": seven_state_counts,
+            "seven_state_distribution": [
+                {
+                    "code": code,
+                    "status": SEVEN_STATE_META[code]["status"],
+                    "label": SEVEN_STATE_META[code]["label"],
+                    "dimension": SEVEN_STATE_META[code]["dimension"],
+                    "count": seven_state_counts[code],
+                }
+                for code in SEVEN_STATE_ORDER
             ],
             "rule_distribution": rule_distribution,
             "physician_distribution": physician_distribution,

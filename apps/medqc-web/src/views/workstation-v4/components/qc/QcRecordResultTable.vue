@@ -276,7 +276,7 @@ export interface QcRecordResultRow {
   resultLabel: string
   issueSummary: string
   latestQcTime?: string
-  sourceLabel?: '资料同步待核实'
+  sourceLabel?: string
 }
 
 const props = withDefaults(

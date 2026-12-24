@@ -718,7 +718,7 @@ function toResultRow(record: PatientRecord): QcRecordResultRow {
     dischargeTime: formatMedicalRecordTimestamp(record.dischargeDate),
     sourceLabel:
       !confirmedResultsOnly.value && record.sourceState && record.sourceState.status !== 'unknown'
-        ? '资料同步待核实'
+        ? '资料同步未确认'
         : undefined,
     ...result,
   }

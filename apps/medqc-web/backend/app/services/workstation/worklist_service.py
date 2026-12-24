@@ -980,7 +980,13 @@ class WorkstationAggregationService:
             "not_applicable",
             "not_executed",
         )
+        from ..luxian_0609.customer_renderer import (
+            SEVEN_STATE_META,
+            SEVEN_STATE_ORDER,
+            ensure_seven_state_fields,
+        )
         status_counts = {status: 0 for status in status_order}
+        seven_state_counts = {code: 0 for code in SEVEN_STATE_ORDER}
         rule_counts: Dict[str, Dict[str, int]] = {}
         rule_problem_records: Dict[str, set[tuple[str, str, str]]] = {}
         rule_non_compliant_records: Dict[str, set[tuple[str, str, str]]] = {}
@@ -1023,7 +1029,8 @@ class WorkstationAggregationService:
                 continue
             department_name = _normalized_department_label(event.get("department"))
             event_statuses = set()
-            validated_items: list[tuple[str, str]] = []
+            event_seven_codes: set[str] = set()
+            validated_items: list[tuple[str, str, Mapping[str, Any]]] = []
             valid_event = True
             delivered_rule_ids: set[str] = set()
             for item in event.get("items", []):
@@ -1048,7 +1055,7 @@ class WorkstationAggregationService:
                     valid_event = False
                     break
                 delivered_rule_ids.add(rule_id)
-                validated_items.append((rule_id, status))
+                validated_items.append((rule_id, status, item))
             if not valid_event:
                 invalid_total += 1
                 continue
@@ -1057,8 +1064,13 @@ class WorkstationAggregationService:
             department_records.setdefault(department_name, set()).add(identity)
             physician_name = _safe_text(event.get("attending_physician")).strip() or "未登记主治医师"
             physician_records.setdefault(physician_name, set()).add(identity)
-            for rule_id, status in validated_items:
+            for rule_id, status, raw_item in validated_items:
                 status_counts[status] += 1
+                seven = ensure_seven_state_fields(raw_item)
+                seven_code = seven.get("business_status_code")
+                if seven_code in seven_state_counts:
+                    seven_state_counts[seven_code] += 1
+                    event_seven_codes.add(seven_code)
                 event_statuses.add(status)
                 bucket = rule_counts.setdefault(
                     rule_id,
@@ -1070,24 +1082,27 @@ class WorkstationAggregationService:
                     },
                 )
                 bucket["evaluated_count"] += 1
-                if status in {"non_compliant", "data_gap", "uncertain"}:
-                    bucket[f"{status}_count"] += 1
+                if seven_code == "S02":
+                    bucket["non_compliant_count"] += 1
                     rule_problem_records.setdefault(rule_id, set()).add(identity)
-                    if status == "non_compliant":
-                        rule_non_compliant_records.setdefault(rule_id, set()).add(identity)
-                    elif status == "data_gap":
-                        rule_data_gap_records.setdefault(rule_id, set()).add(identity)
-                    elif status == "uncertain":
-                        rule_uncertain_records.setdefault(rule_id, set()).add(identity)
-            if "non_compliant" in event_statuses:
+                    rule_non_compliant_records.setdefault(rule_id, set()).add(identity)
+                elif seven_code == "S04":
+                    bucket["data_gap_count"] += 1
+                    rule_problem_records.setdefault(rule_id, set()).add(identity)
+                    rule_data_gap_records.setdefault(rule_id, set()).add(identity)
+                elif seven_code == "S05":
+                    bucket["uncertain_count"] += 1
+                    rule_problem_records.setdefault(rule_id, set()).add(identity)
+                    rule_uncertain_records.setdefault(rule_id, set()).add(identity)
+            if "S02" in event_seven_codes:
                 records_with_non_compliant.add(identity)
                 department_non_compliant.setdefault(department_name, set()).add(identity)
                 physician_non_compliant.setdefault(physician_name, set()).add(identity)
-            if "data_gap" in event_statuses:
+            if "S04" in event_seven_codes:
                 records_with_data_gap.add(identity)
                 department_data_gap.setdefault(department_name, set()).add(identity)
                 physician_data_gap.setdefault(physician_name, set()).add(identity)
-            if "uncertain" in event_statuses:
+            if "S05" in event_seven_codes:
                 department_uncertain.setdefault(department_name, set()).add(identity)
                 physician_uncertain.setdefault(physician_name, set()).add(identity)
 
@@ -1211,6 +1226,17 @@ class WorkstationAggregationService:
             "status_distribution": [
                 {"status": status, "count": status_counts[status]}
                 for status in status_order
+            ],
+            "seven_state_counts": seven_state_counts,
+            "seven_state_distribution": [
+                {
+                    "code": code,
+                    "status": SEVEN_STATE_META[code]["status"],
+                    "label": SEVEN_STATE_META[code]["label"],
+                    "dimension": SEVEN_STATE_META[code]["dimension"],
+                    "count": seven_state_counts[code],
+                }
+                for code in SEVEN_STATE_ORDER
             ],
             "department_options": department_options,
             "department_distribution": department_distribution,
@@ -1599,7 +1625,13 @@ class WorkstationAggregationService:
                         valid = False
                         break
                     rule_ids.add(rule_id)
-                    valid_items.append({"rule_id": rule_id, "status": status})
+                    valid_items.append(
+                        {
+                            **dict(item),
+                            "rule_id": rule_id,
+                            "status": status,
+                        }
+                    )
                 if not valid:
                     invalid_total += 1
                     continue
@@ -1628,8 +1660,11 @@ class WorkstationAggregationService:
     ) -> Dict[str, Any]:
         """首页累计与周期统计共用的逐病历权威摘要聚合逻辑，保证同源同口径。"""
 
+        from ..luxian_0609.customer_renderer import SEVEN_STATE_ORDER
         time_window_active = completed_from_utc is not None or completed_to_utc is not None
         canonical_status_counts: Dict[str, int] = {}
+        seven_state_totals: Dict[str, int] = {code: 0 for code in SEVEN_STATE_ORDER}
+        has_seven_state_totals = False
         technical_error_total = 0
         qc_completed_total = 0
         qc_pending_total = 0
@@ -1767,8 +1802,28 @@ class WorkstationAggregationService:
                 last_successful_qc_at = completed_at
 
             non_compliant_count = normalized_counts.get("non_compliant", 0)
-            data_gap_count = normalized_counts.get("data_gap", 0)
-            uncertain_count = normalized_counts.get("uncertain", 0)
+            raw_seven = summary.get("seven_state_counts")
+            if isinstance(raw_seven, Mapping) and any(
+                code in raw_seven for code in SEVEN_STATE_ORDER
+            ):
+                has_seven_state_totals = True
+                normalized_seven: Dict[str, int] = {}
+                for code in SEVEN_STATE_ORDER:
+                    try:
+                        c_val = int(raw_seven.get(code) or 0)
+                    except (TypeError, ValueError):
+                        c_val = 0
+                    if c_val > 0:
+                        normalized_seven[code] = c_val
+                        seven_state_totals[code] += c_val
+                # 仅将 S04 计入数据不足、S05 计入需人工复核；S06（暂未到评价时点）与 S07（技术异常）严禁混计入 S04。
+                non_compliant_count = normalized_seven.get("S02", non_compliant_count)
+                data_gap_count = normalized_seven.get("S04", 0)
+                uncertain_count = normalized_seven.get("S05", 0)
+            else:
+                # 历史五态摘要无 seven_state_counts 字段时兼容既有口径。
+                data_gap_count = normalized_counts.get("data_gap", 0)
+                uncertain_count = normalized_counts.get("uncertain", 0)
             defect_total += non_compliant_count
             if department_bucket is not None:
                 department_bucket["defect_total"] += non_compliant_count
@@ -1856,6 +1911,7 @@ class WorkstationAggregationService:
 
         return {
             "canonical_status_counts": canonical_status_counts,
+            "seven_state_counts": seven_state_totals if has_seven_state_totals else None,
             "technical_error_total": technical_error_total,
             "qc_completed_total": qc_completed_total,
             "qc_pending_total": qc_pending_total,

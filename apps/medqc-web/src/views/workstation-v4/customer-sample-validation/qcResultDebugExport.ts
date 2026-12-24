@@ -1,6 +1,7 @@
 import { buildDiagnosticSummary } from './qcDiagnosticSummary'
 import type { SingleRecordQcEvidence, SingleRecordQcResultItem } from './single-record-result-model'
 import { sanitizeQcDebugPayload } from './qcDebugSanitizer'
+import { projectSevenState } from '@/domain/customer-qc/sevenStateProjection'
 
 const DEBUG_SCHEMA = 'medqc-qc-debug-v4-redacted-minimal'
 type QcDebugResultItem = SingleRecordQcResultItem & { displayStatus?: string }
@@ -89,15 +90,26 @@ function appendContext(lines: string[], context: QcResultDebugContext | undefine
 
 function appendStatusSummary(lines: string[], items: QcDebugResultItem[]) {
   const counts = new Map<string, number>()
+  const sevenCounts = new Map<string, number>()
   items.forEach((item) => {
     const status = text(item.status) || 'unknown'
     counts.set(status, (counts.get(status) || 0) + 1)
+    const seven = projectSevenState(item)
+    if (seven.code) {
+      sevenCounts.set(seven.code, (sevenCounts.get(seven.code) || 0) + 1)
+    }
   })
   if (!counts.size) return
   lines.push('', '状态分布：')
   Array.from(counts.entries())
     .sort(([left], [right]) => left.localeCompare(right))
     .forEach(([status, count]) => lines.push(`- ${status}：${count}`))
+  if (sevenCounts.size) {
+    lines.push('', '业务七态分布：')
+    Array.from(sevenCounts.entries())
+      .sort(([left], [right]) => left.localeCompare(right))
+      .forEach(([code, count]) => lines.push(`- ${code}：${count}`))
+  }
 }
 
 function buildRuleDebugSection(item: QcDebugResultItem, index: number): string {
@@ -106,7 +118,12 @@ function buildRuleDebugSection(item: QcDebugResultItem, index: number): string {
   appendTextSection(lines, '条目结构版本', item.schema_version)
   appendTextSection(lines, '适用文书', item.source_document)
   appendTextSection(lines, '质控点说明', item.qc_point)
+  const seven = projectSevenState(item)
   appendTextSection(lines, '客户展示状态', item.displayStatus || item.display_status)
+  appendTextSection(lines, '业务七态编码', seven.code)
+  appendTextSection(lines, '业务七态状态', seven.label)
+  appendTextSection(lines, '业务原因摘要', seven.reasonSummary)
+  appendTextSection(lines, '数据不足子码', seven.dataGapSubcode)
   appendTextSection(lines, '原始状态', item.status)
   appendTextSection(lines, '原因码', item.reason_code)
   appendTextSection(lines, '质控结论', item.conclusion)
@@ -160,40 +177,49 @@ export function buildQcResultDebugText(
     return [...header, ...sections.map((section) => `\n${section}`)].join('\n').trim()
   }
   // 仅选择原调试文本已展示字段，不序列化 API 对象上的其他内部属性。
-  const results = normalizedItems.map((item) => ({
-    rule_id: item.rule_id,
-    rule_name: item.rule_name,
-    rule_version: item.rule_version,
-    schema_version: item.schema_version,
-    source_status: item.source_status,
-    missing_sources: item.missing_sources,
-    missing_fields: item.missing_fields,
-    status: item.status,
-    display_status: item.displayStatus || item.display_status,
-    reason_code: item.reason_code,
-    source_document: item.source_document,
-    qc_point: item.qc_point,
-    conclusion: item.conclusion,
-    detail: item.detail,
-    actual: item.actual,
-    standard: item.standard,
-    suggestion: item.suggestion,
-    model_analysis: item.model_analysis,
-    customer_display_facts: item.customer_display_facts,
-    criterion_results: item.criterion_results,
-    data_gap_details: item.data_gap_details,
-    evidence: item.evidence?.map((evidence) => ({
-      source_type: evidence.source_type,
-      source_ref: evidence.source_ref,
-      source_label: evidence.source_label,
-      record_time: evidence.record_time,
-      field_path: evidence.field_path,
-      excerpt_kind: evidence.excerpt_kind,
-      recommendation_index: evidence.recommendation_index,
-      evidence_role: evidence.evidence_role,
-      evidence_excerpt: evidence.evidence_excerpt,
-    })),
-  }))
+  const results = normalizedItems.map((item) => {
+    const seven = projectSevenState(item)
+    return {
+      rule_id: item.rule_id,
+      rule_name: item.rule_name,
+      rule_version: item.rule_version,
+      schema_version: item.schema_version,
+      source_status: item.source_status,
+      missing_sources: item.missing_sources,
+      missing_fields: item.missing_fields,
+      status: item.status,
+      display_status: item.displayStatus || item.display_status,
+      business_status_code: seven.code,
+      business_status: seven.key,
+      business_status_label: seven.label,
+      business_reason_summary: seven.reasonSummary,
+      business_dimension: seven.dimension,
+      data_gap_subcode: seven.dataGapSubcode,
+      reason_code: item.reason_code,
+      source_document: item.source_document,
+      qc_point: item.qc_point,
+      conclusion: item.conclusion,
+      detail: item.detail,
+      actual: item.actual,
+      standard: item.standard,
+      suggestion: item.suggestion,
+      model_analysis: item.model_analysis,
+      customer_display_facts: item.customer_display_facts,
+      criterion_results: item.criterion_results,
+      data_gap_details: item.data_gap_details,
+      evidence: item.evidence?.map((evidence) => ({
+        source_type: evidence.source_type,
+        source_ref: evidence.source_ref,
+        source_label: evidence.source_label,
+        record_time: evidence.record_time,
+        field_path: evidence.field_path,
+        excerpt_kind: evidence.excerpt_kind,
+        recommendation_index: evidence.recommendation_index,
+        evidence_role: evidence.evidence_role,
+        evidence_excerpt: evidence.evidence_excerpt,
+      })),
+    }
+  })
   const summary = buildDiagnosticSummary(results, sanitizedContext)
   const payload = {
     schema_version: 'medqc-qc-diagnostic-v1',

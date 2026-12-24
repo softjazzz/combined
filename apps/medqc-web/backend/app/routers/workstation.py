@@ -444,6 +444,20 @@ def _trim_luxian_analytics_for_demo(data: Any) -> Any:
             else item
             for item in status_dist
         ]
+    seven_counts = trimmed.get("seven_state_counts")
+    if isinstance(seven_counts, dict):
+        trimmed["seven_state_counts"] = {
+            code: (0 if code in {"S04", "S05", "S06", "S07"} else int(val or 0))
+            for code, val in seven_counts.items()
+        }
+    seven_dist = trimmed.get("seven_state_distribution")
+    if isinstance(seven_dist, list):
+        trimmed["seven_state_distribution"] = [
+            {**item, "count": 0}
+            if isinstance(item, dict) and item.get("code") in {"S04", "S05", "S06", "S07"}
+            else item
+            for item in seven_dist
+        ]
     dept_dist = trimmed.get("department_distribution")
     if isinstance(dept_dist, list):
         patched_depts = []
@@ -582,6 +596,20 @@ def _trim_result_analysis_for_demo(data: Any, *, requested_status: Optional[str]
             if isinstance(item, dict) and item.get("status") in _DEMO_HIDDEN_STATUSES
             else item
             for item in status_dist
+        ]
+    seven_counts = trimmed.get("seven_state_counts")
+    if isinstance(seven_counts, dict):
+        trimmed["seven_state_counts"] = {
+            code: (0 if code in {"S04", "S05", "S06", "S07"} else int(val or 0))
+            for code, val in seven_counts.items()
+        }
+    seven_dist = trimmed.get("seven_state_distribution")
+    if isinstance(seven_dist, list):
+        trimmed["seven_state_distribution"] = [
+            {**item, "count": 0}
+            if isinstance(item, dict) and item.get("code") in {"S04", "S05", "S06", "S07"}
+            else item
+            for item in seven_dist
         ]
     rule_dist = trimmed.get("rule_distribution")
     if isinstance(rule_dist, list):

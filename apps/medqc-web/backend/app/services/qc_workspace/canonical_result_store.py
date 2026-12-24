@@ -304,6 +304,8 @@ def _normalize_read_item(
         catalog_rule = get_luxian_0609_rule(_safe_text(normalized_item.get("rule_id")))
         if catalog_rule is not None:
             normalized_item["rule_version"] = _safe_text(catalog_rule.get("rule_version"))
+    from ..luxian_0609.customer_renderer import ensure_seven_state_fields
+    normalized_item.update(ensure_seven_state_fields(normalized_item))
     return normalized_item
 
 
@@ -472,6 +474,8 @@ def envelope_item_from_rule_result(
         "model_suggestion", "llm_suggestion", "data_gap_details", "missing_sources",
         "missing_fields", "required_sources", "unavailable_sources", "missing_evidence",
         "source_availability", "source_status", "evidence_availability",
+        "business_status_code", "business_status", "business_status_label",
+        "business_reason_summary", "business_dimension", "data_gap_subcode",
     }
     result = {
         key: item.get(key)
@@ -577,6 +581,12 @@ def envelope_item_from_rule_result(
     for key in ("customer_display_facts", "decision_facts"):
         if isinstance(result.get(key), (dict, list)):
             result[key] = sanitize_canonical_facts(result[key])
+    # 持久化权威七状态字段至既有 envelope_json（不改原始 status/reason_code，无需新增表结构迁移）
+    from ..luxian_0609.customer_renderer import ensure_seven_state_fields
+    seven_probe = dict(result)
+    if isinstance(item.get("metadata"), Mapping):
+        seven_probe["metadata"] = item["metadata"]
+    result.update(ensure_seven_state_fields(seven_probe))
     return result
 
 
@@ -815,6 +825,8 @@ class CanonicalResultStore:
                 retained_fields(item)
             except ValueError:
                 raise ValueError(LX0609_CUSTOMER_RESULT_CONTRACT_ERROR) from None
+            from ..luxian_0609.customer_renderer import ensure_seven_state_fields
+            item.update(ensure_seven_state_fields(item))
         return envelope
 
     @staticmethod

@@ -457,7 +457,7 @@ describe('QCOverviewView', () => {
     const workload = wrapper.get('[data-testid="defect-analysis-chart"]').text()
     expect(workload).toContain('神经外科')
     expect(workload).toContain('高风险 2')
-    expect(workload).toContain('待核实 3')
+    expect(workload).toContain('数据不足 3')
     expect(workload).toContain('缺陷总数')
     expect(workload).toContain('12')
     expect(workload).not.toContain('结果校验异常')
@@ -868,6 +868,7 @@ describe('QCOverviewView', () => {
 
     const defects = wrapper.get('[data-testid="defect-analysis-chart"]').text()
     expect(defects).not.toContain('待核实')
+    expect(defects).not.toContain('数据不足')
     const sortOptions = wrapper
       .findAll('[data-testid="analysis-sort"] option')
       .map((node) => node.attributes('value'))
@@ -881,7 +882,7 @@ describe('QCOverviewView', () => {
     expect(syncAdminWrapper.get('[data-testid="data-health"]').text()).toContain('技术异常')
     expect(syncAdminWrapper.find('[data-testid="qc-execution-failures"]').exists()).toBe(true)
     expect(syncAdminWrapper.get('.qc-home-progress').text()).toContain('部分失败2')
-    expect(syncAdminWrapper.get('[data-testid="defect-analysis-chart"]').text()).toContain('待核实')
+    expect(syncAdminWrapper.get('[data-testid="defect-analysis-chart"]').text()).toContain('数据不足')
     syncAdminWrapper.unmount()
   })
 

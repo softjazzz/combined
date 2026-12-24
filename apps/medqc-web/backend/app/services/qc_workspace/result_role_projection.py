@@ -6,7 +6,11 @@ from collections.abc import Mapping
 from typing import Any, Optional
 
 from ...core.roles import effective_roles
-from ..luxian_0609.customer_renderer import project_saved_item_for_role
+from ..luxian_0609.customer_renderer import (
+    ensure_seven_state_fields,
+    project_saved_item_for_role,
+    summarize_seven_state_counts,
+)
 
 _DEMO_FULL_RESULT_ROLES = frozenset({"sync_admin", "super_admin", "developer"})
 _CONFIRMED_ISSUES_FULL_RESULT_ROLES = frozenset(
@@ -143,10 +147,18 @@ def _project_rows(container: dict, key: str, restricted: bool) -> None:
         if restricted and not _confirmed(row):
             continue
         item = project_saved_item_for_role(row, role="doctor" if restricted else "admin")
-        if restricted:
+        if isinstance(item, dict) and restricted:
             _strip_diagnostics(item)
             for private_key in _RESTRICTED_ITEM_PRIVATE_KEYS:
                 item.pop(private_key, None)
+            if "data_gap_subcode" in item:
+                item["data_gap_subcode"] = None
+            if any(k in item for k in ("business_status_code", "business_status", "business_status_label", "business_reason_summary", "business_dimension")):
+                item["business_status_code"] = "S02"
+                item["business_status"] = "non_compliant"
+                item["business_status_label"] = "不合规"
+                item["business_reason_summary"] = "不合规"
+                item["business_dimension"] = "clinical"
         projected.append(item)
     container[key] = projected
 
@@ -165,6 +177,10 @@ def _strip_diagnostics(container: dict) -> None:
         if isinstance(counts, dict):
             count = counts.get("non_compliant")
             container[key] = {"non_compliant": count} if type(count) is int and count > 0 else {}
+    seven_counts = container.get("seven_state_counts")
+    if isinstance(seven_counts, dict):
+        s02_count = seven_counts.get("S02")
+        container["seven_state_counts"] = {"S02": s02_count} if type(s02_count) is int and s02_count > 0 else {}
 
 
 def _project_summary(summary: dict, *, restricted: bool, rows: list | None) -> dict:
@@ -189,6 +205,8 @@ def _project_summary(summary: dict, *, restricted: bool, rows: list | None) -> d
             for key in _STATUS_COUNTS:
                 if key in result:
                     result[key] = {"non_compliant": count} if count else {}
+            if "seven_state_counts" in result:
+                result["seven_state_counts"] = {"S02": count} if count else {}
     _project_rows(result, "history_issue_summaries", restricted)
     if isinstance(result.get("stream_state"), dict):
         stream = dict(result["stream_state"])

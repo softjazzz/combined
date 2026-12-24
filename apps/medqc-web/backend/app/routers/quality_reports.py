@@ -44,6 +44,10 @@ _DEMO_ZERO_KEYS = frozenset(
         "uncertain_record_total",
         "records_with_data_gap",
         "canonical_invalid_or_missing_total",
+        "s04_count",
+        "s05_count",
+        "s06_count",
+        "s07_count",
     }
 )
 _DEMO_DROP_KEYS = frozenset({"reason_code", "source_reason"})
@@ -71,6 +75,12 @@ def _strip_diagnostic_fields(value: Any) -> Any:
         cleaned: dict[str, Any] = {}
         for key, item in value.items():
             if key in _DEMO_DROP_KEYS:
+                continue
+            if key == "seven_state_counts" and isinstance(item, dict):
+                cleaned[key] = {
+                    k: (0 if k in {"S04", "S05", "S06", "S07"} else v)
+                    for k, v in item.items()
+                }
                 continue
             if (
                 key in _DEMO_ZERO_KEYS
@@ -478,6 +488,10 @@ async def export_record_quality(
                         "reason_code",
                         "data_gap",
                         "uncertain",
+                        "数据不足(S04)",
+                        "需人工复核(S05)",
+                        "暂未到评价时点(S06)",
+                        "技术异常(S07)",
                     }
                 ),
                 drop_row=(lambda _row: True) if hide_all_rows else None,
@@ -635,6 +649,10 @@ async def export_frontpage_quality(
                         "reason_code",
                         "data_gap",
                         "uncertain",
+                        "数据不足(S04)",
+                        "需人工复核(S05)",
+                        "暂未到评价时点(S06)",
+                        "技术异常(S07)",
                     }
                 ),
             )

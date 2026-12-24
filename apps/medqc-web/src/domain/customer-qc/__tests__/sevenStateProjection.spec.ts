@@ -28,6 +28,7 @@ import {
 } from '@/views/workstation-v4/semantic-rules/batchRecordReviewModel'
 import BatchRecordReviewPanel from '@/views/workstation-v4/semantic-rules/components/BatchRecordReviewPanel.vue'
 import BatchResultOverview from '@/views/workstation-v4/semantic-rules/components/BatchResultOverview.vue'
+import { buildQcResultDebugText } from '@/views/workstation-v4/customer-sample-validation/qcResultDebugExport'
 import QcRecordReviewPreview from '@/views/workstation-v4/components/qc/QcRecordReviewPreview.vue'
 
 const previewApiMock = vi.hoisted(() => ({
@@ -591,5 +592,181 @@ describe('sevenStateProjection & WP-E UI presentation', () => {
     const banner = preview.get('[data-testid="preview-coverage-banner"]')
     expect(banner.text()).toContain('暂计100分｜暂未评级')
     expect(banner.text()).toContain('1项关键/否决规则未完成评价')
+  })
+
+  it('前后端七态映射完全对齐：S07诊断码、S05冲突failure_kind、D01-D10精确子码与后端权威透传', () => {
+    // 1. 嵌套诊断码触发 S07 技术异常（与后端 _collect_diagnostic_codes 合同一致）
+    const techByDiag = projectSevenState({
+      rule_id: 'LX0609-08-02-02',
+      status: 'data_gap',
+      reason_code: 'source_empty',
+      metadata: {
+        delivery_contract_diagnostics: {
+          validation_codes: ['evidence_grounding_failed'],
+        },
+      },
+    } as never)
+    expect(techByDiag.code).toBe('S07')
+    expect(techByDiag.label).toBe('技术异常')
+    expect(techByDiag.reasonSummary).toBe('技术异常·模型引用证据校验失败')
+    expect(techByDiag.dataGapSubcode).toBeNull()
+
+    // 2. failure_kind 医学冲突触发 S05 需人工复核（含 decision_facts 兜底）
+    const conflictRescue = projectSevenState({
+      rule_id: 'LX0609-04-02-06',
+      status: 'data_gap',
+      reason_code: 'evidence_insufficient',
+      decision_facts: { failure_kind: 'rescue_evidence_conflict' },
+    } as never)
+    expect(conflictRescue.code).toBe('S05')
+    expect(conflictRescue.label).toBe('需人工复核')
+    expect(conflictRescue.reasonSummary).toContain('需人工复核')
+
+    // 3. data_gap_subcode 精确映射（D01..D10 + 规则特例），不再硬编码 D08
+    const subcodeCases: Array<[Parameters<typeof projectSevenState>[0], string]> = [
+      [{ rule_id: 'LX0609-08-01-02', status: 'data_gap', reason_code: 'source_unavailable' }, 'D01'],
+      [{ rule_id: 'LX0609-03-01-01', status: 'data_gap', reason_code: 'source_empty' }, 'D03'],
+      [{ rule_id: 'LX0609-06-01-03', status: 'data_gap', reason_code: 'target_report_missing' }, 'D03'],
+      [{ rule_id: 'LX0609-01-01-01', status: 'data_gap', reason_code: 'document_completion_time_missing' }, 'D05'],
+      [{ rule_id: 'LX0609-02-01-02', status: 'data_gap', reason_code: 'positive_assertion_not_explicit' }, 'D04'],
+      [{ rule_id: 'LX0609-10-01-01', status: 'data_gap', reason_code: 'source_readiness_unproven' }, 'D08'],
+      [{ rule_id: 'LX0609-06-02-01', status: 'data_gap', reason_code: 'report_not_final' }, 'D09'],
+    ]
+    for (const [input, expectedSubcode] of subcodeCases) {
+      const proj = projectSevenState(input)
+      expect(proj.code).toBe('S04')
+      expect(proj.dataGapSubcode).toBe(expectedSubcode)
+      expect(proj.reasonSummary).not.toContain('待核实')
+    }
+
+    // 4. 后端权威七态字段与原始状态一致时完整保留，历史记录缺字段时安全重建
+    const authoritativeFromBackend = projectSevenState({
+      rule_id: 'LX0609-03-01-05',
+      status: 'data_gap',
+      reason_code: 'source_empty',
+      business_status_code: 'S04',
+      business_status: 'insufficient_data',
+      business_status_label: '数据不足',
+      business_reason_summary: '数据不足·经核实未取得会诊记录',
+      business_dimension: 'system_material',
+      data_gap_subcode: 'D03',
+    })
+    expect(authoritativeFromBackend.code).toBe('S04')
+    expect(authoritativeFromBackend.key).toBe('insufficient_data')
+    expect(authoritativeFromBackend.reasonSummary).toBe('数据不足·经核实未取得会诊记录')
+    expect(authoritativeFromBackend.dataGapSubcode).toBe('D03')
+
+    // 历史兼容：无 business_status_* 字段时依据 status + reason_code 重建
+    const historicalCompat = projectSevenState({
+      rule_id: 'LX0609-02-01-01',
+      status: 'data_gap',
+      reason_code: 'document_completion_time_missing',
+    })
+    expect(historicalCompat.code).toBe('S04')
+    expect(historicalCompat.label).toBe('数据不足')
+    expect(historicalCompat.dataGapSubcode).toBe('D05')
+    expect(historicalCompat.reasonSummary).toContain('数据不足')
+    expect(historicalCompat.reasonSummary).not.toContain('待核实')
+  })
+
+  it('R2 一致性保护：拦截 Codex 三项残留 S01 反例、S04/S05/S06 跨态冲突与未知/异常字段，并确保调试导出一致', () => {
+    const staleCompliant = {
+      business_status_code: 'S01',
+      business_status: 'compliant',
+      business_status_label: '合规',
+      business_reason_summary: '合规',
+      business_dimension: 'clinical',
+      data_gap_subcode: null,
+    }
+
+    // 1. Codex 三项独立反例
+    const c1 = projectSevenState({
+      status: 'data_gap',
+      reason_code: 'source_empty',
+      ...staleCompliant,
+    })
+    expect(c1.code).toBe('S04')
+    expect(c1.label).toBe('数据不足')
+    expect(c1.dataGapSubcode).toBe('D08')
+
+    const c2 = projectSevenState({
+      status: 'technical_failure',
+      reason_code: 'model_invalid_output',
+      ...staleCompliant,
+    })
+    expect(c2.code).toBe('S07')
+    expect(c2.label).toBe('技术异常')
+    expect(c2.dataGapSubcode).toBeNull()
+
+    const c3 = projectSevenState({
+      status: 'data_gap',
+      reason_code: 'evaluation_window_not_mature',
+      ...staleCompliant,
+    })
+    expect(c3.code).toBe('S06')
+    expect(c3.label).toBe('暂未到评价时点')
+    expect(c3.dataGapSubcode).toBeNull()
+
+    // 2. S04 / S05 / S06 跨态冲突与 bare technical_failure
+    const staleS04 = {
+      business_status_code: 'S04',
+      business_status: 'insufficient_data',
+      business_status_label: '数据不足',
+      business_reason_summary: '数据不足·受控来源为空',
+      business_dimension: 'system_material',
+      data_gap_subcode: 'D08',
+    }
+    expect(
+      projectSevenState({
+        rule_id: 'LX0609-06-02-01',
+        status: 'data_gap',
+        reason_code: 'evaluation_window_not_mature',
+        ...staleS04,
+      }).code,
+    ).toBe('S06')
+    expect(
+      projectSevenState({
+        rule_id: 'LX0609-08-01-04',
+        status: 'data_gap',
+        reason_code: 'manual_review_required',
+        ...staleS04,
+      }).code,
+    ).toBe('S05')
+    expect(
+      projectSevenState({
+        status: 'technical_failure',
+        reason_code: '',
+        ...staleS04,
+      }).code,
+    ).toBe('S07')
+
+    // 3. 未知状态、空状态与异常类型字段绝不得误显 S01/S02/S03
+    for (const badStatus of ['weird_unknown', '', undefined, 123 as unknown as string]) {
+      const res = projectSevenState({
+        status: badStatus,
+        ...staleCompliant,
+      })
+      expect(['S01', 'S02', 'S03']).not.toContain(res.code)
+      expect(res.code).toBe('S04')
+    }
+
+    // 4. 调试导出同样受一致性保护，不输出残留 S01
+    const debugText = buildQcResultDebugText([
+      {
+        rule_id: 'LX0609-06-02-01',
+        rule_name: '病理报告完整性',
+        status: 'data_gap',
+        reason_code: 'evaluation_window_not_mature',
+        business_status_code: 'S01',
+        business_status: 'compliant',
+        business_status_label: '合规',
+        business_reason_summary: '合规',
+        business_dimension: 'clinical',
+        data_gap_subcode: null,
+      } as unknown as SingleRecordQcResultItem,
+    ])
+    expect(debugText).toContain('业务七态编码：S06')
+    expect(debugText).toContain('业务七态状态：暂未到评价时点')
+    expect(debugText).not.toContain('业务七态编码：S01')
   })
 })

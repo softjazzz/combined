@@ -491,6 +491,8 @@ def query_job_rule_breakdown(
             tbl.c.rule_id,
             tbl.c.rule_name,
             tbl.c.status,
+            tbl.c.reason_code,
+            tbl.c.facts_json,
             tbl.c.tokens_total,
             func.row_number()
             .over(
@@ -511,48 +513,83 @@ def query_job_rule_breakdown(
         .where(and_(*conditions))
         .subquery("ranked_job_eval_items")
     )
-    stmt = (
-        select(
-            ranked.c.rule_id,
-            func.max(ranked.c.rule_name).label("rule_name"),
-            func.count().label("total_count"),
-            func.sum(case((ranked.c.status == "compliant", 1), else_=0)).label("compliant"),
-            func.sum(case((ranked.c.status == "non_compliant", 1), else_=0)).label("non_compliant"),
-            func.sum(case((ranked.c.status == "uncertain", 1), else_=0)).label("uncertain"),
-            func.sum(case((ranked.c.status == "not_applicable", 1), else_=0)).label("not_applicable"),
-            func.sum(case((ranked.c.status == "data_gap", 1), else_=0)).label("data_gap"),
-            func.sum(case((ranked.c.status == "technical_error", 1), else_=0)).label("technical_error"),
-            func.sum(case((ranked.c.status == "not_executed", 1), else_=0)).label("not_executed"),
-            func.sum(ranked.c.tokens_total).label("tokens_total"),
-        )
-        .where(ranked.c.rn == 1)
-        .group_by(ranked.c.rule_id)
-        .order_by(
-            func.sum(case((ranked.c.status == "non_compliant", 1), else_=0)).desc(),
-            ranked.c.rule_id.asc(),
-        )
+    from ..luxian_0609.customer_renderer import (
+        SEVEN_STATE_ORDER,
+        project_seven_state_status,
     )
-    results: List[Dict[str, Any]] = []
-    for r in session.execute(stmt).all():
-        compliant = int(r.compliant or 0)
-        non_compliant = int(r.non_compliant or 0)
-        evaluated = compliant + non_compliant
-        results.append(
+
+    detail_stmt = select(
+        ranked.c.rule_id,
+        ranked.c.rule_name,
+        ranked.c.status,
+        ranked.c.reason_code,
+        ranked.c.facts_json,
+        ranked.c.tokens_total,
+    ).where(ranked.c.rn == 1)
+
+    buckets: Dict[str, Dict[str, Any]] = {}
+    for row in session.execute(detail_stmt).all():
+        rid = str(row.rule_id or "")
+        bucket = buckets.get(rid)
+        if bucket is None:
+            bucket = {
+                "rule_id": rid,
+                "rule_name": row.rule_name or "",
+                "total_count": 0,
+                "compliant": 0,
+                "non_compliant": 0,
+                "uncertain": 0,
+                "not_applicable": 0,
+                "data_gap": 0,
+                "technical_error": 0,
+                "not_executed": 0,
+                "tokens_total": 0,
+                "seven_state_counts": {code: 0 for code in SEVEN_STATE_ORDER},
+            }
+            buckets[rid] = bucket
+        elif (row.rule_name or "") > bucket["rule_name"]:
+            bucket["rule_name"] = row.rule_name or ""
+        bucket["total_count"] += 1
+        st = str(row.status or "")
+        if st in {
+            "compliant",
+            "non_compliant",
+            "uncertain",
+            "not_applicable",
+            "data_gap",
+            "technical_error",
+            "not_executed",
+        }:
+            bucket[st] += 1
+        bucket["tokens_total"] += int(row.tokens_total or 0)
+        facts_obj = row.facts_json
+        if isinstance(facts_obj, str):
+            try:
+                facts_obj = json.loads(facts_obj)
+            except Exception:
+                facts_obj = None
+        seven = project_seven_state_status(
             {
-                "rule_id": r.rule_id,
-                "rule_name": r.rule_name or "",
-                "total_count": int(r.total_count or 0),
-                "compliant": compliant,
-                "non_compliant": non_compliant,
-                "uncertain": int(r.uncertain or 0),
-                "not_applicable": int(r.not_applicable or 0),
-                "data_gap": int(r.data_gap or 0),
-                "technical_error": int(r.technical_error or 0),
-                "not_executed": int(r.not_executed or 0),
-                "tokens_total": int(r.tokens_total or 0),
-                "defect_rate": round(non_compliant / evaluated, 4) if evaluated > 0 else 0.0,
+                "rule_id": rid,
+                "status": st,
+                "reason_code": row.reason_code or "",
+                "customer_display_facts": facts_obj if isinstance(facts_obj, dict) else None,
             }
         )
+        code = seven.get("business_status_code")
+        if code in bucket["seven_state_counts"]:
+            bucket["seven_state_counts"][code] += 1
+
+    results: List[Dict[str, Any]] = []
+    for bucket in sorted(
+        buckets.values(),
+        key=lambda item: (-item["non_compliant"], item["rule_id"]),
+    ):
+        evaluated = bucket["compliant"] + bucket["non_compliant"]
+        bucket["defect_rate"] = (
+            round(bucket["non_compliant"] / evaluated, 4) if evaluated > 0 else 0.0
+        )
+        results.append(bucket)
     return results
 
 
@@ -729,7 +766,10 @@ def query_department_defect_summary(
         select(
             tbl.c.institute_id,
             tbl.c.department,
+            tbl.c.rule_id,
             tbl.c.status,
+            tbl.c.reason_code,
+            tbl.c.facts_json,
             func.row_number()
             .over(
                 partition_by=(
@@ -770,43 +810,75 @@ def query_department_defect_summary(
             ranked.c.department == _safe_str(normalize_department_name(department), max_len=128)
         )
 
-    evaluated_expr = func.sum(
-        case((ranked.c.status.in_(("compliant", "non_compliant")), 1), else_=0)
-    )
-    defect_expr = func.sum(case((ranked.c.status == "non_compliant", 1), else_=0))
-    tech_error_expr = func.sum(case((ranked.c.status == "technical_error", 1), else_=0))
-
-    stmt = (
-        select(
-            ranked.c.institute_id,
-            ranked.c.department,
-            func.count().label("total_items"),
-            evaluated_expr.label("evaluated_items"),
-            defect_expr.label("defect_items"),
-            func.sum(case((ranked.c.status == "data_gap", 1), else_=0)).label("data_gap_items"),
-            tech_error_expr.label("technical_error_items"),
-        )
-        .where(and_(*outer_conditions))
-        .group_by(ranked.c.institute_id, ranked.c.department)
-        .order_by(defect_expr.desc(), ranked.c.institute_id.asc(), ranked.c.department.asc())
+    from ..luxian_0609.customer_renderer import (
+        SEVEN_STATE_ORDER,
+        project_seven_state_status,
     )
 
-    results: List[Dict[str, Any]] = []
-    for r in session.execute(stmt).all():
-        evaluated = int(r.evaluated_items or 0)
-        defects = int(r.defect_items or 0)
-        results.append(
+    detail_stmt = select(
+        ranked.c.institute_id,
+        ranked.c.department,
+        ranked.c.rule_id,
+        ranked.c.status,
+        ranked.c.reason_code,
+        ranked.c.facts_json,
+    ).where(and_(*outer_conditions))
+
+    groups: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for row in session.execute(detail_stmt).all():
+        inst = row.institute_id or ""
+        dept = row.department or ""
+        key = (inst, dept)
+        bucket = groups.get(key)
+        if bucket is None:
+            bucket = {
+                "institute_id": inst,
+                "department": dept,
+                "total_items": 0,
+                "evaluated_items": 0,
+                "defect_items": 0,
+                "data_gap_items": 0,
+                "technical_error_items": 0,
+                "seven_state_counts": {code: 0 for code in SEVEN_STATE_ORDER},
+            }
+            groups[key] = bucket
+        st = str(row.status or "")
+        bucket["total_items"] += 1
+        if st in ("compliant", "non_compliant"):
+            bucket["evaluated_items"] += 1
+        if st == "non_compliant":
+            bucket["defect_items"] += 1
+        if st == "data_gap":
+            bucket["data_gap_items"] += 1
+        if st == "technical_error":
+            bucket["technical_error_items"] += 1
+        facts_obj = row.facts_json
+        if isinstance(facts_obj, str):
+            try:
+                facts_obj = json.loads(facts_obj)
+            except Exception:
+                facts_obj = None
+        seven = project_seven_state_status(
             {
-                "institute_id": r.institute_id or "",
-                "department": r.department or "",
-                "total_items": int(r.total_items or 0),
-                "evaluated_items": evaluated,
-                "defect_items": defects,
-                "data_gap_items": int(r.data_gap_items or 0),
-                "technical_error_items": int(r.technical_error_items or 0),
-                "defect_rate": round(defects / evaluated, 4) if evaluated > 0 else 0.0,
+                "rule_id": row.rule_id or "",
+                "status": st,
+                "reason_code": row.reason_code or "",
+                "customer_display_facts": facts_obj if isinstance(facts_obj, dict) else None,
             }
         )
+        code = seven.get("business_status_code")
+        if code in bucket["seven_state_counts"]:
+            bucket["seven_state_counts"][code] += 1
+
+    results: List[Dict[str, Any]] = []
+    for bucket in sorted(
+        groups.values(),
+        key=lambda item: (-item["defect_items"], item["institute_id"], item["department"]),
+    ):
+        evaluated = bucket["evaluated_items"]
+        defects = bucket["defect_items"]
+        bucket["defect_rate"] = round(defects / evaluated, 4) if evaluated > 0 else 0.0
+        results.append(bucket)
     return results
 
 

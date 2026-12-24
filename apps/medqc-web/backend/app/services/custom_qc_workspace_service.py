@@ -78,6 +78,9 @@ from .luxian_0609_rule_catalog import (
 )
 from .luxian_0609_rule_master import load_luxian_0609_rule_master
 from .luxian_0609.customer_evidence_enrichment import redact_evidence_excerpt, redact_evidence_text
+from .luxian_0609.customer_renderer import (
+    summarize_seven_state_counts as _summarize_seven_state_counts,
+)
 from .luxian_0609_result_export_service import customer_evidence_summary
 from .luxian_0916.execution_integrity import (
     LUXIAN_0916_RULE_IDS,
@@ -775,6 +778,9 @@ def project_customer_safe_result_item(
     model_analysis = _single_record_model_analysis(raw)
     if model_analysis:
         projected["model_analysis"] = model_analysis
+    from .luxian_0609.customer_renderer import ensure_seven_state_fields
+    seven_probe = {**raw, **projected}
+    projected.update(ensure_seven_state_fields(seven_probe))
     return projected
 
 
@@ -847,6 +853,8 @@ def _project_luxian_0609_single_record_items(
             projected_item["qc_point"] = master_entry.qc_point
         if record_ref:
             projected_item["record_ref"] = record_ref
+        from .luxian_0609.customer_renderer import ensure_seven_state_fields
+        projected_item.update(ensure_seven_state_fields(projected_item))
         projected_items.append(projected_item)
     return projected_items
 
@@ -1380,6 +1388,7 @@ def project_customer_safe_batch_job(
         "status_counts": status_counts,
         "status_breakdown": status_counts,
         "display_status_counts": status_counts,
+        "seven_state_counts": _summarize_seven_state_counts(items),
         "uncertain_records": len(
             {
                 _safe_text(item.get("record_ref"))
@@ -2336,9 +2345,12 @@ def _customer_export_rows(
             issues.add(ref)
         status = _safe_text(item.get("status"), "uncertain")
         status_counts[status] = status_counts.get(status, 0) + 1
+        status_label = _safe_text(item.get("business_status_label")) or _map_item_status_label(
+            item.get("status"), item.get("status") == "compliant"
+        )
         rows.append([
             ref, _safe_text(item.get("rule_id")), _safe_text(item.get("rule_name")),
-            _map_item_status_label(item.get("status"), item.get("status") == "compliant"),
+            status_label,
             _safe_text(item.get("reason_code")), _safe_text(item.get("conclusion")),
             _safe_text(item.get("suggestion")),
             customer_evidence_summary(list(item.get("evidence") or []), facts=item.get("customer_display_facts")),
@@ -2349,6 +2361,7 @@ def _customer_export_rows(
         "result_count": len(items),
         "issue_records": len(issues),
         "status_counts": status_counts,
+        "seven_state_counts": _summarize_seven_state_counts(items),
     }
 
 
@@ -2358,8 +2371,8 @@ def _export_customer_safe_workbook(job: Dict[str, Any], *, hmac_key: str) -> Byt
 
 
 def _export_customer_safe_csv(job: Dict[str, Any], *, hmac_key: str) -> StringIO:
-    _items, rows, summary = _customer_export_rows(job, hmac_key=hmac_key)
-    return render_customer_safe_csv(rows=rows, summary=summary)
+    items, rows, summary = _customer_export_rows(job, hmac_key=hmac_key)
+    return render_customer_safe_csv(rows=rows, summary=summary, items=items)
 
 
 def _canonical_customer_export_rows(
@@ -5912,6 +5925,7 @@ class CustomQCWorkspaceService:
                         for item in visible_partial_items:
                             item_status = _safe_text(item.get("status"), "unknown")
                             status_counts[item_status] = status_counts.get(item_status, 0) + 1
+                        from .luxian_0609.customer_renderer import summarize_seven_state_counts
                         projection_result = {
                             "status": "ready" if visible_partial_items else "failed",
                             "completed_at": (
@@ -5921,6 +5935,7 @@ class CustomQCWorkspaceService:
                             ),
                             "total_rule_count": len(visible_partial_items),
                             "status_counts": dict(sorted(status_counts.items())),
+                            "seven_state_counts": summarize_seven_state_counts(visible_partial_items),
                             "non_compliant_rule_ids": _non_compliant_rule_ids(visible_partial_items),
                             "data_origin": "saved_partial_task",
                             "job_id": selected_job_id,
@@ -6126,6 +6141,7 @@ class CustomQCWorkspaceService:
         for item in visible_items:
             status = _safe_text(item.get("status"))
             status_counts[status] = status_counts.get(status, 0) + 1
+        from .luxian_0609.customer_renderer import summarize_seven_state_counts
         if isinstance(completed_at, datetime):
             completed_at_value = completed_at.isoformat()
         else:
@@ -6135,6 +6151,7 @@ class CustomQCWorkspaceService:
             "completed_at": completed_at_value or None,
             "total_rule_count": len(visible_items),
             "status_counts": dict(sorted(status_counts.items())),
+            "seven_state_counts": summarize_seven_state_counts(visible_items),
             "non_compliant_rule_ids": _non_compliant_rule_ids(visible_items),
         }
         if selected_job and rule_set_key == LUXIAN_0609_RULE_SET_KEY:
@@ -7752,8 +7769,8 @@ class CustomQCWorkspaceService:
     def export_batch_job_csv(self, *, job: Dict[str, Any]) -> StringIO:
         if not _is_luxian_0609_export_job(job):
             return legacy_export.csv_report(job)
-        _, rows, summary = self._export_rows(job)
-        return render_customer_safe_csv(rows=rows, summary=summary)
+        items, rows, summary = self._export_rows(job)
+        return render_customer_safe_csv(rows=rows, summary=summary, items=items)
 
     def export_batch_job_html(self, *, job: Dict[str, Any]) -> str:
         if not _is_luxian_0609_export_job(job):

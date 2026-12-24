@@ -193,13 +193,13 @@
                     v-if="!confirmedResultsOnly"
                     scope="col"
                   >
-                    资料待核实
+                    数据不足
                   </th>
                   <th
                     v-if="!confirmedResultsOnly"
                     scope="col"
                   >
-                    待判断
+                    需人工复核
                   </th>
                   <th scope="col">
                     已核对
@@ -279,8 +279,8 @@
                           <small>{{ departmentItem.record_total }} 份病历</small>
                           <strong>
                             <em v-if="departmentItem.non_compliant_count">确定 {{ departmentItem.non_compliant_count }}</em>
-                            <em v-if="!confirmedResultsOnly && departmentItem.data_gap_count">待核实 {{ departmentItem.data_gap_count }}</em>
-                            <em v-if="!confirmedResultsOnly && departmentItem.uncertain_count">待判断 {{ departmentItem.uncertain_count }}</em>
+                            <em v-if="!confirmedResultsOnly && departmentItem.data_gap_count">数据不足 {{ departmentItem.data_gap_count }}</em>
+                            <em v-if="!confirmedResultsOnly && departmentItem.uncertain_count">需人工复核 {{ departmentItem.uncertain_count }}</em>
                             <template
                               v-if="
                                 !departmentItem.non_compliant_count &&
@@ -357,8 +357,8 @@
                   <strong>{{ item.physician }}</strong>
                   <small>
                     <em v-if="item.non_compliant_count">确定 {{ item.non_compliant_count }}</em>
-                    <em v-if="!confirmedResultsOnly && item.data_gap_count">待核实 {{ item.data_gap_count }}</em>
-                    <em v-if="!confirmedResultsOnly && item.uncertain_count">待判断 {{ item.uncertain_count }}</em>
+                    <em v-if="!confirmedResultsOnly && item.data_gap_count">数据不足 {{ item.data_gap_count }}</em>
+                    <em v-if="!confirmedResultsOnly && item.uncertain_count">需人工复核 {{ item.uncertain_count }}</em>
                     <template
                       v-if="
                         !item.non_compliant_count &&
@@ -610,16 +610,30 @@ const statusNavigator = computed(() => {
     ...visibleStatusMeta.value.map((item) => ({ ...item, count: Number(counts.get(item.key) || 0) })),
   ]
 })
-const visibleStatusItems = computed(() =>
-  statusNavigator.value
+const DEMO_HIDDEN_SEVEN_STATES = new Set(['S04', 'S05', 'S06', 'S07'])
+const visibleStatusItems = computed(() => {
+  const sevenDist = payload.value?.seven_state_distribution
+  if (Array.isArray(sevenDist) && sevenDist.length > 0) {
+    const visible = sevenDist
+      .filter((item) => !confirmedResultsOnly.value || !DEMO_HIDDEN_SEVEN_STATES.has(item.code))
+      .filter((item) => Number(item.count || 0) > 0)
+    const total = visible.reduce((acc, item) => acc + Number(item.count || 0), 0)
+    return visible.map((item) => ({
+      key: item.status || item.code,
+      label: item.label || item.code,
+      count: Number(item.count || 0),
+      percent: total ? Math.max((Number(item.count || 0) / total) * 100, 3) : 0,
+    }))
+  }
+  return statusNavigator.value
     .filter((item) => item.key !== 'all' && item.count > 0)
     .map((item) => ({
       ...item,
       percent: totalStatusCount.value
         ? Math.max((item.count / totalStatusCount.value) * 100, 3)
         : 0,
-    })),
-)
+    }))
+})
 const topPhysicians = computed(() => (payload.value?.physician_distribution || []).slice(0, 5))
 const visibleRecordItems = computed(() =>
   (payload.value?.record_page.items || []).filter(
@@ -641,7 +655,7 @@ function statusLabel(status: LuxianQcAnalysisStatus): string {
   if (confirmedResultsOnly.value && DEMO_HIDDEN_STATUSES.has(status)) return '暂未显示'
   return (
     STATUS_META.find((item) => item.key === status)?.label ||
-    (confirmedResultsOnly.value ? '其他状态' : '结果待核实')
+    (confirmedResultsOnly.value ? '其他状态' : '数据不足')
   )
 }
 

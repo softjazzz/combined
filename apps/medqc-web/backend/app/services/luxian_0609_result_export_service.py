@@ -13,16 +13,16 @@ from .qc_workspace.export_service import append_complete_workbook_row
 
 
 _STATUS_LABELS = {
-    "non_compliant": "确定问题",
-    "ai_suggested_non_compliant": "建议复核",
-    "data_gap": "资料待核实",
-    "uncertain": "待判断",
-    "evaluation_unknown": "待判断",
-    "technical_error": "结果校验异常",
+    "non_compliant": "不合规",
+    "ai_suggested_non_compliant": "需人工复核",
+    "data_gap": "数据不足",
+    "uncertain": "需人工复核",
+    "evaluation_unknown": "需人工复核",
+    "technical_error": "技术异常",
     "not_executed": "未执行",
     "not_applicable": "不适用",
     "compliant": "合规",
-    "ai_suggested_compliant": "建议复核",
+    "ai_suggested_compliant": "需人工复核",
 }
 _ATTENTION_STATUSES = {
     "non_compliant",
@@ -126,9 +126,9 @@ def _evidence_text(item: Mapping[str, Any]) -> str:
 
 
 def _item_seven_state(item: Mapping[str, Any]) -> dict[str, Any]:
-    from .luxian_0609.customer_renderer import project_seven_state_status
+    from .luxian_0609.customer_renderer import ensure_seven_state_fields
 
-    return project_seven_state_status(item)
+    return ensure_seven_state_fields(item)
 
 
 def _extract_result_included_rule_ids(
@@ -468,12 +468,18 @@ def _result_summary(result: Mapping[str, Any]) -> tuple[str, Counter[str]]:
     if result.get("execution_status") in {"partial_failed", "failed"}:
         failed_count = max(0, int(result.get("failed_rule_count") or 0))
         return f"本轮未全部完成（{failed_count}项失败）", counts
-    if counts.get("non_compliant", 0):
+    from .luxian_0609.customer_renderer import summarize_seven_state_counts
+    seven = summarize_seven_state_counts(items)
+    if seven.get("S02", 0):
         return "需优先复核", counts
-    if counts.get("data_gap", 0):
-        return "资料待核实", counts
-    if counts.get("uncertain", 0) or counts.get("evaluation_unknown", 0):
-        return "待判断", counts
+    if seven.get("S07", 0):
+        return "存在技术异常", counts
+    if seven.get("S05", 0):
+        return "需人工复核", counts
+    if seven.get("S04", 0):
+        return "存在数据不足", counts
+    if seven.get("S06", 0):
+        return "暂未到评价时点", counts
     return "已完成", counts
 
 

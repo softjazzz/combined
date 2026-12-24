@@ -132,13 +132,13 @@ export function modeBadgeLabel(mode?: RemediationCopyMode | string): string {
   if (mode === 'verify_then_copy') return '需医师核对确认后复制'
   if (mode === 'copy_verified_facts') return '仅复制已核实资料片段'
   if (mode === 'guidance_only') return '仅展示核对指引'
-  if (mode === 'data_gap_verify') return '资料待核实'
+  if (mode === 'data_gap_verify') return '数据不足'
   return ''
 }
 
 const BLOCKED_REASON_LABELS: Record<string, string> = {
   feature_disabled: '质控结果修改建议与一键复制功能当前已关闭。',
-  status_data_gap: '当前状态为资料待核实，请先核实缺失资料，不提供复制补写。',
+  status_data_gap: '当前状态为数据不足，请先核对缺失资料，不提供复制补写。',
   historical_material_snapshot_missing:
     '该历史任务未保留当时的冻结病历资料，为避免误引用后续新增病历，当前仅提供修改指引，暂不提供复制文字。',
   conflicting_facts: '检测到不同文书记录存在时间或事实冲突，请先核对原始文书，暂不提供一键复制。',

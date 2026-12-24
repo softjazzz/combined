@@ -487,7 +487,7 @@ const CONSULTATION_EXECUTION_STATE_PRESENTATION: Record<
     detail: '会诊记录前3天至当天未开立与建议对应的医嘱',
   },
   unknown: {
-    statusLabel: '资料待核实',
+    statusLabel: '数据不足',
     detail: '本条建议的执行情况尚未形成可靠结论',
   },
 }

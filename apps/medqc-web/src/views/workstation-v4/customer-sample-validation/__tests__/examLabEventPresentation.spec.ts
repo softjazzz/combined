@@ -234,17 +234,23 @@ describe('LX0609-06-01-05/LX0609-06-03-04 逐次检查其余分支口径保持�
     })
   })
 
-  it.each(['data_gap', 'evaluation_unknown', 'uncertain', 'technical_error'])(
-    '%s 保持既有 warning / 待核实 文案',
-    (eventStatus) => {
+  it.each([
+    ['data_gap', 'warning', '数据不足', '当前数据不足，暂无法完成分析记录核对'],
+    ['evaluation_unknown', 'warning', '需人工复核', '存在医学或证据歧义，需人工复核分析记录'],
+    ['uncertain', 'warning', '需人工复核', '存在医学或证据歧义，需人工复核分析记录'],
+    ['technical_error', 'danger', '技术异常', '系统执行或校验异常，暂未能完成分析记录核对'],
+  ] as const)(
+    '%s 统一映射至七态文案（%s / %s），不再使用笼统待核实',
+    (eventStatus, expectedTone, expectedLabel, expectedDesc) => {
       const presentation = singleRow(eventStatus, 'negative')
 
       expect(presentation?.events[0]).toMatchObject({
         eventStatus,
-        tone: 'warning',
-        statusLabel: '待核实',
-        description: '当前资料不足，暂无法完成分析记录核对',
+        tone: expectedTone,
+        statusLabel: expectedLabel,
+        description: expectedDesc,
       })
+      expect(presentation?.events[0].statusLabel).not.toContain('待核实')
     },
   )
 })
