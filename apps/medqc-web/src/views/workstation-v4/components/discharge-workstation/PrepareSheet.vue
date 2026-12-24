@@ -297,6 +297,14 @@
       </div>
     </div>
 
+    <div
+      v-if="identityBlockReason && selectedModel"
+      class="prep-med prep-med--err"
+      data-testid="prep-identity-block-alert"
+    >
+      {{ identityBlockReason }}：请先在住院登记或病案首页补全患者身份信息后再调用 AI 模型起草，或选择“直接手工填写”。
+    </div>
+
     <div class="prep-foot">
       <span
         v-if="deadline"
@@ -324,7 +332,7 @@
       <button
         type="button"
         class="prep-btn prep-btn--primary prep-btn--lg"
-        :disabled="busy"
+        :disabled="busy || Boolean(identityBlockReason && selectedModel)"
         data-testid="prep-confirm-generate-btn"
         @click="handleConfirmGenerate"
       >
@@ -362,6 +370,7 @@ const props = withDefaults(
     deadline?: string
     canReview?: boolean
     busy?: boolean
+    identityBlockReason?: string
   }>(),
   {
     coverage: null,
@@ -373,6 +382,7 @@ const props = withDefaults(
     deadline: '',
     canReview: false,
     busy: false,
+    identityBlockReason: '',
   },
 )
 
