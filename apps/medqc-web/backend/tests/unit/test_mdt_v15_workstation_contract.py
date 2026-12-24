@@ -213,15 +213,20 @@ def test_conflicting_specimens_do_not_merge_or_compute_trend():
         )
     res_fwd = build_lab_trends(docs)
     res_rev = build_lab_trends(list(reversed(docs)))
-    assert len(res_fwd["items"]) == 2
-    assert len(res_rev["items"]) == 2
-    for item in res_fwd["items"]:
+    assert len(res_fwd["items"]) == 1
+    assert len(res_rev["items"]) == 1
+    for item in (res_fwd["items"][0], res_rev["items"][0]):
         assert item["specimen"] == "来源冲突（待核）"
-        assert item["point_count"] == 1
+        assert item["specimen_status"] == "conflict"
+        assert item["point_count"] == 2
+        assert item["is_comparable"] is False
+        assert item["comparability_blocked_reason"] == "specimen_conflict"
         assert "%" not in item["numeric_change"]
         assert "->" not in item["numeric_change"]
         assert item["clinical_direction"] == "仅展示原值"
-        assert item["reference_shift"] == "来源冲突（待核）"
+        assert item["reference_shift"] == "待核对（标本冲突）"
+        assert item["latest_comparison"]["is_comparable"] is False
+        assert item["latest_comparison"]["delta"] == ""
         assert item["insert_text"] == ""
     assert {i["numeric_change"] for i in res_fwd["items"]} == {"3.1 mmol/L", "4.8 mmol/L"}
     assert {i["numeric_change"] for i in res_rev["items"]} == {"3.1 mmol/L", "4.8 mmol/L"}
