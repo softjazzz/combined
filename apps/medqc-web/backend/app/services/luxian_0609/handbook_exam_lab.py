@@ -29,7 +29,11 @@ from .exam_order_linkage import (
     scope_coordinates_conflict,
 )
 from .structured_field_conflict import detect_document_structured_conflicts
-from .exam_trigger_absence import has_valid_cancel_datetime, has_valid_order_exec_datetime
+from .exam_trigger_absence import (
+    has_cancel_before_prescribed_conflict,
+    has_valid_cancel_datetime,
+    has_valid_order_exec_datetime,
+)
 from .exam_report_identity import (
     DOCUMENT_STATUS_FIELDS, FINAL_REPORT_STATES, IMAGING_PATTERN,
     clean, conflicting_order_label, imaging_link_conflict, is_formal_audited_report_status,
@@ -322,9 +326,11 @@ def extract_exam_report_fact(ref: str, row: Mapping[str, Any], *, imaging: bool 
     if imaging:
         has_cancel_time = has_valid_cancel_datetime(row)
         has_exec_time = has_valid_order_exec_datetime(row)
+        has_cancel_order_conflict = has_cancel_before_prescribed_conflict(row)
         has_excluded_status = any(s in _EXACT_EXCLUDED_STATUSES for s in all_statuses)
         has_conflict_non_excluded = (
             has_exec_time
+            or has_cancel_order_conflict
             or any(s in _EXACT_NOT_EXCLUDED_GUARD_STATUSES for s in all_statuses)
         )
         excluded = (has_excluded_status or has_cancel_time) and not has_conflict_non_excluded

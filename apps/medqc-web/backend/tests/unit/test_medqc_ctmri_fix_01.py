@@ -2122,3 +2122,298 @@ def test_r3_culture_multistatus_compatibility_restored_to_r1() -> None:
         imaging=False,
     )
     assert fact_cul_cancelled.excluded is True
+
+
+# ---------------------------------------------------------------------------
+# 6. MEDQC-CTMRI-FIX-01-R4：carried_datetime 执行冲突与取消早于开具时间保护永久回归
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("row", "expected_class", "expected_cancelled"),
+    [
+        # 问题 1：carried_datetime 与 performed_datetime 等价冲突保护
+        (
+            {
+                "order_status": "已撤销",
+                "prescribed_datetime": "2026-06-02 10:00:00",
+                "carried_datetime": "2026-06-02 11:00:00",
+            },
+            "conflict",
+            False,
+        ),
+        (
+            {
+                "order_status": "已撤销",
+                "prescribed_datetime": "2026-06-02 10:00:00",
+                "performed_datetime": "2026-06-02 11:00:00",
+            },
+            "conflict",
+            False,
+        ),
+        (
+            {
+                "order_status": "",
+                "prescribed_datetime": "2026-06-02 10:00:00",
+                "carried_datetime": "2026-06-02 11:00:00",
+                "canceled_datetime": "2026-06-02 12:00:00",
+            },
+            "conflict",
+            False,
+        ),
+        # 占位/非法 carried_datetime 不污染合法撤销
+        (
+            {
+                "order_status": "已撤销",
+                "prescribed_datetime": "2026-06-02 10:00:00",
+                "carried_datetime": "无",
+            },
+            "cancelled",
+            True,
+        ),
+        (
+            {
+                "order_status": "已撤销",
+                "prescribed_datetime": "2026-06-02 10:00:00",
+                "carried_datetime": "2026-02-30 10:00:00",
+            },
+            "cancelled",
+            True,
+        ),
+        (
+            {
+                "order_status": "已撤销",
+                "prescribed_datetime": "2026-06-02 10:00:00",
+                "carried_datetime": "1900-01-01 00:00:00",
+            },
+            "cancelled",
+            True,
+        ),
+        # 问题 2：取消时间早于医嘱开具时间 -> conflict
+        (
+            {
+                "order_status": "",
+                "prescribed_datetime": "2026-06-02 10:00:00",
+                "canceled_datetime": "2026-05-01 10:00:00",
+            },
+            "conflict",
+            False,
+        ),
+        (
+            {
+                "order_status": "已撤销",
+                "prescribed_datetime": "2026-06-02 10:00:00",
+                "canceled_datetime": "2026-06-02 09:59:59",
+            },
+            "conflict",
+            False,
+        ),
+        # 精确时区换算：UTC 01:00 = +08:00 09:00 < 10:00+08 -> conflict；UTC 03:00 = +08:00 11:00 > 10:00+08 -> cancelled
+        (
+            {
+                "order_status": "",
+                "prescribed_datetime": "2026-06-02T10:00:00+08:00",
+                "canceled_datetime": "2026-06-02T01:00:00Z",
+            },
+            "conflict",
+            False,
+        ),
+        (
+            {
+                "order_status": "",
+                "prescribed_datetime": "2026-06-02T10:00:00+08:00",
+                "canceled_datetime": "2026-06-02T03:00:00Z",
+            },
+            "cancelled",
+            True,
+        ),
+        # 区分纯日期与日期时间精度（严禁人为补造 00:00:00）
+        (
+            {
+                "order_status": "",
+                "prescribed_datetime": "2026-06-02 10:00:00",
+                "canceled_datetime": "2026-06-02",
+            },
+            "cancelled",
+            True,
+        ),
+        (
+            {
+                "order_status": "",
+                "prescribed_datetime": "2026-06-02 10:00:00",
+                "canceled_datetime": "2026-06-01",
+            },
+            "conflict",
+            False,
+        ),
+        (
+            {
+                "order_status": "",
+                "prescribed_datetime": "2026-06-02",
+                "canceled_datetime": "2026-05-01",
+            },
+            "conflict",
+            False,
+        ),
+        (
+            {
+                "order_status": "",
+                "prescribed_datetime": "2026-06-02",
+                "canceled_datetime": "2026-06-02",
+            },
+            "cancelled",
+            True,
+        ),
+        # 同时间戳、正常开具后撤销、缺失开具时间 -> 均正常支持
+        (
+            {
+                "order_status": "",
+                "prescribed_datetime": "2026-06-02 10:00:00",
+                "canceled_datetime": "2026-06-02 10:00:00",
+            },
+            "cancelled",
+            True,
+        ),
+        (
+            {
+                "order_status": "",
+                "prescribed_datetime": "2026-06-02 10:00:00",
+                "canceled_datetime": "2026-06-02 10:15:00",
+            },
+            "cancelled",
+            True,
+        ),
+        (
+            {
+                "order_status": "",
+                "prescribed_datetime": None,
+                "canceled_datetime": "2026-06-02 10:15:00",
+            },
+            "cancelled",
+            True,
+        ),
+    ],
+)
+def test_r4_carried_datetime_and_cancel_before_prescribed_matrix(
+    row: Mapping[str, Any],
+    expected_class: str,
+    expected_cancelled: bool,
+) -> None:
+    """R4 时间保护矩阵：carried_datetime 执行冲突及取消早于开具时间（含精度与时区）确定性校验。"""
+    assert trigger_absence.classify_exam_order_status(row) == expected_class
+    assert trigger_absence._is_cancelled_order(row) is expected_cancelled
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exam_master_unavailable", [True, False])
+@pytest.mark.parametrize(
+    ("case_id", "extra_order"),
+    [
+        (
+            "CE-R4-01-carried-datetime-conflict",
+            {
+                "order_id": "CT-2",
+                "order_name": "胸部CT平扫",
+                "order_status": "已撤销",
+                "prescribed_datetime": "2026-06-02 10:00:00",
+                "carried_datetime": "2026-06-02 11:00:00",
+            },
+        ),
+        (
+            "CE-R4-01-ctrl-performed-datetime-conflict",
+            {
+                "order_id": "CT-2",
+                "order_name": "胸部CT平扫",
+                "order_status": "已撤销",
+                "prescribed_datetime": "2026-06-02 10:00:00",
+                "performed_datetime": "2026-06-02 11:00:00",
+            },
+        ),
+        (
+            "CE-R4-02-cancel-before-prescribed",
+            {
+                "order_id": "CT-2",
+                "order_name": "胸部CT平扫",
+                "order_status": "",
+                "prescribed_datetime": "2026-06-02 10:00:00",
+                "canceled_datetime": "2026-05-01 10:00:00",
+            },
+        ),
+        (
+            "CE-R4-02-tz-cancel-before-prescribed",
+            {
+                "order_id": "CT-2",
+                "order_name": "胸部CT平扫",
+                "order_status": "",
+                "prescribed_datetime": "2026-06-02T10:00:00+08:00",
+                "canceled_datetime": "2026-06-02T01:00:00Z",
+            },
+        ),
+    ],
+)
+async def test_r4_codex_two_counterexamples_all_five_rules_protected(
+    case_id: str,
+    extra_order: dict[str, Any],
+    exam_master_unavailable: bool,
+) -> None:
+    """Codex R4 两项时间保护反例：无论 exam_master 缺失还是空表，5 条规则均严禁误判 not_applicable，0 次方案 B 调用。"""
+    quote, rows = _r2_scheme_b_base_rows()
+    rows[ORDER_SOURCE] = (*rows[ORDER_SOURCE], extra_order)
+    client = _DispatchLlmClient(_r2_scheme_b_positive_handler(quote))
+    by_rule, _ = await _run_five_rules(
+        rows_by_source=rows,
+        llm_client=client,
+        unavailable_sources=frozenset({"exam_master"}) if exam_master_unavailable else frozenset(),
+        coverage="unknown" if exam_master_unavailable else "complete",
+        visit_id=f"VIS-{case_id}-{'UNAVAIL' if exam_master_unavailable else 'EMPTY'}",
+    )
+    for rid in ALL_FIVE_RULES:
+        assert by_rule[rid]["status"] != "not_applicable", (case_id, rid, by_rule[rid])
+    scheme_b_calls = [c for c in client.calls if _protocol_kind(c["prompt"]) == "scheme_b"]
+    assert len(scheme_b_calls) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case_id", "cancel_order"),
+    [
+        (
+            "normal-cancel-after-prescribed",
+            {
+                "order_id": "CT-OK-1",
+                "order_name": "胸部CT平扫",
+                "order_status": "",
+                "prescribed_datetime": "2026-06-02 10:00:00",
+                "canceled_datetime": "2026-06-02 10:15:00",
+            },
+        ),
+        (
+            "same-day-date-only-cancel",
+            {
+                "order_id": "CT-OK-2",
+                "order_name": "胸部CT平扫",
+                "order_status": "",
+                "prescribed_datetime": "2026-06-02 10:00:00",
+                "canceled_datetime": "2026-06-02",
+            },
+        ),
+    ],
+)
+async def test_r4_valid_cancel_after_prescribed_and_same_day_date_only_still_allows_scheme_b(
+    case_id: str,
+    cancel_order: dict[str, Any],
+) -> None:
+    """正向对照：正常开具后撤销及同日纯日期撤销仍可正常走方案 B 判定不适用（仅 1 次共享 LLM 调用）。"""
+    quote, rows = _r2_scheme_b_base_rows()
+    rows[ORDER_SOURCE] = (*rows[ORDER_SOURCE], cancel_order)
+    client = _DispatchLlmClient(_r2_scheme_b_positive_handler(quote))
+    by_rule, execution = await _run_five_rules(
+        rows_by_source=rows,
+        llm_client=client,
+        visit_id=f"VIS-R4-POS-{case_id}",
+    )
+    for rid in ALL_FIVE_RULES:
+        assert by_rule[rid]["status"] == "not_applicable", (case_id, rid, by_rule[rid])
+        assert by_rule[rid]["reason_code"] == "trigger_absent_complete"
+    assert len(client.calls) == 1
+    assert execution.llm_call_count == 1

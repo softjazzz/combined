@@ -154,7 +154,8 @@ _AFFIRMATIVE_SCOPE_STATES = frozenset({"available", "body_empty"})
 # 确定性结构化状态白名单（严禁对撤销/作废使用子串匹配，防止“未撤销”“未作废”“未执行”被反向误判）。
 _ORDER_STATUS_FIELDS = ("order_status", "status", "exec_status", "perform_status", "execute_status")
 _ORDER_CANCEL_TIME_FIELDS = ("canceled_datetime", "cancel_datetime", "revoke_time", "cancel_time")
-_ORDER_EXEC_TIME_FIELDS = ("performed_datetime", "executed_datetime", "execute_time")
+_ORDER_EXEC_TIME_FIELDS = ("carried_datetime", "carried_time", "performed_datetime", "executed_datetime", "execute_time")
+_ORDER_PRESCRIBED_TIME_FIELDS = ("prescribed_datetime", "order_time", "order_datetime", "start_time")
 _VALID_CANCEL_DATE_SLASH_RE = re.compile(
     r"^(\d{4})/(\d{2})/(\d{2})(?:([ T])(\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?))?$"
 )
@@ -433,23 +434,30 @@ def _norm_status_token(value: Any) -> str:
     return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", str(value or ""))).strip().lower()
 
 
-def is_valid_cancel_datetime(value: Any) -> bool:
-    """严格校验取消/执行时间字段是否为真实合法的日期或日期时间。
+def parse_order_temporal_value(value: Any) -> tuple[datetime | None, date | None]:
+    """严格解析医嘱时间/日期字段，严格区分日期时间精度与纯日期精度（严禁人为补造时分秒）。
 
-    拒绝“无”、空白、占位符（如 - / N/A / null）、非法日历日期（如 2026-02-30）及异常占位年份
-    （如 0000 / 1900 / 1970 / 9999），禁止仅按字符串非空认定为有效取消时间。
+    返回值 ``(parsed_datetime, parsed_date)``：
+    - 合法完整日期时间（显式时区统一换算为医院本地无时区 ``datetime``）：返回 ``(dt, dt.date())``；
+    - 合法纯日期（无时分秒）：返回 ``(None, d)``；
+    - 空值、占位值（如“无”“暂无”“-”“N/A”“null”）、非法日历或异常年份（<1990 或 >2100）：返回 ``(None, None)``。
     """
     if value is None or isinstance(value, bool):
-        return False
+        return None, None
     if isinstance(value, datetime):
-        return _MIN_VALID_CANCEL_YEAR <= value.year <= _MAX_VALID_CANCEL_YEAR
+        parsed_dt = parse_authoritative_datetime(value)
+        if parsed_dt is not None and _MIN_VALID_CANCEL_YEAR <= parsed_dt.year <= _MAX_VALID_CANCEL_YEAR:
+            return parsed_dt, parsed_dt.date()
+        return None, None
     if isinstance(value, date):
-        return _MIN_VALID_CANCEL_YEAR <= value.year <= _MAX_VALID_CANCEL_YEAR
+        if _MIN_VALID_CANCEL_YEAR <= value.year <= _MAX_VALID_CANCEL_YEAR:
+            return None, value
+        return None, None
     if not isinstance(value, str):
-        return False
+        return None, None
     normalized = unicodedata.normalize("NFKC", value).strip()
     if not normalized:
-        return False
+        return None, None
     slash_match = _VALID_CANCEL_DATE_SLASH_RE.fullmatch(normalized)
     if slash_match is not None:
         yyyy, mm, dd, sep, time_part = slash_match.groups()
@@ -458,11 +466,24 @@ def is_valid_cancel_datetime(value: Any) -> bool:
         normalized = f"{normalized}:00"
     parsed_dt = parse_authoritative_datetime(normalized)
     if parsed_dt is not None:
-        return _MIN_VALID_CANCEL_YEAR <= parsed_dt.year <= _MAX_VALID_CANCEL_YEAR
+        if _MIN_VALID_CANCEL_YEAR <= parsed_dt.year <= _MAX_VALID_CANCEL_YEAR:
+            return parsed_dt, parsed_dt.date()
+        return None, None
     parsed_d = parse_authoritative_date(normalized)
     if parsed_d is not None:
-        return _MIN_VALID_CANCEL_YEAR <= parsed_d.year <= _MAX_VALID_CANCEL_YEAR
-    return False
+        if _MIN_VALID_CANCEL_YEAR <= parsed_d.year <= _MAX_VALID_CANCEL_YEAR:
+            return None, parsed_d
+        return None, None
+    return None, None
+
+
+def is_valid_cancel_datetime(value: Any) -> bool:
+    """严格校验取消/执行时间字段是否为真实合法的日期或日期时间。
+
+    拒绝“无”、空白、占位符（如 - / N/A / null）、非法日历日期（如 2026-02-30）及异常占位年份
+    （如 0000 / 1900 / 1970 / 9999），禁止仅按字符串非空认定为有效取消时间。
+    """
+    return parse_order_temporal_value(value)[1] is not None
 
 
 def has_valid_cancel_datetime(row: Mapping[str, Any]) -> bool:
@@ -471,8 +492,41 @@ def has_valid_cancel_datetime(row: Mapping[str, Any]) -> bool:
 
 
 def has_valid_order_exec_datetime(row: Mapping[str, Any]) -> bool:
-    """检查医嘱记录是否包含经合法日期时间解析确认的执行时间（仅用于冲突保护，不作检查完成时间）。"""
+    """检查医嘱记录是否包含经合法日期时间解析确认的执行时间（含 carried_datetime，仅用于冲突保护，严禁作检查完成时间）。"""
     return any(is_valid_cancel_datetime(row.get(field)) for field in _ORDER_EXEC_TIME_FIELDS)
+
+
+def has_cancel_before_prescribed_conflict(row: Mapping[str, Any]) -> bool:
+    """检查有效取消时间是否明显早于有效医嘱开具时间。
+
+    - 双方均为精确日期时间（含显式时区换算后）时按精确时间戳比较：仅 ``cancel_dt < prescribed_dt`` 判冲突（同时间戳不冲突）；
+    - 任一方仅为纯日期时严禁人为补造时分秒，仅按自然日比较：``cancel_date < prescribed_date`` 判冲突（同日不冲突）；
+    - 缺失开具时间或缺失合法取消时间时不构成时序冲突。
+    """
+    cancel_temporals = tuple(
+        parsed
+        for field in _ORDER_CANCEL_TIME_FIELDS
+        if (parsed := parse_order_temporal_value(row.get(field)))[1] is not None
+    )
+    if not cancel_temporals:
+        return False
+    prescribed_temporals = tuple(
+        parsed
+        for field in _ORDER_PRESCRIBED_TIME_FIELDS
+        if (parsed := parse_order_temporal_value(row.get(field)))[1] is not None
+    )
+    if not prescribed_temporals:
+        return False
+    for cancel_dt, cancel_date in cancel_temporals:
+        assert cancel_date is not None
+        for prescribed_dt, prescribed_date in prescribed_temporals:
+            assert prescribed_date is not None
+            if cancel_dt is not None and prescribed_dt is not None:
+                if cancel_dt < prescribed_dt:
+                    return True
+            elif cancel_date < prescribed_date:
+                return True
+    return False
 
 
 def classify_exam_order_status(row: Mapping[str, Any]) -> str:
@@ -485,10 +539,12 @@ def classify_exam_order_status(row: Mapping[str, Any]) -> str:
     - ``"unexecuted"``：明确未执行/待执行/计划/拟行/预约（严禁等同于已撤销）；
     - ``"empty"``：状态字段均为空且无合法取消时间（按有效医嘱处理）；
     - ``"unknown"``：未登记的未知状态值（严禁擅自当已撤销）；
-    - ``"conflict"``：同行多状态列、执行状态/执行时间与取消状态/取消时间相互矛盾（严禁放行方案 B）。
+    - ``"conflict"``：同行多状态列、执行状态/执行时间（含 carried_datetime）与取消事实冲突、或取消时间早于开具时间（严禁放行方案 B）。
     """
     has_cancel_time = has_valid_cancel_datetime(row)
     has_exec_time = has_valid_order_exec_datetime(row)
+    if has_cancel_before_prescribed_conflict(row):
+        return "conflict"
     raw_tokens = tuple(
         tok
         for field in _ORDER_STATUS_FIELDS
