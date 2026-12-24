@@ -122,6 +122,10 @@ const {
   newKey: () => ++questionId,
   sourceUnchanged,
   handleError,
+  expectedBase: () =>
+    props.regeneration
+      ? { materialId: props.regeneration.materialId, revision: props.regeneration.revision }
+      : undefined,
 })
 
 const caseKey = computed(() => {

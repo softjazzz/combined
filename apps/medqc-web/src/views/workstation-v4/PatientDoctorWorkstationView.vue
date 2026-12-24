@@ -57,6 +57,16 @@
         >
           {{ dischargeStatus.refreshing ? '读取中…' : '重新读取资料' }}
         </button>
+        <button
+          v-else-if="activeTab === 'mdt' && identityState === 'ready'"
+          type="button"
+          class="v2-top-btn"
+          :disabled="mdtStatus.refreshing"
+          data-testid="fullscreen-mdt-refresh-btn"
+          @click="mdtRef?.refreshMaterialCoverage?.()"
+        >
+          {{ mdtStatus.refreshing ? '读取中…' : '重新读取资料' }}
+        </button>
       </div>
     </header>
 
@@ -64,6 +74,8 @@
     <WorkstationDocBar
       :active-tab="activeTab"
       :discharge-badge="identityState === 'ready' ? dischargeStatus.badge : null"
+      :show-mdt-tab="mdtStatus.available"
+      :mdt-badge="identityState === 'ready' ? mdtStatus.badge : null"
       :deadline="identityState === 'ready' ? dischargeStatus.deadline : ''"
       :document-count="identityBlocked ? 0 : documents.length"
       @select-tab="handleSelectTab"
@@ -126,6 +138,21 @@
         </div>
 
         <div
+          v-if="mdtMounted && identityState === 'ready'"
+          v-show="activeTab === 'mdt'"
+          class="v2-pane-fill"
+        >
+          <MdtWorkstationTab
+            ref="mdtRef"
+            :key="mdtMountKey"
+            :case-key="mdtCaseKey"
+            :identity="identity"
+            :active="activeTab === 'mdt'"
+            @status-change="handleMdtStatus"
+          />
+        </div>
+
+        <div
           v-if="activeTab === 'ward-round' && identityState === 'ready'"
           class="v2-pane-scroll"
         >
@@ -180,7 +207,7 @@
         </div>
 
         <div
-          v-else-if="activeTab !== 'discharge'"
+          v-else-if="activeTab !== 'discharge' && !(activeTab === 'mdt' && identityState === 'ready')"
           class="v2-invalid-box"
           data-testid="workstation-subtab-waiting"
         >
@@ -219,18 +246,21 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import HospitalLoading from '@/components/qc/HospitalLoading.vue'
 import { loadCurrentMedicalRecord } from '@/services/current-medical-record'
 import type { AuthorizedPatientIdentity } from '@/services/discharge-records'
 import type { PanoramaOpenDocumentPayload } from '@/services/patient-panorama-service'
+import { onClinicalSourceChange } from '@/utils/clinical-source'
 import type { EditableMedicalRecordDocument } from './customer-sample-validation/types'
 import QCRecordCompareWorkbench from './semantic-rules/components/QCRecordCompareWorkbench.vue'
 import DischargeRecordPanel, { type PanelIdentityStatePayload } from './components/DischargeRecordPanel.vue'
 import WardRoundPanel from './components/WardRoundPanel.vue'
 import PatientPanoramaPanel from './components/PatientPanoramaPanel.vue'
 import WorkstationDocBar, { type WorkstationDocTab } from './components/discharge-workstation/WorkstationDocBar.vue'
+import MdtWorkstationTab, { type MdtTabStatusPayload } from './components/mdt-workstation/MdtWorkstationTab.vue'
+import { buildCaseRecordKey } from './utils/caseRecordKey'
 import {
   buildSanitizedWorkstationQuery,
   hasLegacyPatientQueryParams,
@@ -260,6 +290,11 @@ const hasValidIdentity = computed(() =>
 const caseKey = computed(
   () => `${identity.value.institute_id}::${identity.value.patient_id}::${identity.value.visit_id}`,
 )
+const mdtCaseKey = computed(() =>
+  buildCaseRecordKey(identity.value.institute_id, identity.value.patient_id, identity.value.visit_id),
+)
+const clinicalSourceEpoch = ref(0)
+const mdtMountKey = computed(() => `${mdtCaseKey.value}#src:${clinicalSourceEpoch.value}`)
 
 // 唯一权威患者身份状态：仅来源于服务端经三键核权后的响应，绝不读取 URL 中的 name/sex/age/department/admission/discharge
 const identityState = ref<'loading' | 'ready' | 'mismatch' | 'unauthorized' | 'error'>('loading')
@@ -325,21 +360,40 @@ const stayDays = computed(() => {
 
 const initialTab = computed<WorkstationDocTab>(() => {
   const t = queryString('tab')
-  if (t === 'ward-round' || t === 'panorama' || t === 'documents') return t
+  if (t === 'ward-round' || t === 'mdt' || t === 'panorama' || t === 'documents') return t
   return 'discharge'
 })
 
 const activeTab = ref<WorkstationDocTab>(initialTab.value)
+const mdtMounted = ref(initialTab.value === 'mdt')
 const documents = ref<EditableMedicalRecordDocument[]>([])
 const docsLoading = ref(false)
 const dischargeRef = ref<{
   refreshMaterialCoverage?: () => Promise<void>
   bootstrapWorkstation?: () => Promise<void>
 } | null>(null)
+const mdtRef = ref<{ refreshMaterialCoverage?: () => Promise<void> } | null>(null)
 const workbenchRef = ref<{
   focusDocumentById?: (documentId: string, documentType?: string) => Promise<boolean>
 } | null>(null)
 const pendingDoc = ref<PanoramaOpenDocumentPayload | null>(null)
+
+const mdtStatus = reactive<MdtTabStatusPayload>({
+  available: true,
+  badge: null,
+  refreshing: false,
+})
+
+function handleMdtStatus(payload: MdtTabStatusPayload & { caseKey?: string }) {
+  // 丢弃来自上一病例或旧挂载实例的迟到 MDT 状态回报
+  if (payload.caseKey && payload.caseKey !== mdtCaseKey.value) return
+  mdtStatus.available = payload.available
+  mdtStatus.badge = payload.badge
+  mdtStatus.refreshing = payload.refreshing
+  if (!payload.available && activeTab.value === 'mdt') {
+    activeTab.value = 'discharge'
+  }
+}
 
 const dischargeStatus = reactive<{
   badge: { label: string; tone: 'red' | 'green' | 'blue' | 'neutral' } | null
@@ -362,8 +416,26 @@ const modeLabel = computed(() => {
 
 function handleSelectTab(tab: WorkstationDocTab) {
   if (identityBlocked.value) return
+  if (tab === 'mdt') {
+    if (!mdtStatus.available) return
+    mdtMounted.value = true
+  }
   activeTab.value = tab
 }
+
+let offClinicalSource: (() => void) | undefined
+onMounted(() => {
+  offClinicalSource = onClinicalSourceChange(() => {
+    clinicalSourceEpoch.value += 1
+    mdtMounted.value = activeTab.value === 'mdt'
+    mdtStatus.available = true
+    mdtStatus.badge = null
+    mdtStatus.refreshing = false
+  })
+})
+onBeforeUnmount(() => {
+  offClinicalSource?.()
+})
 
 function handleIdentityState(payload: PanelIdentityStatePayload) {
   // 严格按当前 caseKey 隔离，丢弃上一患者的迟到状态回报
@@ -455,6 +527,10 @@ watch(
     dischargeStatus.mode = undefined
     dischargeStatus.refreshing = false
     activeTab.value = initialTab.value
+    mdtMounted.value = initialTab.value === 'mdt'
+    mdtStatus.available = true
+    mdtStatus.badge = null
+    mdtStatus.refreshing = false
     documents.value = []
     pendingDoc.value = null
     if (!hasValidIdentity.value) return

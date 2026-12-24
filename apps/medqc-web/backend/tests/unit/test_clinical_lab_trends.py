@@ -740,3 +740,61 @@ class TestNegationGuardAndModuleConsistency:
         assert lym["reference_shift"] == "持续偏低(L)"
         assert lym["clinical_direction"] == "加重"
 
+    def test_specimen_conflict_is_order_independent_and_isolated(self):
+        """回补 MDT 标本冲突保护：多主表顺序无关，主表与明细冲突时隔离为 来源冲突（待核）。"""
+        master_a = {
+            "document_id": "M1",
+            "document_type": "labtest_master",
+            "raw": {"test_id": "T-100", "specimen": "血清"},
+        }
+        master_b = {
+            "document_id": "M2",
+            "document_type": "labtest_master",
+            "raw": {"test_id": "T-100", "specimen": "尿液"},
+        }
+        detail_no_spec = _wrapped_lab(
+            "D1",
+            "钾",
+            "3.2",
+            unit="mmol/L",
+            specimen="",
+            report_time="2026-03-02 08:00:00",
+            abnormal_indicator="L",
+            extra={"test_id": "T-100"},
+        )
+        # 无论主表顺序 [A, B] 还是 [B, A]，结果必须完全一致且标为来源冲突
+        res_ab = build_lab_trends([master_a, master_b, detail_no_spec])
+        res_ba = build_lab_trends([master_b, master_a, detail_no_spec])
+        assert len(res_ab["items"]) == 1
+        assert res_ab["items"][0]["specimen"] == "来源冲突（待核）"
+        assert res_ba["items"][0]["specimen"] == "来源冲突（待核）"
+
+        # 单一主表（尿液）与明细（血清）不一致，且与正常血清序列不能合并
+        master_urine = {
+            "document_id": "M3",
+            "document_type": "labtest_master",
+            "raw": {"test_id": "T-200", "specimen": "尿液"},
+        }
+        detail_conflict = _wrapped_lab(
+            "D2",
+            "钾",
+            "4.8",
+            unit="mmol/L",
+            specimen="血清",
+            report_time="2026-03-03 08:00:00",
+            abnormal_indicator="N",
+            extra={"test_id": "T-200"},
+        )
+        detail_normal_serum = _wrapped_lab(
+            "D3",
+            "钾",
+            "3.1",
+            unit="mmol/L",
+            specimen="血清",
+            report_time="2026-03-01 08:00:00",
+            abnormal_indicator="L",
+        )
+        res_mix = build_lab_trends([master_urine, detail_conflict, detail_normal_serum])
+        specimens = {item["specimen"] for item in res_mix["items"]}
+        assert specimens == {"血清", "来源冲突（待核）"}
+

@@ -634,3 +634,135 @@
     grid-template-columns: 1fr 1fr;
   }
 }
+
+/* AI 医生工作台 V1.5 临床病历纸嵌入式样式（对齐出院工作台 v2 与 --mq-* Token） */
+.review-page {
+  background: var(--mq-bg-page);
+}
+.review-page--embedded {
+  height: 100%;
+  padding: 0;
+  gap: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--mq-bg-page);
+}
+.embedded-paper-bar {
+  height: 44px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 20px;
+  background: var(--mq-bg-page);
+  border-bottom: 1px solid var(--mq-border);
+}
+.embedded-paper-bar__left,
+.embedded-paper-bar__right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.embedded-save-dot {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--mq-font-12);
+  color: var(--mq-text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.embedded-save-dot::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--mq-success-text);
+  flex-shrink: 0;
+}
+.embedded-save-dot.is-dirty::before {
+  background: var(--mq-warning-text);
+}
+.embedded-save-dot.is-locked::before {
+  background: var(--mq-brand-600);
+}
+.embedded-ver-select {
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--mq-border-strong);
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-bg-surface);
+  color: var(--mq-text-primary);
+  font-size: var(--mq-font-12);
+}
+.embedded-bar-btn {
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--mq-border-strong);
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-bg-surface);
+  color: var(--mq-text-primary);
+  font-size: var(--mq-font-12);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.embedded-bar-btn:hover:not(:disabled) {
+  border-color: var(--mq-brand-200);
+  color: var(--mq-brand-700);
+}
+.embedded-bar-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.embedded-bar-btn--primary {
+  background: var(--mq-brand-600);
+  border-color: var(--mq-brand-600);
+  color: var(--mq-text-inverse);
+}
+.embedded-bar-btn--primary:hover:not(:disabled) {
+  background: var(--mq-brand-700);
+  border-color: var(--mq-brand-700);
+  color: var(--mq-text-inverse);
+}
+.embedded-feedback-strip {
+  padding: 6px 20px;
+  font-size: var(--mq-font-12);
+  color: var(--mq-success-text);
+  background: var(--mq-success-bg);
+  border-bottom: 1px solid var(--mq-border);
+}
+.embedded-feedback-strip strong {
+  color: var(--mq-danger-text);
+}
+.review-layout--embedded {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 312px;
+  gap: 0;
+  align-items: stretch;
+}
+.embedded-desk {
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 24px 48px;
+}
+.standalone-desk {
+  min-width: 0;
+}
+.embedded-paper-notice {
+  max-width: 780px;
+  margin: 0 auto 10px;
+  text-align: center;
+  font-size: var(--mq-font-12);
+  color: var(--mq-text-tertiary);
+}
+@media (max-width: 1360px) {
+  .review-layout--embedded {
+    grid-template-columns: minmax(0, 1fr) 288px;
+  }
+}

@@ -1,6 +1,6 @@
 import type { LocationQuery, LocationQueryRaw, RouteLocationRaw } from 'vue-router'
 
-export type WorkstationRouteTab = 'discharge' | 'ward-round' | 'panorama' | 'documents'
+export type WorkstationRouteTab = 'discharge' | 'ward-round' | 'mdt' | 'panorama' | 'documents'
 
 /** 严禁写入全屏医生工作台 URL 及嵌套返回地址中的患者展示/敏感参数键 */
 export const FORBIDDEN_PATIENT_QUERY_KEYS = new Set<string>([
@@ -119,7 +119,7 @@ export function buildSanitizedWorkstationQuery(query: LocationQuery): LocationQu
   if (instituteId) clean.institute_id = instituteId
   if (patientId) clean.patient_id = patientId
   if (visitId) clean.visit_id = visitId
-  if (tab === 'discharge' || tab === 'ward-round' || tab === 'panorama' || tab === 'documents') {
+  if (tab === 'discharge' || tab === 'ward-round' || tab === 'mdt' || tab === 'panorama' || tab === 'documents') {
     clean.tab = tab
   }
   const safeFrom = sanitizeWorkstationReturnPath(firstQueryValue(query, 'from'))

@@ -98,6 +98,17 @@ export function useMdtReview(props: Input) {
   )
   const serverOpinionText = computed(() => (draft.value?.content_json.mdt_opinion?.text ?? '').trim())
   const opinionDirty = computed(() => opinionText.value.trim() !== serverOpinionText.value)
+  // 未保存离开保护独立于版本冲突状态，避免 409 锁定时因 editable=false 绕过保护而丢失医生本地意见。
+  const hasUnsavedOpinion = computed(() =>
+    Boolean(
+      draft.value?.review_enabled &&
+        !draft.value.history_only &&
+        draft.value.status === 'draft' &&
+        !draft.value.pending_director &&
+        draft.value.permissions.can_edit &&
+        opinionDirty.value,
+    ),
+  )
 
   function syncOpinionFromDraft(
     next?: MdtDraft,
@@ -220,28 +231,33 @@ export function useMdtReview(props: Input) {
     clear()
   })
 
-  async function submit(request: (d: MdtDraft) => Promise<MdtDraft>, forceOpinionSync = false) {
+  async function submit(
+    request: (d: MdtDraft) => Promise<MdtDraft>,
+    forceOpinionSync = false,
+  ): Promise<boolean> {
     const d = draft.value
-    if (!d || d.history_only || busy.value || conflict.value || !current()) return
+    if (!d || d.history_only || busy.value || conflict.value || !current()) return false
     const ticket = generation
     busy.value = true
     error.value = ''
     try {
       const result = await request(d)
-      if (!current(ticket)) return
+      if (!current(ticket)) return false
       if (result.material_id !== d.material_id || !result.review_enabled) {
         clear(denied)
-        return
+        return false
       }
       const preserveLocal = !forceOpinionSync && opinionDirty.value
       draft.value = result
       syncOpinionFromDraft(result, { force: forceOpinionSync, preserveLocal })
       comparison.value = undefined
       close()
+      return true
     } catch (e) {
-      if (!current(ticket) || forbidden(e)) return
+      if (!current(ticket) || forbidden(e)) return false
       if (e instanceof MdtPrepareError && e.status === 409) conflict.value = true
       else error.value = '操作未完成，请核对后重试。'
+      return false
     } finally {
       if (ticket === generation) busy.value = false
     }
@@ -264,8 +280,8 @@ export function useMdtReview(props: Input) {
     )
   }
 
-  function saveOpinion(text = opinionText.value) {
-    if (!editable.value) return undefined
+  function saveOpinion(text = opinionText.value): Promise<boolean> {
+    if (!editable.value) return Promise.resolve(false)
     opinionText.value = text
     return submit(
       (d) =>
@@ -402,6 +418,7 @@ export function useMdtReview(props: Input) {
     input,
     opinionText,
     opinionDirty,
+    hasUnsavedOpinion,
     evidence,
     comparison,
     editable,
