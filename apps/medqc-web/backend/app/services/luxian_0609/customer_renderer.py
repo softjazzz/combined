@@ -2006,6 +2006,11 @@ _RULE_NOT_APPLICABLE_MESSAGES = {
         "现有出院诊断未表明本次属于需要核对后续肿瘤治疗计划的病例。",
         "无需按本质控点处理。",
     ),
+    ("LX0609-08-01-04", "eligibility_not_met"): (
+        "患者主动提前出院且尚未开展抗肿瘤治疗，不适用肿瘤出院治疗计划核对",
+        "患者本人或家属主动要求提前出院，本次住院尚未开展实质性抗肿瘤治疗，且出院记录已写明院外继续诊治建议，按院方口径本条规则不适用。",
+        "无需按本质控点判定缺陷。",
+    ),
     ("LX0609-04-01-01", "eligibility_not_met"): (
         "本次实施的为内镜操作，按院方口径不要求术前小结",
         "纤维支气管镜下活检、内镜下息肉切除等自然腔道内镜操作不属于需书写术前小结的手术。",
@@ -5403,6 +5408,9 @@ def _transfusion_finding(rule_id: str, facts: Mapping[str, Any], kind: str, stat
 def _discharge_finding(rule_id: str, facts: Mapping[str, Any], kind: str, status: str | None) -> str:
     if rule_id == "LX0609-08-01-04" and kind == "malignant_diagnosis_applicability_uncertain":
         return f"已读取诊断，其中{facts.get('uncertain_diagnosis_count')}条的恶性性质尚不明确，暂不能确定本条出院治疗计划质控是否适用。请通过证据定位复核相关诊断。"
+
+    if rule_id == "LX0609-08-01-04" and kind == "malignant_discharge_plan_early_discharge_not_applicable":
+        return "已核对出院记录及相关诊疗资料：患者主动要求提前出院、本次住院尚未开展实质性抗肿瘤治疗，且出院记录已载明院外继续诊治建议，本条肿瘤出院治疗计划规则不适用。"
 
     if rule_id == "LX0609-08-01-04" and kind == "malignant_discharge_plan_check":
         if facts.get("requirement_met") is False:

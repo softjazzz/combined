@@ -365,6 +365,29 @@ def _safe_027(raw: Mapping[str, Any]) -> dict[str, Any] | None:
             return None
         return {"verification_kind": "malignant_diagnosis_applicability_uncertain",
                 "malignancy_state": "unknown", "uncertain_diagnosis_count": count}
+    if raw.get("verification_kind") == "malignant_discharge_plan_early_discharge_not_applicable":
+        if (
+            set(raw)
+            != {
+                "verification_kind",
+                "malignant_diagnosis_present",
+                "early_discharge_confirmed",
+                "antitumor_treatment_performed",
+                "external_continued_care_advised",
+            }
+            or raw.get("malignant_diagnosis_present") is not True
+            or raw.get("early_discharge_confirmed") is not True
+            or raw.get("antitumor_treatment_performed") is not False
+            or raw.get("external_continued_care_advised") is not True
+        ):
+            return None
+        return {
+            "verification_kind": "malignant_discharge_plan_early_discharge_not_applicable",
+            "malignant_diagnosis_present": True,
+            "early_discharge_confirmed": True,
+            "antitumor_treatment_performed": False,
+            "external_continued_care_advised": True,
+        }
     plan_items = raw.get("plan_items")
     required = ("future_plan", "tumor_treatment", "follow_up")
     if (
@@ -430,6 +453,8 @@ def tumor_pathology_customer_fact_status_is_valid(
         # 该事实是**纯展示事实**，不参与判定，故接受 `data_gap` 不放松任何判据。
         # 作用域仅限 `LX0609-08-01-04`，`013`/`019`/`026` 不受影响。
         return normalized_status in {"uncertain", "data_gap"}
+    if normalized_rule_id == "LX0609-08-01-04" and safe_facts.get("verification_kind") == "malignant_discharge_plan_early_discharge_not_applicable":
+        return normalized_status == "not_applicable"
     if normalized_rule_id in {"LX0609-06-02-03", "LX0609-08-01-04"}:
         if (
             normalized_rule_id == "LX0609-06-02-03"

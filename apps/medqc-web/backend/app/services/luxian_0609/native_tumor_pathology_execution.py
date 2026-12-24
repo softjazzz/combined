@@ -414,7 +414,12 @@ def _typed_decision_from_outcome(
     elif outcome.status == "non_compliant":
         dimensions = (*DecisionDimensions.DEFECT, "requirement_violated")
     elif outcome.status == "not_applicable":
-        dimensions = (*DecisionDimensions.NOT_APPLICABLE, "trigger_absent_complete")
+        not_applicable_reason = (
+            "eligibility_not_met"
+            if outcome.rule_id == "LX0609-08-01-04" and outcome.reason_code == "eligibility_not_met"
+            else "trigger_absent_complete"
+        )
+        dimensions = (*DecisionDimensions.NOT_APPLICABLE, not_applicable_reason)
     elif outcome.status == "data_gap":
         # 字段名中带 unavailable 不等于来源未接入。013 已读取到具体病理报告，
         # 只是同一报告缺最终诊断或有效报告时间，必须保留为字段缺口。
@@ -4029,6 +4034,75 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                     emit_outcome(rule_id, "data_gap", "semantic_extraction_unresolved", executor_type="llm", fact_refs=refs)
                     continue
                 missing = plan in {"explicit_no_plan", "not_documented"}
+                if missing:
+                    # 方案 B（LX0609-08-01-04 确认口径）：未见正式肿瘤出院治疗/随访计划时，
+                    # 若存在自动出院/拒绝继续诊疗线索，经共享受控医学语义核验确认全部三项条件且
+                    # 无相反证据及材料缺口，判定 S03 not_applicable（绝不判 compliant）。
+                    from .early_discharge_semantics import (
+                        build_discharge_docs_for_early_semantics,
+                        evaluate_08_01_04_early_discharge_decision,
+                        has_early_discharge_or_refusal_signal,
+                        resolve_shared_early_discharge_semantics,
+                    )
+
+                    assert evidence_snapshot is not None
+                    assert evidence_materials is not None
+                    discharge_doc_pairs = evidence_materials.document_rows(
+                        "discharge_record", snapshot=evidence_snapshot
+                    )
+                    early_docs = build_discharge_docs_for_early_semantics(
+                        discharge_rows=discharge_doc_pairs
+                    )
+                    if has_early_discharge_or_refusal_signal([d["text"] for d in early_docs]):
+                        early_assessment = await resolve_shared_early_discharge_semantics(
+                            snapshot=evidence_snapshot,
+                            materials=evidence_materials,
+                            discharge_docs=early_docs,
+                            llm_client=llm_client,
+                        )
+                        llm_call_count += early_assessment.llm_call_count
+                        prompt_tokens += early_assessment.prompt_tokens
+                        completion_tokens += early_assessment.completion_tokens
+                        total_tokens += early_assessment.total_tokens
+                        api_time += early_assessment.api_time
+                        early_action, early_reason = evaluate_08_01_04_early_discharge_decision(
+                            early_assessment
+                        )
+                        if early_action == "not_applicable":
+                            emit_outcome(
+                                rule_id,
+                                "not_applicable",
+                                early_reason,
+                                executor_type="llm",
+                                display_facts={
+                                    "verification_kind": "malignant_discharge_plan_early_discharge_not_applicable",
+                                    "malignant_diagnosis_present": True,
+                                    "early_discharge_confirmed": True,
+                                    "antitumor_treatment_performed": False,
+                                    "external_continued_care_advised": True,
+                                },
+                                fact_refs=refs,
+                                affirmative_applicability=True,
+                            )
+                            continue
+                        if early_action == "data_gap":
+                            emit_outcome(
+                                rule_id,
+                                "data_gap",
+                                early_reason,
+                                executor_type="llm",
+                                fact_refs=refs,
+                            )
+                            continue
+                        if early_action == "technical_error":
+                            emit_outcome(
+                                rule_id,
+                                "technical_error",
+                                early_reason,
+                                executor_type="llm",
+                                fact_refs=refs,
+                            )
+                            continue
                 outcome = _discharge_plan_outcome(
                     plan in {"treatment", "both"}, plan in {"follow_up", "both"},
                     not missing, discharge.rows if missing else (),
