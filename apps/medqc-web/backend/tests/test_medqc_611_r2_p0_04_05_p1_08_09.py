@@ -940,9 +940,14 @@ async def test_p0_04_15_chunk_failure_truncation_and_ungrounded_fail_closed(fail
 
 @pytest.mark.unit
 def test_p0_05_01_immediate_cancel_no_prep_returns_not_applicable() -> None:
-    """1) 立即撤销且明确未准备 -> ("not_applicable", "trigger_absent_complete")。"""
+    """1) 立即撤销且五类准备来源已验证完整无准备 -> ("not_applicable", "trigger_absent_complete")。"""
     rows = {
         "surgery_record": [],
+        "presurg_discussion": [],
+        "surgery_risk_assessment": [],
+        "surgery_inform_consent": [],
+        "preane_surveil_record": [],
+        "presurg_summary": [],
         "inpat_nondrug_order": [
             {
                 "order_id": "O-1",
@@ -955,8 +960,9 @@ def test_p0_05_01_immediate_cancel_no_prep_returns_not_applicable() -> None:
             }
         ],
     }
-    with material.activate(_cdm_auto_state(rows)):
-        s = _build_session(("LX0609-04-01-01",), rows)
+    verified = list(rows.keys())
+    with material.activate(_cdm_auto_state(rows, verified_sources=verified)):
+        s = _build_session(("LX0609-04-01-01",), rows, verified_sources=verified)
         assert periop_absence.evaluate_cancelled_surgery_04_01_01_state(
             s.snapshot, s.materials
         ) == ("not_applicable", "trigger_absent_complete")
@@ -1129,6 +1135,10 @@ def test_p0_05_06_other_surgery_prep_record_does_not_contaminate_cancelled_surge
     """6) 其他手术存在准备记录（不同 order_id / surgery_id / 术式）：绝不得污染当前已取消手术！"""
     rows = {
         "surgery_record": [],
+        "presurg_discussion": [],
+        "surgery_risk_assessment": [],
+        "preane_surveil_record": [],
+        "presurg_summary": [],
         "surgery_inform_consent": [
             {
                 "document_id": "CONSENT-OTHER",
@@ -1151,8 +1161,9 @@ def test_p0_05_06_other_surgery_prep_record_does_not_contaminate_cancelled_surge
             }
         ],
     }
-    with material.activate(_cdm_auto_state(rows)):
-        s = _build_session(("LX0609-04-01-01",), rows)
+    verified = list(rows.keys())
+    with material.activate(_cdm_auto_state(rows, verified_sources=verified)):
+        s = _build_session(("LX0609-04-01-01",), rows, verified_sources=verified)
         assert periop_absence.evaluate_cancelled_surgery_04_01_01_state(
             s.snapshot, s.materials
         ) == ("not_applicable", "trigger_absent_complete")

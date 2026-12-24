@@ -2849,6 +2849,7 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
     api_time = 0.0
 
     sample_no_pathology = False
+    sample_pathology_truncated = False
     pathology_absence_rules = [
         r for r in ("LX0609-06-02-01", "LX0609-06-02-02", "LX0609-06-02-03") if r in selected
     ]
@@ -2859,6 +2860,9 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
             llm_client=llm_client,
         )
         sample_no_pathology = absence_resolution.confirmed_absent
+        sample_pathology_truncated = (
+            sample_pathology_truncated or absence_resolution.has_truncated_narrative
+        )
         llm_call_count += absence_resolution.llm_call_count
         prompt_tokens += absence_resolution.prompt_tokens
         completion_tokens += absence_resolution.completion_tokens
@@ -2921,6 +2925,12 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
             refs_060201 = outcome.fact_refs
             aff_060201 = False
             if (
+                status_060201 == "data_gap"
+                and reason_060201 == "source_empty"
+                and sample_pathology_truncated
+            ):
+                reason_060201 = "source_truncated"
+            if (
                 status_060201 == "not_applicable"
                 and sample_no_pathology
                 and not refs_060201
@@ -2980,7 +2990,12 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
             pathology_present = master.state == "present" or report.state == "present"
             if not pathology_present:
                 if typed_rule and material_review_active() and not sample_no_pathology and master.state == report.state == "empty":
-                    emit_outcome(rule_id, "data_gap", "source_empty", executor_type="program")
+                    emit_outcome(
+                        rule_id,
+                        "data_gap",
+                        "source_truncated" if sample_pathology_truncated else "source_empty",
+                        executor_type="program",
+                    )
                     continue
                 source_failed = any(
                     material.state in {"unavailable", "error", "truncated"}

@@ -95,6 +95,68 @@ _NARRATIVE_EVIDENCE_TABLES = (
     ("senior_course_record", ("record_content",)),
     ("first_course_record", ("record_content",)),
 )
+_NARRATIVE_TABLE_NAMES = frozenset(name for name, _ in _NARRATIVE_EVIDENCE_TABLES)
+_PATHOLOGY_REQUIRED_SCOPE_TABLES = (
+    "pathology_exam_master",
+    "pathology_exam_report",
+    "inpat_nondrug_order",
+    "discharge_record",
+    "daily_course_record",
+    "senior_course_record",
+    "first_course_record",
+)
+_UNAVAILABLE_SOURCE_STATUSES = frozenset(
+    {"table_missing", "columns_missing", "unavailable", "truncated"}
+)
+_ERROR_SOURCE_STATUSES = frozenset(
+    {"error", "query_error", "permission_denied", "timeout"}
+)
+_UNHEALTHY_SCOPE_COVERAGES = frozenset(
+    {"truncated", "failed", "error", "incomplete", "partial"}
+)
+_UNHEALTHY_VERSION_STATUSES = frozenset(
+    {"conflict", "mismatch", "invalid", "unverified", "error"}
+)
+_UNHEALTHY_MATERIAL_STATES = frozenset(
+    {"held", "version_review", "conflict", "invalid"}
+)
+_UNHEALTHY_PUBLICATION_STATUSES = frozenset(
+    {
+        "failed",
+        "error",
+        "held",
+        "conflict",
+        "truncated",
+        "version_review",
+        "invalid",
+        "timeout",
+        "permission_denied",
+        "unauthorized",
+        "forbidden",
+    }
+)
+_VOID_OR_DELETED_DOCUMENT_STATUSES = frozenset(
+    {
+        "作废",
+        "已作废",
+        "删除",
+        "已删除",
+        "撤回",
+        "已撤回",
+        "撤销",
+        "已撤销",
+        "取消",
+        "已取消",
+        "废稿",
+        "已废除",
+        "void",
+        "voided",
+        "deleted",
+        "revoked",
+        "cancelled",
+        "canceled",
+    }
+)
 _AUTOMATIC_NON_PATHOLOGY_STATUSES = frozenset(
     {
         "confirmed_no_pathology",
@@ -169,6 +231,26 @@ class CandidateSnippet:
 
 
 @dataclass(frozen=True)
+class ExcludedNarrativeDoc:
+    source_table: str
+    document_id: str
+    document_title: str
+    reason: str
+    blocks_absence: bool
+    excerpt_preview: str = ""
+
+
+@dataclass(frozen=True)
+class _PathologyNarrativeAuditResult:
+    raw_narrative_doc_count: int
+    narrative_snippets: tuple[CandidateSnippet, ...]
+    excluded_narrative_docs: tuple[ExcludedNarrativeDoc, ...]
+    integrity_risk_sources: tuple[str, ...]
+    integrity_risk_reasons: tuple[str, ...]
+    has_truncated_narrative: bool
+
+
+@dataclass(frozen=True)
 class _NarrativeSegment:
     doc_index: int
     slot_id: str
@@ -189,11 +271,16 @@ class PathologyTriggerCandidates:
     candidate_snippets: tuple[CandidateSnippet, ...] = ()
     narrative_snippets: tuple[CandidateSnippet, ...] = ()
     is_automatic: bool = False
+    raw_narrative_doc_count: int = 0
+    excluded_narrative_docs: tuple[ExcludedNarrativeDoc, ...] = ()
+    integrity_risk_sources: tuple[str, ...] = ()
+    integrity_risk_reasons: tuple[str, ...] = ()
+    has_truncated_narrative: bool = False
 
     @property
     def fast_path_absent(self) -> bool:
-        # CDM 自动模式（is_automatic）严禁仅凭空病理表零调用快放行，必须经共享 LLM 核验正向非病理诊疗经过。
-        if self.is_automatic:
+        # CDM 自动模式（is_automatic）或存在完整性风险时，严禁零调用快放行。
+        if self.is_automatic or self.integrity_risk_sources or self.has_truncated_narrative:
             return False
         return not self.hard_blocked and not self.candidate_orders and not self.candidate_snippets
 
@@ -219,6 +306,12 @@ class PathologyTriggerAbsenceResolution:
     narrative_quote_verified: bool = False
     from_cache: bool = False
     cache_stored: bool = False
+    hard_blocked: bool = False
+    raw_narrative_doc_count: int = 0
+    excluded_narrative_docs: tuple[ExcludedNarrativeDoc, ...] = ()
+    integrity_risk_sources: tuple[str, ...] = ()
+    integrity_risk_reasons: tuple[str, ...] = ()
+    has_truncated_narrative: bool = False
 
 
 def _clean_text(value: Any) -> str:
@@ -285,11 +378,158 @@ def _normalize_dedup_key(text: str) -> str:
     return re.sub(r"[\s,，。；;：:()（）]+", "", text)
 
 
-def _collect_positive_non_pathology_narratives(
+def _extract_publication_status(raw_pub: Any) -> str:
+    if isinstance(raw_pub, Mapping):
+        return _clean_text(raw_pub.get("status")).lower()
+    return _clean_text(raw_pub).lower()
+
+
+def _row_has_version_or_material_conflict(row: Mapping[str, Any]) -> str:
+    version_status = _clean_text(
+        row.get("version_status") or row.get("source_version_status")
+    ).lower()
+    if version_status in _UNHEALTHY_VERSION_STATUSES or row.get("version_conflict") is True:
+        return "version_conflict"
+    mat_state = _clean_text(row.get("validation_material_state")).lower()
+    if mat_state in _UNHEALTHY_MATERIAL_STATES:
+        return "material_state_conflict"
+    return ""
+
+
+def _row_truncation_or_integrity_issue(
+    row: Mapping[str, Any],
+    fields: Sequence[str],
+) -> tuple[str, bool]:
+    if (
+        row.get("truncated") is True
+        or row.get("is_truncated") is True
+        or row.get("content_truncated") is True
+        or row.get("record_content_truncated") is True
+        or any(row.get(f"{field}_truncated") is True for field in fields)
+    ):
+        return "body_truncated", True
+    if (
+        row.get("content_complete") is False
+        or row.get("record_content_complete") is False
+        or any(row.get(f"{field}_complete") is False for field in fields)
+    ):
+        return "body_scope_unproven", True
+    field_texts = tuple(row.get(field) for field in fields if row.get(field) is not None)
+    issue = document_content_integrity_issue(
+        row,
+        texts=field_texts,
+        uses_full_body=True,
+    )
+    if issue:
+        return issue, True
+    return "", False
+
+
+def _is_explicit_void_or_deleted_document(row: Mapping[str, Any]) -> bool:
+    if _row_has_version_or_material_conflict(row):
+        return False
+    for field in ("document_status", "documentstatus", "status"):
+        val = _clean_text(row.get(field)).lower()
+        if val in _VOID_OR_DELETED_DOCUMENT_STATUSES:
+            return True
+    return False
+
+
+def _scope_integrity_risk_reason(scope: Mapping[str, Any]) -> tuple[str, bool]:
+    status = _clean_text(scope.get("status")).lower()
+    coverage = _clean_text(scope.get("coverage")).lower()
+    if (
+        status in _ERROR_SOURCE_STATUSES
+        or bool(scope.get("query_error"))
+        or bool(scope.get("error"))
+        or scope.get("timeout") is True
+        or scope.get("permission_denied") is True
+    ):
+        return "source_query_error", False
+    if (
+        status == "truncated"
+        or coverage == "truncated"
+        or scope.get("truncated") is True
+        or scope.get("pagination_incomplete") is True
+        or scope.get("has_more") is True
+    ):
+        return "source_truncated", True
+    if status in _UNAVAILABLE_SOURCE_STATUSES or coverage in _UNHEALTHY_SCOPE_COVERAGES:
+        return "source_unavailable", False
+    version_status = _clean_text(
+        scope.get("version_status") or scope.get("source_version_status")
+    ).lower()
+    if version_status in _UNHEALTHY_VERSION_STATUSES or scope.get("version_conflict") is True:
+        return "version_conflict", False
+    mat_state = _clean_text(scope.get("validation_material_state")).lower()
+    if (
+        mat_state in _UNHEALTHY_MATERIAL_STATES
+        or scope.get("known_integrity_gap") is True
+        or scope.get("excluded_or_held_present") is True
+    ):
+        return "source_integrity_gap", False
+    if "publication" in scope and scope.get("publication") is not None:
+        pub = _extract_publication_status(scope.get("publication"))
+        if pub == "truncated":
+            return "source_truncated", True
+        if pub in _UNHEALTHY_PUBLICATION_STATUSES:
+            return "source_publication_unhealthy", False
+    return "", False
+
+
+def _audit_non_pathology_narratives_and_sources(
     tables: Mapping[str, Any],
-) -> tuple[CandidateSnippet, ...]:
-    """完整收集出院记录诊疗经过与全部合法病程正文（不静默丢弃文档、不静默截断后段）。"""
+    *,
+    auto_sources: Mapping[str, Any] | None = None,
+    snapshot: Luxian0609EvidenceSnapshot | None = None,
+    required_scope_tables: Sequence[str] = _PATHOLOGY_REQUIRED_SCOPE_TABLES,
+) -> _PathologyNarrativeAuditResult:
+    """统一审计病理合法叙事来源及必要触发来源的完整性风险，严格区分明确作废稿与截断/版本冲突/读取失败。"""
+    raw_narrative_doc_count = 0
     narratives: list[CandidateSnippet] = []
+    excluded: list[ExcludedNarrativeDoc] = []
+    risk_sources: list[str] = []
+    risk_reasons: list[str] = []
+    has_truncated_narrative = False
+
+    def _add_risk(source: str, reason: str, *, truncated_narrative: bool = False) -> None:
+        nonlocal has_truncated_narrative
+        if source and source not in risk_sources:
+            risk_sources.append(source)
+        if reason and reason not in risk_reasons:
+            risk_reasons.append(reason)
+        if truncated_narrative:
+            has_truncated_narrative = True
+
+    if isinstance(auto_sources, Mapping):
+        for table_name in required_scope_tables:
+            src_scope = auto_sources.get(table_name)
+            if not isinstance(src_scope, Mapping):
+                continue
+            reason, is_trunc = _scope_integrity_risk_reason(src_scope)
+            if reason:
+                _add_risk(
+                    table_name,
+                    reason,
+                    truncated_narrative=is_trunc and table_name in _NARRATIVE_TABLE_NAMES,
+                )
+
+    if snapshot is not None:
+        required_set = set(required_scope_tables)
+        for obs in snapshot.observations:
+            if obs.source_key not in required_set:
+                continue
+            if obs.query_state is QueryStatus.ERROR:
+                _add_risk(obs.source_key, "source_query_error")
+            elif obs.completeness is SourceCompleteness.TRUNCATED:
+                _add_risk(
+                    obs.source_key,
+                    "source_truncated",
+                    truncated_narrative=obs.source_key in _NARRATIVE_TABLE_NAMES,
+                )
+            elif obs.query_state is QueryStatus.UNAVAILABLE:
+                _add_risk(obs.source_key, "source_unavailable")
+
     for table_name, fields in _NARRATIVE_EVIDENCE_TABLES:
         rows = tables.get(table_name) or ()
         if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
@@ -297,20 +537,85 @@ def _collect_positive_non_pathology_narratives(
         for row in rows:
             if not isinstance(row, Mapping):
                 continue
-            if document_validity_issue(row) or document_content_integrity_issue(row):
-                continue
+            raw_narrative_doc_count += 1
+            doc_id = _clean_text(row.get("document_id") or row.get("id"))
+            doc_title = _clean_text(row.get("document_title") or table_name)
             parts: list[str] = []
             for field in fields:
                 txt = _preserve_paragraph_text(row.get(field))
                 if txt and txt not in parts:
                     parts.append(txt)
             combined = "\n".join(parts).strip()
+
+            ver_issue = _row_has_version_or_material_conflict(row)
+            if ver_issue:
+                excluded.append(
+                    ExcludedNarrativeDoc(
+                        source_table=table_name,
+                        document_id=doc_id,
+                        document_title=doc_title,
+                        reason=ver_issue,
+                        blocks_absence=True,
+                        excerpt_preview=combined,
+                    )
+                )
+                _add_risk(table_name, ver_issue)
+                continue
+
+            if _is_explicit_void_or_deleted_document(row):
+                excluded.append(
+                    ExcludedNarrativeDoc(
+                        source_table=table_name,
+                        document_id=doc_id,
+                        document_title=doc_title,
+                        reason="void_or_deleted_document",
+                        blocks_absence=False,
+                        excerpt_preview=combined,
+                    )
+                )
+                continue
+
+            trunc_issue, is_trunc = _row_truncation_or_integrity_issue(row, fields)
+            if trunc_issue:
+                excluded.append(
+                    ExcludedNarrativeDoc(
+                        source_table=table_name,
+                        document_id=doc_id,
+                        document_title=doc_title,
+                        reason=trunc_issue,
+                        blocks_absence=True,
+                        excerpt_preview=combined,
+                    )
+                )
+                _add_risk(table_name, trunc_issue, truncated_narrative=is_trunc)
+                continue
+
+            validity_issue = document_validity_issue(row)
+            if validity_issue:
+                reason = (
+                    "status_title_conflict"
+                    if validity_issue == "status_title_conflict"
+                    else "untrusted_document_status"
+                )
+                excluded.append(
+                    ExcludedNarrativeDoc(
+                        source_table=table_name,
+                        document_id=doc_id,
+                        document_title=doc_title,
+                        reason=reason,
+                        blocks_absence=True,
+                        excerpt_preview=combined,
+                    )
+                )
+                _add_risk(table_name, reason)
+                continue
+
             if not combined:
                 continue
             narratives.append(
                 CandidateSnippet(
                     slot_id=f"N{len(narratives) + 1}",
-                    source_label=_clean_text(row.get("document_title") or table_name),
+                    source_label=doc_title,
                     record_time=_clean_text(
                         row.get("record_time") or row.get("record_datetime") or row.get("discharge_time")
                     ),
@@ -318,11 +623,28 @@ def _collect_positive_non_pathology_narratives(
                     source_table=table_name,
                 )
             )
-    return tuple(narratives)
+
+    return _PathologyNarrativeAuditResult(
+        raw_narrative_doc_count=raw_narrative_doc_count,
+        narrative_snippets=tuple(narratives),
+        excluded_narrative_docs=tuple(excluded),
+        integrity_risk_sources=tuple(risk_sources),
+        integrity_risk_reasons=tuple(risk_reasons),
+        has_truncated_narrative=has_truncated_narrative,
+    )
 
 
-def assess_sample_pathology_trigger_candidates() -> PathologyTriggerCandidates:
-    """检查空病理表与候选医嘱/文书线索；支持登记副本与 CDM 自动模式（均严禁空表直接判 NA，且完整收集正文）。"""
+def _collect_positive_non_pathology_narratives(
+    tables: Mapping[str, Any],
+) -> tuple[CandidateSnippet, ...]:
+    """完整收集出院记录诊疗经过与全部合法病程正文（不静默丢弃文档、不静默截断后段）。"""
+    return _audit_non_pathology_narratives_and_sources(tables).narrative_snippets
+
+
+def assess_sample_pathology_trigger_candidates(
+    snapshot: Luxian0609EvidenceSnapshot | None = None,
+) -> PathologyTriggerCandidates:
+    """检查空病理表与候选医嘱/文书线索；支持登记副本与 CDM 自动模式（均严禁空表直接判 NA，且完整审计截断与版本风险）。"""
     from .. import case_material_snapshot as material
     from ..material_review import (
         material_review_active,
@@ -335,28 +657,60 @@ def assess_sample_pathology_trigger_candidates() -> PathologyTriggerCandidates:
         return PathologyTriggerCandidates(hard_blocked=True)
 
     is_automatic = "automatic_material" in state
-    if not is_automatic and not submitted_sample_has_sources(*_PATHOLOGY_TABLE_KEYS):
-        return PathologyTriggerCandidates(hard_blocked=True)
-
     tables = state.get("tables") or {}
     columns = state.get("columns") or {}
     auto_sources = (state.get("automatic_material") or {}).get("sources") or {}
+
+    narrative_audit = _audit_non_pathology_narratives_and_sources(
+        tables,
+        auto_sources=auto_sources if (is_automatic and isinstance(auto_sources, Mapping)) else None,
+        snapshot=snapshot,
+        required_scope_tables=_PATHOLOGY_REQUIRED_SCOPE_TABLES,
+    )
+    excluded_docs: list[ExcludedNarrativeDoc] = list(narrative_audit.excluded_narrative_docs)
+    risk_sources: list[str] = list(narrative_audit.integrity_risk_sources)
+    risk_reasons: list[str] = list(narrative_audit.integrity_risk_reasons)
+    has_truncated_narrative = narrative_audit.has_truncated_narrative
+
+    def _add_risk(source: str, reason: str, *, truncated: bool = False) -> None:
+        nonlocal has_truncated_narrative
+        if source and source not in risk_sources:
+            risk_sources.append(source)
+        if reason and reason not in risk_reasons:
+            risk_reasons.append(reason)
+        if truncated:
+            has_truncated_narrative = True
+
+    def _blocked(**extra: Any) -> PathologyTriggerCandidates:
+        return PathologyTriggerCandidates(
+            hard_blocked=True,
+            binding=str(state.get("binding") or ""),
+            narrative_snippets=narrative_audit.narrative_snippets,
+            is_automatic=is_automatic,
+            raw_narrative_doc_count=narrative_audit.raw_narrative_doc_count,
+            excluded_narrative_docs=tuple(excluded_docs),
+            integrity_risk_sources=tuple(risk_sources),
+            integrity_risk_reasons=tuple(risk_reasons),
+            has_truncated_narrative=has_truncated_narrative,
+            **extra,
+        )
+
+    if not is_automatic and not submitted_sample_has_sources(*_PATHOLOGY_TABLE_KEYS):
+        return _blocked()
+
     for key in _PATHOLOGY_TABLE_KEYS:
         if tables.get(key):
-            return PathologyTriggerCandidates(hard_blocked=True)
+            return _blocked()
         if not is_automatic:
             if "pathology_id" not in (columns.get(key) or ()):
-                return PathologyTriggerCandidates(hard_blocked=True)
+                return _blocked()
         else:
-            src_scope = auto_sources.get(key)
-            if isinstance(src_scope, Mapping) and src_scope.get("status") in {
-                "table_missing",
-                "columns_missing",
-                "unavailable",
-                "error",
-                "truncated",
-            }:
-                return PathologyTriggerCandidates(hard_blocked=True)
+            src_scope = auto_sources.get(key) if isinstance(auto_sources, Mapping) else None
+            if isinstance(src_scope, Mapping):
+                reason, is_trunc = _scope_integrity_risk_reason(src_scope)
+                if reason:
+                    _add_risk(key, reason, truncated=is_trunc)
+                    return _blocked()
 
     raw_orders = tables.get("inpat_nondrug_order") or ()
     if is_automatic:
@@ -364,7 +718,7 @@ def assess_sample_pathology_trigger_candidates() -> PathologyTriggerCandidates:
     else:
         orders = sample_named_orders()
         if not orders or len(orders) != len(raw_orders):
-            return PathologyTriggerCandidates(hard_blocked=True)
+            return _blocked()
 
     # 任何已路由到病理表或标题含“病理”的候选文书均属确定性硬阻断，不经模型放行。
     validation_docs = (state.get("validation_material") or {}).get("documents") or ()
@@ -372,7 +726,7 @@ def assess_sample_pathology_trigger_candidates() -> PathologyTriggerCandidates:
         if not isinstance(doc, Mapping):
             continue
         if doc.get("target_table") in _PATHOLOGY_TABLE_KEYS or "病理" in str(doc.get("title") or ""):
-            return PathologyTriggerCandidates(hard_blocked=True)
+            return _blocked()
 
     # 1. 结构化快路径筛选有效候选医嘱
     seen_order_keys: set[tuple[str, str, str, str]] = set()
@@ -402,7 +756,7 @@ def assess_sample_pathology_trigger_candidates() -> PathologyTriggerCandidates:
             )
         )
 
-    # 2. 收集文书与源表正文中的疑似病理线索上下文片段（去重）。
+    # 2. 收集文书与源表正文中的疑似病理线索上下文片段（去重），同时审计非叙事合法文书的截断/版本风险。
     seen_snippet_keys: set[str] = set()
     candidate_snippets: list[CandidateSnippet] = []
 
@@ -427,34 +781,116 @@ def assess_sample_pathology_trigger_candidates() -> PathologyTriggerCandidates:
     for doc in validation_docs:
         if not isinstance(doc, Mapping):
             continue
+        source_table = str(doc.get("target_table") or "validation_material")
         content = str(doc.get("content") or "")
+        label = _clean_text(doc.get("title") or source_table or "文书")
+        doc_id = _clean_text(doc.get("document_id") or doc.get("id"))
+        ver_issue = _row_has_version_or_material_conflict(doc)
+        if ver_issue:
+            excluded_docs.append(
+                ExcludedNarrativeDoc(
+                    source_table=source_table,
+                    document_id=doc_id,
+                    document_title=label,
+                    reason=ver_issue,
+                    blocks_absence=True,
+                    excerpt_preview=_preserve_paragraph_text(content),
+                )
+            )
+            _add_risk(source_table, ver_issue)
+            continue
+        if _is_explicit_void_or_deleted_document(doc):
+            continue
+        trunc_issue, is_trunc = _row_truncation_or_integrity_issue(doc, ("content", "record_content"))
+        if trunc_issue:
+            excluded_docs.append(
+                ExcludedNarrativeDoc(
+                    source_table=source_table,
+                    document_id=doc_id,
+                    document_title=label,
+                    reason=trunc_issue,
+                    blocks_absence=True,
+                    excerpt_preview=_preserve_paragraph_text(content),
+                )
+            )
+            _add_risk(source_table, trunc_issue, truncated=is_trunc)
+            continue
         if not content:
             continue
-        label = _clean_text(doc.get("title") or doc.get("target_table") or "文书")
         rtime = _clean_text(doc.get("record_time"))
-        _add_snippets(label, rtime, content, str(doc.get("target_table") or ""))
+        _add_snippets(label, rtime, content, source_table)
 
     for table_name, rows in tables.items():
+        if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
+            continue
+        is_narrative_table = table_name in _NARRATIVE_TABLE_NAMES
         for row in rows or ():
             if not isinstance(row, Mapping):
                 continue
+            label = _clean_text(row.get("document_title") or table_name)
+            doc_id = _clean_text(row.get("document_id") or row.get("id"))
             body = " ".join(
                 part
                 for part in (str(row.get("record_content") or ""), str(row.get("treatment_course") or ""))
                 if part.strip()
             )
+            if not is_narrative_table:
+                ver_issue = _row_has_version_or_material_conflict(row)
+                if ver_issue:
+                    excluded_docs.append(
+                        ExcludedNarrativeDoc(
+                            source_table=str(table_name),
+                            document_id=doc_id,
+                            document_title=label,
+                            reason=ver_issue,
+                            blocks_absence=True,
+                            excerpt_preview=_preserve_paragraph_text(body),
+                        )
+                    )
+                    _add_risk(str(table_name), ver_issue)
+                    continue
+                if _is_explicit_void_or_deleted_document(row):
+                    continue
+                trunc_issue, is_trunc = _row_truncation_or_integrity_issue(
+                    row, ("record_content", "treatment_course")
+                )
+                if trunc_issue:
+                    excluded_docs.append(
+                        ExcludedNarrativeDoc(
+                            source_table=str(table_name),
+                            document_id=doc_id,
+                            document_title=label,
+                            reason=trunc_issue,
+                            blocks_absence=True,
+                            excerpt_preview=_preserve_paragraph_text(body),
+                        )
+                    )
+                    _add_risk(str(table_name), trunc_issue, truncated=is_trunc)
+                    continue
+            elif _is_explicit_void_or_deleted_document(row):
+                # 已作废/删除稿不作为有效反证线索
+                continue
             if not body:
                 continue
-            label = _clean_text(row.get("document_title") or table_name)
             rtime = _clean_text(row.get("record_time") or row.get("record_datetime"))
             _add_snippets(label, rtime, body, str(table_name))
 
+    # R3-01 硬边界：凡合法叙事来源或扫描文书存在截断/正文不完整/版本冲突/读取失败，一律阻断非事件排除！
+    if risk_sources or has_truncated_narrative:
+        return _blocked(
+            candidate_orders=tuple(candidate_orders),
+            candidate_snippets=tuple(candidate_snippets),
+        )
+
     narrative_snippets: tuple[CandidateSnippet, ...] = ()
     if is_automatic:
-        narrative_snippets = _collect_positive_non_pathology_narratives(tables)
+        narrative_snippets = narrative_audit.narrative_snippets
         if not narrative_snippets:
             # 严禁仅凭空病理表判 NA：缺少正向非病理诊疗经过时必须 fail-closed。
-            return PathologyTriggerCandidates(hard_blocked=True)
+            return _blocked(
+                candidate_orders=tuple(candidate_orders),
+                candidate_snippets=tuple(candidate_snippets),
+            )
 
     return PathologyTriggerCandidates(
         hard_blocked=False,
@@ -463,6 +899,11 @@ def assess_sample_pathology_trigger_candidates() -> PathologyTriggerCandidates:
         candidate_snippets=tuple(candidate_snippets),
         narrative_snippets=narrative_snippets,
         is_automatic=is_automatic,
+        raw_narrative_doc_count=narrative_audit.raw_narrative_doc_count,
+        excluded_narrative_docs=tuple(excluded_docs),
+        integrity_risk_sources=tuple(risk_sources),
+        integrity_risk_reasons=tuple(risk_reasons),
+        has_truncated_narrative=has_truncated_narrative,
     )
 
 
@@ -1070,10 +1511,16 @@ def _build_snapshot_cache_key(
                     "status": v.get("status"),
                     "coverage": v.get("coverage"),
                     "can_judge_clinical_absence": v.get("can_judge_clinical_absence"),
+                    "truncated": v.get("truncated"),
+                    "version_status": v.get("version_status") or v.get("source_version_status"),
+                    "publication": _extract_publication_status(v.get("publication")),
                 }
                 for k, v in sorted(auto_sources.items())
                 if isinstance(v, Mapping)
             },
+            "integrity_risk_sources": list(candidates.integrity_risk_sources),
+            "integrity_risk_reasons": list(candidates.integrity_risk_reasons),
+            "has_truncated_narrative": candidates.has_truncated_narrative,
         }
     )
     candidates_fp = _sha256_json(
@@ -1090,6 +1537,11 @@ def _build_snapshot_cache_key(
                 (n.slot_id, n.source_table, n.source_label, n.record_time, n.excerpt)
                 for n in candidates.narrative_snippets
             ],
+            "excluded_narratives": [
+                (e.source_table, e.document_id, e.reason, e.blocks_absence)
+                for e in candidates.excluded_narrative_docs
+            ],
+            "raw_narrative_doc_count": candidates.raw_narrative_doc_count,
         }
     )
     return (
@@ -1154,7 +1606,9 @@ def is_verified_pathology_absence(
     elif any((state.get("tables") or {}).get(key) for key in _PATHOLOGY_TABLE_KEYS):
         return False
 
-    candidates = assess_sample_pathology_trigger_candidates()
+    candidates = assess_sample_pathology_trigger_candidates(snapshot=snapshot)
+    if candidates.hard_blocked or candidates.integrity_risk_sources or candidates.has_truncated_narrative:
+        return False
     cache_key = _build_snapshot_cache_key(
         snapshot=snapshot, state=state, candidates=candidates
     )
@@ -1185,8 +1639,19 @@ async def _execute_pathology_resolution_uncached(
     """执行一次完整的病理触发缺席核验（支持受控分段与早停），返回 ``(resolution, cacheable)``。"""
     candidate_doc_count = len(candidates.narrative_snippets)
     raw_total_chars = sum(len(item.excerpt) for item in candidates.narrative_snippets)
+    audit_meta: dict[str, Any] = {
+        "hard_blocked": candidates.hard_blocked,
+        "raw_narrative_doc_count": candidates.raw_narrative_doc_count,
+        "excluded_narrative_docs": candidates.excluded_narrative_docs,
+        "integrity_risk_sources": candidates.integrity_risk_sources,
+        "integrity_risk_reasons": candidates.integrity_risk_reasons,
+        "has_truncated_narrative": candidates.has_truncated_narrative,
+    }
 
     if candidates.hard_blocked:
+        has_integrity_risk = bool(
+            candidates.integrity_risk_sources or candidates.has_truncated_narrative
+        )
         return (
             PathologyTriggerAbsenceResolution(
                 confirmed_absent=False,
@@ -1194,8 +1659,9 @@ async def _execute_pathology_resolution_uncached(
                 raw_total_chars=raw_total_chars,
                 uncovered_doc_count=candidate_doc_count,
                 uncovered_chars=raw_total_chars,
+                **audit_meta,
             ),
-            True,
+            not has_integrity_risk,
         )
 
     if candidates.fast_path_absent:
@@ -1209,6 +1675,7 @@ async def _execute_pathology_resolution_uncached(
                 chunk_count=0,
                 uncovered_doc_count=0,
                 uncovered_chars=0,
+                **audit_meta,
             ),
             True,
         )
@@ -1622,6 +2089,7 @@ async def _execute_pathology_resolution_uncached(
             narrative_quote=first_verified_quote,
             narrative_source_table=first_verified_table,
             narrative_quote_verified=any_quote_verified,
+            **audit_meta,
         ),
         True,
     )
@@ -1653,7 +2121,15 @@ async def resolve_sample_without_pathology_trigger(
     """空病理表样本的触发缺席解析：支持登记副本与 CDM 自动模式，同冻结快照并发去重共享并上报遥测。"""
     from .. import case_material_snapshot as material
 
-    candidates = assess_sample_pathology_trigger_candidates()
+    candidates = assess_sample_pathology_trigger_candidates(snapshot=snapshot)
+    audit_meta: dict[str, Any] = {
+        "hard_blocked": candidates.hard_blocked,
+        "raw_narrative_doc_count": candidates.raw_narrative_doc_count,
+        "excluded_narrative_docs": candidates.excluded_narrative_docs,
+        "integrity_risk_sources": candidates.integrity_risk_sources,
+        "integrity_risk_reasons": candidates.integrity_risk_reasons,
+        "has_truncated_narrative": candidates.has_truncated_narrative,
+    }
     state = material.current()
     cache_key = (
         _build_snapshot_cache_key(snapshot=snapshot, state=state, candidates=candidates)
@@ -1692,6 +2168,7 @@ async def resolve_sample_without_pathology_trigger(
                 candidates=candidates,
                 llm_client=llm_client,
             )
+            resolution = replace(resolution, **audit_meta)
             record_logical_request(TELEMETRY_DOMAIN)
             if resolution.llm_call_count > 0:
                 record_actual_llm_calls(TELEMETRY_DOMAIN, resolution.llm_call_count)
@@ -1727,7 +2204,7 @@ async def resolve_sample_without_pathology_trigger(
         candidates=candidates,
         llm_client=llm_client,
     )
-    return resolution
+    return replace(resolution, **audit_meta)
 
 
 def collect_pathology_affirmative_refs(

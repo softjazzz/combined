@@ -1030,8 +1030,13 @@ def _typed_003_decision(
     # 新任务按正式手术记录核对结束、记录时间，不借麻醉正文猜测另一台手术。
     verified_non_surgical = False
     if observed and not surgery_rows:
-        from .perioperative_trigger_absence import is_verified_non_surgical_visit
+        from .perioperative_trigger_absence import (
+            assess_perioperative_trigger_candidates,
+            is_verified_non_surgical_visit,
+        )
         if not is_verified_non_surgical_visit(snapshot, materials):
+            if assess_perioperative_trigger_candidates(snapshot=snapshot).has_truncated_narrative:
+                return decision("data_gap", "source_truncated")
             return decision("data_gap", "source_empty")
         verified_non_surgical = True
         observed = False

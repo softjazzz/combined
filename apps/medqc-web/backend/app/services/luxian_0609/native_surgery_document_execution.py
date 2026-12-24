@@ -2832,6 +2832,7 @@ def _typed_terminal_outcome(
                         )
             if not procedures and not anesthetics:
                 from .perioperative_trigger_absence import (
+                    assess_perioperative_trigger_candidates,
                     collect_perioperative_affirmative_refs,
                     is_verified_non_local_anesthesia_absent,
                 )
@@ -2850,6 +2851,8 @@ def _typed_terminal_outcome(
                     ):
                         return _SurgeryDocumentOutcome(rule_id, "data_gap", "source_empty", "program")
                     return _SurgeryDocumentOutcome(rule_id, "not_applicable", "performed_anesthesia_absent", "program")
+                if assess_perioperative_trigger_candidates(snapshot=snapshot).has_truncated_narrative:
+                    return _SurgeryDocumentOutcome(rule_id, "data_gap", "source_truncated", "program")
             from .surgery_applicability import surgery_document_issue_detail
 
             issue, _detail_kind = surgery_document_issue_detail(anesthetics, require_body=True)
@@ -3679,9 +3682,14 @@ async def _typed_029_outcome(
                         ),
                         0, 0, 0, 0, 0.0,
                     )
+        gap_reason = performed_applicability.reason_code
+        if performed_applicability.state == "data_gap" and gap_reason == "source_empty":
+            from .perioperative_trigger_absence import assess_perioperative_trigger_candidates
+            if assess_perioperative_trigger_candidates(snapshot=snapshot).has_truncated_narrative:
+                gap_reason = "source_truncated"
         return (_SurgeryDocumentOutcome(
             "LX0609-04-01-01", performed_applicability.state,
-            performed_applicability.reason_code, "program", fact_refs=order_refs,
+            gap_reason, "program", fact_refs=order_refs,
         ), 0, 0, 0, 0, 0.0)
     if _only_endoscopic_procedures(materials) and (
         endoscopic_refs := _typed_document_refs(

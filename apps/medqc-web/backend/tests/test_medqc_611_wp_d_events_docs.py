@@ -506,9 +506,14 @@ async def test_wp_d_perioperative_cdm_auto_non_surgical_llm_and_conflict_veto() 
 @pytest.mark.unit
 def test_wp_d_08_b_cancelled_surgery_04_01_01_boundaries() -> None:
     """#08 B：医嘱立即撤销未进入准备 -> NA；已进入正式术前准备后取消 -> applicable；阶段不明 -> data_gap；不排同住院已实施手术。"""
-    # 1) 医嘱开具后立即撤销且无正式术前准备 -> not_applicable
+    # 1) 医嘱开具后立即撤销：五类准备来源未验证覆盖时保守返回 data_gap；来源验证完整且无准备时判 not_applicable
     rows_imm = {
         "surgery_record": [],
+        "presurg_discussion": [],
+        "surgery_risk_assessment": [],
+        "surgery_inform_consent": [],
+        "preane_surveil_record": [],
+        "presurg_summary": [],
         "inpat_nondrug_order": [
             {
                 "order_id": "O-CAN-1",
@@ -521,7 +526,16 @@ def test_wp_d_08_b_cancelled_surgery_04_01_01_boundaries() -> None:
         ],
     }
     with material.activate(_cdm_auto_state(rows_imm)):
-        s_imm = _build_session(("LX0609-04-01-01",), rows_imm)
+        s_imm_unv = _build_session(("LX0609-04-01-01",), rows_imm)
+        assert periop_absence.evaluate_cancelled_surgery_04_01_01_state(
+            s_imm_unv.snapshot, s_imm_unv.materials
+        ) == ("data_gap", "source_readiness_unproven")
+    with material.activate(_cdm_auto_state(rows_imm, verified_sources=list(rows_imm.keys()))):
+        s_imm = _build_session(
+            ("LX0609-04-01-01",),
+            rows_imm,
+            verified_sources=list(rows_imm.keys()),
+        )
         assert periop_absence.evaluate_cancelled_surgery_04_01_01_state(
             s_imm.snapshot, s_imm.materials
         ) == ("not_applicable", "trigger_absent_complete")

@@ -129,7 +129,88 @@ _UNAVAILABLE_SOURCE_STATUSES = frozenset(
     {"table_missing", "columns_missing", "unavailable", "truncated"}
 )
 _ERROR_SOURCE_STATUSES = frozenset(
-    {"error", "query_error", "permission_denied"}
+    {"error", "query_error", "permission_denied", "timeout"}
+)
+_UNHEALTHY_SCOPE_COVERAGES = frozenset(
+    {"truncated", "failed", "error", "incomplete", "partial"}
+)
+_UNHEALTHY_VERSION_STATUSES = frozenset(
+    {"conflict", "mismatch", "invalid", "unverified", "error"}
+)
+_UNHEALTHY_MATERIAL_STATES = frozenset(
+    {"held", "version_review", "conflict", "invalid"}
+)
+_UNHEALTHY_PUBLICATION_STATUSES = frozenset(
+    {
+        "failed",
+        "error",
+        "held",
+        "conflict",
+        "truncated",
+        "version_review",
+        "invalid",
+        "timeout",
+        "permission_denied",
+        "unauthorized",
+        "forbidden",
+    }
+)
+_VERIFIED_PUBLICATION_STATUSES = frozenset({"verified", "receipt_verified"})
+_VERIFIED_COVERAGE_STATUSES = frozenset({"complete", "registered_materials_complete"})
+_VOID_OR_DELETED_DOCUMENT_STATUSES = frozenset(
+    {
+        "作废",
+        "已作废",
+        "删除",
+        "已删除",
+        "撤回",
+        "已撤回",
+        "撤销",
+        "已撤销",
+        "取消",
+        "已取消",
+        "废稿",
+        "已废除",
+        "void",
+        "voided",
+        "deleted",
+        "revoked",
+        "cancelled",
+        "canceled",
+    }
+)
+_PERIOP_REQUIRED_SCOPE_TABLES = (
+    "surgery_record",
+    "anesthesia_record",
+    "surgery_safecheck_record",
+    "surgery_application",
+    "surgery_risk_assessment",
+    "inpat_nondrug_order",
+    "discharge_record",
+    "daily_course_record",
+    "senior_course_record",
+    "first_course_record",
+)
+_NARRATIVE_TABLE_NAMES = frozenset(name for name, _ in _NARRATIVE_EVIDENCE_TABLES)
+_CANCEL_REASON_FIELDS = (
+    "cancel_reason",
+    "revoke_reason",
+    "order_remark",
+    "remark",
+    "cancel_note",
+    "stop_reason",
+    "cancellation_reason",
+)
+_EXPLICIT_NO_PREOP_PREP_REASON_RE = re.compile(
+    r"(?:"
+    r"(?:未|尚未|还未|没有|并未)(?:进入|开始|启动|进行|开展|实施|行|做)术前准备"
+    r"|术前准备(?:未开始|尚未开始|未启动|未进行|未开展|未行|未实施)"
+    r"|(?:误开|错开|开错|录入错误|误录|重开|重复开立)[^。；;]{0,12}(?:立即|即时|当即|随即)?(?:撤销|作废|取消|撤回)"
+    r"|(?:立即|即时|当即)(?:撤销|作废|撤回)[^。；;]{0,12}(?:未|尚未|无)[^。；;]{0,8}(?:准备|评估|讨论|签字)"
+    r")"
+)
+_CONTRADICTORY_PREOP_PREP_DONE_RE = re.compile(
+    r"(?:已完成|已进入|已行|已做|已签署)(?:术前准备|术前讨论|术前评估|手术风险评估|手术知情同意|麻醉前访视|术前小结)"
 )
 _CANCELLED_STATUS_MARKERS = frozenset({"取消", "已取消", "撤销", "已撤销", "作废", "已作废", "未执行"})
 _BARE_CONSERVATIVE_ONLY_RE = re.compile(r"^[，,。；;、\s]*(?:予|予以|行|采取|采用|继续)?保守治疗[，,。；;、\s]*$")
@@ -222,6 +303,26 @@ class CandidatePerioperativeDoc:
 
 
 @dataclass(frozen=True)
+class ExcludedNarrativeDoc:
+    source_table: str
+    document_id: str
+    document_title: str
+    reason: str
+    blocks_absence: bool
+    excerpt_preview: str = ""
+
+
+@dataclass(frozen=True)
+class _NarrativeAuditResult:
+    raw_narrative_doc_count: int
+    narrative_docs: tuple[CandidatePerioperativeDoc, ...]
+    excluded_narrative_docs: tuple[ExcludedNarrativeDoc, ...]
+    integrity_risk_sources: tuple[str, ...]
+    integrity_risk_reasons: tuple[str, ...]
+    has_truncated_narrative: bool
+
+
+@dataclass(frozen=True)
 class _NarrativeSegment:
     doc_index: int
     slot_id: str
@@ -244,12 +345,23 @@ class PerioperativeTriggerCandidates:
     is_automatic: bool = False
     has_cancelled_surgery: bool = False
     has_conflict_trigger: bool = False
+    raw_narrative_doc_count: int = 0
+    excluded_narrative_docs: tuple[ExcludedNarrativeDoc, ...] = ()
+    integrity_risk_sources: tuple[str, ...] = ()
+    integrity_risk_reasons: tuple[str, ...] = ()
+    has_truncated_narrative: bool = False
 
     @property
     def fast_path_non_surgical(self) -> bool:
-        # CDM 自动模式（is_automatic）或存在风险评估/取消手术冲突触发器时，严禁零调用快路径，
-        # 必须由共享 LLM 结合出院诊疗经过与病程原文引文综合核验。
-        if self.is_automatic or self.has_conflict_trigger or self.has_cancelled_surgery:
+        # CDM 自动模式（is_automatic）或存在风险评估/取消手术冲突触发器或完整性风险时，严禁零调用快路径，
+        # 必须由共享 LLM 结合出院诊疗经过与病程原文引文综合核验或直接阻断。
+        if (
+            self.is_automatic
+            or self.has_conflict_trigger
+            or self.has_cancelled_surgery
+            or self.integrity_risk_sources
+            or self.has_truncated_narrative
+        ):
             return False
         return (
             not self.hard_blocked
@@ -287,6 +399,12 @@ class PerioperativeTriggerAbsenceResolution:
     narrative_quote_verified: bool = False
     from_cache: bool = False
     cache_stored: bool = False
+    hard_blocked: bool = False
+    raw_narrative_doc_count: int = 0
+    excluded_narrative_docs: tuple[ExcludedNarrativeDoc, ...] = ()
+    integrity_risk_sources: tuple[str, ...] = ()
+    integrity_risk_reasons: tuple[str, ...] = ()
+    has_truncated_narrative: bool = False
 
 
 def _clean_text(value: Any) -> str:
@@ -397,11 +515,163 @@ def _row_is_cancelled(row: Mapping[str, Any]) -> bool:
     return False
 
 
-def _collect_positive_clinical_narratives(
+def _extract_publication_status(raw_pub: Any) -> str:
+    if isinstance(raw_pub, Mapping):
+        return _clean_text(raw_pub.get("status")).lower()
+    return _clean_text(raw_pub).lower()
+
+
+def _row_has_version_or_material_conflict(row: Mapping[str, Any]) -> str:
+    version_status = _clean_text(
+        row.get("version_status") or row.get("source_version_status")
+    ).lower()
+    if version_status in _UNHEALTHY_VERSION_STATUSES or row.get("version_conflict") is True:
+        return "version_conflict"
+    mat_state = _clean_text(row.get("validation_material_state")).lower()
+    if mat_state in _UNHEALTHY_MATERIAL_STATES:
+        return "material_state_conflict"
+    return ""
+
+
+def _row_truncation_or_integrity_issue(
+    row: Mapping[str, Any],
+    fields: Sequence[str],
+) -> tuple[str, bool]:
+    """检测行级内容截断或完整性损坏，返回 ``(reason, is_truncated)``。"""
+    if (
+        row.get("truncated") is True
+        or row.get("is_truncated") is True
+        or row.get("content_truncated") is True
+        or row.get("record_content_truncated") is True
+        or any(row.get(f"{field}_truncated") is True for field in fields)
+    ):
+        return "body_truncated", True
+    if (
+        row.get("content_complete") is False
+        or row.get("record_content_complete") is False
+        or any(row.get(f"{field}_complete") is False for field in fields)
+    ):
+        return "body_scope_unproven", True
+    field_texts = tuple(row.get(field) for field in fields if row.get(field) is not None)
+    issue = document_content_integrity_issue(
+        row,
+        texts=field_texts,
+        uses_full_body=True,
+    )
+    if issue:
+        return issue, True
+    return "", False
+
+
+def _is_explicit_void_or_deleted_narrative(row: Mapping[str, Any]) -> bool:
+    """区分明确作废/删除/撤回稿与内容截断/版本冲突/不可信状态。"""
+    if _row_has_version_or_material_conflict(row):
+        return False
+    for field in ("document_status", "documentstatus", "status"):
+        val = _clean_text(row.get(field)).lower()
+        if val in _VOID_OR_DELETED_DOCUMENT_STATUSES:
+            return True
+    return False
+
+
+def _scope_integrity_risk_reason(scope: Mapping[str, Any]) -> tuple[str, bool]:
+    """评估来源级范围是否存在读取失败/截断/版本冲突；正常空表或 empty_unconfirmed 返回 ('', False)。"""
+    status = _clean_text(scope.get("status")).lower()
+    coverage = _clean_text(scope.get("coverage")).lower()
+    if (
+        status in _ERROR_SOURCE_STATUSES
+        or bool(scope.get("query_error"))
+        or bool(scope.get("error"))
+        or scope.get("timeout") is True
+        or scope.get("permission_denied") is True
+    ):
+        return "source_query_error", False
+    if (
+        status == "truncated"
+        or coverage == "truncated"
+        or scope.get("truncated") is True
+        or scope.get("pagination_incomplete") is True
+        or scope.get("has_more") is True
+    ):
+        return "source_truncated", True
+    if status in _UNAVAILABLE_SOURCE_STATUSES or coverage in _UNHEALTHY_SCOPE_COVERAGES:
+        return "source_unavailable", False
+    version_status = _clean_text(
+        scope.get("version_status") or scope.get("source_version_status")
+    ).lower()
+    if version_status in _UNHEALTHY_VERSION_STATUSES or scope.get("version_conflict") is True:
+        return "version_conflict", False
+    mat_state = _clean_text(scope.get("validation_material_state")).lower()
+    if (
+        mat_state in _UNHEALTHY_MATERIAL_STATES
+        or scope.get("known_integrity_gap") is True
+        or scope.get("excluded_or_held_present") is True
+    ):
+        return "source_integrity_gap", False
+    if "publication" in scope and scope.get("publication") is not None:
+        pub = _extract_publication_status(scope.get("publication"))
+        if pub == "truncated":
+            return "source_truncated", True
+        if pub in _UNHEALTHY_PUBLICATION_STATUSES:
+            return "source_publication_unhealthy", False
+    return "", False
+
+
+def _audit_clinical_narratives_and_sources(
     tables: Mapping[str, Any],
-) -> tuple[CandidatePerioperativeDoc, ...]:
-    """完整收集出院记录诊疗经过与全部合法病程正文（不静默丢弃文档、不静默截断后段）。"""
+    *,
+    auto_sources: Mapping[str, Any] | None = None,
+    snapshot: Luxian0609EvidenceSnapshot | None = None,
+    required_scope_tables: Sequence[str] = _PERIOP_REQUIRED_SCOPE_TABLES,
+) -> _NarrativeAuditResult:
+    """统一审计合法叙事来源及必要触发来源的完整性风险，严格区分明确作废稿与截断/版本冲突/读取失败。"""
+    raw_narrative_doc_count = 0
     narratives: list[CandidatePerioperativeDoc] = []
+    excluded: list[ExcludedNarrativeDoc] = []
+    risk_sources: list[str] = []
+    risk_reasons: list[str] = []
+    has_truncated_narrative = False
+
+    def _add_risk(source: str, reason: str, *, truncated_narrative: bool = False) -> None:
+        nonlocal has_truncated_narrative
+        if source and source not in risk_sources:
+            risk_sources.append(source)
+        if reason and reason not in risk_reasons:
+            risk_reasons.append(reason)
+        if truncated_narrative:
+            has_truncated_narrative = True
+
+    # 1. 来源级检查（仅检查必要合法来源，无关表缺失绝不阻断）
+    if isinstance(auto_sources, Mapping):
+        for table_name in required_scope_tables:
+            src_scope = auto_sources.get(table_name)
+            if not isinstance(src_scope, Mapping):
+                continue
+            reason, is_trunc = _scope_integrity_risk_reason(src_scope)
+            if reason:
+                _add_risk(
+                    table_name,
+                    reason,
+                    truncated_narrative=is_trunc and table_name in _NARRATIVE_TABLE_NAMES,
+                )
+
+    if snapshot is not None:
+        required_set = set(required_scope_tables)
+        for obs in snapshot.observations:
+            if obs.source_key not in required_set:
+                continue
+            if obs.query_state is QueryStatus.ERROR:
+                _add_risk(obs.source_key, "source_query_error")
+            elif obs.completeness is SourceCompleteness.TRUNCATED:
+                _add_risk(
+                    obs.source_key,
+                    "source_truncated",
+                    truncated_narrative=obs.source_key in _NARRATIVE_TABLE_NAMES,
+                )
+            elif obs.query_state is QueryStatus.UNAVAILABLE:
+                _add_risk(obs.source_key, "source_unavailable")
+
+    # 2. 合法叙事来源行级审计（严禁静默丢弃截断/版本冲突/正文损坏行）
     for table_name, fields in _NARRATIVE_EVIDENCE_TABLES:
         rows = tables.get(table_name) or ()
         if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
@@ -409,25 +679,109 @@ def _collect_positive_clinical_narratives(
         for row in rows:
             if not isinstance(row, Mapping):
                 continue
-            if document_validity_issue(row) or document_content_integrity_issue(row):
-                continue
+            raw_narrative_doc_count += 1
+            doc_id = _clean_text(row.get("document_id") or row.get("id"))
+            doc_title = _clean_text(row.get("document_title") or table_name)
             parts: list[str] = []
             for field in fields:
                 text = _preserve_paragraph_text(row.get(field))
                 if text and text not in parts:
                     parts.append(text)
             combined = "\n".join(parts).strip()
+
+            # 2a) 版本冲突/冻结状态优先阻断（即使同时携带作废状态亦不能静默忽略）
+            ver_issue = _row_has_version_or_material_conflict(row)
+            if ver_issue:
+                excluded.append(
+                    ExcludedNarrativeDoc(
+                        source_table=table_name,
+                        document_id=doc_id,
+                        document_title=doc_title,
+                        reason=ver_issue,
+                        blocks_absence=True,
+                        excerpt_preview=combined,
+                    )
+                )
+                _add_risk(table_name, ver_issue)
+                continue
+
+            # 2b) 明确作废/删除/撤回稿（无版本冲突）安全排除，不阻断正常非事件判断
+            if _is_explicit_void_or_deleted_narrative(row):
+                excluded.append(
+                    ExcludedNarrativeDoc(
+                        source_table=table_name,
+                        document_id=doc_id,
+                        document_title=doc_title,
+                        reason="void_or_deleted_document",
+                        blocks_absence=False,
+                        excerpt_preview=combined,
+                    )
+                )
+                continue
+
+            # 2c) 内容截断/正文不完整：保留可见正文与风险信息，严禁静默过滤后拿剩余文书判非事件
+            trunc_issue, is_trunc = _row_truncation_or_integrity_issue(row, fields)
+            if trunc_issue:
+                excluded.append(
+                    ExcludedNarrativeDoc(
+                        source_table=table_name,
+                        document_id=doc_id,
+                        document_title=doc_title,
+                        reason=trunc_issue,
+                        blocks_absence=True,
+                        excerpt_preview=combined,
+                    )
+                )
+                _add_risk(table_name, trunc_issue, truncated_narrative=is_trunc)
+                continue
+
+            # 2d) 其余文书有效性问题（如状态-标题冲突、草稿/暂存等未定稿）：不可静默忽略
+            validity_issue = document_validity_issue(row)
+            if validity_issue:
+                reason = (
+                    "status_title_conflict"
+                    if validity_issue == "status_title_conflict"
+                    else "untrusted_document_status"
+                )
+                excluded.append(
+                    ExcludedNarrativeDoc(
+                        source_table=table_name,
+                        document_id=doc_id,
+                        document_title=doc_title,
+                        reason=reason,
+                        blocks_absence=True,
+                        excerpt_preview=combined,
+                    )
+                )
+                _add_risk(table_name, reason)
+                continue
+
             if not combined:
                 continue
             narratives.append(
                 CandidatePerioperativeDoc(
                     slot_id=f"N{len(narratives) + 1}",
                     source_table=table_name,
-                    document_title=_clean_text(row.get("document_title") or table_name),
+                    document_title=doc_title,
                     excerpt=combined,
                 )
             )
-    return tuple(narratives)
+
+    return _NarrativeAuditResult(
+        raw_narrative_doc_count=raw_narrative_doc_count,
+        narrative_docs=tuple(narratives),
+        excluded_narrative_docs=tuple(excluded),
+        integrity_risk_sources=tuple(risk_sources),
+        integrity_risk_reasons=tuple(risk_reasons),
+        has_truncated_narrative=has_truncated_narrative,
+    )
+
+
+def _collect_positive_clinical_narratives(
+    tables: Mapping[str, Any],
+) -> tuple[CandidatePerioperativeDoc, ...]:
+    """完整收集出院记录诊疗经过与全部合法病程正文（不静默丢弃文档、不静默截断后段）。"""
+    return _audit_clinical_narratives_and_sources(tables).narrative_docs
 
 
 def _extract_event_keys(row: Mapping[str, Any]) -> dict[str, str]:
@@ -477,7 +831,7 @@ def _check_source_availability_and_read_rows(
     materials: Luxian0609EvidenceMaterialStore | None,
     state: Mapping[str, Any],
 ) -> tuple[tuple[Mapping[str, Any], ...], tuple[str, str] | None]:
-    """严格校验来源可读性与查询异常：严禁把缺表/截断/权限不足/读取异常当作空集合。"""
+    """严格校验来源可读性与查询异常：严禁把缺表/截断/权限不足/版本冲突/读取异常当作空集合。"""
     if snapshot is not None:
         obs = next((item for item in snapshot.observations if item.source_key == source_key), None)
         if obs is not None:
@@ -493,11 +847,19 @@ def _check_source_availability_and_read_rows(
     if isinstance(auto_sources, Mapping):
         src_scope = auto_sources.get(source_key)
         if isinstance(src_scope, Mapping):
-            status = _clean_text(src_scope.get("status")).lower()
-            coverage = _clean_text(src_scope.get("coverage")).lower()
-            if status in _ERROR_SOURCE_STATUSES:
+            risk_reason, _is_trunc = _scope_integrity_risk_reason(src_scope)
+            if risk_reason == "source_query_error":
                 return (), ("data_gap", "source_query_error")
-            if status in _UNAVAILABLE_SOURCE_STATUSES or coverage == "truncated":
+            if risk_reason:
+                return (), ("data_gap", "source_unavailable")
+
+    if materials is not None and hasattr(materials, "scope") and materials.has_source(source_key):
+        mat_scope = materials.scope(source_key)
+        if isinstance(mat_scope, Mapping):
+            risk_reason, _is_trunc = _scope_integrity_risk_reason(mat_scope)
+            if risk_reason == "source_query_error":
+                return (), ("data_gap", "source_query_error")
+            if risk_reason:
                 return (), ("data_gap", "source_unavailable")
 
     rows: list[Mapping[str, Any]] = []
@@ -522,6 +884,197 @@ def _check_source_availability_and_read_rows(
             rows.extend(r for r in table_rows if isinstance(r, Mapping))
 
     return tuple(rows), None
+
+
+def _row_has_affirmative_no_preop_prep_evidence(row: Mapping[str, Any]) -> bool:
+    """检查单条取消记录是否具备明确可靠的正向“未进入术前准备”结构化/取消原因证据（严禁任何时间阈值）。"""
+    if (
+        row.get("preop_prep_completed") is True
+        or _clean_text(row.get("cancel_stage")).lower() == "after_preop_prep"
+        or row.get("preop_preparation_started") is True
+        or row.get("entered_preop_preparation") is True
+    ):
+        return False
+
+    if (
+        row.get("preop_preparation_started") is False
+        or row.get("entered_preop_preparation") is False
+        or row.get("immediate_revoke_before_prep") is True
+        or _clean_text(row.get("cancel_stage")).lower()
+        in {"before_preop_prep", "immediate_revoke_before_prep"}
+        or _clean_text(row.get("preop_prep_status")).lower()
+        in {"not_started", "none", "absent"}
+    ):
+        return True
+
+    for field in _CANCEL_REASON_FIELDS:
+        text = _clean_text(row.get(field))
+        if not text:
+            continue
+        if _CONTRADICTORY_PREOP_PREP_DONE_RE.search(text):
+            return False
+        if _EXPLICIT_NO_PREOP_PREP_REASON_RE.search(text):
+            return True
+    return False
+
+
+def _all_cancelled_orders_have_affirmative_no_prep_evidence(
+    cancelled_orders: Sequence[Mapping[str, Any]],
+    app_rows: Sequence[Mapping[str, Any]],
+) -> bool:
+    """条件 A：每条已取消手术医嘱本身或其同事件已取消手术申请均携带可靠正向未准备依据。"""
+    if not cancelled_orders:
+        return False
+    for order in cancelled_orders:
+        if _row_has_affirmative_no_preop_prep_evidence(order):
+            continue
+        order_keys = _extract_event_keys(order)
+        order_name = _extract_row_surgery_name(order)
+        matched_app_affirmed = False
+        for app_row in app_rows:
+            if not _row_is_cancelled(app_row):
+                continue
+            if _row_has_version_or_material_conflict(app_row):
+                return False
+            app_keys = _extract_event_keys(app_row)
+            shared = set(order_keys) & set(app_keys)
+            is_same_event = False
+            if shared and all(order_keys[f] == app_keys[f] for f in shared):
+                is_same_event = True
+            elif not shared and order_name:
+                app_name = _extract_row_surgery_name(app_row)
+                if app_name and _surgery_names_match(order_name, app_name):
+                    is_same_event = True
+            if is_same_event and _row_has_affirmative_no_preop_prep_evidence(app_row):
+                matched_app_affirmed = True
+                break
+        if not matched_app_affirmed:
+            return False
+    return True
+
+
+def _cdm_scope_verified_complete_for_table(
+    scope: Mapping[str, Any] | None,
+    *,
+    table_rows: Sequence[Any] | None = None,
+) -> bool:
+    """核验单个 CDM 来源范围具备完整覆盖证明（拒绝 empty_unconfirmed、coverage=unknown、unverified publication、版本冲突）。"""
+    from ..automatic_material_scope import source_scope_can_judge_absence_defect
+
+    if not isinstance(scope, Mapping) or not scope:
+        return False
+    risk_reason, _ = _scope_integrity_risk_reason(scope)
+    if risk_reason:
+        return False
+    if not source_scope_can_judge_absence_defect(scope):
+        return False
+    status = _clean_text(scope.get("status")).lower()
+    if status in {"", "empty_unconfirmed"}:
+        return False
+    coverage = _clean_text(scope.get("coverage")).lower()
+    if coverage not in _VERIFIED_COVERAGE_STATUSES:
+        return False
+    if scope.get("can_judge_clinical_absence") is not True:
+        return False
+    pub = _extract_publication_status(scope.get("publication"))
+    if pub not in _VERIFIED_PUBLICATION_STATUSES:
+        return False
+    if table_rows is not None:
+        expected_statuses = {"available", "rows_present"} if table_rows else {"empty", "zero_rows"}
+        if status not in expected_statuses:
+            return False
+    return True
+
+
+def _preop_prep_sources_coverage_proven(
+    *,
+    snapshot: Luxian0609EvidenceSnapshot | None,
+    materials: Luxian0609EvidenceMaterialStore | None,
+    state: Mapping[str, Any],
+) -> bool:
+    """条件 B：五类必要术前准备来源的临床缺失覆盖均已充分验证完整。"""
+    from ..material_review import (
+        cdm_source_coverage_verified,
+        source_coverage_proven,
+        submitted_sample_has_sources,
+    )
+
+    if materials is None:
+        return False
+
+    obs_by_key = (
+        {obs.source_key: obs for obs in snapshot.observations}
+        if snapshot is not None
+        else {}
+    )
+    is_automatic = isinstance(state, Mapping) and "automatic_material" in state
+    tables = (state.get("tables") or {}) if isinstance(state, Mapping) else {}
+
+    if is_automatic:
+        automatic = state.get("automatic_material")
+        if not isinstance(automatic, Mapping):
+            return False
+        auto_sources = automatic.get("sources")
+        if not isinstance(auto_sources, Mapping):
+            return False
+        global_pub = automatic.get("publication")
+        if global_pub is not None:
+            if not isinstance(global_pub, Mapping):
+                return False
+            if _clean_text(global_pub.get("status")) != "metadata_available":
+                return False
+
+        for prep_table in _PREOP_PREPARATION_TABLES:
+            obs = obs_by_key.get(prep_table)
+            if obs is not None and (
+                obs.completeness is not SourceCompleteness.COMPLETE
+                or obs.query_state not in {QueryStatus.AVAILABLE, QueryStatus.EMPTY}
+            ):
+                return False
+
+            state_scope = auto_sources.get(prep_table)
+            table_rows = tables.get(prep_table) if prep_table in tables else None
+            if table_rows is not None and not isinstance(table_rows, (list, tuple)):
+                return False
+
+            if materials.has_source(prep_table):
+                if not materials.permits_absence(prep_table):
+                    return False
+                mat_scope = materials.scope(prep_table) if hasattr(materials, "scope") else None
+                if not _cdm_scope_verified_complete_for_table(mat_scope, table_rows=table_rows):
+                    return False
+                if not _cdm_scope_verified_complete_for_table(state_scope, table_rows=table_rows):
+                    return False
+                if not (
+                    cdm_source_coverage_verified(materials, prep_table)
+                    or source_coverage_proven(materials, prep_table)
+                ):
+                    return False
+            else:
+                # 04-01-01 单规则快照可能未拉取全部 5 类准备表，须在 automatic_material.sources 中逐表核验完整覆盖
+                if not _cdm_scope_verified_complete_for_table(state_scope, table_rows=table_rows):
+                    return False
+        return True
+
+    # 非自动登记样本模式：必须提交全部 5 类准备来源，快照 observations 完整，且允许缺失判定
+    if not submitted_sample_has_sources(*_PREOP_PREPARATION_TABLES):
+        return False
+    val_mat = state.get("validation_material") or {}
+    excluded_ids = val_mat.get("excluded_document_ids") or {}
+    if isinstance(excluded_ids, Mapping) and any(
+        excluded_ids.get(prep_table) for prep_table in _PREOP_PREPARATION_TABLES
+    ):
+        return False
+    for prep_table in _PREOP_PREPARATION_TABLES:
+        obs = obs_by_key.get(prep_table)
+        if obs is not None and (
+            obs.completeness is not SourceCompleteness.COMPLETE
+            or obs.query_state not in {QueryStatus.AVAILABLE, QueryStatus.EMPTY}
+        ):
+            return False
+        if materials.has_source(prep_table) and not materials.permits_absence(prep_table):
+            return False
+    return True
 
 
 def _classify_prep_binding(
@@ -633,7 +1186,7 @@ def evaluate_cancelled_surgery_04_01_01_state(
     if surgery_rows:
         return None
 
-    # 3. 严格检查并读取全部 5 类正式术前准备来源（任何查询异常/缺表/不可用/截断一律 fail-closed）
+    # 3. 严格检查并读取全部 5 类正式术前准备来源（任何查询异常/缺表/不可用/截断/版本冲突一律 fail-closed）
     prep_rows: list[tuple[str, Mapping[str, Any]]] = []
     for prep_table in _PREOP_PREPARATION_TABLES:
         rows, prep_err = _check_source_availability_and_read_rows(
@@ -642,14 +1195,23 @@ def evaluate_cancelled_surgery_04_01_01_state(
         if prep_err is not None:
             return prep_err
         for row in rows:
-            if document_validity_issue(row) or _row_is_cancelled(row):
+            if _row_has_version_or_material_conflict(row):
+                return ("data_gap", "source_unavailable")
+            if _is_explicit_void_or_deleted_narrative(row) or _row_is_cancelled(row):
+                continue
+            trunc_issue, _ = _row_truncation_or_integrity_issue(row, ("record_content",))
+            if trunc_issue:
+                return ("data_gap", "source_truncated")
+            if document_validity_issue(row):
                 continue
             prep_rows.append((prep_table, row))
 
     # 4. 收集同住院其他手术申请/取消手术键，以便识别明确属于其他台次的准备记录
-    other_app_rows, _ = _check_source_availability_and_read_rows(
+    other_app_rows, app_err = _check_source_availability_and_read_rows(
         "surgery_application", snapshot=snapshot, materials=materials, state=state
     )
+    if app_err is not None:
+        return app_err
     all_cancelled_keys = [_extract_event_keys(o) for o in cancelled_orders]
     all_cancelled_names = [_extract_row_surgery_name(o) for o in cancelled_orders]
 
@@ -745,11 +1307,37 @@ def evaluate_cancelled_surgery_04_01_01_state(
         return ("data_gap", "authoritative_time_missing")
     if has_ambiguous_prep:
         return ("data_gap", "applicability_source_gap")
-    return ("not_applicable", "trigger_absent_complete")
+
+    # R3-01 交叉护栏：若合法临床叙事来源存在截断/读取失败/版本冲突，绝不得排除术前小结义务
+    narrative_audit = _audit_clinical_narratives_and_sources(
+        state.get("tables") or {},
+        auto_sources=(state.get("automatic_material") or {}).get("sources"),
+        snapshot=snapshot,
+        required_scope_tables=tuple(_NARRATIVE_TABLE_NAMES),
+    )
+    if narrative_audit.has_truncated_narrative:
+        return ("data_gap", "source_truncated")
+    if narrative_audit.integrity_risk_sources:
+        if "source_query_error" in narrative_audit.integrity_risk_reasons:
+            return ("data_gap", "source_query_error")
+        return ("data_gap", "source_unavailable")
+
+    # R3-02 来源覆盖与正向未准备证据双轨保护：严禁凭未验证空表（empty_unconfirmed / coverage=unknown）判 NA
+    has_affirmative_no_prep = _all_cancelled_orders_have_affirmative_no_prep_evidence(
+        cancelled_orders, other_app_rows
+    )
+    has_proven_prep_coverage = _preop_prep_sources_coverage_proven(
+        snapshot=snapshot, materials=materials, state=state
+    )
+    if has_affirmative_no_prep or has_proven_prep_coverage:
+        return ("not_applicable", "trigger_absent_complete")
+    return ("data_gap", "source_readiness_unproven")
 
 
-def assess_perioperative_trigger_candidates() -> PerioperativeTriggerCandidates:
-    """扫描空手术表与围术期/麻醉候选；支持登记副本与 CDM 自动模式（均遵守强冲突一票否决与完整正文收集）。"""
+def assess_perioperative_trigger_candidates(
+    snapshot: Luxian0609EvidenceSnapshot | None = None,
+) -> PerioperativeTriggerCandidates:
+    """扫描空手术表与围术期/麻醉候选；支持登记副本与 CDM 自动模式（均遵守强冲突一票否决与完整正文安全审计）。"""
     from .. import case_material_snapshot as material
     from ..material_review import (
         _SAMPLE_SURGERY_SOURCES,
@@ -763,19 +1351,45 @@ def assess_perioperative_trigger_candidates() -> PerioperativeTriggerCandidates:
         return PerioperativeTriggerCandidates(hard_blocked=True)
 
     is_automatic = "automatic_material" in state
-    if not is_automatic and not submitted_sample_has_sources(*_SAMPLE_SURGERY_SOURCES):
-        return PerioperativeTriggerCandidates(hard_blocked=True)
-
     tables = state.get("tables") or {}
+    auto_sources = (state.get("automatic_material") or {}).get("sources") if is_automatic else None
+    narrative_audit = _audit_clinical_narratives_and_sources(
+        tables,
+        auto_sources=auto_sources if isinstance(auto_sources, Mapping) else None,
+        snapshot=snapshot,
+        required_scope_tables=_PERIOP_REQUIRED_SCOPE_TABLES,
+    )
+
+    def _blocked(**extra: Any) -> PerioperativeTriggerCandidates:
+        return PerioperativeTriggerCandidates(
+            hard_blocked=True,
+            binding=str(state.get("binding") or ""),
+            narrative_docs=narrative_audit.narrative_docs,
+            is_automatic=is_automatic,
+            raw_narrative_doc_count=narrative_audit.raw_narrative_doc_count,
+            excluded_narrative_docs=narrative_audit.excluded_narrative_docs,
+            integrity_risk_sources=narrative_audit.integrity_risk_sources,
+            integrity_risk_reasons=narrative_audit.integrity_risk_reasons,
+            has_truncated_narrative=narrative_audit.has_truncated_narrative,
+            **extra,
+        )
+
+    if not is_automatic and not submitted_sample_has_sources(*_SAMPLE_SURGERY_SOURCES):
+        return _blocked()
+
     if tables.get("mr_surgery") or any(tables.get(name) for name in _HARD_BLOCK_SURGERY_TABLES):
-        return PerioperativeTriggerCandidates(hard_blocked=True)
+        return _blocked()
 
     validation_docs = (state.get("validation_material") or {}).get("documents") or ()
     for doc in validation_docs:
         if not isinstance(doc, Mapping):
             continue
         if doc.get("target_table") in _HARD_BLOCK_SURGERY_TABLES:
-            return PerioperativeTriggerCandidates(hard_blocked=True)
+            return _blocked()
+
+    # R3-01 硬边界：任一合法叙事来源或核心围术期来源存在截断/正文不完整/版本冲突/读取失败，一律阻断非事件排除！
+    if narrative_audit.integrity_risk_sources or narrative_audit.has_truncated_narrative:
+        return _blocked()
 
     # 手术申请表：有效未取消申请硬阻断；全部明确取消的申请作为冲突核验线索交 LLM。
     app_rows = tuple(tables.get("surgery_application") or ())
@@ -912,10 +1526,16 @@ def assess_perioperative_trigger_candidates() -> PerioperativeTriggerCandidates:
 
     narrative_docs: tuple[CandidatePerioperativeDoc, ...] = ()
     if is_automatic or has_conflict_trigger or has_cancelled_surgery:
-        narrative_docs = _collect_positive_clinical_narratives(tables)
+        narrative_docs = narrative_audit.narrative_docs
         if is_automatic and not narrative_docs:
             # 严禁仅凭手术表 0 行判 NA：无正向出院诊疗经过或病程叙述时必须 fail-closed。
-            return PerioperativeTriggerCandidates(hard_blocked=True)
+            return _blocked(
+                anesthesia_absent_possible=anesthesia_absent_possible,
+                candidate_orders=tuple(candidate_orders),
+                candidate_docs=tuple(candidate_docs),
+                has_cancelled_surgery=has_cancelled_surgery,
+                has_conflict_trigger=has_conflict_trigger,
+            )
 
     return PerioperativeTriggerCandidates(
         hard_blocked=False,
@@ -927,6 +1547,11 @@ def assess_perioperative_trigger_candidates() -> PerioperativeTriggerCandidates:
         is_automatic=is_automatic,
         has_cancelled_surgery=has_cancelled_surgery,
         has_conflict_trigger=has_conflict_trigger,
+        raw_narrative_doc_count=narrative_audit.raw_narrative_doc_count,
+        excluded_narrative_docs=narrative_audit.excluded_narrative_docs,
+        integrity_risk_sources=narrative_audit.integrity_risk_sources,
+        integrity_risk_reasons=narrative_audit.integrity_risk_reasons,
+        has_truncated_narrative=narrative_audit.has_truncated_narrative,
     )
 
 
@@ -961,11 +1586,17 @@ def _build_snapshot_cache_key(
                     "status": v.get("status"),
                     "coverage": v.get("coverage"),
                     "can_judge_clinical_absence": v.get("can_judge_clinical_absence"),
+                    "truncated": v.get("truncated"),
+                    "version_status": v.get("version_status") or v.get("source_version_status"),
+                    "publication": _extract_publication_status(v.get("publication")),
                 }
                 for k, v in sorted(auto_sources.items())
                 if isinstance(v, Mapping)
             },
             "hard_blocked": candidates.hard_blocked,
+            "integrity_risk_sources": list(candidates.integrity_risk_sources),
+            "integrity_risk_reasons": list(candidates.integrity_risk_reasons),
+            "has_truncated_narrative": candidates.has_truncated_narrative,
         }
     )
     candidates_fp = _sha256_json(
@@ -982,6 +1613,11 @@ def _build_snapshot_cache_key(
                 (n.slot_id, n.source_table, n.document_title, n.excerpt)
                 for n in candidates.narrative_docs
             ],
+            "excluded_narratives": [
+                (e.source_table, e.document_id, e.reason, e.blocks_absence)
+                for e in candidates.excluded_narrative_docs
+            ],
+            "raw_narrative_doc_count": candidates.raw_narrative_doc_count,
             "has_cancelled_surgery": candidates.has_cancelled_surgery,
             "has_conflict_trigger": candidates.has_conflict_trigger,
         }
@@ -1019,7 +1655,7 @@ def _lookup_snapshot_cache(
     state = material.current()
     if not state:
         return None, None
-    candidates = assess_perioperative_trigger_candidates()
+    candidates = assess_perioperative_trigger_candidates(snapshot=snapshot)
     cache_key = _build_snapshot_cache_key(
         snapshot=snapshot, state=state, candidates=candidates
     )
@@ -1038,6 +1674,9 @@ def is_verified_non_surgical_visit(
     """检查当前登记样本是否已确认无外科手术/介入操作（快路径或本次冻结快照绑定的有效核验结果）。"""
     from ..material_review import sample_has_only_non_surgery_orders
 
+    candidates = assess_perioperative_trigger_candidates(snapshot=snapshot)
+    if candidates.integrity_risk_sources or candidates.has_truncated_narrative:
+        return False
     if sample_has_only_non_surgery_orders():
         return True
     _, cached = _lookup_snapshot_cache(snapshot, materials)
@@ -1051,6 +1690,9 @@ def is_verified_non_local_anesthesia_absent(
     """检查当前登记样本是否已确认既无外科手术也无非局部麻醉（供 04-04-03 使用）。"""
     from ..material_review import sample_has_only_non_surgery_orders
 
+    candidates = assess_perioperative_trigger_candidates(snapshot=snapshot)
+    if candidates.integrity_risk_sources or candidates.has_truncated_narrative:
+        return False
     if sample_has_only_non_surgery_orders():
         return True
     _, cached = _lookup_snapshot_cache(snapshot, materials)
@@ -1527,8 +2169,19 @@ async def _execute_perioperative_resolution_uncached(
     """执行一次完整的围术期缺席核验（支持受控分段与早停），返回 ``(resolution, cacheable)``。"""
     candidate_doc_count = len(candidates.narrative_docs)
     raw_total_chars = sum(len(doc.excerpt) for doc in candidates.narrative_docs)
+    audit_meta: dict[str, Any] = {
+        "hard_blocked": candidates.hard_blocked,
+        "raw_narrative_doc_count": candidates.raw_narrative_doc_count,
+        "excluded_narrative_docs": candidates.excluded_narrative_docs,
+        "integrity_risk_sources": candidates.integrity_risk_sources,
+        "integrity_risk_reasons": candidates.integrity_risk_reasons,
+        "has_truncated_narrative": candidates.has_truncated_narrative,
+    }
 
     if candidates.hard_blocked:
+        has_integrity_risk = bool(
+            candidates.integrity_risk_sources or candidates.has_truncated_narrative
+        )
         return (
             PerioperativeTriggerAbsenceResolution(
                 non_surgical_visit=False,
@@ -1537,8 +2190,9 @@ async def _execute_perioperative_resolution_uncached(
                 raw_total_chars=raw_total_chars,
                 uncovered_doc_count=candidate_doc_count,
                 uncovered_chars=raw_total_chars,
+                **audit_meta,
             ),
-            True,
+            not has_integrity_risk,
         )
 
     if candidates.fast_path_non_surgical:
@@ -1553,6 +2207,7 @@ async def _execute_perioperative_resolution_uncached(
                 chunk_count=0,
                 uncovered_doc_count=0,
                 uncovered_chars=0,
+                **audit_meta,
             ),
             True,
         )
@@ -1944,6 +2599,7 @@ async def _execute_perioperative_resolution_uncached(
             narrative_quote=first_verified_quote,
             narrative_source_table=first_verified_table,
             narrative_quote_verified=any_quote_verified,
+            **audit_meta,
         ),
         True,
     )
@@ -1983,12 +2639,20 @@ async def resolve_perioperative_trigger_absence(
     if not state or materials.snapshot_hash != snapshot.snapshot_hash:
         return PerioperativeTriggerAbsenceResolution(False, False)
 
-    candidates = assess_perioperative_trigger_candidates()
+    candidates = assess_perioperative_trigger_candidates(snapshot=snapshot)
+    audit_meta: dict[str, Any] = {
+        "hard_blocked": candidates.hard_blocked,
+        "raw_narrative_doc_count": candidates.raw_narrative_doc_count,
+        "excluded_narrative_docs": candidates.excluded_narrative_docs,
+        "integrity_risk_sources": candidates.integrity_risk_sources,
+        "integrity_risk_reasons": candidates.integrity_risk_reasons,
+        "has_truncated_narrative": candidates.has_truncated_narrative,
+    }
     cache_key = _build_snapshot_cache_key(
         snapshot=snapshot, state=state, candidates=candidates
     )
     if cache_key is None:
-        return PerioperativeTriggerAbsenceResolution(False, False)
+        return PerioperativeTriggerAbsenceResolution(False, False, **audit_meta)
 
     cached = _SNAPSHOT_CACHE.get(cache_key)
     if cached is not None:
@@ -2018,6 +2682,7 @@ async def resolve_perioperative_trigger_absence(
             candidates=candidates,
             llm_client=llm_client,
         )
+        resolution = replace(resolution, **audit_meta)
         record_logical_request(TELEMETRY_DOMAIN)
         if resolution.llm_call_count > 0:
             record_actual_llm_calls(TELEMETRY_DOMAIN, resolution.llm_call_count)
@@ -2088,6 +2753,7 @@ def collect_perioperative_affirmative_refs(
 __all__ = [
     "CandidatePerioperativeDoc",
     "CandidatePerioperativeOrder",
+    "ExcludedNarrativeDoc",
     "PerioperativeTriggerAbsenceResolution",
     "PerioperativeTriggerCandidates",
     "SCHEMA_VERSION",
