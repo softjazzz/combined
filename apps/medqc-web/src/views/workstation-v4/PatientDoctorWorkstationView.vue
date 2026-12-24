@@ -5,10 +5,7 @@
     :data-identity-state="identityState"
   >
     <!-- 顶部 54px 患者栏（仅展示经服务端授权核验且与三键一致的权威身份，绝不信任 URL 展示参数） -->
-    <header
-      class="v2-patient-bar"
-      data-testid="workstation-patient-bar"
-    >
+    <header class="v2-patient-bar" data-testid="workstation-patient-bar">
       <button
         type="button"
         class="v2-back-btn"
@@ -27,14 +24,16 @@
         <span data-testid="patient-bar-summary">{{ whoSummary }}</span>
       </div>
 
-      <div
-        v-if="identityState === 'ready'"
-        class="v2-facts"
-        data-testid="patient-bar-dates"
-      >
-        <span v-if="admissionShort">入院 <b>{{ admissionShort }}</b></span>
-        <span v-if="dischargeShort">出院 <b>{{ dischargeShort }}</b></span>
-        <span v-if="stayDays > 0">住院 <b>{{ stayDays }} 天</b></span>
+      <div v-if="identityState === 'ready'" class="v2-facts" data-testid="patient-bar-dates">
+        <span v-if="admissionShort"
+          >入院 <b>{{ admissionShort }}</b></span
+        >
+        <span v-if="dischargeShort"
+          >出院 <b>{{ dischargeShort }}</b></span
+        >
+        <span v-if="stayDays > 0"
+          >住院 <b>{{ stayDays }} 天</b></span
+        >
       </div>
 
       <span
@@ -91,11 +90,7 @@
         <div class="v2-invalid-card">
           <strong>缺少患者住院标识</strong>
           <p>无法确认当前病历的院区、患者与住院三键，请从患者列表重新进入。</p>
-          <button
-            type="button"
-            class="v2-top-btn v2-top-btn--primary"
-            @click="handleBack"
-          >
+          <button type="button" class="v2-top-btn v2-top-btn--primary" @click="handleBack">
             返回患者列表
           </button>
         </div>
@@ -107,23 +102,18 @@
         data-testid="workstation-identity-blocked"
       >
         <div class="v2-invalid-card">
-          <strong>{{ identityState === 'unauthorized' ? '无权访问当前病例' : '患者身份核验冲突，已阻止访问' }}</strong>
+          <strong>{{
+            identityState === 'unauthorized' ? '无权访问当前病例' : '患者身份核验冲突，已阻止访问'
+          }}</strong>
           <p>{{ identityError || '未能核实当前住院三键的授权身份，已停止展示病历与执行操作。' }}</p>
-          <button
-            type="button"
-            class="v2-top-btn v2-top-btn--primary"
-            @click="handleBack"
-          >
+          <button type="button" class="v2-top-btn v2-top-btn--primary" @click="handleBack">
             返回患者列表
           </button>
         </div>
       </div>
 
       <template v-else>
-        <div
-          v-show="activeTab === 'discharge'"
-          class="v2-pane-fill"
-        >
+        <div v-show="activeTab === 'discharge'" class="v2-pane-fill">
           <DischargeRecordPanel
             ref="dischargeRef"
             :key="caseKey"
@@ -182,11 +172,7 @@
           v-else-if="activeTab === 'documents' && identityState === 'ready'"
           class="v2-pane-fill v2-pane-docs"
         >
-          <HospitalLoading
-            v-if="docsLoading"
-            label="正在读取病历文书"
-            fill
-          />
+          <HospitalLoading v-if="docsLoading" label="正在读取病历文书" fill />
           <QCRecordCompareWorkbench
             v-else
             ref="workbenchRef"
@@ -212,12 +198,14 @@
           data-testid="workstation-subtab-waiting"
         >
           <div class="v2-invalid-card">
-            <strong>{{ identityState === 'loading' ? '正在核验当前病例身份…' : '患者身份未核实' }}</strong>
+            <strong>{{
+              identityState === 'loading' ? '正在核验当前病例身份…' : '患者身份未核实'
+            }}</strong>
             <p>
               {{
                 identityState === 'loading'
                   ? '完成授权病例身份核验后将自动展示当前住院文书与诊疗视图。'
-                  : (identityError || '患者资料加载失败，未能核实当前住院身份，已暂停展示子视图。')
+                  : identityError || '患者资料加载失败，未能核实当前住院身份，已暂停展示子视图。'
               }}
             </p>
             <div class="v2-invalid-actions">
@@ -230,13 +218,7 @@
               >
                 重新核验
               </button>
-              <button
-                type="button"
-                class="v2-top-btn"
-                @click="handleBack"
-              >
-                返回患者列表
-              </button>
+              <button type="button" class="v2-top-btn" @click="handleBack">返回患者列表</button>
             </div>
           </div>
         </div>
@@ -255,7 +237,9 @@ import type { PanoramaOpenDocumentPayload } from '@/services/patient-panorama-se
 import { onClinicalSourceChange } from '@/utils/clinical-source'
 import type { EditableMedicalRecordDocument } from './customer-sample-validation/types'
 import QCRecordCompareWorkbench from './semantic-rules/components/QCRecordCompareWorkbench.vue'
-import DischargeRecordPanel, { type PanelIdentityStatePayload } from './components/DischargeRecordPanel.vue'
+import DischargeRecordPanel, {
+  type PanelIdentityStatePayload,
+} from './components/DischargeRecordPanel.vue'
 import WardRoundPanel from './components/WardRoundPanel.vue'
 import PatientPanoramaPanel from './components/PatientPanoramaPanel.vue'
 import WorkstationDocBar, { type WorkstationDocTab } from './components/discharge-workstation/WorkstationDocBar.vue'
@@ -266,6 +250,7 @@ import {
   hasLegacyPatientQueryParams,
   sanitizeWorkstationReturnPath,
 } from './utils/doctorWorkstationRoute'
+import { resolveAdmissionIdentifierDisplay } from './utils/patientAdmissionIdentifier'
 
 const route = useRoute()
 const router = useRouter()
@@ -301,7 +286,10 @@ const identityState = ref<'loading' | 'ready' | 'mismatch' | 'unauthorized' | 'e
 const authorizedIdentity = ref<AuthorizedPatientIdentity | null>(null)
 const identityError = ref('')
 const identityBlocked = computed(
-  () => !hasValidIdentity.value || identityState.value === 'mismatch' || identityState.value === 'unauthorized',
+  () =>
+    !hasValidIdentity.value ||
+    identityState.value === 'mismatch' ||
+    identityState.value === 'unauthorized',
 )
 
 const displayName = computed(() => {
@@ -319,18 +307,20 @@ const avatarInitial = computed(() => {
 })
 
 const whoSummary = computed(() => {
-  const visitLabel = identity.value.visit_id ? `住院号 ${identity.value.visit_id}` : ''
   if (identityState.value !== 'ready' || !authorizedIdentity.value) {
-    return visitLabel
+    if (identityState.value === 'unauthorized' || identityState.value === 'mismatch') {
+      return ''
+    }
+    return resolveAdmissionIdentifierDisplay({ visitId: identity.value.visit_id })?.text || ''
   }
   const auth = authorizedIdentity.value
   const ageStr = auth.age ? (/^\d+(?:\.\d+)?$/.test(auth.age) ? `${auth.age}岁` : auth.age) : ''
-  return [
-    auth.sex,
-    ageStr,
-    auth.department || '未提供科室',
-    visitLabel,
-  ]
+  const admissionIdLabel =
+    resolveAdmissionIdentifierDisplay({
+      inpatNo: auth.inpat_no,
+      visitId: auth.visit_id,
+    })?.text || ''
+  return [auth.sex, ageStr, auth.department || '未提供科室', admissionIdLabel]
     .filter(Boolean)
     .join(' · ')
 })
@@ -477,7 +467,10 @@ async function handleOpenDocument(payload: PanoramaOpenDocumentPayload) {
   activeTab.value = 'documents'
   await nextTick()
   if (!docsLoading.value && workbenchRef.value?.focusDocumentById) {
-    const focused = await workbenchRef.value.focusDocumentById(payload.documentId, payload.documentType)
+    const focused = await workbenchRef.value.focusDocumentById(
+      payload.documentId,
+      payload.documentType,
+    )
     if (focused) pendingDoc.value = null
   }
 }
@@ -550,10 +543,17 @@ watch(
     docsLoading.value = false
     if (result.success && result.data) {
       const returnedRecord = result.data as unknown as Record<string, unknown>
-      const retVisit = typeof returnedRecord.visit_id === 'string' ? returnedRecord.visit_id.trim() : ''
-      const retPat = typeof returnedRecord.patient_id === 'string' ? returnedRecord.patient_id.trim() : ''
-      const retInst = typeof returnedRecord.institute_id === 'string' ? returnedRecord.institute_id.trim() : ''
-      if ((retVisit && retVisit !== reqVisit) || (retPat && retPat !== reqPat) || (retInst && retInst !== reqInst)) {
+      const retVisit =
+        typeof returnedRecord.visit_id === 'string' ? returnedRecord.visit_id.trim() : ''
+      const retPat =
+        typeof returnedRecord.patient_id === 'string' ? returnedRecord.patient_id.trim() : ''
+      const retInst =
+        typeof returnedRecord.institute_id === 'string' ? returnedRecord.institute_id.trim() : ''
+      if (
+        (retVisit && retVisit !== reqVisit) ||
+        (retPat && retPat !== reqPat) ||
+        (retInst && retInst !== reqInst)
+      ) {
         documents.value = []
         return
       }
@@ -579,7 +579,7 @@ watch(
   overflow: hidden;
   background: #f2f3f5;
   color: #1b1f24;
-  font-family: var(--mq-font-family, "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif);
+  font-family: var(--mq-font-family, 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif);
 }
 .v2-patient-bar {
   height: 54px;
