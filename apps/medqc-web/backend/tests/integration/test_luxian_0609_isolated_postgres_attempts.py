@@ -298,7 +298,10 @@ def test_new_process_executes_original_rule_and_commits_canonical_on_postgres(
     from app.core.settings import get_settings
     from app.services.case_identity import CaseRef
     from app.services.luxian_0609 import rule_decision_settings as identity
-    from app.services.qc_workspace.export_service import CUSTOMER_EXPORT_HEADERS
+    from app.services.qc_workspace.export_service import (
+    CUSTOMER_EXPORT_EXTENDED_HEADERS,
+    CUSTOMER_EXPORT_HEADERS,
+)
     from app.services.sichuan_qc_service import SichuanQCService
 
     database_url = _isolated_database_url()
@@ -430,10 +433,11 @@ def test_new_process_executes_original_rule_and_commits_canonical_on_postgres(
         assert csv_rows[2] == ["结果总数", "1"]
         assert csv_rows[3] == ["确定问题病历数", "0"]
         detail_index = csv_rows.index(["全部明细"])
-        assert csv_rows[detail_index + 1] == CUSTOMER_EXPORT_HEADERS
+        assert csv_rows[detail_index + 1] == CUSTOMER_EXPORT_EXTENDED_HEADERS
+        assert csv_rows[detail_index + 1][: len(CUSTOMER_EXPORT_HEADERS)] == CUSTOMER_EXPORT_HEADERS
         csv_data_rows = [row for row in csv_rows[detail_index + 2:] if row]
         assert len(csv_data_rows) == 1
-        csv_item = dict(zip(CUSTOMER_EXPORT_HEADERS, csv_data_rows[0]))
+        csv_item = dict(zip(CUSTOMER_EXPORT_EXTENDED_HEADERS, csv_data_rows[0]))
         assert csv_item["病历引用"] == latest["record_ref"]
         assert csv_item["质控点编码"] == latest_item["rule_id"]
         assert csv_item["质控点名称"] == latest_item["rule_name"]
@@ -456,10 +460,10 @@ def test_new_process_executes_original_rule_and_commits_canonical_on_postgres(
         assert summary_cells[4] == ["状态-data_gap", 1]
         # data_gap 不是确定问题，问题明细必须只有一个表头，不得由导出层臆造缺陷。
         assert [list(row) for row in workbook["问题明细"].iter_rows(values_only=True)] == [
-            CUSTOMER_EXPORT_HEADERS,
+            CUSTOMER_EXPORT_EXTENDED_HEADERS,
         ]
         all_detail_rows = [list(row) for row in workbook["全部明细"].iter_rows(values_only=True)]
-        assert all_detail_rows[0] == CUSTOMER_EXPORT_HEADERS
+        assert all_detail_rows[0] == CUSTOMER_EXPORT_EXTENDED_HEADERS
         assert len(all_detail_rows) == 2
         assert ["" if value is None else str(value) for value in all_detail_rows[1]] == csv_data_rows[0]
 

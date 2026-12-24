@@ -4,7 +4,10 @@ from dataclasses import dataclass, field
 from datetime import datetime
 import csv
 import json
-from app.services.qc_workspace.export_service import CUSTOMER_EXPORT_HEADERS
+from app.services.qc_workspace.export_service import (
+    CUSTOMER_EXPORT_EXTENDED_HEADERS,
+    CUSTOMER_EXPORT_HEADERS,
+)
 from app.services.qc_workspace.canonical_result_store import safe_criterion_results
 from sqlalchemy import MetaData, create_engine
 from sqlalchemy.orm import Session
@@ -434,11 +437,13 @@ async def test_two_test_only_rule_contracts_cross_existing_extension_boundary(
             {"id": "EXT-JOB", "filters": filters, "items": public_items}, hmac_key="extension-test-key",
         )
         csv_rows = list(csv.reader(exported.getvalue().lstrip("\ufeff").splitlines()))
-        header_index = csv_rows.index(CUSTOMER_EXPORT_HEADERS)
-        rows = [dict(zip(CUSTOMER_EXPORT_HEADERS, row)) for row in csv_rows[header_index + 1:]]
+        header_index = csv_rows.index(CUSTOMER_EXPORT_EXTENDED_HEADERS)
+        assert csv_rows[header_index][: len(CUSTOMER_EXPORT_HEADERS)] == CUSTOMER_EXPORT_HEADERS
+        rows = [dict(zip(CUSTOMER_EXPORT_EXTENDED_HEADERS, row)) for row in csv_rows[header_index + 1:]]
         assert [row["质控点编码"] for row in rows] == [_NATIVE_RULE_ID, _SEMANTIC_RULE_ID]
         assert [row["原因码"] for row in rows] == ["requirement_satisfied", "requirement_violated"]
         assert [row["判定结果"] for row in rows] == ["合规", "不合规"]
+        assert [row["业务七态"] for row in rows] == ["S01 合规", "S02 不合规"]
         assert semantic_stub.calls == [_SEMANTIC_PROMPT]
     finally:
         engine.dispose()
