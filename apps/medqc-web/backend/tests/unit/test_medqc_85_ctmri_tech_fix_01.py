@@ -662,3 +662,101 @@ async def test_429_respects_execution_time_budget_and_stops_immediately(monkeypa
     assert caught.value.transport_retry_managed is True
     assert len(obs.started) == 1
     assert sleeps == []
+
+
+@pytest.mark.asyncio
+async def test_parse_failure_diagnostic_snapshot_persists_sanitized_subcodes_only() -> None:
+    from app.services.sichuan_workspace_batch_worker import _sanitize_trace_value
+
+    rows = _ct_rows()
+    rows["daily_course_record"][0]["record_content"] = (
+        "患者张三，身份证110101199001011234，2026-06-02 行胸部CT平扫提示双肺未见明显异常。"
+    )
+    snapshot, materials = _ct_session(rows)
+    fake_raw_secret = "患者张三胸部CT原文绝对不能出现在诊断快照中"
+    client = _RecordingCtClient([
+        _msg_resp(f"非JSON原文：{fake_raw_secret}", finish_reason="length"),
+        _msg_resp(f"二次仍非JSON：{fake_raw_secret}", finish_reason="stop"),
+    ])
+    res = await native.execute_luxian_0609_native_exam_lab_rules(
+        rule_ids=(CT_RULE_ID,),
+        decision_rule_ids=(CT_RULE_ID,),
+        wrapper_rules=(),
+        evidence_payload=None,
+        llm_client=client,
+        evidence_snapshot=snapshot,
+        evidence_materials=materials,
+    )
+    snap = res.diagnostic_semantic_snapshot
+    assert snap is not None
+    assert snap["schema_version"] == "exam-lab-parse-diagnostic-v1"
+    assert snap["stage"] == "model_output_validation"
+    assert "output_truncated" in snap["parse_failure_kinds"]
+    assert "not_json" in snap["parse_failure_kinds"]
+    assert snap["parse_failure_diagnostics"]
+    diag = snap["parse_failure_diagnostics"][-1]
+    assert diag["rule_id"] == CT_RULE_ID
+    assert diag["diagnostic_subcode"] == "output_truncated"
+    assert diag["final_diagnostic_subcode"] == "not_json"
+    assert diag["retried"] is True
+    assert diag["recovered"] is False
+    # 必须不含任何原始模型正文/PHI，且通过落盘脱敏函数零字段剥离
+    serialized = json.dumps(snap, ensure_ascii=False)
+    assert "张三" not in serialized
+    assert "110101199001011234" not in serialized
+    assert fake_raw_secret not in serialized
+    removed_keys: set[str] = set()
+    sanitized = _sanitize_trace_value(snap, removed_keys)
+    assert removed_keys == set()
+    assert sanitized == snap
+
+    # 无解析异常时 diagnostic_semantic_snapshot 必须保持 None，避免影响正常结果
+    clean_client = _RecordingCtClient([
+        _msg_resp(
+            json.dumps(
+                {
+                    "schema_version": CT_SCHEMA_VERSION,
+                    "events": [
+                        {
+                            "event_position": 1,
+                            "order_position": 1,
+                            "record_state": "consistent_description",
+                            "clause_ids": ["C1"],
+                        }
+                    ],
+                    "unmatched_current_clause_ids": [],
+                },
+                ensure_ascii=False,
+            )
+        )
+    ])
+    clean_res = await native.execute_luxian_0609_native_exam_lab_rules(
+        rule_ids=(CT_RULE_ID,),
+        decision_rule_ids=(CT_RULE_ID,),
+        wrapper_rules=(),
+        evidence_payload=None,
+        llm_client=clean_client,
+        evidence_snapshot=snapshot,
+        evidence_materials=materials,
+    )
+    assert clean_res.diagnostic_semantic_snapshot is None
+
+
+def test_safe_post_json_429_without_headers_attribute_compat() -> None:
+    from app.core.http import _post_json
+
+    class _StubResponseNoHeaders:
+        status_code = 429
+        text = '{"error":"rate_limit"}'
+
+        def json(self) -> dict[str, Any]:
+            return {"error": "rate_limit"}
+
+    class _StubClient:
+        def post(self, *args: Any, **kwargs: Any) -> _StubResponseNoHeaders:
+            return _StubResponseNoHeaders()
+
+    out = _post_json(_StubClient(), "https://example.invalid/v1/chat/completions", {}, {}, 10.0)
+    assert out["__status__"] == 429
+    assert out["__error__"] is True
+    assert "__retry_after__" not in out

@@ -498,7 +498,10 @@ def _post_json(
             "body": body,
         }
         if resp.status_code in {429, 503}:
-            retry_after = _parse_retry_after_seconds(resp.headers.get("retry-after"))
+            resp_headers = getattr(resp, "headers", None)
+            retry_after = _parse_retry_after_seconds(
+                resp_headers.get("retry-after") if hasattr(resp_headers, "get") else None
+            )
             if retry_after is not None:
                 error_payload["__retry_after__"] = retry_after
         return error_payload

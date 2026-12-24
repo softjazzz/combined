@@ -413,6 +413,7 @@ class NativeExamLabExecutionResult:
     # 仅保留受控枚举，不保存 Prompt、模型正文或病历内容。
     parse_failure_kinds: tuple[str, ...] = ()
     parse_failure_diagnostics: tuple[Mapping[str, Any], ...] = ()
+    diagnostic_semantic_snapshot: Mapping[str, Any] | None = None
     model_execution_stats: Mapping[str, int | float | None] = dataclass_field(default_factory=dict)
 
 
@@ -6194,6 +6195,18 @@ async def execute_luxian_0609_native_exam_lab_rules(
             _result(rule_id, status, "exam_lab_customer_prompt", executor_type="llm")
         )
 
+    unique_parse_failure_kinds = tuple(dict.fromkeys(parse_failure_kinds))
+    diagnostic_semantic_snapshot = (
+        {
+            "schema_version": "exam-lab-parse-diagnostic-v1",
+            "stage": "model_output_validation",
+            "parse_failure_kinds": list(unique_parse_failure_kinds),
+            "parse_failure_diagnostics": [dict(item) for item in parse_failure_diagnostics],
+        }
+        if parse_failure_diagnostics
+        else None
+    )
+
     return NativeExamLabExecutionResult(
         results=tuple(results),
         planned_rule_ids=selected,
@@ -6209,8 +6222,9 @@ async def execute_luxian_0609_native_exam_lab_rules(
         completion_tokens=completion_tokens,
         total_tokens=total_tokens,
         api_time=api_time,
-        parse_failure_kinds=tuple(dict.fromkeys(parse_failure_kinds)),
+        parse_failure_kinds=unique_parse_failure_kinds,
         parse_failure_diagnostics=tuple(parse_failure_diagnostics),
+        diagnostic_semantic_snapshot=diagnostic_semantic_snapshot,
         model_execution_stats={
             "requested_rule_count": model_rule_count,
             "first_success_rule_count": first_success_count,
