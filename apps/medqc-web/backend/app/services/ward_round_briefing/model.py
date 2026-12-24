@@ -76,6 +76,12 @@ class Fact:
     # 结构化医嘱字段
     order_category: OrderCategory | None = None
     order_status: str = ""
+    order_prior_count: int = 0
+    order_prior_days: int = 0
+    order_prior_first_time: datetime | None = None
+    order_prior_last_time: datetime | None = None
+    order_is_continuation: bool = False
+    order_id: str = ""
     # 结构化计划字段
     plan_action: str = ""
     plan_target: str = ""
@@ -197,6 +203,10 @@ class BriefContext:
     lab_trends: Mapping[str, Any] = field(default_factory=dict)
     material_coverage: Mapping[str, Any] = field(default_factory=dict)
     diagnoses: Mapping[str, Any] = field(default_factory=dict)
+    recent_surgeries: tuple[Fact, ...] = ()
+    active_diagnoses: tuple[Fact, ...] = ()
+    recent_lab_baselines: tuple[Fact, ...] = ()
+    reported_labs_missing_details: tuple[Fact, ...] = ()
 
 
 def all_sources(item: Fact | FocusEntry) -> tuple[SourceRef, ...]:
