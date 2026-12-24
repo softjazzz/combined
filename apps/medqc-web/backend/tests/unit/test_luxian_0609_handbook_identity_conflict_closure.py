@@ -420,6 +420,9 @@ def _default_reader_session(monkeypatch, rows, rule, *, missing_fields=()):
 
 @pytest.mark.parametrize("culture,available", [(False, True), (False, False), (True, True), (True, False)])
 def test_default_sql_reader_preserves_available_identity_fields_without_guessing_missing_columns(monkeypatch, culture, available):
+    import re
+    from collections import Counter
+
     rows = _rows(culture)
     if culture:
         rows["labtest_item_report"][0]["labtest_subject"] = "血常规"
@@ -445,7 +448,30 @@ def test_default_sql_reader_preserves_available_identity_fields_without_guessing
         # 缺列时仍是未命名明细合同，没有取得该字段反证，不冒认已核查模态。
         assert evaluation.status == "compliant"
         assert field not in report
-    assert len(queries) == 4
+    tables = Counter(re.search(r'FROM\s+"[^"]+"\."([^"]+)"', sql).group(1) for sql in queries)
+    if culture:
+        # 培养检验分支严格维持原有 4 次查询范围，不引入额外表读取。
+        assert len(queries) == 4
+        assert tables == {
+            "inpat_nondrug_order": 2,
+            "labtest_master": 1,
+            "labtest_item_report": 1,
+        }
+    else:
+        # CT/MRI（06-01-03）因方案 B 合法新增 1 次 daily_course_record 病程取材，原 4 次结构化查询保持不变且无重复查询。
+        assert len(queries) == 5
+        assert tables == {
+            "inpat_nondrug_order": 2,
+            "exam_master": 1,
+            "exam_item_report": 1,
+            "daily_course_record": 1,
+        }
+        course_query = next(sql for sql in queries if '."daily_course_record"' in sql)
+        course_fields = {
+            part.strip().strip('"')
+            for part in course_query.split(" FROM ", 1)[0][7:].split(",")
+        }
+        assert course_fields <= {"document_id", "record_content"}
 
 
 def test_default_sql_reader_keeps_culture_biochemical_identification_detail(monkeypatch):
@@ -465,7 +491,26 @@ def test_default_sql_reader_retains_four_existing_source_queries(monkeypatch):
     for culture, rule in ((False, CT_REPORT), (True, CULTURE_REPORT)):
         _, queries = _default_reader_session(monkeypatch, _rows(culture), rule)
         tables = Counter(re.search(r'FROM\s+"[^"]+"\."([^"]+)"', sql).group(1) for sql in queries)
-        # 既有通用医嘱和检查检验过滤医嘱各读取一次同一物理表；字段投影不增加查询。
-        assert tables == {"inpat_nondrug_order": 2,
-            "labtest_master" if culture else "exam_master": 1,
-            "labtest_item_report" if culture else "exam_item_report": 1}
+        if culture:
+            # 培养检验分支严格维持既有 4 次查询，不受 CT/MRI 方案 B 来源注册影响。
+            assert len(queries) == 4
+            assert tables == {
+                "inpat_nondrug_order": 2,
+                "labtest_master": 1,
+                "labtest_item_report": 1,
+            }
+        else:
+            # CT/MRI 在保留原 4 次医嘱/检查主表/报告查询基础上，仅对本夹具已注册的 daily_course_record 查询 1 次且不扩读无关字段。
+            assert len(queries) == 5
+            assert tables == {
+                "inpat_nondrug_order": 2,
+                "exam_master": 1,
+                "exam_item_report": 1,
+                "daily_course_record": 1,
+            }
+            course_query = next(sql for sql in queries if '."daily_course_record"' in sql)
+            course_fields = {
+                part.strip().strip('"')
+                for part in course_query.split(" FROM ", 1)[0][7:].split(",")
+            }
+            assert course_fields <= {"document_id", "record_content"}
