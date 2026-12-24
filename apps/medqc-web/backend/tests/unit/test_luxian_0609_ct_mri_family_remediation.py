@@ -105,9 +105,10 @@ def test_b1_unnamed_blank_exam_rows_fail_identifiability_and_stay_data_gap(rule_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("rule_id", ["LX0609-06-01-02", "LX0609-06-01-04", "LX0609-06-01-05"])
+@pytest.mark.parametrize("rule_id", ["LX0609-06-01-04", "LX0609-06-01-05"])
 async def test_b1_ct_order_with_only_ultrasound_reports_stays_target_report_missing(rule_id):
-    """S11 负对照：存在有效 CT 医嘱但只有彩超报告时，06-01-02/04/05 必须保持 target_report_missing 且不触发发布合同错误。"""
+    """S11 负对照：存在有效 CT 医嘱但只有彩超报告时，06-01-04/05 必须保持 target_report_missing 且不触发发布合同错误
+    （U1 口径下 06-01-02 已独立锚定 prescribed_datetime，不再依赖 CT 报告/exam_master）。"""
     rows = _non_target_exam_rows()
     rows[ORDER].append({
         "order_id": "CT-MISS-1",
@@ -349,5 +350,6 @@ def test_b2_llm_site_semantics_not_blocked_by_literal_regex_and_hard_boundaries_
                 {"event_position": 1, "order_position": 1, "record_state": "absent", "clause_ids": []},
             ], "unmatched_current_clause_ids": []},
         )
-    assert (absent_res.status, absent_res.reason_code) == ("data_gap", "source_readiness_unproven")
-    assert absent_res.display_facts["event_results"][0]["issue_kind"] == "executed_order_without_course"
+    # #01 B（MEDQC-611 确认口径）：complete=True 且确认无相应病程记录时，06-01-01 判 not_applicable（eligibility_not_met）交 06-01-04 评价。
+    assert (absent_res.status, absent_res.reason_code) == ("not_applicable", "eligibility_not_met")
+    assert absent_res.display_facts["event_results"][0]["issue_kind"] == "course_record_missing"

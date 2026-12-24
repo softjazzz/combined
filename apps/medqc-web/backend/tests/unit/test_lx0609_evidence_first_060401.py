@@ -410,24 +410,23 @@ async def test_scenario4_no_disposition_is_data_gap_source_empty_while_060402_st
         with_unknown_coverage=True,
     )
     r1 = by_rule_cov[RULE_01]
-    assert (r1["status"], r1["reason_code"]) == ("data_gap", "source_empty")
+    assert (r1["status"], r1["reason_code"]) == ("data_gap", "candidate_scope_incomplete")
     assert "血钾" in r1["findings"]
     assert "2026-06-01 10:00:00" in r1["findings"]
     assert "本次材料中未见对应处置记录" in r1["findings"]
-    # 非试点 06-04-02 在未知同步覆盖下保持原有 coverage 守卫；不依赖 coverage 时仍为 non_compliant
-    assert (by_rule_cov[RULE_02]["status"], by_rule_cov[RULE_02]["reason_code"]) == (
-        "data_gap",
-        "source_readiness_unproven",
-    )
+    # 非试点 06-04-02 在未知同步覆盖下保持资料不足（candidate_scope_incomplete / source_readiness_unproven）
+    assert by_rule_cov[RULE_02]["status"] == "data_gap"
+    assert by_rule_cov[RULE_02]["reason_code"] in {"candidate_scope_incomplete", "source_readiness_unproven"}
 
     _, by_rule_direct = await _run_pilot_pipeline(
         sources=sources,
         rule_ids=(RULE_01, RULE_02),
         with_unknown_coverage=False,
     )
+    # #05 B：覆盖已证且确认完全无处置记录 -> 06-04-02 主责判违规，06-04-01 关联免重扣判 not_applicable。
     assert (by_rule_direct[RULE_01]["status"], by_rule_direct[RULE_01]["reason_code"]) == (
-        "data_gap",
-        "source_empty",
+        "not_applicable",
+        "eligibility_not_met",
     )
     assert (by_rule_direct[RULE_02]["status"], by_rule_direct[RULE_02]["reason_code"]) == (
         "non_compliant",

@@ -102,10 +102,31 @@ def surgery_document_issues(
     return tuple(issue(row, document_id) for row, document_id in zip(rows, ids))
 
 
-def surgery_document_issue(rows: Sequence[Mapping[str, object]], *, require_body: bool = False) -> str:
+def surgery_document_issue_detail(
+    rows: Sequence[Mapping[str, object]], *, require_body: bool = False,
+) -> tuple[str, str]:
+    """拆分文书身份缺失、正文为空与其他有效性问题，返回 (reason_code, detail_kind)。"""
     if not rows:
-        return "source_empty"
-    return next(filter(None, surgery_document_issues(rows, require_body=require_body)), "")
+        return "source_empty", "source_empty"
+    ids = tuple(str(row.get("document_id") or "").strip() for row in rows)
+    counts = Counter(ids)
+    for row, document_id in zip(rows, ids):
+        if not document_id:
+            return "required_field_missing", "document_id_missing"
+        if counts[document_id] > 1:
+            return "association_failed", "duplicate_document_id"
+        if document_validity_issue(row):
+            return "positive_assertion_not_explicit", "document_invalid"
+        if require_body:
+            if document_content_integrity_issue(row):
+                return "source_truncated", "body_truncated"
+            if not row_has_substantive_clinical_fields(row, ("record_content",)):
+                return "required_field_missing", "body_empty"
+    return "", ""
+
+
+def surgery_document_issue(rows: Sequence[Mapping[str, object]], *, require_body: bool = False) -> str:
+    return surgery_document_issue_detail(rows, require_body=require_body)[0]
 
 
 def conflicting_surgery_keys(reference: Mapping[str, object], candidate: Mapping[str, object]) -> bool:

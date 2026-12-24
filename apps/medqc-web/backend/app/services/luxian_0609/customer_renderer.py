@@ -58,8 +58,449 @@ CUSTOMER_RESULT_KEYS = frozenset(
         "reason_code",
         "evidence_items",
         "criterion_results",
+        "business_status_code",
+        "business_status",
+        "business_status_label",
+        "business_reason_summary",
+        "business_dimension",
+        "data_gap_subcode",
     }
 )
+
+SEVEN_STATE_META: dict[str, dict[str, str]] = {
+    "S01": {"code": "S01", "status": "compliant", "label": "合规", "dimension": "clinical"},
+    "S02": {"code": "S02", "status": "non_compliant", "label": "不合规", "dimension": "clinical"},
+    "S03": {"code": "S03", "status": "not_applicable", "label": "不适用", "dimension": "clinical"},
+    "S04": {"code": "S04", "status": "insufficient_data", "label": "数据不足", "dimension": "system_material"},
+    "S05": {"code": "S05", "status": "manual_review", "label": "需人工复核", "dimension": "clinical"},
+    "S06": {"code": "S06", "status": "evaluation_pending", "label": "暂未到评价时点", "dimension": "system_material"},
+    "S07": {"code": "S07", "status": "technical_failure", "label": "技术异常", "dimension": "system_material"},
+}
+
+_TECHNICAL_ERROR_REASON_CODES = frozenset(
+    {
+        "model_invalid_output",
+        "model_call_failed",
+        "model_timeout",
+        "model_rate_limited",
+        "model_unavailable",
+        "model_response_truncated",
+        "schema_mismatch",
+        "evidence_grounding_failed",
+        "json_parse_error",
+        "llm_client_unconfigured",
+        "source_query_error",
+        "decision_contract_violation",
+        "customer_result_contract_violation",
+        "canonical_result_envelope_invalid",
+        "execution_exception",
+        "internal_error",
+    }
+)
+
+_MANUAL_REVIEW_REASON_CODES = frozenset(
+    {
+        "manual_review_required",
+        "applicability_conflict",
+        "evidence_conflict",
+        "diagnosis_conflict",
+        "malignancy_diagnosis_conflict",
+        "semantic_conflict",
+        "clinical_judgment_required",
+    }
+)
+
+_PENDING_WINDOW_REASON_CODES = frozenset(
+    {
+        "evaluation_window_not_mature",
+        "evaluation_window_not_started",
+    }
+)
+
+_DATA_GAP_SUBCODE_LABELS: dict[str, str] = {
+    "D01": "来源未接入",
+    "D02": "来源查询失败或权限不足",
+    "D03": "必要文书未取得",
+    "D04": "必要字段缺失",
+    "D05": "权威时间缺失",
+    "D06": "事件关联无法确定",
+    "D07": "数据版本或时间冲突",
+    "D08": "材料覆盖范围未证明",
+    "D09": "数据迟到或尚未发布",
+    "D10": "数据质量异常",
+}
+
+_DATA_GAP_SUBCODE_BY_REASON: dict[str, str] = {
+    "source_unavailable": "D01",
+    "source_query_failed": "D02",
+    "target_report_missing": "D03",
+    "rescue_record_missing_after_trigger": "D03",
+    "required_field_missing": "D04",
+    "transfusion_comparison_fields_unavailable": "D04",
+    "authoritative_time_missing": "D05",
+    "authoritative_report_time_missing": "D05",
+    "document_completion_time_missing": "D05",
+    "rescue_end_time_missing": "D05",
+    "positive_assertion_not_explicit": "D05",
+    "association_failed": "D06",
+    "linkage_unresolved": "D06",
+    "authoritative_time_conflict": "D07",
+    "source_empty": "D08",
+    "source_truncated": "D08",
+    "source_readiness_unproven": "D08",
+    "applicability_source_gap": "D08",
+    "candidate_scope_incomplete": "D08",
+    "diagnosis_scope_uncertain": "D08",
+    "report_not_final": "D09",
+    "data_late_arrival": "D09",
+}
+
+_SPECIFIC_S04_REASON_BY_RULE_AND_CODE: dict[tuple[str, str], str] = {
+    ("LX0609-06-01-01", "source_unavailable"): "缺少检查报告",
+    ("LX0609-06-01-01", "source_empty"): "缺少检查报告",
+    ("LX0609-06-01-01", "target_report_missing"): "缺少检查报告",
+    ("LX0609-06-01-02", "source_unavailable"): "缺少检查医嘱或检查前病程依据",
+    ("LX0609-06-01-03", "source_unavailable"): "缺少检查报告",
+    ("LX0609-06-01-03", "source_empty"): "缺少检查报告",
+    ("LX0609-06-01-03", "target_report_missing"): "缺少检查报告",
+    ("LX0609-06-01-04", "source_unavailable"): "缺少检查报告",
+    ("LX0609-06-01-04", "source_empty"): "缺少检查报告",
+    ("LX0609-06-01-04", "target_report_missing"): "缺少检查报告",
+    ("LX0609-06-01-04", "authoritative_report_time_missing"): "缺少检查报告权威时间",
+    ("LX0609-06-01-04", "association_failed"): "检查医嘱与报告关联无法确定",
+    ("LX0609-06-01-05", "source_unavailable"): "缺少检查报告",
+    ("LX0609-06-01-05", "source_empty"): "缺少检查报告",
+    ("LX0609-06-01-05", "target_report_missing"): "缺少检查报告",
+    ("LX0609-06-03-02", "target_report_missing"): "缺少微生物培养报告",
+    ("LX0609-06-03-03", "target_report_missing"): "缺少微生物培养报告",
+    ("LX0609-06-03-04", "target_report_missing"): "缺少微生物培养报告",
+    ("LX0609-06-02-01", "target_report_missing"): "缺少病理检查报告",
+    ("LX0609-06-02-01", "source_empty"): "缺少病理检查报告",
+    ("LX0609-02-01-02", "positive_assertion_not_explicit"): "缺少查房医师职称依据",
+    ("LX0609-02-01-02", "required_field_missing"): "缺少查房医师职称依据",
+    ("LX0609-02-01-02", "physician_title_missing"): "缺少查房医师职称依据",
+    ("LX0609-02-01-02", "source_readiness_unproven"): "缺少查房医师职称依据",
+    ("LX0609-02-01-02", "source_empty"): "缺少查房医师职称依据",
+    ("LX0609-02-01-01", "positive_assertion_not_explicit"): "缺少主治医师查房时间或职称依据",
+    ("LX0609-01-02-01", "document_completion_time_missing"): "缺少首次病程记录完成时间",
+    ("LX0609-01-01-01", "document_completion_time_missing"): "缺少入院记录完成时间",
+    ("LX0609-01-01-01", "authoritative_time_missing"): "缺少入院时间或入院记录时间",
+    ("LX0609-08-01-01", "authoritative_time_missing"): "缺少出院时间或出院记录完成时间",
+    ("LX0609-05-01-04", "authoritative_time_missing"): "缺少病原学标本采样时间",
+}
+
+_SPECIFIC_S04_REASON_BY_RULE: dict[str, str] = {
+    "LX0609-10-01-01": "无法确认经治医师变更",
+    "LX0609-02-01-02": "缺少查房医师职称依据",
+    "LX0609-03-01-01": "未取得有效会诊意见",
+    "LX0609-03-01-02": "未取得有效会诊申请资料",
+    "LX0609-03-01-03": "未取得有效会诊意见",
+    "LX0609-03-01-04": "未取得有效会诊意见",
+    "LX0609-03-01-05": "未取得有效会诊意见",
+    "LX0609-06-01-01": "缺少检查报告",
+    "LX0609-06-01-03": "缺少检查报告",
+    "LX0609-06-01-04": "缺少检查报告",
+    "LX0609-06-01-05": "缺少检查报告",
+    "LX0609-06-03-02": "缺少微生物培养报告",
+    "LX0609-06-03-03": "缺少微生物培养报告",
+    "LX0609-06-03-04": "缺少微生物培养报告",
+    "LX0609-06-02-01": "缺少病理检查报告或覆盖证明",
+    "LX0609-06-02-02": "缺少病理取材资料或覆盖证明",
+    "LX0609-06-02-03": "缺少病理报告或病程覆盖证明",
+    "LX0609-04-02-06": "缺少住院转归或死亡记录依据",
+    "LX0609-04-02-08": "缺少死亡记录或死亡时间依据",
+    "LX0609-04-02-09": "缺少死亡记录权威时间依据",
+    "LX0609-09-02-01": "缺少住院转归或死亡讨论依据",
+    "LX0609-04-01-01": "缺少手术资料覆盖范围证明",
+    "LX0609-04-02-01": "缺少手术记录或手术时间依据",
+    "LX0609-04-04-03": "缺少麻醉方式或麻醉记录单依据",
+    "LX0609-04-05-03": "缺少手术或术后首次病程依据",
+    "LX0609-06-04-01": "缺少危急值报告时间或处置来源证明",
+    "LX0609-06-04-02": "缺少危急值处置来源覆盖证明",
+    "LX0609-05-02-01": "缺少院方正式化疗药品目录或医嘱依据",
+    "LX0609-08-01-02": "缺少出院带药处方或带药明细依据",
+}
+
+_SPECIFIC_S06_REASON_BY_RULE: dict[str, str] = {
+    "LX0609-06-02-01": "病理报告尚未到期",
+    "LX0609-06-02-03": "病理报告尚未到期",
+    "LX0609-09-02-01": "死亡讨论7日时限尚未到期",
+    "LX0609-05-01-03": "抗菌药物48～72小时评价窗未到期",
+    "LX0609-06-01-04": "检查报告后24小时观察窗未到期",
+    "LX0609-06-01-05": "检查报告后24小时观察窗未到期",
+    "LX0609-06-03-03": "培养报告后24小时观察窗未到期",
+    "LX0609-06-03-04": "培养报告后24小时观察窗未到期",
+}
+
+_SPECIFIC_S05_REASON_BY_RULE: dict[str, str] = {
+    "LX0609-08-01-04": "恶性肿瘤诊断存在冲突",
+    "LX0609-01-02-02": "鉴别诊断关联需临床确认",
+    "LX0609-08-01-05": "出院诊疗经过关联需临床确认",
+    "LX0609-04-01-02": "急诊抢救手术判定存在冲突",
+}
+
+
+def _collect_diagnostic_codes(item: Mapping[str, Any]) -> set[str]:
+    codes: set[str] = set()
+    meta = item.get("metadata")
+    sources = [item]
+    if isinstance(meta, Mapping):
+        sources.append(meta)
+        for diag_key in ("model_failure_diagnostics", "delivery_contract_diagnostics"):
+            diag = meta.get(diag_key)
+            if isinstance(diag, Mapping):
+                sources.append(diag)
+    for diag_key in ("model_failure_diagnostics", "delivery_contract_diagnostics"):
+        diag = item.get(diag_key)
+        if isinstance(diag, Mapping):
+            sources.append(diag)
+    for src in sources:
+        for key in ("reason_code", "failure_kind", "error_code", "error_kind", "validation_code"):
+            val = str(src.get(key) or "").strip().lower()
+            if val:
+                codes.add(val)
+        val_codes = src.get("validation_codes")
+        if isinstance(val_codes, (list, tuple, set)):
+            for vc in val_codes:
+                text = str(vc or "").strip().lower()
+                if text:
+                    codes.add(text)
+    return codes
+
+
+def _specific_s07_reason(reason_code: str, diag_codes: set[str]) -> str:
+    all_codes = diag_codes | ({reason_code} if reason_code else set())
+    if any("grounding" in code for code in all_codes):
+        return "模型引用证据校验失败"
+    if any(code in {"schema_mismatch", "model_invalid_output", "json_parse_error"} for code in all_codes):
+        return "模型输出格式校验失败"
+    if any("timeout" in code for code in all_codes):
+        return "模型调用超时"
+    if any("rate_limit" in code for code in all_codes):
+        return "模型服务限流"
+    if any(code in {"source_query_error", "source_query_failed"} for code in all_codes):
+        return "数据来源查询异常"
+    if any(code in {"customer_result_contract_violation", "decision_contract_violation"} for code in all_codes):
+        return "结果交付合同校验失败"
+    return "模型或系统执行异常"
+
+
+def _specific_s04_reason(
+    rule_id: str,
+    reason_code: str,
+    item: Mapping[str, Any],
+    subcode: str,
+) -> str:
+    facts = item.get("customer_display_facts")
+    if isinstance(facts, Mapping):
+        fk = str(facts.get("failure_kind") or "").strip().lower()
+        if "title" in fk or "physician_title" in fk:
+            return "缺少查房医师职称依据"
+        if "handoff" in fk or "physician_change" in fk:
+            return "无法确认经治医师变更"
+        if "consultation" in fk and "opinion" in fk:
+            return "未取得有效会诊意见"
+        if "chemotherapy_catalog" in fk or "catalog_unconfirmed" in fk:
+            return "缺少院方正式化疗药品目录依据"
+    exact = _SPECIFIC_S04_REASON_BY_RULE_AND_CODE.get((rule_id, reason_code))
+    if exact:
+        return exact
+    by_rule = _SPECIFIC_S04_REASON_BY_RULE.get(rule_id)
+    if by_rule:
+        return by_rule
+    missing_sources = item.get("missing_sources")
+    if not isinstance(missing_sources, list):
+        details = item.get("data_gap_details")
+        missing_sources = details.get("missing_sources") if isinstance(details, Mapping) else None
+    if isinstance(missing_sources, list):
+        cleaned = [str(s).strip() for s in missing_sources if isinstance(s, str) and str(s).strip()]
+        if cleaned:
+            return f"缺少{'、'.join(cleaned[:2])}"
+    missing_fields = item.get("missing_fields")
+    if not isinstance(missing_fields, list):
+        details = item.get("data_gap_details")
+        missing_fields = details.get("missing_fields") if isinstance(details, Mapping) else None
+    if isinstance(missing_fields, list):
+        cleaned = [str(f).strip() for f in missing_fields if isinstance(f, str) and str(f).strip()]
+        if cleaned:
+            return f"缺少{'、'.join(cleaned[:2])}"
+    details = item.get("data_gap_details")
+    if isinstance(details, Mapping):
+        label = str(details.get("reason_label") or "").strip()
+        if label and label not in {"待核实", "资料待核实", "现有数据不足"}:
+            return label
+    return _DATA_GAP_SUBCODE_LABELS.get(subcode, "缺少必要受控资料")
+
+
+def project_seven_state_status(item: Mapping[str, Any]) -> dict[str, Any]:
+    """将任意 Canonical 或历史质控条目投影为统一七态（S01–S07）及具体原因说明。
+
+    不修改底层 `status` / `result_status` / `display_status` / `is_compliant`，
+    确保向后兼容 Canonical 存储与历史接口；严禁把技术异常投成不合规或人工复核。
+    """
+
+    rule_id = str(
+        item.get("rule_id") or item.get("rule_code") or item.get("qc_point_id") or ""
+    ).strip().upper()
+    raw_status = str(
+        item.get("status") or item.get("result_status") or ""
+    ).strip().lower()
+    if not raw_status:
+        if item.get("is_confirmed_issue") is True or item.get("is_compliant") is False:
+            raw_status = "non_compliant"
+        elif item.get("is_compliant") is True:
+            raw_status = "compliant"
+    reason_code = str(item.get("reason_code") or "").strip().lower()
+    diag_codes = _collect_diagnostic_codes(item)
+    facts = item.get("customer_display_facts")
+    failure_kind = (
+        str(facts.get("failure_kind") or "").strip().lower()
+        if isinstance(facts, Mapping)
+        else ""
+    )
+    verification_kind = (
+        str(facts.get("verification_kind") or "").strip().lower()
+        if isinstance(facts, Mapping)
+        else ""
+    )
+
+    # 1. 技术异常硬红线：绝不误判为医生违规(S02)或推给医生人工复核(S05)
+    if (
+        raw_status in {"technical_error", "failed", "error", "technical_error_internal", "rejected_by_system"}
+        or reason_code in _TECHNICAL_ERROR_REASON_CODES
+        or any(code in _TECHNICAL_ERROR_REASON_CODES for code in diag_codes)
+    ):
+        meta = SEVEN_STATE_META["S07"]
+        detail = _specific_s07_reason(reason_code, diag_codes)
+        return {
+            "business_status_code": meta["code"],
+            "business_status": meta["status"],
+            "business_status_label": meta["label"],
+            "business_reason_summary": f"{meta['label']}·{detail}",
+            "business_dimension": meta["dimension"],
+            "data_gap_subcode": None,
+        }
+
+    # 2. 确定合规 / 确定不合规 / 确定不适用
+    if raw_status == "compliant":
+        meta = SEVEN_STATE_META["S01"]
+        return {
+            "business_status_code": meta["code"],
+            "business_status": meta["status"],
+            "business_status_label": meta["label"],
+            "business_reason_summary": meta["label"],
+            "business_dimension": meta["dimension"],
+            "data_gap_subcode": None,
+        }
+
+    if raw_status == "non_compliant":
+        meta = SEVEN_STATE_META["S02"]
+        return {
+            "business_status_code": meta["code"],
+            "business_status": meta["status"],
+            "business_status_label": meta["label"],
+            "business_reason_summary": meta["label"],
+            "business_dimension": meta["dimension"],
+            "data_gap_subcode": None,
+        }
+
+    if raw_status == "not_applicable":
+        meta = SEVEN_STATE_META["S03"]
+        return {
+            "business_status_code": meta["code"],
+            "business_status": meta["status"],
+            "business_status_label": meta["label"],
+            "business_reason_summary": meta["label"],
+            "business_dimension": meta["dimension"],
+            "data_gap_subcode": None,
+        }
+
+    # 3. 暂未到评价时点 (S06)：触发事件已确认发生但观察窗尚未届满
+    if reason_code in _PENDING_WINDOW_REASON_CODES or failure_kind in _PENDING_WINDOW_REASON_CODES:
+        meta = SEVEN_STATE_META["S06"]
+        detail = _SPECIFIC_S06_REASON_BY_RULE.get(rule_id, "观察时限尚未届满")
+        return {
+            "business_status_code": meta["code"],
+            "business_status": meta["status"],
+            "business_status_label": meta["label"],
+            "business_reason_summary": f"{meta['label']}·{detail}",
+            "business_dimension": meta["dimension"],
+            "data_gap_subcode": None,
+        }
+
+    # 4. 需人工复核 (S05)：材料齐全且存在明确临床冲突或需专业判断
+    is_malignancy_uncertain = (
+        rule_id == "LX0609-08-01-04"
+        and verification_kind == "malignant_diagnosis_applicability_uncertain"
+    )
+    is_malignancy_conflict = rule_id == "LX0609-08-01-04" and (
+        reason_code in {"association_failed", "applicability_conflict", "evidence_conflict", "manual_review_required"}
+        or "conflict" in failure_kind
+        or is_malignancy_uncertain
+    )
+    is_explicit_manual_review = (
+        reason_code in _MANUAL_REVIEW_REASON_CODES
+        or failure_kind in {"rescue_evidence_conflict", "diagnosis_conflict", "malignancy_diagnosis_conflict"}
+        or is_malignancy_conflict
+        or raw_status in {"uncertain", "evaluation_unknown", "ai_suggested_non_compliant", "ai_suggested_compliant"}
+    )
+    if is_explicit_manual_review:
+        meta = SEVEN_STATE_META["S05"]
+        if is_malignancy_uncertain and reason_code not in {"association_failed", "applicability_conflict", "evidence_conflict"}:
+            detail = "恶性肿瘤诊断待排需临床复核"
+        else:
+            detail = _SPECIFIC_S05_REASON_BY_RULE.get(
+                rule_id,
+                "临床证据存在冲突" if "conflict" in reason_code or "conflict" in failure_kind else "需临床专业确认",
+            )
+        return {
+            "business_status_code": meta["code"],
+            "business_status": meta["status"],
+            "business_status_label": meta["label"],
+            "business_reason_summary": f"{meta['label']}·{detail}",
+            "business_dimension": meta["dimension"],
+            "data_gap_subcode": None,
+        }
+
+    # 5. 未执行（暂停规则占位等）
+    if raw_status == "not_executed":
+        if reason_code == "policy_definition_pending":
+            return {
+                "business_status_code": None,
+                "business_status": "not_executed",
+                "business_status_label": "未执行",
+                "business_reason_summary": "未执行·规则口径待明确暂停",
+                "business_dimension": "system_material",
+                "data_gap_subcode": None,
+            }
+        meta = SEVEN_STATE_META["S04"]
+        return {
+            "business_status_code": meta["code"],
+            "business_status": meta["status"],
+            "business_status_label": meta["label"],
+            "business_reason_summary": "数据不足·该项本次未完成执行",
+            "business_dimension": meta["dimension"],
+            "data_gap_subcode": "D08",
+        }
+
+    # 6. 数据不足 (S04) —— 默认输出具体缺项原因，严禁笼统“待核实”
+    meta = SEVEN_STATE_META["S04"]
+    subcode = _DATA_GAP_SUBCODE_BY_REASON.get(reason_code, "D08")
+    if rule_id == "LX0609-10-01-01" and reason_code in {"source_empty", "source_readiness_unproven"}:
+        subcode = "D01" if reason_code == "source_empty" else "D08"
+    elif rule_id == "LX0609-02-01-02" and reason_code in {"positive_assertion_not_explicit", "required_field_missing"}:
+        subcode = "D04"
+    elif rule_id in {"LX0609-03-01-01", "LX0609-03-01-03", "LX0609-03-01-04", "LX0609-03-01-05"} and reason_code in {"source_empty", "source_unavailable"}:
+        subcode = "D03"
+    detail = _specific_s04_reason(rule_id, reason_code, item, subcode)
+    return {
+        "business_status_code": meta["code"],
+        "business_status": meta["status"],
+        "business_status_label": meta["label"],
+        "business_reason_summary": f"{meta['label']}·{detail}",
+        "business_dimension": meta["dimension"],
+        "data_gap_subcode": subcode,
+    }
 
 _SAFE_CODE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 _CUSTOMER_MESSAGES = {
@@ -214,6 +655,10 @@ _FINALIZER_RULE_DATA_GAP_CUSTOMER_MESSAGES = {
         "LX0609-07-04-01",
         "transfusion_comparison_fields_unavailable",
     ): "已确认存在术中输血，但三份文书的比对资料不完整，暂时无法完成一致性核对。",
+    (
+        "LX0609-06-02-01",
+        "evaluation_window_not_mature",
+    ): "病理检查报告尚未到期，暂未到评价时点，本次暂不判定病理报告缺失。",
 }
 _DEFAULT_FINALIZER_DATA_GAP_CUSTOMER_MESSAGE = (
     "现有资料不足，暂时无法完成本项质控；请补充或同步相关资料后重新评估。"
@@ -1332,6 +1777,11 @@ _RULE_NOT_APPLICABLE_MESSAGES = {
         "阳性细菌培养结果的 24 小时评价窗口尚未结束",
         "截至本次冻结评价时点，阳性培养报告出具后尚未满 24 小时，本次暂不判定分析缺失。",
         "无需提前补写；请在评价窗口结束后按届时病历资料重新评估。",
+    ),
+    ("LX0609-06-02-01", "evaluation_window_not_mature"): (
+        "病理检查报告尚未到期，暂不判定报告缺失",
+        "截至本次冻结评价时点，病理检查报告尚未达到评价时限，本次暂不判定病理报告缺失。",
+        "无需提前补写；请在病理报告出具或到期后按届时病历资料重新评估。",
     ),
     ("LX0609-06-02-02", "trigger_absent_complete"): (
         "本次未发现病理取材事件",
@@ -2680,6 +3130,8 @@ def project_saved_item_for_role(item: Any, *, role: Literal["doctor", "admin"]) 
     if role != "doctor" or not isinstance(row, dict):
         return row
     row.pop("data_gap_details", None)
+    if row.get("data_gap_subcode") is not None:
+        row.pop("data_gap_subcode", None)
     rule_id = row.get("rule_id") or row.get("rule_code") or row.get("qc_point_id")
     if rule_id == "LX0609-06-04-01":
         return row
@@ -6065,6 +6517,10 @@ def handbook_customer_message(
         if normalized_rule_id == "LX0609-06-02-01":
             # 病理事件中还包含取消和关联未决的申请，事件总数不能充当报告份数。
             if normalized_status == "data_gap":
+                if str(facts.get("reason_code") or "").strip().lower() == "evaluation_window_not_mature":
+                    return _RULE_NOT_APPLICABLE_MESSAGES[
+                        ("LX0609-06-02-01", "evaluation_window_not_mature")
+                    ]
                 if event_count == 0:
                     return (
                         "本次未见可核对的病理检查或报告，暂无法判断报告是否齐全。",
@@ -6795,6 +7251,15 @@ def render_luxian_0609_customer_result(
         "evidence_items": [],
         "criterion_results": [],
     }
+    seven_state = project_seven_state_status(
+        {
+            "rule_id": decision.rule_id,
+            "status": status,
+            "reason_code": result["reason_code"],
+            "customer_display_facts": safe_customer_display_facts,
+        }
+    )
+    result.update(seven_state)
     if (
         decision.final_state is CustomerFinalState.DATA_GAP
         and isinstance(safe_customer_display_facts, Mapping)

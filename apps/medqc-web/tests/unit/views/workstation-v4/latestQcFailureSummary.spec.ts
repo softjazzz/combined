@@ -58,7 +58,7 @@ describe('病历池失败语义传到最终展示', () => {
     } })
     const admin = resolveResultPresentation(record.latestQcSummary)
     expect(admin.issueSummary).toContain('质控部分完成 · 正式启用 51/52 项 · 未完成 1 项 · 暂停占位 31 项')
-    expect(admin.issueSummary).toContain('待核实 8')
+    expect(admin.issueSummary).toContain('数据不足 8')
     const doctor = resolveResultPresentation(record.latestQcSummary, undefined, { confirmedOnly: true })
     expect(doctor.issueSummary).toBe('已返回结果中未发现确定问题')
     expect(doctor.resultStatus).not.toBe('completed')
@@ -69,7 +69,7 @@ describe('病历池失败语义传到最终展示', () => {
       status: 'technical_error', reason_code: 'saved_partial_result_invalid',
     } })
     expect(resolveResultPresentation(record.latestQcSummary)).toMatchObject({
-      resultLabel: '结果校验异常', issueSummary: '请复核结果交付',
+      resultLabel: '技术异常', issueSummary: '请复核结果交付',
     })
   })
 

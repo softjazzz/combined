@@ -698,6 +698,84 @@ def _cdm_auto_ordinary_discharge_sources_ready(
     return True
 
 
+def _is_valid_ordinary_discharge_title(title: str) -> bool:
+    """认可常见普通出院文书标题（含空标题），严禁接受死亡/讨论/查房/草稿/作废类标题。"""
+    compact = re.sub(r"\s+", "", title)
+    if not compact:
+        return True
+    if any(bad in compact for bad in ("死亡", "讨论", "查房", "作废", "撤销", "草稿")):
+        return False
+    if compact in _STANDARD_DISCHARGE_TITLES:
+        return True
+    return "出院" in compact
+
+
+def _select_ordinary_discharge_row(
+    discharges: Sequence[tuple[str, Mapping[str, Any]]],
+) -> tuple[str, Mapping[str, Any]] | None:
+    """多份出院记录时去重空壳与完全重复版本，存在无冲突多版本时选最新权威版；存在冲突返回 None。"""
+    if not discharges:
+        return None
+    substantive = [
+        (ref, row)
+        for ref, row in discharges
+        if any(
+            _clean(row.get(k))
+            for k in ("record_content", "treatment_course", "discharge_condition", "discharge_sympton_condition")
+        )
+    ]
+    if not substantive:
+        return None
+    if len(substantive) == 1:
+        return substantive[0]
+    # 存在任意死亡记录/死亡标题或无效文书状态时一律 fail-closed。
+    for _, row in substantive:
+        if "死亡" in _clean(row.get("document_title")):
+            return None
+        if affirmative_row_validity_issue(row, source_key="discharge_record"):
+            return None
+    # 同 document_id 若内容不同属于版本冲突，直接 fail-closed；完全相同则去重。
+    deduped: list[tuple[str, Mapping[str, Any]]] = []
+    by_id: dict[str, dict[str, Any]] = {}
+    for ref, row in substantive:
+        doc_id = _clean(row.get("document_id") or row.get("id"))
+        normalized = dict(row)
+        if doc_id:
+            prev = by_id.get(doc_id)
+            if prev is not None:
+                if prev != normalized:
+                    return None
+                continue
+            by_id[doc_id] = normalized
+        elif any(dict(existing) == normalized for _, existing in deduped):
+            continue
+        deduped.append((ref, row))
+    if len(deduped) == 1:
+        return deduped[0]
+    # 多份不同版本若出院日期跨天冲突则 fail-closed；否则按权威文书时间取最新一份。
+    dis_dates = {
+        dt.date()
+        for _, row in deduped
+        if (dt := parse_authoritative_datetime(row.get("discharge_time") or row.get("discharge_datetime"))) is not None
+    }
+    if len(dis_dates) > 1:
+        return None
+    from .source_evidence_reader import authoritative_document_time_value
+
+    timed: list[tuple[datetime, str, str, Mapping[str, Any]]] = []
+    for ref, row in deduped:
+        clock = parse_authoritative_datetime(
+            authoritative_document_time_value(row)
+            or row.get("discharge_datetime")
+            or row.get("discharge_time")
+        )
+        if clock is None:
+            return None
+        timed.append((clock, _clean(row.get("document_id") or row.get("id")), ref, row))
+    _, _, best_ref, best_row = max(timed, key=lambda item: (item[0], item[1], item[2]))
+    return best_ref, best_row
+
+
 def _evaluate_ordinary_discharge_outcome_safety(
     doc: Mapping[str, Any],
     reg: Mapping[str, Any],
@@ -705,16 +783,15 @@ def _evaluate_ordinary_discharge_outcome_safety(
     resolved_condition: str,
     resolved_order: str,
 ) -> str:
-    """严格分诊普通出院转归，返回 'fast_pass' | 'needs_semantics' | 'reject'。
+    """分诊普通出院转归，返回 'fast_pass' | 'needs_semantics' | 'reject'。
 
     安全规则：
     1. 任何显式死亡转归、死亡时间戳或院内临床死亡叙述一律 fail-closed（reject）；
-    2. 任何非标准/不明转归（转院、自动出院、非医嘱离院、签字出院、放弃治疗、未愈、危重、濒死、其他、不详、未知、转归未知）
-       均不得走零调用快路径；
-    3. 严禁使用自由文本正向关键词正则快放行：仅当结构化转归列精确命中权威存活词表
-       （治愈/好转/临床治愈/痊愈）且全篇零死亡/零歧义信号时，才允许 fast_pass；
-    4. 当仅存在自由文本「出院情况」叙述（结构化转归列为空）或正文含死亡字样时，一律返回
-       needs_semantics，交由受控语义核验（无模型或非确认常规存活出院均 fail-closed 保留 data_gap）。
+    2. 不在 LLM 前对“自动出院/转院/未愈/放弃治疗/病情恶化/好转+转院”或非死亡语境词硬拒，
+       统一路由至共享转归 LLM（needs_semantics）结合全文识别真实存活离院 vs 死亡/冲突；
+    3. 仅当结构化转归列精确命中权威存活词表（治愈/好转/临床治愈/痊愈）且全篇零死亡/零歧义/
+       零非标准离院信号时，才允许零调用 fast_pass；
+    4. 严禁仅凭“出院”二字、病案首页或单条诊断 discharge_condition 推定存活。
     """
     if any(_clean(src.get(key)) for src in (reg, doc) for key in ("death_datetime", "death_time")):
         return "reject"
@@ -724,7 +801,7 @@ def _evaluate_ordinary_discharge_outcome_safety(
     record_content = _clean(doc.get("record_content"))
     treatment_course = _clean(doc.get("treatment_course"))
 
-    # 1. 硬拦截：结构化死亡字段或明确临床死亡叙述。
+    # 1. 硬拦截：仅对显式死亡字段或明确院内临床死亡叙述 fail-closed。
     for val in (*reg_outcome_values, *doc_outcome_values):
         if val and (_is_explicit_death_outcome(val) or _EXPLICIT_DEATH_OUTCOME_SUBSTRING.search(val)):
             return "reject"
@@ -734,31 +811,20 @@ def _evaluate_ordinary_discharge_outcome_safety(
         if text and _HARD_DEATH_NARRATIVE_PATTERN.search(text):
             return "reject"
 
-    # 2. 登记表非中性转归若含明确未知/非标准枚举（如“其他/不详/未知/未愈/恶化/放弃治疗”），硬拦截。
-    _HARD_REJECT_NARRATIVE_RE = re.compile(
-        r"(?:放弃治疗|放弃抢救|拒绝继续治疗|病情恶化|恶化|未愈|未见好转|濒死|转归未知|转归不详)"
-    )
-    _SOFT_LLM_DISCHARGE_MODE_RE = re.compile(
-        r"(?:自动出院|签字出院|非医嘱离院|医嘱转院|转院|转上级医院|转外院)"
-    )
+    # 2. 其余非标准转归（自动出院/签字出院/转院/未愈/放弃治疗/病情恶化/不明枚举）、
+    #    结构化与正文离院方式差异、或正文提及死亡风险/既往史/他人死亡，一律交给共享 LLM 语义核验。
+    needs_semantics = False
     for val in reg_outcome_values:
         if not val or val in _NEUTRAL_PATIENT_LIFECYCLE_STATUSES:
             continue
-        if _AMBIGUOUS_STRUCTURED_OUTCOME_PATTERN.search(val):
-            return "reject"
+        if _AMBIGUOUS_STRUCTURED_OUTCOME_PATTERN.search(val) or val in _EXPLICIT_UNKNOWN_OUTCOME_ENUM:
+            needs_semantics = True
 
-    # 3. 先完成全部硬冲突与硬拦截检查（严禁结构化转院/自动出院或死亡提及提前 return 绕过后续恶化/放弃治疗/矛盾核验）：
-    #    - 明确放弃治疗/拒绝继续治疗/恶化/未愈/濒死或显式不明枚举一律硬拦截；
-    #    - 结构化字段声明“好转/治愈”而正文声明“自动出院/签字出院/非医嘱离院/转院”属明确结构化与正文矛盾，硬拦截；
-    #    - 全部硬性保护通过后，无矛盾的普通转院/自动出院、风险告知/既往家属死亡史或纯自由文本，统一路由至受控 LLM 语义核验。
-    needs_semantics = False
     strict_doc_enum_values = [_clean(doc.get(key)) for key in _STRICT_STRUCTURED_OUTCOME_ENUM_FIELDS]
     for val in strict_doc_enum_values:
-        if val and _AMBIGUOUS_STRUCTURED_OUTCOME_PATTERN.search(val):
-            if _SOFT_LLM_DISCHARGE_MODE_RE.search(val) and not _HARD_REJECT_NARRATIVE_RE.search(val):
-                needs_semantics = True
-                continue
-            return "reject"
+        if val and (_AMBIGUOUS_STRUCTURED_OUTCOME_PATTERN.search(val) or val in _EXPLICIT_UNKNOWN_OUTCOME_ENUM):
+            needs_semantics = True
+
     for cond_val in (
         _clean(doc.get("discharge_condition")),
         _clean(doc.get("discharge_sympton_condition")),
@@ -766,36 +832,20 @@ def _evaluate_ordinary_discharge_outcome_safety(
     ):
         if not cond_val:
             continue
-        if cond_val in _EXPLICIT_UNKNOWN_OUTCOME_ENUM or _HARD_REJECT_NARRATIVE_RE.search(cond_val):
-            return "reject"
-        if _AMBIGUOUS_CONDITION_NARRATIVE_PATTERN.search(cond_val):
-            if _SOFT_LLM_DISCHARGE_MODE_RE.search(cond_val):
-                needs_semantics = True
-                continue
-            return "reject"
+        if cond_val in _EXPLICIT_UNKNOWN_OUTCOME_ENUM or _AMBIGUOUS_CONDITION_NARRATIVE_PATTERN.search(cond_val):
+            needs_semantics = True
+
     if resolved_order and (
         resolved_order in _EXPLICIT_UNKNOWN_OUTCOME_ENUM
-        or _HARD_REJECT_NARRATIVE_RE.search(resolved_order)
-        or (
-            _AMBIGUOUS_NARRATIVE_OUTCOME_PATTERN.search(resolved_order)
-            and not _SOFT_LLM_DISCHARGE_MODE_RE.search(resolved_order)
-        )
+        or _AMBIGUOUS_NARRATIVE_OUTCOME_PATTERN.search(resolved_order)
     ):
-        return "reject"
+        needs_semantics = True
 
     has_authoritative_structured_alive = any(
         _clean(src.get(field)) in _AUTHORITATIVE_STRUCTURED_ALIVE_OUTCOMES
         for src in (reg, doc)
         for field in _AUTHORITATIVE_STRUCTURED_ALIVE_FIELDS
     )
-
-    # 4. 正文硬拦截必须对所有记录（含结构化转院/自动出院）无条件执行；
-    #    权威结构化存活列（好转/治愈）与正文自动出院/转院同时出现且属于明确矛盾时硬拦截。
-    for text in (record_content, treatment_course):
-        if not text:
-            continue
-        if _HARD_REJECT_NARRATIVE_RE.search(text):
-            return "reject"
 
     all_doc_texts = (
         *doc_outcome_values,
@@ -804,24 +854,18 @@ def _evaluate_ordinary_discharge_outcome_safety(
         record_content,
         treatment_course,
     )
-    has_death_mention = any(
-        marker in text
-        for text in all_doc_texts
-        if text
-        for marker in _DEATH_MENTION_MARKERS
-    )
-    for text in (record_content, treatment_course):
-        if text and has_authoritative_structured_alive and _SOFT_LLM_DISCHARGE_MODE_RE.search(text):
-            return "reject"
-    if has_death_mention:
+    if any(marker in text for text in all_doc_texts if text for marker in _DEATH_MENTION_MARKERS):
         needs_semantics = True
     if any(
-        text and (_AMBIGUOUS_NARRATIVE_OUTCOME_PATTERN.search(text) or _SOFT_LLM_DISCHARGE_MODE_RE.search(text))
+        text and (
+            _AMBIGUOUS_NARRATIVE_OUTCOME_PATTERN.search(text)
+            or _AMBIGUOUS_CONDITION_NARRATIVE_PATTERN.search(text)
+        )
         for text in (resolved_condition, resolved_order, record_content, treatment_course)
     ):
         needs_semantics = True
 
-    # 5. 仅权威结构化存活转归（且未触发任何语义复核需求）允许零调用快路径；
+    # 3. 仅权威结构化存活转归（且未触发任何语义复核需求）允许零调用快路径；
     #    其余一律路由至四规则共享的受控 LLM 语义核验。
     if has_authoritative_structured_alive and not needs_semantics:
         return "fast_pass"
@@ -849,7 +893,10 @@ def inspect_ordinary_discharge_refs(
         discharges = materials.document_rows("discharge_record", snapshot=snapshot)
     except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
         return empty
-    if len(registrations) > 1 or len(discharges) != 1:
+    if len(registrations) > 1:
+        return empty
+    selected_discharge = _select_ordinary_discharge_row(discharges)
+    if selected_discharge is None:
         return empty
 
     submitted_ok = submitted_sample_has_sources(
@@ -901,7 +948,7 @@ def inspect_ordinary_discharge_refs(
     if dis_scope is not None and dis_scope.get("status") not in AFFIRMATIVE_SCOPE_STATES:
         return empty
 
-    doc_ref, doc = discharges[0]
+    doc_ref, doc = selected_discharge
     resolved_condition, resolved_order, has_dup_condition = _resolve_discharge_condition_and_order(doc)
     has_substantive_discharge_text = any(
         _clean(doc.get(k))
@@ -911,15 +958,18 @@ def inspect_ordinary_discharge_refs(
         (reg_ref is not None and affirmative_row_validity_issue(reg, source_key="inpat_registration"))
         or affirmative_row_validity_issue(doc, source_key="discharge_record")
         or discharge_narrative_issue((doc,))
-        or _clean(doc.get("document_title")) not in _STANDARD_DISCHARGE_TITLES
-        or has_dup_condition
+        or not _is_valid_ordinary_discharge_title(_clean(doc.get("document_title")))
         or not has_substantive_discharge_text
+        or has_dup_condition
     ):
         return empty
 
     # 缺少显式“出院情况”或出院医嘱为空/模板时：绝不允许走零调用快路径，
     # 但允许路由至受控 LLM 全文核验（由模型结合合法全文判断是否真实记载存活出院，且严禁仅凭出院医嘱判存活）。
-    incomplete_for_fast_pass = (not resolved_condition) or is_empty_template_discharge_order(resolved_order)
+    incomplete_for_fast_pass = (
+        (not resolved_condition)
+        or is_empty_template_discharge_order(resolved_order)
+    )
 
     outcome_safety = _evaluate_ordinary_discharge_outcome_safety(
         doc,
@@ -1007,9 +1057,14 @@ def inspect_ordinary_discharge_refs(
 
     if _has_visit_identity_mismatch(snapshot, participating_rows):
         return empty
-    if not admission or not end or end < admission or documented != end or (frozen and end > frozen):
+    if not admission or not end or end < admission or not documented or documented < admission:
         return empty
-    for key, expected in (("admission_date", admission), ("discharge_date", end)):
+    # 允许登记表与出院记录间因系统落库产生的同日/分钟级微小时间差（<=24h），超24h视为明确冲突。
+    if abs((documented - end).total_seconds()) > 86400:
+        return empty
+    if frozen and (end > frozen or documented > frozen):
+        return empty
+    for key, expected in (("admission_date", admission), ("discharge_date", documented)):
         if _clean(doc.get(key)) and parse_authoritative_date(doc[key]) != expected.date():
             return empty
 

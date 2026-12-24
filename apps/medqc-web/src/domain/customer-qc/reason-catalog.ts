@@ -13,6 +13,7 @@ export interface CustomerReasonDescriptor {
 
 const DEFAULT_SUGGESTION = '请按质控要求补充或修正记录。'
 const DATA_GAP_SUGGESTION = '请补充或同步所需数据后重新评估。'
+const TECHNICAL_ERROR_SUGGESTION = '系统未能完成本项判定（非医生书写问题），请重试或联系信息科排查技术异常。'
 
 const REASON_CATALOG: CustomerReasonDescriptor[] = [
   {
@@ -116,9 +117,9 @@ export function resolveCustomerReason(
   }
   if (status === 'technical_error') {
     return {
-      summary: '本次质控暂未完成。',
-      detail: '系统未能可靠完成本项判断。',
-      suggestion: DATA_GAP_SUGGESTION,
+      summary: '本次质控暂未完成（技术异常）。',
+      detail: '系统未能可靠完成本项判断，不计入医生临床缺陷。',
+      suggestion: TECHNICAL_ERROR_SUGGESTION,
     }
   }
   if (status === 'evaluation_unknown') {

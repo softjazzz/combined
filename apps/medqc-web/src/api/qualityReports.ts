@@ -34,6 +34,8 @@ export interface ReportMetrics {
   qc_ready_total: number
   qc_unavailable_total?: number
   scored_total: number | null
+  graded_total?: number | null
+  grade_withheld_total?: number | null
   average_score: number | null
   top_grade_name?: string | null
   top_grade_rate: number | null
@@ -78,6 +80,8 @@ export interface RecordQualityReport {
     standard_id: string | null
     standard_name: string | null
     standard_updated_at: string | null
+    critical_rule_config_status?: 'configured' | 'not_configured' | null
+    critical_rule_config_gap?: string | null
   }
   source_status?: {
     review: 'available' | 'unavailable'
@@ -113,6 +117,13 @@ export interface ReportCaseRow {
   completed_at: string
   score: number | null
   grade: string | null
+  grade_withheld?: boolean
+  grade_display?: string | null
+  score_display?: string | null
+  evaluable_coverage?: number | null
+  coverage_summary?: string | null
+  grade_withheld_reasons?: string[]
+  suppressed_defect_count?: number
   score_status: 'scored' | 'no_standard' | 'unavailable'
   veto_hit: boolean | null
   review_state: string | null

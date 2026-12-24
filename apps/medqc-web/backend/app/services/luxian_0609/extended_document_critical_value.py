@@ -74,6 +74,9 @@ class CriticalValueInput:
     has_crisis_record: bool = False
     # 专篇的正式书写时间，独立于治疗实施时间。
     written_times: Mapping[str, datetime] | None = None
+    # #05 B：危急值处置相关来源（专表+病程）覆盖是否已证完整；未证时维持 candidate_scope_incomplete，
+    # 已证且确无处置记录时由 06-04-02 主责判违规、06-04-01 关联免重扣。
+    disposition_scope_complete: bool = False
 
 
 @dataclass(frozen=True)
@@ -471,6 +474,7 @@ def _select_event_disposition_and_outcome(
     rule_id: str,
     event: _CriticalValueEvent,
     dispositions: Sequence[CriticalValueDisposition],
+    scope_complete: bool = False,
 ) -> tuple[datetime | None, float | None, str]:
     """同一事件只在此处选取处置和判定时限，时间缺口不能升级为未实施。"""
     presence = rule_id == "LX0609-06-04-02"
@@ -511,7 +515,7 @@ def _select_event_disposition_and_outcome(
         return None, None, "authoritative_time_conflict"
     if not valid:
         if presence:
-            return None, None, "record_unconfirmed" if reviewing_material(rule_id) else "unhandled"
+            return None, None, "record_unconfirmed" if not scope_complete else "unhandled"
         if states == {"unperformed"}:
             return None, None, "unperformed_only"
         return None, None, "unhandled"
@@ -746,6 +750,7 @@ def evaluate_critical_value_rules(
                     first, interval, outcome = _select_event_disposition_and_outcome(
                         rule_id=rule_id, event=event,
                         dispositions=dispositions_by_event[event.event_key],
+                        scope_complete=inputs.disposition_scope_complete,
                     )
                 if written and elapsed is not None and outcome != "association_failed":
                     # 两条规则核对的是书写。有专篇即可核对存在性；晚记录本身不证明首次处置超时。
@@ -810,10 +815,16 @@ def evaluate_critical_value_rules(
                 )
                 if handled:
                     final_state, reason_code = "compliant", "requirement_satisfied"
-                elif reviewing_material(rule_id):
-                    final_state, reason_code = "data_gap", "source_empty"
+                elif not inputs.disposition_scope_complete:
+                    # 覆盖未证时明确报 candidate_scope_incomplete（不再错报为 source_empty）。
+                    final_state, reason_code = "data_gap", "candidate_scope_incomplete"
                 else:
+                    # #05 B：覆盖已证且确认完全无处置记录，由 06-04-02 主责判违规。
                     final_state, reason_code = "non_compliant", "required_document_missing"
+                    additional_display_facts = {
+                        "dedup_group_key": "critical_value:unhandled",
+                        "is_deduction_counted": True,
+                    }
             else:
                 handled = bool(event_results) and all(
                     item["outcome"] == "timely" for item in event_results
@@ -863,13 +874,23 @@ def evaluate_critical_value_rules(
                             "issue": issue,
                         }
                     elif any(item[0] for item in maturity_checks):
-                        final_state = "data_gap"
                         if has_late_unconfirmed:
-                            reason_code = "linkage_unresolved"
+                            final_state, reason_code = "data_gap", "linkage_unresolved"
                         elif has_unknown_assertion:
-                            reason_code = "positive_assertion_not_explicit"
+                            final_state, reason_code = "data_gap", "positive_assertion_not_explicit"
+                        elif inputs.disposition_scope_complete:
+                            # #05 B：已成熟且覆盖已证确认完全无处置记录 -> 06-04-02 主责判违规，
+                            # 06-04-01 关联展示且同一缺陷不重复扣分。
+                            final_state, reason_code = "not_applicable", "eligibility_not_met"
+                            additional_display_facts = {
+                                "dedup_group_key": "critical_value:unhandled",
+                                "linked_primary_rule_id": "LX0609-06-04-02",
+                                "is_deduction_counted": False,
+                                "linked_defect_note": "确认完全无处置记录，已由危急值处置记录规则（LX0609-06-04-02）主责判违规，不重复扣分",
+                            }
                         else:
-                            reason_code = "source_empty"
+                            # 覆盖未证时准确报 candidate_scope_incomplete（不再错报为 source_empty）。
+                            final_state, reason_code = "data_gap", "candidate_scope_incomplete"
                     elif has_late_unconfirmed:
                         final_state, reason_code = "data_gap", "linkage_unresolved"
                     else:

@@ -1498,27 +1498,37 @@ def test_provider_queries_selected_rule_source_union_once_in_stable_order() -> N
     )
 
     assert calls == sorted(calls)
+    # MEDQC-611 P0：04-01-01 注册正向临床经过来源（daily/discharge/first/senior_course_record）
+    # 以支撑 cdm-auto-v1 非手术不适用回执的正向文档引用绑定。
     assert calls == [
         "anesthesia_record",
+        "daily_course_record",
+        "discharge_record",
+        "first_course_record",
         "inpat_nondrug_order",
         "inpat_registration",
         "inpat_registration.discharge_horizon",
         "postsurg_firstcourse_record",
         "presurg_discussion",
         "presurg_summary",
+        "senior_course_record",
         "surgery_record",
         "surgery_safecheck_record",
     ]
     assert len(calls) == len(set(calls))
     assert {item.source_key for item in snapshot.observations} == {
         "anesthesia_record",
+        "daily_course_record",
+        "discharge_record",
         "evaluation_context.horizon",
+        "first_course_record",
         "inpat_nondrug_order",
         "inpat_registration",
         "inpat_registration.discharge_horizon",
         "postsurg_firstcourse_record",
         "presurg_discussion",
         "presurg_summary",
+        "senior_course_record",
         "surgery_record",
         "surgery_risk_assessment",
         "surgery_safecheck_record",
@@ -1532,7 +1542,7 @@ def test_provider_queries_selected_rule_source_union_once_in_stable_order() -> N
         "surgery_risk_assessment",
     }
     assert all(item.completeness is SourceCompleteness.UNPROVEN for item in snapshot.observations if item.source_key in unavailable)
-    assert len(snapshot.document_refs) == 9
+    assert len(snapshot.document_refs) == 13
     order_facts = tuple(
         item
         for item in snapshot.facts
@@ -1564,13 +1574,19 @@ def test_provider_reads_anesthesia_and_visit_sources_for_034_to_038() -> None:
         row_reader=reader,
     )
 
+    # MEDQC-611 P0：04-04-03 注册正向临床经过来源（daily/discharge/first/senior_course_record）
+    # 以支撑 cdm-auto-v1 非手术/无麻醉不适用回执的正向文档引用绑定。
     assert calls == [
         "anesthesia_record",
         "consent_form",
+        "daily_course_record",
+        "discharge_record",
+        "first_course_record",
         # 036/037 术后24小时访视时限需评价截止时间（由住院登记派生）。
         "inpat_registration",
         "postane_surveil_record",
         "preane_surveil_record",
+        "senior_course_record",
         "surgery_inform_consent",
         # 036/037 访视时限只按原始手术记录起止时间核对。
         "surgery_record",

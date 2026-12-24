@@ -132,8 +132,22 @@ _QUALITATIVE = frozenset(
 _DATE = re.compile(r"(?<!\d)(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})(?:日)?(?!\d)")
 _QUOTE_NUMBER = re.compile(r"\d+(?:\.\d+)?")
 _QUOTE_URINE_QUALITATIVE = re.compile(r"阴性|阳性|弱阳性|\bnormal\b|[+±]|(?<![\dA-Za-z])-(?![\dA-Za-z])", re.I)
-_MAX_EXCERPT_CHARS = 1200
-_MAX_CANDIDATE_DOCS = 8
+# 解除字面“血常规/尿常规”子串硬拦截与 8 篇/1200 字静默截断：
+# 扩展等价临床检验表述与主要指标信号用于广召回，超限时显式标记 truncated 防静默漏判。
+_BLOOD_SIGNAL = re.compile(
+    r"血常规|血细胞(?:分析|计数)|全血细胞|三大常规|血象|"
+    r"(?<![A-Za-z])(?:WBC|RBC|HGB|Hb|PLT|NEUT|LYMPH)(?![A-Za-z])|"
+    r"白细胞(?:计数)?|红细胞(?:计数)?|血红蛋白|血小板(?:计数)?",
+    re.I,
+)
+_URINE_SIGNAL = re.compile(
+    r"尿常规|尿液(?:分析|检查|常规)|尿沉渣|尿干化学|三大常规|"
+    r"尿蛋白|尿糖|尿葡萄糖|尿比重|尿隐血|尿白细胞|尿酮体|尿胆原|尿胆红素|尿亚硝酸盐|"
+    r"(?<![A-Za-z])(?:PRO|GLU|BLD|LEU|KET|NIT|SG)(?![A-Za-z])",
+    re.I,
+)
+_MAX_EXCERPT_CHARS = 4000
+_MAX_CANDIDATE_DOCS = 24
 
 
 @dataclass(frozen=True)
@@ -165,6 +179,7 @@ class RoutineTranscriptionPlan:
     candidates: tuple[RoutineTranscriptionCandidate, ...] = ()
     copy_issue: str = ""
     has_invalid_candidate: bool = False
+    truncated: bool = False
 
     @property
     def needs_model(self) -> bool:
@@ -255,19 +270,20 @@ def _pending(row: Mapping[str, Any], *, transcription: bool = False) -> bool:
     )
 
 
-def _extract_relevant_excerpt(body: str, label: str) -> str:
-    """提取包含目标常规名称的脱敏上下文片段，避免发送无关大段病程。"""
+def _extract_relevant_excerpt(body: str, panel: str) -> tuple[str, bool]:
+    """提取包含目标常规或其等价检验信号的脱敏上下文片段；超限时显式返回 truncated=True，绝不静默截断。"""
+    signal = _BLOOD_SIGNAL if panel == "blood" else _URINE_SIGNAL
     paragraphs = [p.strip() for p in re.split(r"[\r\n]+", body) if p.strip()]
-    selected = [p for p in paragraphs if label in p]
+    selected = [p for p in paragraphs if signal.search(p)]
     joined = "\n".join(selected) if selected else body
     redacted = redact_luxian_0609_patient_privacy(joined)
     if len(redacted) <= _MAX_EXCERPT_CHARS:
-        return redacted
-    pos = redacted.find(label)
-    if pos < 0:
-        return redacted[:_MAX_EXCERPT_CHARS]
-    start = max(0, pos - 240)
-    return redacted[start : start + _MAX_EXCERPT_CHARS]
+        return redacted, False
+    match = signal.search(redacted)
+    if match is None:
+        return redacted[:_MAX_EXCERPT_CHARS], True
+    start = max(0, match.start() - 400)
+    return redacted[start : start + _MAX_EXCERPT_CHARS], True
 
 
 def _doc_contains_calendar_date(body: str, expected: date) -> bool:
@@ -300,16 +316,17 @@ def _collect_transcription_plan(
     start: datetime,
     lower: datetime,
 ) -> RoutineTranscriptionPlan:
-    label = "血常规" if panel == "blood" else "尿常规"
+    signal = _BLOOD_SIGNAL if panel == "blood" else _URINE_SIGNAL
     candidates: list[RoutineTranscriptionCandidate] = []
     copy_issue = ""
     has_invalid_candidate = False
+    truncated = False
 
     for source in COURSE_SOURCES:
         source_rows = sources.get(source, ())
         for ref, row in source_rows:
             body = _text(row.get("record_content"))
-            if label not in body:
+            if not body or not signal.search(body):
                 continue
             if row.get("validation_material_state") in {"held", "version_review"}:
                 has_invalid_candidate = True
@@ -337,7 +354,11 @@ def _collect_transcription_plan(
                 has_invalid_candidate = True
                 continue
             if len(candidates) >= _MAX_CANDIDATE_DOCS:
+                truncated = True
                 continue
+            excerpt, excerpt_truncated = _extract_relevant_excerpt(body, panel)
+            if excerpt_truncated:
+                truncated = True
             candidates.append(
                 RoutineTranscriptionCandidate(
                     slot_id=f"D{len(candidates) + 1}",
@@ -345,7 +366,7 @@ def _collect_transcription_plan(
                     source_key=source,
                     doc_clock=doc_clock,
                     raw_body=body,
-                    redacted_excerpt=_extract_relevant_excerpt(body, label),
+                    redacted_excerpt=excerpt,
                 )
             )
 
@@ -356,6 +377,7 @@ def _collect_transcription_plan(
         candidates=tuple(candidates),
         copy_issue=copy_issue,
         has_invalid_candidate=has_invalid_candidate,
+        truncated=truncated,
     )
 
 
@@ -432,7 +454,7 @@ def build_routine_transcription_prompt(plan: RoutineTranscriptionPlan) -> str:
         indent=2,
     )
     return (
-        f"你是医院病历质控语义核对助手。请核对以下病历文书，判断是否明确转抄了**本次入院前（门诊或急诊）已完成**的「{label}」具体检验结果。\n"
+        f"你是医院病历质控语义核对助手。请核对以下病历文书，判断是否明确转抄了**本次入院前（门诊或急诊）已完成**的「{label}」（含等价医学名称如血细胞分析/血象/三大常规/尿液分析/尿沉渣/尿干化学等）具体检验结果。\n"
         f"本次入院日期：{plan.admission_date.isoformat()}\n\n"
         "判定标准（必须全部满足才可返回 status=\"found\"）：\n"
         f"1. 必须是本次入院前在门诊或急诊已完成的「{label}」检验结果（检验日期不晚于入院日期 {plan.admission_date.isoformat()}，且原文明确写出具体年-月-日）。\n"
@@ -534,6 +556,7 @@ def evaluate_routine_lab_presence(
     sources: Mapping[str, Sequence[tuple[str, Mapping[str, Any]]]],
     source_error: str = "",
     transcription_payload: Mapping[str, Any] | None = None,
+    lab_coverage_complete: bool | None = None,
 ) -> RoutineLabOutcome:
     """快路径按真实 test_id 与结构化项目码 0 调用裁决；缺住院报告时消费经硬边界核验的门诊转抄语义结果。"""
     if source_error:
@@ -746,21 +769,29 @@ def evaluate_routine_lab_presence(
 
     if plan.copy_issue:
         return _gap(plan.copy_issue)
+    if plan.truncated:
+        return _gap("source_truncated")
     if plan.has_invalid_candidate:
         unresolved = True
     if unresolved:
         return _gap("required_field_missing")
+    has_any_lab_rows = bool(
+        sources.get("labtest_master")
+        or sources.get(ITEM_SOURCE)
+        or sources.get("labtest_item_report")
+    )
     # 检验主表与明细均为空但本次住院存在有效检验医嘱（血常规/尿液分析/培养等）时，
     # 说明检验报告数据源未同步，降级资料缺口而非误判临床未查。
-    if (
-        not sources.get("labtest_master")
-        and not sources.get(ITEM_SOURCE)
-        and not sources.get("labtest_item_report")
-        and _has_active_lab_orders(sources)
-    ):
+    if not has_any_lab_rows and _has_active_lab_orders(sources):
         return _gap("source_empty")
     if material_review_active():
-        return _gap("source_empty" if not sources.get(ITEM_SOURCE) else "required_field_missing")
+        # 覆盖感知：保留空检验表保护（未证明覆盖且全院检验表为空时仍保 source_empty）；
+        # 若已取得本次住院真实检验数据（或覆盖明确完整），且住院 > 48h 确无目标血/尿常规及有效门诊转抄，
+        # 解除原无条件降级，正常判 non_compliant。
+        if not has_any_lab_rows and lab_coverage_complete is not True:
+            return _gap("source_empty")
+        if lab_coverage_complete is False:
+            return _gap("source_readiness_unproven")
     return RoutineLabOutcome("non_compliant", "required_document_missing", facts)
 
 

@@ -6950,91 +6950,10 @@ async def _execute_disposition_rule(
             evidence_materials=evidence_materials, evidence_snapshot=evidence_snapshot))
         documents = _documents(rows)
         outcome = await check_disposition_record(documents=documents, llm_client=llm_client)
+        # #14 B：彻底废止 verify_order_execution 仅凭住院医嘱洗白空洞“遵会诊意见执行”或无书面处置的违规短路。
+        # 核实范围：从正式会诊意见形成后至本次出院，综合后续合法日常病程 + 上级查房记录（及近出院时的出院记录）
+        # 逐项核实同次会诊、同一临床议题的具体书面落实（不设无依据 24h/48h 硬限制）。
         order_records: list[dict[str, str]] = []
-        if needs_order_execution_check(outcome):
-            for order_source, order_kind in (
-                ("inpat_drug_order", "drug"),
-                ("inpat_nondrug_order", "nondrug"),
-            ):
-                try:
-                    raw_orders = _read_rows(
-                        source_key=order_source,
-                        institute_id=institute_id,
-                        patient_id=patient_id,
-                        visit_id=visit_id,
-                        source_schema=source_schema,
-                        evidence_materials=evidence_materials,
-                        evidence_snapshot=evidence_snapshot,
-                        allow_truncated=True,
-                    )
-                except (_SourceGap, _SourceTechnical):
-                    continue
-                for idx, row in enumerate(raw_orders, start=1):
-                    if order_kind == "drug":
-                        name = _clean(
-                            row.get("generic_name")
-                            or row.get("brand_name")
-                            or row.get("drug_name")
-                            or row.get("order_name")
-                            or row.get("record_content")
-                        )
-                        dose_val = _clean(row.get("single_dose"))
-                        dose_unit = _clean(row.get("single_dose_unit"))
-                        dose = f"{dose_val}{dose_unit}".strip()
-                        freq = _clean(row.get("drug_frequency") or row.get("frequency"))
-                        route = _clean(row.get("drug_apply_method") or row.get("route"))
-                    else:
-                        name = _clean(
-                            row.get("order_name")
-                            or row.get("record_content")
-                            or row.get("order_type")
-                        )
-                        qty = _clean(row.get("quantity"))
-                        qty_unit = _clean(row.get("quantity_unit"))
-                        dose = f"{qty}{qty_unit}".strip()
-                        freq = _clean(row.get("frequency"))
-                        route = _clean(row.get("order_type"))
-                    if not name:
-                        continue
-                    start_time = _clean(
-                        row.get("planned_start_datetime")
-                        or row.get("start_time")
-                        or row.get("prescribed_datetime")
-                        or row.get("order_time")
-                        or row.get("record_time")
-                    )
-                    end_time = _clean(
-                        row.get("planned_end_datetime")
-                        or row.get("end_time")
-                        or row.get("stop_datetime")
-                    )
-                    order_records.append({
-                        "ref": f"order-{order_kind}-{idx}",
-                        "source": order_source,
-                        "material_ref": _clean(row.get("_material_document_ref")),
-                        "order_kind": order_kind,
-                        "name": name,
-                        "dose": dose,
-                        "frequency": freq,
-                        "route": route,
-                        "repeat_indicator": _clean(row.get("repeat_indicator")),
-                        "start_time": start_time,
-                        "end_time": end_time,
-                        "order_status": _clean(row.get("order_status")),
-                        "canceled_datetime": _clean(
-                            row.get("canceled_datetime")
-                            or row.get("cancel_datetime")
-                            or row.get("cancel_time")
-                            or row.get("revoke_time")
-                        ),
-                    })
-            if order_records:
-                outcome = await verify_order_execution(
-                    outcome=outcome,
-                    documents=documents,
-                    order_records=tuple(order_records),
-                    llm_client=llm_client,
-                )
         followup_documents: list[dict[str, str]] = []
         has_near_discharge = False
         if outcome.status == "non_compliant" and outcome.fact_refs and outcome.unresolved_actions_by_ref:
@@ -7129,6 +7048,24 @@ async def _execute_disposition_rule(
                 )
             )
         )
+        if (
+            DISPOSITION_RECORD_RULE_ID in typed
+            and outcome.status == "non_compliant"
+            and not verified_defect_refs
+            and material_review_active()
+        ):
+            from ..material_review import submitted_sample_has_sources
+
+            if submitted_sample_has_sources(_SOURCE_KEY):
+                # 登记样本中单篇会诊记录未通过硬边界完整校验（如中途漏引具体处置、二阶段传输失败或同源他文书截断），
+                # 必须保持 fail-closed 退回 source_readiness_unproven。
+                outcome = replace(
+                    outcome,
+                    status="data_gap",
+                    reason="source_readiness_unproven",
+                    fact_refs=(),
+                    document_issues=(),
+                )
         if (
             DISPOSITION_RECORD_RULE_ID in typed
             and verified_defect_refs

@@ -66,6 +66,9 @@ async def test_infection_department_senior_consultant_can_support_named_drug():
 
 @pytest.mark.asyncio
 async def test_pre_exam_reason_does_not_publish_missing_report_as_clinical_defect(monkeypatch):
+    """U1（06-01-02）：锚点为 prescribed_datetime，不依赖检查报告，缺报告不误判临床缺陷。"""
+    from test_luxian_0609_native_exam_lab_execution import _fact_response
+
     _, decision, _, _ = await _run_010_public_native(
         monkeypatch,
         exam_rows=({"exam_id": "synthetic-exam", "order_id": "synthetic-order",
@@ -74,8 +77,9 @@ async def test_pre_exam_reason_does_not_publish_missing_report_as_clinical_defec
                      "prescribed_datetime": "2026-06-02 09:00:00"},),
         course_rows=({"record_time": "2026-06-02 08:00:00",
                       "record_content": "因头痛予以头颅CT明确病因。"},),
+        llm_outputs=(_fact_response(("LX0609-06-01-02",)),),
     )
-    assert decision.final_state.value == "data_gap"
+    assert decision.final_state.value == "compliant"
 
 
 def test_ct_department_formal_report_without_order_is_association_gap():

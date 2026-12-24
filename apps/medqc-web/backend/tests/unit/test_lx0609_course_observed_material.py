@@ -23,15 +23,35 @@ def current_review():
     (FIRST, "first_course_record", "首次病程记录", at(9)),
 ])
 async def test_late_submission_only_explains_missing_time(rule, source, label, time):
+    """方案 B（MEDQC-611 确认口径）：
+    - 有效首次 submit_datetime 且无修订覆写/撤回重提风险时，对称判超时 non_compliant (threshold_exceeded)；
+    - 存在修订覆写/撤回重提标记（如 is_revised=True）时，严格保留 data_gap (document_completion_time_missing)。
+    """
+    base_doc = {
+        "document_id": "S1",
+        "document_title": label,
+        "submit_datetime": time,
+        "chief_complaint": "腹痛3天",
+        "record_content": "已完成病史采集、体格检查、诊断分析和治疗计划。",
+    }
     rows = {
         "inpat_registration": [{"admission_datetime": at(0)}],
-        source: [{"document_id": "S1", "document_title": label, "submit_datetime": time,
-                  "chief_complaint": "腹痛3天", "record_content": "已完成病史采集、体格检查、诊断分析和治疗计划。"}],
+        source: [base_doc],
     }
     result = (await exercise((rule,), rows))[rule]
-    assert (result["status"], result["reason_code"]) == ("data_gap", "document_completion_time_missing")
-    assert result["missing_fields"] == [f"{label}实际书写时间（仅有提交时间）"]
-    assert f"{label}只有提交时间" in result["findings"]
+    assert (result["status"], result["reason_code"]) == ("non_compliant", "threshold_exceeded")
+
+    revised_rows = {
+        "inpat_registration": [{"admission_datetime": at(0)}],
+        source: [{**base_doc, "is_revised": True}],
+    }
+    revised_result = (await exercise((rule,), revised_rows))[rule]
+    assert (revised_result["status"], revised_result["reason_code"]) == (
+        "data_gap",
+        "document_completion_time_missing",
+    )
+    assert revised_result["missing_fields"] == [f"{label}实际书写时间（仅有提交时间）"]
+    assert f"{label}只有提交时间" in revised_result["findings"]
 
 
 @pytest.mark.parametrize("child_status", ["empty_unconfirmed", "table_missing"])

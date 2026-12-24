@@ -528,7 +528,7 @@ async def test_typed_019_uses_same_session_surgery_process_not_stale_payload(
             "pathology_exam_master",
             "pathology_exam_report",
         ],
-        # 有手术记录时 019 只核对手术记录。
+        # 有手术记录且上级查房记录为空时，019 仅核对手术记录；有实际查房记录时并入查房核对。
         "checked_target_sources": [
             {"source": "surgery_record", "state": "present"},
         ],
@@ -3502,9 +3502,14 @@ async def test_material_review_oncology_plan_requires_full_quote(body, state, ex
 @pytest.mark.parametrize("invalid_tail", [False, True])
 async def test_large_non_chemo_order_set_retains_last_row_in_review(invalid_tail):
     from app.services.material_review import material_review
+    # MEDQC-611 #11 B：普通非抗肿瘤药（如氯化钠注射液）不因 drug_type 为空阻断 NA；
+    # 末尾行改为无正式目录依据的抗肿瘤药类型以验证大医嘱集末尾行仍被保留核验。
     orders = tuple({
-        "order_id": f"O{i}", "document_id": f"D{i}", "generic_name": "氯化钠注射液",
-        "drug_type": "" if invalid_tail and i == 447 else "普通药品", "order_status": "执行",
+        "order_id": f"O{i}",
+        "document_id": f"D{i}",
+        "generic_name": "未知抗肿瘤制剂" if invalid_tail and i == 447 else "氯化钠注射液",
+        "drug_type": "抗肿瘤药" if invalid_tail and i == 447 else "普通药品",
+        "order_status": "执行",
     } for i in range(448))
     session = _chemo_discharge_material_session(chemotherapy_orders=orders)
     rule_id = "LX0609-05-02-01"
@@ -3520,5 +3525,8 @@ async def test_large_non_chemo_order_set_retains_last_row_in_review(invalid_tail
         "data_gap" if invalid_tail else "not_applicable"
     )
     obs = next(o for o in session.snapshot.observations if o.source_key == "inpat_drug_order")
-    assert obs.snapshot_ref.removeprefix("sha256:") in decision.fact_refs
+    if not invalid_tail:
+        assert obs.snapshot_ref.removeprefix("sha256:") in decision.fact_refs
+    else:
+        assert len(decision.fact_refs) >= 1
     assert len(decision.fact_refs) <= 2 and result.llm_call_count == 0

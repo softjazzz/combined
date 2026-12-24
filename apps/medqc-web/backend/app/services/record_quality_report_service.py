@@ -189,6 +189,23 @@ class CaseRow:
     auto_defect_rule_ids: list[str]
     score: float | None = None
     grade: str | None = None
+    grade_withheld: bool = False
+    grade_display: str | None = None
+    score_display: str | None = None
+    evaluable_coverage: float | None = None
+    coverage_summary: str | None = None
+    formal_included_count: int = 0
+    missing_result_count: int = 0
+    missing_result_rule_ids: list[str] = field(default_factory=list)
+    evaluation_scope_status: str = "unknown"
+    grade_withheld_reasons: list[str] = field(default_factory=list)
+    suppressed_deductions: list[dict[str, Any]] = field(default_factory=list)
+    dedup_links: dict[str, dict[str, Any]] = field(default_factory=dict)
+    seven_state_counts: dict[str, int] = field(default_factory=dict)
+    critical_rule_config_status: str | None = None
+    critical_rule_config_gap: str | None = None
+    unevaluated_critical_rule_ids: list[str] = field(default_factory=list)
+    dedup_evidence_notes: dict[str, dict[str, Any]] = field(default_factory=dict)
     veto_rule_ids: list[str] = field(default_factory=list)
     score_status: str = "no_standard"
     review_state: str | None = None
@@ -222,6 +239,41 @@ class ReportContext:
 
 def _text(value: Any, default: str = "") -> str:
     return default if value is None else (str(value).strip() or default)
+
+
+def _extract_included_rule_ids(raw: Mapping[str, Any]) -> list[str] | None:
+    """提取任务冻结或显式纳入本次评价的规则清单（保留顺序无关的去重结果）。"""
+    collected: list[str] = []
+    seen: set[str] = set()
+    found_explicit = False
+    for key in (
+        "included_rule_ids",
+        "expected_rule_ids",
+        "result_rule_scope",
+        "job_rule_ids",
+        "selected_rule_ids",
+        "rule_ids",
+    ):
+        candidate = raw.get(key)
+        if isinstance(candidate, (list, tuple, set, frozenset)) and candidate:
+            found_explicit = True
+            for entry in candidate:
+                rid = _text(entry).upper()
+                if rid and rid not in seen:
+                    seen.add(rid)
+                    collected.append(rid)
+            break
+    if not found_explicit:
+        return None
+    for extra_key in ("missing_rule_ids", "failed_rule_ids"):
+        extra = raw.get(extra_key)
+        if isinstance(extra, (list, tuple, set, frozenset)):
+            for entry in extra:
+                rid = _text(entry).upper()
+                if rid and rid not in seen:
+                    seen.add(rid)
+                    collected.append(rid)
+    return collected or None
 
 
 def _projected_rule_statuses(projected: Iterable[Mapping[str, Any]]) -> dict[str, str]:
@@ -299,7 +351,11 @@ def build_report_context(
     ] = _default_version_loader,
 ) -> ReportContext:
     """读取并装配报表病例行；只在这里访问各 owner，汇总与下钻共用同一病例集。"""
-    from .scoring_service import score_result
+    from .scoring_service import (
+        evaluate_coverage_and_grade_protection,
+        resolve_event_level_deduplication,
+        score_result,
+    )
     from .workstation.luxian_0609_result_analysis_service import (
         _as_utc,
         _parse_completed_at,
@@ -433,6 +489,12 @@ def build_report_context(
                     )
                     version_classifications[version_key] = {}
             classifications = version_classifications[version_key]
+        event_dedup = resolve_event_level_deduplication(projected)
+        dedup_links = event_dedup["fully_suppressed_rules"]
+        included_rule_ids = _extract_included_rule_ids(raw)
+        coverage_snapshot = evaluate_coverage_and_grade_protection(
+            projected, included_rule_ids=included_rule_ids
+        )
         rows.append(
             CaseRow(
                 identity=identity,
@@ -440,12 +502,19 @@ def build_report_context(
                 department=_text(record.get("department"), "未分科室"),
                 doctor=_text(record.get("attending_physician"), "未登记主治医师"),
                 completed_at=_text(raw.get("completed_at")),
-                auto_defect_rule_ids=sorted(
-                    _text(item.get("rule_id")).upper()
-                    for item in projected
-                    if item.get("is_confirmed_issue") is True
-                    and _text(item.get("rule_id"))
-                ),
+                auto_defect_rule_ids=list(event_dedup["active_rules"]),
+                grade_withheld=coverage_snapshot["grade_withheld"],
+                grade_display="暂未评级" if coverage_snapshot["grade_withheld"] else None,
+                evaluable_coverage=coverage_snapshot["evaluable_coverage"],
+                coverage_summary=coverage_snapshot["coverage_summary"],
+                formal_included_count=coverage_snapshot["formal_included_count"],
+                missing_result_count=coverage_snapshot["missing_result_count"],
+                missing_result_rule_ids=list(coverage_snapshot["missing_result_rule_ids"]),
+                evaluation_scope_status=coverage_snapshot["evaluation_scope_status"],
+                grade_withheld_reasons=list(coverage_snapshot["grade_withheld_reasons"]),
+                dedup_links=dedup_links,
+                dedup_evidence_notes=dict(event_dedup["rule_evidence_notes"]),
+                seven_state_counts=dict(coverage_snapshot["seven_state_counts"]),
                 rule_statuses=_projected_rule_statuses(projected),
                 classifications=classifications,
             )
@@ -497,6 +566,9 @@ def build_report_context(
                 department_name=str(
                     scoring_departments.get(row.identity) or ""
                 ).strip(),
+                included_rule_ids=_extract_included_rule_ids(
+                    raw_by_identity[row.identity]
+                ),
             )
         except Exception as exc:  # noqa: BLE001 - 单病例计分失败只影响该病例
             logger.warning(
@@ -507,6 +579,34 @@ def build_report_context(
         row.score_status = "scored"
         row.score = scored["score"]
         row.grade = scored["grade"]
+        row.grade_withheld = scored["grade_withheld"]
+        row.grade_display = scored["grade_display"]
+        row.score_display = scored["score_display"]
+        row.evaluable_coverage = scored["evaluable_coverage"]
+        row.coverage_summary = scored["coverage_summary"]
+        row.formal_included_count = scored["formal_included_count"]
+        row.missing_result_count = scored["missing_result_count"]
+        row.missing_result_rule_ids = list(scored["missing_result_rule_ids"])
+        row.evaluation_scope_status = scored["evaluation_scope_status"]
+        row.grade_withheld_reasons = list(scored["grade_withheld_reasons"])
+        row.suppressed_deductions = list(scored["suppressed_deductions"])
+        row.dedup_links = dict(scored["dedup_links"])
+        row.dedup_evidence_notes = dict(scored.get("dedup_evidence_notes") or {})
+        row.auto_defect_rule_ids = sorted(
+            {
+                _text(item.get("rule_id")).upper()
+                for item in projected_by_identity[row.identity]
+                if item.get("is_confirmed_issue") is True
+                and _text(item.get("rule_id"))
+                and _text(item.get("rule_id")).upper() not in row.dedup_links
+            }
+        )
+        row.seven_state_counts = dict(scored["seven_state_counts"])
+        row.critical_rule_config_status = scored["critical_rule_config_status"]
+        row.critical_rule_config_gap = scored["critical_rule_config_gap"]
+        row.unevaluated_critical_rule_ids = list(
+            scored.get("unevaluated_critical_rule_ids") or []
+        )
         row.veto_rule_ids = sorted(
             {d["rule_id"] for d in scored["deductions"] if d.get("is_veto")}
         )
@@ -698,20 +798,36 @@ def _group_metrics(
         str(band["name"]) for band in (ctx.standard or {}).get("grade_bands") or []
     ]
     grade_counts = {
-        name: sum(row.grade == name for row in rows) if scores_complete else None
+        name: (
+            sum(not row.grade_withheld and row.grade == name for row in rows)
+            if scores_complete
+            else None
+        )
         for name in grade_names
     }
+    grade_withheld_total = (
+        sum(row.grade_withheld for row in rows) if scores_complete else None
+    )
+    graded_total = (
+        sum(not row.grade_withheld and row.grade is not None for row in rows)
+        if scores_complete
+        else None
+    )
     return {
         "record_total": record_total,
         "qc_ready_total": len(rows),
         "scored_total": len(scored) if configured else None,
+        "graded_total": graded_total,
+        "grade_withheld_total": grade_withheld_total,
         "average_score": _mean(scored) if configured else None,
         "top_grade_rate": (
             _rate(
                 sum(
                     1
                     for row in rows
-                    if row.score_status == "scored" and row.grade == top_grade
+                    if row.score_status == "scored"
+                    and not row.grade_withheld
+                    and row.grade == top_grade
                 ),
                 len(scored),
             )
@@ -814,10 +930,20 @@ def summarize(ctx: ReportContext) -> dict[str, Any]:
         if veto_grade and veto_grade not in names:
             names.append(veto_grade)
         grade_distribution = [
-            {"grade": name, "count": sum(1 for row in scored_rows if row.grade == name)}
+            {
+                "grade": name,
+                "count": sum(
+                    1 for row in scored_rows if not row.grade_withheld and row.grade == name
+                ),
+            }
             for name in names
         ]
-        ungraded = sum(1 for row in scored_rows if row.grade not in names)
+        withheld_count = sum(1 for row in scored_rows if row.grade_withheld)
+        if withheld_count:
+            grade_distribution.append({"grade": "暂未评级", "count": withheld_count})
+        ungraded = sum(
+            1 for row in scored_rows if not row.grade_withheld and row.grade not in names
+        )
         if ungraded:
             grade_distribution.append({"grade": None, "count": ungraded})
         score_distribution = []
@@ -927,6 +1053,26 @@ def summarize(ctx: ReportContext) -> dict[str, Any]:
             )
         return result
 
+    has_configured_critical = bool(
+        ctx.standard
+        and any(
+            isinstance(item, Mapping)
+            and item.get("enabled", True)
+            and (item.get("is_veto") is True or item.get("is_critical") is True)
+            for item in ctx.standard.get("items") or []
+        )
+    )
+    critical_config_status = (
+        ("configured" if has_configured_critical else "not_configured")
+        if configured and ctx.standard is not None
+        else None
+    )
+    critical_config_gap = (
+        "当前评分标准未配置正式关键规则或否决规则，系统未自行补造关键规则名单"
+        if critical_config_status == "not_configured"
+        else None
+    )
+
     return {
         "scope": ctx.scope,
         "score_standard": {
@@ -934,6 +1080,8 @@ def summarize(ctx: ReportContext) -> dict[str, Any]:
             "standard_id": (ctx.standard or {}).get("id"),
             "standard_name": (ctx.standard or {}).get("name"),
             "standard_updated_at": (ctx.standard or {}).get("updated_at"),
+            "critical_rule_config_status": critical_config_status,
+            "critical_rule_config_gap": critical_config_gap,
         },
         "source_status": {
             "review": ctx.review_status,
@@ -1040,8 +1188,12 @@ def _filtered_rows(
             continue
         if doctor and row.doctor != doctor:
             continue
-        if grade and row.grade != grade:
-            continue
+        if grade:
+            if grade == "暂未评级":
+                if not row.grade_withheld:
+                    continue
+            elif row.grade_withheld or row.grade != grade:
+                continue
         if has_veto is not None and bool(row.veto_rule_ids) != has_veto:
             continue
         if has_veto and normalized_rule and normalized_rule not in row.veto_rule_ids:
@@ -1097,6 +1249,23 @@ def _record_item(ctx: ReportContext, row: CaseRow) -> dict[str, Any]:
         "completed_at": row.completed_at,
         "score": row.score,
         "grade": row.grade,
+        "grade_withheld": row.grade_withheld,
+        "grade_display": row.grade_display or ("暂未评级" if row.grade_withheld else row.grade),
+        "score_display": row.score_display,
+        "evaluable_coverage": row.evaluable_coverage,
+        "coverage_summary": row.coverage_summary,
+        "formal_included_count": row.formal_included_count,
+        "missing_result_count": row.missing_result_count,
+        "missing_result_rule_ids": list(row.missing_result_rule_ids),
+        "evaluation_scope_status": row.evaluation_scope_status,
+        "grade_withheld_reasons": list(row.grade_withheld_reasons),
+        "unevaluated_critical_rule_ids": list(row.unevaluated_critical_rule_ids),
+        "suppressed_defect_count": (
+            len(row.suppressed_deductions)
+            if row.score_status == "scored"
+            else len(row.dedup_links)
+        ),
+        "dedup_evidence_notes": dict(row.dedup_evidence_notes),
         "score_status": row.score_status,
         "veto_hit": bool(row.veto_rule_ids) if row.score_status == "scored" else None,
         "review_state": row.review_state,
@@ -1178,6 +1347,9 @@ _CSV_HEADERS = {
     "completed_at": "质控完成时间",
     "score": "得分",
     "grade": "等级",
+    "grade_display": "评级展示",
+    "evaluable_coverage": "可评价覆盖率",
+    "coverage_summary": "覆盖与保护说明",
     "score_status": "计分状态",
     "veto_hit": "单否命中",
     "review_state": "审核状态",
@@ -1215,6 +1387,10 @@ def _csv_value(field: str, value: Any) -> Any:
         )
     if field == "veto_hit":
         return "未知" if value is None else ("是" if value else "否")
+    if field == "evaluable_coverage":
+        if value is None:
+            return "未知"
+        return f"{float(value) * 100:.1f}%"
     if value is None:
         return "未知"
     return _csv_cell(value)
@@ -1268,6 +1444,9 @@ def export_csv(
             "completed_at",
             "score",
             "grade",
+            "grade_display",
+            "evaluable_coverage",
+            "coverage_summary",
             "score_status",
             "veto_hit",
             "review_state",

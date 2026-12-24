@@ -282,10 +282,12 @@ def test_real_scoring_veto_grade_and_distribution():
     assert summary["kpis"]["average_score"] == 99.5
     assert summary["kpis"]["veto_defect_total"] == 1
     assert summary["kpis"]["veto_record_total"] == 1
+    # 口径 #15 B：p2 的 items=[]（分母为 0），严禁输出正式“甲级”，必须落入“暂未评级”。
     assert {item["grade"]: item["count"] for item in summary["grade_distribution"]} == {
-        "甲": 1,
+        "甲": 0,
         "乙": 0,
         "丙": 1,
+        "暂未评级": 1,
     }
     page = report.records_page(ctx, grade="丙")
     assert page["total"] == 1
@@ -300,8 +302,10 @@ def test_group_quality_metrics_and_selected_export_share_denominators(scene):
     assert row["defect_total"] == 2
     assert row["average_defect_total"] == 1
     assert row["reviewed_total"] == 1
-    assert row["top_grade_total"] == 1
-    assert row["grade_rates"] == {"甲": 0.5, "乙": 0, "丙": 0.5}
+    # 口径 #15 B：p2 items=[] 暂未评级，不计入首档“甲级”分子。
+    assert row["top_grade_total"] == 0
+    assert row["grade_withheld_total"] == 1
+    assert row["grade_rates"] == {"甲": 0, "乙": 0, "丙": 0.5}
     columns = [
         "defect_total",
         "average_defect_total",

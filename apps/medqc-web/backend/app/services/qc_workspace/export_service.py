@@ -37,6 +37,82 @@ CUSTOMER_EXPORT_HEADERS = [
     "处理建议",
     "证据引用",
 ]
+CUSTOMER_EXPORT_EXTENDED_HEADERS = [
+    *CUSTOMER_EXPORT_HEADERS,
+    "业务七态",
+    "具体原因说明",
+    "联动扣分说明",
+]
+
+
+def _seven_state_and_dedup_columns(
+    items: Sequence[Dict[str, Any]],
+) -> List[tuple[str, str, str]]:
+    from ..luxian_0609.customer_renderer import project_seven_state_status
+    from ..scoring_service import (
+        resolve_event_level_deduplication,
+        resolve_item_dedup_note,
+    )
+
+    # 按 record_ref 与医疗事件分组防重，避免跨病历/跨事件误关联
+    by_record: Dict[str, List[Dict[str, Any]]] = {}
+    for item in items:
+        rec = str(item.get("record_ref") or "").strip()
+        by_record.setdefault(rec, []).append(item)
+    dedup_by_record: Dict[str, Dict[str, Any]] = {
+        rec: resolve_event_level_deduplication(rec_items)
+        for rec, rec_items in by_record.items()
+    }
+    extras: List[tuple[str, str, str]] = []
+    for item in items:
+        seven = project_seven_state_status(item)
+        code = seven.get("business_status_code")
+        label = str(seven.get("business_status_label") or "")
+        seven_tag = f"{code} {label}" if code else label
+        reason_summary = str(seven.get("business_reason_summary") or label)
+        rec = str(item.get("record_ref") or "").strip()
+        suppression_note, evidence_note = resolve_item_dedup_note(
+            item, dedup_by_record.get(rec) or {}
+        )
+        dedup_note = suppression_note or evidence_note
+        extras.append((seven_tag, reason_summary, dedup_note))
+    return extras
+
+
+def _extract_summary_included_rule_ids(
+    summary: Dict[str, Any] | None,
+) -> List[str] | None:
+    if not isinstance(summary, dict):
+        return None
+    for key in (
+        "included_rule_ids",
+        "expected_rule_ids",
+        "result_rule_scope",
+        "selected_rule_ids",
+        "rule_ids",
+    ):
+        raw = summary.get(key)
+        if isinstance(raw, (list, tuple, set, frozenset)) and raw:
+            cleaned = [str(r).strip().upper() for r in raw if str(r).strip()]
+            if cleaned:
+                return cleaned
+    return None
+
+
+def _record_coverage_banner(
+    entries: Sequence[Dict[str, Any]],
+    *,
+    summary: Dict[str, Any] | None = None,
+) -> str:
+    from ..scoring_service import evaluate_coverage_and_grade_protection
+
+    cov = evaluate_coverage_and_grade_protection(
+        entries,
+        included_rule_ids=_extract_summary_included_rule_ids(summary),
+    )
+    if cov["grade_withheld"]:
+        return f"暂未评级 · {cov['coverage_summary']}"
+    return cov["coverage_summary"]
 
 
 def map_item_status_label(status: Any, is_compliant: Any) -> str:
@@ -131,16 +207,19 @@ def render_customer_safe_workbook(
     for status, count in summary["status_counts"].items():
         ws_summary.append(sanitize_spreadsheet_row([f"状态-{status}", count]))
 
+    extras = _seven_state_and_dedup_columns(items) if len(items) == len(rows) else []
     ws_issues = workbook.create_sheet("问题明细")
-    ws_issues.append(CUSTOMER_EXPORT_HEADERS)
-    for item, row in zip(items, rows):
+    ws_issues.append(CUSTOMER_EXPORT_EXTENDED_HEADERS if extras else CUSTOMER_EXPORT_HEADERS)
+    for index, (item, row) in enumerate(zip(items, rows)):
         if item.get("is_confirmed_issue") is True:
-            append_complete_workbook_row(ws_issues, row)
+            full_row = [*row, *extras[index]] if extras else list(row)
+            append_complete_workbook_row(ws_issues, full_row)
 
     ws_all = workbook.create_sheet("全部明细")
-    ws_all.append(CUSTOMER_EXPORT_HEADERS)
-    for row in rows:
-        append_complete_workbook_row(ws_all, row)
+    ws_all.append(CUSTOMER_EXPORT_EXTENDED_HEADERS if extras else CUSTOMER_EXPORT_HEADERS)
+    for index, row in enumerate(rows):
+        full_row = [*row, *extras[index]] if extras else list(row)
+        append_complete_workbook_row(ws_all, full_row)
     ws_issues.freeze_panes = "A2"
     ws_all.freeze_panes = "A2"
     workbook.save(output)
@@ -152,6 +231,7 @@ def render_customer_safe_csv(
     *,
     rows: Sequence[Sequence[str]],
     summary: Dict[str, Any],
+    items: Sequence[Dict[str, Any]] | None = None,
 ) -> StringIO:
     output = StringIO()
     writer = csv.writer(output)
@@ -161,9 +241,15 @@ def render_customer_safe_csv(
     writer.writerow(sanitize_spreadsheet_row(["确定问题病历数", summary["issue_records"]]))
     writer.writerow([])
     writer.writerow(["全部明细"])
-    writer.writerow(CUSTOMER_EXPORT_HEADERS)
-    for row in rows:
-        writer.writerow(sanitize_spreadsheet_row(row))
+    extras = (
+        _seven_state_and_dedup_columns(items)
+        if items is not None and len(items) == len(rows)
+        else []
+    )
+    writer.writerow(CUSTOMER_EXPORT_EXTENDED_HEADERS if extras else CUSTOMER_EXPORT_HEADERS)
+    for index, row in enumerate(rows):
+        full_row = [*row, *extras[index]] if extras else list(row)
+        writer.writerow(sanitize_spreadsheet_row(full_row))
     output.seek(0)
     return output
 
@@ -176,15 +262,17 @@ def render_customer_safe_html(
 ) -> str:
     # HTML 是客户报告，不展示内部原因码；CSV/XLSX 的现有结构保持不变。
     html_columns = (1, 2, 3, 5, 6, 7)
+    extras = _seven_state_and_dedup_columns(items) if len(items) == len(rows) else []
     headers = "".join(
         f"<th>{html.escape(CUSTOMER_EXPORT_HEADERS[index])}</th>"
         for index in html_columns
-    )
+    ) + ("<th>业务七态与说明</th>" if extras else "")
     groups: Dict[str, Dict[str, Any]] = {}
-    for item, row in zip(items, rows):
+    for index, (item, row) in enumerate(zip(items, rows)):
         record_ref = str(item.get("record_ref") or "").strip()
         group = groups.setdefault(record_ref, {"entries": [], "status_counts": {}})
-        group["entries"].append((item, row))
+        extra = extras[index] if extras else ("", "", "")
+        group["entries"].append((item, row, extra))
         raw_status = item.get("status")
         status = "uncertain" if raw_status is None else str(raw_status).strip()
         status_counts = group["status_counts"]
@@ -204,7 +292,7 @@ def render_customer_safe_html(
     record_sections: List[str] = []
     for group_index, (_record_ref, group) in enumerate(groups.items(), start=1):
         body_row_parts: List[str] = []
-        for item, row in group["entries"]:
+        for item, row, extra in group["entries"]:
             status_class = _status_css_class(item.get("status"))
             cells: List[str] = []
             for column_index in html_columns:
@@ -217,12 +305,21 @@ def render_customer_safe_html(
                     )
                 else:
                     cells.append(f"<td>{cell_text}</td>")
+            if extras:
+                seven_tag, reason_summary, dedup_note = extra
+                extra_parts = [f"<strong>{html.escape(reason_summary or seven_tag, quote=True)}</strong>"]
+                if dedup_note:
+                    extra_parts.append(f'<div class="dedup-note">{html.escape(dedup_note, quote=True)}</div>')
+                cells.append(f"<td>{''.join(extra_parts)}</td>")
             body_row_parts.append(
                 f'<tr data-result-row class="result-row status-row-{status_class}">'
                 + "".join(cells)
                 + "</tr>"
             )
         body_rows = "".join(body_row_parts)
+        coverage_banner = _record_coverage_banner(
+            [entry[0] for entry in group["entries"]], summary=summary
+        )
         status_badges = "".join(
             f'<span class="status-pill status-{_status_css_class(status)}">'
             f"{html.escape(map_item_status_label(status, status == 'compliant'))} "
@@ -235,7 +332,7 @@ def render_customer_safe_html(
             f"""<section class="record-group" data-record-group>
     <header class="record-heading">
       <div>
-        <span class="eyebrow">病历质控明细</span>
+        <span class="eyebrow">病历质控明细 · {html.escape(coverage_banner, quote=True)}</span>
         <h2>{"本次病历" if len(groups) == 1 else f"第 {group_index} 份病历"}</h2>
       </div>
       <div class="status-counts">{status_badges}</div>

@@ -27,6 +27,7 @@ _COMPLETENESS_EVENT_REASONS = frozenset({
     "pathology_report_content_unproven", "pathology_event_not_performed",
     "pathology_execution_unproven", "pathology_report_source_unavailable",
     "pathology_report_linkage_unresolved", "target_report_missing",
+    "evaluation_window_not_mature",
 })
 
 

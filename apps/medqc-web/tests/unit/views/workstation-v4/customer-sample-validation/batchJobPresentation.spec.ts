@@ -388,10 +388,10 @@ describe('batchJobPresentation', () => {
     expect(model.resultCount).toBe(6)
     expect(model.resultProgressText).toBe('结果回写：6 / 6 条')
     expect(model.statusChips.map((chip) => [chip.key, chip.label, chip.value])).toEqual([
-      ['technical_error', '结果校验异常', 1],
+      ['technical_error', '技术异常', 1],
       ['non_compliant', '确定问题', 1],
-      ['data_gap', '资料待核实', 1],
-      ['uncertain', '待判断', 1],
+      ['data_gap', '数据不足', 1],
+      ['uncertain', '需人工复核', 1],
       ['compliant', '合规', 1],
       ['not_applicable', '不适用', 1],
     ])

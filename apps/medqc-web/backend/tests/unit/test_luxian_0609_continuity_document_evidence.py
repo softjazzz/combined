@@ -18,13 +18,16 @@ from test_luxian_0609_transfer_timeliness_closure import RULE, PRESENCE, order, 
     ({"record_time": None, "handover_time": "2026-08-22 10:00:00"}, "compliant"),
 ])
 def test_handover_requires_real_record_and_business_time(change, expected):
+    # MEDQC-611 U1 废除病程签名差异推断经治变更；改用显性接管变更事件测试接班文书与业务时间保护。
     with material_review():
         outcome = evaluate_physician_handoff(
-            physician_change_rows=[], physician_change_error="source_unavailable",
+            physician_change_rows=[],
+            physician_change_error="source_unavailable",
             nondrug_order_rows=[], nondrug_order_error="source_unavailable",
             daily_course_rows=[_daily(str(i), f"2026-08-{20 + i} 08:00:00", name)
                                for i, name in enumerate(("张甲", "张甲", "李乙", "李乙"))],
             daily_course_error="", daily_scope_complete=False,
+            llm_takeover_events=[{"change_datetime": "2026-08-22 08:00:00", "old_physician_name": "张甲", "new_physician_name": "李乙"}],
             handoff_rows=[{"document_id": "A", "handoff_doctor": "张甲", "record_time": "2026-08-22 07:30:00",
                            "record_content": "交班时病情平稳，继续观察。"}],
             handoff_error="", handover_error="",
@@ -39,7 +42,9 @@ def test_handover_requires_real_record_and_business_time(change, expected):
     ({"record_content": ""}, "data_gap", "data_gap"),
     ({"record_content": "请填写相关内容"}, "data_gap", "data_gap"),
     ({"record_content": "", "transfer_treatment_plan": "转入后复查胸片，调整治疗。"}, "compliant", "compliant"),
-    ({"record_time": None, "submit_datetime": "2026-06-01 10:00:00"}, "data_gap", "compliant"),
+    # 方案 B（MEDQC-611 确认口径）：转科文书完成时限（10-02-01）在 record_time 缺失且无修订覆写/撤回重提风险时，
+    # 采信有效 submit_datetime 对称判定合规与超时。
+    ({"record_time": None, "submit_datetime": "2026-06-01 10:00:00"}, "compliant", "compliant"),
     ({"record_datetime": "2026-06-03 09:00:00"}, "data_gap", "compliant"),
 ])
 async def test_transfer_interval_and_document_presence_consume_distinct_evidence(change, timely, present):

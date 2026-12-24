@@ -193,12 +193,13 @@ async def test_065_dated_valid_round_is_not_blocked_by_another_undated_record():
     assert (await _final("LX0609-04-05-02", rows, course_body_facts={"查房，病情稳定。": ("present", "病情稳定")}))["status"] == "compliant"
 
 
+# 第八节.4（MEDQC-611）：08-02-01 完整 D-1/D0 病程窗内仅有纯签名无实质内容时判不合规（required_document_missing），不再退回 data_gap。
 @pytest.mark.asyncio
 @pytest.mark.parametrize("body,expected", [
-    ("医生签名：张医生", "data_gap"),
-    ("医师签名：李某 主治医师", "data_gap"),
-    ("医生签名：", "data_gap"),
-    ("医生签名：张三\n医师签名：李四", "data_gap"),
+    ("医生签名：张医生", "non_compliant"),
+    ("医师签名：李某 主治医师", "non_compliant"),
+    ("医生签名：", "non_compliant"),
+    ("医生签名：张三\n医师签名：李四", "non_compliant"),
     ("患者病情稳定，明日出院。", "compliant"),
     ("患者病情稳定，明日出院。\n医生签名：张医生", "compliant"),
 ])
@@ -210,8 +211,8 @@ async def test_067_signature_only_is_not_clinical_course(body, expected):
     }
     final = await _final("LX0609-08-02-01", deepcopy(rows), course_body_facts={body: LEGACY_MANUAL_COURSE_BODY_FACTS[body]} if isinstance(body, str) and body.strip() else {}, course_body_calls=int(isinstance(body, str) and bool(body.strip())))
     assert final["status"] == expected
-    if expected == "data_gap":
-        assert final["reason_code"] == "required_field_missing"
+    if expected == "non_compliant":
+        assert final["reason_code"] == "required_document_missing"
 
 
 @pytest.mark.asyncio

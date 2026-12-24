@@ -28,6 +28,259 @@ MAX_TOTAL_CHARS = 12000
 MAX_COMPLETION_TOKENS = 3072
 ACTIONS = frozenset({"administered", "planned", "withheld", "unknown"})
 
+# #11 B（用户确认口径）：以院方正式化疗药品目录及化疗方案为准；
+# 靶向/免疫/内分泌仅在院方明确纳入时核对；排除普通抗肿瘤辅助用药；
+# 严禁靠药名关键词自行扩大范围；无正式目录依据的药物明确标注适用性证据不足。
+_OFFICIAL_CHEMO_CATALOG_FIELDS = (
+    "chemotherapy_catalog_code",
+    "chemo_catalog_code",
+    "official_chemotherapy_catalog",
+    "chemotherapy_catalog_category",
+    "hospital_chemotherapy_catalog",
+    "chemotherapy_regimen",
+    "regimen_name",
+    "regimen_code",
+)
+_OFFICIAL_CHEMO_CLASS_VALUES = frozenset({
+    "化疗药",
+    "化疗药物",
+    "细胞毒化疗药",
+    "细胞毒性抗肿瘤药",
+    "正式化疗药物",
+    "chemotherapy",
+    "cytotoxic_chemotherapy",
+})
+_TARGETED_CLASS_PATTERN = re.compile(r"靶向(?:治疗|抗肿瘤|药物|药)?|targeted", re.IGNORECASE)
+_IMMUNE_CLASS_PATTERN = re.compile(r"免疫(?:检查点|治疗|抗肿瘤|药物|药)?|immunotherapy|immune", re.IGNORECASE)
+_ENDOCRINE_CLASS_PATTERN = re.compile(r"内分泌(?:治疗|抗肿瘤|药物|药)?|endocrine|hormone", re.IGNORECASE)
+_ADJUVANT_CLASS_PATTERN = re.compile(
+    r"辅助(?:用药|治疗|抗肿瘤)?|抗肿瘤辅助|支持治疗|止吐|护胃|升白|保肝|护肝|营养支持|扶正|中成药|adjuvant|supportive",
+    re.IGNORECASE,
+)
+_BROAD_ANTINEOPLASTIC_PATTERN = re.compile(r"抗肿瘤|肿瘤用药|antineoplastic|oncology", re.IGNORECASE)
+_EXPLICIT_CHEMO_REGIMEN_PATTERN = re.compile(r"化疗(?:方案|药物|药)?|chemotherapy", re.IGNORECASE)
+# 非肿瘤外用/皮肤科/抗感染“化疗药物”（如 ATC D06“皮肤病用抗生素和化疗药物”）绝不视为肿瘤化疗。
+_NON_ONCOLOGY_CHEMO_CLASS_PATTERN = re.compile(
+    r"皮肤病用|外用|眼科用|耳鼻喉用|抗生素|抗菌|抗感染|抗病毒|抗真菌|抗结核|抗寄生虫|dermatolog|topical|antibiotic|antimicrobial",
+    re.IGNORECASE,
+)
+_TOPICAL_ROUTE_PATTERN = re.compile(r"外用|外涂|涂抹|外敷|滴眼|滴耳|滴鼻|皮肤|局部外用|topical", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class ChemotherapyCatalogPolicy:
+    """院方正式化疗药品目录与适用范围配置（缺省不自行纳入靶向/免疫/内分泌）。"""
+
+    official_drug_names: frozenset[str] = frozenset()
+    official_drug_codes: frozenset[str] = frozenset()
+    include_targeted: bool = False
+    include_immune: bool = False
+    include_endocrine: bool = False
+    targeted_drug_names: frozenset[str] = frozenset()
+    immune_drug_names: frozenset[str] = frozenset()
+    endocrine_drug_names: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class ChemotherapyCatalogResolution:
+    """#11 B 化疗医嘱适用性分类结果：严格区分正式化疗、排除辅助药与缺目录依据。"""
+
+    state: str  # "applicable" | "not_applicable" | "applicability_evidence_insufficient"
+    reason_code: str
+    eligible_orders: tuple[Mapping[str, Any], ...] = ()
+    excluded_adjuvant_orders: tuple[Mapping[str, Any], ...] = ()
+    excluded_optional_class_orders: tuple[Mapping[str, Any], ...] = ()
+    unconfirmed_catalog_orders: tuple[Mapping[str, Any], ...] = ()
+    non_antineoplastic_orders: tuple[Mapping[str, Any], ...] = ()
+
+
+def _clean_catalog_text(value: Any) -> str:
+    return re.sub(r"\s+", " ", str(value or "")).strip()
+
+
+def _order_drug_identifiers(row: Mapping[str, Any]) -> tuple[set[str], set[str]]:
+    names = {
+        cleaned.casefold()
+        for field in ("generic_name", "drug_name", "brand_name", "order_name")
+        if (cleaned := _clean_catalog_text(row.get(field)))
+    }
+    codes = {
+        cleaned.casefold()
+        for field in ("drug_code", "catalog_code", "chemotherapy_catalog_code", "chemo_catalog_code", "item_code")
+        if (cleaned := _clean_catalog_text(row.get(field)))
+    }
+    return names, codes
+
+
+def classify_chemotherapy_order_eligibility(
+    orders: Sequence[Mapping[str, Any]],
+    *,
+    hospital_catalog: ChemotherapyCatalogPolicy | None = None,
+    include_targeted: bool = False,
+    include_immune: bool = False,
+    include_endocrine: bool = False,
+) -> ChemotherapyCatalogResolution:
+    """按院方正式化疗药品目录及化疗方案核对 05-02-01 适用医嘱。
+
+    规则：
+    1. 仅以院方正式化疗药品目录（配置目录或结构化官方目录/方案字段）为准，
+       严禁靠药名关键词自行扩大化疗范围；
+    2. 明确排除普通抗肿瘤辅助用药（止吐、护胃、升白、保肝、中成药抗肿瘤辅助等）；
+    3. 靶向、免疫、内分泌药物仅在院方明确纳入（对应 include_* 为 True 或目录显式声明）时核对；
+    4. 仅标注宽泛“抗肿瘤”等分类而无正式目录/方案依据的药物，不强判适用也不静默排除，
+       明确返回 ``state="applicability_evidence_insufficient"``（reason_code=``applicability_source_gap``）；
+    5. 仅含非抗肿瘤常规药物（或排除后确无适用药物且无未确认目录药物）时返回 ``not_applicable``。
+    """
+
+    policy = hospital_catalog or ChemotherapyCatalogPolicy(
+        include_targeted=include_targeted,
+        include_immune=include_immune,
+        include_endocrine=include_endocrine,
+    )
+    eff_targeted = policy.include_targeted or include_targeted
+    eff_immune = policy.include_immune or include_immune
+    eff_endocrine = policy.include_endocrine or include_endocrine
+    official_names = {n.casefold() for n in policy.official_drug_names if _clean_catalog_text(n)}
+    official_codes = {c.casefold() for c in policy.official_drug_codes if _clean_catalog_text(c)}
+    targeted_names = {n.casefold() for n in policy.targeted_drug_names if _clean_catalog_text(n)}
+    immune_names = {n.casefold() for n in policy.immune_drug_names if _clean_catalog_text(n)}
+    endocrine_names = {n.casefold() for n in policy.endocrine_drug_names if _clean_catalog_text(n)}
+
+    eligible: list[Mapping[str, Any]] = []
+    adjuvant: list[Mapping[str, Any]] = []
+    excluded_optional: list[Mapping[str, Any]] = []
+    unconfirmed: list[Mapping[str, Any]] = []
+    non_antineoplastic: list[Mapping[str, Any]] = []
+
+    for row in orders:
+        if not isinstance(row, Mapping):
+            continue
+        names, codes = _order_drug_identifiers(row)
+        class_text = " ".join(
+            cleaned
+            for field in (
+                "drug_type",
+                "drug_class",
+                "therapy_type",
+                "order_class",
+                "order_category",
+                "drug_category",
+                "chemotherapy_catalog_category",
+            )
+            if (cleaned := _clean_catalog_text(row.get(field)))
+        )
+        regimen_text = " ".join(
+            cleaned
+            for field in ("chemotherapy_regimen", "regimen_name", "regimen_code")
+            if (cleaned := _clean_catalog_text(row.get(field)))
+        )
+        explicit_catalog_flag = row.get("in_official_chemotherapy_catalog")
+        if explicit_catalog_flag is False:
+            excluded_optional.append(row)
+            continue
+
+        # 1. 普通抗肿瘤辅助用药一律排除（优先拦截，避免被宽泛“抗肿瘤”误纳入）。
+        if _ADJUVANT_CLASS_PATTERN.search(class_text):
+            adjuvant.append(row)
+            continue
+
+        # 1b. 非肿瘤外用/皮肤科/抗生素类（如 ATC D06“皮肤病用抗生素和化疗药物”）绝不误触发肿瘤化疗。
+        route_text = " ".join(
+            cleaned
+            for field in ("drug_apply_method", "route", "administration_route", "usage")
+            if (cleaned := _clean_catalog_text(row.get(field)))
+        )
+        in_configured_catalog = bool((names & official_names) or (codes & official_codes))
+        has_explicit_catalog_code = any(
+            _clean_catalog_text(row.get(field))
+            for field in ("chemotherapy_catalog_code", "chemo_catalog_code", "official_chemotherapy_catalog", "hospital_chemotherapy_catalog")
+        )
+        if (
+            not in_configured_catalog
+            and not has_explicit_catalog_code
+            and explicit_catalog_flag is not True
+            and not regimen_text
+            and (
+                _NON_ONCOLOGY_CHEMO_CLASS_PATTERN.search(class_text)
+                or (
+                    _TOPICAL_ROUTE_PATTERN.search(route_text)
+                    and not _BROAD_ANTINEOPLASTIC_PATTERN.search(class_text)
+                )
+            )
+        ):
+            non_antineoplastic.append(row)
+            continue
+
+        # 2. 靶向 / 免疫 / 内分泌：仅在院方明确纳入时进入核对。
+        is_targeted = bool(_TARGETED_CLASS_PATTERN.search(class_text) or (names & targeted_names))
+        is_immune = bool(_IMMUNE_CLASS_PATTERN.search(class_text) or (names & immune_names))
+        is_endocrine = bool(_ENDOCRINE_CLASS_PATTERN.search(class_text) or (names & endocrine_names))
+        if is_targeted or is_immune or is_endocrine:
+            included = (
+                (is_targeted and eff_targeted)
+                or (is_immune and eff_immune)
+                or (is_endocrine and eff_endocrine)
+                or explicit_catalog_flag is True
+            )
+            if included:
+                eligible.append(row)
+            else:
+                excluded_optional.append(row)
+            continue
+
+        # 3. 院方正式化疗药品目录 / 化疗方案明确纳入。
+        has_official_field = (
+            explicit_catalog_flag is True
+            or bool(regimen_text)
+            or any(
+                _clean_catalog_text(row.get(field)).casefold() in _OFFICIAL_CHEMO_CLASS_VALUES
+                for field in ("drug_type", "order_class", "order_category", "chemotherapy_catalog_category")
+            )
+            or has_explicit_catalog_code
+            or bool(_EXPLICIT_CHEMO_REGIMEN_PATTERN.search(class_text))
+        )
+        if in_configured_catalog or has_official_field:
+            eligible.append(row)
+            continue
+
+        # 4. 仅有宽泛“抗肿瘤”等分类、缺乏院方正式化疗目录/方案依据：明确标注适用性证据不足。
+        if _BROAD_ANTINEOPLASTIC_PATTERN.search(class_text):
+            unconfirmed.append(row)
+            continue
+
+        # 5. 普通非抗肿瘤医嘱：严禁靠药名关键词自行扩大化疗范围。
+        non_antineoplastic.append(row)
+
+    if eligible:
+        return ChemotherapyCatalogResolution(
+            state="applicable",
+            reason_code="chemotherapy_catalog_confirmed",
+            eligible_orders=tuple(eligible),
+            excluded_adjuvant_orders=tuple(adjuvant),
+            excluded_optional_class_orders=tuple(excluded_optional),
+            unconfirmed_catalog_orders=tuple(unconfirmed),
+            non_antineoplastic_orders=tuple(non_antineoplastic),
+        )
+    if unconfirmed:
+        return ChemotherapyCatalogResolution(
+            state="applicability_evidence_insufficient",
+            reason_code="applicability_source_gap",
+            eligible_orders=(),
+            excluded_adjuvant_orders=tuple(adjuvant),
+            excluded_optional_class_orders=tuple(excluded_optional),
+            unconfirmed_catalog_orders=tuple(unconfirmed),
+            non_antineoplastic_orders=tuple(non_antineoplastic),
+        )
+    return ChemotherapyCatalogResolution(
+        state="not_applicable",
+        reason_code="trigger_absent_complete",
+        eligible_orders=(),
+        excluded_adjuvant_orders=tuple(adjuvant),
+        excluded_optional_class_orders=tuple(excluded_optional),
+        unconfirmed_catalog_orders=(),
+        non_antineoplastic_orders=tuple(non_antineoplastic),
+    )
+
 # 用于核验“片段内至多一个剂量”：数值后紧随质量/体积/单位制剂量单位。
 DOSE_TOKEN_PATTERN = re.compile(
     r"(?<![\d.])\d+(?:[.,]\d+)*\s*(?:mg|g|μg|ug|mcg|毫克|克|微克|ml|毫升|iu|u|单位)"

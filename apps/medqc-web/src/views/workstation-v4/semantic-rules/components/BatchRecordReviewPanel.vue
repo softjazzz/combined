@@ -60,8 +60,17 @@
               <span :class="{ 'is-danger': record.counts.non_compliant > 0 }"
                 >问题 {{ record.counts.non_compliant }}</span
               >
-              <span v-if="!confirmedOnly" :class="{ 'is-warning': record.counts.data_gap > 0 }"
-                >待补 {{ record.counts.data_gap }}</span
+              <span v-if="!confirmedOnly && record.counts.data_gap > 0" class="is-warning"
+                >数据不足 {{ record.counts.data_gap }}</span
+              >
+              <span v-if="!confirmedOnly && record.counts.manual_review > 0" class="is-info"
+                >人工复核 {{ record.counts.manual_review }}</span
+              >
+              <span v-if="!confirmedOnly && record.counts.evaluation_pending > 0" class="is-info"
+                >未到期 {{ record.counts.evaluation_pending }}</span
+              >
+              <span v-if="!confirmedOnly && record.counts.technical_error > 0" class="is-danger"
+                >技术异常 {{ record.counts.technical_error }}</span
               >
               <span v-if="!hideIncompleteDiagnostics && record.failedCount > 0" class="is-warning"
                 >未完成 {{ record.failedCount }}</span
@@ -166,6 +175,18 @@
           </div>
         </section>
 
+        <section
+          v-if="!confirmedOnly && activeCoverageInfo"
+          class="record-review__job-summary mq-soft"
+          :class="{ 'record-review__job-summary--partial': activeCoverageInfo.gradeWithheld }"
+          data-testid="record-review-coverage-banner"
+        >
+          <strong v-if="activeCoverageInfo.gradeWithheld || activeCoverageInfo.source === 'backend'">{{
+            activeCoverageInfo.scoreDisplay
+          }}</strong>
+          <span>{{ activeCoverageInfo.coverageSummary }}</span>
+        </section>
+
         <template v-if="confirmedOnly && activeRecordLoading" />
         <p
           v-else-if="showRestrictedUnavailableNotice"
@@ -215,9 +236,23 @@
                 >
                   <span class="record-review__item-title">{{ item.title }}</span>
                   <span class="mq-status" :class="statusClass(item.status)">{{
-                    STATUS_PILL_LABELS[item.status]
+                    item.businessReasonSummary || STATUS_PILL_LABELS[item.status]
                   }}</span>
                 </button>
+                <p
+                  v-if="item.dedupNote"
+                  class="record-review__item-summary"
+                  data-testid="record-review-dedup-note"
+                >
+                  {{ item.dedupNote }}
+                </p>
+                <p
+                  v-else-if="item.dedupEvidenceNote"
+                  class="record-review__item-summary"
+                  data-testid="record-review-dedup-evidence-note"
+                >
+                  {{ item.dedupEvidenceNote }}
+                </p>
                 <p v-if="item.summary" class="record-review__item-summary">
                   {{ item.summary }}
                 </p>
@@ -270,7 +305,17 @@ import type {
   BatchJobRecordResultPayload,
 } from '@/services/sichuan-rule-workspace-service'
 import {
+  evaluateCaseCoverageSummary,
+  type AuthoritativeCaseCoverage,
+  type AuthoritativeDedupContext,
+  type AuthoritativeDedupEvidenceNote,
+  type AuthoritativeSuppressedDeduction,
+  type SevenStateCode,
+  type SevenStateInput,
+} from '@/domain/customer-qc/sevenStateProjection'
+import {
   emptyReviewCounts,
+  enrichReviewItemWithSevenState,
   groupByChapter,
   REVIEW_STATUS_LABELS,
   REVIEW_STATUS_ORDER,
@@ -371,9 +416,118 @@ const matchedActiveRecordResult = computed<LoadedBatchRecordResult | null>(() =>
 
 const effectiveItems = computed<ReviewItem[]>(() => {
   if (matchedActiveRecordResult.value) {
-    return matchedActiveRecordResult.value.reviewItems
+    const result = matchedActiveRecordResult.value as unknown as Record<string, unknown>
+    const rawItems = Array.isArray(matchedActiveRecordResult.value.items)
+      ? (matchedActiveRecordResult.value.items as unknown as SevenStateInput[])
+      : []
+    const authDedup: AuthoritativeDedupContext | null =
+      Array.isArray(result.suppressed_deductions) ||
+      Boolean(result.dedup_links && typeof result.dedup_links === 'object')
+        ? {
+            suppressed_deductions: Array.isArray(result.suppressed_deductions)
+              ? (result.suppressed_deductions as AuthoritativeSuppressedDeduction[])
+              : undefined,
+            dedup_links:
+              result.dedup_links && typeof result.dedup_links === 'object'
+                ? (result.dedup_links as Record<string, AuthoritativeSuppressedDeduction>)
+                : undefined,
+            dedup_evidence_notes:
+              result.dedup_evidence_notes && typeof result.dedup_evidence_notes === 'object'
+                ? (result.dedup_evidence_notes as Record<string, AuthoritativeDedupEvidenceNote>)
+                : undefined,
+          }
+        : null
+    const rawByRule = new Map<string, SevenStateInput>()
+    for (const raw of rawItems) {
+      const code = String(raw.rule_id || raw.rule_code || '')
+        .trim()
+        .toUpperCase()
+      if (code && !rawByRule.has(code)) rawByRule.set(code, raw)
+    }
+    return matchedActiveRecordResult.value.reviewItems.map((item) => {
+      const code = String(item.ruleCode || '')
+        .trim()
+        .toUpperCase()
+      const matchedRaw = code ? rawByRule.get(code) : undefined
+      return matchedRaw ? enrichReviewItemWithSevenState(item, matchedRaw, rawItems, authDedup) : item
+    })
   }
   return selectedRecord.value?.items || []
+})
+
+const activeCoverageInfo = computed(() => {
+  const result = matchedActiveRecordResult.value as unknown as Record<string, unknown> | null
+  if (result) {
+    const rawItems = Array.isArray(result.items)
+      ? (result.items as unknown as SevenStateInput[])
+      : []
+    const authoritative: AuthoritativeCaseCoverage = {
+      score: typeof result.score === 'number' ? result.score : null,
+      grade: typeof result.grade === 'string' ? result.grade : null,
+      grade_withheld:
+        typeof result.grade_withheld === 'boolean' ? result.grade_withheld : undefined,
+      grade_withheld_reasons: Array.isArray(result.grade_withheld_reasons)
+        ? (result.grade_withheld_reasons as string[])
+        : undefined,
+      grade_display: typeof result.grade_display === 'string' ? result.grade_display : undefined,
+      score_display: typeof result.score_display === 'string' ? result.score_display : undefined,
+      evaluable_coverage:
+        typeof result.evaluable_coverage === 'number' ? result.evaluable_coverage : undefined,
+      evaluable_coverage_pct:
+        typeof result.evaluable_coverage_pct === 'number'
+          ? result.evaluable_coverage_pct
+          : undefined,
+      evaluable_numerator:
+        typeof result.evaluable_numerator === 'number' ? result.evaluable_numerator : undefined,
+      evaluable_denominator:
+        typeof result.evaluable_denominator === 'number' ? result.evaluable_denominator : undefined,
+      coverage_summary:
+        typeof result.coverage_summary === 'string' ? result.coverage_summary : undefined,
+      seven_state_counts:
+        result.seven_state_counts && typeof result.seven_state_counts === 'object'
+          ? (result.seven_state_counts as Partial<Record<SevenStateCode, number>>)
+          : undefined,
+      critical_rule_config_status:
+        typeof result.critical_rule_config_status === 'string'
+          ? result.critical_rule_config_status
+          : undefined,
+      critical_rule_config_gap:
+        typeof result.critical_rule_config_gap === 'string'
+          ? result.critical_rule_config_gap
+          : undefined,
+      unevaluated_critical_rule_ids: Array.isArray(result.unevaluated_critical_rule_ids)
+        ? (result.unevaluated_critical_rule_ids as string[])
+        : undefined,
+      expected_rule_count:
+        typeof result.expected_rule_count === 'number' ? result.expected_rule_count : undefined,
+      missing_rule_ids: Array.isArray(result.missing_rule_ids)
+        ? (result.missing_rule_ids as string[])
+        : undefined,
+      failed_rule_ids: Array.isArray(result.failed_rule_ids)
+        ? (result.failed_rule_ids as string[])
+        : undefined,
+      formal_included_count:
+        typeof result.formal_included_count === 'number' ? result.formal_included_count : undefined,
+      missing_result_count:
+        typeof result.missing_result_count === 'number' ? result.missing_result_count : undefined,
+      missing_result_rule_ids: Array.isArray(result.missing_result_rule_ids)
+        ? (result.missing_result_rule_ids as string[])
+        : undefined,
+      evaluation_scope_status:
+        typeof result.evaluation_scope_status === 'string'
+          ? result.evaluation_scope_status
+          : undefined,
+    }
+    const hasBackendAuth =
+      typeof authoritative.grade_withheld === 'boolean' ||
+      Boolean(authoritative.score_display) ||
+      Boolean(authoritative.coverage_summary) ||
+      Array.isArray(authoritative.unevaluated_critical_rule_ids)
+    if (rawItems.length || hasBackendAuth) {
+      return evaluateCaseCoverageSummary(rawItems, authoritative)
+    }
+  }
+  return selectedRecord.value?.coverageSummary || null
 })
 
 const effectiveCounts = computed<Record<ReviewStatusKey, number>>(() => {
@@ -517,13 +671,18 @@ function failureFindingsText(failure: BatchJobRecordResultFailedRule): string {
   return typeof failure.findings === 'string' ? failure.findings.trim() : ''
 }
 
-// 暂停占位和未完成判定分开计数，仅有记录时展示。
+// 七态各自独立分栏；暂停占位和 AI 建议项仅有记录时展示。
 const statusTabs = computed(() =>
   REVIEW_STATUS_ORDER.filter((status) =>
     props.confirmedOnly
       ? status === 'non_compliant'
-      : !['pending', 'paused', 'ai_suggested_non_compliant', 'ai_suggested_compliant'].includes(status) ||
-        effectiveCounts.value[status] > 0,
+      : ![
+          'evaluation_pending',
+          'technical_error',
+          'paused',
+          'ai_suggested_non_compliant',
+          'ai_suggested_compliant',
+        ].includes(status) || effectiveCounts.value[status] > 0,
   ),
 )
 

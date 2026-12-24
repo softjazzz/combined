@@ -184,6 +184,24 @@ def _transfer_order_rows(materials: Any, snapshot: Any) -> list[tuple[Any, Mappi
     return _filter_superseded_transfer_orders(matched, materials, snapshot)
 
 
+def _is_authoritative_event_row(source: str, row: Mapping[str, Any]) -> bool:
+    """确认客观临床事件行具备实质权威依据（防止仅含手术名称的未核实占位行误判为正式遗漏）。"""
+    if source == "surgery_record":
+        return any(
+            str(row.get(key) or "").strip()
+            for key in (
+                "surgery_begin_time",
+                "surgery_end_time",
+                "surgery_begin_datetime",
+                "surgery_end_datetime",
+                "surgery_process",
+                "operation_process",
+                "record_content",
+            )
+        )
+    return True
+
+
 def _objective_events(docs: list[dict]) -> list[dict]:
     """程序按结构化来源逐份确定事件；事件坐标为该来源文书全文，重要性依据即其本身。"""
     events = []
@@ -193,7 +211,8 @@ def _objective_events(docs: list[dict]) -> list[dict]:
         kind, importance, label = EVENT_SOURCES[d["source"]]
         span = {"document_index": d["document_index"], "start": 0, "end": len(d["text"])}
         events.append({"event_id": len(events) + 1, "kind": kind, "label": label, **span,
-                       "importance_kind": importance, "importance_refs": [dict(span)]})
+                       "importance_kind": importance, "importance_refs": [dict(span)],
+                       "authoritative_verified": bool(d.get("authoritative_verified", True))})
     return events
 
 
@@ -308,6 +327,7 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
                 if not derived_from_discharge:
                     refs.append(ref)
                 docs.append({"document_index": len(docs) + 1, "source": source,
+                             "authoritative_verified": _is_authoritative_event_row(source, row),
                              **({"parent_document_index": parent} if parent is not None else {}),
                              "document_ref": ref, "text": text})
     except EvidenceMaterialTruncated:
@@ -326,6 +346,20 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
         events = list(events)
         try:
             stage_prompt = stages.prompt(stage, docs, events)
+            if stage == "C":
+                # #13 B（用户确认口径）：结合诊疗主线判断事件临床重要性，允许等价概括表达，
+                # 不强制复述短暂已纠正的非主线单一危急值/异常（不放宽危急值专项规则）。
+                # 插入到“以下为受控资料：”之前，保持尾部受控 JSON 载荷结构完整。
+                importance_note = (
+                    "补充核验口径（#13 B）：判断出院诊疗经过是否遗漏住院重要事件时，请结合本次诊疗主线评估临床重要性："
+                    "重大病情变化、抢救、大手术、输血、病理结果、转科、重大诊疗调整及影响预后的关键事件应当体现（临床等价概括表述视为已覆盖）；"
+                    "对于短暂、已迅速纠正且非主要临床转折点的单一危急值或一过性异常，不强制在出院诊疗经过中逐条复述。\n"
+                )
+                marker = "以下为受控资料：\n"
+                if marker in stage_prompt:
+                    stage_prompt = stage_prompt.replace(marker, importance_note + marker, 1)
+                else:
+                    stage_prompt = importance_note + stage_prompt
             if len(stage_prompt) > MAX_PROMPT_CHARS:
                 return None, "failed"
             options = {}
@@ -389,17 +423,34 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
         [{"document_index": d["document_index"], "state": "uncertain", "start": None, "end": None}
          for d in discharges] for _ in events], [])
     docs_by_index = {d["document_index"]: d for d in docs}
-    # C 只判断“是否提及”。事件来源有一行不证明事件已发生，尤其可能仅为计划。
-    # 缺少实施依据时保留待核坐标，不把事件遗漏混入 A 独立证实的文书缺陷。
+    # #13 B / P0-2：当 discharge_record 完整有效且前提客观临床事件来自权威记录（非 uncertain）时，
+    # 解除 automatic 模式下把 Stage C 明确 missing 无条件降级为 unresolved -> linkage_unresolved 的锁死。
+    discharges_complete = bool(discharges) and all(
+        bool(str(d.get("text") or "").strip()) and len(str(d.get("text") or "").strip()) >= 20
+        for d in discharges
+    )
     published_events, unresolved, event_indexes = [], [], {}
+    c_missing_discharge_refs: list[str] = []
     for i, e in enumerate(events):
-        if automatic and any(match["state"] == "missing" for match in matches[i]):
+        has_c_missing = any(match["state"] == "missing" for match in matches[i])
+        authoritative_event = (
+            e.get("importance_kind") not in {"uncertain", "", None}
+            and bool(e.get("importance_refs"))
+            and bool(e.get("authoritative_verified", False))
+        )
+        if automatic and has_c_missing and not (discharges_complete and authoritative_event):
             unresolved.append({
                 "kind": e["kind"], "document_index": e["document_index"],
                 "start": e["start"], "end": e["end"],
                 "importance_kind": "uncertain", "importance_refs": e["importance_refs"],
             })
             continue
+        if automatic and has_c_missing and discharges_complete and authoritative_event:
+            for match in matches[i]:
+                if match["state"] == "missing":
+                    dref = docs_by_index[match["document_index"]]["document_ref"]
+                    if dref not in c_missing_discharge_refs:
+                        c_missing_discharge_refs.append(dref)
         event_indexes[i] = len(published_events)
         event_entry = {
             "document_index": e["document_index"],
@@ -436,10 +487,11 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
     state = content_state(facts)
     reason = {"compliant": "requirement_satisfied", "non_compliant": "requirement_violated",
               "data_gap": "source_readiness_unproven"}[state]
-    positive_refs = tuple(dict.fromkeys(
-        docs_by_index[check["document_index"]]["document_ref"]
-        for check in checks if check["state"] == "missing" and automatic
-    ))
+    positive_refs = tuple(dict.fromkeys((
+        *(docs_by_index[check["document_index"]]["document_ref"]
+          for check in checks if check["state"] == "missing" and automatic),
+        *c_missing_discharge_refs,
+    )))
     if material_review_active() and stage_errors and not positive_refs:
         # A 的独立缺陷继续交付，其余情况区分模型故障与语义不确定。
         return CourseOutcome("technical_error", stage_errors.get("A") or stage_errors["C"], tuple(refs), facts, **metrics)

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from copy import deepcopy
 import logging
+import re
 from types import NotImplementedType
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -479,25 +480,94 @@ def _basic_display_facts(*, rule_id: str, raw: Any) -> dict[str, Any] | None:
     )
 
 
+_DEDUP_LINKAGE_FACT_KEYS = frozenset(
+    {
+        "dedup_group_key",
+        "linked_primary_rule_id",
+        "is_deduction_counted",
+        "linked_defect_note",
+    }
+)
+_SAFE_DEDUP_KEY_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$")
+_SAFE_RULE_ID_RE = re.compile(r"^[A-Z0-9][A-Z0-9_-]{1,63}$")
+
+
+def _extract_safe_dedup_linkage_facts(
+    raw: Any,
+) -> tuple[Any, dict[str, Any]]:
+    """从 customer_display_facts 剥离并校验 4 个可选跨规则防重扣联动字段。"""
+
+    if not isinstance(raw, Mapping):
+        return raw, {}
+    present = _DEDUP_LINKAGE_FACT_KEYS.intersection(raw.keys())
+    if not present:
+        return raw, {}
+    safe_linkage: dict[str, Any] = {}
+    for key in present:
+        val = raw.get(key)
+        if val is None:
+            continue
+        if key == "is_deduction_counted":
+            if type(val) is not bool:
+                raise ValueError("invalid is_deduction_counted")
+            safe_linkage[key] = val
+        elif key == "linked_primary_rule_id":
+            if not isinstance(val, str):
+                raise ValueError("invalid linked_primary_rule_id")
+            norm = val.strip().upper()
+            if not _SAFE_RULE_ID_RE.fullmatch(norm):
+                raise ValueError("invalid linked_primary_rule_id")
+            safe_linkage[key] = norm
+        elif key == "dedup_group_key":
+            if not isinstance(val, str):
+                raise ValueError("invalid dedup_group_key")
+            norm = val.strip()
+            if not _SAFE_DEDUP_KEY_RE.fullmatch(norm):
+                raise ValueError("invalid dedup_group_key")
+            safe_linkage[key] = norm
+        elif key == "linked_defect_note":
+            if not isinstance(val, str):
+                raise ValueError("invalid linked_defect_note")
+            norm = val.strip()
+            if not norm or len(norm) > 200:
+                raise ValueError("invalid linked_defect_note")
+            safe_linkage[key] = norm
+    stripped = {k: v for k, v in raw.items() if k not in _DEDUP_LINKAGE_FACT_KEYS}
+    return stripped, safe_linkage
+
+
 def validate_luxian_0609_executor_customer_display_facts(
     *, rule_id: str, raw: Any
 ) -> dict[str, Any] | None | NotImplementedType:
     """接收执行器已验证的客户事实，拒绝任何内部文书标识。"""
 
+    try:
+        core_raw, safe_linkage = _extract_safe_dedup_linkage_facts(raw)
+    except ValueError:
+        return None
+
     if rule_id == "LX0609-03-01-05":
         from .consultation_disposition_record import safe_disposition_display_facts
-        return safe_disposition_display_facts(raw)
+        safe_facts = safe_disposition_display_facts(core_raw)
+        if isinstance(safe_facts, dict) and safe_linkage:
+            safe_facts = {**safe_facts, **safe_linkage}
+        return safe_facts
     if rule_id == "LX0609-05-01-04":
         from .key_antimicrobial_catalog import safe_specimen_display_facts
-        return safe_specimen_display_facts(raw)
+        safe_facts = safe_specimen_display_facts(core_raw)
+        if isinstance(safe_facts, dict) and safe_linkage:
+            safe_facts = {**safe_facts, **safe_linkage}
+        return safe_facts
 
     project = _executor_projector(rule_id)
     if project is None:
         return NotImplemented
 
-    safe_facts = project(rule_id=rule_id, raw=raw)
+    safe_facts = project(rule_id=rule_id, raw=core_raw)
     if safe_facts is None or _contains_private_customer_fact_identifier(safe_facts):
         return None
+    if isinstance(safe_facts, dict) and safe_linkage:
+        safe_facts = {**safe_facts, **safe_linkage}
     return safe_facts
 
 
@@ -506,6 +576,20 @@ def validate_luxian_0609_published_customer_display_facts(
 ) -> dict[str, Any] | None | NotImplementedType:
     """校验已发布的公开事实；已隔离规则不再进入执行器内部事实投影。"""
 
+    core_raw, safe_linkage = _extract_safe_dedup_linkage_facts(raw)
+    validated = _validate_luxian_0609_published_customer_display_facts_core(
+        rule_id=rule_id, raw=core_raw, status=status, reason_code=reason_code,
+    )
+    if isinstance(validated, dict) and safe_linkage:
+        return {**validated, **safe_linkage}
+    if validated is None and safe_linkage and (core_raw is None or core_raw == {}):
+        return dict(safe_linkage)
+    return validated
+
+
+def _validate_luxian_0609_published_customer_display_facts_core(
+    *, rule_id: str, raw: Any, status: str = "", reason_code: str = "",
+) -> dict[str, Any] | None | NotImplementedType:
     normalized_rule_id = str(rule_id or "").strip().upper()
     if normalized_rule_id in {"LX0609-03-01-05", "LX0609-05-01-04"} and raw:
         validated = validate_luxian_0609_executor_customer_display_facts(
@@ -1777,6 +1861,9 @@ def _finalize_luxian_0609_canonical_result_impl(
         _complete_data_gap_explanation(
             finalized, _resolved_family_gap=_resolved_family_gap,
         )
+    from .customer_renderer import project_seven_state_status
+
+    finalized.update(project_seven_state_status(finalized))
     return finalized
 
 

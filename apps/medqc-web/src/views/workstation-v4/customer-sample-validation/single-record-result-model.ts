@@ -1,4 +1,13 @@
 import { isAiSuggestion } from '@/domain/customer-qc/status-policy'
+import {
+  projectSevenState,
+  resolveDedupDecision,
+  type AuthoritativeDedupContext,
+  type AuthoritativeDedupEvidenceNote,
+  type AuthoritativeSuppressedDeduction,
+  type SevenStateCode,
+  type SevenStateKey,
+} from '@/domain/customer-qc/sevenStateProjection'
 import { QC_RESULT_STATUS_LABELS } from '../utils/qcResultStatusLabels'
 import type { QcMaterialFailureStage } from '../types'
 export type SingleRecordQcStatus =
@@ -172,6 +181,30 @@ export interface SingleRecordQcResultItem {
   status: SingleRecordQcStatus
   display_status?: string
   reason_code?: string
+  /** 统一七态业务投影（向后兼容可选字段） */
+  business_status_code?: SevenStateCode | null
+  business_status?: SevenStateKey | string | null
+  business_status_label?: string | null
+  business_reason_summary?: string | null
+  business_dimension?: 'clinical' | 'system_material' | string | null
+  data_gap_subcode?: string | null
+  /** 跨规则同事件防重扣可选字段 */
+  dedup_group_key?: string
+  linked_primary_rule_id?: string
+  is_deduction_counted?: boolean
+  linked_defect_note?: string
+  event_key?: string
+  dedup_event_key?: string
+  event_ref?: string
+  exam_id?: string
+  lab_id?: string
+  critical_value_id?: string
+  independent_defect?: boolean
+  actual_defect_key?: string
+  defect_key?: string
+  defect_type?: string
+  deduction_suppressed?: boolean
+  suppression_note?: string
   conclusion?: string
   detail?: string
   actual?: string
@@ -219,6 +252,29 @@ export interface SingleRecordQcResultPayload {
   completed_rule_count?: number
   failed_rule_count?: number
   failed_rule_ids?: string[]
+  /** 后端权威评分与评级保护摘要（存在时前端必须以此为准，绝不被本地重算覆盖） */
+  score?: number | null
+  grade?: string | null
+  grade_withheld?: boolean | null
+  grade_withheld_reasons?: string[] | null
+  grade_display?: string | null
+  score_display?: string | null
+  evaluable_coverage?: number | null
+  evaluable_coverage_pct?: number | null
+  evaluable_numerator?: number | null
+  evaluable_denominator?: number | null
+  formal_included_count?: number | null
+  missing_result_count?: number | null
+  missing_result_rule_ids?: string[] | null
+  evaluation_scope_status?: string | null
+  coverage_summary?: string | null
+  seven_state_counts?: Partial<Record<SevenStateCode, number>> | null
+  critical_rule_config_status?: string | null
+  critical_rule_config_gap?: string | null
+  unevaluated_critical_rule_ids?: string[] | null
+  suppressed_deductions?: AuthoritativeSuppressedDeduction[] | null
+  dedup_links?: Record<string, AuthoritativeSuppressedDeduction> | null
+  dedup_evidence_notes?: Record<string, AuthoritativeDedupEvidenceNote> | null
 }
 
 /** 只传服务端的任务计数。展示过滤会改变 items 数量，不能据此反推规则执行进度。 */
@@ -291,6 +347,13 @@ export type SingleRecordQcResultTone = 'danger' | 'warning' | 'success' | 'neutr
 export interface SingleRecordQcResultViewItem extends SingleRecordQcResultItem {
   key: string
   displayStatus: string
+  businessStatusCode: SevenStateCode | null
+  businessStatus: SevenStateKey
+  businessStatusLabel: string
+  businessReasonSummary: string
+  dedupNote: string
+  dedupEvidenceStatus?: string
+  dedupEvidenceNote?: string
   tone: SingleRecordQcResultTone
   sortOrder: number
   conclusionText: string
@@ -324,6 +387,8 @@ export type SingleRecordQcResultReportTab =
   | 'non_compliant'
   | 'data_gap'
   | 'uncertain'
+  | 'evaluation_pending'
+  | 'technical_error'
   | 'compliant'
   | 'not_applicable'
   | 'all'
@@ -339,6 +404,7 @@ export interface SingleRecordQcResultPresentation {
     nonCompliant: number
     dataGap: number
     uncertain: number
+    evaluationPending: number
     notApplicable: number
     compliant: number
     technicalError: number
@@ -547,23 +613,45 @@ export function buildConsultationRecommendationPresentation(
 export function toSingleRecordQcResultViewItem(
   item: SingleRecordQcResultItem,
   index: number,
+  allItems: readonly SingleRecordQcResultItem[] = [],
+  authoritativeDedup?: AuthoritativeDedupContext | null,
 ): SingleRecordQcResultViewItem {
+  const seven = projectSevenState(item)
   const presentation = STATUS_PRESENTATION[item.status] || {
-    label: '待确认',
-    tone: 'warning' as const,
+    label: seven.label,
+    tone: (seven.tone === 'info' ? 'warning' : seven.tone) as SingleRecordQcResultTone,
     sortOrder: 45,
   }
+  const sevenTone: SingleRecordQcResultTone =
+    seven.code === 'S02' || seven.code === 'S07'
+      ? 'danger'
+      : seven.code === 'S01'
+        ? 'success'
+        : seven.code === 'S03'
+          ? 'neutral'
+          : 'warning'
+  const dedupDecision = resolveDedupDecision(item, allItems, authoritativeDedup)
+  const dedupNote = dedupDecision.suppressed ? dedupDecision.suppressionNote : ''
+  const dedupEvidenceNote = !dedupDecision.suppressed ? dedupDecision.dedupEvidenceNote : ''
+  const preferredBadge =
+    seven.code === 'S04' || seven.code === 'S05' || seven.code === 'S06' || seven.code === 'S07'
+      ? seven.reasonSummary
+      : /\p{Script=Han}/u.test(text(item.display_status))
+        ? text(item.display_status)
+        : seven.label || presentation.label
   return {
     ...item,
     evidence: Array.isArray(item.evidence) ? item.evidence : [],
     key: `${text(item.rule_id) || 'unknown-rule'}-${index}`,
-    // 最终状态来自后端保存的 RuleDecision；展示解释缺失不应篡改该状态。
-    // 否则会把真实的不合规错误地从“确定问题”汇总中隐藏。
-    // 接口可能将内部枚举放入展示字段；仅保留中文标签，不向客户暴露英文状态。
-    displayStatus: /\p{Script=Han}/u.test(text(item.display_status))
-      ? text(item.display_status)
-      : presentation.label,
-    tone: presentation.tone,
+    displayStatus: preferredBadge,
+    businessStatusCode: seven.code,
+    businessStatus: seven.key,
+    businessStatusLabel: seven.label,
+    businessReasonSummary: seven.reasonSummary,
+    dedupNote,
+    dedupEvidenceStatus: dedupDecision.dedupEvidenceStatus,
+    dedupEvidenceNote,
+    tone: seven.code ? sevenTone : presentation.tone,
     sortOrder: presentation.sortOrder,
     conclusionText: text(item.conclusion),
   }
@@ -571,17 +659,29 @@ export function toSingleRecordQcResultViewItem(
 
 export function buildSingleRecordQcResultItems(
   items: SingleRecordQcResultItem[] | undefined | null,
+  authoritativeDedup?: AuthoritativeDedupContext | null,
 ): SingleRecordQcResultViewItem[] {
-  return (items || []).map(toSingleRecordQcResultViewItem)
+  const list = items || []
+  return list.map((item, index) =>
+    toSingleRecordQcResultViewItem(item, index, list, authoritativeDedup),
+  )
 }
 
 function resolveSingleRecordQcReportTab(
-  item: Pick<SingleRecordQcResultItem, 'status'>,
+  item: Pick<SingleRecordQcResultViewItem, 'status' | 'businessStatusCode'>,
 ): Exclude<SingleRecordQcResultReportTab, 'all'> | null {
+  if (item.businessStatusCode === 'S02') return 'non_compliant'
+  if (item.businessStatusCode === 'S04') return 'data_gap'
+  if (item.businessStatusCode === 'S05') return 'uncertain'
+  if (item.businessStatusCode === 'S06') return 'evaluation_pending'
+  if (item.businessStatusCode === 'S07') return 'technical_error'
+  if (item.businessStatusCode === 'S01') return 'compliant'
+  if (item.businessStatusCode === 'S03') return 'not_applicable'
   if (item.status === 'non_compliant') return 'non_compliant'
   if (item.status === 'data_gap') return 'data_gap'
   if (item.status === 'uncertain' || item.status === 'evaluation_unknown' || isAiSuggestion(item.status))
     return 'uncertain'
+  if (item.status === 'technical_error') return 'technical_error'
   if (item.status === 'compliant') return 'compliant'
   if (item.status === 'not_applicable') return 'not_applicable'
   return null
@@ -612,6 +712,7 @@ function groupSingleRecordQcResultItems(
  */
 export function buildSingleRecordQcPresentation(
   items: SingleRecordQcResultItem[] | undefined | null,
+  authoritativeDedup?: AuthoritativeDedupContext | null,
 ): SingleRecordQcResultPresentation {
   const sourceItems = items || []
   const ruleIds = new Set<string>()
@@ -626,7 +727,7 @@ export function buildSingleRecordQcPresentation(
     ruleIds.add(ruleId)
   })
 
-  const viewItems = buildSingleRecordQcResultItems(sourceItems)
+  const viewItems = buildSingleRecordQcResultItems(sourceItems, authoritativeDedup)
   const nonCompliantItems = viewItems.filter(
     (item) => resolveSingleRecordQcReportTab(item) === 'non_compliant',
   )
@@ -636,35 +737,44 @@ export function buildSingleRecordQcPresentation(
   const uncertainItems = viewItems.filter(
     (item) => resolveSingleRecordQcReportTab(item) === 'uncertain',
   )
+  const evaluationPendingItems = viewItems.filter(
+    (item) => resolveSingleRecordQcReportTab(item) === 'evaluation_pending',
+  )
+  const technicalErrorItems = viewItems.filter(
+    (item) => resolveSingleRecordQcReportTab(item) === 'technical_error',
+  )
   const compliantItems = viewItems.filter(
     (item) => resolveSingleRecordQcReportTab(item) === 'compliant',
   )
   const notApplicableItems = viewItems.filter(
     (item) => resolveSingleRecordQcReportTab(item) === 'not_applicable',
   )
-  const technicalErrorCount = viewItems.filter((item) => item.status === 'technical_error').length
 
   return {
     counts: {
       nonCompliant: nonCompliantItems.length,
       dataGap: dataGapItems.length,
       uncertain: uncertainItems.length,
+      evaluationPending: evaluationPendingItems.length,
       notApplicable: notApplicableItems.length,
       compliant: compliantItems.length,
-      technicalError: technicalErrorCount,
+      technicalError: technicalErrorItems.length,
       other:
         viewItems.length -
         nonCompliantItems.length -
         dataGapItems.length -
         uncertainItems.length -
+        evaluationPendingItems.length -
         compliantItems.length -
         notApplicableItems.length -
-        technicalErrorCount,
+        technicalErrorItems.length,
     },
     sectionsByTab: {
       non_compliant: groupSingleRecordQcResultItems(nonCompliantItems),
       data_gap: groupSingleRecordQcResultItems(dataGapItems),
       uncertain: groupSingleRecordQcResultItems(uncertainItems),
+      evaluation_pending: groupSingleRecordQcResultItems(evaluationPendingItems),
+      technical_error: groupSingleRecordQcResultItems(technicalErrorItems),
       compliant: groupSingleRecordQcResultItems(compliantItems),
       not_applicable: groupSingleRecordQcResultItems(notApplicableItems),
       all: groupSingleRecordQcResultItems(viewItems),

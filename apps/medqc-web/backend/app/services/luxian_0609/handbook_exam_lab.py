@@ -576,15 +576,9 @@ def _build_family_events(
             ):
                 sample_group = members
                 linked_ids.update(sample_group)
-        # 组合号可指向多条医嘱，但不能用一项检查证明所有医嘱都有报告。
-        # 未明确指向单条医嘱时，逐条保留为待核的医嘱事实。
-        if imaging and len(linked_ids) > 1 and not sample_group:
-            declared = {part.strip() for _, row in linkage_rows for part in clean(row.get("order_id")).split("+") if part.strip()}
-            linked_ids = declared if len(declared) == 1 and declared <= linked_ids else set()
-            unresolved = True
+        # U1（06-01-03）：支持多张同次住院医嘱合并对应一份正式报告（解除 material_review_active 下
+        # 对 len(linked_ids) > 1 的硬锁）；仍保留跨模态（CT vs MRI）与跨就诊范围冲突保护。
         if imaging and linked_ids:
-            # 互斥的医嘱必须留待单独核对，不能被一份有冲突的报告吸收。
-            # 先核对医嘱的直接上游关联。主记录已明确时，报告与主记录的冲突由下一步单独保留。
             anchors = active_masters or valid_reports
             for oid in tuple(linked_ids):
                 if any(
@@ -641,14 +635,9 @@ def _build_family_events(
             if key.startswith("tno:") and not active_masters:
                 unresolved = True
         # 一个业务键可以有多条明细和重复导入；不同检查仍由业务键分开。
-        # 多个不相同的原始医嘱号不能被静默合并，显式 ^ 合并键由既有函数验证。
+        # 培养仍禁止静默合并多个互异 order_id；CT/MRI 按 U1 允许多医嘱合并一份正式报告覆盖相应项目和部位。
         raw_order_ids = {clean(row.get("order_id")) for _, row in active_masters if clean(row.get("order_id"))}
         if family != "exam" and len(raw_order_ids) > 1 and "^" not in key:
-            unresolved = True
-        raw_exam_order_ids = {clean(row.get("order_id")) for _, row in linkage_rows if clean(row.get("order_id"))}
-        if family == "exam" and "^" not in key and not sample_group and (
-            len(linked_ids) > 1 or (bool(linked_ids) and len(raw_exam_order_ids) > 1)
-        ):
             unresolved = True
         if any(len({_names(row) for _, row in orders[oid]}) > 1 for oid in linked_ids):
             unresolved = True
@@ -854,6 +843,20 @@ def _evaluate_ct_mri_report_completeness(
             for ev in exam_events
         )
     )
+    # U1 / CHG-A01：解除缺 exam_master 时直接忽略已有正式有效 exam_item_report 的硬阻断；
+    # 仍严守“不得仅凭医嘱认定已实施”保护（存在无正式报告的有效未撤销医嘱时 formal_reports_sufficient 为 False）。
+    formal_reports_sufficient = (
+        report_src.query_complete
+        and "exam" not in ledger.overflow
+        and bool(exam_events)
+        and any(ev.reports and ev.formal_report_present and not ev.excluded for ev in exam_events)
+        and all(
+            ev.excluded or (
+                bool(ev.reports) and ev.formal_report_present and ev.association_resolved
+            )
+            for ev in exam_events
+        )
+    )
 
     findings: list[HandbookFinding] = []
     for event in exam_events:
@@ -926,6 +929,9 @@ def _evaluate_ct_mri_report_completeness(
         complete, incomplete_reason, scope_gap_kind = False, "source_truncated", "exam_master_truncated"
     elif report_src.unavailable:
         complete, incomplete_reason, scope_gap_kind = False, "source_unavailable", "report_source_unavailable"
+    elif formal_reports_sufficient and order_src.query_complete and bool(order_src.rows):
+        # 已有正式有效 exam_item_report 完整覆盖所有实际实施检查且存在可核对医嘱清单，不因 exam_master 缺失/为空阻断 06-01-03。
+        complete, incomplete_reason, scope_gap_kind = True, "", ""
     elif master_src.unavailable:
         if order_src.truncated:
             complete, incomplete_reason, scope_gap_kind = False, "source_truncated", "order_source_truncated"

@@ -120,7 +120,8 @@ async def test_missing_report_time_keeps_data_gap_in_final_result(report_time):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("arguments,expected", [
     ({"items": False, "disposition_time": False}, ("not_applicable", "not_applicable")),
-    ({"disposition_time": False}, ("data_gap", "non_compliant")),
+    # #05 B（MEDQC-611 确认口径）：覆盖已证确认完全无处置记录，由 06-04-02 主责判违规，06-04-01 关联免重扣返回 not_applicable。
+    ({"disposition_time": False}, ("not_applicable", "non_compliant")),
     ({}, ("compliant", "compliant")),
     ({"disposition_time": "2026-10-01 15:00:00"}, ("data_gap", "compliant")),
     ({"disposition_time": None}, ("data_gap", "data_gap")),

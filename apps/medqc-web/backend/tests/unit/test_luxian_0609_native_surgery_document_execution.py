@@ -2508,7 +2508,8 @@ async def test_local_anesthesia_is_not_applicable_to_visit_and_record_sheet_rule
         ("LX0609-04-04-03", "全身麻醉", "compliant", "anesthesia_record_present"),
         ("LX0609-04-04-01", "", "data_gap", "anesthesia_method_unavailable"),
         ("LX0609-04-04-02", "", "data_gap", "anesthesia_method_unavailable"),
-        ("LX0609-04-04-03", "", "data_gap", "anesthesia_method_unavailable"),
+        # MEDQC-611 CHG-B02：独立正式麻醉记录已存在时，04-04-03 不因麻醉方式字段为空误报 anesthesia_method_unavailable。
+        ("LX0609-04-04-03", "", "compliant", "anesthesia_record_present"),
     ],
 )
 def test_typed_anesthesia_method_state_matrix_fails_closed(

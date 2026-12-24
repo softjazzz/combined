@@ -907,11 +907,7 @@ def _labeled_anesthesia_surgery_time(
 def _confirmed_anesthesia_surgery_times(
     row: Mapping[str, Any],
 ) -> tuple[datetime | None, datetime | None, str]:
-    """只借用本次已实施声明且无计划/否定冲突的原文时间；不调用模型。
-
-    这是窄范围的明确声明协议，不从来源名、时间标签或普通“计划”词推断实施。
-    其他自由文本无法由此协议证明时保守待核；两个借用分支使用同一验证。
-    """
+    """从麻醉记录提取明确标注的手术起止时间；仅在存在取消/未实施/排班计划冲突时拦截，不再依赖9短语白名单。"""
     begin = _labeled_anesthesia_surgery_time(row, label="手术开始时间")
     end = _labeled_anesthesia_surgery_time(row, label="手术结束时间")
     if begin is None or end is None:
@@ -920,19 +916,10 @@ def _confirmed_anesthesia_surgery_times(
         return begin, end, "authoritative_time_conflict"
 
     statements = [part.strip() for part in re.split(r"[。；;！？!?\n]+", str(row.get("record_content") or "")) if part.strip()]
-    affirmations = {
-        "本次手术已实施", "本次手术已完成", "本次手术已顺利完成",
-        "本次手术顺利完成", "本次手术按计划顺利实施并已完成",
-        "本次手术按计划顺利完成", "本次手术未取消已完成",
-        "实际手术状态已实施", "实际手术状态已完成",
-    }
-    confirmed = False
+    has_substantive_clinical_statement = False
     for statement in statements:
         normalized = re.sub(r"[\s，,：:]", "", statement).replace("此次", "本次")
-        if normalized in affirmations:
-            confirmed = True
-        # “按计划完成”“未取消”不是否定；只识别本次手术的明确未实施，
-        # 或直接声明当前时间是排班/预填/非实际时间。既往句不替代本次事实。
+        # 既往句不替代本次事实。
         if re.match(r"^(?:既往|上次|历史)", normalized):
             continue
         if (
@@ -943,7 +930,11 @@ def _confirmed_anesthesia_surgery_times(
             or re.search(r"非实际(?:手术|实施)?时间", normalized)
         ):
             return begin, end, "semantic_extraction_unresolved"
-    return begin, end, "" if confirmed else "semantic_extraction_unresolved"
+        if not re.match(r"^手术(?:开始|结束)时间", normalized) and len(normalized) >= 4:
+            has_substantive_clinical_statement = True
+    if not has_substantive_clinical_statement:
+        return begin, end, "semantic_extraction_unresolved"
+    return begin, end, ""
 
 
 def _surgery_record_missing_facts(*, end: datetime | None, begin: datetime | None) -> dict[str, Any]:
@@ -999,6 +990,7 @@ def _typed_003_decision(
         positive_document_refs: tuple[str, ...] = (),
         exact_document_refs: bool = False,
         source_refs: tuple[str, ...] = refs,
+        affirmative_applicability: bool = False,
     ) -> RuleDecision:
         if display_facts is not None and customer_display_facts is not None:
             customer_display_facts.append(("LX0609-04-02-01", display_facts))
@@ -1013,6 +1005,7 @@ def _typed_003_decision(
             # 独立阳性及已证时间冲突只绑定实际文书；缺失型结论仍保留来源覆盖引用。
             fact_refs=tuple(dict.fromkeys((*selected_document_refs, *(() if positive_document_refs or exact_document_refs else source_refs)))),
             positive_document_refs=positive_document_refs,
+            affirmative_applicability=affirmative_applicability,
             evaluator_version=_TYPED_003_EVALUATOR_VERSION,
             confidence=None,
         )
@@ -1037,8 +1030,13 @@ def _typed_003_decision(
     # 新任务按正式手术记录核对结束、记录时间，不借麻醉正文猜测另一台手术。
     verified_non_surgical = False
     if observed and not surgery_rows:
-        from .perioperative_trigger_absence import is_verified_non_surgical_visit
+        from .perioperative_trigger_absence import (
+            assess_perioperative_trigger_candidates,
+            is_verified_non_surgical_visit,
+        )
         if not is_verified_non_surgical_visit(snapshot, materials):
+            if assess_perioperative_trigger_candidates(snapshot=snapshot).has_truncated_narrative:
+                return decision("data_gap", "source_truncated")
             return decision("data_gap", "source_empty")
         verified_non_surgical = True
         observed = False
@@ -1155,6 +1153,26 @@ def _typed_003_decision(
             not support_rows["surgery_application"]
             and not has_surgery_order
         ):
+            if verified_non_surgical:
+                from .perioperative_trigger_absence import collect_perioperative_affirmative_refs
+
+                aff_refs = collect_perioperative_affirmative_refs(
+                    snapshot, materials, rule_id="LX0609-04-02-01"
+                )
+                if aff_refs:
+                    return decision(
+                        "not_applicable",
+                        "performed_event_absent",
+                        {
+                            "failure_kind": "surgery_not_performed",
+                            "performed_surgery_confirmed": False,
+                        },
+                        selected_document_refs=aff_refs,
+                        exact_document_refs=True,
+                        affirmative_applicability=True,
+                    )
+                if not materials.permits_absence("surgery_record"):
+                    return decision("data_gap", "source_empty")
             return decision(
                 "not_applicable",
                 "performed_event_absent",
@@ -1174,11 +1192,40 @@ def _typed_003_decision(
     fallback_resolved = False
     explicit_end_issue = False
     conflicting_end_fields = False
+    _REVISION_OVERWRITE_STATUSES = frozenset({"修订", "已修订", "撤回", "已撤回", "撤销", "作废"})
+
     def late_submission_only(row: Mapping[str, Any], interval: timedelta) -> bool:
-        # 提交时间可证及时提交，晚提交却无法排除已及时书写后补交。
-        return observed and interval > timedelta(hours=24) and not any(
-            _clean(row.get(key)) for key in ("record_time", "record_datetime")
-        )
+        """方案 B 手术记录完成时间对称判定：
+        - 优先 record_time/record_datetime；缺失时采用有效 submit_datetime 对称判定 <=24h 合规与 >24h 不合规；
+        - 仅当存在明确修订覆写首次提交时间、撤回重提或修订覆盖风险时才 fail-closed 保留 data_gap；
+        - 手术结束时间（surgery_end_time）仍严格使用实际事件时间，绝不用 submit_datetime 替代。
+        """
+        if any(_clean(row.get(key)) for key in ("record_time", "record_datetime")):
+            return False
+        if any(
+            bool(row.get(flag))
+            for flag in (
+                "revision_overwrote_submit",
+                "submit_overwritten_by_modification",
+                "is_revised_submission",
+            )
+        ):
+            return True
+        if _clean(row.get("document_status")) in _REVISION_OVERWRITE_STATUSES:
+            return True
+        try:
+            rev_count = int(row.get("revision_count") or 0)
+        except (TypeError, ValueError):
+            rev_count = 0
+        try:
+            ver_count = int(row.get("version_count") or 0)
+        except (TypeError, ValueError):
+            ver_count = 0
+        submit_dt = _authoritative_record_time(row.get("submit_time") or row.get("submit_datetime"))
+        last_mod_dt = _authoritative_record_time(row.get("last_modified_datetime") or row.get("update_time"))
+        if (rev_count > 0 or ver_count > 1) and submit_dt is not None and last_mod_dt is not None and last_mod_dt == submit_dt:
+            return True
+        return False
 
     observed_issue = ""
     issues = surgery_document_issues(surgery_rows) if observed else ()

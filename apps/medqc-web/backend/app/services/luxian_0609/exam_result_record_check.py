@@ -308,11 +308,14 @@ def _targets(projection: ExamLabTextProjection) -> dict[int, tuple[str, tuple[st
         if not report.strip():
             continue
         refs = _course_refs_for_rule_event(projection, rule_id=RULE_ID, event_position=position)
-        # 白名单可能含报告前最近一份病程；结果记录不可能早于报告。
+        # 白名单可能含报告前最近一份病程；结果记录不可能早于报告；
+        # 但报告出具后 <24h 出院时的补充出院记录（discharge_record_refs）允许参与核对。
         if event.report_time is not None:
             refs = tuple(
                 ref for ref in refs
-                if (course_time := projection.course_times.get(ref)) is None or course_time >= event.report_time
+                if ref in projection.discharge_record_refs
+                or (course_time := projection.course_times.get(ref)) is None
+                or course_time >= event.report_time
             )
         targets[position] = (report, tuple(ref for ref in refs if _course_text(projection, ref).strip()))
     return targets
@@ -832,12 +835,16 @@ def apply_result_record(
 ) -> tuple[ExamLabEventFact, ...]:
     """用逐份核对结论固定 06-01-04 的病程事实。
 
-    用户口径（2026-11-08）：专项未能确认归属的事件，主抽取未经独立核实的结论（已记录或
-    未记录）都不能作为确定依据，改为未决（资料不足），不改成确定“未记录”。
-    - 专项整体失败：所有已适用事件均未决；
-    - 专项未核完的事件：有独立核实的窗口内证据时采用该证据，否则未决
-      （“早期失败、晚期成功”不能制造确定超时）；
-    - 已核完的事件及其他事件的成功结论照常采用。
+    安全防线（MEDQC-611-R2 P0-01，恢复专项独立核实口径）：
+    - 主模型 present 绝不能无条件覆盖专项核验的明确反证；
+    - 专项完整覆盖某事件且返回 other_exam / mention_only / plan_only / none /
+      result_conflicting（recorded_refs 为空）时，必须按专项核验结论覆盖为 absent
+      （实质矛盾同时保留在 outcome.conflict_refs 中供一致性提示与判 non_compliant）；
+    - 专项存在已独立核实的充分正向证据（recorded_refs 非空）时，仅采用这些有效正向引用；
+    - 专项未完成（outcome.state not in {"ready", "partial", "skipped"}，或事件在
+      incomplete_event_positions 中且无已独立核实的窗内正向证据）时，不得继续采用未经
+      核实的主模型结论，恢复 UNVERIFIED_STATE（specialty_unverified -> data_gap）；
+    - 专项 skipped（无待核目标/缺正文等，缺正文另由执行器按 unknown/data_gap 处理）保留原事实。
     """
     def unresolved(fact: ExamLabEventFact) -> ExamLabEventFact:
         if fact.applicability != "applicable" or fact.semantic_state not in {"present", "absent"}:
@@ -846,28 +853,29 @@ def apply_result_record(
 
     if outcome.state == "skipped":
         return tuple(facts)
-    if outcome.state != "ready":
+    if outcome.state not in {"ready", "partial"}:
         return tuple(unresolved(fact) if fact.rule_id == RULE_ID else fact for fact in facts)
     result = []
     for fact in facts:
-        refs = outcome.recorded_refs.get(fact.event_position)
         if fact.rule_id != RULE_ID:
             result.append(fact)
             continue
+        refs = outcome.recorded_refs.get(fact.event_position)
         if fact.event_position in outcome.incomplete_event_positions:
-            if fact.event_position not in partial_in_window_positions:
+            if fact.event_position not in partial_in_window_positions or not refs:
                 result.append(unresolved(fact))
                 continue
         elif refs is None:
-            result.append(fact)
+            result.append(unresolved(fact) if outcome.state == "partial" else fact)
             continue
         event_refs = tuple(ref for ref in fact.evidence_refs if ref not in fact.course_doc_refs)
+        final_refs = tuple(sorted(refs))
         result.append(replace(
             fact,
             applicability="applicable",
-            semantic_state="present" if refs else "absent",
+            semantic_state="present" if final_refs else "absent",
             positive_state="not_relevant",
-            course_doc_refs=tuple(sorted(refs)),
-            evidence_refs=tuple(sorted((*event_refs, *refs))),
+            course_doc_refs=final_refs,
+            evidence_refs=tuple(sorted((*event_refs, *final_refs))),
         ))
     return tuple(result)

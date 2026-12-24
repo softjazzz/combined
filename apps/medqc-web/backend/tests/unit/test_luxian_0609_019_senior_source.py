@@ -109,8 +109,8 @@ async def _execute(session, client):
 
 
 def test_019_does_not_declare_senior_course_as_source() -> None:
-    """院方口径：病理取材只看手术记录和日常病程，不看上级医师查房记录。"""
-    assert "senior_course_record" not in resolve_luxian_0609_decision_support_source_keys(
+    """MEDQC-611 口径：06-02-02 正式纳入含实际取材经过的 senior_course_record 作为合法来源。"""
+    assert "senior_course_record" in resolve_luxian_0609_decision_support_source_keys(
         ("LX0609-06-02-02",)
     )
 
@@ -130,22 +130,25 @@ def test_019_runtime_prompt_excludes_senior_from_sampling_evidence() -> None:
 
 @pytest.mark.asyncio
 async def test_019_senior_text_is_not_sent_or_cited() -> None:
+    """MEDQC-611 口径：含追踪病检结果的查房记录进入核对，但非实际取材经过仍判不合规。"""
     session = _session(senior_rows=({"record_content": C30_SENIOR_TEXT, "record_time": RECORD_TIME},))
     client = PathologyFactsClient()
 
     result = await _execute(session, client)
 
     assert result.llm_call_count == 1
-    assert "追踪病检结果" not in client.prompts[0]
-    # 手术记录未写取材：不合规；查房记录不参与核对，有手术记录时也不看日常病程。
+    assert "追踪病检结果" in client.prompts[0]
     assert result.decisions[0].reason_code == "requirement_violated"
-    assert dict(result.customer_display_facts)["LX0609-06-02-02"]["checked_target_sources"] == [
-        {"source": "surgery_record", "state": "present"},
+    checked = [
+        item["source"]
+        for item in dict(result.customer_display_facts)["LX0609-06-02-02"]["checked_target_sources"]
     ]
+    assert "surgery_record" in checked and "senior_course_record" in checked
 
 
 @pytest.mark.asyncio
 async def test_019_sampling_written_only_in_senior_round_is_not_documented() -> None:
+    """MEDQC-611 口径：上级医师查房记录中明确记载实际取材经过时应判合规。"""
     session = _session(
         senior_rows=({"record_content": "术中切取胃组织标本，已送病理检查。", "record_time": RECORD_TIME},)
     )
@@ -159,8 +162,8 @@ async def test_019_sampling_written_only_in_senior_round_is_not_documented() -> 
         snapshot=session.snapshot,
         evidence_materials=session.materials,
     )[0]
-    assert reduced.final_state.value == "non_compliant"
-    assert "已送病理检查" not in client.prompts[0]
+    assert reduced.final_state.value == "compliant"
+    assert "已送病理检查" in client.prompts[0]
 
 
 @pytest.mark.asyncio

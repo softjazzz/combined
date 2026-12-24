@@ -161,7 +161,8 @@ async def test_independent_written_evidence_survives_malformed_supplement():
     rows = {"daily_course_record": [direct, other], "labtest_item_report": [K, L2]}
     out = await exercise((TIME, HAS), rows, client)
     for result in out.values():
-        assert result["status"] == GAP and result["reason_code"] == "source_empty"
+        # #05 B（MEDQC-611 确认口径）：处置来源覆盖未证时已成熟未处置报 candidate_scope_incomplete（不再错报 source_empty）。
+        assert result["status"] == GAP and result["reason_code"] == "candidate_scope_incomplete"
         facts = result["customer_display_facts"]
         assert len(facts["event_results"]) == 2
         assert facts["course_records"][0]["report_time"] == at(10)

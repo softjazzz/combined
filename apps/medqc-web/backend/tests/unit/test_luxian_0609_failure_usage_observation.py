@@ -127,7 +127,8 @@ async def test_006_standard_round_does_not_call_unavailable_identity_model(
         selected_customer_rule_ids=selected,
     )
 
-    # 客户确认标准上级查房文书直接证明身份；模型故障不应介入或污染用量。
+    # #07 B：通用标题“上级医师查房记录”无副高/主任医师职称依据时判 data_gap（required_field_missing），
+    # 且不得调用不可用身份模型或污染用量观测。
     assert calls == 0
     assert context.native_llm_call_count == 0
     assert context.native_total_tokens == 0
@@ -138,4 +139,5 @@ async def test_006_standard_round_does_not_call_unavailable_identity_model(
     )
     assert published["luxian_0609_usage_observation_complete"] is True
     assert published.get("luxian_0609_usage_unknown_executor_keys", []) == []
-    assert published["results"][0]["status"] == "compliant"
+    assert published["results"][0]["status"] == "data_gap"
+    assert published["results"][0]["reason_code"] == "required_field_missing"

@@ -25,14 +25,14 @@ async def test_gap_binds_only_consumed_daily_documents_through_finalizer(missing
         decisions=native.decisions, expected_rule_ids=("LX0609-10-01-01",),
         snapshot=snapshot, evidence_materials=materials,
     )[0]
+    # CHG-C02（MEDQC-611）：10-01-01 废除从普通病程 physician_sign 差异反推交接班；
+    # 当显式换管/交接事件源（physician_change_event / inpat_nondrug_order）不可用时直接返回 source_unavailable。
     final = finalize_luxian_0609_reduced_customer_result(
-        decision=reduced, raw_customer_display_facts=dict(native.customer_display_facts)["LX0609-10-01-01"],
+        decision=reduced,
+        raw_customer_display_facts=dict(native.customer_display_facts).get("LX0609-10-01-01"),
         evidence_snapshot=snapshot, evidence_materials=materials,
     )
     assert final["status"] == "data_gap"
-    assert final["reason_code"] == "required_field_missing"
+    assert final["reason_code"] == "source_unavailable"
     assert native.llm_call_count == 0
-    evidence = final.get("customer_evidence", [])
-    assert len(evidence) == 3
-    assert {item["source_document_id"] for item in evidence} == {"DAILY-0", "DAILY-1", "DAILY-2"}
-    assert all(item["source_type"] == "daily_course_record" for item in evidence)
+    assert native.customer_display_facts == ()

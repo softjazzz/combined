@@ -53,16 +53,17 @@ async def test_missing_signature_document_is_located_without_changing_data_gap()
         decisions=native.decisions, expected_rule_ids=("LX0609-10-01-01",),
         snapshot=snapshot, evidence_materials=materials,
     )[0]
+    # CHG-C02（MEDQC-611）：10-01-01 废除普通病程签名差异推断，显式换管源不可用时返回 source_unavailable。
     assert result.final_state.value == "data_gap"
-    assert result.reason_code == "required_field_missing"
-    assert dict(native.customer_display_facts)["LX0609-10-01-01"]["source_document_refs"] == [{"source_type": "daily_course_record", "source_document_id": "NO-TITLE"}]
+    assert result.reason_code == "source_unavailable"
+    assert native.customer_display_facts == ()
     final = finalize_luxian_0609_reduced_customer_result(
-        decision=result, raw_customer_display_facts=dict(native.customer_display_facts)["LX0609-10-01-01"],
+        decision=result,
+        raw_customer_display_facts=dict(native.customer_display_facts).get("LX0609-10-01-01"),
         evidence_snapshot=snapshot, evidence_materials=materials,
     )
     assert final["status"] == "data_gap"
-    assert final["reason_code"] == "required_field_missing"
-    assert [row["source_document_id"] for row in final["customer_evidence"]] == ["NO-TITLE"]
+    assert final["reason_code"] == "source_unavailable"
 
 
 def test_duplicate_daily_id_cannot_choose_one_row():

@@ -60,7 +60,10 @@ from .discharge_course import (
     evaluate_predischarge_course_presence,
 )
 from .discharge_course_content import evaluate_discharge_course_content
-from .discharge_documentation import evaluate_discharge_documentation_timeliness
+from .discharge_documentation import (
+    discharge_narrative_issue,
+    evaluate_discharge_documentation_timeliness,
+)
 from .discharge_fallback_semantics import (
     verify_death_discharge_row_consistency,
     verify_discharge_order_no_medications,
@@ -909,21 +912,39 @@ async def _resolve_discharge_medication_documents(
             continue
         items, error, indexes = _structured_discharge_medications((row,))
         text = _clean(row.get("discharge_order"))
+        full_body_fallback = _clean(row.get("record_content")) or _clean(row.get("treatment_course"))
         has_structure = row.get("discharge_medications") is not None
         if not (text or has_structure):
+            # 08-01-02 整改：完整出院记录 + 有效处方且配置了 LLM 时，即使结构化 discharge_order 为空，
+            # 亦将完整出院正文直接送 LLM 核查带药明细（确未书写详细带药直接判 non_compliant）。
+            if llm_client is not None and prescriptions and full_body_fallback and not discharge_narrative_issue((row,)):
+                has_advice = True
+                selected.append(index)
+                raw_texts[index] = full_body_fallback
             continue
         has_advice = True
         # 正式药名也可单独出现在医嘱中，这份医嘱须进入逐药核对范围。
         named_in_text = not indexes and bool(prescriptions) and bool(
             _reconcile_formal_discharge_medications((), prescriptions, (text,))[1]
         )
-        if not (indexes or named_in_text):
+        # 存在有效处方且出院记录完整（且配置了 LLM）时，删除对 _DISCHARGE_MEDICATION_SIGNAL_PATTERN 的僵硬预过滤，
+        # 直接送 LLM 核查出院医嘱/出院正文是否写全带药明细；无 LLM 时保留 compare_advice 确定性漏药比对路径。
+        direct_llm_with_prescriptions = (
+            llm_client is not None
+            and not indexes
+            and not named_in_text
+            and bool(prescriptions)
+            and bool(text or full_body_fallback)
+            and not is_empty_template_discharge_order(text or full_body_fallback)
+            and not discharge_narrative_issue((row,))
+        )
+        if not (indexes or named_in_text or direct_llm_with_prescriptions):
             continue
         selected.append(index)
         if has_structure and error:
             invalid_structured = True
-        elif error or named_in_text:
-            raw_texts[index] = text
+        elif error or named_in_text or direct_llm_with_prescriptions:
+            raw_texts[index] = text if (text and not is_empty_template_discharge_order(text)) else (full_body_fallback or text)
         else:
             documents.append(_DischargeMedicationDocument(
                 index, _with_dosage_form_oral_route(
@@ -1445,12 +1466,28 @@ async def execute_discharge_family(
                     formal_prescription_medications,
                 )
             )
-            # 有正式处方但出院医嘱未触发带药抽取时，也要保留该医嘱参加逐药比对。
+            # 有正式处方但出院医嘱未触发带药抽取时，也要保留该医嘱参加逐药比对（支持登记副本及 CDM 完整出院记录）。
+            from ...material_review import single_document_deficiency_evaluable
+
+            complete_single_discharge = (
+                len(discharge_rows) == 1
+                and (
+                    submitted_sample_has_sources("discharge_record", *prescription_source_keys)
+                    or single_document_deficiency_evaluable(
+                        discharge_rows[0],
+                        source_key="discharge_record",
+                        materials=evidence_materials,
+                        body_fields=("record_content", "treatment_course", "discharge_order"),
+                    )
+                )
+            )
             compare_advice = (
                 observed and bool(formal_prescription_medications) and not formal_prescription_error
-                and not medication_error and not documents and len(discharge_rows) == 1
-                and submitted_sample_has_sources("discharge_record", *prescription_source_keys)
-                and _readable_prescription_advice(discharge_rows[0])
+                and not medication_error and not documents and complete_single_discharge
+                and (
+                    _readable_prescription_advice(discharge_rows[0])
+                    or not discharge_narrative_issue((discharge_rows[0],))
+                )
             )
             if compare_advice:
                 selected_discharge_row_indexes = (0,)
@@ -1534,11 +1571,22 @@ async def execute_discharge_family(
                 if not all_names_assessed:
                     missing_drug_names = []
                 if missing_drug_names and observed:
-                    # 只有一份可定位、完整的带药记录才能单凭本篇与处方作差集。
+                    # 只有一份可定位、完整的带药记录才能单凭本篇与处方作差集；
+                    # 完整单篇出院记录经 LLM 核验确未书写带药（extraction.state=="absent"）且无显式拒药/无带药声明时，
+                    # 亦直接与正式有效处方作差集判定 non_compliant。
+                    confirmed_absent_on_complete = (
+                        complete_single_discharge
+                        and bool(documents)
+                        and all(
+                            doc.extraction is not None and doc.extraction.state == "absent"
+                            for doc in documents
+                        )
+                    )
                     if (
                         len(discharge_rows) == len(selected_discharge_document_refs) == 1
                         and _clean(discharge_rows[0].get("document_id"))
-                        and (medications or compare_advice) and not grounded_no_medications
+                        and (medications or compare_advice or confirmed_absent_on_complete)
+                        and not grounded_no_medications
                     ):
                         prescription_refs = _prescription_omission_refs(
                             evidence_snapshot, cache, formal_prescription_medications, missing_drug_names,
@@ -1844,6 +1892,11 @@ async def execute_discharge_family(
                     body_issue = (
                         extraction.reason_code if extraction.state != "ready" else ""
                     )
+            from ...material_review import source_coverage_proven
+
+            predischarge_scope_complete = (not observed) or source_coverage_proven(
+                evidence_materials, "daily_course_record", "senior_course_record"
+            )
             outcome = evaluate_predischarge_course_presence(
                 death_state=death_state,
                 death_error=death_error,
@@ -1855,7 +1908,7 @@ async def execute_discharge_family(
                 daily_rows=daily_rows,
                 senior_rows=senior_rows,
                 clinical_body_states=body_states,
-                daily_scope_complete=not observed,
+                daily_scope_complete=predischarge_scope_complete,
             )
             if body_issue:
                 assert extraction is not None

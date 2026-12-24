@@ -51,14 +51,20 @@ async def _gaps(course_text, kind, quote, span="L4/5椎间盘突出"):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("kind", "quote", "expected"), [
     ("generic_plan", "L4/5椎间盘突出，拟行手术。", "plan_without_basis"),
-    # 模型误归为处置分析、去掉照抄后不剩实质内容：仍按“只写处置无依据”提示。
-    ("management_linked", "L4/5椎间盘突出，拟行手术。", "plan_without_basis"),
     ("diagnosis_only", "L4/5椎间盘突出，诊断明确。", "conclusion_without_basis"),
     ("listing_only", "腰椎MRI示L4/5椎间盘突出，椎管狭窄", "listing_only"),
 ])
 async def test_not_analysed_event_records_gap_kind_per_course(kind, quote, expected):
     outcome, ref = await _gaps(quote + "继续治疗。", kind, quote)
     assert outcome.analysed_refs == {1: ()} and outcome.gap_refs == {1: ((ref, expected),)}
+
+
+@pytest.mark.asyncio
+async def test_management_linked_short_clinical_plan_not_vetoed_after_del03():
+    """DEL-03：取消 MIN_OWN_CHARS=6 等后置字面长度否决，模型判定 management_linked 且逐字命中时直接采信。"""
+    quote = "L4/5椎间盘突出，拟行手术。"
+    outcome, ref = await _gaps(quote + "继续治疗。", "management_linked", quote)
+    assert outcome.analysed_refs == {1: (ref,)} and outcome.gap_refs == {}
 
 
 @pytest.mark.asyncio

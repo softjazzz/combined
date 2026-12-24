@@ -365,7 +365,7 @@ async def test_codex_r4_1_crisis_rules_end_to_end(
     timing = finals["LX0609-06-04-01"]
     assert (timing["status"], timing["reason_code"]) == (
         ("compliant", "requirement_within_threshold")
-        if expected_status == "compliant" else ("data_gap", "source_empty")
+        if expected_status == "compliant" else ("not_applicable", "eligibility_not_met")
     )
     assert finals["LX0609-06-04-02"]["status"] == expected_status
     assert (

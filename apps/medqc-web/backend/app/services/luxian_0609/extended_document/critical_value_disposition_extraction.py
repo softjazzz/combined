@@ -586,21 +586,18 @@ def _merge_events(
 
 
 def _needs_llm_semantic_extraction(row: Mapping[str, Any]) -> bool:
+    """DEL-11：只要正文非空且未显式给全结构化首次时间与标志，优先交 LLM 判断处置语义，
+    不再依赖过脆中文动词正则库预拦截。"""
     content = str(row.get("record_content") or "").strip()
     if not content:
         return False
     raw_first = row.get("first_disposition_time")
-    raw_disp = row.get("disposition_time")
     raw_flag = row.get("is_first_disposition")
     explicit_flag = (raw_flag is True or raw_flag is False) or (
         isinstance(raw_flag, str)
         and raw_flag.strip().lower() in {"true", "false", "1", "0", "yes", "no", "是", "否"}
     )
-    if (
-        (raw_first is not None and str(raw_first).strip())
-        or (raw_disp is not None and str(raw_disp).strip())
-        or explicit_flag
-    ):
+    if raw_first is not None and str(raw_first).strip() and explicit_flag:
         return False
     return True
 

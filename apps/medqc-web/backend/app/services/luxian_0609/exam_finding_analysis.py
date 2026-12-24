@@ -205,11 +205,14 @@ def _targets(projection: ExamLabTextProjection) -> dict[int, tuple[str, tuple[st
         if not report.strip():
             continue
         refs = _course_refs_for_rule_event(projection, rule_id=RULE_ID, event_position=position)
-        # 白名单含检查前最近一份病程（供其他规则判断原因）；分析不可能早于报告。
+        # 白名单含检查前最近一份病程（供其他规则判断原因）；分析不可能早于报告；
+        # 但报告后 <24h 出院时的补充出院记录（discharge_record_refs）允许进入 06-01-05 核验实质分析。
         if event.report_time is not None:
             refs = tuple(
                 ref for ref in refs
-                if (course_time := projection.course_times.get(ref)) is None or course_time >= event.report_time
+                if ref in projection.discharge_record_refs
+                or (course_time := projection.course_times.get(ref)) is None
+                or course_time >= event.report_time
             )
         targets[position] = (report, tuple(refs))
     return targets
@@ -467,8 +470,7 @@ def _course_names_exam(projection: ExamLabTextProjection, position: int, course:
 def _shares_finding(span: str, quote: str) -> bool:
     """报告片段与病程引文须有 MIN_SPAN_SHARED 个连续相同的字（仅计汉字与字母数字）。"""
     left = "".join(char for char in _normalize(span).casefold() if char.isalnum())
-    # 只靠“减少”“好转”等笼统变化词相同不能证明针对同一异常。
-    right = "".join(char for char in _strip_generic(_normalize(quote)) if char.isalnum() or char == "|")
+    right = "".join(char for char in _normalize(quote).casefold() if char.isalnum())
     return any(left[index:index + MIN_SPAN_SHARED] in right
                for index in range(len(left) - MIN_SPAN_SHARED + 1))
 
@@ -515,6 +517,32 @@ def _explicit_association_issue(projection: ExamLabTextProjection, position: int
     return any(event.document_refs != current.document_refs
                and _explicit_current_exam_quote(quote, event, catalog, course)
                for event in catalog)
+
+
+_PURE_COPY_LEAD_RE = re.compile(
+    r"^\s*(?:患者)?(?:今日|本次)?(?:复查|完善|行|查|辅助检查[:：]?)?\s*"
+    r"(?:\d{4}[-年/.]\d{1,2}[-月/.]\d{1,2}日?\s*)?"
+    r"(?:[^，。；;：:\n]{0,16}?(?:螺旋)?(?:CTA|CT|MRI|MR|磁共振|核磁|影像|检查|报告)(?:平扫|增强|检查|扫描|造影|成像)?(?:[（(][^）)]{0,16}[）)])?)?"
+    r"(?:结果)?(?:提示|回示|示|显示|可见|见)?\s*[:：]?\s*",
+    re.I,
+)
+
+
+def _is_pure_report_restatement(quotes: Sequence[str], report: str) -> bool:
+    """判断选中的全部引文是否仅为报告原文摘录（允许前置日期/检查名引导语），无任何医师分析或处置内容。"""
+    if not quotes:
+        return True
+    norm_report = _normalize(report)
+    if not norm_report:
+        return False
+    for quote in quotes:
+        stripped = _PURE_COPY_LEAD_RE.sub("", quote or "")
+        core = _normalize(stripped).strip("，,。；;：:、！？!?（）()")
+        if not core:
+            continue
+        if core not in norm_report:
+            return False
+    return True
 
 
 def _parse(
@@ -633,23 +661,17 @@ def _parse(
                     raise ValueError("span not in report")
                 if _explicit_association_issue(projection, position, quotes, span, ref):
                     raise ValueError("quote exam identity mismatch")
-                # 照抄报告结论的引文不能证明分析；针对的异常须与本次报告片段对得上。
-                # 只写“结合某 MRI”而不写所见，即使模型归到鉴别类也不得靠检查部位放行。
+                # DEL-03（#02 B + U1）：删除 _GENERIC_PHRASES / MIN_OWN_CHARS=6 / MIN_REPORT_OVERLAP=6
+                # 后置字面否决，交 LLM 结合上下文判临床意义阳性及有效分析（如简短但明确的“予抗凝/请胸外会诊”）；
+                # 仍保留原文片段接地、事件锚定、跨模态/跨事件身份保护以及“单纯摘录报告不算分析”底线。
                 attributed = any(_shares_finding(span, quote) for quote in quotes)
                 if not attributed and complete_events_only:
-                    # 归为分析却选了对比引导语、日期等非异常片段：首次定向补核重选；
-                    # 末次仍对不上才按不算分析处理，不改变最终判定口径。
                     raise ValueError("span not attributed")
-                own = sum(_own_chars(quote, reports[position], (lead_sites or {}).get(position, ())) for quote in quotes)
-                if kind == "prior_comparison":
-                    # 对比判断须是病程自己写的：只按引文（不含依据）计自有内容，抄录报告对比句不能靠旁列依据过门槛。
-                    own = min(own, sum(_own_chars(quote, reports[position], (lead_sites or {}).get(position, ()))
-                                       for quote in course_quotes))
-                if (own >= MIN_OWN_CHARS and attributed and basis_quotes and relation == "same_finding"
-                        and _course_names_exam(projection, position, _course_text(projection, ref), span)):
+                pure_verbatim_copy = _is_pure_report_restatement(quotes, reports[position])
+                names_exam = _course_names_exam(projection, position, _course_text(projection, ref), span)
+                if not pure_verbatim_copy and attributed and names_exam and basis_quotes and relation == "same_finding":
                     analysed[position].append(ref)
                 elif attributed:
-                    # 归为分析但去掉照抄部分后不剩实质内容：按其所属类别给修改建议。
                     gaps[position].append((ref, _REJECTED_ANALYSIS_GAPS[kind]))
         except ValueError as error:
             # 可修正证据错误集中回传；末次仍按已核验事件决定是否固定。

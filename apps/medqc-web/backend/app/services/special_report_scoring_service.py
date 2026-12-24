@@ -29,11 +29,60 @@ def _reference(standard: Mapping[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def _extract_included_rule_ids(result: Mapping[str, Any]) -> list[str] | None:
+    collected: list[str] = []
+    seen: set[str] = set()
+    found = False
+    for key in (
+        "included_rule_ids",
+        "expected_rule_ids",
+        "result_rule_scope",
+        "job_rule_ids",
+        "selected_rule_ids",
+        "rule_ids",
+    ):
+        candidate = result.get(key)
+        if isinstance(candidate, (list, tuple, set, frozenset)) and candidate:
+            found = True
+            for entry in candidate:
+                rid = _text(entry).upper()
+                if rid and rid not in seen:
+                    seen.add(rid)
+                    collected.append(rid)
+            break
+    if not found:
+        return None
+    for extra_key in ("missing_rule_ids", "failed_rule_ids"):
+        extra = result.get(extra_key)
+        if isinstance(extra, (list, tuple, set, frozenset)):
+            for entry in extra:
+                rid = _text(entry).upper()
+                if rid and rid not in seen:
+                    seen.add(rid)
+                    collected.append(rid)
+    return collected or None
+
+
 def _unknown(reason: str, reference: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "report_score_status": "unknown",
         "report_score": None,
         "report_grade": None,
+        "report_grade_withheld": None,
+        "report_grade_display": None,
+        "report_score_display": None,
+        "report_evaluable_coverage": None,
+        "report_coverage_summary": None,
+        "report_formal_included_count": None,
+        "report_missing_result_count": None,
+        "report_missing_result_rule_ids": None,
+        "report_evaluation_scope_status": None,
+        "report_grade_withheld_reasons": None,
+        "report_suppressed_deductions": None,
+        "report_dedup_links": None,
+        "report_dedup_evidence_notes": None,
+        "report_critical_rule_config_status": None,
+        "report_critical_rule_config_gap": None,
         "report_veto_hit": None,
         "report_veto_rule_ids": None,
         "report_deductions": None,
@@ -129,11 +178,17 @@ def score_special_report_cases(
             states[identity] = _unknown("result_unavailable", reference)
             continue
         try:
+            included_rule_ids = _extract_included_rule_ids(result)
+            score_kwargs: dict[str, Any] = {
+                "institute_id": identity[0].strip(),
+                "department_name": _text(result.get("department_name")),
+            }
+            if included_rule_ids is not None:
+                score_kwargs["included_rule_ids"] = included_rule_ids
             scored = scoring_service.score_result(
                 items,
                 standard,
-                institute_id=identity[0].strip(),
-                department_name=_text(result.get("department_name")),
+                **score_kwargs,
             )
         except scoring_service.ScoringScopeContextUnavailable:
             states[identity] = _unknown("scope_unavailable", reference)
@@ -144,6 +199,21 @@ def score_special_report_cases(
                 "report_score_status": "scored",
                 "report_score": scored["score"],
                 "report_grade": scored["grade"],
+                "report_grade_withheld": scored["grade_withheld"],
+                "report_grade_display": scored["grade_display"],
+                "report_score_display": scored["score_display"],
+                "report_evaluable_coverage": scored["evaluable_coverage"],
+                "report_coverage_summary": scored["coverage_summary"],
+                "report_formal_included_count": scored.get("formal_included_count"),
+                "report_missing_result_count": scored.get("missing_result_count"),
+                "report_missing_result_rule_ids": scored.get("missing_result_rule_ids"),
+                "report_evaluation_scope_status": scored.get("evaluation_scope_status"),
+                "report_grade_withheld_reasons": scored["grade_withheld_reasons"],
+                "report_suppressed_deductions": scored["suppressed_deductions"],
+                "report_dedup_links": scored.get("dedup_links"),
+                "report_dedup_evidence_notes": scored.get("dedup_evidence_notes"),
+                "report_critical_rule_config_status": scored["critical_rule_config_status"],
+                "report_critical_rule_config_gap": scored["critical_rule_config_gap"],
                 "reason_code": None,
                 **reference,
                 "report_veto_hit": scored["veto_hit"],

@@ -213,7 +213,9 @@ async def test_empty_or_invalid_target_note_is_not_positive_evidence(rule, targe
 
 
 @pytest.mark.parametrize("submitted,expected", [
-    ("2026-06-01 15:00:00", "compliant"), ("2026-06-02 12:00:00", "data_gap"),
+    # 方案 B（MEDQC-611 确认口径）：04-02-01 手术记录完成时限在无修订覆写/撤回重提风险时，
+    # 对称采信有效 submit_datetime（<=24h 合规，>24h 不合规）。
+    ("2026-06-01 15:00:00", "compliant"), ("2026-06-02 12:00:00", "non_compliant"),
 ])
 async def test_submission_is_not_first_writing_time(submitted, expected):
     data = rows()

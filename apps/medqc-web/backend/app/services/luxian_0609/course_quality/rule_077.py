@@ -63,10 +63,16 @@ _FIRST_DIAGNOSIS_IN_BODY = re.compile(
     r"(?:第一诊断|初步诊断)\s*[:：]\s*(?P<diagnosis>(?:\d+[.、．]?\s*)?[^；;，,。\n]{2,100})"
 )
 _MAX_DIFFERENTIAL_CHARS = 5000
-_MAX_DIAGNOSIS_CHARS = 1600
-_MAX_CONTEXT_CHARS = 12000
-_MIN_PASSAGE_CHARS = 8
-_MAX_PASSAGE_CHARS = 100
+_MAX_DIAGNOSIS_CHARS = 2400
+_MAX_CONTEXT_CHARS = 24000
+_MIN_PASSAGE_CHARS = 2
+_MAX_PASSAGE_CHARS = 120
+_FULL_BODY_DIFFERENTIAL_FALLBACK_NOTE = (
+    "【未检出独立「鉴别诊断」栏目标题，请通读下方完整首次病程正文】"
+    "不要求固定栏目标题：若完整正文中存在任何围绕鉴别或排除备选疾病的实质内容，请判断其与第一诊断的关联性；"
+    "若完整首次病程正文确实完全未书写任何鉴别诊断内容，请判 unrelated（rationale_code=no_related_item），"
+    "并在 evidence_id 引用完整首次病程正文中的有效片段编号。"
+)
 _PROMPT_MAX_ANALYSIS_CHARS = 200
 _HARD_MAX_ANALYSIS_CHARS = 400
 ANALYSIS_THINKING_BUDGET = 256
@@ -959,7 +965,7 @@ async def evaluate_rule_077(
             )
             if (
                 diagnosis_evidence.state != "available"
-                and diagnosis_evidence.reason_code == "required_field_missing"
+                and diagnosis_evidence.reason_code in {"diagnosis_field_missing", "required_field_missing"}
             ):
                 loc_diag = await locate_document_section_via_llm(
                     snapshot_hash=snapshot.snapshot_hash,
@@ -985,7 +991,7 @@ async def evaluate_rule_077(
                             first_course_diagnosis_pairs,
                         )
                         refs = diagnosis_evidence.refs
-            if not differential:
+            if diagnosis_evidence.state == "available" and not differential:
                 loc_diff = await locate_document_section_via_llm(
                     snapshot_hash=snapshot.snapshot_hash,
                     source_key="first_course_record",
@@ -1014,6 +1020,32 @@ async def evaluate_rule_077(
                     differential_ref, differential = fc_ref, loc_diff.section_text.strip()
                     if not refs:
                         refs = (fc_ref,)
+
+    full_body_fallback = False
+    if (
+        diagnosis_evidence.state == "available"
+        and not differential_conflict
+        and not differential
+        and len(first_course_pairs) == 1
+    ):
+        from ...material_review import single_document_deficiency_evaluable
+
+        fc_ref, fc_row = first_course_pairs[0]
+        fc_body = str(fc_row.get("record_content") or fc_row.get("content") or "").strip()
+        if fc_body and single_document_deficiency_evaluable(
+            fc_row,
+            source_key="first_course_record",
+            materials=materials,
+            body_fields=("record_content", "content"),
+            require_document_id=False,
+        ):
+            # #06 B：完整首次病程未检出固定「鉴别诊断」标题（含无换行单行首程或确无鉴别诊断内容）时，
+            # 绝不在主评估前截断降级为 required_field_missing，交由主评估 LLM 通读完整首程正文判定。
+            full_body_fallback = True
+            differential_ref = fc_ref
+            differential = _FULL_BODY_DIFFERENTIAL_FALLBACK_NOTE
+            if not refs:
+                refs = (fc_ref,)
 
     if diagnosis_evidence.state != "available" or differential_conflict or not differential:
         reason_code = (
@@ -1090,11 +1122,18 @@ async def evaluate_rule_077(
         )
 
     background_fields = _background_fields(first_course_pairs)
+    if full_body_fallback and len(first_course_pairs) == 1:
+        fc_ref, fc_row = first_course_pairs[0]
+        fc_body = str(fc_row.get("record_content") or fc_row.get("content") or "").strip()
+        if fc_body and not any(clean_text(val) == clean_text(fc_body) for _r, _lbl, val in background_fields):
+            background_fields.append((fc_ref, "首次病程完整正文", fc_body))
     clinical_background = "\n".join(f"{label}：{clean_text(value)}" for _, label, value in background_fields)
     context_truncated = len(clinical_background) > _MAX_CONTEXT_CHARS
-    evidence_fields = [(differential_ref, differential)]
+    evidence_fields = [] if full_body_fallback else [(differential_ref, differential)]
     if not context_truncated:
         evidence_fields.extend((ref, value) for ref, _, value in background_fields)
+    elif full_body_fallback:
+        evidence_fields.extend((ref, value[:_MAX_CONTEXT_CHARS]) for ref, _, value in background_fields)
     evidence_passages = _evidence_passages(evidence_fields)
     total_calls = locator_calls
     prompt_tokens = locator_pt

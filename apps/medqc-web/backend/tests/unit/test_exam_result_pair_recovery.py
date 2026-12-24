@@ -147,7 +147,7 @@ async def test_partial_positive_cannot_manufacture_late_first_record(monkeypatch
         case=SimpleNamespace(name='partial-first-record-time', rows=lambda: rows),
         recordings=recordings, arm='reference', mature=True, allow_incomplete=incomplete,
         main_payload=main)
-    # 用户口径（2026-11-08）：早期配对未核实时，主抽取早期引用不能单独证明合规，保留未决；
+    # 用户口径（2026-11-08 / R2 P0-01）：早期配对未核实时，主抽取早期引用不能单独证明合规，保留未决；
     # 晚期核实成功也不能据此制造超时。
     assert row['saved']['status'] == {'early_none': 'non_compliant', 'early': 'data_gap'}.get(failed, 'compliant')
     if incomplete:

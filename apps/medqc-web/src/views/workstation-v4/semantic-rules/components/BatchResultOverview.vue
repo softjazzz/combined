@@ -42,12 +42,28 @@
         </div>
       </div>
     </div>
+    <div
+      v-if="!model.confirmedResultsOnly && sevenStateBadges.length"
+      class="result-overview-seven-states"
+      data-testid="batch-overview-seven-states"
+    >
+      <span
+        v-for="badge in sevenStateBadges"
+        :key="badge.key"
+        class="mq-status"
+        :class="badge.tone ? `mq-status--${badge.tone}` : ''"
+      >
+        {{ badge.label }} {{ badge.value }}
+      </span>
+    </div>
   </section>
 </template>
 
 <script setup lang="ts">
 import { computed } from 'vue'
 import MqIconTile from '@/components/icons/MqIconTile.vue'
+import type { SevenStateCode } from '@/domain/customer-qc/sevenStateProjection'
+import { QC_RESULT_STATUS_LABELS } from '@/views/workstation-v4/utils/qcResultStatusLabels'
 
 type BatchResultOverviewStatusPill = {
   key: string
@@ -72,6 +88,9 @@ type BatchResultOverviewModel = {
   statusPills: BatchResultOverviewStatusPill[]
   /** 发现确定问题的病历数（客户视图模型提供；缺省时不显示该说明）。 */
   issueRecordCount?: number
+  /** 统一七态汇总（可选；存在时严格分离 S01–S07，绝不把 S05/S06/S07 混入 S04）。 */
+  sevenStateCounts?: Partial<Record<SevenStateCode, number>>
+  gradeWithheldCount?: number
 }
 
 const props = defineProps<{
@@ -92,11 +111,38 @@ function pillValue(key: string): number {
   return props.model?.statusPills.find((item) => item.key === key)?.value || 0
 }
 
+const sevenStateTotals = computed<Record<SevenStateCode, number>>(() => {
+  const explicit = props.model?.sevenStateCounts
+  return {
+    S01: explicit?.S01 ?? pillValue('compliant'),
+    S02: explicit?.S02 ?? pillValue('non_compliant'),
+    S03: explicit?.S03 ?? pillValue('not_applicable'),
+    S04: explicit?.S04 ?? (pillValue('data_gap') || pillValue('insufficient_data')),
+    S05: explicit?.S05 ?? (pillValue('manual_review') + pillValue('uncertain')),
+    S06: explicit?.S06 ?? pillValue('evaluation_pending'),
+    S07: explicit?.S07 ?? (pillValue('technical_error') || pillValue('technical_failure')),
+  }
+})
+
+const sevenStateBadges = computed(() => {
+  const c = sevenStateTotals.value
+  return [
+    { key: 'S02', label: QC_RESULT_STATUS_LABELS.non_compliant, value: c.S02, tone: 'danger' },
+    { key: 'S04', label: QC_RESULT_STATUS_LABELS.data_gap, value: c.S04, tone: 'warning' },
+    { key: 'S05', label: QC_RESULT_STATUS_LABELS.uncertain, value: c.S05, tone: 'info' },
+    { key: 'S06', label: QC_RESULT_STATUS_LABELS.evaluation_pending, value: c.S06, tone: 'info' },
+    { key: 'S07', label: QC_RESULT_STATUS_LABELS.technical_error, value: c.S07, tone: 'danger' },
+    { key: 'S01', label: QC_RESULT_STATUS_LABELS.compliant, value: c.S01, tone: 'success' },
+    { key: 'S03', label: QC_RESULT_STATUS_LABELS.not_applicable, value: c.S03, tone: '' },
+  ].filter((badge) => badge.value > 0)
+})
+
 // 客户只看四个结论性指标；数值为 0 时不着色（规范 §8）。
 const metrics = computed(() => {
   const model = props.model
   if (!model) return []
-  const issues = pillValue('non_compliant')
+  const c = sevenStateTotals.value
+  const issues = c.S02
   const records = Math.max(0, model.recordCount)
   return [
     {
@@ -105,12 +151,18 @@ const metrics = computed(() => {
       value: records,
       unit: '份',
       tone: '',
-      hint:
+      hint: [
         typeof model.issueRecordCount === 'number' ? `${model.issueRecordCount} 份发现问题` : '',
+        typeof model.gradeWithheldCount === 'number' && model.gradeWithheldCount > 0
+          ? `${model.gradeWithheldCount} 份暂未评级`
+          : '',
+      ]
+        .filter(Boolean)
+        .join(' · '),
     },
     {
       key: 'issues',
-      label: '确定问题',
+      label: QC_RESULT_STATUS_LABELS.non_compliant,
       value: issues,
       unit: '条',
       tone: 'danger',
@@ -118,19 +170,26 @@ const metrics = computed(() => {
     },
     {
       key: 'data-gap',
-      label: '需补充资料',
-      value: pillValue('data_gap'),
+      label: QC_RESULT_STATUS_LABELS.data_gap,
+      value: c.S04,
       unit: '条',
       tone: 'warning',
-      hint: '资料不全，暂无法判定',
+      hint:
+        [
+          c.S05 > 0 ? `${QC_RESULT_STATUS_LABELS.uncertain} ${c.S05} 条` : '',
+          c.S06 > 0 ? `${QC_RESULT_STATUS_LABELS.evaluation_pending} ${c.S06} 条` : '',
+          c.S07 > 0 ? `${QC_RESULT_STATUS_LABELS.technical_error} ${c.S07} 条` : '',
+        ]
+          .filter(Boolean)
+          .join(' · ') || '不计入医生临床缺陷',
     },
     {
       key: 'compliant',
-      label: '合格',
-      value: pillValue('compliant'),
+      label: QC_RESULT_STATUS_LABELS.compliant,
+      value: c.S01,
       unit: '条',
       tone: 'success',
-      hint: pillValue('not_applicable') > 0 ? `另 ${pillValue('not_applicable')} 条不适用` : '',
+      hint: c.S03 > 0 ? `另 ${c.S03} 条${QC_RESULT_STATUS_LABELS.not_applicable}` : '',
     },
   ].filter((metric) => !model.confirmedResultsOnly || ['records', 'issues'].includes(metric.key))
 })
@@ -253,6 +312,15 @@ const metrics = computed(() => {
 
 .result-review-overview-stats .is-success strong {
   color: var(--mq-success-text);
+}
+
+.result-overview-seven-states {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--mq-space-2);
+  margin-top: var(--mq-space-3);
+  padding-top: var(--mq-space-3);
+  border-top: 1px solid var(--mq-border);
 }
 
 @media (max-width: 1439px) {

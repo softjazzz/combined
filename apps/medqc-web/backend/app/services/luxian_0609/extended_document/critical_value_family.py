@@ -9,7 +9,7 @@
 
 from __future__ import annotations
 
-from app.services.material_review import reviewing_material
+from app.services.material_review import reviewing_material, source_coverage_proven
 
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -304,14 +304,28 @@ def _canonical_row_sort_key(
 
 
 def _extract_doc_stamp(row: Mapping[str, Any]) -> datetime | None:
+    """优先取唯一有效 record_time/record_datetime；缺失时回退有效 submit_datetime/submit_time。
+
+    绝不再静默丢弃缺 record_time 但具备有效 submit_datetime 的病程记录，
+    同时严格排除 last_modified_datetime 及互相矛盾的多时间戳。
+    """
     stamps = {
         _parse_datetime(row[field])
         for field in ("record_time", "record_datetime")
         if _clean(row.get(field))
     }
-    if len(stamps) != 1:
+    if stamps:
+        if len(stamps) != 1:
+            return None
+        return next(iter(stamps))
+    submit_stamps = {
+        _parse_datetime(row[field])
+        for field in ("submit_datetime", "submit_time")
+        if _clean(row.get(field))
+    }
+    if len(submit_stamps) != 1:
         return None
-    return next(iter(stamps))
+    return next(iter(submit_stamps))
 
 
 def _extract_notice_clock(body: str) -> str | None:
@@ -396,7 +410,8 @@ async def _resolve_course_and_crisis_records(
         if is_template_or_non_clinical_text(body) and (body or not (first or actual)):
             continue
 
-        # 仅拦截专表明确提供处置时刻、正文却为未实施或计划的冲突，不据正文生成时间。
+        # 仅拦截专表明确提供处置时刻、正文却为显式未实施或计划的冲突，不据正文生成时间。
+        # 无论是否传入 llm_client，显式否定/计划/待处置文本均不得凭专表时间戳放行。
         if structured and body and (first or actual) and _deterministic_execution_state(
             content=body, has_structured_credential=True,
         ) == "unperformed":
@@ -685,6 +700,7 @@ async def execute_critical_value_family(
     course_crisis_ref_rows: list[tuple[str, str, Mapping[str, Any]]] = []
     course_query_errors: list[str] = []
     course_truncated_sources: list[str] = []
+    course_unavailable_sources: list[str] = []
     for course_source_key in _COURSE_SOURCES:
         if _query_errored(course_source_key):
             course_query_errors.append(course_source_key)
@@ -704,6 +720,7 @@ async def execute_critical_value_family(
         except EvidenceMaterialTruncated:
             course_truncated_sources.append(course_source_key)
         except EvidenceMaterialUnavailable:
+            course_unavailable_sources.append(course_source_key)
             continue
 
     lab_items = tuple(_critical_value_item_from_row(row) for row in lab_item_rows)
@@ -716,6 +733,19 @@ async def execute_critical_value_family(
             lab_rows=lab_item_rows,
             lab_items=lab_items,
             llm_client=llm_client,
+        )
+    )
+    required_course_sources = frozenset({"daily_course_record", "senior_course_record"})
+    disposition_sources = ("crisis_value_record", "daily_course_record", "senior_course_record")
+    disposition_scope_complete = (
+        not any(src in required_course_sources for src in course_query_errors)
+        and not any(src in required_course_sources for src in course_truncated_sources)
+        and not any(src in required_course_sources for src in course_unavailable_sources)
+        and not crisis_error
+        and (
+            source_coverage_proven(evidence_materials, *disposition_sources)
+            if any(reviewing_material(rid) for rid in CRITICAL_VALUE_RULE_IDS if rid in selected)
+            else all(evidence_materials.permits_absence(k) for k in disposition_sources)
         )
     )
     critical_value_outcomes = {
@@ -736,6 +766,7 @@ async def execute_critical_value_family(
                 evaluation_horizon_date=critical_horizon_date,
                 evaluation_horizon_datetime=critical_horizon_datetime,
                 evaluation_horizon_error=critical_horizon_error,
+                disposition_scope_complete=disposition_scope_complete,
             ),
         )
     }
@@ -824,7 +855,7 @@ async def execute_critical_value_family(
             rule_id == "LX0609-06-04-01"
             and course_truncated_sources
             and outcome.final_state == "data_gap"
-            and outcome.reason_code in {"source_empty", "linkage_unresolved"}
+            and outcome.reason_code in {"source_empty", "linkage_unresolved", "candidate_scope_incomplete"}
         ):
             truncated_key = course_truncated_sources[0]
             outcome = CriticalValueOutcome(

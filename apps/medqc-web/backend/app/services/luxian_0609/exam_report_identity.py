@@ -182,13 +182,110 @@ def report_groups(
     return tuple(tuple(groups[key]) for key in sorted(groups))
 
 
+def _imaging_modality_set(value: str) -> set[str]:
+    normalized = normalized_name(value)
+    if not normalized:
+        return set()
+    modalities: set[str] = set()
+    if re.search(r"(?<![A-Za-z])CTA?(?![A-Za-z])|计算机断层", normalized, re.I):
+        modalities.add("CT")
+    if re.search(r"(?<![A-Za-z])MR[IA]?(?![A-Za-z])|磁共振|核磁", normalized, re.I):
+        modalities.add("MRI")
+    return modalities
+
+
+_CANONICAL_IMAGING_REGION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    # 先匹配脊椎分段，避免“胸椎”被“胸”误归入胸部、“颈椎”被“颈”误归入颈部软组织。
+    ("cervical_spine", re.compile(r"颈椎|颈胸椎")),
+    ("thoracic_spine", re.compile(r"胸椎|颈胸椎|胸腰椎")),
+    ("lumbar_spine", re.compile(r"腰椎|腰骶椎|胸腰椎")),
+    ("sacral_spine", re.compile(r"骶尾椎|骶椎|尾椎|腰骶椎")),
+    # 胸部与肺部语义等价（#01 B：胸部CT ≡ 肺部CT）。
+    ("chest", re.compile(r"胸部|胸廓|胸腔|胸腹|肺部|双肺|两肺|全肺|肺|纵隔|肋骨|心脏|冠脉|冠状动脉|主动脉弓")),
+    # 头颅与颅脑语义等价；“头颈”同时覆盖 head 与 neck。
+    ("head", re.compile(r"头颅|颅脑|头部|脑部|颅内|头颈|鞍区|垂体|眼眶|鼻窦|副鼻窦|颞骨|内耳|海马|小脑|脑血管|脑")),
+    ("neck", re.compile(r"颈部|头颈|甲状腺|咽喉|喉部|鼻咽|颈动脉|颈血管")),
+    ("abdomen", re.compile(r"全腹|上腹部|上腹|中腹部|中腹|下腹部|下腹|腹部|胸腹|腹盆|肝胆|肝脏|胆道|胰腺|脾脏|肾脏|双肾|肾上腺|泌尿|胃肠|腹膜后")),
+    ("pelvis", re.compile(r"盆腔|骨盆|腹盆|前列腺|子宫|附件|骶髂")),
+    ("shoulder", re.compile(r"肩关节|肩部|锁骨|肩胛")),
+    ("elbow", re.compile(r"肘关节|肘部")),
+    ("wrist_hand", re.compile(r"腕关节|腕部|手部|手指|掌指")),
+    ("hip", re.compile(r"髋关节|髋部|股骨头")),
+    ("knee", re.compile(r"膝关节|膝部|膝")),
+    ("ankle_foot", re.compile(r"踝关节|踝部|足部|跟骨|脚")),
+)
+_LATERALITY_LEFT = re.compile(r"(?:左|左侧)(?!右)")
+_LATERALITY_RIGHT = re.compile(r"(?:右|右侧)(?!左)")
+_LATERALITY_BILATERAL = re.compile(r"双侧|双膝|双肩|双髋|双踝|双肘|双腕|双手|双足|两侧|左右")
+
+
+def _canonical_imaging_regions(value: str) -> set[str]:
+    """提取检查名称的规范解剖部位集合，支持医学同义等价与多部位合并报告。"""
+    normalized = normalized_name(value)
+    if not normalized:
+        return set()
+    # 去掉干扰性非部位修饰词，避免“胸椎”被误识为“胸”。
+    regions: set[str] = set()
+    for region, pattern in _CANONICAL_IMAGING_REGION_PATTERNS:
+        if pattern.search(normalized):
+            regions.add(region)
+    return regions
+
+
+def _imaging_laterality(value: str) -> str:
+    normalized = normalized_name(value)
+    if not normalized or _LATERALITY_BILATERAL.search(normalized):
+        return ""
+    has_left = bool(_LATERALITY_LEFT.search(normalized))
+    has_right = bool(_LATERALITY_RIGHT.search(normalized))
+    if has_left and not has_right:
+        return "L"
+    if has_right and not has_left:
+        return "R"
+    return ""
+
+
+def _regions_conflict(left_text: str, right_text: str) -> bool:
+    left_regions = _canonical_imaging_regions(left_text)
+    right_regions = _canonical_imaging_regions(right_text)
+    if left_regions and right_regions and left_regions.isdisjoint(right_regions):
+        return True
+    left_lat = _imaging_laterality(left_text)
+    right_lat = _imaging_laterality(right_text)
+    if left_lat and right_lat and left_lat != right_lat:
+        return True
+    return False
+
+
 def imaging_link_conflict(
     masters: Sequence[tuple[str, Mapping[str, Any]]],
     reports: Sequence[tuple[str, Mapping[str, Any]]],
 ) -> bool:
-    # 只用明确检查名冲突否决错误关联；名称相同不能替代业务键。
-    names = {normalized_name(row.get("exam_name")).casefold() for _, row in (*masters, *reports)} - {""}
-    if len(names) > 1:
+    # 确定性模态互斥（CT vs MRI）、规范解剖部位互斥（如胸部CT vs 头颅CT/腰椎CT）或执行/报告时刻矛盾；
+    # 同义医学部位（胸部CT≡肺部CT、头颅CT≡颅脑CT）及多部位合并报告（胸部+上腹部CT）不误判冲突。
+    modalities: set[str] = set()
+    for _, row in (*masters, *reports):
+        for field in ("modality", "exam_type", "exam_name", "item_name"):
+            modalities.update(_imaging_modality_set(clean(row.get(field))))
+    if len(modalities) > 1:
+        return True
+    master_names = [
+        name
+        for _, row in masters
+        if (name := clean(row.get("exam_name") or row.get("item_name")))
+    ]
+    report_names = [
+        name
+        for _, row in reports
+        if (name := clean(row.get("exam_name") or row.get("item_name")))
+    ]
+    if any(_regions_conflict(m_name, r_name) for m_name in master_names for r_name in report_names):
+        return True
+    if any(
+        _regions_conflict(report_names[i], report_names[j])
+        for i in range(len(report_names))
+        for j in range(i + 1, len(report_names))
+    ):
         return True
     # 同一检查号出现互斥执行时刻时，不允许一份报告证明多次检查。
     moments = {_event_time_text((item,), ("exam_time", "exam_datetime", "performed_datetime"))
@@ -198,15 +295,13 @@ def imaging_link_conflict(
 
 
 def conflicting_order_label(order_name: str, exam_name: str) -> bool:
-    """编号已命中时，明确相斥的项目标签只能否决关联，不能以标签新建关联。"""
-    labels = []
-    for name in (order_name, exam_name):
-        parts = IMAGING_PATTERN.split(normalized_name(name), maxsplit=1)
-        if len(parts) != 2:
-            return False
-        # 项目标签可能位于模态之前（胸部CT）或之后（CT胸部平扫）。
-        # 编号决定候选关系，项目不相容时保留双方供复核，不猜测实际检查部位。
-        before, after = ("".join(part.split()).casefold() for part in parts)
-        labels.append(before or after)
-    left, right = labels
-    return bool(left and right and left not in right and right not in left)
+    """#01 B / DEL-01：基于确定性模态互斥与规范解剖部位集合校验医嘱/检查冲突。
+
+    - 支持医学等价表达（如“胸部CT”≡“肺部CT”、“头颅CT”≡“颅脑CT”）与多部位合并报告（如“胸部CT”⊂“胸部+上腹部CT”）；
+    - 保留跨模态（CT vs MRI）与跨解剖大区（如“腰椎CT” vs “胸部CT”、“头颅CT” vs “胸部CT”、左/右肢体互斥）防误关联保护。
+    """
+    left_modes = _imaging_modality_set(order_name)
+    right_modes = _imaging_modality_set(exam_name)
+    if left_modes and right_modes and left_modes.isdisjoint(right_modes):
+        return True
+    return _regions_conflict(order_name, exam_name)

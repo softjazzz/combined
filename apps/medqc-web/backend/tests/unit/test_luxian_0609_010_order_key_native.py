@@ -21,7 +21,8 @@ async def test_unidentified_order_preserves_proven_defect_or_gap(monkeypatch, re
         exam_report_rows=({"exam_id": "E1"},) if has_report else (),
     )
     assert canonical["status"] == "data_gap"
-    assert decision.reason_code == ("association_failed" if has_report else "required_field_missing")
+    # U1（06-01-02）：医嘱有 prescribed_datetime 时不以缺报告阻断；缺键 MRI 医嘱统一触发 association_failed 且 0 次模型调用。
+    assert decision.reason_code == "association_failed"
     assert canonical["reason_code"] == decision.reason_code
     assert not client.prompts
     assert result.llm_call_count == 0

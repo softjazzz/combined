@@ -386,7 +386,7 @@ describe('QcRecordResultListView', () => {
       wrapper
         .findAll('.review-workbench-metrics > div > span:first-child')
         .map((item) => item.text()),
-    ).toEqual(['纳入病历', '已完成质控', '确定问题', '资料待核实'])
+    ).toEqual(['纳入病历', '已完成质控', '确定问题', '数据不足'])
     expect(wrapper.findAll('tbody tr[data-record-key]')).toHaveLength(5)
     expect(wrapper.find('.qc-record-result-table__avatar').exists()).toBe(true)
     expect(wrapper.text()).toContain('患者乙')
@@ -453,9 +453,9 @@ describe('QcRecordResultListView', () => {
     await flushPromises()
 
     expect(wrapper.get('.review-metric--priority').text()).toBe('确定问题4项')
-    expect(wrapper.text()).toContain('确定问题 2 · 待核实 1 · 待判断 3')
-    expect(wrapper.text()).toContain('资料待核实')
-    expect(wrapper.text()).toContain('待判断')
+    expect(wrapper.text()).toContain('确定问题 2 · 数据不足 1 · 需人工复核 3')
+    expect(wrapper.text()).toContain('数据不足')
+    expect(wrapper.text()).toContain('需人工复核')
     expect(wrapper.text()).toContain('暂无结果')
     expect(wrapper.text()).toContain('请复核结果交付')
   })

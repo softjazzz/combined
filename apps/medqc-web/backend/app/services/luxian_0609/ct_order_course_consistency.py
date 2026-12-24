@@ -71,9 +71,10 @@ _ISSUE_STATES = {
     "execution_unconfirmed": "data_gap",
     "association_unresolved": "data_gap",
     "executed_order_without_course": "data_gap",
-    # 院方口径（2026-10-10）：病程来源完整而全程未记载已执行检查，判不合规；
-    # 在院运行中报告出具未满24小时的暂不评价。
-    "course_record_missing": "non_compliant",
+    # #01 B（用户确认口径）：确认完全没有相应病程记录时，06-01-01 判 not_applicable，
+    # 明确说明“无可比对记录，由检查结果记录规则评价”，交由 06-01-04 独立判违规，
+    # 杜绝虚增合规与跨规则重复扣分；材料完整性未证时仍返回 executed_order_without_course (data_gap)。
+    "course_record_missing": "not_applicable",
     "course_not_yet_due": "not_applicable",
     "course_without_order": "data_gap",
     "source_scope_incomplete": "data_gap",
@@ -182,7 +183,7 @@ def _report_moment(event: HandbookEvent) -> datetime | None:
 def _missing_course_issue(
     *, event: HandbookEvent, complete: bool, horizon_basis: str, horizon: datetime | None,
 ) -> str:
-    """病程全程未见已执行检查时的事件结论；来源不完整仍是资料缺口。"""
+    """病程全程未见已执行检查时的事件结论；材料完整性未证仍是资料缺口，已证完全无相应病程时归口 06-01-04。"""
     if not complete:
         return "executed_order_without_course"
     if horizon_basis == "running":
@@ -192,7 +193,7 @@ def _missing_course_issue(
         cutoff = horizon.astimezone(timezone(timedelta(hours=8))).replace(tzinfo=None) if horizon.tzinfo else horizon
         if cutoff - reported < timedelta(hours=_COURSE_DUE_HOURS):
             return "course_not_yet_due"
-    return "executed_order_without_course" if reviewing_material("LX0609-06-01-01") else "course_record_missing"
+    return "course_record_missing"
 
 
 def build_ct_review_input(
@@ -208,10 +209,19 @@ def build_ct_review_input(
     }
     if "exam" in ledger.overflow:
         truncated_sources.update(key for key in RULE_SOURCES[REPORT_RULE_ID] if ledger.sources[key].rows)
-    # 报告齐全不能证明医嘱与检查主表的事件全集已读齐。
+    # 报告齐全不能证明医嘱与检查主表的事件全集已读齐；
+    # 但按 U1/CHG-A01，缺 exam_master 而存在正式有效 exam_item_report 时不阻断 06-01-01 对已出报告事件核对。
     observed_only = reviewing_material("LX0609-06-01-01")
+    exam_events_present = bool(ledger.events["exam"]) and any(
+        ev.reports and ev.formal_report_present and not ev.excluded for ev in ledger.events["exam"]
+    )
+    report_keys_for_complete = (
+        tuple(k for k in RULE_SOURCES[REPORT_RULE_ID] if k != "exam_master")
+        if exam_events_present and ledger.sources["exam_master"].unavailable and not ledger.sources["exam_master"].error
+        else RULE_SOURCES[REPORT_RULE_ID]
+    )
     complete = not truncated_sources and all(
-        (ledger.sources[key].query_complete if observed_only else ledger.sources[key].complete) for key in RULE_SOURCES[REPORT_RULE_ID]
+        (ledger.sources[key].query_complete if observed_only else ledger.sources[key].complete) for key in report_keys_for_complete
     )
     missing_content_sources: set[str] = set()
     clauses: list[CourseClause] = []
@@ -280,6 +290,13 @@ def build_ct_review_input(
             findings[position] = HandbookFinding(_ISSUE_STATES[issue], issue, event.refs, event.name)
         else:
             eligible.append(position)
+    # 在自动材料评审模式下，若已有目标检查事件且全部病程来源均为空、未证明临床缺失覆盖
+    # （permits_absence=False），不能把“0 份病程”当作“已证实完全无相应病程”，仍保持 complete=False。
+    # 无任何目标检查事件时保留既有 trigger_absent_complete -> source_empty 路径。
+    if observed_only and events and not clauses and not any(
+        materials.permits_absence(src) for src in COURSE_SOURCES if src in observed_source_keys
+    ):
+        complete = False
     if not clauses:
         for position, finding in tuple(findings.items()):
             if finding.issue == "executed_order_without_course":
@@ -513,10 +530,12 @@ def build_ct_fact_prompt(review: CtReviewInput, *, full_context: bool = False) -
         "record_time是所属病程文书的时间，只用于理解今日/昨日等相对表述，不自动等于检查时间；"
         "报告时间、开医嘱时间也不等于实际检查时间。同名重复检查不能重复借用一次检查的记载。"
         "既往、外院、计划、建议、取消、否定检查，以及仅记录报告审核/发布/签署/补录/预约安排等"
-        "非临床检查实施动作的分句，均不作为本次已执行的记录；不同部位（如头颅与胸部、胸椎与腰椎）"
-        "不得互相替代，请严格按临床医学语义逐项核对。"
-        "consistent_description表示当前实际检查描述与对应医嘱一致；"
-        "contradictory_description表示确定同一事件的描述与医嘱矛盾；"
+        "非临床检查实施动作的分句，均不作为本次已执行的记录；同次检查的医学语义等价表述"
+        "（如“胸部CT”与“肺部CT”、“头颅CT”与“颅脑CT”、“上腹部CT”与“腹部CT”）应判为 consistent_description，"
+        "不得因字面用词不同判矛盾；只有同次检查在模态（如医嘱MRI、病程写CT）、解剖部位（如医嘱头颅、病程写腹部）"
+        "或主要检查性质/结论上存在实质性矛盾时，才判为 contradictory_description。"
+        "consistent_description表示当前实际检查描述与对应医嘱一致（含医学语义等价）；"
+        "contradictory_description表示确定同一事件的描述与医嘱存在实质矛盾；"
         "absent表示提供的全部病程中未发现；unknown表示关联或语义无法确定。"
         + omission_note
         + "有记载的语义请只返回病程分句ID，不生成引文。absent/unknown的clause_ids必须为空；"
@@ -743,8 +762,62 @@ def _aggregate_status(findings: tuple[HandbookFinding, ...], complete: bool) -> 
     )
 
 
+_EXPLICIT_ID_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])(?:EXAM|ORDER)-[A-Za-z0-9_-]+", re.I)
+
+
+def _has_foreign_or_ambiguous_sibling_id(
+    event: HandbookEvent,
+    order_position: int,
+    clauses: tuple[CourseClause, ...],
+    *,
+    for_conflict: bool = False,
+) -> bool:
+    """拒绝显式点名其他检查/医嘱编号，或在合并多医嘱事件中借用兄弟医嘱编号/模糊共享编号。"""
+    orders = _event_orders(event)
+    order = orders[order_position - 1]
+    own_order_id = str(order.get("order_id") or "").strip().casefold()
+    own_exam_ids = {
+        str(row.get("exam_id") or "").strip().casefold()
+        for _, row in (*event.rows, *event.reports)
+        if str(row.get("exam_id") or "").strip()
+    }
+    sibling_order_ids = {
+        str(other.get("order_id") or "").strip().casefold()
+        for idx, other in enumerate(orders, 1)
+        if idx != order_position and str(other.get("order_id") or "").strip()
+    }
+    allowed_ids = own_exam_ids | ({own_order_id} if own_order_id else set())
+    for clause in clauses:
+        tokens = {match.group(0).casefold() for match in _EXPLICIT_ID_TOKEN_RE.finditer(clause.text or "")}
+        if not tokens:
+            continue
+        # 显式提到非本事件/非本医嘱编号（含兄弟医嘱编号或其他检查号）→ 拒绝归属
+        if any(token not in allowed_ids for token in tokens):
+            return True
+        if sibling_order_ids & tokens:
+            return True
+    # 合并多医嘱事件的矛盾判定：仅写共享 exam_id（未区分到当前医嘱编号或当前部位/项目名）存在兄弟歧义
+    if for_conflict and len(orders) > 1:
+        own_name = _normalized_name(order.get("order_name"))
+        own_site = _order_site(
+            _normalized_name(_PARENTHETICAL.sub("", unicodedata.normalize("NFKC", str(order.get("order_name") or ""))))
+        )
+        mentions_own_order = bool(own_order_id) and any(
+            re.search(rf"(?<![A-Za-z0-9_-]){re.escape(own_order_id)}(?![A-Za-z0-9_-])", clause.text or "", re.I)
+            for clause in clauses
+        )
+        mentions_own_name_or_site = (
+            (bool(own_name) and any(own_name in _normalized_name(clause.text) for clause in clauses))
+            or (bool(own_site) and len(own_site) >= 2 and any(own_site in _normalized_name(clause.text) for clause in clauses))
+        )
+        if not mentions_own_order and not mentions_own_name_or_site:
+            return True
+    return False
+
+
 def _unique_temporal_anchor(
     review: CtReviewInput, position: int, order_position: int, clauses: tuple[CourseClause, ...],
+    *, for_conflict: bool = False,
 ) -> bool:
     """重复同名事件须有目标标识，或明确日期与唯一实际检查/报告日期相符。"""
     event = review.events[position - 1]
@@ -852,7 +925,11 @@ def _unique_temporal_anchor(
             clause_tail = re.split(r"[，,。；;！？\n]", text[match.end():], maxsplit=1)[0]
             next_date = any_explicit_date.search(clause_tail)
             segment = clause_tail[:next_date.start()] if next_date is not None else clause_tail
-            if (name and name in _normalized_name(segment)) or (modality and modality in _text_modalities(segment)):
+            if (
+                (name and name in _normalized_name(segment))
+                or (modality and modality in _text_modalities(segment))
+                or (for_conflict and bool(_text_modalities(segment)))
+            ):
                 return True
 
     # 严格受控的检查当日病程回退：仅当分句未写任何显式日期/昨日词、
@@ -869,7 +946,9 @@ def _unique_temporal_anchor(
             text = unicodedata.normalize("NFKC", clause.text).casefold()
             if any_explicit_date.search(text):
                 continue
-            if _has_compatible_exam_modality(event, order_position, (clause,)):
+            if _has_compatible_exam_modality(event, order_position, (clause,)) or (
+                for_conflict and bool(_text_modalities(text))
+            ):
                 return True
     return False
 
@@ -946,14 +1025,25 @@ def evaluate_ct_review(
             event = review.events[position - 1]
             issue = {
                 "consistent_description": (
-                    "order_course_consistent" if _has_compatible_exam_modality(
+                    "order_course_consistent"
+                    if not _has_foreign_or_ambiguous_sibling_id(event, order_position, clauses)
+                    and _has_compatible_exam_modality(
                         event, order_position, clauses, all_clauses=review.clauses,
                     )
                     and _unique_temporal_anchor(review, position, order_position, clauses)
                     else "association_unresolved"
                 ),
+                # #01 B：删除要求病程含字面 order_id/exam_id 才允许报矛盾的硬门槛，
+                # 改为同事件唯一归属核验（单事件或唯一日期锚定可确认同次检查时允许判实质矛盾；
+                # 显式点名其他检查/兄弟医嘱编号或合并多医嘱无法区分具体医嘱时仍 fail-closed 保留 association_unresolved）。
                 "contradictory_description": (
-                    "order_course_conflict" if _has_explicit_event_identifier(event, order_position, clauses)
+                    "order_course_conflict"
+                    if not _has_foreign_or_ambiguous_sibling_id(
+                        event, order_position, clauses, for_conflict=True
+                    )
+                    and _unique_temporal_anchor(
+                        review, position, order_position, clauses, for_conflict=True
+                    )
                     else "association_unresolved"
                 ),
                 "absent": _missing_course_issue(
@@ -1035,15 +1125,22 @@ def evaluate_ct_review(
             "not_applicable": (
                 "evaluation_window_not_mature"
                 if any(item.issue == "course_not_yet_due" for item in all_findings)
+                else "eligibility_not_met"
+                if any(item.issue == "course_record_missing" for item in all_findings)
                 else "performed_event_absent"
             ),
         }[status]
-    display = {
+    display: dict[str, Any] = {
         "verification_kind": "ct_order_course_review", "subject": "ct_mri",
         "requirement": "order_course_consistency", "review_scope_complete": review.complete,
         "event_count": len(review.events),
         "event_results": [{"event_position": index, "event_status": item.status, "issue_kind": item.issue} for index, item in enumerate(all_findings, 1)],
     }
+    if status == "not_applicable" and any(item.issue == "course_record_missing" for item in all_findings):
+        display["dedup_group_key"] = "ct_mri:course_record_missing"
+        display["linked_primary_rule_id"] = "LX0609-06-01-04"
+        display["is_deduction_counted"] = False
+        display["linked_defect_note"] = "无可比对记录，由检查结果记录规则（LX0609-06-01-04）评价"
     # 已确认的读取缺口仍绑定实际来源，避免无事件时回退到规则的所有备选来源。
     refs = tuple(dict.fromkeys(ref for item in all_findings for ref in item.refs)) or gap_source_refs
     if len(refs) > _MAX_FACT_REFS:
@@ -1070,7 +1167,8 @@ def evaluate_ct_review(
 def validate_ct_display_facts(raw: Any) -> dict[str, Any] | None:
     """公开形态不含模型输入、分句原文、模型自行生成的建议或内部引用。"""
     keys = {"verification_kind", "subject", "requirement", "review_scope_complete", "event_count", "event_results", "order_results"}
-    if not isinstance(raw, Mapping) or set(raw) != keys:
+    optional_dedup_keys = {"dedup_group_key", "linked_primary_rule_id", "is_deduction_counted", "linked_defect_note"}
+    if not isinstance(raw, Mapping) or not keys.issubset(raw) or set(raw) - keys - optional_dedup_keys:
         return None
     if (raw["verification_kind"], raw["subject"], raw["requirement"]) != ("ct_order_course_review", "ct_mri", "order_course_consistency"):
         return None

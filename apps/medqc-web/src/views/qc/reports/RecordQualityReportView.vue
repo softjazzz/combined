@@ -249,6 +249,17 @@
           <div
             v-if="
               !confirmedResultsOnly &&
+              report.score_standard?.critical_rule_config_status === 'not_configured' &&
+              report.score_standard?.critical_rule_config_gap
+            "
+            class="notice"
+            data-testid="critical-rule-config-gap"
+          >
+            关键/否决规则配置缺口：{{ report.score_standard.critical_rule_config_gap }}
+          </div>
+          <div
+            v-if="
+              !confirmedResultsOnly &&
               (report.source_status?.manual_defect === 'unavailable' ||
                 report.source_status?.review === 'unavailable')
             "
@@ -556,7 +567,20 @@
                   {{ row.department || '未知' }}<small>{{ row.doctor || '未知' }}</small>
                 </td>
                 <td>{{ formatTime(row.completed_at) }}</td>
-                <td>{{ scoreText(row.score) }} / {{ row.grade || '未分级' }}</td>
+                <td>
+                  <template v-if="row.grade_withheld">
+                    <strong>{{
+                      row.score_display ||
+                      (row.score == null
+                        ? row.grade_display || '暂未评级'
+                        : `暂计${scoreText(row.score)}分｜暂未评级`)
+                    }}</strong>
+                    <small v-if="row.coverage_summary">{{ row.coverage_summary }}</small>
+                  </template>
+                  <template v-else>
+                    {{ scoreText(row.score) }} / {{ row.grade_display || row.grade || '未分级' }}
+                  </template>
+                </td>
                 <td>
                   {{ numberText(row.auto_defect_total) }} /
                   {{ numberText(row.manual_defect_total) }}
@@ -879,7 +903,10 @@ const kpiCards = computed(() => {
     {
       label: '首档率',
       value: rateText(k.top_grade_rate, scoreAvailability.value),
-      note: k.top_grade_name || '最高等级',
+      note:
+        k.grade_withheld_total && k.grade_withheld_total > 0
+          ? `${k.top_grade_name || '最高等级'}（另有 ${k.grade_withheld_total} 份暂未评级）`
+          : k.top_grade_name || '最高等级',
     },
     { label: '审核通过', value: numberText(k.review_approved_total), note: '病历级审核' },
     { label: '自动缺陷', value: numberText(k.auto_defect_total), note: '确认缺陷' },

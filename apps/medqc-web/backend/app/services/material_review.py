@@ -1,10 +1,10 @@
 """按本次材料执行质控。范围只覆盖新任务计算，历史读回使用已保存的判定版本。"""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
-from typing import Awaitable, Callable, Iterator, ParamSpec, TypeVar
+from typing import Any, Awaitable, Callable, Iterator, ParamSpec, TypeVar
 
 
 # 仅区分未取得触发材料与已检查非目标材料。住院时间和无关病程不能代替检查/检验。
@@ -221,6 +221,8 @@ def sample_course_candidates_read(materials, keys) -> bool:
 
 _VERIFIED_CDM_PUBLICATION_STATES = frozenset({"verified", "receipt_verified"})
 _VERIFIED_CDM_METADATA_STATES = frozenset({"metadata_available"})
+_VERIFIED_CDM_COVERAGE_STATES = frozenset({"complete", "registered_materials_complete"})
+_UNHEALTHY_ROW_MATERIAL_STATES = frozenset({"held", "version_review", "conflict", "invalid"})
 
 
 def _cdm_publication_entry_verified(entry: object) -> bool:
@@ -233,6 +235,447 @@ def _cdm_publication_entry_verified(entry: object) -> bool:
     if coverage is not None and coverage != "complete":
         return False
     return True
+
+
+def cdm_source_coverage_verified(materials, *sources: str) -> bool:
+    """严格正向核验 CDM 自动取材下的真实表级覆盖证明（绝不把 CDM 冒充人工提交材料）。
+
+    仅在每个目标来源均满足以下全部条件时返回 True：
+    - coverage 属于 {"complete", "registered_materials_complete"}；
+    - can_judge_clinical_absence is True；
+    - publication 属于 {"verified", "receipt_verified"}；
+    - status 与实际行数一致且通过来源健康白名单；
+    - 若上下文存在 automatic_material，其全局 publication 状态与逐源/逐行回执无矛盾；
+    - materials.has_source(key) 与 materials.permits_absence(key) 均为 True。
+    """
+    from . import case_material_snapshot as material
+    from .automatic_material_scope import bound_scope, source_scope_can_judge_absence_defect
+
+    if materials is None or not sources:
+        return False
+
+    state = material.current()
+    is_auto_state = isinstance(state, Mapping) and "automatic_material" in state
+    tables = (state.get("tables") or {}) if isinstance(state, Mapping) else {}
+    auto_sources: Mapping[str, Any] | None = None
+    global_pub_rows: Mapping[str, Any] = {}
+    if is_auto_state:
+        automatic = state.get("automatic_material")
+        if not isinstance(automatic, Mapping):
+            return False
+        global_pub = automatic.get("publication")
+        if global_pub is not None:
+            if not isinstance(global_pub, Mapping):
+                return False
+            global_status = global_pub.get("status")
+            pub_rows = global_pub.get("rows")
+            if (
+                not isinstance(global_status, str)
+                or global_status not in _VERIFIED_CDM_METADATA_STATES
+                or not isinstance(pub_rows, Mapping)
+            ):
+                return False
+            global_pub_rows = pub_rows
+        raw_auto_sources = automatic.get("sources")
+        if not isinstance(raw_auto_sources, Mapping):
+            return False
+        auto_sources = raw_auto_sources
+
+    for key in sources:
+        base_key = key.split(".")[0]
+        if not materials.has_source(key) or not materials.permits_absence(key):
+            return False
+        scope = bound_scope(key, materials)
+        if not isinstance(scope, Mapping):
+            return False
+        if auto_sources is not None:
+            state_scope = auto_sources.get(key, auto_sources.get(base_key))
+            if not isinstance(state_scope, Mapping):
+                return False
+            for field in ("coverage", "can_judge_clinical_absence", "status", "publication"):
+                if scope.get(field) != state_scope.get(field):
+                    return False
+        pub_val = scope.get("publication")
+        cov_val = scope.get("coverage")
+        if (
+            not source_scope_can_judge_absence_defect(scope)
+            or not isinstance(cov_val, str)
+            or cov_val.strip().lower() not in _VERIFIED_CDM_COVERAGE_STATES
+            or scope.get("can_judge_clinical_absence") is not True
+            or not isinstance(pub_val, str)
+            or pub_val.strip().lower() not in _VERIFIED_CDM_PUBLICATION_STATES
+        ):
+            return False
+        meta_status = scope.get("publication_metadata_status")
+        if meta_status is not None and (
+            not isinstance(meta_status, str)
+            or meta_status not in _VERIFIED_CDM_METADATA_STATES
+        ):
+            return False
+        if is_auto_state and base_key in tables:
+            table_rows = tables.get(base_key)
+            if not isinstance(table_rows, (list, tuple)):
+                return False
+            expected_statuses = {"available", "rows_present"} if table_rows else {"empty", "zero_rows"}
+            if str(scope.get("status") or "").strip().lower() not in expected_statuses:
+                return False
+            scope_ev = scope.get("publication_evidence")
+            if scope_ev is not None:
+                if (
+                    isinstance(scope_ev, (str, bytes))
+                    or not isinstance(scope_ev, (list, tuple))
+                    or (table_rows and len(scope_ev) != len(table_rows))
+                    or not all(_cdm_publication_entry_verified(entry) for entry in scope_ev)
+                ):
+                    return False
+        global_entries = global_pub_rows.get(key, global_pub_rows.get(base_key))
+        if global_entries is not None:
+            if (
+                isinstance(global_entries, (str, bytes))
+                or not isinstance(global_entries, (list, tuple))
+                or not all(_cdm_publication_entry_verified(entry) for entry in global_entries)
+            ):
+                return False
+    return True
+
+
+def source_coverage_proven(materials, *sources: str) -> bool:
+    """分层接口 ①：真实表级覆盖证明消费（支持 PDF 登记提交样本 OR CDM 合法已验证覆盖）。
+
+    严禁把 CDM 自动取材冒充人工提交材料，严禁未验证空表通过。
+    """
+    from . import case_material_snapshot as material
+    from .automatic_material_scope import bound_scope, source_scope_can_judge_absence_defect
+
+    if materials is None or not sources:
+        return False
+
+    if not material_review_active():
+        for key in sources:
+            if not materials.has_source(key) or not materials.permits_absence(key):
+                return False
+            scope = bound_scope(key, materials)
+            if scope is not None and not source_scope_can_judge_absence_defect(scope):
+                return False
+        return True
+
+    state = material.current()
+    if isinstance(state, Mapping) and "automatic_material" not in state:
+        if not submitted_sample_has_sources(*sources):
+            return False
+        val_mat = state.get("validation_material") or {}
+        excluded = val_mat.get("excluded_document_ids") or {}
+        if isinstance(excluded, Mapping) and any(excluded.get(key) for key in sources):
+            return False
+        return all(materials.has_source(key) and materials.permits_absence(key) for key in sources)
+
+    return cdm_source_coverage_verified(materials, *sources)
+
+
+def single_document_deficiency_evaluable(
+    row: Mapping[str, Any] | None,
+    *,
+    source_key: str = "",
+    materials=None,
+    body_fields: Sequence[str] = ("record_content", "content"),
+    require_document_id: bool = True,
+) -> bool:
+    """分层接口 ②：单份文书内部缺项判定前提。
+
+    文书本身存在、具备合法业务身份、未作废/未冻结/未截断且正文含实质临床内容（非空模板/纯签名）时
+    返回 True，允许对该单份文书内部缺项直接判定 non_compliant，而不被整表缺失保护误降级。
+    """
+    from .automatic_material_scope import bound_scope, source_scope_query_healthy
+    from .luxian_0609.extended_document.shared import has_substantive_course_body_068
+    from .luxian_0609.positive_evidence_admission import (
+        business_identity_pairs,
+        document_content_integrity_issue,
+        document_validity_issue,
+        has_substantive_clinical_content,
+    )
+
+    if not isinstance(row, Mapping):
+        return False
+    if require_document_id:
+        has_id = bool(str(row.get("document_id") or "").strip())
+        if not has_id and source_key:
+            has_id = bool(business_identity_pairs(source_key, row))
+        if not has_id:
+            return False
+    if row.get("validation_material_state") in _UNHEALTHY_ROW_MATERIAL_STATES:
+        return False
+    if document_validity_issue(row):
+        return False
+    texts = tuple(row.get(field) for field in body_fields if row.get(field) is not None)
+    if document_content_integrity_issue(row, texts=texts, uses_full_body=True):
+        return False
+    if not any(has_substantive_clinical_content(text) for text in texts):
+        return False
+    if (
+        "record_content" in body_fields
+        and str(row.get("record_content") or "").strip()
+        and not has_substantive_course_body_068(row)
+        and not any(
+            has_substantive_clinical_content(row.get(field))
+            for field in body_fields
+            if field != "record_content"
+        )
+    ):
+        return False
+    if source_key and materials is not None:
+        scope = bound_scope(source_key, materials)
+        if scope is not None and not source_scope_query_healthy(scope):
+            return False
+    return True
+
+
+def document_deficiency_evaluable_rows(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    source_key: str = "",
+    materials=None,
+    body_fields: Sequence[str] = ("record_content", "content"),
+    require_document_id: bool = True,
+) -> tuple[Mapping[str, Any], ...]:
+    """筛选满足单份文书内部缺项判定前提的完整有效文书行。"""
+    return tuple(
+        row
+        for row in rows
+        if single_document_deficiency_evaluable(
+            row,
+            source_key=source_key,
+            materials=materials,
+            body_fields=body_fields,
+            require_document_id=require_document_id,
+        )
+    )
+
+
+def window_course_records_minimally_sufficient(
+    materials,
+    source_keys: Sequence[str] = ("daily_course_record", "senior_course_record"),
+    *,
+    window_rows: Sequence[Mapping[str, Any]] | None = None,
+    min_complete_rows: int = 1,
+    allow_submit_time_fallback: bool = False,
+) -> bool:
+    """分层接口 ③：窗口内病程充分性判定（带严格覆盖充分性保护）。
+
+    严禁在来源覆盖未证明（unproven / empty_unconfirmed / metadata_unavailable /
+    can_judge_clinical_absence != True）时仅凭窗口内采集到 1 份完整病程就推定“整个时间窗
+    没有任何相关评价/记录”并放行 non_compliant！
+    仅在满足以下全部条件时返回 True：
+    1. 全部必要来源的覆盖已证明（source_coverage_proven）或为已登记完整提交样本
+       （sample_course_candidates_read），且无 empty_unconfirmed/缺表/读取失败/截断/版本冲突；
+    2. 目标窗口内实际存在 >= min_complete_rows 份完整合法、含实质临床内容的病程记录。
+    窗内 0 份病程或来源覆盖未证明一律返回 False。
+    """
+    from .automatic_material_scope import (
+        bound_scope,
+        source_scope_can_judge_absence_defect,
+    )
+    from .luxian_0609.basic_timeliness_facts import parse_authoritative_datetime
+    from .luxian_0609.evidence_material import EvidenceMaterialTruncated, EvidenceMaterialUnavailable
+    from .luxian_0609.extended_document.shared import has_substantive_course_body_068
+    from .luxian_0609.positive_evidence_admission import (
+        document_content_integrity_issue,
+        document_validity_issue,
+        has_substantive_clinical_content,
+    )
+
+    if materials is None or not source_keys or min_complete_rows < 1:
+        return False
+    if not (
+        source_coverage_proven(materials, *source_keys)
+        or sample_course_candidates_read(materials, source_keys)
+    ):
+        return False
+
+    collected_rows: list[Mapping[str, Any]] = []
+    for key in source_keys:
+        scope = bound_scope(key, materials)
+        if scope is not None and not source_scope_can_judge_absence_defect(scope):
+            return False
+        if not materials.has_source(key) or not materials.permits_absence(key):
+            return False
+        try:
+            rows = materials.rows(key)
+        except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable):
+            return False
+        if window_rows is None:
+            collected_rows.extend(rows)
+
+    candidate_rows = window_rows if window_rows is not None else collected_rows
+    time_fields = (
+        ("record_time", "record_datetime", "submit_time", "submit_datetime")
+        if allow_submit_time_fallback
+        else ("record_time", "record_datetime")
+    )
+    complete_count = 0
+    for row in candidate_rows:
+        if not isinstance(row, Mapping):
+            continue
+        if row.get("validation_material_state") in _UNHEALTHY_ROW_MATERIAL_STATES:
+            continue
+        if document_validity_issue(row):
+            continue
+        body = row.get("record_content") or row.get("content")
+        if document_content_integrity_issue(row, texts=(body,), uses_full_body=True):
+            continue
+        if not has_substantive_clinical_content(body) or not has_substantive_course_body_068(row):
+            continue
+        if window_rows is None and not any(
+            parse_authoritative_datetime(row.get(field)) is not None for field in time_fields
+        ):
+            continue
+        complete_count += 1
+        if complete_count >= min_complete_rows:
+            return True
+    return False
+
+
+def positive_evidence_sufficient(
+    materials,
+    source_keys: Sequence[str],
+    *,
+    rows: Sequence[Mapping[str, Any]] = (),
+    require_substantive_body: bool = False,
+) -> bool:
+    """分层接口 ④a：正向证据直通前提核验（已有合法非截断正向证据且读取来源健康）。"""
+    from .automatic_material_scope import bound_scope, source_scope_query_healthy
+    from .luxian_0609.positive_evidence_admission import (
+        document_content_integrity_issue,
+        document_validity_issue,
+        has_substantive_clinical_content,
+    )
+
+    if materials is None or not source_keys:
+        return False
+    for key in source_keys:
+        scope = bound_scope(key, materials)
+        if scope is not None and not source_scope_query_healthy(scope):
+            return False
+    if not rows:
+        return True
+    valid_found = False
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        if row.get("validation_material_state") in _UNHEALTHY_ROW_MATERIAL_STATES:
+            continue
+        if document_validity_issue(row):
+            continue
+        body = row.get("record_content") or row.get("content")
+        if document_content_integrity_issue(row, texts=(body,), uses_full_body=True):
+            continue
+        if require_substantive_body and not has_substantive_clinical_content(body):
+            continue
+        valid_found = True
+    return valid_found
+
+
+def narrative_exclusion_evidence_available(
+    materials,
+    *,
+    narrative_sources: Sequence[str] = (
+        "discharge_record",
+        "daily_course_record",
+        "senior_course_record",
+        "first_course_record",
+    ),
+    event_sources: Sequence[str] = (),
+    require_discharge_record: bool = False,
+) -> bool:
+    """分层接口 ④b：出院/病程正文驱动的非事件 LLM 排除前提核验（严禁空表直接判 NA）。
+
+    仅在至少具备 1 份完整、合法、未截断且含实质临床正文的出院或病程文书
+    （require_discharge_record=True 时必须具备有效出院记录），且显式传入的 event_sources
+    均已完成健康/合法空表查询（非 table_missing/failed/truncated）时返回 True。
+    """
+    from .automatic_material_scope import (
+        bound_scope,
+        source_scope_query_healthy,
+        source_scope_query_readable_or_unconfirmed_empty,
+    )
+    from .luxian_0609.evidence_material import EvidenceMaterialTruncated, EvidenceMaterialUnavailable
+
+    if materials is None or not narrative_sources:
+        return False
+    for key in event_sources:
+        scope = bound_scope(key, materials)
+        if scope is not None and not source_scope_query_readable_or_unconfirmed_empty(scope):
+            return False
+
+    has_discharge_narrative = False
+    has_any_narrative = False
+    for key in narrative_sources:
+        if not materials.has_source(key):
+            continue
+        scope = bound_scope(key, materials)
+        if scope is not None and not source_scope_query_healthy(scope):
+            continue
+        try:
+            rows = materials.rows(key)
+        except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable):
+            continue
+        body_fields = (
+            ("record_content", "treatment_course", "discharge_condition", "admission_condition")
+            if key == "discharge_record"
+            else ("record_content", "content", "case_characteristic")
+        )
+        valid_rows = document_deficiency_evaluable_rows(
+            rows,
+            source_key=key,
+            materials=materials,
+            body_fields=body_fields,
+            require_document_id=False,
+        )
+        if valid_rows:
+            has_any_narrative = True
+            if key == "discharge_record":
+                has_discharge_narrative = True
+    if require_discharge_record:
+        return has_discharge_narrative
+    return has_any_narrative
+
+
+def course_candidates_sufficient(
+    materials,
+    keys: Sequence[str],
+    *,
+    allow_submit_time_fallback: bool = False,
+) -> bool:
+    """统一核验 PDF 登记提交样本 OR CDM 合法已验证覆盖下的病程候选是否完整可读、有效且有时间。"""
+    from .luxian_0609.basic_timeliness_facts import parse_authoritative_datetime
+    from .luxian_0609.evidence_material import EvidenceMaterialTruncated, EvidenceMaterialUnavailable
+    from .luxian_0609.positive_evidence_admission import usable_documents
+
+    if materials is None or not keys:
+        return False
+    if not source_coverage_proven(materials, *keys):
+        return False
+    time_fields = (
+        ("record_time", "record_datetime", "submit_time", "submit_datetime")
+        if allow_submit_time_fallback
+        else ("record_time", "record_datetime")
+    )
+    seen = False
+    for key in keys:
+        try:
+            rows = materials.rows(key)
+        except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
+            return False
+        if usable_documents(rows)[1]:
+            return False
+        for row in rows:
+            if (
+                row.get("validation_material_state") in _UNHEALTHY_ROW_MATERIAL_STATES
+                or not str(row.get("record_content") or "").strip()
+                or not any(parse_authoritative_datetime(row.get(f)) is not None for f in time_fields)
+            ):
+                return False
+            seen = True
+    return seen
 
 
 def pathology_sampling_candidates_read(materials, keys) -> bool:

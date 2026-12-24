@@ -410,7 +410,7 @@ async def test_long_negative_cannot_override_correct_main_or_freeze(monkeypatch,
     partial_negative = completion_for(case.projection(), "none")
     row = await formal_replay(monkeypatch, tmp_path, case=case, recordings=[{"completion": partial_negative}],
         arm=arm, mature=True, allow_incomplete=True, specialty_targets=["reference.test"])
-    # 用户口径（2026-11-08）：长否定不能覆盖主抽取，但未核实的主抽取也不能单独证明合规。
+    # 用户口径（2026-11-08 / R2 P0-01）：长否定不能覆盖主抽取，但未核实的主抽取也不能单独证明合规。
     assert row["saved"]["status"] == "data_gap"
     assert row["facts"][0]["semantic_state"] == "specialty_unverified"
     assert row["incomplete_specialty_rule_ids"] == [check.RULE_ID]

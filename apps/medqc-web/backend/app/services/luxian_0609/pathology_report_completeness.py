@@ -19,6 +19,13 @@ from typing import Any
 from weakref import WeakKeyDictionary
 
 from ..material_review import material_review_active
+from .clinical_fact_reuse_telemetry import (
+    record_actual_llm_calls,
+    record_consumed,
+    record_generated,
+    record_logical_request,
+    record_reuse_hit,
+)
 from .course_body_fact_extraction import _restore_whitespace_quote
 from .exam_report_identity import report_status_blocks_release
 from .llm_prompt_privacy import (
@@ -335,6 +342,9 @@ async def verify_pathology_reports_substance(
             )
             cached_states = session_cache.get(cache_key)
             if cached_states is not None and len(cached_states) == len(candidates):
+                record_logical_request("pathology_report_substance")
+                record_consumed("pathology_report_substance")
+                record_reuse_hit("pathology_report_substance")
                 return PathologyReportSubstanceResult(
                     {
                         id(row): state
@@ -505,6 +515,11 @@ async def verify_pathology_reports_substance(
             else {id(row): "uncertain_or_conflict" for row in batch_rows}
         )
 
+    record_logical_request("pathology_report_substance")
+    record_actual_llm_calls("pathology_report_substance", calls)
+    if all_resolved:
+        record_generated("pathology_report_substance")
+        record_consumed("pathology_report_substance")
     if all_resolved and session_cache is not None and cache_key is not None:
         session_cache[cache_key] = tuple(
             all_verdicts.get(id(row), "uncertain_or_conflict") for row in candidates
@@ -543,12 +558,103 @@ def _report_exists(
     return report_verdicts.get(id(row)) in _SUBSTANTIVE_VERDICTS
 
 
+_IN_PROGRESS_REPORT_STATUSES = frozenset({"待报告", "待审核", "审核中", "未完成"})
+_FINAL_RELEASED_REPORT_STATUSES = frozenset({"审核", "已审核", "已发布", "终审", "已终审", "正式", "已签发"})
+_IN_PROGRESS_SUBSTANCE_VERDICTS = frozenset({"not_yet_issued", "placeholder_or_in_process"})
+_REPORT_PENDING_OR_ADDON_TEXT = re.compile(
+    r"(?:待报告|待回报|结果待出|报告未出|尚未报告|未完成|待补充|暂未回报|尚未出具|待出报告|报告待出"
+    r"|待补|免疫组化待|分子检测待|基因检测待|待复核|审核中|待审核|待出结果|等待结果|待进一步)"
+)
+
+
+def _parse_iso_dt_or_date(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=None) if value.tzinfo else value
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day, 23, 59, 59)
+    text = _text(value)
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return parsed.replace(tzinfo=None) if parsed.tzinfo else parsed
+    except ValueError:
+        return None
+
+
+def _event_within_formal_report_cycle(
+    master: Sequence[Mapping[str, Any]],
+    report: Sequence[Mapping[str, Any]],
+    *,
+    evaluation_time: datetime | date | None = None,
+    report_verdicts: Mapping[int, str] | None = None,
+) -> bool:
+    """#09 B：判断已送检病理是否仍在正式病理报告周期内（S06 暂未到评价时点）。
+
+    严禁在无正式周期依据时自行编造统一天数：仅认两类正式依据——
+    1. 报告表已存在明确待出/审核中/未完成占位状态或 LLM 判定为 not_yet_issued / placeholder_or_in_process；
+    2. 病理申请/主表显式提供院方正式报告周期字段（expected_report_datetime 或 formal_turnaround_days/report_cycle_days）
+       且评价时点尚未超过该正式周期截止时刻。
+    """
+    for row in report:
+        report_status = _text(row.get("report_status"))
+        if report_status in _IN_PROGRESS_REPORT_STATUSES:
+            return True
+        segments = _report_text_segments(row)
+        has_pending_text = bool(
+            segments and any(_REPORT_PENDING_OR_ADDON_TEXT.search(text) for _, text in segments)
+        )
+        verdict = report_verdicts.get(id(row)) if report_verdicts is not None else None
+        if verdict == "not_yet_issued":
+            return True
+        if verdict == "placeholder_or_in_process":
+            # 已有明确终态审核/发布状态且正文无待报/补充检测待回字样时，实质为已审核但内容不完整
+            # （交由外层归为 pathology_report_content_unproven），而非“尚未到期（evaluation_window_not_mature）”。
+            if report_status not in _FINAL_RELEASED_REPORT_STATUSES or has_pending_text:
+                return True
+        if segments and (
+            all(_REPORT_PENDING_TEXT.search(text) for _, text in segments)
+            or (report_status not in _FINAL_RELEASED_REPORT_STATUSES and has_pending_text)
+        ):
+            return True
+
+    eval_dt = _parse_iso_dt_or_date(evaluation_time) if evaluation_time is not None else None
+    if eval_dt is None:
+        return False
+    from datetime import timedelta
+
+    for row in master:
+        expected_dt = _parse_iso_dt_or_date(
+            row.get("expected_report_datetime") or row.get("formal_report_deadline")
+        )
+        if expected_dt is not None and eval_dt <= expected_dt:
+            return True
+        raw_days = row.get("formal_turnaround_days") or row.get("report_cycle_days")
+        if raw_days is not None and str(raw_days).strip():
+            try:
+                cycle_days = float(raw_days)
+            except (TypeError, ValueError):
+                cycle_days = 0.0
+            if cycle_days > 0:
+                anchor = _parse_iso_dt_or_date(
+                    row.get("specimen_receive_datetime")
+                    or row.get("sampling_datetime")
+                    or row.get("apply_datetime")
+                    or row.get("order_time")
+                    or row.get("record_time")
+                )
+                if anchor is not None and eval_dt <= anchor + timedelta(days=cycle_days):
+                    return True
+    return False
+
+
 def _event_result(
     event: _Event,
     *,
     report_complete: bool,
     unlinked_report_present: bool,
     report_verdicts: Mapping[int, str] | None = None,
+    evaluation_time: datetime | date | None = None,
 ) -> tuple[str, str, bool, bool]:
     master = event.source_rows(PATHOLOGY_COMPLETENESS_SOURCES[0])
     report = event.source_rows(PATHOLOGY_COMPLETENESS_SOURCES[1])
@@ -563,6 +669,10 @@ def _event_result(
         return "data_gap", "pathology_execution_conflict", performed, report_present
     if report_present:
         return "compliant", "pathology_report_present", True, True
+    if _event_within_formal_report_cycle(
+        master, report, evaluation_time=evaluation_time, report_verdicts=report_verdicts,
+    ):
+        return "data_gap", "evaluation_window_not_mature", True, False
     if report:
         return "data_gap", "pathology_report_content_unproven", performed, False
     if states == {"excluded"}:
@@ -574,7 +684,7 @@ def _event_result(
     if unlinked_report_present:
         return "data_gap", "pathology_report_linkage_unresolved", True, False
     # COMPLETE 仅证明本次CDM检索没有截断，不能证明源系统没有报告。
-    # 保留已执行和本地未匹配事实，禁止据此认定医生漏写或临床不合规。
+    # 清晰区分“在正式周期内未出报告(evaluation_window_not_mature)”与“无周期依据/系统未同步(target_report_missing)”。
     return "data_gap", "target_report_missing", True, False
 
 
@@ -588,6 +698,7 @@ def evaluate_pathology_report_completeness(
     report_verdicts: Mapping[int, str] | None = None,
     prose_verdicts: Mapping[int, str] | None = None,
     document_refs: Callable[[str, Sequence[Mapping[str, Any]]], tuple[str, ...]],
+    evaluation_time: datetime | date | None = None,
 ) -> PathologyCompletenessOutcome:
     """输出四态及已裁决的逐事件事实，不允许后续展示层重判临床事实。"""
 
@@ -611,6 +722,7 @@ def evaluate_pathology_report_completeness(
             report_complete=complete[PATHOLOGY_COMPLETENESS_SOURCES[1]],
             unlinked_report_present=unlinked_report_present,
             report_verdicts=effective_verdicts,
+            evaluation_time=evaluation_time,
         )
         refs = tuple(dict.fromkeys(
             ref for source in PATHOLOGY_COMPLETENESS_SOURCES
@@ -634,6 +746,11 @@ def evaluate_pathology_report_completeness(
         status, reason = "data_gap", "source_empty"
     elif any(event["reason_code"] == "target_report_missing" for event in checked_events):
         status, reason = "data_gap", "target_report_missing"
+    elif any(event["reason_code"] == "evaluation_window_not_mature" for event in checked_events) and all(
+        event["status"] in {"compliant", "not_applicable"} or event["reason_code"] == "evaluation_window_not_mature"
+        for event in checked_events
+    ):
+        status, reason = "data_gap", "evaluation_window_not_mature"
     elif "data_gap" in statuses:
         status, reason = "data_gap", "pathology_report_completeness_unproven"
     elif "compliant" in statuses:

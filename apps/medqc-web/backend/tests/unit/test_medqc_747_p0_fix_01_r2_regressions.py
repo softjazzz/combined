@@ -621,11 +621,12 @@ async def test_r2_group_a_rule_12_01_01_single_side_reuse_and_distinct_error_cod
 @pytest.mark.parametrize(
     "doc,reg,expected",
     [
-        # Codex 复现：转院字段不得跳过正文恶化与放弃治疗硬拦截
-        ({"discharge_type": "转院", "record_content": "患者病情恶化，家属放弃治疗。"}, {}, "reject"),
-        ({"discharge_type": "转院", "record_content": "患者病情持续恶化，呼吸循环衰竭。"}, {}, "reject"),
-        ({"discharge_type": "自动出院", "record_content": "家属要求放弃抢救并办理离院。"}, {}, "reject"),
-        ({"condition_transform": "好转", "record_content": "患者要求自动出院。"}, {}, "reject"),
+        # MEDQC-611 口径：删除对“自动出院/转院/未愈/放弃治疗”及非明确死亡语境词的 LLM 前硬拒正则，
+        # 交由四规则共享的受控转归 LLM 语义核验（绝不走 fast_pass）；仅明确死亡仍硬拦截。
+        ({"discharge_type": "转院", "record_content": "患者病情恶化，家属放弃治疗。"}, {}, "needs_semantics"),
+        ({"discharge_type": "转院", "record_content": "患者病情持续恶化，呼吸循环衰竭。"}, {}, "needs_semantics"),
+        ({"discharge_type": "自动出院", "record_content": "家属要求放弃抢救并办理离院。"}, {}, "needs_semantics"),
+        ({"condition_transform": "好转", "record_content": "患者要求自动出院。"}, {}, "needs_semantics"),
         # 无硬冲突的普通转院与自动出院允许进入受控 LLM 语义核验（绝不走 fast_pass）
         ({"discharge_type": "转院", "record_content": "病情稳定，因后续放疗需转上级医院继续治疗。"}, {}, "needs_semantics"),
         ({"discharge_type": "自动出院", "record_content": "患者症状缓解，生命体征平稳，签字自动出院。"}, {}, "needs_semantics"),

@@ -182,6 +182,12 @@ def test_original_002_executor_to_publisher_keeps_fixed_result_and_one_projectio
         audit_context={"evidence_snapshot": session.snapshot, "evidence_materials": session.materials},
     )[0]
     assert result == {
+        # WP-E 七态业务投影向后兼容字段（底层 status/result_status/is_compliant 保持不变）
+        "business_dimension": "clinical",
+        "business_reason_summary": "合规",
+        "business_status": "compliant",
+        "business_status_code": "S01",
+        "business_status_label": "合规",
         "confidence": 1.0,
         "criterion_results": [],
         "customer_display_facts": {
@@ -203,6 +209,7 @@ def test_original_002_executor_to_publisher_keeps_fixed_result_and_one_projectio
             "source_document_id": "FC-1",
             "source_type": "first_course_record",
         }],
+        "data_gap_subcode": None,
         "evidence": "已根据受控证据完成判断。",
         "evidence_items": [],
         "findings": "已确认首次病程记录在入院后 8 小时内完成。",

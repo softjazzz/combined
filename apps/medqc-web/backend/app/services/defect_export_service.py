@@ -114,6 +114,7 @@ class DefectExportService:
         "location": "缺陷位置",
         "suggestion": "修改建议",
         "status": "处理状态",
+        "dedup_note": "联动防重扣说明",
         "created_at": "发现时间",
         "remediated_at": "整改时间",
         "approved_at": "审核时间",
@@ -252,6 +253,85 @@ class DefectExportService:
         stream.seek(0)
         return stream
 
+    def annotate_cross_rule_dedup(
+        self,
+        defects: List[Dict[str, Any]],
+        *,
+        standard: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        """按病历及医疗事件维度标注跨规则防重扣提示，保留关联规则透明轨迹而不误免扣。"""
+        from .scoring_service import (
+            resolve_event_level_deduplication,
+            resolve_item_dedup_note,
+        )
+
+        configured = (
+            {
+                str(item["rule_id"]).strip().upper(): item
+                for item in (standard.get("items") or [])
+                if isinstance(item, dict) and item.get("rule_id")
+            }
+            if isinstance(standard, dict)
+            else None
+        )
+        groups = (
+            {
+                str(grp["group_name"]): grp
+                for grp in (standard.get("groups") or [])
+                if isinstance(grp, dict) and grp.get("group_name")
+            }
+            if isinstance(standard, dict)
+            else None
+        )
+
+        by_record: Dict[str, List[Dict[str, Any]]] = {}
+        for row in defects:
+            rec_id = str(row.get("record_id") or "").strip()
+            by_record.setdefault(rec_id, []).append(row)
+
+        dedup_by_record: Dict[str, Dict[str, Any]] = {}
+        for rec_id, rec_rows in by_record.items():
+            normalized = [
+                {
+                    **row,
+                    "rule_id": row.get("rule_id") or row.get("rule_code") or "",
+                    "is_confirmed_issue": True,
+                }
+                for row in rec_rows
+            ]
+            first_inst = str(rec_rows[0].get("institute_id") or "").strip() if rec_rows else ""
+            first_dept = str(rec_rows[0].get("department") or "").strip() if rec_rows else ""
+            dedup_by_record[rec_id] = resolve_event_level_deduplication(
+                normalized,
+                configured=configured,
+                groups=groups,
+                institute_id=first_inst,
+                department_name=first_dept,
+            )
+
+        annotated: List[Dict[str, Any]] = []
+        for row in defects:
+            rec_id = str(row.get("record_id") or "").strip()
+            normalized_row = {
+                **row,
+                "rule_id": row.get("rule_id") or row.get("rule_code") or "",
+                "is_confirmed_issue": True,
+            }
+            suppression_note, evidence_note = resolve_item_dedup_note(
+                normalized_row, dedup_by_record.get(rec_id) or {}
+            )
+            copy_row = dict(row)
+            if copy_row.get("deduction_suppressed") is False:
+                copy_row["dedup_note"] = evidence_note or ""
+            elif suppression_note:
+                copy_row["dedup_note"] = suppression_note
+            elif evidence_note:
+                copy_row["dedup_note"] = evidence_note
+            elif not copy_row.get("dedup_note"):
+                copy_row["dedup_note"] = ""
+            annotated.append(copy_row)
+        return annotated
+
     async def export(
         self,
         format: str = "xlsx",
@@ -265,7 +345,8 @@ class DefectExportService:
         """
         filters = filters or {}
         defects = await self._fetch_defects(filters, max_rows)
-        translated_rows = [self._translate_row(d) for d in defects]
+        annotated = self.annotate_cross_rule_dedup(defects)
+        translated_rows = [self._translate_row(d) for d in annotated]
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
         if format == "csv":

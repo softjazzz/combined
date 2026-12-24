@@ -35,9 +35,9 @@ def _row(body, *, document_id="shell", time="2026-07-02 09:00:00"):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("body", [None, "", " \n\t", "医生签名:", "医师签名：", " 医生 签名 : \n"])
+@pytest.mark.parametrize("body", [None, "", " \n\t"])
 async def test_window_shell_is_specific_body_gap_with_exact_location(body):
-    result = await _run((_row(body), _row("病情稳定", document_id="outside", time="2026-07-01 09:00:00")), facts={body: LEGACY_MANUAL_COURSE_BODY_FACTS[body]} if isinstance(body, str) and body.strip() else {}, expected_calls=int(isinstance(body, str) and bool(body.strip())))
+    result = await _run((_row(body), _row("病情稳定", document_id="outside", time="2026-07-01 09:00:00")), facts={}, expected_calls=0)
     assert result["status"] == "data_gap"
     assert result["reason_code"] == "required_field_missing"
     assert result["customer_display_facts"]["missing_body_count"] == 1
@@ -47,6 +47,19 @@ async def test_window_shell_is_specific_body_gap_with_exact_location(body):
     assert result["data_gap_details"]["missing_fields"] == result["missing_fields"]
     assert [item["source_document_id"] for item in result["customer_evidence"]] == ["shell"]
     assert "source_document_refs" not in result["customer_display_facts"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", ["医生签名:", "医师签名：", " 医生 签名 : \n"])
+async def test_window_pure_signature_only_in_complete_window_is_non_compliant(body):
+    """MEDQC-611 第八节.4：完整 D-1/D0 窗口内仅有纯签名且无实质病程时判 non_compliant。"""
+    result = await _run(
+        (_row(body), _row("病情稳定", document_id="outside", time="2026-07-01 09:00:00")),
+        facts={body: LEGACY_MANUAL_COURSE_BODY_FACTS[body]},
+        expected_calls=1,
+    )
+    assert result["status"] == "non_compliant"
+    assert result["reason_code"] == "required_document_missing"
 
 
 @pytest.mark.asyncio

@@ -360,39 +360,92 @@ def _legacy_source_reason(decision, source_keys, materials, read_issue):
     return _UNPROVEN if any(not source_scope_can_judge_absence_defect(v) for v in required) else None
 
 
+_NON_TABLE_SCOPE_KEYS = frozenset({"evaluation_context.horizon"})
+
+
+def _table_scope_keys(source_keys) -> tuple[str, ...]:
+    return tuple(
+        dict.fromkeys(
+            key for key in (source_keys or ())
+            if isinstance(key, str) and key.strip() and key not in _NON_TABLE_SCOPE_KEYS
+        )
+    )
+
+
 def _material_source_reason(decision, observed, gap, observations, materials, source_keys):
     from .luxian_0609.decision_model import QcDirection
+    from .material_review import (
+        pathology_sampling_candidates_read,
+        sample_course_candidates_read,
+        source_coverage_proven,
+        window_course_records_minimally_sufficient,
+    )
 
     if decision.qc_direction is QcDirection.DEFECT:
         if decision.positive_document_refs:
             return None
+        target_keys = _table_scope_keys(source_keys)
         if decision.reason_code == "required_document_missing":
+            # 仅要求缺失的目标表具备真实覆盖证明（已有行的锚点表如 inpat_registration 不必证明空表缺失）。
+            empty_targets = tuple(
+                item.source_key
+                for item in (observations or ())
+                if item.source_key in target_keys and item.query_state.value == "empty"
+            )
+            checked_keys = empty_targets or target_keys
+            if checked_keys and source_coverage_proven(materials, *checked_keys):
+                return None
             return _UNPROVEN
         if not observed and not gap and decision.reason_code in _ABSENCE_REASONS:
-            # 已逐事件核对提交的检查/检验和病程。不得把完整候选再次按整表缺失拦回。
+            # 已逐事件核对提交样本、已验证 CDM 覆盖或窗内最小充分病程时，不得再次按整表缺失拦回。
             if decision.rule_id in {
                 "LX0609-06-01-02", "LX0609-06-01-04", "LX0609-06-01-05",
                 "LX0609-06-03-03", "LX0609-06-03-04",
             } and decision.reason_code == "requirement_violated" and decision.fact_refs:
-                from .material_review import sample_course_candidates_read
-                if sample_course_candidates_read(materials, (
+                course_keys = (
                     "first_course_record", "daily_course_record", "senior_course_record", "rescue_record",
-                )):
+                )
+                if (
+                    sample_course_candidates_read(materials, course_keys)
+                    or source_coverage_proven(materials, *course_keys)
+                    or window_course_records_minimally_sufficient(
+                        materials, course_keys, allow_submit_time_fallback=True,
+                    )
+                ):
                     return None
             if (
                 decision.rule_id == "LX0609-06-02-03"
                 and decision.reason_code == "requirement_violated"
                 and decision.fact_refs
             ):
-                from .material_review import sample_course_candidates_read
-                if sample_course_candidates_read(materials, ("daily_course_record", "senior_course_record")):
+                course_keys = ("daily_course_record", "senior_course_record")
+                if (
+                    sample_course_candidates_read(materials, course_keys)
+                    or source_coverage_proven(materials, *course_keys)
+                    or window_course_records_minimally_sufficient(
+                        materials, course_keys, allow_submit_time_fallback=True,
+                    )
+                ):
+                    return None
+            if (
+                decision.rule_id == "LX0609-05-01-03"
+                and decision.reason_code == "requirement_violated"
+                and decision.fact_refs
+            ):
+                course_keys = ("daily_course_record", "senior_course_record")
+                if (
+                    sample_course_candidates_read(materials, course_keys)
+                    or source_coverage_proven(materials, *course_keys)
+                    or window_course_records_minimally_sufficient(
+                        materials, course_keys, allow_submit_time_fallback=True,
+                    )
+                ):
                     return None
             if (
                 decision.rule_id == "LX0609-06-02-02"
                 and decision.reason_code == "requirement_violated"
                 and decision.fact_refs
             ):
-                from .material_review import pathology_sampling_candidates_read
                 try:
                     has_surgery = bool(
                         materials is not None
@@ -401,11 +454,16 @@ def _material_source_reason(decision, observed, gap, observations, materials, so
                     )
                 except Exception:
                     has_surgery = False
-                required_keys = (
-                    ("surgery_record",) if has_surgery else ("surgery_record", "daily_course_record")
-                )
+                if has_surgery:
+                    required_keys: tuple[str, ...] = ("surgery_record",)
+                elif materials is not None and materials.has_source("senior_course_record"):
+                    required_keys = ("surgery_record", "daily_course_record", "senior_course_record")
+                else:
+                    required_keys = ("surgery_record", "daily_course_record")
                 if pathology_sampling_candidates_read(materials, required_keys):
                     return None
+            if decision.fact_refs and target_keys and source_coverage_proven(materials, *target_keys):
+                return None
             return _UNPROVEN
     if observed or gap:
         return None
@@ -505,10 +563,6 @@ def _guard_not_applicable_decision(decision, *, snapshot, materials, source_keys
                 if sample_without_pathology_trigger() or is_verified_pathology_absence(
                     snapshot=snapshot, materials=materials,
                 ):
-                    return decision
-            if decision.rule_id == "LX0609-10-01-01" and "daily_course_record" in source_keys:
-                from .luxian_0609.extended_document.physician_handoff import sample_has_stable_daily_signatures
-                if sample_has_stable_daily_signatures(materials):
                     return decision
         from .luxian_0609.perioperative_trigger_absence import (
             is_verified_non_local_anesthesia_absent,

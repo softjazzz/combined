@@ -125,6 +125,205 @@ def _evidence_text(item: Mapping[str, Any]) -> str:
     return customer_evidence_summary(list(item.get("evidence") or []), facts=item.get("customer_display_facts"))
 
 
+def _item_seven_state(item: Mapping[str, Any]) -> dict[str, Any]:
+    from .luxian_0609.customer_renderer import project_seven_state_status
+
+    return project_seven_state_status(item)
+
+
+def _extract_result_included_rule_ids(
+    items: Sequence[Mapping[str, Any]],
+    result: Mapping[str, Any] | None = None,
+) -> list[str] | None:
+    if not isinstance(result, Mapping):
+        return None
+    collected: list[str] = []
+    seen: set[str] = set()
+    found_explicit = False
+    for key in (
+        "included_rule_ids",
+        "expected_rule_ids",
+        "result_rule_scope",
+        "job_rule_ids",
+        "selected_rule_ids",
+        "rule_ids",
+    ):
+        candidate = result.get(key)
+        if isinstance(candidate, (list, tuple, set, frozenset)) and candidate:
+            found_explicit = True
+            for entry in candidate:
+                rid = _text(entry).upper()
+                if rid and rid not in seen:
+                    seen.add(rid)
+                    collected.append(rid)
+            break
+    extra_missing: list[str] = []
+    for extra_key in ("missing_result_rule_ids", "missing_rule_ids", "failed_rule_ids"):
+        extra = result.get(extra_key)
+        if isinstance(extra, (list, tuple, set, frozenset)):
+            for entry in extra:
+                rid = _text(entry).upper()
+                if rid and rid not in seen:
+                    seen.add(rid)
+                    extra_missing.append(rid)
+    if found_explicit:
+        collected.extend(extra_missing)
+        return collected or None
+    if extra_missing:
+        for item in items:
+            rid = _text(item.get("rule_id") or item.get("rule_code")).upper()
+            if rid and rid not in seen:
+                seen.add(rid)
+                collected.append(rid)
+        collected.extend(extra_missing)
+        return collected or None
+    return None
+
+
+def _item_coverage_summary(
+    items: Sequence[Mapping[str, Any]],
+    result: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    from .scoring_service import evaluate_coverage_and_grade_protection
+
+    included_rule_ids = _extract_result_included_rule_ids(items, result)
+    local = evaluate_coverage_and_grade_protection(
+        items, included_rule_ids=included_rule_ids
+    )
+    if not isinstance(result, Mapping):
+        return local
+    # 若后端评分摘要已返回权威评级保护结论，导出必须以权威结论为准，绝不被本地重算覆盖
+    has_auth_withheld = type(result.get("grade_withheld")) is bool
+    auth_reasons = (
+        [str(r).strip() for r in result.get("grade_withheld_reasons") or [] if str(r).strip()]
+        if isinstance(result.get("grade_withheld_reasons"), list)
+        else None
+    )
+    auth_uneval_crit = (
+        [str(r).strip().upper() for r in result.get("unevaluated_critical_rule_ids") or [] if str(r).strip()]
+        if isinstance(result.get("unevaluated_critical_rule_ids"), list)
+        else None
+    )
+    merged = dict(local)
+    if isinstance(result.get("evaluable_numerator"), int):
+        merged["evaluable_numerator"] = result["evaluable_numerator"]
+    if isinstance(result.get("evaluable_denominator"), int):
+        merged["evaluable_denominator"] = result["evaluable_denominator"]
+    if isinstance(result.get("evaluable_coverage"), (int, float)):
+        merged["evaluable_coverage"] = float(result["evaluable_coverage"])
+    if isinstance(result.get("formal_included_count"), int):
+        merged["formal_included_count"] = result["formal_included_count"]
+    if isinstance(result.get("missing_result_count"), int):
+        merged["missing_result_count"] = result["missing_result_count"]
+    if isinstance(result.get("missing_result_rule_ids"), list):
+        merged["missing_result_rule_ids"] = [
+            _text(r).upper() for r in result["missing_result_rule_ids"] if _text(r)
+        ]
+    if isinstance(result.get("evaluation_scope_status"), str) and result["evaluation_scope_status"].strip():
+        merged["evaluation_scope_status"] = result["evaluation_scope_status"].strip()
+    if auth_uneval_crit is not None:
+        merged["unevaluated_critical_rule_ids"] = auth_uneval_crit
+    if auth_reasons is not None:
+        merged["grade_withheld_reasons"] = list(auth_reasons)
+        if auth_uneval_crit and "critical_rule_not_evaluated" not in merged["grade_withheld_reasons"]:
+            merged["grade_withheld_reasons"].append("critical_rule_not_evaluated")
+    if has_auth_withheld:
+        merged["grade_withheld"] = bool(
+            result.get("grade_withheld")
+            or (auth_uneval_crit and len(auth_uneval_crit) > 0)
+            or (auth_reasons and len(auth_reasons) > 0)
+        )
+    elif merged.get("unevaluated_critical_rule_ids"):
+        merged["grade_withheld"] = True
+        if "critical_rule_not_evaluated" not in merged["grade_withheld_reasons"]:
+            merged["grade_withheld_reasons"] = [
+                *merged["grade_withheld_reasons"],
+                "critical_rule_not_evaluated",
+            ]
+    if isinstance(result.get("coverage_summary"), str) and result["coverage_summary"].strip():
+        merged["coverage_summary"] = result["coverage_summary"].strip()
+    elif merged.get("unevaluated_critical_rule_ids") and "关键/否决规则未完成评价" not in merged["coverage_summary"]:
+        merged["coverage_summary"] = (
+            f"{merged['coverage_summary']}，{len(merged['unevaluated_critical_rule_ids'])}项关键/否决规则未完成评价"
+        )
+    if isinstance(result.get("evaluable_coverage_pct"), (int, float)):
+        merged["evaluable_coverage_pct"] = float(result["evaluable_coverage_pct"])
+    if isinstance(result.get("score_display"), str) and result["score_display"].strip():
+        merged["score_display"] = result["score_display"].strip()
+    if isinstance(result.get("grade_display"), str) and result["grade_display"].strip():
+        merged["grade_display"] = result["grade_display"].strip()
+    return merged
+
+
+def _item_event_dedup(
+    items: Sequence[Mapping[str, Any]],
+    result: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    from .scoring_service import resolve_event_level_deduplication
+
+    # 若后端评分结果已显式返回权威防重结论（如主责禁用时 suppressed_deductions=[]），
+    # 导出严格遵循权威结论，绝不本地误标“已由主责规则扣分”。
+    if isinstance(result, Mapping) and (
+        isinstance(result.get("suppressed_deductions"), list)
+        or isinstance(result.get("dedup_links"), Mapping)
+    ):
+        suppressed_events: dict[tuple[str, str], dict[str, Any]] = {}
+        unproven_events: dict[tuple[str, str], dict[str, Any]] = {}
+        for entry in result.get("suppressed_deductions") or []:
+            if not isinstance(entry, Mapping):
+                continue
+            rid = _text(entry.get("rule_id")).upper()
+            ekey = _text(entry.get("event_key"))
+            if rid:
+                suppressed_events[(rid, ekey)] = dict(entry)
+        if not suppressed_events and isinstance(result.get("dedup_links"), Mapping):
+            for rid, link in result["dedup_links"].items():
+                if not isinstance(link, Mapping):
+                    continue
+                norm_rid = _text(rid).upper()
+                ekey = _text(link.get("event_key"))
+                if norm_rid:
+                    suppressed_events[(norm_rid, ekey)] = dict(link)
+        if isinstance(result.get("dedup_evidence_notes"), Mapping):
+            for rid, info in result["dedup_evidence_notes"].items():
+                if not isinstance(info, Mapping):
+                    continue
+                norm_rid = _text(rid).upper()
+                ekey = _text(info.get("event_key"))
+                if norm_rid:
+                    unproven_events[(norm_rid, ekey)] = dict(info)
+        return {
+            "suppressed_events": suppressed_events,
+            "unproven_events": unproven_events,
+            "authoritative": True,
+        }
+
+    normalized = [
+        {
+            **dict(item),
+            "is_confirmed_issue": (
+                item.get("is_confirmed_issue")
+                if type(item.get("is_confirmed_issue")) is bool
+                else _text(item.get("status")).lower() == "non_compliant"
+            ),
+        }
+        for item in items
+        if isinstance(item, Mapping)
+    ]
+    return resolve_event_level_deduplication(normalized)
+
+
+def _dedup_note_for(item: Mapping[str, Any], event_dedup: Mapping[str, Any]) -> str:
+    from .scoring_service import resolve_item_dedup_note
+
+    suppression_note, evidence_note = resolve_item_dedup_note(item, event_dedup)
+    if suppression_note:
+        return suppression_note
+    if evidence_note:
+        return evidence_note
+    return ""
+
+
 def _status_counts(items: Sequence[Mapping[str, Any]]) -> Counter[str]:
     return Counter(_text(item.get("status")).lower() for item in items)
 
@@ -138,24 +337,52 @@ def export_single_record_result_html(
         raise ValueError("只有通过读取校验的已保存结果可以导出")
     items = [item for item in result.get("items") or [] if isinstance(item, Mapping)]
     counts = _status_counts(items)
+    coverage = _item_coverage_summary(items, result)
+    seven_counts = coverage["seven_state_counts"]
+    event_dedup = _item_event_dedup(items, result)
     groups: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
     for item in items:
         groups[_text(item.get("source_document")) or "其他质控点"].append(item)
 
     metrics = "".join(
-        f'<span class="metric"><strong>{_escape(label)} {counts.get(status, 0)}</strong></span>'
-        for status, label in (
-            ("non_compliant", "确定问题"),
-            ("data_gap", "资料待核实"),
-            ("uncertain", "待判断"),
-            ("compliant", "合规"),
+        f'<span class="metric"><strong>{_escape(label)} {value}</strong></span>'
+        for label, value in (
+            ("确定问题", seven_counts["S02"]),
+            ("数据不足", seven_counts["S04"]),
+            ("需人工复核", seven_counts["S05"]),
+            ("暂未到评价时点", seven_counts["S06"]),
+            ("技术异常", seven_counts["S07"]),
+            ("不适用", seven_counts["S03"]),
+            ("合规", seven_counts["S01"]),
         )
     )
+    score_badge = ""
+    if coverage["grade_withheld"]:
+        raw_score = result.get("score")
+        score_prefix = _text(coverage.get("score_display")) or (
+            f"暂计{raw_score:g}分｜暂未评级"
+            if isinstance(raw_score, (int, float))
+            else "暂未评级"
+        )
+        score_badge = (
+            f'<p class="coverage-banner" role="status"><b>{_escape(score_prefix)}</b>'
+            f' · {_escape(coverage["coverage_summary"])}</p>'
+        )
+    else:
+        auth_score_display = _text(coverage.get("score_display"))
+        score_badge = (
+            f'<p class="coverage-banner"><b>{_escape(auth_score_display)}</b> · {_escape(coverage["coverage_summary"])}</p>'
+            if auth_score_display
+            else f'<p class="coverage-banner"><b>{_escape(coverage["coverage_summary"])}</b></p>'
+        )
     sections: list[str] = []
     for source_document, group_items in groups.items():
         cards: list[str] = []
         for item in group_items:
             status = _text(item.get("status")).lower()
+            seven = _item_seven_state(item)
+            badge_text = seven["business_reason_summary"] or seven["business_status_label"]
+            dedup_note = _dedup_note_for(item, event_dedup)
             evidence = _evidence_text(item)
             facts = "".join(
                 f'<div><span>{_escape(label)}</span><strong>{_escape(value)}</strong></div>'
@@ -167,10 +394,11 @@ def export_single_record_result_html(
             )
             cards.append(
                 '<article class="result-card">'
-                f'<header><span class="status status-{_escape(status)}">{_escape(_status_label(status))}</span>'
+                f'<header><span class="status status-{_escape(status)}">{_escape(badge_text)}</span>'
                 f'<code>{_escape(item.get("rule_id"))}</code></header>'
                 f'<h3>{_escape(item.get("qc_point") or item.get("rule_name"))}</h3>'
                 f'<p class="conclusion">{_escape(item.get("conclusion") or item.get("detail")) or "—"}</p>'
+                + (f'<p class="dedup-note"><b>联动扣分说明：</b>{_escape(dedup_note)}</p>' if dedup_note else "")
                 + (f'<div class="facts">{facts}</div>' if facts else "")
                 + (f'<p><b>关键证据：</b>{_escape(evidence)}</p>' if evidence else "")
                 + (
@@ -223,6 +451,7 @@ def export_single_record_result_html(
     <div class="meta">{_escape(record.get("patient_name") or "患者信息待核实")} · {_escape(record.get("department") or "未分科室")} · 住院号 {_escape(record.get("visit_id") or "-")}</div>
     <div class="meta">规则版本 {_escape(result.get("rule_set_version") or "-")} · 导出时间 {_escape(generated_at)}</div>
     {execution_notice}
+    {score_badge}
     <div class="metrics">{metrics}</div>
   </div>
   {"".join(sections)}
@@ -293,7 +522,25 @@ def export_filtered_record_results_workbook(
 
     summary = workbook.create_sheet("病历汇总")
     summary.append(
-        ["患者", "住院号", "科室", "主管医师", "入院日期", "出院日期", "最新质控结果", "确定问题", "资料待核实", "待判断", "合规"]
+        [
+            "患者",
+            "住院号",
+            "科室",
+            "主管医师",
+            "入院日期",
+            "出院日期",
+            "最新质控结果",
+            "确定问题",
+            "数据不足",
+            "需人工复核",
+            "合规",
+            "不适用",
+            "暂未到评价时点",
+            "技术异常",
+            "可评价覆盖率",
+            "评级状态",
+            "覆盖与保护说明",
+        ]
     )
     issues = workbook.create_sheet("需处理明细")
     details = workbook.create_sheet("全部规则结果")
@@ -310,6 +557,9 @@ def export_filtered_record_results_workbook(
         "判定标准",
         "关键证据",
         "处理建议",
+        "七态分类",
+        "具体原因说明",
+        "联动扣分说明",
     ]
     issues.append(detail_headers)
     details.append(detail_headers)
@@ -322,6 +572,15 @@ def export_filtered_record_results_workbook(
         )
         result = results.get(identity, {"state": "not_found", "items": []})
         label, counts = _result_summary(result)
+        items = [item for item in result.get("items") or [] if isinstance(item, Mapping)]
+        coverage = _item_coverage_summary(items, result)
+        seven_counts = coverage["seven_state_counts"]
+        event_dedup = _item_event_dedup(items, result)
+        grade_state = (
+            "暂未评级"
+            if coverage["grade_withheld"]
+            else (_text(coverage.get("grade_display")) or _text(result.get("grade")) or "具备评级条件")
+        )
         summary.append(
             [
                 _excel_text(record.get("patient_name")),
@@ -331,15 +590,21 @@ def export_filtered_record_results_workbook(
                 _excel_text(record.get("admission_date")),
                 _excel_text(record.get("discharge_date")),
                 label,
-                counts.get("non_compliant", 0),
-                counts.get("data_gap", 0),
-                counts.get("uncertain", 0) + counts.get("evaluation_unknown", 0),
-                counts.get("compliant", 0),
+                seven_counts["S02"],
+                seven_counts["S04"],
+                seven_counts["S05"],
+                seven_counts["S01"],
+                seven_counts["S03"],
+                seven_counts["S06"],
+                seven_counts["S07"],
+                f'{coverage["evaluable_coverage_pct"]:.1f}%',
+                grade_state,
+                _excel_text(coverage["coverage_summary"]),
             ]
         )
-        for item in result.get("items") or []:
-            if not isinstance(item, Mapping):
-                continue
+        for item in items:
+            seven = _item_seven_state(item)
+            dedup_note = _dedup_note_for(item, event_dedup)
             row = [
                 _excel_text(record.get("patient_name")),
                 _excel_text(identity[2]),
@@ -347,12 +612,19 @@ def export_filtered_record_results_workbook(
                 _excel_text(item.get("rule_id")),
                 _excel_text(item.get("source_document")),
                 _excel_text(item.get("qc_point") or item.get("rule_name")),
-                _status_label(item.get("status")),
+                seven["business_status_label"],
                 _excel_text(item.get("conclusion") or item.get("detail")),
                 _excel_text(item.get("actual")),
                 _excel_text(item.get("standard")),
                 _excel_text(_evidence_text(item)),
                 _excel_text(item.get("suggestion")),
+                _excel_text(
+                    f'{seven["business_status_code"]} {seven["business_status_label"]}'
+                    if seven["business_status_code"]
+                    else seven["business_status_label"]
+                ),
+                _excel_text(seven["business_reason_summary"]),
+                _excel_text(dedup_note),
             ]
             append_complete_workbook_row(details, row)
             if _text(item.get("status")).lower() in _ATTENTION_STATUSES:

@@ -110,7 +110,8 @@ def at(hour, day=1):
     ("A01", ADM, "record_time", 12, OK), ("A02", ADM, "record_time", 24, OK),
     ("A03", ADM, "record_time", 25, BAD), ("A04", FIRST, "record_time", 7, OK),
     ("A05", FIRST, "record_time", 8, OK), ("A06", FIRST, "record_time", 9, BAD),
-    ("A07", FIRST, "submit_datetime", 9, GAP), ("A08", FIRST, None, 0, GAP),
+    # WP-A 方案 B（MEDQC-611）：文书完成类规则缺失 record_time 时采用有效 submit_datetime 对称判定合规与超时。
+    ("A07", FIRST, "submit_datetime", 9, BAD), ("A08", FIRST, None, 0, GAP),
     ("A09", FIRST, "record_time", -1, GAP),
 ])
 async def test_time(case, rule, field, hour, expected):
@@ -407,8 +408,9 @@ async def test_eight_rules_one_snapshot_and_persisted_role_views(monkeypatch, tm
         control = await exercise(ids, combined_material(), SemanticDouble("C05"), **kwargs)
         assert signature(control) == signature(actual)
     states = {k: (r["status"], r["reason_code"]) for k, r in actual.items()}
+    # WP-A 方案 B（MEDQC-611）：首次病程缺失 record_time 时采用有效 submit_datetime（9h > 8h）判不合规。
     assert {k: s for k, (s, _) in states.items()} == {
-        ADM: BAD, FIRST: GAP, CT: OK, COURSE: OK, HAS: OK, TIME: BAD, EFFECT: ERR, APPROVE: OK,
+        ADM: BAD, FIRST: BAD, CT: OK, COURSE: OK, HAS: OK, TIME: BAD, EFFECT: ERR, APPROVE: OK,
     }, states
     job = "qc-synthetic-eight"
     items = [{**r, **ref.as_dict(), "record_id": ref.visit_id}
@@ -432,7 +434,7 @@ async def test_eight_rules_one_snapshot_and_persisted_role_views(monkeypatch, tm
             read = store.qc_sichuan.get_workspace_batch_job_record_result
             record = (await read(**args))["data"]
             assert record == (await read(**args))["data"]
-            assert record["confirmed_issue_count"] == 2
+            assert record["confirmed_issue_count"] == 3
             saved = {item["rule_id"]: item["status"] for item in record["items"]}
             assert saved == {k: s for k, (s, _) in states.items() if s != ERR and (not restricted or s == BAD)}
             if restricted:

@@ -34,6 +34,17 @@
               >{{ stat.label }} {{ stat.count }}</span
             >
           </div>
+          <div
+            v-if="!confirmedResultsOnly && coverageInfo && (viewItems.length > 0 || coverageInfo.source === 'backend')"
+            class="result-coverage-banner"
+            :class="{ 'is-withheld': coverageInfo.gradeWithheld }"
+            data-testid="single-record-coverage-banner"
+          >
+            <strong v-if="coverageInfo.gradeWithheld || coverageInfo.source === 'backend'">{{
+              coverageInfo.scoreDisplay
+            }}</strong>
+            <span>{{ coverageInfo.coverageSummary }}</span>
+          </div>
           <div class="result-conclusion__foot">
             <span
               class="toolbar-count-chip"
@@ -241,6 +252,18 @@
                   ><template v-else>{{ segment.text }}</template></template
                 >
               </span>
+              <span
+                v-if="item.dedupNote"
+                class="result-dedup-badge"
+                data-testid="single-record-dedup-note"
+                >{{ item.dedupNote }}</span
+              >
+              <span
+                v-else-if="item.dedupEvidenceNote"
+                class="result-dedup-badge is-unproven"
+                data-testid="single-record-dedup-evidence-note"
+                >{{ item.dedupEvidenceNote }}</span
+              >
             </span>
             <span
               v-if="copyMatchHeadline(item)"
@@ -654,6 +677,10 @@
 
 <script setup lang="ts">
 import { message } from 'ant-design-vue'
+import {
+  evaluateCaseCoverageSummary,
+  type AuthoritativeCaseCoverage,
+} from '@/domain/customer-qc/sevenStateProjection'
 import { QC_RESULT_STATUS_LABELS } from '../utils/qcResultStatusLabels'
 import {
   ArrowRight,
@@ -713,6 +740,8 @@ const props = withDefaults(
     items: SingleRecordQcResultItem[]
     copyDocumentTitle?: (evidence: SingleRecordQcEvidence) => string
     executionCounts?: SingleRecordExecutionCounts
+    coverageSummary?: AuthoritativeCaseCoverage | null
+    criticalRuleIds?: string[]
     selectedKey?: string
     presentationMode?: 'flat' | 'grouped'
     loading?: boolean
@@ -805,10 +834,10 @@ const dataGapLabels: Record<string, string> = {
   availability: '来源状态',
 }
 
-// 这些字段保留在服务端结果中供追踪和调试，但不直接暴露给客户。
+// 内部英文原因码不直接暴露给医生，但具体缺项字段与缺失来源需清晰展示。
 const hiddenCustomerFactKeys = new Set(['missing_fields', 'target_document'])
 const examLabInternalFactKeys = new Set(['failure_kind', 'checked_sources'])
-const hiddenDataGapKeys = new Set(['reason_code', 'missing_fields'])
+const hiddenDataGapKeys = new Set(['reason_code'])
 
 const COPY_SOURCE_LABELS: Record<string, string> = {
   daily_course_record: '日常病程记录',
@@ -1148,7 +1177,10 @@ const DetailBlock = defineComponent({
 })
 
 const { confirmedResultsOnly, showAuthorizedIncompleteCounts } = useQcResultVisibility()
-const allViewItems = computed(() => buildSingleRecordQcResultItems(props.items))
+const authoritativeDedup = computed(() => props.coverageSummary || null)
+const allViewItems = computed(() =>
+  buildSingleRecordQcResultItems(props.items, authoritativeDedup.value),
+)
 const viewItems = computed(() =>
   confirmedResultsOnly.value
     ? allViewItems.value.filter((item) => item.status === 'non_compliant')
@@ -1172,7 +1204,9 @@ async function copySingleDebugResult(item: SingleRecordQcResultViewItem) {
 }
 
 const isGroupedPresentation = computed(() => props.presentationMode === 'grouped')
-const presentation = computed(() => buildSingleRecordQcPresentation(props.items))
+const presentation = computed(() =>
+  buildSingleRecordQcPresentation(props.items, authoritativeDedup.value),
+)
 const hasRestrictedUnavailableState = computed(() => {
   if (!confirmedResultsOnly.value || viewItems.value.length > 0) return false
   return (
@@ -1212,6 +1246,20 @@ const conclusionHeadline = computed(() => {
   if (!unique.length) return '本次质控发现确定问题'
   return `集中在${unique.slice(0, 2).join('、')}${unique.length > 2 ? '等' : ''}`
 })
+const coverageInfo = computed(() => {
+  const hasBackendSummary = Boolean(props.coverageSummary)
+  if (!props.items.length && !hasBackendSummary) return null
+  const inferredExpected =
+    props.executionCounts?.expected ?? props.executionCounts?.enabled ?? undefined
+  const options: AuthoritativeCaseCoverage = {
+    ...(inferredExpected && inferredExpected > 0
+      ? { expected_rule_count: inferredExpected }
+      : {}),
+    ...(props.coverageSummary || {}),
+    ...(props.criticalRuleIds?.length ? { critical_rule_ids: props.criticalRuleIds } : {}),
+  }
+  return evaluateCaseCoverageSummary(props.items, options)
+})
 const conclusionStats = computed(() => {
   if (confirmedResultsOnly.value) return []
   const counts = presentation.value.counts
@@ -1219,10 +1267,16 @@ const conclusionStats = computed(() => {
     { key: 'data_gap', label: QC_RESULT_STATUS_LABELS.data_gap, count: counts.dataGap, tone: 'warning' },
     { key: 'uncertain', label: QC_RESULT_STATUS_LABELS.uncertain, count: counts.uncertain, tone: 'info' },
     {
+      key: 'evaluation_pending',
+      label: QC_RESULT_STATUS_LABELS.evaluation_pending,
+      count: counts.evaluationPending,
+      tone: 'info',
+    },
+    {
       key: 'technical_error',
       label: QC_RESULT_STATUS_LABELS.technical_error,
       count: counts.technicalError,
-      tone: 'warning',
+      tone: 'danger',
     },
     { key: 'compliant', label: '合规', count: counts.compliant, tone: 'success' },
     { key: 'not_applicable', label: '不适用', count: counts.notApplicable, tone: '' },
@@ -1252,6 +1306,24 @@ const reportTabs = computed(() =>
       label: QC_RESULT_STATUS_LABELS.uncertain,
       count: presentation.value.counts.uncertain,
     },
+    ...(presentation.value.counts.evaluationPending > 0
+      ? [
+          {
+            key: 'evaluation_pending' as const,
+            label: QC_RESULT_STATUS_LABELS.evaluation_pending,
+            count: presentation.value.counts.evaluationPending,
+          },
+        ]
+      : []),
+    ...(presentation.value.counts.technicalError > 0
+      ? [
+          {
+            key: 'technical_error' as const,
+            label: QC_RESULT_STATUS_LABELS.technical_error,
+            count: presentation.value.counts.technicalError,
+          },
+        ]
+      : []),
     { key: 'compliant' as const, label: '合规', count: presentation.value.counts.compliant },
     {
       key: 'not_applicable' as const,
@@ -1715,6 +1787,44 @@ watch(
   gap: 5px;
   min-width: 0;
   padding: 4px 12px 8px;
+}
+
+.result-coverage-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 5px 9px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.04);
+  font-size: 12px;
+  line-height: 1.45;
+  color: #475569;
+}
+
+.result-coverage-banner.is-withheld {
+  border: 1px solid rgba(217, 119, 6, 0.28);
+  background: rgba(254, 243, 199, 0.55);
+  color: #92400e;
+}
+
+.result-coverage-banner strong {
+  font-weight: 700;
+}
+
+.result-dedup-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-top: 5px;
+  padding: 2px 8px;
+  border: 1px solid rgba(37, 99, 235, 0.22);
+  border-radius: 999px;
+  background: rgba(239, 246, 255, 0.9);
+  color: #1d4ed8;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
 }
 .result-tab {
   display: inline-flex;

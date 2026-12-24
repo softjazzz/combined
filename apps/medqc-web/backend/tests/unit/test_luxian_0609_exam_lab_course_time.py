@@ -95,25 +95,69 @@ def test_submit_only_within_24h_is_still_provably_in_window_when_result_is_carri
     assert _outcome(projection, _fact(projection, _ref(projection, "a"))).status == "compliant"
 
 
-# ---- 仅提交时间兜底且超过 24 小时：资料不足，不判超时 ----
+# ---- 仅提交时间兜底且超过 24 小时：方案 B 对称判超时，修订覆盖风险保持资料不足 ----
 
 
 def test_submit_only_beyond_24h_is_data_gap_not_non_compliant():
+    # MEDQC-611-R2 P0-02（用户方案 B）：无独立完成时间且已排除修订覆盖风险时，
+    # submit_datetime > 24h 对称判 non_compliant；存在修订覆盖风险时保持 data_gap。
     projection = _projection([_course("a", submit="2025-08-14 11:01:29")])
     result = _outcome(projection, _fact(projection, _ref(projection, "a")))
-    assert (result.status, result.reason_code) == ("data_gap", "course_record_time_unproven")
+    assert (result.status, result.reason_code) == ("non_compliant", "exam_lab_text_fact")
+
+    revised_row = {**_course("a", submit="2025-08-14 11:01:29"), "is_revised": True}
+    revised_projection = _projection([revised_row])
+    revised_result = _outcome(
+        revised_projection, _fact(revised_projection, _ref(revised_projection, "a"))
+    )
+    assert (revised_result.status, revised_result.reason_code) == (
+        "data_gap",
+        "course_record_time_unproven",
+    )
 
 
 def test_submit_only_late_document_with_real_late_record_time_document_stays_data_gap():
+    # MEDQC-611-R2 P0-02（用户方案 B）：无修订覆盖风险时，两份均确认超过 24h 且无窗内及时记录 -> non_compliant；
+    # 若 submit_datetime 文书存在修订覆盖风险，则不得被另一份超时文书代替判超时 -> 保持 data_gap。
+    from dataclasses import replace
+
     projection = _projection(
         [
             _course("a", submit="2025-08-20 10:00:00"),
             _course("b", record="2025-08-21 10:00:00", submit="2025-08-21 10:05:00"),
         ]
     )
-    result = _outcome(projection, _fact(projection, _ref(projection, "a"), _ref(projection, "b")))
-    # 提交时间文书可能其实写于窗口内，不能让真实迟到的另一份文书代替它判超时。
-    assert result.status == "data_gap"
+    ref_a, ref_b = _ref(projection, "a"), _ref(projection, "b")
+    # 将第二份超时病程的时间显式纳入投影，确保直接验证两份超时响应共存时的对称裁决逻辑。
+    projection_both = replace(
+        projection,
+        course_times={**projection.course_times, ref_b: datetime(2025, 8, 21, 10, 0, 0)},
+        course_record_times={**projection.course_record_times, ref_b: datetime(2025, 8, 21, 10, 0, 0)},
+        course_submit_times={**projection.course_submit_times, ref_b: datetime(2025, 8, 21, 10, 5, 0)},
+        course_texts={**(projection.course_texts or {}), ref_b: RESTATE},
+    )
+    result = _outcome(projection_both, _fact(projection, ref_a, ref_b))
+    assert (result.status, result.reason_code) == ("non_compliant", "exam_lab_text_fact")
+
+    revised_projection = _projection(
+        [
+            {**_course("a", submit="2025-08-20 10:00:00"), "is_revised": True},
+            _course("b", record="2025-08-21 10:00:00", submit="2025-08-21 10:05:00"),
+        ]
+    )
+    rev_a, rev_b = _ref(revised_projection, "a"), _ref(revised_projection, "b")
+    revised_both = replace(
+        revised_projection,
+        course_times={**revised_projection.course_times, rev_b: datetime(2025, 8, 21, 10, 0, 0)},
+        course_record_times={**revised_projection.course_record_times, rev_b: datetime(2025, 8, 21, 10, 0, 0)},
+        course_submit_times={**revised_projection.course_submit_times, rev_b: datetime(2025, 8, 21, 10, 5, 0)},
+        course_texts={**(revised_projection.course_texts or {}), rev_b: RESTATE},
+    )
+    revised_result = _outcome(revised_both, _fact(revised_projection, rev_a, rev_b))
+    assert (revised_result.status, revised_result.reason_code) == (
+        "data_gap",
+        "course_record_time_unproven",
+    )
 
 
 def test_submit_only_late_document_unrelated_to_event_does_not_become_a_record():
@@ -253,9 +297,18 @@ def test_absent_claim_is_withheld_when_an_excluded_document_restates_the_result(
 
 
 def test_absent_claim_is_withheld_for_restating_document_with_only_unprovable_submit_time():
+    # MEDQC-611-R2 P0-02（用户方案 B）：已排除修订覆盖风险且明确 >24h 提交的文书对称判 non_compliant；
+    # 存在修订覆盖风险的 submit_only 复述文书仍阻断 absent，保持 data_gap。
     projection = _projection([_course("a", submit="2025-08-20 10:00:00")])
     result = _outcome(projection, _fact(projection, state="absent"))
-    assert (result.status, result.reason_code) == ("data_gap", "course_record_time_unproven")
+    assert (result.status, result.reason_code) == ("non_compliant", "exam_lab_text_fact")
+
+    revised_projection = _projection([{**_course("a", submit="2025-08-20 10:00:00"), "is_revised": True}])
+    revised_result = _outcome(revised_projection, _fact(revised_projection, state="absent"))
+    assert (revised_result.status, revised_result.reason_code) == (
+        "data_gap",
+        "course_record_time_unproven",
+    )
 
 
 def test_independent_unrecorded_branch_is_preserved_when_no_candidate_text_restates_result():
