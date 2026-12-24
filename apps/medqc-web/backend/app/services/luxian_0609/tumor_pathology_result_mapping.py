@@ -18,6 +18,12 @@ TUMOR_PATHOLOGY_CUSTOMER_RULE_IDS = frozenset(
 _PATHOLOGY_SOURCES = frozenset({"pathology_exam_master", "pathology_exam_report"})
 _TARGET_SOURCES = ("surgery_record", "daily_course_record")
 _LX019_TARGET_SOURCES = (*_TARGET_SOURCES, "senior_course_record")
+_LX019_ALLOWED_CHECKED_TARGET_COMBINATIONS = (
+    ("surgery_record",),
+    ("surgery_record", "senior_course_record"),
+    ("surgery_record", "daily_course_record"),
+    _LX019_TARGET_SOURCES,
+)
 _DATETIME = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
 _DOCUMENT_REF = re.compile(r"[a-f0-9]{64}")
 _COMPLETENESS_STATUSES = frozenset({"compliant", "non_compliant", "not_applicable", "data_gap"})
@@ -237,17 +243,12 @@ def _safe_019(raw: Mapping[str, Any]) -> dict[str, Any] | None:
     if raw.get("verification_kind") == "pathology_report_field_gap":
         return _safe_013(raw)
     raw_checked = raw.get("checked_target_sources")
-    checked = _safe_checked_sources(
-        raw_checked,
-        expected=(
-            _LX019_TARGET_SOURCES
-            if isinstance(raw_checked, list) and len(raw_checked) == 3
-            # 有手术记录时 019 只核对手术记录。
-            else ("surgery_record",)
-            if isinstance(raw_checked, list) and len(raw_checked) == 1
-            else _TARGET_SOURCES
-        ),
-    )
+    checked: list[dict[str, str]] | None = None
+    if isinstance(raw_checked, list):
+        for expected in _LX019_ALLOWED_CHECKED_TARGET_COMBINATIONS:
+            checked = _safe_checked_sources(raw_checked, expected=expected)
+            if checked is not None:
+                break
     if raw.get("verification_kind") == "pathology_sampling_documentation_check":
         triggers = _safe_sources(
             raw.get("pathology_trigger_sources"),

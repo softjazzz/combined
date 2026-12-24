@@ -818,6 +818,7 @@ def _safe_068(raw: Mapping[str, Any]) -> dict[str, Any] | None:
                 "checked_source",
                 "approval_present",
                 "approval_path",
+                "approval_time_basis",
                 "window_course_count",
             }
             | _LEGACY_INTERNAL_KEYS
@@ -832,6 +833,7 @@ def _safe_068(raw: Mapping[str, Any]) -> dict[str, Any] | None:
     ):
         return None
     if verification_kind == "senior_discharge_approval_present":
+        time_basis = raw.get("approval_time_basis")
         if (
             failure_kind is not None
             or raw.get("checked_source")
@@ -839,6 +841,18 @@ def _safe_068(raw: Mapping[str, Any]) -> dict[str, Any] | None:
             or approval_present is not True
             or raw.get("approval_path")
             not in {"automatic_discharge", "senior_approval"}
+            or (
+                "approval_time_basis" in raw
+                and (
+                    type(time_basis) is not str
+                    or time_basis not in {"business_time", "submit_time_proxy"}
+                    or (
+                        time_basis == "submit_time_proxy"
+                        and raw["checked_source"] == "daily_course_record"
+                        and raw["approval_path"] != "automatic_discharge"
+                    )
+                )
+            )
         ):
             return None
         kind_key = "verification_kind"
@@ -850,6 +864,7 @@ def _safe_068(raw: Mapping[str, Any]) -> dict[str, Any] | None:
             != "daily_course_record,senior_course_record"
             or approval_present is not False
             or "approval_path" in raw
+            or "approval_time_basis" in raw
             or (
                 "window_course_count" in raw
                 and (type(raw["window_course_count"]) is not int or raw["window_course_count"] <= 0)
@@ -869,6 +884,8 @@ def _safe_068(raw: Mapping[str, Any]) -> dict[str, Any] | None:
     }
     if "approval_path" in raw:
         facts["approval_path"] = raw["approval_path"]
+    if "approval_time_basis" in raw and kind == "senior_discharge_approval_present":
+        facts["approval_time_basis"] = raw["approval_time_basis"]
     if "window_course_count" in raw and kind == "senior_discharge_approval_missing":
         facts["window_course_count"] = raw["window_course_count"]
     elif "window_course_count" in raw:
@@ -1078,12 +1095,28 @@ def validate_published_discharge_facts(
             if not _published_ordered_window(raw) or type(raw.get("approval_present")) is not bool:
                 return None
             if raw.get("verification_kind") == "senior_discharge_approval_present":
-                if (keys != base | {"verification_kind", "approval_path"}
+                time_basis = raw.get("approval_time_basis")
+                if (keys not in (
+                        base | {"verification_kind", "approval_path"},
+                        base | {"verification_kind", "approval_path", "approval_time_basis"},
+                    )
                         or type(raw.get("checked_source")) is not str
                         or raw["checked_source"] not in {"daily_course_record", "senior_course_record"}
                         or raw["approval_present"] is not True
                         or type(raw.get("approval_path")) is not str
-                        or raw["approval_path"] not in {"automatic_discharge", "senior_approval"}):
+                        or raw["approval_path"] not in {"automatic_discharge", "senior_approval"}
+                        or (
+                            "approval_time_basis" in raw
+                            and (
+                                type(time_basis) is not str
+                                or time_basis not in {"business_time", "submit_time_proxy"}
+                                or (
+                                    time_basis == "submit_time_proxy"
+                                    and raw["checked_source"] == "daily_course_record"
+                                    and raw["approval_path"] != "automatic_discharge"
+                                )
+                            )
+                        )):
                     return None
             elif raw.get("failure_kind") == "senior_discharge_approval_missing":
                 count = raw.get("window_course_count")

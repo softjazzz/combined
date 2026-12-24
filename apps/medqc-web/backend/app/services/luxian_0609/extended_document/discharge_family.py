@@ -99,7 +99,7 @@ from .shared import (
     _row_time,
     expected_068_window_dates,
     has_substantive_course_body_068,
-    resolve_predischarge_course_business_time_068,
+    resolve_predischarge_course_evaluation_time_068,
 )
 
 DISCHARGE_PENDING_DEFINITION_RULE_IDS = ("LX0609-08-01-03",)
@@ -2011,7 +2011,7 @@ async def execute_discharge_family(
                 )
                 continue
             source_error = discharge_horizon_error or registration_error or discharge_error
-            approval_match: tuple[str, str, Mapping[str, Any]] | None = None
+            approval_match: tuple[str, str, Mapping[str, Any], str] | None = None
             selected_course_document_ids = ()
             passage_facts: dict[str, Any] = {}
             render_display = False
@@ -2048,14 +2048,16 @@ async def execute_discharge_family(
                 extra_selected_course_document_ids: tuple[tuple[str, str], ...] = ()
                 if llm_client is not None:
                     semantic_candidates = tuple(
-                        (source_key, row, row_time, text)
+                        (source_key, row, row_time, time_basis, text)
                         for source_key, rows in (
                             ("daily_course_record", daily_rows),
                             ("senior_course_record", senior_rows),
                         )
                         for row in rows
-                        for row_time in (
-                            resolve_predischarge_course_business_time_068(source_key, row),
+                        for row_time, time_basis in (
+                            resolve_predischarge_course_evaluation_time_068(
+                                source_key, row
+                            ),
                         )
                         if (
                             row_time is None
@@ -2078,7 +2080,7 @@ async def execute_discharge_family(
                                             row.get("document_title") or row.get("title")
                                         ),
                                     )
-                                    for index, (source_key, row, _time, text) in enumerate(
+                                    for index, (source_key, row, _time, _time_basis, text) in enumerate(
                                         semantic_candidates, start=1
                                     )
                                 ),
@@ -2093,20 +2095,20 @@ async def execute_discharge_family(
                                 for assertion in discharge_approval_extraction.assertions
                             }
                             extracted_candidates = tuple(
-                                (source_key, row, row_time, assertion)
-                                for index, (source_key, row, row_time, _text) in enumerate(
+                                (source_key, row, row_time, time_basis, assertion)
+                                for index, (source_key, row, row_time, time_basis, _text) in enumerate(
                                     semantic_candidates, start=1
                                 )
                                 if (assertion := assertions_by_id.get(f"doc_{index:02d}")) is not None
                             )
                             in_window_assertions = tuple(
                                 assertion
-                                for _, _, row_time, assertion in extracted_candidates
+                                for _, _, row_time, _, assertion in extracted_candidates
                                 if row_time is not None
                             )
                             passage_spans = tuple(
                                 (source_key, version, *assertion.source_span)
-                                for source_key, row, _, assertion in extracted_candidates
+                                for source_key, row, _, _, assertion in extracted_candidates
                                 if assertion.source_span
                                 and (
                                     version := _clean(
@@ -2120,8 +2122,8 @@ async def execute_discharge_family(
                                 passage_facts["_approval_passages"] = passage_spans
                             # 1. 普通上级同意或单文书已集齐三项独立证据且未撤回的自动出院（P0-1 纵深防御）
                             approvals = [
-                                (row_time, source_key, row, assertion.opinion)
-                                for source_key, row, row_time, assertion in extracted_candidates
+                                (row_time, time_basis, source_key, row, assertion.opinion)
+                                for source_key, row, row_time, time_basis, assertion in extracted_candidates
                                 if row_time is not None
                                 and (
                                     (
@@ -2143,8 +2145,8 @@ async def execute_discharge_family(
                             #    automatic_discharge_event_id 与 active 状态（无撤回/冲突/未决）。
                             #    严禁仅凭同窗口直接拼接不同或未确认归属的自动出院事件。
                             auto_window_candidates = [
-                                (row_time, source_key, row, assertion)
-                                for source_key, row, row_time, assertion in extracted_candidates
+                                (row_time, time_basis, source_key, row, assertion)
+                                for source_key, row, row_time, time_basis, assertion in extracted_candidates
                                 if row_time is not None
                                 and assertion.discharge_context == "automatic"
                                 and assertion.automatic_discharge_evidence is not None
@@ -2154,7 +2156,7 @@ async def execute_discharge_family(
                             if not approvals and auto_window_candidates:
                                 revoked_event_ids = {
                                     a.automatic_discharge_event_id
-                                    for _, _, _, a in extracted_candidates
+                                    for _, _, _, _, a in extracted_candidates
                                     if a.automatic_discharge_event_id
                                     and (
                                         a.automatic_discharge_event_status == "revoked"
@@ -2163,16 +2165,16 @@ async def execute_discharge_family(
                                 }
                                 uncertain_event_ids = {
                                     a.automatic_discharge_event_id
-                                    for _, _, _, a in extracted_candidates
+                                    for _, _, _, _, a in extracted_candidates
                                     if a.automatic_discharge_event_id
                                     and (
                                         a.automatic_discharge_event_status == "uncertain"
                                         or a.opinion == "conflicting"
                                     )
                                 }
-                                active_by_event: dict[str, list[tuple[Any, str, Mapping[str, Any], Any]]] = {}
+                                active_by_event: dict[str, list[tuple[Any, str, str, Mapping[str, Any], Any]]] = {}
                                 for cand in auto_window_candidates:
-                                    _, _, _, a = cand
+                                    _, _, _, _, a = cand
                                     eid = a.automatic_discharge_event_id
                                     if (
                                         eid
@@ -2185,17 +2187,17 @@ async def execute_discharge_family(
                                 for grp in active_by_event.values():
                                     has_consult = any(
                                         a.automatic_discharge_evidence.senior_consulted_passage_id
-                                        for _, _, _, a in grp
+                                        for _, _, _, _, a in grp
                                         if a.automatic_discharge_evidence is not None
                                     )
                                     has_risk = any(
                                         a.automatic_discharge_evidence.risk_informed_or_dissuaded_passage_id
-                                        for _, _, _, a in grp
+                                        for _, _, _, _, a in grp
                                         if a.automatic_discharge_evidence is not None
                                     )
                                     has_signed = any(
                                         a.automatic_discharge_evidence.form_signed_passage_id
-                                        for _, _, _, a in grp
+                                        for _, _, _, _, a in grp
                                         if a.automatic_discharge_evidence is not None
                                     )
                                     if has_consult and has_risk and has_signed:
@@ -2203,12 +2205,26 @@ async def execute_discharge_family(
                                         break
                                 if matched_event_group is not None:
                                     latest_auto = max(matched_event_group, key=lambda item: item[0])
+                                    group_time_basis = (
+                                        "submit_time_proxy"
+                                        if any(
+                                            item[1] == "submit_time_proxy"
+                                            for item in matched_event_group
+                                        )
+                                        else "business_time"
+                                    )
                                     approvals.append(
-                                        (latest_auto[0], latest_auto[1], latest_auto[2], "automatic_discharge")
+                                        (
+                                            latest_auto[0],
+                                            group_time_basis,
+                                            latest_auto[2],
+                                            latest_auto[3],
+                                            "automatic_discharge",
+                                        )
                                     )
                                     extra_selected_course_document_ids = tuple(
                                         (sk, doc_id)
-                                        for _, sk, r, _ in matched_event_group
+                                        for _, _, sk, r, _ in matched_event_group
                                         if (doc_id := _clean(r.get("document_id") or r.get("id")))
                                     )
                                 else:
@@ -2216,34 +2232,34 @@ async def execute_discharge_family(
                                     # 不得错误拼接为合规，亦不得仅凭未确认关联误判不合规，保守停在 data_gap(association_failed)。
                                     non_revoked_auto = [
                                         cand for cand in auto_window_candidates
-                                        if cand[3].automatic_discharge_event_status != "revoked"
+                                        if cand[4].automatic_discharge_event_status != "revoked"
                                         and (
-                                            not cand[3].automatic_discharge_event_id
-                                            or cand[3].automatic_discharge_event_id not in revoked_event_ids
+                                            not cand[4].automatic_discharge_event_id
+                                            or cand[4].automatic_discharge_event_id not in revoked_event_ids
                                         )
                                     ]
                                     union_consult = any(
                                         a.automatic_discharge_evidence.senior_consulted_passage_id
-                                        for _, _, _, a in non_revoked_auto
+                                        for _, _, _, _, a in non_revoked_auto
                                         if a.automatic_discharge_evidence is not None
                                     )
                                     union_risk = any(
                                         a.automatic_discharge_evidence.risk_informed_or_dissuaded_passage_id
-                                        for _, _, _, a in non_revoked_auto
+                                        for _, _, _, _, a in non_revoked_auto
                                         if a.automatic_discharge_evidence is not None
                                     )
                                     union_signed = any(
                                         a.automatic_discharge_evidence.form_signed_passage_id
-                                        for _, _, _, a in non_revoked_auto
+                                        for _, _, _, _, a in non_revoked_auto
                                         if a.automatic_discharge_evidence is not None
                                     )
                                     has_uncertain_status = any(
                                         a.automatic_discharge_event_status == "uncertain"
-                                        for _, _, _, a in auto_window_candidates
+                                        for _, _, _, _, a in auto_window_candidates
                                     )
                                     has_missing_event_link = any(
                                         not a.automatic_discharge_event_id
-                                        for _, _, _, a in non_revoked_auto
+                                        for _, _, _, _, a in non_revoked_auto
                                     )
                                     if has_uncertain_status or (
                                         len(non_revoked_auto) >= 2
@@ -2256,28 +2272,31 @@ async def execute_discharge_family(
 
                             semantic_match = None
                             if approvals:
-                                latest, source, approved_row, opinion = max(approvals, key=lambda item: item[0])
+                                latest, approval_time_basis, source, approved_row, opinion = max(
+                                    approvals,
+                                    key=lambda item: (item[0], item[1] == "business_time"),
+                                )
                                 conflict = any(
                                     (
                                         assertion.opinion == "conflicting"
                                         or (assertion.role == "senior" and assertion.opinion == "denied")
                                     )
                                     and (row_time is None or row_time >= latest)
-                                    for _, _, row_time, assertion in extracted_candidates
+                                    for _, _, row_time, _, assertion in extracted_candidates
                                 )
                                 if conflict:
                                     final_state, reason_code = "data_gap", "association_failed"
                                     approval_resolution_blocked = True
                                 else:
                                     path = "automatic_discharge" if opinion == "automatic_discharge" else "senior_approval"
-                                    semantic_match = (source, path, approved_row)
+                                    semantic_match = (source, path, approved_row, approval_time_basis)
                             elif cross_doc_auto_unconfirmed or any(a.opinion == "conflicting" for a in in_window_assertions):
                                 final_state, reason_code = "data_gap", "association_failed"
                                 approval_resolution_blocked = True
 
                             semantic_undated = tuple(
                                 (source_key, row)
-                                for source_key, row, row_time, assertion in extracted_candidates
+                                for source_key, row, row_time, _, assertion in extracted_candidates
                                 if row_time is None
                                 and (
                                     (
@@ -2352,7 +2371,7 @@ async def execute_discharge_family(
                             ("senior_course_record", senior_rows),
                         )
                         for row in rows
-                        if (rt := resolve_predischarge_course_business_time_068(source_key, row))
+                        if (rt := resolve_predischarge_course_evaluation_time_068(source_key, row)[0])
                         is not None
                         and rt.date() in valid_dates
                     )
@@ -2369,7 +2388,7 @@ async def execute_discharge_family(
                             ("senior_course_record", senior_rows),
                         )
                         for row in rows
-                        if resolve_predischarge_course_business_time_068(source_key, row) is None
+                        if resolve_predischarge_course_evaluation_time_068(source_key, row)[0] is None
                         and _has_course_body(row)
                         and has_substantive_course_body_068(row)
                     )
@@ -2437,7 +2456,7 @@ async def execute_discharge_family(
                                         ("senior_course_record", senior_rows),
                                     )
                                     for row in rows
-                                    if (rt := resolve_predischarge_course_business_time_068(source_key, row))
+                                    if (rt := resolve_predischarge_course_evaluation_time_068(source_key, row)[0])
                                     is not None
                                     and rt.date() in valid_dates
                                     and (
@@ -2481,7 +2500,7 @@ async def execute_discharge_family(
                                         ("senior_course_record", senior_rows),
                                     )
                                     for row in rows
-                                    if (rt := resolve_predischarge_course_business_time_068(source_key, row))
+                                    if (rt := resolve_predischarge_course_evaluation_time_068(source_key, row)[0])
                                     is not None
                                     and rt.date() in valid_dates
                                     and (
@@ -2524,7 +2543,7 @@ async def execute_discharge_family(
                                     ("senior_course_record", senior_rows),
                                 )
                                 for row in rows
-                                if (rt := resolve_predischarge_course_business_time_068(source_key, row))
+                                if (rt := resolve_predischarge_course_evaluation_time_068(source_key, row)[0])
                                 is not None
                                 and rt.date() in valid_dates
                                 and (
@@ -2534,6 +2553,28 @@ async def execute_discharge_family(
                                 )
                             )
                             render_display = True
+                    elif undated_substantive_rows:
+                        final_state, reason_code = "data_gap", "authoritative_time_missing"
+                        selected_course_document_ids = tuple(
+                            (source_key, document_id)
+                            for source_key, row in undated_substantive_rows
+                            if (
+                                document_id := _clean(
+                                    row.get("document_id") or row.get("id")
+                                )
+                            )
+                        )
+                        display.append(
+                            (
+                                rule_id,
+                                {
+                                    "failure_kind": "senior_discharge_approval_time_missing",
+                                    "discharge_date": discharge_date_iso,
+                                    "checked_dates": checked_window,
+                                    "missing_time_count": len(undated_substantive_rows),
+                                },
+                            )
+                        )
                     else:
                         final_state, reason_code = "data_gap", "source_empty"
                         display.append(
@@ -2551,6 +2592,8 @@ async def execute_discharge_family(
                     approval_facts: dict[str, Any] = {}
                     if approval_match is not None:
                         approval_facts["approval_path"] = approval_match[1]
+                        if approval_match[3] == "submit_time_proxy":
+                            approval_facts["approval_time_basis"] = "submit_time_proxy"
                         document_id = _clean(
                             approval_match[2].get("document_id")
                             or approval_match[2].get("id")
