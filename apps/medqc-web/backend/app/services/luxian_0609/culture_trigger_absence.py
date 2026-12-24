@@ -1219,14 +1219,22 @@ async def resolve_culture_trigger_absence(
 def collect_culture_affirmative_refs(
     snapshot: Luxian0609EvidenceSnapshot | None,
     materials: Luxian0609EvidenceMaterialStore | None,
+    *,
+    rule_id: str | None = None,
 ) -> tuple[str, ...]:
-    """收集当前快照内合法的非空住院中后期病程/出院记录引用，供零培养不适用回执绑定。"""
+    """收集当前规则允许来源内合法的非空住院中后期病程/出院记录引用，供零培养不适用回执绑定。"""
     if snapshot is None or materials is None or materials.snapshot_hash != snapshot.snapshot_hash:
         return ()
+    allowed: frozenset[str] | None = None
+    if rule_id:
+        from . import source_registry
+        allowed = source_registry.allowed_source_keys(rule_id)
     obs_by_key = {item.source_key: item for item in snapshot.observations}
     doc_ref_set = frozenset(snapshot.document_refs)
     collected: list[str] = []
     for table_name, fields in _MID_LATE_NARRATIVE_TABLES:
+        if allowed is not None and table_name not in allowed:
+            continue
         obs = obs_by_key.get(table_name)
         if (
             obs is None

@@ -817,8 +817,16 @@ async def test_h03_03_01_05_verified_consultation_absence_and_empty_table_reject
             snapshot=session_absent.snapshot,
             evidence_materials=session_absent.materials,
         )
+        final_absent = finalize_luxian_0609_reduced_customer_result(
+            decision=reduced,
+            raw_customer_display_facts=dict(exec_res.customer_display_facts).get(consult_rec.RULE_ID),
+            evidence_snapshot=session_absent.snapshot,
+            evidence_materials=session_absent.materials,
+        )
     assert reduced.final_state.value == "not_applicable"
     assert reduced.reason_code == "trigger_absent_complete"
+    assert final_absent["status"] == "not_applicable"
+    assert final_absent["reason_code"] == "trigger_absent_complete"
 
     # 2) 空表反例：零会诊表 + 全空病程/出院记录 -> 严禁空表裸判不适用，必须保持 data_gap
     rows_all_empty = {

@@ -308,13 +308,18 @@ def has_complete_cdm_disposition_evidence(
     row: Mapping[str, Any],
     materials: Any,
 ) -> bool:
-    """H03 C09 修复：CDM 自动模式下确认单篇 consultation_record 身份可靠、正文完整未截断，
-    且会诊意见之后无被遗漏的本科室具体处置正文（不再被 PDF 专属 submitted_sample_has_sources 误拦）。
+    """H03 / H01 多文书允许型边界：
+    CDM 自动模式下仅当单篇 consultation_record 身份可靠、正文完整未截断、无遗漏中间处置正文，
+    且允许承载会诊落实记录的后续病程来源（daily_course_record、senior_course_record）均具备
+    可靠覆盖证明（source_coverage_proven）时，方允许对“完全未见书面处置（missing_feedback）”
+    直接判违规；未证明后续病程覆盖完整时严禁误判医生未写（显性裸写套话 generic_feedback 仍由
+    generic_feedback_refs 独立拦截）。
     """
     from .. import case_material_snapshot as material
     from ..material_review import (
         material_review_active,
         single_document_deficiency_evaluable,
+        source_coverage_proven,
         submitted_sample_has_sources,
     )
 
@@ -322,6 +327,8 @@ def has_complete_cdm_disposition_evidence(
         return False
     state = material.current()
     if not isinstance(state, Mapping) or "automatic_material" not in state:
+        return False
+    if not source_coverage_proven(materials, "daily_course_record", "senior_course_record"):
         return False
     if not single_document_deficiency_evaluable(
         row,

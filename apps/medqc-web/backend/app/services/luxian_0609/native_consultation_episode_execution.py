@@ -5124,6 +5124,7 @@ def _decision(
     snapshot: Luxian0609EvidenceSnapshot,
     fact_refs: Sequence[str] = (),
     positive_document_refs: Sequence[str] = (),
+    affirmative_applicability: bool = False,
 ) -> RuleDecision:
     # 正式决策中，候选未能完整投递是资料不足，并非证据相互冲突。
     # 兼容入口的旧状态仍保留，typed 路径按本规则允许的资料不足合同交付。
@@ -5144,6 +5145,7 @@ def _decision(
         fact_refs=tuple(dict.fromkeys(str(reference) for reference in fact_refs if reference)),
         evaluator_version=_EVALUATOR_VERSION,
         positive_document_refs=tuple(positive_document_refs),
+        affirmative_applicability=bool(affirmative_applicability),
     )
 
 
@@ -5166,6 +5168,7 @@ def _finish(
     decision_rule_ids: frozenset[str] = frozenset(),
     fact_refs_by_rule: Mapping[str, Sequence[str]] | None = None,
     positive_document_refs_by_rule: Mapping[str, Sequence[str]] | None = None,
+    affirmative_applicability_by_rule: Mapping[str, bool] | None = None,
 ) -> NativeConsultationEpisodeExecutionResult:
     decisions = tuple(
         _decision(
@@ -5175,6 +5178,9 @@ def _finish(
             snapshot=evidence_snapshot,
             fact_refs=(fact_refs_by_rule or {}).get(rule_id, ()),
             positive_document_refs=(positive_document_refs_by_rule or {}).get(rule_id, ()),
+            affirmative_applicability=bool(
+                (affirmative_applicability_by_rule or {}).get(rule_id, False)
+            ),
         )
         for rule_id in selected
         if rule_id in decision_rule_ids and evidence_snapshot is not None
@@ -6966,7 +6972,9 @@ async def _execute_disposition_rule(
         order_records: list[dict[str, str]] = []
         followup_documents: list[dict[str, str]] = []
         reconstructed_course_docs: list[dict[str, str]] = []
+        discharge_narrative_docs: list[dict[str, str]] = []
         has_near_discharge = False
+        affirmative_absence_na = False
 
         if not documents and not document_issue:
             # H03：consultation_record 为空时的分支处理：
@@ -6993,7 +7001,6 @@ async def _execute_disposition_rule(
             effective_consult_orders = tuple(
                 row for row in nd_orders if is_effective_consultation_order(row)
             )
-            discharge_narrative_docs: list[dict[str, str]] = []
             for src_key in ("senior_course_record", "daily_course_record", "discharge_record"):
                 try:
                     src_rows = _read_rows(
@@ -7317,7 +7324,7 @@ async def _execute_disposition_rule(
                             entry["order_checked"] = True
                         published_doc_issues.append(entry)
         if DISPOSITION_RECORD_RULE_ID in typed and outcome.status == "not_applicable" and not outcome.fact_refs:
-            # 全部文书已核验为非适用，保留实际文书；零行只保留来源观察。
+            # 全部文书已核验为非适用，保留实际文书；零行时若已通过无会诊正向排除则绑定已核验病程/出院文书引用。
             if documents:
                 try:
                     refs = material_refs_for_internal_refs(
@@ -7326,6 +7333,26 @@ async def _execute_disposition_rule(
                     outcome = replace(outcome, fact_refs=refs)
                 except ValueError:
                     outcome = replace(outcome, status="technical_error", reason="snapshot_mismatch", fact_refs=())
+            elif (
+                evidence_snapshot is not None
+                and evidence_materials is not None
+                and is_verified_consultation_absence(
+                    snapshot=evidence_snapshot, materials=evidence_materials
+                )
+            ):
+                allowed_doc_refs = frozenset(evidence_snapshot.document_refs)
+                grounded_absence_refs = tuple(
+                    dict.fromkeys(
+                        ref
+                        for item in (*discharge_narrative_docs, *reconstructed_course_docs)
+                        if (ref := _clean(item.get("material_ref"))) and ref in allowed_doc_refs
+                    )
+                )[:16]
+                if grounded_absence_refs:
+                    outcome = replace(outcome, fact_refs=grounded_absence_refs)
+                    affirmative_absence_na = True
+                else:
+                    outcome = replace(outcome, status="data_gap", reason="source_empty", fact_refs=())
             else:
                 refs = tuple(item.snapshot_ref.removeprefix("sha256:")
                              for item in evidence_snapshot.observations if item.source_key == _SOURCE_KEY) if evidence_snapshot is not None else ()
@@ -7369,6 +7396,9 @@ async def _execute_disposition_rule(
         decision_rule_ids=frozenset(typed.intersection({DISPOSITION_RECORD_RULE_ID})),
         fact_refs_by_rule={DISPOSITION_RECORD_RULE_ID: outcome.fact_refs},
         positive_document_refs_by_rule={DISPOSITION_RECORD_RULE_ID: positive_document_refs},
+        affirmative_applicability_by_rule=(
+            {DISPOSITION_RECORD_RULE_ID: True} if affirmative_absence_na else None
+        ),
         calls=outcome.llm_call_count, prompt_tokens=outcome.prompt_tokens,
         completion_tokens=outcome.completion_tokens, total_tokens=outcome.total_tokens, api_time=outcome.api_time)
     # 只有已证实的文书缺陷才构造缺陷计数。读取失败时直接保留本次错误。

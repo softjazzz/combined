@@ -15,8 +15,8 @@ from app.services.luxian_0609.source_rule_mapping import (
 
 
 EXPECTED_REGISTRY_VERSION = "lx0609-source-registry-v39-primary-documents"
-# 物理查询版本未变。合并补充 06-02-02 上级查房取材来源、06-01-04/05 与 06-03-03/04 出院记录兜底来源、围术期/病理正向临床经过支撑来源（MEDQC-611-BUSINESS-FIX-01），以及 CT/MRI 06-01-01~05 方案 B 正向无检查核验病程/入出院来源（MEDQC-CTMRI-FIX-01）。
-EXPECTED_MAPPING_DIGEST = "83cdf74fff881f41b6c4ddd0e0e0c9b1d2cf235b14e5f571880cf6529859368d"
+# 物理查询版本未变。合并补充 06-02-02 上级查房取材来源、06-01-04/05 与 06-03-03/04 出院记录兜底来源、围术期/病理正向临床经过支撑来源（MEDQC-611-BUSINESS-FIX-01），CT/MRI 06-01-01~05 方案 B 核验来源（MEDQC-CTMRI-FIX-01），以及 06-03-02 零培养方案 B 正向核验出院/病程来源（MEDQC-460-ALTERNATIVE-EVIDENCE-FIX-01）。
+EXPECTED_MAPPING_DIGEST = "d86cab851b80cd3d7ccda228f9eb963c9c33af4d224c828e95a402daf06eec02"
 
 
 def test_mapping_binds_source_registry_version_and_digest() -> None:
@@ -50,6 +50,9 @@ def test_observed_material_supports_course_and_discharge_exclusions() -> None:
         entries["discharge_record"].decision_support_rules
     )
     assert "LX0609-06-01-03" in entries["daily_course_record"].decision_support_rules
+    assert "LX0609-06-03-02" in entries["discharge_record"].decision_support_rules
+    assert "LX0609-06-03-02" in entries["daily_course_record"].decision_support_rules
+    assert "LX0609-06-03-02" in entries["senior_course_record"].decision_support_rules
     assert {
         "LX0609-06-01-01",
         "LX0609-06-01-02",

@@ -3880,7 +3880,7 @@ async def execute_luxian_0609_native_exam_lab_rules(
                 ):
                     eval_reason = "trigger_absent_complete"
                     eval_refs = eval_refs or collect_culture_affirmative_refs(
-                        evidence_snapshot, evidence_materials
+                        evidence_snapshot, evidence_materials, rule_id=rule_id
                     )
                 if (
                     rule_id == "LX0609-06-01-03"
@@ -3921,6 +3921,11 @@ async def execute_luxian_0609_native_exam_lab_rules(
                     eval_reason,
                     eval_refs,
                     display_facts=evaluation.display_facts,
+                    affirmative_override=bool(
+                        rule_id == "LX0609-06-03-02"
+                        and culture_verified
+                        and eval_status == "not_applicable"
+                    ),
                 )
                 typed_processed.add(rule_id)
             if CT_CONSISTENCY_RULE in typed_requested:
@@ -4043,13 +4048,14 @@ async def execute_luxian_0609_native_exam_lab_rules(
                     api_time += culture_abs.api_time
                     if culture_abs.confirmed_absent:
                         aff_refs = collect_culture_affirmative_refs(
-                            evidence_snapshot, evidence_materials
+                            evidence_snapshot, evidence_materials, rule_id=rule_id
                         )
                         emit_typed(
                             rule_id,
                             "not_applicable",
                             "trigger_absent_complete",
                             aff_refs,
+                            affirmative_override=True,
                         )
                         typed_processed.add(rule_id)
                         continue
