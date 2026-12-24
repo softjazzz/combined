@@ -80,6 +80,8 @@ class Fact:
     order_prior_days: int = 0
     order_prior_first_time: datetime | None = None
     order_prior_last_time: datetime | None = None
+    order_prior_statuses: tuple[str, ...] = ()
+    order_prior_executed_count: int = 0
     order_is_continuation: bool = False
     order_id: str = ""
     # 结构化计划字段

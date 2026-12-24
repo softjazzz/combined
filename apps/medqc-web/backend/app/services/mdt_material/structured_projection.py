@@ -445,10 +445,6 @@ _CONSULT_AUTHOR_RECORD_RE = re.compile(
     rf"(?:会诊)?(?:[\u4e00-\u9fff]{{0,6}}?(?:副主任医师|主任医师|主治医师|住院医师|医师))?"
     rf"[\]】]?\s*会诊(?:后指示|记录|查房|意见|建议)?(?=\s*[:：]|$)"
 )
-# 院端常见正式会诊记录内含的“请<科室>会诊协助诊治...会诊意见：”抬头，仅当同文书确含正式会诊意见标题时才采信。
-_CONSULT_SAME_DOC_INVITE_DEPT_RE = re.compile(
-    rf"(?:故|遂|急|先|现|特)?请({_CONSULT_DEPT_ATOM})会诊(?:协助诊治|协诊)?"
-)
 # 院端模板“请<科室><医师姓名><职称>会诊查房/会诊意见[:：]”属实际已执行的会诊记录抬头（必须具备具体医师职称与冒号），
 # 而纯“请呼吸内科会诊”或正文内“拟请呼吸内科会诊”不满足该结构，绝不被误认为实际会诊科室。
 _CONSULT_EXECUTED_ROUND_RE = re.compile(
@@ -461,7 +457,7 @@ _CONSULT_SIGNATURE_DEPT_RE = re.compile(
     rf"(?:^|\n)\s*(?:会诊(?:医师|医生|签名)\s*[:：]\s*[\u4e00-\u9fff]{{0,6}}\s*)?"
     rf"({_CONSULT_DEPT_ATOM})\s*(?:[\u4e00-\u9fff]{{0,6}}(?:副主任医师|主任医师|主治医师|住院医师|医师))?\s*$"
 )
-_CONSULT_OPINION_BODY_SPLIT_RE = re.compile(r"(?:^|[\n。；;！!\s])会诊意见\s*[:：]")
+_CONSULT_OPINION_BODY_SPLIT_RE = re.compile(r"(?:^|[\n。；;！!\s])会诊(?:意见|建议)\s*[:：]")
 _CONSULT_DEPT_ALIASES = {
     "呼吸科": "呼吸内科",
     "呼吸与危重症医学科": "呼吸内科",
@@ -504,18 +500,13 @@ def _extract_header_consult_depts(doc: dict) -> list[str]:
     header_slice = header_slice[:360].strip()
 
     # 2. 扫描抬头中的明确标签行、实际会诊记录/查房抬头，以及文末独立签署行。
+    #    严禁从邀请/申请文字（如“拟请/故请某科会诊”）推导实际回复科室。
     for text in (header_slice, title):
         if not text:
             continue
         for pat in (_CONSULT_LABEL_FIELD_RE, _CONSULT_AUTHOR_RECORD_RE, _CONSULT_EXECUTED_ROUND_RE):
             for m in pat.finditer(text):
                 _add(m.group(1))
-
-    # 2.1 若同一份会诊文书确实包含正式会诊意见/指示标题，且抬头仍未命中科室，允许读取其抬头区“请<科室>会诊协助诊治”中的受邀科室；
-    #     无正式会诊意见标题的纯申请单绝不采信，避免把申请科/拟请他科误标为已回复科室。
-    if not found and _CONSULT_OFFICIAL_HEADING_RE.search(content):
-        for m in _CONSULT_SAME_DOC_INVITE_DEPT_RE.finditer(header_slice):
-            _add(m.group(1))
 
     # 3. 若全文末尾存在独立签署行（仅末行 <= 60 字），纳入核验。
     tail_line = content.strip().rsplit("\n", 1)[-1].strip() if "\n" in content.strip() else ""
@@ -627,10 +618,11 @@ def extract_official_consult_opinion(content: str, *, scrub_fn=None) -> str:
     body = re.sub(r"\s+", " ", body).strip("；;，, ")
     if scrub_fn:
         body = scrub_fn(body).strip()
+    body_check = body.rstrip("。.;；，, ")
     if (
-        len(body) < 4
-        or _CONSULT_REQUEST_RE.fullmatch(body)
-        or _CONSULT_PLACEHOLDER_REPLY_RE.fullmatch(body)
+        len(body_check) < 4
+        or _CONSULT_REQUEST_RE.fullmatch(body_check)
+        or _CONSULT_PLACEHOLDER_REPLY_RE.fullmatch(body_check)
     ):
         return ""
     return body

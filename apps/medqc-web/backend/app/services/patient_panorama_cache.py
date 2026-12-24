@@ -24,6 +24,11 @@ _DEFAULT_CACHE_DIR = Path(__file__).resolve().parents[2] / "data" / "panorama-ca
 _VALID_KEY_CHARS = frozenset("0123456789abcdef")
 
 
+def _resolve_default_cache_dir() -> Path:
+    override = os.getenv("MEDQC_PANORAMA_CACHE_DIR", "").strip()
+    return Path(override) if override else _DEFAULT_CACHE_DIR
+
+
 def build_panorama_cache_key(
     *,
     schema_version: str,
@@ -63,7 +68,7 @@ class PatientPanoramaCache:
         max_memory_items: int = 256,
         max_disk_items: int = 500,
     ) -> None:
-        self._cache_dir = Path(cache_dir) if cache_dir is not None else _DEFAULT_CACHE_DIR
+        self._cache_dir = Path(cache_dir) if cache_dir is not None else _resolve_default_cache_dir()
         self._max_memory_items = max(1, int(max_memory_items))
         self._max_disk_items = max(0, int(max_disk_items))
         self._lock = threading.RLock()

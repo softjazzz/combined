@@ -282,6 +282,7 @@ def changes(
                 order_key = normalize_order_key(row, pre_name)
                 if order_key:
                     is_active_long_term = False
+                    has_exec_evidence = False
                     if table == "inpat_drug_order":
                         repeat_raw = first(row, "repeat_indicator", "order_type", "order_class", "long_term_flag")
                         stop_dt = parse_time(row.get("stop_datetime") or row.get("end_datetime"))
@@ -291,7 +292,18 @@ def changes(
                             and stop_dt < start
                         )
                         is_active_long_term = ("长期" in repeat_raw or repeat_raw == "1") and not is_visible_stopped
-                    prior_orders.setdefault((table, order_key), []).append((event.time, is_active_long_term))
+                        carried_dt = parse_time(row.get("carried_datetime"))
+                        carried_ok = bool(
+                            carried_dt is not None
+                            and event.time <= carried_dt
+                            and (end is None or (carried_dt < end if replay else carried_dt <= end))
+                        )
+                        has_exec_evidence = carried_ok or (
+                            carried_dt is None and pre_status in {"执行", "已执行", "在执行", "执行中"}
+                        )
+                    prior_orders.setdefault((table, order_key), []).append(
+                        (event.time, is_active_long_term, pre_status, has_exec_evidence)
+                    )
             if event.time < start <= event.visible:
                 late += 1
             continue
@@ -331,6 +343,8 @@ def changes(
         order_prior_days = 0
         order_prior_first_time: datetime | None = None
         order_prior_last_time: datetime | None = None
+        order_prior_statuses: tuple[str, ...] = ()
+        order_prior_executed_count = 0
         order_is_continuation = False
         order_id_val = ""
         local_text = ""
@@ -350,20 +364,17 @@ def changes(
             order_key = normalize_order_key(row, display_name)
             prev_entries = prior_orders.get((table, order_key), ()) if order_key else ()
             if prev_entries:
-                prev_times = [dt for dt, _ in prev_entries]
+                prev_times = [dt for dt, _, _, _ in prev_entries]
                 order_prior_count = len(prev_times)
                 order_prior_days = len({dt.date() for dt in prev_times})
                 order_prior_first_time = min(prev_times)
                 order_prior_last_time = max(prev_times)
-                # 持续用药续配仅适用于药品医嘱；非药品医嘱（检查/检验/护理复查）绝不标为持续续配。
+                order_prior_statuses = tuple(dict.fromkeys(st for _, _, st, _ in prev_entries if st))
+                order_prior_executed_count = sum(1 for _, _, _, ex in prev_entries if ex)
+                # 仅当窗口前存在明确未停用的结构化长期医嘱时才标注持续续开；
+                # 严禁仅凭时间间隔、同名或开立次数推断连续续配。
                 if table == "inpat_drug_order":
-                    has_active_lt = any(flag for _, flag in prev_entries)
-                    gap_since_last = event.time - order_prior_last_time
-                    order_is_continuation = (
-                        has_active_lt
-                        or gap_since_last <= timedelta(hours=48)
-                        or (order_prior_days >= 2 and gap_since_last <= timedelta(hours=72))
-                    )
+                    order_is_continuation = any(flag for _, flag, _, _ in prev_entries)
             local_text = " · ".join(filter(None, (display_name, order_status)))
         elif table in REPORTS:
             display_name = first(row, "exam_item_name", "exam_name", "item_name", "specimen_name", "exam_type")
@@ -414,6 +425,8 @@ def changes(
             order_prior_days=order_prior_days,
             order_prior_first_time=order_prior_first_time,
             order_prior_last_time=order_prior_last_time,
+            order_prior_statuses=order_prior_statuses,
+            order_prior_executed_count=order_prior_executed_count,
             order_is_continuation=order_is_continuation,
             order_id=order_id_val,
             local_text=clipped,

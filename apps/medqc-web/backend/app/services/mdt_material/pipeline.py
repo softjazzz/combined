@@ -326,10 +326,6 @@ def _finalize(checked, inputs, prepared, tables, matches, snapshot, sources, *, 
         if w not in warnings:
             warnings.append(w)
     order_stop_available = bool(getattr(sources, "order_stop_info_available", True))
-    if not order_stop_available and tables.get("orders"):
-        stop_warn = "医嘱源表未同步停嘱与执行时间，长期医嘱清单仅反映截止前已开立记录，是否仍在用请结合病程核实。"
-        if stop_warn not in warnings:
-            warnings.append(stop_warn)
     unfilled = [f"{item['dept']} · {item['check']}" for item in missing]
     attach_sources(checked, tables, order_stop_info_available=order_stop_available)
     _describe_empty_focus(checked["dept_focus"], matches)
@@ -683,9 +679,10 @@ async def generate_draft(
     if adm_date_iso:
         model_input["admission_date"] = adm_date_iso
     if not getattr(sources, "order_stop_info_available", True) and tables.get("orders"):
+        unconfirmed_cnt = int(getattr(sources, "unconfirmed_order_count", len(tables["orders"])))
         model_input["order_status_note"] = (
-            "医嘱源表未同步停嘱时间与执行记录，orders 列表仅反映截止前已开立的长期医嘱，"
-            "不能直接断言药物仍在持续使用；如病程已记录停用，须以病程为准并标注停用状态待核。"
+            f"长期医嘱来源已接入，但 orders 列表中 {unconfirmed_cnt}/{len(tables['orders'])} 条记录缺少明确执行或停嘱时间证据，"
+            "仅反映截止前已开立记录，不能直接断言对应药物仍在持续使用；如病程已记录停用，须以病程为准并标注停用状态待核。"
         )
     if kf_cards_list:
         model_input["key_finding_cards"] = [

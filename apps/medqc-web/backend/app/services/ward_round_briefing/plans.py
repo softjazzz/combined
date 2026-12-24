@@ -139,19 +139,37 @@ def _source_key(item: SourceRef) -> tuple[str, str, str, str]:
     return (item.table, item.document_id, stamp(item.event_time), item.role)
 
 
-def _mentions(sentence: str, name: str) -> bool:
+def _topic_set(text: str) -> set[str]:
+    return {_normalize(m.group(0)) for m in _TOPICS.finditer(text or "") if len(_normalize(m.group(0))) >= 2}
+
+
+def _match_level(sentence: str, name: str) -> str:
+    """返回计划句与项目名的匹配级别：'exact'（名称精确命中）、'candidate'（同主题候选）或 ''（不匹配）。
+
+    原则：
+    - 若计划与医嘱/报告各自匹配到互不交叠的明确临床主题（如“心电图”与“24小时动态心电图”），
+      严禁因字符串子串包含而归为同一项目；
+    - 仅当名称完整出现在计划中时记为 exact；若名称带额外修饰词而仅共享同一明确主题（如“完善动态心电图”
+      与“24小时动态心电图”），只作为 candidate 候选提示，绝不宣称同名医嘱。
+    """
     label = _normalize(name)
     if len(label) < 2 or label in {"检查", "检验", "会诊", "治疗", "护理", "监测", "评估", "备注"}:
-        return False
+        return ""
     text = _normalize(sentence)
+    sent_topics = _topic_set(sentence)
+    name_topics = _topic_set(name)
+    if sent_topics and name_topics and not (sent_topics & name_topics):
+        return ""
     if label in text or (label.endswith("测定") and len(label) >= 4 and label[:-2] in text):
-        return True
-    # 双向匹配明确临床项目名（如计划“完善动态心电图”命中医嘱“24小时动态心电图”），仅限 _TOPICS 明确项目名。
-    for m in _TOPICS.finditer(sentence):
-        topic = _normalize(m.group(0))
-        if len(topic) >= 3 and topic in label:
-            return True
-    return False
+        return "exact"
+    shared = sent_topics & name_topics
+    if any(len(topic) >= 3 for topic in shared):
+        return "candidate"
+    return ""
+
+
+def _mentions(sentence: str, name: str) -> bool:
+    return _match_level(sentence, name) == "exact"
 
 
 def _lab_receipt(
@@ -205,7 +223,8 @@ def _lab_receipt(
     return "已见同名申请，暂未匹配到报告", links
 
 
-def _matches_event(sentence: str, event: Event) -> bool:
+def _event_match_level(sentence: str, event: Event) -> str:
+    best = ""
     for field in (
         "order_name",
         "order_item_name",
@@ -222,9 +241,16 @@ def _matches_event(sentence: str, event: Event) -> bool:
         if event.table == "inpat_drug_order":
             name = re.sub(r"^(?:[（(][^()（）]{1,10}[)）])+", "", name)
             name = re.split(r"[（(]", name)[0]
-        if _mentions(sentence, name):
-            return True
-    return False
+        level = _match_level(sentence, name)
+        if level == "exact":
+            return "exact"
+        if level == "candidate":
+            best = "candidate"
+    return best
+
+
+def _matches_event(sentence: str, event: Event) -> bool:
+    return bool(_event_match_level(sentence, event))
 
 
 _DELAYED_PLAN_RE = re.compile(r"血培养|痰培养|尿培养|分泌物培养|细菌培养|真菌培养|微生物培养|培养|药敏|病理|病检")
@@ -265,8 +291,18 @@ def _follow_up(
     recent_reports: list[Event] | None = None,
     masters: dict[str, Row] | None = None,
 ) -> tuple[str, list[SourceRef]]:
-    matches = [e for e in later if e.table in (*ORDERS, *REPORTS) and _matches_event(sentence, e)]
-    if not matches and masters is not None and _DELAYED_PLAN_RE.search(sentence):
+    exact_matches = []
+    candidate_matches = []
+    for e in later:
+        if e.table not in (*ORDERS, *REPORTS):
+            continue
+        level = _event_match_level(sentence, e)
+        if level == "exact":
+            exact_matches.append(e)
+        elif level == "candidate":
+            candidate_matches.append(e)
+    matches = exact_matches
+    if not matches and not candidate_matches and masters is not None and _DELAYED_PLAN_RE.search(sentence):
         # 优先匹配查房后的延迟培养/病理报告，其次回溯查房前 24h 内刚回报的同类报告。
         later_delayed = [e for e in later if e.table in REPORTS and _matches_delayed_report(sentence, e, masters)]
         if later_delayed:
@@ -294,6 +330,18 @@ def _follow_up(
             return "同名医嘱有执行时间，关联及效果待核实", [match.source_ref("followup")]
         suffix = f"（{status}）" if status else ""
         return f"已见同名医嘱{suffix}，执行待核实", [match.source_ref("followup")]
+    if candidate_matches:
+        if len(candidate_matches) > 1:
+            return (
+                f"已见相关候选记录 {len(candidate_matches)} 条，非严格同名，请核实是否对应",
+                [e.source_ref("followup") for e in candidate_matches[-3:]],
+            )
+        cand = candidate_matches[0]
+        if cand.table in REPORTS:
+            return "已见相关候选报告，非严格同名，请核实是否对应", [cand.source_ref("followup")]
+        status = visible_order_status(cand.row, end, replay=replay)
+        suffix = f"（{status}）" if status else ""
+        return f"已见相关候选医嘱{suffix}，非严格同名，请核实是否对应", [cand.source_ref("followup")]
     topics = set(_TOPICS.findall(sentence))
     if topics:
         for e in reversed(later):

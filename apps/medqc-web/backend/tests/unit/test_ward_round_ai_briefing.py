@@ -1109,16 +1109,17 @@ def test_invalid_sources_still_rejected_and_safety_limit_caps_at_50(ai_case_rows
 
 @pytest.mark.asyncio
 async def test_cache_version_bump_invalidates_legacy_pre_fix_cache_entries(ai_case_rows, tmp_path):
-    """WARD-ROUND-V15：递增 AI_BRIEFING_CACHE_VERSION 至 post-v4 隔离旧版及 post-v2/v3 缓存，且不改动 API schema_version。"""
-    assert AI_BRIEFING_CACHE_VERSION == "post-v4"
+    """SIMPLIFY-02-FINAL：递增 AI_BRIEFING_CACHE_VERSION 至 post-v5 隔离旧版及 post-v2/v3/v4 缓存，且不改动 API schema_version。"""
+    assert AI_BRIEFING_CACHE_VERSION == "post-v5"
     ctx = _ctx()
     cache = PatientPanoramaCache(cache_dir=tmp_path)
 
-    # 预埋不带缓存版本以及 post-v2 / post-v3 旧版缓存（当前 ai_case_rows 为重症专科 -> resolved_mode="deep"）
+    # 预埋不带缓存版本以及 post-v2 / post-v3 / post-v4 旧版缓存（当前 ai_case_rows 为重症专科 -> resolved_mode="deep"）
     for old_schema in (
         f"{AI_BRIEFING_SCHEMA_VERSION}|{AI_BRIEFING_PROMPT_VERSION}|deep",
         f"{AI_BRIEFING_SCHEMA_VERSION}|{AI_BRIEFING_PROMPT_VERSION}|post-v2|deep",
         f"{AI_BRIEFING_SCHEMA_VERSION}|{AI_BRIEFING_PROMPT_VERSION}|post-v3|deep",
+        f"{AI_BRIEFING_SCHEMA_VERSION}|wr-ai-briefing-prompt-v4|post-v4|deep",
     ):
         old_key = build_panorama_cache_key(
             schema_version=old_schema,

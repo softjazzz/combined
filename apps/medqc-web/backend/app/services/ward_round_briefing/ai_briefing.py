@@ -32,8 +32,8 @@ from .sources import Row, hospital_now, parse_time
 logger = logging.getLogger(__name__)
 
 AI_BRIEFING_SCHEMA_VERSION = "wr-ai-briefing-v1"
-AI_BRIEFING_PROMPT_VERSION = "wr-ai-briefing-prompt-v4"
-AI_BRIEFING_CACHE_VERSION = "post-v4"
+AI_BRIEFING_PROMPT_VERSION = "wr-ai-briefing-prompt-v5"
+AI_BRIEFING_CACHE_VERSION = "post-v5"
 AiBriefingMode = Literal["auto", "deep", "fast"]
 _AI_FAST_TIMEOUT_SECONDS = 25.0
 _AI_DEEP_TIMEOUT_SECONDS = 45.0
@@ -552,31 +552,47 @@ def build_ai_source_pack(ctx: BriefContext) -> tuple[dict[str, Any], dict[str, S
         if order.order_prior_count > 0:
             first_str = order.order_prior_first_time.strftime("%m-%d %H:%M") if order.order_prior_first_time else ""
             last_str = order.order_prior_last_time.strftime("%m-%d %H:%M") if order.order_prior_last_time else ""
+            current_str = order.event_time.strftime("%m-%d %H:%M") if order.event_time else ""
             if order.kind == "药品医嘱":
                 is_cont = bool(order.order_is_continuation)
+                if is_cont:
+                    prior_note = (
+                        f"窗口前存在未停用的长期同类药品医嘱（窗前共 {order.order_prior_count} 条/"
+                        f"{order.order_prior_days} 天，首次 {first_str}，最近 {last_str}；"
+                        "仅反映客观开立历史，请结合病程评估持续用药情况）"
+                    )
+                elif order.order_prior_count == 1:
+                    prior_note = (
+                        f"窗口前有 1 条同类药品开立记录（时间 {first_str}；"
+                        "仅反映客观开立历史，未证实连续续开，请结合病程判断治疗变化）"
+                    )
+                else:
+                    prior_note = (
+                        f"窗口前有 {order.order_prior_count} 条同类药品开立记录（覆盖 {order.order_prior_days} 天，"
+                        f"首次 {first_str}，最近 {last_str}；仅反映客观开立历史，未证实连续续开，请结合病程判断治疗变化）"
+                    )
                 order_entry["prior_use_baseline"] = {
                     "is_continuous_renewal": is_cont,
                     "first_order_time": first_str,
                     "last_prior_order_time": last_str,
                     "prior_order_count": order.order_prior_count,
                     "prior_active_days": order.order_prior_days,
+                    "prior_order_statuses": list(order.order_prior_statuses),
+                    "prior_executed_count": order.order_prior_executed_count,
+                    "current_order_time": current_str,
                     "order_status": order.order_status,
-                    "note": (
-                        "窗口前已有多次同类药品开立记录（仅反映客观开立历史，请结合病程判断是否属持续用药）"
-                        if is_cont
-                        else "窗口前曾开立同类药品医嘱（仅反映开立历史，无法仅凭本条确认首次启用）"
-                    ),
+                    "note": prior_note,
                 }
-                if is_cont:
-                    snippet_parts.append(
-                        f"窗前已多次开立（首次 {first_str}，窗前 {order.order_prior_count} 次/{order.order_prior_days} 天）"
-                    )
+                snippet_parts.append(
+                    f"窗前同类医嘱 {order.order_prior_count} 条/{order.order_prior_days} 天（首次 {first_str}）"
+                )
             else:
                 order_entry["prior_order_history"] = {
                     "first_order_time": first_str,
                     "last_prior_order_time": last_str,
                     "prior_order_count": order.order_prior_count,
                     "prior_active_days": order.order_prior_days,
+                    "prior_order_statuses": list(order.order_prior_statuses),
                     "note": "窗口前曾开立同类非药品医嘱（仅反映历史开立记录，不代表持续用药续配或已执行）",
                 }
         if matched_exam_sid:

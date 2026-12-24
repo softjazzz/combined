@@ -405,15 +405,22 @@ def _build_source_coverage(snap: Snapshot, sources: SourceSet) -> list[SourceCov
             _coverage_item("exam_reports", "影像/辅助检查", "unknown_coverage", basis="检查报告来源状态未知")
         )
 
-    # 7. 在用长期医嘱（若源表缺失停嘱同步则客观声明仅见开立记录）
+    # 7. 长期医嘱（区分来源是否已接入与单条医嘱的执行/停嘱证据完整度）
     order_state = avail.get("drug_order")
     order_stop_available = bool(getattr(sources, "order_stop_info_available", True))
-    order_label = "在用长期医嘱" if order_stop_available else "长期医嘱（缺停嘱同步）"
+    unconfirmed_count = int(
+        getattr(
+            sources,
+            "unconfirmed_order_count",
+            0 if order_stop_available else len(sources.orders),
+        )
+    )
+    order_label = "在用长期医嘱" if order_stop_available else "长期医嘱"
     if sources.orders or order_state == "available":
         order_basis = (
-            f"截止时点有 {len(sources.orders)} 项在用长期医嘱"
+            f"已接入长期医嘱来源，截止时点有 {len(sources.orders)} 项已证实执行长期医嘱"
             if order_stop_available
-            else f"截止时点有 {len(sources.orders)} 项已开立长期医嘱（源表未同步停嘱时间，是否仍在用待核）"
+            else f"已接入长期医嘱来源，截止时点有 {len(sources.orders)} 项记录（其中 {unconfirmed_count} 项缺少明确执行或停嘱时间证据，是否仍在用待结合病程核实）"
         )
         items.append(
             _coverage_item(
@@ -494,10 +501,17 @@ def prepare_case(
         )
     if sources.orders:
         order_stop_available = bool(getattr(sources, "order_stop_info_available", True))
+        unconfirmed_count = int(
+            getattr(
+                sources,
+                "unconfirmed_order_count",
+                0 if order_stop_available else len(sources.orders),
+            )
+        )
         order_clue_text = (
-            f"截止时点有 {len(sources.orders)} 项在用长期用药医嘱，实际执行情况需另核。"
+            f"截止时点有 {len(sources.orders)} 项已证实执行长期用药医嘱，实际使用情况请结合病程核对。"
             if order_stop_available
-            else f"截止时点有 {len(sources.orders)} 项已开立长期用药医嘱（源表未同步停嘱与执行时间，是否仍在用须结合病程核实）。"
+            else f"截止时点有 {len(sources.orders)} 项已开立长期用药医嘱（其中 {unconfirmed_count} 项缺少明确执行或停嘱时间证据，是否仍在用须结合病程核实）。"
         )
         clues.append(
             Clue(

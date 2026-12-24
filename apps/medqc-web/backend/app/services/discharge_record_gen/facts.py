@@ -26,8 +26,11 @@ _TRANSFER_EVENT_DATETIME_PAT = (
     r"(?:日\s*(?:\d{1,2}(?:[:：]\d{2}(?:[:：]\d{2})?|时\d{1,2}分?(?:\d{1,2}秒?)?))?"
     r"|(?:[ T]+\d{1,2}(?:[:：]\d{2}(?:[:：]\d{2})?|时\d{1,2}分?(?:\d{1,2}秒?)?))?)"
 )
-_TRANSFER_LABEL_TIME_RE = re.compile(
-    rf"转(?:入|出|科)(?:日期|时间)\s*[:：]\s*(?P<dt>{_TRANSFER_EVENT_DATETIME_PAT})"
+_TRANSFER_IN_LABEL_TIME_RE = re.compile(
+    rf"转(?:入|科)(?:日期|时间)\s*[:：]\s*(?P<dt>{_TRANSFER_EVENT_DATETIME_PAT})"
+)
+_TRANSFER_OUT_LABEL_TIME_RE = re.compile(
+    rf"转(?:出|科)(?:日期|时间)\s*[:：]\s*(?P<dt>{_TRANSFER_EVENT_DATETIME_PAT})"
 )
 EVENT_PATTERNS = {
     "手术": re.compile(
@@ -273,13 +276,14 @@ def _clock_in_bounds(candidate, *, lower_date: date | None, upper_bound: datetim
     return True
 
 
-def _extract_transfer_event_clock(content: str, *, admitted, upper_bound: datetime):
-    """仅从转入/转出文书显式抬头标签（如“转科时间：...”）提取落在本次住院区间内的转科时间，不做自由正文叙事猜测。"""
+def _extract_transfer_event_clock(content: str, *, kind: str, admitted, upper_bound: datetime):
+    """按转入/转出方向仅从对应显式抬头标签提取本次住院区间内的转科时间，严禁混用对向日期或自由正文猜测。"""
     if not content:
         return None
+    label_re = _TRANSFER_OUT_LABEL_TIME_RE if kind == "transfer_out_record" else _TRANSFER_IN_LABEL_TIME_RE
     lower_date = instant(admitted).date() if admitted else None
     window_text = content[:4000]
-    for match in _TRANSFER_LABEL_TIME_RE.finditer(window_text):
+    for match in label_re.finditer(window_text):
         clause_start = max(
             window_text.rfind(sep, 0, match.start()) for sep in ("。", "；", "\n", "，", ",")
         ) + 1
@@ -292,8 +296,8 @@ def _extract_transfer_event_clock(content: str, *, admitted, upper_bound: dateti
     return None
 
 
-def _resolve_transfer_event_time(raw, content: str, *, admitted, cutoff: datetime, submit_when):
-    """转入/转出文书优先取结构化业务转科时间，其次取显式抬头标签时间，严禁从自由叙事猜测或借用补录提交时间。"""
+def _resolve_transfer_event_time(raw, content: str, *, kind: str, admitted, cutoff: datetime, submit_when):
+    """转入/转出文书按事件方向优先取结构化业务转科时间，其次取同方向显式抬头标签时间，严禁跨方向或借用提交时间。"""
     upper_bound = cutoff
     if submit_when is not None:
         sub_clock = instant(submit_when, end=True)
@@ -301,12 +305,17 @@ def _resolve_transfer_event_time(raw, content: str, *, admitted, cutoff: datetim
             upper_bound = sub_clock
     lower_date = instant(admitted).date() if admitted else None
 
-    for key in ("transfer_datetime", "transfer_time", "transfer_date"):
+    structured_keys = (
+        ("transfer_out_datetime", "transfer_out_time", "transfer_out_date", "transfer_datetime", "transfer_time", "transfer_date")
+        if kind == "transfer_out_record"
+        else ("transfer_in_datetime", "transfer_in_time", "transfer_in_date", "transfer_datetime", "transfer_time", "transfer_date")
+    )
+    for key in structured_keys:
         parsed = stamp(raw.get(key))
         if _clock_in_bounds(parsed, lower_date=lower_date, upper_bound=upper_bound):
             return parsed
 
-    return _extract_transfer_event_clock(content, admitted=admitted, upper_bound=upper_bound)
+    return _extract_transfer_event_clock(content, kind=kind, admitted=admitted, upper_bound=upper_bound)
 
 
 def is_same_day_discharge_round_eligible(
@@ -384,7 +393,18 @@ def collect_dated_documents(material, admitted, discharged):
         # 严守提交时点截点边界，且既无结构化转科时间也无正文转科时间时严禁借用 submit_datetime 拼出转科事件。
         if kind in _TRANSFER_DOCS:
             has_explicit_tx_field = any(
-                raw.get(k) for k in ("transfer_datetime", "transfer_time", "transfer_date")
+                raw.get(k)
+                for k in (
+                    "transfer_in_datetime",
+                    "transfer_in_time",
+                    "transfer_in_date",
+                    "transfer_out_datetime",
+                    "transfer_out_time",
+                    "transfer_out_date",
+                    "transfer_datetime",
+                    "transfer_time",
+                    "transfer_date",
+                )
             )
             lacks_structured_clock = (
                 time_source in {"source_submit_time", "fallback_display_time"}
@@ -399,6 +419,7 @@ def collect_dated_documents(material, admitted, discharged):
             resolved_tx = _resolve_transfer_event_time(
                 raw,
                 doc.get("content") or "",
+                kind=kind,
                 admitted=admitted,
                 cutoff=cutoff,
                 submit_when=submit_when,
@@ -566,11 +587,11 @@ def collect(material, admitted, discharged, warnings, review):
                     continue
                 if event_primary_re and event_primary_re.search(quote):
                     section, found_event = "course", True
-                elif kind in _TRANSFER_DOCS and (
-                    EVENT_PATTERNS["转入"].search(quote) or EVENT_PATTERNS["转出"].search(quote)
-                ):
-                    section, found_event = "course", True
                 else:
+                    if kind == "transfer_out_record" and EVENT_PATTERNS["转入"].search(quote) and not EVENT_PATTERNS["转出"].search(quote):
+                        continue
+                    if kind == "transfer_in_record" and EVENT_PATTERNS["转出"].search(quote) and not EVENT_PATTERNS["转入"].search(quote):
+                        continue
                     if not fallback_event_quote and not _HISTORY.search(quote) and re.search(
                         r"手术|术式|术中|抢救|输血|红细胞|血浆|转入|转出|转科|危急|病理|诊断|所见|结果",
                         quote,

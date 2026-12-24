@@ -318,7 +318,19 @@ _DIRECT = {
             "abnormal_indicator",
         ),
     ),
-    "O": ("orders", ("drug_name", "dose", "unit", "frequency", "route", "prescribed_datetime")),
+    "O": (
+        "orders",
+        (
+            "drug_name",
+            "dose",
+            "unit",
+            "frequency",
+            "route",
+            "prescribed_datetime",
+            "order_confirmed_active",
+            "evidence_status",
+        ),
+    ),
     "X": ("exams", ("exam_name", "source_table", "report_time", "conclusion")),
 }
 
@@ -1043,11 +1055,31 @@ def raw_clinical_appendix(sources, snapshot, *, facts=None, scrub_fn=None) -> di
     )
     raw_diagnoses = list(getattr(sources, "diagnoses", None) or [])
     order_stop_available = bool(getattr(sources, "order_stop_info_available", True))
-    orders_status_note = (
-        ""
-        if order_stop_available
-        else "源医嘱表未同步停嘱时间与执行记录，以下仅反映截止前已开立的长期医嘱，不能直接视为当前持续在用，请结合病程核实停用状态。"
+    drug_source_connected = bool(getattr(sources, "drug_order_source_connected", "inpat_drug_order" not in (getattr(sources, "missing_tables", None) or ())))
+    total_orders = len(getattr(sources, "orders", None) or ())
+    confirmed_orders = int(
+        getattr(
+            sources,
+            "confirmed_active_order_count",
+            total_orders if order_stop_available else 0,
+        )
     )
+    unconfirmed_orders = int(
+        getattr(
+            sources,
+            "unconfirmed_order_count",
+            0 if order_stop_available else total_orders,
+        )
+    )
+    if not drug_source_connected:
+        orders_status_note = "住院用药医嘱来源暂未接入，长期医嘱覆盖状态未知。"
+    elif order_stop_available or total_orders == 0:
+        orders_status_note = ""
+    else:
+        orders_status_note = (
+            f"当前长期医嘱来源已接入，上述 {unconfirmed_orders}/{total_orders} 项记录缺少明确执行或停嘱时间证据，"
+            "仅反映截止前开立记录，是否仍在用请结合病程核实。"
+        )
     return {
         "raw_diagnoses": raw_diagnoses,
         "stopped_orders": stopped,
@@ -1057,6 +1089,13 @@ def raw_clinical_appendix(sources, snapshot, *, facts=None, scrub_fn=None) -> di
         "missing_tables": list(getattr(sources, "missing_tables", None) or ()),
         "orders_stop_info_available": order_stop_available,
         "orders_status_note": orders_status_note,
+        "order_evidence_summary": {
+            "source_connected": drug_source_connected,
+            "total": total_orders,
+            "confirmed_active": confirmed_orders,
+            "unconfirmed": unconfirmed_orders,
+            "stopped_before_cutoff": len(stopped),
+        },
     }
 
 

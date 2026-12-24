@@ -148,6 +148,7 @@ def test_simplify01_c3_hospital_consultation_templates_and_long_opinion_preserva
         {
             "document_id": "c-4",
             "document_type": "consultation_record",
+            "consult_dept": "临床营养科",
             "dt": datetime(2026, 9, 28, 15, 0),
             "content": (
                 "患者营养风险高，故请临床营养科会诊协助诊治。会诊意见："

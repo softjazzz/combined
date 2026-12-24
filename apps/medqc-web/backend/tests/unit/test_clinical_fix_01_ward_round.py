@@ -408,6 +408,7 @@ def test_a2_continuous_pre_window_drug_orders_attach_baseline_and_prompt_guards(
             dict(
                 order_id=f"ne-{day}",
                 order_name=f"{prefix}重酒石酸去甲肾上腺素注射液(1ml:2mg*10支)",
+                repeat_indicator="长期",
                 order_status="新开",
                 prescribed_datetime=datetime(2026, 7, day, 19, 0, 0),
                 submit_datetime=datetime(2026, 7, day, 19, 1, 0),
@@ -1289,6 +1290,7 @@ def test_fix02_w02_continuous_renewal_restricted_to_drug_orders_only(monkeypatch
             dict(
                 order_id="drug-alb-0",
                 order_name="人血白蛋白注射液(10g)",
+                repeat_indicator="长期",
                 order_status="新开",
                 prescribed_datetime=t_pre_ord,
                 submit_datetime=t_pre_ord,

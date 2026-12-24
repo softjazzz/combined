@@ -114,6 +114,7 @@ def test_simplify01_a2_prior_use_baseline_is_neutral_without_forced_renewal_conc
         dict(
             order_id=f"ne-{d}",
             generic_name="重酒石酸去甲肾上腺素注射液",
+            repeat_indicator="长期",
             order_status="执行",
             prescribed_datetime=datetime(2026, 7, d, 10, 0),
             submit_datetime=datetime(2026, 7, d, 10, 0),
