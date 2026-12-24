@@ -13,7 +13,7 @@ from ..discharge_time import HOSPITAL_TIMEZONE
 from ..luxian_0609.extended_document.discharge_family import (
     _is_effective_discharge_prescription, medication_name_mentions, medication_name_without_annotation,
 )
-from .facts import PLACEHOLDER, TARGET, instant, stamp
+from .facts import PLACEHOLDER, TARGET, instant, is_post_cutoff_diagnosis, stamp
 from .sources import valid
 from .supplements import (
     classify_and_validate_supplements,
@@ -124,8 +124,7 @@ def review_material(evidence, diagnoses, comparisons, admission, end, warnings):
     late = False
     if end:
         for row in diagnoses:
-            when = stamp(row.get("diagnosis_time") or row.get("diagnosis_datetime"))
-            if when and instant(when) > instant(end, end=True):
+            if is_post_cutoff_diagnosis(row, end):
                 late = True
                 warnings.append("存在晚于出院时点的诊断，仅供回放，请核对历史版本")
                 break
@@ -280,7 +279,11 @@ def preflight(draft, payload, actor):
                 issues.append(rej["reason"])
             else:
                 tasks[f"supplement_expansion_{rej_idx}"] = f"已核实补充扩写差异：{rej['reason']}"
-    advice_check = verify_advice_items(advice, advice_candidates)
+    advice_check = verify_advice_items(
+        advice,
+        advice_candidates,
+        staff_names=getattr(draft, "staff_names", ()),
+    )
     advice_task_idx = 0
     for item in advice_check["unverified_items"]:
         if validated_supplements and is_clause_confirmed_by_supplement(item["text"], validated_supplements):

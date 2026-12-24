@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 from .formatter import (
     format_numeric_change,
     format_reference_shift,
+    format_signed_decimal,
     format_trend_insertion,
 )
 from .normalizer import (
@@ -129,6 +130,9 @@ class _ParsedPoint:
     source_title: str
     test_id: str
     version_rank: tuple[int, str, int]
+    specimen_status: str = "confirmed"  # "confirmed" | "unspecified" | "conflict"
+    detail_specimen: str = ""
+    master_specimens: tuple[str, ...] = ()
 
 
 def _pick(doc: Mapping[str, Any], raw: Mapping[str, Any], *keys: str) -> Any:
@@ -451,6 +455,79 @@ def _resolve_version_conflicts(points: list[_ParsedPoint]) -> tuple[list[_Parsed
     return resolved, has_unresolved_same_time_conflict
 
 
+def _evaluate_pair_comparison(
+    first_pt: _ParsedPoint,
+    last_pt: _ParsedPoint,
+    *,
+    unit: str,
+    point_count: int,
+    specimen_conflict: bool,
+    missing_comparability: bool,
+    has_same_time_conflict: bool,
+) -> dict[str, Any]:
+    """统一评估任意两点（住院全程首尾或相邻最近两次）的可比性、数值变化、参考状态与临床方向。"""
+    blocked_reason = ""
+    if specimen_conflict:
+        blocked_reason = "specimen_conflict"
+    elif missing_comparability:
+        blocked_reason = "missing_comparability"
+    elif point_count <= 1:
+        blocked_reason = "single_point"
+    elif has_same_time_conflict:
+        blocked_reason = "same_time_conflict"
+    elif first_pt.value_kind == "inequality" or last_pt.value_kind == "inequality":
+        blocked_reason = "inequality"
+    elif first_pt.value_num is None or last_pt.value_num is None:
+        blocked_reason = "non_numeric"
+    elif first_pt.value_num == 0:
+        blocked_reason = "zero_baseline"
+
+    is_comparable = not blocked_reason
+    delta = (
+        format_signed_decimal(last_pt.value_num - first_pt.value_num)
+        if is_comparable and first_pt.value_num is not None and last_pt.value_num is not None
+        else ""
+    )
+    numeric_change = format_numeric_change(
+        first_pt.value_raw,
+        last_pt.value_raw,
+        first_pt.value_num,
+        last_pt.value_num,
+        unit,
+        point_count=point_count,
+        first_kind=first_pt.value_kind,
+        last_kind=last_pt.value_kind,
+        has_same_time_conflict=has_same_time_conflict,
+        blocked_reason=blocked_reason if blocked_reason in ("specimen_conflict", "missing_comparability") else "",
+    )
+    if specimen_conflict:
+        reference_shift = "待核对（标本冲突）"
+        clinical_direction = "仅展示原值"
+    elif missing_comparability:
+        reference_shift = "仅展示原值（缺标本/单位）"
+        clinical_direction = "仅展示原值"
+    else:
+        reference_shift = format_reference_shift(first_pt.status, last_pt.status, point_count=point_count)
+        clinical_direction = _determine_clinical_direction(
+            first_pt,
+            last_pt,
+            point_count=point_count,
+            has_same_time_conflict=has_same_time_conflict,
+        )
+    return {
+        "previous": first_pt.value_raw if point_count >= 2 else "",
+        "current": last_pt.value_raw,
+        "previous_time": first_pt.time_str if point_count >= 2 else "",
+        "current_time": last_pt.time_str,
+        "delta": delta,
+        "numeric_change": numeric_change,
+        "reference_shift": reference_shift,
+        "clinical_direction": clinical_direction,
+        "is_comparable": is_comparable,
+        "blocked_reason": blocked_reason,
+    }
+
+
 def build_lab_trends(
     documents: Sequence[Mapping[str, Any]],
     *,
@@ -470,18 +547,21 @@ def build_lab_trends(
     admitted_dt = _parse_datetime(admitted_at)
     admitted_date = admitted_dt.date() if admitted_dt is not None else None
 
-    # 预提取 labtest_master 标本信息，用于补全仅含 test_id 的明细行
-    master_specimens: dict[str, str] = {}
+    # 预提取有效 labtest_master 标本集合（按 test_id 顺序无关聚合，防止多主表或主从矛盾时受输入顺序影响）
+    _CONFLICT_SPECIMEN = "来源冲突（待核）"
+    master_specimens_by_tid: dict[str, set[str]] = defaultdict(set)
     for doc in documents or ():
         if not isinstance(doc, Mapping):
             continue
         raw = doc.get("raw") if isinstance(doc.get("raw"), Mapping) else {}
         doc_type = _pick_str(doc, raw, "document_type", "doc_type", "type", "source_table").lower()
         if doc_type in _MASTER_DOC_TYPES:
+            if not _is_valid_audited_record(doc, raw):
+                continue
             tid = _pick_str(doc, raw, "test_id", "report_no")
             spec = normalize_specimen(_pick_str(doc, raw, "specimen", "specimen_name", "sample_type", "sample_name"))
             if tid and spec:
-                master_specimens[tid] = spec
+                master_specimens_by_tid[tid].add(spec)
 
     parsed_points: list[_ParsedPoint] = []
     for idx, doc in enumerate(documents or ()):
@@ -530,7 +610,26 @@ def build_lab_trends(
 
         test_id = _pick_str(doc, raw, "test_id", "report_no")
         raw_specimen = _pick_str(doc, raw, "specimen", "specimen_name", "sample_type", "sample_name")
-        norm_specimen = normalize_specimen(raw_specimen) or master_specimens.get(test_id, "")
+        detail_specimen = normalize_specimen(raw_specimen)
+        master_specs = master_specimens_by_tid.get(test_id, set()) if test_id else set()
+        explicit_conflict = _pick_str(doc, raw, "specimen_status").lower() == "conflict"
+        has_specimen_conflict = (
+            explicit_conflict
+            or len(master_specs) > 1
+            or (bool(detail_specimen) and len(master_specs) == 1 and detail_specimen not in master_specs)
+        )
+        if has_specimen_conflict:
+            norm_specimen = _CONFLICT_SPECIMEN
+            specimen_status = "conflict"
+        elif detail_specimen:
+            norm_specimen = detail_specimen
+            specimen_status = "confirmed"
+        elif len(master_specs) == 1:
+            norm_specimen = next(iter(master_specs))
+            specimen_status = "confirmed"
+        else:
+            norm_specimen = ""
+            specimen_status = "unspecified"
 
         ref_range = _pick_str(doc, raw, "reference_range", "ref_range", "reference", "normal_range")
         abnormal_indicator = _pick_str(doc, raw, "abnormal_indicator", "abnormal_flag", "flag", "result_flag", "prompt")
@@ -560,10 +659,13 @@ def build_lab_trends(
                 source_title=source_title,
                 test_id=test_id,
                 version_rank=_extract_version_rank(doc, raw, idx),
+                specimen_status=specimen_status,
+                detail_specimen=detail_specimen,
+                master_specimens=tuple(sorted(master_specs)),
             )
         )
 
-    # 按（项目归一ID, 标本, 单位）严格分组
+    # 按（项目归一ID, 标本, 单位）严格分组；标本冲突项统一归入“来源冲突（待核）”组且禁止计算任何涨跌趋势
     grouped: dict[tuple[str, str, str], list[_ParsedPoint]] = defaultdict(list)
     by_canonical: dict[str, list[_ParsedPoint]] = defaultdict(list)
     for pt in parsed_points:
@@ -598,12 +700,22 @@ def build_lab_trends(
         last_pt = pts[-1]
         point_count = len(pts)
         canonical_name = first_pt.item.canonical_name
+        is_specimen_conflict = specimen == _CONFLICT_SPECIMEN
 
         raw_names = list(dict.fromkeys(p.raw_name for p in pts if p.raw_name))
         source_document_ids = list(dict.fromkeys(p.document_id for p in pts if p.document_id))
         is_abnormal_series = any(p.is_abnormal for p in pts)
 
         warnings: list[str] = []
+        is_specimen_conflict = specimen == _CONFLICT_SPECIMEN
+        missing_comparability = not specimen and not unit
+        if is_specimen_conflict:
+            if point_count >= 2:
+                warnings.append("同检验单主从标本存在冲突，已按“来源冲突（待核）”独立归组，多条冲突记录不互相计算涨跌或改善加重")
+            else:
+                warnings.append("同检验单主从标本存在冲突，已按“来源冲突（待核）”独立归组，未合并至单一标本趋势")
+        if missing_comparability and point_count >= 2:
+            warnings.append("缺少标本类型与计量单位，不具备可比条件，仅展示原值且不计算涨跌比例或临床方向")
         # 参考区间变化检测
         ref_sigs: list[tuple[str, str]] = []
         seen_ref_sigs: set[str] = set()
@@ -620,7 +732,7 @@ def build_lab_trends(
         if same_time_conflict:
             warnings.append("同一时间点存在无版本区分的冲突结果，已保留原值且不计算涨跌比例")
 
-        if point_count >= 2:
+        if point_count >= 2 and not is_specimen_conflict and not missing_comparability:
             if first_pt.value_kind == "inequality" or last_pt.value_kind == "inequality":
                 warnings.append("结果含不等号，严禁计算倍数或百分比，仅展示原值")
             elif first_pt.value_num is None or last_pt.value_num is None:
@@ -628,25 +740,34 @@ def build_lab_trends(
             elif first_pt.value_num == 0:
                 warnings.append("基数前值为0，严禁计算倍数或百分比，仅展示原值")
 
-        # 仅当首尾同时存在且无未解冲突时才按首尾计算变化
-        numeric_change = format_numeric_change(
-            first_pt.value_raw,
-            last_pt.value_raw,
-            first_pt.value_num,
-            last_pt.value_num,
-            unit,
-            point_count=point_count,
-            first_kind=first_pt.value_kind,
-            last_kind=last_pt.value_kind,
-            has_same_time_conflict=same_time_conflict and len({p.dt for p in pts}) == 1,
-        )
-        reference_shift = format_reference_shift(first_pt.status, last_pt.status, point_count=point_count)
-        clinical_direction = _determine_clinical_direction(
+        single_timestamp_conflict = same_time_conflict and len({p.dt for p in pts}) == 1
+        course_comparison = _evaluate_pair_comparison(
             first_pt,
             last_pt,
+            unit=unit,
             point_count=point_count,
-            has_same_time_conflict=same_time_conflict and len({p.dt for p in pts}) == 1,
+            specimen_conflict=is_specimen_conflict,
+            missing_comparability=missing_comparability,
+            has_same_time_conflict=single_timestamp_conflict,
         )
+        if point_count >= 2:
+            prev_pt = pts[-2]
+            latest_same_time_conflict = same_time_conflict and prev_pt.dt == last_pt.dt
+            latest_comparison = _evaluate_pair_comparison(
+                prev_pt,
+                last_pt,
+                unit=unit,
+                point_count=2,
+                specimen_conflict=is_specimen_conflict,
+                missing_comparability=missing_comparability,
+                has_same_time_conflict=latest_same_time_conflict,
+            )
+        else:
+            latest_comparison = dict(course_comparison)
+
+        numeric_change = course_comparison["numeric_change"]
+        reference_shift = course_comparison["reference_shift"]
+        clinical_direction = course_comparison["clinical_direction"]
 
         serialized_points = [
             {
@@ -661,6 +782,15 @@ def build_lab_trends(
                 "document_id": p.document_id,
                 "source_title": p.source_title,
                 "raw_name": p.raw_name,
+                **(
+                    {
+                        "specimen_status": p.specimen_status,
+                        "detail_specimen": p.detail_specimen,
+                        "master_specimens": list(p.master_specimens),
+                    }
+                    if p.specimen_status == "conflict"
+                    else {}
+                ),
             }
             for p in pts
         ]
@@ -672,20 +802,24 @@ def build_lab_trends(
             "canonical_name": canonical_name,
             "raw_names": raw_names,
             "specimen": specimen,
+            **({"specimen_status": "conflict"} if is_specimen_conflict else {}),
             "unit": unit,
             "is_abnormal_series": is_abnormal_series,
+            "is_comparable": course_comparison["is_comparable"],
+            "comparability_blocked_reason": course_comparison["blocked_reason"],
             "point_count": point_count,
             "points": serialized_points,
             "numeric_change": numeric_change,
             "reference_shift": reference_shift,
             "clinical_direction": clinical_direction,
+            "latest_comparison": latest_comparison,
             "insert_text": "",
             "source_document_ids": source_document_ids,
             "warnings": warnings,
             "_sort_is_core": first_pt.item.is_core,
             "_sort_latest_ts": last_pt.dt.timestamp(),
         }
-        item_obj["insert_text"] = format_trend_insertion(item_obj)
+        item_obj["insert_text"] = "" if is_specimen_conflict else format_trend_insertion(item_obj)
         all_items.append(item_obj)
 
     all_items.sort(
@@ -761,12 +895,15 @@ def _trends_canonical_payload(result: Mapping[str, Any]) -> dict[str, Any]:
                 "trend_key": item["trend_key"],
                 "canonical_name": item["canonical_name"],
                 "specimen": item["specimen"],
+                "specimen_status": item.get("specimen_status", ""),
                 "unit": item["unit"],
                 "is_abnormal_series": item["is_abnormal_series"],
+                "is_comparable": item["is_comparable"],
                 "point_count": item["point_count"],
                 "numeric_change": item["numeric_change"],
                 "reference_shift": item["reference_shift"],
                 "clinical_direction": item["clinical_direction"],
+                "latest_comparison": item.get("latest_comparison"),
                 "warnings": item["warnings"],
             }
             for item in (result.get("items") or ())

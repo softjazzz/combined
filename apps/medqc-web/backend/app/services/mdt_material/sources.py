@@ -36,6 +36,11 @@ class SourceSet:
     missing_tables: tuple[str, ...] = ()
     stopped_orders: list[dict] = field(default_factory=list)
     diagnoses: list[dict] = field(default_factory=list)
+    missing_optional_tables: tuple[str, ...] = ()
+    order_stop_info_available: bool = True
+    drug_order_source_connected: bool = True
+    unconfirmed_order_count: int = 0
+    confirmed_active_order_count: int = 0
 
 
 _REG = "inpat_registration"
@@ -86,6 +91,7 @@ _REPORT_TIMES = ("report_time", "report_datetime")
 _REPORT_EDITS = ("review_datetime", "submit_datetime", "last_modified_datetime", "available_at")
 _REPORT_STATUS = ("report_status", "document_status", "documentstatus")
 _REPORT = (*_REPORT_TIMES, *_REPORT_EDITS, *_REPORT_STATUS, "document_id")
+_ACTIVE_ORDER_STATUSES = frozenset({"执行", "已执行", "在执行", "执行中", "进行中", "在用", "active"})
 _STOPS = ("stop_datetime", "stop_time", "order_stop_datetime", "end_datetime", "planned_end_datetime")
 _FIELDS = {
     _REG: (
@@ -171,6 +177,7 @@ _FIELDS = {
         "prescribed_datetime",
         "planned_start_datetime",
         "start_time",
+        "carried_datetime",
         *_STOPS,
         "available_at",
         "last_modified_datetime",
@@ -665,6 +672,13 @@ def _order(row, cutoff):
     planned_end = parse_time(row.get("planned_end_datetime"))
     if planned_end is not None and planned_end < cutoff:
         return None
+    carried_raw = _value(row, "carried_datetime")
+    carried_at = parse_time(carried_raw) if carried_raw else None
+    # 若存在明确执行时间戳，严格受 cutoff 限制：未来执行时刻（>= cutoff）严禁被当前状态“已执行”倒灌为在用。
+    if carried_raw:
+        order_confirmed_active = carried_at is not None and opened <= carried_at < cutoff
+    else:
+        order_confirmed_active = status.lower() in _ACTIVE_ORDER_STATUSES or status in _ACTIVE_ORDER_STATUSES
     return {
         "record_id": _value(row, "order_id"),
         "source_table": _ORDER,
@@ -676,6 +690,8 @@ def _order(row, cutoff):
         "unit": _value(row, "single_dose_unit"),
         "frequency": _value(row, "drug_frequency"),
         "route": _value(row, "drug_apply_method"),
+        "order_confirmed_active": order_confirmed_active,
+        "evidence_status": "已证实执行" if order_confirmed_active else "已开立，执行与停用待核实",
     }
 
 
@@ -758,7 +774,7 @@ def _extract_structured_diagnoses(
             is_main = main_raw in {"是", "1", "true", "y", "yes", "主诊断", "主要诊断"}
             parts = [p.strip() for p in _DIAG_MULTI_SPLIT.split(raw_name) if p.strip()]
             for part in parts:
-                clean_name = _DIAG_LEADING_NUM.sub("", part).strip().rstrip("；;。")
+                clean_name = _DIAG_LEADING_NUM.sub("", part).strip().lstrip(".。、，,;；:： ").rstrip("；;。")
                 if len(clean_name) < 2:
                     continue
                 dedup_key = (diag_type, diag_source, "".join(clean_name.split()).lower())
@@ -809,7 +825,8 @@ def load_sources(
         exams = [row for row in exams if row["report_time"] >= admission_time]
     latest = {}
     stopped = []
-    for row in tables[_ORDER] or []:
+    raw_order_rows = tables[_ORDER] or []
+    for row in raw_order_rows:
         item = _order(row, cutoff_time)
         if item is not None and "stopped_at" in item:
             stopped.append(item)
@@ -818,6 +835,11 @@ def load_sources(
             if key not in latest or _sort_key(item) > _sort_key(latest[key]):
                 latest[key] = item
     orders = sorted(latest.values(), key=_sort_key)
+    # 严格区分“长期医嘱来源是否接入”与“具体单条医嘱是否具备执行/停嘱证据”：
+    # 每条医嘱状态只由其自身截点前结构化证据决定；部分条目缺执行/停嘱证据不代表整张源表未同步。
+    confirmed_active_order_count = sum(1 for item in orders if bool(item.get("order_confirmed_active")))
+    unconfirmed_order_count = len(orders) - confirmed_active_order_count
+    order_stop_info_available = (not orders) or (unconfirmed_order_count == 0)
     diagnoses = _extract_structured_diagnoses(
         tables,
         cutoff_time=cutoff_time,
@@ -825,6 +847,8 @@ def load_sources(
         allowed_doc_ids=allowed_doc_ids,
     )
     missing = tuple(name for name in core_names if tables.get(name) is None)
+    missing_optional = tuple(name for name in (_LAB_MASTER, *_DIAG_TABLES) if tables.get(name) is None)
+    drug_order_source_connected = _ORDER not in missing
     availability = {
         key: "available" if rows else "missing" if name in missing else "empty"
         for key, name, rows in (("lab", _LAB, labs), ("exam", _EXAM, exams), ("drug_order", _ORDER, orders))
@@ -838,4 +862,9 @@ def load_sources(
         missing,
         sorted(stopped, key=_sort_key),
         diagnoses,
+        missing_optional,
+        order_stop_info_available,
+        drug_order_source_connected,
+        unconfirmed_order_count,
+        confirmed_active_order_count,
     )

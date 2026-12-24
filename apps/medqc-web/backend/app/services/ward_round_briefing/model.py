@@ -4,10 +4,10 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Any, Literal
+from typing import Any, Literal, Mapping
 
 SourceRole = Literal["current", "previous", "narrative", "followup"]
 OrderCategory = Literal["clinical", "blood_prep", "consumable", "routine_care"]
@@ -76,6 +76,14 @@ class Fact:
     # 结构化医嘱字段
     order_category: OrderCategory | None = None
     order_status: str = ""
+    order_prior_count: int = 0
+    order_prior_days: int = 0
+    order_prior_first_time: datetime | None = None
+    order_prior_last_time: datetime | None = None
+    order_prior_statuses: tuple[str, ...] = ()
+    order_prior_executed_count: int = 0
+    order_is_continuation: bool = False
+    order_id: str = ""
     # 结构化计划字段
     plan_action: str = ""
     plan_target: str = ""
@@ -194,6 +202,13 @@ class BriefContext:
     reminders: tuple[str, ...]
     gaps: tuple[str, ...]
     replay_conflicts: tuple[dict[str, str], ...] = ()
+    lab_trends: Mapping[str, Any] = field(default_factory=dict)
+    material_coverage: Mapping[str, Any] = field(default_factory=dict)
+    diagnoses: Mapping[str, Any] = field(default_factory=dict)
+    recent_surgeries: tuple[Fact, ...] = ()
+    active_diagnoses: tuple[Fact, ...] = ()
+    recent_lab_baselines: tuple[Fact, ...] = ()
+    reported_labs_missing_details: tuple[Fact, ...] = ()
 
 
 def all_sources(item: Fact | FocusEntry) -> tuple[SourceRef, ...]:

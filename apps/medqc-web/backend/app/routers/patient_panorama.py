@@ -18,6 +18,7 @@ from starlette.concurrency import run_in_threadpool
 
 from ..core.response import get_trace_id, success_response
 from ..core.security import get_current_user
+from ..database import clinical_connection
 from ..database.connection import engine
 from ..database.models.cdm import MedicalRecordFrontpage
 from ..services.clinical_read import clinical_query, clinical_table_sql
@@ -92,6 +93,19 @@ def _actor_id(current_user: Mapping[str, Any]) -> str:
     return str(current_user.get("id") or current_user.get("user_id") or "").strip()
 
 
+def _clinical_read_engine():
+    """按当前请求选定的临床源返回只读 engine：独立 CDM 启用时严格走 CDM，严禁回退业务库。"""
+    if clinical_connection.configured():
+        try:
+            cdm_engine = clinical_connection.get_engine()
+        except clinical_connection.ClinicalSourceConfigurationError:
+            raise HTTPException(status_code=503, detail="独立临床数据源配置不可用") from None
+        if cdm_engine is None:
+            raise HTTPException(status_code=503, detail="独立临床数据源暂不可用")
+        return cdm_engine
+    return engine
+
+
 def _resolve_authorized_tri_key(
     request: Request,
     current_user: Dict[str, Any],
@@ -144,12 +158,13 @@ def _resolve_authorized_tri_key(
 
     # 缺省三坐标时在授权院区内唯一解析，多院/多患者重号 fail-closed 409
     if not (iid and pid):
-        if engine is None:
+        read_engine = _clinical_read_engine()
+        if read_engine is None:
             raise HTTPException(
                 status_code=400,
                 detail="缺少完整病例三坐标 (institute_id, patient_id, visit_id)",
             )
-        with Session(engine) as session:
+        with Session(read_engine) as session:
             q = clinical_query(
                 session,
                 MedicalRecordFrontpage.institute_id,
@@ -273,9 +288,10 @@ def _load_case_documents_and_registration(
             logger.warning("诊疗全景回退读取当前文书失败: error=%s", type(exc).__name__)
 
     registration: dict[str, Any] = {}
-    if engine is not None:
+    read_engine = _clinical_read_engine()
+    if read_engine is not None:
         try:
-            with Session(engine) as session:
+            with Session(read_engine) as session:
                 reg_row = (
                     session.execute(
                         sql_text(
@@ -294,7 +310,7 @@ def _load_case_documents_and_registration(
 
         if not registration:
             try:
-                with Session(engine) as session:
+                with Session(read_engine) as session:
                     fp_row = (
                         session.execute(
                             sql_text(
@@ -314,8 +330,8 @@ def _load_case_documents_and_registration(
             except Exception:
                 pass
 
-        # 兼容样本池病例（pdfv_*）：补充基础科室及脱敏身份字段，不对外回传患者姓名
-        if visit_id.startswith("pdfv_") and (
+    # 兼容样本池病例（pdfv_*）：补充基础科室及脱敏身份字段，不对外回传患者姓名（样本池表位于业务库）
+    if engine is not None and visit_id.startswith("pdfv_") and (
             not registration.get("name")
             or not (
                 registration.get("discharge_dept_name")

@@ -20,7 +20,12 @@ from .snapshot import parse_time
 from .validation import clean_text
 
 _NUM_VALUE_RE = re.compile(r"^[<>≤≥]?\s*([-+]?\d+(?:\.\d+)?)$")
-_ABNORMAL_INDICATORS = frozenset({"H", "HH", "L", "LL", "↑", "↓", "偏高", "偏低", "高", "低", "阳性", "异常", "A", "+", "++", "+++"})
+# 与院方权威危急值字典（luxian_0609/course_quality/rules_008_009.py、extended_document_critical_value.py）保持一致，
+# 完整覆盖 PH/PL 危急高/危急低标志。
+_CRITICAL_INDICATORS = frozenset({"HH", "LL", "PH", "PL"})
+_ABNORMAL_INDICATORS = frozenset(
+    {"H", "HH", "PH", "L", "LL", "PL", "↑", "↓", "偏高", "偏低", "高", "低", "阳性", "异常", "A", "+", "++", "+++"}
+)
 _ABNORMAL_TEXT_RE = re.compile(r"阳性|弱阳性|\+{1,4}|检出|查见|异常|危急")
 _KEY_CLINICAL_METRIC_RE = re.compile(
     r"血红蛋白|HGB|Hb|白细胞|WBC|血小板|PLT|中性粒|NEUT|C反应蛋白|CRP|降钙素原|PCT|"
@@ -332,9 +337,18 @@ def build_lab_trend_cards(labs: list[dict], *, max_cards: int = 20) -> list[dict
         )
         if not text:
             continue
-        # 优先排：异常且动态变化 > 异常关键指标 > 异常单点 > 动态变化 > 关键常规指标
+        has_critical = any(
+            str(r.get("abnormal_indicator") or "").strip().upper() in _CRITICAL_INDICATORS
+            or "危急" in str(r.get("abnormal_indicator") or "")
+            or "危急" in str(r.get("value") or "")
+            for r in deduped
+        )
+        # 优先排：危急/阳性微生物异常 > 异常关键临床指标 > 异常动态指标 > 异常单点 > 正常动态 > 正常关键指标，
+        # 确保长病历（如 24 天 ICU）截断时绝不因次要常规动态指标挤掉危急低值或关键临床指标。
         priority = (
             1 if has_abn else 0,
+            1 if (has_abn and (has_critical or is_positive_micro)) else 0,
+            1 if (has_abn and is_key_metric) else 0,
             1 if is_dynamic else 0,
             1 if is_key_metric else 0,
             str(displayed[-1].get("report_time") or displayed[-1].get("available_at") or ""),
@@ -407,10 +421,10 @@ def build_exam_cards(exams: list[dict], *, max_cards: int = 12) -> list[dict]:
     return cards
 
 
-def build_key_finding_cards(tables: dict) -> tuple[list[dict], dict[str, dict]]:
+def build_key_finding_cards(tables: dict, *, max_lab_cards: int = 20) -> tuple[list[dict], dict[str, dict]]:
     """构造供模型选题的 key_finding_cards 清单及服务端只读查找表。"""
     cards = [
-        *build_lab_trend_cards(tables.get("labs") or []),
+        *build_lab_trend_cards(tables.get("labs") or [], max_cards=max_lab_cards),
         *build_exam_cards(tables.get("exams") or []),
     ]
     return cards, {card["card_id"]: card for card in cards}
@@ -419,7 +433,7 @@ def build_key_finding_cards(tables: dict) -> tuple[list[dict], dict[str, dict]]:
 _CONSULT_DEPT_GENERIC = frozenset(
     {"贵科", "我科", "本科", "他科", "相关科", "多学科", "临床科", "各科", "全科", "该科", "本病区", "申请科", "邀请科"}
 )
-_CONSULT_DEPT_ATOM = r"[\u4e00-\u9fff]{2,12}(?:医学科|内科|外科|科|病区|中心|室)"
+_CONSULT_DEPT_ATOM = r"[\u4e00-\u9fff]{1,12}(?:医学科|内科|外科|科|病区|中心|室)"
 # 结构化标签行：仅认明确表示实际会诊科室的键值（排除“申请科室/邀请科室”）。
 _CONSULT_LABEL_FIELD_RE = re.compile(
     rf"(?:^|[\n。；;！!])\s*(?:实际)?会诊科室\s*[:：]\s*({_CONSULT_DEPT_ATOM})(?=$|[\n\s，,。；;！!）)])"
@@ -427,23 +441,23 @@ _CONSULT_LABEL_FIELD_RE = re.compile(
 # 文书抬头/标题级实际出具会诊归属：必须位于文书或独立句首，且紧跟“会诊记录/会诊查房/会诊意见”并到达句末或冒号。
 # 严格排除正文转述（“会诊意见：...”之后不再扫描抬头）与单纯邀请（“请/拟请XX会诊”不含实际会诊医师查房记录）。
 _CONSULT_AUTHOR_RECORD_RE = re.compile(
-    rf"(?:^|[\n。；;！!])\s*({_CONSULT_DEPT_ATOM})"
-    rf"(?:[\u4e00-\u9fff]{{0,6}}?(?:副主任医师|主任医师|主治医师|住院医师|医师))?"
-    rf"会诊(?:记录|查房|意见)(?=\s*[:：]|$)"
+    rf"(?:^|[\n。；;！!\[【])\s*({_CONSULT_DEPT_ATOM})"
+    rf"(?:会诊)?(?:[\u4e00-\u9fff]{{0,6}}?(?:副主任医师|主任医师|主治医师|住院医师|医师))?"
+    rf"[\]】]?\s*会诊(?:后指示|记录|查房|意见|建议)?(?=\s*[:：]|$)"
 )
-# 院端模板“请<科室><医师姓名><职称>会诊查房[:：]”属实际已执行的会诊查房记录抬头（必须具备具体医师职称与“会诊查房”），
+# 院端模板“请<科室><医师姓名><职称>会诊查房/会诊意见[:：]”属实际已执行的会诊记录抬头（必须具备具体医师职称与冒号），
 # 而纯“请呼吸内科会诊”或正文内“拟请呼吸内科会诊”不满足该结构，绝不被误认为实际会诊科室。
 _CONSULT_EXECUTED_ROUND_RE = re.compile(
-    rf"(?:^|[\n。；;！!])\s*请({_CONSULT_DEPT_ATOM})"
+    rf"(?:^|[\n。；;！!，,）)])\s*请({_CONSULT_DEPT_ATOM})"
     rf"[\u4e00-\u9fff]{{1,6}}?(?:副主任医师|主任医师|主治医师|住院医师|医师)"
-    rf"会诊查房(?=\s*[:：]|$)"
+    rf"会诊(?:查房|意见|记录)(?=\s*[:：]|$)"
 )
 # 文末签署行：如“会诊医师：... 麻醉科”或独立末行“麻醉科 副主任医师”
 _CONSULT_SIGNATURE_DEPT_RE = re.compile(
     rf"(?:^|\n)\s*(?:会诊(?:医师|医生|签名)\s*[:：]\s*[\u4e00-\u9fff]{{0,6}}\s*)?"
     rf"({_CONSULT_DEPT_ATOM})\s*(?:[\u4e00-\u9fff]{{0,6}}(?:副主任医师|主任医师|主治医师|住院医师|医师))?\s*$"
 )
-_CONSULT_OPINION_BODY_SPLIT_RE = re.compile(r"(?:^|[\n。；;！!\s])会诊意见\s*[:：]")
+_CONSULT_OPINION_BODY_SPLIT_RE = re.compile(r"(?:^|[\n。；;！!\s])会诊(?:意见|建议)\s*[:：]")
 _CONSULT_DEPT_ALIASES = {
     "呼吸科": "呼吸内科",
     "呼吸与危重症医学科": "呼吸内科",
@@ -480,12 +494,13 @@ def _extract_header_consult_depts(doc: dict) -> list[str]:
     content = str(doc.get("content") or "")
     title = str(doc.get("title") or "").strip()
 
-    # 1. 仅扫描“会诊意见：”之前的文书抬头（上限 220 字），绝不把意见正文中的“拟请他科/遵他科意见”当成本文书归属。
+    # 1. 仅扫描“会诊意见：”之前的文书抬头（上限 360 字），绝不把意见正文中的“拟请他科/遵他科意见”当成本文书归属。
     m_body = _CONSULT_OPINION_BODY_SPLIT_RE.search(content)
-    header_slice = content[: m_body.start()] if m_body else content[:220]
-    header_slice = header_slice[:220].strip()
+    header_slice = content[: m_body.start()] if m_body else content[:360]
+    header_slice = header_slice[:360].strip()
 
     # 2. 扫描抬头中的明确标签行、实际会诊记录/查房抬头，以及文末独立签署行。
+    #    严禁从邀请/申请文字（如“拟请/故请某科会诊”）推导实际回复科室。
     for text in (header_slice, title):
         if not text:
             continue
@@ -546,12 +561,20 @@ _CONSULT_REQUEST_RE = re.compile(
     r"|请贵科"
 )
 _CONSULT_JOINT_ROUND_RE = re.compile(r"联合[^。；;\n]{0,16}查房|随[^。；;\n]{0,16}查房|共同查房")
-_CONSULT_BARE_REF_RE = re.compile(r"^(?:结合|遵|按|根据|依据)[^。；;\n]{0,16}会诊(?:意见|建议|结果)?[，,。；;]?$")
+_CONSULT_BARE_REF_RE = re.compile(
+    r"^(?:结合|遵|按|根据|依据)[^。；;\n]{0,16}会诊(?:意见|建议|结果)?(?:[，,](?:今日|今|现|暂)?(?:拟|计划|准备)行[^。；;\n]{0,24})?[，,。；;]?$"
+)
 _CONSULT_BARE_HEADER_RE = re.compile(
     r"^(?:请)?[\u4e00-\u9fff]{2,18}(?:主任医师|副主任医师|主治医师|住院医师)(?:会诊查房|会诊|查房)?$"
 )
 _CONSULT_OFFICIAL_HEADING_RE = re.compile(
-    r"(?:会诊(?:医师|医生)?(?:意见|建议|结论)|会诊查房|目前我科(?:意见|建议)|我科(?:会诊)?(?:意见|建议))\s*[:：]"
+    r"(?:"
+    r"会诊(?:医师|医生)?(?:意见|建议|结论|后指示)"
+    r"|会诊查房"
+    r"|目前我科(?:意见|建议)"
+    r"|我科(?:会诊)?(?:意见|建议)"
+    r"|(?:副主任医师|主任医师|主治医师|住院医师|医师)[\]】]?会诊(?:后指示|意见|建议|查房)?"
+    r")\s*[:：]"
 )
 _CONSULT_STUB_STRIP_RE = re.compile(r"(?:患者|医生签名|医师签名|签名|[:：\s])+")
 _CONSULT_OPINION_STOP_RE = re.compile(
@@ -595,10 +618,11 @@ def extract_official_consult_opinion(content: str, *, scrub_fn=None) -> str:
     body = re.sub(r"\s+", " ", body).strip("；;，, ")
     if scrub_fn:
         body = scrub_fn(body).strip()
+    body_check = body.rstrip("。.;；，, ")
     if (
-        len(body) < 4
-        or _CONSULT_REQUEST_RE.fullmatch(body)
-        or _CONSULT_PLACEHOLDER_REPLY_RE.fullmatch(body)
+        len(body_check) < 4
+        or _CONSULT_REQUEST_RE.fullmatch(body_check)
+        or _CONSULT_PLACEHOLDER_REPLY_RE.fullmatch(body_check)
     ):
         return ""
     return body
@@ -688,7 +712,7 @@ def build_prior_consult_cards(
             date_part = item["time"][:10] if item["time"] else ""
             dept = "" if item["department"] == "未注明科室" else item["department"]
             prefix_label = f"{dept}会诊意见：" if dept else "会诊意见："
-            opinion_text = _trim_exam_conclusion(item["opinion"], max_len=140)
+            opinion_text = _trim_exam_conclusion(item["opinion"], max_len=900)
             labeled = f"{prefix_label}{opinion_text}" if not opinion_text.startswith(prefix_label) else opinion_text
             text = f"{date_part} {labeled}".strip() if date_part else labeled
             cards.append(
@@ -775,8 +799,15 @@ _DX_PROCEDURE_ONLY_RE = re.compile(
 )
 
 
+_DX_CLINICAL_ASSESSMENT_RE = re.compile(
+    r"^(?:患者)?(?:目前|现|今日)?(?:诊断[^，,。；;\n]{1,24}明确|考虑[^，,。；;\n]{1,24}(?:有|具备)手术指征)"
+    r"|(?:有|具备|暂有)手术指征"
+)
+_DX_PUNCT_NORM = str.maketrans({"（": "(", "）": ")", "：": ":", "？": "?", "，": ",", "；": ";", "、": ","})
+
+
 def is_noise_or_differential_diagnosis(text: str) -> bool:
-    """过滤鉴别诊断教科书定义、阴性排除项、中医治法方药与纯手术操作名，防止污染确诊诊断列表。"""
+    """过滤鉴别诊断教科书定义、阴性排除项、中医治法方药、纯手术操作名与阶段性查房判断句，防止污染诊断列表。"""
     cleaned = str(text or "").strip().rstrip("。.")
     if len(cleaned) < 2 or _DX_DANGLING_RE.search(cleaned) or _DX_CONNECTIVE_RE.fullmatch(cleaned):
         return True
@@ -785,6 +816,8 @@ def is_noise_or_differential_diagnosis(text: str) -> bool:
     if _DX_NEGATED_RE.search(cleaned):
         return True
     if _DX_TCM_METHOD_RE.search(cleaned):
+        return True
+    if _DX_CLINICAL_ASSESSMENT_RE.search(cleaned):
         return True
     if _DX_PROCEDURE_ONLY_RE.search(cleaned) and "术后" not in cleaned:
         return True
@@ -801,7 +834,7 @@ def dx_semantic_key(text: str) -> tuple[str, str, str, str]:
     polarity = "negated" if _DX_NEGATED_RE.search(body) else "affirmed"
     temporality = "history" if _DX_HISTORY_RE.search(body) else "current"
     certainty = "suspected" if _DX_SUSPECTED_RE.search(body) else "confirmed"
-    core = body.strip("。.;；，,、:：（）()\"' ").lower()
+    core = body.translate(_DX_PUNCT_NORM).strip("。.;；，,、:：（）()\"' ").lower()
     return (core, certainty, temporality, polarity)
 
 

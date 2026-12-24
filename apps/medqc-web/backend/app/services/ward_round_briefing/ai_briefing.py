@@ -16,7 +16,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from threading import BoundedSemaphore
 from typing import Any, Callable, Literal, Mapping, Sequence
 
@@ -27,13 +27,13 @@ from ..patient_panorama_cache import PatientPanoramaCache, build_panorama_cache_
 from .model import CORE_LAB_METRICS, BriefContext, Fact, stamp
 from .ranker import filter_clinical_orders
 from .render import render_fact_text, render_source
-from .sources import Row, hospital_now
+from .sources import Row, hospital_now, parse_time
 
 logger = logging.getLogger(__name__)
 
 AI_BRIEFING_SCHEMA_VERSION = "wr-ai-briefing-v1"
-AI_BRIEFING_PROMPT_VERSION = "wr-ai-briefing-prompt-v3"
-AI_BRIEFING_CACHE_VERSION = "post-v3"
+AI_BRIEFING_PROMPT_VERSION = "wr-ai-briefing-prompt-v5"
+AI_BRIEFING_CACHE_VERSION = "post-v5"
 AiBriefingMode = Literal["auto", "deep", "fast"]
 _AI_FAST_TIMEOUT_SECONDS = 25.0
 _AI_DEEP_TIMEOUT_SECONDS = 45.0
@@ -57,8 +57,44 @@ _VALID_PLAN_STATUSES = frozenset({"已见落实线索", "部分进展", "未见�
 _VALID_PROBLEM_STATUSES = frozenset({"危急", "加重", "新增", "持续", "改善", "待核实"})
 _VALID_CHECK_TYPES = frozenset({"查体", "观察", "问诊", "核对"})
 _VALID_CHANGE_TRENDS = frozenset({"改善", "加重", "持续", "新增"})
-_EXECUTION_PROOF_CATEGORIES = frozenset({"critical", "note", "lab", "exam"})
+_EXECUTION_PROOF_CATEGORIES = frozenset({"critical", "note", "lab", "exam", "surgery"})
 _ORDER_ONLY_PLAN_STATUS = "仅见开立医嘱，待核实执行"
+_INTERNAL_JSON_KEY_LABELS: tuple[tuple[str, str], ...] = (
+    ("key_orders_not_yet_proven_executed", "新开医嘱"),
+    ("inpatient_diagnoses_and_background", "在院诊断与背景"),
+    ("reported_labs_missing_details", "已回报检验主表"),
+    ("clinical_notes_and_consults", "病程/会诊记录"),
+    ("previous_round_background", "上次查房背景"),
+    ("lab_changes_and_abnormals", "检验结果"),
+    ("imaging_and_pathology", "检查/病理报告"),
+    ("historical_clinical_clues", "既往病程线索"),
+    ("prior_use_baseline", "既往持续用药基线"),
+    ("prior_order_history", "既往同类开立记录"),
+    ("continuing_issues", "跨查房持续问题"),
+    ("recent_surgeries", "近期手术记录"),
+    ("critical_events", "危急事件"),
+    ("previous_plans", "前次计划"),
+    ("source_ids", "来源记录"),
+    ("source_id", "来源记录"),
+)
+_CATEGORY_NATURAL_LABELS: dict[str, str] = {
+    "plan": "前次计划",
+    "order": "医嘱",
+    "exam": "检查报告",
+    "lab": "检验结果",
+    "note": "病程/会诊记录",
+    "history": "前次查房记录",
+    "critical": "危急记录",
+    "diagnosis": "在院诊断",
+    "surgery": "手术记录",
+    "continuing": "既往记录",
+    "lab_master_reported": "检验主表",
+}
+_ID_FOLLOW_VERBS = (
+    r"(?:记录|提示|显示|要求|建议|新开|开立|证实|回报|载明|提及|指出|示|见|称|为|已|未|无|中|的|"
+    r"用药|医嘱|报告|结果|计划|检查|检验)"
+)
+_ID_PRECEDE_REFS = r"(?:详见|见于|见|依据|根据|据|参考|引用|结合|来源|源自|参见|查|同|核对|核查|核实|追踪)"
 
 
 @dataclass(frozen=True)
@@ -66,7 +102,7 @@ class SourceCatalogEntry:
     """单条进入 AI 上下文的确定性材料索引，用于验真与原文溯源解析。"""
 
     source_id: str
-    category: str  # history | critical | note | exam | lab | plan | order
+    category: str  # history | critical | note | exam | lab | plan | order | surgery | diagnosis | continuing | lab_master_reported
     summary_text: str
     rendered_sources: tuple[Row, ...]
     snippet: str = ""
@@ -77,6 +113,7 @@ class SourceCatalogEntry:
     previous_raw: str = ""
     current_raw: str = ""
     is_recovered_from_abnormal: bool = False
+    matched_report_id: str = ""
 
 
 def _parse_float(value: Any) -> float | None:
@@ -152,22 +189,56 @@ def select_ai_thinking_mode(
     return False, None, _AI_FAST_MAX_COMPLETION_TOKENS, "fast", "常规快速模式"
 
 
+def _match_order_to_exam(
+    order: Fact,
+    exam_facts: Sequence[tuple[str, Fact]],
+) -> str:
+    """仅按可靠业务键（order_id 完全一致）匹配在窗已回报检查/病理报告。
+
+    无共享可靠 order_id 时一律不自动关联，避免把未建立关联的增强/平扫、同部位或同名检查误判为同一回报。
+    """
+    if order.kind != "非药品医嘱":
+        return ""
+    order_id = (order.order_id or "").strip()
+    if not order_id:
+        return ""
+    best_sid = ""
+    best_delta = float("inf")
+    for sid, exam in exam_facts:
+        if exam.event_time < order.event_time:
+            continue
+        delta_sec = (exam.event_time - order.event_time).total_seconds()
+        if delta_sec > 36 * 3600:
+            continue
+        exam_id = (exam.order_id or "").strip()
+        if exam_id and exam_id == order_id and delta_sec < best_delta:
+            best_delta = delta_sec
+            best_sid = sid
+    return best_sid
+
+
 def build_ai_source_pack(ctx: BriefContext) -> tuple[dict[str, Any], dict[str, SourceCatalogEntry]]:
     """从已验真的 BriefContext 构造带稳定 source_id 的全量增量上下文包。
 
     检验项严格优先纳入全部异常/变化的 CORE_LAB_METRICS（含肝酶/白蛋白/血常规/肾功/电解质/血气/炎症），
-    避免多检验重症病例截断时丢失核心脏器异常。
+    避免多检验重症病例截断时丢失核心脏器异常；同时透传窗前持续用药基线、已完成手术、在院诊断、
+    跨查房持续线索及主表已回报但明细缺失的检验告警。
     """
     end_dt = ctx.end
     catalog: dict[str, SourceCatalogEntry] = {}
+    context_meta: dict[str, Any] = {
+        "specialty": ctx.review.specialty,
+        "stage": ctx.review.stage,
+        "hospital_day": ctx.day,
+        "window_hours": round(max(0.0, (ctx.end - ctx.start).total_seconds()) / 3600.0, 1),
+        "anchor_note": ctx.anchor,
+    }
+    if ctx.recent_surgeries:
+        latest_surg = max(ctx.recent_surgeries, key=lambda s: s.event_time)
+        postop_days = max(0, (ctx.end.date() - latest_surg.event_time.date()).days)
+        context_meta["postop_day"] = postop_days
     pack: dict[str, Any] = {
-        "context": {
-            "specialty": ctx.review.specialty,
-            "stage": ctx.review.stage,
-            "hospital_day": ctx.day,
-            "window_hours": round(max(0.0, (ctx.end - ctx.start).total_seconds()) / 3600.0, 1),
-            "anchor_note": ctx.anchor,
-        },
+        "context": context_meta,
         "previous_round_background": [],
         "critical_events": [],
         "clinical_notes_and_consults": [],
@@ -192,6 +263,91 @@ def build_ai_source_pack(ctx: BriefContext) -> tuple[dict[str, Any], dict[str, S
             }
         )
         catalog[sid] = SourceCatalogEntry(sid, "history", text[:120], _render_fact_sources(item), text[:420])
+
+    # 1.1) 已完成手术结构化事实（严格早于截点）
+    if ctx.recent_surgeries:
+        pack["recent_surgeries"] = []
+        for idx, surg in enumerate(ctx.recent_surgeries[:3], 1):
+            sid = f"S{idx}"
+            text = surg.local_text.strip()[:240]
+            if not text:
+                continue
+            postop_days = max(0, (end_dt.date() - surg.event_time.date()).days)
+            pack["recent_surgeries"].append(
+                {
+                    "source_id": sid,
+                    "kind": surg.kind,
+                    "surgery_date": surg.event_time.strftime("%Y-%m-%d"),
+                    "postop_day": postop_days,
+                    "text": text,
+                }
+            )
+            catalog[sid] = SourceCatalogEntry(sid, "surgery", text[:120], _render_fact_sources(surg), text[:320])
+
+    # 1.2) 在院核心诊断与跨窗口专科背景（严格排除出院诊断及截点后记录）
+    diag_entries: list[tuple[Fact, str]] = [(d, d.local_text.strip()[:240]) for d in ctx.active_diagnoses[:8]]
+    seen_diag_docs = {
+        (d.sources[0].table, d.sources[0].document_id, d.local_text[:40])
+        for d, _ in diag_entries
+        if d.sources
+    }
+    for chk in ctx.review.checks:
+        if chk.reason != "历史线索" or not isinstance(chk.reference, Fact):
+            continue
+        ref = chk.reference
+        sig = (ref.sources[0].table, ref.sources[0].document_id, ref.local_text[:40]) if ref.sources else ("", "", "")
+        if sig in seen_diag_docs:
+            continue
+        seen_diag_docs.add(sig)
+        diag_entries.append((ref, ref.local_text.strip()[:240]))
+    if diag_entries:
+        pack["inpatient_diagnoses_and_background"] = []
+        for idx, (dfact, dtext) in enumerate(diag_entries[:8], 1):
+            if not dtext:
+                continue
+            sid = f"D{idx}"
+            pack["inpatient_diagnoses_and_background"].append(
+                {
+                    "source_id": sid,
+                    "kind": dfact.kind,
+                    "when": dfact.event_time.strftime("%m-%d %H:%M"),
+                    "text": dtext,
+                }
+            )
+            catalog[sid] = SourceCatalogEntry(sid, "diagnosis", dtext[:120], _render_fact_sources(dfact), dtext[:320])
+
+    # 1.3) 跨查房持续临床线索（如已确诊静脉血栓、在位引流管、待随访病灶）
+    if ctx.review.continuing:
+        pack["continuing_issues"] = []
+        for idx, citem in enumerate(ctx.review.continuing[:6], 1):
+            sid = f"K{idx}"
+            orig = citem.origin
+            orig_text = render_fact_text(orig).strip()[:240]
+            if not orig_text:
+                continue
+            entry_obj: dict[str, Any] = {
+                "source_id": sid,
+                "topic": citem.name,
+                "origin_time": orig.event_time.strftime("%m-%d %H:%M"),
+                "origin_text": orig_text,
+            }
+            rendered_srcs = list(_render_fact_sources(orig))
+            snippet = f"{citem.name}：{orig_text}"
+            if citem.progress is not None:
+                prog_text = render_fact_text(citem.progress).strip()[:180]
+                if prog_text:
+                    entry_obj["latest_progress_time"] = citem.progress.event_time.strftime("%m-%d %H:%M")
+                    entry_obj["latest_progress"] = prog_text
+                    snippet += f"；后续进展：{prog_text}"
+                    rendered_srcs.extend(_render_fact_sources(citem.progress))
+            pack["continuing_issues"].append(entry_obj)
+            catalog[sid] = SourceCatalogEntry(
+                sid,
+                "continuing",
+                f"{citem.name}：{orig_text}"[:120],
+                tuple(rendered_srcs),
+                snippet[:400],
+            )
 
     # 2) 危急事件（全部优先保留）
     c_idx = 0
@@ -239,6 +395,7 @@ def build_ai_source_pack(ctx: BriefContext) -> tuple[dict[str, Any], dict[str, S
 
     # 4) 检查与病理报告
     e_idx = 0
+    exam_facts_indexed: list[tuple[str, Fact]] = []
     for fact in ctx.facts:
         if fact.kind in ("检查", "病理") and not fact.superseded and not fact.background_only:
             text = fact.local_text.strip()[:450]
@@ -248,6 +405,7 @@ def build_ai_source_pack(ctx: BriefContext) -> tuple[dict[str, Any], dict[str, S
             if e_idx > 8:
                 break
             sid = f"E{e_idx}"
+            exam_facts_indexed.append((sid, fact))
             pack["imaging_and_pathology"].append(
                 {
                     "source_id": sid,
@@ -277,7 +435,19 @@ def build_ai_source_pack(ctx: BriefContext) -> tuple[dict[str, Any], dict[str, S
             f.fact_id,
         )
     )
-    for idx, fact in enumerate(labs[:32], 1):
+    selected_labs: list[tuple[Fact, bool]] = [(f, False) for f in labs[:32]]
+    if len(selected_labs) < 32 and ctx.recent_lab_baselines:
+        in_win_keys = {(f.metric, f.specimen, f.unit) for f, _ in selected_labs}
+        for bfact in ctx.recent_lab_baselines:
+            if len(selected_labs) >= 32:
+                break
+            key = (bfact.metric, bfact.specimen, bfact.unit)
+            if key in in_win_keys:
+                continue
+            in_win_keys.add(key)
+            selected_labs.append((bfact, True))
+
+    for idx, (fact, is_pre_baseline) in enumerate(selected_labs, 1):
         sid = f"L{idx}"
         entry: dict[str, Any] = {
             "source_id": sid,
@@ -288,6 +458,8 @@ def build_ai_source_pack(ctx: BriefContext) -> tuple[dict[str, Any], dict[str, S
             "flag": fact.flag,
             "when": _relative_hours_label(fact.event_time, end_dt),
         }
+        if is_pre_baseline:
+            entry["window_scope"] = "窗前48h近期异常/变化基线（本窗暂未复查）"
         if fact.is_comparable and fact.previous_value:
             entry["previous"] = fact.previous_value
             entry["delta"] = fact.delta
@@ -318,6 +490,31 @@ def build_ai_source_pack(ctx: BriefContext) -> tuple[dict[str, Any], dict[str, S
             is_recovered_from_abnormal=bool(fact.is_recovered_from_abnormal),
         )
 
+    # 5.1) 检验主表已回报但明细缺失的诚实告警
+    reported_missing_by_order: dict[str, str] = {}
+    if ctx.reported_labs_missing_details:
+        pack["reported_labs_missing_details"] = []
+        for idx, mfact in enumerate(ctx.reported_labs_missing_details[:4], 1):
+            sid = f"M{idx}"
+            if mfact.order_id:
+                reported_missing_by_order[mfact.order_id] = sid
+            pack["reported_labs_missing_details"].append(
+                {
+                    "source_id": sid,
+                    "subject": mfact.display_name,
+                    "specimen": mfact.specimen or "未注明",
+                    "reported_at": mfact.event_time.strftime("%m-%d %H:%M"),
+                    "text": mfact.local_text,
+                }
+            )
+            catalog[sid] = SourceCatalogEntry(
+                sid,
+                "lab_master_reported",
+                mfact.local_text[:120],
+                _render_fact_sources(mfact),
+                mfact.local_text[:320],
+            )
+
     # 6) 上次计划
     for idx, task in enumerate(ctx.tasks[:8], 1):
         sid = f"P{idx}"
@@ -335,24 +532,87 @@ def build_ai_source_pack(ctx: BriefContext) -> tuple[dict[str, Any], dict[str, S
         )
         catalog[sid] = SourceCatalogEntry(sid, "plan", text[:120], _render_fact_sources(task), text[:320])
 
-    # 7) 关键临床医嘱（已排除耗材并限备血 <= 1，明确标注“未证明已执行”）
+    # 7) 关键临床医嘱（已排除耗材并限备血 <= 1，补充窗前持续用药基线与已回报检查匹配）
     for idx, order in enumerate(filter_clinical_orders(ctx.facts)[:15], 1):
         sid = f"O{idx}"
         name = order.display_name.strip()[:120] or order.local_text.strip()[:120]
         if not name:
             continue
-        pack["key_orders_not_yet_proven_executed"].append(
-            {
-                "source_id": sid,
-                "kind": order.kind,
-                "category": order.order_category,
-                "status": order.order_status,
-                "when": _relative_hours_label(order.event_time, end_dt),
-                "name": name,
-            }
+        matched_exam_sid = _match_order_to_exam(order, exam_facts_indexed)
+        matched_missing_master_sid = reported_missing_by_order.get(order.order_id, "") if order.order_id else ""
+        order_entry: dict[str, Any] = {
+            "source_id": sid,
+            "kind": order.kind,
+            "category": order.order_category,
+            "status": order.order_status,
+            "when": _relative_hours_label(order.event_time, end_dt),
+            "name": name,
+        }
+        snippet_parts = [name, order.order_status, _relative_hours_label(order.event_time, end_dt)]
+        if order.order_prior_count > 0:
+            first_str = order.order_prior_first_time.strftime("%m-%d %H:%M") if order.order_prior_first_time else ""
+            last_str = order.order_prior_last_time.strftime("%m-%d %H:%M") if order.order_prior_last_time else ""
+            current_str = order.event_time.strftime("%m-%d %H:%M") if order.event_time else ""
+            if order.kind == "药品医嘱":
+                is_cont = bool(order.order_is_continuation)
+                if is_cont:
+                    prior_note = (
+                        f"窗口前存在未停用的长期同类药品医嘱（窗前共 {order.order_prior_count} 条/"
+                        f"{order.order_prior_days} 天，首次 {first_str}，最近 {last_str}；"
+                        "仅反映客观开立历史，请结合病程评估持续用药情况）"
+                    )
+                elif order.order_prior_count == 1:
+                    prior_note = (
+                        f"窗口前有 1 条同类药品开立记录（时间 {first_str}；"
+                        "仅反映客观开立历史，未证实连续续开，请结合病程判断治疗变化）"
+                    )
+                else:
+                    prior_note = (
+                        f"窗口前有 {order.order_prior_count} 条同类药品开立记录（覆盖 {order.order_prior_days} 天，"
+                        f"首次 {first_str}，最近 {last_str}；仅反映客观开立历史，未证实连续续开，请结合病程判断治疗变化）"
+                    )
+                order_entry["prior_use_baseline"] = {
+                    "is_continuous_renewal": is_cont,
+                    "first_order_time": first_str,
+                    "last_prior_order_time": last_str,
+                    "prior_order_count": order.order_prior_count,
+                    "prior_active_days": order.order_prior_days,
+                    "prior_order_statuses": list(order.order_prior_statuses),
+                    "prior_executed_count": order.order_prior_executed_count,
+                    "current_order_time": current_str,
+                    "order_status": order.order_status,
+                    "note": prior_note,
+                }
+                snippet_parts.append(
+                    f"窗前同类医嘱 {order.order_prior_count} 条/{order.order_prior_days} 天（首次 {first_str}）"
+                )
+            else:
+                order_entry["prior_order_history"] = {
+                    "first_order_time": first_str,
+                    "last_prior_order_time": last_str,
+                    "prior_order_count": order.order_prior_count,
+                    "prior_active_days": order.order_prior_days,
+                    "prior_order_statuses": list(order.order_prior_statuses),
+                    "note": "窗口前曾开立同类非药品医嘱（仅反映历史开立记录，不代表持续用药续配或已执行）",
+                }
+        if matched_exam_sid:
+            order_entry["matched_report_source_id"] = matched_exam_sid
+            order_entry["report_status"] = "已回报正式报告，请直接结合对应检查报告陈述结果，勿标为待追踪或仅见开立医嘱"
+            snippet_parts.append("已有正式报告回报")
+        elif matched_missing_master_sid:
+            order_entry["matched_report_master_id"] = matched_missing_master_sid
+            order_entry["report_status"] = "检验主表已回报但明细缺失，请提醒在LIS核查结果，勿误判为未出报告"
+            snippet_parts.append("主表已回报但明细缺失")
+        pack["key_orders_not_yet_proven_executed"].append(order_entry)
+        order_snippet = " · ".join(filter(None, snippet_parts))
+        catalog[sid] = SourceCatalogEntry(
+            sid,
+            "order",
+            name[:120],
+            _render_fact_sources(order),
+            order_snippet[:280],
+            matched_report_id=matched_exam_sid,
         )
-        order_snippet = " · ".join(filter(None, (name, order.order_status, _relative_hours_label(order.event_time, end_dt))))
-        catalog[sid] = SourceCatalogEntry(sid, "order", name[:120], _render_fact_sources(order), order_snippet[:240])
 
     return pack, catalog
 
@@ -364,13 +624,15 @@ _PROMPT_HEADER = (
     "必须严格遵守：\n"
     "1. 严禁编造材料中未出现的症状、体征、数值、诊断或治疗；材料不足的板块输出空数组 []。\n"
     "2. 每一条输出必须附带实际支撑它的 source_ids（只能使用输入 JSON 中已有的 source_id，可关联多条跨源证据）。\n"
-    "3. 严禁把“开立医嘱”或“备血/检查申请”说成“已完成/已执行”，仅见医嘱时状态必须写“仅见开立医嘱，待核实执行”。\n"
-    "4. 若较早会诊/病程转述与较新检验数值方向相反，必须并列说明两处时点与数值，不可互相覆盖。\n"
-    "5. 优先按临床问题聚合（clinical_problems 最多 5 项，危急事件必须排第 1）：把同一问题的当前情况、较前变化与床旁核实聚在同一条里，避免在不同板块反复重复同一件事。\n"
-    "6. clinical_problems 的 status 必须有客观病历依据（危急|加重|新增|持续|改善|待核实），无前后对比时严禁编造“改善/加重”；evidence_quote 摘取材料中 10~30 字核心原句片段用于原文高亮。\n"
-    "7. 严谨推断边界：跨源关联时只陈述客观共存事实与待核查方向，不擅自推导未经证实的因果机制（如勿把镇静药物臆断为低PaCO2/通气过度的原因）；严禁夸大数值增幅（增幅未达 100%/2倍 时严禁写“翻倍”，应写客观前后值或准确增幅/显著升高）；表述数值与参考范围关系时必须严格核对大小（如实测值已大于参考下限时严禁写“未达正常下限以上”，可写“已恢复至正常下限附近/略高于下限”）。\n"
-    "8. 追问安全边界：bedside_check 仅限病史询问、床旁查体核对、监护/呼吸机参数确认或待回结果追踪，严禁建议对高危患者执行诱发风险的操作测试（如严禁对洼田饮水4级等重度吞咽障碍患者建议再次饮水试吞）。\n"
-    "9. 临床简明风格：单字段控制在 45 字以内，直接给临床结论与关键数值。仅输出合法 JSON，不要输出额外解释或 Markdown 围栏。\n\n"
+    "3. 严禁把“开立医嘱”或“备血/检查申请”说成“已完成/已执行”，仅见医嘱时状态必须写“仅见开立医嘱，待核实执行”；若医嘱已通过可靠业务键标注 matched_report_source_id，可直接结合对应报告陈述结果；若检查医嘱与检查报告未建立业务键关联，应分开客观呈现，严禁强行宣称该医嘱已回报正式报告。\n"
+    "4. 重复用药客观呈现：凡药品医嘱带有 prior_use_baseline（含首次开立时间、窗前开立次数与天数及 is_continuous_renewal 标记），应结合病程与既有开立历史客观判断，严禁仅凭窗内重复开立医嘱即推断为“首次启用”“治疗升级”或“血流动力学突然恶化”，更不得仅凭重复开立置顶为“危急”问题；无法确认临床变更时仅客观陈述本窗开立记录；非药品检验/检查医嘱的重复开立属常规复查，严禁误称为“持续用药续配”。\n"
+    "5. 兼顾在院主诊与持续线索：结合 inpatient_diagnoses_and_background、recent_surgeries、continuing_issues 与窗前近期异常检验基线（window_scope）把握核心住院主诊、术后分期及重要合并症（如血栓、电解质紊乱）；若 reported_labs_missing_details 提示主表已回报但明细缺失，应诚实提示在 LIS 核查具体数值，严禁捏造检验结果或误报为未出报告。\n"
+    "6. 若较早会诊/病程转述与较新检验数值方向相反，必须并列说明两处时点与数值，不可互相覆盖；plan_followup 仅围绕 previous_plans 核对落实情况，勿把与上次计划无关的常规临时医嘱混入 plan_followup。\n"
+    "7. 优先按临床问题聚合（clinical_problems 最多 5 项，危急事件必须排第 1）：把同一问题的当前情况、较前变化与床旁核实聚在同一条里，避免在不同板块反复重复同一件事。\n"
+    "8. clinical_problems 的 status 必须有客观病历依据（危急|加重|新增|持续|改善|待核实），无前后对比时严禁编造“改善/加重”；evidence_quote 摘取材料中 10~30 字核心原句片段用于原文高亮。\n"
+    "9. 严谨推断边界：跨源关联时只陈述客观共存事实与待核查方向，不擅自推导未经证实的因果机制（如勿把镇静/镇痛药物臆断为低PaCO2/通气过度的原因）；严禁夸大数值增幅（增幅未达 100%/2倍 时严禁写“翻倍”，应写客观前后值或准确增幅/显著升高）；表述数值与参考范围关系时必须严格核对大小（如实测值已大于参考下限时严禁写“未达正常下限以上”，可写“已恢复至正常下限附近/略高于下限”）。\n"
+    "10. 追问安全边界：bedside_check 仅限病史询问、床旁查体核对、监护/呼吸机参数确认或待回结果追踪，严禁建议对高危患者执行诱发风险的操作测试（如严禁对洼田饮水4级等重度吞咽障碍患者建议再次饮水试吞）。\n"
+    "11. 临床简明风格与净输出：单字段控制在 45 字以内，直接给临床结论与关键数值。严禁在任何面向医生的正文字段中输出内部编号（如 P1/P2/O3/L1/E1/N1/H1/C1/D1/S1/K1）或输入 JSON 的英文字段名（如 imaging_and_pathology、previous_plans 等），来源引用一律仅放在 source_ids 数组中。仅输出合法 JSON，不要输出额外解释或 Markdown 围栏。\n\n"
     "输出 JSON 结构：\n"
     "{\n"
     '  "clinical_problems": [\n'
@@ -474,8 +736,118 @@ def _attach_citations(verified: dict[str, list[Row]]) -> list[Row]:
     return citations
 
 
+def _format_decimal_delta(prev_num: Any, curr_num: Any, *, blocked: bool) -> str:
+    if blocked or prev_num is None or curr_num is None:
+        return ""
+    try:
+        diff = round(float(curr_num) - float(prev_num), 4)
+    except (TypeError, ValueError):
+        return ""
+    text = f"{diff:+g}"
+    return text
+
+
 def extract_lab_trends(ctx: BriefContext) -> list[Row]:
-    """确定性提取窗口内具备前后可比数值的结构化检验变化表（零模型，100% 数值保真）。"""
+    """确定性提取窗口内具备前后可比数值的结构化检验变化表（零模型，统一消费公共 clinical_lab_trends；本窗无检验时在同一公共计算结果中回退窗前48h异常/恢复基线）。"""
+    has_unified = isinstance(ctx.lab_trends, Mapping) and "items" in ctx.lab_trends
+    if has_unified:
+        unified_items = ctx.lab_trends.get("items")
+        if not isinstance(unified_items, list):
+            return []
+
+        def _build_unified_row(item: Mapping[str, Any], *, window_scope: str = "") -> Row | None:
+            points = item.get("points")
+            if not isinstance(points, list) or len(points) < 2:
+                return None
+            latest = points[-1]
+            prev = points[-2]
+            latest_time = str(latest.get("time") or "")
+            warnings = list(item.get("warnings") or ())
+            latest_comp = item.get("latest_comparison") if isinstance(item.get("latest_comparison"), Mapping) else None
+            if latest_comp is not None:
+                is_comparable = bool(latest_comp.get("is_comparable"))
+                blocked_reason = str(latest_comp.get("blocked_reason") or "")
+                delta = str(latest_comp.get("delta") or "") if is_comparable else ""
+                numeric_change = str(latest_comp.get("numeric_change") or "")
+                reference_shift = str(latest_comp.get("reference_shift") or "")
+                clinical_direction = str(latest_comp.get("clinical_direction") or "")
+            else:
+                # 仅兼容未携带 latest_comparison 的极简外部结构，仍依据结构化布尔标志而非中文文案判断
+                is_comparable = bool(item.get("is_comparable", False))
+                blocked_reason = str(item.get("comparability_blocked_reason") or "")
+                delta = _format_decimal_delta(prev.get("value_num"), latest.get("value_num"), blocked=not is_comparable)
+                numeric_change = str(item.get("numeric_change") or "")
+                reference_shift = str(item.get("reference_shift") or "")
+                clinical_direction = str(item.get("clinical_direction") or "")
+            canonical_name = str(item.get("canonical_name") or "")
+            row_entry: Row = {
+                "trend_key": str(item.get("trend_key") or ""),
+                "name": _short_item_label(canonical_name, max_len=16) or canonical_name,
+                "canonical_name": canonical_name,
+                "specimen": str(item.get("specimen") or ""),
+                "specimen_status": str(item.get("specimen_status") or ""),
+                "previous": str(prev.get("value_raw") or ""),
+                "current": str(latest.get("value_raw") or ""),
+                "delta": delta,
+                "unit": str(item.get("unit") or ""),
+                "flag": str(latest.get("abnormal_indicator") or ""),
+                "reference": str(latest.get("reference_range") or ""),
+                "time": latest_time,
+                "document_id": str(latest.get("document_id") or ""),
+                "comparison_basis": "previous_to_latest",
+                "is_comparable": is_comparable,
+                "comparability_blocked_reason": blocked_reason,
+                "numeric_change": numeric_change,
+                "reference_shift": reference_shift,
+                "clinical_direction": clinical_direction,
+                "point_count": len(points),
+                "course_numeric_change": str(item.get("numeric_change") or ""),
+                "course_reference_shift": str(item.get("reference_shift") or ""),
+                "course_clinical_direction": str(item.get("clinical_direction") or ""),
+                "is_abnormal_series": bool(item.get("is_abnormal_series")),
+                "warnings": warnings,
+            }
+            if window_scope:
+                row_entry["window_scope"] = window_scope
+            return row_entry
+
+        rows: list[Row] = []
+        for item in unified_items:
+            if not isinstance(item, Mapping):
+                continue
+            points = item.get("points")
+            if not isinstance(points, list) or len(points) < 2:
+                continue
+            latest_dt = parse_time(str(points[-1].get("time") or ""))
+            if latest_dt is None or latest_dt < ctx.start:
+                continue
+            built = _build_unified_row(item)
+            if built is not None:
+                rows.append(built)
+            if len(rows) >= 8:
+                break
+        if not rows and ctx.recent_lab_baselines:
+            cutoff_lower = ctx.end - timedelta(hours=48)
+            for item in unified_items:
+                if not isinstance(item, Mapping):
+                    continue
+                points = item.get("points")
+                if not isinstance(points, list) or len(points) < 2:
+                    continue
+                latest_dt = parse_time(str(points[-1].get("time") or ""))
+                if latest_dt is None or latest_dt >= ctx.start or latest_dt < cutoff_lower:
+                    continue
+                if not item.get("is_abnormal_series"):
+                    continue
+                built = _build_unified_row(item, window_scope="窗前48h基线")
+                if built is not None:
+                    rows.append(built)
+                if len(rows) >= 8:
+                    break
+        # 公共计算器已执行时绝不回退旧 facts 重建（防止被排除的作废/删除记录重新进入趋势）
+        return rows
+
+    # 兜底：仅用于直接构造最小 BriefContext（未运行公共计算器、lab_trends 为空字典）的单元测试兼容。
     comparable = [
         fact
         for fact in ctx.facts
@@ -485,6 +857,12 @@ def extract_lab_trends(ctx: BriefContext) -> list[Row]:
         and fact.is_comparable
         and fact.previous_value
     ]
+    if not comparable and ctx.recent_lab_baselines:
+        comparable = [
+            fact
+            for fact in ctx.recent_lab_baselines
+            if fact.kind == "检验" and fact.is_comparable and fact.previous_value
+        ]
     comparable.sort(
         key=lambda f: (
             f.metric not in CORE_LAB_METRICS,
@@ -494,7 +872,7 @@ def extract_lab_trends(ctx: BriefContext) -> list[Row]:
             f.display_name,
         )
     )
-    rows: list[Row] = []
+    rows = []
     for fact in comparable[:8]:
         src = fact.sources[0] if fact.sources else None
         rows.append(
@@ -554,6 +932,86 @@ def _clean_text(value: Any, *, max_len: int = 160) -> str:
     return " ".join(value.split())[:max_len]
 
 
+def _sanitize_internal_refs(text: str, catalog: Mapping[str, SourceCatalogEntry]) -> str:
+    """清理医生可见正文里误泄的内部提示词字段名与 catalog source_id（如 P2/P3/O3、imaging_and_pathology），
+    完整保留原句医学事实与独立引用角标 [1][2]，绝不误伤 SpO2/PaO2/PaCO2/P2>A2/L1椎体 等医学缩写。"""
+    if not text:
+        return ""
+    out = text
+    for key, label in _INTERNAL_JSON_KEY_LABELS:
+        if key in out:
+            out = re.sub(rf"(?<![A-Za-z0-9_]){re.escape(key)}(?![A-Za-z0-9_])", label, out)
+
+    valid_ids = [sid for sid in catalog.keys() if re.fullmatch(r"[A-Z][0-9]{1,3}", sid)]
+    if not valid_ids:
+        return out
+    id_alt = "|".join(re.escape(sid) for sid in sorted(valid_ids, key=len, reverse=True))
+
+    # 1) 去除括号内纯内部编号标注，如（O3）、(P1、P2)、[E1]、(见O3)
+    out = re.sub(
+        rf"[（(\[]\s*(?:{_ID_PRECEDE_REFS}\s*)?(?:{id_alt})(?:\s*[,，、/]\s*(?:{id_alt}))*\s*[）)\]]",
+        "",
+        out,
+    )
+
+    def _label_for(sid: str, next_char: str = "") -> str:
+        entry = catalog.get(sid)
+        cat = entry.category if entry else ""
+        if cat == "order" and next_char in ("新", "开"):
+            return "已"
+        return _CATEGORY_NATURAL_LABELS.get(cat, "相关记录")
+
+    # 2) 替换多编号并列引用，如 "P1、P2记录..." / "P2/P3" / "P2与O3"
+    def _replace_conj(match: re.Match[str]) -> str:
+        la = _label_for(match.group("a"))
+        lb = _label_for(match.group("b"))
+        conj = match.group("conj")
+        return la if la == lb else f"{la}{conj}{lb}"
+
+    out = re.sub(
+        rf"(?<![A-Za-z0-9_\-])(?P<a>{id_alt})\s*(?P<conj>[和与及])\s*(?P<b>{id_alt})(?![A-Za-z0-9_])",
+        _replace_conj,
+        out,
+    )
+
+    def _replace_list(match: re.Match[str]) -> str:
+        first_id = match.group("first")
+        suffix = match.group("suffix") or ""
+        return _label_for(first_id, suffix[:1]) + suffix
+
+    out = re.sub(
+        rf"(?<![A-Za-z0-9_\-])(?P<first>{id_alt})(?:\s*[,，、/]\s*(?:{id_alt}))+(?P<suffix>{_ID_FOLLOW_VERBS})?",
+        _replace_list,
+        out,
+    )
+
+    # 3) 替换主语/归因位置单个内部编号，如 "P3记录..." / "P2要求..." / "O3新开..."
+    def _replace_subject(match: re.Match[str]) -> str:
+        sid = match.group("sid")
+        verb = match.group("verb")
+        return _label_for(sid, verb[:1]) + verb
+
+    out = re.sub(
+        rf"(?<![A-Za-z0-9_\-])(?P<sid>{id_alt})(?![A-Za-z0-9_])\s*(?P<verb>{_ID_FOLLOW_VERBS})",
+        _replace_subject,
+        out,
+    )
+
+    # 4) 替换引导词后的单个内部编号，如 "见E1" / "依据P2" / "参考O3"
+    def _replace_after_ref(match: re.Match[str]) -> str:
+        lead = match.group("lead")
+        sid = match.group("sid")
+        return f"{lead}{_label_for(sid)}"
+
+    out = re.sub(
+        rf"(?P<lead>{_ID_PRECEDE_REFS})\s*(?P<sid>{id_alt})(?![A-Za-z0-9_])",
+        _replace_after_ref,
+        out,
+    )
+
+    return " ".join(out.split())
+
+
 def _promote_critical_items(items: list[Row], critical_ids: set[str], pinned: list[Row]) -> list[Row]:
     """稳定前置已引用危急来源的模型卡片，再接未引用自动补卡，最后按原序保留全部普通条目。"""
     cited_critical: list[Row] = []
@@ -606,10 +1064,10 @@ def verify_ai_briefing(
             item_entries = [catalog[sid] for sid in good_sids]
             built: Row | None = None
             if section == "clinical_problems":
-                title = _clean_text(item.get("title"), max_len=60)
-                current = _clean_text(item.get("current_situation"), max_len=140)
-                change_summary = _clean_text(item.get("change_summary"), max_len=100)
-                bedside_check = _clean_text(item.get("bedside_check"), max_len=120)
+                title = _sanitize_internal_refs(_clean_text(item.get("title"), max_len=60), catalog)
+                current = _sanitize_internal_refs(_clean_text(item.get("current_situation"), max_len=140), catalog)
+                change_summary = _sanitize_internal_refs(_clean_text(item.get("change_summary"), max_len=100), catalog)
+                bedside_check = _sanitize_internal_refs(_clean_text(item.get("bedside_check"), max_len=120), catalog)
                 quote = _clean_text(item.get("evidence_quote"), max_len=80)
                 status = _clean_text(item.get("status"), max_len=12)
                 if status not in _VALID_PROBLEM_STATUSES:
@@ -631,7 +1089,7 @@ def verify_ai_briefing(
                         "pinned_critical": False,
                     }
             elif section == "clinical_changes":
-                summary = _clean_text(item.get("summary"))
+                summary = _sanitize_internal_refs(_clean_text(item.get("summary")), catalog)
                 trend = _clean_text(item.get("trend"), max_len=8)
                 if trend not in _VALID_CHANGE_TRENDS:
                     trend = ""
@@ -645,17 +1103,32 @@ def verify_ai_briefing(
                 if summary:
                     built = {"summary": summary, "trend": trend, "source_ids": good_sids, "sources": sources}
             elif section == "plan_followup":
-                plan = _clean_text(item.get("plan"))
-                detail = _clean_text(item.get("detail"))
-                status = _clean_text(item.get("status"), max_len=24)
-                if status not in _VALID_PLAN_STATUSES:
-                    status = "未见落实记录"
+                plan = _sanitize_internal_refs(_clean_text(item.get("plan")), catalog)
+                detail = _sanitize_internal_refs(_clean_text(item.get("detail")), catalog)
+                raw_status = _clean_text(item.get("status"), max_len=24)
+                status_valid = raw_status in _VALID_PLAN_STATUSES
+                status = raw_status if status_valid else "未见落实记录"
+                # 若引用的检查/检验医嘱已有在窗正式报告回报，自动挂接报告来源并避免误降级为“仅见开立医嘱”。
+                matched_reports = [
+                    catalog[sid].matched_report_id
+                    for sid in good_sids
+                    if catalog[sid].matched_report_id and catalog[sid].matched_report_id in valid_ids
+                ]
+                for rep_sid in matched_reports:
+                    if rep_sid not in good_sids:
+                        good_sids.append(rep_sid)
+                if matched_reports:
+                    sources = _resolve_sources(good_sids, catalog)
+                    if status == _ORDER_ONLY_PLAN_STATUS:
+                        status = "已见落实线索"
                 categories = {catalog[sid].category for sid in good_sids}
-                # 硬边界：仅凭医嘱（或计划+医嘱）没有任何病程/检验/检查/危急佐证，绝不允许标成“已见落实线索”
+                # 硬边界：仅凭医嘱（或计划+医嘱）没有任何病程/检验/检查/危急佐证，绝不允许标成“已见落实线索”；
+                # 但若模型已保守标为“未见落实记录”或“部分进展”（如前置条件已开而目标药未开），不得错误覆盖为“仅见开立医嘱”。
                 if "order" in categories and not (categories & _EXECUTION_PROOF_CATEGORIES):
-                    if status != _ORDER_ONLY_PLAN_STATUS:
-                        stats["order_status_downgraded"] += 1
-                    status = _ORDER_ONLY_PLAN_STATUS
+                    if status == "已见落实线索" or not status_valid:
+                        if status != _ORDER_ONLY_PLAN_STATUS:
+                            stats["order_status_downgraded"] += 1
+                        status = _ORDER_ONLY_PLAN_STATUS
                 if plan:
                     built = {
                         "plan": plan,
@@ -665,12 +1138,12 @@ def verify_ai_briefing(
                         "sources": sources,
                     }
             elif section == "unresolved_issues":
-                issue = _clean_text(item.get("issue"))
+                issue = _sanitize_internal_refs(_clean_text(item.get("issue")), catalog)
                 if issue:
                     built = {"issue": issue, "source_ids": good_sids, "sources": sources}
             elif section == "round_focus":
-                title = _clean_text(item.get("title"), max_len=80)
-                reason = _clean_text(item.get("reason"))
+                title = _sanitize_internal_refs(_clean_text(item.get("title"), max_len=80), catalog)
+                reason = _sanitize_internal_refs(_clean_text(item.get("reason")), catalog)
                 if title:
                     built = {
                         "title": title,
@@ -680,8 +1153,8 @@ def verify_ai_briefing(
                         "pinned_critical": False,
                     }
             elif section == "bedside_questions":
-                question = _clean_text(item.get("question"))
-                target = _clean_text(item.get("target"), max_len=100)
+                question = _sanitize_internal_refs(_clean_text(item.get("question")), catalog)
+                target = _sanitize_internal_refs(_clean_text(item.get("target"), max_len=100), catalog)
                 if question:
                     built = {
                         "question": question,

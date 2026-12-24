@@ -189,12 +189,28 @@ def ordinary_snapshot():
     return snapshot(configuration(), INDEPENDENT_CDM)
 
 
+def _patient_panorama_visit_id(request: Request) -> str:
+    vid = str(request.path_params.get("visit_id") or "").strip()
+    if vid:
+        return vid
+    parts = request.url.path.strip("/").split("/")
+    if len(parts) >= 5 and parts[:3] == ["api", "v1", "patient-panorama"]:
+        return parts[3].strip()
+    return ""
+
+
 async def prepare_task_material_request(request: Request) -> None:
     """读取认证后需参与来源选择的正文信息，来源配置只从服务端取得。"""
+    path = request.url.path.rstrip("/")
     is_discharge_draft_write = (
-        request.method == "PUT" and request.url.path == "/api/v1/discharge-records/draft-session"
+        request.method == "PUT" and path == "/api/v1/discharge-records/draft-session"
     )
-    is_supported_post = request.method == "POST" and request.url.path in {
+    is_panorama_post = (
+        request.method == "POST"
+        and path.startswith("/api/v1/patient-panorama/")
+        and path.endswith(("/summary", "/ward-round/focus", "/ward-round/ai-briefing"))
+    )
+    is_supported_post = request.method == "POST" and path in {
         "/api/v1/qc/sichuan/workspace/batch-jobs",
         "/api/v1/qc/sichuan/workspace/remediation-copy",
         "/api/v1/discharge-records/prepare",
@@ -205,13 +221,24 @@ async def prepare_task_material_request(request: Request) -> None:
         "/api/v1/discharge-records/draft-session/load",
         "/api/v1/discharge-records/lab-trends",
     }
-    if not is_supported_post and not is_discharge_draft_write:
+    if not is_supported_post and not is_discharge_draft_write and not is_panorama_post:
         return
     try:
         payload = await request.json()
     except ValueError:
         return  # 请求体合同仍交由路由校验。
     if not isinstance(payload, dict):
+        return
+    if is_panorama_post:
+        path_vid = _patient_panorama_visit_id(request)
+        body_vid = str(payload.get("visit_id") or "").strip()
+        if body_vid and path_vid and body_vid != path_vid:
+            raise HTTPException(422, "clinical_material_identity_unavailable")
+        request.state.patient_panorama_identity = {
+            "institute_id": str(payload.get("institute_id") or "").strip(),
+            "patient_id": str(payload.get("patient_id") or "").strip(),
+            "visit_id": path_vid or body_vid,
+        }
         return
     if request.url.path.startswith("/api/v1/discharge-records/"):
         fields = ("institute_id", "patient_id", "visit_id")
@@ -271,6 +298,7 @@ def prepare_request(request: Request) -> None:
         "/api/v1/quality-reports",
         "/api/v1/core-system-reports",
         "/api/v1/custom-qc/workspace",
+        "/api/v1/patient-panorama/",
     )
     paths = (
         "/api/medical-records",
@@ -283,11 +311,26 @@ def prepare_request(request: Request) -> None:
     )
     # 样本集和其它业务API仍属业务库，不让全局默认改变1026或管理操作。
     path = request.url.path
+    is_patient_panorama = path.startswith("/api/v1/patient-panorama/")
     is_record_review_current = (
         request.method == "GET" and path == "/api/v1/record-reviews/current"
     )
     if request.method == "POST" and path == "/api/v1/qc/sichuan/workspace/batch-jobs" and getattr(request.state, "registered_pdf_task_source", None):
         request.state.clinical_source = request.state.registered_pdf_task_source
+        return
+    is_discharge_style_config = (
+        path == "/api/v1/discharge-records/style-profiles"
+        or path.startswith("/api/v1/discharge-records/style-profiles/")
+    )
+    if is_discharge_style_config:
+        # 出院记录科室风格配置仅读写业务库 sync_config_registry，不涉及任何临床患者表读取。
+        header = request.headers.get("x-clinical-source")
+        query = request.query_params.get("source_id")
+        if header and query and header != query:
+            raise HTTPException(422, "clinical_source_selection_conflict")
+        if (header or query) and (header or query) not in IDS:
+            raise HTTPException(422, "unknown_clinical_source")
+        request.state.clinical_source = legacy_snapshot()
         return
     result_case = getattr(request.state, "remediation_result_identity", None)
     if (
@@ -313,10 +356,17 @@ def prepare_request(request: Request) -> None:
         return
     # 停用旧普通病例入口不能让已登记的1026副本/历史展示不可读。
     from .validation_material_source import is_material_copy, material_source_schema
-    identity = result_case or {
+    panorama_case = getattr(request.state, "patient_panorama_identity", None) if is_patient_panorama else None
+    identity = result_case or panorama_case or {
         key: request.query_params.get(key) or request.path_params.get(key) or ""
         for key in ("institute_id", "patient_id", "visit_id")
     }
+    if is_patient_panorama:
+        path_vid = _patient_panorama_visit_id(request)
+        if identity.get("visit_id") and path_vid and identity["visit_id"] != path_vid:
+            raise HTTPException(422, "clinical_material_identity_unavailable")
+        if path_vid and not identity.get("visit_id"):
+            identity = {**identity, "visit_id": path_vid}
     # 最新结果接口的 record_id 明确定义为就诊号，仅在这一条路由归一化。
     record_id = request.path_params.get("record_id")
     if (request.method == "GET" and record_id
@@ -324,7 +374,7 @@ def prepare_request(request: Request) -> None:
         if identity["visit_id"] and identity["visit_id"] != record_id:
             raise HTTPException(422, "clinical_material_identity_unavailable")
         identity["visit_id"] = record_id
-    reads_case = request.method == "GET" or result_case is not None or mdt_request
+    reads_case = request.method == "GET" or result_case is not None or panorama_case is not None or mdt_request or is_patient_panorama
     if reads_case and is_material_copy(identity["patient_id"], identity["visit_id"]):
         job_id = request.query_params.get("job_id") if path.startswith("/api/v1/emr/") else None
         if not all(identity.values()):
@@ -361,7 +411,26 @@ def prepare_request(request: Request) -> None:
                 raise PipelineError("clinical_source_selection_conflict", 409)
             request.state.clinical_source = selection
         else:
-            settings = configuration()
+            try:
+                settings = configuration()
+            except PipelineError as cfg_err:
+                # 仅非生产、未配置独立 CDM 凭据且未显式指定来源的本地 SQLite 测试库缺失配置表时，按未启用独立 CDM 处理；
+                # 生产环境或任何已配置独立 CDM 的环境严格 fail-closed 503。
+                if (
+                    is_patient_panorama
+                    and cfg_err.code == "clinical_source_configuration_unavailable"
+                    and not (header or query)
+                    and not os.getenv("CDM_PGPASSFILE", "").strip()
+                    and os.getenv("ENV", "development").lower() not in {"prod", "production"}
+                ):
+                    from ..database import connection as db_connection
+                    bind_dialect = str(getattr(getattr(db_connection.engine, "dialect", None), "name", "") or "").lower()
+                    if bind_dialect == "sqlite":
+                        settings = SourceSettings(**_FIXED_SETTINGS) if fixed_cdm() else SourceSettings()
+                    else:
+                        raise
+                else:
+                    raise
             # 单源部署不允许旧链接切回原库；兼容模式仅供保留原部署与隔离回归。
             if fixed_cdm():
                 if (header or query) not in (None, INDEPENDENT_CDM):
@@ -379,6 +448,7 @@ def prepare_request(request: Request) -> None:
                     settings.default_source
                     if path.endswith("/workstation")
                     or mdt_request
+                    or is_patient_panorama
                     or path.startswith(cdm_fallback_prefixes)
                     or is_record_review_current
                     or (request.method == "POST" and not result_case)

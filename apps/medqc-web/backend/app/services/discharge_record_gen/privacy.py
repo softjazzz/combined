@@ -169,6 +169,9 @@ def collect_discharge_identities(material: Any) -> tuple[tuple[str, ...], tuple[
     ids = material.identity
     coords = (ids["institute_id"], ids["patient_id"], ids["visit_id"])
     rows: list[Mapping[str, Any]] = [material.registration, material.frontpage]
+    patient_info = getattr(material, "patient_info", None)
+    if isinstance(patient_info, Mapping) and patient_info:
+        rows.append(patient_info)
     for doc in material.documents:
         raw = doc.get("raw") if isinstance(doc, Mapping) else None
         if isinstance(raw, Mapping):
@@ -229,6 +232,23 @@ def collect_discharge_identities(material: Any) -> tuple[tuple[str, ...], tuple[
         reverse=True,
     )
     return tuple(sorted(patient_names, key=len, reverse=True)), tuple(all_identities), tuple(clean_staff)
+
+
+def evaluate_identity_readiness(
+    material: Any,
+    *,
+    patient_names: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """准备阶段与生成阶段共用的患者身份可用性门禁判定（绝不降级脱敏保护）。"""
+    if patient_names is None:
+        patient_names, _, _ = collect_discharge_identities(material)
+    ready = bool(patient_names)
+    return {
+        "ready": ready,
+        "code": "ok" if ready else "missing_patient_identity",
+        "missing_fields": [] if ready else ["patient_name"],
+        "blocking_reason": "" if ready else "患者身份上下文不完整，未调用模型",
+    }
 
 
 def _is_generic_hospital_phrase(word: str) -> bool:

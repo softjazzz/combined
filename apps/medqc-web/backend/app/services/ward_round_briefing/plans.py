@@ -41,9 +41,10 @@ _ACTION_RE = re.compile(r"(复查|复测|复评|完善|会诊|评估|观察|监�
 _SITE_RE = re.compile(r"(双下肢|左下肢|右下肢|下肢|右上肢|左上肢|上肢|胸部|头颅|颅脑|腹部|腰椎|胸椎|颈椎|肺部?|肝脏?|肾脏?|膝关节|髋关节|踝关节|切口|创面)")
 _TOPICS = re.compile(
     r"血常规|血气(?:分析)?|肝功(?:能)?|肾功(?:能)?|电解质|血糖|血压|体温|血氧|尿量|出入量|"
-    r"血钾|血钠|肌酐|血红蛋白|白蛋白|感染指标|炎症指标|凝血功能|心电图|胃镜|肠镜|胃管|鼻饲|导尿管|"
+    r"血钾|血钠|肌酐|血红蛋白|白蛋白|感染指标|炎症指标|凝血功能|动态心电图|心脏彩超|心电图|胃镜|肠镜|胃管|鼻饲|导尿管|"
     r"[\u4e00-\u9fa5]{1,4}科会诊|胸部CT|头颅CT|腹部CT|胸片|腹部彩超|下肢静脉彩超|无创(?:辅助)?通气|脱机"
 )
+_COMPOUND_ITEM_SEP_RE = re.compile(r"[、和及与]")
 _PROGRESS = re.compile(r"已行|已查|回报|回示|提示|结果|已完成|已予|示[:：]|会诊意见|测得|复查[^，,。；]{1,16}见")
 _TIME_OF_DAY_PATTERNS = (
     ("am", re.compile(r"今晨|明晨|晨起|早晨|上午|早间")),
@@ -138,12 +139,37 @@ def _source_key(item: SourceRef) -> tuple[str, str, str, str]:
     return (item.table, item.document_id, stamp(item.event_time), item.role)
 
 
-def _mentions(sentence: str, name: str) -> bool:
+def _topic_set(text: str) -> set[str]:
+    return {_normalize(m.group(0)) for m in _TOPICS.finditer(text or "") if len(_normalize(m.group(0))) >= 2}
+
+
+def _match_level(sentence: str, name: str) -> str:
+    """返回计划句与项目名的匹配级别：'exact'（名称精确命中）、'candidate'（同主题候选）或 ''（不匹配）。
+
+    原则：
+    - 若计划与医嘱/报告各自匹配到互不交叠的明确临床主题（如“心电图”与“24小时动态心电图”），
+      严禁因字符串子串包含而归为同一项目；
+    - 仅当名称完整出现在计划中时记为 exact；若名称带额外修饰词而仅共享同一明确主题（如“完善动态心电图”
+      与“24小时动态心电图”），只作为 candidate 候选提示，绝不宣称同名医嘱。
+    """
     label = _normalize(name)
     if len(label) < 2 or label in {"检查", "检验", "会诊", "治疗", "护理", "监测", "评估", "备注"}:
-        return False
+        return ""
     text = _normalize(sentence)
-    return label in text or (label.endswith("测定") and len(label) >= 4 and label[:-2] in text)
+    sent_topics = _topic_set(sentence)
+    name_topics = _topic_set(name)
+    if sent_topics and name_topics and not (sent_topics & name_topics):
+        return ""
+    if label in text or (label.endswith("测定") and len(label) >= 4 and label[:-2] in text):
+        return "exact"
+    shared = sent_topics & name_topics
+    if any(len(topic) >= 3 for topic in shared):
+        return "candidate"
+    return ""
+
+
+def _mentions(sentence: str, name: str) -> bool:
+    return _match_level(sentence, name) == "exact"
 
 
 def _lab_receipt(
@@ -197,7 +223,8 @@ def _lab_receipt(
     return "已见同名申请，暂未匹配到报告", links
 
 
-def _matches_event(sentence: str, event: Event) -> bool:
+def _event_match_level(sentence: str, event: Event) -> str:
+    best = ""
     for field in (
         "order_name",
         "order_item_name",
@@ -214,9 +241,16 @@ def _matches_event(sentence: str, event: Event) -> bool:
         if event.table == "inpat_drug_order":
             name = re.sub(r"^(?:[（(][^()（）]{1,10}[)）])+", "", name)
             name = re.split(r"[（(]", name)[0]
-        if _mentions(sentence, name):
-            return True
-    return False
+        level = _match_level(sentence, name)
+        if level == "exact":
+            return "exact"
+        if level == "candidate":
+            best = "candidate"
+    return best
+
+
+def _matches_event(sentence: str, event: Event) -> bool:
+    return bool(_event_match_level(sentence, event))
 
 
 _DELAYED_PLAN_RE = re.compile(r"血培养|痰培养|尿培养|分泌物培养|细菌培养|真菌培养|微生物培养|培养|药敏|病理|病检")
@@ -257,8 +291,18 @@ def _follow_up(
     recent_reports: list[Event] | None = None,
     masters: dict[str, Row] | None = None,
 ) -> tuple[str, list[SourceRef]]:
-    matches = [e for e in later if e.table in (*ORDERS, *REPORTS) and _matches_event(sentence, e)]
-    if not matches and masters is not None and _DELAYED_PLAN_RE.search(sentence):
+    exact_matches = []
+    candidate_matches = []
+    for e in later:
+        if e.table not in (*ORDERS, *REPORTS):
+            continue
+        level = _event_match_level(sentence, e)
+        if level == "exact":
+            exact_matches.append(e)
+        elif level == "candidate":
+            candidate_matches.append(e)
+    matches = exact_matches
+    if not matches and not candidate_matches and masters is not None and _DELAYED_PLAN_RE.search(sentence):
         # 优先匹配查房后的延迟培养/病理报告，其次回溯查房前 24h 内刚回报的同类报告。
         later_delayed = [e for e in later if e.table in REPORTS and _matches_delayed_report(sentence, e, masters)]
         if later_delayed:
@@ -286,6 +330,18 @@ def _follow_up(
             return "同名医嘱有执行时间，关联及效果待核实", [match.source_ref("followup")]
         suffix = f"（{status}）" if status else ""
         return f"已见同名医嘱{suffix}，执行待核实", [match.source_ref("followup")]
+    if candidate_matches:
+        if len(candidate_matches) > 1:
+            return (
+                f"已见相关候选记录 {len(candidate_matches)} 条，非严格同名，请核实是否对应",
+                [e.source_ref("followup") for e in candidate_matches[-3:]],
+            )
+        cand = candidate_matches[0]
+        if cand.table in REPORTS:
+            return "已见相关候选报告，非严格同名，请核实是否对应", [cand.source_ref("followup")]
+        status = visible_order_status(cand.row, end, replay=replay)
+        suffix = f"（{status}）" if status else ""
+        return f"已见相关候选医嘱{suffix}，非严格同名，请核实是否对应", [cand.source_ref("followup")]
     topics = set(_TOPICS.findall(sentence))
     if topics:
         for e in reversed(later):
@@ -301,6 +357,25 @@ def _follow_up(
     if re.search("观察|监测|随访", sentence):
         return "持续观察或随访，需核实进展", []
     return "暂未匹配到后续记录", []
+
+
+def _split_compound_topic_sentence(sentence: str) -> list[str]:
+    """当单句计划并列多个独立检查/检验项目（如“完善动态心电图和心脏彩超”）时，按项目拆分独立跟踪。"""
+    matches = list(_TOPICS.finditer(sentence))
+    unique_topics = list(dict.fromkeys(m.group(0) for m in matches))
+    if len(unique_topics) < 2 or len(unique_topics) > 4:
+        return [sentence]
+    first_m, last_m = matches[0], matches[-1]
+    prefix = sentence[: first_m.start()].strip()
+    suffix = sentence[last_m.end() :].strip()
+    if not _PLAN.search(prefix) and not _PLAN.search(suffix):
+        return [sentence]
+    # 仅当相邻主题之间仅为简单并列连词/顿号时拆分，不破坏条件句或复杂从句语义。
+    for prev_m, next_m in zip(matches, matches[1:]):
+        gap = sentence[prev_m.end() : next_m.start()].strip()
+        if not gap or not _COMPOUND_ITEM_SEP_RE.fullmatch(gap):
+            return [sentence]
+    return [f"{prefix}{topic}{suffix}".strip() for topic in unique_topics]
 
 
 def plans(
@@ -336,79 +411,82 @@ def plans(
             body_chunks = [origin.body]
 
         for chunk in body_chunks:
-            for sentence in _SPLIT.split(chunk):
-                sentence = sentence.strip()
-                if len(sentence) > 160 and (verb := _PLAN.search(sentence)):
-                    cut = max(sentence.rfind(sep, 0, verb.start()) for sep in "，,。；")
-                    sentence = sentence[cut + 1 :].strip()
-                norm_key = _normalize(sentence)
-                if not _PLAN.search(sentence) or _NEGATIVE.search(sentence):
+            for raw_sentence in _SPLIT.split(chunk):
+                raw_sentence = raw_sentence.strip()
+                if len(raw_sentence) > 160 and (verb := _PLAN.search(raw_sentence)):
+                    cut = max(raw_sentence.rfind(sep, 0, verb.start()) for sep in "，,。；")
+                    raw_sentence = raw_sentence[cut + 1 :].strip()
+                if not _PLAN.search(raw_sentence) or _NEGATIVE.search(raw_sentence):
                     continue
-                if _GENERIC.fullmatch(norm_key):
-                    continue
+                for sentence in _split_compound_topic_sentence(raw_sentence):
+                    norm_key = _normalize(sentence)
+                    if not _PLAN.search(sentence) or _NEGATIVE.search(sentence):
+                        continue
+                    if _GENERIC.fullmatch(norm_key):
+                        continue
 
-                action, target, site, modality, condition, target_date, time_of_day = _parse_plan_semantics(
-                    sentence, origin.time.date()
-                )
-                merge_key = plan_merge_key(sentence, origin.time.date())
-                state, evidence_refs = _lab_receipt(
-                    sentence, origin, events, masters, end, replay=replay
-                ) or _follow_up(
-                    sentence,
-                    later,
-                    end,
-                    replay=replay,
-                    recent_reports=recent_reports,
-                    masters=masters,
-                )
-                if modality == "conditional" and state == "暂未匹配到后续记录":
-                    state = "条件性安排，请按条件核实"
-                new_sources = [origin.source_ref("current"), *evidence_refs]
-                valid_sources = tuple(
-                    s
-                    for s in new_sources
-                    if ((s.event_time < end and s.visible_time < end) if replay else (s.event_time <= end and s.visible_time <= end))
-                )
-                if not valid_sources:
-                    continue
-
-                if merge_key in by_key:
-                    idx = by_key[merge_key]
-                    existing = result[idx]
-                    known = {_source_key(s) for s in existing.sources}
-                    merged_sources = list(existing.sources)
-                    for src in valid_sources:
-                        if _source_key(src) not in known:
-                            merged_sources.append(src)
-                            known.add(_source_key(src))
-                    merged_state = (
-                        state
-                        if existing.plan_state == "暂未匹配到后续记录" and state != "暂未匹配到后续记录"
-                        else existing.plan_state
+                    action, target, site, modality, condition, target_date, time_of_day = _parse_plan_semantics(
+                        sentence, origin.time.date()
                     )
-                    result[idx] = replace(
-                        existing,
-                        sources=tuple(merged_sources),
-                        plan_state=merged_state,
+                    merge_key = plan_merge_key(sentence, origin.time.date())
+                    state, evidence_refs = _lab_receipt(
+                        sentence, origin, events, masters, end, replay=replay
+                    ) or _follow_up(
+                        sentence,
+                        later,
+                        end,
+                        replay=replay,
+                        recent_reports=recent_reports,
+                        masters=masters,
                     )
-                    continue
+                    if modality == "conditional" and state == "暂未匹配到后续记录":
+                        state = "条件性安排，请按条件核实"
+                    new_sources = [origin.source_ref("current"), *evidence_refs]
+                    valid_sources = tuple(
+                        s
+                        for s in new_sources
+                        if ((s.event_time < end and s.visible_time < end) if replay else (s.event_time <= end and s.visible_time <= end))
+                    )
+                    if not valid_sources:
+                        continue
 
-                entry = Fact(
-                    fact_id=make_stable_id("plan", merge_key, sentence[:160], stamp(origin.time)),
-                    kind="上次交代",
-                    event_time=origin.time,
-                    sources=valid_sources,
-                    plan_action=action,
-                    plan_target=target,
-                    plan_site=site,
-                    plan_modality=modality,
-                    plan_condition=condition,
-                    plan_date=target_date,
-                    plan_time_of_day=time_of_day,
-                    plan_state=state,
-                    local_text=sentence[:160],
-                )
-                if validate_source_times(entry, end, replay=replay):
-                    by_key[merge_key] = len(result)
-                    result.append(entry)
+                    if merge_key in by_key:
+                        idx = by_key[merge_key]
+                        existing = result[idx]
+                        known = {_source_key(s) for s in existing.sources}
+                        merged_sources = list(existing.sources)
+                        for src in valid_sources:
+                            if _source_key(src) not in known:
+                                merged_sources.append(src)
+                                known.add(_source_key(src))
+                        merged_state = (
+                            state
+                            if existing.plan_state == "暂未匹配到后续记录" and state != "暂未匹配到后续记录"
+                            else existing.plan_state
+                        )
+                        result[idx] = replace(
+                            existing,
+                            sources=tuple(merged_sources),
+                            plan_state=merged_state,
+                        )
+                        continue
+
+                    entry = Fact(
+                        fact_id=make_stable_id("plan", merge_key, sentence[:160], stamp(origin.time)),
+                        kind="上次交代",
+                        event_time=origin.time,
+                        sources=valid_sources,
+                        plan_action=action,
+                        plan_target=target,
+                        plan_site=site,
+                        plan_modality=modality,
+                        plan_condition=condition,
+                        plan_date=target_date,
+                        plan_time_of_day=time_of_day,
+                        plan_state=state,
+                        local_text=sentence[:160],
+                    )
+                    if validate_source_times(entry, end, replay=replay):
+                        by_key[merge_key] = len(result)
+                        result.append(entry)
     return result

@@ -5,10 +5,7 @@
     :data-identity-state="identityState"
   >
     <!-- 顶部 54px 患者栏（仅展示经服务端授权核验且与三键一致的权威身份，绝不信任 URL 展示参数） -->
-    <header
-      class="v2-patient-bar"
-      data-testid="workstation-patient-bar"
-    >
+    <header class="v2-patient-bar" data-testid="workstation-patient-bar">
       <button
         type="button"
         class="v2-back-btn"
@@ -27,14 +24,16 @@
         <span data-testid="patient-bar-summary">{{ whoSummary }}</span>
       </div>
 
-      <div
-        v-if="identityState === 'ready'"
-        class="v2-facts"
-        data-testid="patient-bar-dates"
-      >
-        <span v-if="admissionShort">入院 <b>{{ admissionShort }}</b></span>
-        <span v-if="dischargeShort">出院 <b>{{ dischargeShort }}</b></span>
-        <span v-if="stayDays > 0">住院 <b>{{ stayDays }} 天</b></span>
+      <div v-if="identityState === 'ready'" class="v2-facts" data-testid="patient-bar-dates">
+        <span v-if="admissionShort"
+          >入院 <b>{{ admissionShort }}</b></span
+        >
+        <span v-if="dischargeShort"
+          >出院 <b>{{ dischargeShort }}</b></span
+        >
+        <span v-if="stayDays > 0"
+          >住院 <b>{{ stayDays }} 天</b></span
+        >
       </div>
 
       <span
@@ -57,6 +56,35 @@
         >
           {{ dischargeStatus.refreshing ? '读取中…' : '重新读取资料' }}
         </button>
+        <button
+          v-else-if="activeTab === 'mdt' && identityState === 'ready'"
+          type="button"
+          class="v2-top-btn"
+          :disabled="mdtStatus.refreshing"
+          data-testid="fullscreen-mdt-refresh-btn"
+          @click="mdtRef?.refreshMaterialCoverage?.()"
+        >
+          {{ mdtStatus.refreshing ? '读取中…' : '重新读取资料' }}
+        </button>
+        <template v-else-if="activeTab === 'ward-round' && identityState === 'ready'">
+          <button
+            type="button"
+            class="v2-top-btn"
+            data-testid="ward-round-facts-toggle"
+            @click="showWardRoundFacts = !showWardRoundFacts"
+          >
+            {{ showWardRoundFacts ? '收起患者资料' : '患者资料' }}
+          </button>
+          <button
+            type="button"
+            class="v2-top-btn"
+            :disabled="wardRoundStatus.refreshing"
+            data-testid="ward-round-refresh-btn"
+            @click="wardRoundRef?.reload?.()"
+          >
+            {{ wardRoundStatus.refreshing ? '读取中…' : '重新读取资料' }}
+          </button>
+        </template>
       </div>
     </header>
 
@@ -64,6 +92,10 @@
     <WorkstationDocBar
       :active-tab="activeTab"
       :discharge-badge="identityState === 'ready' ? dischargeStatus.badge : null"
+      :show-mdt-tab="mdtStatus.available"
+      :mdt-badge="identityState === 'ready' ? mdtStatus.badge : null"
+      :ward-round-badge="identityState === 'ready' ? wardRoundStatus.badge : null"
+      :ward-round-loaded="identityState === 'ready' && wardRoundStatus.loaded"
       :deadline="identityState === 'ready' ? dischargeStatus.deadline : ''"
       :document-count="identityBlocked ? 0 : documents.length"
       @select-tab="handleSelectTab"
@@ -79,11 +111,7 @@
         <div class="v2-invalid-card">
           <strong>缺少患者住院标识</strong>
           <p>无法确认当前病历的院区、患者与住院三键，请从患者列表重新进入。</p>
-          <button
-            type="button"
-            class="v2-top-btn v2-top-btn--primary"
-            @click="handleBack"
-          >
+          <button type="button" class="v2-top-btn v2-top-btn--primary" @click="handleBack">
             返回患者列表
           </button>
         </div>
@@ -95,23 +123,18 @@
         data-testid="workstation-identity-blocked"
       >
         <div class="v2-invalid-card">
-          <strong>{{ identityState === 'unauthorized' ? '无权访问当前病例' : '患者身份核验冲突，已阻止访问' }}</strong>
+          <strong>{{
+            identityState === 'unauthorized' ? '无权访问当前病例' : '患者身份核验冲突，已阻止访问'
+          }}</strong>
           <p>{{ identityError || '未能核实当前住院三键的授权身份，已停止展示病历与执行操作。' }}</p>
-          <button
-            type="button"
-            class="v2-top-btn v2-top-btn--primary"
-            @click="handleBack"
-          >
+          <button type="button" class="v2-top-btn v2-top-btn--primary" @click="handleBack">
             返回患者列表
           </button>
         </div>
       </div>
 
       <template v-else>
-        <div
-          v-show="activeTab === 'discharge'"
-          class="v2-pane-fill"
-        >
+        <div v-show="activeTab === 'discharge'" class="v2-pane-fill">
           <DischargeRecordPanel
             ref="dischargeRef"
             :key="caseKey"
@@ -126,20 +149,65 @@
         </div>
 
         <div
-          v-if="activeTab === 'ward-round' && identityState === 'ready'"
-          class="v2-pane-scroll"
+          v-if="mdtMounted && identityState === 'ready'"
+          v-show="activeTab === 'mdt'"
+          class="v2-pane-fill"
         >
-          <WardRoundPanel
-            :key="caseKey"
-            :visit-id="identity.visit_id"
-            :institute-id="identity.institute_id"
-            :patient-id="identity.patient_id"
-            @open-document="handleOpenDocument"
+          <MdtWorkstationTab
+            ref="mdtRef"
+            :key="mdtMountKey"
+            :case-key="mdtCaseKey"
+            :identity="identity"
+            :active="activeTab === 'mdt'"
+            @status-change="handleMdtStatus"
           />
         </div>
 
         <div
-          v-else-if="activeTab === 'panorama' && identityState === 'ready'"
+          v-if="wardRoundMounted && identityState === 'ready'"
+          v-show="activeTab === 'ward-round'"
+          :key="`ward-${caseKey}`"
+          class="v2-ward-round-stage"
+          data-testid="workstation-ward-round-stage"
+        >
+          <div
+            v-if="showWardRoundFacts"
+            class="v2-ward-round-rail"
+          >
+            <PatientFactsRail
+              mode="ward-round"
+              :department="authorizedIdentity?.department || ''"
+              :admission-dx-text="wardRoundAdmissionDx"
+              :discharge-dx-text="wardRoundDischargeDx"
+              :discharge-dx-locked="wardRoundDischargeDxLocked"
+              :discharge-dx-empty-text="wardRoundDischargeDxEmptyText"
+              :coverage="wardRoundStatus.coverage"
+              :loading-coverage="wardRoundStatus.refreshing"
+              :can-refresh="!wardRoundStatus.refreshing"
+              :lab-trends="wardRoundStatus.labTrends"
+              :loading-lab-trends="wardRoundStatus.refreshing"
+              :can-insert-trend="false"
+              :can-review="false"
+              @refresh-cdm="wardRoundRef?.reload?.()"
+              @open-lab-tab="showAllLabTrendsModal = true"
+            />
+          </div>
+          <div class="v2-ward-round-main">
+            <WardRoundPanel
+              ref="wardRoundRef"
+              :key="caseKey"
+              :visit-id="identity.visit_id"
+              :institute-id="identity.institute_id"
+              :patient-id="identity.patient_id"
+              embedded-in-workstation
+              @open-document="handleOpenDocument"
+              @status-change="handleWardRoundStatus"
+            />
+          </div>
+        </div>
+
+        <div
+          v-if="activeTab === 'panorama' && identityState === 'ready'"
           class="v2-pane-scroll"
         >
           <PatientPanoramaPanel
@@ -155,11 +223,7 @@
           v-else-if="activeTab === 'documents' && identityState === 'ready'"
           class="v2-pane-fill v2-pane-docs"
         >
-          <HospitalLoading
-            v-if="docsLoading"
-            label="正在读取病历文书"
-            fill
-          />
+          <HospitalLoading v-if="docsLoading" label="正在读取病历文书" fill />
           <QCRecordCompareWorkbench
             v-else
             ref="workbenchRef"
@@ -180,17 +244,23 @@
         </div>
 
         <div
-          v-else-if="activeTab !== 'discharge'"
+          v-else-if="
+            activeTab !== 'discharge' &&
+            !(activeTab === 'mdt' && identityState === 'ready') &&
+            !(activeTab === 'ward-round' && identityState === 'ready')
+          "
           class="v2-invalid-box"
           data-testid="workstation-subtab-waiting"
         >
           <div class="v2-invalid-card">
-            <strong>{{ identityState === 'loading' ? '正在核验当前病例身份…' : '患者身份未核实' }}</strong>
+            <strong>{{
+              identityState === 'loading' ? '正在核验当前病例身份…' : '患者身份未核实'
+            }}</strong>
             <p>
               {{
                 identityState === 'loading'
                   ? '完成授权病例身份核验后将自动展示当前住院文书与诊疗视图。'
-                  : (identityError || '患者资料加载失败，未能核实当前住院身份，已暂停展示子视图。')
+                  : identityError || '患者资料加载失败，未能核实当前住院身份，已暂停展示子视图。'
               }}
             </p>
             <div class="v2-invalid-actions">
@@ -203,39 +273,134 @@
               >
                 重新核验
               </button>
-              <button
-                type="button"
-                class="v2-top-btn"
-                @click="handleBack"
-              >
-                返回患者列表
-              </button>
+              <button type="button" class="v2-top-btn" @click="handleBack">返回患者列表</button>
             </div>
           </div>
         </div>
       </template>
     </main>
+
+    <!-- 全部检验趋势查看弹窗（由左栏“查看全部 N 项趋势”触发，统一消费权威公共检验趋势） -->
+    <div
+      v-if="showAllLabTrendsModal && identityState === 'ready' && wardRoundStatus.labTrends?.items?.length"
+      class="v2-lab-modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="全部检验趋势"
+      data-testid="ward-round-all-lab-trends-modal"
+      @click.self="showAllLabTrendsModal = false"
+    >
+      <div class="v2-lab-modal">
+        <header class="v2-lab-modal__head">
+          <div>
+            <h3 class="v2-lab-modal__title">
+              全部检验趋势（{{ wardRoundStatus.labTrends.items.length }} 项）
+            </h3>
+            <p class="v2-lab-modal__sub">
+              统一按（项目归一、标本、单位）严格分序列计算；标本冲突与缺可比条件仅展示原值
+            </p>
+          </div>
+          <button
+            type="button"
+            class="v2-top-btn"
+            data-testid="close-all-lab-trends-btn"
+            @click="showAllLabTrendsModal = false"
+          >
+            关闭
+          </button>
+        </header>
+        <div class="v2-lab-modal__body">
+          <div
+            v-if="wardRoundStatus.labTrends.unmerged_notes?.length"
+            class="v2-lab-modal__notes"
+          >
+            <div
+              v-for="(note, nIdx) in wardRoundStatus.labTrends.unmerged_notes"
+              :key="nIdx"
+            >
+              {{ note }}
+            </div>
+          </div>
+          <table class="v2-lab-modal__table">
+            <thead>
+              <tr>
+                <th>检验项目</th>
+                <th>数值变化</th>
+                <th>参考状态</th>
+                <th>临床方向</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="item in wardRoundStatus.labTrends.items"
+                :key="item.trend_key"
+              >
+                <td>
+                  <strong>{{ item.canonical_name }}</strong>
+                  <span
+                    v-if="item.specimen"
+                    class="v2-lab-modal__spec"
+                    :class="{ 'v2-lab-modal__spec--conflict': item.specimen.includes('冲突') }"
+                  >{{ item.specimen }}</span>
+                  <div
+                    v-if="item.warnings?.length"
+                    class="v2-lab-modal__warn"
+                  >
+                    {{ item.warnings.join('；') }}
+                  </div>
+                </td>
+                <td>{{ item.numeric_change }}</td>
+                <td>{{ item.reference_shift || '-' }}</td>
+                <td :class="modalTrendDirClass(item.clinical_direction)">
+                  {{ item.clinical_direction || '-' }}
+                </td>
+                <td>
+                  <button
+                    v-if="item.source_document_ids?.length"
+                    type="button"
+                    class="v2-top-btn"
+                    @click="openTrendSourceDocument(item.source_document_ids[item.source_document_ids.length - 1])"
+                  >
+                    查看原文
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import HospitalLoading from '@/components/qc/HospitalLoading.vue'
 import { loadCurrentMedicalRecord } from '@/services/current-medical-record'
 import type { AuthorizedPatientIdentity } from '@/services/discharge-records'
 import type { PanoramaOpenDocumentPayload } from '@/services/patient-panorama-service'
+import { onClinicalSourceChange } from '@/utils/clinical-source'
 import type { EditableMedicalRecordDocument } from './customer-sample-validation/types'
 import QCRecordCompareWorkbench from './semantic-rules/components/QCRecordCompareWorkbench.vue'
-import DischargeRecordPanel, { type PanelIdentityStatePayload } from './components/DischargeRecordPanel.vue'
+import DischargeRecordPanel, {
+  type PanelIdentityStatePayload,
+} from './components/DischargeRecordPanel.vue'
 import WardRoundPanel from './components/WardRoundPanel.vue'
 import PatientPanoramaPanel from './components/PatientPanoramaPanel.vue'
+import PatientFactsRail from './components/discharge-workstation/PatientFactsRail.vue'
 import WorkstationDocBar, { type WorkstationDocTab } from './components/discharge-workstation/WorkstationDocBar.vue'
+import MdtWorkstationTab, { type MdtTabStatusPayload } from './components/mdt-workstation/MdtWorkstationTab.vue'
+import type { LabTrendsResult, MaterialCoverage } from '@/services/discharge-records'
+import type { RoundDiagnosesSummary, WardRoundWorkstationStatus } from '@/services/ward-round-service'
+import { buildCaseRecordKey } from './utils/caseRecordKey'
 import {
   buildSanitizedWorkstationQuery,
   hasLegacyPatientQueryParams,
   sanitizeWorkstationReturnPath,
 } from './utils/doctorWorkstationRoute'
+import { resolveAdmissionIdentifierDisplay } from './utils/patientAdmissionIdentifier'
 
 const route = useRoute()
 const router = useRouter()
@@ -260,13 +425,21 @@ const hasValidIdentity = computed(() =>
 const caseKey = computed(
   () => `${identity.value.institute_id}::${identity.value.patient_id}::${identity.value.visit_id}`,
 )
+const mdtCaseKey = computed(() =>
+  buildCaseRecordKey(identity.value.institute_id, identity.value.patient_id, identity.value.visit_id),
+)
+const clinicalSourceEpoch = ref(0)
+const mdtMountKey = computed(() => `${mdtCaseKey.value}#src:${clinicalSourceEpoch.value}`)
 
 // 唯一权威患者身份状态：仅来源于服务端经三键核权后的响应，绝不读取 URL 中的 name/sex/age/department/admission/discharge
 const identityState = ref<'loading' | 'ready' | 'mismatch' | 'unauthorized' | 'error'>('loading')
 const authorizedIdentity = ref<AuthorizedPatientIdentity | null>(null)
 const identityError = ref('')
 const identityBlocked = computed(
-  () => !hasValidIdentity.value || identityState.value === 'mismatch' || identityState.value === 'unauthorized',
+  () =>
+    !hasValidIdentity.value ||
+    identityState.value === 'mismatch' ||
+    identityState.value === 'unauthorized',
 )
 
 const displayName = computed(() => {
@@ -284,18 +457,20 @@ const avatarInitial = computed(() => {
 })
 
 const whoSummary = computed(() => {
-  const visitLabel = identity.value.visit_id ? `住院号 ${identity.value.visit_id}` : ''
   if (identityState.value !== 'ready' || !authorizedIdentity.value) {
-    return visitLabel
+    if (identityState.value === 'unauthorized' || identityState.value === 'mismatch') {
+      return ''
+    }
+    return resolveAdmissionIdentifierDisplay({ visitId: identity.value.visit_id })?.text || ''
   }
   const auth = authorizedIdentity.value
   const ageStr = auth.age ? (/^\d+(?:\.\d+)?$/.test(auth.age) ? `${auth.age}岁` : auth.age) : ''
-  return [
-    auth.sex,
-    ageStr,
-    auth.department || '未提供科室',
-    visitLabel,
-  ]
+  const admissionIdLabel =
+    resolveAdmissionIdentifierDisplay({
+      inpatNo: auth.inpat_no,
+      visitId: auth.visit_id,
+    })?.text || ''
+  return [auth.sex, ageStr, auth.department || '未提供科室', admissionIdLabel]
     .filter(Boolean)
     .join(' · ')
 })
@@ -325,32 +500,140 @@ const stayDays = computed(() => {
 
 const initialTab = computed<WorkstationDocTab>(() => {
   const t = queryString('tab')
-  if (t === 'ward-round' || t === 'panorama' || t === 'documents') return t
+  if (t === 'ward-round' || t === 'mdt' || t === 'panorama' || t === 'documents') return t
   return 'discharge'
 })
 
 const activeTab = ref<WorkstationDocTab>(initialTab.value)
+const mdtMounted = ref(initialTab.value === 'mdt')
+const wardRoundMounted = ref(initialTab.value === 'ward-round')
+const showWardRoundFacts = ref(true)
+const showAllLabTrendsModal = ref(false)
 const documents = ref<EditableMedicalRecordDocument[]>([])
 const docsLoading = ref(false)
 const dischargeRef = ref<{
   refreshMaterialCoverage?: () => Promise<void>
   bootstrapWorkstation?: () => Promise<void>
 } | null>(null)
+const mdtRef = ref<{ refreshMaterialCoverage?: () => Promise<void> } | null>(null)
+const wardRoundRef = ref<{ reload?: () => Promise<void> } | null>(null)
 const workbenchRef = ref<{
   focusDocumentById?: (documentId: string, documentType?: string) => Promise<boolean>
 } | null>(null)
 const pendingDoc = ref<PanoramaOpenDocumentPayload | null>(null)
 
+const mdtStatus = reactive<MdtTabStatusPayload>({
+  available: true,
+  badge: null,
+  refreshing: false,
+})
+
+function handleMdtStatus(payload: MdtTabStatusPayload & { caseKey?: string }) {
+  // 丢弃来自上一病例或旧挂载实例的迟到 MDT 状态回报
+  if (payload.caseKey && payload.caseKey !== mdtCaseKey.value) return
+  mdtStatus.available = payload.available
+  mdtStatus.badge = payload.badge
+  mdtStatus.refreshing = payload.refreshing
+  if (!payload.available && activeTab.value === 'mdt') {
+    activeTab.value = 'discharge'
+  }
+}
+
+const wardRoundCaseKey = computed(() =>
+  buildCaseRecordKey(identity.value.institute_id, identity.value.patient_id, identity.value.visit_id),
+)
+
+const wardRoundStatus = reactive<{
+  loaded: boolean
+  mode?: 'live' | 'discharged' | 'replay'
+  badge: { label: string; tone: 'red' | 'green' | 'blue' | 'neutral' } | null
+  refreshing: boolean
+  coverage: MaterialCoverage | null
+  labTrends: LabTrendsResult | null
+  diagnoses: RoundDiagnosesSummary | null
+}>({
+  loaded: false,
+  mode: undefined,
+  badge: null,
+  refreshing: false,
+  coverage: null,
+  labTrends: null,
+  diagnoses: null,
+})
+
+function handleWardRoundStatus(payload: WardRoundWorkstationStatus) {
+  if (payload.caseKey && payload.caseKey !== wardRoundCaseKey.value) return
+  wardRoundStatus.loaded = payload.loaded
+  wardRoundStatus.mode = payload.mode
+  wardRoundStatus.badge = payload.badge
+  wardRoundStatus.refreshing = payload.refreshing
+  wardRoundStatus.coverage = payload.coverage
+  wardRoundStatus.labTrends = payload.labTrends
+  wardRoundStatus.diagnoses = payload.diagnoses
+}
+
+const wardRoundAdmissionDx = computed(() => {
+  if (wardRoundStatus.diagnoses) return wardRoundStatus.diagnoses.admission_dx || ''
+  if (wardRoundStatus.mode === 'replay') return ''
+  return dischargeStatus.admissionDxText
+})
+
+const wardRoundDischargeDx = computed(() => {
+  // 历史回放严禁提前展示后续出院诊断
+  if (wardRoundStatus.mode === 'replay' || wardRoundStatus.diagnoses?.discharge_dx_hidden_for_replay) return ''
+  if (wardRoundStatus.diagnoses) return wardRoundStatus.diagnoses.discharge_dx || ''
+  if (wardRoundStatus.mode === 'live') return ''
+  return dischargeStatus.dischargeDxText
+})
+
+const wardRoundDischargeDxLocked = computed(() => {
+  if (wardRoundStatus.mode === 'replay' || wardRoundStatus.diagnoses?.discharge_dx_hidden_for_replay) return false
+  if (wardRoundStatus.diagnoses) return Boolean(wardRoundStatus.diagnoses.discharge_dx_locked)
+  return Boolean(dischargeStatus.dischargeDxLocked)
+})
+
+const wardRoundDischargeDxEmptyText = computed(() => {
+  if (wardRoundStatus.mode === 'replay' || wardRoundStatus.diagnoses?.discharge_dx_hidden_for_replay) {
+    return '历史回放不展示截点之后形成的出院诊断'
+  }
+  if (wardRoundStatus.mode === 'live') {
+    return '在院期间尚未形成正式出院诊断'
+  }
+  return '尚未获取结构化出院诊断'
+})
+
+function modalTrendDirClass(dir?: string): string {
+  const text = dir || ''
+  if (text.includes('正常') || text.includes('改善') || text.includes('回落')) return 'v2-lab-modal__dir--good'
+  if (text.includes('加重') || text.includes('持续异常') || text.includes('新发异常')) return 'v2-lab-modal__dir--danger'
+  return ''
+}
+
+function openTrendSourceDocument(documentId: string) {
+  showAllLabTrendsModal.value = false
+  void handleOpenDocument({ documentId })
+}
+
+watch(activeTab, (tab) => {
+  if (tab === 'ward-round') wardRoundMounted.value = true
+  if (tab === 'mdt') mdtMounted.value = true
+})
 const dischargeStatus = reactive<{
   badge: { label: string; tone: 'red' | 'green' | 'blue' | 'neutral' } | null
   deadline: string
   mode?: 'inpatient' | 'replay'
   refreshing: boolean
+  admissionDxText: string
+  dischargeDxText: string
+  dischargeDxLocked: boolean
 }>({
   badge: null,
   deadline: '',
   mode: undefined,
   refreshing: false,
+  admissionDxText: '',
+  dischargeDxText: '',
+  dischargeDxLocked: false,
 })
 
 const modeLabel = computed(() => {
@@ -362,8 +645,26 @@ const modeLabel = computed(() => {
 
 function handleSelectTab(tab: WorkstationDocTab) {
   if (identityBlocked.value) return
+  if (tab === 'mdt') {
+    if (!mdtStatus.available) return
+    mdtMounted.value = true
+  }
   activeTab.value = tab
 }
+
+let offClinicalSource: (() => void) | undefined
+onMounted(() => {
+  offClinicalSource = onClinicalSourceChange(() => {
+    clinicalSourceEpoch.value += 1
+    mdtMounted.value = activeTab.value === 'mdt'
+    mdtStatus.available = true
+    mdtStatus.badge = null
+    mdtStatus.refreshing = false
+  })
+})
+onBeforeUnmount(() => {
+  offClinicalSource?.()
+})
 
 function handleIdentityState(payload: PanelIdentityStatePayload) {
   // 严格按当前 caseKey 隔离，丢弃上一患者的迟到状态回报
@@ -391,12 +692,18 @@ function handleDischargeStatus(payload: {
   deadline: string
   mode?: 'inpatient' | 'replay'
   refreshing: boolean
+  admissionDxText?: string
+  dischargeDxText?: string
+  dischargeDxLocked?: boolean
 }) {
   if (payload.caseKey !== caseKey.value) return
   dischargeStatus.badge = payload.badge
   dischargeStatus.deadline = payload.deadline
   dischargeStatus.mode = payload.mode
   dischargeStatus.refreshing = payload.refreshing
+  if (payload.admissionDxText !== undefined) dischargeStatus.admissionDxText = payload.admissionDxText
+  if (payload.dischargeDxText !== undefined) dischargeStatus.dischargeDxText = payload.dischargeDxText
+  if (payload.dischargeDxLocked !== undefined) dischargeStatus.dischargeDxLocked = payload.dischargeDxLocked
 }
 
 async function handleOpenDocument(payload: PanoramaOpenDocumentPayload) {
@@ -405,7 +712,10 @@ async function handleOpenDocument(payload: PanoramaOpenDocumentPayload) {
   activeTab.value = 'documents'
   await nextTick()
   if (!docsLoading.value && workbenchRef.value?.focusDocumentById) {
-    const focused = await workbenchRef.value.focusDocumentById(payload.documentId, payload.documentType)
+    const focused = await workbenchRef.value.focusDocumentById(
+      payload.documentId,
+      payload.documentType,
+    )
     if (focused) pendingDoc.value = null
   }
 }
@@ -454,7 +764,24 @@ watch(
     dischargeStatus.deadline = ''
     dischargeStatus.mode = undefined
     dischargeStatus.refreshing = false
+    dischargeStatus.admissionDxText = ''
+    dischargeStatus.dischargeDxText = ''
+    dischargeStatus.dischargeDxLocked = false
     activeTab.value = initialTab.value
+    mdtMounted.value = initialTab.value === 'mdt'
+    mdtStatus.available = true
+    mdtStatus.badge = null
+    mdtStatus.refreshing = false
+    wardRoundMounted.value = initialTab.value === 'ward-round'
+    showWardRoundFacts.value = true
+    showAllLabTrendsModal.value = false
+    wardRoundStatus.loaded = false
+    wardRoundStatus.mode = undefined
+    wardRoundStatus.badge = null
+    wardRoundStatus.refreshing = false
+    wardRoundStatus.coverage = null
+    wardRoundStatus.labTrends = null
+    wardRoundStatus.diagnoses = null
     documents.value = []
     pendingDoc.value = null
     if (!hasValidIdentity.value) return
@@ -474,10 +801,17 @@ watch(
     docsLoading.value = false
     if (result.success && result.data) {
       const returnedRecord = result.data as unknown as Record<string, unknown>
-      const retVisit = typeof returnedRecord.visit_id === 'string' ? returnedRecord.visit_id.trim() : ''
-      const retPat = typeof returnedRecord.patient_id === 'string' ? returnedRecord.patient_id.trim() : ''
-      const retInst = typeof returnedRecord.institute_id === 'string' ? returnedRecord.institute_id.trim() : ''
-      if ((retVisit && retVisit !== reqVisit) || (retPat && retPat !== reqPat) || (retInst && retInst !== reqInst)) {
+      const retVisit =
+        typeof returnedRecord.visit_id === 'string' ? returnedRecord.visit_id.trim() : ''
+      const retPat =
+        typeof returnedRecord.patient_id === 'string' ? returnedRecord.patient_id.trim() : ''
+      const retInst =
+        typeof returnedRecord.institute_id === 'string' ? returnedRecord.institute_id.trim() : ''
+      if (
+        (retVisit && retVisit !== reqVisit) ||
+        (retPat && retPat !== reqPat) ||
+        (retInst && retInst !== reqInst)
+      ) {
         documents.value = []
         return
       }
@@ -494,206 +828,4 @@ watch(
 )
 </script>
 
-<style scoped>
-.v2-fullscreen-shell {
-  height: 100vh;
-  width: 100vw;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  background: #f2f3f5;
-  color: #1b1f24;
-  font-family: var(--mq-font-family, "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif);
-}
-.v2-patient-bar {
-  height: 54px;
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  padding: 0 20px;
-  background: #ffffff;
-  border-bottom: 1px solid rgba(17, 24, 39, 0.06);
-  min-width: 0;
-}
-.v2-back-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 5px 10px;
-  border-radius: 7px;
-  border: 1px solid rgba(17, 24, 39, 0.14);
-  background: #ffffff;
-  color: #4a5260;
-  font-size: 13px;
-  font-weight: 500;
-  cursor: pointer;
-  flex-shrink: 0;
-}
-.v2-back-btn:hover {
-  background: #f7f8fa;
-  color: #1b1f24;
-}
-.v2-avatar {
-  width: 32px;
-  height: 32px;
-  border-radius: 50%;
-  background: #eef4ff;
-  color: #1677ff;
-  display: grid;
-  place-items: center;
-  font-weight: 700;
-  font-size: 14px;
-  flex-shrink: 0;
-}
-.v2-who {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
-  min-width: 0;
-  overflow: hidden;
-}
-.v2-who strong {
-  font-size: 15.5px;
-  font-weight: 700;
-  color: #1b1f24;
-  white-space: nowrap;
-}
-.v2-who span {
-  font-size: 13px;
-  color: #4a5260;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.v2-facts {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  margin-left: 8px;
-  font-size: 12.5px;
-  color: #8a93a1;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-.v2-facts b {
-  color: #1b1f24;
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
-}
-.v2-mode-pill {
-  font-size: 11.5px;
-  color: #4a5260;
-  padding: 2px 8px;
-  border-radius: 5px;
-  border: 1px solid rgba(17, 24, 39, 0.1);
-  background: #f7f8fa;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-.v2-patient-bar__right {
-  margin-left: auto;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-}
-.v2-top-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 12px;
-  border-radius: 7px;
-  border: 1px solid rgba(17, 24, 39, 0.14);
-  background: #ffffff;
-  color: #1b1f24;
-  font-size: 13px;
-  font-weight: 500;
-  cursor: pointer;
-}
-.v2-top-btn:hover:not(:disabled) {
-  background: #f7f8fa;
-}
-.v2-top-btn:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
-.v2-top-btn--primary {
-  background: #1677ff;
-  border-color: #1677ff;
-  color: #ffffff;
-}
-.v2-top-btn--primary:hover:not(:disabled) {
-  background: #1064db;
-}
-.v2-main-area {
-  flex: 1 1 0;
-  min-height: 0;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-.v2-pane-fill {
-  flex: 1 1 0;
-  min-height: 0;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-.v2-pane-docs {
-  background: #ffffff;
-  padding: 12px 16px;
-}
-.v2-pane-scroll {
-  flex: 1 1 0;
-  min-height: 0;
-  min-width: 0;
-  overflow-y: auto;
-  padding: 16px 24px 28px;
-  background: #f2f3f5;
-}
-.v2-invalid-box {
-  flex: 1;
-  display: grid;
-  place-items: center;
-  padding: 24px;
-}
-.v2-invalid-card {
-  max-width: 440px;
-  padding: 28px 32px;
-  border-radius: 12px;
-  background: #ffffff;
-  box-shadow:
-    0 0 0 1px rgba(17, 24, 39, 0.06),
-    0 6px 18px rgba(17, 24, 39, 0.05);
-  text-align: center;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
-}
-.v2-invalid-card strong {
-  font-size: 16px;
-  color: #1b1f24;
-}
-.v2-invalid-card p {
-  margin: 0;
-  font-size: 13px;
-  color: #4a5260;
-  line-height: 1.65;
-}
-.v2-invalid-actions {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-top: 6px;
-}
-
-@media (max-width: 1200px) {
-  .v2-facts {
-    display: none;
-  }
-}
-</style>
+<style scoped src="./styles/patient-doctor-workstation.css"></style>

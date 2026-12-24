@@ -121,7 +121,14 @@ _LAB_METRIC_TOPICS: dict[str, tuple[str, ...]] = {
 }
 
 
-def _profile(events: list[Event], end: datetime, admission: datetime | None, last: Event | None) -> tuple[str, str, str]:
+def _profile(
+    events: list[Event],
+    end: datetime,
+    admission: datetime | None,
+    last: Event | None,
+    *,
+    surgeries: Sequence[Fact] = (),
+) -> tuple[str, str, str]:
     dept = next((first(e.row, "dept_name") for e in reversed(events) if first(e.row, "dept_name")), "")
     specialty = next((name for name, pattern in _DEPTS if re.search(pattern, dept, re.I)), "综合")
     notes = [
@@ -149,17 +156,29 @@ def _profile(events: list[Event], end: datetime, admission: datetime | None, las
             "综合",
         )
     stage = "入院初期" if admission and not last and end - admission <= timedelta(hours=48) else "在院随访"
+    latest_surgery_time = max((s.event_time for s in surgeries), default=None)
+    if latest_surgery_time is None:
+        postsurg_times = [e.time for e in events if e.table == "postsurg_firstcourse_record"]
+        if postsurg_times:
+            latest_surgery_time = max(postsurg_times)
+    if latest_surgery_time is not None:
+        stage = "术后"
+
     phase_notes = notes + [e for e in events if e.table == "consultation_record" and e.time >= end - timedelta(hours=72)]
     for e in sorted(phase_notes, key=lambda event: event.time, reverse=True):
         if re.search(r"(?:拟|计划|要求|准备|明日|办理)出院", e.body):
-            stage = "出院准备"
+            if latest_surgery_time is None or e.time >= latest_surgery_time:
+                stage = "出院准备"
+                break
         elif e.table == "postsurg_firstcourse_record" or re.search(r"术后第|术后.{0,4}天|切口|术区|伤口.{0,5}敷料", e.body):
             stage = "术后"
+            break
         elif re.search(r"术前准备|拟.{0,6}行.{1,16}术|术前评估", e.body):
+            # 已完成手术早于截点时，早于手术时间的术前会诊/术前评估不得覆盖术后阶段
+            if latest_surgery_time is not None and e.time <= latest_surgery_time:
+                continue
             stage = "术前"
-        else:
-            continue
-        break
+            break
     return specialty, stage, basis if specialty != "综合" else "通用核对"
 
 
@@ -244,6 +263,7 @@ def build_topics(
     start: datetime,
     anchor: datetime | None,
     long_window: bool = False,
+    surgeries: Sequence[Fact] = (),
 ) -> tuple[
     list[Fact],
     list[Fact],
@@ -255,7 +275,7 @@ def build_topics(
     list,
 ]:
     """标记超长窗口背景、装配主题卡与床旁追问。"""
-    specialty, stage, basis = _profile(events, end, admission, last)
+    specialty, stage, basis = _profile(events, end, admission, last, surgeries=surgeries)
     preferred = _SPECIALTIES[specialty] + _STAGES[stage]
     cutoff = end - timedelta(hours=72)
 

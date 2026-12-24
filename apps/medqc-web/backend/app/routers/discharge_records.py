@@ -20,6 +20,7 @@ from ..services.discharge_record_gen.draft_store import (
     undo_session,
 )
 from ..services.discharge_record_gen.export import export_review
+from ..services.discharge_record_gen.privacy import evaluate_identity_readiness
 from ..services.discharge_record_gen.qwen import compose_qwen, QwenModel
 from ..services.discharge_record_gen.revision import (
     affects_medication_confirmation,
@@ -352,8 +353,14 @@ def _parse_iso_datetime_or_date(raw: Any) -> datetime | date | None:
     return None
 
 
-def _resolve_patient_age(reg: dict[str, Any], page: dict[str, Any], admission: str) -> str:
-    for row in (reg, page):
+def _resolve_patient_age(
+    reg: dict[str, Any],
+    page: dict[str, Any],
+    admission: str,
+    extra: dict[str, Any] | None = None,
+) -> str:
+    rows = (reg, page, extra) if extra else (reg, page)
+    for row in rows:
         raw_age = _clean_identity_text(row.get("age"))
         if raw_age:
             return f"{raw_age}岁" if re.fullmatch(r"\d+(?:\.\d+)?", raw_age) else raw_age
@@ -364,7 +371,7 @@ def _resolve_patient_age(reg: dict[str, Any], page: dict[str, Any], admission: s
         if raw_month:
             return f"{raw_month}月" if re.fullmatch(r"\d+(?:\.\d+)?", raw_month) else raw_month
     # 当结构化年龄为空时，仅按权威出生日期与本次入院日期统一计算，绝不依赖前端或 URL 传入
-    birth_raw = reg.get("birthday") or page.get("birthday")
+    birth_raw = reg.get("birthday") or page.get("birthday") or (extra or {}).get("birthday")
     birth_parsed = _parse_iso_datetime_or_date(birth_raw)
     adm_parsed = _parse_iso_datetime_or_date(admission)
     if birth_parsed and adm_parsed:
@@ -390,9 +397,10 @@ def _compute_stay_days(admission: str, discharge: str) -> int | None:
 
 
 def _build_patient_identity(material, draft) -> dict[str, Any]:
-    """基于已完成三键授权核验的住院登记与首页材料，生成唯一权威患者身份元数据。"""
+    """基于已完成三键授权核验的住院登记、首页及已授权患者基础信息，生成唯一权威患者身份元数据。"""
     reg = dict(material.registration or {})
     page = dict(material.frontpage or {})
+    extra = dict(getattr(material, "patient_info", None) or {})
     identity = dict(material.identity or {})
     name = (
         _clean_identity_text(reg.get("name"))
@@ -401,12 +409,15 @@ def _build_patient_identity(material, draft) -> dict[str, Any]:
         or _clean_identity_text(page.get("name"))
         or _clean_identity_text(page.get("patient_name"))
         or _clean_identity_text(page.get("pat_name"))
+        or _clean_identity_text(extra.get("name"))
+        or _clean_identity_text(extra.get("patient_name"))
+        or _clean_identity_text(extra.get("pat_name"))
     )
-    sex = _normalize_sex_label(reg.get("sex") or page.get("sex"))
+    sex = _normalize_sex_label(reg.get("sex") or page.get("sex") or extra.get("sex"))
     admission = _clean_identity_text(draft.meta.get("admission"))
     discharge = _clean_identity_text(draft.meta.get("discharge"))
     department = _clean_identity_text(draft.meta.get("department"))
-    age = _resolve_patient_age(reg, page, admission)
+    age = _resolve_patient_age(reg, page, admission, extra)
     mode = _clean_identity_text(draft.meta.get("mode"))
     return {
         "institute_id": _clean_identity_text(identity.get("institute_id")),
@@ -421,8 +432,16 @@ def _build_patient_identity(material, draft) -> dict[str, Any]:
         "stay_days": _compute_stay_days(admission, discharge),
         "mode": mode,
         "hospitalization_status": "discharged" if mode == "replay" else "inpatient",
-        "inpat_no": _clean_identity_text(reg.get("inpat_no")) or _clean_identity_text(page.get("inpat_no")),
-        "mr_no": _clean_identity_text(reg.get("mr_no")) or _clean_identity_text(page.get("mr_no")),
+        "inpat_no": (
+            _clean_identity_text(reg.get("inpat_no"))
+            or _clean_identity_text(page.get("inpat_no"))
+            or _clean_identity_text(extra.get("inpat_no"))
+        ),
+        "mr_no": (
+            _clean_identity_text(reg.get("mr_no"))
+            or _clean_identity_text(page.get("mr_no"))
+            or _clean_identity_text(extra.get("mr_no"))
+        ),
         "source": "authorized_material",
     }
 
@@ -475,9 +494,11 @@ def prepare_workstation(
         has_saved_session = bool(session.get("exists"))
         saved_session_updated_at = session.get("updated_at")
     patient_identity = _build_patient_identity(material, draft)
+    generation_gate = evaluate_identity_readiness(material)
     return success_response({
         **rendered,
         "patient_identity": patient_identity,
+        "generation_gate": generation_gate,
         "coverage": coverage,
         "lab_trends": lab_trends,
         "available_styles": available_styles,
@@ -609,6 +630,9 @@ async def generate(request: Request, response: Response, payload: Generate, user
         )
 
     if payload.model:
+        identity_gate = evaluate_identity_readiness(material)
+        if not identity_gate["ready"]:
+            raise HTTPException(409, identity_gate["blocking_reason"])
         qwen_kwargs = {}
         if payload.style_profile_key is not None:
             qwen_kwargs["style_profile_key"] = payload.style_profile_key
@@ -748,9 +772,11 @@ def load_draft_session(
                         affected_fields.append(key)
         rx_status = (draft.meta.get("verification") or {}).get("prescription")
         patient_identity = _build_patient_identity(material, draft)
+        generation_gate = evaluate_identity_readiness(material)
         prepared = {
             **rendered,
             "patient_identity": patient_identity,
+            "generation_gate": generation_gate,
             "method": "restored",
             "can_review": can_review,
             "coverage": _build_coverage(material, draft),
@@ -761,6 +787,7 @@ def load_draft_session(
         return success_response({
             **session,
             "patient_identity": patient_identity,
+            "generation_gate": generation_gate,
             "current_material_version": current_version,
             "material_changed": material_changed,
             "material_change_details": {

@@ -24,7 +24,7 @@ _COORDINATES = re.compile(rf"[\[【（(]\s*{_COORDINATE}\s*[\]】）)]|{_COORDIN
 
 @dataclass(frozen=True)
 class ExportOptions:
-    format: Literal["docx", "pdf", "text"]
+    format: Literal["docx", "pdf", "text", "json"]
     revision: int
     with_ai_appendix: bool = False
 
@@ -242,9 +242,14 @@ def build_export_view(material: ReviewedMaterial, options: ExportOptions) -> Exp
             (("时间", "report_time"), ("检查项目", "exam_name"), ("报告结论", "conclusion")),
             (20, 24, 56),
         )
+        orders_title = (
+            "在用长期医嘱（截止时点原始记录）"
+            if body.get("orders_stop_info_available", True)
+            else "长期医嘱（截止前开立记录，部分条目缺停嘱/执行时间证据，是否仍在用待核）"
+        )
         orders = table(
             "orders",
-            "在用长期医嘱（截止时点原始记录）",
+            orders_title,
             (
                 ("开立时间", "prescribed_datetime"),
                 ("药品", "drug_name"),
@@ -252,8 +257,9 @@ def build_export_view(material: ReviewedMaterial, options: ExportOptions) -> Exp
                 ("单位", "unit"),
                 ("频次", "frequency"),
                 ("给药途径", "route"),
+                ("状态证据", "evidence_status"),
             ),
-            (22, 28, 10, 10, 12, 18),
+            (20, 24, 9, 9, 10, 12, 16),
         )
         stopped_orders = table_from_rows(
             body.get("stopped_orders") or [],
@@ -420,6 +426,37 @@ def render_export(view: ExportView, format: str) -> bytes:
         from .export_pdf import render_pdf
 
         return render_pdf(view)
+    if format == "json":
+        import json
+
+        payload = {
+            "title": view.title,
+            "scope": view.scope,
+            "declaration": view.declaration,
+            "watermark": view.watermark,
+            "non_electronic_signature": True,
+            "export_scope": {
+                "default_excluded_fields": ["extra_hints", "rule_hints"],
+                "included_clinical_notices": ["gaps", "warnings"],
+            },
+            "sections": [
+                {
+                    "section_index": idx,
+                    "heading": part.heading,
+                    "paragraphs": list(part.paragraphs),
+                    "tables": [
+                        {
+                            "caption": tbl.caption,
+                            "headers": list(tbl.headers),
+                            "rows": [list(r) for r in tbl.rows],
+                        }
+                        for tbl in part.tables
+                    ],
+                }
+                for idx, part in enumerate(view.sections, 1)
+            ],
+        }
+        return json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
     if format != "text":
         raise ExportBlocked()
     lines = [view.title, view.scope, view.declaration, view.watermark]

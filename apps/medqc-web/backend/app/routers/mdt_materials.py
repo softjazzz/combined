@@ -35,7 +35,7 @@ from ..services.mdt_material.access import (
 from ..services.mdt_material.export import ExportOptions
 from ..services.mdt_material.export_service import export_reviewed
 from ..services.mdt_material.privacy import ModelFailure, PrivacyBlocked
-from ..services.mdt_material.repository import MaterialRepository
+from ..services.mdt_material.repository import MaterialRepository, RevisionConflictError
 from ..services.mdt_material.review import ReviewService, sanitize_doctor_stats, validated_inputs
 from ..services.mdt_material.suggestions import suggest
 
@@ -160,9 +160,25 @@ def submit(
         if ctx.sources.binding_key != owner["binding"]:
             raise HTTPException(409, "mdt_source_changed")
         data = body.model_dump(mode="json")
+        expected_mid = data.pop("expected_material_id", None)
+        expected_rev = data.pop("expected_revision", None)
         data["cutoff_time"] = ctx.snapshot.cutoff_time.isoformat()
         reauthorize(owner["actor_id"], case)
-        ref = repository().submit_material(**owner, request=data)
+        repo = repository()
+        director = "dept_director" in roles
+        try:
+            if expected_mid is not None and expected_rev is not None:
+                ref = repo.submit_material(
+                    **owner,
+                    request=data,
+                    expected_material_id=expected_mid,
+                    expected_revision=expected_rev,
+                    director=director,
+                )
+            else:
+                ref = repo.submit_material(**owner, request=data)
+        except RevisionConflictError:
+            raise HTTPException(409, "mdt_revision_conflict") from None
         return _result(request, response, ref)
 
 
@@ -280,6 +296,7 @@ _FORMATS = {
     "docx": ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "docx"),
     "pdf": ("application/pdf", "pdf"),
     "text": ("text/plain", "txt"),
+    "json": ("application/json; charset=utf-8", "json"),
 }
 
 
@@ -287,7 +304,7 @@ _FORMATS = {
 def download(
     request: Request,
     material_id: str,
-    format: Literal["docx", "pdf", "text"],
+    format: Literal["docx", "pdf", "text", "json"],
     revision: int = Query(..., ge=1, le=2147483647),
     with_ai_appendix: Literal["true", "false"] = "false",
     user: dict = Depends(get_current_user),

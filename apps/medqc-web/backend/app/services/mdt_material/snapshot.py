@@ -79,11 +79,35 @@ def parse_time(value: object, *, naive_tz: tzinfo = _SHANGHAI) -> datetime | Non
 @dataclass(frozen=True)
 class _Document:
     dt: datetime
+    available_at: datetime
     doc_id: str
     kind: str
     title: str
     category: str
     raw: dict
+
+
+_SURGICAL_DOC_KINDS = frozenset(
+    {
+        "surgery_record",
+        "operation_record",
+        "postsurg_firstcourse_record",
+    }
+)
+_POST_DISCHARGE_ARCHIVE_WARNING = (
+    "部分截点前已提交的手术/操作记录存在出院后归档修订时间，已按提交时间纳入并过滤晚补内容，请核对原文。"
+)
+
+
+def _is_surgical_doc(kind: str, title: str, category: str) -> bool:
+    if kind in _SURGICAL_DOC_KINDS:
+        return True
+    if any(ex in kind for ex in ("safecheck", "inventory", "anesthesia", "consent", "nursing")):
+        return False
+    return (
+        category == "surgery"
+        or any(k in title for k in ("手术记录", "操作记录", "术后首次病程"))
+    )
 
 
 def _first(row: dict, *keys: str) -> object:
@@ -105,31 +129,64 @@ def _anchor_type(kind: str, title: str) -> str | None:
     return None
 
 
-def _available_at(row: dict, recorded: datetime | None) -> datetime | None:
-    """记录、提交、明确可见和源文书修改的任一已知时间都不能越过截止时点。"""
-    latest = recorded
-    keys = (
-        "available_at",
-        "submit_time",
-        "submit_datetime",
-        "modified_time",
-        "last_modified_time",
-        "last_modified_datetime",
-    )
+def _available_at(
+    row: dict,
+    recorded: datetime | None,
+    *,
+    discharge: datetime | None = None,
+    surgical: bool = False,
+    warnings: set[str] | None = None,
+) -> datetime | None:
+    """区分临床事件发生时间与截止时点可见性；住院期间的晚改仍严守截点，不泄露未来内容。"""
+    strict_latest = recorded
+    submit_latest: datetime | None = None
+    mod_latest: datetime | None = None
+    strict_keys = ("available_at", "submit_time", "submit_datetime")
+    mod_keys = ("modified_time", "last_modified_time", "last_modified_datetime")
     # current_view 顶层未保留所有时钟，必须同时检查已选中版本的源时间。
     primary = (row.get("primary_material") or {}).get("times") or {}
     for source in (row, primary, row.get("daily_material") or {}):
-        for key in keys:
+        for key in strict_keys:
             if source.get(key) not in (None, ""):
                 moment = parse_time(source[key])
                 if moment is None:
                     return None
-                latest = max(latest, moment) if latest else moment
-    return latest
+                strict_latest = max(strict_latest, moment) if strict_latest else moment
+                if key in ("submit_time", "submit_datetime"):
+                    submit_latest = max(submit_latest, moment) if submit_latest else moment
+        for key in mod_keys:
+            if source.get(key) not in (None, ""):
+                moment = parse_time(source[key])
+                if moment is None:
+                    return None
+                mod_latest = max(mod_latest, moment) if mod_latest else moment
+    # 截点前已正式提交的手术/操作文书在出院后因质控或病案归档更新 last_modified_datetime 时，
+    # 不得仅凭出院后归档修改时间把住院期间已存在的手术记录整条丢弃；正文仍经 _visible_text 过滤晚补诊断。
+    if (
+        surgical
+        and recorded is not None
+        and submit_latest is not None
+        and strict_latest is not None
+        and discharge is not None
+        and strict_latest <= discharge
+        and mod_latest is not None
+        and mod_latest > discharge
+    ):
+        if warnings is not None:
+            warnings.add(_POST_DISCHARGE_ARCHIVE_WARNING)
+        return strict_latest
+    if mod_latest is not None:
+        return max(strict_latest, mod_latest) if strict_latest else mod_latest
+    return strict_latest
 
 
 def _inventory(
-    documents: list[dict], start: datetime, end: datetime, warnings: set[str]
+    documents: list[dict],
+    start: datetime,
+    end: datetime,
+    warnings: set[str],
+    *,
+    discharge: datetime | None = None,
 ) -> tuple[list[_Document], list[dict]]:
     rows, anchors = [], []
     for raw in documents:
@@ -161,14 +218,26 @@ def _inventory(
             warnings.add("部分文书缺少可核实的来源编号，未纳入材料。")
             continue
         anchor_type = _anchor_type(kind, title)
-        # 视图会将提交、排序时间回填到 record_time，这种记录不能作为锚点。
+        # 视图会将提交、排序时间回填到 record_time，这种记录不能作为锚点；
+        # 临床手术叙事与术后首次病程若缺独立 record_time 但具备明确提交时间，可按提交时间作为记录时间；
+        # 麻醉单/核查表/清点单等非临床叙事表不扩大 submit_datetime 回退范围。
         clock = _first(raw, "record_time", "record_datetime")
         if raw.get("record_time_source") not in (None, "", "source_record_time"):
             clock = None
+        surgical = _is_surgical_doc(kind, title, category)
         if clock is None and not anchor_type:
-            clock = _first(raw, "document_time", "available_at")
+            if surgical:
+                clock = _first(raw, "document_time", "available_at", "submit_datetime", "submit_time")
+            else:
+                clock = _first(raw, "document_time", "available_at")
         recorded = parse_time(clock)
-        available = _available_at(raw, recorded)
+        available = _available_at(
+            raw,
+            recorded,
+            discharge=discharge,
+            surgical=surgical,
+            warnings=warnings,
+        )
         if recorded is None or available is None:
             warnings.add(_TIME_GAP)
             continue
@@ -187,9 +256,9 @@ def _inventory(
             )
         if anchor_type == "consultation":
             category = "consultation"
-        rows.append(_Document(available, doc_id, kind, title, category, raw))
+        rows.append(_Document(recorded, available, doc_id, kind, title, category, raw))
     anchors.sort(key=lambda a: (a["record_time"], a["anchor_record_id"], a["anchor_type"]))
-    return sorted(rows, key=lambda row: (row.dt, row.doc_id, row.kind)), anchors
+    return sorted(rows, key=lambda row: (row.dt, row.available_at, row.doc_id, row.kind)), anchors
 
 
 def _selection(
@@ -333,21 +402,33 @@ def _project_documents(
 ) -> list[dict]:
     unique: dict[str, dict] = {}
     for doc in rows:
-        if doc.dt >= cutoff:
+        if doc.available_at >= cutoff or doc.dt >= cutoff:
             continue
-        if anchor_time and doc.dt >= anchor_time - timedelta(hours=24) and doc.category == "consultation":
+        if (
+            anchor_time
+            and (
+                doc.dt >= anchor_time - timedelta(hours=24)
+                or doc.available_at >= anchor_time - timedelta(hours=24)
+            )
+            and doc.category == "consultation"
+        ):
             continue
         if doc.category == "discharge" and anchor_time:
             continue
         content = _project_content(doc.raw, cutoff, warnings)
         if not content:
             continue
-        if anchor_time and doc.dt.date() == anchor_time.date() and _possible_retelling(doc.title, content):
+        if (
+            anchor_time
+            and (doc.dt.date() == anchor_time.date() or doc.available_at.date() == anchor_time.date())
+            and _possible_retelling(doc.title, content)
+        ):
             warnings.add("同日文书可能转述本次会诊意见，已排除，需人工核对。")
             continue
         intensive = (
             doc.dt >= cutoff - timedelta(hours=72)
             or doc.category in {"admission", "consultation", "surgery", "rescue", "transfer", "discharge"}
+            or _is_surgical_doc(doc.kind, doc.title, doc.category)
             or _INTENSIVE.search(f"{doc.kind} {doc.title}")
         )
         # 以完整可见正文作为键，避免模板相同、末段不同的记录被合并。
@@ -448,7 +529,7 @@ def build_snapshot(
         raise ValueError("请指定准确的截止时间。")
 
     warnings: set[str] = set()
-    rows, anchors = _inventory(documents, admission, discharge or clock, warnings)
+    rows, anchors = _inventory(documents, admission, discharge or clock, warnings, discharge=discharge)
     default_id, default_mode, mode, selected, anchor_time, cutoff = _selection(
         anchors, mode, cutoff, anchor_type, anchor_record_id, discharge, clock, historical=historical
     )

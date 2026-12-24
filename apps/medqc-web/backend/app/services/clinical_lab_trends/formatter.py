@@ -56,8 +56,25 @@ def format_numeric_change(
     first_kind: str,
     last_kind: str,
     has_same_time_conflict: bool = False,
+    blocked_reason: str = "",
 ) -> str:
-    """生成纯客观数值升降描述；遇不等号/零基数/非纯数值严禁生成倍数或百分比。"""
+    """生成纯客观数值升降描述；遇标本冲突/缺可比条件/不等号/零基数/非纯数值严禁生成倍数或百分比。"""
+    if blocked_reason == "specimen_conflict":
+        if point_count <= 1:
+            single = _format_value_with_unit(last_raw or first_raw, unit)
+            return f"{single}（标本来源冲突，仅展示原值）"
+        left = _format_value_with_unit(first_raw, unit)
+        right = _format_value_with_unit(last_raw, unit)
+        return f"{left} / {right}（标本来源冲突，仅展示原值，不计算变化）"
+
+    if blocked_reason == "missing_comparability":
+        if point_count <= 1:
+            single = _format_value_with_unit(last_raw or first_raw, unit)
+            return f"{single}（缺少标本及单位，仅展示原值）"
+        left = _format_value_with_unit(first_raw, unit)
+        right = _format_value_with_unit(last_raw, unit)
+        return f"{left} -> {right}（缺少标本及单位，仅展示原值，不计算变化）"
+
     if point_count <= 1:
         single = _format_value_with_unit(last_raw or first_raw, unit)
         return f"{single}（单次检测）"

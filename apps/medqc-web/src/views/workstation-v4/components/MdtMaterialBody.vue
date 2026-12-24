@@ -119,6 +119,7 @@ const props = defineProps<{
   canEvidence: boolean
   conflict?: boolean
   opinionText?: string
+  canCopySection?: boolean
 }>()
 const emit = defineEmits<{
   edit: [block: MdtBlock]
@@ -126,6 +127,7 @@ const emit = defineEmits<{
   'save-opinion': [text: string]
   evidence: [factIds: string[]]
   adopt: [block: MdtBlock]
+  'copy-section': [sectionId: string, heading: string]
 }>()
 
 const content = computed(() => props.draft.content_json)
@@ -318,6 +320,10 @@ const stoppedOrderRows = computed(() =>
   })),
 )
 
+const ordersStopInfoAvailable = computed(
+  () => (content.value as unknown as Record<string, unknown>).orders_stop_info_available !== false,
+)
+
 const rawConsultations = computed(() => content.value.raw_consultations || [])
 const surgeries = computed(() => content.value.surgeries || [])
 
@@ -368,35 +374,70 @@ function saveOpinion() {
   if (props.readonly || props.busy || props.conflict) return
   emit('save-opinion', opinionText.value)
 }
+
+function canCopySectionId(sectionId: string): boolean {
+  return Boolean(props.canCopySection && sectionId !== '5')
+}
 </script>
 
 <template>
   <article
     ref="articleEl"
-    class="mq-card mq-card--padded material-body"
+    class="mq-card mq-card--padded material-body mdt-clinical-paper"
     aria-label="MDT 讨论材料正文"
   >
-    <section
+    <header class="paper-masthead">
+      <h2 class="paper-title">
+        多学科会诊（MDT）讨论单
+      </h2>
+      <div class="paper-subtitle">
+        {{ content.title.text }}
+      </div>
+    </header>
+    <template
       v-for="section in sections"
       :key="section.id"
-      class="chapter"
-      :data-section="section.id"
     >
-      <div class="chapter-head">
-        <h3>
-          <button
-            :ref="(el) => target(section.id, el)"
-            class="chapter-toggle"
-            type="button"
-            :aria-expanded="!folded.has(section.id)"
-            @click="toggle(folded, section.id)"
-          >
-            <span class="chapter-number">0{{ section.id }}</span>
-            {{ section.title }}
-            <small>{{ folded.has(section.id) ? '展开' : '收起' }}</small>
-          </button>
-        </h3>
+      <div
+        v-if="section.id === '5'"
+        class="mdt-tier-divider"
+        data-testid="mdt-tier-divider"
+      >
+        <span>以下为程序直出原始临床资料附表与医生讨论意见</span>
+        <span>0 编辑按钮 · 同源可溯</span>
       </div>
+      <section
+        class="chapter"
+        :class="{
+          'chapter--readonly-tier': section.id === '5',
+          'chapter--opinion-tier': section.id === '6',
+        }"
+        :data-section="section.id"
+      >
+        <div class="chapter-head">
+          <h3>
+            <button
+              :ref="(el) => target(section.id, el)"
+              class="chapter-toggle"
+              type="button"
+              :aria-expanded="!folded.has(section.id)"
+              @click="toggle(folded, section.id)"
+            >
+              <span class="chapter-number">0{{ section.id }}</span>
+              {{ section.title }}
+              <small>{{ folded.has(section.id) ? '展开' : '收起' }}</small>
+            </button>
+          </h3>
+          <button
+            v-if="canCopySectionId(section.id)"
+            type="button"
+            class="chapter-copy-btn"
+            :data-testid="`mdt-copy-section-${section.id}`"
+            @click="emit('copy-section', section.id, `0${section.id} ${section.title}`)"
+          >
+            复制本节
+          </button>
+        </div>
 
       <template v-if="!folded.has(section.id)">
         <!-- 第一部分：患者基本情况（程序直出） -->
@@ -555,6 +596,7 @@ function saveOpinion() {
             :data-block-id="block.block_id"
             tabindex="-1"
             class="sentence"
+            :class="{ 'sentence--edited': block.edited_by_doctor || block.provenance === 'doctor' }"
           >
             <div
               v-if="question && issue"
@@ -768,7 +810,10 @@ function saveOpinion() {
                         :data-evidence-context="`${row.itemName}[${row.specimen}]（${row.reportTime}）：${row.value} ${row.unit}`"
                       >
                         <td class="col-specimen">
-                          <span class="mq-status sentence-chip">{{ row.specimen }}</span>
+                          <span
+                            class="mq-status sentence-chip"
+                            :class="{ 'sentence-chip--conflict': row.specimen === '来源冲突（待核）' }"
+                          >{{ row.specimen }}</span>
                         </td>
                         <td class="col-item-name">
                           {{ row.itemName }}
@@ -985,7 +1030,13 @@ function saveOpinion() {
               @click="toggleRaw('orders')"
             >
               <strong>重要用药及原始医嘱</strong>
-              <span class="raw-group-meta">在用 {{ orderRows.length }} 条 · 已停 {{ stoppedOrderRows.length }} 条</span>
+              <span class="raw-group-meta">
+                {{
+                  ordersStopInfoAvailable
+                    ? `在用 ${orderRows.length} 条 · 已停 ${stoppedOrderRows.length} 条`
+                    : `已开立 ${orderRows.length} 条（缺停嘱同步，是否仍在用待核）`
+                }}
+              </span>
               <small>{{ expandedRaw.has('orders') ? '收起' : '展开查看' }}</small>
             </button>
             <div
@@ -993,7 +1044,13 @@ function saveOpinion() {
               class="raw-group-body"
             >
               <template v-if="orderRows.length">
-                <h4>在用长期医嘱（截止时点有效）</h4>
+                <h4>
+                  {{
+                    ordersStopInfoAvailable
+                      ? '在用长期医嘱（截止时点有效）'
+                      : '长期医嘱（截止前开立记录，源表未同步停嘱时间，是否仍在用待核）'
+                  }}
+                </h4>
                 <div class="table-scroll">
                   <table class="mq-table order-table">
                     <thead>
@@ -1301,7 +1358,8 @@ function saveOpinion() {
           </div>
         </div>
       </template>
-    </section>
+      </section>
+    </template>
   </article>
 </template>
 
@@ -1310,17 +1368,85 @@ function saveOpinion() {
   min-width: 0;
   color: var(--mq-text-primary);
   font-size: var(--mq-font-14);
-  line-height: 1.75;
+  line-height: 1.8;
   overflow-wrap: anywhere;
+}
+
+.mdt-clinical-paper {
+  max-width: 780px;
+  width: 100%;
+  margin: 0 auto;
+  background: var(--mq-bg-surface);
+  border: 1px solid var(--mq-border);
+  border-radius: var(--mq-radius-control);
+  box-shadow: var(--mq-workbench-shadow);
+  padding: 32px 44px 40px;
+}
+
+.paper-masthead {
+  text-align: center;
+  padding-bottom: 14px;
+  margin-bottom: 6px;
+  border-bottom: 1.5px solid var(--mq-text-primary);
+}
+
+.paper-title {
+  margin: 0;
+  font-family: "Songti SC", "Noto Serif SC", "Source Han Serif SC", "SimSun", serif;
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: 0.2em;
+  padding-left: 0.2em;
+  color: var(--mq-text-primary);
+}
+
+.paper-subtitle {
+  margin-top: 6px;
+  font-size: var(--mq-font-12);
+  color: var(--mq-text-secondary);
+}
+
+.mdt-tier-divider {
+  margin: 18px 0 4px;
+  border-top: 2px double var(--mq-text-primary);
+  padding-top: 6px;
+  font-size: var(--mq-font-12);
+  letter-spacing: 0.06em;
+  color: var(--mq-text-tertiary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .chapter {
   min-width: 0;
-  padding-block: 10px;
+  padding-block: 12px;
 }
 
 .chapter + .chapter {
   border-top: 1px solid var(--mq-border);
+}
+
+.chapter--readonly-tier {
+  border-top: 0 !important;
+  padding-top: 6px;
+}
+
+.chapter-copy-btn {
+  flex-shrink: 0;
+  border: 0;
+  background: var(--mq-brand-50);
+  color: var(--mq-brand-600);
+  border-radius: var(--mq-radius-tag);
+  padding: 2px 8px;
+  font-size: var(--mq-font-12);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.chapter-copy-btn:hover {
+  background: var(--mq-brand-tint-10);
 }
 
 h3,
@@ -1385,7 +1511,7 @@ small {
 }
 
 .basic-meta-item {
-  padding: 10px 12px;
+  padding: 8px 10px;
   border: 1px solid var(--mq-border);
   border-radius: var(--mq-radius-control);
   background: var(--mq-bg-page);
@@ -1397,8 +1523,9 @@ small {
 }
 
 .basic-meta-item dd {
-  margin: 4px 0 0;
+  margin: 3px 0 0;
   font-weight: 600;
+  font-size: var(--mq-font-13);
   color: var(--mq-text-primary);
 }
 
@@ -1408,11 +1535,24 @@ small {
 }
 
 .sentence {
-  margin-block: 8px;
-  padding: 10px 14px;
-  border: 1px solid var(--mq-border);
+  margin-block: 4px;
+  padding: 6px 10px;
+  margin-inline: -10px;
+  border: 1px solid transparent;
   border-radius: var(--mq-radius-control);
-  background: var(--mq-bg-surface);
+  background: transparent;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.sentence:hover,
+.sentence:focus-within {
+  background: var(--mq-bg-page);
+  border-color: var(--mq-border);
+}
+
+.sentence--edited {
+  border-left: 2.5px solid var(--mq-brand-600);
+  padding-left: 10px;
 }
 
 .sentence-meta {
@@ -1420,25 +1560,34 @@ small {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
-  margin-bottom: 4px;
+  margin-bottom: 2px;
 }
 
 .sentence-label {
-  font-size: var(--mq-font-13);
+  font-size: var(--mq-font-12);
   color: var(--mq-text-secondary);
   margin-inline-end: 2px;
 }
 
 .sentence-chip {
   background: var(--mq-neutral-bg);
-  color: var(--mq-neutral-text);
+  color: var(--mq-text-secondary);
   border-color: transparent;
+  font-size: var(--mq-font-12);
+  white-space: nowrap;
+}
+
+.sentence-chip--conflict {
+  background: var(--mq-warning-bg);
+  color: var(--mq-warning-text);
+  font-weight: 600;
 }
 
 .sentence-text {
   color: var(--mq-text-primary);
-  font-size: var(--mq-font-14);
-  line-height: 1.75;
+  font-family: "Songti SC", "Noto Serif SC", "Source Han Serif SC", "SimSun", serif;
+  font-size: 15px;
+  line-height: 1.9;
   white-space: pre-wrap;
 }
 
@@ -1628,8 +1777,23 @@ small {
 
 .opinion-textarea {
   width: 100%;
-  min-height: 110px;
+  min-height: 104px;
   resize: vertical;
+  background: var(--mq-bg-page);
+  border: 1px solid var(--mq-border-strong);
+  border-radius: var(--mq-radius-control);
+  padding: 10px 12px;
+  font-family: "Songti SC", "Noto Serif SC", "Source Han Serif SC", "SimSun", serif;
+  font-size: 14.5px;
+  line-height: 1.85;
+  color: var(--mq-text-primary);
+}
+
+.opinion-textarea:focus {
+  background: var(--mq-bg-surface);
+  border-color: var(--mq-brand-600);
+  box-shadow: 0 0 0 3px var(--mq-brand-50);
+  outline: none;
 }
 
 .opinion-actions {
@@ -1641,7 +1805,13 @@ small {
 .opinion-readonly {
   padding: 12px 14px;
   white-space: pre-wrap;
-  line-height: 1.75;
+  background: var(--mq-bg-page);
+  border-left: 3px solid var(--mq-success-text);
+  border-radius: var(--mq-radius-control);
+  font-family: "Songti SC", "Noto Serif SC", "Source Han Serif SC", "SimSun", serif;
+  font-size: 15px;
+  line-height: 1.9;
+  color: var(--mq-text-primary);
 }
 
 .warning {

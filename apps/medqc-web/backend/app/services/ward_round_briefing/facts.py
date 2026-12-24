@@ -22,7 +22,18 @@ from .model import (
     stamp,
     validate_source_times,
 )
-from .sources import COURSES, LABELS, ORDERS, REPORTS, Event, Row, first, parse_time, visible_order_status
+from .sources import (
+    COURSES,
+    LABELS,
+    ORDERS,
+    REPORTS,
+    Event,
+    Row,
+    first,
+    is_row_inactive,
+    parse_time,
+    visible_order_status,
+)
 
 _ABNORMAL = ABNORMAL_FLAGS
 _POSITIVE = re.compile(r"(?<![未非无])阳性|(?<![未无不])(?:检出|查见|发现)|^\+{1,4}$")
@@ -32,6 +43,21 @@ _MICRO_NEGATIVE_RE = re.compile(
 )
 _NUMERIC_ONLY_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 _DELAYED_REPORT_LOOKBACK = timedelta(hours=24)
+_RECENT_LAB_BASELINE_LOOKBACK = timedelta(hours=48)
+_ORDER_LEADING_TAG_RE = re.compile(r"^(?:[（(][^()（）]{1,12}[)）])+")
+_ORDER_CANCELED_RE = re.compile(r"取消|撤销|作废")
+
+
+def normalize_order_key(row: Row, display_name: str = "") -> str:
+    """结构化归一化医嘱名称（去除集采/厂家前缀括号及规格包装后缀），用于识别窗前同名持续续开医嘱。"""
+    raw = display_name or first(row, "generic_name", "order_name", "order_item_name", "drug_name", "brand_name")
+    clean = str(raw or "").strip()
+    if not clean:
+        return ""
+    clean = _ORDER_LEADING_TAG_RE.sub("", clean).strip()
+    head = re.split(r"[（(]", clean, maxsplit=1)[0].strip()
+    candidate = head if len(head) >= 2 else clean
+    return re.sub(r"[\s*·•\-—_]+", "", candidate).lower()
 
 
 def _is_positive_micro_report(item: str, value: str, subject: str = "") -> bool:
@@ -235,11 +261,52 @@ def changes(
     facts: list[Fact] = []
     history: dict[tuple[str, str, str], tuple[Event, Decimal | None, bool]] = {}
     latest: dict[tuple[str, str, str], list[int]] = {}
+    prior_orders: dict[tuple[str, str], list[tuple[datetime, bool]]] = {}
     late = 0
     for event in events:
         row, table = event.row, event.table
         in_window = not (event.time < start or (anchor and event.time == start))
         recent_pre_window = (not in_window) and (start - _DELAYED_REPORT_LOOKBACK <= event.time <= start)
+        if table in ORDERS and not in_window:
+            pre_name = first(row, "order_name", "order_item_name", "generic_name", "brand_name", "drug_name")
+            pre_status = visible_order_status(row, end, replay=replay)
+            canceled_dt = parse_time(row.get("canceled_datetime") or row.get("cancel_datetime"))
+            is_visible_canceled = bool(
+                _ORDER_CANCELED_RE.search(pre_status)
+                or (
+                    canceled_dt is not None
+                    and (end is None or (canceled_dt < end if replay else canceled_dt <= end))
+                )
+            )
+            if pre_name and not is_visible_canceled:
+                order_key = normalize_order_key(row, pre_name)
+                if order_key:
+                    is_active_long_term = False
+                    has_exec_evidence = False
+                    if table == "inpat_drug_order":
+                        repeat_raw = first(row, "repeat_indicator", "order_type", "order_class", "long_term_flag")
+                        stop_dt = parse_time(row.get("stop_datetime") or row.get("end_datetime"))
+                        is_visible_stopped = bool(
+                            stop_dt is not None
+                            and (end is None or (stop_dt < end if replay else stop_dt <= end))
+                            and stop_dt < start
+                        )
+                        is_active_long_term = ("长期" in repeat_raw or repeat_raw == "1") and not is_visible_stopped
+                        carried_dt = parse_time(row.get("carried_datetime"))
+                        carried_ok = bool(
+                            carried_dt is not None
+                            and event.time <= carried_dt
+                            and (end is None or (carried_dt < end if replay else carried_dt <= end))
+                        )
+                        has_exec_evidence = carried_ok or (
+                            carried_dt is None and pre_status in {"执行", "已执行", "在执行", "执行中"}
+                        )
+                    prior_orders.setdefault((table, order_key), []).append(
+                        (event.time, is_active_long_term, pre_status, has_exec_evidence)
+                    )
+            if event.time < start <= event.visible:
+                late += 1
+            continue
         if table == REPORTS[0]:
             fact = _lab_fact(event, history, masters, latest, facts, in_window)
             if not in_window:
@@ -272,11 +339,20 @@ def changes(
         display_name = ""
         order_category = None
         order_status = ""
+        order_prior_count = 0
+        order_prior_days = 0
+        order_prior_first_time: datetime | None = None
+        order_prior_last_time: datetime | None = None
+        order_prior_statuses: tuple[str, ...] = ()
+        order_prior_executed_count = 0
+        order_is_continuation = False
+        order_id_val = ""
         local_text = ""
 
         if table in ORDERS:
             display_name = first(row, "order_name", "order_item_name", "generic_name", "brand_name", "drug_name")
             order_status = visible_order_status(row, end, replay=replay)
+            order_id_val = first(row, "order_id", "document_id")
             if not display_name:
                 gaps.append(f"{LABELS[table]}部分记录缺少可展示内容")
                 continue
@@ -285,9 +361,24 @@ def changes(
             # 纯计费/床位/空调/诊查费及结构化材料/耗材非药品医嘱直接过滤，避免污染左侧原始事实明细。
             if table == "inpat_nondrug_order" and order_category == "consumable":
                 continue
+            order_key = normalize_order_key(row, display_name)
+            prev_entries = prior_orders.get((table, order_key), ()) if order_key else ()
+            if prev_entries:
+                prev_times = [dt for dt, _, _, _ in prev_entries]
+                order_prior_count = len(prev_times)
+                order_prior_days = len({dt.date() for dt in prev_times})
+                order_prior_first_time = min(prev_times)
+                order_prior_last_time = max(prev_times)
+                order_prior_statuses = tuple(dict.fromkeys(st for _, _, st, _ in prev_entries if st))
+                order_prior_executed_count = sum(1 for _, _, _, ex in prev_entries if ex)
+                # 仅当窗口前存在明确未停用的结构化长期医嘱时才标注持续续开；
+                # 严禁仅凭时间间隔、同名或开立次数推断连续续配。
+                if table == "inpat_drug_order":
+                    order_is_continuation = any(flag for _, flag, _, _ in prev_entries)
             local_text = " · ".join(filter(None, (display_name, order_status)))
         elif table in REPORTS:
-            display_name = first(row, "exam_item_name", "exam_name", "item_name", "specimen_name")
+            display_name = first(row, "exam_item_name", "exam_name", "item_name", "specimen_name", "exam_type")
+            order_id_val = first(row, "order_id")
             conclusion = first(
                 row,
                 "exam_conclusion",
@@ -330,6 +421,14 @@ def changes(
             display_name=display_name,
             order_category=order_category,
             order_status=order_status,
+            order_prior_count=order_prior_count,
+            order_prior_days=order_prior_days,
+            order_prior_first_time=order_prior_first_time,
+            order_prior_last_time=order_prior_last_time,
+            order_prior_statuses=order_prior_statuses,
+            order_prior_executed_count=order_prior_executed_count,
+            order_is_continuation=order_is_continuation,
+            order_id=order_id_val,
             local_text=clipped,
         )
         if end is None or validate_source_times(fact, end, replay=replay):
@@ -355,20 +454,187 @@ def changes(
     return sorted(facts, key=_sort_key)
 
 
-def lab_masters(rows: list[Row], end: datetime, replay: bool) -> dict[str, Row]:
-    masters: dict[str, Row] = {}
+def visible_lab_master_rows(rows: list[Row], end: datetime, replay: bool) -> list[Row]:
+    """严格按截点过滤检验申请主表，只返回当时合法可见的具体行（回放严禁透出后续修订）。"""
+    visible: list[Row] = []
     for row in rows:
-        key = first(row, "test_id")
+        if is_row_inactive(row):
+            continue
+        key = first(row, "test_id", "report_no")
+        if not key:
+            continue
         request = parse_time(row.get("request_datetime"))
-        if not key or (request and (request > end or (replay and request == end))):
+        if row.get("request_datetime") and request is None:
+            continue
+        if request and (request > end or (replay and request == end)):
+            continue
+        non_replay_vis_fields = ("submit_datetime", "submit_time", "review_datetime", "available_at")
+        non_replay_times = [parse_time(row[k]) for k in non_replay_vis_fields if row.get(k)]
+        if any(t is None or (t >= end if replay else t > end) for t in non_replay_times):
             continue
         if replay:
-            times = [
-                parse_time(row[k])
-                for k in ("update_time", "last_modified_datetime", "request_datetime")
-                if row.get(k)
-            ]
-            if not row.get("update_time") or any(t is None or t >= end for t in times):
+            replay_fields = ("update_time", "last_modified_datetime", "create_time", "request_datetime")
+            replay_times = [parse_time(row[k]) for k in replay_fields if row.get(k)]
+            has_replay_vis = any(
+                row.get(k)
+                for k in ("update_time", "last_modified_datetime", "available_at", "submit_datetime", "submit_time", "review_datetime")
+            )
+            if not has_replay_vis or any(t is None or t >= end for t in replay_times):
                 continue
-        masters[key] = {} if key in masters else row
+        visible.append(row)
+    return visible
+
+
+def lab_masters_from_rows(visible_rows: list[Row]) -> dict[str, Row]:
+    """基于已过滤主表行确定性构建 test_id -> master 映射；同号多行存在不同标本时不按顺序猜测。"""
+    grouped: dict[str, list[Row]] = {}
+    for row in visible_rows:
+        key = first(row, "test_id", "report_no")
+        if key:
+            grouped.setdefault(key, []).append(row)
+    masters: dict[str, Row] = {}
+    for key, items in grouped.items():
+        if len(items) == 1:
+            masters[key] = items[0]
+        else:
+            specimens = {first(r, "specimen", "specimen_name", "sample_type", "sample_name") for r in items}
+            specimens.discard("")
+            if len(specimens) > 1:
+                masters[key] = {}
+            else:
+                masters[key] = sorted(
+                    items,
+                    key=lambda r: (
+                        first(r, "update_time", "last_modified_datetime", "request_datetime"),
+                        first(r, "labtest_subject", "specimen", "specimen_name"),
+                    ),
+                )[-1]
     return masters
+
+
+def lab_masters(rows: list[Row], end: datetime, replay: bool) -> dict[str, Row]:
+    return lab_masters_from_rows(visible_lab_master_rows(rows, end, replay))
+
+
+def extract_recent_lab_baselines(
+    events: list[Event],
+    start: datetime,
+    anchor: datetime | None,
+    masters: dict[str, Row],
+    in_window_facts: list[Fact],
+    *,
+    end: datetime,
+    replay: bool = False,
+) -> list[Fact]:
+    """提取窗前 48 小时内尚未在当前窗口复查的异常/变化检验基线（避免短窗口刚切掉术后急查检验导致盲区）。"""
+    in_window_keys = {
+        (f.metric, f.specimen, f.unit)
+        for f in in_window_facts
+        if f.kind == "检验" and not f.superseded
+    }
+    cutoff_lower = end - _RECENT_LAB_BASELINE_LOOKBACK
+    history: dict[tuple[str, str, str], tuple[Event, Decimal | None, bool]] = {}
+    latest_dummy: dict[tuple[str, str, str], list[int]] = {}
+    scratch: list[Fact] = []
+    latest_pre: dict[tuple[str, str, str], Fact] = {}
+
+    for event in events:
+        if event.table != REPORTS[0]:
+            continue
+        in_window = not (event.time < start or (anchor and event.time == start))
+        if in_window:
+            continue
+        fact = _lab_fact(event, history, masters, latest_dummy, scratch, in_window=False)
+        if fact is None or event.time < cutoff_lower:
+            continue
+        key = (fact.metric, fact.specimen, fact.unit)
+        if key in in_window_keys:
+            continue
+        if validate_source_times(fact, end, replay=replay):
+            latest_pre[key] = fact
+
+    baselines = [
+        replace(f, background_only=True)
+        for f in latest_pre.values()
+        if f.is_abnormal or f.is_notable or f.is_recovered_from_abnormal
+    ]
+    baselines.sort(
+        key=lambda f: (
+            not f.is_abnormal,
+            not f.is_notable,
+            not f.has_change,
+            -f.event_time.timestamp(),
+            f.display_name,
+        )
+    )
+    return baselines[:16]
+
+
+def detect_reported_labs_missing_details(
+    masters: dict[str, Row],
+    events: list[Event],
+    start: datetime,
+    end: datetime,
+    *,
+    replay: bool = False,
+) -> list[Fact]:
+    """识别 labtest_master 明确于截点前回报但 labtest_item_report 缺失明细的检验批次（诚实告警，不捏造数值）。"""
+    reported_test_ids = {
+        first(e.row, "test_id")
+        for e in events
+        if e.table == REPORTS[0] and first(e.row, "test_id")
+    }
+    missing: list[Fact] = []
+    lower = start - _DELAYED_REPORT_LOOKBACK
+    for test_id, master in sorted(masters.items()):
+        if not master or test_id in reported_test_ids:
+            continue
+        report_dt = parse_time(master.get("report_datetime"))
+        if report_dt is None:
+            continue
+        if replay:
+            if not (report_dt < end):
+                continue
+        elif not (report_dt <= end):
+            continue
+        req_dt = parse_time(master.get("request_datetime"))
+        if report_dt < lower and not (req_dt and req_dt >= start):
+            continue
+        vis_candidates = [report_dt]
+        for field in ("update_time", "last_modified_datetime", "request_datetime"):
+            dt = parse_time(master.get(field))
+            if dt is not None:
+                vis_candidates.append(dt)
+        visible_dt = max(vis_candidates)
+        if replay and visible_dt >= end:
+            continue
+        if not replay and visible_dt > end:
+            continue
+        subject = first(master, "labtest_subject", "labtest_cause") or "检验批次"
+        specimen = first(master, "specimen")
+        order_id = first(master, "order_id")
+        label = f"{subject}（{specimen}）" if specimen and specimen not in subject else subject
+        text = f"{label}：检验主表显示已于 {report_dt:%m-%d %H:%M} 回报，但检验明细数据缺失，请在 LIS 核查具体数值"
+        fact = Fact(
+            fact_id=make_stable_id("lab-master-missing", test_id, stamp(report_dt)),
+            kind="检验主表已回报",
+            event_time=report_dt,
+            sources=(
+                SourceRef(
+                    table="labtest_master",
+                    document_id=test_id,
+                    title="检验申请",
+                    event_time=report_dt,
+                    visible_time=visible_dt,
+                    role="current",
+                ),
+            ),
+            display_name=label,
+            specimen=specimen,
+            order_id=order_id,
+            local_text=text,
+        )
+        if validate_source_times(fact, end, replay=replay):
+            missing.append(fact)
+    missing.sort(key=lambda f: f.event_time, reverse=True)
+    return missing[:8]
