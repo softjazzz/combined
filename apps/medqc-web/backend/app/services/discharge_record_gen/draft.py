@@ -12,7 +12,7 @@ from ..frontpage_qc_v2.values import DISCHARGE_CONDITION, LEAVING_WAY, normalize
 from ..frontpage_qc_v2.loader import is_discharge_diagnosis_type
 from .facts import (
     PLACEHOLDER, TARGET, choose, collect, effective_documents_fingerprint,
-    instant, normalize_offset, stamp,
+    instant, is_post_cutoff_diagnosis, normalize_offset, stamp,
 )
 from .privacy import collect_discharge_identities
 from .sources import Material, valid
@@ -471,19 +471,21 @@ def prepare(material: Material) -> Draft:
     diagnoses = [r for r in diagnoses if not TARGET.search(clean(r.get("diagnosis_source")))]
     warnings, blockers = [], []
     begin, end, source = _dates(reg, page, material.admission_anchor, warnings, blockers)
+    in_window_diagnoses = [r for r in diagnoses if not is_post_cutoff_diagnosis(r, end)]
     evidence = {"documents": set(), "opinions": [], "dated_docs": []}
     facts, originals = collect(material, begin, end, warnings, evidence)
     direct = {}
     candidates = admission_candidates(material, evidence, warnings)
-    fallback, source = _diagnoses(diagnoses, False, warnings, [] if candidates else blockers)
     if candidates:
+        fallback, source = _diagnoses(diagnoses, False, warnings, [])
         if fallback:
             candidates.append(dict(title=source, document_id="", text=fallback))
         first = candidates[0]
         direct["admission_dx"] = (first["text"], first["title"])
     else:
+        fallback, source = _diagnoses(in_window_diagnoses, False, warnings, blockers)
         direct["admission_dx"] = (fallback, source)
-    direct["discharge_dx"] = _diagnoses(diagnoses, True, warnings, blockers)
+    direct["discharge_dx"] = _diagnoses(in_window_diagnoses, True, warnings, blockers)
     for key in ("admission_dx", "discharge_dx"):
         if not direct[key][0]:
             warnings.append(f"未取得结构化{TITLES[key]}，请核对文书摘录或手动补录")
@@ -515,7 +517,7 @@ def prepare(material: Material) -> Draft:
         department=clean(reg.get("discharge_dept_name") or page.get("discharge_dept_name")
                          or reg.get("admission_dept_name") or page.get("admission_dept_name")),
         oncology=any(CANCER.search(clean(r.get("diagnosis_code")) + clean(r.get("diagnosis_name")))
-                     for r in diagnoses),
+                     for r in in_window_diagnoses),
         warnings=list(dict.fromkeys(warnings)), blockers=list(dict.fromkeys(blockers)), notice=NOTICE,
     )
     d1_parts: list[str] = [*originals]

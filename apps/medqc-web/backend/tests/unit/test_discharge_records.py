@@ -1532,10 +1532,10 @@ def test_p1_discharge_anemia_hb_consistency_and_transfer_mr_surgery_events(case)
     })
     assert ok == []
 
-    # 2. 住院区间内转科 submit_time 放行 + mr_surgery 有创操作入事件卡、无创呼吸机仅作参考材料
+    # 2. 补录转科文书须有明确临床转科时间方可归日入事件卡 + mr_surgery 有创操作入事件卡、无创呼吸机仅作参考材料
     case.documents.extend([
         dict(
-            doc("transfer_out_record", 4, "因病情需要转出至呼吸科继续治疗。"),
+            doc("transfer_out_record", 4, "于2026年02月04日 10:00因病情需要转出至呼吸科继续治疗。"),
             record_time_source="source_submit_time",
         ),
         dict(

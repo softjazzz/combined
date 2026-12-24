@@ -234,9 +234,14 @@ def collect_discharge_identities(material: Any) -> tuple[tuple[str, ...], tuple[
     return tuple(sorted(patient_names, key=len, reverse=True)), tuple(all_identities), tuple(clean_staff)
 
 
-def evaluate_identity_readiness(material: Any) -> dict[str, Any]:
+def evaluate_identity_readiness(
+    material: Any,
+    *,
+    patient_names: Sequence[str] | None = None,
+) -> dict[str, Any]:
     """准备阶段与生成阶段共用的患者身份可用性门禁判定（绝不降级脱敏保护）。"""
-    patient_names, _, _ = collect_discharge_identities(material)
+    if patient_names is None:
+        patient_names, _, _ = collect_discharge_identities(material)
     ready = bool(patient_names)
     return {
         "ready": ready,

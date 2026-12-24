@@ -8,7 +8,7 @@ from typing import Any, Mapping, Sequence
 import unicodedata
 
 from .facts import EVENT_PATTERNS, is_affirmative_advice_quote, instant, stamp
-from .privacy import _mask_unstructured_clinician_names
+from .privacy import _CLINICIAN_TITLE_PAT, _mask_unstructured_clinician_names
 
 DOC_CATEGORIES: dict[str, str] = {
     "admission_record": "入院",
@@ -125,6 +125,25 @@ _ADVICE_TIME_RE = re.compile(
 _ADVICE_FRAGMENT_STRIP_RE = re.compile(
     r"^(?:出院后|离院后|院外|术后|出院时|返院后|注意|建议|请|嘱|应|须|需)+$"
 )
+_REDACTED_STAFF_TOKEN = "[医务人员已脱敏]"
+_REDACTED_STAFF_WITH_TITLE_RE = re.compile(
+    rf"{re.escape(_REDACTED_STAFF_TOKEN)}\s*(?:{_CLINICIAN_TITLE_PAT})?"
+)
+_REDACTED_STAFF_CLINIC_RE = re.compile(
+    rf"{re.escape(_REDACTED_STAFF_TOKEN)}\s*(?:{_CLINICIAN_TITLE_PAT})?\s*门诊"
+)
+_EMPTY_PARENS_RE = re.compile(r"[（(]\s*[，,、；;：:\s]*\s*[）)]")
+_LEADING_PAREN_SEP_RE = re.compile(r"([（(])\s*[，,、；;：:]+\s*")
+_TRAILING_PAREN_SEP_RE = re.compile(r"\s*[，,、；;：:]+\s*([）)])")
+
+
+def _cleanup_redacted_advice_variant(text: str) -> str:
+    """清理仅因去掉医护姓名/紧邻职称而残留的空括号与边缘分隔符，严禁删除括号内随访时间、地点、剂量或条件。"""
+    cleaned = _LEADING_PAREN_SEP_RE.sub(r"\1", text)
+    cleaned = _TRAILING_PAREN_SEP_RE.sub(r"\1", cleaned)
+    cleaned = _EMPTY_PARENS_RE.sub("", cleaned)
+    cleaned = re.sub(r"[，,]{2,}", "，", cleaned)
+    return cleaned.strip()
 
 _CN_DIGITS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
 _EXCERPT_IDENTITY_LINE_RE = re.compile(
@@ -354,19 +373,24 @@ def _build_advice_candidate_units(
             "times": _extract_advice_time_labels(text),
         })
         # 若原句含被入站脱敏门禁屏蔽的医护姓名（模型严禁输出该姓名或脱敏占位符），
-        # 允许合法去名版本与原句等价匹配，绝不放宽药名、剂量、频次、时点或条件校验。
+        # 仅允许替换医护姓名本身（或紧邻职称），严禁删除整段括号及其中的随访时间、地点、剂量或条件。
         masked = text
         for staff in staff_names:
             clean_staff = str(staff or "").strip()
             if clean_staff and clean_staff in masked:
-                masked = masked.replace(clean_staff, "[医务人员已脱敏]")
+                masked = masked.replace(clean_staff, _REDACTED_STAFF_TOKEN)
         masked = _mask_unstructured_clinician_names(masked)
-        if masked != text and "[医务人员已脱敏]" in masked:
-            for variant in (
-                masked.replace("[医务人员已脱敏]", ""),
-                re.sub(r"[（(][^）)]*\[医务人员已脱敏\][^）)]*[）)]", "", masked),
-            ):
-                v_clean = variant.strip()
+        if masked != text and _REDACTED_STAFF_TOKEN in masked:
+            variants = [
+                _cleanup_redacted_advice_variant(masked.replace(_REDACTED_STAFF_TOKEN, "")),
+                _cleanup_redacted_advice_variant(_REDACTED_STAFF_WITH_TITLE_RE.sub("", masked)),
+            ]
+            if _REDACTED_STAFF_CLINIC_RE.search(masked) and re.search(r"复查|复诊|随访|随诊", masked):
+                for replacement in ("门诊复查", "门诊复诊", "门诊随访"):
+                    variants.append(
+                        _cleanup_redacted_advice_variant(_REDACTED_STAFF_CLINIC_RE.sub(replacement, masked))
+                    )
+            for v_clean in variants:
                 v_norm = _normalize_advice_text(v_clean)
                 if v_norm and not _ADVICE_FRAGMENT_STRIP_RE.fullmatch(v_norm) and v_norm not in seen_norms:
                     seen_norms.add(v_norm)
