@@ -1177,7 +1177,10 @@ const DetailBlock = defineComponent({
 })
 
 const { confirmedResultsOnly, showAuthorizedIncompleteCounts } = useQcResultVisibility()
-const allViewItems = computed(() => buildSingleRecordQcResultItems(props.items))
+const authoritativeDedup = computed(() => props.coverageSummary || null)
+const allViewItems = computed(() =>
+  buildSingleRecordQcResultItems(props.items, authoritativeDedup.value),
+)
 const viewItems = computed(() =>
   confirmedResultsOnly.value
     ? allViewItems.value.filter((item) => item.status === 'non_compliant')
@@ -1201,7 +1204,9 @@ async function copySingleDebugResult(item: SingleRecordQcResultViewItem) {
 }
 
 const isGroupedPresentation = computed(() => props.presentationMode === 'grouped')
-const presentation = computed(() => buildSingleRecordQcPresentation(props.items))
+const presentation = computed(() =>
+  buildSingleRecordQcPresentation(props.items, authoritativeDedup.value),
+)
 const hasRestrictedUnavailableState = computed(() => {
   if (!confirmedResultsOnly.value || viewItems.value.length > 0) return false
   return (
@@ -1244,7 +1249,12 @@ const conclusionHeadline = computed(() => {
 const coverageInfo = computed(() => {
   const hasBackendSummary = Boolean(props.coverageSummary)
   if (!props.items.length && !hasBackendSummary) return null
+  const inferredExpected =
+    props.executionCounts?.expected ?? props.executionCounts?.enabled ?? undefined
   const options: AuthoritativeCaseCoverage = {
+    ...(inferredExpected && inferredExpected > 0
+      ? { expected_rule_count: inferredExpected }
+      : {}),
     ...(props.coverageSummary || {}),
     ...(props.criticalRuleIds?.length ? { critical_rule_ids: props.criticalRuleIds } : {}),
   }

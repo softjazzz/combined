@@ -236,11 +236,29 @@ def test_grade_boundaries_left_closed_right_open_top_closed(score, grade):
 
 
 def test_veto_forces_grade_and_disabled_veto_is_ignored():
-    result = score_result([item("LX0609-004")], standard(veto_grade="乙"))
+    # 口径 R3-04：正式纳入 4 条启用规则均返回完整结果时，单否触发直接定级为乙
+    complete_items = [
+        item("LX0609-001", "compliant"),
+        item("LX0609-002", "compliant"),
+        item("LX0609-003", "compliant"),
+        item("LX0609-004", "non_compliant"),
+    ]
+    result = score_result(complete_items, standard(veto_grade="乙"))
     assert (
         result["score"] == 99.0
         and result["veto_hit"] is True
         and result["grade"] == "乙"
+        and result["grade_withheld"] is False
+    )
+    # 仅返回 1 条（其余 3 条启用规则缺失）：仍保留单否标记与暂计分，但因缺失暂未评级
+    partial = score_result([item("LX0609-004")], standard(veto_grade="乙"))
+    assert (
+        partial["score"] == 99.0
+        and partial["veto_hit"] is True
+        and partial["grade"] is None
+        and partial["provisional_grade"] == "乙"
+        and partial["grade_withheld"] is True
+        and partial["missing_result_count"] == 3
     )
     disabled = score_result([item("LX0609-005")], standard())
     assert (

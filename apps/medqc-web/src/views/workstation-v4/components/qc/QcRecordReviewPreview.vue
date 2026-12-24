@@ -310,6 +310,9 @@ import { ArrowRight, ArrowUpRight, ClipboardCheck, FileText, RotateCcw } from 'l
 import {
   evaluateCaseCoverageSummary,
   type AuthoritativeCaseCoverage,
+  type AuthoritativeDedupContext,
+  type AuthoritativeDedupEvidenceNote,
+  type AuthoritativeSuppressedDeduction,
   type SevenStateCode,
 } from '@/domain/customer-qc/sevenStateProjection'
 import { QC_RESULT_STATUS_LABELS } from '../../utils/qcResultStatusLabels'
@@ -367,7 +370,30 @@ function toggleExplanation(key: string) {
 }
 let requestSequence = 0
 let activeAbortController: AbortController | null = null
-const allViewItems = computed(() => buildSingleRecordQcResultItems(items.value))
+const previewDedupContext = computed<AuthoritativeDedupContext | null>(() => {
+  const raw = loadedResult.value as unknown as Record<string, unknown> | null
+  if (!raw) return null
+  const hasDedup =
+    Array.isArray(raw.suppressed_deductions) ||
+    Boolean(raw.dedup_links && typeof raw.dedup_links === 'object')
+  if (!hasDedup) return null
+  return {
+    suppressed_deductions: Array.isArray(raw.suppressed_deductions)
+      ? (raw.suppressed_deductions as AuthoritativeSuppressedDeduction[])
+      : undefined,
+    dedup_links:
+      raw.dedup_links && typeof raw.dedup_links === 'object'
+        ? (raw.dedup_links as Record<string, AuthoritativeSuppressedDeduction>)
+        : undefined,
+    dedup_evidence_notes:
+      raw.dedup_evidence_notes && typeof raw.dedup_evidence_notes === 'object'
+        ? (raw.dedup_evidence_notes as Record<string, AuthoritativeDedupEvidenceNote>)
+        : undefined,
+  }
+})
+const allViewItems = computed(() =>
+  buildSingleRecordQcResultItems(items.value, previewDedupContext.value),
+)
 const viewItems = computed(() =>
   confirmedResultsOnly.value
     ? allViewItems.value.filter((item) => item.status === 'non_compliant')
@@ -424,6 +450,23 @@ const previewCoverageInfo = computed(() => {
     unevaluated_critical_rule_ids: Array.isArray(raw?.unevaluated_critical_rule_ids)
       ? (raw.unevaluated_critical_rule_ids as string[])
       : undefined,
+    expected_rule_count:
+      typeof raw?.expected_rule_count === 'number' ? raw.expected_rule_count : undefined,
+    missing_rule_ids: Array.isArray(raw?.missing_rule_ids)
+      ? (raw.missing_rule_ids as string[])
+      : undefined,
+    failed_rule_ids: Array.isArray(raw?.failed_rule_ids)
+      ? (raw.failed_rule_ids as string[])
+      : undefined,
+    formal_included_count:
+      typeof raw?.formal_included_count === 'number' ? raw.formal_included_count : undefined,
+    missing_result_count:
+      typeof raw?.missing_result_count === 'number' ? raw.missing_result_count : undefined,
+    missing_result_rule_ids: Array.isArray(raw?.missing_result_rule_ids)
+      ? (raw.missing_result_rule_ids as string[])
+      : undefined,
+    evaluation_scope_status:
+      typeof raw?.evaluation_scope_status === 'string' ? raw.evaluation_scope_status : undefined,
   }
   return evaluateCaseCoverageSummary(items.value, authoritative)
 })

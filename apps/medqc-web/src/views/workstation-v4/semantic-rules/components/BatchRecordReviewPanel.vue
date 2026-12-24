@@ -307,6 +307,9 @@ import type {
 import {
   evaluateCaseCoverageSummary,
   type AuthoritativeCaseCoverage,
+  type AuthoritativeDedupContext,
+  type AuthoritativeDedupEvidenceNote,
+  type AuthoritativeSuppressedDeduction,
   type SevenStateCode,
   type SevenStateInput,
 } from '@/domain/customer-qc/sevenStateProjection'
@@ -413,9 +416,27 @@ const matchedActiveRecordResult = computed<LoadedBatchRecordResult | null>(() =>
 
 const effectiveItems = computed<ReviewItem[]>(() => {
   if (matchedActiveRecordResult.value) {
+    const result = matchedActiveRecordResult.value as unknown as Record<string, unknown>
     const rawItems = Array.isArray(matchedActiveRecordResult.value.items)
       ? (matchedActiveRecordResult.value.items as unknown as SevenStateInput[])
       : []
+    const authDedup: AuthoritativeDedupContext | null =
+      Array.isArray(result.suppressed_deductions) ||
+      Boolean(result.dedup_links && typeof result.dedup_links === 'object')
+        ? {
+            suppressed_deductions: Array.isArray(result.suppressed_deductions)
+              ? (result.suppressed_deductions as AuthoritativeSuppressedDeduction[])
+              : undefined,
+            dedup_links:
+              result.dedup_links && typeof result.dedup_links === 'object'
+                ? (result.dedup_links as Record<string, AuthoritativeSuppressedDeduction>)
+                : undefined,
+            dedup_evidence_notes:
+              result.dedup_evidence_notes && typeof result.dedup_evidence_notes === 'object'
+                ? (result.dedup_evidence_notes as Record<string, AuthoritativeDedupEvidenceNote>)
+                : undefined,
+          }
+        : null
     const rawByRule = new Map<string, SevenStateInput>()
     for (const raw of rawItems) {
       const code = String(raw.rule_id || raw.rule_code || '')
@@ -428,7 +449,7 @@ const effectiveItems = computed<ReviewItem[]>(() => {
         .trim()
         .toUpperCase()
       const matchedRaw = code ? rawByRule.get(code) : undefined
-      return matchedRaw ? enrichReviewItemWithSevenState(item, matchedRaw, rawItems) : item
+      return matchedRaw ? enrichReviewItemWithSevenState(item, matchedRaw, rawItems, authDedup) : item
     })
   }
   return selectedRecord.value?.items || []
@@ -477,6 +498,25 @@ const activeCoverageInfo = computed(() => {
       unevaluated_critical_rule_ids: Array.isArray(result.unevaluated_critical_rule_ids)
         ? (result.unevaluated_critical_rule_ids as string[])
         : undefined,
+      expected_rule_count:
+        typeof result.expected_rule_count === 'number' ? result.expected_rule_count : undefined,
+      missing_rule_ids: Array.isArray(result.missing_rule_ids)
+        ? (result.missing_rule_ids as string[])
+        : undefined,
+      failed_rule_ids: Array.isArray(result.failed_rule_ids)
+        ? (result.failed_rule_ids as string[])
+        : undefined,
+      formal_included_count:
+        typeof result.formal_included_count === 'number' ? result.formal_included_count : undefined,
+      missing_result_count:
+        typeof result.missing_result_count === 'number' ? result.missing_result_count : undefined,
+      missing_result_rule_ids: Array.isArray(result.missing_result_rule_ids)
+        ? (result.missing_result_rule_ids as string[])
+        : undefined,
+      evaluation_scope_status:
+        typeof result.evaluation_scope_status === 'string'
+          ? result.evaluation_scope_status
+          : undefined,
     }
     const hasBackendAuth =
       typeof authoritative.grade_withheld === 'boolean' ||

@@ -194,6 +194,10 @@ class CaseRow:
     score_display: str | None = None
     evaluable_coverage: float | None = None
     coverage_summary: str | None = None
+    formal_included_count: int = 0
+    missing_result_count: int = 0
+    missing_result_rule_ids: list[str] = field(default_factory=list)
+    evaluation_scope_status: str = "unknown"
     grade_withheld_reasons: list[str] = field(default_factory=list)
     suppressed_deductions: list[dict[str, Any]] = field(default_factory=list)
     dedup_links: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -235,6 +239,41 @@ class ReportContext:
 
 def _text(value: Any, default: str = "") -> str:
     return default if value is None else (str(value).strip() or default)
+
+
+def _extract_included_rule_ids(raw: Mapping[str, Any]) -> list[str] | None:
+    """提取任务冻结或显式纳入本次评价的规则清单（保留顺序无关的去重结果）。"""
+    collected: list[str] = []
+    seen: set[str] = set()
+    found_explicit = False
+    for key in (
+        "included_rule_ids",
+        "expected_rule_ids",
+        "result_rule_scope",
+        "job_rule_ids",
+        "selected_rule_ids",
+        "rule_ids",
+    ):
+        candidate = raw.get(key)
+        if isinstance(candidate, (list, tuple, set, frozenset)) and candidate:
+            found_explicit = True
+            for entry in candidate:
+                rid = _text(entry).upper()
+                if rid and rid not in seen:
+                    seen.add(rid)
+                    collected.append(rid)
+            break
+    if not found_explicit:
+        return None
+    for extra_key in ("missing_rule_ids", "failed_rule_ids"):
+        extra = raw.get(extra_key)
+        if isinstance(extra, (list, tuple, set, frozenset)):
+            for entry in extra:
+                rid = _text(entry).upper()
+                if rid and rid not in seen:
+                    seen.add(rid)
+                    collected.append(rid)
+    return collected or None
 
 
 def _projected_rule_statuses(projected: Iterable[Mapping[str, Any]]) -> dict[str, str]:
@@ -452,7 +491,10 @@ def build_report_context(
             classifications = version_classifications[version_key]
         event_dedup = resolve_event_level_deduplication(projected)
         dedup_links = event_dedup["fully_suppressed_rules"]
-        coverage_snapshot = evaluate_coverage_and_grade_protection(projected)
+        included_rule_ids = _extract_included_rule_ids(raw)
+        coverage_snapshot = evaluate_coverage_and_grade_protection(
+            projected, included_rule_ids=included_rule_ids
+        )
         rows.append(
             CaseRow(
                 identity=identity,
@@ -465,6 +507,10 @@ def build_report_context(
                 grade_display="暂未评级" if coverage_snapshot["grade_withheld"] else None,
                 evaluable_coverage=coverage_snapshot["evaluable_coverage"],
                 coverage_summary=coverage_snapshot["coverage_summary"],
+                formal_included_count=coverage_snapshot["formal_included_count"],
+                missing_result_count=coverage_snapshot["missing_result_count"],
+                missing_result_rule_ids=list(coverage_snapshot["missing_result_rule_ids"]),
+                evaluation_scope_status=coverage_snapshot["evaluation_scope_status"],
                 grade_withheld_reasons=list(coverage_snapshot["grade_withheld_reasons"]),
                 dedup_links=dedup_links,
                 dedup_evidence_notes=dict(event_dedup["rule_evidence_notes"]),
@@ -520,6 +566,9 @@ def build_report_context(
                 department_name=str(
                     scoring_departments.get(row.identity) or ""
                 ).strip(),
+                included_rule_ids=_extract_included_rule_ids(
+                    raw_by_identity[row.identity]
+                ),
             )
         except Exception as exc:  # noqa: BLE001 - 单病例计分失败只影响该病例
             logger.warning(
@@ -535,6 +584,10 @@ def build_report_context(
         row.score_display = scored["score_display"]
         row.evaluable_coverage = scored["evaluable_coverage"]
         row.coverage_summary = scored["coverage_summary"]
+        row.formal_included_count = scored["formal_included_count"]
+        row.missing_result_count = scored["missing_result_count"]
+        row.missing_result_rule_ids = list(scored["missing_result_rule_ids"])
+        row.evaluation_scope_status = scored["evaluation_scope_status"]
         row.grade_withheld_reasons = list(scored["grade_withheld_reasons"])
         row.suppressed_deductions = list(scored["suppressed_deductions"])
         row.dedup_links = dict(scored["dedup_links"])
@@ -1201,6 +1254,10 @@ def _record_item(ctx: ReportContext, row: CaseRow) -> dict[str, Any]:
         "score_display": row.score_display,
         "evaluable_coverage": row.evaluable_coverage,
         "coverage_summary": row.coverage_summary,
+        "formal_included_count": row.formal_included_count,
+        "missing_result_count": row.missing_result_count,
+        "missing_result_rule_ids": list(row.missing_result_rule_ids),
+        "evaluation_scope_status": row.evaluation_scope_status,
         "grade_withheld_reasons": list(row.grade_withheld_reasons),
         "unevaluated_critical_rule_ids": list(row.unevaluated_critical_rule_ids),
         "suppressed_defect_count": (

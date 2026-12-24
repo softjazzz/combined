@@ -131,13 +131,65 @@ def _item_seven_state(item: Mapping[str, Any]) -> dict[str, Any]:
     return project_seven_state_status(item)
 
 
+def _extract_result_included_rule_ids(
+    items: Sequence[Mapping[str, Any]],
+    result: Mapping[str, Any] | None = None,
+) -> list[str] | None:
+    if not isinstance(result, Mapping):
+        return None
+    collected: list[str] = []
+    seen: set[str] = set()
+    found_explicit = False
+    for key in (
+        "included_rule_ids",
+        "expected_rule_ids",
+        "result_rule_scope",
+        "job_rule_ids",
+        "selected_rule_ids",
+        "rule_ids",
+    ):
+        candidate = result.get(key)
+        if isinstance(candidate, (list, tuple, set, frozenset)) and candidate:
+            found_explicit = True
+            for entry in candidate:
+                rid = _text(entry).upper()
+                if rid and rid not in seen:
+                    seen.add(rid)
+                    collected.append(rid)
+            break
+    extra_missing: list[str] = []
+    for extra_key in ("missing_result_rule_ids", "missing_rule_ids", "failed_rule_ids"):
+        extra = result.get(extra_key)
+        if isinstance(extra, (list, tuple, set, frozenset)):
+            for entry in extra:
+                rid = _text(entry).upper()
+                if rid and rid not in seen:
+                    seen.add(rid)
+                    extra_missing.append(rid)
+    if found_explicit:
+        collected.extend(extra_missing)
+        return collected or None
+    if extra_missing:
+        for item in items:
+            rid = _text(item.get("rule_id") or item.get("rule_code")).upper()
+            if rid and rid not in seen:
+                seen.add(rid)
+                collected.append(rid)
+        collected.extend(extra_missing)
+        return collected or None
+    return None
+
+
 def _item_coverage_summary(
     items: Sequence[Mapping[str, Any]],
     result: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     from .scoring_service import evaluate_coverage_and_grade_protection
 
-    local = evaluate_coverage_and_grade_protection(items)
+    included_rule_ids = _extract_result_included_rule_ids(items, result)
+    local = evaluate_coverage_and_grade_protection(
+        items, included_rule_ids=included_rule_ids
+    )
     if not isinstance(result, Mapping):
         return local
     # 若后端评分摘要已返回权威评级保护结论，导出必须以权威结论为准，绝不被本地重算覆盖
@@ -153,6 +205,22 @@ def _item_coverage_summary(
         else None
     )
     merged = dict(local)
+    if isinstance(result.get("evaluable_numerator"), int):
+        merged["evaluable_numerator"] = result["evaluable_numerator"]
+    if isinstance(result.get("evaluable_denominator"), int):
+        merged["evaluable_denominator"] = result["evaluable_denominator"]
+    if isinstance(result.get("evaluable_coverage"), (int, float)):
+        merged["evaluable_coverage"] = float(result["evaluable_coverage"])
+    if isinstance(result.get("formal_included_count"), int):
+        merged["formal_included_count"] = result["formal_included_count"]
+    if isinstance(result.get("missing_result_count"), int):
+        merged["missing_result_count"] = result["missing_result_count"]
+    if isinstance(result.get("missing_result_rule_ids"), list):
+        merged["missing_result_rule_ids"] = [
+            _text(r).upper() for r in result["missing_result_rule_ids"] if _text(r)
+        ]
+    if isinstance(result.get("evaluation_scope_status"), str) and result["evaluation_scope_status"].strip():
+        merged["evaluation_scope_status"] = result["evaluation_scope_status"].strip()
     if auth_uneval_crit is not None:
         merged["unevaluated_critical_rule_ids"] = auth_uneval_crit
     if auth_reasons is not None:
@@ -187,8 +255,48 @@ def _item_coverage_summary(
     return merged
 
 
-def _item_event_dedup(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def _item_event_dedup(
+    items: Sequence[Mapping[str, Any]],
+    result: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     from .scoring_service import resolve_event_level_deduplication
+
+    # 若后端评分结果已显式返回权威防重结论（如主责禁用时 suppressed_deductions=[]），
+    # 导出严格遵循权威结论，绝不本地误标“已由主责规则扣分”。
+    if isinstance(result, Mapping) and (
+        isinstance(result.get("suppressed_deductions"), list)
+        or isinstance(result.get("dedup_links"), Mapping)
+    ):
+        suppressed_events: dict[tuple[str, str], dict[str, Any]] = {}
+        unproven_events: dict[tuple[str, str], dict[str, Any]] = {}
+        for entry in result.get("suppressed_deductions") or []:
+            if not isinstance(entry, Mapping):
+                continue
+            rid = _text(entry.get("rule_id")).upper()
+            ekey = _text(entry.get("event_key"))
+            if rid:
+                suppressed_events[(rid, ekey)] = dict(entry)
+        if not suppressed_events and isinstance(result.get("dedup_links"), Mapping):
+            for rid, link in result["dedup_links"].items():
+                if not isinstance(link, Mapping):
+                    continue
+                norm_rid = _text(rid).upper()
+                ekey = _text(link.get("event_key"))
+                if norm_rid:
+                    suppressed_events[(norm_rid, ekey)] = dict(link)
+        if isinstance(result.get("dedup_evidence_notes"), Mapping):
+            for rid, info in result["dedup_evidence_notes"].items():
+                if not isinstance(info, Mapping):
+                    continue
+                norm_rid = _text(rid).upper()
+                ekey = _text(info.get("event_key"))
+                if norm_rid:
+                    unproven_events[(norm_rid, ekey)] = dict(info)
+        return {
+            "suppressed_events": suppressed_events,
+            "unproven_events": unproven_events,
+            "authoritative": True,
+        }
 
     normalized = [
         {
@@ -231,7 +339,7 @@ def export_single_record_result_html(
     counts = _status_counts(items)
     coverage = _item_coverage_summary(items, result)
     seven_counts = coverage["seven_state_counts"]
-    event_dedup = _item_event_dedup(items)
+    event_dedup = _item_event_dedup(items, result)
     groups: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
     for item in items:
         groups[_text(item.get("source_document")) or "其他质控点"].append(item)
@@ -467,7 +575,7 @@ def export_filtered_record_results_workbook(
         items = [item for item in result.get("items") or [] if isinstance(item, Mapping)]
         coverage = _item_coverage_summary(items, result)
         seven_counts = coverage["seven_state_counts"]
-        event_dedup = _item_event_dedup(items)
+        event_dedup = _item_event_dedup(items, result)
         grade_state = (
             "暂未评级"
             if coverage["grade_withheld"]

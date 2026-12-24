@@ -10,10 +10,12 @@ _COVERAGE_THRESHOLD = Decimal("0.80")
 _PCT_QUANT = Decimal("0.1")
 _RATIO_QUANT = Decimal("0.0001")
 
-# 内置确定性跨规则同事件防重扣映射（仅在主责规则同病例确诊、且双方具备可验证同事件身份时生效；
-# 严禁将独立临床缺陷如死亡记录缺失 04-02-06 与 7 天死亡讨论缺失 09-02-01 误合并）。
+# 内置确定性跨规则同事件防重扣映射（仅在主责规则同病例确诊、实际承担评分责任、
+# 且双方具备可验证同事件身份且属同一实际缺陷时生效；
+# 严禁将独立临床缺陷如 06-01-01 医嘱与病程矛盾 vs 06-01-04 结果未记录，
+# 或死亡记录缺失 04-02-06 vs 7 天死亡讨论缺失 09-02-01 误合并）。
 _BUILTIN_DEDUP_GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
-    ("ct_mri_result_recording", "LX0609-06-01-04", ("LX0609-06-01-01", "LX0609-06-01-05")),
+    ("ct_mri_result_recording", "LX0609-06-01-04", ("LX0609-06-01-05",)),
     ("culture_result_recording", "LX0609-06-03-03", ("LX0609-06-03-04",)),
     ("critical_value_disposition", "LX0609-06-04-02", ("LX0609-06-04-01",)),
     ("death_record_missing", "LX0609-04-02-06", ("LX0609-04-02-08", "LX0609-04-02-09")),
@@ -24,12 +26,16 @@ _DEATH_RECORD_SINGLETON_RULES: frozenset[str] = frozenset(
 )
 _DEATH_RECORD_SINGLETON_EVENT_KEY = "same_visit_singleton_death_record"
 
-# 独立临床缺陷禁合并对（任何路径均绝不允许互免扣分）
-_FORBIDDEN_MERGE_PAIRS: frozenset[frozenset[str]] = frozenset(
+# 已知独立临床缺陷对：除非双方显式携带完全一致的非空 actual_defect_key，绝不自动合并
+_KNOWN_DISTINCT_DEFECT_PAIRS: frozenset[frozenset[str]] = frozenset(
     {
         frozenset({"LX0609-04-02-06", "LX0609-09-02-01"}),
+        frozenset({"LX0609-06-01-01", "LX0609-06-01-04"}),
+        frozenset({"LX0609-06-01-01", "LX0609-06-01-05"}),
     }
 )
+# 兼容历史命名别名
+_FORBIDDEN_MERGE_PAIRS = _KNOWN_DISTINCT_DEFECT_PAIRS
 
 _EVENT_IDENTITY_UNPROVEN_STATUS = "event_identity_unproven"
 _EVENT_IDENTITY_UNPROVEN_NOTE = (
@@ -54,7 +60,43 @@ def _norm_rule_id(value: Any) -> str:
 
 
 def _is_forbidden_merge_pair(rule_a: str, rule_b: str) -> bool:
-    return frozenset({rule_a, rule_b}) in _FORBIDDEN_MERGE_PAIRS
+    return frozenset({rule_a, rule_b}) in _KNOWN_DISTINCT_DEFECT_PAIRS
+
+
+def _can_merge_as_same_defect(
+    rule_a: str,
+    meta_a: Mapping[str, Any],
+    rule_b: str,
+    meta_b: Mapping[str, Any],
+) -> bool:
+    """校验双方是否确实属于同一个实际缺陷。
+
+    - 若双方均携带显式 defect_key / actual_defect_key / defect_type 且不一致，绝不合并；
+    - 若双方属已知独立缺陷对（如 06-01-01 vs 06-01-04、04-02-06 vs 09-02-01），
+      除非双方均显式具备完全一致的非空 actual_defect_key，否则绝不自动合并。
+    """
+    if meta_a.get("independent_defect") or meta_b.get("independent_defect"):
+        return False
+
+    actual_a = str(meta_a.get("actual_defect_key") or "").strip()
+    actual_b = str(meta_b.get("actual_defect_key") or "").strip()
+    if actual_a and actual_b and actual_a != actual_b:
+        return False
+
+    dkey_a = str(meta_a.get("defect_key") or "").strip()
+    dkey_b = str(meta_b.get("defect_key") or "").strip()
+    if dkey_a and dkey_b and dkey_a != dkey_b:
+        return False
+
+    dtype_a = str(meta_a.get("defect_type") or "").strip()
+    dtype_b = str(meta_b.get("defect_type") or "").strip()
+    if dtype_a and dtype_b and dtype_a != dtype_b:
+        return False
+
+    if _is_forbidden_merge_pair(rule_a, rule_b):
+        return bool(actual_a and actual_b and actual_a == actual_b)
+
+    return True
 
 
 def _norm_event_token(value: Any) -> str:
@@ -147,12 +189,23 @@ def _extract_linkage_meta(item: Mapping[str, Any]) -> dict[str, Any]:
         "event_key": event_key,
         "effective_event_key": effective_event_key,
         "independent_defect": independent_defect,
+        "actual_defect_key": _norm_event_token(_first_str("actual_defect_key")),
+        "defect_key": _norm_event_token(_first_str("defect_key")),
+        "defect_type": _norm_event_token(_first_str("defect_type")),
     }
 
 
 def _merge_slot_meta(existing: dict[str, Any], incoming: dict[str, Any]) -> None:
     """顺序无关地合并同 (rule_id, effective_event_key) 槽位元数据。"""
-    for str_key in ("dedup_group_key", "linked_primary_rule_id", "linked_defect_note", "event_key"):
+    for str_key in (
+        "dedup_group_key",
+        "linked_primary_rule_id",
+        "linked_defect_note",
+        "event_key",
+        "actual_defect_key",
+        "defect_key",
+        "defect_type",
+    ):
         a = existing.get(str_key) or ""
         b = incoming.get(str_key) or ""
         if b and (not a or b < a):
@@ -179,12 +232,21 @@ def resolve_event_level_deduplication(
     items: Iterable[Mapping[str, Any]],
     *,
     configured: Mapping[str, Mapping[str, Any]] | None = None,
+    groups: Mapping[str, Mapping[str, Any]] | None = None,
+    institute_id: str = "",
+    department_name: str = "",
 ) -> dict[str, Any]:
     """确定性、顺序无关的事件级跨规则防重复扣分解析。
 
-    仅在可靠证据证明属于同一医疗事件与同一缺陷时允许免重复扣分；
-    当事件标识单侧或双侧缺失时，绝不静默免扣，保留各自独立扣分并标注
-    `dedup_evidence_status="event_identity_unproven"`。
+    仅在同时满足五重必要条件时允许自动免重复扣分：
+      1) 同一次事件身份可靠（双方均具备非空且完全一致的可靠事件标识，含死亡文书同住院唯一特例）；
+      2) 确实属于同一个实际缺陷（独立缺陷规则或显式不同 defect_key/defect_type 绝不自动合并）；
+      3) 主责违规已经正式确认（is_confirmed_issue is True）；
+      4) 若存在评分标准，主责规则启用、已配置且符合本次评分范围；
+      5) 若存在评分标准，主责规则未被免扣且实际承担评分责任（deduction > 0 或 is_veto，且所属组 max_deduction 未设为 0）。
+
+    当事件标识单侧或双侧缺失时，绝不静默免扣（即使携带 linked_primary_rule_id 或 is_deduction_counted=False），
+    保留各自独立扣分并标注 `dedup_evidence_status="event_identity_unproven"`。
     """
     slots: dict[tuple[str, str], dict[str, Any]] = {}
     confirmed_by_rule: dict[str, set[str]] = {}
@@ -216,6 +278,8 @@ def resolve_event_level_deduplication(
 
     suppressed_events: dict[tuple[str, str], dict[str, Any]] = {}
     unproven_events: dict[tuple[str, str], dict[str, Any]] = {}
+    norm_inst = str(institute_id or "").strip()
+    norm_dept = str(department_name or "").strip()
 
     def _record_unproven(
         slot_key: tuple[str, str],
@@ -255,7 +319,42 @@ def resolve_event_level_deduplication(
                 return Decimal("0")
         return Decimal("0")
 
-    # 1. 显式 linked_primary_rule_id：仅当主责规则确实形成有效违规且无事件身份冲突/单侧缺失时生效
+    def _primary_bears_scoring_responsibility(rid: str) -> bool:
+        """校验条件 ④ 与 ⑤：当传入评分标准时，主责规则必须启用、在范围内且实际承担扣分或单否责任。"""
+        if configured is None:
+            return True
+        cfg = configured.get(rid)
+        if not isinstance(cfg, Mapping):
+            return False
+        if not cfg.get("enabled", True):
+            return False
+        try:
+            if not _in_scope(cfg, institute_id=norm_inst, department_name=norm_dept):
+                return False
+        except ScoringScopeContextUnavailable:
+            return False
+        is_veto = bool(cfg.get("is_veto"))
+        try:
+            deduction_val = _decimal(cfg.get("deduction", 0))
+        except Exception:
+            return False
+        if not is_veto and deduction_val <= Decimal("0"):
+            return False
+        if not is_veto and groups is not None:
+            group_name = str(cfg.get("group_name") or "")
+            grp = groups.get(group_name)
+            if isinstance(grp, Mapping) and grp.get("max_deduction") is not None:
+                try:
+                    if _decimal(grp["max_deduction"]) <= Decimal("0"):
+                        return False
+                except Exception:
+                    return False
+        return True
+
+    # 1. 显式 linked_primary_rule_id：仅当主责满足五重条件（含可靠一致 event_key 且主责本身未被免扣）时生效
+    # 先收集候选同事件显式边，确保顺序无关：若主责槽位自身亦指向另一个合格主责（将被免扣），
+    # 则它不能作为其他规则的免扣主责。
+    candidate_explicit_links: dict[tuple[str, str], tuple[tuple[str, str], str]] = {}
     for slot_key in sorted(slots):
         rule_id, ekey = slot_key
         meta = slots[slot_key]
@@ -264,53 +363,57 @@ def resolve_event_level_deduplication(
         primary = meta["linked_primary_rule_id"]
         if not primary or primary == rule_id:
             continue
-        if _is_forbidden_merge_pair(rule_id, primary):
-            continue
         primary_ekeys = confirmed_by_rule.get(primary)
         if not primary_ekeys:
-            # 主责规则未形成有效违规，严禁关联规则凭空免扣
             continue
-
+        if not _primary_bears_scoring_responsibility(primary):
+            continue
         if ekey:
-            if (primary, ekey) in slots and (primary, ekey) not in suppressed_events:
-                suppressed_events[slot_key] = {
-                    "rule_id": rule_id,
-                    "event_key": ekey,
-                    "linked_primary_rule_id": primary,
-                    "dedup_group_key": meta["dedup_group_key"] or f"linked:{primary}",
-                    "suppression_note": _default_suppression_note(
-                        primary, meta["linked_defect_note"]
-                    ),
-                    "dedup_evidence_status": "same_event_verified",
-                }
+            primary_slot = (primary, ekey)
+            if primary_slot in slots and _can_merge_as_same_defect(
+                rule_id, meta, primary, slots[primary_slot]
+            ):
+                candidate_explicit_links[slot_key] = (primary_slot, primary)
             elif "" in primary_ekeys:
-                _record_unproven(
-                    slot_key,
-                    candidate_primary_rule_id=primary,
-                    dedup_group_key=meta["dedup_group_key"] or f"linked:{primary}",
-                )
+                if _can_merge_as_same_defect(rule_id, meta, primary, slots[(primary, "")]):
+                    _record_unproven(
+                        slot_key,
+                        candidate_primary_rule_id=primary,
+                        dedup_group_key=meta["dedup_group_key"] or f"linked:{primary}",
+                    )
         else:
-            # 双方均无 event_key 时，仅在显式 is_deduction_counted=False 且主责槽位亦无冲突 event_key 时生效
-            if meta["is_deduction_counted"] is False and (primary, "") in slots:
-                if (primary, "") not in suppressed_events:
-                    suppressed_events[slot_key] = {
-                        "rule_id": rule_id,
-                        "event_key": "",
-                        "linked_primary_rule_id": primary,
-                        "dedup_group_key": meta["dedup_group_key"] or f"linked:{primary}",
-                        "suppression_note": _default_suppression_note(
-                            primary, meta["linked_defect_note"]
-                        ),
-                        "dedup_evidence_status": "explicit_primary_link_verified",
-                    }
-            else:
+            # 无可靠 event_key 时绝不允许凭 linked_primary_rule_id 或 is_deduction_counted=False 自动免扣
+            any_compatible = any(
+                _can_merge_as_same_defect(rule_id, meta, primary, slots[(primary, pek)])
+                for pek in primary_ekeys
+            )
+            if any_compatible:
                 _record_unproven(
                     slot_key,
                     candidate_primary_rule_id=primary,
                     dedup_group_key=meta["dedup_group_key"] or f"linked:{primary}",
                 )
 
-    # 2. 显式共享 dedup_group_key：仅当双方均具备非空且完全一致的可靠事件标识时合并
+    for slot_key in sorted(candidate_explicit_links):
+        primary_slot, primary = candidate_explicit_links[slot_key]
+        # 若主责槽位本身也会被其它主责免扣，则不满足条件 ⑤（主责自身未被免扣）
+        if primary_slot in candidate_explicit_links:
+            continue
+        rule_id, ekey = slot_key
+        meta = slots[slot_key]
+        suppressed_events[slot_key] = {
+            "rule_id": rule_id,
+            "event_key": ekey,
+            "linked_primary_rule_id": primary,
+            "dedup_group_key": meta["dedup_group_key"] or f"linked:{primary}",
+            "suppression_note": _default_suppression_note(
+                primary, meta["linked_defect_note"]
+            ),
+            "dedup_evidence_status": "same_event_verified",
+        }
+
+    # 2. 显式共享 dedup_group_key：仅当双方均具备非空且完全一致的可靠事件标识、属同一实际缺陷、
+    #    且主责实际承担评分责任时合并
     by_group_and_event: dict[tuple[str, str], list[tuple[str, str]]] = {}
     by_group_all: dict[str, list[tuple[str, str]]] = {}
     for slot_key in sorted(slots):
@@ -330,8 +433,13 @@ def resolve_event_level_deduplication(
     for (gkey, ekey), members in sorted(by_group_and_event.items()):
         if len(members) < 2:
             continue
+        eligible_primaries = [
+            sk for sk in members if _primary_bears_scoring_responsibility(sk[0])
+        ]
+        if not eligible_primaries:
+            continue
         primary_slot = sorted(
-            members,
+            eligible_primaries,
             key=lambda sk: (
                 0 if slots[sk]["is_deduction_counted"] is True else 1,
                 0 if sk[0] in _BUILTIN_PRIMARY_SET else 1,
@@ -340,10 +448,13 @@ def resolve_event_level_deduplication(
             ),
         )[0]
         primary_rule = primary_slot[0]
+        primary_meta = slots[primary_slot]
         for sk in members:
             if sk == primary_slot:
                 continue
-            if _is_forbidden_merge_pair(sk[0], primary_rule):
+            if slots[sk]["is_deduction_counted"] is True:
+                continue
+            if not _can_merge_as_same_defect(sk[0], slots[sk], primary_rule, primary_meta):
                 continue
             suppressed_events[sk] = {
                 "rule_id": sk[0],
@@ -367,25 +478,26 @@ def resolve_event_level_deduplication(
         for sk in members:
             if sk in suppressed_events:
                 continue
-            other_rules = sorted(
-                r for r in distinct_rules if r != sk[0] and not _is_forbidden_merge_pair(sk[0], r)
-            )
-            if not other_rules:
-                continue
-            if sk[1] == "" or any(
-                other_sk[0] != sk[0]
-                and other_sk[1] == ""
-                and other_sk not in suppressed_events
-                and not _is_forbidden_merge_pair(sk[0], other_sk[0])
+            compatible_others = [
+                other_sk
                 for other_sk in members
-            ):
+                if other_sk[0] != sk[0]
+                and other_sk not in suppressed_events
+                and _primary_bears_scoring_responsibility(other_sk[0])
+                and _can_merge_as_same_defect(sk[0], slots[sk], other_sk[0], slots[other_sk])
+            ]
+            if not compatible_others:
+                continue
+            if sk[1] == "" or any(other_sk[1] == "" for other_sk in compatible_others):
+                other_rules = sorted({other_sk[0] for other_sk in compatible_others})
                 _record_unproven(
                     sk,
                     candidate_primary_rule_id=other_rules[0],
                     dedup_group_key=gkey,
                 )
 
-    # 3. 内置确定性规则组兜底防重：仅当双方具备非空且完全一致的可靠事件标识（含死亡记录同住院唯一特例）
+    # 3. 内置确定性同缺陷因果组兜底防重：仅当双方具备非空且完全一致的可靠事件标识、
+    #    无显式缺陷冲突、且主责实际承担评分责任（含死亡记录同住院唯一特例）
     for slot_key in sorted(slots):
         if slot_key in suppressed_events:
             continue
@@ -397,10 +509,10 @@ def resolve_event_level_deduplication(
         if builtin is None:
             continue
         group_key, primary = builtin
-        if _is_forbidden_merge_pair(rule_id, primary):
-            continue
         primary_ekeys = confirmed_by_rule.get(primary)
         if not primary_ekeys:
+            continue
+        if not _primary_bears_scoring_responsibility(primary):
             continue
 
         if ekey and (primary, ekey) in slots and (primary, ekey) not in suppressed_events:
@@ -410,6 +522,8 @@ def resolve_event_level_deduplication(
                 and primary_meta["dedup_group_key"]
                 and meta["dedup_group_key"] != primary_meta["dedup_group_key"]
             ):
+                continue
+            if not _can_merge_as_same_defect(rule_id, meta, primary, primary_meta):
                 continue
             suppressed_events[slot_key] = {
                 "rule_id": rule_id,
@@ -425,11 +539,17 @@ def resolve_event_level_deduplication(
             }
         elif not ekey or "" in primary_ekeys:
             # 单侧或双侧缺失可靠 event_key：绝不静默免扣，保留各自扣分并标注事件身份未证实
-            _record_unproven(
-                slot_key,
-                candidate_primary_rule_id=primary,
-                dedup_group_key=meta["dedup_group_key"] or group_key,
+            any_compatible = any(
+                _can_merge_as_same_defect(rule_id, meta, primary, slots[(primary, pek)])
+                for pek in primary_ekeys
+                if (not ekey) or pek == ""
             )
+            if any_compatible:
+                _record_unproven(
+                    slot_key,
+                    candidate_primary_rule_id=primary,
+                    dedup_group_key=meta["dedup_group_key"] or group_key,
+                )
 
     fully_suppressed_rules: dict[str, dict[str, Any]] = {}
     active_rules: list[str] = []
@@ -487,17 +607,24 @@ def resolve_cross_rule_deduplication(
     items: Iterable[Mapping[str, Any]],
     *,
     configured: Mapping[str, Mapping[str, Any]] | None = None,
+    groups: Mapping[str, Mapping[str, Any]] | None = None,
+    institute_id: str = "",
+    department_name: str = "",
 ) -> dict[str, dict[str, Any]]:
     """确定性、顺序无关的跨规则同事件防重复扣分解析（规则级兼容摘要）。
 
     返回全部确诊事件均被免除重复扣分的关联规则映射：
     `secondary_rule_id -> {linked_primary_rule_id, dedup_group_key, suppression_note, ...}`。
-    同一缺陷仅在具备可靠同事件标识时由主责规则扣分一次；
-    独立临床缺陷（如 04-02-06 vs 09-02-01）与缺失事件标识的候选项绝不误合并。
+    同一缺陷仅在满足五重条件时由主责规则扣分一次；
+    独立临床缺陷（如 06-01-01 vs 06-01-04、04-02-06 vs 09-02-01）与缺失事件标识的候选项绝不误合并。
     """
-    return resolve_event_level_deduplication(items, configured=configured)[
-        "fully_suppressed_rules"
-    ]
+    return resolve_event_level_deduplication(
+        items,
+        configured=configured,
+        groups=groups,
+        institute_id=institute_id,
+        department_name=department_name,
+    )["fully_suppressed_rules"]
 
 
 def _format_score_number(score: Decimal | float) -> str:
@@ -513,30 +640,38 @@ def evaluate_coverage_and_grade_protection(
     *,
     institute_id: str = "",
     department_name: str = "",
+    included_rule_ids: Iterable[str] | None = None,
 ) -> dict[str, Any]:
-    """按 #15 B 计算可评价覆盖率及暂不出具最终等级保护条件。
+    """按 #15 B 与 R3-04 计算可评价覆盖率及暂不出具最终等级保护条件。
 
-    覆盖率公式：
-        evaluable_coverage = (compliant_count + non_compliant_count)
-                             / (total_included - confirmed_not_applicable_count)
+    覆盖率公式（严禁静默从分母剔除缺失结果或 not_executed 规则）：
+        evaluable_denominator = len(formal_included_rules) - confirmed_not_applicable_count
+        evaluable_coverage = (compliant_count + non_compliant_count) / evaluable_denominator
+    仅已确认不适用（S03）从分母扣除；S04/S05/S06/S07/未返回结果/not_executed 全部保留在分母。
     分母为 0 时绝对不得输出 100% 覆盖率或正式等级（输出 0.0 / 暂未评级）。
     满足以下任一条件即 grade_withheld=True：
       1) evaluable_coverage < 0.80（或分母为 0）
-      2) 存在现有正式配置的关键/否决规则未完成明确评价（不自行发明关键规则名单）
-      3) 存在任意 technical_failure > 0
+      2) 存在正式纳入评价规则未返回结果（missing_included_results）
+      3) 无法可靠确定正式评价范围（evaluation_scope_unknown）
+      4) 存在正式纳入范围内的关键/否决规则未完成明确评价（S01/S02/S03）
+      5) 存在任意 technical_failure > 0
     """
     from .luxian_0609.customer_renderer import project_seven_state_status
 
-    # 同一规则去重（若同 rule_id 重复出现，按更保守优先级合并，保证顺序无关）
+    norm_inst = str(institute_id or "").strip()
+    norm_dept = str(department_name or "").strip()
+
+    # 同一规则去重（若同 rule_id 重复出现，按更保守优先级合并，保证顺序无关；
+    # not_executed (None) 优先级高于 S01/S03，避免未完成项被局部合规掩盖）
     state_priority = {
         "S07": 70,
         "S02": 60,
         "S05": 50,
         "S04": 40,
         "S06": 30,
+        None: 25,
         "S01": 20,
         "S03": 10,
-        None: 0,
     }
     by_rule: dict[str, dict[str, Any]] = {}
     rule_all_codes: dict[str, set[str | None]] = {}
@@ -554,6 +689,55 @@ def evaluate_coverage_and_grade_protection(
         ):
             by_rule[rule_id] = projected
 
+    configured_by_rule: dict[str, Mapping[str, Any]] = {}
+    has_standard_items = False
+    if isinstance(standard, Mapping):
+        raw_std_items = standard.get("items")
+        if isinstance(raw_std_items, Sequence) and not isinstance(raw_std_items, (str, bytes)):
+            for cfg in raw_std_items:
+                if not isinstance(cfg, Mapping):
+                    continue
+                rid = _norm_rule_id(cfg.get("rule_id"))
+                if rid:
+                    configured_by_rule[rid] = cfg
+                    has_standard_items = True
+
+    def _is_excluded_by_standard(rid: str) -> bool:
+        cfg = configured_by_rule.get(rid)
+        if cfg is None:
+            return False
+        if not cfg.get("enabled", True):
+            return True
+        try:
+            return not _in_scope(cfg, institute_id=norm_inst, department_name=norm_dept)
+        except ScoringScopeContextUnavailable:
+            return False
+
+    explicit_included: set[str] = set()
+    if included_rule_ids is not None:
+        for raw_rid in included_rule_ids:
+            rid = _norm_rule_id(raw_rid)
+            if rid:
+                explicit_included.add(rid)
+
+    # 三重优先级确定正式纳入评价唯一规则集合 formal_included_rules
+    if explicit_included:
+        evaluation_scope_status = "explicit_included"
+        formal_included_rules: set[str] = {
+            rid for rid in explicit_included if not _is_excluded_by_standard(rid)
+        }
+    elif has_standard_items:
+        evaluation_scope_status = "standard_configured"
+        formal_included_rules = {
+            rid for rid in configured_by_rule if not _is_excluded_by_standard(rid)
+        }
+        for rid in by_rule:
+            if not _is_excluded_by_standard(rid):
+                formal_included_rules.add(rid)
+    else:
+        evaluation_scope_status = "unknown"
+        formal_included_rules = set(by_rule.keys())
+
     seven_state_counts: dict[str, int] = {
         "S01": 0,
         "S02": 0,
@@ -563,15 +747,23 @@ def evaluate_coverage_and_grade_protection(
         "S06": 0,
         "S07": 0,
     }
-    not_executed_excluded = 0
-    for proj in by_rule.values():
+    missing_result_rule_ids: list[str] = []
+    not_executed_count = 0
+    for rid in sorted(formal_included_rules):
+        proj = by_rule.get(rid)
+        if proj is None:
+            missing_result_rule_ids.append(rid)
+            continue
         code = proj["business_status_code"]
         if code in seven_state_counts:
             seven_state_counts[code] += 1
         else:
-            not_executed_excluded += 1
+            not_executed_count += 1
 
-    total_included = sum(seven_state_counts.values())
+    formal_included_count = len(formal_included_rules)
+    missing_result_count = len(missing_result_rule_ids)
+    total_included = formal_included_count
+    not_executed_excluded = 0
     compliant_count = seven_state_counts["S01"]
     non_compliant_count = seven_state_counts["S02"]
     confirmed_not_applicable_count = seven_state_counts["S03"]
@@ -581,7 +773,7 @@ def evaluate_coverage_and_grade_protection(
     technical_failure_count = seven_state_counts["S07"]
 
     evaluable_numerator = compliant_count + non_compliant_count
-    evaluable_denominator = total_included - confirmed_not_applicable_count
+    evaluable_denominator = formal_included_count - confirmed_not_applicable_count
 
     withheld_reasons: list[str] = []
     coverage_pct_text = "0.0%"
@@ -607,27 +799,24 @@ def evaluate_coverage_and_grade_protection(
         else:
             coverage_pct_text = f"{coverage_pct_dec:.1f}%"
 
-    # 仅读取现有正式评分标准中配置的关键/否决规则（is_veto / is_critical），绝不自行发明名单
+    if missing_result_count > 0:
+        withheld_reasons.append("missing_included_results")
+
+    if evaluation_scope_status == "unknown":
+        withheld_reasons.append("evaluation_scope_unknown")
+
+    # 仅读取现有正式评分标准中配置且属于本次正式纳入范围的关键/否决规则（is_veto / is_critical），
+    # 绝不自行发明名单
     formal_critical_rules: list[str] = []
-    if isinstance(standard, Mapping):
-        for cfg in standard.get("items") or []:
-            if not isinstance(cfg, Mapping) or not cfg.get("enabled", True):
-                continue
-            if not (cfg.get("is_veto") is True or cfg.get("is_critical") is True):
-                continue
-            rid = _norm_rule_id(cfg.get("rule_id"))
-            if not rid:
-                continue
-            try:
-                in_scope = _in_scope(
-                    cfg,
-                    institute_id=str(institute_id or "").strip(),
-                    department_name=str(department_name or "").strip(),
-                )
-            except ScoringScopeContextUnavailable:
-                in_scope = True
-            if in_scope and rid not in formal_critical_rules:
-                formal_critical_rules.append(rid)
+    has_any_configured_critical = False
+    for rid, cfg in configured_by_rule.items():
+        if not cfg.get("enabled", True):
+            continue
+        if not (cfg.get("is_veto") is True or cfg.get("is_critical") is True):
+            continue
+        has_any_configured_critical = True
+        if rid in formal_included_rules and rid not in formal_critical_rules:
+            formal_critical_rules.append(rid)
 
     formal_critical_rules.sort()
     unevaluated_critical_rule_ids: list[str] = []
@@ -645,6 +834,9 @@ def evaluate_coverage_and_grade_protection(
                 unevaluated_critical_rule_ids.append(rid)
         if unevaluated_critical_rule_ids:
             withheld_reasons.append("critical_rule_not_evaluated")
+    elif has_any_configured_critical:
+        critical_rule_config_status = "configured"
+        critical_rule_config_gap = None
     else:
         critical_rule_config_status = "not_configured"
         critical_rule_config_gap = (
@@ -661,6 +853,10 @@ def evaluate_coverage_and_grade_protection(
     summary_parts = [f"可评价覆盖率{coverage_pct_text}"]
     if evaluable_denominator <= 0:
         summary_parts[0] = "可评价覆盖率0.0%（无可评价规则）"
+    if missing_result_count > 0:
+        summary_parts.append(f"{missing_result_count}项规则结果缺失")
+    if not_executed_count > 0:
+        summary_parts.append(f"{not_executed_count}项未执行")
     if insufficient_data_count > 0:
         summary_parts.append(f"{insufficient_data_count}项数据不足")
     if manual_review_count > 0:
@@ -671,11 +867,18 @@ def evaluate_coverage_and_grade_protection(
         summary_parts.append(f"{technical_failure_count}项技术异常")
     if unevaluated_critical_rule_ids:
         summary_parts.append(f"{len(unevaluated_critical_rule_ids)}项关键/否决规则未完成评价")
+    if evaluation_scope_status == "unknown":
+        summary_parts.append("正式纳入评价范围未知")
     coverage_summary = "，".join(summary_parts)
 
     return {
         "total_included": total_included,
+        "formal_included_count": formal_included_count,
+        "missing_result_count": missing_result_count,
+        "missing_result_rule_ids": missing_result_rule_ids,
+        "not_executed_count": not_executed_count,
         "not_executed_excluded": not_executed_excluded,
+        "evaluation_scope_status": evaluation_scope_status,
         "compliant_count": compliant_count,
         "non_compliant_count": non_compliant_count,
         "confirmed_not_applicable_count": confirmed_not_applicable_count,
@@ -774,11 +977,12 @@ def score_result(
     *,
     institute_id: str = "",
     department_name: str = "",
+    included_rule_ids: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """纯函数计分。同一条目集合配同一标准，结果恒定（与条目顺序无关）。
 
     返回 {score, grade, veto_hit, deductions, group_deductions, unscored_rule_ids, base_score,
-    standard_id, standard_updated_at}。扣分与未配置规则按 rule_id 去重。
+    standard_id, standard_updated_at, ...}。扣分与未配置规则按 rule_id 去重。
     """
     item_list = list(items)
     configured = {
@@ -786,17 +990,14 @@ def score_result(
         for item in standard.get("items") or []
     }
     groups = {str(group["group_name"]): group for group in standard.get("groups") or []}
-    confirmed = sorted(
-        {
-            str(item.get("rule_id") or "").strip().upper()
-            for item in item_list
-            if isinstance(item, Mapping)
-            and item.get("is_confirmed_issue") is True
-            and str(item.get("rule_id") or "").strip()
-        }
-    )
 
-    event_dedup = resolve_event_level_deduplication(item_list, configured=configured)
+    event_dedup = resolve_event_level_deduplication(
+        item_list,
+        configured=configured,
+        groups=groups,
+        institute_id=institute_id,
+        department_name=department_name,
+    )
     dedup_links = event_dedup["fully_suppressed_rules"]
     suppressed_events = event_dedup["suppressed_events"]
     rule_evidence_notes = event_dedup["rule_evidence_notes"]
@@ -891,6 +1092,7 @@ def score_result(
         standard,
         institute_id=institute_id,
         department_name=department_name,
+        included_rule_ids=included_rule_ids,
     )
     grade_withheld = coverage["grade_withheld"]
     final_grade = None if grade_withheld else calculated_grade
@@ -913,6 +1115,11 @@ def score_result(
         "evaluable_coverage_pct": coverage["evaluable_coverage_pct"],
         "evaluable_numerator": coverage["evaluable_numerator"],
         "evaluable_denominator": coverage["evaluable_denominator"],
+        "formal_included_count": coverage["formal_included_count"],
+        "missing_result_count": coverage["missing_result_count"],
+        "missing_result_rule_ids": coverage["missing_result_rule_ids"],
+        "not_executed_count": coverage["not_executed_count"],
+        "evaluation_scope_status": coverage["evaluation_scope_status"],
         "coverage_summary": coverage["coverage_summary"],
         "seven_state_counts": coverage["seven_state_counts"],
         "critical_rule_config_status": coverage["critical_rule_config_status"],

@@ -2,6 +2,9 @@ import { isAiSuggestion } from '@/domain/customer-qc/status-policy'
 import {
   projectSevenState,
   resolveDedupDecision,
+  type AuthoritativeDedupContext,
+  type AuthoritativeDedupEvidenceNote,
+  type AuthoritativeSuppressedDeduction,
   type SevenStateCode,
   type SevenStateKey,
 } from '@/domain/customer-qc/sevenStateProjection'
@@ -197,6 +200,11 @@ export interface SingleRecordQcResultItem {
   lab_id?: string
   critical_value_id?: string
   independent_defect?: boolean
+  actual_defect_key?: string
+  defect_key?: string
+  defect_type?: string
+  deduction_suppressed?: boolean
+  suppression_note?: string
   conclusion?: string
   detail?: string
   actual?: string
@@ -255,11 +263,18 @@ export interface SingleRecordQcResultPayload {
   evaluable_coverage_pct?: number | null
   evaluable_numerator?: number | null
   evaluable_denominator?: number | null
+  formal_included_count?: number | null
+  missing_result_count?: number | null
+  missing_result_rule_ids?: string[] | null
+  evaluation_scope_status?: string | null
   coverage_summary?: string | null
   seven_state_counts?: Partial<Record<SevenStateCode, number>> | null
   critical_rule_config_status?: string | null
   critical_rule_config_gap?: string | null
   unevaluated_critical_rule_ids?: string[] | null
+  suppressed_deductions?: AuthoritativeSuppressedDeduction[] | null
+  dedup_links?: Record<string, AuthoritativeSuppressedDeduction> | null
+  dedup_evidence_notes?: Record<string, AuthoritativeDedupEvidenceNote> | null
 }
 
 /** 只传服务端的任务计数。展示过滤会改变 items 数量，不能据此反推规则执行进度。 */
@@ -599,6 +614,7 @@ export function toSingleRecordQcResultViewItem(
   item: SingleRecordQcResultItem,
   index: number,
   allItems: readonly SingleRecordQcResultItem[] = [],
+  authoritativeDedup?: AuthoritativeDedupContext | null,
 ): SingleRecordQcResultViewItem {
   const seven = projectSevenState(item)
   const presentation = STATUS_PRESENTATION[item.status] || {
@@ -614,7 +630,7 @@ export function toSingleRecordQcResultViewItem(
         : seven.code === 'S03'
           ? 'neutral'
           : 'warning'
-  const dedupDecision = resolveDedupDecision(item, allItems)
+  const dedupDecision = resolveDedupDecision(item, allItems, authoritativeDedup)
   const dedupNote = dedupDecision.suppressed ? dedupDecision.suppressionNote : ''
   const dedupEvidenceNote = !dedupDecision.suppressed ? dedupDecision.dedupEvidenceNote : ''
   const preferredBadge =
@@ -643,9 +659,12 @@ export function toSingleRecordQcResultViewItem(
 
 export function buildSingleRecordQcResultItems(
   items: SingleRecordQcResultItem[] | undefined | null,
+  authoritativeDedup?: AuthoritativeDedupContext | null,
 ): SingleRecordQcResultViewItem[] {
   const list = items || []
-  return list.map((item, index) => toSingleRecordQcResultViewItem(item, index, list))
+  return list.map((item, index) =>
+    toSingleRecordQcResultViewItem(item, index, list, authoritativeDedup),
+  )
 }
 
 function resolveSingleRecordQcReportTab(
@@ -693,6 +712,7 @@ function groupSingleRecordQcResultItems(
  */
 export function buildSingleRecordQcPresentation(
   items: SingleRecordQcResultItem[] | undefined | null,
+  authoritativeDedup?: AuthoritativeDedupContext | null,
 ): SingleRecordQcResultPresentation {
   const sourceItems = items || []
   const ruleIds = new Set<string>()
@@ -707,7 +727,7 @@ export function buildSingleRecordQcPresentation(
     ruleIds.add(ruleId)
   })
 
-  const viewItems = buildSingleRecordQcResultItems(sourceItems)
+  const viewItems = buildSingleRecordQcResultItems(sourceItems, authoritativeDedup)
   const nonCompliantItems = viewItems.filter(
     (item) => resolveSingleRecordQcReportTab(item) === 'non_compliant',
   )

@@ -65,6 +65,11 @@ export interface SevenStateInput {
   crisis_value_id?: string
   death_event_id?: string
   independent_defect?: boolean
+  actual_defect_key?: string
+  defect_key?: string
+  defect_type?: string
+  deduction_suppressed?: boolean
+  suppression_note?: string
 }
 
 const TECHNICAL_REASON_CODES = new Set([
@@ -146,7 +151,6 @@ const SPECIFIC_S05_BY_RULE: Record<string, string> = {
 }
 
 const BUILTIN_DEDUP_PRIMARY: Record<string, { groupKey: string; primary: string }> = {
-  'LX0609-06-01-01': { groupKey: 'ct_mri_result_recording', primary: 'LX0609-06-01-04' },
   'LX0609-06-01-05': { groupKey: 'ct_mri_result_recording', primary: 'LX0609-06-01-04' },
   'LX0609-06-03-04': { groupKey: 'culture_result_recording', primary: 'LX0609-06-03-03' },
   'LX0609-06-04-01': { groupKey: 'critical_value_disposition', primary: 'LX0609-06-04-02' },
@@ -181,12 +185,39 @@ const STATE_PRIORITY: Record<SevenStateCode, number> = {
   S01: 20,
   S03: 10,
 }
+const NOT_EXECUTED_PRIORITY = 25
 
-function isForbiddenMergePair(ruleA: string, ruleB: string): boolean {
+function isKnownDistinctDefectPair(ruleA: string, ruleB: string): boolean {
+  const pair = [ruleA, ruleB].sort().join('::')
   return (
-    (ruleA === 'LX0609-04-02-06' && ruleB === 'LX0609-09-02-01') ||
-    (ruleA === 'LX0609-09-02-01' && ruleB === 'LX0609-04-02-06')
+    pair === 'LX0609-04-02-06::LX0609-09-02-01' ||
+    pair === 'LX0609-06-01-01::LX0609-06-01-04' ||
+    pair === 'LX0609-06-01-01::LX0609-06-01-05'
   )
+}
+
+function canMergeAsSameDefect(
+  metaA: ExtractedLinkageMeta,
+  metaB: ExtractedLinkageMeta,
+): boolean {
+  if (metaA.independentDefect || metaB.independentDefect) return false
+  if (metaA.actualDefectKey && metaB.actualDefectKey && metaA.actualDefectKey !== metaB.actualDefectKey) {
+    return false
+  }
+  if (metaA.defectKey && metaB.defectKey && metaA.defectKey !== metaB.defectKey) {
+    return false
+  }
+  if (metaA.defectType && metaB.defectType && metaA.defectType !== metaB.defectType) {
+    return false
+  }
+  if (isKnownDistinctDefectPair(metaA.ruleId, metaB.ruleId)) {
+    return Boolean(
+      metaA.actualDefectKey &&
+        metaB.actualDefectKey &&
+        metaA.actualDefectKey === metaB.actualDefectKey,
+    )
+  }
+  return true
 }
 
 function normEventToken(value: unknown): string {
@@ -206,6 +237,9 @@ interface ExtractedLinkageMeta {
   eventKey: string
   effectiveEventKey: string
   independentDefect: boolean
+  actualDefectKey: string
+  defectKey: string
+  defectType: string
 }
 
 function extractLinkageMeta(item: SevenStateInput): ExtractedLinkageMeta {
@@ -293,6 +327,9 @@ function extractLinkageMeta(item: SevenStateInput): ExtractedLinkageMeta {
     eventKey,
     effectiveEventKey,
     independentDefect,
+    actualDefectKey: normEventToken(firstStr('actual_defect_key')),
+    defectKey: normEventToken(firstStr('defect_key')),
+    defectType: normEventToken(firstStr('defect_type')),
   }
 }
 
@@ -501,10 +538,33 @@ export interface DedupDecision {
   eventKey: string
   dedupEvidenceStatus:
     | 'same_event_verified'
-    | 'explicit_primary_link_verified'
     | 'event_identity_unproven'
     | 'none'
   dedupEvidenceNote: string
+}
+
+export interface AuthoritativeSuppressedDeduction {
+  rule_id?: string
+  event_key?: string
+  linked_primary_rule_id?: string
+  dedup_group_key?: string
+  suppression_note?: string
+  dedup_evidence_status?: string
+}
+
+export interface AuthoritativeDedupEvidenceNote {
+  rule_id?: string
+  event_key?: string
+  dedup_evidence_status?: string
+  dedup_evidence_note?: string
+  candidate_primary_rule_id?: string
+  dedup_group_key?: string
+}
+
+export interface AuthoritativeDedupContext {
+  suppressed_deductions?: readonly AuthoritativeSuppressedDeduction[] | null
+  dedup_links?: Record<string, AuthoritativeSuppressedDeduction> | null
+  dedup_evidence_notes?: Record<string, AuthoritativeDedupEvidenceNote> | null
 }
 
 function slotKeyOf(ruleId: string, effectiveEventKey: string): string {
@@ -528,7 +588,15 @@ function resolveAllEventDedup(allItems: readonly SevenStateInput[]) {
     if (!existing) {
       slots.set(sk, { ...meta })
     } else {
-      for (const k of ['dedupGroupKey', 'linkedPrimaryRuleId', 'linkedDefectNote', 'eventKey'] as const) {
+      for (const k of [
+        'dedupGroupKey',
+        'linkedPrimaryRuleId',
+        'linkedDefectNote',
+        'eventKey',
+        'actualDefectKey',
+        'defectKey',
+        'defectType',
+      ] as const) {
         const a = existing[k]
         const b = meta[k]
         if (b && (!a || b < a)) existing[k] = b
@@ -562,49 +630,52 @@ function resolveAllEventDedup(allItems: readonly SevenStateInput[]) {
     })
   }
 
-  // 1. 显式 linked_primary_rule_id：主责必须确诊且无冲突/单侧事件键缺失
+  // 1. 显式 linked_primary_rule_id：仅当双方具备非空且一致的可靠事件标识、属同一实际缺陷且主责自身未被免扣
+  const candidateExplicitLinks = new Map<string, { psk: string; primary: string }>()
   for (const sk of sortedKeys) {
     const meta = slots.get(sk)!
     if (meta.independentDefect || meta.isDeductionCounted === true) continue
     const primary = meta.linkedPrimaryRuleId
-    if (!primary || primary === meta.ruleId || isForbiddenMergePair(meta.ruleId, primary)) continue
+    if (!primary || primary === meta.ruleId) continue
     const primaryEkeys = confirmedByRule.get(primary)
     if (!primaryEkeys) continue
     const ekey = meta.effectiveEventKey
     if (ekey) {
       const psk = slotKeyOf(primary, ekey)
-      if (slots.has(psk) && !suppressed.has(psk)) {
-        suppressed.set(sk, {
-          suppressed: true,
-          suppressionNote: defaultSuppressionNote(primary, meta.linkedDefectNote),
-          linkedPrimaryRuleId: primary,
-          dedupGroupKey: meta.dedupGroupKey || `linked:${primary}`,
-          eventKey: ekey,
-          dedupEvidenceStatus: 'same_event_verified',
-          dedupEvidenceNote: '',
-        })
+      if (slots.has(psk) && canMergeAsSameDefect(meta, slots.get(psk)!)) {
+        candidateExplicitLinks.set(sk, { psk, primary })
       } else if (primaryEkeys.has('')) {
-        recordUnproven(sk, primary, meta.dedupGroupKey || `linked:${primary}`)
+        const emptyPsk = slotKeyOf(primary, '')
+        if (slots.has(emptyPsk) && canMergeAsSameDefect(meta, slots.get(emptyPsk)!)) {
+          recordUnproven(sk, primary, meta.dedupGroupKey || `linked:${primary}`)
+        }
       }
     } else {
-      const psk = slotKeyOf(primary, '')
-      if (meta.isDeductionCounted === false && slots.has(psk) && !suppressed.has(psk)) {
-        suppressed.set(sk, {
-          suppressed: true,
-          suppressionNote: defaultSuppressionNote(primary, meta.linkedDefectNote),
-          linkedPrimaryRuleId: primary,
-          dedupGroupKey: meta.dedupGroupKey || `linked:${primary}`,
-          eventKey: '',
-          dedupEvidenceStatus: 'explicit_primary_link_verified',
-          dedupEvidenceNote: '',
-        })
-      } else {
+      // 无可靠事件标识时绝不凭 linked_primary_rule_id / is_deduction_counted=false 自动免扣
+      const anyCompatible = Array.from(primaryEkeys).some((pek) => {
+        const pmeta = slots.get(slotKeyOf(primary, pek))
+        return pmeta ? canMergeAsSameDefect(meta, pmeta) : false
+      })
+      if (anyCompatible) {
         recordUnproven(sk, primary, meta.dedupGroupKey || `linked:${primary}`)
       }
     }
   }
+  for (const [sk, { psk, primary }] of candidateExplicitLinks.entries()) {
+    if (candidateExplicitLinks.has(psk)) continue
+    const meta = slots.get(sk)!
+    suppressed.set(sk, {
+      suppressed: true,
+      suppressionNote: defaultSuppressionNote(primary, meta.linkedDefectNote),
+      linkedPrimaryRuleId: primary,
+      dedupGroupKey: meta.dedupGroupKey || `linked:${primary}`,
+      eventKey: meta.effectiveEventKey,
+      dedupEvidenceStatus: 'same_event_verified',
+      dedupEvidenceNote: '',
+    })
+  }
 
-  // 2. 共享 dedup_group_key：仅当双方均具备非空且完全一致的可靠事件标识时合并
+  // 2. 共享 dedup_group_key：仅当双方均具备非空且完全一致的可靠事件标识且属同一实际缺陷时合并
   const byGroupAndEvent = new Map<string, string[]>()
   const byGroupAll = new Map<string, string[]>()
   for (const sk of sortedKeys) {
@@ -638,7 +709,8 @@ function resolveAllEventDedup(allItems: readonly SevenStateInput[]) {
     const primaryMeta = slots.get(ordered[0])!
     for (const sk of ordered.slice(1)) {
       const meta = slots.get(sk)!
-      if (isForbiddenMergePair(meta.ruleId, primaryMeta.ruleId)) continue
+      if (meta.isDeductionCounted === true) continue
+      if (!canMergeAsSameDefect(meta, primaryMeta)) continue
       suppressed.set(sk, {
         suppressed: true,
         suppressionNote: defaultSuppressionNote(primaryMeta.ruleId, meta.linkedDefectNote),
@@ -659,34 +731,34 @@ function resolveAllEventDedup(allItems: readonly SevenStateInput[]) {
     for (const sk of members) {
       if (suppressed.has(sk)) continue
       const meta = slots.get(sk)!
-      const otherRules = Array.from(distinctRules)
-        .filter((r) => r !== meta.ruleId && !isForbiddenMergePair(meta.ruleId, r))
-        .sort()
-      if (!otherRules.length) continue
+      const compatibleOthers = members.filter((otherSk) => {
+        const om = slots.get(otherSk)!
+        return (
+          om.ruleId !== meta.ruleId &&
+          !suppressed.has(otherSk) &&
+          canMergeAsSameDefect(meta, om)
+        )
+      })
+      if (!compatibleOthers.length) continue
       if (
         !meta.effectiveEventKey ||
-        members.some((otherSk) => {
-          const om = slots.get(otherSk)!
-          return (
-            om.ruleId !== meta.ruleId &&
-            !om.effectiveEventKey &&
-            !suppressed.has(otherSk) &&
-            !isForbiddenMergePair(meta.ruleId, om.ruleId)
-          )
-        })
+        compatibleOthers.some((otherSk) => !slots.get(otherSk)!.effectiveEventKey)
       ) {
+        const otherRules = Array.from(
+          new Set(compatibleOthers.map((otherSk) => slots.get(otherSk)!.ruleId)),
+        ).sort()
         recordUnproven(sk, otherRules[0], gkey)
       }
     }
   }
 
-  // 3. 内置规则组：仅当双方具备非空且一致的可靠事件标识（含死亡记录同住院唯一特例）
+  // 3. 内置规则组：仅当双方具备非空且一致的可靠事件标识且无缺陷冲突（含死亡记录同住院唯一特例）
   for (const sk of sortedKeys) {
     if (suppressed.has(sk)) continue
     const meta = slots.get(sk)!
     if (meta.independentDefect || meta.isDeductionCounted === true) continue
     const builtin = BUILTIN_DEDUP_PRIMARY[meta.ruleId]
-    if (!builtin || isForbiddenMergePair(meta.ruleId, builtin.primary)) continue
+    if (!builtin) continue
     const primaryEkeys = confirmedByRule.get(builtin.primary)
     if (!primaryEkeys) continue
     const ekey = meta.effectiveEventKey
@@ -696,6 +768,7 @@ function resolveAllEventDedup(allItems: readonly SevenStateInput[]) {
       if (meta.dedupGroupKey && pmeta.dedupGroupKey && meta.dedupGroupKey !== pmeta.dedupGroupKey) {
         continue
       }
+      if (!canMergeAsSameDefect(meta, pmeta)) continue
       suppressed.set(sk, {
         suppressed: true,
         suppressionNote: defaultSuppressionNote(builtin.primary, meta.linkedDefectNote),
@@ -706,7 +779,14 @@ function resolveAllEventDedup(allItems: readonly SevenStateInput[]) {
         dedupEvidenceNote: '',
       })
     } else if (!ekey || primaryEkeys.has('')) {
-      recordUnproven(sk, builtin.primary, meta.dedupGroupKey || builtin.groupKey)
+      const anyCompatible = Array.from(primaryEkeys).some((pek) => {
+        if (ekey && pek !== '') return false
+        const pmeta = slots.get(slotKeyOf(builtin.primary, pek))
+        return pmeta ? canMergeAsSameDefect(meta, pmeta) : false
+      })
+      if (anyCompatible) {
+        recordUnproven(sk, builtin.primary, meta.dedupGroupKey || builtin.groupKey)
+      }
     }
   }
 
@@ -716,6 +796,7 @@ function resolveAllEventDedup(allItems: readonly SevenStateInput[]) {
 export function resolveDedupDecision(
   item: SevenStateInput,
   allItems: readonly SevenStateInput[],
+  authoritative?: AuthoritativeDedupContext | null,
 ): DedupDecision {
   const empty: DedupDecision = {
     suppressed: false,
@@ -729,6 +810,73 @@ export function resolveDedupDecision(
   if (!isConfirmedIssueItem(item)) return empty
   const meta = extractLinkageMeta(item)
   if (!meta.ruleId) return empty
+
+  // 优先读取后端权威防重结论（如主责禁用时后端返回 suppressed_deductions=[]，前端绝不本地误标免扣）
+  const hasAuthoritativeDedup = Boolean(
+    authoritative &&
+      (Array.isArray(authoritative.suppressed_deductions) ||
+        (authoritative.dedup_links && typeof authoritative.dedup_links === 'object')),
+  )
+  if (hasAuthoritativeDedup && authoritative) {
+    const suppressedList = Array.isArray(authoritative.suppressed_deductions)
+      ? authoritative.suppressed_deductions
+      : []
+    const matchedSuppressed = suppressedList.find((entry) => {
+      const rid = norm(entry.rule_id).toUpperCase()
+      if (rid !== meta.ruleId) return false
+      const entryEvent = norm(entry.event_key)
+      return !entryEvent || entryEvent === meta.effectiveEventKey
+    })
+    if (matchedSuppressed) {
+      const primary = norm(matchedSuppressed.linked_primary_rule_id).toUpperCase()
+      return {
+        suppressed: true,
+        suppressionNote: defaultSuppressionNote(primary, norm(matchedSuppressed.suppression_note)),
+        linkedPrimaryRuleId: primary,
+        dedupGroupKey: norm(matchedSuppressed.dedup_group_key),
+        eventKey: norm(matchedSuppressed.event_key) || meta.effectiveEventKey,
+        dedupEvidenceStatus: 'same_event_verified',
+        dedupEvidenceNote: '',
+      }
+    }
+    const linkEntry = authoritative.dedup_links?.[meta.ruleId]
+    if (linkEntry) {
+      const entryEvent = norm(linkEntry.event_key)
+      if (!entryEvent || entryEvent === meta.effectiveEventKey) {
+        const primary = norm(linkEntry.linked_primary_rule_id).toUpperCase()
+        return {
+          suppressed: true,
+          suppressionNote: defaultSuppressionNote(primary, norm(linkEntry.suppression_note)),
+          linkedPrimaryRuleId: primary,
+          dedupGroupKey: norm(linkEntry.dedup_group_key),
+          eventKey: entryEvent || meta.effectiveEventKey,
+          dedupEvidenceStatus: 'same_event_verified',
+          dedupEvidenceNote: '',
+        }
+      }
+    }
+    const evidenceEntry = authoritative.dedup_evidence_notes?.[meta.ruleId]
+    if (evidenceEntry) {
+      const entryEvent = norm(evidenceEntry.event_key)
+      if (!entryEvent || entryEvent === meta.effectiveEventKey) {
+        return {
+          suppressed: false,
+          suppressionNote: '',
+          linkedPrimaryRuleId: norm(evidenceEntry.candidate_primary_rule_id).toUpperCase(),
+          dedupGroupKey: norm(evidenceEntry.dedup_group_key),
+          eventKey: meta.effectiveEventKey,
+          dedupEvidenceStatus: EVENT_IDENTITY_UNPROVEN_STATUS,
+          dedupEvidenceNote: norm(evidenceEntry.dedup_evidence_note) || EVENT_IDENTITY_UNPROVEN_NOTE,
+        }
+      }
+    }
+    return { ...empty, eventKey: meta.effectiveEventKey }
+  }
+
+  if (item.deduction_suppressed === false) {
+    return { ...empty, eventKey: meta.effectiveEventKey }
+  }
+
   const pool = allItems.length ? allItems : [item]
   const { suppressed, unproven } = resolveAllEventDedup(pool)
   const sk = slotKeyOf(meta.ruleId, meta.effectiveEventKey)
@@ -738,12 +886,13 @@ export function resolveDedupDecision(
 export function resolveDedupSuppressionNote(
   item: SevenStateInput,
   allItems: readonly SevenStateInput[],
+  authoritative?: AuthoritativeDedupContext | null,
 ): string {
-  const decision = resolveDedupDecision(item, allItems)
+  const decision = resolveDedupDecision(item, allItems, authoritative)
   return decision.suppressed ? decision.suppressionNote : ''
 }
 
-export interface AuthoritativeCaseCoverage {
+export interface AuthoritativeCaseCoverage extends AuthoritativeDedupContext {
   score?: number | null
   grade?: string | null
   grade_withheld?: boolean | null
@@ -760,6 +909,15 @@ export interface AuthoritativeCaseCoverage {
   critical_rule_config_gap?: string | null
   unevaluated_critical_rule_ids?: readonly string[] | null
   critical_rule_ids?: readonly string[] | null
+  included_rule_ids?: readonly string[] | null
+  expected_rule_ids?: readonly string[] | null
+  expected_rule_count?: number | null
+  missing_rule_ids?: readonly string[] | null
+  failed_rule_ids?: readonly string[] | null
+  formal_included_count?: number | null
+  missing_result_count?: number | null
+  missing_result_rule_ids?: readonly string[] | null
+  evaluation_scope_status?: string | null
 }
 
 export interface CaseCoverageSummary {
@@ -768,6 +926,10 @@ export interface CaseCoverageSummary {
   evaluableDenominator: number
   evaluableCoverage: number
   evaluableCoveragePct: number
+  formalIncludedCount: number
+  missingResultCount: number
+  missingResultRuleIds: string[]
+  evaluationScopeStatus: 'explicit_included' | 'standard_configured' | 'unknown'
   gradeWithheld: boolean
   gradeWithheldReasons: string[]
   gradeDisplay: string
@@ -807,21 +969,103 @@ export function evaluateCaseCoverageSummary(
     if (!allCodesByRule.has(rid)) allCodesByRule.set(rid, new Set())
     allCodesByRule.get(rid)!.add(proj.code)
     const existing = byRule.get(rid)
-    const curPrio = proj.code ? STATE_PRIORITY[proj.code] : 0
-    const prevPrio = existing?.code ? STATE_PRIORITY[existing.code] : 0
+    const curPrio = proj.code ? STATE_PRIORITY[proj.code] : NOT_EXECUTED_PRIORITY
+    const prevPrio = existing
+      ? existing.code
+        ? STATE_PRIORITY[existing.code]
+        : NOT_EXECUTED_PRIORITY
+      : -1
     if (!existing || curPrio > prevPrio) {
       byRule.set(rid, proj)
     }
   }
 
-  for (const proj of [...byRule.values(), ...anonymousProjections]) {
-    if (proj.code) counts[proj.code] += 1
+  const explicitIncludedIds = Array.from(
+    new Set(
+      [
+        ...(options?.included_rule_ids || []),
+        ...(options?.expected_rule_ids || []),
+      ]
+        .map((id) => norm(id).toUpperCase())
+        .filter(Boolean),
+    ),
+  ).sort()
+  const extraMissingIds = Array.from(
+    new Set(
+      [
+        ...(options?.missing_result_rule_ids || []),
+        ...(options?.missing_rule_ids || []),
+        ...(options?.failed_rule_ids || []),
+      ]
+        .map((id) => norm(id).toUpperCase())
+        .filter(Boolean),
+    ),
+  ).sort()
+
+  const expectedRuleCount =
+    typeof options?.expected_rule_count === 'number' &&
+    Number.isInteger(options.expected_rule_count) &&
+    options.expected_rule_count > 0
+      ? options.expected_rule_count
+      : null
+
+  let localScopeStatus: 'explicit_included' | 'standard_configured' | 'unknown' = 'unknown'
+  const localMissingRuleIds: string[] = []
+  let localNotExecutedCount = 0
+  let localFormalIncludedCount = 0
+
+  if (explicitIncludedIds.length > 0) {
+    localScopeStatus = 'explicit_included'
+    const formalSet = new Set<string>([...explicitIncludedIds, ...extraMissingIds])
+    localFormalIncludedCount = formalSet.size
+    for (const rid of Array.from(formalSet).sort()) {
+      const proj = byRule.get(rid)
+      if (!proj) {
+        localMissingRuleIds.push(rid)
+      } else if (proj.code) {
+        counts[proj.code] += 1
+      } else {
+        localNotExecutedCount += 1
+      }
+    }
+  } else {
+    for (const proj of [...byRule.values(), ...anonymousProjections]) {
+      if (proj.code) counts[proj.code] += 1
+      else localNotExecutedCount += 1
+    }
+    const returnedRuleCount = byRule.size + anonymousProjections.length
+    for (const rid of extraMissingIds) {
+      if (!byRule.has(rid)) localMissingRuleIds.push(rid)
+    }
+    if (expectedRuleCount !== null) {
+      localScopeStatus = 'explicit_included'
+      const inferredMissing = Math.max(localMissingRuleIds.length, expectedRuleCount - returnedRuleCount)
+      localFormalIncludedCount = returnedRuleCount + inferredMissing
+    } else if (localMissingRuleIds.length > 0) {
+      localScopeStatus = 'explicit_included'
+      localFormalIncludedCount = returnedRuleCount + localMissingRuleIds.length
+    } else {
+      localScopeStatus = 'unknown'
+      localFormalIncludedCount = returnedRuleCount
+    }
   }
 
-  const totalIncluded =
-    counts.S01 + counts.S02 + counts.S03 + counts.S04 + counts.S05 + counts.S06 + counts.S07
+  const localMissingCount = Math.max(
+    localMissingRuleIds.length,
+    localFormalIncludedCount -
+      (counts.S01 +
+        counts.S02 +
+        counts.S03 +
+        counts.S04 +
+        counts.S05 +
+        counts.S06 +
+        counts.S07 +
+        localNotExecutedCount),
+  )
+
   const localNumerator = counts.S01 + counts.S02
-  const localDenominator = totalIncluded - counts.S03
+  // 只有 S03（已确认不适用）从分母扣除；S04/S05/S06/S07/未返回结果/not_executed 全部留在分母
+  const localDenominator = localFormalIncludedCount - counts.S03
   const localReasons: string[] = []
   let localCoverage = 0
   let localCoveragePct = 0
@@ -845,6 +1089,12 @@ export function evaluateCaseCoverageSummary(
       localCoveragePct = rawPct1
       localCoveragePctText = `${rawPct1.toFixed(1)}%`
     }
+  }
+  if (localMissingCount > 0) {
+    localReasons.push('missing_included_results')
+  }
+  if (localScopeStatus === 'unknown') {
+    localReasons.push('evaluation_scope_unknown')
   }
 
   const localUnevaluatedCritical: string[] = []
@@ -879,12 +1129,19 @@ export function evaluateCaseCoverageSummary(
   const hasBackendUnevalCritical = Array.isArray(options?.unevaluated_critical_rule_ids)
   const hasBackendScoreDisplay = Boolean(norm(options?.score_display))
   const hasBackendCoverageSummary = Boolean(norm(options?.coverage_summary))
+  const hasBackendCoverageNumber =
+    typeof options?.evaluable_coverage === 'number' && Number.isFinite(options.evaluable_coverage)
+  const hasBackendDenominator =
+    typeof options?.evaluable_denominator === 'number' &&
+    Number.isFinite(options.evaluable_denominator)
   const hasAuthoritativeBackend =
     hasBackendWithheld ||
     hasBackendReasons ||
     hasBackendUnevalCritical ||
     hasBackendScoreDisplay ||
-    hasBackendCoverageSummary
+    hasBackendCoverageSummary ||
+    hasBackendCoverageNumber ||
+    hasBackendDenominator
 
   const finalCounts: Record<SevenStateCode, number> = options?.seven_state_counts
     ? {
@@ -903,19 +1160,45 @@ export function evaluateCaseCoverageSummary(
       ? options.evaluable_numerator
       : localNumerator
   const evaluableDenominator =
-    typeof options?.evaluable_denominator === 'number' &&
-    Number.isFinite(options.evaluable_denominator)
-      ? options.evaluable_denominator
-      : localDenominator
+    hasBackendDenominator ? options!.evaluable_denominator! : localDenominator
   const evaluableCoverage =
-    typeof options?.evaluable_coverage === 'number' && Number.isFinite(options.evaluable_coverage)
-      ? options.evaluable_coverage
-      : localCoverage
+    hasBackendCoverageNumber ? options!.evaluable_coverage! : localCoverage
   const evaluableCoveragePct =
     typeof options?.evaluable_coverage_pct === 'number' &&
     Number.isFinite(options.evaluable_coverage_pct)
       ? options.evaluable_coverage_pct
-      : localCoveragePct
+      : hasBackendCoverageNumber
+        ? Math.round(evaluableCoverage * 1000) / 10
+        : localCoveragePct
+
+  const formalIncludedCount =
+    typeof options?.formal_included_count === 'number' &&
+    Number.isFinite(options.formal_included_count)
+      ? options.formal_included_count
+      : localFormalIncludedCount
+  const missingResultRuleIds = Array.isArray(options?.missing_result_rule_ids)
+    ? Array.from(
+        new Set(
+          options!.missing_result_rule_ids
+            .map((id) => norm(id).toUpperCase())
+            .filter(Boolean),
+        ),
+      ).sort()
+    : localMissingRuleIds
+  const missingResultCount =
+    typeof options?.missing_result_count === 'number' &&
+    Number.isFinite(options.missing_result_count)
+      ? options.missing_result_count
+      : localMissingCount
+  const rawScopeStatus = norm(options?.evaluation_scope_status)
+  const evaluationScopeStatus: 'explicit_included' | 'standard_configured' | 'unknown' =
+    rawScopeStatus === 'explicit_included' ||
+    rawScopeStatus === 'standard_configured' ||
+    rawScopeStatus === 'unknown'
+      ? rawScopeStatus
+      : hasAuthoritativeBackend
+        ? 'standard_configured'
+        : localScopeStatus
 
   const unevaluatedCriticalRuleIds = hasBackendUnevalCritical
     ? Array.from(
@@ -953,7 +1236,11 @@ export function evaluateCaseCoverageSummary(
   const scoreNum =
     typeof options?.score === 'number' && Number.isFinite(options.score) ? options.score : null
   const scoreStr =
-    scoreNum === null ? '' : Number.isInteger(scoreNum) ? String(scoreNum) : String(Number(scoreNum.toFixed(2)))
+    scoreNum === null
+      ? ''
+      : Number.isInteger(scoreNum)
+        ? String(scoreNum)
+        : String(Number(scoreNum.toFixed(2)))
   const gradeDisplay =
     norm(options?.grade_display) ||
     (gradeWithheld ? '暂未评级' : norm(options?.grade) || '具备评级条件')
@@ -979,18 +1266,25 @@ export function evaluateCaseCoverageSummary(
           options.evaluable_coverage_pct < 80
           ? `${options.evaluable_coverage_pct.toFixed(2)}%`
           : `${options.evaluable_coverage_pct.toFixed(1)}%`
-        : localCoveragePctText
+        : hasBackendCoverageNumber
+          ? `${evaluableCoveragePct.toFixed(1)}%`
+          : localCoveragePctText
     const parts = [
       evaluableDenominator <= 0
         ? '可评价覆盖率0.0%（无可评价规则）'
         : `可评价覆盖率${pctText}`,
     ]
+    if (missingResultCount > 0) parts.push(`${missingResultCount}项规则结果缺失`)
+    if (localNotExecutedCount > 0) parts.push(`${localNotExecutedCount}项未执行`)
     if (finalCounts.S04 > 0) parts.push(`${finalCounts.S04}项数据不足`)
     if (finalCounts.S05 > 0) parts.push(`${finalCounts.S05}项需人工复核`)
     if (finalCounts.S06 > 0) parts.push(`${finalCounts.S06}项暂未到评价时点`)
     if (finalCounts.S07 > 0) parts.push(`${finalCounts.S07}项技术异常`)
     if (unevaluatedCriticalRuleIds.length > 0) {
       parts.push(`${unevaluatedCriticalRuleIds.length}项关键/否决规则未完成评价`)
+    }
+    if (evaluationScopeStatus === 'unknown') {
+      parts.push('正式纳入评价范围未知')
     }
     coverageSummary = parts.join('，')
   } else if (
@@ -1006,6 +1300,10 @@ export function evaluateCaseCoverageSummary(
     evaluableDenominator,
     evaluableCoverage,
     evaluableCoveragePct,
+    formalIncludedCount,
+    missingResultCount,
+    missingResultRuleIds,
+    evaluationScopeStatus,
     gradeWithheld,
     gradeWithheldReasons,
     gradeDisplay,

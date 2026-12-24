@@ -142,15 +142,16 @@ def _standard(items: list[dict[str, Any]] | None = None, **overrides: Any) -> di
 
 
 def test_p1_06_01_same_ct_unrecorded_dedup_once() -> None:
+    # R3-03 口径：06-01-01（医嘱与病程实质性矛盾）与 06-01-04（CT/MRI结果未记录）为独立实际缺陷，
+    # 即使同一次 CT 也必须各自扣分（3+2=5 -> 95.0）；同缺陷防重由 06-01-04 + 06-01-05 验证。
     items = [
         _item("LX0609-06-01-04", customer_display_facts={"exam_id": "CT-001"}),
         _item("LX0609-06-01-01", customer_display_facts={"exam_id": "CT-001"}),
     ]
     scored = score_result(items, _standard())
-    assert scored["score"] == 97.0
-    assert [d["rule_id"] for d in scored["deductions"]] == ["LX0609-06-01-04"]
-    assert [s["rule_id"] for s in scored["suppressed_deductions"]] == ["LX0609-06-01-01"]
-    assert scored["suppressed_deductions"][0]["event_key"] == "exam:CT-001"
+    assert scored["score"] == 95.0
+    assert [d["rule_id"] for d in scored["deductions"]] == ["LX0609-06-01-01", "LX0609-06-01-04"]
+    assert scored["suppressed_deductions"] == []
 
 
 def test_p1_06_02_different_ct_missing_and_contradiction_both_deduct() -> None:
@@ -499,7 +500,11 @@ def test_p1_07_01_and_02_coverage_79_99_vs_80_00_exact_boundary() -> None:
         [_item(f"LX0609-C-{i:05d}", "compliant") for i in range(7999)]
         + [_item(f"LX0609-G-{i:05d}", "data_gap", reason_code="source_empty") for i in range(2001)]
     )
-    scored_7999 = score_result(items_7999, _standard())
+    scored_7999 = score_result(
+        items_7999,
+        _standard(),
+        included_rule_ids=[it["rule_id"] for it in items_7999],
+    )
     assert scored_7999["evaluable_coverage"] == pytest.approx(0.7999, abs=1e-6)
     assert scored_7999["grade_withheld"] is True
     assert scored_7999["grade"] is None
@@ -513,7 +518,11 @@ def test_p1_07_01_and_02_coverage_79_99_vs_80_00_exact_boundary() -> None:
         [_item(f"LX0609-C-{i:05d}", "compliant") for i in range(8000)]
         + [_item(f"LX0609-G-{i:05d}", "data_gap", reason_code="source_empty") for i in range(2000)]
     )
-    scored_8000 = score_result(items_8000, _standard())
+    scored_8000 = score_result(
+        items_8000,
+        _standard(),
+        included_rule_ids=[it["rule_id"] for it in items_8000],
+    )
     assert scored_8000["evaluable_coverage"] == pytest.approx(0.8, abs=1e-6)
     assert scored_8000["grade_withheld"] is False
     assert scored_8000["grade"] == "甲"
@@ -526,37 +535,53 @@ def test_p1_07_03_and_04_coverage_100_with_unevaluated_or_missing_critical_rule(
             {"group_name": "死亡与讨论", "rule_id": "LX0609-04-02-06", "deduction": 10.0, "is_veto": True, "enabled": True},
         ]
     )
-    # 场景 3：覆盖率 100%（10 条全合规），但关键规则为 not_executed (policy_definition_pending)
+    # 场景 3：10 条合规 + 关键规则为 not_executed (policy_definition_pending)
+    # R3-04 口径：not_executed 不得从分母扣除，真实覆盖率为 10/11 (90.9%) 且因关键规则未评价暂未评级
     items_unexec = [_item(f"LX0609-C-{i:02d}", "compliant") for i in range(10)] + [
         _item("LX0609-04-02-06", "not_executed", reason_code="policy_definition_pending")
     ]
     scored_3 = score_result(items_unexec, crit_std)
-    assert scored_3["evaluable_coverage"] == pytest.approx(1.0, abs=1e-6)
+    assert scored_3["evaluable_numerator"] == 10
+    assert scored_3["evaluable_denominator"] == 11
+    assert scored_3["evaluable_coverage"] == pytest.approx(10 / 11, abs=1e-4)
     assert scored_3["grade_withheld"] is True
     assert scored_3["grade"] is None
     assert scored_3["unevaluated_critical_rule_ids"] == ["LX0609-04-02-06"]
     assert "critical_rule_not_evaluated" in scored_3["grade_withheld_reasons"]
 
-    # 场景 4：关键规则记录整体缺失，其余全部合规（覆盖率 100%）
+    # 场景 4：关键规则记录整体缺失，其余 10 条合规
+    # R3-04 口径：正式纳入的关键规则缺失强制留在分母（10/11），不再虚高为 100%
     items_missing = [_item(f"LX0609-C-{i:02d}", "compliant") for i in range(10)]
     scored_4 = score_result(items_missing, crit_std)
-    assert scored_4["evaluable_coverage"] == pytest.approx(1.0, abs=1e-6)
+    assert scored_4["evaluable_numerator"] == 10
+    assert scored_4["evaluable_denominator"] == 11
+    assert scored_4["evaluable_coverage"] == pytest.approx(10 / 11, abs=1e-4)
+    assert scored_4["missing_result_rule_ids"] == ["LX0609-04-02-06"]
     assert scored_4["grade_withheld"] is True
     assert scored_4["grade"] is None
     assert scored_4["unevaluated_critical_rule_ids"] == ["LX0609-04-02-06"]
     assert "critical_rule_not_evaluated" in scored_4["grade_withheld_reasons"]
+    assert "missing_included_results" in scored_4["grade_withheld_reasons"]
 
 
 def test_p1_07_05_and_06_technical_failure_and_all_not_applicable_zero_denominator() -> None:
     tech = [_item(f"LX0609-C-{i:02d}", "compliant") for i in range(19)] + [
         _item("LX0609-08-02-02", "technical_error", reason_code="model_timeout")
     ]
-    scored_tech = score_result(tech, _standard())
+    scored_tech = score_result(
+        tech,
+        _standard(),
+        included_rule_ids=[it["rule_id"] for it in tech],
+    )
     assert scored_tech["grade_withheld"] is True
     assert "technical_failure_present" in scored_tech["grade_withheld_reasons"]
 
     all_na = [_item(f"LX0609-NA-{i:02d}", "not_applicable") for i in range(12)]
-    scored_na = score_result(all_na, _standard())
+    scored_na = score_result(
+        all_na,
+        _standard(),
+        included_rule_ids=[it["rule_id"] for it in all_na],
+    )
     assert scored_na["evaluable_denominator"] == 0
     assert scored_na["evaluable_coverage"] == 0.0
     assert scored_na["grade_withheld"] is True
@@ -631,10 +656,13 @@ def test_p1_07_09_and_10_batch_aggregator_scoring_report_and_export_consistency(
             {"group_name": "死亡与讨论", "rule_id": "LX0609-04-02-06", "deduction": 10.0, "is_veto": True, "enabled": True},
         ]
     )
-    # 覆盖率 100% 但关键规则 LX0609-04-02-06 整体缺失
+    # 8 条合规 + 关键规则 LX0609-04-02-06 整体缺失 -> R3-04 真实覆盖率 8/9 (88.9%) 且暂未评级
     items = [_item(f"LX0609-C-{i:02d}", "compliant") for i in range(8)]
     scored = score_result(items, crit_std)
-    assert scored["evaluable_coverage"] == pytest.approx(1.0, abs=1e-6)
+    assert scored["evaluable_numerator"] == 8
+    assert scored["evaluable_denominator"] == 9
+    assert scored["evaluable_coverage"] == pytest.approx(8 / 9, abs=1e-4)
+    assert scored["missing_result_rule_ids"] == ["LX0609-04-02-06"]
     assert scored["grade_withheld"] is True
     assert scored["grade"] is None
     assert scored["score_display"] == "暂计100分｜暂未评级"

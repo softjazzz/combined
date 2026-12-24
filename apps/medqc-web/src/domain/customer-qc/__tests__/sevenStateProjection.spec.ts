@@ -113,10 +113,64 @@ describe('sevenStateProjection & WP-E UI presentation', () => {
       ...Array.from({ length: 800 }, (_, i) => ({ rule_id: `C-${i}`, status: 'compliant' })),
       ...Array.from({ length: 200 }, (_, i) => ({ rule_id: `G-${i}`, status: 'data_gap' })),
     ]
-    const cov800 = evaluateCaseCoverageSummary(items800, { score: 100, grade: '甲' })
+    const cov800 = evaluateCaseCoverageSummary(items800, {
+      score: 100,
+      grade: '甲',
+      expected_rule_count: 1000,
+    })
     expect(cov800.evaluableCoveragePct).toBe(80.0)
     expect(cov800.gradeWithheld).toBe(false)
     expect(cov800.scoreDisplay).toBe('100分｜甲')
+
+    // R3-04：未知正式评价范围（既无后端权威结论也无 included_rule_ids/expected_rule_count）绝不输出正式满分等级
+    const unknownScope = evaluateCaseCoverageSummary(items800, { score: 100, grade: '甲' })
+    expect(unknownScope.evaluationScopeStatus).toBe('unknown')
+    expect(unknownScope.gradeWithheld).toBe(true)
+    expect(unknownScope.gradeWithheldReasons).toContain('evaluation_scope_unknown')
+    expect(unknownScope.scoreDisplay).toBe('暂计100分｜暂未评级')
+
+    // R3-04：5 条正式纳入规则仅返回 3 条合规（2 条缺失）-> 60.0% 暂未评级
+    const missingTwo = evaluateCaseCoverageSummary(
+      [
+        { rule_id: 'LX0609-R1', status: 'compliant' },
+        { rule_id: 'LX0609-R2', status: 'compliant' },
+        { rule_id: 'LX0609-R3', status: 'compliant' },
+      ],
+      {
+        score: 100,
+        grade: '甲',
+        included_rule_ids: ['LX0609-R1', 'LX0609-R2', 'LX0609-R3', 'LX0609-R4', 'LX0609-R5'],
+      },
+    )
+    expect(missingTwo.evaluableNumerator).toBe(3)
+    expect(missingTwo.evaluableDenominator).toBe(5)
+    expect(missingTwo.evaluableCoverage).toBe(0.6)
+    expect(missingTwo.evaluableCoveragePct).toBe(60)
+    expect(missingTwo.missingResultCount).toBe(2)
+    expect(missingTwo.missingResultRuleIds).toEqual(['LX0609-R4', 'LX0609-R5'])
+    expect(missingTwo.gradeWithheld).toBe(true)
+    expect(missingTwo.scoreDisplay).toBe('暂计100分｜暂未评级')
+    expect(missingTwo.coverageSummary).toContain('可评价覆盖率60.0%')
+    expect(missingTwo.coverageSummary).toContain('2项规则结果缺失')
+
+    // R3-04：显式 not_executed 必须保留在分母，绝不虚增覆盖率
+    const withNotExec = evaluateCaseCoverageSummary(
+      [
+        { rule_id: 'LX0609-R1', status: 'compliant' },
+        { rule_id: 'LX0609-R2', status: 'compliant' },
+        { rule_id: 'LX0609-R3', status: 'compliant' },
+        { rule_id: 'LX0609-R4', status: 'not_executed', reason_code: 'policy_definition_pending' },
+        { rule_id: 'LX0609-R5', status: 'not_executed', reason_code: 'policy_definition_pending' },
+      ],
+      {
+        score: 100,
+        grade: '甲',
+        expected_rule_count: 5,
+      },
+    )
+    expect(withNotExec.evaluableDenominator).toBe(5)
+    expect(withNotExec.evaluableCoverage).toBe(0.6)
+    expect(withNotExec.gradeWithheld).toBe(true)
 
     const items429 = [
       ...Array.from({ length: 15 }, (_, i) => ({ rule_id: `C-${i}`, status: 'compliant' })),
@@ -172,6 +226,44 @@ describe('sevenStateProjection & WP-E UI presentation', () => {
       { rule_id: 'LX0609-09-02-01', status: 'non_compliant', is_confirmed_issue: true },
     ]
     expect(resolveDedupSuppressionNote(deathItems[1], deathItems)).toBe('')
+
+    // R3-03 反例 A (unknown_identity)：无 event_key 时即便带 linked_primary_rule_id + is_deduction_counted=false 也绝不自动免扣
+    const unknownIdentity = [
+      {
+        rule_id: 'LX0609-06-01-04',
+        status: 'non_compliant',
+        is_confirmed_issue: true,
+        dedup_group_key: 'ct_mri_result_recording',
+      },
+      {
+        rule_id: 'LX0609-06-01-05',
+        status: 'non_compliant',
+        is_confirmed_issue: true,
+        dedup_group_key: 'ct_mri_result_recording',
+        linked_primary_rule_id: 'LX0609-06-01-04',
+        is_deduction_counted: false,
+      },
+    ]
+    const unknownDecision = resolveDedupDecision(unknownIdentity[1], unknownIdentity)
+    expect(unknownDecision.suppressed).toBe(false)
+    expect(unknownDecision.dedupEvidenceStatus).toBe('event_identity_unproven')
+
+    // R3-03 反例 B (disabled_primary)：后端权威返回 suppressed_deductions=[] 时前端绝不本地臆造免扣说明
+    const disabledPrimaryDecision = resolveDedupDecision(sameCt[1], sameCt, {
+      suppressed_deductions: [],
+      dedup_links: {},
+      dedup_evidence_notes: {},
+    })
+    expect(disabledPrimaryDecision.suppressed).toBe(false)
+    expect(disabledPrimaryDecision.suppressionNote).toBe('')
+
+    // R3-03 反例 C (distinct_defects)：同一次 CT 下 06-01-01 与 06-01-04 属于独立实际缺陷，绝不自动免扣
+    const distinctDefects = [
+      { rule_id: 'LX0609-06-01-04', status: 'non_compliant', is_confirmed_issue: true, event_key: 'exam-1' },
+      { rule_id: 'LX0609-06-01-01', status: 'non_compliant', is_confirmed_issue: true, event_key: 'exam-1' },
+    ]
+    expect(resolveDedupSuppressionNote(distinctDefects[1], distinctDefects)).toBe('')
+    expect(resolveDedupDecision(distinctDefects[1], distinctDefects).suppressed).toBe(false)
   })
 
   it('P1-07：后端权威 grade_withheld/unevaluated_critical_rule_ids 绝不被本地 100% 覆盖率覆盖，且 79.99% 不进位为 80.0%', () => {

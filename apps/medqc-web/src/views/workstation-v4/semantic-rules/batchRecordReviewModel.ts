@@ -10,6 +10,7 @@ import {
   evaluateCaseCoverageSummary,
   projectSevenState,
   resolveDedupDecision,
+  type AuthoritativeDedupContext,
   type CaseCoverageSummary,
   type SevenStateCode,
   type SevenStateInput,
@@ -198,12 +199,17 @@ export function enrichReviewItemWithSevenState(
   reviewItem: ReviewItem,
   rawItem: SevenStateInput | undefined,
   recordRawItems: readonly SevenStateInput[] = [],
+  authoritativeDedup?: AuthoritativeDedupContext | null,
 ): ReviewItem {
   if (!rawItem) return reviewItem
   const projection = projectSevenState(rawItem)
   const rawStatus = String(rawItem.status || rawItem.result_status || '').trim().toLowerCase()
   const mappedStatus = reviewStatusFromSevenState(projection, rawStatus)
-  const dedup = resolveDedupDecision(rawItem, recordRawItems.length ? recordRawItems : [rawItem])
+  const dedup = resolveDedupDecision(
+    rawItem,
+    recordRawItems.length ? recordRawItems : [rawItem],
+    authoritativeDedup,
+  )
   return {
     ...reviewItem,
     status: mappedStatus,

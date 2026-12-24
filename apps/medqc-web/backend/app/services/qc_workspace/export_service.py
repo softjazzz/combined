@@ -79,10 +79,37 @@ def _seven_state_and_dedup_columns(
     return extras
 
 
-def _record_coverage_banner(entries: Sequence[Dict[str, Any]]) -> str:
+def _extract_summary_included_rule_ids(
+    summary: Dict[str, Any] | None,
+) -> List[str] | None:
+    if not isinstance(summary, dict):
+        return None
+    for key in (
+        "included_rule_ids",
+        "expected_rule_ids",
+        "result_rule_scope",
+        "selected_rule_ids",
+        "rule_ids",
+    ):
+        raw = summary.get(key)
+        if isinstance(raw, (list, tuple, set, frozenset)) and raw:
+            cleaned = [str(r).strip().upper() for r in raw if str(r).strip()]
+            if cleaned:
+                return cleaned
+    return None
+
+
+def _record_coverage_banner(
+    entries: Sequence[Dict[str, Any]],
+    *,
+    summary: Dict[str, Any] | None = None,
+) -> str:
     from ..scoring_service import evaluate_coverage_and_grade_protection
 
-    cov = evaluate_coverage_and_grade_protection(entries)
+    cov = evaluate_coverage_and_grade_protection(
+        entries,
+        included_rule_ids=_extract_summary_included_rule_ids(summary),
+    )
     if cov["grade_withheld"]:
         return f"暂未评级 · {cov['coverage_summary']}"
     return cov["coverage_summary"]
@@ -290,7 +317,9 @@ def render_customer_safe_html(
                 + "</tr>"
             )
         body_rows = "".join(body_row_parts)
-        coverage_banner = _record_coverage_banner([entry[0] for entry in group["entries"]])
+        coverage_banner = _record_coverage_banner(
+            [entry[0] for entry in group["entries"]], summary=summary
+        )
         status_badges = "".join(
             f'<span class="status-pill status-{_status_css_class(status)}">'
             f"{html.escape(map_item_status_label(status, status == 'compliant'))} "

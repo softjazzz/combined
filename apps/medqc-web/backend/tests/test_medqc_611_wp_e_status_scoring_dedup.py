@@ -275,17 +275,20 @@ def test_finalizer_accepts_wp_c_dedup_linkage_keys_in_display_facts() -> None:
 
 
 def test_cross_rule_dedup_ct_mri_culture_critical_value_and_explicit_links() -> None:
-    # CT/MRI 同一次检查 06-01-01/04/05 -> 仅 06-01-04 扣一次 (3.0)
+    # R3-03 口径：CT/MRI 同一次检查中，06-01-01（医嘱与病程实质性矛盾）为独立缺陷扣 2.0，
+    # 06-01-04（结果未记录）为主责扣 3.0，06-01-05（阳性结果未分析）同事件免重扣 -> 总分 95.0
     ct_items = [
         _item("LX0609-06-01-01", "non_compliant", customer_display_facts={"event_key": "exam-001"}),
         _item("LX0609-06-01-04", "non_compliant", customer_display_facts={"event_key": "exam-001"}),
         _item("LX0609-06-01-05", "non_compliant", customer_display_facts={"event_key": "exam-001"}),
     ]
     ct_scored = score_result(ct_items, _standard())
-    assert ct_scored["score"] == 97.0
-    assert [d["rule_id"] for d in ct_scored["deductions"]] == ["LX0609-06-01-04"]
-    assert {s["rule_id"] for s in ct_scored["suppressed_deductions"]} == {
+    assert ct_scored["score"] == 95.0
+    assert [d["rule_id"] for d in ct_scored["deductions"]] == [
         "LX0609-06-01-01",
+        "LX0609-06-01-04",
+    ]
+    assert {s["rule_id"] for s in ct_scored["suppressed_deductions"]} == {
         "LX0609-06-01-05",
     }
     assert all(
@@ -331,7 +334,7 @@ def test_cross_rule_dedup_ct_mri_culture_critical_value_and_explicit_links() -> 
     assert [d["rule_id"] for d in cv_scored["deductions"]] == ["LX0609-06-04-02"]
     assert [s["rule_id"] for s in cv_scored["suppressed_deductions"]] == ["LX0609-06-04-01"]
 
-    # 显式 dedup_group_key + linked_primary_rule_id 联动防重
+    # 显式 dedup_group_key + linked_primary_rule_id + 可靠一致 event_key 联动防重（R3-03 要求可靠事件身份）
     explicit_std = _standard(
         items=[
             {"group_name": "通用", "rule_id": "LX0609-CUSTOM-A", "deduction": 4.0, "is_veto": False, "enabled": True},
@@ -343,13 +346,18 @@ def test_cross_rule_dedup_ct_mri_culture_critical_value_and_explicit_links() -> 
             _item(
                 "LX0609-CUSTOM-A",
                 "non_compliant",
-                customer_display_facts={"dedup_group_key": "grp-x", "is_deduction_counted": True},
+                customer_display_facts={
+                    "dedup_group_key": "grp-x",
+                    "event_key": "evt-custom-01",
+                    "is_deduction_counted": True,
+                },
             ),
             _item(
                 "LX0609-CUSTOM-B",
                 "non_compliant",
                 customer_display_facts={
                     "dedup_group_key": "grp-x",
+                    "event_key": "evt-custom-01",
                     "linked_primary_rule_id": "LX0609-CUSTOM-A",
                     "is_deduction_counted": False,
                 },
@@ -395,19 +403,31 @@ def test_independent_clinical_defects_are_never_wrongly_merged() -> None:
 
 
 def test_zero_denominator_never_outputs_100_percent_coverage_or_formal_grade() -> None:
-    # 情况 1: 0 条规则
-    empty_scored = score_result([], _standard())
-    assert empty_scored["evaluable_coverage"] == 0.0
-    assert empty_scored["evaluable_denominator"] == 0
-    assert empty_scored["grade_withheld"] is True
-    assert empty_scored["grade"] is None
-    assert empty_scored["grade_display"] == "暂未评级"
-    assert empty_scored["score_display"] == "暂计100分｜暂未评级"
-    assert "coverage_denominator_zero" in empty_scored["grade_withheld_reasons"]
+    # 情况 1: 0 条规则且标准无启用项 -> 分母为 0
+    empty_std_scored = score_result([], _standard(items=[]))
+    assert empty_std_scored["evaluable_coverage"] == 0.0
+    assert empty_std_scored["evaluable_denominator"] == 0
+    assert empty_std_scored["grade_withheld"] is True
+    assert empty_std_scored["grade"] is None
+    assert empty_std_scored["grade_display"] == "暂未评级"
+    assert empty_std_scored["score_display"] == "暂计100分｜暂未评级"
+    assert "coverage_denominator_zero" in empty_std_scored["grade_withheld_reasons"]
 
-    # 情况 2: 全部为 confirmed not_applicable -> 分母同样为 0
+    # 情况 1b: 标准有 11 条正式启用规则但返回 0 条 -> R3-04 分母为 11，覆盖率 0.0%，缺失 11 项
+    empty_with_std = score_result([], _standard())
+    assert empty_with_std["evaluable_denominator"] == 11
+    assert empty_with_std["evaluable_coverage"] == 0.0
+    assert empty_with_std["missing_result_count"] == 11
+    assert empty_with_std["grade_withheld"] is True
+    assert "missing_included_results" in empty_with_std["grade_withheld_reasons"]
+
+    # 情况 2: 全部正式纳入规则均为 confirmed not_applicable -> 分母同样为 0
     all_na = [_item(f"LX0609-NA-{idx:02d}", "not_applicable") for idx in range(10)]
-    na_scored = score_result(all_na, _standard())
+    na_scored = score_result(
+        all_na,
+        _standard(),
+        included_rule_ids=[it["rule_id"] for it in all_na],
+    )
     assert na_scored["evaluable_coverage"] == 0.0
     assert na_scored["evaluable_denominator"] == 0
     assert na_scored["grade_withheld"] is True
@@ -423,7 +443,11 @@ def test_coverage_exact_boundary_79_9_withheld_vs_80_0_graded() -> None:
         + [_item(f"LX0609-G-{i:04d}", "data_gap", reason_code="source_empty") for i in range(201)]
         + na_items
     )
-    scored_799 = score_result(items_799, _standard())
+    scored_799 = score_result(
+        items_799,
+        _standard(),
+        included_rule_ids=[it["rule_id"] for it in items_799],
+    )
     assert scored_799["evaluable_denominator"] == 1000
     assert scored_799["evaluable_coverage"] == pytest.approx(0.799, abs=1e-6)
     assert scored_799["grade_withheld"] is True
@@ -436,7 +460,11 @@ def test_coverage_exact_boundary_79_9_withheld_vs_80_0_graded() -> None:
         + [_item(f"LX0609-G-{i:04d}", "data_gap", reason_code="source_empty") for i in range(200)]
         + na_items
     )
-    scored_800 = score_result(items_800, _standard())
+    scored_800 = score_result(
+        items_800,
+        _standard(),
+        included_rule_ids=[it["rule_id"] for it in items_800],
+    )
     assert scored_800["evaluable_denominator"] == 1000
     assert scored_800["evaluable_coverage"] == pytest.approx(0.8, abs=1e-6)
     assert scored_800["grade_withheld"] is False
@@ -452,7 +480,11 @@ def test_low_coverage_42_9_and_20_data_gap_display_matches_contract() -> None:
         + [_item(f"LX0609-G-{i:02d}", "data_gap", reason_code="source_empty") for i in range(20)]
         + [_item(f"LX0609-NA-{i:02d}", "not_applicable") for i in range(17)]
     )
-    scored = score_result(items, _standard())
+    scored = score_result(
+        items,
+        _standard(),
+        included_rule_ids=[it["rule_id"] for it in items],
+    )
     assert scored["score"] == 100.0
     assert scored["grade"] is None
     assert scored["grade_withheld"] is True
@@ -492,7 +524,11 @@ def test_critical_veto_rule_not_evaluated_and_no_invented_critical_list() -> Non
     tech_items = [_item(f"LX0609-C-{i:02d}", "compliant") for i in range(49)] + [
         _item("LX0609-08-02-02", "technical_error", reason_code="model_invalid_output")
     ]
-    scored_tech = score_result(tech_items, no_veto_std)
+    scored_tech = score_result(
+        tech_items,
+        no_veto_std,
+        included_rule_ids=[it["rule_id"] for it in tech_items],
+    )
     assert scored_tech["evaluable_coverage"] == pytest.approx(0.98, abs=1e-6)
     assert scored_tech["grade_withheld"] is True
     assert scored_tech["grade"] is None
