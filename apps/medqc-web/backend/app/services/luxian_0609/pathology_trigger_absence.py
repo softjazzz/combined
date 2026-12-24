@@ -88,7 +88,47 @@ _EXPLICIT_DATE_RE = re.compile(
 )
 
 # 仅以材料仓对象弱引用 + snapshot_hash + binding 绑定核验结果，避免跨病例串用与内存泄漏。
+# (weakref(materials), snapshot_hash, binding)
 _VERIFIED_ABSENCE: dict[int, tuple[weakref.ref[Any], str, str]] = {}
+_CDM_AUTO_ANY_NARRATIVE_TABLES = (
+    "admission_record",
+    "first_course_record",
+    "discharge_record",
+    "daily_course_record",
+    "senior_course_record",
+)
+_CDM_AUTO_HEALTH_CHECK_TABLES = (
+    "admission_record",
+    "first_course_record",
+    "discharge_record",
+    "daily_course_record",
+    "senior_course_record",
+    "exam_item_report",
+    "consultation_record",
+    "transfer_in_record",
+    "transfer_out_record",
+    "rescue_record",
+    "stage_summary",
+)
+_CDM_AUTO_UNHEALTHY_SCOPE_STATUSES = frozenset(
+    {"table_missing", "columns_missing", "not_supplied", "unavailable", "error"}
+)
+_CDM_AUTO_ORDER_REQUIRED_COLUMNS = frozenset(
+    {"institute_id", "patient_id", "visit_id", "order_name", "order_type", "order_status"}
+)
+_CDM_AUTO_PATHOLOGY_CLUE_RE = re.compile(
+    r"(?:"
+    r"病理(?!反射|征|生理|性(?:杂音|骨折|黄疸|Q波|波|反射|征))|"
+    r"活检|病检|切片|免疫组化|\bIHC\b|冰冻|石蜡|细胞学|组织学|液基|\bTCT\b|涂片|"
+    r"穿刺(?:组织|标本|活检)|"
+    r"(?:钳取|夹取|切取|取材|取[^，,。；;]{0,12}组织)[^，,。；;]{0,12}(?:送检|送查|检查|待回)"
+    r")",
+    re.IGNORECASE,
+)
+_CDM_AUTO_PATHOLOGY_ORDER_RE = re.compile(
+    r"(?:病理|活检|切片|病检|细胞学|组织学|冰冻|免疫组化|\bIHC\b|石蜡|液基|\bTCT\b|涂片)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -554,6 +594,315 @@ def _validate_llm_payload(
     return seen_snippet_ids == set(snippets_by_id)
 
 
+def _cdm_auto_row_identity_matches(
+    expected_identity: tuple[str, str, str],
+    row: Mapping[str, Any],
+) -> bool:
+    for field, target in zip(("institute_id", "patient_id", "visit_id"), expected_identity):
+        raw = row.get(field)
+        if raw is not None and str(raw).strip() != target:
+            return False
+    return True
+
+
+def _cdm_auto_has_pathology_narrative_clue(text: str) -> bool:
+    """广义病理送检/活检/组织学/免疫组化线索扫描（仅用于阻止误排，不改变 06-02-02 实际判定取材口径）。"""
+    return bool(_CDM_AUTO_PATHOLOGY_CLUE_RE.search(text))
+
+
+def _assess_cdm_auto_pathology_common(
+    snapshot: Luxian0609EvidenceSnapshot,
+    materials: Luxian0609EvidenceMaterialStore,
+    *,
+    require_empty_master: bool,
+) -> tuple[bool, str]:
+    """cdm-auto-v1 下的纯确定性病理缺席/已取消覆盖核验（零模型调用，严守 06-02-02 院方取材口径）。
+
+    核心安全底线：
+    - 覆盖未知（``coverage="unknown"``）、空表未证实（``status="empty_unconfirmed"``）、
+      ``can_judge_clinical_absence=False`` 或 ``publication.status != "metadata_available"`` 时，
+      一律保守保留 ``data_gap``，绝不以无关医嘱、空表和关键词未命中推定未发生病理。
+    - 全部 10 张围术期核心表（含 ``anesthesia_record``、``surgery_safecheck_record``）均必须已证明完整空覆盖，
+      任一缺表/缺列/部分覆盖/非空/未证实均阻断病理缺席（无法排除术中送检）。
+    - 阻止误排的冲突线索扫描覆盖全部非首页冻结表的全部临床文本栏目（含 ``treatment_course``、
+      ``record_content``、检查报告字段等），同时检查病理线索与本次手术线索；该扫描仅用于阻止误排，
+      不改变 06-02-02 正式取材合规判定仅采信 ``surgery_record + daily_course_record`` 的院方口径。
+    """
+    from .. import case_material_snapshot as material
+    from ..automatic_material_scope import PROTOCOL as CDM_AUTO_PROTOCOL
+    from ..material_review import _SAMPLE_SURGERY_SOURCES, _identifiable_rows
+    from .evidence_material import EvidenceMaterialTruncated, EvidenceMaterialUnavailable
+    from .evidence_snapshot import SourceCompleteness, build_luxian_0609_visit_ref
+    from .perioperative_trigger_absence import (
+        _CDM_AUTO_NON_LOCAL_ANESTHESIA_ORDER_RE,
+        _CDM_AUTO_OPTIONAL_SURVEILLANCE_TABLES,
+        _cdm_auto_absence_scope_proven,
+        _cdm_auto_available_scope_proven,
+        _cdm_auto_has_perioperative_narrative_clue,
+        _cdm_auto_primary_or_daily_manifest_has_blocker,
+        _cdm_auto_publication_verified,
+        _iter_cdm_auto_clinical_text_fields,
+    )
+    from .positive_evidence_admission import (
+        document_content_integrity_issue,
+        document_validity_issue,
+        row_has_substantive_clinical_fields,
+    )
+    from .source_manifest import QueryStatus
+    from .surgery_procedure_catalog import classify_surgery_procedure, is_non_surgical_procedure_order
+
+    state = material.current()
+    if not isinstance(state, Mapping):
+        return False, ""
+    automatic = state.get("automatic_material")
+    if not isinstance(automatic, Mapping) or automatic.get("protocol") != CDM_AUTO_PROTOCOL:
+        return False, ""
+    binding = str(state.get("binding") or "")
+    sources = automatic.get("sources")
+    tables = state.get("tables")
+    columns = state.get("columns")
+    read_contract = state.get("read_contract")
+    if (
+        not isinstance(sources, Mapping)
+        or not isinstance(tables, Mapping)
+        or not isinstance(columns, Mapping)
+        or not isinstance(read_contract, Mapping)
+        or read_contract.get("read_only") is not True
+    ):
+        return False, binding
+    source_report = read_contract.get("source_report")
+    if isinstance(source_report, Mapping) and (
+        source_report.get("read_only") is not True
+        or source_report.get("account_read_only") is not True
+    ):
+        return False, binding
+    if not _cdm_auto_publication_verified(automatic):
+        return False, binding
+    if _cdm_auto_primary_or_daily_manifest_has_blocker(
+        state, materials, (*_SAMPLE_SURGERY_SOURCES, "daily_course_record")
+    ):
+        return False, binding
+
+    identity = state.get("identity")
+    if not isinstance(identity, (list, tuple)) or len(identity) != 3:
+        return False, binding
+    expected_identity = (str(identity[0]), str(identity[1]), str(identity[2]))
+    if (
+        build_luxian_0609_visit_ref(
+            institute_id=expected_identity[0],
+            patient_id=expected_identity[1],
+            visit_id=expected_identity[2],
+        )
+        != snapshot.visit_ref
+    ):
+        return False, binding
+
+    if materials.snapshot_hash != snapshot.snapshot_hash:
+        return False, binding
+    obs_by_key = {obs.source_key: obs for obs in snapshot.observations}
+
+    # 1. 病理主表与报告表必须已证明完整覆盖（报告表恒须空；主表在常规缺席路径须空，在全取消路径须可用且完整覆盖）。
+    for key in _PATHOLOGY_TABLE_KEYS:
+        scope = sources.get(key)
+        cols = columns.get(key) or ()
+        rows = tables.get(key)
+        obs = obs_by_key.get(key)
+        if "pathology_id" not in cols or not isinstance(rows, (list, tuple)) or obs is None:
+            return False, binding
+        if key == "pathology_exam_master" and not require_empty_master:
+            if (
+                not _cdm_auto_available_scope_proven(scope)
+                or not rows
+                or obs.query_state is not QueryStatus.AVAILABLE
+                or obs.completeness is not SourceCompleteness.COMPLETE
+                or obs.record_count != len(rows)
+            ):
+                return False, binding
+        else:
+            if (
+                not _cdm_auto_absence_scope_proven(scope)
+                or len(rows) != 0
+                or obs.query_state is not QueryStatus.EMPTY
+                or obs.completeness is not SourceCompleteness.COMPLETE
+            ):
+                return False, binding
+
+    # 可选标本表如存在记录或非已证明完整空覆盖则硬阻断（该表不在固定必选清单中，未声明时不强求存在）。
+    specimen_rows = tables.get("pathology_exam_specimen")
+    if specimen_rows:
+        return False, binding
+    specimen_scope = sources.get("pathology_exam_specimen")
+    if isinstance(specimen_scope, Mapping) and not _cdm_auto_absence_scope_proven(specimen_scope):
+        return False, binding
+
+    # 2. 全部 10 张围术期/麻醉表必须已证明完整空覆盖（任一缺表如缺麻醉/缺核查表均不得排除术中送检）。
+    for periop_tbl in _SAMPLE_SURGERY_SOURCES:
+        p_scope = sources.get(periop_tbl)
+        p_cols = columns.get(periop_tbl)
+        p_rows = tables.get(periop_tbl)
+        if (
+            not _cdm_auto_absence_scope_proven(p_scope)
+            or not p_cols
+            or not isinstance(p_rows, (list, tuple))
+            or len(p_rows) != 0
+        ):
+            return False, binding
+        p_obs = obs_by_key.get(periop_tbl)
+        if p_obs is not None and (
+            p_obs.query_state is not QueryStatus.EMPTY
+            or p_obs.completeness is not SourceCompleteness.COMPLETE
+        ):
+            return False, binding
+
+    for surv_tbl in _CDM_AUTO_OPTIONAL_SURVEILLANCE_TABLES:
+        if tables.get(surv_tbl):
+            return False, binding
+        surv_scope = sources.get(surv_tbl)
+        if isinstance(surv_scope, Mapping) and not _cdm_auto_absence_scope_proven(surv_scope):
+            return False, binding
+
+    # 3. inpat_nondrug_order 必须具备完整覆盖证明、逐条可识别且无任何有效病理或外科手术医嘱。
+    order_scope = sources.get("inpat_nondrug_order")
+    order_cols = set(columns.get("inpat_nondrug_order") or ())
+    raw_orders = tables.get("inpat_nondrug_order")
+    order_obs = obs_by_key.get("inpat_nondrug_order")
+    if (
+        not _cdm_auto_available_scope_proven(order_scope)
+        or not _CDM_AUTO_ORDER_REQUIRED_COLUMNS.issubset(order_cols)
+        or not isinstance(raw_orders, (list, tuple))
+        or not raw_orders
+        or order_obs is None
+        or order_obs.query_state is not QueryStatus.AVAILABLE
+        or order_obs.completeness is not SourceCompleteness.COMPLETE
+        or order_obs.record_count != len(raw_orders)
+        or not materials.has_source("inpat_nondrug_order")
+    ):
+        return False, binding
+    try:
+        mat_orders = tuple(materials.rows("inpat_nondrug_order"))
+        order_doc_rows = materials.document_rows("inpat_nondrug_order", snapshot=snapshot)
+    except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable, ValueError):
+        return False, binding
+    if len(mat_orders) != len(raw_orders) or len(order_doc_rows) != len(raw_orders):
+        return False, binding
+    if not _identifiable_rows("inpat_nondrug_order", mat_orders):
+        return False, binding
+
+    has_effective_order = False
+    for _doc_ref, order in order_doc_rows:
+        if not isinstance(order, Mapping) or not _cdm_auto_row_identity_matches(expected_identity, order):
+            return False, binding
+        if _severity_order_state(order) != "effective":
+            continue
+        order_type = _clean_text(order.get("order_type"))
+        order_name = _clean_text(order.get("order_name"))
+        order_content = _clean_text(order.get("record_content"))
+        if order_type == "手术" and not is_non_surgical_procedure_order(order):
+            return False, binding
+        if _CDM_AUTO_NON_LOCAL_ANESTHESIA_ORDER_RE.search(order_name):
+            return False, binding
+        catalog = classify_surgery_procedure(name=order_name)
+        if catalog is not None and catalog.is_surgery:
+            return False, binding
+        if order_type not in _EXCLUDED_NON_PATHOLOGY_ORDER_TYPES and (
+            _CDM_AUTO_PATHOLOGY_ORDER_RE.search(order_name)
+            or (order_content and _CDM_AUTO_PATHOLOGY_ORDER_RE.search(order_content))
+        ):
+            return False, binding
+        has_effective_order = True
+    if not has_effective_order:
+        return False, binding
+
+    # 4. 临床文书/检查表健康无截断，至少一份主文书具备有效正文；扫描全部非首页冻结表的全部文本栏目。
+    for health_tbl in _CDM_AUTO_HEALTH_CHECK_TABLES:
+        h_scope = sources.get(health_tbl)
+        if isinstance(h_scope, Mapping) and (
+            h_scope.get("status") in _CDM_AUTO_UNHEALTHY_SCOPE_STATUSES
+            or h_scope.get("coverage") == "partial"
+        ):
+            return False, binding
+        h_obs = obs_by_key.get(health_tbl)
+        if h_obs is not None and (
+            h_obs.query_state in {QueryStatus.ERROR, QueryStatus.UNAVAILABLE}
+            or h_obs.completeness is SourceCompleteness.TRUNCATED
+        ):
+            return False, binding
+
+    dis_rows = tables.get("discharge_record") or ()
+    if dis_rows:
+        dis_cols = set(columns.get("discharge_record") or ())
+        if not dis_cols.intersection({"record_content", "treatment_course"}):
+            return False, binding
+
+    has_substantive_narrative = False
+    for narr_tbl in _CDM_AUTO_ANY_NARRATIVE_TABLES:
+        narr_scope = sources.get(narr_tbl)
+        if not isinstance(narr_scope, Mapping) or narr_scope.get("status") not in {"available", "body_empty"}:
+            continue
+        for row in tables.get(narr_tbl) or ():
+            if not isinstance(row, Mapping):
+                continue
+            if not _cdm_auto_row_identity_matches(expected_identity, row):
+                return False, binding
+            if document_validity_issue(row):
+                continue
+            if document_content_integrity_issue(row, texts=(row.get("treatment_course"),)):
+                return False, binding
+            if row_has_substantive_clinical_fields(row, ("record_content", "treatment_course")):
+                has_substantive_narrative = True
+    if not has_substantive_narrative:
+        return False, binding
+
+    for table_name, rows in tables.items():
+        if str(table_name).startswith("mr") or table_name in {"inpat_nondrug_order", "pathology_exam_master"}:
+            continue
+        tbl_scope = sources.get(table_name)
+        if isinstance(tbl_scope, Mapping) and (
+            tbl_scope.get("coverage") == "partial"
+            or tbl_scope.get("status") in {"unavailable", "error"}
+        ):
+            return False, binding
+        for row in rows or ():
+            if not isinstance(row, Mapping):
+                continue
+            if not _cdm_auto_row_identity_matches(expected_identity, row):
+                return False, binding
+            if document_validity_issue(row):
+                continue
+            if document_content_integrity_issue(row, texts=(row.get("treatment_course"),)):
+                return False, binding
+            for field_name, body in _iter_cdm_auto_clinical_text_fields(row):
+                if _cdm_auto_has_pathology_narrative_clue(body):
+                    return False, binding
+                if _cdm_auto_has_perioperative_narrative_clue(body, field_name=field_name):
+                    return False, binding
+
+    return True, binding
+
+
+def _assess_cdm_auto_pathology_absence(
+    snapshot: Luxian0609EvidenceSnapshot,
+    materials: Luxian0609EvidenceMaterialStore,
+) -> tuple[bool, str]:
+    return _assess_cdm_auto_pathology_common(
+        snapshot, materials, require_empty_master=True
+    )
+
+
+def is_verified_cdm_auto_cancelled_pathology_coverage(
+    *,
+    snapshot: Luxian0609EvidenceSnapshot | None,
+    materials: Luxian0609EvidenceMaterialStore | None,
+) -> bool:
+    """仅当 cdm-auto-v1 具备完整覆盖证明（非 coverage=unknown / empty_unconfirmed）时，认可全取消病理主表。"""
+    if snapshot is None or materials is None:
+        return False
+    confirmed, _binding = _assess_cdm_auto_pathology_common(
+        snapshot, materials, require_empty_master=False
+    )
+    return confirmed
+
+
 def record_verified_pathology_absence(
     *,
     materials: Luxian0609EvidenceMaterialStore | None,
@@ -564,7 +913,11 @@ def record_verified_pathology_absence(
     if materials is None or not snapshot_hash or not binding:
         return
     key = id(materials)
-    _VERIFIED_ABSENCE[key] = (weakref.ref(materials), snapshot_hash, binding)
+    _VERIFIED_ABSENCE[key] = (
+        weakref.ref(materials),
+        snapshot_hash,
+        binding,
+    )
     weakref.finalize(materials, _VERIFIED_ABSENCE.pop, key, None)
 
 
@@ -573,9 +926,15 @@ def is_verified_pathology_absence(
     snapshot: Luxian0609EvidenceSnapshot | None,
     materials: Luxian0609EvidenceMaterialStore | None,
 ) -> bool:
-    """同步护栏查询：仅在快照、材料对象身份、副本绑定与空病理表前提均一致时放行。"""
+    """同步护栏查询：仅在快照、材料对象身份、绑定与空病理表前提均一致时放行。"""
     from .. import case_material_snapshot as material
-    from ..material_review import submitted_sample_has_sources
+    from ..automatic_material_scope import PROTOCOL as CDM_AUTO_PROTOCOL
+    from ..material_review import _SAMPLE_SURGERY_SOURCES, submitted_sample_has_sources
+    from .perioperative_trigger_absence import (
+        _cdm_auto_absence_scope_proven,
+        _cdm_auto_primary_or_daily_manifest_has_blocker,
+        _cdm_auto_publication_verified,
+    )
 
     if snapshot is None or materials is None:
         return False
@@ -587,10 +946,38 @@ def is_verified_pathology_absence(
     mat_ref, recorded_hash, recorded_binding = entry
     if mat_ref() is not materials or recorded_hash != snapshot.snapshot_hash:
         return False
-    if not submitted_sample_has_sources(*_PATHOLOGY_TABLE_KEYS):
-        return False
     state = material.current()
     if not state or str(state.get("binding") or "") != recorded_binding:
+        return False
+    automatic = state.get("automatic_material")
+    if isinstance(automatic, Mapping) and automatic.get("protocol") == CDM_AUTO_PROTOCOL:
+        if not _cdm_auto_publication_verified(automatic):
+            return False
+        if _cdm_auto_primary_or_daily_manifest_has_blocker(
+            state, materials, (*_SAMPLE_SURGERY_SOURCES, "daily_course_record")
+        ):
+            return False
+        sources = automatic.get("sources")
+        tables = state.get("tables")
+        columns = state.get("columns")
+        if not isinstance(sources, Mapping) or not isinstance(tables, Mapping) or not isinstance(columns, Mapping):
+            return False
+        if not all(
+            _cdm_auto_absence_scope_proven(sources.get(key))
+            and "pathology_id" in (columns.get(key) or ())
+            and isinstance(tables.get(key), (list, tuple))
+            and len(tables.get(key) or ()) == 0
+            for key in _PATHOLOGY_TABLE_KEYS
+        ):
+            return False
+        return all(
+            _cdm_auto_absence_scope_proven(sources.get(tbl))
+            and bool(columns.get(tbl))
+            and isinstance(tables.get(tbl), (list, tuple))
+            and len(tables.get(tbl) or ()) == 0
+            for tbl in _SAMPLE_SURGERY_SOURCES
+        )
+    if not submitted_sample_has_sources(*_PATHOLOGY_TABLE_KEYS):
         return False
     return not any(
         state["tables"].get(key) or "pathology_id" not in (state["columns"].get(key) or ())
@@ -605,6 +992,29 @@ async def resolve_sample_without_pathology_trigger(
     llm_client: Any,
 ) -> PathologyTriggerAbsenceResolution:
     """空病理表样本的触发缺席解析：先走结构化快路径（0 调用），有候选线索时再走兜底 LLM + 硬边界。"""
+    from .. import case_material_snapshot as material
+    from ..automatic_material_scope import PROTOCOL as CDM_AUTO_PROTOCOL
+    from ..material_review import material_review_active
+
+    state = material.current()
+    if (
+        material_review_active()
+        and snapshot is not None
+        and materials is not None
+        and isinstance(state, Mapping)
+        and isinstance(state.get("automatic_material"), Mapping)
+        and state["automatic_material"].get("protocol") == CDM_AUTO_PROTOCOL
+    ):
+        confirmed, binding = _assess_cdm_auto_pathology_absence(snapshot, materials)
+        if confirmed:
+            record_verified_pathology_absence(
+                materials=materials,
+                snapshot_hash=snapshot.snapshot_hash,
+                binding=binding,
+            )
+            return PathologyTriggerAbsenceResolution(confirmed_absent=True)
+        return PathologyTriggerAbsenceResolution(confirmed_absent=False)
+
     candidates = assess_sample_pathology_trigger_candidates()
     if candidates.hard_blocked:
         return PathologyTriggerAbsenceResolution(confirmed_absent=False)
