@@ -204,10 +204,11 @@ def test_opinion_and_diagnosis_provenance(case):
     case.documents.append(doc("daily_course_record", 5, "患者要求出院，待上级查房。"))
     result = prepare(case).render()
     detail = result["verification"]
-    assert detail["late_diagnosis"] and len(detail["diagnoses"]) == 2
-    assert detail["diagnoses"][1]["differs"] and detail["diagnoses"][1]["text"] == "合成丙"
+    # SIMPLIFY-01 B2：截点后晚录入院诊断（2026-02-07 > 2026-02-06）保留 late_diagnosis 提示，但不再混入候选对照表。
+    assert detail["late_diagnosis"] and len(detail["diagnoses"]) == 1
+    assert not any(d["text"] == "合成丙" for d in detail["diagnoses"])
     assert values(result)["admission_dx"] == "合成候选"
-    assert not next(f for f in result["fields"] if f["key"] == "admission_dx")["locked"]
+    assert next(f for f in result["fields"] if f["key"] == "admission_dx")["locked"]
     assert len(detail["opinions"]) == 2 and detail["opinions"][0]["timing"] == "late"
     assert "不应展示" not in str(result)
     assert not any(o.get("suggested") for o in detail["opinions"])
@@ -1532,10 +1533,10 @@ def test_p1_discharge_anemia_hb_consistency_and_transfer_mr_surgery_events(case)
     })
     assert ok == []
 
-    # 2. 补录转科文书须有明确临床转科时间方可归日入事件卡 + mr_surgery 有创操作入事件卡、无创呼吸机仅作参考材料
+    # 2. 补录转科文书须有显式结构化转科字段或“转科/转出时间：”抬头方可归日入事件卡 + mr_surgery 有创/无创区分
     case.documents.extend([
         dict(
-            doc("transfer_out_record", 4, "于2026年02月04日 10:00因病情需要转出至呼吸科继续治疗。"),
+            doc("transfer_out_record", 4, "转出时间：2026年02月04日 10:00。因病情需要转出至呼吸科继续治疗。"),
             record_time_source="source_submit_time",
         ),
         dict(

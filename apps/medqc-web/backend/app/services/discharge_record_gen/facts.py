@@ -29,10 +29,6 @@ _TRANSFER_EVENT_DATETIME_PAT = (
 _TRANSFER_LABEL_TIME_RE = re.compile(
     rf"转(?:入|出|科)(?:日期|时间)\s*[:：]\s*(?P<dt>{_TRANSFER_EVENT_DATETIME_PAT})"
 )
-_TRANSFER_NARRATIVE_TIME_RE = re.compile(
-    rf"(?:(?:于|在)\s*)?(?P<dt>{_TRANSFER_EVENT_DATETIME_PAT})\s*"
-    rf"(?:(?!入院|入住|出院)[^，,。；;\n]){{0,24}}转(?:入|出|至|往|科)"
-)
 EVENT_PATTERNS = {
     "手术": re.compile(
         r"手术|术式|术后|术中|切除术|成形术|固定术|植入术|修补术|重建术|置换术|"
@@ -260,39 +256,44 @@ def _parse_cn_datetime_expr(expr: str):
     return stamp(iso)
 
 
+def _clock_in_bounds(candidate, *, lower_date: date | None, upper_bound: datetime) -> bool:
+    """统一校验候选日期/时刻是否落在本次住院区间 [lower_date, upper_bound] 内（区分 date 与 datetime）。"""
+    if candidate is None:
+        return False
+    if isinstance(candidate, datetime):
+        if candidate > upper_bound:
+            return False
+        cand_date = candidate.date()
+    else:
+        if candidate > upper_bound.date():
+            return False
+        cand_date = candidate
+    if lower_date and cand_date < lower_date:
+        return False
+    return True
+
+
 def _extract_transfer_event_clock(content: str, *, admitted, upper_bound: datetime):
-    """从转入/转出文书正文提取落在本次住院区间内的明确临床转科事件时间（排除既往史）。"""
+    """仅从转入/转出文书显式抬头标签（如“转科时间：...”）提取落在本次住院区间内的转科时间，不做自由正文叙事猜测。"""
     if not content:
         return None
     lower_date = instant(admitted).date() if admitted else None
-
-    def _in_bounds(candidate) -> bool:
-        if candidate is None:
-            return False
-        cand_clock = instant(candidate)
-        if cand_clock > upper_bound:
-            return False
-        if lower_date and cand_clock.date() < lower_date:
-            return False
-        return True
-
     window_text = content[:4000]
-    for pattern in (_TRANSFER_LABEL_TIME_RE, _TRANSFER_NARRATIVE_TIME_RE):
-        for match in pattern.finditer(window_text):
-            clause_start = max(
-                window_text.rfind(sep, 0, match.start()) for sep in ("。", "；", "\n", "，", ",")
-            ) + 1
-            clause = window_text[clause_start:match.end()]
-            if _HISTORY.search(clause):
-                continue
-            parsed = _parse_cn_datetime_expr(match.group("dt") or "")
-            if _in_bounds(parsed):
-                return parsed
+    for match in _TRANSFER_LABEL_TIME_RE.finditer(window_text):
+        clause_start = max(
+            window_text.rfind(sep, 0, match.start()) for sep in ("。", "；", "\n", "，", ",")
+        ) + 1
+        clause = window_text[clause_start:match.end()]
+        if _HISTORY.search(clause):
+            continue
+        parsed = _parse_cn_datetime_expr(match.group("dt") or "")
+        if _clock_in_bounds(parsed, lower_date=lower_date, upper_bound=upper_bound):
+            return parsed
     return None
 
 
 def _resolve_transfer_event_time(raw, content: str, *, admitted, cutoff: datetime, submit_when):
-    """转入/转出文书优先取真实业务转科发生时间，避免补录提交时间把事件错锚到数日之后。"""
+    """转入/转出文书优先取结构化业务转科时间，其次取显式抬头标签时间，严禁从自由叙事猜测或借用补录提交时间。"""
     upper_bound = cutoff
     if submit_when is not None:
         sub_clock = instant(submit_when, end=True)
@@ -300,19 +301,9 @@ def _resolve_transfer_event_time(raw, content: str, *, admitted, cutoff: datetim
             upper_bound = sub_clock
     lower_date = instant(admitted).date() if admitted else None
 
-    def _in_bounds(candidate) -> bool:
-        if candidate is None:
-            return False
-        cand_clock = instant(candidate)
-        if cand_clock > upper_bound:
-            return False
-        if lower_date and cand_clock.date() < lower_date:
-            return False
-        return True
-
     for key in ("transfer_datetime", "transfer_time", "transfer_date"):
         parsed = stamp(raw.get(key))
-        if _in_bounds(parsed):
+        if _clock_in_bounds(parsed, lower_date=lower_date, upper_bound=upper_bound):
             return parsed
 
     return _extract_transfer_event_clock(content, admitted=admitted, upper_bound=upper_bound)

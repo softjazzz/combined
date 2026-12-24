@@ -385,11 +385,6 @@ def _build_advice_candidate_units(
                 _cleanup_redacted_advice_variant(masked.replace(_REDACTED_STAFF_TOKEN, "")),
                 _cleanup_redacted_advice_variant(_REDACTED_STAFF_WITH_TITLE_RE.sub("", masked)),
             ]
-            if _REDACTED_STAFF_CLINIC_RE.search(masked) and re.search(r"复查|复诊|随访|随诊", masked):
-                for replacement in ("门诊复查", "门诊复诊", "门诊随访"):
-                    variants.append(
-                        _cleanup_redacted_advice_variant(_REDACTED_STAFF_CLINIC_RE.sub(replacement, masked))
-                    )
             for v_clean in variants:
                 v_norm = _normalize_advice_text(v_clean)
                 if v_norm and not _ADVICE_FRAGMENT_STRIP_RE.fullmatch(v_norm) and v_norm not in seen_norms:
