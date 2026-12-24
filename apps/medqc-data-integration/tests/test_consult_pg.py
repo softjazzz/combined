@@ -1,17 +1,32 @@
 """仅隔离 PG16，使用真正的出院发布、Clinical 源、Raw、CDM 及回执。"""
-import json
+from contextlib import closing
+from dataclasses import replace
 from datetime import date
+import json
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from test_delivery_postgres import databases, synthetic_pg  # noqa: F401
+from test_delivery_postgres import ROOT, databases, synthetic_pg  # noqa: F401
 from test_phase1_postgres import DAY, prepare, read, row, send, write
 
-from medqc_ingest.clinical_consult import NAME, SPEC, VisitIndexPolicy, collect
+from medqc_ingest import cli as root_cli
+from medqc_ingest import clinical_consult as cc
+from medqc_ingest.clinical_consult import (
+    NAME,
+    REV,
+    SPEC,
+    VisitIndexPolicy,
+    collect,
+    discover_discharge_proof,
+)
+from medqc_ingest.config import PostgresSettings
 from medqc_ingest.domain import IngestError
 
 HOST = ("HOST", "001", "002")
 NATIVE = ("SITE", "001", "002")
 POLICY = VisitIndexPolicy("HOST", "SITE", DAY, "isolated", "pg16")
+APPROVAL = "SYNC-CONSULT-PG16-01"
 
 
 @pytest.fixture
@@ -26,21 +41,19 @@ def setup(databases):  # noqa: F811
     institute_id text,patient_id text,visit_id text,native_institute_id text,
     native_patient_id text,native_visit_id text,PRIMARY KEY(institute_id,patient_id,visit_id),
     UNIQUE(native_institute_id,native_patient_id,native_visit_id))""")
-    write(i, "INSERT INTO sync_ops.source_interface(interface_name,procedure_name,"
-          "argument_count,key_fields,publish_target) VALUES(%s,%s,1,%s,%s)",
-          (NAME, NAME, json.dumps(SPEC.key_fields), SPEC.publish_target))
+    # 不再手工 INSERT sync_ops.source_interface：直接验证 migrations/011_clinical_consult_interface.sql 生效
     write(s, """CREATE SCHEMA cache;
     CREATE TABLE cache.clinical_patient_visit_cache_data(institute_id text,patient_id text,visit_id text);
     CREATE TABLE public.consultation_record(institute_id text, patient_id text, visit_id text,
     document_id text,visit_type text,record_content text,record_time timestamptz,
     last_modifier text,last_modifier_id text,last_modified_time timestamptz,update_time timestamptz,
     is_deleted bit(1),record_status text,document_status text,PRIMARY KEY(institute_id,document_id))""")
-    item = row(discharge,institute_id="HOST",patient_id="001",visit_id="002",document_id="D",
-               discharge_date=DAY,record_content="出院")
-    batch, published = send(settings,discharge,[item])
-    op = read(c,"SELECT operation_id::text FROM sync_delivery.operation WHERE interface_name=%s",
+    item = row(discharge, institute_id="HOST", patient_id="001", visit_id="002", document_id="D",
+               discharge_date=DAY, record_content="出院")
+    batch, published = send(settings, discharge, [item])
+    op = read(c, "SELECT operation_id::text FROM sync_delivery.operation WHERE interface_name=%s",
               (discharge.name,))[0][0]
-    proof=dict(batch=batch.batch_id,operation=op,selected=published.selected,written=published.written)
+    proof = dict(batch=batch.batch_id, operation=op, selected=published.selected, written=published.written)
     return settings, web, proof, discharge
 
 
@@ -48,111 +61,125 @@ def add(source, doc="N1", body="会诊申请\n  原文", deleted="0", status=Non
     write(source, """INSERT INTO public.consultation_record VALUES
     ('SITE','001','002',%s,'I',%s,'2025-12-14 21:00+00','甲','01',
      '2025-12-14 20:00+00','2025-12-14 21:00+00',%s,%s,NULL)""",
-          (doc,body,deleted,status))
+          (doc, body, deleted, status))
 
 
-def run(setup):
-    return collect(setup[0],POLICY,date.fromisoformat(DAY),setup[2],enabled=True)
+def run(setup, *, execute=True, approval_ref=APPROVAL, index_source=None):
+    return collect(
+        setup[0],
+        POLICY,
+        date.fromisoformat(DAY),
+        setup[2],
+        enabled=True,
+        execute=execute,
+        approval_ref=approval_ref,
+        index_source=index_source,
+    )
 
 
 def index(s):
-    write(s,"INSERT INTO cache.clinical_patient_visit_cache_data VALUES(%s,%s,%s)",NATIVE)
+    write(s, "INSERT INTO cache.clinical_patient_visit_cache_data VALUES(%s,%s,%s)", NATIVE)
 
 
 def bind(c, native=NATIVE):
-    write(c,"INSERT INTO sync_material.daily_dual_binding VALUES(%s,%s,%s,%s,%s,%s)",HOST+native)
+    write(c, "INSERT INTO sync_material.daily_dual_binding VALUES(%s,%s,%s,%s,%s,%s)", HOST + native)
 
 
-@pytest.mark.parametrize("existing",[False,True])
-def test_no_daily(setup,existing):
-    (i,c,s), _, proof, _ = setup
-    with pytest.raises(IngestError,match="consult_disabled"):
-        collect(setup[0],POLICY,date.fromisoformat(DAY),proof)
+@pytest.mark.parametrize("existing", [False, True])
+def test_no_daily(setup, existing):
+    (i, c, s), _, proof, _ = setup
+    with pytest.raises(IngestError, match="consult_disabled"):
+        collect(setup[0], POLICY, date.fromisoformat(DAY), proof)
     if existing:
         bind(c)
     else:
         index(s)
     add(s)
-    add(s,"N2","独立第二篇")
-    assert run(setup)=={"inserted":2}
-    assert run(setup)=={"unchanged":2}
-    assert read(c,"SELECT * FROM sync_material.daily_dual_binding")==[HOST+NATIVE]
-    assert read(c,"SELECT document_id,record_content,record_time::text FROM cdm.consultation_record ORDER BY 1")==[
-        ("N1","会诊申请\n  原文","2025-12-15 05:00:00"),("N2","独立第二篇","2025-12-15 05:00:00")]
-    assert read(i,"SELECT payload->>'is_deleted',payload->>'institute_id' FROM cache_raw.source_record WHERE interface_name=%s",(NAME,))==[("0","SITE")]*2
-    assert read(c,"SELECT count(*) FROM sync_delivery.receipt WHERE interface_name=%s",(NAME,))==[(2,)]
-    assert read(i,"SELECT count(*) FROM sync_delivery.pending WHERE interface_name=%s AND desired>acknowledged",(NAME,))==[(0,)]
+    add(s, "N2", "独立第二篇")
+    assert run(setup) == {"inserted": 2}
+    assert run(setup) == {"unchanged": 2}
+    assert read(c, "SELECT * FROM sync_material.daily_dual_binding") == [HOST + NATIVE]
+    assert read(c, "SELECT document_id,record_content,record_time::text FROM cdm.consultation_record ORDER BY 1") == [
+        ("N1", "会诊申请\n  原文", "2025-12-15 05:00:00"),
+        ("N2", "独立第二篇", "2025-12-15 05:00:00"),
+    ]
+    assert read(i, "SELECT payload->>'is_deleted',payload->>'institute_id' FROM cache_raw.source_record WHERE interface_name=%s", (NAME,)) == [("0", "SITE")] * 2
+    assert read(c, "SELECT count(*) FROM sync_delivery.receipt WHERE interface_name=%s", (NAME,)) == [(2,)]
+    assert read(i, "SELECT count(*) FROM sync_delivery.pending WHERE interface_name=%s AND desired>acknowledged", (NAME,)) == [(0,)]
 
 
-@pytest.mark.parametrize("mode",["missing","conflict","reverse_conflict","wrong_target","wrong_institute"])
-def test_identity(setup,mode):
-    (i,c,s),_,proof,_=setup
+@pytest.mark.parametrize("mode", ["missing", "conflict", "reverse_conflict", "wrong_target", "wrong_institute"])
+def test_identity(setup, mode):
+    (i, c, s), _, proof, _ = setup
     add(s)
-    if mode not in {"missing","wrong_institute"}:
+    if mode not in {"missing", "wrong_institute"}:
         index(s)
-    if mode=="conflict":
-        bind(c,("SITE","999","002"))
-    elif mode=="reverse_conflict":
-        write(c,"INSERT INTO sync_material.daily_dual_binding VALUES(%s,%s,%s,%s,%s,%s)",
-              ("HOST","888","002")+NATIVE)
-    if mode=="wrong_target":
-        write(c,"UPDATE cdm.discharge_record SET patient_id='X'")
-        assert run(setup)=={}
-    elif mode=="wrong_institute":
-        other = VisitIndexPolicy("OTHER","SITE",DAY,"isolated","pg16")
-        assert collect(setup[0],other,date.fromisoformat(DAY),proof,enabled=True)=={"institution_mismatch":1}
+    if mode == "conflict":
+        bind(c, ("SITE", "999", "002"))
+    elif mode == "reverse_conflict":
+        write(c, "INSERT INTO sync_material.daily_dual_binding VALUES(%s,%s,%s,%s,%s,%s)",
+              ("HOST", "888", "002") + NATIVE)
+    if mode == "wrong_target":
+        write(c, "UPDATE cdm.discharge_record SET patient_id='X'")
+        assert run(setup) == {}
+    elif mode == "wrong_institute":
+        other = VisitIndexPolicy("OTHER", "SITE", DAY, "isolated", "pg16")
+        assert collect(setup[0], other, date.fromisoformat(DAY), proof, enabled=True, execute=True, approval_ref=APPROVAL) == {"institution_mismatch": 1}
     else:
-        assert run(setup)=={"binding_review":1}
-    assert not read(i,"SELECT 1 FROM cache_raw.source_record WHERE interface_name=%s",(NAME,))
-    assert not read(c,"SELECT 1 FROM cdm.consultation_record")
+        assert run(setup) == {"binding_review": 1}
+    assert not read(i, "SELECT 1 FROM cache_raw.source_record WHERE interface_name=%s", (NAME,))
+    assert not read(c, "SELECT 1 FROM cdm.consultation_record")
 
 
-def test_default_disabled_and_formal_rejected(setup):
+def test_default_disabled_and_formal_isolated_endpoint_rejected(setup):
     _, _, proof, _ = setup
     with pytest.raises(IngestError, match="consult_disabled"):
         collect(setup[0], POLICY, date.fromisoformat(DAY), proof)
+    # 隔离库端点不能冒充 formal 模式
     formal = VisitIndexPolicy("HOST", "SITE", DAY, "formal", "pg16")
-    with pytest.raises(IngestError, match="consult_disabled"):
+    with pytest.raises(IngestError, match="standard_production_endpoint"):
         collect(setup[0], formal, date.fromisoformat(DAY), proof, enabled=True)
 
 
 def test_lifecycle(setup):
-    (i,c,s),_,_,_=setup
+    (i, c, s), _, _, _ = setup
     index(s)
     add(s)
-    add(s,"N2","删除","1","删除")
-    add(s,"N3"," \n\t  ")
-    add(s,"N3B","医师签名：")
-    add(s,"N3C","我科已执行")
-    add(s,"N4","未确认","0","撤销")
-    write(s,"""INSERT INTO public.consultation_record VALUES
+    add(s, "N2", "删除", "1", "删除")
+    add(s, "N3", " \n\t  ")
+    add(s, "N3B", "医师签名：")
+    add(s, "N3C", "我科已执行")
+    add(s, "N4", "未确认", "0", "撤销")
+    write(s, """INSERT INTO public.consultation_record VALUES
     ('SITE','001','002','N5','I','缺时间原文',NULL,'甲','01',
      '2025-12-14 20:00+00','2025-12-14 21:00+00','0',NULL,NULL)""")
-    assert run(setup)==dict(inserted=2,deleted=1,template_review=2,status_review=1,time_review=1)
-    write(s,"UPDATE public.consultation_record SET record_content='修订',last_modified_time=now() WHERE document_id='N1'")
-    assert run(setup)["version_or_identity_conflict"]==1
-    write(s,"UPDATE public.consultation_record SET is_deleted=B'1' WHERE document_id='N1'")
-    assert run(setup)["delete_review"]==1
-    assert read(c,"SELECT document_id,record_content FROM cdm.consultation_record ORDER BY 1")==[
-        ("N1","会诊申请\n  原文"),("N3C","我科已执行")]
-    assert read(i,"SELECT count(*) FROM sync_delivery.revision WHERE interface_name=%s",(NAME,))==[(2,)]
+    assert run(setup) == dict(inserted=2, deleted=1, template_review=2, status_review=1, time_review=1)
+    write(s, "UPDATE public.consultation_record SET record_content='修订',last_modified_time=now() WHERE document_id='N1'")
+    assert run(setup)["version_or_identity_conflict"] == 1
+    write(s, "UPDATE public.consultation_record SET is_deleted=B'1' WHERE document_id='N1'")
+    assert run(setup)["delete_review"] == 1
+    assert read(c, "SELECT document_id,record_content FROM cdm.consultation_record ORDER BY 1") == [
+        ("N1", "会诊申请\n  原文"),
+        ("N3C", "我科已执行"),
+    ]
+    assert read(i, "SELECT count(*) FROM sync_delivery.revision WHERE interface_name=%s", (NAME,)) == [(2,)]
 
 
-@pytest.mark.parametrize("first",[True,False])
-def test_web(setup,first):
-    (i,c,s),web,_,_=setup
+@pytest.mark.parametrize("first", [True, False])
+def test_web(setup, first):
+    (i, c, s), web, _, _ = setup
     index(s)
     add(s)
-    cache = row(web,institute_id="HOST",patient_id="001",visit_id="002",documentid="N1",recordcontent="Cache原文")
+    cache = row(web, institute_id="HOST", patient_id="001", visit_id="002", documentid="N1", recordcontent="Cache原文")
     if first:
-        send(setup[0],web,[cache])
-        assert run(setup)=={"target_conflict":1}
-        assert read(c,"SELECT record_content FROM cdm.consultation_record")==[("Cache原文",)]
+        send(setup[0], web, [cache])
+        assert run(setup) == {"target_conflict": 1}
+        assert read(c, "SELECT record_content FROM cdm.consultation_record") == [("Cache原文",)]
     else:
-        assert run(setup)=={"inserted":1}
-        with pytest.raises(IngestError,match="consult_clinical_owner"):
-            send(setup[0],web,[cache])
-        assert read(c,"SELECT record_content FROM cdm.consultation_record")==[("会诊申请\n  原文",)]
+        assert run(setup) == {"inserted": 1}
+        with pytest.raises(IngestError, match="consult_clinical_owner"):
+            send(setup[0], web, [cache])
+        assert read(c, "SELECT record_content FROM cdm.consultation_record") == [("会诊申请\n  原文",)]
 
 
 def test_web_duplicate_body_and_independent_cache_preserved(setup):
@@ -162,13 +189,11 @@ def test_web_duplicate_body_and_independent_cache_preserved(setup):
     add(s, "N1", "会诊意见：建议完善动态心电图。")
     assert run(setup) == {"inserted": 1}
 
-    # 1) Web 后到：不同文号、同正文 -> 拦截 consult_clinical_duplicate
     dup_cache = row(web, institute_id="HOST", patient_id="001", visit_id="002",
                     documentid="W-DUP", recordcontent="会诊意见：建议完善动态心电图。")
     with pytest.raises(IngestError, match="consult_clinical_duplicate"):
         send(setup[0], web, [dup_cache])
 
-    # 2) Web 后到：不同文号、不同正文 -> 合法独立文书正常写入，保留 Cache 原有能力
     indep_cache = row(web, institute_id="HOST", patient_id="001", visit_id="002",
                       documentid="W-OK", recordcontent="另一科室独立会诊记录。")
     send(setup[0], web, [indep_cache])
@@ -177,7 +202,6 @@ def test_web_duplicate_body_and_independent_cache_preserved(setup):
         ("W-OK", "另一科室独立会诊记录。"),
     ]
 
-    # 3) Clinical 后续出现与 Web 已有记录同正文的不同文号 -> target_conflict，不重复入 CDM
     add(s, "N-DUP-OF-WEB", "另一科室独立会诊记录。")
     assert run(setup) == {"unchanged": 1, "target_conflict": 1}
 
@@ -188,7 +212,6 @@ def test_cross_visit_document_id_collision_blocked(setup):
     index(s)
     add(s, "N1", "病例1会诊正文")
     assert run(setup) == {"inserted": 1}
-    # 模拟源表删除原行后另一住院复用了同一 document_id
     write(s, "DELETE FROM public.consultation_record WHERE document_id='N1'")
     write(s, "INSERT INTO cache.clinical_patient_visit_cache_data VALUES('SITE','002','009')")
     write(s, """INSERT INTO public.consultation_record VALUES
@@ -200,7 +223,7 @@ def test_cross_visit_document_id_collision_blocked(setup):
     op2 = read(c, "SELECT operation_id::text FROM sync_delivery.operation WHERE interface_name=%s AND operation_id::text <> %s",
                (discharge.name, proof1["operation"]))[0][0]
     proof2 = dict(batch=batch2.batch_id, operation=op2, selected=pub2.selected, written=pub2.written)
-    res = collect(setup[0], POLICY, date.fromisoformat(DAY), proof2, enabled=True)
+    res = collect(setup[0], POLICY, date.fromisoformat(DAY), proof2, enabled=True, execute=True, approval_ref=APPROVAL)
     assert res["version_or_identity_conflict"] == 1
     assert "delete_review" not in res
     assert read(c, "SELECT patient_id,visit_id,document_id FROM cdm.consultation_record") == [("001", "002", "N1")]
@@ -219,16 +242,14 @@ def test_40_plus_4_catalog_unchanged():
 def test_separate_index_source_without_cache_schema_on_clinical_source(setup):
     """现场 clinical_data 无 cache schema 时，通过独立 index_source 连接完成住院核验与落库。"""
     (i, c, s), _, proof, _ = setup
-    # 彻底移除会诊源库上的 cache schema，验证不硬编码假定 clinical_data 存在该表
     write(s, "DROP SCHEMA cache CASCADE")
     add(s, "N1", "会诊意见：建议加用阿司匹林。我科已执行具体医嘱。")
-    # 将住院索引表建在独立连接（本例为 CDM 库），显式通过 index_source 传入
     write(c, "CREATE SCHEMA IF NOT EXISTS cache")
     write(c, "CREATE TABLE cache.clinical_patient_visit_cache_data(institute_id text,patient_id text,visit_id text)")
     write(c, "INSERT INTO cache.clinical_patient_visit_cache_data VALUES(%s,%s,%s)", NATIVE)
 
-    assert collect(setup[0], POLICY, date.fromisoformat(DAY), proof, enabled=True, index_source=c) == {"inserted": 1}
-    assert collect(setup[0], POLICY, date.fromisoformat(DAY), proof, enabled=True, index_source=c) == {"unchanged": 1}
+    assert run(setup, index_source=c) == {"inserted": 1}
+    assert run(setup, index_source=c) == {"unchanged": 1}
     assert read(c, "SELECT * FROM sync_material.daily_dual_binding") == [(*HOST, *NATIVE)]
     assert read(c, "SELECT document_id,record_content FROM cdm.consultation_record") == [
         ("N1", "会诊意见：建议加用阿司匹林。我科已执行具体医嘱。")
@@ -237,17 +258,240 @@ def test_separate_index_source_without_cache_schema_on_clinical_source(setup):
 
 def test_missing_visit_index_table_fail_closed_and_reuses_existing_binding(setup):
     """源库及索引连接均无 cache.clinical_patient_visit_cache_data 时：无绑定安全隔离，有绑定正常复用。"""
-    (i, c, s), _, proof, _ = setup
+    (i, c, s), _, _, _ = setup
     write(s, "DROP SCHEMA cache CASCADE")
     add(s, "N1", "会诊意见：建议复查电解质。")
 
-    # 1) 无既有绑定且索引表不可用 -> fail-closed 隔离为 visit_index_unavailable，不猜键、不写 CDM/Raw
     assert run(setup) == {"visit_index_unavailable": 1}
     assert read(c, "SELECT count(*) FROM cdm.consultation_record") == [(0,)]
     assert read(i, "SELECT count(*) FROM cache_raw.source_record WHERE interface_name=%s", (NAME,)) == [(0,)]
     assert read(c, "SELECT count(*) FROM sync_material.daily_dual_binding") == [(0,)]
 
-    # 2) 存在既有有效 daily_dual_binding 时，即使源库无 cache schema 仍可正常复用绑定并落库
     write(c, "INSERT INTO sync_material.daily_dual_binding VALUES(%s,%s,%s,%s,%s,%s)", (*HOST, *NATIVE))
     assert run(setup) == {"inserted": 1}
+    assert read(c, "SELECT document_id FROM cdm.consultation_record") == [("N1",)]
+
+
+def test_migration_011_registered_and_idempotent(setup):
+    """验证 011_clinical_consult_interface.sql 自动登记、默认禁用且重复执行完全幂等。"""
+    (i, _, _), _, _, _ = setup
+    rows = read(
+        i,
+        "SELECT procedure_name,argument_count,key_fields,publish_target,is_enabled,evidence_version "
+        "FROM sync_ops.source_interface WHERE interface_name=%s",
+        (NAME,),
+    )
+    assert rows == [(NAME, 1, list(SPEC.key_fields), SPEC.publish_target, False, REV)]
+    sql_text = (ROOT / "migrations/011_clinical_consult_interface.sql").read_text(encoding="utf-8")
+    write(i, sql_text)
+    rows_after = read(
+        i,
+        "SELECT procedure_name,argument_count,key_fields,publish_target,is_enabled,evidence_version "
+        "FROM sync_ops.source_interface WHERE interface_name=%s",
+        (NAME,),
+    )
+    assert rows_after == rows
+
+
+def test_default_execute_is_readonly_preview_and_matches_execute(setup):
+    """默认 execute=False 预演零写入，且 would_insert 与后续 execute=True 实际 inserted 完全一致。"""
+    (i, c, s), _, proof, _ = setup
+    index(s)
+    add(s, "N1", "会诊意见：建议加用美托洛尔。")
+    add(s, "N1-DUP-BODY", "会诊意见：建议加用美托洛尔。")  # 同批同正文不同文号 -> target_conflict
+    add(s, "N2", "独立第二篇会诊意见。")
+    add(s, "N3-DEL", "已删记录", "1", "删除")
+    add(s, "N4-BLK", "医师签名：")
+    add(s, "N5-ST", "未知状态", "0", "撤销")
+    write(s, """INSERT INTO public.consultation_record VALUES
+    ('SITE','001','002','N6-NT','I','缺时间',NULL,'甲','01',
+     '2025-12-14 20:00+00','2025-12-14 21:00+00','0',NULL,NULL)""")
+
+    # 默认不传 execute（即 execute=False）且不传 approval_ref：全程只读预演
+    preview = collect(setup[0], POLICY, date.fromisoformat(DAY), proof, enabled=True)
+    assert preview == dict(
+        would_insert=2,
+        target_conflict=1,
+        deleted=1,
+        template_review=1,
+        status_review=1,
+        time_review=1,
+    )
+    # 预演后 4 张目标表均为 0 变更
+    assert read(c, "SELECT count(*) FROM cdm.consultation_record") == [(0,)]
+    assert read(c, "SELECT count(*) FROM sync_material.daily_dual_binding") == [(0,)]
+    assert read(c, "SELECT count(*) FROM sync_delivery.receipt WHERE interface_name=%s", (NAME,)) == [(0,)]
+    assert read(i, "SELECT count(*) FROM cache_raw.source_record WHERE interface_name=%s", (NAME,)) == [(0,)]
+
+    # 正式受控执行后 inserted == preview["would_insert"]
+    executed = run(setup, execute=True, approval_ref="SYNC-CONSULT-20261225-01")
+    assert executed == dict(
+        inserted=2,
+        target_conflict=1,
+        deleted=1,
+        template_review=1,
+        status_review=1,
+        time_review=1,
+    )
+    # 执行后再次预演应返回 unchanged，不再报告 would_insert
+    preview_after = collect(setup[0], POLICY, date.fromisoformat(DAY), proof, enabled=True)
+    assert preview_after == dict(
+        unchanged=2,
+        target_conflict=1,
+        deleted=1,
+        template_review=1,
+        status_review=1,
+        time_review=1,
+    )
+
+
+@pytest.mark.parametrize("bad_ref", [None, "", "   ", "bad space", "../escape", "中文审批号"])
+def test_execute_requires_valid_approval_ref(setup, bad_ref):
+    """execute=True 缺少或非法 approval_ref 必须拦截且 0 写入。"""
+    (i, c, s), _, proof, _ = setup
+    index(s)
+    add(s, "N1", "会诊意见：建议复查。")
+    with pytest.raises(IngestError, match="consult_approval_ref"):
+        collect(setup[0], POLICY, date.fromisoformat(DAY), proof, enabled=True, execute=True, approval_ref=bad_ref)
+    assert read(c, "SELECT count(*) FROM cdm.consultation_record") == [(0,)]
+    assert read(c, "SELECT count(*) FROM sync_material.daily_dual_binding") == [(0,)]
+
+
+def test_formal_validation_positive_and_negative(monkeypatch, tmp_path):
+    """验证 formal 模式下端点、写角色、只读源事务、环境变量及审批号正反例（不连真实 5432/生产库）。"""
+    pw = tmp_path / "pw"
+    pw.write_text("x", encoding="utf-8")
+    formal_policy = VisitIndexPolicy("HOST", "SITE", DAY, "formal", "FORMAL-INIT-01")
+    ingest = PostgresSettings("127.0.0.1", 5432, "medqc_sync_ingest", "medqc_sync", pw)
+    cdm_writer = PostgresSettings("127.0.0.1", 5432, "medqc_sync_cdm", "medqc_sync", pw)
+    cdm_reader = PostgresSettings("127.0.0.1", 5432, "medqc_sync_cdm", "medqc_cdm_reader", pw)
+    source = PostgresSettings("10.0.0.10", 5432, "clinical_data", "medqc_clinical_reader", pw)
+
+    class _FakeCursor:
+        def __init__(self, cfg, readonly_on=True, major=16):
+            self.cfg = cfg
+            self.readonly_on = readonly_on
+            self.major = major
+            self._result = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, params=None):
+            if "server_version_num" in sql:
+                self._result = (self.cfg.database, self.cfg.user, self.major * 10000 + 4, self.cfg.port)
+            elif "transaction_read_only" in sql:
+                self._result = (self.cfg.database, "on" if self.readonly_on else "off")
+
+        def fetchone(self):
+            return self._result
+
+    class _FakeConn:
+        def __init__(self, cfg, **kw):
+            self.cfg = cfg
+            self.kw = kw
+
+        def cursor(self):
+            return _FakeCursor(self.cfg, **self.kw)
+
+        def close(self):
+            pass
+
+    # 1) 正例：formal 预演允许只读 cdm 角色；formal 执行要求 cdm.user == medqc_sync 且合法审批号
+    monkeypatch.setattr(cc, "_connect", lambda cfg, *a, **kw: _FakeConn(cfg))
+    cc._validate((ingest, cdm_reader, source), formal_policy, execute=False)
+    cc._validate((ingest, cdm_writer, source), formal_policy, execute=True, approval_ref="SYNC-CONSULT-20261225-01")
+
+    # 2) 反例：formal execute 非 medqc_sync 写角色拒绝
+    with pytest.raises(IngestError, match="consult_writer_role"):
+        cc._validate((ingest, cdm_reader, source), formal_policy, execute=True, approval_ref="SYNC-CONSULT-20261225-01")
+
+    # 3) 反例：formal 错误端口 / 错误库名 / 非 clinical_data 源库拒绝
+    with pytest.raises(IngestError, match="standard_production_endpoint"):
+        cc._validate((replace(ingest, port=62996), cdm_writer, source), formal_policy, execute=False)
+    with pytest.raises(IngestError, match="consult_formal_source"):
+        bad_src = PostgresSettings("127.0.0.1", 62996, "medqc_sync_control_acceptance_20991101123456", "u", pw)
+        cc._validate((ingest, cdm_writer, bad_src), formal_policy, execute=False)
+
+    # 4) 反例：PGHOSTADDR / PGSERVICE 环境变量劫持拒绝
+    monkeypatch.setenv("PGHOSTADDR", "10.9.9.9")
+    with pytest.raises(IngestError, match="consult_endpoint_env"):
+        cc._validate((ingest, cdm_writer, source), formal_policy, execute=False)
+    monkeypatch.delenv("PGHOSTADDR")
+
+    # 5) 反例：源端未处于 transaction_read_only='on' 拒绝
+    monkeypatch.setattr(cc, "_connect", lambda cfg, *a, **kw: _FakeConn(cfg, readonly_on=False))
+    with pytest.raises(IngestError, match="consult_source_readonly"):
+        cc._validate((ingest, cdm_reader, source), formal_policy, execute=False)
+
+    # 6) 反例：目标库主版本非 PG16 拒绝
+    monkeypatch.setattr(cc, "_connect", lambda cfg, *a, **kw: _FakeConn(cfg, major=15))
+    with pytest.raises(IngestError, match="consult_formal_target"):
+        cc._validate((ingest, cdm_reader, source), formal_policy, execute=False)
+
+
+def test_discover_discharge_proof_and_cli_controls(setup, monkeypatch, tmp_path, capsys):
+    """验证单日出院证明自动解析、CLI 默认关闭保护、--preview 零写入与 --execute 受控落库。"""
+    (i, c, s), _, proof, _ = setup
+    index(s)
+    add(s, "N1", "会诊意见：建议加用氯吡格雷75mg qd。")
+
+    # 1) 自动解析单日出院证明与无记录日期拦截
+    assert discover_discharge_proof(i, c, date.fromisoformat(DAY)) == proof
+    with pytest.raises(IngestError, match="consult_discharge_proof_missing"):
+        discover_discharge_proof(i, c, date(2025, 12, 16))
+
+    fake_runtime = SimpleNamespace(
+        load_bindings=lambda: {
+            "clinical_primary_pilot": SimpleNamespace(enabled=True, ingest=i, cdm=c, source=s),
+            "daily_dual": SimpleNamespace(visit_index=POLICY),
+        }
+    )
+    monkeypatch.setattr(cc.ControlRuntime, "load", lambda path, role="worker": fake_runtime)
+    cfg = tmp_path / "worker.json"
+    cfg.write_text("{}", encoding="utf-8")
+
+    # 2) 默认未传 --enable -> 拒绝 consult_disabled 且 0 写入
+    assert cc.main(["--worker-config", str(cfg), "--day", DAY, "--preview"]) == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "consult_disabled"
+    assert read(c, "SELECT count(*) FROM cdm.consultation_record") == [(0,)]
+
+    # 3) --enable --execute 缺少 --approval-ref -> 拒绝 consult_approval_ref
+    assert cc.main(["--worker-config", str(cfg), "--day", DAY, "--enable", "--execute"]) == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "consult_approval_ref"
+    assert read(c, "SELECT count(*) FROM cdm.consultation_record") == [(0,)]
+
+    # 4) 经 medqc-ingest clinical-consult 子命令执行 --enable --preview -> 零写入 + 输出脱敏报告
+    out_preview = tmp_path / "preview.json"
+    assert root_cli.main([
+        "clinical-consult",
+        "--worker-config", str(cfg),
+        "--day", DAY,
+        "--enable",
+        "--preview",
+        "--output", str(out_preview),
+    ]) == 0
+    preview_payload = json.loads(capsys.readouterr().out)
+    assert preview_payload["mode"] == "preview"
+    assert preview_payload["counts"] == {"would_insert": 1}
+    assert preview_payload["proof"] == proof
+    assert json.loads(out_preview.read_text(encoding="utf-8")) == preview_payload
+    assert read(c, "SELECT count(*) FROM cdm.consultation_record") == [(0,)]
+    assert read(c, "SELECT count(*) FROM sync_material.daily_dual_binding") == [(0,)]
+
+    # 5) 显式 --enable --execute --approval-ref -> 成功落库且二次执行幂等 unchanged
+    assert cc.main([
+        "--worker-config", str(cfg),
+        "--day", DAY,
+        "--enable",
+        "--execute",
+        "--approval-ref", "SYNC-CONSULT-20261225-01",
+    ]) == 0
+    exec_payload = json.loads(capsys.readouterr().out)
+    assert exec_payload["mode"] == "execute"
+    assert exec_payload["approval_ref"] == "SYNC-CONSULT-20261225-01"
+    assert exec_payload["counts"] == {"inserted": 1}
     assert read(c, "SELECT document_id FROM cdm.consultation_record") == [("N1",)]

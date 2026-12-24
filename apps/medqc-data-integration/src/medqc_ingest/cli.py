@@ -85,6 +85,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     contract_export.add_argument("--interface")
     contract_export.add_argument("--output", type=Path)
+
+    from medqc_ingest.clinical_consult import add_arguments as add_consult_arguments
+
+    consult = commands.add_parser(
+        "clinical-consult",
+        help="Clinical 会诊记录受控只读预演与经审批缺行新增入口（默认关闭）",
+    )
+    add_consult_arguments(consult)
     return parser
 
 
@@ -296,6 +304,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_inspect(args)
         if args.command == "profile":
             return _run_profile(args)
+        if args.command == "clinical-consult":
+            from medqc_ingest.clinical_consult import run_cli
+
+            return run_cli(args)
         raise IngestError(ErrorKind.CONFIGURATION, "command_unknown")
     except IngestError as exc:
         print(f"failed kind={exc.kind} location={exc.location}", file=sys.stderr)

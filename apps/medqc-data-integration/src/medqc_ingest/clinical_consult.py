@@ -1,15 +1,23 @@
-"""会诊补充合同。仅显式隔离联验；以已发布出院底册为入口，首次新增后不自动修订。"""
+"""会诊补充合同。默认关闭；支持受控预演（只读）与经审批的缺行新增落库，不自动修订。"""
 
+import argparse
 from collections import Counter
 from contextlib import closing
-from datetime import date
+from dataclasses import replace
+from datetime import date, datetime
+import json
 import os
+from pathlib import Path
 import re
 
 from medqc_ingest import daily_dual, discharge_roster
 from medqc_ingest.clinical_daily import KEYS, clinical_source_database, require
 from medqc_ingest.clinical_visit_index import VisitIndexPolicy, binding_csv
+from medqc_ingest.config import PassfilePostgresSettings, source_zone
+from medqc_ingest.control.cache_day_proof import valid_cache_dependency
+from medqc_ingest.control.models import ControlError
 from medqc_ingest.control.pipeline import explicit_window
+from medqc_ingest.control.runtime import ControlRuntime
 from medqc_ingest.daily_dual_runner import _parse_bindings
 from medqc_ingest.delivery import VersionedPublishService
 from medqc_ingest.domain import (
@@ -21,6 +29,7 @@ from medqc_ingest.repositories.postgres import (
     PostgresCdmRepository, PostgresIngestRepository, _connect,
 )
 from medqc_ingest.service import ExtractService
+from medqc_ingest.surgery_standard_single import _endpoint
 
 NAME = "clinical.public.consultation_record"
 WEB = "web.consultation_record"
@@ -38,6 +47,7 @@ SPEC = InterfaceSpec(NAME, NAME, 1, (*KEYS, "host_institute"), "cdm.consultation
                      REV, PublishSpec("cdm", "consultation_record", KEYS,
                                       tuple(m.target for m in MAPPING), MAPPING))
 WHERE = "(institute_id,patient_id,visit_id,document_id)=(%s,%s,%s,%s)"
+_APPROVAL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
 _BLANK_HEADER_LINE = re.compile(
     r"^(?:(?:会诊|申请|执行|审核|记录|主治|主任|住院|经治)?(?:医师|医生)?(?:签名|签字)"
     r"|会诊(?:申请|意见|目的|科室|时间|日期)|申请(?:科室|时间|日期)|执行(?:情况|记录)|日期|时间|科室)"
@@ -61,6 +71,13 @@ def _digest(keys):
     return sha256_hex(canonical_json(dict(zip(KEYS, keys, strict=True))))
 
 
+def _validate_approval(approval_ref):
+    require(
+        isinstance(approval_ref, str) and _APPROVAL_RE.fullmatch(approval_ref) is not None,
+        "consult_approval_ref",
+    )
+
+
 def _validate_isolated_db(cfg):
     require(
         cfg.database != "clinical_data"
@@ -82,13 +99,56 @@ def _validate_isolated_db(cfg):
             )
 
 
-def _validate(settings, index_source=None):
+def _validate_formal_target_db(cfg):
+    with closing(_connect(cfg, ErrorKind.CDM_CONNECT, "consult_formal_probe", readonly=True)) as conn:
+        with conn.cursor() as q:
+            q.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            q.execute("SET LOCAL statement_timeout='15s'")
+            q.execute(
+                "SELECT current_database(),current_user,"
+                "current_setting('server_version_num')::int,current_setting('port')::int"
+            )
+            db, role, version, port = q.fetchone()
+            require(
+                db == cfg.database
+                and role == cfg.user
+                and port == cfg.port
+                and version // 10000 == 16,
+                "consult_formal_target",
+            )
+
+
+def _validate_readonly_source_db(cfg):
+    with closing(_connect(cfg, ErrorKind.SOURCE_CONNECT, "consult_source_probe", readonly=True)) as conn:
+        with conn.cursor() as q:
+            q.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            q.execute("SET LOCAL statement_timeout='15s'")
+            q.execute("SELECT current_database(),current_setting('transaction_read_only')")
+            require(q.fetchone() == (cfg.database, "on"), "consult_source_readonly")
+
+
+def _validate(settings, policy, *, execute=False, approval_ref=None, index_source=None):
     i, c, source = settings
-    require_isolated_target(i, "ingest")
-    require_isolated_target(c, "cdm")
+    require(not os.getenv("PGHOSTADDR") and not os.getenv("PGSERVICE"), "consult_endpoint_env")
     clinical_source_database(source)
-    for cfg in (*settings, *((index_source,) if index_source is not None else ())):
-        _validate_isolated_db(cfg)
+    if execute:
+        _validate_approval(approval_ref)
+    if policy.target == "formal":
+        _endpoint(i, "ingest")
+        _endpoint(c, "cdm")
+        require(source.database == "clinical_data", "consult_formal_source")
+        if execute:
+            require(c.user == "medqc_sync", "consult_writer_role")
+        _validate_formal_target_db(i)
+        _validate_formal_target_db(c)
+        _validate_readonly_source_db(source)
+        if index_source is not None and index_source != source:
+            _validate_readonly_source_db(index_source)
+    else:
+        require_isolated_target(i, "ingest")
+        require_isolated_target(c, "cdm")
+        for cfg in (*settings, *((index_source,) if index_source is not None else ())):
+            _validate_isolated_db(cfg)
 
 
 def _visit_index_available(index_source):
@@ -114,12 +174,16 @@ def _visit_index_available(index_source):
             return q.fetchone() == (True,)
 
 
-def _resolve(q, index_source, policy, host):
+def _resolve(q, index_source, policy, host, index_ready_cache):
     native = (policy.clinical_institute, *host[1:])
     existing = daily_dual.binding_rows(q, host, native)
     if existing:
         return ("bound", native) if existing == [(*host, *native)] else ("binding_review", None)
-    if index_source is None or not _visit_index_available(index_source):
+    if index_source is None:
+        return ("visit_index_unavailable", None)
+    if "ready" not in index_ready_cache:
+        index_ready_cache["ready"] = _visit_index_available(index_source)
+    if not index_ready_cache["ready"]:
         return ("visit_index_unavailable", None)
     raw = binding_csv(index_source, {host}, policy)
     resolved, ambiguous = _parse_bindings(raw, sha256_hex(raw.decode("utf-8")))
@@ -187,7 +251,7 @@ class _InsertOnly(PostgresCdmRepository):
         return 1
 
 
-def _one(settings, iq, cq, day, host, native, values):
+def _one(settings, iq, cq, day, host, native, values, *, execute, planned_docs, planned_bodies):
     i, c, _ = settings
     doc, body = values[3], values[5]
     if not isinstance(doc, str) or not doc.strip() or doc.strip() != doc or values[:3] != native:
@@ -224,6 +288,12 @@ def _one(settings, iq, cq, day, host, native, values):
             if iq.fetchone() == (receipts[0][2],):
                 return "unchanged"
         return "target_conflict"
+    if not execute:
+        if (host[0], doc) in planned_docs or (host, body) in planned_bodies:
+            return "target_conflict"
+        planned_docs.add((host[0], doc))
+        planned_bodies.add((host, body))
+        return "would_insert"
     batch = ExtractService(lambda: _Member(values), PostgresIngestRepository(i), 1).run(
         SPEC, day.isoformat(), RunMode.INCREMENTAL, *explicit_window(day.isoformat()))
     result = VersionedPublishService(PostgresIngestRepository(i), _InsertOnly(c, host, native),
@@ -232,23 +302,91 @@ def _one(settings, iq, cq, day, host, native, values):
     return "inserted"
 
 
-def collect(settings, policy, day: date, proof, *, enabled=False, index_source=None):
-    """独立出院批次，既有绑定或独立住院索引连接（不硬编码归属 clinical_data），首版缺行新增。未接生产调度。"""
-    require(enabled is True and policy.target == "isolated", "consult_disabled")
+def discover_discharge_proof(ingest, cdm, day: date):
+    """从已落库的 ingest/cdm 只读快照中解析指定出院日最新已验证的 web.discharge_record 发布证明。"""
+    require(type(day) is date, "consult_day")
+    with (
+        closing(_connect(ingest, ErrorKind.INGEST_CONNECT, "consult_proof_ingest", readonly=True)) as ic,
+        closing(_connect(cdm, ErrorKind.CDM_CONNECT, "consult_proof_cdm", readonly=True)) as cc,
+        ic.cursor() as iq,
+        cc.cursor() as cq,
+    ):
+        iq.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        iq.execute("SET LOCAL statement_timeout='15s'")
+        cq.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        cq.execute("SET LOCAL statement_timeout='15s'")
+        iq.execute("SELECT epoch::text FROM sync_delivery.identity")
+        epoch_row = iq.fetchone()
+        require(epoch_row is not None, "consult_discharge_proof_missing")
+        epoch = epoch_row[0]
+        iq.execute(
+            "SELECT batch_id FROM sync_ops.sync_batch "
+            "WHERE interface_name=%s AND status='succeeded' "
+            "AND window_start AT TIME ZONE 'Asia/Shanghai'=%s::date "
+            "AND window_end AT TIME ZONE 'Asia/Shanghai'=(%s::date+1) "
+            "AND rows_fetched=rows_inserted+rows_updated+rows_unchanged "
+            "ORDER BY batch_id DESC LIMIT 1",
+            (discharge_roster.INTERFACE, day, day),
+        )
+        batch_row = iq.fetchone()
+        require(batch_row is not None, "consult_discharge_proof_missing")
+        batch_id = int(batch_row[0])
+        scope_hash = sha256_hex(canonical_json({"source_date": day.isoformat(), "batches": [batch_id]}))
+        cq.execute(
+            "SELECT o.operation_id::text,o.selected,o.written "
+            "FROM sync_delivery.operation o "
+            "JOIN sync_delivery.contract c USING(interface_name,source_epoch,mapping_hash) "
+            "WHERE o.interface_name=%s AND o.source_epoch::text=%s AND o.scope_hash=%s "
+            "AND NOT c.bootstrap_required "
+            "ORDER BY o.commit_order DESC LIMIT 1",
+            (discharge_roster.INTERFACE, epoch, scope_hash),
+        )
+        op_row = cq.fetchone()
+        require(op_row is not None, "consult_discharge_proof_missing")
+        proof = {
+            "batch": batch_id,
+            "operation": op_row[0],
+            "selected": int(op_row[1]),
+            "written": int(op_row[2]),
+        }
+        require(valid_cache_dependency(proof), "consult_discharge_proof_invalid")
+        return proof
+
+
+def collect(
+    settings,
+    policy,
+    day: date,
+    proof,
+    *,
+    enabled=False,
+    execute=False,
+    approval_ref=None,
+    index_source=None,
+):
+    """独立出院批次；默认关闭且默认只读预演，显式 enabled+execute+approval_ref 才缺行新增。未接生产调度。"""
+    require(enabled is True, "consult_disabled")
+    require(type(execute) is bool, "consult_execute_flag")
     policy = VisitIndexPolicy.load(vars(policy))
     require(day.isoformat() >= policy.first_discharge_day, "consult_scope")
     settings = tuple(settings)
-    _validate(settings, index_source=index_source)
+    _validate(settings, policy, execute=execute, approval_ref=approval_ref, index_source=index_source)
     i, c, source = settings
     idx_cfg = source if index_source is None else index_source
     counts = Counter()
-    with (closing(_connect(i, ErrorKind.SOURCE_CONNECT, "consult_raw", readonly=True)) as ic,
-          closing(_connect(c, ErrorKind.SOURCE_CONNECT, "consult_cdm", readonly=True)) as cc,
+    index_ready_cache = {}
+    planned_docs = set()
+    planned_bodies = set()
+    lock_fn = "pg_try_advisory_xact_lock" if execute else "pg_try_advisory_xact_lock_shared"
+    with (closing(_connect(i, ErrorKind.INGEST_CONNECT, "consult_raw", readonly=True)) as ic,
+          closing(_connect(c, ErrorKind.CDM_CONNECT, "consult_cdm", readonly=True)) as cc,
           closing(_connect(source, ErrorKind.SOURCE_CONNECT, "consult_source", readonly=True)) as sc,
           ic.cursor() as iq, cc.cursor() as cq, sc.cursor() as sq):
+        sq.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        sq.execute("SET LOCAL statement_timeout='15s'")
         for q, lock in ((iq, "extract:web.discharge_record"), (cq, "target:web.discharge_record"),
                         (cq, "target:" + WEB)):
-            q.execute("SELECT pg_try_advisory_xact_lock(%s)", (advisory_lock_key(lock),))
+            q.execute(f"SELECT {lock_fn}(%s)", (advisory_lock_key(lock),))
             require(q.fetchone() == (True,), "consult_busy")
         iq.execute("SELECT epoch::text FROM sync_delivery.identity")
         cases = discharge_roster.discover(iq, cq, day, proof, iq.fetchone()[0])
@@ -256,7 +394,7 @@ def collect(settings, policy, day: date, proof, *, enabled=False, index_source=N
             if host[0] != policy.business_institute:
                 counts["institution_mismatch"] += 1
                 continue
-            status, native = _resolve(cq, idx_cfg, policy, host)
+            status, native = _resolve(cq, idx_cfg, policy, host, index_ready_cache)
             if not native:
                 counts[status] += 1
                 continue
@@ -268,6 +406,132 @@ def collect(settings, policy, day: date, proof, *, enabled=False, index_source=N
             duplicates = Counter(r[3] for r in rows)
             for row in rows:
                 reason = ("duplicate_source" if duplicates[row[3]] != 1 else
-                          _one(settings, iq, cq, day, host, native, (*row, host[0])))
+                          _one(settings, iq, cq, day, host, native, (*row, host[0]),
+                               execute=execute, planned_docs=planned_docs,
+                               planned_bodies=planned_bodies))
                 counts[reason] += 1
     return dict(counts)
+
+
+def _iso_date(value: str) -> date:
+    parsed = date.fromisoformat(value)
+    if parsed.isoformat() != value:
+        raise argparse.ArgumentTypeError("日期必须为 YYYY-MM-DD")
+    return parsed
+
+
+def add_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    parser.allow_abbrev = False
+    parser.add_argument("--worker-config", required=True, type=Path, help="worker 运行配置文件路径")
+    parser.add_argument("--day", required=True, type=_iso_date, help="上海出院业务日 YYYY-MM-DD")
+    parser.add_argument("--enable", action="store_true", help="显式启用本次会诊任务（默认关闭）")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--preview", action="store_true", help="只读预演模式（默认，绝不写入任何表）")
+    mode.add_argument("--execute", action="store_true", help="受控缺行新增写入模式（须同时提供 --enable 与 --approval-ref）")
+    parser.add_argument("--approval-ref", help="受控执行审批编号（--execute 必填）")
+    parser.add_argument("--proof-file", type=Path, help="可选：显式指定出院日证明 JSON 文件（默认自动从 ingest/cdm 解析）")
+    parser.add_argument("--index-user", help="可选：独立住院索引只读角色（默认复用 clinical_source）")
+    parser.add_argument("--index-passfile", type=Path, help="可选：独立住院索引口令文件（不接受明文口令）")
+    parser.add_argument("--index-database", help="可选：独立住院索引库名（默认复用 clinical_source）")
+    parser.add_argument("--output", type=Path, help="可选：写入脱敏计数 JSON 报告（新建独占 0600 文件）")
+    return parser
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="medqc-ingest clinical-consult",
+        description="Clinical 会诊记录受控只读预演与经审批缺行新增入口（默认关闭）",
+    )
+    return add_arguments(parser)
+
+
+def _build_index_source(base_source, args):
+    if not (args.index_user or args.index_passfile or args.index_database):
+        return None
+    if isinstance(base_source, PassfilePostgresSettings):
+        return replace(
+            base_source,
+            user=args.index_user or base_source.user,
+            password_file=args.index_passfile or base_source.password_file,
+            database=args.index_database or base_source.database,
+        )
+    return replace(
+        base_source,
+        user=args.index_user or base_source.user,
+        database=args.index_database or base_source.database,
+    )
+
+
+def run_cli(args: argparse.Namespace) -> int:
+    execute = bool(args.execute)
+    triggered = datetime.now(source_zone("Asia/Shanghai")).isoformat()
+    scope = {
+        "interface": NAME,
+        "mode": "execute" if execute else "preview",
+        "day": args.day.isoformat(),
+        "triggered_at": triggered,
+    }
+    try:
+        require(args.enable is True, "consult_disabled")
+        if execute:
+            _validate_approval(args.approval_ref)
+        bindings = ControlRuntime.load(args.worker_config, role="worker").load_bindings()
+        binding = bindings["clinical_primary_pilot"]
+        require(binding.enabled, "consult_profile_disabled")
+        daily_files = bindings.get("daily_dual")
+        policy = getattr(daily_files, "visit_index", None)
+        require(policy is not None, "consult_visit_index_policy_missing")
+        if args.proof_file is not None:
+            proof = json.loads(args.proof_file.read_text(encoding="utf-8"))
+            require(valid_cache_dependency(proof), "consult_discharge_proof_invalid")
+        else:
+            proof = discover_discharge_proof(binding.ingest, binding.cdm, args.day)
+        index_source = _build_index_source(binding.source, args)
+        counts = collect(
+            (binding.ingest, binding.cdm, binding.source),
+            policy,
+            args.day,
+            proof,
+            enabled=args.enable,
+            execute=execute,
+            approval_ref=args.approval_ref,
+            index_source=index_source,
+        )
+        report = {
+            **scope,
+            "target": policy.target,
+            "approval_ref": args.approval_ref if execute else None,
+            "proof": proof,
+            "counts": counts,
+        }
+        if args.output is not None:
+            with os.fdopen(
+                os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
+                "w",
+                encoding="utf-8",
+                newline="\n",
+            ) as out:
+                out.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+        print(json.dumps(report, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        code = exc.location if isinstance(exc, (IngestError, ControlError)) else type(exc).__name__
+        print(
+            json.dumps(
+                {
+                    **scope,
+                    "error": code,
+                    "sqlstate": getattr(exc, "pgcode", None) or getattr(exc, "sqlstate", None),
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 1
+
+
+def main(argv=None) -> int:
+    return run_cli(build_parser().parse_args(argv))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
