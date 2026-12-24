@@ -15,8 +15,8 @@ from app.services.luxian_0609.source_rule_mapping import (
 
 
 EXPECTED_REGISTRY_VERSION = "lx0609-source-registry-v39-primary-documents"
-# 物理查询版本未变。合并补充 06-02-02 上级查房取材来源、06-01-04/05 与 06-03-03/04 出院记录兜底来源，及围术期/病理正向临床经过支撑来源（MEDQC-611-BUSINESS-FIX-01）。
-EXPECTED_MAPPING_DIGEST = "f4801dc58a431878c66d8204527cfe2dbccd25e9d9ff03431144698921dd4f9b"
+# 物理查询版本未变。合并补充 06-02-02 上级查房取材来源、06-01-04/05 与 06-03-03/04 出院记录兜底来源、围术期/病理正向临床经过支撑来源（MEDQC-611-BUSINESS-FIX-01），以及 CT/MRI 06-01-01~05 方案 B 正向无检查核验病程/入出院来源（MEDQC-CTMRI-FIX-01）。
+EXPECTED_MAPPING_DIGEST = "83cdf74fff881f41b6c4ddd0e0e0c9b1d2cf235b14e5f571880cf6529859368d"
 
 
 def test_mapping_binds_source_registry_version_and_digest() -> None:
@@ -42,6 +42,14 @@ def test_observed_material_supports_course_and_discharge_exclusions() -> None:
     assert {"LX0609-06-04-01", "LX0609-06-04-02"} <= set(entries["first_course_record"].decision_support_rules)
     assert {"LX0609-06-04-01", "LX0609-06-04-02"} <= set(entries["rescue_record"].decision_support_rules)
     assert {"LX0609-06-04-01", "LX0609-06-04-02"} <= set(entries["inpat_nondrug_order"].decision_support_rules)
+    # 锁定 MEDQC-CTMRI-FIX-01 方案 B 新增的 CT/MRI 正向无检查核验病程/入出院支撑来源。
+    assert {"LX0609-06-01-01", "LX0609-06-01-02", "LX0609-06-01-03", "LX0609-06-01-04", "LX0609-06-01-05"} <= set(
+        entries["admission_record"].decision_support_rules
+    )
+    assert {"LX0609-06-01-01", "LX0609-06-01-02", "LX0609-06-01-03", "LX0609-06-01-04", "LX0609-06-01-05"} <= set(
+        entries["discharge_record"].decision_support_rules
+    )
+    assert "LX0609-06-01-03" in entries["daily_course_record"].decision_support_rules
     assert {
         "LX0609-06-01-01",
         "LX0609-06-01-02",

@@ -73,12 +73,12 @@ def resolve_exam_master_order_ids(
     known = {_clean(item) for item in known_order_ids if _clean(item)}
     raw_exam_id = _clean(exam_row.get("exam_id"))
     raw_order_id = _clean(exam_row.get("order_id"))
-    if not raw_exam_id or not raw_order_id or not known:
+    if not raw_order_id or not known:
         return ()
 
-    exam_parts = split_composite_ids(raw_exam_id, separator="^")
+    exam_parts = split_composite_ids(raw_exam_id, separator="^") if raw_exam_id else ()
     order_parts = split_composite_ids(raw_order_id, separator="+")
-    if not exam_parts or not order_parts:
+    if not order_parts:
         return ()
 
     # 若 order_id 拆分后存在任何不属于当前就诊目标检查医嘱集合的项，立即失败关闭。
@@ -90,6 +90,10 @@ def resolve_exam_master_order_ids(
     if len(order_prefixes) > 1:
         return ()
     visit_prefix = next(iter(order_prefixes)) if len(order_prefixes) == 1 else ""
+
+    if not exam_parts:
+        # 缺 exam_id 的正式报告若自带合法同次就诊单值/复合 order_id，仍允许显式关联。
+        return order_parts if "+" in raw_order_id else (order_parts[0],)
 
     if len(exam_parts) > 1:
         # 保留原有复合 exam_id 的精确重复项校验：仅当原始按 ^ 拆分不含重复组件或无空段，

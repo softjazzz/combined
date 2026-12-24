@@ -402,6 +402,7 @@ def safe_exam_lab_customer_display_facts(
         "linked_primary_rule_id",
         "is_deduction_counted",
         "linked_defect_note",
+        "event_key",
     }
     if normalized_rule_id == "LX0609-06-01-02":
         allowed_event_keys.update(
@@ -561,7 +562,7 @@ def safe_exam_lab_customer_display_facts(
         if reviewed_record_scope not in allowed_scopes:
             return None
         facts["reviewed_record_scope"] = reviewed_record_scope
-    for dedup_str_key in ("dedup_group_key", "linked_primary_rule_id", "linked_defect_note"):
+    for dedup_str_key in ("dedup_group_key", "linked_primary_rule_id", "linked_defect_note", "event_key"):
         if dedup_str_key in raw:
             val = raw[dedup_str_key]
             if not isinstance(val, str) or not val.strip() or len(val) > 200 or "\n" in val or "\r" in val:
@@ -1194,6 +1195,9 @@ def build_text_outcome_display_facts(
         )),
         "event_position": fact.event_position,
     }
+    event_key = _clean(getattr(event, "event_key", ""))
+    if event_key:
+        facts["event_key"] = event_key[:200]
     if rule_id == "LX0609-06-01-05" and fact.positive_state == "positive":
         report_result_texts: list[str] = []
         total_chars = 0

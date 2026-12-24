@@ -29,6 +29,11 @@ from .exam_order_linkage import (
     scope_coordinates_conflict,
 )
 from .structured_field_conflict import detect_document_structured_conflicts
+from .exam_trigger_absence import (
+    has_cancel_before_prescribed_conflict,
+    has_valid_cancel_datetime,
+    has_valid_order_exec_datetime,
+)
 from .exam_report_identity import (
     DOCUMENT_STATUS_FIELDS, FINAL_REPORT_STATES, IMAGING_PATTERN,
     clean, conflicting_order_label, imaging_link_conflict, is_formal_audited_report_status,
@@ -60,6 +65,68 @@ HORIZON_SOURCE = "evaluation_context.horizon"
 _CT_MODALITY = re.compile(r"(?<![A-Za-z])CTA?(?![A-Za-z])|计算机断层", re.I)
 _MRI_MODALITY = re.compile(r"(?<![A-Za-z])MR[IA]?(?![A-Za-z])|磁共振|核磁", re.I)
 _EXCLUDED = re.compile(r"取消|撤销|作废|未执行|未实施|计划|拟行|待执行|预约|cancelled|canceled|planned", re.I)
+_EXACT_EXCLUDED_STATUSES = frozenset(
+    {
+        "取消",
+        "已取消",
+        "撤销",
+        "已撤销",
+        "作废",
+        "已作废",
+        "撤回",
+        "已撤回",
+        "删除",
+        "已删除",
+        "废稿",
+        "废除",
+        "已废除",
+        "未执行",
+        "未实施",
+        "计划",
+        "拟行",
+        "待执行",
+        "预约",
+        "cancelled",
+        "canceled",
+        "revoked",
+        "void",
+        "voided",
+        "deleted",
+        "planned",
+    }
+)
+_EXACT_NOT_EXCLUDED_GUARD_STATUSES = frozenset(
+    {
+        "未撤销",
+        "未取消",
+        "未作废",
+        "未删除",
+        "未撤回",
+        "执行",
+        "已执行",
+        "执行完成",
+        "已完成",
+        "完成",
+        "执行中",
+        "已发布",
+        "已审核",
+        "已报告",
+        "not_cancelled",
+        "not_canceled",
+        "not_revoked",
+        "not_void",
+        "not_deleted",
+        "execute",
+        "executed",
+        "performed",
+        "performing",
+        "completed",
+        "final",
+        "finalized",
+        "reported",
+        "released",
+    }
+)
 _PERFORMED = frozenset({"已执行", "已完成", "完成", "已报告", "已审核", "已发布", "performed", "completed", "final", "finalized", "reported", "released"})
 _PENDING_REPORT_STATES = frozenset(
     {
@@ -256,7 +323,20 @@ def extract_exam_report_fact(ref: str, row: Mapping[str, Any], *, imaging: bool 
         for field in DOCUMENT_STATUS_FIELDS
         if clean(row.get(field))
     )
-    excluded = bool(_EXCLUDED.search(" ".join(all_statuses))) or bool(clean(row.get("canceled_datetime")))
+    if imaging:
+        has_cancel_time = has_valid_cancel_datetime(row)
+        has_exec_time = has_valid_order_exec_datetime(row)
+        has_cancel_order_conflict = has_cancel_before_prescribed_conflict(row)
+        has_excluded_status = any(s in _EXACT_EXCLUDED_STATUSES for s in all_statuses)
+        has_conflict_non_excluded = (
+            has_exec_time
+            or has_cancel_order_conflict
+            or any(s in _EXACT_NOT_EXCLUDED_GUARD_STATUSES for s in all_statuses)
+        )
+        excluded = (has_excluded_status or has_cancel_time) and not has_conflict_non_excluded
+    else:
+        # 培养检验等非 CT/MRI 路径严格保持原有口径。
+        excluded = bool(_EXCLUDED.search(" ".join(all_statuses))) or bool(clean(row.get("canceled_datetime")))
     pending = any(s in _PENDING_REPORT_STATES for s in doc_statuses) or has_pending_body_clause(row)
     has_body = any(
         substantive_report_value(value)
@@ -935,6 +1015,15 @@ def _evaluate_ct_mri_report_completeness(
     elif master_src.unavailable:
         if order_src.truncated:
             complete, incomplete_reason, scope_gap_kind = False, "source_truncated", "order_source_truncated"
+        elif (
+            order_src.query_complete
+            and report_src.query_complete
+            and any(ev.reports and ev.formal_report_present and not ev.excluded for ev in exam_events)
+            and any(ev.orders and not ev.reports and not ev.excluded for ev in exam_events)
+        ):
+            # 现场模式 A：已有正式 CT/MRI 报告及有效 CT/MRI 医嘱但缺 exam_master 与 report.order_id 外键，
+            # 严禁按数量配对或猜配，明确标注 association_failed 保留待核。
+            complete, incomplete_reason, scope_gap_kind = False, "association_failed", "exam_master_missing"
         else:
             complete, incomplete_reason, scope_gap_kind = False, "source_unavailable", "exam_master_missing"
     elif orphan_formal_report:

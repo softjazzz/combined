@@ -24,6 +24,7 @@ from .exam_report_identity import (
     IMAGING_PATTERN, imaging_link_conflict, is_imaging_supply,
     report_groups, report_status_blocks_release,
 )
+from .exam_trigger_absence import classify_exam_order_status, classify_exam_report_status
 from ..material_review import material_review_active
 from .basic_timeliness_facts import AdmissionAnchorState, extract_admission_anchor
 from .exam_lab_course_time import (
@@ -135,6 +136,8 @@ class ExamLabSingleEvent:
     order_only: bool = False
     # 存在关联目标医嘱但缺少 prescribed_datetime：严禁回退 carried_datetime 或 report_time。
     order_prescribed_time_missing: bool = False
+    # 同事件稳定唯一标识（如 exam:<exam_id> / order:<order_id> / lab:<test_id>），供评分阶段同事件防重扣。
+    event_key: str = ""
 
     def __repr__(self) -> str:
         return (
@@ -656,17 +659,8 @@ def exam_reason_window(event: "ExamLabSingleEvent") -> tuple[datetime, datetime]
     return anchor - timedelta(hours=48), anchor
 
 
-_EXCLUDED_EXAM_ORDER_STATUS_RE = re.compile(
-    r"取消|撤销|作废|未执行|未实施|计划|拟行|待执行|预约|cancelled|canceled|planned",
-    re.IGNORECASE,
-)
-
-
 def _is_excluded_exam_order(row: Mapping[str, Any]) -> bool:
-    if _clean(row.get("canceled_datetime") or row.get("cancel_datetime") or row.get("revoke_time")):
-        return True
-    status = _clean(row.get("order_status"))
-    return bool(status and _EXCLUDED_EXAM_ORDER_STATUS_RE.search(status))
+    return classify_exam_order_status(row) in {"cancelled", "unexecuted"}
 
 
 def _linked_exam_order_names(
@@ -776,6 +770,47 @@ def _explicit_guidance_report(row: Mapping[str, Any]) -> bool:
     )
 
 
+def _stable_event_key(
+    family: str,
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    conflicts: Sequence[str] | frozenset[str] | set[str],
+) -> str:
+    """提取稳定单事件唯一标识（供评分阶段同事件防重扣；存在绑定冲突或无业务键时返回空串）。"""
+    if "event_binding" in conflicts:
+        return ""
+    if family == "exam":
+        exam_ids = tuple(
+            dict.fromkeys(
+                _clean(row.get(field))
+                for row in rows
+                for field in ("exam_id", "exam_no")
+                if _clean(row.get(field))
+            )
+        )
+        if len(exam_ids) == 1:
+            return f"exam:{exam_ids[0]}"
+        order_ids = tuple(
+            dict.fromkeys(
+                _clean(row.get("order_id"))
+                for row in rows
+                if _clean(row.get("order_id"))
+            )
+        )
+        if len(order_ids) == 1:
+            return f"order:{order_ids[0]}"
+        return ""
+    test_ids = tuple(
+        dict.fromkeys(
+            _clean(row.get(field))
+            for row in rows
+            for field in ("test_id", "test_no")
+            if _clean(row.get(field))
+        )
+    )
+    return f"lab:{test_ids[0]}" if len(test_ids) == 1 else ""
+
+
 def build_exam_lab_text_projection(
     *,
     rows_by_source: Mapping[str, Sequence[Mapping[str, Any]]],
@@ -784,6 +819,7 @@ def build_exam_lab_text_projection(
     max_row_chars: int | None = 2000,
     max_context_chars: int | None = 32000,
     include_reason_window: bool = True,
+    order_driven_exam: bool = False,
 ) -> ExamLabTextProjection:
     """从本次就诊白名单来源按业务键构造影像与培养事件序列。"""
 
@@ -865,6 +901,8 @@ def build_exam_lab_text_projection(
             candidate_text = candidate_identity if family == "exam" else text
             is_target_candidate = bool(candidate_pattern.search(candidate_text))
             if family == "exam" and is_imaging_supply(candidate_text):
+                continue
+            if family == "exam" and classify_exam_report_status(row) == "void":
                 continue
             if (
                 family == "exam"
@@ -992,6 +1030,8 @@ def build_exam_lab_text_projection(
         result_fields = (
             (
                 "description",
+                "findings",
+                "exam_findings",
                 "result",
                 "exam_result",
                 "exam_impression",
@@ -1180,6 +1220,7 @@ def build_exam_lab_text_projection(
                 if isinstance(row.get(key), (str, int)) and not isinstance(row.get(key), bool)
                 and str(row[key]).strip()
             )) if family == 'exam' else (),
+            event_key=_stable_event_key(family, rows, conflicts=conflicts),
             admission_time=admission_time,
             order_prescribed_time_missing=order_prescribed_time_missing,
             guidance_only=(
@@ -1319,12 +1360,15 @@ def build_exam_lab_text_projection(
         return True
 
     imaging_events = build_events("exam")
-    # U1 / CHG-A01（06-01-02）：当 exam_master / exam_item_report 无已确认目标事件且无已检出的
-    # 主从关联冲突（event_binding）时，若存在有效未撤销 CT/MRI 医嘱，为 06-01-02 构建 order_only=True 事件
-    # （锚点严格取 prescribed_datetime）；严禁覆盖已存在但带 event_binding 冲突的主从检查事件。
-    if not any(ev.target_confirmed or "event_binding" in ev.conflict_roles for ev in imaging_events):
+    # U1 / CHG-A01 / MEDQC-CTMRI-FIX-01（06-01-02）：
+    # 1) 当 order_driven_exam=True（06-01-02 专用医嘱驱动投影，存在有效未撤销 CT/MRI 医嘱）
+    #    或 exam_master / exam_item_report 无已确认目标事件且无 event_binding 冲突时，
+    #    直接按每条有效未撤销 CT/MRI 医嘱构造 order_only=True 事件，锚点严格取 prescribed_datetime；
+    # 2) 按 order_id 归并重复行并检测同类医嘱开立时间冲突，严禁回退 report_time 或 carried_datetime。
+    if order_driven_exam or not any(ev.target_confirmed or "event_binding" in ev.conflict_roles for ev in imaging_events):
         order_only_events: list[ExamLabSingleEvent] = []
         raw_exam_orders = tuple(rows_by_source.get(_EXAM_ORDER_SOURCE_KEY, ()))
+        grouped_orders: dict[str, list[tuple[int, Mapping[str, Any]]]] = {}
         for o_idx, order_row in enumerate(raw_exam_orders, start=1):
             if not isinstance(order_row, Mapping):
                 continue
@@ -1333,42 +1377,61 @@ def build_exam_lab_text_projection(
             order_name = _clean(order_row.get("order_name"))
             if not order_name or is_imaging_supply(order_name) or not IMAGING_PATTERN.search(order_name):
                 continue
-            doc_ref = f"O00-{o_idx:02d}"
-            order_text = _clean(" ".join(
-                _clean(order_row.get(f)) for f in ("order_name", "order_type", "order_status")
-                if _clean(order_row.get(f))
-            ))
-            non_course_entries[doc_ref] = ("exam", _EXAM_ORDER_SOURCE_KEY, o_idx, order_row, order_text)
-            family_refs["exam"].append(doc_ref)
-            prescribed_dt = _parse_datetime(
-                order_row.get("prescribed_datetime") or order_row.get("order_time") or order_row.get("start_time")
+            oid = _clean(order_row.get("order_id"))
+            g_key = f"id:{oid}" if oid else f"row:{o_idx}"
+            grouped_orders.setdefault(g_key, []).append((o_idx, order_row))
+        for g_key, items in grouped_orders.items():
+            group_doc_refs: list[str] = []
+            group_order_names: list[str] = []
+            group_texts: list[str] = []
+            for o_idx, order_row in items:
+                doc_ref = f"O00-{o_idx:02d}"
+                order_name = _clean(order_row.get("order_name"))
+                order_text = _clean(" ".join(
+                    _clean(order_row.get(f)) for f in ("order_name", "order_type", "order_status")
+                    if _clean(order_row.get(f))
+                ))
+                non_course_entries[doc_ref] = ("exam", _EXAM_ORDER_SOURCE_KEY, o_idx, order_row, order_text)
+                family_refs["exam"].append(doc_ref)
+                group_doc_refs.append(doc_ref)
+                if order_name and order_name not in group_order_names:
+                    group_order_names.append(order_name)
+                if order_text:
+                    group_texts.append(order_text)
+            group_rows = tuple(r for _, r in items)
+            prescribed_dt, time_conflict = _unique_role_time(
+                group_rows, ("prescribed_datetime", "order_time", "start_time")
             )
+            order_conflicts: frozenset[str] = frozenset({"order_time"}) if time_conflict else frozenset()
             within_adm = (
-                admission_time is not None
+                not time_conflict
+                and admission_time is not None
                 and prescribed_dt is not None
                 and prescribed_dt <= admission_time + timedelta(hours=24)
             )
+            oid_token = g_key[3:] if g_key.startswith("id:") else ""
             order_only_events.append(
                 ExamLabSingleEvent(
                     family="exam",
-                    document_refs=(doc_ref,),
+                    document_refs=tuple(group_doc_refs),
                     exam_time=None,
                     report_time=None,
-                    conflict_roles=frozenset(),
+                    conflict_roles=order_conflicts,
                     positive_hint="unknown",
                     target_confirmed=True,
                     target_explicitly_absent=False,
-                    readable_text=bool(order_text),
-                    identity_text=order_name,
+                    readable_text=bool(group_texts),
+                    identity_text=" ".join(group_order_names),
                     result_text_available=False,
                     result_texts=(),
                     guidance_only=False,
                     order_time=prescribed_dt,
                     within_admission_window=within_adm,
-                    order_names=(order_name,),
+                    order_names=tuple(group_order_names),
                     admission_time=admission_time,
                     order_only=True,
-                    order_prescribed_time_missing=prescribed_dt is None,
+                    order_prescribed_time_missing=(not time_conflict and prescribed_dt is None),
+                    event_key=f"order:{oid_token}" if oid_token else "",
                 )
             )
         if order_only_events:

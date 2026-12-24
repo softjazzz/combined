@@ -1256,7 +1256,9 @@ async def test_06_01_03_same_modality_unlinked_ct_order_not_swallowed_by_ct_repo
         rows_by_source=rows,
         unavailable_sources=unavailable,
     )
-    expected_reason = "required_field_missing" if master_present else "source_unavailable"
+    # 存在正式报告且存在独立未关联有效医嘱：有检查主表但缺关联键时为 required_field_missing；
+    # 缺失 exam_master 但已有正式报告且无法建立医嘱-报告关联时为 association_failed（不得按数量配对判合规）。
+    expected_reason = "required_field_missing" if master_present else "association_failed"
     assert (reduced.final_state.value, reduced.reason_code) == ("data_gap", expected_reason)
     assert (final["status"], final["reason_code"]) == ("data_gap", expected_reason)
     event_results = final["customer_display_facts"]["event_results"]
@@ -1270,6 +1272,25 @@ async def test_06_01_03_same_modality_unlinked_ct_order_not_swallowed_by_ct_repo
     assert "均找到" not in final["findings"]
     assert "1次" not in final["findings"]
     assert "2次" not in final["findings"]
+
+    # 对照保留“无来源 vs 关联失败”边界：缺失 exam_master 且无任何正式报告时，仍为 source_unavailable。
+    if not master_present:
+        no_report_reduced, no_report_final = await _run_end_to_end(
+            CT_RULE,
+            rows_by_source={
+                ORDER_SOURCE: (abdomen_ct_order,),
+                "exam_item_report": (),
+            },
+            unavailable_sources=frozenset({"exam_master"}),
+        )
+        assert (no_report_reduced.final_state.value, no_report_reduced.reason_code) == (
+            "data_gap",
+            "source_unavailable",
+        )
+        assert (no_report_final["status"], no_report_final["reason_code"]) == (
+            "data_gap",
+            "source_unavailable",
+        )
 
 
 @pytest.mark.asyncio
