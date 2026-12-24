@@ -1294,3 +1294,51 @@ async def test_mode_a_060101_medical_phrasing_equivalence_compliant() -> None:
         visit_id="VIS-EQ1",
     )
     assert res["LX0609-06-01-01"]["status"] == "compliant"
+
+
+@pytest.mark.asyncio
+async def test_mode_a_060101_postponed_due_to_clinical_risk_never_flagged_non_compliant() -> None:
+    """模式 A：医嘱已开但病程写明因病情风险暂不行检查 -> 提示词明示判 absent，程序保留 linkage_unresolved 不误判违规。"""
+    rows = {
+        ORDER_SOURCE: (
+            {
+                "order_id": "ORD-POSTPONE",
+                "order_name": "胸部螺旋CT平扫",
+                "order_status": "新开",
+                "prescribed_datetime": "2026-08-02 09:04:17",
+            },
+        ),
+        "exam_item_report": (),
+        "senior_course_record": (
+            {
+                "document_id": "SC-P1",
+                "record_time": "2026-08-02 10:07:55",
+                "record_content": "今日拟外出完善胸部CT评估肺部情况，但患者气道峰压高、外出检查风险高，故暂不行胸部CT。",
+            },
+        ),
+    }
+
+    def _postpone_handler(prompt: str, _idx: int) -> dict[str, Any]:
+        assert _protocol_kind(prompt) == "ct_01"
+        assert "暂不行" in prompt and "严禁判为 contradictory_description" in prompt
+        return {
+            "schema_version": ct_consistency.SCHEMA_VERSION,
+            "events": [
+                {
+                    "event_position": 1,
+                    "order_position": 1,
+                    "record_state": "absent",
+                    "clause_ids": [],
+                }
+            ],
+            "unmatched_current_clause_ids": [],
+        }
+
+    res, _ = await _run_five_rules(
+        rows_by_source=rows,
+        llm_client=_DispatchLlmClient(_postpone_handler),
+        rule_ids=("LX0609-06-01-01",),
+        visit_id="VIS-POSTPONE",
+    )
+    assert res["LX0609-06-01-01"]["status"] == "data_gap"
+    assert res["LX0609-06-01-01"]["reason_code"] == "linkage_unresolved"
