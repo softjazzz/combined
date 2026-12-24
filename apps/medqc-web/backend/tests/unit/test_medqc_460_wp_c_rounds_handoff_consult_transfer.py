@@ -688,52 +688,62 @@ async def test_h03_03_01_05_cdm_c09_complete_record_not_downgraded_by_pdf_lock()
         "inpat_drug_order": [],
         "inpat_nondrug_order": [],
     }
-    session = _build_session((consult_rec.RULE_ID,), rows)
-    stub = _StubLLM(
-        [
-            {
-                "schema_version": f"{consult_rec.SCHEMA_VERSION}-opinions",
-                "documents": [
-                    {
-                        "ref": "consultation_record-1",
-                        "scope": "ordinary",
-                        "suggestion_state": "present",
-                        "opinion_quotes": ["建议加用酒石酸美托洛尔片25mg每日两次口服，复查心电图。"],
-                        "feedback_quotes": ["遵会诊意见执行。"],
-                    }
-                ],
-            },
-            {
-                "schema_version": consult_rec.SCHEMA_VERSION,
-                "documents": [
-                    {
-                        "ref": "consultation_record-1",
-                        "medications": [
-                            {
-                                "action_quote": "建议加用酒石酸美托洛尔片25mg每日两次口服",
-                                "feedback_quote": "遵会诊意见执行。",
-                                "feedback_kind": "generic",
-                                "referent_quote": "",
-                                "gap_reason": "仅写遵会诊意见执行未写具体用药处置",
-                            }
-                        ],
-                        "examinations": [
-                            {
-                                "action_quote": "复查心电图",
-                                "feedback_quote": "遵会诊意见执行。",
-                                "feedback_kind": "generic",
-                                "referent_quote": "",
-                                "gap_reason": "仅写遵会诊意见执行未写具体检查安排",
-                            }
-                        ],
-                        "therapies": [],
-                        "other_actions": [],
-                    }
-                ],
-            },
-        ]
-    )
-    with case_material.activate(_cdm_auto_state(rows)), material_review():
+    def _make_stub() -> _StubLLM:
+        return _StubLLM(
+            [
+                {
+                    "schema_version": f"{consult_rec.SCHEMA_VERSION}-opinions",
+                    "documents": [
+                        {
+                            "ref": "consultation_record-1",
+                            "scope": "ordinary",
+                            "suggestion_state": "present",
+                            "opinion_quotes": ["建议加用酒石酸美托洛尔片25mg每日两次口服，复查心电图。"],
+                            "feedback_quotes": ["遵会诊意见执行。"],
+                        }
+                    ],
+                },
+                {
+                    "schema_version": consult_rec.SCHEMA_VERSION,
+                    "documents": [
+                        {
+                            "ref": "consultation_record-1",
+                            "medications": [
+                                {
+                                    "action_quote": "建议加用酒石酸美托洛尔片25mg每日两次口服",
+                                    "feedback_quote": "遵会诊意见执行。",
+                                    "feedback_kind": "generic",
+                                    "referent_quote": "",
+                                    "gap_reason": "仅写遵会诊意见执行未写具体用药处置",
+                                }
+                            ],
+                            "examinations": [
+                                {
+                                    "action_quote": "复查心电图",
+                                    "feedback_quote": "遵会诊意见执行。",
+                                    "feedback_kind": "generic",
+                                    "referent_quote": "",
+                                    "gap_reason": "仅写遵会诊意见执行未写具体检查安排",
+                                }
+                            ],
+                            "therapies": [],
+                            "other_actions": [],
+                        }
+                    ],
+                },
+            ]
+        )
+
+    # 1) 后续病程处置来源（daily_course_record / senior_course_record）覆盖完整时：
+    #    CDM 自动模式不再被 PDF 专属锁阻断，直接判 non_compliant。
+    with case_material.activate(
+        _cdm_auto_state(rows, verified_sources=("daily_course_record", "senior_course_record"))
+    ), material_review():
+        session_proven = _build_session(
+            (consult_rec.RULE_ID,),
+            rows,
+            verified_sources=("daily_course_record", "senior_course_record"),
+        )
         exec_res = await consult_exec.execute_luxian_0609_native_consultation_episode_rules(
             rule_ids=(consult_rec.RULE_ID,),
             decision_rule_ids=(consult_rec.RULE_ID,),
@@ -741,19 +751,42 @@ async def test_h03_03_01_05_cdm_c09_complete_record_not_downgraded_by_pdf_lock()
             patient_id="PAT-C",
             visit_id="VIS-C",
             source_schema=None,
-            evidence_snapshot=session.snapshot,
-            evidence_materials=session.materials,
-            llm_client=stub,
+            evidence_snapshot=session_proven.snapshot,
+            evidence_materials=session_proven.materials,
+            llm_client=_make_stub(),
         )
         reduced, = bind_and_reduce_luxian_0609_rule_decisions(
             decisions=exec_res.decisions,
             expected_rule_ids=(consult_rec.RULE_ID,),
-            snapshot=session.snapshot,
-            evidence_materials=session.materials,
+            snapshot=session_proven.snapshot,
+            evidence_materials=session_proven.materials,
         )
     assert reduced.final_state.value == "non_compliant"
     assert reduced.reason_code == "requirement_violated"
     assert len(exec_res.decisions[0].positive_document_refs) == 1
+
+    # 2) 后续病程来源未证明覆盖完整（coverage=unknown）时：
+    #    严格遵守 H01 多文书允许型与 H03“合法处置来源完整”红线，不得误判医生漏写，保持 data_gap。
+    with case_material.activate(_cdm_auto_state(rows)), material_review():
+        session_unproven = _build_session((consult_rec.RULE_ID,), rows)
+        exec_unproven = await consult_exec.execute_luxian_0609_native_consultation_episode_rules(
+            rule_ids=(consult_rec.RULE_ID,),
+            decision_rule_ids=(consult_rec.RULE_ID,),
+            institute_id="INST-C",
+            patient_id="PAT-C",
+            visit_id="VIS-C",
+            source_schema=None,
+            evidence_snapshot=session_unproven.snapshot,
+            evidence_materials=session_unproven.materials,
+            llm_client=_make_stub(),
+        )
+        reduced_unproven, = bind_and_reduce_luxian_0609_rule_decisions(
+            decisions=exec_unproven.decisions,
+            expected_rule_ids=(consult_rec.RULE_ID,),
+            snapshot=session_unproven.snapshot,
+            evidence_materials=session_unproven.materials,
+        )
+    assert reduced_unproven.final_state.value == "data_gap"
 
 
 @pytest.mark.unit
