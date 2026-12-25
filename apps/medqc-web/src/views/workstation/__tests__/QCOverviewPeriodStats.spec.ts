@@ -507,7 +507,7 @@ describe('QCOverviewView admin period stats integration', () => {
     wrapper.unmount()
   })
 
-  it('shows full partial-failed note for full-access demo admin accounts', async () => {
+  it('hides partial-failed note for demo admin accounts while keeping it for super_admin', async () => {
     authState.user = { id: 'u-demo', roles: ['admin'], is_demo_account: true }
     authState.userRoles = ['admin']
     apiGetMock.mockImplementation((url: string) => {
@@ -516,10 +516,16 @@ describe('QCOverviewView admin period stats integration', () => {
       throw new Error(`Unexpected URL: ${url}`)
     })
 
-    const wrapper = mountOverview()
+    const demoWrapper = mountOverview()
     await flushPromises()
+    expect(demoWrapper.get('[data-testid="period-kpi-records"]').text()).not.toContain('未全部完成')
+    demoWrapper.unmount()
 
-    expect(wrapper.get('[data-testid="period-kpi-records"]').text()).toContain('未全部完成 2 份')
-    wrapper.unmount()
+    authState.user = { id: 'u-super', roles: ['super_admin'], is_demo_account: true }
+    authState.userRoles = ['super_admin']
+    const superWrapper = mountOverview()
+    await flushPromises()
+    expect(superWrapper.get('[data-testid="period-kpi-records"]').text()).toContain('未全部完成 2 份')
+    superWrapper.unmount()
   })
 })

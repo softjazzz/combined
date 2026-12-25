@@ -24,9 +24,9 @@ describe('质控结果账号展示范围', () => {
     expect(canViewAllQcResults({ roles: [], is_demo_account: false })).toBe(false)
   })
 
-  it('仅纯演示质控管理员可查看未完成项数，临床医生与普通演示账号一律隐藏', () => {
+  it('所有默认功能演示账号及普通临床医生均隐藏未完成/暂停占位计数', () => {
     expect(canViewDemoManagerIncompleteCounts({ roles: ['qc_manager'], is_demo_account: true })).toBe(
-      true,
+      false,
     )
     expect(
       canViewDemoManagerIncompleteCounts({ roles: ['doctor', 'qc_manager'], is_demo_account: true }),

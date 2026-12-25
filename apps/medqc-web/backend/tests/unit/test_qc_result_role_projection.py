@@ -86,7 +86,9 @@ async def test_latest_and_history_respect_restricted_demo_roles(monkeypatch, vie
     monkeypatch.setattr(saved_result_access, "result_view_needs_donghua_proof", lambda *args, **kwargs: False)
     monkeypatch.setattr(qc_sichuan, "_sichuan_workspace_service", lambda: workspace)
     for user, restricted in (
-        ({"id": "viewer-demo-admin", "roles": ["admin"], "is_demo_account": True}, False),
+        ({"id": "viewer-demo-admin", "roles": ["admin"], "is_demo_account": True}, True),
+        ({"id": "viewer-super-admin", "roles": ["super_admin"], "is_demo_account": True}, False),
+        ({"id": "viewer-sync-admin", "roles": ["sync_admin"], "is_demo_account": True}, False),
         ({"id": "viewer-admin", "roles": ["admin"], "is_demo_account": False}, False),
         ({"id": "viewer-doctor", "roles": ["doctor"], "is_demo_account": False}, True),
         ({"id": "viewer-demo-doctor", "roles": ["doctor"], "is_demo_account": True}, True),
@@ -658,7 +660,7 @@ async def test_custom_qc_workspace_batch_routes_protect_demo_and_doctor_no_phi_o
         assert (await client.post(f"{cq.router.prefix}/workspace/batch-jobs/job-lx-H1/cancel")).status_code == 403
         assert (await client.get(f"{cq.router.prefix}/workspace/batch-jobs/job-lx-H1/export")).status_code == 403
 
-        # 2. 功能演示管理员（本院 H1）：可见完整本院任务与七状态结果，列表仅限本院（不含 H2）
+        # 2. 功能演示管理员（本院 H1）：本院任务可访问，但结果受限投影剥离 PHI、filters、provenance、tokens、data_gap
         active_user.update(role="admin", roles=["admin"], is_demo_account=True, institute_id="H1")
         for path in (
             f"{cq.router.prefix}/workspace/batch-jobs/job-lx-H1",
@@ -668,10 +670,27 @@ async def test_custom_qc_workspace_batch_routes_protect_demo_and_doctor_no_phi_o
             resp = await client.get(path)
             assert resp.status_code == 200
             assert "job-lx-H2" not in resp.text
-        lx_body = (await client.get(f"{cq.router.prefix}/workspace/batch-jobs/job-lx-H1")).json()["data"]
-        assert {item["status"] for item in lx_body["items"]} == {"non_compliant", "data_gap"}
+            for forbidden in (
+                "patient_id",
+                "P-SECRET-99",
+                "P-CUST-77",
+                "V-SECRET-1",
+                "V-CUST-1",
+                "material_provenance",
+                "total_tokens",
+                "clinical_source",
+                "record_evaluation_snapshot",
+                "data_gap",
+            ):
+                assert forbidden not in resp.text, f"{forbidden} leaked in {path}"
+
+        # 2b. 超级管理员（super_admin）完整可见全部状态（含 data_gap）
+        active_user.update(role="super_admin", roles=["super_admin"], is_demo_account=True, institute_id="")
+        super_lx_body = (await client.get(f"{cq.router.prefix}/workspace/batch-jobs/job-lx-H1")).json()["data"]
+        assert {item["status"] for item in super_lx_body["items"]} == {"non_compliant", "data_gap"}
 
         # 3. 跨院读取/取消/导出仍严格 403
+        active_user.update(role="admin", roles=["admin"], is_demo_account=True, institute_id="H1")
         assert (await client.get(f"{cq.router.prefix}/workspace/batch-jobs/job-lx-H2")).status_code == 403
         assert (await client.post(f"{cq.router.prefix}/workspace/batch-jobs/job-lx-H2/cancel")).status_code == 403
         assert (await client.get(f"{cq.router.prefix}/workspace/batch-jobs/job-lx-H2/export")).status_code == 403

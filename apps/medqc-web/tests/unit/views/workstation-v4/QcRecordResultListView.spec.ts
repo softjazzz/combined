@@ -855,34 +855,76 @@ describe('QcRecordResultListView', () => {
     wrapper.unmount()
   })
 
-  it('功能演示质控账号显示完整指标卡与七状态，纯医生仍仅见确定问题且隐藏待核实/未全部完成卡', async () => {
-    authState.user = {
-      id: 'demo-qc-user',
-      email: 'demo@example.com',
-      is_demo_account: true,
-      roles: ['qc_manager'],
-    }
+  it('功能演示账号与纯医生统一收口为客户已确认结论视图，超级管理员完整保留七状态与未完成/占位诊断', async () => {
     const payload = response()
+    Object.assign(payload.data.records[1].latest_qc_summary, {
+      status: 'ready',
+      execution_status: 'partial_failed',
+      execution_rule_count: 52,
+      executable_result_count: 51,
+      failed_rule_count: 1,
+      paused_placeholder_count: 31,
+      status_counts: { data_gap: 16 },
+    })
     Object.assign(payload.data.qc_summary, {
       failed_records: 1,
       partial_failed_records: 2,
     })
-    mockWorkstationResponse(payload)
 
-    const demoWrapper = mountView('inpatient')
+    // 1. 功能演示账号（admin / qc_manager）：隐藏数据不足/未全部完成/质控部分完成/暂停占位，仅展示干净结论
+    for (const demoRoles of [['admin', 'qc_manager'], ['qc_manager']]) {
+      authState.user = {
+        id: 'demo-qc-user',
+        email: 'demo@example.com',
+        is_demo_account: true,
+        roles: demoRoles,
+      }
+      mockWorkstationResponse(payload)
+      const demoWrapper = mountView('discharged')
+      await flushPromises()
+
+      expect(
+        demoWrapper
+          .findAll('.review-workbench-metrics > div > span:first-child')
+          .map((item) => item.text()),
+      ).toEqual(['纳入病历', '已完成质控', '确定问题'])
+      expect(demoWrapper.find('.review-metric--dataGap').exists()).toBe(false)
+      expect(demoWrapper.find('.review-metric--failed').exists()).toBe(false)
+      expect(demoWrapper.text()).toContain('确定问题 2')
+      expect(demoWrapper.text()).toContain('已合规')
+      expect(demoWrapper.text()).toContain('未见确定问题')
+      expect(demoWrapper.text()).not.toContain('数据不足')
+      expect(demoWrapper.text()).not.toContain('质控部分完成')
+      expect(demoWrapper.text()).not.toContain('暂停占位')
+      expect(demoWrapper.text()).not.toContain('未完成 1 项')
+      expect(demoWrapper.text()).not.toContain('需人工复核')
+      demoWrapper.unmount()
+    }
+
+    // 2. 超级管理员（super_admin / sync_admin）：完整保留全部指标卡、数据不足与部分完成/占位诊断
+    authState.user = {
+      id: 'super-admin-user',
+      email: 'super@example.com',
+      is_demo_account: true,
+      roles: ['super_admin'],
+    }
+    mockWorkstationResponse(payload)
+    const superWrapper = mountView('discharged')
     await flushPromises()
 
     expect(
-      demoWrapper
+      superWrapper
         .findAll('.review-workbench-metrics > div > span:first-child')
         .map((item) => item.text()),
     ).toEqual(['纳入病历', '已完成质控', '未全部完成', '确定问题', '数据不足'])
-    expect(demoWrapper.find('.review-metric--dataGap').exists()).toBe(true)
-    expect(demoWrapper.find('.review-metric--failed').exists()).toBe(true)
-    expect(demoWrapper.text()).toContain('确定问题 2 · 数据不足 1 · 需人工复核 3')
-    demoWrapper.unmount()
+    expect(superWrapper.find('.review-metric--dataGap').exists()).toBe(true)
+    expect(superWrapper.find('.review-metric--failed').exists()).toBe(true)
+    expect(superWrapper.text()).toContain('确定问题 2 · 数据不足 1 · 需人工复核 3')
+    expect(superWrapper.text()).toContain('质控部分完成')
+    expect(superWrapper.text()).toContain('暂停占位 31 项')
+    superWrapper.unmount()
 
-    // 纯医生账号（非管理/质控角色）仍严格保持仅见确定问题，隐藏资料待核实与未全部完成指标卡
+    // 3. 纯医生账号（非管理/质控角色）仍严格保持仅见确定问题，隐藏资料待核实与未全部完成指标卡
     authState.user = {
       id: 'real-doctor-user',
       email: 'doctor@hospital.local',
@@ -901,7 +943,8 @@ describe('QcRecordResultListView', () => {
     ).toEqual(['纳入病历', '已完成质控', '确定问题'])
     expect(doctorWrapper.find('.review-metric--dataGap').exists()).toBe(false)
     expect(doctorWrapper.find('.review-metric--failed').exists()).toBe(false)
-    expect(doctorWrapper.text()).toContain('有 2 项确定问题')
+    expect(doctorWrapper.text()).toContain('确定问题 2')
+    expect(doctorWrapper.text()).not.toContain('数据不足')
     expect(doctorWrapper.text()).not.toContain('待核实 1')
     expect(doctorWrapper.text()).not.toContain('待判断 3')
     expect(doctorWrapper.text()).not.toContain('资料同步待核实')

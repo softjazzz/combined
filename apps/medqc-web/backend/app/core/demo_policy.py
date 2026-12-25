@@ -3,7 +3,8 @@
 原则：
 1. 演示身份只以服务端可信主体 `is_demo_account` 为准，绝不信任前端或请求体伪造的角色/标记。
 2. 绝不将演示账号提升为 `super_admin` / `developer`，不向普通 `doctor` / `dept_director` / `dept_qc` / `qc_staff` 扩大权限。
-3. 业务体验权限（全量七状态结果、病历全景、AI 出院记录隔离草稿、AI 查房要点、受控 MDT、自定义质控隔离草稿/试跑、报告导出、同步/系统只读查看）与生产破坏性操作保护（改密、账号写操作、授权激活、正式规则发布/覆盖、生产同步写入/触发、生产系统配置写入、内部排障抓包）严格分离。
+3. 业务体验权限（全业务操作、病历全景、AI 出院记录隔离草稿、AI 查房要点、受控 MDT、自定义质控隔离草稿/试跑、报告导出、同步/系统只读查看）与“超管/正式质控全量七状态工程态结果可见性”以及“生产破坏性操作保护”（改密、账号写操作、授权激活、正式规则发布/覆盖、生产同步写入/触发、生产系统配置写入、内部排障抓包）严格分离。
+   功能演示账号完整保留业务体验操作权，但不向客户暴露“数据不足、未完成、暂停占位、质控部分完成、不适用、技术异常”等工程态/内部诊断。
 """
 
 from __future__ import annotations
@@ -56,7 +57,8 @@ def is_demo_production_mutation_blocked(current_user: Optional[Mapping[str, Any]
 
 def is_demo_business_full_access(current_user: Optional[Mapping[str, Any]]) -> bool:
     """经后端可信身份确认的功能演示账号（如 admin@medqc.com / qc@medqc.com）：
-    允许在授权机构范围内完整体验全部非破坏性业务功能与七状态展示，且绝不提升为 super_admin/developer。
+    允许在授权机构范围内完整体验全部非破坏性业务功能，且绝不提升为 super_admin/developer；
+    质控结果工程态可见性由 `can_view_full_qc_results` 独立控制。
     """
     if not is_demo_principal(current_user):
         return False
@@ -67,15 +69,15 @@ def is_demo_business_full_access(current_user: Optional[Mapping[str, Any]]) -> b
 
 
 def can_view_full_qc_results(current_user: Optional[Mapping[str, Any]]) -> bool:
-    """是否允许查看全部七状态（S01-S07）、数据不足、需人工复核与技术异常等完整质控结果。
-    纯医生仍仅看已确认问题（S02），不扩大普通医生权限。
+    """是否允许查看全部七状态（S01-S07）、数据不足、未完成、暂停占位与技术异常等工程态质控结果。
+    - 超级管理员/开发运维（super_admin/sync_admin/developer）与非演示正式管理/质控员可查看全量；
+    - 非超管功能演示账号（is_demo_account=True）仅展示客户面向已确认医疗结论，不暴露工程态诊断；
+    - 纯医生仍仅看已确认问题（S02），不扩大普通医生权限。
     """
     if not isinstance(current_user, Mapping):
         return False
     roles = extract_normalized_roles(current_user)
     if roles.intersection(PRIVILEGED_DEMO_EXEMPT_ROLES):
-        return True
-    if is_demo_business_full_access(current_user):
         return True
     if is_demo_principal(current_user):
         return False

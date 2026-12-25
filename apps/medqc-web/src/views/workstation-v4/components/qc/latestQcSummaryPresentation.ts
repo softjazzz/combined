@@ -78,7 +78,7 @@ export function resolveResultPresentation(
       return {
         resultStatus: 'priority',
         resultLabel: '需优先复核',
-        issueSummary: `有 ${confirmedIssues} 项确定问题`,
+        issueSummary: `确定问题 ${confirmedIssues}`,
         latestQcTime: formatQcCompletedAt(summary.completedAt),
       }
     }
@@ -88,20 +88,30 @@ export function resolveResultPresentation(
       summary.executionStatus === 'failed' ||
       summary.executionStatus === 'partial_failed'
     ) {
-      const hasResults = summary.executionStatus === 'partial_failed' &&
-        (summary.executableResultCount ?? summary.completedRuleCount ?? summary.totalRuleCount ?? 0) > 0
+      const hasResults =
+        summary.executionStatus === 'partial_failed' &&
+        (summary.status === 'ready' ||
+          (summary.executableResultCount ?? summary.completedRuleCount ?? summary.totalRuleCount ?? 0) > 0)
+      if (hasResults) {
+        return {
+          resultStatus: 'completed',
+          resultLabel: '已合规',
+          issueSummary: '未见确定问题',
+          latestQcTime: formatQcCompletedAt(summary.completedAt),
+        }
+      }
       return {
         resultStatus: 'unknown',
-        resultLabel: hasResults ? '已返回部分结果' : '本次结果暂不可查看',
-        issueSummary: hasResults ? '已返回结果中未发现确定问题' : '本次结果暂不可查看',
+        resultLabel: '本次结果暂不可查看',
+        issueSummary: '本次结果暂不可查看',
         latestQcTime: formatQcCompletedAt(summary.completedAt),
       }
     }
     if (summary.status === 'ready') {
       return {
         resultStatus: 'completed',
-        resultLabel: '已完成',
-        issueSummary: '未发现确定问题',
+        resultLabel: '已合规',
+        issueSummary: '未见确定问题',
         latestQcTime: formatQcCompletedAt(summary.completedAt),
       }
     }
