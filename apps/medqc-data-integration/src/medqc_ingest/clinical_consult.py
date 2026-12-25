@@ -26,7 +26,8 @@ from medqc_ingest.domain import (
 )
 from medqc_ingest.frozen_replay import require_isolated_target
 from medqc_ingest.repositories.postgres import (
-    PostgresCdmRepository, PostgresIngestRepository, _connect,
+    PostgresCdmRepository, PostgresIngestRepository,
+    _TARGET_TYPE_COMPATIBILITY, _connect, _read_cdm_contract,
 )
 from medqc_ingest.service import ExtractService
 from medqc_ingest.surgery_standard_single import _endpoint
@@ -40,7 +41,7 @@ FIELDS = (*KEYS, "visit_type", "record_content", "record_time", "last_modifier",
 MAPPING = tuple(
     FieldMapping("host_institute" if k == "institute_id" else k,
                  "last_modified_datetime" if k == "last_modified_time" else k,
-                 "datetime" if k.endswith("_time") else "text")
+                 "timestamptz" if k == "record_time" else ("datetime" if k.endswith("_time") else "text"))
     for k in FIELDS[:11]
 )
 SPEC = InterfaceSpec(NAME, NAME, 1, (*KEYS, "host_institute"), "cdm.consultation_record", (*FIELDS, "host_institute"),
@@ -48,6 +49,7 @@ SPEC = InterfaceSpec(NAME, NAME, 1, (*KEYS, "host_institute"), "cdm.consultation
                                       tuple(m.target for m in MAPPING), MAPPING))
 WHERE = "(institute_id,patient_id,visit_id,document_id)=(%s,%s,%s,%s)"
 MAX_RANGE_DAYS = 90
+INDEX_BATCH_SIZE = 500
 CONSULT_REASONS = (
     "inserted",
     "would_insert",
@@ -193,22 +195,74 @@ def _visit_index_available(index_source):
             return q.fetchone() == (True,)
 
 
-def _resolve(q, index_source, policy, host, index_ready_cache):
-    native = (policy.clinical_institute, *host[1:])
-    existing = daily_dual.binding_rows(q, host, native)
-    if existing:
-        return ("bound", native) if existing == [(*host, *native)] else ("binding_review", None)
-    if index_source is None:
-        return ("visit_index_unavailable", None)
-    if "ready" not in index_ready_cache:
-        index_ready_cache["ready"] = _visit_index_available(index_source)
-    if not index_ready_cache["ready"]:
-        return ("visit_index_unavailable", None)
-    raw = binding_csv(index_source, {host}, policy)
-    resolved, ambiguous = _parse_bindings(raw, sha256_hex(raw.decode("utf-8")))
-    if not ambiguous and resolved == {host: native}:
-        return ("bound", native)
-    return ("binding_review", None)
+def _validate_target_contract(conn, target):
+    """只读校验目标表主键、必选列存在性与类型兼容性，确保 --preview 也能提前暴露合同不匹配。"""
+    try:
+        columns, primary_key = _read_cdm_contract(conn, target)
+    except IngestError:
+        raise
+    except Exception:
+        raise IngestError(ErrorKind.CDM_WRITE, "read_cdm_contract") from None
+    if tuple(primary_key) != target.primary_key:
+        raise IngestError(ErrorKind.PUBLISH_CONTRACT, "cdm_primary_key_mismatch")
+    compatible = {
+        mapping.target
+        for mapping in target.mappings
+        if mapping.target in columns
+        and columns[mapping.target] in _TARGET_TYPE_COMPATIBILITY[mapping.target_type]
+    }
+    if set(target.required_columns) - compatible:
+        raise IngestError(ErrorKind.PUBLISH_CONTRACT, "cdm_required_columns_missing")
+
+
+def _resolve_cases(q, index_source, policy, cases):
+    """按日批量解析住院绑定：先复用既有 daily_dual_binding，再按批查询远程住院索引。"""
+    results = {}
+    unbound = []
+    for host in sorted(cases):
+        if host[0] != policy.business_institute:
+            results[host] = ("institution_mismatch", None)
+            continue
+        native = (policy.clinical_institute, *host[1:])
+        existing = daily_dual.binding_rows(q, host, native)
+        if existing:
+            results[host] = (
+                ("bound", native) if existing == [(*host, *native)] else ("binding_review", None)
+            )
+            continue
+        unbound.append(host)
+    if not unbound:
+        return results
+    if index_source is None or not _visit_index_available(index_source):
+        for host in unbound:
+            results[host] = ("visit_index_unavailable", None)
+        return results
+    resolved = {}
+    ambiguous = set()
+    by_native = {}
+    for offset in range(0, len(unbound), INDEX_BATCH_SIZE):
+        chunk = set(unbound[offset : offset + INDEX_BATCH_SIZE])
+        raw = binding_csv(index_source, chunk, policy)
+        chunk_resolved, chunk_ambiguous = _parse_bindings(raw, sha256_hex(raw.decode("utf-8")))
+        ambiguous.update(chunk_ambiguous)
+        for host, native in chunk_resolved.items():
+            prior_host = by_native.get(native)
+            if host in resolved or (prior_host is not None and prior_host != host):
+                ambiguous.add(host)
+                if prior_host is not None:
+                    ambiguous.add(prior_host)
+                    resolved.pop(prior_host, None)
+                resolved.pop(host, None)
+                continue
+            resolved[host] = native
+            by_native[native] = host
+    for host in unbound:
+        native = (policy.clinical_institute, *host[1:])
+        if host not in ambiguous and resolved.get(host) == native:
+            results[host] = ("bound", native)
+        else:
+            results[host] = ("binding_review", None)
+    return results
 
 
 class _Member:
@@ -393,7 +447,6 @@ def collect(
     i, c, source = settings
     idx_cfg = source if index_source is None else index_source
     counts = Counter()
-    index_ready_cache = {}
     planned_docs = set()
     planned_bodies = set()
     lock_fn = "pg_try_advisory_xact_lock" if execute else "pg_try_advisory_xact_lock_shared"
@@ -403,17 +456,16 @@ def collect(
           ic.cursor() as iq, cc.cursor() as cq, sc.cursor() as sq):
         sq.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         sq.execute("SET LOCAL statement_timeout='15s'")
+        _validate_target_contract(cc, SPEC.publish)
         for q, lock in ((iq, "extract:web.discharge_record"), (cq, "target:web.discharge_record"),
                         (cq, "target:" + WEB)):
             q.execute(f"SELECT {lock_fn}(%s)", (advisory_lock_key(lock),))
             require(q.fetchone() == (True,), "consult_busy")
         iq.execute("SELECT epoch::text FROM sync_delivery.identity")
         cases = discharge_roster.discover(iq, cq, day, proof, iq.fetchone()[0])
+        resolved_cases = _resolve_cases(cq, idx_cfg, policy, cases)
         for host in sorted(cases):
-            if host[0] != policy.business_institute:
-                counts["institution_mismatch"] += 1
-                continue
-            status, native = _resolve(cq, idx_cfg, policy, host, index_ready_cache)
+            status, native = resolved_cases[host]
             if not native:
                 counts[status] += 1
                 continue
