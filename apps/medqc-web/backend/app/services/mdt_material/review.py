@@ -10,11 +10,12 @@ from fastapi import HTTPException
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from ...core.demo_policy import is_demo_business_full_access
 from ...schemas.mdt_material import GenerateRequest
 from .. import doctor_case_scope
 from ..case_material_snapshot import fingerprint
 from . import context, review_blocks, review_evidence
-from .access import history_only, reauthorize, review_enabled
+from .access import DemoMdtCaseScope, history_only, reauthorize, review_enabled
 from .handoff import attending, grants
 from .length import blocks
 from .repository import _scope, as_json, audit, request_key
@@ -112,7 +113,8 @@ class ReviewService:
         self.actor = owner["actor_id"]
         self.history_only = history_only(scope)
         self.director = "dept_director" in roles and isinstance(scope, doctor_case_scope.DepartmentCaseScope)
-        self.grants = {} if self.history_only or self.director else grants(scope, self.actor)
+        self.is_demo = is_demo_business_full_access(user) and isinstance(scope, DemoMdtCaseScope)
+        self.grants = {} if self.history_only or self.director or self.is_demo else grants(scope, self.actor)
         self.params = dict(
             _scope(identity=identity, **owner),
             director=self.director,
@@ -218,7 +220,11 @@ class ReviewService:
         elif pending:
             if not self.director or first["operator"] == self.actor:
                 reasons.append("请由另一位有权的科主任复签。")
-        elif draft and not (self.director or attending(row["institute_id"], self.actor)):
+        elif draft and not (
+            self.director
+            or attending(row["institute_id"], self.actor)
+            or (self.is_demo and row["created_by"] == self.actor)
+        ):
             reasons.append("未核定签署资格，请由本院获授权的主治及以上医师或科主任签署。")
         editable = full_access and draft and not pending and not outdated
         return {
@@ -345,19 +351,26 @@ class ReviewService:
             if first:
                 if not self.director or self.actor == first["operator"]:
                     raise HTTPException(403, "请由另一位科主任复签")
-            elif not self.director and not attending(row["institute_id"], self.actor):
+            elif (
+                not self.director
+                and not attending(row["institute_id"], self.actor)
+                and not (self.is_demo and row["created_by"] == self.actor)
+            ):
                 raise HTTPException(403, "未核定签署资格")
             reasons = _blockers(row, outdated, ctx)
             if reasons:
                 raise HTTPException(409, reasons[0])
-            if not first and os.getenv("MEDQC_MDT_REQUIRE_DIRECTOR_REVIEW") == "1":
+            if not first and not self.is_demo and os.getenv("MEDQC_MDT_REQUIRE_DIRECTOR_REVIEW") == "1":
                 action = "first_review"
             else:
                 next_status = "reviewed"
             info["content_hash"] = fingerprint(content)
             info["input_hash"] = row["dedup_key"]
             info["scene"] = row["inputs_json"]["scene"]
-            info["signer_role"] = "科主任" if self.director else "审核医师"
+            if self.is_demo:
+                info["signer_role"] = "功能演示审核"
+            else:
+                info["signer_role"] = "科主任" if self.director else "审核医师"
             info["admission_hash"] = fingerprint(ctx.snapshot.admission_time.isoformat())
         elif first:
             raise HTTPException(409, "待复签材料已锁定")

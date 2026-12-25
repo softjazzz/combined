@@ -5,7 +5,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from ..core.audit import audit_event
-from ..core.security import require_global_system_admin
+from ..core.demo_policy import is_demo_business_full_access, reject_demo_production_mutation
+from ..core.security import get_current_user, require_global_system_admin, verify_global_system_admin
 from ..core.settings import get_settings
 from ..services.qc_dispatch.control import (
     DispatchControlConflict, DispatchControlError, load_control, save_control,
@@ -16,11 +17,16 @@ from ..storage.memory import DEFAULT_DEMO_USER_EMAILS
 router = APIRouter(prefix='/api/v1/system/qc-runtime', tags=['QC Runtime Settings'])
 
 
+async def require_runtime_reader(user: dict = Depends(get_current_user)) -> dict:
+    if is_demo_business_full_access(user):
+        return user
+    verify_global_system_admin(user)
+    return await require_runtime_manager(user)
+
+
 async def require_runtime_manager(user: dict = Depends(require_global_system_admin)) -> dict:
     # 演示账号不能修改全局调度，即使历史角色数组包含admin。
-    is_demo = user.get('is_demo_account') is True or str(user.get('email') or '').strip().lower() in DEFAULT_DEMO_USER_EMAILS
-    if is_demo and not set(user.get('roles') or []).intersection({'sync_admin', 'super_admin'}):
-        raise HTTPException(403, '演示账号不能管理质控运行配置')
+    reject_demo_production_mutation(user, '演示账号不能管理质控运行配置')
     return user
 
 
@@ -41,7 +47,7 @@ def _view(settings, readiness: dict | None = None) -> dict:
 
 
 @router.get('')
-def get_runtime_settings(user: dict = Depends(require_runtime_manager)):
+def get_runtime_settings(user: dict = Depends(require_runtime_reader)):
     try:
         return _view(get_settings())
     except DispatchControlError as exc:

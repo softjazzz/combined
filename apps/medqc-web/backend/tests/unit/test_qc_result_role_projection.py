@@ -85,16 +85,21 @@ async def test_latest_and_history_respect_restricted_demo_roles(monkeypatch, vie
     )
     monkeypatch.setattr(saved_result_access, "result_view_needs_donghua_proof", lambda *args, **kwargs: False)
     monkeypatch.setattr(qc_sichuan, "_sichuan_workspace_service", lambda: workspace)
-    for demo in (True, False):
+    for user, restricted in (
+        ({"id": "viewer-demo-admin", "roles": ["admin"], "is_demo_account": True}, False),
+        ({"id": "viewer-admin", "roles": ["admin"], "is_demo_account": False}, False),
+        ({"id": "viewer-doctor", "roles": ["doctor"], "is_demo_account": False}, True),
+        ({"id": "viewer-demo-doctor", "roles": ["doctor"], "is_demo_account": True}, True),
+    ):
         response = await qc_sichuan.get_latest_workspace_record_result(
             request=SimpleNamespace(state=SimpleNamespace(trace_id="synthetic")),
             record_id="V", institute_id="I", patient_id="P", result_view=view,
             anchor_job_id="anchor" if view == "previous_valid" else None,
-            current_user={"id": "viewer", "roles": ["admin"], "is_demo_account": demo},
+            current_user=user,
         )
         data = response["data"]
-        assert data["items"] == (job["items"][:1] if demo else job["items"])
-        assert data["failed_rules"] == ([] if demo else job["failed_rules"])
+        assert data["items"] == (job["items"][:1] if restricted else job["items"])
+        assert data["failed_rules"] == ([] if restricted else job["failed_rules"])
     assert len(job["items"]) == 2
 
 
@@ -458,8 +463,12 @@ def test_cancel_route_projects_for_doctor_and_demo_admin_blocked_from_record_exp
 
     demo_admin = {"id": "demo", "roles": ["admin"], "is_demo_account": True}
     normal_admin = {"id": "adm", "roles": ["admin"], "is_demo_account": False}
-    assert qc_sichuan._can_export_record_results(demo_admin) is False
+    doctor = {"id": "doc", "roles": ["doctor"], "is_demo_account": False}
+    demo_doctor = {"id": "demo-doc", "roles": ["doctor"], "is_demo_account": True}
+    assert qc_sichuan._can_export_record_results(demo_admin) is True
     assert qc_sichuan._can_export_record_results(normal_admin) is True
+    assert qc_sichuan._can_export_record_results(doctor) is False
+    assert qc_sichuan._can_export_record_results(demo_doctor) is False
 
     raw_job = {
         "id": "job-c1",
@@ -641,11 +650,15 @@ async def test_custom_qc_workspace_batch_routes_protect_demo_and_doctor_no_phi_o
         transport=httpx.ASGITransport(app=app),
         base_url="http://local",
     ) as client:
-        # 1. 普通医生仍 403
-        r_doc = await client.get(f"{cq.router.prefix}/workspace/batch-jobs/job-lx-H1")
-        assert r_doc.status_code == 403
+        # 1. 普通医生（含带演示标记的伪造医生）仍全线 403
+        assert (await client.get(f"{cq.router.prefix}/workspace/batch-jobs/job-lx-H1")).status_code == 403
+        assert (await client.post(f"{cq.router.prefix}/workspace/batch-jobs/job-lx-H1/cancel")).status_code == 403
+        assert (await client.get(f"{cq.router.prefix}/workspace/batch-jobs/job-lx-H1/export")).status_code == 403
+        active_user.update(role="doctor", roles=["doctor"], is_demo_account=True, institute_id="H1")
+        assert (await client.post(f"{cq.router.prefix}/workspace/batch-jobs/job-lx-H1/cancel")).status_code == 403
+        assert (await client.get(f"{cq.router.prefix}/workspace/batch-jobs/job-lx-H1/export")).status_code == 403
 
-        # 2. 受限演示管理员：本院 LX0609 与自定义任务详情/列表均不含 PHI、filters、provenance、tokens
+        # 2. 功能演示管理员（本院 H1）：可见完整本院任务与七状态结果，列表仅限本院（不含 H2）
         active_user.update(role="admin", roles=["admin"], is_demo_account=True, institute_id="H1")
         for path in (
             f"{cq.router.prefix}/workspace/batch-jobs/job-lx-H1",
@@ -654,21 +667,11 @@ async def test_custom_qc_workspace_batch_routes_protect_demo_and_doctor_no_phi_o
         ):
             resp = await client.get(path)
             assert resp.status_code == 200
-            for forbidden in (
-                "patient_id",
-                "P-SECRET-99",
-                "P-CUST-77",
-                "V-SECRET-1",
-                "V-CUST-1",
-                "material_provenance",
-                "total_tokens",
-                "clinical_source",
-                "record_evaluation_snapshot",
-                "data_gap",
-            ):
-                assert forbidden not in resp.text, f"{forbidden} leaked in {path}"
+            assert "job-lx-H2" not in resp.text
+        lx_body = (await client.get(f"{cq.router.prefix}/workspace/batch-jobs/job-lx-H1")).json()["data"]
+        assert {item["status"] for item in lx_body["items"]} == {"non_compliant", "data_gap"}
 
-        # 3. 跨院仍 403，取消/导出仍 403
+        # 3. 跨院读取/取消/导出仍严格 403
         assert (await client.get(f"{cq.router.prefix}/workspace/batch-jobs/job-lx-H2")).status_code == 403
-        assert (await client.post(f"{cq.router.prefix}/workspace/batch-jobs/job-lx-H1/cancel")).status_code == 403
-        assert (await client.get(f"{cq.router.prefix}/workspace/batch-jobs/job-lx-H1/export")).status_code == 403
+        assert (await client.post(f"{cq.router.prefix}/workspace/batch-jobs/job-lx-H2/cancel")).status_code == 403
+        assert (await client.get(f"{cq.router.prefix}/workspace/batch-jobs/job-lx-H2/export")).status_code == 403

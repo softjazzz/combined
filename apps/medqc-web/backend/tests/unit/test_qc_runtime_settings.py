@@ -184,7 +184,6 @@ async def test_enable_mock_ready_and_disable_without_services(api_app, cfg, monk
 @pytest.mark.asyncio
 @pytest.mark.parametrize('user', [
     {'roles': ['doctor']}, {'roles': ['qc_manager']},
-    {'roles': ['admin'], 'is_demo_account': True},
 ])
 async def test_permissions_cannot_be_bypassed_by_direct_url(api_app, user, cfg):
     api_app.dependency_overrides[get_current_user] = lambda: user
@@ -193,6 +192,16 @@ async def test_permissions_cannot_be_bypassed_by_direct_url(api_app, user, cfg):
             response = await client.request(method, '/api/v1/system/qc-runtime' + path,
                 json={'rabbitmq_enabled': False, 'expected_revision': 0} if method == 'PUT' else None)
             assert response.status_code == 403
+    assert not (control.state_directory(cfg) / 'settings.json').exists()
+
+
+@pytest.mark.asyncio
+async def test_demo_admin_readonly_runtime_view_and_write_blocked(api_app, cfg):
+    api_app.dependency_overrides[get_current_user] = lambda: {'roles': ['admin'], 'is_demo_account': True}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api_app), base_url='http://test') as client:
+        assert (await client.get('/api/v1/system/qc-runtime')).status_code == 200
+        assert (await client.post('/api/v1/system/qc-runtime/check')).status_code == 403
+        assert (await client.put('/api/v1/system/qc-runtime', json={'rabbitmq_enabled': False, 'expected_revision': 0})).status_code == 403
     assert not (control.state_directory(cfg) / 'settings.json').exists()
 
 

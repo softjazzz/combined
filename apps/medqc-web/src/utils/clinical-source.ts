@@ -45,7 +45,7 @@ export function resetClinicalSourceMode(): void {
 }
 
 const ORDINARY_CLINICAL_API_RE =
-  /^\/api\/(?:v1\/)?(?:medical-records|emr|discharge-records|records|qc\/sichuan)(?:\/|$)/u
+  /^\/api\/(?:v1\/)?(?:medical-records|emr|discharge-records|patient-panorama|records|qc\/sichuan)(?:\/|$)/u
 const FALLBACK_AWARE_CLINICAL_API_RE =
   /^\/api\/v1\/(?:workstation|frontpage-qc|quality-reports|core-system-reports|custom-qc\/workspace)(?:\/|\?|$)/u
 
@@ -71,11 +71,24 @@ function isMdtClinicalRequest(url: string, method: string) {
   return method === 'GET' && /^\/[\w-]{1,128}(?:\/(?:evidence|replay-comparison|export))?$/u.test(suffix)
 }
 
+function isAllMaterialCopyBatchPayload(data: unknown): boolean {
+  if (!data || typeof data !== 'object') return false
+  const refs = (data as { record_refs?: unknown }).record_refs
+  if (!Array.isArray(refs) || refs.length === 0) return false
+  return refs.every((ref) => {
+    if (!ref || typeof ref !== 'object') return false
+    const patientId = String((ref as { patient_id?: unknown }).patient_id ?? '').trim()
+    const visitId = String((ref as { visit_id?: unknown }).visit_id ?? '').trim()
+    return patientId.startsWith('pdfp_') && visitId.startsWith('pdfv_')
+  })
+}
+
 /** 普通病历默认固定东华；仅在后端显式开启 legacy_compat 时按页签来源透传；历史任务和已登记材料由后端专用路径解析。 */
 export function clinicalSourceForRequest(
   url?: string,
   method = 'GET',
   params?: Record<string, unknown>,
+  data?: unknown,
 ): string | undefined {
   if (!url || typeof window === 'undefined') return undefined
   const isOrdinaryClinicalPath =
@@ -87,6 +100,13 @@ export function clinicalSourceForRequest(
     params && typeof params === 'object' && String(params.job_id ?? '').trim(),
   )
   if (isOrdinaryClinicalPath) {
+    if (
+      method.toUpperCase() === 'POST' &&
+      request.pathname === '/api/v1/qc/sichuan/workspace/batch-jobs' &&
+      isAllMaterialCopyBatchPayload(data)
+    ) {
+      return undefined
+    }
     if (
       method.toUpperCase() === 'GET' &&
       [

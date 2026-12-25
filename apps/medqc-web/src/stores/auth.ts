@@ -6,6 +6,18 @@ import { effectiveRoles } from '@/utils/effectiveRoles'
 import type { LoginRequest, RegisterRequest } from '@/types'
 import { message } from 'ant-design-vue'
 
+export interface DemoCapabilities {
+  is_demo_account: boolean
+  full_business_access: boolean
+  can_view_all_qc_results: boolean
+  can_export_qc_results: boolean
+  can_use_clinical_ai: boolean
+  can_use_custom_qc_demo: boolean
+  can_view_sync_and_system_readonly: boolean
+  production_mutations_blocked: boolean
+  mdt_prepare_enabled: boolean
+}
+
 // 简化的用户类型定义
 interface User {
   id: string
@@ -24,6 +36,7 @@ interface User {
   bio?: string
   role?: string
   is_demo_account?: boolean
+  demo_capabilities?: DemoCapabilities
   notifications?: {
     email: boolean
     sms: boolean

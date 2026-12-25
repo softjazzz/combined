@@ -221,25 +221,9 @@ def _workstation_filters(
 
 
 def _is_restricted_demo_account(current_user: Optional[Dict[str, Any]]) -> bool:
-    if not isinstance(current_user, dict):
-        return False
-    roles = {
-        str(role).strip().lower()
-        for role in (current_user.get("roles") or [])
-        if isinstance(role, str) and role.strip()
-    }
-    single_role = current_user.get("role")
-    if isinstance(single_role, str) and single_role.strip():
-        roles.add(single_role.strip().lower())
-    if roles & _DEMO_PRIVILEGED_ROLES:
-        return False
-    explicit_flag = current_user.get("is_demo_account")
-    if explicit_flag is False:
-        return False
-    if explicit_flag is True:
-        return True
-    email = str(current_user.get("email") or "").strip().lower()
-    return bool(email and email in DEFAULT_DEMO_USER_EMAILS)
+    from ..services.qc_workspace.result_role_projection import is_restricted_result_viewer
+
+    return is_restricted_result_viewer(current_user)
 
 
 def _empty_demo_workstation_payload(parameters: Dict[str, Any]) -> Dict[str, Any]:

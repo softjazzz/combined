@@ -22,7 +22,7 @@ from ..schemas.mdt_material import (
 from ..services.case_material_snapshot import source_binding
 from ..services.clinical_source_contract import KEYS
 from ..services.doctor_case_scope import get_case_access_scope
-from ..services.mdt_material import context
+from ..services.mdt_material import context, runner as mdt_runner
 from ..services.mdt_material.access import (
     PREPARE_PATH,
     ROOT,
@@ -38,8 +38,9 @@ from ..services.mdt_material.privacy import ModelFailure, PrivacyBlocked
 from ..services.mdt_material.repository import MaterialRepository
 from ..services.mdt_material.review import ReviewService, sanitize_doctor_stats, validated_inputs
 from ..services.mdt_material.suggestions import suggest
+from ..services.product_activation import require_product_activation
 
-router = APIRouter(tags=["mdt-materials"])
+router = APIRouter(tags=["mdt-materials"], dependencies=[Depends(require_product_activation)])
 
 
 def _result(request, response, data):
@@ -163,6 +164,7 @@ def submit(
         data["cutoff_time"] = ctx.snapshot.cutoff_time.isoformat()
         reauthorize(owner["actor_id"], case)
         ref = repository().submit_material(**owner, request=data)
+        mdt_runner.ensure_started(request.app)
         return _result(request, response, ref)
 
 

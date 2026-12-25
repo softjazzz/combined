@@ -327,6 +327,16 @@ def _reject_restricted_demo_account(
         raise HTTPException(status_code=403, detail=detail)
 
 
+def _reject_non_business_demo_workspace_op(
+    current_user: Optional[Dict[str, Any]],
+    detail: str = "受限演示账号禁止执行该工作台操作",
+) -> None:
+    from ..core.demo_policy import is_demo_business_full_access
+
+    if _is_restricted_demo_account(current_user) and not is_demo_business_full_access(current_user):
+        raise HTTPException(status_code=403, detail=detail)
+
+
 def _require_global_admin(
     current_user: Optional[Dict[str, Any]],
     detail: str = "仅全局管理员允许发布全局自定义规则",
@@ -890,7 +900,7 @@ async def generate_prompt(
     payload: PromptGenerateRequest,
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
-    _reject_restricted_demo_account(current_user, "演示账号禁止生成自定义质控 Prompt")
+    _reject_non_business_demo_workspace_op(current_user, "演示账号禁止生成自定义质控 Prompt")
     trace_id = get_trace_id(request)
     with llm_observation_context(
         business_scene="custom_qc_prompt_generation",
@@ -918,7 +928,7 @@ async def test_custom_qc_single(
     current_user: Dict[str, Any] = Depends(get_current_user),
     qc_service: SichuanQCService = Depends(get_custom_qc_service),
 ):
-    _reject_restricted_demo_account(current_user, "演示账号禁止执行自定义质控试跑")
+    _reject_non_business_demo_workspace_op(current_user, "演示账号禁止执行自定义质控试跑")
     if not payload.records:
         raise HTTPException(status_code=422, detail="至少需要提供一条病历")
     ensure_record_medical_text([record.model_dump() for record in payload.records])
@@ -958,7 +968,7 @@ async def test_custom_qc_batch(
     current_user: Dict[str, Any] = Depends(get_current_user),
     qc_service: SichuanQCService = Depends(get_custom_qc_service),
 ):
-    _reject_restricted_demo_account(current_user, "演示账号禁止执行自定义质控批量试跑")
+    _reject_non_business_demo_workspace_op(current_user, "演示账号禁止执行自定义质控批量试跑")
     if not payload.records:
         raise HTTPException(status_code=422, detail="至少需要提供一条病历")
     record_dicts = [record.model_dump() for record in payload.records]
@@ -1080,7 +1090,7 @@ async def create_workspace_draft(
     current_user: Dict[str, Any] = Depends(get_current_user),
     workspace: CustomQCWorkspaceService = Depends(get_workspace_service),
 ):
-    _reject_restricted_demo_account(current_user, "演示账号禁止创建规则草稿")
+    _reject_non_business_demo_workspace_op(current_user, "演示账号禁止创建规则草稿")
     draft = await run_in_threadpool(
         workspace.create_draft,
         created_by=_current_user_id(current_user),
@@ -1101,7 +1111,7 @@ async def update_workspace_draft(
     current_user: Dict[str, Any] = Depends(get_current_user),
     workspace: CustomQCWorkspaceService = Depends(get_workspace_service),
 ):
-    _reject_restricted_demo_account(current_user, "演示账号禁止修改规则草稿")
+    _reject_non_business_demo_workspace_op(current_user, "演示账号禁止修改规则草稿")
     updated = await run_in_threadpool(
         workspace.update_draft,
         draft_id=draft_id,
@@ -1124,7 +1134,7 @@ async def delete_workspace_draft(
     current_user: Dict[str, Any] = Depends(get_current_user),
     workspace: CustomQCWorkspaceService = Depends(get_workspace_service),
 ):
-    _reject_restricted_demo_account(current_user, "演示账号禁止删除规则草稿")
+    _reject_non_business_demo_workspace_op(current_user, "演示账号禁止删除规则草稿")
     ok = await run_in_threadpool(
         workspace.delete_draft,
         draft_id=draft_id,
@@ -1146,7 +1156,7 @@ async def generate_workspace_draft_prompt(
     current_user: Dict[str, Any] = Depends(get_current_user),
     workspace: CustomQCWorkspaceService = Depends(get_workspace_service),
 ):
-    _reject_restricted_demo_account(current_user, "演示账号禁止生成规则 Prompt")
+    _reject_non_business_demo_workspace_op(current_user, "演示账号禁止生成规则 Prompt")
     draft = await run_in_threadpool(
         workspace.get_draft,
         draft_id=draft_id,
@@ -1420,7 +1430,7 @@ async def test_workspace_single(
     current_user: Dict[str, Any] = Depends(get_current_user),
     workspace: CustomQCWorkspaceService = Depends(get_workspace_service),
 ):
-    _reject_restricted_demo_account(current_user, "演示账号禁止执行工作台单病历试跑")
+    _reject_non_business_demo_workspace_op(current_user, "演示账号禁止执行工作台单病历试跑")
     if not payload.records:
         raise HTTPException(status_code=422, detail="至少需要提供一条病历")
 
@@ -1494,7 +1504,7 @@ async def test_workspace_batch(
     current_user: Dict[str, Any] = Depends(get_current_user),
     workspace: CustomQCWorkspaceService = Depends(get_workspace_service),
 ):
-    _reject_restricted_demo_account(current_user, "演示账号禁止执行工作台批量试跑")
+    _reject_non_business_demo_workspace_op(current_user, "演示账号禁止执行工作台批量试跑")
     if not payload.records:
         raise HTTPException(status_code=422, detail="至少需要提供一条病历")
 
@@ -1610,7 +1620,7 @@ async def create_workspace_batch_job(
     current_user: Dict[str, Any] = Depends(require_product_activation),
     workspace: CustomQCWorkspaceService = Depends(get_workspace_service),
 ):
-    _reject_restricted_demo_account(current_user, "演示账号禁止创建批量质控任务")
+    _reject_non_business_demo_workspace_op(current_user, "演示账号禁止创建批量质控任务")
     from ..services.saved_result_access import check_saved_result_institute
 
     created_by = _current_user_id(current_user)
@@ -1911,7 +1921,7 @@ async def cancel_workspace_batch_job(
     current_user: Dict[str, Any] = Depends(get_current_user),
     workspace: CustomQCWorkspaceService = Depends(get_workspace_service),
 ):
-    _reject_restricted_demo_account(current_user, "演示账号禁止取消批量质控任务")
+    _reject_non_business_demo_workspace_op(current_user, "演示账号禁止取消批量质控任务")
     institute_scope = await _resolve_workspace_institute_scope(current_user)
     existing = await run_in_threadpool(
         workspace.get_batch_job,
@@ -1944,7 +1954,7 @@ async def export_workspace_batch_job(
     current_user: Dict[str, Any] = Depends(get_current_user),
     workspace: CustomQCWorkspaceService = Depends(get_workspace_service),
 ):
-    _reject_restricted_demo_account(current_user, "演示账号禁止导出批量质控结果")
+    _reject_non_business_demo_workspace_op(current_user, "演示账号禁止导出批量质控结果")
     institute_scope = await _resolve_workspace_institute_scope(current_user)
     job = await run_in_threadpool(
         workspace.get_batch_job,

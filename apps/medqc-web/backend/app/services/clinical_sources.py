@@ -205,7 +205,12 @@ async def prepare_task_material_request(request: Request) -> None:
         "/api/v1/discharge-records/draft-session/load",
         "/api/v1/discharge-records/lab-trends",
     }
-    if not is_supported_post and not is_discharge_draft_write:
+    is_panorama_post = (
+        request.method == "POST"
+        and request.url.path.startswith("/api/v1/patient-panorama/")
+        and request.url.path.endswith(("/summary", "/ward-round/focus", "/ward-round/ai-briefing"))
+    )
+    if not is_supported_post and not is_discharge_draft_write and not is_panorama_post:
         return
     try:
         payload = await request.json()
@@ -217,6 +222,20 @@ async def prepare_task_material_request(request: Request) -> None:
         fields = ("institute_id", "patient_id", "visit_id")
         if all(isinstance(payload.get(k), str) and payload[k].strip() for k in fields):
             request.state.remediation_result_identity = {k: payload[k].strip() for k in fields}
+        return
+    if is_panorama_post:
+        parts = [part for part in request.url.path.split("/") if part]
+        # /api/v1/patient-panorama/{visit_id}/summary or /ward-round/...
+        visit_from_path = parts[3] if len(parts) >= 4 else ""
+        inst_val = str(payload.get("institute_id") or "").strip()
+        pat_val = str(payload.get("patient_id") or "").strip()
+        vis_val = str(payload.get("visit_id") or visit_from_path or "").strip()
+        if inst_val and pat_val and vis_val:
+            request.state.remediation_result_identity = {
+                "institute_id": inst_val,
+                "patient_id": pat_val,
+                "visit_id": vis_val,
+            }
         return
     if request.url.path in WORKSPACE_REMEDIATION_COPY_PATHS:
         # 预览会同时传 job_id 和三坐标。latest / previous_valid 必须与单病例结果同源；
@@ -271,6 +290,7 @@ def prepare_request(request: Request) -> None:
         "/api/v1/quality-reports",
         "/api/v1/core-system-reports",
         "/api/v1/custom-qc/workspace",
+        "/api/v1/patient-panorama",
     )
     paths = (
         "/api/medical-records",
@@ -361,7 +381,18 @@ def prepare_request(request: Request) -> None:
                 raise PipelineError("clinical_source_selection_conflict", 409)
             request.state.clinical_source = selection
         else:
-            settings = configuration()
+            try:
+                settings = configuration()
+            except PipelineError as config_exc:
+                if (
+                    path.startswith("/api/v1/patient-panorama")
+                    and not (header or query)
+                    and config_exc.code == "clinical_source_configuration_unavailable"
+                    and os.getenv("ENV", "development").lower() not in {"prod", "production"}
+                ):
+                    request.state.clinical_source = legacy_snapshot()
+                    return
+                raise
             # 单源部署不允许旧链接切回原库；兼容模式仅供保留原部署与隔离回归。
             if fixed_cdm():
                 if (header or query) not in (None, INDEPENDENT_CDM):

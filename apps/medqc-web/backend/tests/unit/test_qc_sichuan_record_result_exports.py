@@ -316,8 +316,8 @@ def test_current_filter_excel_rechecks_loaded_count_after_scope_changes(client, 
         ("admin@medqc.com", ["admin"], False, 200),
         ("qc@medqc.com", ["qc_manager"], False, 200),
         ("sync_admin@medqc.com", ["sync_admin"], True, 200),
-        ("admin@medqc.com", ["admin"], True, 403),
-        ("qc@medqc.com", ["qc_manager"], True, 403),
+        ("admin@medqc.com", ["admin"], True, 200),
+        ("qc@medqc.com", ["qc_manager"], True, 200),
     ],
 )
 def test_builtin_demo_management_account_can_export_record_results(

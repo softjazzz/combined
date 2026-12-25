@@ -436,7 +436,10 @@ async def execute(
     payload: Dict[str, Any],
     current_user: dict = Depends(require_roles("admin", "qc_manager", "super_admin")),
 ):
-    _reject_restricted_demo_account(current_user, "演示账号禁止执行语义规则试跑")
+    from ..core.demo_policy import is_demo_business_full_access
+
+    if not is_demo_business_full_access(current_user):
+        _reject_restricted_demo_account(current_user, "演示账号禁止执行语义规则试跑")
     content = (payload.get("input_data") or {}).get("content", "")
     compliant = len(content) > 0
     return success_response(
@@ -463,7 +466,10 @@ async def batch_execute(
     payload: Dict[str, Any],
     current_user: dict = Depends(require_roles("admin", "qc_manager", "super_admin")),
 ):
-    _reject_restricted_demo_account(current_user, "演示账号禁止批量试跑语义规则")
+    from ..core.demo_policy import is_demo_business_full_access
+
+    if not is_demo_business_full_access(current_user):
+        _reject_restricted_demo_account(current_user, "演示账号禁止批量试跑语义规则")
     rule_ids: List[str] = payload.get("rule_ids", [])
     input_data = payload.get("input_data", {})
     results = []

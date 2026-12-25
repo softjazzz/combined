@@ -1206,7 +1206,9 @@ def _can_view_result_trace(current_user: Optional[Dict[str, Any]]) -> bool:
 def _can_export_record_results(current_user: Optional[Dict[str, Any]]) -> bool:
     if not current_user:
         return False
-    if _is_restricted_demo_account(current_user):
+    from ..core.demo_policy import is_demo_business_full_access
+
+    if _is_restricted_demo_account(current_user) and not is_demo_business_full_access(current_user):
         return False
     return bool(
         _extract_user_roles(current_user).intersection(
@@ -1254,6 +1256,16 @@ def _reject_restricted_demo_account(
     detail: str = "演示账号禁止执行该操作",
 ) -> None:
     if _is_restricted_demo_account(current_user):
+        raise HTTPException(status_code=403, detail=detail)
+
+
+def _reject_non_business_demo_exec(
+    current_user: Optional[Dict[str, Any]],
+    detail: str = "受限演示账号禁止执行该试跑操作",
+) -> None:
+    from ..core.demo_policy import is_demo_business_full_access
+
+    if _is_restricted_demo_account(current_user) and not is_demo_business_full_access(current_user):
         raise HTTPException(status_code=403, detail=detail)
 
 
@@ -1722,7 +1734,7 @@ async def evaluate_fast(
     - plan_c: 方案C - 平衡版（提取【检查要点】+【判定逻辑】）
     """
     try:
-        _reject_restricted_demo_account(current_user, "演示账号禁止执行快速质控试跑")
+        _reject_non_business_demo_exec(current_user, "演示账号禁止执行快速质控试跑")
         scoped_qc_service = _request_scoped_qc_service(
             qc_service,
             current_user=current_user,
@@ -1754,7 +1766,7 @@ async def evaluate(
     qc_service: SichuanQCService = Depends(get_qc_service),
 ):
     try:
-        _reject_restricted_demo_account(current_user, "演示账号禁止执行质控试跑")
+        _reject_non_business_demo_exec(current_user, "演示账号禁止执行质控试跑")
         scoped_qc_service = _request_scoped_qc_service(
             qc_service,
             current_user=current_user,
@@ -1944,7 +1956,7 @@ async def evaluate_bundle(
     qc_service: SichuanQCService = Depends(get_qc_service),
 ):
     try:
-        _reject_restricted_demo_account(current_user, "演示账号禁止执行质控试跑")
+        _reject_non_business_demo_exec(current_user, "演示账号禁止执行质控试跑")
         from ..services.saved_result_access import (
             check_saved_result_institute,
             saved_result_institute_scope,
@@ -2017,7 +2029,7 @@ async def evaluate_rule_for_visit(
     qc_service: SichuanQCService = Depends(get_qc_service),
 ):
     try:
-        _reject_restricted_demo_account(current_user, "演示账号禁止执行规则试跑")
+        _reject_non_business_demo_exec(current_user, "演示账号禁止执行规则试跑")
         from ..services.saved_result_access import (
             check_saved_result_institute,
             saved_result_institute_scope,
@@ -2074,7 +2086,7 @@ async def evaluate_batch(
     qc_service: SichuanQCService = Depends(get_qc_service)
 ):
     try:
-        _reject_restricted_demo_account(current_user, "演示账号禁止执行批量质控试跑")
+        _reject_non_business_demo_exec(current_user, "演示账号禁止执行批量质控试跑")
         _enforce_sc_source_guard(
             qc_service,
             context="evaluate_batch",
@@ -2628,17 +2640,31 @@ async def admit_workspace_batch_job(request, payload, current_user, qc_service, 
         collect_kwargs["institute_id"] = institute_scope
     if verified_aliases:
         collect_kwargs["verified_aliases"] = verified_aliases
+    from ..services.data_pipeline_settings import PipelineError
+
     admission_reader = getattr(workspace, "collect_records_for_admission", None)
-    if is_direct_native_selection and callable(admission_reader):
-        records, scene_rejections = admission_reader(**collect_kwargs)
-        if scene_rejections:
-            raise HTTPException(status_code=422, detail={
-                "code": "case_scene_admission_failed",
-                "message": "所选病例场景未确认或与质控范围不符，请核对逐项原因。",
-                "cases": scene_rejections,
-            })
-    else:
-        records = workspace.collect_records(**collect_kwargs)
+    try:
+        if is_direct_native_selection and callable(admission_reader):
+            records, scene_rejections = admission_reader(**collect_kwargs)
+            if scene_rejections:
+                raise HTTPException(status_code=422, detail={
+                    "code": "case_scene_admission_failed",
+                    "message": "所选病例场景未确认或与质控范围不符，请核对逐项原因。",
+                    "cases": scene_rejections,
+                })
+        else:
+            records = workspace.collect_records(**collect_kwargs)
+    except HTTPException:
+        raise
+    except PipelineError as exc:
+        msg = (
+            "当前东华 CDM 数据源不支持「今日在院」实时筛选，请切换为「全部」或直接勾选具体病历后发起质控"
+            if exc.code == "clinical_source_live_status_not_supported"
+            else exc.code
+        )
+        raise HTTPException(status_code=exc.status, detail=msg) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     if scheduled_origin is not None:
         if any(str(record.get("institute_id") or "") != scheduled_origin["institute_id"] for record in records):
             raise HTTPException(403, "定时计划候选机构不匹配")
@@ -4720,8 +4746,6 @@ async def export_workspace_batch_job(
     format: str = Query("xlsx"),
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
-    if _is_restricted_demo_account(current_user):
-        raise HTTPException(status_code=403, detail="演示账号无权导出批量任务结果")
     if not _can_export_record_results(current_user):
         raise HTTPException(status_code=403, detail="当前账号无权导出质控结果")
     institute_scope = await run_in_threadpool(
@@ -5437,7 +5461,7 @@ async def test_rule(
     ),
 ):
     """测试单条质控规则的有效性和正确性"""
-    _reject_restricted_demo_account(current_user, "演示账号禁止执行规则试跑")
+    _reject_non_business_demo_exec(current_user, "演示账号禁止执行规则试跑")
     try:
         target_rule, is_luxian_wrapper = _load_single_test_rule(qc_service, req.rule_id)
         if target_rule is None:

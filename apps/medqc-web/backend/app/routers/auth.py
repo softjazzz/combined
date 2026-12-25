@@ -9,6 +9,7 @@ from ..schemas.auth import UserUpdate, LoginRequest, RefreshTokenRequest
 from ..schemas.registration import RegistrationCreate, RegistrationStatusQuery
 from ..core.rate_limit import enforce_rate_limit
 from ..core.settings import get_settings
+from ..core.demo_policy import build_demo_capabilities, reject_demo_production_mutation
 from ..core.roles import effective_roles
 from ..core.security import (
     create_access_token,
@@ -65,6 +66,13 @@ def _find_user_by_account(account: str) -> dict | None:
 
 def _user_payload(user: dict) -> dict:
     normalized_email = str(user.get("email") or "").strip().lower()
+    is_demo = (
+        user["is_demo_account"]
+        if isinstance(user.get("is_demo_account"), bool)
+        else normalized_email in DEFAULT_DEMO_USER_EMAILS
+    )
+    roles = effective_roles(user["roles"])
+    principal = {**user, "roles": roles, "is_demo_account": is_demo}
     return {
         "id": user["id"],
         "email": user["email"],
@@ -73,13 +81,14 @@ def _user_payload(user: dict) -> dict:
         "institute_id": str(user.get("institute_id") or "").strip(),
         "is_active": bool(user.get("is_active", True)),
         "department": user["department"],
-        "roles": effective_roles(user["roles"]),
+        "roles": roles,
         "avatar": user["avatar"],
         "phone": user["phone"],
         "bio": user["bio"],
         "created_at": user["created_at"],
         "last_login": user["last_login"],
-        "is_demo_account": normalized_email in DEFAULT_DEMO_USER_EMAILS,
+        "is_demo_account": is_demo,
+        "demo_capabilities": build_demo_capabilities(principal),
     }
 
 
@@ -229,6 +238,7 @@ async def update_password(
     current_user: dict = Depends(get_current_user),
 ):
     user = current_user
+    reject_demo_production_mutation(user, "演示账号禁止修改登录密码")
     if not current_password or not current_password.strip():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="当前密码不能为空")
     if not new_password or not new_password.strip():

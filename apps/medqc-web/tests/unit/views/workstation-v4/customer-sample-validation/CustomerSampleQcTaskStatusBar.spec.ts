@@ -301,7 +301,7 @@ describe('CustomerSampleQcTaskStatusBar', () => {
   })
 
   it.each<[string, User]>([
-    ['演示管理员', { id: 'demo-admin', roles: [UserRole.ADMIN], is_demo_account: true }],
+    ['带演示标记的纯医生', { id: 'demo-doctor', roles: [UserRole.DOCTOR], is_demo_account: true }],
     ['普通非全量用户', { id: 'regular-user', roles: [UserRole.QC_STAFF] }],
   ])('%s的实时栏只展示非内部确定问题', async (_name, user) => {
     setActivePinia(createPinia())
@@ -374,7 +374,7 @@ describe('CustomerSampleQcTaskStatusBar', () => {
     setActivePinia(createPinia())
     vi.mocked(ApiService.getCurrentUser).mockResolvedValue({
       success: true,
-      data: { id: 'demo-admin', roles: [UserRole.ADMIN], is_demo_account: true },
+      data: { id: 'demo-doctor', roles: [UserRole.DOCTOR], is_demo_account: true },
     })
     await useAuthStore().initialize()
     const wrapper = mount(CustomerSampleQcTaskStatusBar, {

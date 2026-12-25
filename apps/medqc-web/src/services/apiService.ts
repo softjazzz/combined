@@ -203,6 +203,7 @@ apiClient.interceptors.request.use(
       config.url,
       config.method,
       config.params as Record<string, unknown> | undefined,
+      config.data,
     )
     if (source) {
       config.headers = config.headers || {}

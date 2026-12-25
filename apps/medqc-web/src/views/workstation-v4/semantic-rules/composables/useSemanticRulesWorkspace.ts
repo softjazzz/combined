@@ -728,7 +728,10 @@ export function useSemanticRulesWorkspace() {
     const isLuxianRuleSet = queryState.ruleSetKey === LUXIAN_0609_RULE_SET_KEY
     const ruleIds = isLuxianRuleSet
       ? []
-      : filteredRules.value.map((rule) => rule.rule_id).filter(Boolean)
+      : filteredRules.value
+          .filter((rule) => rule.release_scope !== 'acceptance_only')
+          .map((rule) => rule.rule_id)
+          .filter(Boolean)
     if (!isLuxianRuleSet && !ruleIds.length) {
       message.info('当前没有可执行的规则')
       return

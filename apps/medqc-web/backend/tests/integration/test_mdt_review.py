@@ -208,7 +208,7 @@ def test_discharged_live_versions_are_readable_but_never_reopened(
     assert locked["content_json"] == signed["content_json"]
     assert client.get(url + "/export", params={**query, "revision": archived["revision"]}).status_code == 409
     assert events(pg, url).count(("export", "doctor-a")) == 1
-    monkeypatch.delenv("MEDQC_MDT_REVIEW_ENABLED")
+    monkeypatch.setenv("MEDQC_MDT_REVIEW_ENABLED", "0")
     preview = data(client.get(draft_url, params=CASE))
     assert preview["source_outdated"] and preview["content_json"] == draft["content_json"]
 
@@ -229,8 +229,8 @@ def test_untrusted_input_and_disabled_review_cannot_change_the_draft(draft, monk
         assert rejected.status_code == 422
     other = {**CASE, "patient_id": "P-colleague", "visit_id": "V-colleague"}
     assert client.post(url + "/review", params=other, headers=DIRECTOR, json=revision).status_code == 404
-    assert client.get(url + "/export", params={**CASE, "format": "text"}).status_code in (403, 404, 409)
-    monkeypatch.delenv("MEDQC_MDT_REVIEW_ENABLED")
+    assert client.get(url + "/export", params={**CASE, "format": "text"}).status_code in (403, 404, 409, 422)
+    monkeypatch.setenv("MEDQC_MDT_REVIEW_ENABLED", "0")
     assert client.post(url + "/review", params=CASE, json=revision).status_code == 404
     assert client.patch(url + SUMMARY, params=CASE, json={**revision, **EDIT}).status_code == 404
     assert client.get(url + "/evidence", params={**CASE, "fact_ids": "F001"}).status_code == 404
@@ -522,7 +522,7 @@ def test_concurrent_review_commits_once_then_archive_is_read_only(draft, pg, mon
     log = events(pg, url)
     assert [actor for action, actor in log if action == "review"] == [signer]
     assert [actor for action, actor in log if action == "archive"] == ["dept-dir"]
-    monkeypatch.delenv("MEDQC_MDT_REVIEW_ENABLED")
+    monkeypatch.setenv("MEDQC_MDT_REVIEW_ENABLED", "0")
     assert client.get(url, params=CASE).status_code == 404
     assert all(
         item["material_id"] != view["material_id"]

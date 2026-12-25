@@ -5,6 +5,12 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, Optional
 
+from ...core.demo_policy import (
+    can_view_full_qc_results,
+    extract_normalized_roles,
+    is_demo_business_full_access,
+    is_demo_production_mutation_blocked,
+)
 from ...core.roles import effective_roles
 from ..luxian_0609.customer_renderer import (
     ensure_seven_state_fields,
@@ -19,37 +25,31 @@ _CONFIRMED_ISSUES_FULL_RESULT_ROLES = frozenset(
 
 
 def extract_viewer_roles(current_user: Optional[Mapping[str, Any]]) -> set[str]:
-    if not isinstance(current_user, Mapping):
-        return set()
-    raw_roles = current_user.get("roles")
-    roles: set[str] = set()
-    if isinstance(raw_roles, (list, tuple, set, frozenset)):
-        roles.update(effective_roles([str(r) for r in raw_roles if r]))
-    elif isinstance(raw_roles, str) and raw_roles.strip():
-        roles.update(effective_roles([raw_roles.strip()]))
-    single = str(current_user.get("role") or "").strip()
-    if single:
-        roles.update(effective_roles([single]))
-    return {r.strip().lower() for r in roles if isinstance(r, str) and r.strip()}
+    return extract_normalized_roles(current_user)
 
 
 def is_restricted_demo_account(current_user: Optional[Mapping[str, Any]]) -> bool:
-    """统一受限演示账号判定：显式 is_demo_account==True 且不具备全局运维角色。"""
-    if not isinstance(current_user, Mapping):
-        return False
-    if current_user.get("is_demo_account") is not True:
-        return False
-    return not bool(extract_viewer_roles(current_user).intersection(_DEMO_FULL_RESULT_ROLES))
+    """统一受限演示账号判定（破坏性写操作与内部排障保护边界）：
+    显式 is_demo_account==True 且不具备全局运维角色（sync_admin/super_admin/developer）。
+    """
+    return is_demo_production_mutation_blocked(current_user)
 
 
 def is_restricted_result_viewer(current_user: Optional[Mapping[str, Any]]) -> bool:
-    """统一后端结果可见角色策略：受限演示账号或纯医生仅可看已确认问题，不得暴露资料缺口与技术诊断。"""
-    if is_restricted_demo_account(current_user):
-        return True
+    """统一后端结果可见角色策略：
+    - 具备全业务体验授权的演示账号（admin/qc_manager）与正式管理/质控角色均可查看全部七状态（S01-S07）；
+    - 纯医生或无管理角色的其他演示账号仍仅可看已确认问题（S02），不扩大普通医生权限。
+    """
     if not isinstance(current_user, Mapping):
         return False
+    if is_demo_business_full_access(current_user):
+        return False
+    if is_restricted_demo_account(current_user):
+        return True
     roles = extract_viewer_roles(current_user)
-    return "doctor" in roles and not bool(roles.intersection(_CONFIRMED_ISSUES_FULL_RESULT_ROLES))
+    if "doctor" in roles and not can_view_full_qc_results(current_user):
+        return True
+    return False
 
 
 _DIAGNOSTICS = (

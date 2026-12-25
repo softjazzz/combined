@@ -266,7 +266,7 @@ def test_period_stats_route_auth_institute_isolation_and_demo_trimming(
         resp = client.get("/api/v1/workstation/qc-home/period-stats?period=last_7d")
         assert resp.status_code == 403
 
-    # 2. 单院区演示账号（H1 含 1 份完成 + 1 份部分失败）：汇总与科室均对齐已完成数与总数，无法通过差值反推隐藏数
+    # 2. 单院区功能演示账号（H1 含 1 份完成 + 1 份部分失败）：严格保持单院区隔离，并展示完整部分失败统计口径
     current_user_holder["user"] = {
         "id": "u-h1-demo",
         "role": "admin",
@@ -279,16 +279,14 @@ def test_period_stats_route_auth_institute_isolation_and_demo_trimming(
     body_h1 = resp_h1.json()["data"]
     assert body_h1["scope"]["hospital_scope"] == "institute"
     assert body_h1["kpis"]["qc_record_total"] == 2
-    assert body_h1["kpis"]["qc_completed_total"] == 2
-    assert body_h1["kpis"]["qc_partial_failed_total"] == 0
-    assert body_h1["kpis"]["qc_record_total"] - body_h1["kpis"]["qc_completed_total"] == 0
+    assert body_h1["kpis"]["qc_completed_total"] == 1
+    assert body_h1["kpis"]["qc_partial_failed_total"] == 1
     assert body_h1["kpis"]["defect_total"] == 2
     assert [d["department"] for d in body_h1["department_distribution"]] == ["骨科"]
     dept_h1 = body_h1["department_distribution"][0]
     assert dept_h1["record_total"] == 2
-    assert dept_h1["completed_record_total"] == 2
-    assert dept_h1["partial_failed_record_total"] == 0
-    assert dept_h1["record_total"] - dept_h1["completed_record_total"] == 0
+    assert dept_h1["completed_record_total"] == 1
+    assert dept_h1["partial_failed_record_total"] == 1
 
     # 3. 全局超级管理员看到 H1(2) + H2(1) = 3，自动排除合成院区 CUSTOMER_TEST，且保留真实 partial_failed=1
     current_user_holder["user"] = {

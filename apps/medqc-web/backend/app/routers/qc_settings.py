@@ -131,10 +131,12 @@ class QCSettingsUpdateRequest(BaseModel):
 @router.put("", response_model=QCSettingsResponse)
 async def update_qc_settings(
     req: QCSettingsUpdateRequest,
-    _admin_user: dict = Depends(require_global_system_admin),
+    admin_user: dict = Depends(require_global_system_admin),
 ):
     """更新质控引擎配置（部分更新）"""
-    del _admin_user
+    from ..core.demo_policy import reject_demo_production_mutation
+
+    reject_demo_production_mutation(admin_user, "演示账号禁止修改质控引擎生产配置")
     with _SETTINGS_LOCK:
         # 加载当前配置
         current, _ = _load_settings()
@@ -154,10 +156,12 @@ async def update_qc_settings(
 
 @router.post("/reset", response_model=QCSettingsResponse)
 async def reset_qc_settings(
-    _admin_user: dict = Depends(require_global_system_admin),
+    admin_user: dict = Depends(require_global_system_admin),
 ):
     """重置质控引擎配置为默认值"""
-    del _admin_user
+    from ..core.demo_policy import reject_demo_production_mutation
+
+    reject_demo_production_mutation(admin_user, "演示账号禁止重置质控引擎生产配置")
     with _SETTINGS_LOCK:
         default = QCSettingsModel()
         _save_settings(default)

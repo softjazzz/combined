@@ -7,6 +7,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 
+from ..core.demo_policy import reject_demo_production_mutation
 from ..core.response import get_trace_id, success_response
 from ..core.security import get_current_user, require_admin
 from ..services.product_activation import (
@@ -40,8 +41,9 @@ async def get_product_activation_status(
 async def activate_product(
     request: Request,
     payload: ProductActivationRequest,
-    _: dict[str, Any] = Depends(require_admin),
+    current_user: dict[str, Any] = Depends(require_admin),
 ):
+    reject_demo_production_mutation(current_user, "演示账号禁止执行产品授权激活")
     try:
         data = get_product_activation_service().activate(payload.activation_code)
     except ProductActivationError as exc:

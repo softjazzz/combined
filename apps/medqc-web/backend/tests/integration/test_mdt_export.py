@@ -139,11 +139,11 @@ def test_reauthorize_and_reject_forged_parameters_before_export(reviewed, genera
     ):
         assert download(*reviewed, **invalid).status_code == 422
     assert client.get(url + "/export", params={**CASE, "format": "text"}).status_code == 422
-    monkeypatch.delenv("MEDQC_MDT_EXPORT_ENABLED")
+    monkeypatch.setenv("MEDQC_MDT_EXPORT_ENABLED", "0")
     assert not data(client.get(url, params=CASE))["permissions"]["can_export"]
     assert download(*reviewed).status_code == 404
     monkeypatch.setenv("MEDQC_MDT_EXPORT_ENABLED", "1")
-    monkeypatch.delenv("MEDQC_MDT_REVIEW_ENABLED")
+    monkeypatch.setenv("MEDQC_MDT_REVIEW_ENABLED", "0")
     assert download(*reviewed).status_code == 404
     assert not export_events(pg, view) and not export_events(pg, director_view)
 

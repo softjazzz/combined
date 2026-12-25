@@ -1,11 +1,15 @@
 """MDT 准备只开放给具备临床职责的账号，兼任管理角色不能扩大权限。"""
 
+from dataclasses import dataclass
 import json
 import os
 import re
 from pathlib import Path
+from typing import Any, Mapping
 
 from fastapi import HTTPException, Request
+
+from ...core.demo_policy import is_demo_business_full_access
 
 ROOT = "/api/v1/mdt-materials"
 PREPARE_PATH = ROOT + "/prepare"
@@ -14,20 +18,74 @@ _MATERIAL_ID = r"(?!(?:prepare|jobs|suggestions)(?:/|$))" + _IDENTIFIER
 AUTHOR_ROLES = frozenset({"doctor", "dept_director"})
 
 
+@dataclass(frozen=True)
+class DemoMdtCaseScope:
+    """仅用于后端可信全业务演示账号的 MDT 机构级隔离范围（严格校验证明与跨机构边界）。"""
+
+    actor: Mapping[str, Any]
+    institute_id: str | None
+    department: str
+
+    def require_case(self, institute_id: str, patient_id: str, visit_id: str) -> dict[str, str]:
+        iid = str(institute_id or "").strip()
+        pid = str(patient_id or "").strip()
+        vid = str(visit_id or "").strip()
+        if not (iid and pid and vid):
+            raise HTTPException(422, "病例三键不完整")
+        if self.institute_id is not None and iid != self.institute_id:
+            from ..medical_records.detail_service import enforce_institute_access
+            from ..ordinary_case_owner import verified_current_institute
+
+            try:
+                enforce_institute_access(self.institute_id, iid, visit_id=vid, patient_id=pid)
+            except HTTPException as exc:
+                if exc.status_code != 403:
+                    raise
+                verified_current_institute(self.actor, self.institute_id, iid, pid, vid)
+        return {"institute_id": iid, "patient_id": pid, "visit_id": vid}
+
+
+def resolve_demo_mdt_scope(user: Mapping[str, Any]) -> DemoMdtCaseScope | None:
+    if not is_demo_business_full_access(user):
+        return None
+    from ..medical_records.detail_service import inspect_institute_scope
+
+    resolved = inspect_institute_scope(dict(user))
+    if resolved.kind == "missing":
+        return None
+    dept = str(user.get("department") or "").strip()
+    return DemoMdtCaseScope(
+        actor=dict(user),
+        institute_id=resolved.institute_id if resolved.kind == "institute" else None,
+        department=dept,
+    )
+
+
+_EXPLICIT_DISABLED_VALUES = frozenset({"0", "false", "no", "off", "disabled"})
+
+
+def _is_explicitly_disabled(env_name: str) -> bool:
+    raw = os.getenv(env_name)
+    return raw is not None and raw.strip().lower() in _EXPLICIT_DISABLED_VALUES
+
+
 def enabled() -> bool:
-    return os.getenv("MEDQC_MDT_PREPARE_ENABLED") == "1"
+    """MDT 随正式业务授权与账号权限默认开放；仅在显式配置禁用值时关闭。"""
+    return not _is_explicitly_disabled("MEDQC_MDT_ENABLED") and not _is_explicitly_disabled(
+        "MEDQC_MDT_PREPARE_ENABLED"
+    )
 
 
 def generation_enabled() -> bool:
-    return enabled() and os.getenv("MEDQC_MDT_GENERATION_ENABLED") == "1"
+    return enabled() and not _is_explicitly_disabled("MEDQC_MDT_GENERATION_ENABLED")
 
 
 def review_enabled() -> bool:
-    return generation_enabled() and os.getenv("MEDQC_MDT_REVIEW_ENABLED") == "1"
+    return generation_enabled() and not _is_explicitly_disabled("MEDQC_MDT_REVIEW_ENABLED")
 
 
 def export_enabled() -> bool:
-    return review_enabled() and os.getenv("MEDQC_MDT_EXPORT_ENABLED") == "1"
+    return review_enabled() and not _is_explicitly_disabled("MEDQC_MDT_EXPORT_ENABLED")
 
 
 def _unique_sites(pairs):
@@ -38,9 +96,16 @@ def _unique_sites(pairs):
 
 
 def history_only(scope) -> bool:
-    """灰度范围只认持久账号的授权机构和科室。没有明确放行时保留历史只读。"""
+    """默认不再要求额外灰度配置（由产品授权、账号角色与机构范围统一控制）。
+    若现场显式配置了 MEDQC_MDT_ROLLOUT（如 "{}" 或院科白名单），继续保留其严格禁用/只读语义。
+    """
+    if not scope:
+        return True
+    raw_policy = os.getenv("MEDQC_MDT_ROLLOUT")
+    if raw_policy is None or not raw_policy.strip():
+        return False
     try:
-        policy = os.getenv("MEDQC_MDT_ROLLOUT", "{}")
+        policy = raw_policy.strip()
         if policy.startswith("@"):
             # API 和独立 worker 可挂载同一份只读配置。逐次读取，故障时不能复用旧的放行结果。
             path = Path(policy[1:])
@@ -50,7 +115,7 @@ def history_only(scope) -> bool:
         sites = json.loads(policy, object_pairs_hook=_unique_sites)
     except (OSError, ValueError, RecursionError):
         return True
-    if not isinstance(sites, dict) or not scope or not scope.department or not scope.institute_id:
+    if not isinstance(sites, dict):
         return True
     for site, departments in sites.items():
         if (
@@ -62,7 +127,15 @@ def history_only(scope) -> bool:
             or ("*" in departments and departments != ["*"])
         ):
             return True
+    if not scope.institute_id:
+        return True
     allowed = sites.get(scope.institute_id, [])
+    if isinstance(scope, DemoMdtCaseScope):
+        if allowed == ["*"]:
+            return False
+        return not scope.department or scope.department not in allowed
+    if not scope.department:
+        return True
     return allowed != ["*"] and scope.department not in allowed
 
 
@@ -76,7 +149,15 @@ def reauthorize(actor_id, case, *, director=False, history_read=False):
     from ..doctor_case_scope import DepartmentCaseScope, resolve_case_access_scope
 
     scope = resolve_case_access_scope(actor_id, clinical_author_only=True)
-    if scope is None or (director and not isinstance(scope, DepartmentCaseScope)):
+    if scope is None:
+        from ..auth_store import resolve_user_by_subject
+
+        user = resolve_user_by_subject(actor_id)
+        if user is not None and is_demo_business_full_access(user):
+            scope = resolve_demo_mdt_scope(user)
+    if scope is None or (
+        director and not isinstance(scope, (DepartmentCaseScope, DemoMdtCaseScope))
+    ):
         raise HTTPException(403, "无权访问此病例的 MDT 材料")
     scope.require_case(**case)
     if not history_read:
@@ -133,7 +214,8 @@ def authorize(request: Request, user: dict, identity: dict[str, str]) -> set[str
         raise HTTPException(422, "病例三键不一致")
     roles = _normalize_user_roles(user)
     scope = get_case_access_scope(request)
-    if not roles & AUTHOR_ROLES or scope is None:
+    is_demo_mdt = is_demo_business_full_access(user) and isinstance(scope, DemoMdtCaseScope)
+    if (not (roles & AUTHOR_ROLES) and not is_demo_mdt) or scope is None:
         raise HTTPException(403, "无权准备此病例的 MDT 材料")
     scope.require_case(**identity)
     if request.method != "GET" or is_review(request) or is_export(request):

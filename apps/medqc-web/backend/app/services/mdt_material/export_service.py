@@ -92,6 +92,8 @@ def review_declaration(row, accounts=None):
     if row["status"] not in ("reviewed", "archived"):
         return ""
     signed = row.get("signature") or {}
+    if signed.get("signer_role") == "功能演示审核":
+        return "AI 辅助生成，以原始病历为准，已由功能演示账号审核（演示草稿，非正式电子签名）。"
     name = "科主任" if signed.get("signer_role") == "科主任" else "授权医师"
     if row["inputs_json"]["scene"] == "internal" and row["reviewed_by"]:
         if accounts is None:
@@ -107,13 +109,16 @@ def _prepare(service, row):
         raise ExportBlocked()
     accounts = _accounts(row, service.actor, row["reviewed_by"], row["created_by"])
     actor, dept = accounts.get(service.actor, ("", ""))
-    if not actor or not dept:
+    if getattr(service, "is_demo", False):
+        actor = actor or str((service.user or {}).get("display_name") or "").strip() or "功能演示账号"
+        dept = dept or str((service.user or {}).get("department") or "").strip() or "功能演示"
+    elif not actor or not dept:
         raise HTTPException(403, "无法核实导出人和科室")
     admission = ctx.snapshot.admission_time
     if external and fingerprint(admission.isoformat()) != row["signature"].get("admission_hash"):
         raise ExportBlocked()
     staff = (*ctx.staff_names, *(name for name, _ in accounts.values() if name))
-    role = "科主任" if service.director else "主管医师"
+    role = "功能演示账号" if getattr(service, "is_demo", False) else ("科主任" if service.director else "主管医师")
     return export.ReviewedMaterial(
         content=row["content_json"],
         version=row["version"],

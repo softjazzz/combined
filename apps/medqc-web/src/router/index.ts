@@ -1407,9 +1407,14 @@ router.beforeEach(async (to, from, next) => {
           )
         : userRoles
 
+      const allowDemoClinicalAi =
+        to.name === 'WorkstationV5MdtMaterial' &&
+        authStore.user?.demo_capabilities?.can_use_clinical_ai === true
+
       const hasPermission =
         userRoles.includes('sync_admin') ||
         userRoles.includes('super_admin') ||
+        allowDemoClinicalAi ||
         requiredPermissions.some((permission) => scopedRoles.includes(permission))
 
       if (!hasPermission) {
