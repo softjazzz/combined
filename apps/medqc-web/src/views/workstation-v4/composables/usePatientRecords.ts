@@ -318,13 +318,20 @@ export function usePatientRecords(initialHospitalStatus: HospitalStatusScope = '
   const sortOrder = ref<WorkstationSortOrder>(initialSortOrder)
   let activeRequestSequence = 0
   let listRequest: AbortController | undefined
-  let summaryRequest: AbortController | undefined
+  let pageSummaryRequest: AbortController | undefined
+  let totalsSummaryRequest: AbortController | undefined
   const loadedTotals = ref<{ scope: string; total: number }>()
   const qcTotalsReady = computed(() => loadedTotals.value !== undefined)
+  function abortSummaryRequests() {
+    pageSummaryRequest?.abort()
+    totalsSummaryRequest?.abort()
+    pageSummaryRequest = undefined
+    totalsSummaryRequest = undefined
+  }
   if (getCurrentScope()) onScopeDispose(() => {
     ++activeRequestSequence
     listRequest?.abort()
-    summaryRequest?.abort()
+    abortSummaryRequests()
   })
 
   const hospOptions = computed<Array<{ value: HospitalStatusScope; label: string }>>(() => [
@@ -339,6 +346,104 @@ export function usePatientRecords(initialHospitalStatus: HospitalStatusScope = '
 
   const filteredRecords = computed(() => scopedRecords.value)
 
+  function applyPageRecordSummaries(rawRecords: unknown[]) {
+    const summaries = new Map<string, ReturnType<typeof normalizeRecordLatestQcSummary>>()
+    for (const rawRecord of rawRecords) {
+      if (!rawRecord || typeof rawRecord !== 'object') continue
+      const record = rawRecord as Record<string, unknown>
+      const key =
+        typeof record.recordKey === 'string'
+          ? record.recordKey
+          : typeof record.record_key === 'string'
+            ? record.record_key
+            : ''
+      const rawSummary = record.latest_qc_summary ?? record.latestQcSummary
+      if (key && rawSummary) {
+        summaries.set(key, normalizeRecordLatestQcSummary(rawSummary))
+      }
+    }
+    allRecords.value = allRecords.value.map((record) => ({
+      ...record,
+      latestQcSummary: record.recordKey ? summaries.get(record.recordKey) : undefined,
+    }))
+  }
+
+  async function loadPageQcSummary(
+    params: Record<string, string>,
+    recordKeys: string[],
+    requestSequence: number,
+  ) {
+    if (recordKeys.length === 0) {
+      if (requestSequence === activeRequestSequence && qcSummaryState.value !== 'unavailable') {
+        qcSummaryState.value = 'ready'
+      }
+      return
+    }
+    const controller = new AbortController()
+    pageSummaryRequest = controller
+    try {
+      const response = await ApiService.postRaw(
+        `${WORKSTATION_URL}/qc-summary`,
+        { record_keys: recordKeys, include_totals: false },
+        { params, signal: controller.signal },
+      )
+      if (requestSequence !== activeRequestSequence) return
+      const data = workstationPayload(response.data)
+      if (!Array.isArray(data.records)) throw new Error('质控摘要响应格式无效')
+      applyPageRecordSummaries(data.records)
+      if (qcSummaryState.value !== 'unavailable') {
+        qcSummaryState.value = 'ready'
+      }
+    } catch (error) {
+      if (
+        requestSequence === activeRequestSequence &&
+        !isAbortError(error, controller.signal)
+      ) {
+        qcSummaryState.value = 'unavailable'
+      }
+    } finally {
+      if (pageSummaryRequest === controller) pageSummaryRequest = undefined
+    }
+  }
+
+  async function loadTotalsQcSummary(
+    params: Record<string, string>,
+    requestSequence: number,
+    scope: string,
+    total: number,
+    markReadyOnEmptyPage: boolean,
+  ) {
+    const controller = new AbortController()
+    totalsSummaryRequest = controller
+    try {
+      const response = await ApiService.postRaw(
+        `${WORKSTATION_URL}/qc-summary`,
+        { record_keys: [], include_totals: true },
+        { params, signal: controller.signal },
+      )
+      if (requestSequence !== activeRequestSequence) return
+      const data = workstationPayload(response.data)
+      if (!data.qc_summary || typeof data.qc_summary !== 'object') {
+        throw new Error('质控摘要响应格式无效')
+      }
+      qcSummary.value = normalizeRecordPoolQcSummary(data.qc_summary)
+      loadedTotals.value = { scope, total }
+      if (markReadyOnEmptyPage && qcSummaryState.value !== 'unavailable') {
+        qcSummaryState.value = 'ready'
+      }
+    } catch (error) {
+      if (
+        requestSequence === activeRequestSequence &&
+        !isAbortError(error, controller.signal)
+      ) {
+        loadedTotals.value = undefined
+        qcSummaryState.value = 'unavailable'
+      }
+    } finally {
+      if (totalsSummaryRequest === controller) totalsSummaryRequest = undefined
+    }
+  }
+
   async function loadQcSummary(
     params: Record<string, string>,
     records: PatientRecord[],
@@ -348,49 +453,20 @@ export function usePatientRecords(initialHospitalStatus: HospitalStatusScope = '
     total: number,
   ) {
     const recordKeys = records.flatMap((record) => record.recordKey ? [record.recordKey] : [])
-    if (!includeTotals && recordKeys.length === 0) {
-      qcSummaryState.value = 'ready'
+    if (!includeTotals) {
+      await loadPageQcSummary(params, recordKeys, requestSequence)
       return
     }
-    const controller = new AbortController()
-    summaryRequest = controller
-    try {
-      const body = includeTotals ? { record_keys: recordKeys } : { record_keys: recordKeys, include_totals: false }
-      const response = await ApiService.postRaw(
-        `${WORKSTATION_URL}/qc-summary`, body, { params, signal: controller.signal },
-      )
-      if (requestSequence !== activeRequestSequence) return
-      const data = workstationPayload(response.data)
-      if (!Array.isArray(data.records) || (includeTotals && !data.qc_summary)) throw new Error('质控摘要响应格式无效')
-      const summaries = new Map<string, ReturnType<typeof normalizeRecordLatestQcSummary>>()
-      for (const rawRecord of data.records) {
-        if (!rawRecord || typeof rawRecord !== 'object') continue
-        const record = rawRecord as Record<string, unknown>
-        const key =
-          typeof record.recordKey === 'string'
-            ? record.recordKey
-            : typeof record.record_key === 'string'
-              ? record.record_key
-              : ''
-        const rawSummary = record.latest_qc_summary ?? record.latestQcSummary
-        if (key && rawSummary) {
-          summaries.set(key, normalizeRecordLatestQcSummary(rawSummary))
-        }
-      }
-      allRecords.value = allRecords.value.map((record) => ({
-        ...record,
-        latestQcSummary: record.recordKey ? summaries.get(record.recordKey) : undefined,
-      }))
-      if (includeTotals) {
-        qcSummary.value = normalizeRecordPoolQcSummary(data.qc_summary)
-        loadedTotals.value = { scope, total }
-      }
-      qcSummaryState.value = 'ready'
-    } catch {
-      if (requestSequence === activeRequestSequence) qcSummaryState.value = 'unavailable'
-    } finally {
-      if (summaryRequest === controller) summaryRequest = undefined
+    if (recordKeys.length === 0) {
+      await loadTotalsQcSummary(params, requestSequence, scope, total, true)
+      return
     }
+    // 首屏/筛选变更解耦为两路并发请求：本页轻量行摘要优先落地渲染，
+    // 全量顶部统计卡独立并发回填，互不阻塞且均受 requestSequence 与双 AbortController 保护。
+    await Promise.all([
+      loadPageQcSummary(params, recordKeys, requestSequence),
+      loadTotalsQcSummary(params, requestSequence, scope, total, false),
+    ])
   }
 
   async function fetchData(
@@ -401,7 +477,7 @@ export function usePatientRecords(initialHospitalStatus: HospitalStatusScope = '
   ) {
     const requestSequence = ++activeRequestSequence
     listRequest?.abort()
-    summaryRequest?.abort()
+    abortSummaryRequests()
     let listController: AbortController | undefined
     loading.value = true
     loadError.value = false
@@ -567,7 +643,7 @@ export function usePatientRecords(initialHospitalStatus: HospitalStatusScope = '
     if (!sourceOptions.value.some((option) => option.id === value && option.enabled)) return
     ++activeRequestSequence
     listRequest?.abort()
-    summaryRequest?.abort()
+    abortSummaryRequests()
     resetClinicalSourceOptionsCache()
     if (sourceMode.value !== 'legacy_compat' && value !== 'independent_cdm') {
       throw new Error('普通病历固定读取东华CDM')

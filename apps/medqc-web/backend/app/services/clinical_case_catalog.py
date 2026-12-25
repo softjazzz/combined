@@ -18,7 +18,14 @@ from .case_identity import CaseRef
 from .clinical_read import optional_frontpage_unavailable
 from .data_pipeline_settings import PipelineError
 from .validation_material_source import EXPLICITLY_INVALID_DOCUMENT_STATUSES, material_document_status_column
-from .workstation.qc_home_snapshot_store import cached_engine_has_table
+from .workstation.qc_home_snapshot_store import (
+    build_workstation_qc_summary_snapshot_context,
+    cached_engine_has_table,
+    clear_reflected_cdm_tables,
+    get_cached_cdm_table,
+    load_qc_home_snapshot,
+    save_qc_home_snapshot,
+)
 
 logger = logging.getLogger(__name__)
 REQUIRED_TABLES = ("mr", "inpat_registration", "admission_record", "discharge_record")
@@ -276,18 +283,27 @@ def _first_timestamp_expr(table: Table, aliases: tuple[str, ...], *, is_pg: bool
     return func.coalesce(*candidates) if len(candidates) > 1 else candidates[0]
 
 
-@lru_cache(maxsize=8)
-def catalog(engine, *, include_frontpage=True):
-    metadata = MetaData()
+def _compile_catalog_subquery(engine, *, include_frontpage=True, identities=None):
     queries = []
     is_pg = engine.dialect.name == "postgresql"
+    normalized_identities: list[tuple[str, str, str]] | None = None
+    if identities is not None:
+        normalized_identities = sorted(
+            {
+                (str(row[0]).strip(), str(row[1]).strip(), str(row[2]).strip())
+                for row in identities
+                if isinstance(row, (tuple, list))
+                and len(row) == 3
+                and all(str(part or "").strip() for part in row)
+            }
+        )
     # 首页仅供展示目录选择；普通质控的身份、时间与筛选直接来自原始临床源。
     for priority, name in enumerate(REQUIRED_TABLES):
         if name == "mr" and not include_frontpage:
             continue
         if name == "inpat_registration" and not cached_engine_has_table(engine, name, schema="cdm"):
             continue
-        table = Table(name, metadata, schema="cdm", autoload_with=engine)
+        table = get_cached_cdm_table(engine, name, schema="cdm")
         if not set(KEYS) <= set(table.c.keys()):
             raise PipelineError("clinical_source_contract_incomplete", 503)
         status_col_name = material_document_status_column(
@@ -346,7 +362,23 @@ def catalog(engine, *, include_frontpage=True):
         columns.append(dept_has_ts_expr.label("dept_has_ts"))
         columns.append(dept_norm_expr.label("dept_norm"))
         columns.append(dept_sort_key.label("dept_sort_key"))
-        queries.append(select(*columns))
+        table_select = select(*columns)
+        if normalized_identities is not None:
+            if not normalized_identities:
+                table_select = table_select.where(literal(False))
+            else:
+                key_cols = tuple(
+                    table.c[k] if isinstance(table.c[k].type, String) else cast(table.c[k], String)
+                    for k in KEYS
+                )
+                chunks = [
+                    tuple_(*key_cols).in_(normalized_identities[offset : offset + 300])
+                    for offset in range(0, len(normalized_identities), 300)
+                ]
+                table_select = table_select.where(
+                    chunks[0] if len(chunks) == 1 else or_(*chunks)
+                )
+        queries.append(table_select)
     rows = union_all(*queries).subquery()
     # 按全部有效文书（含最新更正将科室清空的行）计算最新时点：
     # - 缺失时间的行不参与 MAX 排序（避免 '|' 排在日期之后），若与不同科室/空科室并存导致先后无法确定则置为归属不明；
@@ -462,6 +494,38 @@ def catalog(engine, *, include_frontpage=True):
     if not include_frontpage:
         result = result.having(func.max(case((dept_ranked.c.priority.in_((1, 2)), 1), else_=0)) == 1)
     return result.subquery()
+
+
+@lru_cache(maxsize=8)
+def _build_catalog_subquery(engine, *, include_frontpage=True):
+    return _compile_catalog_subquery(engine, include_frontpage=include_frontpage, identities=None)
+
+
+def catalog_for_identities(engine, identities, *, include_frontpage=False):
+    """Push ``(institute_id, patient_id, visit_id) IN identities`` directly into
+    each CDM table before UNION ALL / window ranking / GROUP BY so page-only
+    queries (e.g. 15 rows) avoid materializing the entire hospital catalog."""
+    return _compile_catalog_subquery(
+        engine,
+        include_frontpage=include_frontpage,
+        identities=identities,
+    )
+
+
+def catalog(engine, *, include_frontpage=True):
+    return _build_catalog_subquery(engine, include_frontpage=include_frontpage)
+
+
+_DEFAULT_CATALOG_FN = catalog
+
+
+def _clear_catalog_caches() -> None:
+    _build_catalog_subquery.cache_clear()
+    clear_reflected_cdm_tables()
+
+
+catalog.cache_clear = _clear_catalog_caches  # type: ignore[attr-defined]
+catalog.cache_info = _build_catalog_subquery.cache_info  # type: ignore[attr-defined]
 
 
 def resolve_identity(record_id: str, *, patient_id: str | None = None, institute_id: str | None = None, include_frontpage: bool = False) -> dict:
@@ -788,9 +852,150 @@ def workstation(*, dept=None, doctor=None, keyword=None, start_date=None, end_da
     try:
         catalog_started = monotonic()
         engine = clinical.get_engine()
-        source = catalog(engine, include_frontpage=False)
         normalized_dept = str(dept or "").strip()
         normalized_doctor = str(doctor or "").strip()
+        normalized_keyword = str(keyword or "").strip()
+
+        # L1+L2 水位快照快速通道：无动态筛选（keyword/doctor/日期/下钻）且未使用测试桩时，
+        # 复用 qc_home_snapshots 持久化/内存快照直接返回顶部全量统计，彻底消除全院 3,500+ 条 CDM 扫描。
+        snap_ctx: dict | None = None
+        snap_session_bind = None
+        snapshot_eligible = (
+            qc_summary_mode == "only"
+            and qc_summary_include_totals
+            and qc_projection_loader is None
+            and not normalized_keyword
+            and not normalized_doctor
+            and not start_date
+            and not end_date
+            and analytics_identities is None
+            and not has_analytics_kwargs
+            and sync_scope in (None, "all")
+        )
+        if snapshot_eligible:
+            if case_scope is not None and hasattr(case_scope, "require_filters"):
+                case_scope.require_filters(dept, doctor)
+            from .medical_records.query_service import (
+                _load_latest_luxian_0609_qc_summaries,
+                _normalize_latest_qc_summary_map,
+                normalize_department_name,
+            )
+            from ..database.connection import SessionLocal
+
+            biz_factory = business_session_factory or SessionLocal
+            if biz_factory is not None:
+                biz_session = biz_factory()
+                try:
+                    snap_ctx = build_workstation_qc_summary_snapshot_context(
+                        biz_session,
+                        hospital_status=hospital_status or "all",
+                        department=normalize_department_name(dept),
+                        case_scope=case_scope,
+                    )
+                    if hasattr(biz_session, "get_bind"):
+                        snap_session_bind = biz_session.get_bind()
+                    if snap_ctx is not None:
+                        cached_summary = load_qc_home_snapshot(
+                            biz_session,
+                            db_scope=snap_ctx["db_scope"],
+                            snapshot_key=snap_ctx["snapshot_key"],
+                            business_watermark=snap_ctx["business_watermark"],
+                            cdm_watermark=snap_ctx["cdm_watermark"],
+                        )
+                    else:
+                        cached_summary = None
+                finally:
+                    biz_session.close()
+                if isinstance(cached_summary, dict):
+                    # 命中顶部统计快照：仅加载请求中指定的本页行摘要（record_keys=[] 时 0 CDM/0 信封扫描）！
+                    if qc_summary_identities == ():
+                        return {"qc_summary": cached_summary, "records": []}
+                    source = (
+                        catalog_for_identities(engine, qc_summary_identities, include_frontpage=False)
+                        if (qc_summary_identities is not None and catalog is _DEFAULT_CATALOG_FN)
+                        else catalog(engine, include_frontpage=False)
+                    )
+                    predicates = _predicates(
+                        source,
+                        dept=dept,
+                        doctor=None,
+                        keyword=None,
+                        start_date=None,
+                        end_date=None,
+                        date_field=date_field,
+                        hospital_status=hospital_status,
+                        case_scope=case_scope,
+                        analytics_identities=None,
+                    )
+                    filter_columns = [source.c[key] for key in KEYS]
+                    with engine.connect() as connection:
+                        if qc_summary_identities is not None:
+                            matched_rows = connection.execute(
+                                select(*filter_columns).where(
+                                    *predicates,
+                                    tuple_(*filter_columns).in_(qc_summary_identities),
+                                )
+                            ).mappings().all()
+                            matched_set = {
+                                CaseRef(*(str(row[key]) for key in KEYS)) for row in matched_rows
+                            }
+                            page_identities = [
+                                ident for ident in qc_summary_identities if ident in matched_set
+                            ]
+                        else:
+                            order_clauses = _workstation_order_clauses(
+                                source,
+                                sort_by=normalized_sort_by,
+                                sort_order=normalized_sort_order,
+                                inpatient_sort=normalized_inpatient_sort,
+                            )
+                            page_rows = connection.execute(
+                                select(*filter_columns)
+                                .where(*predicates)
+                                .order_by(*order_clauses)
+                                .offset((page - 1) * page_size)
+                                .limit(page_size)
+                            ).mappings().all()
+                            page_identities = [
+                                CaseRef(*(str(row[key]) for key in KEYS)) for row in page_rows
+                            ]
+                    page_refs = [
+                        {
+                            "institute_id": ident.institute_id,
+                            "patient_id": ident.patient_id,
+                            "visit_id": ident.visit_id,
+                        }
+                        for ident in page_identities
+                        if all(ident)
+                    ]
+                    page_summaries = (
+                        _normalize_latest_qc_summary_map(
+                            _load_latest_luxian_0609_qc_summaries(
+                                page_refs,
+                                session_factory=biz_factory,
+                                precomputed_watermark=snap_ctx.get("raw_business_watermark"),
+                            )
+                        )
+                        if page_refs
+                        else {}
+                    )
+                    return {
+                        "qc_summary": cached_summary,
+                        "records": [
+                            {
+                                "recordKey": ident.as_key(),
+                                "latest_qc_summary": page_summaries.get(ident) or {"status": "not_run"},
+                            }
+                            for ident in page_identities
+                            if all(ident)
+                        ],
+                    }
+
+        source = (
+            catalog_for_identities(engine, qc_summary_identities, include_frontpage=False)
+            if (page_only and qc_summary_identities and catalog is _DEFAULT_CATALOG_FN)
+            else catalog(engine, include_frontpage=False)
+        )
         predicates = _predicates(source, dept=dept, doctor=doctor, keyword=keyword,
             start_date=start_date, end_date=end_date, date_field=date_field, hospital_status=hospital_status,
             case_scope=case_scope, analytics_identities=analytics_identities)
@@ -970,7 +1175,13 @@ def workstation(*, dept=None, doctor=None, keyword=None, start_date=None, end_da
             all_refs = [{key: row[key] for key in KEYS} for row in filtered_rows]
             if qc_projection_loader is None:
                 from ..database.connection import SessionLocal
-                qc_projection_loader = lambda refs: _load_latest_luxian_0609_qc_summaries(refs, session_factory=SessionLocal)
+                biz_factory = business_session_factory or SessionLocal
+                precomputed_wm = snap_ctx.get("raw_business_watermark") if snap_ctx else None
+                qc_projection_loader = lambda refs: _load_latest_luxian_0609_qc_summaries(
+                    refs,
+                    session_factory=biz_factory,
+                    precomputed_watermark=precomputed_wm,
+                )
             if all_refs:
                 summaries = _normalize_latest_qc_summary_map(qc_projection_loader(all_refs))
         completed = monotonic()
@@ -981,11 +1192,29 @@ def workstation(*, dept=None, doctor=None, keyword=None, start_date=None, end_da
                 total, page_size,
             )
         if qc_summary_mode == "only":
-            return _workstation_qc_summary_payload(
+            payload = _workstation_qc_summary_payload(
                 all_refs, summaries, (CaseRef(*(str(row[key]) for key in KEYS)) for row in rows),
                 requested_identities=qc_summary_identities,
                 include_totals=qc_summary_include_totals,
             )
+            if snap_ctx is not None and isinstance(payload.get("qc_summary"), dict):
+                save_qc_home_snapshot(
+                    None,
+                    bind=snap_session_bind,
+                    db_scope=snap_ctx["db_scope"],
+                    snapshot_key=snap_ctx["snapshot_key"],
+                    view_kind=snap_ctx["view_kind"],
+                    scope_key=snap_ctx["scope_key"],
+                    department=snap_ctx["department"],
+                    period=snap_ctx["period"],
+                    rule_set_key=snap_ctx["rule_set_key"],
+                    rule_set_version=snap_ctx["rule_set_version"],
+                    source_key=snap_ctx["source_key"],
+                    business_watermark=snap_ctx["business_watermark"],
+                    cdm_watermark=snap_ctx["cdm_watermark"],
+                    payload=payload["qc_summary"],
+                )
+            return payload
         departments = department_counts.items()
         doctors = doctor_counts.items()
         records = []

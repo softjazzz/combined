@@ -951,14 +951,18 @@ def test_batch_job_completion_triggers_warmup_with_strict_exception_isolation(
         assert set(warm_result["warmed"]) == {
             "qc_home:all",
             "period_stats_last_7d:all",
+            "workstation_qc_summary_discharged:all",
+            "workstation_qc_summary_inpatient:all",
             "qc_home:H1",
             "period_stats_last_7d:H1",
+            "workstation_qc_summary_discharged:H1",
+            "workstation_qc_summary_inpatient:H1",
         }
         with env["biz_engine"].connect() as conn:
             total_snaps = conn.execute(
                 text("SELECT COUNT(*) FROM qc_home_snapshots")
             ).scalar_one()
-        assert total_snaps == 4
+        assert total_snaps == 8
     finally:
         _clear_all_caches()
         env["biz_engine"].dispose()

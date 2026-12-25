@@ -1150,16 +1150,22 @@ def _load_latest_luxian_0609_qc_summaries(
     record_refs: list[dict[str, str]],
     *,
     session_factory: Callable[[], Any],
+    precomputed_watermark: Optional[tuple[Any, ...]] = None,
 ) -> dict[tuple[str, str, str], dict[str, Any]]:
     """病历池读取与详情/导出同轮的已校验结果，保留部分失败提示。"""
 
     from ...services.custom_qc_workspace_service import CustomQCWorkspaceService
 
+    kwargs: dict[str, Any] = {
+        "record_refs": record_refs,
+        "session_factory": session_factory,
+        "include_latest_partial": True,
+        "log_read_timing": True,
+    }
+    if precomputed_watermark is not None:
+        kwargs["precomputed_watermark"] = precomputed_watermark
     return CustomQCWorkspaceService(readonly=True).build_luxian_0609_completed_record_result_summaries(
-        record_refs=record_refs,
-        session_factory=session_factory,
-        include_latest_partial=True,
-        log_read_timing=True,
+        **kwargs
     )
 
 
@@ -2173,6 +2179,63 @@ def get_workstation_data(
             return {"records": []}
 
     with session_factory() as session:
+        snap_ctx: dict[str, Any] | None = None
+        snap_cached_qc_summary: dict[str, Any] | None = None
+        snap_session_bind = session.get_bind() if hasattr(session, "get_bind") else None
+        single_db_snapshot_eligible = (
+            qc_summary_mode == "only"
+            and qc_summary_include_totals
+            and qc_projection_loader is None
+            and not str(keyword or "").strip()
+            and not str(doctor or "").strip()
+            and not start_date
+            and not end_date
+            and not has_analytics_filter
+            and normalized_sync_scope == "all"
+            and settings_loader is load_frontpage_settings
+            and demo_records_builder is build_demo_workstation_records
+            and demo_policy is should_include_demo_records
+        )
+        if single_db_snapshot_eligible:
+            if case_scope is not None and hasattr(case_scope, "require_filters"):
+                case_scope.require_filters(dept, doctor)
+            from ..workstation.qc_home_snapshot_store import (
+                build_workstation_qc_summary_snapshot_context,
+                load_qc_home_snapshot,
+            )
+
+            snap_ctx = build_workstation_qc_summary_snapshot_context(
+                session,
+                hospital_status=normalized_hospital_status,
+                department=normalize_department_name(dept),
+                case_scope=case_scope,
+            )
+            if snap_ctx is not None:
+                cached = load_qc_home_snapshot(
+                    session,
+                    db_scope=snap_ctx["db_scope"],
+                    snapshot_key=snap_ctx["snapshot_key"],
+                    business_watermark=snap_ctx["business_watermark"],
+                    cdm_watermark=snap_ctx["cdm_watermark"],
+                )
+                if isinstance(cached, dict):
+                    snap_cached_qc_summary = cached
+                    if qc_summary_identities == ():
+                        return {"qc_summary": snap_cached_qc_summary, "records": []}
+                    if qc_summary_identities is not None:
+                        page_only = True
+                        requested_identity_tuples = tuple(
+                            dict.fromkeys(
+                                (
+                                    str(ref.institute_id).strip(),
+                                    str(ref.patient_id).strip(),
+                                    str(ref.visit_id).strip(),
+                                )
+                                for ref in qc_summary_identities
+                                if all(ref)
+                            )
+                        )
+
         if page_only:
             try:
                 indexed_registration_records = _load_indexed_registration_records(
@@ -2509,21 +2572,69 @@ def get_workstation_data(
                 lambda refs: _load_latest_luxian_0609_qc_summaries(
                     refs,
                     session_factory=session_factory,
+                    precomputed_watermark=snap_ctx.get("raw_business_watermark") if snap_ctx else None,
                 )
             )
+            effective_include_totals = (
+                False if snap_cached_qc_summary is not None else qc_summary_include_totals
+            )
             summary_refs = _workstation_qc_summary_refs(
-                full_record_refs, qc_summary_identities, include_totals=qc_summary_include_totals,
+                full_record_refs, qc_summary_identities, include_totals=effective_include_totals,
             )
             if summary_refs:
                 latest_qc_summary_map = _normalize_latest_qc_summary_map(summary_loader(summary_refs))
             if qc_summary_mode == "only":
-                return _workstation_qc_summary_payload(
+                if snap_cached_qc_summary is not None:
+                    page_payload = _workstation_qc_summary_payload(
+                        summary_refs,
+                        latest_qc_summary_map,
+                        (
+                            CaseRef(
+                                *(
+                                    str(value or "").strip()
+                                    for value in (r.institute_id, r.patient_id, r.visit_id)
+                                )
+                            )
+                            for r in records
+                        ),
+                        requested_identities=qc_summary_identities,
+                        include_totals=False,
+                    )
+                    return {
+                        "qc_summary": snap_cached_qc_summary,
+                        "records": page_payload["records"],
+                    }
+                payload = _workstation_qc_summary_payload(
                     summary_refs, latest_qc_summary_map,
                     (CaseRef(*(str(value or "").strip() for value in (r.institute_id, r.patient_id, r.visit_id)))
                      for r in records),
                     requested_identities=qc_summary_identities,
                     include_totals=qc_summary_include_totals,
                 )
+                if (
+                    snap_ctx is not None
+                    and not visible_demos
+                    and isinstance(payload.get("qc_summary"), dict)
+                ):
+                    from ..workstation.qc_home_snapshot_store import save_qc_home_snapshot
+
+                    save_qc_home_snapshot(
+                        session,
+                        bind=snap_session_bind,
+                        db_scope=snap_ctx["db_scope"],
+                        snapshot_key=snap_ctx["snapshot_key"],
+                        view_kind=snap_ctx["view_kind"],
+                        scope_key=snap_ctx["scope_key"],
+                        department=snap_ctx["department"],
+                        period=snap_ctx["period"],
+                        rule_set_key=snap_ctx["rule_set_key"],
+                        rule_set_version=snap_ctx["rule_set_version"],
+                        source_key=snap_ctx["source_key"],
+                        business_watermark=snap_ctx["business_watermark"],
+                        cdm_watermark=snap_ctx["cdm_watermark"],
+                        payload=payload["qc_summary"],
+                    )
+                return payload
 
         discharge_summary_map: dict[str, dict[str, Any]] = {}
         if records and discharge_summary is not None:

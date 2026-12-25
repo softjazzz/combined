@@ -238,12 +238,12 @@ def serialize_scope_key(
     Returns ``None`` for unrecognized custom scope objects so callers safely
     bypass caching rather than risking cross-scope leakage.
     """
-    from ..doctor_case_scope import is_department_case_scope
-    from ..ordinary_case_owner import OrdinaryBrowseScope
-
     norm_inst = _safe_str(institute_id) or None
     if case_scope is None:
         return f"institute:{norm_inst}" if norm_inst else "all"
+
+    from ..doctor_case_scope import is_department_case_scope
+    from ..ordinary_case_owner import OrdinaryBrowseScope
 
     if isinstance(case_scope, OrdinaryBrowseScope):
         if norm_inst and norm_inst != case_scope.institute_id:
@@ -410,6 +410,15 @@ def _evict_reflected_cdm_tables(engine_id: int) -> None:
 
 
 def _get_reflected_cdm_table(engine: Any, schema: str, table_name: str) -> Table:
+    return get_cached_cdm_table(engine, table_name, schema=schema)
+
+
+def get_cached_cdm_table(engine: Any, table_name: str, *, schema: str = "cdm") -> Table:
+    """Cache reflected SQLAlchemy Core ``Table`` per Engine with weakref auto-eviction.
+
+    Each table is reflected into its own isolated ``MetaData()`` before publication
+    so concurrent worker threads never mutate a shared ``MetaData`` container.
+    """
     engine_id = id(engine)
     key = (engine_id, schema, table_name)
     with _REFLECTED_CDM_TABLES_LOCK:
@@ -424,8 +433,23 @@ def _get_reflected_cdm_table(engine: Any, schema: str, table_name: str) -> Table
                 pass
     tbl = Table(table_name, MetaData(), schema=schema, autoload_with=engine)
     with _REFLECTED_CDM_TABLES_LOCK:
+        existing = _REFLECTED_CDM_TABLES.get(key)
+        if existing is not None:
+            return existing
         _REFLECTED_CDM_TABLES[key] = tbl
     return tbl
+
+
+def clear_reflected_cdm_tables(engine: Any = None) -> None:
+    """Clear cached reflected CDM tables (all engines or a specific engine)."""
+    with _REFLECTED_CDM_TABLES_LOCK:
+        if engine is None:
+            _REFLECTED_CDM_TABLES.clear()
+            return
+        engine_id = id(engine)
+        stale = [k for k in _REFLECTED_CDM_TABLES if k[0] == engine_id]
+        for k in stale:
+            _REFLECTED_CDM_TABLES.pop(k, None)
 
 
 def _read_ordinary_receipt_watermark(conn: Any, *, dialect_name: str) -> Optional[tuple[Any, ...]]:
@@ -595,9 +619,11 @@ def read_cdm_home_watermark(
 ) -> Optional[str]:
     """Read a fast, strict CDM watermark covering records and (for OrdinaryBrowseScope) receipts."""
     from ...database import clinical_connection
-    from ..ordinary_case_owner import OrdinaryBrowseScope
 
-    is_ordinary = isinstance(case_scope, OrdinaryBrowseScope)
+    is_ordinary = False
+    if case_scope is not None:
+        from ..ordinary_case_owner import OrdinaryBrowseScope
+        is_ordinary = isinstance(case_scope, OrdinaryBrowseScope)
 
     if clinical_connection.configured():
         clinical_engine = clinical_connection.get_engine()
@@ -882,6 +908,74 @@ def save_qc_home_snapshot(
         return False
 
 
+def build_workstation_qc_summary_snapshot_context(
+    session: Session,
+    *,
+    hospital_status: str,
+    department: Optional[str],
+    case_scope: Any = None,
+) -> Optional[Dict[str, Any]]:
+    """Build L1+L2 snapshot lookup context for ``POST /workstation/qc-summary`` totals.
+
+    Reuses ``qc_home_snapshots`` with ``view_kind='workstation_qc_summary'`` and
+    stores ``hospital_status`` in the ``period`` dimension (zero schema changes).
+    Returns ``None`` whenever watermarks or scope cannot be strictly verified.
+    """
+    if session is None or not hasattr(session, "get_bind"):
+        return None
+    scope_key = serialize_scope_key(case_scope=case_scope, institute_id=None)
+    if not scope_key:
+        return None
+    try:
+        from ...database import clinical_connection
+        from .. import custom_qc_workspace_service as _workspace_module
+        from ..luxian_0609_result_schema import RULE_SET_VERSION as LUXIAN_0609_RULE_SET_VERSION
+        from ..luxian_0609_rule_catalog import LUXIAN_0609_RULE_SET_KEY
+
+        db_scope = _workspace_module._session_cache_scope_key(session)
+        if db_scope is None:
+            return None
+        _workspace_module.register_summary_cache_scope_eviction_callback(
+            lambda evicted_scope: clear_qc_home_snapshot_caches(db_scope=evicted_scope)
+        )
+        ws = _workspace_module.CustomQCWorkspaceService(readonly=True)
+        raw_business_wm = ws._read_luxian_summary_watermark(session)
+        if raw_business_wm is None:
+            return None
+        cdm_watermark = read_cdm_home_watermark(session, case_scope=case_scope)
+        if not cdm_watermark:
+            return None
+        source_key = serialize_source_key(clinical_connection)
+        business_watermark = serialize_watermark(raw_business_wm)
+        norm_status = _safe_str(hospital_status, "all").lower() or "all"
+        norm_dept = _safe_str(department)
+        snapshot_key = build_snapshot_key(
+            view_kind="workstation_qc_summary",
+            scope_key=scope_key,
+            department=norm_dept,
+            period=norm_status,
+            rule_set_key=LUXIAN_0609_RULE_SET_KEY,
+            rule_set_version=LUXIAN_0609_RULE_SET_VERSION,
+            source_key=source_key,
+        )
+        return {
+            "db_scope": db_scope,
+            "snapshot_key": snapshot_key,
+            "view_kind": "workstation_qc_summary",
+            "scope_key": scope_key,
+            "department": norm_dept,
+            "period": norm_status,
+            "rule_set_key": LUXIAN_0609_RULE_SET_KEY,
+            "rule_set_version": LUXIAN_0609_RULE_SET_VERSION,
+            "source_key": source_key,
+            "business_watermark": business_watermark,
+            "raw_business_watermark": raw_business_wm,
+            "cdm_watermark": cdm_watermark,
+        }
+    except Exception:
+        return None
+
+
 def run_qc_home_snapshot_warmup(
     *,
     reason: str = "",
@@ -952,6 +1046,30 @@ def run_qc_home_snapshot_warmup(
                 exc,
             )
             result["errors"].append(f"period_stats_last_7d:{scope_label}:{exc}")
+        # Warm default Running QC (inpatient) & Final QC (discharged) record-list top totals.
+        for hospital_status in ("discharged", "inpatient"):
+            try:
+                from ..medical_records.detail_service import InstituteCaseScope
+                from ..medical_records.query_service import get_workstation_data
+
+                get_workstation_data(
+                    hospital_status=hospital_status,
+                    qc_summary_mode="only",
+                    qc_summary_identities=(),
+                    qc_summary_include_totals=True,
+                    session_factory=session_factory,
+                    case_scope=InstituteCaseScope(target_inst) if target_inst else None,
+                )
+                result["warmed"].append(f"workstation_qc_summary_{hospital_status}:{scope_label}")
+            except Exception as exc:
+                logger.warning(
+                    "qc_home_warmup_failed view=workstation_qc_summary status=%s scope=%s reason=%s err=%s",
+                    hospital_status,
+                    scope_label,
+                    reason,
+                    exc,
+                )
+                result["errors"].append(f"workstation_qc_summary_{hospital_status}:{scope_label}:{exc}")
     return result
 
 

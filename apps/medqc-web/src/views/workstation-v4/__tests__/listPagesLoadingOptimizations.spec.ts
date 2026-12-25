@@ -336,7 +336,7 @@ describe('列表页加载机制优化回归测试', () => {
       expect(clinicalSourcesApi.options).toHaveBeenCalledTimes(3)
     })
 
-    it('handlePageChange 复用 qc_summary totals，而 refreshData 与 fetchData(1) 强制刷新 totals', async () => {
+    it('handlePageChange 复用 qc_summary totals（仅发 1 次轻量请求），而首屏/refreshData/fetchData(1) 两段解耦并发刷新行摘要与 totals', async () => {
       const rec1 = { id: 'V1', recordKey: '["I","P1","V1"]', institute_id: 'I', patient_id: 'P1', visit_id: 'V1' }
       const rec2 = { id: 'V2', recordKey: '["I","P2","V2"]', institute_id: 'I', patient_id: 'P2', visit_id: 'V2' }
 
@@ -346,68 +346,235 @@ describe('列表页加载机制优化回归测试', () => {
         .mockResolvedValueOnce(makeResponse({ records: [rec2], total: 30, page: 2 }))
         .mockResolvedValueOnce(makeResponse({ records: [rec1], total: 30, page: 1 }))
 
-      vi.mocked(ApiService.postRaw)
-        .mockResolvedValueOnce(
-          makeResponse({
-            qc_summary: { total_records: 30, ready_records: 5, status_counts: { non_compliant: 2 } },
-            records: [{ recordKey: rec1.recordKey, latest_qc_summary: { status: 'ready' } }],
-          }),
-        )
-        .mockResolvedValueOnce(
-          makeResponse({
-            records: [{ recordKey: rec2.recordKey, latest_qc_summary: { status: 'not_run' } }],
-          }),
-        )
-        .mockResolvedValueOnce(
-          makeResponse({
-            qc_summary: { total_records: 30, ready_records: 8, status_counts: { non_compliant: 3 } },
-            records: [{ recordKey: rec2.recordKey, latest_qc_summary: { status: 'ready' } }],
-          }),
-        )
-        .mockResolvedValueOnce(
-          makeResponse({
-            qc_summary: { total_records: 30, ready_records: 9, status_counts: { non_compliant: 4 } },
-            records: [{ recordKey: rec1.recordKey, latest_qc_summary: { status: 'ready' } }],
-          }),
-        )
+      let totalsRound = 0
+      vi.mocked(ApiService.postRaw).mockImplementation(async (_url, rawBody) => {
+        const body = rawBody as { record_keys?: string[]; include_totals?: boolean }
+        if (body.include_totals === false) {
+          const key = body.record_keys?.[0]
+          return makeResponse({
+            records: [
+              {
+                recordKey: key,
+                latest_qc_summary: { status: key === rec2.recordKey && totalsRound === 1 ? 'not_run' : 'ready' },
+              },
+            ],
+          })
+        }
+        totalsRound += 1
+        const readyByRound = [5, 8, 9][totalsRound - 1] ?? 9
+        return makeResponse({
+          qc_summary: {
+            total_records: 30,
+            ready_records: readyByRound,
+            status_counts: { non_compliant: totalsRound + 1 },
+          },
+          records: [],
+        })
+      })
 
       const records = usePatientRecords('all')
       await records.fetchData(1)
       await flushPromises()
-      expect(records.qcSummary.value.readyRecords).toBe(5)
-
-      // 翻页复用 totals（include_totals: false）
-      records.handlePageChange(2)
-      await flushPromises()
+      // 首屏并发发出 2 路解耦请求：第 1 路本页轻量行摘要 + 第 2 路全量顶部统计
+      expect(ApiService.postRaw).toHaveBeenNthCalledWith(
+        1,
+        '/api/medical-records/workstation/qc-summary',
+        { record_keys: [rec1.recordKey], include_totals: false },
+        expect.any(Object),
+      )
       expect(ApiService.postRaw).toHaveBeenNthCalledWith(
         2,
+        '/api/medical-records/workstation/qc-summary',
+        { record_keys: [], include_totals: true },
+        expect.any(Object),
+      )
+      expect(records.qcSummary.value.readyRecords).toBe(5)
+      expect(records.qcTotalsReady.value).toBe(true)
+
+      // 翻页复用 totals，仅发 1 次本页轻量请求（include_totals: false）
+      vi.mocked(ApiService.postRaw).mockClear()
+      records.handlePageChange(2)
+      await flushPromises()
+      expect(ApiService.postRaw).toHaveBeenCalledTimes(1)
+      expect(ApiService.postRaw).toHaveBeenCalledWith(
         '/api/medical-records/workstation/qc-summary',
         { record_keys: [rec2.recordKey], include_totals: false },
         expect.any(Object),
       )
       expect(records.qcSummary.value.readyRecords).toBe(5)
 
-      // refreshData 即使 total 仍是 30 也强制刷新 totals
+      // refreshData 即使 total 仍是 30 也强制刷新 totals（2 路解耦并发）
+      vi.mocked(ApiService.postRaw).mockClear()
       await records.refreshData()
       await flushPromises()
+      expect(ApiService.postRaw).toHaveBeenCalledTimes(2)
       expect(ApiService.postRaw).toHaveBeenNthCalledWith(
-        3,
+        1,
         '/api/medical-records/workstation/qc-summary',
-        { record_keys: [rec2.recordKey] },
+        { record_keys: [rec2.recordKey], include_totals: false },
+        expect.any(Object),
+      )
+      expect(ApiService.postRaw).toHaveBeenNthCalledWith(
+        2,
+        '/api/medical-records/workstation/qc-summary',
+        { record_keys: [], include_totals: true },
         expect.any(Object),
       )
       expect(records.qcSummary.value.readyRecords).toBe(8)
 
       // 重新查询 fetchData(1) 即使 total 仍是 30 也强制刷新 totals
+      vi.mocked(ApiService.postRaw).mockClear()
       await records.fetchData(1)
       await flushPromises()
+      expect(ApiService.postRaw).toHaveBeenCalledTimes(2)
       expect(ApiService.postRaw).toHaveBeenNthCalledWith(
-        4,
+        2,
         '/api/medical-records/workstation/qc-summary',
-        { record_keys: [rec1.recordKey] },
+        { record_keys: [], include_totals: true },
         expect.any(Object),
       )
       expect(records.qcSummary.value.readyRecords).toBe(9)
+    })
+
+    it('首屏两段解耦：本页行摘要先返回即刻渲染行内结论，不受慢 totals 阻塞，且晚到 totals 仅更新顶部统计', async () => {
+      const rec1 = { id: 'V1', recordKey: '["I","P1","V1"]', institute_id: 'I', patient_id: 'P1', visit_id: 'V1' }
+      const pageDef = deferred<ReturnType<typeof makeResponse>>()
+      const totalsDef = deferred<ReturnType<typeof makeResponse>>()
+
+      vi.mocked(ApiService.getRaw).mockResolvedValueOnce(makeResponse({ records: [rec1], total: 3500, page: 1 }))
+      vi.mocked(ApiService.postRaw).mockImplementation((_url, rawBody) => {
+        const body = rawBody as { include_totals?: boolean }
+        return body.include_totals === false ? pageDef.promise : totalsDef.promise
+      })
+
+      const records = usePatientRecords('discharged')
+      await records.fetchData(1)
+      await flushPromises()
+
+      // 列表已出，摘要与 totals 均在途
+      expect(records.allRecords.value).toHaveLength(1)
+      expect(records.qcSummaryState.value).toBe('pending')
+      expect(records.qcTotalsReady.value).toBe(false)
+
+      // 本页轻量摘要先返回 -> 行内结论立即落地，qcSummaryState 变为 ready，无需等待 totals
+      pageDef.resolve(
+        makeResponse({
+          records: [
+            {
+              recordKey: rec1.recordKey,
+              latest_qc_summary: { status: 'ready', status_counts: { non_compliant: 3 } },
+            },
+          ],
+        }),
+      )
+      await flushPromises()
+      expect(records.qcSummaryState.value).toBe('ready')
+      expect(records.allRecords.value[0].latestQcSummary?.status).toBe('ready')
+      expect(records.allRecords.value[0].latestQcSummary?.statusCounts).toEqual({ non_compliant: 3 })
+      expect(records.qcTotalsReady.value).toBe(false)
+
+      // 全量 totals 晚到 -> 仅更新顶部统计卡，绝不抹除或覆写行内结论
+      totalsDef.resolve(
+        makeResponse({
+          qc_summary: { total_records: 3500, ready_records: 1200, status_counts: { non_compliant: 400 } },
+          records: [],
+        }),
+      )
+      await flushPromises()
+      expect(records.qcTotalsReady.value).toBe(true)
+      expect(records.qcSummary.value.totalRecords).toBe(3500)
+      expect(records.qcSummary.value.readyRecords).toBe(1200)
+      expect(records.allRecords.value[0].latestQcSummary?.statusCounts).toEqual({ non_compliant: 3 })
+    })
+
+    it('切筛选或销毁作用域时同时中止本页摘要与 totals 双控制器，过期晚到响应不得覆写新结果', async () => {
+      const rec1 = { id: 'V1', recordKey: '["I","P1","V1"]', institute_id: 'I', patient_id: 'P1', visit_id: 'V1' }
+      const rec2 = { id: 'V2', recordKey: '["I","P2","V2"]', institute_id: 'I', patient_id: 'P2', visit_id: 'V2' }
+
+      const stalePageDef = deferred<ReturnType<typeof makeResponse>>()
+      const staleTotalsDef = deferred<ReturnType<typeof makeResponse>>()
+      const signals: AbortSignal[] = []
+
+      vi.mocked(ApiService.getRaw)
+        .mockResolvedValueOnce(makeResponse({ records: [rec1], total: 100, page: 1 }))
+        .mockResolvedValueOnce(makeResponse({ records: [rec2], total: 50, page: 1 }))
+
+      let round = 0
+      vi.mocked(ApiService.postRaw).mockImplementation((_url, rawBody, config) => {
+        const body = rawBody as { include_totals?: boolean }
+        const signal = config?.signal as AbortSignal
+        signals.push(signal)
+        if (round === 0) {
+          return body.include_totals === false ? stalePageDef.promise : staleTotalsDef.promise
+        }
+        return Promise.resolve(
+          body.include_totals === false
+            ? makeResponse({
+                records: [{ recordKey: rec2.recordKey, latest_qc_summary: { status: 'ready', status_counts: { compliant: 5 } } }],
+              })
+            : makeResponse({
+                qc_summary: { total_records: 50, ready_records: 20, status_counts: {} },
+                records: [],
+              }),
+        )
+      })
+
+      const scope = effectScope()
+      let records!: ReturnType<typeof usePatientRecords>
+      scope.run(() => {
+        records = usePatientRecords('discharged')
+      })
+
+      await records.fetchData(1)
+      await flushPromises()
+      expect(signals).toHaveLength(2)
+      expect(signals[0].aborted).toBe(false)
+      expect(signals[1].aborted).toBe(false)
+
+      // 发起第二次请求：应同时 abort 第一轮的 pageSummary 与 totalsSummary 两个控制器
+      round = 1
+      await records.fetchData(1)
+      await flushPromises()
+      expect(signals[0].aborted).toBe(true)
+      expect(signals[1].aborted).toBe(true)
+      expect(records.qcSummary.value.totalRecords).toBe(50)
+      expect(records.qcSummary.value.readyRecords).toBe(20)
+      expect(records.allRecords.value[0].latestQcSummary?.statusCounts).toEqual({ compliant: 5 })
+
+      // 模拟第一轮的过期响应晚到（即使未被网络层拦截）也不得覆盖新序列结果
+      stalePageDef.resolve(
+        makeResponse({
+          records: [{ recordKey: rec1.recordKey, latest_qc_summary: { status: 'ready', status_counts: { non_compliant: 99 } } }],
+        }),
+      )
+      staleTotalsDef.resolve(
+        makeResponse({
+          qc_summary: { total_records: 100, ready_records: 99, status_counts: {} },
+          records: [],
+        }),
+      )
+      await flushPromises()
+      expect(records.qcSummary.value.totalRecords).toBe(50)
+      expect(records.qcSummary.value.readyRecords).toBe(20)
+      expect(records.allRecords.value[0].visitId).toBe('V2')
+
+      // 作用域销毁时同样中止在途的双摘要控制器
+      const disposePageDef = deferred<ReturnType<typeof makeResponse>>()
+      const disposeTotalsDef = deferred<ReturnType<typeof makeResponse>>()
+      const disposeSignals: AbortSignal[] = []
+      vi.mocked(ApiService.getRaw).mockResolvedValueOnce(makeResponse({ records: [rec2], total: 50, page: 1 }))
+      vi.mocked(ApiService.postRaw).mockImplementation((_url, rawBody, config) => {
+        const body = rawBody as { include_totals?: boolean }
+        disposeSignals.push(config?.signal as AbortSignal)
+        return body.include_totals === false ? disposePageDef.promise : disposeTotalsDef.promise
+      })
+      await records.fetchData(1)
+      await flushPromises()
+      expect(disposeSignals).toHaveLength(2)
+      expect(disposeSignals.every((s) => !s.aborted)).toBe(true)
+
+      scope.stop()
+      expect(disposeSignals.every((s) => s.aborted)).toBe(true)
     })
   })
 
