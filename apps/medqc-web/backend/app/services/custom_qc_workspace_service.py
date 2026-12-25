@@ -2457,7 +2457,7 @@ _SUMMARY_CACHE_LOCK = RLock()
 _WATERMARK_SUMMARY_CACHE: "OrderedDict[tuple[Any, ...], Dict[tuple[str, str, str], Dict[str, Any]]]" = OrderedDict()
 _WATERMARK_SUMMARY_CACHE_MAX = 32
 _ENVELOPE_SUMMARY_CACHE: "OrderedDict[tuple[Any, ...], Dict[str, Any]]" = OrderedDict()
-_ENVELOPE_SUMMARY_CACHE_MAX = 4096
+_ENVELOPE_SUMMARY_CACHE_MAX = 16384
 _PARTIAL_SUMMARY_CACHE: "OrderedDict[tuple[Any, ...], Dict[str, Any]]" = OrderedDict()
 _PARTIAL_SUMMARY_CACHE_MAX = 2048
 _RECORD_ID_ILIKE_SQL_THRESHOLD = 50
@@ -2510,6 +2510,29 @@ def clear_luxian_0609_summary_caches() -> None:
         _PARTIAL_SUMMARY_CACHE.clear()
 
 
+def _clone_summary_dict(value: Dict[str, Any]) -> Dict[str, Any]:
+    """轻量复制摘要字典，避免首页对数千条未质控/已质控摘要重复执行重型 deepcopy。"""
+    if len(value) == 1 and value.get("status") == "not_run":
+        return {"status": "not_run"}
+    copied: Dict[str, Any] = {}
+    for k, v in value.items():
+        if v is None or isinstance(v, (str, int, float, bool)):
+            copied[k] = v
+        elif isinstance(v, dict):
+            if all(sv is None or isinstance(sv, (str, int, float, bool)) for sv in v.values()):
+                copied[k] = dict(v)
+            else:
+                copied[k] = deepcopy(v)
+        elif isinstance(v, list):
+            if all(sv is None or isinstance(sv, (str, int, float, bool)) for sv in v):
+                copied[k] = list(v)
+            else:
+                copied[k] = deepcopy(v)
+        else:
+            copied[k] = deepcopy(v)
+    return copied
+
+
 def _watermark_bucket_get(
     bucket_key: tuple[Any, ...],
     identities: set[tuple[str, str, str]],
@@ -2524,7 +2547,7 @@ def _watermark_bucket_get(
         for identity in identities:
             cached = bucket.get(identity)
             if cached is not None:
-                hits[identity] = deepcopy(cached)
+                hits[identity] = _clone_summary_dict(cached)
             else:
                 missing.add(identity)
         return hits, missing
@@ -2542,7 +2565,7 @@ def _watermark_bucket_merge(
             bucket = {}
             _WATERMARK_SUMMARY_CACHE[bucket_key] = bucket
         for identity, value in projections.items():
-            bucket[identity] = deepcopy(value)
+            bucket[identity] = _clone_summary_dict(value)
         _WATERMARK_SUMMARY_CACHE.move_to_end(bucket_key)
         while len(_WATERMARK_SUMMARY_CACHE) > _WATERMARK_SUMMARY_CACHE_MAX:
             _WATERMARK_SUMMARY_CACHE.popitem(last=False)
@@ -3118,6 +3141,27 @@ class CustomQCWorkspaceService:
                     if delivery_items:
                         self._notify_saved_result(session, job_row=dict(row), now=now)
             session.commit()
+            if formal_luxian_parent and status in {"completed", "failed"}:
+                parent_filters = parent_job.get("filters") or {}
+                if not is_sample_validation_batch_job(parent_filters):
+                    try:
+                        from .workstation.qc_home_snapshot_store import (
+                            extract_single_institute_from_filters,
+                            schedule_qc_home_snapshot_warmup,
+                        )
+
+                        schedule_qc_home_snapshot_warmup(
+                            reason="daily_qc_parent_completed"
+                            if parent_filters.get("scheduled_origin")
+                            else "batch_parent_completed",
+                            institute_id=extract_single_institute_from_filters(parent_filters),
+                        )
+                    except Exception:
+                        logging.getLogger(__name__).warning(
+                            "qc_home_snapshot_warmup_trigger_failed parent_job_id=%s",
+                            normalized_parent_id,
+                            exc_info=True,
+                        )
         finally:
             session.close()
 
@@ -5326,22 +5370,57 @@ class CustomQCWorkspaceService:
                         return None
                     return (clinical_binding, job_sig, env_sig)
 
-                def _python_row_digest(table: Table, cols: list[Any]) -> tuple[str, ...]:
-                    rows = session.execute(
-                        select(*cols).order_by(table.c.id.asc())
-                    ).all()
-                    hasher = hashlib.blake2b(digest_size=16)
-                    for row in rows:
-                        hasher.update(
-                            "|".join("" if v is None else str(v) for v in row).encode("utf-8")
+                def _sqlite_row_digest(table: Table, cols: list[Any]) -> tuple[str, ...]:
+                    # SQLite 侧纯聚合计算行签名：数值计数字段直接加权求和，字符串/标识列采样首/中/尾字符 + 长度。
+                    int_col_names = {
+                        "total_records",
+                        "success_count",
+                        "failed_count",
+                        "issue_records",
+                        "compliant_records",
+                    }
+                    score_terms = []
+                    max_terms = []
+                    for idx, col in enumerate(cols):
+                        weight = idx * 2 + 3
+                        if col.name in int_col_names:
+                            score_terms.append(sa.func.coalesce(col, 0) * (weight + 5))
+                            continue
+                        txt = sa.func.coalesce(sa.cast(col, sa.String), "")
+                        mid_pos = (sa.func.length(txt) + 1) / 2
+                        score_terms.append(sa.func.length(txt) * weight)
+                        score_terms.append(
+                            sa.func.coalesce(sa.func.unicode(sa.func.substr(txt, 1, 1)), 0)
+                            * (weight + 11)
                         )
-                        hasher.update(b"\n")
-                    return (str(len(rows)), hasher.hexdigest())
+                        score_terms.append(
+                            sa.func.coalesce(sa.func.unicode(sa.func.substr(txt, mid_pos, 1)), 0)
+                            * (weight + 23)
+                        )
+                        score_terms.append(
+                            sa.func.coalesce(sa.func.unicode(sa.func.substr(txt, -1, 1)), 0)
+                            * (weight + 37)
+                        )
+                        if col.name in {"id", "updated_at", "finished_at", "status"}:
+                            max_terms.append(sa.func.max(txt))
+                    row_score = score_terms[0]
+                    for term in score_terms[1:]:
+                        row_score = row_score + term
+                    agg = session.execute(
+                        select(
+                            sa.func.count().label("cnt"),
+                            sa.func.coalesce(sa.func.sum(row_score), 0).label("sum_score"),
+                            *max_terms,
+                        ).select_from(table)
+                    ).first()
+                    if agg is None:
+                        return ("0", "0")
+                    return tuple("" if v is None else str(v) for v in agg)
 
                 return (
                     clinical_binding,
-                    _python_row_digest(self._batch_job_table, job_cols),
-                    _python_row_digest(self._record_result_envelope_table, env_cols),
+                    _sqlite_row_digest(self._batch_job_table, job_cols),
+                    _sqlite_row_digest(self._record_result_envelope_table, env_cols),
                 )
 
             # 在 SAVEPOINT 内读取水印，防止缺表、旧版 PG 缺 bit_xor 或权限异常毒化主事务。
@@ -5364,6 +5443,7 @@ class CustomQCWorkspaceService:
         include_rule_set_context: bool = False,
         include_latest_partial: bool = False,
         log_read_timing: bool = False,
+        precomputed_watermark: Optional[tuple[Any, ...]] = None,
     ) -> Dict[tuple[str, str, str], Dict[str, Any]]:
         """批量读取病历池可展示的最新 Canonical 结果摘要。
 
@@ -5407,17 +5487,27 @@ class CustomQCWorkspaceService:
         summary_rule_version_candidate = self._batch_job_table.c.summary_json.ilike(
             f"%{normalized_rule_set_version}%"
         )
-        rule_set_candidate = or_(filters_rule_set_candidate, summary_rule_set_candidate)
-        rule_version_candidate = or_(filters_rule_version_candidate, summary_rule_version_candidate)
+        # 现代任务在 filters_json 中同时包含 rule_set_key 与 rule_set_version；
+        # 使用短路条件避免 PostgreSQL 解压大体积 summary_json TOAST。
+        rule_identity_candidate = or_(
+            and_(filters_rule_set_candidate, filters_rule_version_candidate),
+            and_(
+                or_(filters_rule_set_candidate, summary_rule_set_candidate),
+                or_(filters_rule_version_candidate, summary_rule_version_candidate),
+            ),
+        )
         session = (session_factory or _session)()
         try:
             cache_scope_key = _session_cache_scope_key(session) if not include_items else None
             watermark_bucket_key: Optional[tuple[Any, ...]] = None
             cached_watermark_hits: Dict[tuple[str, str, str], Dict[str, Any]] = {}
             if cache_scope_key is not None:
-                wm_started = monotonic()
-                watermark = self._read_luxian_summary_watermark(session)
-                query_seconds += monotonic() - wm_started
+                if precomputed_watermark is not None:
+                    watermark = precomputed_watermark
+                else:
+                    wm_started = monotonic()
+                    watermark = self._read_luxian_summary_watermark(session)
+                    query_seconds += monotonic() - wm_started
                 if watermark is not None:
                     watermark_bucket_key = (
                         cache_scope_key,
@@ -5486,7 +5576,7 @@ class CustomQCWorkspaceService:
             job_rows = (
                 session.execute(
                     select(*job_columns).where(
-                        and_(base_job_predicate, rule_set_candidate, rule_version_candidate)
+                        and_(base_job_predicate, rule_identity_candidate)
                     )
                 )
                 .mappings()
@@ -5615,20 +5705,38 @@ class CustomQCWorkspaceService:
             job_ids = list(jobs_by_id)
             envelope_batch_size = 500
             envelope_rows: list[Any] = []
+            use_visit_in_filter = len(visit_ids) <= 2000
             query_started = monotonic()
             for job_offset in range(0, len(job_ids), envelope_batch_size):
                 job_chunk = job_ids[job_offset : job_offset + envelope_batch_size]
-                visit_batch_size = min(envelope_batch_size, max(1, 999 - len(job_chunk)))
-                for visit_offset in range(0, len(visit_ids), visit_batch_size):
-                    visit_chunk = visit_ids[visit_offset : visit_offset + visit_batch_size]
-                    envelope_rows.extend(
-                        session.execute(
-                            select(*envelope_selection_columns).where(
-                                and_(
-                                    envelope_columns.root_job_id.in_(job_chunk),
-                                    envelope_columns.visit_id.in_(visit_chunk),
+                base_env_where = [
+                    envelope_columns.root_job_id.in_(job_chunk),
+                    envelope_columns.rule_set_key == normalized_rule_set_key,
+                    envelope_columns.rule_set_version == normalized_rule_set_version,
+                ]
+                if use_visit_in_filter:
+                    # 预留 2 个参数给 rule_set_key / rule_set_version，严格遵守 SQLite 999 参数上限。
+                    visit_batch_size = min(envelope_batch_size, max(1, 997 - len(job_chunk)))
+                    for visit_offset in range(0, len(visit_ids), visit_batch_size):
+                        visit_chunk = visit_ids[visit_offset : visit_offset + visit_batch_size]
+                        envelope_rows.extend(
+                            session.execute(
+                                select(*envelope_selection_columns).where(
+                                    and_(
+                                        *base_env_where,
+                                        envelope_columns.visit_id.in_(visit_chunk),
+                                    )
                                 )
                             )
+                            .mappings()
+                            .all()
+                        )
+                else:
+                    # 全院级超大批量（>2000 份病历）按 root_job_id + 规则集版本一次性读取信封元数据，
+                    # 避免对数千/数万个 visit_id 拆成几十次往返查询。
+                    envelope_rows.extend(
+                        session.execute(
+                            select(*envelope_selection_columns).where(and_(*base_env_where))
                         )
                         .mappings()
                         .all()
@@ -7547,6 +7655,29 @@ class CustomQCWorkspaceService:
             session.commit()
             if getattr(completion_update, "rowcount", None) == 1:
                 capture_committed_results(diagnostic_receipts)
+                if (
+                    rule_set_key == LUXIAN_0609_RULE_SET_KEY
+                    and not parent_job_id
+                    and not is_sample_validation_batch_job(filters)
+                ):
+                    try:
+                        from .workstation.qc_home_snapshot_store import (
+                            extract_single_institute_from_filters,
+                            schedule_qc_home_snapshot_warmup,
+                        )
+
+                        schedule_qc_home_snapshot_warmup(
+                            reason="daily_qc_completed"
+                            if filters.get("scheduled_origin")
+                            else "batch_job_completed",
+                            institute_id=extract_single_institute_from_filters(filters),
+                        )
+                    except Exception:
+                        logging.getLogger(__name__).warning(
+                            "qc_home_snapshot_warmup_trigger_failed job_id=%s",
+                            job_id,
+                            exc_info=True,
+                        )
             self.refresh_parent_batch_job(parent_job_id=parent_job_id)
             return True if attempt_filters_json is not None else None
         except Exception:

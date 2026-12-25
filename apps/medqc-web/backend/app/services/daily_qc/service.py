@@ -305,6 +305,19 @@ async def tick(store, admission, now=None, *, limit=20):
                 if claimed["last_job_id"]
                 else None
             )
+            if status in {"completed", "failed"}:
+                try:
+                    from ..workstation.qc_home_snapshot_store import (
+                        schedule_qc_home_snapshot_warmup,
+                    )
+
+                    claimed_def = json.loads(claimed.get("definition_json") or "{}")
+                    schedule_qc_home_snapshot_warmup(
+                        reason="daily_qc_schedule_terminal",
+                        institute_id=claimed_def.get("institute_id"),
+                    )
+                except Exception:
+                    pass
             run = store.prepare(claimed, now, previous_job_status=status)
             if run is None:
                 continue

@@ -18,6 +18,7 @@ from .case_identity import CaseRef
 from .clinical_read import optional_frontpage_unavailable
 from .data_pipeline_settings import PipelineError
 from .validation_material_source import EXPLICITLY_INVALID_DOCUMENT_STATUSES, material_document_status_column
+from .workstation.qc_home_snapshot_store import cached_engine_has_table
 
 logger = logging.getLogger(__name__)
 REQUIRED_TABLES = ("mr", "inpat_registration", "admission_record", "discharge_record")
@@ -284,7 +285,7 @@ def catalog(engine, *, include_frontpage=True):
     for priority, name in enumerate(REQUIRED_TABLES):
         if name == "mr" and not include_frontpage:
             continue
-        if name == "inpat_registration" and not inspect(engine).has_table(name, schema="cdm"):
+        if name == "inpat_registration" and not cached_engine_has_table(engine, name, schema="cdm"):
             continue
         table = Table(name, metadata, schema="cdm", autoload_with=engine)
         if not set(KEYS) <= set(table.c.keys()):
@@ -680,7 +681,7 @@ def _frontpage_refs(connection, refs):
     keys = tuple(frontpage.c[key] for key in KEYS)
     try:
         with connection.begin_nested():
-            if not inspect(connection).has_table("mr", schema="cdm"):
+            if not cached_engine_has_table(connection, "mr", schema="cdm"):
                 return None
             return {tuple(str(value) for value in row) for row in connection.execute(
                 select(*keys).where(tuple_(*keys).in_(refs))
