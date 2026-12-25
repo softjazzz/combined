@@ -387,3 +387,123 @@ def test_manager_can_export_own_institute(client, monkeypatch):
                            json={"scope": "final", "date_field": "discharge"})
     assert response.status_code == 200
     assert len(workspace.bulk_calls) == 1
+
+
+def test_demo_admin_exports_hide_engineering_states_while_super_admin_preserves_full_view(
+    client, monkeypatch
+):
+    from io import BytesIO
+    from openpyxl import load_workbook
+
+    mixed_result = {
+        "schema_version": "lx0609-single-record-result-v1",
+        "state": "ready",
+        "execution_status": "partial_failed",
+        "failed_rule_count": 1,
+        "failed_rule_ids": ["LX0609-04-01-01"],
+        "record_ref": "rec-mixed",
+        "job_id": "job-mixed",
+        "rule_set_key": "luxian_0609_qc_v1",
+        "rule_set_version": "2026-06-09",
+        "expected_rule_count": 52,
+        "result_rule_count": 51,
+        "is_complete": False,
+        "items": [
+            {
+                "rule_id": "LX0609-01-01-01",
+                "rule_name": "入院记录及时完成",
+                "source_document": "入院记录",
+                "qc_point": "入院后24小时内完成",
+                "status": "non_compliant",
+                "conclusion": "超过24小时完成。",
+            },
+            {
+                "rule_id": "LX0609-06-01-03",
+                "rule_name": "检查报告记录",
+                "source_document": "检查报告",
+                "qc_point": "异常结果分析",
+                "status": "data_gap",
+                "conclusion": "检查表为空。",
+            },
+            {
+                "rule_id": "LX0609-04-02-01",
+                "rule_name": "手术安全核查",
+                "source_document": "手术记录",
+                "qc_point": "围术期核查",
+                "status": "not_applicable",
+                "conclusion": "无手术。",
+            },
+            {
+                "rule_id": "LX0609-08-02-02",
+                "rule_name": "上级医师同意出院",
+                "source_document": "查房记录",
+                "qc_point": "出院审批",
+                "status": "technical_error",
+                "conclusion": "模型超时。",
+            },
+        ],
+    }
+    clean_gap_only_result = {
+        **mixed_result,
+        "items": [mixed_result["items"][1], mixed_result["items"][2]],
+    }
+    workspace = _Workspace(record_count=2)
+    workspace.get_latest_luxian_0609_record_result = lambda **_kwargs: dict(mixed_result)
+    workspace.build_latest_luxian_0609_record_result_dtos = lambda *, record_refs: {
+        (record_refs[0]["institute_id"], record_refs[0]["patient_id"], record_refs[0]["visit_id"]): dict(mixed_result),
+        (record_refs[1]["institute_id"], record_refs[1]["patient_id"], record_refs[1]["visit_id"]): dict(clean_gap_only_result),
+    }
+    monkeypatch.setattr(qc_sichuan, "_sichuan_workspace_service", lambda: workspace)
+
+    # 1. 功能演示账号：200 可导出，但 HTML 与 Excel 零露出数据不足/不适用/技术异常/未全部完成/失败项
+    _authorize(client, email="admin@medqc.com", roles=["admin"], is_demo_account=True)
+    demo_html = client.get(
+        "/api/v1/qc/sichuan/workspace/records/V-0/latest-result/export",
+        params={"institute_id": "H-1", "patient_id": "P-0"},
+    )
+    assert demo_html.status_code == 200
+    assert "确定问题 1" in demo_html.text
+    assert "超过24小时完成" in demo_html.text
+    for forbidden in ("数据不足", "不适用", "技术异常", "未全部完成", "暂停占位", "暂未评级", "LX0609-04-01-01"):
+        assert forbidden not in demo_html.text
+
+    demo_xlsx = client.post(
+        "/api/v1/qc/sichuan/workspace/records/export",
+        json={"scope": "final", "date_field": "discharge"},
+    )
+    assert demo_xlsx.status_code == 200
+    demo_wb = load_workbook(BytesIO(demo_xlsx.content))
+    assert demo_wb.sheetnames == ["导出说明", "病历汇总", "需处理明细"]
+    demo_all_text = "\n".join(
+        str(cell)
+        for ws in demo_wb.worksheets
+        for row in ws.iter_rows(values_only=True)
+        for cell in row
+        if cell is not None
+    )
+    assert "需优先复核" in demo_all_text
+    assert "已合规" in demo_all_text
+    for forbidden in ("数据不足", "不适用", "技术异常", "未全部完成", "暂停占位", "暂未评级", "可评价覆盖率"):
+        assert forbidden not in demo_all_text
+
+    # 2. 超级管理员：继续保留完整七状态、部分失败与全部规则结果表
+    _authorize(client, email="super@medqc.com", roles=["super_admin"], is_demo_account=True)
+    super_html = client.get(
+        "/api/v1/qc/sichuan/workspace/records/V-0/latest-result/export",
+        params={"institute_id": "H-1", "patient_id": "P-0"},
+    )
+    assert super_html.status_code == 200
+    assert "数据不足" in super_html.text
+    assert "本次质控未全部完成" in super_html.text
+
+    super_xlsx = client.post(
+        "/api/v1/qc/sichuan/workspace/records/export",
+        json={"scope": "final", "date_field": "discharge"},
+    )
+    assert super_xlsx.status_code == 200
+    super_wb = load_workbook(BytesIO(super_xlsx.content))
+    assert "全部规则结果" in super_wb.sheetnames
+    super_headers = [cell.value for cell in super_wb["病历汇总"][1]]
+    assert "数据不足" in super_headers
+    assert "不适用" in super_headers
+    assert "技术异常" in super_headers

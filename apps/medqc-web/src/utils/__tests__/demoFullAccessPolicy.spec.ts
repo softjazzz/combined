@@ -17,23 +17,29 @@ describe('MEDQC-DEMO-FULL-ACCESS-FIX-01 前端权限与临床源头策略', () =
     window.history.replaceState({}, '', '/workstation-v5/worklist')
   })
 
-  it('功能演示账号（admin/qc_manager）可见全部七状态结果且保留生产写操作保护', () => {
+  it('功能演示账号（admin/qc_manager）收口为客户已确认结论视图，隐藏未完成/占位计数且保留生产写操作保护', () => {
     const demoAdmin = {
       roles: ['admin', 'qc_manager'],
       is_demo_account: true,
       demo_capabilities: {
-        can_view_all_qc_results: true,
+        can_view_all_qc_results: false,
         production_mutations_blocked: true,
         full_business_access: true,
       },
     }
-    expect(canViewAllQcResults(demoAdmin)).toBe(true)
+    expect(canViewAllQcResults(demoAdmin)).toBe(false)
     expect(isDemoProductionMutationBlocked(demoAdmin)).toBe(true)
     expect(canViewDemoManagerIncompleteCounts(demoAdmin)).toBe(false)
 
     const demoAdminFallback = { roles: ['admin', 'qc_manager'], is_demo_account: true }
-    expect(canViewAllQcResults(demoAdminFallback)).toBe(true)
+    expect(canViewAllQcResults(demoAdminFallback)).toBe(false)
+    expect(canViewDemoManagerIncompleteCounts(demoAdminFallback)).toBe(false)
     expect(isDemoProductionMutationBlocked(demoAdminFallback)).toBe(true)
+
+    const demoQcFallback = { roles: ['qc_manager'], is_demo_account: true }
+    expect(canViewAllQcResults(demoQcFallback)).toBe(false)
+    expect(canViewDemoManagerIncompleteCounts(demoQcFallback)).toBe(false)
+    expect(isDemoProductionMutationBlocked(demoQcFallback)).toBe(true)
   })
 
   it('纯医生（含伪造演示标记的普通医生）仍仅看确定问题 S02，不扩大权限', () => {

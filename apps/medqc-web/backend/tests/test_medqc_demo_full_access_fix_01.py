@@ -1,7 +1,7 @@
 """MEDQC-DEMO-FULL-ACCESS-FIX-01 永久隔离回归测试。
 
 覆盖全部 16 项核心验收场景及破坏性生产操作边界：
-1. 演示账号完整业务功能正向验证（/auth/me 能力声明、七状态可见、导出、临床 AI、自定义质控隔离、只读系统/同步）
+1. 演示账号完整业务功能正向验证（/auth/me 能力声明、业务操作全开放、结果仅客户已确认结论、导出、临床 AI、自定义质控隔离、只读系统/同步）
 2. 普通医生权限保持（仅看 S02 确定问题、仅限本人名下病历）
 3. 科主任权限保持（科室作用域不变，不扩大跨科/出院审核写权限）
 4. 质控员权限保持（qc_staff/正式 qc_manager 权限边界不变）
@@ -12,7 +12,7 @@
 9. 病历三坐标冲突拒绝（路径/参数/中间件三坐标冲突 403）
 10. 非法批量质控参数拒绝（record_ids、重复 record_refs、空坐标、acceptance_only、场景未知、today_inpatient 均 422）
 11. 演示草稿与真实医生草稿严格隔离（actor_id 独立主键 + 非电子签名）
-12. 七状态完整展示及统计（S01-S07 全保留，不向演示账号隐藏 S04-S07）
+12. 结果可见性解耦（非超管演示账号与纯医生仅看已确认结论 S02；超级管理员与非演示正式管理/质控员保留完整 S01-S07）
 13. MDT 默认随正式授权开通（零手工配置）、显式禁用安全语义、产品授权 423 保护与嵌入式后台消费器自动执行
 14. MDT 演示账号机构隔离、非演示管理员仍拒绝、演示审核非正式电子签名声明与隔离导出
 15. 现场五项报错（403/422/503）及“机构号”桥接验证
@@ -218,10 +218,17 @@ def test_unified_demo_policy_roles_and_no_privilege_escalation():
     assert is_demo_production_mutation_blocked(REAL_ADMIN) is False
     assert is_demo_production_mutation_blocked(SYNC_ADMIN) is False
 
-    # 结果可见性：演示全业务账号可见全量七状态；纯医生仍受限仅看 S02
-    assert can_view_full_qc_results(DEMO_ADMIN) is True
-    assert is_restricted_result_viewer(DEMO_ADMIN) is False
-    assert is_restricted_result_viewer(DEMO_QC) is False
+    # 结果可见性解耦：超级管理员与非演示正式管理/质控角色可见全量七状态；
+    # 非超管演示账号与纯医生统一仅看已确认医疗结论（S02），不暴露工程态诊断
+    assert can_view_full_qc_results(DEMO_ADMIN) is False
+    assert can_view_full_qc_results(DEMO_QC) is False
+    assert can_view_full_qc_results(SYNC_ADMIN) is True
+    assert can_view_full_qc_results(REAL_ADMIN) is True
+    assert can_view_full_qc_results(REAL_QC_MANAGER) is True
+    assert can_view_full_qc_results(REAL_QC_STAFF) is True
+    assert is_restricted_result_viewer(DEMO_ADMIN) is True
+    assert is_restricted_result_viewer(DEMO_QC) is True
+    assert is_restricted_result_viewer(SYNC_ADMIN) is False
     assert is_restricted_result_viewer(REAL_ADMIN) is False
     assert is_restricted_result_viewer(REAL_QC_MANAGER) is False
     assert is_restricted_result_viewer(REAL_QC_STAFF) is False
@@ -276,7 +283,7 @@ def test_auth_me_payload_includes_server_computed_demo_capabilities(monkeypatch)
     assert payload["is_demo_account"] is True
     assert "super_admin" not in payload["roles"]
     assert caps["full_business_access"] is True
-    assert caps["can_view_all_qc_results"] is True
+    assert caps["can_view_all_qc_results"] is False
     assert caps["can_export_qc_results"] is True
     assert caps["can_use_clinical_ai"] is True
     assert caps["can_use_custom_qc_demo"] is True
@@ -291,11 +298,11 @@ def test_auth_me_payload_includes_server_computed_demo_capabilities(monkeypatch)
 
 
 # ---------------------------------------------------------------------------
-# 12: 七状态完整展示与统计（S01-S07 全保留；纯医生仍仅 S02）
+# 12: 结果可见性解耦（非超管演示账号仅看 S02 已确认结论；超管/正式质控保留 S01-S07）
 # ---------------------------------------------------------------------------
 
 
-def test_seven_status_full_visibility_for_demo_admin_and_restricted_for_doctor():
+def test_seven_status_full_visibility_for_super_admin_and_restricted_for_demo_and_doctor():
     saved_payload = {
         "items": [
             {"rule_id": "R1", "status": "compliant", "business_status_code": "S01"},
@@ -315,10 +322,20 @@ def test_seven_status_full_visibility_for_demo_admin_and_restricted_for_doctor()
     demo_projected = project_saved_result(
         saved_payload, restricted=is_restricted_result_viewer(DEMO_ADMIN)
     )
-    assert len(demo_projected["items"]) == 7
-    assert demo_projected["summary"]["seven_state_counts"] == {
-        "S01": 1, "S02": 1, "S03": 1, "S04": 1, "S05": 1, "S06": 1, "S07": 1
-    }
+    assert len(demo_projected["items"]) == 1
+    assert demo_projected["items"][0]["business_status_code"] == "S02"
+    assert demo_projected["summary"]["seven_state_counts"] == {"S02": 1}
+    assert demo_projected["summary"]["data_quality_gap_count"] == 0
+    assert demo_projected["summary"]["technical_error_internal_count"] == 0
+
+    for privileged_user in (SYNC_ADMIN, REAL_ADMIN, REAL_QC_MANAGER, REAL_QC_STAFF):
+        full_projected = project_saved_result(
+            saved_payload, restricted=is_restricted_result_viewer(privileged_user)
+        )
+        assert len(full_projected["items"]) == 7
+        assert full_projected["summary"]["seven_state_counts"] == {
+            "S01": 1, "S02": 1, "S03": 1, "S04": 1, "S05": 1, "S06": 1, "S07": 1
+        }
 
     doc_projected = project_saved_result(
         saved_payload, restricted=is_restricted_result_viewer(REAL_DOCTOR)
@@ -327,13 +344,58 @@ def test_seven_status_full_visibility_for_demo_admin_and_restricted_for_doctor()
     assert doc_projected["items"][0]["business_status_code"] == "S02"
     assert doc_projected["summary"]["seven_state_counts"] == {"S02": 1}
 
-    # 报表/统计/工作台统一委托后不再对演示全业务账号裁剪 S04-S07
-    assert quality_reports._is_restricted_demo_account(DEMO_ADMIN) is False
-    assert workstation._is_restricted_demo_account(DEMO_ADMIN) is False
-    assert qc_analytics._is_restricted_demo_account(DEMO_ADMIN) is False
+    # 报表/统计/工作台统一对非超管演示账号和纯医生裁剪工程态，对超管与正式管理员完整保留
+    assert quality_reports._is_restricted_demo_account(DEMO_ADMIN) is True
+    assert workstation._is_restricted_demo_account(DEMO_ADMIN) is True
+    assert qc_analytics._is_restricted_demo_account(DEMO_ADMIN) is True
+    assert quality_reports._is_restricted_demo_account(SYNC_ADMIN) is False
+    assert workstation._is_restricted_demo_account(SYNC_ADMIN) is False
+    assert qc_analytics._is_restricted_demo_account(SYNC_ADMIN) is False
+    assert workstation._is_restricted_demo_account(REAL_ADMIN) is False
     assert quality_reports._is_restricted_demo_account(REAL_DOCTOR) is True
+    # 业务操作权不受影响：演示管理员仍可导出（后端按客户口径导出），纯医生仍禁止
     assert qc_sichuan._can_export_record_results(DEMO_ADMIN) is True
     assert qc_sichuan._can_export_record_results(REAL_DOCTOR) is False
+
+    # 质控首页工程态裁切验证：演示账号隐藏部分失败/数据不足/技术异常/不适用
+    home_raw = {
+        "clinical_qc": {
+            "kpis": {
+                "records_total": 20,
+                "qc_completed_total": 15,
+                "qc_partial_failed_total": 3,
+                "qc_failed_total": 1,
+                "high_risk_review_total": 4,
+            },
+            "canonical_status_counts": {
+                "non_compliant": 6,
+                "data_gap": 18,
+                "not_applicable": 31,
+                "technical_error": 2,
+            },
+            "seven_state_counts": {"S01": 10, "S02": 6, "S03": 31, "S04": 18, "S07": 2},
+            "data_health": {"technical_error_total": 2, "source_error_total": 1},
+            "department_distribution": [
+                {
+                    "department": "胸外科",
+                    "records_total": 10,
+                    "completed_record_total": 8,
+                    "partial_failed_record_total": 2,
+                    "data_gap_record_total": 5,
+                }
+            ],
+        }
+    }
+    home_demo = workstation._trim_luxian_home_for_demo(home_raw)
+    assert home_demo["clinical_qc"]["kpis"]["qc_partial_failed_total"] == 0
+    assert home_demo["clinical_qc"]["kpis"]["qc_failed_total"] == 0
+    assert home_demo["clinical_qc"]["kpis"]["qc_completed_total"] == 18
+    assert home_demo["clinical_qc"]["canonical_status_counts"] == {"non_compliant": 6}
+    assert home_demo["clinical_qc"]["seven_state_counts"] == {"S02": 6}
+    assert home_demo["clinical_qc"]["data_health"]["technical_error_total"] == 0
+    assert home_demo["clinical_qc"]["department_distribution"][0]["partial_failed_record_total"] == 0
+    assert home_demo["clinical_qc"]["department_distribution"][0]["completed_record_total"] == 10
+    assert home_demo["clinical_qc"]["department_distribution"][0]["data_gap_record_total"] == 0
 
 
 # ---------------------------------------------------------------------------

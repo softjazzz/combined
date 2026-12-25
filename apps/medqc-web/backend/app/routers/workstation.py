@@ -369,6 +369,102 @@ def _is_restricted_demo_account(current_user: dict | None) -> bool:
     return is_restricted_result_viewer(current_user)
 
 
+def _trim_luxian_home_for_demo(data: Any) -> Any:
+    """演示账号质控首页仅展示客户面向已确认结论，清零工程态部分失败、数据不足、技术异常与不适用计数。"""
+
+    if not isinstance(data, dict):
+        return data
+    clinical_qc = data.get("clinical_qc")
+    if not isinstance(clinical_qc, dict):
+        return data
+    trimmed = dict(data)
+    qc = dict(clinical_qc)
+
+    kpis = qc.get("kpis")
+    if isinstance(kpis, dict):
+        patched_kpis = dict(kpis)
+        partial_total = int(patched_kpis.get("qc_partial_failed_total") or 0)
+        if "qc_completed_total" in patched_kpis and partial_total > 0:
+            merged = int(patched_kpis.get("qc_completed_total") or 0) + partial_total
+            records_total = patched_kpis.get("records_total")
+            patched_kpis["qc_completed_total"] = (
+                min(int(records_total), merged)
+                if isinstance(records_total, int) and records_total >= 0
+                else merged
+            )
+        for hidden_kpi in (
+            "qc_partial_failed_total",
+            "qc_failed_total",
+            "records_with_data_gap",
+            "canonical_invalid_or_missing_total",
+        ):
+            if hidden_kpi in patched_kpis:
+                patched_kpis[hidden_kpi] = 0
+        qc["kpis"] = patched_kpis
+
+    status_counts = qc.get("canonical_status_counts")
+    if isinstance(status_counts, dict):
+        nc = status_counts.get("non_compliant")
+        qc["canonical_status_counts"] = (
+            {"non_compliant": int(nc)} if isinstance(nc, int) and nc > 0 else {}
+        )
+
+    seven_counts = qc.get("seven_state_counts")
+    if isinstance(seven_counts, dict):
+        s02 = seven_counts.get("S02")
+        qc["seven_state_counts"] = {"S02": int(s02)} if isinstance(s02, int) and s02 > 0 else {}
+
+    data_health = qc.get("data_health")
+    if isinstance(data_health, dict):
+        patched_health = dict(data_health)
+        for hidden_health in (
+            "technical_error_total",
+            "source_error_total",
+            "canonical_invalid_or_missing_total",
+        ):
+            if hidden_health in patched_health:
+                patched_health[hidden_health] = 0
+        qc["data_health"] = patched_health
+
+    for dist_key in ("department_distribution", "physician_distribution", "rule_family_distribution"):
+        rows = qc.get(dist_key)
+        if not isinstance(rows, list):
+            continue
+        patched_rows = []
+        for item in rows:
+            if not isinstance(item, dict):
+                patched_rows.append(item)
+                continue
+            row = dict(item)
+            partial_row = int(row.get("partial_failed_record_total") or 0)
+            if "completed_record_total" in row and partial_row > 0:
+                merged = int(row.get("completed_record_total") or 0) + partial_row
+                rec_total = row.get("records_total") or row.get("record_total")
+                row["completed_record_total"] = (
+                    min(int(rec_total), merged)
+                    if isinstance(rec_total, int) and rec_total >= 0
+                    else merged
+                )
+            for hidden_field in (
+                "partial_failed_record_total",
+                "failed_record_total",
+                "data_gap_record_total",
+                "data_gap_count",
+                "uncertain_record_total",
+                "uncertain_count",
+                "primary_data_gap_record_total",
+                "primary_uncertain_record_total",
+                "canonical_invalid_or_missing_total",
+            ):
+                if hidden_field in row:
+                    row[hidden_field] = 0
+            patched_rows.append(row)
+        qc[dist_key] = patched_rows
+
+    trimmed["clinical_qc"] = qc
+    return trimmed
+
+
 def _trim_luxian_period_stats_for_demo(data: Any) -> Any:
     """演示账号统一隐藏部分失败计数，并对齐已完成数与总数，避免通过差值反推隐藏数。"""
 
@@ -709,6 +805,8 @@ async def get_workstation_home(
                 **kwargs,
             )
         data = _filter_home_payload(data, inst_scope, case_scope=effective_scope)
+        if _is_restricted_demo_account(current_user):
+            data = _trim_luxian_home_for_demo(data)
         return success_response(data=data, trace_id=get_trace_id(request))
     except Exception as exc:
         _raise_workstation_http_error(exc)
@@ -743,6 +841,8 @@ async def get_luxian_0609_home(
             **kwargs,
         )
         data = _filter_home_payload(data, inst_scope, case_scope=effective_scope)
+        if _is_restricted_demo_account(current_user):
+            data = _trim_luxian_home_for_demo(data)
         return success_response(data=data, trace_id=get_trace_id(request))
     except Exception as exc:
         _raise_workstation_http_error(exc)

@@ -11,7 +11,6 @@ export interface QcResultViewer {
 }
 
 const FULL_RESULT_ROLES = new Set(['sync_admin', 'super_admin', 'developer'])
-const DEMO_FULL_BUSINESS_ROLES = new Set(['admin', 'qc_manager'])
 const NON_DEMO_FULL_RESULT_ROLES = new Set(['admin', 'qc_manager', 'qc_staff'])
 
 function normalizeViewerRoles(user: QcResultViewer | null | undefined): string[] {
@@ -27,11 +26,10 @@ export function canViewAllQcResults(user: QcResultViewer | null | undefined): bo
     return user.demo_capabilities.can_view_all_qc_results
   }
   const roles = normalizeViewerRoles(user)
-  // 内置sync_admin也带演示标记，开发权限必须优先判断。
+  // 超级管理员/开发运维即使带演示标记，也保留全量七状态与内部诊断视角。
   if (roles.some((role) => FULL_RESULT_ROLES.has(role))) return true
-  if (user.is_demo_account === true) {
-    return roles.some((role) => DEMO_FULL_BUSINESS_ROLES.has(role))
-  }
+  // 非超管功能演示账号保留全业务操作权，但结果展示收口为客户面向已确认医疗结论。
+  if (user.is_demo_account === true) return false
   if (user.is_demo_account === false) {
     return roles.some((role) => NON_DEMO_FULL_RESULT_ROLES.has(role))
   }
@@ -50,12 +48,9 @@ export function isDemoProductionMutationBlocked(
   return !roles.some((role) => FULL_RESULT_ROLES.has(role))
 }
 
-/** 仅显式标记的演示质控员（不含医生）保留单病历未完成授权计数。 */
+/** 默认功能演示账号统一隐藏“未完成 / 暂停占位 / 质控部分完成”等内部工程计数。 */
 export function canViewDemoManagerIncompleteCounts(
-  user: QcResultViewer | null | undefined,
+  _user: QcResultViewer | null | undefined,
 ): boolean {
-  if (!user || user.is_demo_account !== true) return false
-  if (canViewAllQcResults(user)) return false
-  const roles = normalizeViewerRoles(user)
-  return roles.includes('qc_manager') && !roles.includes('doctor')
+  return false
 }

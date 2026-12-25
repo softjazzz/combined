@@ -8,7 +8,6 @@ from typing import Any, Optional
 from ...core.demo_policy import (
     can_view_full_qc_results,
     extract_normalized_roles,
-    is_demo_business_full_access,
     is_demo_production_mutation_blocked,
 )
 from ...core.roles import effective_roles
@@ -37,12 +36,11 @@ def is_restricted_demo_account(current_user: Optional[Mapping[str, Any]]) -> boo
 
 def is_restricted_result_viewer(current_user: Optional[Mapping[str, Any]]) -> bool:
     """统一后端结果可见角色策略：
-    - 具备全业务体验授权的演示账号（admin/qc_manager）与正式管理/质控角色均可查看全部七状态（S01-S07）；
-    - 纯医生或无管理角色的其他演示账号仍仅可看已确认问题（S02），不扩大普通医生权限。
+    - 超级管理员（super_admin/sync_admin/developer）与非演示正式管理/质控角色可查看全部七状态（S01-S07）及工程诊断；
+    - 非超管功能演示账号（is_demo_account=True）仅返回客户面向已确认医疗结论（解耦业务全功能操作权与工程态结果可见性）；
+    - 纯医生仍仅可看已确认问题（S02），不扩大普通医生权限。
     """
     if not isinstance(current_user, Mapping):
-        return False
-    if is_demo_business_full_access(current_user):
         return False
     if is_restricted_demo_account(current_user):
         return True
@@ -261,20 +259,32 @@ def project_saved_result(payload: dict, *, restricted: bool, single_record: bool
 
 
 def project_workstation_summaries(payload: dict) -> dict:
-    """受限病历池只保留提交进度和确定问题，不透出失败规则及管理原因。"""
+    """受限病历池只保留提交进度和确定问题，不透出失败规则、部分失败统计及管理原因。"""
     if not isinstance(payload, dict):
         return payload
 
-    def visible(summary: dict) -> dict:
+    def visible(summary: dict, *, is_aggregate: bool = False) -> dict:
         view = dict(summary)
         _strip_diagnostics(view)
         for key in ("failed_rule_ids", "failure_stage", "reason_code"):
             view.pop(key, None)
+        if is_aggregate:
+            partial_failed = int(view.get("partial_failed_records") or 0)
+            if "partial_failed_records" in view:
+                view["partial_failed_records"] = 0
+            if "failed_records" in view:
+                view["failed_records"] = 0
+            if "technical_error_records" in view:
+                view["technical_error_records"] = 0
+            if partial_failed > 0 and isinstance(view.get("ready_records"), int):
+                total = view.get("total_records")
+                merged_ready = view["ready_records"] + partial_failed
+                view["ready_records"] = min(total, merged_ready) if isinstance(total, int) and total >= 0 else merged_ready
         return view
 
     projected = dict(payload)
     if isinstance(payload.get("qc_summary"), dict):
-        projected["qc_summary"] = visible(payload["qc_summary"])
+        projected["qc_summary"] = visible(payload["qc_summary"], is_aggregate=True)
     if isinstance(payload.get("records"), list):
         projected["records"] = [
             {**row, "latest_qc_summary": visible(row["latest_qc_summary"])}

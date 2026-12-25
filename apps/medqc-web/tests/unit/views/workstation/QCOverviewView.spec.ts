@@ -385,7 +385,7 @@ describe('QCOverviewView', () => {
     expect(healthItems[3].text()).toContain('2026-08-08 09:20')
   })
 
-  it('功能演示管理账号保留完整数据状态，纯医生隐藏内部技术异常', async () => {
+  it('功能演示管理账号与纯医生统一隐藏内部技术异常，超级管理员保留完整数据状态', async () => {
     authState.isDemoAccount = true
     authState.roles = ['admin']
     const demoWrapper = mountView()
@@ -395,10 +395,17 @@ describe('QCOverviewView', () => {
     expect(demoHealth).toContain('资料同步')
     expect(demoHealth).toContain('质控任务')
     expect(demoHealth).toContain('最近成功质控')
-    expect(demoHealth).toContain('技术异常')
+    expect(demoHealth).not.toContain('技术异常')
     expect(demoWrapper.get('[data-testid="defect-analysis-chart"]').text()).toContain('神经外科')
     expect(demoWrapper.find('[data-testid="qc-coverage-chart"]').exists()).toBe(false)
     demoWrapper.unmount()
+
+    authState.isDemoAccount = true
+    authState.roles = ['super_admin']
+    const superWrapper = mountView()
+    await flushHomeLoad()
+    expect(superWrapper.get('[data-testid="data-health"]').text()).toContain('技术异常')
+    superWrapper.unmount()
 
     authState.isDemoAccount = false
     authState.roles = ['doctor']
@@ -840,7 +847,7 @@ describe('QCOverviewView', () => {
     },
   )
 
-  it('纯医生通过 confirmedResultsOnly 统一隐藏技术异常与待核实维度，功能演示管理员与 sync_admin 保留完整视图', async () => {
+  it('功能演示账号与纯医生通过 confirmedResultsOnly 统一隐藏技术异常与待核实维度，超级管理员保留完整视图', async () => {
     authState.isDemoAccount = false
     authState.roles = ['doctor']
     apiGet.mockResolvedValue({
@@ -866,32 +873,44 @@ describe('QCOverviewView', () => {
         },
       },
     })
-    const wrapper = mountView()
-    await flushHomeLoad()
+    for (const [isDemo, roles] of [
+      [false, ['doctor']],
+      [true, ['admin']],
+      [true, ['qc_manager']],
+    ] as const) {
+      authState.isDemoAccount = isDemo
+      authState.roles = [...roles]
+      const wrapper = mountView()
+      await flushHomeLoad()
 
-    const health = wrapper.get('[data-testid="data-health"]').text()
-    expect(health).not.toContain('技术异常')
-    expect(health).not.toContain('未全部完成')
-    expect(wrapper.find('[data-testid="qc-execution-failures"]').exists()).toBe(false)
+      const health = wrapper.get('[data-testid="data-health"]').text()
+      expect(health).not.toContain('技术异常')
+      expect(health).not.toContain('未全部完成')
+      expect(wrapper.find('[data-testid="qc-execution-failures"]').exists()).toBe(false)
 
-    const progress = wrapper.get('.qc-home-progress').text()
-    expect(progress).not.toContain('部分失败')
-    expect(progress).not.toContain('执行失败')
-    expect(wrapper.findAll('.qc-home-progress__track i')).toHaveLength(2)
+      const progress = wrapper.get('.qc-home-progress').text()
+      expect(progress).not.toContain('部分失败')
+      expect(progress).not.toContain('执行失败')
+      expect(wrapper.findAll('.qc-home-progress__track i')).toHaveLength(2)
 
-    const defects = wrapper.get('[data-testid="defect-analysis-chart"]').text()
-    expect(defects).not.toContain('待核实')
-    expect(defects).not.toContain('数据不足')
-    const sortOptions = wrapper
-      .findAll('[data-testid="analysis-sort"] option')
-      .map((node) => node.attributes('value'))
-    expect(sortOptions).toEqual(['metric', 'risk'])
+      const defects = wrapper.get('[data-testid="defect-analysis-chart"]').text()
+      expect(defects).not.toContain('待核实')
+      expect(defects).not.toContain('数据不足')
+      const sortOptions = wrapper
+        .findAll('[data-testid="analysis-sort"] option')
+        .map((node) => node.attributes('value'))
+      expect(sortOptions).toEqual(['metric', 'risk'])
+      wrapper.unmount()
+    }
 
-    // 功能演示管理员与 sync_admin 保留完整诊断与七状态视图
-    wrapper.unmount()
-    for (const roles of [['admin'], ['sync_admin']]) {
-      authState.isDemoAccount = true
-      authState.roles = roles
+    // 超级管理员（super_admin / sync_admin）与非演示正式管理员保留完整诊断与七状态视图
+    for (const [isDemo, roles] of [
+      [true, ['super_admin']],
+      [true, ['sync_admin']],
+      [false, ['admin']],
+    ] as const) {
+      authState.isDemoAccount = isDemo
+      authState.roles = [...roles]
       const fullWrapper = mountView()
       await flushHomeLoad()
       expect(fullWrapper.get('[data-testid="data-health"]').text()).toContain('技术异常')
@@ -1184,7 +1203,7 @@ describe('QCOverviewView', () => {
     authState.roles = ['admin']
     const demoWrapper = mountView()
     await flushHomeLoad()
-    expect(demoWrapper.get('[data-testid="defect-analysis-row"]').text()).toContain('未全部完成 2 份')
+    expect(demoWrapper.get('[data-testid="defect-analysis-row"]').text()).not.toContain('未全部完成')
     demoWrapper.unmount()
 
     authState.isDemoAccount = false
