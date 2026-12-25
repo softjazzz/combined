@@ -332,7 +332,16 @@ describe('QcRecordResultListView', () => {
       )
       expect(mocks.postRaw).toHaveBeenCalledWith(
         '/api/medical-records/workstation/qc-summary',
-        { record_keys: response().data.records.map((row) => row.record_key) },
+        {
+          record_keys: response().data.records.map((row) => row.record_key),
+          include_totals: false,
+        },
+        { params: { source_id: 'independent_cdm', date_field: dateField, hospital_status: carePhase },
+          signal: expect.any(AbortSignal) },
+      )
+      expect(mocks.postRaw).toHaveBeenCalledWith(
+        '/api/medical-records/workstation/qc-summary',
+        { record_keys: [], include_totals: true },
         { params: { source_id: 'independent_cdm', date_field: dateField, hospital_status: carePhase },
           signal: expect.any(AbortSignal) },
       )
@@ -758,7 +767,7 @@ describe('QcRecordResultListView', () => {
     ['inpatient', false], ['discharged', false], ['discharged', true],
   ] as const)('%s 可打开当前病历（摘要读取中=%s）', async (phase, summaryPending) => {
     if (summaryPending) {
-      mocks.postRaw.mockImplementationOnce(() => new Promise(() => {}))
+      mocks.postRaw.mockImplementation(() => new Promise(() => {}))
     }
     mocks.requestRaw.mockResolvedValueOnce({ data: { documents: [] } })
     const wrapper = mountView(phase)
@@ -838,7 +847,15 @@ describe('QcRecordResultListView', () => {
       await flushPromises()
 
       expect(mocks.getRaw.mock.calls.length).toBe(requestsBeforeRefresh + 1)
-      expect(mocks.postRaw.mock.calls.length).toBe(summariesBeforeRefresh + 1)
+      expect(mocks.postRaw.mock.calls.length).toBe(summariesBeforeRefresh + 2)
+      expect(mocks.postRaw.mock.calls[summariesBeforeRefresh][1]).toEqual({
+        record_keys: response().data.records.map((row) => row.record_key),
+        include_totals: false,
+      })
+      expect(mocks.postRaw.mock.calls[summariesBeforeRefresh + 1][1]).toEqual({
+        record_keys: [],
+        include_totals: true,
+      })
       expect(wrapper.getComponent(QcRecordReviewPreview).props('refreshKey')).toBeGreaterThan(
         previewRefreshKey,
       )

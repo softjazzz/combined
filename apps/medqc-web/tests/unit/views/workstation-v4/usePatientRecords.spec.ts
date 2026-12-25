@@ -155,7 +155,19 @@ describe('usePatientRecords workstation filters', () => {
     expect(records.serverTotalPages.value).toBe(2)
     expect(records.allRecords.value.map((r) => r.visitId)).toEqual(['V-page2'])
     expect(records.loading.value).toBe(false)
-    expect(mocks.postRaw).toHaveBeenCalledTimes(1)
+    expect(mocks.postRaw).toHaveBeenCalledTimes(2)
+    expect(mocks.postRaw).toHaveBeenNthCalledWith(
+      1,
+      '/api/medical-records/workstation/qc-summary',
+      { record_keys: ['["H","P","V-page2"]'], include_totals: false },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    )
+    expect(mocks.postRaw).toHaveBeenNthCalledWith(
+      2,
+      '/api/medical-records/workstation/qc-summary',
+      { record_keys: [], include_totals: true },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    )
   })
 
   it('fetchData sends department, attending physician, keyword and date filters to backend', async () => {
@@ -423,7 +435,7 @@ describe('usePatientRecords workstation filters', () => {
         page: 1,
       },
     })
-    mocks.postRaw.mockResolvedValueOnce({
+    mocks.postRaw.mockResolvedValue({
       data: { records: [], qc_summary: { total_records: 1, ready_records: 1 } },
     })
     const records = usePatientRecords('inpatient')
@@ -460,21 +472,33 @@ describe('usePatientRecords workstation filters', () => {
       qc_summary: { total_records: 2, status_counts: { data_gap: count } },
       records: [{ recordKey, latest_qc_summary: { status: 'ready', status_counts: { data_gap: count } } }],
     } })
-    let resolveOldSummary: (value: ReturnType<typeof summary>) => void = () => {}
+    let resolveOldPageSummary: (value: ReturnType<typeof summary>) => void = () => {}
+    let resolveOldTotalsSummary: (value: ReturnType<typeof summary>) => void = () => {}
     mocks.getRaw
       .mockResolvedValueOnce(list(oldKey, 'V1', 1))
       .mockResolvedValueOnce(list(nextKey, 'V2', nextPage))
     mocks.postRaw
-      .mockImplementationOnce(() => new Promise((resolve) => { resolveOldSummary = resolve }))
-      .mockResolvedValueOnce(summary(nextKey, 1))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveOldPageSummary = resolve }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveOldTotalsSummary = resolve }))
+      .mockResolvedValue(summary(nextKey, 1))
     const records = usePatientRecords()
     await records.fetchData()
-    const oldSignal = mocks.postRaw.mock.calls[0][2].signal
+    const oldPageSignal = mocks.postRaw.mock.calls[0][2].signal
+    const oldTotalsSignal = mocks.postRaw.mock.calls[1][2].signal
     if (change === '筛选') records.searchText.value = '新条件'
     await records.fetchData(nextPage)
-    expect(oldSignal.aborted).toBe(true)
-    expect(mocks.postRaw.mock.calls[1][1]).toEqual({ record_keys: [nextKey] })
-    resolveOldSummary(summary(oldKey, 99))
+    expect(oldPageSignal.aborted).toBe(true)
+    expect(oldTotalsSignal.aborted).toBe(true)
+    expect(mocks.postRaw.mock.calls[2][1]).toEqual({
+      record_keys: [nextKey],
+      include_totals: false,
+    })
+    expect(mocks.postRaw.mock.calls[3][1]).toEqual({
+      record_keys: [],
+      include_totals: true,
+    })
+    resolveOldPageSummary(summary(oldKey, 99))
+    resolveOldTotalsSummary(summary(oldKey, 99))
     await flushPromises()
     expect(records.currentPage.value).toBe(nextPage)
     expect(records.qcSummary.value.statusCounts).toEqual({ data_gap: 1 })

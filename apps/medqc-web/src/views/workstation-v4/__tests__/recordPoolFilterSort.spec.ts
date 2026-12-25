@@ -154,7 +154,8 @@ describe('病历池筛选与排序（方案 A）', () => {
         expect.any(Object),
       )
 
-      // 切换为出院日期正序：列表请求携带新排序，但 qc-summary 复用已加载全集总数
+      // 切换为出院日期正序：列表请求携带新排序，但 qc-summary 复用已加载全集总数（仅发 1 次本页轻量请求）
+      postRawSpy.mockClear()
       state.selectSort('discharge', 'asc')
       await flushPromises()
 
@@ -168,8 +169,9 @@ describe('病历池筛选与排序（方案 A）', () => {
         }),
         expect.any(Object),
       )
+      expect(postRawSpy).toHaveBeenCalledTimes(1)
       expect(postRawSpy).toHaveBeenNthCalledWith(
-        2,
+        1,
         '/api/medical-records/workstation/qc-summary',
         { record_keys: [rec.recordKey], include_totals: false },
         expect.objectContaining({
