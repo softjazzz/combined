@@ -954,15 +954,30 @@ def schedule_qc_home_snapshot_warmup(
     """Schedule a coalesced, non-blocking background warmup of QC home snapshots.
 
     Never blocks the caller and never raises. Returns ``True`` if a task was
-    submitted, or ``False`` if coalesced or skipped (e.g. DB not configured).
+    submitted, or ``False`` if coalesced or skipped (e.g. DB not configured or
+    SQLite single-connection test pool where cross-thread access is unsafe).
     """
     global _WARMUP_EXECUTOR, _WARMUP_INFLIGHT
     try:
-        if session_factory is None and runner is None:
-            from ...database import connection as db_connection
+        if runner is None:
+            import os
 
-            if getattr(db_connection, "SessionLocal", None) is None:
+            if os.getenv("MEDQC_QC_SCHEDULER_TEST_PROFILE"):
                 return False
+            if session_factory is None:
+                from ...database import connection as db_connection
+
+                if getattr(db_connection, "SessionLocal", None) is None:
+                    return False
+                eng = getattr(db_connection, "engine", None)
+                if getattr(getattr(eng, "dialect", None), "name", "") == "sqlite":
+                    # SQLite in-memory StaticPool shares one C sqlite3 connection; never spawn
+                    # background warmup threads against SQLite to avoid cross-thread corruption.
+                    return False
+            else:
+                bind = getattr(session_factory, "kw", {}).get("bind") if hasattr(session_factory, "kw") else None
+                if getattr(getattr(bind, "dialect", None), "name", "") == "sqlite":
+                    return False
         norm_inst = _safe_str(institute_id) or None
         dedup_key = (reason or "default", norm_inst)
         with _WARMUP_LOCK:
