@@ -542,23 +542,22 @@
               data-customer-guide="record-list"
               :class="customerSampleGuideTargetClass('record-list')"
             >
-              <div class="border-b border-slate-200/80 px-5 py-4">
-                <div class="flex flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
-                  <div class="min-w-0">
-                    <div class="flex flex-wrap items-center gap-3">
-                      <div class="text-[18px] font-semibold text-slate-900">病历池</div>
-                      <div class="customer-sample-inline-metrics">
-                        <span v-for="item in summaryCards" :key="item.label">
-                          {{ item.label }} <strong>{{ item.value }}</strong>
-                        </span>
-                      </div>
-                    </div>
-                    <div class="mt-1 text-[13px] leading-6 text-slate-500">
-                      搜索、筛选并勾选病历后发起当前模式的质控任务。
+              <div class="border-b border-slate-200/80 px-5 py-3.5">
+                <div class="customer-sample-list-head flex flex-col gap-1.5">
+                  <div class="flex min-w-0 flex-wrap items-center gap-3">
+                    <div class="text-[18px] font-semibold text-slate-900">病历池</div>
+                    <div class="customer-sample-inline-metrics">
+                      <span v-for="item in summaryCards" :key="item.label">
+                        {{ item.label }} <strong>{{ item.value }}</strong>
+                      </span>
                     </div>
                   </div>
-                  <div class="customer-sample-scope-pill" :title="currentScopeDescription">
-                    {{ currentScopeDescription }}
+                  <div
+                    class="customer-sample-scope-pill"
+                    data-testid="customer-sample-scope-summary"
+                    :title="compactScopeSummary"
+                  >
+                    {{ compactScopeSummary }}
                   </div>
                 </div>
               </div>
@@ -653,14 +652,27 @@
                   class="customer-sample-record-table"
                   row-key="id"
                   size="middle"
-                  :loading="itemLoading"
+                  :loading="isTableLoading"
                   :columns="itemColumns"
                   :data-source="records"
                   :row-selection="rowSelection"
                   :pagination="paginationConfig"
                   :scroll="{ x: 1120 }"
-                  :locale="{ emptyText: tableEmptyText }"
-                />
+                >
+                  <template #emptyText>
+                    <div
+                      v-if="isTableLoading"
+                      class="customer-sample-table-loading-placeholder"
+                      data-testid="customer-sample-table-loading-placeholder"
+                      aria-hidden="true"
+                    />
+                    <Empty
+                      v-else
+                      :image="Empty.PRESENTED_IMAGE_SIMPLE"
+                      :description="tableEmptyText"
+                    />
+                  </template>
+                </a-table>
               </div>
             </section>
           </div>
@@ -2019,6 +2031,7 @@
 </template>
 
 <script setup lang="ts">
+import { Empty } from 'ant-design-vue'
 import { computed, nextTick, reactive, ref, watch, watchEffect } from 'vue'
 import { formatPaddedQcTaskDateTime } from './utils/qcTaskTime'
 import { isBatchJobPollingActive } from './semantic-rules/utils/batchJobStatus'
@@ -2355,6 +2368,23 @@ watchEffect(() => {
   if (batchResultOpen.value) mountedDrawers.batch = true
   if (recordResultComparisonOpen.value) mountedDrawers.comparison = true
   if (reviewDrawerVisible.value) mountedDrawers.review = true
+})
+
+const isTableLoading = computed(
+  () => itemLoading.value || (poolLoading.value && records.value.length === 0),
+)
+
+const compactScopeSummary = computed(() => {
+  if (isTableLoading.value && records.value.length === 0) {
+    return '正在加载样本病历…'
+  }
+  const full = String(currentScopeDescription.value || '').trim()
+  if (!full) return '勾选已关联病历后发起当前模式质控'
+  const firstSentenceMatch = full.match(/^[^。]+。/)
+  const concise = (firstSentenceMatch ? firstSentenceMatch[0] : full)
+    .replace(/^当前列表展示的是去重后的真实病历池，/, '')
+    .trim()
+  return concise || full
 })
 
 const hasWorkDock = computed(

@@ -231,6 +231,24 @@
   color: #ffffff;
 }
 
+.customer-sample-page .customer-sample-scope-pill {
+  max-width: none;
+  overflow: visible;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-13);
+  line-height: 1.5;
+  white-space: normal;
+  text-overflow: clip;
+}
+
+.customer-sample-page .customer-sample-table-loading-placeholder {
+  min-height: 160px;
+}
+
 /* ===== 「查看病历 / 编辑副本」弹窗（挂载在 body 下，需 :global） ===== */
 :global(.editable-copy-workstation-modal-wrap) {
   -webkit-backdrop-filter: blur(6px);
