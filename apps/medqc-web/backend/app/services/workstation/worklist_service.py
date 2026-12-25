@@ -17,6 +17,18 @@ from sqlalchemy.orm import Session
 from ...database.connection import SessionLocal, engine
 from ..luxian_0609_result_schema import RULE_SET_VERSION as LUXIAN_0609_RULE_SET_VERSION
 from ..luxian_0609_rule_catalog import LUXIAN_0609_RULE_SET_KEY
+from .qc_home_snapshot_store import (
+    DEFAULT_HOME_PRIORITY_CAP,
+    build_snapshot_key,
+    cached_engine_has_table,
+    clear_qc_home_snapshot_caches,
+    load_qc_home_snapshot,
+    read_cdm_home_watermark,
+    save_qc_home_snapshot,
+    serialize_scope_key,
+    serialize_source_key,
+    serialize_watermark,
+)
 from .workflow_queue_state_service import default_workflow_queue_state_service
 
 
@@ -121,6 +133,8 @@ _ANALYTICS_WATERMARK_CACHE: "OrderedDict[tuple[Any, ...], Dict[str, Any]]" = Ord
 _ANALYTICS_WATERMARK_CACHE_MAX = 64
 _ANALYTICS_EVENTS_WATERMARK_CACHE: "OrderedDict[tuple[Any, ...], tuple[Dict[str, Any], ...]]" = OrderedDict()
 _ANALYTICS_EVENTS_WATERMARK_CACHE_MAX = 32
+_CDM_HOME_RECORDS_CACHE: "OrderedDict[tuple[Any, ...], tuple[Dict[str, str], ...]]" = OrderedDict()
+_CDM_HOME_RECORDS_CACHE_MAX = 16
 _ANALYTICS_CACHE_EVICTION_REGISTERED = False
 _ANALYTICS_IDENTITY_CHUNK_SIZE = 200
 _ANALYTICS_IDENTITY_PUSHDOWN_LIMIT = 2000
@@ -142,6 +156,21 @@ def _evict_luxian_analytics_cache_for_scope(scope_key: str) -> None:
         ]
         for key in stale_event_keys:
             _ANALYTICS_EVENTS_WATERMARK_CACHE.pop(key, None)
+        stale_cdm_keys = [
+            key
+            for key in _CDM_HOME_RECORDS_CACHE
+            if key and key[0] == scope_key
+        ]
+        for key in stale_cdm_keys:
+            _CDM_HOME_RECORDS_CACHE.pop(key, None)
+    clear_qc_home_snapshot_caches(db_scope=scope_key)
+
+
+def clear_luxian_0609_home_caches() -> None:
+    """清空质控首页两级水位快照与 CDM 目录水印缓存（供测试或运维手动重置）。"""
+    with _ANALYTICS_CACHE_LOCK:
+        _CDM_HOME_RECORDS_CACHE.clear()
+    clear_qc_home_snapshot_caches()
 
 
 def clear_luxian_0609_analytics_caches() -> None:
@@ -149,6 +178,8 @@ def clear_luxian_0609_analytics_caches() -> None:
     with _ANALYTICS_CACHE_LOCK:
         _ANALYTICS_WATERMARK_CACHE.clear()
         _ANALYTICS_EVENTS_WATERMARK_CACHE.clear()
+        _CDM_HOME_RECORDS_CACHE.clear()
+    clear_qc_home_snapshot_caches()
 
 
 def _ensure_analytics_cache_eviction_registered(workspace_module: Any) -> None:
@@ -573,6 +604,7 @@ class WorkstationAggregationService:
         job_id: Optional[str],
         institute_id: Optional[str],
         case_scope: Any,
+        precomputed_watermark: Optional[tuple[Any, ...]] = None,
     ) -> Optional[tuple[Any, ...]]:
         if not self._is_original_analytics_event_loader():
             return None
@@ -586,13 +618,16 @@ class WorkstationAggregationService:
             db_scope = _workspace_module._session_cache_scope_key(session)
             if db_scope is None:
                 return None
-            workspace_service = self._get_readonly_custom_qc_workspace_service()
-            watermark_reader = getattr(
-                workspace_service, "_read_luxian_summary_watermark", None
-            )
-            if not callable(watermark_reader):
-                return None
-            watermark = watermark_reader(session)
+            if precomputed_watermark is not None:
+                watermark = precomputed_watermark
+            else:
+                workspace_service = self._get_readonly_custom_qc_workspace_service()
+                watermark_reader = getattr(
+                    workspace_service, "_read_luxian_summary_watermark", None
+                )
+                if not callable(watermark_reader):
+                    return None
+                watermark = watermark_reader(session)
             if watermark is None:
                 return None
             active_sel = clinical_connection.current_selection()
@@ -660,6 +695,7 @@ class WorkstationAggregationService:
         scoped_filter_active: bool = False,
         case_scope=None,
         institute_id: Optional[str] = None,
+        precomputed_watermark: Optional[tuple[Any, ...]] = None,
     ) -> tuple[list[Dict[str, Any]], int]:
         """带水印缓存读取统计下钻所需的 Canonical 事件，避免每次下钻重复全量扫描与反序列化。"""
 
@@ -687,6 +723,7 @@ class WorkstationAggregationService:
             job_id=normalized_job_id,
             institute_id=normalized_institute_id,
             case_scope=case_scope,
+            precomputed_watermark=precomputed_watermark,
         )
         if cache_key is None:
             return self._load_luxian_0609_analytics_events(
@@ -1266,6 +1303,7 @@ class WorkstationAggregationService:
         scoped_filter_active: bool = False,
         case_scope=None,
         institute_id: Optional[str] = None,
+        precomputed_watermark: Optional[tuple[Any, ...]] = None,
     ) -> tuple[list[Dict[str, Any]], int]:
         """读取当前版本根任务的 Canonical 事件（含非 completed 根任务下已完成单病历），缺失只进入数据健康。"""
 
@@ -1927,6 +1965,83 @@ class WorkstationAggregationService:
             "rule_record_counts": rule_record_counts,
         }
 
+    def _build_luxian_home_snapshot_context(
+        self,
+        session: Session,
+        *,
+        view_kind: str,
+        department: Optional[str],
+        period: str,
+        case_scope: Any,
+        institute_id: Optional[str],
+        require_event_loader: bool = False,
+    ) -> Optional[Dict[str, str]]:
+        """构建首页/周期统计水位快照上下文；任何测试桩覆盖或无法核验水位时安全跳过。"""
+        if not (
+            self._is_default_loader("_load_luxian_home_records")
+            and self._is_default_loader("_load_scoped_luxian_home_records")
+            and self._is_default_loader("_load_luxian_0609_summaries")
+        ):
+            return None
+        if require_event_loader and not (
+            self._is_default_loader("load_cached_luxian_0609_analytics_events")
+            and self._is_original_analytics_event_loader()
+        ):
+            return None
+        if not hasattr(session, "get_bind"):
+            return None
+        scope_key = serialize_scope_key(
+            case_scope=case_scope,
+            institute_id=institute_id,
+        )
+        if not scope_key:
+            return None
+        try:
+            from ...database import clinical_connection
+            from .. import custom_qc_workspace_service as _workspace_module
+
+            _ensure_analytics_cache_eviction_registered(_workspace_module)
+            db_scope = _workspace_module._session_cache_scope_key(session)
+            if db_scope is None:
+                return None
+            workspace_service = self._get_readonly_custom_qc_workspace_service()
+            watermark_reader = getattr(
+                workspace_service, "_read_luxian_summary_watermark", None
+            )
+            if not callable(watermark_reader):
+                return None
+            raw_business_wm = watermark_reader(session)
+            if raw_business_wm is None:
+                return None
+            cdm_watermark = read_cdm_home_watermark(session, case_scope=case_scope)
+            if not cdm_watermark:
+                return None
+            source_key = serialize_source_key(clinical_connection)
+            business_watermark = serialize_watermark(raw_business_wm)
+            snapshot_key = build_snapshot_key(
+                view_kind=view_kind,
+                scope_key=scope_key,
+                department=department,
+                period=period,
+                rule_set_key=LUXIAN_0609_RULE_SET_KEY,
+                rule_set_version=LUXIAN_0609_RULE_SET_VERSION,
+                source_key=source_key,
+            )
+            return {
+                "db_scope": db_scope,
+                "snapshot_key": snapshot_key,
+                "view_kind": view_kind,
+                "scope_key": scope_key,
+                "department": department or "",
+                "period": period or "",
+                "source_key": source_key,
+                "business_watermark": business_watermark,
+                "raw_business_watermark": raw_business_wm,
+                "cdm_watermark": cdm_watermark,
+            }
+        except Exception:
+            return None
+
     def _load_scoped_luxian_home_records(
         self,
         session: Session,
@@ -1935,73 +2050,122 @@ class WorkstationAggregationService:
         keyword: Optional[str] = None,
         institute_id: Optional[str] = None,
         case_scope=None,
+        cdm_watermark: Optional[str] = None,
     ) -> tuple[list[Dict[str, Any]], list[Dict[str, Any]]]:
         """加载并按机构、病例范围、合成测试院区与科室统一过滤首页权威病历集。"""
 
         normalized_department = _normalized_department_filter(department)
+        normalized_keyword = _safe_text(keyword).strip() or None
         normalized_institute_id = _safe_text(institute_id).strip() or None
         from ..medical_records.query_service import SYNTHETIC_TEST_INSTITUTE_IDS
 
         if case_scope is not None and hasattr(case_scope, "require_filters"):
             case_scope.require_filters(normalized_department, None)
 
-        load_kwargs: Dict[str, Any] = {
-            "department": None,
-            "keyword": keyword,
-        }
-        if case_scope is not None:
-            load_kwargs["case_scope"] = case_scope
-        if normalized_institute_id is not None:
-            load_kwargs["institute_id"] = normalized_institute_id
+        # 无 keyword 筛选且使用默认加载器时，按 CDM 水位缓存当前权限范围的病历集合，
+        # 彻底消除 /qc-home 与 /qc-home/period-stats 同秒重复全表扫描 CDM 以及切换科室重复拉取。
+        cdm_cache_key: Optional[tuple[Any, ...]] = None
+        if (
+            normalized_keyword is None
+            and self._is_default_loader("_load_luxian_home_records")
+            and hasattr(session, "get_bind")
+        ):
+            scope_key = serialize_scope_key(
+                case_scope=case_scope,
+                institute_id=normalized_institute_id,
+            )
+            if scope_key:
+                try:
+                    from ...database import clinical_connection
+                    from .. import custom_qc_workspace_service as _workspace_module
 
-        scoped_records = self._load_luxian_home_records(session, **load_kwargs)
-        if _is_ordinary_browse_scope(case_scope):
-            if normalized_institute_id is not None and normalized_institute_id != case_scope.institute_id:
-                return [], []
-            from ..ordinary_case_owner import verified_ordinary_identities
-
-            identities = [
-                (
-                    _safe_text(record.get("institute_id")).strip(),
-                    _safe_text(record.get("patient_id")).strip(),
-                    _safe_text(record.get("visit_id")).strip(),
-                )
-                for record in scoped_records
-            ]
-            verified_aliases = verified_ordinary_identities(case_scope, identities)
-            scoped_records = [
-                record
-                for record, identity in zip(scoped_records, identities)
-                if identity[0] == case_scope.institute_id or identity in verified_aliases
-            ]
-        else:
-            if normalized_institute_id is not None:
-                scoped_records = [
-                    record
-                    for record in scoped_records
-                    if _safe_text(record.get("institute_id")).strip() == normalized_institute_id
-                ]
-            if case_scope is not None:
-                scoped_records = [
-                    record
-                    for record in scoped_records
-                    if _matches_case_scope_identity(
-                        (
-                            _safe_text(record.get("institute_id")).strip(),
-                            _safe_text(record.get("patient_id")).strip(),
-                            _safe_text(record.get("visit_id")).strip(),
-                        ),
-                        case_scope,
-                        department=record.get("department"),
+                    _ensure_analytics_cache_eviction_registered(_workspace_module)
+                    db_scope = _workspace_module._session_cache_scope_key(session)
+                    resolved_cdm_wm = (
+                        cdm_watermark
+                        if cdm_watermark
+                        else read_cdm_home_watermark(session, case_scope=case_scope)
                     )
+                    if db_scope and resolved_cdm_wm:
+                        source_key = serialize_source_key(clinical_connection)
+                        cdm_cache_key = (db_scope, source_key, scope_key, resolved_cdm_wm)
+                except Exception:
+                    cdm_cache_key = None
+
+        cached_scoped: Optional[tuple[Dict[str, str], ...]] = None
+        if cdm_cache_key is not None:
+            with _ANALYTICS_CACHE_LOCK:
+                cached_scoped = _CDM_HOME_RECORDS_CACHE.get(cdm_cache_key)
+                if cached_scoped is not None:
+                    _CDM_HOME_RECORDS_CACHE.move_to_end(cdm_cache_key)
+
+        if cached_scoped is not None:
+            scoped_records: list[Dict[str, Any]] = list(cached_scoped)
+        else:
+            load_kwargs: Dict[str, Any] = {
+                "department": None,
+                "keyword": keyword,
+            }
+            if case_scope is not None:
+                load_kwargs["case_scope"] = case_scope
+            if normalized_institute_id is not None:
+                load_kwargs["institute_id"] = normalized_institute_id
+
+            scoped_records = self._load_luxian_home_records(session, **load_kwargs)
+            if _is_ordinary_browse_scope(case_scope):
+                if normalized_institute_id is not None and normalized_institute_id != case_scope.institute_id:
+                    return [], []
+                from ..ordinary_case_owner import verified_ordinary_identities
+
+                identities = [
+                    (
+                        _safe_text(record.get("institute_id")).strip(),
+                        _safe_text(record.get("patient_id")).strip(),
+                        _safe_text(record.get("visit_id")).strip(),
+                    )
+                    for record in scoped_records
                 ]
-        if normalized_institute_id is None and case_scope is None:
-            scoped_records = [
-                record
-                for record in scoped_records
-                if _safe_text(record.get("institute_id")).strip()
-                not in SYNTHETIC_TEST_INSTITUTE_IDS
-            ]
+                verified_aliases = verified_ordinary_identities(case_scope, identities)
+                scoped_records = [
+                    record
+                    for record, identity in zip(scoped_records, identities)
+                    if identity[0] == case_scope.institute_id or identity in verified_aliases
+                ]
+            else:
+                if normalized_institute_id is not None:
+                    scoped_records = [
+                        record
+                        for record in scoped_records
+                        if _safe_text(record.get("institute_id")).strip() == normalized_institute_id
+                    ]
+                if case_scope is not None:
+                    scoped_records = [
+                        record
+                        for record in scoped_records
+                        if _matches_case_scope_identity(
+                            (
+                                _safe_text(record.get("institute_id")).strip(),
+                                _safe_text(record.get("patient_id")).strip(),
+                                _safe_text(record.get("visit_id")).strip(),
+                            ),
+                            case_scope,
+                            department=record.get("department"),
+                        )
+                    ]
+            if normalized_institute_id is None and case_scope is None:
+                scoped_records = [
+                    record
+                    for record in scoped_records
+                    if _safe_text(record.get("institute_id")).strip()
+                    not in SYNTHETIC_TEST_INSTITUTE_IDS
+                ]
+            if cdm_cache_key is not None:
+                frozen_scoped = tuple(scoped_records)
+                with _ANALYTICS_CACHE_LOCK:
+                    _CDM_HOME_RECORDS_CACHE[cdm_cache_key] = frozen_scoped
+                    _CDM_HOME_RECORDS_CACHE.move_to_end(cdm_cache_key)
+                    while len(_CDM_HOME_RECORDS_CACHE) > _CDM_HOME_RECORDS_CACHE_MAX:
+                        _CDM_HOME_RECORDS_CACHE.popitem(last=False)
 
         if normalized_department is not None:
             filtered_records = [
@@ -2108,14 +2272,51 @@ class WorkstationAggregationService:
                 day_key = dt_utc.astimezone(_ASIA_SHANGHAI).date().isoformat()
                 return day_key if day_key in valid_day_buckets else None
 
+        period_bucket = (
+            f"today:{today_date.isoformat()}:s{now_shanghai.hour // 4}"
+            if period == "today"
+            else f"last_7d:{today_date.isoformat()}"
+        )
+        allow_snapshot = completed_from is None and completed_to is None
+
         session: Session = self._session_factory()
+        snap_ctx: Optional[Dict[str, str]] = None
+        session_bind: Any = None
         try:
+            if allow_snapshot:
+                snap_ctx = self._build_luxian_home_snapshot_context(
+                    session,
+                    view_kind="qc_home_period_stats",
+                    department=normalized_department,
+                    period=period_bucket,
+                    case_scope=case_scope,
+                    institute_id=normalized_institute_id,
+                    require_event_loader=True,
+                )
+                if snap_ctx is not None:
+                    cached_payload = load_qc_home_snapshot(
+                        session,
+                        db_scope=snap_ctx["db_scope"],
+                        snapshot_key=snap_ctx["snapshot_key"],
+                        business_watermark=snap_ctx["business_watermark"],
+                        cdm_watermark=snap_ctx["cdm_watermark"],
+                    )
+                    if cached_payload is not None:
+                        return cached_payload
+                if hasattr(session, "get_bind"):
+                    session_bind = session.get_bind()
+
+            load_scoped_kwargs: Dict[str, Any] = {
+                "department": normalized_department,
+                "keyword": None,
+                "institute_id": normalized_institute_id,
+                "case_scope": case_scope,
+            }
+            if snap_ctx is not None and self._is_default_loader("_load_scoped_luxian_home_records"):
+                load_scoped_kwargs["cdm_watermark"] = snap_ctx["cdm_watermark"]
             _, records = self._load_scoped_luxian_home_records(
                 session,
-                department=normalized_department,
-                keyword=None,
-                institute_id=normalized_institute_id,
-                case_scope=case_scope,
+                **load_scoped_kwargs,
             )
 
             record_refs = [
@@ -2126,7 +2327,13 @@ class WorkstationAggregationService:
                 }
                 for record in records
             ]
-            summaries = self._load_luxian_0609_summaries(record_refs)
+            if snap_ctx is not None and self._is_default_loader("_load_luxian_0609_summaries"):
+                summaries = self._load_luxian_0609_summaries(
+                    record_refs,
+                    precomputed_watermark=snap_ctx.get("raw_business_watermark"),
+                )
+            else:
+                summaries = self._load_luxian_0609_summaries(record_refs)
             aggregated = self._aggregate_luxian_0609_summary_records(
                 records,
                 summaries,
@@ -2151,14 +2358,19 @@ class WorkstationAggregationService:
             scoped_filter_active = bool(
                 normalized_institute_id or case_scope is not None or normalized_department
             )
+            events_kwargs: Dict[str, Any] = {
+                "records_by_identity": records_by_identity,
+                "completed_from": start_shanghai,
+                "completed_to": end_shanghai,
+                "scoped_filter_active": scoped_filter_active,
+                "case_scope": case_scope,
+                "institute_id": normalized_institute_id,
+            }
+            if snap_ctx is not None and self._is_default_loader("load_cached_luxian_0609_analytics_events"):
+                events_kwargs["precomputed_watermark"] = snap_ctx.get("raw_business_watermark")
             events, _ = self.load_cached_luxian_0609_analytics_events(
                 session,
-                records_by_identity=records_by_identity,
-                completed_from=start_shanghai,
-                completed_to=end_shanghai,
-                scoped_filter_active=scoped_filter_active,
-                case_scope=case_scope,
-                institute_id=normalized_institute_id,
+                **events_kwargs,
             )
             event_identities: set[tuple[str, str, str, str]] = set()
             event_bucket_counts: Dict[str, int] = {}
@@ -2255,7 +2467,7 @@ class WorkstationAggregationService:
             if end_shanghai is not None
             else today_date.isoformat()
         )
-        return {
+        payload = {
             "scope": {
                 "period": period,
                 "time_basis": "qc_completed_at",
@@ -2288,6 +2500,24 @@ class WorkstationAggregationService:
             "trend": trend,
             "department_distribution": department_distribution,
         }
+        if snap_ctx is not None:
+            save_qc_home_snapshot(
+                None,
+                bind=session_bind,
+                db_scope=snap_ctx["db_scope"],
+                snapshot_key=snap_ctx["snapshot_key"],
+                view_kind=snap_ctx["view_kind"],
+                scope_key=snap_ctx["scope_key"],
+                department=normalized_department,
+                period=snap_ctx["period"],
+                rule_set_key=LUXIAN_0609_RULE_SET_KEY,
+                rule_set_version=LUXIAN_0609_RULE_SET_VERSION,
+                source_key=snap_ctx["source_key"],
+                business_watermark=snap_ctx["business_watermark"],
+                cdm_watermark=snap_ctx["cdm_watermark"],
+                payload=payload,
+            )
+        return payload
 
     def _build_luxian_0609_home_projection(
         self,
@@ -2306,13 +2536,52 @@ class WorkstationAggregationService:
         """
 
         normalized_department = _normalized_department_filter(department)
+        normalized_keyword = _safe_text(keyword).strip() or None
         normalized_institute_id = _safe_text(institute_id).strip() or None
+        effective_priority_limit = max(0, int(priority_limit))
+
+        snap_ctx: Optional[Dict[str, str]] = None
+        if normalized_keyword is None:
+            if case_scope is not None and hasattr(case_scope, "require_filters"):
+                case_scope.require_filters(normalized_department, None)
+            snap_ctx = self._build_luxian_home_snapshot_context(
+                session,
+                view_kind="qc_home",
+                department=normalized_department,
+                period="",
+                case_scope=case_scope,
+                institute_id=normalized_institute_id,
+                require_event_loader=False,
+            )
+            if snap_ctx is not None:
+                cached_envelope = load_qc_home_snapshot(
+                    session,
+                    db_scope=snap_ctx["db_scope"],
+                    snapshot_key=snap_ctx["snapshot_key"],
+                    business_watermark=snap_ctx["business_watermark"],
+                    cdm_watermark=snap_ctx["cdm_watermark"],
+                )
+                if (
+                    isinstance(cached_envelope, dict)
+                    and isinstance(cached_envelope.get("clinical_qc"), dict)
+                    and int(cached_envelope.get("priority_limit_cap") or 0) >= effective_priority_limit
+                ):
+                    projection = cached_envelope["clinical_qc"]
+                    if isinstance(projection.get("priority_items"), list):
+                        projection["priority_items"] = projection["priority_items"][:effective_priority_limit]
+                    return projection
+
+        load_scoped_kwargs: Dict[str, Any] = {
+            "department": normalized_department,
+            "keyword": keyword,
+            "institute_id": normalized_institute_id,
+            "case_scope": case_scope,
+        }
+        if snap_ctx is not None and self._is_default_loader("_load_scoped_luxian_home_records"):
+            load_scoped_kwargs["cdm_watermark"] = snap_ctx["cdm_watermark"]
         scoped_records, records = self._load_scoped_luxian_home_records(
             session,
-            department=normalized_department,
-            keyword=keyword,
-            institute_id=normalized_institute_id,
-            case_scope=case_scope,
+            **load_scoped_kwargs,
         )
 
         # 科室下拉选项必须来自科室筛选前的当前范围病历，避免选中单个科室后抹去其他选项。
@@ -2330,11 +2599,22 @@ class WorkstationAggregationService:
             }
             for record in records
         ]
-        summaries = self._load_luxian_0609_summaries(record_refs)
+        compute_priority_limit = (
+            max(DEFAULT_HOME_PRIORITY_CAP, effective_priority_limit)
+            if snap_ctx is not None
+            else effective_priority_limit
+        )
+        if snap_ctx is not None and self._is_default_loader("_load_luxian_0609_summaries"):
+            summaries = self._load_luxian_0609_summaries(
+                record_refs,
+                precomputed_watermark=snap_ctx.get("raw_business_watermark"),
+            )
+        else:
+            summaries = self._load_luxian_0609_summaries(record_refs)
         aggregated = self._aggregate_luxian_0609_summary_records(
             records,
             summaries,
-            priority_limit=priority_limit,
+            priority_limit=compute_priority_limit,
         )
         canonical_status_counts = aggregated["canonical_status_counts"]
         technical_error_total = aggregated["technical_error_total"]
@@ -2352,7 +2632,7 @@ class WorkstationAggregationService:
         )
 
         generated_at = datetime.now().astimezone().isoformat()
-        return {
+        full_projection = {
             "scope": {
                 "hospital_scope": _resolve_hospital_scope(
                     case_scope=case_scope,
@@ -2381,7 +2661,7 @@ class WorkstationAggregationService:
                 "last_successful_qc_at": last_successful_qc_at,
             },
             "canonical_status_counts": dict(sorted(canonical_status_counts.items())),
-            "priority_items": priority_items[: max(0, priority_limit)],
+            "priority_items": priority_items[:compute_priority_limit],
             "department_options": department_options,
             "department_distribution": [
                 {
@@ -2423,6 +2703,28 @@ class WorkstationAggregationService:
             "trend": None,
             "comparison": None,
         }
+        if snap_ctx is not None:
+            save_qc_home_snapshot(
+                session,
+                db_scope=snap_ctx["db_scope"],
+                snapshot_key=snap_ctx["snapshot_key"],
+                view_kind=snap_ctx["view_kind"],
+                scope_key=snap_ctx["scope_key"],
+                department=normalized_department,
+                period=snap_ctx["period"],
+                rule_set_key=LUXIAN_0609_RULE_SET_KEY,
+                rule_set_version=LUXIAN_0609_RULE_SET_VERSION,
+                source_key=snap_ctx["source_key"],
+                business_watermark=snap_ctx["business_watermark"],
+                cdm_watermark=snap_ctx["cdm_watermark"],
+                payload={
+                    "priority_limit_cap": compute_priority_limit,
+                    "clinical_qc": full_projection,
+                },
+            )
+        if effective_priority_limit < compute_priority_limit:
+            full_projection["priority_items"] = full_projection["priority_items"][:effective_priority_limit]
+        return full_projection
 
     @staticmethod
     def _build_luxian_home_rule_distribution(
@@ -2534,10 +2836,9 @@ class WorkstationAggregationService:
         if clinical_engine is None:
             return []
 
-        inspector = sa_inspect(clinical_engine)
         has_catalog = (
-            inspector.has_table("admission_record", schema="cdm")
-            and inspector.has_table("discharge_record", schema="cdm")
+            cached_engine_has_table(clinical_engine, "admission_record", schema="cdm")
+            and cached_engine_has_table(clinical_engine, "discharge_record", schema="cdm")
         )
         if not has_catalog:
             with Session(clinical_engine) as cdm_session:
@@ -2832,10 +3133,9 @@ class WorkstationAggregationService:
             clinical_engine = clinical_connection.get_engine()
             if clinical_engine is None:
                 return []
-            inspector = sa_inspect(clinical_engine)
             has_catalog = (
-                inspector.has_table("admission_record", schema="cdm")
-                and inspector.has_table("discharge_record", schema="cdm")
+                cached_engine_has_table(clinical_engine, "admission_record", schema="cdm")
+                and cached_engine_has_table(clinical_engine, "discharge_record", schema="cdm")
             )
             if not has_catalog:
                 with Session(clinical_engine) as cdm_session:
@@ -3017,15 +3317,24 @@ class WorkstationAggregationService:
     def _load_luxian_0609_summaries(
         self,
         record_refs: List[Dict[str, str]],
+        *,
+        precomputed_watermark: Optional[tuple[Any, ...]] = None,
     ) -> Dict[tuple[str, str, str], Dict[str, Any]]:
         """复用正式摘要入口，包含最新部分失败轮的已校验结果。"""
 
         svc = self._get_readonly_custom_qc_workspace_service()
-        return svc.build_luxian_0609_completed_record_result_summaries(
-            record_refs=record_refs,
-            session_factory=self._session_factory,
-            include_latest_partial=True,
-        )
+        kwargs: Dict[str, Any] = {
+            "record_refs": record_refs,
+            "session_factory": self._session_factory,
+            "include_latest_partial": True,
+        }
+        if precomputed_watermark is not None:
+            kwargs["precomputed_watermark"] = precomputed_watermark
+        try:
+            return svc.build_luxian_0609_completed_record_result_summaries(**kwargs)
+        except TypeError:
+            kwargs.pop("precomputed_watermark", None)
+            return svc.build_luxian_0609_completed_record_result_summaries(**kwargs)
 
     def get_home_hotspots(
         self,
