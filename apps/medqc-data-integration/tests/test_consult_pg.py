@@ -35,7 +35,7 @@ def setup(databases):  # noqa: F811
     i, c, s = settings
     discharge = prepare(settings, "discharge_record")
     web = prepare(settings, "consultation_record")
-    write(c, """ALTER TABLE cdm.consultation_record ADD COLUMN record_time timestamp;
+    write(c, """ALTER TABLE cdm.consultation_record ADD COLUMN record_time timestamptz;
     CREATE SCHEMA IF NOT EXISTS sync_material;
     CREATE TABLE sync_material.daily_dual_binding(
     institute_id text,patient_id text,visit_id text,native_institute_id text,
@@ -99,7 +99,7 @@ def test_no_daily(setup, existing):
     assert run(setup) == {"inserted": 2}
     assert run(setup) == {"unchanged": 2}
     assert read(c, "SELECT * FROM sync_material.daily_dual_binding") == [HOST + NATIVE]
-    assert read(c, "SELECT document_id,record_content,record_time::text FROM cdm.consultation_record ORDER BY 1") == [
+    assert read(c, "SELECT document_id,record_content,(record_time AT TIME ZONE 'Asia/Shanghai')::text FROM cdm.consultation_record ORDER BY 1") == [
         ("N1", "会诊申请\n  原文", "2025-12-15 05:00:00"),
         ("N2", "独立第二篇", "2025-12-15 05:00:00"),
     ]
@@ -969,3 +969,231 @@ def test_daily_followup_consult_without_four_documents_enqueues_and_executes_pg1
     assert outcome["status"] == "succeeded", outcome
     assert queue.units(job["job_id"])[0]["result"]["counts"] == {"consult_inserted": 1}
     assert read(c, "SELECT document_id FROM cdm.consultation_record") == [("N-NO-FOUR",)]
+
+
+def test_preview_and_execute_fail_closed_on_record_time_type_mismatch(setup):
+    """--preview 与 --execute 均提前只读校验目标列类型与存在性，不兼容时 fail-closed 且零写入。"""
+    (i, c, s), _, proof, _ = setup
+    index(s)
+    add(s, "N1", "会诊意见：建议完善心超。")
+
+    # 1) record_time 为不兼容的 timestamp without time zone -> --preview 即拦截
+    write(c, "ALTER TABLE cdm.consultation_record ALTER COLUMN record_time TYPE timestamp")
+    with pytest.raises(IngestError, match="cdm_required_columns_missing"):
+        collect(setup[0], POLICY, date.fromisoformat(DAY), proof, enabled=True, execute=False)
+    # --execute 也在 ExtractService 之前拦截，不污染 cache_raw / sync_batch
+    with pytest.raises(IngestError, match="cdm_required_columns_missing"):
+        run(setup, execute=True)
+    assert read(i, "SELECT count(*) FROM cache_raw.source_record WHERE interface_name=%s", (NAME,)) == [(0,)]
+    assert read(i, "SELECT count(*) FROM sync_ops.sync_batch WHERE interface_name=%s", (NAME,)) == [(0,)]
+    assert read(c, "SELECT count(*) FROM cdm.consultation_record") == [(0,)]
+
+    # 2) 即使当日无会诊源行，--preview 仍提前暴露列缺失
+    write(s, "DELETE FROM public.consultation_record")
+    write(c, "ALTER TABLE cdm.consultation_record DROP COLUMN record_time")
+    with pytest.raises(IngestError, match="cdm_required_columns_missing"):
+        collect(setup[0], POLICY, date.fromisoformat(DAY), proof, enabled=True, execute=False)
+
+
+def test_batch_20051_residual_resumes_idempotently_without_manual_cleanup(setup):
+    """复现现场 batch 20051 断点残留：cache_raw 已有首行、CDM/receipt/binding 均为 0，无需手工清理即可幂等续传。"""
+    from datetime import datetime, timedelta, timezone
+    from medqc_ingest.control.pipeline import explicit_window
+    from medqc_ingest.delivery import VersionedPublishService
+    from medqc_ingest.domain import RunMode
+    from medqc_ingest.repositories.postgres import PostgresIngestRepository
+    from medqc_ingest.service import ExtractService
+
+    (i, c, s), _, proof, _ = setup
+    index(s)
+    add(s, "N-20051", "现场首条会诊记录：建议复查血气分析。")
+
+    # 1) 精确模拟旧版（record_time='datetime'）现场故障：ExtractService 提交 raw，随后 Publish 在目标类型校验失败
+    legacy_mappings = tuple(
+        replace(m, target_type="datetime") if m.target == "record_time" else m
+        for m in SPEC.publish.mappings
+    )
+    legacy_spec = replace(SPEC, publish=replace(SPEC.publish, mappings=legacy_mappings))
+    src_row = read(
+        s,
+        "SELECT " + ",".join(cc.FIELDS) + " FROM public.consultation_record WHERE document_id='N-20051'",
+    )[0]
+    first_batch = ExtractService(
+        lambda: cc._Member((*src_row, HOST[0])),
+        PostgresIngestRepository(i),
+        1,
+    ).run(SPEC, DAY, RunMode.INCREMENTAL, *explicit_window(DAY))
+    with pytest.raises(IngestError, match="cdm_required_columns_missing"):
+        VersionedPublishService(
+            PostgresIngestRepository(i),
+            cc._InsertOnly(c, HOST, NATIVE),
+            revision=REV,
+        ).run(legacy_spec, source_date=date.fromisoformat(DAY), batch_ids=[first_batch.batch_id])
+
+    # 确认与现场完全一致的残留态：raw +1 / sync_batch +1，CDM / receipt / binding / contract 均为 0
+    assert read(i, "SELECT count(*) FROM cache_raw.source_record WHERE interface_name=%s", (NAME,)) == [(1,)]
+    assert read(i, "SELECT count(*) FROM sync_ops.sync_batch WHERE interface_name=%s AND status='succeeded'", (NAME,)) == [(1,)]
+    assert read(c, "SELECT count(*) FROM cdm.consultation_record") == [(0,)]
+    assert read(c, "SELECT count(*) FROM sync_delivery.receipt WHERE interface_name=%s", (NAME,)) == [(0,)]
+    assert read(c, "SELECT count(*) FROM sync_material.daily_dual_binding") == [(0,)]
+    assert read(c, "SELECT count(*) FROM sync_delivery.contract WHERE interface_name=%s", (NAME,)) == [(0,)]
+
+    # 2) 不清理任何残留，先跑新版 --preview -> 报告 would_insert=1 且 0 写入
+    assert run(setup, execute=False) == {"would_insert": 1}
+    assert read(c, "SELECT count(*) FROM cdm.consultation_record") == [(0,)]
+
+    # 3) 直接跑新版 --execute -> 自动幂等发布 inserted=1，CDM 精确落库
+    assert run(setup, execute=True) == {"inserted": 1}
+    expected_rt = datetime(2025, 12, 15, 5, 0, tzinfo=timezone(timedelta(hours=8)))
+    rows = read(c, "SELECT document_id,record_content,record_time,last_modified_datetime,update_time FROM cdm.consultation_record")
+    assert len(rows) == 1
+    assert rows[0][0] == "N-20051"
+    assert rows[0][1] == "现场首条会诊记录：建议复查血气分析。"
+    assert rows[0][2] == expected_rt
+    assert rows[0][3] == datetime(2025, 12, 15, 4, 0)
+    assert rows[0][4] == datetime(2025, 12, 15, 5, 0)
+    assert read(c, "SELECT count(*) FROM sync_delivery.receipt WHERE interface_name=%s", (NAME,)) == [(1,)]
+    assert read(c, "SELECT * FROM sync_material.daily_dual_binding") == [HOST + NATIVE]
+    assert read(i, "SELECT count(*) FROM sync_delivery.pending WHERE interface_name=%s AND desired>acknowledged", (NAME,)) == [(0,)]
+
+    # 4) 二次 --preview 返回 unchanged=1（无 would_insert）
+    assert run(setup, execute=False) == {"unchanged": 1}
+
+
+@pytest.mark.parametrize("session_tz", ["UTC", "Asia/Shanghai"])
+@pytest.mark.parametrize("source_naive", [False, True])
+def test_timestamptz_readback_across_session_timezones_and_naive_source(setup, session_tz, source_naive):
+    """验证源端 aware/naive record_time 在 PG 会话时区为 UTC 与 Asia/Shanghai 下均精准落库且通过 consult_readback。"""
+    from datetime import datetime, timedelta, timezone
+
+    (i, c, s), _, _, _ = setup
+    index(s)
+    if source_naive:
+        write(s, "ALTER TABLE public.consultation_record ALTER COLUMN record_time TYPE timestamp WITHOUT TIME ZONE")
+        write(
+            s,
+            """INSERT INTO public.consultation_record VALUES
+            ('SITE','001','002','N-TZ','I','时区回读验证','2025-12-15 05:00:00','甲','01',
+             '2025-12-14 20:00+00','2025-12-14 21:00+00','0',NULL,NULL)""",
+        )
+    else:
+        add(s, "N-TZ", "时区回读验证")
+
+    write(c, f"ALTER DATABASE {c.database} SET TimeZone TO '{session_tz}'")
+    assert run(setup, execute=True) == {"inserted": 1}
+    assert run(setup, execute=False) == {"unchanged": 1}
+
+    expected_rt = datetime(2025, 12, 15, 5, 0, tzinfo=timezone(timedelta(hours=8)))
+    stored = read(
+        c,
+        "SELECT record_time,(record_time AT TIME ZONE 'UTC')::text,"
+        "(record_time AT TIME ZONE 'Asia/Shanghai')::text,"
+        "last_modified_datetime,update_time FROM cdm.consultation_record WHERE document_id='N-TZ'",
+    )
+    assert stored == [(
+        expected_rt,
+        "2025-12-14 21:00:00",
+        "2025-12-15 05:00:00",
+        datetime(2025, 12, 15, 4, 0),
+        datetime(2025, 12, 15, 5, 0),
+    )]
+
+
+def test_batch_visit_index_resolution_mixed_cases_and_chunking(setup, monkeypatch):
+    """验证单日批量住院索引解析（混合已绑定/冲突/异机构/唯一命中/缺失）及分批查询与原语义 100% 等价。"""
+    (i, c, s), _, _, discharge = setup
+
+    # 在同一出院日写入 7 份出院底册（含既有 HOST/001/002）：
+    # 001: 已干净绑定；002: 绑定冲突；003: 异机构 OTHER；004/005/006: 未绑定且唯一命中索引；007: 未绑定且缺失索引
+    discharge_rows = [
+        row(discharge, institute_id="HOST", patient_id="001", visit_id="002", document_id="D", discharge_date=DAY, record_content="出院"),
+        row(discharge, institute_id="HOST", patient_id="002", visit_id="002", document_id="D2", discharge_date=DAY, record_content="出院2"),
+        row(discharge, institute_id="OTHER", patient_id="003", visit_id="003", document_id="D3", discharge_date=DAY, record_content="出院3"),
+        row(discharge, institute_id="HOST", patient_id="004", visit_id="004", document_id="D4", discharge_date=DAY, record_content="出院4"),
+        row(discharge, institute_id="HOST", patient_id="005", visit_id="005", document_id="D5", discharge_date=DAY, record_content="出院5"),
+        row(discharge, institute_id="HOST", patient_id="006", visit_id="006", document_id="D6", discharge_date=DAY, record_content="出院6"),
+        row(discharge, institute_id="HOST", patient_id="007", visit_id="007", document_id="D7", discharge_date=DAY, record_content="出院7"),
+    ]
+    batch, pub = send(setup[0], discharge, discharge_rows)
+    op = read(
+        c,
+        "SELECT operation_id::text FROM sync_delivery.operation WHERE interface_name=%s ORDER BY commit_order DESC LIMIT 1",
+        (discharge.name,),
+    )[0][0]
+    proof = dict(batch=batch.batch_id, operation=op, selected=pub.selected, written=pub.written)
+
+    # 预置 daily_dual_binding：001 干净绑定，002 冲突绑定
+    bind(c, NATIVE)
+    write(
+        c,
+        "INSERT INTO sync_material.daily_dual_binding VALUES('HOST','002','002','SITE','999','002')",
+    )
+    # 预置远程索引：004/005/006 唯一命中，007 缺失
+    for pid, vid in (("004", "004"), ("005", "005"), ("006", "006")):
+        write(s, "INSERT INTO cache.clinical_patient_visit_cache_data VALUES('SITE',%s,%s)", (pid, vid))
+    # 预置会诊文书
+    for pid, vid, doc in (
+        ("001", "002", "DOC-001"),
+        ("002", "002", "DOC-002"),
+        ("004", "004", "DOC-004"),
+        ("005", "005", "DOC-005"),
+        ("006", "006", "DOC-006"),
+        ("007", "007", "DOC-007"),
+    ):
+        write(
+            s,
+            """INSERT INTO public.consultation_record VALUES
+            ('SITE',%s,%s,%s,'I','会诊正文-' || %s,'2025-12-14 21:00+00','甲','01',
+             '2025-12-14 20:00+00','2025-12-14 21:00+00','0',NULL,NULL)""",
+            (pid, vid, doc, doc),
+        )
+
+    calls = []
+    real_binding_csv = cc.binding_csv
+
+    def spy_binding_csv(settings_arg, cases_arg, policy_arg):
+        calls.append(frozenset(cases_arg))
+        return real_binding_csv(settings_arg, cases_arg, policy_arg)
+
+    monkeypatch.setattr(cc, "binding_csv", spy_binding_csv)
+
+    # 1) 默认批大小（500）：仅调用 1 次 binding_csv，仅包含 4 个未绑定病例
+    preview = collect(setup[0], POLICY, date.fromisoformat(DAY), proof, enabled=True, execute=False)
+    assert preview == {"would_insert": 4, "binding_review": 2, "institution_mismatch": 1}
+    assert calls == [
+        frozenset({
+            ("HOST", "004", "004"),
+            ("HOST", "005", "005"),
+            ("HOST", "006", "006"),
+            ("HOST", "007", "007"),
+        })
+    ]
+
+    # 2) 验证分批（INDEX_BATCH_SIZE=2）：精确按 2 批查询，结果 100% 等价
+    calls.clear()
+    monkeypatch.setattr(cc, "INDEX_BATCH_SIZE", 2)
+    preview_chunked = collect(setup[0], POLICY, date.fromisoformat(DAY), proof, enabled=True, execute=False)
+    assert preview_chunked == preview
+    assert len(calls) == 2
+    assert set().union(*calls) == {
+        ("HOST", "004", "004"),
+        ("HOST", "005", "005"),
+        ("HOST", "006", "006"),
+        ("HOST", "007", "007"),
+    }
+
+    # 3) 执行落库：4 条命中写入，后续再次预演不再向远程索引查询已绑定的 004/005/006
+    calls.clear()
+    monkeypatch.setattr(cc, "INDEX_BATCH_SIZE", 500)
+    executed = collect(setup[0], POLICY, date.fromisoformat(DAY), proof, enabled=True, execute=True, approval_ref=APPROVAL)
+    assert executed == {"inserted": 4, "binding_review": 2, "institution_mismatch": 1}
+    assert read(c, "SELECT document_id FROM cdm.consultation_record ORDER BY 1") == [
+        ("DOC-001",),
+        ("DOC-004",),
+        ("DOC-005",),
+        ("DOC-006",),
+    ]
+    calls.clear()
+    after_preview = collect(setup[0], POLICY, date.fromisoformat(DAY), proof, enabled=True, execute=False)
+    assert after_preview == {"unchanged": 4, "binding_review": 2, "institution_mismatch": 1}
+    assert calls == [frozenset({("HOST", "007", "007")})]
