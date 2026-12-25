@@ -1232,17 +1232,17 @@
   background: var(--mq-info-bg) !important;
 }
 
-/* ---------- 病历池筛选区：一行半布局 ----------
-   第一行：搜索 + 住院状态；第二行：入出院日期 / 科室 / 主管医师（统一下拉外观）+ 右侧查询、重置。
+/* ---------- 病历池筛选区：均衡双行布局 ----------
+   第一行：搜索 + 住院状态分段器 + 日期筛选；第二行：科室 + 主管医师 + 右侧查询、重置。
    仅病历池模式生效（阶段队列不带 --pool 类），DOM 与筛选逻辑不变。 */
 .workstation-shell .wv4-record-pool-hero .wv4-record-pool-filter--pool .workbench-filter-toolbar {
   display: grid;
-  grid-template-columns: auto auto auto auto minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
   grid-template-areas:
-    'search search hosp hosp hosp hosp'
-    'date dept doctor sort . actions';
+    'search search hosp   date'
+    'dept   doctor doctor actions';
   align-items: center;
-  gap: 12px 10px;
+  gap: 8px 10px;
 }
 
 .workstation-shell .wv4-record-pool-hero .wv4-record-pool-filter--pool .workbench-controls__search-input {
@@ -1254,13 +1254,14 @@
 
 .workstation-shell .wv4-record-pool-hero .wv4-record-pool-filter--pool .workbench-hosp-filter {
   grid-area: hosp;
-  justify-self: end;
-  flex-wrap: wrap;
+  justify-self: start;
+  flex-wrap: nowrap;
   max-width: 100%;
 }
 
 .workstation-shell .wv4-record-pool-hero .wv4-record-pool-filter--pool .record-pool-date-field {
   grid-area: date;
+  justify-self: end;
 }
 
 .workstation-shell .wv4-record-pool-hero .wv4-record-pool-filter--pool .workbench-dept-filter {
@@ -1269,6 +1270,7 @@
 
 .workstation-shell .wv4-record-pool-hero .wv4-record-pool-filter--pool .workbench-doctor-filter {
   grid-area: doctor;
+  justify-self: start;
 }
 
 .workstation-shell .wv4-record-pool-hero .wv4-record-pool-filter--pool .wv4-record-pool-filter__inpatient-sort {
@@ -1325,6 +1327,27 @@
   display: none;
 }
 
+.workstation-shell .wv4-record-pool-hero .wv4-record-pool-filter--pool .record-pool-date-field {
+  padding: 0 2px 0 4px;
+}
+
+.workstation-shell .wv4-record-pool-hero .wv4-record-pool-filter--pool .record-pool-date-field .ant-select-selector {
+  height: 34px !important;
+  min-height: 34px !important;
+  padding-inline: 6px 20px !important;
+  border: 0 !important;
+  border-right: 1px solid rgba(20, 40, 80, 0.08) !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+
+.workstation-shell .wv4-record-pool-hero .wv4-record-pool-filter--pool .record-pool-date-field .ant-select-selection-item {
+  height: 34px !important;
+  line-height: 34px !important;
+  color: var(--mq-text-secondary);
+}
+
 .workstation-shell .wv4-record-pool-hero .wv4-record-pool-filter--pool .record-pool-date-field .ant-picker,
 .workstation-shell .wv4-record-pool-hero .wv4-record-pool-filter--pool .workbench-dept-filter .ant-select-selector,
 .workstation-shell .wv4-record-pool-hero .wv4-record-pool-filter--pool .workbench-doctor-filter .ant-select-selector {
@@ -1361,8 +1384,27 @@
   line-height: 34px !important;
 }
 
-/* 1280px / 1024px 宽度自动换行，避免固定列网溢出 */
-@media (max-width: 1360px) {
+/* 1280px 桌面屏紧凑适配：保持均衡双行，不退化为三行 */
+@media (max-width: 1340px) {
+  .workstation-shell .wv4-record-pool-hero .wv4-record-pool-filter--pool .record-pool-date-field__select {
+    width: 112px;
+  }
+
+  .workstation-shell .wv4-record-pool-hero .wv4-record-pool-filter--pool .workbench-date-row__range {
+    width: 192px;
+  }
+
+  .workstation-shell .wv4-record-pool-hero .wv4-record-pool-filter--pool .workbench-dept-select {
+    width: 136px;
+  }
+
+  .workstation-shell .wv4-record-pool-hero .wv4-record-pool-filter--pool .workbench-doctor-select {
+    width: 126px;
+  }
+}
+
+/* 1180px 以下窄屏自动换行，避免固定列网溢出 */
+@media (max-width: 1179px) {
   .workstation-shell .wv4-record-pool-hero .wv4-record-pool-filter--pool .workbench-filter-toolbar {
     display: flex;
     flex-direction: row;
@@ -1388,6 +1430,7 @@
   .workstation-shell .wv4-record-pool-hero .wv4-record-pool-filter--pool .workbench-doctor-filter {
     flex: 0 1 auto;
     width: auto;
+    justify-self: auto;
   }
 
   .workstation-shell .wv4-record-pool-hero .wv4-record-pool-filter--pool .wv4-filter-actions {
@@ -1396,7 +1439,7 @@
     margin-left: auto;
   }
 
-  /* 换行时保持：搜索、住院状态在前；日期、科室、医师、查询在后 */
+  /* 换行时保持：搜索、住院状态、日期在前；科室、医师、查询在后 */
   .workstation-shell .wv4-record-pool-hero .wv4-record-pool-filter--pool .workbench-controls__search-input { order: 1; }
   .workstation-shell .wv4-record-pool-hero .wv4-record-pool-filter--pool .workbench-hosp-filter { order: 2; }
   .workstation-shell .wv4-record-pool-hero .wv4-record-pool-filter--pool .record-pool-date-field { order: 3; }

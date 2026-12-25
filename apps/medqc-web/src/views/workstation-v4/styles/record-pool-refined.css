@@ -16,6 +16,10 @@
   min-width: 0;
 }
 
+.wv4-list.record-pool-refined .wv4-list__stack {
+  gap: 14px;
+}
+
 /* ---------- 页头 + 筛选（原总览区，只保留结构，去掉旧卡片外观） ---------- */
 .wv4-list .wv4-record-pool-hero,
 .wv4-list .wv4-analysis-overview {
@@ -31,11 +35,24 @@
   box-shadow: none !important;
 }
 
+.wv4-list.record-pool-refined .wv4-record-pool-hero {
+  gap: 10px;
+}
+
 .wv4-list .wv4-analysis-overview__header {
   margin: 0;
   padding: 0 4px;
   border: 0;
   background: transparent;
+}
+
+.wv4-list.record-pool-refined .mq-page-head__copy {
+  gap: 2px;
+}
+
+.wv4-list.record-pool-refined .mq-page-eyebrow {
+  font-size: var(--mq-font-12);
+  line-height: 16px;
 }
 
 .wv4-list .wv4-analysis-overview__title {
@@ -47,6 +64,11 @@
   font-weight: 700;
   letter-spacing: -0.03em;
   line-height: 1.1;
+}
+
+.wv4-list.record-pool-refined .wv4-analysis-overview__title {
+  font-size: 28px;
+  line-height: 1.15;
 }
 
 .wv4-list .wv4-analysis-overview__subtitle {
@@ -72,6 +94,11 @@
   -webkit-backdrop-filter: var(--mq-glass-blur);
   backdrop-filter: var(--mq-glass-blur);
   box-shadow: var(--mq-glass-shadow);
+}
+
+.wv4-list.record-pool-refined .wv4-record-pool-filter--pool {
+  gap: 6px;
+  padding: 12px 16px 10px;
 }
 
 .wv4-list .wv4-record-pool-filter__sync-shortcut {
@@ -145,11 +172,11 @@
 }
 
 .wv4-list .record-pool-date-field__select {
-  width: 112px;
+  width: 116px;
 }
 
 .wv4-list :deep(.batch-table-panel__sort-select) {
-  width: 164px;
+  width: 148px;
 }
 
 .wv4-list :deep(.batch-table-panel__sort-select .ant-select-selector) {
@@ -207,6 +234,11 @@
   font-size: var(--mq-font-12);
   line-height: 1.5;
   white-space: normal;
+}
+
+.wv4-list.record-pool-refined .wv4-record-pool-filter__summary {
+  padding-top: 0;
+  line-height: 1.4;
 }
 
 .wv4-list .wv4-filter-chips {
@@ -1016,9 +1048,15 @@
 }
 
 .wv4-list :deep(.pool-preview__actions .mq-btn) {
+  min-width: 0;
+  width: 100%;
   height: 36px;
-  padding: 0 12px;
+  padding: 0 10px;
   font-size: var(--mq-font-13);
+}
+
+.wv4-list :deep(.pool-preview__actions--two-plus-one .pool-preview__action--primary) {
+  height: 38px;
 }
 
 /* 行内「查看」与阶段操作按钮：单行不折行 */
@@ -1048,10 +1086,11 @@
 /* ---------- 办公屏（1280×800 / 1366×860）工具栏防折行与表格列宽收敛 ---------- */
 .wv4-list :deep(.batch-table-panel__toolbar) {
   display: flex;
+  flex-direction: row;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px 12px;
+  gap: 6px 10px;
 }
 
 .wv4-list :deep(.batch-table-panel__toolbar-meta > div) {
@@ -1072,8 +1111,8 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  margin-left: auto;
+  gap: 6px;
+  margin-left: 0;
 }
 
 .wv4-list :deep(.batch-table-panel__action.ant-btn),
@@ -1239,16 +1278,24 @@
   }
 
   .wv4-list .wv4-record-pool-filter {
-    gap: 8px;
-    padding: 12px 16px;
+    gap: 6px;
+    padding: 10px 14px;
   }
 
   .wv4-list .workbench-filter-toolbar {
-    gap: 8px 10px;
+    gap: 8px 8px;
   }
 
   .wv4-list :deep(.batch-table-panel__header) {
-    padding: 12px 16px 10px;
+    padding: 10px 14px;
+  }
+
+  .wv4-list :deep(.batch-table-panel__toolbar) {
+    gap: 6px 8px;
+  }
+
+  .wv4-list :deep(.batch-table-panel__toolbar-meta > div) {
+    gap: 6px;
   }
 
   .wv4-list :deep(.batch-table-panel__title) {
@@ -1256,14 +1303,48 @@
   }
 
   .wv4-list :deep(.batch-table-panel__summary-pill) {
-    padding: 0 8px;
+    height: 22px;
+    padding: 0 7px;
+  }
+
+  .wv4-list :deep(.batch-table-panel__sort-select) {
+    width: 124px;
+  }
+
+  .wv4-list :deep(.batch-table-panel__sort-select .ant-select-selector) {
+    min-height: 32px;
+    height: 32px !important;
+  }
+
+  .wv4-list :deep(.batch-table-panel__sort-select .ant-select-selection-item) {
+    line-height: 30px !important;
+  }
+
+  .wv4-list :deep(.batch-table-panel__actions) {
+    gap: 6px;
+  }
+
+  .wv4-list :deep(.record-pool-task-history__entry) {
+    gap: 4px;
   }
 
   .wv4-list :deep(.batch-table-panel__action.ant-btn),
   .wv4-list :deep(.record-pool-task-history__entry.ant-btn) {
     height: 32px !important;
-    padding-inline: 10px !important;
+    padding-inline: 9px !important;
     font-size: var(--mq-font-12) !important;
+  }
+}
+
+@media (max-width: 1179px) {
+  .wv4-list :deep(.batch-table-panel__toolbar) {
+    gap: 6px 8px;
+  }
+
+  .wv4-list :deep(.batch-table-panel__actions) {
+    justify-content: flex-start;
+    width: 100%;
+    margin-left: 0;
   }
 }
 

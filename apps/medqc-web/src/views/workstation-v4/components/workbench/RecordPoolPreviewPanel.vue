@@ -72,28 +72,31 @@
         <span class="pool-preview__qc-time">最近质控 {{ qc.latestQcTime }}</span>
       </section>
 
-      <footer class="pool-preview__actions">
-        <button
-          v-if="canOpenDoctorWorkstation"
-          type="button"
-          class="mq-btn"
-          data-testid="record-pool-preview-workstation"
-          @click="openDoctorWorkstation"
-        >
-          医生工作台
-        </button>
+      <footer
+        class="pool-preview__actions"
+        :class="{ 'pool-preview__actions--two-plus-one': isTwoPlusOneActions }"
+      >
         <button
           type="button"
-          class="mq-btn"
+          class="mq-btn pool-preview__action"
           data-testid="record-pool-preview-open"
           @click="emit('open-record', rowKey)"
         >
           查看病历
         </button>
         <button
-          v-if="allowRunQc !== false"
+          v-if="canOpenDoctorWorkstation"
           type="button"
-          class="mq-btn mq-btn--primary"
+          class="mq-btn pool-preview__action"
+          data-testid="record-pool-preview-workstation"
+          @click="openDoctorWorkstation"
+        >
+          医生工作台
+        </button>
+        <button
+          v-if="hasPrimaryAction"
+          type="button"
+          class="mq-btn mq-btn--primary pool-preview__action pool-preview__action--primary"
           data-testid="record-pool-preview-qc"
           :disabled="qcLoading"
           :aria-busy="qcLoading || undefined"
@@ -149,6 +152,10 @@ const route = instance?.appContext.config.globalProperties.$route ?? null
 const rowKey = computed(() => props.row?.recordKey || props.row?.id || '')
 const canOpenDoctorWorkstation = computed(() =>
   Boolean(props.row?.instituteId && props.row?.patientId && props.row?.visitId && router),
+)
+const hasPrimaryAction = computed(() => props.allowRunQc !== false)
+const isTwoPlusOneActions = computed(
+  () => canOpenDoctorWorkstation.value && hasPrimaryAction.value,
 )
 function openDoctorWorkstation() {
   const row = props.row
@@ -352,15 +359,28 @@ const stayDaysLabel = computed(() => {
 }
 
 .pool-preview__actions {
-  display: flex;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
   gap: 10px;
   padding: 16px;
   border-top: 0.5px solid var(--mq-border);
 }
 
+.pool-preview__actions--two-plus-one {
+  grid-auto-flow: row;
+  grid-auto-columns: initial;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
 .pool-preview__actions .mq-btn {
-  flex: 1 1 0;
+  min-width: 0;
+  width: 100%;
   height: 42px;
+}
+
+.pool-preview__actions--two-plus-one .pool-preview__action--primary {
+  grid-column: 1 / -1;
 }
 
 .pool-preview__btn-spinner {
