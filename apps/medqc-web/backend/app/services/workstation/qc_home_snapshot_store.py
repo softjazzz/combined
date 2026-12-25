@@ -27,6 +27,7 @@ import logging
 from threading import Lock, RLock
 from time import monotonic
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence
+import uuid
 import weakref
 
 import sqlalchemy as sa
@@ -452,53 +453,78 @@ def clear_reflected_cdm_tables(engine: Any = None) -> None:
             _REFLECTED_CDM_TABLES.pop(k, None)
 
 
-def _read_ordinary_receipt_watermark(conn: Any, *, dialect_name: str) -> Optional[tuple[Any, ...]]:
-    """Read sync_delivery.receipt & sync_delivery.contract watermark on PG."""
+def _read_ordinary_receipt_watermark(
+    conn: Any,
+    *,
+    dialect_name: str,
+    source_epoch: Optional[str] = None,
+) -> Optional[tuple[Any, ...]]:
+    """Read sync_delivery.receipt & sync_delivery.contract watermark on PG.
+
+    Note: ``source_epoch`` is PostgreSQL ``uuid`` and ``generation``/``activation``
+    are ``bigint`` in ``target_migrations/001_delivery_receipts.sql``, so every
+    non-text column must be explicitly ``CAST(... AS TEXT)`` before ``COALESCE(..., '')``.
+    When a valid UUID ``source_epoch`` is supplied, filter on the leading PK column
+    ``(source_epoch, interface_name)`` to avoid scanning all 2M+ receipt rows.
+    """
     if dialect_name != "postgresql":
         return None
+    epoch_param: Optional[str] = None
+    if source_epoch:
+        try:
+            epoch_param = str(uuid.UUID(str(source_epoch).strip()))
+        except (ValueError, TypeError, AttributeError):
+            epoch_param = None
     try:
-        receipt_agg = conn.execute(
-            text(
-                """
+        receipt_where = (
+            "WHERE source_epoch = CAST(:epoch AS uuid) "
+            "AND interface_name IN ('web.admission_record', 'web.discharge_record')"
+            if epoch_param is not None
+            else "WHERE interface_name IN ('web.admission_record', 'web.discharge_record')"
+        )
+        receipt_sql = f"""
                 SELECT
                     COUNT(*),
                     COALESCE(SUM(CAST(hashtext(concat_ws('|',
-                        COALESCE(interface_name, ''),
-                        COALESCE(target_key_hash, ''),
+                        COALESCE(CAST(interface_name AS TEXT), ''),
+                        COALESCE(CAST(target_key_hash AS TEXT), ''),
                         COALESCE(CAST(generation AS TEXT), ''),
-                        COALESCE(source_epoch, ''),
-                        COALESCE(activation, ''),
-                        COALESCE(mapping_hash, '')
+                        COALESCE(CAST(source_epoch AS TEXT), ''),
+                        COALESCE(CAST(activation AS TEXT), ''),
+                        COALESCE(CAST(mapping_hash AS TEXT), '')
                     )) AS BIGINT)), 0),
                     COALESCE(BIT_XOR(hashtext(concat_ws('|',
-                        COALESCE(interface_name, ''),
-                        COALESCE(target_key_hash, ''),
+                        COALESCE(CAST(interface_name AS TEXT), ''),
+                        COALESCE(CAST(target_key_hash AS TEXT), ''),
                         COALESCE(CAST(generation AS TEXT), ''),
-                        COALESCE(source_epoch, ''),
-                        COALESCE(activation, ''),
-                        COALESCE(mapping_hash, '')
+                        COALESCE(CAST(source_epoch AS TEXT), ''),
+                        COALESCE(CAST(activation AS TEXT), ''),
+                        COALESCE(CAST(mapping_hash AS TEXT), '')
                     ))), 0)
                 FROM sync_delivery.receipt
-                WHERE interface_name IN ('web.admission_record', 'web.discharge_record')
+                {receipt_where}
                 """
-            )
-        ).first()
+        receipt_agg = (
+            conn.execute(text(receipt_sql), {"epoch": epoch_param}).first()
+            if epoch_param is not None
+            else conn.execute(text(receipt_sql)).first()
+        )
         contract_agg = conn.execute(
             text(
                 """
                 SELECT
                     COUNT(*),
                     COALESCE(SUM(CAST(hashtext(concat_ws('|',
-                        COALESCE(interface_name, ''),
-                        COALESCE(source_epoch, ''),
-                        COALESCE(activation, ''),
-                        COALESCE(mapping_hash, '')
+                        COALESCE(CAST(interface_name AS TEXT), ''),
+                        COALESCE(CAST(source_epoch AS TEXT), ''),
+                        COALESCE(CAST(activation AS TEXT), ''),
+                        COALESCE(CAST(mapping_hash AS TEXT), '')
                     )) AS BIGINT)), 0),
                     COALESCE(BIT_XOR(hashtext(concat_ws('|',
-                        COALESCE(interface_name, ''),
-                        COALESCE(source_epoch, ''),
-                        COALESCE(activation, ''),
-                        COALESCE(mapping_hash, '')
+                        COALESCE(CAST(interface_name AS TEXT), ''),
+                        COALESCE(CAST(source_epoch AS TEXT), ''),
+                        COALESCE(CAST(activation AS TEXT), ''),
+                        COALESCE(CAST(mapping_hash AS TEXT), '')
                     ))), 0)
                 FROM sync_delivery.contract
                 WHERE interface_name IN ('web.admission_record', 'web.discharge_record')
@@ -511,7 +537,8 @@ def _read_ordinary_receipt_watermark(conn: Any, *, dialect_name: str) -> Optiona
             tuple("" if v is None else str(v) for v in receipt_agg),
             tuple("" if v is None else str(v) for v in contract_agg),
         )
-    except Exception:
+    except Exception as exc:
+        logger.debug("ordinary_receipt_watermark_failed err=%s", exc)
         return None
 
 
@@ -656,7 +683,9 @@ def read_cdm_home_watermark(
                     parts.append((name, digest))
                 if is_ordinary:
                     receipt_wm = _read_ordinary_receipt_watermark(
-                        conn, dialect_name=dialect_name
+                        conn,
+                        dialect_name=dialect_name,
+                        source_epoch=getattr(case_scope, "epoch", None),
                     )
                     if receipt_wm is None:
                         # Fail-closed: if receipt watermark cannot be verified, skip caching.
