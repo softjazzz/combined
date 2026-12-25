@@ -4264,7 +4264,14 @@ async def export_latest_workspace_record_result_html(
             "visit_id": record_id,
         },
     )
-    content = export_single_record_result_html(result=result, record=record)
+    confirmed_only = _is_confirmed_issues_only_viewer(current_user)
+    if confirmed_only:
+        result = _project_saved_result_for_viewer(result, current_user, single_record=True)
+    content = export_single_record_result_html(
+        result=result,
+        record=record,
+        confirmed_only=confirmed_only,
+    )
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     audit_event(
         request,
@@ -4391,10 +4398,17 @@ async def export_filtered_workspace_record_results(
     results = workspace.build_latest_luxian_0609_record_result_dtos(
         record_refs=canonical_record_refs,
     )
+    confirmed_only = _is_confirmed_issues_only_viewer(current_user)
+    if confirmed_only and isinstance(results, dict):
+        results = {
+            key: _project_saved_result_for_viewer(value, current_user, single_record=True)
+            for key, value in results.items()
+        }
     workbook = export_filtered_record_results_workbook(
         records=records,
         results=results,
         filters=export_filters,
+        confirmed_only=confirmed_only,
     )
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     audit_event(

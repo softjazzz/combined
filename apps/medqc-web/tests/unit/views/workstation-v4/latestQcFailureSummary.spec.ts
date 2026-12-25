@@ -45,7 +45,7 @@ describe('病历池失败语义传到最终展示', () => {
     })
   })
 
-  it('同一条结果管理员看正式返回和失败，医生只看确定问题', () => {
+  it('同一条结果管理员看正式返回和失败，演示与医生视角仅看干净客户结论', () => {
     const record = normalizeRecord({ latest_qc_summary: {
       status: 'failed',
       execution_status: 'partial_failed',
@@ -59,9 +59,30 @@ describe('病历池失败语义传到最终展示', () => {
     const admin = resolveResultPresentation(record.latestQcSummary)
     expect(admin.issueSummary).toContain('质控部分完成 · 正式启用 51/52 项 · 未完成 1 项 · 暂停占位 31 项')
     expect(admin.issueSummary).toContain('数据不足 8')
-    const doctor = resolveResultPresentation(record.latestQcSummary, undefined, { confirmedOnly: true })
-    expect(doctor.issueSummary).toBe('已返回结果中未发现确定问题')
-    expect(doctor.resultStatus).not.toBe('completed')
+    const customer = resolveResultPresentation(record.latestQcSummary, undefined, { confirmedOnly: true })
+    expect(customer.resultStatus).toBe('completed')
+    expect(customer.resultLabel).toBe('已合规')
+    expect(customer.issueSummary).toBe('未见确定问题')
+    expect(customer.issueSummary).not.toContain('数据不足')
+    expect(customer.issueSummary).not.toContain('暂停占位')
+    expect(customer.issueSummary).not.toContain('质控部分完成')
+
+    const withIssue = normalizeRecord({ latest_qc_summary: {
+      status: 'ready',
+      execution_status: 'partial_failed',
+      total_rule_count: 82,
+      executable_result_count: 51,
+      execution_rule_count: 52,
+      paused_placeholder_count: 31,
+      failed_rule_count: 1,
+      status_counts: { non_compliant: 1, data_gap: 18 },
+    } })
+    const customerWithIssue = resolveResultPresentation(withIssue.latestQcSummary, undefined, {
+      confirmedOnly: true,
+    })
+    expect(customerWithIssue.resultStatus).toBe('priority')
+    expect(customerWithIssue.resultLabel).toBe('需优先复核')
+    expect(customerWithIssue.issueSummary).toBe('确定问题 1')
   })
 
   it('没有资料准备失败标记时仍提示结果校验异常', () => {

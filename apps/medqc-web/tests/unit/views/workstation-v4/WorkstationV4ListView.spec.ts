@@ -646,7 +646,7 @@ describe('P0-1, P0-3, P0-4 & confirmedOnly contract regressions', () => {
     })
   })
 
-  it('confirmedOnly hides non-confirmed and internal failure labels but keeps material preparation failure consistent with preview', () => {
+  it('confirmedOnly hides non-confirmed and internal failure labels cleanly', () => {
     const withConfirmed = resolveResultPresentation(
       {
         status: 'ready',
@@ -661,7 +661,8 @@ describe('P0-1, P0-3, P0-4 & confirmedOnly contract regressions', () => {
     )
     expect(withConfirmed.resultStatus).toBe('priority')
     expect(withConfirmed.resultLabel).toBe('需优先复核')
-    expect(withConfirmed.issueSummary).toBe('有 3 项确定问题')
+    expect(withConfirmed.issueSummary).toBe('确定问题 3')
+    expect(withConfirmed.issueSummary).not.toContain('数据不足')
     expect(withConfirmed.issueSummary).not.toContain('待核实')
     expect(withConfirmed.issueSummary).not.toContain('待判断')
     expect(withConfirmed.issueSummary).not.toContain('部分执行失败')
@@ -676,8 +677,8 @@ describe('P0-1, P0-3, P0-4 & confirmedOnly contract regressions', () => {
       { confirmedOnly: true },
     )
     expect(onlyDataGap.resultStatus).toBe('completed')
-    expect(onlyDataGap.resultLabel).toBe('已完成')
-    expect(onlyDataGap.issueSummary).toBe('未发现确定问题')
+    expect(onlyDataGap.resultLabel).toBe('已合规')
+    expect(onlyDataGap.issueSummary).toBe('未见确定问题')
 
     const failedNoConfirmed = resolveResultPresentation(
       {
@@ -688,11 +689,10 @@ describe('P0-1, P0-3, P0-4 & confirmedOnly contract regressions', () => {
       'ready',
       { confirmedOnly: true },
     )
-    // 资料准备失败与预览、抽屉口径一致：客户可见，且可进入上一次有效结果
     expect(failedNoConfirmed).toEqual({
-      resultStatus: 'technical-error',
-      resultLabel: '病历资料准备失败',
-      issueSummary: '最近一次病历资料准备失败，未生成质控结果。',
+      resultStatus: 'unknown',
+      resultLabel: '本次结果暂不可查看',
+      issueSummary: '本次结果暂不可查看',
       latestQcTime: '2026-08-08 09:20',
     })
 
@@ -702,8 +702,8 @@ describe('P0-1, P0-3, P0-4 & confirmedOnly contract regressions', () => {
       'ready',
       { confirmedOnly: true },
     )
-    expect(internalError.resultStatus).toBe('not-run')
-    expect(internalError.resultLabel).toBe('未质控')
+    expect(internalError.resultStatus).toBe('unknown')
+    expect(internalError.resultLabel).toBe('本次结果暂不可查看')
     expect(internalError.issueSummary).not.toContain('结果校验异常')
   })
 

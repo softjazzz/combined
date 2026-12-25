@@ -332,10 +332,16 @@ def export_single_record_result_html(
     *,
     result: Mapping[str, Any],
     record: Mapping[str, Any],
+    confirmed_only: bool = False,
 ) -> str:
     if _text(result.get("state")) != "ready":
         raise ValueError("只有通过读取校验的已保存结果可以导出")
-    items = [item for item in result.get("items") or [] if isinstance(item, Mapping)]
+    raw_items = [item for item in result.get("items") or [] if isinstance(item, Mapping)]
+    items = (
+        [item for item in raw_items if _text(item.get("status")).lower() == "non_compliant"]
+        if confirmed_only
+        else raw_items
+    )
     counts = _status_counts(items)
     coverage = _item_coverage_summary(items, result)
     seven_counts = coverage["seven_state_counts"]
@@ -344,44 +350,52 @@ def export_single_record_result_html(
     for item in items:
         groups[_text(item.get("source_document")) or "其他质控点"].append(item)
 
-    metrics = "".join(
-        f'<span class="metric"><strong>{_escape(label)} {value}</strong></span>'
-        for label, value in (
-            ("确定问题", seven_counts["S02"]),
-            ("数据不足", seven_counts["S04"]),
-            ("需人工复核", seven_counts["S05"]),
-            ("暂未到评价时点", seven_counts["S06"]),
-            ("技术异常", seven_counts["S07"]),
-            ("不适用", seven_counts["S03"]),
-            ("合规", seven_counts["S01"]),
+    if confirmed_only:
+        metrics = (
+            f'<span class="metric"><strong>确定问题 {seven_counts["S02"]}</strong></span>'
+            if seven_counts["S02"] > 0
+            else '<span class="metric"><strong>未见确定问题</strong></span>'
         )
-    )
-    score_badge = ""
-    if coverage["grade_withheld"]:
-        raw_score = result.get("score")
-        score_prefix = _text(coverage.get("score_display")) or (
-            f"暂计{raw_score:g}分｜暂未评级"
-            if isinstance(raw_score, (int, float))
-            else "暂未评级"
-        )
-        score_badge = (
-            f'<p class="coverage-banner" role="status"><b>{_escape(score_prefix)}</b>'
-            f' · {_escape(coverage["coverage_summary"])}</p>'
-        )
+        score_badge = ""
     else:
-        auth_score_display = _text(coverage.get("score_display"))
-        score_badge = (
-            f'<p class="coverage-banner"><b>{_escape(auth_score_display)}</b> · {_escape(coverage["coverage_summary"])}</p>'
-            if auth_score_display
-            else f'<p class="coverage-banner"><b>{_escape(coverage["coverage_summary"])}</b></p>'
+        metrics = "".join(
+            f'<span class="metric"><strong>{_escape(label)} {value}</strong></span>'
+            for label, value in (
+                ("确定问题", seven_counts["S02"]),
+                ("数据不足", seven_counts["S04"]),
+                ("需人工复核", seven_counts["S05"]),
+                ("暂未到评价时点", seven_counts["S06"]),
+                ("技术异常", seven_counts["S07"]),
+                ("不适用", seven_counts["S03"]),
+                ("合规", seven_counts["S01"]),
+            )
         )
+        score_badge = ""
+        if coverage["grade_withheld"]:
+            raw_score = result.get("score")
+            score_prefix = _text(coverage.get("score_display")) or (
+                f"暂计{raw_score:g}分｜暂未评级"
+                if isinstance(raw_score, (int, float))
+                else "暂未评级"
+            )
+            score_badge = (
+                f'<p class="coverage-banner" role="status"><b>{_escape(score_prefix)}</b>'
+                f' · {_escape(coverage["coverage_summary"])}</p>'
+            )
+        else:
+            auth_score_display = _text(coverage.get("score_display"))
+            score_badge = (
+                f'<p class="coverage-banner"><b>{_escape(auth_score_display)}</b> · {_escape(coverage["coverage_summary"])}</p>'
+                if auth_score_display
+                else f'<p class="coverage-banner"><b>{_escape(coverage["coverage_summary"])}</b></p>'
+            )
     sections: list[str] = []
     for source_document, group_items in groups.items():
         cards: list[str] = []
         for item in group_items:
             status = _text(item.get("status")).lower()
             seven = _item_seven_state(item)
-            badge_text = seven["business_reason_summary"] or seven["business_status_label"]
+            badge_text = "确定问题" if confirmed_only else (seven["business_reason_summary"] or seven["business_status_label"])
             dedup_note = _dedup_note_for(item, event_dedup)
             evidence = _evidence_text(item)
             facts = "".join(
@@ -411,16 +425,19 @@ def export_single_record_result_html(
         sections.append(
             f'<section><h2>{_escape(source_document)}</h2>{"".join(cards)}</section>'
         )
+    if confirmed_only and not sections:
+        sections.append('<section><p class="conclusion">本次未发现已确认的质控问题。</p></section>')
 
     execution_notice = ""
-    if result.get("execution_status") in {"partial_failed", "failed"}:
-        execution_notice = (
-            '<p role="alert"><b>本次质控未全部完成</b>；'
-            f'已保留 {len(items)} 项有效结果；{_escape(result.get("failed_rule_count", 0))} 项执行失败，未形成质控结论。'
-            f'失败项：{_escape("、".join(result.get("failed_rule_ids") or []))}</p>'
-        )
-    elif result.get("result_scope") == "targeted":
-        execution_notice = '<p role="status">当前为定向质控结果，仅覆盖本次选择的质控点。</p>'
+    if not confirmed_only:
+        if result.get("execution_status") in {"partial_failed", "failed"}:
+            execution_notice = (
+                '<p role="alert"><b>本次质控未全部完成</b>；'
+                f'已保留 {len(items)} 项有效结果；{_escape(result.get("failed_rule_count", 0))} 项执行失败，未形成质控结论。'
+                f'失败项：{_escape("、".join(result.get("failed_rule_ids") or []))}</p>'
+            )
+        elif result.get("result_scope") == "targeted":
+            execution_notice = '<p role="status">当前为定向质控结果，仅覆盖本次选择的质控点。</p>'
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     document = f"""<!doctype html>
 <html lang="zh-CN">
@@ -459,8 +476,22 @@ def export_single_record_result_html(
     return "\ufeff" + document
 
 
-def _result_summary(result: Mapping[str, Any]) -> tuple[str, Counter[str]]:
+def _result_summary(result: Mapping[str, Any], *, confirmed_only: bool = False) -> tuple[str, Counter[str]]:
     state = _text(result.get("state"))
+    if confirmed_only:
+        if state == "not_found" or not state:
+            return "未质控", Counter()
+        items = [
+            item
+            for item in result.get("items") or []
+            if isinstance(item, Mapping) and _text(item.get("status")).lower() == "non_compliant"
+        ]
+        counts = _status_counts(items)
+        if counts.get("non_compliant", 0) > 0:
+            return "需优先复核", counts
+        if state == "ready":
+            return "已合规", counts
+        return "本次结果暂不可查看", counts
     if state != "ready":
         return ("未质控" if state == "not_found" else "结果校验异常", Counter())
     items = [item for item in result.get("items") or [] if isinstance(item, Mapping)]
@@ -503,6 +534,7 @@ def export_filtered_record_results_workbook(
     records: Sequence[Mapping[str, Any]],
     results: Mapping[tuple[str, str, str], Mapping[str, Any]],
     filters: Mapping[str, Any],
+    confirmed_only: bool = False,
 ) -> BytesIO:
     output = BytesIO()
     workbook = Workbook()
@@ -510,16 +542,19 @@ def export_filtered_record_results_workbook(
     intro.title = "导出说明"
     intro.append(["项目", "内容"])
     export_mode = _text(filters.get("export_mode"))
-    intro.append(
-        [
-            "导出口径",
-            (
-                "已勾选病历的最新持久质控结果（含本轮部分成功与失败提示）"
-                if export_mode == "selected"
-                else "当前服务器筛选范围内病历的最新持久质控结果（含本轮部分成功与失败提示）"
-            ),
-        ]
-    )
+    if confirmed_only:
+        intro_scope_text = (
+            "已勾选病历的最新已确认质控结论"
+            if export_mode == "selected"
+            else "当前筛选范围内病历的最新已确认质控结论"
+        )
+    else:
+        intro_scope_text = (
+            "已勾选病历的最新持久质控结果（含本轮部分成功与失败提示）"
+            if export_mode == "selected"
+            else "当前服务器筛选范围内病历的最新持久质控结果（含本轮部分成功与失败提示）"
+        )
+    intro.append(["导出口径", intro_scope_text])
     intro.append(["导出时间", datetime.now().strftime("%Y-%m-%d %H:%M:%S")])
     intro.append(["病历数量", len(records)])
     for key, value in filters.items():
@@ -527,48 +562,80 @@ def export_filtered_record_results_workbook(
             intro.append([f"筛选-{key}", _excel_text(value)])
 
     summary = workbook.create_sheet("病历汇总")
-    summary.append(
-        [
+    if confirmed_only:
+        summary.append(
+            [
+                "患者",
+                "住院号",
+                "科室",
+                "主管医师",
+                "入院日期",
+                "出院日期",
+                "最新质控结果",
+                "确定问题",
+            ]
+        )
+        issues = workbook.create_sheet("需处理明细")
+        detail_headers = [
             "患者",
             "住院号",
             "科室",
-            "主管医师",
-            "入院日期",
-            "出院日期",
-            "最新质控结果",
-            "确定问题",
-            "数据不足",
-            "需人工复核",
-            "合规",
-            "不适用",
-            "暂未到评价时点",
-            "技术异常",
-            "可评价覆盖率",
-            "评级状态",
-            "覆盖与保护说明",
+            "质控点编码",
+            "核对文书",
+            "质控要求",
+            "判定结果",
+            "质控结论",
+            "实际情况",
+            "判定标准",
+            "关键证据",
+            "处理建议",
+            "联动扣分说明",
         ]
-    )
-    issues = workbook.create_sheet("需处理明细")
-    details = workbook.create_sheet("全部规则结果")
-    detail_headers = [
-        "患者",
-        "住院号",
-        "科室",
-        "质控点编码",
-        "核对文书",
-        "质控要求",
-        "判定结果",
-        "质控结论",
-        "实际情况",
-        "判定标准",
-        "关键证据",
-        "处理建议",
-        "七态分类",
-        "具体原因说明",
-        "联动扣分说明",
-    ]
-    issues.append(detail_headers)
-    details.append(detail_headers)
+        issues.append(detail_headers)
+        details = None
+    else:
+        summary.append(
+            [
+                "患者",
+                "住院号",
+                "科室",
+                "主管医师",
+                "入院日期",
+                "出院日期",
+                "最新质控结果",
+                "确定问题",
+                "数据不足",
+                "需人工复核",
+                "合规",
+                "不适用",
+                "暂未到评价时点",
+                "技术异常",
+                "可评价覆盖率",
+                "评级状态",
+                "覆盖与保护说明",
+            ]
+        )
+        issues = workbook.create_sheet("需处理明细")
+        details = workbook.create_sheet("全部规则结果")
+        detail_headers = [
+            "患者",
+            "住院号",
+            "科室",
+            "质控点编码",
+            "核对文书",
+            "质控要求",
+            "判定结果",
+            "质控结论",
+            "实际情况",
+            "判定标准",
+            "关键证据",
+            "处理建议",
+            "七态分类",
+            "具体原因说明",
+            "联动扣分说明",
+        ]
+        issues.append(detail_headers)
+        details.append(detail_headers)
 
     for record in records:
         identity = (
@@ -577,11 +644,49 @@ def export_filtered_record_results_workbook(
             _text(record.get("visit_id")),
         )
         result = results.get(identity, {"state": "not_found", "items": []})
-        label, counts = _result_summary(result)
-        items = [item for item in result.get("items") or [] if isinstance(item, Mapping)]
+        label, counts = _result_summary(result, confirmed_only=confirmed_only)
+        raw_items = [item for item in result.get("items") or [] if isinstance(item, Mapping)]
+        items = (
+            [item for item in raw_items if _text(item.get("status")).lower() == "non_compliant"]
+            if confirmed_only
+            else raw_items
+        )
+        event_dedup = _item_event_dedup(items, result)
+        if confirmed_only:
+            summary.append(
+                [
+                    _excel_text(record.get("patient_name")),
+                    _excel_text(identity[2]),
+                    _excel_text(record.get("department")),
+                    _excel_text(record.get("doctor")),
+                    _excel_text(record.get("admission_date")),
+                    _excel_text(record.get("discharge_date")),
+                    label,
+                    counts.get("non_compliant", 0),
+                ]
+            )
+            for item in items:
+                dedup_note = _dedup_note_for(item, event_dedup)
+                row = [
+                    _excel_text(record.get("patient_name")),
+                    _excel_text(identity[2]),
+                    _excel_text(record.get("department")),
+                    _excel_text(item.get("rule_id")),
+                    _excel_text(item.get("source_document")),
+                    _excel_text(item.get("qc_point") or item.get("rule_name")),
+                    "确定问题",
+                    _excel_text(item.get("conclusion") or item.get("detail")),
+                    _excel_text(item.get("actual")),
+                    _excel_text(item.get("standard")),
+                    _excel_text(_evidence_text(item)),
+                    _excel_text(item.get("suggestion")),
+                    _excel_text(dedup_note),
+                ]
+                append_complete_workbook_row(issues, row)
+            continue
+
         coverage = _item_coverage_summary(items, result)
         seven_counts = coverage["seven_state_counts"]
-        event_dedup = _item_event_dedup(items, result)
         grade_state = (
             "暂未评级"
             if coverage["grade_withheld"]
@@ -632,6 +737,7 @@ def export_filtered_record_results_workbook(
                 _excel_text(seven["business_reason_summary"]),
                 _excel_text(dedup_note),
             ]
+            assert details is not None
             append_complete_workbook_row(details, row)
             if _text(item.get("status")).lower() in _ATTENTION_STATUSES:
                 append_complete_workbook_row(issues, row)
