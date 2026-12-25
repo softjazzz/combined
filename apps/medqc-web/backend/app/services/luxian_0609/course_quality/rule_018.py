@@ -52,7 +52,8 @@ LX018_DIAGNOSTIC_REASON_DIMENSIONS = frozenset(
 )
 
 _ADMISSION_FIRST_DIAGNOSIS_TYPES = frozenset({"初步诊断", "入院诊断"})
-_EXPLICIT_MAIN_DIAGNOSIS_VALUES = frozenset({"是", "true", "1", "yes", "y", "主诊断"})
+_EXPLICIT_MAIN_DIAGNOSIS_VALUES = frozenset({"是", "true", "1", "yes", "y", "主诊断", "主要诊断"})
+_EXPLICIT_NON_MAIN_DIAGNOSIS_VALUES = frozenset({"否", "false", "0", "no", "n", "次诊断", "次要诊断", "其他诊断"})
 _DIAGNOSIS_TYPE_SEPARATOR_PATTERN = re.compile(r"[\s/／,，、;；+＋|｜]+")
 _LX018_DIAGNOSIS_ORDER_FIELDS = (
     "diagnosis_no",
@@ -68,6 +69,62 @@ _NUMBERED_DIAGNOSIS_ITEM_PATTERN = re.compile(
     r"(?:^|(?=\d+\s*[、.．,，]))\d+\s*[、.．,，]\s*"
     r"(.*?)(?=\d+\s*[、.．,，]|$)"
 )
+_BODY_NUMBERED_DIAGNOSIS_RE = re.compile(
+    r"(?:^|[\n\r；;，,。]|\s|(?<=[\u4e00-\u9fff）)]))\s*(?P<number>[1-9]\d{0,2})\s*[、.．)](?!\d)\s*"
+)
+_SINGLE_LINE_ADMISSION_STOP_HEADINGS = (
+    "现病史",
+    "既往史",
+    "个人史",
+    "婚姻史",
+    "婚育史",
+    "月经史",
+    "家族史",
+    "过敏史",
+    "体格检查",
+    "专科情况",
+    "专科检查",
+    "辅助检查",
+    "初步诊断",
+    "入院诊断",
+    "修正诊断",
+    "补充诊断",
+    "确定诊断",
+    "确诊诊断",
+    "出院诊断",
+    "鉴别诊断",
+    "诊疗计划",
+    "病史陈述者",
+    "可靠程度",
+    "记录时间",
+    "入院时间",
+    "医师签名",
+    "医师签字",
+    "住院医师",
+    "主治医师",
+)
+_SINGLE_LINE_DIAGNOSIS_STOP_HEADINGS = (
+    "修正诊断",
+    "补充诊断",
+    "确定诊断",
+    "确诊诊断",
+    "出院诊断",
+    "鉴别诊断",
+    "诊疗计划",
+    "治疗计划",
+    "医师签名",
+    "医师签字",
+    "住院医师",
+    "主治医师",
+    "副主任医师",
+    "主任医师",
+    "记录时间",
+    "签名日期",
+    "日期",
+)
+_SINGLE_LINE_ROOT_TITLES = frozenset({"入院记录", "24小时内入出院记录"})
+_HTML_TAG_CHECK_RE = re.compile(r"</?(?:p|div|br|table|tr|li|span|style|script)\b", re.I)
+_HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
 _DIAGNOSTIC_RATIONALE_CODES = frozenset(
     {
         "symptom_only",
@@ -100,8 +157,93 @@ def _lx018_criteria() -> tuple[RuleCriterionContract, RuleCriterionContract]:
     return length, relation
 
 
+def _pos_inside_quote_or_paren(text: str, pos: int) -> bool:
+    """检查 pos 是否位于未闭合中英文引号或括号内，避免误截引用/括号内嵌标签。"""
+    for left, right in (("“", "”"), ("‘", "’"), ("「", "」"), ("『", "』"), ("（", "）"), ("(", ")")):
+        last_open = text.rfind(left, 0, pos)
+        if last_open >= 0 and last_open > text.rfind(right, 0, pos):
+            return True
+    if text.count('"', 0, pos) % 2 == 1:
+        return True
+    return False
+
+
+def _preceded_by_outer_colon_wrapper(text: str, start_pos: int) -> bool:
+    """拦截外层冒号嵌套（如“外院病历摘录：主诉：...”），仅放行文首根标题（如“入院记录：主诉：...”）。"""
+    idx = start_pos
+    while idx > 0 and text[idx - 1] in " \t\u3000\u00a0\r\n":
+        idx -= 1
+    if idx == 0:
+        return False
+    if text[idx - 1] in "“\"‘'「『（(":
+        return True
+    if text[idx - 1] not in ":：":
+        return False
+    while idx > 0 and text[idx - 1] in ":： \t\u3000\u00a0":
+        idx -= 1
+    prefix = re.sub(r"[ \t\u3000\u00a0]+", "", text[:idx].strip())
+    if not prefix or prefix in _SINGLE_LINE_ROOT_TITLES:
+        return False
+    if prefix[-1] in "。；;！？!?":
+        return False
+    return True
+
+
+def _build_spaced_heading_pattern(headings: Sequence[str]) -> re.Pattern[str]:
+    ordered = sorted(headings, key=len, reverse=True)
+    parts = [r"[ \t\u3000\u00a0]*".join(re.escape(ch) for ch in heading) for heading in ordered]
+    return re.compile(rf"(?P<label>{'|'.join(parts)})[ \t\u3000\u00a0]*[:：]+")
+
+
+_ADMISSION_STOP_HEADING_RE = _build_spaced_heading_pattern(_SINGLE_LINE_ADMISSION_STOP_HEADINGS)
+_DIAGNOSIS_STOP_HEADING_RE = _build_spaced_heading_pattern(_SINGLE_LINE_DIAGNOSIS_STOP_HEADINGS)
+
+
+def _trim_single_line_at_next_heading(text: str, stop_re: re.Pattern[str]) -> str:
+    """在单行正文片段中，严格按原文边界截断到下一个顶层临床栏目标题之前（逐字保留，不改写）。"""
+    if "\n" in text or "\r" in text or not text:
+        return text
+    for match in stop_re.finditer(text):
+        if _pos_inside_quote_or_paren(text, match.start()):
+            continue
+        return text[: match.start()]
+    return text
+
+
+def _safe_single_line_sections(
+    raw_body: str,
+    target_labels: Sequence[str],
+    stop_re: re.Pattern[str],
+) -> tuple[tuple[str, str], ...]:
+    """仅用于无换行单行正文且标准 explicit_sections 未检出目标栏目时的安全原文定位。
+
+    硬边界：
+    - 严禁匹配位于引号、括号或外层冒号包装（如“外院病历摘录：主诉：...”）内的标签；
+    - 必须原样逐字截取目标标题与下一临床栏目标题之间的子串，保证 20 字计数准确；
+    - 不处理多行文档，多行文档一律交由标准 explicit_sections 裁决。
+    """
+    if not isinstance(raw_body, str) or not raw_body.strip():
+        return ()
+    if _HTML_TAG_CHECK_RE.search(raw_body):
+        return ()
+    if "\n" in raw_body or "\r" in raw_body:
+        return ()
+    target_re = _build_spaced_heading_pattern(target_labels)
+    results: list[tuple[str, str]] = []
+    for match in target_re.finditer(raw_body):
+        if _pos_inside_quote_or_paren(raw_body, match.start()):
+            continue
+        if _preceded_by_outer_colon_wrapper(raw_body, match.start()):
+            continue
+        tail = raw_body[match.end() :]
+        cut = _trim_single_line_at_next_heading(tail, stop_re)
+        label = re.sub(r"[ \t\u3000\u00a0]+", "", match.group("label"))
+        results.append((label, cut.strip()))
+    return tuple(results)
+
+
 def _lx018_complaint_text(documents: Mapping[str, Any]) -> str:
-    """统一主诉提取入口：结构化主诉优先，正文仅采信统一栏目解析器的唯一非空主诉栏目。
+    """统一主诉提取入口：结构化主诉优先，正文采信统一栏目解析器与单行正文安全原文定位。
 
     若结构化 ``chief_complaint`` 与正文显式“主诉”栏目存在实质冲突，绝不静默拼接或盲选其一，
     直接返回空串触发资料不足（fail-closed）。
@@ -127,14 +269,28 @@ def _lx018_complaint_text(documents: Mapping[str, Any]) -> str:
         )
         if not raw_body:
             continue
+        sections = explicit_sections(raw_body)
         matched = [
-            _clean(text).rstrip("。；;").strip()
-            for label, text in explicit_sections(raw_body)
+            _clean(_trim_single_line_at_next_heading(text, _ADMISSION_STOP_HEADING_RE))
+            .rstrip("。；;")
+            .strip()
+            for label, text in sections
             if label == "主诉"
         ]
-        # 主诉栏目缺失、为空、位于引用/嵌套结构或重复出现时一律返回空串，不再用旧正则扫全文。
-        if len(matched) == 1 and matched[0]:
-            return matched[0]
+        # 若标准解析器已识别出“主诉”栏目（哪怕内容为空或重复），直接按唯一非空规则裁决；
+        # 仅当无换行单行正文因紧贴前文导致标准解析器完全未识别“主诉”时，启用安全单行逐字定位。
+        if matched:
+            if len(matched) == 1 and matched[0]:
+                return matched[0]
+            return ""
+        single_line_matched = [
+            _clean(text).rstrip("。；;").strip()
+            for _label, text in _safe_single_line_sections(
+                raw_body, ("主诉",), _ADMISSION_STOP_HEADING_RE
+            )
+        ]
+        if len(single_line_matched) == 1 and single_line_matched[0]:
+            return single_line_matched[0]
         return ""
     return ""
 
@@ -219,7 +375,21 @@ def _lx018_structured_order(row: Mapping[str, Any]) -> int | None:
 
 
 def _lx018_has_explicit_main_flag(row: Mapping[str, Any]) -> bool:
-    return _clean(row.get("diagnosis_main")).lower() in _EXPLICIT_MAIN_DIAGNOSIS_VALUES
+    """消费 diagnosis_main 与 WP-A 补投影的 main_diag_flag；两列同时存在且冲突时拒绝猜测。"""
+    flags: set[bool] = set()
+    for field_name in ("diagnosis_main", "main_diag_flag"):
+        raw = row.get(field_name)
+        if isinstance(raw, bool):
+            flags.add(raw)
+            continue
+        cleaned = _clean(raw).lower()
+        if not cleaned:
+            continue
+        if cleaned in _EXPLICIT_MAIN_DIAGNOSIS_VALUES:
+            flags.add(True)
+        elif cleaned in _EXPLICIT_NON_MAIN_DIAGNOSIS_VALUES:
+            flags.add(False)
+    return flags == {True}
 
 
 def _lx018_diagnosis_label(row: Mapping[str, Any]) -> str:
@@ -230,11 +400,123 @@ def _lx018_diagnosis_label(row: Mapping[str, Any]) -> str:
     return numbered_items[0] if numbered_items else label
 
 
+def _extract_first_diagnosis_from_section_text(section_text: str) -> tuple[str, str]:
+    """从「初步诊断/入院诊断」栏目原文提取唯一第一诊断：优先显式编号1或单条诊断，拒绝猜测多条无序列表。"""
+    trimmed = _clean(
+        _trim_single_line_at_next_heading(section_text, _DIAGNOSIS_STOP_HEADING_RE)
+    ).strip(" ；;。")
+    if not trimmed:
+        return ("missing", "")
+    positions = list(_BODY_NUMBERED_DIAGNOSIS_RE.finditer(trimmed))
+    if positions and not trimmed[: positions[0].start()].strip(" ：:"):
+        ordered_items: list[tuple[int, str]] = []
+        for idx, match in enumerate(positions):
+            seg = trimmed[
+                match.end() : positions[idx + 1].start() if idx + 1 < len(positions) else None
+            ].strip(" \t\r\n；;。，,")
+            if seg:
+                ordered_items.append((int(match.group("number")), seg))
+        if not ordered_items:
+            return ("missing", "")
+        min_order = min(order for order, _ in ordered_items)
+        first_labels = {label for order, label in ordered_items if order == min_order}
+        return (
+            ("available", next(iter(first_labels)))
+            if len(first_labels) == 1
+            else ("unknown", "")
+        )
+    parts = [
+        part.strip(" \t\r\n；;。，,")
+        for part in re.split(r"[\r\n；;]+", trimmed)
+        if part.strip(" \t\r\n；;。，,")
+    ]
+    if not parts:
+        return ("missing", "")
+    if len(parts) == 1:
+        return ("available", parts[0])
+    # 多条无序号诊断不按书写顺序盲猜第一诊断。
+    return ("unknown", "")
+
+
+def _lx018_body_first_diagnosis_resolution(
+    documents: Mapping[str, Any],
+) -> tuple[str, str]:
+    """结构化诊断表为空时，从入院记录正文安全定位「初步诊断/入院诊断」首条。"""
+    resolved_labels: set[str] = set()
+    saw_uncertain = False
+    for row in _source_rows(documents, "admission_record"):
+        raw_body = next(
+            (
+                value
+                for key in ("record_content", "content", "assembled_text", "raw_text")
+                if isinstance((value := row.get(key)), str) and value.strip()
+            ),
+            "",
+        )
+        if not raw_body:
+            continue
+        sections = [
+            (label, text)
+            for label, text in explicit_sections(raw_body)
+            if label in {"初步诊断", "入院诊断"}
+        ]
+        if not sections:
+            sections = list(
+                _safe_single_line_sections(
+                    raw_body, ("初步诊断", "入院诊断"), _DIAGNOSIS_STOP_HEADING_RE
+                )
+            )
+        nonempty_by_label: dict[str, list[str]] = {}
+        for label, text in sections:
+            cleaned = _clean(
+                _trim_single_line_at_next_heading(text, _DIAGNOSIS_STOP_HEADING_RE)
+            )
+            if cleaned:
+                nonempty_by_label.setdefault(label, []).append(cleaned)
+        if not nonempty_by_label:
+            continue
+        # 同类标签重复且内容不同属于冲突；同时存在初步诊断与入院诊断时优先核验二者一致。
+        candidate_texts: list[str] = []
+        for label in ("初步诊断", "入院诊断"):
+            vals = nonempty_by_label.get(label, ())
+            if not vals:
+                continue
+            unique_vals = tuple(dict.fromkeys(vals))
+            if len(unique_vals) > 1:
+                saw_uncertain = True
+                break
+            candidate_texts.append(unique_vals[0])
+        if saw_uncertain:
+            continue
+        row_first_labels: set[str] = set()
+        for sec_text in candidate_texts:
+            sec_state, sec_label = _extract_first_diagnosis_from_section_text(sec_text)
+            if sec_state == "available" and sec_label:
+                row_first_labels.add(sec_label)
+            elif sec_state == "unknown":
+                saw_uncertain = True
+        if len(row_first_labels) == 1 and not saw_uncertain:
+            resolved_labels.add(next(iter(row_first_labels)))
+        elif len(row_first_labels) > 1:
+            saw_uncertain = True
+
+    if saw_uncertain:
+        return ("unknown", "")
+    if len(resolved_labels) == 1:
+        return ("available", next(iter(resolved_labels)))
+    if len(resolved_labels) > 1:
+        return ("unknown", "")
+    return ("missing", "")
+
+
 def _lx018_primary_diagnosis_resolution(
     documents: Mapping[str, Any],
 ) -> tuple[str, str]:
-    """只选择有权威排序的第一入院诊断；不能由数据库行序补位。"""
+    """优先依据主诊断标志（diagnosis_main / main_diag_flag）与权威序号确定第一入院诊断；
+    结构化诊断表为空时安全回退至入院记录正文「初步诊断/入院诊断」，严禁从多条无序诊断任猜。
+    """
 
+    main_candidates: list[str] = []
     ordered_candidates: list[tuple[int, str]] = []
     saw_admission_candidate = False
     saw_unordered_candidate = False
@@ -248,8 +530,9 @@ def _lx018_primary_diagnosis_resolution(
             if not _is_admission_first_diagnosis_type(diagnosis_type):
                 continue
             saw_admission_candidate = True
+            has_main_flag = _lx018_has_explicit_main_flag(row)
             order = _lx018_structured_order(row)
-            if order is None and _lx018_has_explicit_main_flag(row):
+            if order is None and has_main_flag:
                 order = 1
             label = _lx018_diagnosis_label(row)
             numbered_items = _split_numbered_diagnosis_items(
@@ -259,6 +542,8 @@ def _lx018_primary_diagnosis_resolution(
             # 但同一字段中的“1、...2、...”仍是明确的行内权威顺序。
             if order is None and numbered_items:
                 order = 1
+            if has_main_flag and label:
+                main_candidates.append(label)
             # 无序号/空内容候选不能覆盖另一来源的有效候选；只有没有任何有效
             # 候选时才以 unknown 结束，避免重复投影把结论锁死为资料不足。
             if order is None or not label:
@@ -267,6 +552,14 @@ def _lx018_primary_diagnosis_resolution(
                     unordered_labels_by_source.setdefault(source_key, []).append(label)
                 continue
             ordered_candidates.append((order, label))
+
+    if main_candidates:
+        unique_main = set(main_candidates)
+        return (
+            ("available", next(iter(unique_main)))
+            if len(unique_main) == 1
+            else ("unknown", "")
+        )
 
     if not ordered_candidates and unordered_labels_by_source:
         # 单条诊断不存在相对顺序问题：各来源至多一条非空入院/初步诊断且内容一致时，
@@ -281,11 +574,9 @@ def _lx018_primary_diagnosis_resolution(
             return ("available", next(iter(single_labels)))
 
     if not ordered_candidates:
-        return (
-            ("unknown", "")
-            if saw_admission_candidate or saw_unordered_candidate
-            else ("missing", "")
-        )
+        if saw_admission_candidate or saw_unordered_candidate:
+            return ("unknown", "")
+        return _lx018_body_first_diagnosis_resolution(documents)
     first_order = min(order for order, _ in ordered_candidates)
     first_labels = {
         label for order, label in ordered_candidates if order == first_order

@@ -99,6 +99,75 @@ URINE_ITEMS = dict(
         ),
     )
 )
+# H07-2 Bug ③：血/尿常规检验项目规范别名映射（仅映射标准临床同义名称及规范缩写，绝不跨项借用）
+_BLOOD_ITEM_ALIASES: dict[str, frozenset[str]] = {
+    "AA001": frozenset({"白细胞计数", "白细胞", "白细胞总数", "WBC"}),
+    "AA002": frozenset({"中性粒细胞百分数", "中性粒细胞百分比", "中性粒细胞比率", "中性粒细胞比例", "中性细胞比率", "NEUT%", "NEU%"}),
+    "AA003": frozenset({"淋巴细胞百分数", "淋巴细胞百分比", "淋巴细胞比率", "淋巴细胞比例", "LYMPH%", "LYM%"}),
+    "AA004": frozenset({"单核细胞百分数", "单核细胞百分比", "单核细胞比率", "单核细胞比例", "MONO%", "MON%"}),
+    "AA005": frozenset({"嗜酸性粒细胞百分数", "嗜酸性粒细胞百分比", "嗜酸性粒细胞比率", "嗜酸粒细胞百分数", "EO%", "EOS%"}),
+    "AA006": frozenset({"嗜碱性粒细胞百分数", "嗜碱性粒细胞百分比", "嗜碱性粒细胞比率", "嗜碱粒细胞百分数", "BASO%", "BAS%"}),
+    "AA007": frozenset({"中性粒细胞绝对数", "中性粒细胞绝对值", "中性粒细胞计数", "中性粒细胞数", "NEUT#", "NEU#", "ANC"}),
+    "AA008": frozenset({"淋巴细胞绝对数", "淋巴细胞绝对值", "淋巴细胞计数", "淋巴细胞数", "LYMPH#", "LYM#"}),
+    "AA009": frozenset({"单核细胞绝对数", "单核细胞绝对值", "单核细胞计数", "单核细胞数", "MONO#", "MON#"}),
+    "AA010": frozenset({"嗜酸性粒细胞绝对数", "嗜酸性粒细胞绝对值", "嗜酸性粒细胞计数", "嗜酸粒细胞绝对值", "EO#", "EOS#"}),
+    "AA011": frozenset({"嗜碱性粒细胞绝对数", "嗜碱性粒细胞绝对值", "嗜碱性粒细胞计数", "嗜碱粒细胞绝对值", "BASO#", "BAS#"}),
+    "AA012": frozenset({"红细胞计数", "红细胞", "红细胞总数", "RBC"}),
+    "AA013": frozenset({"血红蛋白", "血红蛋白浓度", "血红蛋白测定", "血红蛋白含量", "HGB", "HB"}),
+    "AA014": frozenset({"红细胞比容", "红细胞压积", "血细胞比容", "红细胞比积", "HCT"}),
+    "AA015": frozenset({"平均红细胞体积", "红细胞平均体积", "MCV"}),
+    "AA016": frozenset({"平均红细胞血红蛋白量", "平均红细胞血红蛋白含量", "红细胞平均血红蛋白量", "MCH"}),
+    "AA017": frozenset({"平均红细胞血红蛋白浓度", "红细胞平均血红蛋白浓度", "MCHC"}),
+    "AA018": frozenset({"红细胞体积分布宽度SD", "红细胞分布宽度SD", "红细胞体积分布宽度-SD", "红细胞分布宽度-SD", "RDW-SD", "RDWSD"}),
+    "AA019": frozenset({"红细胞体积分布宽度CV", "红细胞分布宽度CV", "红细胞体积分布宽度-CV", "红细胞分布宽度-CV", "RDW-CV", "RDWCV"}),
+    "AA020": frozenset({"血小板计数", "血小板", "血小板总数", "PLT"}),
+    "AA021": frozenset({"平均血小板体积", "血小板平均体积", "MPV"}),
+    "AA022": frozenset({"血小板比容", "血小板压积", "血小板积容", "PCT"}),
+    "AA023": frozenset({"血小板体积分布宽度", "血小板分布宽度", "PDW"}),
+    "AA024": frozenset({"大型血小板比率", "大血小板比率", "大血小板比例", "P-LCR", "PLCR"}),
+}
+_URINE_ITEM_ALIASES: dict[str, frozenset[str]] = {
+    "AA081": frozenset({"白细胞", "尿白细胞", "白细胞酯酶", "尿白细胞定性", "LEU", "WBC"}),
+    "AA082": frozenset({"酮体定性", "尿酮体定性", "尿酮体", "酮体", "KET"}),
+    "AA083": frozenset({"亚硝酸盐", "尿亚硝酸盐", "亚硝酸盐定性", "NIT"}),
+    "AA084": frozenset({"尿胆原定性", "尿胆原", "URO", "UBG"}),
+    "AA085": frozenset({"尿胆红素定性", "尿胆红素", "胆红素定性", "胆红素", "BIL"}),
+    "AA086": frozenset({"尿葡萄糖", "尿葡萄糖定性", "尿糖", "尿糖定性", "葡萄糖定性", "GLU"}),
+    "AA087": frozenset({"尿比重", "比重", "SG"}),
+    "AA088": frozenset({"隐血", "尿隐血", "尿潜血", "潜血", "尿隐血定性", "尿潜血定性", "BLD", "ERY"}),
+    "AA089": frozenset({"尿蛋白定性", "尿蛋白", "蛋白定性", "蛋白质定性", "PRO"}),
+    "AA090": frozenset({"酸碱度", "尿液酸碱度", "尿酸碱度", "尿PH", "PH", "PH值"}),
+}
+# 同一检验事件（同 test_id 且无坐标/标本冲突）允许主表 report_datetime 与明细 report_time 的合理录入秒差（<= 60 秒）
+_SAME_EVENT_REPORT_TIME_TOLERANCE_SECONDS = 60
+# H07-2 Bug ①：明确属于非目标检验主表（缺明细不污染 unresolved）
+_EXPLICIT_NON_ROUTINE_LAB_SUBJECT = re.compile(
+    r"生化|肝功|肾功|电解质|血脂|血糖|糖化血红蛋白|心肌酶|心梗|BNP|NT-proBNP|肌钙蛋白|"
+    r"凝血|纤溶|D-?二聚体|血气|血沉|CRP|C反应蛋白|降钙素原|PCT|淀粉酶|脂肪酶|"
+    r"微生物|培养|药敏|涂片|染色|免疫|甲功|甲状腺|性激素|肿瘤标志物|AFP|CEA|CA125|CA199|PSA|"
+    r"感染(?:八项|四项|筛查)?|乙肝|丙肝|梅毒|HIV|输血|血型|交叉配血|抗人球蛋白|"
+    r"大便常规|粪便常规|粪常规|隐血试验|脑脊液|胸水|腹水|积液|骨髓|病理|基因|核酸|PCR|抗体|抗原|外送",
+    re.I,
+)
+_VAGUE_TRANSCRIPTION_ONLY = re.compile(
+    r"^[，,。；;、\s]*(?:(?:门诊|急诊|本院|我院|入院后|住院期间|复查|查|完善)?(?:血常规|尿常规|三大常规|血细胞分析|尿液分析|血象)?"
+    r"(?:已查|已完善|完善|拟查|计划查|待查|待回报|未查|正常|大致正常|基本正常|未见(?:明显)?异常|无明显异常|无异常|可|好转|相关检查)+)[，,。；;、\s]*$"
+)
+_PLANNED_OR_NEGATED_TRANSCRIPTION = re.compile(
+    r"(?:拟(?:查|复查|完善|行)|计划(?:查|复查|完善)|建议(?:查|复查|完善)|待(?:查|完善|回报|结果)|完善相关检查|未查|拒查)"
+)
+_EXTERNAL_HOSPITAL_SOURCE = re.compile(r"外院|他院|院外|当地医院|社区医院|卫生院|诊所|门诊|急诊|入院前")
+_INPATIENT_HOSPITAL_SOURCE = re.compile(r"本院|我院|本科|入院后|住院(?:期间)?|住院部|床旁|复查|查(?:血常规|尿常规|血细胞|尿液|三大常规)")
+_BLOOD_CORE_ITEM_RE = re.compile(
+    r"(?:白细胞(?:计数)?|红细胞(?:计数)?|血红蛋白|血小板(?:计数)?|中性粒细胞|淋巴细胞|"
+    r"(?<![A-Za-z])(?:WBC|RBC|HGB|Hb|PLT|NEUT|LYMPH)(?![A-Za-z]))",
+    re.I,
+)
+_URINE_CORE_ITEM_RE = re.compile(
+    r"(?:尿蛋白|蛋白定性|尿糖|尿葡萄糖|尿比重|比重|尿隐血|尿潜血|隐血|潜血|尿白细胞|白细胞酯酶|尿酮体|酮体|尿胆原|尿胆红素|亚硝酸盐|酸碱度|"
+    r"(?<![A-Za-z])(?:PRO|GLU|BLD|LEU|KET|NIT|SG|PH)(?![A-Za-z]))",
+    re.I,
+)
 _PENDING = re.compile(
     r"待|未(?:完成|审核|发布)|初步|取消|撤销|作废|pending|preliminary|cancel", re.I
 )
@@ -180,6 +249,8 @@ class RoutineTranscriptionPlan:
     copy_issue: str = ""
     has_invalid_candidate: bool = False
     truncated: bool = False
+    admission_time: datetime | None = None
+    evaluation_lower: datetime | None = None
 
     @property
     def needs_model(self) -> bool:
@@ -196,6 +267,89 @@ def _normalize_for_match(value: str) -> str:
 
 def _item_name(value: Any) -> str:
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", _text(value))).lstrip("*")
+
+
+def _normalized_alias_key(value: Any) -> str:
+    cleaned = _item_name(value)
+    return re.sub(r"[（）()]", "", cleaned).upper()
+
+
+def _item_matches_canonical(panel: str, code: str, row: Mapping[str, Any]) -> bool:
+    """校验结构化项目名或规范缩写是否属于该规范编码的合法名称/别名。"""
+    aliases_map = _BLOOD_ITEM_ALIASES if panel == "blood" else _URINE_ITEM_ALIASES
+    allowed = {_normalized_alias_key(alias) for alias in aliases_map.get(code, ())}
+    if not allowed:
+        required = BLOOD_ITEMS if panel == "blood" else URINE_ITEMS
+        allowed = {_normalized_alias_key(required[code])} if code in required else set()
+    name = _normalized_alias_key(row.get("item_name") or row.get("lab_item_name"))
+    if name:
+        return name in allowed
+    abbr = _normalized_alias_key(row.get("item_abbreviation"))
+    return bool(abbr and abbr in allowed)
+
+
+def _resolve_row_canonical_code(panel: str, row: Mapping[str, Any], *, allow_alias_code_lookup: bool = False) -> str:
+    """优先使用标准 AAxxx 编码；非标准编码仅在同组名称/缩写唯一命中规范别名时映射。"""
+    required = BLOOD_ITEMS if panel == "blood" else URINE_ITEMS
+    raw_code = _text(row.get("item_code"))
+    if raw_code in required:
+        return raw_code
+    if not allow_alias_code_lookup:
+        return ""
+    aliases_map = _BLOOD_ITEM_ALIASES if panel == "blood" else _URINE_ITEM_ALIASES
+    candidates: set[str] = set()
+    for field in ("item_name", "lab_item_name", "item_abbreviation"):
+        key = _normalized_alias_key(row.get(field))
+        if not key:
+            continue
+        hits = {
+            code for code, aliases in aliases_map.items()
+            if key in {_normalized_alias_key(a) for a in aliases}
+        }
+        if len(hits) == 1:
+            candidates.update(hits)
+            break
+    return next(iter(candidates)) if len(candidates) == 1 else ""
+
+
+def _master_row_is_explicitly_non_target(row: Mapping[str, Any], panel: str) -> bool:
+    """判断缺明细的 labtest_master 行是否明确属于非目标检验（如生化/凝血/培养或另一常规组合）。
+
+    泛称（如“检验”“常规”“临检”）或空名称绝不判定为非目标，保留 unresolved 保护。
+    """
+    text = " ".join(
+        _text(row.get(field))
+        for field in ("labtest_subject", "lab_type", "test_type", "item_name", "order_name", "labtest_cause")
+        if _text(row.get(field))
+    )
+    if not text:
+        return False
+    target_signal = _BLOOD_SIGNAL if panel == "blood" else _URINE_SIGNAL
+    other_signal = _URINE_SIGNAL if panel == "blood" else _BLOOD_SIGNAL
+    if target_signal.search(text):
+        return False
+    if other_signal.search(text):
+        return True
+    return bool(_EXPLICIT_NON_ROUTINE_LAB_SUBJECT.search(text))
+
+
+def _same_event_metadata_compatible(main: Mapping[str, Any], item: Mapping[str, Any]) -> bool:
+    """确认主表与明细属同一检验事件/标本/就诊坐标，无编号或标本冲突。"""
+    for field in ("institute_id", "patient_id", "visit_id", "report_id", "test_no", "specimen"):
+        m_val = _text(main.get(field))
+        i_val = _text(item.get(field))
+        if m_val and i_val and m_val != i_val:
+            return False
+    return True
+
+
+def _report_times_consistent(main_moment: datetime, item_clock: datetime | None, *, start: datetime, lower: datetime) -> bool:
+    """同检验事件允许主表 report_datetime 与明细 report_time 存在 <=60 秒合理录入秒差。"""
+    if item_clock is None:
+        return False
+    if item_clock < start or item_clock > lower:
+        return False
+    return abs((item_clock - main_moment).total_seconds()) <= _SAME_EVENT_REPORT_TIME_TOLERANCE_SECONDS
 
 
 def _is_active_lab_order(row: Mapping[str, Any]) -> bool:
@@ -378,6 +532,8 @@ def _collect_transcription_plan(
         copy_issue=copy_issue,
         has_invalid_candidate=has_invalid_candidate,
         truncated=truncated,
+        admission_time=start,
+        evaluation_lower=lower,
     )
 
 
@@ -433,12 +589,17 @@ def build_routine_transcription_plan(
 
 
 def build_routine_transcription_prompt(plan: RoutineTranscriptionPlan) -> str:
-    """构造血/尿常规门诊转抄语义抽取提示词。"""
+    """构造血/尿常规门诊转抄与可核验本院住院转抄（H09）语义抽取提示词。"""
     label = "血常规" if plan.panel == "blood" else "尿常规"
     value_req = (
-        "至少一项血常规具体数值结果（如白细胞/WBC、中性粒细胞百分数/NEUT%、淋巴细胞/LYMPH%、红细胞/RBC、血红蛋白/Hb/HGB、血小板/PLT 等具体数值）"
+        "核心血常规项目名及具体数值结果（如白细胞/WBC、中性粒细胞/NEUT%、红细胞/RBC、血红蛋白/Hb/HGB、血小板/PLT 等具体数值）"
         if plan.panel == "blood"
-        else "至少一项尿常规具体数值或定性结果（如尿蛋白/PRO、尿糖/GLU、尿比重/SG、隐血/BLD、白细胞/LEU、酮体/KET、酸碱度/PH 等具体数值或阴性/阳性/+-/Normal）"
+        else "核心尿常规项目名及具体数值或有效定性结果（如尿蛋白/PRO、尿糖/GLU、尿比重/SG、隐血/BLD、白细胞/LEU、酮体/KET、酸碱度/PH 等具体数值或阴性/阳性/+-/Normal）"
+    )
+    deadline_48h = (
+        (plan.admission_time + timedelta(hours=48)).date().isoformat()
+        if plan.admission_time is not None
+        else (plan.admission_date + timedelta(days=2)).isoformat()
     )
     docs_payload = json.dumps(
         [
@@ -454,22 +615,22 @@ def build_routine_transcription_prompt(plan: RoutineTranscriptionPlan) -> str:
         indent=2,
     )
     return (
-        f"你是医院病历质控语义核对助手。请核对以下病历文书，判断是否明确转抄了**本次入院前（门诊或急诊）已完成**的「{label}」（含等价医学名称如血细胞分析/血象/三大常规/尿液分析/尿沉渣/尿干化学等）具体检验结果。\n"
-        f"本次入院日期：{plan.admission_date.isoformat()}\n\n"
-        "判定标准（必须全部满足才可返回 status=\"found\"）：\n"
-        f"1. 必须是本次入院前在门诊或急诊已完成的「{label}」检验结果（检验日期不晚于入院日期 {plan.admission_date.isoformat()}，且原文明确写出具体年-月-日）。\n"
-        f"2. 必须包含{value_req}。\n"
-        "3. 严格排除以下情况（应返回 status=\"not_found\"）：\n"
-        "   - 仅笼统写“正常”“未见异常”“已查”而无具体项目结果值；\n"
+        f"你是医院病历质控语义核对助手。请核对以下病历文书，判断是否明确转抄了可核验的「{label}」具体检验结果（支持以下两类合法转抄之一）：\n"
+        f"本次入院日期：{plan.admission_date.isoformat()}（入院后48小时截止参考日：{deadline_48h}）\n\n"
+        "合法转抄类型（满足以下任一类型的全部条件才可返回 status=\"found\"）：\n"
+        f"A. transcription_kind=\"outpatient\"（门诊/急诊转抄）：本次入院前在门诊或急诊已完成的「{label}」检验结果（检验日期不晚于入院日期 {plan.admission_date.isoformat()}，原文明确写出具体年-月-日），且包含{value_req}。\n"
+        f"B. transcription_kind=\"inpatient\"（可核验本院住院转抄）：明确为本院本次住院期间开展的「{label}」检验结果（非外院/他院），原文明确写出检查日期（介于 {plan.admission_date.isoformat()} 至 {deadline_48h} 之间且不晚于文书书写日期），且包含{value_req}。\n\n"
+        "严格排除以下情况（应返回 status=\"not_found\"）：\n"
+        "   - 仅笼统写“血常规正常”“尿常规未见异常”“三大常规正常”“完善相关检查”“已查”而无核心项目具体结果值；\n"
         "   - 计划/建议/拟查/复查计划/未查/否认；\n"
-        "   - 入院后、住院期间、本次住院、今日/今晨复查的新结果（即使紧跟在“门诊已查正常”后面，也不能借用住院后结果）；\n"
+        "   - 属于外院/他院/既往史结果却冒充本院住院转抄，或无明确检查日期；\n"
         "   - 属于其他检验组合或体液的结果（例如核对尿常规时，绝不能借用血常规白细胞或胸水白细胞）。\n"
-        "4. 若文中提及门诊该检验但信息残缺、时间或归属确实无法判断，返回 status=\"unknown\"。\n"
-        "5. 若返回 status=\"found\"：doc_id 必须为对应文书 ID；report_date 为 YYYY-MM-DD；"
+        "若文中提及该检验但信息残缺、来源/时间或归属确实无法判断，返回 status=\"unknown\"。\n"
+        "若返回 status=\"found\"：doc_id 必须为对应文书 ID；transcription_kind 为 \"outpatient\" 或 \"inpatient\"；report_date 为 YYYY-MM-DD；"
         "evidence_quote 必须是从该文书 text 中原样连续截取的片段（包含检验名与具体结果值）；"
-        "matched_item_count 为该条门诊转抄中明确给出具体结果的目标项目个数（整数）。\n\n"
+        "matched_item_count 为该条转抄中明确给出具体结果的目标项目个数（整数）。\n\n"
         f"候选文书：\n{docs_payload}\n\n"
-        '请只返回严格 JSON：{"status": "found|not_found|unknown", "doc_id": "D1或空", "report_date": "YYYY-MM-DD或空", "evidence_quote": "连续原文摘录或空", "matched_item_count": 0}'
+        '请只返回严格 JSON：{"status": "found|not_found|unknown", "transcription_kind": "outpatient|inpatient|空", "doc_id": "D1或空", "report_date": "YYYY-MM-DD或空", "evidence_quote": "连续原文摘录或空", "matched_item_count": 0}'
     )
 
 
@@ -484,9 +645,17 @@ def routine_transcription_response_format(plan: RoutineTranscriptionPlan) -> dic
             "schema": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["status", "doc_id", "report_date", "evidence_quote", "matched_item_count"],
+                "required": [
+                    "status",
+                    "transcription_kind",
+                    "doc_id",
+                    "report_date",
+                    "evidence_quote",
+                    "matched_item_count",
+                ],
                 "properties": {
                     "status": {"type": "string", "enum": ["found", "not_found", "unknown"]},
+                    "transcription_kind": {"type": "string", "enum": ["", "outpatient", "inpatient"]},
                     "doc_id": {"type": "string", "enum": doc_ids},
                     "report_date": {"type": "string", "maxLength": 20},
                     "evidence_quote": {"type": "string", "maxLength": 400},
@@ -497,23 +666,35 @@ def routine_transcription_response_format(plan: RoutineTranscriptionPlan) -> dic
     }
 
 
+def _quote_has_core_item_name(panel: str, quote: str) -> bool:
+    pattern = _BLOOD_CORE_ITEM_RE if panel == "blood" else _URINE_CORE_ITEM_RE
+    return bool(pattern.search(unicodedata.normalize("NFKC", quote)))
+
+
 def _validate_transcription_payload(
     *,
     plan: RoutineTranscriptionPlan,
     payload: Mapping[str, Any] | None,
     required_count: int,
-) -> tuple[str, RoutineTranscriptionCandidate | None, date | None, int]:
-    """Python 硬边界校验 LLM 门诊转抄输出。
+    has_target_lis_conflict: bool = False,
+) -> tuple[str, RoutineTranscriptionCandidate | None, date | None, int, str]:
+    """Python 硬边界校验 LLM 门诊转抄与可核验本院住院转抄（H09）输出。
 
-    返回 (state, candidate, report_date, matched_count)，其中 state ∈ {"found", "not_found", "unresolved"}。
+    返回 (state, candidate, report_date, matched_count, evidence_kind)，
+    其中 state ∈ {"found", "not_found", "unresolved"}。
     """
     if not isinstance(payload, Mapping):
-        return "unresolved", None, None, 0
+        return "unresolved", None, None, 0, ""
     status = payload.get("status")
     if status == "not_found":
-        return "not_found", None, None, 0
+        return "not_found", None, None, 0, ""
     if status != "found":
-        return "unresolved", None, None, 0
+        return "unresolved", None, None, 0, ""
+
+    raw_kind = payload.get("transcription_kind", "outpatient")
+    kind = raw_kind if isinstance(raw_kind, str) and raw_kind else "outpatient"
+    if kind not in {"outpatient", "inpatient"}:
+        return "unresolved", None, None, 0, ""
 
     doc_id = payload.get("doc_id")
     raw_date = payload.get("report_date")
@@ -526,28 +707,67 @@ def _validate_transcription_payload(
         or type(matched_count) is not int
         or not 1 <= matched_count <= required_count
     ):
-        return "unresolved", None, None, 0
+        return "unresolved", None, None, 0, ""
 
     candidate = next((c for c in plan.candidates if c.slot_id == doc_id), None)
     if candidate is None:
-        return "unresolved", None, None, 0
+        return "unresolved", None, None, 0, ""
 
     try:
         parsed_date = date.fromisoformat(raw_date.strip())
     except ValueError:
-        return "unresolved", None, None, 0
-    if parsed_date > plan.admission_date:
-        return "unresolved", None, None, 0
+        return "unresolved", None, None, 0, ""
     if not _doc_contains_calendar_date(candidate.raw_body, parsed_date):
-        return "unresolved", None, None, 0
+        return "unresolved", None, None, 0, ""
 
     norm_quote = _normalize_for_match(quote)
     if not norm_quote or norm_quote not in _normalize_for_match(candidate.raw_body):
-        return "unresolved", None, None, 0
+        return "unresolved", None, None, 0, ""
+    if _VAGUE_TRANSCRIPTION_ONLY.fullmatch(quote.strip()) or _PLANNED_OR_NEGATED_TRANSCRIPTION.search(quote):
+        return "unresolved", None, None, 0, ""
     if not _quote_has_concrete_value(plan.panel, quote):
-        return "unresolved", None, None, 0
+        return "unresolved", None, None, 0, ""
 
-    return "found", candidate, parsed_date, matched_count
+    if kind == "outpatient":
+        if parsed_date > plan.admission_date:
+            return "unresolved", None, None, 0, ""
+        return "found", candidate, parsed_date, matched_count, "outpatient_transcription"
+
+    # H09 可核验本院住院转抄硬边界：明确本院来源、明确检查日期、核心项目及具体值、满足 48h 时限、无冲突
+    if has_target_lis_conflict:
+        return "unresolved", None, None, 0, ""
+    if not _quote_has_core_item_name(plan.panel, quote):
+        return "unresolved", None, None, 0, ""
+    # 拒绝任何外院/他院/门诊/急诊来源混充本院住院转抄
+    if _EXTERNAL_HOSPITAL_SOURCE.search(quote):
+        return "unresolved", None, None, 0, ""
+    # 定位引文所在段落，确认明确本院住院来源且无外院冲突
+    norm_body = unicodedata.normalize("NFKC", candidate.raw_body)
+    paragraphs = [p.strip() for p in re.split(r"[\r\n]+", norm_body) if p.strip()]
+    matched_para = next(
+        (p for p in paragraphs if norm_quote in _normalize_for_match(p)),
+        norm_body,
+    )
+    if _EXTERNAL_HOSPITAL_SOURCE.search(matched_para) and not _INPATIENT_HOSPITAL_SOURCE.search(quote):
+        return "unresolved", None, None, 0, ""
+    if not (_INPATIENT_HOSPITAL_SOURCE.search(quote) or _INPATIENT_HOSPITAL_SOURCE.search(matched_para)):
+        return "unresolved", None, None, 0, ""
+
+    # 满足 48h 时限：检查日期须在 [admission_date, (admission_time + 48h).date()] 内，
+    # 且不晚于文书书写日与冻结评价终点
+    deadline_48h_date = (
+        (plan.admission_time + timedelta(hours=48)).date()
+        if plan.admission_time is not None
+        else plan.admission_date + timedelta(days=2)
+    )
+    if parsed_date < plan.admission_date or parsed_date > deadline_48h_date:
+        return "unresolved", None, None, 0, ""
+    if parsed_date > candidate.doc_clock.date():
+        return "unresolved", None, None, 0, ""
+    if plan.evaluation_lower is not None and parsed_date > plan.evaluation_lower.date():
+        return "unresolved", None, None, 0, ""
+
+    return "found", candidate, parsed_date, matched_count, "inpatient_transcription"
 
 
 def evaluate_routine_lab_presence(
@@ -645,11 +865,12 @@ def evaluate_routine_lab_presence(
     masters: dict[str, list[tuple[str, Mapping[str, Any]]]] = {}
     items: dict[str, list[tuple[str, Mapping[str, Any]]]] = {}
     unresolved = False
+    target_lis_conflict = False
     for ref, row in sources.get("labtest_master", ()):
         key = _text(row.get("test_id"))
         if key:
             masters.setdefault(key, []).append((ref, row))
-        else:
+        elif not _master_row_is_explicitly_non_target(row, panel):
             unresolved = True
     for ref, row in sources.get(ITEM_SOURCE, ()):
         key = _text(row.get("test_id"))
@@ -661,34 +882,43 @@ def evaluate_routine_lab_presence(
     for key, main_rows in masters.items():
         report_rows = items.get(key, [])
         if not report_rows:
-            unresolved = True
+            # H07-2 Bug ①：明确属于非目标检验的主表缺明细不再污染 unresolved
+            if any(not _master_row_is_explicitly_non_target(row, panel) for _, row in main_rows):
+                unresolved = True
             continue
-        matched = {
-            _text(row.get("item_code")) for _, row in report_rows
-        } & required.keys()
+        master_non_target = all(_master_row_is_explicitly_non_target(row, panel) for _, row in main_rows)
+        resolved_pairs = [
+            (ref, row, _resolve_row_canonical_code(panel, row, allow_alias_code_lookup=not master_non_target))
+            for ref, row in report_rows
+        ]
+        matched = {code for _, _, code in resolved_pairs if code in required}
         if not matched:
             continue
         if len(main_rows) != 1:
             unresolved = True
+            target_lis_conflict = True
             continue
         main_ref, main = main_rows[0]
         if _pending(main):
             unresolved = True
+            target_lis_conflict = True
             continue
         moment = parse_authoritative_datetime(main.get("report_datetime"))
         if moment is None:
             unresolved = True
+            target_lis_conflict = True
             continue
         if moment > upper:
             continue
         if moment < start or moment > lower or matched != required.keys():
             unresolved = True
+            target_lis_conflict = True
             continue
         by_code = {
             code: [
                 (ref, row)
-                for ref, row in report_rows
-                if _text(row.get("item_code")) == code
+                for ref, row, resolved_code in resolved_pairs
+                if resolved_code == code
             ]
             for code in required
         }
@@ -700,11 +930,11 @@ def evaluate_routine_lab_presence(
                     row.get("report_time") or row.get("report_datetime")
                 )
                 if (
-                    _item_name(row.get("item_name") or row.get("lab_item_name"))
-                    != required[code]
+                    not _same_event_metadata_compatible(main, row)
+                    or not _item_matches_canonical(panel, code, row)
                     or not _has_result(panel, row.get("result"))
                     or _pending(row)
-                    or clock != moment
+                    or not _report_times_consistent(moment, clock, start=start, lower=lower)
                 ):
                     good = False
                     break
@@ -713,10 +943,12 @@ def evaluate_routine_lab_presence(
                 good = False
         if not good:
             unresolved = True
+            target_lis_conflict = True
             continue
         refs = tuple(dict.fromkeys((main_ref, *(ref for ref, _ in report_rows))))
         if len(refs) > 128:
             unresolved = True
+            target_lis_conflict = True
             continue
         candidates.append((moment, key, refs))
     if candidates:
@@ -733,8 +965,17 @@ def evaluate_routine_lab_presence(
             },
             refs,
         )
-    if any(key not in masters for key in items):
+    if any(
+        key not in masters
+        and any(
+            not _text(row.get("item_code"))
+            or _resolve_row_canonical_code(panel, row, allow_alias_code_lookup=True) in required
+            for _, row in rows
+        )
+        for key, rows in items.items()
+    ):
         unresolved = True
+        target_lis_conflict = True
 
     plan = _collect_transcription_plan(
         rule_id=rule_id,
@@ -744,10 +985,11 @@ def evaluate_routine_lab_presence(
         lower=lower,
     )
     if plan.needs_model:
-        state, matched_doc, report_date, count = _validate_transcription_payload(
+        state, matched_doc, report_date, count, evidence_kind = _validate_transcription_payload(
             plan=plan,
             payload=transcription_payload,
             required_count=len(required),
+            has_target_lis_conflict=target_lis_conflict,
         )
         if state == "found" and matched_doc is not None and report_date is not None:
             return RoutineLabOutcome(
@@ -755,7 +997,7 @@ def evaluate_routine_lab_presence(
                 "requirement_satisfied",
                 {
                     **facts,
-                    "evidence_kind": "outpatient_transcription",
+                    "evidence_kind": evidence_kind,
                     "report_date": report_date.isoformat(),
                     "matched_item_count": count,
                 },
@@ -818,7 +1060,7 @@ def safe_routine_lab_facts(rule_id: str, raw: Any) -> dict[str, Any] | None:
         or type(raw.get("minimum_stay_hours")) is not int
         or raw["minimum_stay_hours"] != 48
         or raw.get("evidence_kind")
-        not in {"none", "inpatient_report", "outpatient_transcription"}
+        not in {"none", "inpatient_report", "outpatient_transcription", "inpatient_transcription"}
     ):
         return None
     for key in ("admission_time", "evaluation_time", "report_time"):

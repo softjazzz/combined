@@ -56,7 +56,37 @@ async def test_different_mass_in_other_unit_remains_mismatch():
 
 @pytest.mark.asyncio
 async def test_submit_time_cannot_bind_relative_date():
-    rows = [{"document_id": "synthetic-chemo-course", "record_content": "今日使用奥沙利铂130mg 静滴。",
-             "submit_datetime": "2026-04-26 16:00:00"}]
-    _execution, _reduced, final = await _run(rows)
-    assert final["status"] == "data_gap"
+    # H05 方案 B 口径：record_time/record_datetime 缺失时，同日清洁 submit_datetime
+    # 且药名/剂量/途径完全匹配允许确认合规；异日、补录或跨日后续修订严格保持 data_gap，绝不误判合规或违规。
+    same_day_clean = [{
+        "document_id": "synthetic-chemo-course",
+        "record_content": "今日使用奥沙利铂130mg 静滴。",
+        "submit_datetime": "2026-04-26 16:00:00",
+    }]
+    _execution, _reduced, final_clean = await _run(same_day_clean)
+    assert final_clean["status"] == "compliant"
+
+    different_day_submit = [{
+        "document_id": "synthetic-chemo-course-diff-day",
+        "record_content": "今日使用奥沙利铂130mg 静滴。",
+        "submit_datetime": "2026-04-27 09:00:00",
+    }]
+    _execution, _reduced, final_diff = await _run(different_day_submit)
+    assert final_diff["status"] == "data_gap"
+
+    backfill_marked = [{
+        "document_id": "synthetic-chemo-course-backfill",
+        "record_content": "补记：今日使用奥沙利铂130mg 静滴。",
+        "submit_datetime": "2026-04-26 16:00:00",
+    }]
+    _execution, _reduced, final_backfill = await _run(backfill_marked)
+    assert final_backfill["status"] == "data_gap"
+
+    cross_day_revised = [{
+        "document_id": "synthetic-chemo-course-revised",
+        "record_content": "今日使用奥沙利铂130mg 静滴。",
+        "submit_datetime": "2026-04-26 16:00:00",
+        "last_modified_datetime": "2026-04-27 10:00:00",
+    }]
+    _execution, _reduced, final_revised = await _run(cross_day_revised)
+    assert final_revised["status"] == "data_gap"

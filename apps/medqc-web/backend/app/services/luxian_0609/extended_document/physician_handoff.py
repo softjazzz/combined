@@ -25,6 +25,7 @@ _PHYSICIAN_CHANGE_ORDER_PATTERN = re.compile(
 )
 # shift_time 与 change_time 允许合理临床窗口偏差（不再要求精确秒等）
 _SHIFT_TIME_MATCH_TOLERANCE_SECONDS = 43200  # 12 小时
+MISSING_CHANGE_BASIS_LABEL = "缺少经治医师变更依据"
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,7 @@ class PhysicianHandoffOutcome:
     display_facts: Mapping[str, Any] | None = None
     pending_change_rows: tuple[Mapping[str, Any], ...] = ()
     pending_binding_facts: Mapping[str, Any] | None = None
+    detail_note: str = ""
 
 
 def _document_refs(
@@ -693,6 +695,115 @@ def _physician_change_time(row: Mapping[str, Any]) -> datetime | None:
     )
 
 
+def _missing_change_basis_facts() -> dict[str, Any]:
+    return {
+        "failure_kind": "physician_change_basis_missing",
+        "reason_summary": MISSING_CHANGE_BASIS_LABEL,
+        "detail": (
+            "未发现经治医师变更或正式交接事实，且缺少权威经治医师变更日志，"
+            f"{MISSING_CHANGE_BASIS_LABEL}，暂无法确认本次住院是否发生经治医师变更。"
+        ),
+    }
+
+
+def _derive_formal_handoff_change_events(
+    *,
+    handoff_rows: Sequence[Mapping[str, Any]],
+    handover_rows: Sequence[Mapping[str, Any]],
+    handoff_error: str,
+    handover_error: str,
+    physician_change_error: str,
+) -> tuple[str, tuple[Mapping[str, Any], ...], bool]:
+    """H02 显性交接事实优先：无变更日志/医嘱/病程接管时，识别正式交班/接班文书作为显性交接事件。
+
+    返回 ``(source_key, change_rows, uses_shared_shift_mode)``。
+    """
+    if handoff_error or handover_error or (not handoff_rows and not handover_rows):
+        return "", (), False
+    usable_out, out_issue = usable_documents(handoff_rows)
+    usable_in, in_issue = usable_documents(handover_rows)
+    if out_issue or in_issue or (not usable_out and not usable_in):
+        return "", (), False
+
+    source_key = "handoff_record" if usable_out else "handover_record"
+    # 1. 正式交接班文书显式携带 shift_time：按去重 shift_time 构造正式交接事件（无论变更日志是否可用）。
+    shift_times_all = [
+        _shift_time(row) for row in (*usable_out, *usable_in)
+    ]
+    if any(value is not None for value in shift_times_all) and all(
+        value is not None for value in shift_times_all
+    ):
+        unique_shifts = tuple(sorted({dt for dt in shift_times_all if dt is not None}))
+        if len(unique_shifts) <= 4:
+            change_rows: list[Mapping[str, Any]] = []
+            for shift_dt in unique_shifts:
+                change_rows.append(
+                    {
+                        "change_datetime": shift_dt.isoformat(sep=" "),
+                        "old_physician_name": "__shared_shift__",
+                        "new_physician_name": "__shared_shift__",
+                    }
+                )
+            return source_key, tuple(change_rows), True
+
+    # 2. 变更日志表健康为空（非 source_unavailable）且存在带实质正文或显式交/接班时间的正式单次交接文书：
+    if physician_change_error:
+        return "", (), False
+
+    def _has_formal_detail(row: Mapping[str, Any], clock_field: str) -> bool:
+        return bool(_clean(row.get(clock_field)) or _clean(row.get("record_content")))
+
+    if len(usable_out) == 1 and len(usable_in) == 1:
+        out_row, in_row = usable_out[0], usable_in[0]
+        if _has_formal_detail(out_row, "handoff_time") and _has_formal_detail(in_row, "handover_time"):
+            out_dt = _handoff_record_time(out_row, field="handoff_time")
+            in_dt = _handoff_record_time(in_row, field="handover_time")
+            if out_dt is not None and in_dt is not None and out_dt <= in_dt:
+                return (
+                    "handoff_record",
+                    (
+                        {
+                            "change_datetime": out_dt.isoformat(sep=" "),
+                            "old_physician_name": "__shared_shift__",
+                            "new_physician_name": "__shared_shift__",
+                            "_paired_formal_times": True,
+                        },
+                    ),
+                    True,
+                )
+    if len(usable_out) == 1 and not usable_in and _has_formal_detail(usable_out[0], "handoff_time"):
+        out_dt = _handoff_record_time(usable_out[0], field="handoff_time")
+        if out_dt is not None:
+            return (
+                "handoff_record",
+                (
+                    {
+                        "change_datetime": out_dt.isoformat(sep=" "),
+                        "old_physician_name": "__shared_shift__",
+                        "new_physician_name": "__shared_shift__",
+                        "_paired_formal_times": True,
+                    },
+                ),
+                True,
+            )
+    if len(usable_in) == 1 and not usable_out and _has_formal_detail(usable_in[0], "handover_time"):
+        in_dt = _handoff_record_time(usable_in[0], field="handover_time")
+        if in_dt is not None:
+            return (
+                "handover_record",
+                (
+                    {
+                        "change_datetime": in_dt.isoformat(sep=" "),
+                        "old_physician_name": "__shared_shift__",
+                        "new_physician_name": "__shared_shift__",
+                        "_paired_formal_times": True,
+                    },
+                ),
+                True,
+            )
+    return "", (), False
+
+
 def evaluate_physician_handoff(
     *,
     physician_change_rows: Sequence[Mapping[str, Any]],
@@ -715,12 +826,13 @@ def evaluate_physician_handoff(
 ) -> PhysicianHandoffOutcome:
     """逐次核对经治医师变更前交班与变更后24小时内接班记录。
 
-    严格遵守 U1 口径：
-    1. 彻底废除凭病程签名不同自动触发经治医师变更；
-    2. 仅依据权威 physician_change_event、明确经治变更医嘱或经 LLM 原文核验的显性接管/交接事件；
-    3. 未发现变更线索不等于证明未发生变更：缺少权威变更来源覆盖证明时返回 data_gap（明确说明无法确认经治医师变更），
-       严禁盲目判 not_applicable；
-    4. 自动模式下改为覆盖感知：已证实明确超时或交接来源覆盖已证完整时放行 non_compliant。
+    严格遵守 H02 / U1 口径（显性交接事实优先评价方案）：
+    1. 彻底废除凭病程签名一致或不同自动推断经治医师是否变更；
+    2. 认可可信变更记录（physician_change_event）、明确经治变更医嘱、正式交接班文书、
+       以及经 LLM 原文核验的日常病程/上级查房显性交接或接管事件；
+    3. 既无明确变更事实又缺少权威变更日志无法确认未变更时，保留 S04（data_gap）并在
+       detail_note / display_facts 中明确标注“缺少经治医师变更依据”（不计医生缺陷）；
+    4. 自动模式下覆盖感知：已证实明确超时或交接来源覆盖已证完整时放行 non_compliant。
     """
 
     explicit_change_orders = tuple(
@@ -730,20 +842,35 @@ def evaluate_physician_handoff(
     )
     change_source_key = "physician_change_event"
     effective_change_rows: Sequence[Mapping[str, Any]] = physician_change_rows
+    formal_doc_shared_shift = False
     if not effective_change_rows and explicit_change_orders:
         change_source_key = "inpat_nondrug_order"
         effective_change_rows = explicit_change_orders
     if not effective_change_rows and llm_takeover_events:
         change_source_key = "daily_course_record"
         effective_change_rows = tuple(llm_takeover_events)
+    if not effective_change_rows:
+        formal_src, formal_rows, formal_doc_shared_shift = _derive_formal_handoff_change_events(
+            handoff_rows=handoff_rows,
+            handover_rows=handover_rows,
+            handoff_error=handoff_error,
+            handover_error=handover_error,
+            physician_change_error=physician_change_error,
+        )
+        if formal_rows:
+            change_source_key = formal_src
+            effective_change_rows = formal_rows
 
     if not effective_change_rows:
         # 权威经治医师变更事件表已证实完整且无变更时，方可判定 not_applicable；
-        # 否则（尤其现场缺 physician_change_event 或未证实覆盖时），无变更线索 != 证明未变更，
-        # 清晰返回 data_gap（applicability_source_gap）以说明“无法确认经治医师变更”。
+        # 否则（既无明确变更事实又缺少权威变更日志无法确认未变更），保留 S04 并明确标注“缺少经治医师变更依据”。
         if physician_change_error:
             return PhysicianHandoffOutcome(
-                "data_gap", physician_change_error, "physician_change_event"
+                "data_gap",
+                physician_change_error,
+                "physician_change_event",
+                _missing_change_basis_facts(),
+                detail_note=MISSING_CHANGE_BASIS_LABEL,
             )
         if not material_review_active() and not nondrug_order_error:
             return PhysicianHandoffOutcome(
@@ -761,7 +888,8 @@ def evaluate_physician_handoff(
             "data_gap",
             nondrug_order_error or "applicability_source_gap",
             "physician_change_event",
-            None,
+            _missing_change_basis_facts(),
+            detail_note=MISSING_CHANGE_BASIS_LABEL,
         )
     source_error = handoff_error or handover_error
     if source_error:
@@ -923,6 +1051,22 @@ def evaluate_physician_handoff(
             )
         return PhysicianHandoffOutcome(final_state, reason_code, change_source_key, facts)
 
+    if change_source_key in {"handoff_record", "handover_record"} and formal_doc_shared_shift:
+        paired_mode = any(row.get("_paired_formal_times") for row in effective_change_rows)
+        if paired_mode:
+            change_iso = change_times[0].isoformat(sep=" ")
+            normalized_out = tuple({**row, "shift_time": change_iso} for row in handoff_rows)
+            normalized_in = tuple({**row, "shift_time": change_iso} for row in handover_rows)
+            return window_outcome(*_evaluate_explicit_order_events(
+                change_times=change_times,
+                handoff_rows=normalized_out,
+                handover_rows=normalized_in,
+            ))
+        return window_outcome(*_evaluate_explicit_order_events(
+            change_times=change_times,
+            handoff_rows=handoff_rows,
+            handover_rows=handover_rows,
+        ))
     if change_source_key == "inpat_nondrug_order":
         return window_outcome(*_evaluate_explicit_order_events(
             change_times=change_times,

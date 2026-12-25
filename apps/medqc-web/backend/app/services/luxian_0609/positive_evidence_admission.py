@@ -60,6 +60,29 @@ _NON_OCCURRED_STATUS_EXACT = re.compile(
 _NON_OCCURRED_STATUS_SUBSTRING = re.compile(
     r"(?:作废|撤销|撤回|取消|删除|退回|拒收|无效|废稿|草稿|未执行|未实施|未进行|待执行|待报|待回报|未出具|尚未出具)",
 )
+# 显性“未作废/未撤销/未取消/未删除”等否定无效态不得被子串正则误判为已作废/已撤销（与 #253 状态分类器口径一致）；
+# 同时绝不借此单独证明已执行或已审核。
+_EXPLICIT_NOT_INVALID_STATUS_EXACT = frozenset(
+    {
+        "未作废",
+        "非作废",
+        "未被作废",
+        "未撤销",
+        "未被撤销",
+        "未取消",
+        "未被取消",
+        "未删除",
+        "未被删除",
+        "not_void",
+        "not void",
+        "not_cancelled",
+        "not cancelled",
+        "not_canceled",
+        "not canceled",
+        "not_deleted",
+        "not deleted",
+    }
+)
 # 文书流转状态不适用于医嘱、报告结果或住院登记的业务状态列。
 _DOCUMENT_WORKFLOW_ISSUE = re.compile(
     r"暂存|待审|待签|待确认|错误|废除|void|cancel|delete|draft|pending|invalid|reject",
@@ -110,6 +133,8 @@ def row_has_non_occurred_status(row: Mapping[str, Any]) -> bool:
     for field in _STATUS_FIELDS:
         raw = str(row.get(field) or "").strip()
         if not raw:
+            continue
+        if raw.lower() in _EXPLICIT_NOT_INVALID_STATUS_EXACT:
             continue
         if field in {"document_status", "documentstatus"} and _DOCUMENT_WORKFLOW_ISSUE.search(raw):
             return True

@@ -11,7 +11,9 @@ from ..basic_timeliness_facts import (
     AdmissionAnchorState,
     CourseRoundRole,
     classify_course_round_role,
+    detect_batch_submit_round_row_ids,
     extract_admission_anchor,
+    parse_authoritative_date as _typed_course_date,
     parse_authoritative_datetime as _typed_course_time,
     resolve_ward_round_time,
 )
@@ -209,6 +211,76 @@ def _evaluation_horizon_date(value: Any) -> date | None:
         return date.fromisoformat(text)
     except ValueError:
         return None
+
+
+def _supplement_same_day_discharge_horizon_time(
+    *,
+    materials: Luxian0609EvidenceMaterialStore,
+    admission_time: datetime,
+    horizon_date: date,
+    horizon_row: Mapping[str, Any],
+) -> datetime | None:
+    """H05：当评价终点仅有同日出院日期时，尝试从 discharge_record.discharge_time 无冲突补齐精确时刻。"""
+    basis = str(horizon_row.get("basis") or "").strip()
+    if basis not in {"", "discharge_date", "evaluation_as_of"}:
+        return None
+    discharge_rows: tuple[Mapping[str, Any], ...] = ()
+    if materials.has_source("discharge_record"):
+        try:
+            discharge_rows = tuple(materials.rows("discharge_record"))
+        except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable):
+            return None
+    else:
+        from ... import case_material_snapshot as case_material
+
+        current_state = case_material.current()
+        if isinstance(current_state, Mapping):
+            auto_sources = (current_state.get("automatic_material") or {}).get("sources") or {}
+            dis_scope = (
+                auto_sources.get("discharge_record")
+                if isinstance(auto_sources, Mapping)
+                else None
+            )
+            if isinstance(dis_scope, Mapping) and str(dis_scope.get("status") or "").strip().lower() in {
+                "table_missing",
+                "columns_missing",
+                "unavailable",
+                "truncated",
+                "error",
+                "query_error",
+            }:
+                return None
+            raw_rows = (current_state.get("tables") or {}).get("discharge_record")
+            if isinstance(raw_rows, (list, tuple)):
+                discharge_rows = tuple(r for r in raw_rows if isinstance(r, Mapping))
+    if not discharge_rows:
+        return None
+    valid_rows, issue = usable_documents(discharge_rows)
+    if issue or not valid_rows:
+        return None
+    exact_times: set[datetime] = set()
+    for row in valid_rows:
+        for date_field in ("discharge_date",):
+            raw_d = row.get(date_field)
+            if raw_d is not None and str(raw_d).strip():
+                parsed_d = _typed_course_date(raw_d)
+                if parsed_d is None:
+                    parsed_dt = _typed_course_time(raw_d)
+                    parsed_d = parsed_dt.date() if parsed_dt is not None else None
+                if parsed_d is not None and parsed_d != horizon_date:
+                    return None
+        for time_field in ("discharge_time", "discharge_datetime"):
+            raw_t = row.get(time_field)
+            if raw_t is not None and str(raw_t).strip():
+                parsed_t = _typed_course_time(raw_t)
+                if parsed_t is not None:
+                    exact_times.add(parsed_t)
+    if len(exact_times) != 1:
+        return None
+    candidate = next(iter(exact_times))
+    if candidate.date() != horizon_date or candidate < admission_time:
+        return None
+    return candidate
 
 
 def evaluate_rule_007_legacy(
@@ -688,6 +760,15 @@ def evaluate_rule_007_typed(
             refs=refs,
             confidence=None,
         )
+    if horizon_time is None and horizon_date is not None:
+        supplemented = _supplement_same_day_discharge_horizon_time(
+            materials=materials,
+            admission_time=admission_time,
+            horizon_date=horizon_date,
+            horizon_row=horizon_rows[0],
+        )
+        if supplemented is not None:
+            horizon_time = supplemented
 
     record_refs_by_time: dict[datetime, set[str]] = {}
     missing_time_refs: set[str] = set()
@@ -695,6 +776,8 @@ def evaluate_rule_007_typed(
     missing_time_count = 0
     substantive_record_without_time = False
     has_submit_only_round_time = False
+    candidate_round_entries: list[tuple[Mapping[str, Any], str | None, Any]] = []
+    submit_fallback_entries: list[tuple[int, datetime]] = []
     for source_key in RULE_007_RECORD_SOURCES:
         observation = observations[source_key]
         assert observation is not None
@@ -766,31 +849,35 @@ def evaluate_rule_007_typed(
                 # 存在无正文查房行：已设置 any_round=True 阻断短住院误判 NA，但不计入有效合规时间点。
                 continue
             time_res = resolve_ward_round_time(row)
-            if time_res.conflict:
-                document_ref = document_refs_by_row.get(id(row))
-                if document_ref:
-                    refs.add(document_ref)
-                return decision(
-                    applicability=ApplicabilityState.APPLICABLE,
-                    evidence_state=EvidenceState.DATA_GAP,
-                    qc_direction=QcDirection.UNKNOWN,
-                    reason_code="authoritative_time_conflict",
-                    refs=refs,
-                    confidence=None,
-                )
-            parsed = time_res.event_time
-            if parsed is not None:
-                if time_res.is_submit_fallback:
-                    has_submit_only_round_time = True
-                document_ref = document_refs_by_row.get(id(row))
-                if document_ref:
-                    record_refs_by_time.setdefault(parsed, set()).add(document_ref)
-            elif row_text(row):
-                substantive_record_without_time = True
-                missing_time_count += 1
-                document_ref = document_refs_by_row.get(id(row))
-                if document_ref:
-                    missing_time_refs.add(document_ref)
+            document_ref = document_refs_by_row.get(id(row))
+            if time_res.is_submit_fallback and time_res.time_basis == "submit" and time_res.event_time is not None:
+                submit_fallback_entries.append((id(row), time_res.event_time))
+            candidate_round_entries.append((row, document_ref, time_res))
+
+    batch_submit_row_ids = detect_batch_submit_round_row_ids(submit_fallback_entries)
+    for row, document_ref, time_res in candidate_round_entries:
+        if time_res.conflict:
+            if document_ref:
+                refs.add(document_ref)
+            return decision(
+                applicability=ApplicabilityState.APPLICABLE,
+                evidence_state=EvidenceState.DATA_GAP,
+                qc_direction=QcDirection.UNKNOWN,
+                reason_code="authoritative_time_conflict",
+                refs=refs,
+                confidence=None,
+            )
+        parsed = None if id(row) in batch_submit_row_ids else time_res.event_time
+        if parsed is not None:
+            if time_res.is_submit_fallback:
+                has_submit_only_round_time = True
+            if document_ref:
+                record_refs_by_time.setdefault(parsed, set()).add(document_ref)
+        elif row_text(row):
+            substantive_record_without_time = True
+            missing_time_count += 1
+            if document_ref:
+                missing_time_refs.add(document_ref)
 
     bounded_record_refs_by_time = {
         record_time: document_refs
@@ -957,12 +1044,18 @@ def evaluate_rule_007_typed(
         )
     )
     tail_start = exact_boundary_times[-1]
+    tail_within_72h_to_day_end = False
+    tail_time_ambiguous = False
     if horizon_time is not None:
         interval_over_72h = interval_over_72h or horizon_time - tail_start > _MAX_INTERVAL
     else:
         assert horizon_date is not None
         deadline_date = (tail_start + _MAX_INTERVAL).date()
-        tail_time_ambiguous = horizon_date == deadline_date
+        horizon_end_of_day = datetime.combine(
+            horizon_date, datetime.max.time().replace(microsecond=0)
+        )
+        tail_within_72h_to_day_end = (horizon_end_of_day - tail_start) <= _MAX_INTERVAL
+        tail_time_ambiguous = (horizon_date == deadline_date) and not tail_within_72h_to_day_end
         if not same_day_horizon_candidate:
             interval_over_72h = interval_over_72h or horizon_date > deadline_date
     if not ordered_times and horizon_time is None:
@@ -1010,7 +1103,10 @@ def evaluate_rule_007_typed(
         )
     if (
         horizon_time is None
-        and (tail_time_ambiguous or same_day_horizon_candidate)
+        and (
+            tail_time_ambiguous
+            or (same_day_horizon_candidate and not tail_within_72h_to_day_end)
+        )
         and not interval_over_72h
     ):
         return decision(
@@ -1154,31 +1250,52 @@ def rule_007_customer_display_facts(
             )
         ):
             return None
+        if horizon_time is None and horizon_date is not None:
+            supplemented = _supplement_same_day_discharge_horizon_time(
+                materials=materials,
+                admission_time=admission_time,
+                horizon_date=horizon_date,
+                horizon_row=horizon_rows[0],
+            )
+            if supplemented is not None:
+                horizon_time = supplemented
         same_day_horizon_candidate = False
+        display_candidates: list[tuple[str, Mapping[str, Any], Any]] = []
+        display_submit_entries: list[tuple[int, datetime]] = []
         for source_key in RULE_007_RECORD_SOURCES:
             for row in materials.rows(source_key):
                 if not _is_round_record(row, source_key=source_key):
                     continue
-                record_time = _typed_course_time(
-                    authoritative_document_time_value(row)
-                )
-                if record_time is None and row_text(row):
-                    missing_time_count += 1
-                if record_time is None or record_time < admission_time:
-                    continue
-                if horizon_time is not None and record_time <= horizon_time:
+                time_res = resolve_ward_round_time(row)
+                if (
+                    time_res.is_submit_fallback
+                    and time_res.time_basis == "submit"
+                    and time_res.event_time is not None
+                ):
+                    display_submit_entries.append((id(row), time_res.event_time))
+                display_candidates.append((source_key, row, time_res))
+        display_batch_ids = detect_batch_submit_round_row_ids(display_submit_entries)
+        for source_key, row, time_res in display_candidates:
+            record_time = (
+                None if id(row) in display_batch_ids else time_res.event_time
+            )
+            if record_time is None and row_text(row):
+                missing_time_count += 1
+            if record_time is None or record_time < admission_time:
+                continue
+            if horizon_time is not None and record_time <= horizon_time:
+                document_id = str(
+                    row.get("document_id") or row.get("id") or ""
+                ).strip()
+                record_points.append((record_time, source_key, document_id))
+            elif horizon_time is None and horizon_date is not None:
+                if record_time.date() < horizon_date:
                     document_id = str(
                         row.get("document_id") or row.get("id") or ""
                     ).strip()
                     record_points.append((record_time, source_key, document_id))
-                elif horizon_time is None and horizon_date is not None:
-                    if record_time.date() < horizon_date:
-                        document_id = str(
-                            row.get("document_id") or row.get("id") or ""
-                        ).strip()
-                        record_points.append((record_time, source_key, document_id))
-                    elif record_time.date() == horizon_date:
-                        same_day_horizon_candidate = True
+                elif record_time.date() == horizon_date:
+                    same_day_horizon_candidate = True
     except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable):
         return None
     if decision.qc_direction is QcDirection.DEFECT and decision.reason_code == "threshold_exceeded":

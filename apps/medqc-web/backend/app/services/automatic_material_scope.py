@@ -377,12 +377,19 @@ def _material_source_reason(decision, observed, gap, observations, materials, so
     from .material_review import (
         pathology_sampling_candidates_read,
         sample_course_candidates_read,
+        single_document_content_defect_evaluable,
         source_coverage_proven,
         window_course_records_minimally_sufficient,
     )
 
     if decision.qc_direction is QcDirection.DEFECT:
         if decision.positive_document_refs:
+            return None
+        if (
+            decision.reason_code in _ABSENCE_REASONS
+            and decision.fact_refs
+            and single_document_content_defect_evaluable(decision.rule_id, materials)
+        ):
             return None
         target_keys = _table_scope_keys(source_keys)
         if decision.reason_code == "required_document_missing":
@@ -547,6 +554,24 @@ def _guard_not_applicable_decision(decision, *, snapshot, materials, source_keys
     ):
         return decision
 
+    if (
+        decision.rule_id in {"LX0609-06-03-02", "LX0609-06-03-03", "LX0609-06-03-04"}
+        and decision.reason_code == "trigger_absent_complete"
+        and source_keys
+        and len(selected) == len(source_keys)
+        and not any(item.query_state is QueryStatus.ERROR for item in selected)
+        and not any(item.completeness is SourceCompleteness.TRUNCATED for item in selected)
+        and not any(
+            item.query_state is QueryStatus.UNAVAILABLE
+            or item.completeness is not SourceCompleteness.COMPLETE
+            for item in selected
+        )
+        and bool(set(decision.fact_refs) & set(snapshot.document_refs))
+    ):
+        from .luxian_0609.culture_trigger_absence import is_verified_culture_absence
+        if is_verified_culture_absence(snapshot=snapshot, materials=materials):
+            return decision
+
     reason = (
         "source_query_error" if any(item.query_state is QueryStatus.ERROR for item in selected)
         else "source_readiness_unproven" if not source_keys or len(selected) != len(source_keys)
@@ -639,6 +664,20 @@ def _guard_not_applicable_decision(decision, *, snapshot, materials, source_keys
             and is_verified_non_local_anesthesia_absent(snapshot, materials)
         ):
             return decision
+        if (
+            decision.rule_id == "LX0609-03-01-05"
+            and decision.reason_code == "trigger_absent_complete"
+        ):
+            try:
+                from .luxian_0609.consultation_disposition_record import (
+                    is_verified_consultation_absence,
+                )
+            except ImportError:
+                is_verified_consultation_absence = None
+            if is_verified_consultation_absence is not None and is_verified_consultation_absence(
+                snapshot=snapshot, materials=materials,
+            ):
+                return decision
         reason = "source_empty" if all(item.query_state is QueryStatus.EMPTY for item in selected) else "source_readiness_unproven"
     elif reason is None and decision.rule_id not in EVENT_LEDGER_RULES and any(
         (scope := bound_scope(key, materials)) is not None

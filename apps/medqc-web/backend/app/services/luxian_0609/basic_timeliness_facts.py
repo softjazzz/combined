@@ -76,10 +76,40 @@ _STAFF_IDENTITY_FIELDS = (
     "author_id",
     "author_name",
     "physician_sign",
+    "attending_physician_sign",
+    "senior_physician_sign",
     "round_physician",
     "submitter_id",
     "submitter",
 )
+_SIGN_PLACEHOLDERS = frozenset({"", "-", "--", "无", "未知", "不详", "null", "none", "n/a"})
+_BACKFILL_CUE_RE = re.compile(
+    r"(?:补录|补记|补写)(?:查房|病程|记录|昨日|前日|当日|上级)?|"
+    r"(?:^|[\r\n])\s*(?:补录|补记|补写)\s*[:：]?"
+)
+_CROSS_DAY_RELATIVE_CUE_RE = re.compile(r"(?:昨日|前日|昨天|前天)(?:上级|主治|主任|副主任)?(?:查房|病程)")
+_BODY_EXPLICIT_DATE_ONLY_PATTERN = re.compile(
+    r"(?:(?:查房日期|查房时间|记录日期|记录时间)\s*[:：]\s*"
+    r"(?P<labeled>\d{4}\s*[-/.年]\s*\d{1,2}\s*[-/.月]\s*\d{1,2}(?:\s*日)?)"
+    r"|(?:^|[\r\n])\s*(?P<leading>\d{4}\s*[-/.年]\s*\d{1,2}\s*[-/.月]\s*\d{1,2}(?:\s*日)?)"
+    r"(?=\s*(?:[\u4e00-\u9fff]|查房|病程|患者|今|术|主任|副主任|主治|上级)))"
+)
+_SUBMIT_CROSS_DAY_REFERENCE_FIELDS = (
+    "record_date",
+    "round_date",
+    "create_datetime",
+    "created_at",
+    "physician_sign_datetime",
+    "seniorphy_sign_datetime",
+)
+_BACKFILL_BOOL_FIELDS = (
+    "is_backfilled",
+    "is_retroactive",
+    "is_supplemental_entry",
+)
+_BATCH_SUBMIT_PAIR_MAX_SECONDS = 600
+_BATCH_SUBMIT_CLUSTER_WINDOW_SECONDS = 1800
+_BATCH_SUBMIT_CLUSTER_MIN_COUNT = 3
 _SENIOR_TITLE_TOKEN_RE = r"(?:副主任医师|主任医师|副主任医生|主任医生|副教授|教授|科主任|副高级?|正高级?|高级职称)"
 _ATTENDING_TITLE_TOKEN_RE = r"(?:主治医师|主治医生|代主治医师|中级职称)"
 _PLANNED_OR_NEGATED_ROUND_PREFIX_RE = re.compile(
@@ -635,11 +665,119 @@ def parse_explicit_body_round_times(row: Mapping[str, Any]) -> set[datetime]:
     return parsed
 
 
-def resolve_ward_round_time(row: Mapping[str, Any]) -> WardRoundTimeResolution:
-    """查房专用时间解析器（#07 B）：权威查房时间 -> 正文明确查房时间 -> 期内 submit_datetime 辅助。
+def _non_placeholder_sign(value: Any) -> str:
+    text = str(value or "").strip()
+    return "" if text.lower() in _SIGN_PLACEHOLDERS else text
 
-    注意：当 time_basis == 'submit'（is_submit_fallback=True）时，调用方只能将其用于期内合规辅助，
-    绝不得在 submit_datetime > deadline 时据此判定查房超时违规。
+
+def _parse_cn_or_iso_date(raw_value: str) -> date | None:
+    normalized = (
+        raw_value.replace("年", "-")
+        .replace("月", "-")
+        .replace("日", "")
+        .replace("/", "-")
+        .replace(".", "-")
+    )
+    normalized = re.sub(r"\s*-\s*", "-", normalized).strip()
+    parts = normalized.split("-")
+    if len(parts) != 3:
+        return None
+    try:
+        return date(int(parts[0]), int(parts[1]), int(parts[2]))
+    except ValueError:
+        return None
+
+
+def _parse_reference_date(value: Any) -> date | None:
+    parsed_dt = parse_authoritative_datetime(value)
+    if parsed_dt is not None:
+        return parsed_dt.date()
+    return parse_authoritative_date(value)
+
+
+def _body_explicit_dates(row: Mapping[str, Any]) -> set[date]:
+    body = str(row.get("record_content") or row.get("content") or "")
+    if not body.strip():
+        return set()
+    dates: set[date] = set()
+    for match in _BODY_EXPLICIT_DATE_ONLY_PATTERN.finditer(body):
+        raw_val = match.group("labeled") or match.group("leading")
+        if not raw_val:
+            continue
+        parsed = _parse_cn_or_iso_date(raw_val)
+        if parsed is not None:
+            dates.add(parsed)
+    return dates
+
+
+def ward_round_submit_time_issue(
+    row: Mapping[str, Any],
+    *,
+    submit_dt: datetime,
+    ignore_fields: Sequence[str] = (),
+) -> str:
+    """H05 查房提交时间辅助防护：严格排除修订覆写、补录、跨日矛盾等不合规提交时间。"""
+    if submit_datetime_revision_risk_issue(row, submit_dt=submit_dt):
+        return "document_completion_time_missing"
+    for field in _BACKFILL_BOOL_FIELDS:
+        if _is_truthy_flag(row.get(field)):
+            return "document_completion_time_missing"
+    title_text = " ".join(
+        str(row.get(field) or "").strip()
+        for field in ("document_title", "title", "document_status", "documentstatus")
+    )
+    body = str(row.get("record_content") or row.get("content") or "")
+    if _BACKFILL_CUE_RE.search(title_text) or _BACKFILL_CUE_RE.search(body):
+        return "document_completion_time_missing"
+    if _CROSS_DAY_RELATIVE_CUE_RE.search(body):
+        return "document_completion_time_missing"
+    ignored = frozenset(ignore_fields)
+    for field in _SUBMIT_CROSS_DAY_REFERENCE_FIELDS:
+        if field in ignored:
+            continue
+        ref_date = _parse_reference_date(row.get(field))
+        if ref_date is not None and ref_date != submit_dt.date():
+            return "document_completion_time_missing"
+    body_dates = _body_explicit_dates(row)
+    if any(body_date != submit_dt.date() for body_date in body_dates):
+        return "document_completion_time_missing"
+    return ""
+
+
+def detect_batch_submit_round_row_ids(
+    submit_fallback_entries: Sequence[tuple[int, datetime]],
+) -> frozenset[int]:
+    """识别同次住院集中批量提交的查房记录（仅对依赖 submit_datetime 辅助的记录生效）。
+
+    若两条及以上依赖 submit_datetime 的不同查房记录提交间隔 <= 10 分钟，或 3 条及以上在 30 分钟内集中提交，
+    均视为集中批量提交，不得以 submit_datetime 作为真实查房时间辅助依据。
+    """
+    if len(submit_fallback_entries) < 2:
+        return frozenset()
+    ordered = sorted(submit_fallback_entries, key=lambda item: (item[1], item[0]))
+    flagged: set[int] = set()
+    for left, right in zip(ordered, ordered[1:]):
+        if (right[1] - left[1]).total_seconds() <= _BATCH_SUBMIT_PAIR_MAX_SECONDS:
+            flagged.add(left[0])
+            flagged.add(right[0])
+    start = 0
+    for end in range(len(ordered)):
+        while (
+            ordered[end][1] - ordered[start][1]
+        ).total_seconds() > _BATCH_SUBMIT_CLUSTER_WINDOW_SECONDS:
+            start += 1
+        if end - start + 1 >= _BATCH_SUBMIT_CLUSTER_MIN_COUNT:
+            for idx in range(start, end + 1):
+                flagged.add(ordered[idx][0])
+    return frozenset(flagged)
+
+
+def resolve_ward_round_time(row: Mapping[str, Any]) -> WardRoundTimeResolution:
+    """查房专用时间解析器（H05 / #07 B）：
+    优先级为：权威业务时间 -> 正文明确查房时间 -> 符合条件的有效 submit_datetime / seniorphy_sign_datetime 辅助。
+
+    注意：当 is_submit_fallback=True 时，调用方只能将其用于确认无批量提交/补录/修订覆盖/跨日矛盾时的
+    辅助评价，绝不得在 submit_datetime > deadline 时据此判定查房超时违规。
     """
     event_raws = [
         row[key]
@@ -665,18 +803,30 @@ def resolve_ward_round_time(row: Mapping[str, Any]) -> WardRoundTimeResolution:
         for key in ("submit_time", "submit_datetime")
         if row.get(key) is not None and str(row[key]).strip()
     ]
-    if not submit_raws:
-        return WardRoundTimeResolution(None, "", conflict=False, is_submit_fallback=False)
-    parsed_submits = {parse_authoritative_datetime(val) for val in submit_raws}
-    if None in parsed_submits:
-        return WardRoundTimeResolution(None, "", conflict=False, is_submit_fallback=False)
-    if len(parsed_submits) > 1:
-        return WardRoundTimeResolution(None, "", conflict=True, is_submit_fallback=False)
-    submit_dt = parsed_submits.pop()
-    assert submit_dt is not None
-    if submit_datetime_revision_risk_issue(row, submit_dt=submit_dt):
-        return WardRoundTimeResolution(None, "", conflict=False, is_submit_fallback=False)
-    return WardRoundTimeResolution(submit_dt, "submit", conflict=False, is_submit_fallback=True)
+    if submit_raws:
+        parsed_submits = {parse_authoritative_datetime(val) for val in submit_raws}
+        if None in parsed_submits:
+            return WardRoundTimeResolution(None, "", conflict=False, is_submit_fallback=False)
+        if len(parsed_submits) > 1:
+            return WardRoundTimeResolution(None, "", conflict=True, is_submit_fallback=False)
+        submit_dt = parsed_submits.pop()
+        assert submit_dt is not None
+        if ward_round_submit_time_issue(row, submit_dt=submit_dt):
+            return WardRoundTimeResolution(None, "", conflict=False, is_submit_fallback=False)
+        return WardRoundTimeResolution(submit_dt, "submit", conflict=False, is_submit_fallback=True)
+
+    senior_sign_dt = parse_authoritative_datetime(row.get("seniorphy_sign_datetime"))
+    if senior_sign_dt is not None:
+        if ward_round_submit_time_issue(
+            row,
+            submit_dt=senior_sign_dt,
+            ignore_fields=("seniorphy_sign_datetime",),
+        ):
+            return WardRoundTimeResolution(None, "", conflict=False, is_submit_fallback=False)
+        return WardRoundTimeResolution(
+            senior_sign_dt, "senior_sign", conflict=False, is_submit_fallback=True
+        )
+    return WardRoundTimeResolution(None, "", conflict=False, is_submit_fallback=False)
 
 
 def _body_pattern_unnegated_match(pattern: re.Pattern[str], body: str) -> bool:
@@ -715,7 +865,14 @@ def classify_course_round_role_detail(
             if key and key in staff_roster and str(staff_roster[key]).strip():
                 roster_titles.append(str(staff_roster[key]).strip())
 
-    header_and_structured = " ".join((*document_titles, *structured_titles, *roster_titles))
+    attending_sign = _non_placeholder_sign(row.get("attending_physician_sign"))
+    senior_sign = _non_placeholder_sign(row.get("senior_physician_sign"))
+    has_senior_sign_dt = parse_authoritative_datetime(row.get("seniorphy_sign_datetime")) is not None
+    has_senior_sign_clue = bool(senior_sign or has_senior_sign_dt)
+
+    header_and_structured = " ".join(
+        (*document_titles, *structured_titles, *roster_titles, attending_sign, senior_sign)
+    )
     if any(marker in header_and_structured for marker in _SENIOR_MARKERS):
         return CourseRoundRoleDetail(
             role=CourseRoundRole.SENIOR,
@@ -736,16 +893,37 @@ def classify_course_round_role_detail(
     if any(marker in header_and_structured for marker in _ATTENDING_MARKERS):
         return CourseRoundRoleDetail(
             role=CourseRoundRole.ATTENDING_OR_ABOVE,
-            is_generic_upper_without_title=False,
-            is_confirmed_attending_only=True,
+            is_generic_upper_without_title=has_senior_sign_clue,
+            is_confirmed_attending_only=not has_senior_sign_clue,
             title_source="structured_or_title",
         )
     if body and _body_pattern_unnegated_match(_EXPLICIT_ATTENDING_ROUND_BODY_PATTERN, body):
         return CourseRoundRoleDetail(
             role=CourseRoundRole.ATTENDING_OR_ABOVE,
-            is_generic_upper_without_title=False,
-            is_confirmed_attending_only=True,
+            is_generic_upper_without_title=has_senior_sign_clue,
+            is_confirmed_attending_only=not has_senior_sign_clue,
             title_source="body",
+        )
+
+    # WP-A 补投影签名线索：
+    # - senior_physician_sign / seniorphy_sign_datetime 非空但无显性副高/主任职称词及 staff_roster 时，
+    #   严禁仅凭医师姓名猜副高/主任职称；仅可作为 02-01-01 主治及以上辅助线索，02-01-02 明确保留数据不足。
+    if has_senior_sign_clue:
+        return CourseRoundRoleDetail(
+            role=CourseRoundRole.ATTENDING_OR_ABOVE,
+            is_generic_upper_without_title=True,
+            is_confirmed_attending_only=False,
+            title_source="senior_physician_sign_without_title",
+        )
+    # - attending_physician_sign 非空可佐证主治查房（02-01-01）；若标题仍为通用上级查房且无副高职称词，
+    #   02-01-02 仍保留缺少查房医师职称依据。
+    if attending_sign:
+        generic_upper = is_generic_upper_physician_round(row, source_key=source_key)
+        return CourseRoundRoleDetail(
+            role=CourseRoundRole.ATTENDING_OR_ABOVE,
+            is_generic_upper_without_title=generic_upper,
+            is_confirmed_attending_only=not generic_upper,
+            title_source="attending_physician_sign",
         )
 
     if any(marker in header_and_structured for marker in _RESIDENT_ONLY_MARKERS):
@@ -842,6 +1020,7 @@ __all__ = [
     "associate_timeliness_event",
     "classify_course_round_role",
     "classify_course_round_role_detail",
+    "detect_batch_submit_round_row_ids",
     "is_generic_upper_physician_round",
     "extract_admission_anchor",
     "extract_document_events",
@@ -855,4 +1034,5 @@ __all__ = [
     "resolve_document_completion_time_scheme_b",
     "resolve_ward_round_time",
     "submit_datetime_revision_risk_issue",
+    "ward_round_submit_time_issue",
 ]

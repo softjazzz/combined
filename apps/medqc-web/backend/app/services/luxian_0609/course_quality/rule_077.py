@@ -159,6 +159,7 @@ _STRUCTURED_DIFFERENTIAL_FIELDS = (
     "differential_diagnoses",
     "differential_diagnosis_content",
 )
+_DIAGNOSIS_DISCUSSION_FIELD = "diagnosis_discussion"
 _DIFF_EMPTY_OR_NEGATION_PLACEHOLDER_RE = re.compile(
     r"^(?:无|暂无|无特殊|无需鉴别|诊断明确(?:[，,、；;。]?无需鉴别)?|略|不详|未见|否认|无鉴别诊断)$"
 )
@@ -279,7 +280,7 @@ def _differential_texts_conflict(structured: str, narrative: str) -> bool:
 
 
 def _structured_differential_text(row: Mapping[str, Any]) -> tuple[str, bool]:
-    """仅读取结构化鉴别诊断字段；多列内容冲突时返回 ('', True) 拒绝静默拼接。"""
+    """读取结构化鉴别诊断字段（含 WP-A 补投影的 diagnosis_discussion）；多列内容冲突时返回 ('', True) 拒绝静默拼接。"""
     values: list[str] = []
     seen_norm: set[str] = set()
     for field_name in _STRUCTURED_DIFFERENTIAL_FIELDS:
@@ -292,7 +293,31 @@ def _structured_differential_text(row: Mapping[str, Any]) -> tuple[str, bool]:
             values.append(raw)
     if len(values) > 1:
         return "", True
-    return (values[0], False) if values else ("", False)
+    dedicated = values[0] if values else ""
+
+    raw_discussion = str(row.get(_DIAGNOSIS_DISCUSSION_FIELD) or "").strip()
+    if not raw_discussion:
+        return (dedicated, False)
+
+    discussion_sections = [
+        text.strip()
+        for label, text in explicit_sections(raw_discussion, additional_headings=("诊治计划",))
+        if label == "鉴别诊断" and text.strip()
+    ]
+    if discussion_sections:
+        unique_disc = {clean_text(t) for t in discussion_sections if clean_text(t)}
+        if len(unique_disc) > 1:
+            return "", True
+        discussion_diff = discussion_sections[0]
+    else:
+        discussion_diff = raw_discussion
+
+    if dedicated:
+        # 当独立鉴别诊断列已存在时，仅在 diagnosis_discussion 含显式「鉴别诊断」栏目且实质冲突时 fail-closed。
+        if discussion_sections and _differential_texts_conflict(dedicated, discussion_diff):
+            return "", True
+        return dedicated, False
+    return discussion_diff, False
 
 
 def _narrative_differential_text(row: Mapping[str, Any]) -> tuple[str, bool]:
@@ -385,7 +410,10 @@ def _resolve_diagnosis_group(
         return None
     main_rows = [
         (ref, row) for ref, row in valid_rows
-        if clean_text(row.get("diagnosis_main")) in {"是", "1", "true", "True"}
+        if (
+            clean_text(row.get("diagnosis_main")).lower() in {"是", "1", "true", "yes", "y", "主诊断"}
+            or clean_text(row.get("main_diag_flag")).lower() in {"是", "1", "true", "yes", "y", "主诊断"}
+        )
     ]
     prelim_rows = [
         (ref, row) for ref, row in valid_rows
@@ -802,6 +830,114 @@ def _safe_output_shape(response: Mapping[str, Any]) -> tuple[str, int, bool, boo
     )
 
 
+def _deduplicate_conflict_free_first_course_pairs(
+    first_course_pairs: tuple[tuple[str, Mapping[str, Any]], ...],
+    diagnosis_pairs: tuple[tuple[str, Mapping[str, Any]], ...],
+) -> tuple[tuple[tuple[str, Mapping[str, Any]], ...], tuple[tuple[str, Mapping[str, Any]], ...]]:
+    """多行重复/修订首次病程记录的无冲突版本去重：
+
+    - 完全重复行直接去重；
+    - 多行修订/重同步版本仅在第一诊断无冲突且鉴别诊断无实质冲突时，按完整度与最新权威文书时间择一有效版本，
+      解除 len(first_course_pairs) == 1 对正文栏目定位与全正文兜底的死锁；
+    - 只要任两行之间存在真实第一诊断冲突或鉴别诊断冲突，一律保持原样返回，由下游继续触发 linkage_unresolved 保护。
+    """
+    if len(first_course_pairs) <= 1:
+        return first_course_pairs, diagnosis_pairs
+
+    # 1. 完全一致行直接去重。
+    exact_deduped: list[tuple[str, Mapping[str, Any]]] = []
+    seen_exact: list[dict[str, Any]] = []
+    for ref, row in first_course_pairs:
+        normalized = dict(row)
+        if any(prev == normalized for prev in seen_exact):
+            continue
+        seen_exact.append(normalized)
+        exact_deduped.append((ref, row))
+    if len(exact_deduped) == 1:
+        return tuple(exact_deduped), diagnosis_pairs
+
+    # 2. 校验各行/各 document_id 之间是否存在真实第一诊断冲突。
+    diag_by_doc: dict[str, list[tuple[str, Mapping[str, Any]]]] = {}
+    valid_diag_pairs = [
+        (ref, row)
+        for ref, row in diagnosis_pairs
+        if _is_first_course_diagnosis_type(row.get("diagnosis_type"))
+        and _diagnosis_items(row.get("diagnosis_name") or row.get("diagnosis"))
+    ]
+    for ref, row in valid_diag_pairs:
+        doc_id = clean_text(row.get("document_id"))
+        if not doc_id:
+            return tuple(exact_deduped), diagnosis_pairs
+        diag_by_doc.setdefault(doc_id, []).append((ref, row))
+
+    resolved_first_diags: set[str] = set()
+    for doc_id, group_rows in diag_by_doc.items():
+        group_fc = tuple(
+            (ref, row) for ref, row in exact_deduped if clean_text(row.get("document_id")) == doc_id
+        )
+        resolved = _resolve_diagnosis_group(group_rows, first_course_pairs=group_fc)
+        if resolved is None:
+            return tuple(exact_deduped), diagnosis_pairs
+        resolved_first_diags.add(resolved[0].rstrip(" ,，;；、。."))
+
+    for _ref, row in exact_deduped:
+        inline_items = _first_course_row_diagnosis(row)
+        if inline_items:
+            resolved_first_diags.add(inline_items[0].rstrip(" ,，;；、。."))
+
+    if len(resolved_first_diags) > 1:
+        # 真实第一诊断冲突：严禁去重遮蔽，留给下游报 linkage_unresolved。
+        return tuple(exact_deduped), diagnosis_pairs
+
+    # 3. 校验各行鉴别诊断（含结构化与正文显式栏目）之间是否存在实质冲突。
+    nonempty_diffs: list[str] = []
+    for _ref, row in exact_deduped:
+        diff_text, has_conflict = _differential_text_with_conflict(row)
+        if has_conflict:
+            return tuple(exact_deduped), diagnosis_pairs
+        if diff_text:
+            nonempty_diffs.append(diff_text)
+    for i in range(len(nonempty_diffs)):
+        for j in range(i + 1, len(nonempty_diffs)):
+            if _differential_texts_conflict(nonempty_diffs[i], nonempty_diffs[j]):
+                # 真实鉴别诊断冲突：严禁去重遮蔽，留给下游报 linkage_unresolved。
+                return tuple(exact_deduped), diagnosis_pairs
+
+    # 4. 全部行在第一诊断与鉴别诊断上均无冲突：按完整度 + 最新权威文书时间择一有效版本。
+    from ..basic_timeliness_facts import parse_authoritative_datetime
+    from ..source_evidence_reader import authoritative_document_time_value
+
+    def _version_rank(item: tuple[str, Mapping[str, Any]]) -> tuple[int, int, int, str, int, str, str]:
+        ref, row = item
+        doc_id = clean_text(row.get("document_id"))
+        diff_text, _ = _differential_text_with_conflict(row)
+        has_diff = 1 if diff_text else 0
+        has_diag = 1 if (doc_id in diag_by_doc or bool(_first_course_row_diagnosis(row))) else 0
+        clock = parse_authoritative_datetime(
+            authoritative_document_time_value(row)
+            or row.get("last_modified_datetime")
+            or row.get("update_time")
+        )
+        has_clock = 1 if clock is not None else 0
+        clock_iso = clock.isoformat() if clock is not None else ""
+        body_len = len(_row_text(row))
+        return (has_diff, has_diag, has_clock, clock_iso, body_len, doc_id, ref)
+
+    best_ref, best_row = max(exact_deduped, key=_version_rank)
+    best_doc_id = clean_text(best_row.get("document_id"))
+    all_course_ids = {clean_text(row.get("document_id")) for _r, row in exact_deduped if clean_text(row.get("document_id"))}
+    if best_doc_id:
+        filtered_diagnosis_pairs = tuple(
+            (ref, row)
+            for ref, row in diagnosis_pairs
+            if clean_text(row.get("document_id")) == best_doc_id
+            or clean_text(row.get("document_id")) not in all_course_ids
+        )
+    else:
+        filtered_diagnosis_pairs = diagnosis_pairs
+    return ((best_ref, best_row),), filtered_diagnosis_pairs
+
+
 async def evaluate_rule_077(
     *,
     snapshot: Luxian0609EvidenceSnapshot,
@@ -893,6 +1029,14 @@ async def evaluate_rule_077(
             if clean_text(row.get("document_id")) == selected_id
             or clean_text(row.get("document_id")) not in all_course_ids
         )
+    # 多行重复/修订首程的无冲突版本去重：保留真实诊断与鉴别冲突的 linkage_unresolved 保护，
+    # 解除 len(first_course_pairs) == 1 对正文栏目定位与全正文兜底的死锁。
+    first_course_pairs, material_rows["first_course_record_diagnosis"] = (
+        _deduplicate_conflict_free_first_course_pairs(
+            first_course_pairs,
+            material_rows["first_course_record_diagnosis"],
+        )
+    )
     first_course_rows = tuple(row for _reference, row in first_course_pairs)
     first_course_diagnosis_pairs = material_rows["first_course_record_diagnosis"]
 

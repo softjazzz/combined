@@ -118,6 +118,12 @@ from .culture_order_linkage import (
     build_culture_linkage_prompt,
     culture_linkage_response_format,
 )
+from .culture_trigger_absence import (
+    ALLOWED_CULTURE_ABSENCE_RULE_IDS as _CULTURE_ABSENCE_RULE_IDS,
+    collect_culture_affirmative_refs,
+    resolve_culture_trigger_absence,
+)
+from .exam_unique_event_matching import resolve_unlinked_exam_events_with_llm
 from .ct_order_course_consistency import (
     RULE_ID as CT_CONSISTENCY_RULE,
     REPORT_RULE_ID as CT_REPORT_RULE,
@@ -3972,6 +3978,22 @@ async def execute_luxian_0609_native_exam_lab_rules(
                 snapshot=evidence_snapshot,
                 materials=evidence_materials,
             )
+            if "LX0609-06-01-03" in handbook_report_ids and llm_client is not None:
+                (
+                    handbook_ledger,
+                    ex_calls,
+                    ex_p,
+                    ex_c,
+                    ex_t,
+                    ex_time,
+                ) = await resolve_unlinked_exam_events_with_llm(
+                    handbook_ledger, llm_client=llm_client,
+                )
+                llm_call_count += ex_calls
+                prompt_tokens += ex_p
+                completion_tokens += ex_c
+                total_tokens += ex_t
+                api_time += ex_time
             if "LX0609-06-03-02" in handbook_report_ids and llm_client is not None:
                 culture_plan = build_culture_linkage_plan(handbook_ledger)
                 if culture_plan.needs_model:
@@ -3988,16 +4010,61 @@ async def execute_luxian_0609_native_exam_lab_rules(
                     handbook_ledger = apply_culture_linkage_result(
                         handbook_ledger, culture_plan, culture_payload
                     )
+            culture_absence_resolution = None
+            if (
+                "LX0609-06-03-02" in handbook_report_ids
+                and material_review_active()
+                and not handbook_ledger.events.get("culture")
+            ):
+                culture_absence_resolution = await resolve_culture_trigger_absence(
+                    snapshot=evidence_snapshot,
+                    materials=evidence_materials,
+                    llm_client=llm_client,
+                    rule_id="LX0609-06-03-02",
+                )
+                llm_call_count += culture_absence_resolution.llm_call_count
+                prompt_tokens += culture_absence_resolution.prompt_tokens
+                completion_tokens += culture_absence_resolution.completion_tokens
+                total_tokens += culture_absence_resolution.total_tokens
+                api_time += culture_absence_resolution.api_time
             horizon_basis, horizon_moment = evaluation_horizon(evidence_snapshot, evidence_materials)
             for rule_id in handbook_report_ids:
-                evaluation = evaluate_report_completeness(
-                    rule_id, handbook_ledger, horizon_basis=horizon_basis,
+                culture_verified = bool(
+                    rule_id == "LX0609-06-03-02"
+                    and culture_absence_resolution is not None
+                    and culture_absence_resolution.confirmed_absent
                 )
+                evaluation = evaluate_report_completeness(
+                    rule_id,
+                    handbook_ledger,
+                    horizon_basis=horizon_basis,
+                    culture_absence_verified=culture_verified,
+                )
+                eval_status = evaluation.status
+                eval_reason = evaluation.reason_code
+                eval_refs = evaluation.refs
+                if (
+                    rule_id == "LX0609-06-03-02"
+                    and culture_absence_resolution is not None
+                    and culture_absence_resolution.has_truncated_narrative
+                    and eval_status == "data_gap"
+                    and eval_reason == "source_empty"
+                ):
+                    eval_reason = "source_truncated"
+                if (
+                    rule_id == "LX0609-06-03-02"
+                    and culture_verified
+                    and eval_status == "not_applicable"
+                ):
+                    eval_reason = "trigger_absent_complete"
+                    eval_refs = eval_refs or collect_culture_affirmative_refs(
+                        evidence_snapshot, evidence_materials, rule_id=rule_id
+                    )
                 if (
                     rule_id == "LX0609-06-01-03"
                     and not any(not ev.excluded for ev in handbook_ledger.events["exam"])
-                    and evaluation.status in {"data_gap", "not_applicable"}
-                    and evaluation.reason_code not in {"source_truncated", "source_query_error", "required_field_missing"}
+                    and eval_status in {"data_gap", "not_applicable"}
+                    and eval_reason not in {"source_truncated", "source_query_error", "required_field_missing"}
                 ):
                     scheme_b_refs = await _try_ctmri_scheme_b_absence(rule_id)
                     if scheme_b_refs:
@@ -4013,7 +4080,7 @@ async def execute_luxian_0609_native_exam_lab_rules(
                         continue
                 if (
                     rule_id == "LX0609-06-01-03"
-                    and evaluation.status == "not_applicable"
+                    and eval_status == "not_applicable"
                     and material_review_active()
                     and not any(not ev.excluded for ev in handbook_ledger.events["exam"])
                     and has_blocking_ctmri_snapshot_event(evidence_snapshot, evidence_materials)
@@ -4022,16 +4089,21 @@ async def execute_luxian_0609_native_exam_lab_rules(
                         rule_id,
                         "data_gap",
                         "target_report_missing",
-                        evaluation.refs,
+                        eval_refs,
                     )
                     typed_processed.add(rule_id)
                     continue
                 emit_typed(
                     rule_id,
-                    evaluation.status,
-                    evaluation.reason_code,
-                    evaluation.refs,
+                    eval_status,
+                    eval_reason,
+                    eval_refs,
                     display_facts=evaluation.display_facts,
+                    affirmative_override=bool(
+                        rule_id == "LX0609-06-03-02"
+                        and culture_verified
+                        and eval_status == "not_applicable"
+                    ),
                 )
                 typed_processed.add(rule_id)
             if CT_CONSISTENCY_RULE in typed_requested:
@@ -4150,6 +4222,40 @@ async def execute_luxian_0609_native_exam_lab_rules(
                             "trigger_absent_complete",
                             scheme_b_refs,
                             affirmative_override=True,
+                        )
+                        typed_processed.add(rule_id)
+                        continue
+                if rule_id in _CULTURE_ABSENCE_RULE_IDS and material_review_active():
+                    culture_abs = await resolve_culture_trigger_absence(
+                        snapshot=evidence_snapshot,
+                        materials=evidence_materials,
+                        llm_client=llm_client,
+                        rule_id=rule_id,
+                    )
+                    llm_call_count += culture_abs.llm_call_count
+                    prompt_tokens += culture_abs.prompt_tokens
+                    completion_tokens += culture_abs.completion_tokens
+                    total_tokens += culture_abs.total_tokens
+                    api_time += culture_abs.api_time
+                    if culture_abs.confirmed_absent:
+                        aff_refs = collect_culture_affirmative_refs(
+                            evidence_snapshot, evidence_materials, rule_id=rule_id
+                        )
+                        emit_typed(
+                            rule_id,
+                            "not_applicable",
+                            "trigger_absent_complete",
+                            aff_refs,
+                            affirmative_override=True,
+                        )
+                        typed_processed.add(rule_id)
+                        continue
+                    if culture_abs.has_truncated_narrative:
+                        emit_typed(
+                            rule_id,
+                            "data_gap",
+                            "source_truncated",
+                            observation_refs(set(trigger_sources)),
                         )
                         typed_processed.add(rule_id)
                         continue
@@ -4985,6 +5091,49 @@ async def execute_luxian_0609_native_exam_lab_rules(
                                     ),
                                 )
                         else:
+                            if (
+                                family == "culture"
+                                and rule_id in _CULTURE_ABSENCE_RULE_IDS
+                                and material_review_active()
+                                and not rows_by_source.get("labtest_master")
+                                and not rows_by_source.get("labtest_item_report")
+                            ):
+                                culture_abs = await resolve_culture_trigger_absence(
+                                    snapshot=evidence_snapshot,
+                                    materials=evidence_materials,
+                                    llm_client=llm_client,
+                                    rule_id=rule_id,
+                                )
+                                llm_call_count += culture_abs.llm_call_count
+                                prompt_tokens += culture_abs.prompt_tokens
+                                completion_tokens += culture_abs.completion_tokens
+                                total_tokens += culture_abs.total_tokens
+                                api_time += culture_abs.api_time
+                                if culture_abs.confirmed_absent:
+                                    emit_typed(
+                                        rule_id,
+                                        "not_applicable",
+                                        "trigger_absent_complete",
+                                        collect_culture_affirmative_refs(
+                                            evidence_snapshot, evidence_materials
+                                        ),
+                                    )
+                                elif culture_abs.has_truncated_narrative:
+                                    emit_typed(
+                                        rule_id,
+                                        "data_gap",
+                                        "source_truncated",
+                                        observation_refs({"labtest_master", "labtest_item_report"}),
+                                    )
+                                else:
+                                    emit_typed(
+                                        rule_id,
+                                        "data_gap",
+                                        "source_empty",
+                                        observation_refs({"labtest_master", "labtest_item_report"}),
+                                    )
+                                typed_processed.add(rule_id)
+                                continue
                             if (
                                 family == "exam"
                                 and material_review_active()

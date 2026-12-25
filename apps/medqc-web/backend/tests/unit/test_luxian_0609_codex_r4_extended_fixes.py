@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import re
 import pytest
 
 from app.services.luxian_0609 import native_extended_document_execution as ned
@@ -271,7 +272,15 @@ async def test_codex_r4_1_event_bound_critical_value_handling_helper(
         lab_items=[cvf._critical_value_item_from_row(lab)],
         llm_client=client,
     )
-    assert not actions
+    has_explicit_clock = bool(re.search(r"(?<!\d)\d{1,2}:\d{2}(?!\d)", body))
+    if expected and has_explicit_clock:
+        assert actions
+        assert all(
+            not item[1].is_first_disposition and item[1].first_disposition_state != "confirmed"
+            for item in actions
+        )
+    else:
+        assert not actions
     if expected:
         assert "test_id:T1" in written_times
         assert records["d"][2] == {"record_time": doc["record_time"], "report_time": lab["report_time"]}

@@ -311,7 +311,9 @@ class ExamReportFact:
     release_blocked: bool = False
 
 
-def extract_exam_report_fact(ref: str, row: Mapping[str, Any], *, imaging: bool = False) -> ExamReportFact:
+def extract_exam_report_fact(
+    ref: str, row: Mapping[str, Any], *, imaging: bool = False, culture: bool = False,
+) -> ExamReportFact:
     """一次读取单行的作废、待审核、发布、正文、执行与模态；结果摘要仅在展示时提取。"""
     all_statuses = tuple(
         clean(row.get(field)).lower()
@@ -335,8 +337,16 @@ def extract_exam_report_fact(ref: str, row: Mapping[str, Any], *, imaging: bool 
         )
         excluded = (has_excluded_status or has_cancel_time) and not has_conflict_non_excluded
     else:
-        # 培养检验等非 CT/MRI 路径严格保持原有口径。
-        excluded = bool(_EXCLUDED.search(" ".join(all_statuses))) or bool(clean(row.get("canceled_datetime")))
+        # 培养检验及直调台账路径同样严格区分“未撤销/未作废/未取消/未删除”与真实撤销/作废，
+        # 并且对“已执行 + canceled_datetime”等明确状态冲突不静默排除。
+        non_guard_statuses = tuple(
+            s for s in all_statuses if s not in _EXACT_NOT_EXCLUDED_GUARD_STATUSES
+        )
+        has_guard_status = any(s in _EXACT_NOT_EXCLUDED_GUARD_STATUSES for s in all_statuses)
+        excluded = (
+            bool(_EXCLUDED.search(" ".join(non_guard_statuses)))
+            or bool(clean(row.get("canceled_datetime")))
+        ) and not has_guard_status
     pending = any(s in _PENDING_REPORT_STATES for s in doc_statuses) or has_pending_body_clause(row)
     has_body = any(
         substantive_report_value(value)
@@ -355,9 +365,17 @@ def extract_exam_report_fact(ref: str, row: Mapping[str, Any], *, imaging: bool 
         )
     )
     formal_report = not excluded and released and has_body
+    # H08（06-03-02）：培养支持读取 labtest_master.sample_datetime/received_datetime/test_datetime
+    # 及培养医嘱 carried_datetime 辅助确认执行（绝不用 report_time 替代采样时间）；
+    # H04（06-01-03）：CT/MRI 严禁把 carried_datetime 当实际检查完成时间。
+    performed_time_fields = (
+        ("exam_time", "exam_datetime", "performed_datetime", "specimen_collection_datetime", "sample_datetime", "received_datetime", "test_datetime", "carried_datetime")
+        if culture
+        else ("exam_time", "exam_datetime", "performed_datetime", "specimen_collection_datetime")
+    )
     performed = not excluded and (
         any(s in _PERFORMED for s in all_statuses)
-        or any(_time(row.get(field)) for field in ("exam_time", "exam_datetime", "performed_datetime", "specimen_collection_datetime"))
+        or any(_time(row.get(field)) for field in performed_time_fields)
     )
     name_values = tuple(
         (field, clean(row.get(field)))
@@ -600,7 +618,7 @@ def _build_family_events(
         [row for group in masters.values() for _, row in group], tuple(orders),
     ) if imaging else {}
     facts_by_ref = {
-        ref: extract_exam_report_fact(ref, row, imaging=imaging)
+        ref: extract_exam_report_fact(ref, row, imaging=imaging, culture=(family == "culture"))
         for by_key in (orders, masters, reports)
         for rows in by_key.values()
         for ref, row in rows
@@ -786,9 +804,14 @@ def build_handbook_ledger(*, rule_ids: Sequence[str], snapshot: Luxian0609Eviden
         for family in dict.fromkeys(REPORT_RULES[rule] for rule in rule_ids)
     }
     overflow = frozenset(family for family, items in events.items() if len(items) > MAX_EVENTS)
-    return HandbookLedger(
+    ledger = HandbookLedger(
         sources, {family: items[:MAX_EVENTS] for family, items in events.items()}, overflow, tuple(other_reports)
     )
+    if "exam" in ledger.events and "exam" not in ledger.overflow:
+        from .exam_unique_event_matching import match_unlinked_exam_events
+
+        ledger = match_unlinked_exam_events(ledger)
+    return ledger
 
 
 def evaluation_horizon(
@@ -1050,7 +1073,11 @@ def _evaluate_ct_mri_report_completeness(
 
 
 def evaluate_report_completeness(
-    rule_id: str, ledger: HandbookLedger, *, horizon_basis: str = "",
+    rule_id: str,
+    ledger: HandbookLedger,
+    *,
+    horizon_basis: str = "",
+    culture_absence_verified: bool = False,
 ) -> HandbookEvaluation:
     """horizon_basis 仅对培养生效：discharge=出院终末，running=在院运行中。"""
     if rule_id == "LX0609-06-01-03":
@@ -1090,7 +1117,7 @@ def evaluate_report_completeness(
         missing = "source_unavailable"
     elif material_review_active():
         if not any(src.rows for src in sources):
-            missing = "source_empty"
+            missing = "" if (culture and not findings and culture_absence_verified) else "source_empty"
         elif not all(src.query_complete for src in sources):
             missing = "source_unavailable"
         elif any(event.formal_report_present and not event.rows for event in ledger.events["culture"]):

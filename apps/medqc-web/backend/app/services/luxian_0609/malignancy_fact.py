@@ -18,7 +18,11 @@ from .structured_output import (
     supports_strict_json_schema,
     unwrap_complete_json_fence,
 )
-from .cache_document_source_adapter import is_homepage_diagnosis
+from .cache_document_source_adapter import explicit_sections, is_homepage_diagnosis
+from .positive_evidence_admission import (
+    document_content_integrity_issue,
+    document_validity_issue,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -177,6 +181,150 @@ def resolve_malignancy_visit_stage(
     return "inpatient"
 
 
+_DISCHARGE_DIAGNOSIS_NUMBERED_RE = re.compile(
+    r"(?:^|[\n\r；;，,。]|\s|(?<=[\u4e00-\u9fff）)]))\s*(?P<number>[1-9]\d{0,2})\s*[、.．)](?!\d)\s*"
+)
+
+
+def _split_formal_discharge_diagnosis_items(text: str) -> tuple[tuple[str | None, str], ...]:
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return ()
+    positions = list(_DISCHARGE_DIAGNOSIS_NUMBERED_RE.finditer(cleaned))
+    if positions and not cleaned[: positions[0].start()].strip(" ：:"):
+        items: list[tuple[str | None, str]] = []
+        for idx, match in enumerate(positions):
+            seg = cleaned[
+                match.end() : positions[idx + 1].start() if idx + 1 < len(positions) else None
+            ].strip(" \t\r\n；;。，,")
+            if seg:
+                items.append((match.group("number"), seg))
+        if items:
+            return tuple(items)
+    parts = [
+        part.strip(" \t\r\n；;。，,")
+        for part in re.split(r"[\r\n；;]+", cleaned)
+        if part.strip(" \t\r\n；;。，,")
+    ]
+    return tuple((None, part) for part in parts)
+
+
+def _discharge_rows_from_active_snapshot() -> tuple[Mapping[str, Any], ...]:
+    from .. import case_material_snapshot
+
+    active = case_material_snapshot.current()
+    if not isinstance(active, Mapping):
+        return ()
+    auto_mat = active.get("automatic_material")
+    if isinstance(auto_mat, Mapping):
+        sources = auto_mat.get("sources")
+        if isinstance(sources, Mapping):
+            dis_scope = sources.get("discharge_record")
+            if isinstance(dis_scope, Mapping):
+                status = _clean(dis_scope.get("status")).lower()
+                if status in {
+                    "error",
+                    "query_error",
+                    "timeout",
+                    "permission_denied",
+                    "unavailable",
+                    "truncated",
+                    "table_missing",
+                    "columns_missing",
+                } or dis_scope.get("truncated") is True:
+                    return ()
+    tables = active.get("tables")
+    if not isinstance(tables, Mapping):
+        return ()
+    raw_dis = tables.get("discharge_record")
+    if not isinstance(raw_dis, Sequence) or isinstance(raw_dis, (str, bytes)):
+        return ()
+    return tuple(row for row in raw_dis if isinstance(row, Mapping))
+
+
+def _extract_formal_discharge_diagnoses_from_body(
+    discharge_rows: Sequence[Mapping[str, Any]],
+) -> tuple[tuple[Mapping[str, Any], ...], bool]:
+    """仅从有效、未截断的出院记录正文正式「出院诊断」栏目受控回退提取诊断。
+
+    返回 (extracted_rows, has_conflict)：
+    - 严禁以「入院诊断」「初步诊断」「门诊诊断」「死亡诊断」替代正式「出院诊断」；
+    - 存在截断、held/version_review、重号内容冲突时拒绝回退；
+    - 同一出院记录出现多处内容不一致的「出院诊断」或跨出院记录出院诊断冲突时返回 has_conflict=True，
+      由上游保留 malignancy_semantics_uncertain（S05 需人工复核）。
+    """
+    if not discharge_rows:
+        return (), False
+    seen_by_doc_id: dict[str, dict[str, Any]] = {}
+    valid_rows: list[Mapping[str, Any]] = []
+    for row in discharge_rows:
+        if not isinstance(row, Mapping):
+            return (), False
+        if row.get("validation_material_state") in {"held", "version_review"}:
+            return (), False
+        if document_content_integrity_issue(row, texts=(row.get("record_content"),)):
+            return (), False
+        if document_validity_issue(row):
+            continue
+        doc_id = _clean(row.get("document_id") or row.get("id"))
+        normalized = dict(row)
+        if doc_id:
+            prev = seen_by_doc_id.get(doc_id)
+            if prev is not None:
+                if prev != normalized:
+                    return (), False
+                continue
+            seen_by_doc_id[doc_id] = normalized
+        valid_rows.append(row)
+
+    if not valid_rows:
+        return (), False
+
+    per_doc_items: list[tuple[tuple[str | None, str], ...]] = []
+    extracted: list[dict[str, Any]] = []
+    for row in valid_rows:
+        body = row.get("record_content")
+        if not isinstance(body, str) or not body.strip():
+            continue
+        formal_sections = [
+            _clean(text)
+            for label, text in explicit_sections(body)
+            if label == "出院诊断" and _clean(text)
+        ]
+        if not formal_sections:
+            continue
+        distinct_sections = tuple(dict.fromkeys(formal_sections))
+        if len(distinct_sections) > 1:
+            return (), True
+        items = _split_formal_discharge_diagnosis_items(distinct_sections[0])
+        if not items:
+            continue
+        per_doc_items.append(items)
+        doc_id = _clean(row.get("document_id") or row.get("id"))
+        for number, name in items:
+            extracted.append(
+                {
+                    **({"document_id": doc_id} if doc_id else {}),
+                    "diagnosis_type": "出院诊断",
+                    "diagnosis_name": name,
+                    **({"diagnosis_no": number} if number is not None else {}),
+                    "source_table": "discharge_record",
+                    "source_field": "record_content",
+                    "source_section": "出院诊断",
+                }
+            )
+
+    if len(per_doc_items) > 1:
+        normalized_sets = {
+            frozenset(_clean(name) for _, name in items if _clean(name))
+            for items in per_doc_items
+        }
+        if len(normalized_sets) > 1:
+            return (), True
+
+    return tuple(extracted), False
+
+
 def build_stage_malignancy_sources(
     *,
     visit_stage: str,
@@ -188,6 +336,8 @@ def build_stage_malignancy_sources(
     discharge_diagnosis_rows: Sequence[Mapping[str, Any]],
     pathology_state: str,
     pathology_rows: Sequence[Mapping[str, Any]],
+    discharge_record_state: str = "",
+    discharge_record_rows: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[MalignancySource, ...]:
     """按病历阶段选择唯一阴性诊断链；病理只提供明确阳性证据。"""
 
@@ -211,26 +361,80 @@ def build_stage_malignancy_sources(
         original_candidate("diagnosis", diagnosis_state, diagnosis_rows),
         original_candidate("discharge_record_diagnosis", discharge_diagnosis_state, discharge_diagnosis_rows),
     )
-    selected_source, selected_state, selected_rows = next(
+    selected_structured = next(
         (
             (source, state, rows)
             for source, state, rows in diagnosis_candidates
             if state in {"present", "available"} and rows
         ),
+        None,
+    )
+    if selected_structured is not None:
+        selected_source, selected_state, selected_rows = selected_structured
+        return build_malignancy_sources(
+            diagnosis_source_key=selected_source,
+            diagnosis_state=selected_state,
+            diagnosis_rows=selected_rows,
+            pathology_state=pathology_state,
+            pathology_rows=pathology_rows,
+        )
+
+    # 结构化诊断表存在真实查询错误或截断时不得回退正文掩盖故障。
+    has_blocking_structured_issue = any(
+        state in {"error", "truncated"} for _, state, _ in diagnosis_candidates
+    )
+    if not has_blocking_structured_issue:
+        candidate_discharge_rows: tuple[Mapping[str, Any], ...] = ()
+        if discharge_record_rows and discharge_record_state not in {
+            "error",
+            "truncated",
+            "unavailable",
+            "missing",
+        }:
+            candidate_discharge_rows = tuple(discharge_record_rows)
+        elif not discharge_record_state:
+            candidate_discharge_rows = _discharge_rows_from_active_snapshot()
+
+        if candidate_discharge_rows:
+            fallback_rows, has_conflict = _extract_formal_discharge_diagnoses_from_body(
+                candidate_discharge_rows
+            )
+            if has_conflict:
+                return build_malignancy_sources(
+                    diagnosis_source_key="discharge_record",
+                    diagnosis_state="available",
+                    diagnosis_rows=(
+                        {
+                            "_discharge_diagnosis_conflict": True,
+                            "diagnosis_type": "出院诊断",
+                            "diagnosis_name": "出院诊断存在冲突",
+                        },
+                    ),
+                    pathology_state=pathology_state,
+                    pathology_rows=pathology_rows,
+                )
+            if fallback_rows:
+                return build_malignancy_sources(
+                    diagnosis_source_key="discharge_record",
+                    diagnosis_state="available",
+                    diagnosis_rows=fallback_rows,
+                    pathology_state=pathology_state,
+                    pathology_rows=pathology_rows,
+                )
+
+    selected_source, selected_state, selected_rows = next(
+        (
+            (source, state, rows)
+            for source, state, rows in diagnosis_candidates
+            if state == "error"
+        ),
         next(
             (
                 (source, state, rows)
                 for source, state, rows in diagnosis_candidates
-                if state == "error"
+                if state in {"unavailable", "truncated", "missing"}
             ),
-            next(
-                (
-                    (source, state, rows)
-                    for source, state, rows in diagnosis_candidates
-                    if state in {"unavailable", "truncated", "missing"}
-                ),
-                diagnosis_candidates[0],
-            ),
+            diagnosis_candidates[0],
         ),
     )
     return build_malignancy_sources(
@@ -512,12 +716,16 @@ class MalignancyFactResolver:
 
         items: list[_DiagnosisItem] = []
         unreadable_row = False
+        conflict_rows: list[tuple[str, Mapping[str, Any]]] = []
         diagnosis_index = pathology_index = 0
         for source in sources:
             source_kind = (
                 "pathology" if source.source_key == "pathology_exam_report" else "diagnosis"
             )
             for row in source.rows:
+                if row.get("_discharge_diagnosis_conflict") is True:
+                    conflict_rows.append((source.source_key, row))
+                    continue
                 if source_kind == "pathology":
                     pathology_index += 1
                     index = pathology_index
@@ -529,6 +737,10 @@ class MalignancyFactResolver:
                     unreadable_row = True
                 else:
                     items.append(item)
+        if conflict_rows:
+            return MalignancyResolution(
+                "unknown", "malignancy_semantics_uncertain", tuple(conflict_rows)
+            ), empty_usage
         if not items and required_source_incomplete:
             return MalignancyResolution("unknown", "malignancy_source_unavailable"), empty_usage
         if unreadable_row or not items:

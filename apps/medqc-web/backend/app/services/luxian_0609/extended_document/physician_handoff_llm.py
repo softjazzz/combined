@@ -50,6 +50,7 @@ class PhysicianTakeoverCandidate:
     redacted_title: str
     redacted_body: str
     row: Mapping[str, Any]
+    source_table: str = "daily_course_record"
 
 
 @dataclass(frozen=True)
@@ -358,28 +359,37 @@ async def classify_non_routine_daily_courses(
 
 def build_takeover_candidates(
     daily_course_rows: Sequence[Mapping[str, Any]],
+    *,
+    senior_course_rows: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[tuple[PhysicianTakeoverCandidate, ...], ...]:
-    """将全部非空病程记录完整脱敏分块（取消 800 字硬截断），用于接管/交接/代班语义识别。"""
-    items: list[tuple[int, Mapping[str, Any], str, str, str]] = []
-    for idx, row in enumerate(daily_course_rows):
-        if not isinstance(row, Mapping):
-            continue
-        raw_title = _clean(row.get("document_title"))
-        raw_body = _clean(row.get("record_content"))
-        if not raw_body:
-            continue
-        rtime = _clean(
-            row.get("record_time")
-            or row.get("record_datetime")
-            or row.get("submit_datetime")
-        )
-        items.append((idx, row, rtime, raw_title, raw_body))
+    """将全部非空日常病程及上级查房记录完整脱敏分块（取消 800 字硬截断），用于接管/交接/代班语义识别。"""
+    items: list[tuple[int, str, Mapping[str, Any], str, str, str]] = []
+    combined_sources = (
+        ("daily_course_record", daily_course_rows),
+        ("senior_course_record", senior_course_rows),
+    )
+    seq_idx = 0
+    for source_table, source_rows in combined_sources:
+        for row in source_rows:
+            if not isinstance(row, Mapping):
+                continue
+            raw_title = _clean(row.get("document_title"))
+            raw_body = _clean(row.get("record_content"))
+            if not raw_body:
+                continue
+            rtime = _clean(
+                row.get("record_time")
+                or row.get("record_datetime")
+                or row.get("submit_datetime")
+            )
+            items.append((seq_idx, source_table, row, rtime, raw_title, raw_body))
+            seq_idx += 1
     if not items:
         return ()
     chunks: list[tuple[PhysicianTakeoverCandidate, ...]] = []
     for start in range(0, len(items), MAX_DOCS_PER_CHUNK):
         chunk_docs: list[PhysicianTakeoverCandidate] = []
-        for local_i, (idx, row, rtime, raw_title, raw_body) in enumerate(
+        for local_i, (idx, source_table, row, rtime, raw_title, raw_body) in enumerate(
             items[start : start + MAX_DOCS_PER_CHUNK], 1
         ):
             chunk_docs.append(
@@ -392,6 +402,7 @@ def build_takeover_candidates(
                     redacted_title=redact_luxian_0609_patient_privacy(raw_title)[:160],
                     redacted_body=redact_luxian_0609_patient_privacy(raw_body)[:MAX_DOC_CHARS],
                     row=row,
+                    source_table=source_table,
                 )
             )
         chunks.append(tuple(chunk_docs))
@@ -402,6 +413,7 @@ def _build_takeover_prompt(chunk: Sequence[PhysicianTakeoverCandidate]) -> str:
     docs_payload = [
         {
             "doc_id": doc.slot_id,
+            "source_table": doc.source_table,
             "record_time": doc.record_time,
             "title": doc.redacted_title,
             "content": doc.redacted_body,
@@ -410,16 +422,18 @@ def _build_takeover_prompt(chunk: Sequence[PhysicianTakeoverCandidate]) -> str:
     ]
     return (
         "你是医院临床病历质控语义分析助手。当前任务为核对经治医师变更交接班（LX0609-10-01-01）。\n"
-        "严禁根据不同病程的签名姓名不同推断经治医师变更！请通读下方完整病程正文，逐篇严格区分：\n"
-        "1. kind=\"attending_change_or_takeover\"（真实经治/主管医师变更、交接或接管）：\n"
-        "   - 正文或标题明确记载经治/主管/管床医师发生变更、正式交班/接班、新主管医师接管患者"
-        "（如“今日接管患者”“主管医师变更”“由X医师交班予Y医师”“接班记录”“交班记录”等）；\n"
+        "严禁根据不同病程或查房记录的签名姓名一致或不同推断是否发生经治医师变更！请通读下方完整病程及上级查房正文，逐篇严格区分：\n"
+        "1. kind=\"attending_change_or_takeover\"（真实经治/主管医师变更、正式交接或实际接管）：\n"
+        "   - 正文或标题明确记载经治/主管/管床医师发生实际变更、正式交班/接班、新经治医师实际接管患者"
+        "（包括本科室内经治医师更换、由X医师正式交班予Y医师、新主管医师接管诊疗，以及转科伴随新科室经治医师明确实际接管患者）；\n"
         "   - 必须提供逐字摘自该文书 title 或 content 的 evidence_quote（至少3字）。\n"
-        "2. kind=\"duty_cover_or_temporary_care\"（值班代班、临时诊疗或上级查房）：\n"
-        "   - 仅属于夜班/周末值班医师代写病程、临时处理发热/危急值/疼痛、会诊或上级医师查房，并未发生主管/经治医师变更。\n"
-        "3. kind=\"routine_care_no_change\"（常规日常病情记录，未涉及经治医师变更或交接）。\n"
-        "4. kind=\"uncertain\"（表述歧义，无法确定是否为正式经治医师变更）。\n\n"
-        f"待分析病程：\n{json.dumps({'documents': docs_payload}, ensure_ascii=False, indent=2)}\n\n"
+        "2. kind=\"duty_cover_or_temporary_care\"（临时值班、代班、上级查房、临时书写或会诊，未实际更换经治医师）：\n"
+        "   - 夜班/节假日/周末值班医师代班查看或处理病情（如临时处理发热、疼痛、危急值、医嘱调整）；\n"
+        "   - 主任医师/副主任医师/主治医师常规上级查房或指导诊疗；\n"
+        "   - 其他医师临时协助书写病程记录或院内会诊，并未发生经治/主管医师实际更换。\n"
+        "3. kind=\"routine_care_no_change\"（常规日常病情观察/查房记录，未涉及经治医师变更或交接）。\n"
+        "4. kind=\"uncertain\"（表述歧义，无法确定是否为实际经治医师变更）。\n\n"
+        f"待分析病程与查房记录：\n{json.dumps({'documents': docs_payload}, ensure_ascii=False, indent=2)}\n\n"
         f'请只返回严格 JSON：{{"schema_version": "{TAKEOVER_SCHEMA_VERSION}", "results": '
         '[{"doc_id": "C1", "kind": "attending_change_or_takeover|duty_cover_or_temporary_care|routine_care_no_change|uncertain", '
         '"evidence_quote": "原文连续片段或空", "old_physician": "", "new_physician": ""}]}}'
@@ -515,6 +529,7 @@ def validate_takeover_payload(
                 "document_id": doc.row.get("document_id") or doc.row.get("id"),
                 "evidence_quote": quote.strip(),
                 "source_kind": "llm_takeover_semantics",
+                "source_table": doc.source_table,
             }
         )
     return tuple(change_rows), frozenset(ambiguous)
@@ -524,11 +539,15 @@ async def extract_physician_takeover_events(
     daily_course_rows: Sequence[Mapping[str, Any]],
     *,
     llm_client: Any,
+    senior_course_rows: Sequence[Mapping[str, Any]] = (),
 ) -> PhysicianTakeoverExtractionResult:
-    """用 LLM 识别病程正文中的真实接管/交接/经治变更语义（严禁以签名不同触发变更）。"""
-    if not daily_course_rows or llm_client is None:
+    """用 LLM 识别日常病程与上级查房正文中的真实接管/交接/经治变更语义（严禁以签名不同触发变更）。"""
+    if (not daily_course_rows and not senior_course_rows) or llm_client is None:
         return PhysicianTakeoverExtractionResult()
-    chunks = build_takeover_candidates(daily_course_rows)
+    chunks = build_takeover_candidates(
+        daily_course_rows,
+        senior_course_rows=senior_course_rows,
+    )
     if not chunks:
         return PhysicianTakeoverExtractionResult()
 

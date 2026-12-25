@@ -14,6 +14,7 @@ from ..material_review import (
     pathology_sampling_candidates_read,
     sample_course_candidates_read,
     sample_without_pathology_trigger,
+    single_document_content_defect_evaluable,
 )
 from .pathology_trigger_absence import (
     collect_pathology_affirmative_refs,
@@ -1140,14 +1141,75 @@ def _complete_pathology_result_row(
     return None
 
 
-def _pathology_report_time_state(row: Mapping[str, Any]) -> str:
-    report_time = _clean(
+_PATHOLOGY_FORMAL_FINAL_REVIEW_STATUSES = frozenset(
+    {
+        "审核",
+        "已审核",
+        "终审",
+        "已终审",
+        "已发布",
+        "正式",
+        "正式报告",
+        "已签发",
+        "final",
+        "finalized",
+        "approved",
+        "released",
+    }
+)
+_PATHOLOGY_NON_FINAL_REVIEW_MARKER = re.compile(
+    r"预审|初审|草稿|暂存|待审核|待审|审核中|未审核|初步|未完成|待报告|待发布|撤回|撤销|作废|取消|"
+    r"preliminary|draft|pending|reviewing|cancelled|canceled|void",
+    re.I,
+)
+_CHEMOTHERAPY_BACKFILL_OR_CROSSDAY_RE = re.compile(
+    r"补记|补录|追记|事后补写|修订|修改记录|昨日|前日|日前|次日|跨日|前天|昨天"
+)
+_DISCHARGE_DIAGNOSIS_SECTION_RE = re.compile(
+    r"(?:出院诊断|主要诊断)\s*[：:]\s*([^\r\n]{2,400})"
+)
+_DISCHARGE_DIAG_SUSPICION_RE = re.compile(
+    r"待排|待查|待定|性质待定|待明确|考虑|可能|疑似|疑诊|拟诊|未除外|不除外|[?？]"
+)
+
+
+def _review_datetime_confirmed_final(row: Mapping[str, Any]) -> bool:
+    """H07-3：仅当同表 review_datetime 确属正式终审发布（排除预审/草稿/初步结果/作废）时允许替代缺失的 report_datetime。"""
+    review_time = _clean(row.get("review_datetime"))
+    if not review_time or not _PATHOLOGY_REPORT_DATETIME_PATTERN.fullmatch(review_time):
+        return False
+    if pathology_report_blocked(row):
+        return False
+    statuses = [
+        _clean(row.get(field))
+        for field in ("report_status", "document_status", "status")
+        if _clean(row.get(field))
+    ]
+    if any(_PATHOLOGY_NON_FINAL_REVIEW_MARKER.search(s) for s in statuses):
+        return False
+    if not any(s.lower() in _PATHOLOGY_FORMAL_FINAL_REVIEW_STATUSES for s in statuses):
+        return False
+    return _pathology_final_diagnosis_state(row) == "confirmed"
+
+
+def _effective_pathology_report_time_value(row: Mapping[str, Any]) -> str:
+    """返回正式病理报告时间文本：优先 report_datetime 等正式报告字段，缺失时受控回退至已确认为正式终审发布的 review_datetime。"""
+    primary = _clean(
         row.get("report_datetime")
         or row.get("report_time")
         or row.get("record_time")
         or row.get("display_time")
         or row.get("authored_at")
     )
+    if primary:
+        return primary
+    if _review_datetime_confirmed_final(row):
+        return _clean(row.get("review_datetime"))
+    return ""
+
+
+def _pathology_report_time_state(row: Mapping[str, Any]) -> str:
+    report_time = _effective_pathology_report_time_value(row)
     if not report_time or not _PATHOLOGY_REPORT_DATETIME_PATTERN.fullmatch(report_time):
         return "missing"
     try:
@@ -1155,6 +1217,111 @@ def _pathology_report_time_state(row: Mapping[str, Any]) -> str:
     except ValueError:
         return "missing"
     return "valid"
+
+
+def _pathology_diagnosis_core_terms(row: Mapping[str, Any]) -> tuple[str, ...]:
+    diagnosis = _clean(row.get("diagnosis"))
+    if not diagnosis:
+        return ()
+    return tuple(
+        term
+        for item in re.split(r"[，,；;。：:（）()\r\n]+", diagnosis)
+        if len((term := _clean(item))) >= 3
+        and not _PATHOLOGY_PENDING_RESULT_PATTERN.search(term)
+    )
+
+
+def _find_course_citing_pathology_id_and_conclusion(
+    *,
+    report_row: Mapping[str, Any],
+    targets: Mapping[str, SourceMaterial],
+) -> tuple[str, Mapping[str, Any], datetime | None] | None:
+    """H07-3：识别病程明确引用对应病理编号与具体病理结论的“已记录事实”证据。
+
+    严格要求：
+    1. 病理报告本身具备有效病理编号（pathology_id / pathology_exam_id，长度>=3）与具体最终病理诊断；
+    2. 合法有效、未截断的病程/手术记录正文同时包含该确切病理编号与具体病理结论核心词（排除待报/未记录陈述）；
+    3. 绝不把病理报告存在等同于病程已记录；返回 (source_key, row, course_moment) 供上层严格区分“已记录”与“按时记录”。
+    """
+    if _pathology_final_diagnosis_state(report_row) != "confirmed":
+        return None
+    ids = tuple(
+        val
+        for field in ("pathology_id", "pathology_exam_id")
+        if len((val := _clean(report_row.get(field)))) >= 3 and re.search(r"\d", val)
+    )
+    core_terms = _pathology_diagnosis_core_terms(report_row)
+    if not ids or not core_terms:
+        return None
+    for source_key, material in targets.items():
+        for row in material.rows:
+            body = _clean(" ".join(dict.fromkeys(
+                part for part in (_row_text(row), _clean(row.get("surgery_process"))) if part
+            )))
+            if (
+                not body
+                or document_validity_issue(row)
+                or document_content_integrity_issue(row, texts=(body,))
+                or _PATHOLOGY_RESULT_MISSING_PATTERN.search(body)
+            ):
+                continue
+            if not any(pid in body for pid in ids):
+                continue
+            if not any(term in body for term in core_terms):
+                continue
+            # 确认引用病理编号附近不是“未回报/待出”语句
+            if all(
+                _PATHOLOGY_PENDING_RESULT_PATTERN.search(
+                    body[max(0, body.find(pid) - 10) : min(len(body), body.find(pid) + len(pid) + 24)]
+                )
+                for pid in ids
+                if pid in body
+            ):
+                continue
+            moment = _pathology_link_time(authoritative_document_time_value(row))
+            return source_key, row, moment
+    return None
+
+
+def _extract_discharge_record_fallback_diagnosis_rows(
+    discharge_record: SourceMaterial,
+) -> tuple[Mapping[str, Any], ...]:
+    """H06（08-01-04）：结构化诊断表缺失/为空时，从完整有效出院记录提取明确出院诊断行供 malignancy_fact 解析。
+
+    严格排除空壳/截断/作废文书；仅抽取显式出院诊断栏目，绝不将疑诊/待排语句误作确诊恶性。
+    """
+    if discharge_record.state != "present" or not discharge_record.rows:
+        return ()
+    extracted: list[dict[str, Any]] = []
+    for row in discharge_record.rows:
+        if not isinstance(row, Mapping):
+            continue
+        if document_validity_issue(row) or document_content_integrity_issue(
+            row, texts=(_row_text(row),), uses_full_body=True
+        ):
+            return ()
+        direct = _clean(row.get("discharge_diagnosis"))
+        sections: list[str] = [direct] if direct else []
+        for field in ("record_content", "treatment_course"):
+            text = str(row.get(field) or "")
+            for match in _DISCHARGE_DIAGNOSIS_SECTION_RE.finditer(text):
+                sec = _clean(match.group(1))
+                if sec and sec not in sections:
+                    sections.append(sec)
+        for sec in sections:
+            # 截断到后续栏目（如“诊疗经过：”“出院医嘱：”）
+            sec = re.split(r"(?:诊疗经过|入院情况|出院情况|出院医嘱|住院经过)\s*[：:]", sec)[0]
+            for item in re.split(r"[；;。\r\n]+|\d+[、.．]\s*", sec):
+                cleaned = _clean(item).strip("，,、 ")
+                if len(cleaned) >= 2:
+                    extracted.append(
+                        {
+                            "diagnosis_type": "出院诊断",
+                            "diagnosis_name": cleaned[:240],
+                            "diagnosis_code": "",
+                        }
+                    )
+    return tuple(extracted)
 
 
 def _pathology_final_diagnosis_state(row: Mapping[str, Any]) -> str:
@@ -1584,6 +1751,10 @@ def _pathology_display_report_time(
         parsed = _pathology_link_time(row.get(field))
         if parsed is not None:
             return parsed.strftime("%Y-%m-%d %H:%M:%S")
+    if _review_datetime_confirmed_final(row):
+        parsed = _pathology_link_time(row.get("review_datetime"))
+        if parsed is not None:
+            return parsed.strftime("%Y-%m-%d %H:%M:%S")
     key_fields = ("pathology_exam_id", "pathology_id")
     for candidate in master_rows:
         if any(
@@ -1786,13 +1957,7 @@ def _pathology_events(
             linked = [master.rows[0]]
         used_masters.update(id(candidate) for candidate in linked)
         specimens = {_clean(item.get("specimen_name")) for item in (row, *linked) if _clean(item.get("specimen_name"))}
-        report_time = _pathology_link_time(
-            row.get("report_datetime")
-            or row.get("report_time")
-            or row.get("record_time")
-            or row.get("display_time")
-            or row.get("authored_at")
-        )
+        report_time = _pathology_link_time(_effective_pathology_report_time_value(row))
         events.append((
             PathologyEvent(
                 event_id=f"P{index}", specimen="、".join(sorted(specimens)),
@@ -1935,6 +2100,55 @@ async def _typed_pathology_documentation(
             ))
     if missing_alternative and not documents:
         return _PathologyDocumentationOutcome("data_gap", "tumor_target_projection_unavailable")
+    # H07-3（06-02-03）：病程明确引用对应病理编号与具体病理结论的“已记录事实”证据；
+    # 严格区分“已记录”与“按时记录”，绝不把病理报告存在等同于病程已记录。
+    # 保留已有 LLM 抽取主链；当未提供模型客户端或模型未抽中时，由该确定性核验补强已记录事实。
+    direct_cited_by_event: dict[str, tuple[str, Mapping[str, Any], datetime | None]] = {}
+    if not sampling:
+        confirmed_report_rows = tuple(
+            row for row in report.rows
+            if _pathology_report_time_state(row) == "valid"
+            and _pathology_final_diagnosis_state(row) == "confirmed"
+            and not (
+                horizon is not None
+                and horizon_basis == "discharge_date"
+                and (rt := _pathology_link_time(_effective_pathology_report_time_value(row))) is not None
+                and after_frozen_horizon(rt, horizon)
+            )
+        )
+        if confirmed_report_rows and len(confirmed_report_rows) == len(events):
+            for rrow, (ev, _rtime) in zip(confirmed_report_rows, events):
+                hit = _find_course_citing_pathology_id_and_conclusion(
+                    report_row=rrow, targets=targets,
+                )
+                if hit is not None:
+                    direct_cited_by_event[ev.event_id] = hit
+        if (
+            llm_client is None
+            and direct_cited_by_event
+            and len(direct_cited_by_event) == len(events)
+        ):
+            direct_cited: list[tuple[str, Mapping[str, Any]]] = []
+            all_direct_timely = True
+            for ev, rtime in events:
+                src_key, crow, cmoment = direct_cited_by_event[ev.event_id]
+                if (
+                    rtime is None
+                    or cmoment is None
+                    or cmoment < rtime
+                    or (horizon is not None and after_frozen_horizon(cmoment, horizon))
+                ):
+                    all_direct_timely = False
+                    break
+                if all(crow is not other for _, other in direct_cited):
+                    direct_cited.append((src_key, crow))
+            if all_direct_timely and direct_cited:
+                return _PathologyDocumentationOutcome(
+                    "compliant",
+                    "pathology_result_documented",
+                    cited=tuple(direct_cited),
+                    checked=tuple(checked),
+                )
     extraction = await extract_pathology_documentation_facts(
         sampling=sampling, events=[event for event, _ in events], documents=documents, llm_client=llm_client,
     )
@@ -1962,6 +2176,20 @@ async def _typed_pathology_documentation(
                 state = "unknown"
             elif all(row is not other for _, other in cited):
                 cited.append((source, row))
+        elif not sampling and event.event_id in direct_cited_by_event:
+            src_key, crow, cmoment = direct_cited_by_event[event.event_id]
+            if (
+                report_time is not None
+                and cmoment is not None
+                and cmoment >= report_time
+                and not (horizon is not None and after_frozen_horizon(cmoment, horizon))
+            ):
+                state = "documented"
+                if all(crow is not other for _, other in cited):
+                    cited.append((src_key, crow))
+            elif state == "not_documented":
+                # 已确认病程明确引用病理编号与结论（已记录事实），但无法证实按时记录，绝不误判漏记违规
+                state = "unknown"
         if not sampling and state == "not_documented":
             # 只有闭合的终末范围能保留原未记录判定；出院后才出具的报告已在入口归为 not_applicable，
             # 在院运行期超出冻结时点的报告继续保留未到期（evaluation_window_not_mature）。
@@ -2050,11 +2278,54 @@ def _date_value(value: Any) -> date | None:
 
 
 def _course_record_date(row: Mapping[str, Any]) -> date | None:
-    # “今日/当日”只能绑定临床记录时间；文书提交时间不代表用药发生日期。
-    for key in ("record_time", "record_datetime"):
-        if value := _date_value(row.get(key)):
-            return value
+    # 临床记录时间优先（record_time / record_datetime）；若二者同在且日期冲突则拒收。
+    dates = {
+        value
+        for key in ("record_time", "record_datetime")
+        if (value := _date_value(row.get(key))) is not None
+    }
+    if len(dates) == 1:
+        return next(iter(dates))
     return None
+
+
+def _chemotherapy_submit_date_if_clean(row: Mapping[str, Any]) -> date | None:
+    """H05（05-02-01）：仅当 record_time/record_datetime 均缺失、无补录/跨日/修订冲突时，返回受控 submit_datetime 日期。"""
+    if any(_clean(row.get(k)) for k in ("record_time", "record_datetime")):
+        return None
+    if document_validity_issue(row):
+        return None
+    submit_dates = {
+        value
+        for key in ("submit_datetime", "submit_time")
+        if (value := _date_value(row.get(key))) is not None
+    }
+    if len(submit_dates) != 1:
+        return None
+    submit_date = next(iter(submit_dates))
+    # 存在跨日后续修订（last_modified_datetime 晚于提交日）视为修订冲突，拒绝用 submit_datetime 绑定“今日”
+    last_mod = _date_value(row.get("last_modified_datetime"))
+    if last_mod is not None and last_mod > submit_date:
+        return None
+    title_and_body = f"{_clean(row.get('document_title'))} {_course_record_text(row)}"
+    if _CHEMOTHERAPY_BACKFILL_OR_CROSSDAY_RE.search(title_and_body):
+        return None
+    # 若该病程正文存在显式日期且全部不同于 submit_date，说明可能跨日/补录，拒绝使用 submit_datetime
+    explicit_dates: set[date] = set()
+    for match in _CHEMOTHERAPY_EXPLICIT_DATE_PATTERN.finditer(title_and_body):
+        try:
+            explicit_dates.add(
+                datetime(
+                    int(match.group("year")),
+                    int(match.group("month")),
+                    int(match.group("day")),
+                ).date()
+            )
+        except ValueError:
+            continue
+    if explicit_dates and submit_date not in explicit_dates:
+        return None
+    return submit_date
 
 
 def _chemotherapy_time_state(
@@ -2062,8 +2333,14 @@ def _chemotherapy_time_state(
     prescribed: Any,
     drug_name: str,
     course_rows: Sequence[Mapping[str, Any]],
+    allow_submit_same_day: bool = False,
 ) -> str:
-    """将病程中的今日/当日绑定到文书日期，再与医嘱日期核对。"""
+    """将病程中的今日/当日绑定到文书日期，再与医嘱日期核对。
+
+    H05：当 record_time/record_datetime 缺失且 allow_submit_same_day=True 时，
+    仅允许在无补录/跨日/修订冲突且 submit_date == prescribed_date 时确认 matched；
+    submit_date != prescribed_date 严禁据此倒推 mismatched 缺陷，维持 unknown。
+    """
 
     prescribed_date = _date_value(prescribed)
     if prescribed_date is None:
@@ -2079,6 +2356,7 @@ def _chemotherapy_time_state(
         return "unknown"
 
     observed_dates: list[date] = []
+    submit_same_day_hit = False
     for row in candidates:
         row_text = _row_text(row)
         for match in _CHEMOTHERAPY_EXPLICIT_DATE_PATTERN.finditer(row_text):
@@ -2095,11 +2373,22 @@ def _chemotherapy_time_state(
         if _CHEMOTHERAPY_RELATIVE_DATE_PATTERN.search(row_text):
             if record_date := _course_record_date(row):
                 observed_dates.append(record_date)
+            elif allow_submit_same_day:
+                source_row = (
+                    row.get("_source_material_row")
+                    if isinstance(row.get("_source_material_row"), Mapping)
+                    else row
+                )
+                submit_date = _chemotherapy_submit_date_if_clean(source_row)
+                if submit_date is not None and submit_date == prescribed_date:
+                    submit_same_day_hit = True
 
     if prescribed_date in observed_dates:
         return "matched"
     if observed_dates:
         return "mismatched"
+    if submit_same_day_hit:
+        return "matched"
     return "unknown"
 
 
@@ -2225,13 +2514,16 @@ def _chemotherapy_fact_date(row: Mapping[str, Any], fact: Any) -> date | None:
     return next(iter(dates)) if len(dates) == 1 else None
 
 
-def _chemotherapy_fact_time_state(prescribed: Any, row: Mapping[str, Any], fact: Any) -> str:
-    """只用该条给药事实片段内的日期（今日/当日绑定临床记录时间）核对医嘱日期。"""
+def _chemotherapy_fact_time_state(
+    prescribed: Any, row: Mapping[str, Any], fact: Any, *, allow_submit_same_day: bool = False,
+) -> str:
+    """只用该条给药事实片段内的日期（今日/当日优先绑定临床记录时间，H05 同日无冲突且药名/剂量/用法一致时可受控回退 submit_datetime）核对医嘱日期。"""
 
     return _chemotherapy_time_state(
         prescribed=prescribed,
         drug_name="",
         course_rows=(_project_course_clause(row, _chemotherapy_fact_date_text(row, fact)),),
+        allow_submit_same_day=allow_submit_same_day,
     )
 
 
@@ -2253,7 +2545,7 @@ def _chemotherapy_candidate_course_rows(
         text = _course_record_text(row)
         if not text:
             continue
-        record_date = _course_record_date(row)
+        record_date = _course_record_date(row) or _chemotherapy_submit_date_if_clean(row)
         in_window = record_date is not None and any(
             -1 <= (record_date - value).days <= 7 for value in prescribed_dates
         )
@@ -2492,7 +2784,14 @@ async def _typed_chemotherapy_comparison(
             if _normalized_comparison_text(event["route"]) not in route_text:
                 event_fields["route"] = "mismatched"
                 field_results["route"] = "mismatched"
-            time_state = _chemotherapy_fact_time_state(event["prescribed"], row, fact)
+            # H05：仅在医嘱用药事实（药名、剂量、用法）一致时，才允许“今日/当日”受控结合无冲突同日 submit_datetime 定位日期
+            order_facts_consistent = "mismatched" not in event_fields.values() and "unknown" not in event_fields.values()
+            time_state = _chemotherapy_fact_time_state(
+                event["prescribed"],
+                row,
+                fact,
+                allow_submit_same_day=order_facts_consistent,
+            )
             # 只声明已唯一归属且原文明确记录的不一致；缺引用不能算正面证明。
             if positive_rows is not None and (
                 time_state == "mismatched" or (time_state == "matched" and (
@@ -3254,6 +3553,43 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                 completion_tokens += usage.completion_tokens
                 total_tokens += usage.total_tokens
                 api_time += usage.api_time
+                # H06（08-01-04）：当结构化诊断表均为空且未能确诊恶性时，允许从完整有效出院记录正文
+                # 提取显式出院诊断回退交由 malignancy_fact 核验（绝不把疑诊待排判为确诊恶性，保留 S05 复核）。
+                if (
+                    malignancy.state == "unknown"
+                    and not source_for_rule("diagnosis").rows
+                    and not source_for_rule("discharge_record_diagnosis").rows
+                    and discharge_record.state == "present"
+                    and discharge_record.rows
+                    and not _has_explicit_malignancy_suspicion(
+                        discharge_material=discharge_record,
+                        uncertain_rows=(),
+                    )
+                ):
+                    fallback_diag_rows = _extract_discharge_record_fallback_diagnosis_rows(
+                        discharge_record
+                    )
+                    if fallback_diag_rows and not any(
+                        _DISCHARGE_DIAG_SUSPICION_RE.search(_clean(r.get("diagnosis_name")))
+                        for r in fallback_diag_rows
+                    ):
+                        fallback_sources = (
+                            MalignancySource(
+                                "discharge_record_diagnosis",
+                                "present",
+                                fallback_diag_rows,
+                                required_for_absence=False,
+                            ),
+                        )
+                        fallback_malignancy = await shared_malignancy.resolve(fallback_sources)
+                        fb_usage = shared_malignancy.claim_usage(fallback_malignancy)
+                        llm_call_count += fb_usage.llm_call_count
+                        prompt_tokens += fb_usage.prompt_tokens
+                        completion_tokens += fb_usage.completion_tokens
+                        total_tokens += fb_usage.total_tokens
+                        api_time += fb_usage.api_time
+                        if fallback_malignancy.state in {"confirmed", "technical_error"}:
+                            malignancy = fallback_malignancy
                 if chemotherapy_orders.state == "empty" and material_review_active():
                     if malignancy.state == "technical_error":
                         emit_outcome(
@@ -3459,6 +3795,43 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                 completion_tokens += usage.completion_tokens
                 total_tokens += usage.total_tokens
                 api_time += usage.api_time
+                # H06（08-01-04）：当结构化诊断表均为空且未能确诊恶性时，允许从完整有效出院记录正文
+                # 提取显式出院诊断回退交由 malignancy_fact 核验（绝不把疑诊待排判为确诊恶性，保留 S05 复核）。
+                if (
+                    malignancy.state == "unknown"
+                    and not source_for_rule("diagnosis").rows
+                    and not source_for_rule("discharge_record_diagnosis").rows
+                    and discharge_record.state == "present"
+                    and discharge_record.rows
+                    and not _has_explicit_malignancy_suspicion(
+                        discharge_material=discharge_record,
+                        uncertain_rows=(),
+                    )
+                ):
+                    fallback_diag_rows = _extract_discharge_record_fallback_diagnosis_rows(
+                        discharge_record
+                    )
+                    if fallback_diag_rows and not any(
+                        _DISCHARGE_DIAG_SUSPICION_RE.search(_clean(r.get("diagnosis_name")))
+                        for r in fallback_diag_rows
+                    ):
+                        fallback_sources = (
+                            MalignancySource(
+                                "discharge_record_diagnosis",
+                                "present",
+                                fallback_diag_rows,
+                                required_for_absence=False,
+                            ),
+                        )
+                        fallback_malignancy = await shared_malignancy.resolve(fallback_sources)
+                        fb_usage = shared_malignancy.claim_usage(fallback_malignancy)
+                        llm_call_count += fb_usage.llm_call_count
+                        prompt_tokens += fb_usage.prompt_tokens
+                        completion_tokens += fb_usage.completion_tokens
+                        total_tokens += fb_usage.total_tokens
+                        api_time += fb_usage.api_time
+                        if fallback_malignancy.state in {"confirmed", "technical_error"}:
+                            malignancy = fallback_malignancy
                 if malignancy.state == "technical_error":
                     emit_outcome(
                         rule_id,
@@ -4167,6 +4540,16 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
             status, reason_code, display_facts, explicit_missing_rows = outcome
             assert evidence_materials is not None
             scope = evidence_materials.scope("discharge_record")
+            single_doc_evaluable = (
+                status == "non_compliant"
+                and material_review_active()
+                and single_document_content_defect_evaluable(
+                    rule_id,
+                    evidence_materials,
+                    source_key="discharge_record",
+                    rows=discharge.rows,
+                )
+            )
             emit_outcome(
                 rule_id,
                 status,
@@ -4176,7 +4559,12 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                 fact_refs=refs,
                 positive_document_refs=(
                     typed_document_refs(("discharge_record", explicit_missing_rows))
-                    if scope is None or scope.get("status") in AFFIRMATIVE_SCOPE_STATES else ()
+                    if (
+                        single_doc_evaluable
+                        or scope is None
+                        or scope.get("status") in AFFIRMATIVE_SCOPE_STATES
+                    )
+                    else ()
                 ),
             )
             continue

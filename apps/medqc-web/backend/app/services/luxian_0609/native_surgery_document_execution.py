@@ -177,6 +177,42 @@ def _extract_labeled_anesthesia_methods(raw_text: Any) -> list[str]:
     ]
 
 
+_ANESTHESIA_METHOD_PROSE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("全身麻醉", re.compile(r"气管插管(?:静吸复合)?全(?:身)?麻(?:醉)?|全(?:身)?麻醉|静吸复合麻醉|全麻下")),
+    ("椎管内麻醉", re.compile(r"腰硬联合麻醉|连续硬膜外麻醉|硬膜外麻醉|蛛网膜下腔阻滞|腰麻下|椎管内麻醉")),
+    ("神经阻滞", re.compile(r"(?:超声引导下)?(?:臂丛|颈丛|股神经|坐骨神经|腰丛|肋间|椎旁)?神经阻滞(?:麻醉)?")),
+    ("静脉麻醉", re.compile(r"(?:无痛)?(?:全身)?静脉麻醉|静脉复合麻醉|静脉全麻")),
+    ("局部浸润麻醉", re.compile(r"局部浸润麻醉|表面麻醉|局部麻醉|局麻下")),
+)
+_ANESTHESIA_PROSE_NEGATION_RE = re.compile(r"(?:未行|未予|拒绝|取消|暂缓|既往|曾于外院|拟行|计划行)")
+
+
+def _extract_substantive_prose_anesthesia_methods(row: Mapping[str, Any]) -> list[str]:
+    """从实质完整的麻醉记录/手术经过正文中受控抽取明确麻醉方式（绝不从空壳/模板或否定/既往语境抽取）。"""
+    from .positive_evidence_admission import is_template_or_non_clinical_text
+
+    texts = [
+        _clean(row.get(field))
+        for field in ("record_content", "surgery_process")
+        if _clean(row.get(field))
+    ]
+    if not texts:
+        return []
+    combined = "\n".join(texts)
+    if is_template_or_non_clinical_text(combined):
+        return []
+    found: list[str] = []
+    for canonical, pattern in _ANESTHESIA_METHOD_PROSE_PATTERNS:
+        for match in pattern.finditer(combined):
+            prefix = combined[max(0, match.start() - 12) : match.start()]
+            if _ANESTHESIA_PROSE_NEGATION_RE.search(prefix):
+                continue
+            if canonical not in found:
+                found.append(canonical)
+            break
+    return found
+
+
 def _anesthesia_record_method_state(row: Mapping[str, Any]) -> tuple[str, str]:
     """解析单份麻醉记录单的麻醉方式状态，显式区分 missing / conflict / local / non_local。"""
     structured = [
@@ -186,7 +222,9 @@ def _anesthesia_record_method_state(row: Mapping[str, Any]) -> tuple[str, str]:
         and not _STRUCTURED_ABSENT_VALUE_PATTERN.fullmatch(value)
     ]
     labeled = _extract_labeled_anesthesia_methods(row.get("record_content"))
-    all_methods = tuple(dict.fromkeys((*structured, *labeled)))
+    # H07-1：结构化与显式标签均缺失时，允许从实质完整正文受控抽取麻醉方式（绝不从空壳麻醉单抽取）
+    prose = _extract_substantive_prose_anesthesia_methods(row) if not (structured or labeled) else []
+    all_methods = tuple(dict.fromkeys((*structured, *labeled, *prose)))
     if not all_methods:
         return "missing", ""
     local_flags = {_is_local_anesthesia_method(m) for m in all_methods}
@@ -195,12 +233,86 @@ def _anesthesia_record_method_state(row: Mapping[str, Any]) -> tuple[str, str]:
     state = "local" if next(iter(local_flags)) else "non_local"
     if structured:
         return state, structured[0]
-    unique_labeled = tuple(dict.fromkeys(labeled))
+    unique_candidates = tuple(dict.fromkeys((*labeled, *prose)))
     return (
-        (state, unique_labeled[0])
-        if len(unique_labeled) == 1
-        else (state, sorted(unique_labeled)[0])
+        (state, unique_candidates[0])
+        if len(unique_candidates) == 1
+        else (state, sorted(unique_candidates)[0])
     )
+
+
+def _postane_surveil_fallback_method_for_session(
+    *,
+    procedure_rows: Sequence[Mapping[str, Any]],
+    anesthesia_rows: Sequence[Mapping[str, Any]],
+    materials: Luxian0609EvidenceMaterialStore | None,
+    total_sessions: int = 1,
+) -> tuple[str, str]:
+    """H07-1：结构化 anesthesia_method 缺失时，受控回退至同台 postane_surveil_record.anesthesia_method。
+
+    仅补充麻醉方式元数据，绝不替代缺失或空壳的麻醉记录单；若存在多台歧义或方式冲突则 fail-closed。
+    """
+    if materials is None or (
+        hasattr(materials, "has_source") and not materials.has_source("postane_surveil_record")
+    ):
+        return "missing", ""
+    try:
+        postane_rows = tuple(materials.rows("postane_surveil_record"))
+    except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable, KeyError):
+        return "missing", ""
+    if not postane_rows:
+        return "missing", ""
+
+    session_rows = (*procedure_rows, *anesthesia_rows)
+    id_fields = ("surgery_id", "application_id", "anesthesia_id", "operation_id")
+    session_ids = {
+        (field, _clean(row.get(field)))
+        for row in session_rows
+        for field in id_fields
+        if _clean(row.get(field))
+    }
+    session_dates = {
+        begin.date()
+        for row in session_rows
+        if (begin := _anesthesia_surgery_begin_time(row)[0]) is not None
+    }
+
+    matched_postane: list[Mapping[str, Any]] = []
+    for prow in postane_rows:
+        if any(conflicting_surgery_keys(srow, prow) for srow in session_rows):
+            continue
+        p_ids = {
+            (field, _clean(prow.get(field)))
+            for field in id_fields
+            if _clean(prow.get(field))
+        }
+        if session_ids and (session_ids & p_ids):
+            matched_postane.append(prow)
+            continue
+        if total_sessions == 1 and len(postane_rows) == 1:
+            p_time = _visit_datetime(
+                prow.get("surgery_begin_time")
+                or prow.get("anesthesia_end_time")
+                or prow.get("record_time")
+                or prow.get("record_datetime")
+            )
+            if not session_dates or p_time is None or 0 <= (p_time.date() - min(session_dates)).days <= 3:
+                matched_postane.append(prow)
+
+    if not matched_postane:
+        return "missing", ""
+    methods: set[str] = set()
+    for prow in matched_postane:
+        m = _clean(prow.get("anesthesia_method") or prow.get("method"))
+        if m and not _STRUCTURED_ABSENT_VALUE_PATTERN.fullmatch(m):
+            methods.add(m)
+    if not methods:
+        return "missing", ""
+    local_flags = {_is_local_anesthesia_method(m) for m in methods}
+    if len(local_flags) > 1:
+        return "conflict", ""
+    state = "local" if next(iter(local_flags)) else "non_local"
+    return state, sorted(methods)[0]
 
 
 def _anesthesia_record_method_has_conflict(row: Mapping[str, Any]) -> bool:
@@ -715,8 +827,20 @@ def _typed_anesthesia_trigger(
                 )
             )
 
-        # 麻醉记录存在但方式字段没有可靠值时，只能证明“已实施”，不能
-        # 把未知方式擅自视为非局部麻醉。
+        # 麻醉记录存在但方式字段没有可靠值时，先尝试受控回退至同台 postane_surveil_record.anesthesia_method；
+        # 若仍缺失则只能证明“已实施”，不能把未知方式擅自视为非局部麻醉。
+        if not candidates or all(not m for _, m, _ in candidates):
+            fallback_state, fallback_method = _postane_surveil_fallback_method_for_session(
+                procedure_rows=formal_rows,
+                anesthesia_rows=anesthesia_record_rows,
+                materials=materials,
+                total_sessions=max(1, len(formal_rows), len(anesthesia_record_rows)),
+            )
+            if fallback_state == "conflict":
+                return "present", "", "postane_surveil_record"
+            if fallback_method:
+                trigger_src = "anesthesia_record" if anesthesia_record_rows else "surgery_record"
+                candidates.append(("present", fallback_method, trigger_src))
         if _typed_observation_state(snapshot, "anesthesia_record") == "available":
             candidates.append(("present", "", "anesthesia_record"))
     if not candidates:
@@ -2532,27 +2656,167 @@ def _anesthesia_surgery_begin_time(row: Mapping[str, Any]) -> tuple[datetime | N
     return (next(iter(values)), False) if len(values) == 1 else (None, bool(values))
 
 
-def _anesthesia_conflicts_with_procedure(
-    procedure: Mapping[str, Any], record: Mapping[str, Any]
-) -> bool:
-    """只比对双方明示的手术时间，麻醉结束时间不等于手术结束时间。"""
-    if conflicting_surgery_keys(procedure, record):
-        return True
-    begin, conflict = _anesthesia_surgery_begin_time(record)
-    expected, expected_conflict = _anesthesia_surgery_begin_time(procedure)
-    if conflict or expected_conflict or (begin and expected and begin != expected):
-        return True
-    ends = {
+def _anesthesia_row_time_bounds(
+    row: Mapping[str, Any], *, include_anesthesia_fields: bool = False,
+) -> tuple[datetime | None, datetime | None, bool]:
+    """提取手术或麻醉记录的有效时间区间 [start, end] 及冲突标记（严禁自设固定 ±60 分钟容差）。"""
+    surg_begin, begin_conflict = _anesthesia_surgery_begin_time(row)
+    if begin_conflict:
+        return None, None, True
+    surg_ends = {
         _visit_datetime(value)
-        for row in (record, procedure)
         for key in ("surgery_end_time", "surgery_end_datetime")
         if _clean(value := row.get(key))
     }
-    if None in ends or len(ends) > 1:
+    if None in surg_ends or len(surg_ends) > 1:
+        return None, None, True
+    surg_end = next(iter(surg_ends), None)
+    if surg_begin is not None and surg_end is not None and surg_end < surg_begin:
+        return None, None, True
+
+    if not include_anesthesia_fields:
+        return surg_begin, surg_end, False
+
+    anes_begins = {
+        _visit_datetime(value)
+        for key in ("anesthesia_begin_time", "anesthesia_begin_datetime")
+        if _clean(value := row.get(key))
+    }
+    anes_ends = {
+        _visit_datetime(value)
+        for key in ("anesthesia_end_time", "anesthesia_end_datetime")
+        if _clean(value := row.get(key))
+    }
+    if None in anes_begins or len(anes_begins) > 1 or None in anes_ends or len(anes_ends) > 1:
+        return None, None, True
+    anes_begin = next(iter(anes_begins), None)
+    anes_end = next(iter(anes_ends), None)
+    if anes_begin is not None and anes_end is not None and anes_end < anes_begin:
+        return None, None, True
+    # 同一麻醉记录单内：若同时明示手术结束时间与麻醉结束时间，手术结束不得跨日或晚于麻醉结束
+    if surg_end is not None and anes_end is not None and surg_end > anes_end:
+        return None, None, True
+
+    starts = [t for t in (surg_begin, anes_begin) if t is not None]
+    ends = [t for t in (surg_end, anes_end) if t is not None]
+    start = min(starts) if starts else None
+    end = max(ends) if ends else None
+    if start is not None and end is not None and end < start:
+        return None, None, True
+    return start, end, False
+
+
+def _procedure_names_conflict(procedure: Mapping[str, Any], record: Mapping[str, Any]) -> bool:
+    """当手术记录与麻醉记录均显式写明术式名称时，拦截明确侧别或部位矛盾。"""
+    p_name = _clean(procedure.get("surgery_name") or procedure.get("operation_name"))
+    r_name = _clean(record.get("surgery_name") or record.get("operation_name"))
+    if not p_name or not r_name:
+        return False
+    p_norm = re.sub(r"[\s,，。；;：:()（）\-－_]+", "", p_name).lower()
+    r_norm = re.sub(r"[\s,，。；;：:()（）\-－_]+", "", r_name).lower()
+    if p_norm == r_norm or p_norm in r_norm or r_norm in p_norm:
+        return False
+    p_left, p_right = ("左" in p_norm and "双" not in p_norm), ("右" in p_norm and "双" not in p_norm)
+    r_left, r_right = ("左" in r_norm and "双" not in r_norm), ("右" in r_norm and "双" not in r_norm)
+    if (p_left and r_right) or (p_right and r_left):
         return True
-    end = next(iter(ends), None)
-    start = expected or begin
-    return start is not None and end is not None and end < start
+    # 共享连续 2 字医学词干则认为可能一致；完全无交集则判术式冲突
+    p_bigrams = {p_norm[i : i + 2] for i in range(len(p_norm) - 1)} if len(p_norm) >= 2 else {p_norm}
+    r_bigrams = {r_norm[i : i + 2] for i in range(len(r_norm) - 1)} if len(r_norm) >= 2 else {r_norm}
+    generic = {"手术", "切除", "修补", "成形", "镜下", "术中", "探查"}
+    return not bool((p_bigrams & r_bigrams) - generic)
+
+
+def _shared_surgery_event_id(procedure: Mapping[str, Any], record: Mapping[str, Any]) -> bool:
+    return any(
+        _clean(record.get(field)) and _clean(record.get(field)) == _clean(procedure.get(field))
+        for field in ("surgery_id", "operation_id", "application_id", "anesthesia_id")
+    )
+
+
+def _anesthesia_intervals_reasonably_correspond(
+    procedure: Mapping[str, Any],
+    record: Mapping[str, Any],
+    *,
+    has_shared_id: bool = False,
+) -> tuple[bool, bool]:
+    """H07-1（04-04-03）：移除起止时间零秒差全等强约束，按区间重叠/包含与同日一致性判断对应关系。
+
+    返回 (corresponds, has_conflict)：
+    - 双方均有有效时间区间 [s_start, s_end] 与 [a_start, a_end]：区间重叠即合理对应（绝不设固定 ±60 分钟统一容差）；
+    - 一方为区间、另一方为单点：单点落入对方区间即合理对应；
+    - 双方均为单点：跨日一律冲突；同日精确相等或日期精度(00:00)直接对应；同日不同时刻仅在存在共享手术事件 ID
+      或双方显式术式名一致时对应，绝不按条数或最近时间硬配。
+    """
+    s_start, s_end, s_conf = _anesthesia_row_time_bounds(procedure, include_anesthesia_fields=False)
+    a_start, a_end, a_conf = _anesthesia_row_time_bounds(record, include_anesthesia_fields=True)
+    if s_conf or a_conf:
+        return False, True
+    # 核验麻醉单自身明示的手术结束时间：不得早于手术开始时间，也不得与手术记录的手术结束日期跨日冲突
+    rec_surg_end = next(
+        (
+            _visit_datetime(value)
+            for key in ("surgery_end_time", "surgery_end_datetime")
+            if _clean(value := record.get(key))
+        ),
+        None,
+    )
+    if rec_surg_end is not None:
+        if s_start is not None and rec_surg_end < s_start:
+            return False, True
+        if s_end is not None and rec_surg_end.date() != s_end.date():
+            return False, True
+    if s_start is not None and a_end is not None and a_end < s_start:
+        return False, True
+    if s_start is None or a_start is None:
+        return False, False
+    # 若任一方有时间区间，按数学区间相交/点落区间判断（覆盖麻醉早于开台/晚于关腹及手麻记录数分钟录入差）
+    if s_end is not None and a_end is not None:
+        overlaps = max(s_start, a_start) <= min(s_end, a_end)
+        return (True, False) if overlaps else (False, True)
+    if s_end is not None:
+        in_interval = s_start <= a_start <= s_end
+        return (True, False) if in_interval else (False, True)
+    if a_end is not None:
+        in_interval = a_start <= s_start <= a_end
+        return (True, False) if in_interval else (False, True)
+    # 双方均仅有开始时刻、无结束时刻
+    if s_start.date() != a_start.date():
+        return False, True
+    if s_start == a_start or s_start.time() == datetime.min.time() or a_start.time() == datetime.min.time():
+        return True, False
+    p_named = bool(_clean(procedure.get("surgery_name") or procedure.get("operation_name")))
+    r_named = bool(_clean(record.get("surgery_name") or record.get("operation_name")))
+    if has_shared_id or (p_named and r_named and not _procedure_names_conflict(procedure, record)):
+        return True, False
+    return False, True
+
+
+def _anesthesia_conflicts_with_procedure(
+    procedure: Mapping[str, Any], record: Mapping[str, Any]
+) -> bool:
+    """H07-1（04-04-03）：校验手术记录与麻醉记录的键、坐标、术式与时间区间一致性，移除零秒差全等硬约束。"""
+    from .exam_order_linkage import scope_coordinates_conflict
+
+    if scope_coordinates_conflict(procedure, record):
+        return True
+    if conflicting_surgery_keys(procedure, record):
+        return True
+    if _procedure_names_conflict(procedure, record):
+        return True
+    has_shared_id = _shared_surgery_event_id(procedure, record)
+    corresponds, has_conflict = _anesthesia_intervals_reasonably_correspond(
+        procedure, record, has_shared_id=has_shared_id,
+    )
+    if has_conflict:
+        return True
+    # 双方均缺起止时间时不判冲突（由上层决定是否允许唯一单台关联）
+    if not corresponds:
+        s_start, _, _ = _anesthesia_row_time_bounds(procedure, include_anesthesia_fields=False)
+        a_start, _, _ = _anesthesia_row_time_bounds(record, include_anesthesia_fields=True)
+        if s_start is not None and a_start is not None:
+            return True
+    return False
 
 
 def _sample_confirms_local_anesthetic(
@@ -2689,6 +2953,28 @@ def _typed_038_session_outcome(
                 return _SurgeryDocumentOutcome(rule_id, "data_gap", "anesthesia_method_unavailable", "program")
             if srg_state in {"local", "non_local"}:
                 group_states.add(srg_state)
+        if not group_states:
+            # H07-1：手术记录结构化麻醉方式缺失时，受控回退至同台 postane_surveil_record.anesthesia_method
+            # 或手术经过实质正文抽取（绝不代填空壳麻醉记录单）
+            fallback_state, _ = _postane_surveil_fallback_method_for_session(
+                procedure_rows=group,
+                anesthesia_rows=(),
+                materials=materials,
+                total_sessions=len(groups),
+            )
+            if fallback_state == "conflict":
+                return _SurgeryDocumentOutcome(rule_id, "data_gap", "anesthesia_method_unavailable", "program")
+            if fallback_state in {"local", "non_local"}:
+                group_states.add(fallback_state)
+            else:
+                prose_methods = [
+                    m for row in group for m in _extract_substantive_prose_anesthesia_methods(row)
+                ]
+                if prose_methods:
+                    prose_flags = {_is_local_anesthesia_method(m) for m in prose_methods}
+                    if len(prose_flags) > 1:
+                        return _SurgeryDocumentOutcome(rule_id, "data_gap", "anesthesia_method_unavailable", "program")
+                    group_states.add("local" if next(iter(prose_flags)) else "non_local")
         if len(group_states) != 1:
             return _SurgeryDocumentOutcome(rule_id, "data_gap", "anesthesia_method_unavailable", "program")
         if next(iter(group_states)) == "non_local":
@@ -2707,7 +2993,8 @@ def _typed_038_session_outcome(
     covered: set[int] = set()
     for row in rows:
         begin, time_conflict = _anesthesia_surgery_begin_time(row)
-        if time_conflict:
+        a_start, a_end, a_bounds_conflict = _anesthesia_row_time_bounds(row, include_anesthesia_fields=True)
+        if time_conflict or a_bounds_conflict:
             return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
         # 麻醉单自身结构化与正文方式（或正文多标签）冲突时直接失败关闭。
         rec_state, _ = _anesthesia_record_method_state(row)
@@ -2716,17 +3003,27 @@ def _typed_038_session_outcome(
         candidates: set[int] = set()
         for index, group in enumerate(groups):
             business_match = any(
-                _clean(row.get(field)) and _clean(row.get(field)) == _clean(component.get(field))
-                for component in group for field in ("surgery_id", "application_id", "anesthesia_id")
+                _shared_surgery_event_id(component, row)
+                for component in group
             )
             event_begin = begins[index]
-            time_match = begin is not None and (
+            exact_or_date_match = begin is not None and (
                 begin == event_begin
-                or event_begin.time() == datetime.min.time()
-                and begin.date() == event_begin.date()
-                and sum(value.date() == begin.date() for value in begins) == 1
+                or (
+                    event_begin.time() == datetime.min.time()
+                    and begin.date() == event_begin.date()
+                    and sum(value.date() == begin.date() for value in begins) == 1
+                )
             )
-            if business_match and begin is not None and not time_match:
+            interval_corresponds = any(
+                _anesthesia_intervals_reasonably_correspond(
+                    component, row, has_shared_id=business_match
+                )[0]
+                and not _anesthesia_conflicts_with_procedure(component, row)
+                for component in group
+            )
+            time_match = exact_or_date_match or interval_corresponds
+            if business_match and (begin is not None or a_start is not None) and not time_match:
                 return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
             if business_match or time_match:
                 if material_review_active() and all(_anesthesia_conflicts_with_procedure(item, row) for item in group):
@@ -2737,10 +3034,10 @@ def _typed_038_session_outcome(
                 candidates.add(index)
         if len(candidates) == 1:
             covered.update(candidates)
-        elif len(groups) == len(rows) == 1 and begin is None:
+        elif len(groups) == len(rows) == 1 and begin is None and a_start is None:
             # 唯一台次、唯一记录保留既有存在性口径；多份记录仍需各自关联证据。
             covered.add(0)
-        elif candidates or begin is None:
+        elif candidates or (begin is None and a_start is None):
             return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
     missing = bool(required - covered)
     if missing and material_review_active():

@@ -388,9 +388,10 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "first_course_record", "daily_course_record", "senior_course_record",
     ),
     "LX0609-06-03-02": (
-        # 时限未到（在院运行中）与出院终末须区分评价。
+        # 时限未到（在院运行中）与出院终末须区分评价；无培养方案 B 核验需同快照读取出院/病程正文。
         "evaluation_context.horizon", "inpat_registration.discharge_horizon",
         "inpat_nondrug_order.exam_lab_order", "labtest_master", "labtest_item_report",
+        "discharge_record", "daily_course_record", "senior_course_record",
     ),
     "LX0609-06-01-02": (
         "inpat_nondrug_order.exam_lab_order",

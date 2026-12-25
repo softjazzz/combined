@@ -26,9 +26,16 @@ from .consultation_measure_check import check_consultation_measures
 from .consultation_order_scope import measure_is_declined, order_window_start
 from .consultation_disposition_record import (
     RULE_ID as DISPOSITION_RECORD_RULE_ID,
+    check_course_reconstructed_consultations,
     check_disposition_record,
+    has_complete_cdm_disposition_evidence,
+    has_course_consultation_clue,
+    is_effective_consultation_order,
+    is_verified_consultation_absence,
     needs_followup_patient_refusal_check,
     needs_order_execution_check,
+    record_verified_consultation_absence,
+    verify_consultation_absence,
     verify_followup_patient_refusal,
     verify_order_execution,
 )
@@ -5117,6 +5124,7 @@ def _decision(
     snapshot: Luxian0609EvidenceSnapshot,
     fact_refs: Sequence[str] = (),
     positive_document_refs: Sequence[str] = (),
+    affirmative_applicability: bool = False,
 ) -> RuleDecision:
     # 正式决策中，候选未能完整投递是资料不足，并非证据相互冲突。
     # 兼容入口的旧状态仍保留，typed 路径按本规则允许的资料不足合同交付。
@@ -5137,6 +5145,7 @@ def _decision(
         fact_refs=tuple(dict.fromkeys(str(reference) for reference in fact_refs if reference)),
         evaluator_version=_EVALUATOR_VERSION,
         positive_document_refs=tuple(positive_document_refs),
+        affirmative_applicability=bool(affirmative_applicability),
     )
 
 
@@ -5159,6 +5168,7 @@ def _finish(
     decision_rule_ids: frozenset[str] = frozenset(),
     fact_refs_by_rule: Mapping[str, Sequence[str]] | None = None,
     positive_document_refs_by_rule: Mapping[str, Sequence[str]] | None = None,
+    affirmative_applicability_by_rule: Mapping[str, bool] | None = None,
 ) -> NativeConsultationEpisodeExecutionResult:
     decisions = tuple(
         _decision(
@@ -5168,6 +5178,9 @@ def _finish(
             snapshot=evidence_snapshot,
             fact_refs=(fact_refs_by_rule or {}).get(rule_id, ()),
             positive_document_refs=(positive_document_refs_by_rule or {}).get(rule_id, ()),
+            affirmative_applicability=bool(
+                (affirmative_applicability_by_rule or {}).get(rule_id, False)
+            ),
         )
         for rule_id in selected
         if rule_id in decision_rule_ids and evidence_snapshot is not None
@@ -6939,7 +6952,12 @@ async def _execute_disposition_rule(
 ) -> NativeConsultationEpisodeExecutionResult:
     typed = frozenset(decision_rule_ids)
     from ..automatic_material_scope import source_scope, source_scope_query_healthy
-    from ..material_review import material_review_active, source_coverage_proven
+    from ..material_review import (
+        material_review_active,
+        single_document_deficiency_evaluable,
+        source_coverage_proven,
+        submitted_sample_has_sources,
+    )
     from .consultation_disposition_record import (
         DispositionRecordOutcome,
         has_active_consultation_order_rows,
@@ -6948,6 +6966,7 @@ async def _execute_disposition_rule(
 
     positive_document_refs = ()
     no_consultation_order_verified = False
+    affirmative_absence_na = False
     try:
         rows, document_issue = usable_documents(_read_rows(
             institute_id=institute_id, patient_id=patient_id, visit_id=visit_id, source_schema=source_schema,
@@ -6968,16 +6987,22 @@ async def _execute_disposition_rule(
                     else doc
                     for doc in documents
                 )
-        outcome = await check_disposition_record(documents=documents, llm_client=llm_client)
-        # 零会诊记录时交叉核验非药品医嘱：若存在未撤销的会诊医嘱，绝不得判为不适用，必须退回 data_gap。
-        if (
-            not documents
-            and not document_issue
-            and outcome.status == "not_applicable"
-            and evidence_materials is not None
-        ):
+        rows_by_doc_ref: dict[str, Mapping[str, Any]] = {
+            f"{_SOURCE_KEY}-{idx}": row for idx, row in enumerate(rows, start=1)
+        }
+        order_records: list[dict[str, str]] = []
+        followup_documents: list[dict[str, str]] = []
+        reconstructed_course_docs: list[dict[str, str]] = []
+        discharge_narrative_docs: list[dict[str, str]] = []
+        has_near_discharge = False
+
+        if not documents and not document_issue:
+            # 零会诊记录时优先遵循主干 #258 精确非子串会诊医嘱撤销保护与双源覆盖证明，
+            # 同时保留 #254 H03 病程会诊还原及未证覆盖时的受控无会诊正向核验。
+            nondrug_rows: tuple[Mapping[str, Any], ...] | None = None
+            nd_order_unhealthy = False
             try:
-                nondrug_rows = _read_rows(
+                raw_nd = _read_rows(
                     source_key="inpat_nondrug_order",
                     institute_id=institute_id,
                     patient_id=patient_id,
@@ -6985,22 +7010,136 @@ async def _execute_disposition_rule(
                     source_schema=source_schema,
                     evidence_materials=evidence_materials,
                     evidence_snapshot=evidence_snapshot,
+                    allow_truncated=False,
                 )
+                nondrug_rows = tuple(raw_nd)
             except (_SourceGap, _SourceTechnical):
-                nondrug_rows = None
-            if nondrug_rows is not None and has_active_consultation_order_rows(nondrug_rows):
+                nd_order_unhealthy = True
+            has_active_consult_orders = bool(
+                nondrug_rows is not None and has_active_consultation_order_rows(nondrug_rows)
+            )
+            effective_consult_orders = (
+                tuple(row for row in nondrug_rows if has_active_consultation_order_rows((row,)))
+                if nondrug_rows is not None
+                else ()
+            )
+            for src_key in ("senior_course_record", "daily_course_record", "discharge_record"):
+                try:
+                    src_rows = _read_rows(
+                        source_key=src_key,
+                        institute_id=institute_id,
+                        patient_id=patient_id,
+                        visit_id=visit_id,
+                        source_schema=source_schema,
+                        evidence_materials=evidence_materials,
+                        evidence_snapshot=evidence_snapshot,
+                        allow_truncated=False,
+                    )
+                except (_SourceGap, _SourceTechnical):
+                    continue
+                usable_src, _ = usable_documents(src_rows)
+                for idx, row in enumerate(usable_src, start=1):
+                    parts = [
+                        _clean(row.get(field))
+                        for field in (
+                            "document_title",
+                            "record_content",
+                            "treatment_course",
+                            "treatment_process",
+                            "discharge_order",
+                        )
+                    ]
+                    text = _clean("；".join(part for part in parts if part))
+                    if not text or _is_pure_signature_template(text):
+                        continue
+                    entry = {
+                        "ref": f"course-recon-{src_key}-{idx}",
+                        "source": src_key,
+                        "material_ref": _clean(row.get("_material_document_ref")),
+                        "time": _clean(
+                            authoritative_document_time_value(row)
+                            or row.get("discharge_datetime")
+                            or row.get("discharge_time")
+                        ),
+                        "text": text,
+                    }
+                    if src_key == "discharge_record":
+                        discharge_narrative_docs.append(entry)
+                    else:
+                        reconstructed_course_docs.append(entry)
+
+            if has_course_consultation_clue(reconstructed_course_docs):
+                outcome = await check_course_reconstructed_consultations(
+                    course_documents=tuple(reconstructed_course_docs),
+                    consultation_orders=effective_consult_orders,
+                    discharge_documents=tuple(discharge_narrative_docs),
+                    llm_client=llm_client,
+                )
+                if (
+                    outcome.status == "not_applicable"
+                    and outcome.reason == "trigger_absent_complete"
+                    and not has_active_consult_orders
+                    and not nd_order_unhealthy
+                ):
+                    record_verified_consultation_absence(
+                        snapshot=evidence_snapshot,
+                        materials=evidence_materials,
+                    )
+            elif has_active_consult_orders:
+                # 存在未撤销会诊医嘱时（以主干 #258 精确非子串撤销保护为准），绝不得判不适用。
                 outcome = DispositionRecordOutcome("data_gap", "source_empty")
-            elif nondrug_rows is not None and source_coverage_proven(
-                evidence_materials, _SOURCE_KEY, "inpat_nondrug_order"
+            elif (
+                nondrug_rows is not None
+                and evidence_materials is not None
+                and source_coverage_proven(evidence_materials, _SOURCE_KEY, "inpat_nondrug_order")
             ):
                 no_consultation_order_verified = True
+                outcome = await check_disposition_record(documents=documents, llm_client=llm_client)
+            elif (
+                material_review_active()
+                and evidence_snapshot is not None
+                and evidence_materials is not None
+            ):
+                all_narratives = (*discharge_narrative_docs, *reconstructed_course_docs)
+                if all_narratives and not nd_order_unhealthy and llm_client is not None:
+                    absence_res = await verify_consultation_absence(
+                        snapshot=evidence_snapshot,
+                        materials=evidence_materials,
+                        llm_client=llm_client,
+                        narrative_documents=all_narratives,
+                    )
+                    if absence_res.confirmed_absent:
+                        outcome = DispositionRecordOutcome(
+                            "not_applicable",
+                            "trigger_absent_complete",
+                            (),
+                            absence_res.llm_call_count,
+                            absence_res.prompt_tokens,
+                            absence_res.completion_tokens,
+                            absence_res.total_tokens,
+                            absence_res.api_time,
+                        )
+                    else:
+                        outcome = DispositionRecordOutcome(
+                            "data_gap",
+                            "source_empty",
+                            (),
+                            absence_res.llm_call_count,
+                            absence_res.prompt_tokens,
+                            absence_res.completion_tokens,
+                            absence_res.total_tokens,
+                            absence_res.api_time,
+                        )
+                else:
+                    outcome = DispositionRecordOutcome("data_gap", "source_empty")
+            else:
+                outcome = await check_disposition_record(documents=documents, llm_client=llm_client)
+        else:
+            outcome = await check_disposition_record(documents=documents, llm_client=llm_client)
         # #14 B：彻底废止 verify_order_execution 仅凭住院医嘱洗白空洞“遵会诊意见执行”或无书面处置的违规短路。
         # 核实范围：从正式会诊意见形成后至本次出院，综合后续合法日常病程 + 上级查房记录（及近出院时的出院记录）
         # 逐项核实同次会诊、同一临床议题的具体书面落实（不设无依据 24h/48h 硬限制）。
-        order_records: list[dict[str, str]] = []
-        followup_documents: list[dict[str, str]] = []
-        has_near_discharge = False
-        if outcome.status == "non_compliant" and outcome.fact_refs and outcome.unresolved_actions_by_ref:
+        if documents and outcome.status == "non_compliant" and outcome.fact_refs and outcome.unresolved_actions_by_ref:
             try:
                 discharge_rows = _read_rows(
                     source_key="discharge_record",
@@ -7080,6 +7219,30 @@ async def _execute_disposition_rule(
                 )
         if document_issue and outcome.status in {"not_applicable", "compliant"}:
             outcome = replace(outcome, status="data_gap", reason=document_issue)
+        # H03 C09 修复：CDM 自动模式下，已取得身份可靠、正文完整未截断的有效 consultation_record
+        # 且通过纯结构完整核验（无漏引中间具体处置正文）时，不再被 PDF 专属 submitted_sample_has_sources 误降级。
+        cdm_complete_defect_refs: tuple[str, ...] = ()
+        if (
+            DISPOSITION_RECORD_RULE_ID in typed
+            and outcome.status == "non_compliant"
+            and not document_issue
+            and material_review_active()
+            and not submitted_sample_has_sources(_SOURCE_KEY)
+        ):
+            docs_by_ref_map = {doc["ref"]: doc for doc in documents}
+            cdm_complete_defect_refs = tuple(
+                ref
+                for ref in outcome.fact_refs
+                if (role_entry := outcome.roles_by_ref.get(ref)) is not None
+                and (src_row := rows_by_doc_ref.get(ref)) is not None
+                and (doc_entry := docs_by_ref_map.get(ref)) is not None
+                and has_complete_cdm_disposition_evidence(
+                    doc_entry["text"],
+                    role_entry,
+                    row=src_row,
+                    materials=evidence_materials,
+                )
+            )
         consult_scope = (
             evidence_materials.scope(_SOURCE_KEY)
             if evidence_materials is not None and hasattr(evidence_materials, "scope")
@@ -7106,6 +7269,7 @@ async def _execute_disposition_rule(
                         if document_issue
                         else outcome.submitted_complete_defect_refs
                     ),
+                    *cdm_complete_defect_refs,
                 )
             )
         )
@@ -7115,8 +7279,6 @@ async def _execute_disposition_rule(
             and not verified_defect_refs
             and material_review_active()
         ):
-            from ..material_review import submitted_sample_has_sources
-
             if submitted_sample_has_sources(_SOURCE_KEY):
                 # 登记样本中单篇会诊记录未通过硬边界完整校验（如中途漏引具体处置、二阶段传输失败或同源他文书截断），
                 # 必须保持 fail-closed 退回 source_readiness_unproven。
@@ -7214,7 +7376,7 @@ async def _execute_disposition_rule(
                             entry["order_checked"] = True
                         published_doc_issues.append(entry)
         if DISPOSITION_RECORD_RULE_ID in typed and outcome.status == "not_applicable" and not outcome.fact_refs:
-            # 全部文书已核验为非适用，保留实际文书；零行只保留来源观察。
+            # 全部文书已核验为非适用，保留实际文书；零行时若已通过无会诊正向排除则绑定已核验病程/出院文书引用。
             if documents:
                 try:
                     refs = material_refs_for_internal_refs(
@@ -7223,6 +7385,26 @@ async def _execute_disposition_rule(
                     outcome = replace(outcome, fact_refs=refs)
                 except ValueError:
                     outcome = replace(outcome, status="technical_error", reason="snapshot_mismatch", fact_refs=())
+            elif (
+                evidence_snapshot is not None
+                and evidence_materials is not None
+                and is_verified_consultation_absence(
+                    snapshot=evidence_snapshot, materials=evidence_materials
+                )
+            ):
+                allowed_doc_refs = frozenset(evidence_snapshot.document_refs)
+                grounded_absence_refs = tuple(
+                    dict.fromkeys(
+                        ref
+                        for item in (*discharge_narrative_docs, *reconstructed_course_docs)
+                        if (ref := _clean(item.get("material_ref"))) and ref in allowed_doc_refs
+                    )
+                )[:16]
+                if grounded_absence_refs:
+                    outcome = replace(outcome, fact_refs=grounded_absence_refs)
+                    affirmative_absence_na = True
+                else:
+                    outcome = replace(outcome, status="data_gap", reason="source_empty", fact_refs=())
             else:
                 target_obs_sources = (
                     {_SOURCE_KEY, "inpat_nondrug_order"}
@@ -7251,7 +7433,7 @@ async def _execute_disposition_rule(
                     )
                 )
                 outcome = replace(outcome, fact_refs=material_refs_for_internal_refs(
-                    documents=(*documents, *followup_documents, *order_records),
+                    documents=(*documents, *followup_documents, *reconstructed_course_docs, *order_records),
                     candidates=(),
                     internal_refs=(*outcome.fact_refs, *bound_followup_refs, *bound_order_refs),
                 ))
@@ -7271,6 +7453,9 @@ async def _execute_disposition_rule(
         decision_rule_ids=frozenset(typed.intersection({DISPOSITION_RECORD_RULE_ID})),
         fact_refs_by_rule={DISPOSITION_RECORD_RULE_ID: outcome.fact_refs},
         positive_document_refs_by_rule={DISPOSITION_RECORD_RULE_ID: positive_document_refs},
+        affirmative_applicability_by_rule=(
+            {DISPOSITION_RECORD_RULE_ID: True} if affirmative_absence_na else None
+        ),
         calls=outcome.llm_call_count, prompt_tokens=outcome.prompt_tokens,
         completion_tokens=outcome.completion_tokens, total_tokens=outcome.total_tokens, api_time=outcome.api_time)
     # 只有已证实的文书缺陷才构造缺陷计数。读取失败时直接保留本次错误。

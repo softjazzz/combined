@@ -36,6 +36,7 @@ from .basic_timeliness_facts import (
     associate_timeliness_event,
     classify_course_round_role,
     classify_course_round_role_detail,
+    detect_batch_submit_round_row_ids,
     extract_admission_anchor,
     extract_document_events,
     extract_rescue_events,
@@ -1889,6 +1890,8 @@ def _typed_basic_decisions(
         ambiguous_before_deadline = False
         threshold = timedelta(hours=48 if rule_id == "LX0609-02-01-01" else 72)
         inconsistent_record = False
+        resolved_course_rows: list[tuple[str, DocumentEvent, Any]] = []
+        submit_fallback_entries: list[tuple[int, datetime]] = []
         for source_key, event in course_events:
             # 纯签名/空模板无效（有正文但仅为标题+签名壳时直接排除，记入 round_issue）
             raw_body = str(event.row.get("record_content") or event.row.get("content") or "").strip()
@@ -1896,10 +1899,17 @@ def _typed_basic_decisions(
                 round_issue = round_issue or "required_field_missing"
                 continue
             time_res = resolve_ward_round_time(event.row)
+            if time_res.is_submit_fallback and time_res.time_basis == "submit" and time_res.event_time is not None:
+                submit_fallback_entries.append((id(event.row), time_res.event_time))
+            resolved_course_rows.append((source_key, event, time_res))
+        batch_submit_row_ids = detect_batch_submit_round_row_ids(submit_fallback_entries)
+        for source_key, event, time_res in resolved_course_rows:
             if time_res.conflict:
                 round_conflict = (source_key, event.row)
                 continue
-            event_time = time_res.event_time
+            event_time = (
+                None if id(event.row) in batch_submit_row_ids else time_res.event_time
+            )
             if document_validity_issue(event.row) or not within_frozen_horizon(event_time):
                 inconsistent_record = True
                 continue

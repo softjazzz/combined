@@ -2148,17 +2148,27 @@ async def _execute_extended_document_group(
 
             if rule_id == "LX0609-10-01-01":
                 from ..material_review import source_coverage_proven
+                from .continuity_result_mapping import safe_continuity_customer_display_facts
+                from .extended_document.physician_handoff import _is_effective_physician_change_order
                 from .extended_document.physician_handoff_llm import extract_physician_takeover_events
+                from .source_registry import allowed_source_keys
 
                 llm_takeover_events: tuple[Mapping[str, Any], ...] = ()
+                has_explicit_order = any(
+                    _is_effective_physician_change_order(row)
+                    for row in nondrug_order_rows
+                )
+                handoff_daily_candidates = daily_rows if not daily_error else ()
+                handoff_senior_candidates = senior_rows if not senior_error else ()
                 if (
                     not physician_change_rows
-                    and not daily_error
-                    and daily_rows
+                    and not has_explicit_order
+                    and (handoff_daily_candidates or handoff_senior_candidates)
                     and llm_client is not None
                 ):
                     handoff_course_classification = await extract_physician_takeover_events(
-                        daily_rows,
+                        handoff_daily_candidates,
+                        senior_course_rows=handoff_senior_candidates,
                         llm_client=llm_client,
                     )
                     if handoff_course_classification.privacy_blocked:
@@ -2197,7 +2207,14 @@ async def _execute_extended_document_group(
                     handoff_scope_complete=handoff_scope_complete,
                     physician_change_scope_complete=physician_change_scope_complete,
                 )
-                if outcome.display_facts is not None:
+                if (
+                    outcome.display_facts is not None
+                    and safe_continuity_customer_display_facts(
+                        rule_id=rule_id,
+                        raw=outcome.display_facts,
+                    )
+                    is not None
+                ):
                     display.append((rule_id, outcome.display_facts))
                 handoff_binding = bind_handoff_evidence(
                     snapshot=evidence_snapshot,
@@ -2242,6 +2259,12 @@ async def _execute_extended_document_group(
                         horizon_refs = _fact_refs(evidence_snapshot, ("evaluation_context.horizon",))
                         if pending_binding.document_refs and horizon_refs:
                             pending_handoff_refs = (*pending_binding.document_refs, *horizon_refs)
+                handoff_allowed_sources = allowed_source_keys(rule_id)
+                primary_change_source = (
+                    outcome.change_source_key
+                    if outcome.change_source_key in handoff_allowed_sources
+                    else "daily_course_record"
+                )
                 decisions.append(
                     _decision(
                         rule_id=rule_id,
@@ -2249,7 +2272,7 @@ async def _execute_extended_document_group(
                         source_keys=(
                             ("daily_course_record",)
                             if stable_daily_refs
-                            else (outcome.change_source_key, "evaluation_context.horizon")
+                            else (primary_change_source, "evaluation_context.horizon")
                         ),
                         document_refs=pending_handoff_refs or stable_daily_refs or handoff_binding.document_refs,
                         # physician_change_event 尚未纳入客户文书投影白名单。保留它的
@@ -2272,6 +2295,8 @@ async def _execute_extended_document_group(
                 continue
 
             if rule_id in {"LX0609-10-02-01", "LX0609-10-02-02"}:
+                from .source_registry import allowed_source_keys
+
                 transfer_visibility_date = None
                 transfer_visibility_error = None
                 if rule_id == "LX0609-10-02-01" and len(horizon_rows) == 1 and horizon_rows[0].get("basis") == "discharge_date":
@@ -2279,6 +2304,7 @@ async def _execute_extended_document_group(
                         transfer_visibility_date = date.fromisoformat(str(horizon_rows[0].get("task_frozen_date") or ""))
                     except ValueError:
                         transfer_visibility_error = "authoritative_time_missing"
+                transfer_daily_fallback_rows = daily_rows if not daily_error else ()
                 outcome = evaluate_transfer_documentation(
                     rule_id=rule_id,
                     nondrug_order_error=nondrug_order_error,
@@ -2287,6 +2313,7 @@ async def _execute_extended_document_group(
                     nondrug_order_rows=nondrug_order_rows,
                     transfer_in_rows=transfer_in_rows,
                     transfer_out_rows=transfer_out_rows,
+                    daily_course_rows=transfer_daily_fallback_rows,
                     evaluation_horizon_date=transfer_horizon_date,
                     evaluation_horizon_datetime=transfer_horizon_datetime,
                     evaluation_horizon_error=transfer_horizon_error or transfer_visibility_error,
@@ -2305,6 +2332,7 @@ async def _execute_extended_document_group(
                         nondrug_order_rows=nondrug_order_rows,
                         transfer_in_rows=transfer_in_rows,
                         transfer_out_rows=transfer_out_rows,
+                        daily_course_rows=transfer_daily_fallback_rows,
                         evaluation_horizon_date=transfer_horizon_date,
                         evaluation_horizon_datetime=transfer_horizon_datetime,
                         evaluation_horizon_error=transfer_horizon_error or transfer_visibility_error,
@@ -2342,6 +2370,11 @@ async def _execute_extended_document_group(
                 final_state, reason_code = outcome.final_state, outcome.reason_code
                 if outcome.display_facts is not None:
                     display.append((rule_id, outcome.display_facts))
+                transfer_allowed_sources = allowed_source_keys(rule_id)
+                bindable_consumed_rows = tuple(
+                    pair for pair in outcome.consumed_rows
+                    if pair[0] in transfer_allowed_sources
+                )
                 transfer_binding = bind_transfer_evidence(
                     snapshot=evidence_snapshot,
                     materials=evidence_materials,
@@ -2349,7 +2382,7 @@ async def _execute_extended_document_group(
                     transfer_in_rows=transfer_in_rows,
                     transfer_out_rows=transfer_out_rows,
                     display_facts=outcome.display_facts,
-                    consumed_rows=outcome.consumed_rows,
+                    consumed_rows=bindable_consumed_rows,
                 )
                 decisions.append(
                     _decision(

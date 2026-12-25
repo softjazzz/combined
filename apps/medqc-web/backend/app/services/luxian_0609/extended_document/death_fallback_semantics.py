@@ -29,6 +29,8 @@ from .shared import _clean
 
 
 MAX_TEXT_CHARS = 8000
+CHUNK_OVERLAP_CHARS = 300
+MAX_CHUNKS = 8
 MAX_COMPLETION_TOKENS = 512
 MIN_QUOTE_NORM_LEN = 2
 
@@ -56,7 +58,12 @@ _NON_ALIVE_STATUSES = frozenset(
 )
 _ALL_MODEL_STATUSES = _ALIVE_CONFIRMED_STATUSES | _NON_ALIVE_STATUSES
 _HARD_DEATH_QUOTE_RE = re.compile(
-    r"(?:经?抢救无效[^。！？；;\n]{0,8}(?:死亡|临床死亡)|宣告(?:临床)?死亡|临床死亡|尸体料理|死亡出院)"
+    r"(?:经?抢救无效[^。！？；;\n]{0,8}(?:死亡|临床死亡|病故)|"
+    r"宣告(?:临床)?死亡|宣布(?:临床)?死亡|临床死亡|尸体料理|死亡出院|"
+    r"濒死|濒临死亡|临终|放弃抢救)"
+)
+_NUMERIC_CODE_ONLY_QUOTE_RE = re.compile(
+    r"^(?:(?:出院情况|病情转归|出院方式|转归|出院状态)\s*[:：]\s*)?\d+$"
 )
 _ORDER_ONLY_MARKERS = (
     "出院医嘱",
@@ -203,8 +210,11 @@ def _quote_is_request_plan_or_risk_only(quote: str) -> bool:
     cleaned = _clean(quote)
     if not cleaned:
         return True
-    if _NON_COMPLETED_REQUEST_OR_PLAN_RE.search(cleaned) and not _CLINICAL_OUTCOME_SIGNAL_RE.search(cleaned):
-        return True
+    if _NON_COMPLETED_REQUEST_OR_PLAN_RE.search(cleaned):
+        # 先剥离所有请求/计划/风险告知子句，避免“拟明日办理出院手续”中的“办理出院”绕过拦截。
+        remaining = _NON_COMPLETED_REQUEST_OR_PLAN_RE.sub("", cleaned)
+        if not _CLINICAL_OUTCOME_SIGNAL_RE.search(remaining):
+            return True
     return False
 
 
@@ -271,6 +281,92 @@ async def _call_json_llm(
     return parsed, 1, pt, ct, tt, api_t, False
 
 
+def _split_redacted_text_into_chunks(
+    text: str,
+    *,
+    max_chars: int = MAX_TEXT_CHARS,
+    overlap_chars: int = CHUNK_OVERLAP_CHARS,
+    max_chunks: int = MAX_CHUNKS,
+) -> tuple[str, ...] | None:
+    """将脱敏全文受控切分为 100% 字符覆盖的重叠分段；超过最大段数时返回 None（fail-closed）。"""
+    total = len(text)
+    if total <= max_chars:
+        return (text,)
+    safe_overlap = max(0, min(overlap_chars, max_chars // 4))
+    chunks: list[str] = []
+    start = 0
+    while start < total:
+        raw_end = min(start + max_chars, total)
+        end = raw_end
+        if raw_end < total:
+            # 优先在窗口末端 600 字符内的自然句/段界切分，避免截断关键转归句。
+            search_floor = max(start + safe_overlap + 1, raw_end - 600)
+            best_boundary = -1
+            for sep in ("\n", "。", "；", ";", "！", "？"):
+                idx = text.rfind(sep, search_floor, raw_end)
+                if idx > best_boundary:
+                    best_boundary = idx
+            if best_boundary >= search_floor:
+                end = best_boundary + 1
+        chunks.append(text[start:end])
+        if len(chunks) > max_chunks:
+            return None
+        if end >= total:
+            break
+        start = max(start + 1, end - safe_overlap)
+    return tuple(chunks)
+
+
+def _build_alive_discharge_prompt(
+    chunk_text: str,
+    *,
+    chunk_index: int = 1,
+    total_chunks: int = 1,
+) -> str:
+    segment_note = ""
+    if total_chunks > 1:
+        segment_note = (
+            f"【分段提示】当前为完整《出院记录》受控全量分段中的第 {chunk_index}/{total_chunks} 段（含重叠区，不截断正文）：\n"
+            "- 若本段尚未记载本次住院的最终出院转归（例如仅包含病史或中间诊疗经过），请返回 unknown；\n"
+            "- 若本段出现实际死亡、濒死放弃抢救或前后矛盾转归，必须如实返回 actual_death / conflicting_outcome；\n"
+            "- 仅在本段明确记载患者本次住院已实际存活离院时，才返回 1–6 类状态与本段原文连续片段。\n"
+        )
+    return (
+        "你是医院病历质控语义核对助手。下方是一份《出院记录》的脱敏内容，系统未检出死亡记录。\n"
+        f"{segment_note}"
+        "请通读全文，严格区分患者本次住院的实际出院转归，从以下 9 类状态中选择最准确的一项：\n"
+        "【明确非死亡存活出院类（必须有对应本次住院的明确正向存活出院事实，严禁仅凭出院带药/随访医嘱、裸“今日出院”、病案首页或猜测数字码表推定）】\n"
+        "1. improved_discharge：明确好转出院（病情好转/症状缓解/生命体征平稳准予出院等）。\n"
+        "2. cured_discharge：明确治愈/临床治愈/痊愈出院。\n"
+        "3. self_discharge_alive：自动出院/签字出院/非医嘱离院，且文书明确记载离院时患者存活（如神志清、生命体征尚可/平稳、自行离院或继续院外治疗）；"
+        "若属濒死、放弃抢救临终离院或无法确认离院时是否存活，一律不得选此项而须选 unknown。\n"
+        "4. transfer_alive：转院（医嘱转院/转上级医院/转外院继续治疗），且文书明确记载转出时患者存活（病情稳定/好转/神志清/生命体征平稳等）。\n"
+        "5. death_risk_only_alive：文中虽提及“死亡风险高/随时有死亡可能/APACHEⅡ死亡风险系数”等风险评估或告知，"
+        "但本次住院实际明确存活出院（好转/治愈/存活自动出院/存活转院）。\n"
+        "6. history_or_family_death_only：文中虽提及既往死亡事件描述或家属死亡史（如父亲病故、既往心搏骤停/心肺复苏史）或空模板标签（如空白“死亡时间：”），"
+        "但患者本人本次住院明确存活出院。\n"
+        "【非存活/不可排除死亡类（严禁判为存活出院）】\n"
+        "7. actual_death：本次住院实际发生死亡（如抢救无效死亡、宣告临床死亡、尸体料理、死亡出院等）。\n"
+        "8. conflicting_outcome：文书内结构化字段与正文或不同段落对生死/转归存在相互矛盾的记载。\n"
+        "9. unknown：无法确认本次住院实际存活出院结局，包括但不限于：\n"
+        "   - 否定或未改善表述且缺少明确存活离院状态（如“尚未明显好转”“症状未缓解、生命体征不平稳”“濒死状态”）；\n"
+        "   - 仅写出院带药、门诊随访、定期复查、出院医嘱或“建议康复训练”而未说明实际存活出院状态；\n"
+        "   - 仅提出出院或转院请求（如“患方要求自动出院”“家属要求转院”），未明确记载已实际存活完成离院/转院；\n"
+        "   - 仅提出将来计划、拟出院或条件/假设/待定表述（如“拟办理出院手续”“计划明日出院”“若病情好转可出院”）；\n"
+        "   - 仅告知死亡风险（如“已告知死亡风险”），无实际存活离院结局证据；\n"
+        "   - 放弃治疗或病情恶化且结局不明；\n"
+        "   - 仅写“今日出院”“办理出院”等空泛表述、单纯数字码（如“1”“2”）或“转归未知/不详”。\n"
+        "要求：\n"
+        "- outcome_basis 必须准确标明引文的性质：仅当引文直接证明本次住院已实际完成存活出院/存活转院的临床状态时填 \"completed_alive_discharge\"；"
+        "若仅含医嘱/带药/随访/复查填 \"order_or_followup_only\"；若仅含请求或计划填 \"request_or_plan_only\"；"
+        "若仅含死亡风险告知填 \"risk_disclosure_only\"；其余填 \"unknown_or_conflict\"。\n"
+        "- 若返回上述 1–6 类存活出院状态，evidence_quote 必须是从下方文书内容中原样连续截取的、直接证明本次已实际存活出院的临床情况/转归原文片段"
+        "（不得仅截取“出院医嘱/出院带药/门诊随访/要求出院/拟出院/告知死亡风险”或数字码）；否则 evidence_quote 填相关原文片段或空字符串。\n\n"
+        f"文书内容：\n{chunk_text}\n\n"
+        '请只返回严格 JSON：{"status": "improved_discharge|cured_discharge|self_discharge_alive|transfer_alive|death_risk_only_alive|history_or_family_death_only|actual_death|conflicting_outcome|unknown", "outcome_basis": "completed_alive_discharge|order_or_followup_only|request_or_plan_only|risk_disclosure_only|unknown_or_conflict", "evidence_quote": "原文连续片段或空"}'
+    )
+
+
 async def verify_ordinary_alive_discharge_semantics(
     *,
     discharge_row: Mapping[str, Any],
@@ -280,8 +376,10 @@ async def verify_ordinary_alive_discharge_semantics(
 
     硬边界：
     - 若结构化字段已明确为死亡转归，直接拒绝（0 调用）；
-    - 仅当模型返回 alive_discharge 且 evidence_quote 原样连续命中原文时返回 verified=True；
-    - 否定/建议/条件假设/自动出院/转院/放弃治疗/死亡或终末事件/不确定/未提供模型/输出非法/引文未命中均严格 fail-closed（verified=False）。
+    - 超长出院记录采用受控全量重叠分段（100% 字符覆盖，禁止静默截断；超最大段数 fail-closed）；
+    - 全部分段均须核验完毕：任一段出现真实死亡/矛盾/解析异常/编造引文立即 fail-closed（verified=False）；
+    - 仅当无任何死亡/矛盾且至少一段返回存活出院、outcome_basis 合法且 evidence_quote 原样连续命中该段与原文时返回 verified=True；
+    - 真实死亡、濒死自动出院、仅出院带药/门诊随访、拟明日出院、矛盾结局、数字码表及模型异常均严格 fail-closed（verified=False）。
     """
     if not isinstance(discharge_row, Mapping):
         return DeathFallbackSemanticOutcome(False, "unresolved")
@@ -297,40 +395,17 @@ async def verify_ordinary_alive_discharge_semantics(
     if llm_client is None or not callable(getattr(llm_client, "generate", None)):
         return DeathFallbackSemanticOutcome(False, "unresolved")
 
-    redacted_text = redact_luxian_0609_patient_privacy(raw_text)[:MAX_TEXT_CHARS]
-    base_prompt = (
-        "你是医院病历质控语义核对助手。下方是一份《出院记录》的脱敏内容，系统未检出死亡记录。\n"
-        "请通读全文，严格区分患者本次住院的实际出院转归，从以下 9 类状态中选择最准确的一项：\n"
-        "【明确非死亡存活出院类（必须有对应本次住院的明确正向存活出院事实，严禁仅凭出院带药/随访医嘱或裸“今日出院”推定）】\n"
-        "1. improved_discharge：明确好转出院（病情好转/症状缓解/生命体征平稳准予出院等）。\n"
-        "2. cured_discharge：明确治愈/临床治愈/痊愈出院。\n"
-        "3. self_discharge_alive：自动出院/签字出院/非医嘱离院，且文书明确记载离院时患者存活（如神志清、生命体征尚可/平稳、自行离院或继续院外治疗）；"
-        "若属濒死、放弃抢救临终离院或无法确认离院时是否存活，一律不得选此项而须选 unknown。\n"
-        "4. transfer_alive：转院（医嘱转院/转上级医院/转外院继续治疗），且文书明确记载转出时患者存活（病情稳定/好转/神志清/生命体征平稳等）。\n"
-        "5. death_risk_only_alive：文中虽提及“死亡风险高/随时有死亡可能/APACHEⅡ死亡风险系数”等风险评估或告知，"
-        "但本次住院实际明确存活出院（好转/治愈/存活自动出院/存活转院）。\n"
-        "6. history_or_family_death_only：文中虽提及既往死亡事件描述或家属死亡史（如父亲病故、既往心搏骤停史），"
-        "但患者本人本次住院明确存活出院。\n"
-        "【非存活/不可排除死亡类（严禁判为存活出院）】\n"
-        "7. actual_death：本次住院实际发生死亡（如抢救无效死亡、宣告临床死亡、尸体料理、死亡出院等）。\n"
-        "8. conflicting_outcome：文书内结构化字段与正文或不同段落对生死/转归存在相互矛盾的记载。\n"
-        "9. unknown：无法确认本次住院实际存活出院结局，包括但不限于：\n"
-        "   - 否定或未改善表述且缺少明确存活离院状态（如“尚未明显好转”“症状未缓解、生命体征不平稳”“濒死状态”）；\n"
-        "   - 仅写出院带药、门诊随访、定期复查、出院医嘱或“建议康复训练”而未说明实际存活出院状态；\n"
-        "   - 仅提出出院或转院请求（如“患方要求自动出院”“家属要求转院”），未明确记载已实际存活完成离院/转院；\n"
-        "   - 仅提出将来计划、拟出院或条件/假设/待定表述（如“拟办理出院手续”“计划明日出院”“若病情好转可出院”）；\n"
-        "   - 仅告知死亡风险（如“已告知死亡风险”），无实际存活离院结局证据；\n"
-        "   - 放弃治疗或病情恶化且结局不明；\n"
-        "   - 仅写“今日出院”“办理出院”等空泛表述或“转归未知/不详”。\n"
-        "要求：\n"
-        "- outcome_basis 必须准确标明引文的性质：仅当引文直接证明本次住院已实际完成存活出院/存活转院的临床状态时填 \"completed_alive_discharge\"；"
-        "若仅含医嘱/带药/随访/复查填 \"order_or_followup_only\"；若仅含请求或计划填 \"request_or_plan_only\"；"
-        "若仅含死亡风险告知填 \"risk_disclosure_only\"；其余填 \"unknown_or_conflict\"。\n"
-        "- 若返回上述 1–6 类存活出院状态，evidence_quote 必须是从下方文书内容中原样连续截取的、直接证明本次已实际存活出院的临床情况/转归原文片段"
-        "（不得仅截取“出院医嘱/出院带药/门诊随访/要求出院/拟出院/告知死亡风险”）；否则 evidence_quote 填相关原文片段或空字符串。\n\n"
-        f"文书内容：\n{redacted_text}\n\n"
-        '请只返回严格 JSON：{"status": "improved_discharge|cured_discharge|self_discharge_alive|transfer_alive|death_risk_only_alive|history_or_family_death_only|actual_death|conflicting_outcome|unknown", "outcome_basis": "completed_alive_discharge|order_or_followup_only|request_or_plan_only|risk_disclosure_only|unknown_or_conflict", "evidence_quote": "原文连续片段或空"}'
-    )
+    redacted_text = redact_luxian_0609_patient_privacy(raw_text)
+    chunks = _split_redacted_text_into_chunks(redacted_text)
+    if chunks is None:
+        outcome = DeathFallbackSemanticOutcome(
+            False,
+            "unresolved",
+            evidence_verified=False,
+        )
+        _record_death_metric(outcome)
+        return outcome
+
     response_format = {
         "type": "json_schema",
         "json_schema": {
@@ -354,117 +429,172 @@ async def verify_ordinary_alive_discharge_semantics(
             },
         },
     }
-    parsed, calls, pt, ct, tt, api_t, _ = await _call_json_llm(
-        llm_client, base_prompt, response_format
-    )
+
+    total_calls = 0
+    total_pt = 0
+    total_ct = 0
+    total_tt = 0
+    total_api_t = 0.0
     retry_triggered = False
+    verified_alive: tuple[str, str] | None = None
+    saw_rejected_alive = False
+    total_chunks = len(chunks)
 
-    if isinstance(parsed, Mapping) and parsed.get("__privacy_guard_blocked__"):
+    for idx, chunk_text in enumerate(chunks, start=1):
+        prompt = _build_alive_discharge_prompt(
+            chunk_text,
+            chunk_index=idx,
+            total_chunks=total_chunks,
+        )
+        parsed, calls, pt, ct, tt, api_t, _ = await _call_json_llm(
+            llm_client, prompt, response_format
+        )
+        total_calls += calls
+        total_pt += pt
+        total_ct += ct
+        total_tt += tt
+        total_api_t += api_t
+
+        if isinstance(parsed, Mapping) and parsed.get("__privacy_guard_blocked__"):
+            outcome = DeathFallbackSemanticOutcome(
+                False,
+                "privacy_guard_blocked",
+                llm_call_count=total_calls,
+                prompt_tokens=total_pt,
+                completion_tokens=total_ct,
+                total_tokens=total_tt,
+                api_time=total_api_t,
+                retry_triggered=retry_triggered,
+                evidence_verified=False,
+            )
+            _record_death_metric(outcome)
+            return outcome
+
+        if parsed is None:
+            outcome = DeathFallbackSemanticOutcome(
+                False,
+                "unresolved",
+                llm_call_count=total_calls,
+                prompt_tokens=total_pt,
+                completion_tokens=total_ct,
+                total_tokens=total_tt,
+                api_time=total_api_t,
+                retry_triggered=retry_triggered,
+                evidence_verified=False,
+            )
+            _record_death_metric(outcome)
+            return outcome
+
+        status = parsed.get("status")
+        quote = parsed.get("evidence_quote")
+        if status not in _ALL_MODEL_STATUSES:
+            outcome = DeathFallbackSemanticOutcome(
+                False,
+                "unresolved",
+                llm_call_count=total_calls,
+                prompt_tokens=total_pt,
+                completion_tokens=total_ct,
+                total_tokens=total_tt,
+                api_time=total_api_t,
+                retry_triggered=retry_triggered,
+                evidence_verified=False,
+            )
+            _record_death_metric(outcome)
+            return outcome
+
+        if status in {"actual_death", "death_or_terminal", "conflicting_outcome"}:
+            outcome = DeathFallbackSemanticOutcome(
+                False,
+                str(status),
+                evidence_quote=str(quote).strip() if isinstance(quote, str) else "",
+                llm_call_count=total_calls,
+                prompt_tokens=total_pt,
+                completion_tokens=total_ct,
+                total_tokens=total_tt,
+                api_time=total_api_t,
+                retry_triggered=retry_triggered,
+                evidence_verified=False,
+            )
+            _record_death_metric(outcome)
+            return outcome
+
+        if status == "unknown":
+            continue
+
+        # 存活候选分支：严格执行 Python 硬边界核验。
+        quote_str = str(quote) if isinstance(quote, str) else ""
+        if (
+            not _quote_grounded(quote, raw_text)
+            or not _quote_grounded(quote, chunk_text)
+            or _HARD_DEATH_QUOTE_RE.search(quote_str) is not None
+            or _NUMERIC_CODE_ONLY_QUOTE_RE.fullmatch(_clean(quote_str)) is not None
+        ):
+            outcome = DeathFallbackSemanticOutcome(
+                False,
+                "unresolved",
+                llm_call_count=total_calls,
+                prompt_tokens=total_pt,
+                completion_tokens=total_ct,
+                total_tokens=total_tt,
+                api_time=total_api_t,
+                retry_triggered=retry_triggered,
+                evidence_verified=False,
+            )
+            _record_death_metric(outcome)
+            return outcome
+
+        outcome_basis = parsed.get("outcome_basis")
+        if (
+            (outcome_basis is not None and outcome_basis != "completed_alive_discharge")
+            or _quote_is_order_or_followup_only(quote_str)
+            or _quote_is_request_plan_or_risk_only(quote_str)
+        ):
+            saw_rejected_alive = True
+            if total_chunks == 1:
+                outcome = DeathFallbackSemanticOutcome(
+                    False,
+                    "unresolved",
+                    llm_call_count=total_calls,
+                    prompt_tokens=total_pt,
+                    completion_tokens=total_ct,
+                    total_tokens=total_tt,
+                    api_time=total_api_t,
+                    retry_triggered=retry_triggered,
+                    evidence_verified=False,
+                )
+                _record_death_metric(outcome)
+                return outcome
+            continue
+
+        if verified_alive is None:
+            verified_alive = (str(status), quote_str.strip())
+
+    if verified_alive is not None:
         outcome = DeathFallbackSemanticOutcome(
-            False,
-            "privacy_guard_blocked",
-            llm_call_count=0,
-            prompt_tokens=0,
-            completion_tokens=0,
-            total_tokens=0,
-            api_time=0.0,
-            retry_triggered=False,
-            evidence_verified=False,
+            True,
+            verified_alive[0],
+            evidence_quote=verified_alive[1],
+            llm_call_count=total_calls,
+            prompt_tokens=total_pt,
+            completion_tokens=total_ct,
+            total_tokens=total_tt,
+            api_time=total_api_t,
+            retry_triggered=retry_triggered,
+            evidence_verified=True,
         )
         _record_death_metric(outcome)
         return outcome
 
-    if parsed is None:
-        outcome = DeathFallbackSemanticOutcome(
-            False,
-            "unresolved",
-            llm_call_count=calls,
-            prompt_tokens=pt,
-            completion_tokens=ct,
-            total_tokens=tt,
-            api_time=api_t,
-            retry_triggered=retry_triggered,
-            evidence_verified=False,
-        )
-        _record_death_metric(outcome)
-        return outcome
-
-    status = parsed.get("status")
-    quote = parsed.get("evidence_quote")
-    if status not in _ALL_MODEL_STATUSES:
-        outcome = DeathFallbackSemanticOutcome(
-            False,
-            "unresolved",
-            llm_call_count=calls,
-            prompt_tokens=pt,
-            completion_tokens=ct,
-            total_tokens=tt,
-            api_time=api_t,
-            retry_triggered=retry_triggered,
-            evidence_verified=False,
-        )
-        _record_death_metric(outcome)
-        return outcome
-    if status not in _ALIVE_CONFIRMED_STATUSES:
-        outcome = DeathFallbackSemanticOutcome(
-            False,
-            str(status),
-            evidence_quote=str(quote).strip() if isinstance(quote, str) else "",
-            llm_call_count=calls,
-            prompt_tokens=pt,
-            completion_tokens=ct,
-            total_tokens=tt,
-            api_time=api_t,
-            retry_triggered=retry_triggered,
-            evidence_verified=False,
-        )
-        _record_death_metric(outcome)
-        return outcome
-    outcome_basis = parsed.get("outcome_basis")
-    if outcome_basis is not None and outcome_basis != "completed_alive_discharge":
-        outcome = DeathFallbackSemanticOutcome(
-            False,
-            "unresolved",
-            llm_call_count=calls,
-            prompt_tokens=pt,
-            completion_tokens=ct,
-            total_tokens=tt,
-            api_time=api_t,
-            retry_triggered=retry_triggered,
-            evidence_verified=False,
-        )
-        _record_death_metric(outcome)
-        return outcome
-    if (
-        not _quote_grounded(quote, raw_text)
-        or _quote_is_order_or_followup_only(str(quote))
-        or _quote_is_request_plan_or_risk_only(str(quote))
-        or _HARD_DEATH_QUOTE_RE.search(str(quote)) is not None
-    ):
-        outcome = DeathFallbackSemanticOutcome(
-            False,
-            "unresolved",
-            llm_call_count=calls,
-            prompt_tokens=pt,
-            completion_tokens=ct,
-            total_tokens=tt,
-            api_time=api_t,
-            retry_triggered=retry_triggered,
-            evidence_verified=False,
-        )
-        _record_death_metric(outcome)
-        return outcome
     outcome = DeathFallbackSemanticOutcome(
-        True,
-        str(status),
-        evidence_quote=str(quote).strip(),
-        llm_call_count=calls,
-        prompt_tokens=pt,
-        completion_tokens=ct,
-        total_tokens=tt,
-        api_time=api_t,
+        False,
+        "unresolved" if saw_rejected_alive else "unknown",
+        llm_call_count=total_calls,
+        prompt_tokens=total_pt,
+        completion_tokens=total_ct,
+        total_tokens=total_tt,
+        api_time=total_api_t,
         retry_triggered=retry_triggered,
-        evidence_verified=True,
+        evidence_verified=False,
     )
     _record_death_metric(outcome)
     return outcome
