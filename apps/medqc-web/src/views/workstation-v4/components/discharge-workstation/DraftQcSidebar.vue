@@ -336,23 +336,15 @@ function subStatusLabel(subStatus: DraftQcNoticeSubStatus) {
 }
 .v2-qi:hover {
   background: #ffffff;
-  border-color: rgba(10, 108, 255, 0.25);
+  border-color: rgba(10, 108, 255, 0.22);
   box-shadow: 0 3px 10px rgba(15, 23, 42, 0.05);
 }
-.v2-qi--r {
-  border-left: 3px solid var(--mq-danger, #dc2626);
-}
-.v2-qi--a {
-  border-left: 3px solid var(--mq-warning, #d97706);
-}
 .v2-qi--n {
-  border-left: 3px solid #94a3b8;
   background: rgba(255, 255, 255, 0.72);
 }
 .v2-qi--g {
   padding: 7px 10px;
   background: rgba(255, 255, 255, 0.66);
-  border-left: 3px solid var(--mq-success, #16a34a);
 }
 .v2-qi__ic {
   width: 17px;

@@ -4664,12 +4664,12 @@ summary {
   border-top: 1px solid var(--mq-border);
 }
 .review-item--priority {
-  padding: 12px;
+  padding: 11px 12px;
   margin: 8px 0;
-  border: 1px solid var(--mq-border);
-  border-left: 3px solid var(--mq-warning-icon);
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--mq-warning-icon) 4%, var(--mq-bg-surface));
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.9);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.03);
 }
 .review-item p,
 .review-item textarea,
