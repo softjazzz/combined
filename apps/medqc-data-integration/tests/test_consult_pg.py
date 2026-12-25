@@ -856,3 +856,116 @@ def test_cli_date_range_preview_execute_replay_and_midway_failure(setup, monkeyp
         ("N-17",),
         ("N-18",),
     ]
+
+
+def test_daily_followup_consult_without_four_documents_enqueues_and_executes_pg16(setup, tmp_path):
+    """回归：four_documents=False 且 clinical_consult=True 时 tick() 仍能查询 web.discharge_record 并入队执行。"""
+    from datetime import datetime, timezone
+    from medqc_ingest.config import PassfilePostgresSettings
+    from medqc_ingest.control.admission import AdmissionService
+    from medqc_ingest.control.daily_followup import (
+        CONSULT_INTERFACE,
+        DailyFiles,
+        DailyFollowups,
+    )
+    from medqc_ingest.control.models import Actor
+    from medqc_ingest.control.pipeline import PipelineBinding, PipelineExecutor
+    from medqc_ingest.control.postgres import PostgresJobRepository
+    from medqc_ingest.control.primary_pilot import PilotBinding
+    from medqc_ingest.control.profiles import ProfileCatalog
+    from medqc_ingest.control.runner import JobRunner
+    from medqc_ingest.control.scheduler import Scheduler
+    from test_clinical_daily_postgres import FixedSource
+
+    (i, c, s), _, _, discharge = setup
+    for migration in sorted((ROOT / "control_migrations").glob("*.sql")):
+        write(s, migration.read_text(encoding="utf-8"))
+    write(s, "GRANT USAGE ON SCHEMA sync_control TO synthetic_worker")
+    write(s, "GRANT SELECT,INSERT,UPDATE ON ALL TABLES IN SCHEMA sync_control TO synthetic_worker")
+    passfile = tmp_path / "synthetic.pgpass"
+    passfile.write_text(f"127.0.0.1:{s.port}:*:synthetic_worker:synthetic\n", encoding="ascii")
+    passfile.chmod(0o600)
+    control_pg = PassfilePostgresSettings("127.0.0.1", s.port, s.database, "synthetic_worker", passfile)
+    queue = PostgresJobRepository(control_pg)
+    catalog = ProfileCatalog(
+        {
+            "accepted_manual": {
+                "enabled": True,
+                "ready": True,
+                "projection_revision": "discharge-time-v1",
+            }
+        }
+    )
+    now = datetime(2025, 12, 16, 2, 0, tzinfo=timezone.utc)
+    admission = AdmissionService(catalog, queue, clock=lambda: now)
+
+    index(s)
+    add(s, "N-NO-FOUR", "仅开启clinical_consult时的会诊正文。")
+    binding = PilotBinding(True, "synthetic-consult", {}, (), s, i, c)
+
+    class _DischargeSource(FixedSource):
+        def query(self, spec, arguments):
+            self.rows = [
+                row(
+                    discharge,
+                    institute_id="HOST",
+                    patient_id="001",
+                    visit_id="002",
+                    document_id="D",
+                    discharge_date=DAY,
+                    record_content="出院",
+                )
+            ]
+            return super().query(spec, arguments)
+
+    cache_binding = PipelineBinding(
+        SimpleNamespace(adapter="synthetic", host="127.0.0.1", port=1, namespace="test", user="synthetic"),
+        i,
+        c,
+        delivery_revision="discharge-time-v1",
+    )
+    files_no_four = DailyFiles(
+        case_bindings=None,
+        state_directory=tmp_path,
+        four_documents=False,
+        visit_index=POLICY,
+        clinical_consult=True,
+    )
+    runner = JobRunner(
+        queue,
+        PipelineExecutor(
+            catalog,
+            {
+                "accepted_manual": cache_binding,
+                "daily_dual": files_no_four,
+                "clinical_primary_pilot": binding,
+            },
+            source_factory=lambda _: _DischargeSource([]),
+        ),
+    )
+
+    actor = Actor("synthetic", frozenset({"run"}))
+    admission.submit(
+        {
+            "profile": "accepted_manual",
+            "interfaces": ["web.discharge_record"],
+            "mode": "replay",
+            "plan_version": 2,
+            "publish": True,
+            "start_date": DAY,
+            "end_date": DAY,
+        },
+        actor,
+        "discharge-seed-no-four",
+    )
+    assert runner.run(queue.claim("consult-worker"))["status"] == "succeeded"
+
+    followups = DailyFollowups(Scheduler(queue, admission), queue, files_no_four)
+    followups.tick(now)
+    job = queue.claim("consult-worker")
+    assert job is not None
+    assert job["request"]["interfaces"] == [CONSULT_INTERFACE]
+    outcome = runner.run(job)
+    assert outcome["status"] == "succeeded", outcome
+    assert queue.units(job["job_id"])[0]["result"]["counts"] == {"consult_inserted": 1}
+    assert read(c, "SELECT document_id FROM cdm.consultation_record") == [("N-NO-FOUR",)]

@@ -481,15 +481,19 @@ class DailyFollowups:
             }
             days = [*days, *sorted(late_days)]
         dates = [day.isoformat() for day in days]
-        scopes = FOUR_DOCUMENT_SCHEDULE_INTERFACES
+        scopes = (
+            FOUR_DOCUMENT_SCHEDULE_INTERFACES
+            if self.files.four_documents
+            else DAILY_CACHE_INTERFACES
+        )
         if self.files.senior_approval_ref:
             scopes |= SENIOR_CACHE_INTERFACES
         if self.files.clinical_consult:
             scopes |= CONSULT_CACHE
         units = (
-            self.repository.latest_daily_cache_units(dates, tuple(sorted(scopes)))
-            if self.files.four_documents
-            else self.repository.latest_daily_cache_units(dates)
+            self.repository.latest_daily_cache_units(dates)
+            if scopes == DAILY_CACHE_INTERFACES
+            else self.repository.latest_daily_cache_units(dates, tuple(sorted(scopes)))
         )
         for day in days:
             policy = self.files.visit_index
