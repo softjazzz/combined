@@ -40,6 +40,7 @@ packages = ["src/medqc_ingest"]
 "migrations/006_versioned_delivery.sql" = "medqc_ingest/migrations/006_versioned_delivery.sql"
 "migrations/007_delivery_guards.sql" = "medqc_ingest/migrations/007_delivery_guards.sql"
 "migrations/008_exam_observations.sql" = "medqc_ingest/migrations/008_exam_observations.sql"
+"migrations/011_clinical_consult_interface.sql" = "medqc_ingest/migrations/011_clinical_consult_interface.sql"
 "target_migrations/001_delivery_receipts.sql" = "medqc_ingest/migrations/target_001_delivery_receipts.sql"
 "target_migrations/002_operation_order.sql" = "medqc_ingest/migrations/target_002_operation_order.sql"
 "contracts/remaining-interface-contracts.json" = "medqc_ingest/control/contracts/remaining-interface-contracts.json"
