@@ -507,7 +507,7 @@ describe('QCOverviewView admin period stats integration', () => {
     wrapper.unmount()
   })
 
-  it('hides partial-failed note for restricted demo accounts', async () => {
+  it('shows full partial-failed note for full-access demo admin accounts', async () => {
     authState.user = { id: 'u-demo', roles: ['admin'], is_demo_account: true }
     authState.userRoles = ['admin']
     apiGetMock.mockImplementation((url: string) => {
@@ -519,7 +519,7 @@ describe('QCOverviewView admin period stats integration', () => {
     const wrapper = mountOverview()
     await flushPromises()
 
-    expect(wrapper.get('[data-testid="period-kpi-records"]').text()).not.toContain('未全部完成')
+    expect(wrapper.get('[data-testid="period-kpi-records"]').text()).toContain('未全部完成 2 份')
     wrapper.unmount()
   })
 })

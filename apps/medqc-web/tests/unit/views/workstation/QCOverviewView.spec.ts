@@ -385,19 +385,32 @@ describe('QCOverviewView', () => {
     expect(healthItems[3].text()).toContain('2026-08-08 09:20')
   })
 
-  it('演示账号不展示内部技术异常，但保留客户需要的数据状态', async () => {
+  it('功能演示管理账号保留完整数据状态，纯医生隐藏内部技术异常', async () => {
     authState.isDemoAccount = true
-    const wrapper = mountView()
+    authState.roles = ['admin']
+    const demoWrapper = mountView()
     await flushHomeLoad()
 
-    const health = wrapper.get('[data-testid="data-health"]').text()
-    expect(health).toContain('资料同步')
-    expect(health).toContain('质控任务')
-    expect(health).toContain('最近成功质控')
-    expect(health).not.toContain('技术异常')
+    const demoHealth = demoWrapper.get('[data-testid="data-health"]').text()
+    expect(demoHealth).toContain('资料同步')
+    expect(demoHealth).toContain('质控任务')
+    expect(demoHealth).toContain('最近成功质控')
+    expect(demoHealth).toContain('技术异常')
+    expect(demoWrapper.get('[data-testid="defect-analysis-chart"]').text()).toContain('神经外科')
+    expect(demoWrapper.find('[data-testid="qc-coverage-chart"]').exists()).toBe(false)
+    demoWrapper.unmount()
 
-    expect(wrapper.get('[data-testid="defect-analysis-chart"]').text()).toContain('神经外科')
-    expect(wrapper.find('[data-testid="qc-coverage-chart"]').exists()).toBe(false)
+    authState.isDemoAccount = false
+    authState.roles = ['doctor']
+    const doctorWrapper = mountView()
+    await flushHomeLoad()
+
+    const doctorHealth = doctorWrapper.get('[data-testid="data-health"]').text()
+    expect(doctorHealth).toContain('资料同步')
+    expect(doctorHealth).toContain('质控任务')
+    expect(doctorHealth).toContain('最近成功质控')
+    expect(doctorHealth).not.toContain('技术异常')
+    doctorWrapper.unmount()
   })
 
   it('将科室缺陷分析收敛为当前指标的前八项', async () => {
@@ -827,9 +840,9 @@ describe('QCOverviewView', () => {
     },
   )
 
-  it('演示账号通过 confirmedResultsOnly 统一隐藏技术异常、未全部完成、非确定结论及待核实维度', async () => {
-    authState.isDemoAccount = true
-    authState.roles = ['admin']
+  it('纯医生通过 confirmedResultsOnly 统一隐藏技术异常与待核实维度，功能演示管理员与 sync_admin 保留完整视图', async () => {
+    authState.isDemoAccount = false
+    authState.roles = ['doctor']
     apiGet.mockResolvedValue({
       success: true,
       data: {
@@ -874,16 +887,19 @@ describe('QCOverviewView', () => {
       .map((node) => node.attributes('value'))
     expect(sortOptions).toEqual(['metric', 'risk'])
 
-    // sync_admin 即使带演示账号标记，仍保留完整诊断视图
+    // 功能演示管理员与 sync_admin 保留完整诊断与七状态视图
     wrapper.unmount()
-    authState.roles = ['sync_admin']
-    const syncAdminWrapper = mountView()
-    await flushHomeLoad()
-    expect(syncAdminWrapper.get('[data-testid="data-health"]').text()).toContain('技术异常')
-    expect(syncAdminWrapper.find('[data-testid="qc-execution-failures"]').exists()).toBe(true)
-    expect(syncAdminWrapper.get('.qc-home-progress').text()).toContain('部分失败2')
-    expect(syncAdminWrapper.get('[data-testid="defect-analysis-chart"]').text()).toContain('数据不足')
-    syncAdminWrapper.unmount()
+    for (const roles of [['admin'], ['sync_admin']]) {
+      authState.isDemoAccount = true
+      authState.roles = roles
+      const fullWrapper = mountView()
+      await flushHomeLoad()
+      expect(fullWrapper.get('[data-testid="data-health"]').text()).toContain('技术异常')
+      expect(fullWrapper.find('[data-testid="qc-execution-failures"]').exists()).toBe(true)
+      expect(fullWrapper.get('.qc-home-progress').text()).toContain('部分失败2')
+      expect(fullWrapper.get('[data-testid="defect-analysis-chart"]').text()).toContain('数据不足')
+      fullWrapper.unmount()
+    }
   })
 
   it('保留完整科室选项并在加载失败时维持工具栏可用以支持恢复', async () => {
@@ -1165,9 +1181,17 @@ describe('QCOverviewView', () => {
     wrapper.unmount()
 
     authState.isDemoAccount = true
+    authState.roles = ['admin']
     const demoWrapper = mountView()
     await flushHomeLoad()
-    expect(demoWrapper.get('[data-testid="defect-analysis-row"]').text()).not.toContain('未全部完成')
+    expect(demoWrapper.get('[data-testid="defect-analysis-row"]').text()).toContain('未全部完成 2 份')
     demoWrapper.unmount()
+
+    authState.isDemoAccount = false
+    authState.roles = ['doctor']
+    const doctorWrapper = mountView()
+    await flushHomeLoad()
+    expect(doctorWrapper.get('[data-testid="defect-analysis-row"]').text()).not.toContain('未全部完成')
+    doctorWrapper.unmount()
   })
 })
