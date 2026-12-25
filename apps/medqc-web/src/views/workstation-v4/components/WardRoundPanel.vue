@@ -534,7 +534,9 @@ let controller: AbortController | undefined
 let aiController: AbortController | undefined
 const copyNotice = ref('')
 function onToggleRaw(event: Event) {
-  rawUserToggled.value = Boolean((event.target as HTMLDetailsElement | null)?.open)
+  const nextOpen = Boolean((event.target as HTMLDetailsElement | null)?.open)
+  if (nextOpen === rawExpanded.value) return
+  rawUserToggled.value = nextOpen
 }
 function onToggleGaps(event: Event) {
   gapsOpen.value = Boolean((event.target as HTMLDetailsElement | null)?.open)

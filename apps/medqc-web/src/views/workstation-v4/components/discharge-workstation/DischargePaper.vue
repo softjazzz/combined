@@ -1,6 +1,7 @@
 <template>
   <div
     class="v2-paper-wrap"
+    :style="{ '--paper-fs': `${fontSize}px` }"
     data-testid="discharge-paper"
   >
     <h1 class="v2-paper__h1">
@@ -494,6 +495,7 @@ const props = withDefaults(
     canUndoField: (key: string) => boolean
     inlineDiff?: { fieldKey: ProseFieldKey; instruction: string; result: ReviseSectionResult } | null
     inlineDiffAllowManual?: boolean
+    fontSize?: 14 | 16 | 18
   }>(),
   {
     patientMeta: null,
@@ -513,6 +515,7 @@ const props = withDefaults(
     lastCourseAppendUndo: null,
     inlineDiff: null,
     inlineDiffAllowManual: false,
+    fontSize: 16,
   },
 )
 
@@ -625,9 +628,9 @@ function scheduleHidePopover() {
 <style scoped>
 .v2-paper-wrap {
   font-family: "Songti SC", "Noto Serif SC", "Source Han Serif SC", "SimSun", Georgia, serif;
-  font-size: 15px;
-  line-height: 1.95;
-  color: #1b1f24;
+  font-size: var(--paper-fs, 16px);
+  line-height: 1.92;
+  color: var(--mq-text-primary, #0f172a);
 }
 .v2-paper__h1 {
   text-align: center;
@@ -844,12 +847,12 @@ function scheduleHidePopover() {
 .v2-editor :deep(textarea.ant-input),
 :deep(.v2-editor.ant-input) {
   font-family: "Songti SC", "Noto Serif SC", "Source Han Serif SC", "SimSun", Georgia, serif;
-  font-size: 15px;
-  line-height: 1.95;
-  color: #1b1f24;
+  font-size: var(--paper-fs, 16px);
+  line-height: 1.92;
+  color: var(--mq-text-primary, #0f172a);
   background: transparent;
   border: 1px solid transparent;
-  border-radius: 5px;
+  border-radius: 6px;
   padding: 2px 6px;
   margin: -2px -6px;
   width: calc(100% + 12px);
