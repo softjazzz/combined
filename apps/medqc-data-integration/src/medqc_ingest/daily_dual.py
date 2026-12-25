@@ -87,24 +87,28 @@ def _same_id_decision(note, existing):
 
 
 def independent_days(note, clinical, cache):
-    """隔离候选要求另有经核验的标准文书，且全部同族成员逐对异日、异文。"""
+    """同前缀候选在无同号缓存、无缺时/空文同族成员时，仅对业务日唯一且正文非同文重复的当前文书返回可豁免同族集合。"""
     family = std._family(note.document_id)
-    others = {n.document_id for n in cache if std._family(n.document_id)==family}
-    if not others or note.document_id in others:
+    cache_ids = {n.document_id for n in cache if std._family(n.document_id) == family}
+    if note.document_id in cache_ids:
         return set()
     seen = {}
-    for n in (*clinical,*cache):
-        if std._family(n.document_id)!=family:
+    for n in (*clinical, *cache):
+        if std._family(n.document_id) != family:
             continue
-        body=_format_body(n)
+        body = _format_body(n)
         if not body or n.record_time is None:
             return set()
-        pair=(n.record_time.date(),body)
-        if seen.setdefault(n.document_id,pair)!=pair:
+        pair = (n.record_time.date(), body)
+        if seen.setdefault(n.document_id, pair) != pair:
             return set()
-    if note.document_id not in seen or any(len(set(col))!=len(seen) for col in zip(*seen.values(),strict=True)):
+    if note.document_id not in seen or len(seen) < 2:
         return set()
-    return set(seen)-{note.document_id}
+    note_day, note_body = seen[note.document_id]
+    peers = set(seen) - {note.document_id}
+    if any(seen[doc][0] == note_day or seen[doc][1] == note_body for doc in peers):
+        return set()
+    return peers
 
 
 def decide(note, clinical, cache, *, independent=()):
