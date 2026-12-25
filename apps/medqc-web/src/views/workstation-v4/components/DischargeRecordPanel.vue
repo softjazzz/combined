@@ -581,18 +581,28 @@
             </div>
 
             <div
-              v-if="problems.length"
+              v-if="uncoveredProblems.length"
               ref="problemList"
               role="alert"
               class="problem"
             >
               <strong>必须修正（处理后才能审核）</strong>
               <p
-                v-for="item in problems"
+                v-for="item in uncoveredProblems"
                 :key="item"
               >
                 {{ item }}
               </p>
+            </div>
+            <div
+              v-else-if="problems.length"
+              ref="problemList"
+              role="alert"
+              class="problem-summary"
+              data-testid="problem-summary-strip"
+            >
+              <span class="problem-summary__dot" />
+              <span>有 <b>{{ problems.length }}</b> 项必须修正，请按下方清单逐项处理后才能审核</span>
             </div>
 
             <p
@@ -4100,6 +4110,16 @@ const dcKpiStats = computed(() => {
   const passed = draftQc.value?.stats?.passed ?? draftQc.value?.passed_rules?.length ?? (canExportReviewed.value ? 7 : 0)
   return { mustFix, pending, passed }
 })
+
+const uncoveredProblems = computed(() => {
+  const covered = new Set(
+    (draftQc.value?.must_fix ?? [])
+      .map((item) => String(item.message || '').trim())
+      .filter(Boolean),
+  )
+  if (!covered.size) return problems.value
+  return problems.value.filter((msg) => !covered.has(String(msg || '').trim()))
+})
 </script>
 
 <style scoped>
@@ -4346,6 +4366,7 @@ const dcKpiStats = computed(() => {
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+  height: 100%;
   border-radius: 16px;
   overflow: hidden;
 }
@@ -4444,13 +4465,14 @@ const dcKpiStats = computed(() => {
   color: var(--mq-text-secondary, #475569);
 }
 .v2-check-foot {
-  flex-shrink: 0;
+  flex: 0 0 auto;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 10px 14px;
-  border-top: 1px solid rgba(15, 23, 42, 0.07);
-  background: rgba(255, 255, 255, 0.68);
+  padding: 10px 14px 12px;
+  border-top: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(255, 255, 255, 0.88);
+  backdrop-filter: blur(12px);
 }
 .v2-confirm-check {
   font-size: 12px;
@@ -4726,14 +4748,36 @@ summary {
   background: var(--mq-brand-tint-6);
 }
 .problem {
-  background: var(--mq-danger-bg);
+  background: rgba(254, 242, 242, 0.9);
+  border: 1px solid rgba(220, 38, 38, 0.18);
   color: var(--mq-danger-text);
   border-radius: 10px;
-  padding: 10px 12px;
+  padding: 9px 12px;
   margin-bottom: 10px;
+  font-size: 12.5px;
 }
 .problem p {
   margin: 4px 0 0;
+}
+.problem-summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 10px;
+  margin-bottom: 8px;
+  border-radius: 9px;
+  background: rgba(220, 38, 38, 0.06);
+  border: 1px solid rgba(220, 38, 38, 0.16);
+  color: var(--mq-danger-text, #c8202f);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.problem-summary__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--mq-danger, #dc2626);
+  flex-shrink: 0;
 }
 .section-head {
   display: flex;
@@ -4924,13 +4968,16 @@ summary {
   border-top: 1px solid var(--mq-border);
   font-size: var(--mq-font-13);
 }
-.review-footer {
-  padding-top: 10px;
-  border-top: 1px solid var(--mq-border);
-  background: var(--mq-bg-surface);
+.review-footer.v2-check-foot {
+  flex: 0 0 auto;
+  padding: 10px 14px 12px;
+  border-top: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(255, 255, 255, 0.88);
+  backdrop-filter: blur(12px);
 }
 .footer-hint {
-  font-size: 13px;
+  font-size: 12px;
+  line-height: 1.45;
   color: var(--mq-text-secondary);
 }
 .footer-hint--warn {
