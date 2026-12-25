@@ -259,7 +259,7 @@ def _roles_fixture(refs: list[CaseRef]) -> list[tuple[str, dict[str, Any], Any, 
     scope = SimpleNamespace(case_refs={(r.institute_id, r.patient_id, r.visit_id) for r in refs})
     return [
         ("doctor", {"id": "doc-1", "roles": ["doctor"], "is_demo_account": False}, scope, True),
-        ("demo-manager", {"id": "demo-mgr-1", "roles": ["qc_manager"], "is_demo_account": True}, None, False),
+        ("demo-manager", {"id": "demo-mgr-1", "roles": ["qc_manager"], "is_demo_account": True}, None, True),
         ("admin", {"id": "admin-1", "roles": ["admin"], "is_demo_account": False}, None, False),
         ("qc_manager", {"id": "qm-1", "roles": ["qc_manager"], "is_demo_account": False}, None, False),
     ]
