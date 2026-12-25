@@ -4,7 +4,7 @@ import argparse
 from collections import Counter
 from contextlib import closing
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -47,6 +47,25 @@ SPEC = InterfaceSpec(NAME, NAME, 1, (*KEYS, "host_institute"), "cdm.consultation
                      REV, PublishSpec("cdm", "consultation_record", KEYS,
                                       tuple(m.target for m in MAPPING), MAPPING))
 WHERE = "(institute_id,patient_id,visit_id,document_id)=(%s,%s,%s,%s)"
+MAX_RANGE_DAYS = 90
+CONSULT_REASONS = (
+    "inserted",
+    "would_insert",
+    "unchanged",
+    "deleted",
+    "template_review",
+    "status_review",
+    "time_review",
+    "binding_review",
+    "visit_index_unavailable",
+    "institution_mismatch",
+    "duplicate_source",
+    "identity_conflict",
+    "target_conflict",
+    "version_or_identity_conflict",
+    "delete_review",
+)
+COUNTS = frozenset("consult_" + name for name in CONSULT_REASONS)
 _APPROVAL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
 _BLANK_HEADER_LINE = re.compile(
     r"^(?:(?:会诊|申请|执行|审核|记录|主治|主任|住院|经治)?(?:医师|医生)?(?:签名|签字)"
@@ -413,8 +432,47 @@ def collect(
     return dict(counts)
 
 
+def followup_consult(job, files, binding):
+    """每日出院随动受控入口（须显式开启 clinical_consult=True，沿用全部隔离/正式与防覆盖守卫）。"""
+    from medqc_ingest.control.runner import UnitFailure
+
+    require(files is not None and files.clinical_consult is True, "consult_disabled")
+    require(binding is not None and binding.enabled, "consult_profile_disabled")
+    policy = files.visit_index
+    require(policy is not None, "consult_visit_index_policy_missing")
+    request = job["request"]
+    plan = request["daily_dual_evidence"]
+    day = date.fromisoformat(request["start_date"])
+    proof = plan["dependencies"][discharge_roster.INTERFACE]
+    require(valid_cache_dependency(proof), "consult_discharge_proof_invalid")
+    approval_ref = f"AUTO-CONSULT:{policy.approval_ref}"
+    try:
+        counts = collect(
+            (binding.ingest, binding.cdm, binding.source),
+            policy,
+            day,
+            proof,
+            enabled=True,
+            execute=True,
+            approval_ref=approval_ref,
+        )
+    except IngestError as error:
+        raise UnitFailure(
+            error.kind,
+            error.location,
+            result={
+                "error_kind": error.kind,
+                "error_location": error.location,
+            },
+        ) from None
+    return {"counts": {"consult_" + key: int(val) for key, val in counts.items()}}
+
+
 def _iso_date(value: str) -> date:
-    parsed = date.fromisoformat(value)
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("日期必须为 YYYY-MM-DD") from None
     if parsed.isoformat() != value:
         raise argparse.ArgumentTypeError("日期必须为 YYYY-MM-DD")
     return parsed
@@ -423,18 +481,53 @@ def _iso_date(value: str) -> date:
 def add_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.allow_abbrev = False
     parser.add_argument("--worker-config", required=True, type=Path, help="worker 运行配置文件路径")
-    parser.add_argument("--day", required=True, type=_iso_date, help="上海出院业务日 YYYY-MM-DD")
+    parser.add_argument("--day", type=_iso_date, help="单日上海出院业务日 YYYY-MM-DD（与 --day-from/--day-to 互斥）")
+    parser.add_argument("--day-from", type=_iso_date, help="区间起始上海出院日 YYYY-MM-DD（须与 --day-to 成对使用）")
+    parser.add_argument("--day-to", type=_iso_date, help="区间结束上海出院日 YYYY-MM-DD（须与 --day-from 成对使用）")
     parser.add_argument("--enable", action="store_true", help="显式启用本次会诊任务（默认关闭）")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--preview", action="store_true", help="只读预演模式（默认，绝不写入任何表）")
     mode.add_argument("--execute", action="store_true", help="受控缺行新增写入模式（须同时提供 --enable 与 --approval-ref）")
     parser.add_argument("--approval-ref", help="受控执行审批编号（--execute 必填）")
-    parser.add_argument("--proof-file", type=Path, help="可选：显式指定出院日证明 JSON 文件（默认自动从 ingest/cdm 解析）")
+    parser.add_argument("--proof-file", type=Path, help="可选：显式指定单日出院日证明 JSON 文件（仅允许配合 --day）")
     parser.add_argument("--index-user", help="可选：独立住院索引只读角色（默认复用 clinical_source）")
     parser.add_argument("--index-passfile", type=Path, help="可选：独立住院索引口令文件（不接受明文口令）")
     parser.add_argument("--index-database", help="可选：独立住院索引库名（默认复用 clinical_source）")
     parser.add_argument("--output", type=Path, help="可选：写入脱敏计数 JSON 报告（新建独占 0600 文件）")
     return parser
+
+
+def _resolve_days(args: argparse.Namespace, *, today: date) -> tuple[list[date], bool]:
+    has_single = args.day is not None
+    has_from = args.day_from is not None
+    has_to = args.day_to is not None
+    has_range = has_from or has_to
+    if has_single and has_range:
+        require(False, "consult_day_mode_conflict")
+    if not has_single and not has_range:
+        require(False, "consult_day_required")
+    if has_range:
+        require(has_from and has_to, "consult_day_range_pair_required")
+        require(args.proof_file is None, "consult_range_proof_file_forbidden")
+        require(args.day_from <= args.day_to, "consult_day_range_order")
+        span = (args.day_to - args.day_from).days + 1
+        require(span <= MAX_RANGE_DAYS, "consult_day_range_limit")
+        require(args.day_to <= today, "consult_future_day_forbidden")
+        return [args.day_from + timedelta(days=offset) for offset in range(span)], True
+    require(args.day <= today, "consult_future_day_forbidden")
+    return [args.day], False
+
+
+def _write_output(path: Path | None, payload: dict) -> None:
+    if path is None:
+        return
+    with os.fdopen(
+        os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
+        "w",
+        encoding="utf-8",
+        newline="\n",
+    ) as out:
+        out.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -464,14 +557,30 @@ def _build_index_source(base_source, args):
 
 def run_cli(args: argparse.Namespace) -> int:
     execute = bool(args.execute)
-    triggered = datetime.now(source_zone("Asia/Shanghai")).isoformat()
+    now_shanghai = datetime.now(source_zone("Asia/Shanghai"))
+    triggered = now_shanghai.isoformat()
+    is_range = args.day_from is not None or args.day_to is not None
     scope = {
         "interface": NAME,
         "mode": "execute" if execute else "preview",
-        "day": args.day.isoformat(),
+        **(
+            {
+                "day_from": args.day_from.isoformat() if args.day_from else None,
+                "day_to": args.day_to.isoformat() if args.day_to else None,
+            }
+            if is_range
+            else {"day": args.day.isoformat() if args.day else None}
+        ),
         "triggered_at": triggered,
     }
+    completed_days: list[str] = []
+    daily_reports: list[dict] = []
+    total_counts: Counter = Counter()
+    days: list[date] = []
+    current_idx: int | None = None
+    target_name: str | None = None
     try:
+        days, is_range = _resolve_days(args, today=now_shanghai.date())
         require(args.enable is True, "consult_disabled")
         if execute:
             _validate_approval(args.approval_ref)
@@ -481,51 +590,92 @@ def run_cli(args: argparse.Namespace) -> int:
         daily_files = bindings.get("daily_dual")
         policy = getattr(daily_files, "visit_index", None)
         require(policy is not None, "consult_visit_index_policy_missing")
-        if args.proof_file is not None:
-            proof = json.loads(args.proof_file.read_text(encoding="utf-8"))
-            require(valid_cache_dependency(proof), "consult_discharge_proof_invalid")
-        else:
-            proof = discover_discharge_proof(binding.ingest, binding.cdm, args.day)
+        target_name = policy.target
         index_source = _build_index_source(binding.source, args)
-        counts = collect(
-            (binding.ingest, binding.cdm, binding.source),
-            policy,
-            args.day,
-            proof,
-            enabled=args.enable,
-            execute=execute,
-            approval_ref=args.approval_ref,
-            index_source=index_source,
-        )
+        if not is_range:
+            day = days[0]
+            if args.proof_file is not None:
+                proof = json.loads(args.proof_file.read_text(encoding="utf-8"))
+                require(valid_cache_dependency(proof), "consult_discharge_proof_invalid")
+            else:
+                proof = discover_discharge_proof(binding.ingest, binding.cdm, day)
+            counts = collect(
+                (binding.ingest, binding.cdm, binding.source),
+                policy,
+                day,
+                proof,
+                enabled=args.enable,
+                execute=execute,
+                approval_ref=args.approval_ref,
+                index_source=index_source,
+            )
+            report = {
+                **scope,
+                "target": target_name,
+                "approval_ref": args.approval_ref if execute else None,
+                "proof": proof,
+                "counts": counts,
+            }
+            _write_output(args.output, report)
+            print(json.dumps(report, ensure_ascii=False))
+            return 0
+
+        for idx, current_day in enumerate(days):
+            current_idx = idx
+            proof = discover_discharge_proof(binding.ingest, binding.cdm, current_day)
+            counts = collect(
+                (binding.ingest, binding.cdm, binding.source),
+                policy,
+                current_day,
+                proof,
+                enabled=args.enable,
+                execute=execute,
+                approval_ref=args.approval_ref,
+                index_source=index_source,
+            )
+            daily_reports.append(
+                {"day": current_day.isoformat(), "proof": proof, "counts": counts}
+            )
+            completed_days.append(current_day.isoformat())
+            total_counts.update(counts)
         report = {
             **scope,
-            "target": policy.target,
+            "target": target_name,
             "approval_ref": args.approval_ref if execute else None,
-            "proof": proof,
-            "counts": counts,
+            "completed_days": completed_days,
+            "failed_day": None,
+            "pending_days": [],
+            "daily": daily_reports,
+            "counts": dict(total_counts),
         }
-        if args.output is not None:
-            with os.fdopen(
-                os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
-                "w",
-                encoding="utf-8",
-                newline="\n",
-            ) as out:
-                out.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+        _write_output(args.output, report)
         print(json.dumps(report, ensure_ascii=False))
         return 0
     except Exception as exc:
         code = exc.location if isinstance(exc, (IngestError, ControlError)) else type(exc).__name__
-        print(
-            json.dumps(
+        error_payload = {
+            **scope,
+            "error": code,
+            "sqlstate": getattr(exc, "pgcode", None) or getattr(exc, "sqlstate", None),
+        }
+        if is_range and current_idx is not None and current_idx < len(days):
+            error_payload.update(
                 {
-                    **scope,
-                    "error": code,
-                    "sqlstate": getattr(exc, "pgcode", None) or getattr(exc, "sqlstate", None),
-                },
-                ensure_ascii=False,
+                    "target": target_name,
+                    "approval_ref": args.approval_ref if execute else None,
+                    "failed_day": days[current_idx].isoformat(),
+                    "completed_days": completed_days,
+                    "pending_days": [d.isoformat() for d in days[current_idx + 1 :]],
+                    "daily": daily_reports,
+                    "counts": dict(total_counts),
+                }
             )
-        )
+            if args.output is not None:
+                try:
+                    _write_output(args.output, error_payload)
+                except OSError:
+                    pass
+        print(json.dumps(error_payload, ensure_ascii=False))
         return 1
 
 

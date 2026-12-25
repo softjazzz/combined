@@ -24,6 +24,8 @@ from medqc_ingest.domain import IngestError, canonical_json, sha256_hex
 RX_INTERFACE = "clinical.public.inpat_prescription"
 RX_CACHE = frozenset({"web.mr", "web.discharge_record"})
 SENIOR_INTERFACE = "clinical.public.senior_course_record"
+CONSULT_INTERFACE = "clinical.public.consultation_record"
+CONSULT_CACHE = frozenset({"web.discharge_record"})
 
 
 @dataclass(frozen=True)
@@ -46,6 +48,7 @@ class DailyFiles:
     serial_approval_ref: str | None = None
 
     isolated_document_policy: bool = False
+    clinical_consult: bool = False
 
     def roster_digest(self, day):
         if self.isolated_document_policy:
@@ -87,6 +90,11 @@ class DailyFiles:
             )
         )
 
+    def consult_policy_digest(self):
+        return sha256_hex(
+            canonical_json(["clinical-consult-v1", self.visit_index.digest()])
+        )
+
     @classmethod
     def from_file(cls, path):
         from medqc_ingest.control.runtime import _json_file
@@ -113,6 +121,7 @@ class DailyFiles:
                 "surgery_serial",
                 "late_four_from_day",
                 "discharge_prescriptions",
+                "clinical_consult",
             },
             "daily_dual_configuration",
         )
@@ -253,6 +262,11 @@ class DailyFiles:
         _require(type(candidate) is bool and (not candidate or (
             policy and policy.target=="isolated" and four_documents and discharge_roster
         )), "document_policy_scope")
+        clinical_consult = value.get("clinical_consult", False)
+        _require(
+            type(clinical_consult) is bool and (not clinical_consult or policy is not None),
+            "daily_dual_clinical_consult",
+        )
         return cls(
             case_file,
             directory,
@@ -269,6 +283,7 @@ class DailyFiles:
             serial_day,
             serial_ref,
             candidate,
+            clinical_consult,
         )
 
 
@@ -283,7 +298,16 @@ def validate_request(request, *, single_day_trial=False):
         indexed = "binding_policy_sha256" in plan
         rx = request["interfaces"] == [RX_INTERFACE]
         senior = request["interfaces"] == [SENIOR_INTERFACE]
-        interface = RX_INTERFACE if rx else SENIOR_INTERFACE if senior else INTERFACE
+        consult = request["interfaces"] == [CONSULT_INTERFACE]
+        interface = (
+            RX_INTERFACE
+            if rx
+            else SENIOR_INTERFACE
+            if senior
+            else CONSULT_INTERFACE
+            if consult
+            else INTERFACE
+        )
         hash_field = "binding_policy_sha256" if indexed else "binding_sha256"
         keys = {"observation", "dependencies", hash_field}
         expected = FOUR_DOCUMENT_CACHE_INTERFACES if four_documents else DAILY_CACHE_INTERFACES
@@ -293,6 +317,8 @@ def validate_request(request, *, single_day_trial=False):
             allowed_scopes = [RX_CACHE]
         elif senior:
             allowed_scopes = [SENIOR_CACHE_INTERFACES]
+        elif consult:
+            allowed_scopes = [CONSULT_CACHE]
         elif four_documents and not single_day_trial:
             allowed_scopes.append(FOUR_DOCUMENT_SCHEDULE_INTERFACES)
         if "late_four" in plan:
@@ -302,6 +328,7 @@ def validate_request(request, *, single_day_trial=False):
                 or not four_documents
                 or not indexed
                 or senior
+                or consult
                 or single_day_trial
             ):
                 raise invalid
@@ -310,6 +337,7 @@ def validate_request(request, *, single_day_trial=False):
         if "roster_mode" in plan:
             if (
                 senior
+                or consult
                 or single_day_trial
                 or not four_documents
                 or not indexed
@@ -331,8 +359,14 @@ def validate_request(request, *, single_day_trial=False):
             or set(plan) != (keys | {"four_documents"} if four_documents else keys)
             or (observation - day).days < 1
             or (not single_day_trial and not plan.get("late_four") and (observation - day).days > 7)
-            or ((senior or rx) and (not indexed or four_documents or single_day_trial))
-            or (indexed and not senior and not rx and (not four_documents or single_day_trial))
+            or ((senior or rx or consult) and (not indexed or four_documents or single_day_trial))
+            or (
+                indexed
+                and not senior
+                and not rx
+                and not consult
+                and (not four_documents or single_day_trial)
+            )
             or not re.fullmatch("[0-9a-f]{64}", plan[hash_field])
             or set(dependencies) not in allowed_scopes
         ):
@@ -344,14 +378,32 @@ def validate_request(request, *, single_day_trial=False):
 
 
 def ready_request(
-    units, day, observation, *, four_documents=False, scheduled=False, senior=False, rx=False
+    units,
+    day,
+    observation,
+    *,
+    four_documents=False,
+    scheduled=False,
+    senior=False,
+    rx=False,
+    consult=False,
 ):
-    interface = RX_INTERFACE if rx else SENIOR_INTERFACE if senior else INTERFACE
+    interface = (
+        RX_INTERFACE
+        if rx
+        else SENIOR_INTERFACE
+        if senior
+        else CONSULT_INTERFACE
+        if consult
+        else INTERFACE
+    )
     interfaces = DAILY_CACHE_INTERFACES
     if rx:
         interfaces = RX_CACHE
     elif senior:
         interfaces = SENIOR_CACHE_INTERFACES
+    elif consult:
+        interfaces = CONSULT_CACHE
     elif four_documents:
         interfaces = (
             FOUR_DOCUMENT_SCHEDULE_INTERFACES if scheduled else FOUR_DOCUMENT_CACHE_INTERFACES
@@ -429,13 +481,19 @@ class DailyFollowups:
             }
             days = [*days, *sorted(late_days)]
         dates = [day.isoformat() for day in days]
-        scopes = FOUR_DOCUMENT_SCHEDULE_INTERFACES
+        scopes = (
+            FOUR_DOCUMENT_SCHEDULE_INTERFACES
+            if self.files.four_documents
+            else DAILY_CACHE_INTERFACES
+        )
         if self.files.senior_approval_ref:
             scopes |= SENIOR_CACHE_INTERFACES
+        if self.files.clinical_consult:
+            scopes |= CONSULT_CACHE
         units = (
-            self.repository.latest_daily_cache_units(dates, tuple(sorted(scopes)))
-            if self.files.four_documents
-            else self.repository.latest_daily_cache_units(dates)
+            self.repository.latest_daily_cache_units(dates)
+            if scopes == DAILY_CACHE_INTERFACES
+            else self.repository.latest_daily_cache_units(dates, tuple(sorted(scopes)))
         )
         for day in days:
             policy = self.files.visit_index
@@ -496,6 +554,19 @@ class DailyFollowups:
                     self.repository.submit(
                         rx, "scheduler", "clinical-rx:" + binding_scope(rx), source="schedule"
                     )
+            if self.files.clinical_consult and day not in late_days:
+                consult = ready_request(units, day, today, consult=True)
+                if consult:
+                    consult["daily_dual_evidence"]["binding_policy_sha256"] = (
+                        self.files.consult_policy_digest()
+                    )
+                    validate_request(consult)
+                    self.repository.submit(
+                        consult,
+                        "scheduler",
+                        "clinical-consult:" + binding_scope(consult),
+                        source="schedule",
+                    )
         return result
 
 
@@ -542,6 +613,17 @@ def execute_daily(job, files, binding):
         ):
             raise ControlError("configuration_error", "senior_directory_policy_changed", 503)
         return followup_senior(job, files, binding)
+    if job["request"]["interfaces"] == [CONSULT_INTERFACE]:
+        from medqc_ingest.clinical_consult import followup_consult
+
+        if (
+            not files.clinical_consult
+            or not policy
+            or plan["binding_policy_sha256"] != files.consult_policy_digest()
+            or job["request"]["start_date"] < policy.first_discharge_day
+        ):
+            raise ControlError("configuration_error", "consult_policy_changed", 503)
+        return followup_consult(job, files, binding)
     if plan.get("binding_policy_sha256") != files.roster_digest(
         date.fromisoformat(job["request"]["start_date"])
     ) or (policy and job["request"]["start_date"] < policy.first_discharge_day):
