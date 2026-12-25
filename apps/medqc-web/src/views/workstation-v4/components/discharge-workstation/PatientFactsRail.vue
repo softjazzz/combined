@@ -28,10 +28,11 @@
             :key="src.source_key"
             class="facts-src-pill"
             :class="sourceToneClass(src.status)"
-            :title="src.basis || ''"
+            :title="formatSourceTooltip(src)"
+            :aria-label="`${src.label}：${formatFullSourceValue(src)}`"
             :data-testid="`coverage-source-${src.source_key}`"
           >
-            <span class="facts-src-pill__name">{{ src.label }}</span>
+            <span class="facts-src-pill__name">{{ compactSourceLabel(src) }}</span>
             <em
               :class="sourceToneClass(src.status)"
               :data-source-key="src.source_key"
@@ -449,10 +450,50 @@ function sourceToneClass(status: MaterialSourceStatus) {
   return 'is-muted'
 }
 
-function formatSourceValue(src: MaterialCoverageSource) {
+const COMPACT_SOURCE_LABELS: Record<string, string> = {
+  admission_record: '入院/首程',
+  admission_and_first_course: '入院/首程',
+  progress_notes: '病程查房',
+  course_records: '病程查房',
+  diagnoses: '诊断',
+  lab_reports: '检验',
+  pathology_reports: '病理',
+  exam_reports: '影像',
+  imaging_reports: '影像',
+  discharge_prescriptions: '出院带药',
+}
+
+function compactSourceLabel(src: MaterialCoverageSource): string {
+  const byKey = COMPACT_SOURCE_LABELS[src.source_key]
+  if (byKey) return byKey
+  const raw = (src.label || '').trim()
+  if (raw.includes('入院') && raw.includes('首')) return '入院/首程'
+  if (raw.includes('查房') || raw.includes('病程')) return '病程查房'
+  if (raw.includes('诊断')) return '诊断'
+  if (raw.includes('检验')) return '检验'
+  if (raw.includes('病理')) return '病理'
+  if (raw.includes('影像') || raw.includes('检查')) return '影像'
+  if (raw.includes('带药') || raw.includes('处方')) return '出院带药'
+  return raw
+}
+
+function formatFullSourceValue(src: MaterialCoverageSource) {
   const label = src.status_label || defaultStatusLabel(src.status)
   if (src.status === 'available' && typeof src.count === 'number' && src.count > 0) {
     return `${src.count} 条 · ${label}`
+  }
+  return label
+}
+
+function formatSourceTooltip(src: MaterialCoverageSource) {
+  const head = `${src.label}：${formatFullSourceValue(src)}`
+  return src.basis ? `${head}（${src.basis}）` : head
+}
+
+function formatSourceValue(src: MaterialCoverageSource) {
+  const label = src.status_label || defaultStatusLabel(src.status)
+  if (src.status === 'available' && typeof src.count === 'number' && src.count > 0) {
+    return `${src.count}条`
   }
   return label
 }
@@ -533,8 +574,8 @@ function removeSupplement(idx: number) {
 .facts-ribbon {
   display: flex;
   align-items: center;
-  gap: 10px;
-  min-height: 40px;
+  gap: 8px 10px;
+  min-height: 38px;
   padding: 5px 12px;
   border-radius: 13px;
   background: var(--mq-glass-fill, rgba(255, 255, 255, 0.78));
@@ -562,13 +603,9 @@ function removeSupplement(idx: number) {
   flex: 1 1 auto;
   min-width: 0;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 5px;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-.facts-ribbon__pills::-webkit-scrollbar {
-  display: none;
 }
 .facts-src-pill {
   display: inline-flex;
@@ -908,6 +945,15 @@ function removeSupplement(idx: number) {
   font-size: 11px;
   cursor: pointer;
   padding: 0;
+}
+@media (max-width: 1320px) {
+  .facts-ribbon {
+    flex-wrap: wrap;
+    padding: 6px 10px;
+  }
+  .facts-ribbon__actions {
+    margin-left: auto;
+  }
 }
 @media (max-width: 1100px) {
   .facts-ribbon {

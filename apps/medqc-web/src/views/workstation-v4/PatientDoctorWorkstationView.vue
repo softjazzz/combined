@@ -62,17 +62,6 @@
           :document-count="identityBlocked ? 0 : documents.length"
           @select-tab="handleSelectTab"
         />
-
-        <button
-          v-if="activeTab === 'discharge' && identityState === 'ready'"
-          type="button"
-          class="v2-top-btn"
-          :disabled="dischargeStatus.refreshing"
-          data-testid="fullscreen-refresh-btn"
-          @click="dischargeRef?.refreshMaterialCoverage?.()"
-        >
-          {{ dischargeStatus.refreshing ? '读取中…' : '重新读取' }}
-        </button>
       </div>
     </header>
 
@@ -514,6 +503,7 @@ watch(
 <style scoped>
 .v2-fullscreen-shell {
   height: 100vh;
+  height: 100dvh;
   width: 100vw;
   display: flex;
   flex-direction: column;
@@ -545,7 +535,7 @@ watch(
   align-items: center;
   gap: 8px;
   min-width: 0;
-  flex: 1 1 auto;
+  flex: 1 1 0;
   overflow: hidden;
 }
 .v2-bar-sep {
@@ -587,6 +577,7 @@ watch(
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  flex: 0 1 auto;
   min-width: 0;
   max-width: 100%;
   height: 32px;
@@ -613,6 +604,7 @@ watch(
   display: flex;
   align-items: baseline;
   gap: 7px;
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
 }
@@ -763,7 +755,7 @@ watch(
   margin-top: 6px;
 }
 
-@media (max-width: 1380px) {
+@media (max-width: 1360px) {
   .v2-facts {
     display: none;
   }

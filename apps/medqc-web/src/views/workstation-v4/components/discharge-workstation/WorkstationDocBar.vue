@@ -195,7 +195,7 @@ const shortDeadline = computed(() => {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
-@media (max-width: 1380px) {
+@media (max-width: 1360px) {
   .v2-doc {
     padding: 0 9px;
     font-size: 12px;

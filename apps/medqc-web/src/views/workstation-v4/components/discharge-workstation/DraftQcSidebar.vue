@@ -27,10 +27,11 @@
         <span class="v2-qi__ic">!</span>
         <div class="v2-qi__body">
           <div class="v2-qi__t">
-            <span>{{ item.field_key ? fieldTitle(item.field_key) : '阻断项' }}</span>
+            <span class="v2-qi__title">{{ item.field_key ? fieldTitle(item.field_key) : '阻断项' }}</span>
             <span
               v-if="item.rule_id"
               class="v2-qi__rule"
+              :title="`校验规则：${item.rule_id}`"
             >{{ item.rule_id }}</span>
           </div>
           <div class="v2-qi__d">{{ item.message }}</div>
@@ -99,10 +100,14 @@
             >
               <span class="v2-qi__check-txt">{{ item.message }}</span>
             </Checkbox>
-            <span v-else>{{ item.message }}</span>
+            <span
+              v-else
+              class="v2-qi__title"
+            >{{ item.message }}</span>
             <span
               v-if="item.rule_id"
               class="v2-qi__rule"
+              :title="`校验规则：${item.rule_id}`"
             >{{ item.rule_id }}</span>
           </div>
           <div class="v2-qi__acts">
@@ -160,10 +165,11 @@
         <span class="v2-qi__ic">–</span>
         <div class="v2-qi__body">
           <div class="v2-qi__t">
-            <span>{{ subStatusLabel(item.sub_status) }}</span>
+            <span class="v2-qi__title">{{ subStatusLabel(item.sub_status) }}</span>
             <span
               v-if="item.rule_id"
               class="v2-qi__rule"
+              :title="`校验规则：${item.rule_id}`"
             >{{ item.rule_id }}</span>
           </div>
           <div class="v2-qi__d">{{ item.message }}</div>
@@ -292,17 +298,20 @@ function subStatusLabel(subStatus: DraftQcNoticeSubStatus) {
 .v2-qc {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  margin-bottom: 8px;
+  gap: 10px;
+  margin-bottom: 10px;
 }
 .v2-qc-group {
-  padding-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 2px;
 }
 .v2-qc-group h5 {
-  margin: 0 0 4px;
-  font-size: 11px;
-  letter-spacing: 0.05em;
-  color: #8a93a1;
+  margin: 0;
+  font-size: 11.5px;
+  letter-spacing: 0.02em;
+  color: var(--mq-text-tertiary, #64748b);
   font-weight: 600;
   display: flex;
   align-items: center;
@@ -311,25 +320,37 @@ function subStatusLabel(subStatus: DraftQcNoticeSubStatus) {
   margin-left: auto;
   letter-spacing: 0;
   font-weight: 400;
+  font-size: 11px;
 }
 .v2-qi {
   display: grid;
   grid-template-columns: 18px minmax(0, 1fr);
-  gap: 8px;
-  padding: 7px 8px;
-  margin: 0 -8px;
-  border-radius: 8px;
+  gap: 9px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.9);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.03);
   cursor: pointer;
-  transition: background-color 0.15s ease;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease;
 }
 .v2-qi:hover {
-  background: #f7f8fa;
+  background: #ffffff;
+  border-color: rgba(10, 108, 255, 0.22);
+  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.05);
+}
+.v2-qi--n {
+  background: rgba(255, 255, 255, 0.72);
+}
+.v2-qi--g {
+  padding: 7px 10px;
+  background: rgba(255, 255, 255, 0.66);
 }
 .v2-qi__ic {
-  width: 16px;
-  height: 16px;
+  width: 17px;
+  height: 17px;
   border-radius: 50%;
-  margin-top: 2px;
+  margin-top: 1px;
   display: grid;
   place-items: center;
   font-size: 10px;
@@ -337,81 +358,105 @@ function subStatusLabel(subStatus: DraftQcNoticeSubStatus) {
   color: #ffffff;
 }
 .v2-qi--r .v2-qi__ic {
-  background: #c8202f;
+  background: var(--mq-danger, #dc2626);
 }
 .v2-qi--a .v2-qi__ic {
-  background: #f59e0b;
+  background: var(--mq-warning, #d97706);
 }
 .v2-qi--n .v2-qi__ic {
-  background: #c0c6cf;
+  background: #94a3b8;
 }
 .v2-qi--g .v2-qi__ic {
-  background: #15803d;
+  background: var(--mq-success, #16a34a);
 }
 .v2-qi__body {
   min-width: 0;
 }
 .v2-qi__t {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   font-size: 13px;
-  font-weight: 500;
-  color: #1b1f24;
+  font-weight: 600;
+  color: var(--mq-text-primary, #0f172a);
   line-height: 1.45;
 }
+.v2-qi__title {
+  min-width: 0;
+}
 .v2-qi--g .v2-qi__t {
-  color: #4a5260;
-  font-weight: 400;
+  color: var(--mq-text-secondary, #475569);
+  font-weight: 500;
+  font-size: 12px;
 }
 .v2-qi__check-txt {
   font-size: 12.5px;
-  color: #1b1f24;
+  font-weight: 500;
+  color: var(--mq-text-primary, #0f172a);
   line-height: 1.45;
 }
 .v2-qi__rule {
-  font-size: 11px;
-  color: #b9c0cb;
-  margin-left: 5px;
+  flex-shrink: 0;
+  max-width: 128px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  color: #94a3b8;
+  background: rgba(15, 23, 42, 0.04);
+  padding: 1px 6px;
+  border-radius: 999px;
   font-weight: 400;
   font-family: var(--mq-font-mono, ui-monospace, monospace);
 }
 .v2-qi__d {
   font-size: 12px;
-  color: #4a5260;
-  line-height: 1.5;
-  margin-top: 2px;
+  color: var(--mq-text-secondary, #475569);
+  line-height: 1.55;
+  margin-top: 4px;
 }
 .v2-qi__acts {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  margin-top: 6px;
+  margin-top: 8px;
 }
 .v2-qbtn {
   height: 24px;
-  padding: 0 8px;
-  border-radius: 6px;
-  border: 0;
-  background: #ffffff;
-  color: #1b1f24;
-  font-size: 12px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  background: rgba(255, 255, 255, 0.92);
+  color: var(--mq-text-primary, #0f172a);
+  font-size: 11.5px;
   font-weight: 500;
-  box-shadow: 0 0 0 1px rgba(17, 24, 39, 0.14);
   cursor: pointer;
+  transition: all 0.14s ease;
 }
 .v2-qbtn:hover:not(:disabled) {
-  box-shadow: 0 0 0 1px #8a93a1;
+  border-color: rgba(10, 108, 255, 0.35);
+  color: var(--mq-brand-600, #0a6cff);
+  background: #ffffff;
 }
 .v2-qbtn--ghost {
-  box-shadow: none;
-  color: #4a5260;
-  background: transparent;
+  border-color: transparent;
+  color: var(--mq-text-secondary, #475569);
+  background: rgba(15, 23, 42, 0.04);
 }
 .v2-qbtn--ghost:hover:not(:disabled) {
-  background: #f2f3f5;
+  background: rgba(10, 108, 255, 0.08);
+  color: var(--mq-brand-600, #0a6cff);
 }
 .v2-qbtn--accent {
-  color: #0a6cff;
+  color: var(--mq-brand-600, #0a6cff);
   background: rgba(10, 108, 255, 0.08);
-  box-shadow: none;
+  border-color: rgba(10, 108, 255, 0.18);
+}
+.v2-qbtn--accent:hover:not(:disabled) {
+  background: var(--mq-brand-600, #0a6cff);
+  border-color: var(--mq-brand-600, #0a6cff);
+  color: #ffffff;
 }
 .v2-qbtn:disabled {
   opacity: 0.45;
@@ -425,17 +470,23 @@ function subStatusLabel(subStatus: DraftQcNoticeSubStatus) {
   cursor: pointer;
   font-size: 11.5px;
   font-weight: 600;
-  color: #8a93a1;
-  padding: 4px 0;
+  color: var(--mq-text-tertiary, #64748b);
+  padding: 6px 10px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.65);
+  border: 1px solid rgba(15, 23, 42, 0.06);
 }
 .v2-qc-passed summary::-webkit-details-marker {
   display: none;
 }
 .v2-qc-passed__toggle {
-  color: #0a6cff;
-  font-weight: 400;
+  color: var(--mq-brand-600, #0a6cff);
+  font-weight: 500;
 }
 .v2-qc-passed__list {
-  margin-top: 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 6px;
 }
 </style>
