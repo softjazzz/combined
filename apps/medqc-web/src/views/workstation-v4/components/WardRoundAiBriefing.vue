@@ -27,64 +27,132 @@
       v-if="loading || briefing?.status === 'ready'"
       class="wr-pomr-workbench"
     >
-      <div class="wr-pomr-main">
-        <div class="wr-panel-box">
-          <header class="wr-pomr-head">
-            <div class="wr-pomr-head__left">
-              <h3 class="wr-pomr-head__title">
-                临床问题
-              </h3>
-              <span
-                v-if="briefing?.status === 'ready'"
-                class="wr-count-badge"
-              >{{ problems.length }}</span>
-              <span
-                v-if="!loading && briefing?.status === 'ready' && unifiedModeText"
-                class="wr-mode-desc"
-              >{{ unifiedModeText }}</span>
-              <span
-                v-if="!loading && briefing?.status === 'ready' && briefing.source_count"
-                class="wr-mode-desc"
-              >· 基于 {{ briefing.source_count }} 条记录</span>
-            </div>
+      <div class="wr-pomr-main mq-card">
+        <header class="wr-pomr-head">
+          <div class="wr-pomr-head__left">
+            <h3 class="wr-pomr-head__title">
+              查房手卡 · 临床问题
+            </h3>
+            <span
+              v-if="briefing?.status === 'ready'"
+              class="wr-count-badge"
+            >{{ problems.length }}</span>
+            <span
+              v-if="!loading && briefing?.status === 'ready' && unifiedModeText"
+              class="wr-mode-desc"
+            >{{ unifiedModeText }}</span>
+            <span
+              v-if="!loading && briefing?.status === 'ready' && briefing.source_count"
+              class="wr-mode-desc"
+            >· 基于 {{ briefing.source_count }} 条记录</span>
+          </div>
+          <div
+            v-if="loading || (briefing && briefing.status !== 'empty')"
+            class="wr-pomr-head__actions"
+          >
             <div
-              v-if="loading || (briefing && briefing.status !== 'empty')"
-              class="wr-pomr-head__actions"
+              v-if="briefing?.status === 'ready'"
+              class="wr-sub-seg"
+              role="tablist"
+              aria-label="查房内容视图"
             >
-              <div
-                class="wr-mode-seg"
-                role="group"
-                aria-label="AI 思考模式"
-              >
-                <button
-                  v-for="opt in modeOptions"
-                  :key="opt.value"
-                  type="button"
-                  class="wr-mode-seg__btn"
-                  :class="{ 'is-active': selectedMode === opt.value }"
-                  :aria-pressed="selectedMode === opt.value"
-                  :title="opt.hint"
-                  @click="onSelectMode(opt.value)"
-                >
-                  {{ opt.label }}
-                </button>
-              </div>
               <button
-                v-if="!loading && briefing && briefing.status !== 'empty'"
                 type="button"
-                class="wr-btn wr-btn--sm"
-                @click="$emit('refresh')"
+                role="tab"
+                class="wr-sub-seg__btn"
+                :class="{ 'is-active': activeSubTab === 'focus' }"
+                :aria-selected="activeSubTab === 'focus'"
+                @click="activeSubTab = 'focus'"
               >
-                重新提炼
+                重点关注 ({{ problems.length }})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="wr-sub-seg__btn"
+                :class="{ 'is-active': activeSubTab === 'todo' }"
+                :aria-selected="activeSubTab === 'todo'"
+                @click="activeSubTab = 'todo'"
+              >
+                待跟进与必查 ({{ todoTotalCount }})
               </button>
             </div>
-          </header>
+            <div
+              class="wr-mode-seg"
+              role="group"
+              aria-label="AI 思考模式"
+            >
+              <button
+                v-for="opt in modeOptions"
+                :key="opt.value"
+                type="button"
+                class="wr-mode-seg__btn"
+                :class="{ 'is-active': selectedMode === opt.value }"
+                :aria-pressed="selectedMode === opt.value"
+                :title="opt.hint"
+                @click="onSelectMode(opt.value)"
+              >
+                {{ opt.label }}
+              </button>
+            </div>
+            <button
+              v-if="!loading && briefing && briefing.status !== 'empty'"
+              type="button"
+              class="wr-btn wr-btn--sm"
+              @click="$emit('refresh')"
+            >
+              重新提炼
+            </button>
+          </div>
+        </header>
 
-          <section
-            v-if="briefing?.status === 'ready' && problems.length"
-            aria-label="本次查房重点"
-            class="wr-problem-list"
+        <div class="wr-pomr-scroll">
+          <!-- 重点关注子视图（纯白半透明概览指标 + POMR 双栏问题卡 + 关键检验表） -->
+          <div
+            v-show="activeSubTab === 'focus'"
+            class="wr-sub-pane"
           >
+            <div
+              v-if="briefing?.status === 'ready' && (overviewKpis.length || clinicalChanges.length)"
+              class="wr-overview-glass mq-inset"
+            >
+              <p
+                v-if="clinicalChanges.length"
+                class="wr-overview-glass__summary"
+              >
+                <strong>本次概览：</strong>{{ clinicalChanges.slice(0, 2).map((c) => c.summary).join('；') }}
+              </p>
+              <div
+                v-if="overviewKpis.length"
+                class="wr-kpi-row"
+              >
+                <button
+                  v-for="(kpi, kIdx) in overviewKpis"
+                  :key="kIdx"
+                  type="button"
+                  class="wr-kpi-card"
+                  @click="kpi.documentId && $emit('open', kpi.documentId)"
+                >
+                  <div class="wr-kpi-card__top">
+                    <span>{{ kpi.label }}</span>
+                    <span
+                      v-if="kpi.tag"
+                      class="wr-tag"
+                      :class="kpi.tagCls"
+                    >{{ kpi.tag }}</span>
+                  </div>
+                  <div class="wr-kpi-card__val">
+                    {{ kpi.value }}
+                  </div>
+                </button>
+              </div>
+            </div>
+
+            <section
+              v-if="briefing?.status === 'ready' && problems.length"
+              aria-label="本次查房重点"
+              class="wr-problem-list"
+            >
             <article
               v-for="(item, idx) in visibleProblems"
               :key="idx"
@@ -186,53 +254,65 @@
                 }}
               </button>
             </div>
-          </section>
-        </div>
+            </section>
 
-        <section
-          v-if="briefing?.status === 'ready' && briefing.lab_trends?.length"
-          aria-label="关键检验变化"
-          class="wr-panel-box"
-        >
-          <div class="wr-sub-section-head">
-            <h4>关键检验变化</h4>
-            <span>结构化前后值对比（{{ briefing.lab_trends.length }} 项）</span>
+            <section
+              v-if="briefing?.status === 'ready' && briefing.lab_trends?.length"
+              aria-label="关键检验变化"
+              class="wr-panel-box"
+            >
+              <div class="wr-sub-section-head">
+                <h4>关键检验变化</h4>
+                <span>结构化前后值对比（{{ briefing.lab_trends.length }} 项）</span>
+              </div>
+              <table class="wr-lab-table">
+                <thead>
+                  <tr>
+                    <th>指标</th>
+                    <th>前值</th>
+                    <th>本次</th>
+                    <th>变化</th>
+                    <th>标识</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr
+                    v-for="(lab, lIdx) in briefing.lab_trends"
+                    :key="lIdx"
+                    @click="lab.document_id && $emit('open', lab.document_id)"
+                  >
+                    <td>{{ lab.name }}</td>
+                    <td>{{ lab.previous }}</td>
+                    <td class="wr-lab-val">
+                      {{ lab.current }} {{ lab.unit }}
+                    </td>
+                    <td>{{ lab.delta }}</td>
+                    <td :class="labFlagClass(lab.flag)">
+                      {{ lab.flag || '-' }}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </section>
           </div>
-          <table class="wr-lab-table">
-            <thead>
-              <tr>
-                <th>指标</th>
-                <th>前值</th>
-                <th>本次</th>
-                <th>变化</th>
-                <th>标识</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr
-                v-for="(lab, lIdx) in briefing.lab_trends"
-                :key="lIdx"
-                @click="lab.document_id && $emit('open', lab.document_id)"
-              >
-                <td>{{ lab.name }}</td>
-                <td>{{ lab.previous }}</td>
-                <td class="wr-lab-val">
-                  {{ lab.current }} {{ lab.unit }}
-                </td>
-                <td>{{ lab.delta }}</td>
-                <td :class="labFlagClass(lab.flag)">
-                  {{ lab.flag || '-' }}
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </section>
 
-        <section
-          v-if="briefing?.status === 'ready' && planFollowup.length"
-          aria-label="上次计划落实"
-          class="wr-panel-box"
-        >
+          <!-- 待跟进与必查子视图（v-show 保持全部 DOM 契约在线） -->
+          <div
+            v-show="activeSubTab === 'todo'"
+            class="wr-sub-pane"
+          >
+            <p
+              v-if="briefing?.status === 'ready' && !todoTotalCount"
+              class="wr-sub wr-empty-sub"
+            >
+              当前时间窗内暂无额外的待跟进计划、未解决问题或补充追问。
+            </p>
+
+            <section
+              v-if="briefing?.status === 'ready' && planFollowup.length"
+              aria-label="上次计划落实"
+              class="wr-panel-box"
+            >
           <div class="wr-sub-section-head">
             <h4>上次计划与会诊落实</h4>
             <span>{{ planFollowup.length }} 项</span>
@@ -474,11 +554,13 @@
             </button>
           </div>
         </section>
+          </div>
+        </div>
       </div>
 
       <section
         v-if="briefing?.status === 'ready'"
-        class="wr-evidence-pane"
+        class="wr-evidence-pane mq-card"
         aria-label="病历原文证据预览"
       >
         <div class="wr-evidence-pane__head">
@@ -487,46 +569,66 @@
               name="doc"
               :size="15"
             />
-            <span>病历原文</span>
+            <span>病历原文依据</span>
           </h3>
-          <button
-            v-if="activeCitation?.document_id"
-            type="button"
-            class="wr-btn wr-btn--sm ai-src-btn"
-            @click="$emit('open', activeCitation.document_id)"
-          >
-            查看完整病历 ↗
-          </button>
+          <div class="wr-evidence-pane__head-right">
+            <div
+              class="wr-fs-seg"
+              role="group"
+              aria-label="原文字号"
+            >
+              <button
+                v-for="sz in ([14, 16, 18] as const)"
+                :key="sz"
+                type="button"
+                class="wr-fs-seg__btn"
+                :class="{ 'is-active': evFontSize === sz }"
+                @click="evFontSize = sz"
+              >
+                {{ sz }}
+              </button>
+            </div>
+            <button
+              v-if="activeCitation?.document_id"
+              type="button"
+              class="wr-btn wr-btn--sm ai-src-btn"
+              @click="$emit('open', activeCitation.document_id)"
+            >
+              查看完整病历 ↗
+            </button>
+          </div>
         </div>
 
         <div
           v-if="activeCitation"
           class="wr-evidence-pane__body"
+          :style="{ '--ev-fs': `${evFontSize}px` }"
         >
-          <div>
-            <h4 class="wr-evidence-doc-title">
-              <span class="wr-evidence-doc-index">[{{ activeCitation.index }}]</span>
-              <span>{{ activeCitation.label || activeCitation.title }}</span>
-            </h4>
-            <p class="wr-evidence-doc-meta">
-              {{ formatWardRoundTime(activeCitation.time) }}
-            </p>
-          </div>
+          <div class="wr-white-paper">
+            <div class="wr-white-paper__head">
+              <h4 class="wr-evidence-doc-title">
+                <span class="wr-evidence-doc-index">[{{ activeCitation.index }}]</span>
+                <span>{{ activeCitation.label || activeCitation.title }}</span>
+              </h4>
+              <p class="wr-evidence-doc-meta">
+                {{ formatWardRoundTime(activeCitation.time) }}
+              </p>
+            </div>
 
-          <span class="wr-tag wr-tag--neutral">原文摘录</span>
-          <div class="wr-evidence-quote-box">
-            <template
-              v-for="(seg, sIdx) in highlightedSegments"
-              :key="sIdx"
-            >
-              <mark
-                v-if="seg.hl"
-                class="wr-quote-hl"
-              >{{ seg.text }}</mark>
-              <template v-else>
-                {{ seg.text }}
+            <div class="wr-evidence-quote-box">
+              <template
+                v-for="(seg, sIdx) in highlightedSegments"
+                :key="sIdx"
+              >
+                <mark
+                  v-if="seg.hl"
+                  class="wr-quote-hl"
+                >{{ seg.text }}</mark>
+                <template v-else>
+                  {{ seg.text }}
+                </template>
               </template>
-            </template>
+            </div>
           </div>
 
           <div
@@ -564,23 +666,40 @@
           v-if="allCitations.length > 0"
           class="wr-evidence-pane__foot"
         >
-          <button
-            type="button"
-            class="wr-btn wr-btn--sm"
-            :disabled="activeCitationIndex <= 1"
-            @click="stepCitation(-1)"
+          <div
+            v-if="allCitations.length > 1"
+            class="wr-ev-pills"
           >
-            &lt; 上一处
-          </button>
-          <span class="wr-evidence-pager-count">{{ activeCitationIndex }} / {{ allCitations.length }}</span>
-          <button
-            type="button"
-            class="wr-btn wr-btn--sm"
-            :disabled="activeCitationIndex >= allCitations.length"
-            @click="stepCitation(1)"
-          >
-            下一处 &gt;
-          </button>
+            <button
+              v-for="c in allCitations.slice(0, 8)"
+              :key="c.index"
+              type="button"
+              class="wr-ev-pill"
+              :class="{ 'is-on': activeCitationIndex === c.index }"
+              @click="selectCitation(c.index)"
+            >
+              [{{ c.index }}]
+            </button>
+          </div>
+          <div class="wr-ev-pager">
+            <button
+              type="button"
+              class="wr-btn wr-btn--sm"
+              :disabled="activeCitationIndex <= 1"
+              @click="stepCitation(-1)"
+            >
+              &lt; 上一处
+            </button>
+            <span class="wr-evidence-pager-count">{{ activeCitationIndex }} / {{ allCitations.length }}</span>
+            <button
+              type="button"
+              class="wr-btn wr-btn--sm"
+              :disabled="activeCitationIndex >= allCitations.length"
+              @click="stepCitation(1)"
+            >
+              下一处 &gt;
+            </button>
+          </div>
         </div>
       </section>
     </div>
@@ -856,6 +975,33 @@ const visibleExtraQuestions = computed(() =>
     ? extraQuestions.value
     : extraQuestions.value.slice(0, DEFAULT_VISIBLE_COUNTS.extraQuestions),
 )
+
+const activeSubTab = ref<'focus' | 'todo'>('focus')
+const evFontSize = ref<14 | 16 | 18>(16)
+
+const todoTotalCount = computed(
+  () =>
+    planFollowup.value.length +
+    unresolvedIssues.value.length +
+    clinicalChanges.value.length +
+    extraQuestions.value.length,
+)
+
+const overviewKpis = computed(() => {
+  const labs = props.briefing?.lab_trends ?? []
+  return labs.slice(0, 3).map((lab) => {
+    const flag = (lab.flag || '').toUpperCase()
+    const isHigh = flag.includes('H') || flag.includes('↑') || flag.includes('高')
+    const isLow = flag.includes('L') || flag.includes('↓') || flag.includes('低')
+    return {
+      label: lab.name,
+      value: `${lab.current}${lab.unit ? ` ${lab.unit}` : ''}`,
+      tag: lab.delta || lab.flag || '',
+      tagCls: isHigh ? 'wr-tag--danger' : isLow ? 'wr-tag--warn' : 'wr-tag--blue',
+      documentId: lab.document_id || '',
+    }
+  })
+})
 
 const allCitations = computed<RoundAiCitation[]>(() => {
   const b = props.briefing

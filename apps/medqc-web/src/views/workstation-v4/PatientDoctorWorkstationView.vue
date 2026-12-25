@@ -4,49 +4,65 @@
     data-testid="patient-doctor-workstation-page"
     :data-identity-state="identityState"
   >
-    <!-- 顶部 54px 患者栏（仅展示经服务端授权核验且与三键一致的权威身份，绝不信任 URL 展示参数） -->
+    <!-- V7.1 52px 单行半透明玻璃顶栏（仅展示服务端授权核验的权威身份，融合多视图分段切换） -->
     <header
       class="v2-patient-bar"
       data-testid="workstation-patient-bar"
     >
-      <button
-        type="button"
-        class="v2-back-btn"
-        data-testid="workstation-back-btn"
-        @click="handleBack"
-      >
-        ← 返回
-      </button>
+      <div class="v2-patient-bar__left">
+        <button
+          type="button"
+          class="v2-back-btn"
+          data-testid="workstation-back-btn"
+          @click="handleBack"
+        >
+          ← 返回
+        </button>
 
-      <div class="v2-avatar">
-        {{ avatarInitial }}
+        <span
+          class="v2-bar-sep"
+          aria-hidden="true"
+        />
+
+        <span class="v2-page-title">{{ pageTitle }}</span>
+
+        <div class="v2-patient-chip">
+          <div class="v2-avatar">
+            {{ avatarInitial }}
+          </div>
+          <div class="v2-who">
+            <strong data-testid="patient-bar-name">{{ displayName }}</strong>
+            <span data-testid="patient-bar-summary">{{ whoSummary }}</span>
+          </div>
+          <div
+            v-if="identityState === 'ready' && (admissionShort || dischargeShort || stayDays > 0)"
+            class="v2-facts"
+            data-testid="patient-bar-dates"
+          >
+            <span v-if="admissionShort">入 <b>{{ admissionShort }}</b></span>
+            <span v-if="dischargeShort">出 <b>{{ dischargeShort }}</b></span>
+            <span v-if="stayDays > 0"><b>{{ stayDays }} 天</b></span>
+          </div>
+          <span
+            v-if="identityState === 'ready' && modeLabel"
+            class="v2-mode-pill"
+            data-testid="patient-bar-mode"
+            title="未完成院内实时同步验证前须明确标注当前数据模式"
+          >
+            {{ modeLabel }}
+          </span>
+        </div>
       </div>
-
-      <div class="v2-who">
-        <strong data-testid="patient-bar-name">{{ displayName }}</strong>
-        <span data-testid="patient-bar-summary">{{ whoSummary }}</span>
-      </div>
-
-      <div
-        v-if="identityState === 'ready'"
-        class="v2-facts"
-        data-testid="patient-bar-dates"
-      >
-        <span v-if="admissionShort">入院 <b>{{ admissionShort }}</b></span>
-        <span v-if="dischargeShort">出院 <b>{{ dischargeShort }}</b></span>
-        <span v-if="stayDays > 0">住院 <b>{{ stayDays }} 天</b></span>
-      </div>
-
-      <span
-        v-if="identityState === 'ready' && modeLabel"
-        class="v2-mode-pill"
-        data-testid="patient-bar-mode"
-        title="未完成院内实时同步验证前须明确标注当前数据模式"
-      >
-        {{ modeLabel }}
-      </span>
 
       <div class="v2-patient-bar__right">
+        <WorkstationDocBar
+          :active-tab="activeTab"
+          :discharge-badge="identityState === 'ready' ? dischargeStatus.badge : null"
+          :deadline="identityState === 'ready' ? dischargeStatus.deadline : ''"
+          :document-count="identityBlocked ? 0 : documents.length"
+          @select-tab="handleSelectTab"
+        />
+
         <button
           v-if="activeTab === 'discharge' && identityState === 'ready'"
           type="button"
@@ -55,19 +71,10 @@
           data-testid="fullscreen-refresh-btn"
           @click="dischargeRef?.refreshMaterialCoverage?.()"
         >
-          {{ dischargeStatus.refreshing ? '读取中…' : '重新读取资料' }}
+          {{ dischargeStatus.refreshing ? '读取中…' : '重新读取' }}
         </button>
       </div>
     </header>
-
-    <!-- 42px 多文书状态条 -->
-    <WorkstationDocBar
-      :active-tab="activeTab"
-      :discharge-badge="identityState === 'ready' ? dischargeStatus.badge : null"
-      :deadline="identityState === 'ready' ? dischargeStatus.deadline : ''"
-      :document-count="identityBlocked ? 0 : documents.length"
-      @select-tab="handleSelectTab"
-    />
 
     <!-- 主内容区 -->
     <main class="v2-main-area">
@@ -127,7 +134,7 @@
 
         <div
           v-if="activeTab === 'ward-round' && identityState === 'ready'"
-          class="v2-pane-scroll"
+          class="v2-pane-fill"
         >
           <WardRoundPanel
             :key="caseKey"
@@ -355,9 +362,19 @@ const dischargeStatus = reactive<{
 
 const modeLabel = computed(() => {
   const mode = dischargeStatus.mode || authorizedIdentity.value?.mode
-  if (mode === 'replay') return '已同步病例 · 回放模式'
+  if (mode === 'replay') return '已同步 · 回放'
   if (mode === 'inpatient') return '在院拟出院'
   return ''
+})
+
+const pageTitle = computed(() => {
+  const map: Record<WorkstationDocTab, string> = {
+    discharge: '出院记录生成',
+    'ward-round': '查房要点',
+    panorama: '患者全景',
+    documents: '原始病历',
+  }
+  return map[activeTab.value] || '医生工作台'
 })
 
 function handleSelectTab(tab: WorkstationDocTab) {
@@ -501,98 +518,146 @@ watch(
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  background: #f2f3f5;
-  color: #1b1f24;
-  font-family: var(--mq-font-family, "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif);
+  background: var(--mq-bg-mesh, linear-gradient(135deg, #f3f7fe 0%, #f6f8fc 52%, #eef4fc 100%));
+  color: var(--mq-text-primary, #0f172a);
+  font-family: var(--mq-font-family, 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif);
 }
 .v2-patient-bar {
-  height: 54px;
+  height: 52px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
-  gap: 14px;
-  padding: 0 20px;
-  background: #ffffff;
-  border-bottom: 1px solid rgba(17, 24, 39, 0.06);
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 14px;
+  background: rgba(255, 255, 255, 0.78);
+  backdrop-filter: blur(20px) saturate(160%);
+  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  border-bottom: 1px solid rgba(15, 23, 42, 0.08);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 4px 14px rgba(15, 23, 42, 0.03);
   min-width: 0;
+  z-index: 20;
+}
+.v2-patient-bar__left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+.v2-bar-sep {
+  width: 1px;
+  height: 16px;
+  background: rgba(15, 23, 42, 0.1);
+  flex-shrink: 0;
+}
+.v2-page-title {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--mq-text-primary, #0f172a);
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .v2-back-btn {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 5px 10px;
-  border-radius: 7px;
-  border: 1px solid rgba(17, 24, 39, 0.14);
-  background: #ffffff;
-  color: #4a5260;
-  font-size: 13px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  background: rgba(255, 255, 255, 0.85);
+  color: var(--mq-text-secondary, #475569);
+  font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
   flex-shrink: 0;
+  transition: all 0.15s ease;
 }
 .v2-back-btn:hover {
-  background: #f7f8fa;
-  color: #1b1f24;
+  background: #ffffff;
+  color: var(--mq-brand-600, #0a6cff);
+  border-color: rgba(10, 108, 255, 0.28);
+}
+.v2-patient-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  height: 32px;
+  padding: 0 10px 0 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  overflow: hidden;
 }
 .v2-avatar {
-  width: 32px;
-  height: 32px;
+  width: 24px;
+  height: 24px;
   border-radius: 50%;
-  background: #eef4ff;
-  color: #1677ff;
+  background: rgba(10, 108, 255, 0.12);
+  color: var(--mq-brand-600, #0a6cff);
   display: grid;
   place-items: center;
   font-weight: 700;
-  font-size: 14px;
+  font-size: 12px;
   flex-shrink: 0;
 }
 .v2-who {
   display: flex;
   align-items: baseline;
-  gap: 10px;
+  gap: 7px;
   min-width: 0;
   overflow: hidden;
 }
 .v2-who strong {
-  font-size: 15.5px;
+  font-size: 13px;
   font-weight: 700;
-  color: #1b1f24;
+  color: var(--mq-text-primary, #0f172a);
   white-space: nowrap;
+  flex-shrink: 0;
 }
 .v2-who span {
-  font-size: 13px;
-  color: #4a5260;
+  font-size: 12px;
+  color: var(--mq-text-secondary, #475569);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .v2-facts {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 14px;
-  margin-left: 8px;
-  font-size: 12.5px;
-  color: #8a93a1;
+  gap: 8px;
+  padding-left: 8px;
+  border-left: 1px solid rgba(15, 23, 42, 0.08);
+  font-size: 11.5px;
+  color: var(--mq-text-tertiary, #64748b);
   white-space: nowrap;
   flex-shrink: 0;
 }
 .v2-facts b {
-  color: #1b1f24;
-  font-weight: 500;
+  color: var(--mq-text-primary, #0f172a);
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
 .v2-mode-pill {
-  font-size: 11.5px;
-  color: #4a5260;
-  padding: 2px 8px;
-  border-radius: 5px;
-  border: 1px solid rgba(17, 24, 39, 0.1);
-  background: #f7f8fa;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--mq-brand-700, #0052d4);
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(10, 108, 255, 0.16);
+  background: rgba(10, 108, 255, 0.07);
   white-space: nowrap;
   flex-shrink: 0;
 }
 .v2-patient-bar__right {
-  margin-left: auto;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -601,30 +666,37 @@ watch(
 .v2-top-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 12px;
-  border-radius: 7px;
-  border: 1px solid rgba(17, 24, 39, 0.14);
-  background: #ffffff;
-  color: #1b1f24;
-  font-size: 13px;
+  gap: 5px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 23, 42, 0.11);
+  background: rgba(255, 255, 255, 0.88);
+  color: var(--mq-text-primary, #0f172a);
+  font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.15s ease;
 }
 .v2-top-btn:hover:not(:disabled) {
-  background: #f7f8fa;
+  background: #ffffff;
+  border-color: rgba(10, 108, 255, 0.35);
+  color: var(--mq-brand-600, #0a6cff);
 }
 .v2-top-btn:disabled {
   opacity: 0.55;
   cursor: not-allowed;
 }
 .v2-top-btn--primary {
-  background: #1677ff;
-  border-color: #1677ff;
+  background: var(--mq-brand-600, #0a6cff);
+  border-color: var(--mq-brand-600, #0a6cff);
   color: #ffffff;
+  box-shadow: 0 4px 12px rgba(10, 108, 255, 0.22);
 }
 .v2-top-btn--primary:hover:not(:disabled) {
-  background: #1064db;
+  background: var(--mq-brand-700, #0052d4);
+  color: #ffffff;
 }
 .v2-main-area {
   flex: 1 1 0;
@@ -643,16 +715,16 @@ watch(
   overflow: hidden;
 }
 .v2-pane-docs {
-  background: #ffffff;
-  padding: 12px 16px;
+  background: rgba(255, 255, 255, 0.72);
+  padding: 12px 14px;
 }
 .v2-pane-scroll {
   flex: 1 1 0;
   min-height: 0;
   min-width: 0;
   overflow-y: auto;
-  padding: 16px 24px 28px;
-  background: #f2f3f5;
+  padding: 14px 16px 24px;
+  background: transparent;
 }
 .v2-invalid-box {
   flex: 1;
@@ -663,11 +735,11 @@ watch(
 .v2-invalid-card {
   max-width: 440px;
   padding: 28px 32px;
-  border-radius: 12px;
-  background: #ffffff;
-  box-shadow:
-    0 0 0 1px rgba(17, 24, 39, 0.06),
-    0 6px 18px rgba(17, 24, 39, 0.05);
+  border-radius: 16px;
+  background: var(--mq-glass-fill, rgba(255, 255, 255, 0.82));
+  backdrop-filter: blur(22px) saturate(160%);
+  border: 1px solid var(--mq-glass-rim, rgba(255, 255, 255, 0.92));
+  box-shadow: var(--mq-glass-shadow, 0 12px 32px rgba(15, 23, 42, 0.08));
   text-align: center;
   display: flex;
   flex-direction: column;
@@ -676,12 +748,12 @@ watch(
 }
 .v2-invalid-card strong {
   font-size: 16px;
-  color: #1b1f24;
+  color: var(--mq-text-primary, #0f172a);
 }
 .v2-invalid-card p {
   margin: 0;
   font-size: 13px;
-  color: #4a5260;
+  color: var(--mq-text-secondary, #475569);
   line-height: 1.65;
 }
 .v2-invalid-actions {
@@ -691,9 +763,26 @@ watch(
   margin-top: 6px;
 }
 
-@media (max-width: 1200px) {
+@media (max-width: 1380px) {
   .v2-facts {
     display: none;
+  }
+}
+@media (max-width: 1100px) {
+  .v2-fullscreen-shell {
+    height: auto;
+    min-height: 100vh;
+    overflow-y: auto;
+  }
+  .v2-patient-bar {
+    height: auto;
+    flex-wrap: wrap;
+    padding: 8px 12px;
+  }
+  .v2-main-area,
+  .v2-pane-fill {
+    overflow: visible;
+    height: auto;
   }
 }
 </style>

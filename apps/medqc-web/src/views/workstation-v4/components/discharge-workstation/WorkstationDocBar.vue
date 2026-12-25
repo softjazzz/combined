@@ -4,84 +4,70 @@
     aria-label="患者文书切换"
     data-testid="workstation-docbar"
   >
-    <button
-      type="button"
-      role="tab"
-      class="v2-doc"
-      :class="{ 'is-active': activeTab === 'discharge' }"
-      :aria-selected="activeTab === 'discharge'"
-      data-testid="docbar-tab-discharge"
-      @click="emit('select-tab', 'discharge')"
+    <div
+      class="v2-docbar__seg"
+      role="tablist"
     >
-      <span>出院记录</span>
-      <span
-        v-if="dischargeBadge"
-        class="v2-doc__st"
-        :class="dischargeBadge.tone"
-        data-testid="docbar-discharge-status"
+      <button
+        type="button"
+        role="tab"
+        class="v2-doc"
+        :class="{ 'is-active': activeTab === 'discharge' }"
+        :aria-selected="activeTab === 'discharge'"
+        data-testid="docbar-tab-discharge"
+        @click="emit('select-tab', 'discharge')"
       >
-        {{ dischargeBadge.label }}
-      </span>
-    </button>
+        <span>出院记录</span>
+        <span
+          v-if="dischargeBadge"
+          class="v2-doc__st"
+          :class="dischargeBadge.tone"
+          data-testid="docbar-discharge-status"
+        >
+          {{ dischargeBadge.label }}
+        </span>
+      </button>
 
-    <button
-      type="button"
-      role="tab"
-      class="v2-doc"
-      :class="{ 'is-active': activeTab === 'ward-round' }"
-      :aria-selected="activeTab === 'ward-round'"
-      data-testid="docbar-tab-ward-round"
-      @click="emit('select-tab', 'ward-round')"
-    >
-      <span>查房要点</span>
-      <span class="v2-doc__st">已接入</span>
-    </button>
+      <button
+        type="button"
+        role="tab"
+        class="v2-doc"
+        :class="{ 'is-active': activeTab === 'ward-round' }"
+        :aria-selected="activeTab === 'ward-round'"
+        data-testid="docbar-tab-ward-round"
+        @click="emit('select-tab', 'ward-round')"
+      >
+        <span>查房要点</span>
+      </button>
 
-    <button
-      type="button"
-      role="tab"
-      class="v2-doc"
-      :class="{ 'is-active': activeTab === 'panorama' }"
-      :aria-selected="activeTab === 'panorama'"
-      data-testid="docbar-tab-panorama"
-      @click="emit('select-tab', 'panorama')"
-    >
-      <span>患者全景 / MDT</span>
-      <span class="v2-doc__st">已接入</span>
-    </button>
+      <button
+        type="button"
+        role="tab"
+        class="v2-doc"
+        :class="{ 'is-active': activeTab === 'panorama' }"
+        :aria-selected="activeTab === 'panorama'"
+        data-testid="docbar-tab-panorama"
+        @click="emit('select-tab', 'panorama')"
+      >
+        <span>患者全景 / MDT</span>
+      </button>
 
-    <button
-      type="button"
-      role="tab"
-      class="v2-doc"
-      :class="{ 'is-active': activeTab === 'documents' }"
-      :aria-selected="activeTab === 'documents'"
-      data-testid="docbar-tab-documents"
-      @click="emit('select-tab', 'documents')"
-    >
-      <span>原始病历文书</span>
-      <span
-        v-if="documentCount > 0"
-        class="v2-doc__st"
-      >{{ documentCount }} 份</span>
-    </button>
-
-    <span
-      class="v2-docbar__sep"
-      aria-hidden="true"
-    />
-
-    <button
-      v-for="item in PLANNED_DOCS"
-      :key="item"
-      type="button"
-      class="v2-doc is-planned"
-      disabled
-      title="规划中（后续版本接入）"
-    >
-      <span>{{ item }}</span>
-      <span class="v2-doc__st">规划中</span>
-    </button>
+      <button
+        type="button"
+        role="tab"
+        class="v2-doc"
+        :class="{ 'is-active': activeTab === 'documents' }"
+        :aria-selected="activeTab === 'documents'"
+        data-testid="docbar-tab-documents"
+        @click="emit('select-tab', 'documents')"
+      >
+        <span>原始病历</span>
+        <span
+          v-if="documentCount > 0"
+          class="v2-doc__st"
+        >{{ documentCount }}</span>
+      </button>
+    </div>
 
     <div
       v-if="deadline"
@@ -89,7 +75,7 @@
       :title="`出院记录时限：出院后 24 小时内完成（截止 ${deadline}）`"
       data-testid="docbar-deadline"
     >
-      <span class="v2-docbar__deadline-prefix">24h 时限 · </span>截止 <b>{{ shortDeadline }}</b>
+      <span class="v2-docbar__deadline-prefix">24h 时限 · </span><b>{{ shortDeadline }}</b>
     </div>
   </nav>
 </template>
@@ -98,8 +84,6 @@
 import { computed } from 'vue'
 
 export type WorkstationDocTab = 'discharge' | 'ward-round' | 'panorama' | 'documents'
-
-const PLANNED_DOCS = ['首次病程', '日常病程', '阶段小结']
 
 const props = withDefaults(
   defineProps<{
@@ -128,96 +112,95 @@ const shortDeadline = computed(() => {
 
 <style scoped>
 .v2-docbar {
-  height: 42px;
-  flex-shrink: 0;
-  display: flex;
-  align-items: stretch;
-  gap: 2px;
-  padding: 0 16px;
-  background: #ffffff;
-  border-bottom: 1px solid rgba(17, 24, 39, 0.08);
-  overflow-x: auto;
-  overflow-y: hidden;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   min-width: 0;
+  flex-shrink: 0;
+}
+.v2-docbar__seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.055);
+  border: 1px solid rgba(15, 23, 42, 0.06);
+  box-shadow: inset 0 1px 1px rgba(15, 23, 42, 0.03);
 }
 .v2-doc {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 0 12px;
+  gap: 5px;
+  height: 28px;
+  padding: 0 11px;
   border: 0;
+  border-radius: 999px;
   background: transparent;
-  color: #4a5260;
-  font-size: 13px;
-  border-bottom: 2px solid transparent;
+  color: var(--mq-text-secondary, #475569);
+  font-size: 12.5px;
+  font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
-  transition: color 0.15s ease;
+  transition: all 0.16s ease;
 }
 .v2-doc:hover:not(:disabled) {
-  color: #1b1f24;
+  color: var(--mq-text-primary, #0f172a);
 }
 .v2-doc.is-active {
-  color: #1b1f24;
+  background: #ffffff;
+  color: var(--mq-brand-600, #0a6cff);
   font-weight: 600;
-  border-bottom-color: #0a6cff;
+  box-shadow:
+    0 1px 3px rgba(15, 23, 42, 0.08),
+    0 0 0 1px rgba(10, 108, 255, 0.08);
 }
 .v2-doc__st {
-  font-size: 11px;
-  font-weight: 500;
-  padding: 1px 7px;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 0 6px;
+  line-height: 17px;
   border-radius: 999px;
-  background: #f7f8fa;
-  color: #8a93a1;
-}
-.v2-doc__st.red {
-  background: #fff1f2;
-  color: #c8202f;
-}
-.v2-doc__st.green {
-  background: #eefaf2;
-  color: #15803d;
-}
-.v2-doc__st.blue {
-  background: rgba(10, 108, 255, 0.08);
-  color: #0a6cff;
-}
-.v2-doc.is-planned {
-  color: #b9c0cb;
-  cursor: default;
-}
-.v2-doc.is-planned .v2-doc__st {
-  background: transparent;
-  color: #c0c6cf;
-  padding: 0;
-}
-.v2-docbar__sep {
-  width: 1px;
-  background: rgba(17, 24, 39, 0.08);
-  margin: 10px 6px;
-  flex-shrink: 0;
-}
-.v2-docbar__deadline {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 12px;
-  color: #8a93a1;
-  white-space: nowrap;
-  padding-left: 12px;
-}
-.v2-docbar__deadline b {
-  color: #1b1f24;
-  font-weight: 500;
+  background: rgba(15, 23, 42, 0.06);
+  color: var(--mq-text-secondary, #475569);
   font-variant-numeric: tabular-nums;
 }
-@media (max-width: 1360px) {
+.v2-doc__st.red {
+  background: var(--mq-danger-bg, rgba(220, 38, 38, 0.1));
+  color: var(--mq-danger, #dc2626);
+}
+.v2-doc__st.green {
+  background: var(--mq-success-bg, rgba(22, 163, 74, 0.1));
+  color: var(--mq-success, #15803d);
+}
+.v2-doc__st.blue {
+  background: rgba(10, 108, 255, 0.1);
+  color: var(--mq-brand-600, #0a6cff);
+}
+.v2-docbar__deadline {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  font-size: 11.5px;
+  color: var(--mq-text-tertiary, #64748b);
+  white-space: nowrap;
+}
+.v2-docbar__deadline b {
+  color: var(--mq-text-primary, #0f172a);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 1380px) {
   .v2-doc {
-    padding: 0 8px;
-    font-size: 12.5px;
+    padding: 0 9px;
+    font-size: 12px;
   }
-  .v2-docbar__deadline-prefix {
+  .v2-docbar__deadline {
     display: none;
   }
 }

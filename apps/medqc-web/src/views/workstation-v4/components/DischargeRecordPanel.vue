@@ -218,7 +218,7 @@
       v-else
       class="workspace v2-stage"
     >
-      <!-- 左栏：常驻患者资料（诊断、7类资料与刷新、检验趋势、医生补充） -->
+      <!-- 顶部可折叠单行患者资料与覆盖状态条带 -->
       <PatientFactsRail
         :admission-dx-text="values.admission_dx || admissionField?.text || ''"
         :discharge-dx-text="values.discharge_dx || dischargeDxField?.text || ''"
@@ -241,8 +241,10 @@
         @update:confirmed-supplements="confirmedSupplements = $event"
       />
 
-      <!-- 中栏：病历纸主工作区 + 底部命令栏 -->
-      <section class="v2-center">
+      <!-- V7.1 双栏玻璃主舞台：左 60% 病历纸（含内滚与底置命令栏） | 右 40% 草稿自查与原文依据 -->
+      <div class="v2-split-grid">
+        <!-- 左栏：病历纸主工作区 + 底部命令栏 -->
+        <section class="v2-center mq-card">
         <header class="toolbar v2-toolbar">
           <div class="v2-toolbar__left">
             <span
@@ -371,6 +373,24 @@
                 JSON
               </Button>
             </template>
+
+            <div
+              v-if="!showPrepareSheet"
+              class="v2-fs-switch"
+              role="group"
+              aria-label="病历正文字号"
+            >
+              <button
+                v-for="sz in ([14, 16, 18] as const)"
+                :key="sz"
+                type="button"
+                class="v2-fs-btn"
+                :class="{ 'is-active': paperFontSize === sz }"
+                @click="paperFontSize = sz"
+              >
+                {{ sz }}
+              </button>
+            </div>
           </div>
         </header>
 
@@ -425,6 +445,7 @@
               :can-undo-field="canUndoField"
               :inline-diff="inlineCommandDiff"
               :inline-diff-allow-manual="inlineDiffAllowManual"
+              :font-size="paperFontSize"
               @edit="edit"
               @select-field="current = $event"
               @focus-field="focus"
@@ -444,18 +465,22 @@
           </article>
         </div>
 
-        <CommandBar
+        <div
           v-if="draft.can_review && !showPrepareSheet && !canExportReviewed"
-          ref="commandBarRef"
-          :target-field-key="focusedProseKey"
-          :busy="busy"
-          :revising="inlineCommandRevising"
-          @update:target-field-key="focusedProseKey = $event"
-          @submit="submitInlineCommandRevision"
-        />
+          class="v2-center-foot"
+        >
+          <CommandBar
+            ref="commandBarRef"
+            :target-field-key="focusedProseKey"
+            :busy="busy"
+            :revising="inlineCommandRevising"
+            @update:target-field-key="focusedProseKey = $event"
+            @submit="submitInlineCommandRevision"
+          />
+        </div>
       </section>
 
-      <aside class="review v2-check-rail">
+      <aside class="review v2-check-rail mq-card">
         <div class="v2-check-head">
           <div class="v2-check-head__title">
             <span>{{ canExportReviewed ? '审核' : '草稿自查' }}</span>
@@ -522,6 +547,21 @@
               >
                 定位下一项
               </button>
+            </div>
+
+            <div class="dc-kpi-strip">
+              <div class="dc-kpi mq-inset">
+                <span>必须修正</span>
+                <strong :class="dcKpiStats.mustFix > 0 ? 'is-danger' : 'is-ok'">{{ dcKpiStats.mustFix }}</strong>
+              </div>
+              <div class="dc-kpi mq-inset">
+                <span>待确认项</span>
+                <strong :class="dcKpiStats.pending > 0 ? 'is-warn' : 'is-ok'">{{ dcKpiStats.pending }}</strong>
+              </div>
+              <div class="dc-kpi mq-inset">
+                <span>已达标项</span>
+                <strong class="is-ok">{{ dcKpiStats.passed }}</strong>
+              </div>
             </div>
 
             <div
@@ -1466,6 +1506,7 @@
           </template>
         </footer>
       </aside>
+      </div>
     </div>
 
     <!-- 保持第一个 Modal 为重新生成确认弹窗（兼容既有单测） -->
@@ -1740,6 +1781,7 @@ const identityConflictError = ref('')
 
 const bootstrapping = ref(false)
 const dismissPrepareSheet = ref(false)
+const paperFontSize = ref<14 | 16 | 18>(16)
 const focusedProseKey = ref<ProseFieldKey>('course')
 const commandBarRef = ref<{ clear?: () => void } | null>(null)
 const inlineCommandRevising = ref(false)
@@ -4048,6 +4090,16 @@ watchEffect(() => {
 })
 
 defineExpose({ refreshMaterialCoverage, bootstrapWorkstation })
+
+const dcKpiStats = computed(() => {
+  const mustFix = Math.max(
+    problems.value.length,
+    draftQc.value?.stats?.must_fix ?? draftQc.value?.must_fix?.length ?? 0,
+  )
+  const pending = pendingSummaryCount.value
+  const passed = draftQc.value?.stats?.passed ?? draftQc.value?.passed_rules?.length ?? (canExportReviewed.value ? 7 : 0)
+  return { mustFix, pending, passed }
+})
 </script>
 
 <style scoped>
@@ -4060,12 +4112,14 @@ defineExpose({ refreshMaterialCoverage, bootstrapWorkstation })
   width: 100%;
   max-width: 100%;
   overflow: hidden;
-  background: #f2f3f5;
-  color: #1b1f24;
+  padding: 10px 14px 12px;
+  gap: 8px;
+  background: transparent;
+  color: var(--mq-text-primary, #0f172a);
 }
 .discharge-alert {
   flex-shrink: 0;
-  margin: 8px 16px 0;
+  margin: 0;
 }
 .empty,
 .bootstrap-state {
@@ -4086,21 +4140,21 @@ defineExpose({ refreshMaterialCoverage, bootstrapWorkstation })
   gap: 14px;
   padding: 32px 36px 26px;
   text-align: center;
-  border-radius: 14px;
-  background: #ffffff;
-  box-shadow:
-    0 0 0 1px rgba(17, 24, 39, 0.06),
-    0 6px 20px rgba(17, 24, 39, 0.05);
+  border-radius: 18px;
+  background: var(--mq-glass-fill, rgba(255, 255, 255, 0.82));
+  backdrop-filter: blur(22px) saturate(160%);
+  border: 1px solid var(--mq-glass-rim, rgba(255, 255, 255, 0.92));
+  box-shadow: var(--mq-glass-shadow, 0 12px 32px rgba(15, 23, 42, 0.08));
 }
 .empty-title {
   font-size: 19px;
   font-weight: 700;
-  color: #1b1f24;
+  color: var(--mq-text-primary, #0f172a);
 }
 .empty-desc {
   max-width: 500px;
   margin: 0;
-  color: #4a5260;
+  color: var(--mq-text-secondary, #475569);
   font-size: 13.5px;
   line-height: 1.7;
 }
@@ -4115,14 +4169,14 @@ defineExpose({ refreshMaterialCoverage, bootstrapWorkstation })
   width: 100%;
   margin-top: 6px;
   padding-top: 12px;
-  border-top: 1px solid rgba(17, 24, 39, 0.08);
-  color: #4a5260;
+  border-top: 1px solid rgba(15, 23, 42, 0.08);
+  color: var(--mq-text-secondary, #475569);
   font-size: 13px;
 }
 .empty-settings summary {
   cursor: pointer;
   min-height: 26px;
-  color: #4a5260;
+  color: var(--mq-text-secondary, #475569);
 }
 .empty-settings__body {
   display: flex;
@@ -4131,41 +4185,51 @@ defineExpose({ refreshMaterialCoverage, bootstrapWorkstation })
   gap: 8px;
   margin-top: 10px;
   padding: 12px 16px;
-  border-radius: 10px;
-  background: #f7f8fa;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.035);
 }
 .empty-footnote {
   margin: 4px 0 0;
   font-size: 11.5px;
   line-height: 1.55;
-  color: #8a93a1;
+  color: var(--mq-text-tertiary, #64748b);
 }
 .model-choice {
   display: inline-flex;
   align-items: center;
   gap: 10px;
-  color: #1b1f24;
+  color: var(--mq-text-primary, #0f172a);
 }
 .model-choice select {
   background: #ffffff;
-  color: #1b1f24;
+  color: var(--mq-text-primary, #0f172a);
   min-height: 32px;
   min-width: 190px;
   padding: 0 10px;
-  border: 1px solid rgba(17, 24, 39, 0.15);
-  border-radius: 7px;
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  border-radius: 8px;
 }
 
-/* v2 三栏主舞台：左(常驻患者资料) | 中(A4病历纸 + 悬浮命令栏) | 右(草稿自查与审核) */
+/* V7.1 液态玻璃双栏工作区：顶条(资料覆盖) + 下方 60/40 独立内滚玻璃双卡 */
 .workspace.v2-stage {
-  display: grid;
-  grid-template-columns: 280px minmax(0, 1fr) 336px;
-  grid-template-rows: minmax(0, 1fr);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
   flex: 1 1 0;
   min-width: 0;
   min-height: 0;
   overflow: hidden;
-  background: #f2f3f5;
+  background: transparent;
+}
+.v2-split-grid {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 60fr) minmax(380px, 40fr);
+  grid-template-rows: minmax(0, 1fr);
+  gap: 12px;
+  overflow: hidden;
 }
 .v2-center {
   position: relative;
@@ -4174,16 +4238,18 @@ defineExpose({ refreshMaterialCoverage, bootstrapWorkstation })
   min-width: 0;
   min-height: 0;
   overflow: hidden;
+  border-radius: 16px;
 }
 .v2-toolbar {
-  height: 44px;
+  min-height: 44px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 0 20px;
-  background: #f2f3f5;
+  gap: 8px;
+  padding: 6px 14px;
+  background: rgba(255, 255, 255, 0.56);
+  border-bottom: 1px solid rgba(15, 23, 42, 0.07);
   min-width: 0;
 }
 .v2-toolbar__left,
@@ -4191,8 +4257,34 @@ defineExpose({ refreshMaterialCoverage, bootstrapWorkstation })
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px 8px;
+  gap: 6px;
   min-width: 0;
+}
+.v2-fs-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.055);
+  border: 1px solid rgba(15, 23, 42, 0.06);
+}
+.v2-fs-btn {
+  height: 22px;
+  min-width: 26px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--mq-text-secondary, #475569);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+.v2-fs-btn.is-active {
+  background: #ffffff;
+  color: var(--mq-brand-600, #0a6cff);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
 }
 .v2-save-dot {
   width: 6px;
@@ -4209,7 +4301,7 @@ defineExpose({ refreshMaterialCoverage, bootstrapWorkstation })
 }
 .v2-save-txt {
   font-size: 12px;
-  color: #4a5260;
+  color: var(--mq-text-secondary, #475569);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -4218,75 +4310,119 @@ defineExpose({ refreshMaterialCoverage, bootstrapWorkstation })
   font-size: 11px;
   padding: 1px 7px;
   border-radius: 999px;
-  background: rgba(17, 24, 39, 0.06);
-  color: #4a5260;
+  background: rgba(15, 23, 42, 0.06);
+  color: var(--mq-text-secondary, #475569);
 }
 .v2-desk {
   flex: 1 1 0;
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 4px 24px 104px;
+  padding: 14px 18px 20px;
+  background: rgba(244, 247, 253, 0.45);
 }
 .paper.v2-a4 {
-  max-width: 780px;
+  max-width: 820px;
   margin: 0 auto;
   background: #ffffff;
-  border-radius: 4px;
+  border-radius: 12px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
   box-shadow:
-    0 0 0 1px rgba(17, 24, 39, 0.06),
-    0 1px 2px -1px rgba(17, 24, 39, 0.06),
-    0 6px 20px rgba(17, 24, 39, 0.05);
-  padding: 36px 48px 42px;
+    0 1px 2px rgba(15, 23, 42, 0.04),
+    0 6px 20px rgba(15, 23, 42, 0.04);
+  padding: 26px 34px 32px;
   overflow-wrap: anywhere;
 }
+.v2-center-foot {
+  flex-shrink: 0;
+  padding: 8px 14px 10px;
+  background: rgba(255, 255, 255, 0.68);
+  border-top: 1px solid rgba(15, 23, 42, 0.07);
+}
 
-/* 右栏：草稿自查与审核 */
+/* 右栏：草稿自查与原文依据玻璃卡 */
 .review.v2-check-rail {
   display: flex;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  background: #ffffff;
-  border-left: 1px solid rgba(17, 24, 39, 0.08);
+  border-radius: 16px;
   overflow: hidden;
 }
 .v2-check-head {
   flex-shrink: 0;
-  border-bottom: 1px solid rgba(17, 24, 39, 0.08);
-  background: #ffffff;
-}
-.v2-check-head__title {
-  height: 44px;
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
-  padding: 0 16px;
+  min-height: 44px;
+  padding: 6px 12px;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.07);
+  background: rgba(255, 255, 255, 0.56);
+}
+.v2-check-head__title {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
   font-size: 13px;
-  font-weight: 600;
-  color: #1b1f24;
-  border-bottom: 1px solid rgba(17, 24, 39, 0.06);
+  font-weight: 700;
+  color: var(--mq-text-primary, #0f172a);
+  white-space: nowrap;
 }
 .v2-check-head__title small {
   font-weight: 400;
-  font-size: 12px;
-  color: #8a93a1;
+  font-size: 11px;
+  color: var(--mq-text-tertiary, #64748b);
 }
 .tab-bar {
-  padding: 7px 12px;
+  padding: 0;
   overflow-x: auto;
+  flex-shrink: 0;
+}
+.dc-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.dc-kpi {
+  padding: 8px 10px;
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.dc-kpi span {
+  font-size: 11px;
+  color: var(--mq-text-tertiary, #64748b);
+}
+.dc-kpi strong {
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  color: var(--mq-text-primary, #0f172a);
+}
+.dc-kpi strong.is-danger {
+  color: var(--mq-danger, #dc2626);
+}
+.dc-kpi strong.is-warn {
+  color: var(--mq-warning, #d97706);
+}
+.dc-kpi strong.is-ok {
+  color: var(--mq-success, #16a34a);
 }
 .review-body {
   flex: 1 1 0;
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 12px 16px 20px;
+  padding: 12px 14px 16px;
   line-height: 1.6;
 }
 .v2-prep-rail-empty {
   padding: 40px 18px;
-  color: #8a93a1;
+  color: var(--mq-text-tertiary, #64748b);
   font-size: 12px;
   line-height: 1.8;
   text-align: center;
@@ -4295,8 +4431,9 @@ defineExpose({ refreshMaterialCoverage, bootstrapWorkstation })
   margin-bottom: 12px;
   padding: 10px 12px;
   border-radius: 10px;
-  background: #eefaf2;
-  color: #15803d;
+  background: var(--mq-success-bg, #eefaf2);
+  border: 1px solid rgba(22, 163, 74, 0.18);
+  color: var(--mq-success-text, #15803d);
 }
 .v2-done-card b {
   display: block;
@@ -4304,16 +4441,16 @@ defineExpose({ refreshMaterialCoverage, bootstrapWorkstation })
 }
 .v2-done-card span {
   font-size: 12px;
-  color: #4a5260;
+  color: var(--mq-text-secondary, #475569);
 }
 .v2-check-foot {
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 12px 16px;
-  border-top: 1px solid rgba(17, 24, 39, 0.08);
-  background: #ffffff;
+  padding: 10px 14px;
+  border-top: 1px solid rgba(15, 23, 42, 0.07);
+  background: rgba(255, 255, 255, 0.68);
 }
 .v2-confirm-check {
   font-size: 12px;
@@ -4866,28 +5003,31 @@ summary {
   margin: 10px 0 12px;
 }
 @media (max-width: 1360px) {
-  .workspace.v2-stage {
-    grid-template-columns: 248px minmax(0, 1fr) 312px;
+  .v2-split-grid {
+    grid-template-columns: minmax(0, 58fr) minmax(340px, 42fr);
   }
   .paper.v2-a4 {
-    padding: 30px 34px 38px;
+    padding: 22px 26px 28px;
   }
 }
-@media (max-width: 1020px) {
+@media (max-width: 1100px) {
   .discharge {
     overflow: auto;
+    height: auto;
   }
   .workspace.v2-stage {
-    display: block;
     overflow: visible;
+    height: auto;
+  }
+  .v2-split-grid {
+    grid-template-columns: 1fr;
+    overflow: visible;
+    height: auto;
   }
   .v2-desk,
   .review,
   .review-body {
     overflow: visible;
-  }
-  .review {
-    margin-top: 12px;
   }
 }
 </style>

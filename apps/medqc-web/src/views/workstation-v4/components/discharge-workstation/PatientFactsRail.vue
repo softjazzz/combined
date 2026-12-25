@@ -4,14 +4,128 @@
     aria-label="患者资料"
     data-testid="patient-facts-rail"
   >
-    <div class="facts-rail__head">
-      <span>患者资料</span>
-      <small>各文书共用</small>
+    <!-- 紧凑单行玻璃资料覆盖条（承载全部 7 态来源契约 + 刷新 + 展开患者资料抽屉） -->
+    <div
+      class="facts-ribbon"
+      data-testid="material-coverage-bar"
+    >
+      <div class="facts-ribbon__left">
+        <span class="facts-ribbon__title">住院资料</span>
+        <span
+          v-if="shortRefreshedAt"
+          class="facts-time"
+          :title="`最近查询 ${coverage?.refreshed_at || ''}（仅供参考，不代表院内实时齐全）`"
+          data-testid="coverage-refreshed-at"
+        >
+          {{ shortRefreshedAt }}
+        </span>
+      </div>
+
+      <div class="facts-ribbon__pills">
+        <template v-if="coverage?.sources?.length">
+          <div
+            v-for="src in coverage.sources"
+            :key="src.source_key"
+            class="facts-src-pill"
+            :class="sourceToneClass(src.status)"
+            :title="src.basis || ''"
+            :data-testid="`coverage-source-${src.source_key}`"
+          >
+            <span class="facts-src-pill__name">{{ src.label }}</span>
+            <em
+              :class="sourceToneClass(src.status)"
+              :data-source-key="src.source_key"
+              :data-source-status="src.status"
+            >
+              {{ formatSourceValue(src) }}
+            </em>
+          </div>
+        </template>
+        <span
+          v-else
+          class="facts-empty"
+        >
+          {{ department || '当前住院资料' }}已读取
+        </span>
+      </div>
+
+      <div class="facts-ribbon__actions">
+        <button
+          type="button"
+          class="facts-btn"
+          :disabled="!canRefresh || loadingCoverage"
+          data-testid="refresh-cdm-btn"
+          @click="emit('refresh-cdm')"
+        >
+          {{ loadingCoverage ? '读取中…' : '重新读取' }}
+        </button>
+        <button
+          type="button"
+          class="facts-btn facts-btn--ghost"
+          :disabled="loadingCoverage"
+          title="从院内系统更新（待现场同步验证）"
+          data-testid="his-live-sync-btn"
+          @click="handleHisSyncClick"
+        >
+          院内更新
+        </button>
+        <button
+          type="button"
+          class="facts-btn facts-btn--toggle"
+          :class="{ 'is-open': drawerOpen }"
+          data-testid="toggle-facts-drawer-btn"
+          @click="drawerOpen = !drawerOpen"
+        >
+          {{ drawerOpen ? '收起资料 ▴' : `诊断/趋势/补充${supplementBadge} ▾` }}
+        </button>
+      </div>
     </div>
 
-    <div class="facts-rail__body">
+    <div
+      v-if="hisSimNotice || diffNotice"
+      class="facts-banners"
+    >
+      <div
+        v-if="hisSimNotice"
+        class="facts-banner facts-banner--info"
+        role="status"
+        data-testid="his-sync-sim-notice"
+      >
+        <span>{{ hisSimNotice }}</span>
+        <button
+          type="button"
+          class="facts-banner__close"
+          @click="hisSimNotice = ''"
+        >
+          知道了
+        </button>
+      </div>
+
+      <div
+        v-if="diffNotice"
+        class="facts-banner facts-banner--warn"
+        role="status"
+        data-testid="material-diff-banner"
+      >
+        <span>{{ diffNotice }}</span>
+        <button
+          type="button"
+          class="facts-banner__close"
+          data-testid="dismiss-diff-btn"
+          @click="emit('dismiss-diff')"
+        >
+          关闭
+        </button>
+      </div>
+    </div>
+
+    <!-- 可展开三栏玻璃资料面板（诊断 / 检验趋势 / 医生补充） -->
+    <div
+      v-show="drawerOpen"
+      class="facts-drawer"
+    >
       <!-- 1. 出院诊断概览 -->
-      <section class="facts-blk">
+      <section class="facts-card mq-inset">
         <h4>
           <span>出院诊断</span>
           <span class="facts-blk__r">
@@ -51,109 +165,8 @@
         </div>
       </section>
 
-      <!-- 2. 本次住院资料（承载 7 态覆盖契约与刷新操作） -->
-      <section
-        class="facts-blk"
-        data-testid="material-coverage-bar"
-      >
-        <h4>
-          <span>本次住院资料</span>
-          <span
-            v-if="shortRefreshedAt"
-            class="facts-blk__r facts-time"
-            :title="`最近查询 ${coverage?.refreshed_at || ''}（仅供参考，不代表院内实时齐全）`"
-            data-testid="coverage-refreshed-at"
-          >
-            {{ shortRefreshedAt }}
-          </span>
-        </h4>
-
-        <div
-          v-if="coverage?.sources?.length"
-          class="facts-srcs"
-        >
-          <div
-            v-for="src in coverage.sources"
-            :key="src.source_key"
-            class="facts-src-row"
-            :title="src.basis || ''"
-            :data-testid="`coverage-source-${src.source_key}`"
-          >
-            <span class="facts-src-row__name">{{ src.label }}</span>
-            <em
-              :class="sourceToneClass(src.status)"
-              :data-source-key="src.source_key"
-              :data-source-status="src.status"
-            >
-              {{ formatSourceValue(src) }}
-            </em>
-          </div>
-        </div>
-        <p
-          v-else
-          class="facts-empty"
-        >
-          {{ department || '当前住院资料' }}已读取
-        </p>
-
-        <div class="facts-src-actions">
-          <button
-            type="button"
-            class="facts-btn"
-            :disabled="!canRefresh || loadingCoverage"
-            data-testid="refresh-cdm-btn"
-            @click="emit('refresh-cdm')"
-          >
-            {{ loadingCoverage ? '读取中…' : '重新读取资料' }}
-          </button>
-          <button
-            type="button"
-            class="facts-btn facts-btn--ghost"
-            :disabled="loadingCoverage"
-            title="从院内系统更新（待现场同步验证）"
-            data-testid="his-live-sync-btn"
-            @click="handleHisSyncClick"
-          >
-            院内更新
-          </button>
-        </div>
-
-        <div
-          v-if="hisSimNotice"
-          class="facts-banner facts-banner--info"
-          role="status"
-          data-testid="his-sync-sim-notice"
-        >
-          <span>{{ hisSimNotice }}</span>
-          <button
-            type="button"
-            class="facts-banner__close"
-            @click="hisSimNotice = ''"
-          >
-            知道了
-          </button>
-        </div>
-
-        <div
-          v-if="diffNotice"
-          class="facts-banner facts-banner--warn"
-          role="status"
-          data-testid="material-diff-banner"
-        >
-          <span>{{ diffNotice }}</span>
-          <button
-            type="button"
-            class="facts-banner__close"
-            data-testid="dismiss-diff-btn"
-            @click="emit('dismiss-diff')"
-          >
-            关闭
-          </button>
-        </div>
-      </section>
-
-      <!-- 3. 检验趋势（严格按真实检验结果展示，不以体征代替） -->
-      <section class="facts-blk">
+      <!-- 2. 检验趋势 -->
+      <section class="facts-card mq-inset">
         <h4>
           <span>检验趋势</span>
           <span
@@ -168,49 +181,51 @@
           <p class="facts-empty">正在读取检验趋势…</p>
         </template>
         <template v-else-if="labTrends && labTrends.items.length">
-          <div
-            v-for="item in labTrends.items.slice(0, 4)"
-            :key="item.trend_key"
-            class="facts-trend"
-          >
-            <div class="facts-trend__top">
-              <span class="facts-trend__nm">{{ item.canonical_name }}</span>
-              <span class="facts-trend__v">{{ item.numeric_change }}</span>
-            </div>
-            <div class="facts-trend__layers">
-              <span>{{ item.reference_shift }}</span>
-              <span
-                class="facts-trend__dir"
-                :class="{ 'is-good': item.clinical_direction.includes('正常') || item.clinical_direction.includes('回落') || item.clinical_direction.includes('改善') }"
+          <div class="facts-trends-list">
+            <div
+              v-for="item in labTrends.items.slice(0, 3)"
+              :key="item.trend_key"
+              class="facts-trend"
+            >
+              <div class="facts-trend__top">
+                <span class="facts-trend__nm">{{ item.canonical_name }}</span>
+                <span class="facts-trend__v">{{ item.numeric_change }}</span>
+              </div>
+              <div class="facts-trend__layers">
+                <span>{{ item.reference_shift }}</span>
+                <span
+                  class="facts-trend__dir"
+                  :class="{ 'is-good': item.clinical_direction.includes('正常') || item.clinical_direction.includes('回落') || item.clinical_direction.includes('改善') }"
+                >
+                  {{ item.clinical_direction }}
+                </span>
+                <button
+                  v-if="canInsertTrend"
+                  type="button"
+                  class="facts-link facts-trend__ins"
+                  @click="emit('insert-trend', { fieldKey: 'course', text: item.insert_text })"
+                >
+                  插入经过
+                </button>
+              </div>
+              <svg
+                v-if="sparkPath(item)"
+                class="facts-trend__svg"
+                viewBox="0 0 140 24"
+                preserveAspectRatio="none"
               >
-                {{ item.clinical_direction }}
-              </span>
+                <path
+                  :d="sparkPath(item)"
+                  fill="none"
+                  stroke="#0a6cff"
+                  stroke-width="1.5"
+                  vector-effect="non-scaling-stroke"
+                />
+              </svg>
             </div>
-            <svg
-              v-if="sparkPath(item)"
-              class="facts-trend__svg"
-              viewBox="0 0 140 24"
-              preserveAspectRatio="none"
-            >
-              <path
-                :d="sparkPath(item)"
-                fill="none"
-                stroke="#0a6cff"
-                stroke-width="1.5"
-                vector-effect="non-scaling-stroke"
-              />
-            </svg>
-            <button
-              v-if="canInsertTrend"
-              type="button"
-              class="facts-link"
-              @click="emit('insert-trend', { fieldKey: 'course', text: item.insert_text })"
-            >
-              插入诊疗经过
-            </button>
           </div>
           <button
-            v-if="labTrends.items.length > 4"
+            v-if="labTrends.items.length > 3"
             type="button"
             class="facts-link"
             @click="emit('open-lab-tab')"
@@ -226,8 +241,8 @@
         </p>
       </section>
 
-      <!-- 4. 医生补充事实 -->
-      <section class="facts-blk">
+      <!-- 3. 医生补充事实 -->
+      <section class="facts-card mq-inset">
         <h4>
           <span>医生补充</span>
           <button
@@ -378,11 +393,15 @@ const emit = defineEmits<{
   'update:confirmedSupplements': [value: ConfirmedSupplementInput[]]
 }>()
 
+const drawerOpen = ref(false)
 const hisSimNotice = ref('')
 const addingSupplement = ref(false)
 const newCategory = ref<'doctor_confirmed_fact' | 'pending_intent'>('doctor_confirmed_fact')
 const newField = ref<ProseFieldKey>('advice')
 const newText = ref('')
+const supplementBadge = computed(() =>
+  props.confirmedSupplements.length ? ` (${props.confirmedSupplements.length})` : '',
+)
 
 function splitDiagnosisLines(raw?: string): string[] {
   const text = (raw || '').trim()
@@ -505,89 +524,245 @@ function removeSupplement(idx: number) {
 
 <style scoped>
 .facts-rail {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  min-height: 0;
-  background: #ffffff;
-  border-right: 1px solid rgba(17, 24, 39, 0.08);
-  overflow: hidden;
-}
-.facts-rail__head {
-  height: 44px;
   flex-shrink: 0;
   display: flex;
-  align-items: center;
+  flex-direction: column;
   gap: 8px;
-  padding: 0 16px;
-  border-bottom: 1px solid rgba(17, 24, 39, 0.08);
-  font-weight: 600;
-  font-size: 13px;
-  color: #1b1f24;
+  min-width: 0;
 }
-.facts-rail__head small {
-  font-weight: 400;
-  color: #8a93a1;
+.facts-ribbon {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  padding: 5px 12px;
+  border-radius: 13px;
+  background: var(--mq-glass-fill, rgba(255, 255, 255, 0.78));
+  backdrop-filter: blur(20px) saturate(160%);
+  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  border: 1px solid var(--mq-glass-rim, rgba(255, 255, 255, 0.92));
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 2px 10px rgba(15, 23, 42, 0.04);
+  min-width: 0;
+}
+.facts-ribbon__left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.facts-ribbon__title {
   font-size: 12px;
+  font-weight: 700;
+  color: var(--mq-text-primary, #0f172a);
+  white-space: nowrap;
 }
-.facts-rail__body {
-  flex: 1 1 0;
-  min-height: 0;
+.facts-ribbon__pills {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.facts-ribbon__pills::-webkit-scrollbar {
+  display: none;
+}
+.facts-src-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 23px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.04);
+  border: 1px solid rgba(15, 23, 42, 0.06);
+  font-size: 11px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.facts-src-pill.is-warn {
+  background: var(--mq-warning-bg, rgba(217, 119, 6, 0.09));
+  border-color: rgba(217, 119, 6, 0.22);
+}
+.facts-src-pill.is-err {
+  background: var(--mq-danger-bg, rgba(220, 38, 38, 0.09));
+  border-color: rgba(220, 38, 38, 0.22);
+}
+.facts-src-pill__name {
+  color: var(--mq-text-secondary, #475569);
+}
+.facts-src-pill em {
+  font-style: normal;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+.facts-src-pill em.is-ok {
+  color: var(--mq-text-primary, #0f172a);
+}
+.facts-src-pill em.is-warn {
+  color: var(--mq-warning-text, #b45309);
+}
+.facts-src-pill em.is-err {
+  color: var(--mq-danger-text, #c8202f);
+}
+.facts-src-pill em.is-muted {
+  color: var(--mq-text-tertiary, #64748b);
+  font-weight: 500;
+}
+.facts-ribbon__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.facts-btn {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 23, 42, 0.11);
+  background: rgba(255, 255, 255, 0.88);
+  color: var(--mq-text-primary, #0f172a);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.15s ease;
+}
+.facts-btn:hover:not(:disabled) {
+  border-color: rgba(10, 108, 255, 0.35);
+  color: var(--mq-brand-600, #0a6cff);
+}
+.facts-btn--ghost {
+  background: rgba(15, 23, 42, 0.04);
+  border-color: transparent;
+  color: var(--mq-text-secondary, #475569);
+}
+.facts-btn--toggle {
+  color: var(--mq-brand-600, #0a6cff);
+  border-color: rgba(10, 108, 255, 0.22);
+  background: rgba(10, 108, 255, 0.06);
+}
+.facts-btn--toggle.is-open {
+  background: var(--mq-brand-600, #0a6cff);
+  color: #ffffff;
+  border-color: var(--mq-brand-600, #0a6cff);
+}
+.facts-btn--primary {
+  background: var(--mq-brand-600, #0a6cff);
+  color: #ffffff;
+  border-color: var(--mq-brand-600, #0a6cff);
+}
+.facts-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.facts-banners {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.facts-banner {
+  padding: 6px 12px;
+  border-radius: 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.facts-banner--info {
+  background: rgba(10, 108, 255, 0.08);
+  border: 1px solid rgba(10, 108, 255, 0.18);
+  color: var(--mq-brand-700, #0052d4);
+}
+.facts-banner--warn {
+  background: var(--mq-warning-bg, #fff7e8);
+  border: 1px solid var(--mq-warning-border, #f3d49b);
+  color: var(--mq-warning-text, #b45309);
+}
+.facts-banner__close {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+  padding: 0;
+  white-space: nowrap;
+}
+.facts-drawer {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  padding: 10px;
+  border-radius: 14px;
+  background: var(--mq-glass-fill, rgba(255, 255, 255, 0.82));
+  backdrop-filter: blur(20px) saturate(160%);
+  border: 1px solid var(--mq-glass-rim, rgba(255, 255, 255, 0.92));
+  box-shadow: var(--mq-glass-shadow, 0 8px 24px rgba(15, 23, 42, 0.06));
+  max-height: 230px;
   overflow-y: auto;
 }
-.facts-blk {
-  padding: 14px 16px;
-  border-bottom: 1px solid rgba(17, 24, 39, 0.08);
+.facts-card {
+  padding: 10px 12px;
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
 }
-.facts-blk:last-child {
-  border-bottom: 0;
-}
-.facts-blk h4 {
-  margin: 0 0 8px;
+.facts-card h4 {
+  margin: 0;
   font-size: 12px;
-  font-weight: 600;
-  color: #8a93a1;
-  letter-spacing: 0.04em;
+  font-weight: 700;
+  color: var(--mq-text-secondary, #475569);
   display: flex;
   align-items: center;
   gap: 6px;
 }
 .facts-blk__r {
   margin-left: auto;
-  font-weight: 400;
-  letter-spacing: 0;
+  font-weight: 500;
 }
 .facts-tag {
-  font-size: 11px;
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: #f7f8fa;
-  color: #8a93a1;
+  font-size: 10.5px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.06);
+  color: var(--mq-text-secondary, #475569);
 }
 .facts-time {
   font-size: 11px;
-  color: #8a93a1;
+  color: var(--mq-text-tertiary, #64748b);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .facts-dxl {
-  margin: 0 0 4px;
+  margin: 0;
   padding-left: 1.45em;
-  font-size: 13px;
-  line-height: 1.68;
-  color: #1b1f24;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--mq-text-primary, #0f172a);
 }
 .facts-dxl li::marker {
-  color: #8a93a1;
+  color: var(--mq-text-tertiary, #64748b);
   font-variant-numeric: tabular-nums;
 }
 .facts-dxl li:first-child {
   font-weight: 600;
 }
 .facts-link {
+  align-self: flex-start;
   border: 0;
   background: transparent;
-  color: #0a6cff;
-  font-size: 12px;
+  color: var(--mq-brand-600, #0a6cff);
+  font-size: 11.5px;
+  font-weight: 500;
   padding: 0;
   cursor: pointer;
 }
@@ -596,124 +771,31 @@ function removeSupplement(idx: number) {
 }
 .facts-sub {
   font-size: 11px;
-  color: #8a93a1;
-  line-height: 1.55;
-  margin: 5px 0 0;
+  color: var(--mq-text-tertiary, #64748b);
+  line-height: 1.5;
+  margin: 0;
 }
 .facts-empty {
   margin: 0;
   font-size: 12px;
-  color: #8a93a1;
-  line-height: 1.55;
+  color: var(--mq-text-tertiary, #64748b);
+  line-height: 1.5;
 }
 .facts-empty--warn {
-  color: #b45309;
+  color: var(--mq-warning-text, #b45309);
 }
-.facts-srcs {
+.facts-trends-list {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  font-size: 12px;
-}
-.facts-src-row {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-}
-.facts-src-row__name {
-  color: #4a5260;
-}
-.facts-src-row em {
-  font-style: normal;
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-.facts-src-row em.is-ok {
-  color: #1b1f24;
-}
-.facts-src-row em.is-warn {
-  color: #b45309;
-  font-weight: 500;
-}
-.facts-src-row em.is-err {
-  color: #c8202f;
-  font-weight: 500;
-}
-.facts-src-row em.is-muted {
-  color: #8a93a1;
-}
-.facts-src-actions {
-  display: flex;
   gap: 6px;
-  margin-top: 10px;
-}
-.facts-btn {
-  height: 26px;
-  padding: 0 10px;
-  border-radius: 6px;
-  border: 0;
-  background: #ffffff;
-  color: #1b1f24;
-  font-size: 12px;
-  font-weight: 500;
-  box-shadow: 0 0 0 1px rgba(17, 24, 39, 0.14);
-  cursor: pointer;
-  white-space: nowrap;
-}
-.facts-btn:hover:not(:disabled) {
-  box-shadow: 0 0 0 1px #8a93a1;
-}
-.facts-btn--ghost {
-  box-shadow: none;
-  color: #4a5260;
-  background: #f7f8fa;
-}
-.facts-btn--primary {
-  background: #0a6cff;
-  color: #ffffff;
-  box-shadow: none;
-}
-.facts-btn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-.facts-banner {
-  margin-top: 8px;
-  padding: 7px 9px;
-  border-radius: 7px;
-  font-size: 11.5px;
-  line-height: 1.5;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.facts-banner--info {
-  background: rgba(10, 108, 255, 0.07);
-  color: #0a6cff;
-}
-.facts-banner--warn {
-  background: #fff7e8;
-  color: #b45309;
-}
-.facts-banner__close {
-  align-self: flex-end;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  font-size: 11px;
-  text-decoration: underline;
-  cursor: pointer;
-  padding: 0;
 }
 .facts-trend {
-  padding: 9px 0;
-  border-top: 1px solid rgba(17, 24, 39, 0.08);
+  padding-top: 6px;
+  border-top: 1px solid rgba(15, 23, 42, 0.06);
 }
-.facts-trend:first-of-type {
+.facts-trend:first-child {
   border-top: 0;
-  padding-top: 2px;
+  padding-top: 0;
 }
 .facts-trend__top {
   display: flex;
@@ -721,44 +803,47 @@ function removeSupplement(idx: number) {
   gap: 6px;
 }
 .facts-trend__nm {
-  font-weight: 500;
-  color: #1b1f24;
-  font-size: 13px;
+  font-weight: 600;
+  color: var(--mq-text-primary, #0f172a);
+  font-size: 12.5px;
 }
 .facts-trend__v {
   margin-left: auto;
-  font-size: 12px;
-  color: #4a5260;
+  font-size: 11.5px;
+  color: var(--mq-text-secondary, #475569);
   font-variant-numeric: tabular-nums;
 }
 .facts-trend__layers {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 5px;
-  margin-top: 4px;
+  margin-top: 3px;
   font-size: 11px;
 }
-.facts-trend__layers span {
+.facts-trend__layers > span {
   padding: 1px 6px;
-  border-radius: 4px;
-  background: #f7f8fa;
-  color: #4a5260;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.05);
+  color: var(--mq-text-secondary, #475569);
 }
 .facts-trend__dir.is-good {
-  background: #eefaf2;
-  color: #15803d;
+  background: var(--mq-success-bg, #eefaf2);
+  color: var(--mq-success-text, #15803d);
+}
+.facts-trend__ins {
+  margin-left: auto;
 }
 .facts-trend__svg {
   display: block;
   width: 100%;
-  height: 24px;
-  margin-top: 5px;
+  height: 20px;
+  margin-top: 3px;
 }
 .facts-sup-form {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  margin-bottom: 8px;
 }
 .facts-sup-form__row {
   display: flex;
@@ -766,50 +851,51 @@ function removeSupplement(idx: number) {
 }
 .facts-sup-form select,
 .facts-sup-form input {
-  height: 28px;
-  border: 1px solid rgba(17, 24, 39, 0.14);
-  border-radius: 6px;
+  height: 26px;
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  border-radius: 7px;
   padding: 0 8px;
-  font-size: 12px;
+  font-size: 11.5px;
   background: #ffffff;
-  color: #1b1f24;
+  color: var(--mq-text-primary, #0f172a);
   min-width: 0;
   flex: 1;
 }
 .facts-sup-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
 }
 .facts-sup-item {
   display: grid;
   grid-template-columns: auto 1fr;
   gap: 2px 8px;
-  padding: 7px 9px;
-  border-radius: 7px;
-  background: #f7f8fa;
-  font-size: 12px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid rgba(15, 23, 42, 0.06);
+  font-size: 11.5px;
 }
 .facts-sup-item__k {
-  font-size: 11px;
+  font-size: 10.5px;
   padding: 0 6px;
-  border-radius: 4px;
-  background: #eefaf2;
-  color: #15803d;
+  border-radius: 999px;
+  background: var(--mq-success-bg, #eefaf2);
+  color: var(--mq-success-text, #15803d);
   align-self: start;
   white-space: nowrap;
 }
 .facts-sup-item__k.is-intent {
-  background: #fff7e8;
-  color: #b45309;
+  background: var(--mq-warning-bg, #fff7e8);
+  color: var(--mq-warning-text, #b45309);
 }
 .facts-sup-item__txt {
-  color: #1b1f24;
+  color: var(--mq-text-primary, #0f172a);
   line-height: 1.45;
 }
 .facts-sup-item__sub {
   grid-column: 2;
-  color: #8a93a1;
+  color: var(--mq-text-tertiary, #64748b);
   font-size: 11px;
   display: flex;
   align-items: center;
@@ -818,9 +904,18 @@ function removeSupplement(idx: number) {
 .facts-sup-item__rm {
   border: 0;
   background: transparent;
-  color: #c8202f;
+  color: var(--mq-danger-text, #c8202f);
   font-size: 11px;
   cursor: pointer;
   padding: 0;
+}
+@media (max-width: 1100px) {
+  .facts-ribbon {
+    flex-wrap: wrap;
+  }
+  .facts-drawer {
+    grid-template-columns: 1fr;
+    max-height: none;
+  }
 }
 </style>

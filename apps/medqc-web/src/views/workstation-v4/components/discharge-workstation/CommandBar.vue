@@ -92,67 +92,72 @@ defineExpose({ clear })
 
 <style scoped>
 .v2-cmd {
-  position: absolute;
-  left: 24px;
-  right: 24px;
-  bottom: 16px;
-  max-width: 780px;
-  margin: 0 auto;
+  position: relative;
+  width: 100%;
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 7px 8px 7px 10px;
-  background: #ffffff;
-  border-radius: 12px;
+  padding: 5px 6px 5px 8px;
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  border-radius: 999px;
   box-shadow:
-    0 0 0 1px rgba(17, 24, 39, 0.14),
-    0 10px 30px rgba(17, 24, 39, 0.1);
-  z-index: 15;
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    0 2px 10px rgba(15, 23, 42, 0.04);
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+.v2-cmd:focus-within {
+  border-color: rgba(10, 108, 255, 0.42);
+  box-shadow:
+    0 0 0 3px rgba(10, 108, 255, 0.1),
+    0 4px 14px rgba(10, 108, 255, 0.08);
 }
 .v2-cmd__scope {
   flex-shrink: 0;
   height: 28px;
   font-size: 12px;
-  font-weight: 500;
-  color: #0a6cff;
+  font-weight: 600;
+  color: var(--mq-brand-600, #0a6cff);
   background: rgba(10, 108, 255, 0.08);
-  border: 0;
-  border-radius: 6px;
-  padding: 0 8px;
+  border: 1px solid rgba(10, 108, 255, 0.14);
+  border-radius: 999px;
+  padding: 0 10px;
   cursor: pointer;
 }
 .v2-cmd__input {
   flex: 1;
   min-width: 0;
-  height: 30px;
+  height: 28px;
   border: 0;
   outline: none;
-  font-size: 13.5px;
-  color: #1b1f24;
+  font-size: 13px;
+  color: var(--mq-text-primary, #0f172a);
   background: transparent;
 }
 .v2-cmd__input::placeholder {
-  color: #8a93a1;
+  color: var(--mq-text-tertiary, #64748b);
 }
 .v2-cmd__send {
   flex-shrink: 0;
-  height: 30px;
-  padding: 0 14px;
+  height: 28px;
+  padding: 0 15px;
   border: 0;
-  border-radius: 7px;
-  background: #0a6cff;
+  border-radius: 999px;
+  background: var(--mq-brand-600, #0a6cff);
   color: #ffffff;
-  font-size: 13px;
-  font-weight: 500;
+  font-size: 12.5px;
+  font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color 0.15s ease;
+  box-shadow: 0 2px 8px rgba(10, 108, 255, 0.24);
+  transition: all 0.15s ease;
 }
 .v2-cmd__send:hover:not(:disabled) {
-  background: #085fe0;
+  background: var(--mq-brand-700, #0052d4);
 }
 .v2-cmd__send:disabled {
   opacity: 0.4;
   cursor: not-allowed;
+  box-shadow: none;
 }
 </style>
