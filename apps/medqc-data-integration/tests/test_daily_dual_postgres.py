@@ -1251,3 +1251,168 @@ def test_historical_same_id_signature_suffix_is_review_only(dual_environment, tm
         )
         == receipts
     )
+
+
+def test_independent_days_without_cache_inserts_distinct_dates_c083_shape(dual_environment):  # noqa: F811
+    """无 Cache 同前缀时，Clinical 多日异文独立日常病程全部放行（C083 形态：3条/3日，Cache=0）。"""
+    binding = ready(dual_environment)
+    times = {
+        "P||8": datetime(2026, 12, 16, 1, 0, tzinfo=timezone.utc),
+        "P||9": datetime(2026, 12, 17, 1, 0, tzinfo=timezone.utc),
+        "P||10": datetime(2026, 12, 18, 1, 0, tzinfo=timezone.utc),
+    }
+    clinical(
+        dual_environment,
+        binding,
+        [
+            ("P||8", "12月16日日常病程：体温平稳。", "0", None),
+            ("P||9", "12月17日日常病程：复查血常规好转。", "0", None),
+            ("P||10", "12月18日日常病程：拟明日评估出院。", "0", None),
+        ],
+        times=times,
+    )
+    for doc in ("P||8", "P||9", "P||10"):
+        res = daily_dual.reconcile_member(
+            binding, CASE, CASE, doc, execute=True, independent_dates=True
+        )
+        assert res["action"] == "inserted", (doc, res)
+    assert rows(binding) == [
+        ("P||10", "12月18日日常病程：拟明日评估出院。"),
+        ("P||8", "12月16日日常病程：体温平稳。"),
+        ("P||9", "12月17日日常病程：复查血常规好转。"),
+    ]
+    for doc in ("P||8", "P||9", "P||10"):
+        replay = daily_dual.reconcile_member(
+            binding, CASE, CASE, doc, execute=True, independent_dates=True
+        )
+        assert replay["action"] == "unchanged"
+
+
+def test_independent_days_isolates_same_day_conflict_only_c008_shape(dual_environment):  # noqa: F811
+    """单日两篇仅拦截当日两篇，不毒化其余唯一日期（C008/C062 形态：5条/4日，Cache=0）。"""
+    binding = ready(dual_environment)
+    times = {
+        "P||4": datetime(2026, 12, 19, 1, 0, tzinfo=timezone.utc),
+        "P||5": datetime(2026, 12, 19, 6, 0, tzinfo=timezone.utc),
+        "P||7": datetime(2026, 12, 20, 1, 0, tzinfo=timezone.utc),
+        "P||9": datetime(2026, 12, 21, 1, 0, tzinfo=timezone.utc),
+        "P||10": datetime(2026, 12, 22, 1, 0, tzinfo=timezone.utc),
+    }
+    clinical(
+        dual_environment,
+        binding,
+        [
+            ("P||4", "12月19日上午病程：入院后完善检查。", "0", None),
+            ("P||5", "12月19日下午病程：根据检验结果调整用药。", "0", None),
+            ("P||7", "12月20日病程：胸闷较前缓解。", "0", None),
+            ("P||9", "12月21日病程：复查心电图平稳。", "0", None),
+            ("P||10", "12月22日病程：一般情况良好。", "0", None),
+        ],
+        times=times,
+    )
+    outcomes = {}
+    for doc in ("P||4", "P||5", "P||7", "P||9", "P||10"):
+        res = daily_dual.reconcile_member(
+            binding, CASE, CASE, doc, execute=True, independent_dates=True
+        )
+        outcomes[doc] = (res["action"], res["reason"])
+    # 同日两篇均严格留在 review/ambiguous_revision，严禁按后缀猜最新
+    assert outcomes["P||4"] == ("review", "ambiguous_revision")
+    assert outcomes["P||5"] == ("review", "ambiguous_revision")
+    # 其余 3 个唯一日期均正常落库
+    assert outcomes["P||7"][0] == "inserted"
+    assert outcomes["P||9"][0] == "inserted"
+    assert outcomes["P||10"][0] == "inserted"
+    assert [doc for doc, _ in rows(binding)] == ["P||10", "P||7", "P||9"]
+
+
+def test_independent_days_with_partial_cache_isolates_conflicted_day_c077_shape(dual_environment):  # noqa: F811
+    """存在部分 Cache 同前缀时，与 Cache 同日及 Clinical 同日多条均严格拦截，其余独立日放行（C077 形态）。"""
+    binding = ready(dual_environment)
+    assert (
+        cache(
+            binding,
+            "P||1",
+            "12月15日Cache日常病程。",
+            date_text="2026-12-15 09:00:00",
+        ).written
+        == 1
+    )
+    times = {
+        "P||2": datetime(2026, 12, 15, 7, 0, tzinfo=timezone.utc),  # 12-15 15:00 上海，与 Cache 同日
+        "P||3": datetime(2026, 12, 16, 1, 0, tzinfo=timezone.utc),  # 12-16 同日两条之一
+        "P||4": datetime(2026, 12, 16, 5, 0, tzinfo=timezone.utc),  # 12-16 同日两条之二
+        "P||5": datetime(2026, 12, 17, 1, 0, tzinfo=timezone.utc),  # 独立日 12-17
+        "P||6": datetime(2026, 12, 18, 1, 0, tzinfo=timezone.utc),  # 独立日 12-18
+    }
+    clinical(
+        dual_environment,
+        binding,
+        [
+            ("P||2", "12月15日下午修订病程。", "0", None),
+            ("P||3", "12月16日上午病程。", "0", None),
+            ("P||4", "12月16日下午病程。", "0", None),
+            ("P||5", "12月17日独立病程。", "0", None),
+            ("P||6", "12月18日独立病程。", "0", None),
+        ],
+        times=times,
+    )
+    outcomes = {
+        doc: (res["action"], res["reason"])
+        for doc in ("P||2", "P||3", "P||4", "P||5", "P||6")
+        for res in [
+            daily_dual.reconcile_member(
+                binding, CASE, CASE, doc, execute=True, independent_dates=True
+            )
+        ]
+    }
+    assert outcomes["P||2"] == ("review", "ambiguous_revision")
+    assert outcomes["P||3"] == ("review", "ambiguous_revision")
+    assert outcomes["P||4"] == ("review", "ambiguous_revision")
+    assert outcomes["P||5"][0] == "inserted"
+    assert outcomes["P||6"][0] == "inserted"
+    assert [doc for doc, _ in rows(binding)] == ["P||1", "P||5", "P||6"]
+
+
+def test_independent_days_blocks_same_body_and_deleted_siblings(dual_environment):  # noqa: F811
+    """异日同正文（含仅标点/签名差异）仍严格拦截；存在删除/HOLD 同族成员时整族保守拦截。"""
+    binding = ready(dual_environment)
+    times = {
+        "P||1": datetime(2026, 12, 10, 1, 0, tzinfo=timezone.utc),
+        "P||2": datetime(2026, 12, 11, 1, 0, tzinfo=timezone.utc),
+        "P||3": datetime(2026, 12, 12, 1, 0, tzinfo=timezone.utc),
+    }
+    clinical(
+        dual_environment,
+        binding,
+        [
+            ("P||1", "患者一般情况稳定，继续原方案治疗。", "0", None),
+            ("P||2", "查房内容：患者一般情况稳定,继续原方案治疗.\n医师签名：甲", "0", None),
+            ("P||3", "12月12日独立新病程：复查炎症指标下降。", "0", None),
+        ],
+        times=times,
+    )
+    r1 = daily_dual.reconcile_member(binding, CASE, CASE, "P||1", execute=True, independent_dates=True)
+    r2 = daily_dual.reconcile_member(binding, CASE, CASE, "P||2", execute=True, independent_dates=True)
+    r3 = daily_dual.reconcile_member(binding, CASE, CASE, "P||3", execute=True, independent_dates=True)
+    assert (r1["action"], r1["reason"]) == ("review", "ambiguous_revision")
+    assert (r2["action"], r2["reason"]) == ("review", "ambiguous_revision")
+    assert r3["action"] == "inserted"
+    assert [doc for doc, _ in rows(binding)] == ["P||3"]
+
+    # 新增删除态同族兄弟（is_deleted='1' -> family_clues）后，新的异日文书也必须保守拦截
+    times_del = {
+        "P||4": datetime(2026, 12, 13, 1, 0, tzinfo=timezone.utc),
+        "P||5": datetime(2026, 12, 14, 1, 0, tzinfo=timezone.utc),
+    }
+    clinical(
+        dual_environment,
+        binding,
+        [
+            ("P||4", "已删同族记录", "1", "删除"),
+            ("P||5", "12月14日新病程正文", "0", None),
+        ],
+        times=times_del,
+    )
+    r5 = daily_dual.reconcile_member(binding, CASE, CASE, "P||5", execute=True, independent_dates=True)
+    assert (r5["action"], r5["reason"]) == ("review", "ambiguous_revision")

@@ -44,7 +44,17 @@ def test_document_evidence():
         b._replace(record_time=None),
     ):
         assert not dual.independent_days(a, [a, peer], [peer])
-    assert not dual.independent_days(a, [a, b], [])
+    # 无 Cache 同前缀文书时，Clinical 多日异文独立病程可放行
+    assert dual.independent_days(a, [a, b], []) == {"X||01"}
+    assert (
+        dual.decide(a, [a, b], [], independent=dual.independent_days(a, [a, b], [])).action
+        == "insert"
+    )
+    # 单日两篇冲突仅拦截当日两篇，不毒化其余唯一日期独立病程
+    a_same_day = note("X||21", "first-afternoon", datetime(2026, 12, 2, 16, 0))
+    assert not dual.independent_days(a, [a, a_same_day, b], [])
+    assert not dual.independent_days(a_same_day, [a, a_same_day, b], [])
+    assert dual.independent_days(b, [a, a_same_day, b], []) == {"X||20", "X||21"}
     assert dual.decide(a, [a], [a._replace(body="different")]).action == "conflict"
 
 
