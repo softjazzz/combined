@@ -327,16 +327,27 @@ def _sqlite_table_digest(conn: Any, table: Table, cols: Sequence[Any]) -> Option
     """Fast scalar aggregate digest for SQLite (1 row transfer, no Python row loop)."""
     if not cols:
         return None
-    # Keep SQLite expression compact (key/dept/name/timestamp) so 5k+ rows finish in < 5ms
-    # while remaining sensitive to inserts, deletes, renames (even same-length), and updates.
+    # Sample length + first/middle/last character codes on key identity/name/dept/physician
+    # columns so inserts, deletes, same-length Chinese renames (e.g. 内科一 -> 内科二 or
+    # 心内科 -> 心外科), and timestamp updates all reliably invalidate the digest in <5ms.
     weight_exprs = []
     max_exprs = []
     for idx, col in enumerate(cols):
         txt = func.coalesce(sa.cast(col, sa.String), "")
         prime = idx * 2 + 3
         weight_exprs.append(func.length(txt) * prime)
-        if col.name in {"dept_name", "discharge_dept_name", "admission_dept_name", "name", "visit_id"}:
-            weight_exprs.append(func.unicode(func.substr(txt, 1, 1)) * (prime + 17))
+        if col.name in {
+            "dept_name",
+            "discharge_dept_name",
+            "admission_dept_name",
+            "name",
+            "visit_id",
+            "attending_physician_sign",
+        }:
+            mid_pos = (func.length(txt) + 1) / 2
+            weight_exprs.append(func.coalesce(func.unicode(func.substr(txt, 1, 1)), 0) * (prime + 17))
+            weight_exprs.append(func.coalesce(func.unicode(func.substr(txt, mid_pos, 1)), 0) * (prime + 31))
+            weight_exprs.append(func.coalesce(func.unicode(func.substr(txt, -1, 1)), 0) * (prime + 53))
         if col.name in {"visit_id", "last_modified_datetime", "update_time", "discharge_time", "discharge_datetime"}:
             max_exprs.append(func.max(txt))
     row_score = weight_exprs[0]

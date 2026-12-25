@@ -3506,27 +3506,6 @@ class CustomQCWorkspaceService:
                 )
             )
             session.commit()
-            if formal_luxian_parent and status in {"completed", "failed"}:
-                parent_filters = parent_job.get("filters") or {}
-                if not is_sample_validation_batch_job(parent_filters):
-                    try:
-                        from .workstation.qc_home_snapshot_store import (
-                            extract_single_institute_from_filters,
-                            schedule_qc_home_snapshot_warmup,
-                        )
-
-                        schedule_qc_home_snapshot_warmup(
-                            reason="daily_qc_parent_completed"
-                            if parent_filters.get("scheduled_origin")
-                            else "batch_parent_completed",
-                            institute_id=extract_single_institute_from_filters(parent_filters),
-                        )
-                    except Exception:
-                        logging.getLogger(__name__).warning(
-                            "qc_home_snapshot_warmup_trigger_failed parent_job_id=%s",
-                            normalized_parent_id,
-                            exc_info=True,
-                        )
         finally:
             session.close()
 
@@ -5392,14 +5371,36 @@ class CustomQCWorkspaceService:
                     return (clinical_binding, job_sig, env_sig)
 
                 def _sqlite_row_digest(table: Table, cols: list[Any]) -> tuple[str, ...]:
-                    # SQLite 侧纯聚合计算行签名，避免拉取数千行到 Python 逐行哈希。
+                    # SQLite 侧纯聚合计算行签名：数值计数字段直接加权求和，字符串/标识列采样首/中/尾字符 + 长度。
+                    int_col_names = {
+                        "total_records",
+                        "success_count",
+                        "failed_count",
+                        "issue_records",
+                        "compliant_records",
+                    }
                     score_terms = []
                     max_terms = []
                     for idx, col in enumerate(cols):
-                        txt = sa.func.coalesce(sa.cast(col, sa.String), "")
                         weight = idx * 2 + 3
+                        if col.name in int_col_names:
+                            score_terms.append(sa.func.coalesce(col, 0) * (weight + 5))
+                            continue
+                        txt = sa.func.coalesce(sa.cast(col, sa.String), "")
+                        mid_pos = (sa.func.length(txt) + 1) / 2
                         score_terms.append(sa.func.length(txt) * weight)
-                        score_terms.append(sa.func.unicode(sa.func.substr(txt, -1, 1)) * (weight + 13))
+                        score_terms.append(
+                            sa.func.coalesce(sa.func.unicode(sa.func.substr(txt, 1, 1)), 0)
+                            * (weight + 11)
+                        )
+                        score_terms.append(
+                            sa.func.coalesce(sa.func.unicode(sa.func.substr(txt, mid_pos, 1)), 0)
+                            * (weight + 23)
+                        )
+                        score_terms.append(
+                            sa.func.coalesce(sa.func.unicode(sa.func.substr(txt, -1, 1)), 0)
+                            * (weight + 37)
+                        )
                         if col.name in {"id", "updated_at", "finished_at", "status"}:
                             max_terms.append(sa.func.max(txt))
                     row_score = score_terms[0]
@@ -7335,27 +7336,6 @@ class CustomQCWorkspaceService:
                     if parent_id:
                         affected_parents.add(parent_id)
             session.commit()
-            if formal_luxian_parent and status in {"completed", "failed"}:
-                parent_filters = parent_job.get("filters") or {}
-                if not is_sample_validation_batch_job(parent_filters):
-                    try:
-                        from .workstation.qc_home_snapshot_store import (
-                            extract_single_institute_from_filters,
-                            schedule_qc_home_snapshot_warmup,
-                        )
-
-                        schedule_qc_home_snapshot_warmup(
-                            reason="daily_qc_parent_completed"
-                            if parent_filters.get("scheduled_origin")
-                            else "batch_parent_completed",
-                            institute_id=extract_single_institute_from_filters(parent_filters),
-                        )
-                    except Exception:
-                        logging.getLogger(__name__).warning(
-                            "qc_home_snapshot_warmup_trigger_failed parent_job_id=%s",
-                            normalized_parent_id,
-                            exc_info=True,
-                        )
         finally:
             session.close()
         for parent_id in affected_parents:

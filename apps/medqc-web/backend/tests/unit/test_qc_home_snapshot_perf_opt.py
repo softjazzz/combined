@@ -963,3 +963,168 @@ def test_batch_job_completion_triggers_warmup_with_strict_exception_isolation(
         _clear_all_caches()
         env["biz_engine"].dispose()
         env["cdm_engine"].dispose()
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression: save_last_test_summary, fail_stale_running_batch_jobs,
+#    and same-length Chinese department rename watermark invalidation
+# ---------------------------------------------------------------------------
+
+
+def test_save_last_test_summary_and_fail_stale_running_batch_jobs_no_name_error(
+    monkeypatch,
+):
+    """R2 回归：确保试跑保存与失联任务回收均无 NameError 且正常触发父任务刷新。"""
+    _clear_all_caches()
+    env = _create_dual_db_env(with_snapshot_table=True)
+    try:
+        draft_md = sa.MetaData()
+        drafts = sa.Table(
+            "custom_qc_rule_drafts",
+            draft_md,
+            sa.Column("id", sa.String(36), primary_key=True),
+            sa.Column("created_by", sa.String(64), nullable=False),
+            sa.Column("last_test_summary", sa.Text),
+            sa.Column("updated_at", sa.DateTime, nullable=False),
+        )
+        draft_md.create_all(bind=env["biz_engine"])
+        env["ws"]._draft_table = drafts
+        now_dt = datetime(2026, 12, 24, 6, 0, 0)
+        expired_until = (now_dt - timedelta(minutes=10)).isoformat()
+
+        with env["biz_engine"].begin() as conn:
+            conn.execute(
+                drafts.insert().values(
+                    id="draft-r2",
+                    created_by="tester",
+                    last_test_summary=None,
+                    updated_at=now_dt,
+                )
+            )
+            conn.execute(
+                env["jobs"].insert().values(
+                    id="stale-leaf-1",
+                    draft_id="draft-r2",
+                    rule_code="LX0609",
+                    rule_name="LX0609",
+                    scene="final",
+                    scope="final",
+                    status="running",
+                    filters_json=json.dumps(
+                        {
+                            "rule_set_key": workspace.LUXIAN_0609_RULE_SET_KEY,
+                            "rule_set_version": workspace.RULE_SET_VERSION,
+                            workspace.LX0609_ATTEMPT_FILTER_KEY: "att-1",
+                            workspace.LX0609_LEASE_FILTER_KEY: 1,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    record_ids_json=json.dumps(["V1"]),
+                    summary_json=json.dumps({"progress": {"step_key": "running"}}),
+                    items_json=None,
+                    failed_records_json=None,
+                    error_message=None,
+                    created_by="tester",
+                    created_at=now_dt - timedelta(hours=1),
+                    started_at=now_dt - timedelta(hours=1),
+                    finished_at=None,
+                    updated_at=now_dt - timedelta(minutes=20),
+                    total_records=1,
+                    success_count=0,
+                    failed_count=0,
+                    issue_records=0,
+                    compliant_records=0,
+                    total_tokens=0,
+                    total_processing_time=0.0,
+                    job_kind="leaf",
+                    parent_job_id="parent-job-r2",
+                )
+            )
+
+        monkeypatch.setattr(workspace, "_session", env["factory"])
+        monkeypatch.setattr(workspace, "_now_utc", lambda: now_dt)
+
+        # 1) save_last_test_summary must commit cleanly with no NameError
+        env["ws"].save_last_test_summary(
+            draft_id="draft-r2",
+            created_by="tester",
+            summary={"passed": True, "score": 100},
+        )
+        with env["biz_engine"].connect() as conn:
+            saved_json = conn.execute(
+                text("SELECT last_test_summary FROM custom_qc_rule_drafts WHERE id = 'draft-r2'")
+            ).scalar_one()
+        assert json.loads(saved_json) == {"passed": True, "score": 100}
+
+        # 2) fail_stale_luxian_0609_running_jobs must mark stale job failed and refresh parent without NameError
+        refreshed_parents: list[str] = []
+        monkeypatch.setattr(
+            env["ws"],
+            "refresh_parent_batch_job",
+            lambda *, parent_job_id=None: refreshed_parents.append(str(parent_job_id)),
+        )
+        failed_ids = env["ws"].fail_stale_luxian_0609_running_jobs(stale_before=now_dt)
+        assert failed_ids == ("stale-leaf-1",)
+        assert refreshed_parents == ["parent-job-r2"]
+        with env["biz_engine"].connect() as conn:
+            stale_status = conn.execute(
+                text("SELECT status FROM custom_qc_batch_jobs WHERE id = 'stale-leaf-1'")
+            ).scalar_one()
+        assert stale_status == "failed"
+    finally:
+        _clear_all_caches()
+        env["biz_engine"].dispose()
+        env["cdm_engine"].dispose()
+
+
+def test_sqlite_cdm_watermark_detects_same_length_chinese_department_rename(
+    monkeypatch,
+):
+    """R2 加固：等长中文科室改名（内科一 -> 内科二 / 心内科 -> 心外科）必须立刻使 SQLite 水位与快照失效。"""
+    _clear_all_caches()
+    env = _create_dual_db_env(with_snapshot_table=True)
+    _bind_independent_cdm(monkeypatch, env["cdm_engine"])
+    try:
+        _insert_cdm_case(
+            env["cdm_engine"],
+            institute_id="H1",
+            patient_id="P1",
+            visit_id="V1",
+            name="张三",
+            dept_name="内科一",
+            doctor="张医生",
+        )
+        _insert_cdm_case(
+            env["cdm_engine"],
+            institute_id="H1",
+            patient_id="P2",
+            visit_id="V2",
+            name="李四",
+            dept_name="心内科",
+            doctor="李医生",
+        )
+        svc = env["service"]
+
+        # Warm L1 + L2 snapshot
+        before = svc.get_luxian_0609_home()
+        assert before["department_options"] == ["内科一", "心内科"]
+
+        # 1) Same-length suffix rename: 内科一 -> 内科二 (same first char, same length, different last char)
+        with env["cdm_engine"].begin() as conn:
+            conn.execute(text("UPDATE cdm.admission_record SET dept_name = '内科二' WHERE visit_id = 'V1'"))
+            conn.execute(text("UPDATE cdm.discharge_record SET dept_name = '内科二' WHERE visit_id = 'V1'"))
+
+        after_suffix = svc.get_luxian_0609_home()
+        assert after_suffix["department_options"] == ["内科二", "心内科"]
+
+        # 2) Same-length middle-char rename: 心内科 -> 心外科 (same first & last char, different middle char)
+        with env["cdm_engine"].begin() as conn:
+            conn.execute(text("UPDATE cdm.admission_record SET dept_name = '心外科' WHERE visit_id = 'V2'"))
+            conn.execute(text("UPDATE cdm.discharge_record SET dept_name = '心外科' WHERE visit_id = 'V2'"))
+
+        after_mid = svc.get_luxian_0609_home()
+        assert after_mid["department_options"] == ["内科二", "心外科"]
+    finally:
+        _clear_all_caches()
+        env["biz_engine"].dispose()
+        env["cdm_engine"].dispose()
