@@ -37,3 +37,23 @@ SENIOR_COUNTS = frozenset(
         "senior_technical_failures",
     }
 )
+CONSULT_COUNTS = frozenset(
+    "consult_" + name
+    for name in (
+        "inserted",
+        "would_insert",
+        "unchanged",
+        "deleted",
+        "template_review",
+        "status_review",
+        "time_review",
+        "binding_review",
+        "visit_index_unavailable",
+        "institution_mismatch",
+        "duplicate_source",
+        "identity_conflict",
+        "target_conflict",
+        "version_or_identity_conflict",
+        "delete_review",
+    )
+)

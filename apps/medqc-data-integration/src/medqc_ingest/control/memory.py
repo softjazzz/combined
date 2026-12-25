@@ -16,7 +16,7 @@ from uuid import UUID, uuid4
 
 from medqc_ingest.config import source_zone
 from medqc_ingest.control.models import ControlError
-from medqc_ingest.control.senior_counts import SENIOR_COUNTS
+from medqc_ingest.control.senior_counts import CONSULT_COUNTS, SENIOR_COUNTS
 from medqc_ingest.diagnosis import COUNTS as DIAG_COUNTS
 from medqc_ingest.supply_versions import ORDER_REVIEWS, REVIEW_COUNTS
 
@@ -174,7 +174,7 @@ def safe_result(value: Mapping[str, Any] | None) -> dict[str, Any]:
     for key, item in result.items():
         if key == "counts":
             if not isinstance(item, dict) or set(item) - {
-                *SENIOR_COUNTS, "rx_items", "rx_pending", "rx_missing_binding", "rx_withdrawn", "rx_excluded",
+                *SENIOR_COUNTS, *CONSULT_COUNTS, "rx_items", "rx_pending", "rx_missing_binding", "rx_withdrawn", "rx_excluded",
                 "fetched",
                 "inserted",
                 "updated",

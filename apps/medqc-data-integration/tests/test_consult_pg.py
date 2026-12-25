@@ -495,3 +495,364 @@ def test_discover_discharge_proof_and_cli_controls(setup, monkeypatch, tmp_path,
     assert exec_payload["approval_ref"] == "SYNC-CONSULT-20261225-01"
     assert exec_payload["counts"] == {"inserted": 1}
     assert read(c, "SELECT document_id FROM cdm.consultation_record") == [("N1",)]
+
+
+def test_daily_followup_consult_config_defaults_and_fail_closed(tmp_path):
+    """验证 daily_dual.clinical_consult 默认关闭向后兼容、非 bool 与缺 visit_index 均 fail-closed。"""
+    from medqc_ingest.control.daily_followup import DailyFiles
+    from medqc_ingest.control.models import ControlError
+
+    base_cfg = {
+        "state_directory": str(tmp_path),
+        "four_documents": True,
+        "discharge_roster": True,
+        "visit_index": {
+            "business_institute": "HOST",
+            "clinical_institute": "SITE",
+            "first_discharge_day": DAY,
+            "target": "isolated",
+            "approval_ref": "PG16-DAILY",
+        },
+    }
+    # 1) 旧配置未包含 clinical_consult 键 -> 严格默认 False，完全向后兼容
+    loaded_default = DailyFiles.load(base_cfg)
+    assert loaded_default.clinical_consult is False
+
+    # 2) 显式 False -> 正常加载
+    assert DailyFiles.load({**base_cfg, "clinical_consult": False}).clinical_consult is False
+
+    # 3) 显式 True + visit_index -> 正常加载且生成 64 位策略摘要
+    loaded_enabled = DailyFiles.load({**base_cfg, "clinical_consult": True})
+    assert loaded_enabled.clinical_consult is True
+    digest = loaded_enabled.consult_policy_digest()
+    assert len(digest) == 64 and digest == loaded_enabled.consult_policy_digest()
+
+    # 4) 非 bool 值 -> fail-closed
+    for bad in ("true", "false", 1, 0, None, {}, []):
+        with pytest.raises(ControlError) as exc:
+            DailyFiles.load({**base_cfg, "clinical_consult": bad})
+        assert exc.value.location == "daily_dual_clinical_consult"
+
+    # 5) 开启 clinical_consult 但缺少 visit_index -> fail-closed
+    no_policy_cfg = {
+        "state_directory": str(tmp_path),
+        "case_bindings": str(tmp_path / "bindings.csv"),
+        "clinical_consult": True,
+    }
+    with pytest.raises(ControlError) as exc:
+        DailyFiles.load(no_policy_cfg)
+    assert exc.value.location == "daily_dual_clinical_consult"
+
+
+def test_daily_followup_consult_end_to_end_pg16(setup, tmp_path):
+    """隔离 PG16 端到端验证每日出院随动：默认不触发、开启后自动补写、保护既有 Cache、幂等重放与失败可观测。"""
+    from datetime import datetime, timedelta, timezone
+    from medqc_ingest.config import PassfilePostgresSettings
+    from medqc_ingest.control.admission import AdmissionService
+    from medqc_ingest.control.daily_followup import (
+        CONSULT_INTERFACE,
+        DailyFiles,
+        DailyFollowups,
+        execute_daily,
+    )
+    from medqc_ingest.control.models import Actor, ControlError
+    from medqc_ingest.control.pipeline import PipelineBinding, PipelineExecutor
+    from medqc_ingest.control.postgres import PostgresJobRepository
+    from medqc_ingest.control.primary_pilot import PilotBinding
+    from medqc_ingest.control.profiles import ProfileCatalog
+    from medqc_ingest.control.runner import JobRunner, UnitFailure
+    from medqc_ingest.control.scheduler import Scheduler
+    from test_clinical_daily_postgres import FixedSource
+
+    (i, c, s), web, _, discharge = setup
+    # 预置控制面库表（复用独立源库挂载 sync_control schema，隔离 62996 集群）
+    for migration in sorted((ROOT / "control_migrations").glob("*.sql")):
+        write(s, migration.read_text(encoding="utf-8"))
+    write(s, "GRANT USAGE ON SCHEMA sync_control TO synthetic_worker")
+    write(s, "GRANT SELECT,INSERT,UPDATE ON ALL TABLES IN SCHEMA sync_control TO synthetic_worker")
+    passfile = tmp_path / "synthetic.pgpass"
+    passfile.write_text(f"127.0.0.1:{s.port}:*:synthetic_worker:synthetic\n", encoding="ascii")
+    passfile.chmod(0o600)
+    control_pg = PassfilePostgresSettings("127.0.0.1", s.port, s.database, "synthetic_worker", passfile)
+    queue = PostgresJobRepository(control_pg)
+    catalog = ProfileCatalog(
+        {
+            "accepted_manual": {
+                "enabled": True,
+                "ready": True,
+                "projection_revision": "discharge-time-v1",
+            }
+        }
+    )
+    now = datetime(2025, 12, 16, 2, 0, tzinfo=timezone.utc)  # 上海 2025-12-16 10:00，覆盖前一日 2025-12-15
+    admission = AdmissionService(catalog, queue, clock=lambda: now)
+
+    # 预置：1 条独立 Cache 已有会诊（必须保留不被覆盖）+ 1 条 Clinical 缺失会诊 + 1 条同正文冲突
+    index(s)
+    cache_existing = row(
+        web,
+        institute_id="HOST",
+        patient_id="001",
+        visit_id="002",
+        documentid="W-KEEP",
+        recordcontent="既有Cache独立会诊记录，不可覆盖。",
+    )
+    send(setup[0], web, [cache_existing])
+    add(s, "N-NEW", "Clinical新增会诊意见：建议加用美托洛尔。")
+    add(s, "N-DUP-CACHE", "既有Cache独立会诊记录，不可覆盖。")
+
+    base_daily_cfg = {
+        "state_directory": str(tmp_path),
+        "four_documents": True,
+        "discharge_roster": True,
+        "visit_index": {
+            "business_institute": "HOST",
+            "clinical_institute": "SITE",
+            "first_discharge_day": DAY,
+            "target": "isolated",
+            "approval_ref": "PG16-AUTO",
+        },
+    }
+    binding = PilotBinding(True, "synthetic-consult", {}, (), s, i, c)
+
+    class _DischargeSource(FixedSource):
+        def query(self, spec, arguments):
+            self.rows = [
+                row(
+                    discharge,
+                    institute_id="HOST",
+                    patient_id="001",
+                    visit_id="002",
+                    document_id="D",
+                    discharge_date=DAY,
+                    record_content="出院",
+                )
+            ]
+            return super().query(spec, arguments)
+
+    cache_binding = PipelineBinding(
+        SimpleNamespace(adapter="synthetic", host="127.0.0.1", port=1, namespace="test", user="synthetic"),
+        i,
+        c,
+        delivery_revision="discharge-time-v1",
+    )
+
+    def make_runner(files_obj):
+        return JobRunner(
+            queue,
+            PipelineExecutor(
+                catalog,
+                {
+                    "accepted_manual": cache_binding,
+                    "daily_dual": files_obj,
+                    "clinical_primary_pilot": binding,
+                },
+                source_factory=lambda _: _DischargeSource([]),
+            ),
+        )
+
+    # 通过控制面发布 web.discharge_record，使 latest_daily_cache_units 具备真实已验证回执
+    actor = Actor("synthetic", frozenset({"run"}))
+    admission.submit(
+        {
+            "profile": "accepted_manual",
+            "interfaces": ["web.discharge_record"],
+            "mode": "replay",
+            "plan_version": 2,
+            "publish": True,
+            "start_date": DAY,
+            "end_date": DAY,
+        },
+        actor,
+        "discharge-day-seed",
+    )
+    seed_job = queue.claim("consult-worker")
+    seed_out = make_runner(DailyFiles.load(base_daily_cfg)).run(seed_job)
+    assert seed_out["status"] == "succeeded", (seed_out, queue.units(seed_job["job_id"]))
+
+    # 1) 默认关闭 clinical_consult=False：tick 后队列中无任何会诊随动任务，CDM 不新增
+    files_off = DailyFiles.load(base_daily_cfg)
+    followups_off = DailyFollowups(Scheduler(queue, admission), queue, files_off)
+    followups_off.tick(now)
+    assert queue.claim("consult-worker") is None
+    assert read(c, "SELECT document_id FROM cdm.consultation_record") == [("W-KEEP",)]
+
+    # 2) 显式开启 clinical_consult=True：tick 自动入队并由 JobRunner 执行补写
+    files_on = DailyFiles.load({**base_daily_cfg, "clinical_consult": True})
+    followups_on = DailyFollowups(Scheduler(queue, admission), queue, files_on)
+    followups_on.tick(now + timedelta(minutes=2))
+    consult_job = queue.claim("consult-worker")
+    assert consult_job is not None
+    assert consult_job["request"]["interfaces"] == [CONSULT_INTERFACE]
+    outcome = make_runner(files_on).run(consult_job)
+    assert outcome["status"] == "succeeded", outcome
+    unit_res = queue.units(consult_job["job_id"])[0]["result"]
+    assert unit_res["counts"] == {"consult_inserted": 1, "consult_target_conflict": 1}
+    assert read(c, "SELECT document_id,record_content FROM cdm.consultation_record ORDER BY 1") == [
+        ("N-NEW", "Clinical新增会诊意见：建议加用美托洛尔。"),
+        ("W-KEEP", "既有Cache独立会诊记录，不可覆盖。"),
+    ]
+
+    # 3) guard_cache 仍保护已落库 Clinical 行不被晚到 Cache 覆写
+    late_cache = row(
+        web,
+        institute_id="HOST",
+        patient_id="001",
+        visit_id="002",
+        documentid="N-NEW",
+        recordcontent="晚到Cache企图覆盖",
+    )
+    with pytest.raises(IngestError, match="consult_clinical_owner"):
+        send(setup[0], web, [late_cache])
+
+    # 4) 次日重扫：幂等 unchanged，零重复写入
+    followups_on.tick(now + timedelta(days=1))
+    replay_job = queue.claim("consult-worker")
+    assert replay_job is not None
+    assert make_runner(files_on).run(replay_job)["status"] == "succeeded"
+    replay_res = queue.units(replay_job["job_id"])[0]["result"]
+    assert replay_res["counts"] == {"consult_unchanged": 1, "consult_target_conflict": 1}
+    assert read(c, "SELECT count(*) FROM cdm.consultation_record") == [(2,)]
+
+    # 5) 异常可观测性：执行前开关被关闭 -> ControlError(consult_policy_changed)；底层异常 -> UnitFailure 不吞错
+    with pytest.raises(ControlError) as cfg_err:
+        execute_daily(replay_job, files_off, binding)
+    assert cfg_err.value.location == "consult_policy_changed"
+
+    bad_binding = PilotBinding(True, "synthetic-consult", {}, (), replace(s, database="clinical_data"), i, c)
+    with pytest.raises(UnitFailure) as fail_err:
+        execute_daily(replay_job, files_on, bad_binding)
+    assert fail_err.value.location == "consult_isolated_only"
+
+
+def test_cli_date_range_preview_execute_replay_and_midway_failure(setup, monkeypatch, tmp_path, capsys):
+    """验证 CLI --day-from/--day-to 参数守卫、全区间预演零写入、中途缺证明清晰报错及补齐后幂等重跑。"""
+    from medqc_ingest.control.pipeline import explicit_window
+    from medqc_ingest.delivery import VersionedPublishService
+    from medqc_ingest.domain import RunMode
+    from medqc_ingest.repositories.postgres import PostgresCdmRepository, PostgresIngestRepository
+    from medqc_ingest.service import ExtractService
+    from test_phase1_postgres import Source
+
+    (i, c, s), _, _, discharge = setup
+
+    def seed_day(day_str, pid, vid, doc_id, body):
+        item = row(
+            discharge,
+            institute_id="HOST",
+            patient_id=pid,
+            visit_id=vid,
+            document_id=f"DIS-{day_str}",
+            discharge_date=day_str,
+            record_content=f"出院-{day_str}",
+        )
+        send(setup[0], discharge, [item], day=day_str)
+        write(s, "INSERT INTO cache.clinical_patient_visit_cache_data VALUES(%s,%s,%s)", ("SITE", pid, vid))
+        write(
+            s,
+            """INSERT INTO public.consultation_record VALUES
+            ('SITE',%s,%s,%s,'I',%s,'2025-12-14 21:00+00','甲','01',
+             '2025-12-14 20:00+00','2025-12-14 21:00+00','0',NULL,NULL)""",
+            (pid, vid, doc_id, body),
+        )
+
+    # 2025-12-15 已由 setup 准备出院证明，补齐对应患者索引与会诊；再补 12-16 与 12-18（故意留空 12-17）
+    index(s)
+    add(s, "N-15", "12月15日会诊正文。")
+    seed_day("2025-12-16", "002", "016", "N-16", "12月16日会诊正文。")
+    seed_day("2025-12-18", "004", "018", "N-18", "12月18日会诊正文。")
+
+    fake_runtime = SimpleNamespace(
+        load_bindings=lambda: {
+            "clinical_primary_pilot": SimpleNamespace(enabled=True, ingest=i, cdm=c, source=s),
+            "daily_dual": SimpleNamespace(visit_index=POLICY),
+        }
+    )
+    monkeypatch.setattr(cc.ControlRuntime, "load", lambda path, role="worker": fake_runtime)
+    cfg = tmp_path / "worker.json"
+    cfg.write_text("{}", encoding="utf-8")
+    proof_dummy = tmp_path / "proof.json"
+    proof_dummy.write_text("{}", encoding="utf-8")
+
+    # 1) 参数守卫反例
+    bad_cases = [
+        (["--worker-config", str(cfg), "--enable", "--preview"], "consult_day_required"),
+        (["--worker-config", str(cfg), "--day", DAY, "--day-from", DAY, "--day-to", DAY, "--enable"], "consult_day_mode_conflict"),
+        (["--worker-config", str(cfg), "--day-from", DAY, "--enable"], "consult_day_range_pair_required"),
+        (["--worker-config", str(cfg), "--day-to", DAY, "--enable"], "consult_day_range_pair_required"),
+        (["--worker-config", str(cfg), "--day-from", DAY, "--day-to", "2025-12-16", "--proof-file", str(proof_dummy), "--enable"], "consult_range_proof_file_forbidden"),
+        (["--worker-config", str(cfg), "--day-from", "2025-12-16", "--day-to", DAY, "--enable"], "consult_day_range_order"),
+        (["--worker-config", str(cfg), "--day-from", "2025-01-01", "--day-to", "2025-04-02", "--enable"], "consult_day_range_limit"),
+        (["--worker-config", str(cfg), "--day-from", "2099-01-01", "--day-to", "2099-01-02", "--enable"], "consult_future_day_forbidden"),
+        (["--worker-config", str(cfg), "--day-from", DAY, "--day-to", "2025-12-16", "--preview"], "consult_disabled"),
+        (["--worker-config", str(cfg), "--day-from", DAY, "--day-to", "2025-12-16", "--enable", "--execute"], "consult_approval_ref"),
+    ]
+    for argv, expected_err in bad_cases:
+        assert cc.main(argv) == 1
+        assert json.loads(capsys.readouterr().out)["error"] == expected_err
+
+    # 无效 ISO 日期被 argparse 拦截
+    with pytest.raises(SystemExit):
+        cc.build_parser().parse_args(["--worker-config", str(cfg), "--day-from", "2025-02-30", "--day-to", "2025-03-01"])
+
+    # 2) 区间 --preview：2025-12-15..2025-12-16 全程零写入，输出每日 + 汇总计数
+    out_preview = tmp_path / "range-preview.json"
+    assert root_cli.main([
+        "clinical-consult",
+        "--worker-config", str(cfg),
+        "--day-from", "2025-12-15",
+        "--day-to", "2025-12-16",
+        "--enable",
+        "--preview",
+        "--output", str(out_preview),
+    ]) == 0
+    prev = json.loads(capsys.readouterr().out)
+    assert prev["mode"] == "preview"
+    assert prev["completed_days"] == ["2025-12-15", "2025-12-16"]
+    assert prev["failed_day"] is None and prev["pending_days"] == []
+    assert prev["counts"] == {"would_insert": 2}
+    assert [d["day"] for d in prev["daily"]] == ["2025-12-15", "2025-12-16"]
+    assert json.loads(out_preview.read_text(encoding="utf-8")) == prev
+    assert read(c, "SELECT count(*) FROM cdm.consultation_record") == [(0,)]
+    assert read(c, "SELECT count(*) FROM sync_material.daily_dual_binding") == [(0,)]
+
+    # 3) 中途单日失败（2025-12-17 缺少出院证明）：返回 1，精确报告已完成/失败/未执行清单
+    out_fail = tmp_path / "range-fail.json"
+    assert cc.main([
+        "--worker-config", str(cfg),
+        "--day-from", "2025-12-15",
+        "--day-to", "2025-12-18",
+        "--enable",
+        "--execute",
+        "--approval-ref", "SYNC-RANGE-01",
+        "--output", str(out_fail),
+    ]) == 1
+    failed = json.loads(capsys.readouterr().out)
+    assert failed["error"] == "consult_discharge_proof_missing"
+    assert failed["failed_day"] == "2025-12-17"
+    assert failed["completed_days"] == ["2025-12-15", "2025-12-16"]
+    assert failed["pending_days"] == ["2025-12-18"]
+    assert failed["counts"] == {"inserted": 2}
+    assert json.loads(out_fail.read_text(encoding="utf-8")) == failed
+    assert read(c, "SELECT document_id FROM cdm.consultation_record ORDER BY 1") == [("N-15",), ("N-16",)]
+
+    # 4) 补齐 2025-12-17 后重跑全区间：已落库两日幂等 unchanged，缺失两日 inserted
+    seed_day("2025-12-17", "003", "017", "N-17", "12月17日会诊正文。")
+    assert cc.main([
+        "--worker-config", str(cfg),
+        "--day-from", "2025-12-15",
+        "--day-to", "2025-12-18",
+        "--enable",
+        "--execute",
+        "--approval-ref", "SYNC-RANGE-02",
+    ]) == 0
+    done = json.loads(capsys.readouterr().out)
+    assert done["completed_days"] == ["2025-12-15", "2025-12-16", "2025-12-17", "2025-12-18"]
+    assert done["failed_day"] is None and done["pending_days"] == []
+    assert done["counts"] == {"unchanged": 2, "inserted": 2}
+    assert read(c, "SELECT document_id FROM cdm.consultation_record ORDER BY 1") == [
+        ("N-15",),
+        ("N-16",),
+        ("N-17",),
+        ("N-18",),
+    ]

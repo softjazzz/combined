@@ -8,7 +8,7 @@ from typing import Any, Protocol
 
 from medqc_ingest.control.error_policy import classify
 from medqc_ingest.control.models import ControlError, SourceLimited
-from medqc_ingest.control.senior_counts import SENIOR_COUNTS
+from medqc_ingest.control.senior_counts import CONSULT_COUNTS, SENIOR_COUNTS
 from medqc_ingest.diagnosis import COUNTS as DIAG_COUNTS
 from medqc_ingest.supply_versions import ORDER_REVIEWS, REVIEW_COUNTS
 
@@ -79,7 +79,7 @@ _CODE = re.compile(r"[A-Za-z0-9_.:/-]{1,128}")
 
 UNIT_COUNTS = frozenset(
     {
-        *SENIOR_COUNTS, "rx_items", "rx_pending", "rx_missing_binding", "rx_withdrawn", "rx_excluded",
+        *SENIOR_COUNTS, *CONSULT_COUNTS, "rx_items", "rx_pending", "rx_missing_binding", "rx_withdrawn", "rx_excluded",
         "fetched",
         "inserted",
         "updated",
