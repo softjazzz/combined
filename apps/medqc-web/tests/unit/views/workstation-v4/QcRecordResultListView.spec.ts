@@ -855,7 +855,7 @@ describe('QcRecordResultListView', () => {
     wrapper.unmount()
   })
 
-  it('演示账号隐藏资料待核实与未全部完成指标卡，并向列表摘要传递 confirmedOnly 口径', async () => {
+  it('功能演示质控账号显示完整指标卡与七状态，纯医生仍仅见确定问题且隐藏待核实/未全部完成卡', async () => {
     authState.user = {
       id: 'demo-qc-user',
       email: 'demo@example.com',
@@ -869,20 +869,43 @@ describe('QcRecordResultListView', () => {
     })
     mockWorkstationResponse(payload)
 
-    const wrapper = mountView('inpatient')
+    const demoWrapper = mountView('inpatient')
     await flushPromises()
 
     expect(
-      wrapper
+      demoWrapper
+        .findAll('.review-workbench-metrics > div > span:first-child')
+        .map((item) => item.text()),
+    ).toEqual(['纳入病历', '已完成质控', '未全部完成', '确定问题', '数据不足'])
+    expect(demoWrapper.find('.review-metric--dataGap').exists()).toBe(true)
+    expect(demoWrapper.find('.review-metric--failed').exists()).toBe(true)
+    expect(demoWrapper.text()).toContain('确定问题 2 · 数据不足 1 · 需人工复核 3')
+    demoWrapper.unmount()
+
+    // 纯医生账号（非管理/质控角色）仍严格保持仅见确定问题，隐藏资料待核实与未全部完成指标卡
+    authState.user = {
+      id: 'real-doctor-user',
+      email: 'doctor@hospital.local',
+      is_demo_account: false,
+      roles: ['doctor'],
+    }
+    mockWorkstationResponse(payload)
+
+    const doctorWrapper = mountView('inpatient')
+    await flushPromises()
+
+    expect(
+      doctorWrapper
         .findAll('.review-workbench-metrics > div > span:first-child')
         .map((item) => item.text()),
     ).toEqual(['纳入病历', '已完成质控', '确定问题'])
-    expect(wrapper.find('.review-metric--dataGap').exists()).toBe(false)
-    expect(wrapper.find('.review-metric--failed').exists()).toBe(false)
-    expect(wrapper.text()).toContain('有 2 项确定问题')
-    expect(wrapper.text()).not.toContain('待核实 1')
-    expect(wrapper.text()).not.toContain('待判断 3')
-    expect(wrapper.text()).not.toContain('资料同步待核实')
+    expect(doctorWrapper.find('.review-metric--dataGap').exists()).toBe(false)
+    expect(doctorWrapper.find('.review-metric--failed').exists()).toBe(false)
+    expect(doctorWrapper.text()).toContain('有 2 项确定问题')
+    expect(doctorWrapper.text()).not.toContain('待核实 1')
+    expect(doctorWrapper.text()).not.toContain('待判断 3')
+    expect(doctorWrapper.text()).not.toContain('资料同步待核实')
+    doctorWrapper.unmount()
   })
 
   it('打开完整质控结果时转发 admissionTime 和 dischargeTime 到抽屉焦点', async () => {
