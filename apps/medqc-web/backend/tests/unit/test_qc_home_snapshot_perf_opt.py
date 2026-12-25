@@ -1132,3 +1132,59 @@ def test_sqlite_cdm_watermark_detects_same_length_chinese_department_rename(
         _clear_all_caches()
         env["biz_engine"].dispose()
         env["cdm_engine"].dispose()
+
+
+def test_ordinary_receipt_watermark_casts_pg_uuid_and_bigint_and_scopes_epoch():
+    """PG16 回归：sync_delivery.receipt/contract 中 source_epoch(uuid) 与 activation/generation(bigint)
+    必须显式 CAST(... AS TEXT) 后再 COALESCE，且有效 UUID epoch 走 (source_epoch, interface_name) 索引过滤。"""
+    executed: list[tuple[str, Any]] = []
+
+    class _FakeResult:
+        def __init__(self, row):
+            self._row = row
+
+        def first(self):
+            return self._row
+
+    class _FakeConn:
+        def execute(self, stmt, params=None):
+            sql = str(stmt)
+            executed.append((sql, params))
+            if "FROM sync_delivery.receipt" in sql:
+                return _FakeResult((120, 999999, 12345))
+            return _FakeResult((2, 888888, 6789))
+
+    epoch = "7cecd40f-047d-4458-b964-8741d0ea7399"
+    wm = snap_store._read_ordinary_receipt_watermark(
+        _FakeConn(),
+        dialect_name="postgresql",
+        source_epoch=epoch,
+    )
+    assert wm == (("120", "999999", "12345"), ("2", "888888", "6789"))
+    assert len(executed) == 2
+
+    receipt_sql, receipt_params = executed[0]
+    contract_sql, contract_params = executed[1]
+    for sql in (receipt_sql, contract_sql):
+        assert "COALESCE(source_epoch, '')" not in sql
+        assert "COALESCE(activation, '')" not in sql
+        assert "COALESCE(CAST(source_epoch AS TEXT), '')" in sql
+        assert "COALESCE(CAST(activation AS TEXT), '')" in sql
+    assert "COALESCE(CAST(generation AS TEXT), '')" in receipt_sql
+    assert "source_epoch = CAST(:epoch AS uuid)" in receipt_sql
+    assert receipt_params == {"epoch": epoch}
+    assert contract_params is None
+
+    # Non-UUID epoch safely falls back to interface-only filter without raising
+    executed.clear()
+    wm_fallback = snap_store._read_ordinary_receipt_watermark(
+        _FakeConn(),
+        dialect_name="postgresql",
+        source_epoch="not-a-uuid",
+    )
+    assert wm_fallback == (("120", "999999", "12345"), ("2", "888888", "6789"))
+    assert "CAST(:epoch AS uuid)" not in executed[0][0]
+    assert executed[0][1] is None
+
+    # Non-PG dialects stay fail-closed
+    assert snap_store._read_ordinary_receipt_watermark(_FakeConn(), dialect_name="sqlite") is None
