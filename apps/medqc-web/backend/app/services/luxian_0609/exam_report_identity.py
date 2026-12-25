@@ -7,7 +7,11 @@ import re
 from typing import Any, Mapping, Sequence
 import unicodedata
 
-from .positive_evidence_admission import document_content_integrity_issue, document_validity_issue
+from .positive_evidence_admission import (
+    _EXPLICIT_NOT_INVALID_STATUS_EXACT,
+    document_content_integrity_issue,
+    document_validity_issue,
+)
 
 
 IMAGING_PATTERN = re.compile(r"(?<![A-Za-z])(?:CTA?|MR[IA]?)(?![A-Za-z])|计算机断层|磁共振|核磁", re.I)
@@ -140,8 +144,12 @@ def report_status_blocks_release(row: Mapping[str, Any], *, imaging_report: bool
         and not is_formal_audited_report_status(row, key=key, state=state)
         for key in DOCUMENT_STATUS_FIELDS
         if not (key == "document_status" and report_with_time)
-        if not (not_void_formal_report and key in {"report_status", "exam_result_status", "document_status", "record_status"})
         if (state := clean(row.get(key)).lower())
+        if not (
+            not_void_formal_report
+            and state in _EXPLICIT_NOT_INVALID_STATUS_EXACT
+            and key in {"report_status", "exam_result_status", "document_status", "record_status"}
+        )
     )
 
 

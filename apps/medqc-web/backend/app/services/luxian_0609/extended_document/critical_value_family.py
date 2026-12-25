@@ -502,13 +502,6 @@ async def _resolve_course_and_crisis_records(
                                 is_first_disposition=instant == first and flag not in {"false", "0", "否", "no"},
                             )))
                             explicitly_bound_keys.add(bound)
-                if not (first or actual) and body:
-                    body_action = _extract_body_disposition_action(
-                        body=body, stamp=stamp, reported=reported, event_key=bound,
-                    )
-                    if body_action is not None:
-                        actions.append((ref, body_action))
-                        explicitly_bound_keys.add(bound)
                 if stamp is not None and effective_disposition_elapsed_seconds(stamp, reported) is not None:
                     detail["report_time"] = reported.isoformat(sep=" ")
                     written_times[bound] = min(written_times.get(bound, stamp), stamp)
@@ -581,16 +574,17 @@ async def _resolve_course_and_crisis_records(
             written_times[decision.event_key] = min(
                 written_times.get(decision.event_key, doc.stamp), doc.stamp
             )
-            heading = _COURSE_HEADING.match(doc.raw_body)
-            doc_body = doc.raw_body[heading.end() :].strip() if heading else doc.raw_body
-            body_action = _extract_body_disposition_action(
-                body=doc_body,
-                stamp=doc.stamp,
-                reported=decision.report_time,
-                event_key=decision.event_key,
-            )
-            if body_action is not None:
-                actions.append((doc.ref, body_action))
+            if doc.source_key != "crisis_value_record":
+                heading = _COURSE_HEADING.match(doc.raw_body)
+                doc_body = doc.raw_body[heading.end() :].strip() if heading else doc.raw_body
+                body_action = _extract_body_disposition_action(
+                    body=doc_body,
+                    stamp=doc.stamp,
+                    reported=decision.report_time,
+                    event_key=decision.event_key,
+                )
+                if body_action is not None:
+                    actions.append((doc.ref, body_action))
             existing = records.get(doc.ref)
             detail = (
                 dict(existing[2])
