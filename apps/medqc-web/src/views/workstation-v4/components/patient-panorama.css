@@ -422,7 +422,7 @@
 
 .pp-hero__metric-unit {
   margin-left: 3px;
-  color: rgba(255, 255, 255, 0.76);
+  color: var(--mq-text-tertiary);
   font-family: var(--mq-font-family);
   font-size: 12px;
   font-weight: 400;
