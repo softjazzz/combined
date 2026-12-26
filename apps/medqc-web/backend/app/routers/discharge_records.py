@@ -1,6 +1,7 @@
 """会话内标准出院记录。各入口均先核验病例，自检和审核重取材料且不重跑模型。"""
 from datetime import date, datetime
 from hmac import compare_digest
+import logging
 import re
 from typing import Annotated, Any, Literal
 
@@ -53,6 +54,7 @@ from ..services.medical_records.detail_service import inspect_institute_scope
 from ..services.qc_workspace.result_role_projection import is_restricted_demo_account
 from .patient_panorama import _resolve_authorized_tri_key
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/discharge-records", tags=["出院记录起草"])
 Coordinate = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
 
@@ -293,7 +295,8 @@ def _available_styles_for_department(department: str | None) -> dict:
             },
             "options": items,
         }
-    except Exception:
+    except Exception as exc:
+        logger.warning("discharge_record_material_read_failed error_type=%s", type(exc).__name__)
         return {
             "active": {
                 "profile_key": "builtin",
@@ -448,7 +451,8 @@ def _read(request, user, payload):
         return material, prepare(material), can_review
     except HTTPException:
         raise
-    except Exception:
+    except Exception as exc:
+        logger.warning("discharge_record_material_read_failed error_type=%s", type(exc).__name__)
         raise HTTPException(503, "当前病历材料读取失败，请稍后重试") from None
 
 

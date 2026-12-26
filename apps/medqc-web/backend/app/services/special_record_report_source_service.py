@@ -1,18 +1,24 @@
 """特殊病历来源：限定结构化字段、显式院方码、机构配置 CAS。"""
 
 import json
+import logging
 import re
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
 from sqlalchemy import MetaData, Table, inspect, select, text, tuple_
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, ProgrammingError
 
 from ..database import clinical_connection
 from ..database.connection import SessionLocal
 from .clinical_read import clinical_read_schema
 from .defect_rectification_service import RectificationError, _person
 from .report_institute_scope import authorized_institute
+
+logger = logging.getLogger(__name__)
+_INITIAL_SESSION_LOCAL = SessionLocal
+_SKIPPABLE_SOURCE_PGCODES = frozenset({"42501", "42P01"})
 
 _SHORT_TZ_OFFSET_RE = re.compile(r"([+-]\d{2})$")
 _COMPACT_TZ_OFFSET_RE = re.compile(r"([+-]\d{2})(\d{2})$")
@@ -137,6 +143,22 @@ def authorize(session, actor_id, institute_id):
     return institute_id
 
 
+def authorize_for_snapshot(actor_id, institute_id, *, session_factory=None):
+    """快照路径前置只读鉴权：按持久账号角色与机构范围核验，防止命中热快照越权。"""
+    from ..database import connection as db_connection
+
+    if session_factory is not None:
+        factory = session_factory
+    elif SessionLocal is not _INITIAL_SESSION_LOCAL:
+        factory = SessionLocal
+    else:
+        factory = getattr(db_connection, "SessionLocal", None) or SessionLocal
+    if factory is None:
+        raise RuntimeError("账号范围来源暂不可用")
+    with factory() as session:
+        return authorize(session, actor_id, institute_id)
+
+
 def _sync_config_registry_table(session) -> str:
     """按 single/split schema 模式解析配置注册表名，移除硬编码 qc.sync_config_registry。"""
     from ..database import connection as db_connection
@@ -248,10 +270,17 @@ def write_config(actor_id, institute_id, *, version_seq, config, session_factory
         raise SpecialReportConflict("类型配置并发冲突") from exc
 
 
+def _programming_error_pgcode(exc: ProgrammingError) -> str | None:
+    orig = getattr(exc, "orig", None)
+    code = getattr(orig, "pgcode", None) or getattr(exc, "pgcode", None)
+    return str(code).strip() if code else None
+
+
 def _load_sources_from_bind(executor, bind, identities, *, schema):
     inspector = inspect(bind)
     result = {identity: {name: None for name in SOURCES} for identity in identities}
     ordered = sorted(identities)
+    begin_nested = getattr(executor, "begin_nested", None)
     for name, allowed in SOURCES.items():
         if not inspector.has_table(name, schema=schema):
             continue
@@ -261,30 +290,46 @@ def _load_sources_from_bind(executor, bind, identities, *, schema):
         selected = [field for field in allowed if field in columns]
         if not selected:
             continue
-        table = Table(name, MetaData(), schema=schema, autoload_with=bind)
-        for identity in identities:
-            result[identity][name] = []
-        total = 0
-        for start in range(0, len(ordered), 500):
-            rows = (
-                executor.execute(
-                    select(*(table.c[field] for field in (*COORDINATES, *selected)))
-                    .where(
-                        tuple_(*(table.c[field] for field in COORDINATES)).in_(
-                            ordered[start : start + 500]
+        try:
+            table = Table(name, MetaData(), schema=schema, autoload_with=bind)
+            ctx = begin_nested() if callable(begin_nested) else nullcontext()
+            with ctx:
+                collected = {identity: [] for identity in identities}
+                total = 0
+                for start in range(0, len(ordered), 500):
+                    rows = (
+                        executor.execute(
+                            select(*(table.c[field] for field in (*COORDINATES, *selected)))
+                            .where(
+                                tuple_(*(table.c[field] for field in COORDINATES)).in_(
+                                    ordered[start : start + 500]
+                                )
+                            )
+                            .limit(50001 - total)
                         )
+                        .mappings()
+                        .all()
                     )
-                    .limit(50001 - total)
+                    total += len(rows)
+                    if total > 50000:
+                        raise SpecialReportInvalid("特殊病历来源明细超过上限")
+                    for row in rows:
+                        identity = tuple(str(row[field]).strip() for field in COORDINATES)
+                        collected[identity].append(dict(row))
+                for identity, table_rows in collected.items():
+                    result[identity][name] = table_rows
+        except ProgrammingError as exc:
+            pgcode = _programming_error_pgcode(exc)
+            if pgcode in _SKIPPABLE_SOURCE_PGCODES:
+                logger.info(
+                    "special_report_source_table_skipped table=%s pgcode=%s",
+                    name,
+                    pgcode,
                 )
-                .mappings()
-                .all()
-            )
-            total += len(rows)
-            if total > 50000:
-                raise SpecialReportInvalid("特殊病历来源明细超过上限")
-            for row in rows:
-                identity = tuple(str(row[field]).strip() for field in COORDINATES)
-                result[identity][name].append(dict(row))
+                for identity in identities:
+                    result[identity][name] = None
+                continue
+            raise
     return result
 
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 import re
@@ -11,10 +11,12 @@ from typing import Any
 
 from fastapi import HTTPException
 from sqlalchemy import bindparam, column, inspect, select, table, text
+from sqlalchemy.exc import ProgrammingError
 
 from .. import case_material_snapshot as material
 from .. import primary_material_projection as primary
 from ..bundles import assembly
+from ..clinical_read import filter_pg_readable_columns, is_pg_privilege_or_missing_error
 from ..clinical_source_contract import KEYS
 from ..validation_material_source import (
     capture_validation_material,
@@ -242,7 +244,7 @@ def _check_keys(columns):
         raise PermissionError
 
 
-def _read_live(conn, inspector, schema, name, case, for_model=False):
+def _read_live(conn, inspector, schema, name, case, for_model=False, *, optional=False):
     # 仅模型出站和院外导出的身份门禁需要直接标识。普通准备和展示不读取这些字段。
     if not inspector.has_table(name, schema=schema):
         return None
@@ -250,16 +252,39 @@ def _read_live(conn, inspector, schema, name, case, for_model=False):
     _check_keys(columns)
     extra_keys = _IDENTIFIERS if for_model and name in (_REG, _ADM, _DIS) else ()
     selected = [key for key in (*KEYS, *_FIELDS[name], *extra_keys) if key in columns]
+    filter_probe_cols = [
+        *selected,
+        *(
+            col
+            for col in ("document_id", "document_status", "documentstatus", "is_deleted")
+            if col in columns and col not in selected
+        ),
+    ]
+    readable_set = set(filter_pg_readable_columns(conn, schema, name, filter_probe_cols))
+    selected = [key for key in selected if key in readable_set]
+    if not set(KEYS).issubset(selected):
+        if optional:
+            return []
+        raise PermissionError
     source = table(name, *(column(key) for key in selected), schema=schema)
     query = select(source).where(*(source.c[key] == bindparam(key) for key in KEYS))
     extra, params = material_document_sql_filter(
         source_schema=schema,
         source_table=name,
-        source_columns=columns,
+        source_columns=readable_set,
         **case,
     )
     if extra:
         query = query.where(text("TRUE" + extra))
+    if optional:
+        try:
+            nested = conn.begin_nested() if hasattr(conn, "begin_nested") else nullcontext()
+            with nested:
+                return conn.execute(query, {**case, **params}).mappings().all()
+        except ProgrammingError as exc:
+            if is_pg_privilege_or_missing_error(exc):
+                return []
+            raise
     return conn.execute(query, {**case, **params}).mappings().all()
 
 
@@ -306,11 +331,16 @@ def _read(
                     material.validate_table_identity(name, KEYS, identity, rows)
                 tables[name] = rows
             for name in optional:
-                rows = (
-                    _read_optional_frozen(schema, name, identity)
-                    if conn is None
-                    else _read_live(conn, inspector, schema, name, case, False)
-                )
+                if conn is None:
+                    rows = _read_optional_frozen(schema, name, identity)
+                else:
+                    try:
+                        rows = _read_live(conn, inspector, schema, name, case, False, optional=True)
+                    except ProgrammingError as exc:
+                        if is_pg_privilege_or_missing_error(exc):
+                            rows = []
+                        else:
+                            raise
                 if rows is not None:
                     material.validate_table_identity(name, KEYS, identity, rows)
                 tables[name] = rows

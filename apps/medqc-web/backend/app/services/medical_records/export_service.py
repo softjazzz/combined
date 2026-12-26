@@ -6,10 +6,17 @@ from typing import Any, Callable
 
 from fastapi import HTTPException
 from sqlalchemy import MetaData, func, select, text
+from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.orm import Session
 
 from ...core.clinical_defaults import get_clinical_defaults
-from ..clinical_read import clinical_query, clinical_read_table, clinical_table_sql, is_synced_clinical_table
+from ..clinical_read import (
+    clinical_query,
+    clinical_read_table,
+    clinical_table_sql,
+    is_pg_privilege_or_missing_error,
+    is_synced_clinical_table,
+)
 from ...database.connection import Base, engine
 from ...database.models.cdm import MedicalRecordFrontpage, Diagnosis, MrSurgery, MrCost
 from .errors import MedicalRecordsNotFoundError
@@ -318,47 +325,64 @@ def get_frontpage_sheet(
 
     with session_factory() as session:
         identity = {"patient_id": patient_id, "visit_id": visit_id}
+        fp = None
+        mr_unavailable = False
         if institute_id is not None:
             identity["institute_id"] = institute_id
-            fp = clinical_query(session, MedicalRecordFrontpage).filter_by(
-                **identity
-            ).first()
-            if not fp:
+            try:
+                fp = clinical_query(session, MedicalRecordFrontpage).filter_by(
+                    **identity
+                ).first()
+            except ProgrammingError as exc:
+                if not is_pg_privilege_or_missing_error(exc):
+                    raise
+                session.rollback()
+                mr_unavailable = True
+            if not mr_unavailable and not fp:
                 raise MedicalRecordsNotFoundError("未找到病案首页数据")
         else:
-            fp_rows = clinical_query(session, MedicalRecordFrontpage).filter_by(
-                **identity
-            ).limit(2).all()
-            if not fp_rows:
-                raise MedicalRecordsNotFoundError("未找到病案首页数据")
-            matched_institutes = {
-                str(getattr(row, "institute_id", None) or "").strip()
-                for row in fp_rows
-            }
-            visit_institutes = {
-                str(inst or "").strip()
-                for (inst,) in clinical_query(
-                    session, MedicalRecordFrontpage.institute_id
-                ).filter(
-                    MedicalRecordFrontpage.visit_id == visit_id
-                ).distinct().limit(2).all()
-            }
-            if len(matched_institutes) > 1 or len(visit_institutes) > 1:
-                raise HTTPException(
-                    status_code=409,
-                    detail="同一就诊号存在多院区冲突，请指定 institute_id",
-                )
-            fp = fp_rows[0]
-            resolved_institute = getattr(fp, "institute_id", None)
-            if resolved_institute is not None and str(resolved_institute).strip():
-                institute_id = str(resolved_institute)
-                identity["institute_id"] = institute_id
+            fp_rows = []
+            try:
+                fp_rows = clinical_query(session, MedicalRecordFrontpage).filter_by(
+                    **identity
+                ).limit(2).all()
+            except ProgrammingError as exc:
+                if not is_pg_privilege_or_missing_error(exc):
+                    raise
+                session.rollback()
+                mr_unavailable = True
+            if not mr_unavailable:
+                if not fp_rows:
+                    raise MedicalRecordsNotFoundError("未找到病案首页数据")
+                matched_institutes = {
+                    str(getattr(row, "institute_id", None) or "").strip()
+                    for row in fp_rows
+                }
+                visit_institutes = {
+                    str(inst or "").strip()
+                    for (inst,) in clinical_query(
+                        session, MedicalRecordFrontpage.institute_id
+                    ).filter(
+                        MedicalRecordFrontpage.visit_id == visit_id
+                    ).distinct().limit(2).all()
+                }
+                if len(matched_institutes) > 1 or len(visit_institutes) > 1:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="同一就诊号存在多院区冲突，请指定 institute_id",
+                    )
+                fp = fp_rows[0]
+                resolved_institute = getattr(fp, "institute_id", None)
+                if resolved_institute is not None and str(resolved_institute).strip():
+                    institute_id = str(resolved_institute)
+                    identity["institute_id"] = institute_id
 
         basic = {}
-        for col in MedicalRecordFrontpage.__table__.columns:
-            basic[col.name] = _sheet_basic_value(fp, col.name)
-        if not str(basic.get("institute_county_desc") or "").strip():
-            basic["institute_county_desc"] = get_clinical_defaults().hospital_name
+        if fp is not None:
+            for col in MedicalRecordFrontpage.__table__.columns:
+                basic[col.name] = _sheet_basic_value(fp, col.name)
+            if not str(basic.get("institute_county_desc") or "").strip():
+                basic["institute_county_desc"] = get_clinical_defaults().hospital_name
 
         diag_rows = clinical_query(session, Diagnosis).filter_by(
             **identity
@@ -371,20 +395,26 @@ def get_frontpage_sheet(
                 diagnoses.append(item)
 
         if not diagnoses and not independent:
-            mr_diag_rows = session.execute(
-                text(
-                    f"SELECT * FROM {clinical_table_sql('mr_diagnosis')} "
-                    "WHERE patient_id = :patient_id AND visit_id = :visit_id "
-                    + ("AND institute_id = :institute_id " if institute_id is not None else "") +
-                    "AND diagnosis_type LIKE '%出院诊断%' "
-                    "ORDER BY CASE WHEN diagnosis_main = '是' THEN 0 ELSE 1 END, "
-                    "CASE "
-                    "WHEN regexp_replace(COALESCE(diagnosis_no, ''), '^.*\\|\\|', '') ~ '^[0-9]+$' "
-                    "THEN regexp_replace(COALESCE(diagnosis_no, ''), '^.*\\|\\|', '')::int "
-                    "ELSE 999 END, diagnosis_id"
-                ),
-                identity,
-            ).mappings().all()
+            try:
+                mr_diag_rows = session.execute(
+                    text(
+                        f"SELECT * FROM {clinical_table_sql('mr_diagnosis')} "
+                        "WHERE patient_id = :patient_id AND visit_id = :visit_id "
+                        + ("AND institute_id = :institute_id " if institute_id is not None else "") +
+                        "AND diagnosis_type LIKE '%出院诊断%' "
+                        "ORDER BY CASE WHEN diagnosis_main = '是' THEN 0 ELSE 1 END, "
+                        "CASE "
+                        "WHEN regexp_replace(COALESCE(diagnosis_no, ''), '^.*\\|\\|', '') ~ '^[0-9]+$' "
+                        "THEN regexp_replace(COALESCE(diagnosis_no, ''), '^.*\\|\\|', '')::int "
+                        "ELSE 999 END, diagnosis_id"
+                    ),
+                    identity,
+                ).mappings().all()
+            except ProgrammingError as exc:
+                if not is_pg_privilege_or_missing_error(exc):
+                    raise
+                session.rollback()
+                mr_diag_rows = []
             main_diag_seen = False
             for row in mr_diag_rows:
                 item, main_diag_seen = _build_sheet_diagnosis_item(dict(row), main_diag_seen=main_diag_seen)
@@ -393,21 +423,27 @@ def get_frontpage_sheet(
                     diagnoses.append(item)
 
         if not diagnoses and not independent:
-            record_diag_rows = session.execute(
-                text(
-                    f"SELECT * FROM {clinical_table_sql('discharge_record_diagnosis')} "
-                    "WHERE patient_id = :patient_id AND visit_id = :visit_id "
-                    + ("AND institute_id = :institute_id " if institute_id is not None else "") +
-                    "AND diagnosis_type LIKE '%出院诊断%' "
-                    "AND COALESCE(is_deleted, '0') <> '1' "
-                    "ORDER BY CASE WHEN diagnosis_main = '是' THEN 0 ELSE 1 END, "
-                    "CASE "
-                    "WHEN regexp_replace(COALESCE(diagnosis_no, ''), '^.*\\|\\|', '') ~ '^[0-9]+$' "
-                    "THEN regexp_replace(COALESCE(diagnosis_no, ''), '^.*\\|\\|', '')::int "
-                    "ELSE 999 END, diagnosis_id"
-                ),
-                identity,
-            ).mappings().all()
+            try:
+                record_diag_rows = session.execute(
+                    text(
+                        f"SELECT * FROM {clinical_table_sql('discharge_record_diagnosis')} "
+                        "WHERE patient_id = :patient_id AND visit_id = :visit_id "
+                        + ("AND institute_id = :institute_id " if institute_id is not None else "") +
+                        "AND diagnosis_type LIKE '%出院诊断%' "
+                        "AND COALESCE(is_deleted, '0') <> '1' "
+                        "ORDER BY CASE WHEN diagnosis_main = '是' THEN 0 ELSE 1 END, "
+                        "CASE "
+                        "WHEN regexp_replace(COALESCE(diagnosis_no, ''), '^.*\\|\\|', '') ~ '^[0-9]+$' "
+                        "THEN regexp_replace(COALESCE(diagnosis_no, ''), '^.*\\|\\|', '')::int "
+                        "ELSE 999 END, diagnosis_id"
+                    ),
+                    identity,
+                ).mappings().all()
+            except ProgrammingError as exc:
+                if not is_pg_privilege_or_missing_error(exc):
+                    raise
+                session.rollback()
+                record_diag_rows = []
             main_diag_seen = False
             for row in record_diag_rows:
                 item, main_diag_seen = _build_sheet_diagnosis_item(dict(row), main_diag_seen=main_diag_seen)
@@ -427,26 +463,38 @@ def get_frontpage_sheet(
         if pathology_row:
             pathology_info = _build_pathology_info(pathology_row)
         elif not independent:
-            mr_pathology_row = session.execute(
-                text(
-                    f"SELECT * FROM {clinical_table_sql('mr_diagnosis')} "
-                    "WHERE patient_id = :patient_id AND visit_id = :visit_id "
-                    + ("AND institute_id = :institute_id " if institute_id is not None else "") +
-                    "AND COALESCE(is_deleted, '0') <> '1' "
-                    "AND (diagnosis_type LIKE '%病理%' OR diagnosis_code LIKE 'M%') "
-                    "ORDER BY CASE WHEN diagnosis_type LIKE '%病理%' THEN 0 ELSE 1 END, diagnosis_id "
-                    "LIMIT 1"
-                ),
-                identity,
-            ).mappings().first()
+            try:
+                mr_pathology_row = session.execute(
+                    text(
+                        f"SELECT * FROM {clinical_table_sql('mr_diagnosis')} "
+                        "WHERE patient_id = :patient_id AND visit_id = :visit_id "
+                        + ("AND institute_id = :institute_id " if institute_id is not None else "") +
+                        "AND COALESCE(is_deleted, '0') <> '1' "
+                        "AND (diagnosis_type LIKE '%病理%' OR diagnosis_code LIKE 'M%') "
+                        "ORDER BY CASE WHEN diagnosis_type LIKE '%病理%' THEN 0 ELSE 1 END, diagnosis_id "
+                        "LIMIT 1"
+                    ),
+                    identity,
+                ).mappings().first()
+            except ProgrammingError as exc:
+                if not is_pg_privilege_or_missing_error(exc):
+                    raise
+                session.rollback()
+                mr_pathology_row = None
             if mr_pathology_row:
                 row = dict(mr_pathology_row)
                 row["source_table"] = "mr_diagnosis"
                 pathology_info = _build_pathology_info(row)
 
-        surg_rows = clinical_query(session, MrSurgery).filter_by(
-            **identity
-        ).all()
+        try:
+            surg_rows = clinical_query(session, MrSurgery).filter_by(
+                **identity
+            ).all()
+        except ProgrammingError as exc:
+            if not is_pg_privilege_or_missing_error(exc):
+                raise
+            session.rollback()
+            surg_rows = []
         surgeries = []
         for surg in surg_rows:
             surgeries.append({
@@ -464,10 +512,18 @@ def get_frontpage_sheet(
                 "main_surgery_sign": surg.main_surgery_sign,
             })
 
-        cost_row = clinical_query(session, MrCost).filter_by(
-            **identity
-        ).first()
-        cost_data = None
+        cost_unavailable = False
+        try:
+            cost_row = clinical_query(session, MrCost).filter_by(
+                **identity
+            ).first()
+        except ProgrammingError as exc:
+            if not is_pg_privilege_or_missing_error(exc):
+                raise
+            session.rollback()
+            cost_row = None
+            cost_unavailable = True
+        cost_data: dict[str, Any] | None = {} if cost_unavailable else None
         if cost_row:
             cost_data = {}
             for col in MrCost.__table__.columns:

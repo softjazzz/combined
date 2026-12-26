@@ -8,10 +8,16 @@ from typing import Any, Callable, Literal, Optional
 
 from fastapi import HTTPException
 from sqlalchemy import inspect as sa_inspect, select, text as sql_text
-from sqlalchemy.exc import OperationalError, SQLAlchemyError
+from sqlalchemy.exc import OperationalError, ProgrammingError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from ..clinical_read import clinical_query, clinical_read_schema, clinical_table_sql
+from ..clinical_read import (
+    clinical_query,
+    clinical_read_schema,
+    clinical_table_sql,
+    is_pg_privilege_or_missing_error,
+    optional_frontpage_unavailable,
+)
 from ...database.connection import engine
 from ...database.repository import get_repository
 from ...database.models.cdm import (
@@ -493,7 +499,13 @@ def _resolve_document_coordinates(
         query = query.filter(MedicalRecordFrontpage.institute_id == institute_id)
     if patient_id:
         query = query.filter(MedicalRecordFrontpage.patient_id == patient_id)
-    matches = query.distinct().limit(2).all()
+    try:
+        matches = query.distinct().limit(2).all()
+    except ProgrammingError as exc:
+        if not optional_frontpage_unavailable(exc):
+            raise
+        session.rollback()
+        return institute_id, patient_id
     if len(matches) > 1:
         raise HTTPException(
             status_code=409,
@@ -628,24 +640,35 @@ def get_frontpage_sheet(
         from ..clinical_case_catalog import resolve_identity
         selection["institute_id"] = resolve_identity(visit_id, patient_id=patient_id)["institute_id"]
     with session_factory() as session:
-        fps = clinical_query(session, MedicalRecordFrontpage).filter_by(
-            patient_id=patient_id, visit_id=visit_id, **selection
-        ).limit(2).all()
-        if not fps:
-            raise MedicalRecordsNotFoundError("未找到病案首页数据")
-        if len(fps) > 1:
-            raise HTTPException(
-                status_code=409,
-                detail="病历命中多院区记录，请提供完整三坐标",
-            )
-        fp = fps[0]
-        if getattr(fp, "institute_id", None):
-            selection["institute_id"] = fp.institute_id
+        fp = None
+        mr_unavailable = False
+        try:
+            fps = clinical_query(session, MedicalRecordFrontpage).filter_by(
+                patient_id=patient_id, visit_id=visit_id, **selection
+            ).limit(2).all()
+        except ProgrammingError as exc:
+            if not is_pg_privilege_or_missing_error(exc):
+                raise
+            session.rollback()
+            fps = []
+            mr_unavailable = True
+        if not mr_unavailable:
+            if not fps:
+                raise MedicalRecordsNotFoundError("未找到病案首页数据")
+            if len(fps) > 1:
+                raise HTTPException(
+                    status_code=409,
+                    detail="病历命中多院区记录，请提供完整三坐标",
+                )
+            fp = fps[0]
+            if getattr(fp, "institute_id", None):
+                selection["institute_id"] = fp.institute_id
 
         basic = {}
-        for col in MedicalRecordFrontpage.__table__.columns:
-            val = getattr(fp, col.name, None)
-            basic[col.name] = str(val) if val is not None else None
+        if fp is not None:
+            for col in MedicalRecordFrontpage.__table__.columns:
+                val = getattr(fp, col.name, None)
+                basic[col.name] = str(val) if val is not None else None
 
         diag_rows = clinical_query(session, Diagnosis).filter_by(
             patient_id=patient_id, visit_id=visit_id, **selection
@@ -672,9 +695,15 @@ def get_frontpage_sheet(
                 "discharge_condition": diag.discharge_condition,
             })
 
-        surg_rows = clinical_query(session, MrSurgery).filter_by(
-            patient_id=patient_id, visit_id=visit_id, **selection
-        ).all()
+        try:
+            surg_rows = clinical_query(session, MrSurgery).filter_by(
+                patient_id=patient_id, visit_id=visit_id, **selection
+            ).all()
+        except ProgrammingError as exc:
+            if not is_pg_privilege_or_missing_error(exc):
+                raise
+            session.rollback()
+            surg_rows = []
         surgeries = []
         for surg in surg_rows:
             surgeries.append({
@@ -692,10 +721,18 @@ def get_frontpage_sheet(
                 "main_surgery_sign": surg.main_surgery_sign,
             })
 
-        cost_row = clinical_query(session, MrCost).filter_by(
-            patient_id=patient_id, visit_id=visit_id, **selection
-        ).first()
-        cost_data = None
+        cost_unavailable = False
+        try:
+            cost_row = clinical_query(session, MrCost).filter_by(
+                patient_id=patient_id, visit_id=visit_id, **selection
+            ).first()
+        except ProgrammingError as exc:
+            if not is_pg_privilege_or_missing_error(exc):
+                raise
+            session.rollback()
+            cost_row = None
+            cost_unavailable = True
+        cost_data: dict[str, Any] | None = {} if cost_unavailable else None
         if cost_row:
             cost_data = {}
             for col in MrCost.__table__.columns:

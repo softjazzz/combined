@@ -122,7 +122,7 @@
         </div>
 
         <div
-          v-if="activeTab === 'ward-round' && identityState === 'ready'"
+          v-if="activeTab === 'ward-round' && canRenderSiblingTabs"
           class="v2-pane-fill"
         >
           <WardRoundPanel
@@ -135,7 +135,7 @@
         </div>
 
         <div
-          v-else-if="activeTab === 'panorama' && identityState === 'ready'"
+          v-else-if="activeTab === 'panorama' && canRenderSiblingTabs"
           class="v2-pane-scroll"
         >
           <PatientPanoramaPanel
@@ -148,7 +148,7 @@
         </div>
 
         <div
-          v-else-if="activeTab === 'documents' && identityState === 'ready'"
+          v-else-if="activeTab === 'documents' && canRenderSiblingTabs"
           class="v2-pane-fill v2-pane-docs"
         >
           <HospitalLoading
@@ -261,8 +261,19 @@ const caseKey = computed(
 const identityState = ref<'loading' | 'ready' | 'mismatch' | 'unauthorized' | 'error'>('loading')
 const authorizedIdentity = ref<AuthorizedPatientIdentity | null>(null)
 const identityError = ref('')
+const identityErrorStatus = ref<number | null>(null)
 const identityBlocked = computed(
   () => !hasValidIdentity.value || identityState.value === 'mismatch' || identityState.value === 'unauthorized',
+)
+// 仅出院草稿准备发生 503/409/瞬态材料失败且已具合法三键时，允许切往由各自接口独立服务端鉴权核验三键的兄弟视图，避免锁死整个医生工作台
+const canRenderSiblingTabs = computed(
+  () =>
+    hasValidIdentity.value &&
+    !identityBlocked.value &&
+    (identityState.value === 'ready' ||
+      (identityState.value === 'error' &&
+        identityErrorStatus.value !== 401 &&
+        identityErrorStatus.value !== 403)),
 )
 
 const displayName = computed(() => {
@@ -383,12 +394,17 @@ function handleIdentityState(payload: PanelIdentityStatePayload) {
       authorizedIdentity.value = null
       identityState.value = 'mismatch'
       identityError.value = '服务端返回的患者住院身份与当前请求三键不一致，已阻止展示。'
+      identityErrorStatus.value = null
       return
     }
   }
   identityState.value = payload.status
   authorizedIdentity.value = payload.status === 'ready' ? payload.identity : null
   identityError.value = payload.error || ''
+  identityErrorStatus.value =
+    payload.status === 'error' && typeof payload.errorStatus === 'number'
+      ? payload.errorStatus
+      : null
 }
 
 function handleDischargeStatus(payload: {
@@ -456,6 +472,7 @@ watch(
     authorizedIdentity.value = null
     identityState.value = hasValidIdentity.value ? 'loading' : 'error'
     identityError.value = ''
+    identityErrorStatus.value = null
     dischargeStatus.badge = null
     dischargeStatus.deadline = ''
     dischargeStatus.mode = undefined
@@ -504,7 +521,8 @@ watch(
 .v2-fullscreen-shell {
   height: 100vh;
   height: 100dvh;
-  width: 100vw;
+  width: 100%;
+  max-width: 100%;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -725,7 +743,9 @@ watch(
   padding: 24px;
 }
 .v2-invalid-card {
-  max-width: 440px;
+  width: 100%;
+  max-width: min(440px, calc(100% - 32px));
+  box-sizing: border-box;
   padding: 28px 32px;
   border-radius: 16px;
   background: var(--mq-glass-fill, rgba(255, 255, 255, 0.82));
@@ -743,10 +763,13 @@ watch(
   color: var(--mq-text-primary, #0f172a);
 }
 .v2-invalid-card p {
+  width: 100%;
   margin: 0;
   font-size: 13px;
   color: var(--mq-text-secondary, #475569);
   line-height: 1.65;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .v2-invalid-actions {
   display: flex;

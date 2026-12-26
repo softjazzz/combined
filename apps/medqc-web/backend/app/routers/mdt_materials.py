@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import contextmanager
+import logging
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -40,6 +41,7 @@ from ..services.mdt_material.review import ReviewService, sanitize_doctor_stats,
 from ..services.mdt_material.suggestions import suggest
 from ..services.product_activation import require_product_activation
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["mdt-materials"], dependencies=[Depends(require_product_activation)])
 
 
@@ -71,7 +73,8 @@ def _safe_errors():
         raise HTTPException(422, "mdt_privacy_blocked") from None
     except ModelFailure:
         raise HTTPException(503, "mdt_model_unavailable") from None
-    except Exception:
+    except Exception as exc:
+        logger.warning("mdt_route_failed error_type=%s", type(exc).__name__)
         raise HTTPException(503, "mdt_unavailable") from None
 
 

@@ -12,7 +12,8 @@ from typing import Any, Dict, Mapping, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import text as sql_text
+from sqlalchemy import inspect as sa_inspect, text as sql_text
+from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
@@ -22,7 +23,13 @@ from ..core.security import get_current_user
 from ..database import clinical_connection
 from ..database.connection import engine
 from ..database.models.cdm import MedicalRecordFrontpage
-from ..services.clinical_read import clinical_query, clinical_table_sql
+from ..services.clinical_read import (
+    clinical_query,
+    clinical_read_schema,
+    clinical_table_sql,
+    filter_pg_readable_columns,
+    optional_frontpage_unavailable,
+)
 from ..services.mdt_material import access as mdt_access
 from ..services.doctor_case_scope import (
     DEPARTMENT_READONLY_ROLES,
@@ -202,17 +209,24 @@ def _resolve_authorized_tri_key(
                 detail="缺少完整病例三坐标 (institute_id, patient_id, visit_id)",
             )
         with Session(active_engine) as session:
-            q = clinical_query(
-                session,
-                MedicalRecordFrontpage.institute_id,
-                MedicalRecordFrontpage.patient_id,
-                MedicalRecordFrontpage.visit_id,
-            ).filter(MedicalRecordFrontpage.visit_id == vid)
-            if iid:
-                q = q.filter(MedicalRecordFrontpage.institute_id == iid)
-            if pid:
-                q = q.filter(MedicalRecordFrontpage.patient_id == pid)
-            rows = q.distinct().limit(2).all()
+            rows = []
+            try:
+                q = clinical_query(
+                    session,
+                    MedicalRecordFrontpage.institute_id,
+                    MedicalRecordFrontpage.patient_id,
+                    MedicalRecordFrontpage.visit_id,
+                ).filter(MedicalRecordFrontpage.visit_id == vid)
+                if iid:
+                    q = q.filter(MedicalRecordFrontpage.institute_id == iid)
+                if pid:
+                    q = q.filter(MedicalRecordFrontpage.patient_id == pid)
+                rows = q.distinct().limit(2).all()
+            except ProgrammingError as exc:
+                if not optional_frontpage_unavailable(exc):
+                    raise
+                session.rollback()
+                rows = []
             if len(rows) > 1:
                 raise HTTPException(
                     status_code=409,
@@ -243,7 +257,12 @@ def _resolve_authorized_tri_key(
                         .mappings()
                         .all()
                     )
-                except Exception:
+                except Exception as exc:
+                    session.rollback()
+                    logger.warning(
+                        "patient_panorama_tri_key_reg_fallback_failed error_type=%s",
+                        type(exc).__name__,
+                    )
                     reg_rows = []
                 if len(reg_rows) > 1:
                     raise HTTPException(
@@ -333,34 +352,63 @@ def _load_case_documents_and_registration(
     registration: dict[str, Any] = {}
     active_engine = _active_clinical_engine()
     if active_engine is not None:
+        safe_reg_columns = (
+            "institute_id",
+            "patient_id",
+            "visit_id",
+            "name",
+            "sex",
+            "age",
+            "age_year",
+            "age_month",
+            "mr_no",
+            "inpat_no",
+            "id_card_no",
+            "phone",
+            "mobile",
+            "admission_datetime",
+            "discharge_datetime",
+            "admission_dept_name",
+            "discharge_dept_name",
+        )
+        safe_mr_columns = (
+            "institute_id",
+            "patient_id",
+            "visit_id",
+            "name",
+            "mr_no",
+            "inpat_no",
+            "id_card_no",
+            "contact_number",
+            "contact_telephone",
+            "contact_name",
+            "currentaddress",
+            "admission_datetime",
+            "discharge_datetime",
+            "admission_dept_name",
+            "discharge_dept_name",
+        )
+        schema_name = clinical_read_schema()
+
+        def _select_safe_columns(session: Session, table_name: str, candidates: tuple[str, ...]) -> list[str]:
+            conn = session.connection()
+            if getattr(getattr(conn, "dialect", None), "name", "") == "postgresql":
+                return filter_pg_readable_columns(conn, schema_name or "public", table_name, candidates)
+            inspector = sa_inspect(conn)
+            if not inspector.has_table(table_name, schema=schema_name):
+                return []
+            existing = {col["name"] for col in inspector.get_columns(table_name, schema=schema_name)}
+            return [col for col in candidates if col in existing]
+
         try:
             with Session(active_engine) as session:
-                reg_row = (
-                    session.execute(
-                        sql_text(
-                            f"SELECT * FROM {clinical_table_sql('inpat_registration')} "
-                            "WHERE institute_id = :iid AND patient_id = :pid AND visit_id = :vid LIMIT 1"
-                        ),
-                        {"iid": institute_id, "pid": patient_id, "vid": visit_id},
-                    )
-                    .mappings()
-                    .first()
-                )
-                if reg_row:
-                    registration.update(dict(reg_row))
-        except Exception:
-            pass
-
-        if not registration:
-            try:
-                with Session(active_engine) as session:
-                    fp_row = (
+                reg_cols = _select_safe_columns(session, "inpat_registration", safe_reg_columns)
+                if {"institute_id", "patient_id", "visit_id"}.issubset(reg_cols):
+                    reg_row = (
                         session.execute(
                             sql_text(
-                                f"SELECT institute_id, patient_id, visit_id, name, mr_no, inpat_no, "
-                                f"id_card_no, contact_number, contact_telephone, contact_name, currentaddress, "
-                                f"admission_datetime, discharge_datetime, admission_dept_name, discharge_dept_name "
-                                f"FROM {clinical_table_sql('mr')} "
+                                f"SELECT {', '.join(reg_cols)} "
+                                f"FROM {clinical_table_sql('inpat_registration')} "
                                 "WHERE institute_id = :iid AND patient_id = :pid AND visit_id = :vid LIMIT 1"
                             ),
                             {"iid": institute_id, "pid": patient_id, "vid": visit_id},
@@ -368,10 +416,44 @@ def _load_case_documents_and_registration(
                         .mappings()
                         .first()
                     )
-                    if fp_row:
-                        registration.update(dict(fp_row))
-            except Exception:
-                pass
+                    if reg_row:
+                        registration.update(dict(reg_row))
+        except Exception as exc:
+            logger.warning(
+                "patient_panorama_registration_read_failed error_type=%s",
+                type(exc).__name__,
+            )
+
+        if not registration:
+            try:
+                with Session(active_engine) as session:
+                    mr_cols = _select_safe_columns(session, "mr", safe_mr_columns)
+                    if {"institute_id", "patient_id", "visit_id"}.issubset(mr_cols):
+                        fp_row = (
+                            session.execute(
+                                sql_text(
+                                    f"SELECT {', '.join(mr_cols)} "
+                                    f"FROM {clinical_table_sql('mr')} "
+                                    "WHERE institute_id = :iid AND patient_id = :pid AND visit_id = :vid LIMIT 1"
+                                ),
+                                {"iid": institute_id, "pid": patient_id, "vid": visit_id},
+                            )
+                            .mappings()
+                            .first()
+                        )
+                        if fp_row:
+                            registration.update(dict(fp_row))
+            except ProgrammingError as exc:
+                if not optional_frontpage_unavailable(exc):
+                    logger.warning(
+                        "patient_panorama_frontpage_read_failed error_type=%s",
+                        type(exc).__name__,
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "patient_panorama_frontpage_read_failed error_type=%s",
+                    type(exc).__name__,
+                )
 
         # 兼容样本池病例（pdfv_*）：补充基础科室及脱敏身份字段，不对外回传患者姓名
         if visit_id.startswith("pdfv_") and (

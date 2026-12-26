@@ -332,6 +332,11 @@
   gap: 12px;
 }
 
+.wr-alert--actionable .wr-btn--sm {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .wr-pomr-workbench {
   flex: 1 1 0;
   min-height: 0;
