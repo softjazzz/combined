@@ -320,6 +320,18 @@
   overflow: hidden;
 }
 
+.wr-pomr-shell--collapsed {
+  flex: 0 0 auto;
+  overflow: visible;
+}
+
+.wr-alert--actionable {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
 .wr-pomr-workbench {
   flex: 1 1 0;
   min-height: 0;

@@ -138,11 +138,12 @@
             </td>
             <td
               class="qc-record-result-table__summary"
-              :title="row.issueSummary"
+              :title="row.issueSummary || row.resultLabel"
             >
               <span
                 class="qc-record-result-table__conclusion mq-status"
                 :class="conclusionToneClass(row)"
+                :title="row.resultLabel"
                 data-testid="qc-record-conclusion-status"
               >{{ row.resultLabel }}</span>
               <span

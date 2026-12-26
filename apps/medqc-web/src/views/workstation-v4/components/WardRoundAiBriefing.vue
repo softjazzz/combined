@@ -1,6 +1,7 @@
 <template>
   <section
     class="wr-pomr-shell"
+    :class="{ 'wr-pomr-shell--collapsed': !loading && briefing?.status !== 'ready' }"
     aria-label="AI 查房前要点"
   >
     <div
@@ -15,13 +16,21 @@
       <span>正在综合阅读病历与检验检查变化，下方原始事实已可先行核对…</span>
     </div>
 
-    <p
+    <div
       v-if="!loading && fallbackNotice"
-      class="wr-alert wr-alert--warning"
+      class="wr-alert wr-alert--warning wr-alert--actionable"
       role="status"
     >
-      {{ fallbackNotice }}
-    </p>
+      <span>{{ fallbackNotice }}</span>
+      <button
+        type="button"
+        class="wr-btn wr-btn--sm"
+        data-testid="wr-retry-briefing"
+        @click="$emit('refresh')"
+      >
+        重新提炼
+      </button>
+    </div>
 
     <div
       v-if="loading || briefing?.status === 'ready'"

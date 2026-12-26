@@ -214,15 +214,23 @@
         @update:open="closeSetup"
         @review="review"
       />
-      <button
+      <div
         v-if="skeleton.can_prepare_mdt && (!showRoleCard || isDegradedState || isAiGenerating)"
-        type="button"
-        class="mq-btn"
-        data-testid="mdt-prepare"
-        @click="openMdt"
+        class="pp-mdt-strip"
       >
-        MDT 讨论材料
-      </button>
+        <div class="pp-mdt-strip__copy">
+          <span class="pp-mdt-strip__badge">MDT 会诊</span>
+          <span class="pp-mdt-strip__text">可直接基于当前完整病历整理结构化多学科讨论材料，无需等待 AI 速读</span>
+        </div>
+        <button
+          type="button"
+          class="pp-mdt-strip__btn"
+          data-testid="mdt-prepare"
+          @click="openMdt"
+        >
+          MDT 讨论材料
+        </button>
+      </div>
       <!-- 3a. 未生成时的汇报稿占位条：告诉用户三类汇报稿在生成后可用 -->
       <div
         v-if="isPendingManualTrigger"

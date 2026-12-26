@@ -102,9 +102,6 @@ const handleDemoLogin = async (role: 'admin' | 'qc_manager' | 'doctor') => {
 
       <!-- 科技感网格 -->
       <div
-        class="absolute inset-0 bg-[url('https://grainy-gradients.vercel.app/noise.svg')] opacity-20 mix-blend-soft-light"
-      />
-      <div
         class="absolute inset-0"
         style="
           background-image:
