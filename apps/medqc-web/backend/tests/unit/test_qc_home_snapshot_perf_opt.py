@@ -1292,3 +1292,79 @@ def test_read_or_compute_analytics_snapshot_two_tier_hit_and_invalidation(monkey
     finally:
         env["biz_engine"].dispose()
         env["cdm_engine"].dispose()
+
+
+def test_special_record_reports_router_enters_snapshot_by_default_and_bypasses_when_patched(
+    monkeypatch,
+):
+    from datetime import date
+    from app.routers import special_record_reports as sr_router
+
+    captured: list[dict] = []
+
+    def _fake_snapshot(**kwargs):
+        captured.append(kwargs)
+        return {"summary": {"record_total": 3}, "types": []}
+
+    monkeypatch.setattr(
+        snap_store, "read_or_compute_analytics_snapshot", _fake_snapshot
+    )
+    params = {
+        "institute_id": "H1",
+        "discharged_from": date(2026, 12, 1),
+        "discharged_to": date(2026, 12, 26),
+        "department": None,
+        "record_type": None,
+        "record_type_state": "positive",
+        "grade": None,
+        "rule_id": None,
+    }
+    demo_user = {
+        "id": "demo-user-1",
+        "role": "qc_manager",
+        "is_demo_account": True,
+        "institute_id": "H1",
+    }
+
+    # 1. Default unpatched bound method MUST enter read_or_compute_analytics_snapshot
+    resp = sr_router.summary(params=params, user=demo_user)
+    assert resp["success"] is True
+    assert len(captured) == 1
+    assert captured[0]["view_kind"] == "special_records_summary"
+    assert "sync_config_registry" in captured[0]["extra_tables"]
+    assert captured[0]["filter_params"]["is_demo"] is True
+
+    # 2. Monkeypatching service.report MUST bypass snapshot
+    direct_calls: list[dict] = []
+
+    def _fake_report(actor, **kwargs):
+        direct_calls.append({"actor": actor, **kwargs})
+        return {"summary": {"record_total": 1}, "types": [], "_records": []}
+
+    monkeypatch.setattr(sr_router.service, "report", _fake_report)
+    resp2 = sr_router.summary(params=params, user=demo_user)
+    assert resp2["success"] is True
+    assert len(captured) == 1
+    assert len(direct_calls) == 1
+
+
+def test_extra_tables_watermark_falls_back_cleanly_without_updated_at():
+    env = _create_dual_db_env(with_snapshot_table=True)
+    try:
+        with env["biz_engine"].begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE TABLE no_updated_at_tbl (id INTEGER PRIMARY KEY, label TEXT)"
+                )
+            )
+            conn.execute(
+                text("INSERT INTO no_updated_at_tbl (id, label) VALUES (1, 'a'), (2, 'b')")
+            )
+        with env["factory"]() as session:
+            wm = snap_store._read_extra_tables_watermark(
+                session, ("no_updated_at_tbl", "nonexistent_tbl")
+            )
+        assert wm == (("no_updated_at_tbl", 2, ""), ("nonexistent_tbl", 0, ""))
+    finally:
+        env["biz_engine"].dispose()
+        env["cdm_engine"].dispose()
