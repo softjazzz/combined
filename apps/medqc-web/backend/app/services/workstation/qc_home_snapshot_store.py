@@ -1005,6 +1005,167 @@ def build_workstation_qc_summary_snapshot_context(
         return None
 
 
+def _read_extra_tables_watermark(
+    session: Session,
+    extra_tables: Sequence[str],
+) -> tuple[tuple[str, int, str], ...]:
+    """Read lightweight (count, max_ts) watermark for auxiliary report tables."""
+    if not extra_tables:
+        return ()
+    bind = session.get_bind()
+    if bind is None:
+        return ()
+    dialect_name = str(getattr(getattr(bind, "dialect", None), "name", "") or "").lower()
+    schema = _PG_SCHEMA if dialect_name == "postgresql" else None
+    results: list[tuple[str, int, str]] = []
+    for table_name in sorted(set(str(t).strip() for t in extra_tables if str(t).strip())):
+        if not cached_engine_has_table(bind, table_name, schema=schema):
+            results.append((table_name, 0, ""))
+            continue
+        qualified = f'"{schema}"."{table_name}"' if schema else f'"{table_name}"'
+        try:
+            with session.begin_nested():
+                # Prefer updated_at when available; fall back to COUNT(*) only.
+                try:
+                    row = session.execute(
+                        text(f"SELECT COUNT(*), MAX(updated_at) FROM {qualified}")
+                    ).first()
+                    cnt = int(row[0] or 0) if row else 0
+                    max_ts = str(row[1] or "") if row else ""
+                except Exception:
+                    with session.begin_nested():
+                        row = session.execute(
+                            text(f"SELECT COUNT(*) FROM {qualified}")
+                        ).first()
+                        cnt = int(row[0] or 0) if row else 0
+                        max_ts = ""
+                results.append((table_name, cnt, max_ts))
+        except Exception:
+            results.append((table_name, -1, "err"))
+    return tuple(results)
+
+
+def read_or_compute_analytics_snapshot(
+    *,
+    view_kind: str,
+    filter_params: Mapping[str, Any],
+    compute_fn: Callable[[], Dict[str, Any]],
+    department: Optional[str] = None,
+    institute_id: Optional[str] = None,
+    case_scope: Any = None,
+    extra_tables: Sequence[str] = (),
+) -> Dict[str, Any]:
+    """Generic L1+L2 watermark snapshot wrapper for heavy analytics/report endpoints.
+
+    Reuses ``qc.qc_home_snapshots`` with zero schema changes. Automatically
+    falls back to ``compute_fn()`` whenever DB session or watermarks are
+    unavailable (including unit tests without a real DB).
+    """
+    from ...database import clinical_connection
+    from ...database.connection import SessionLocal
+    from .. import custom_qc_workspace_service as _workspace_module
+    from ..luxian_0609_result_schema import RULE_SET_VERSION as LUXIAN_0609_RULE_SET_VERSION
+    from ..luxian_0609_rule_catalog import LUXIAN_0609_RULE_SET_KEY
+
+    if SessionLocal is None:
+        return compute_fn()
+
+    scope_key = serialize_scope_key(case_scope=case_scope, institute_id=institute_id)
+    if not scope_key:
+        return compute_fn()
+
+    norm_view_kind = _safe_str(view_kind)[:32]
+    norm_dept = _safe_str(department)[:128]
+    period_key = "f:" + _canonical_hash(dict(filter_params))[:48]
+    ctx: Optional[Dict[str, Any]] = None
+    session = None
+    try:
+        session = SessionLocal()
+        db_scope = _workspace_module._session_cache_scope_key(session)
+        if db_scope is not None:
+            _workspace_module.register_summary_cache_scope_eviction_callback(
+                lambda evicted_scope: clear_qc_home_snapshot_caches(db_scope=evicted_scope)
+            )
+            ws = _workspace_module.CustomQCWorkspaceService(readonly=True)
+            raw_business_wm = ws._read_luxian_summary_watermark(session)
+            cdm_watermark = read_cdm_home_watermark(session, case_scope=case_scope)
+            if raw_business_wm is not None and cdm_watermark:
+                extra_wm = _read_extra_tables_watermark(session, extra_tables)
+                business_watermark = serialize_watermark(
+                    {"luxian": raw_business_wm, "extra": extra_wm}
+                )
+                source_key = serialize_source_key(clinical_connection)
+                snapshot_key = build_snapshot_key(
+                    view_kind=norm_view_kind,
+                    scope_key=scope_key,
+                    department=norm_dept,
+                    period=period_key,
+                    rule_set_key=LUXIAN_0609_RULE_SET_KEY,
+                    rule_set_version=LUXIAN_0609_RULE_SET_VERSION,
+                    source_key=source_key,
+                )
+                ctx = {
+                    "db_scope": db_scope,
+                    "snapshot_key": snapshot_key,
+                    "view_kind": norm_view_kind,
+                    "scope_key": scope_key,
+                    "department": norm_dept,
+                    "period": period_key,
+                    "rule_set_key": LUXIAN_0609_RULE_SET_KEY,
+                    "rule_set_version": LUXIAN_0609_RULE_SET_VERSION,
+                    "source_key": source_key,
+                    "business_watermark": business_watermark,
+                    "cdm_watermark": cdm_watermark,
+                }
+                cached = load_qc_home_snapshot(
+                    session,
+                    db_scope=db_scope,
+                    snapshot_key=snapshot_key,
+                    business_watermark=business_watermark,
+                    cdm_watermark=cdm_watermark,
+                )
+                if isinstance(cached, dict):
+                    return cached
+    except Exception:
+        ctx = None
+    finally:
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
+
+    computed = compute_fn()
+    if ctx is not None and isinstance(computed, dict):
+        save_session = None
+        try:
+            save_session = SessionLocal()
+            save_qc_home_snapshot(
+                save_session,
+                db_scope=ctx["db_scope"],
+                snapshot_key=ctx["snapshot_key"],
+                view_kind=ctx["view_kind"],
+                scope_key=ctx["scope_key"],
+                department=ctx["department"],
+                period=ctx["period"],
+                rule_set_key=ctx["rule_set_key"],
+                rule_set_version=ctx["rule_set_version"],
+                source_key=ctx["source_key"],
+                business_watermark=ctx["business_watermark"],
+                cdm_watermark=ctx["cdm_watermark"],
+                payload=computed,
+            )
+        except Exception:
+            pass
+        finally:
+            if save_session is not None:
+                try:
+                    save_session.close()
+                except Exception:
+                    pass
+    return computed
+
+
 def run_qc_home_snapshot_warmup(
     *,
     reason: str = "",

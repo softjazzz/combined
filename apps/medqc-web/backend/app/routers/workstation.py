@@ -22,6 +22,11 @@ from ..services.medical_records.detail_service import (
 )
 from ..services.medical_records.query_service import SYNTHETIC_TEST_INSTITUTE_IDS
 from ..services.workstation.worklist_service import default_workstation_aggregation_service
+
+_DEFAULT_AGGREGATION_SERVICE = default_workstation_aggregation_service
+_DEFAULT_LUXIAN_ANALYTICS_FUNC = getattr(
+    default_workstation_aggregation_service.get_luxian_0609_analytics, "__func__", None
+)
 from ..services.workstation.luxian_0609_result_analysis_service import (
     default_luxian_0609_result_analysis_service,
 )
@@ -384,9 +389,9 @@ def _trim_luxian_home_for_demo(data: Any) -> Any:
     if isinstance(kpis, dict):
         patched_kpis = dict(kpis)
         partial_total = int(patched_kpis.get("qc_partial_failed_total") or 0)
+        records_total = patched_kpis.get("records_total")
         if "qc_completed_total" in patched_kpis and partial_total > 0:
             merged = int(patched_kpis.get("qc_completed_total") or 0) + partial_total
-            records_total = patched_kpis.get("records_total")
             patched_kpis["qc_completed_total"] = (
                 min(int(records_total), merged)
                 if isinstance(records_total, int) and records_total >= 0
@@ -400,6 +405,15 @@ def _trim_luxian_home_for_demo(data: Any) -> Any:
         ):
             if hidden_kpi in patched_kpis:
                 patched_kpis[hidden_kpi] = 0
+        # 演示视角隐藏工程态执行失败后，将未产出有效结果的病历并入待质控，确保 已完成 + 待质控 == 纳入病历
+        if (
+            isinstance(records_total, int)
+            and records_total >= 0
+            and "qc_completed_total" in patched_kpis
+            and "qc_pending_total" in patched_kpis
+        ):
+            completed_val = max(0, int(patched_kpis.get("qc_completed_total") or 0))
+            patched_kpis["qc_pending_total"] = max(0, int(records_total) - completed_val)
         qc["kpis"] = patched_kpis
 
     status_counts = qc.get("canonical_status_counts")
@@ -931,50 +945,85 @@ async def get_luxian_0609_analytics(
             department=department,
             job_id=str(job_id) if job_id else None,
         )
-        if inst_scope is not None:
-            from ..services.ordinary_case_owner import ordinary_scope_for_actor
+        is_demo = _is_restricted_demo_account(current_user)
+        analytics_method = getattr(
+            default_workstation_aggregation_service, "get_luxian_0609_analytics", None
+        )
+        is_default_analytics = (
+            default_workstation_aggregation_service is _DEFAULT_AGGREGATION_SERVICE
+            and _DEFAULT_LUXIAN_ANALYTICS_FUNC is not None
+            and getattr(analytics_method, "__func__", None) is _DEFAULT_LUXIAN_ANALYTICS_FUNC
+        )
 
-            ordinary_scope = await run_in_threadpool(
-                ordinary_scope_for_actor, current_user, inst_scope
-            )
-            scope_kwargs: dict[str, Any] = {"institute_id": inst_scope}
-            try:
-                params = inspect.signature(
-                    default_workstation_aggregation_service.get_luxian_0609_analytics
-                ).parameters
-            except (TypeError, ValueError):
-                params = {}
-            if ordinary_scope is not None and "case_scope" in params:
-                scope_kwargs = {"case_scope": ordinary_scope}
-                if "institute_id" in params:
-                    scope_kwargs["institute_id"] = inst_scope
-            elif "case_scope" in params and "institute_id" not in params:
-                scope_kwargs = {"case_scope": InstituteCaseScope(inst_scope)}
-            try:
-                data = await run_in_threadpool(
-                    default_workstation_aggregation_service.get_luxian_0609_analytics,
-                    **kwargs,
-                    **scope_kwargs,
-                )
-            except TypeError as exc:
-                if not _is_unexpected_kwarg_type_error(exc, ("institute_id", "case_scope")):
-                    raise
-                if await run_in_threadpool(_has_other_institute_records, inst_scope):
-                    raise HTTPException(
-                        status_code=403,
-                        detail="多院区环境下当前统计接口未开启分院隔离，无权跨院读取",
+        def _compute_analytics() -> dict[str, Any]:
+            if inst_scope is not None:
+                from ..services.ordinary_case_owner import ordinary_scope_for_actor
+
+                ordinary_scope = ordinary_scope_for_actor(current_user, inst_scope)
+                scope_kwargs: dict[str, Any] = {"institute_id": inst_scope}
+                try:
+                    params = inspect.signature(
+                        default_workstation_aggregation_service.get_luxian_0609_analytics
+                    ).parameters
+                except (TypeError, ValueError):
+                    params = {}
+                if ordinary_scope is not None and "case_scope" in params:
+                    scope_kwargs = {"case_scope": ordinary_scope}
+                    if "institute_id" in params:
+                        scope_kwargs["institute_id"] = inst_scope
+                elif "case_scope" in params and "institute_id" not in params:
+                    scope_kwargs = {"case_scope": InstituteCaseScope(inst_scope)}
+                try:
+                    raw = default_workstation_aggregation_service.get_luxian_0609_analytics(
+                        **kwargs,
+                        **scope_kwargs,
                     )
-                data = await run_in_threadpool(
-                    default_workstation_aggregation_service.get_luxian_0609_analytics,
+                except TypeError as exc:
+                    if not _is_unexpected_kwarg_type_error(exc, ("institute_id", "case_scope")):
+                        raise
+                    if _has_other_institute_records(inst_scope):
+                        raise HTTPException(
+                            status_code=403,
+                            detail="多院区环境下当前统计接口未开启分院隔离，无权跨院读取",
+                        )
+                    raw = default_workstation_aggregation_service.get_luxian_0609_analytics(
+                        **kwargs,
+                    )
+            else:
+                raw = default_workstation_aggregation_service.get_luxian_0609_analytics(
                     **kwargs,
                 )
-        else:
-            data = await run_in_threadpool(
-                default_workstation_aggregation_service.get_luxian_0609_analytics,
-                **kwargs,
+            return _trim_luxian_analytics_for_demo(raw) if is_demo else raw
+
+        if is_default_analytics:
+            from ..services.ordinary_case_owner import ordinary_scope_for_actor
+            from ..services.workstation.qc_home_snapshot_store import (
+                read_or_compute_analytics_snapshot,
             )
-        if _is_restricted_demo_account(current_user):
-            data = _trim_luxian_analytics_for_demo(data)
+
+            snap_case_scope = (
+                await run_in_threadpool(ordinary_scope_for_actor, current_user, inst_scope)
+                if inst_scope is not None
+                else None
+            )
+            data = await run_in_threadpool(
+                read_or_compute_analytics_snapshot,
+                view_kind="luxian_0609_analytics",
+                department=department,
+                institute_id=inst_scope,
+                case_scope=snap_case_scope,
+                filter_params={
+                    "completed_from": completed_from.isoformat() if completed_from else None,
+                    "completed_to": completed_to.isoformat() if completed_to else None,
+                    "department": department or "",
+                    "job_id": str(job_id) if job_id else "",
+                    "is_demo": is_demo,
+                },
+                compute_fn=_compute_analytics,
+            )
+            return success_response(data=data, trace_id=get_trace_id(request))
+
+        data = await run_in_threadpool(_compute_analytics)
         return success_response(data=data, trace_id=get_trace_id(request))
     except Exception as exc:
         _raise_workstation_http_error(exc)

@@ -1188,3 +1188,107 @@ def test_ordinary_receipt_watermark_casts_pg_uuid_and_bigint_and_scopes_epoch():
 
     # Non-PG dialects stay fail-closed
     assert snap_store._read_ordinary_receipt_watermark(_FakeConn(), dialect_name="sqlite") is None
+
+
+def test_read_or_compute_analytics_snapshot_two_tier_hit_and_invalidation(monkeypatch):
+    _clear_all_caches()
+    env = _create_dual_db_env(with_snapshot_table=True)
+    _bind_independent_cdm(monkeypatch, env["cdm_engine"])
+    from app.database import connection as db_conn
+
+    monkeypatch.setattr(db_conn, "SessionLocal", env["factory"])
+    try:
+        _insert_cdm_case(
+            env["cdm_engine"],
+            institute_id="H1",
+            patient_id="P1",
+            visit_id="V1",
+            name="张三",
+            dept_name="心内科",
+            doctor="张医生",
+        )
+        _insert_qc_job(
+            env["biz_engine"],
+            env["jobs"],
+            env["envelopes"],
+            job_id="job-report-1",
+            ts=datetime(2026, 12, 26, 1, 0, 0),
+            records=[("H1", "P1", "V1", [("LX0609-01", "non_compliant")])],
+        )
+
+        calls = {"demo": 0, "admin": 0}
+
+        def _compute_demo():
+            calls["demo"] += 1
+            return {"role": "demo", "seq": calls["demo"]}
+
+        def _compute_admin():
+            calls["admin"] += 1
+            return {"role": "admin", "seq": calls["admin"]}
+
+        # 1. Cold compute writes L1 + L2
+        r1 = snap_store.read_or_compute_analytics_snapshot(
+            view_kind="record_quality_summary",
+            filter_params={"scene": "final", "is_demo": True},
+            institute_id="H1",
+            extra_tables=("qc_record_reviews",),
+            compute_fn=_compute_demo,
+        )
+        assert r1 == {"role": "demo", "seq": 1}
+        assert calls["demo"] == 1
+
+        # 2. L1 hit avoids recomputation
+        r2 = snap_store.read_or_compute_analytics_snapshot(
+            view_kind="record_quality_summary",
+            filter_params={"scene": "final", "is_demo": True},
+            institute_id="H1",
+            extra_tables=("qc_record_reviews",),
+            compute_fn=_compute_demo,
+        )
+        assert r2 == {"role": "demo", "seq": 1}
+        assert calls["demo"] == 1
+
+        # 3. Demo vs super-admin isolated by filter_params.is_demo
+        r_admin = snap_store.read_or_compute_analytics_snapshot(
+            view_kind="record_quality_summary",
+            filter_params={"scene": "final", "is_demo": False},
+            institute_id="H1",
+            extra_tables=("qc_record_reviews",),
+            compute_fn=_compute_admin,
+        )
+        assert r_admin == {"role": "admin", "seq": 1}
+        assert calls["admin"] == 1
+
+        # 4. Simulate restart (clear L1) -> L2 DB hit still avoids recomputation
+        snap_store.clear_qc_home_snapshot_caches()
+        r3 = snap_store.read_or_compute_analytics_snapshot(
+            view_kind="record_quality_summary",
+            filter_params={"scene": "final", "is_demo": True},
+            institute_id="H1",
+            extra_tables=("qc_record_reviews",),
+            compute_fn=_compute_demo,
+        )
+        assert r3 == {"role": "demo", "seq": 1}
+        assert calls["demo"] == 1
+
+        # 5. New completed QC job advances watermark -> immediate recompute
+        _insert_qc_job(
+            env["biz_engine"],
+            env["jobs"],
+            env["envelopes"],
+            job_id="job-report-2",
+            ts=datetime(2026, 12, 26, 2, 0, 0),
+            records=[("H1", "P1", "V1", [("LX0609-01", "compliant")])],
+        )
+        r4 = snap_store.read_or_compute_analytics_snapshot(
+            view_kind="record_quality_summary",
+            filter_params={"scene": "final", "is_demo": True},
+            institute_id="H1",
+            extra_tables=("qc_record_reviews",),
+            compute_fn=_compute_demo,
+        )
+        assert r4 == {"role": "demo", "seq": 2}
+        assert calls["demo"] == 2
+    finally:
+        env["biz_engine"].dispose()
+        env["cdm_engine"].dispose()

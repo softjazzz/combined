@@ -363,6 +363,7 @@ def test_seven_status_full_visibility_for_super_admin_and_restricted_for_demo_an
             "kpis": {
                 "records_total": 20,
                 "qc_completed_total": 15,
+                "qc_pending_total": 1,
                 "qc_partial_failed_total": 3,
                 "qc_failed_total": 1,
                 "high_risk_review_total": 4,
@@ -390,6 +391,12 @@ def test_seven_status_full_visibility_for_super_admin_and_restricted_for_demo_an
     assert home_demo["clinical_qc"]["kpis"]["qc_partial_failed_total"] == 0
     assert home_demo["clinical_qc"]["kpis"]["qc_failed_total"] == 0
     assert home_demo["clinical_qc"]["kpis"]["qc_completed_total"] == 18
+    assert home_demo["clinical_qc"]["kpis"]["qc_pending_total"] == 2
+    assert (
+        home_demo["clinical_qc"]["kpis"]["qc_completed_total"]
+        + home_demo["clinical_qc"]["kpis"]["qc_pending_total"]
+        == home_demo["clinical_qc"]["kpis"]["records_total"]
+    )
     assert home_demo["clinical_qc"]["canonical_status_counts"] == {"non_compliant": 6}
     assert home_demo["clinical_qc"]["seven_state_counts"] == {"S02": 6}
     assert home_demo["clinical_qc"]["data_health"]["technical_error_total"] == 0

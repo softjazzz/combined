@@ -186,16 +186,78 @@ def invoke(function, *args, **kwargs):
         raise HTTPException(503, "特殊病历报表来源暂不可用，请稍后重试") from None
 
 
+_DEFAULT_SPECIAL_REPORT = service.report
+_SPECIAL_REPORT_EXTRA_WATERMARK_TABLES = (
+    "qc_record_reviews",
+    "qc_defects",
+    "qc_scoring_standards",
+    "qc_scoring_default_bindings",
+    "qc_scoring_items",
+    "qc_special_record_configs",
+)
+
+
 @router.get("")
 def summary(params=Depends(filters), user=Depends(get_current_user)):
-    data = invoke(service.report, actor_id(user), **params)
-    if _is_restricted_demo_account(user):
-        data = _trim_special_report_for_demo(
-            data, record_type_state=params.get("record_type_state", "positive")
+    is_demo = _is_restricted_demo_account(user)
+    use_snapshot = service.report is _DEFAULT_SPECIAL_REPORT
+
+    def _compute() -> dict[str, Any]:
+        raw_data = service.report(actor_id(user), **params)
+        if is_demo:
+            raw_data = _trim_special_report_for_demo(
+                raw_data, record_type_state=params.get("record_type_state", "positive")
+            )
+        return {key: value for key, value in raw_data.items() if not key.startswith("_")}
+
+    if use_snapshot:
+        from ..services.medical_records.detail_service import (
+            resolve_non_global_institute_scope,
         )
+        from ..services.ordinary_case_owner import ordinary_scope_for_actor
+        from ..services.workstation.qc_home_snapshot_store import (
+            read_or_compute_analytics_snapshot,
+        )
+
+        inst_scope = resolve_non_global_institute_scope(user)
+        snap_case_scope = (
+            ordinary_scope_for_actor(user, inst_scope)
+            if inst_scope is not None
+            else None
+        )
+        result = invoke(
+            read_or_compute_analytics_snapshot,
+            view_kind="special_records_summary",
+            department=params.get("department"),
+            institute_id=inst_scope or params.get("institute_id"),
+            case_scope=snap_case_scope,
+            extra_tables=_SPECIAL_REPORT_EXTRA_WATERMARK_TABLES,
+            filter_params={
+                "institute_id": params.get("institute_id") or "",
+                "discharged_from": (
+                    params["discharged_from"].isoformat()
+                    if params.get("discharged_from")
+                    else None
+                ),
+                "discharged_to": (
+                    params["discharged_to"].isoformat()
+                    if params.get("discharged_to")
+                    else None
+                ),
+                "department": params.get("department") or "",
+                "record_type": params.get("record_type") or "",
+                "record_type_state": params.get("record_type_state") or "positive",
+                "grade": params.get("grade") or "",
+                "rule_id": params.get("rule_id") or "",
+                "is_demo": is_demo,
+            },
+            compute_fn=_compute,
+        )
+    else:
+        result = invoke(_compute)
     return {
         "success": True,
-        "data": {key: value for key, value in data.items() if not key.startswith("_")},
+        "data": result,
     }
 
 
