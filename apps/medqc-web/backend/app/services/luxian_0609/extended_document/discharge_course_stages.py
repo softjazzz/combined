@@ -13,6 +13,7 @@ from typing import Any
 import jsonschema
 
 from ..llm_prompt_privacy import redact_luxian_0609_patient_privacy
+from ..structured_output import unwrap_complete_json_fence
 
 VERSION = "lx0609-discharge-course-v5"
 FIELDS = ("treatment", "evolution", "outcome")
@@ -22,6 +23,7 @@ IMPORTANCE = ("actual_procedure", "diagnostic_basis", "key_differential", "sever
 CONFLICTS = ("none", "meaning", "event_identity", "site", "time")
 MAX_BASIS_CHARS = 120
 MAX_EXCERPT_CHARS = 80
+MAX_SCHEMA_SPAN_ENUM = 120
 _FIELD_PREFIX_RE = re.compile(
     r"^(?:treatment_course|record_content|discharge_condition|discharge_sympton_condition|"
     r"admission_condition|positive_assist_exam|condition_transform|discharge_order|"
@@ -80,14 +82,23 @@ def choice(options: list[dict]) -> dict:
 
 def atom_schema(doc: dict) -> dict:
     span_ids = [s["span_id"] for s in segments(doc["text"]) if s["text"].strip()]
+    # 长出院记录（>120句）不再在 schema 与提示词中重复展开超长整数枚举，避免严格语法膨胀；
+    # Python 侧 anchor() 仍逐条严格核验 span_id 必须为所属文书的非空真实片段编号。
+    span_field = (
+        enum([*span_ids, None])
+        if len(span_ids) <= MAX_SCHEMA_SPAN_ENUM
+        else {"type": ["integer", "null"]}
+    )
     return obj({"state": enum(("present", "missing", "uncertain")),
-                "span_id": enum([*span_ids, None]),
-                "conflict_span_id": enum([*span_ids, None]), "conflict_kind": enum(CONFLICTS)})
+                "span_id": copy.deepcopy(span_field),
+                "conflict_span_id": copy.deepcopy(span_field), "conflict_kind": enum(CONFLICTS)})
 
 
 def field_atom_schema(doc: dict) -> dict:
     base = atom_schema(doc)
-    return obj({**base["properties"], "basis": {"type": "string", "minLength": 1, "maxLength": MAX_BASIS_CHARS}})
+    # 原始模型输出允许略超 120 字的合理依据进入 clean_basis() 规范化与脱敏截断，
+    # 避免复杂长病程因 121+ 字被 jsonschema 误杀；发布边界仍严格强制 1..120 字非空合同。
+    return obj({**base["properties"], "basis": {"type": "string", "minLength": 1}})
 
 
 def schema(stage: str, docs: list[dict], events: list[dict]) -> dict:
@@ -119,6 +130,7 @@ def prompt(stage: str, docs: list[dict], events: list[dict]) -> str:
         "不可把没有找到称为未知。meaning为含义不明、event_identity为事件归属冲突、site为部位侧别冲突、time为时间冲突。"
         "入院情况不能证明住院措施已执行，出院医嘱不能证明住院疗效；关联诊断仅为其父文书背景。"
         "不单凭诊断名判断整个经过完整。其他栏目已有事实不得说整份文书缺失，栏目替代问题不在此自动判缺。"
+        "请直接输出紧凑单行纯JSON（不要Markdown代码块、注释或多余缩进），严禁输出合同外的字段。"
     )
     task = {
         # 阶段 A 仅核查出院记录正文基线（正常完成住院治疗时“仅完善辅查、对症治疗”仍不得判 present）；
@@ -161,35 +173,162 @@ RETRY_HINTS = {
                                           "找不到具体冲突依据时，应按原文判为present或missing"),
     "incomplete or duplicate coverage": "每份出院记录、每个固定事件必须且只能输出一次",
     "missing field basis": "每项必须填写1至120字的非空客观判断依据basis",
+    "empty model response": "上一次输出为空，请直接输出符合上述JSON合同的完整紧凑单行JSON",
+    "invalid json payload": "上一次输出不是合法纯JSON，请仅输出一个完整JSON对象，不要包含Markdown代码块或解释文字",
 }
 
 
 class _StageViolation(ValueError):
     """状态、覆盖等可修正错误保留原原因并汇总位置。"""
 
-    def __init__(self, error: Exception, issues: list[str]) -> None:
+    def __init__(self, error: Exception, issues: list[str], *, validation_code: str = "", execution_stage: str = "evidence_validation") -> None:
         super().__init__(str(error))
         self.issues = tuple(issues)
+        self.validation_code = validation_code
+        self.execution_stage = execution_stage
 
 
 class _StageSchemaViolation(jsonschema.ValidationError):
     """动态编号错误仍属于原有 schema 校验错误。"""
 
-    def __init__(self, error: Exception, issues: list[str]) -> None:
+    def __init__(self, error: Exception, issues: list[str], *, validation_code: str = "", execution_stage: str = "schema_validation") -> None:
         super().__init__(str(error))
         self.issues = tuple(issues)
+        self.validation_code = validation_code
+        self.execution_stage = execution_stage
 
 
-def retry_prompt(stage_prompt: str, error: Exception, previous_content: Any = None) -> str:
+def _safe_schema_error_path(error: jsonschema.ValidationError) -> str:
+    parts = [str(item) for item in error.absolute_path if isinstance(item, (str, int))]
+    return ".".join(parts[:8]) if parts else "$"
+
+
+def _sanitized_schema_issue(error: jsonschema.ValidationError, stage: str) -> tuple[str, str]:
+    """将 jsonschema 校验错误映射为脱敏结构诊断码与定向修复提示（绝不含病历或模型原文）。"""
+    while str(getattr(error, "validator", "") or "") == "anyOf" and getattr(error, "context", None):
+        inner = jsonschema.exceptions.best_match(error.context)
+        if inner is None or inner is error:
+            break
+        error = inner
+    path = _safe_schema_error_path(error)
+    validator = str(getattr(error, "validator", "") or "")
+    if path == "schema_version" or "schema_version" in path:
+        return (
+            "discharge_course_schema_version_invalid",
+            f"schema_version必须严格等于\"{VERSION}-{stage}\"",
+        )
+    if path.endswith(".basis") or path == "basis":
+        return (
+            "discharge_course_basis_invalid",
+            f"{path}：每项必须填写1至120字的非空字符串判断依据basis",
+        )
+    if path.endswith(".span_id") or path.endswith(".conflict_span_id"):
+        return (
+            "discharge_course_span_invalid",
+            f"{path}：必须为所属出院记录中非空片段的整数编号或null（不可填字符串或越界编号）",
+        )
+    if validator in {"minItems", "maxItems"} or path.endswith(".event_id") or path.endswith(".document_index"):
+        return (
+            "discharge_course_coverage_invalid",
+            f"{path}：每份出院记录、每个固定事件必须且只能输出一次且编号为整数",
+        )
+    if validator == "required":
+        return (
+            "schema_mismatch",
+            f"{path}：缺少必填字段（每项均须包含state、span_id、conflict_span_id、conflict_kind，A阶段还须包含basis）",
+        )
+    if validator == "additionalProperties":
+        return (
+            "schema_mismatch",
+            f"{path}：包含合同未定义的多余字段，请严格只输出合同声明的键",
+        )
+    if validator == "enum":
+        return (
+            "schema_mismatch",
+            f"{path}：枚举值不合法（state仅限present/missing/uncertain，conflict_kind仅限none/meaning/event_identity/site/time）",
+        )
+    if validator == "type":
+        return (
+            "schema_mismatch",
+            f"{path}：字段数据类型不符合JSON合同（编号为整数或null，字段文本为字符串）",
+        )
+    return ("schema_mismatch", f"{path}：输出结构未满足上述JSON合同")
+
+
+def classify_validation_error(error: BaseException, *, stage: str) -> tuple[str, str, str]:
+    """返回 (execution_stage, validation_code, sanitized_hint)，零原文、零 PII。"""
+    explicit_code = getattr(error, "validation_code", "")
+    explicit_stage = getattr(error, "execution_stage", "")
+    if explicit_code:
+        issues = getattr(error, "issues", ())
+        hint = "；".join(issues[:8]) if issues else RETRY_HINTS.get(str(error), "输出必须完全符合上述JSON合同")
+        return explicit_stage or "evidence_validation", explicit_code, hint
+    msg = str(error)
+    if msg == "empty model response":
+        return "response_parse", "empty_response", RETRY_HINTS[msg]
+    if msg == "invalid json payload":
+        return "response_parse", "json_decode_error", RETRY_HINTS[msg]
+    if msg == "invalid source span":
+        return "evidence_validation", "discharge_course_span_invalid", RETRY_HINTS[msg]
+    if msg in {
+        "missing cannot carry positive evidence",
+        "present cannot carry conflict",
+        "uncertain needs concrete conflict",
+    }:
+        return "evidence_validation", "discharge_course_state_contract_invalid", RETRY_HINTS[msg]
+    if msg == "incomplete or duplicate coverage":
+        return "schema_validation", "discharge_course_coverage_invalid", RETRY_HINTS[msg]
+    if msg == "missing field basis":
+        return "schema_validation", "discharge_course_basis_invalid", RETRY_HINTS[msg]
+    if isinstance(error, jsonschema.ValidationError):
+        code, hint = _sanitized_schema_issue(error, stage)
+        exec_stage = "evidence_validation" if code == "discharge_course_span_invalid" else "schema_validation"
+        return exec_stage, code, hint
+    return "response_parse", "schema_mismatch", "输出必须完全符合上述JSON合同"
+
+
+def retry_prompt(
+    stage_prompt: str,
+    error: Exception,
+    previous_content: Any = None,
+    *,
+    stage: str = "",
+    max_prompt_chars: int | None = None,
+    concise_on_truncation: bool = False,
+) -> str:
+    if concise_on_truncation:
+        hint = (
+            "上一次输出因达到长度上限被截断，未得到完整JSON。"
+            "请直接输出紧凑单行纯JSON（禁止缩进换行与Markdown围栏），"
+            "保持全部必填字段、span_id与固定事件完整覆盖，并将每条basis精简至60字以内"
+        )
+        return stage_prompt.replace(
+            "\n以下为受控资料：\n",
+            "\n上一次输出未通过校验：" + hint + "。\n以下为受控资料：\n",
+            1,
+        )
     details = getattr(error, "issues", ())
-    hint = "；".join(details[:8]) if details else RETRY_HINTS.get(str(error), "输出必须完全符合上述JSON合同")
+    if details:
+        hint = "；".join(details[:8])
+    else:
+        _, _, classified_hint = classify_validation_error(error, stage=stage or "A")
+        hint = RETRY_HINTS.get(str(error), classified_hint)
     hint = redact_luxian_0609_patient_privacy(hint)
-    try:
-        previous = json.dumps(json.loads(previous_content), ensure_ascii=False)
-    except (ValueError, TypeError):
-        previous = ""
+    previous = ""
+    if isinstance(previous_content, str) and previous_content.strip():
+        try:
+            previous = json.dumps(json.loads(unwrap_complete_json_fence(previous_content)), ensure_ascii=False)
+        except (ValueError, TypeError):
+            previous = ""
+    elif isinstance(previous_content, (dict, list)):
+        try:
+            previous = json.dumps(previous_content, ensure_ascii=False)
+        except (ValueError, TypeError):
+            previous = ""
     if previous and len(previous) <= 24000:
-        hint += "。上次输出仅作修正参考，不是原文资料：PREVIOUS_OUTPUT=" + redact_luxian_0609_patient_privacy(previous)
+        candidate = hint + "。上次输出仅作修正参考，不是原文资料：PREVIOUS_OUTPUT=" + redact_luxian_0609_patient_privacy(previous)
+        if max_prompt_chars is None or len(stage_prompt) + len(candidate) + 96 <= max_prompt_chars:
+            hint = candidate
     # 补核要求放在资料之前，首次提示不变。
     return stage_prompt.replace("\n以下为受控资料：\n", "\n上一次输出未通过校验：" + hint
         + "。请修正失败位置后重新输出完整JSON，其他已核验事实不因补核改变。\n以下为受控资料：\n", 1)
@@ -222,6 +361,13 @@ def atom(raw: dict, doc: dict) -> tuple[dict, dict | None]:
 
 
 def validate_response(stage: str, payload: Any, docs: list[dict], events: list[dict]) -> Any:
+    if payload is None:
+        raise _StageViolation(
+            ValueError("invalid json payload"),
+            [RETRY_HINTS["invalid json payload"]],
+            validation_code="json_decode_error",
+            execution_stage="response_parse",
+        )
     contract = schema(stage, docs, events)
     schema_error = None
     try:
@@ -247,8 +393,14 @@ def validate_response(stage: str, payload: Any, docs: list[dict], events: list[d
         defer(structural)
         try:
             jsonschema.validate(payload, structural)
-        except jsonschema.ValidationError:
-            raise error
+        except jsonschema.ValidationError as structural_error:
+            code, hint = _sanitized_schema_issue(structural_error, stage)
+            raise _StageSchemaViolation(
+                structural_error,
+                [hint],
+                validation_code=code,
+                execution_stage="schema_validation",
+            ) from structural_error
     lookup = {d["document_index"]: d for d in docs}
     discharge_ids = {i for i, d in lookup.items() if d["source"] == "discharge_record"}
     issues = []
@@ -326,8 +478,9 @@ def validate_response(stage: str, payload: Any, docs: list[dict], events: list[d
         by_id = dict(matches)
         result = [by_id.get(e["event_id"], []) for e in events], conflicts
     if first_error is not None:
+        exec_stage, vcode, _ = classify_validation_error(first_error, stage=stage)
         violation = _StageSchemaViolation if schema_error is not None else _StageViolation
-        raise violation(first_error, issues)
+        raise violation(first_error, issues, validation_code=vcode, execution_stage=exec_stage)
     return result
 
 

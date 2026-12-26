@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import asyncio
+import json
+import logging
 from typing import Any, Mapping
 
 import jsonschema
@@ -16,7 +18,13 @@ from ..cache_document_source_adapter import matches_document_diagnoses
 from ..course_quality.shared import response_json_payload
 from ..evidence_material import EvidenceMaterialTruncated, EvidenceMaterialUnavailable
 from ...qc_execution_errors import safe_model_output_reason
-from ..llm_prompt_privacy import classify_luxian_0609_llm_call_failure, redact_luxian_0609_patient_privacy
+from ..llm_prompt_privacy import (
+    LUXIAN_0609_REDACTION_PLACEHOLDER,
+    classify_luxian_0609_llm_call_failure,
+    describe_luxian_0609_llm_parse_failure,
+    locate_luxian_0609_redacted_quote,
+    redact_luxian_0609_patient_privacy,
+)
 from ..positive_evidence_admission import document_content_integrity_issue, document_validity_issue
 from ..early_discharge_semantics import (
     evaluate_08_01_05_treatment_scheme_b,
@@ -24,7 +32,9 @@ from ..early_discharge_semantics import (
     resolve_shared_early_discharge_semantics,
 )
 from .discharge_documentation import discharge_narrative_issue
-from ..structured_output import structured_output_kwargs
+from ..structured_output import structured_output_kwargs, unwrap_complete_json_fence
+
+logger = logging.getLogger(__name__)
 
 RULE_ID = "LX0609-08-01-05"
 FIELDS = stages.FIELDS
@@ -50,7 +60,102 @@ PROTOCOL_ATTEMPTS = 2
 MAX_INPUT_CHARS = 60000
 MAX_DOCUMENTS = 80
 MAX_PROMPT_CHARS = 180000
+BASE_MAX_COMPLETION_TOKENS = 8192
+MAX_COMPLETION_TOKENS_CAP = 16384
 SCHEMA = stages.VERSION
+
+
+def _stage_max_completion_tokens(
+    stage: str,
+    *,
+    discharge_count: int,
+    event_count: int,
+    attempt: int,
+    truncated_retry: bool = False,
+) -> int:
+    """按文书/事件规模合理配置输出预算，不截断原文；截断补核时适度放宽至受控上限。"""
+    if stage == "C":
+        estimated = 4096 + max(1, discharge_count) * max(1, event_count) * 160
+        budget = max(BASE_MAX_COMPLETION_TOKENS, min(MAX_COMPLETION_TOKENS_CAP, estimated))
+    else:
+        budget = BASE_MAX_COMPLETION_TOKENS
+    if truncated_retry or attempt > 0:
+        return min(MAX_COMPLETION_TOKENS_CAP, max(budget, 12288 if stage == "A" else MAX_COMPLETION_TOKENS_CAP))
+    return budget
+
+
+def _raw_response_content(response: Any) -> Any:
+    if not isinstance(response, Mapping):
+        return None
+    choices = response.get("choices")
+    if isinstance(choices, (list, tuple)) and choices and isinstance(choices[0], Mapping):
+        message = choices[0].get("message")
+        if isinstance(message, Mapping) and message.get("content") is not None:
+            return message.get("content")
+    if response.get("content") is not None:
+        return response.get("content")
+    return response.get("text")
+
+
+def _extract_stage_payload(response: Any) -> tuple[Any, bool]:
+    """返回 (payload, raw_text_empty)。严格解析纯 JSON 或完整闭合 JSON 代码围栏。"""
+    raw = _raw_response_content(response)
+    if isinstance(raw, Mapping):
+        return raw, False
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None, True
+    if isinstance(raw, str):
+        unwrapped = unwrap_complete_json_fence(raw).strip()
+        if unwrapped.startswith("{") and unwrapped.endswith("}"):
+            try:
+                parsed = json.loads(unwrapped)
+                if isinstance(parsed, Mapping):
+                    return parsed, False
+            except (TypeError, ValueError):
+                pass
+    payload = response_json_payload(response) if isinstance(response, Mapping) else None
+    return payload, False
+
+
+def _record_080105_failure_diagnostics(
+    *,
+    snapshot: Any,
+    execution_stage: str,
+    error_subtype: str,
+    model_called: bool,
+    finish_reason: str = "unknown",
+    prompt_tokens: int | None = None,
+    completion_tokens: int | None = None,
+    http_status: int | None = None,
+    validation_codes: tuple[str, ...] = (),
+    retry_triggered: bool = False,
+    response_truncated: bool = False,
+    evidence_verified: bool = False,
+) -> None:
+    from ...qc_workspace.execution_failure import (
+        build_model_failure_diagnostics,
+        current_diagnostic_snapshot_hash,
+        record_model_failure_diagnostics,
+    )
+
+    snap_hash = str(getattr(snapshot, "snapshot_hash", "") or current_diagnostic_snapshot_hash() or "").strip()
+    diag = build_model_failure_diagnostics(
+        rule_id=RULE_ID,
+        execution_stage=execution_stage,
+        error_subtype=error_subtype,
+        model_called=model_called,
+        finish_reason=finish_reason,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        http_status=http_status,
+        validation_codes=validation_codes,
+        executor_type="llm",
+        retry_triggered=retry_triggered,
+        response_truncated=response_truncated,
+        evidence_verified=evidence_verified,
+    )
+    if diag is not None:
+        record_model_failure_diagnostics(snap_hash, RULE_ID, diag)
 
 
 @dataclass(frozen=True)
@@ -346,6 +451,8 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
     metrics = dict(llm_call_count=0, prompt_tokens=0, completion_tokens=0, total_tokens=0, api_time=0.0)
 
     stage_errors: dict[str, str] = {}
+    stage_diagnostics: dict[str, dict[str, Any]] = {}
+    discharge_count = sum(1 for d in docs if d["source"] == "discharge_record")
 
     async def call(stage, events=()):
         events = list(events)
@@ -375,44 +482,151 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
                     "schema": stages.schema(stage, docs, events)}}
         except (ValueError, TypeError, KeyError, jsonschema.ValidationError):
             return None, "failed"
-        # 用户口径（2026-10-11）：协议违规可确定识别时重试 1 次，仍违规才拒收；传输错误不重试。
-        # 原样重发常得到相同输出，重试时附上违反的合同条款。
+        # 用户口径（2026-10-11）：协议违规或输出截断可确定识别时至多受控补核 1 次，仍失败才拒收；传输错误不重试。
+        # 原样重发常得到相同输出，重试时仅附上脱敏的合同违规/精简指令。
         attempt_prompt = stage_prompt
+        truncated_retry = False
+        stage_fail_code = "discharge_course_stage_a_failed" if stage == "A" else "discharge_course_stage_c_failed"
         for attempt in range(PROTOCOL_ATTEMPTS):
             metrics["llm_call_count"] += 1
+            call_max_tokens = _stage_max_completion_tokens(
+                stage,
+                discharge_count=discharge_count,
+                event_count=len(events),
+                attempt=attempt,
+                truncated_retry=truncated_retry,
+            )
             try:
                 call_kwargs = {
                     **structured_output_kwargs(llm_client),
-                    "max_completion_tokens": 8192,
+                    "max_completion_tokens": call_max_tokens,
                     "allow_length_retry": False,
                     "enable_thinking": False,
                     **options,
                 }
                 response = await llm_client.generate(attempt_prompt, **call_kwargs)
             except Exception as exc:
-                stage_errors[stage] = "model_timeout" if isinstance(exc, TimeoutError) else classify_luxian_0609_llm_call_failure(exc)
+                from ...qc_workspace.execution_failure import extract_http_status_from_error
+
+                subtype = "model_timeout" if isinstance(exc, TimeoutError) else classify_luxian_0609_llm_call_failure(exc)
+                stage_errors[stage] = subtype
+                http_status = extract_http_status_from_error(exc)
+                stage_diagnostics[stage] = {
+                    "execution_stage": "model_call",
+                    "error_subtype": subtype,
+                    "model_called": True,
+                    "finish_reason": "unknown",
+                    "prompt_tokens": metrics["prompt_tokens"],
+                    "completion_tokens": metrics["completion_tokens"],
+                    "http_status": http_status,
+                    "validation_codes": (stage_fail_code,),
+                    "retry_triggered": attempt > 0,
+                    "response_truncated": False,
+                    "evidence_verified": False,
+                }
+                logger.warning(
+                    "LX0609 discharge_course_stage_call_failed rule_id=%s stage=%s attempt=%d/%d "
+                    "error_subtype=%s http_status=%s docs=%d events=%d",
+                    RULE_ID, stage, attempt + 1, PROTOCOL_ATTEMPTS,
+                    subtype, http_status, discharge_count, len(events),
+                )
                 return None, "failed"
+            from ...qc_workspace.execution_failure import extract_finish_reason_from_response
+
+            finish_reason = extract_finish_reason_from_response(response)
+            resp_pt = 0
+            resp_ct = 0
             try:
                 usage = response.get("usage") or {}
+                resp_pt = int(usage.get("prompt_tokens") or 0)
+                resp_ct = int(usage.get("completion_tokens") or 0)
                 for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
                     metrics[key] += int(usage.get(key) or 0)
                 metrics["api_time"] += float(response.get("_api_time") or response.get("response_time") or 0)
                 if safe_model_output_reason(response) == "model_output_truncated":
+                    logger.warning(
+                        "LX0609 discharge_course_stage_truncated rule_id=%s stage=%s attempt=%d/%d "
+                        "finish_reason=%s max_completion_tokens=%d prompt_tokens=%d completion_tokens=%d "
+                        "docs=%d events=%d",
+                        RULE_ID, stage, attempt + 1, PROTOCOL_ATTEMPTS,
+                        finish_reason, call_max_tokens, resp_pt, resp_ct,
+                        discharge_count, len(events),
+                    )
+                    if attempt + 1 < PROTOCOL_ATTEMPTS:
+                        truncated_retry = True
+                        attempt_prompt = stages.retry_prompt(
+                            stage_prompt,
+                            ValueError("model_output_truncated"),
+                            None,
+                            stage=stage,
+                            max_prompt_chars=MAX_PROMPT_CHARS,
+                            concise_on_truncation=True,
+                        )
+                        continue
                     stage_errors[stage] = "model_output_truncated"
+                    stage_diagnostics[stage] = {
+                        "execution_stage": "response_parse",
+                        "error_subtype": "model_output_truncated",
+                        "model_called": True,
+                        "finish_reason": "length" if finish_reason == "unknown" else finish_reason,
+                        "prompt_tokens": resp_pt,
+                        "completion_tokens": resp_ct,
+                        "validation_codes": ("output_truncated", stage_fail_code),
+                        "retry_triggered": attempt > 0,
+                        "response_truncated": True,
+                        "evidence_verified": False,
+                    }
                     return None, "failed"
-                payload = response_json_payload(response)
+                payload, raw_empty = _extract_stage_payload(response)
+                if payload is None:
+                    raise stages._StageViolation(
+                        ValueError("empty model response" if raw_empty else "invalid json payload"),
+                        [stages.RETRY_HINTS["empty model response" if raw_empty else "invalid json payload"]],
+                        validation_code="empty_response" if raw_empty else "json_decode_error",
+                        execution_stage="response_parse",
+                    )
                 return stages.validate_response(stage, payload, docs, events), "complete"
             except (ValueError, TypeError, KeyError, AttributeError, jsonschema.ValidationError) as error:
+                exec_stage, validation_code, _ = stages.classify_validation_error(error, stage=stage)
+                safe_detail = describe_luxian_0609_llm_parse_failure(error, response)
+                logger.warning(
+                    "LX0609 discharge_course_stage_validation_failed rule_id=%s stage=%s attempt=%d/%d "
+                    "execution_stage=%s validation_code=%s finish_reason=%s prompt_tokens=%d "
+                    "completion_tokens=%d docs=%d events=%d detail=%s",
+                    RULE_ID, stage, attempt + 1, PROTOCOL_ATTEMPTS,
+                    exec_stage, validation_code, finish_reason, resp_pt, resp_ct,
+                    discharge_count, len(events), safe_detail,
+                )
                 if attempt + 1 == PROTOCOL_ATTEMPTS or not isinstance(response, Mapping):
-                    stage_errors[stage] = safe_model_output_reason(response)
+                    subtype = safe_model_output_reason(response)
+                    stage_errors[stage] = subtype
+                    codes = tuple(dict.fromkeys((
+                        validation_code,
+                        *(("format_repair_failed",) if attempt > 0 else ()),
+                        stage_fail_code,
+                    )))
+                    stage_diagnostics[stage] = {
+                        "execution_stage": exec_stage,
+                        "error_subtype": subtype,
+                        "model_called": True,
+                        "finish_reason": finish_reason,
+                        "prompt_tokens": resp_pt,
+                        "completion_tokens": resp_ct,
+                        "validation_codes": codes,
+                        "retry_triggered": attempt > 0,
+                        "response_truncated": subtype == "model_output_truncated",
+                        "evidence_verified": False,
+                    }
                     return None, "failed"
-                choices = response.get("choices")
-                previous = response.get("content", response.get("text"))
-                if isinstance(choices, (list, tuple)) and choices and isinstance(choices[0], Mapping):
-                    message = choices[0].get("message")
-                    if isinstance(message, Mapping):
-                        previous = message.get("content")
-                attempt_prompt = stages.retry_prompt(stage_prompt, error, previous)
+                previous = _raw_response_content(response)
+                truncated_retry = False
+                attempt_prompt = stages.retry_prompt(
+                    stage_prompt,
+                    error,
+                    previous,
+                    stage=stage,
+                    max_prompt_chars=MAX_PROMPT_CHARS,
+                )
         return None, "failed"
 
     events = _objective_events(docs)
@@ -434,6 +648,7 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
     # 且严格保护 S02/S03/S04/S05/S07/S08/S09/S12/S14。
     early_discharge_gap_reason = ""
     early_discharge_tech_error = ""
+    early_discharge_diag: dict[str, Any] | None = None
     early_treatment_forced_missing_refs: list[str] = []
     if discharges and has_early_discharge_or_refusal_signal([d["text"] for d in discharges]):
         early_assessment = await resolve_shared_early_discharge_semantics(
@@ -468,6 +683,14 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
                     pos = doc_text.find(quote_text) if quote_text else -1
                     if pos >= 0 and quote_text:
                         start, end = pos, pos + len(quote_text)
+                    elif quote_text and LUXIAN_0609_REDACTION_PLACEHOLDER.search(quote_text):
+                        redacted_span = locate_luxian_0609_redacted_quote(quote_text, doc_text)
+                        if redacted_span is not None and 0 <= redacted_span[0] < redacted_span[1] <= len(doc_text):
+                            start, end = redacted_span
+                        else:
+                            segs = [s for s in stages.segments(doc_text) if s["text"].strip()]
+                            if segs:
+                                start, end = int(segs[0]["start"]), int(segs[0]["end"])
                     else:
                         segs = [s for s in stages.segments(doc_text) if s["text"].strip()]
                         if segs:
@@ -534,7 +757,35 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
         elif scheme_b_action == "block_source_gap":
             early_discharge_gap_reason = scheme_b_reason or "source_readiness_unproven"
         elif scheme_b_action == "block_technical_error":
-            early_discharge_tech_error = scheme_b_reason or "model_invalid_output"
+            raw_early_reason = scheme_b_reason or "model_invalid_output"
+            if raw_early_reason == "evidence_grounding_failed":
+                early_discharge_tech_error = "model_invalid_output"
+            elif raw_early_reason == "model_client_unavailable":
+                early_discharge_tech_error = "model_configuration_error"
+            else:
+                early_discharge_tech_error = raw_early_reason
+            early_vcode = early_assessment.validation_code or (
+                "evidence_grounding_failed"
+                if raw_early_reason == "evidence_grounding_failed"
+                else "output_truncated"
+                if raw_early_reason == "model_output_truncated"
+                else "early_discharge_validation_failed"
+            )
+            early_discharge_diag = {
+                "execution_stage": early_assessment.failure_stage or (
+                    "evidence_validation" if raw_early_reason == "evidence_grounding_failed" else "response_parse"
+                ),
+                "error_subtype": early_discharge_tech_error,
+                "model_called": early_assessment.llm_call_count > 0,
+                "finish_reason": early_assessment.finish_reason or "unknown",
+                "prompt_tokens": early_assessment.prompt_tokens,
+                "completion_tokens": early_assessment.completion_tokens,
+                "http_status": early_assessment.http_status,
+                "validation_codes": tuple(dict.fromkeys((early_vcode, "early_discharge_validation_failed"))),
+                "retry_triggered": early_assessment.retry_triggered,
+                "response_truncated": early_discharge_tech_error == "model_output_truncated",
+                "evidence_verified": False,
+            }
     # #13 B / P0-2：当 discharge_record 完整有效且前提客观临床事件来自权威记录（非 uncertain）时，
     # 解除 automatic 模式下把 Stage C 明确 missing 无条件降级为 unresolved -> linkage_unresolved 的锁死。
     discharges_complete = bool(discharges) and all(
@@ -611,12 +862,18 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
         match["state"] == "missing" for event in published_events for match in event["matches"]
     )
     if early_discharge_tech_error and not has_independent_non_treatment_defect:
+        if early_discharge_diag is not None:
+            _record_080105_failure_diagnostics(snapshot=snapshot, **early_discharge_diag)
         return CourseOutcome("technical_error", early_discharge_tech_error, tuple(refs), facts, **metrics)
     if early_discharge_gap_reason and not has_independent_non_treatment_defect:
         return CourseOutcome("data_gap", early_discharge_gap_reason, tuple(refs), **metrics)
     if material_review_active() and stage_errors and not positive_refs:
         # A 的独立缺陷继续交付，其余情况区分模型故障与语义不确定。
-        return CourseOutcome("technical_error", stage_errors.get("A") or stage_errors["C"], tuple(refs), facts, **metrics)
+        failed_stage = "A" if "A" in stage_errors else "C"
+        diag = stage_diagnostics.get(failed_stage)
+        if diag is not None:
+            _record_080105_failure_diagnostics(snapshot=snapshot, **diag)
+        return CourseOutcome("technical_error", stage_errors[failed_stage], tuple(refs), facts, **metrics)
     if event_read_error and not positive_refs:
         return CourseOutcome("data_gap", event_read_error, tuple(refs), **metrics)
     if unresolved and state == "data_gap":
