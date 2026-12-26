@@ -609,14 +609,14 @@ def test_early_discharge_grounding_supports_redacted_placeholder_and_still_rejec
         document_index=1,
         document_ref="a" * 64,
         start=0,
-        end=40,
-        quote="患者王小明因个人原因强烈要求提前自动出院，签字确认。",
+        end=46,
+        quote="患者王小明，男，65岁，因个人原因强烈要求提前自动出院，签字确认。",
     )
     catalog = {"D01": ref}
-    # 脱敏占位引文通过 locate_luxian_0609_redacted_quote 唯一回映
+    # 脱敏占位引文先命中实际脱敏正文，再唯一回映原文
     grounded = eds._ground_span(
         raw_span_id="D01",
-        raw_quote="患者[患者姓名已脱敏]因个人原因强烈要求提前自动出院",
+        raw_quote="患者[患者姓名已脱敏]，男，65岁，因个人原因强烈要求提前自动出院",
         catalog=catalog,
         required=True,
         discharge_only=True,
@@ -634,6 +634,243 @@ def test_early_discharge_grounding_supports_redacted_placeholder_and_still_rejec
             discharge_only=True,
             field_name="self_discharge",
         )
+
+
+def test_r2_ground_span_codex_counterexamples_placeholder_cannot_swallow_negation() -> None:
+    """Codex 独立复审反例：脱敏占位符严禁吞掉“未”等普通词或否定词，必须先命中实际脱敏正文。"""
+    neg_ref = eds.GroundedSpanRef(
+        span_id="D01",
+        source_key="discharge_record",
+        document_index=1,
+        document_ref="b" * 64,
+        start=0,
+        end=9,
+        quote="患者未要求自动出院",
+    )
+    pos_ref_with_sent = eds.GroundedSpanRef(
+        span_id="D01",
+        source_key="discharge_record",
+        document_index=1,
+        document_ref="c" * 64,
+        start=0,
+        end=10,
+        quote="患者王小明要求自动出院",
+        sent_quote="患者[患者姓名已脱敏]要求自动出院",
+    )
+    pos_ref_auto_redacted = eds.GroundedSpanRef(
+        span_id="D01",
+        source_key="discharge_record",
+        document_index=1,
+        document_ref="c" * 64,
+        start=0,
+        end=16,
+        quote="患者王小明，男，65岁，要求自动出院",
+    )
+    named_neg_ref = eds.GroundedSpanRef(
+        span_id="D01",
+        source_key="discharge_record",
+        document_index=1,
+        document_ref="d" * 64,
+        start=0,
+        end=11,
+        quote="患者王小明未要求自动出院",
+        sent_quote="患者[患者姓名已脱敏]未要求自动出院",
+    )
+
+    # 反例 1：患者未要求自动出院 vs 患者要求自动出院 -> 拒绝
+    with pytest.raises(ValueError, match="evidence_grounding_failed"):
+        eds._ground_span(
+            raw_span_id="D01",
+            raw_quote="患者要求自动出院",
+            catalog={"D01": neg_ref},
+            required=True,
+            discharge_only=True,
+            field_name="self_discharge",
+        )
+
+    # 反例 2：患者未要求自动出院 vs 患者[患者姓名已脱敏]要求自动出院 -> 拒绝（禁止吞掉“未”）
+    with pytest.raises(ValueError, match="evidence_grounding_failed"):
+        eds._ground_span(
+            raw_span_id="D01",
+            raw_quote="患者[患者姓名已脱敏]要求自动出院",
+            catalog={"D01": neg_ref},
+            required=True,
+            discharge_only=True,
+            field_name="self_discharge",
+        )
+
+    # 反例 3a：患者王小明要求自动出院（实际送入模型的脱敏正文含占位）vs 患者[患者姓名已脱敏]要求自动出院 -> 通过
+    grounded = eds._ground_span(
+        raw_span_id="D01",
+        raw_quote="患者[患者姓名已脱敏]要求自动出院",
+        catalog={"D01": pos_ref_with_sent},
+        required=True,
+        discharge_only=True,
+        field_name="self_discharge",
+    )
+    assert grounded is not None and grounded.span_id == "D01"
+
+    # 反例 3b：未显式传 sent_quote 但原文含可脱敏人口学锚点 -> 自动脱敏后先命中再唯一回映 -> 通过
+    grounded_auto = eds._ground_span(
+        raw_span_id="D01",
+        raw_quote="患者[患者姓名已脱敏]，男，65岁，要求自动出院",
+        catalog={"D01": pos_ref_auto_redacted},
+        required=True,
+        discharge_only=True,
+        field_name="self_discharge",
+    )
+    assert grounded_auto is not None and grounded_auto.span_id == "D01"
+
+    # 增强反例 4：原文同时含真实姓名和否定词“未”，模型吞掉“未” -> 拒绝
+    with pytest.raises(ValueError, match="evidence_grounding_failed"):
+        eds._ground_span(
+            raw_span_id="D01",
+            raw_quote="患者[患者姓名已脱敏]要求自动出院",
+            catalog={"D01": named_neg_ref},
+            required=True,
+            discharge_only=True,
+            field_name="self_discharge",
+        )
+
+    # 增强反例 5：错误脱敏占位类型（手机号替代姓名） -> 拒绝
+    with pytest.raises(ValueError, match="evidence_grounding_failed"):
+        eds._ground_span(
+            raw_span_id="D01",
+            raw_quote="患者[手机号已脱敏]要求自动出院",
+            catalog={"D01": pos_ref_with_sent},
+            required=True,
+            discharge_only=True,
+            field_name="self_discharge",
+        )
+
+
+@pytest.mark.asyncio
+async def test_r2_early_discharge_end_to_end_redacted_negation_swallow_blocked_and_real_name_passes() -> None:
+    """正式执行链验证：占位吞否定词阻断为 technical_error，实际脱敏后的真实姓名引文（含跨句脱敏）正常通过。"""
+    from app.services.luxian_0609.llm_prompt_privacy import wrap_luxian_0609_llm_client
+
+    # 场景 A：原文“患者未要求自动出院”，模型伪造占位吞掉“未” -> 绝不错误豁免，必须拒收为 technical_error
+    rows_neg = _standard_early_discharge_rows()
+    rows_neg["discharge_record"] = ({
+        **rows_neg["discharge_record"][0],
+        "treatment_course": (
+            "入院后完善胸部CT及血常规检查。患者未要求自动出院，但住院诊疗经过中未记录具体抗感染治疗。"
+            "拟安排后续检查。"
+        ),
+        "discharge_order": "建议院外继续诊治。",
+    },)
+    session_neg = _build_ama_session(rows_by_source=rows_neg, selected_rule_ids=(RULE_ID,))
+    d_text_neg = dcc._text(rows_neg["discharge_record"][0], "discharge_record")
+    sd_idx_neg = next(
+        idx for idx, seg in enumerate(stages.segments(d_text_neg), 1)
+        if "患者未要求自动出院" in seg["text"]
+    )
+    ext_idx_neg = next(
+        idx for idx, seg in enumerate(stages.segments(d_text_neg), 1)
+        if "建议院外继续诊治" in seg["text"]
+    )
+    bad_placeholder_payload = _early_payload(
+        self_discharge_span_id=f"D{sd_idx_neg:02d}",
+        self_discharge_quote="患者[患者姓名已脱敏]要求自动出院",
+        diagnostic_workup_span_id="D01",
+        diagnostic_workup_quote="入院后完善胸部CT及血常规检查",
+        external_care_span_id=f"D{ext_idx_neg:02d}",
+    )
+    client_neg = wrap_luxian_0609_llm_client(
+        _ScriptedClient(
+            {
+                "A": [_ok_resp(_stage_a_payload(treatment="missing", evolution="present", outcome="present"))],
+                "EARLY": [_ok_resp(bad_placeholder_payload), _ok_resp(bad_placeholder_payload)],
+            }
+        ),
+        identity_values=("牟甲乙",),
+    )
+    with material_review():
+        executed_neg = await execute_luxian_0609_native_extended_document_rules(
+            rule_ids=(RULE_ID,),
+            decision_rule_ids=(RULE_ID,),
+            evidence_snapshot=session_neg.snapshot,
+            evidence_materials=session_neg.materials,
+            llm_client=client_neg,
+        )
+        reduced_neg = bind_and_reduce_luxian_0609_rule_decisions(
+            decisions=executed_neg.decisions,
+            expected_rule_ids=(RULE_ID,),
+            snapshot=session_neg.snapshot,
+            evidence_materials=session_neg.materials,
+        )
+        final_neg = _canonical_extended_result(
+            rule_id=RULE_ID,
+            snapshot=session_neg.snapshot,
+            materials=session_neg.materials,
+            result=executed_neg,
+            reduced=reduced_neg,
+        )
+    assert final_neg["status"] == "technical_error"
+    assert final_neg["reason_code"] == "model_invalid_output"
+    assert "evidence_grounding_failed" in (
+        (final_neg.get("metadata") or {}).get("model_failure_diagnostics") or {}
+    ).get("validation_codes", ())
+
+    # 场景 B：跨句脱敏（D01 含患者姓名：王小明，D02 含“患者王小明要求自动出院”）-> 模型返回脱敏引文正常通过
+    rows_pos = _standard_early_discharge_rows()
+    rows_pos["discharge_record"] = ({
+        **rows_pos["discharge_record"][0],
+        "treatment_course": (
+            "患者姓名：王小明，入院后完善胸部CT及血常规检查，暂未开展药物或手术治疗。"
+            "患者王小明要求自动出院，签字确认。"
+        ),
+        "discharge_order": "建议院外继续诊治。",
+    },)
+    session_pos = _build_ama_session(rows_by_source=rows_pos, selected_rule_ids=(RULE_ID,))
+    d_text_pos = dcc._text(rows_pos["discharge_record"][0], "discharge_record")
+    sd_idx_pos = next(
+        idx for idx, seg in enumerate(stages.segments(d_text_pos), 1)
+        if "患者王小明要求自动出院" in seg["text"]
+    )
+    ext_idx_pos = next(
+        idx for idx, seg in enumerate(stages.segments(d_text_pos), 1)
+        if "建议院外继续诊治" in seg["text"]
+    )
+    good_placeholder_payload = _early_payload(
+        self_discharge_span_id=f"D{sd_idx_pos:02d}",
+        self_discharge_quote="患者[患者姓名已脱敏]要求自动出院",
+        diagnostic_workup_span_id="D01",
+        diagnostic_workup_quote="入院后完善胸部CT及血常规检查",
+        external_care_span_id=f"D{ext_idx_pos:02d}",
+    )
+    client_pos = wrap_luxian_0609_llm_client(
+        _ScriptedClient(
+            {
+                "A": [_ok_resp(_stage_a_payload(treatment="missing", evolution="present", outcome="present"))],
+                "EARLY": [_ok_resp(good_placeholder_payload)],
+            }
+        ),
+        identity_values=("王小明",),
+    )
+    with material_review():
+        executed_pos = await execute_luxian_0609_native_extended_document_rules(
+            rule_ids=(RULE_ID,),
+            decision_rule_ids=(RULE_ID,),
+            evidence_snapshot=session_pos.snapshot,
+            evidence_materials=session_pos.materials,
+            llm_client=client_pos,
+        )
+        reduced_pos = bind_and_reduce_luxian_0609_rule_decisions(
+            decisions=executed_pos.decisions,
+            expected_rule_ids=(RULE_ID,),
+            snapshot=session_pos.snapshot,
+            evidence_materials=session_pos.materials,
+        )
+        final_pos = _canonical_extended_result(
+            rule_id=RULE_ID,
+            snapshot=session_pos.snapshot,
+            materials=session_pos.materials,
+            result=executed_pos,
+            reduced=reduced_pos,
+        )
+    assert final_pos["status"] == "compliant"
+    assert final_pos["reason_code"] == "requirement_satisfied"
 
 
 @pytest.mark.asyncio

@@ -118,6 +118,7 @@ class GroundedSpanRef:
     start: int | None
     end: int | None
     quote: str
+    sent_quote: str | None = None
 
 
 @dataclass(frozen=True)
@@ -600,6 +601,68 @@ def _normalize_span_id(raw_id: Any, catalog: Mapping[str, GroundedSpanRef]) -> s
     return None
 
 
+def _collect_client_redaction_identities(llm_client: Any) -> tuple[str, ...] | None:
+    raw_values = getattr(llm_client, "identity_values", None)
+    raw_providers = getattr(llm_client, "identity_providers", None)
+    if raw_values is None and raw_providers is None:
+        return None
+    identities: list[str] = []
+    if isinstance(raw_values, (tuple, list, set, frozenset)):
+        identities.extend(str(v) for v in raw_values if isinstance(v, str) and v)
+    if isinstance(raw_providers, (tuple, list)):
+        for provider in raw_providers:
+            if callable(provider):
+                try:
+                    for v in provider():
+                        if isinstance(v, str) and v:
+                            identities.append(v)
+                except Exception:
+                    return None
+    return tuple(dict.fromkeys(identities))
+
+
+def _attach_sent_quotes(
+    catalog: Mapping[str, GroundedSpanRef],
+    *,
+    discharge_payload: Sequence[Mapping[str, Any]],
+    clinical_payload: Sequence[Mapping[str, Any]],
+    llm_client: Any,
+) -> dict[str, GroundedSpanRef]:
+    """记录实际送入模型的脱敏片段正文，供含脱敏占位引文先匹配脱敏正文再唯一回映原文。"""
+    identities = _collect_client_redaction_identities(llm_client)
+    input_json = json.dumps(
+        {
+            "discharge_records": list(discharge_payload),
+            "clinical_records": list(clinical_payload),
+        },
+        ensure_ascii=False,
+    )
+    redacted_json = redact_luxian_0609_patient_privacy(input_json, identity_values=identities)
+    sent_by_id: dict[str, str] = {}
+    try:
+        parsed_payload = json.loads(redacted_json)
+        if isinstance(parsed_payload, dict):
+            for bucket in ("discharge_records", "clinical_records"):
+                for item in parsed_payload.get(bucket) or ():
+                    if isinstance(item, Mapping):
+                        sid = item.get("id")
+                        txt = item.get("text")
+                        if isinstance(sid, str) and isinstance(txt, str):
+                            sent_by_id[sid] = txt
+    except ValueError:
+        sent_by_id = {}
+    return {
+        sid: replace(
+            ref,
+            sent_quote=sent_by_id.get(
+                sid,
+                redact_luxian_0609_patient_privacy(ref.quote, identity_values=identities),
+            ),
+        )
+        for sid, ref in catalog.items()
+    }
+
+
 def _ground_span(
     *,
     raw_span_id: Any,
@@ -629,12 +692,16 @@ def _ground_span(
     if len(norm_quote) < 2:
         raise ValueError(f"evidence_grounding_failed:{field_name}_quote_not_in_span")
     if norm_quote not in norm_span:
-        redacted_match = (
-            locate_luxian_0609_redacted_quote(quote, ref.quote)
-            if LUXIAN_0609_REDACTION_PLACEHOLDER.search(quote)
-            else None
+        if not LUXIAN_0609_REDACTION_PLACEHOLDER.search(quote):
+            raise ValueError(f"evidence_grounding_failed:{field_name}_quote_not_in_span")
+        sent_text = (
+            ref.sent_quote
+            if ref.sent_quote is not None
+            else redact_luxian_0609_patient_privacy(ref.quote)
         )
-        if redacted_match is None:
+        if norm_quote not in _norm_text(sent_text):
+            raise ValueError(f"evidence_grounding_failed:{field_name}_quote_not_in_span")
+        if locate_luxian_0609_redacted_quote(quote, ref.quote) is None:
             raise ValueError(f"evidence_grounding_failed:{field_name}_quote_not_in_span")
     return replace(ref, quote=quote)
 
@@ -856,6 +923,13 @@ async def resolve_shared_early_discharge_semantics(
                 missing_clinical_sources=missing_sources,
             )
         )
+
+    catalog = _attach_sent_quotes(
+        catalog,
+        discharge_payload=discharge_payload,
+        clinical_payload=clinical_payload,
+        llm_client=llm_client,
+    )
 
     # 确定性临床安全复核：已执行化疗/抗肿瘤药医嘱、权威手术/输血/抢救记录
     drug_rows = [row for src, _, row in clinical_rows if src == "inpat_drug_order"]
