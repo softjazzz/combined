@@ -667,7 +667,6 @@ _NATIVE_SOURCE_FIELDS = {
         "physician_sign_datetime",
         "treatment_course",
         "current_situation",
-        "remark",
         "note",
         "record_content",
         # 054/057 读取转入诊疗计划中的抗菌药及处置（1019 C10）。
@@ -687,7 +686,6 @@ _NATIVE_SOURCE_FIELDS = {
         "physician_sign_datetime",
         "treatment_course",
         "current_situation",
-        "remark",
         "note",
         "record_content",
     ),
