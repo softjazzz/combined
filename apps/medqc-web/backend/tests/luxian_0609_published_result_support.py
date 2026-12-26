@@ -19,8 +19,8 @@ from app.services.luxian_0609.evidence_snapshot_provider import (
 
 ADMISSION_TIMELINESS_RULE_ID = "LX0609-01-01-01"
 RESCUE_TIMELINESS_RULE_ID = "LX0609-09-01-01"
-# 因上游会诊申请单来源缺失而暂停；合法发布形态只能是阶段门控 not_executed。
-PAUSED_CONSULTATION_RULE_ID = "LX0609-03-01-01"
+# 因上游会诊申请单来源缺失而仍暂停；合法发布形态只能是阶段门控 not_executed。
+PAUSED_CONSULTATION_RULE_ID = "LX0609-03-01-03"
 
 _ADMISSION_TIMES = {"within": "2026-06-01 20:00:00", "late": "2026-06-02 12:00:00"}
 _RESCUE_CONTENT = {

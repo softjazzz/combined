@@ -19,13 +19,13 @@ from typing import Any, Callable, Mapping, Sequence
 
 _RULE_IDS = ("LX0609-03-01-01", "LX0609-03-01-02", "LX0609-03-01-03", "LX0609-03-01-04")
 _FORMAL_ROUNDS = 10
-# 合成病例只有会诊意见、没有会诊申请内容：021 会诊申请单按现行口径为不适用。
+# 合成病例无会诊医嘱且无会诊申请内容：020(03-01-01) 与 021(03-01-02) 按现行口径为不适用。
 _EXPECTED_STATUS_BY_RULE = {
-    rule_id: "not_applicable" if rule_id == "LX0609-03-01-02" else "compliant"
+    rule_id: "not_applicable" if rule_id in {"LX0609-03-01-01", "LX0609-03-01-02"} else "compliant"
     for rule_id in _RULE_IDS
 }
 _EXPECTED_REASON_BY_RULE = {
-    rule_id: "trigger_absent_complete" if rule_id == "LX0609-03-01-02" else "requirement_satisfied"
+    rule_id: "trigger_absent_complete" if rule_id in {"LX0609-03-01-01", "LX0609-03-01-02"} else "requirement_satisfied"
     for rule_id in _RULE_IDS
 }
 

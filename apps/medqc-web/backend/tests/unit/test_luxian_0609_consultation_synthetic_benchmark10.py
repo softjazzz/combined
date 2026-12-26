@@ -88,8 +88,8 @@ def test_synthetic_benchmark_runs_one_warmup_and_ten_formal_rounds() -> None:
     assert all(
         item["status_by_rule"]
         == {
-            "LX0609-03-01-01": "compliant",
-            # 合成病例只有会诊意见、没有会诊申请内容，021 按现行口径不适用。
+            # 合成病例无会诊医嘱且无会诊申请内容：020 与 021 按现行口径为不适用。
+            "LX0609-03-01-01": "not_applicable",
             "LX0609-03-01-02": "not_applicable",
             "LX0609-03-01-03": "compliant",
             "LX0609-03-01-04": "compliant",
@@ -99,7 +99,7 @@ def test_synthetic_benchmark_runs_one_warmup_and_ten_formal_rounds() -> None:
     assert all(
         item["reason_code_by_rule"]
         == {
-            "LX0609-03-01-01": "requirement_satisfied",
+            "LX0609-03-01-01": "trigger_absent_complete",
             "LX0609-03-01-02": "trigger_absent_complete",
             "LX0609-03-01-03": "requirement_satisfied",
             "LX0609-03-01-04": "requirement_satisfied",
