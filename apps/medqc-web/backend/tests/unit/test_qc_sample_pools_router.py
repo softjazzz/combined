@@ -30,9 +30,10 @@ def _run_record_ref(
 # 以客户交付范围冻结测试期望，避免从被测路由反推执行清单。
 _PAUSED = {f"LX0609-{suffix}" for suffix in (
     "03-01-01 03-01-02 03-01-03 03-01-04 03-02-01 04-01-03 04-01-04 04-01-05 "
-    "04-02-02 04-02-03 04-02-04 04-02-05 04-02-07 04-04-01 04-04-02 04-05-01 "
-    "04-05-02 05-01-01 05-01-02 05-01-05 05-03-01 07-01-01 07-01-02 07-01-03 "
-    "07-02-01 07-02-02 07-03-01 07-04-01 07-04-02 08-01-03 12-02-01"
+    "04-02-02 04-02-03 04-02-04 04-02-05 04-02-06 04-02-07 04-02-08 04-02-09 "
+    "04-04-01 04-04-02 04-05-01 04-05-02 05-01-01 05-01-02 05-01-05 05-03-01 "
+    "07-01-01 07-01-02 07-01-03 07-02-01 07-02-02 07-03-01 07-04-01 07-04-02 "
+    "08-01-03 09-02-01 12-02-01"
 ).split()}
 
 
@@ -1749,7 +1750,7 @@ async def test_sample_pool_selection_and_job_freeze_share_the_authorized_source(
         )
         assert clinical.current_selection() == sources.legacy_snapshot()
     assert seen == [("read", expected), ("freeze", expected)]
-    assert response["data"]["execution_rule_count"] == 52
+    assert response["data"]["execution_rule_count"] == 48
     assert response["data"]["customer_rule_count"] == 83
 
 
@@ -1828,7 +1829,7 @@ async def test_run_sample_pool_intrinsic_validation_should_use_luxian_0609_rule_
     assert created["filters"]["execution_rule_count"] == len(expected_task_rule_ids)
     assert set(created["filters"]["paused_customer_rule_ids"]) == _PAUSED
 
-    assert created["filters"]["paused_customer_rule_count"] == 31
+    assert created["filters"]["paused_customer_rule_count"] == 35
     assert created["filters"]["selected_rule_ids"] == []
     expected_delivery = set(luxian_rule_set.rule_ids) - qc_sample_pools.get_luxian_0609_acceptance_only_rule_ids()
     assert set(created["filters"]["scoped_customer_rule_ids"]) == expected_delivery
@@ -1856,9 +1857,9 @@ def test_luxian_0609_default_rule_set_must_follow_phase_scope_and_preserve_pendi
         {"LX0609-11-01-01", "LX0609-11-02-01", "LX0609-11-02-02", "LX0609-11-03-01", "LX0609-11-03-02"}
     )
     assert len(rule_set.rule_ids) == 85
-    assert len(executable_ids) == 54
+    assert len(executable_ids) == 50
     assert set(excluded_ids).isdisjoint(set(rule_set.rule_ids))
-    assert len(pending_ids) == 36
+    assert len(pending_ids) == 40
     assert set(pending_ids) == _PAUSED | excluded_ids
 
 @pytest.mark.asyncio
@@ -1928,8 +1929,8 @@ async def test_run_sample_pool_should_skip_paused_customer_rules_but_keep_catalo
 
     created = workspace_service.create_batch_job_calls[0]
     assert paused.isdisjoint(created["filters"]["rule_ids"])
-    assert created["filters"]["rule_count"] == 52
-    assert response["data"]["rule_count"] == 52
+    assert created["filters"]["rule_count"] == 48
+    assert response["data"]["rule_count"] == 48
     assert len(sample_validation_rule_sets.get_luxian_0609_sample_validation_rule_set().rule_ids) == 85
 
 
@@ -2632,8 +2633,11 @@ async def test_grouped_full_luxian_run_assigns_paused_rules_to_family_delivery_s
         for child in child_calls
         for rule_id in child["filters"]["rule_ids"]
     }
+    assert {"LX0609-04-02-06", "LX0609-04-02-08", "LX0609-04-02-09", "LX0609-09-02-01"} <= set(
+        children_by_family["extended_document"]["filters"]["paused_customer_rule_ids"]
+    )
     assert len(all_delivery_rule_ids) == 83
-    assert len(all_execution_rule_ids) == 52
+    assert len(all_execution_rule_ids) == 48
     assert all_delivery_rule_ids == set(
         sample_validation_rule_sets.get_luxian_0609_sample_validation_rule_set().rule_ids
     ) - qc_sample_pools.get_luxian_0609_acceptance_only_rule_ids()
