@@ -211,3 +211,52 @@ def test_wp_a_h01_full_window_rule_never_bypasses_coverage_guard() -> None:
         )
     assert guarded.evidence_state is EvidenceState.DATA_GAP
     assert guarded.reason_code == "source_readiness_unproven"
+
+
+def test_clinical_source_contract_columns_within_sync_reader_policy() -> None:
+    """跨端永久门禁：业务端读取列不得超出同步端 reader_policy.json 的列级只读授权。"""
+    import json
+    from pathlib import Path
+
+    from app.services import clinical_source_contract as csc
+    from app.services.luxian_0609.clinical_material_policy import clinical_source_keys
+
+    for table in ("transfer_in_record", "transfer_out_record"):
+        assert "remark" not in set(_NATIVE_SOURCE_FIELDS.get(table, ()))
+        assert "remark" not in set(_SNAPSHOT_SOURCE_FIELDS.get(table, ()))
+
+    policy_path = (
+        Path(__file__).resolve().parents[4]
+        / "medqc-data-integration"
+        / "tools"
+        / "reader_policy.json"
+    )
+    assert policy_path.is_file(), f"同步端列授权策略文件缺失: {policy_path}"
+    policy = json.loads(policy_path.read_text(encoding="utf-8"))["sources"]
+
+    drifts: dict[str, list[str]] = {}
+    for table in sorted(clinical_source_keys(csc.TABLES)):
+        spec = policy.get(table)
+        if spec is None or spec.get("full"):
+            continue
+        allowed = set(spec.get("projection") or ()) | set(spec.get("required") or ())
+        candidate_pg_cols = {
+            col
+            for col in (
+                allowed
+                | set(_NATIVE_SOURCE_FIELDS.get(table, ()))
+                | set(_SNAPSHOT_SOURCE_FIELDS.get(table, ()))
+            )
+            if col == col.lower()
+        }
+        _, selected = csc.read_columns(
+            table, candidate_pg_cols, primary_documents_only=True
+        )
+        extra = sorted(selected - allowed)
+        if extra:
+            drifts[table] = extra
+
+    assert not drifts, (
+        "业务端取材白名单包含超出 medqc-data-integration/tools/reader_policy.json "
+        f"列级只读授权的字段，将导致生产 medqc_cdm_ro 返回 select_denied: {drifts}"
+    )

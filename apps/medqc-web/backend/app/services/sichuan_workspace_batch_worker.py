@@ -3502,6 +3502,11 @@ async def _run_batch_attempt(
         def _material_failed_record(record, identity, code, *, stage):
             from .material_admission import safe_material_failure
             failure = safe_material_failure(code)
+            logger.warning(
+                "batch_record_material_failed stage=%s code=%s",
+                stage,
+                failure["code"],
+            )
             return {"record_id": identity[2], "visit_id": identity[2],
                     "record_key": CaseRef(*identity).as_key(), "failed_record": True,
                     "material_failure": failure, "_live_case": identity,
