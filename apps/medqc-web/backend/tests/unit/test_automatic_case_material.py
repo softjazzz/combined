@@ -238,6 +238,84 @@ def test_receipt_and_operation_must_match_current_contract():
     )
 
 
+def test_prior_activation_receipt_verified_only_for_non_bootstrap_contract_upgrade():
+    from app.services.cdm_publication_evidence import target_hash, verified_receipt
+
+    upgraded_contract = {
+        "source_epoch": "epoch",
+        "mapping_hash": "mapping-v2",
+        "activation": 2,
+        "bootstrap_required": False,
+    }
+    prior_receipt = {
+        "source_epoch": "epoch",
+        "mapping_hash": "mapping-v1",
+        "activation": 1,
+        "source_key_hash": "source",
+        "generation": 1,
+        "target_key_hash": "target",
+    }
+    prior_operation = {
+        "source_epoch": "epoch",
+        "mapping_hash": "mapping-v1",
+        "interface_name": "web.labtest_master",
+        "queue_hash": target_hash(["mapping-v1", 1]),
+        "operation_id": "op-v1",
+        "commit_order": 1,
+    }
+
+    # 无-bootstrap 增量升级后，带完整历史 operation 证明的旧代际回执应通过核验
+    assert verified_receipt(
+        "web.labtest_master", upgraded_contract, prior_receipt, [prior_operation]
+    )
+    # 若合同要求 bootstrap_required=True，旧代际回执必须拒绝
+    assert not verified_receipt(
+        "web.labtest_master",
+        {**upgraded_contract, "bootstrap_required": True},
+        prior_receipt,
+        [prior_operation],
+    )
+    # 缺失 bootstrap_required 标志时按 fail-closed 拒绝旧代际
+    assert not verified_receipt(
+        "web.labtest_master",
+        {"source_epoch": "epoch", "mapping_hash": "mapping-v2", "activation": 2},
+        prior_receipt,
+        [prior_operation],
+    )
+    # 同代际篡改 mapping_hash 必须拒绝
+    assert not verified_receipt(
+        "web.labtest_master",
+        upgraded_contract,
+        {**prior_receipt, "activation": 2},
+        [{**prior_operation, "queue_hash": target_hash(["mapping-v1", 2])}],
+    )
+    # 跨代际复用同一 mapping_hash（非增量投影升级）必须拒绝
+    assert not verified_receipt(
+        "web.labtest_master",
+        {**upgraded_contract, "mapping_hash": "mapping-v1"},
+        prior_receipt,
+        [prior_operation],
+    )
+    # 未来代际 activation 必须拒绝
+    assert not verified_receipt(
+        "web.labtest_master",
+        upgraded_contract,
+        {**prior_receipt, "activation": 3},
+        [{**prior_operation, "queue_hash": target_hash(["mapping-v1", 3])}],
+    )
+    # 跨 source_epoch 必须拒绝
+    assert not verified_receipt(
+        "web.labtest_master",
+        upgraded_contract,
+        {**prior_receipt, "source_epoch": "other-epoch"},
+        [{**prior_operation, "source_epoch": "other-epoch"}],
+    )
+    # 无对应历史 operation 账本支撑时必须拒绝
+    assert not verified_receipt(
+        "web.labtest_master", upgraded_contract, prior_receipt, []
+    )
+
+
 def test_owner_attested_positive_defect_survives_unrelated_missing_source():
     from test_luxian_0609_decision_binding import _snapshot, _decision
     from app.services.automatic_material_scope import guard_decision

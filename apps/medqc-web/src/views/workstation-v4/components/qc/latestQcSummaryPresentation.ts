@@ -77,7 +77,7 @@ export function resolveResultPresentation(
     if (confirmedIssues > 0) {
       return {
         resultStatus: 'priority',
-        resultLabel: '需优先复核',
+        resultLabel: `确定问题 ${confirmedIssues}`,
         issueSummary: `确定问题 ${confirmedIssues}`,
         latestQcTime: formatQcCompletedAt(summary.completedAt),
       }
@@ -198,7 +198,7 @@ export function resolveResultPresentation(
   if (nonCompliant > 0) {
     return {
       resultStatus: 'priority',
-      resultLabel: '需优先复核',
+      resultLabel: `${QC_RESULT_STATUS_LABELS.non_compliant} ${nonCompliant}`,
       issueSummary,
       latestQcTime: formatQcCompletedAt(summary.completedAt),
     }

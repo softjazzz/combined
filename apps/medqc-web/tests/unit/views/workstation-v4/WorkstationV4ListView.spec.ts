@@ -660,7 +660,7 @@ describe('P0-1, P0-3, P0-4 & confirmedOnly contract regressions', () => {
       { confirmedOnly: true },
     )
     expect(withConfirmed.resultStatus).toBe('priority')
-    expect(withConfirmed.resultLabel).toBe('需优先复核')
+    expect(withConfirmed.resultLabel).toBe('确定问题 3')
     expect(withConfirmed.issueSummary).toBe('确定问题 3')
     expect(withConfirmed.issueSummary).not.toContain('数据不足')
     expect(withConfirmed.issueSummary).not.toContain('待核实')

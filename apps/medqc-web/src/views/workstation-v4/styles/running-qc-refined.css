@@ -1202,7 +1202,7 @@
   font-weight: 600;
 }
 
-/* 紧凑复核表格：消除 760px 最小宽撑爆容器，让 1280/1366/1440 下操作列完整可视 */
+/* 紧凑复核表格：统一 <colgroup> 列宽与 th/td 边距，确保 1280/1366/1440/1920 全尺寸列线精准对齐、4 项操作完整可视不裁切 */
 .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table) {
   width: 100%;
   min-width: 0;
@@ -1211,43 +1211,48 @@
 
 .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th),
 .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__row > td:nth-child(n)) {
-  padding-left: 8px;
-  padding-right: 8px;
+  padding-left: 10px;
+  padding-right: 10px;
 }
 
+.running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__col-select),
 .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__selection-heading),
 .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__selection-cell),
 .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(1)) {
-  width: 36px;
-  max-width: 36px !important;
-  padding-left: 6px;
+  width: 38px;
+  max-width: 38px !important;
+  padding-left: 8px;
   padding-right: 4px !important;
 }
 
+.running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__col-patient),
 .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(2)) {
   width: auto;
   min-width: 0;
 }
 
+.running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__col-dept),
 .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(3)) {
-  width: 104px;
+  width: 112px;
 }
 
-/* 质控结论列：状态标签 + 次要说明两行，放宽避免中文逐字换行 */
+.running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__col-conclusion),
 .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(4)) {
-  width: 220px;
+  width: 128px;
 }
 
+.running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__col-time),
 .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(5)) {
-  width: 124px;
+  width: 132px;
 }
 
+.running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__col-actions),
 .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__action-heading),
 .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__action-cell),
 .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(6)) {
-  width: 232px;
-  padding-left: 6px;
-  padding-right: 6px;
+  width: 286px;
+  padding-left: 8px;
+  padding-right: 12px;
   white-space: nowrap;
 }
 
@@ -1287,8 +1292,8 @@
 .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__row > td:nth-child(5)),
 .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__latest-qc-cell) {
   overflow: hidden;
-  padding-left: 6px;
-  padding-right: 6px;
+  padding-left: 10px;
+  padding-right: 10px;
   font-size: 12px;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1374,7 +1379,7 @@
   }
 
   .running-qc-apple .review-workbench-split {
-    grid-template-columns: minmax(0, 1fr) 320px;
+    grid-template-columns: minmax(0, 1fr) 304px;
     gap: 12px;
   }
 
@@ -1384,10 +1389,11 @@
 
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th),
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__row > td:nth-child(n)) {
-    padding-left: 7px;
-    padding-right: 7px;
+    padding-left: 8px;
+    padding-right: 8px;
   }
 
+  .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__col-select),
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__selection-heading),
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__selection-cell),
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(1)) {
@@ -1397,24 +1403,38 @@
     padding-right: 4px !important;
   }
 
+  .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__col-dept),
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(3)) {
-    width: 104px;
+    width: 96px;
   }
 
+  .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__col-conclusion),
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(4)) {
-    width: 200px;
+    width: 118px;
   }
 
+  .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__col-time),
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(5)) {
-    width: 120px;
+    width: 124px;
   }
 
+  .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__row > td:nth-child(5)),
+  .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__latest-qc-cell) {
+    padding-left: 8px;
+    padding-right: 8px;
+  }
+
+  .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__col-actions),
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__action-heading),
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__action-cell),
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(6)) {
-    width: 228px;
-    padding-left: 5px;
-    padding-right: 6px;
+    width: 266px;
+    padding-left: 6px;
+    padding-right: 10px;
+  }
+
+  .running-qc-apple :deep(.qc-record-result-table__view-button) {
+    padding: 0 5px;
   }
 
   .running-qc-apple :deep(.preview-heading) {
@@ -1437,8 +1457,8 @@
   }
 
   .running-qc-apple .review-workbench-split {
-    grid-template-columns: minmax(0, 1fr) 308px;
-    gap: 12px;
+    grid-template-columns: minmax(0, 1fr) 292px;
+    gap: 10px;
   }
 
   .running-qc-apple .review-workbench-list {
@@ -1451,34 +1471,38 @@
     padding-right: 6px;
   }
 
+  .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__col-dept),
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(3)) {
-    width: 96px;
+    width: 90px;
   }
 
+  .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__col-conclusion),
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(4)) {
-    width: 174px;
+    width: 112px;
   }
 
+  .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__col-time),
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(5)) {
-    width: 116px;
+    width: 118px;
   }
 
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__row > td:nth-child(5)),
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__latest-qc-cell) {
-    padding-left: 5px;
-    padding-right: 5px;
+    padding-left: 6px;
+    padding-right: 6px;
   }
 
+  .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__col-actions),
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__action-heading),
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__action-cell),
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(6)) {
-    width: 224px;
+    width: 256px;
     padding-left: 4px;
-    padding-right: 5px;
+    padding-right: 8px;
   }
 
   .running-qc-apple :deep(.qc-record-result-table__view-button) {
-    padding: 0 7px;
+    padding: 0 4px;
   }
 
   .running-qc-apple :deep(.preview-heading h2) {
@@ -1498,7 +1522,7 @@
   }
 
   .running-qc-apple .review-workbench-split {
-    grid-template-columns: minmax(0, 1fr) 296px;
+    grid-template-columns: minmax(0, 1fr) 272px;
     gap: 10px;
   }
 
@@ -1508,11 +1532,12 @@
     padding-right: 5px;
   }
 
+  .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__col-select),
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__selection-heading),
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__selection-cell),
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(1)) {
-    width: 34px;
-    max-width: 34px !important;
+    width: 30px;
+    max-width: 30px !important;
     padding-left: 4px;
     padding-right: 2px !important;
   }
@@ -1526,48 +1551,53 @@
     height: 22px;
   }
 
+  .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__col-dept),
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(3)) {
-    width: 88px;
+    width: 82px;
   }
 
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__department) {
-    font-size: 12.5px;
+    font-size: 12px;
   }
 
+  .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__col-conclusion),
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(4)) {
-    width: 118px;
+    width: 104px;
   }
 
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__summary-item) {
-    font-size: 12.5px;
+    font-size: 12px;
   }
 
+  .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__col-time),
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(5)) {
-    width: 112px;
+    width: 114px;
   }
 
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__row > td:nth-child(5)),
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__latest-qc-cell) {
     padding-left: 4px;
     padding-right: 4px;
-    font-size: 12px;
+    font-size: 11.5px;
   }
 
+  .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__col-actions),
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__action-heading),
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__action-cell),
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(6)) {
-    width: 224px;
+    width: 244px;
     padding-left: 4px;
-    padding-right: 4px;
+    padding-right: 6px;
+  }
+
+  .running-qc-apple :deep(.qc-record-result-table__action-group) {
+    gap: 1px;
   }
 
   .running-qc-apple :deep(.qc-record-result-table__view-button) {
     height: 25px;
-    padding: 0 7px;
-  }
-
-  .running-qc-apple :deep(.qc-record-result-table__view-button + .qc-record-result-table__view-button) {
-    margin-left: 3px;
+    padding: 0 3px;
+    font-size: 11.5px;
   }
 
   .running-qc-apple :deep(.preview-heading) {

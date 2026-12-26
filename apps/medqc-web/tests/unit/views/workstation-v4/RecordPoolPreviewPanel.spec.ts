@@ -52,7 +52,7 @@ describe('RecordPoolPreviewPanel 病历池右侧预览', () => {
     expect(text).toContain('已出院')
     expect(text).toContain('神经内科')
     expect(text).toContain('7 天')
-    expect(text).toContain('需优先复核')
+    expect(text).toContain('确定问题 2')
     expect(text).toContain('确定问题 2 · 数据不足 1')
   })
 

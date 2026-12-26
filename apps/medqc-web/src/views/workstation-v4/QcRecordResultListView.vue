@@ -588,7 +588,7 @@ const metricItems = computed<QcRecordMetricItem[]>(() => [
     : []),
   {
     key: 'priority',
-    label: '需优先复核',
+    label: '确定问题',
     value: statusCount(qcSummary.value.statusCounts, 'non_compliant'),
   },
   ...(!confirmedResultsOnly.value
