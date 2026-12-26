@@ -9,6 +9,14 @@
   >
     <div class="qc-record-result-table__scroll">
       <table class="qc-record-result-table__table">
+        <colgroup v-if="compactReview">
+          <col class="qc-record-result-table__col-select">
+          <col class="qc-record-result-table__col-patient">
+          <col class="qc-record-result-table__col-dept">
+          <col class="qc-record-result-table__col-conclusion">
+          <col class="qc-record-result-table__col-time">
+          <col class="qc-record-result-table__col-actions">
+        </colgroup>
         <thead>
           <tr>
             <th
@@ -138,7 +146,7 @@
                 data-testid="qc-record-conclusion-status"
               >{{ row.resultLabel }}</span>
               <span
-                v-if="carePhase === 'inpatient' || compactReview"
+                v-if="(carePhase === 'inpatient' || compactReview) && conclusionDetailParts(row).length > 0"
                 class="qc-record-result-table__summary-items"
               >
                 <template
@@ -160,7 +168,7 @@
                 </template>
               </span>
               <span
-                v-else
+                v-else-if="!(carePhase === 'inpatient' || compactReview)"
                 class="qc-record-result-table__summary-text"
               >{{ row.issueSummary }}</span>
             </td>
@@ -171,46 +179,53 @@
               {{ formatDisplayTime(row.latestQcTime) }}
             </td>
             <td class="qc-record-result-table__action-cell">
-              <button
+              <div
                 v-if="compactReview"
-                class="qc-record-result-table__view-button"
-                type="button"
-                :aria-label="`查看${row.patientName || '当前病历'}病历文书`"
-                @click.stop="emit('open-record', row.recordKey)"
+                class="qc-record-result-table__action-group"
               >
-                查看病历
-              </button>
-              <button
-                v-if="compactReview && row.resultStatus !== 'not-run'"
-                class="qc-record-result-table__view-button"
-                data-testid="open-saved-result"
-                type="button"
-                :aria-label="`查看${row.patientName || row.visitId || '当前病历'}质控结果`"
-                @click.stop="emit('open-full', row.recordKey)"
-              >
-                查看结果
-              </button>
-              <button
-                v-if="compactReview && showBriefAction && row.visitId && row.patientId && row.instituteId"
-                class="qc-record-result-table__view-button"
-                data-testid="open-doctor-workstation"
-                type="button"
-                :aria-label="`进入${row.patientName || row.visitId || '当前病历'}医生工作台`"
-                @click.stop="emit('open-workstation', row.recordKey)"
-              >
-                医生工作台
-              </button>
-              <button
-                v-if="compactReview && showBriefAction && row.visitId"
-                class="qc-record-result-table__view-button qc-record-result-table__view-button--brief"
-                data-testid="open-ai-brief"
-                type="button"
-                :aria-label="`查看${row.patientName || row.visitId || '当前病历'}AI 速读`"
-                @click.stop="emit('open-brief', row.recordKey)"
-              >
-                <MqIcon name="ai_brief" :size="14" />
-                AI 速读
-              </button>
+                <button
+                  class="qc-record-result-table__view-button"
+                  type="button"
+                  :aria-label="`查看${row.patientName || '当前病历'}病历文书`"
+                  @click.stop="emit('open-record', row.recordKey)"
+                >
+                  查看病历
+                </button>
+                <button
+                  v-if="row.resultStatus !== 'not-run'"
+                  class="qc-record-result-table__view-button"
+                  data-testid="open-saved-result"
+                  type="button"
+                  :aria-label="`查看${row.patientName || row.visitId || '当前病历'}质控结果`"
+                  @click.stop="emit('open-full', row.recordKey)"
+                >
+                  查看结果
+                </button>
+                <button
+                  v-if="showBriefAction && row.visitId && row.patientId && row.instituteId"
+                  class="qc-record-result-table__view-button"
+                  data-testid="open-doctor-workstation"
+                  type="button"
+                  :aria-label="`进入${row.patientName || row.visitId || '当前病历'}医生工作台`"
+                  @click.stop="emit('open-workstation', row.recordKey)"
+                >
+                  医生工作台
+                </button>
+                <button
+                  v-if="showBriefAction && row.visitId"
+                  class="qc-record-result-table__view-button qc-record-result-table__view-button--brief"
+                  data-testid="open-ai-brief"
+                  type="button"
+                  :aria-label="`查看${row.patientName || row.visitId || '当前病历'}AI 速读`"
+                  @click.stop="emit('open-brief', row.recordKey)"
+                >
+                  <MqIcon
+                    name="ai_brief"
+                    :size="13"
+                  />
+                  AI 速读
+                </button>
+              </div>
               <button
                 v-if="!compactReview"
                 class="qc-record-result-table__result-button"
@@ -733,9 +748,9 @@ function togglePageSelection(event: Event) {
   outline-offset: 3px;
 }
 
-/* 主从复核列表：与病历池列表同一套外观（患者 / 住院号、科室、摘要、最近质控、查看胶囊）。 */
+/* 主从复核列表：对齐表头与数据列、克制无色块状态点、轻量文字操作，彻底杜绝红绿块噪点与右侧裁切。 */
 .qc-record-result-table--compact-review .qc-record-result-table__table {
-  min-width: 760px;
+  min-width: 720px;
   table-layout: fixed;
 }
 
@@ -748,39 +763,46 @@ function togglePageSelection(event: Event) {
   padding-left: 10px;
 }
 
+.qc-record-result-table--compact-review .qc-record-result-table__col-select,
 .qc-record-result-table--compact-review .qc-record-result-table__selection-heading,
 .qc-record-result-table--compact-review .qc-record-result-table__selection-cell,
 .qc-record-result-table--compact-review th:nth-child(1) {
-  width: 40px;
-  max-width: 40px !important;
+  width: 38px;
+  max-width: 38px !important;
   padding-left: 8px;
   padding-right: 4px !important;
 }
+.qc-record-result-table--compact-review .qc-record-result-table__col-patient,
 .qc-record-result-table--compact-review th:nth-child(2) {
   width: auto;
-  min-width: 160px;
 }
+.qc-record-result-table--compact-review .qc-record-result-table__col-dept,
 .qc-record-result-table--compact-review th:nth-child(3) {
-  width: 108px;
+  width: 112px;
 }
-/* 质控结论列放宽，避免中文逐字换行 */
+.qc-record-result-table--compact-review .qc-record-result-table__col-conclusion,
 .qc-record-result-table--compact-review th:nth-child(4) {
-  width: 240px;
+  width: 128px;
 }
+.qc-record-result-table--compact-review .qc-record-result-table__col-time,
 .qc-record-result-table--compact-review th:nth-child(5) {
-  width: 126px;
+  width: 132px;
 }
+.qc-record-result-table--compact-review .qc-record-result-table__col-actions,
 .qc-record-result-table--compact-review .qc-record-result-table__action-heading,
 .qc-record-result-table--compact-review .qc-record-result-table__action-cell,
 .qc-record-result-table--compact-review th:nth-child(6) {
-  width: 232px;
-  padding-left: 6px;
-  padding-right: 8px;
+  width: 274px;
+  padding-left: 8px;
+  padding-right: 12px;
 }
 .qc-record-result-table--compact-review .qc-record-result-table__table thead th {
   font-size: 12px;
   font-weight: 500;
   text-align: left;
+}
+.qc-record-result-table--compact-review .qc-record-result-table__table thead th.qc-record-result-table__action-heading {
+  text-align: right;
 }
 
 .qc-record-result-table--compact-review .qc-record-result-table__patient-name {
@@ -826,11 +848,56 @@ function togglePageSelection(event: Event) {
   font-size: 12px;
 }
 .qc-record-result-table--compact-review .qc-record-result-table__summary {
-  min-width: 220px;
+  min-width: 0;
   text-align: left;
+}
+/* 紧凑列表结论状态：去红绿底块，改用极克制的 6px 语义圆点 + 清晰字重层级 */
+.qc-record-result-table--compact-review .qc-record-result-table__conclusion.mq-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+  font-variant-numeric: tabular-nums;
+}
+.qc-record-result-table--compact-review .qc-record-result-table__conclusion.mq-status--success {
+  background: transparent;
+  color: var(--mq-text-secondary);
+  font-weight: 500;
+}
+.qc-record-result-table--compact-review .qc-record-result-table__conclusion.mq-status--success::before {
+  background: #22c55e;
+  opacity: 0.78;
+}
+.qc-record-result-table--compact-review .qc-record-result-table__conclusion.mq-status--danger {
+  background: transparent;
+  color: var(--mq-danger-text);
+  font-weight: 600;
+}
+.qc-record-result-table--compact-review .qc-record-result-table__conclusion.mq-status--danger::before {
+  background: var(--mq-danger-icon);
+}
+.qc-record-result-table--compact-review .qc-record-result-table__conclusion.mq-status--warning {
+  background: transparent;
+  color: var(--mq-text-primary);
+  font-weight: 500;
+}
+.qc-record-result-table--compact-review .qc-record-result-table__conclusion.mq-status--info {
+  background: transparent;
+  color: var(--mq-text-primary);
+  font-weight: 500;
 }
 .qc-record-result-table--compact-review .qc-record-result-table__summary-items {
   justify-content: flex-start;
+  margin-top: 2px;
+  padding-left: 12px;
 }
 
 .qc-record-result-table--compact-review .qc-record-result-table__summary-item {
@@ -843,20 +910,20 @@ function togglePageSelection(event: Event) {
   text-overflow: ellipsis;
   white-space: nowrap;
   overflow-wrap: normal;
+  font-variant-numeric: tabular-nums;
 }
 .qc-record-result-table--compact-review .qc-record-result-table__summary-item--issue {
   color: var(--mq-danger-text);
+  font-weight: 500;
 }
 .qc-record-result-table--compact-review .qc-record-result-table__row td:nth-child(n) {
-  height: 64px;
+  height: 62px;
   padding-top: 8px;
   padding-bottom: 8px;
 }
 .qc-record-result-table--compact-review .qc-record-result-table__row td:nth-child(5),
 .qc-record-result-table--compact-review .qc-record-result-table__latest-qc-cell {
   overflow: hidden;
-  padding-right: 8px;
-  padding-left: 8px;
   color: var(--mq-text-tertiary);
   font-size: var(--mq-font-12);
   font-variant-numeric: tabular-nums;
@@ -868,45 +935,60 @@ function togglePageSelection(event: Event) {
   color: #c4ccd7;
 }
 
-/* 「查看」胶囊：与病历池一致，浅灰底，悬停与当前行转浅蓝 */
+/* 行内操作组：轻量透明文字按钮，悬停浅蓝底，杜绝 60 枚灰块堆砌与横向裁切 */
+.qc-record-result-table__action-group {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  max-width: 100%;
+  flex-wrap: nowrap;
+}
 .qc-record-result-table__view-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   height: 26px;
-  padding: 0 8px;
+  padding: 0 6px;
   border: 0;
-  border-radius: 999px;
-  background: var(--mq-bg-muted);
-  color: var(--mq-text-primary);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--mq-text-secondary);
   font: inherit;
   font-size: 12px;
   font-weight: 500;
+  line-height: 26px;
   white-space: nowrap;
   cursor: pointer;
   transition:
     background-color 140ms ease,
     color 140ms ease;
 }
-.qc-record-result-table__view-button:hover,
+.qc-record-result-table__view-button:hover {
+  background: color-mix(in srgb, var(--mq-brand-600) 10%, transparent);
+  color: var(--mq-brand-600);
+}
 .qc-record-result-table__row--active .qc-record-result-table__view-button {
+  color: var(--mq-text-primary);
+}
+.qc-record-result-table__row--active .qc-record-result-table__view-button:hover {
   background: color-mix(in srgb, var(--mq-brand-600) 12%, transparent);
   color: var(--mq-brand-700);
 }
-.qc-record-result-table__view-button + .qc-record-result-table__view-button {
-  margin-left: 4px;
-}
-/* AI 速读入口：品牌蓝浅底，与普通「查看」按钮区分 */
+/* AI 速读入口：克制品牌蓝文字，悬停柔和浅蓝底，不抢主视觉 */
 .qc-record-result-table__view-button--brief {
-  display: inline-flex;
-  align-items: center;
   gap: 3px;
-  vertical-align: middle;
-  background: var(--mq-brand-tint-10);
+  background: transparent;
   color: var(--mq-brand-600);
-  font-weight: 600;
+  font-weight: 500;
+}
+.qc-record-result-table__row--active .qc-record-result-table__view-button--brief {
+  color: var(--mq-brand-600);
 }
 .qc-record-result-table__view-button--brief:hover,
-.qc-record-result-table__row--active .qc-record-result-table__view-button--brief {
-  background: var(--mq-brand-gradient);
-  color: #ffffff;
+.qc-record-result-table__row--active .qc-record-result-table__view-button--brief:hover {
+  background: color-mix(in srgb, var(--mq-brand-600) 12%, transparent);
+  color: var(--mq-brand-700);
 }
 .qc-record-result-table__view-button:focus-visible {
   outline: 2px solid var(--mq-brand-600);

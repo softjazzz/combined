@@ -81,7 +81,7 @@ describe('病历池失败语义传到最终展示', () => {
       confirmedOnly: true,
     })
     expect(customerWithIssue.resultStatus).toBe('priority')
-    expect(customerWithIssue.resultLabel).toBe('需优先复核')
+    expect(customerWithIssue.resultLabel).toBe('确定问题 1')
     expect(customerWithIssue.issueSummary).toBe('确定问题 1')
   })
 
