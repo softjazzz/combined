@@ -20,18 +20,16 @@ from app.services.luxian_0609_rule_catalog import (
 
 # 按逐项验收和来源合同暂停，不能按手术或会诊前缀批量扩展范围。
 EVENT_RULE_IDS = tuple("LX0609-" + item for item in (
-    "03-01-04", "03-02-01",
+    "03-02-01",
     "05-01-02", "05-01-05",
-    "04-01-03", "04-01-04", "04-01-05",
     "04-02-02", "04-02-03", "04-02-04", "04-02-05",
     "04-04-01", "04-04-02",
-    "04-05-01", "04-05-02", "05-01-01",
+    "05-01-01",
     "11-01-01", "11-02-01", "11-02-02",
     "07-01-01", "07-01-02", "07-01-03", "07-02-01", "07-02-02",
     "07-03-01", "07-04-01", "07-04-02", "11-03-01", "11-03-02",
 ))
 SPECIFIC_REASONS = {
-    "LX0609-03-01-04": "consultation_source_document_unavailable_customer_scope",
     "LX0609-03-02-01": "difficult_discussion_source_validation_pending",
     "LX0609-04-02-04": "implant_five_field_real_gold_pending",
     "LX0609-04-04-01": "anesthesia_visit_sources_unavailable_customer_scope",
@@ -80,7 +78,9 @@ def test_death_consultation_and_other_existing_pauses_are_preserved():
     assert set(executable) == set(kept)
     assert paused == ()
     assert get_luxian_0609_phase_scope("LX0609-08-01-03").pending_reason_code == "frontpage_comparison_policy_pending"
-    assert get_luxian_0609_phase_scope("LX0609-03-01-01").pending_reason_code == "consultation_source_document_unavailable_customer_scope"
+    assert get_luxian_0609_phase_scope("LX0609-03-01-02").pending_reason_code == "consultation_source_document_unavailable_customer_scope"
+    assert get_luxian_0609_phase_scope("LX0609-03-01-03").pending_reason_code == "consultation_source_document_unavailable_customer_scope"
+    assert get_luxian_0609_phase_scope("LX0609-04-02-07").pending_reason_code == "consultation_source_document_unavailable_customer_scope"
     assert get_luxian_0609_phase_scope("LX0609-05-03-01").pending_reason_code == "treatment_event_order_course_real_gold_pending"
 
 

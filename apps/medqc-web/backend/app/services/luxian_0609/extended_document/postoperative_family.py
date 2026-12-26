@@ -14,8 +14,10 @@ from typing import Any, Mapping, Sequence
 from app.services.document_assembly.signatures import course_physician_signatures
 
 from ..course_body_fact_extraction import (
+    CourseBodyDocument,
     CourseBodyExtraction,
-    extract_course_body_facts,
+    extract_senior_round_facts,
+    extract_surgeon_round_facts,
 )
 from ..decision_model import RuleDecision
 from ..evidence_material import (
@@ -69,6 +71,98 @@ _LABEL_SURGERY_NAME_RE = re.compile(r"(?:手术名称|手术方式)\s*[:：]\s*(
 _LABEL_SURGERY_CODE_RE = re.compile(r"手术编码\s*[:：]\s*([^\r\n；;]+)")
 _LABEL_SURGERY_BEGIN_RE = re.compile(r"(?:手术开始时间|手术时间)\s*[:：]\s*([^\r\n；;]+)")
 _LABEL_SURGERY_END_RE = re.compile(r"手术结束时间\s*[:：]\s*([^\r\n；;]+)")
+# 宽召回线索：日常病程仅在标题/作者/正文出现上级医师称谓线索时才作为 04-05-02 候选交给模型做语义核验。
+_DAILY_SENIOR_ROUND_CLUE_RE = re.compile(
+    r"(?:主任|副主任|主治|上级|教授|科主任|医疗组长|带组)"
+)
+
+
+def _daily_row_has_senior_round_clue(row: Mapping[str, Any]) -> bool:
+    if not isinstance(row.get("record_content"), str) or not row["record_content"].strip():
+        return False
+    combined = " ".join(
+        _clean(row.get(key))
+        for key in (
+            "document_title",
+            "title",
+            "author_name",
+            "author_title",
+            "author_signature",
+            "doctor_signature",
+            "record_content",
+        )
+        if _clean(row.get(key))
+    )
+    return bool(combined and _DAILY_SENIOR_ROUND_CLUE_RE.search(combined))
+
+
+_SURGEON_ROUND_ACTION_CLUE_RE = re.compile(
+    r"(?:查房|查看|查视|巡诊|看望|探视|访视|床旁|查体|指示|指导|评估|意见|嘱|随访)"
+)
+
+
+def _row_has_surgeon_round_clue(
+    row: Mapping[str, Any],
+    *,
+    surgeon_tokens: frozenset[str],
+    other_surgeon_tokens: frozenset[str] = frozenset(),
+    window_kind: str = "postop",
+) -> bool:
+    """04-05-01 可选模型语义复核的宽召回过滤：仅对正文含目标术者姓名或未指名术者/主刀且有查房/查看动词的行调用模型。
+
+    纯标题边界、仅提及“手术由××完成”而无查房/查看叙述、已明确归属其他姓名主刀（如“张伟主刀医师”）、
+    另一台手术术者本人书写且未提及本台术者的匿名“术者查房”、以及仅写“术前”却落入另一台术后窗口的记录
+    均由确定性路径排除，不触发额外模型调用。
+    """
+
+    content = row.get("record_content")
+    if not isinstance(content, str) or not content.strip():
+        return False
+    body_compact = re.sub(r"\s+", "", _clean(content)).lower()
+    if not body_compact or not _SURGEON_ROUND_ACTION_CLUE_RE.search(body_compact):
+        return False
+    if any(token in body_compact for token in surgeon_tokens if token):
+        return True
+    if "术者" not in body_compact and "主刀" not in body_compact:
+        return False
+    if other_surgeon_tokens and other_surgeon_tokens.intersection(
+        _course_record_physician_tokens(row)
+    ):
+        return False
+    if window_kind == "postop" and "术前" in body_compact and "术后" not in body_compact:
+        return False
+    if re.search(r"[\u4e00-\u9fff]{2,4}(?:术者|主刀)", body_compact):
+        return False
+    return True
+
+
+def _enrich_course_body_documents(
+    body_documents: Sequence[CourseBodyDocument],
+    body_refs: Mapping[tuple[str, int], str],
+    candidates: Sequence[tuple[str, int, Mapping[str, Any]]],
+) -> tuple[CourseBodyDocument, ...]:
+    row_by_ref = {
+        body_refs[(source, ordinal)]: row
+        for source, ordinal, row in candidates
+        if (source, ordinal) in body_refs
+    }
+    enriched: list[CourseBodyDocument] = []
+    for doc in body_documents:
+        row = row_by_ref.get(doc.document_ref, {})
+        enriched.append(
+            CourseBodyDocument(
+                document_ref=doc.document_ref,
+                source_type=doc.source_type,
+                body=doc.body,
+                document_title=_clean(row.get("document_title") or row.get("title")),
+                author_name=_clean(
+                    row.get("author_name")
+                    or row.get("author_signature")
+                    or row.get("doctor_signature")
+                ),
+            )
+        )
+    return tuple(enriched)
 
 
 def _extract_labelled_field(row: Mapping[str, Any], fields: Sequence[str], pattern: re.Pattern[str]) -> str:
@@ -800,12 +894,20 @@ async def execute_postoperative_family(
     )
     daily_rows, daily_error = (
         source_rows(evidence_materials, "daily_course_record", cache=cache)
-        if "LX0609-04-05-01" in selected_set
+        if {"LX0609-04-05-01", "LX0609-04-05-02"}.intersection(selected_set)
         else ((), "")
     )
-    daily_scope_complete = (
+    postop_01_scope_complete = (
         evidence_materials.permits_absence("daily_course_record")
+        and evidence_materials.permits_absence("senior_course_record")
+        and evidence_materials.permits_absence("postsurg_firstcourse_record")
         if "LX0609-04-05-01" in selected_set
+        else True
+    )
+    postop_02_scope_complete = (
+        evidence_materials.permits_absence("senior_course_record")
+        and evidence_materials.permits_absence("daily_course_record")
+        if "LX0609-04-05-02" in selected_set
         else True
     )
     senior_rows, senior_error = (
@@ -1056,14 +1158,14 @@ async def execute_postoperative_family(
                     )
                 )
             elif (
-                (daily_error or senior_error)
+                (daily_error or senior_error or postop_first_error)
                 if rule_id == "LX0609-04-05-01"
-                else senior_error
+                else (senior_error or daily_error)
             ):
                 final_state, reason_code = "data_gap", (
-                    daily_error or senior_error
+                    daily_error or senior_error or postop_first_error
                     if rule_id == "LX0609-04-05-01"
-                    else senior_error
+                    else (senior_error or daily_error)
                 )
             elif rule_id == "LX0609-04-05-01" and any(
                 event.surgeon_names
@@ -1103,7 +1205,7 @@ async def execute_postoperative_family(
                             > (event.surgery_end_time + timedelta(hours=72)).date()
                         )
                     )
-                    dated_candidates = tuple(
+                    dated_senior_candidates = tuple(
                         ("senior_course_record", ordinal, row)
                         for ordinal, row in enumerate(senior_rows)
                         if (value := _row_time(row)) is not None
@@ -1114,12 +1216,30 @@ async def execute_postoperative_family(
                             for event in mature_events
                         )
                     )
+                    dated_daily_candidates = tuple(
+                        ("daily_course_record", ordinal, row)
+                        for ordinal, row in enumerate(daily_rows)
+                        if (value := _row_time(row)) is not None
+                        and _daily_row_has_senior_round_clue(row)
+                        and any(
+                            event.surgery_end_time
+                            <= value
+                            <= event.surgery_end_time + timedelta(hours=72)
+                            for event in mature_events
+                        )
+                    )
+                    dated_candidates = (*dated_senior_candidates, *dated_daily_candidates)
                     undated_senior_rows = tuple(
                         row
                         for row in senior_rows
                         if _row_time(row) is None
                         and isinstance(row.get("record_content"), str)
                         and row["record_content"].strip()
+                    ) + tuple(
+                        row
+                        for row in daily_rows
+                        if _row_time(row) is None
+                        and _daily_row_has_senior_round_clue(row)
                     )
                     body_states: dict[tuple[str, int], str] = {}
                     body_issue = ""
@@ -1144,8 +1264,11 @@ async def execute_postoperative_family(
                                 "data_gap", "source_readiness_unproven"
                             )
                         else:
-                            extraction = await extract_course_body_facts(
-                                body_documents, llm_client
+                            enriched_docs = _enrich_course_body_documents(
+                                body_documents, body_refs, candidates
+                            )
+                            extraction = await extract_senior_round_facts(
+                                enriched_docs, llm_client
                             )
                             body_states = {
                                 key: extraction.states.get(ref, "unknown")
@@ -1173,22 +1296,37 @@ async def execute_postoperative_family(
                             if (value := _row_time(row)) is not None
                             and event.surgery_end_time <= value <= deadline
                         )
-                        # 只核正文存在，不评价临床充分性；日期和纯签名不能代替查房正文。
+                        dated_daily_senior_rows = tuple(
+                            row
+                            for row in daily_rows
+                            if (value := _row_time(row)) is not None
+                            and event.surgery_end_time <= value <= deadline
+                            and _daily_row_has_senior_round_clue(row)
+                        )
                         matched_senior_rows = tuple(
                             row
                             for ordinal, row in enumerate(senior_rows)
                             if any(row is candidate for candidate in dated_senior_rows)
                             and body_states.get(("senior_course_record", ordinal))
                             == "present"
+                        ) + tuple(
+                            row
+                            for ordinal, row in enumerate(daily_rows)
+                            if any(
+                                row is candidate
+                                for candidate in dated_daily_senior_rows
+                            )
+                            and body_states.get(("daily_course_record", ordinal))
+                            == "present"
                         )
                         selected_postoperative_rows.extend(
                             matched_senior_rows or dated_senior_rows
                         )
-                        senior_round_times = [
+                        senior_round_times = sorted(
                             value.isoformat(sep=" ")
                             for row in matched_senior_rows
                             if (value := _row_time(row)) is not None
-                        ]
+                        )
                         event_fact = {
                             **_event_display_base(event),
                             "deadline": deadline.isoformat(sep=" "),
@@ -1211,16 +1349,34 @@ async def execute_postoperative_family(
                             # 已有查房但无法定位日期，不能据此宣称72小时内缺少查房。
                             unresolved_senior_time = True
                             selected_postoperative_rows.extend(undated_senior_rows)
-                        elif not senior_round_times and dated_senior_rows:
-                            if any(
+                        elif not senior_round_times and (
+                            any(
                                 body_states.get(("senior_course_record", ordinal))
                                 == "unknown"
                                 for ordinal, row in enumerate(senior_rows)
-                                if any(row is candidate for candidate in dated_senior_rows)
-                            ):
-                                unresolved_senior_semantics = True
-                            else:
-                                unresolved_senior_body = True
+                                if any(
+                                    row is candidate for candidate in dated_senior_rows
+                                )
+                            )
+                            or any(
+                                body_states.get(("daily_course_record", ordinal))
+                                == "unknown"
+                                for ordinal, row in enumerate(daily_rows)
+                                if any(
+                                    row is candidate
+                                    for candidate in dated_daily_senior_rows
+                                )
+                            )
+                        ):
+                            unresolved_senior_semantics = True
+                        elif not senior_round_times and body_issue and (
+                            dated_senior_rows or dated_daily_senior_rows
+                        ):
+                            # 窗口内存在待核验候选（上级查房或含上级称谓的日常病程），但抽取阶段因
+                            # 资料缺口或模型异常未完成核验，不得落入 unmet_events 误判不合规。
+                            pass
+                        elif not senior_round_times and dated_senior_rows:
+                            unresolved_senior_body = True
                         elif not senior_round_times:
                             unmet_events.append(
                                 {
@@ -1229,12 +1385,18 @@ async def execute_postoperative_family(
                                 }
                             )
                     if unmet_events:
-                        # 逐台确定缺失（窗口到期、窗口内无任何查房、也无可能落入窗口的无日期查房）
-                        # 不受其他台正文未决或模型失败影响。
-                        final_state, reason_code = (
-                            "non_compliant",
-                            "required_document_missing",
-                        )
+                        # 缺失判定前须确认上级查房和日常病程来源均允许缺项判定，
+                        # 避免同步未证明完整时误报临床缺陷。
+                        if not postop_02_scope_complete:
+                            final_state, reason_code = (
+                                "data_gap",
+                                "source_readiness_unproven",
+                            )
+                        else:
+                            final_state, reason_code = (
+                                "non_compliant",
+                                "required_document_missing",
+                            )
                     elif body_issue:
                         assert extraction is not None
                         final_state, reason_code = (
@@ -1331,24 +1493,273 @@ async def execute_postoperative_family(
                     definite_missing_events: list[str] = []
                     empty_body_events = []
                     unresolved_time_events = []
+                    unresolved_surgeon_semantics = False
+                    surgeon_llm_failure: tuple[str, str] | None = None
+                    # 术后首次病程记录（如深夜手术次日零点后书写）一并纳入 D+1..D+3 病程覆盖。
+                    all_postop_course_rows = (*daily_rows, *senior_rows, *postop_first_rows)
                     undated_course_rows = tuple(
                         row
-                        for row in (*daily_rows, *senior_rows)
+                        for row in all_postop_course_rows
                         if _row_time(row) is None and _course_row_has_body(row)
                     )
-                    for event in surgery_events:
+                    source_labeled_postop_rows = (
+                        *(("daily_course_record", idx, row) for idx, row in enumerate(daily_rows)),
+                        *(("senior_course_record", idx, row) for idx, row in enumerate(senior_rows)),
+                        *(
+                            ("postsurg_firstcourse_record", idx, row)
+                            for idx, row in enumerate(postop_first_rows)
+                        ),
+                    )
+                    source_labeled_preop_rows = (
+                        *(("daily_course_record", idx, row) for idx, row in enumerate(daily_rows)),
+                        *(("senior_course_record", idx, row) for idx, row in enumerate(senior_rows)),
+                    )
+                    # 预扫全部已成熟台次的术者查房确定性结果，并把需要语义复核的候选统一合批为
+                    # 至多 1 次受控模型调用（严格遵守 max_llm_calls_per_rule=1）。
+                    def _det_surgeon_round_in(
+                        target_event: _PostoperativeSurgeryEvent,
+                        window_start: datetime,
+                        window_end: datetime,
+                        candidate_rows: Sequence[Mapping[str, Any]],
+                    ) -> Mapping[str, Any] | None:
+                        return next(
+                            (
+                                row
+                                for row in sorted(
+                                    candidate_rows,
+                                    key=lambda item: _row_time(item)
+                                    or datetime.max,
+                                )
+                                if (record_time := _row_time(row)) is not None
+                                and window_start <= record_time <= window_end
+                                and _course_row_has_body(row)
+                                and target_event.surgeon_tokens
+                                and target_event.surgeon_tokens.intersection(
+                                    _course_record_physician_tokens(row)
+                                    | _title_round_physician_tokens(
+                                        row,
+                                        candidate_tokens=target_event.surgeon_tokens,
+                                    )
+                                    | _body_surgeon_round_tokens(
+                                        row,
+                                        candidate_tokens=target_event.surgeon_tokens,
+                                    )
+                                )
+                            ),
+                            None,
+                        )
+
+                    event_round_plan: list[dict[str, Any]] = []
+                    batched_unique_rows: list[tuple[str, int, Mapping[str, Any]]] = []
+                    batched_unique_keys: set[tuple[str, int]] = set()
+                    batched_event_doc_specs: list[
+                        tuple[int, str, int, Mapping[str, Any], tuple[str, ...]]
+                    ] = []
+                    batched_seen_event_doc_keys: set[tuple[int, str, int]] = set()
+
+                    for event_idx, event in enumerate(surgery_events):
                         assert event.surgery_end_time is not None
-                        selected_postoperative_rows.extend(event.member_rows)
-                        required_dates = {
-                            (event.surgery_end_time + timedelta(days=offset)).date()
-                            for offset in (1, 2, 3)
-                        }
                         event_window = _postoperative_window_gate(
                             surgery_events=(event,),
                             horizon_rows=horizon_rows,
                             horizon_error=horizon_error,
                         )
                         if event_window is not None:
+                            event_round_plan.append(
+                                {
+                                    "mature": False,
+                                    "surgeon_round_row": None,
+                                    "preop_round_row": None,
+                                    "postop_llm_candidates": (),
+                                    "preop_llm_candidates": (),
+                                }
+                            )
+                            continue
+                        date_only = event.surgery_time_date_only
+                        postop_win_start = event.surgery_end_time
+                        postop_win_end = event.surgery_end_time + (
+                            timedelta(days=2) - timedelta(microseconds=1)
+                            if date_only
+                            else timedelta(hours=_SURGEON_ROUND_WINDOW_HOURS)
+                        )
+                        surgeon_round_row = _det_surgeon_round_in(
+                            event,
+                            postop_win_start,
+                            postop_win_end,
+                            all_postop_course_rows,
+                        )
+                        preop_win_start = (
+                            event.surgery_begin_time
+                            - timedelta(hours=_SURGEON_ROUND_WINDOW_HOURS)
+                            if event.surgery_begin_time is not None
+                            else None
+                        )
+                        preop_win_end = (
+                            event.surgery_begin_time
+                            + (
+                                timedelta(days=1) - timedelta(microseconds=1)
+                                if date_only
+                                else timedelta()
+                            )
+                            if event.surgery_begin_time is not None
+                            else None
+                        )
+                        preop_round_row = (
+                            _det_surgeon_round_in(
+                                event,
+                                preop_win_start,
+                                preop_win_end,
+                                (*daily_rows, *senior_rows),
+                            )
+                            if preop_win_start is not None and preop_win_end is not None
+                            else None
+                        )
+                        other_event_surgeons = frozenset().union(
+                            *(
+                                other.surgeon_tokens
+                                for other_idx, other in enumerate(surgery_events)
+                                if other_idx != event_idx
+                            )
+                        ) - event.surgeon_tokens
+                        postop_llm_candidates = (
+                            tuple(
+                                (src, idx, row)
+                                for src, idx, row in source_labeled_postop_rows
+                                if (rt := _row_time(row)) is not None
+                                and postop_win_start <= rt <= postop_win_end
+                                and _row_has_surgeon_round_clue(
+                                    row,
+                                    surgeon_tokens=event.surgeon_tokens,
+                                    other_surgeon_tokens=other_event_surgeons,
+                                    window_kind="postop",
+                                )
+                            )
+                            if event.surgeon_names and surgeon_round_row is None
+                            else ()
+                        )
+                        preop_llm_candidates = (
+                            tuple(
+                                (src, idx, row)
+                                for src, idx, row in source_labeled_preop_rows
+                                if (rt := _row_time(row)) is not None
+                                and preop_win_start is not None
+                                and preop_win_end is not None
+                                and preop_win_start <= rt <= preop_win_end
+                                and _row_has_surgeon_round_clue(
+                                    row,
+                                    surgeon_tokens=event.surgeon_tokens,
+                                    other_surgeon_tokens=other_event_surgeons,
+                                    window_kind="preop",
+                                )
+                            )
+                            if event.surgeon_names
+                            and preop_round_row is None
+                            and preop_win_start is not None
+                            and preop_win_end is not None
+                            else ()
+                        )
+                        for src, idx, row in (*postop_llm_candidates, *preop_llm_candidates):
+                            if (src, idx) not in batched_unique_keys:
+                                batched_unique_keys.add((src, idx))
+                                batched_unique_rows.append((src, idx, row))
+                            ev_key = (event_idx, src, idx)
+                            if ev_key not in batched_seen_event_doc_keys:
+                                batched_seen_event_doc_keys.add(ev_key)
+                                batched_event_doc_specs.append(
+                                    (event_idx, src, idx, row, event.surgeon_names)
+                                )
+                        event_round_plan.append(
+                            {
+                                "mature": True,
+                                "surgeon_round_row": surgeon_round_row,
+                                "preop_round_row": preop_round_row,
+                                "postop_llm_candidates": postop_llm_candidates,
+                                "preop_llm_candidates": preop_llm_candidates,
+                            }
+                        )
+
+                    batched_sr_states: dict[tuple[int, str, int], str] = {}
+                    if batched_event_doc_specs:
+                        try:
+                            base_body_docs, base_body_refs = course_body_candidate_inputs(
+                                snapshot=evidence_snapshot,
+                                materials=evidence_materials,
+                                candidates=batched_unique_rows,
+                            )
+                        except (ValueError, EvidenceMaterialUnavailable):
+                            sr_extraction = CourseBodyExtraction(
+                                "data_gap", "source_readiness_unproven"
+                            )
+                        else:
+                            base_doc_by_ref = {
+                                doc.document_ref: doc for doc in base_body_docs
+                            }
+                            batched_docs: list[CourseBodyDocument] = []
+                            spec_ref_by_key: dict[tuple[int, str, int], str] = {}
+                            for (
+                                event_idx,
+                                src,
+                                idx,
+                                row,
+                                target_surgeons,
+                            ) in batched_event_doc_specs:
+                                raw_ref = base_body_refs[(src, idx)]
+                                base_doc = base_doc_by_ref[raw_ref]
+                                composite_ref = f"e{event_idx}:{raw_ref}"
+                                spec_ref_by_key[(event_idx, src, idx)] = composite_ref
+                                batched_docs.append(
+                                    CourseBodyDocument(
+                                        document_ref=composite_ref,
+                                        source_type=base_doc.source_type,
+                                        body=base_doc.body,
+                                        document_title=_clean(
+                                            row.get("document_title") or row.get("title")
+                                        ),
+                                        author_name=_clean(
+                                            row.get("author_name")
+                                            or row.get("author_signature")
+                                            or row.get("doctor_signature")
+                                        ),
+                                        target_surgeons=target_surgeons,
+                                    )
+                                )
+                            all_target_surgeons = tuple(
+                                dict.fromkeys(
+                                    name
+                                    for _, _, _, _, names in batched_event_doc_specs
+                                    for name in names
+                                )
+                            )
+                            sr_extraction = await extract_surgeon_round_facts(
+                                batched_docs,
+                                surgeon_names=all_target_surgeons,
+                                llm_client=llm_client,
+                            )
+                            if sr_extraction.state == "ready":
+                                batched_sr_states = {
+                                    key: sr_extraction.states.get(comp_ref, "unknown")
+                                    for key, comp_ref in spec_ref_by_key.items()
+                                }
+                        course_body_extractions.append(sr_extraction)
+                        if sr_extraction.state != "ready":
+                            surgeon_llm_failure = (
+                                (
+                                    "technical_error"
+                                    if sr_extraction.state == "technical_error"
+                                    else "data_gap"
+                                ),
+                                sr_extraction.reason_code,
+                            )
+
+                    for event_idx, event in enumerate(surgery_events):
+                        assert event.surgery_end_time is not None
+                        selected_postoperative_rows.extend(event.member_rows)
+                        required_dates = {
+                            (event.surgery_end_time + timedelta(days=offset)).date()
+                            for offset in (1, 2, 3)
+                        }
+                        plan = event_round_plan[event_idx]
+                        if not plan["mature"]:
                             pending_window_events.append(event.document_id)
                             event_facts.append(
                                 {
@@ -1365,7 +1776,7 @@ async def execute_postoperative_family(
                             continue
                         dated_postop_rows = tuple(
                             row
-                            for row in (*daily_rows, *senior_rows)
+                            for row in all_postop_course_rows
                             if (record_time := _row_time(row)) is not None
                             and record_time.date() in required_dates
                         )
@@ -1413,69 +1824,49 @@ async def execute_postoperative_family(
                                 )
                             )
 
-                        def surgeon_round_in(
-                            window_start: datetime,
-                            window_end: datetime,
-                            candidate_rows: Sequence[Mapping[str, Any]],
-                        ) -> Mapping[str, Any] | None:
-                            # 院方口径：术者须亲自在术前24小时内、术后24小时内查房。
-                            return next(
-                                (
+                        surgeon_round_row = plan["surgeon_round_row"]
+                        preop_round_row = plan["preop_round_row"]
+                        postop_llm_candidates = plan["postop_llm_candidates"]
+                        preop_llm_candidates = plan["preop_llm_candidates"]
+                        if surgeon_llm_failure is None:
+                            if surgeon_round_row is None and postop_llm_candidates:
+                                matched_postop = [
                                     row
-                                    for row in sorted(
-                                        candidate_rows,
-                                        key=lambda item: _row_time(item)
+                                    for src, idx, row in sorted(
+                                        postop_llm_candidates,
+                                        key=lambda item: _row_time(item[2])
                                         or datetime.max,
                                     )
-                                    if (record_time := _row_time(row)) is not None
-                                    and window_start <= record_time <= window_end
-                                    and _course_row_has_body(row)
-                                    and event.surgeon_tokens
-                                    and event.surgeon_tokens.intersection(
-                                        _course_record_physician_tokens(row)
-                                        | _title_round_physician_tokens(
-                                            row,
-                                            candidate_tokens=event.surgeon_tokens,
-                                        )
-                                        | _body_surgeon_round_tokens(
-                                            row,
-                                            candidate_tokens=event.surgeon_tokens,
-                                        )
+                                    if batched_sr_states.get((event_idx, src, idx))
+                                    == "present"
+                                ]
+                                if matched_postop:
+                                    surgeon_round_row = matched_postop[0]
+                                elif any(
+                                    batched_sr_states.get((event_idx, src, idx))
+                                    == "unknown"
+                                    for src, idx, _row in postop_llm_candidates
+                                ):
+                                    unresolved_surgeon_semantics = True
+                            if preop_round_row is None and preop_llm_candidates:
+                                matched_preop = [
+                                    row
+                                    for src, idx, row in sorted(
+                                        preop_llm_candidates,
+                                        key=lambda item: _row_time(item[2])
+                                        or datetime.max,
                                     )
-                                ),
-                                None,
-                            )
-
-                        # 用户口径（2026-10-22）：只有手术日期、无具体时刻时按自然日核对——
-                        # 术前认手术前一日及当日，术后24小时认手术当日及次日。
-                        date_only = event.surgery_time_date_only
-                        surgeon_round_row = surgeon_round_in(
-                            event.surgery_end_time,
-                            event.surgery_end_time
-                            + (
-                                timedelta(days=2) - timedelta(microseconds=1)
-                                if date_only
-                                else timedelta(hours=_SURGEON_ROUND_WINDOW_HOURS)
-                            ),
-                            # 术者本人签署的术后首次病程也是术后查房记录；
-                            # 仅参与身份/24小时时窗核对，不替代术后三日病程覆盖。
-                            (*daily_rows, *senior_rows, *postop_first_rows),
-                        )
-                        preop_round_row = (
-                            surgeon_round_in(
-                                event.surgery_begin_time
-                                - timedelta(hours=_SURGEON_ROUND_WINDOW_HOURS),
-                                event.surgery_begin_time
-                                + (
-                                    timedelta(days=1) - timedelta(microseconds=1)
-                                    if date_only
-                                    else timedelta()
-                                ),
-                                (*daily_rows, *senior_rows),
-                            )
-                            if event.surgery_begin_time is not None
-                            else None
-                        )
+                                    if batched_sr_states.get((event_idx, src, idx))
+                                    == "present"
+                                ]
+                                if matched_preop:
+                                    preop_round_row = matched_preop[0]
+                                elif any(
+                                    batched_sr_states.get((event_idx, src, idx))
+                                    == "unknown"
+                                    for src, idx, _row in preop_llm_candidates
+                                ):
+                                    unresolved_surgeon_semantics = True
                         for round_row in (preop_round_row, surgeon_round_row):
                             if round_row is not None:
                                 selected_postoperative_rows.append(round_row)
@@ -1534,7 +1925,7 @@ async def execute_postoperative_family(
                     if (
                         (definite_missing_events or unmet_events)
                         and rule_id == "LX0609-04-05-01"
-                        and not daily_scope_complete
+                        and not postop_01_scope_complete
                     ):
                         final_state, reason_code = "data_gap", "source_unavailable"
                     elif definite_missing_events:
@@ -1543,6 +1934,13 @@ async def execute_postoperative_family(
                         final_state, reason_code = (
                             "non_compliant",
                             "requirement_violated",
+                        )
+                    elif surgeon_llm_failure is not None:
+                        final_state, reason_code = surgeon_llm_failure
+                    elif unresolved_surgeon_semantics:
+                        final_state, reason_code = (
+                            "data_gap",
+                            "semantic_extraction_unresolved",
                         )
                     elif (
                         missing_surgeon_events
@@ -1596,20 +1994,26 @@ async def execute_postoperative_family(
                             for item in event_facts
                         ),
                     }
-                    display.append(
-                        (
-                            rule_id,
-                            {
-                                "verification_kind": "postoperative_three_day_coverage_check",
-                                "performed_surgery_count": len(surgery_events),
-                                "surgery_events": event_facts,
-                                "unmet_surgery_events": unmet_events,
-                                "missing_surgeon_events": missing_surgeon_events,
-                                "unresolved_course_time_events": unresolved_time_events,
-                                **legacy_summary_facts,
-                            },
+                    # 当术者查房语义复核因模型故障或语义未决终止时（与 04-05-02 对齐），
+                    # 不附带含 unmet_surgery_events 的三日覆盖展示事实，避免客户界面误导为缺查房。
+                    if definite_missing_events or (
+                        surgeon_llm_failure is None
+                        and not unresolved_surgeon_semantics
+                    ):
+                        display.append(
+                            (
+                                rule_id,
+                                {
+                                    "verification_kind": "postoperative_three_day_coverage_check",
+                                    "performed_surgery_count": len(surgery_events),
+                                    "surgery_events": event_facts,
+                                    "unmet_surgery_events": unmet_events,
+                                    "missing_surgeon_events": missing_surgeon_events,
+                                    "unresolved_course_time_events": unresolved_time_events,
+                                    **legacy_summary_facts,
+                                },
+                            )
                         )
-                    )
             postoperative_document_refs = _postoperative_document_refs(
                 snapshot=evidence_snapshot,
                 materials=evidence_materials,

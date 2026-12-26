@@ -69,6 +69,8 @@ class MeasureCheckOutcome:
     api_time: float = 0.0
     # 建议 ref -> 模型标注为附条件（前提未成立）的措施原文；由下游决定是否计为缺项。
     conditional_measures: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    # 逐项核对中全部措施均已由真实受控证据确认 matched / reasoned_non_execution 的建议 ref。
+    verified_refs: frozenset[str] = field(default_factory=frozenset)
 
     @property
     def has_missing(self) -> bool:
@@ -156,8 +158,11 @@ def _prompt(
         "不能遗漏任何一项措施，即使它没有执行证据。非药物措施中由顿号并列的独立动作必须分别输出，"
         "顿号仅连接穴位、部位时，measure只摘治疗动作原话（例如中药贴敷），部位原话放generic。"
         "measure中不得含顿号，禁止把整串建议作为一项、只用其中一个动作证明整串已执行。"
-        "每项措施只能在该建议的candidates中找执行证据：医嘱（inpat_*_order）开立了该措施，或病程写明已实施该措施"
-        "（只写建议、拟、计划不算已实施）。找到时evidence_ref填候选ref，quote为该候选原文中证明执行的连续原文"
+        "每项措施只能在该建议的candidates中找执行证据：有效住院医嘱（inpat_*_order）开立了该措施，"
+        "或正式检查检验/手术报告（exam_item_report、labtest_item_report、surgery_record）证实已完成，"
+        "或病程/出院记录明确写明已实际实施该措施（只写建议、拟、计划、安排均不算已实施）。"
+        "严禁将请会诊医嘱本身（如请××科会诊、院内会诊、急会诊）当作会诊建议的落实证据！"
+        "找到时evidence_ref填候选ref，quote为该候选原文中证明执行的连续原文"
         "（逐字摘录，不超过80字）；找不到时evidence_ref与quote均为空字符串。"
         "找到候选后先逐字摘出它实际开立或实施的动作executed_action（不超过40字，必须在quote内），"
         "再比较该动作与measure，action_relation只取matched/unrelated/uncertain/not_found/reasoned_non_execution。"
@@ -286,6 +291,15 @@ def _parse(
             issues.append(_ReviewIssue("quote not in candidate", position + ".quote", quote, _RETRY_HINTS["quote not in candidate"]))
         if not _normalize(action) or len(action) > MAX_MEASURE_CHARS or _normalize(action) not in normalized_quote:
             issues.append(_ReviewIssue("action not in evidence", position + ".executed_action", action, _RETRY_HINTS["action not in evidence"]))
+        if relation == "matched" and getattr(candidates_by_ref[internal], "is_consultation_request_order", False):
+            # 严禁将会诊申请/会诊医嘱本身当作普通会诊建议的落实证据。
+            if not re.search(r"会诊|协诊", measure):
+                issues.append(_ReviewIssue(
+                    "consultation order cannot prove implementation",
+                    position + ".evidence_ref",
+                    evidence,
+                    "请会诊医嘱本身不能作为会诊建议已落实的证据；须核对实际诊疗医嘱、检查检验报告或已实施病程",
+                ))
         if relation == "reasoned_non_execution":
             reason = item["non_execution_reason"]
             if (candidates_by_ref[internal].source_key not in {
@@ -316,7 +330,11 @@ def _parse(
             raise gap
     if issues:
         raise _ReviewViolation(issues)
-    return result, {ref: tuple(values) for ref, values in conditional_by_ref.items()}
+    verified = frozenset(
+        ref for ref, missing_vals in result.items()
+        if counts.get(ref, 0) > 0 and not missing_vals
+    )
+    return result, {ref: tuple(values) for ref, values in conditional_by_ref.items()}, verified
 
 
 _RETRY_HINTS = {
@@ -371,7 +389,9 @@ async def check_consultation_measures(
             completion_tokens += usage[1]
             total_tokens += usage[2]
             api_time += usage[3]
-            missing, conditional = _parse(response, completed, candidates_by_ref, allowed_refs, ref_by_alias)
+            missing, conditional, verified_refs = _parse(
+                response, completed, candidates_by_ref, allowed_refs, ref_by_alias
+            )
             break
         except (ValueError, TypeError, KeyError, IndexError, AttributeError) as error:
             # 剩余预算放不下补核时按末次处理（2026-10-23 会诊时间预算）。
@@ -389,7 +409,7 @@ async def check_consultation_measures(
             attempt_prompt = _review_retry_prompt(prompt, error, response, "\nRECOMMENDATIONS_JSON=")
 
     return MeasureCheckOutcome("ready", missing, calls, prompt_tokens, completion_tokens, total_tokens,
-                               api_time or perf_counter() - started, conditional)
+                               api_time or perf_counter() - started, conditional, verified_refs)
 
 
 def apply_measure_check(

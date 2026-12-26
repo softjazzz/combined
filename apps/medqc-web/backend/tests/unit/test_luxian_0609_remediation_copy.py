@@ -344,16 +344,17 @@ def _full_synthetic_frozen_material() -> dict[str, Any]:
 
 def test_52_rule_registry_matches_rule_master_and_exact_group_counts() -> None:
     validate_remediation_copy_registry_against_rule_master()
-    assert len(ALL_REMEDIATION_COPY_SPECS) == 52
-    assert len(REMEDIATION_COPY_RULE_IDS) == 52
+    assert len(ALL_REMEDIATION_COPY_SPECS) == 59
+    assert len(REMEDIATION_COPY_RULE_IDS) == 59
     assert REMEDIATION_COPY_RULE_IDS == default_enabled_luxian_0609_rule_ids()
 
     counts = {g: sum(1 for s in ALL_REMEDIATION_COPY_SPECS if s.group == g) for g in ("A", "B", "C", "D")}
-    assert counts == {"A": 7, "B": 12, "C": 7, "D": 26}
+    assert counts == {"A": 7, "B": 12, "C": 7, "D": 33}
 
-    # 03-01-01/03/04 保留原有 AI 草稿机制，不得混入 52 条注册表
+    # 03-01-01/04 已恢复启用进入 59 条注册表（Group D 指引），03-01-03 仍暂停不在注册表内；原有草稿试点 ID 集合不变
     assert REMEDIATION_DRAFT_RULE_IDS == {"LX0609-03-01-01", "LX0609-03-01-03", "LX0609-03-01-04"}
-    assert REMEDIATION_COPY_RULE_IDS.isdisjoint(REMEDIATION_DRAFT_RULE_IDS)
+    assert {"LX0609-03-01-01", "LX0609-03-01-04"} <= REMEDIATION_COPY_RULE_IDS
+    assert "LX0609-03-01-03" not in REMEDIATION_COPY_RULE_IDS
 
     # 开关绝不能进入任务运行设置指纹
     assert "LUXIAN_0609_REMEDIATION_COPY_ENABLED" not in rule_decision_settings._LX0609_TASK_FLAG_NAMES
@@ -378,13 +379,20 @@ def test_52_rule_registry_matches_rule_master_and_exact_group_counts() -> None:
 
 
 def test_consultation_triad_stays_unsupported_by_new_copy_builder() -> None:
-    for rule_id in sorted(REMEDIATION_DRAFT_RULE_IDS):
+    for rule_id in ("LX0609-03-01-02", "LX0609-03-01-03", "LX0609-04-02-07"):
         payload = build_remediation_copy_payload(item=_synthetic_item(rule_id))
         assert payload["enabled"] is True
         assert payload["available"] is False
         assert payload["reason"] == "rule_not_supported"
         assert payload["can_copy"] is False
         assert payload["mode"] == "none"
+    for rule_id in ("LX0609-03-01-01", "LX0609-03-01-04"):
+        payload = build_remediation_copy_payload(item=_synthetic_item(rule_id))
+        assert payload["enabled"] is True
+        assert payload["available"] is True
+        assert payload["rule_group"] == "D"
+        assert payload["mode"] == "guidance_only"
+        assert payload["can_copy"] is False
 
 
 # ---------------------------------------------------------------------------

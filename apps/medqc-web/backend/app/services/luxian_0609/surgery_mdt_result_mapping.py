@@ -109,13 +109,13 @@ def surgery_mdt_customer_fact_status_is_valid(
         return True
     state = safe_facts.get("mdt_discussion_state")
     expected = {
-        "completed": "compliant",
-        "missing": "non_compliant",
-        "unknown": "data_gap",
-        "exempt": "not_applicable",
+        "completed": {"compliant"},
+        "missing": {"non_compliant"},
+        "unknown": {"data_gap", "uncertain", "evaluation_unknown"},
+        "exempt": {"not_applicable"},
     }.get(str(state))
     if expected is not None:
-        return normalized_status == expected
+        return normalized_status in expected
     return normalized_status in {"not_applicable", "uncertain"}
 
 

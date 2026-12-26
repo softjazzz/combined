@@ -805,7 +805,11 @@ _FINALIZER_RULE_DATA_GAP_CUSTOMER_MESSAGES = {
     ("LX0609-04-01-01", "source_readiness_unproven"): '已发现手术医嘱，但计划时间已过或无法确认，且未找到已实施手术的记录，暂时无法确认本次手术是否已实施，暂不判定术前小结缺失。',
     ("LX0609-07-01-03", "candidate_scope_incomplete"): '现有输血正文超出本次受控抽取范围，暂时无法完成实施事实核对。',
     ("LX0609-03-01-04", "semantic_extraction_unresolved"): "会诊建议或其中的措施尚未形成可靠的核对结果，暂时无法确认会诊建议是否均已执行。",
-    ("LX0609-03-01-01", "semantic_extraction_unresolved"): "会诊意见原文是否明确、包含哪些建议尚未形成可靠的抽取结果，暂时无法完成本项核对。",
+    ("LX0609-03-01-01", "semantic_extraction_unresolved"): "已执行会诊医嘱与请会诊执行记录的对应关系尚未形成可靠核对结果，暂时无法完成本项核对。",
+    ("LX0609-03-01-01", "linkage_unresolved"): "存在已执行会诊医嘱，但其与请会诊执行记录的对应关系未能可靠确认，暂不判定缺失。",
+    ("LX0609-03-01-01", "required_field_missing"): "存在会诊医嘱但缺少可靠的执行状态或执行时间，暂时无法确认是否已执行。",
+    ("LX0609-03-01-01", "evaluation_window_not_mature"): "会诊医嘱执行后尚未到达记录完成时点，暂未到评价时点，本次暂不判定请会诊执行记录缺失。",
+    ("LX0609-03-01-01", "source_readiness_unproven"): "会诊医嘱或请会诊执行记录数据源覆盖状态未确认，暂时无法可靠判定是否存在缺失。",
     ("LX0609-03-01-02", "semantic_extraction_unresolved"): "会诊意见原文是否明确、包含哪些建议尚未形成可靠的抽取结果，暂时无法完成本项核对。",
     ("LX0609-03-01-03", "semantic_extraction_unresolved"): "会诊意见原文是否明确、包含哪些建议尚未形成可靠的抽取结果，暂时无法完成本项核对。",
     ("LX0609-03-01-05", "semantic_extraction_unresolved"): "会诊意见原文是否明确、包含哪些建议尚未形成可靠的抽取结果，暂时无法完成本项核对。",
@@ -3649,6 +3653,36 @@ def _critical_course_finding(rule_id: str, facts: Mapping[str, Any], kind: str, 
 
 def _consultation_finding(rule_id: str, facts: Mapping[str, Any], kind: str, status: str | None) -> str:
     if rule_id == "LX0609-03-01-01":
+        if kind == "consultation_order_execution_record_check":
+            count_keys = (
+                "executed_order_count",
+                "matched_order_count",
+                "missing_order_count",
+                "unresolved_order_count",
+                "not_yet_due_order_count",
+            )
+            if any(
+                type(facts.get(key)) is not int or not 0 <= facts[key] <= 100
+                for key in count_keys
+            ):
+                return ""
+            executed_cnt = facts["executed_order_count"]
+            matched_cnt = facts["matched_order_count"]
+            missing_cnt = facts["missing_order_count"]
+            unresolved_cnt = facts["unresolved_order_count"]
+            pending_cnt = facts["not_yet_due_order_count"]
+            if executed_cnt == 0:
+                if unresolved_cnt:
+                    return f"发现{unresolved_cnt}条执行状态未确认的会诊医嘱，暂时无法完成请会诊执行记录存在性核对。"
+                return "本次住院未见已执行的有效会诊医嘱，本项不适用。"
+            parts = [f"共核对{executed_cnt}条已执行会诊医嘱：{matched_cnt}条已匹配对应请会诊执行记录"]
+            if missing_cnt:
+                parts.append(f"{missing_cnt}条未见对应请会诊执行记录")
+            if unresolved_cnt:
+                parts.append(f"{unresolved_cnt}条对应关系待核实")
+            if pending_cnt:
+                parts.append(f"{pending_cnt}条尚未到评价时点")
+            return "，".join(parts) + "。"
         if kind == "consultation_execution_relation_check":
             count_keys = (
                 "completed_opinion_episode_count",
@@ -3918,25 +3952,24 @@ def _consultation_quality_finding(rule_id: str, facts: Mapping[str, Any], kind: 
 
         finding_parts = [
             f"{_CONSULTATION_023_BODY_EXTRACTION_NOTE}；"
-            "执行证据按会诊记录前3天至会诊记录当天开立的住院医嘱核对（系统无结构化会诊日期，"
-            "固定回看3天；“继续/维持”原治疗的建议也认此前已开立的医嘱），"
-            "会诊记录次日起开立的不算；"
+            "执行证据按会诊前3天至会诊后24小时内开立的住院医嘱及相关执行证据核对"
+            "（“继续/维持”原治疗的建议也认可更早开立的在院有效医嘱，且不把请会诊医嘱本身当作落实证据）；"
             f"共核对{len(recommendation_evidence)}条建议。"
         ]
         if labels_by_state["missing"]:
             finding_parts.append(
                 f"未执行：{'；'.join(labels_by_state['missing'])}。"
-                "会诊记录前3天至当天未开立与上述建议对应的医嘱。"
+                "会诊前3天至会诊后24小时内未见对应医嘱或其他可靠执行证据，且未说明不采纳原因。"
             )
         if labels_by_state["partial"]:
             finding_parts.append(
                 f"部分措施未执行：{'；'.join(labels_by_state['partial'])}，"
-                "会诊记录前3天至当天未开立对应医嘱。"
+                "会诊前3天至会诊后24小时内未见对应医嘱或其他可靠执行证据，且未说明不采纳原因。"
             )
         if labels_by_state["generic"]:
             finding_parts.append(
                 f"执行医嘱不具体：{'；'.join(labels_by_state['generic'])}。"
-                "会诊记录前3天至当天仅有与建议笼统相关的医嘱，不能确认具体落实。"
+                "会诊前3天至会诊后24小时内仅有笼统相关记录，不能确认具体落实。"
             )
         if labels_by_state["specific"]:
             finding_parts.append(

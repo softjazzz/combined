@@ -100,18 +100,25 @@ function buildPayload(
   }
 }
 
-describe('LX0609 52-rule registry completeness', () => {
-  it('contains exact 7+12+7+26=52 unique enabled rules and excludes 03-01-01/03/04 and acceptance-only rules', () => {
+describe('LX0609 59-rule registry completeness', () => {
+  it('contains exact 7+12+7+33=59 unique enabled rules, includes the 7 restored rules, and excludes paused 03-01-03 and acceptance-only rules', () => {
     expect(GROUP_A_RULE_IDS).toHaveLength(7)
     expect(GROUP_B_RULE_IDS).toHaveLength(12)
     expect(GROUP_C_RULE_IDS).toHaveLength(7)
-    expect(GROUP_D_RULE_IDS).toHaveLength(26)
-    expect(LX0609_REMEDIATION_COPY_RULE_IDS).toHaveLength(52)
-    expect(new Set(LX0609_REMEDIATION_COPY_RULE_IDS).size).toBe(52)
+    expect(GROUP_D_RULE_IDS).toHaveLength(33)
+    expect(LX0609_REMEDIATION_COPY_RULE_IDS).toHaveLength(59)
+    expect(new Set(LX0609_REMEDIATION_COPY_RULE_IDS).size).toBe(59)
 
-    expect(isRemediationCopyRule('LX0609-03-01-01')).toBe(false)
+    expect(isRemediationCopyRule('LX0609-03-01-01')).toBe(true)
+    expect(isRemediationCopyRule('LX0609-03-01-04')).toBe(true)
+    expect(isRemediationCopyRule('LX0609-04-01-03')).toBe(true)
+    expect(isRemediationCopyRule('LX0609-04-01-04')).toBe(true)
+    expect(isRemediationCopyRule('LX0609-04-01-05')).toBe(true)
+    expect(isRemediationCopyRule('LX0609-04-05-01')).toBe(true)
+    expect(isRemediationCopyRule('LX0609-04-05-02')).toBe(true)
+    expect(isRemediationCopyRule('LX0609-03-01-02')).toBe(false)
     expect(isRemediationCopyRule('LX0609-03-01-03')).toBe(false)
-    expect(isRemediationCopyRule('LX0609-03-01-04')).toBe(false)
+    expect(isRemediationCopyRule('LX0609-04-02-07')).toBe(false)
     expect(isRemediationCopyRule('LX0609-04-01-02')).toBe(false)
     expect(isRemediationCopyRule('LX0609-04-03-01')).toBe(false)
     expect(isRemediationCopyRule('LX0609-04-04-03')).toBe(true)

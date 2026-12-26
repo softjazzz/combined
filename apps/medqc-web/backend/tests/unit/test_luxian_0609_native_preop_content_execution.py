@@ -148,7 +148,13 @@ def test_running_preop_rules_do_not_request_mr_surgery():
         row_reader=reader,
     )
     assert "mr_surgery" not in calls
-    assert set(calls) == {"presurg_summary", "presurg_discussion", "surgery_record", "senior_course_record"}
+    assert set(calls) == {
+        "presurg_summary",
+        "presurg_discussion",
+        "surgery_record",
+        "senior_course_record",
+        "daily_course_record",
+    }
 
 
 def test_079_only_reads_its_own_discussion_source():
@@ -185,7 +191,7 @@ async def test_both_rules_share_one_call_and_missing_is_per_document():
     session = _session(
         summary=({"document_id": "summary-1", "record_content": summary_text},),
         discussion=(
-            {"document_id": "discussion-1", "record_content": discussion_text},
+            {"document_id": "discussion-1", "record_content": discussion_text, "submitter": ""},
         ),
     )
     complete_summary = {

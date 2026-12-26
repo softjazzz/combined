@@ -493,7 +493,7 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
     # 018 仅接受受控第一诊断：主要诊断，或入院/初步诊断中的编号首项。
     "LX0609-01-01-02": ("diagnosis", "admission_record_diagnosis"),
     "LX0609-01-02-02": ("first_course_record_diagnosis",),
-    "LX0609-04-01-04": ("presurg_summary", "surgery_record", "senior_course_record"),
+    "LX0609-04-01-04": ("presurg_summary", "surgery_record", "senior_course_record", "daily_course_record"),
     "LX0609-04-01-05": ("presurg_discussion",),
     # 027 需要同一快照内的病历阶段、互斥死亡终末事实、恶性事实、正式出院记录，
     # 以及自动出院方案 B 核验所需的临床治疗/病程交叉核验来源。
@@ -593,10 +593,11 @@ _DECISION_SUPPORT_SOURCES_BY_RULE = MappingProxyType({
         "labtest_master",
         "labtest_item_report",
         "surgery_record",
-        # 手术/转科类建议的住院期间执行证据（用户口径 2026-10-22）。
+        # 手术/转科类建议的住院期间执行证据（用户口径 2026-10-22），以及出院记录中的合理未执行/不采纳说明。
         "transfer_out_record",
         "transfer_in_record",
         "postsurg_firstcourse_record",
+        "discharge_record",
     ),
     # 040 先由结构化手术等级确认四级手术，再核对同次就诊会诊记录。
     # 术前小结中的“今日急诊/急诊手术”是免除术前 MDT 的受控例外依据，

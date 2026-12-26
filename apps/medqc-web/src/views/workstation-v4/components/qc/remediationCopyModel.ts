@@ -74,6 +74,13 @@ export const GROUP_D_RULE_IDS = [
   'LX0609-09-01-02',
   'LX0609-08-01-05',
   'LX0609-04-04-03',
+  'LX0609-03-01-01',
+  'LX0609-03-01-04',
+  'LX0609-04-01-03',
+  'LX0609-04-01-04',
+  'LX0609-04-01-05',
+  'LX0609-04-05-01',
+  'LX0609-04-05-02',
 ] as const
 
 export const LX0609_REMEDIATION_COPY_RULE_IDS = [

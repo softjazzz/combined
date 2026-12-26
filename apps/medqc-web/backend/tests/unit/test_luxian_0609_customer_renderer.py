@@ -1049,7 +1049,14 @@ def test_withheld_consultation_rules_no_longer_deliver_rule_specific_template() 
 
 
 def test_paused_consultation_historical_defect_keeps_its_conclusion() -> None:
-    """023 暂停新执行，渲染已有裁决时仍保留历史结论，不交付正式整改模板。"""
+    """暂停会诊规则渲染已有裁决时仍保留历史结论、不交付正式整改模板；已恢复的 03-01-04 交付最新整改模板且不含照抄口径。"""
+
+    paused = render_luxian_0609_customer_result(
+        decision=_defect_decision("LX0609-03-01-02")
+    )
+    assert paused["status"] == "non_compliant"
+    assert "修改对象：" not in paused["suggestion"]
+    assert paused["is_compliant"] is False
 
     result = render_luxian_0609_customer_result(
         decision=_defect_decision("LX0609-03-01-04")
@@ -1061,7 +1068,8 @@ def test_paused_consultation_historical_defect_keeps_its_conclusion() -> None:
     assert "照抄" not in result["findings"]
     assert "照抄" not in result["evidence"]
     assert "照抄" not in result["suggestion"]
-    assert "修改对象：" not in result["suggestion"]
+    assert "修改对象：会诊建议对应的住院医嘱、检查检验或病程落实记录" in result["suggestion"]
+    assert "会诊前3天至会诊后24小时内" in result["suggestion"]
     assert result["is_compliant"] is False
 
 
@@ -1105,11 +1113,11 @@ def test_023_finding_distinguishes_missing_and_generic_execution(
 
     assert expected in result["findings"]
     assert unexpected not in result["findings"]
-    assert "执行证据按会诊记录前3天至会诊记录当天开立的住院医嘱核对" in result["findings"]
+    assert "执行证据按会诊前3天至会诊后24小时内开立的住院医嘱及相关执行证据核对" in result["findings"]
     if state == "missing":
-        assert "会诊记录前3天至当天未开立与上述建议对应的医嘱" in result["findings"]
+        assert "会诊前3天至会诊后24小时内未见对应医嘱或其他可靠执行证据，且未说明不采纳原因。" in result["findings"]
     else:
-        assert "仅有与建议笼统相关的医嘱" in result["findings"]
+        assert "会诊前3天至会诊后24小时内仅有笼统相关记录，不能确认具体落实。" in result["findings"]
 
 
 def test_023_mixed_execution_lists_missing_and_generic_gaps_separately() -> None:

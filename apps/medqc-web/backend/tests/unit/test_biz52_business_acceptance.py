@@ -566,10 +566,10 @@ def test_biz52_formal_active_catalog_is_locked_at_52() -> None:
     assert len(all_rules) == 90
     assert len(delivery) == 85
     assert len(LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS) == 5
-    assert len(paused_ids) == 31
+    assert len(paused_ids) == 24
     assert len(acceptance_only) == 2
-    assert len(active_52) == 52
-    assert len(set(active_52)) == 52
+    assert len(active_52) == 59
+    assert len(set(active_52)) == 59
 
 
 @pytest.mark.asyncio

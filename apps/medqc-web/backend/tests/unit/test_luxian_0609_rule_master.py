@@ -305,9 +305,10 @@ def test_confirmed_policy_metadata_preserves_key_rule_contracts():
         "sichuan_2023_standard",
         "customer_confirmed",
     )
-    assert "会诊意见及执行情况" in entries["LX0609-03-01-01"].policy_summary
-    assert "任一建议完全未找到执行证据" in entries["LX0609-03-01-04"].policy_summary
-    assert "未明确具体措施" in entries["LX0609-03-01-04"].policy_summary
+    assert "请会诊执行记录" in entries["LX0609-03-01-01"].policy_summary
+    assert "一对一" in entries["LX0609-03-01-01"].policy_summary
+    assert "[-72h, +24h]" in entries["LX0609-03-01-04"].policy_summary
+    assert "不采纳" in entries["LX0609-03-01-04"].policy_summary
 
     implant = entries["LX0609-04-02-04"]
     assert all(

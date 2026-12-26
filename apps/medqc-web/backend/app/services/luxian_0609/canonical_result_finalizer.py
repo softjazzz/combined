@@ -163,7 +163,11 @@ _RULE_DATA_GAP_EXPLANATIONS = {
     ("LX0609-04-01-01", "source_readiness_unproven"): {"reason_label": "手术实施情况待确认", "missing_sources": ["已实施手术的手术记录或病案首页手术信息"], "missing_fields": []},
     ("LX0609-07-01-03", "candidate_scope_incomplete"): {"reason_label": '实施事实核对范围不足', "missing_sources": [], "missing_fields": []},
     ("LX0609-03-01-04", "semantic_extraction_unresolved"): {"reason_label": "会诊建议执行核对待确认", "missing_sources": [], "missing_fields": []},
-    ("LX0609-03-01-01", "semantic_extraction_unresolved"): {"reason_label": "会诊意见抽取待确认", "missing_sources": [], "missing_fields": []},
+    ("LX0609-03-01-01", "semantic_extraction_unresolved"): {"reason_label": "会诊医嘱与执行记录关联待确认", "missing_sources": [], "missing_fields": []},
+    ("LX0609-03-01-01", "linkage_unresolved"): {"reason_label": "会诊医嘱与执行记录关联待确认", "missing_sources": [], "missing_fields": ["会诊医嘱与请会诊执行记录的对应关系"]},
+    ("LX0609-03-01-01", "required_field_missing"): {"reason_label": "会诊医嘱执行状态未确认", "missing_sources": [], "missing_fields": ["会诊医嘱执行状态或执行时间"]},
+    ("LX0609-03-01-01", "evaluation_window_not_mature"): {"reason_label": "会诊执行记录尚未到期", "missing_sources": [], "missing_fields": []},
+    ("LX0609-03-01-01", "source_readiness_unproven"): {"reason_label": "会诊医嘱或执行记录范围待确认", "missing_sources": ["请会诊执行记录"], "missing_fields": []},
     ("LX0609-03-01-02", "semantic_extraction_unresolved"): {"reason_label": "会诊意见抽取待确认", "missing_sources": [], "missing_fields": []},
     ("LX0609-03-01-03", "semantic_extraction_unresolved"): {"reason_label": "会诊意见抽取待确认", "missing_sources": [], "missing_fields": []},
     ("LX0609-03-01-05", "semantic_extraction_unresolved"): {"reason_label": "会诊意见抽取待确认", "missing_sources": [], "missing_fields": []},
@@ -486,6 +490,8 @@ _DEDUP_LINKAGE_FACT_KEYS = frozenset(
         "linked_primary_rule_id",
         "is_deduction_counted",
         "linked_defect_note",
+        "dedup_event_key",
+        "dedup_event_keys",
     }
 )
 _SAFE_DEDUP_KEY_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$")
@@ -495,7 +501,7 @@ _SAFE_RULE_ID_RE = re.compile(r"^[A-Z0-9][A-Z0-9_-]{1,63}$")
 def _extract_safe_dedup_linkage_facts(
     raw: Any,
 ) -> tuple[Any, dict[str, Any]]:
-    """从 customer_display_facts 剥离并校验 4 个可选跨规则防重扣联动字段。"""
+    """从 customer_display_facts 剥离并校验可选跨规则防重扣联动字段。"""
 
     if not isinstance(raw, Mapping):
         return raw, {}
@@ -518,13 +524,28 @@ def _extract_safe_dedup_linkage_facts(
             if not _SAFE_RULE_ID_RE.fullmatch(norm):
                 raise ValueError("invalid linked_primary_rule_id")
             safe_linkage[key] = norm
-        elif key == "dedup_group_key":
+        elif key in {"dedup_group_key", "dedup_event_key"}:
             if not isinstance(val, str):
-                raise ValueError("invalid dedup_group_key")
+                raise ValueError(f"invalid {key}")
             norm = val.strip()
             if not _SAFE_DEDUP_KEY_RE.fullmatch(norm):
-                raise ValueError("invalid dedup_group_key")
+                raise ValueError(f"invalid {key}")
             safe_linkage[key] = norm
+        elif key == "dedup_event_keys":
+            if (
+                not isinstance(val, (list, tuple))
+                or not 1 <= len(val) <= 64
+                or any(not isinstance(item, str) for item in val)
+            ):
+                raise ValueError("invalid dedup_event_keys")
+            norm_list: list[str] = []
+            for item in val:
+                norm_item = item.strip()
+                if not _SAFE_DEDUP_KEY_RE.fullmatch(norm_item):
+                    raise ValueError("invalid dedup_event_keys")
+                if norm_item not in norm_list:
+                    norm_list.append(norm_item)
+            safe_linkage[key] = norm_list
         elif key == "linked_defect_note":
             if not isinstance(val, str):
                 raise ValueError("invalid linked_defect_note")
@@ -546,6 +567,18 @@ def validate_luxian_0609_executor_customer_display_facts(
     except ValueError:
         return None
 
+    if rule_id == "LX0609-03-01-01" and isinstance(core_raw, Mapping) and (
+        core_raw.get("verification_kind") == "consultation_order_execution_record_check"
+    ):
+        from .native_consultation_episode_execution import (
+            safe_consultation_order_execution_display_facts,
+        )
+        safe_facts = safe_consultation_order_execution_display_facts(core_raw)
+        if safe_facts is None or _contains_private_customer_fact_identifier(safe_facts):
+            return None
+        if isinstance(safe_facts, dict) and safe_linkage:
+            safe_facts = {**safe_facts, **safe_linkage}
+        return safe_facts
     if rule_id == "LX0609-03-01-05":
         from .consultation_disposition_record import safe_disposition_display_facts
         safe_facts = safe_disposition_display_facts(core_raw)
@@ -685,6 +718,18 @@ def _validate_luxian_0609_published_customer_display_facts_core(
         validate_published_consultation_facts,
     )
     if is_consultation_customer_rule(normalized_rule_id):
+        if (
+            normalized_rule_id == "LX0609-03-01-01"
+            and isinstance(raw, Mapping)
+            and raw.get("verification_kind") == "consultation_order_execution_record_check"
+        ):
+            from .native_consultation_episode_execution import (
+                safe_consultation_order_execution_display_facts,
+            )
+            validated = safe_consultation_order_execution_display_facts(raw)
+            if validated is None or _contains_private_customer_fact_identifier(validated):
+                raise ValueError("LX0609 客户结果解释合同不完整，拒绝交付确定问题")
+            return validated
         if (
             normalized_rule_id == "LX0609-03-01-04"
             and (raw is None or raw == {})
