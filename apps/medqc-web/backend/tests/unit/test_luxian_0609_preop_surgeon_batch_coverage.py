@@ -13,7 +13,7 @@ RULE = "LX0609-04-05-01"
 BEGIN = datetime(2026, 7, 7, 16, 30)
 
 
-async def pipeline(*, pre_delta=-3600, changes=None, missing_begin=False):
+async def pipeline(*, pre_delta=-3600, changes=None, missing_begin=False, llm_client=None):
     rows = _064_rows(begin=None if missing_begin else "2026-07-07 16:30:00+08",
                      rounds=("2026-07-07 19:30:00",))
     rows["daily_course_record"] = tuple(
@@ -25,8 +25,9 @@ async def pipeline(*, pre_delta=-3600, changes=None, missing_begin=False):
         "horizon_date":"2026-07-11", "basis":"discharge_date"},)
     snapshot, materials = _session(rows)
     execution = await execute_luxian_0609_native_extended_document_rules(rule_ids=(RULE,),decision_rule_ids=(RULE,),
-        evidence_snapshot=snapshot,evidence_materials=materials,llm_client=None)
-    assert execution.llm_call_count == 0
+        evidence_snapshot=snapshot,evidence_materials=materials,llm_client=llm_client)
+    if llm_client is None:
+        assert execution.llm_call_count == 0
     reduced = bind_and_reduce_luxian_0609_rule_decisions(decisions=execution.decisions,expected_rule_ids=(RULE,),
         snapshot=snapshot,evidence_materials=materials)[0]
     result = finalize_luxian_0609_reduced_customer_result(decision=reduced,
@@ -47,14 +48,43 @@ async def test_preop_exact_boundary_survives_canonical_save_read(delta, covered)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("changes,covered", [
-    ({"author_name":"其他医师", "submitter":"韩平"},False),
-    ({"author_name":"其他医师", "record_content":"手术由韩平完成，拟定手术方案。"},False),
-    ({"author_name":"其他医师", "record_content":"主刀医师韩平查看患者，评估病情。"},True),
-    ({"author_name":"其他医师", "document_title":"韩平主刀医师查房记录"},True),
+@pytest.mark.parametrize("changes,covered,use_llm", [
+    ({"author_name":"其他医师", "submitter":"韩平"},False,False),
+    ({"author_name":"其他医师", "record_content":"手术由韩平完成，拟定手术方案。"},False,False),
+    ({"author_name":"其他医师", "record_content":"主刀医师韩平查看患者，评估病情。"},True,True),
+    ({"author_name":"其他医师", "document_title":"韩平主刀医师查房记录"},True,False),
 ])
-async def test_preop_surgeon_identity_uses_current_actor_not_submitter_or_role_mention(changes, covered):
-    result, loaded = await pipeline(changes=changes)
+async def test_preop_surgeon_identity_uses_current_actor_not_submitter_or_role_mention(changes, covered, use_llm):
+    import json
+
+    class _StubPreopLLM:
+        async def generate(self, prompt, **_kwargs):
+            payload = json.loads(prompt.split("\nINPUT_JSON=", 1)[1])
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "schema_version": "lx0609-surgeon-round-facts-v1",
+                                    "documents": [
+                                        {
+                                            "document_ref": doc["document_ref"],
+                                            "surgeon_round": {"state": "present", "quote": "主刀医师韩平查看患者"},
+                                        }
+                                        for doc in payload["documents"]
+                                    ],
+                                },
+                                ensure_ascii=False,
+                            )
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+            }
+
+    result, loaded = await pipeline(changes=changes, llm_client=_StubPreopLLM() if use_llm else None)
     assert result["customer_display_facts"]["preop_surgeon_round_present"] is covered
     assert loaded["customer_display_facts"] == result["customer_display_facts"]
 

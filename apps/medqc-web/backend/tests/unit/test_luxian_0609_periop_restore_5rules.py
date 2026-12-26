@@ -1406,6 +1406,103 @@ async def test_p1_4_and_p2_3_04_05_01_fails_closed_when_llm_none_and_hides_misle
     assert reduced.reason_code == "model_configuration_error"
     assert "LX0609-04-05-01" not in dict(execution.customer_display_facts)
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "author_name", "llm_state", "llm_quote", "expected_state", "expected_present"),
+    [
+        ("术者王明未查房。", "赵住院医师", "absent", None, "non_compliant", False),
+        ("拟请主刀医师王明明日查房。", "赵住院医师", "absent", None, "non_compliant", False),
+        ("术者王明已查房。", "赵住院医师", "present", "术者王明已查房。", "compliant", True),
+        # 即使病程作者列为术者本人，正文出现否定/计划表述也不得跳过 LLM 误判已查房
+        ("术者王明未查房。", "王明", "absent", None, "non_compliant", False),
+        ("拟请主刀医师王明明日查房。", "王明", "absent", None, "non_compliant", False),
+    ],
+)
+async def test_r2_04_05_01_codex_counterexamples_never_bypass_llm_on_name_keyword(
+    body: str,
+    author_name: str,
+    llm_state: str,
+    llm_quote: str | None,
+    expected_state: str,
+    expected_present: bool,
+) -> None:
+    """MEDQC-7-RULES-RESTORE-01-R2 Codex 独立反例回归（经正式执行器 + Reducer + Finalizer 全链路）：
+    - “术者王明未查房。”不得跳过 LLM 或误判已查房；
+    - “拟请主刀医师王明明日查房。”不得跳过 LLM 或误判已查房；
+    - “术者王明已查房。”经 LLM 核验保留正常肯定判断。
+    """
+    session = _postop_session(
+        rule_ids=("LX0609-04-05-01",),
+        rows_by_source={
+            "surgery_record": [
+                {
+                    "document_id": "S-R2",
+                    "surgery_code": "01.2400X013",
+                    "surgery_name": "颅内血肿清除术",
+                    "surgery_begin_time": "2026-07-07 14:00:00+08:00",
+                    "surgery_end_time": "2026-07-07 16:00:00+08:00",
+                    "surgeon": "王明",
+                }
+            ],
+            "senior_course_record": [
+                {
+                    "document_id": "PRE-R2",
+                    "record_time": "2026-07-07 09:00:00",
+                    "author_name": "王明",
+                    "record_content": "术前查房，评估病情并完善术前准备。",
+                }
+            ],
+            "daily_course_record": [
+                {
+                    "document_id": "D1-R2",
+                    "record_time": "2026-07-08 09:00:00",
+                    "author_name": author_name,
+                    "record_content": body,
+                },
+                {
+                    "document_id": "D2-R2",
+                    "record_time": "2026-07-09 09:00:00",
+                    "author_name": "赵住院医师",
+                    "record_content": "患者术后第2天，生命体征平稳。",
+                },
+                {
+                    "document_id": "D3-R2",
+                    "record_time": "2026-07-10 09:00:00",
+                    "author_name": "赵住院医师",
+                    "record_content": "患者术后第3天，恢复平稳。",
+                },
+            ],
+        },
+    )
+    llm = _SurgeonRoundMockLLM({body: (llm_state, llm_quote)})
+    execution = await execute_luxian_0609_native_extended_document_rules(
+        rule_ids=("LX0609-04-05-01",),
+        decision_rule_ids=("LX0609-04-05-01",),
+        evidence_snapshot=session.snapshot,
+        evidence_materials=session.materials,
+        llm_client=llm,
+    )
+    reduced = bind_and_reduce_luxian_0609_rule_decisions(
+        decisions=execution.decisions,
+        expected_rule_ids=("LX0609-04-05-01",),
+        snapshot=session.snapshot,
+        evidence_materials=session.materials,
+    )[0]
+    finalized = finalize_luxian_0609_reduced_customer_result(
+        decision=reduced,
+        raw_customer_display_facts=dict(execution.customer_display_facts).get("LX0609-04-05-01"),
+        evidence_snapshot=session.snapshot,
+        evidence_materials=session.materials,
+    )
+    # 核心保护：正文含术者姓名+查房表述时必须经过 LLM，绝不凭关键词直接放行
+    assert execution.llm_call_count == 1
+    assert len(llm.prompts) == 1
+    assert reduced.final_state.value == expected_state
+    assert finalized["status"] == expected_state
+    facts = dict(execution.customer_display_facts)["LX0609-04-05-01"]
+    assert facts["surgeon_round_present"] is expected_present
+
     # 同时验证 P2-3：LLM 返回 unknown 时为 data_gap，也不附带含 unmet_surgery_events 的误导展示事实
     unknown_exec = await execute_luxian_0609_native_extended_document_rules(
         rule_ids=("LX0609-04-05-01",),

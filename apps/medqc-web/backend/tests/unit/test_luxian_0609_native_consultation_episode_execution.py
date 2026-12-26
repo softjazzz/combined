@@ -5155,7 +5155,18 @@ async def test_020_display_facts_bind_selected_opinion_and_execution_documents(
         "read_luxian_0609_native_source_rows",
         lambda *, source_key, **_: source_rows.get(source_key, []),
     )
-    client = _SequentialClient()
+    client = _SequentialClient({
+        "schema_version": episode._ORDER_LINK_SCHEMA_VERSION,
+        "links": [{
+            "order_ref": "inpat_nondrug_order-1",
+            "status": "matched",
+            "record_ref": "consultation_record-1",
+            "record_nature": "execution_record",
+            "department_match": "matched",
+            "evidence_quote": "会诊意见：建议复查血常规。",
+            "confidence": "high",
+        }],
+    })
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
         rule_ids=("LX0609-03-01-01",),
@@ -5925,7 +5936,29 @@ async def test_020_non_compliant_facts_list_each_recommendation_and_only_locate_
             },
         ),
     })
-    client = _SequentialClient()
+    client = _SequentialClient({
+        "schema_version": episode._ORDER_LINK_SCHEMA_VERSION,
+        "links": [
+            {
+                "order_ref": "inpat_nondrug_order-1",
+                "status": "matched",
+                "record_ref": "consultation_record-1",
+                "record_nature": "execution_record",
+                "department_match": "matched",
+                "evidence_quote": "会诊意见：建议加强抗感染治疗。",
+                "confidence": "high",
+            },
+            {
+                "order_ref": "inpat_nondrug_order-2",
+                "status": "unmatched",
+                "record_ref": "",
+                "record_nature": "irrelevant",
+                "department_match": "mismatch",
+                "evidence_quote": "",
+                "confidence": "high",
+            },
+        ],
+    })
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
         rule_ids=("LX0609-03-01-01",),
@@ -6605,6 +6638,7 @@ async def test_020_explicit_fast_path_cannot_use_course_before_current_opinion(
             "order_ref": "inpat_nondrug_order-1",
             "status": "unmatched",
             "record_ref": "",
+            "record_nature": "irrelevant",
             "department_match": "unknown",
             "evidence_quote": "",
             "confidence": "high",

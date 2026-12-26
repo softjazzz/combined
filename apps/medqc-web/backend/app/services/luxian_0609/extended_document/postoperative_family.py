@@ -101,6 +101,24 @@ _SURGEON_ROUND_ACTION_CLUE_RE = re.compile(
 )
 
 
+_NEGATED_OR_PLANNED_SURGEON_ROUND_RE = re.compile(
+    r"(?:"
+    r"(?:未|尚未|暂未|没有|未见|无|不曾|未曾|未能|未亲自|未到场)[^。；;\n]{0,12}(?:查房|查看|看望|探视)"
+    r"|(?:拟请|拟于|拟明日|拟明天|拟择期|拟行|计划请|计划明日|计划明天|计划|建议请|建议明日|建议|待|准备请|预计请|择期请)[^。；;\n]{0,18}(?:查房|查看|看望|探视)"
+    r"|(?:明日|明天|次日|稍后|随后|择期|日后)[^。；;\n]{0,8}(?:查房|查看|看望|探视)"
+    r")"
+)
+
+
+def _body_has_negated_or_planned_round_cue(row: Mapping[str, Any]) -> bool:
+    """正文出现否定、计划或拟邀请查房表述时，禁止任何确定性快速放行，必须交 LLM 语义核验。"""
+
+    text = _clean(row.get("record_content"))
+    if not text:
+        return False
+    return bool(_NEGATED_OR_PLANNED_SURGEON_ROUND_RE.search(text))
+
+
 def _row_has_surgeon_round_clue(
     row: Mapping[str, Any],
     *,
@@ -122,6 +140,11 @@ def _row_has_surgeon_round_clue(
     if not body_compact or not _SURGEON_ROUND_ACTION_CLUE_RE.search(body_compact):
         return False
     if any(token in body_compact for token in surgeon_tokens if token):
+        return True
+    if surgeon_tokens.intersection(
+        _course_record_physician_tokens(row)
+        | _title_round_physician_tokens(row, candidate_tokens=surgeon_tokens)
+    ):
         return True
     if "术者" not in body_compact and "主刀" not in body_compact:
         return False
@@ -391,14 +414,10 @@ def _body_surgeon_round_tokens(
     *,
     candidate_tokens: frozenset[str],
 ) -> frozenset[str]:
-    """用户口径（2026-10-22）：正文明确写“术者/主刀医师××查看患者”也算术者查房。
-
-    只认术者/主刀角色与首页术者完整姓名紧邻、且同句写明查看/查房；单纯提及术者
-    （如“手术由××完成”）不算。
-    """
+    """历史辅助函数保留以兼容模块边界检查；正文查房语义改由 LLM 核验，且对否定/计划表述恒返回空集。"""
 
     text = _clean(row.get("record_content"))
-    if not text:
+    if not text or _body_has_negated_or_planned_round_cue(row):
         return frozenset()
     found = set()
     for token in candidate_tokens:
@@ -1514,8 +1533,9 @@ async def execute_postoperative_family(
                         *(("daily_course_record", idx, row) for idx, row in enumerate(daily_rows)),
                         *(("senior_course_record", idx, row) for idx, row in enumerate(senior_rows)),
                     )
-                    # 预扫全部已成熟台次的术者查房确定性结果，并把需要语义复核的候选统一合批为
-                    # 至多 1 次受控模型调用（严格遵守 max_llm_calls_per_rule=1）。
+                    # 预扫全部已成熟台次的术者查房确定性结果（仅结构化作者/签名或明确查房标题，
+                    # 且正文不含否定/计划/拟邀请表述；正文中的术者查房表述一律不凭姓名+关键词跳过 LLM，
+                    # 统一合批为至多 1 次受控模型语义核验，严格遵守 max_llm_calls_per_rule=1）。
                     def _det_surgeon_round_in(
                         target_event: _PostoperativeSurgeryEvent,
                         window_start: datetime,
@@ -1533,14 +1553,11 @@ async def execute_postoperative_family(
                                 if (record_time := _row_time(row)) is not None
                                 and window_start <= record_time <= window_end
                                 and _course_row_has_body(row)
+                                and not _body_has_negated_or_planned_round_cue(row)
                                 and target_event.surgeon_tokens
                                 and target_event.surgeon_tokens.intersection(
                                     _course_record_physician_tokens(row)
                                     | _title_round_physician_tokens(
-                                        row,
-                                        candidate_tokens=target_event.surgeon_tokens,
-                                    )
-                                    | _body_surgeon_round_tokens(
                                         row,
                                         candidate_tokens=target_event.surgeon_tokens,
                                     )

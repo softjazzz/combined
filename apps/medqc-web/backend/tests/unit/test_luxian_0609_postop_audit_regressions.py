@@ -285,15 +285,45 @@ async def test_date_only_or_timezone_missing_clinical_time_cannot_borrow_other_e
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("body,expected", (
-    # 用户口径（2026-10-22）：正文明确写“术者/主刀医师××查看患者”也算术者查房。
-    ("术前李明主刀医师查看患者，术前准备已完善，待术。", True),
-    ("主刀医师李明查看患者后指出：术前准备已完善。", True),
-    ("手术由李明完成，术前准备已完善。", False),
-    ("术前张伟主刀医师查看患者，术前准备已完善。", False),
+@pytest.mark.parametrize("body,expected,quote", (
+    # 用户口径（2026-10-22 / R2）：正文明确写“术者/主刀医师××查看患者”须经 LLM 语义核验确认，不得凭关键词跳过模型。
+    ("术前李明主刀医师查看患者，术前准备已完善，待术。", True, "术前李明主刀医师查看患者"),
+    ("主刀医师李明查看患者后指出：术前准备已完善。", True, "主刀医师李明查看患者"),
+    ("手术由李明完成，术前准备已完善。", False, None),
+    ("术前张伟主刀医师查看患者，术前准备已完善。", False, None),
 ))
-async def test_preop_round_recognized_from_explicit_surgeon_mention_in_body(body, expected):
+async def test_preop_round_recognized_from_explicit_surgeon_mention_in_body(body, expected, quote):
+    import json
+
+    class _PreopBodyStubLLM:
+        async def generate(self, prompt, **_kwargs):
+            payload = json.loads(prompt.split("\nINPUT_JSON=", 1)[1])
+            docs = []
+            for doc in payload["documents"]:
+                docs.append({
+                    "document_ref": doc["document_ref"],
+                    "surgeon_round": (
+                        {"state": "present", "quote": quote}
+                        if expected and quote and quote in doc["body"]
+                        else {"state": "absent", "quote": None}
+                    ),
+                })
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": json.dumps(
+                                {"schema_version": "lx0609-surgeon-round-facts-v1", "documents": docs},
+                                ensure_ascii=False,
+                            )
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 20, "total_tokens": 70},
+            }
+
     materials = _materials()
     materials["senior_course_record"][0].update(author_name="赵医生", record_content=body)
-    result, _ = await _evaluate(RULE, materials)
+    result, _ = await _evaluate(RULE, materials, llm_client=_PreopBodyStubLLM())
     assert dict(result.customer_display_facts)[RULE]["preop_surgeon_round_present"] is expected

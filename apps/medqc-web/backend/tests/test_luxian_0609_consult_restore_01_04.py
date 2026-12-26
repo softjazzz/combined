@@ -421,12 +421,13 @@ async def test_030101_multi_consultation_no_borrowing_and_no_count_only_pairing(
         ],
     }
     client = _StubLLM({
-        "schema_version": "consultation-order-record-link-v1",
+        "schema_version": "consultation-order-record-link-v2",
         "links": [
             {
                 "order_ref": "inpat_nondrug_order-1",
                 "status": "matched",
                 "record_ref": "consultation_record-1",
+                "record_nature": "execution_record",
                 "department_match": "matched",
                 "evidence_quote": "心内科会诊意见：考虑心功能不全",
                 "confidence": "high",
@@ -435,6 +436,7 @@ async def test_030101_multi_consultation_no_borrowing_and_no_count_only_pairing(
                 "order_ref": "inpat_nondrug_order-2",
                 "status": "unmatched",
                 "record_ref": "",
+                "record_nature": "irrelevant",
                 "department_match": "mismatch",
                 "evidence_quote": "",
                 "confidence": "high",
@@ -478,12 +480,13 @@ async def test_030101_llm_cross_consultation_borrowing_blocked_to_data_gap() -> 
         ],
     }
     client = _StubLLM({
-        "schema_version": "consultation-order-record-link-v1",
+        "schema_version": "consultation-order-record-link-v2",
         "links": [
             {
                 "order_ref": "inpat_nondrug_order-1",
                 "status": "matched",
                 "record_ref": "consultation_record-1",
+                "record_nature": "execution_record",
                 "department_match": "matched",
                 "evidence_quote": "心内科会诊意见：建议加用呋塞米",
                 "confidence": "high",
@@ -492,6 +495,7 @@ async def test_030101_llm_cross_consultation_borrowing_blocked_to_data_gap() -> 
                 "order_ref": "inpat_nondrug_order-2",
                 "status": "matched",
                 "record_ref": "consultation_record-1",
+                "record_nature": "execution_record",
                 "department_match": "matched",
                 "evidence_quote": "心内科会诊意见：建议加用呋塞米",
                 "confidence": "high",
@@ -520,18 +524,67 @@ async def test_030101_llm_cross_consultation_borrowing_blocked_to_data_gap() -> 
 
 
 @pytest.mark.asyncio
-async def test_030101_reliable_key_matching_1to1_compliant_without_llm() -> None:
-    """每条已执行会诊医嘱均具备唯一匹配 consultation_id -> 1对1 匹配合规且无需调用 LLM。"""
+async def test_030101_reliable_key_matching_1to1_with_semantic_nature_verification() -> None:
+    """可靠业务键优先（向 LLM 透传 key_matched_record_ref），经语义核验确为执行记录且科室一致 -> compliant。"""
     rows = {
         "inpat_nondrug_order": [
-            {"order_id": "ORD-1", "consultation_id": "CID-1", "order_name": "请心内科会诊", "order_status": "已执行", "carried_datetime": "2026-10-10 09:00:00"},
-            {"order_id": "ORD-2", "consultation_id": "CID-2", "order_name": "请骨科会诊", "order_status": "已执行", "carried_datetime": "2026-10-11 09:00:00"},
+            {
+                "order_id": "ORD-1",
+                "consultation_id": "CID-1",
+                "application_id": "APP-1",
+                "order_name": "请心内科会诊",
+                "order_status": "已执行",
+                "carried_datetime": "2026-10-10 09:00:00",
+            },
+            {
+                "order_id": "ORD-2",
+                "consultation_id": "CID-2",
+                "application_id": "APP-2",
+                "order_name": "请骨科会诊",
+                "order_status": "已执行",
+                "carried_datetime": "2026-10-11 09:00:00",
+            },
         ],
         "consultation_record": [
-            {"document_id": "DOC-1", "consultation_id": "CID-1", "record_time": "2026-10-10 14:00:00", "record_content": "心内科会诊意见：予呋塞米。"},
-            {"document_id": "DOC-2", "consultation_id": "CID-2", "record_time": "2026-10-11 14:00:00", "record_content": "骨科会诊意见：予制动。"},
+            {
+                "document_id": "DOC-1",
+                "consultation_id": "CID-1",
+                "application_id": "APP-1",
+                "record_time": "2026-10-10 14:00:00",
+                "record_content": "心内科会诊意见：予呋塞米利尿治疗。",
+            },
+            {
+                "document_id": "DOC-2",
+                "consultation_id": "CID-2",
+                "application_id": "APP-2",
+                "record_time": "2026-10-11 14:00:00",
+                "record_content": "骨科会诊意见：建议局部制动及理疗。",
+            },
         ],
     }
+    client = _StubLLM({
+        "schema_version": "consultation-order-record-link-v2",
+        "links": [
+            {
+                "order_ref": "inpat_nondrug_order-1",
+                "status": "matched",
+                "record_ref": "consultation_record-1",
+                "record_nature": "execution_record",
+                "department_match": "matched",
+                "evidence_quote": "心内科会诊意见：予呋塞米利尿治疗",
+                "confidence": "high",
+            },
+            {
+                "order_ref": "inpat_nondrug_order-2",
+                "status": "matched",
+                "record_ref": "consultation_record-2",
+                "record_nature": "execution_record",
+                "department_match": "matched",
+                "evidence_quote": "骨科会诊意见：建议局部制动及理疗",
+                "confidence": "high",
+            },
+        ],
+    })
     state, session = _build_env(
         (RULE_01,),
         rows,
@@ -547,13 +600,229 @@ async def test_030101_reliable_key_matching_1to1_compliant_without_llm() -> None
             source_schema="cdm",
             evidence_materials=session.materials,
             evidence_snapshot=session.snapshot,
-            llm_client=_StubLLM(),
+            llm_client=client,
         )
-        assert exec_res.decisions[0].qc_direction.value == "satisfied"
-        assert exec_res.llm_call_count == 0
+        reduced = bind_and_reduce_luxian_0609_rule_decisions(
+            decisions=exec_res.decisions,
+            expected_rule_ids=(RULE_01,),
+            snapshot=session.snapshot,
+            evidence_materials=session.materials,
+        )[0]
+        finalized = finalize_luxian_0609_reduced_customer_result(
+            decision=reduced,
+            raw_customer_display_facts=dict(exec_res.customer_display_facts).get(RULE_01),
+            evidence_snapshot=session.snapshot,
+            evidence_materials=session.materials,
+        )
+        assert reduced.final_state.value == "compliant"
+        assert finalized["status"] == "compliant"
+        assert exec_res.llm_call_count == 1
+        assert '"key_matched_record_ref":"consultation_record-1"' in client.prompts[0]
+        assert '"key_matched_record_ref":"consultation_record-2"' in client.prompts[0]
         facts = dict(exec_res.customer_display_facts)[RULE_01]
         assert facts["matched_order_count"] == 2
         assert facts["missing_order_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_r2_030101_codex_counterexamples_multikey_conflict_and_pure_application() -> None:
+    """MEDQC-7-RULES-RESTORE-01-R2 Codex 独立反例回归（经正式执行器 + Reducer + Finalizer 全链路）：
+    1. 会诊号一致、申请号一致、正常执行记录 -> compliant；
+    2. 会诊号一致，但申请号冲突且正文科室不一致 -> 不得判合规，按证据冲突退 data_gap (linkage_unresolved)；
+    3. 会诊号一致，但正文仅为“会诊申请：请心内科会诊。” -> 不得判合规，按文书性质不足退 data_gap (linkage_unresolved)。
+    """
+    # 反例 1：会诊号一致、申请号一致、正常执行记录 -> compliant
+    rows_ok = {
+        "inpat_nondrug_order": [
+            {
+                "order_id": "ORD-R2-1",
+                "consultation_id": "CID-R2-1",
+                "application_id": "APP-R2-1",
+                "order_name": "请心内科普通会诊",
+                "order_status": "已执行",
+                "carried_datetime": "2026-10-10 09:00:00",
+            }
+        ],
+        "consultation_record": [
+            {
+                "document_id": "DOC-R2-1",
+                "consultation_id": "CID-R2-1",
+                "application_id": "APP-R2-1",
+                "record_time": "2026-10-10 15:00:00",
+                "record_content": "心内科会诊医师查房意见：考虑阵发性房颤，建议完善心脏彩超并加用美托洛尔。",
+            }
+        ],
+    }
+    llm_ok = _StubLLM({
+        "schema_version": "consultation-order-record-link-v2",
+        "links": [
+            {
+                "order_ref": "inpat_nondrug_order-1",
+                "status": "matched",
+                "record_ref": "consultation_record-1",
+                "record_nature": "execution_record",
+                "department_match": "matched",
+                "evidence_quote": "心内科会诊医师查房意见：考虑阵发性房颤",
+                "confidence": "high",
+            }
+        ],
+    })
+    state_ok, session_ok = _build_env(
+        (RULE_01,), rows_ok, verified_sources=("inpat_nondrug_order", "consultation_record"),
+    )
+    with material.activate(state_ok), material_review():
+        res_ok = await episode.execute_luxian_0609_native_consultation_episode_rules(
+            rule_ids=(RULE_01,), decision_rule_ids=(RULE_01,),
+            institute_id="SYN-INST", patient_id="SYN-PAT", visit_id="SYN-R2-1",
+            source_schema="cdm", evidence_materials=session_ok.materials,
+            evidence_snapshot=session_ok.snapshot, llm_client=llm_ok,
+        )
+        red_ok = bind_and_reduce_luxian_0609_rule_decisions(
+            decisions=res_ok.decisions, expected_rule_ids=(RULE_01,),
+            snapshot=session_ok.snapshot, evidence_materials=session_ok.materials,
+        )[0]
+        fin_ok = finalize_luxian_0609_reduced_customer_result(
+            decision=red_ok,
+            raw_customer_display_facts=dict(res_ok.customer_display_facts).get(RULE_01),
+            evidence_snapshot=session_ok.snapshot, evidence_materials=session_ok.materials,
+        )
+        assert red_ok.final_state.value == "compliant"
+        assert fin_ok["status"] == "compliant"
+
+    # 反例 2：会诊号一致，但申请号冲突且正文科室不一致 -> 严禁放行合规，归 data_gap (linkage_unresolved)
+    rows_conflict = {
+        "inpat_nondrug_order": [
+            {
+                "order_id": "ORD-R2-2",
+                "consultation_id": "CID-R2-2",
+                "application_id": "APP-CARD-01",
+                "order_name": "请心内科普通会诊",
+                "order_status": "已执行",
+                "carried_datetime": "2026-10-10 09:00:00",
+            }
+        ],
+        "consultation_record": [
+            {
+                "document_id": "DOC-R2-2",
+                "consultation_id": "CID-R2-2",
+                "application_id": "APP-NEURO-99",
+                "record_time": "2026-10-10 15:00:00",
+                "record_content": "神经内科会诊意见：考虑脑供血不足，建议完善头颅MRI检查。",
+            }
+        ],
+    }
+    state_cf, session_cf = _build_env(
+        (RULE_01,), rows_conflict, verified_sources=("inpat_nondrug_order", "consultation_record"),
+    )
+    with material.activate(state_cf), material_review():
+        res_cf = await episode.execute_luxian_0609_native_consultation_episode_rules(
+            rule_ids=(RULE_01,), decision_rule_ids=(RULE_01,),
+            institute_id="SYN-INST", patient_id="SYN-PAT", visit_id="SYN-R2-2",
+            source_schema="cdm", evidence_materials=session_cf.materials,
+            evidence_snapshot=session_cf.snapshot, llm_client=_StubLLM(),
+        )
+        red_cf = bind_and_reduce_luxian_0609_rule_decisions(
+            decisions=res_cf.decisions, expected_rule_ids=(RULE_01,),
+            snapshot=session_cf.snapshot, evidence_materials=session_cf.materials,
+        )[0]
+        fin_cf = finalize_luxian_0609_reduced_customer_result(
+            decision=red_cf,
+            raw_customer_display_facts=dict(res_cf.customer_display_facts).get(RULE_01),
+            evidence_snapshot=session_cf.snapshot, evidence_materials=session_cf.materials,
+        )
+        assert red_cf.final_state.value == "data_gap"
+        assert red_cf.reason_code == "linkage_unresolved"
+        assert fin_cf["status"] == "data_gap"
+
+    # 反例 3：会诊号一致，但正文仅为“会诊申请：请心内科会诊。” -> 不得判合规，归 data_gap (linkage_unresolved)
+    rows_app_only = {
+        "inpat_nondrug_order": [
+            {
+                "order_id": "ORD-R2-3",
+                "consultation_id": "CID-R2-3",
+                "application_id": "APP-R2-3",
+                "order_name": "请心内科普通会诊",
+                "order_status": "已执行",
+                "carried_datetime": "2026-10-10 09:00:00",
+            }
+        ],
+        "consultation_record": [
+            {
+                "document_id": "DOC-R2-3",
+                "consultation_id": "CID-R2-3",
+                "application_id": "APP-R2-3",
+                "record_time": "2026-10-10 09:05:00",
+                "record_content": "会诊申请：请心内科会诊。",
+            }
+        ],
+    }
+    # 即使模型给出 application_only，或尝试返回 unmatched，程序均按七状态归 data_gap（绝不误放行合规，也不简单改判违规）
+    llm_app_only = _StubLLM({
+        "schema_version": "consultation-order-record-link-v2",
+        "links": [
+            {
+                "order_ref": "inpat_nondrug_order-1",
+                "status": "ambiguous",
+                "record_ref": "",
+                "record_nature": "application_only",
+                "department_match": "matched",
+                "evidence_quote": "",
+                "confidence": "high",
+            }
+        ],
+    })
+    state_ap, session_ap = _build_env(
+        (RULE_01,), rows_app_only, verified_sources=("inpat_nondrug_order", "consultation_record"),
+    )
+    with material.activate(state_ap), material_review():
+        res_ap = await episode.execute_luxian_0609_native_consultation_episode_rules(
+            rule_ids=(RULE_01,), decision_rule_ids=(RULE_01,),
+            institute_id="SYN-INST", patient_id="SYN-PAT", visit_id="SYN-R2-3",
+            source_schema="cdm", evidence_materials=session_ap.materials,
+            evidence_snapshot=session_ap.snapshot, llm_client=llm_app_only,
+        )
+        red_ap = bind_and_reduce_luxian_0609_rule_decisions(
+            decisions=res_ap.decisions, expected_rule_ids=(RULE_01,),
+            snapshot=session_ap.snapshot, evidence_materials=session_ap.materials,
+        )[0]
+        fin_ap = finalize_luxian_0609_reduced_customer_result(
+            decision=red_ap,
+            raw_customer_display_facts=dict(res_ap.customer_display_facts).get(RULE_01),
+            evidence_snapshot=session_ap.snapshot, evidence_materials=session_ap.materials,
+        )
+        assert red_ap.final_state.value == "data_gap"
+        assert red_ap.reason_code == "linkage_unresolved"
+        assert fin_ap["status"] == "data_gap"
+        assert res_ap.llm_call_count == 1
+
+    # 额外硬护栏验证：即使模型错误输出 status=matched 但 record_nature=application_only，程序硬裁决仍拦阻为 data_gap
+    llm_app_only_guard = _StubLLM({
+        "schema_version": "consultation-order-record-link-v2",
+        "links": [
+            {
+                "order_ref": "inpat_nondrug_order-1",
+                "status": "matched",
+                "record_ref": "consultation_record-1",
+                "record_nature": "application_only",
+                "department_match": "matched",
+                "evidence_quote": "会诊申请：请心内科会诊。",
+                "confidence": "high",
+            }
+        ],
+    })
+    with material.activate(state_ap), material_review():
+        res_ap2 = await episode.execute_luxian_0609_native_consultation_episode_rules(
+            rule_ids=(RULE_01,), decision_rule_ids=(RULE_01,),
+            institute_id="SYN-INST", patient_id="SYN-PAT", visit_id="SYN-R2-3",
+            source_schema="cdm", evidence_materials=session_ap.materials,
+            evidence_snapshot=session_ap.snapshot, llm_client=llm_app_only_guard,
+        )
+        red_ap2 = bind_and_reduce_luxian_0609_rule_decisions(
+            decisions=res_ap2.decisions, expected_rule_ids=(RULE_01,),
+            snapshot=session_ap.snapshot, evidence_materials=session_ap.materials,
+        )[0]
+        assert red_ap2.final_state.value == "data_gap"
+        assert red_ap2.reason_code == "linkage_unresolved"
 
 
 # ===========================================================================
