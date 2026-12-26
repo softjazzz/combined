@@ -486,6 +486,9 @@
       "source_document": "死亡病历讨论记录",
       "qc_point": "患者死亡后7天未书写死亡病历讨论记录",
       "implementation_status": "active",
+      "phase_status": "pending_definition",
+      "pending_reason_code": "death_quality_control_paused_current_release",
+      "pending_definition_note": "死亡相关质控点当前暂不启用，未生成合规或问题判定；仅影响新任务执行，保留规则配置与历史结果，待后续恢复启用。",
       "policy_sources": ["customer_confirmed"],
       "policy_summary": "当前按客户已确认的《死亡病历讨论记录》质控点执行；新增或变更口径须单独验收。"
     },
@@ -567,6 +570,9 @@
       "source_document": "死亡记录",
       "qc_point": "死亡患者无死亡记录",
       "implementation_status": "active",
+      "phase_status": "pending_definition",
+      "pending_reason_code": "death_quality_control_paused_current_release",
+      "pending_definition_note": "死亡相关质控点当前暂不启用，未生成合规或问题判定；仅影响新任务执行，保留规则配置与历史结果，待后续恢复启用。",
       "policy_sources": ["customer_confirmed"],
       "policy_summary": "当前按客户已确认的《死亡记录》质控点执行；新增或变更口径须单独验收。"
     },
@@ -713,6 +719,9 @@
       "source_document": "死亡记录",
       "qc_point": "死亡时间缺失",
       "implementation_status": "active",
+      "phase_status": "pending_definition",
+      "pending_reason_code": "death_quality_control_paused_current_release",
+      "pending_definition_note": "死亡相关质控点当前暂不启用，未生成合规或问题判定；仅影响新任务执行，保留规则配置与历史结果，待后续恢复启用。",
       "policy_sources": ["customer_confirmed"],
       "policy_summary": "沿用已确认规则 LXE-43：死亡记录必须填写具体死亡时间，记录完成时间不得替代死亡时间。"
     },
@@ -825,6 +834,9 @@
       "source_document": "死亡记录",
       "qc_point": "死亡记录未在患者死亡后24小时内完成",
       "implementation_status": "active",
+      "phase_status": "pending_definition",
+      "pending_reason_code": "death_quality_control_paused_current_release",
+      "pending_definition_note": "死亡相关质控点当前暂不启用，未生成合规或问题判定；仅影响新任务执行，保留规则配置与历史结果，待后续恢复启用。",
       "release_scope": "default",
       "policy_sources": ["customer_confirmed", "hospital_local_extension"],
       "policy_summary": "客户09659（附件三第293行）。死亡记录承担死亡病例终末记录职责，按有效标题识别，不另要求出院记录；复用既有出院文书时钟和最后权威版本选择，起点为实际死亡时刻，精确比较24小时。存在性由04-02-06负责，不重复扣分。"

@@ -556,20 +556,20 @@ def _active_52_rule_ids() -> list[str]:
 
 
 def test_biz52_formal_active_catalog_is_locked_at_52() -> None:
-    """校验 LX0609 正式启用规则基线严格锁定为 52 条（排除暂停/验收专用/排除项）。"""
+    """校验 LX0609 正式启用规则基线严格锁定为 48 条（4 条死亡相关规则暂不启用，排除暂停/验收专用/排除项）。"""
     all_rules = load_luxian_0609_rules()
     delivery = list(get_luxian_0609_customer_delivery_rule_ids())
     acceptance_only = set(get_luxian_0609_acceptance_only_rule_ids())
     active_ids, paused_ids = partition_luxian_0609_rule_scope(delivery)
-    active_52 = [rid for rid in active_ids if rid not in acceptance_only]
+    active_48 = [rid for rid in active_ids if rid not in acceptance_only]
 
     assert len(all_rules) == 90
     assert len(delivery) == 85
     assert len(LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS) == 5
-    assert len(paused_ids) == 31
+    assert len(paused_ids) == 35
     assert len(acceptance_only) == 2
-    assert len(active_52) == 52
-    assert len(set(active_52)) == 52
+    assert len(active_48) == 48
+    assert len(set(active_48)) == 48
 
 
 @pytest.mark.asyncio
@@ -722,10 +722,10 @@ async def test_biz52_all_52_active_rules_end_to_end_and_067_dual_role_roundtrip(
             job = ws.get_batch_job(job_id=job_id, created_by="biz52-admin")
             assert job is not None
             hydrated = ws._load_batch_job_canonical_items(job=job, allow_partial=False)
-            assert len(hydrated) == 52
+            assert len(hydrated) == 48
             admin_items = list(project_saved_result({"items": hydrated, "failed_records": []}, restricted=False).get("items") or [])
             doctor_items = list(project_saved_result({"items": hydrated, "failed_records": []}, restricted=True).get("items") or [])
-            assert len(admin_items) == 52
+            assert len(admin_items) == 48
             assert len(doctor_items) == 3
             assert {it["rule_id"] for it in doctor_items} == {
                 "LX0609-01-02-01",
@@ -1458,11 +1458,8 @@ async def test_biz52_death_scope_is_based_on_the_terminal_document(change: str) 
     cases, _ = await _evaluate_rules(rule_ids=ids, tables=data, horizon_snap=_horizon_final())
     observed = {key: (c["status"], c["reason_code"]) for key, c in cases.items()}
     assert set(observed) == set(ids)
-    assert {item[0] for item in observed.values()} == {
-        "not_applicable" if change == "ordinary" else "data_gap"
-    }, observed
-    if change == "discussion":
-        assert cases["LX0609-04-02-06"]["reason_code"] == "source_empty"
+    assert {item[0] for item in observed.values()} == {"not_executed"}, observed
+    assert {item[1] for item in observed.values()} == {"policy_definition_pending"}, observed
 
 
 @pytest.mark.asyncio

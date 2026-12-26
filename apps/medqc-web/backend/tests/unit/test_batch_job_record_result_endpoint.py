@@ -127,12 +127,12 @@ def _setup_workspace(tmp_path):
         if entry.catalog_registered and entry.rule_id not in LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
     ]
     enabled_tuple, paused_tuple = partition_luxian_0609_rule_scope(entry.rule_id for entry in entries)
-    # 冻结成与现场一致的 83 项客户可见规则（52 正式启用 + 31 暂停占位）
-    enabled_rules = list(enabled_tuple)[:52]
-    paused_rules = list(paused_tuple)[:31]
+    # 冻结成与现场一致的 83 项客户可见规则（48 正式启用 + 35 暂停占位）
+    enabled_rules = list(enabled_tuple)[:48]
+    paused_rules = list(paused_tuple)[:35]
     all_rules = [*enabled_rules, *paused_rules]
-    assert len(enabled_rules) == 52
-    assert len(paused_rules) == 31
+    assert len(enabled_rules) == 48
+    assert len(paused_rules) == 35
     assert len(all_rules) == 83
 
     ref_full = CaseRef("SYN-HOSP", "P-FULL", "V-FULL")
@@ -256,13 +256,13 @@ def _setup_workspace(tmp_path):
             "execution_rule_ids": enabled_rules,
             "paused_customer_rule_ids": paused_rules,
             "customer_rule_count": 83,
-            "execution_rule_count": 52,
+            "execution_rule_count": 48,
             "record_refs": [ref_full.as_dict(), ref_part1.as_dict(), ref_part2.as_dict()],
         },
         "summary": {
             "execution_status": "partial_failed",
             "rule_results": [],
-            "execution_rule_count": 52,
+            "execution_rule_count": 48,
         },
         "items": [*part1_items, *part2_items],
         "failed_records": [
@@ -367,10 +367,10 @@ async def test_batch_job_record_result_reads_83_82_81_cases_and_isolates_job_and
     assert full_data["record_ref"] == rref_full
     assert full_data["is_complete"] is True
     assert full_data["expected_rule_count"] == 83
-    assert full_data["execution_rule_count"] == 52
+    assert full_data["execution_rule_count"] == 48
     assert full_data["result_rule_count"] == 83
-    assert full_data["executable_result_count"] == 52
-    assert full_data["paused_placeholder_count"] == 31
+    assert full_data["executable_result_count"] == 48
+    assert full_data["paused_placeholder_count"] == 35
     assert full_data["confirmed_issue_count"] == 0
     assert full_data["failed_rule_count"] == 0
     assert len(full_data["items"]) == 83
@@ -383,8 +383,8 @@ async def test_batch_job_record_result_reads_83_82_81_cases_and_isolates_job_and
     assert p1_data["job_id"] == "job-a"
     assert p1_data["is_complete"] is False
     assert p1_data["result_rule_count"] == 82
-    assert p1_data["executable_result_count"] == 51
-    assert p1_data["paused_placeholder_count"] == 31
+    assert p1_data["executable_result_count"] == 47
+    assert p1_data["paused_placeholder_count"] == 35
     assert p1_data["confirmed_issue_count"] == 1
     assert p1_data["failed_rule_count"] == 1
     assert p1_data["failed_rules"][0]["rule_id"] == fail_rule_1
@@ -399,8 +399,8 @@ async def test_batch_job_record_result_reads_83_82_81_cases_and_isolates_job_and
     assert p2_data["job_id"] == "job-a"
     assert p2_data["is_complete"] is False
     assert p2_data["result_rule_count"] == 81
-    assert p2_data["executable_result_count"] == 50
-    assert p2_data["paused_placeholder_count"] == 31
+    assert p2_data["executable_result_count"] == 46
+    assert p2_data["paused_placeholder_count"] == 35
     assert p2_data["confirmed_issue_count"] == 0
     assert p2_data["failed_rule_count"] == 2
     assert {row["rule_id"] for row in p2_data["failed_rules"]} == {fail_rule_1, fail_rule_2}
@@ -413,7 +413,7 @@ async def test_batch_job_record_result_reads_83_82_81_cases_and_isolates_job_and
     demo_data = demo_resp["data"]
     assert len(demo_data["items"]) == 1
     assert demo_data["result_rule_count"] == 82
-    assert demo_data["executable_result_count"] == 51
+    assert demo_data["executable_result_count"] == 47
     assert demo_data["failed_rule_count"] == 1
     assert demo_data["failed_rules"] == []
     assert demo_data["failed_rule_ids"] == []
@@ -877,13 +877,13 @@ async def test_batch_job_record_result_enforces_frozen_record_rule_map_scope(
         if entry.catalog_registered and entry.rule_id not in LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
     ]
     enabled_tuple, paused_tuple = partition_luxian_0609_rule_scope(entry.rule_id for entry in entries)
-    enabled_rules = list(enabled_tuple)[:52]
-    paused_rules = list(paused_tuple)[:31]
+    enabled_rules = list(enabled_tuple)[:48]
+    paused_rules = list(paused_tuple)[:35]
     all_83_rules = [*enabled_rules, *paused_rules]
     allowed_1_enabled = enabled_rules[:1]
     expected_32_rules = [*allowed_1_enabled, *paused_rules]
     assert len(all_83_rules) == 83
-    assert len(expected_32_rules) == 32
+    assert len(expected_32_rules) == 36
 
     ref = CaseRef("SYN-HOSP", "P-SCOPE-01", "V-SCOPE-01")
     rref = keyed_ref("rec", ref.as_key(), hmac_key=SYNTHETIC_KEY)
@@ -1067,9 +1067,9 @@ async def test_batch_job_record_result_enforces_frozen_record_rule_map_scope(
     assert d_mismatch["state"] == "technical_error"
     assert d_mismatch["reason_code"] == "saved_record_scope_mismatch"
     assert d_mismatch["is_complete"] is False
-    assert d_mismatch["expected_rule_count"] == 32
+    assert d_mismatch["expected_rule_count"] == 36
     assert d_mismatch["items"] == []
-    assert len(d_mismatch["unexpected_rule_ids"]) == 51
+    assert len(d_mismatch["unexpected_rule_ids"]) == 47
 
     resp_exact = await qc_sichuan.get_workspace_batch_job_record_result(
         request=_request("scope-exact"), job_id="job-scope-32-exact", record_ref=rref, current_user=manager,
@@ -1077,8 +1077,8 @@ async def test_batch_job_record_result_enforces_frozen_record_rule_map_scope(
     d_exact = resp_exact["data"]
     assert d_exact["state"] == "ready"
     assert d_exact["is_complete"] is True
-    assert d_exact["expected_rule_count"] == 32
-    assert d_exact["result_rule_count"] == 32
+    assert d_exact["expected_rule_count"] == 36
+    assert d_exact["result_rule_count"] == 36
     assert d_exact["unexpected_rule_ids"] == []
 
     # 缺失冻结规则清单及 rule_ids / paused / gate_only 非法类型均必须返回受控失败，绝不报 500 或补出 85

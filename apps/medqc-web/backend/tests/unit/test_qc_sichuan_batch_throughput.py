@@ -2486,7 +2486,7 @@ async def test_create_workspace_batch_job_accepts_native_luxian_customer_ids_wit
         ),
     )
 
-    native_rule_ids = ["LX0609-04-01-01", "LX0609-04-04-03", "LX0609-04-02-06"]
+    native_rule_ids = ["LX0609-04-01-01", "LX0609-04-04-03", "LX0609-08-01-01"]
     request = SimpleNamespace(state=SimpleNamespace())
     payload = qc_sichuan.SichuanWorkspaceBatchJobCreateRequest(
         rule_set_key=qc_sichuan.LUXIAN_0609_RULE_SET_KEY,
@@ -2597,7 +2597,7 @@ async def test_create_workspace_batch_job_full_luxian_set_uses_current_customer_
     customer_rule_ids = _customer_ids()
     active, paused = partition_luxian_0609_rule_scope(customer_rule_ids)
     executable_rule_ids, pending_rule_ids = list(active), list(paused)
-    assert (len(customer_rule_ids), len(active), len(paused)) == (83, 52, 31)
+    assert (len(customer_rule_ids), len(active), len(paused)) == (83, 48, 35)
 
     monkeypatch.setattr(qc_sichuan, "_sichuan_workspace_service", lambda: workspace)
     monkeypatch.setattr(
@@ -2646,12 +2646,14 @@ async def test_create_workspace_batch_job_full_luxian_set_uses_current_customer_
     assert filters["pending_customer_rule_ids"] == pending_rule_ids
     assert filters["idempotency_payload"]["customer_rule_ids"] == sorted(customer_rule_ids)
     assert filters["customer_rule_count"] == 83
-    assert filters["execution_rule_count"] == 52
-    assert filters["pending_rule_count"] == 31
-    assert {"LX0609-09-02-01", "LX0609-08-01-01", "LX0609-08-02-01", "LX0609-10-01-01"}.issubset(
+    assert filters["execution_rule_count"] == 48
+    assert filters["pending_rule_count"] == 35
+    assert {"LX0609-08-01-01", "LX0609-08-02-01", "LX0609-10-01-01"}.issubset(
         filters["active_customer_rule_ids"]
     )
-    assert "LX0609-05-03-01" in filters["pending_customer_rule_ids"]
+    assert {"LX0609-04-02-06", "LX0609-04-02-08", "LX0609-04-02-09", "LX0609-09-02-01", "LX0609-05-03-01"}.issubset(
+        filters["pending_customer_rule_ids"]
+    )
     assert all(
         selected == customer_rule_ids
         for selected in dict(filters["record_rule_map"]).values()
@@ -2762,7 +2764,7 @@ async def test_full_luxian_batch_worker_uses_unified_customer_package_entry(
     workspace = _WorkspaceStub()
     from app.services.luxian_0609.phase_scope import partition_luxian_0609_rule_scope
     customer_rule_ids = list(partition_luxian_0609_rule_scope(_customer_ids())[0])
-    assert len(customer_rule_ids) == 52
+    assert len(customer_rule_ids) == 48
     workspace.job["filters"] = {
         "rule_ids": customer_rule_ids,
         "selected_rule_ids": customer_rule_ids,
