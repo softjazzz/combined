@@ -88,6 +88,26 @@ class _ConsultClient:
             _materialize_recommendation_quotes,
         )
 
+        if "逐项核对会诊建议" in prompt:
+            measure_items = json.loads(prompt[prompt.index("[{"):])
+            payload = {
+                "schema_version": "lx0609-consultation-measure-check-v5",
+                "measures": [
+                    {
+                        "recommendation_ref": item["recommendation_ref"],
+                        "measure": item["recommendation_text"],
+                        "evidence_ref": "",
+                        "quote": "",
+                        "executed_action": "",
+                        "action_relation": "not_found",
+                        "conditional": False,
+                    }
+                    for item in measure_items
+                ],
+                "generic": [],
+            }
+            return {"content": json.dumps(payload, ensure_ascii=False),
+                    "usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}}
         body = json.loads(prompt.rsplit("输入：", 1)[1])
         if "consultation_documents" in body:
             payload = _materialize_recommendation_quotes(self.payload, prompt)
@@ -183,8 +203,8 @@ async def test_030104_reliable_absent_not_masked_by_untimed_opinion(specs, tmp_p
     assert final["customer_display_facts"]["unresolved_opinion_episode_count"] == 1
     assert "另有1次会诊的意见时间缺失或不在本次住院期间，暂未核查" in final["findings"]
     assert "合成指标B" not in final["findings"]
-    # 020 不在本轮范围：维持原有的关联未决。
-    assert finals["LX0609-03-01-01"]["status"] == "data_gap"
+    # 020 恢复后以会诊医嘱触发：本用例未构造会诊医嘱，维持不适用。
+    assert finals["LX0609-03-01-01"]["status"] == "not_applicable"
 
 
 @pytest.mark.asyncio

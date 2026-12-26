@@ -25,7 +25,7 @@ from app.services.qc_workspace.canonical_result_store import (
 
 
 @pytest.mark.parametrize(
-    "rule_id", ("LX0609-03-01-01", "LX0609-03-01-02", "LX0609-03-01-03"),
+    "rule_id", ("LX0609-03-01-02", "LX0609-03-01-03", "LX0609-04-02-06"),
 )
 def test_phase_gate_published_text_is_preserved_in_canonical_export(rule_id):
     wrapper = get_luxian_0609_rule(rule_id)
@@ -53,7 +53,7 @@ def test_phase_gate_published_text_is_preserved_in_canonical_export(rule_id):
 
 
 def test_phase_gate_result_survives_canonical_sqlite_write_and_read():
-    rule_id = "LX0609-03-01-01"
+    rule_id = "LX0609-03-01-02"
     wrapper = get_luxian_0609_rule(rule_id)
     assert wrapper is not None
     published = aggregate_luxian_0609_results(
@@ -120,7 +120,7 @@ def test_phase_gate_result_survives_canonical_sqlite_write_and_read():
 
 def test_phase_gate_public_read_rejects_changed_status_reason_or_rule():
     # 状态、原因码、规则身份由业务合同校验；文案不再做防篡改签章。
-    published = build_luxian_0609_pending_definition_result("LX0609-03-01-01")
+    published = build_luxian_0609_pending_definition_result("LX0609-03-01-02")
     for changed in (
         {**published, "status": "compliant", "result_status": "compliant"},
         {**published, "reason_code": "trigger_absent_complete"},
@@ -132,5 +132,5 @@ def test_phase_gate_public_read_rejects_changed_status_reason_or_rule():
                 stored, hmac_key="synthetic-ref-key",
             )
     assert safe_customer_display_facts(
-        deepcopy(published), rule_id="LX0609-03-01-01",
+        deepcopy(published), rule_id="LX0609-03-01-02",
     ) == {}
