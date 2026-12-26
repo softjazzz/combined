@@ -186,21 +186,29 @@ def invoke(function, *args, **kwargs):
         raise HTTPException(503, "特殊病历报表来源暂不可用，请稍后重试") from None
 
 
-_DEFAULT_SPECIAL_REPORT = service.report
+_DEFAULT_SPECIAL_SERVICE = service
+_DEFAULT_SPECIAL_REPORT_FUNC = getattr(
+    report.SpecialRecordReportService, "report", None
+)
 _SPECIAL_REPORT_EXTRA_WATERMARK_TABLES = (
     "qc_record_reviews",
     "qc_defects",
     "qc_scoring_standards",
     "qc_scoring_default_bindings",
     "qc_scoring_items",
-    "qc_special_record_configs",
+    "sync_config_registry",
 )
 
 
 @router.get("")
 def summary(params=Depends(filters), user=Depends(get_current_user)):
     is_demo = _is_restricted_demo_account(user)
-    use_snapshot = service.report is _DEFAULT_SPECIAL_REPORT
+    report_method = getattr(service, "report", None)
+    use_snapshot = (
+        service is _DEFAULT_SPECIAL_SERVICE
+        and _DEFAULT_SPECIAL_REPORT_FUNC is not None
+        and getattr(report_method, "__func__", None) is _DEFAULT_SPECIAL_REPORT_FUNC
+    )
 
     def _compute() -> dict[str, Any]:
         raw_data = service.report(actor_id(user), **params)

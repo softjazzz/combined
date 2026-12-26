@@ -1024,22 +1024,24 @@ def _read_extra_tables_watermark(
             continue
         qualified = f'"{schema}"."{table_name}"' if schema else f'"{table_name}"'
         try:
-            with session.begin_nested():
-                # Prefer updated_at when available; fall back to COUNT(*) only.
-                try:
+            # Prefer updated_at when available; isolate each probe in its own
+            # SAVEPOINT so a missing updated_at column rolls back cleanly on PG
+            # before falling back to COUNT(*) only.
+            try:
+                with session.begin_nested():
                     row = session.execute(
                         text(f"SELECT COUNT(*), MAX(updated_at) FROM {qualified}")
                     ).first()
-                    cnt = int(row[0] or 0) if row else 0
-                    max_ts = str(row[1] or "") if row else ""
-                except Exception:
-                    with session.begin_nested():
-                        row = session.execute(
-                            text(f"SELECT COUNT(*) FROM {qualified}")
-                        ).first()
-                        cnt = int(row[0] or 0) if row else 0
-                        max_ts = ""
-                results.append((table_name, cnt, max_ts))
+                cnt = int(row[0] or 0) if row else 0
+                max_ts = str(row[1] or "") if row else ""
+            except Exception:
+                with session.begin_nested():
+                    row = session.execute(
+                        text(f"SELECT COUNT(*) FROM {qualified}")
+                    ).first()
+                cnt = int(row[0] or 0) if row else 0
+                max_ts = ""
+            results.append((table_name, cnt, max_ts))
         except Exception:
             results.append((table_name, -1, "err"))
     return tuple(results)
