@@ -14,7 +14,6 @@ export const DEFAULT_SNIPPET_ONLY_NOTICE =
 
 export const GROUP_A_RULE_IDS = [
   'LX0609-01-01-02',
-  'LX0609-04-02-08',
   'LX0609-06-01-04',
   'LX0609-06-02-02',
   'LX0609-06-02-03',
@@ -40,7 +39,6 @@ export const GROUP_B_RULE_IDS = [
 export const GROUP_C_RULE_IDS = [
   'LX0609-04-01-01',
   'LX0609-04-05-03',
-  'LX0609-04-02-06',
   'LX0609-10-02-02',
   'LX0609-10-03-01',
   'LX0609-06-04-01',
@@ -58,13 +56,11 @@ export const GROUP_D_RULE_IDS = [
   'LX0609-02-01-03',
   'LX0609-02-01-04',
   'LX0609-02-01-05',
-  'LX0609-09-02-01',
   'LX0609-08-02-01',
   'LX0609-10-01-01',
   'LX0609-10-02-01',
   'LX0609-05-01-04',
   'LX0609-05-01-06',
-  'LX0609-04-02-09',
   'LX0609-10-04-01',
   'LX0609-06-01-03',
   'LX0609-06-03-02',
@@ -81,6 +77,14 @@ export const GROUP_D_RULE_IDS = [
   'LX0609-04-01-05',
   'LX0609-04-05-01',
   'LX0609-04-05-02',
+] as const
+
+// 暂时停用的死亡相关规则编号保留于此以便恢复启用
+export const PAUSED_REMEDIATION_COPY_RULE_IDS = [
+  'LX0609-04-02-08',
+  'LX0609-04-02-06',
+  'LX0609-09-02-01',
+  'LX0609-04-02-09',
 ] as const
 
 export const LX0609_REMEDIATION_COPY_RULE_IDS = [

@@ -380,7 +380,12 @@ async def check_consultation_measures(
         try:
             # 与会诊链路其他调用一致，只传提示（会诊客户端约定为 generate(prompt)）。
             response = await llm_client.generate(attempt_prompt)
-        except Exception:
+        except Exception as error:
+            from .llm_prompt_privacy import is_luxian_0609_privacy_block
+
+            if is_luxian_0609_privacy_block(error):
+                return MeasureCheckOutcome("privacy_guard_blocked", {}, calls, prompt_tokens, completion_tokens, total_tokens,
+                                           api_time or perf_counter() - started)
             return MeasureCheckOutcome("failed", {}, calls, prompt_tokens, completion_tokens, total_tokens,
                                        api_time or perf_counter() - started)
         try:

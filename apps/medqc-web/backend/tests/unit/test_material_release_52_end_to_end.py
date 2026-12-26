@@ -100,7 +100,7 @@ async def test_all_active_rules_one_capture_store_and_readback(monkeypatch, tmp_
         - set(qc_sichuan.LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS)
     )
     rules, paused = partition_luxian_0609_rule_scope(requested)
-    assert (len(rules), len(paused)) == (59, 24)
+    assert (len(rules), len(paused)) == (55, 28)
     monkeypatch.setattr(clinical, "configured", lambda: True)
     with clinical.selected({"id": "independent_cdm", "binding": "synthetic"}):
         state = _capture(monkeypatch, clock)

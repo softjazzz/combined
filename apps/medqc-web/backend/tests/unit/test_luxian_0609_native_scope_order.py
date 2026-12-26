@@ -184,17 +184,17 @@ def _all_native_plan(selected_rule_ids):
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scope_kind", ["active_61", "customer_delivery_85"])
+@pytest.mark.parametrize("scope_kind", ["active_57", "customer_delivery_85"])
 async def test_native_engine_preserves_inventory_rule_order_for_active_and_delivery_scopes(
     scope_kind: str,
 ):
-    if scope_kind == "active_61":
+    if scope_kind == "active_57":
         selected_rule_ids = tuple(
             item.rule_id
             for item in load_luxian_0609_phase_scope()
             if item.phase_status == "phase_1_target"
         )
-        assert len(selected_rule_ids) == 61
+        assert len(selected_rule_ids) == 57
     else:
         selected_rule_ids = get_luxian_0609_customer_delivery_rule_ids()
         assert len(selected_rule_ids) == 85
@@ -245,7 +245,7 @@ async def test_native_engine_preserves_inventory_rule_order_for_active_and_deliv
             extended_outcome = outcome
 
     assert extended_outcome is not None
-    assert len(extended_outcome.selected_rule_ids) == 22
+    assert len(extended_outcome.selected_rule_ids) == 18
     assert extended_outcome.envelope.planned_rule_ids == extended_outcome.selected_rule_ids
 
 

@@ -1,6 +1,8 @@
-"""LX0609 质控结果修改建议与一键复制 59 条默认启用规则注册表。
+"""LX0609 质控结果修改建议与一键复制 55 条默认启用规则注册表。
 
-严格对应当前正式默认启用的 59 条规则（A组7 + B组12 + C组7 + D组33 = 59）。
+严格对应当前正式默认启用的 55 条规则（A组6 + B组12 + C组6 + D组31 = 55）。
+4 条暂时停用的死亡相关规则（04-02-06 / 04-02-08 / 04-02-09 / 09-02-01）保留在
+_PAUSED_REMEDIATION_COPY_SPECS 中以便后续无损恢复。
 本模块只定义展示与复制辅助元信息，不修改规则总表、执行范围或任何判定口径。
 """
 
@@ -53,16 +55,6 @@ _GROUP_A_SPECS: tuple[RemediationCopyRuleSpec, ...] = (
         guidance_action_label="查看依据",
         default_guidance="请依据原主诉与现病史已记载症状和持续时间整合主诉；如第一诊断方向需医师判断，请核实后再确认书写，禁止编造病程时长或凑合诊断。",
         subcategory="chief_complaint",
-    ),
-    RemediationCopyRuleSpec(
-        rule_id="LX0609-04-02-08",
-        group="A",
-        mode="copy_supplement",
-        copy_button_label=COPY_BUTTON_LABEL_A,
-        target_location="死亡记录死亡时间",
-        guidance_action_label="查看依据",
-        default_guidance="请仅依据本次住院无冲突的权威死亡时间补充死亡日期和时刻；严禁以记录时间、提交时间或签名时间替代死亡时间。",
-        subcategory="death_time",
     ),
     RemediationCopyRuleSpec(
         rule_id="LX0609-06-01-04",
@@ -263,17 +255,6 @@ _GROUP_C_SPECS: tuple[RemediationCopyRuleSpec, ...] = (
         snippet_only_notice="以下仅提供手术记录中已核实的手术事实片段，不能替代完整术后首次病程；术后查体及当前状态须由记录医师补充。",
     ),
     RemediationCopyRuleSpec(
-        rule_id="LX0609-04-02-06",
-        group="C",
-        mode="copy_verified_facts",
-        copy_button_label=COPY_BUTTON_LABEL_C,
-        target_location="死亡记录",
-        guidance_action_label="查看依据",
-        default_guidance="仅可复制已核实的诊疗经过、抢救记录及无冲突死亡时间用于分区填写，不能替代完整死亡记录书写。",
-        subcategory="death_record",
-        snippet_only_notice="以下仅提供已核实的诊疗经过、抢救记录与无冲突死亡时间片段，供对照填写对应栏目，不能替代完整死亡记录。",
-    ),
-    RemediationCopyRuleSpec(
         rule_id="LX0609-10-02-02",
         group="C",
         mode="copy_verified_facts",
@@ -422,17 +403,7 @@ _GROUP_D_SPECS: tuple[RemediationCopyRuleSpec, ...] = (
         default_guidance="请核对病危医嘱期间缺失日期、病情变化时点与已检出病程记录，不提供代写复制。",
         subcategory="rounds",
     ),
-    # 4 doc/window timeliness rules
-    RemediationCopyRuleSpec(
-        rule_id="LX0609-09-02-01",
-        group="D",
-        mode="guidance_only",
-        copy_button_label=COPY_BUTTON_LABEL_D,
-        target_location="死亡病历讨论记录",
-        guidance_action_label="核对时间依据",
-        default_guidance="请核对缺失文书、死亡后7天时间窗口及已有相关记录，不提供代写复制。",
-        subcategory="doc_window_timeliness",
-    ),
+    # 3 doc/window timeliness rules (LX0609-09-02-01 temporarily paused in _PAUSED_REMEDIATION_COPY_SPECS)
     RemediationCopyRuleSpec(
         rule_id="LX0609-08-02-01",
         group="D",
@@ -484,17 +455,7 @@ _GROUP_D_SPECS: tuple[RemediationCopyRuleSpec, ...] = (
         default_guidance="请通过依据入口核对特殊级抗菌药物启用前的专家会诊或查房原始记录，不提供代写复制。",
         subcategory="antimicrobial_prerequisite",
     ),
-    # 9 promoted non-surgery rules (guidance_only)
-    RemediationCopyRuleSpec(
-        rule_id="LX0609-04-02-09",
-        group="D",
-        mode="guidance_only",
-        copy_button_label=COPY_BUTTON_LABEL_D,
-        target_location="死亡记录24小时完成时限",
-        guidance_action_label="核对时间依据",
-        default_guidance="请核对患者实际死亡时间、死亡记录完成时间及24小时时限依据，不提供代写复制，严禁倒签时间。",
-        subcategory="timeliness",
-    ),
+    # 8 promoted non-surgery rules (guidance_only; LX0609-04-02-09 temporarily paused in _PAUSED_REMEDIATION_COPY_SPECS)
     RemediationCopyRuleSpec(
         rule_id="LX0609-10-04-01",
         group="D",
@@ -659,6 +620,51 @@ _GROUP_D_SPECS: tuple[RemediationCopyRuleSpec, ...] = (
     ),
 )
 
+# 暂时停用的死亡相关规则配置在此完整保留，恢复启用时迁回对应分组即可。
+_PAUSED_REMEDIATION_COPY_SPECS: tuple[RemediationCopyRuleSpec, ...] = (
+    RemediationCopyRuleSpec(
+        rule_id="LX0609-04-02-08",
+        group="A",
+        mode="copy_supplement",
+        copy_button_label=COPY_BUTTON_LABEL_A,
+        target_location="死亡记录死亡时间",
+        guidance_action_label="查看依据",
+        default_guidance="请仅依据本次住院无冲突的权威死亡时间补充死亡日期和时刻；严禁以记录时间、提交时间或签名时间替代死亡时间。",
+        subcategory="death_time",
+    ),
+    RemediationCopyRuleSpec(
+        rule_id="LX0609-04-02-06",
+        group="C",
+        mode="copy_verified_facts",
+        copy_button_label=COPY_BUTTON_LABEL_C,
+        target_location="死亡记录",
+        guidance_action_label="查看依据",
+        default_guidance="仅可复制已核实的诊疗经过、抢救记录及无冲突死亡时间用于分区填写，不能替代完整死亡记录书写。",
+        subcategory="death_record",
+        snippet_only_notice="以下仅提供已核实的诊疗经过、抢救记录与无冲突死亡时间片段，供对照填写对应栏目，不能替代完整死亡记录。",
+    ),
+    RemediationCopyRuleSpec(
+        rule_id="LX0609-09-02-01",
+        group="D",
+        mode="guidance_only",
+        copy_button_label=COPY_BUTTON_LABEL_D,
+        target_location="死亡病历讨论记录",
+        guidance_action_label="核对时间依据",
+        default_guidance="请核对缺失文书、死亡后7天时间窗口及已有相关记录，不提供代写复制。",
+        subcategory="doc_window_timeliness",
+    ),
+    RemediationCopyRuleSpec(
+        rule_id="LX0609-04-02-09",
+        group="D",
+        mode="guidance_only",
+        copy_button_label=COPY_BUTTON_LABEL_D,
+        target_location="死亡记录24小时完成时限",
+        guidance_action_label="核对时间依据",
+        default_guidance="请核对患者实际死亡时间、死亡记录完成时间及24小时时限依据，不提供代写复制，严禁倒签时间。",
+        subcategory="timeliness",
+    ),
+)
+
 ALL_REMEDIATION_COPY_SPECS: tuple[RemediationCopyRuleSpec, ...] = (
     *_GROUP_A_SPECS,
     *_GROUP_B_SPECS,
@@ -672,8 +678,8 @@ REMEDIATION_COPY_REGISTRY: dict[str, RemediationCopyRuleSpec] = {
 
 REMEDIATION_COPY_RULE_IDS: frozenset[str] = frozenset(REMEDIATION_COPY_REGISTRY)
 
-if len(ALL_REMEDIATION_COPY_SPECS) != 59 or len(REMEDIATION_COPY_REGISTRY) != 59:
-    raise RuntimeError("LX0609 remediation-copy registry must contain exactly 59 unique rules")
+if len(ALL_REMEDIATION_COPY_SPECS) != 55 or len(REMEDIATION_COPY_REGISTRY) != 55:
+    raise RuntimeError("LX0609 remediation-copy registry must contain exactly 55 unique rules")
 
 
 def get_remediation_copy_rule_spec(rule_id: str) -> RemediationCopyRuleSpec | None:
@@ -682,7 +688,7 @@ def get_remediation_copy_rule_spec(rule_id: str) -> RemediationCopyRuleSpec | No
 
 
 def default_enabled_luxian_0609_rule_ids() -> frozenset[str]:
-    """从唯一规则总表投影当前默认启用的 59 条正式规则编号。"""
+    """从唯一规则总表投影当前默认启用的 55 条正式规则编号。"""
     return frozenset(
         entry.rule_id
         for entry in load_luxian_0609_rule_master()
@@ -693,7 +699,7 @@ def default_enabled_luxian_0609_rule_ids() -> frozenset[str]:
 
 
 def validate_remediation_copy_registry_against_rule_master() -> None:
-    """校验 59 条注册表与唯一规则总表默认启用范围完全一致。"""
+    """校验 55 条注册表与唯一规则总表默认启用范围完全一致。"""
     master_ids = default_enabled_luxian_0609_rule_ids()
     if REMEDIATION_COPY_RULE_IDS != master_ids:
         missing = sorted(master_ids - REMEDIATION_COPY_RULE_IDS)
@@ -705,5 +711,5 @@ def validate_remediation_copy_registry_against_rule_master() -> None:
         group: sum(1 for spec in ALL_REMEDIATION_COPY_SPECS if spec.group == group)
         for group in ("A", "B", "C", "D")
     }
-    if group_counts != {"A": 7, "B": 12, "C": 7, "D": 33}:
+    if group_counts != {"A": 6, "B": 12, "C": 6, "D": 31}:
         raise RuntimeError(f"LX0609 remediation-copy group counts invalid: {group_counts}")

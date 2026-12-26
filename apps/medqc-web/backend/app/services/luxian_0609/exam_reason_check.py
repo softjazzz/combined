@@ -197,7 +197,10 @@ def _prompt(projection: ExamLabTextProjection, targets: Mapping[int, _Target]) -
             for position, target in sorted(targets.items())
         ],
         "course_docs": [
-            {"course_doc_ref": ref, "text": _course_text(projection, ref)[:MAX_COURSE_CHARS]}
+            {
+                "course_doc_ref": ref,
+                "text": redact_luxian_0609_patient_privacy(_course_text(projection, ref))[:MAX_COURSE_CHARS],
+            }
             for ref in refs_in_batch
         ],
     }

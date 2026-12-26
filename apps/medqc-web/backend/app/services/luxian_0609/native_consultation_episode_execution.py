@@ -82,7 +82,11 @@ from .extended_document.shared import _parse_datetime
 from .consultation_response_freeze import FrozenResponseClient
 from .execution_time_budget import CONSULTATION_RULE_BUDGET_SECONDS, execution_time_budget, follow_up_fits
 from .judgement_examples import CONSULTATION_SCOPE_EXAMPLES
-from .llm_prompt_privacy import is_luxian_0609_privacy_block, redact_luxian_0609_patient_privacy
+from .llm_prompt_privacy import (
+    is_luxian_0609_privacy_block,
+    redact_luxian_0609_patient_privacy,
+    safe_privacy_diagnostic_info,
+)
 from .model_failure import classify_model_failure, log_model_failure
 from .native_execution import build_luxian_0609_native_result
 from .source_evidence_reader import (
@@ -6694,6 +6698,13 @@ async def _execute_consultation_episode_rules(
                     completion_tokens += measure_outcome.completion_tokens
                     total_tokens += measure_outcome.total_tokens
                     api_time += measure_outcome.api_time
+                    if measure_outcome.state == "privacy_guard_blocked":
+                        logger.warning(
+                            "LX0609 会诊逐项措施核查隐私拦截隔离: error_type=PatientPrivacyViolation "
+                            "stage=consultation_measure_check rule_id=LX0609-03-01-04"
+                        )
+                        statuses["LX0609-03-01-04"] = ("technical_error", "privacy_guard_blocked")
+                        break
                     filtered_measure_outcome = _drop_conditional_missing_measures(
                         measure_outcome, measure_completed,
                     )
@@ -7125,6 +7136,38 @@ async def _execute_luxian_0609_native_consultation_episode_rules_uncached(
         except asyncio.TimeoutError:
             return replace(_finish(
                 selected=part_selected, status='technical_error', reason_code='executor_timeout',
+                evidence_snapshot=evidence_snapshot,
+                decision_rule_ids=frozenset(typed.intersection(part_selected)),
+            ), usage_observation_complete=False)
+        except Exception as error:
+            from ..llm_token_budget import is_budget_error
+
+            if is_budget_error(error):
+                raise
+            if is_luxian_0609_privacy_block(error):
+                diag = safe_privacy_diagnostic_info(error, stage="consultation_episode_part")
+                logger.warning(
+                    "LX0609 会诊子任务隐私拦截隔离: error_type=%s stage=%s rule_id=%s "
+                    "identity_kind=%s match_layer=%s request_field=%s",
+                    diag["error_kind"],
+                    diag["stage"],
+                    ",".join(part_selected),
+                    diag["identity_kind"],
+                    diag["match_layer"],
+                    diag["request_field"],
+                )
+                return replace(_finish(
+                    selected=part_selected, status="technical_error", reason_code="privacy_guard_blocked",
+                    evidence_snapshot=evidence_snapshot,
+                    decision_rule_ids=frozenset(typed.intersection(part_selected)),
+                ), usage_observation_complete=False)
+            logger.warning(
+                "LX0609 会诊子任务运行异常隔离: error_type=%s stage=consultation_episode_part rule_id=%s",
+                type(error).__name__,
+                ",".join(part_selected),
+            )
+            return replace(_finish(
+                selected=part_selected, status="technical_error", reason_code="executor_exception",
                 evidence_snapshot=evidence_snapshot,
                 decision_rule_ids=frozenset(typed.intersection(part_selected)),
             ), usage_observation_complete=False)
@@ -7703,6 +7746,31 @@ async def _execute_disposition_rule(
         outcome = DispositionRecordOutcome("data_gap", reason)
     except _SourceTechnical:
         outcome = DispositionRecordOutcome("technical_error", "source_query_error")
+    except Exception as error:
+        from ..llm_token_budget import is_budget_error
+
+        if is_budget_error(error):
+            raise
+        if is_luxian_0609_privacy_block(error):
+            diag = safe_privacy_diagnostic_info(error, stage="consultation_disposition_rule")
+            logger.warning(
+                "LX0609 会诊处置规则隐私拦截隔离: error_type=%s stage=%s rule_id=%s "
+                "identity_kind=%s match_layer=%s request_field=%s",
+                diag["error_kind"],
+                diag["stage"],
+                DISPOSITION_RECORD_RULE_ID,
+                diag["identity_kind"],
+                diag["match_layer"],
+                diag["request_field"],
+            )
+            outcome = DispositionRecordOutcome("technical_error", "privacy_guard_blocked")
+        else:
+            logger.warning(
+                "LX0609 会诊处置规则运行异常隔离: error_type=%s stage=consultation_disposition_rule rule_id=%s",
+                type(error).__name__,
+                DISPOSITION_RECORD_RULE_ID,
+            )
+            outcome = DispositionRecordOutcome("technical_error", "executor_exception")
     new = _finish(
         selected=(DISPOSITION_RECORD_RULE_ID,), status=outcome.status, reason_code=outcome.reason,
         evidence_snapshot=evidence_snapshot,

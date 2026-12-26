@@ -342,7 +342,14 @@ def _prompt(projection: ExamLabTextProjection, targets: Mapping[int, tuple[str, 
             for position, (report, refs) in sorted(targets.items())
         ],
         "course_docs": [
-            {"course_doc_ref": ref, "text": _course_text(projection, ref) if full_evidence_mode() else _course_text(projection, ref)[:MAX_COURSE_CHARS]}
+            {
+                "course_doc_ref": ref,
+                "text": (
+                    redact_luxian_0609_patient_privacy(_course_text(projection, ref))
+                    if full_evidence_mode()
+                    else redact_luxian_0609_patient_privacy(_course_text(projection, ref))[:MAX_COURSE_CHARS]
+                ),
+            }
             for ref in refs_in_batch
         ],
     }

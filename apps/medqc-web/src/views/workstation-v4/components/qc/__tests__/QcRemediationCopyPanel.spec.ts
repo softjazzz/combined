@@ -100,15 +100,19 @@ function buildPayload(
   }
 }
 
-describe('LX0609 59-rule registry completeness', () => {
-  it('contains exact 7+12+7+33=59 unique enabled rules, includes the 7 restored rules, and excludes paused 03-01-03 and acceptance-only rules', () => {
-    expect(GROUP_A_RULE_IDS).toHaveLength(7)
+describe('LX0609 55-rule registry completeness', () => {
+  it('contains exact 6+12+6+31=55 unique enabled rules, includes the 7 restored rules, and excludes paused death rules, 03-01-02/03, and acceptance-only rules', () => {
+    expect(GROUP_A_RULE_IDS).toHaveLength(6)
     expect(GROUP_B_RULE_IDS).toHaveLength(12)
-    expect(GROUP_C_RULE_IDS).toHaveLength(7)
-    expect(GROUP_D_RULE_IDS).toHaveLength(33)
-    expect(LX0609_REMEDIATION_COPY_RULE_IDS).toHaveLength(59)
-    expect(new Set(LX0609_REMEDIATION_COPY_RULE_IDS).size).toBe(59)
+    expect(GROUP_C_RULE_IDS).toHaveLength(6)
+    expect(GROUP_D_RULE_IDS).toHaveLength(31)
+    expect(LX0609_REMEDIATION_COPY_RULE_IDS).toHaveLength(55)
+    expect(new Set(LX0609_REMEDIATION_COPY_RULE_IDS).size).toBe(55)
 
+    expect(isRemediationCopyRule('LX0609-04-02-06')).toBe(false)
+    expect(isRemediationCopyRule('LX0609-04-02-08')).toBe(false)
+    expect(isRemediationCopyRule('LX0609-04-02-09')).toBe(false)
+    expect(isRemediationCopyRule('LX0609-09-02-01')).toBe(false)
     expect(isRemediationCopyRule('LX0609-03-01-01')).toBe(true)
     expect(isRemediationCopyRule('LX0609-03-01-04')).toBe(true)
     expect(isRemediationCopyRule('LX0609-04-01-03')).toBe(true)
@@ -794,22 +798,34 @@ describe('QcRemediationCopyPanel & QcRemediationSuggestion integration', () => {
     )
   })
 
-  it('Group A (04-02-08) conflicting death time & Group C (10-03-01) order-only & historical snapshot missing block copy', async () => {
-    // 04-02-08 死亡时间冲突
+  it('Paused death rule (04-02-08) hides panel; Group A conflicting facts & Group C (10-03-01) order-only & historical snapshot missing block copy', async () => {
+    // 04-02-08 已暂停：不展示复制面板，不发请求
+    const pausedWrapper = mount(QcRemediationCopyPanel, {
+      props: {
+        ruleId: 'LX0609-04-02-08',
+        status: 'non_compliant',
+        recordContext: RECORD_CONTEXT,
+      },
+    })
+    await flushPromises()
+    expect(pausedWrapper.find('[data-testid="qc-remediation-copy-panel"]').exists()).toBe(false)
+    expect(requestLuxian0609RemediationCopy).not.toHaveBeenCalled()
+
+    // Group A (06-01-04) 存在事实冲突时阻断复制并展示冲突对比
     vi.mocked(requestLuxian0609RemediationCopy).mockResolvedValueOnce({
       success: true,
       data: buildPayload({
-        rule_id: 'LX0609-04-02-08',
+        rule_id: 'LX0609-06-01-04',
         rule_group: 'A',
         mode: 'copy_supplement',
         can_copy: false,
         copy_blocked_reason: 'conflicting_facts',
         comparison_rows: [
           {
-            field_label: '死亡时间',
-            left_label: '抢救记录',
+            field_label: '报告时间',
+            left_label: '检查报告',
             left_value: '2026-08-10 09:10',
-            right_label: '死亡讨论记录',
+            right_label: '病程记录',
             right_value: '2026-08-10 09:25',
             conflict: true,
           },
@@ -818,7 +834,7 @@ describe('QcRemediationCopyPanel & QcRemediationSuggestion integration', () => {
     })
     const conflictWrapper = mount(QcRemediationCopyPanel, {
       props: {
-        ruleId: 'LX0609-04-02-08',
+        ruleId: 'LX0609-06-01-04',
         status: 'non_compliant',
         recordContext: RECORD_CONTEXT,
       },

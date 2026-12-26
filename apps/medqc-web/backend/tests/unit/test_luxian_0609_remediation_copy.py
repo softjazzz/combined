@@ -338,20 +338,28 @@ def _full_synthetic_frozen_material() -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 1. 52-Rule Registry & Immutability Invariants
+# 1. 48-Rule Registry & Immutability Invariants
 # ---------------------------------------------------------------------------
 
 
 def test_52_rule_registry_matches_rule_master_and_exact_group_counts() -> None:
     validate_remediation_copy_registry_against_rule_master()
-    assert len(ALL_REMEDIATION_COPY_SPECS) == 59
-    assert len(REMEDIATION_COPY_RULE_IDS) == 59
+    assert len(ALL_REMEDIATION_COPY_SPECS) == 55
+    assert len(REMEDIATION_COPY_RULE_IDS) == 55
     assert REMEDIATION_COPY_RULE_IDS == default_enabled_luxian_0609_rule_ids()
 
     counts = {g: sum(1 for s in ALL_REMEDIATION_COPY_SPECS if s.group == g) for g in ("A", "B", "C", "D")}
-    assert counts == {"A": 7, "B": 12, "C": 7, "D": 33}
+    assert counts == {"A": 6, "B": 12, "C": 6, "D": 31}
 
-    # 03-01-01/04 已恢复启用进入 59 条注册表（Group D 指引），03-01-03 仍暂停不在注册表内；原有草稿试点 ID 集合不变
+    paused_death_rules = {
+        "LX0609-04-02-06",
+        "LX0609-04-02-08",
+        "LX0609-04-02-09",
+        "LX0609-09-02-01",
+    }
+    assert REMEDIATION_COPY_RULE_IDS.isdisjoint(paused_death_rules)
+
+    # 03-01-01/04 已恢复启用进入 55 条注册表（Group D 指引），03-01-03 仍暂停不在注册表内；原有草稿试点 ID 集合不变
     assert REMEDIATION_DRAFT_RULE_IDS == {"LX0609-03-01-01", "LX0609-03-01-03", "LX0609-03-01-04"}
     assert {"LX0609-03-01-01", "LX0609-03-01-04"} <= REMEDIATION_COPY_RULE_IDS
     assert "LX0609-03-01-03" not in REMEDIATION_COPY_RULE_IDS
@@ -359,7 +367,7 @@ def test_52_rule_registry_matches_rule_master_and_exact_group_counts() -> None:
     # 开关绝不能进入任务运行设置指纹
     assert "LUXIAN_0609_REMEDIATION_COPY_ENABLED" not in rule_decision_settings._LX0609_TASK_FLAG_NAMES
 
-    # 前端医生端规则白名单必须与后端 52 条注册表严格 1:1 一致，防止医生端拦截新增规则指引
+    # 前端医生端规则白名单必须与后端 48 条注册表严格 1:1 一致，防止医生端拦截新增规则指引
     from pathlib import Path as _Path
     import re as _re
 
@@ -374,7 +382,16 @@ def test_52_rule_registry_matches_rule_master_and_exact_group_counts() -> None:
     )
     if frontend_model.is_file():
         text = frontend_model.read_text(encoding="utf-8")
-        frontend_ids = frozenset(_re.findall(r"'(LX0609-\d{2}-\d{2}-\d{2})'", text))
+        group_blocks = _re.findall(
+            r"export const GROUP_[ABCD]_RULE_IDS\s*=\s*\[(.*?)\]\s*as const",
+            text,
+            flags=_re.DOTALL,
+        )
+        frontend_ids = frozenset(
+            rid
+            for block in group_blocks
+            for rid in _re.findall(r"'(LX0609-\d{2}-\d{2}-\d{2})'", block)
+        )
         assert frontend_ids == REMEDIATION_COPY_RULE_IDS
 
 
@@ -625,26 +642,49 @@ def test_rule_01_01_02_blocks_copy_when_duration_attribution_is_ambiguous(cc: st
 
 
 def test_rule_04_02_08_conflict_free_vs_conflicting_vs_record_time_only() -> None:
-    # 1. Conflict-free authoritative death time
-    ok_payload = build_remediation_copy_payload(
+    from app.services.luxian_0609.remediation_copy_registry import _PAUSED_REMEDIATION_COPY_SPECS
+    from app.services.luxian_0609.remediation_copy_service import _build_group_a
+
+    # 0. Paused rule is excluded from active copy payload while preserving handler spec for resume
+    paused_payload = build_remediation_copy_payload(
         item=_synthetic_item("LX0609-04-02-08"),
         frozen_material=_full_synthetic_frozen_material(),
         material_source="frozen_job_snapshot",
     )
+    assert paused_payload["available"] is False
+    assert paused_payload["reason"] == "rule_not_supported"
+    assert paused_payload["can_copy"] is False
+
+    spec_040208 = next(s for s in _PAUSED_REMEDIATION_COPY_SPECS if s.rule_id == "LX0609-04-02-08")
+
+    # 1. Preserved handler: Conflict-free authoritative death time
+    ok_payload = _build_group_a(
+        spec=spec_040208,
+        item=_synthetic_item("LX0609-04-02-08"),
+        facts={},
+        evidence_links=[],
+        frozen_material=_full_synthetic_frozen_material(),
+        material_source="frozen_job_snapshot",
+        job_id="",
+    )
     assert ok_payload["can_copy"] is True
     assert "2026-08-09 22:15:00" in ok_payload["copy_template"]["base_text"]
 
-    # 2. Conflicting authoritative death times -> blocked, comparison shown
+    # 2. Preserved handler: Conflicting authoritative death times -> blocked, comparison shown
     conflict_material = {
         "tables": {
             "inpat_registration": [{"id": "r1", "death_datetime": "2026-08-09 22:15:00"}],
             "death_record": [{"document_id": "d1", "death_datetime": "2026-08-09 23:05:00"}],
         }
     }
-    conflict_payload = build_remediation_copy_payload(
+    conflict_payload = _build_group_a(
+        spec=spec_040208,
         item=_synthetic_item("LX0609-04-02-08"),
+        facts={},
+        evidence_links=[],
         frozen_material=conflict_material,
         material_source="frozen_job_snapshot",
+        job_id="",
     )
     assert conflict_payload["can_copy"] is False
     assert conflict_payload["copy_blocked_reason"] == "conflicting_death_time"
@@ -652,7 +692,7 @@ def test_rule_04_02_08_conflict_free_vs_conflicting_vs_record_time_only() -> Non
     assert len(conflict_payload["comparison_rows"]) == 1
     assert conflict_payload["comparison_rows"][0]["conflict"] is True
 
-    # 3. Record/submit/sign time ONLY -> NEVER substituted as death time
+    # 3. Preserved handler: Record/submit/sign time ONLY -> NEVER substituted as death time
     non_auth_material = {
         "tables": {
             "death_record": [
@@ -665,10 +705,14 @@ def test_rule_04_02_08_conflict_free_vs_conflicting_vs_record_time_only() -> Non
             ]
         }
     }
-    missing_payload = build_remediation_copy_payload(
+    missing_payload = _build_group_a(
+        spec=spec_040208,
         item=_synthetic_item("LX0609-04-02-08"),
+        facts={},
+        evidence_links=[],
         frozen_material=non_auth_material,
         material_source="frozen_job_snapshot",
+        job_id="",
     )
     assert missing_payload["can_copy"] is False
     assert missing_payload["copy_blocked_reason"] == "authoritative_death_time_missing"
@@ -1304,7 +1348,7 @@ def test_department_readonly_role_scope_and_previous_valid_view(
             return {
                 "state": "ready",
                 "job_id": "job-prev-1",
-                "items": [_synthetic_item("LX0609-04-02-08")],
+                "items": [_synthetic_item("LX0609-08-01-02")],
             }
 
     monkeypatch.setattr(
@@ -1322,7 +1366,7 @@ def test_department_readonly_role_scope_and_previous_valid_view(
     denied = dept_client.post(
         "/api/v1/qc/sichuan/workspace/remediation-copy",
         json={
-            "rule_id": "LX0609-04-02-08",
+            "rule_id": "LX0609-08-01-02",
             "institute_id": "H1",
             "patient_id": "P1",
             "visit_id": "V-OTHER-DEPT",
@@ -1335,7 +1379,7 @@ def test_department_readonly_role_scope_and_previous_valid_view(
     allowed = dept_client.post(
         "/api/v1/qc/sichuan/workspace/remediation-copy",
         json={
-            "rule_id": "LX0609-04-02-08",
+            "rule_id": "LX0609-08-01-02",
             "institute_id": "H1",
             "patient_id": "P1",
             "visit_id": "V-OWN-DEPT",
@@ -1399,7 +1443,7 @@ def test_enforce_default_auth_allows_clinical_roles_read_and_denies_switch_write
 
     class _LatestWorkspace:
         def get_latest_luxian_0609_record_result(self, **_kwargs):
-            return {"state": "ready", "job_id": "job-auth-1", "items": [_synthetic_item("LX0609-04-02-08")]}
+            return {"state": "ready", "job_id": "job-auth-1", "items": [_synthetic_item("LX0609-08-01-02")]}
 
     monkeypatch.setattr(qc_sichuan, "_sichuan_workspace_service", lambda: _LatestWorkspace())
     monkeypatch.setattr(
@@ -1442,14 +1486,14 @@ def test_enforce_default_auth_allows_clinical_roles_read_and_denies_switch_write
             r_deny = client.post(
                 "/api/v1/qc/sichuan/workspace/remediation-copy",
                 headers=headers,
-                json={"rule_id": "LX0609-04-02-08", "institute_id": "H1", "patient_id": "P1", "visit_id": "V-OUT-OF-SCOPE"},
+                json={"rule_id": "LX0609-08-01-02", "institute_id": "H1", "patient_id": "P1", "visit_id": "V-OUT-OF-SCOPE"},
             )
             assert r_deny.status_code == 403, f"{uid} out-of-scope POST should be 403"
             # 4. In-scope remediation-copy -> 200
             r_ok = client.post(
                 "/api/v1/qc/sichuan/workspace/remediation-copy",
                 headers=headers,
-                json={"rule_id": "LX0609-04-02-08", "institute_id": "H1", "patient_id": "P1", "visit_id": "V-IN-SCOPE"},
+                json={"rule_id": "LX0609-08-01-02", "institute_id": "H1", "patient_id": "P1", "visit_id": "V-IN-SCOPE"},
             )
             assert r_ok.status_code == 200, f"{uid} in-scope POST failed: {r_ok.text}"
             assert r_ok.json()["data"]["can_copy"] is True

@@ -296,7 +296,7 @@ def _active_and_paused():
         - set(qc_sichuan.LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS)
     )
     rules, paused = materials.partition_luxian_0609_rule_scope(sorted(requested))
-    assert (len(rules), len(paused)) == (59, 24)
+    assert (len(rules), len(paused)) == (55, 28)
     return rules, paused
 
 

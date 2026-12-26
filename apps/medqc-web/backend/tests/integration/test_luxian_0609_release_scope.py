@@ -280,7 +280,7 @@ def test_grouped_default_freezes_parent_and_children(monkeypatch, _isolated_data
     assert delivered == expected
     assert "LX0609-04-04-03" in executed
     assert executed == set(default_enabled_luxian_0609_rule_ids())
-    assert len(executed) == 59
+    assert len(executed) == 55
 
 
 @pytest.mark.parametrize(

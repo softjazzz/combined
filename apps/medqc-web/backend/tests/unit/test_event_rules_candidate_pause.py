@@ -19,10 +19,17 @@ from app.services.luxian_0609_rule_catalog import (
 
 
 # 按逐项验收和来源合同暂停，不能按手术或会诊前缀批量扩展范围。
+DEATH_RULE_IDS = (
+    "LX0609-04-02-06",
+    "LX0609-04-02-08",
+    "LX0609-04-02-09",
+    "LX0609-09-02-01",
+)
 EVENT_RULE_IDS = tuple("LX0609-" + item for item in (
     "03-02-01",
     "05-01-02", "05-01-05",
     "04-02-02", "04-02-03", "04-02-04", "04-02-05",
+    "04-02-06", "04-02-08", "04-02-09", "09-02-01",
     "04-04-01", "04-04-02",
     "05-01-01",
     "11-01-01", "11-02-01", "11-02-02",
@@ -32,6 +39,10 @@ EVENT_RULE_IDS = tuple("LX0609-" + item for item in (
 SPECIFIC_REASONS = {
     "LX0609-03-02-01": "difficult_discussion_source_validation_pending",
     "LX0609-04-02-04": "implant_five_field_real_gold_pending",
+    "LX0609-04-02-06": "death_quality_control_paused_current_release",
+    "LX0609-04-02-08": "death_quality_control_paused_current_release",
+    "LX0609-04-02-09": "death_quality_control_paused_current_release",
+    "LX0609-09-02-01": "death_quality_control_paused_current_release",
     "LX0609-04-04-01": "anesthesia_visit_sources_unavailable_customer_scope",
     "LX0609-04-04-02": "anesthesia_visit_sources_unavailable_customer_scope",
     "LX0609-07-04-02": "charging_source_unavailable_customer_scope",
@@ -73,10 +84,15 @@ def test_antimicrobial_reason_pause_keeps_other_drug_rules_executable():
 
 
 def test_death_consultation_and_other_existing_pauses_are_preserved():
-    kept = tuple("LX0609-04-02-" + suffix for suffix in ("06", "08", "09"))
-    executable, paused = partition_luxian_0609_rule_scope(kept)
-    assert set(executable) == set(kept)
-    assert paused == ()
+    executable, paused = partition_luxian_0609_rule_scope(DEATH_RULE_IDS)
+    assert executable == ()
+    assert set(paused) == set(DEATH_RULE_IDS)
+    for rule_id in DEATH_RULE_IDS:
+        assert get_luxian_0609_phase_scope(rule_id).pending_reason_code == "death_quality_control_paused_current_release"
+    kept = ("LX0609-04-02-01", "LX0609-04-04-03", "LX0609-08-01-01", "LX0609-09-01-01")
+    kept_exec, kept_paused = partition_luxian_0609_rule_scope(kept)
+    assert set(kept_exec) == set(kept)
+    assert kept_paused == ()
     assert get_luxian_0609_phase_scope("LX0609-08-01-03").pending_reason_code == "frontpage_comparison_policy_pending"
     assert get_luxian_0609_phase_scope("LX0609-03-01-02").pending_reason_code == "consultation_source_document_unavailable_customer_scope"
     assert get_luxian_0609_phase_scope("LX0609-03-01-03").pending_reason_code == "consultation_source_document_unavailable_customer_scope"
@@ -121,6 +137,8 @@ def test_all_event_rules_return_not_executed_before_material_or_model_access(mon
         assert item["metadata"]["pending_reason_code"] == SPECIFIC_REASONS.get(item["rule_id"], NEW_REASON)
         if item["rule_id"] == "LX0609-03-02-01":
             assert "疑难病例讨论记录尚未通过同步验收" in item["findings"]
+        if item["rule_id"] in DEATH_RULE_IDS:
+            assert "死亡相关质控点当前暂未启用" in item["findings"]
         if item["rule_id"] not in SPECIFIC_REASONS:
             assert "按当前版本安排暂未启用" in item["findings"]
 
@@ -144,6 +162,7 @@ def test_saved_task_scope_is_not_reinterpreted_using_current_pauses():
 @pytest.mark.parametrize("rule_id", (
     "LX0609-07-02-01", "LX0609-04-02-01", "LX0609-03-01-04",
     "LX0609-03-02-01", "LX0609-05-01-02", "LX0609-05-01-05",
+    *DEATH_RULE_IDS,
 ))
 @pytest.mark.parametrize("status,is_compliant", (("compliant", True), ("non_compliant", False)))
 def test_saved_event_results_keep_frozen_conclusion_at_read_boundary(rule_id, status, is_compliant):
