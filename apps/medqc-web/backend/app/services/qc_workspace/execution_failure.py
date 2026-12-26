@@ -106,6 +106,15 @@ _ALLOWED_MODEL_DIAG_VALIDATION_CODES = frozenset(
         "evidence_invalid",
         "version_invalid",
         "schema_invalid",
+        # LX0609-08-01-05 (discharge_course_content / discharge_course_stages)
+        "discharge_course_schema_version_invalid",
+        "discharge_course_coverage_invalid",
+        "discharge_course_span_invalid",
+        "discharge_course_state_contract_invalid",
+        "discharge_course_basis_invalid",
+        "discharge_course_stage_a_failed",
+        "discharge_course_stage_c_failed",
+        "early_discharge_validation_failed",
         # LX0609-08-02-02 (discharge_approval_extraction)
         "passage_reference_missing",
         "passage_reference_invalid",
@@ -508,13 +517,13 @@ def extract_finish_reason_from_response(response: Any) -> str:
     if not isinstance(response, Mapping):
         return "unknown"
     choices = response.get("choices")
-    if not isinstance(choices, (list, tuple)) or not choices:
-        return "unknown"
-    first = choices[0]
-    if not isinstance(first, Mapping):
-        return "unknown"
-    raw = str(first.get("finish_reason") or "unknown").strip().lower()
-    return raw if raw in _ALLOWED_MODEL_DIAG_FINISH_REASONS else "unknown"
+    if isinstance(choices, (list, tuple)) and choices and isinstance(choices[0], Mapping):
+        raw = str(choices[0].get("finish_reason") or "unknown").strip().lower()
+        return raw if raw in _ALLOWED_MODEL_DIAG_FINISH_REASONS else "unknown"
+    if choices is None and response.get("finish_reason") is not None:
+        raw = str(response.get("finish_reason") or "unknown").strip().lower()
+        return raw if raw in _ALLOWED_MODEL_DIAG_FINISH_REASONS else "unknown"
+    return "unknown"
 
 
 def extract_http_status_from_error(error: BaseException | None) -> Optional[int]:

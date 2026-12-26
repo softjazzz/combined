@@ -18,6 +18,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 import hashlib
 import json
+import logging
 import re
 from typing import Any
 import unicodedata
@@ -34,7 +35,10 @@ from .evidence_material import EvidenceMaterialTruncated, EvidenceMaterialUnavai
 from .evidence_snapshot import SourceCompleteness
 from .extended_document import discharge_course_stages as course_stages
 from .llm_prompt_privacy import (
+    LUXIAN_0609_REDACTION_PLACEHOLDER,
     classify_luxian_0609_llm_call_failure,
+    describe_luxian_0609_llm_parse_failure,
+    locate_luxian_0609_redacted_quote,
     redact_luxian_0609_patient_privacy,
 )
 from .positive_evidence_admission import (
@@ -44,13 +48,17 @@ from .positive_evidence_admission import (
 from .source_manifest import QueryStatus
 from .structured_output import structured_output_kwargs, supports_strict_json_schema
 
+logger = logging.getLogger(__name__)
+
 SCHEMA_VERSION = "lx0609-early-discharge-semantics-v1"
 _MAX_CACHE_ENTRIES = 64
-_MAX_DISCHARGE_SPANS = 160
-_MAX_CLINICAL_SPANS = 200
+_MAX_DISCHARGE_SPANS = 400
+_MAX_CLINICAL_SPANS = 400
 _MAX_TOTAL_CONTEXT_CHARS = 48000
 _CLINICAL_CHUNK_TARGET_CHARS = 1500
 _PROTOCOL_ATTEMPTS = 2
+_EARLY_INITIAL_MAX_COMPLETION_TOKENS = 2048
+_EARLY_RETRY_MAX_COMPLETION_TOKENS = 4096
 
 # 召回优先路由信号：仅用于决定是否启动共享早期出院语义核验，严禁直接作为医学裁决依据。
 _EARLY_DISCHARGE_ROUTING_RE = re.compile(
@@ -110,6 +118,7 @@ class GroundedSpanRef:
     start: int | None
     end: int | None
     quote: str
+    sent_quote: str | None = None
 
 
 @dataclass(frozen=True)
@@ -144,6 +153,11 @@ class EarlyDischargeSemanticAssessment:
     total_tokens: int = 0
     api_time: float = 0.0
     from_cache: bool = False
+    failure_stage: str = ""
+    validation_code: str = ""
+    finish_reason: str = "unknown"
+    retry_triggered: bool = False
+    http_status: int | None = None
 
 
 def has_early_discharge_or_refusal_signal(texts: Sequence[str]) -> bool:
@@ -152,7 +166,9 @@ def has_early_discharge_or_refusal_signal(texts: Sequence[str]) -> bool:
 
 
 def _norm_text(value: str) -> str:
-    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(value or "")))
+    normalized = unicodedata.normalize("NFKC", str(value or ""))
+    normalized = normalized.replace("。", ".").replace("、", ",").replace("“", '"').replace("”", '"').replace("‘", "'").replace("’", "'")
+    return re.sub(r"\s+", "", normalized)
 
 
 def _discharge_row_text(row: Mapping[str, Any]) -> str:
@@ -585,6 +601,68 @@ def _normalize_span_id(raw_id: Any, catalog: Mapping[str, GroundedSpanRef]) -> s
     return None
 
 
+def _collect_client_redaction_identities(llm_client: Any) -> tuple[str, ...] | None:
+    raw_values = getattr(llm_client, "identity_values", None)
+    raw_providers = getattr(llm_client, "identity_providers", None)
+    if raw_values is None and raw_providers is None:
+        return None
+    identities: list[str] = []
+    if isinstance(raw_values, (tuple, list, set, frozenset)):
+        identities.extend(str(v) for v in raw_values if isinstance(v, str) and v)
+    if isinstance(raw_providers, (tuple, list)):
+        for provider in raw_providers:
+            if callable(provider):
+                try:
+                    for v in provider():
+                        if isinstance(v, str) and v:
+                            identities.append(v)
+                except Exception:
+                    return None
+    return tuple(dict.fromkeys(identities))
+
+
+def _attach_sent_quotes(
+    catalog: Mapping[str, GroundedSpanRef],
+    *,
+    discharge_payload: Sequence[Mapping[str, Any]],
+    clinical_payload: Sequence[Mapping[str, Any]],
+    llm_client: Any,
+) -> dict[str, GroundedSpanRef]:
+    """记录实际送入模型的脱敏片段正文，供含脱敏占位引文先匹配脱敏正文再唯一回映原文。"""
+    identities = _collect_client_redaction_identities(llm_client)
+    input_json = json.dumps(
+        {
+            "discharge_records": list(discharge_payload),
+            "clinical_records": list(clinical_payload),
+        },
+        ensure_ascii=False,
+    )
+    redacted_json = redact_luxian_0609_patient_privacy(input_json, identity_values=identities)
+    sent_by_id: dict[str, str] = {}
+    try:
+        parsed_payload = json.loads(redacted_json)
+        if isinstance(parsed_payload, dict):
+            for bucket in ("discharge_records", "clinical_records"):
+                for item in parsed_payload.get(bucket) or ():
+                    if isinstance(item, Mapping):
+                        sid = item.get("id")
+                        txt = item.get("text")
+                        if isinstance(sid, str) and isinstance(txt, str):
+                            sent_by_id[sid] = txt
+    except ValueError:
+        sent_by_id = {}
+    return {
+        sid: replace(
+            ref,
+            sent_quote=sent_by_id.get(
+                sid,
+                redact_luxian_0609_patient_privacy(ref.quote, identity_values=identities),
+            ),
+        )
+        for sid, ref in catalog.items()
+    }
+
+
 def _ground_span(
     *,
     raw_span_id: Any,
@@ -609,10 +687,22 @@ def _ground_span(
         raise ValueError(f"evidence_grounding_failed:{field_name}_non_discharge_span")
     if not quote:
         raise ValueError(f"evidence_grounding_failed:{field_name}_missing_quote")
-    norm_quote = _norm_text(quote).strip("。！？!?；;，,：:\"“”'‘’")
+    norm_quote = _norm_text(quote).strip("。！？!?；;，,：:\"“”'‘’.")
     norm_span = _norm_text(ref.quote)
-    if len(norm_quote) < 2 or norm_quote not in norm_span:
+    if len(norm_quote) < 2:
         raise ValueError(f"evidence_grounding_failed:{field_name}_quote_not_in_span")
+    if norm_quote not in norm_span:
+        if not LUXIAN_0609_REDACTION_PLACEHOLDER.search(quote):
+            raise ValueError(f"evidence_grounding_failed:{field_name}_quote_not_in_span")
+        sent_text = (
+            ref.sent_quote
+            if ref.sent_quote is not None
+            else redact_luxian_0609_patient_privacy(ref.quote)
+        )
+        if norm_quote not in _norm_text(sent_text):
+            raise ValueError(f"evidence_grounding_failed:{field_name}_quote_not_in_span")
+        if locate_luxian_0609_redacted_quote(quote, ref.quote) is None:
+            raise ValueError(f"evidence_grounding_failed:{field_name}_quote_not_in_span")
     return replace(ref, quote=quote)
 
 
@@ -834,6 +924,13 @@ async def resolve_shared_early_discharge_semantics(
             )
         )
 
+    catalog = _attach_sent_quotes(
+        catalog,
+        discharge_payload=discharge_payload,
+        clinical_payload=clinical_payload,
+        llm_client=llm_client,
+    )
+
     # 确定性临床安全复核：已执行化疗/抗肿瘤药医嘱、权威手术/输血/抢救记录
     drug_rows = [row for src, _, row in clinical_rows if src == "inpat_drug_order"]
     det_antitumor = _has_deterministic_antitumor_drug_order(drug_rows)
@@ -865,6 +962,7 @@ async def resolve_shared_early_discharge_semantics(
     repair_hint = ""
     last_error_reason = "model_invalid_output"
     parsed: dict[str, Any] | None = None
+    truncated_retry = False
 
     for attempt in range(_PROTOCOL_ATTEMPTS):
         prompt = _build_prompt(
@@ -875,17 +973,29 @@ async def resolve_shared_early_discharge_semantics(
             repair_hint=repair_hint,
         )
         calls += 1
+        call_max_tokens = (
+            _EARLY_RETRY_MAX_COMPLETION_TOKENS
+            if truncated_retry or attempt > 0
+            else _EARLY_INITIAL_MAX_COMPLETION_TOKENS
+        )
         try:
             call_kwargs = {
                 **options,
-                "max_completion_tokens": 1024,
+                "max_completion_tokens": call_max_tokens,
                 "allow_length_retry": False,
                 "enable_thinking": False,
             }
             response = await llm_client.generate(prompt, **call_kwargs)
         except Exception as exc:
+            from ..qc_workspace.execution_failure import extract_http_status_from_error
+
             last_error_reason = (
                 "model_timeout" if isinstance(exc, TimeoutError) else classify_luxian_0609_llm_call_failure(exc)
+            )
+            http_status = extract_http_status_from_error(exc)
+            logger.warning(
+                "LX0609 early_discharge_semantics_call_failed attempt=%d/%d reason_code=%s http_status=%s",
+                attempt + 1, _PROTOCOL_ATTEMPTS, last_error_reason, http_status,
             )
             return _store(
                 EarlyDischargeSemanticAssessment(
@@ -900,6 +1010,11 @@ async def resolve_shared_early_discharge_semantics(
                     completion_tokens=ct_sum,
                     total_tokens=tt_sum,
                     api_time=elapsed_sum,
+                    failure_stage="model_call",
+                    validation_code="early_discharge_validation_failed",
+                    finish_reason="unknown",
+                    retry_triggered=attempt > 0,
+                    http_status=http_status,
                 )
             )
         pt, ct, tt, elapsed = _extract_usage(response)
@@ -907,7 +1022,22 @@ async def resolve_shared_early_discharge_semantics(
         ct_sum += ct
         tt_sum += tt
         elapsed_sum += elapsed
+        from ..qc_workspace.execution_failure import extract_finish_reason_from_response
+
+        finish_reason = extract_finish_reason_from_response(response)
         if safe_model_output_reason(response) == "model_output_truncated":
+            logger.warning(
+                "LX0609 early_discharge_semantics_truncated attempt=%d/%d finish_reason=%s "
+                "max_completion_tokens=%d prompt_tokens=%d completion_tokens=%d",
+                attempt + 1, _PROTOCOL_ATTEMPTS, finish_reason, call_max_tokens, pt, ct,
+            )
+            if attempt + 1 < _PROTOCOL_ATTEMPTS:
+                truncated_retry = True
+                repair_hint = (
+                    "上次输出达到长度上限被截断。请直接输出紧凑单行纯JSON（不要缩进换行），"
+                    "精简各引文为定位所需最短逐字片段并将basis控制在60字以内。"
+                )
+                continue
             return _store(
                 EarlyDischargeSemanticAssessment(
                     status="technical_error",
@@ -921,6 +1051,10 @@ async def resolve_shared_early_discharge_semantics(
                     completion_tokens=ct_sum,
                     total_tokens=tt_sum,
                     api_time=elapsed_sum,
+                    failure_stage="response_parse",
+                    validation_code="output_truncated",
+                    finish_reason="length" if finish_reason == "unknown" else finish_reason,
+                    retry_triggered=attempt > 0,
                 )
             )
         try:
@@ -928,16 +1062,29 @@ async def resolve_shared_early_discharge_semantics(
             break
         except ValueError as err:
             err_text = str(err)
+            is_grounding = err_text.startswith("evidence_grounding_failed")
             last_error_reason = (
                 "evidence_grounding_failed"
-                if err_text.startswith("evidence_grounding_failed")
+                if is_grounding
                 else safe_model_output_reason(response)
             )
+            validation_code = (
+                "evidence_grounding_failed"
+                if is_grounding
+                else "schema_mismatch"
+            )
+            logger.warning(
+                "LX0609 early_discharge_semantics_validation_failed attempt=%d/%d "
+                "validation_code=%s finish_reason=%s prompt_tokens=%d completion_tokens=%d detail=%s",
+                attempt + 1, _PROTOCOL_ATTEMPTS, validation_code, finish_reason, pt, ct,
+                describe_luxian_0609_llm_parse_failure(err, response),
+            )
             if attempt + 1 < _PROTOCOL_ATTEMPTS:
+                truncated_retry = False
                 repair_hint = (
                     "上次输出未通过结构或原文引文校验（"
                     f"{err_text}"
-                    "）。请严格输出规定 JSON 键，且每项引文必须为所选 Dxx/Cxx 原文片段中的连续逐字子串。"
+                    "）。请严格输出规定紧凑单行纯JSON键，且每项引文必须为所选 Dxx/Cxx 原文片段中的连续逐字子串。"
                 )
                 continue
             return _store(
@@ -953,6 +1100,10 @@ async def resolve_shared_early_discharge_semantics(
                     completion_tokens=ct_sum,
                     total_tokens=tt_sum,
                     api_time=elapsed_sum,
+                    failure_stage="evidence_validation" if is_grounding else "schema_validation",
+                    validation_code=validation_code,
+                    finish_reason=finish_reason,
+                    retry_triggered=attempt > 0,
                 )
             )
 

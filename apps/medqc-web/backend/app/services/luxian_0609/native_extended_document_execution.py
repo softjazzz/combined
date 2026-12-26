@@ -790,7 +790,7 @@ async def _execute_extended_document_group(
         )
     if set(selected).issubset(DISCHARGE_RULE_IDS):
         try:
-            if "LX0609-08-02-02" in selected:
+            if "LX0609-08-02-02" in selected or "LX0609-08-01-05" in selected:
                 from ..qc_workspace.execution_failure import model_failure_diagnostic_scope
 
                 with model_failure_diagnostic_scope(evidence_snapshot.snapshot_hash):
@@ -828,7 +828,7 @@ async def _execute_extended_document_group(
             iso_api_time = 0.0
             for rid in selected:
                 try:
-                    if rid == "LX0609-08-02-02":
+                    if rid in {"LX0609-08-02-02", "LX0609-08-01-05"}:
                         from ..qc_workspace.execution_failure import model_failure_diagnostic_scope
 
                         with model_failure_diagnostic_scope(evidence_snapshot.snapshot_hash):
@@ -1176,7 +1176,7 @@ async def _execute_extended_document_group(
         nonlocal handoff_course_classification
         for rule_id in (target_rule_id,):
             if rule_id in DISCHARGE_RULE_IDS:
-                if rule_id == "LX0609-08-02-02":
+                if rule_id in {"LX0609-08-02-02", "LX0609-08-01-05"}:
                     from ..qc_workspace.execution_failure import model_failure_diagnostic_scope
 
                     with model_failure_diagnostic_scope(evidence_snapshot.snapshot_hash):
