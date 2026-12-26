@@ -1270,8 +1270,9 @@ async def _execute_uncached(
             call_kwargs.update(structured_output_kwargs(llm_client))
 
         started = perf_counter()
+        budget_errors: list[Any] = []
         try:
-            with budget_rule_scope("LX0609-06-01-ABSENCE"):
+            with budget_rule_scope(budget_errors.append):
                 response = await llm_client.generate(prompt, **call_kwargs)
         except BudgetError:
             return ExamTriggerAbsenceResolution(
@@ -1312,6 +1313,17 @@ async def _execute_uncached(
             return ExamTriggerAbsenceResolution(
                 confirmed_absent=False,
                 reason="llm_transport_error",
+                llm_call_count=llm_calls,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                api_time=api_time,
+                chunk_count=batch_index,
+            ), False
+        if budget_errors:
+            return ExamTriggerAbsenceResolution(
+                confirmed_absent=False,
+                reason="llm_budget_error",
                 llm_call_count=llm_calls,
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,

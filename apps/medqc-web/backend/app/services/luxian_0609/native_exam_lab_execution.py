@@ -105,7 +105,11 @@ from .exam_trigger_absence import (
     resolve_exam_trigger_absence,
 )
 from .exam_report_identity import IMAGING_PATTERN, is_imaging_supply
-from .llm_prompt_privacy import redact_luxian_0609_patient_privacy
+from .llm_prompt_privacy import (
+    is_luxian_0609_privacy_block,
+    redact_luxian_0609_patient_privacy,
+    safe_privacy_diagnostic_info,
+)
 from .handbook_exam_lab import (
     REPORT_RULES as HANDBOOK_REPORT_RULES,
     build_handbook_ledger,
@@ -3588,8 +3592,13 @@ async def _extract_exam_lab_batches_legacy(
         from ..llm_token_budget import BudgetError
         rejection = (preflight_rejections or {}).get(tuple(sorted(current.event_positions.items())))
         if rejection is not None:
+            reason_code = (
+                "privacy_guard_blocked"
+                if getattr(rejection, "status", None) == "PRIVACY_BLOCKED"
+                else BudgetError(rejection).code
+            )
             return _ExamLabBatchResult(facts=None, transport_rule_ids=frozenset(rules),
-                budget_rule_failures=dict.fromkeys(rules, BudgetError(rejection).code))
+                budget_rule_failures=dict.fromkeys(rules, reason_code))
         return await _extract_exam_lab_batch(projection=current.projection, eligible_rule_ids=rules, llm_client=llm_client)
     batch_results = await asyncio.gather(*(run_batch(current, rules) for current, rules in selected_batches))
     for (current, rules), result in zip(selected_batches, batch_results):
@@ -3856,30 +3865,85 @@ async def execute_luxian_0609_native_exam_lab_rules(
             )
         )
 
-    async def _try_ctmri_scheme_b_absence(rule_id: str) -> tuple[str, ...] | None:
+    async def _try_ctmri_scheme_b_absence(rule_id: str) -> tuple[tuple[str, ...] | None, bool]:
         """无 CT/MRI 医嘱且无 CT/MRI 报告时执行方案 B 正向 LLM 排除（同就诊五规则共享缓存）。"""
         nonlocal llm_call_count, prompt_tokens, completion_tokens, total_tokens, api_time
         if not material_review_active() or evidence_snapshot is None or evidence_materials is None:
-            return None
-        res = await resolve_exam_trigger_absence(
-            snapshot=evidence_snapshot,
-            materials=evidence_materials,
-            llm_client=llm_client,
-        )
+            return None, False
+        try:
+            res = await resolve_exam_trigger_absence(
+                snapshot=evidence_snapshot,
+                materials=evidence_materials,
+                llm_client=llm_client,
+            )
+        except Exception as error:
+            if is_luxian_0609_privacy_block(error):
+                diag = safe_privacy_diagnostic_info(error, stage="exam_trigger_absence")
+                logger.warning(
+                    "LX0609 CT/MRI无检查正向排除隐私拦截隔离: error_type=%s stage=%s rule_id=%s "
+                    "identity_kind=%s match_layer=%s request_field=%s",
+                    diag["error_kind"],
+                    diag["stage"],
+                    rule_id,
+                    diag["identity_kind"],
+                    diag["match_layer"],
+                    diag["request_field"],
+                )
+                return None, True
+            raise
         llm_call_count += res.llm_call_count
         prompt_tokens += res.prompt_tokens
         completion_tokens += res.completion_tokens
         total_tokens += res.total_tokens
         api_time += res.api_time
+        if res.reason == "llm_privacy_blocked":
+            logger.warning(
+                "LX0609 CT/MRI无检查正向排除隐私拦截隔离: error_type=PatientPrivacyViolation "
+                "stage=exam_trigger_absence rule_id=%s",
+                rule_id,
+            )
+            return None, True
         if not res.confirmed_absent:
-            return None
+            return None, False
         grounded_refs = collect_ctmri_absence_affirmative_refs(
             evidence_snapshot,
             evidence_materials,
             rule_id=rule_id,
             preferred_doc_refs=res.positive_doc_refs,
         )
-        return grounded_refs or None
+        return (grounded_refs or None), False
+
+    async def _resolve_culture_trigger_absence_isolated(rule_id: str):
+        """隔离零培养正向排除中的隐私护栏拦截，仅阻断当前培养规则，绝不扩散到同族其余规则。"""
+        nonlocal llm_call_count, prompt_tokens, completion_tokens, total_tokens, api_time
+        try:
+            res = await resolve_culture_trigger_absence(
+                snapshot=evidence_snapshot,
+                materials=evidence_materials,
+                llm_client=llm_client,
+                rule_id=rule_id,
+            )
+        except Exception as error:
+            if is_luxian_0609_privacy_block(error):
+                diag = safe_privacy_diagnostic_info(error, stage="culture_trigger_absence")
+                logger.warning(
+                    "LX0609 培养无触发正向排除隐私拦截隔离: error_type=%s stage=%s rule_id=%s "
+                    "identity_kind=%s match_layer=%s request_field=%s",
+                    diag["error_kind"],
+                    diag["stage"],
+                    rule_id,
+                    diag["identity_kind"],
+                    diag["match_layer"],
+                    diag["request_field"],
+                )
+                return None, True
+            raise
+        llm_call_count += res.llm_call_count
+        prompt_tokens += res.prompt_tokens
+        completion_tokens += res.completion_tokens
+        total_tokens += res.total_tokens
+        api_time += res.api_time
+        return res, False
 
     typed_processed: set[str] = set()
     text_fact_rule_ids: list[str] = []
@@ -3979,56 +4043,90 @@ async def execute_luxian_0609_native_exam_lab_rules(
                 materials=evidence_materials,
             )
             if "LX0609-06-01-03" in handbook_report_ids and llm_client is not None:
-                (
-                    handbook_ledger,
-                    ex_calls,
-                    ex_p,
-                    ex_c,
-                    ex_t,
-                    ex_time,
-                ) = await resolve_unlinked_exam_events_with_llm(
-                    handbook_ledger, llm_client=llm_client,
-                )
-                llm_call_count += ex_calls
-                prompt_tokens += ex_p
-                completion_tokens += ex_c
-                total_tokens += ex_t
-                api_time += ex_time
+                try:
+                    (
+                        handbook_ledger,
+                        ex_calls,
+                        ex_p,
+                        ex_c,
+                        ex_t,
+                        ex_time,
+                    ) = await resolve_unlinked_exam_events_with_llm(
+                        handbook_ledger, llm_client=llm_client,
+                    )
+                    llm_call_count += ex_calls
+                    prompt_tokens += ex_p
+                    completion_tokens += ex_c
+                    total_tokens += ex_t
+                    api_time += ex_time
+                except Exception as error:
+                    if is_luxian_0609_privacy_block(error):
+                        diag = safe_privacy_diagnostic_info(error, stage="resolve_unlinked_exam_events")
+                        logger.warning(
+                            "LX0609 检查未关联事件匹配隐私拦截隔离: error_type=%s stage=%s rule_id=%s "
+                            "identity_kind=%s match_layer=%s request_field=%s",
+                            diag["error_kind"],
+                            diag["stage"],
+                            "LX0609-06-01-03",
+                            diag["identity_kind"],
+                            diag["match_layer"],
+                            diag["request_field"],
+                        )
+                        emit_typed("LX0609-06-01-03", "technical_error", "privacy_guard_blocked")
+                        typed_processed.add("LX0609-06-01-03")
+                    else:
+                        raise
             if "LX0609-06-03-02" in handbook_report_ids and llm_client is not None:
                 culture_plan = build_culture_linkage_plan(handbook_ledger)
                 if culture_plan.needs_model:
                     llm_call_count += 1
-                    culture_payload, (up, uc, ut, utime) = await _call_fallback_structured_json(
-                        llm_client,
-                        prompt=build_culture_linkage_prompt(culture_plan),
-                        response_format=culture_linkage_response_format(culture_plan),
-                    )
-                    prompt_tokens += up
-                    completion_tokens += uc
-                    total_tokens += ut
-                    api_time += utime
-                    handbook_ledger = apply_culture_linkage_result(
-                        handbook_ledger, culture_plan, culture_payload
-                    )
+                    try:
+                        culture_payload, (up, uc, ut, utime) = await _call_fallback_structured_json(
+                            llm_client,
+                            prompt=build_culture_linkage_prompt(culture_plan),
+                            response_format=culture_linkage_response_format(culture_plan),
+                        )
+                        prompt_tokens += up
+                        completion_tokens += uc
+                        total_tokens += ut
+                        api_time += utime
+                        handbook_ledger = apply_culture_linkage_result(
+                            handbook_ledger, culture_plan, culture_payload
+                        )
+                    except Exception as error:
+                        if is_luxian_0609_privacy_block(error):
+                            diag = safe_privacy_diagnostic_info(error, stage="culture_order_linkage")
+                            logger.warning(
+                                "LX0609 培养医嘱报告关联隐私拦截隔离: error_type=%s stage=%s rule_id=%s "
+                                "identity_kind=%s match_layer=%s request_field=%s",
+                                diag["error_kind"],
+                                diag["stage"],
+                                "LX0609-06-03-02",
+                                diag["identity_kind"],
+                                diag["match_layer"],
+                                diag["request_field"],
+                            )
+                            emit_typed("LX0609-06-03-02", "technical_error", "privacy_guard_blocked")
+                            typed_processed.add("LX0609-06-03-02")
+                        else:
+                            raise
             culture_absence_resolution = None
             if (
                 "LX0609-06-03-02" in handbook_report_ids
+                and "LX0609-06-03-02" not in typed_processed
                 and material_review_active()
                 and not handbook_ledger.events.get("culture")
             ):
-                culture_absence_resolution = await resolve_culture_trigger_absence(
-                    snapshot=evidence_snapshot,
-                    materials=evidence_materials,
-                    llm_client=llm_client,
-                    rule_id="LX0609-06-03-02",
+                culture_absence_resolution, culture_absence_blocked = (
+                    await _resolve_culture_trigger_absence_isolated("LX0609-06-03-02")
                 )
-                llm_call_count += culture_absence_resolution.llm_call_count
-                prompt_tokens += culture_absence_resolution.prompt_tokens
-                completion_tokens += culture_absence_resolution.completion_tokens
-                total_tokens += culture_absence_resolution.total_tokens
-                api_time += culture_absence_resolution.api_time
+                if culture_absence_blocked:
+                    emit_typed("LX0609-06-03-02", "technical_error", "privacy_guard_blocked")
+                    typed_processed.add("LX0609-06-03-02")
             horizon_basis, horizon_moment = evaluation_horizon(evidence_snapshot, evidence_materials)
             for rule_id in handbook_report_ids:
+                if rule_id in typed_processed:
+                    continue
                 culture_verified = bool(
                     rule_id == "LX0609-06-03-02"
                     and culture_absence_resolution is not None
@@ -4066,7 +4164,11 @@ async def execute_luxian_0609_native_exam_lab_rules(
                     and eval_status in {"data_gap", "not_applicable"}
                     and eval_reason not in {"source_truncated", "source_query_error", "required_field_missing"}
                 ):
-                    scheme_b_refs = await _try_ctmri_scheme_b_absence(rule_id)
+                    scheme_b_refs, scheme_b_blocked = await _try_ctmri_scheme_b_absence(rule_id)
+                    if scheme_b_blocked:
+                        emit_typed(rule_id, "technical_error", "privacy_guard_blocked")
+                        typed_processed.add(rule_id)
+                        continue
                     if scheme_b_refs:
                         emit_typed(
                             rule_id,
@@ -4199,7 +4301,11 @@ async def execute_luxian_0609_native_exam_lab_rules(
                 typed_processed.add(rule_id)
             elif typed_state in {"unavailable", "truncated"}:
                 if fact_kind == "exam" and typed_state == "unavailable":
-                    scheme_b_refs = await _try_ctmri_scheme_b_absence(rule_id)
+                    scheme_b_refs, scheme_b_blocked = await _try_ctmri_scheme_b_absence(rule_id)
+                    if scheme_b_blocked:
+                        emit_typed(rule_id, "technical_error", "privacy_guard_blocked")
+                        typed_processed.add(rule_id)
+                        continue
                     if scheme_b_refs:
                         emit_typed(
                             rule_id,
@@ -4214,7 +4320,11 @@ async def execute_luxian_0609_native_exam_lab_rules(
                 typed_processed.add(rule_id)
             elif typed_state == "empty":
                 if fact_kind == "exam":
-                    scheme_b_refs = await _try_ctmri_scheme_b_absence(rule_id)
+                    scheme_b_refs, scheme_b_blocked = await _try_ctmri_scheme_b_absence(rule_id)
+                    if scheme_b_blocked:
+                        emit_typed(rule_id, "technical_error", "privacy_guard_blocked")
+                        typed_processed.add(rule_id)
+                        continue
                     if scheme_b_refs:
                         emit_typed(
                             rule_id,
@@ -4226,17 +4336,13 @@ async def execute_luxian_0609_native_exam_lab_rules(
                         typed_processed.add(rule_id)
                         continue
                 if rule_id in _CULTURE_ABSENCE_RULE_IDS and material_review_active():
-                    culture_abs = await resolve_culture_trigger_absence(
-                        snapshot=evidence_snapshot,
-                        materials=evidence_materials,
-                        llm_client=llm_client,
-                        rule_id=rule_id,
+                    culture_abs, culture_abs_blocked = await _resolve_culture_trigger_absence_isolated(
+                        rule_id
                     )
-                    llm_call_count += culture_abs.llm_call_count
-                    prompt_tokens += culture_abs.prompt_tokens
-                    completion_tokens += culture_abs.completion_tokens
-                    total_tokens += culture_abs.total_tokens
-                    api_time += culture_abs.api_time
+                    if culture_abs_blocked:
+                        emit_typed(rule_id, "technical_error", "privacy_guard_blocked")
+                        typed_processed.add(rule_id)
+                        continue
                     if culture_abs.confirmed_absent:
                         aff_refs = collect_culture_affirmative_refs(
                             evidence_snapshot, evidence_materials, rule_id=rule_id
@@ -4263,7 +4369,11 @@ async def execute_luxian_0609_native_exam_lab_rules(
                 typed_processed.add(rule_id)
             elif typed_state == "absent":
                 if fact_kind == "exam":
-                    scheme_b_refs = await _try_ctmri_scheme_b_absence(rule_id)
+                    scheme_b_refs, scheme_b_blocked = await _try_ctmri_scheme_b_absence(rule_id)
+                    if scheme_b_blocked:
+                        emit_typed(rule_id, "technical_error", "privacy_guard_blocked")
+                        typed_processed.add(rule_id)
+                        continue
                     if scheme_b_refs:
                         emit_typed(
                             rule_id,
@@ -5026,7 +5136,11 @@ async def execute_luxian_0609_native_exam_lab_rules(
                             and not missing_exam_report
                             and not _effective_target_orders(rows_by_source, fact_kind=family)
                         ):
-                            scheme_b_refs = await _try_ctmri_scheme_b_absence(rule_id)
+                            scheme_b_refs, scheme_b_blocked = await _try_ctmri_scheme_b_absence(rule_id)
+                            if scheme_b_blocked:
+                                emit_typed(rule_id, "technical_error", "privacy_guard_blocked")
+                                typed_processed.add(rule_id)
+                                continue
                             if scheme_b_refs:
                                 emit_typed(
                                     rule_id,
@@ -5098,17 +5212,13 @@ async def execute_luxian_0609_native_exam_lab_rules(
                                 and not rows_by_source.get("labtest_master")
                                 and not rows_by_source.get("labtest_item_report")
                             ):
-                                culture_abs = await resolve_culture_trigger_absence(
-                                    snapshot=evidence_snapshot,
-                                    materials=evidence_materials,
-                                    llm_client=llm_client,
-                                    rule_id=rule_id,
+                                culture_abs, culture_abs_blocked = (
+                                    await _resolve_culture_trigger_absence_isolated(rule_id)
                                 )
-                                llm_call_count += culture_abs.llm_call_count
-                                prompt_tokens += culture_abs.prompt_tokens
-                                completion_tokens += culture_abs.completion_tokens
-                                total_tokens += culture_abs.total_tokens
-                                api_time += culture_abs.api_time
+                                if culture_abs_blocked:
+                                    emit_typed(rule_id, "technical_error", "privacy_guard_blocked")
+                                    typed_processed.add(rule_id)
+                                    continue
                                 if culture_abs.confirmed_absent:
                                     emit_typed(
                                         rule_id,
@@ -5167,15 +5277,24 @@ async def execute_luxian_0609_native_exam_lab_rules(
                             family == "exam"
                             and material_review_active()
                             and not evidence_materials.permits_absence("exam_master")
-                            and (scheme_b_refs := await _try_ctmri_scheme_b_absence(rule_id))
                         ):
-                            emit_typed(
-                                rule_id,
-                                "not_applicable",
-                                "trigger_absent_complete",
-                                scheme_b_refs,
-                                affirmative_override=True,
-                            )
+                            scheme_b_refs, scheme_b_blocked = await _try_ctmri_scheme_b_absence(rule_id)
+                            if scheme_b_blocked:
+                                emit_typed(rule_id, "technical_error", "privacy_guard_blocked")
+                            elif scheme_b_refs:
+                                emit_typed(
+                                    rule_id,
+                                    "not_applicable",
+                                    "trigger_absent_complete",
+                                    scheme_b_refs,
+                                    affirmative_override=True,
+                                )
+                            else:
+                                emit_typed(
+                                    rule_id,
+                                    "not_applicable",
+                                    "exam_lab_target_event_absent",
+                                )
                         else:
                             emit_typed(
                                 rule_id,
@@ -6226,8 +6345,10 @@ async def execute_luxian_0609_native_exam_lab_rules(
                 and ct_evaluation.status in {"data_gap", "not_applicable"}
                 and ct_evaluation.reason_code not in {"source_truncated", "source_query_error", "required_field_missing"}
             ):
-                scheme_b_refs = await _try_ctmri_scheme_b_absence(CT_CONSISTENCY_RULE)
-                if scheme_b_refs:
+                scheme_b_refs, scheme_b_blocked = await _try_ctmri_scheme_b_absence(CT_CONSISTENCY_RULE)
+                if scheme_b_blocked:
+                    emit_typed(CT_CONSISTENCY_RULE, "technical_error", "privacy_guard_blocked")
+                elif scheme_b_refs:
                     emit_typed(
                         CT_CONSISTENCY_RULE,
                         "not_applicable",

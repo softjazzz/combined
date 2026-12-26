@@ -1831,6 +1831,20 @@ def needs_followup_patient_refusal_check(
     return any(bool(outcome.unresolved_actions_by_ref.get(ref)) for ref in outcome.fact_refs)
 
 
+def _redact_tail_clip(raw_text: str, max_chars: int) -> tuple[str, str]:
+    """先在完整文书语境下脱敏，再安全截取尾部，避免截掉文首患者介绍导致尾部姓名漏脱敏。"""
+    redacted_full = redact_luxian_0609_patient_privacy(raw_text)
+    if len(redacted_full) <= max_chars:
+        return raw_text, redacted_full
+    tail = redacted_full[-max_chars:]
+    first_close = tail.find("]")
+    first_open = tail.find("[")
+    if first_close >= 0 and (first_open < 0 or first_close < first_open):
+        tail = tail[first_close + 1:]
+    clipped_raw = raw_text[-max_chars:] if len(raw_text) > max_chars else raw_text
+    return clipped_raw, tail
+
+
 async def verify_followup_patient_refusal(
     *,
     outcome: DispositionRecordOutcome,
@@ -1869,8 +1883,7 @@ async def _verify_followup_patient_refusal(
         raw_text = str(fdoc.get("text") or "").strip()
         if not fref or not raw_text:
             continue
-        clipped = raw_text[-_FOLLOWUP_MAX_DOC_CHARS:] if len(raw_text) > _FOLLOWUP_MAX_DOC_CHARS else raw_text
-        redacted = redact_luxian_0609_patient_privacy(clipped)
+        clipped, redacted = _redact_tail_clip(raw_text, _FOLLOWUP_MAX_DOC_CHARS)
         fsource = str(fdoc.get("source") or "").strip()
         ftime_str = str(fdoc.get("time") or "").strip()
         parsed_followups.append((fref, fsource, _parse_datetime(ftime_str), ftime_str, clipped, redacted))
@@ -2856,8 +2869,7 @@ async def verify_consultation_absence(
         raw_text = str(doc.get("text") or "").strip()
         if not ref or not raw_text:
             continue
-        clipped = raw_text[-_ABSENCE_MAX_DOC_CHARS:] if len(raw_text) > _ABSENCE_MAX_DOC_CHARS else raw_text
-        redacted = redact_luxian_0609_patient_privacy(clipped)
+        clipped, redacted = _redact_tail_clip(raw_text, _ABSENCE_MAX_DOC_CHARS)
         prepared.append((ref, str(doc.get("source") or ""), str(doc.get("time") or ""), clipped, redacted))
         if len(prepared) >= _ABSENCE_MAX_DOCS:
             break
@@ -3064,8 +3076,7 @@ async def check_course_reconstructed_consultations(
         raw_text = str(doc.get("text") or "").strip()
         if not ref or not raw_text:
             continue
-        clipped = raw_text[-_COURSE_RECON_MAX_DOC_CHARS:] if len(raw_text) > _COURSE_RECON_MAX_DOC_CHARS else raw_text
-        redacted = redact_luxian_0609_patient_privacy(clipped)
+        clipped, redacted = _redact_tail_clip(raw_text, _COURSE_RECON_MAX_DOC_CHARS)
         prepared_courses.append((ref, str(doc.get("source") or ""), str(doc.get("time") or ""), clipped, redacted))
         if len(prepared_courses) >= _COURSE_RECON_MAX_DOCS:
             break
@@ -3094,8 +3105,8 @@ async def check_course_reconstructed_consultations(
         raw_text = str(doc.get("text") or "").strip()
         if not raw_text:
             continue
-        clipped = raw_text[-_COURSE_RECON_MAX_DOC_CHARS:] if len(raw_text) > _COURSE_RECON_MAX_DOC_CHARS else raw_text
-        prepared_discharges.append((str(doc.get("ref") or ""), clipped, redact_luxian_0609_patient_privacy(clipped)))
+        clipped, redacted_discharge = _redact_tail_clip(raw_text, _COURSE_RECON_MAX_DOC_CHARS)
+        prepared_discharges.append((str(doc.get("ref") or ""), clipped, redacted_discharge))
     discharge_payload = [
         {"ref": ref, "text": red}
         for ref, _raw, red in prepared_discharges

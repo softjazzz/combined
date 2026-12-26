@@ -151,7 +151,36 @@ def plan_events(projection, event_keys, rule_ids, client, prompt_builder):
             if planned_nodes > 2 * budget.max_requests or budget.remaining() <= 0:
                 rejected.append((current, BudgetVerdict("BUDGET_EXHAUSTED", "plan_budget_exhausted", "exam", "bounded")))
                 return
-            result = client_probe(client, prompt_builder(current.projection, scoped_rules), **kwargs)
+            try:
+                result = client_probe(client, prompt_builder(current.projection, scoped_rules), **kwargs)
+            except Exception as error:
+                from .llm_prompt_privacy import is_luxian_0609_privacy_block, safe_privacy_diagnostic_info
+
+                if not is_luxian_0609_privacy_block(error):
+                    raise
+                if (len(keys) > 1 and depth < budget.max_depth and budget.remaining() > 0
+                        and budget.recoveries < budget.max_recoveries):
+                    budget.recoveries += 1
+                    middle = len(keys) // 2
+                    visit(keys[:middle], depth + 1)
+                    visit(keys[middle:], depth + 1)
+                    return
+                diag = safe_privacy_diagnostic_info(error, stage="exam_plan_events_probe")
+                logger.warning(
+                    "LX0609 检查检验分批探针隐私拦截隔离: error_type=%s stage=%s rule_id=%s "
+                    "identity_kind=%s match_layer=%s request_field=%s",
+                    diag["error_kind"],
+                    diag["stage"],
+                    ",".join(scoped_rules),
+                    diag["identity_kind"],
+                    diag["match_layer"],
+                    diag["request_field"],
+                )
+                rejected.append((
+                    current,
+                    BudgetVerdict("PRIVACY_BLOCKED", "privacy_guard_blocked", "exam", "privacy_guard"),
+                ))
+                return
             if result is not None and result.status == "ACCEPT":
                 accepted.append(current)
                 return

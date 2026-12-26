@@ -18,14 +18,25 @@ from ..llm_request_observation import safe_finish_reason, safe_token_count
 logger = logging.getLogger(__name__)
 
 _PERSON_NAME = r"(?:[\u4e00-\u9fff·]{2,12}|[A-Za-z][A-Za-z .'-]{1,48})"
+_CLINICIAN_CJK_NAME = (
+    r"(?:(?!(?:患者|病人|患儿|患方|姓名|性别|年龄|床号|住院号|病历号|病例号|病案号|门诊号|就诊号|联系人|家属))"
+    r"[\u4e00-\u9fff·]){2,12}"
+)
+_CLINICIAN_PERSON_NAME = rf"(?:{_CLINICIAN_CJK_NAME}|[A-Za-z][A-Za-z .'-]{{1,48}})"
 _CLINICIAN_NAME_LABEL = re.compile(
     rf"(?P<label>(?:主治医师|主任医师|住院医师|会诊医师|记录医师|经治医师|"
-    rf"手术医师|麻醉医师|医师|医生|护士|术者|主刀)[ \t]*(?:姓名)?[ \t]*[:：][ \t]*)"
-    rf"(?P<value>{_PERSON_NAME})"
+    rf"手术医师|麻醉医师|医师|医生|护士|术者|主刀)[ \t　]*(?:姓名)?[ \t　]*[:：][ \t　]*)"
+    rf"(?P<value>{_CLINICIAN_PERSON_NAME})"
+)
+_PATIENT_NAME_LABEL_KEYS = (
+    r"(?:患者姓名|病人姓名|患者名字|病人名字|患者本人|患者签字|患者签名|"
+    r"患方签字|患方签名|受检者|被检者|会诊对象|申请对象|检查对象|姓名|"
+    r"patient_name|patientName)"
 )
 _PATIENT_NAME_LABEL = re.compile(
-    rf"(?P<label>(?:患者姓名|病人姓名|患者名字|病人名字|患者本人|患者签字|患者签名|患方签字|患方签名|姓名)[ \t]*[:：][ \t]*)"
-    rf"(?P<value>{_PERSON_NAME})"
+    rf"(?P<label>{_PATIENT_NAME_LABEL_KEYS}['\"]?[ \t　]*[:：=][ \t　]*['\"]?)"
+    rf"(?P<value>(?!\[[^\]\n]{{1,16}}已脱敏\]){_PERSON_NAME})",
+    flags=re.IGNORECASE,
 )
 _COMMON_SURNAME = (
     r"(?:欧阳|司马|上官|诸葛|东方|夏侯|尉迟|公孙|慕容|令狐|"
@@ -44,12 +55,12 @@ _COMMON_SURNAME = (
     r"权逯盖益桓公])"
 )
 # 仅识别人口学标签及明确性别值；不把“性别相关”等医疗叙述当身份依据。
-_LABELLED_SEX = r"性别[ \t]*[:：]?[ \t]*[男女](?=[\s，,、；;。\"}]|$)"
+_LABELLED_SEX = r"性别[ \t　]*[:：]?[ \t　]*[男女](?=[\s，,、；;。\"}]|$)"
 # 仅带明确性别/年龄锚点的患者介绍才视为高置信姓名并参与全文替换；
 # 无性别/年龄锚点且仅跟“因”的句式（如“患者高热，因...”与“患者孙小红，因...”）在脱敏阶段不盲猜，
 # 交由发送前护栏在缺少已知中文姓名上下文时 fail-closed 拦截。
 _PATIENT_INTRO = re.compile(
-    rf"(?P<label>(?:患者|病人|患儿)[ \t]*[，,：:]?[ \t]*)"
+    rf"(?P<label>(?:患者|病人|患儿)[ \t　]*[，,：:]?[ \t　]*)"
     rf"(?P<value>{_COMMON_SURNAME}[\u4e00-\u9fff·]{{1,3}})"
     rf"(?=\s*[，,、]\s*(?:{_LABELLED_SEX}|男|女|年龄|\d{{1,3}}\s*岁))"
 )
@@ -58,25 +69,28 @@ _AMBIGUOUS_PATIENT_CAUSE_INTRO = re.compile(
     rf"(?:患者|病人|患儿)\s*{_COMMON_SURNAME}[\u4e00-\u9fff·]{{1,3}}(?=(?:\s*[，,、]\s*因|\s*因))"
 )
 _DEMOGRAPHIC_LABEL = (
-    # 正文可能嵌在一层或多层 JSON 中；识别转义换行，不解码/重写整段医疗文本。
+    # 正文可能嵌在一层或多层 JSON 中；识别转义换行与等号字段边界，不解码/重写整段医疗文本。
     # 未知姓名不接受 JSON 引号边界，避免 “"text": "高血压，男性患者..."” 将病名误判为姓名并跨字段替换。
-    r"(?P<label>(?:(?<=^)|(?<=[\n\r；;。：:])|(?<=\\n)|(?<=\\r))[ \t]*"
-    r"(?:(?:[一二三四五六七八九十]+|\d+)[、.．][ \t]*)?)"
+    r"(?P<label>(?:(?<=^)|(?<=[\n\r；;。：:=])|(?<=\\n)|(?<=\\r))[ \t　]*"
+    r"(?:(?:[一二三四五六七八九十]+|\d+)[、.．][ \t　]*)?)"
 )
-# 各族正文清洗常把换行压成空格（“时间 标题\n张三，男”→“时间 标题 张三，男”），且分句正文可紧跟 JSON 引号。
-# 仅对已知患者姓名额外接受空白与 JSON 引号边界；未知姓名仍只按行首/标点/转义换行边界猜测，避免误删医务人员或病名。
+# 各族正文清洗常把换行压成空格（“时间 标题\n张三，男”→“时间 标题 张三，男”），且分句正文可紧跟 JSON 引号、等号、床号或括号。
+# 仅对已知患者姓名额外接受这些边界；未知姓名仍只按行首/标点/转义换行边界猜测，避免误删医务人员或病名。
 _KNOWN_DEMOGRAPHIC_LABEL = (
-    r'(?P<label>(?:(?<=^)|(?<=[\n\r；;。：:"])|(?<=\\n)|(?<=\\r)|(?<=\\")|(?<=[ \t　]))[ \t]*'
-    r"(?:(?:[一二三四五六七八九十]+|\d+)[、.．][ \t]*)?)"
+    r'(?P<label>(?:(?<=^)|(?<=[\n\r；;。：:=，,、(\（\[【\-/|床"])|(?<=\\n)|(?<=\\r)|(?<=\\")|(?<=[ \t　]))[ \t　]*'
+    r"(?:(?:[一二三四五六七八九十]+|\d+)[、.．][ \t　]*)?)"
 )
-_SEX_VALUE_END = r'(?=[\s，,、；;。\)）"\}]|$)'
+_SEX_VALUE_END = r'(?=[\s，,、；;。\)）\]】"\}/|\-]|$)'
 _DEMOGRAPHIC_FOLLOW = (
-    rf"(?=[ \t]*[，,、][ \t]*(?:{_LABELLED_SEX}|(?:(?:老年|中年|青年|成年|幼年)?[男女]性?){_SEX_VALUE_END}|\d{{1,3}}[ \t]*岁|年龄))"
+    rf"(?=[ \t　]*[，,、][ \t　]*(?:{_LABELLED_SEX}|(?:(?:老年|中年|青年|成年|幼年)?[男女]性?){_SEX_VALUE_END}|\d{{1,3}}[ \t　]*岁|年龄))"
 )
-# 仅对已知患者姓名额外支持空格/括号连接的人口学描述（如“张三 男 65岁”“张三（男，65岁）”）；
+# 仅对已知患者姓名额外支持空格/括号/斜杠/连字符连接或直连的人口学描述（如“张三 男 65岁”“张三（男，65岁）”“张三/男/65岁”“张三男65岁”）；
 # 未知姓名保持严格标点锚点，避免误伤病名或医务人员。
 _KNOWN_DEMOGRAPHIC_FOLLOW = (
-    rf"(?=(?:[ \t]*[，,、(\（][ \t]*|[ \t]+)(?:{_LABELLED_SEX}|(?:(?:老年|中年|青年|成年|幼年)?[男女]性?){_SEX_VALUE_END}|\d{{1,3}}[ \t]*岁|年龄))"
+    rf"(?=(?:[ \t　]*[，,、(\（\-/|][ \t　]*|[ \t　]+)"
+    rf"(?:{_LABELLED_SEX}|(?:(?:老年|中年|青年|成年|幼年)?[男女]性?){_SEX_VALUE_END}|\d{{1,3}}[ \t　]*(?:岁|月|天)|年龄)"
+    rf"|[男女](?:[\s，,、；;。\)）\]】\"}}/|\-]|\d{{1,3}}[ \t　]*(?:岁|月|天)|$)"
+    rf"|\d{{1,3}}[ \t　]*岁)"
 )
 _DEMOGRAPHIC_NAME = re.compile(
     _DEMOGRAPHIC_LABEL
@@ -84,13 +98,30 @@ _DEMOGRAPHIC_NAME = re.compile(
     + _DEMOGRAPHIC_FOLLOW,
     flags=re.MULTILINE,
 )
-# 无“患者”字样的人口学介绍（“某某，男，79岁”“某某（男，65岁）”“某某 男 65岁”）也需取已知身份辅助识别。
+# 无“患者”字样的人口学介绍（“某某，男，79岁”“某某（男，65岁）”“某某 男 65岁”“某某，性别：女”）也需取已知身份辅助识别。
 _DEMOGRAPHIC_HINT = re.compile(
-    r"(?:[，,、(\（][ \t]*(?:[男女]|\d{1,3}[ \t]*岁)|[ \t]+[男女][ \t]+\d{1,3}[ \t]*岁)"
+    r"(?:[，,、(\（\-/|][ \t　]*(?:(?:老年|中年|青年|成年|幼年)?[男女]|\d{1,3}[ \t　]*(?:岁|月|天))|[ \t　]+[男女][ \t　]+\d{1,3}[ \t　]*(?:岁|月|天)|[男女]\d{1,3}[ \t　]*岁)"
+)
+_IDENTITY_SCOPE_TRIGGER_TOKENS = (
+    "患者",
+    "病人",
+    "患儿",
+    "患方",
+    "姓名",
+    "性别",
+    "年龄",
+    "受检者",
+    "被检者",
+    "会诊对象",
+    "申请对象",
+    "检查对象",
+    "床",
+    "patient_name",
+    "patientName",
 )
 _CONTACT_NAME = re.compile(
-    rf"(?P<label>(?:联系人|家属|委托人|受托人|监护人|代理人)(?:姓名|签字|签名)?[ \t]*[:：][ \t]*)"
-    rf"(?P<value>{_PERSON_NAME})"
+    rf"(?P<label>(?:联系人|家属|委托人|受托人|监护人|代理人)(?:姓名|签字|签名)?['\"]?[ \t　]*[:：=][ \t　]*['\"]?)"
+    rf"(?P<value>(?!\[[^\]\n]{{1,16}}已脱敏\]){_PERSON_NAME})"
 )
 _ID_CARD = re.compile(r"(?<![0-9A-Za-z])(?:\d{17}[0-9Xx]|\d{15})(?![0-9A-Za-z])")
 _MOBILE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
@@ -190,7 +221,8 @@ def redact_luxian_0609_patient_privacy(
     if not isinstance(prompt, str):
         raise TypeError("prompt must be str")
     if identity_values is None and (
-        any(label in prompt for label in ("患者", "病人", "患儿")) or _DEMOGRAPHIC_HINT.search(prompt)
+        any(label in prompt for label in _IDENTITY_SCOPE_TRIGGER_TOKENS)
+        or _DEMOGRAPHIC_HINT.search(prompt)
     ):
         from .privacy_request_scope import current_luxian_0609_redaction_identities
 
@@ -202,19 +234,27 @@ def redact_luxian_0609_patient_privacy(
     ]
     name_patterns = (_PATIENT_NAME_LABEL, _PATIENT_INTRO, _DEMOGRAPHIC_NAME)
     if known_names:
+        known_union = "|".join(known_names)
         known_intro = re.compile(
-            r"(?P<label>(?:患者|病人|患儿)[ \t]*[，,：:]?[ \t]*)"
+            r"(?P<label>(?:患者|病人|患儿|\d{1,4}床)[ \t　]*[，,：:]?[ \t　]*)"
             + r"(?P<value>"
-            + "|".join(known_names)
-            + r")(?=[\s，,、；;。：:（）()\"'\\]|因|于|系|诉|自|今|拟|已|未|无|行|经|由|在|为|及|与|和|向|本人|家属|$)"
+            + known_union
+            + r")(?=[\s，,、；;。：:（）()\[\]【】\"'\\/|\-]|因|于|系|诉|自|今|昨|近|现|目|本|入|出|术|查|复|突|伴|有|既|否|拒|要|表|同|接|转|感|仍|较|偶|晨|晚|神|精|一|饮|睡|体|血|心|呼|腹|双|病|症|诊|治|口|静|予|给|继|暂|拟|已|未|无|行|经|由|在|为|及|与|和|向|需|可|应|请|完|遵|按|的|之|等|男|女|\d|本人|家属|$)"
         )
-        # 已知姓名出现在句首/冒号后并紧跟性别、年龄（如“新建S章节:某某，男，79岁”“某某 男 79岁”“某某（男，79岁）”），
+        known_labelled = re.compile(
+            rf"(?P<label>{_PATIENT_NAME_LABEL_KEYS}['\"]?[ \t　]*(?:[:：=][ \t　]*['\"]?|[ \t　]+))"
+            + r"(?P<value>"
+            + known_union
+            + r")(?=$|[\s，,、；;。：:（）()\[\]【】\"'\\/|\-])",
+            flags=re.IGNORECASE,
+        )
+        # 已知姓名出现在句首/冒号/等号/床号/标点后并紧跟性别、年龄（如“新建S章节:某某，男，79岁”“正文=某某，男，79岁”“12床某某，男，79岁”），
         # 同样是患者介绍；姓氏不在常见表时只能靠已知身份识别。
         known_demographic = re.compile(
-            _KNOWN_DEMOGRAPHIC_LABEL + r"(?P<value>" + "|".join(known_names) + r")" + _KNOWN_DEMOGRAPHIC_FOLLOW,
+            _KNOWN_DEMOGRAPHIC_LABEL + r"(?P<value>" + known_union + r")" + _KNOWN_DEMOGRAPHIC_FOLLOW,
             flags=re.MULTILINE,
         )
-        name_patterns = (*name_patterns, known_intro, known_demographic)
+        name_patterns = (*name_patterns, known_intro, known_labelled, known_demographic)
     protected_prompt, protected_clinicians = _protect_clinician_names(prompt)
     patient_names = {
         match.group("value").strip()
@@ -243,6 +283,7 @@ def redact_luxian_0609_patient_privacy(
     )
     if known_names:
         redacted = _replace_labelled(known_intro, redacted, _PATIENT_NAME_PLACEHOLDER)
+        redacted = _replace_labelled(known_labelled, redacted, _PATIENT_NAME_PLACEHOLDER)
         redacted = _replace_labelled(known_demographic, redacted, _PATIENT_NAME_PLACEHOLDER)
     redacted = _replace_labelled(
         _CONTACT_NAME,
