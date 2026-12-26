@@ -289,6 +289,19 @@ def _task_actor_id(current_user: dict) -> str:
     return actor_id.strip()
 
 
+_DEFAULT_BUILD_REPORT_CONTEXT = report_service.build_report_context
+_DEFAULT_SUMMARIZE_REPORT = report_service.summarize
+_RECORD_QUALITY_EXTRA_WATERMARK_TABLES = (
+    "qc_record_reviews",
+    "qc_defects",
+    "qc_defect_rectifications",
+    "qc_scoring_standards",
+    "qc_scoring_default_bindings",
+    "qc_scoring_items",
+    "qc_rule_set_versions",
+)
+
+
 @router.get("/record-quality")
 async def get_record_quality(
     request: Request,
@@ -296,13 +309,63 @@ async def get_record_quality(
     current_user: dict = Depends(require_roles("admin", "super_admin", "qc_manager")),
 ):
     query = _authorized_params(current_user, params)
+    is_demo = _is_restricted_demo_account(current_user)
+    use_snapshot = (
+        report_service.build_report_context is _DEFAULT_BUILD_REPORT_CONTEXT
+        and report_service.summarize is _DEFAULT_SUMMARIZE_REPORT
+    )
+
+    def _compute() -> dict[str, Any]:
+        context = report_service.build_report_context(**query)
+        raw_data = report_service.summarize(context)
+        return _trim_record_quality_summary_for_demo(raw_data) if is_demo else raw_data
+
     try:
-        context = await run_in_threadpool(report_service.build_report_context, **query)
-        data = await run_in_threadpool(report_service.summarize, context)
+        if use_snapshot:
+            from ..services.medical_records.detail_service import (
+                resolve_non_global_institute_scope,
+            )
+            from ..services.ordinary_case_owner import ordinary_scope_for_actor
+            from ..services.workstation.qc_home_snapshot_store import (
+                read_or_compute_analytics_snapshot,
+            )
+
+            inst_scope = resolve_non_global_institute_scope(current_user)
+            snap_case_scope = (
+                await run_in_threadpool(ordinary_scope_for_actor, current_user, inst_scope)
+                if inst_scope is not None
+                else None
+            )
+            data = await run_in_threadpool(
+                read_or_compute_analytics_snapshot,
+                view_kind="record_quality_summary",
+                department=query.get("department"),
+                institute_id=inst_scope,
+                case_scope=snap_case_scope,
+                extra_tables=_RECORD_QUALITY_EXTRA_WATERMARK_TABLES,
+                filter_params={
+                    "scene": query.get("scene"),
+                    "department": query.get("department") or "",
+                    "doctor": query.get("doctor") or "",
+                    "completed_from": (
+                        query["completed_from"].isoformat()
+                        if query.get("completed_from")
+                        else None
+                    ),
+                    "completed_to": (
+                        query["completed_to"].isoformat()
+                        if query.get("completed_to")
+                        else None
+                    ),
+                    "defect_source": query.get("defect_source") or "all",
+                    "is_demo": is_demo,
+                },
+                compute_fn=_compute,
+            )
+        else:
+            data = await run_in_threadpool(_compute)
     except Exception as exc:
         _raise_report_error(exc, "summary")
-    if _is_restricted_demo_account(current_user):
-        data = _trim_record_quality_summary_for_demo(data)
     return success_response(data=data, trace_id=get_trace_id(request))
 
 

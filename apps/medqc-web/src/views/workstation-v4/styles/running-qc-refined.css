@@ -1233,17 +1233,17 @@
 
 .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__col-dept),
 .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(3)) {
-  width: 112px;
+  width: 108px;
 }
 
 .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__col-conclusion),
 .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(4)) {
-  width: 128px;
+  width: 152px;
 }
 
 .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__col-time),
 .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(5)) {
-  width: 132px;
+  width: 126px;
 }
 
 .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__col-actions),
@@ -1405,17 +1405,17 @@
 
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__col-dept),
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(3)) {
-    width: 96px;
+    width: 92px;
   }
 
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__col-conclusion),
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(4)) {
-    width: 118px;
+    width: 148px;
   }
 
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__col-time),
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__table th:nth-child(5)) {
-    width: 124px;
+    width: 118px;
   }
 
   .running-qc-apple :deep(.qc-record-result-table--compact-review .qc-record-result-table__row > td:nth-child(5)),

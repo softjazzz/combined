@@ -57,7 +57,7 @@
   font-size: 12px;
 }
 
-/* ==================== 1. 蓝色主卡 ==================== */
+/* ==================== 1. V7.1 轻玻璃主卡 ==================== */
 
 .pp-hero {
   position: relative;
@@ -66,15 +66,15 @@
   flex-direction: column;
   gap: 12px;
   padding: 16px 22px;
-  border-radius: 22px;
-  border: 1px solid rgba(255, 255, 255, 0.28);
+  border-radius: 20px;
+  border: 1px solid rgba(10, 108, 255, 0.14);
   background:
-    radial-gradient(120% 140% at 100% 0%, rgba(120, 200, 255, 0.5), transparent 55%),
-    linear-gradient(140deg, #3d8bff 0%, #1463e8 55%, #0b4fd0 100%);
+    radial-gradient(90% 130% at 100% 0%, rgba(10, 108, 255, 0.08), transparent 58%),
+    linear-gradient(135deg, rgba(255, 255, 255, 0.94) 0%, rgba(244, 249, 255, 0.92) 100%);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.42),
-    0 18px 40px -18px rgba(11, 79, 208, 0.6);
-  color: #ffffff;
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 12px 30px -22px rgba(15, 23, 42, 0.24);
+  color: var(--mq-text-primary);
 }
 
 .pp-hero__top {
@@ -91,8 +91,9 @@
   gap: 5px;
   padding: 3px 10px;
   border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.32);
-  background: rgba(255, 255, 255, 0.18);
+  border: 1px solid rgba(10, 108, 255, 0.2);
+  background: rgba(10, 108, 255, 0.08);
+  color: var(--mq-brand-700, #0a58cc);
   font-size: 12px;
   font-weight: 600;
 }
@@ -108,7 +109,7 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  color: rgba(255, 255, 255, 0.88);
+  color: var(--mq-text-secondary);
   font-size: 12px;
 }
 
@@ -120,24 +121,24 @@
 }
 
 .pp-status-dot--ok {
-  background: #6ef0b0;
-  box-shadow: 0 0 0 3px rgba(110, 240, 176, 0.25);
+  background: #16a34a;
+  box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.16);
 }
 
 .pp-status-dot--warn {
-  background: #fcd34d;
-  box-shadow: 0 0 0 3px rgba(252, 211, 77, 0.26);
+  background: #d97706;
+  box-shadow: 0 0 0 3px rgba(217, 119, 6, 0.18);
 }
 
 .pp-status-dot--muted {
-  background: rgba(255, 255, 255, 0.62);
+  background: #94a3b8;
 }
 
 .pp-spinner-dot {
   width: 11px;
   height: 11px;
-  border: 1.8px solid rgba(255, 255, 255, 0.35);
-  border-top-color: #ffffff;
+  border: 1.8px solid rgba(10, 108, 255, 0.22);
+  border-top-color: #0a6cff;
   border-radius: 50%;
   animation: pp-spin 0.9s linear infinite;
 }
@@ -150,20 +151,22 @@
 
 .pp-hero__action-btn {
   appearance: none;
-  height: 26px;
+  height: 28px;
   padding: 0 12px;
-  border: 1px solid rgba(255, 255, 255, 0.4);
+  border: 1px solid rgba(15, 23, 42, 0.12);
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.16);
-  color: #ffffff;
+  background: rgba(255, 255, 255, 0.85);
+  color: var(--mq-text-primary);
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
-  transition: background 0.16s ease;
+  transition: background 0.16s ease, border-color 0.16s ease;
 }
 
 .pp-hero__action-btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.28);
+  border-color: rgba(10, 108, 255, 0.35);
+  background: #f0f6ff;
+  color: #0a6cff;
 }
 
 .pp-hero__action-btn:disabled {
@@ -173,13 +176,14 @@
 
 .pp-hero__action-btn--solid {
   flex-shrink: 0;
-  border-color: #ffffff;
-  background: #ffffff;
-  color: var(--mq-brand-700);
+  border-color: #0a6cff;
+  background: #0a6cff;
+  color: #ffffff;
 }
 
 .pp-hero__action-btn--solid:hover:not(:disabled) {
-  background: #f0f6ff;
+  background: #0958d9;
+  color: #ffffff;
 }
 
 .pp-hero__main {
@@ -194,7 +198,7 @@
 
 .pp-hero__summary {
   margin: 0;
-  color: #ffffff;
+  color: var(--mq-text-primary);
   font-size: 15px;
   line-height: 1.7;
   letter-spacing: 0.01em;
@@ -205,10 +209,10 @@
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 10px 10px 10px 14px;
+  padding: 10px 12px 10px 14px;
   border-radius: 14px;
-  background: rgba(255, 255, 255, 0.13);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.78);
+  border: 1px solid rgba(10, 108, 255, 0.14);
 }
 
 .pp-hero__manual-copy {
@@ -217,13 +221,14 @@
 
 .pp-hero__manual-title {
   margin: 0;
+  color: var(--mq-text-primary);
   font-size: 14px;
-  font-weight: 700;
+  font-weight: 600;
 }
 
 .pp-hero__manual-desc {
   margin: 2px 0 0;
-  color: rgba(255, 255, 255, 0.8);
+  color: var(--mq-text-secondary);
   font-size: 12px;
 }
 
@@ -237,23 +242,23 @@
   padding: 0 16px;
   border: 0;
   border-radius: 999px;
-  background: #ffffff;
-  box-shadow: 0 8px 18px -8px rgba(0, 30, 90, 0.6);
-  color: #0b57d9;
-  font-size: 14px;
-  font-weight: 700;
+  background: linear-gradient(135deg, #0a6cff 0%, #2563eb 100%);
+  box-shadow: 0 8px 18px -10px rgba(10, 108, 255, 0.65);
+  color: #ffffff;
+  font-size: 13.5px;
+  font-weight: 600;
   cursor: pointer;
-  transition: background 0.16s ease, transform 0.16s ease;
+  transition: filter 0.16s ease, transform 0.16s ease;
 }
 
 .pp-hero__generate-btn small {
-  color: #5f7fb5;
+  color: rgba(255, 255, 255, 0.82);
   font-size: 11px;
   font-weight: 400;
 }
 
 .pp-hero__generate-btn:hover:not(:disabled) {
-  background: #f0f6ff;
+  filter: brightness(1.06);
   transform: translateY(-1px);
 }
 
@@ -269,9 +274,9 @@
   gap: 14px;
   padding: 11px 14px;
   border-radius: 14px;
-  background: rgba(255, 255, 255, 0.12);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.24);
-  color: rgba(255, 255, 255, 0.96);
+  background: rgba(254, 243, 199, 0.55);
+  border: 1px solid rgba(217, 119, 6, 0.22);
+  color: #92400e;
   font-size: 13px;
   line-height: 1.55;
 }
@@ -287,9 +292,9 @@
   border-radius: 8px;
   background: linear-gradient(
     90deg,
-    rgba(255, 255, 255, 0.16) 20%,
-    rgba(255, 255, 255, 0.34) 50%,
-    rgba(255, 255, 255, 0.16) 80%
+    rgba(10, 108, 255, 0.06) 20%,
+    rgba(10, 108, 255, 0.14) 50%,
+    rgba(10, 108, 255, 0.06) 80%
   );
   background-size: 220% 100%;
   animation: pp-shimmer 1.6s ease-in-out infinite;
@@ -309,7 +314,7 @@
 
 .pp-hero__slow-hint {
   margin: 2px 0 0;
-  color: rgba(255, 255, 255, 0.84);
+  color: var(--mq-text-secondary);
   font-size: 12px;
 }
 
@@ -318,13 +323,13 @@
   grid-template-columns: repeat(4, minmax(0, 1fr));
   margin: 0;
   padding-top: 12px;
-  border-top: 1px solid rgba(255, 255, 255, 0.22);
+  border-top: 1px solid rgba(15, 23, 42, 0.07);
 }
 
 .pp-hero__metric {
   min-width: 0;
   padding: 0 14px;
-  border-left: 1px solid rgba(255, 255, 255, 0.18);
+  border-left: 1px solid rgba(15, 23, 42, 0.08);
 }
 
 .pp-hero__metric:first-child {
@@ -336,7 +341,7 @@
   display: flex;
   align-items: center;
   gap: 5px;
-  color: rgba(255, 255, 255, 0.76);
+  color: var(--mq-text-tertiary);
   font-size: 12px;
 }
 
@@ -344,11 +349,12 @@
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: #ffb4a8;
+  background: #dc2626;
 }
 
 .pp-hero__metric-value {
   margin: 2px 0 0;
+  color: var(--mq-text-primary);
   font-family: var(--mq-font-display);
   font-size: 24px;
   font-weight: 600;
@@ -356,9 +362,67 @@
   letter-spacing: -0.02em;
 }
 
+.pp-mdt-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  border: 1px solid rgba(10, 108, 255, 0.14);
+  background: rgba(255, 255, 255, 0.86);
+  box-shadow: 0 4px 14px -10px rgba(15, 23, 42, 0.14);
+}
+
+.pp-mdt-strip__copy {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.pp-mdt-strip__badge {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(10, 108, 255, 0.09);
+  color: #0a58cc;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.pp-mdt-strip__text {
+  color: var(--mq-text-secondary);
+  font-size: 12.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pp-mdt-strip__btn {
+  appearance: none;
+  flex-shrink: 0;
+  height: 30px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(10, 108, 255, 0.3);
+  background: rgba(10, 108, 255, 0.06);
+  color: #0a6cff;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.pp-mdt-strip__btn:hover {
+  border-color: #0a6cff;
+  background: #0a6cff;
+  color: #ffffff;
+}
+
 .pp-hero__metric-unit {
   margin-left: 3px;
-  color: rgba(255, 255, 255, 0.76);
+  color: var(--mq-text-tertiary);
   font-family: var(--mq-font-family);
   font-size: 12px;
   font-weight: 400;
