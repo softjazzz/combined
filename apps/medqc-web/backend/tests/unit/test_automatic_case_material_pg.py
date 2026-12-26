@@ -164,6 +164,59 @@ def test_conflicting_receipt_is_not_silently_accepted(database):
             read_publication(c, {"surgery_record": [row]})
 
 
+def test_non_bootstrap_contract_upgrade_accepts_verified_prior_receipt_and_blocks_bootstrap(
+    database,
+):
+    engine, row = database
+    with engine.begin() as c:
+        c.execute(
+            text(
+                "UPDATE sync_delivery.contract "
+                "SET activation=2, mapping_hash='mapping-v2', bootstrap_required=false "
+                "WHERE interface_name='web.surgery_record'"
+            )
+        )
+    with engine.connect() as c:
+        publication = read_publication(c, {"surgery_record": [row]})
+    [entry] = publication["rows"]["surgery_record"]
+    assert entry["status"] == "receipt_verified"
+    assert entry["contract_version_state"] == "prior_activation"
+    assert entry["receipt"]["activation"] == 1
+    assert entry["receipt"]["mapping_hash"] == "mapping"
+    assert entry["operation"]["mapping_hash"] == "mapping"
+
+    # 若新合同置为 bootstrap_required=true，旧代际回执必须重新被 fail-closed 拦截
+    with engine.begin() as c:
+        c.execute(
+            text(
+                "UPDATE sync_delivery.contract "
+                "SET bootstrap_required=true "
+                "WHERE interface_name='web.surgery_record'"
+            )
+        )
+    with engine.connect() as c:
+        with pytest.raises(
+            material.MaterialSnapshotError, match="publication_version_conflict"
+        ):
+            read_publication(c, {"surgery_record": [row]})
+
+    # 切回 bootstrap_required=false 但删除历史 operation 账本后，仍须严格拦截
+    with engine.begin() as c:
+        c.execute(
+            text(
+                "UPDATE sync_delivery.contract "
+                "SET bootstrap_required=false "
+                "WHERE interface_name='web.surgery_record'"
+            )
+        )
+        c.execute(text("DELETE FROM sync_delivery.operation_item"))
+    with engine.connect() as c:
+        with pytest.raises(
+            material.MaterialSnapshotError, match="publication_version_conflict"
+        ):
+            read_publication(c, {"surgery_record": [row]})
+
+
 def test_metadata_without_schema_permission_does_not_abort_clinical_read(database):
     engine, row = database
     with engine.begin() as c:

@@ -55,20 +55,46 @@ def target_hash(value):
     ).hexdigest()
 
 
-def verified_receipt(interface, contract, receipt, operations):
-    if not isinstance(receipt.get("generation"), int) or receipt["generation"] < 1:
-        return False
-    if any(
-        str(receipt[key]) != str(contract[key])
-        for key in ("source_epoch", "mapping_hash", "activation")
+def _positive_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def _receipt_contract_version_state(contract, receipt):
+    if not _positive_int(receipt.get("generation")):
+        return None
+    if not (
+        _positive_int(receipt.get("activation"))
+        and _positive_int(contract.get("activation"))
     ):
+        return None
+    if str(receipt.get("source_epoch")) != str(contract.get("source_epoch")):
+        return None
+    receipt_mapping = receipt.get("mapping_hash")
+    contract_mapping = contract.get("mapping_hash")
+    if not receipt_mapping or not contract_mapping:
+        return None
+    if receipt["activation"] == contract["activation"]:
+        return "current" if receipt_mapping == contract_mapping else None
+    # 无-bootstrap 增量合同升级（如 FINAL-05）允许历史已投递行保留旧激活代际与旧映射，
+    # 但必须严格满足 bootstrap_required=False、代际单调递增且映射确实发生升级。
+    if (
+        contract.get("bootstrap_required") is False
+        and receipt["activation"] < contract["activation"]
+        and receipt_mapping != contract_mapping
+    ):
+        return "prior_activation"
+    return None
+
+
+def verified_receipt(interface, contract, receipt, operations):
+    if _receipt_contract_version_state(contract, receipt) is None:
         return False
+    expected_queue = target_hash([receipt["mapping_hash"], receipt["activation"]])
     return any(
-        str(op["source_epoch"]) == str(contract["source_epoch"])
+        str(op["source_epoch"]) == str(receipt["source_epoch"])
         and op["interface_name"] == interface
-        and op["mapping_hash"] == contract["mapping_hash"]
-        and op["queue_hash"]
-        == target_hash([contract["mapping_hash"], contract["activation"]])
+        and op["mapping_hash"] == receipt["mapping_hash"]
+        and op["queue_hash"] == expected_queue
         for op in operations
     )
 
@@ -158,6 +184,9 @@ def read_publication(connection, tables):
             if len(matches) != 1:
                 raise MaterialSnapshotError("material_publication_identity_conflict")
             receipt = matches[0]
+            version_state = _receipt_contract_version_state(contract, receipt)
+            if version_state is None:
+                raise MaterialSnapshotError("material_publication_version_conflict")
             operations = (
                 connection.execute(
                     text(
@@ -171,10 +200,10 @@ def read_publication(connection, tables):
                         "source_key": receipt["source_key_hash"],
                         "generation": receipt["generation"],
                         "interface": interface,
-                        "epoch": contract["source_epoch"],
-                        "mapping": contract["mapping_hash"],
+                        "epoch": receipt["source_epoch"],
+                        "mapping": receipt["mapping_hash"],
                         "queue": target_hash(
-                            [contract["mapping_hash"], contract["activation"]]
+                            [receipt["mapping_hash"], receipt["activation"]]
                         ),
                     },
                 )
@@ -185,6 +214,7 @@ def read_publication(connection, tables):
                 raise MaterialSnapshotError("material_publication_version_conflict")
             entry.update(
                 status="receipt_verified",
+                contract_version_state=version_state,
                 target_key_hash=digest,
                 receipt={**dict(receipt), "source_epoch": str(receipt["source_epoch"])},
                 operation={
