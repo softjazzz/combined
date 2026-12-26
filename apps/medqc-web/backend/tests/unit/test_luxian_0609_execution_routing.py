@@ -142,8 +142,18 @@ def test_unified_engine_off_keeps_only_always_typed_extended_rules() -> None:
 
 
 def test_paused_consultation_never_enters_typed_decisions_even_with_native_dispatch() -> None:
-    selected = ("LX0609-03-01-01", "LX0609-03-01-02", "LX0609-03-01-03", "LX0609-03-01-04")
+    paused_only = ("LX0609-03-01-02", "LX0609-03-01-03")
+    resolved_paused = resolve_typed_decision_rule_ids(
+        selected_rule_ids=paused_only,
+        settings=_settings(),
+        unified_engine_enabled=True,
+        always_typed_rule_ids=(),
+        native_async_rule_ids=paused_only,
+    )
+    # 021/022 仍暂停，native 派发参数不能越过真实阶段门。
+    assert resolved_paused == ()
 
+    selected = ("LX0609-03-01-01", "LX0609-03-01-02", "LX0609-03-01-03", "LX0609-03-01-04")
     resolved = resolve_typed_decision_rule_ids(
         selected_rule_ids=selected,
         settings=_settings(),
@@ -151,9 +161,8 @@ def test_paused_consultation_never_enters_typed_decisions_even_with_native_dispa
         always_typed_rule_ids=(),
         native_async_rule_ids=("LX0609-03-01-02", "LX0609-03-01-03", "LX0609-03-01-04"),
     )
-
-    # 020–023全部暂停，native派发参数不能越过真实阶段门。
-    assert resolved == ()
+    # 仅已恢复的 023(03-01-04) 可进入 typed 决策，021/022 仍被阶段门拦截。
+    assert resolved == ("LX0609-03-01-04",)
 
 
 @pytest.mark.parametrize("native_dispatch", [False, True])

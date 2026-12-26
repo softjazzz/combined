@@ -35,7 +35,8 @@ def test_rule_detail_projection_attaches_method_from_contract_and_withheld_reaso
     assert judged["data_gap_note"].startswith("资料不足表示")
     assert rules["LX0609-01-01-01"]["engine_judgment"]["method"].startswith("程序判定")
 
-    paused = rules["LX0609-03-01-01"]["engine_judgment"]
+    assert rules["LX0609-03-01-01"]["engine_judgment"]["withheld"] is False
+    paused = rules["LX0609-03-01-02"]["engine_judgment"]
     assert paused == {"withheld": True, "withheld_reason": paused["withheld_reason"]}
     assert paused["withheld_reason"]
     assert rules["LX0609-11-01-01"]["engine_judgment"]["withheld_reason"].startswith("本质控点不在本次客户交付范围")

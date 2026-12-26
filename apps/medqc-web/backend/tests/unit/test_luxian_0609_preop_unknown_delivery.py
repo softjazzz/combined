@@ -53,6 +53,7 @@ def publish(items, *, rule=RULE, source_rows=None):
     rows = source_rows or {
         "presurg_discussion": [{
             "document_id": "D1",
+            "submitter": "",
             "record_content": "术前准备已完成。手术方案、讨论意见、人员职称、风险防范等在本原文内受控核验。",
         }],
     }

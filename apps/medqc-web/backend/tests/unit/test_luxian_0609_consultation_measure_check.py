@@ -39,8 +39,8 @@ def test_specific_order_proves_execution_even_when_course_only_says_follow_advic
 
 
 def test_only_consultation_day_orders_are_execution_candidates():
-    # 用户口径（2026-10-20）：会诊记录当天开立的医嘱算执行，前一天的不算；
-    # 病程不作执行证据（同日早于记录的病程本就不在候选内）。
+    # 口径（MEDQC-7-RULES-RESTORE-01）：会诊前 3 天至会诊后 24 小时（[-72h, +24h]）开立的医嘱算执行；
+    # 早于 -72h 或晚于 +24h 的不算，早于会诊时间的病程不在候选内。
     completed, _, _, _ = _setup()
     completed = (replace(completed[0], opinion_time=episode._ObservedTime(datetime(2026, 7, 20, 15, 59), True)),)
     candidates = tuple(episode._CandidateDocument(
@@ -48,9 +48,10 @@ def test_only_consultation_day_orders_are_execution_candidates():
         for ref, source, time, text in (
             ("inpat_nondrug_order-1", "inpat_nondrug_order", datetime(2026, 7, 20, 15, 56, 46), "中药贴敷"),
             ("inpat_nondrug_order-2", "inpat_nondrug_order", datetime(2026, 7, 20, 15, 55, 22), "中药贴敷"),
-            ("inpat_nondrug_order-3", "inpat_nondrug_order", datetime(2026, 7, 19, 15, 59), "中药贴敷"),
+            ("inpat_nondrug_order-3", "inpat_nondrug_order", datetime(2026, 7, 17, 14, 59), "中药贴敷"),  # -73h 窗口外
             ("daily_course_record-1", "daily_course_record", datetime(2026, 7, 20, 15, 55), "遵照执行"),
-            ("inpat_nondrug_order-4", "inpat_nondrug_order", datetime(2026, 7, 20, 15, 59), "中药贴敷"),
+            ("inpat_nondrug_order-4", "inpat_nondrug_order", datetime(2026, 7, 21, 14, 59), "中药贴敷"),  # +23h 窗口内
+            ("inpat_nondrug_order-5", "inpat_nondrug_order", datetime(2026, 7, 21, 16, 59), "中药贴敷"),  # +25h 窗口外
         ))
     _, allowed = episode._execution_prompt(completed=completed, candidates=candidates)
     assert allowed[completed[0].recommendation.recommendation_ref] == frozenset(
@@ -586,9 +587,10 @@ async def test_023_stay_decision_beyond_1500_chars_is_still_seen(monkeypatch, tm
 @pytest.mark.asyncio
 async def test_023_stay_decision_complete_negative_remains_a_defect(monkeypatch, tmp_path):
     # 合法否定对照：完整核查后确无患方决定，仍为不合规。
+    # 03-01-01 拆分至独立医嘱触发执行器后，03-01-04 无结构化医嘱候选时直接由逐项核对器核实病程。
     saved, client = await _formal_023(monkeypatch, tmp_path, _surgery_rows(_FILLER * 110), "建议手术治疗",
                                       "procedure", _CONSENT, "手术治疗", "同意手术治疗")
-    assert client.kinds == ["stage1", "stage2", "measure"]
+    assert client.kinds in (["stage1", "measure"], ["stage1", "stage2", "measure"])
     assert ("measure", False) in client.visible
     assert saved["status"] == "non_compliant"
 

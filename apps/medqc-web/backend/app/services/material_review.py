@@ -455,6 +455,8 @@ def document_deficiency_evaluable_rows(
 H01_SINGLE_DOCUMENT_CONTENT_RULES: dict[str, tuple[str, tuple[str, ...]]] = {
     "LX0609-01-01-02": ("admission_record", ("chief_complaint", "record_content")),
     "LX0609-01-02-02": ("first_course_record", ("differential_diagnosis", "diagnosis_discussion", "record_content")),
+    "LX0609-04-01-04": ("presurg_summary", ("record_content", "content")),
+    "LX0609-04-01-05": ("presurg_discussion", ("record_content", "content", "host_summary", "discuss_staff")),
     "LX0609-04-02-08": ("death_record", ("record_content", "death_reason", "treatment_course")),
     "LX0609-08-01-02": ("discharge_record", ("discharge_order", "discharge_medications", "record_content")),
     "LX0609-08-01-04": ("discharge_record", ("discharge_order", "treatment_course", "record_content")),
@@ -462,6 +464,7 @@ H01_SINGLE_DOCUMENT_CONTENT_RULES: dict[str, tuple[str, tuple[str, ...]]] = {
     "LX0609-09-01-02": ("rescue_record", ("record_content",)),
 }
 H01_MULTI_DOCUMENT_ANY_OF_RULES = frozenset({
+    "LX0609-03-01-04",
     "LX0609-03-01-05",
     "LX0609-06-02-02",
     "LX0609-06-02-03",
@@ -473,6 +476,7 @@ H01_MULTI_DOCUMENT_ANY_OF_RULES = frozenset({
     "LX0609-10-02-02",
 })
 H01_FULL_EVENT_SET_RULES = frozenset({
+    "LX0609-03-01-01",
     "LX0609-04-01-01",
     "LX0609-04-02-01",
     "LX0609-04-04-03",

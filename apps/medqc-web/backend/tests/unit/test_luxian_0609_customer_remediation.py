@@ -189,7 +189,7 @@ def test_controlled_episode_facts_identify_the_consultations_to_revise() -> None
 @pytest.mark.parametrize("status", ("non_compliant", "data_gap", "evaluation_unknown", "technical_error"))
 def test_paused_consultation_advice_has_no_new_remediation(status: str) -> None:
     suggestion = build_customer_remediation_suggestion(
-        rule_id="LX0609-03-01-04",
+        rule_id="LX0609-03-01-03",
         status=status,
         reason_code="requirement_violated",
     )

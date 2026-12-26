@@ -90,15 +90,16 @@ def test_defined_only_matrix_excludes_current_pending_rules(tmp_path: Path) -> N
     assert selected_rule_ids == set(published_rule_ids(1, 75)) & current
     assert selected_rule_ids.isdisjoint(
         {
-            "LX0609-03-01-01",
             "LX0609-03-01-02",
             "LX0609-03-01-03",
             "LX0609-04-02-04",
+            "LX0609-04-02-06",
             "LX0609-04-04-01",
             "LX0609-04-04-02",
             "LX0609-05-03-01",
             "LX0609-07-04-02",
             "LX0609-08-01-03",
+            "LX0609-09-02-01",
         }
     )
 

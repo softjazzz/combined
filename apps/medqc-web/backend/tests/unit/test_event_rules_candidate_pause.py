@@ -26,19 +26,17 @@ DEATH_RULE_IDS = (
     "LX0609-09-02-01",
 )
 EVENT_RULE_IDS = tuple("LX0609-" + item for item in (
-    "03-01-04", "03-02-01",
+    "03-02-01",
     "05-01-02", "05-01-05",
-    "04-01-03", "04-01-04", "04-01-05",
     "04-02-02", "04-02-03", "04-02-04", "04-02-05",
     "04-02-06", "04-02-08", "04-02-09", "09-02-01",
     "04-04-01", "04-04-02",
-    "04-05-01", "04-05-02", "05-01-01",
+    "05-01-01",
     "11-01-01", "11-02-01", "11-02-02",
     "07-01-01", "07-01-02", "07-01-03", "07-02-01", "07-02-02",
     "07-03-01", "07-04-01", "07-04-02", "11-03-01", "11-03-02",
 ))
 SPECIFIC_REASONS = {
-    "LX0609-03-01-04": "consultation_source_document_unavailable_customer_scope",
     "LX0609-03-02-01": "difficult_discussion_source_validation_pending",
     "LX0609-04-02-04": "implant_five_field_real_gold_pending",
     "LX0609-04-02-06": "death_quality_control_paused_current_release",
@@ -96,7 +94,9 @@ def test_death_consultation_and_other_existing_pauses_are_preserved():
     assert set(kept_exec) == set(kept)
     assert kept_paused == ()
     assert get_luxian_0609_phase_scope("LX0609-08-01-03").pending_reason_code == "frontpage_comparison_policy_pending"
-    assert get_luxian_0609_phase_scope("LX0609-03-01-01").pending_reason_code == "consultation_source_document_unavailable_customer_scope"
+    assert get_luxian_0609_phase_scope("LX0609-03-01-02").pending_reason_code == "consultation_source_document_unavailable_customer_scope"
+    assert get_luxian_0609_phase_scope("LX0609-03-01-03").pending_reason_code == "consultation_source_document_unavailable_customer_scope"
+    assert get_luxian_0609_phase_scope("LX0609-04-02-07").pending_reason_code == "consultation_source_document_unavailable_customer_scope"
     assert get_luxian_0609_phase_scope("LX0609-05-03-01").pending_reason_code == "treatment_event_order_course_real_gold_pending"
 
 

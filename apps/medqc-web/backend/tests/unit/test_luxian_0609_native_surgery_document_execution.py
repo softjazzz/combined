@@ -2827,8 +2827,9 @@ async def test_typed_surgery_document_rules_are_ordered_fail_closed_and_never_re
     assert [item.rule_id for item in result.decisions] == list(
         reversed(surgery_doc.SURGERY_DOCUMENT_RULE_IDS)
     )
-    # 029 触发且术前小结为空，034-038 缺麻醉方式及实施事实；
-    # 039有手术强事实但术者参与关联仍未获批准。
+    # 04-01-05 的合成术前讨论行缺 document_id，按 fail-closed 判 data_gap；
+    # 04-01-04 术前小结为空判 not_applicable；029 触发且术前小结为空，
+    # 034-038 缺麻醉方式及实施事实；039 有手术强事实但术者参与关联仍未获批准。
     assert [
         bind_and_reduce_luxian_0609_rule_decisions(
             expected_rule_ids=(decision.rule_id,),
@@ -2838,7 +2839,7 @@ async def test_typed_surgery_document_rules_are_ordered_fail_closed_and_never_re
         )[0].final_state
         for decision in result.decisions
     ] == [
-        "not_applicable",
+        "data_gap",
         "not_applicable",
         "data_gap",
         "data_gap",

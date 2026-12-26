@@ -19,6 +19,7 @@ _BUILTIN_DEDUP_GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("culture_result_recording", "LX0609-06-03-03", ("LX0609-06-03-04",)),
     ("critical_value_disposition", "LX0609-06-04-02", ("LX0609-06-04-01",)),
     ("death_record_missing", "LX0609-04-02-06", ("LX0609-04-02-08", "LX0609-04-02-09")),
+    ("consultation_recommendation_disposition", "LX0609-03-01-04", ("LX0609-03-01-05",)),
 )
 
 _DEATH_RECORD_SINGLETON_RULES: frozenset[str] = frozenset(
@@ -122,6 +123,7 @@ def _extract_reliable_event_key(sources: Sequence[Mapping[str, Any]]) -> str:
         "medical_event_key",
         "medical_event_id",
         "event_id",
+        "consultation_defect_key",
     ):
         for src in sources:
             val = _norm_event_token(src.get(key))
@@ -141,6 +143,23 @@ def _extract_reliable_event_key(sources: Sequence[Mapping[str, Any]]) -> str:
                 if val:
                     return f"{prefix}:{val}"
     return ""
+
+
+def _extract_reliable_event_keys(sources: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
+    """提取同规则单条结果承载的多个可靠事件/缺陷槽位键（如 03-01-04/05 的逐会诊逐措施键）。"""
+    collected: list[str] = []
+    for key in ("dedup_event_keys", "event_keys"):
+        for src in sources:
+            raw_list = src.get(key)
+            if isinstance(raw_list, (list, tuple)):
+                for raw_val in raw_list:
+                    token = _norm_event_token(raw_val)
+                    if token and token not in collected:
+                        collected.append(token)
+        if collected:
+            return tuple(sorted(collected))
+    single = _extract_reliable_event_key(sources)
+    return (single,) if single else ()
 
 
 def _extract_linkage_meta(item: Mapping[str, Any]) -> dict[str, Any]:
@@ -168,15 +187,17 @@ def _extract_linkage_meta(item: Mapping[str, Any]) -> dict[str, Any]:
         return None
 
     rule_id = _norm_rule_id(item.get("rule_id") or item.get("rule_code"))
-    event_key = _extract_reliable_event_key(sources)
+    event_keys = _extract_reliable_event_keys(sources)
+    event_key = event_keys[0] if event_keys else ""
     independent_defect = _first_bool("independent_defect") is True
-    effective_event_key = event_key
+    effective_event_keys: tuple[str, ...] = event_keys
     if (
-        not effective_event_key
+        not effective_event_keys
         and not independent_defect
         and rule_id in _DEATH_RECORD_SINGLETON_RULES
     ):
-        effective_event_key = _DEATH_RECORD_SINGLETON_EVENT_KEY
+        effective_event_keys = (_DEATH_RECORD_SINGLETON_EVENT_KEY,)
+    effective_event_key = effective_event_keys[0] if effective_event_keys else ""
 
     return {
         "rule_id": rule_id,
@@ -188,6 +209,7 @@ def _extract_linkage_meta(item: Mapping[str, Any]) -> dict[str, Any]:
         "linked_defect_note": _first_str("linked_defect_note", "deduction_suppression_note"),
         "event_key": event_key,
         "effective_event_key": effective_event_key,
+        "effective_event_keys": effective_event_keys if effective_event_keys else ("",),
         "independent_defect": independent_defect,
         "actual_defect_key": _norm_event_token(_first_str("actual_defect_key")),
         "defect_key": _norm_event_token(_first_str("defect_key")),
@@ -259,13 +281,14 @@ def resolve_event_level_deduplication(
         rule_id = meta["rule_id"]
         if not rule_id:
             continue
-        ekey = meta["effective_event_key"]
-        slot_key = (rule_id, ekey)
-        if slot_key not in slots:
-            slots[slot_key] = dict(meta)
-        else:
-            _merge_slot_meta(slots[slot_key], meta)
-        confirmed_by_rule.setdefault(rule_id, set()).add(ekey)
+        for ekey in meta["effective_event_keys"]:
+            slot_key = (rule_id, ekey)
+            slot_meta = {**meta, "event_key": ekey if ekey != _DEATH_RECORD_SINGLETON_EVENT_KEY else "", "effective_event_key": ekey}
+            if slot_key not in slots:
+                slots[slot_key] = slot_meta
+            else:
+                _merge_slot_meta(slots[slot_key], slot_meta)
+            confirmed_by_rule.setdefault(rule_id, set()).add(ekey)
 
     if not slots:
         return {
@@ -588,18 +611,23 @@ def resolve_item_dedup_note(
     item: Mapping[str, Any],
     event_resolution: Mapping[str, Any],
 ) -> tuple[str, str]:
-    """按具体条目 (rule_id, effective_event_key) 解析 (免扣说明, 未证实事件身份说明)。"""
+    """按具体条目 (rule_id, effective_event_keys) 解析 (免扣说明, 未证实事件身份说明)。
+
+    多槽位条目（如同时包含多个会诊/措施缺陷）仅当全部槽位均被主责规则覆盖免扣时才返回免扣说明，
+    存在未覆盖独立缺陷时绝不返回整条免扣说明。
+    """
     meta = _extract_linkage_meta(item)
     rule_id = meta["rule_id"]
     if not rule_id:
         return "", ""
-    slot_key = (rule_id, meta["effective_event_key"])
+    slot_keys = [(rule_id, ek) for ek in meta["effective_event_keys"]]
     suppressed = event_resolution.get("suppressed_events") or {}
-    if slot_key in suppressed:
-        return str(suppressed[slot_key].get("suppression_note") or ""), ""
+    if slot_keys and all(sk in suppressed for sk in slot_keys):
+        return str(suppressed[slot_keys[0]].get("suppression_note") or ""), ""
     unproven = event_resolution.get("unproven_events") or {}
-    if slot_key in unproven:
-        return "", str(unproven[slot_key].get("dedup_evidence_note") or "")
+    for sk in slot_keys:
+        if sk not in suppressed and sk in unproven:
+            return "", str(unproven[sk].get("dedup_evidence_note") or "")
     return "", ""
 
 

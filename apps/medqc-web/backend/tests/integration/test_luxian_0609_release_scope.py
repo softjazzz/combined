@@ -280,11 +280,11 @@ def test_grouped_default_freezes_parent_and_children(monkeypatch, _isolated_data
     assert delivered == expected
     assert "LX0609-04-04-03" in executed
     assert executed == set(default_enabled_luxian_0609_rule_ids())
-    assert len(executed) == 48
+    assert len(executed) == 55
 
 
 @pytest.mark.parametrize(
-    "grouped,extra", [(True, []), (False, []), (True, ["LX0609-03-01-04"])]
+    "grouped,extra", [(True, []), (False, []), (True, ["LX0609-03-01-03"])]
 )
 def test_explicit_paused_family_completes_parent(
     monkeypatch, _isolated_database, grouped, extra
@@ -292,7 +292,7 @@ def test_explicit_paused_family_completes_parent(
     engine, workspace, app, pool_id, item_id = setup_chain(
         monkeypatch, _isolated_database
     )
-    selected = ["LX0609-01-01-01", "LX0609-04-03-01", "LX0609-03-01-01", *extra]
+    selected = ["LX0609-01-01-01", "LX0609-04-03-01", "LX0609-03-01-02", *extra]
     monkeypatch.setattr(
         chain.qc_sample_pools, "submit_detached_task", lambda *args, **kwargs: None
     )

@@ -178,13 +178,14 @@ def test_consultation_family_registry_is_episode_executor_and_excludes_069() -> 
     assert {item.executor_key for item in dependencies.values()} == {
         "consultation_quality"
     }
-    # 020–023 及069均因会诊来源缺失暂停。
-    assert plan.native_rule_ids_for_executor("consultation_quality") == ()
-    assert plan.not_executed_rule_ids == (
+    # 020(03-01-01) 与 023(03-01-04) 已恢复启用；021/022 及 069 仍暂停。
+    assert plan.native_rule_ids_for_executor("consultation_quality") == (
         "LX0609-03-01-01",
+        "LX0609-03-01-04",
+    )
+    assert plan.not_executed_rule_ids == (
         "LX0609-03-01-02",
         "LX0609-03-01-03",
-        "LX0609-03-01-04",
         "LX0609-04-02-07",
     )
     assert "LX0609-04-02-07" not in plan.native_rule_ids_for_executor(
@@ -200,10 +201,10 @@ def test_consultation_family_registry_is_episode_executor_and_excludes_069() -> 
 async def test_formal_unified_chain_delivers_paused_consultation_rules_without_llm(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """正式链必须在执行器之前交付020至023的暂停结果。"""
+    """正式链必须在执行器之前交付仍暂停的会诊规则（021/022）的暂停结果。"""
 
     client = RecordingClient(RuntimeError("paused rules must not call the model"))
-    selected_rule_ids = CONSULTATION_RULE_IDS
+    selected_rule_ids = ("LX0609-03-01-02", "LX0609-03-01-03")
     context, delivered = await _run_formal_chain(
         monkeypatch,
         selected_rule_ids=selected_rule_ids,

@@ -168,7 +168,7 @@ def test_discussion_date_cannot_be_filled_from_another_document():
     first["discussion_date"] = fact("missing")
     second["discussion_date"] = fact("unknown")
     final, _ = publish(DISCUSSION, rows={"presurg_discussion": [
-        {"document_id": "D1", "record_content": TEXT},
+        {"document_id": "D1", "record_content": TEXT, "record_time": ""},
         {"document_id": "D2", "record_content": TEXT, "record_time": "2026-01-01"},
     ]}, documents=[
         {"document_id": "D1", "source_type": "presurg_discussion", "items": first},

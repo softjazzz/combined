@@ -13,6 +13,8 @@ import re
 from typing import Any, Mapping, Protocol, Sequence
 from zoneinfo import ZoneInfo
 
+from app.services.document_assembly.signatures import course_physician_signatures
+
 from .course_quality.shared import clean_text, response_json_payload
 from .decision_model import DecisionDimensions, RuleDecision
 from .evidence_material import (
@@ -126,24 +128,38 @@ def _decision(
     )
 
 
+def _discussion_v2_schema(raw: Any) -> Mapping[str, Any]:
+    """安全解析术前讨论扩展字段，仅返回映射供白名单键读取。"""
+
+    value = raw
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return {}
+    return value if isinstance(value, Mapping) else {}
+
+
 def _source_text(source: str, row: Mapping[str, Any]) -> str:
     """仅拼装同一来源行的受控字段，保留字段标签以便逐项定位。"""
 
     values = [clean_text(row.get("record_content") or row.get("content"))]
     if source == "presurg_discussion":
-        values.extend(
-            f"{label}：{value}"
-            for label, field in (
-                ("主持人", "host_name"),
-                ("主持人小结", "host_summary"),
-                ("参加讨论者", "discuss_staff"),
-                ("讨论日期", "record_time"),
-            )
-            if (value := clean_text(row.get(field)))
-        )
-        # 仅白名单投影同一来源行中的业务内容，不能把整段 v2_schema（可能含
-        # 人员、患者标识等）交给模型。
-        if suggestion := _discussion_suggestion(row.get("v2_schema")):
+        schema = _discussion_v2_schema(row.get("v2_schema"))
+        # 仅白名单投影同一来源行及 v2_schema 中的受控业务键，
+        # 禁止把整段 v2_schema（可能含患者标识等隐私字段）交给模型。
+        for label, field, schema_key in (
+            ("主持人", "host_name", "host_name"),
+            ("主持人小结", "host_summary", "host_summary"),
+            ("参加讨论者", "discuss_staff", "discuss_staff"),
+            ("讨论日期", "record_time", "discussion_date"),
+        ):
+            value = clean_text(row.get(field)) or clean_text(schema.get(schema_key))
+            if value:
+                values.append(f"{label}：{value}")
+        if recorder := clean_text(schema.get("recorder_signature")):
+            values.append(f"记录者签名：{recorder}")
+        if suggestion := clean_text(schema.get("discuss_suggestion")):
             values.append(f"讨论建议：{suggestion}")
     return "\n".join(values)
 
@@ -151,13 +167,32 @@ def _source_text(source: str, row: Mapping[str, Any]) -> str:
 def _discussion_suggestion(raw: Any) -> str:
     """读取讨论扩展字段时只允许 ``discuss_suggestion`` 这一业务键。"""
 
-    value = raw
-    if isinstance(value, str):
-        try:
-            value = json.loads(value)
-        except json.JSONDecodeError:
-            return ""
-    return clean_text(value.get("discuss_suggestion")) if isinstance(value, Mapping) else ""
+    return clean_text(_discussion_v2_schema(raw).get("discuss_suggestion"))
+
+
+_DISCUSSION_STRUCTURED_COLUMNS: Mapping[
+    str, tuple[tuple[str, ...], tuple[str, ...]]
+] = {
+    "recorder_signature": (("submitter",), ("recorder_signature", "submitter")),
+    "discussion_date": (("record_time",), ("discussion_date", "record_time")),
+    "chair_summary": (("host_summary",), ("host_summary",)),
+    "participants_with_titles": (("discuss_staff",), ("discuss_staff",)),
+}
+
+
+def _discussion_structured_field_synced(
+    row: Mapping[str, Any], field: str
+) -> bool:
+    """区分医生漏填与系统未同步结构化列：仅当对应结构列存在于行模式中才可按漏填判不合规。"""
+
+    spec = _DISCUSSION_STRUCTURED_COLUMNS.get(field)
+    if spec is None:
+        return True
+    row_keys, schema_keys = spec
+    if any(key in row for key in row_keys):
+        return True
+    schema = _discussion_v2_schema(row.get("v2_schema"))
+    return any(key in schema for key in schema_keys)
 
 
 def _substantive(source: str, row: Mapping[str, Any]) -> str:
@@ -174,15 +209,18 @@ def _document_id(row: Mapping[str, Any]) -> str:
 
 
 def _has_structured_recorder_signature(row: Mapping[str, Any]) -> bool:
-    """客户确认 submitter 即术前讨论记录者的电子签名。"""
+    """客户确认 submitter 或 v2_schema.recorder_signature 即术前讨论记录者的电子签名。"""
 
-    return bool(clean_text(row.get("submitter")))
+    if clean_text(row.get("submitter")):
+        return True
+    schema = _discussion_v2_schema(row.get("v2_schema"))
+    return bool(
+        clean_text(schema.get("recorder_signature"))
+        or clean_text(schema.get("submitter"))
+    )
 
 
-def _has_structured_discussion_date(row: Mapping[str, Any]) -> bool:
-    """同一讨论记录的 record_time 已映射为讨论日期；只证明存在，不推断时限。"""
-
-    value = row.get("record_time")
+def _is_valid_structured_date(value: Any) -> bool:
     if isinstance(value, date):
         return True
     if not isinstance(value, str):
@@ -201,6 +239,15 @@ def _has_structured_discussion_date(row: Mapping[str, Any]) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _has_structured_discussion_date(row: Mapping[str, Any]) -> bool:
+    """同一讨论记录的 record_time 或 v2_schema.discussion_date 已映射为讨论日期；只证明存在，不推断时限。"""
+
+    if _is_valid_structured_date(row.get("record_time")):
+        return True
+    schema = _discussion_v2_schema(row.get("v2_schema"))
+    return _is_valid_structured_date(schema.get("discussion_date"))
 
 
 def _has_structured_field(rule_id: str, row: Mapping[str, Any], field: str) -> bool:
@@ -456,9 +503,191 @@ def _laterality_conflicts(
 
 
 # 用户口径（2026-10-11）：078“术者术前查看患者”一项，认可同一台手术、手术开始前完成的
-# 《术前主刀医师查房记录》；其余六项仍只看术前小结。查房时限由 064 单独核对，此处不卡24小时。
+# 术前主刀查房记录（含上级医师查房记录和日常病程记录中由术者本人书写/签名或明确叙述术者术前查看患者的记录）；
+# 其余六项仍只看术前小结。查房时限由 064 单独核对，此处不卡24小时。
 PREOP_SURGEON_ROUND_SOURCE = "senior_course_record"
+PREOP_SURGEON_ROUND_SOURCES = ("senior_course_record", "daily_course_record")
 _PREOP_SURGEON_ROUND_TITLE = re.compile(r"术前.{0,4}(?:主刀|术者).{0,16}查房|(?:主刀|术者).{0,16}术前.{0,4}查房")
+_PREOP_PHYSICIAN_SUFFIXES = ("副主任医师", "主任医师", "主治医师", "住院医师", "医师")
+_PREOP_MASKED_PHYSICIAN = re.compile(r"(?:某|匿名|脱敏|[*＊×])")
+_PREOP_TITLE_ROUND_MARKER = re.compile(r"(?:查房|巡诊)")
+_PREOP_TITLE_ROLE_DESC = re.compile(r"(?:术者\s*[:：]|手术由[^，,；;。]*完成)")
+_PREOP_SIGNATURE_LINE = re.compile(
+    r"(?:主刀|术者|记录者|主治|主任|副主任|住院)?(?:医师|医生)?签名\s*[:：][^\n。；;]*"
+)
+_PREOP_BARE_TITLE = re.compile(
+    r"^(?:术前)?(?:主刀|术者|上级|主任|副主任|主治|住院)?(?:医师|医生)?(?:查房|日常病程|病程)记录\s*[:：]?\s*$"
+)
+_PREOP_DATETIME_STAMP = re.compile(
+    r"\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?(?:\s*\d{1,2}:\d{2}(?::\d{2})?)?"
+)
+_PREOP_BARE_IDENTITY_SEGMENT = re.compile(
+    r"^(?:(?:主刀|术者|记录者|查房医师|管床医师|手术医师)\s*[:：]?\s*)?"
+    r"(?:(?:副主任医师|主任医师|主治医师|住院医师|医师|医生|教授|主任)\s*)?"
+    r"[\u4e00-\u9fff·]{2,4}"
+    r"(?:\s*(?:副主任医师|主任医师|主治医师|住院医师|医师|医生|教授|主任))?$"
+)
+_PREOP_PLANNED_ONLY_VISIT = re.compile(
+    r"(?:拟|计划|待|建议|请|通知|联系)(?:术者|主刀(?:医师|医生)?)?\s*(?:术前)?(?:床旁)?(?:查看|查房|看望|访视|评估)(?:患者|病人)?"
+)
+_PREOP_EXPLICIT_COMPLETED_VIEWING = re.compile(
+    r"(?:已(?:亲自|床旁)?(?:查看|查房|看望|访视)|亲自(?:床旁)?(?:查看|查房)|"
+    r"床旁(?:查看|查房)|查房(?:指示|评估|意见))"
+)
+
+
+def _normalize_preop_physician_token(value: Any) -> str:
+    text = clean_text(value)
+    if not text or _PREOP_MASKED_PHYSICIAN.search(text):
+        return ""
+    token = re.sub(r"\s+", "", text).lower()
+    for suffix in _PREOP_PHYSICIAN_SUFFIXES:
+        if token.endswith(suffix):
+            token = token[: -len(suffix)]
+            break
+    return token
+
+
+def _event_surgeon_tokens(event: SurgeryEvent) -> frozenset[str]:
+    return frozenset(
+        token
+        for field in ("surgeon", "surgeon_sign", "main_surgery_sign")
+        if (token := _normalize_preop_physician_token(event.row.get(field)))
+    )
+
+
+def _course_actor_tokens(row: Mapping[str, Any]) -> frozenset[str]:
+    return frozenset(
+        token
+        for value in (
+            row.get("author_name"),
+            row.get("author_signature"),
+            row.get("doctor_signature"),
+            *course_physician_signatures(row),
+        )
+        if (token := _normalize_preop_physician_token(value))
+    )
+
+
+def _title_round_surgeon_tokens(
+    row: Mapping[str, Any], *, candidate_tokens: frozenset[str]
+) -> frozenset[str]:
+    title = clean_text(row.get("document_title"))
+    marker = _PREOP_TITLE_ROUND_MARKER.search(title)
+    if marker is None:
+        return frozenset()
+    header = title[: marker.start()]
+    if _PREOP_TITLE_ROLE_DESC.search(header):
+        return frozenset()
+    explicit = {
+        candidate
+        for candidate in candidate_tokens
+        if re.search(
+            rf"(?:^|联合|[，,、；;（）()]){re.escape(candidate)}主刀(?:医师|医生)",
+            header,
+            flags=re.IGNORECASE,
+        )
+    }
+    identities: set[str] = set()
+    for match in re.finditer(
+        r"([^，,、；;：:（）()]+?)(?:副主任医师|主任医师|主治医师|住院医师|医师)",
+        header,
+    ):
+        identity = match.group(1).strip()
+        identity = re.sub(
+            r"^联合[\u4e00-\u9fff]{1,8}?(?:科|中心)(?=[\u4e00-\u9fff]{2,4}$)",
+            "",
+            identity,
+        )
+        identity = re.sub(r"^联合", "", identity)
+        identity = re.sub(
+            r"^(?:联合)?(?:神经疾病中心|神经外科|神经内科|心胸外科|"
+            r"普通外科|普外科|骨科|眼科|耳鼻喉科|妇产科|儿科|泌尿外科)",
+            "",
+            identity,
+        )
+        if token := _normalize_preop_physician_token(identity):
+            identities.add(token)
+    return frozenset(identities.intersection(candidate_tokens) | explicit)
+
+
+def _body_named_surgeon_viewing(
+    text: str, *, candidate_tokens: frozenset[str]
+) -> bool:
+    for token in candidate_tokens:
+        name = re.escape(token)
+        title = r"(?:副主任医师|主任医师|主治医师|住院医师|医师|主任|教授)?"
+        role = r"(?:术者|主刀(?:医师|医生)?)"
+        for match in re.finditer(
+            rf"(?:{role}[：:]?\s*{name}{title}|{name}{title}[（(]?{role}?[）)]?)"
+            rf"[^。；;\n]{{0,14}}(?:术前)?(?:床旁)?(?:查看|查房|看望|访视|评估)",
+            text,
+            flags=re.IGNORECASE,
+        ):
+            prefix = text[max(0, match.start() - 8) : match.start()]
+            if re.search(r"(?:拟|计划|待|请|建议|未)\s*$", prefix):
+                continue
+            return True
+    return False
+
+
+def _has_substantive_preop_viewing_body(text: str) -> bool:
+    cleaned = clean_text(text)
+    if not cleaned or _PLACEHOLDER.fullmatch(cleaned):
+        return False
+    without_sig = clean_text(_PREOP_SIGNATURE_LINE.sub("", cleaned))
+    if not without_sig or _PREOP_BARE_TITLE.fullmatch(without_sig):
+        return False
+    # 剥离时间戳、空标题及裸姓名/角色/职称段（如“张伟”“主刀：张伟”“张伟 主任医师”），
+    # 防止无“签名：”前缀的裸署名绕过实质查房正文校验。
+    meaningful_segments: list[str] = []
+    for segment in re.split(r"[\n。；;，,]+", without_sig):
+        stripped = clean_text(_PREOP_DATETIME_STAMP.sub("", segment))
+        if (
+            not stripped
+            or _PLACEHOLDER.fullmatch(stripped)
+            or _PREOP_BARE_TITLE.fullmatch(stripped)
+            or _PREOP_BARE_IDENTITY_SEGMENT.fullmatch(stripped)
+        ):
+            continue
+        meaningful_segments.append(stripped)
+    if not meaningful_segments:
+        return False
+    narrative = "。".join(meaningful_segments)
+    if len(re.sub(r"[\W_]+", "", narrative)) < 4:
+        return False
+    # 若出现“拟请术者术前查看”等计划/待查表述，不得仅凭常规“一般情况可/生命体征平稳”放行，
+    # 必须另有明确的已完成查房/查看行为表述（且该表述前无计划或否定词）。
+    if _PREOP_PLANNED_ONLY_VISIT.search(without_sig):
+        without_planned = clean_text(_PREOP_PLANNED_ONLY_VISIT.sub("", without_sig))
+        has_completed = any(
+            not re.search(
+                r"(?:拟|计划|待|建议|请|通知|联系|未|尚未|暂未)\s*$",
+                without_planned[max(0, match.start() - 8) : match.start()],
+            )
+            for match in _PREOP_EXPLICIT_COMPLETED_VIEWING.finditer(without_planned)
+        )
+        if not has_completed:
+            return False
+    return True
+
+
+def _preop_surgeon_round_matches_event(
+    row: Mapping[str, Any], event: SurgeryEvent
+) -> bool:
+    content = clean_text(row.get("record_content"))
+    if not _has_substantive_preop_viewing_body(content):
+        return False
+    if _PREOP_SURGEON_ROUND_TITLE.search(clean_text(row.get("document_title"))):
+        return True
+    surgeon_tokens = _event_surgeon_tokens(event)
+    if not surgeon_tokens:
+        return False
+    if surgeon_tokens.intersection(_course_actor_tokens(row)):
+        return True
+    if _title_round_surgeon_tokens(row, candidate_tokens=surgeon_tokens):
+        return True
+    return _body_named_surgeon_viewing(content, candidate_tokens=surgeon_tokens)
 
 
 def _preop_surgeon_round_events(
@@ -470,22 +699,22 @@ def _preop_surgeon_round_events(
     任一相关手术缺可靠开始时间时不作归属，保持原判定。
     """
 
-    ordered = [(event, surgery_event_begin_time(event)) for event in events]
+    ordered = sorted(
+        ((event, surgery_event_begin_time(event)) for event in events),
+        key=lambda item: item[1] or datetime.max,
+    )
     covered: set[int] = set()
     for row in round_rows:
-        if not _PREOP_SURGEON_ROUND_TITLE.search(clean_text(row.get("document_title"))):
-            continue
-        if not clean_text(row.get("record_content")):
-            continue
         done = _document_record_time({"record_time": authoritative_document_time_value(row)})
         if done is None:
             continue
         previous: datetime | None = None
-        for event, begin in sorted(ordered, key=lambda item: item[1] or datetime.max):
+        for event, begin in ordered:
             if begin is None:
                 break
             if done < begin and (previous is None or done > previous):
-                covered.add(event.event_index)
+                if _preop_surgeon_round_matches_event(row, event):
+                    covered.add(event.event_index)
                 break
             previous = begin
     return frozenset(covered)
@@ -496,10 +725,18 @@ def _field_is_present(rule_id: str, row: Mapping[str, Any], values: Mapping[str,
 
 
 def _uncertain_fields_for_document(rule_id: str, row: Mapping[str, Any], values: Mapping[str, Any]) -> set[str]:
-    return {
+    uncertain = {
         field for field in RULE_FIELDS[rule_id]
         if not _has_structured_field(rule_id, row, field) and _field_state(values[field]) == "unknown"
     }
+    if rule_id == "LX0609-04-01-05":
+        uncertain.update(
+            field for field in RULE_FIELDS[rule_id]
+            if not _has_structured_field(rule_id, row, field)
+            and _field_state(values[field]) == "missing"
+            and not _discussion_structured_field_synced(row, field)
+        )
+    return uncertain
 
 
 def _missing_fields_for_document(
@@ -507,7 +744,12 @@ def _missing_fields_for_document(
 ) -> set[str]:
     return {
         field for field in RULE_FIELDS[rule_id]
-        if not _has_structured_field(rule_id, row, field) and _field_state(values[field]) == "missing"
+        if not _has_structured_field(rule_id, row, field)
+        and _field_state(values[field]) == "missing"
+        and (
+            rule_id != "LX0609-04-01-05"
+            or _discussion_structured_field_synced(row, field)
+        )
     }
 
 
@@ -578,11 +820,7 @@ def _association_state_for_rule(
             # 079 只核对每份术前讨论记录自身的九项内容，不跨文书补字段；
             # 文书归属哪台手术不改变这些内容是否完整。
             association_state, event_index = "not_required", None
-            if any(
-                (value is None or isinstance(value, Mapping) and value.get("state") == "unknown")
-                and not _has_structured_field(rule_id, row, field)
-                for field, value in values.items()
-            ):
+            if _uncertain_fields_for_document(rule_id, row, values):
                 ambiguous_values.append(values)
             grouped.setdefault(document_index, []).append((row, values))
         else:
@@ -705,11 +943,21 @@ async def evaluate_preop_content_rules(
                 snapshot, rule_id, "data_gap", "source_unavailable", refs
             )
             continue
-        substantive = [
-            (ref, row, _substantive(source, row))
+        substantive_all = [
+            (ref, row, text)
             for ref, row in rows
-            if _substantive(source, row) and _document_id(row)
+            if (text := _substantive(source, row))
         ]
+        if any(not _document_id(row) for _ref, row, _text in substantive_all):
+            terminal[rule_id] = _decision(
+                snapshot,
+                rule_id,
+                "data_gap",
+                "required_field_missing",
+                tuple(ref for ref, _, _ in substantive_all) or refs,
+            )
+            continue
+        substantive = substantive_all
         if not substantive:
             terminal[rule_id] = _decision(
                 snapshot, rule_id, "not_applicable", "eligibility_not_met", refs
@@ -796,17 +1044,24 @@ async def evaluate_preop_content_rules(
         for ref in _observation_refs(snapshot, source_key)
     )
     preop_round_events: frozenset[int] = frozenset()
+    matched_round_sources: list[str] = []
     if "LX0609-04-01-04" in active and events:
-        try:
-            round_rows = tuple(
-                row for _ref, row in materials.document_rows(PREOP_SURGEON_ROUND_SOURCE, snapshot=snapshot)
-            )
-        except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable):
-            # 查房来源不可用只是少一条补证途径，不改变术前小结本身的判定。
-            round_rows = ()
-        preop_round_events = _preop_surgeon_round_events(events, round_rows)
-    if preop_round_events:
-        event_refs = (*event_refs, *_observation_refs(snapshot, PREOP_SURGEON_ROUND_SOURCE))
+        covered_events: set[int] = set()
+        for round_source in PREOP_SURGEON_ROUND_SOURCES:
+            try:
+                round_rows = tuple(
+                    row for _ref, row in materials.document_rows(round_source, snapshot=snapshot)
+                )
+            except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable, ValueError):
+                # 查房来源不可用只是少一条补证途径，不改变术前小结本身的判定。
+                round_rows = ()
+            source_covered = _preop_surgeon_round_events(events, round_rows)
+            if source_covered:
+                covered_events.update(source_covered)
+                matched_round_sources.append(round_source)
+        preop_round_events = frozenset(covered_events)
+    for round_source in matched_round_sources:
+        event_refs = (*event_refs, *_observation_refs(snapshot, round_source))
     decisions: list[RuleDecision] = []
     display: list[tuple[str, Mapping[str, Any]]] = []
     for rule in selected:
@@ -879,13 +1134,13 @@ async def evaluate_preop_content_rules(
                 refs,
             )
         )
-        # 079的字段unknown与手术归属无关；仅公开待确认字段，不伪造关联状态。
+        # 079的字段unknown与未同步结构列与手术归属无关；仅公开待确认字段，不伪造关联状态。
         uncertain_fields = sorted({
             field
             for _ref, row, _text in records[rule]
-            for field, value in parsed[(RULE_SOURCES[rule], _document_id(row))].items()
-            if (value is None or isinstance(value, Mapping) and value.get("state") == "unknown")
-            and not _has_structured_field(rule, row, field)
+            for field in _uncertain_fields_for_document(
+                rule, row, parsed[(RULE_SOURCES[rule], _document_id(row))]
+            )
         }) if rule == "LX0609-04-01-05" and status == "data_gap" else sorted(summary_uncertain)
         display.append(
             (

@@ -161,7 +161,8 @@ def _wrapper(
 
 @pytest.mark.asyncio
 async def test_paused_040_enabled_bypasses_all_dispatch_and_reports_zero_usage(monkeypatch):
-    await _assert_current_paused_public_entry(monkeypatch, ("LX0609-04-01-03",), settings_overrides={}, documents={})
+    # 04-01-03 已恢复启用，验证暂停规则旁路使用仍暂停的手术事件规则 LX0609-04-02-03。
+    await _assert_current_paused_public_entry(monkeypatch, ("LX0609-04-02-03",), settings_overrides={}, documents={})
 
 
 def test_orchestrated_aggregation_projects_usage_executor_key_without_forging_unattributed_result(
@@ -1653,12 +1654,15 @@ async def test_consultation_invalid_model_output_survives_prepare_binding_and_ag
     )
 
     assert executable == []
-    # 03-01-01 因上游会诊申请单来源缺失而暂停，不得进入执行决策；
-    # 测试限定开放的023调用一次固定应答客户端，非法输出按技术失败处理。
+    # 03-01-01 已恢复启用（无已执行会诊医嘱时判 trigger_absent_complete 不适用）；
+    # 03-01-04 调用一次固定应答客户端，非法输出按技术失败处理。
     assert [
         (item.rule_id, item.final_state.value, item.reason_code)
         for item in context.reduced_decisions
-    ] == [("LX0609-03-01-04", "technical_error", "model_invalid_output")]
+    ] == [
+        ("LX0609-03-01-01", "not_applicable", "trigger_absent_complete"),
+        ("LX0609-03-01-04", "technical_error", "model_invalid_output"),
+    ]
     assert len(client.prompts) == 1
     assert context.native_llm_call_count == 1
     orchestrated = luxian_execution.aggregate_luxian_0609_orchestrated_results(
@@ -1668,12 +1672,9 @@ async def test_consultation_invalid_model_output_survives_prepare_binding_and_ag
         model_name="test-model",
         evidence_payload={},
     )
-    paused, consultation_023 = orchestrated["results"]
-    assert (paused["rule_id"], paused["status"], paused["reason_code"]) == (
-        "LX0609-03-01-01", "not_executed", "policy_definition_pending",
-    )
-    assert paused["metadata"]["pending_reason_code"] == (
-        "consultation_source_document_unavailable_customer_scope"
+    consultation_020, consultation_023 = orchestrated["results"]
+    assert (consultation_020["rule_id"], consultation_020["status"], consultation_020["reason_code"]) == (
+        "LX0609-03-01-01", "not_applicable", "trigger_absent_complete",
     )
     assert (
         consultation_023["rule_id"], consultation_023["status"], consultation_023["reason_code"],
@@ -1773,13 +1774,13 @@ async def test_executor_contract_stub_projection_keeps_invalid_display_facts_tec
         model_name="test-model",
         evidence_payload=None,
     )
-    # 暂停的 03-01-01 不派发给执行器；023 的非法展示事实仍按技术失败处理。
-    assert dispatched_rule_ids == [("LX0609-03-01-04",)]
+    # 03-01-01 与 03-01-04 均已恢复启用，非法展示事实均按技术失败处理。
+    assert dispatched_rule_ids == [("LX0609-03-01-01", "LX0609-03-01-04")]
     assert [
         (item["rule_id"], item["status"], item["reason_code"])
         for item in orchestrated["results"]
     ] == [
-        ("LX0609-03-01-01", "not_executed", "policy_definition_pending"),
+        ("LX0609-03-01-01", "technical_error", "model_invalid_output"),
         ("LX0609-03-01-04", "technical_error", "model_invalid_output"),
     ]
     assert all("data_gap_details" not in item for item in orchestrated["results"])
@@ -2681,12 +2682,13 @@ async def test_public_entry_customer_package_off_keeps_full_legacy_rollback(monk
 
 @pytest.mark.asyncio
 async def test_paused_040_flag_off_does_not_restore_legacy_rules(monkeypatch):
-    await _assert_current_paused_public_entry(monkeypatch, ("LX0609-04-01-03",), settings_overrides={"LUXIAN_0609_NATIVE_MDT_040_ENABLED": False}, documents={})
+    # 04-01-03 已恢复启用，验证暂停规则关闭门控也不恢复旧规则使用仍暂停的 LX0609-04-02-03。
+    await _assert_current_paused_public_entry(monkeypatch, ("LX0609-04-02-03",), settings_overrides={"LUXIAN_0609_NATIVE_MDT_040_ENABLED": False}, documents={})
 
 
 @pytest.mark.asyncio
 async def test_restored_029_dispatch_keeps_other_paused_surgery_rules_out(monkeypatch):
-    await _assert_restored_surgery_public_entry(monkeypatch, ("LX0609-04-01-01", "LX0609-04-02-02", "LX0609-04-01-04"), settings_overrides={})
+    await _assert_restored_surgery_public_entry(monkeypatch, ("LX0609-04-01-01", "LX0609-04-02-02", "LX0609-04-02-03"), settings_overrides={})
 
 
 @pytest.mark.asyncio
@@ -2696,7 +2698,7 @@ async def test_paused_consultation_public_entry_never_dispatches_for_either_flag
 ):
     await _assert_current_paused_public_entry(
         monkeypatch,
-        ("LX0609-03-01-01", "LX0609-03-01-02", "LX0609-03-01-03", "LX0609-03-01-04"),
+        ("LX0609-03-01-02", "LX0609-03-01-03", "LX0609-04-02-07"),
         settings_overrides={"LUXIAN_0609_NATIVE_CONSULTATION_ENABLED": enabled},
         documents={},
     )

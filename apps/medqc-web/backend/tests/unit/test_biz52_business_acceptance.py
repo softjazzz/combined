@@ -556,20 +556,20 @@ def _active_52_rule_ids() -> list[str]:
 
 
 def test_biz52_formal_active_catalog_is_locked_at_52() -> None:
-    """校验 LX0609 正式启用规则基线严格锁定为 48 条（4 条死亡相关规则暂不启用，排除暂停/验收专用/排除项）。"""
+    """校验 LX0609 正式启用规则基线严格锁定为 55 条（恢复 7 条并暂停 4 条死亡规则，排除其余暂停/验收专用/排除项）。"""
     all_rules = load_luxian_0609_rules()
     delivery = list(get_luxian_0609_customer_delivery_rule_ids())
     acceptance_only = set(get_luxian_0609_acceptance_only_rule_ids())
     active_ids, paused_ids = partition_luxian_0609_rule_scope(delivery)
-    active_48 = [rid for rid in active_ids if rid not in acceptance_only]
+    active_55 = [rid for rid in active_ids if rid not in acceptance_only]
 
     assert len(all_rules) == 90
     assert len(delivery) == 85
     assert len(LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS) == 5
-    assert len(paused_ids) == 35
+    assert len(paused_ids) == 28
     assert len(acceptance_only) == 2
-    assert len(active_48) == 48
-    assert len(set(active_48)) == 48
+    assert len(active_55) == 55
+    assert len(set(active_55)) == 55
 
 
 @pytest.mark.asyncio

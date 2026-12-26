@@ -31,7 +31,7 @@ def _use_synthetic_legacy_bundle_material(monkeypatch):
 
 _CROSS_FAMILY_RULE_IDS = (
     "LX0609-12-01-01",  # 病程
-    "LX0609-03-01-04",  # 会诊（020–023全部暂停，验证场景摘要不能恢复执行）
+    "LX0609-03-01-03",  # 会诊（仍暂停规则，验证场景摘要不能恢复执行）
     "LX0609-01-01-01",  # 基础时效
     "LX0609-06-01-05",  # 检查检验
     "LX0609-06-02-02",  # 病理
@@ -40,7 +40,7 @@ _CROSS_FAMILY_RULE_IDS = (
 
 _FAMILY_REPRESENTATIVE_RULE_IDS = {
     "course": "LX0609-12-01-01",
-    "consultation": "LX0609-03-01-04",
+    "consultation": "LX0609-03-01-03",
     "basic": "LX0609-01-01-01",
     "exam_lab": "LX0609-06-01-05",
     "tumor_pathology": "LX0609-06-02-02",
@@ -414,10 +414,10 @@ async def test_typed_native_mainline_fails_closed_when_evidence_session_cannot_b
     items = list(result["evaluation_results"])
     assert {item["rule_id"] for item in items} == set(_CROSS_FAMILY_RULE_IDS)
     assert len(items) == len(_CROSS_FAMILY_RULE_IDS)
-    paused = next(item for item in items if item["rule_id"] == "LX0609-03-01-04")
+    paused = next(item for item in items if item["rule_id"] == "LX0609-03-01-03")
     assert paused["status"] == "not_executed"
     assert paused["metadata"]["reason_code"] == "policy_definition_pending"
-    executable_items = [item for item in items if item["rule_id"] != "LX0609-03-01-04"]
+    executable_items = [item for item in items if item["rule_id"] != "LX0609-03-01-03"]
     assert all(item["status"] == "technical_error" for item in executable_items)
     assert all(
         (item.get("metadata") or {}).get("reason_code")

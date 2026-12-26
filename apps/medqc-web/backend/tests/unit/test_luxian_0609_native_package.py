@@ -591,7 +591,8 @@ def test_mdt_and_extended_document_gates_are_independent(
     assert plan.compatibility_rule_ids == tuple(
         rule_id for rule_id in selected if rule_id not in pending_ids and rule_id not in current_native
     )
-    assert "LX0609-04-01-03" in plan.not_executed_rule_ids
+    assert "LX0609-04-01-03" not in plan.not_executed_rule_ids
+    assert ("LX0609-04-01-03" in plan.native_async_rule_ids) is native_mdt_enabled
 
 
 @pytest.mark.unit
@@ -647,10 +648,35 @@ def test_stage_one_consultation_flags_keep_paused_rules_out_of_all_dispatch():
         native_surgery_document_029_enabled=True,
     )
 
-    _assert_full_catalog_plan_partition(plan)
-    assert plan.compatibility_rule_ids == ()
-    assert plan.compatibility_execution_rule_ids == ()
-    assert "LX0609-03-01-04" in plan.not_executed_rule_ids
+    plan_native = build_luxian_0609_package_plan(
+        inventory=inventory,
+        selected_rule_ids=[item.rule_id for item in inventory],
+        native_sync_enabled=True,
+        native_mdt_enabled=True,
+        native_extended_document_enabled=True,
+        native_basic_timeliness_enabled=True,
+        native_consultation_enabled=True,
+        native_consultation_execution_link_enabled=True,
+        native_exam_lab_enabled=True,
+        native_transfusion_enabled=True,
+        native_tumor_pathology_enabled=True,
+        native_course_quality_enabled=True,
+        native_surgery_gate_enabled=True,
+        native_surgery_document_enabled=True,
+        native_surgery_document_029_enabled=True,
+    )
+
+    _assert_full_catalog_plan_partition(plan_native)
+    assert plan_native.compatibility_rule_ids == ()
+    assert plan_native.compatibility_execution_rule_ids == ()
+    assert {"LX0609-03-01-01", "LX0609-03-01-04"} <= set(plan_native.native_async_rule_ids)
+    assert {"LX0609-03-01-02", "LX0609-03-01-03", "LX0609-04-02-07"} <= set(
+        plan_native.not_executed_rule_ids
+    )
+    assert plan.compatibility_rule_ids == ("LX0609-03-01-01", "LX0609-03-01-04")
+    assert {"LX0609-03-01-02", "LX0609-03-01-03", "LX0609-04-02-07"} <= set(
+        plan.not_executed_rule_ids
+    )
 
 
 @pytest.mark.unit
@@ -736,10 +762,10 @@ def test_package_plan_accepts_only_customer_ids_and_keeps_legacy_ids_internal():
     assert plan.selected_rule_ids == ("LX0609-01-01-01", "LX0609-04-01-01", "LX0609-04-01-03")
     assert plan.native_sync_rule_ids == ("LX0609-01-01-01",)
     assert plan.native_async_rule_ids == ("LX0609-04-01-01",)
-    assert plan.compatibility_rule_ids == ()
-    assert plan.compatibility_execution_rule_ids == ()
-    assert plan.not_executed_rule_ids == ("LX0609-04-01-03",)
-    assert plan.bypassed_execution_rule_ids == ("SC-002", "CL-181", "SC-081", "SC-083", "CL-108")
+    assert plan.compatibility_rule_ids == ("LX0609-04-01-03",)
+    assert plan.compatibility_execution_rule_ids == ("SC-083", "CL-108")
+    assert plan.not_executed_rule_ids == ()
+    assert plan.bypassed_execution_rule_ids == ("SC-002", "CL-181", "SC-081")
     assert plan.native_executor_batches == (
         ("basic_timeliness", ("LX0609-01-01-01",)),
         ("surgery_document", ("LX0609-04-01-01",)),
@@ -786,11 +812,12 @@ def test_package_plan_keeps_pending_rules_visible_but_never_dispatches_them():
 @pytest.mark.parametrize(
     ("native_consultation_enabled", "execution_link_enabled", "expected_native", "expected_compatibility"),
     (
-        # 020–023 全部暂停，任意开关组合都不得派发。
-        (False, False, (), ()),
-        (False, True, (), ()),
-        (True, False, (), ()),
-        (True, True, (), ()),
+        # 03-01-01 / 03-01-04 已恢复启用（双开关均开进入 native，否则落入 compatibility），
+        # 03-01-02 / 03-01-03 保持暂停，任意开关组合均不得派发。
+        (False, False, (), ("LX0609-03-01-01", "LX0609-03-01-04")),
+        (False, True, (), ("LX0609-03-01-01", "LX0609-03-01-04")),
+        (True, False, (), ("LX0609-03-01-01", "LX0609-03-01-04")),
+        (True, True, ("LX0609-03-01-01", "LX0609-03-01-04"), ()),
     ),
 )
 def test_consultation_two_stage_package_dispatch(
@@ -822,13 +849,13 @@ def test_consultation_two_stage_package_dispatch(
     assert plan.compatibility_rule_ids == expected_compatibility
     if expected_native:
         assert plan.native_executor_batches == (("consultation_quality", expected_native),)
+        assert plan.compatibility_execution_rule_ids == ()
+        assert {"CL-250", "CL-248"} <= set(plan.bypassed_execution_rule_ids)
     else:
         assert plan.native_executor_batches == ()
-    assert plan.not_executed_rule_ids == (
-        "LX0609-03-01-01", "LX0609-03-01-02", "LX0609-03-01-03", "LX0609-03-01-04",
-    )
-    assert plan.compatibility_execution_rule_ids == ()
-    assert {"CL-250", "CL-248"} <= set(plan.bypassed_execution_rule_ids)
+        assert set(plan.compatibility_execution_rule_ids) == {"LX-017", "CL-250", "CL-248", "CL-071"}
+        assert {"SC-068", "SC-069"} <= set(plan.bypassed_execution_rule_ids)
+    assert plan.not_executed_rule_ids == ("LX0609-03-01-02", "LX0609-03-01-03")
 
 
 @pytest.mark.unit

@@ -239,7 +239,14 @@ def _safe_execution_facts(*, rule_id: str, raw: Mapping[str, Any]) -> dict[str, 
         "excluded_recommendations",
     }
     if rule_id == "LX0609-03-01-04":
-        allowed_internal_keys.add("unresolved_opinion_episode_count")
+        allowed_internal_keys.update(
+            {
+                "unresolved_opinion_episode_count",
+                "dedup_group_key",
+                "dedup_event_key",
+                "dedup_event_keys",
+            }
+        )
     unresolved_episodes = raw.get("unresolved_opinion_episode_count")
     if unresolved_episodes is not None and (
         type(unresolved_episodes) is not int or not 1 <= unresolved_episodes <= 100
@@ -481,6 +488,29 @@ def _safe_execution_facts(*, rule_id: str, raw: Mapping[str, Any]) -> dict[str, 
                 }
             )
         safe_facts["excluded_recommendations"] = safe_excluded_recommendations
+    if rule_id == "LX0609-03-01-04":
+        dedup_group_key = raw.get("dedup_group_key")
+        dedup_event_key = raw.get("dedup_event_key")
+        dedup_event_keys = raw.get("dedup_event_keys")
+        if dedup_group_key is not None:
+            if not isinstance(dedup_group_key, str) or not dedup_group_key.strip() or len(dedup_group_key) > 128:
+                return None
+            safe_facts["dedup_group_key"] = dedup_group_key.strip()
+        if dedup_event_key is not None:
+            if not isinstance(dedup_event_key, str) or not dedup_event_key.strip() or len(dedup_event_key) > 160:
+                return None
+            safe_facts["dedup_event_key"] = dedup_event_key.strip()
+        if dedup_event_keys is not None:
+            if (
+                not isinstance(dedup_event_keys, list)
+                or len(dedup_event_keys) > 96
+                or any(
+                    not isinstance(v, str) or not v.strip() or len(v) > 160
+                    for v in dedup_event_keys
+                )
+            ):
+                return None
+            safe_facts["dedup_event_keys"] = [v.strip() for v in dedup_event_keys]
     return safe_facts
 
 

@@ -100,22 +100,29 @@ function buildPayload(
   }
 }
 
-describe('LX0609 48-rule registry completeness', () => {
-  it('contains exact 6+12+6+24=48 unique enabled rules and excludes paused death rules, 03-01-01/03/04, and acceptance-only rules', () => {
+describe('LX0609 55-rule registry completeness', () => {
+  it('contains exact 6+12+6+31=55 unique enabled rules, includes the 7 restored rules, and excludes paused death rules, 03-01-02/03, and acceptance-only rules', () => {
     expect(GROUP_A_RULE_IDS).toHaveLength(6)
     expect(GROUP_B_RULE_IDS).toHaveLength(12)
     expect(GROUP_C_RULE_IDS).toHaveLength(6)
-    expect(GROUP_D_RULE_IDS).toHaveLength(24)
-    expect(LX0609_REMEDIATION_COPY_RULE_IDS).toHaveLength(48)
-    expect(new Set(LX0609_REMEDIATION_COPY_RULE_IDS).size).toBe(48)
+    expect(GROUP_D_RULE_IDS).toHaveLength(31)
+    expect(LX0609_REMEDIATION_COPY_RULE_IDS).toHaveLength(55)
+    expect(new Set(LX0609_REMEDIATION_COPY_RULE_IDS).size).toBe(55)
 
     expect(isRemediationCopyRule('LX0609-04-02-06')).toBe(false)
     expect(isRemediationCopyRule('LX0609-04-02-08')).toBe(false)
     expect(isRemediationCopyRule('LX0609-04-02-09')).toBe(false)
     expect(isRemediationCopyRule('LX0609-09-02-01')).toBe(false)
-    expect(isRemediationCopyRule('LX0609-03-01-01')).toBe(false)
+    expect(isRemediationCopyRule('LX0609-03-01-01')).toBe(true)
+    expect(isRemediationCopyRule('LX0609-03-01-04')).toBe(true)
+    expect(isRemediationCopyRule('LX0609-04-01-03')).toBe(true)
+    expect(isRemediationCopyRule('LX0609-04-01-04')).toBe(true)
+    expect(isRemediationCopyRule('LX0609-04-01-05')).toBe(true)
+    expect(isRemediationCopyRule('LX0609-04-05-01')).toBe(true)
+    expect(isRemediationCopyRule('LX0609-04-05-02')).toBe(true)
+    expect(isRemediationCopyRule('LX0609-03-01-02')).toBe(false)
     expect(isRemediationCopyRule('LX0609-03-01-03')).toBe(false)
-    expect(isRemediationCopyRule('LX0609-03-01-04')).toBe(false)
+    expect(isRemediationCopyRule('LX0609-04-02-07')).toBe(false)
     expect(isRemediationCopyRule('LX0609-04-01-02')).toBe(false)
     expect(isRemediationCopyRule('LX0609-04-03-01')).toBe(false)
     expect(isRemediationCopyRule('LX0609-04-04-03')).toBe(true)

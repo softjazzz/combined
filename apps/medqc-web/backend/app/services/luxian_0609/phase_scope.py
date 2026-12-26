@@ -74,8 +74,7 @@ _PENDING_DEFINITION_CUSTOMER_MESSAGES: dict[str, tuple[str, str]] = {
     "consultation_source_document_unavailable_customer_scope": (
         "系统内的会诊文书实际为请会诊执行记录，缺少可核查的会诊申请单或会诊记录单，"
         "本质控点已暂停，未生成合规或问题判定。",
-        "待院方提供会诊申请单或会诊记录单来源并完成口径验收后再启用本质控点；"
-        "LX0609-03-01-04 同样等待院方确认正式会诊意见来源及其与执行记录的关联合同。",
+        "待院方提供会诊申请单或会诊记录单来源并完成口径验收后再启用本质控点。",
     ),
 }
 

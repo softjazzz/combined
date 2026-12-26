@@ -200,14 +200,14 @@ async def test_paused_020_022_remain_not_executed_without_model(monkeypatch):
         return original(rule_id=rule_id, raw=raw)
 
     monkeypatch.setattr(consultation_projection, "safe_consultation_customer_display_facts", counted)
-    selected = (RULE_020, RULE_021, RULE_022)
+    selected = (RULE_021, RULE_022)
     client = RecordingClient(RuntimeError("paused rules must not call the model"))
     context, delivered = await _run_formal_chain(
         monkeypatch, selected_rule_ids=selected,
         session=_session(selected_rule_ids=selected), client=client,
     )
-    assert [(item["rule_id"], item["status"]) for item in delivered["results"][:3]] == [
-        (RULE_020, "not_executed"), (RULE_021, "not_executed"), (RULE_022, "not_executed"),
+    assert [(item["rule_id"], item["status"]) for item in delivered["results"][:2]] == [
+        (RULE_021, "not_executed"), (RULE_022, "not_executed"),
     ]
     assert context.native_llm_call_count == 0 and client.prompts == [] and calls == []
 
@@ -282,8 +282,8 @@ async def test_023_fixed_native_binding_aggregate_keeps_decision_evidence_and_us
     })
     client = _SequentialClient(
         _payload(episodes=[_episode("consultation_record-1", ["consultation_record-1"])]),
-        _execution({"episode_ref": "consultation_record-1", "execution_state": "linked_specific",
-                    "execution_refs": ["daily_course_record-1"], "confidence": "high"}),
+        {"schema_version": "lx0609-consultation-measure-check-v5", "measures": [], "generic": []},
+        {"schema_version": "lx0609-consultation-measure-check-v5", "measures": [], "generic": []},
     )
     native = await episode.execute_luxian_0609_native_consultation_episode_rules(
         rule_ids=(RULE_023,), decision_rule_ids=(RULE_023,),
@@ -301,9 +301,9 @@ async def test_023_fixed_native_binding_aggregate_keeps_decision_evidence_and_us
         audit_context={"evidence_snapshot": session.snapshot, "evidence_materials": session.materials},
     )[0]
     assert projection_calls == [RULE_023]
-    # 用户口径（2026-10-20）：023 只认会诊当日医嘱，仅有病程落实判不合规；无医嘱候选时
-    # 二阶段不调用模型，确定性落为未执行。
-    assert native.llm_call_count == 1 and native.total_tokens == 16
+    # 023 恢复口径：无医嘱候选时仍通过后续病程逐项核查是否存在合理不采纳理由，
+    # 确认既无医嘱落实又无不采纳理由后判不合规，并完整保留调用次数与用量。
+    assert native.llm_call_count == 3 and native.total_tokens == 48
     assert (reduced[0].final_state.value, reduced[0].reason_code) == ("non_compliant", "requirement_violated")
     assert (canonical["status"], canonical["reason_code"]) == ("non_compliant", "requirement_violated")
     assert canonical["customer_display_facts"] == consultation_projection.safe_consultation_customer_display_facts(

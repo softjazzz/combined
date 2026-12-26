@@ -52,7 +52,7 @@ class _EventClient:
                 for item in body["recommendations"]
             ]}
             if len(self.prompts) - 1 == self.invalid_batch:
-                payload["executions"][0]["trace_refs"] = ["outside-batch"]
+                payload["executions"][0]["structured_action_refs"] = ["outside-batch"]
         return {"content": payload if isinstance(payload, str) else json.dumps(payload),
                 "usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}}
 
@@ -71,16 +71,27 @@ def _event_session(*, oversize=False):
              "source_quote": quote, "normalized_action": quote, "opinion_ref": ref}
             for number, quote in enumerate(quotes, 1)
         ]))
-    courses = [{"document_id": f"synthetic-course-{index}",
-                "record_time": "2026-07-02 10:00:00", "document_title": "日常病程记录",
-                "record_content": "合成病程内容。" * (10000 if oversize else 170)}
-               for index in range(1 if oversize else 45)]
+    if oversize:
+        return _window_session(rows_by_source={
+            "consultation_record": opinions,
+            "inpat_nondrug_order": [{
+                "order_id": "synthetic-order-oversize",
+                "prescribed_datetime": "2026-07-02 08:00:00",
+                "order_type": "检验",
+                "order_name": "合成非药品医嘱内容。" * 10000,
+            }],
+        }), _payload(episodes=events)
+    reports = [{"document_id": f"synthetic-exam-{index}",
+                "report_time": "2026-07-02 08:00:00",
+                "exam_name": f"合成检查{index}",
+                "exam_conclusion": "合成检查报告内容。" * 130}
+               for index in range(45)]
     return _window_session(rows_by_source={"consultation_record": opinions,
-                                          "daily_course_record": courses}), _payload(episodes=events)
+                                          "exam_item_report": reports}), _payload(episodes=events)
 
 
 class _Result:
-    """只取 023 结果；020 同批选入以保留病程候选（023 单独运行时二阶段只投医嘱）。"""
+    """只取 023 结果，验证 023 二阶段结构化医嘱候选按事件分批与整批原子校验。"""
 
     def __init__(self, raw):
         self._raw = raw
@@ -92,7 +103,7 @@ class _Result:
 
 async def _run(session, client, tmp_path):
     return _Result(await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"), institute_id="I", patient_id="P", visit_id="V",
+        rule_ids=("LX0609-03-01-04",), institute_id="I", patient_id="P", visit_id="V",
         source_schema=None, llm_client=client, evidence_snapshot=session.snapshot,
         evidence_materials=session.materials, opinion_freeze_dir=tmp_path,
     ))

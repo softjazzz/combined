@@ -2646,6 +2646,138 @@ def is_effective_consultation_order(row: Mapping[str, Any]) -> bool:
     return True
 
 
+_EXECUTED_CONSULTATION_ORDER_STATUSES = frozenset({
+    "执行",
+    "已执行",
+    "执行中",
+    "完成",
+    "已完成",
+    "停止",
+    "已停止",
+    "executed",
+    "completed",
+    "done",
+    "performed",
+    "stopped",
+})
+_UNEXECUTED_CONSULTATION_ORDER_STATUSES = frozenset({
+    "未执行",
+    "待执行",
+    "未开始",
+    "待审核",
+    "未审核",
+    "新开",
+    "拟开",
+    "暂存",
+    "草稿",
+    "核实",
+    "已核实",
+    "审核",
+    "已审核",
+    "unexecuted",
+    "not_executed",
+    "pending",
+    "new",
+    "draft",
+    "verified",
+    "ordered",
+})
+_NON_TARGET_CONSULTATION_ORDER_RE = re.compile(
+    r"(?:术前)?(?:麻醉|麻醉科)(?:评估|风险评估)|术前(?:多学科|MDT|风险)评估|(?:术前)?(?:多学科讨论|MDT讨论)"
+)
+
+
+_CONSULTATION_CONTEXT_PREFIX_RE = re.compile(r"(?:按|遵|尊|根据)?会诊(?:意见|建议|结果|后)")
+
+
+def _has_consultation_request_order_cue(row: Mapping[str, Any]) -> bool:
+    order_type = str(row.get("order_type") or "").strip()
+    if order_type and _CONSULTATION_ORDER_TERM_RE.search(order_type):
+        return True
+    text = " ".join(
+        str(row.get(field) or "").strip()
+        for field in ("order_name", "record_content")
+    ).strip()
+    if not text:
+        return False
+    cleaned = _CONSULTATION_CONTEXT_PREFIX_RE.sub("", text)
+    return bool(_CONSULTATION_ORDER_TERM_RE.search(cleaned))
+
+
+def is_any_consultation_order_row(row: Mapping[str, Any]) -> bool:
+    """识别非药品医嘱中的请会诊医嘱（含院内会诊、急会诊、请××科会诊等），禁止将其误作建议落实证据。
+
+    排除仅以“会诊后…”“按会诊意见…”为前缀的实际治疗/转科医嘱（如“会诊后转入康复治疗”）。
+    """
+    if not isinstance(row, Mapping):
+        return False
+    return _has_consultation_request_order_cue(row)
+
+
+def classify_consultation_order_execution_state(row: Mapping[str, Any]) -> str:
+    """为 LX0609-03-01-01 精确判定会诊医嘱执行状态。
+
+    返回值：
+    - ``not_consultation``：非会诊医嘱或明确非目标事件（如术前麻醉评估/MDT 讨论）；
+    - ``cancelled``：已撤销/作废/取消/失效的会诊医嘱；
+    - ``unexecuted``：明确未执行/待执行/新开/仅核实且无执行时间的会诊医嘱；
+    - ``executed``：明确已执行（具备执行时间或明确已执行状态且无状态冲突）的有效会诊医嘱；
+    - ``unresolved``：会诊医嘱既未取消也缺少可靠执行状态或存在字段冲突（宁保守不误判违规）。
+    """
+    if not isinstance(row, Mapping):
+        return "not_consultation"
+    if not _has_consultation_request_order_cue(row):
+        return "not_consultation"
+    text = " ".join(
+        str(row.get(field) or "").strip()
+        for field in ("order_name", "order_type", "record_content")
+    ).strip()
+    if _NON_TARGET_CONSULTATION_ORDER_RE.search(text):
+        return "not_consultation"
+    from .positive_evidence_admission import document_validity_issue
+
+    if (
+        _is_explicitly_cancelled_order(row)
+        or _CONSULTATION_ORDER_NEGATED_RE.search(text)
+        or document_validity_issue(row)
+        or any(
+            str(row.get(field) or "").strip()
+            for field in ("canceled_datetime", "cancel_datetime", "cancel_time", "revoke_time")
+        )
+    ):
+        return "cancelled"
+
+    carried_dt = any(
+        str(row.get(field) or "").strip()
+        for field in ("carried_datetime", "executed_datetime", "execute_time")
+    )
+    status_tokens = [
+        str(row.get(field) or "").strip().lower()
+        for field in _ORDER_STATUS_CONFLICT_FIELDS
+        if str(row.get(field) or "").strip()
+    ]
+    if any(token in _EXPLICIT_CANCELLED_ORDER_STATUSES for token in status_tokens):
+        return "cancelled"
+
+    has_executed_status = any(token in _EXECUTED_CONSULTATION_ORDER_STATUSES for token in status_tokens)
+    has_unexecuted_status = any(token in _UNEXECUTED_CONSULTATION_ORDER_STATUSES for token in status_tokens)
+    # 执行状态子字段（execute_status/perform_status）明确标“未执行”但 order_status 标“已执行”属冲突
+    if has_executed_status and has_unexecuted_status:
+        return "unresolved"
+    if carried_dt and has_unexecuted_status:
+        return "unresolved"
+    if carried_dt or has_executed_status:
+        return "executed"
+    if has_unexecuted_status:
+        return "unexecuted"
+    return "unresolved"
+
+
+def is_executed_consultation_order(row: Mapping[str, Any]) -> bool:
+    """是否为已执行的有效普通会诊医嘱（严格排除作废/撤销/取消/未执行/状态未决）。"""
+    return classify_consultation_order_execution_state(row) == "executed"
+
+
 def has_course_consultation_clue(documents: Sequence[Mapping[str, Any]]) -> bool:
     """检查日常病程/上级查房正文中是否存在会诊线索。"""
     for doc in documents:

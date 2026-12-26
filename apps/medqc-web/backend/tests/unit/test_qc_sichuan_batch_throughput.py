@@ -2597,7 +2597,7 @@ async def test_create_workspace_batch_job_full_luxian_set_uses_current_customer_
     customer_rule_ids = _customer_ids()
     active, paused = partition_luxian_0609_rule_scope(customer_rule_ids)
     executable_rule_ids, pending_rule_ids = list(active), list(paused)
-    assert (len(customer_rule_ids), len(active), len(paused)) == (83, 48, 35)
+    assert (len(customer_rule_ids), len(active), len(paused)) == (83, 55, 28)
 
     monkeypatch.setattr(qc_sichuan, "_sichuan_workspace_service", lambda: workspace)
     monkeypatch.setattr(
@@ -2646,8 +2646,8 @@ async def test_create_workspace_batch_job_full_luxian_set_uses_current_customer_
     assert filters["pending_customer_rule_ids"] == pending_rule_ids
     assert filters["idempotency_payload"]["customer_rule_ids"] == sorted(customer_rule_ids)
     assert filters["customer_rule_count"] == 83
-    assert filters["execution_rule_count"] == 48
-    assert filters["pending_rule_count"] == 35
+    assert filters["execution_rule_count"] == 55
+    assert filters["pending_rule_count"] == 28
     assert {"LX0609-08-01-01", "LX0609-08-02-01", "LX0609-10-01-01"}.issubset(
         filters["active_customer_rule_ids"]
     )
@@ -2764,7 +2764,7 @@ async def test_full_luxian_batch_worker_uses_unified_customer_package_entry(
     workspace = _WorkspaceStub()
     from app.services.luxian_0609.phase_scope import partition_luxian_0609_rule_scope
     customer_rule_ids = list(partition_luxian_0609_rule_scope(_customer_ids())[0])
-    assert len(customer_rule_ids) == 48
+    assert len(customer_rule_ids) == 55
     workspace.job["filters"] = {
         "rule_ids": customer_rule_ids,
         "selected_rule_ids": customer_rule_ids,
@@ -4271,7 +4271,7 @@ async def test_old_luxian_job_delivers_frozen_paused_rule_after_catalog_enables_
 
     active_rule = get_luxian_0609_rule("LX0609-12-01-01")
     paused_ids = [
-        "LX0609-03-01-01", "LX0609-03-01-02", "LX0609-03-01-03",
+        "LX0609-04-02-07", "LX0609-03-01-02", "LX0609-03-01-03",
         "LX0609-04-02-04", "LX0609-04-04-01", "LX0609-04-04-02",
         "LX0609-07-04-02", "LX0609-05-03-01",
     ]
@@ -4355,7 +4355,7 @@ async def test_legacy_luxian_job_without_frozen_reason_fails_closed_for_enabled_
 
     active_rule = get_luxian_0609_rule("LX0609-12-01-01")
     paused_ids = [
-        "LX0609-03-01-01", "LX0609-03-01-02", "LX0609-03-01-03",
+        "LX0609-04-02-07", "LX0609-03-01-02", "LX0609-03-01-03",
         "LX0609-04-02-04", "LX0609-04-04-01", "LX0609-04-04-02",
         "LX0609-07-04-02", "LX0609-05-03-01",
     ]
@@ -4414,7 +4414,7 @@ async def test_legacy_luxian_job_without_frozen_reason_fails_closed_for_enabled_
     assert fallback_item["metadata"]["pending_reason_code"] == FROZEN_PENDING_REASON_MISSING_CODE
     assert fallback_item["metadata"]["frozen_pending_reason_missing"] is True
     # 其余仍在目录中暂停的规则仍沿用目录原因码，不受影响。
-    still_paused = by_rule["LX0609-03-01-01"]
+    still_paused = by_rule["LX0609-03-01-02"]
     assert still_paused["status"] == "not_executed"
     assert (
         still_paused["metadata"]["pending_reason_code"]
@@ -4439,7 +4439,7 @@ async def test_new_luxian_job_after_catalog_upgrade_executes_newly_enabled_rule(
 
     active_rule = get_luxian_0609_rule("LX0609-12-01-01")
     candidate_ids = [
-        "LX0609-03-01-01", "LX0609-03-01-02", "LX0609-03-01-03",
+        "LX0609-04-02-07", "LX0609-03-01-02", "LX0609-03-01-03",
         "LX0609-04-02-04", "LX0609-04-04-01", "LX0609-04-04-02",
         "LX0609-07-04-02", "LX0609-05-03-01",
     ]

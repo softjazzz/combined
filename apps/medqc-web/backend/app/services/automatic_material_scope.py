@@ -393,6 +393,12 @@ def _material_source_reason(decision, observed, gap, observations, materials, so
             return None
         target_keys = _table_scope_keys(source_keys)
         if decision.reason_code == "required_document_missing":
+            if (
+                decision.rule_id == "LX0609-03-01-01"
+                and decision.fact_refs
+                and source_coverage_proven(materials, "consultation_record")
+            ):
+                return None
             # 仅要求缺失的目标表具备真实覆盖证明（已有行的锚点表如 inpat_registration 不必证明空表缺失）。
             empty_targets = tuple(
                 item.source_key
@@ -469,6 +475,30 @@ def _material_source_reason(decision, observed, gap, observations, materials, so
                     required_keys = ("surgery_record", "daily_course_record")
                 if pathology_sampling_candidates_read(materials, required_keys):
                     return None
+            if (
+                decision.rule_id == "LX0609-03-01-01"
+                and decision.reason_code in {"required_document_missing", "requirement_violated"}
+                and decision.fact_refs
+            ):
+                # 03-01-01 在已有绑定会诊医嘱事实时，只要请会诊执行记录来源覆盖已证明即可判不合规。
+                if source_coverage_proven(materials, "consultation_record"):
+                    return None
+                return _UNPROVEN
+            if (
+                decision.rule_id == "LX0609-03-01-04"
+                and decision.reason_code == "requirement_violated"
+                and decision.fact_refs
+            ):
+                # 03-01-04 在确认具体建议无执行证据时，需药品/非药品医嘱及日常/上级病程覆盖均已证明。
+                if source_coverage_proven(
+                    materials,
+                    "inpat_drug_order",
+                    "inpat_nondrug_order",
+                    "daily_course_record",
+                    "senior_course_record",
+                ):
+                    return None
+                return _UNPROVEN
             if (
                 decision.rule_id == "LX0609-03-01-05"
                 and decision.reason_code == "requirement_violated"
@@ -627,7 +657,25 @@ def _guard_not_applicable_decision(decision, *, snapshot, materials, source_keys
             source_coverage_proven,
         )
         if decision.reason_code == "trigger_absent_complete":
-            if decision.rule_id == "LX0609-03-01-05":
+            if decision.rule_id == "LX0609-03-01-01":
+                if source_coverage_proven(materials, "inpat_nondrug_order"):
+                    from .luxian_0609.consultation_disposition_record import (
+                        classify_consultation_order_execution_state,
+                    )
+                    from .luxian_0609.evidence_material import (
+                        EvidenceMaterialTruncated,
+                        EvidenceMaterialUnavailable,
+                    )
+                    try:
+                        nondrug_rows = materials.rows("inpat_nondrug_order") if materials is not None else ()
+                    except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable):
+                        nondrug_rows = None
+                    if nondrug_rows is not None and not any(
+                        classify_consultation_order_execution_state(row) in {"executed", "unresolved"}
+                        for row in nondrug_rows
+                    ):
+                        return decision
+            if decision.rule_id in {"LX0609-03-01-04", "LX0609-03-01-05"}:
                 if (
                     bool(set(decision.fact_refs) & set(snapshot.document_refs))
                     and source_coverage_proven(materials, "consultation_record")
@@ -665,7 +713,7 @@ def _guard_not_applicable_decision(decision, *, snapshot, materials, source_keys
         ):
             return decision
         if (
-            decision.rule_id == "LX0609-03-01-05"
+            decision.rule_id in {"LX0609-03-01-04", "LX0609-03-01-05"}
             and decision.reason_code == "trigger_absent_complete"
         ):
             try:

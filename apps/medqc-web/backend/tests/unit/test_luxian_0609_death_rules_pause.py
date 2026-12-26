@@ -81,11 +81,11 @@ def _default_delivery_scope() -> tuple[tuple[str, ...], tuple[str, ...], tuple[s
     return default_delivery, active, paused
 
 
-def test_counts_are_48_active_35_paused_83_total_across_catalog_and_rule_sets() -> None:
+def test_counts_are_55_active_28_paused_83_total_across_catalog_and_rule_sets() -> None:
     default_delivery, active, paused = _default_delivery_scope()
     assert len(default_delivery) == 83
-    assert len(active) == 48
-    assert len(paused) == 35
+    assert len(active) == 55
+    assert len(paused) == 28
     assert set(active).isdisjoint(paused)
     assert set(active) | set(paused) == set(default_delivery)
 
@@ -97,14 +97,14 @@ def test_counts_are_48_active_35_paused_83_total_across_catalog_and_rule_sets() 
 
     assert default_enabled_luxian_0609_rule_ids() == frozenset(active)
     exec_all, withheld_all = get_luxian_0609_customer_execution_scope()
-    assert len(exec_all) == 50  # 48 default + 2 acceptance_only
-    assert len(withheld_all) == 35
+    assert len(exec_all) == 57  # 55 default + 2 acceptance_only
+    assert len(withheld_all) == 28
     assert set(PAUSED_DEATH_RULE_IDS).issubset(withheld_all)
 
     rule_set_payload = get_sichuan_rule_set("luxian_0609_qc_v1").to_dict()
     assert rule_set_payload["customer_rule_count"] == 85
-    assert rule_set_payload["execution_rule_count"] == 50
-    assert rule_set_payload["withheld_rule_count"] == 35
+    assert rule_set_payload["execution_rule_count"] == 57
+    assert rule_set_payload["withheld_rule_count"] == 28
     assert set(PAUSED_DEATH_RULE_IDS).issubset(rule_set_payload["withheld_rule_ids"])
     assert set(PAUSED_DEATH_RULE_IDS).isdisjoint(rule_set_payload["execution_rule_ids"])
 
@@ -121,10 +121,10 @@ def test_counts_are_48_active_35_paused_83_total_across_catalog_and_rule_sets() 
         assert item["engine_judgment"]["withheld"] is True
 
 
-def test_remediation_copy_and_frontend_counts_stay_aligned_at_48() -> None:
+def test_remediation_copy_and_frontend_counts_stay_aligned_at_55() -> None:
     validate_remediation_copy_registry_against_rule_master()
-    assert len(ALL_REMEDIATION_COPY_SPECS) == 48
-    assert len(REMEDIATION_COPY_RULE_IDS) == 48
+    assert len(ALL_REMEDIATION_COPY_SPECS) == 55
+    assert len(REMEDIATION_COPY_RULE_IDS) == 55
     assert REMEDIATION_COPY_RULE_IDS.isdisjoint(PAUSED_DEATH_RULE_IDS)
 
     for rule_id in PAUSED_DEATH_RULE_IDS:
@@ -136,7 +136,7 @@ def test_remediation_copy_and_frontend_counts_stay_aligned_at_48() -> None:
 
     frontend_root = Path(__file__).resolve().parents[3] / "src" / "views" / "workstation-v4" / "components" / "qc"
     toggle_text = (frontend_root / "QcRemediationCopyToggle.vue").read_text(encoding="utf-8")
-    assert "48 条启用规则" in toggle_text
+    assert "55 条启用规则" in toggle_text
     assert "52 条启用规则" not in toggle_text
 
     model_text = (frontend_root / "remediationCopyModel.ts").read_text(encoding="utf-8")
@@ -150,14 +150,14 @@ def test_remediation_copy_and_frontend_counts_stay_aligned_at_48() -> None:
         for block in group_blocks
         for rid in re.findall(r"'(LX0609-\d{2}-\d{2}-\d{2})'", block)
     )
-    assert len(frontend_active_ids) == 48
+    assert len(frontend_active_ids) == 55
     assert frontend_active_ids == REMEDIATION_COPY_RULE_IDS
 
 
 def test_death_rules_emit_not_executed_with_zero_llm_and_zero_material_reads(monkeypatch) -> None:
     default_delivery, active, paused = _default_delivery_scope()
 
-    # Package planner: full 83-rule default scope -> 48 executable, 35 not_executed
+    # Package planner: full 83-rule default scope -> 55 executable, 28 not_executed
     full_plan = build_luxian_0609_package_plan(
         inventory=load_luxian_0609_dependency_inventory(),
         selected_rule_ids=default_delivery,
@@ -175,8 +175,8 @@ def test_death_rules_emit_not_executed_with_zero_llm_and_zero_material_reads(mon
         native_surgery_document_enabled=True,
         native_surgery_document_029_enabled=True,
     )
-    assert len(full_plan.executable_rule_ids) == 48
-    assert len(full_plan.not_executed_rule_ids) == 35
+    assert len(full_plan.executable_rule_ids) == 55
+    assert len(full_plan.not_executed_rule_ids) == 28
     assert set(PAUSED_DEATH_RULE_IDS).issubset(full_plan.not_executed_rule_ids)
     assert set(PAUSED_DEATH_RULE_IDS).isdisjoint(full_plan.executable_rule_ids)
     planned_batch_rules = {
@@ -319,9 +319,9 @@ def test_death_rules_do_not_enter_scoring_or_effective_execution_statistics() ->
     assert scored["grade"] == "甲级"
     assert scored["veto_hit"] is False
     assert scored["deductions"] == []
-    assert scored["formal_included_count"] == 48
-    assert scored["evaluable_denominator"] == 48
-    assert scored["evaluable_numerator"] == 48
+    assert scored["formal_included_count"] == 55
+    assert scored["evaluable_denominator"] == 55
+    assert scored["evaluable_numerator"] == 55
     assert scored["evaluable_coverage"] == 1.0
     assert scored["not_executed_count"] == 0
     assert scored["unevaluated_critical_rule_ids"] == []
@@ -333,9 +333,9 @@ def test_death_rules_do_not_enter_scoring_or_effective_execution_statistics() ->
         filters={"rule_ids": list(active), "paused_customer_rule_ids": list(paused)},
     )
     assert counts == {
-        "execution_rule_count": 48,
-        "executable_result_count": 48,
-        "paused_placeholder_count": 35,
+        "execution_rule_count": 55,
+        "executable_result_count": 55,
+        "paused_placeholder_count": 28,
     }
 
 
@@ -377,24 +377,24 @@ def test_death_rules_remain_reversible_and_historical_results_stay_intact() -> N
             assert projected["conclusion"] == "历史任务冻结死亡规则结论"
             assert projected["suggestion"] == "历史任务冻结死亡规则建议"
 
-    # 3. Historical frozen task scope (old 52 active / 31 paused) is never rewritten by current 48/35 catalog
-    default_delivery, active_48, paused_35 = _default_delivery_scope()
-    old_active_52 = [*active_48, *PAUSED_DEATH_RULE_IDS]
-    old_paused_31 = [rid for rid in paused_35 if rid not in PAUSED_DEATH_RULE_IDS]
-    assert len(old_active_52) == 52
-    assert len(old_paused_31) == 31
+    # 3. Historical frozen task scope (old 59 active / 24 paused) is never rewritten by current 55/28 catalog
+    default_delivery, active_55, paused_28 = _default_delivery_scope()
+    old_active_59 = [*active_55, *PAUSED_DEATH_RULE_IDS]
+    old_paused_24 = [rid for rid in paused_28 if rid not in PAUSED_DEATH_RULE_IDS]
+    assert len(old_active_59) == 59
+    assert len(old_paused_24) == 24
     old_filters = {
-        "rule_ids": old_active_52,
-        "paused_customer_rule_ids": old_paused_31,
+        "rule_ids": old_active_59,
+        "paused_customer_rule_ids": old_paused_24,
     }
     assert set(frozen_luxian_0609_delivery_scope(old_filters)) == set(default_delivery)
     old_items = [
-        {"rule_id": rid, "status": "compliant"} for rid in old_active_52
+        {"rule_id": rid, "status": "compliant"} for rid in old_active_59
     ] + [
-        {"rule_id": rid, "status": "not_executed"} for rid in old_paused_31
+        {"rule_id": rid, "status": "not_executed"} for rid in old_paused_24
     ]
     assert saved_record_counts(old_items, scope=default_delivery, filters=old_filters) == {
-        "execution_rule_count": 52,
-        "executable_result_count": 52,
-        "paused_placeholder_count": 31,
+        "execution_rule_count": 59,
+        "executable_result_count": 59,
+        "paused_placeholder_count": 24,
     }

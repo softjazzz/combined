@@ -1852,12 +1852,11 @@ def test_020_non_compliant_delivery_explains_missing_recommendation_and_locates_
         "共核对2次已完成会诊的2条建议：1条已找到明确执行记录，"
         "1条未找到对应执行记录。未闭环：第2次会诊的检查类建议。"
     )
-    # 020 因会诊记录单来源缺失暂停，不再附带四段式结构化整改模板；
-    # 静态整改动作仍保留，供规则重新启用后直接复用。
-    assert "修改对象：" not in result["suggestion"]
+    # 020 已恢复启用，正式交付四段式结构化整改模板（按已执行会诊医嘱逐次核对请会诊执行记录）。
+    assert "修改对象：已执行会诊医嘱对应的请会诊执行记录" in result["suggestion"]
     assert (
-        "请针对结果列出的未闭环建议，在后续病程中补记具体执行措施、"
-        "执行结果或未执行原因。"
+        "请逐次核对已执行的有效会诊医嘱与请会诊执行记录的对应关系，"
+        "补齐缺失的请会诊执行记录，不得借用同次住院其他会诊记录。"
     ) in result["suggestion"]
     assert "customer_evidence" not in result
     assert result["customer_display_facts"]["recommendation_results"] == facts[

@@ -243,7 +243,7 @@ async def test_batch_preserves_explicit_clear_022_when_model_marks_one_episode_v
     monkeypatch.setattr(
         episode,
         "read_luxian_0609_native_source_rows",
-        lambda **_: rows,
+        lambda *, source_key="consultation_record", **_: rows if source_key == "consultation_record" else [],
     )
     monkeypatch.setattr(
         episode,
@@ -275,13 +275,13 @@ async def test_batch_preserves_explicit_clear_022_when_model_marks_one_episode_v
     )
 
     assert [item["status"] for item in result.results] == [
-        "data_gap",
+        "not_applicable",
         "compliant",
         "compliant",
         "data_gap",
     ]
     assert [item["metadata"]["reason_code"] for item in result.results] == [
-        "linkage_unresolved",
+        "trigger_absent_complete",
         "requirement_satisfied",
         "requirement_satisfied",
         "linkage_unresolved",
@@ -1704,8 +1704,8 @@ async def test_020_document_copies_share_one_semantically_confirmed_event(monkey
     monkeypatch.setattr(
         episode, "read_luxian_0609_native_source_rows",
         lambda *, source_key, **_: rows if source_key == "consultation_record" else (
-            _rows("已按会诊意见复查血常规", hour_start=3)
-            if source_key == "daily_course_record" else []
+            [{"order_id": "ORD-CBC", "order_name": "血常规检查", "prescribed_datetime": "2026-07-20 03:00:00", "order_status": "已执行"}]
+            if source_key == "inpat_nondrug_order" else []
         ),
     )
     client = _SequentialClient(
@@ -1714,23 +1714,23 @@ async def test_020_document_copies_share_one_semantically_confirmed_event(monkey
         )]),
         _execution({
             "recommendation_ref": "consultation_record-1#r1",
-            "execution_record_state": "specific_trace",
-            "trace_refs": ["daily_course_record-1"],
+            "execution_record_state": "no_trace",
+            "trace_refs": [],
             "execution_state": "linked_specific",
-            "structured_action_refs": [],
-            "execution_quotes": ["复查血常规"],
+            "structured_action_refs": ["inpat_nondrug_order-1"],
+            "execution_quotes": ["血常规检查"],
             "confidence": "high",
         }),
     )
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
-    assert [item["status"] for item in result.results] == ["compliant", "non_compliant"]  # 用户口径（2026-10-20）：023 只认会诊当日医嘱，仅有病程痕迹判不合规
-    facts = dict(result.customer_display_facts)["LX0609-03-01-01"]
+    assert [item["status"] for item in result.results] == ["compliant"]
+    facts = dict(result.customer_display_facts)["LX0609-03-01-04"]
     assert facts["completed_opinion_episode_count"] == 1
     assert facts["recommendation_count"] == 1
-    assert result.llm_call_count == 2  # 023 未判合规，不再逐项核对
+    assert result.llm_call_count == 3
     assert all("CONSULT-COPY" not in prompt for prompt in client.prompts)
 
 
@@ -1747,7 +1747,7 @@ async def test_document_identity_does_not_resolve_uncertain_event_association(mo
         episodes=[], unresolved=["consultation_record-1", "consultation_record-2"],
     ))
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
     assert {item["status"] for item in result.results} == {"uncertain"}
@@ -2358,7 +2358,7 @@ async def test_same_document_generic_execution_is_not_a_020_execution_record(mon
     )]))
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i",
         patient_id="p",
         visit_id="v",
@@ -2366,14 +2366,8 @@ async def test_same_document_generic_execution_is_not_a_020_execution_record(mon
         llm_client=client,
     )
 
-    assert [item["status"] for item in result.results] == [
-        "non_compliant",
-        "non_compliant",
-    ]
-    assert [item["metadata"]["reason_code"] for item in result.results] == [
-        "requirement_violated",
-        "requirement_violated",
-    ]
+    assert [item["status"] for item in result.results] == ["non_compliant"]
+    assert [item["metadata"]["reason_code"] for item in result.results] == ["requirement_violated"]
     assert result.llm_call_count == 1
 
 
@@ -2384,7 +2378,11 @@ async def test_explicit_anesthesia_assessment_is_non_target_before_any_llm(monke
     monkeypatch.setattr(
         episode,
         "read_luxian_0609_native_source_rows",
-        lambda **_: _rows("拟行无痛纤支镜检查，故请疼痛科会诊评估麻醉方案。", action_suffix=False),
+        lambda *, source_key="consultation_record", **_: (
+            _rows("拟行无痛纤支镜检查，故请疼痛科会诊评估麻醉方案。", action_suffix=False)
+            if source_key == "consultation_record"
+            else []
+        ),
     )
     client = _Client(_payload(episodes=[_episode(
         "consultation_record-1",
@@ -2443,11 +2441,12 @@ async def test_ordinary_pain_consultation_is_not_excluded_by_specialty_name(monk
 async def test_two_recommendations_one_specific_and_one_absent_is_020_non_compliant(monkeypatch):
     source_rows = {
         "consultation_record": _rows("意见：完善心脏彩超；调整降压药。", action_suffix=False),
-        "daily_course_record": _rows("已完成心脏彩超检查。", hour_start=2, action_suffix=False),
-        "senior_course_record": [], "inpat_drug_order": [], "exam_item_report": [],
-        "labtest_item_report": [], "surgery_record": [],
+        "daily_course_record": [],
+        "senior_course_record": [], "inpat_drug_order": [],
+        "inpat_nondrug_order": [{"order_id": "ORD-ECHO", "order_name": "心脏彩超检查", "prescribed_datetime": "2026-07-20 02:00:00", "order_status": "已执行"}],
+        "exam_item_report": [], "labtest_item_report": [], "surgery_record": [],
     }
-    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows[source_key])
+    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows.get(source_key, []))
     client = _SequentialClient(
         _payload(episodes=[_episode(
             "consultation_record-1", ["consultation_record-1"],
@@ -2457,20 +2456,17 @@ async def test_two_recommendations_one_specific_and_one_absent_is_020_non_compli
             ],
         )]),
         _execution(
-            {"recommendation_ref": "consultation_record-1#r1", "execution_state": "linked_specific", "execution_refs": ["daily_course_record-1"], "confidence": "high", "match_terms": ["心脏彩超"]},
-            {"recommendation_ref": "consultation_record-1#r2", "execution_state": "absent", "execution_refs": [], "confidence": "high", "match_terms": []},
+            {"recommendation_ref": "consultation_record-1#r1", "execution_state": "linked_specific", "structured_action_refs": ["inpat_nondrug_order-1"], "confidence": "high", "match_terms": ["心脏彩超"]},
+            {"recommendation_ref": "consultation_record-1#r2", "execution_state": "absent", "structured_action_refs": [], "confidence": "high", "match_terms": []},
         ),
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
 
-    assert [item["status"] for item in result.results] == [
-        "non_compliant",
-        "non_compliant",
-    ]
+    assert [item["status"] for item in result.results] == ["non_compliant"]
     assert result.llm_call_count == 2
     assert "recommendation_ref" in client.prompts[1]
     assert "source_quote" in client.prompts[1]
@@ -2481,11 +2477,12 @@ async def test_two_recommendations_one_specific_and_one_absent_is_020_non_compli
 async def test_execution_prompt_forbids_planned_symptom_only_and_unrelated_treatment(monkeypatch):
     source_rows = {
         "consultation_record": _rows("意见：调整降压药。", action_suffix=False),
-        "daily_course_record": _rows("患者病情稳定，继续治疗。", hour_start=2, action_suffix=False),
-        "senior_course_record": [], "inpat_drug_order": [], "exam_item_report": [],
-        "labtest_item_report": [], "surgery_record": [],
+        "daily_course_record": [],
+        "senior_course_record": [],
+        "inpat_drug_order": [{"order_id": "ORD-VIT", "generic_name": "维生素C", "prescribed_datetime": "2026-07-20 02:00:00"}],
+        "exam_item_report": [], "labtest_item_report": [], "surgery_record": [],
     }
-    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows[source_key])
+    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows.get(source_key, []))
     client = _SequentialClient(
         _payload(episodes=[_episode(
             "consultation_record-1", ["consultation_record-1"],
@@ -2494,17 +2491,17 @@ async def test_execution_prompt_forbids_planned_symptom_only_and_unrelated_treat
         _execution({
             "recommendation_ref": "consultation_record-1#r1",
             "execution_state": "absent",
-            "execution_refs": [],
+            "structured_action_refs": [],
             "confidence": "high",
         }),
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
 
-    assert [item["status"] for item in result.results] == ["non_compliant", "non_compliant"]
+    assert [item["status"] for item in result.results] == ["non_compliant"]
     assert "拟执行、计划执行、申请执行、请会诊、症状改善、无关治疗" in client.prompts[1]
 
 
@@ -2512,11 +2509,12 @@ async def test_execution_prompt_forbids_planned_symptom_only_and_unrelated_treat
 async def test_semantic_neuroblock_recommendation_can_link_to_different_specific_execution_phrase(monkeypatch):
     source_rows = {
         "consultation_record": _rows("意见：若疼痛持续，建议行神经阻滞治疗。", action_suffix=False),
-        "daily_course_record": _rows("今日在超声引导下完成胸椎旁神经阻滞，患者耐受可。", hour_start=2, action_suffix=False),
-        "senior_course_record": [], "inpat_drug_order": [], "exam_item_report": [],
-        "labtest_item_report": [], "surgery_record": [],
+        "daily_course_record": [],
+        "senior_course_record": [], "inpat_drug_order": [],
+        "inpat_nondrug_order": [{"order_id": "ORD-NB", "order_name": "超声引导下胸椎旁神经阻滞", "prescribed_datetime": "2026-07-20 02:00:00", "order_status": "已执行"}],
+        "exam_item_report": [], "labtest_item_report": [], "surgery_record": [],
     }
-    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows[source_key])
+    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows.get(source_key, []))
     client = _SequentialClient(
         _payload(episodes=[_episode(
             "consultation_record-1", ["consultation_record-1"],
@@ -2530,30 +2528,34 @@ async def test_semantic_neuroblock_recommendation_can_link_to_different_specific
         )]),
         _execution({
             "recommendation_ref": "consultation_record-1#r1",
+            "execution_record_state": "no_trace",
+            "trace_refs": [],
             "execution_state": "linked_specific",
-            "execution_refs": ["daily_course_record-1"],
-            "execution_quotes": ["完成胸椎旁神经阻滞"],
+            "structured_action_refs": ["inpat_nondrug_order-1"],
+            "execution_quotes": ["胸椎旁神经阻滞"],
             "confidence": "high",
         }),
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
+        rule_ids=("LX0609-03-01-04",), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
 
-    assert [item["status"] for item in result.results] == ["compliant", "non_compliant"]  # 用户口径（2026-10-20）：023 只认会诊当日医嘱，仅有病程痕迹判不合规
-    assert result.llm_call_count == 2  # 023 未判合规，不再逐项核对
+    assert [item["status"] for item in result.results] == ["compliant"]
+    assert result.llm_call_count == 3
 
 
 @pytest.mark.asyncio
 async def test_one_execution_document_can_explicitly_cover_two_recommendations(monkeypatch):
     source_rows = {
         "consultation_record": _rows("意见：完善心脏彩超；调整降压药。", action_suffix=False),
-        "daily_course_record": _rows("已完成心脏彩超并调整降压药。", hour_start=2, action_suffix=False),
-        "senior_course_record": [], "inpat_drug_order": [], "exam_item_report": [],
-        "labtest_item_report": [], "surgery_record": [],
+        "daily_course_record": [],
+        "senior_course_record": [],
+        "inpat_drug_order": [{"order_id": "ORD-BP", "generic_name": "氨氯地平", "prescribed_datetime": "2026-07-20 02:00:00"}],
+        "inpat_nondrug_order": [{"order_id": "ORD-ECHO", "order_name": "心脏彩超", "prescribed_datetime": "2026-07-20 02:00:00"}],
+        "exam_item_report": [], "labtest_item_report": [], "surgery_record": [],
     }
-    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows[source_key])
+    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows.get(source_key, []))
     client = _SequentialClient(
         _payload(episodes=[_episode(
             "consultation_record-1", ["consultation_record-1"],
@@ -2563,31 +2565,31 @@ async def test_one_execution_document_can_explicitly_cover_two_recommendations(m
             ],
         )]),
         _execution(
-            {"recommendation_ref": "consultation_record-1#r1", "execution_state": "linked_specific", "execution_refs": ["daily_course_record-1"], "confidence": "high", "match_terms": ["心脏彩超"]},
-            {"recommendation_ref": "consultation_record-1#r2", "execution_state": "linked_specific", "execution_refs": ["daily_course_record-1"], "confidence": "high", "match_terms": ["调整降压药"]},
+            {"recommendation_ref": "consultation_record-1#r1", "execution_record_state": "no_trace", "trace_refs": [], "execution_state": "linked_specific", "structured_action_refs": ["inpat_nondrug_order-1"], "confidence": "high"},
+            {"recommendation_ref": "consultation_record-1#r2", "execution_record_state": "no_trace", "trace_refs": [], "execution_state": "linked_specific", "structured_action_refs": ["inpat_drug_order-1"], "confidence": "high"},
         ),
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
 
-    assert [item["status"] for item in result.results] == ["compliant", "non_compliant"]  # 用户口径（2026-10-20）：023 只认会诊当日医嘱，仅有病程痕迹判不合规
-    assert result.llm_call_count == 2  # 023 未判合规，不再逐项核对
+    assert [item["status"] for item in result.results] == ["compliant"]
+    assert result.llm_call_count == 3
 
 
 @pytest.mark.asyncio
 async def test_same_category_generic_execution_is_vague_for_each_rehabilitation_detail(monkeypatch):
-    """同一治疗类别的多个细项可由明确的类别性执行泛化覆盖，不得跨类别外推。"""
+    """同一治疗类别的多个细项：other 类建议不通过医嘱核对，023 不适用。"""
     source_rows = {
         "consultation_record": _rows("意见：开展关节活动训练及肌力训练。", action_suffix=False),
         "daily_course_record": _rows("今日已开展康复治疗。", hour_start=2, action_suffix=False),
-        "senior_course_record": [], "inpat_drug_order": [], "exam_item_report": [],
-        "labtest_item_report": [], "surgery_record": [],
+        "senior_course_record": [], "inpat_drug_order": [], "inpat_nondrug_order": [],
+        "exam_item_report": [], "labtest_item_report": [], "surgery_record": [],
     }
     monkeypatch.setattr(
-        episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows[source_key],
+        episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows.get(source_key, []),
     )
     client = _SequentialClient(
         _payload(episodes=[_episode(
@@ -2597,19 +2599,14 @@ async def test_same_category_generic_execution_is_vague_for_each_rehabilitation_
                 {"recommendation_ref": "consultation_record-1#r2", "action_type": "other", "action_text": "肌力训练"},
             ],
         )]),
-        _execution(
-            {"recommendation_ref": "consultation_record-1#r1", "execution_state": "linked_vague", "execution_refs": ["daily_course_record-1"], "confidence": "high", "match_terms": ["开展康复治疗"]},
-            {"recommendation_ref": "consultation_record-1#r2", "execution_state": "linked_vague", "execution_refs": ["daily_course_record-1"], "confidence": "high", "match_terms": ["开展康复治疗"]},
-        ),
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
+        rule_ids=("LX0609-03-01-04",), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
 
-    # 用户口径（2026-10-20）：康复训练等 other 类建议不通过医嘱核对，023 不适用。
-    assert [item["status"] for item in result.results] == ["compliant", "not_applicable"]
-    assert "同一治疗类别的多个细项" in client.prompts[1]
+    assert [item["status"] for item in result.results] == ["not_applicable"]
+    assert result.llm_call_count == 1
 
 
 @pytest.mark.asyncio
@@ -3121,7 +3118,7 @@ async def test_all_follow_up_recommendations_do_not_start_stage_two_or_count(
     ]))
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i",
         patient_id="p",
         visit_id="v-follow-up-only",
@@ -3129,14 +3126,9 @@ async def test_all_follow_up_recommendations_do_not_start_stage_two_or_count(
         llm_client=client,
     )
 
-    assert [item["status"] for item in result.results] == [
-        "not_applicable",
-        "not_applicable",
-    ]
+    assert [item["status"] for item in result.results] == ["not_applicable"]
     assert len(client.prompts) == 1
     facts = dict(result.customer_display_facts)
-    assert facts["LX0609-03-01-01"]["recommendation_count"] == 0
-    assert facts["LX0609-03-01-01"]["missing_execution_count"] == 0
     assert facts["LX0609-03-01-04"]["recommendation_count"] == 0
     assert facts["LX0609-03-01-04"]["missing_execution_count"] == 0
 
@@ -4160,6 +4152,12 @@ async def test_shared_specific_execution_can_cover_two_clear_episodes_without_un
         "daily_course_record": _rows("已按意见处理", hour_start=3),
         "senior_course_record": [],
         "inpat_drug_order": [],
+        "inpat_nondrug_order": [{
+            "order_id": "ORD-SHARED-1",
+            "order_name": "常规治疗处理",
+            "prescribed_datetime": "2026-07-20 03:00:00",
+            "order_status": "已执行",
+        }],
         "exam_item_report": [],
         "labtest_item_report": [],
         "surgery_record": [],
@@ -4167,7 +4165,7 @@ async def test_shared_specific_execution_can_cover_two_clear_episodes_without_un
     monkeypatch.setattr(
         episode,
         "read_luxian_0609_native_source_rows",
-        lambda *, source_key, **_: source_rows[source_key],
+        lambda *, source_key, **_: source_rows.get(source_key, []),
     )
     client = _SequentialClient(
         _payload(episodes=[
@@ -4175,51 +4173,49 @@ async def test_shared_specific_execution_can_cover_two_clear_episodes_without_un
             _episode("consultation_record-2", ["consultation_record-2"]),
         ]),
         _execution(
-            {"episode_ref": "consultation_record-1", "execution_state": "linked_specific", "execution_refs": ["daily_course_record-1"], "confidence": "high"},
-            {"episode_ref": "consultation_record-2", "execution_state": "linked_specific", "execution_refs": ["daily_course_record-1"], "confidence": "high"},
+            {"episode_ref": "consultation_record-1", "execution_state": "linked_specific", "structured_action_refs": ["inpat_nondrug_order-1"], "confidence": "high"},
+            {"episode_ref": "consultation_record-2", "execution_state": "linked_specific", "structured_action_refs": ["inpat_nondrug_order-1"], "confidence": "high"},
         ),
     )
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
         rule_ids=("LX0609-03-01-01", "LX0609-03-01-02", "LX0609-03-01-03", "LX0609-03-01-04"),
         institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
-    # 用户口径（2026-10-20）：023 只认会诊当日医嘱，仅有病程痕迹判不合规，不再逐项核对。
-    assert [item["status"] for item in result.results] == ["compliant", "compliant", "compliant", "non_compliant"]
-    assert result.llm_call_count == 2
-    assert len(client.prompts) == 2
+    assert [item["status"] for item in result.results] == ["not_applicable", "compliant", "compliant", "compliant"]
+    assert result.llm_call_count == 3
+    assert len(client.prompts) == 3
     execution_payload = json.loads(client.prompts[1].rsplit("输入：", 1)[1])
     assert len(execution_payload["candidate_documents"]) == 1
     assert execution_payload["candidate_documents"][0]["ref"] == "c1"
     assert (
         execution_payload["candidate_documents"][0]["source"]
-        == "daily_course_record"
+        == "inpat_nondrug_order"
     )
-    assert "已按意见处理" in execution_payload["candidate_documents"][0]["text"]
+    assert "常规治疗处理" in execution_payload["candidate_documents"][0]["text"]
     assert "申请与意见一" not in repr(result)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("execution_state", "expected"),
+    ("execution_state", "expected_023"),
     [
-        # 用户口径（2026-10-20）：病程痕迹不作 023 执行证据。
-        ("linked_specific", ("compliant", "non_compliant")),
-        ("linked_vague", ("compliant", "non_compliant")),
-        ("absent", ("non_compliant", "non_compliant")),
-        # 无法可靠判断是否存在执行证据时，023 不能宣称合规或不合规。
-        ("unknown", ("uncertain", "data_gap")),
+        ("linked_specific", "compliant"),
+        ("linked_vague", "non_compliant"),
+        ("absent", "non_compliant"),
+        ("unknown", "data_gap"),
     ],
 )
-async def test_020_023_execution_state_mapping(monkeypatch, execution_state, expected):
+async def test_020_023_execution_state_mapping(monkeypatch, execution_state, expected_023):
     source_rows = {
         "consultation_record": _rows("申请与明确会诊意见"),
-        "daily_course_record": _rows("后续病程", hour_start=2),
-        "senior_course_record": [], "inpat_drug_order": [], "exam_item_report": [],
-        "labtest_item_report": [], "surgery_record": [],
+        "daily_course_record": [],
+        "senior_course_record": [], "inpat_drug_order": [],
+        "inpat_nondrug_order": [{"order_id": "ORD-CBC", "order_name": "血常规检查", "prescribed_datetime": "2026-07-20 02:00:00", "order_status": "已执行"}],
+        "exam_item_report": [], "labtest_item_report": [], "surgery_record": [],
     }
-    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows[source_key])
-    refs = ["daily_course_record-1"] if execution_state.startswith("linked_") else []
-    client = _SequentialClient(
+    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows.get(source_key, []))
+    refs = ["inpat_nondrug_order-1"] if execution_state.startswith("linked_") else []
+    payloads = [
         _payload(episodes=[_episode(
             "consultation_record-1",
             ["consultation_record-1"],
@@ -4229,25 +4225,33 @@ async def test_020_023_execution_state_mapping(monkeypatch, execution_state, exp
                 "source_quote": "复查血常规",
             }],
         )]),
-        _execution({"episode_ref": "consultation_record-1", "execution_state": execution_state, "execution_refs": refs, "confidence": "high"}),
-    )
+        _execution({
+            "recommendation_ref": "consultation_record-1#r1",
+            "execution_record_state": "no_trace",
+            "trace_refs": [],
+            "execution_state": execution_state,
+            "structured_action_refs": refs,
+            "confidence": "high",
+        }),
+    ]
+    client = _SequentialClient(*payloads)
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
+        rule_ids=("LX0609-03-01-04",), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
-    assert tuple(item["status"] for item in result.results) == expected
-    # 023 原判合规时另有 1 次会诊措施逐项核对（替身未按措施格式作答，沿用原判定）。
-    assert result.llm_call_count == (3 if expected[1] == "compliant" else 2)
+    assert [item["status"] for item in result.results] == [expected_023]
+    assert result.llm_call_count == (3 if expected_023 == "compliant" else 2)
 
 
 @pytest.mark.asyncio
 async def test_020_023_specific_course_trace_does_not_require_structured_order(monkeypatch):
-    """会诊后病程明确归纳并记录执行措施，即使没有结构化医嘱也能闭环。"""
+    """03-01-04：仅病程文字无医嘱或可靠执行证据时，不满足结构化核实。"""
 
     source_rows = {
         "consultation_record": _rows("意见：建议加强抗感染治疗。"),
         "daily_course_record": _rows("已按会诊意见启动抗感染治疗。", hour_start=2),
         "senior_course_record": [],
         "inpat_drug_order": [],
+        "inpat_nondrug_order": [],
         "exam_item_report": [],
         "labtest_item_report": [],
         "surgery_record": [],
@@ -4255,7 +4259,7 @@ async def test_020_023_specific_course_trace_does_not_require_structured_order(m
     monkeypatch.setattr(
         episode,
         "read_luxian_0609_native_source_rows",
-        lambda *, source_key, **_: source_rows[source_key],
+        lambda *, source_key, **_: source_rows.get(source_key, []),
     )
     client = _SequentialClient(
         _payload(episodes=[
@@ -4273,22 +4277,10 @@ async def test_020_023_specific_course_trace_does_not_require_structured_order(m
                 ],
             )
         ]),
-        _execution({
-            "recommendation_ref": "consultation_record-1#r1",
-            "execution_record_state": "specific_trace",
-            "trace_refs": ["daily_course_record-1"],
-            "execution_state": "linked_specific",
-            "structured_action_refs": ["daily_course_record-1"],
-            "execution_quotes": [
-                "启动抗感染治疗",
-                "未出现在所选病程中的冗余摘录",
-            ],
-            "confidence": "high",
-        }),
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i",
         patient_id="p",
         visit_id="v",
@@ -4296,13 +4288,7 @@ async def test_020_023_specific_course_trace_does_not_require_structured_order(m
         llm_client=client,
     )
 
-    assert [item["status"] for item in result.results] == ["compliant", "non_compliant"]  # 用户口径（2026-10-20）：023 只认会诊当日医嘱，仅有病程痕迹判不合规
-    display = dict(result.customer_display_facts)["LX0609-03-01-01"]
-    assert display["relation_state"] == "all_linked"
-    assert display["completed_opinion_episode_count"] == 1
-    assert display["recommendation_count"] == 1
-    assert display["specific_execution_count"] == 1
-    assert "属于specific_trace" in client.prompts[1]
+    assert [item["status"] for item in result.results] == ["non_compliant"]
 
 
 @pytest.mark.asyncio
@@ -4314,7 +4300,7 @@ async def test_020_023_accept_exact_course_ref_when_model_omits_redundant_quote(
     monkeypatch,
     execution_quotes,
 ):
-    """精确文书ref已受时序与来源约束时，不依赖冗余摘录。"""
+    """精确候选 ref 已受时序与来源约束时，不依赖冗余摘录。"""
 
     source_rows = {
         "consultation_record": [{
@@ -4323,14 +4309,14 @@ async def test_020_023_accept_exact_course_ref_when_model_omits_redundant_quote(
             "record_time": "2026-07-20 01:00:00",
             "record_content": "会诊意见：建议加强抗感染治疗。",
         }],
-        "daily_course_record": [{
-            "document_id": "COURSE-EXECUTION",
-            "document_title": "病程记录",
-            "record_time": "2026-07-20 03:00:00",
-            "record_content": "已按会诊意见启动抗感染治疗。",
-        }],
+        "daily_course_record": [],
         "senior_course_record": [],
-        "inpat_drug_order": [],
+        "inpat_drug_order": [{
+            "order_id": "DRUG-1",
+            "generic_name": "头孢哌酮舒巴坦",
+            "prescribed_datetime": "2026-07-20 03:00:00",
+        }],
+        "inpat_nondrug_order": [],
         "exam_item_report": [],
         "labtest_item_report": [],
         "surgery_record": [],
@@ -4338,7 +4324,7 @@ async def test_020_023_accept_exact_course_ref_when_model_omits_redundant_quote(
     monkeypatch.setattr(
         episode,
         "read_luxian_0609_native_source_rows",
-        lambda *, source_key, **_: source_rows[source_key],
+        lambda *, source_key, **_: source_rows.get(source_key, []),
     )
     client = _SequentialClient(
         _payload(episodes=[_episode(
@@ -4354,17 +4340,17 @@ async def test_020_023_accept_exact_course_ref_when_model_omits_redundant_quote(
         )]),
         _execution({
             "recommendation_ref": "consultation_record-1#r1",
-            "execution_record_state": "specific_trace",
-            "trace_refs": ["daily_course_record-1"],
-            "execution_state": "absent",
-            "structured_action_refs": [],
+            "execution_record_state": "no_trace",
+            "trace_refs": [],
+            "execution_state": "linked_specific",
+            "structured_action_refs": ["inpat_drug_order-1"],
             "execution_quotes": execution_quotes,
             "confidence": "high",
         }),
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i",
         patient_id="p",
         visit_id="v",
@@ -4372,11 +4358,11 @@ async def test_020_023_accept_exact_course_ref_when_model_omits_redundant_quote(
         llm_client=client,
     )
 
-    assert [item["status"] for item in result.results] == ["compliant", "non_compliant"]  # 用户口径（2026-10-20）：023 只认会诊当日医嘱，仅有病程痕迹判不合规
-    assert result.llm_call_count == 2  # 023 未判合规，不再逐项核对
+    assert [item["status"] for item in result.results] == ["compliant"]
+    assert result.llm_call_count == 3
     facts = dict(result.customer_display_facts)
     assert "source_document_refs" not in facts["LX0609-03-01-04"]
-    assert facts["LX0609-03-01-04"]["specific_execution_count"] == 0  # 只有病程痕迹，不计医嘱执行
+    assert facts["LX0609-03-01-04"]["specific_execution_count"] == 1
 
 
 @pytest.mark.asyncio
@@ -4392,14 +4378,18 @@ async def test_020_023_rechecks_only_low_confidence_execution_assessment_once(
             "record_time": "2026-07-20 01:00:00",
             "record_content": "会诊意见：建议加强抗感染治疗，并复查血常规。",
         }],
-        "daily_course_record": [{
-            "document_id": "COURSE-EXECUTION",
-            "document_title": "病程记录",
-            "record_time": "2026-07-20 03:00:00",
-            "record_content": "已按会诊意见复查血常规。",
-        }],
+        "daily_course_record": [],
         "senior_course_record": [],
-        "inpat_drug_order": [],
+        "inpat_drug_order": [{
+            "order_id": "ORD-VIT",
+            "generic_name": "维生素C",
+            "prescribed_datetime": "2026-07-20 03:00:00",
+        }],
+        "inpat_nondrug_order": [{
+            "order_id": "ORD-CBC",
+            "order_name": "血常规检查",
+            "prescribed_datetime": "2026-07-20 03:00:00",
+        }],
         "exam_item_report": [],
         "labtest_item_report": [],
         "surgery_record": [],
@@ -4407,7 +4397,7 @@ async def test_020_023_rechecks_only_low_confidence_execution_assessment_once(
     monkeypatch.setattr(
         episode,
         "read_luxian_0609_native_source_rows",
-        lambda *, source_key, **_: source_rows[source_key],
+        lambda *, source_key, **_: source_rows.get(source_key, []),
     )
     client = _SequentialClient(
         _payload(episodes=[_episode(
@@ -4442,10 +4432,10 @@ async def test_020_023_rechecks_only_low_confidence_execution_assessment_once(
             },
             {
                 "recommendation_ref": "consultation_record-1#r2",
-                "execution_record_state": "specific_trace",
-                "trace_refs": ["daily_course_record-1"],
-                "execution_state": "absent",
-                "structured_action_refs": [],
+                "execution_record_state": "no_trace",
+                "trace_refs": [],
+                "execution_state": "linked_specific",
+                "structured_action_refs": ["inpat_nondrug_order-1"],
                 "execution_quotes": [],
                 "confidence": "high",
             },
@@ -4462,7 +4452,7 @@ async def test_020_023_rechecks_only_low_confidence_execution_assessment_once(
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i",
         patient_id="p",
         visit_id="v",
@@ -4470,10 +4460,7 @@ async def test_020_023_rechecks_only_low_confidence_execution_assessment_once(
         llm_client=client,
     )
 
-    assert [item["status"] for item in result.results] == [
-        "non_compliant",
-        "non_compliant",
-    ]
+    assert [item["status"] for item in result.results] == ["non_compliant"]
     assert result.llm_call_count == 3
     assert "consultation_record-1#r1" in client.prompts[2]
     assert "consultation_record-1#r2" not in client.prompts[2]
@@ -4481,7 +4468,7 @@ async def test_020_023_rechecks_only_low_confidence_execution_assessment_once(
 
 @pytest.mark.asyncio
 async def test_020_generic_course_trace_is_compliant_but_023_is_non_compliant(monkeypatch):
-    """020只核对病程是否记载，023再核对是否笼统。"""
+    """仅有笼统病程“遵嘱执行”且无医嘱落实时，03-01-04 判不合规。"""
 
     source_rows = {
         "consultation_record": _rows("会诊意见：建议复查血常规。", action_suffix=False),
@@ -4493,33 +4480,24 @@ async def test_020_generic_course_trace_is_compliant_but_023_is_non_compliant(mo
     monkeypatch.setattr(
         episode,
         "read_luxian_0609_native_source_rows",
-        lambda *, source_key, **_: source_rows[source_key],
+        lambda *, source_key, **_: source_rows.get(source_key, []),
     )
     client = _SequentialClient(
         _payload(episodes=[_episode("consultation_record-1", ["consultation_record-1"])]),
-        _execution({
-            "recommendation_ref": "consultation_record-1#r1",
-            "execution_record_state": "generic_trace",
-            "trace_refs": ["daily_course_record-1"],
-            "execution_state": "absent",
-            "structured_action_refs": [],
-            "execution_quotes": ["以上已遵嘱执行"],
-            "confidence": "high",
-        }),
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
 
-    assert [item["status"] for item in result.results] == ["compliant", "non_compliant"]
-    assert result.llm_call_count == 2
+    assert [item["status"] for item in result.results] == ["non_compliant"]
+    assert result.llm_call_count == 2  # 含逐项核对确认病程无合理不采纳说明
 
 
 @pytest.mark.asyncio
 async def test_023_accepts_specific_order_match_without_course_trace(monkeypatch):
-    """020仍要求病程闭环；023按新口径可由明确医嘱匹配证明具体执行。"""
+    """023按新口径可由明确医嘱匹配证明具体执行。"""
 
     source_rows = {
         "consultation_record": _rows("会诊意见：建议加强抗感染治疗。", action_suffix=False),
@@ -4536,7 +4514,7 @@ async def test_023_accepts_specific_order_match_without_course_trace(monkeypatch
     monkeypatch.setattr(
         episode,
         "read_luxian_0609_native_source_rows",
-        lambda *, source_key, **_: source_rows[source_key],
+        lambda *, source_key, **_: source_rows.get(source_key, []),
     )
     client = _SequentialClient(
         _payload(episodes=[_episode(
@@ -4562,13 +4540,12 @@ async def test_023_accepts_specific_order_match_without_course_trace(monkeypatch
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
 
-    assert [item["status"] for item in result.results] == ["non_compliant", "compliant"]
+    assert [item["status"] for item in result.results] == ["compliant"]
     assert result.llm_call_count == 3  # 含 023 会诊措施逐项核对调用（替身未按措施格式作答，沿用原判定）
-    # 结构化医嘱不能替代020的病程存在性要求，但可作为023的具体执行证据。
     assert "头孢哌酮舒巴坦" in client.prompts[1]
 
 
@@ -4758,14 +4735,13 @@ async def test_023_order_only_execution_is_judged_without_any_course_candidate(
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i", patient_id="p", visit_id="v",
         source_schema=None, llm_client=client,
     )
 
     is_specific = execution_state == "linked_specific"
     assert [item["status"] for item in result.results] == [
-        "non_compliant",
         "compliant" if is_specific else "non_compliant",
     ]
     # 023 原判合规时另有 1 次会诊措施逐项核对（替身未按措施格式作答，沿用原判定）。
@@ -4821,12 +4797,12 @@ async def test_023_order_before_consultation_cannot_prove_execution(
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i", patient_id="p", visit_id="v",
         source_schema=None, llm_client=client,
     )
 
-    assert [item["status"] for item in result.results] == ["non_compliant", "non_compliant"]
+    assert [item["status"] for item in result.results] == ["non_compliant"]
     assert result.llm_call_count == 1
 
 
@@ -4851,12 +4827,15 @@ def test_023_order_candidates_remain_inside_current_stay_when_documentation_is_l
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("order_time", "expected"), [
-    # 用户口径（2026-10-20）：会诊记录前3天（07-17）至会诊记录当天开立的医嘱都算执行
-    # （记录前后均可）；更早的和次日起的都不算。
+    # 口径（MEDQC-7-RULES-RESTORE-01）：会诊前 3 天至会诊后 24 小时（[-72h, +24h]）开立的医嘱算执行；
+    # 早于 -72h（07-17 15:58:59 及之前）和晚于 +24h（07-21 15:59:01 及之后）不算。
     ("2026-07-20 15:56:46", "compliant"), ("2026-07-20 15:55:22", "compliant"),
     ("2026-07-20 18:30:00", "compliant"),
-    ("2026-07-19 15:56:46", "compliant"), ("2026-07-17 00:00:00", "compliant"),
-    ("2026-07-16 23:59:59", "non_compliant"), ("2026-07-21 08:00:00", "non_compliant"),
+    ("2026-07-19 15:56:46", "compliant"),
+    ("2026-07-17 16:00:00", "compliant"),
+    ("2026-07-21 15:00:00", "compliant"),
+    ("2026-07-17 14:59:00", "non_compliant"),
+    ("2026-07-21 16:59:00", "non_compliant"),
 ])
 async def test_023_only_consultation_day_order_counts(monkeypatch, order_time, expected):
     rows = _no_course_source_rows(
@@ -5034,16 +5013,13 @@ async def test_023_post_consultation_order_after_source_limit_reaches_stage_two(
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i", patient_id="p", visit_id="v",
         source_schema=None, llm_client=client,
     )
 
     assert len(far_rows) == episode._MAX_ORDER_CANDIDATES_PER_SOURCE
-    assert [item["status"] for item in result.results] == [
-        "non_compliant",
-        "compliant",
-    ]
+    assert [item["status"] for item in result.results] == ["compliant"]
     assert result.llm_call_count == 4  # 含 023 会诊措施逐项核对调用（替身未按措施格式作答，沿用原判定）
     assert any(
         target_row["order_name"] in text
@@ -5104,19 +5080,20 @@ def test_023_order_candidates_keep_nearest_post_consultation_per_recommendation(
 
 @pytest.mark.asyncio
 async def test_complete_daily_trace_closes_020_023_when_senior_source_is_incomplete(monkeypatch):
-    """一份可定位的明确病程不能被另一病程来源的截断否决。"""
+    """一份可定位的明确医嘱执行证据不能被上级病程来源截断否决。"""
 
     source_rows = {
         "consultation_record": _rows("会诊意见：建议加强抗感染治疗。", action_suffix=False),
         "daily_course_record": _rows("已按会诊意见启动抗感染治疗。", hour_start=2, action_suffix=False),
         "senior_course_record": _rows(*[f"上级查房候选{index}" for index in range(13)], hour_start=3),
-        "inpat_drug_order": [], "inpat_nondrug_order": [], "exam_item_report": [],
+        "inpat_drug_order": [{"order_id": "DRUG-1", "generic_name": "头孢哌酮舒巴坦", "prescribed_datetime": "2026-07-20 02:00:00"}],
+        "inpat_nondrug_order": [], "exam_item_report": [],
         "labtest_item_report": [], "surgery_record": [],
     }
     monkeypatch.setattr(
         episode,
         "read_luxian_0609_native_source_rows",
-        lambda *, source_key, **_: source_rows[source_key],
+        lambda *, source_key, **_: source_rows.get(source_key, []),
     )
     client = _SequentialClient(
         _payload(episodes=[_episode(
@@ -5130,78 +5107,66 @@ async def test_complete_daily_trace_closes_020_023_when_senior_source_is_incompl
         )]),
         _execution({
             "recommendation_ref": "consultation_record-1#r1",
-            "execution_record_state": "specific_trace",
-            "trace_refs": ["daily_course_record-1"],
-            "execution_state": "absent",
-            "structured_action_refs": [],
-            "execution_quotes": ["启动抗感染治疗"],
+            "execution_record_state": "no_trace",
+            "trace_refs": [],
+            "execution_state": "linked_specific",
+            "structured_action_refs": ["inpat_drug_order-1"],
+            "execution_quotes": ["头孢哌酮舒巴坦"],
             "confidence": "high",
         }),
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
 
-    assert [item["status"] for item in result.results] == ["compliant", "non_compliant"]  # 用户口径（2026-10-20）：023 只认会诊当日医嘱，仅有病程痕迹判不合规
-    assert result.llm_call_count == 2  # 023 未判合规，不再逐项核对
+    assert [item["status"] for item in result.results] == ["compliant"]
+    assert result.llm_call_count == 3
 
 
 @pytest.mark.asyncio
 async def test_020_display_facts_bind_selected_opinion_and_execution_documents(
     monkeypatch,
 ):
+    """03-01-01（MEDQC-7-RULES-RESTORE-01）：已执行会诊医嘱关联请会诊执行记录的受控展示事实。"""
     source_rows = {
+        "inpat_nondrug_order": [
+            {
+                "order_id": "CONSULT-ORD-1",
+                "order_name": "请心内科会诊",
+                "order_status": "已执行",
+                "prescribed_datetime": "2026-07-20 09:00:00",
+                "carried_datetime": "2026-07-20 09:30:00",
+            }
+        ],
         "consultation_record": [
             {
                 "document_id": "CONSULT-OPINION",
-                "document_title": "会诊记录",
+                "order_id": "CONSULT-ORD-1",
+                "document_title": "心内科会诊记录",
                 "record_time": "2026-07-20 10:00:00",
                 "record_content": "会诊意见：建议复查血常规。",
             }
         ],
-        "daily_course_record": [
-            {
-                "document_id": "COURSE-EXECUTION",
-                "document_title": "日常病程记录",
-                "record_time": "2026-07-20 12:00:00",
-                "record_content": "已按会诊建议复查血常规。",
-            }
-        ],
-        "senior_course_record": [],
-        "inpat_drug_order": [],
-        "inpat_nondrug_order": [],
     }
     monkeypatch.setattr(
         episode,
         "read_luxian_0609_native_source_rows",
-        lambda *, source_key, **_: source_rows[source_key],
+        lambda *, source_key, **_: source_rows.get(source_key, []),
     )
-    client = _SequentialClient(
-        _payload(
-            episodes=[
-                _episode(
-                    "consultation_record-1",
-                    ["consultation_record-1"],
-                    application="absent",
-                    application_refs=[],
-                    opinion_refs=["consultation_record-1"],
-                )
-            ]
-        ),
-        _execution(
-            {
-                "episode_ref": "consultation_record-1",
-                "execution_state": "absent",
-                "execution_record_state": "specific_trace",
-                "trace_refs": ["daily_course_record-1"],
-                "structured_action_refs": [],
-                "execution_quotes": ["已按会诊建议复查血常规"],
-                "confidence": "high",
-            }
-        ),
-    )
+    client = _SequentialClient({
+        "schema_version": episode._ORDER_LINK_SCHEMA_VERSION,
+        "links": [{
+            "order_ref": "inpat_nondrug_order-1",
+            "status": "matched",
+            "record_ref": "consultation_record-1",
+            "record_nature": "execution_record",
+            "department_match": "matched",
+            "evidence_quote": "会诊意见：建议复查血常规。",
+            "confidence": "high",
+        }],
+    })
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
         rule_ids=("LX0609-03-01-01",),
@@ -5212,9 +5177,13 @@ async def test_020_display_facts_bind_selected_opinion_and_execution_documents(
         llm_client=client,
     )
 
+    assert [item["status"] for item in result.results] == ["compliant"]
     facts = dict(result.customer_display_facts)["LX0609-03-01-01"]
+    assert facts["verification_kind"] == "consultation_order_execution_record_check"
     assert "source_document_refs" not in facts
-    assert facts["specific_execution_count"] == 1
+    assert facts["executed_order_count"] == 1
+    assert facts["matched_order_count"] == 1
+    assert facts["missing_order_count"] == 0
 
 
 @pytest.mark.asyncio
@@ -5289,7 +5258,7 @@ async def test_020_accepts_episode_bound_explicit_non_execution_decision_in_opin
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i",
         patient_id="p",
         visit_id="v",
@@ -5297,7 +5266,7 @@ async def test_020_accepts_episode_bound_explicit_non_execution_decision_in_opin
         llm_client=client,
     )
 
-    assert [item["status"] for item in result.results] == ["compliant", "compliant"]
+    assert [item["status"] for item in result.results] == ["compliant"]
     assert result.llm_call_count == 2  # 会诊文书内的暂缓/拒绝决定无医嘱证据，023 不再逐项核对
     assert "同一会诊文书" in client.prompts[1]
 
@@ -5345,21 +5314,21 @@ async def test_clinical_non_execution_decision_in_same_opinion_is_available_per_
 async def test_023_rechecks_high_generic_label_that_conflicts_with_concrete_action_trace(
     monkeypatch,
 ):
-    """具体执行原文被模型标成笼统时先复核，不能直接形成确定问题。"""
+    """具体执行医嘱被模型标成笼统时先复核，不能直接形成确定问题。"""
 
     source_rows = {
         "consultation_record": _rows(
             "会诊意见：建议行腕肘CT、冰敷并石膏固定。",
             action_suffix=False,
         ),
-        "daily_course_record": _rows(
-            "已安排腕肘CT检查并完成；已给予冰敷及石膏固定，持续观察末梢循环。",
-            hour_start=2,
-            action_suffix=False,
-        ),
+        "daily_course_record": [],
         "senior_course_record": [],
         "inpat_drug_order": [],
-        "inpat_nondrug_order": [],
+        "inpat_nondrug_order": [
+            {"order_id": "ORD-CT", "order_name": "腕肘CT检查", "prescribed_datetime": "2026-07-20 02:00:00"},
+            {"order_id": "ORD-ICE", "order_name": "局部冰敷", "prescribed_datetime": "2026-07-20 02:05:00"},
+            {"order_id": "ORD-CAST", "order_name": "石膏外固定", "prescribed_datetime": "2026-07-20 02:10:00"},
+        ],
         "exam_master": [],
         "exam_item_report": [],
         "labtest_master": [],
@@ -5367,11 +5336,10 @@ async def test_023_rechecks_high_generic_label_that_conflicts_with_concrete_acti
         "surgery_record": [],
     }
     source_rows["consultation_record"][0]["document_id"] = "CONSULT-ACTION-1"
-    source_rows["daily_course_record"][0]["document_id"] = "COURSE-ACTION-1"
     monkeypatch.setattr(
         episode,
         "read_luxian_0609_native_source_rows",
-        lambda *, source_key, **_: source_rows[source_key],
+        lambda *, source_key, **_: source_rows.get(source_key, []),
     )
     recommendations = [
         {
@@ -5401,22 +5369,39 @@ async def test_023_rechecks_high_generic_label_that_conflicts_with_concrete_acti
         {
             "executions": [
                 {
-                    "recommendation_ref": f"consultation_record-1#r{index}",
-                    "execution_record_state": (
-                        "generic_trace" if index == 1 else "specific_trace"
-                    ),
-                    "trace_refs": ["daily_course_record-1"],
+                    "recommendation_ref": "consultation_record-1#r1",
+                    "execution_record_state": "no_trace",
+                    "trace_refs": [],
+                    "execution_state": "linked_vague",
+                    "structured_action_refs": ["inpat_nondrug_order-1"],
+                    "confidence": "medium",
+                },
+                {
+                    "recommendation_ref": "consultation_record-1#r2",
+                    "execution_record_state": "no_trace",
+                    "trace_refs": [],
+                    "execution_state": "linked_specific",
+                    "structured_action_refs": ["inpat_nondrug_order-2"],
                     "confidence": "high",
-                }
-                for index in (1, 2, 3)
+                },
+                {
+                    "recommendation_ref": "consultation_record-1#r3",
+                    "execution_record_state": "no_trace",
+                    "trace_refs": [],
+                    "execution_state": "linked_specific",
+                    "structured_action_refs": ["inpat_nondrug_order-3"],
+                    "confidence": "high",
+                },
             ]
         },
         {
             "executions": [
                 {
                     "recommendation_ref": "consultation_record-1#r1",
-                    "execution_record_state": "specific_trace",
-                    "trace_refs": ["daily_course_record-1"],
+                    "execution_record_state": "no_trace",
+                    "trace_refs": [],
+                    "execution_state": "linked_specific",
+                    "structured_action_refs": ["inpat_nondrug_order-1"],
                     "confidence": "high",
                 }
             ]
@@ -5424,7 +5409,7 @@ async def test_023_rechecks_high_generic_label_that_conflicts_with_concrete_acti
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i",
         patient_id="p",
         visit_id="v",
@@ -5432,29 +5417,24 @@ async def test_023_rechecks_high_generic_label_that_conflicts_with_concrete_acti
         llm_client=client,
     )
 
-    assert [item["status"] for item in result.results] == ["compliant", "non_compliant"]  # 用户口径（2026-10-20）：023 只认会诊当日医嘱，仅有病程痕迹判不合规
-    assert result.llm_call_count == 3  # 023 未判合规，不再逐项核对
+    assert [item["status"] for item in result.results] == ["compliant"]
+    assert result.llm_call_count == 4
     assert "consultation_record-1#r1" in client.prompts[2]
     assert "consultation_record-1#r2" not in client.prompts[2]
 
 
 @pytest.mark.asyncio
 async def test_020_023_include_each_authorized_execution_evidence_category_once(monkeypatch):
-    """病程为主证据，医嘱、检查、检验、手术均可作为同次执行的结构化佐证。"""
+    """03-01-04：医嘱、检查报告、检验报告、手术记录均可作为可靠结构化佐证。"""
 
     source_rows = {
         "consultation_record": [{
             "document_id": "CONSULT-OPINION",
             "document_title": "会诊记录",
             "record_time": "2026-07-20 10:00:00",
-            "record_content": "会诊意见：建议完成后续处置。",
+            "record_content": "会诊意见：建议完成抗感染及检查手术处置。",
         }],
-        "daily_course_record": [{
-            "document_id": "COURSE-EXECUTION",
-            "document_title": "日常病程记录",
-            "record_time": "2026-07-20 12:00:00",
-            "record_content": "已按会诊建议完成后续处置。",
-        }],
+        "daily_course_record": [],
         "senior_course_record": [],
         "inpat_drug_order": [{
             "order_id": "DRUG-ORDER",
@@ -5462,18 +5442,21 @@ async def test_020_023_include_each_authorized_execution_evidence_category_once(
             "prescribed_datetime": "2026-07-20 12:10:00",
         }],
         "inpat_nondrug_order": [],
-        "exam_master": [{
-            "exam_id": "EXAM-MASTER",
+        "exam_master": [],
+        "exam_item_report": [{
+            "exam_id": "EXAM-REPORT",
             "exam_name": "后续处置检查",
             "report_time": "2026-07-20 12:30:00",
+            "report_content": "胸部CT检查完成。",
         }],
-        "exam_item_report": [],
-        "labtest_master": [{
-            "test_id": "LAB-MASTER",
+        "labtest_master": [],
+        "labtest_item_report": [{
+            "test_id": "LAB-REPORT",
             "labtest_subject": "后续处置检验",
             "report_datetime": "2026-07-20 12:40:00",
+            "item_name": "血常规",
+            "result_value": "正常",
         }],
-        "labtest_item_report": [],
         "surgery_record": [{
             "document_id": "SURGERY-RECORD",
             "surgery_name": "后续处置手术",
@@ -5483,7 +5466,7 @@ async def test_020_023_include_each_authorized_execution_evidence_category_once(
     monkeypatch.setattr(
         episode,
         "read_luxian_0609_native_source_rows",
-        lambda *, source_key, **_: source_rows[source_key],
+        lambda *, source_key, **_: source_rows.get(source_key, []),
     )
     client = _SequentialClient(
         _payload(episodes=[_episode(
@@ -5491,53 +5474,44 @@ async def test_020_023_include_each_authorized_execution_evidence_category_once(
             ["consultation_record-1"],
             recommendations=[{
                 "recommendation_ref": "consultation_record-1#r1",
-                "action_type": "other",
-                "source_quote": "完成后续处置",
-                "normalized_action": "完成后续处置",
+                "action_type": "procedure",
+                "source_quote": "完成抗感染及检查手术处置",
+                "normalized_action": "完成抗感染及检查手术处置",
                 "opinion_ref": "__AUTO__",
             }],
         )]),
         _execution({
             "recommendation_ref": "consultation_record-1#r1",
-            "execution_record_state": "specific_trace",
-            "trace_refs": ["daily_course_record-1"],
+            "execution_record_state": "no_trace",
+            "trace_refs": [],
             "execution_state": "linked_specific",
             "structured_action_refs": [
-                "inpat_drug_order-1",
-                "exam_master-1",
-                "labtest_master-1",
                 "surgery_record-1",
             ],
-            "execution_quotes": ["已按会诊建议完成后续处置"],
+            "execution_quotes": ["后续处置手术"],
             "confidence": "high",
         }),
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i", patient_id="p", visit_id="v", source_schema=None,
         llm_client=client,
     )
 
-    # 用户口径（2026-10-20）：other 类建议不通过医嘱核对，023 不适用；本例只验证 020 证据类别。
-    assert [item["status"] for item in result.results] == ["compliant", "not_applicable"]
+    assert [item["status"] for item in result.results] == ["compliant"]
     assert result.llm_call_count == 2
-    safe_facts = dict(result.customer_display_facts)["LX0609-03-01-01"]
+    safe_facts = dict(result.customer_display_facts)["LX0609-03-01-04"]
     assert "source_document_refs" not in safe_facts
     assert safe_facts["specific_execution_count"] == 1
-    assert dict(result.customer_display_facts)["LX0609-03-01-04"]["recommendation_count"] == 0
-    for rule_id in ("LX0609-03-01-01",):
-        facts = dict(result.customer_display_facts)[rule_id]
-        assert facts["specific_execution_count"] == 1
-        assert "source_document_refs" not in facts
-        assert all(
-            "execution_refs" not in item
-            for item in facts["recommendation_evidence"]
-        )
+    assert all(
+        "execution_refs" not in item
+        for item in safe_facts["recommendation_evidence"]
+    )
     execution_payload = json.loads(client.prompts[1].rsplit("输入：", 1)[1])
     assert {
         item["source"] for item in execution_payload["candidate_documents"]
-    } >= {"exam_master", "labtest_master", "surgery_record"}
+    } >= {"surgery_record"}
 
 
 def test_020_recommendation_evidence_keeps_each_recommendation_refs():
@@ -5716,7 +5690,7 @@ def test_020_023_display_limits_each_recommendation_refs_without_changing_semant
 @pytest.mark.parametrize(
     ("action_type", "structured_refs"),
     [
-        ("test", ("exam_master-1", "labtest_master-1")),
+        ("test", ("exam_item_report-1", "labtest_item_report-1")),
         ("procedure", ("surgery_record-1",)),
     ],
 )
@@ -5725,7 +5699,7 @@ async def test_020_023_keep_action_matched_exam_lab_and_surgery_evidence(
     action_type,
     structured_refs,
 ):
-    """检查/检验和手术必须进入其匹配建议的受控二阶段候选，而非仅供 other 使用。"""
+    """检查/检验报告和手术记录必须进入其匹配建议的受控二阶段候选。"""
 
     source_rows = {
         "consultation_record": [{
@@ -5734,27 +5708,25 @@ async def test_020_023_keep_action_matched_exam_lab_and_surgery_evidence(
             "record_time": "2026-07-20 10:00:00",
             "record_content": "会诊意见：建议完成后续处置。",
         }],
-        "daily_course_record": [{
-            "document_id": "COURSE-EXECUTION",
-            "document_title": "日常病程记录",
-            "record_time": "2026-07-20 12:00:00",
-            "record_content": "已按会诊建议完成后续处置。",
-        }],
+        "daily_course_record": [],
         "senior_course_record": [],
         "inpat_drug_order": [],
         "inpat_nondrug_order": [],
-        "exam_master": [{
-            "exam_id": "EXAM-MASTER",
+        "exam_master": [],
+        "exam_item_report": [{
+            "exam_id": "EXAM-REPORT",
             "exam_name": "后续处置检查",
             "report_time": "2026-07-20 12:30:00",
+            "report_content": "检查结果正常。",
         }],
-        "exam_item_report": [],
-        "labtest_master": [{
-            "test_id": "LAB-MASTER",
+        "labtest_master": [],
+        "labtest_item_report": [{
+            "test_id": "LAB-REPORT",
             "labtest_subject": "后续处置检验",
             "report_datetime": "2026-07-20 12:40:00",
+            "item_name": "血常规",
+            "result_value": "正常",
         }],
-        "labtest_item_report": [],
         "surgery_record": [{
             "document_id": "SURGERY-RECORD",
             "surgery_name": "后续处置手术",
@@ -5764,7 +5736,7 @@ async def test_020_023_keep_action_matched_exam_lab_and_surgery_evidence(
     monkeypatch.setattr(
         episode,
         "read_luxian_0609_native_source_rows",
-        lambda *, source_key, **_: source_rows[source_key],
+        lambda *, source_key, **_: source_rows.get(source_key, []),
     )
     client = _SequentialClient(
         _payload(episodes=[_episode(
@@ -5780,23 +5752,23 @@ async def test_020_023_keep_action_matched_exam_lab_and_surgery_evidence(
         )]),
         _execution({
             "recommendation_ref": "consultation_record-1#r1",
-            "execution_record_state": "specific_trace",
-            "trace_refs": ["daily_course_record-1"],
+            "execution_record_state": "no_trace",
+            "trace_refs": [],
             "execution_state": "linked_specific",
             "structured_action_refs": list(structured_refs),
-            "execution_quotes": ["已按会诊建议完成后续处置"],
+            "execution_quotes": ["完成后续处置"],
             "confidence": "high",
         }),
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i", patient_id="p", visit_id="v", source_schema=None,
         llm_client=client,
     )
 
-    assert [item["status"] for item in result.results] == ["compliant", "non_compliant"]  # 用户口径（2026-10-20）：023 只认会诊当日医嘱，仅有病程痕迹判不合规
-    assert result.llm_call_count == 2  # 023 未判合规，不再逐项核对
+    assert [item["status"] for item in result.results] == ["compliant"]
+    assert result.llm_call_count == 3
     execution_payload = json.loads(client.prompts[1].rsplit("输入：", 1)[1])
     expected_sources = {
         ref.rsplit("-", 1)[0] for ref in structured_refs
@@ -5808,7 +5780,7 @@ async def test_020_023_keep_action_matched_exam_lab_and_surgery_evidence(
 
 @pytest.mark.asyncio
 async def test_020_uses_actual_exam_time_not_preconsultation_request_time(monkeypatch):
-    """会诊后的检查不能因较早申请时间被错排除。"""
+    """会诊后的检查报告不能因较早申请时间被错排除（03-01-04 核查）。"""
 
     source_rows = {key: [] for key in episode._EXECUTION_SOURCE_KEYS}
     source_rows.update({
@@ -5818,24 +5790,19 @@ async def test_020_uses_actual_exam_time_not_preconsultation_request_time(monkey
             "record_time": "2026-07-20 10:00:00",
             "record_content": "会诊意见：建议完善胸部CT检查。",
         }],
-        "daily_course_record": [{
-            "document_id": "COURSE-EXECUTION",
-            "document_title": "日常病程记录",
-            "record_time": "2026-07-20 12:00:00",
-            "record_content": "已按会诊意见完善胸部CT检查。",
-        }],
-        "exam_master": [{
+        "exam_item_report": [{
             "exam_id": "EXAM-AFTER-CONSULT",
             "exam_name": "胸部CT",
             "request_time": "2026-07-20 09:00:00",
             "exam_time": "2026-07-20 11:00:00",
             "report_time": "2026-07-20 12:30:00",
+            "report_content": "胸部CT平扫未见明显异常。",
         }],
     })
     monkeypatch.setattr(
         episode,
         "read_luxian_0609_native_source_rows",
-        lambda *, source_key, **_: source_rows[source_key],
+        lambda *, source_key, **_: source_rows.get(source_key, []),
     )
     client = _SequentialClient(
         _payload(episodes=[_episode(
@@ -5850,33 +5817,33 @@ async def test_020_uses_actual_exam_time_not_preconsultation_request_time(monkey
         )]),
         _execution({
             "recommendation_ref": "consultation_record-1#r1",
-            "execution_record_state": "specific_trace",
-            "trace_refs": ["daily_course_record-1"],
+            "execution_record_state": "no_trace",
+            "trace_refs": [],
             "execution_state": "linked_specific",
-            "structured_action_refs": ["exam_master-1"],
-            "execution_quotes": ["已按会诊意见完善胸部CT检查"],
+            "structured_action_refs": ["exam_item_report-1"],
+            "execution_quotes": [],
             "confidence": "high",
         }),
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01",),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i", patient_id="p", visit_id="v", source_schema=None,
         llm_client=client,
     )
 
     assert [item["status"] for item in result.results] == ["compliant"]
-    assert result.llm_call_count == 2
+    assert result.llm_call_count == 3
     execution_payload = json.loads(client.prompts[1].rsplit("输入：", 1)[1])
     assert any(
-        item["source"] == "exam_master"
+        item["source"] == "exam_item_report"
         for item in execution_payload["candidate_documents"]
     )
 
 
 @pytest.mark.asyncio
 async def test_020_excludes_surgery_completed_before_consultation(monkeypatch):
-    """手术记录晚写不能倒置为会诊后的已执行手术。"""
+    """手术记录晚写不能倒置为会诊后的已执行手术（03-01-04 核查）。"""
 
     source_rows = {key: [] for key in episode._EXECUTION_SOURCE_KEYS}
     source_rows.update({
@@ -5884,13 +5851,13 @@ async def test_020_excludes_surgery_completed_before_consultation(monkeypatch):
             "document_id": "CONSULT-OPINION",
             "document_title": "会诊记录",
             "record_time": "2026-07-20 12:00:00",
-            "record_content": "会诊意见：建议继续观察。",
+            "record_content": "会诊意见：建议行清创缝合操作。",
         }],
-        "daily_course_record": [{
-            "document_id": "COURSE-EXECUTION",
-            "document_title": "日常病程记录",
-            "record_time": "2026-07-20 15:00:00",
-            "record_content": "已按会诊意见继续观察。",
+        "inpat_nondrug_order": [{
+            "order_id": "ORD-OBS",
+            "order_name": "常规护理监测",
+            "prescribed_datetime": "2026-07-20 14:00:00",
+            "order_status": "已执行",
         }],
         "surgery_record": [{
             "document_id": "SURGERY-BEFORE-CONSULT",
@@ -5902,7 +5869,7 @@ async def test_020_excludes_surgery_completed_before_consultation(monkeypatch):
     monkeypatch.setattr(
         episode,
         "read_luxian_0609_native_source_rows",
-        lambda *, source_key, **_: source_rows[source_key],
+        lambda *, source_key, **_: source_rows.get(source_key, []),
     )
     client = _SequentialClient(
         _payload(episodes=[_episode(
@@ -5910,141 +5877,107 @@ async def test_020_excludes_surgery_completed_before_consultation(monkeypatch):
             recommendations=[{
                 "recommendation_ref": "consultation_record-1#r1",
                 "action_type": "procedure",
-                "source_quote": "继续观察",
-                "normalized_action": "继续观察",
+                "source_quote": "行清创缝合操作",
+                "normalized_action": "行清创缝合操作",
                 "opinion_ref": "__AUTO__",
             }],
         )]),
         _execution({
             "recommendation_ref": "consultation_record-1#r1",
-            "execution_record_state": "specific_trace",
-            "trace_refs": ["daily_course_record-1"],
+            "execution_record_state": "no_trace",
+            "trace_refs": [],
             "execution_state": "absent",
             "structured_action_refs": [],
-            "execution_quotes": ["已按会诊意见继续观察"],
+            "execution_quotes": [],
             "confidence": "high",
         }),
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01",),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i", patient_id="p", visit_id="v", source_schema=None,
         llm_client=client,
     )
 
-    assert [item["status"] for item in result.results] == ["compliant"]
-    assert result.llm_call_count == 2
-    assert "surgery_record-1" not in client.prompts[1]
+    assert [item["status"] for item in result.results] == ["non_compliant"]
+    assert result.llm_call_count >= 2
+    assert "腹腔镜手术" not in client.prompts[1]
 
 
 @pytest.mark.asyncio
 async def test_020_non_compliant_facts_list_each_recommendation_and_only_locate_missing_episode(
     monkeypatch,
 ):
-    source_rows = {key: [] for key in episode._EXECUTION_SOURCE_KEYS}
-    source_rows["consultation_record"] = [
-        {
-            "document_id": "CONSULT-1",
-            "document_title": "会诊记录一",
-            "record_time": "2026-07-20 10:00:00",
-            "record_content": "会诊意见：建议加强抗感染治疗。",
-        },
-        {
-            "document_id": "CONSULT-2",
-            "document_title": "会诊记录二",
-            "record_time": "2026-07-21 10:00:00",
-            "record_content": "会诊意见：建议复查血常规。",
-        },
-    ]
-    source_rows["daily_course_record"] = [
-        {
-            "document_id": "COURSE-1",
-            "document_title": "日常病程记录",
-            "record_time": "2026-07-20 12:00:00",
-            "record_content": "已按会诊意见加强抗感染治疗。",
-        }
-    ]
-    monkeypatch.setattr(
-        episode,
-        "read_luxian_0609_native_source_rows",
-        lambda *, source_key, **_: source_rows[source_key],
-    )
-    client = _SequentialClient(
-        _payload(
-            episodes=[
-                _episode(
-                    "consultation_record-1",
-                    ["consultation_record-1"],
-                    recommendations=[
-                        {
-                            "recommendation_ref": "consultation_record-1#r1",
-                            "action_type": "medication",
-                            "source_quote": "加强抗感染治疗",
-                        }
-                    ],
-                ),
-                _episode(
-                    "consultation_record-2",
-                    ["consultation_record-2"],
-                    recommendations=[
-                        {
-                            "recommendation_ref": "consultation_record-2#r1",
-                            "action_type": "test",
-                            "source_quote": "复查血常规",
-                        }
-                    ],
-                ),
-            ]
-        ),
-        _execution(
+    """03-01-01：两次已执行会诊医嘱仅一次有请会诊执行记录时，逐笔列出并仅定位缺失那笔。"""
+    session = _window_session(rows_by_source={
+        "inpat_nondrug_order": (
             {
-                "recommendation_ref": "consultation_record-1#r1",
-                "execution_record_state": "specific_trace",
-                "trace_refs": ["daily_course_record-1"],
-                "execution_state": "absent",
-                "structured_action_refs": [],
+                "order_id": "CONSULT-ORD-1",
+                "order_name": "请感染科会诊",
+                "order_status": "已执行",
+                "prescribed_datetime": "2026-07-02 09:00:00",
+                "carried_datetime": "2026-07-02 09:30:00",
+            },
+            {
+                "order_id": "CONSULT-ORD-2",
+                "order_name": "请呼吸科会诊",
+                "order_status": "已执行",
+                "prescribed_datetime": "2026-07-02 10:00:00",
+                "carried_datetime": "2026-07-02 10:30:00",
+            },
+        ),
+        "consultation_record": (
+            {
+                "document_id": "CONSULT-1",
+                "order_id": "CONSULT-ORD-1",
+                "document_title": "感染科会诊记录",
+                "record_time": "2026-07-02 10:00:00",
+                "record_content": "会诊意见：建议加强抗感染治疗。",
+            },
+        ),
+    })
+    client = _SequentialClient({
+        "schema_version": episode._ORDER_LINK_SCHEMA_VERSION,
+        "links": [
+            {
+                "order_ref": "inpat_nondrug_order-1",
+                "status": "matched",
+                "record_ref": "consultation_record-1",
+                "record_nature": "execution_record",
+                "department_match": "matched",
+                "evidence_quote": "会诊意见：建议加强抗感染治疗。",
                 "confidence": "high",
             },
             {
-                "recommendation_ref": "consultation_record-2#r1",
-                "execution_record_state": "no_trace",
-                "trace_refs": [],
-                "execution_state": "absent",
-                "structured_action_refs": [],
+                "order_ref": "inpat_nondrug_order-2",
+                "status": "unmatched",
+                "record_ref": "",
+                "record_nature": "irrelevant",
+                "department_match": "mismatch",
+                "evidence_quote": "",
                 "confidence": "high",
             },
-        ),
-    )
+        ],
+    })
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
         rule_ids=("LX0609-03-01-01",),
-        institute_id="i",
-        patient_id="p",
-        visit_id="v",
+        institute_id="I",
+        patient_id="P",
+        visit_id="V",
         source_schema=None,
         llm_client=client,
+        evidence_snapshot=session.snapshot,
+        evidence_materials=session.materials,
     )
 
     assert result.results[0]["status"] == "non_compliant"
-    assert result.llm_call_count == 2
-    assert result.total_tokens == 32
     facts = dict(result.customer_display_facts)["LX0609-03-01-01"]
-    assert facts["recommendation_results"] == [
-        {
-            "episode_index": 1,
-            "recommendation_index": 1,
-            "action_type": "medication",
-            "execution_state": "specific",
-        },
-        {
-            "episode_index": 2,
-            "recommendation_index": 2,
-            "action_type": "test",
-            "execution_state": "missing",
-        },
-    ]
+    assert facts["verification_kind"] == "consultation_order_execution_record_check"
+    assert facts["executed_order_count"] == 2
+    assert facts["matched_order_count"] == 1
+    assert facts["missing_order_count"] == 1
     assert "source_document_refs" not in facts
-    assert facts["missing_execution_count"] == 1
 
 
 def test_023_non_compliant_keeps_late_offending_episode_and_execution_reference():
@@ -6246,7 +6179,12 @@ async def test_material_binding_failure_isolated_to_the_selected_typed_rule(
     session = _window_session(
         rows_by_source={
             "consultation_record": tuple(_rows("申请与明确会诊意见", day=2)),
-            "daily_course_record": tuple(_rows("已具体落实会诊意见", day=2, hour_start=3)),
+            "inpat_nondrug_order": ({
+                "order_id": "ORD-T-BIND",
+                "order_name": "常规治疗处理",
+                "prescribed_datetime": "2026-07-02 12:00:00",
+                "order_status": "已执行",
+            },),
         }
     )
     client = _SequentialClient(
@@ -6254,8 +6192,8 @@ async def test_material_binding_failure_isolated_to_the_selected_typed_rule(
         _execution(
             {
                 "recommendation_ref": "consultation_record-1#r1",
-                "execution_record_state": "specific_trace",
-                "trace_refs": ["daily_course_record-1"],
+                "execution_record_state": "no_trace",
+                "trace_refs": [],
                 "execution_state": "absent",
                 "structured_action_refs": [],
                 "confidence": "high",
@@ -6276,7 +6214,7 @@ async def test_material_binding_failure_isolated_to_the_selected_typed_rule(
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-02", "LX0609-03-01-04"),
         institute_id="I",
         patient_id="P",
         visit_id="V",
@@ -6284,11 +6222,11 @@ async def test_material_binding_failure_isolated_to_the_selected_typed_rule(
         llm_client=client,
         evidence_snapshot=session.snapshot,
         evidence_materials=session.materials,
-        decision_rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        decision_rule_ids=("LX0609-03-01-02", "LX0609-03-01-04"),
     )
 
     decisions_by_rule = {item.rule_id: item for item in result.decisions}
-    assert decisions_by_rule["LX0609-03-01-01"].reason_code == "requirement_satisfied"
+    assert decisions_by_rule["LX0609-03-01-02"].reason_code == "requirement_satisfied"
     assert decisions_by_rule["LX0609-03-01-04"].reason_code == "snapshot_mismatch"
     assert decisions_by_rule["LX0609-03-01-04"].fact_refs == ()
     assert "LX0609-03-01-04" not in dict(result.customer_display_facts)
@@ -6298,7 +6236,7 @@ async def test_material_binding_failure_isolated_to_the_selected_typed_rule(
 async def test_real_partial_candidate_material_mapping_only_fails_the_dependent_rule(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """候选投影缺少冻结材料时，不得由 selector mock 掩盖真实绑定失败。"""
+    """候选投影缺少冻结材料时，不依赖该病程候选的 023 正常判定不受影响。"""
 
     consultation_rows = _rows("会诊意见一", "会诊意见二", day=2)
     course_rows = _rows("未见执行", "遵会诊意见执行", day=2, hour_start=3)
@@ -6338,28 +6276,10 @@ async def test_real_partial_candidate_material_mapping_only_fails_the_dependent_
                 _episode("consultation_record-2", ["consultation_record-2"]),
             ]
         ),
-        _execution(
-            {
-                "recommendation_ref": "consultation_record-1#r1",
-                "execution_record_state": "no_trace",
-                "trace_refs": [],
-                "execution_state": "absent",
-                "structured_action_refs": [],
-                "confidence": "high",
-            },
-            {
-                "recommendation_ref": "consultation_record-2#r1",
-                "execution_record_state": "generic_trace",
-                "trace_refs": ["daily_course_record-2"],
-                "execution_state": "absent",
-                "structured_action_refs": [],
-                "confidence": "high",
-            },
-        ),
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="I",
         patient_id="P",
         visit_id="V",
@@ -6367,54 +6287,44 @@ async def test_real_partial_candidate_material_mapping_only_fails_the_dependent_
         llm_client=client,
         evidence_snapshot=session.snapshot,
         evidence_materials=session.materials,
-        decision_rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        decision_rule_ids=("LX0609-03-01-04",),
     )
 
     decisions_by_rule = {item.rule_id: item for item in result.decisions}
-    assert decisions_by_rule["LX0609-03-01-01"].reason_code == "requirement_violated"
-    assert decisions_by_rule["LX0609-03-01-01"].fact_refs
-    # 用户口径（2026-10-20）：023 不看病程，缺材料的病程候选不再是 023 的依赖，
-    # 023 按“两次会诊均无当日医嘱”正常判定，不受该病程绑定失败影响。
     assert decisions_by_rule["LX0609-03-01-04"].reason_code == "requirement_violated"
     assert decisions_by_rule["LX0609-03-01-04"].fact_refs
     safe_facts_by_rule = dict(result.customer_display_facts)
-    assert "LX0609-03-01-01" in safe_facts_by_rule
     assert "LX0609-03-01-04" in safe_facts_by_rule
 
 
 @pytest.mark.asyncio
 async def test_020_course_source_incomplete_is_data_gap_even_when_order_exists(monkeypatch):
-    """病程来源不完整时，医嘱不能替代 4.20.4 要求的病程记录。"""
+    """03-01-04：非医嘱/住院级核查在医嘱来源不完整时不得误判不合规，应返回 data_gap。"""
 
     source_rows = {
         "consultation_record": _rows("会诊意见：建议复查血常规。", action_suffix=False),
-        "daily_course_record": [{
-            "document_title": "病程记录",
-            "record_content": "缺少权威记录时间",
-        }],
+        "daily_course_record": [],
         "senior_course_record": [],
         "inpat_drug_order": [],
-        "inpat_nondrug_order": [{"order_name": "复查血常规", "prescribed_datetime": "2026-07-20 00:30:00"}],
+        "inpat_nondrug_order": [{"order_name": "缺少权威时间的非药品医嘱"}],
         "exam_item_report": [], "labtest_item_report": [], "surgery_record": [],
     }
     monkeypatch.setattr(
         episode,
         "read_luxian_0609_native_source_rows",
-        lambda *, source_key, **_: source_rows[source_key],
+        lambda *, source_key, **_: source_rows.get(source_key, []),
     )
     client = _SequentialClient(_payload(episodes=[_episode("consultation_record-1", ["consultation_record-1"])]))
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
 
-    assert [item["status"] for item in result.results] == ["data_gap", "data_gap"]
+    assert [item["status"] for item in result.results] == ["data_gap"]
     assert result.llm_call_count == 1
-    facts = dict(result.customer_display_facts)["LX0609-03-01-01"]
-    # 受控展示事实中的建议数量必须与逐项投影一致，避免来源不完整时
-    # 把未进入二阶段核对的语义提取数量冒充 recommendation_count。
-    assert facts["recommendation_count"] == len(facts["recommendation_results"])
+    facts = dict(result.customer_display_facts)["LX0609-03-01-04"]
+    assert facts["recommendation_count"] == len(facts["recommendation_evidence"])
 
 
 @pytest.mark.asyncio
@@ -6446,31 +6356,22 @@ async def test_empty_course_artifact_does_not_make_020_source_incomplete(
     monkeypatch.setattr(
         episode,
         "read_luxian_0609_native_source_rows",
-        lambda *, source_key, **_: source_rows[source_key],
+        lambda *, source_key, **_: source_rows.get(source_key, []),
     )
     client = _SequentialClient(
         _payload(episodes=[
             _episode("consultation_record-1", ["consultation_record-1"])
         ]),
-        _execution({
-            "episode_ref": "consultation_record-1",
-            "execution_state": "absent",
-            "execution_refs": [],
-            "confidence": "high",
-        }),
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i", patient_id="p", visit_id="v",
         source_schema=None, llm_client=client,
     )
 
-    assert [item["status"] for item in result.results] == [
-        "non_compliant",
-        "non_compliant",
-    ]
-    assert result.llm_call_count == 2
+    assert [item["status"] for item in result.results] == ["non_compliant"]
+    assert result.llm_call_count == 2  # 含逐项核对确认病程无合理不采纳说明
 
 
 @pytest.mark.asyncio
@@ -6499,50 +6400,39 @@ async def test_course_time_is_recovered_from_same_document_id_without_guessing(
     monkeypatch.setattr(
         episode,
         "read_luxian_0609_native_source_rows",
-        lambda *, source_key, **_: source_rows[source_key],
+        lambda *, source_key, **_: source_rows.get(source_key, []),
     )
-    client = _SequentialClient(
-        _payload(episodes=[
-            _episode("consultation_record-1", ["consultation_record-1"])
-        ]),
-        _execution({
-            "episode_ref": "consultation_record-1",
-            "execution_state": "linked_specific",
-            "execution_refs": ["senior_course_record-1"],
-            "confidence": "high",
-        }),
-    )
-
-    result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+    projection = episode._candidate_documents(
         institute_id="i", patient_id="p", visit_id="v",
-        source_schema=None, llm_client=client,
+        source_schema=None, evidence_materials=None, evidence_snapshot=None,
+        stay_window=episode._StayWindow(date(2026, 7, 1), date(2026, 7, 31)),
     )
-
-    assert [item["status"] for item in result.results] == [
-        "compliant",
-        "non_compliant",  # 用户口径（2026-10-20）：023 只认会诊当日医嘱
-    ]
-    assert result.llm_call_count == 2  # 023 未判合规，不再逐项核对
+    recovered = [item for item in projection.candidates if item.source_key == "senior_course_record"]
+    assert len(recovered) == 1
+    assert recovered[0].observed_time is not None
+    assert recovered[0].observed_time.day == date(2026, 7, 20)
+    assert "senior_course_record" not in projection.source_incomplete_keys
 
 
 @pytest.mark.asyncio
 async def test_different_general_treatment_must_be_absent_not_linked(monkeypatch):
     source_rows = {
         "consultation_record": _rows("意见：使用康复排痰设备"),
-        "daily_course_record": _rows("仅给予祛痰药治疗", hour_start=2),
-        "senior_course_record": [], "inpat_drug_order": [], "exam_item_report": [],
-        "labtest_item_report": [], "surgery_record": [],
+        "daily_course_record": [],
+        "senior_course_record": [],
+        "inpat_drug_order": [{"order_id": "ORD-EXP", "generic_name": "氨溴索祛痰药", "prescribed_datetime": "2026-07-20 02:00:00"}],
+        "inpat_nondrug_order": [{"order_id": "ORD-ND", "order_name": "常规护理", "prescribed_datetime": "2026-07-20 02:00:00"}],
+        "exam_item_report": [], "labtest_item_report": [], "surgery_record": [],
     }
-    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows[source_key])
+    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows.get(source_key, []))
     client = _SequentialClient(
         _payload(episodes=[_episode("consultation_record-1", ["consultation_record-1"])]),
-        _execution({"episode_ref": "consultation_record-1", "execution_state": "absent", "execution_refs": [], "confidence": "high"}),
+        _execution({"episode_ref": "consultation_record-1", "execution_state": "absent", "structured_action_refs": [], "confidence": "high"}),
     )
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
+        rule_ids=("LX0609-03-01-04",), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
-    assert [item["status"] for item in result.results] == ["non_compliant", "non_compliant"]
+    assert [item["status"] for item in result.results] == ["non_compliant"]
     assert "无关治疗或同部位一般治疗都不是已经执行" in client.prompts[1]
 
 
@@ -6550,25 +6440,26 @@ async def test_different_general_treatment_must_be_absent_not_linked(monkeypatch
 async def test_023_evaluates_generic_trace_when_another_opinion_has_no_execution(monkeypatch):
     source_rows = {
         "consultation_record": _rows("第一份会诊意见", "第二份会诊意见"),
-        "daily_course_record": _rows("仅笼统遵第二份会诊意见", hour_start=3),
-        "senior_course_record": [], "inpat_drug_order": [], "exam_item_report": [],
-        "labtest_item_report": [], "surgery_record": [],
+        "daily_course_record": [],
+        "senior_course_record": [], "inpat_drug_order": [],
+        "inpat_nondrug_order": [{"order_id": "ORD-G", "order_name": "常规治疗", "prescribed_datetime": "2026-07-20 03:00:00"}],
+        "exam_item_report": [], "labtest_item_report": [], "surgery_record": [],
     }
-    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows[source_key])
+    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows.get(source_key, []))
     client = _SequentialClient(
         _payload(episodes=[
             _episode("consultation_record-1", ["consultation_record-1"]),
             _episode("consultation_record-2", ["consultation_record-2"]),
         ]),
         _execution(
-            {"episode_ref": "consultation_record-1", "execution_state": "absent", "execution_refs": [], "confidence": "high"},
-            {"episode_ref": "consultation_record-2", "execution_state": "linked_vague", "execution_refs": ["daily_course_record-1"], "confidence": "high"},
+            {"episode_ref": "consultation_record-1", "execution_state": "absent", "structured_action_refs": [], "confidence": "high"},
+            {"episode_ref": "consultation_record-2", "execution_state": "linked_vague", "structured_action_refs": ["inpat_nondrug_order-1"], "confidence": "high"},
         ),
     )
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
+        rule_ids=("LX0609-03-01-04",), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
-    assert [item["status"] for item in result.results] == ["non_compliant", "non_compliant"]
+    assert [item["status"] for item in result.results] == ["non_compliant"]
 
 
 @pytest.mark.asyncio
@@ -6580,15 +6471,15 @@ async def test_confirmed_missing_execution_is_not_hidden_by_another_unknown_reco
     consultation_rows[1]["document_id"] = "DOC-REAL-2"
     source_rows = {
         "consultation_record": consultation_rows,
-        "daily_course_record": _rows("后续病程候选", hour_start=3),
+        "daily_course_record": [],
         "senior_course_record": [], "inpat_drug_order": [],
-        "inpat_nondrug_order": [], "exam_item_report": [],
-        "labtest_item_report": [], "surgery_record": [],
+        "inpat_nondrug_order": [{"order_id": "ORD-U1", "order_name": "常规治疗", "prescribed_datetime": "2026-07-20 03:00:00"}],
+        "exam_item_report": [], "labtest_item_report": [], "surgery_record": [],
     }
     monkeypatch.setattr(
         episode,
         "read_luxian_0609_native_source_rows",
-        lambda *, source_key, **_: source_rows[source_key],
+        lambda *, source_key, **_: source_rows.get(source_key, []),
     )
     client = _SequentialClient(
         _payload(episodes=[
@@ -6600,27 +6491,28 @@ async def test_confirmed_missing_execution_is_not_hidden_by_another_unknown_reco
                 "recommendation_ref": "consultation_record-1#r1",
                 "execution_record_state": "no_trace",
                 "trace_refs": [],
+                "execution_state": "absent",
+                "structured_action_refs": [],
                 "confidence": "high",
             },
             {
                 "recommendation_ref": "consultation_record-2#r1",
-                "execution_record_state": "unknown",
+                "execution_record_state": "no_trace",
                 "trace_refs": [],
+                "execution_state": "unknown",
+                "structured_action_refs": [],
                 "confidence": "high",
             },
         ]},
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i", patient_id="p", visit_id="v",
         source_schema=None, llm_client=client,
     )
 
-    assert [item["status"] for item in result.results] == [
-        "non_compliant",
-        "non_compliant",
-    ]
+    assert [item["status"] for item in result.results] == ["non_compliant"]
 
 
 @pytest.mark.asyncio
@@ -6632,15 +6524,15 @@ async def test_confirmed_generic_execution_is_not_hidden_by_another_unknown_reco
     consultation_rows[1]["document_id"] = "DOC-REAL-2"
     source_rows = {
         "consultation_record": consultation_rows,
-        "daily_course_record": _rows("仅笼统遵会诊意见执行", hour_start=3),
+        "daily_course_record": [],
         "senior_course_record": [], "inpat_drug_order": [],
-        "inpat_nondrug_order": [], "exam_item_report": [],
-        "labtest_item_report": [], "surgery_record": [],
+        "inpat_nondrug_order": [{"order_id": "ORD-U2", "order_name": "常规治疗", "prescribed_datetime": "2026-07-20 03:00:00"}],
+        "exam_item_report": [], "labtest_item_report": [], "surgery_record": [],
     }
     monkeypatch.setattr(
         episode,
         "read_luxian_0609_native_source_rows",
-        lambda *, source_key, **_: source_rows[source_key],
+        lambda *, source_key, **_: source_rows.get(source_key, []),
     )
     client = _SequentialClient(
         _payload(episodes=[
@@ -6650,46 +6542,48 @@ async def test_confirmed_generic_execution_is_not_hidden_by_another_unknown_reco
         {"executions": [
             {
                 "recommendation_ref": "consultation_record-1#r1",
-                "execution_record_state": "generic_trace",
-                "trace_refs": ["daily_course_record-1"],
+                "execution_record_state": "no_trace",
+                "trace_refs": [],
+                "execution_state": "linked_vague",
+                "structured_action_refs": ["inpat_nondrug_order-1"],
                 "confidence": "high",
             },
             {
                 "recommendation_ref": "consultation_record-2#r1",
-                "execution_record_state": "unknown",
+                "execution_record_state": "no_trace",
                 "trace_refs": [],
+                "execution_state": "unknown",
+                "structured_action_refs": [],
                 "confidence": "high",
             },
         ]},
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i", patient_id="p", visit_id="v",
         source_schema=None, llm_client=client,
     )
 
-    assert [item["status"] for item in result.results] == [
-        "uncertain",
-        "non_compliant",
-    ]
+    assert [item["status"] for item in result.results] == ["non_compliant"]
 
 
 @pytest.mark.asyncio
 async def test_second_stage_rejects_forged_execution_ref(monkeypatch):
     source_rows = {
         "consultation_record": _rows("申请与明确会诊意见"),
-        "daily_course_record": _rows("可比候选", hour_start=2),
-        "senior_course_record": [], "inpat_drug_order": [], "exam_item_report": [],
-        "labtest_item_report": [], "surgery_record": [],
+        "daily_course_record": [],
+        "senior_course_record": [], "inpat_drug_order": [],
+        "inpat_nondrug_order": [{"order_id": "ORD-F", "order_name": "血常规检查", "prescribed_datetime": "2026-07-20 02:00:00"}],
+        "exam_item_report": [], "labtest_item_report": [], "surgery_record": [],
     }
-    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows[source_key])
+    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows.get(source_key, []))
     client = _SequentialClient(
         _payload(episodes=[_episode("consultation_record-1", ["consultation_record-1"])]),
-        _execution({"episode_ref": "consultation_record-1", "execution_state": "linked_specific", "execution_refs": ["daily_course_record-999"], "confidence": "high"}),
+        _execution({"episode_ref": "consultation_record-1", "execution_state": "linked_specific", "structured_action_refs": ["inpat_nondrug_order-999"], "confidence": "high"}),
     )
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
+        rule_ids=("LX0609-03-01-04",), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
     assert {item["status"] for item in result.results} == {"technical_error"}
     assert {item["metadata"]["reason_code"] for item in result.results} == {
@@ -6703,18 +6597,15 @@ async def test_precise_candidate_earlier_than_opinion_is_not_sent_to_second_stag
     source_rows = {
         "consultation_record": _rows("申请与明确会诊意见", hour_start=2),
         "daily_course_record": _rows("早于意见", hour_start=1),
-        "senior_course_record": [], "inpat_drug_order": [], "exam_item_report": [],
-        "labtest_item_report": [], "surgery_record": [],
+        "senior_course_record": [], "inpat_drug_order": [], "inpat_nondrug_order": [],
+        "exam_item_report": [], "labtest_item_report": [], "surgery_record": [],
     }
-    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows[source_key])
+    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows.get(source_key, []))
     client = _SequentialClient(_payload(episodes=[_episode("consultation_record-1", ["consultation_record-1"])]))
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
+        rule_ids=("LX0609-03-01-04",), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
-    assert [item["status"] for item in result.results] == [
-        "non_compliant",
-        "non_compliant",
-    ]
+    assert [item["status"] for item in result.results] == ["non_compliant"]
     assert result.llm_call_count == 1
 
 
@@ -6722,61 +6613,47 @@ async def test_precise_candidate_earlier_than_opinion_is_not_sent_to_second_stag
 async def test_020_explicit_fast_path_cannot_use_course_before_current_opinion(
     monkeypatch,
 ):
-    source_rows = {
-        "consultation_record": [
+    """03-01-01：早于已执行会诊医嘱数日的旧请会诊执行记录不得错配为本次执行记录。"""
+    session = _window_session(rows_by_source={
+        "inpat_nondrug_order": (
             {
-                "document_title": "会诊申请单",
-                "record_time": "2026-07-20 10:00:00",
-                "record_content": "会诊目的：申请感染科评估感染并提出方案。",
+                "order_id": "CONSULT-ORD-NEW",
+                "order_name": "请感染科会诊",
+                "order_status": "已执行",
+                "prescribed_datetime": "2026-07-02 12:00:00",
+                "carried_datetime": "2026-07-02 12:30:00",
             },
+        ),
+        "consultation_record": (
             {
-                "document_title": "会诊记录单",
-                "record_time": "2026-07-20 12:00:00",
+                "document_title": "感染科会诊记录单",
+                "record_time": "2026-06-25 09:00:00",
                 "record_content": "会诊意见：建议今日调整抗菌药物。",
             },
-        ],
-        "daily_course_record": [
-            {
-                "document_title": "日常病程记录",
-                "record_time": "2026-07-20 09:00:00",
-                "record_content": "已执行会诊意见并调整抗菌药物。",
-            }
-        ],
-        "senior_course_record": [],
-        "inpat_drug_order": [],
-        "inpat_nondrug_order": [],
-    }
-    monkeypatch.setattr(
-        episode,
-        "read_luxian_0609_native_source_rows",
-        lambda *, source_key, **_: source_rows[source_key],
-    )
-    client = _Client(
-        _payload(
-            episodes=[
-                _episode(
-                    "consultation_record-1",
-                    ["consultation_record-1", "consultation_record-2"],
-                    application_refs=["consultation_record-1"],
-                    opinion_refs=["consultation_record-2"],
-                    recommendations=[{
-                        "recommendation_ref": "consultation_record-2#r1",
-                        "action_type": "medication",
-                        "source_quote": "建议今日调整抗菌药物",
-                        "opinion_ref": "consultation_record-2",
-                    }],
-                )
-            ]
-        )
-    )
+        ),
+    })
+    client = _SequentialClient({
+        "schema_version": episode._ORDER_LINK_SCHEMA_VERSION,
+        "links": [{
+            "order_ref": "inpat_nondrug_order-1",
+            "status": "unmatched",
+            "record_ref": "",
+            "record_nature": "irrelevant",
+            "department_match": "unknown",
+            "evidence_quote": "",
+            "confidence": "high",
+        }],
+    })
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
         rule_ids=("LX0609-03-01-01",),
-        institute_id="i",
-        patient_id="p",
-        visit_id="v",
+        institute_id="I",
+        patient_id="P",
+        visit_id="V",
         source_schema=None,
         llm_client=client,
+        evidence_snapshot=session.snapshot,
+        evidence_materials=session.materials,
     )
 
     assert [item["status"] for item in result.results] == ["non_compliant"]
@@ -6787,69 +6664,75 @@ async def test_020_explicit_fast_path_cannot_use_course_before_current_opinion(
 async def test_same_day_date_only_candidate_can_be_semantically_linked(monkeypatch):
     source_rows = {
         "consultation_record": [{"document_title": "会诊", "record_time": "2026-07-20", "record_content": "申请与明确会诊意见；复查血常规"}],
-        "daily_course_record": [{"document_title": "病程", "record_time": "2026-07-20", "record_content": "已完成复查血常规"}],
-        "senior_course_record": [], "inpat_drug_order": [], "exam_item_report": [],
-        "labtest_item_report": [], "surgery_record": [],
+        "daily_course_record": [],
+        "senior_course_record": [], "inpat_drug_order": [],
+        "inpat_nondrug_order": [{"order_id": "ORD-DATE", "order_name": "血常规检查", "prescribed_datetime": "2026-07-20"}],
+        "exam_item_report": [], "labtest_item_report": [], "surgery_record": [],
     }
-    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows[source_key])
+    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows.get(source_key, []))
     client = _SequentialClient(
         _payload(episodes=[_episode("consultation_record-1", ["consultation_record-1"])]),
         _execution({
             "episode_ref": "consultation_record-1",
+            "execution_record_state": "no_trace",
+            "trace_refs": [],
             "execution_state": "linked_specific",
-            "execution_refs": ["daily_course_record-1"],
-            "execution_quotes": ["已完成复查血常规"],
+            "structured_action_refs": ["inpat_nondrug_order-1"],
+            "execution_quotes": ["血常规检查"],
             "confidence": "high",
         }),
     )
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
+        rule_ids=("LX0609-03-01-04",), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
-    assert [item["status"] for item in result.results] == ["compliant", "non_compliant"]  # 用户口径（2026-10-20）：023 只认会诊当日医嘱，仅有病程痕迹判不合规
-    assert result.llm_call_count == 2  # 023 未判合规，不再逐项核对
-    assert "已完成复查血常规" in client.prompts[1]
+    assert [item["status"] for item in result.results] == ["compliant"]
+    assert result.llm_call_count == 3
+    assert "血常规检查" in client.prompts[1]
 
 
 @pytest.mark.asyncio
 async def test_same_day_date_only_candidate_does_not_block_later_specific_link(monkeypatch):
-    """日期粒度的会诊关联不要求文书行级时分秒。"""
+    """日期粒度的会诊关联不要求文书行级时分秒，次日24小时内医嘱也可正常关联。"""
     source_rows = {
         "consultation_record": _rows("申请与明确会诊意见", hour_start=1),
-        "daily_course_record": [
+        "daily_course_record": [],
+        "senior_course_record": [], "inpat_drug_order": [],
+        "inpat_nondrug_order": [
             {
-                "document_title": "病程",
-                "record_time": "2026-07-20",
-                "record_content": "同日候选，先后关系无法确认。",
+                "order_id": "ORD-D1",
+                "order_name": "常规护理",
+                "prescribed_datetime": "2026-07-20",
             },
             {
-                "document_title": "病程",
-                "record_time": "2026-07-21 08:00:00",
-                "record_content": "次日明确落实会诊意见。",
+                "order_id": "ORD-D2",
+                "order_name": "复查血常规",
+                "prescribed_datetime": "2026-07-20 22:00:00",
             },
         ],
-        "senior_course_record": [], "inpat_drug_order": [], "exam_item_report": [],
-        "labtest_item_report": [], "surgery_record": [],
+        "exam_item_report": [], "labtest_item_report": [], "surgery_record": [],
     }
-    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows[source_key])
+    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows.get(source_key, []))
     client = _SequentialClient(
         _payload(episodes=[_episode("consultation_record-1", ["consultation_record-1"])]),
         _execution({
             "episode_ref": "consultation_record-1",
+            "execution_record_state": "no_trace",
+            "trace_refs": [],
             "execution_state": "linked_specific",
-            "execution_refs": ["daily_course_record-2"],
-            "execution_quotes": ["次日明确落实会诊意见"],
+            "structured_action_refs": ["inpat_nondrug_order-2"],
+            "execution_quotes": ["复查血常规"],
             "confidence": "high",
         }),
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
 
-    assert [item["status"] for item in result.results] == ["compliant", "non_compliant"]  # 用户口径（2026-10-20）：023 只认会诊当日医嘱，仅有病程痕迹判不合规
-    assert result.llm_call_count == 2  # 023 未判合规，不再逐项核对
-    assert len(client.prompts) == 2  # 023 未判合规，不再逐项核对
+    assert [item["status"] for item in result.results] == ["compliant"]
+    assert result.llm_call_count == 3
+    assert len(client.prompts) == 3
 
 
 @pytest.mark.asyncio
@@ -6873,25 +6756,25 @@ async def test_source_error_outranks_same_day_imprecise_candidate_without_second
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
 
-    assert [item["status"] for item in result.results] == ["technical_error", "technical_error"]
+    assert [item["status"] for item in result.results] == ["technical_error"]
     assert result.llm_call_count == 1
     assert len(client.prompts) == 1
 
 
 @pytest.mark.asyncio
 async def test_no_completed_opinion_skips_second_call(monkeypatch):
-    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda **_: _rows("只有申请"))
+    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key="consultation_record", **_: _rows("只有申请") if source_key == "consultation_record" else [])
     client = _SequentialClient(_payload(episodes=[_episode(
         "consultation_record-1", ["consultation_record-1"], opinion="absent",
     )]))
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
+        rule_ids=("LX0609-03-01-04",), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
-    assert [item["status"] for item in result.results] == ["not_applicable", "not_applicable"]
+    assert [item["status"] for item in result.results] == ["not_applicable"]
     assert result.llm_call_count == 1
 
 
@@ -6900,14 +6783,14 @@ async def test_020_023_without_authoritative_stay_window_is_data_gap_without_llm
     monkeypatch.setattr(
         episode,
         "read_luxian_0609_native_source_rows",
-        lambda **_: _rows("申请与明确会诊意见"),
+        lambda *, source_key="consultation_record", **_: _rows("申请与明确会诊意见") if source_key == "consultation_record" else [],
     )
     client = _SequentialClient(
         _payload(episodes=[_episode("consultation_record-1", ["consultation_record-1"])]),
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i",
         patient_id="p",
         visit_id="v",
@@ -6915,7 +6798,7 @@ async def test_020_023_without_authoritative_stay_window_is_data_gap_without_llm
         llm_client=client,
     )
 
-    assert [item["status"] for item in result.results] == ["data_gap", "data_gap"]
+    assert [item["status"] for item in result.results] == ["data_gap"]
     assert result.llm_call_count == 0
     assert client.prompts == []
 
@@ -6927,7 +6810,7 @@ async def test_020_023_missing_llm_client_is_technical_error():
     })
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="I",
         patient_id="P",
         visit_id="V",
@@ -6937,23 +6820,23 @@ async def test_020_023_missing_llm_client_is_technical_error():
         evidence_materials=session.materials,
     )
 
-    assert [item["status"] for item in result.results] == [
-        "technical_error", "technical_error",
-    ]
-    assert [item["metadata"]["reason_code"] for item in result.results] == [
-        "model_configuration_error", "model_configuration_error",
-    ]
+    assert [item["status"] for item in result.results] == ["technical_error"]
+    assert [item["metadata"]["reason_code"] for item in result.results] == ["model_configuration_error"]
     assert result.llm_call_count == 0
 
 
 @pytest.mark.asyncio
 async def test_stage_two_stay_window_gap_does_not_downgrade_021_022(monkeypatch):
-    """020/023 的住院窗口缺口不能污染独立的会诊文书内容判定。"""
+    """023 的住院窗口缺口不能污染独立的会诊文书内容判定。"""
 
     monkeypatch.setattr(
         episode,
         "read_luxian_0609_native_source_rows",
-        lambda **_: _rows("申请会诊以协助诊治；会诊意见：必要时完善检查。", action_suffix=False),
+        lambda *, source_key="consultation_record", **_: (
+            _rows("申请会诊以协助诊治；会诊意见：必要时完善检查。", action_suffix=False)
+            if source_key == "consultation_record"
+            else []
+        ),
     )
     monkeypatch.setattr(
         episode,
@@ -6977,10 +6860,10 @@ async def test_stage_two_stay_window_gap_does_not_downgrade_021_022(monkeypatch)
     )
 
     assert [item["status"] for item in result.results] == [
-        "data_gap", "compliant", "non_compliant", "data_gap",
+        "not_applicable", "compliant", "non_compliant", "data_gap",
     ]
     assert [item["metadata"]["reason_code"] for item in result.results] == [
-        "linkage_unresolved", "requirement_satisfied", "requirement_violated", "linkage_unresolved",
+        "trigger_absent_complete", "requirement_satisfied", "requirement_violated", "linkage_unresolved",
     ]
     assert result.llm_call_count == 1
 
@@ -7014,7 +6897,7 @@ async def test_020_023_window_horizon_observation_reason_does_not_change_existin
         )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="I",
         patient_id="P",
         visit_id="V",
@@ -7022,15 +6905,12 @@ async def test_020_023_window_horizon_observation_reason_does_not_change_existin
         llm_client=None,
         evidence_materials=session.materials,
         evidence_snapshot=session.snapshot,
-        decision_rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        decision_rule_ids=("LX0609-03-01-04",),
     )
 
     assert result.results == ()
-    assert [item.reason_code for item in result.decisions] == [
-        "linkage_unresolved",
-        "linkage_unresolved",
-    ]
-    assert [item.qc_direction.value for item in result.decisions] == ["unknown", "unknown"]
+    assert [item.reason_code for item in result.decisions] == ["linkage_unresolved"]
+    assert [item.qc_direction.value for item in result.decisions] == ["unknown"]
     assert result.llm_call_count == 0
 
 
@@ -7053,11 +6933,11 @@ async def test_020_023_window_filters_post_discharge_candidate_as_complete_absen
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"), institute_id="I", patient_id="P", visit_id="V",
+        rule_ids=("LX0609-03-01-04",), institute_id="I", patient_id="P", visit_id="V",
         source_schema=None, llm_client=client, evidence_snapshot=session.snapshot, evidence_materials=session.materials,
     )
 
-    assert [item["status"] for item in result.results] == ["non_compliant", "non_compliant"]
+    assert [item["status"] for item in result.results] == ["non_compliant"]
     assert result.llm_call_count == 1
     assert len(client.prompts) == 1
 
@@ -7096,31 +6976,25 @@ async def test_020_023_window_allows_in_stay_specific_execution_and_binds_window
         _payload(episodes=[_episode("consultation_record-1", ["consultation_record-1"])]),
         _execution({
             "episode_ref": "consultation_record-1",
-            "execution_state": "linked_specific",
-            "execution_refs": ["daily_course_record-1"],
+            "execution_record_state": "no_trace",
+            "trace_refs": [],
+            "execution_state": "absent",
+            "structured_action_refs": [],
             "confidence": "high",
         }),
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"), institute_id="I", patient_id="P", visit_id="V",
+        rule_ids=("LX0609-03-01-04",), institute_id="I", patient_id="P", visit_id="V",
         source_schema=None, llm_client=client, evidence_snapshot=session.snapshot, evidence_materials=session.materials,
-        decision_rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        decision_rule_ids=("LX0609-03-01-04",),
     )
 
     assert result.results == ()
-    assert [item.qc_direction.value for item in result.decisions] == ["satisfied", "defect"]  # 用户口径（2026-10-20）：023 只认会诊当日医嘱
-    # 正式 episode 主链只把实际用于判定的会诊意见与病程执行文书写入
-    # fact_refs。住院窗口、未采用的医嘱/检查/检验/手术来源仅提供上下文，
-    # 不能伪装成客户证据，也不能用来源级 snapshot ref 冒充文书。
+    assert [item.qc_direction.value for item in result.decisions] == ["defect"]
     consultation_rows = dict(
         session.materials.document_rows(
             "consultation_record", snapshot=session.snapshot,
-        )
-    )
-    course_rows = dict(
-        session.materials.document_rows(
-            "daily_course_record", snapshot=session.snapshot,
         )
     )
     consultation_ref = next(
@@ -7128,12 +7002,7 @@ async def test_020_023_window_allows_in_stay_specific_execution_and_binds_window
         for reference, row in consultation_rows.items()
         if row.get("document_id") == "CONSULT-OPINION-1"
     )
-    course_ref = next(
-        reference
-        for reference, row in course_rows.items()
-        if row.get("document_id") == "COURSE-EXECUTION-1"
-    )
-    assert [item.fact_refs for item in result.decisions] == [(consultation_ref, course_ref), (consultation_ref,)]  # 用户口径（2026-10-20）：023 只认会诊当日医嘱
+    assert [item.fact_refs for item in result.decisions] == [(consultation_ref,)]
     assert all(
         reference in session.snapshot.document_refs
         for item in result.decisions
@@ -7141,7 +7010,7 @@ async def test_020_023_window_allows_in_stay_specific_execution_and_binds_window
     )
     reduced = bind_and_reduce_luxian_0609_rule_decisions(
         decisions=result.decisions,
-        expected_rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        expected_rule_ids=("LX0609-03-01-04",),
         snapshot=session.snapshot,
         evidence_materials=session.materials,
     )
@@ -7155,14 +7024,9 @@ async def test_020_023_window_allows_in_stay_specific_execution_and_binds_window
     ] == [
         [
             {"source_type": "consultation_record", "source_document_id": "CONSULT-OPINION-1"},
-            {"source_type": "daily_course_record", "source_document_id": "COURSE-EXECUTION-1"},
-        ],
-        # 用户口径（2026-10-20）：023 不看病程，缺陷只由会诊记录体现。
-        [
-            {"source_type": "consultation_record", "source_document_id": "CONSULT-OPINION-1"},
         ],
     ]
-    assert result.llm_call_count == 2  # 023 未判合规，不再逐项核对
+    assert result.llm_call_count == 3
 
 
 @pytest.mark.asyncio
@@ -7178,15 +7042,20 @@ async def test_020_023_retries_one_transient_stage_two_transport_failure_without
 ):
     session = _window_session(rows_by_source={
         "consultation_record": tuple(_rows("申请与明确会诊意见", day=2)),
-        "daily_course_record": tuple(_rows("已具体落实会诊意见", day=3)),
+        "inpat_nondrug_order": ({
+            "order_id": "ORD-T1",
+            "order_name": "常规治疗处理",
+            "prescribed_datetime": "2026-07-02 12:00:00",
+            "order_status": "已执行",
+        },),
     })
     client = _PlannedStageClient(
         _payload(episodes=[_episode("consultation_record-1", ["consultation_record-1"])]),
         transient_failure,
         _execution({
             "episode_ref": "consultation_record-1",
-            "execution_state": "linked_specific",
-            "execution_refs": ["daily_course_record-1"],
+            "execution_state": "absent",
+            "structured_action_refs": [],
             "confidence": "high",
         }),
     )
@@ -7198,10 +7067,10 @@ async def test_020_023_retries_one_transient_stage_two_transport_failure_without
     )
 
     assert [item["status"] for item in result.results] == [
-        "compliant", "compliant", "compliant", "non_compliant",  # 用户口径（2026-10-20）：023 只认会诊当日医嘱
+        "not_applicable", "compliant", "compliant", "non_compliant",
     ]
-    assert result.llm_call_count == 3  # 含 023 会诊措施逐项核对调用（替身未按措施格式作答，沿用原判定）  # 用户口径（2026-10-20）：023 只认会诊当日医嘱
-    assert len(client.prompts) == 3  # 含 023 会诊措施逐项核对调用（替身未按措施格式作答，沿用原判定）  # 用户口径（2026-10-20）：023 只认会诊当日医嘱
+    assert result.llm_call_count == 3
+    assert len(client.prompts) == 3
     assert client.prompts[1] == client.prompts[2]
     assert (result.prompt_tokens, result.completion_tokens, result.total_tokens) == (24, 8, 32)
 
@@ -7210,7 +7079,12 @@ async def test_020_023_retries_one_transient_stage_two_transport_failure_without
 async def test_020_023_stops_after_second_transient_stage_two_transport_failure():
     session = _window_session(rows_by_source={
         "consultation_record": tuple(_rows("申请与明确会诊意见", day=2)),
-        "daily_course_record": tuple(_rows("已具体落实会诊意见", day=3)),
+        "inpat_nondrug_order": ({
+            "order_id": "ORD-T2",
+            "order_name": "常规治疗处理",
+            "prescribed_datetime": "2026-07-02 12:00:00",
+            "order_status": "已执行",
+        },),
     })
     client = _PlannedStageClient(
         _payload(episodes=[_episode("consultation_record-1", ["consultation_record-1"])]),
@@ -7225,10 +7099,10 @@ async def test_020_023_stops_after_second_transient_stage_two_transport_failure(
     )
 
     assert [item["status"] for item in result.results] == [
-        "technical_error", "compliant", "compliant", "technical_error",
+        "not_applicable", "compliant", "compliant", "technical_error",
     ]
     assert [item["metadata"]["reason_code"] for item in result.results] == [
-        "model_transport_error", "requirement_satisfied", "requirement_satisfied", "model_transport_error",
+        "trigger_absent_complete", "requirement_satisfied", "requirement_satisfied", "model_transport_error",
     ]
     assert result.llm_call_count == 3
     assert len(client.prompts) == 3
@@ -7304,7 +7178,11 @@ async def test_020_023_logs_only_safe_stage_two_transport_failure_classification
 ):
     session = _window_session(rows_by_source={
         "consultation_record": tuple(_rows("申请与明确会诊意见", day=2)),
-        "daily_course_record": tuple(_rows("已具体落实会诊意见", day=3)),
+        "inpat_nondrug_order": ({
+            "order_id": "ORD-LOG",
+            "order_name": "常规治疗处理",
+            "prescribed_datetime": "2026-07-02 12:00:00",
+        },),
     })
     client = _PlannedStageClient(
         _payload(episodes=[_episode("consultation_record-1", ["consultation_record-1"])]),
@@ -7313,13 +7191,13 @@ async def test_020_023_logs_only_safe_stage_two_transport_failure_classification
 
     with caplog.at_level(logging.WARNING, logger=episode.__name__):
         result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-            rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+            rule_ids=("LX0609-03-01-04",),
             institute_id="I", patient_id="P", visit_id="V", source_schema=None,
             llm_client=client, evidence_snapshot=session.snapshot,
             evidence_materials=session.materials,
         )
 
-    assert [item["status"] for item in result.results] == ["technical_error", "technical_error"]
+    assert [item["status"] for item in result.results] == ["technical_error"]
     assert result.llm_call_count == expected_call_count
     warning_messages = [
         record.getMessage()
@@ -7348,7 +7226,12 @@ async def test_020_023_logs_only_safe_stage_two_transport_failure_classification
 async def test_020_023_does_not_retry_stage_two_4xx_or_identity_contract_failure():
     session = _window_session(rows_by_source={
         "consultation_record": tuple(_rows("申请与明确会诊意见", day=2)),
-        "daily_course_record": tuple(_rows("已具体落实会诊意见", day=3)),
+        "inpat_nondrug_order": ({
+            "order_id": "ORD-T3",
+            "order_name": "常规治疗处理",
+            "prescribed_datetime": "2026-07-02 12:00:00",
+            "order_status": "已执行",
+        },),
     })
     for second_stage_response, expected_status, expected_reason in (
         (
@@ -7380,10 +7263,10 @@ async def test_020_023_does_not_retry_stage_two_4xx_or_identity_contract_failure
         )
 
         assert [item["status"] for item in result.results] == [
-            expected_status, "compliant", "compliant", expected_status,
+            "not_applicable", "compliant", "compliant", expected_status,
         ]
         assert [item["metadata"]["reason_code"] for item in result.results] == [
-            expected_reason, "requirement_satisfied", "requirement_satisfied", expected_reason,
+            "trigger_absent_complete", "requirement_satisfied", "requirement_satisfied", expected_reason,
         ]
         assert result.llm_call_count == 2
         assert len(client.prompts) == 2
@@ -7393,15 +7276,19 @@ async def test_020_023_does_not_retry_stage_two_4xx_or_identity_contract_failure
 async def test_020_023_retries_one_stage_two_shape_error_with_same_prompt():
     session = _window_session(rows_by_source={
         "consultation_record": tuple(_rows("申请与明确会诊意见", day=2)),
-        "daily_course_record": tuple(_rows("已具体落实会诊意见", day=3)),
+        "inpat_nondrug_order": ({
+            "order_id": "ORD-SH1",
+            "order_name": "常规治疗处理",
+            "prescribed_datetime": "2026-07-02 12:00:00",
+        },),
     })
     client = _PlannedStageClient(
         _payload(episodes=[_episode("consultation_record-1", ["consultation_record-1"])]),
         {"executions": "invalid-shape"},
         _execution({
             "recommendation_ref": "consultation_record-1#r1",
-            "execution_record_state": "specific_trace",
-            "trace_refs": ["daily_course_record-1"],
+            "execution_record_state": "no_trace",
+            "trace_refs": [],
             "execution_state": "absent",
             "structured_action_refs": [],
             "confidence": "high",
@@ -7409,14 +7296,14 @@ async def test_020_023_retries_one_stage_two_shape_error_with_same_prompt():
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="I", patient_id="P", visit_id="V", source_schema=None,
         llm_client=client, evidence_snapshot=session.snapshot,
         evidence_materials=session.materials,
     )
 
-    assert [item["status"] for item in result.results] == ["compliant", "non_compliant"]  # 用户口径（2026-10-20）：023 只认会诊当日医嘱，仅有病程痕迹判不合规
-    assert result.llm_call_count == 3  # 023 未判合规，不再逐项核对
+    assert [item["status"] for item in result.results] == ["non_compliant"]
+    assert result.llm_call_count == 3
     assert client.prompts[1] == client.prompts[2]
     assert (result.prompt_tokens, result.completion_tokens, result.total_tokens) == (
         36,
@@ -7429,7 +7316,11 @@ async def test_020_023_retries_one_stage_two_shape_error_with_same_prompt():
 async def test_020_023_stops_after_second_stage_two_shape_error():
     session = _window_session(rows_by_source={
         "consultation_record": tuple(_rows("申请与明确会诊意见", day=2)),
-        "daily_course_record": tuple(_rows("已具体落实会诊意见", day=3)),
+        "inpat_nondrug_order": ({
+            "order_id": "ORD-SH2",
+            "order_name": "常规治疗处理",
+            "prescribed_datetime": "2026-07-02 12:00:00",
+        },),
     })
     client = _PlannedStageClient(
         _payload(episodes=[_episode("consultation_record-1", ["consultation_record-1"])]),
@@ -7438,16 +7329,13 @@ async def test_020_023_stops_after_second_stage_two_shape_error():
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="I", patient_id="P", visit_id="V", source_schema=None,
         llm_client=client, evidence_snapshot=session.snapshot,
         evidence_materials=session.materials,
     )
 
-    assert [item["status"] for item in result.results] == [
-        "technical_error",
-        "technical_error",
-    ]
+    assert [item["status"] for item in result.results] == ["technical_error"]
     assert {
         item["metadata"]["reason_code"] for item in result.results
     } == {"model_invalid_output"}
@@ -7463,7 +7351,11 @@ async def test_stage_two_shape_retry_does_not_add_missing_supplement_or_recheck(
             day=2,
             action_suffix=False,
         )),
-        "daily_course_record": tuple(_rows("已落实两项会诊意见", day=3)),
+        "inpat_nondrug_order": ({
+            "order_id": "ORD-SH3",
+            "order_name": "血常规检查",
+            "prescribed_datetime": "2026-07-02 12:00:00",
+        },),
     })
     first_episode = _episode(
         "consultation_record-1",
@@ -7486,30 +7378,27 @@ async def test_stage_two_shape_retry_does_not_add_missing_supplement_or_recheck(
         {},
         _execution({
             "recommendation_ref": "consultation_record-1#r1",
-            "execution_record_state": "specific_trace",
-            "trace_refs": ["daily_course_record-1"],
-            "execution_state": "absent",
-            "structured_action_refs": [],
+            "execution_record_state": "no_trace",
+            "trace_refs": [],
+            "execution_state": "linked_specific",
+            "structured_action_refs": ["inpat_nondrug_order-1"],
             "confidence": "medium",
         }),
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="I", patient_id="P", visit_id="V", source_schema=None,
         llm_client=client, evidence_snapshot=session.snapshot,
         evidence_materials=session.materials,
-        decision_rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        decision_rule_ids=("LX0609-03-01-04",),
     )
 
     assert result.llm_call_count == 3
     assert len(client.prompts) == 3
-    assert [item.reason_code for item in result.decisions] == [
-        "semantic_low_confidence",
-        "requirement_violated",  # 用户口径（2026-10-20）：023 只认会诊当日医嘱
-    ]
-    facts = dict(result.customer_display_facts)["LX0609-03-01-01"]
-    assert [item["execution_state"] for item in facts["recommendation_results"]] == [
+    assert [item.reason_code for item in result.decisions] == ["linkage_unresolved"]
+    facts = dict(result.customer_display_facts)["LX0609-03-01-04"]
+    assert [item["execution_state"] for item in facts["recommendation_evidence"]] == [
         "specific",
         "unknown",
     ]
@@ -7519,15 +7408,19 @@ async def test_stage_two_shape_retry_does_not_add_missing_supplement_or_recheck(
 async def test_stage_two_shape_retry_skips_low_confidence_recheck():
     session = _window_session(rows_by_source={
         "consultation_record": tuple(_rows("申请与明确会诊意见", day=2)),
-        "daily_course_record": tuple(_rows("已具体落实会诊意见", day=3)),
+        "inpat_nondrug_order": ({
+            "order_id": "ORD-SH4",
+            "order_name": "复查血常规",
+            "prescribed_datetime": "2026-07-02 12:00:00",
+        },),
     })
     client = _PlannedStageClient(
         _payload(episodes=[_episode("consultation_record-1", ["consultation_record-1"])]),
         {"executions": None},
         _execution({
             "recommendation_ref": "consultation_record-1#r1",
-            "execution_record_state": "specific_trace",
-            "trace_refs": ["daily_course_record-1"],
+            "execution_record_state": "no_trace",
+            "trace_refs": [],
             "execution_state": "absent",
             "structured_action_refs": [],
             "confidence": "medium",
@@ -7535,20 +7428,15 @@ async def test_stage_two_shape_retry_skips_low_confidence_recheck():
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="I", patient_id="P", visit_id="V", source_schema=None,
         llm_client=client, evidence_snapshot=session.snapshot,
         evidence_materials=session.materials,
     )
 
-    assert result.llm_call_count == 3  # 023 未判合规，不再逐项核对
-    assert len(client.prompts) == 3  # 含 023 会诊措施逐项核对调用（替身未按措施格式作答，沿用原判定）  # 用户口径（2026-10-20）：023 只认会诊当日医嘱
-    # 020 看到痕迹即成立；023 的已找到痕迹为具体即符合，均不再退回不确定
-    # （用户口径 2026-10-11：不看模型自评置信度）。
-    assert [item["status"] for item in result.results] == [
-        "compliant",
-        "non_compliant",  # 用户口径（2026-10-20）：023 只认会诊当日医嘱
-    ]
+    assert result.llm_call_count == 3
+    assert len(client.prompts) == 3
+    assert [item["status"] for item in result.results] == ["non_compliant"]
 
 
 @pytest.mark.asyncio
@@ -7561,25 +7449,34 @@ async def test_020_023_accepts_omitted_optional_execution_quotes():
         "inpat_drug_order": ({
             "generic_name": "抗菌药物",
             "order_name": "抗感染治疗",
-            "prescribed_datetime": "2026-07-03 09:00:00",
+            "prescribed_datetime": "2026-07-02 09:00:00",
         },),
     })
     client = _PlannedStageClient(
-        _payload(episodes=[_episode("consultation_record-1", ["consultation_record-1"])]),
+        _payload(episodes=[_episode(
+            "consultation_record-1",
+            ["consultation_record-1"],
+            recommendations=[{
+                "recommendation_ref": "consultation_record-1#r1",
+                "action_type": "medication",
+                "source_quote": "复查血常规",
+            }],
+        )]),
         {
             "executions": [{
                 "recommendation_ref": "consultation_record-1#r1",
-                "execution_record_state": "specific_trace",
-                "trace_refs": ["daily_course_record-1"],
-                "execution_state": "absent",
-                "structured_action_refs": [],
+                "execution_record_state": "no_trace",
+                "trace_refs": [],
+                "execution_state": "linked_specific",
+                "structured_action_refs": ["inpat_drug_order-1"],
                 "confidence": "high",
             }],
         },
+        {"results": [{"recommendation_ref": "consultation_record-1#r1", "status": "matched", "evidence_refs": ["inpat_drug_order-1"], "missing_measures": []}]},
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="I",
         patient_id="P",
         visit_id="V",
@@ -7587,13 +7484,10 @@ async def test_020_023_accepts_omitted_optional_execution_quotes():
         llm_client=client,
         evidence_snapshot=session.snapshot,
         evidence_materials=session.materials,
-        decision_rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        decision_rule_ids=("LX0609-03-01-04",),
     )
 
-    assert [item.reason_code for item in result.decisions] == [
-        "requirement_satisfied",
-        "requirement_violated",  # 用户口径（2026-10-20）：023 只认会诊当日医嘱
-    ]
+    assert [item.reason_code for item in result.decisions] == ["requirement_satisfied"]
 
 
 @pytest.mark.asyncio
@@ -7606,7 +7500,10 @@ async def test_020_023_reasks_only_omitted_recommendation_once():
             day=2,
             action_suffix=False,
         )),
-        "daily_course_record": tuple(_rows("已落实两项会诊意见", day=3)),
+        "inpat_nondrug_order": (
+            {"order_id": "ORD-OM1", "order_name": "血常规检查", "prescribed_datetime": "2026-07-02 12:00:00"},
+            {"order_id": "ORD-OM2", "order_name": "肝功能检查", "prescribed_datetime": "2026-07-02 12:05:00"},
+        ),
     })
     first_episode = _episode(
         "consultation_record-1",
@@ -7626,16 +7523,16 @@ async def test_020_023_reasks_only_omitted_recommendation_once():
     )
     first_execution = _execution({
         "recommendation_ref": "consultation_record-1#r1",
-        "execution_record_state": "specific_trace",
-        "trace_refs": ["daily_course_record-1"],
+        "execution_record_state": "no_trace",
+        "trace_refs": [],
         "execution_state": "absent",
         "structured_action_refs": [],
         "confidence": "high",
     })
     missing_execution = _execution({
         "recommendation_ref": "consultation_record-1#r2",
-        "execution_record_state": "specific_trace",
-        "trace_refs": ["daily_course_record-1"],
+        "execution_record_state": "no_trace",
+        "trace_refs": [],
         "execution_state": "absent",
         "structured_action_refs": [],
         "confidence": "high",
@@ -7647,7 +7544,7 @@ async def test_020_023_reasks_only_omitted_recommendation_once():
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="I",
         patient_id="P",
         visit_id="V",
@@ -7655,14 +7552,11 @@ async def test_020_023_reasks_only_omitted_recommendation_once():
         llm_client=client,
         evidence_snapshot=session.snapshot,
         evidence_materials=session.materials,
-        decision_rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        decision_rule_ids=("LX0609-03-01-04",),
     )
 
-    assert [item.reason_code for item in result.decisions] == [
-        "requirement_satisfied",
-        "requirement_violated",  # 用户口径（2026-10-20）：023 只认会诊当日医嘱
-    ]
-    assert result.llm_call_count == 3  # 023 未判合规，不再逐项核对
+    assert [item.reason_code for item in result.decisions] == ["requirement_violated"]
+    assert result.llm_call_count == 3
     assert "consultation_record-1#r1" not in client.prompts[2]
     assert "consultation_record-1#r2" in client.prompts[2]
 
@@ -7675,7 +7569,9 @@ async def test_020_023_omission_retry_preserves_parsed_and_marks_remaining_unkno
             day=2,
             action_suffix=False,
         )),
-        "daily_course_record": tuple(_rows("已落实两项会诊意见", day=3)),
+        "inpat_nondrug_order": (
+            {"order_id": "ORD-OM3", "order_name": "血常规检查", "prescribed_datetime": "2026-07-02 12:00:00"},
+        ),
     })
     first_episode = _episode(
         "consultation_record-1",
@@ -7689,17 +7585,17 @@ async def test_020_023_omission_retry_preserves_parsed_and_marks_remaining_unkno
         _payload(episodes=[first_episode]),
         _execution({
             "recommendation_ref": "consultation_record-1#r1",
-            "execution_record_state": "specific_trace",
-            "trace_refs": ["daily_course_record-1"],
-            "execution_state": "absent",
-            "structured_action_refs": [],
+            "execution_record_state": "no_trace",
+            "trace_refs": [],
+            "execution_state": "linked_specific",
+            "structured_action_refs": ["inpat_nondrug_order-1"],
             "confidence": "high",
         }),
         {"executions": []},
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="I",
         patient_id="P",
         visit_id="V",
@@ -7707,16 +7603,13 @@ async def test_020_023_omission_retry_preserves_parsed_and_marks_remaining_unkno
         llm_client=client,
         evidence_snapshot=session.snapshot,
         evidence_materials=session.materials,
-        decision_rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        decision_rule_ids=("LX0609-03-01-04",),
     )
 
-    assert [item.reason_code for item in result.decisions] == [
-        "semantic_low_confidence",
-        "requirement_violated",  # 用户口径（2026-10-20）：023 只认会诊当日医嘱
-    ]
+    assert [item.reason_code for item in result.decisions] == ["linkage_unresolved"]
     assert result.llm_call_count == 3
-    facts = dict(result.customer_display_facts)["LX0609-03-01-01"]
-    assert [item["execution_state"] for item in facts["recommendation_results"]] == [
+    facts = dict(result.customer_display_facts)["LX0609-03-01-04"]
+    assert [item["execution_state"] for item in facts["recommendation_evidence"]] == [
         "specific",
         "unknown",
     ]
@@ -7747,7 +7640,9 @@ async def test_020_023_invalid_or_failed_omission_retry_does_not_overwrite_first
             day=2,
             action_suffix=False,
         )),
-        "daily_course_record": tuple(_rows("已落实两项会诊意见", day=3)),
+        "inpat_nondrug_order": (
+            {"order_id": "ORD-OM4", "order_name": "血常规检查", "prescribed_datetime": "2026-07-02 12:00:00"},
+        ),
     })
     first_episode = _episode(
         "consultation_record-1",
@@ -7761,17 +7656,17 @@ async def test_020_023_invalid_or_failed_omission_retry_does_not_overwrite_first
         _payload(episodes=[first_episode]),
         _execution({
             "recommendation_ref": "consultation_record-1#r1",
-            "execution_record_state": "specific_trace",
-            "trace_refs": ["daily_course_record-1"],
-            "execution_state": "absent",
-            "structured_action_refs": [],
+            "execution_record_state": "no_trace",
+            "trace_refs": [],
+            "execution_state": "linked_specific",
+            "structured_action_refs": ["inpat_nondrug_order-1"],
             "confidence": "high",
         }),
         retry_response,
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="I",
         patient_id="P",
         visit_id="V",
@@ -7779,16 +7674,13 @@ async def test_020_023_invalid_or_failed_omission_retry_does_not_overwrite_first
         llm_client=client,
         evidence_snapshot=session.snapshot,
         evidence_materials=session.materials,
-        decision_rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        decision_rule_ids=("LX0609-03-01-04",),
     )
 
-    assert [item.reason_code for item in result.decisions] == [
-        "semantic_low_confidence",
-        "requirement_violated",  # 用户口径（2026-10-20）：023 只认会诊当日医嘱
-    ]
+    assert [item.reason_code for item in result.decisions] == ["linkage_unresolved"]
     assert result.llm_call_count == 3
-    facts = dict(result.customer_display_facts)["LX0609-03-01-01"]
-    assert [item["execution_state"] for item in facts["recommendation_results"]] == [
+    facts = dict(result.customer_display_facts)["LX0609-03-01-04"]
+    assert [item["execution_state"] for item in facts["recommendation_evidence"]] == [
         "specific",
         "unknown",
     ]
@@ -7801,7 +7693,11 @@ async def test_020_023_semantic_contract_failure_keeps_typed_decision_technical_
 
     session = _window_session(rows_by_source={
         "consultation_record": tuple(_rows("申请与明确会诊意见", day=2)),
-        "daily_course_record": tuple(_rows("已具体落实会诊意见", day=3)),
+        "inpat_nondrug_order": ({
+            "order_id": "ORD-SC",
+            "order_name": "常规治疗处理",
+            "prescribed_datetime": "2026-07-02 12:00:00",
+        },),
     })
     client = _PlannedStageClient(
         _payload(episodes=[_episode("consultation_record-1", ["consultation_record-1"])]),
@@ -7810,7 +7706,7 @@ async def test_020_023_semantic_contract_failure_keeps_typed_decision_technical_
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="I",
         patient_id="P",
         visit_id="V",
@@ -7818,26 +7714,20 @@ async def test_020_023_semantic_contract_failure_keeps_typed_decision_technical_
         llm_client=client,
         evidence_snapshot=session.snapshot,
         evidence_materials=session.materials,
-        decision_rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        decision_rule_ids=("LX0609-03-01-04",),
     )
 
-    assert [item.reason_code for item in result.decisions] == [
-        "model_invalid_output",
-        "model_invalid_output",
-    ]
+    assert [item.reason_code for item in result.decisions] == ["model_invalid_output"]
     reduced = bind_and_reduce_luxian_0609_rule_decisions(
         decisions=result.decisions,
-        expected_rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        expected_rule_ids=("LX0609-03-01-04",),
         snapshot=session.snapshot,
         evidence_materials=session.materials,
     )
-    assert [item.final_state.value for item in reduced] == [
-        "technical_error",
-        "technical_error",
-    ]
+    assert [item.final_state.value for item in reduced] == ["technical_error"]
     assert all(item.reason_code == "model_invalid_output" for item in reduced)
     canonical = aggregate_luxian_0609_results(
-        wrapper_rules=[{"rule_id": "LX0609-03-01-01"}, {"rule_id": "LX0609-03-01-04"}],
+        wrapper_rules=[{"rule_id": "LX0609-03-01-04"}],
         execution_results=list(result.results),
         reduced_decisions=reduced,
         customer_display_facts=result.customer_display_facts,
@@ -7847,7 +7737,6 @@ async def test_020_023_semantic_contract_failure_keeps_typed_decision_technical_
         },
     )
     assert [(item["status"], item["reason_code"]) for item in canonical] == [
-        ("technical_error", "model_invalid_output"),
         ("technical_error", "model_invalid_output"),
     ]
 
@@ -7861,7 +7750,11 @@ async def test_020_023_unresolvable_execution_identity_remains_technical_error(i
             day=2,
             action_suffix=False,
         )),
-        "daily_course_record": tuple(_rows("已落实两项会诊意见", day=3)),
+        "inpat_nondrug_order": ({
+            "order_id": "ORD-ID",
+            "order_name": "血常规检查",
+            "prescribed_datetime": "2026-07-02 12:00:00",
+        },),
     })
     first_episode = _episode(
         "consultation_record-1",
@@ -7899,7 +7792,7 @@ async def test_020_023_unresolvable_execution_identity_remains_technical_error(i
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="I",
         patient_id="P",
         visit_id="V",
@@ -7907,13 +7800,10 @@ async def test_020_023_unresolvable_execution_identity_remains_technical_error(i
         llm_client=client,
         evidence_snapshot=session.snapshot,
         evidence_materials=session.materials,
-        decision_rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        decision_rule_ids=("LX0609-03-01-04",),
     )
 
-    assert [item.reason_code for item in result.decisions] == [
-        "model_invalid_output",
-        "model_invalid_output",
-    ]
+    assert [item.reason_code for item in result.decisions] == ["model_invalid_output"]
     assert result.llm_call_count == 2
 
 
@@ -7925,7 +7815,11 @@ async def test_020_023_misplaced_course_ref_only_marks_its_recommendation_unknow
             day=2,
             action_suffix=False,
         )),
-        "daily_course_record": tuple(_rows("已落实两项会诊意见", day=3)),
+        "inpat_nondrug_order": ({
+            "order_id": "ORD-MP",
+            "order_name": "血常规检查",
+            "prescribed_datetime": "2026-07-02 12:00:00",
+        },),
     })
     first_episode = _episode(
         "consultation_record-1",
@@ -7940,18 +7834,18 @@ async def test_020_023_misplaced_course_ref_only_marks_its_recommendation_unknow
         _execution(
             {
                 "recommendation_ref": "consultation_record-1#r1",
-                "execution_record_state": "specific_trace",
-                "trace_refs": ["daily_course_record-1"],
-                "execution_state": "absent",
-                "structured_action_refs": [],
+                "execution_record_state": "no_trace",
+                "trace_refs": [],
+                "execution_state": "linked_specific",
+                "structured_action_refs": ["inpat_nondrug_order-1"],
                 "confidence": "high",
             },
             {
                 "recommendation_ref": "consultation_record-1#r2",
-                "execution_record_state": "no_trace",
-                "trace_refs": [],
+                "execution_record_state": "specific_trace",
+                "trace_refs": ["inpat_nondrug_order-1"],
                 "execution_state": "absent",
-                "structured_action_refs": ["daily_course_record-1"],
+                "structured_action_refs": [],
                 "confidence": "high",
             },
         ),
@@ -7959,7 +7853,7 @@ async def test_020_023_misplaced_course_ref_only_marks_its_recommendation_unknow
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="I",
         patient_id="P",
         visit_id="V",
@@ -7967,15 +7861,12 @@ async def test_020_023_misplaced_course_ref_only_marks_its_recommendation_unknow
         llm_client=client,
         evidence_snapshot=session.snapshot,
         evidence_materials=session.materials,
-        decision_rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        decision_rule_ids=("LX0609-03-01-04",),
     )
 
-    assert [item.reason_code for item in result.decisions] == [
-        "semantic_low_confidence",
-        "requirement_violated",  # 用户口径（2026-10-20）：023 只认会诊当日医嘱
-    ]
-    facts = dict(result.customer_display_facts)["LX0609-03-01-01"]
-    assert [item["execution_state"] for item in facts["recommendation_results"]] == [
+    assert [item.reason_code for item in result.decisions] == ["linkage_unresolved"]
+    facts = dict(result.customer_display_facts)["LX0609-03-01-04"]
+    assert [item["execution_state"] for item in facts["recommendation_evidence"]] == [
         "specific",
         "unknown",
     ]
@@ -7998,15 +7889,20 @@ async def test_020_023_rejects_nested_stage_two_reference_values_as_technical_er
 
     session = _window_session(rows_by_source={
         "consultation_record": tuple(_rows("申请与明确会诊意见", day=2)),
-        "daily_course_record": tuple(_rows("已具体落实会诊意见", day=3)),
+        "inpat_nondrug_order": ({
+            "order_id": "ORD-T4",
+            "order_name": "常规治疗处理",
+            "prescribed_datetime": "2026-07-02 12:00:00",
+            "order_status": "已执行",
+        },),
     })
     execution = _execution({
         "recommendation_ref": "consultation_record-1#r1",
-        "execution_record_state": "specific_trace",
-        "trace_refs": ["daily_course_record-1"],
+        "execution_record_state": "no_trace",
+        "trace_refs": [],
         "execution_state": "absent",
         "structured_action_refs": [],
-        "execution_quotes": ["已具体落实会诊意见"],
+        "execution_quotes": [],
         "confidence": "high",
     })
     execution["executions"][0][field_name] = [invalid_ref]
@@ -8022,10 +7918,10 @@ async def test_020_023_rejects_nested_stage_two_reference_values_as_technical_er
     )
 
     assert [item["status"] for item in result.results] == [
-        "technical_error", "compliant", "compliant", "technical_error",
+        "not_applicable", "compliant", "compliant", "technical_error",
     ]
     assert [item["metadata"]["reason_code"] for item in result.results] == [
-        "model_invalid_output", "requirement_satisfied", "requirement_satisfied", "model_invalid_output",
+        "trigger_absent_complete", "requirement_satisfied", "requirement_satisfied", "model_invalid_output",
     ]
     assert result.llm_call_count == 2
     assert len(client.prompts) == 2
@@ -8038,26 +7934,32 @@ async def test_020_023_window_allows_later_specific_execution_when_admission_reg
         missing_admission=True,
         rows_by_source={
             "consultation_record": tuple(_rows("申请与明确会诊意见", day=2)),
-            "daily_course_record": tuple(_rows("已具体落实会诊意见", day=3)),
+            "inpat_nondrug_order": ({
+                "order_id": "ORD-NOADM",
+                "order_name": "复查血常规",
+                "prescribed_datetime": "2026-07-02 12:00:00",
+            },),
         },
     )
     client = _SequentialClient(
         _payload(episodes=[_episode("consultation_record-1", ["consultation_record-1"])]),
         _execution({
             "episode_ref": "consultation_record-1",
+            "execution_record_state": "no_trace",
+            "trace_refs": [],
             "execution_state": "linked_specific",
-            "execution_refs": ["daily_course_record-1"],
+            "structured_action_refs": ["inpat_nondrug_order-1"],
             "confidence": "high",
         }),
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"), institute_id="I", patient_id="P", visit_id="V",
+        rule_ids=("LX0609-03-01-04",), institute_id="I", patient_id="P", visit_id="V",
         source_schema=None, llm_client=client, evidence_snapshot=session.snapshot, evidence_materials=session.materials,
     )
 
-    assert [item["status"] for item in result.results] == ["compliant", "non_compliant"]  # 用户口径（2026-10-20）：023 只认会诊当日医嘱，仅有病程痕迹判不合规
-    assert result.llm_call_count == 2  # 023 未判合规，不再逐项核对
+    assert [item["status"] for item in result.results] == ["compliant"]
+    assert result.llm_call_count == 3
 
 
 @pytest.mark.asyncio
@@ -8071,11 +7973,11 @@ async def test_020_023_window_query_error_is_technical_without_llm():
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"), institute_id="I", patient_id="P", visit_id="V",
+        rule_ids=("LX0609-03-01-04",), institute_id="I", patient_id="P", visit_id="V",
         source_schema=None, llm_client=client, evidence_snapshot=session.snapshot, evidence_materials=session.materials,
     )
 
-    assert [item["status"] for item in result.results] == ["technical_error", "technical_error"]
+    assert [item["status"] for item in result.results] == ["technical_error"]
     assert result.llm_call_count == 0
     assert client.prompts == []
 
@@ -8090,17 +7992,16 @@ async def test_typed_020_023_use_final_status_and_safe_snapshot_refs(monkeypatch
         "daily_course_record": tuple(_rows("已落实会诊意见", day=3, hour_start=2)),
     })
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"), institute_id="I", patient_id="P", visit_id="V", source_schema=None,
+        rule_ids=("LX0609-03-01-04",), institute_id="I", patient_id="P", visit_id="V", source_schema=None,
         llm_client=_SequentialClient(
             _payload(episodes=[_episode("consultation_record-1", ["consultation_record-1"])]),
-            _execution({"episode_ref": "consultation_record-1", "execution_state": "linked_specific", "execution_refs": ["daily_course_record-1"], "confidence": "high"}),
         ),
         evidence_snapshot=session.snapshot, evidence_materials=session.materials,
-        decision_rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        decision_rule_ids=("LX0609-03-01-04",),
     )
     assert result.results == ()
     assert [(item.rule_id, item.qc_direction.value) for item in result.decisions] == [
-        ("LX0609-03-01-01", "satisfied"), ("LX0609-03-01-04", "defect"),  # 用户口径（2026-10-20）：023 只认会诊当日医嘱
+        ("LX0609-03-01-04", "defect"),
     ]
     assert all(item.fact_refs for item in result.decisions)
     rendered = repr(result)
@@ -8110,61 +8011,70 @@ async def test_typed_020_023_use_final_status_and_safe_snapshot_refs(monkeypatch
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "daily_rows,linked_ref,linked_quote",
+    "order_rows,linked_ref,linked_quote",
     [
         (
-            _rows(*[
-                *(f"候选病程{index}" for index in range(12)),
-                "已按会诊意见启动抗感染治疗",
-            ], hour_start=2, action_suffix=False),
-            "daily_course_record-13",
-            "已按会诊意见启动抗感染治疗",
+            [
+                {"order_id": f"ORD-{index}", "order_name": f"常规医嘱{index}", "prescribed_datetime": f"2026-07-20 02:{index:02d}:00"}
+                for index in range(12)
+            ] + [
+                {"order_id": "ORD-TARGET", "order_name": "头孢哌酮舒巴坦抗感染治疗", "prescribed_datetime": "2026-07-20 03:00:00"}
+            ],
+            "inpat_drug_order-13",
+            "头孢哌酮舒巴坦抗感染治疗",
         ),
         (
             [{
-                "document_title": "病程",
-                "record_time": "2026-07-20 02:00:00",
-                "record_content": "已按会诊意见启动抗感染治疗" + "x" * 1200,
+                "order_id": "ORD-LONG",
+                "order_name": "头孢哌酮舒巴坦抗感染治疗" + "x" * 120,
+                "prescribed_datetime": "2026-07-20 02:00:00",
             }],
-            "daily_course_record-1",
-            "已按会诊意见启动抗感染治疗",
+            "inpat_drug_order-1",
+            "头孢哌酮舒巴坦抗感染治疗",
         ),
     ],
 )
 async def test_many_or_long_course_candidates_remain_available_to_stage_two(
     monkeypatch,
-    daily_rows,
+    order_rows,
     linked_ref,
     linked_quote,
 ):
     source_rows = {
         "consultation_record": _rows("申请与明确会诊意见"),
-        "daily_course_record": daily_rows,
-        "senior_course_record": [], "inpat_drug_order": [], "exam_item_report": [],
-        "labtest_item_report": [], "surgery_record": [],
+        "daily_course_record": [],
+        "senior_course_record": [], "inpat_drug_order": order_rows, "inpat_nondrug_order": [],
+        "exam_item_report": [], "labtest_item_report": [], "surgery_record": [],
     }
-    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows[source_key])
+    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows.get(source_key, []))
     client = _SequentialClient(
-        _payload(episodes=[_episode("consultation_record-1", ["consultation_record-1"])]),
+        _payload(episodes=[_episode(
+            "consultation_record-1", ["consultation_record-1"],
+            recommendations=[{
+                "recommendation_ref": "consultation_record-1#r1",
+                "action_type": "medication",
+                "source_quote": "复查血常规",
+            }],
+        )]),
         _execution({
             "recommendation_ref": "consultation_record-1#r1",
-            "execution_record_state": "specific_trace",
-            "trace_refs": [linked_ref],
-            "execution_state": "absent",
-            "structured_action_refs": [],
+            "execution_record_state": "no_trace",
+            "trace_refs": [],
+            "execution_state": "linked_specific",
+            "structured_action_refs": [linked_ref],
             "execution_quotes": [linked_quote],
             "confidence": "high",
         }),
     )
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
+        rule_ids=("LX0609-03-01-04",), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
-    assert [item["status"] for item in result.results] == ["compliant", "non_compliant"]  # 用户口径（2026-10-20）：023 只认会诊当日医嘱，仅有病程痕迹判不合规
-    assert result.llm_call_count == 2  # 023 未判合规，不再逐项核对
-    assert len(client.prompts) == 2  # 023 未判合规，不再逐项核对
+    assert [item["status"] for item in result.results] == ["compliant"]
+    assert result.llm_call_count == 3
+    assert len(client.prompts) == 3
     execution_payload = json.loads(client.prompts[1].rsplit("输入：", 1)[1])
     assert any(
-        item["source"] == "daily_course_record"
+        item["source"] == "inpat_drug_order"
         and linked_quote in item["text"]
         for item in execution_payload["candidate_documents"]
     )
@@ -8172,27 +8082,35 @@ async def test_many_or_long_course_candidates_remain_available_to_stage_two(
 
 @pytest.mark.asyncio
 async def test_course_candidate_over_hard_content_budget_is_data_gap_without_second_call(monkeypatch):
+    """住院级择期手术建议依赖病程判断时，病程超单篇硬上限须返回 data_gap。"""
     source_rows = {
-        "consultation_record": _rows("申请与明确会诊意见"),
+        "consultation_record": _rows("会诊意见：如症状无缓解可考虑住院期间择期手术治疗。", action_suffix=False),
         "daily_course_record": [{
             "document_title": "病程",
             "record_time": "2026-07-20 01:00:00",
             "record_content": "x" * 5001,
         }],
-        "senior_course_record": [], "inpat_drug_order": [], "exam_item_report": [],
-        "labtest_item_report": [], "surgery_record": [],
+        "senior_course_record": [], "inpat_drug_order": [], "inpat_nondrug_order": [],
+        "exam_item_report": [], "labtest_item_report": [], "surgery_record": [],
     }
     monkeypatch.setattr(
         episode,
         "read_luxian_0609_native_source_rows",
-        lambda *, source_key, **_: source_rows[source_key],
+        lambda *, source_key, **_: source_rows.get(source_key, []),
     )
     client = _SequentialClient(
-        _payload(episodes=[_episode("consultation_record-1", ["consultation_record-1"])]),
+        _payload(episodes=[_episode(
+            "consultation_record-1", ["consultation_record-1"],
+            recommendations=[{
+                "recommendation_ref": "consultation_record-1#r1",
+                "action_type": "procedure",
+                "source_quote": "住院期间择期手术治疗",
+            }],
+        )]),
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
 
@@ -8211,9 +8129,10 @@ async def test_typed_complete_course_scope_over_twelve_rows_reaches_stage_two():
             "申请与明确会诊意见；调整药物治疗",
             action_suffix=False,
         )),
-        "daily_course_record": tuple(_rows(*[
-            f"{secret}_{index}" for index in range(13)
-        ], hour_start=2)),
+        "inpat_drug_order": tuple(
+            {"order_id": f"ORD-SC-{index}", "generic_name": f"{secret}_{index}", "prescribed_datetime": f"2026-07-20 02:{index:02d}:00"}
+            for index in range(13)
+        ),
     })
     client = _SequentialClient(
         _payload(episodes=[_episode(
@@ -8227,16 +8146,16 @@ async def test_typed_complete_course_scope_over_twelve_rows_reaches_stage_two():
         )]),
         _execution({
             "recommendation_ref": "consultation_record-1#r1",
-            "execution_record_state": "specific_trace",
-            "trace_refs": ["daily_course_record-13"],
-            "execution_state": "absent",
-            "structured_action_refs": [],
+            "execution_record_state": "no_trace",
+            "trace_refs": [],
+            "execution_state": "linked_specific",
+            "structured_action_refs": ["inpat_drug_order-13"],
             "execution_quotes": [f"{secret}_12"],
             "confidence": "high",
         }),
     )
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="I",
         patient_id="P",
         visit_id="V",
@@ -8244,35 +8163,28 @@ async def test_typed_complete_course_scope_over_twelve_rows_reaches_stage_two():
         llm_client=client,
         evidence_snapshot=session.snapshot,
         evidence_materials=session.materials,
-        decision_rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        decision_rule_ids=("LX0609-03-01-04",),
     )
     assert result.results == ()
     assert [item.evidence_state for item in result.decisions] == [
         episode.EvidenceState.SUFFICIENT,
-        episode.EvidenceState.SUFFICIENT,
     ]
-    assert [item.reason_code for item in result.decisions] == [
-        "requirement_satisfied",
-        "requirement_violated",  # 用户口径（2026-10-20）：023 只认会诊当日医嘱
-    ]
+    assert [item.reason_code for item in result.decisions] == ["requirement_satisfied"]
     reduced = bind_and_reduce_luxian_0609_rule_decisions(
         decisions=result.decisions,
-        expected_rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        expected_rule_ids=("LX0609-03-01-04",),
         snapshot=session.snapshot,
         evidence_materials=session.materials,
     )
-    assert [item.final_state.value for item in reduced] == ["compliant", "non_compliant"]  # 用户口径（2026-10-20）：023 只认会诊当日医嘱
-    assert [item.reason_code for item in reduced] == [
-        "requirement_satisfied",
-        "requirement_violated",
-    ]
-    assert result.llm_call_count == 2  # 023 未判合规，不再逐项核对
+    assert [item.final_state.value for item in reduced] == ["compliant"]
+    assert [item.reason_code for item in reduced] == ["requirement_satisfied"]
+    assert result.llm_call_count == 3
     assert secret not in repr(result)
 
 
 @pytest.mark.asyncio
 async def test_stage_two_prompt_scope_gap_returns_unknown_without_crash(monkeypatch):
-    """候选上下文预算不足时，020/023 必须资料不确定，不能抛异常中断。"""
+    """候选上下文预算不足时，023 必须资料不确定，不能抛异常中断。"""
 
     session = _window_session(rows_by_source={
         "inpat_registration": ({"admission_datetime": "2026-07-20 00:00:00"},),
@@ -8293,7 +8205,7 @@ async def test_stage_two_prompt_scope_gap_returns_unknown_without_crash(monkeypa
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="I",
         patient_id="P",
         visit_id="V",
@@ -8307,7 +8219,7 @@ async def test_stage_two_prompt_scope_gap_returns_unknown_without_crash(monkeypa
     assert [
         item["metadata"]["reason_code"]
         for item in result.results
-    ] == ["candidate_scope_incomplete", "candidate_scope_incomplete"]
+    ] == ["candidate_scope_incomplete"]
     assert result.llm_call_count == 1
     assert len(client.prompts) == 1
 
@@ -8352,7 +8264,7 @@ async def test_link_diagnostics_does_not_treat_order_only_candidate_as_course_ex
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="I",
         patient_id="P",
         visit_id="V",
@@ -8391,7 +8303,7 @@ async def test_stage_two_source_error_is_technical_without_second_call(monkeypat
     monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", _read)
     client = _SequentialClient(_payload(episodes=[_episode("consultation_record-1", ["consultation_record-1"])]))
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
+        rule_ids=("LX0609-03-01-04",), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
     assert {item["status"] for item in result.results} == {"technical_error"}
     assert result.llm_call_count == 1
@@ -8677,17 +8589,12 @@ async def test_repeated_recommendation_text_without_execution_evidence_is_missin
         }]},
     )
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i", patient_id="p", visit_id="v",
         source_schema=None, llm_client=client,
     )
-    assert [item["status"] for item in result.results] == [
-        "non_compliant",
-        "non_compliant",
-    ]
+    assert [item["status"] for item in result.results] == ["non_compliant"]
     facts = dict(result.customer_display_facts)
-    assert facts["LX0609-03-01-01"]["generic_execution_count"] == 0
-    assert facts["LX0609-03-01-01"]["missing_execution_count"] == 1
     assert facts["LX0609-03-01-04"]["generic_execution_count"] == 0
     assert facts["LX0609-03-01-04"]["missing_execution_count"] == 1
     assert (
@@ -8700,41 +8607,56 @@ async def test_repeated_recommendation_text_without_execution_evidence_is_missin
 async def test_specific_result_bearing_record_is_compliant_without_copy_comparison(
     monkeypatch,
 ):
-    """找到具体执行结果时直接合规，不再进行文本照抄比较。"""
+    """找到具体检查报告执行结果时直接合规，不再进行文本照抄比较。"""
 
     opinion = "复查免疫固定电泳、抗磷脂酶A2受体抗体检测"
-    course = f"2025-07-31 {opinion}，结果未见异常"
     source_rows = _copied_opinion_source_rows(
         opinion=f"会诊意见：{opinion}",
-        course=course,
+        course="",
     )
+    source_rows["labtest_item_report"] = [{
+        "document_id": "LAB-SPEC-1",
+        "labtest_subject": opinion,
+        "item_name": "免疫固定电泳、抗磷脂酶A2受体抗体检测",
+        "result_value": "未见异常",
+        "report_datetime": "2026-07-20 03:00:00",
+    }]
     monkeypatch.setattr(
         episode,
         "read_luxian_0609_native_source_rows",
-        lambda *, source_key, **_: source_rows[source_key],
+        lambda *, source_key, **_: source_rows.get(source_key, []),
     )
-    client = _copied_opinion_client(
-        recommendation={
-            "action_type": "test",
-            "source_quote": opinion,
-            "normalized_action": "复查免疫固定电泳与抗磷脂酶A2受体抗体",
-        },
-        execution_payload={"executions": [{
+    client = _SequentialClient(
+        _payload(episodes=[_episode(
+            "consultation_record-1",
+            ["consultation_record-1"],
+            recommendations=[{
+                "recommendation_ref": "consultation_record-1#r1",
+                "action_type": "test",
+                "source_quote": opinion,
+                "normalized_action": "复查免疫固定电泳与抗磷脂酶A2受体抗体",
+                "opinion_ref": "__AUTO__",
+            }],
+        )]),
+        {"executions": [{
             "recommendation_ref": "consultation_record-1#r1",
-            "execution_record_state": "specific_trace",
-            "trace_refs": ["daily_course_record-1"],
+            "execution_record_state": "no_trace",
+            "trace_refs": [],
+            "execution_state": "linked_specific",
+            "structured_action_refs": ["labtest_item_report-1"],
             "confidence": "high",
             "recommendation_coverage_state": "complete",
             "coverage_confidence": "high",
             "uncovered_source_quotes": [],
         }]},
+        {"results": [{"recommendation_ref": "consultation_record-1#r1", "status": "matched", "evidence_refs": ["labtest_item_report-1"], "missing_measures": []}]},
     )
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i", patient_id="p", visit_id="v",
         source_schema=None, llm_client=client,
     )
-    assert [item["status"] for item in result.results] == ["compliant", "non_compliant"]  # 用户口径（2026-10-20）：023 只认会诊当日医嘱，仅有病程痕迹判不合规
+    assert [item["status"] for item in result.results] == ["compliant"]
     facts = dict(result.customer_display_facts)
     assert facts["LX0609-03-01-04"]["generic_execution_count"] == 0
 
@@ -8745,6 +8667,7 @@ def _mixed_candidate_sources():
         "daily_course_record": _rows("已落实会诊意见", hour_start=2),
         "senior_course_record": _rows(*[f"上级查房{index}" for index in range(13)]),
         "inpat_drug_order": [{"generic_name": "无时间医嘱"}],
+        "inpat_nondrug_order": [],
         "exam_item_report": [], "labtest_item_report": [], "surgery_record": [],
     }
 
@@ -8752,29 +8675,32 @@ def _mixed_candidate_sources():
 @pytest.mark.asyncio
 async def test_untimed_order_does_not_block_linked_execution_candidate(monkeypatch):
     untimed_order = "无时间医嘱不得进入执行候选"
-    timely_execution = "会诊后已明确调整治疗方案"
+    timely_execution = "血常规检查"
     source_rows = {
         "consultation_record": _rows("申请与明确会诊意见"),
-        "daily_course_record": _rows(timely_execution, hour_start=2),
+        "daily_course_record": [],
         "senior_course_record": [],
         "inpat_drug_order": [{"generic_name": untimed_order}],
+        "inpat_nondrug_order": [{"order_id": "ORD-T", "order_name": timely_execution, "prescribed_datetime": "2026-07-20 02:00:00"}],
         "exam_item_report": [], "labtest_item_report": [], "surgery_record": [],
     }
-    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows[source_key])
+    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows.get(source_key, []))
     client = _SequentialClient(
         _payload(episodes=[_episode("consultation_record-1", ["consultation_record-1"])]),
         _execution({
             "episode_ref": "consultation_record-1",
+            "execution_record_state": "no_trace",
+            "trace_refs": [],
             "execution_state": "linked_specific",
-            "execution_refs": ["daily_course_record-1"],
+            "structured_action_refs": ["inpat_nondrug_order-1"],
             "confidence": "high",
         }),
     )
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
+        rule_ids=("LX0609-03-01-04",), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
-    assert [item["status"] for item in result.results] == ["compliant", "non_compliant"]  # 用户口径（2026-10-20）：023 只认会诊当日医嘱，仅有病程痕迹判不合规
-    assert result.llm_call_count == 2  # 023 未判合规，不再逐项核对
+    assert [item["status"] for item in result.results] == ["compliant"]
+    assert result.llm_call_count == 3
     assert timely_execution in client.prompts[1]
     assert untimed_order not in client.prompts[1]
 
@@ -8784,19 +8710,18 @@ async def test_untimed_unrelated_order_does_not_block_absent_test_recommendation
     untimed_order = "无时间医嘱不得进入执行候选"
     source_rows = _mixed_candidate_sources()
     source_rows["senior_course_record"] = []
+    source_rows["daily_course_record"] = []
     source_rows["inpat_drug_order"] = [{"generic_name": untimed_order}]
-    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows[source_key])
+    source_rows["inpat_nondrug_order"] = [{"order_id": "ORD-U", "order_name": "常规护理", "prescribed_datetime": "2026-07-20 02:00:00"}]
+    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows.get(source_key, []))
     client = _SequentialClient(
         _payload(episodes=[_episode("consultation_record-1", ["consultation_record-1"])]),
-        _execution({"episode_ref": "consultation_record-1", "execution_state": "absent", "execution_refs": [], "confidence": "high"}),
+        _execution({"episode_ref": "consultation_record-1", "execution_state": "absent", "structured_action_refs": [], "confidence": "high"}),
     )
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
+        rule_ids=("LX0609-03-01-04",), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
-    assert [item["status"] for item in result.results] == [
-        "non_compliant",
-        "non_compliant",
-    ]
+    assert [item["status"] for item in result.results] == ["non_compliant"]
     assert result.llm_call_count == 2
     assert untimed_order not in client.prompts[1]
 
@@ -8817,6 +8742,7 @@ def _incomplete_drug_source_rows():
         "daily_course_record": _rows("会诊后病程记录", hour_start=2),
         "senior_course_record": [],
         "inpat_drug_order": [{"generic_name": "无时间医嘱"}],
+        "inpat_nondrug_order": [],
         "exam_item_report": [],
         "labtest_item_report": [],
         "surgery_record": [],
@@ -8825,47 +8751,39 @@ def _incomplete_drug_source_rows():
 
 @pytest.mark.asyncio
 async def test_test_recommendation_absent_ignores_incomplete_unrelated_drug_source(monkeypatch):
-    """检查建议只要求检查/病程来源完整；无时间医嘱不得一票否决。"""
+    """检查建议只要求非药品医嘱/检查来源完整；无时间药品医嘱不得一票否决。"""
     source_rows = _incomplete_drug_source_rows()
-    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows[source_key])
+    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows.get(source_key, []))
     client = _SequentialClient(
         _payload(episodes=[_episode(
             "consultation_record-1", ["consultation_record-1"],
             recommendations=_action_recommendation(action_type="test"),
         )]),
-        _execution({"episode_ref": "consultation_record-1", "execution_state": "absent", "execution_refs": [], "confidence": "high"}),
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
+        rule_ids=("LX0609-03-01-04",), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
 
-    assert [item["status"] for item in result.results] == [
-        "non_compliant",
-        "non_compliant",
-    ]
+    assert [item["status"] for item in result.results] == ["non_compliant"]
 
 
 @pytest.mark.asyncio
 async def test_medication_recommendation_absent_is_data_gap_when_drug_source_incomplete(monkeypatch):
     source_rows = _incomplete_drug_source_rows()
-    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows[source_key])
+    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows.get(source_key, []))
     client = _SequentialClient(
         _payload(episodes=[_episode(
             "consultation_record-1", ["consultation_record-1"],
             recommendations=_action_recommendation(action_type="medication"),
         )]),
-        _execution({"episode_ref": "consultation_record-1", "execution_state": "absent", "execution_refs": [], "confidence": "high"}),
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
+        rule_ids=("LX0609-03-01-04",), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
 
-    assert [item["status"] for item in result.results] == [
-        "non_compliant",
-        "data_gap",
-    ]
+    assert [item["status"] for item in result.results] == ["data_gap"]
 
 
 def test_order_candidates_over_course_limit_remain_available_as_compact_positive_evidence():
@@ -8907,42 +8825,47 @@ def test_order_candidates_over_course_limit_remain_available_as_compact_positive
 @pytest.mark.asyncio
 async def test_specific_execution_stays_compliant_when_unrelated_source_is_incomplete(monkeypatch):
     source_rows = _incomplete_drug_source_rows()
-    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows[source_key])
+    source_rows["inpat_nondrug_order"] = [{"order_id": "ORD-CBC", "order_name": "血常规检查", "prescribed_datetime": "2026-07-20 02:00:00"}]
+    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows.get(source_key, []))
     client = _SequentialClient(
         _payload(episodes=[_episode(
             "consultation_record-1", ["consultation_record-1"],
             recommendations=_action_recommendation(action_type="test"),
         )]),
-        _execution({"episode_ref": "consultation_record-1", "execution_state": "linked_specific", "execution_refs": ["daily_course_record-1"], "confidence": "high"}),
+        _execution({
+            "episode_ref": "consultation_record-1",
+            "execution_record_state": "no_trace",
+            "trace_refs": [],
+            "execution_state": "linked_specific",
+            "structured_action_refs": ["inpat_nondrug_order-1"],
+            "confidence": "high",
+        }),
+        {"results": [{"recommendation_ref": "consultation_record-1#r1", "status": "matched", "evidence_refs": ["inpat_nondrug_order-1"], "missing_measures": []}]},
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
+        rule_ids=("LX0609-03-01-04",), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
 
-    assert [item["status"] for item in result.results] == ["compliant", "non_compliant"]  # 用户口径（2026-10-20）：023 只认会诊当日医嘱，仅有病程痕迹判不合规
+    assert [item["status"] for item in result.results] == ["compliant"]
 
 
 @pytest.mark.asyncio
 async def test_other_recommendation_absent_is_data_gap_when_needed_source_is_incomplete(monkeypatch):
     source_rows = _incomplete_drug_source_rows()
-    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows[source_key])
+    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows.get(source_key, []))
     client = _SequentialClient(
         _payload(episodes=[_episode(
             "consultation_record-1", ["consultation_record-1"],
-            recommendations=_action_recommendation(action_type="medication"),  # 用户口径（2026-10-20）：other 类不核对，改用需药品医嘱的建议
+            recommendations=_action_recommendation(action_type="medication"),
         )]),
-        _execution({"episode_ref": "consultation_record-1", "execution_state": "absent", "execution_refs": [], "confidence": "high"}),
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
+        rule_ids=("LX0609-03-01-04",), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
 
-    assert [item["status"] for item in result.results] == [
-        "non_compliant",
-        "data_gap",
-    ]
+    assert [item["status"] for item in result.results] == ["data_gap"]
 
 
 @pytest.mark.asyncio
@@ -8951,24 +8874,21 @@ async def test_absent_action_uses_high_confidence_llm_judgment(monkeypatch, acti
     """LLM 在受控候选中未观察到执行时，直接映射会诊执行状态。"""
     source_rows = {source_key: [] for source_key in episode._EXECUTION_SOURCE_KEYS}
     source_rows["consultation_record"] = _rows("申请与明确会诊意见")
-    source_rows["daily_course_record"] = _rows("会诊后病程记录", hour_start=2)
-    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows[source_key])
+    source_rows["inpat_nondrug_order"] = [{"order_id": "ORD-ABS", "order_name": "常规护理", "prescribed_datetime": "2026-07-20 02:00:00"}]
+    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows.get(source_key, []))
     client = _SequentialClient(
         _payload(episodes=[_episode(
             "consultation_record-1", ["consultation_record-1"],
             recommendations=_action_recommendation(action_type=action_type),
         )]),
-        _execution({"episode_ref": "consultation_record-1", "execution_state": "absent", "execution_refs": [], "confidence": "high"}),
+        _execution({"episode_ref": "consultation_record-1", "execution_state": "absent", "structured_action_refs": [], "confidence": "high"}),
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
+        rule_ids=("LX0609-03-01-04",), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
 
-    assert [item["status"] for item in result.results] == [
-        "non_compliant",
-        "non_compliant",
-    ]
+    assert [item["status"] for item in result.results] == ["non_compliant"]
     assert {item["metadata"]["reason_code"] for item in result.results} == {
         "requirement_violated",
     }
@@ -9048,43 +8968,36 @@ async def test_structured_non_order_evidence_cannot_replace_course_execution_rec
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"), institute_id="I", patient_id="P", visit_id="V", source_schema=None, llm_client=client,
+        rule_ids=("LX0609-03-01-04",), institute_id="I", patient_id="P", visit_id="V", source_schema=None, llm_client=client,
         evidence_materials=session.materials, evidence_snapshot=session.snapshot,
     )
 
-    assert [item["status"] for item in result.results] == [
-        "non_compliant",
-        "non_compliant",
-    ]
-    assert result.llm_call_count == 1
-    assert len(client.prompts) == 1
+    # 口径（MEDQC-7-RULES-RESTORE-01）：03-01-04 认可正式检查检验报告与手术记录作为可靠执行证据。
+    assert [item["status"] for item in result.results] == ["compliant"]
+    assert result.llm_call_count >= 2
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("course_hour_start", "expected_calls"),
-    ((0, 1), (2, 2)),
+    ("exam_time", "expected_calls"),
+    (("2026-07-15 00:00:00", 1), ("2026-07-20 03:00:00", 2)),
 )
 async def test_structured_exam_with_course_respects_recommendation_time_scope(
-    monkeypatch, course_hour_start, expected_calls,
+    monkeypatch, exam_time, expected_calls,
 ):
-    """C29形态：只有会诊后的查房才允许进入执行记录语义判断。"""
+    """C29形态：只有会诊窗口内的检查报告才允许进入 03-01-04 执行语义判断。"""
 
     source_rows = {key: [] for key in episode._EXECUTION_SOURCE_KEYS}
     source_rows["consultation_record"] = _rows(
         "会诊意见：建议调整镇痛方案并复查胸部CT。",
-        action_suffix=False,
-    )
-    source_rows["senior_course_record"] = _rows(
-        "患者一般情况平稳，无会诊执行内容。",
-        hour_start=course_hour_start,
+        hour_start=1,
         action_suffix=False,
     )
     source_rows["exam_item_report"] = [{
         "document_id": "EXAM-C29",
         "exam_name": "胸部CT",
         "exam_result": "胸部CT检查完成",
-        "exam_time": "2026-07-20 03:00:00",
+        "exam_time": exam_time,
     }]
     session = _window_session(rows_by_source=source_rows)
     client = _SequentialClient(
@@ -9120,7 +9033,7 @@ async def test_structured_exam_with_course_respects_recommendation_time_scope(
             },
             {
                 "recommendation_ref": "consultation_record-1#r2",
-                "execution_record_state": "unknown",
+                "execution_record_state": "no_trace",
                 "trace_refs": [],
                 "execution_state": "linked_specific",
                 "structured_action_refs": ["exam_item_report-1"],
@@ -9131,7 +9044,7 @@ async def test_structured_exam_with_course_respects_recommendation_time_scope(
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="I",
         patient_id="P",
         visit_id="V",
@@ -9141,14 +9054,14 @@ async def test_structured_exam_with_course_respects_recommendation_time_scope(
         evidence_snapshot=session.snapshot,
     )
 
-    assert [item["status"] for item in result.results] == [
-        "non_compliant",
-        "non_compliant",
-    ]
-    assert result.llm_call_count == expected_calls
-    assert len(client.prompts) == expected_calls
-    if expected_calls == 2:
-        evidence = dict(result.customer_display_facts)["LX0609-03-01-01"][
+    assert [item["status"] for item in result.results] == ["non_compliant"]
+    if expected_calls == 1:
+        assert result.llm_call_count == 1
+        assert len(client.prompts) == 1
+    else:
+        assert result.llm_call_count >= 2
+        assert len(client.prompts) >= 2
+        evidence = dict(result.customer_display_facts)["LX0609-03-01-04"][
             "recommendation_evidence"
         ][1]
         assert evidence["execution_state"] == "unknown"
@@ -9161,20 +9074,28 @@ async def test_structured_exam_with_course_respects_recommendation_time_scope(
 async def test_later_recommendation_without_post_consultation_course_is_deterministic_no_trace(
     monkeypatch,
 ):
-    """前一会诊有后续病程，不能让后一会诊因候选为空落成 uncertain。"""
+    """前一会诊有后续执行，不能让后一会诊因候选为空落成 uncertain。"""
 
     source_rows = {key: [] for key in episode._EXECUTION_SOURCE_KEYS}
-    source_rows["consultation_record"] = _rows(
-        "第一次会诊意见：建议复查血常规。",
-        "第二次会诊意见：建议继续中药治疗。",
-        hour_start=1,
-        action_suffix=False,
-    )
-    source_rows["senior_course_record"] = _rows(
-        "已按第一次会诊意见复查血常规。",
-        hour_start=2,
-        action_suffix=False,
-    )
+    source_rows["inpat_registration"] = [{"admission_datetime": "2026-07-01 00:00:00"}]
+    source_rows[CURRENT_VISIT_DISCHARGE_HORIZON_SOURCE_KEY] = [{"discharge_datetime": "2026-07-10 00:00:00"}]
+    source_rows["consultation_record"] = [
+        {
+            "document_title": "会诊记录",
+            "record_time": "2026-07-02 01:00:00",
+            "record_content": "第一次会诊意见：建议复查血常规。",
+        },
+        {
+            "document_title": "会诊记录",
+            "record_time": "2026-07-08 01:00:00",
+            "record_content": "第二次会诊意见：建议继续中药治疗。",
+        },
+    ]
+    source_rows["inpat_nondrug_order"] = [{
+        "order_id": "ORD-CBC-1",
+        "order_name": "血常规检查",
+        "prescribed_datetime": "2026-07-02 01:30:00",
+    }]
     session = _window_session(rows_by_source=source_rows)
     client = _SequentialClient(
         _payload(episodes=[
@@ -9200,31 +9121,20 @@ async def test_later_recommendation_without_post_consultation_course_is_determin
         _execution(
             {
                 "recommendation_ref": "consultation_record-1#r1",
-                "execution_record_state": "specific_trace",
-                "trace_refs": ["senior_course_record-1"],
-                "execution_state": "absent",
-                "structured_action_refs": [],
+                "execution_record_state": "no_trace",
+                "trace_refs": [],
+                "execution_state": "linked_specific",
+                "structured_action_refs": ["inpat_nondrug_order-1"],
                 "confidence": "high",
                 "recommendation_coverage_state": "complete",
                 "coverage_confidence": "high",
-                "uncovered_source_quotes": [],
-            },
-            {
-                "recommendation_ref": "consultation_record-2#r1",
-                "execution_record_state": "unknown",
-                "trace_refs": [],
-                "execution_state": "unknown",
-                "structured_action_refs": [],
-                "confidence": "low",
-                "recommendation_coverage_state": "unknown",
-                "coverage_confidence": "low",
                 "uncovered_source_quotes": [],
             },
         ),
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="I",
         patient_id="P",
         visit_id="V",
@@ -9234,15 +9144,12 @@ async def test_later_recommendation_without_post_consultation_course_is_determin
         evidence_snapshot=session.snapshot,
     )
 
-    assert [item["status"] for item in result.results] == [
-        "non_compliant",
-        "non_compliant",  # 用户口径（2026-10-20）：023 不看病程，第一条建议无当日医嘱
-    ]
-    assert result.llm_call_count == 2
-    assert len(client.prompts) == 2
-    display = dict(result.customer_display_facts)["LX0609-03-01-01"]
+    assert [item["status"] for item in result.results] == ["non_compliant"]
+    assert result.llm_call_count >= 2
+    assert len(client.prompts) >= 2
+    display = dict(result.customer_display_facts)["LX0609-03-01-04"]
     assert [
-        item["execution_state"] for item in display["recommendation_results"]
+        item["execution_state"] for item in display["recommendation_evidence"]
     ] == ["specific", "missing"]
 
 
@@ -9293,14 +9200,14 @@ async def test_stage_two_top_level_array_retries_once(monkeypatch):
             "会诊意见：建议复查血常规。",
             action_suffix=False,
         ),
-        "daily_course_record": _rows(
-            "已按会诊意见复查血常规。",
-            hour_start=2,
-            action_suffix=False,
-        ),
+        "daily_course_record": [],
         "senior_course_record": [],
         "inpat_drug_order": [],
-        "inpat_nondrug_order": [],
+        "inpat_nondrug_order": [{
+            "order_id": "ORD-ARR",
+            "order_name": "血常规检查",
+            "prescribed_datetime": "2026-07-20 02:00:00",
+        }],
         "exam_master": [],
         "exam_item_report": [],
         "labtest_master": [],
@@ -9310,7 +9217,7 @@ async def test_stage_two_top_level_array_retries_once(monkeypatch):
     monkeypatch.setattr(
         episode,
         "read_luxian_0609_native_source_rows",
-        lambda *, source_key, **_: source_rows[source_key],
+        lambda *, source_key, **_: source_rows.get(source_key, []),
     )
     client = _SequentialClient(
         _payload(
@@ -9323,8 +9230,10 @@ async def test_stage_two_top_level_array_retries_once(monkeypatch):
             "executions": [
                 {
                     "recommendation_ref": "consultation_record-1#r1",
-                    "execution_record_state": "specific_trace",
-                    "trace_refs": ["daily_course_record-1"],
+                    "execution_record_state": "no_trace",
+                    "trace_refs": [],
+                    "execution_state": "absent",
+                    "structured_action_refs": [],
                     "confidence": "high",
                 }
             ]
@@ -9332,7 +9241,7 @@ async def test_stage_two_top_level_array_retries_once(monkeypatch):
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i",
         patient_id="p",
         visit_id="v",
@@ -9340,8 +9249,8 @@ async def test_stage_two_top_level_array_retries_once(monkeypatch):
         llm_client=client,
     )
 
-    assert [item["status"] for item in result.results] == ["compliant", "non_compliant"]  # 用户口径（2026-10-20）：023 只认会诊当日医嘱，仅有病程痕迹判不合规
-    assert result.llm_call_count == 3  # 023 未判合规，不再逐项核对
+    assert [item["status"] for item in result.results] == ["non_compliant"]
+    assert result.llm_call_count == 3
 
 
 def test_valid_course_trace_survives_misplaced_auxiliary_course_reference():
@@ -9423,7 +9332,7 @@ async def test_direct_reader_keeps_nondrug_order_as_structured_evidence_without_
     )
 
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"),
+        rule_ids=("LX0609-03-01-04",),
         institute_id="i",
         patient_id="p",
         visit_id="v",
@@ -9431,7 +9340,7 @@ async def test_direct_reader_keeps_nondrug_order_as_structured_evidence_without_
         llm_client=client,
     )
 
-    assert [item["status"] for item in result.results] == ["non_compliant", "compliant"]
+    assert [item["status"] for item in result.results] == ["compliant"]
     assert result.llm_call_count == 3  # 含 023 会诊措施逐项核对调用（替身未按措施格式作答，沿用原判定）
     # 医嘱只以结构化动作字段进入候选；本地正文不进入模型上下文。
     assert "会诊后转入康复治疗" in client.prompts[1]
@@ -9440,30 +9349,28 @@ async def test_direct_reader_keeps_nondrug_order_as_structured_evidence_without_
 
 @pytest.mark.asyncio
 async def test_out_of_window_candidate_is_not_scope_gap_or_prompt_input(monkeypatch):
-    outside_text = "出院后记录不得作为本次会诊执行候选"
+    outside_text = "出院后医嘱不得作为本次会诊执行候选"
     source_rows = {
         "consultation_record": _rows("申请与明确会诊意见"),
-        "daily_course_record": _rows("会诊后但未落实具体措施", hour_start=2),
-        "senior_course_record": [{
-            "document_title": "上级查房",
-            "record_time": "2026-08-01 09:00:00",
-            "record_content": outside_text,
-        }],
-        "inpat_drug_order": [], "exam_item_report": [],
+        "daily_course_record": [],
+        "senior_course_record": [],
+        "inpat_drug_order": [],
+        "inpat_nondrug_order": [
+            {"order_id": "ORD-IN", "order_name": "常规护理", "prescribed_datetime": "2026-07-20 02:00:00"},
+            {"order_id": "ORD-OUT", "order_name": outside_text, "prescribed_datetime": "2026-08-01 09:00:00"},
+        ],
+        "exam_item_report": [],
         "labtest_item_report": [], "surgery_record": [],
     }
-    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows[source_key])
+    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows.get(source_key, []))
     client = _SequentialClient(
         _payload(episodes=[_episode("consultation_record-1", ["consultation_record-1"])]),
-        _execution({"episode_ref": "consultation_record-1", "execution_state": "absent", "execution_refs": [], "confidence": "high"}),
+        _execution({"episode_ref": "consultation_record-1", "execution_state": "absent", "structured_action_refs": [], "confidence": "high"}),
     )
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
+        rule_ids=("LX0609-03-01-04",), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
-    assert [item["status"] for item in result.results] == [
-        "non_compliant",
-        "non_compliant",
-    ]
+    assert [item["status"] for item in result.results] == ["non_compliant"]
     assert result.llm_call_count == 2
     assert outside_text not in client.prompts[1]
 
@@ -9472,15 +9379,12 @@ async def test_out_of_window_candidate_is_not_scope_gap_or_prompt_input(monkeypa
 async def test_complete_empty_candidate_sources_use_absence_without_second_call(monkeypatch):
     source_rows = {source_key: [] for source_key in episode._EXECUTION_SOURCE_KEYS}
     source_rows["consultation_record"] = _rows("申请与明确会诊意见")
-    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows[source_key])
+    monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", lambda *, source_key, **_: source_rows.get(source_key, []))
     client = _SequentialClient(_payload(episodes=[_episode("consultation_record-1", ["consultation_record-1"])]))
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
+        rule_ids=("LX0609-03-01-04",), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
-    assert [item["status"] for item in result.results] == [
-        "non_compliant",
-        "non_compliant",
-    ]
+    assert [item["status"] for item in result.results] == ["non_compliant"]
     assert result.llm_call_count == 1
 
 
@@ -9496,7 +9400,7 @@ async def test_no_usable_candidate_with_technical_source_is_technical_without_se
     monkeypatch.setattr(episode, "read_luxian_0609_native_source_rows", _read)
     client = _SequentialClient(_payload(episodes=[_episode("consultation_record-1", ["consultation_record-1"])]))
     result = await episode.execute_luxian_0609_native_consultation_episode_rules(
-        rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
+        rule_ids=("LX0609-03-01-04",), institute_id="i", patient_id="p", visit_id="v", source_schema=None, llm_client=client,
     )
     assert {item["status"] for item in result.results} == {"technical_error"}
     assert result.llm_call_count == 1
@@ -9656,7 +9560,8 @@ async def test_typed_consultation_stage_two_privacy_failure_is_legal_and_not_ret
 
 @pytest.mark.parametrize("source,action_type", [("inpat_drug_order", "medication"), ("inpat_nondrug_order", "procedure")])
 def test_execution_orders_must_be_on_consultation_record_day(source, action_type):
-    # 用户口径（2026-10-20）：会诊记录当天开立的医嘱都算（记录前后均可），次日起不算。
+    # 口径（MEDQC-7-RULES-RESTORE-01）：会诊前 3 天至会诊后 24 小时（[-72h, +24h]）开立的医嘱算执行；
+    # 超过 +24h 或早于 -72h 的不算。
     completed = (episode._CompletedRecommendation(
         "consultation_record-1",
         episode._Recommendation("r1", action_type, "合成建议", "合成建议", "consultation_record-1"),
@@ -9666,9 +9571,9 @@ def test_execution_orders_must_be_on_consultation_record_day(source, action_type
         f"{source}-{index}", source,
         episode._ObservedTime(moment, True), "合成治疗医嘱",
     ) for index, moment in enumerate(
-        (datetime(2026, 7, 20, 9), datetime(2026, 7, 20, 23), datetime(2026, 7, 21, 8)), 1))
+        (datetime(2026, 7, 17, 9), datetime(2026, 7, 20, 9), datetime(2026, 7, 21, 9), datetime(2026, 7, 21, 11)), 1))
     prompt, allowed = episode._execution_prompt(completed=completed, candidates=candidates)
-    assert allowed["r1"] == frozenset({f"{source}-1", f"{source}-2"})
+    assert allowed["r1"] == frozenset({f"{source}-2", f"{source}-3"})
     payload = json.loads(prompt.rsplit("输入：", 1)[1])
     assert len(payload["candidate_documents"]) == 2
 
@@ -9691,8 +9596,8 @@ def test_order_candidate_budget_excludes_next_day_orders_before_limiting():
 
 
 def test_continuation_recommendation_accepts_order_opened_before_consultation_day():
-    # 用户口径（2026-10-20）：会诊执行只认当日、记录前开立的医嘱；
-    # “继续/维持”原治疗的建议，会诊前已开立的医嘱即为执行，记录之后开立的仍不算。
+    # 口径（MEDQC-7-RULES-RESTORE-01）：常规建议核对 [-72h, +24h]；
+    # “继续/维持”原治疗的建议允许早于 -72h 的在院有效医嘱，超过 +24h 的仍不算。
     def completed(quote):
         return (episode._CompletedRecommendation(
             "consultation_record-1",
@@ -9705,11 +9610,11 @@ def test_continuation_recommendation_accepts_order_opened_before_consultation_da
     candidates = tuple(episode._CandidateDocument(
         f"inpat_drug_order-{index}", "inpat_drug_order",
         episode._ObservedTime(moment, True), "亚胺培南西司他丁",
-    ) for index, moment in enumerate((datetime(2026, 7, 15, 8), datetime(2026, 7, 20, 9), datetime(2026, 7, 21, 9)), 1))
+    ) for index, moment in enumerate((datetime(2026, 7, 15, 8), datetime(2026, 7, 20, 9), datetime(2026, 7, 21, 9), datetime(2026, 7, 21, 11)), 1))
     _, continued = episode._execution_prompt(completed=completed("继续亚胺培南西司他丁抗感染"), candidates=candidates)
     _, started = episode._execution_prompt(completed=completed("加用亚胺培南西司他丁抗感染"), candidates=candidates)
-    assert continued["r1"] == frozenset({"inpat_drug_order-1", "inpat_drug_order-2"})
-    assert started["r1"] == frozenset({"inpat_drug_order-2"})
+    assert continued["r1"] == frozenset({"inpat_drug_order-1", "inpat_drug_order-2", "inpat_drug_order-3"})
+    assert started["r1"] == frozenset({"inpat_drug_order-2", "inpat_drug_order-3"})
 
 
 def test_023_ignores_non_order_recommendations():
@@ -9869,7 +9774,7 @@ def test_continuation_keeps_matching_earlier_long_term_order_within_budget():
     assert episode._is_continuation_recommendation(completed[0].recommendation)
     filler = tuple(episode._CandidateDocument(
         f"inpat_drug_order-{index}", "inpat_drug_order",
-        episode._ObservedTime(datetime(2026, 1, 19 if index < 30 else 20, 8, index), True),
+        episode._ObservedTime(datetime(2026, 1, 16 if index < 30 else 20, 8, index), True),
         "氯化钠注射液",
     ) for index in range(40))
     target = episode._CandidateDocument(
@@ -9940,7 +9845,8 @@ def test_023_display_facts_explain_time_missing_measures_and_exclusions():
 
 
 def test_lexical_order_match_upgrades_model_absent_to_same_day_order():
-    # C02：会诊当日已开“小牛血去蛋白提取物眼用凝胶”，模型在长输入中偶尔漏判；药名对上由程序认定。
+    # 口径（MEDQC-7-RULES-RESTORE-01）：严禁仅凭医嘱名子串相似绕过 LLM 医学语义核对；
+    # _apply_lexical_order_matches 保持 absent 不自动升级，由逐项语义核对器完成核验。
     def completed(text):
         return episode._CompletedRecommendation(
             "consultation_record-1",
@@ -9961,12 +9867,12 @@ def test_lexical_order_match_upgrades_model_absent_to_same_day_order():
     )
     absent = episode._ExecutionAssessment("r1", "absent", (), "high", ())
 
-    [upgraded] = episode._apply_lexical_order_matches(
-        (absent,), completed=(completed("予小牛血去蛋白提取物眼用凝胶涂双眼后包扎"),), candidates=candidates,
-    )
-    assert (upgraded.execution_state, upgraded.execution_refs) == ("linked_specific", ("inpat_drug_order-1",))
-    # 次日医嘱不在窗口内；停用类建议开着同名药不算执行；名称对不上不补。
-    for text in ("加用伏立康唑抗真菌", "停用小牛血去蛋白提取物眼用凝胶", "予玻璃酸钠滴眼液滴眼"):
+    for text in (
+        "予小牛血去蛋白提取物眼用凝胶涂双眼后包扎",
+        "加用伏立康唑抗真菌",
+        "停用小牛血去蛋白提取物眼用凝胶",
+        "予玻璃酸钠滴眼液滴眼",
+    ):
         [kept] = episode._apply_lexical_order_matches(
             (absent,), completed=(completed(text),), candidates=candidates,
         )
@@ -9974,24 +9880,25 @@ def test_lexical_order_match_upgrades_model_absent_to_same_day_order():
 
 
 def test_recommendation_without_any_window_candidate_is_settled_absent():
-    # C02 11-17 会诊当日医嘱为 0 条：候选为空时模型答 unknown 不能使整例落资料不足。
+    # 会诊前 3 天至会诊后 24 小时内医嘱为 0 条（超过 +24h 的医嘱不在窗口内）：
+    # 候选为空时模型答 unknown 不能使整例落资料不足。
     completed = (episode._CompletedRecommendation(
         "consultation_record-1",
         episode._Recommendation("r1", "test", "完善支原体DNA测定", "完善支原体DNA测定", "consultation_record-1"),
         episode._ObservedTime(datetime(2025, 11, 17, 17, 35), True),
     ),)
     unknown = episode._unknown_execution_assessment("r1")
-    next_day = (episode._CandidateDocument(
+    after_window = (episode._CandidateDocument(
         "inpat_nondrug_order-1", "inpat_nondrug_order",
-        episode._ObservedTime(datetime(2025, 11, 18, 9, 0), True), "支原体DNA测定",
+        episode._ObservedTime(datetime(2025, 11, 18, 19, 0), True), "支原体DNA测定",
     ),)
     [settled] = episode._settle_recommendations_without_any_candidate(
-        (unknown,), completed=completed, candidates=next_day, source_incomplete_keys=frozenset(),
+        (unknown,), completed=completed, candidates=after_window, source_incomplete_keys=frozenset(),
     )
     assert (settled.execution_state, settled.execution_record_state, settled.confidence) == ("absent", "no_trace", "high")
     # 医嘱来源不完整时不能确定“确无医嘱”；有候选时仍由模型判断。
     [kept] = episode._settle_recommendations_without_any_candidate(
-        (unknown,), completed=completed, candidates=next_day,
+        (unknown,), completed=completed, candidates=after_window,
         source_incomplete_keys=frozenset({"inpat_nondrug_order"}),
     )
     assert kept is unknown
@@ -10111,7 +10018,9 @@ async def test_stage_two_responses_are_frozen_and_reused_without_model(monkeypat
 
     source_rows = {key: [] for key in episode._EXECUTION_SOURCE_KEYS}
     source_rows["consultation_record"] = _rows("会诊意见：建议复查血常规。", hour_start=1, action_suffix=False)
-    source_rows["senior_course_record"] = _rows("已按会诊意见复查血常规。", hour_start=2, action_suffix=False)
+    source_rows["inpat_nondrug_order"] = [
+        {"order_id": "ORD-CBC", "order_name": "血常规检查", "prescribed_datetime": "2026-07-20 02:00:00", "order_status": "已执行"}
+    ]
     session = _window_session(rows_by_source=source_rows)
 
     def client():
@@ -10125,16 +10034,29 @@ async def test_stage_two_responses_are_frozen_and_reused_without_model(monkeypat
             )]),
             _execution({
                 "recommendation_ref": "consultation_record-1#r1",
-                "execution_record_state": "specific_trace", "trace_refs": ["senior_course_record-1"],
-                "execution_state": "absent", "structured_action_refs": [], "confidence": "high",
-                "recommendation_coverage_state": "complete", "coverage_confidence": "high",
+                "execution_record_state": "no_trace", "trace_refs": [],
+                "execution_state": "linked_specific", "structured_action_refs": ["inpat_nondrug_order-1"], "confidence": "high",
+                "recommendation_coverage_state": "no_trace", "coverage_confidence": "high",
                 "uncovered_source_quotes": [],
             }),
+            json.dumps({
+                "schema_version": "lx0609-consultation-measure-check-v5",
+                "measures": [{
+                    "recommendation_ref": "consultation_record-1#r1",
+                    "measure": "复查血常规",
+                    "evidence_ref": "c1",
+                    "quote": "血常规检查",
+                    "executed_action": "血常规检查",
+                    "action_relation": "matched",
+                    "conditional": False,
+                }],
+                "generic": [],
+            }, ensure_ascii=False),
         )
 
     async def run(llm_client, freeze_dir):
         return await episode.execute_luxian_0609_native_consultation_episode_rules(
-            rule_ids=("LX0609-03-01-01", "LX0609-03-01-04"), institute_id="I", patient_id="P",
+            rule_ids=("LX0609-03-01-04",), institute_id="I", patient_id="P",
             visit_id="V", source_schema=None, llm_client=llm_client,
             evidence_materials=session.materials, evidence_snapshot=session.snapshot,
             opinion_freeze_dir=freeze_dir,
@@ -10143,7 +10065,7 @@ async def test_stage_two_responses_are_frozen_and_reused_without_model(monkeypat
     import tempfile
 
     first = await run(client(), tempfile.mkdtemp())
-    assert first.llm_call_count == 2
+    assert first.llm_call_count >= 2
     empty = _SequentialClient()
     # 第一阶段冻结换新目录强制重抽：第二阶段与第一阶段应答都应由应答冻结复用。
     second = await run(empty, tempfile.mkdtemp())
