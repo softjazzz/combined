@@ -20,6 +20,7 @@ from .model_io import response_text as _response_text
 from .evidence_material import EvidenceMaterialUnavailable, Luxian0609EvidenceMaterialStore
 from .evidence_snapshot import Luxian0609EvidenceSnapshot, SourceCompleteness
 from .decision_model import _MAX_FACT_REFS
+from .llm_prompt_privacy import redact_luxian_0609_patient_privacy
 from .positive_evidence_admission import document_content_integrity_issue, document_validity_issue
 from .source_evidence_reader import authoritative_document_time_value
 from .source_manifest import QueryStatus
@@ -719,6 +720,22 @@ def build_ct_fact_prompt(review: CtReviewInput, *, full_context: bool = False) -
                 for key in ("exam_time", "exam_datetime", "performed_datetime") if row.get(key)
             )),
         })
+    # 先在本次住院全部原始病程分句的完整语境下统一脱敏，再执行分句筛选：
+    # 避免筛选丢弃文首/首程患者介绍后，后续影像分句残留裸患者姓名触发隐私护栏拦截；
+    # 原始 CourseClause 坐标保持不变。
+    redacted_text_by_clause_id: dict[str, str] = {}
+    if review.clauses:
+        joined_all = "\n".join(clause.text for clause in review.clauses)
+        redacted_all = redact_luxian_0609_patient_privacy(joined_all)
+        split_all = redacted_all.split("\n")
+        if len(split_all) == len(review.clauses):
+            for clause, safe_text in zip(review.clauses, split_all):
+                redacted_text_by_clause_id[clause.clause_id] = safe_text
+        else:
+            for clause in review.clauses:
+                redacted_text_by_clause_id[clause.clause_id] = redact_luxian_0609_patient_privacy(
+                    clause.text
+                )
     selected_clauses, omitted_count = (
         (review.clauses, 0) if full_context else _select_prompt_clauses(review)
     )
@@ -727,7 +744,10 @@ def build_ct_fact_prompt(review: CtReviewInput, *, full_context: bool = False) -
         doc_key = (clause.document_position, clause.source, clause.record_time)
         if not grouped_documents or grouped_documents[-1][0] != doc_key:
             grouped_documents.append((doc_key, []))
-        grouped_documents[-1][1].append({"clause_id": clause.clause_id, "text": clause.text})
+        grouped_documents[-1][1].append({
+            "clause_id": clause.clause_id,
+            "text": redacted_text_by_clause_id.get(clause.clause_id, clause.text),
+        })
     payload: dict[str, Any] = {
         "events": catalog,
         "course_documents": [

@@ -177,8 +177,6 @@ _BROAD_HANDLER_EXEMPT = {
     ("llm_prompt_privacy.py", "generate"): (1, "包装器自身的传输重试；隐私拒绝在发送前已抛出"),
     ("native_consultation_episode_execution.py", "_execute_consultation_episode_rules"): (
         1, "首轮执行调用仅在可重试传输失败时补问，隐私拒绝原样上抛到外层 classify_model_failure"),
-    ("consultation_measure_check.py", "check_consultation_measures"): (
-        1, "措施核查失败按未核实并回 023，无原因码通道；调用点不在第二阶段处理器内，上抛会变执行器异常"),
     ("exam_finding_relevance.py", "classify_exam_finding_relevance"): (1, "相关性前置提示，失败时不带提示继续主抽取"),
     ("prophylactic_antimicrobial_duration.py", "_infection_evidence"): (1, "首次调用，三元组返回无原因码通道"),
     ("native_exam_lab_execution.py", "execute_luxian_0609_native_exam_lab_rules"): (1, "首次调用，失败落 data_gap"),
