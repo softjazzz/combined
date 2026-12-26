@@ -1017,3 +1017,166 @@ def test_demo_mdt_rollout_enforces_department_whitelist_and_boundaries(monkeypat
     with pytest.raises(HTTPException) as exc_disabled:
         mdt_access.require_active(scope_cardio)
     assert exc_disabled.value.status_code == 403
+
+
+def test_demo_trim_consistency_for_home_priority_special_and_record_quality():
+    """P1-3 演示态裁剪一致性回归：
+    1) _trim_luxian_home_for_demo 清洗 priority_items（仅保留 non_compliant，清零隐藏工程态计数）；
+    2) _trim_special_report_for_demo 重算 top_departments / grade_distribution / cohort_total 与 record_total 一致；
+    3) _trim_record_quality_summary_for_demo 对齐 record_total=qc_ready_total、清零 grade_withheld_total、剔除暂未评级。
+    """
+    from app.routers import special_record_reports
+
+    # 1) Workstation home priority_items scrubbing
+    raw_home = {
+        "clinical_qc": {
+            "kpis": {
+                "records_total": 5,
+                "qc_completed_total": 4,
+                "qc_pending_total": 1,
+                "qc_partial_failed_total": 0,
+            },
+            "priority_items": [
+                {
+                    "record_key": "H1|P1|V1",
+                    "priority_kind": "non_compliant",
+                    "status_counts": {
+                        "non_compliant": 2,
+                        "compliant": 10,
+                        "data_gap": 4,
+                        "uncertain": 1,
+                        "technical_error": 1,
+                        "not_applicable": 3,
+                        "not_executed": 2,
+                    },
+                },
+                {
+                    "record_key": "H1|P2|V2",
+                    "priority_kind": "data_gap",
+                    "status_counts": {"non_compliant": 0, "data_gap": 5},
+                },
+                {
+                    "record_key": "H1|P3|V3",
+                    "priority_kind": "uncertain",
+                    "status_counts": {"non_compliant": 0, "uncertain": 3},
+                },
+                {
+                    "record_key": "H1|P4|V4",
+                    "priority_kind": "technical_error",
+                    "status_counts": {"technical_error": 2},
+                },
+            ],
+        }
+    }
+    trimmed_home = workstation._trim_luxian_home_for_demo(raw_home)
+    p_items = trimmed_home["clinical_qc"]["priority_items"]
+    assert len(p_items) == 1
+    assert p_items[0]["record_key"] == "H1|P1|V1"
+    assert p_items[0]["status_counts"] == {
+        "non_compliant": 2,
+        "compliant": 10,
+        "data_gap": 0,
+        "uncertain": 0,
+        "technical_error": 0,
+        "not_applicable": 0,
+        "not_executed": 0,
+    }
+    # Must not mutate original input
+    assert raw_home["clinical_qc"]["priority_items"][0]["status_counts"]["data_gap"] == 4
+
+    # 2) Special report demo trim recomputes top_departments, grade_distribution, cohort_total
+    raw_special = {
+        "summary": {
+            "cohort_total": 4,
+            "record_total": 3,
+            "known_result_total": 2,
+            "unavailable_result_total": 1,
+            "selected_unavailable_result_total": 1,
+            "unknown_type_total": 1,
+            "graded_total": 2,
+            "ungraded_total": 1,
+            "unscored_total": 1,
+        },
+        "top_departments": [{"name": "心内科", "count": 2}, {"name": "骨科", "count": 1}],
+        "grade_distribution": [
+            {"grade": "甲", "count": 1, "ratio": 0.5},
+            {"grade": "乙", "count": 1, "ratio": 0.5},
+        ],
+        "top_defects": [{"rule_id": "R1", "count": 1, "status": "non_compliant"}],
+        "_records": [
+            {
+                "department": "心内科",
+                "defect_status": "known",
+                "report_score_status": "scored",
+                "report_grade": "甲",
+            },
+            {
+                "department": "心内科",
+                "defect_status": "unknown",
+                "report_score_status": "unavailable",
+                "report_grade": None,
+            },
+            {
+                "department": "骨科",
+                "defect_status": "known",
+                "report_score_status": "scored",
+                "report_grade": "乙",
+            },
+        ],
+    }
+    trimmed_pos = special_record_reports._trim_special_report_for_demo(
+        raw_special, record_type_state="positive"
+    )
+    assert trimmed_pos["summary"]["record_total"] == 2
+    assert trimmed_pos["summary"]["cohort_total"] == 3
+    assert trimmed_pos["summary"]["unavailable_result_total"] == 0
+    assert trimmed_pos["top_departments"] == [
+        {"name": "心内科", "count": 1},
+        {"name": "骨科", "count": 1},
+    ]
+    assert trimmed_pos["grade_distribution"] == [
+        {"grade": "乙", "count": 1, "ratio": 0.5},
+        {"grade": "甲", "count": 1, "ratio": 0.5},
+    ]
+
+    trimmed_unk = special_record_reports._trim_special_report_for_demo(
+        raw_special, record_type_state="unknown"
+    )
+    assert trimmed_unk["summary"]["record_total"] == 0
+    assert trimmed_unk["top_departments"] == []
+    assert trimmed_unk["grade_distribution"] == []
+    assert trimmed_unk["top_defects"] == []
+
+    # 3) Record quality report summary demo trim
+    raw_rq = {
+        "kpis": {
+            "record_total": 10,
+            "qc_ready_total": 7,
+            "qc_unavailable_total": 3,
+            "grade_withheld_total": 2,
+            "seven_state_counts": {"S01": 5, "S02": 2, "S04": 4, "S07": 1},
+        },
+        "grade_distribution": [
+            {"grade": "甲", "count": 4},
+            {"grade": "乙", "count": 1},
+            {"grade": "暂未评级", "count": 2},
+        ],
+        "department_rows": [
+            {
+                "name": "心内科",
+                "record_total": 10,
+                "qc_ready_total": 7,
+                "grade_withheld_total": 2,
+            }
+        ],
+    }
+    trimmed_rq = quality_reports._trim_record_quality_summary_for_demo(raw_rq)
+    assert trimmed_rq["kpis"]["qc_unavailable_total"] == 0
+    assert trimmed_rq["kpis"]["record_total"] == 7
+    assert trimmed_rq["kpis"]["grade_withheld_total"] == 0
+    assert trimmed_rq["grade_distribution"] == [
+        {"grade": "甲", "count": 4},
+        {"grade": "乙", "count": 1},
+    ]
+    assert trimmed_rq["department_rows"][0]["record_total"] == 7
+    assert trimmed_rq["department_rows"][0]["grade_withheld_total"] == 0

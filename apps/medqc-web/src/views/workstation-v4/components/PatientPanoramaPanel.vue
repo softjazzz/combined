@@ -48,7 +48,7 @@
 
     <!-- 主内容 -->
     <template v-else-if="skeleton">
-      <!-- 1. 蓝色主卡：状态行 + 一句话总览（或生成入口）+ 四个核心指标 -->
+      <!-- 1. V7.1 液态玻璃主卡（Hero）：状态行 + 一句话总览（或生成入口）+ 四个核心指标 -->
       <header class="pp-hero" data-testid="panorama-hero">
         <div class="pp-hero__top">
           <span class="pp-hero__badge">

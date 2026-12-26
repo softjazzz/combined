@@ -54,7 +54,7 @@ _DEMO_DROP_KEYS = frozenset({"reason_code", "source_reason"})
 
 
 def _is_restricted_demo_account(current_user: dict | None) -> bool:
-    """统一委托后端结果可见性策略：全业务演示账号可看完整七状态报表，受限演示/纯医生维持隔离。"""
+    """统一委托后端结果可见性策略：超级管理员及正式非演示管理/质控账号可看完整七状态报表，非超管演示账号与纯医生仅看已确认结论。"""
     from ..services.qc_workspace.result_role_projection import is_restricted_result_viewer
 
     return is_restricted_result_viewer(current_user)
@@ -125,7 +125,49 @@ def _trim_record_quality_summary_for_demo(data: Any) -> Any:
         kpis = dict(kpis)
         if "qc_unavailable_total" in kpis:
             kpis["qc_unavailable_total"] = 0
+        if (
+            isinstance(kpis.get("qc_ready_total"), int)
+            and not isinstance(kpis.get("qc_ready_total"), bool)
+            and "record_total" in kpis
+        ):
+            kpis["record_total"] = kpis["qc_ready_total"]
+        if (
+            "grade_withheld_total" in kpis
+            and isinstance(kpis.get("grade_withheld_total"), (int, float))
+            and not isinstance(kpis.get("grade_withheld_total"), bool)
+        ):
+            kpis["grade_withheld_total"] = 0
         trimmed["kpis"] = kpis
+    grade_dist = trimmed.get("grade_distribution")
+    if isinstance(grade_dist, list):
+        trimmed["grade_distribution"] = [
+            item
+            for item in grade_dist
+            if not (isinstance(item, dict) and item.get("grade") == "暂未评级")
+        ]
+    for rows_key in ("department_rows", "doctor_rows"):
+        rows = trimmed.get(rows_key)
+        if isinstance(rows, list):
+            patched_rows = []
+            for row in rows:
+                if not isinstance(row, dict):
+                    patched_rows.append(row)
+                    continue
+                patched_row = dict(row)
+                if (
+                    isinstance(patched_row.get("qc_ready_total"), int)
+                    and not isinstance(patched_row.get("qc_ready_total"), bool)
+                    and "record_total" in patched_row
+                ):
+                    patched_row["record_total"] = patched_row["qc_ready_total"]
+                if (
+                    "grade_withheld_total" in patched_row
+                    and isinstance(patched_row.get("grade_withheld_total"), (int, float))
+                    and not isinstance(patched_row.get("grade_withheld_total"), bool)
+                ):
+                    patched_row["grade_withheld_total"] = 0
+                patched_rows.append(patched_row)
+            trimmed[rows_key] = patched_rows
     classification_unknown = trimmed.get("classification_unknown")
     if isinstance(classification_unknown, dict):
         trimmed["classification_unknown"] = {
@@ -298,6 +340,7 @@ _RECORD_QUALITY_EXTRA_WATERMARK_TABLES = (
     "qc_scoring_standards",
     "qc_scoring_default_bindings",
     "qc_scoring_items",
+    "qc_scoring_groups",
     "qc_rule_set_versions",
 )
 

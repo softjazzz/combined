@@ -475,6 +475,31 @@ def _trim_luxian_home_for_demo(data: Any) -> Any:
             patched_rows.append(row)
         qc[dist_key] = patched_rows
 
+    priority_items = qc.get("priority_items")
+    if isinstance(priority_items, list):
+        scrubbed_priority = []
+        for item in priority_items:
+            if not isinstance(item, dict):
+                continue
+            if item.get("priority_kind") != "non_compliant":
+                continue
+            patched_item = dict(item)
+            item_counts = patched_item.get("status_counts")
+            if isinstance(item_counts, dict):
+                patched_counts = dict(item_counts)
+                for hidden_key in (
+                    "data_gap",
+                    "uncertain",
+                    "technical_error",
+                    "not_applicable",
+                    "not_executed",
+                ):
+                    if hidden_key in patched_counts:
+                        patched_counts[hidden_key] = 0
+                patched_item["status_counts"] = patched_counts
+            scrubbed_priority.append(patched_item)
+        qc["priority_items"] = scrubbed_priority
+
     trimmed["clinical_qc"] = qc
     return trimmed
 

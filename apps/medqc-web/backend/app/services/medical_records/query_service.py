@@ -2196,6 +2196,49 @@ def get_workstation_data(
             and demo_records_builder is build_demo_workstation_records
             and demo_policy is should_include_demo_records
         )
+        if single_db_snapshot_eligible and case_scope is None:
+            # P1-5: 读取快照前与写入条件（not visible_demos）保持对称，
+            # 防止单库开启演示病历时误命中 visible_demos=False 写入的缓存快照。
+            pre_settings, _ = settings_loader()
+            if demo_policy(pre_settings, 0):
+                pre_demo_candidates = demo_records_builder()
+                pre_visible_demos = demo_filter(
+                    pre_demo_candidates, dept=dept, keyword=keyword
+                )
+                if normalized_hospital_status == "unknown":
+                    pre_visible_demos = [
+                        demo
+                        for demo in pre_visible_demos
+                        if _parse_datetime_value(demo.get("dischargeDate")) is None
+                    ]
+                elif normalized_hospital_status != "all":
+                    pre_visible_demos = [
+                        demo
+                        for demo in pre_visible_demos
+                        if (_parse_datetime_value(demo.get("dischargeDate")) is not None)
+                        == (normalized_hospital_status == "discharged")
+                    ]
+                if pre_visible_demos:
+                    if not demo_policy(pre_settings, 10**9):
+                        pre_indexed = [
+                            row
+                            for row in _load_indexed_registration_records(
+                                session, case_scope=None
+                            )
+                            if str(getattr(row, "institute_id", None) or "").strip()
+                            not in SYNTHETIC_TEST_INSTITUTE_IDS
+                        ]
+                        pre_real_count = (
+                            clinical_query(session, func.count())
+                            .select_from(MedicalRecordFrontpage)
+                            .filter(_exclude_synthetic_institutes_condition())
+                            .scalar()
+                            or 0
+                        ) + len(pre_indexed)
+                        if not demo_policy(pre_settings, int(pre_real_count)):
+                            pre_visible_demos = []
+                    if pre_visible_demos:
+                        single_db_snapshot_eligible = False
         if single_db_snapshot_eligible:
             if case_scope is not None and hasattr(case_scope, "require_filters"):
                 case_scope.require_filters(dept, doctor)

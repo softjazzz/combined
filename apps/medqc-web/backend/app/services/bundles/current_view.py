@@ -30,6 +30,13 @@ CURRENT_VIEW_PROJECTION_LIMITS = {
 # 仅合并进行中的同病例请求，结束立即移除；不缓存已完成的临床数据。
 _pending: dict[tuple[str, str, str, str], Future] = {}
 _pending_lock = Lock()
+_OPTIONAL_FRONTPAGE_TABLES: tuple[str, ...] = (
+    "mr",
+    "mr_surgery",
+    "mr_cost",
+    "mr_diagnosis",
+    "mr_bloodtrans",
+)
 
 
 def _assemble_current_documents(*, institute_id: str, patient_id: str, visit_id: str,
@@ -45,8 +52,10 @@ def _assemble_current_documents(*, institute_id: str, patient_id: str, visit_id:
         source_schema=source_schema, table_limits=limits, require_case_keys=require_case_keys, **identity,
     )
     ordinary_cdm = source_schema == "cdm" and assembly.clinical_connection.configured()
-    if ordinary_cdm and optional_frontpage_unavailable(snapshot.errors_by_table.get("mr")):
-        snapshot.errors_by_table.pop("mr")
+    if ordinary_cdm:
+        for table_name in _OPTIONAL_FRONTPAGE_TABLES:
+            if optional_frontpage_unavailable(snapshot.errors_by_table.get(table_name)):
+                snapshot.errors_by_table.pop(table_name, None)
     # 正式文书读取失败不能冒充没有文书，也不能回退旧 Bundle。
     if snapshot.errors_by_table:
         raise RuntimeError("current_document_source_read_failed")

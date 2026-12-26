@@ -1,7 +1,8 @@
 """特殊病历报表及机构分类配置接口。"""
 
-import logging
+from collections import Counter
 from datetime import date
+import logging
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -64,6 +65,28 @@ def _trim_special_report_for_demo(
     if not isinstance(data, dict):
         return data
     trimmed = dict(data)
+    orig_summary = data.get("summary")
+    orig_cohort = (
+        orig_summary.get("cohort_total")
+        if isinstance(orig_summary, dict)
+        and isinstance(orig_summary.get("cohort_total"), int)
+        and not isinstance(orig_summary.get("cohort_total"), bool)
+        else None
+    )
+    orig_unavail = (
+        int(orig_summary.get("unavailable_result_total") or 0)
+        if isinstance(orig_summary, dict)
+        and isinstance(orig_summary.get("unavailable_result_total"), int)
+        and not isinstance(orig_summary.get("unavailable_result_total"), bool)
+        else 0
+    )
+    orig_unknown_type = (
+        int(orig_summary.get("unknown_type_total") or 0)
+        if isinstance(orig_summary, dict)
+        and isinstance(orig_summary.get("unknown_type_total"), int)
+        and not isinstance(orig_summary.get("unknown_type_total"), bool)
+        else 0
+    )
     summary = trimmed.get("summary")
     if isinstance(summary, dict):
         patched_summary = _strip_diagnostic_fields(summary)
@@ -108,15 +131,26 @@ def _trim_special_report_for_demo(
                 )
             ]
         trimmed["_records"] = kept_records
+        removed_records = max(0, len(records) - len(kept_records))
+        scored_rows = [
+            row
+            for row in kept_records
+            if isinstance(row, dict) and row.get("report_score_status") == "scored"
+        ]
+        scored_count = len(scored_rows)
         if isinstance(trimmed.get("summary"), dict):
             trimmed["summary"]["record_total"] = len(kept_records)
             if "known_result_total" in trimmed["summary"]:
                 trimmed["summary"]["known_result_total"] = len(kept_records)
-            scored_count = sum(
-                1
-                for row in kept_records
-                if isinstance(row, dict) and row.get("report_score_status") == "scored"
-            )
+            if "cohort_total" in trimmed["summary"] and orig_cohort is not None:
+                hidden_delta = max(
+                    orig_unavail
+                    + (orig_unknown_type if record_type_state == "unknown" else 0),
+                    removed_records,
+                )
+                trimmed["summary"]["cohort_total"] = max(
+                    len(kept_records), orig_cohort - hidden_delta
+                )
             if "graded_total" in trimmed["summary"]:
                 trimmed["summary"]["graded_total"] = scored_count
             if "unscored_total" in trimmed["summary"]:
@@ -127,6 +161,35 @@ def _trim_special_report_for_demo(
                 trimmed["summary"]["ungraded_total"] = max(
                     0, len(kept_records) - scored_count
                 )
+        dept_counts = Counter(
+            (str(row.get("department") or "").strip() or "未知科室")
+            for row in kept_records
+            if isinstance(row, dict)
+        )
+        trimmed["top_departments"] = [
+            {"name": name, "count": count}
+            for name, count in sorted(
+                dept_counts.items(), key=lambda pair: (-pair[1], pair[0])
+            )[:5]
+        ]
+        grade_counts = Counter(
+            str(row["report_grade"])
+            for row in scored_rows
+            if isinstance(row.get("report_grade"), str) and row.get("report_grade")
+        )
+        trimmed["grade_distribution"] = (
+            [
+                {"grade": name, "count": count, "ratio": count / scored_count}
+                for name, count in sorted(grade_counts.items())
+            ]
+            if scored_count
+            else []
+        )
+        if not kept_records:
+            if "top_defects" in trimmed:
+                trimmed["top_defects"] = []
+            if "_defects" in trimmed:
+                trimmed["_defects"] = []
     for key in ("_defects", "top_defects"):
         if isinstance(trimmed.get(key), list):
             trimmed[key] = [
@@ -196,8 +259,35 @@ _SPECIAL_REPORT_EXTRA_WATERMARK_TABLES = (
     "qc_scoring_standards",
     "qc_scoring_default_bindings",
     "qc_scoring_items",
+    "qc_scoring_groups",
+    "qc_rule_set_versions",
     "sync_config_registry",
 )
+_SPECIAL_REPORT_EXTRA_CDM_TABLES = (
+    "death_record",
+    "daily_death_record",
+    "mr_customize",
+    "consultation_record",
+    "bloodtrans_record",
+    "surgery_record",
+    "mr_surgery",
+)
+_SPECIAL_REPORT_ALLOWED_ROLES = frozenset({"admin", "super_admin", "qc_manager"})
+
+
+def _extract_user_roles(user: Any) -> set[str]:
+    if not isinstance(user, dict):
+        return set()
+    roles: set[str] = set()
+    raw_roles = user.get("roles")
+    if isinstance(raw_roles, (list, tuple, set, frozenset)):
+        for item in raw_roles:
+            if isinstance(item, str) and item.strip():
+                roles.add(item.strip())
+    single_role = user.get("role")
+    if isinstance(single_role, str) and single_role.strip():
+        roles.add(single_role.strip())
+    return roles
 
 
 @router.get("")
@@ -219,6 +309,18 @@ def summary(params=Depends(filters), user=Depends(get_current_user)):
         return {key: value for key, value in raw_data.items() if not key.startswith("_")}
 
     if use_snapshot:
+        # P0-5: 必须在读取/写入共享快照之前强制完成角色与机构 RBAC 鉴权，
+        # 防止未授权角色（doctor/qc_staff）或跨机构用户命中热快照越权获取报表。
+        actor = actor_id(user)
+        user_roles = _extract_user_roles(user)
+        if user_roles and not (user_roles & _SPECIAL_REPORT_ALLOWED_ROLES):
+            raise HTTPException(403, "没有质量报表或人工审核权限")
+        authorized_inst = invoke(
+            source.authorize_for_snapshot,
+            actor,
+            params.get("institute_id"),
+        )
+
         from ..services.medical_records.detail_service import (
             resolve_non_global_institute_scope,
         )
@@ -237,11 +339,12 @@ def summary(params=Depends(filters), user=Depends(get_current_user)):
             read_or_compute_analytics_snapshot,
             view_kind="special_records_summary",
             department=params.get("department"),
-            institute_id=inst_scope or params.get("institute_id"),
+            institute_id=inst_scope or authorized_inst,
             case_scope=snap_case_scope,
             extra_tables=_SPECIAL_REPORT_EXTRA_WATERMARK_TABLES,
+            extra_cdm_tables=_SPECIAL_REPORT_EXTRA_CDM_TABLES,
             filter_params={
-                "institute_id": params.get("institute_id") or "",
+                "institute_id": authorized_inst,
                 "discharged_from": (
                     params["discharged_from"].isoformat()
                     if params.get("discharged_from")

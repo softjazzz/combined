@@ -6,7 +6,7 @@
     @cut="guardCopy"
   >
     <Alert
-      v-if="error"
+      v-if="error && !isBootstrapErrorCardVisible"
       type="error"
       :message="error"
       closable
@@ -1771,6 +1771,7 @@ export interface PanelIdentityStatePayload {
   status: 'loading' | 'ready' | 'mismatch' | 'unauthorized' | 'error'
   error: string
   identity: AuthorizedPatientIdentity | null
+  errorStatus?: number
 }
 const emit = defineEmits<{
   'open-document': [payload: { documentId: string; documentType?: string }]
@@ -2097,6 +2098,12 @@ const showPrepareSheet = computed(() =>
       draft.value.method === 'prepared_only' &&
       !dismissPrepareSheet.value &&
       draft.value.can_review,
+  ),
+)
+const isBootstrapErrorCardVisible = computed(() =>
+  Boolean(
+    identityConflictError.value ||
+      (!draft.value && props.autoBootstrap && !bootstrapping.value && !busy.value),
   ),
 )
 const admissionLocked = computed(() => admissionField.value?.locked)
@@ -3290,6 +3297,7 @@ async function bootstrapWorkstation() {
       status: status === 403 ? 'unauthorized' : 'error',
       error: msg,
       identity: null,
+      errorStatus: typeof status === 'number' ? status : undefined,
     })
   } finally {
     if (myKey === identityKey.value) {
@@ -4147,13 +4155,19 @@ const uncoveredProblems = computed(() => {
   flex: 1;
   align-items: center;
   justify-content: center;
+  width: 100%;
+  box-sizing: border-box;
   padding: 24px 16px;
   min-height: 0;
+  overflow-x: hidden;
   overflow-y: auto;
 }
 .empty-card {
   width: 100%;
-  max-width: 620px;
+  max-width: min(560px, calc(100% - 32px));
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -4167,12 +4181,19 @@ const uncoveredProblems = computed(() => {
   box-shadow: var(--mq-glass-shadow, 0 12px 32px rgba(15, 23, 42, 0.08));
 }
 .empty-title {
+  width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   font-size: 19px;
   font-weight: 700;
   color: var(--mq-text-primary, #0f172a);
 }
 .empty-desc {
-  max-width: 500px;
+  width: 100%;
+  max-width: min(560px, calc(100% - 32px));
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   margin: 0;
   color: var(--mq-text-secondary, #475569);
   font-size: 13.5px;
@@ -4209,6 +4230,11 @@ const uncoveredProblems = computed(() => {
   background: rgba(15, 23, 42, 0.035);
 }
 .empty-footnote {
+  width: 100%;
+  max-width: min(560px, calc(100% - 32px));
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   margin: 4px 0 0;
   font-size: 11.5px;
   line-height: 1.55;

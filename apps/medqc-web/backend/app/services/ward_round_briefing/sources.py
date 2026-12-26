@@ -6,6 +6,7 @@ from datetime import datetime, timezone, timedelta
 from typing import Any
 
 from ..bundles import assembly
+from ..clinical_read import is_pg_privilege_or_missing_error
 from ..validation_material_source import material_source_schema
 from ..luxian_0609.basic_timeliness_facts import parse_authoritative_datetime as parse_time
 from ..luxian_0609.source_evidence_reader import authoritative_document_time_value
@@ -44,16 +45,31 @@ def hospital_now() -> datetime:
     return datetime.now(timezone(timedelta(hours=8))).replace(tzinfo=None, microsecond=0)
 
 
+_OPTIONAL_CDM_SKIP_TABLES = frozenset({"mr", "nursing_record"})
+
+
 def load_rows(case: Case) -> tuple[dict[str, list[Row]], list[str]]:
     coordinates = dict(zip(("institute_id", "patient_id", "visit_id"), case))
     schema = material_source_schema(default_schema=assembly._default_source_schema(), **coordinates)
     snapshot = assembly._build_material_snapshot(
         **coordinates, source_schema=schema, table_limits={k: n + 1 for k, n in LIMITS.items()},
     )
+    ordinary_cdm = schema == "cdm" and assembly.clinical_connection.configured()
     rows, gaps = {}, []
     for key, limit in LIMITS.items():
         raw = snapshot.rows_by_table.get(key, [])
-        if key in snapshot.errors_by_table or any(
+        err = snapshot.errors_by_table.get(key)
+        if err is not None:
+            if (
+                ordinary_cdm
+                and key in _OPTIONAL_CDM_SKIP_TABLES
+                and is_pg_privilege_or_missing_error(err)
+            ):
+                rows[key] = []
+                continue
+            gaps.append(f"{LABELS[key]}读取受限")
+            continue
+        if any(
             any(str(row.get(field) or "").strip() != value for field, value in coordinates.items())
             for row in raw
         ):

@@ -381,4 +381,45 @@ describe('AI 医生工作台患者身份一致性永久回归（PR #235）', () 
     expect(wrapper.text()).not.toContain('URL_FAKE_DEPT')
     wrapper.unmount()
   })
+
+  it.each([
+    { status: 503, detail: '出院草稿取材服务暂时不可用' },
+    { status: 409, detail: '当前病历暂不满足出院草稿装配条件' },
+  ])('出院草稿初始化返回 $status 时，单卡提示不重复且允许切换查房/全景/原始病历子视图，不泄露 URL 伪造信息', async ({ status, detail }) => {
+    reactiveRoute.query = {
+      institute_id: 'INST-1',
+      patient_id: 'PAT-ERR',
+      visit_id: 'VIS-ERR1',
+      name: 'SPOOFED_ERR_NAME',
+      department: 'SPOOFED_ERR_DEPT',
+    }
+    post.mockRejectedValueOnce({ response: { status, data: { detail } } })
+
+    const wrapper = mount(PatientDoctorWorkstationView, { global: { stubs } })
+    await flushPromises()
+
+    // 出院页仅在 empty-card 内展示一次失败提示，不重复渲染顶部 Alert
+    expect(wrapper.find('[data-testid="workstation-bootstrap-state"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="workstation-bootstrap-state"]').text()).toContain(detail)
+    expect(wrapper.find('.discharge-alert').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="workstation-identity-blocked"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('SPOOFED_ERR_NAME')
+    expect(wrapper.text()).not.toContain('SPOOFED_ERR_DEPT')
+
+    // 切换至查房要点、患者全景、原始病历均正常渲染，不被出院草稿错误锁死
+    await wrapper.get('[data-testid="docbar-tab-ward-round"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="ward-round-stub"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="workstation-subtab-waiting"]').exists()).toBe(false)
+
+    await wrapper.get('[data-testid="docbar-tab-panorama"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="panorama-stub"]').exists()).toBe(true)
+
+    await wrapper.get('[data-testid="docbar-tab-documents"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="docs-workbench-stub"]').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('SPOOFED_ERR_NAME')
+    wrapper.unmount()
+  })
 })

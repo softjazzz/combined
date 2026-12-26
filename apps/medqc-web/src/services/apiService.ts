@@ -275,17 +275,26 @@ apiClient.interceptors.response.use(
     const pageOwnedRequestFailed = pageOwnedGet && (responseStatus === undefined
         ? error.code === 'ERR_NETWORK' || error.code === 'ECONNABORTED'
         : responseStatus >= 500 && responseStatus < 600)
+    const isCanceledRequest =
+      (typeof axios.isCancel === 'function' && axios.isCancel(error))
+      || error?.code === 'ERR_CANCELED'
+      || error?.name === 'CanceledError'
+      || error?.name === 'AbortError'
+    const isBackgroundQcSummaryAbortedOrTimeout =
+      backgroundQcSummary && (isCanceledRequest || error?.code === 'ECONNABORTED')
     const wardRoundCanceled =
-      error.code === 'ERR_CANCELED'
+      isCanceledRequest
       && /^\/api\/v1\/patient-panorama\/[^/]+\/ward-round(?:\/(?:focus|ai-briefing))?$/.test(requestPath)
-    if (((backgroundQcSummary || pageOwnedGet) && error.code === 'ERR_CANCELED') || wardRoundCanceled) {
+    if (((backgroundQcSummary || pageOwnedGet) && isCanceledRequest) || wardRoundCanceled) {
       return Promise.reject(error)
     }
     const traceId = extractTraceIdFromResponse(error.response) || extractTraceIdFromResponse(error)
     attachTraceIdToError(error, traceId)
 
-    // 只在开发环境或非认证错误时记录详细错误
+    // 只在开发环境或非认证错误时记录详细错误；取消请求与后台质控摘要中止/超时不打噪音红错
     if (
+      !isCanceledRequest &&
+      !isBackgroundQcSummaryAbortedOrTimeout &&
       !isMdtRequest(requestUrl) &&
       !shouldSuppressExpected404(requestUrl, responseStatus) &&
       (process.env.NODE_ENV === 'development' || responseStatus !== 401)
@@ -358,8 +367,8 @@ apiClient.interceptors.response.use(
       }
     }
 
-    // 工作台页内展示摘要、列表服务异常和网络失败，保留会话续期及权限提示；显式 skipErrorToast 的请求由调用方页内自处理。
-    if (backgroundQcSummary || pageOwnedRequestFailed || skipErrorToast) return Promise.reject(error)
+    // 取消请求、工作台页内展示摘要、列表服务异常和网络失败，保留会话续期及权限提示；显式 skipErrorToast 的请求由调用方页内自处理。
+    if (isCanceledRequest || backgroundQcSummary || pageOwnedRequestFailed || skipErrorToast) return Promise.reject(error)
     // 统一错误处理（兼容后端统一错误结构及对象型 error，如 { message, run }）
     const data = error.response?.data || {}
     const errorMessage = extractInterceptorErrorMessage(data, error.message)

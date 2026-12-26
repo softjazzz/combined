@@ -1298,14 +1298,25 @@ def test_special_record_reports_router_enters_snapshot_by_default_and_bypasses_w
     monkeypatch,
 ):
     from datetime import date
+    from fastapi import HTTPException
     from app.routers import special_record_reports as sr_router
+    from app.services import special_record_report_source_service as sr_source
+    from app.services.defect_rectification_service import RectificationError
 
     captured: list[dict] = []
+    auth_calls: list[tuple[str, str]] = []
+
+    def _fake_authorize(actor, inst_id, *, session_factory=None):
+        auth_calls.append((actor, inst_id))
+        if actor == "foreign-mgr" and inst_id == "H1":
+            raise RectificationError("无权访问其他机构", 403)
+        return str(inst_id).strip()
 
     def _fake_snapshot(**kwargs):
         captured.append(kwargs)
         return {"summary": {"record_total": 3}, "types": []}
 
+    monkeypatch.setattr(sr_source, "authorize_for_snapshot", _fake_authorize)
     monkeypatch.setattr(
         snap_store, "read_or_compute_analytics_snapshot", _fake_snapshot
     )
@@ -1326,15 +1337,39 @@ def test_special_record_reports_router_enters_snapshot_by_default_and_bypasses_w
         "institute_id": "H1",
     }
 
-    # 1. Default unpatched bound method MUST enter read_or_compute_analytics_snapshot
+    # 1. Default unpatched bound method authorizes upfront and enters snapshot with extra_cdm_tables
     resp = sr_router.summary(params=params, user=demo_user)
     assert resp["success"] is True
+    assert auth_calls == [("demo-user-1", "H1")]
     assert len(captured) == 1
     assert captured[0]["view_kind"] == "special_records_summary"
     assert "sync_config_registry" in captured[0]["extra_tables"]
+    assert "qc_scoring_groups" in captured[0]["extra_tables"]
+    assert "qc_rule_set_versions" in captured[0]["extra_tables"]
+    assert set(captured[0]["extra_cdm_tables"]) == {
+        "death_record",
+        "daily_death_record",
+        "mr_customize",
+        "consultation_record",
+        "bloodtrans_record",
+        "surgery_record",
+        "mr_surgery",
+    }
     assert captured[0]["filter_params"]["is_demo"] is True
 
-    # 2. Monkeypatching service.report MUST bypass snapshot
+    # 2. P0-5: Unauthorized roles (doctor / qc_staff) and foreign-institute manager MUST get 403 BEFORE snapshot!
+    for bad_user in (
+        {"id": "doc-1", "role": "doctor", "roles": ["doctor"], "institute_id": "H1"},
+        {"id": "staff-1", "role": "qc_staff", "roles": ["qc_staff"], "institute_id": "H1"},
+        {"id": "foreign-mgr", "role": "qc_manager", "roles": ["qc_manager"], "institute_id": "H2"},
+    ):
+        with pytest.raises(HTTPException) as exc_403:
+            sr_router.summary(params=params, user=bad_user)
+        assert exc_403.value.status_code == 403
+    # Snapshot must NEVER have been invoked for any unauthorized caller!
+    assert len(captured) == 1
+
+    # 3. Monkeypatching service.report MUST bypass snapshot
     direct_calls: list[dict] = []
 
     def _fake_report(actor, **kwargs):
@@ -1348,23 +1383,491 @@ def test_special_record_reports_router_enters_snapshot_by_default_and_bypasses_w
     assert len(direct_calls) == 1
 
 
-def test_extra_tables_watermark_falls_back_cleanly_without_updated_at():
+def test_special_record_reports_warm_snapshot_blocks_unauthorized_doctor_and_qc_staff_403(
+    monkeypatch,
+):
+    """P0-5 端到端回归：真实热快照已写入 L1+L2 时，doctor/qc_staff/跨院账号访问 summary 必须返回 403，绝不可命中热快照。"""
+    from datetime import date
+    from fastapi import HTTPException
+    from app.database import connection as db_conn
+    from app.database.models.v36_reports import SysUser
+    from app.routers import special_record_reports as sr_router
+    from app.services import special_record_report_source_service as sr_source
+
+    _clear_all_caches()
+    env = _create_dual_db_env(with_snapshot_table=True)
+    _bind_independent_cdm(monkeypatch, env["cdm_engine"])
+    monkeypatch.setattr(db_conn, "SessionLocal", env["factory"])
+    monkeypatch.setattr(sr_source, "SessionLocal", env["factory"])
+    try:
+        SysUser.__table__.create(env["biz_engine"])
+        with env["factory"].begin() as session:
+            session.add_all(
+                [
+                    SysUser(
+                        id="mgr-h1",
+                        username="mgr_h1",
+                        display_name="H1质控主任",
+                        role="qc_manager",
+                        institute_id="H1",
+                        is_active=True,
+                    ),
+                    SysUser(
+                        id="mgr-h2",
+                        username="mgr_h2",
+                        display_name="H2质控主任",
+                        role="qc_manager",
+                        institute_id="H2",
+                        is_active=True,
+                    ),
+                    SysUser(
+                        id="doc-h1",
+                        username="doc_h1",
+                        display_name="H1医生",
+                        role="doctor",
+                        institute_id="H1",
+                        is_active=True,
+                    ),
+                    SysUser(
+                        id="staff-h1",
+                        username="staff_h1",
+                        display_name="H1质控员",
+                        role="qc_staff",
+                        institute_id="H1",
+                        is_active=True,
+                    ),
+                ]
+            )
+        _insert_cdm_case(
+            env["cdm_engine"],
+            institute_id="H1",
+            patient_id="P1",
+            visit_id="V1",
+            name="张三",
+            dept_name="心内科",
+        )
+        _insert_qc_job(
+            env["biz_engine"],
+            env["jobs"],
+            env["envelopes"],
+            job_id="job-sr-rbac",
+            ts=datetime(2026, 12, 26, 3, 0, 0),
+            records=[("H1", "P1", "V1", [("LX0609-01", "non_compliant")])],
+        )
+
+        params = {
+            "institute_id": "H1",
+            "discharged_from": date(2026, 12, 1),
+            "discharged_to": date(2026, 12, 26),
+            "department": None,
+            "record_type": None,
+            "record_type_state": "positive",
+            "grade": None,
+            "rule_id": None,
+        }
+
+        # Pre-warm L1 + L2 snapshot directly for special_records_summary (H1, is_demo=True & False)
+        for is_demo_flag in (True, False):
+            snap_store.read_or_compute_analytics_snapshot(
+                view_kind="special_records_summary",
+                department=None,
+                institute_id="H1",
+                case_scope=None,
+                extra_tables=sr_router._SPECIAL_REPORT_EXTRA_WATERMARK_TABLES,
+                extra_cdm_tables=sr_router._SPECIAL_REPORT_EXTRA_CDM_TABLES,
+                filter_params={
+                    "institute_id": "H1",
+                    "discharged_from": "2026-12-01",
+                    "discharged_to": "2026-12-26",
+                    "department": "",
+                    "record_type": "",
+                    "record_type_state": "positive",
+                    "grade": "",
+                    "rule_id": "",
+                    "is_demo": is_demo_flag,
+                },
+                compute_fn=lambda flag=is_demo_flag: {
+                    "summary": {"record_total": 7, "from_warm_cache": True},
+                    "is_demo_flag": flag,
+                },
+            )
+
+        # Authorized H1 qc_manager hits the warm snapshot -> 200
+        ok = sr_router.summary(
+            params=params,
+            user={"id": "mgr-h1", "roles": ["qc_manager"], "institute_id": "H1"},
+        )
+        assert ok["success"] is True
+        assert ok["data"]["summary"]["from_warm_cache"] is True
+
+        # Unauthorized doctor / qc_staff / H2 manager MUST be blocked with 403 even with warm L1+L2 snapshot!
+        # Also test forged JWT role claiming qc_manager for a DB doctor -> persistent DB check blocks 403!
+        for bad_user in (
+            {"id": "doc-h1", "roles": ["doctor"], "institute_id": "H1"},
+            {"id": "doc-h1", "roles": ["qc_manager"], "institute_id": "H1"},
+            {"id": "staff-h1", "roles": ["qc_staff"], "institute_id": "H1"},
+            {"id": "mgr-h2", "roles": ["qc_manager"], "institute_id": "H2"},
+        ):
+            with pytest.raises(HTTPException) as exc:
+                sr_router.summary(params=params, user=bad_user)
+            assert exc.value.status_code == 403
+    finally:
+        _clear_all_caches()
+        env["biz_engine"].dispose()
+        env["cdm_engine"].dispose()
+
+
+def test_extra_tables_watermark_detects_in_place_updates_and_fails_closed():
+    """P0-7 & P2-2: 无 updated_at 表的原地 UPDATE 必须改变水位；探测异常必须 fail-closed 返回 None。"""
     env = _create_dual_db_env(with_snapshot_table=True)
     try:
         with env["biz_engine"].begin() as conn:
             conn.execute(
                 text(
-                    "CREATE TABLE no_updated_at_tbl (id INTEGER PRIMARY KEY, label TEXT)"
+                    "CREATE TABLE no_updated_at_tbl (id INTEGER PRIMARY KEY, label TEXT, score REAL)"
                 )
             )
             conn.execute(
-                text("INSERT INTO no_updated_at_tbl (id, label) VALUES (1, 'a'), (2, 'b')")
+                text(
+                    "INSERT INTO no_updated_at_tbl (id, label, score) VALUES (1, 'alpha', 2.0), (2, 'beta', 3.0)"
+                )
             )
         with env["factory"]() as session:
-            wm = snap_store._read_extra_tables_watermark(
+            wm1 = snap_store._read_extra_tables_watermark(
                 session, ("no_updated_at_tbl", "nonexistent_tbl")
             )
-        assert wm == (("no_updated_at_tbl", 2, ""), ("nonexistent_tbl", 0, ""))
+        assert wm1 is not None
+        assert wm1[0][0] == "no_updated_at_tbl" and wm1[0][1] == 2 and wm1[0][2] != ""
+        assert wm1[1] == ("nonexistent_tbl", 0, "")
+
+        # In-place UPDATE of same-length value with no row count change MUST change watermark!
+        with env["biz_engine"].begin() as conn:
+            conn.execute(
+                text("UPDATE no_updated_at_tbl SET label = 'gamma', score = 5.0 WHERE id = 1")
+            )
+        with env["factory"]() as session:
+            wm2 = snap_store._read_extra_tables_watermark(
+                session, ("no_updated_at_tbl", "nonexistent_tbl")
+            )
+        assert wm2 is not None
+        assert wm2[0][1] == 2
+        assert wm2[0][2] != wm1[0][2]
+
+        # P2-2: Unexpected probe error MUST return None (fail-closed), NEVER a constant (-1, "err") sentinel!
+        class _BrokenSession:
+            def get_bind(self):
+                return env["biz_engine"]
+
+            def begin_nested(self):
+                raise RuntimeError("simulated DB failure")
+
+        wm_err = snap_store._read_extra_tables_watermark(
+            _BrokenSession(), ("no_updated_at_tbl",)
+        )
+        assert wm_err is None
     finally:
+        _clear_all_caches()
         env["biz_engine"].dispose()
         env["cdm_engine"].dispose()
+
+
+def test_cdm_watermark_skips_ungranted_inpat_cols_and_handles_extra_cdm_42501(
+    monkeypatch, caplog
+):
+    """P1-2 & P0-7: inpat_registration 仅探测已授权列；extra_cdm_tables 遇 PG 42501 优雅跳过且不中断水位。"""
+    import logging
+    from types import SimpleNamespace
+
+    _clear_all_caches()
+    env = _create_dual_db_env(with_snapshot_table=True)
+    _bind_independent_cdm(monkeypatch, env["cdm_engine"])
+    try:
+        with env["cdm_engine"].begin() as conn:
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE cdm.inpat_registration (
+                        institute_id TEXT,
+                        patient_id TEXT,
+                        visit_id TEXT,
+                        name TEXT,
+                        discharge_dept_name TEXT,
+                        admission_dept_name TEXT,
+                        update_time TEXT,
+                        last_modified_datetime TEXT,
+                        discharge_datetime TEXT,
+                        admission_datetime TEXT,
+                        record_status TEXT,
+                        doc_status TEXT,
+                        status TEXT,
+                        is_deleted INTEGER
+                    )
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE cdm.death_record (
+                        institute_id TEXT,
+                        patient_id TEXT,
+                        visit_id TEXT,
+                        death_datetime TEXT,
+                        update_time TEXT
+                    )
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    """
+                    CREATE TABLE cdm.mr_surgery (
+                        institute_id TEXT,
+                        patient_id TEXT,
+                        visit_id TEXT,
+                        surgery_begin_datetime TEXT
+                    )
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO cdm.death_record VALUES ('H1', 'P1', 'V1', '2026-12-20 10:00:00', '2026-12-20 10:05:00')"
+                )
+            )
+
+        executed_sql: list[str] = []
+
+        @event.listens_for(env["cdm_engine"], "before_cursor_execute")
+        def _cap(_c, _cur, stmt, _p, _ctx, _m):
+            executed_sql.append(stmt)
+
+        with env["factory"]() as session:
+            wm1 = snap_store.read_cdm_home_watermark(
+                session,
+                extra_cdm_tables=("death_record", "daily_death_record", "mr_surgery"),
+            )
+        assert wm1 is not None
+
+        inpat_queries = [s for s in executed_sql if "inpat_registration" in s and "SELECT" in s.upper()]
+        assert inpat_queries
+        for sql in inpat_queries:
+            for forbidden in ("record_status", "doc_status", "status", "is_deleted"):
+                assert forbidden not in sql
+
+        # Mutating death_record must invalidate extra_cdm_tables watermark!
+        with env["cdm_engine"].begin() as conn:
+            conn.execute(
+                text(
+                    "UPDATE cdm.death_record SET update_time = '2026-12-21 12:00:00' WHERE visit_id = 'V1'"
+                )
+            )
+        with env["factory"]() as session:
+            wm2 = snap_store.read_cdm_home_watermark(
+                session,
+                extra_cdm_tables=("death_record", "daily_death_record", "mr_surgery"),
+            )
+        assert wm2 is not None and wm2 != wm1
+
+        # Simulate PG 42501 on cdm.mr_surgery inside _read_extra_cdm_tables_watermark
+        orig_connect = env["cdm_engine"].connect
+
+        class _Denied42501Conn:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __enter__(self):
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, *a):
+                return self._inner.__exit__(*a)
+
+            def begin_nested(self):
+                return self._inner.begin_nested()
+
+            def execute(self, stmt, *a, **kw):
+                if "mr_surgery" in str(stmt):
+                    raise sa.exc.ProgrammingError(
+                        str(stmt), {}, SimpleNamespace(pgcode="42501")
+                    )
+                return self._inner.execute(stmt, *a, **kw)
+
+        monkeypatch.setattr(
+            env["cdm_engine"],
+            "connect",
+            lambda: _Denied42501Conn(orig_connect()),
+        )
+        with env["factory"]() as session:
+            wm_skip = snap_store.read_cdm_home_watermark(
+                session,
+                extra_cdm_tables=("death_record", "mr_surgery"),
+            )
+        assert wm_skip is not None
+
+        # Unexpected failure must log warning (not silently swallow) and return None
+        monkeypatch.setattr(
+            env["cdm_engine"],
+            "connect",
+            lambda: (_ for _ in ()).throw(RuntimeError("cdm network lost")),
+        )
+        with caplog.at_level(logging.WARNING, logger=snap_store.__name__):
+            with env["factory"]() as session:
+                assert snap_store.read_cdm_home_watermark(session) is None
+        assert any("cdm_home_watermark_failed" in rec.message for rec in caplog.records)
+    finally:
+        _clear_all_caches()
+        env["biz_engine"].dispose()
+        env["cdm_engine"].dispose()
+
+
+def test_special_record_load_sources_survives_pg_42501_on_excluded_tables():
+    """P0-4: _load_sources_from_bind 在 medqc_cdm_ro 遇到 42501（mr_surgery/mr_customize/daily_death_record）
+    时必须通过 SAVEPOINT 优雅降级为 None，不得抛出 503，且已授权表正常返回。"""
+    from types import SimpleNamespace
+    from app.services import special_record_report_source_service as sr_source
+
+    engine = sa.create_engine("sqlite://")
+    md = sa.MetaData()
+    for tname, extra_col in (
+        ("death_record", sa.Column("death_datetime", sa.String)),
+        ("daily_death_record", sa.Column("death_datetime", sa.String)),
+        ("mr_customize", sa.Column("criticalcare_record_sign", sa.String)),
+        ("mr_surgery", sa.Column("surgery_begin_datetime", sa.String)),
+    ):
+        sa.Table(
+            tname,
+            md,
+            *(sa.Column(k, sa.String) for k in sr_source.COORDINATES),
+            extra_col,
+        )
+    md.create_all(engine)
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO death_record VALUES ('H1', 'P1', 'V1', '2026-12-20T10:00:00')"
+            )
+        )
+
+    denied_tables = {"daily_death_record", "mr_customize", "mr_surgery"}
+    savepoint_count = 0
+
+    class _RestrictedExecutor:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def begin_nested(self):
+            nonlocal savepoint_count
+            savepoint_count += 1
+            return self._inner.begin_nested()
+
+        def execute(self, stmt, *a, **kw):
+            sql = str(stmt)
+            if any(t in sql for t in denied_tables):
+                raise sa.exc.ProgrammingError(
+                    sql, {}, SimpleNamespace(pgcode="42501")
+                )
+            return self._inner.execute(stmt, *a, **kw)
+
+    try:
+        with engine.connect() as conn:
+            wrapped = _RestrictedExecutor(conn)
+            loaded = sr_source._load_sources_from_bind(
+                wrapped, conn, {("H1", "P1", "V1")}, schema=None
+            )
+        assert savepoint_count >= 4
+        case_sources = loaded[("H1", "P1", "V1")]
+        assert len(case_sources["death_record"]) == 1
+        assert case_sources["daily_death_record"] is None
+        assert case_sources["mr_customize"] is None
+        assert case_sources["mr_surgery"] is None
+    finally:
+        engine.dispose()
+
+
+def test_query_service_skips_snapshot_read_when_visible_demos_truthy(monkeypatch):
+    """P1-5: 单库开启 visible_demos 时，workstation_qc_summary 必须跳过快照读取，与写入条件严格对称。"""
+    from app.database.models.cdm import (
+        HospitalizationStatusProjection,
+        InpatRegistration,
+        MedicalRecordFrontpage,
+    )
+    from app.services import frontpage_settings as fp_settings
+    from app.services.medical_records import query_service as qs
+
+    _clear_all_caches()
+    engine = sa.create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    MedicalRecordFrontpage.__table__.create(engine)
+    InpatRegistration.__table__.create(engine)
+    HospitalizationStatusProjection.__table__.create(engine)
+    factory = sessionmaker(bind=engine)
+
+    monkeypatch.setattr(clinical, "configured", lambda: False)
+    monkeypatch.setattr(qs, "_load_latest_luxian_0609_qc_summaries", lambda *a, **kw: {})
+    # Enable demo records even when real records exist (visible_demos truthy!)
+    monkeypatch.setattr(fp_settings, "_is_production_env", lambda: False)
+    demo_enabled_settings = fp_settings.FrontpageExtractionSettings(
+        include_demo_records=True,
+        auto_hide_demo_when_real_data=False,
+    )
+    monkeypatch.setattr(
+        fp_settings,
+        "load_frontpage_settings",
+        lambda: (demo_enabled_settings, "test"),
+    )
+    # get_workstation_data captures default arg load_frontpage_settings at def-time,
+    # so patch the underlying storage loader used inside load_frontpage_settings.
+    monkeypatch.setattr(
+        fp_settings,
+        "_read_settings_payload",
+        lambda: {
+            "include_demo_records": True,
+            "auto_hide_demo_when_real_data": False,
+        },
+        raising=False,
+    )
+    # Also ensure load_frontpage_settings itself returns demo_enabled_settings via env/path
+    import tempfile, os
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
+        json.dump(
+            {
+                "include_demo_records": True,
+                "auto_hide_demo_when_real_data": False,
+            },
+            tf,
+        )
+        settings_path = tf.name
+    monkeypatch.setenv("MEDQC_FRONTPAGE_SETTINGS_PATH", settings_path)
+
+    snap_reads: list[dict] = []
+    monkeypatch.setattr(
+        snap_store,
+        "build_workstation_qc_summary_snapshot_context",
+        lambda *a, **kw: (snap_reads.append(kw) or {"db_scope": "x", "snapshot_key": "k", "business_watermark": "b", "cdm_watermark": "c"}),
+    )
+    monkeypatch.setattr(
+        snap_store,
+        "load_qc_home_snapshot",
+        lambda *a, **kw: {"cached_stale": True},
+    )
+
+    try:
+        res = qs.get_workstation_data(
+            hospital_status="all",
+            qc_summary_mode="only",
+            qc_summary_identities=(),
+            qc_summary_include_totals=True,
+            session_factory=factory,
+        )
+        assert snap_reads == []
+        assert "cached_stale" not in (res.get("qc_summary") or {})
+    finally:
+        try:
+            os.remove(settings_path)
+        except OSError:
+            pass
+        engine.dispose()

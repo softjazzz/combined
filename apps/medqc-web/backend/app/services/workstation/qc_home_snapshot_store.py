@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
@@ -396,9 +397,44 @@ _CDM_WATERMARK_COLS = (
     "status",
     "is_deleted",
 )
+# P1-2: inpat_registration 在 reader_policy.json 中为列级授权（full=false），
+# 不得探测未授权列（record_status/doc_status/status/is_deleted），否则 medqc_cdm_ro 会报 42501。
+_INPAT_REGISTRATION_WATERMARK_COLS = (
+    "institute_id",
+    "patient_id",
+    "visit_id",
+    "name",
+    "discharge_dept_name",
+    "admission_dept_name",
+    "dept_name",
+    "attending_physician_sign",
+    "update_time",
+    "last_modified_datetime",
+    "discharge_datetime",
+    "admission_datetime",
+)
+_EXTRA_CDM_TS_CANDIDATES = (
+    "update_time",
+    "last_modified_datetime",
+    "submit_datetime",
+    "record_datetime",
+    "record_time",
+    "death_datetime",
+    "consultation_datetime",
+    "consultation_time",
+    "transfution_datetime",
+    "surgery_end_datetime",
+    "surgery_begin_datetime",
+    "surgery_end_time",
+    "surgery_begin_time",
+)
+_SKIPPABLE_CDM_PGCODES = frozenset({"42501", "42P01"})
+_EXTRA_TABLE_SKIP_DIGEST_COLS = frozenset(
+    {"defect_snapshot", "entries_json", "payload_json", "envelope_json"}
+)
 
 _REFLECTED_CDM_TABLES_LOCK = RLock()
-_REFLECTED_CDM_TABLES: Dict[tuple[int, str, str], Table] = {}
+_REFLECTED_CDM_TABLES: Dict[tuple[int, Optional[str], str], Table] = {}
 _TRACKED_REFLECT_ENGINE_IDS: set[int] = set()
 
 
@@ -410,11 +446,13 @@ def _evict_reflected_cdm_tables(engine_id: int) -> None:
         _TRACKED_REFLECT_ENGINE_IDS.discard(engine_id)
 
 
-def _get_reflected_cdm_table(engine: Any, schema: str, table_name: str) -> Table:
+def _get_reflected_cdm_table(engine: Any, schema: Optional[str], table_name: str) -> Table:
     return get_cached_cdm_table(engine, table_name, schema=schema)
 
 
-def get_cached_cdm_table(engine: Any, table_name: str, *, schema: str = "cdm") -> Table:
+def get_cached_cdm_table(
+    engine: Any, table_name: str, *, schema: Optional[str] = "cdm"
+) -> Table:
     """Cache reflected SQLAlchemy Core ``Table`` per Engine with weakref auto-eviction.
 
     Each table is reflected into its own isolated ``MetaData()`` before publication
@@ -542,7 +580,71 @@ def _read_ordinary_receipt_watermark(
         return None
 
 
-def _read_single_db_cdm_watermark(session: Session) -> Optional[str]:
+def _pgcode_from_exc(exc: BaseException) -> Optional[str]:
+    orig = getattr(exc, "orig", None)
+    code = getattr(orig, "pgcode", None) or getattr(exc, "pgcode", None)
+    return str(code).strip() if code else None
+
+
+def _read_extra_cdm_tables_watermark(
+    executor: Any,
+    *,
+    bind: Any,
+    schema: Optional[str],
+    extra_cdm_tables: Sequence[str],
+) -> list[tuple[str, Any]]:
+    """Read SAVEPOINT-isolated lightweight (COUNT(*), MAX(ts)) digests for extra CDM tables.
+
+    Gracefully skips tables that return PG 42501 (permission denied on medqc_cdm_ro)
+    or 42P01 (undefined table) without aborting the outer transaction.
+    """
+    if not extra_cdm_tables:
+        return []
+    eng = getattr(bind, "engine", bind)
+    begin_nested = getattr(executor, "begin_nested", None)
+    digests: list[tuple[str, Any]] = []
+    for table_name in sorted(set(str(t).strip() for t in extra_cdm_tables if str(t).strip())):
+        if not cached_engine_has_table(eng, table_name, schema=schema):
+            digests.append((table_name, "missing"))
+            continue
+        try:
+            # Reflect outside SAVEPOINT so SQLite StaticPool does not reuse and
+            # rollback the shared DBAPI connection while a savepoint is active.
+            tbl = _get_reflected_cdm_table(eng, schema, table_name)
+            ts_col = next(
+                (tbl.c[c] for c in _EXTRA_CDM_TS_CANDIDATES if c in tbl.c),
+                None,
+            )
+            ctx = begin_nested() if callable(begin_nested) else nullcontext()
+            with ctx:
+                if ts_col is not None:
+                    row = executor.execute(
+                        select(
+                            func.count(),
+                            func.max(sa.cast(ts_col, sa.String)),
+                        ).select_from(tbl)
+                    ).first()
+                    cnt = int(row[0] or 0) if row else 0
+                    max_ts = "" if (not row or row[1] is None) else str(row[1])
+                else:
+                    row = executor.execute(select(func.count()).select_from(tbl)).first()
+                    cnt = int(row[0] or 0) if row else 0
+                    max_ts = ""
+                digests.append((table_name, (cnt, max_ts)))
+        except sa.exc.ProgrammingError as exc:
+            pgcode = _pgcode_from_exc(exc)
+            if pgcode in _SKIPPABLE_CDM_PGCODES:
+                digests.append((table_name, f"skipped:{pgcode}"))
+                continue
+            raise
+    return digests
+
+
+def _read_single_db_cdm_watermark(
+    session: Session,
+    *,
+    extra_cdm_tables: Sequence[str] = (),
+) -> Optional[str]:
     """Compute a fast scalar CDM watermark in single-DB mode (respecting split schema)."""
     from ...database.models.cdm import (
         DischargeRecord,
@@ -628,6 +730,22 @@ def _read_single_db_cdm_watermark(session: Session) -> Optional[str]:
                 if digest is None:
                     return None
                 parts.append((tbl.name, digest))
+            if extra_cdm_tables:
+                extra_schema = schema
+                if extra_schema and dialect_name == "sqlite":
+                    if extra_schema not in sa_inspect(eng).get_schema_names():
+                        extra_schema = None
+                parts.append(
+                    (
+                        "extra_cdm",
+                        _read_extra_cdm_tables_watermark(
+                            session,
+                            bind=eng,
+                            schema=extra_schema,
+                            extra_cdm_tables=extra_cdm_tables,
+                        ),
+                    )
+                )
             return serialize_watermark(parts)
 
         begin_nested = getattr(session, "begin_nested", None)
@@ -635,7 +753,8 @@ def _read_single_db_cdm_watermark(session: Session) -> Optional[str]:
             with begin_nested():
                 return _scan()
         return _scan()
-    except Exception:
+    except Exception as exc:
+        logger.warning("cdm_home_watermark_failed error_type=%s", type(exc).__name__)
         return None
 
 
@@ -643,6 +762,7 @@ def read_cdm_home_watermark(
     session: Session,
     *,
     case_scope: Any = None,
+    extra_cdm_tables: Sequence[str] = (),
 ) -> Optional[str]:
     """Read a fast, strict CDM watermark covering records and (for OrdinaryBrowseScope) receipts."""
     from ...database import clinical_connection
@@ -665,7 +785,9 @@ def read_cdm_home_watermark(
             if is_ordinary:
                 return None
             with Session(clinical_engine) as cdm_session:
-                return _read_single_db_cdm_watermark(cdm_session)
+                return _read_single_db_cdm_watermark(
+                    cdm_session, extra_cdm_tables=extra_cdm_tables
+                )
         try:
             parts: list[Any] = ["independent_cdm"]
             with clinical_engine.connect() as conn:
@@ -676,11 +798,28 @@ def read_cdm_home_watermark(
                         parts.append((name, None))
                         continue
                     tbl = _get_reflected_cdm_table(clinical_engine, "cdm", name)
-                    cols = [tbl.c[c] for c in _CDM_WATERMARK_COLS if c in tbl.c]
+                    allowed_cols = (
+                        _INPAT_REGISTRATION_WATERMARK_COLS
+                        if name == "inpat_registration"
+                        else _CDM_WATERMARK_COLS
+                    )
+                    cols = [tbl.c[c] for c in allowed_cols if c in tbl.c]
                     digest = _table_digest(conn, tbl, cols, dialect_name=dialect_name)
                     if digest is None:
                         return None
                     parts.append((name, digest))
+                if extra_cdm_tables:
+                    parts.append(
+                        (
+                            "extra_cdm",
+                            _read_extra_cdm_tables_watermark(
+                                conn,
+                                bind=clinical_engine,
+                                schema="cdm",
+                                extra_cdm_tables=extra_cdm_tables,
+                            ),
+                        )
+                    )
                 if is_ordinary:
                     receipt_wm = _read_ordinary_receipt_watermark(
                         conn,
@@ -692,12 +831,13 @@ def read_cdm_home_watermark(
                         return None
                     parts.append(("ordinary_receipts", case_scope.raw_institute, case_scope.epoch, receipt_wm))
             return serialize_watermark(parts)
-        except Exception:
+        except Exception as exc:
+            logger.warning("cdm_home_watermark_failed error_type=%s", type(exc).__name__)
             return None
 
     if is_ordinary:
         return None
-    return _read_single_db_cdm_watermark(session)
+    return _read_single_db_cdm_watermark(session, extra_cdm_tables=extra_cdm_tables)
 
 
 def _is_snapshot_table_ready(session: Session, db_scope: str) -> bool:
@@ -1005,45 +1145,177 @@ def build_workstation_qc_summary_snapshot_context(
         return None
 
 
+def _sqlite_extra_table_digest(
+    session: Session, tbl: Table, cols: Sequence[Any]
+) -> Optional[tuple[int, str]]:
+    """Fast scalar aggregate digest for SQLite auxiliary tables without updated_at."""
+    if not cols:
+        row = session.execute(select(func.count()).select_from(tbl)).first()
+        return (int(row[0] or 0), "") if row is not None else None
+    weight_exprs = []
+    max_exprs = []
+    for idx, col in enumerate(cols):
+        txt = func.coalesce(sa.cast(col, sa.String), "")
+        prime = idx * 2 + 3
+        mid_pos = (func.length(txt) + 1) / 2
+        weight_exprs.append(func.length(txt) * prime)
+        weight_exprs.append(
+            func.coalesce(func.unicode(func.substr(txt, 1, 1)), 0) * (prime + 17)
+        )
+        weight_exprs.append(
+            func.coalesce(func.unicode(func.substr(txt, mid_pos, 1)), 0) * (prime + 31)
+        )
+        weight_exprs.append(
+            func.coalesce(func.unicode(func.substr(txt, -1, 1)), 0) * (prime + 53)
+        )
+        if col.name in {
+            "reviewed_at",
+            "published_at",
+            "retired_at",
+            "created_at",
+            "version_seq",
+            "version",
+            "id",
+        }:
+            max_exprs.append(func.max(txt))
+    row_score = weight_exprs[0]
+    for expr in weight_exprs[1:]:
+        row_score = row_score + expr
+    agg = session.execute(
+        select(
+            func.count().label("cnt"),
+            func.coalesce(func.sum(row_score), 0).label("sum_score"),
+            *max_exprs,
+        ).select_from(tbl)
+    ).first()
+    if agg is None:
+        return None
+    cnt = int(agg[0] or 0)
+    token = "|".join("" if v is None else str(v) for v in agg[1:])
+    return cnt, token
+
+
+def _pg_extra_table_stat_token(
+    session: Session, table_name: str, schema: Optional[str]
+) -> str:
+    try:
+        with session.begin_nested():
+            row = session.execute(
+                text(
+                    "SELECT COALESCE(n_tup_ins, 0) + COALESCE(n_tup_upd, 0) + COALESCE(n_tup_del, 0) "
+                    "FROM pg_stat_user_tables "
+                    "WHERE relname = :tbl AND schemaname = COALESCE(:schema, current_schema())"
+                ),
+                {"tbl": table_name, "schema": schema},
+            ).first()
+        return str(int(row[0] or 0)) if row is not None else ""
+    except Exception:
+        return ""
+
+
 def _read_extra_tables_watermark(
     session: Session,
     extra_tables: Sequence[str],
-) -> tuple[tuple[str, int, str], ...]:
-    """Read lightweight (count, max_ts) watermark for auxiliary report tables."""
+) -> Optional[tuple[tuple[str, int, str], ...]]:
+    """Read lightweight change-sensitive watermarks for auxiliary report tables.
+
+    - Dynamically resolves schema (``qc`` then default/public on PostgreSQL;
+      default then ``qc`` on SQLite) to support both split-schema and single-schema PG.
+    - Detects in-place UPDATEs even on tables without ``updated_at``
+      (e.g. ``qc_record_reviews``, ``qc_rule_set_versions``, ``qc_scoring_items``,
+      ``qc_scoring_groups``).
+    - Fails closed (returns ``None``) on unexpected probe errors so callers bypass cache
+      rather than pinning a constant error sentinel.
+    """
     if not extra_tables:
         return ()
-    bind = session.get_bind()
+    bind = session.get_bind() if hasattr(session, "get_bind") else None
     if bind is None:
-        return ()
-    dialect_name = str(getattr(getattr(bind, "dialect", None), "name", "") or "").lower()
-    schema = _PG_SCHEMA if dialect_name == "postgresql" else None
+        return None
+    eng = getattr(bind, "engine", bind)
+    dialect_name = str(getattr(getattr(eng, "dialect", None), "name", "") or "").lower()
+    schema_candidates: tuple[Optional[str], ...] = (
+        (_PG_SCHEMA, None) if dialect_name == "postgresql" else (None, _PG_SCHEMA)
+    )
     results: list[tuple[str, int, str]] = []
     for table_name in sorted(set(str(t).strip() for t in extra_tables if str(t).strip())):
-        if not cached_engine_has_table(bind, table_name, schema=schema):
+        resolved_schema: Optional[str] = None
+        found = False
+        for candidate in schema_candidates:
+            if cached_engine_has_table(eng, table_name, schema=candidate):
+                resolved_schema = candidate
+                found = True
+                break
+        if not found:
             results.append((table_name, 0, ""))
             continue
-        qualified = f'"{schema}"."{table_name}"' if schema else f'"{table_name}"'
+        qualified = (
+            f'"{resolved_schema}"."{table_name}"'
+            if resolved_schema
+            else f'"{table_name}"'
+        )
         try:
-            # Prefer updated_at when available; isolate each probe in its own
-            # SAVEPOINT so a missing updated_at column rolls back cleanly on PG
-            # before falling back to COUNT(*) only.
-            try:
+            tbl = _get_reflected_cdm_table(eng, resolved_schema, table_name)
+            col_names = set(tbl.c.keys())
+            if "updated_at" in col_names:
                 with session.begin_nested():
+                    extra_ver = (
+                        ", MAX(version_seq)"
+                        if "version_seq" in col_names
+                        else (", MAX(version)" if "version" in col_names else "")
+                    )
                     row = session.execute(
-                        text(f"SELECT COUNT(*), MAX(updated_at) FROM {qualified}")
+                        text(
+                            f"SELECT COUNT(*), MAX(updated_at){extra_ver} FROM {qualified}"
+                        )
                     ).first()
-                cnt = int(row[0] or 0) if row else 0
-                max_ts = str(row[1] or "") if row else ""
-            except Exception:
+                if row is None:
+                    return None
+                cnt = int(row[0] or 0)
+                token = str(row[1] or "")
+                if extra_ver:
+                    token = f"{token}|v:{'' if row[2] is None else row[2]}"
+                if dialect_name == "postgresql":
+                    stat_tok = _pg_extra_table_stat_token(
+                        session, table_name, resolved_schema
+                    )
+                    if stat_tok:
+                        token = f"{token}|pg:{stat_tok}"
+                results.append((table_name, cnt, token))
+                continue
+
+            digest_cols = [
+                tbl.c[c]
+                for c in tbl.c.keys()
+                if c not in _EXTRA_TABLE_SKIP_DIGEST_COLS
+            ] or list(tbl.c)
+            if dialect_name == "postgresql":
                 with session.begin_nested():
-                    row = session.execute(
-                        text(f"SELECT COUNT(*) FROM {qualified}")
-                    ).first()
-                cnt = int(row[0] or 0) if row else 0
-                max_ts = ""
-            results.append((table_name, cnt, max_ts))
-        except Exception:
-            results.append((table_name, -1, "err"))
+                    pg_dig = _pg_table_digest(session, tbl, digest_cols)
+                if pg_dig is None:
+                    return None
+                cnt = int(pg_dig[0] or 0)
+                token = "|".join(pg_dig[1:])
+                stat_tok = _pg_extra_table_stat_token(
+                    session, table_name, resolved_schema
+                )
+                if stat_tok:
+                    token = f"{token}|pg:{stat_tok}"
+                results.append((table_name, cnt, token))
+            else:
+                with session.begin_nested():
+                    sq_dig = _sqlite_extra_table_digest(session, tbl, digest_cols)
+                if sq_dig is None:
+                    return None
+                cnt, token = sq_dig
+                results.append((table_name, cnt, token))
+        except Exception as exc:
+            logger.warning(
+                "extra_tables_watermark_failed table=%s error_type=%s",
+                table_name,
+                type(exc).__name__,
+            )
+            return None
     return tuple(results)
 
 
@@ -1056,6 +1328,7 @@ def read_or_compute_analytics_snapshot(
     institute_id: Optional[str] = None,
     case_scope: Any = None,
     extra_tables: Sequence[str] = (),
+    extra_cdm_tables: Sequence[str] = (),
 ) -> Dict[str, Any]:
     """Generic L1+L2 watermark snapshot wrapper for heavy analytics/report endpoints.
 
@@ -1090,9 +1363,17 @@ def read_or_compute_analytics_snapshot(
             )
             ws = _workspace_module.CustomQCWorkspaceService(readonly=True)
             raw_business_wm = ws._read_luxian_summary_watermark(session)
-            cdm_watermark = read_cdm_home_watermark(session, case_scope=case_scope)
-            if raw_business_wm is not None and cdm_watermark:
-                extra_wm = _read_extra_tables_watermark(session, extra_tables)
+            cdm_watermark = read_cdm_home_watermark(
+                session,
+                case_scope=case_scope,
+                extra_cdm_tables=extra_cdm_tables,
+            )
+            extra_wm = (
+                _read_extra_tables_watermark(session, extra_tables)
+                if raw_business_wm is not None and cdm_watermark
+                else None
+            )
+            if raw_business_wm is not None and cdm_watermark and extra_wm is not None:
                 business_watermark = serialize_watermark(
                     {"luxian": raw_business_wm, "extra": extra_wm}
                 )

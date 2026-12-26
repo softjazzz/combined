@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import logging
 
 from fastapi import HTTPException
 
@@ -18,6 +19,9 @@ from .rules import nominate
 from .snapshot import Snapshot, build_snapshot, parse_time
 from .sources import SourceSet, load_registration, load_sources, read_scope
 from .validation import has_directive
+
+
+logger = logging.getLogger(__name__)
 
 
 def model_client():
@@ -176,7 +180,8 @@ def read_case(
         )
     except (HTTPException, PrivacyBlocked):
         raise
-    except Exception:
+    except Exception as exc:
+        logger.warning("mdt_read_case_failed error_type=%s", type(exc).__name__)
         raise HTTPException(503, "材料读取失败，请稍后重试") from None
 
 

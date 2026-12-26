@@ -15,7 +15,7 @@ from sqlalchemy.sql.functions import FunctionElement
 
 from ..database import clinical_connection as clinical
 from .case_identity import CaseRef
-from .clinical_read import optional_frontpage_unavailable
+from .clinical_read import filter_pg_readable_columns, optional_frontpage_unavailable
 from .data_pipeline_settings import PipelineError
 from .validation_material_source import EXPLICITLY_INVALID_DOCUMENT_STATUSES, material_document_status_column
 from .workstation.qc_home_snapshot_store import (
@@ -270,13 +270,19 @@ def _normalize_timestamp_col(col, *, is_pg: bool):
     return func.nullif(func.trim(cast(col, String)), "")
 
 
-def _first_timestamp_expr(table: Table, aliases: tuple[str, ...], *, is_pg: bool):
+def _first_timestamp_expr(
+    table: Table,
+    aliases: tuple[str, ...],
+    *,
+    is_pg: bool,
+    allowed_columns: set[str] | None = None,
+):
     candidates = [
         _ShanghaiISOTimestamp(
             _normalize_timestamp_col(table.c[key], is_pg=is_pg)
         )
         for key in aliases
-        if key in table.c
+        if key in table.c and (allowed_columns is None or key in allowed_columns)
     ]
     if not candidates:
         return literal(None, String)
@@ -304,10 +310,18 @@ def _compile_catalog_subquery(engine, *, include_frontpage=True, identities=None
         if name == "inpat_registration" and not cached_engine_has_table(engine, name, schema="cdm"):
             continue
         table = get_cached_cdm_table(engine, name, schema="cdm")
-        if not set(KEYS) <= set(table.c.keys()):
+        available_columns = set(table.c.keys())
+        if is_pg and name == "inpat_registration":
+            with engine.connect() as conn:
+                available_columns = set(
+                    filter_pg_readable_columns(conn, "cdm", name, list(table.c.keys()))
+                )
+            if not set(KEYS) <= available_columns:
+                continue
+        if not set(KEYS) <= available_columns:
             raise PipelineError("clinical_source_contract_incomplete", 503)
         status_col_name = material_document_status_column(
-            source_table=name, source_columns=set(table.c.keys())
+            source_table=name, source_columns=available_columns
         )
         is_invalid_doc = (
             func.trim(cast(table.c[status_col_name], String)).in_(
@@ -323,7 +337,7 @@ def _compile_catalog_subquery(engine, *, include_frontpage=True, identities=None
             candidates = [
                 _normalize_catalog_field(table.c[key], field=field, is_pg=is_pg)
                 for key in aliases
-                if key in table.c
+                if key in available_columns
             ]
             # 展示目录使用首页主治签名；原始目录使用入院主治签名，不把提交人当负责人。
             if field == "doctor" and name != "mr" and (include_frontpage or name != "admission_record"):
@@ -343,8 +357,18 @@ def _compile_catalog_subquery(engine, *, include_frontpage=True, identities=None
             else literal(1)
         )
         dept_norm_expr = _normalize_catalog_dept_expr(dept_raw_expr)
-        revision_ts = _first_timestamp_expr(table, _DEPT_REVISION_TIME_COLUMNS, is_pg=is_pg)
-        event_ts = _first_timestamp_expr(table, _DEPT_EVENT_TIME_COLUMNS, is_pg=is_pg)
+        revision_ts = _first_timestamp_expr(
+            table,
+            _DEPT_REVISION_TIME_COLUMNS,
+            is_pg=is_pg,
+            allowed_columns=available_columns,
+        )
+        event_ts = _first_timestamp_expr(
+            table,
+            _DEPT_EVENT_TIME_COLUMNS,
+            is_pg=is_pg,
+            allowed_columns=available_columns,
+        )
         dept_has_ts_expr = case(
             (or_(revision_ts.is_not(None), event_ts.is_not(None)), literal(1)),
             else_=literal(0),
