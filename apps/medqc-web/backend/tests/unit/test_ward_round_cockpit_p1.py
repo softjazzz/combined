@@ -24,6 +24,7 @@ from app.services.ward_round_briefing.sources import Event
 from app.services.ward_round_overview import (
     build_overview_case_key,
     collect_inpatient_batch_signals,
+    collect_inpatient_batch_signals_with_status,
 )
 
 
@@ -860,6 +861,122 @@ def test_r2_adversarial_regressions_positive_exam_esbl_stopped_orders_sqlite_cdm
         replay=True,
     )
     assert all(t["key"] != "key_antimicrobial_days" for t in timers)
+
+
+def test_inpatient_batch_signals_db_timeout_and_partial_failure_never_fake_zero() -> None:
+    """回归 Codex 复审阻塞项 1：数据库超时或部分表异常时必须显式返回 unavailable/partial 与 None，绝不伪造 0 异常。"""
+
+    # 1. 全表查询超时 -> signal_status == 'unavailable'，所有计数为 None（严禁返回 0）
+    class _TimeoutEngine:
+        dialect = SimpleNamespace(name="postgresql")
+
+        def connect(self):
+            raise RuntimeError("statement timeout")
+
+    res_all_fail = collect_inpatient_batch_signals_with_status(
+        engine=_TimeoutEngine(),
+        cases=[("H1", "P1", "V1")],
+        now=datetime(2026, 12, 27, 14, 0, 0),
+        lookback_hours=24,
+    )
+    k = build_overview_case_key("H1", "P1", "V1")
+    assert res_all_fail.signal_status == "unavailable"
+    assert len(res_all_fail.failed_sources) == 8
+    assert res_all_fail.signals[k]["new_report_count"] is None
+    assert res_all_fail.signals[k]["new_consultation_count"] is None
+    assert res_all_fail.signals[k]["new_critical_count"] is None
+    assert res_all_fail.signals[k]["admission_days"] is None
+    assert res_all_fail.signals[k]["post_op_days"] is None
+
+    # 2. 部分来源失败（危急值表超时，检验报告正常）-> signal_status == 'partial'，危急值必须为 None
+    class _PartialRow:
+        def __init__(self, data: dict):
+            self._mapping = data
+
+    class _PartialConn:
+        def execute(self, stmt, params=None):
+            sql = str(stmt)
+            if "crisis_value_record" in sql:
+                raise RuntimeError("crisis query timeout")
+            if "labtest_item_report" in sql:
+                return [
+                    _PartialRow(
+                        {
+                            "institute_id": "H1",
+                            "patient_id": "P1",
+                            "visit_id": "V1",
+                            "test_id": "T1",
+                            "document_id": "L1",
+                            "report_status": "已发布",
+                            "report_time": datetime(2026, 12, 27, 10, 0, 0),
+                        }
+                    )
+                ]
+            return []
+
+    class _PartialEngine:
+        dialect = SimpleNamespace(name="sqlite")
+
+        @contextmanager
+        def connect(self):
+            yield _PartialConn()
+
+    # 用 monkeypatch 替代 inspect 复杂性：直接通过真实 SQLite 建表 + 拦截 crisis 查询更可靠
+    from app.database.models.cdm import InpatRegistration, LabtestItemReport
+
+    eng = create_engine("sqlite:///:memory:")
+    for model in (InpatRegistration, LabtestItemReport):
+        model.__table__.create(eng)
+    with eng.begin() as conn:
+        conn.execute(
+            InpatRegistration.__table__.insert().values(
+                institute_id="H1",
+                patient_id="P1",
+                visit_id="V1",
+                admission_datetime=datetime(2026, 12, 20, 8, 0),
+            )
+        )
+        conn.execute(
+            LabtestItemReport.__table__.insert().values(
+                institute_id="H1",
+                patient_id="P1",
+                visit_id="V1",
+                document_id="LAB-1",
+                test_id="T1",
+                report_time=datetime(2026, 12, 27, 10, 0),
+            )
+        )
+
+    orig_query = overview_mod._query_batch_rows
+
+    def _query_with_crisis_timeout(engine_arg, *, schema, table_name, candidate_columns, cases, **kwargs):
+        if table_name == "crisis_value_record":
+            return [], "error"
+        return orig_query(
+            engine_arg,
+            schema=schema,
+            table_name=table_name,
+            candidate_columns=candidate_columns,
+            cases=cases,
+            **kwargs,
+        )
+
+    overview_mod._query_batch_rows = _query_with_crisis_timeout  # type: ignore[assignment]
+    try:
+        res_partial = collect_inpatient_batch_signals_with_status(
+            engine=eng,
+            cases=[("H1", "P1", "V1")],
+            now=datetime(2026, 12, 27, 14, 0, 0),
+            lookback_hours=24,
+        )
+    finally:
+        overview_mod._query_batch_rows = orig_query  # type: ignore[assignment]
+
+    assert res_partial.signal_status == "partial"
+    assert "危急值记录" in res_partial.unavailable_sources
+    assert res_partial.signals[k]["admission_days"] == 8
+    assert res_partial.signals[k]["new_report_count"] == 1
+    assert res_partial.signals[k]["new_critical_count"] is None
 
 
 def test_inpatient_signals_scope_title_honesty_and_filtering(monkeypatch: pytest.MonkeyPatch) -> None:

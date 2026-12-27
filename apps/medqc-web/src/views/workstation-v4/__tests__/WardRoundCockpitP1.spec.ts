@@ -4,7 +4,8 @@ import { mount, flushPromises } from '@vue/test-utils'
 import { useAuthStore } from '@/stores/auth'
 import { ApiService } from '@/services/apiService'
 import { fetchPatientPanoramaSkeleton } from '@/services/patient-panorama-service'
-import { loadInpatientSignals } from '@/services/ward-round-service'
+import { loadInpatientSignals, loadRound } from '@/services/ward-round-service'
+import { setClinicalSourceMode, resetClinicalSourceMode } from '@/utils/clinical-source'
 import {
   clearAllCockpitSessionStorage,
   useClinicalCockpitSession,
@@ -12,6 +13,7 @@ import {
 import AiClinicalDocInpatientOverview from '../components/ai-clinical-doc/AiClinicalDocInpatientOverview.vue'
 import WardRoundAiBriefing from '../components/WardRoundAiBriefing.vue'
 import WardRoundCockpitPanels from '../components/WardRoundCockpitPanels.vue'
+import WardRoundPanel from '../components/WardRoundPanel.vue'
 import WardRoundTimelineCalendar from '../components/WardRoundTimelineCalendar.vue'
 import type {
   ClinicalTimerItem,
@@ -29,10 +31,15 @@ vi.mock('@/services/ward-round-service', async () => {
   )
   return {
     ...actual,
+    loadRound: vi.fn(),
+    loadFocus: vi.fn().mockResolvedValue({ status: 'empty', questions: [] }),
+    loadAiBriefing: vi.fn().mockResolvedValue({ status: 'unavailable' }),
     loadInpatientSignals: vi.fn().mockResolvedValue({
       scope_title: '我的在院患者',
       data_updated_at: '2026-12-27T14:00:00',
       lookback_hours: 24,
+      signal_status: 'ok',
+      unavailable_sources: [],
       signals: {
         '["H1","P1","V1"]': {
           admission_days: 8,
@@ -520,6 +527,7 @@ describe('AiClinicalDocInpatientOverview contract & replay isolation', () => {
     expect(wrapper.text()).toContain('共 35 人 · 本页前 1 人')
     expect(wrapper.text()).toContain('术后第 3 天')
     expect(wrapper.text()).toContain('新危急值 1')
+    wrapper.unmount()
   })
 
   it('hides live timeline/calendar tabs in readonly replay mode of WardRoundAiBriefing', () => {
@@ -546,5 +554,161 @@ describe('AiClinicalDocInpatientOverview contract & replay isolation', () => {
     })
     expect(wrapper.find('[data-testid="wr-right-tab-timeline"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="wr-right-tab-calendar"]').exists()).toBe(false)
+  })
+
+  it('shows 暂不可用 instead of fake 0 on signal query failure and clears stale alerts when switching clinical source', async () => {
+    resetClinicalSourceMode()
+    vi.spyOn(ApiService, 'getRaw').mockResolvedValue({
+      data: {
+        data: {
+          total: 1,
+          records: [
+            {
+              institute_id: 'H1',
+              patient_id: 'P1',
+              visit_id: 'V1',
+              patient_name: '张三',
+              department: '普外科',
+              admission_date: '2026-12-20',
+            },
+          ],
+        },
+      },
+    } as never)
+
+    const mockSignals = vi.mocked(loadInpatientSignals)
+    // 1. 来源 A 成功加载，展示「术后第 3 天」「新危急值 1」
+    mockSignals.mockResolvedValueOnce({
+      scope_title: '我的在院患者',
+      data_updated_at: '2026-12-27T14:00:00',
+      lookback_hours: 24,
+      signal_status: 'ok',
+      unavailable_sources: [],
+      signals: {
+        '["H1","P1","V1"]': {
+          admission_days: 8,
+          post_op_days: 3,
+          new_report_count: 2,
+          new_consultation_count: 1,
+          new_critical_count: 1,
+          latest_data_time: '2026-12-27T12:00:00',
+        },
+      },
+    })
+    const wrapper = mount(AiClinicalDocInpatientOverview, {
+      props: { isStarred: () => false, ready: true },
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('新危急值 1')
+    expect(wrapper.text()).toContain('术后第 3 天')
+
+    // 2. 切换临床数据源后，新来源信号接口失败 -> 必须立即清空旧来源提醒并显示「暂不可用」，绝不残留旧提醒或显示 0 例
+    mockSignals.mockRejectedValueOnce(new Error('timeout'))
+    setClinicalSourceMode('legacy_compat', 'legacy_pg')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="ai-doc-signal-status-unavailable"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="ai-doc-kpi-unavailable"]').text()).toContain('暂不可用')
+    expect(wrapper.text()).not.toContain('新危急值 1')
+    expect(wrapper.text()).not.toContain('术后第 3 天')
+    expect(wrapper.text()).not.toContain('近24h新报告 0 例')
+
+    // 3. 部分来源不可用 -> 明确提示「数据不完整」与「近24h危急值 暂不可用」
+    mockSignals.mockResolvedValueOnce({
+      scope_title: '我的在院患者',
+      data_updated_at: '2026-12-27T14:05:00',
+      lookback_hours: 24,
+      signal_status: 'partial',
+      unavailable_sources: ['危急值记录'],
+      signals: {
+        '["H1","P1","V1"]': {
+          admission_days: 8,
+          post_op_days: null,
+          new_report_count: 0,
+          new_consultation_count: 0,
+          new_critical_count: null,
+          latest_data_time: null,
+        },
+      },
+    })
+    await wrapper.find('[data-testid="ai-doc-overview-refresh"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="ai-doc-signal-status-partial"]').text()).toContain('数据不完整')
+    expect(wrapper.text()).toContain('近24h危急值 暂不可用')
+    wrapper.unmount()
+  })
+
+  it('disables cross-document handoff and MDT relay banner during historical replay in WardRoundPanel', async () => {
+    vi.mocked(loadRound).mockResolvedValueOnce({
+      mode: 'replay',
+      version: 'v-replay-1',
+      start: '2026-12-19T09:00:00',
+      end: '2026-12-20T09:00:00',
+      day: 2,
+      anchor: '2026-12-19T09:00:00',
+      round_times: ['2026-12-20T09:00:00'],
+      facts: [],
+      tasks: [],
+      reminders: [],
+      gaps: [],
+      clinical_timers: [],
+      plan_tracking: {
+        data_updated_at: '2026-12-20T09:00:00',
+        today_followup: [
+          {
+            item_id: 'hist-plan-1',
+            text: '12月20日历史计划：明日复查CT',
+            action: '复查',
+            target: 'CT',
+            site: '',
+            modality: 'definite',
+            condition: '',
+            target_date: '2026-12-21',
+            time_of_day: '',
+            status: 'unmatched_so_far',
+            status_label: '暂未找到记录',
+            status_detail: '历史时点未见记录',
+            origin_time: '2026-12-20T08:00:00',
+            origin_title: '查房记录',
+            elapsed_hours: 1,
+            sources: [],
+            followup_sources: [],
+          },
+        ],
+        tomorrow_plan: [],
+      },
+      new_abnormal_alerts: [
+        {
+          alert_id: 'hist-alert-1',
+          category: 'critical_value',
+          category_label: '危急值/抢救',
+          title: '历史血钾异常',
+          summary: '血钾 2.8 mmol/L',
+          event_time: '2026-12-20T07:00:00',
+          elapsed_hours: 2,
+          data_updated_at: '2026-12-20T09:00:00',
+          sources: [],
+        },
+      ],
+      data_updated_at: '2026-12-20T09:00:00',
+    })
+
+    const wrapper = mount(WardRoundPanel, {
+      props: {
+        visitId: 'V1',
+        instituteId: 'H1',
+        patientId: 'P1',
+        allowVerify: true,
+        enableHandoff: true,
+        mdtFollowupItems: [{ id: 'm1', text: '当前MDT意见', sourceLabel: 'MDT' }],
+      },
+    })
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="wr-cockpit-board"]').exists()).toBe(true)
+    // 历史回放模式下，严禁出现带入 MDT / 带入出院随访按钮及医生核实按钮、当前 MDT 跟进条
+    expect(wrapper.find('[data-testid="wr-handoff-to-mdt"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="wr-handoff-to-discharge"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="wr-verify-plan-hist-plan-1"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="wr-mdt-relay-banner"]').exists()).toBe(false)
   })
 })

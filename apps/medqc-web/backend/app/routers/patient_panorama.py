@@ -55,7 +55,7 @@ from ..services.ward_round_briefing.focus import focus_from_context
 from ..services.ward_round_briefing.render import render_brief
 from ..services.ward_round_overview import (
     MAX_OVERVIEW_BATCH_SIZE,
-    collect_inpatient_batch_signals,
+    collect_inpatient_batch_signals_with_status,
 )
 from ..services.patient_panorama_service import (
     build_panorama_skeleton,
@@ -819,8 +819,8 @@ async def batch_inpatient_signals(
         payload.cases,
     )
     active_engine = _active_clinical_engine()
-    signals = await run_in_threadpool(
-        collect_inpatient_batch_signals,
+    batch_result = await run_in_threadpool(
+        collect_inpatient_batch_signals_with_status,
         engine=active_engine,
         cases=authorized,
         lookback_hours=payload.lookback_hours,
@@ -831,11 +831,19 @@ async def batch_inpatient_signals(
     return success_response(
         data={
             "scope_title": scope_title,
-            "data_updated_at": now_str,
+            "data_updated_at": now_str if batch_result.signal_status != "unavailable" else "",
             "lookback_hours": payload.lookback_hours,
-            "signals": signals,
+            "signal_status": batch_result.signal_status,
+            "unavailable_sources": list(batch_result.unavailable_sources),
+            "signals": batch_result.signals,
         },
-        message="已加载在院患者临床信号",
+        message=(
+            "在院患者临床信号暂不可用"
+            if batch_result.signal_status == "unavailable"
+            else "已加载在院患者临床信号（部分来源不可用）"
+            if batch_result.signal_status == "partial"
+            else "已加载在院患者临床信号"
+        ),
         trace_id=get_trace_id(request),
     )
 

@@ -131,16 +131,20 @@ export interface InpatientSignalCase {
 export interface InpatientCaseSignal {
   admission_days: number | null
   post_op_days: number | null
-  new_report_count: number
-  new_consultation_count: number
-  new_critical_count: number
+  new_report_count: number | null
+  new_consultation_count: number | null
+  new_critical_count: number | null
   latest_data_time: string | null
 }
+
+export type InpatientSignalStatus = 'ok' | 'partial' | 'unavailable'
 
 export interface InpatientSignalsResponse {
   scope_title: string
   data_updated_at: string
   lookback_hours: number
+  signal_status?: InpatientSignalStatus
+  unavailable_sources?: string[]
   signals: Record<string, InpatientCaseSignal>
 }
 

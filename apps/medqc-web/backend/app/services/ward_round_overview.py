@@ -13,10 +13,11 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
 import logging
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 from sqlalchemy import inspect as sa_inspect, text as sql_text
 
@@ -58,6 +59,29 @@ def build_overview_case_key(institute_id: str, patient_id: str, visit_id: str) -
     )
 
 
+_TABLE_DISPLAY_LABELS: dict[str, str] = {
+    "inpat_registration": "住院登记",
+    "surgery_record": "手术记录",
+    "anesthesia_record": "麻醉记录",
+    "labtest_item_report": "检验报告",
+    "exam_item_report": "检查报告",
+    "pathology_exam_report": "病理报告",
+    "consultation_record": "会诊记录",
+    "crisis_value_record": "危急值记录",
+}
+
+TableQueryStatus = Literal["ok", "missing", "error"]
+SignalOverallStatus = Literal["ok", "partial", "unavailable"]
+
+
+@dataclass(frozen=True)
+class InpatientBatchSignalResult:
+    signals: dict[str, dict[str, Any]]
+    signal_status: SignalOverallStatus
+    unavailable_sources: tuple[str, ...]
+    failed_sources: tuple[str, ...]
+
+
 def _query_batch_rows(
     engine: Any,
     *,
@@ -67,10 +91,12 @@ def _query_batch_rows(
     cases: Sequence[tuple[str, str, str]],
     cutoff_time_columns: Sequence[str] = (),
     cutoff_dt: datetime | None = None,
-) -> list[dict[str, Any]]:
-    """按三坐标集合执行单次只读批量查询；列缺失或权限不足时安全降级为空列表。"""
-    if not cases or engine is None:
-        return []
+) -> tuple[list[dict[str, Any]], TableQueryStatus]:
+    """按三坐标集合执行单次只读批量查询；明确区分成功(ok)、缺表/无权(missing)与查询异常(error)。"""
+    if not cases:
+        return [], "ok"
+    if engine is None:
+        return [], "error"
     is_pg = getattr(getattr(engine, "dialect", None), "name", "") == "postgresql"
     required = {"institute_id", "patient_id", "visit_id"}
     tri_clauses: list[str] = []
@@ -93,11 +119,11 @@ def _query_batch_rows(
             else:
                 inspector = sa_inspect(conn)
                 if not inspector.has_table(table_name):
-                    return []
+                    return [], "missing"
                 existing_cols = {c["name"] for c in inspector.get_columns(table_name)}
                 cols = [c for c in dict.fromkeys(candidate_columns) if c in existing_cols]
             if not required.issubset(set(cols)):
-                return []
+                return [], "missing"
             col_sql = ", ".join(cols)
             table_sql = clinical_table_sql(table_name) if is_pg else table_name
             if is_pg and cutoff_dt is not None and cutoff_time_columns:
@@ -109,14 +135,18 @@ def _query_batch_rows(
                     params["cutoff_dt"] = cutoff_dt - timedelta(hours=12)
             stmt = sql_text(f"SELECT {col_sql} FROM {table_sql} WHERE {where_sql}")
             result = conn.execute(stmt, params)
-            return [dict(row._mapping) for row in result]
+            return [dict(row._mapping) for row in result], "ok"
     except Exception as exc:
         if is_pg_privilege_or_missing_error(exc):
-            return []
+            return [], "missing"
         if isinstance(exc, (TypeError, AttributeError, ValueError)):
             raise
-        logger.debug("inpatient-signals batch query skipped table=%s err=%s", table_name, type(exc).__name__)
-        return []
+        logger.warning(
+            "inpatient-signals batch query failed table=%s err=%s",
+            table_name,
+            type(exc).__name__,
+        )
+        return [], "error"
 
 
 def _is_inactive(row: Mapping[str, Any]) -> bool:
@@ -135,14 +165,14 @@ def _first_time(row: Mapping[str, Any], fields: Sequence[str]) -> datetime | Non
     return None
 
 
-def collect_inpatient_batch_signals(
+def collect_inpatient_batch_signals_with_status(
     *,
     engine: Any,
     cases: Sequence[tuple[str, str, str]],
     now: datetime | None = None,
     lookback_hours: int = 24,
-) -> dict[str, dict[str, Any]]:
-    """对已鉴权的在院三坐标批量计算轻量信号（0 LLM）。"""
+) -> InpatientBatchSignalResult:
+    """对已鉴权的在院三坐标批量计算轻量信号（0 LLM），并诚实返回数据源完整度状态。"""
     clean_cases: list[tuple[str, str, str]] = []
     allowed_set: set[tuple[str, str, str]] = set()
     for iid, pid, vid in cases[:MAX_OVERVIEW_BATCH_SIZE]:
@@ -153,7 +183,12 @@ def collect_inpatient_batch_signals(
         clean_cases.append(tri)
 
     if not clean_cases:
-        return {}
+        return InpatientBatchSignalResult(
+            signals={},
+            signal_status="ok",
+            unavailable_sources=(),
+            failed_sources=(),
+        )
 
     now_dt = _as_naive_hospital_dt(now)
     cutoff_recent = now_dt - timedelta(hours=max(1, lookback_hours))
@@ -165,6 +200,7 @@ def collect_inpatient_batch_signals(
     recent_consults: dict[tuple[str, str, str], int] = defaultdict(int)
     recent_criticals: dict[tuple[str, str, str], int] = defaultdict(int)
     latest_times: dict[tuple[str, str, str], datetime] = {}
+    table_status: dict[str, TableQueryStatus] = {}
 
     def _note_latest(tri: tuple[str, str, str], dt: datetime) -> None:
         if dt <= now_dt and (tri not in latest_times or dt > latest_times[tri]):
@@ -179,13 +215,14 @@ def collect_inpatient_batch_signals(
         return tri if tri in allowed_set else None
 
     # 1. 入院时间
-    for row in _query_batch_rows(
+    admit_rows, table_status["inpat_registration"] = _query_batch_rows(
         engine,
         schema=schema,
         table_name="inpat_registration",
         candidate_columns=("institute_id", "patient_id", "visit_id", "admission_datetime", "admission_time"),
         cases=clean_cases,
-    ):
+    )
+    for row in admit_rows:
         tri = _row_tri(row)
         if tri is None:
             continue
@@ -224,7 +261,7 @@ def collect_inpatient_batch_signals(
             ),
         ),
     ):
-        for row in _query_batch_rows(
+        op_rows, table_status[table] = _query_batch_rows(
             engine,
             schema=schema,
             table_name=table,
@@ -237,7 +274,8 @@ def collect_inpatient_batch_signals(
                 *fields,
             ),
             cases=clean_cases,
-        ):
+        )
+        for row in op_rows:
             tri = _row_tri(row)
             if tri is None or _is_inactive(row):
                 continue
@@ -256,7 +294,7 @@ def collect_inpatient_batch_signals(
         ("exam_item_report", ("document_id",), ("report_time", "report_datetime")),
         ("pathology_exam_report", ("pathology_exam_id", "pathology_id", "document_id"), ("report_time", "report_datetime")),
     ):
-        for row in _query_batch_rows(
+        rpt_rows, table_status[table] = _query_batch_rows(
             engine,
             schema=schema,
             table_name=table,
@@ -273,7 +311,8 @@ def collect_inpatient_batch_signals(
             cases=clean_cases,
             cutoff_time_columns=time_fields,
             cutoff_dt=cutoff_recent,
-        ):
+        )
+        for row in rpt_rows:
             tri = _row_tri(row)
             if tri is None or _is_inactive(row):
                 continue
@@ -290,7 +329,7 @@ def collect_inpatient_batch_signals(
 
     # 4. 近 24h 新会诊记录
     consult_time_fields = ("consultation_time", "record_time", "submit_datetime")
-    for row in _query_batch_rows(
+    consult_rows, table_status["consultation_record"] = _query_batch_rows(
         engine,
         schema=schema,
         table_name="consultation_record",
@@ -304,7 +343,8 @@ def collect_inpatient_batch_signals(
         cases=clean_cases,
         cutoff_time_columns=consult_time_fields,
         cutoff_dt=cutoff_recent,
-    ):
+    )
+    for row in consult_rows:
         tri = _row_tri(row)
         if tri is None or _is_inactive(row):
             continue
@@ -317,7 +357,7 @@ def collect_inpatient_batch_signals(
 
     # 5. 近 24h 危急值记录（对齐 cdm.py 真实列 record_datetime）
     critical_time_fields = ("record_datetime", "report_time", "record_time", "submit_datetime")
-    for row in _query_batch_rows(
+    crit_rows, table_status["crisis_value_record"] = _query_batch_rows(
         engine,
         schema=schema,
         table_name="crisis_value_record",
@@ -331,7 +371,8 @@ def collect_inpatient_batch_signals(
         cases=clean_cases,
         cutoff_time_columns=critical_time_fields,
         cutoff_dt=cutoff_recent,
-    ):
+    )
+    for row in crit_rows:
         tri = _row_tri(row)
         if tri is None or _is_inactive(row):
             continue
@@ -342,17 +383,64 @@ def collect_inpatient_batch_signals(
         if dt >= cutoff_recent:
             recent_criticals[tri] += 1
 
+    succeeded = [tbl for tbl, st in table_status.items() if st == "ok"]
+    failed = [tbl for tbl, st in table_status.items() if st == "error"]
+    missing = [tbl for tbl, st in table_status.items() if st == "missing"]
+    unavailable_labels = tuple(
+        _TABLE_DISPLAY_LABELS.get(tbl, tbl) for tbl in (*failed, *missing)
+    )
+    failed_labels = tuple(_TABLE_DISPLAY_LABELS.get(tbl, tbl) for tbl in failed)
+
+    if not succeeded:
+        overall_status: SignalOverallStatus = "unavailable"
+    elif failed or missing:
+        overall_status = "partial"
+    else:
+        overall_status = "ok"
+
+    report_tables = ("labtest_item_report", "exam_item_report", "pathology_exam_report")
+    report_all_unavailable = all(table_status.get(t) != "ok" for t in report_tables)
+    report_has_error = any(table_status.get(t) == "error" for t in report_tables)
+    consult_failed = table_status.get("consultation_record") == "error" or overall_status == "unavailable"
+    critical_failed = table_status.get("crisis_value_record") == "error" or overall_status == "unavailable"
+
     signals: dict[str, dict[str, Any]] = {}
     for tri in clean_cases:
         iid, pid, vid = tri
         admit = admissions.get(tri)
         op = surgeries.get(tri)
+        rpt_count = len(recent_reports.get(tri, ()))
+        if overall_status == "unavailable" or report_all_unavailable or (report_has_error and rpt_count == 0):
+            new_report_val: int | None = None
+        else:
+            new_report_val = rpt_count
         signals[build_overview_case_key(iid, pid, vid)] = {
             "admission_days": max(1, (now_dt.date() - admit.date()).days + 1) if admit else None,
             "post_op_days": max(0, (now_dt.date() - op.date()).days) if op else None,
-            "new_report_count": len(recent_reports.get(tri, ())),
-            "new_consultation_count": recent_consults.get(tri, 0),
-            "new_critical_count": recent_criticals.get(tri, 0),
+            "new_report_count": new_report_val,
+            "new_consultation_count": None if consult_failed else recent_consults.get(tri, 0),
+            "new_critical_count": None if critical_failed else recent_criticals.get(tri, 0),
             "latest_data_time": latest_times[tri].isoformat(timespec="seconds") if tri in latest_times else None,
         }
-    return signals
+    return InpatientBatchSignalResult(
+        signals=signals,
+        signal_status=overall_status,
+        unavailable_sources=unavailable_labels,
+        failed_sources=failed_labels,
+    )
+
+
+def collect_inpatient_batch_signals(
+    *,
+    engine: Any,
+    cases: Sequence[tuple[str, str, str]],
+    now: datetime | None = None,
+    lookback_hours: int = 24,
+) -> dict[str, dict[str, Any]]:
+    """对已鉴权的在院三坐标批量计算轻量信号（兼容返回纯 dict）。"""
+    return collect_inpatient_batch_signals_with_status(
+        engine=engine,
+        cases=cases,
+        now=now,
+        lookback_hours=lookback_hours,
+    ).signals

@@ -18,7 +18,29 @@
             }}
           </span>
           <span
-            v-if="dataUpdatedAt"
+            v-if="signalState === 'loading'"
+            class="ai-doc-overview__updated"
+            data-testid="ai-doc-signal-status-loading"
+          >
+            临床动态加载中…
+          </span>
+          <span
+            v-else-if="signalState === 'unavailable'"
+            class="ai-doc-badge ai-doc-badge--danger"
+            data-testid="ai-doc-signal-status-unavailable"
+          >
+            临床动态暂不可用
+          </span>
+          <span
+            v-else-if="signalState === 'partial'"
+            class="ai-doc-badge ai-doc-badge--warn"
+            :title="unavailableSources.length ? `不可用来源：${unavailableSources.join('、')}` : '部分来源不可用'"
+            data-testid="ai-doc-signal-status-partial"
+          >
+            数据不完整{{ unavailableSources.length ? `（缺 ${unavailableSources.slice(0, 2).join('、')}${unavailableSources.length > 2 ? '等' : ''}）` : '' }}
+          </span>
+          <span
+            v-else-if="dataUpdatedAt"
             class="ai-doc-overview__updated"
           >
             数据更新 {{ formatShortTime(dataUpdatedAt) }}
@@ -29,18 +51,44 @@
             重点星标 <strong>{{ starredOnPageCount }}</strong>
           </span>
           <span class="ai-doc-overview__kpi-sep" />
-          <span class="ai-doc-overview__kpi">
-            近24h新报告 <strong>{{ newReportCaseCount }}</strong> 例
-          </span>
-          <span class="ai-doc-overview__kpi-sep" />
-          <span class="ai-doc-overview__kpi">
-            术后在院 <strong>{{ postOpCaseCount }}</strong> 人
-          </span>
-          <template v-if="criticalCaseCount > 0">
-            <span class="ai-doc-overview__kpi-sep" />
-            <span class="ai-doc-overview__kpi ai-doc-overview__kpi--danger">
-              近24h危急值 <strong>{{ criticalCaseCount }}</strong> 例
+          <template v-if="signalState === 'loading'">
+            <span class="ai-doc-overview__kpi">
+              近24h新报告 <strong>加载中</strong>
             </span>
+            <span class="ai-doc-overview__kpi-sep" />
+            <span class="ai-doc-overview__kpi">
+              术后在院 <strong>加载中</strong>
+            </span>
+          </template>
+          <template v-else-if="signalState === 'unavailable'">
+            <span
+              class="ai-doc-overview__kpi ai-doc-overview__kpi--danger"
+              data-testid="ai-doc-kpi-unavailable"
+            >
+              近24h动态信号 <strong>暂不可用</strong>（请以院内系统核查为准）
+            </span>
+          </template>
+          <template v-else>
+            <span class="ai-doc-overview__kpi">
+              近24h新报告
+              <strong>{{ reportSignalKnown ? `${newReportCaseCount} 例` : '暂不可用' }}</strong>
+            </span>
+            <span class="ai-doc-overview__kpi-sep" />
+            <span class="ai-doc-overview__kpi">
+              术后在院 <strong>{{ postOpCaseCount }} 人</strong>
+            </span>
+            <template v-if="!criticalSignalKnown">
+              <span class="ai-doc-overview__kpi-sep" />
+              <span class="ai-doc-overview__kpi ai-doc-overview__kpi--danger">
+                近24h危急值 <strong>暂不可用</strong>
+              </span>
+            </template>
+            <template v-else-if="criticalCaseCount > 0">
+              <span class="ai-doc-overview__kpi-sep" />
+              <span class="ai-doc-overview__kpi ai-doc-overview__kpi--danger">
+                近24h危急值 <strong>{{ criticalCaseCount }}</strong> 例
+              </span>
+            </template>
           </template>
         </div>
       </div>
@@ -189,19 +237,19 @@
                 {{ row.postOpDays === 0 ? '术后当日' : `术后第 ${row.postOpDays} 天` }}
               </span>
               <span
-                v-if="row.newCriticalCount > 0"
+                v-if="(row.newCriticalCount ?? 0) > 0"
                 class="ai-doc-badge ai-doc-badge--danger"
               >
                 新危急值 {{ row.newCriticalCount }}
               </span>
               <span
-                v-if="row.newReportCount > 0"
+                v-if="(row.newReportCount ?? 0) > 0"
                 class="ai-doc-badge ai-doc-badge--warn"
               >
                 新报告 {{ row.newReportCount }}
               </span>
               <span
-                v-if="row.newConsultationCount > 0"
+                v-if="(row.newConsultationCount ?? 0) > 0"
                 class="ai-doc-badge ai-doc-badge--accent"
               >
                 新会诊 {{ row.newConsultationCount }}
@@ -257,6 +305,7 @@ import { buildCaseRecordKey } from '../../utils/caseRecordKey'
 
 export type OverviewToolKey = 'mdt' | 'ward-round' | 'discharge'
 type OverviewFilterKey = 'all' | 'starred' | 'new_reports' | 'post_op'
+type SignalLoadState = 'idle' | 'loading' | 'ready' | 'partial' | 'unavailable'
 
 const props = defineProps<{
   isStarred: (caseKey: string) => boolean
@@ -280,6 +329,8 @@ const dataUpdatedAt = ref('')
 const totalInpatients = ref(0)
 const records = shallowRef<PatientRecord[]>([])
 const signalsByKey = ref<Record<string, InpatientCaseSignal>>({})
+const signalState = ref<SignalLoadState>('idle')
+const unavailableSources = ref<string[]>([])
 
 let listController: AbortController | null = null
 let signalController: AbortController | null = null
@@ -320,35 +371,46 @@ const enrichedRows = computed(() =>
         caseKey,
         admissionDays,
         postOpDays: sig?.post_op_days ?? null,
-        newReportCount: sig?.new_report_count ?? 0,
-        newConsultationCount: sig?.new_consultation_count ?? 0,
-        newCriticalCount: sig?.new_critical_count ?? 0,
+        newReportCount: sig ? sig.new_report_count : null,
+        newConsultationCount: sig ? sig.new_consultation_count : null,
+        newCriticalCount: sig ? sig.new_critical_count : null,
       }
     })
     .filter((item) => Boolean(item.caseKey))
     .sort((a, b) => {
       const starDiff = Number(props.isStarred(b.caseKey)) - Number(props.isStarred(a.caseKey))
       if (starDiff !== 0) return starDiff
-      const critDiff = b.newCriticalCount - a.newCriticalCount
+      const critDiff = (b.newCriticalCount ?? 0) - (a.newCriticalCount ?? 0)
       if (critDiff !== 0) return critDiff
-      return b.newReportCount - a.newReportCount
+      return (b.newReportCount ?? 0) - (a.newReportCount ?? 0)
     }),
 )
 
 const starredOnPageCount = computed(
   () => enrichedRows.value.filter((r) => props.isStarred(r.caseKey)).length,
 )
+const reportSignalKnown = computed(
+  () =>
+    !enrichedRows.value.length ||
+    enrichedRows.value.some((r) => r.newReportCount !== null || r.newConsultationCount !== null),
+)
+const criticalSignalKnown = computed(
+  () => !enrichedRows.value.length || enrichedRows.value.some((r) => r.newCriticalCount !== null),
+)
 const newReportCaseCount = computed(
   () =>
     enrichedRows.value.filter(
-      (r) => r.newReportCount > 0 || r.newConsultationCount > 0 || r.newCriticalCount > 0,
+      (r) =>
+        (r.newReportCount ?? 0) > 0 ||
+        (r.newConsultationCount ?? 0) > 0 ||
+        (r.newCriticalCount ?? 0) > 0,
     ).length,
 )
 const postOpCaseCount = computed(
   () => enrichedRows.value.filter((r) => r.postOpDays !== null).length,
 )
 const criticalCaseCount = computed(
-  () => enrichedRows.value.filter((r) => r.newCriticalCount > 0).length,
+  () => enrichedRows.value.filter((r) => (r.newCriticalCount ?? 0) > 0).length,
 )
 
 const filterTabs = computed(() => [
@@ -364,7 +426,10 @@ const filteredRows = computed(() => {
       return enrichedRows.value.filter((r) => props.isStarred(r.caseKey))
     case 'new_reports':
       return enrichedRows.value.filter(
-        (r) => r.newReportCount > 0 || r.newConsultationCount > 0 || r.newCriticalCount > 0,
+        (r) =>
+          (r.newReportCount ?? 0) > 0 ||
+          (r.newConsultationCount ?? 0) > 0 ||
+          (r.newCriticalCount ?? 0) > 0,
       )
     case 'post_op':
       return enrichedRows.value.filter((r) => r.postOpDays !== null)
@@ -372,6 +437,13 @@ const filteredRows = computed(() => {
       return enrichedRows.value
   }
 })
+
+function clearSignalCache() {
+  signalsByKey.value = {}
+  dataUpdatedAt.value = ''
+  unavailableSources.value = []
+  signalState.value = 'idle'
+}
 
 async function fetchInpatients() {
   const seq = ++requestSeq
@@ -381,6 +453,8 @@ async function fetchInpatients() {
   const listSignal = listController.signal
   loading.value = true
   loadError.value = ''
+  // 刷新或切换临床数据源时立即清空旧来源信号缓存，杜绝跨源残留提醒
+  clearSignalCache()
   try {
     await ensureClinicalSourceModeInitialized()
     if (seq !== requestSeq || listSignal.aborted) return
@@ -425,9 +499,11 @@ async function fetchInpatients() {
     }
     loading.value = false
 
-    // 异步拉取轻量确定性批量信号（0 LLM），失败时静默保留基础在院列表
+    // 异步拉取轻量确定性批量信号（0 LLM），明确区分加载中 / 暂不可用 / 数据不完整 / 正常 0 例
     if (parsed.length) {
+      signalState.value = 'loading'
       signalController = new AbortController()
+      const localSignal = signalController.signal
       try {
         const res = await loadInpatientSignals(
           parsed.map((rec) => ({
@@ -435,17 +511,31 @@ async function fetchInpatients() {
             patient_id: rec.patientId,
             visit_id: rec.visitId,
           })),
-          { lookbackHours: 24, signal: signalController.signal },
+          { lookbackHours: 24, signal: localSignal },
         )
-        if (seq !== requestSeq) return
+        if (seq !== requestSeq || localSignal.aborted) return
         if (res.scope_title) scopeTitle.value = res.scope_title
-        if (res.data_updated_at) dataUpdatedAt.value = res.data_updated_at
+        unavailableSources.value = Array.isArray(res.unavailable_sources) ? res.unavailable_sources : []
         signalsByKey.value = res.signals || {}
+        if (res.signal_status === 'unavailable') {
+          dataUpdatedAt.value = ''
+          signalState.value = 'unavailable'
+        } else if (res.signal_status === 'partial') {
+          dataUpdatedAt.value = res.data_updated_at || ''
+          signalState.value = 'partial'
+        } else {
+          dataUpdatedAt.value = res.data_updated_at || ''
+          signalState.value = 'ready'
+        }
       } catch {
-        // 批量信号接口不可用或超时不阻断基础列表
+        if (seq !== requestSeq || localSignal.aborted) return
+        signalsByKey.value = {}
+        dataUpdatedAt.value = ''
+        unavailableSources.value = []
+        signalState.value = 'unavailable'
       }
     } else {
-      signalsByKey.value = {}
+      clearSignalCache()
     }
   } catch (err) {
     if (seq !== requestSeq || listSignal.aborted) return
@@ -466,6 +556,8 @@ watch(
 
 onMounted(() => {
   stopSourceListener = onClinicalSourceChange(() => {
+    clearSignalCache()
+    scopeTitle.value = '在院患者速览'
     if (props.ready) void fetchInpatients()
   })
   if (props.ready) {
