@@ -555,17 +555,17 @@ def _clean_text(value: Any, *, max_len: int = 160) -> str:
     if len(compact) <= max_len:
         return compact
     clipped = compact[: max(1, max_len - 1)]
-    # 避免在未闭合括号中间硬截断（如 "SpO2 96%（未"），优先回退到最近句/逗号或左括号前
-    for open_ch, close_ch in (("（", "）"), ("(", ")"), ("【", "】"), ("[", "]")):
-        last_open = clipped.rfind(open_ch)
-        if last_open > 0 and clipped.rfind(close_ch) < last_open:
-            clipped = clipped[:last_open].rstrip(" ，,；;：:、")
     if len(clipped) >= 16:
         for sep in ("。", "；", ";", "，", ","):
             pos = clipped.rfind(sep)
             if pos >= int(len(clipped) * 0.65):
                 clipped = clipped[:pos]
                 break
+    # 避免在未闭合括号中间硬截断（如 "SpO2 96%（未" 或标点回退切在括号中间）
+    for open_ch, close_ch in (("（", "）"), ("(", ")"), ("【", "】"), ("[", "]")):
+        last_open = clipped.rfind(open_ch)
+        if last_open > 0 and clipped.rfind(close_ch) < last_open:
+            clipped = clipped[:last_open].rstrip(" ，,；;：:、")
     return (clipped.rstrip(" ，,；;：:、") or compact[: max(1, max_len - 1)]) + "…"
 
 

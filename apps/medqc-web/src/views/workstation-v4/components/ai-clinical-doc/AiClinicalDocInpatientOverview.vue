@@ -11,7 +11,11 @@
             {{ scopeTitle }}
           </h2>
           <span class="ai-doc-overview__count-pill">
-            本页 {{ records.length }} 人
+            {{
+              totalInpatients > records.length
+                ? `共 ${totalInpatients} 人 · 本页前 ${records.length} 人`
+                : `本页 ${records.length} 人`
+            }}
           </span>
           <span
             v-if="dataUpdatedAt"
@@ -246,7 +250,7 @@ import {
   loadInpatientSignals,
   type InpatientCaseSignal,
 } from '@/services/ward-round-service'
-import { clinicalSourceForRequest } from '@/utils/clinical-source'
+import { clinicalSourceForRequest, onClinicalSourceChange } from '@/utils/clinical-source'
 import { normalizeRecord } from '../../normalize'
 import type { PatientRecord } from '../../types'
 import { buildCaseRecordKey } from '../../utils/caseRecordKey'
@@ -273,12 +277,14 @@ const loading = ref(false)
 const loadError = ref('')
 const scopeTitle = ref('在院患者速览')
 const dataUpdatedAt = ref('')
+const totalInpatients = ref(0)
 const records = shallowRef<PatientRecord[]>([])
 const signalsByKey = ref<Record<string, InpatientCaseSignal>>({})
 
 let listController: AbortController | null = null
 let signalController: AbortController | null = null
 let requestSeq = 0
+let stopSourceListener: (() => void) | null = null
 
 function computeFallbackAdmissionDays(raw?: string): number | null {
   if (!raw) return null
@@ -409,8 +415,14 @@ async function fetchInpatients() {
     const parsed = rawItems
       .map((item) => normalizeRecord(item))
       .filter((rec) => Boolean(buildCaseRecordKey(rec.instituteId, rec.patientId, rec.visitId)))
+    const reportedTotal = Number(payload?.total)
+    totalInpatients.value =
+      Number.isFinite(reportedTotal) && reportedTotal >= parsed.length ? reportedTotal : parsed.length
     records.value = parsed
-    emit('records-loaded', parsed)
+    // 仅在无关键词筛选时同步给左侧快速切床栏，避免首页检索子集污染全量在院快切栏
+    if (!kw) {
+      emit('records-loaded', parsed)
+    }
     loading.value = false
 
     // 异步拉取轻量确定性批量信号（0 LLM），失败时静默保留基础在院列表
@@ -453,12 +465,17 @@ watch(
 )
 
 onMounted(() => {
+  stopSourceListener = onClinicalSourceChange(() => {
+    if (props.ready) void fetchInpatients()
+  })
   if (props.ready) {
     void fetchInpatients()
   }
 })
 
 onBeforeUnmount(() => {
+  stopSourceListener?.()
+  stopSourceListener = null
   listController?.abort()
   signalController?.abort()
 })

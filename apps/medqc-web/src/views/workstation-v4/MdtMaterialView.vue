@@ -74,9 +74,10 @@ const mdtHandoffPoints = computed<string[]>(() => {
     }
   }
   if (!items.length && Array.isArray(d.content_json?.discussion_points)) {
+    const prefix = d.status === 'reviewed' ? 'MDT讨论议题：' : 'MDT待讨论议题（草稿参考）：'
     for (const pt of d.content_json.discussion_points) {
       const txt = String(pt?.text || '').trim()
-      if (txt) items.push(`MDT讨论议题：${txt}`)
+      if (txt) items.push(`${prefix}${txt}`)
     }
   }
   return Array.from(new Set(items)).slice(0, 6)

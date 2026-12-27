@@ -574,7 +574,7 @@
       >
         <div class="wr-evidence-pane__head">
           <div
-            v-if="hasCaseCoords"
+            v-if="canShowLiveTimeline"
             class="wr-right-tabs"
             role="tablist"
             aria-label="右侧病历核对视图"
@@ -655,10 +655,11 @@
         </div>
 
         <div
-          v-if="rightTab !== 'evidence' && hasCaseCoords"
+          v-if="rightTab !== 'evidence' && canShowLiveTimeline"
           class="wr-evidence-pane__body"
         >
           <WardRoundTimelineCalendar
+            :key="`${instituteId || ''}||${patientId || ''}||${visitId || ''}`"
             :visit-id="visitId || ''"
             :institute-id="instituteId || ''"
             :patient-id="patientId || ''"
@@ -811,7 +812,16 @@ const props = withDefaults(
 )
 
 const hasCaseCoords = computed(() => Boolean(props.visitId && props.instituteId && props.patientId))
+// 历史查房回放（readonly=true）下隐藏全量时间轴与近7天日历，杜绝时间穿越泄露后续记录
+const canShowLiveTimeline = computed(() => hasCaseCoords.value && !props.readonly)
 const rightTab = ref<'evidence' | 'timeline' | 'calendar'>('evidence')
+
+watch(
+  () => [props.instituteId, props.patientId, props.visitId, props.readonly],
+  () => {
+    rightTab.value = 'evidence'
+  },
+)
 
 const emit = defineEmits<{
   open: [documentId: string]

@@ -40,12 +40,24 @@ function fnv1aHash(input: string): string {
   return (hash >>> 0).toString(36)
 }
 
+export function stableHandoffId(prefix: string, content: string): string {
+  return `${prefix}-${fnv1aHash(content.trim())}`
+}
+
+function extractActorIdentity(user: unknown): string {
+  if (!user || typeof user !== 'object') return ''
+  const u = user as { id?: string | number; email?: string }
+  const id = String(u.id ?? '').trim()
+  if (id && id.toLowerCase() !== 'unknown') return id
+  const email = String(u.email ?? '').trim()
+  return email
+}
+
 function currentActorKey(): string {
   try {
     if (!getActivePinia()) return 'anon'
     const auth = useAuthStore()
-    const user = auth.user as { id?: string | number; username?: string } | null
-    const raw = String(user?.id ?? user?.username ?? '').trim()
+    const raw = extractActorIdentity(auth.user)
     return raw ? fnv1aHash(`actor:${raw}`) : 'anon'
   } catch {
     return 'anon'
@@ -61,7 +73,8 @@ function storageKey(actorHash: string): string {
 }
 
 function safeReadSession(actorHash: string): PersistedCockpitSession {
-  if (typeof window === 'undefined' || !window.sessionStorage) {
+  // 匿名或未确认真实账号身份时仅停留在内存，不读取/不共享浏览器会话存储
+  if (!actorHash || actorHash === 'anon' || typeof window === 'undefined' || !window.sessionStorage) {
     return { stars: [], verified: {} }
   }
   try {
@@ -86,7 +99,7 @@ function safeReadSession(actorHash: string): PersistedCockpitSession {
 }
 
 function safeWriteSession(actorHash: string, payload: PersistedCockpitSession): void {
-  if (typeof window === 'undefined' || !window.sessionStorage) return
+  if (!actorHash || actorHash === 'anon' || typeof window === 'undefined' || !window.sessionStorage) return
   try {
     window.sessionStorage.setItem(storageKey(actorHash), JSON.stringify(payload))
   } catch {
@@ -150,10 +163,7 @@ export function useClinicalCockpitSession() {
     if (getActivePinia()) {
       const auth = useAuthStore()
       watch(
-        () => {
-          const user = auth.user as { id?: string | number; username?: string } | null
-          return String(user?.id ?? user?.username ?? '').trim()
-        },
+        () => extractActorIdentity(auth.user),
         (nextUser) => {
           const nextHash = nextUser ? fnv1aHash(`actor:${nextUser}`) : 'anon'
           if (nextHash !== actorHash.value) {

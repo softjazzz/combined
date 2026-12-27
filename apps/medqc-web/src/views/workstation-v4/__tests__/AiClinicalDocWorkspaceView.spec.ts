@@ -43,6 +43,7 @@ vi.mock('@/api/clinicalSources', () => ({
 vi.mock('@/utils/clinical-source', () => ({
   clinicalSourceForRequest: vi.fn(() => 'independent_cdm'),
   isClinicalSourceModeInitialized: vi.fn(() => true),
+  onClinicalSourceChange: vi.fn(() => () => {}),
 }))
 
 vi.mock('@/services/apiService', () => ({

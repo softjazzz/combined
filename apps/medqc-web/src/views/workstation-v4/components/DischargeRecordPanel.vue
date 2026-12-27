@@ -26,7 +26,7 @@
     />
 
     <section
-      v-if="incomingSupplements && incomingSupplements.length"
+      v-if="incomingSupplements && incomingSupplements.length && !identityConflictError"
       class="material-mismatch-banner mq-inset"
       data-testid="discharge-incoming-handoff-banner"
     >
@@ -46,10 +46,17 @@
         <Button
           type="primary"
           size="small"
+          :disabled="bootstrapping || busy || !draft || !draft.can_review"
           data-testid="discharge-confirm-handoff-btn"
           @click="confirmIncomingSupplements"
         >
-          确认带入补充事实
+          {{
+            bootstrapping
+              ? '工作台加载中…'
+              : draft && !draft.can_review
+                ? '当前只读不可带入'
+                : '确认带入补充事实'
+          }}
         </Button>
         <Button
           size="small"
@@ -1871,6 +1878,9 @@ const availableStyles = ref<StyleProfileOption[] | AvailableStylesCatalog>([])
 const confirmedSupplements = ref<ConfirmedSupplementInput[]>([])
 
 function confirmIncomingSupplements() {
+  if (bootstrapping.value || busy.value || identityConflictError.value || !draft.value || !draft.value.can_review) {
+    return
+  }
   const incoming = props.incomingSupplements ?? []
   if (!incoming.length) return
   const existingTexts = new Set(confirmedSupplements.value.map((s) => s.text.trim()))
@@ -1889,6 +1899,8 @@ function confirmIncomingSupplements() {
   }
   if (additions.length) {
     confirmedSupplements.value = [...confirmedSupplements.value, ...additions]
+    localEditSeq.value += 1
+    scheduleAutoSave()
   }
   emit('consume-incoming-supplements')
 }

@@ -657,13 +657,18 @@ import {
   type MdtVersion,
 } from '@/services/mdt-material-service'
 import type { PanoramaOpenDocumentPayload } from '@/services/patient-panorama-service'
-import { clinicalSourceForRequest, isClinicalSourceModeInitialized } from '@/utils/clinical-source'
+import {
+  clinicalSourceForRequest,
+  isClinicalSourceModeInitialized,
+  onClinicalSourceChange,
+} from '@/utils/clinical-source'
 import AiClinicalDocIcon, {
   type ClinicalDocIconName,
 } from './components/ai-clinical-doc/AiClinicalDocIcon.vue'
 import AiClinicalDocInpatientOverview from './components/ai-clinical-doc/AiClinicalDocInpatientOverview.vue'
 import AiClinicalDocPatientPicker from './components/ai-clinical-doc/AiClinicalDocPatientPicker.vue'
 import {
+  stableHandoffId,
   useClinicalCockpitSession,
   type DischargeHandoffSupplement,
 } from './components/ai-clinical-doc/useClinicalCockpitSession'
@@ -795,7 +800,9 @@ const pickerTargetTool = ref<ClinicalDocToolKey>('mdt')
 const railOpen = ref(false)
 const railLoading = ref(false)
 const inpatientRailRecords = shallowRef<PatientRecord[]>([])
+let railController: AbortController | null = null
 const pendingMdtDiscussionPoints = ref<string[]>([])
+const forceOpenMdtSetupOnEntry = ref(false)
 const activeDischargeHandoff = computed(() => cockpitSession.getDischargeHandoff(activeCaseKey.value))
 const activeWardRoundHandoff = computed(() => cockpitSession.getWardRoundHandoff(activeCaseKey.value))
 
@@ -815,11 +822,15 @@ function handleInpatientRecordsLoaded(list: PatientRecord[]) {
   inpatientRailRecords.value = list
 }
 
-async function ensureRailRecordsLoaded() {
-  if (inpatientRailRecords.value.length || railLoading.value) return
+async function ensureRailRecordsLoaded(force = false) {
+  if (!force && (inpatientRailRecords.value.length || railLoading.value)) return
+  railController?.abort()
+  const localController = new AbortController()
+  railController = localController
   railLoading.value = true
   try {
     await ensureClinicalSourceModeInitialized()
+    if (localController.signal.aborted) return
     const params: Record<string, unknown> = {
       page: 1,
       page_size: 20,
@@ -828,7 +839,11 @@ async function ensureRailRecordsLoaded() {
     }
     const sourceId = clinicalSourceForRequest(WORKSTATION_LIST_URL)
     if (sourceId) params.source_id = sourceId
-    const response = await ApiService.getRaw(WORKSTATION_LIST_URL, params, { skipErrorToast: true })
+    const response = await ApiService.getRaw(WORKSTATION_LIST_URL, params, {
+      signal: localController.signal,
+      skipErrorToast: true,
+    })
+    if (localController.signal.aborted) return
     const rawOuter = response?.data
     const payload = (
       rawOuter && typeof rawOuter === 'object' && 'data' in rawOuter
@@ -846,9 +861,18 @@ async function ensureRailRecordsLoaded() {
   } catch {
     // 静默降级，不影响当前主面板
   } finally {
-    railLoading.value = false
+    if (railController === localController) {
+      railLoading.value = false
+    }
   }
 }
+
+const stopWorkspaceSourceListener = onClinicalSourceChange(() => {
+  inpatientRailRecords.value = []
+  if (railOpen.value) {
+    void ensureRailRecordsLoaded(true)
+  }
+})
 
 function handleOverviewOpenTool(payload: { tool: ClinicalDocToolKey; record: PatientRecord }) {
   pickerTargetTool.value = payload.tool
@@ -868,6 +892,7 @@ function handleWardRoundSendToMdt(points: string[]) {
     openMdtSetup()
     return
   }
+  forceOpenMdtSetupOnEntry.value = true
   switchActiveTool('mdt')
 }
 
@@ -881,8 +906,8 @@ function handleMdtCarryToWardRound(points: string[]) {
   if (!activeCaseKey.value || !points.length) return
   cockpitSession.stageWardRoundFollowups(
     activeCaseKey.value,
-    points.map((text, idx) => ({
-      id: `mdt-wr-${idx}`,
+    points.map((text) => ({
+      id: stableHandoffId('mdt-wr', text),
       text,
       sourceLabel: 'MDT 讨论方案',
     })),
@@ -894,10 +919,10 @@ function handleMdtCarryToDischarge(points: string[]) {
   if (!activeCaseKey.value || !points.length) return
   cockpitSession.stageDischargeSupplements(
     activeCaseKey.value,
-    points.map((text, idx) => ({
-      id: `mdt-disch-${idx}`,
+    points.map((text) => ({
+      id: stableHandoffId('mdt-disch', text),
       text,
-      category: 'doctor_confirmed_fact',
+      category: 'pending_intent',
       sourceLabel: 'MDT 讨论方案',
     })),
   )
@@ -1377,7 +1402,11 @@ watch(activeTool, (nextTool) => {
   }
   if (nextTool === 'mdt') {
     void loadMdtVersions()
-    if (mdtAutoOpenedForCase.value !== activeCaseKey.value && !activeMdtMaterialId.value) {
+    if (
+      forceOpenMdtSetupOnEntry.value ||
+      (mdtAutoOpenedForCase.value !== activeCaseKey.value && !activeMdtMaterialId.value)
+    ) {
+      forceOpenMdtSetupOnEntry.value = false
       mdtAutoOpenedForCase.value = activeCaseKey.value
       openMdtSetup()
     }
@@ -1385,11 +1414,15 @@ watch(activeTool, (nextTool) => {
     mdtSetupOpen.value = false
     activeMdtMaterialId.value = ''
     mdtRegeneration.value = undefined
+    forceOpenMdtSetupOnEntry.value = false
+    pendingMdtDiscussionPoints.value = []
   }
 })
 
 onBeforeUnmount(() => {
   isUnmounted = true
+  stopWorkspaceSourceListener()
+  railController?.abort()
   docsRequestSeq += 1
   hydrateRequestSeq += 1
   mdtVersionsRequestSeq += 1

@@ -204,6 +204,7 @@ const selectedCategory = ref('all')
 const selectedDate = ref('')
 
 let controller: AbortController | null = null
+let loadSeq = 0
 
 const categoryOptions = [
   { key: 'all', label: '全部' },
@@ -277,25 +278,53 @@ const selectedDayEvents = computed(() => {
 })
 
 async function loadSkeleton() {
-  if (!props.visitId || !props.instituteId || !props.patientId) return
+  const targetVisit = props.visitId?.trim() || ''
+  const targetInst = props.instituteId?.trim() || ''
+  const targetPat = props.patientId?.trim() || ''
+  if (!targetVisit || !targetInst || !targetPat) return
+  const seq = ++loadSeq
   controller?.abort()
-  controller = new AbortController()
+  const localController = new AbortController()
+  controller = localController
+  const localSignal = localController.signal
   loading.value = true
   error.value = ''
   try {
     const res = await fetchPatientPanoramaSkeleton(
       {
-        visitId: props.visitId,
-        instituteId: props.instituteId,
-        patientId: props.patientId,
+        visitId: targetVisit,
+        instituteId: targetInst,
+        patientId: targetPat,
       },
-      { signal: controller.signal },
+      { signal: localSignal },
     )
-    if (res.aborted) return
+    if (seq !== loadSeq || localSignal.aborted || res.aborted) return
+    if (
+      props.visitId?.trim() !== targetVisit ||
+      props.instituteId?.trim() !== targetInst ||
+      props.patientId?.trim() !== targetPat
+    ) {
+      return
+    }
     if (!res.success || !res.data) {
       error.value = res.message || '加载诊疗时间轴失败'
       skeleton.value = null
       return
+    }
+    const caseRef = (res.data as { case_ref?: { institute_id?: string; patient_id?: string; visit_id?: string } }).case_ref
+    if (caseRef) {
+      const refInst = String(caseRef.institute_id || '').trim()
+      const refPat = String(caseRef.patient_id || '').trim()
+      const refVisit = String(caseRef.visit_id || '').trim()
+      if (
+        (refInst && refInst !== targetInst) ||
+        (refPat && refPat !== targetPat) ||
+        (refVisit && refVisit !== targetVisit)
+      ) {
+        error.value = '返回时间轴所属患者与当前选择不一致，已拦截展示'
+        skeleton.value = null
+        return
+      }
     }
     skeleton.value = res.data
     const days = recentSevenDays.value
@@ -304,14 +333,19 @@ async function loadSkeleton() {
       selectedDate.value = latestWithEvents.date
     }
   } finally {
-    loading.value = false
+    if (seq === loadSeq) {
+      loading.value = false
+    }
   }
 }
 
 watch(
   () => `${props.instituteId}||${props.patientId}||${props.visitId}`,
   () => {
+    loadSeq += 1
+    controller?.abort()
     skeleton.value = null
+    error.value = ''
     selectedDate.value = ''
     selectedCategory.value = 'all'
     void loadSkeleton()
@@ -320,6 +354,7 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  loadSeq += 1
   controller?.abort()
 })
 </script>

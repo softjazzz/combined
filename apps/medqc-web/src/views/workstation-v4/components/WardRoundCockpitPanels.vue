@@ -96,10 +96,11 @@
         </div>
 
         <div
-          v-if="enableHandoff && (todayPlans.length || alerts.length)"
+          v-if="enableHandoff && (canSendToMdt || canSendToDischarge)"
           class="wrc-board__handoff"
         >
           <button
+            v-if="canSendToMdt"
             type="button"
             class="wr-btn wr-btn--sm"
             data-testid="wr-handoff-to-mdt"
@@ -108,6 +109,7 @@
             带入 MDT 议题
           </button>
           <button
+            v-if="canSendToDischarge"
             type="button"
             class="wr-btn wr-btn--sm"
             data-testid="wr-handoff-to-discharge"
@@ -295,7 +297,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import {
   formatWardRoundShortTime,
   type ClinicalTimerItem,
@@ -330,8 +332,56 @@ const emit = defineEmits<{
 
 const activeTab = ref<'plans' | 'alerts'>('plans')
 
+watch(
+  () => props.dataUpdatedAt,
+  () => {
+    activeTab.value = 'plans'
+  },
+)
+
 const todayPlans = computed(() => props.planTracking?.today_followup ?? [])
 const tomorrowPlans = computed(() => props.planTracking?.tomorrow_plan ?? [])
+const mdtHandoffCandidates = computed<string[]>(() => {
+  const candidates: string[] = []
+  for (const alert of props.alerts.slice(0, 3)) {
+    candidates.push(`${alert.category_label}：${alert.title}（${alert.summary}）`)
+  }
+  for (const item of todayPlans.value) {
+    if (!isVerified(item.item_id) && item.status !== 'evidence_matched') {
+      candidates.push(`待跟进：${item.text}（${item.status_label}）`)
+    }
+  }
+  if (!candidates.length && todayPlans.value.length) {
+    candidates.push(todayPlans.value[0].text)
+  }
+  return candidates.slice(0, 5)
+})
+const dischargeHandoffCandidates = computed<DischargeHandoffSupplement[]>(() => {
+  const items: DischargeHandoffSupplement[] = []
+  for (const plan of [...todayPlans.value, ...tomorrowPlans.value]) {
+    if (!isVerified(plan.item_id)) {
+      items.push({
+        id: `wr-plan-${plan.item_id}`,
+        text: `查房待跟进/复查计划：${plan.text}（当前状态：${plan.status_label}）`,
+        category: 'pending_intent',
+        sourceLabel: '查房计划追踪',
+      })
+    }
+  }
+  for (const alert of props.alerts.slice(0, 3)) {
+    if (alert.category === 'pathology' || alert.category === 'micro_culture' || alert.category === 'consultation_opinion') {
+      items.push({
+        id: `wr-alert-${alert.alert_id}`,
+        text: `${alert.category_label}提醒：${alert.title} — ${alert.summary}`,
+        category: 'pending_intent',
+        sourceLabel: '查房新增异常',
+      })
+    }
+  }
+  return items.slice(0, 8)
+})
+const canSendToMdt = computed(() => mdtHandoffCandidates.value.length > 0)
+const canSendToDischarge = computed(() => dischargeHandoffCandidates.value.length > 0)
 const hasTrackerOrAlerts = computed(
   () => todayPlans.value.length > 0 || tomorrowPlans.value.length > 0 || props.alerts.length > 0,
 )
@@ -382,47 +432,14 @@ function openFirstDoc(sources: readonly RoundSource[]) {
 }
 
 function handleSendAllToMdt() {
-  const candidates: string[] = []
-  for (const alert of props.alerts.slice(0, 3)) {
-    candidates.push(`${alert.category_label}：${alert.title}（${alert.summary}）`)
-  }
-  for (const item of todayPlans.value) {
-    if (!isVerified(item.item_id) && item.status !== 'evidence_matched') {
-      candidates.push(`待跟进：${item.text}（${item.status_label}）`)
-    }
-  }
-  if (!candidates.length && todayPlans.value.length) {
-    candidates.push(todayPlans.value[0].text)
-  }
-  if (candidates.length) {
-    emit('send-to-mdt', candidates.slice(0, 5))
+  if (mdtHandoffCandidates.value.length) {
+    emit('send-to-mdt', mdtHandoffCandidates.value)
   }
 }
 
 function handleSendAllToDischarge() {
-  const items: DischargeHandoffSupplement[] = []
-  for (const plan of [...todayPlans.value, ...tomorrowPlans.value]) {
-    if (!isVerified(plan.item_id)) {
-      items.push({
-        id: `wr-plan-${plan.item_id}`,
-        text: `查房待跟进/复查计划：${plan.text}（当前状态：${plan.status_label}）`,
-        category: 'pending_intent',
-        sourceLabel: '查房计划追踪',
-      })
-    }
-  }
-  for (const alert of props.alerts.slice(0, 3)) {
-    if (alert.category === 'pathology' || alert.category === 'micro_culture' || alert.category === 'consultation_opinion') {
-      items.push({
-        id: `wr-alert-${alert.alert_id}`,
-        text: `${alert.category_label}提醒：${alert.title} — ${alert.summary}`,
-        category: 'pending_intent',
-        sourceLabel: '查房新增异常',
-      })
-    }
-  }
-  if (items.length) {
-    emit('send-to-discharge', items.slice(0, 8))
+  if (dischargeHandoffCandidates.value.length) {
+    emit('send-to-discharge', dischargeHandoffCandidates.value)
   }
 }
 </script>

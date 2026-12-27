@@ -1,13 +1,18 @@
 """第一期（增强版 A）查房驾驶舱与在院批量信号确定性单测（0 LLM）。"""
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+import asyncio
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 
+from fastapi import HTTPException
 import pytest
 from sqlalchemy import create_engine, text
 
 from app.routers import patient_panorama as panorama_router
+from app.services import doctor_case_scope as scope_mod
+from app.services import ward_round_overview as overview_mod
 from app.services.ward_round_briefing.ai_briefing import _clean_text
 from app.services.ward_round_briefing.cockpit import (
     build_clinical_timers,
@@ -250,6 +255,12 @@ def test_clean_text_avoids_dangling_open_parenthesis() -> None:
     assert cleaned.endswith("…")
     assert "96%" in cleaned
 
+    # 括号内逗号触发标点回退时也绝不能留下悬挂左括号
+    raw_comma = "体温持续升高且波动明显（昨日38.2℃，今日39℃）需要继续密切观察并复查血常规"
+    cleaned_comma = _clean_text(raw_comma, max_len=27)
+    assert cleaned_comma.count("（") == cleaned_comma.count("）")
+    assert cleaned_comma.endswith("…")
+
 
 def test_inpatient_batch_signals_isolation_and_graceful_skip() -> None:
     eng = create_engine("sqlite:///:memory:")
@@ -264,8 +275,9 @@ def test_inpatient_batch_signals_isolation_and_graceful_skip() -> None:
             text(
                 "CREATE TABLE surgery_record ("
                 "institute_id TEXT, patient_id TEXT, visit_id TEXT, document_status TEXT, status TEXT, "
-                "surgery_end_time TEXT, operation_end_time TEXT, surgery_start_time TEXT, operation_start_time TEXT, "
-                "surgery_datetime TEXT, operation_datetime TEXT)"
+                "surgery_end_time TEXT, surgery_end_datetime TEXT, operation_end_time TEXT, "
+                "surgery_begin_time TEXT, surgery_begin_datetime TEXT, surgery_start_time TEXT, "
+                "operation_start_time TEXT, surgery_datetime TEXT, operation_datetime TEXT)"
             )
         )
         conn.execute(
@@ -279,7 +291,7 @@ def test_inpatient_batch_signals_isolation_and_graceful_skip() -> None:
             text(
                 "INSERT INTO inpat_registration VALUES "
                 "('H1', 'P1', 'V1', '2026-12-20 08:00:00', NULL),"
-                "('H1', 'P2', 'V2', '2026-12-25 10:00:00', NULL)"
+                "('H1', 'P2', 'V1', '2026-12-25 10:00:00', NULL)"
             )
         )
         conn.execute(
@@ -295,10 +307,11 @@ def test_inpatient_batch_signals_isolation_and_graceful_skip() -> None:
                 "('H1', 'P1', 'V1', 'T1', 'L1', '已发布', '2026-12-27 09:00:00'),"
                 "('H1', 'P1', 'V1', 'T1', 'L2', '已发布', '2026-12-27 09:00:00'),"
                 "('H1', 'P1', 'V1', 'T2', 'L3', '已发布', '2026-12-25 09:00:00'),"
-                "('H1', 'P2', 'V2', 'T9', 'L9', '已发布', '2026-12-27 10:00:00')"
+                "('H1', 'P2', 'V1', 'T9', 'L9', '已发布', '2026-12-27 10:00:00')"
             )
         )
-    # 缺失 exam_item_report / consultation_record / crisis_value_record 时应优雅降级，不报错
+    # 缺失 exam_item_report / consultation_record / crisis_value_record 时应优雅降级，不报错；
+    # 同 visit_id='V1' 的其他患者 P2 严格隔离
     now = datetime(2026, 12, 27, 14, 0, 0)
     signals = collect_inpatient_batch_signals(
         engine=eng,
@@ -307,7 +320,8 @@ def test_inpatient_batch_signals_isolation_and_graceful_skip() -> None:
         lookback_hours=24,
     )
     key1 = build_overview_case_key("H1", "P1", "V1")
-    key2 = build_overview_case_key("H1", "P2", "V2")
+    key2 = build_overview_case_key("H1", "P2", "V1")
+    assert key1 == '["H1","P1","V1"]'
     assert key1 in signals
     assert key2 not in signals
     assert signals[key1]["admission_days"] == 8
@@ -316,6 +330,348 @@ def test_inpatient_batch_signals_isolation_and_graceful_skip() -> None:
     assert signals[key1]["new_report_count"] == 1
     assert signals[key1]["new_consultation_count"] == 0
     assert signals[key1]["new_critical_count"] == 0
+
+
+def test_inpatient_batch_signals_postgresql_dialect_and_real_cdm_columns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """回归 P0-1 & P1-3：PostgreSQL 方言下正确传 Connection 给 filter_pg_readable_columns、正确调 clinical_table_sql、匹配真实 cdm.py 列名。"""
+    executed_sqls: list[str] = []
+    seen_filter_calls: list[tuple[bool, str | None, str]] = []
+
+    real_cdm_rows = {
+        "inpat_registration": [
+            {"institute_id": "H1", "patient_id": "P1", "visit_id": "1", "admission_datetime": datetime(2026, 12, 20, 8, 0)},
+        ],
+        "surgery_record": [
+            {"institute_id": "H1", "patient_id": "P1", "visit_id": "1", "document_status": "已审核", "surgery_begin_time": datetime(2026, 12, 24, 10, 0)},
+        ],
+        "anesthesia_record": [
+            {"institute_id": "H1", "patient_id": "P1", "visit_id": "1", "document_status": "已审核", "anesthesia_end_datetime": datetime(2026, 12, 25, 16, 0)},
+        ],
+        "crisis_value_record": [
+            {"institute_id": "H1", "patient_id": "P1", "visit_id": "1", "document_status": "已发布", "record_datetime": datetime(2026, 12, 27, 9, 0)},
+        ],
+    }
+
+    class _FakeRow:
+        def __init__(self, data: dict):
+            self._mapping = data
+
+    class _FakeConn:
+        is_fake_conn = True
+
+        def execute(self, stmt, params=None):
+            sql = str(stmt)
+            executed_sqls.append(sql)
+            for tbl, rows in real_cdm_rows.items():
+                if f"cdm.{tbl}" in sql:
+                    return [_FakeRow(r) for r in rows]
+            return []
+
+    class _FakePgEngine:
+        dialect = SimpleNamespace(name="postgresql")
+
+        @contextmanager
+        def connect(self):
+            yield _FakeConn()
+
+    def _fake_filter(conn, schema, table_name, columns):
+        assert getattr(conn, "is_fake_conn", False), "必须传入 Connection 而非 Engine"
+        seen_filter_calls.append((True, schema, table_name))
+        if table_name not in real_cdm_rows:
+            return []
+        avail = set(real_cdm_rows[table_name][0].keys())
+        return [c for c in columns if c in avail]
+
+    monkeypatch.setattr(overview_mod, "clinical_read_schema", lambda: "cdm")
+    monkeypatch.setattr(overview_mod, "filter_pg_readable_columns", _fake_filter)
+    monkeypatch.setattr(overview_mod, "clinical_table_sql", lambda table_name: f"cdm.{table_name}")
+
+    signals = collect_inpatient_batch_signals(
+        engine=_FakePgEngine(),
+        cases=[("H1", "P1", "1")],
+        now=datetime(2026, 12, 27, 14, 0, tzinfo=timezone(timedelta(hours=8))),
+        lookback_hours=24,
+    )
+    k = build_overview_case_key("H1", "P1", "1")
+    assert signals[k]["admission_days"] == 8
+    # anesthesia_record 的 12-25 晚于 surgery_record 的 12-24 -> 术后第 2 天
+    assert signals[k]["post_op_days"] == 2
+    # crisis_value_record.record_datetime 命中 -> 近24h危急值 1
+    assert signals[k]["new_critical_count"] == 1
+    assert len(seen_filter_calls) >= 4
+    # 校验三坐标精确限定，非裸 visit_id IN
+    assert all("institute_id = :i_0 AND patient_id = :p_0 AND visit_id = :v_0" in sql for sql in executed_sqls)
+
+
+def test_middleware_allows_inpatient_signals_and_isolates_qc_staff_doctor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """回归 P0-2 & P0-4：doctor/dept_qc/dept_director 通过中间件放行；qc_staff+doctor 严禁绕过个人病历范围。"""
+    doc_scope = scope_mod.DoctorCaseScope("H1", "心内科", "张医生", (("H1", "P1", "V1"),))
+    dept_scope = scope_mod.DepartmentCaseScope("H1", "心内科")
+    monkeypatch.setattr(scope_mod, "resolve_doctor_case_scope", lambda uid: doc_scope)
+    monkeypatch.setattr(scope_mod, "resolve_department_case_scope", lambda uid: dept_scope)
+    monkeypatch.setattr(scope_mod, "resolve_saved_result_department_scope", lambda uid: dept_scope)
+    monkeypatch.setattr(scope_mod, "resolve_saved_result_doctor_scope", lambda uid: doc_scope)
+
+    def _make_req():
+        return SimpleNamespace(
+            url=SimpleNamespace(path="/api/v1/patient-panorama/inpatient-signals"),
+            method="POST",
+            query_params={},
+            path_params={},
+            state=SimpleNamespace(),
+        )
+
+    # 1. doctor / dept_qc / dept_director 均不得被中间件 403 拦截
+    for role, expected_scope in (("doctor", doc_scope), ("dept_qc", dept_scope), ("dept_director", dept_scope)):
+        req = _make_req()
+        asyncio.run(scope_mod.enforce_doctor_case_access(req, {"id": f"u-{role}", "roles": [role]}))
+        assert req.state.case_access_scope is expected_scope
+
+    # 2. qc_staff + doctor 兼任必须挂载 DoctorCaseScope，绝不为 None
+    req_combo = _make_req()
+    asyncio.run(
+        scope_mod.enforce_doctor_case_access(req_combo, {"id": "u-combo", "roles": ["qc_staff", "doctor"]})
+    )
+    assert req_combo.state.case_access_scope is doc_scope
+
+    # 3. 路由侧 fail-closed：非 full_mgmt 若拿不到 scope 必须 403，不得放行
+    monkeypatch.setattr(panorama_router, "get_case_access_scope", lambda req: None)
+    monkeypatch.setattr(panorama_router, "get_doctor_case_scope", lambda req: None)
+    monkeypatch.setattr(panorama_router, "resolve_saved_result_doctor_scope", lambda uid: None)
+    monkeypatch.setattr(
+        panorama_router,
+        "inspect_institute_scope",
+        lambda user: SimpleNamespace(kind="institute", institute_id="H1"),
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        panorama_router._resolve_authorized_inpatient_batch(
+            SimpleNamespace(state=SimpleNamespace()),
+            {"id": "u-combo", "roles": ["qc_staff", "doctor"]},
+            [panorama_router.InpatientSignalCase(institute_id="H1", patient_id="P9", visit_id="V9")],
+        )
+    assert exc_info.value.status_code == 403
+
+
+def test_plan_tracking_blocks_canceled_order_preplan_report_and_deferred_consult() -> None:
+    """回归 P1-2：取消/停用医嘱、计划前旧报告、建议暂缓会诊均不得误标已开单或已闭环。"""
+    end = datetime(2026, 12, 27, 14, 0, 0)
+    t_plan = datetime(2026, 12, 26, 9, 0, 0)
+    t_before = datetime(2026, 12, 25, 10, 0, 0)
+    t_after = datetime(2026, 12, 27, 8, 0, 0)
+
+    tasks = [
+        Fact(
+            fact_id="c-1",
+            kind="上次交代",
+            event_time=t_plan,
+            sources=(
+                _src("senior_course_record", "SR-1", "上级查房", t_plan),
+                _src("inpat_nondrug_order", "ORD-C", "胸部CT", t_after, role="followup"),
+            ),
+            plan_action="复查",
+            plan_target="胸部CT",
+            plan_date=date(2026, 12, 27),
+            plan_state="同名医嘱有取消记录，需核实后续安排",
+            local_text="明日复查胸部CT",
+        ),
+        Fact(
+            fact_id="c-2",
+            kind="上次交代",
+            event_time=t_plan,
+            sources=(
+                _src("senior_course_record", "SR-1", "上级查房", t_plan),
+                _src("inpat_nondrug_order", "ORD-S", "胸部CT", t_after, role="followup"),
+            ),
+            plan_action="复查",
+            plan_target="胸部CT",
+            plan_date=date(2026, 12, 27),
+            plan_state="已见同名医嘱（已停止），执行待核实",
+            local_text="明日复查胸部CT",
+        ),
+        Fact(
+            fact_id="c-3",
+            kind="上次交代",
+            event_time=t_plan,
+            sources=(
+                _src("senior_course_record", "SR-1", "上级查房", t_plan),
+                _src("labtest_item_report", "LAB-OLD", "血培养", t_before, role="followup"),
+            ),
+            plan_action="复查",
+            plan_target="血培养",
+            plan_date=date(2026, 12, 27),
+            plan_state="查房前24小时内已有相关培养/病理报告，请核对结果",
+            local_text="明日复查血培养",
+        ),
+        Fact(
+            fact_id="c-4",
+            kind="上次交代",
+            event_time=t_plan,
+            sources=(
+                _src("senior_course_record", "SR-1", "上级查房", t_plan),
+                _src("consultation_record", "CON-DEF", "呼吸科会诊", t_after, role="followup"),
+            ),
+            plan_action="复查",
+            plan_target="胸部CT",
+            plan_date=date(2026, 12, 27),
+            plan_state="后续会诊对同一事项有建议，关联待核实",
+            local_text="明日复查胸部CT",
+        ),
+    ]
+    tracking = build_plan_tracking(tasks=tasks, end=end)
+    assert all(item["status"] == "unmatched_so_far" for item in tracking["today_followup"])
+
+
+def test_new_abnormal_alerts_preserves_same_doc_multi_labs_and_filters_negative() -> None:
+    """回归 P1-1 & P2：同一报告单内多条危急值/异常检验全部保留，阴性血培养与正常检查不误报，空 doc_id 会诊不重复。"""
+    start = datetime(2026, 12, 26, 9, 0, 0)
+    end = datetime(2026, 12, 27, 14, 0, 0)
+    t_lab = datetime(2026, 12, 27, 8, 30, 0)
+    t_con = datetime(2026, 12, 27, 10, 0, 0)
+    facts = [
+        Fact(
+            fact_id="lab-k",
+            kind="检验",
+            event_time=t_lab,
+            sources=(_src("labtest_item_report", "RPT-001", "急诊生化", t_lab),),
+            display_name="血钾",
+            value_raw="6.8",
+            unit="mmol/L",
+            flag="HH",
+            is_abnormal=True,
+        ),
+        Fact(
+            fact_id="lab-glu",
+            kind="检验",
+            event_time=t_lab,
+            sources=(_src("labtest_item_report", "RPT-001", "急诊生化", t_lab),),
+            display_name="血糖",
+            value_raw="1.8",
+            unit="mmol/L",
+            flag="LL",
+            is_abnormal=True,
+        ),
+        Fact(
+            fact_id="lab-cr",
+            kind="检验",
+            event_time=t_lab,
+            sources=(_src("labtest_item_report", "RPT-001", "急诊生化", t_lab),),
+            display_name="肌酐",
+            value_raw="450",
+            unit="μmol/L",
+            flag="H",
+            is_abnormal=True,
+        ),
+        Fact(
+            fact_id="lab-hb",
+            kind="检验",
+            event_time=t_lab,
+            sources=(_src("labtest_item_report", "RPT-001", "急诊生化", t_lab),),
+            display_name="血红蛋白",
+            value_raw="58",
+            unit="g/L",
+            flag="L",
+            is_abnormal=True,
+        ),
+        # 阴性血培养应过滤
+        Fact(
+            fact_id="lab-neg-micro",
+            kind="检验",
+            event_time=t_lab,
+            sources=(_src("labtest_item_report", "RPT-002", "血培养", t_lab),),
+            display_name="血培养",
+            value_raw="培养5日无细菌生长",
+            is_abnormal=False,
+            is_notable=False,
+        ),
+        # 正常检查应过滤
+        Fact(
+            fact_id="exam-normal",
+            kind="检查",
+            event_time=t_lab,
+            sources=(_src("exam_item_report", "EX-001", "心电图", t_lab),),
+            display_name="心电图",
+            local_text="窦性心律，未见明显异常",
+            is_abnormal=False,
+            is_notable=False,
+        ),
+        # 空 doc_id 会诊
+        Fact(
+            fact_id="con-fact-1",
+            kind="会诊",
+            event_time=t_con,
+            sources=(_src("consultation_record", "", "心内科会诊", t_con),),
+            display_name="心内科会诊",
+            local_text="建议继续观察",
+        ),
+    ]
+    events = [
+        Event(
+            table="consultation_record",
+            row={"document_id": "", "document_title": "心内科会诊", "record_content": "建议继续观察"},
+            time=t_con,
+            visible=t_con,
+            is_round=False,
+        )
+    ]
+    alerts = build_new_abnormal_alerts(facts=facts, events=events, start=start, end=end)
+    titles = [a["title"] for a in alerts]
+    assert "血钾" in titles and "血糖" in titles
+    assert "肌酐" in titles and "血红蛋白" in titles
+    assert "血培养" not in titles
+    assert "心电图" not in titles
+    assert titles.count("心内科会诊") == 1
+
+
+def test_clinical_timers_stopped_future_planned_end_stat_order_and_replay_safety() -> None:
+    """回归 P1-4 & P2：已停用带未来 planned_end、一次性临时医嘱不误报在用天数；aware end 与 replay 安全。"""
+    admission = datetime(2026, 12, 20, 9, 0, 0)
+    end_aware = datetime(2026, 12, 27, 14, 0, 0, tzinfo=timezone(timedelta(hours=8)))
+    rows = {
+        "surgery_record": [
+            {"document_id": "S1", "surgery_name": "首次手术", "surgery_begin_time": "2026-12-22 10:00:00"},
+        ],
+        "anesthesia_record": [
+            {"document_id": "A2", "anesthesia_end_datetime": "2026-12-25 14:00:00"},
+        ],
+        "inpat_drug_order": [
+            # 已停止但计划结束日在未来 -> 严禁报在用
+            {
+                "order_id": "ORD-1",
+                "generic_name": "美罗培南",
+                "order_status": "已停止",
+                "planned_start_datetime": "2026-12-20 12:00:00",
+                "planned_end_datetime": "2026-12-30 12:00:00",
+            },
+            # 7天前一次性临时医嘱 -> 严禁报连续在用第8天
+            {
+                "order_id": "ORD-2",
+                "generic_name": "万古霉素",
+                "repeat_indicator": "临时",
+                "order_status": "已执行",
+                "planned_start_datetime": "2026-12-20 12:00:00",
+            },
+        ],
+    }
+    events = [
+        Event(
+            table="daily_course_record",
+            row={"document_id": "DC-1", "document_title": "主治医师查房记录"},
+            time=datetime(2026, 12, 27, 9, 0, 0),
+            visible=datetime(2026, 12, 27, 9, 0, 0),
+            is_round=True,
+        ),
+    ]
+    timers = build_clinical_timers(admission=admission, end=end_aware, rows=rows, events=events, replay=True)
+    by_key = {t["key"]: t for t in timers}
+    assert "key_antimicrobial_days" not in by_key
+    # 跨表取最新手术（12-25 麻醉记录晚于 12-22 手术记录）-> 术后第 2 天
+    assert by_key["post_op_days"]["days"] == 2
+    # 回放模式文案用“当日”而非“今日”
+    assert by_key["since_senior_round"]["value_text"] == "当日已有上级查房"
 
 
 def test_inpatient_signals_scope_title_honesty_and_filtering(monkeypatch: pytest.MonkeyPatch) -> None:

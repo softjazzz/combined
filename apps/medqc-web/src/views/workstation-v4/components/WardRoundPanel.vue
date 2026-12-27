@@ -216,7 +216,7 @@
       />
 
       <details
-        v-if="(!aiLoading && aiBriefing?.status !== 'ready') && visitId && instituteId && patientId"
+        v-if="brief.mode === 'live' && (!aiLoading && aiBriefing?.status !== 'ready') && visitId && instituteId && patientId"
         class="wr-raw-card"
         :open="fallbackTimelineOpen"
         data-testid="wr-fallback-timeline-card"
@@ -255,6 +255,7 @@
             </button>
           </div>
           <WardRoundTimelineCalendar
+            :key="`${instituteId || ''}||${patientId || ''}||${visitId || ''}`"
             :visit-id="visitId"
             :institute-id="instituteId"
             :patient-id="patientId"
@@ -775,6 +776,7 @@ watch(
     rounds.value = []
     target.value = ''
     windowKey.value = 'round'
+    fallbackTimelineOpen.value = false
   },
   { flush: 'sync' },
 )

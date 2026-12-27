@@ -14,13 +14,13 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+import json
 import logging
 from typing import Any, Mapping, Sequence
 
-from sqlalchemy import bindparam, text as sql_text
+from sqlalchemy import text as sql_text
 
 from .clinical_read import (
-    clinical_query,
     clinical_read_schema,
     clinical_table_sql,
     filter_pg_readable_columns,
@@ -41,48 +41,75 @@ def _hospital_now() -> datetime:
     return datetime.now(_SHANGHAI_TZ).replace(tzinfo=None, microsecond=0)
 
 
+def _as_naive_hospital_dt(dt: datetime | None) -> datetime:
+    if dt is None:
+        return _hospital_now()
+    if dt.tzinfo is not None:
+        return dt.astimezone(_SHANGHAI_TZ).replace(tzinfo=None)
+    return dt
+
+
 def build_overview_case_key(institute_id: str, patient_id: str, visit_id: str) -> str:
-    return f"{institute_id.strip()}||{patient_id.strip()}||{visit_id.strip()}"
+    """与前端 buildCaseRecordKey(JSON.stringify([institute, patient, visit])) 保持 100% 一致。"""
+    return json.dumps(
+        [institute_id.strip(), patient_id.strip(), visit_id.strip()],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
 
 
 def _query_batch_rows(
     engine: Any,
     *,
-    schema: str,
+    schema: str | None,
     table_name: str,
     candidate_columns: Sequence[str],
-    visit_ids: Sequence[str],
+    cases: Sequence[tuple[str, str, str]],
+    cutoff_time_columns: Sequence[str] = (),
+    cutoff_dt: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """按 visit_id 列表执行单次只读批量查询；列缺失或权限不足时安全降级为空列表。"""
-    if not visit_ids or engine is None:
+    """按三坐标集合执行单次只读批量查询；列缺失或权限不足时安全降级为空列表。"""
+    if not cases or engine is None:
         return []
     is_pg = getattr(getattr(engine, "dialect", None), "name", "") == "postgresql"
-    try:
-        cols = (
-            filter_pg_readable_columns(engine, table_name, list(candidate_columns), schema=schema)
-            if is_pg
-            else list(candidate_columns)
-        )
-    except Exception as exc:
-        if is_pg_privilege_or_missing_error(exc):
-            return []
-        logger.debug("inpatient-signals column inspect skipped table=%s err=%s", table_name, type(exc).__name__)
-        return []
     required = {"institute_id", "patient_id", "visit_id"}
-    if not required.issubset(set(cols)):
-        return []
-    col_sql = ", ".join(cols)
-    table_sql = clinical_table_sql(table_name, schema=schema) if is_pg else table_name
-    stmt = sql_text(
-        f"SELECT {col_sql} FROM {table_sql} WHERE visit_id IN :visit_ids"
-    ).bindparams(bindparam("visit_ids", expanding=True))
+    tri_clauses: list[str] = []
+    params: dict[str, Any] = {}
+    for idx, (iid, pid, vid) in enumerate(cases):
+        tri_clauses.append(
+            f"(institute_id = :i_{idx} AND patient_id = :p_{idx} AND visit_id = :v_{idx})"
+        )
+        params[f"i_{idx}"] = iid
+        params[f"p_{idx}"] = pid
+        params[f"v_{idx}"] = vid
+    where_sql = "(" + " OR ".join(tri_clauses) + ")"
+
     try:
         with engine.connect() as conn:
-            result = conn.execute(stmt, {"visit_ids": list(visit_ids)})
+            cols = (
+                filter_pg_readable_columns(conn, schema or "public", table_name, candidate_columns)
+                if is_pg
+                else list(dict.fromkeys(candidate_columns))
+            )
+            if not required.issubset(set(cols)):
+                return []
+            col_sql = ", ".join(cols)
+            table_sql = clinical_table_sql(table_name) if is_pg else table_name
+            if is_pg and cutoff_dt is not None and cutoff_time_columns:
+                active_time_cols = [c for c in cutoff_time_columns if c in cols]
+                if active_time_cols:
+                    # 预留 12 小时时区缓冲兼容 timestamp / timestamptz 混用，精确窗口由 Python 侧按 hospital_now 复筛
+                    time_pred = " OR ".join(f"{col} >= :cutoff_dt" for col in active_time_cols)
+                    where_sql = f"{where_sql} AND ({time_pred})"
+                    params["cutoff_dt"] = cutoff_dt - timedelta(hours=12)
+            stmt = sql_text(f"SELECT {col_sql} FROM {table_sql} WHERE {where_sql}")
+            result = conn.execute(stmt, params)
             return [dict(row._mapping) for row in result]
     except Exception as exc:
         if is_pg_privilege_or_missing_error(exc):
             return []
+        if isinstance(exc, (TypeError, AttributeError, ValueError)):
+            raise
         logger.debug("inpatient-signals batch query skipped table=%s err=%s", table_name, type(exc).__name__)
         return []
 
@@ -123,9 +150,8 @@ def collect_inpatient_batch_signals(
     if not clean_cases:
         return {}
 
-    now_dt = now or _hospital_now()
+    now_dt = _as_naive_hospital_dt(now)
     cutoff_recent = now_dt - timedelta(hours=max(1, lookback_hours))
-    visit_ids = list(dict.fromkeys(vid for _, _, vid in clean_cases))
     schema = clinical_read_schema()
 
     admissions: dict[tuple[str, str, str], datetime] = {}
@@ -153,7 +179,7 @@ def collect_inpatient_batch_signals(
         schema=schema,
         table_name="inpat_registration",
         candidate_columns=("institute_id", "patient_id", "visit_id", "admission_datetime", "admission_time"),
-        visit_ids=visit_ids,
+        cases=clean_cases,
     ):
         tri = _row_tri(row)
         if tri is None:
@@ -163,13 +189,16 @@ def collect_inpatient_batch_signals(
             if tri not in admissions or dt < admissions[tri]:
                 admissions[tri] = dt
 
-    # 2. 最新有效手术时间（可选表，无权或空表安全降级）
+    # 2. 最新有效手术时间（对齐 cdm.py 真实列名，可选表无权或空表安全降级）
     for table, fields in (
         (
             "surgery_record",
             (
                 "surgery_end_time",
+                "surgery_end_datetime",
                 "operation_end_time",
+                "surgery_begin_time",
+                "surgery_begin_datetime",
                 "surgery_start_time",
                 "operation_start_time",
                 "surgery_datetime",
@@ -178,7 +207,16 @@ def collect_inpatient_batch_signals(
         ),
         (
             "anesthesia_record",
-            ("anesthesia_end_time", "anesthesia_start_time", "anesthesia_datetime"),
+            (
+                "surgery_end_datetime",
+                "anesthesia_end_datetime",
+                "surgery_begin_datetime",
+                "anesthesia_begin_datetime",
+                "leave_operateroom_datetime",
+                "anesthesia_end_time",
+                "anesthesia_start_time",
+                "anesthesia_datetime",
+            ),
         ),
     ):
         for row in _query_batch_rows(
@@ -193,7 +231,7 @@ def collect_inpatient_batch_signals(
                 "status",
                 *fields,
             ),
-            visit_ids=visit_ids,
+            cases=clean_cases,
         ):
             tri = _row_tri(row)
             if tri is None or _is_inactive(row):
@@ -207,11 +245,11 @@ def collect_inpatient_batch_signals(
                 surgeries[tri] = dt
             _note_latest(tri, dt)
 
-    # 3. 近 24h 新报告份数（检验按 test_id/report_time 去重，检查/病理按 document_id 去重）
-    for table, id_field, time_fields in (
-        ("labtest_item_report", "test_id", ("report_time", "report_datetime")),
-        ("exam_item_report", "document_id", ("report_time", "report_datetime")),
-        ("pathology_exam_report", "document_id", ("report_time", "report_datetime")),
+    # 3. 近 24h 新报告份数（检验按 test_id/document_id 去重，检查/病理按主键/document_id 去重）
+    for table, id_fields, time_fields in (
+        ("labtest_item_report", ("test_id", "document_id"), ("report_time", "report_datetime")),
+        ("exam_item_report", ("document_id",), ("report_time", "report_datetime")),
+        ("pathology_exam_report", ("pathology_exam_id", "pathology_id", "document_id"), ("report_time", "report_datetime")),
     ):
         for row in _query_batch_rows(
             engine,
@@ -221,14 +259,15 @@ def collect_inpatient_batch_signals(
                 "institute_id",
                 "patient_id",
                 "visit_id",
-                id_field,
-                "document_id",
+                *id_fields,
                 "report_status",
                 "document_status",
                 "exam_result_status",
                 *time_fields,
             ),
-            visit_ids=visit_ids,
+            cases=clean_cases,
+            cutoff_time_columns=time_fields,
+            cutoff_dt=cutoff_recent,
         ):
             tri = _row_tri(row)
             if tri is None or _is_inactive(row):
@@ -238,10 +277,14 @@ def collect_inpatient_batch_signals(
                 continue
             _note_latest(tri, dt)
             if dt >= cutoff_recent:
-                dedup = str(row.get(id_field) or row.get("document_id") or dt.isoformat()).strip()
+                dedup = next(
+                    (str(row.get(f) or "").strip() for f in id_fields if str(row.get(f) or "").strip()),
+                    dt.isoformat(),
+                )
                 recent_reports[tri].add(f"{table}:{dedup}")
 
     # 4. 近 24h 新会诊记录
+    consult_time_fields = ("consultation_time", "record_time", "submit_datetime")
     for row in _query_batch_rows(
         engine,
         schema=schema,
@@ -251,23 +294,24 @@ def collect_inpatient_batch_signals(
             "patient_id",
             "visit_id",
             "document_status",
-            "consultation_time",
-            "record_time",
-            "submit_datetime",
+            *consult_time_fields,
         ),
-        visit_ids=visit_ids,
+        cases=clean_cases,
+        cutoff_time_columns=consult_time_fields,
+        cutoff_dt=cutoff_recent,
     ):
         tri = _row_tri(row)
         if tri is None or _is_inactive(row):
             continue
-        dt = _first_time(row, ("consultation_time", "record_time", "submit_datetime"))
+        dt = _first_time(row, consult_time_fields)
         if dt is None or dt > now_dt:
             continue
         _note_latest(tri, dt)
         if dt >= cutoff_recent:
             recent_consults[tri] += 1
 
-    # 5. 近 24h 危急值记录
+    # 5. 近 24h 危急值记录（对齐 cdm.py 真实列 record_datetime）
+    critical_time_fields = ("record_datetime", "report_time", "record_time", "submit_datetime")
     for row in _query_batch_rows(
         engine,
         schema=schema,
@@ -277,16 +321,16 @@ def collect_inpatient_batch_signals(
             "patient_id",
             "visit_id",
             "document_status",
-            "report_time",
-            "record_time",
-            "submit_datetime",
+            *critical_time_fields,
         ),
-        visit_ids=visit_ids,
+        cases=clean_cases,
+        cutoff_time_columns=critical_time_fields,
+        cutoff_dt=cutoff_recent,
     ):
         tri = _row_tri(row)
         if tri is None or _is_inactive(row):
             continue
-        dt = _first_time(row, ("report_time", "record_time", "submit_datetime"))
+        dt = _first_time(row, critical_time_fields)
         if dt is None or dt > now_dt:
             continue
         _note_latest(tri, dt)
