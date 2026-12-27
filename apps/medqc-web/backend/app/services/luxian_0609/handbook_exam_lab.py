@@ -848,6 +848,7 @@ def finish_evaluation(
     scope_gap_kind: str = "",
     non_target_reports: Sequence[Mapping[str, str]] = (),
     extra_refs: Sequence[str] = (),
+    time_conflict: bool = False,
 ) -> HandbookEvaluation:
     findings = tuple(findings)
     # 范围问题只保存在 review_scope_complete / scope_gap_kind，不能虚增一次临床事件。
@@ -876,7 +877,9 @@ def finish_evaluation(
             )
     else:
         gap_reason = (
-            (incomplete_reason or "source_readiness_unproven") if not complete else "association_failed" if issue == "association_unresolved"
+            (incomplete_reason or "source_readiness_unproven") if not complete
+            else "association_failed" if issue == "association_unresolved"
+            else "authoritative_time_conflict" if time_conflict and issue == "source_scope_incomplete"
             else "target_report_missing" if issue in {"report_missing", "report_content_unavailable"}
             else "source_readiness_unproven" if issue in {"course_without_order", "executed_order_without_course"}
             else "required_field_missing"
@@ -957,6 +960,32 @@ def _event_performed_moment(event: HandbookEvent) -> datetime | None:
 
 
 _CT_MRI_REPORT_TURNAROUND_HOURS = 48
+_CULTURE_REPORT_TURNAROUND_HOURS = 48
+
+
+def _normalize_naive_moment(moment: datetime | None) -> datetime | None:
+    if moment is None:
+        return None
+    if moment.tzinfo is not None:
+        return moment.astimezone(timezone(timedelta(hours=8))).replace(tzinfo=None)
+    return moment
+
+
+def _culture_performed_moment(event: HandbookEvent) -> datetime | None:
+    """提取微生物培养实际采样/检验执行时刻；无可靠采样/检验时间时返回 None（绝不猜测到期）。"""
+    for field_group in (
+        ("sample_datetime", "specimen_collection_datetime"),
+        ("received_datetime", "test_datetime", "performed_datetime"),
+    ):
+        moments = [
+            parsed
+            for _, row in event.rows
+            for field in field_group
+            if (parsed := _parse_iso_naive(row.get(field))) is not None
+        ]
+        if moments:
+            return max(moments)
+    return None
 
 
 def _evaluate_ct_mri_report_completeness(
@@ -1159,6 +1188,7 @@ def evaluate_report_completeness(
     ledger: HandbookLedger,
     *,
     horizon_basis: str = "",
+    horizon_moment: datetime | None = None,
     culture_absence_verified: bool = False,
     snapshot_created_at: datetime | None = None,
 ) -> HandbookEvaluation:
@@ -1168,20 +1198,30 @@ def evaluate_report_completeness(
             rule_id, ledger, horizon_basis=horizon_basis, snapshot_created_at=snapshot_created_at,
         )
     culture = REPORT_RULES[rule_id] == "culture"
+    culture_events = ledger.events[REPORT_RULES[rule_id]]
     master_src = ledger.sources["labtest_master"]
     report_src = ledger.sources["labtest_item_report"]
+    # R2 保护 1：存在任何未关联主表的目标培养报告（含缺 test_id 的孤立明细，不论正式或待出），
+    # 严禁将无匹配报告的培养主表判为报告缺失（避免“关联未解+报告缺失”自相矛盾与误扣）。
+    has_unlinked_culture_report = culture and any(
+        not ev.rows and ev.reports and not ev.excluded for ev in culture_events
+    )
+    horizon_clock = _normalize_naive_moment(horizon_moment)
     can_confirm_missing_report = (
         culture
         and horizon_basis == "discharge"
+        and horizon_clock is not None
         and report_src.absence_proven
         and master_src.query_complete
         and report_src.query_complete
         and "culture" not in ledger.overflow
         and not report_src.truncated
         and not master_src.truncated
+        and not has_unlinked_culture_report
     )
     findings: list[HandbookFinding] = []
-    for event in ledger.events[REPORT_RULES[rule_id]]:
+    has_time_conflict = False
+    for event in culture_events:
         if event.excluded:
             status, issue = "not_applicable", "no_performed_event"
         elif not event.association_resolved:
@@ -1196,16 +1236,40 @@ def evaluate_report_completeness(
                 if culture and event.pending and horizon_basis == "running"
                 else ("data_gap", "report_content_unavailable")
             )
+        elif has_unlinked_culture_report:
+            status, issue = "data_gap", "association_unresolved"
         elif culture and horizon_basis == "discharge":
-            # 用户确认口径 B3：仅当已执行且事件唯一、出院评价时限已到、报告来源完整证明已具备
-            # 且正式报告确实缺失四项均满足时，判报告完整性缺陷（S02）；否则保持 S04 保护。
-            status, issue = (
-                ("non_compliant", "report_missing")
-                if bool(event.rows) and can_confirm_missing_report
-                else ("data_gap", "report_missing")
-            )
+            # R2 保护 2（口径 B3）：不得仅凭“已出院”直接推定培养报告已到期。
+            # 必须核实实际采样/检验时刻与出院评价截止时刻：
+            # 1) 缺可靠采样时刻或出院截止时刻 -> data_gap（不可归责）；
+            # 2) 采样时刻晚于出院时刻 -> 时间冲突 data_gap / authoritative_time_conflict；
+            # 3) 采样距出院不足 48 小时 -> 未到期 not_applicable / report_not_yet_due（投 S06）；
+            # 4) 采样距出院 >= 48 小时且来源完整证明已具备 -> 确证报告完整性缺陷 non_compliant。
+            performed_at = _culture_performed_moment(event) if bool(event.rows) else None
+            if performed_at is None or horizon_clock is None:
+                status, issue = "data_gap", "report_missing"
+            elif horizon_clock < performed_at:
+                status, issue = "data_gap", "source_scope_incomplete"
+                has_time_conflict = True
+            elif horizon_clock - performed_at < timedelta(hours=_CULTURE_REPORT_TURNAROUND_HOURS):
+                status, issue = "not_applicable", "report_not_yet_due"
+            elif bool(event.rows) and can_confirm_missing_report:
+                status, issue = "non_compliant", "report_missing"
+            else:
+                status, issue = "data_gap", "report_missing"
         elif culture and horizon_basis == "running":
-            status, issue = "not_applicable", "report_not_yet_due"
+            performed_at = _culture_performed_moment(event) if bool(event.rows) else None
+            # running 模式下 evaluation_as_of 往往仅精确到日期（00:00:00），同日采样属于在院未到期，
+            # 仅当采样日期严格晚于评价日期时才判定时间冲突。
+            if (
+                horizon_clock is not None
+                and performed_at is not None
+                and performed_at.date() > horizon_clock.date()
+            ):
+                status, issue = "data_gap", "source_scope_incomplete"
+                has_time_conflict = True
+            else:
+                status, issue = "not_applicable", "report_not_yet_due"
         else:
             # 无评价截止依据时不能区分同步缺口与临床漏报告。
             status, issue = "data_gap", "report_missing"
@@ -1221,13 +1285,23 @@ def evaluate_report_completeness(
             missing = "" if (culture and not findings and culture_absence_verified) else "source_empty"
         elif not all(src.query_complete for src in sources):
             missing = "source_unavailable"
-        elif any(event.formal_report_present and not event.rows for event in ledger.events["culture"]):
+        elif has_unlinked_culture_report:
             missing = "association_failed"
         else:
             missing = ""
     else:
-        missing = "" if all(src.complete for src in sources) else "source_readiness_unproven"
-    evaluation = finish_evaluation(rule_id, findings, complete=not missing, incomplete_reason=missing)
+        missing = (
+            "association_failed"
+            if has_unlinked_culture_report
+            else ("" if all(src.complete for src in sources) else "source_readiness_unproven")
+        )
+    evaluation = finish_evaluation(
+        rule_id,
+        findings,
+        complete=not missing,
+        incomplete_reason=missing,
+        time_conflict=has_time_conflict,
+    )
     if material_review_active() and any(src.error for src in sources):
         return replace(evaluation, status="technical_error", reason_code="source_query_error")
     return evaluation

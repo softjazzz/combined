@@ -4229,6 +4229,7 @@ async def execute_luxian_0609_native_exam_lab_rules(
                     rule_id,
                     handbook_ledger,
                     horizon_basis=horizon_basis,
+                    horizon_moment=horizon_moment,
                     culture_absence_verified=culture_verified,
                     snapshot_created_at=snapshot_clock,
                 )

@@ -795,3 +795,81 @@ async def test_l11_b3_culture_missing_report_at_discharge_confirmed_vs_unproven(
         "data_gap",
         "target_report_missing",
     )
+
+
+@pytest.mark.asyncio
+async def test_r2_b3_culture_unlinked_report_never_marks_missing_or_contradicts():
+    """R2 保护 1：报告明明存在但 test_id 为空（正式或待出）时，严禁判缺失扣分或同时输出矛盾事件。"""
+    # 正式报告缺 test_id
+    data_formal = _culture_rows(with_item=True)
+    data_formal[ITEM][0]["test_id"] = ""
+    res_formal, vis_formal, _ = await _run_lab((CULTURE_REPORT,), data_formal, covered=True, hours=72)
+    item = res_formal[CULTURE_REPORT]
+    facts = item["customer_display_facts"]
+    assert (item["status"], item["reason_code"]) == ("data_gap", "association_failed")
+    assert vis_formal[CULTURE_REPORT]["business_status_code"] == "S04"
+    assert facts["review_scope_complete"] is False
+    assert all(ev["issue_kind"] == "association_unresolved" for ev in facts["event_results"])
+    assert not any(ev["event_status"] == "non_compliant" for ev in facts["event_results"])
+
+    # 待出培养报告缺 test_id 同样不得判报告缺失
+    data_pending = _culture_rows(with_item=True)
+    data_pending[ITEM][0]["test_id"] = ""
+    data_pending[ITEM][0]["labtest_result_status"] = "培养中"
+    data_pending[ITEM][0]["result"] = "培养中"
+    res_pending, vis_pending, _ = await _run_lab((CULTURE_REPORT,), data_pending, covered=True, hours=72)
+    assert (res_pending[CULTURE_REPORT]["status"], res_pending[CULTURE_REPORT]["reason_code"]) == (
+        "data_gap",
+        "association_failed",
+    )
+    assert vis_pending[CULTURE_REPORT]["business_status_code"] == "S04"
+
+    # 正常关联正例保持合规
+    res_ok, vis_ok, _ = await _run_lab((CULTURE_REPORT,), _culture_rows(with_item=True), covered=True, hours=72)
+    assert (res_ok[CULTURE_REPORT]["status"], res_ok[CULTURE_REPORT]["reason_code"]) == (
+        "compliant",
+        "requirement_satisfied",
+    )
+    assert vis_ok[CULTURE_REPORT]["business_status_code"] == "S01"
+
+
+@pytest.mark.asyncio
+async def test_r2_b3_culture_discharge_maturity_requires_sample_time_and_rejects_immature_or_conflict():
+    """R2 保护 2：不得仅凭出院推定培养报告到期；临出院采样投 S06、采样晚于出院或无采样时间均不得扣分。"""
+    # 出院前 1 小时采集（距出院 < 48h）-> 未到期 S06，不扣分
+    data_1h = _culture_rows(with_item=False)
+    data_1h[LAB][0]["sample_datetime"] = START + timedelta(hours=71)
+    res_1h, vis_1h, _ = await _run_lab((CULTURE_REPORT,), data_1h, covered=True, hours=72)
+    assert (res_1h[CULTURE_REPORT]["status"], res_1h[CULTURE_REPORT]["reason_code"]) == (
+        "not_applicable",
+        "evaluation_window_not_mature",
+    )
+    assert vis_1h[CULTURE_REPORT]["business_status_code"] == "S06"
+
+    # 采样时间晚于出院时间 -> 时间冲突 data_gap / S04，不扣分
+    data_after = _culture_rows(with_item=False)
+    data_after[LAB][0]["sample_datetime"] = START + timedelta(hours=90)
+    res_after, vis_after, _ = await _run_lab((CULTURE_REPORT,), data_after, covered=True, hours=72)
+    assert (res_after[CULTURE_REPORT]["status"], res_after[CULTURE_REPORT]["reason_code"]) == (
+        "data_gap",
+        "authoritative_time_conflict",
+    )
+    assert vis_after[CULTURE_REPORT]["business_status_code"] == "S04"
+
+    # 缺失可靠采样/检验时间 -> 无法证实到期 data_gap / S04，不扣分
+    data_notime = _culture_rows(with_item=False)
+    data_notime[LAB][0].pop("sample_datetime", None)
+    res_notime, vis_notime, _ = await _run_lab((CULTURE_REPORT,), data_notime, covered=True, hours=72)
+    assert (res_notime[CULTURE_REPORT]["status"], res_notime[CULTURE_REPORT]["reason_code"]) == (
+        "data_gap",
+        "target_report_missing",
+    )
+    assert vis_notime[CULTURE_REPORT]["business_status_code"] == "S04"
+
+    # 采样距出院 71h (>= 48h) 且完整覆盖无报告 -> 正对照仍正确判 S02
+    res_ctrl, vis_ctrl, _ = await _run_lab((CULTURE_REPORT,), _culture_rows(with_item=False), covered=True, hours=72)
+    assert (res_ctrl[CULTURE_REPORT]["status"], res_ctrl[CULTURE_REPORT]["reason_code"]) == (
+        "non_compliant",
+        "requirement_violated",
+    )
+    assert vis_ctrl[CULTURE_REPORT]["business_status_code"] == "S02"
