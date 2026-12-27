@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import re
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from app.services.material_review import material_review_active, reviewing_material
 from .llm_prompt_privacy import redact_luxian_0609_patient_privacy
@@ -461,7 +461,11 @@ class SourceRows:
     unavailable: bool = False
     error: bool = False
     query_complete: bool = False
-    absence_proven: bool = False
+    _absence_checker: Callable[[], bool] | None = None
+
+    @property
+    def absence_proven(self) -> bool:
+        return bool(self._absence_checker()) if self._absence_checker is not None else False
 
 
 @dataclass(frozen=True, repr=False)
@@ -532,7 +536,7 @@ def _read_source(snapshot: Luxian0609EvidenceSnapshot, materials: Luxian0609Evid
             # 逐次核对报告只使用实际读取状态。旧培养规则与评估截止来源保留原合同。
             (key == HORIZON_SOURCE or not material_review_active()) and materials.permits_absence(key),
             query_complete=True,
-            absence_proven=materials.permits_absence(key),
+            _absence_checker=lambda: materials.permits_absence(key),
         )
     except EvidenceMaterialTruncated:
         return SourceRows((), False, truncated=True)
@@ -1086,7 +1090,7 @@ def _evaluate_ct_mri_report_completeness(
                 else ("data_gap", "report_content_unavailable")
             )
             report_time = report_time_text(event.reports)
-        elif bool(event.rows) and report_scope_ready_for_absence and event_mature:
+        elif bool(event.rows) and report_scope_ready_for_absence and event_mature and not event.has_excluded_report:
             status, issue = "non_compliant", "report_missing"
         elif bool(event.rows) and event_not_yet_due and not event.has_excluded_report and (horizon_basis == "running" or report_scope_ready_for_absence):
             status, issue = "not_applicable", "report_not_yet_due"

@@ -81,7 +81,7 @@ async def test_codex_r2_1a_affirmative_critical_value_handling_clause_semantics(
     course_rows = [
         ("daily_course_record", "d", {"record_content": body, "record_time": "2026-06-01 10:00:00"})
     ]
-    records, written_times, actions, usage = await cvf._resolve_course_and_crisis_records(
+    records, written_times, actions, *_, usage = await cvf._resolve_course_and_crisis_records(
         course_rows=course_rows,
         lab_rows=[lab_row],
         lab_items=[lab_item],
@@ -116,13 +116,13 @@ async def test_codex_r2_1a_affirmative_critical_value_handling_clause_semantics(
             "10:20 已静脉补钾",
             "compliant",
         ),
-        # 幻觉引文未逐字命中原文时，Python 硬边界必须 fail-closed 拦截。
+        # 幻觉引文未逐字命中原文时，Python 硬边界必须 fail-closed 拦截并隔离为 technical_error（A02）。
         (
             "日常病程记录",
             "血钾危急值 2.8，未予补钾",
             "matched",
             "已静脉补钾 1.5g",
-            "non_compliant",
+            "technical_error",
         ),
     ],
 )
@@ -166,12 +166,19 @@ async def test_codex_r2_1a_crisis_rules_end_to_end_negated_conditional_and_execu
     )
     _, finals = await _run_rules(("LX0609-06-04-01", "LX0609-06-04-02"), rows, llm_client=client)
     timing = finals["LX0609-06-04-01"]
-    assert (timing["status"], timing["reason_code"]) == (
-        ("compliant", "requirement_within_threshold")
-        if expected_status == "compliant"
-        else ("not_applicable", "eligibility_not_met")
-    )
-    assert finals["LX0609-06-04-02"]["status"] == expected_status
+    if expected_status == "technical_error":
+        assert (timing["status"], timing["reason_code"]) == ("technical_error", "model_invalid_output")
+        assert (finals["LX0609-06-04-02"]["status"], finals["LX0609-06-04-02"]["reason_code"]) == (
+            "technical_error",
+            "model_invalid_output",
+        )
+    else:
+        assert (timing["status"], timing["reason_code"]) == (
+            ("compliant", "requirement_within_threshold")
+            if expected_status == "compliant"
+            else ("not_applicable", "eligibility_not_met")
+        )
+        assert finals["LX0609-06-04-02"]["status"] == expected_status
 
 
 # =====================================================================
@@ -190,21 +197,21 @@ async def test_codex_r2_1a_crisis_rules_end_to_end_negated_conditional_and_execu
             1,
             "matched",
         ),
-        # 幻觉引文未出现在原文中 -> 硬边界拦截
+        # 幻觉引文未出现在原文中 -> 硬边界拦截并隔离为 technical_error（A02）
         (
             "血钾 2.8，已静脉补钾，血糖 2.5 mmol/L",
             "2026-06-01 08:30:00",
             {"event_id": "E1", "status": "matched", "doc_id": "D1", "evidence_quote": "血钾 2.5 已补钾"},
-            0,
-            None,
+            1,
+            "technical_error",
         ),
-        # 引文过短（<4 字符） -> 硬边界拦截
+        # 引文过短（<4 字符） -> 硬边界拦截并隔离为 technical_error（A02）
         (
             "血钾 2.8，已静脉补钾",
             "2026-06-01 08:30:00",
             {"event_id": "E1", "status": "matched", "doc_id": "D1", "evidence_quote": "已补钾"},
-            0,
-            None,
+            1,
+            "technical_error",
         ),
         # 文书早于报告时间 -> 不进入 24h 候选窗
         (
@@ -274,6 +281,8 @@ def test_codex_r2_1b_value_match_is_bound_to_nearest_lab_item_label(
     assert len(decisions) == expected_count
     if expected_status is not None:
         assert decisions[0].status == expected_status
+        if expected_status == "technical_error":
+            assert decisions[0].validation_code == "evidence_grounding_failed"
 
 
 @pytest.mark.asyncio

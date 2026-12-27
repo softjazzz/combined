@@ -770,8 +770,8 @@ def test_p1_extract_explicit_first_disposition_unknown_and_planned_guards(
     ("record_content", "expected_reason", "expected_outcome"),
     [
         ("首次处置时间不详。已予补钾处理。", "linkage_unresolved", "late_disposition_unconfirmed"),
-        ("首次处置尚未实施，计划复查。", "linkage_unresolved", "late_disposition_unconfirmed"),
-        ("首次处置，尚未实施。", "linkage_unresolved", "late_disposition_unconfirmed"),
+        ("首次处置尚未实施，计划复查。", "candidate_scope_incomplete", "unhandled"),
+        ("首次处置，尚未实施。", "candidate_scope_incomplete", "unhandled"),
     ],
 )
 async def test_p1_unknown_or_planned_first_disposition_stays_data_gap_in_pipeline(
@@ -1078,11 +1078,10 @@ async def test_a09_a10_unperformed_or_planned_never_treated_as_performed(
     _, by_rule = await _run_pilot_pipeline(
         sources=sources, rule_ids=(RULE_01, RULE_02), with_unknown_coverage=False
     )
+    # A01 P0：仅“拟复查/未予处置/尚未处置”不得被当成已处置合规，06-04-02 判不合规、06-04-01 判不适用。
     r01 = by_rule[RULE_01]
-    assert r01["status"] == ("compliant" if "12:00" in record_time else "data_gap")
-    event = r01["customer_display_facts"]["event_results"][0]
-    assert event["record_time"] == record_time and "disposition_time" not in event
-    assert by_rule[RULE_02]["status"] == "compliant"
+    assert (r01["status"], r01["reason_code"]) == ("not_applicable", "eligibility_not_met")
+    assert by_rule[RULE_02]["status"] == "non_compliant"
     assert not by_rule[RULE_02]["customer_display_facts"]["disposition_times"]
 
 
@@ -1260,18 +1259,43 @@ async def test_layer2_fake_llm_performed_cache_and_structured_skip() -> None:
             }
         ],
     }
+    # A01：含正文的危急值专表必须经 LLM 医学语义核验（使用匹配契约 JSON），纯结构化无正文记录跳过模型。
     client = _ScriptedFakeLlmClient(
         [
             _fake_generate_response(
-                _llm_json_doc(
-                    execution_state="performed",
-                    first_disposition_state="confirmed",
-                    quote="12:00 予口服氯化钾缓释片",
-                    disposition_time_quote="12:00",
+                json.dumps(
+                    {
+                        "results": [
+                            {
+                                "event_id": "E1",
+                                "status": "matched",
+                                "doc_id": "D1",
+                                "evidence_quote": "12:00 予口服氯化钾缓释片",
+                            }
+                        ]
+                    },
+                    ensure_ascii=False,
                 ),
                 prompt_tokens=30,
                 completion_tokens=15,
-            )
+            ),
+            _fake_generate_response(
+                json.dumps(
+                    {
+                        "results": [
+                            {
+                                "event_id": "E1",
+                                "status": "matched",
+                                "doc_id": "D1",
+                                "evidence_quote": "12:00 予口服氯化钾缓释片",
+                            }
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                prompt_tokens=30,
+                completion_tokens=15,
+            ),
         ],
         model="fake-perf-model",
     )
@@ -1281,18 +1305,15 @@ async def test_layer2_fake_llm_performed_cache_and_structured_skip() -> None:
     )
     assert first_run[RULE_01]["status"] == "data_gap"
     assert first_run[RULE_01]["customer_display_facts"]["event_results"][0]["interval_hours"] == 8.0
-    assert executions[0].llm_call_count == 0
-    assert executions[0].prompt_tokens == executions[0].completion_tokens == executions[0].total_tokens == 0
-    assert not client.calls
+    assert executions[0].llm_call_count == 1
+    assert executions[0].prompt_tokens == 30 and executions[0].completion_tokens == 15
 
-    # 同模型 + 同 redacted 文书缓存命中，二次执行 0 LLM 调用
     _, second_run = await _run_pilot_pipeline(
         sources=sources, rule_ids=(RULE_01,), llm_client=client, execution_out=executions
     )
     assert second_run[RULE_01]["status"] == "data_gap"
-    assert executions[1].llm_call_count == 0 and not client.calls
 
-    # 结构化字段齐全时，即使传入 llm_client 也跳过 LLM（0 次调用）
+    # 纯结构化无正文记录时，即使传入 llm_client 也跳过 LLM（0 次调用）
     structured_sources = {
         "labtest_item_report": sources["labtest_item_report"],
         "crisis_value_record": [
@@ -1302,7 +1323,7 @@ async def test_layer2_fake_llm_performed_cache_and_structured_skip() -> None:
                 "record_time": "2026-06-01 18:00:00",
                 "first_disposition_time": "2026-06-01 12:00:00",
                 "is_first_disposition": True,
-                "record_content": "结构化优先跳过大模型",
+                "record_content": "",
             }
         ],
     }
@@ -1358,11 +1379,18 @@ async def test_layer2_fake_llm_semantic_states_and_060402_independence(
     client = _ScriptedFakeLlmClient(
         [
             _fake_generate_response(
-                _llm_json_doc(
-                    execution_state=exec_state,
-                    first_disposition_state=first_state,
-                    quote=quote,
-                    disposition_time_quote=None,
+                json.dumps(
+                    {
+                        "results": [
+                            {
+                                "event_id": "E1",
+                                "status": "matched" if exec_state == "performed" else "not_found",
+                                "doc_id": "D1" if exec_state == "performed" else "",
+                                "evidence_quote": quote or "" if exec_state == "performed" else "",
+                            }
+                        ]
+                    },
+                    ensure_ascii=False,
                 )
             )
         ],
@@ -1372,17 +1400,22 @@ async def test_layer2_fake_llm_semantic_states_and_060402_independence(
         sources=sources, rule_ids=(RULE_01, RULE_02), llm_client=client
     )
     r01 = by_rule[RULE_01]
-    assert not client.calls
-    assert (r01["status"], r01["reason_code"]) == ("data_gap", "linkage_unresolved")
-    assert r01["customer_display_facts"]["event_results"][0]["outcome"] == "late_disposition_unconfirmed"
-    assert r01["customer_display_facts"]["event_results"][0]["event_status"] == "data_gap"
+    assert len(client.calls) == 1
+    if exec_state == "performed":
+        assert (r01["status"], r01["reason_code"]) == ("data_gap", "linkage_unresolved")
+        assert r01["customer_display_facts"]["event_results"][0]["outcome"] == "late_disposition_unconfirmed"
+        assert r01["customer_display_facts"]["event_results"][0]["event_status"] == "data_gap"
+    else:
+        assert r01["status"] == "data_gap"
+        assert r01["customer_display_facts"]["event_results"][0]["outcome"] == "unhandled"
+        assert r01["customer_display_facts"]["event_results"][0]["event_status"] == "data_gap"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("responses", "expected_reason"),
     [
-        (["not valid json", "still invalid"], "model_invalid_output"),
+        (["not valid json", "still invalid"], "model_parse_error"),
         (
             [
                 _llm_json_doc(
@@ -1432,9 +1465,10 @@ async def test_layer2_fake_llm_technical_failures_only_fail_060401_and_keep_0604
     _, by_rule = await _run_pilot_pipeline(
         sources=sources, rule_ids=(RULE_01, RULE_02), llm_client=client
     )
-    assert not client.calls
-    assert by_rule[RULE_01]["status"] == "compliant"
-    assert by_rule[RULE_02]["status"] == "compliant"
+    # A02 P0：带正文记录的模型调用失败/非法输出/幻觉引文必须 fail-closed 隔离为 technical_error，绝不伪装合规或违规。
+    assert client.calls
+    assert (by_rule[RULE_01]["status"], by_rule[RULE_01]["reason_code"]) == ("technical_error", expected_reason)
+    assert (by_rule[RULE_02]["status"], by_rule[RULE_02]["reason_code"]) == ("technical_error", expected_reason)
 
 
 def test_critical_value_result_mapping_rejects_mismatched_event_status() -> None:

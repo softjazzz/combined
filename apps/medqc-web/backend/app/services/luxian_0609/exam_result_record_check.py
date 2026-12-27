@@ -70,8 +70,9 @@ _GENERIC_REPORT_CLAUSE = re.compile(r"建议|结合临床|请结合|随诊|随�
 _VERBATIM_DISQUALIFY_STATEMENT = re.compile(
     r"既往|院外|外院|他院|入院前|门急诊|门诊|急诊|前次|上次|原片|旧片|"
     r"未见|未发现|未显示|未提示|无明显|并非|不是|不属于|排除|否认|否定|"
-    r"尚未|未回报|未查看|暂未|待回报|待查|拟行|计划"
+    r"尚未|未回报|未查看|暂未|待回报|待查"
 )
+_VERBATIM_PLAN_PREFIX = re.compile(r"拟行|计划")
 _VERBATIM_CURRENT_PENDING_COURSE = re.compile(
     r"本次[^。；;\n]{0,24}(?:尚未|未回报|未出|暂未|未查看|未见报告|待回报)"
 )
@@ -736,7 +737,10 @@ def _verbatim_statement_safe(clause: str, course: str) -> bool:
             return False
         norm_stmt = _normalize(statement)
         idx = norm_stmt.find(clause)
-        if idx > 0 and re.search(r"(?:无|未|非|否|不)$", norm_stmt[:idx]):
+        if idx > 0 and (
+            re.search(r"(?:无|未|非|否|不)$", norm_stmt[:idx])
+            or _VERBATIM_PLAN_PREFIX.search(norm_stmt[:idx])
+        ):
             return False
     return True
 

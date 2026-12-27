@@ -369,6 +369,11 @@ _OPTIONAL_HORIZON_ONLY_SOURCES_BY_RULE: dict[str, frozenset[str]] = {
     "LX0609-02-01-02": frozenset({"discharge_record"}),
 }
 _WINDOW_PENDING_REASONS = frozenset({"evaluation_window_not_mature", "evaluation_window_not_started"})
+# B 类多事件规则：单条未到期记录无法排除未取全来源中更早的成熟事件，来源覆盖未知时保持 source_readiness_unproven。
+_CLASS_B_IMMATURE_KEEP_UNPROVEN_RULES = frozenset({
+    "LX0609-02-01-05",
+    "LX0609-10-02-01",
+})
 
 
 def _table_scope_keys(source_keys) -> tuple[str, ...]:
@@ -759,7 +764,10 @@ def _guard_not_applicable_decision(decision, *, snapshot, materials, source_keys
         )
         if scopes_receipt_ok:
             return decision
-        if decision.reason_code == "evaluation_window_not_mature":
+        if (
+            decision.reason_code == "evaluation_window_not_mature"
+            and decision.rule_id not in _CLASS_B_IMMATURE_KEEP_UNPROVEN_RULES
+        ):
             return downgrade_source_decision(
                 decision,
                 "evaluation_window_not_mature",
@@ -868,7 +876,12 @@ def _guard_not_applicable_decision(decision, *, snapshot, materials, source_keys
         for key in source_keys
     ):
         reason = "source_readiness_unproven"
-    if reason is not None and decision.reason_code == "evaluation_window_not_mature" and reason == _UNPROVEN:
+    if (
+        reason is not None
+        and decision.reason_code == "evaluation_window_not_mature"
+        and reason == _UNPROVEN
+        and decision.rule_id not in _CLASS_B_IMMATURE_KEEP_UNPROVEN_RULES
+    ):
         # 即使 affirmative_applicability=True 下绑定了空目标源，也不得把“在院未到期”改写成覆盖未知。
         if not any(item.query_state is QueryStatus.ERROR for item in selected) and not any(
             item.completeness is SourceCompleteness.TRUNCATED for item in selected
