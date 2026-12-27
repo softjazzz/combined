@@ -10,6 +10,7 @@ from .model_io import (
     response_text as _response_text,
 )
 from ..material_review import (
+    course_candidates_sufficient,
     material_review_active,
     pathology_sampling_candidates_read,
     sample_course_candidates_read,
@@ -2018,17 +2019,20 @@ def _pathology_result_course_absence_confirmed(
     surgical_procedure_evidenced: bool,
     unmet_report_times: Sequence[datetime],
 ) -> bool:
-    """登记客户副本中所有候选病程均完整可读且未记录结果不可能藏在缺失手术记录中时，允许确认缺陷。"""
+    """候选病程覆盖证明已确认且未记录结果不可能藏在缺失手术记录中时，允许确认缺陷。"""
     if evidence_materials is None or not unmet_report_times:
         return False
-    if not sample_course_candidates_read(
-        evidence_materials, ("daily_course_record", "senior_course_record")
+    if not course_candidates_sufficient(
+        evidence_materials,
+        ("daily_course_record", "senior_course_record"),
+        allow_empty_when_proven=True,
     ):
         return False
     if not surgery_record_empty:
-        return sample_course_candidates_read(
+        return course_candidates_sufficient(
             evidence_materials,
             ("surgery_record", "daily_course_record", "senior_course_record"),
+            allow_empty_when_proven=True,
         )
     if not surgical_procedure_evidenced:
         return True

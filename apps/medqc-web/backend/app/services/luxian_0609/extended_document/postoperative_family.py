@@ -29,7 +29,7 @@ from ..evidence_material import (
 from ..evidence_snapshot import Luxian0609EvidenceSnapshot
 from ..source_evidence_reader import parse_strict_performed_time
 from ..source_manifest import QueryStatus
-from ...material_review import material_review_active
+from ...material_review import material_review_active, source_coverage_proven
 from ..surgery_applicability import (
     conflicting_surgery_keys,
     surgery_document_issue,
@@ -1051,7 +1051,13 @@ async def execute_postoperative_family(
                     if any(event.surgery_time_estimated for event in surgery_events):
                         linkage_error = "authoritative_time_missing"
                     else:
-                        linkage_error = surgery_document_issue(postop_first_rows, require_body=True)
+                        doc_issue = surgery_document_issue(postop_first_rows, require_body=True)
+                        if doc_issue and not (
+                            doc_issue == "source_empty"
+                            and not postop_first_rows
+                            and source_coverage_proven(evidence_materials, "postsurg_firstcourse_record")
+                        ):
+                            linkage_error = doc_issue
                 if not linkage_error:
                     linked_events, linkage_error = _link_postoperative_first_course_records(
                         surgery_events=surgery_events,
@@ -1067,7 +1073,9 @@ async def execute_postoperative_family(
                     ]
                     if not unmet_events:
                         final_state, reason_code = "compliant", "requirement_satisfied"
-                    elif material_review_active():
+                    elif material_review_active() and not source_coverage_proven(
+                        evidence_materials, "postsurg_firstcourse_record"
+                    ):
                         final_state, reason_code = "data_gap", "association_failed"
                     elif evidence_materials.permits_absence("postsurg_firstcourse_record"):
                         final_state, reason_code = "non_compliant", "required_document_missing"
