@@ -199,4 +199,22 @@ def render_brief(ctx: BriefContext) -> Row:
     }
     if ctx.replay_conflicts:
         data["replay_conflicts"] = [dict(c) for c in ctx.replay_conflicts]
+    if ctx.cockpit is not None:
+        data["clinical_timers"] = [dict(t) for t in ctx.cockpit.clinical_timers]
+        data["plan_tracking"] = {
+            "today_followup": [dict(i) for i in ctx.cockpit.plan_tracking.get("today_followup", ())],
+            "tomorrow_plan": [dict(i) for i in ctx.cockpit.plan_tracking.get("tomorrow_plan", ())],
+            "data_updated_at": ctx.cockpit.plan_tracking.get("data_updated_at", stamp(ctx.end)),
+        }
+        data["new_abnormal_alerts"] = [dict(a) for a in ctx.cockpit.new_abnormal_alerts]
+        data["data_updated_at"] = ctx.cockpit.data_updated_at
+    else:
+        data["clinical_timers"] = []
+        data["plan_tracking"] = {
+            "today_followup": [],
+            "tomorrow_plan": [],
+            "data_updated_at": stamp(ctx.end),
+        }
+        data["new_abnormal_alerts"] = []
+        data["data_updated_at"] = stamp(ctx.end)
     return data

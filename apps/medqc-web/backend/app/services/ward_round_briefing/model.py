@@ -194,6 +194,7 @@ class BriefContext:
     reminders: tuple[str, ...]
     gaps: tuple[str, ...]
     replay_conflicts: tuple[dict[str, str], ...] = ()
+    cockpit: Any = None
 
 
 def all_sources(item: Fact | FocusEntry) -> tuple[SourceRef, ...]:

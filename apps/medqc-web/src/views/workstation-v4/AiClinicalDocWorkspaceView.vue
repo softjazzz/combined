@@ -94,6 +94,15 @@
         </article>
       </section>
 
+      <!-- 在院患者速览区（桌面紧凑列表，零手工录入，直达查房/MDT/出院） -->
+      <AiClinicalDocInpatientOverview
+        :is-starred="cockpitSession.isStarred"
+        :ready="clinicalSourceReady"
+        @toggle-star="cockpitSession.toggleStar($event)"
+        @open-tool="handleOverviewOpenTool"
+        @records-loaded="handleInpatientRecordsLoaded"
+      />
+
       <section
         class="mq-card ai-doc-compliance"
         aria-label="草稿隔离与临床审阅说明"
@@ -133,6 +142,31 @@
         data-testid="ai-doc-context-bar"
       >
         <div class="ai-doc-context-bar__left">
+          <button
+            type="button"
+            class="mq-btn ai-doc-action-btn"
+            data-testid="ai-doc-toggle-rail"
+            :aria-expanded="railOpen"
+            @click="railOpen = !railOpen"
+          >
+            {{ railOpen ? '收起在院列表' : '在院患者' }}
+            <span
+              v-if="inpatientRailRecords.length"
+              class="ai-doc-rail-count"
+            >{{ inpatientRailRecords.length }}</span>
+          </button>
+
+          <button
+            type="button"
+            class="mq-btn ai-doc-action-btn"
+            :class="{ 'is-starred': cockpitSession.isStarred(activeCaseKey) }"
+            :aria-pressed="cockpitSession.isStarred(activeCaseKey)"
+            data-testid="ai-doc-context-star"
+            @click="cockpitSession.toggleStar(activeCaseKey)"
+          >
+            {{ cockpitSession.isStarred(activeCaseKey) ? '★ 已关注' : '☆ 重点关注' }}
+          </button>
+
           <button
             type="button"
             class="mq-btn ai-doc-action-btn"
@@ -245,222 +279,306 @@
         </span>
       </div>
 
-      <!-- 等待临床数据源初始化完成后再挂载生成子面板，防止 F5 刷新/深链接竞态触发 409 -->
-      <section
-        v-if="!clinicalSourceReady"
-        class="ai-doc-stage ai-doc-stage--loading"
-        role="status"
-        data-testid="ai-doc-source-loading"
+      <!-- 主体区域：左侧可折叠在院快切栏 + 右侧当前文书面板 -->
+      <div
+        class="ai-doc-workspace-body"
+        :class="{ 'has-rail': railOpen }"
       >
-        <div class="mq-card mq-card--padded ai-doc-mdt-state">
-          <HospitalLoading label="正在核对临床数据源与病历环境…" />
-        </div>
-      </section>
-
-      <!-- 出院记录生成面板（完整复用 DischargeRecordPanel） -->
-      <section
-        v-else-if="activeTool === 'discharge'"
-        class="ai-doc-stage ai-doc-stage--discharge"
-        data-testid="ai-doc-stage-discharge"
-      >
-        <DischargeRecordPanel
-          :key="activeCaseKey"
-          :identity="activeIdentity"
-          :documents="patientDocuments"
-          :patient-meta="activePatientMeta"
-          strict-authoritative-identity
-          auto-bootstrap
-          @open-document="handleOpenDocument"
-          @identity-state="handleDischargeIdentityState"
-        />
-      </section>
-
-      <!-- 查房要点生成面板（完整复用 WardRoundPanel） -->
-      <section
-        v-else-if="activeTool === 'ward-round'"
-        class="ai-doc-stage ai-doc-stage--ward-round"
-        data-testid="ai-doc-stage-ward-round"
-      >
-        <WardRoundPanel
-          :key="activeCaseKey"
-          :visit-id="activeIdentity.visit_id"
-          :institute-id="activeIdentity.institute_id"
-          :patient-id="activeIdentity.patient_id"
-          @open-document="handleOpenDocument"
-        />
-      </section>
-
-      <!-- MDT 要点生成与内嵌审核面板（完整复用 MdtSetupModal + MdtMaterialView） -->
-      <section
-        v-else-if="activeTool === 'mdt'"
-        class="ai-doc-stage ai-doc-stage--mdt"
-        data-testid="ai-doc-stage-mdt"
-      >
-        <MdtMaterialView
-          v-if="activeMdtMaterialId"
-          :key="`${activeCaseKey}::${activeMdtMaterialId}`"
-          :case-ref="activeIdentity"
-          :material-id="activeMdtMaterialId"
-          @back="handleMdtReviewBack"
-          @regenerate="handleMdtRegenerate"
-        />
-
-        <div
-          v-else
-          class="mq-card mq-card--padded ai-doc-mdt-shell"
-          data-testid="ai-doc-mdt-shell"
+        <aside
+          v-if="railOpen"
+          class="mq-card ai-doc-inpatient-rail"
+          aria-label="在院患者快速切换"
+          data-testid="ai-doc-inpatient-rail"
         >
-          <div class="ai-doc-mdt-shell__head">
-            <div class="ai-doc-mdt-shell__lead">
-              <span
-                class="ai-doc-mdt-shell__icon"
-                aria-hidden="true"
-              >
-                <AiClinicalDocIcon
-                  name="mdt"
-                  :size="22"
-                />
-              </span>
-              <div>
-                <h2 class="mq-card__title">
-                  MDT 要点与多学科讨论材料
-                </h2>
-                <p class="mq-card__desc">
-                  基于当前住院完整病历配置取材时点、讨论点与拟请科室，生成后可直接在工作台内审核、编辑、核对原文依据并导出。
-                </p>
-              </div>
-            </div>
-
-            <div class="ai-doc-mdt-shell__actions">
-              <button
-                type="button"
-                class="mq-btn"
-                :disabled="mdtVersionsLoading"
-                data-testid="ai-doc-mdt-refresh-versions"
-                @click="loadMdtVersions()"
-              >
-                刷新版本
-              </button>
-              <button
-                type="button"
-                class="mq-btn mq-btn--primary"
-                :disabled="mdtVersionsLoading && !mdtVersionsError"
-                data-testid="ai-doc-open-mdt-setup"
-                @click="openMdtSetup()"
-              >
-                配置并生成 MDT 要点
-              </button>
-            </div>
+          <div class="ai-doc-inpatient-rail__head">
+            <strong>在院患者 ({{ sortedRailRecords.length }})</strong>
+            <button
+              type="button"
+              class="mq-btn ai-doc-action-btn"
+              @click="railOpen = false"
+            >
+              收起
+            </button>
           </div>
-
-          <div class="mq-inset ai-doc-mdt-versions">
-            <div class="ai-doc-mdt-versions__head">
-              <h3 class="ai-doc-mdt-versions__title">
-                本次住院 MDT 材料版本
-              </h3>
-              <span class="mq-status">
-                共 {{ mdtVersions.length }} 个版本
-              </span>
-            </div>
-
-            <div
-              v-if="mdtVersionsLoading"
-              class="ai-doc-mdt-state mq-soft"
-              role="status"
-              data-testid="ai-doc-mdt-versions-loading"
+          <div
+            v-if="railLoading"
+            class="ai-doc-inpatient-rail__state"
+          >
+            加载在院患者…
+          </div>
+          <div
+            v-else-if="!sortedRailRecords.length"
+            class="ai-doc-inpatient-rail__state"
+          >
+            暂无在院患者，可点右上角「重新选择患者」。
+          </div>
+          <ul
+            v-else
+            class="ai-doc-inpatient-rail__list"
+          >
+            <li
+              v-for="rec in sortedRailRecords"
+              :key="railRecordKey(rec)"
+              class="ai-doc-inpatient-rail__item"
+              :class="{ 'is-active': railRecordKey(rec) === activeCaseKey }"
             >
-              <span>正在读取本次住院的 MDT 材料版本…</span>
-            </div>
-
-            <div
-              v-else-if="mdtVersionsError"
-              class="ai-doc-mdt-state ai-doc-mdt-state--warning"
-              role="alert"
-              data-testid="ai-doc-mdt-versions-error"
-            >
-              <span>{{ mdtVersionsError }}</span>
               <button
                 type="button"
-                class="mq-btn ai-doc-action-btn"
-                @click="loadMdtVersions()"
+                class="ai-doc-inpatient-rail__star"
+                :aria-pressed="cockpitSession.isStarred(railRecordKey(rec))"
+                @click.stop="cockpitSession.toggleStar(railRecordKey(rec))"
               >
-                重试
+                {{ cockpitSession.isStarred(railRecordKey(rec)) ? '★' : '☆' }}
               </button>
-            </div>
-
-            <div
-              v-else-if="!mdtVersions.length"
-              class="ai-doc-mdt-state mq-soft"
-              role="status"
-              data-testid="ai-doc-mdt-versions-empty"
-            >
-              <span>当前住院尚无已生成的 MDT 讨论材料，请点击右上角「配置并生成 MDT 要点」开始取材与起草。</span>
               <button
                 type="button"
-                class="mq-btn mq-btn--primary ai-doc-action-btn"
-                @click="openMdtSetup()"
+                class="ai-doc-inpatient-rail__btn"
+                :data-testid="`ai-doc-rail-switch-${rec.visitId}`"
+                @click="handleRailSwitchPatient(rec)"
               >
-                立即开始
+                <span class="ai-doc-inpatient-rail__name">{{ rec.name || '未命名' }}</span>
+                <span class="ai-doc-inpatient-rail__sub">
+                  {{ [rec.department, rec.visitId].filter(Boolean).join(' · ') }}
+                </span>
               </button>
+            </li>
+          </ul>
+        </aside>
+
+        <div class="ai-doc-workspace-main">
+          <!-- 等待临床数据源初始化完成后再挂载生成子面板，防止 F5 刷新/深链接竞态触发 409 -->
+          <section
+            v-if="!clinicalSourceReady"
+            class="ai-doc-stage ai-doc-stage--loading"
+            role="status"
+            data-testid="ai-doc-source-loading"
+          >
+            <div class="mq-card mq-card--padded ai-doc-mdt-state">
+              <HospitalLoading label="正在核对临床数据源与病历环境…" />
             </div>
+          </section>
+
+          <!-- 出院记录生成面板（完整复用 DischargeRecordPanel） -->
+          <section
+            v-else-if="activeTool === 'discharge'"
+            class="ai-doc-stage ai-doc-stage--discharge"
+            data-testid="ai-doc-stage-discharge"
+          >
+            <DischargeRecordPanel
+              :key="activeCaseKey"
+              :identity="activeIdentity"
+              :documents="patientDocuments"
+              :patient-meta="activePatientMeta"
+              :incoming-supplements="activeDischargeHandoff"
+              strict-authoritative-identity
+              auto-bootstrap
+              @open-document="handleOpenDocument"
+              @identity-state="handleDischargeIdentityState"
+              @consume-incoming-supplements="cockpitSession.clearDischargeHandoff(activeCaseKey)"
+              @dismiss-incoming-supplements="cockpitSession.clearDischargeHandoff(activeCaseKey)"
+            />
+          </section>
+
+          <!-- 查房要点生成面板（完整复用 WardRoundPanel + 驾驶舱增强与接力） -->
+          <section
+            v-else-if="activeTool === 'ward-round'"
+            class="ai-doc-stage ai-doc-stage--ward-round"
+            data-testid="ai-doc-stage-ward-round"
+          >
+            <WardRoundPanel
+              :key="activeCaseKey"
+              :visit-id="activeIdentity.visit_id"
+              :institute-id="activeIdentity.institute_id"
+              :patient-id="activeIdentity.patient_id"
+              :verified-plan-ids="cockpitSession.getVerifiedPlanIds(activeCaseKey)"
+              :mdt-followup-items="activeWardRoundHandoff"
+              allow-verify
+              enable-handoff
+              @open-document="handleOpenDocument"
+              @toggle-verify="cockpitSession.togglePlanVerified(activeCaseKey, $event)"
+              @send-to-mdt="handleWardRoundSendToMdt"
+              @send-to-discharge="handleWardRoundSendToDischarge"
+              @dismiss-mdt-followups="cockpitSession.clearWardRoundHandoff(activeCaseKey)"
+            />
+          </section>
+
+          <!-- MDT 要点生成与内嵌审核面板（完整复用 MdtSetupModal + MdtMaterialView） -->
+          <section
+            v-else-if="activeTool === 'mdt'"
+            class="ai-doc-stage ai-doc-stage--mdt"
+            data-testid="ai-doc-stage-mdt"
+          >
+            <MdtMaterialView
+              v-if="activeMdtMaterialId"
+              :key="`${activeCaseKey}::${activeMdtMaterialId}`"
+              :case-ref="activeIdentity"
+              :material-id="activeMdtMaterialId"
+              enable-handoff
+              @back="handleMdtReviewBack"
+              @regenerate="handleMdtRegenerate"
+              @carry-to-ward-round="handleMdtCarryToWardRound"
+              @carry-to-discharge="handleMdtCarryToDischarge"
+            />
 
             <div
               v-else
-              class="ai-doc-mdt-versions__list"
-              data-testid="ai-doc-mdt-versions-list"
+              class="mq-card mq-card--padded ai-doc-mdt-shell"
+              data-testid="ai-doc-mdt-shell"
             >
-              <div
-                v-for="item in mdtVersions"
-                :key="item.material_id"
-                class="ai-doc-mdt-version-row"
-                :data-testid="`ai-doc-mdt-version-${item.material_id}`"
-              >
-                <div class="ai-doc-mdt-version-row__meta">
-                  <span class="ai-doc-mdt-version-row__ver">第 {{ item.version }} 版</span>
-                  <span class="mq-status">{{ formatMdtModeLabel(item.mode) }}</span>
+              <div class="ai-doc-mdt-shell__head">
+                <div class="ai-doc-mdt-shell__lead">
                   <span
-                    class="mq-status"
-                    :class="mdtStatusClass(item.status)"
+                    class="ai-doc-mdt-shell__icon"
+                    aria-hidden="true"
                   >
-                    {{ formatMdtStatusLabel(item) }}
+                    <AiClinicalDocIcon
+                      name="mdt"
+                      :size="22"
+                    />
                   </span>
-                  <span class="ai-doc-mdt-version-row__time">
-                    截至 {{ formatPaddedQcTaskDateTime(item.cutoff_time) }}
+                  <div>
+                    <h2 class="mq-card__title">
+                      MDT 要点与多学科讨论材料
+                    </h2>
+                    <p class="mq-card__desc">
+                      基于当前住院完整病历配置取材时点、讨论点与拟请科室，生成后可直接在工作台内审核、编辑、核对原文依据并导出。
+                    </p>
+                  </div>
+                </div>
+
+                <div class="ai-doc-mdt-shell__actions">
+                  <button
+                    type="button"
+                    class="mq-btn"
+                    :disabled="mdtVersionsLoading"
+                    data-testid="ai-doc-mdt-refresh-versions"
+                    @click="loadMdtVersions()"
+                  >
+                    刷新版本
+                  </button>
+                  <button
+                    type="button"
+                    class="mq-btn mq-btn--primary"
+                    :disabled="mdtVersionsLoading && !mdtVersionsError"
+                    data-testid="ai-doc-open-mdt-setup"
+                    @click="openMdtSetup()"
+                  >
+                    配置并生成 MDT 要点
+                  </button>
+                </div>
+              </div>
+
+              <div class="mq-inset ai-doc-mdt-versions">
+                <div class="ai-doc-mdt-versions__head">
+                  <h3 class="ai-doc-mdt-versions__title">
+                    本次住院 MDT 材料版本
+                  </h3>
+                  <span class="mq-status">
+                    共 {{ mdtVersions.length }} 个版本
                   </span>
                 </div>
 
-                <button
-                  v-if="item.review_enabled && ['draft', 'reviewed', 'archived'].includes(item.status)"
-                  type="button"
-                  class="mq-btn mq-btn--primary ai-doc-action-btn"
-                  :data-testid="`ai-doc-mdt-review-${item.material_id}`"
-                  @click="handleOpenMdtReview(item.material_id)"
+                <div
+                  v-if="mdtVersionsLoading"
+                  class="ai-doc-mdt-state mq-soft"
+                  role="status"
+                  data-testid="ai-doc-mdt-versions-loading"
                 >
-                  {{ item.status === 'draft' ? '进入审核' : '查看材料' }}
-                </button>
-                <button
+                  <span>正在读取本次住院的 MDT 材料版本…</span>
+                </div>
+
+                <div
+                  v-else-if="mdtVersionsError"
+                  class="ai-doc-mdt-state ai-doc-mdt-state--warning"
+                  role="alert"
+                  data-testid="ai-doc-mdt-versions-error"
+                >
+                  <span>{{ mdtVersionsError }}</span>
+                  <button
+                    type="button"
+                    class="mq-btn ai-doc-action-btn"
+                    @click="loadMdtVersions()"
+                  >
+                    重试
+                  </button>
+                </div>
+
+                <div
+                  v-else-if="!mdtVersions.length"
+                  class="ai-doc-mdt-state mq-soft"
+                  role="status"
+                  data-testid="ai-doc-mdt-versions-empty"
+                >
+                  <span>当前住院尚无已生成的 MDT 讨论材料，请点击右上角「配置并生成 MDT 要点」开始取材与起草。</span>
+                  <button
+                    type="button"
+                    class="mq-btn mq-btn--primary ai-doc-action-btn"
+                    @click="openMdtSetup()"
+                  >
+                    立即开始
+                  </button>
+                </div>
+
+                <div
                   v-else
-                  type="button"
-                  class="mq-btn ai-doc-action-btn"
-                  @click="openMdtSetup()"
+                  class="ai-doc-mdt-versions__list"
+                  data-testid="ai-doc-mdt-versions-list"
                 >
-                  在准备弹窗中查看
-                </button>
+                  <div
+                    v-for="item in mdtVersions"
+                    :key="item.material_id"
+                    class="ai-doc-mdt-version-row"
+                    :data-testid="`ai-doc-mdt-version-${item.material_id}`"
+                  >
+                    <div class="ai-doc-mdt-version-row__meta">
+                      <span class="ai-doc-mdt-version-row__ver">第 {{ item.version }} 版</span>
+                      <span class="mq-status">{{ formatMdtModeLabel(item.mode) }}</span>
+                      <span
+                        class="mq-status"
+                        :class="mdtStatusClass(item.status)"
+                      >
+                        {{ formatMdtStatusLabel(item) }}
+                      </span>
+                      <span class="ai-doc-mdt-version-row__time">
+                        截至 {{ formatPaddedQcTaskDateTime(item.cutoff_time) }}
+                      </span>
+                    </div>
+
+                    <button
+                      v-if="item.review_enabled && ['draft', 'reviewed', 'archived'].includes(item.status)"
+                      type="button"
+                      class="mq-btn mq-btn--primary ai-doc-action-btn"
+                      :data-testid="`ai-doc-mdt-review-${item.material_id}`"
+                      @click="handleOpenMdtReview(item.material_id)"
+                    >
+                      {{ item.status === 'draft' ? '进入审核' : '查看材料' }}
+                    </button>
+                    <button
+                      v-else
+                      type="button"
+                      class="mq-btn ai-doc-action-btn"
+                      @click="openMdtSetup()"
+                    >
+                      在准备弹窗中查看
+                    </button>
+                  </div>
+                </div>
               </div>
             </div>
-          </div>
-        </div>
 
-        <MdtSetupModal
-          v-if="mdtSetupOpen && activeCaseKey"
-          :key="`${activeCaseKey}::${mdtModalInstance}`"
-          :open="mdtSetupOpen"
-          :case-ref="activeIdentity"
-          :regeneration="mdtRegeneration"
-          @update:open="handleMdtSetupOpenChange"
-          @review="handleOpenMdtReview"
-        />
-      </section>
+            <MdtSetupModal
+              v-if="mdtSetupOpen && activeCaseKey"
+              :key="`${activeCaseKey}::${mdtModalInstance}`"
+              :open="mdtSetupOpen"
+              :case-ref="activeIdentity"
+              :regeneration="mdtRegeneration"
+              :initial-discussion-points="pendingMdtDiscussionPoints"
+              @update:open="handleMdtSetupOpenChange"
+              @review="handleOpenMdtReview"
+            />
+          </section>
+        </div>
+      </div>
     </template>
 
     <!-- 患者与住院选择弹窗 -->
@@ -543,7 +661,12 @@ import { clinicalSourceForRequest, isClinicalSourceModeInitialized } from '@/uti
 import AiClinicalDocIcon, {
   type ClinicalDocIconName,
 } from './components/ai-clinical-doc/AiClinicalDocIcon.vue'
+import AiClinicalDocInpatientOverview from './components/ai-clinical-doc/AiClinicalDocInpatientOverview.vue'
 import AiClinicalDocPatientPicker from './components/ai-clinical-doc/AiClinicalDocPatientPicker.vue'
+import {
+  useClinicalCockpitSession,
+  type DischargeHandoffSupplement,
+} from './components/ai-clinical-doc/useClinicalCockpitSession'
 import type { PanelIdentityStatePayload } from './components/DischargeRecordPanel.vue'
 import type { MdtRegeneration } from './components/useMdtReviewWindow'
 import type { EditableMedicalRecordDocument } from './customer-sample-validation/types'
@@ -665,9 +788,125 @@ if (!clinicalSourceReady.value) {
   })
 }
 
-// 患者选择弹窗状态
+// 患者选择弹窗与会话态管床驾驶舱状态
+const cockpitSession = useClinicalCockpitSession()
 const pickerOpen = ref(false)
 const pickerTargetTool = ref<ClinicalDocToolKey>('mdt')
+const railOpen = ref(false)
+const railLoading = ref(false)
+const inpatientRailRecords = shallowRef<PatientRecord[]>([])
+const pendingMdtDiscussionPoints = ref<string[]>([])
+const activeDischargeHandoff = computed(() => cockpitSession.getDischargeHandoff(activeCaseKey.value))
+const activeWardRoundHandoff = computed(() => cockpitSession.getWardRoundHandoff(activeCaseKey.value))
+
+function railRecordKey(rec: PatientRecord): string {
+  return buildCaseRecordKey(rec.instituteId, rec.patientId, rec.visitId) || ''
+}
+
+const sortedRailRecords = computed(() =>
+  [...inpatientRailRecords.value].sort(
+    (a, b) =>
+      Number(cockpitSession.isStarred(railRecordKey(b))) -
+      Number(cockpitSession.isStarred(railRecordKey(a))),
+  ),
+)
+
+function handleInpatientRecordsLoaded(list: PatientRecord[]) {
+  inpatientRailRecords.value = list
+}
+
+async function ensureRailRecordsLoaded() {
+  if (inpatientRailRecords.value.length || railLoading.value) return
+  railLoading.value = true
+  try {
+    await ensureClinicalSourceModeInitialized()
+    const params: Record<string, unknown> = {
+      page: 1,
+      page_size: 20,
+      hospital_status: 'inpatient',
+      qc_summary_mode: 'deferred',
+    }
+    const sourceId = clinicalSourceForRequest(WORKSTATION_LIST_URL)
+    if (sourceId) params.source_id = sourceId
+    const response = await ApiService.getRaw(WORKSTATION_LIST_URL, params, { skipErrorToast: true })
+    const rawOuter = response?.data
+    const payload = (
+      rawOuter && typeof rawOuter === 'object' && 'data' in rawOuter
+        ? (rawOuter as { data: unknown }).data
+        : rawOuter
+    ) as Record<string, unknown> | null
+    const rawList = Array.isArray(payload?.records)
+      ? payload.records
+      : Array.isArray(payload?.items)
+        ? payload.items
+        : []
+    inpatientRailRecords.value = rawList
+      .map((item) => normalizeRecord(item))
+      .filter((rec) => Boolean(railRecordKey(rec)))
+  } catch {
+    // 静默降级，不影响当前主面板
+  } finally {
+    railLoading.value = false
+  }
+}
+
+function handleOverviewOpenTool(payload: { tool: ClinicalDocToolKey; record: PatientRecord }) {
+  pickerTargetTool.value = payload.tool
+  handlePatientSelected(payload.record)
+}
+
+function handleRailSwitchPatient(record: PatientRecord) {
+  pickerTargetTool.value = activeTool.value
+  handlePatientSelected(record)
+}
+
+function handleWardRoundSendToMdt(points: string[]) {
+  if (!activeCaseKey.value || !points.length) return
+  cockpitSession.stageMdtPoints(activeCaseKey.value, points)
+  pendingMdtDiscussionPoints.value = cockpitSession.consumeMdtPoints(activeCaseKey.value)
+  if (activeTool.value === 'mdt') {
+    openMdtSetup()
+    return
+  }
+  switchActiveTool('mdt')
+}
+
+function handleWardRoundSendToDischarge(items: DischargeHandoffSupplement[]) {
+  if (!activeCaseKey.value || !items.length) return
+  cockpitSession.stageDischargeSupplements(activeCaseKey.value, items)
+  switchActiveTool('discharge')
+}
+
+function handleMdtCarryToWardRound(points: string[]) {
+  if (!activeCaseKey.value || !points.length) return
+  cockpitSession.stageWardRoundFollowups(
+    activeCaseKey.value,
+    points.map((text, idx) => ({
+      id: `mdt-wr-${idx}`,
+      text,
+      sourceLabel: 'MDT 讨论方案',
+    })),
+  )
+  switchActiveTool('ward-round')
+}
+
+function handleMdtCarryToDischarge(points: string[]) {
+  if (!activeCaseKey.value || !points.length) return
+  cockpitSession.stageDischargeSupplements(
+    activeCaseKey.value,
+    points.map((text, idx) => ({
+      id: `mdt-disch-${idx}`,
+      text,
+      category: 'doctor_confirmed_fact',
+      sourceLabel: 'MDT 讨论方案',
+    })),
+  )
+  switchActiveTool('discharge')
+}
+
+watch(railOpen, (open) => {
+  if (open) void ensureRailRecordsLoaded()
+})
 const pickerToolMeta = computed(
   () => CLINICAL_DOC_TOOLS.find((t) => t.key === pickerTargetTool.value) ?? CLINICAL_DOC_TOOLS[0],
 )
@@ -1041,6 +1280,7 @@ function handleMdtSetupOpenChange(nextOpen: boolean) {
   mdtSetupOpen.value = nextOpen
   if (!nextOpen) {
     mdtRegeneration.value = undefined
+    pendingMdtDiscussionPoints.value = []
     if (activeTool.value === 'mdt' && activeCaseKey.value) {
       void loadMdtVersions()
     }
@@ -1092,6 +1332,8 @@ function resetPatientScopedState(nextCaseKey: string) {
   mdtVersionsLoading.value = false
   mdtVersionsError.value = ''
   mdtAutoOpenedForCase.value = ''
+  pendingMdtDiscussionPoints.value = []
+  cockpitSession.clearCaseHandoffs(nextCaseKey)
 }
 
 // 严格监听患者住院三键变化：任意切换立即清空旧患者全部正文、生成结果、MDT状态与在途请求

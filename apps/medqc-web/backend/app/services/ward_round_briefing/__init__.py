@@ -12,6 +12,7 @@ from typing import Any, Literal
 from ..luxian_0609.basic_timeliness_facts import extract_admission_anchor
 from .availability import availability, material_window
 from .bedside import observations
+from .cockpit import build_cockpit_bundle
 from .continuity import continuing_items
 from .facts import changes, deadlines, lab_masters
 from .model import (
@@ -313,6 +314,17 @@ def build_brief_context(
     ]
     version = hashlib.sha256(json.dumps(version_material, ensure_ascii=False, sort_keys=True).encode("utf8")).hexdigest()
 
+    cockpit_bundle = build_cockpit_bundle(
+        admission=admission,
+        start=start,
+        end=end,
+        rows=rows,
+        events=events,
+        facts=tagged_facts,
+        tasks=tasks_valid,
+        replay=replay,
+    )
+
     return BriefContext(
         case=case,
         mode=mode,
@@ -332,6 +344,7 @@ def build_brief_context(
         reminders=tuple(alerts),
         gaps=tuple(dict.fromkeys(gaps)),
         replay_conflicts=tuple(replay_conflicts),
+        cockpit=cockpit_bundle,
     )
 
 

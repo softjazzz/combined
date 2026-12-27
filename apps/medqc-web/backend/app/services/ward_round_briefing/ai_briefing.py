@@ -551,7 +551,22 @@ def _match_legacy_bedside_questions(
 def _clean_text(value: Any, *, max_len: int = 160) -> str:
     if not isinstance(value, str):
         return ""
-    return " ".join(value.split())[:max_len]
+    compact = " ".join(value.split())
+    if len(compact) <= max_len:
+        return compact
+    clipped = compact[: max(1, max_len - 1)]
+    # 避免在未闭合括号中间硬截断（如 "SpO2 96%（未"），优先回退到最近句/逗号或左括号前
+    for open_ch, close_ch in (("（", "）"), ("(", ")"), ("【", "】"), ("[", "]")):
+        last_open = clipped.rfind(open_ch)
+        if last_open > 0 and clipped.rfind(close_ch) < last_open:
+            clipped = clipped[:last_open].rstrip(" ，,；;：:、")
+    if len(clipped) >= 16:
+        for sep in ("。", "；", ";", "，", ","):
+            pos = clipped.rfind(sep)
+            if pos >= int(len(clipped) * 0.65):
+                clipped = clipped[:pos]
+                break
+    return (clipped.rstrip(" ，,；;：:、") or compact[: max(1, max_len - 1)]) + "…"
 
 
 def _promote_critical_items(items: list[Row], critical_ids: set[str], pinned: list[Row]) -> list[Row]:

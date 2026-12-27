@@ -35,17 +35,19 @@ LABELS = {
     "labtest_item_report": "检验", "exam_item_report": "检查",
     "pathology_exam_report": "病理", "labtest_master": "检验申请",
     "inpat_drug_order": "药品医嘱", "inpat_nondrug_order": "非药品医嘱",
+    "surgery_record": "手术记录", "anesthesia_record": "麻醉记录",
 }
 LIMITS = {key: 500 for key in LABELS}
 LIMITS.update(inpat_registration=2, discharge_record=4, mr=2, labtest_item_report=5000, exam_item_report=2000,
-              inpat_drug_order=5000, inpat_nondrug_order=5000)
+              inpat_drug_order=5000, inpat_nondrug_order=5000, surgery_record=50, anesthesia_record=50)
 
 
 def hospital_now() -> datetime:
     return datetime.now(timezone(timedelta(hours=8))).replace(tzinfo=None, microsecond=0)
 
 
-_OPTIONAL_CDM_SKIP_TABLES = frozenset({"mr", "nursing_record"})
+_OPTIONAL_CDM_SKIP_TABLES = frozenset({"mr", "nursing_record", "surgery_record", "anesthesia_record"})
+_TIMER_ONLY_TABLES = frozenset({"surgery_record", "anesthesia_record"})
 
 
 def load_rows(case: Case) -> tuple[dict[str, list[Row]], list[str]]:
@@ -172,7 +174,11 @@ def _event_sort_key(event: Event) -> tuple:
 def collect_events(rows: dict[str, list[Row]], gaps: list[str], *, replay: bool) -> list[Event]:
     events = []
     for table, items in rows.items():
-        if table not in LABELS or table in ("inpat_registration", "admission_record", "discharge_record", "mr", "labtest_master"):
+        if (
+            table not in LABELS
+            or table in ("inpat_registration", "admission_record", "discharge_record", "mr", "labtest_master")
+            or table in _TIMER_ONLY_TABLES
+        ):
             continue
         for row in items:
             if any(first(row, field) in _INACTIVE for field in ("report_status", "exam_result_status", "document_status")):

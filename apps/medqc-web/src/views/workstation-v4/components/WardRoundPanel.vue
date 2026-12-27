@@ -104,7 +104,7 @@
 
     <p
       v-if="copyNotice"
-      class="wr-alert wr-alert--info"
+      class="wr-toast-notice"
       role="status"
     >
       {{ copyNotice }}
@@ -185,16 +185,84 @@
         </div>
       </details>
 
+      <WardRoundCockpitPanels
+        :timers="brief.clinical_timers ?? []"
+        :plan-tracking="brief.plan_tracking"
+        :alerts="brief.new_abnormal_alerts ?? []"
+        :data-updated-at="brief.data_updated_at || brief.end"
+        :verified-plan-ids="verifiedPlanIds"
+        :allow-verify="allowVerify && brief.mode === 'live'"
+        :enable-handoff="enableHandoff"
+        :mdt-followup-items="mdtFollowupItems"
+        @open="open"
+        @toggle-verify="$emit('toggle-verify', $event)"
+        @send-to-mdt="$emit('send-to-mdt', $event)"
+        @send-to-discharge="$emit('send-to-discharge', $event)"
+        @dismiss-mdt-followups="$emit('dismiss-mdt-followups')"
+      />
+
       <WardRoundAiBriefing
         v-if="aiLoading || aiBriefing"
         :briefing="aiBriefing"
         :loading="aiLoading"
         :selected-mode="aiMode"
         :readonly="brief.mode !== 'live'"
+        :visit-id="visitId"
+        :institute-id="instituteId"
+        :patient-id="patientId"
         @open="open"
         @refresh="reloadAiBriefing(true)"
         @change-mode="setAiMode"
       />
+
+      <details
+        v-if="(!aiLoading && aiBriefing?.status !== 'ready') && visitId && instituteId && patientId"
+        class="wr-raw-card"
+        :open="fallbackTimelineOpen"
+        data-testid="wr-fallback-timeline-card"
+        @toggle="onToggleFallbackTimeline"
+      >
+        <summary class="wr-raw-summary">
+          <div class="wr-raw-summary__left">
+            <span class="wr-raw-summary__title">疗程时间轴与近 7 天诊疗日历</span>
+            <span class="wr-raw-summary__meta">按日与类别快速定位关键诊疗记录</span>
+          </div>
+          <span class="wr-raw-summary__chevron">{{ fallbackTimelineOpen ? '收起' : '展开查看' }}</span>
+        </summary>
+        <div
+          v-if="fallbackTimelineOpen"
+          class="wr-raw-body"
+        >
+          <div
+            class="wr-right-tabs"
+            style="margin-bottom: 10px"
+          >
+            <button
+              type="button"
+              class="wr-right-tabs__btn"
+              :class="{ 'is-active': fallbackTimelineMode === 'calendar' }"
+              @click="fallbackTimelineMode = 'calendar'"
+            >
+              近7天日历
+            </button>
+            <button
+              type="button"
+              class="wr-right-tabs__btn"
+              :class="{ 'is-active': fallbackTimelineMode === 'timeline' }"
+              @click="fallbackTimelineMode = 'timeline'"
+            >
+              疗程时间轴
+            </button>
+          </div>
+          <WardRoundTimelineCalendar
+            :visit-id="visitId"
+            :institute-id="instituteId"
+            :patient-id="patientId"
+            :mode="fallbackTimelineMode"
+            @open="open"
+          />
+        </div>
+      </details>
 
       <details
         class="wr-raw-card"
@@ -482,10 +550,35 @@ import type { PanoramaOpenDocumentPayload } from '@/services/patient-panorama-se
 import { buildCaseRecordKey } from '../utils/caseRecordKey'
 import RoundSources from './WardRoundSources.vue'
 import WardRoundAiBriefing from './WardRoundAiBriefing.vue'
+import WardRoundCockpitPanels from './WardRoundCockpitPanels.vue'
+import WardRoundTimelineCalendar from './WardRoundTimelineCalendar.vue'
 import WardRoundTopics from './WardRoundTopics.vue'
+import type {
+  DischargeHandoffSupplement,
+  WardRoundHandoffNote,
+} from './ai-clinical-doc/useClinicalCockpitSession'
 
-const props = defineProps<{ visitId?: string; instituteId?: string; patientId?: string }>()
-const emit = defineEmits<{ 'open-document': [payload: PanoramaOpenDocumentPayload] }>()
+const props = defineProps<{
+  visitId?: string
+  instituteId?: string
+  patientId?: string
+  verifiedPlanIds?: readonly string[]
+  allowVerify?: boolean
+  enableHandoff?: boolean
+  mdtFollowupItems?: readonly WardRoundHandoffNote[]
+}>()
+const emit = defineEmits<{
+  'open-document': [payload: PanoramaOpenDocumentPayload]
+  'toggle-verify': [itemId: string]
+  'send-to-mdt': [points: string[]]
+  'send-to-discharge': [items: DischargeHandoffSupplement[]]
+  'dismiss-mdt-followups': []
+}>()
+const fallbackTimelineMode = ref<'calendar' | 'timeline'>('calendar')
+const fallbackTimelineOpen = ref(false)
+function onToggleFallbackTimeline(event: Event) {
+  fallbackTimelineOpen.value = Boolean((event.target as HTMLDetailsElement | null)?.open)
+}
 const views = ['管床医生', '上级查房']
 const role = ref(views[0])
 const sections = computed(() => (role.value === views[0] ? ['tasks', 'focus'] : ['focus', 'tasks']))
@@ -532,7 +625,17 @@ const focusMessage = computed(() => {
 })
 let controller: AbortController | undefined
 let aiController: AbortController | undefined
+let copyTimer: ReturnType<typeof setTimeout> | undefined
 const copyNotice = ref('')
+function setCopyNotice(msg: string) {
+  copyNotice.value = msg
+  if (copyTimer) clearTimeout(copyTimer)
+  if (msg) {
+    copyTimer = setTimeout(() => {
+      copyNotice.value = ''
+    }, 3500)
+  }
+}
 function onToggleRaw(event: Event) {
   const nextOpen = Boolean((event.target as HTMLDetailsElement | null)?.open)
   if (nextOpen === rawExpanded.value) return
@@ -546,9 +649,9 @@ async function copyBrief() {
   if (!current) return
   try {
     await navigator.clipboard.writeText(buildRoundCopy(current))
-    if (brief.value === current) copyNotice.value = '已复制计数及部分检验数值，不含病历原文。'
+    if (brief.value === current) setCopyNotice('已复制计数及部分检验数值，不含病历原文。')
   } catch {
-    if (brief.value === current) copyNotice.value = '当前环境无法写入剪贴板。'
+    if (brief.value === current) setCopyNotice('当前环境无法写入剪贴板。')
   }
 }
 function open(documentId: string) {
@@ -679,6 +782,7 @@ watch([caseKey, windowKey, target], load, { immediate: true })
 onBeforeUnmount(() => {
   controller?.abort()
   aiController?.abort()
+  if (copyTimer) clearTimeout(copyTimer)
 })
 </script>
 

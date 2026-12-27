@@ -162,107 +162,107 @@
               aria-label="本次查房重点"
               class="wr-problem-list"
             >
-            <article
-              v-for="(item, idx) in visibleProblems"
-              :key="idx"
-              class="wr-problem-card"
-              :class="{
-                'is-selected': selectedProblemIdx === idx,
-                'wr-problem-card--critical': item.pinned_critical || item.status === '危急',
-              }"
-              @click="selectProblem(idx)"
-            >
-              <div class="wr-problem-card__top">
-                <div class="wr-problem-card__title-wrap">
-                  <span class="wr-problem-card__num">{{ String(idx + 1).padStart(2, '0') }}</span>
-                  <h4 class="wr-problem-card__title">
-                    {{ item.title }}
-                  </h4>
-                  <span
-                    class="wr-tag"
-                    :class="problemStatusClass(item)"
-                  >{{ item.pinned_critical ? '危急置顶' : item.status }}</span>
-                </div>
-                <div
-                  v-if="citationIndicesOf(item).length"
-                  class="wr-cite-group"
-                  @click.stop
-                >
-                  <button
-                    v-for="cIdx in citationIndicesOf(item)"
-                    :key="cIdx"
-                    type="button"
-                    class="wr-cite-btn"
-                    :class="{ 'is-active': activeCitationIndex === cIdx }"
-                    :title="citationTooltip(cIdx)"
-                    @click="selectCitation(cIdx, item.evidence_quote || item.current_situation, idx)"
-                  >
-                    [{{ cIdx }}]
-                  </button>
-                </div>
-              </div>
-
-              <div class="wr-problem-card__cols">
-                <div class="wr-problem-col">
-                  <div class="wr-problem-col__label">
-                    <span>当前情况</span>
-                  </div>
-                  <p class="wr-problem-col__text">
-                    {{ item.current_situation || '见关联病历原文' }}
-                  </p>
-                  <p
-                    v-if="item.change_summary"
-                    class="wr-problem-col__delta"
-                  >
-                    较前变化：{{ item.change_summary }}
-                  </p>
-                </div>
-                <div class="wr-problem-col wr-problem-col--check">
-                  <div class="wr-problem-col__label">
-                    <span>{{ readonly ? '当时床旁核实（历史参考）' : '床旁核实' }}</span>
+              <article
+                v-for="(item, idx) in visibleProblems"
+                :key="idx"
+                class="wr-problem-card"
+                :class="{
+                  'is-selected': selectedProblemIdx === idx,
+                  'wr-problem-card--critical': item.pinned_critical || item.status === '危急',
+                }"
+                @click="selectProblem(idx)"
+              >
+                <div class="wr-problem-card__top">
+                  <div class="wr-problem-card__title-wrap">
+                    <span class="wr-problem-card__num">{{ String(idx + 1).padStart(2, '0') }}</span>
+                    <h4 class="wr-problem-card__title">
+                      {{ item.title }}
+                    </h4>
                     <span
-                      v-if="item.check_type"
-                      class="wr-tag wr-tag--neutral"
-                    >{{ item.check_type }}</span>
+                      class="wr-tag"
+                      :class="problemStatusClass(item)"
+                    >{{ item.pinned_critical ? '危急置顶' : item.status }}</span>
                   </div>
-                  <label
-                    v-if="!readonly && item.bedside_check"
-                    class="wr-check-row"
-                    :class="{ 'is-done': checkedMap[idx] }"
+                  <div
+                    v-if="citationIndicesOf(item).length"
+                    class="wr-cite-group"
                     @click.stop
                   >
-                    <input
-                      v-model="checkedMap[idx]"
-                      type="checkbox"
+                    <button
+                      v-for="cIdx in citationIndicesOf(item)"
+                      :key="cIdx"
+                      type="button"
+                      class="wr-cite-btn"
+                      :class="{ 'is-active': activeCitationIndex === cIdx }"
+                      :title="citationTooltip(cIdx)"
+                      @click="selectCitation(cIdx, item.evidence_quote || item.current_situation, idx)"
                     >
-                    <span>{{ item.bedside_check }}</span>
-                  </label>
-                  <p
-                    v-else
-                    class="wr-problem-col__text"
-                  >
-                    {{ item.bedside_check || (readonly ? '详见原始病历与当时查房记录' : '结合床旁查体与原始记录确认') }}
-                  </p>
+                      [{{ cIdx }}]
+                    </button>
+                  </div>
                 </div>
-              </div>
-            </article>
-            <div
-              v-if="problems.length > DEFAULT_VISIBLE_COUNTS.problems"
-              class="wr-section-expand"
-            >
-              <button
-                type="button"
-                class="wr-section-expand__btn"
-                :aria-expanded="expandedSections.problems"
-                @click="toggleSection('problems')"
+
+                <div class="wr-problem-card__cols">
+                  <div class="wr-problem-col">
+                    <div class="wr-problem-col__label">
+                      <span>当前情况</span>
+                    </div>
+                    <p class="wr-problem-col__text">
+                      {{ item.current_situation || '见关联病历原文' }}
+                    </p>
+                    <p
+                      v-if="item.change_summary"
+                      class="wr-problem-col__delta"
+                    >
+                      较前变化：{{ item.change_summary }}
+                    </p>
+                  </div>
+                  <div class="wr-problem-col wr-problem-col--check">
+                    <div class="wr-problem-col__label">
+                      <span>{{ readonly ? '当时床旁核实（历史参考）' : '床旁核实' }}</span>
+                      <span
+                        v-if="item.check_type"
+                        class="wr-tag wr-tag--neutral"
+                      >{{ item.check_type }}</span>
+                    </div>
+                    <label
+                      v-if="!readonly && item.bedside_check"
+                      class="wr-check-row"
+                      :class="{ 'is-done': checkedMap[idx] }"
+                      @click.stop
+                    >
+                      <input
+                        v-model="checkedMap[idx]"
+                        type="checkbox"
+                      >
+                      <span>{{ item.bedside_check }}</span>
+                    </label>
+                    <p
+                      v-else
+                      class="wr-problem-col__text"
+                    >
+                      {{ item.bedside_check || (readonly ? '详见原始病历与当时查房记录' : '结合床旁查体与原始记录确认') }}
+                    </p>
+                  </div>
+                </div>
+              </article>
+              <div
+                v-if="problems.length > DEFAULT_VISIBLE_COUNTS.problems"
+                class="wr-section-expand"
               >
-                {{
-                  expandedSections.problems
-                    ? `收起（仅显示前 ${DEFAULT_VISIBLE_COUNTS.problems} 项）`
-                    : `展开剩余 ${problems.length - DEFAULT_VISIBLE_COUNTS.problems} 项`
-                }}
-              </button>
-            </div>
+                <button
+                  type="button"
+                  class="wr-section-expand__btn"
+                  :aria-expanded="expandedSections.problems"
+                  @click="toggleSection('problems')"
+                >
+                  {{
+                    expandedSections.problems
+                      ? `收起（仅显示前 ${DEFAULT_VISIBLE_COUNTS.problems} 项）`
+                      : `展开剩余 ${problems.length - DEFAULT_VISIBLE_COUNTS.problems} 项`
+                  }}
+                </button>
+              </div>
             </section>
 
             <section
@@ -322,247 +322,247 @@
               aria-label="上次计划落实"
               class="wr-panel-box"
             >
-          <div class="wr-sub-section-head">
-            <h4>上次计划与会诊落实</h4>
-            <span>{{ planFollowup.length }} 项</span>
-          </div>
-          <div class="wr-compact-list">
-            <div
-              v-for="(item, pIdx) in visiblePlanFollowup"
-              :key="pIdx"
-              class="wr-compact-row"
-            >
-              <div class="wr-compact-row__main">
-                <div class="wr-compact-row__head">
-                  <strong>{{ item.plan }}</strong>
-                  <span
-                    class="wr-tag"
-                    :class="planStatusClass(item.status)"
-                  >{{ item.status }}</span>
-                </div>
-                <p
-                  v-if="item.detail"
-                  class="wr-compact-row__sub"
+              <div class="wr-sub-section-head">
+                <h4>上次计划与会诊落实</h4>
+                <span>{{ planFollowup.length }} 项</span>
+              </div>
+              <div class="wr-compact-list">
+                <div
+                  v-for="(item, pIdx) in visiblePlanFollowup"
+                  :key="pIdx"
+                  class="wr-compact-row"
                 >
-                  {{ item.detail }}
-                </p>
+                  <div class="wr-compact-row__main">
+                    <div class="wr-compact-row__head">
+                      <strong>{{ item.plan }}</strong>
+                      <span
+                        class="wr-tag"
+                        :class="planStatusClass(item.status)"
+                      >{{ item.status }}</span>
+                    </div>
+                    <p
+                      v-if="item.detail"
+                      class="wr-compact-row__sub"
+                    >
+                      {{ item.detail }}
+                    </p>
+                  </div>
+                  <div
+                    v-if="citationIndicesOf(item).length"
+                    class="wr-cite-group"
+                  >
+                    <button
+                      v-for="cIdx in citationIndicesOf(item)"
+                      :key="cIdx"
+                      type="button"
+                      class="wr-cite-btn"
+                      :class="{ 'is-active': activeCitationIndex === cIdx }"
+                      :title="citationTooltip(cIdx)"
+                      @click="selectCitation(cIdx, item.detail || item.plan)"
+                    >
+                      [{{ cIdx }}]
+                    </button>
+                  </div>
+                </div>
               </div>
               <div
-                v-if="citationIndicesOf(item).length"
-                class="wr-cite-group"
+                v-if="planFollowup.length > DEFAULT_VISIBLE_COUNTS.planFollowup"
+                class="wr-section-expand"
               >
                 <button
-                  v-for="cIdx in citationIndicesOf(item)"
+                  type="button"
+                  class="wr-section-expand__btn"
+                  :aria-expanded="expandedSections.planFollowup"
+                  @click="toggleSection('planFollowup')"
+                >
+                  {{
+                    expandedSections.planFollowup
+                      ? `收起（仅显示前 ${DEFAULT_VISIBLE_COUNTS.planFollowup} 项）`
+                      : `展开剩余 ${planFollowup.length - DEFAULT_VISIBLE_COUNTS.planFollowup} 项`
+                  }}
+                </button>
+              </div>
+            </section>
+
+            <section
+              v-if="briefing?.status === 'ready' && clinicalChanges.length"
+              aria-label="核心病情变化"
+              class="wr-panel-box"
+            >
+              <div class="wr-sub-section-head">
+                <h4>核心病情变化</h4>
+                <span>{{ clinicalChanges.length }} 项</span>
+              </div>
+              <div class="wr-compact-list">
+                <div
+                  v-for="(item, cIdx) in visibleClinicalChanges"
                   :key="cIdx"
-                  type="button"
-                  class="wr-cite-btn"
-                  :class="{ 'is-active': activeCitationIndex === cIdx }"
-                  :title="citationTooltip(cIdx)"
-                  @click="selectCitation(cIdx, item.detail || item.plan)"
+                  class="wr-compact-row"
                 >
-                  [{{ cIdx }}]
-                </button>
-              </div>
-            </div>
-          </div>
-          <div
-            v-if="planFollowup.length > DEFAULT_VISIBLE_COUNTS.planFollowup"
-            class="wr-section-expand"
-          >
-            <button
-              type="button"
-              class="wr-section-expand__btn"
-              :aria-expanded="expandedSections.planFollowup"
-              @click="toggleSection('planFollowup')"
-            >
-              {{
-                expandedSections.planFollowup
-                  ? `收起（仅显示前 ${DEFAULT_VISIBLE_COUNTS.planFollowup} 项）`
-                  : `展开剩余 ${planFollowup.length - DEFAULT_VISIBLE_COUNTS.planFollowup} 项`
-              }}
-            </button>
-          </div>
-        </section>
-
-        <section
-          v-if="briefing?.status === 'ready' && clinicalChanges.length"
-          aria-label="核心病情变化"
-          class="wr-panel-box"
-        >
-          <div class="wr-sub-section-head">
-            <h4>核心病情变化</h4>
-            <span>{{ clinicalChanges.length }} 项</span>
-          </div>
-          <div class="wr-compact-list">
-            <div
-              v-for="(item, cIdx) in visibleClinicalChanges"
-              :key="cIdx"
-              class="wr-compact-row"
-            >
-              <div class="wr-compact-row__main">
-                <div class="wr-compact-row__head">
-                  <span
-                    v-if="item.trend"
-                    class="wr-tag"
-                    :class="trendTagClass(item.trend)"
-                  >{{ item.trend }}</span>
-                  <span>{{ item.summary }}</span>
+                  <div class="wr-compact-row__main">
+                    <div class="wr-compact-row__head">
+                      <span
+                        v-if="item.trend"
+                        class="wr-tag"
+                        :class="trendTagClass(item.trend)"
+                      >{{ item.trend }}</span>
+                      <span>{{ item.summary }}</span>
+                    </div>
+                  </div>
+                  <div
+                    v-if="citationIndicesOf(item).length"
+                    class="wr-cite-group"
+                  >
+                    <button
+                      v-for="n in citationIndicesOf(item)"
+                      :key="n"
+                      type="button"
+                      class="wr-cite-btn"
+                      :class="{ 'is-active': activeCitationIndex === n }"
+                      :title="citationTooltip(n)"
+                      @click="selectCitation(n, item.summary)"
+                    >
+                      [{{ n }}]
+                    </button>
+                  </div>
                 </div>
               </div>
               <div
-                v-if="citationIndicesOf(item).length"
-                class="wr-cite-group"
+                v-if="clinicalChanges.length > DEFAULT_VISIBLE_COUNTS.clinicalChanges"
+                class="wr-section-expand"
               >
                 <button
-                  v-for="n in citationIndicesOf(item)"
-                  :key="n"
                   type="button"
-                  class="wr-cite-btn"
-                  :class="{ 'is-active': activeCitationIndex === n }"
-                  :title="citationTooltip(n)"
-                  @click="selectCitation(n, item.summary)"
+                  class="wr-section-expand__btn"
+                  :aria-expanded="expandedSections.clinicalChanges"
+                  @click="toggleSection('clinicalChanges')"
                 >
-                  [{{ n }}]
+                  {{
+                    expandedSections.clinicalChanges
+                      ? `收起（仅显示前 ${DEFAULT_VISIBLE_COUNTS.clinicalChanges} 项）`
+                      : `展开剩余 ${clinicalChanges.length - DEFAULT_VISIBLE_COUNTS.clinicalChanges} 项`
+                  }}
                 </button>
               </div>
-            </div>
-          </div>
-          <div
-            v-if="clinicalChanges.length > DEFAULT_VISIBLE_COUNTS.clinicalChanges"
-            class="wr-section-expand"
-          >
-            <button
-              type="button"
-              class="wr-section-expand__btn"
-              :aria-expanded="expandedSections.clinicalChanges"
-              @click="toggleSection('clinicalChanges')"
-            >
-              {{
-                expandedSections.clinicalChanges
-                  ? `收起（仅显示前 ${DEFAULT_VISIBLE_COUNTS.clinicalChanges} 项）`
-                  : `展开剩余 ${clinicalChanges.length - DEFAULT_VISIBLE_COUNTS.clinicalChanges} 项`
-              }}
-            </button>
-          </div>
-        </section>
+            </section>
 
-        <section
-          v-if="briefing?.status === 'ready' && unresolvedIssues.length"
-          aria-label="未解决问题"
-          class="wr-panel-box"
-        >
-          <div class="wr-sub-section-head">
-            <h4>未解决问题与待核实事项</h4>
-            <span>{{ unresolvedIssues.length }} 项</span>
-          </div>
-          <div class="wr-compact-list">
-            <div
-              v-for="(item, uIdx) in visibleUnresolvedIssues"
-              :key="uIdx"
-              class="wr-compact-row"
+            <section
+              v-if="briefing?.status === 'ready' && unresolvedIssues.length"
+              aria-label="未解决问题"
+              class="wr-panel-box"
             >
-              <div class="wr-compact-row__main">
-                <div class="wr-compact-row__head">
-                  <span>{{ item.issue }}</span>
+              <div class="wr-sub-section-head">
+                <h4>未解决问题与待核实事项</h4>
+                <span>{{ unresolvedIssues.length }} 项</span>
+              </div>
+              <div class="wr-compact-list">
+                <div
+                  v-for="(item, uIdx) in visibleUnresolvedIssues"
+                  :key="uIdx"
+                  class="wr-compact-row"
+                >
+                  <div class="wr-compact-row__main">
+                    <div class="wr-compact-row__head">
+                      <span>{{ item.issue }}</span>
+                    </div>
+                  </div>
+                  <div
+                    v-if="citationIndicesOf(item).length"
+                    class="wr-cite-group"
+                  >
+                    <button
+                      v-for="n in citationIndicesOf(item)"
+                      :key="n"
+                      type="button"
+                      class="wr-cite-btn"
+                      :class="{ 'is-active': activeCitationIndex === n }"
+                      :title="citationTooltip(n)"
+                      @click="selectCitation(n, item.issue)"
+                    >
+                      [{{ n }}]
+                    </button>
+                  </div>
                 </div>
               </div>
               <div
-                v-if="citationIndicesOf(item).length"
-                class="wr-cite-group"
+                v-if="unresolvedIssues.length > DEFAULT_VISIBLE_COUNTS.unresolvedIssues"
+                class="wr-section-expand"
               >
                 <button
-                  v-for="n in citationIndicesOf(item)"
-                  :key="n"
                   type="button"
-                  class="wr-cite-btn"
-                  :class="{ 'is-active': activeCitationIndex === n }"
-                  :title="citationTooltip(n)"
-                  @click="selectCitation(n, item.issue)"
+                  class="wr-section-expand__btn"
+                  :aria-expanded="expandedSections.unresolvedIssues"
+                  @click="toggleSection('unresolvedIssues')"
                 >
-                  [{{ n }}]
+                  {{
+                    expandedSections.unresolvedIssues
+                      ? `收起（仅显示前 ${DEFAULT_VISIBLE_COUNTS.unresolvedIssues} 项）`
+                      : `展开剩余 ${unresolvedIssues.length - DEFAULT_VISIBLE_COUNTS.unresolvedIssues} 项`
+                  }}
                 </button>
               </div>
-            </div>
-          </div>
-          <div
-            v-if="unresolvedIssues.length > DEFAULT_VISIBLE_COUNTS.unresolvedIssues"
-            class="wr-section-expand"
-          >
-            <button
-              type="button"
-              class="wr-section-expand__btn"
-              :aria-expanded="expandedSections.unresolvedIssues"
-              @click="toggleSection('unresolvedIssues')"
-            >
-              {{
-                expandedSections.unresolvedIssues
-                  ? `收起（仅显示前 ${DEFAULT_VISIBLE_COUNTS.unresolvedIssues} 项）`
-                  : `展开剩余 ${unresolvedIssues.length - DEFAULT_VISIBLE_COUNTS.unresolvedIssues} 项`
-              }}
-            </button>
-          </div>
-        </section>
+            </section>
 
-        <section
-          v-if="briefing?.status === 'ready' && extraQuestions.length"
-          aria-label="AI 个性化床旁追问"
-          class="wr-panel-box"
-        >
-          <div class="wr-sub-section-head">
-            <h4>{{ readonly ? '当时补充核实（历史参考）' : '补充床旁核实' }}</h4>
-            <span>{{ extraQuestions.length }} 项</span>
-          </div>
-          <div class="wr-compact-list">
-            <div
-              v-for="(item, qIdx) in visibleExtraQuestions"
-              :key="qIdx"
-              class="wr-compact-row"
+            <section
+              v-if="briefing?.status === 'ready' && extraQuestions.length"
+              aria-label="AI 个性化床旁追问"
+              class="wr-panel-box"
             >
-              <div class="wr-compact-row__main">
-                <strong>{{ item.question }}</strong>
-                <p
-                  v-if="item.target"
-                  class="wr-compact-row__sub"
+              <div class="wr-sub-section-head">
+                <h4>{{ readonly ? '当时补充核实（历史参考）' : '补充床旁核实' }}</h4>
+                <span>{{ extraQuestions.length }} 项</span>
+              </div>
+              <div class="wr-compact-list">
+                <div
+                  v-for="(item, qIdx) in visibleExtraQuestions"
+                  :key="qIdx"
+                  class="wr-compact-row"
                 >
-                  核对目的：{{ item.target }}
-                </p>
+                  <div class="wr-compact-row__main">
+                    <strong>{{ item.question }}</strong>
+                    <p
+                      v-if="item.target"
+                      class="wr-compact-row__sub"
+                    >
+                      核对目的：{{ item.target }}
+                    </p>
+                  </div>
+                  <div
+                    v-if="citationIndicesOf(item).length"
+                    class="wr-cite-group"
+                  >
+                    <button
+                      v-for="n in citationIndicesOf(item)"
+                      :key="n"
+                      type="button"
+                      class="wr-cite-btn"
+                      :class="{ 'is-active': activeCitationIndex === n }"
+                      :title="citationTooltip(n)"
+                      @click="selectCitation(n, item.question)"
+                    >
+                      [{{ n }}]
+                    </button>
+                  </div>
+                </div>
               </div>
               <div
-                v-if="citationIndicesOf(item).length"
-                class="wr-cite-group"
+                v-if="extraQuestions.length > DEFAULT_VISIBLE_COUNTS.extraQuestions"
+                class="wr-section-expand"
               >
                 <button
-                  v-for="n in citationIndicesOf(item)"
-                  :key="n"
                   type="button"
-                  class="wr-cite-btn"
-                  :class="{ 'is-active': activeCitationIndex === n }"
-                  :title="citationTooltip(n)"
-                  @click="selectCitation(n, item.question)"
+                  class="wr-section-expand__btn"
+                  :aria-expanded="expandedSections.extraQuestions"
+                  @click="toggleSection('extraQuestions')"
                 >
-                  [{{ n }}]
+                  {{
+                    expandedSections.extraQuestions
+                      ? `收起（仅显示前 ${DEFAULT_VISIBLE_COUNTS.extraQuestions} 项）`
+                      : `展开剩余 ${extraQuestions.length - DEFAULT_VISIBLE_COUNTS.extraQuestions} 项`
+                  }}
                 </button>
               </div>
-            </div>
-          </div>
-          <div
-            v-if="extraQuestions.length > DEFAULT_VISIBLE_COUNTS.extraQuestions"
-            class="wr-section-expand"
-          >
-            <button
-              type="button"
-              class="wr-section-expand__btn"
-              :aria-expanded="expandedSections.extraQuestions"
-              @click="toggleSection('extraQuestions')"
-            >
-              {{
-                expandedSections.extraQuestions
-                  ? `收起（仅显示前 ${DEFAULT_VISIBLE_COUNTS.extraQuestions} 项）`
-                  : `展开剩余 ${extraQuestions.length - DEFAULT_VISIBLE_COUNTS.extraQuestions} 项`
-              }}
-            </button>
-          </div>
-        </section>
+            </section>
           </div>
         </div>
       </div>
@@ -573,14 +573,60 @@
         aria-label="病历原文证据预览"
       >
         <div class="wr-evidence-pane__head">
-          <h3 class="wr-evidence-pane__title">
+          <div
+            v-if="hasCaseCoords"
+            class="wr-right-tabs"
+            role="tablist"
+            aria-label="右侧病历核对视图"
+          >
+            <button
+              type="button"
+              role="tab"
+              class="wr-right-tabs__btn"
+              :class="{ 'is-active': rightTab === 'evidence' }"
+              :aria-selected="rightTab === 'evidence'"
+              data-testid="wr-right-tab-evidence"
+              @click="rightTab = 'evidence'"
+            >
+              原文依据
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="wr-right-tabs__btn"
+              :class="{ 'is-active': rightTab === 'timeline' }"
+              :aria-selected="rightTab === 'timeline'"
+              data-testid="wr-right-tab-timeline"
+              @click="rightTab = 'timeline'"
+            >
+              疗程时间轴
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="wr-right-tabs__btn"
+              :class="{ 'is-active': rightTab === 'calendar' }"
+              :aria-selected="rightTab === 'calendar'"
+              data-testid="wr-right-tab-calendar"
+              @click="rightTab = 'calendar'"
+            >
+              近7天日历
+            </button>
+          </div>
+          <h3
+            v-else
+            class="wr-evidence-pane__title"
+          >
             <MqIcon
               name="doc"
               :size="15"
             />
             <span>病历原文依据</span>
           </h3>
-          <div class="wr-evidence-pane__head-right">
+          <div
+            v-if="rightTab === 'evidence'"
+            class="wr-evidence-pane__head-right"
+          >
             <div
               class="wr-fs-seg"
               role="group"
@@ -609,7 +655,20 @@
         </div>
 
         <div
-          v-if="activeCitation"
+          v-if="rightTab !== 'evidence' && hasCaseCoords"
+          class="wr-evidence-pane__body"
+        >
+          <WardRoundTimelineCalendar
+            :visit-id="visitId || ''"
+            :institute-id="instituteId || ''"
+            :patient-id="patientId || ''"
+            :mode="rightTab === 'calendar' ? 'calendar' : 'timeline'"
+            @open="$emit('open', $event)"
+          />
+        </div>
+
+        <div
+          v-else-if="activeCitation"
           class="wr-evidence-pane__body"
           :style="{ '--ev-fs': `${evFontSize}px` }"
         >
@@ -672,7 +731,7 @@
         </div>
 
         <div
-          v-if="allCitations.length > 0"
+          v-if="rightTab === 'evidence' && allCitations.length > 0"
           class="wr-evidence-pane__foot"
         >
           <div
@@ -718,6 +777,7 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
 import MqIcon from '@/components/icons/MqIcon.vue'
+import WardRoundTimelineCalendar from './WardRoundTimelineCalendar.vue'
 import {
   formatWardRoundShortTime,
   formatWardRoundTime,
@@ -736,13 +796,22 @@ const props = withDefaults(
     loading: boolean
     selectedMode?: AiBriefingMode
     readonly?: boolean
+    visitId?: string
+    instituteId?: string
+    patientId?: string
   }>(),
   {
     briefing: undefined,
     selectedMode: 'auto',
     readonly: false,
+    visitId: '',
+    instituteId: '',
+    patientId: '',
   },
 )
+
+const hasCaseCoords = computed(() => Boolean(props.visitId && props.instituteId && props.patientId))
+const rightTab = ref<'evidence' | 'timeline' | 'calendar'>('evidence')
 
 const emit = defineEmits<{
   open: [documentId: string]
@@ -1127,6 +1196,7 @@ function selectProblem(idx: number) {
 }
 
 function selectCitation(cIdx: number, quote = '', problemIdx?: number) {
+  rightTab.value = 'evidence'
   activeCitationIndex.value = cIdx
   activeHighlightQuote.value = quote
   if (problemIdx !== undefined) selectedProblemIdx.value = problemIdx

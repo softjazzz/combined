@@ -26,6 +26,42 @@
     />
 
     <section
+      v-if="incomingSupplements && incomingSupplements.length"
+      class="material-mismatch-banner mq-inset"
+      data-testid="discharge-incoming-handoff-banner"
+    >
+      <div class="material-mismatch-banner__head">
+        <strong>有 {{ incomingSupplements.length }} 条来自查房/MDT 的待跟进与随访提醒</strong>
+        <span class="mq-status mq-status--info">须医生确认后带入，不自动写入正文</span>
+      </div>
+      <ul style="margin: 6px 0 8px; padding-left: 18px; font-size: 12.5px; color: var(--mq-text-secondary);">
+        <li
+          v-for="item in incomingSupplements"
+          :key="item.id"
+        >
+          [{{ item.sourceLabel }}] {{ item.text }}
+        </li>
+      </ul>
+      <div class="material-mismatch-banner__actions">
+        <Button
+          type="primary"
+          size="small"
+          data-testid="discharge-confirm-handoff-btn"
+          @click="confirmIncomingSupplements"
+        >
+          确认带入补充事实
+        </Button>
+        <Button
+          size="small"
+          data-testid="discharge-dismiss-handoff-btn"
+          @click="emit('dismiss-incoming-supplements')"
+        >
+          暂不带入
+        </Button>
+      </div>
+    </section>
+
+    <section
       v-if="draft && restoredMaterialMismatch"
       class="material-mismatch-banner mq-inset"
       data-testid="restored-material-mismatch-banner"
@@ -1759,11 +1795,18 @@ const props = withDefaults(
     autoBootstrap?: boolean
     patientMeta?: PaperPatientMeta | null
     strictAuthoritativeIdentity?: boolean
+    incomingSupplements?: readonly {
+      id: string
+      text: string
+      category: 'pending_intent' | 'doctor_confirmed_fact'
+      sourceLabel: string
+    }[]
   }>(),
   {
     autoBootstrap: false,
     patientMeta: null,
     strictAuthoritativeIdentity: false,
+    incomingSupplements: () => [],
   },
 )
 export interface PanelIdentityStatePayload {
@@ -1776,6 +1819,8 @@ export interface PanelIdentityStatePayload {
 const emit = defineEmits<{
   'open-document': [payload: { documentId: string; documentType?: string }]
   'identity-state': [payload: PanelIdentityStatePayload]
+  'consume-incoming-supplements': []
+  'dismiss-incoming-supplements': []
   'status-change': [
     payload: {
       caseKey: string
@@ -1824,6 +1869,29 @@ const draftQc = ref<DraftQcResult | null>(null)
 const selectedStyleKey = ref('')
 const availableStyles = ref<StyleProfileOption[] | AvailableStylesCatalog>([])
 const confirmedSupplements = ref<ConfirmedSupplementInput[]>([])
+
+function confirmIncomingSupplements() {
+  const incoming = props.incomingSupplements ?? []
+  if (!incoming.length) return
+  const existingTexts = new Set(confirmedSupplements.value.map((s) => s.text.trim()))
+  const additions: ConfirmedSupplementInput[] = []
+  for (const item of incoming) {
+    const clean = item.text.trim()
+    if (!clean || existingTexts.has(clean)) continue
+    existingTexts.add(clean)
+    additions.push({
+      supplement_id: item.id,
+      category: item.category,
+      text: clean,
+      field_key: 'advice',
+      confirmed_at: new Date().toISOString(),
+    })
+  }
+  if (additions.length) {
+    confirmedSupplements.value = [...confirmedSupplements.value, ...additions]
+  }
+  emit('consume-incoming-supplements')
+}
 const diagnosisDiffNotes = ref<Record<string, string>>({})
 
 const modelOptions: { value: DischargeModel | ''; label: string }[] = [

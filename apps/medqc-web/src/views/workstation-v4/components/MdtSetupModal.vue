@@ -30,6 +30,7 @@ const props = defineProps<{
   caseRef: PanoramaCaseRef
   regeneration?: MdtRegeneration
   windowError?: string
+  initialDiscussionPoints?: readonly string[]
 }>()
 const emit = defineEmits<{ 'update:open': [open: boolean]; review: [id: string] }>()
 
@@ -190,7 +191,13 @@ function reset() {
   loading.value = confirmed.value = recheck.value = false
   blockedReason.value = regenerationNotice.value = ''
   departments.value = []
-  questions.value = [{ key: ++questionId, text: '' }]
+  const seeded = (props.initialDiscussionPoints ?? [])
+    .map((text) => text.trim())
+    .filter(Boolean)
+    .slice(0, 5)
+  questions.value = seeded.length
+    ? seeded.map((text) => ({ key: ++questionId, text }))
+    : [{ key: ++questionId, text: '' }]
   length.value = 'standard'
   scene.value = 'internal'
   lastScope = {}
