@@ -66,6 +66,16 @@ ESTIMATED_PAIR_TOKENS = 150
 # 即为记录了本次结果，该配对不再送模型；其余配对照常由模型判断，Python 不据“未逐字出现”判未记录。
 MIN_VERBATIM_CHARS = 12
 _GENERIC_REPORT_CLAUSE = re.compile(r"建议|结合临床|请结合|随诊|随访|复查|必要时|进一步|对照")
+# X09：逐字快捷确认绝不得将既往/院外检查、否定句或待回报表述当作本次已记录，必须送语义核验。
+_VERBATIM_DISQUALIFY_STATEMENT = re.compile(
+    r"既往|院外|外院|他院|入院前|门急诊|门诊|急诊|前次|上次|原片|旧片|"
+    r"未见|未发现|未显示|未提示|无明显|并非|不是|不属于|排除|否认|否定|"
+    r"尚未|未回报|未查看|暂未|待回报|待查"
+)
+_VERBATIM_PLAN_PREFIX = re.compile(r"拟行|计划")
+_VERBATIM_CURRENT_PENDING_COURSE = re.compile(
+    r"本次[^。；;\n]{0,24}(?:尚未|未回报|未出|暂未|未查看|未见报告|待回报)"
+)
 
 
 
@@ -299,7 +309,7 @@ def _targets(projection: ExamLabTextProjection) -> dict[int, tuple[str, tuple[st
     """已确认目标、有报告正文、非 CT 引导操作的检查：报告正文与报告后的候选病程。"""
     targets: dict[int, tuple[str, tuple[str, ...]]] = {}
     for position, event in enumerate(events_for_family(projection, "exam"), start=1):
-        if not event.target_confirmed or event.guidance_only:
+        if not event.target_confirmed or event.guidance_only or "event_binding" in event.conflict_roles:
             continue
         report = "\n".join(dict.fromkeys(t for t in event.result_texts if t))
         from .exam_token_budget import full_evidence_mode
@@ -715,12 +725,33 @@ def _report_clauses(report: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(clauses))
 
 
+def _verbatim_statement_safe(clause: str, course: str) -> bool:
+    """确认逐字命中所在语句不是既往/院外、否定或待回报表述；否则交由模型做语义核验。"""
+    if _VERBATIM_CURRENT_PENDING_COURSE.search(course):
+        return False
+    statements = _quote_statements(clause, course)
+    if not statements:
+        return False
+    for statement in statements:
+        if _VERBATIM_DISQUALIFY_STATEMENT.search(statement):
+            return False
+        norm_stmt = _normalize(statement)
+        idx = norm_stmt.find(clause)
+        if idx > 0 and (
+            re.search(r"(?:无|未|非|否|不)$", norm_stmt[:idx])
+            or _VERBATIM_PLAN_PREFIX.search(norm_stmt[:idx])
+        ):
+            return False
+    return True
+
+
 def _verbatim_confirmed(
     projection: ExamLabTextProjection, targets: Mapping[int, tuple[str, tuple[str, ...]]],
 ) -> set[tuple[int, str]]:
     """病程逐字写入本次报告独有的一句结果：只作正面确认，不据此判未记录。
 
-    同一句也出现在其他检查报告中（如重复检查结论相同）时不确认，交模型判断是哪次检查。
+    同一句也出现在其他检查报告中（如重复检查结论相同）、或所在语句含既往/院外/否定/
+    待回报语境时不确认，交模型语义判断。
     """
     try:
         reports = [_normalize("\n".join(event.result_texts)) for event in _report_catalog(projection)]
@@ -733,6 +764,7 @@ def _verbatim_confirmed(
         for ref in refs:
             course = _course_text(projection, ref)
             if any(clause in _normalize(course)
+                   and _verbatim_statement_safe(clause, course)
                    and _association_issue(projection, position, clause, clause, ref) is None
                    for clause in unique):
                 confirmed.add((position, ref))

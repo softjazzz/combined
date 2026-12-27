@@ -35,6 +35,8 @@ def _extract_included_rule_ids(result: Mapping[str, Any]) -> list[str] | None:
     found = False
     for key in (
         "included_rule_ids",
+        "formal_rule_scope",
+        "formal_evaluation_rule_ids",
         "expected_rule_ids",
         "result_rule_scope",
         "job_rule_ids",
@@ -60,6 +62,33 @@ def _extract_included_rule_ids(result: Mapping[str, Any]) -> list[str] | None:
                 if rid and rid not in seen:
                     seen.add(rid)
                     collected.append(rid)
+    # 排除任务冻结的暂停/仅验收规则（若历史条目实际已执行则不误删，由 scoring_service 兜底）
+    excluded: set[str] = set()
+    for excl_key in (
+        "paused_customer_rule_ids",
+        "gate_only_customer_rule_ids",
+        "acceptance_only_rule_ids",
+    ):
+        raw_excl = result.get(excl_key)
+        if isinstance(raw_excl, (list, tuple, set, frozenset)):
+            for entry in raw_excl:
+                rid = _text(entry).upper()
+                if rid:
+                    excluded.add(rid)
+    if excluded:
+        executed_non_placeholder: set[str] = set()
+        raw_items = result.get("items")
+        if isinstance(raw_items, list):
+            for item in raw_items:
+                if not isinstance(item, Mapping):
+                    continue
+                rid = _text(item.get("rule_id") or item.get("rule_code")).upper()
+                st = _text(item.get("status") or item.get("result_status")).lower()
+                rc = _text(item.get("reason_code")).lower()
+                if rid and not (st == "not_executed" and rc == "policy_definition_pending"):
+                    executed_non_placeholder.add(rid)
+        effective_excluded = excluded - executed_non_placeholder
+        collected = [rid for rid in collected if rid not in effective_excluded]
     return collected or None
 
 

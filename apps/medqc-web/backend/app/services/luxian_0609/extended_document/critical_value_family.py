@@ -401,13 +401,17 @@ async def _resolve_course_and_crisis_records(
     dict[str, tuple[str | None, datetime | None, dict[str, str | None]]],
     dict[str, datetime],
     tuple[tuple[str, CriticalValueDisposition], ...],
+    dict[str, str],
+    dict[str, tuple[str, str, str]],
+    frozenset[str],
     tuple[int, int, int, int, float],
 ]:
-    """显式主键快路径 + 兜底 LLM 语义匹配。
+    """显式主键归属约束 + 全正文 LLM 医学语义核验（A01 / A02）。
 
-    1. 优先用确定性规则处理所有带显式 report_id/test_id 的记录（含多键冲突与专表处置时刻）；
-    2. 仅对尚未被显式主键覆盖且无显式冲突的 PL/PH 危急值事件，收集 24 小时内有效病历文书，
-       交由 LLM 语义匹配并用 Python 校验时间因果与原文逐字命中。
+    1. 显式 report_id/test_id 仅用于确认事件归属与拦截多键冲突；无正文纯结构化时间戳行走结构化路径；
+    2. 凡含正文（record_content 非空且非模板）的危急值专表或病程文书，即使带有显式关联编号与书写时间，
+       也一律走 LLM 医学语义核验（禁止用关联键+书写时间或简单关键词替代医学语义）；
+    3. 模型调用超时、解析失败、Schema 或引文核验失败单事件记录技术异常（S07），绝不伪装成核查完成无记录。
     """
     records: dict[str, tuple[str | None, datetime | None, dict[str, str | None]]] = {}
     written_times: dict[str, datetime] = {}
@@ -426,7 +430,8 @@ async def _resolve_course_and_crisis_records(
     explicitly_bound_keys: set[str] = set()
     explicitly_conflicted_keys: set[str] = set()
     unkeyed_structured_refs: list[str] = []
-    llm_doc_candidates: list[tuple[str, str, datetime, str, str, str | None]] = []
+    llm_doc_candidates: list[tuple[str, str, datetime, str, str, str | None, str | None]] = []
+    pending_keyed_actions: dict[str, tuple[CriticalValueDisposition, ...]] = {}
 
     for source, ref, row in course_rows:
         if not ref:
@@ -466,14 +471,6 @@ async def _resolve_course_and_crisis_records(
         if is_template_or_non_clinical_text(body) and (body or not (first or actual)):
             continue
 
-        # 仅拦截专表明确提供处置时刻、正文却为显式未实施或计划的冲突，不据正文生成时间。
-        # 无论是否传入 llm_client，显式否定/计划/待处置文本均不得凭专表时间戳放行。
-        if structured and body and (first or actual) and _deterministic_execution_state(
-            content=body, has_structured_credential=True,
-        ) == "unperformed":
-            records[ref] = (None, stamp, detail)
-            continue
-
         if identifiers:
             verified = bound in times and any(aliases.get(f"{k}:{v}") == bound for k, v in identifiers.items())
             if not verified:
@@ -491,32 +488,88 @@ async def _resolve_course_and_crisis_records(
             event_times = times.get(bound, set())
             if len(event_times) == 1:
                 reported = next(iter(event_times))
+                structured_actions: list[CriticalValueDisposition] = []
                 if structured:
                     flag = str(row.get("is_first_disposition", "")).strip().lower()
-                    if not first and flag in {"true", "1", "是", "yes"}:
-                        first = actual or stamp
-                    for instant in dict.fromkeys((first, actual)):
+                    eff_first = first
+                    if not eff_first and flag in {"true", "1", "是", "yes"}:
+                        eff_first = actual or stamp
+                    for instant in dict.fromkeys((eff_first, actual)):
                         if instant:
-                            actions.append((ref, CriticalValueDisposition(
-                                event_key=bound, disposition_time=instant,
-                                is_first_disposition=instant == first and flag not in {"false", "0", "否", "no"},
-                            )))
-                            explicitly_bound_keys.add(bound)
-                if stamp is not None and effective_disposition_elapsed_seconds(stamp, reported) is not None:
-                    detail["report_time"] = reported.isoformat(sep=" ")
-                    written_times[bound] = min(written_times.get(bound, stamp), stamp)
-                    explicitly_bound_keys.add(bound)
-                    if not (structured and not body):
-                        records[ref] = (bound, stamp, detail)
-                elif structured and not (first or actual):
-                    actions.append((ref, CriticalValueDisposition(
-                        event_key=bound, disposition_time=stamp,
-                    )))
-                    explicitly_bound_keys.add(bound)
-                elif structured and not body:
+                            structured_actions.append(
+                                CriticalValueDisposition(
+                                    event_key=bound,
+                                    disposition_time=instant,
+                                    is_first_disposition=(
+                                        instant == eff_first
+                                        and flag not in {"false", "0", "否", "no"}
+                                    ),
+                                )
+                            )
+                # 纯无正文结构化专表记录（无临床正文可做语义核验）沿用结构化字段；
+                # 仅在非材料审阅且未提供任何模型客户端的历史离线单测路径下，允许显式键结构化回退（仍拦截显式未处置正文）。
+                legacy_offline_keyed = (
+                    structured
+                    and not reviewing_material("LX0609-06-04-01")
+                    and llm_client is None
+                )
+                if (structured and not body) or (
+                    legacy_offline_keyed
+                    and _deterministic_execution_state(
+                        content=body, has_structured_credential=bool(structured_actions)
+                    ) != "unperformed"
+                ):
+                    for action_item in structured_actions:
+                        actions.append((ref, action_item))
+                        explicitly_bound_keys.add(bound)
+                    if stamp is not None and effective_disposition_elapsed_seconds(stamp, reported) is not None:
+                        detail["report_time"] = reported.isoformat(sep=" ")
+                        written_times[bound] = min(written_times.get(bound, stamp), stamp)
+                        explicitly_bound_keys.add(bound)
+                        if body:
+                            records[ref] = (bound, stamp, detail)
+                    elif not structured_actions:
+                        actions.append((ref, CriticalValueDisposition(
+                            event_key=bound, disposition_time=stamp,
+                        )))
+                        explicitly_bound_keys.add(bound)
                     continue
-                elif structured or is_dedicated_heading:
+
+                # A01 核心：有正文时，显式关联编号与书写时间仅证明事件归属与记录时刻，
+                # 绝不能直接跳过 LLM 医学语义核验即判“已评估/已处置”。
+                valid_stamp = (
+                    stamp is not None
+                    and effective_disposition_elapsed_seconds(stamp, reported) is not None
+                )
+                valid_structured_instant = next(
+                    (
+                        item.disposition_time
+                        for item in structured_actions
+                        if item.disposition_time is not None
+                        and effective_disposition_elapsed_seconds(item.disposition_time, reported) is not None
+                    ),
+                    None,
+                )
+                if not valid_stamp and valid_structured_instant is None:
+                    if structured and structured_actions:
+                        for action_item in structured_actions:
+                            actions.append((ref, action_item))
+                    elif structured:
+                        actions.append((ref, CriticalValueDisposition(
+                            event_key=bound, disposition_time=stamp,
+                        )))
+                    if structured or is_dedicated_heading:
+                        records[ref] = (None, stamp, detail)
+                    continue
+                if structured or is_dedicated_heading:
                     records[ref] = (None, stamp, detail)
+                if structured_actions:
+                    pending_keyed_actions[ref] = tuple(structured_actions)
+                effective_candidate_stamp = stamp if valid_stamp else valid_structured_instant
+                assert effective_candidate_stamp is not None
+                llm_doc_candidates.append(
+                    (source, ref, effective_candidate_stamp, title, raw_text, notice_clock, bound)
+                )
             elif structured or is_dedicated_heading:
                 records[ref] = (None, stamp, detail)
             continue
@@ -538,9 +591,9 @@ async def _resolve_course_and_crisis_records(
 
         # 任何具备唯一有效书写时间且正文非空的病历文书均进入 LLM 候选池（含专篇、普通病程、查房、抢救）
         if stamp is not None and raw_text:
-            llm_doc_candidates.append((source, ref, stamp, title, raw_text, notice_clock))
+            llm_doc_candidates.append((source, ref, stamp, title, raw_text, notice_clock, None))
 
-    # 仅对未由显式主键覆盖且无显式冲突的唯一时间事件触发兜底 LLM 语义匹配
+    # 对所有尚未由纯结构化快路径解决且无显式冲突的唯一时间事件触发 LLM 医学语义核验
     unmatched_events = [
         (ev_key, next(iter(ev_times)), events_by_key[ev_key])
         for ev_key, ev_times in sorted(times.items(), key=lambda kv: (min(kv[1]), kv[0]))
@@ -556,8 +609,25 @@ async def _resolve_course_and_crisis_records(
         llm_chunks, llm_client
     )
 
+    event_technical_errors: dict[str, str] = {}
+    event_technical_diag: dict[str, tuple[str, str, str]] = {}
+    event_unverified_keys: frozenset[str] = (
+        frozenset(ev.event_key for ch in llm_chunks for ev in ch.events)
+        if llm_chunks and llm_client is None and reviewing_material("LX0609-06-04-01")
+        else frozenset()
+    )
+
     matched_doc_refs: set[str] = set()
     for decision in llm_decisions:
+        if decision.status == "technical_error":
+            reason_code = decision.error_reason_code or "model_invalid_output"
+            event_technical_errors[decision.event_key] = reason_code
+            event_technical_diag[decision.event_key] = (
+                reason_code,
+                decision.error_stage or "model_call",
+                decision.validation_code,
+            )
+            continue
         if decision.status == "ambiguous":
             actions.append((
                 "",
@@ -574,9 +644,15 @@ async def _resolve_course_and_crisis_records(
             written_times[decision.event_key] = min(
                 written_times.get(decision.event_key, doc.stamp), doc.stamp
             )
-            if doc.source_key != "crisis_value_record":
-                heading = _COURSE_HEADING.match(doc.raw_body)
-                doc_body = doc.raw_body[heading.end() :].strip() if heading else doc.raw_body
+            heading = _COURSE_HEADING.match(doc.raw_body)
+            doc_body = doc.raw_body[heading.end() :].strip() if heading else doc.raw_body
+            if doc.ref in pending_keyed_actions:
+                if _deterministic_execution_state(
+                    content=doc_body, has_structured_credential=True,
+                ) != "unperformed":
+                    for action_item in pending_keyed_actions[doc.ref]:
+                        actions.append((doc.ref, action_item))
+            elif doc.source_key != "crisis_value_record":
                 body_action = _extract_body_disposition_action(
                     body=doc_body,
                     stamp=doc.stamp,
@@ -625,7 +701,15 @@ async def _resolve_course_and_crisis_records(
             action = replace(action, conflicting_event_keys=keys)
         verified_actions.append((ref, action))
 
-    return records, written_times, tuple(verified_actions), (llm_calls, p_tok, c_tok, t_tok, api_t)
+    return (
+        records,
+        written_times,
+        tuple(verified_actions),
+        event_technical_errors,
+        event_technical_diag,
+        event_unverified_keys,
+        (llm_calls, p_tok, c_tok, t_tok, api_t),
+    )
 
 
 def _critical_value_document_refs(
@@ -791,16 +875,22 @@ async def execute_critical_value_family(
             continue
 
     lab_items = tuple(_critical_value_item_from_row(row) for row in lab_item_rows)
-    records, written_times, disposition_refs, (llm_calls, p_tok, c_tok, t_tok, api_t) = (
-        await _resolve_course_and_crisis_records(
-            course_rows=[
-                *course_crisis_ref_rows,
-                *(("crisis_value_record", ref, row) for ref, row in crisis_ref_rows),
-            ],
-            lab_rows=lab_item_rows,
-            lab_items=lab_items,
-            llm_client=llm_client,
-        )
+    (
+        records,
+        written_times,
+        disposition_refs,
+        event_technical_errors,
+        event_technical_diag,
+        event_unverified_keys,
+        (llm_calls, p_tok, c_tok, t_tok, api_t),
+    ) = await _resolve_course_and_crisis_records(
+        course_rows=[
+            *course_crisis_ref_rows,
+            *(("crisis_value_record", ref, row) for ref, row in crisis_ref_rows),
+        ],
+        lab_rows=lab_item_rows,
+        lab_items=lab_items,
+        llm_client=llm_client,
     )
     required_course_sources = frozenset({"daily_course_record", "senior_course_record"})
     disposition_sources = ("crisis_value_record", "daily_course_record", "senior_course_record")
@@ -834,6 +924,8 @@ async def execute_critical_value_family(
                 evaluation_horizon_datetime=critical_horizon_datetime,
                 evaluation_horizon_error=critical_horizon_error,
                 disposition_scope_complete=disposition_scope_complete,
+                event_technical_errors=event_technical_errors,
+                event_unverified_keys=event_unverified_keys,
             ),
         )
     }
@@ -936,6 +1028,29 @@ async def execute_critical_value_family(
                 },
             )
             error_source_keys = (truncated_key,)
+        if outcome.final_state == "technical_error" and event_technical_diag:
+            from ...qc_workspace.execution_failure import (
+                build_model_failure_diagnostics,
+                record_model_failure_diagnostics,
+            )
+
+            first_reason, first_stage, first_val_code = next(iter(event_technical_diag.values()))
+            record_model_failure_diagnostics(
+                evidence_snapshot.snapshot_hash,
+                rule_id,
+                build_model_failure_diagnostics(
+                    rule_id=rule_id,
+                    execution_stage=first_stage,
+                    error_subtype=first_reason,
+                    model_called=llm_calls > 0,
+                    prompt_tokens=p_tok,
+                    completion_tokens=c_tok,
+                    validation_codes=(first_val_code,) if first_val_code else None,
+                    executor_type="hybrid",
+                    response_truncated=(first_reason == "model_output_truncated"),
+                    evidence_verified=False if first_val_code == "evidence_grounding_failed" else None,
+                ),
+            )
         facts = outcome.display_facts
         written_refs = ()
         if records and outcome.reason_code == "required_document_missing":

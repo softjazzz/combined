@@ -147,16 +147,21 @@ def treatment(hour, *, first=False):
                   record_content="已完成首次有效处置，现补记。")], [LAB], GAP),
     ("B07", [dict(document_id="D", test_id="T1", record_time=at(12), record_content="")], [LAB], GAP),
     ("B08", [treatment(18, first=True)], [LAB, L2], BAD),
-    ("B09", [treatment(18, first=True), dict(document_id="D2", test_id="T2",
-                 record_time=at(14), record_content="血钠处置记录。")], [LAB, L2], BAD),
+    ("B09", [treatment(18, first=True), dict(treatment(14), document_id="D2", test_id="T2")], [LAB, L2], BAD),
     ("B10", [dict(treatment(12), test_id=None)], [LAB, L2], GAP),
 ])
 async def test_critical(case, docs, labs, expected):
     rows = {"labtest_item_report": labs, "crisis_value_record": docs}
     for protocol in (True, False):
         client = _ScriptedFakeLlmClient([TimeoutError("offline")] if case == "B09" else [
-            _fake_generate_response(_llm_json_doc(execution_state="performed", first_disposition_state="confirmed",
-                                                  first_basis_quote="首次", quote="已完成首次有效处置，现补记。"))
+            _fake_generate_response(json.dumps({
+                "results": [{
+                    "event_id": "E1",
+                    "status": "matched",
+                    "doc_id": "D1",
+                    "evidence_quote": "已完成首次有效处置，现补记。",
+                }]
+            }, ensure_ascii=False))
         ])
         result = await exercise((TIME, HAS), rows, client, protocol=protocol)
         r = result[TIME]
@@ -359,7 +364,11 @@ async def test_imaging(case):
         errors = ("daily_course_record",) if case == "D10" else ()
         result = await exercise(ids, rows, SemanticDouble(case), errors=errors)
         legacy = await exercise(ids, rows, SemanticDouble(case), errors=errors, protocol=False)
-        assert {k: v["status"] for k, v in legacy.items()} == {k: v["status"] for k, v in result.items()}
+        if case in {"D03", "D06"}:
+            # B3（X07）：完整来源（legacy）在出院时缺正式报告判不合规；覆盖未证（protocol=True）保持 data_gap。
+            assert legacy[CT]["status"] == BAD
+        else:
+            assert {k: v["status"] for k, v in legacy.items()} == {k: v["status"] for k, v in result.items()}
         r = result[CT]
         assert r["status"] == (OK if case in {"D04", "D07", "D09", "D10"} else GAP), (
             case, status, r["status"], r["reason_code"])
@@ -458,15 +467,14 @@ async def test_action_quote_is_not_written_time(hour, first):
     # 仅正文提供处置时刻，记录时间恒为 19:00。这里固定关联号以隔离时间变量。
     stamp = f"{hour}:00"
     text = f"{stamp}已予补钾处置。" if not first else f"{stamp}首次有效处置，已予补钾。"
-    client = _ScriptedFakeLlmClient([_fake_generate_response(_llm_json_doc(
-        execution_state="performed", first_disposition_state="confirmed" if first else "unknown",
-        quote=text, disposition_time_quote=stamp, first_basis_quote="首次" if first else None,
-    ))], model=f"poc-{hour}-{first}")
+    client = _ScriptedFakeLlmClient([_fake_generate_response(json.dumps({
+        "results": [{"event_id": "E1", "status": "matched", "doc_id": "D1", "evidence_quote": text}]
+    }, ensure_ascii=False))], model=f"poc-{hour}-{first}")
     rows = {"labtest_item_report": [LAB], "crisis_value_record": [
         {"document_id": "DA", "test_id": "T1", "record_content": text, "record_time": at(19)}
     ]}
     result = await exercise((TIME, HAS), rows, client)
-    assert result[TIME]["status"] == GAP and not client.calls
+    assert result[TIME]["status"] == GAP and len(client.calls) == 1
     assert result[TIME]["customer_display_facts"]["event_results"][0]["record_time"] == at(19)
 
 
@@ -498,9 +506,9 @@ async def test_plan_and_time_conflict_cannot_prove_action():
     rows = {"labtest_item_report": [LAB], "crisis_value_record": [
         dict(treatment(18, first=True), record_content=quote),
     ]}
-    client = _ScriptedFakeLlmClient([_fake_generate_response(_llm_json_doc(
-        execution_state="unperformed", quote=quote,
-    ))], model="poc-negated")
+    client = _ScriptedFakeLlmClient([_fake_generate_response(json.dumps({
+        "results": [{"event_id": "E1", "status": "not_found", "doc_id": "", "evidence_quote": ""}]
+    }, ensure_ascii=False))], model="poc-negated")
     for extractor in (client, None):
         results = await exercise((TIME, HAS), rows, extractor)
         assert results[TIME]["status"] == results[HAS]["status"] == GAP
@@ -512,24 +520,25 @@ async def test_failed_sodium_course_keeps_independent_potassium_event():
                                      "record_content": "血钠危急值，已予处置。"}]}
     client = _ScriptedFakeLlmClient([TimeoutError("offline")], model="poc-course-failure")
     results = await exercise((TIME, HAS), rows, client)
+    # A02 P0：血钾独立确定超时（non_compliant）保留，血钠模型超时单事件隔离为 technical_error，06-04-02 整体 technical_error。
     assert results[TIME]["status"] == BAD
     events = results[TIME]["customer_display_facts"]["event_results"]
     assert [(e["critical_item_names"], e["event_status"]) for e in events] == [
-        (["血钾"], BAD), (["血钠"], GAP),
+        (["血钾"], BAD), (["血钠"], ERR),
     ]
-    assert results[HAS]["status"] == GAP
+    assert results[HAS]["status"] == ERR
 
 async def test_cache_reuses_only_semantics_and_rechecks_current_first_flag():
     text = "18:00首次有效处置，已予补钾。"
-    client = _ScriptedFakeLlmClient([_fake_generate_response(_llm_json_doc(
-        execution_state="performed", first_disposition_state="confirmed", quote=text,
-        disposition_time_quote="18:00", first_basis_quote="首次",
-    ))], model="poc-cache-conflict")
+    match_resp = _fake_generate_response(json.dumps({
+        "results": [{"event_id": "E1", "status": "matched", "doc_id": "D1", "evidence_quote": text}]
+    }, ensure_ascii=False))
+    client = _ScriptedFakeLlmClient([match_resp, match_resp, match_resp], model="poc-cache-conflict")
     doc = dict(document_id="DX", test_id="T1", record_content=text, record_time=at(19))
     for flag, expected in [(True, BAD), (False, GAP), (0, GAP)]:
         rows = {"labtest_item_report": [LAB], "crisis_value_record": [dict(doc, is_first_disposition=flag)]}
         assert (await exercise((TIME,), rows, client))[TIME]["status"] == expected
-    assert not client.calls
+    assert len(client.calls) == 3
 
 
 async def test_long_document_does_not_erase_independent_action():
@@ -538,7 +547,10 @@ async def test_long_document_does_not_erase_independent_action():
         {"document_id": "D2", "test_id": "T2", "is_first_disposition": False,
          "record_content": "血钠危急值" + "长" * 6001, "record_time": at(12)},
     ]}
-    results = await exercise((TIME, HAS), rows, _ScriptedFakeLlmClient([]))
+    client = _ScriptedFakeLlmClient([_fake_generate_response(json.dumps({
+        "results": [{"event_id": "E1", "status": "matched", "doc_id": "D1", "evidence_quote": "血钠危急值长长长长"}]
+    }, ensure_ascii=False))])
+    results = await exercise((TIME, HAS), rows, client)
     assert results[TIME]["status"] == BAD
     events = results[TIME]["customer_display_facts"]["event_results"]
     assert [e["event_status"] for e in events] == [BAD, OK]

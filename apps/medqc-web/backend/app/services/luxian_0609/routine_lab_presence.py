@@ -289,19 +289,39 @@ def _item_matches_canonical(panel: str, code: str, row: Mapping[str, Any]) -> bo
 
 
 def _resolve_row_canonical_code(panel: str, row: Mapping[str, Any], *, allow_alias_code_lookup: bool = False) -> str:
-    """优先使用标准 AAxxx 编码；非标准编码仅在同组名称/缩写唯一命中规范别名时映射。"""
+    """优先使用标准 AAxxx 编码；非标准编码仅在同组名称/缩写唯一命中规范别名时映射。
+
+    L04：属于另一常规组合的标准编码（如尿常规 AA081 相对血常规、血常规 AA001 相对尿常规）
+    或项目名已明确命中另一组合专属别名时，绝不得借白细胞/WBC 等共享缩写跨面板误配。
+    """
     required = BLOOD_ITEMS if panel == "blood" else URINE_ITEMS
+    other_required = URINE_ITEMS if panel == "blood" else BLOOD_ITEMS
     raw_code = _text(row.get("item_code"))
     if raw_code in required:
         return raw_code
+    if raw_code in other_required:
+        return ""
     if not allow_alias_code_lookup:
         return ""
     aliases_map = _BLOOD_ITEM_ALIASES if panel == "blood" else _URINE_ITEM_ALIASES
+    other_aliases_map = _URINE_ITEM_ALIASES if panel == "blood" else _BLOOD_ITEM_ALIASES
+    other_all_aliases = {
+        _normalized_alias_key(a)
+        for aliases in other_aliases_map.values()
+        for a in aliases
+    }
+    target_all_aliases = {
+        _normalized_alias_key(a)
+        for aliases in aliases_map.values()
+        for a in aliases
+    }
     candidates: set[str] = set()
     for field in ("item_name", "lab_item_name", "item_abbreviation"):
         key = _normalized_alias_key(row.get(field))
         if not key:
             continue
+        if field in ("item_name", "lab_item_name") and key in other_all_aliases and key not in target_all_aliases:
+            return ""
         hits = {
             code for code, aliases in aliases_map.items()
             if key in {_normalized_alias_key(a) for a in aliases}
@@ -310,6 +330,39 @@ def _resolve_row_canonical_code(panel: str, row: Mapping[str, Any], *, allow_ali
             candidates.update(hits)
             break
     return next(iter(candidates)) if len(candidates) == 1 else ""
+
+
+_SHARED_WBC_CODE_BY_PANEL = {"blood": "AA001", "urine": "AA081"}
+
+
+def _report_group_is_other_panel(
+    panel: str,
+    main_rows: Sequence[tuple[str, Mapping[str, Any]]],
+    report_rows: Sequence[tuple[str, Mapping[str, Any]]],
+) -> bool:
+    """L04：识别整个检验组合明显属于另一常规面板（血 vs 尿），避免白细胞/WBC 别名误判为本项残缺。"""
+    other_panel = "urine" if panel == "blood" else "blood"
+    other_required = URINE_ITEMS if panel == "blood" else BLOOD_ITEMS
+    for _, row in (*main_rows, *report_rows):
+        specimen = _text(row.get("specimen"))
+        if not specimen:
+            continue
+        if panel == "blood" and "尿" in specimen and "血" not in specimen:
+            return True
+        if panel == "urine" and "血" in specimen and "尿" not in specimen and "隐血" not in specimen and "潜血" not in specimen:
+            return True
+    other_exclusive_hits: set[str] = set()
+    target_exclusive_hits: set[str] = set()
+    shared_target_code = _SHARED_WBC_CODE_BY_PANEL[panel]
+    shared_other_code = _SHARED_WBC_CODE_BY_PANEL[other_panel]
+    for _, row in report_rows:
+        t_code = _resolve_row_canonical_code(panel, row, allow_alias_code_lookup=True)
+        if t_code and t_code != shared_target_code:
+            target_exclusive_hits.add(t_code)
+        o_code = _resolve_row_canonical_code(other_panel, row, allow_alias_code_lookup=True)
+        if o_code and o_code != shared_other_code and o_code in other_required:
+            other_exclusive_hits.add(o_code)
+    return bool(other_exclusive_hits) and not target_exclusive_hits
 
 
 def _master_row_is_explicitly_non_target(row: Mapping[str, Any], panel: str) -> bool:
@@ -425,19 +478,29 @@ def _pending(row: Mapping[str, Any], *, transcription: bool = False) -> bool:
 
 
 def _extract_relevant_excerpt(body: str, panel: str) -> tuple[str, bool]:
-    """提取包含目标常规或其等价检验信号的脱敏上下文片段；超限时显式返回 truncated=True，绝不静默截断。"""
+    """提取包含目标常规或其等价检验信号的脱敏上下文片段；超限时显式返回 truncated=True，绝不静默截断。
+
+    L07：先整篇脱敏；全文未超限时直接完整送入，超限时保留命中段及相邻上下文（含分行日期/门诊来源头行）。
+    """
+    full_redacted = redact_luxian_0609_patient_privacy(body)
+    if len(full_redacted) <= _MAX_EXCERPT_CHARS:
+        return full_redacted, False
     signal = _BLOOD_SIGNAL if panel == "blood" else _URINE_SIGNAL
-    paragraphs = [p.strip() for p in re.split(r"[\r\n]+", body) if p.strip()]
-    selected = [p for p in paragraphs if signal.search(p)]
-    joined = "\n".join(selected) if selected else body
-    redacted = redact_luxian_0609_patient_privacy(joined)
-    if len(redacted) <= _MAX_EXCERPT_CHARS:
-        return redacted, False
-    match = signal.search(redacted)
+    paragraphs = [p.strip() for p in re.split(r"[\r\n]+", full_redacted) if p.strip()]
+    keep_indices: set[int] = set()
+    for idx, paragraph in enumerate(paragraphs):
+        if signal.search(paragraph):
+            for neighbor in range(max(0, idx - 2), min(len(paragraphs), idx + 2)):
+                keep_indices.add(neighbor)
+    selected = [paragraphs[idx] for idx in sorted(keep_indices)]
+    joined = "\n".join(selected) if selected else full_redacted
+    if len(joined) <= _MAX_EXCERPT_CHARS:
+        return joined, False
+    match = signal.search(joined)
     if match is None:
-        return redacted[:_MAX_EXCERPT_CHARS], True
+        return joined[:_MAX_EXCERPT_CHARS], True
     start = max(0, match.start() - 400)
-    return redacted[start : start + _MAX_EXCERPT_CHARS], True
+    return joined[start : start + _MAX_EXCERPT_CHARS], True
 
 
 def _doc_contains_calendar_date(body: str, expected: date) -> bool:
@@ -887,6 +950,8 @@ def evaluate_routine_lab_presence(
                 unresolved = True
             continue
         master_non_target = all(_master_row_is_explicitly_non_target(row, panel) for _, row in main_rows)
+        if not master_non_target and _report_group_is_other_panel(panel, main_rows, report_rows):
+            continue
         resolved_pairs = [
             (ref, row, _resolve_row_canonical_code(panel, row, allow_alias_code_lookup=not master_non_target))
             for ref, row in report_rows

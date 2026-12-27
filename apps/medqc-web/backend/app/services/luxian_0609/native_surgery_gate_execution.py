@@ -13,7 +13,7 @@ from .model_io import (
     response_json_payload as _parse_response_payload,
 )
 from .llm_prompt_privacy import luxian_0609_llm_call_failure_reason
-from ..material_review import material_review_active
+from ..material_review import cdm_source_coverage_verified, material_review_active
 from ..llm_token_budget import budget_guarded_executor
 
 from dataclasses import dataclass
@@ -907,9 +907,20 @@ def _labeled_anesthesia_surgery_time(
 def _confirmed_anesthesia_surgery_times(
     row: Mapping[str, Any],
 ) -> tuple[datetime | None, datetime | None, str]:
-    """从麻醉记录提取明确标注的手术起止时间；仅在存在取消/未实施/排班计划冲突时拦截，不再依赖9短语白名单。"""
-    begin = _labeled_anesthesia_surgery_time(row, label="手术开始时间")
-    end = _labeled_anesthesia_surgery_time(row, label="手术结束时间")
+    """从麻醉记录提取明确标注的手术起止时间；正文未带时区时回退到同记录严格结构化起止字段，
+    仅在存在取消/未实施/排班计划冲突或双钟矛盾时拦截。"""
+    labeled_begin = _labeled_anesthesia_surgery_time(row, label="手术开始时间")
+    labeled_end = _labeled_anesthesia_surgery_time(row, label="手术结束时间")
+    struct_begin = _authoritative_surgery_begin_time(row)
+    struct_end, struct_end_issue = _timeliness_surgery_end("anesthesia_record", row)
+    if struct_end_issue == "authoritative_time_conflict":
+        return labeled_begin or struct_begin, labeled_end or struct_end, "authoritative_time_conflict"
+    if labeled_begin is not None and struct_begin is not None and labeled_begin != struct_begin:
+        return labeled_begin, labeled_end or struct_end, "authoritative_time_conflict"
+    if labeled_end is not None and struct_end is not None and labeled_end != struct_end:
+        return labeled_begin or struct_begin, labeled_end, "authoritative_time_conflict"
+    begin = labeled_begin if labeled_begin is not None else struct_begin
+    end = labeled_end if labeled_end is not None else struct_end
     if begin is None or end is None:
         return begin, end, "authoritative_time_missing"
     if end < begin:
@@ -1027,8 +1038,16 @@ def _typed_003_decision(
     except EvidenceMaterialUnavailable:
         return decision("technical_error", "snapshot_mismatch")
 
-    # 新任务按正式手术记录核对结束、记录时间，不借麻醉正文猜测另一台手术。
+    # 新任务按正式手术记录核对结束、记录时间，不借麻醉正文猜测另一台手术；
+    # 但当手术记录来源已具备完整覆盖证明且正式麻醉单已明确记载手术起止时间时，允许按完整空源核查缺件。
     verified_non_surgical = False
+    surgery_coverage_proven = cdm_source_coverage_verified(materials, "surgery_record")
+    anesthesia_obs = observations["anesthesia_record"]
+    anesthesia_can_check_missing = (
+        surgery_coverage_proven
+        and anesthesia_obs.query_state.value == "available"
+        and anesthesia_obs.completeness.value != "truncated"
+    )
     if observed and not surgery_rows:
         from .perioperative_trigger_absence import (
             assess_perioperative_trigger_candidates,
@@ -1037,13 +1056,27 @@ def _typed_003_decision(
         if not is_verified_non_surgical_visit(snapshot, materials):
             if assess_perioperative_trigger_candidates(snapshot=snapshot).has_truncated_narrative:
                 return decision("data_gap", "source_truncated")
-            return decision("data_gap", "source_empty")
-        verified_non_surgical = True
-        observed = False
+            if not anesthesia_can_check_missing:
+                return decision("data_gap", "source_empty")
+        else:
+            verified_non_surgical = True
+            observed = False
     if observed:
-        # 仅在唯一文书缺结束时点时，才尝试同台麻醉记录的结构化手术起止时间。
-        need_end = len(surgery_rows) == 1 and _timeliness_surgery_end("surgery_record", surgery_rows[0]) == (None, "")
-        support_keys = ("anesthesia_record",) if need_end else ()
+        if not surgery_rows and anesthesia_can_check_missing:
+            support_keys = ("anesthesia_record", "evaluation_context.horizon")
+        else:
+            # H01：即使首台手术记录时间完整，仍需读取可用麻醉记录以核对是否存在另一台未写手术记录的已实施手术。
+            need_end = len(surgery_rows) == 1 and _timeliness_surgery_end("surgery_record", surgery_rows[0]) == (None, "")
+            has_usable_anesthesia = (
+                anesthesia_obs.query_state.value == "available"
+                and anesthesia_obs.completeness.value != "truncated"
+            )
+            if need_end:
+                support_keys = ("anesthesia_record", "evaluation_context.horizon")
+            elif has_usable_anesthesia:
+                support_keys = ("anesthesia_record", "evaluation_context.horizon")
+            else:
+                support_keys = ()
     else:
         support_keys = source_keys[1:]
     support_rows: dict[str, tuple[Mapping[str, Any], ...]] = {}
@@ -1429,13 +1462,15 @@ def _typed_003_decision(
     if observed_issue:
         return decision("data_gap", observed_issue)
     if intervals and (not incomplete_performed_row or fallback_resolved):
-        # 麻醉原文须通过既有实施协议；同一开始时刻只算一个已确认事件。
+        # H01：麻醉原文须通过既有实施协议；同一开始时刻只算一个已确认事件。
+        # 新旧模式均核对是否存在另一台已实施手术未被手术记录覆盖，防止首台合规即放行漏检。
         confirmed_events: dict[datetime, datetime] = {}
-        historical_anesthesia_rows = () if observed else anesthesia_rows
-        for row in historical_anesthesia_rows:
+        confirmed_anesthesia_rows: dict[datetime, list[Mapping[str, Any]]] = {}
+        for row in anesthesia_rows:
             begin, end, issue = _confirmed_anesthesia_surgery_times(row)
             if not issue and begin is not None and end is not None:
                 confirmed_events[begin] = max(end, confirmed_events.get(begin, end))
+                confirmed_anesthesia_rows.setdefault(begin, []).append(row)
         if confirmed_events:
             record_groups: dict[datetime | None, list[datetime]] = {}
             begins_by_document: dict[str, datetime] = {}
@@ -1477,7 +1512,69 @@ def _typed_003_decision(
                         return True
                 return False
 
-            if not all(assign(event_begin, set()) for event_begin in confirmed_events):
+            uncovered_begins = [
+                event_begin
+                for event_begin in sorted(confirmed_events)
+                if not assign(event_begin, set())
+            ]
+            if uncovered_begins:
+                # 仅当手术记录来源已证完整且未覆盖手术已满 24 小时才判缺失违规，否则保守留作资料不足。
+                horizon_observation = observations["evaluation_context.horizon"]
+                horizon_rows = support_rows.get("evaluation_context.horizon", ())
+                if (
+                    surgery_coverage_proven
+                    and horizon_observation.query_state.value == "available"
+                    and len(horizon_rows) == 1
+                ):
+                    try:
+                        horizon_date = datetime.fromisoformat(str(horizon_rows[0]["horizon_date"])).date()
+                        raw_time = horizon_rows[0].get("horizon_datetime")
+                        horizon_time = datetime.fromisoformat(str(raw_time)) if raw_time is not None else None
+                    except (KeyError, TypeError, ValueError):
+                        horizon_date, horizon_time = None, None
+                    if horizon_date is not None and (horizon_time is None or horizon_time.tzinfo is None):
+                        mature_uncovered: list[tuple[datetime, datetime]] = []
+                        immature_uncovered = False
+                        for event_begin in uncovered_begins:
+                            event_end = confirmed_events[event_begin]
+                            if horizon_time is not None:
+                                if horizon_time.date() != horizon_date or horizon_time < event_end:
+                                    return decision("data_gap", "authoritative_time_conflict")
+                                if horizon_time - event_end >= timedelta(hours=24):
+                                    mature_uncovered.append((event_begin, event_end))
+                                else:
+                                    immature_uncovered = True
+                            else:
+                                if horizon_date < event_end.date():
+                                    return decision("data_gap", "authoritative_time_conflict")
+                                if horizon_date > (event_end + timedelta(hours=24)).date():
+                                    mature_uncovered.append((event_begin, event_end))
+                                else:
+                                    immature_uncovered = True
+                        if mature_uncovered:
+                            miss_begin, miss_end = mature_uncovered[0]
+                            miss_refs = tuple(
+                                ref
+                                for row in confirmed_anesthesia_rows.get(miss_begin, ())
+                                if (ref := _material_document_ref_for_row(
+                                    materials=materials,
+                                    snapshot=snapshot,
+                                    source_key="anesthesia_record",
+                                    selected_row=row,
+                                ))
+                            )
+                            return decision(
+                                "non_compliant",
+                                "required_document_missing",
+                                _surgery_record_missing_facts(end=miss_end, begin=miss_begin),
+                                selected_document_refs=miss_refs,
+                                source_refs=tuple(
+                                    observations[key].snapshot_ref.removeprefix("sha256:")
+                                    for key in ("surgery_record", "anesthesia_record")
+                                ),
+                            )
+                        if immature_uncovered:
+                            return decision("data_gap", "evaluation_window_not_mature")
                 return decision("data_gap", "association_failed")
         (
             interval,

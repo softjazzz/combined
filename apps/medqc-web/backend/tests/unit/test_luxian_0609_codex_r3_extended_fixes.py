@@ -101,7 +101,12 @@ def test_codex_r3_1a_colon_adjacent_lab_value_matches_while_clock_times_excluded
         chunks[0],
         {"results": [{"event_id": "E1", "status": "matched", "doc_id": "D1", "evidence_quote": quote}]},
     )
-    assert len(decisions) == expected_count
+    matched = [d for d in decisions if d.status == "matched"]
+    assert len(matched) == expected_count
+    if expected_count == 0:
+        assert len(decisions) == 1
+        assert decisions[0].status == "technical_error"
+        assert decisions[0].validation_code == "evidence_grounding_failed"
 
 
 @pytest.mark.asyncio

@@ -372,7 +372,7 @@ async def test_pr187_real_db_a13_a14_c01_c09_dual_role_end_to_end(
         )
         item_a13_ct_ok = {**can_ct_ok[0], **ref_a13.as_dict(), "record_id": ref_a13.visit_id}
 
-        # 3. C01/C03 零确定问题（仅含待核 data_gap：计划未实施），为同任务第 3 份完整病例
+        # 3. C01/C03 零确定问题（仅含待核 data_gap：超过6小时书写且未确认首次处置时刻），为同任务第 3 份完整病例
         ref_gap = CaseRef("INST-E2E", "PAT-GAP", "VIS-GAP")
         item_gap_060401 = await _run_real_060401_case(
             ref_gap,
@@ -381,7 +381,7 @@ async def test_pr187_real_db_a13_a14_c01_c09_dual_role_end_to_end(
                     {"document_id": "L5", "report_id": "R5", "test_id": "T5", "item_name": "血钾", "abnormal_indicator": "PL", "report_time": "2026-06-01 10:00:00"},
                 ],
                 "crisis_value_record": [
-                    {"document_id": "C5", "report_id": "R5", "test_id": "T5", "record_time": "2026-06-01 18:00:00", "record_content": "首次处置尚未实施，计划复查。"},
+                    {"document_id": "C5", "report_id": "R5", "test_id": "T5", "record_time": "2026-06-01 18:00:00", "record_content": "首次处置时间不详，已予补钾处理。"},
                 ],
             },
         )

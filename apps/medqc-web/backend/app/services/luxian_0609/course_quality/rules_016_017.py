@@ -429,9 +429,9 @@ def _copy_similarity_band(value: float) -> str:
 
 
 def _copy_fast_signature(normalized_content: str) -> frozenset[str]:
-    """生成轻量字符指纹；只用于候选排序，不参与最终质控结论。"""
+    """生成轻量字符指纹；基于完整规范正文，与最终 SequenceMatcher 保持一致，避免模板句被粗筛清空。"""
 
-    material = _material_for_copy_coverage(normalized_content)
+    material = normalized_content
     if len(material) <= _COPY_FAST_SHINGLE_CHARS:
         return frozenset({material}) if material else frozenset()
     return frozenset(
@@ -580,8 +580,12 @@ def _assess_copy(
             if ordered[left_index][0] >= ordered[right_index][0] and not same_clock_distinct_senior:
                 continue
             screened_pair_count += 1
-            fast_score = _copy_fast_similarity(
-                signatures[left_index], signatures[right_index]
+            fast_score = (
+                1.0
+                if ordered[left_index][2] == ordered[right_index][2]
+                else _copy_fast_similarity(
+                    signatures[left_index], signatures[right_index]
+                )
             )
             candidate = (
                 fast_score,
@@ -862,9 +866,7 @@ async def _assess_copy_with_special_form_llm(
         normalized = _normalized_for_similarity(content)
         if len(normalized) < _MIN_COMPARABLE_CHARS:
             continue
-        record_time = _authoritative_course_time(
-            authoritative_document_time_value(row)
-        )
+        record_time = _copy_course_time(row, content)
         if record_time is None:
             continue
         document_id = _clean(row.get("document_id"))

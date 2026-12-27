@@ -880,7 +880,10 @@ async def test_automatic_disposition_requires_independent_grounded_evidence(
         selected_rule_ids=(record.RULE_ID,), institute_id="I", patient_id="P", visit_id="V",
         source_schema=None, created_at="2026-07-20T17:00:00+08:00",
         row_reader=lambda **kwargs: SnapshotSourceRows.create(
-            source_key=kwargs["source_key"], rows=rows, truncated=False, limit_rows=48,
+            source_key=kwargs["source_key"],
+            rows=rows if kwargs["source_key"] == source_key else [],
+            truncated=False,
+            limit_rows=48,
         ),
     )
     snapshot = {} if observed_only else {"automatic_material": {"sources": {source_key: scope}}}
@@ -2309,7 +2312,7 @@ async def test_submitted_sample_consultation_end_to_end_binding_and_guard(
         created_at="2026-08-25T10:00:00+08:00",
         row_reader=lambda **kwargs: SnapshotSourceRows.create(
             source_key=kwargs["source_key"],
-            rows=rows,
+            rows=rows if kwargs["source_key"] == "consultation_record" else [],
             truncated=False,
             limit_rows=48,
         ),
@@ -2708,7 +2711,7 @@ async def test_030105_near_discharge_within_24h_allows_ama_discharge_exemption()
     assert outcome.status == "compliant"
     assert outcome.followup_fact_refs == ("followup-discharge_record-1",)
 
-    # 负例：72h 后出院不满足 24h 门控，裸写“遵嘱”不调用后续病程（保持 2 次调用且违规）
+    # 负例：72h 后出院不满足 24h 门控，即使后续病程模型返回 discharged_before_followup 仍由 24h 硬门控拦截保持违规
     far_followups = (
         {
             "ref": "followup-discharge_record-1",
@@ -2720,6 +2723,24 @@ async def test_030105_near_discharge_within_24h_allows_ama_discharge_exemption()
     far_client = Client(
         opinions("动态复查感染指标。", "遵嘱。"),
         response(examinations=[item("动态复查感染指标。", "遵嘱。", "generic")]),
+        {
+            "content": json.dumps(
+                {
+                    "schema_version": record.FOLLOWUP_REFUSAL_SCHEMA_VERSION,
+                    "items": [
+                        {
+                            "ref": "consultation_record-1",
+                            "action_index": 1,
+                            "resolution": "discharged_before_followup",
+                            "consultation_comm_quote": "",
+                            "followup_ref": "followup-discharge_record-1",
+                            "refusal_quote": "家属要求放弃继续住院治疗并签字自动出院。",
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            )
+        },
     )
     far_outcome = await record.check_disposition_record(
         documents=docs,
@@ -2727,4 +2748,4 @@ async def test_030105_near_discharge_within_24h_allows_ama_discharge_exemption()
         llm_client=far_client,
     )
     assert far_outcome.status == "non_compliant"
-    assert far_outcome.llm_call_count == 2
+    assert far_outcome.llm_call_count == 3

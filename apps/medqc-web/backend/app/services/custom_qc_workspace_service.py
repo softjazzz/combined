@@ -119,6 +119,7 @@ from .qc_workspace.partial_record_read import (
     MATERIAL_PREPARATION_FAILURE_STAGES,
     read_saved_partial_record_row,
     SavedPartialRecordBatch,
+    saved_record_formal_rule_scope,
     saved_record_rule_scope,
 )
 from .qc_workspace.record_repository import RecordRepository, WorkspaceListResult
@@ -4957,7 +4958,12 @@ class CustomQCWorkspaceService:
                 if saved_partial_attempt:
                     continue
                 scope = []  # 无冻结范围的旧 Envelope 保留原合同兼容读取。
+            try:
+                formal_scope = saved_record_formal_rule_scope(filters, case_ref)
+            except (ValueError, TypeError):
+                formal_scope = []
             candidate["result_rule_scope"] = scope
+            candidate["formal_rule_scope"] = formal_scope
             candidate["saved_partial_attempt"] = saved_partial_attempt
             if saved_partial_attempt:
                 candidate["saved_filters_json"] = row["filters_json"]
@@ -5151,6 +5157,11 @@ class CustomQCWorkspaceService:
         missing_rule_ids = [
             rule_id for rule_id in resolved_expected_rule_ids if rule_id not in set(valid_rule_ids)
         ]
+        formal_scope = [
+            rule_id
+            for rule_id in (selected_job.get("formal_rule_scope") or [])
+            if rule_id not in LUXIAN_0609_CUSTOMER_EXCLUDED_RULE_IDS
+        ]
         return {
             "schema_version": "lx0609-single-record-result-v1",
             "state": "ready",
@@ -5162,6 +5173,11 @@ class CustomQCWorkspaceService:
             "rule_set_key": normalized_rule_set_key,
             "rule_set_version": normalized_rule_set_version,
             "result_scope": selected_job.get("result_scope_kind", "unknown"),
+            **(
+                {"formal_rule_scope": formal_scope, "included_rule_ids": formal_scope}
+                if formal_scope
+                else {}
+            ),
             **saved_record_counts(
                 items, scope=selected_job.get("result_rule_scope") or (),
                 filters=selected_job.get("filters") or {},
@@ -5803,6 +5819,10 @@ class CustomQCWorkspaceService:
                         candidate["result_rule_scope"] = saved_record_rule_scope(filters, CaseRef(*identity))
                     except (ValueError, TypeError):
                         candidate["result_rule_scope"] = []
+                    try:
+                        candidate["formal_rule_scope"] = saved_record_formal_rule_scope(filters, CaseRef(*identity))
+                    except (ValueError, TypeError):
+                        candidate["formal_rule_scope"] = []
                     candidate["result_scope_kind"] = (
                         "targeted" if filters.get("selected_rule_ids") or filters.get("record_rule_map")
                         else "full" if "selected_rule_ids" in filters else "unknown"
@@ -5837,6 +5857,13 @@ class CustomQCWorkspaceService:
                             )
                         except (ValueError, TypeError):
                             continue
+                        try:
+                            candidate["formal_rule_scope"] = saved_record_formal_rule_scope(
+                                filters,
+                                CaseRef(*identity),
+                            )
+                        except (ValueError, TypeError):
+                            candidate["formal_rule_scope"] = []
                         candidate["result_scope_kind"] = (
                             "targeted"
                             if filters.get("selected_rule_ids") or filters.get("record_rule_map")
@@ -5866,6 +5893,13 @@ class CustomQCWorkspaceService:
                             )
                         except (ValueError, TypeError):
                             continue
+                        try:
+                            candidate["formal_rule_scope"] = saved_record_formal_rule_scope(
+                                filters,
+                                CaseRef(*identity),
+                            )
+                        except (ValueError, TypeError):
+                            candidate["formal_rule_scope"] = []
                         candidate["result_scope_kind"] = (
                             "targeted"
                             if filters.get("selected_rule_ids") or filters.get("record_rule_map")
@@ -6048,6 +6082,14 @@ class CustomQCWorkspaceService:
                             "data_origin": "saved_partial_task",
                             "job_id": selected_job_id,
                             "result_rule_scope": list(selected_job["result_rule_scope"]),
+                            **(
+                                {
+                                    "formal_rule_scope": list(selected_job["formal_rule_scope"]),
+                                    "included_rule_ids": list(selected_job["formal_rule_scope"]),
+                                }
+                                if selected_job.get("formal_rule_scope")
+                                else {}
+                            ),
                             "result_scope_kind": selected_job.get(
                                 "result_scope_kind", "unknown"
                             ),
@@ -6110,12 +6152,21 @@ class CustomQCWorkspaceService:
             def publish_summary(identity, job, selected_row, summary):
                 # 缓存只保存摘要。缓存命中与即时读取在同一位置补本次查询的上下文。
                 if include_rule_set_context and summary.get("status") == "ready":
+                    formal_scope = list(job.get("formal_rule_scope") or [])
                     summary.update({
                         "root_job_id": _safe_text(job.get("id")),
                         "envelope_id": _safe_text(selected_row.get("id")),
                         "rule_set_key": normalized_rule_set_key,
                         "rule_set_version": _rule_set_value(job, "rule_set_version"),
                         "result_rule_scope": list(job.get("result_rule_scope") or []),
+                        **(
+                            {
+                                "formal_rule_scope": formal_scope,
+                                "included_rule_ids": formal_scope,
+                            }
+                            if formal_scope
+                            else {}
+                        ),
                         "result_scope_kind": job.get("result_scope_kind", "unknown"),
                     })
                 projections[identity] = summary

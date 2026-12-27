@@ -512,6 +512,7 @@ _NATIVE_SOURCE_FIELDS = {
     ),
     "inpat_prescription_item": (
         "prescription_id", "prescription_item_id", "generic_name", "brand_name",
+        "single_dose", "single_dose_unit",
         "drug_apply_method", "dose_form", "is_deleted",
     ),
     "inpat_drug_order": (

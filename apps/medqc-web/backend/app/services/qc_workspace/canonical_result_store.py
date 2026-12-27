@@ -81,6 +81,7 @@ _RECOMMENDATION_EVIDENCE_SOURCE_TYPES = {
     "transfer_out_record",
     "transfer_in_record",
     "postsurg_firstcourse_record",
+    "discharge_record",
 }
 
 

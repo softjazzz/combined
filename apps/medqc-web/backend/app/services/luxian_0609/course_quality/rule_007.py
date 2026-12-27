@@ -36,6 +36,7 @@ from ...material_review import (
     observed_nondrug_refs,
     source_coverage_proven,
 )
+from ..course_row_material import is_non_round_notice_or_unperformed_course
 from ..extended_document.shared import has_substantive_course_body_068
 from ..positive_evidence_admission import (
     has_substantive_clinical_content,
@@ -170,6 +171,8 @@ def _is_round_record(row: Mapping[str, Any], *, source_key: str) -> bool:
         for field in ("document_title", "title")
     )
     if title and any(marker in title for marker in _OTHER_PURPOSE_TITLE_MARKERS):
+        return False
+    if is_non_round_notice_or_unperformed_course(row):
         return False
     # 明确错放于 senior_course_record 且标为日常病程记录时保持来源边界。
     if source_key == "senior_course_record" and title == "日常病程记录":

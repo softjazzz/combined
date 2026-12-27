@@ -275,7 +275,7 @@ def _evidence_coordinates(
             "",
             "non_compliant",
             "requirement_violated",
-            {"surgery_record"},
+            {"surgery_record", "presurg_discussion"},
             {("surgery_record", "SURG-NC", "", "2026-01-02 09:00:00")},
             {
                 "performed_surgery_confirmed": True,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import datetime
 
 import pytest
 
@@ -689,18 +690,21 @@ _PENDING_REPORT = {"labtest_item_report": (
 )}
 
 
-@pytest.mark.parametrize("basis,extra,expected,issue", [
-    ("discharge", {}, ("data_gap", "target_report_missing"), "report_missing"),
-    ("running", {}, ("not_applicable", "evaluation_window_not_mature"), "report_not_yet_due"),
-    ("running", _PENDING_REPORT, ("not_applicable", "evaluation_window_not_mature"), "report_not_yet_due"),
-    ("discharge", _PENDING_REPORT, ("data_gap", "target_report_missing"), "report_content_unavailable"),
-    ("", {}, ("data_gap", "target_report_missing"), "report_missing"),
+@pytest.mark.parametrize("basis,horizon_moment,extra,expected,issue", [
+    ("discharge", datetime(2026, 9, 8, 12, 0), {}, ("non_compliant", "requirement_violated"), "report_missing"),
+    ("discharge", None, {}, ("data_gap", "target_report_missing"), "report_missing"),
+    ("running", datetime(2026, 9, 2, 12, 0), {}, ("not_applicable", "evaluation_window_not_mature"), "report_not_yet_due"),
+    ("running", datetime(2026, 9, 2, 12, 0), _PENDING_REPORT, ("not_applicable", "evaluation_window_not_mature"), "report_not_yet_due"),
+    ("discharge", datetime(2026, 9, 8, 12, 0), _PENDING_REPORT, ("data_gap", "target_report_missing"), "report_content_unavailable"),
+    ("", None, {}, ("data_gap", "target_report_missing"), "report_missing"),
 ])
-def test_culture_missing_report_depends_on_discharge_or_running_horizon(basis, extra, expected, issue):
-    """出院且本地无报告不足以证明临床漏报告；在院待回报保持原口径。"""
+def test_culture_missing_report_depends_on_discharge_or_running_horizon(basis, horizon_moment, extra, expected, issue):
+    """确认口径 B3：已执行、事件唯一、采样距出院已到期且来源覆盖完整时缺报告判不合规；缺截止时刻/在院待回报保持保护。"""
     snapshot, materials = _session(rows={**_CULTURE_ROWS, **extra})
     ledger = build_handbook_ledger(rule_ids=(CULTURE_RULE,), snapshot=snapshot, materials=materials)
-    outcome = evaluate_report_completeness(CULTURE_RULE, ledger, horizon_basis=basis)
+    outcome = evaluate_report_completeness(
+        CULTURE_RULE, ledger, horizon_basis=basis, horizon_moment=horizon_moment,
+    )
     assert (outcome.status, outcome.reason_code) == expected
     assert outcome.display_facts["event_results"][0]["issue_kind"] == issue
     safe = safe_exam_lab_customer_display_facts(rule_id=CULTURE_RULE, raw=outcome.display_facts)
@@ -717,7 +721,7 @@ def test_culture_missing_report_depends_on_discharge_or_running_horizon(basis, e
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("basis,expected", [("discharge_date", "data_gap"), ("evaluation_as_of", "not_applicable")])
+@pytest.mark.parametrize("basis,expected", [("discharge_date", "non_compliant"), ("evaluation_as_of", "not_applicable")])
 async def test_native_culture_rule_reads_evaluation_horizon_basis(basis, expected):
     snapshot, materials = _session(rows={
         **_CULTURE_ROWS,

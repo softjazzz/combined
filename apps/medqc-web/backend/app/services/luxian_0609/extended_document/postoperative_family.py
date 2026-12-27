@@ -29,7 +29,7 @@ from ..evidence_material import (
 from ..evidence_snapshot import Luxian0609EvidenceSnapshot
 from ..source_evidence_reader import parse_strict_performed_time
 from ..source_manifest import QueryStatus
-from ...material_review import material_review_active
+from ...material_review import material_review_active, source_coverage_proven
 from ..surgery_applicability import (
     conflicting_surgery_keys,
     surgery_document_issue,
@@ -44,7 +44,7 @@ from .family_runtime import (
     resolve_horizon_rows,
     source_rows,
 )
-from .shared import _clean, _parse_datetime, _row_time
+from .shared import _clean, _parse_datetime, _row_time, has_substantive_course_body_068
 
 POSTOPERATIVE_RULE_IDS = (
     "LX0609-04-05-01",
@@ -104,10 +104,50 @@ _SURGEON_ROUND_ACTION_CLUE_RE = re.compile(
 _NEGATED_OR_PLANNED_SURGEON_ROUND_RE = re.compile(
     r"(?:"
     r"(?:未|尚未|暂未|没有|未见|无|不曾|未曾|未能|未亲自|未到场)[^。；;\n]{0,12}(?:查房|查看|看望|探视)"
+    r"|(?:查房|查看|看望|探视|床旁查看)[^。；;\n]{0,10}(?:未进行|未完成|尚未进行|暂未进行|未|尚未|暂未|没有|未见|未能|取消|暂缓|待行|待进行|拟于|计划|明日|明天|次日|推迟|延迟|不予|无法)"
     r"|(?:拟请|拟于|拟明日|拟明天|拟择期|拟行|计划请|计划明日|计划明天|计划|建议请|建议明日|建议|待|准备请|预计请|择期请)[^。；;\n]{0,18}(?:查房|查看|看望|探视)"
     r"|(?:明日|明天|次日|稍后|随后|择期|日后)[^。；;\n]{0,8}(?:查房|查看|看望|探视)"
     r")"
 )
+_NON_SURGEON_NAME_PREFIXES = frozenset(
+    {
+        "今日", "今晨", "今晚", "今早", "上午", "下午", "夜间", "晚间", "清晨", "午后",
+        "当日", "当天", "次日", "昨日", "昨天", "术后", "术前", "本台", "本次", "此次",
+        "患者", "病人", "拟请", "已请", "请示", "通知", "联系", "陪同", "跟随", "协助",
+        "已经", "现由", "今由", "已由", "由该", "查房", "床旁", "首次", "再次", "复查",
+        "继续", "汇报", "经该", "该台", "原", "现", "今", "请", "由",
+    }
+)
+
+
+_BARE_SENIOR_ROUND_PLACEHOLDER_RE = re.compile(
+    r"^(?:[\u4e00-\u9fff·]{2,4})?(?:术后|术前)?(?:上级|主任|副主任|主治|科主任)?(?:医师|医生)?"
+    r"(?:术后|术前)?(?:上级)?(?:首次)?(?:查房|病程)(?:记录)?[。.:：]?$"
+)
+_SENIOR_SHELL_STAMP_RE = re.compile(
+    r"\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?(?:\s*\d{1,2}[:：]\d{2}(?:[:：]\d{2})?)?"
+)
+_SENIOR_SHELL_SIG_RE = re.compile(
+    r"(?:主治|主任|副主任|上级|住院|管床)?(?:医师|医生)签名\s*[:：][^\n。；;]*"
+)
+_SENIOR_SHELL_HEADING_RE = re.compile(
+    r"(?:[\u4e00-\u9fff·]{2,4})?(?:术后|术前)?(?:上级|主任|副主任|主治|科主任)?(?:医师|医生)?"
+    r"(?:术后|术前)?(?:上级)?(?:首次)?(?:查房|病程)记录\s*[:：]?"
+)
+
+
+def _senior_row_has_substantive_narrative(row: Mapping[str, Any]) -> bool:
+    """区分含实质临床正文的上级病程与仅含标题/时间/签名/短占位的空壳记录。"""
+    if not _course_row_has_body(row) or not has_substantive_course_body_068(row):
+        return False
+    raw = str(row.get("record_content") or row.get("content") or "")
+    stripped = _SENIOR_SHELL_STAMP_RE.sub("", raw)
+    stripped = _SENIOR_SHELL_SIG_RE.sub("", stripped)
+    stripped = _SENIOR_SHELL_HEADING_RE.sub("", stripped)
+    cleaned = re.sub(r"[\s：:。.;；，,]+", "", stripped)
+    if not cleaned or _BARE_SENIOR_ROUND_PLACEHOLDER_RE.fullmatch(cleaned):
+        return False
+    return True
 
 
 def _body_has_negated_or_planned_round_cue(row: Mapping[str, Any]) -> bool:
@@ -154,7 +194,27 @@ def _row_has_surgeon_round_clue(
         return False
     if window_kind == "postop" and "术前" in body_compact and "术后" not in body_compact:
         return False
-    if re.search(r"[\u4e00-\u9fff]{2,4}(?:术者|主刀)", body_compact):
+    # 仅在明确指名另一医师姓名（如“张伟主刀医师”）时排除，绝不将“今日术者”“术后术者”等语境词误当另一术者。
+    explicit_other_named = False
+    has_unattributed_role = False
+    for match in re.finditer(r"([\u4e00-\u9fff]{0,4})(术者|主刀)", body_compact):
+        prefix = match.group(1) or ""
+        if not prefix:
+            has_unattributed_role = True
+            continue
+        if any(prefix.endswith(ctx) for ctx in _NON_SURGEON_NAME_PREFIXES):
+            has_unattributed_role = True
+            continue
+        if any(token and prefix.endswith(token) for token in other_surgeon_tokens):
+            explicit_other_named = True
+            continue
+        if re.fullmatch(r"[\u4e00-\u9fff]{2,4}", prefix) and re.match(
+            r"(?:医师|医生)", body_compact[match.end() :]
+        ):
+            explicit_other_named = True
+            continue
+        has_unattributed_role = True
+    if explicit_other_named and not has_unattributed_role:
         return False
     return True
 
@@ -903,7 +963,7 @@ async def execute_postoperative_family(
         snapshot=evidence_snapshot,
         materials=evidence_materials,
         material_cache=cache,
-        observed_material=material_review_active() and "LX0609-04-05-03" in selected_set,
+        observed_material=material_review_active(),
     )
 
     postop_first_rows, postop_first_error = (
@@ -991,7 +1051,13 @@ async def execute_postoperative_family(
                     if any(event.surgery_time_estimated for event in surgery_events):
                         linkage_error = "authoritative_time_missing"
                     else:
-                        linkage_error = surgery_document_issue(postop_first_rows, require_body=True)
+                        doc_issue = surgery_document_issue(postop_first_rows, require_body=True)
+                        if doc_issue and not (
+                            doc_issue == "source_empty"
+                            and not postop_first_rows
+                            and source_coverage_proven(evidence_materials, "postsurg_firstcourse_record")
+                        ):
+                            linkage_error = doc_issue
                 if not linkage_error:
                     linked_events, linkage_error = _link_postoperative_first_course_records(
                         surgery_events=surgery_events,
@@ -1007,7 +1073,9 @@ async def execute_postoperative_family(
                     ]
                     if not unmet_events:
                         final_state, reason_code = "compliant", "requirement_satisfied"
-                    elif material_review_active():
+                    elif material_review_active() and not source_coverage_proven(
+                        evidence_materials, "postsurg_firstcourse_record"
+                    ):
                         final_state, reason_code = "data_gap", "association_failed"
                     elif evidence_materials.permits_absence("postsurg_firstcourse_record"):
                         final_state, reason_code = "non_compliant", "required_document_missing"
@@ -1394,7 +1462,16 @@ async def execute_postoperative_family(
                             # 窗口内存在待核验候选（上级查房或含上级称谓的日常病程），但抽取阶段因
                             # 资料缺口或模型异常未完成核验，不得落入 unmet_events 误判不合规。
                             pass
-                        elif not senior_round_times and dated_senior_rows:
+                        elif not senior_round_times and dated_senior_rows and any(
+                            body_states.get(("senior_course_record", ordinal)) != "absent"
+                            or not _senior_row_has_substantive_narrative(row)
+                            or (
+                                not material_review_active()
+                                and not _body_has_negated_or_planned_round_cue(row)
+                            )
+                            for ordinal, row in enumerate(senior_rows)
+                            if any(row is candidate for candidate in dated_senior_rows)
+                        ):
                             unresolved_senior_body = True
                         elif not senior_round_times:
                             unmet_events.append(

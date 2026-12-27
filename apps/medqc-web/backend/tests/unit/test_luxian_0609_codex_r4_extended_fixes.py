@@ -211,7 +211,7 @@ async def test_codex_r4_1_affirmative_critical_value_handling_helper(
         report_time="2026-06-01 09:00:00",
     )
     rows = [("daily_course_record", "d", {"record_content": body, "record_time": "2026-06-01 10:00:00"})]
-    records, written_times, actions, usage = await cvf._resolve_course_and_crisis_records(
+    records, written_times, actions, *_, usage = await cvf._resolve_course_and_crisis_records(
         course_rows=rows,
         lab_rows=[lab],
         lab_items=[cvf._critical_value_item_from_row(lab)],
@@ -266,7 +266,7 @@ async def test_codex_r4_1_event_bound_critical_value_handling_helper(
             }
         ]
     )
-    records, written_times, actions, _usage = await cvf._resolve_course_and_crisis_records(
+    records, written_times, actions, *_, _usage = await cvf._resolve_course_and_crisis_records(
         course_rows=[("daily_course_record", "d", doc)],
         lab_rows=[lab],
         lab_items=[cvf._critical_value_item_from_row(lab)],

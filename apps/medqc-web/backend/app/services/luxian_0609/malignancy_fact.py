@@ -146,7 +146,8 @@ def build_malignancy_sources(
     meaningful_pathology_rows = tuple(
         row
         for row in pathology_rows
-        if _clean(row.get("diagnosis") or row.get("pathology_diagnosis"))
+        if not document_validity_issue(row)
+        and _clean(row.get("diagnosis") or row.get("pathology_diagnosis"))
         not in {"", "病理诊断资料", "病理诊断资料。"}
     )
     if pathology_state in {"available", "present"} and meaningful_pathology_rows:

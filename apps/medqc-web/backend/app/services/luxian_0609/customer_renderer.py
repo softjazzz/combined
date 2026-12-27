@@ -479,18 +479,8 @@ def project_seven_state_status(item: Mapping[str, Any]) -> dict[str, Any]:
             "data_gap_subcode": None,
         }
 
-    if raw_status == "not_applicable":
-        meta = SEVEN_STATE_META["S03"]
-        return {
-            "business_status_code": meta["code"],
-            "business_status": meta["status"],
-            "business_status_label": meta["label"],
-            "business_reason_summary": meta["label"],
-            "business_dimension": meta["dimension"],
-            "data_gap_subcode": None,
-        }
-
     # 3. 暂未到评价时点 (S06)：触发事件已确认发生但观察窗尚未届满
+    # 无论底层规范状态为 not_applicable 还是 data_gap，未到期均须统一投影为 S06，不得误投 S03（不适用）导致覆盖分母少计。
     if reason_code in _PENDING_WINDOW_REASON_CODES or failure_kind in _PENDING_WINDOW_REASON_CODES:
         meta = SEVEN_STATE_META["S06"]
         detail = _SPECIFIC_S06_REASON_BY_RULE.get(rule_id, "观察时限尚未届满")
@@ -499,6 +489,17 @@ def project_seven_state_status(item: Mapping[str, Any]) -> dict[str, Any]:
             "business_status": meta["status"],
             "business_status_label": meta["label"],
             "business_reason_summary": f"{meta['label']}·{detail}",
+            "business_dimension": meta["dimension"],
+            "data_gap_subcode": None,
+        }
+
+    if raw_status == "not_applicable":
+        meta = SEVEN_STATE_META["S03"]
+        return {
+            "business_status_code": meta["code"],
+            "business_status": meta["status"],
+            "business_status_label": meta["label"],
+            "business_reason_summary": meta["label"],
             "business_dimension": meta["dimension"],
             "data_gap_subcode": None,
         }

@@ -71,6 +71,8 @@ class MeasureCheckOutcome:
     conditional_measures: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     # 逐项核对中全部措施均已由真实受控证据确认 matched / reasoned_non_execution 的建议 ref。
     verified_refs: frozenset[str] = field(default_factory=frozenset)
+    # 逐项核对确认已闭环建议所命中的真实受控候选 ref 列表（供 03-01-04 保留为具体执行证据，不再误标为未纳入）。
+    verified_evidence_refs: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
     @property
     def has_missing(self) -> bool:
@@ -223,6 +225,7 @@ def _parse(
     action_types = {item.recommendation.recommendation_ref: item.recommendation.action_type for item in completed}
     missing: dict[str, list[str]] = {ref: [] for ref in texts}
     conditional_by_ref: dict[str, list[str]] = {ref: [] for ref in texts}
+    verified_evidence_by_ref: dict[str, list[str]] = {ref: [] for ref in texts}
     counts: dict[str, int] = {ref: 0 for ref in texts}
     seen: set[tuple[str, str]] = set()
     covered: dict[str, list[str]] = {ref: [] for ref in texts}
@@ -311,6 +314,8 @@ def _parse(
             issues.append(_ReviewIssue("action relation unresolved", position + ".action_relation", relation, _RETRY_HINTS["action relation unresolved"]))
         if relation == "unrelated":
             missing[ref].append(measure)
+        elif relation in {"matched", "reasoned_non_execution"}:
+            verified_evidence_by_ref[ref].append(internal)
     for ref, count in counts.items():
         if count == 0:
             issues.append(_ReviewIssue("recommendation without measure", f"recommendation_ref={ref}.覆盖", "",
@@ -334,7 +339,12 @@ def _parse(
         ref for ref, missing_vals in result.items()
         if counts.get(ref, 0) > 0 and not missing_vals
     )
-    return result, {ref: tuple(values) for ref, values in conditional_by_ref.items()}, verified
+    verified_evidence = {
+        ref: tuple(dict.fromkeys(verified_evidence_by_ref.get(ref, ())))
+        for ref in verified
+        if verified_evidence_by_ref.get(ref)
+    }
+    return result, {ref: tuple(values) for ref, values in conditional_by_ref.items()}, verified, verified_evidence
 
 
 _RETRY_HINTS = {
@@ -394,7 +404,7 @@ async def check_consultation_measures(
             completion_tokens += usage[1]
             total_tokens += usage[2]
             api_time += usage[3]
-            missing, conditional, verified_refs = _parse(
+            missing, conditional, verified_refs, verified_evidence_refs = _parse(
                 response, completed, candidates_by_ref, allowed_refs, ref_by_alias
             )
             break
@@ -413,8 +423,10 @@ async def check_consultation_measures(
                                            total_tokens, api_time or perf_counter() - started)
             attempt_prompt = _review_retry_prompt(prompt, error, response, "\nRECOMMENDATIONS_JSON=")
 
-    return MeasureCheckOutcome("ready", missing, calls, prompt_tokens, completion_tokens, total_tokens,
-                               api_time or perf_counter() - started, conditional, verified_refs)
+    return MeasureCheckOutcome(
+        "ready", missing, calls, prompt_tokens, completion_tokens, total_tokens,
+        api_time or perf_counter() - started, conditional, verified_refs, verified_evidence_refs,
+    )
 
 
 def apply_measure_check(

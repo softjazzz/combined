@@ -988,8 +988,13 @@ def _typed_basic_decisions(
             return ""
         return value.isoformat(sep=" ") if precise else value.strftime("%Y-%m-%d %H:%M:%S")
 
-    def document_time_basis(row: Mapping[str, Any]) -> str | None:
-        # 仅在已选定有效文书时间后调用。正式记录时间缺失时，读取器使用提交时间。
+    def document_time_basis(row: Mapping[str, Any], *, prefer_submit_time: bool = False) -> str | None:
+        # 仅在已选定有效文书时间后调用。首程优先首次有效提交时间；其余文书正式记录时间缺失时才使用提交时间。
+        if prefer_submit_time and any(
+            parse_authoritative_datetime(row.get(key)) is not None
+            for key in ("submit_time", "submit_datetime")
+        ):
+            return "submit"
         if any(parse_authoritative_datetime(row.get(key)) is not None for key in ("record_time", "record_datetime")):
             return None
         return "submit"
@@ -1002,11 +1007,16 @@ def _typed_basic_decisions(
     ) -> str:
         if not reviewing_material(rule):
             return ""
-        # 方案 B 文书完成类规则（01-01-01 / 01-02-01）：优先 record_time/record_datetime，
-        # 缺失时采用有效 submit_datetime 对称判定合规与超时；严格排除修订覆写、撤回重提、错误版本与时间冲突。
+        # 方案 B 文书完成类规则（01-01-01 / 01-02-01）：
+        # - 01-02-01（首程）按已确认口径优先采用首次有效 submit_datetime；
+        # - 01-01-01（入院记录）优先 record_time/record_datetime，缺失时采用有效 submit_datetime；
+        # 均严格排除修订覆写、撤回重提、错误版本与时间冲突。
         if rule in {"LX0609-01-01-01", "LX0609-01-02-01"}:
             for _, _, row in events:
-                resolution = resolve_document_completion_time_scheme_b(row)
+                resolution = resolve_document_completion_time_scheme_b(
+                    row,
+                    prefer_submit_time=(rule == "LX0609-01-02-01"),
+                )
                 if resolution.issue:
                     return resolution.issue
         elif any(document_time_basis(row) == "submit" for _, _, row in events):
@@ -1158,7 +1168,9 @@ def _typed_basic_decisions(
                     or has_substantive_course_body_068(row)
                 )
                 if material_review_active():
-                    resolution = resolve_document_completion_time_scheme_b(row)
+                    resolution = resolve_document_completion_time_scheme_b(
+                        row, prefer_submit_time=True
+                    )
                     if resolution.issue == "authoritative_time_conflict":
                         first_conflict = first_conflict or row
                         continue
@@ -1213,7 +1225,9 @@ def _typed_basic_decisions(
                         threshold_hours=8,
                         anchor=anchor,
                         observed=observed,
-                        observed_time_basis=document_time_basis(selected_row),
+                        observed_time_basis=document_time_basis(
+                            selected_row, prefer_submit_time=True
+                        ),
                         source_document_id=source_document_id,
                         failure_kind="timeliness_requirement_satisfied",
                     ),
@@ -1270,7 +1284,9 @@ def _typed_basic_decisions(
                         threshold_hours=8,
                         anchor=anchor,
                         observed=observed,
-                        observed_time_basis=document_time_basis(selected_row),
+                        observed_time_basis=document_time_basis(
+                            selected_row, prefer_submit_time=True
+                        ),
                         source_document_id=source_document_id,
                     ),
                 )

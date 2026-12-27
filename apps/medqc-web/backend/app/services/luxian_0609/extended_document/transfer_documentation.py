@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -42,11 +43,21 @@ class _TransferRecordCandidate:
 
 
 _TRANSFER_IN_DESTINATION_PATTERN = re.compile(
-    r"转入(?:ICU|[\u4e00-\u9fffA-Za-z0-9]+科)",
+    r"(?:转入|转至|转往)(?:ICU|[\u4e00-\u9fffA-Za-z0-9]+科)",
     re.IGNORECASE,
 )
 # 东华也会把“转某科”作为独立的结构化医嘱名称。只对已执行、完整命名的医嘱使用。
 _TRANSFER_DESTINATION_ORDER = re.compile(r"转(?!诊|往|出|至|入|科)(ICU|[\u4e00-\u9fffA-Za-z0-9]{1,16}科)", re.I)
+_DEDUP_LINKAGE_KEYS = frozenset(
+    {
+        "dedup_group_key",
+        "linked_primary_rule_id",
+        "is_deduction_counted",
+        "linked_defect_note",
+        "dedup_event_key",
+        "dedup_event_keys",
+    }
+)
 _NON_CLINICAL_TRANSFER_MARKERS = ("药品", "病案")
 _NON_CURRENT_TRANSFER_PREFIX = re.compile(
     r"拟|计划|准备|考虑|建议|暂不|暂缓|不予|无需|未予|取消|拒绝|"
@@ -418,6 +429,12 @@ def _record_state(
             return "time_unknown", None, tuple(records)
         return "matched", early[0][1], (early[0][0],)
     if len(current) > 1:
+        formal_current = tuple(
+            item for item in current if not (item.row or {}).get("_daily_course_transfer_fallback")
+        )
+        if formal_current and len(formal_current) < len(current):
+            current = formal_current
+    if len(current) > 1:
         return "multiple", None, tuple(item.row for item in current)
     if current and has_unknown:
         return "time_unknown", None, tuple(
@@ -537,6 +554,104 @@ def _group_transfer_orders(
             groups.append((moment, order))
         previous_time, previous_target = moment, target
     return tuple(groups)
+
+
+def _transfer_event_dedup_token(order: Mapping[str, Any], order_time: datetime) -> str:
+    """B1/SC01：为单次转科事件构造脱敏、稳定、确定性的事件键（不含原始患者/病历敏感信息）。"""
+    signature = "|".join(
+        (
+            _clean(order.get("order_id")),
+            order_time.strftime("%Y%m%d%H%M%S"),
+            _target_department(order),
+        )
+    )
+    digest = hashlib.sha256(signature.encode("utf-8")).hexdigest()[:12]
+    return f"tr_{digest}"
+
+
+def _attach_transfer_dedup_facts(
+    facts: dict[str, Any],
+    *,
+    rule_id: str,
+    dedup_keys: Sequence[str],
+) -> dict[str, Any]:
+    """按 B1 口径挂载 (转科事件, 方向, 缺件/超时) 精确去重键。
+
+    - 仅当存在缺失键（:missing）时，10-02-02 标记主责分组；
+    - 10-02-01 仅在全部违规键均为 :missing（无独立 :late 超时）时才关联主责 10-02-02，
+      若存在任何 :late 键则保留为独立时限扣分键（由评分层逐槽位判定，绝不整组免扣）。
+    """
+    unique_keys = sorted({key for key in dedup_keys if key})
+    if not unique_keys:
+        return facts
+    updated = dict(facts)
+    updated["dedup_event_keys"] = unique_keys
+    updated["dedup_event_key"] = unique_keys[0]
+    if rule_id == "LX0609-10-02-02":
+        updated["dedup_group_key"] = "transfer_record_missing"
+    elif rule_id == "LX0609-10-02-01":
+        if all(key.endswith(":missing") for key in unique_keys):
+            updated["dedup_group_key"] = "transfer_record_missing"
+            updated["linked_primary_rule_id"] = "LX0609-10-02-02"
+    return updated
+
+
+def _strip_dedup_linkage_keys(facts: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(facts, Mapping):
+        return {}
+    return {k: v for k, v in facts.items() if k not in _DEDUP_LINKAGE_KEYS}
+
+
+def _merge_daily_course_transfer_rows(
+    formal_rows: Sequence[Mapping[str, Any]],
+    daily_course_rows: Sequence[Mapping[str, Any]],
+    *,
+    kind: str,
+    daily_origin_by_id: dict[int, Mapping[str, Any]] | None = None,
+) -> tuple[Mapping[str, Any], ...]:
+    """J03：两次或多次转科分别存于专表与日常病程时，保留专表同时补入不重复的日常病程转科文书。"""
+    base = tuple(formal_rows)
+    if not daily_course_rows:
+        return base
+    daily_pairs = extract_daily_course_transfer_records(daily_course_rows, kind=kind)
+    if not daily_pairs:
+        return base
+    if not base:
+        if daily_origin_by_id is not None:
+            for adapted, orig in daily_pairs:
+                daily_origin_by_id[id(adapted)] = orig
+        return tuple(adapted for adapted, _orig in daily_pairs)
+
+    formal_doc_ids = {
+        _clean(row.get("document_id") or row.get("id"))
+        for row in base
+        if _clean(row.get("document_id") or row.get("id"))
+    }
+    formal_signatures = {
+        (
+            _precise_datetime(_transfer_record_time_value(row)),
+            _department_tokens(row.get("transferout_department")),
+            _department_tokens(row.get("transferin_department")),
+        )
+        for row in base
+        if _precise_datetime(_transfer_record_time_value(row)) is not None
+    }
+    merged = list(base)
+    for adapted, orig in daily_pairs:
+        doc_id = _clean(adapted.get("document_id") or adapted.get("id"))
+        if doc_id and doc_id in formal_doc_ids:
+            continue
+        sig = (
+            _precise_datetime(_transfer_record_time_value(adapted)),
+            _department_tokens(adapted.get("transferout_department")),
+            _department_tokens(adapted.get("transferin_department")),
+        )
+        if sig[0] is not None and sig in formal_signatures:
+            continue
+        if daily_origin_by_id is not None:
+            daily_origin_by_id[id(adapted)] = orig
+        merged.append(adapted)
+    return tuple(merged)
 
 
 def _display_facts(
@@ -697,18 +812,18 @@ def evaluate_transfer_documentation(
                 return outcome("data_gap", "source_empty")
         return outcome("not_applicable", "trigger_absent_complete")
     consumed.extend(("inpat_nondrug_order", row) for row in orders)
-    if not transfer_in_rows and daily_course_rows:
-        daily_in = extract_daily_course_transfer_records(daily_course_rows, kind="transfer_in")
-        if daily_in:
-            transfer_in_rows = tuple(adapted for adapted, _orig in daily_in)
-            for adapted, orig in daily_in:
-                daily_origin_by_id[id(adapted)] = orig
-    if not transfer_out_rows and daily_course_rows:
-        daily_out = extract_daily_course_transfer_records(daily_course_rows, kind="transfer_out")
-        if daily_out:
-            transfer_out_rows = tuple(adapted for adapted, _orig in daily_out)
-            for adapted, orig in daily_out:
-                daily_origin_by_id[id(adapted)] = orig
+    transfer_in_rows = _merge_daily_course_transfer_rows(
+        transfer_in_rows,
+        daily_course_rows,
+        kind="transfer_in",
+        daily_origin_by_id=daily_origin_by_id,
+    )
+    transfer_out_rows = _merge_daily_course_transfer_rows(
+        transfer_out_rows,
+        daily_course_rows,
+        kind="transfer_out",
+        daily_origin_by_id=daily_origin_by_id,
+    )
     if rule_id == "LX0609-10-02-01":
         def visible(row):
             if evaluation_horizon_error or (evaluation_horizon_date is None and evaluation_horizon_datetime is None):
@@ -880,13 +995,31 @@ def evaluate_transfer_documentation(
                 )
             # 已明确的一次缺文书/超时足以证明不合规；其余事件仍逐项保留。
             priority = {"non_compliant": 0, "data_gap": 1, "not_applicable": 2, "compliant": 3}
-            selected = min(outcomes, key=lambda outcome: priority[outcome.final_state])
-            return outcome(
-                selected.final_state, selected.reason_code,
-                {**(selected.display_facts or {}), "transfer_order_count": len(orders),
-                 "event_checks": [{"status": outcome.final_state, "reason_code": outcome.reason_code,
-                                   **(outcome.display_facts or {})} for outcome in outcomes]},
-            )
+            selected = min(outcomes, key=lambda item: priority[item.final_state])
+            aggregated_dedup_keys: list[str] = []
+            for ev_outcome in outcomes:
+                if ev_outcome.final_state != "non_compliant" or not isinstance(ev_outcome.display_facts, Mapping):
+                    continue
+                for raw_key in ev_outcome.display_facts.get("dedup_event_keys") or ():
+                    if isinstance(raw_key, str) and raw_key and raw_key not in aggregated_dedup_keys:
+                        aggregated_dedup_keys.append(raw_key)
+            multi_facts = {
+                **_strip_dedup_linkage_keys(selected.display_facts),
+                "transfer_order_count": len(orders),
+                "event_checks": [
+                    {
+                        "status": item.final_state,
+                        "reason_code": item.reason_code,
+                        **_strip_dedup_linkage_keys(item.display_facts),
+                    }
+                    for item in outcomes
+                ],
+            }
+            if selected.final_state == "non_compliant" and aggregated_dedup_keys:
+                multi_facts = _attach_transfer_dedup_facts(
+                    multi_facts, rule_id=rule_id, dedup_keys=aggregated_dedup_keys
+                )
+            return outcome(selected.final_state, selected.reason_code, multi_facts)
         consumed.extend(record_consumed("transfer_in_record", row) for row in transfer_in_rows)
         consumed.extend(record_consumed("transfer_out_record", row) for row in transfer_out_rows)
         return outcome(
@@ -938,8 +1071,64 @@ def evaluate_transfer_documentation(
     )
 
     states = (transfer_in_state, transfer_out_state)
+    event_token = _transfer_event_dedup_token(orders[0], order_time)
     if "multiple" in states:
         return outcome("data_gap", "association_failed", facts)
+
+    # J05 + B1：对时限规则 10-02-01，若任一已唯一关联侧已独立超过 24 小时，
+    # 即使另一侧覆盖不明或缺失，已证实的超时违规不得失效，并按方向分别打标 :late / :missing。
+    in_late = (
+        transfer_in_state == "matched"
+        and transfer_in_time is not None
+        and not (0 <= (transfer_in_time - order_time).total_seconds() / 3600 <= 24)
+    )
+    out_late = (
+        transfer_out_state == "matched"
+        and transfer_out_time is not None
+        and not (-24 <= (transfer_out_time - order_time).total_seconds() / 3600 <= 24)
+    )
+    if (
+        rule_id == "LX0609-10-02-01"
+        and (in_late or out_late)
+        and not evaluation_horizon_error
+        and (evaluation_horizon_date is not None or evaluation_horizon_datetime is not None)
+    ):
+        late_dedup_keys: list[str] = []
+        if in_late:
+            late_dedup_keys.append(f"transfer:{event_token}:transfer_in:late")
+        if out_late:
+            late_dedup_keys.append(f"transfer:{event_token}:transfer_out:late")
+        missing_side_pairs = tuple(
+            (side, src_key)
+            for side, src_key, st in (
+                ("transfer_in", "transfer_in_record", transfer_in_state),
+                ("transfer_out", "transfer_out_record", transfer_out_state),
+            )
+            if st in {"missing", *_NON_CURRENT_TRANSFER_STATES}
+        )
+        if missing_side_pairs:
+            window_mature, window_error = _transfer_window_state(
+                order_time=order_time,
+                evaluation_horizon_date=evaluation_horizon_date,
+                evaluation_horizon_datetime=evaluation_horizon_datetime,
+                evaluation_horizon_error=evaluation_horizon_error,
+            )
+            if (
+                not window_error
+                and window_mature
+                and _transfer_missing_sources_coverage_proven(
+                    tuple(src_key for _side, src_key in missing_side_pairs),
+                    explicit_override=source_coverage_complete,
+                )
+            ):
+                for side, _src_key in missing_side_pairs:
+                    late_dedup_keys.append(f"transfer:{event_token}:{side}:missing")
+        return outcome(
+            "non_compliant",
+            "threshold_exceeded",
+            _attach_transfer_dedup_facts(facts, rule_id=rule_id, dedup_keys=late_dedup_keys),
+        )
+
     if any(state in {"missing", *_NON_CURRENT_TRANSFER_STATES} for state in states):
         if rule_id == "LX0609-10-02-01":
             window_mature, window_error = _transfer_window_state(
@@ -954,21 +1143,28 @@ def evaluate_transfer_documentation(
                 return outcome(
                     "not_applicable", "evaluation_window_not_mature", facts
                 )
-        missing_sources = tuple(
-            src_key
-            for src_key, st in (
-                ("transfer_in_record", transfer_in_state),
-                ("transfer_out_record", transfer_out_state),
+        missing_side_pairs = tuple(
+            (side, src_key)
+            for side, src_key, st in (
+                ("transfer_in", "transfer_in_record", transfer_in_state),
+                ("transfer_out", "transfer_out_record", transfer_out_state),
             )
             if st in {"missing", *_NON_CURRENT_TRANSFER_STATES}
         )
+        missing_sources = tuple(src_key for _side, src_key in missing_side_pairs)
         if not _transfer_missing_sources_coverage_proven(
             missing_sources,
             explicit_override=source_coverage_complete,
         ):
             return outcome("data_gap", "candidate_scope_incomplete", facts)
+        missing_dedup_keys = [
+            f"transfer:{event_token}:{side}:missing"
+            for side, _src_key in missing_side_pairs
+        ]
         return outcome(
-            "non_compliant", "required_document_missing", facts
+            "non_compliant",
+            "required_document_missing",
+            _attach_transfer_dedup_facts(facts, rule_id=rule_id, dedup_keys=missing_dedup_keys),
         )
     if "time_unknown" in states:
         return outcome(
@@ -986,10 +1182,17 @@ def evaluate_transfer_documentation(
         (transfer_out_time - order_time).total_seconds() / 3600,
     )
     compliant = 0 <= intervals[0] <= 24 and -24 <= intervals[1] <= 24
+    if compliant:
+        return outcome("compliant", "requirement_within_threshold", facts)
+    late_keys: list[str] = []
+    if not (0 <= intervals[0] <= 24):
+        late_keys.append(f"transfer:{event_token}:transfer_in:late")
+    if not (-24 <= intervals[1] <= 24):
+        late_keys.append(f"transfer:{event_token}:transfer_out:late")
     return outcome(
-        "compliant" if compliant else "non_compliant",
-        "requirement_within_threshold" if compliant else "threshold_exceeded",
-        facts,
+        "non_compliant",
+        "threshold_exceeded",
+        _attach_transfer_dedup_facts(facts, rule_id=rule_id, dedup_keys=late_keys),
     )
 
 
@@ -1018,14 +1221,12 @@ def prepare_transfer_llm_association_inputs(
     orders = select_transfer_order_rows(nondrug_order_rows)
     if not orders:
         return None
-    if not transfer_in_rows and daily_course_rows:
-        daily_in = extract_daily_course_transfer_records(daily_course_rows, kind="transfer_in")
-        if daily_in:
-            transfer_in_rows = tuple(adapted for adapted, _orig in daily_in)
-    if not transfer_out_rows and daily_course_rows:
-        daily_out = extract_daily_course_transfer_records(daily_course_rows, kind="transfer_out")
-        if daily_out:
-            transfer_out_rows = tuple(adapted for adapted, _orig in daily_out)
+    transfer_in_rows = _merge_daily_course_transfer_rows(
+        transfer_in_rows, daily_course_rows, kind="transfer_in"
+    )
+    transfer_out_rows = _merge_daily_course_transfer_rows(
+        transfer_out_rows, daily_course_rows, kind="transfer_out"
+    )
     if rule_id == "LX0609-10-02-01":
         def visible(row: Mapping[str, Any]) -> bool:
             if evaluation_horizon_error or (evaluation_horizon_date is None and evaluation_horizon_datetime is None):
@@ -1111,20 +1312,32 @@ def evaluate_transfer_documentation_with_plan(
 
     priority = {"non_compliant": 0, "data_gap": 1, "not_applicable": 2, "compliant": 3}
     selected = min(outcomes, key=lambda item: priority[item.final_state])
+    aggregated_dedup_keys: list[str] = []
+    for item in outcomes:
+        if item.final_state != "non_compliant" or not isinstance(item.display_facts, Mapping):
+            continue
+        for raw_key in item.display_facts.get("dedup_event_keys") or ():
+            if isinstance(raw_key, str) and raw_key and raw_key not in aggregated_dedup_keys:
+                aggregated_dedup_keys.append(raw_key)
+    multi_facts = {
+        **_strip_dedup_linkage_keys(selected.display_facts),
+        "transfer_order_count": len(all_transfer_orders),
+        "event_checks": [
+            {
+                "status": item.final_state,
+                "reason_code": item.reason_code,
+                **_strip_dedup_linkage_keys(item.display_facts),
+            }
+            for item in outcomes
+        ],
+    }
+    if selected.final_state == "non_compliant" and aggregated_dedup_keys:
+        multi_facts = _attach_transfer_dedup_facts(
+            multi_facts, rule_id=rule_id, dedup_keys=aggregated_dedup_keys
+        )
     return TransferDocumentationOutcome(
         selected.final_state,
         selected.reason_code,
-        {
-            **(selected.display_facts or {}),
-            "transfer_order_count": len(all_transfer_orders),
-            "event_checks": [
-                {
-                    "status": item.final_state,
-                    "reason_code": item.reason_code,
-                    **(item.display_facts or {}),
-                }
-                for item in outcomes
-            ],
-        },
+        multi_facts,
         tuple(consumed),
     )

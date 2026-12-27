@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 import re
 from typing import Any, Mapping, Sequence
 
@@ -110,6 +110,9 @@ def evaluate_discharge_documentation_timeliness(
     discharge_time_source: str = "",
     registration_time_conflicts: Sequence[datetime] = (),
     observed: bool = False,
+    discharge_coverage_proven: bool = False,
+    evaluation_horizon_date: Any = None,
+    evaluation_horizon_time: datetime | None = None,
 ) -> DischargeDocumentationOutcome:
     """按权威出院时间核对出院记录是否在24小时内完成。"""
 
@@ -159,6 +162,43 @@ def evaluate_discharge_documentation_timeliness(
     record_time = max(record_times) if record_times else None
     actual_interval_hours: float | None = None
     if not discharge_rows:
+        if discharge_coverage_proven:
+            deadline = discharge_time + timedelta(hours=24)
+            if evaluation_horizon_time is not None:
+                if evaluation_horizon_time < discharge_time:
+                    return DischargeDocumentationOutcome("data_gap", "authoritative_time_conflict")
+                mature = evaluation_horizon_time > deadline
+            elif evaluation_horizon_date is not None:
+                if evaluation_horizon_date < discharge_time.date():
+                    return DischargeDocumentationOutcome("data_gap", "authoritative_time_conflict")
+                mature = evaluation_horizon_date > deadline.date()
+            else:
+                return DischargeDocumentationOutcome("data_gap", "authoritative_time_missing")
+            if mature:
+                horizon_dt = (
+                    evaluation_horizon_time
+                    if evaluation_horizon_time is not None
+                    else datetime.combine(evaluation_horizon_date, datetime.max.time())
+                )
+                elapsed_hours = max(
+                    24.01,
+                    round((horizon_dt - discharge_time).total_seconds() / 3600, 2),
+                )
+                missing_facts: dict[str, Any] = {
+                    "verification_kind": "discharge_record_timeliness_check",
+                    "discharge_time": discharge_time.isoformat(sep=" "),
+                    "record_time": None,
+                    "threshold_hours": 24,
+                    "actual_interval_hours": elapsed_hours,
+                }
+                if discharge_time_source:
+                    missing_facts["discharge_time_source"] = discharge_time_source
+                return DischargeDocumentationOutcome(
+                    "non_compliant",
+                    "required_document_missing",
+                    missing_facts,
+                )
+            return DischargeDocumentationOutcome("data_gap", "evaluation_window_not_mature")
         final_state, reason_code = (
             "data_gap",
             "source_empty",
