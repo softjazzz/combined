@@ -867,6 +867,23 @@ const routes: RouteRecordRaw[] = [
         },
       },
       {
+        path: 'ai-clinical-doc',
+        name: 'WorkstationV5AiClinicalDoc',
+        component: () => import('@/views/workstation-v4/AiClinicalDocWorkspaceView.vue'),
+        meta: {
+          title: 'AI临床文书',
+          permission: [
+            'admin',
+            'qc_manager',
+            'dept_qc',
+            'dept_director',
+            'doctor',
+            'sync_admin',
+            'super_admin',
+          ],
+        },
+      },
+      {
         path: 'mdt-materials/:id',
         name: 'WorkstationV5MdtMaterial',
         component: () => import('@/views/workstation-v4/MdtMaterialRoute.vue'),

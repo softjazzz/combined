@@ -506,4 +506,38 @@ describe('旧设置页下线、调试路由收敛与 V5 super_admin/sync_admin �
       auth.roles.splice(0, auth.roles.length, 'admin')
     }
   })
+
+  it('AI临床文书独立工作台路由允许医生与授权管理角色直达，拦截编码员与普通质控员', async () => {
+    const visibleKeys = (roles: string[]) =>
+      filterVisibleNav(WORKSTATION_NAV, {
+        userRoles: roles,
+        isDemoFeedbackAccount: false,
+        resolvePermission: (to) => router.resolve(to).meta.permission as string[] | undefined,
+      }).flatMap((group) => group.items.map((item) => item.key))
+
+    expect(visibleKeys(['doctor'])).toContain('ai-clinical-doc')
+    expect(visibleKeys(['admin'])).toContain('ai-clinical-doc')
+    expect(visibleKeys(['qc_manager'])).toContain('ai-clinical-doc')
+    expect(visibleKeys(['super_admin'])).toContain('ai-clinical-doc')
+    expect(visibleKeys(['sync_admin'])).toContain('ai-clinical-doc')
+    expect(visibleKeys(['coder'])).not.toContain('ai-clinical-doc')
+    expect(visibleKeys(['qc_staff'])).not.toContain('ai-clinical-doc')
+
+    try {
+      for (const allowedRole of ['doctor', 'admin', 'qc_manager', 'super_admin', 'sync_admin']) {
+        auth.roles.splice(0, auth.roles.length, allowedRole)
+        await router.push('/workstation-v5/ai-clinical-doc?tool=discharge&institute_id=H1&patient_id=P1&visit_id=V1')
+        expect(router.currentRoute.value.path).toBe('/workstation-v5/ai-clinical-doc')
+        expect(router.currentRoute.value.query.visit_id).toBe('V1')
+      }
+
+      for (const blockedRole of ['coder', 'qc_staff']) {
+        auth.roles.splice(0, auth.roles.length, blockedRole)
+        await router.push('/workstation-v5/ai-clinical-doc')
+        expect(router.currentRoute.value.path).not.toBe('/workstation-v5/ai-clinical-doc')
+      }
+    } finally {
+      auth.roles.splice(0, auth.roles.length, 'admin')
+    }
+  })
 })
