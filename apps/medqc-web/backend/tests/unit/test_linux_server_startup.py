@@ -42,7 +42,7 @@ def test_production_guard_still_rejects_injected_demo():
         )
 
 
-@pytest.mark.parametrize("revision", ["20261112_000065", "20261206_000066", "20261206_000067", "20261215_000068"])
+@pytest.mark.parametrize("revision", ["20261112_000065", "20261206_000066", "20261206_000067", "20261215_000068", "20261228_000069"])
 @pytest.mark.parametrize("missing", [None, "validation_material_copies"])
 def test_core_schema_validation_is_readonly_and_optional_tables_are_not_required(
     monkeypatch, revision, missing

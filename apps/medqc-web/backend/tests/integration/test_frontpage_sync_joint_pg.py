@@ -27,7 +27,7 @@ pytestmark = pytest.mark.skipif(
 
 BACKEND = Path(__file__).resolve().parents[2]
 VERSION_DIR = BACKEND / "alembic/versions"
-HEAD = "20261215_000068"
+HEAD = "20261228_000069"
 
 
 def revision(filename):
