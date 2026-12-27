@@ -77,6 +77,7 @@ from .exam_lab_fact_extraction import (
     event_for_fact,
     event_result_carried_by_course,
     events_for_family,
+    exam_events_have_isolated_unbound_only,
     exam_reason_anchor_has_conflict,
     exam_reason_anchor_time,
     exam_reason_window,
@@ -865,6 +866,51 @@ def _has_unmatched_effective_exam_orders(
     return any(oid not in covered for oid in known_ids)
 
 
+_PENDING_ONLY_EXAM_ORDER_STATUSES = frozenset({
+    "新开", "已开立", "开立", "待执行", "未核对", "new", "pending", "created",
+})
+
+
+def _has_unmatched_active_exam_orders_with_master(
+    rows_by_source: Mapping[str, Sequence[Mapping[str, Any]]],
+) -> bool:
+    """X02/X03：当 exam_master 存在时，检查是否存在未关联到任何主表或正式报告的非“新开”有效 CT/MRI 医嘱。"""
+    orders = _effective_target_orders(rows_by_source, fact_kind="exam")
+    if not orders:
+        return False
+    known_ids = tuple(dict.fromkeys(oid for _, row in orders if (oid := _clean(row.get("order_id")))))
+    covered: set[str] = set()
+    for row in rows_by_source.get("exam_item_report", ()):
+        if isinstance(row, Mapping) and _is_formal_exam_report_row(row):
+            covered.update(resolve_exam_master_order_ids(row, known_order_ids=known_ids))
+            oid = _clean(row.get("order_id"))
+            if oid in known_ids:
+                covered.add(oid)
+    masters = tuple(
+        row for row in rows_by_source.get("exam_master", ())
+        if isinstance(row, Mapping)
+    )
+    grouped = sample_exam_groups(masters, known_ids)
+    for row in masters:
+        eid = _clean(row.get("exam_id"))
+        key = (eid, _clean(row.get("order_id")))
+        linked = grouped.get(key) or resolve_exam_master_order_ids(
+            row, known_order_ids=known_ids,
+        )
+        covered.update(linked)
+        oid = _clean(row.get("order_id"))
+        if oid in known_ids:
+            covered.add(oid)
+    for _, row in orders:
+        oid = _clean(row.get("order_id"))
+        status = _clean(row.get("order_status")).lower()
+        if status in _PENDING_ONLY_EXAM_ORDER_STATUSES:
+            continue
+        if not oid or oid not in covered:
+            return True
+    return False
+
+
 def _culture_orders_lack_report_material(
     rows_by_source: Mapping[str, Sequence[Mapping[str, Any]]],
     projection: ExamLabTextProjection,
@@ -1499,6 +1545,10 @@ def _uncited_verbatim_in_window_ref(
 
     if event is None or event.report_time is None or not event.result_texts:
         return None
+    # X10：整段逐字复述报告结果只能补证“结果已记录”（06-01-04/06-03-03），
+    # 绝不得将窗口内仅摘录结果的病程误判为“阳性结果已及时分析”（06-01-05/06-03-04）。
+    if rule_id in {"LX0609-06-01-05", "LX0609-06-03-04"}:
+        return None
     cited = set(fact.course_doc_refs)
     texts = projection.course_texts or {}
     for ref in _course_refs_for_rule_event(
@@ -1696,6 +1746,8 @@ def _single_text_fact_outcome(
             failed_semantic_reasons[fact.event_position],
             refs,
         )
+    if event is not None and "event_binding" in event.conflict_roles:
+        return _ExamLabOutcome(rule_id, "data_gap", "multiple_event_or_time_conflict", refs)
     if event and rule_id != "LX0609-06-01-02" and "report_not_final" in event.conflict_roles:
         return _ExamLabOutcome(rule_id, "data_gap", "target_report_missing", refs)
     if (
@@ -2572,6 +2624,7 @@ def _display_facts_for_text_outcome(
     facts: Sequence[ExamLabEventFact],
     projection: ExamLabTextProjection,
     outcome: _TextVerdict,
+    unrecorded_positions: Collection[int] = (),
 ) -> Mapping[str, Any] | None:
     """仅投影已判定的事件。展示阶段不再执行规则或重新解释语义。"""
     if outcome.status == "technical_error" or not outcome.events:
@@ -2581,7 +2634,40 @@ def _display_facts_for_text_outcome(
         key=lambda item: item.event_position,
     )) != tuple(fact for fact, _ in outcome.events):
         raise ValueError("exam lab display evidence mismatch")
-    primary_fact = next(fact for fact, item in outcome.events if item.status == outcome.status)
+    # X11：分析类规则（06-01-05/06-03-04）在多事件违规时优先选取自身独立违规事件作为主 event_key，
+    # 同时把本规则实际违规的全部事件键写入 dedup_event_keys，防止被另一未记录事件的顶层键错误免扣。
+    if (
+        outcome.status == "non_compliant"
+        and rule_id in {"LX0609-06-01-05", "LX0609-06-03-04"}
+        and unrecorded_positions
+    ):
+        primary_fact = next(
+            (
+                fact
+                for fact, item in outcome.events
+                if item.status == outcome.status
+                and fact.event_position not in unrecorded_positions
+            ),
+            next(fact for fact, item in outcome.events if item.status == outcome.status),
+        )
+    else:
+        primary_fact = next(fact for fact, item in outcome.events if item.status == outcome.status)
+    violating_event_keys: tuple[str, ...] = ()
+    if outcome.status == "non_compliant" and rule_id in {
+        "LX0609-06-01-04",
+        "LX0609-06-01-05",
+        "LX0609-06-03-03",
+        "LX0609-06-03-04",
+    }:
+        violating_event_keys = tuple(
+            dict.fromkeys(
+                key
+                for ev_fact, ev_item in outcome.events
+                if ev_item.status == "non_compliant"
+                and (ev_obj := event_for_fact(projection, ev_fact)) is not None
+                and (key := _clean(getattr(ev_obj, "event_key", "")))
+            )
+        )
     multi_event = len(outcome.events) > 1
     include_event_tech_error = (
         rule_id == "LX0609-06-01-02" and outcome.status == "non_compliant" and multi_event
@@ -2643,6 +2729,7 @@ def _display_facts_for_text_outcome(
         event_results=event_results if len(event_results) > 1 else (),
         event_source_document_refs=source_document_refs,
         include_data_gap=multi_event,
+        dedup_event_keys=violating_event_keys,
     )
 
 
@@ -3835,12 +3922,19 @@ async def execute_luxian_0609_native_exam_lab_rules(
             customer_display_facts.append((rule_id, display_facts))
         bypass_unmatched_order_guard = (
             affirmative_override
-            or reason_code == "linked_primary_defect"
+            or reason_code in {"linked_primary_defect", "evaluation_window_not_mature"}
         )
         affirmative = (
             (
                 affirmative_override
                 and status == "not_applicable"
+                and bool(set(fact_refs) & set(evidence_snapshot.document_refs))
+            )
+            or (
+                material_review_active()
+                and rule_id in {"LX0609-06-03-02", "LX0609-06-03-03", "LX0609-06-03-04"}
+                and status == "not_applicable"
+                and reason_code == "evaluation_window_not_mature"
                 and bool(set(fact_refs) & set(evidence_snapshot.document_refs))
             )
             or (
@@ -3975,10 +4069,8 @@ async def execute_luxian_0609_native_exam_lab_rules(
                         )
                     except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable):
                         pass
-                routine_lab_coverage = (
-                    True
-                    if source_coverage_proven(evidence_materials, "labtest_master", "labtest_item_report")
-                    else None
+                routine_lab_coverage = source_coverage_proven(
+                    evidence_materials, "labtest_master", "labtest_item_report"
                 )
                 outcome = evaluate_routine_lab_presence(
                     rule_id=routine_id,
@@ -4124,6 +4216,7 @@ async def execute_luxian_0609_native_exam_lab_rules(
                     emit_typed("LX0609-06-03-02", "technical_error", "privacy_guard_blocked")
                     typed_processed.add("LX0609-06-03-02")
             horizon_basis, horizon_moment = evaluation_horizon(evidence_snapshot, evidence_materials)
+            snapshot_clock = _parse_current_visit_time(getattr(evidence_snapshot, "created_at", None))
             for rule_id in handbook_report_ids:
                 if rule_id in typed_processed:
                     continue
@@ -4137,6 +4230,7 @@ async def execute_luxian_0609_native_exam_lab_rules(
                     handbook_ledger,
                     horizon_basis=horizon_basis,
                     culture_absence_verified=culture_verified,
+                    snapshot_created_at=snapshot_clock,
                 )
                 eval_status = evaluation.status
                 eval_reason = evaluation.reason_code
@@ -4202,9 +4296,11 @@ async def execute_luxian_0609_native_exam_lab_rules(
                     eval_refs,
                     display_facts=evaluation.display_facts,
                     affirmative_override=bool(
-                        rule_id == "LX0609-06-03-02"
-                        and culture_verified
-                        and eval_status == "not_applicable"
+                        eval_status == "not_applicable"
+                        and (
+                            eval_reason == "evaluation_window_not_mature"
+                            or (rule_id == "LX0609-06-03-02" and culture_verified)
+                        )
                     ),
                 )
                 typed_processed.add(rule_id)
@@ -4528,15 +4624,26 @@ async def execute_luxian_0609_native_exam_lab_rules(
                 if horizon_observation is not None and horizon_observation.reason_code
                 else None
             )
-            # MEDQC-CTMRI-FIX-01（06-01-02）：当 exam_master 缺失/为空且存在未关联到正式报告的有效 CT/MRI
-            # 医嘱时（如东华现场模式 A：report 无 order_id），独立以医嘱驱动投影评价全部有效 CT/MRI 医嘱，
-            # 锚点严格取 prescribed_datetime、窗为 [入院时间, prescribed_datetime]，绝不回退 report_time-48h，
-            # 并将 06-01-04/05 与 06-01-02 彻底隔离。
+            # MEDQC-CTMRI-FIX-01 / X02 / X03（06-01-02）：
+            # 1) exam_master 缺失且存在未关联正式报告的有效 CT/MRI 医嘱（模式 A）；或
+            # 2) 自动材料审阅下 exam_master 存在，但存在未关联到任何主表/正式报告的有效非“新开”CT/MRI 医嘱
+            #    （如另一条额外医嘱 X02 或主表缺 order_id 外键 X03）；
+            # 均独立以医嘱驱动投影评价全部有效 CT/MRI 医嘱，锚点严格取 prescribed_datetime、
+            # 窗为 [入院时间, prescribed_datetime]，绝不遗漏医嘱或误用 exam_time/report_time。
             if (
                 "LX0609-06-01-02" in eligible_rule_ids
-                and not rows_by_source.get("exam_master")
                 and bool(_effective_target_orders(rows_by_source, fact_kind="exam"))
-                and _has_unmatched_effective_exam_orders(rows_by_source)
+                and (
+                    (
+                        not rows_by_source.get("exam_master")
+                        and _has_unmatched_effective_exam_orders(rows_by_source)
+                    )
+                    or (
+                        material_review_active()
+                        and bool(rows_by_source.get("exam_master"))
+                        and _has_unmatched_active_exam_orders_with_master(rows_by_source)
+                    )
+                )
             ):
                 active_course_keys_010_od = tuple(
                     key for key in _COURSE_SOURCE_KEYS
@@ -4555,7 +4662,8 @@ async def execute_luxian_0609_native_exam_lab_rules(
                 od_scope_complete = (
                     not material_review_active() and evidence_materials.permits_absence("daily_course_record")
                 ) or (
-                    bool(od_proj.course_texts) and not od_proj.course_projection_truncated
+                    bool(od_proj.course_texts or od_proj.course_candidates)
+                    and not od_proj.course_projection_truncated
                     and not od_proj.course_time_incomplete
                     and (
                         sample_course_candidates_read(evidence_materials, active_course_keys_010_od)
@@ -5307,7 +5415,9 @@ async def execute_luxian_0609_native_exam_lab_rules(
                     ):
                         emit_typed(rule_id, "data_gap", "target_report_missing")
                         typed_processed.add(rule_id)
-                    elif any("event_binding" in event.conflict_roles for event in events):
+                    elif any("event_binding" in event.conflict_roles for event in events) and not (
+                        family == "exam" and exam_events_have_isolated_unbound_only(events)
+                    ):
                         emit_typed(
                             rule_id,
                             "data_gap",
@@ -5791,18 +5901,30 @@ async def execute_luxian_0609_native_exam_lab_rules(
                                 )
                                 for ev_fact, ev_out in outcome.events
                             )
-                            outcome = replace(
-                                outcome,
-                                status="not_applicable",
-                                reason_code="linked_primary_defect",
-                                events=exempted_events,
+                            gap_event_out = next(
+                                (ev_out for _, ev_out in exempted_events if ev_out.status == "data_gap"),
+                                None,
                             )
-                            dedup_extra = {
-                                "dedup_group_key": group_key,
-                                "linked_primary_rule_id": primary_rule,
-                                "is_deduction_counted": False,
-                                "linked_defect_note": f"结果完全未记录，已由主责规则（{primary_rule}）判违规，不重复扣分",
-                            }
+                            if gap_event_out is not None:
+                                outcome = replace(
+                                    outcome,
+                                    status="data_gap",
+                                    reason_code=gap_event_out.reason_code,
+                                    events=exempted_events,
+                                )
+                            else:
+                                outcome = replace(
+                                    outcome,
+                                    status="not_applicable",
+                                    reason_code="linked_primary_defect",
+                                    events=exempted_events,
+                                )
+                                dedup_extra = {
+                                    "dedup_group_key": group_key,
+                                    "linked_primary_rule_id": primary_rule,
+                                    "is_deduction_counted": False,
+                                    "linked_defect_note": f"结果完全未记录，已由主责规则（{primary_rule}）判违规，不重复扣分",
+                                }
                     if (
                         rule_id == "LX0609-06-03-04"
                         and outcome.status == "not_applicable"
@@ -5828,6 +5950,7 @@ async def execute_luxian_0609_native_exam_lab_rules(
                             facts=facts,
                             projection=projection,
                             outcome=outcome,
+                            unrecorded_positions=unrecorded_result_positions[family],
                         )
                         if base_display is not None and dedup_extra:
                             base_display = {**base_display, **dedup_extra}
@@ -5997,18 +6120,30 @@ async def execute_luxian_0609_native_exam_lab_rules(
                                 )
                                 for ev_fact, ev_out in outcome.events
                             )
-                            outcome = replace(
-                                outcome,
-                                status="not_applicable",
-                                reason_code="linked_primary_defect",
-                                events=exempted_events,
+                            gap_event_out = next(
+                                (ev_out for _, ev_out in exempted_events if ev_out.status == "data_gap"),
+                                None,
                             )
-                            dedup_extra = {
-                                "dedup_group_key": group_key,
-                                "linked_primary_rule_id": primary_rule,
-                                "is_deduction_counted": False,
-                                "linked_defect_note": f"结果完全未记录，已由主责规则（{primary_rule}）判违规，不重复扣分",
-                            }
+                            if gap_event_out is not None:
+                                outcome = replace(
+                                    outcome,
+                                    status="data_gap",
+                                    reason_code=gap_event_out.reason_code,
+                                    events=exempted_events,
+                                )
+                            else:
+                                outcome = replace(
+                                    outcome,
+                                    status="not_applicable",
+                                    reason_code="linked_primary_defect",
+                                    events=exempted_events,
+                                )
+                                dedup_extra = {
+                                    "dedup_group_key": group_key,
+                                    "linked_primary_rule_id": primary_rule,
+                                    "is_deduction_counted": False,
+                                    "linked_defect_note": f"结果完全未记录，已由主责规则（{primary_rule}）判违规，不重复扣分",
+                                }
                     if (
                         rule_id == "LX0609-06-03-04"
                         and outcome.status == "not_applicable"
@@ -6036,6 +6171,7 @@ async def execute_luxian_0609_native_exam_lab_rules(
                                     facts=rule_text_facts,
                                     projection=projection,
                                     outcome=outcome,
+                                    unrecorded_positions=unrecorded_result_positions[family],
                                 ),
                                 conflicts=result_conflicts if rule_id == "LX0609-06-01-04" else {},
                                 projection=projection,

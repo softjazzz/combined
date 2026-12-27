@@ -512,7 +512,7 @@ async def test_unavailable_or_missing_required_source_preserves_source_unavailab
                     {"exam_id": "SYN-E1", "exam_name": "胸部CT平扫", "exam_time": "2026-09-01 09:00:00"},
                 ),
             },
-            ("data_gap", "target_report_missing"),
+            ("non_compliant", "requirement_violated"),
         ),
         (CULTURE_RULE, {}, ("not_applicable", "trigger_absent_complete")),
         (CULTURE_RULE, _culture_rows(1), ("compliant", "requirement_satisfied")),
@@ -534,7 +534,7 @@ async def test_unavailable_or_missing_required_source_preserves_source_unavailab
                     {"horizon_date": "2026-09-05", "basis": "discharge_date", "row_ref": "h1"},
                 ),
             },
-            ("data_gap", "target_report_missing"),
+            ("non_compliant", "requirement_violated"),
         ),
         (
             CULTURE_RULE,

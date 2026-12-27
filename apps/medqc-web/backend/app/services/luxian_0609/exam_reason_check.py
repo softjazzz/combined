@@ -46,7 +46,7 @@ REASON_VALIDATION_VERSION = "exam-reason-pair-completion-v2"
 REASON_TYPES = ("reason_stated",)
 QUOTE_TYPES = ("reason_stated", "plan_without_purpose", "result_restatement", "other_exam", "none")
 PROTOCOL_ATTEMPTS = 2
-MAX_COURSE_CHARS = 6000
+MAX_COURSE_CHARS = 48000
 MAX_PROMPT_CHARS = 60000
 MAX_QUOTE_CHARS = 80
 MAX_REPORT_HINT_CHARS = 200
@@ -162,6 +162,10 @@ def _normalize(text: str) -> str:
 def _course_text(projection: ExamLabTextProjection, ref: str) -> str:
     candidate = (projection.course_candidates or {}).get(ref)
     return str(candidate[0] if candidate else "")
+
+
+def _doc_text_truncated(projection: ExamLabTextProjection, ref: str) -> bool:
+    return len(redact_luxian_0609_patient_privacy(_course_text(projection, ref))) > MAX_COURSE_CHARS
 
 
 def _targets(projection: ExamLabTextProjection) -> dict[int, _Target]:
@@ -287,6 +291,7 @@ def _parse(
             or payload["schema_version"] != SCHEMA_VERSION or not isinstance(payload["docs"], list)):
         raise ValueError("invalid response schema")
     seen: set[tuple[int, str]] = set()
+    covered: set[tuple[int, str]] = set()
     issues: list[_RetryIssue] = []
     expected = {position: target.refs for position, target in targets.items()}
     stated: dict[int, list[str]] = {position: [] for position in targets}
@@ -309,6 +314,9 @@ def _parse(
         before = len(issues)
         if kind not in REASON_TYPES:
             # 其余类别只说明未写原因，下游不用其引文；模型多给了也不核、不重试（2026-10-23 输出精简）。
+            # 但若单篇病程正文仍被截断，绝不得将截断后的阴性结果当作完整覆盖而覆盖主抽取已找到的原因（X04）。
+            if not _doc_text_truncated(projection, ref):
+                covered.add(key)
             continue
         normalized_quote = _normalize(quote)
         if not normalized_quote or len(quote) > MAX_QUOTE_CHARS:
@@ -322,6 +330,7 @@ def _parse(
             continue
         if kind in REASON_TYPES:
             stated[position].append(ref)
+            covered.add(key)
     evidence_failed = bool(issues)
     for position, refs in expected.items():
         for ref in refs:
@@ -329,9 +338,9 @@ def _parse(
                 issues.append(_coverage_issue(None, position, ref))
     if evidence_failed or not seen or (issues and not allow_partial):
         raise _RetryViolation(issues)
-    complete = {position for position, refs in expected.items() if all((position, ref) in seen for ref in refs)}
+    complete = {position for position, refs in expected.items() if all((position, ref) in covered for ref in refs)}
     return ({position: tuple(refs) for position, refs in stated.items() if refs or position in complete},
-            frozenset(seen))
+            frozenset(covered))
 
 
 _RETRY_HINTS = {
