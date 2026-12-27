@@ -530,15 +530,16 @@ def test_p1_07_01_and_02_coverage_79_99_vs_80_00_exact_boundary() -> None:
 
 
 def test_p1_07_03_and_04_coverage_100_with_unevaluated_or_missing_critical_rule() -> None:
+    # 使用正式启用规则 LX0609-04-02-01 作为关键/否决规则（暂停规则 LX0609-04-02-06 的冻结占位按 SC02 不进入正式分母）
     crit_std = _standard(
         items=[
-            {"group_name": "死亡与讨论", "rule_id": "LX0609-04-02-06", "deduction": 10.0, "is_veto": True, "enabled": True},
+            {"group_name": "手术文书", "rule_id": "LX0609-04-02-01", "deduction": 10.0, "is_veto": True, "enabled": True},
         ]
     )
-    # 场景 3：10 条合规 + 关键规则为 not_executed (policy_definition_pending)
-    # R3-04 口径：not_executed 不得从分母扣除，真实覆盖率为 10/11 (90.9%) 且因关键规则未评价暂未评级
+    # 场景 3：10 条合规 + 正式启用关键规则为 not_executed
+    # R3-04 + SC02 口径：正式启用规则的 not_executed 不得从分母扣除，真实覆盖率为 10/11 (90.9%) 且因关键规则未评价暂未评级
     items_unexec = [_item(f"LX0609-C-{i:02d}", "compliant") for i in range(10)] + [
-        _item("LX0609-04-02-06", "not_executed", reason_code="policy_definition_pending")
+        _item("LX0609-04-02-01", "not_executed", reason_code="policy_definition_pending")
     ]
     scored_3 = score_result(items_unexec, crit_std)
     assert scored_3["evaluable_numerator"] == 10
@@ -546,7 +547,7 @@ def test_p1_07_03_and_04_coverage_100_with_unevaluated_or_missing_critical_rule(
     assert scored_3["evaluable_coverage"] == pytest.approx(10 / 11, abs=1e-4)
     assert scored_3["grade_withheld"] is True
     assert scored_3["grade"] is None
-    assert scored_3["unevaluated_critical_rule_ids"] == ["LX0609-04-02-06"]
+    assert scored_3["unevaluated_critical_rule_ids"] == ["LX0609-04-02-01"]
     assert "critical_rule_not_evaluated" in scored_3["grade_withheld_reasons"]
 
     # 场景 4：关键规则记录整体缺失，其余 10 条合规
@@ -556,10 +557,10 @@ def test_p1_07_03_and_04_coverage_100_with_unevaluated_or_missing_critical_rule(
     assert scored_4["evaluable_numerator"] == 10
     assert scored_4["evaluable_denominator"] == 11
     assert scored_4["evaluable_coverage"] == pytest.approx(10 / 11, abs=1e-4)
-    assert scored_4["missing_result_rule_ids"] == ["LX0609-04-02-06"]
+    assert scored_4["missing_result_rule_ids"] == ["LX0609-04-02-01"]
     assert scored_4["grade_withheld"] is True
     assert scored_4["grade"] is None
-    assert scored_4["unevaluated_critical_rule_ids"] == ["LX0609-04-02-06"]
+    assert scored_4["unevaluated_critical_rule_ids"] == ["LX0609-04-02-01"]
     assert "critical_rule_not_evaluated" in scored_4["grade_withheld_reasons"]
     assert "missing_included_results" in scored_4["grade_withheld_reasons"]
 

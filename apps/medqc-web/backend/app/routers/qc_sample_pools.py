@@ -2015,6 +2015,15 @@ async def run_sample_pool_intrinsic_validation(
             "selected_rule_ids": requested_selected_rule_ids,
             "selected_record_ids": record_ids if selected_record_count else [],
             "scoped_customer_rule_ids": selected_customer_delivery_rule_ids,
+            "formal_evaluation_rule_ids": (
+                [
+                    rid
+                    for rid in rule_ids
+                    if str(rid).strip().upper() not in get_luxian_0609_acceptance_only_rule_ids()
+                ]
+                if rule_set_key == LUXIAN_0609_QC_RULE_SET_KEY
+                else list(rule_ids)
+            ),
             # 仅用于任务摘要，执行范围仍由上面的冻结计划决定。
             "acceptance_only_rule_ids": [
                 rid for rid in selected_customer_delivery_rule_ids

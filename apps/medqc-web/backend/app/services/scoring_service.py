@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from decimal import Decimal, ROUND_HALF_UP
+from functools import lru_cache
+import re
 from typing import Any, Iterable, Mapping, Sequence
 
 _CENT = Decimal("0.01")
@@ -20,7 +22,21 @@ _BUILTIN_DEDUP_GROUPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("critical_value_disposition", "LX0609-06-04-02", ("LX0609-06-04-01",)),
     ("death_record_missing", "LX0609-04-02-06", ("LX0609-04-02-08", "LX0609-04-02-09")),
     ("consultation_recommendation_disposition", "LX0609-03-01-04", ("LX0609-03-01-05",)),
+    ("transfer_record_missing", "LX0609-10-02-02", ("LX0609-10-02-01",)),
 )
+
+_CONSULTATION_DEDUP_RULES: frozenset[str] = frozenset(
+    {"LX0609-03-01-04", "LX0609-03-01-05"}
+)
+_CONSULTATION_HASHED_MEASURE_RE = re.compile(r"^m_[0-9a-fA-F]{6,}$")
+_CONSULTATION_TEMPORAL_MODIFIER_RE = re.compile(
+    r"(?:明晨|今晨|今日|今天|明天|明日|次日|当日|当天|择期|择日|近期|随时|必要时|定期|动态|及时|尽快|尽早|按时|立即|急查|急行|即刻|早日)"
+)
+_CONSULTATION_LEADING_VERB_RE = re.compile(
+    r"^(?:建议|可|请|考虑|予以|给予|予|加用|使用|应用|口服|静脉|静推|静滴|完善|复查|查|行|做|进行|接受|继续|维持|该|此|上述|相关|进一步|再)+"
+)
+_CONSULTATION_NON_WORD_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9]+")
+_CONSULTATION_GENERIC_MEASURE_RE = re.compile(r"^(?:检查|治疗|操作|处理|手术治疗)+$")
 
 _DEATH_RECORD_SINGLETON_RULES: frozenset[str] = frozenset(
     {"LX0609-04-02-06", "LX0609-04-02-08", "LX0609-04-02-09"}
@@ -97,7 +113,39 @@ def _can_merge_as_same_defect(
     if _is_forbidden_merge_pair(rule_a, rule_b):
         return bool(actual_a and actual_b and actual_a == actual_b)
 
+    # B1 转科口径硬边界：10-02-01（时限）已书写但超 24h（threshold_exceeded）绝不被 10-02-02（存在性缺失）免扣。
+    if frozenset({rule_a, rule_b}) == {"LX0609-10-02-01", "LX0609-10-02-02"}:
+        meta_01 = meta_a if rule_a == "LX0609-10-02-01" else meta_b
+        ekey_01 = str(meta_01.get("effective_event_key") or "").strip()
+        if ekey_01.endswith(":late"):
+            return False
+        if (
+            str(meta_01.get("reason_code") or "").strip().lower() == "threshold_exceeded"
+            and not ekey_01.endswith(":missing")
+        ):
+            return False
+
     return True
+
+
+def _normalize_consultation_dedup_key(rule_id: str, token: str) -> str:
+    """Z02 兼容回退：对 03-01-04/03-01-05 带事件前缀的可读措施键剥离纯时间修饰词（如明晨/今日/明天），
+    同时严格保留会诊事件前缀与临床措施核心，绝不合并不同会诊或不同建议。
+    """
+    if rule_id not in _CONSULTATION_DEDUP_RULES or ":" not in token:
+        return token
+    prefix, measure = token.rsplit(":", 1)
+    if not prefix or not measure or _CONSULTATION_HASHED_MEASURE_RE.fullmatch(measure):
+        return token
+    cleaned = _CONSULTATION_NON_WORD_RE.sub("", measure.strip())
+    if not cleaned:
+        return token
+    stripped = _CONSULTATION_LEADING_VERB_RE.sub("", cleaned)
+    stripped = _CONSULTATION_TEMPORAL_MODIFIER_RE.sub("", stripped)
+    stripped = _CONSULTATION_LEADING_VERB_RE.sub("", stripped)
+    if len(stripped) < 2 or _CONSULTATION_GENERIC_MEASURE_RE.fullmatch(stripped):
+        return token
+    return f"{prefix}:{stripped.upper()}"
 
 
 def _norm_event_token(value: Any) -> str:
@@ -145,8 +193,56 @@ def _extract_reliable_event_key(sources: Sequence[Mapping[str, Any]]) -> str:
     return ""
 
 
-def _extract_reliable_event_keys(sources: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
-    """提取同规则单条结果承载的多个可靠事件/缺陷槽位键（如 03-01-04/05 的逐会诊逐措施键）。"""
+def _extract_non_compliant_event_result_keys(
+    sources: Sequence[Mapping[str, Any]],
+    *,
+    top_key: str,
+) -> tuple[str, ...]:
+    """X11 逐事件键回退：当多事件规则未显式提供 dedup_event_keys 时，从 event_results 提取全部实际违规事件键。
+
+    仅在至少存在 2 个事件明细且能取得可靠事件标识（每事件自带可靠键，或顶层已存在可靠事件键证明非未证实身份）时生效，
+    绝不为无可靠事件标识的条目伪造槽位键。
+    """
+    for src in sources:
+        event_results = src.get("event_results")
+        if not isinstance(event_results, (list, tuple)) or len(event_results) < 2:
+            continue
+        non_compliant_entries = [
+            ev
+            for ev in event_results
+            if isinstance(ev, Mapping)
+            and str(ev.get("event_status") or ev.get("status") or "").strip().lower()
+            in {"non_compliant", "failed"}
+        ]
+        if not non_compliant_entries:
+            continue
+        derived: list[str] = []
+        all_identifiable = True
+        for ev in non_compliant_entries:
+            ev_key = _extract_reliable_event_key([ev])
+            if not ev_key and top_key:
+                ev_pos = ev.get("event_position")
+                ev_time = _norm_event_token(
+                    ev.get("report_time") or ev.get("order_time") or ev.get("transfer_order_time")
+                )
+                if type(ev_pos) is int and ev_pos >= 1:
+                    ev_key = f"event_pos:{ev_pos}|time:{ev_time}" if ev_time else f"event_pos:{ev_pos}"
+            if not ev_key:
+                all_identifiable = False
+                break
+            if ev_key not in derived:
+                derived.append(ev_key)
+        if all_identifiable and derived:
+            return tuple(sorted(derived))
+    return ()
+
+
+def _extract_reliable_event_keys(
+    sources: Sequence[Mapping[str, Any]],
+    *,
+    rule_id: str = "",
+) -> tuple[str, ...]:
+    """提取同规则单条结果承载的多个可靠事件/缺陷槽位键（如 03-01-04/05、06-01-04/05、10-02-01/02 的逐事件键）。"""
     collected: list[str] = []
     for key in ("dedup_event_keys", "event_keys"):
         for src in sources:
@@ -154,12 +250,19 @@ def _extract_reliable_event_keys(sources: Sequence[Mapping[str, Any]]) -> tuple[
             if isinstance(raw_list, (list, tuple)):
                 for raw_val in raw_list:
                     token = _norm_event_token(raw_val)
-                    if token and token not in collected:
-                        collected.append(token)
+                    if token:
+                        token = _normalize_consultation_dedup_key(rule_id, token)
+                        if token not in collected:
+                            collected.append(token)
         if collected:
             return tuple(sorted(collected))
     single = _extract_reliable_event_key(sources)
-    return (single,) if single else ()
+    multi_from_events = _extract_non_compliant_event_result_keys(sources, top_key=single)
+    if multi_from_events:
+        return multi_from_events
+    if single:
+        return (_normalize_consultation_dedup_key(rule_id, single),)
+    return ()
 
 
 def _extract_linkage_meta(item: Mapping[str, Any]) -> dict[str, Any]:
@@ -187,7 +290,7 @@ def _extract_linkage_meta(item: Mapping[str, Any]) -> dict[str, Any]:
         return None
 
     rule_id = _norm_rule_id(item.get("rule_id") or item.get("rule_code"))
-    event_keys = _extract_reliable_event_keys(sources)
+    event_keys = _extract_reliable_event_keys(sources, rule_id=rule_id)
     event_key = event_keys[0] if event_keys else ""
     independent_defect = _first_bool("independent_defect") is True
     effective_event_keys: tuple[str, ...] = event_keys
@@ -201,6 +304,7 @@ def _extract_linkage_meta(item: Mapping[str, Any]) -> dict[str, Any]:
 
     return {
         "rule_id": rule_id,
+        "reason_code": _first_str("reason_code").lower(),
         "dedup_group_key": _first_str("dedup_group_key"),
         "linked_primary_rule_id": _norm_rule_id(
             _first_str("linked_primary_rule_id", "primary_defect_rule_id", "dedup_primary_rule_id")
@@ -220,6 +324,7 @@ def _extract_linkage_meta(item: Mapping[str, Any]) -> dict[str, Any]:
 def _merge_slot_meta(existing: dict[str, Any], incoming: dict[str, Any]) -> None:
     """顺序无关地合并同 (rule_id, effective_event_key) 槽位元数据。"""
     for str_key in (
+        "reason_code",
         "dedup_group_key",
         "linked_primary_rule_id",
         "linked_defect_note",
@@ -662,6 +767,47 @@ def _format_score_number(score: Decimal | float) -> str:
     return format(dec.normalize(), "f")
 
 
+@lru_cache(maxsize=1)
+def _luxian_0609_non_formal_rule_sets() -> tuple[frozenset[str], frozenset[str]]:
+    """从总表读取 LX0609 暂停规则集合与仅验收规则集合（用于 SC02 分母净化）。"""
+    from .luxian_0609.phase_scope import (
+        get_luxian_0609_acceptance_only_rule_ids,
+        load_luxian_0609_phase_scope,
+    )
+
+    paused_phase_rules = frozenset(
+        entry.rule_id
+        for entry in load_luxian_0609_phase_scope()
+        if entry.phase_status != "phase_1_target"
+    )
+    acceptance_only_rules = get_luxian_0609_acceptance_only_rule_ids()
+    return paused_phase_rules, acceptance_only_rules
+
+
+def _is_frozen_paused_placeholder_item(
+    raw: Mapping[str, Any],
+    rule_id: str,
+    paused_phase_rules: frozenset[str],
+    explicit_paused_rules: frozenset[str] = frozenset(),
+) -> bool:
+    """识别默认交付中冻结的暂停占位条目（绝不把正式启用规则的真实 not_executed 当作暂停占位）。"""
+    raw_status = str(raw.get("status") or raw.get("result_status") or "").strip().lower()
+    reason_code = str(raw.get("reason_code") or "").strip().lower()
+    if raw_status != "not_executed" or reason_code != "policy_definition_pending":
+        return False
+    meta = raw.get("metadata")
+    exec_source = (
+        str(meta.get("execution_source") or "").strip().lower()
+        if isinstance(meta, Mapping)
+        else ""
+    )
+    return (
+        rule_id in paused_phase_rules
+        or rule_id in explicit_paused_rules
+        or exec_source == "lx0609_phase_gate"
+    )
+
+
 def evaluate_coverage_and_grade_protection(
     items: Iterable[Mapping[str, Any]],
     standard: Mapping[str, Any] | None = None,
@@ -669,13 +815,15 @@ def evaluate_coverage_and_grade_protection(
     institute_id: str = "",
     department_name: str = "",
     included_rule_ids: Iterable[str] | None = None,
+    paused_rule_ids: Iterable[str] | None = None,
 ) -> dict[str, Any]:
-    """按 #15 B 与 R3-04 计算可评价覆盖率及暂不出具最终等级保护条件。
+    """按 #15 B、R3-04 与 SC02 计算可评价覆盖率及暂不出具最终等级保护条件。
 
-    覆盖率公式（严禁静默从分母剔除缺失结果或 not_executed 规则）：
+    覆盖率公式（严禁静默从分母剔除正式启用规则的缺失结果或真实 not_executed；
+    同时冻结暂停占位规则与仅验收规则绝不得进入正式评级分母）：
         evaluable_denominator = len(formal_included_rules) - confirmed_not_applicable_count
         evaluable_coverage = (compliant_count + non_compliant_count) / evaluable_denominator
-    仅已确认不适用（S03）从分母扣除；S04/S05/S06/S07/未返回结果/not_executed 全部保留在分母。
+    仅已确认不适用（S03）从分母扣除；S04/S05/S06/S07/未返回结果/正式规则 not_executed 全部保留在分母。
     分母为 0 时绝对不得输出 100% 覆盖率或正式等级（输出 0.0 / 暂未评级）。
     满足以下任一条件即 grade_withheld=True：
       1) evaluable_coverage < 0.80（或分母为 0）
@@ -688,6 +836,10 @@ def evaluate_coverage_and_grade_protection(
 
     norm_inst = str(institute_id or "").strip()
     norm_dept = str(department_name or "").strip()
+    paused_phase_rules, acceptance_only_rules = _luxian_0609_non_formal_rule_sets()
+    explicit_paused_rules = frozenset(
+        _norm_rule_id(rid) for rid in (paused_rule_ids or ()) if _norm_rule_id(rid)
+    )
 
     # 同一规则去重（若同 rule_id 重复出现，按更保守优先级合并，保证顺序无关；
     # not_executed (None) 优先级高于 S01/S03，避免未完成项被局部合规掩盖）
@@ -703,12 +855,22 @@ def evaluate_coverage_and_grade_protection(
     }
     by_rule: dict[str, dict[str, Any]] = {}
     rule_all_codes: dict[str, set[str | None]] = {}
+    rule_all_paused_placeholders: dict[str, bool] = {}
     for raw in items:
         if not isinstance(raw, Mapping):
             continue
         rule_id = _norm_rule_id(raw.get("rule_id") or raw.get("rule_code") or raw.get("qc_point_id"))
         if not rule_id:
             continue
+        is_placeholder = _is_frozen_paused_placeholder_item(
+            raw, rule_id, paused_phase_rules, explicit_paused_rules
+        )
+        if rule_id not in rule_all_paused_placeholders:
+            rule_all_paused_placeholders[rule_id] = is_placeholder
+        else:
+            rule_all_paused_placeholders[rule_id] = (
+                rule_all_paused_placeholders[rule_id] and is_placeholder
+            )
         projected = project_seven_state_status(raw)
         rule_all_codes.setdefault(rule_id, set()).add(projected["business_status_code"])
         existing = by_rule.get(rule_id)
@@ -716,6 +878,14 @@ def evaluate_coverage_and_grade_protection(
             existing["business_status_code"], 0
         ):
             by_rule[rule_id] = projected
+
+    # 仅在条目确实全部为冻结暂停占位时排除；若历史任务真实执行了该规则（非占位）则原样保留。
+    paused_placeholder_rules: set[str] = {
+        rid for rid, all_placeholder in rule_all_paused_placeholders.items() if all_placeholder
+    }
+    for rid in explicit_paused_rules:
+        if rid not in by_rule or rule_all_paused_placeholders.get(rid, False):
+            paused_placeholder_rules.add(rid)
 
     configured_by_rule: dict[str, Mapping[str, Any]] = {}
     has_standard_items = False
@@ -765,6 +935,10 @@ def evaluate_coverage_and_grade_protection(
     else:
         evaluation_scope_status = "unknown"
         formal_included_rules = set(by_rule.keys())
+
+    # SC02：冻结暂停规则占位与仅验收规则绝不得进入正式评级分母或关键规则未评清单
+    formal_included_rules -= paused_placeholder_rules
+    formal_included_rules -= acceptance_only_rules
 
     seven_state_counts: dict[str, int] = {
         "S01": 0,

@@ -8,7 +8,10 @@ import json
 from typing import Any
 
 from ..case_identity import CaseRef
-from ..luxian_0609.phase_scope import frozen_luxian_0609_delivery_scope
+from ..luxian_0609.phase_scope import (
+    frozen_luxian_0609_delivery_scope,
+    get_luxian_0609_acceptance_only_rule_ids,
+)
 from .canonical_result_store import (
     keyed_ref, validated_customer_explanation,
 )
@@ -47,6 +50,43 @@ def saved_record_rule_scope(filters: Mapping[str, Any], ref: CaseRef) -> list[st
     if not scoped or not set(scoped) <= set(scope):
         raise ValueError("saved_record_scope_invalid")
     return scoped
+
+
+def saved_record_formal_rule_scope(filters: Mapping[str, Any], ref: CaseRef) -> list[str]:
+    """解析单病例冻结的正式实评规则清单（不含暂停占位、仅门控及仅验收规则）。
+
+    与 :func:`saved_record_rule_scope`（完整冻结交付清单，含暂停占位）严格分离：
+    - 保留历史任务的冻结边界（如旧任务 59 启用 + 24 暂停 -> 返回 59 条）；
+    - 默认交付 83 条（55 启用 + 28 暂停）-> 返回 55 条；
+    - 仅验收规则（如 04-01-02/04-03-01）绝不进入正式实评清单。
+    """
+    delivery_scope = saved_record_rule_scope(filters, ref)
+    excluded: set[str] = set(get_luxian_0609_acceptance_only_rule_ids())
+    for excl_key in (
+        "paused_customer_rule_ids",
+        "gate_only_customer_rule_ids",
+        "acceptance_only_rule_ids",
+    ):
+        raw_values = filters.get(excl_key)
+        if raw_values is None:
+            continue
+        if not isinstance(raw_values, (list, tuple)) or any(
+            not isinstance(item, str) for item in raw_values
+        ):
+            raise ValueError("saved_record_scope_invalid")
+        excluded.update(item.strip().upper() for item in raw_values if item.strip())
+
+    raw_formal = filters.get("formal_evaluation_rule_ids")
+    if isinstance(raw_formal, (list, tuple)) and raw_formal and all(
+        isinstance(item, str) and item.strip() for item in raw_formal
+    ):
+        formal_set = {item.strip().upper() for item in raw_formal}
+        return [
+            rid
+            for rid in delivery_scope
+            if rid in formal_set and rid not in excluded
+        ]
+    return [rid for rid in delivery_scope if rid not in excluded]
 
 
 @dataclass(frozen=True)
