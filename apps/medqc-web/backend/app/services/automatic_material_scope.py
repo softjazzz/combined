@@ -415,6 +415,14 @@ def _resolve_scoped_required_sources(
             ) and getattr(item, "dimensions", ()):
                 candidates = item.dimensions
                 break
+    if candidates is None and decision.rule_id == "LX0609-03-01-04":
+        from .luxian_0609.native_consultation_episode_execution import (
+            get_consultation_scoped_required_sources,
+        )
+        candidates = get_consultation_scoped_required_sources(
+            getattr(decision, "snapshot_hash", ""),
+            decision.rule_id,
+        )
     if candidates is None or isinstance(candidates, (str, bytes)):
         return None
     try:

@@ -1434,10 +1434,11 @@ async def test_typed_04_and_05_mixed_declined_and_missing_emit_identical_single_
                     "items": [
                         {
                             "ref": "consultation_record-1",
-                            "action_quote": "建议复查血清电解质",
-                            "followup_state": "absent",
-                            "evidence_ref": "",
-                            "evidence_quote": "",
+                            "action_index": 1,
+                            "resolution": "unresolved",
+                            "consultation_comm_quote": "",
+                            "followup_ref": "",
+                            "refusal_quote": "",
                         }
                     ],
                 }
