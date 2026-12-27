@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import re
 from typing import Any, Mapping, Sequence
 
@@ -176,6 +176,7 @@ _SCOPE_GAP_KINDS = frozenset({
     "order_source_query_error",
 })
 _NON_TARGET_REPORT_STATUSES = frozenset({"formal_report", "pending_or_unavailable"})
+_REPORT_MISSING_ATTRIBUTIONS = frozenset({"report_issuance_or_archiving_gap"})
 
 
 def course_text(row: Mapping[str, Any]) -> str:
@@ -460,6 +461,7 @@ class SourceRows:
     unavailable: bool = False
     error: bool = False
     query_complete: bool = False
+    absence_proven: bool = False
 
 
 @dataclass(frozen=True, repr=False)
@@ -529,6 +531,7 @@ def _read_source(snapshot: Luxian0609EvidenceSnapshot, materials: Luxian0609Evid
             # 逐次核对报告只使用实际读取状态。旧培养规则与评估截止来源保留原合同。
             (key == HORIZON_SOURCE or not material_review_active()) and materials.permits_absence(key),
             query_complete=True,
+            absence_proven=materials.permits_absence(key),
         )
     except EvidenceMaterialTruncated:
         return SourceRows((), False, truncated=True)
@@ -918,6 +921,11 @@ def finish_evaluation(
             display["scope_gap_kind"] = scope_gap_kind
         if non_target_reports:
             display["non_target_reports"] = [dict(item) for item in non_target_reports[:MAX_NON_TARGET_REPORTS]]
+    if status == "non_compliant" and any(
+        item.status == "non_compliant" and item.issue == "report_missing" for item in findings
+    ):
+        # 用户确认口径 B3：明确标注报告出具/归档完整性缺件属性，绝不直接认定临床医生未分析。
+        display["report_missing_attribution"] = "report_issuance_or_archiving_gap"
     ref_sources = [ref for item in findings for ref in item.refs]
     if rule_id == "LX0609-06-01-03" and status != "not_applicable":
         ref_sources.extend(extra_refs)
@@ -925,14 +933,67 @@ def finish_evaluation(
     return HandbookEvaluation(rule_id, status, reason, refs, display)
 
 
+def _parse_iso_naive(value: Any) -> datetime | None:
+    text = clean(value)
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone(timedelta(hours=8))).replace(tzinfo=None)
+    return parsed
+
+
+def _event_performed_moment(event: HandbookEvent) -> datetime | None:
+    moments = [
+        parsed
+        for _, row in event.rows
+        for field in ("exam_time", "exam_datetime", "performed_datetime")
+        if (parsed := _parse_iso_naive(row.get(field))) is not None
+    ]
+    return max(moments) if moments else None
+
+
+_CT_MRI_REPORT_TURNAROUND_HOURS = 48
+
+
 def _evaluate_ct_mri_report_completeness(
-    rule_id: str, ledger: HandbookLedger,
+    rule_id: str,
+    ledger: HandbookLedger,
+    *,
+    horizon_basis: str = "",
+    snapshot_created_at: datetime | None = None,
 ) -> HandbookEvaluation:
-    """LX0609-06-01-03 证据优先口径：有材料即直接读取并逐项展示，不因 coverage='unknown' 阻断。"""
+    """LX0609-06-01-03 证据优先口径与确认口径 B3：有材料即直接读取并逐项展示；
+
+    仅当 1) 检查确已执行（含 exam_master）且事件唯一；2) 规定评价时限已到（出院终末或已超 48h 报告时限）；
+    3) 报告来源完整证明已具备且无孤立错键报告；4) 应有正式报告确实缺失 四项均满足时判报告完整性缺陷（S02）。
+    在院未到期判 evaluation_window_not_mature；来源或关联未证保持 S04 保护。
+    """
     exam_events = ledger.events["exam"]
     master_src = ledger.sources["exam_master"]
     report_src = ledger.sources["exam_item_report"]
     order_src = ledger.sources[ORDER_SOURCE]
+    orphan_formal_report = any(
+        not ev.rows and ev.reports and ev.formal_report_present and not ev.excluded
+        for ev in exam_events
+    )
+    report_scope_ready_for_absence = (
+        report_src.absence_proven
+        and master_src.query_complete
+        and report_src.query_complete
+        and "exam" not in ledger.overflow
+        and not report_src.truncated
+        and not master_src.truncated
+        and not orphan_formal_report
+    )
+    eval_clock = (
+        snapshot_created_at.astimezone(timezone(timedelta(hours=8))).replace(tzinfo=None)
+        if snapshot_created_at is not None and snapshot_created_at.tzinfo is not None
+        else snapshot_created_at
+    )
 
     pacs_complete_and_matched = (
         master_src.query_complete
@@ -966,6 +1027,19 @@ def _evaluate_ct_mri_report_completeness(
         report_result = ""
         report_time = ""
         order_status = _event_order_status(event)
+        performed_at = _event_performed_moment(event) if bool(event.rows) else None
+        event_mature = horizon_basis == "discharge" or (
+            horizon_basis == ""
+            and eval_clock is not None
+            and performed_at is not None
+            and eval_clock - performed_at >= timedelta(hours=_CT_MRI_REPORT_TURNAROUND_HOURS)
+        )
+        event_not_yet_due = horizon_basis == "running" or (
+            horizon_basis == ""
+            and eval_clock is not None
+            and performed_at is not None
+            and timedelta(0) <= eval_clock - performed_at < timedelta(hours=_CT_MRI_REPORT_TURNAROUND_HOURS)
+        )
         if event.excluded:
             status, issue = "not_applicable", "no_performed_event"
         elif not event.association_resolved:
@@ -980,8 +1054,16 @@ def _evaluate_ct_mri_report_completeness(
             report_result = _report_result_summary(event.reports)
             report_time = report_time_text(event.reports)
         elif event.reports:
-            status, issue = "data_gap", "report_content_unavailable"
+            status, issue = (
+                ("not_applicable", "report_not_yet_due")
+                if bool(event.rows) and event.pending and horizon_basis == "running"
+                else ("data_gap", "report_content_unavailable")
+            )
             report_time = report_time_text(event.reports)
+        elif bool(event.rows) and report_scope_ready_for_absence and event_mature:
+            status, issue = "non_compliant", "report_missing"
+        elif bool(event.rows) and event_not_yet_due and (horizon_basis == "running" or report_scope_ready_for_absence):
+            status, issue = "not_applicable", "report_not_yet_due"
         else:
             status, issue = "data_gap", "report_missing"
         findings.append(
@@ -1078,11 +1160,26 @@ def evaluate_report_completeness(
     *,
     horizon_basis: str = "",
     culture_absence_verified: bool = False,
+    snapshot_created_at: datetime | None = None,
 ) -> HandbookEvaluation:
-    """horizon_basis 仅对培养生效：discharge=出院终末，running=在院运行中。"""
+    """horizon_basis：discharge=出院终末，running=在院运行中（口径 B3 对 CT/MRI 与培养统一生效）。"""
     if rule_id == "LX0609-06-01-03":
-        return _evaluate_ct_mri_report_completeness(rule_id, ledger)
+        return _evaluate_ct_mri_report_completeness(
+            rule_id, ledger, horizon_basis=horizon_basis, snapshot_created_at=snapshot_created_at,
+        )
     culture = REPORT_RULES[rule_id] == "culture"
+    master_src = ledger.sources["labtest_master"]
+    report_src = ledger.sources["labtest_item_report"]
+    can_confirm_missing_report = (
+        culture
+        and horizon_basis == "discharge"
+        and report_src.absence_proven
+        and master_src.query_complete
+        and report_src.query_complete
+        and "culture" not in ledger.overflow
+        and not report_src.truncated
+        and not master_src.truncated
+    )
     findings: list[HandbookFinding] = []
     for event in ledger.events[REPORT_RULES[rule_id]]:
         if event.excluded:
@@ -1100,9 +1197,13 @@ def evaluate_report_completeness(
                 else ("data_gap", "report_content_unavailable")
             )
         elif culture and horizon_basis == "discharge":
-            # 完整性仅证明本地读取完成，出院不证明源系统确认缺报告。
-            # 当前合同没有可区分同步/关联缺口的权威否定凭据。
-            status, issue = "data_gap", "report_missing"
+            # 用户确认口径 B3：仅当已执行且事件唯一、出院评价时限已到、报告来源完整证明已具备
+            # 且正式报告确实缺失四项均满足时，判报告完整性缺陷（S02）；否则保持 S04 保护。
+            status, issue = (
+                ("non_compliant", "report_missing")
+                if bool(event.rows) and can_confirm_missing_report
+                else ("data_gap", "report_missing")
+            )
         elif culture and horizon_basis == "running":
             status, issue = "not_applicable", "report_not_yet_due"
         else:
@@ -1145,7 +1246,11 @@ def safe_handbook_display_facts(rule_id: str, raw: Any) -> dict[str, Any] | None
         return None
     family = REPORT_RULES[rule_id]
     required_keys = {"verification_kind", "subject", "requirement", "checked_sources", "event_count", "event_results", "review_scope_complete"}
-    optional_top_keys = {"scope_gap_kind", "non_target_reports"} if rule_id == "LX0609-06-01-03" else set()
+    optional_top_keys = (
+        {"scope_gap_kind", "non_target_reports", "report_missing_attribution"}
+        if rule_id == "LX0609-06-01-03"
+        else {"report_missing_attribution"}
+    )
     raw_keys = set(raw)
     if not required_keys.issubset(raw_keys) or raw_keys - required_keys - optional_top_keys:
         return None
@@ -1221,4 +1326,9 @@ def safe_handbook_display_facts(rule_id: str, raw: Any) -> dict[str, Any] | None
                 return None
             safe_non_targets.append(dict(nt))
         result["non_target_reports"] = safe_non_targets
+    if "report_missing_attribution" in raw:
+        attribution = raw.get("report_missing_attribution")
+        if attribution not in _REPORT_MISSING_ATTRIBUTIONS:
+            return None
+        result["report_missing_attribution"] = attribution
     return result

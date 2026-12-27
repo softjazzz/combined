@@ -339,6 +339,29 @@ def _uses_multi_event_schema(projection: ExamLabTextProjection) -> bool:
     )
 
 
+_CULTURE_COURSE_SPECIMEN_PATTERNS: Mapping[str, re.Pattern[str]] = {
+    "血": re.compile(
+        r"(?:(?:静脉|动脉|外周|双侧|需氧|厌氧|全)?血(?:液)?(?:细菌|真菌|微生物|一般细菌|普通细菌)?(?:培养|药敏)"
+        r"|血(?:液)?标本|(?:培养|药敏)[^。；;\n]{0,8}标本[：:为是]?\s*血)"
+    ),
+    "尿": re.compile(
+        r"(?:(?:中段|清洁中段|导尿|留置)?尿(?:液)?(?:细菌|真菌|微生物|一般细菌|普通细菌)?(?:培养|药敏)"
+        r"|尿(?:液)?标本|(?:培养|药敏)[^。；;\n]{0,8}标本[：:为是]?\s*尿)"
+    ),
+    "痰": re.compile(
+        r"(?:痰(?:液)?(?:细菌|真菌|微生物|一般细菌|普通细菌)?(?:培养|药敏)"
+        r"|痰(?:液)?标本|(?:培养|药敏)[^。；;\n]{0,8}标本[：:为是]?\s*痰)"
+    ),
+    "导管": re.compile(r"(?:导管(?:尖端)?(?:细菌|真菌|微生物)?(?:培养|药敏)|导管(?:尖端)?标本)"),
+    "脑脊液": re.compile(r"(?:脑脊液(?:细菌|真菌|微生物)?(?:培养|药敏)|脑脊液标本)"),
+    "胸水": re.compile(r"(?:胸(?:腔积)?[水液](?:细菌|真菌|微生物)?(?:培养|药敏)|胸(?:腔积)?[水液]标本)"),
+    "腹水": re.compile(r"(?:腹(?:腔积)?[水液](?:细菌|真菌|微生物)?(?:培养|药敏)|腹(?:腔积)?[水液]标本)"),
+    "分泌物": re.compile(r"(?:分泌物(?:细菌|真菌|微生物)?(?:培养|药敏)|分泌物标本)"),
+    "伤口": re.compile(r"(?:伤口(?:分泌物)?(?:细菌|真菌|微生物)?(?:培养|药敏)|伤口标本)"),
+    "脓液": re.compile(r"(?:脓(?:液)?(?:细菌|真菌|微生物)?(?:培养|药敏)|脓(?:液)?标本)"),
+}
+
+
 def _event_identity_mentions_course(
     event: ExamLabSingleEvent, course_text: str
 ) -> bool:
@@ -352,25 +375,16 @@ def _event_identity_mentions_course(
         return False
     if event.family == "culture":
         # 培养/药敏病程不能仅凭“培养、药敏、抗感染”等通用词归属。
-        # 如果报告身份已经给出标本类型，则病程出现另一种明确标本时，
-        # 不能把该病程当作本次培养事件的处置证据（例如尿培养与导管尖端培养）。
-        specimen_tokens = (
-            "血",
-            "尿",
-            "痰",
-            "导管",
-            "脑脊液",
-            "胸水",
-            "腹水",
-            "分泌物",
-            "伤口",
-            "脓液",
-        )
+        # 如果报告身份已经给出标本类型，则病程明确出现另一种培养/药敏标本时
+        # （例如尿培养与导管尖端培养、血培养），不能把该病程当作本次培养事件的处置证据；
+        # L02：不得将“血压平稳”“血糖”“尿量”等普通生命体征/症状中的单字误判为血/尿标本。
         event_specimens = {
-            token for token in specimen_tokens if token in identity
+            token for token in _CULTURE_COURSE_SPECIMEN_PATTERNS if token in identity
         }
         course_specimens = {
-            token for token in specimen_tokens if token in text
+            token
+            for token, pattern in _CULTURE_COURSE_SPECIMEN_PATTERNS.items()
+            if pattern.search(text)
         }
         if event_specimens and course_specimens:
             return bool(event_specimens & course_specimens)
@@ -763,6 +777,65 @@ def _event_identity(family: str, row: Mapping[str, Any], index: int) -> str:
     return f"unbound:{index}"
 
 
+def _imaging_modalities(text: str) -> frozenset[str]:
+    found: set[str] = set()
+    for token in re.findall(r"(?<![A-Za-z])(?:CTA?|MR[IA]?)(?![A-Za-z])|计算机断层|磁共振|核磁", text or "", flags=re.I):
+        upper = token.upper()
+        if upper.startswith("CT") or token == "计算机断层":
+            found.add("CT")
+        else:
+            found.add("MRI")
+    return frozenset(found)
+
+
+def _imaging_site_tokens(text: str) -> frozenset[str]:
+    return frozenset(
+        token
+        for raw in re.findall(r"[\u4e00-\u9fff]{2,}", text or "")
+        for token in (re.sub(r"检查|报告|平扫|增强|螺旋|影像|磁共振|核磁|计算机断层|关节", "", raw),)
+        if len(token) >= 2
+    )
+
+
+def exam_events_have_isolated_unbound_only(events: Sequence[ExamLabSingleEvent]) -> bool:
+    """X08：判断事件集中仅存在与所有已绑定事件模态、部位、时间均明确互斥的无键报告。
+
+    重复同类检查或模态/部位/时间可能重叠的无键报告仍返回 False，保留整组关联保护。
+    """
+    if len(events) < 2:
+        return False
+    bound = [ev for ev in events if "event_binding" not in ev.conflict_roles]
+    unbound = [ev for ev in events if "event_binding" in ev.conflict_roles]
+    if not bound or not unbound:
+        return False
+    if any(not ev.target_confirmed or ev.family != "exam" for ev in bound):
+        return False
+    for u_ev in unbound:
+        if (
+            u_ev.family != "exam"
+            or not u_ev.target_confirmed
+            or u_ev.conflict_roles != frozenset({"event_binding"})
+            or u_ev.report_time is None
+        ):
+            return False
+        u_modes = _imaging_modalities(u_ev.identity_text)
+        u_sites = _imaging_site_tokens(u_ev.identity_text)
+        if len(u_modes) != 1 or not u_sites:
+            return False
+        for b_ev in bound:
+            b_modes = _imaging_modalities(b_ev.identity_text)
+            b_sites = _imaging_site_tokens(b_ev.identity_text)
+            if len(b_modes) != 1 or not b_modes.isdisjoint(u_modes):
+                return False
+            if b_ev.report_time is None or b_ev.report_time == u_ev.report_time:
+                return False
+            if b_sites and any(
+                u_s in b_s or b_s in u_s for u_s in u_sites for b_s in b_sites
+            ):
+                return False
+    return True
+
+
 def _imaging_identity_text(row: Mapping[str, Any]) -> str:
     return " ".join(
         _clean(row.get(field))
@@ -988,6 +1061,15 @@ def build_exam_lab_text_projection(
         )
         if family == "exam":
             order_time, order_prescribed_time_missing = _linked_exam_order_time_info(rows, exam_order_rows)
+            if order_time is None and not order_prescribed_time_missing and any(
+                not _is_excluded_exam_order(row)
+                and IMAGING_PATTERN.search(_clean(row.get("order_name")))
+                and not is_imaging_supply(_clean(row.get("order_name")))
+                for row in exam_order_rows
+            ):
+                # X03：本次住院存在有效 CT/MRI 医嘱但检查主表/报告缺少 order_id 外键时，
+                # 绝不得回退扫描时间（exam_time）或报告时间作为检查前原因的锚点。
+                order_prescribed_time_missing = True
             order_names = _linked_exam_order_names(rows, exam_order_rows)
         else:
             order_time, order_prescribed_time_missing = None, False

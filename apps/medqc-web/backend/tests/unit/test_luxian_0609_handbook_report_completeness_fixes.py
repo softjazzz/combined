@@ -1181,7 +1181,7 @@ async def test_06_03_02_all_formal_all_running_pending_and_discharge_gaps() -> N
     assert (r_pend.final_state.value, r_pend.reason_code) == ("not_applicable", "evaluation_window_not_mature")
     assert f_pend["findings"] == "微生物培养检查报告尚未出具，暂不评价。"
 
-    # 3. 出院时仍缺报告（不能显示成“仍在待报”）
+    # 3. 出院时仍缺报告（确认口径 B3：已执行、事件唯一、出院到期且来源覆盖完整 -> 报告完整性缺陷 S02）
     missing_2 = {
         ORDER_SOURCE: _culture_event_2_pending()[ORDER_SOURCE],
         "labtest_master": _culture_event_2_pending()["labtest_master"],
@@ -1189,9 +1189,10 @@ async def test_06_03_02_all_formal_all_running_pending_and_discharge_gaps() -> N
     r_miss, f_miss = await _run_end_to_end(
         CULTURE_RULE, rows_by_source=_merge_rows(_culture_event_1_rows(), missing_2), horizon=HORIZON_DISCHARGE
     )
-    assert (r_miss.final_state.value, r_miss.reason_code) == ("data_gap", "target_report_missing")
+    assert (r_miss.final_state.value, r_miss.reason_code) == ("non_compliant", "requirement_violated")
+    assert f_miss["customer_display_facts"]["report_missing_attribution"] == "report_issuance_or_archiving_gap"
     assert "仍在待报" not in f_miss["findings"]
-    assert "无法完整确认微生物培养检查报告是否齐全" in f_miss["findings"]
+    assert "未找到对应报告" in f_miss["findings"]
 
     # 4. 出院时报告内容不可用（占位文本）
     r_unavail, f_unavail = await _run_end_to_end(

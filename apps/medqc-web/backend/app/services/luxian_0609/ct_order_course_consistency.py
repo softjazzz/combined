@@ -507,8 +507,9 @@ def build_ct_review_input(
             "no_performed_event" if event.excluded
             else "association_unresolved" if not event.association_resolved or not event.orders
             else "execution_unconfirmed" if not event.performed and not order_driven_eligible
-            # 检查执行与报告正式发布是两项事实，沿用台账的判定，不向模型转交暂存或撤回的报告。
-            else "report_content_unavailable" if observed_only and not event.formal_report_present and not order_driven_eligible
+            # 检查执行与报告正式发布是两项事实：已有未正式发布的暂存/待审报告时不向模型转交；
+            # 但已证执行（exam_master 确认）且当前无正式报告时，仍须核对医嘱与病程是否存在实质矛盾（X01）。
+            else "report_content_unavailable" if observed_only and bool(event.reports) and not event.formal_report_present and not order_driven_eligible
             else "course_content_unavailable" if observed_only and not clauses and missing_content_sources
             else "executed_order_without_course" if not clauses
             else None
@@ -542,7 +543,9 @@ def build_ct_review_input(
     report_positions = {
         position
         for position in eligible
-        if events[position - 1].formal_report_present or order_driven_mode
+        if events[position - 1].formal_report_present
+        or (observed_only and events[position - 1].performed)
+        or order_driven_mode
     }
     active_required_sources = {
         key for key in required_sources

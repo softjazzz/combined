@@ -403,6 +403,7 @@ def safe_exam_lab_customer_display_facts(
         "is_deduction_counted",
         "linked_defect_note",
         "event_key",
+        "dedup_event_keys",
     }
     if normalized_rule_id == "LX0609-06-01-02":
         allowed_event_keys.update(
@@ -568,6 +569,22 @@ def safe_exam_lab_customer_display_facts(
             if not isinstance(val, str) or not val.strip() or len(val) > 200 or "\n" in val or "\r" in val:
                 return None
             facts[dedup_str_key] = val.strip()
+    if "dedup_event_keys" in raw:
+        raw_dedup_keys = raw["dedup_event_keys"]
+        if (
+            not isinstance(raw_dedup_keys, list)
+            or not 1 <= len(raw_dedup_keys) <= 32
+            or any(
+                not isinstance(item, str)
+                or not item.strip()
+                or len(item) > 200
+                or "\n" in item
+                or "\r" in item
+                for item in raw_dedup_keys
+            )
+        ):
+            return None
+        facts["dedup_event_keys"] = list(dict.fromkeys(item.strip() for item in raw_dedup_keys))
     if "is_deduction_counted" in raw:
         if type(raw["is_deduction_counted"]) is not bool:
             return None
@@ -1010,6 +1027,7 @@ def build_text_outcome_display_facts(
     event_source_document_refs: Sequence[Mapping[str, str]] = (),
     include_data_gap: bool = False,
     include_event_technical_error: bool = False,
+    dedup_event_keys: Sequence[str] = (),
 ) -> Mapping[str, Any] | None:
     """输出报告/检查事件、响应病程和时窗事实；仅公开受控元数据，不公开病程正文。"""
 
@@ -1198,6 +1216,15 @@ def build_text_outcome_display_facts(
     event_key = _clean(getattr(event, "event_key", ""))
     if event_key:
         facts["event_key"] = event_key[:200]
+    cleaned_dedup_keys = tuple(
+        dict.fromkeys(
+            token[:200]
+            for raw_token in dedup_event_keys
+            if (token := _clean(raw_token))
+        )
+    )
+    if cleaned_dedup_keys:
+        facts["dedup_event_keys"] = list(cleaned_dedup_keys)[:32]
     if rule_id == "LX0609-06-01-05" and fact.positive_state == "positive":
         report_result_texts: list[str] = []
         total_chars = 0
