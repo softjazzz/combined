@@ -728,10 +728,18 @@ async def test_typed_mdt_missing_or_nonlevel_uses_only_trigger_surgery_evidence(
     )
 
     assert execution.decisions[0].reason_code == expected_reason
-    assert set(execution.decisions[0].fact_refs) == _material_document_refs(
+    expected_refs = _material_document_refs(
         session,
         "surgery_record",
     )
+    if surgical_level == "四级":
+        # P03：四级手术缺失 MDT 时必须同时绑定 presurg_discussion 来源观察，供来源覆盖证明校验。
+        expected_refs = expected_refs | {
+            obs.snapshot_ref.removeprefix("sha256:")
+            for obs in session.snapshot.observations
+            if obs.source_key == "presurg_discussion"
+        }
+    assert set(execution.decisions[0].fact_refs) == expected_refs
     _, result = _aggregate_typed(session, execution)
     assert result["status"] == expected_status
     assert _customer_evidence_coordinates(result) == {
@@ -1557,7 +1565,7 @@ async def test_source_failure_is_sanitized_data_gap(monkeypatch):
         ({"discuss_staff": "骨科甲主任医师、麻醉科乙主任医师"}, "present", "compliant", 1),
         ({"v2_schema": {"discuss_staff": "骨科甲医师、麻醉科乙医师"}}, "present", "compliant", 1),
         ({}, "absent", "data_gap", 0),
-        ({"discuss_staff": ""}, "absent", "non_compliant", 0),
+        ({"discuss_staff": ""}, "absent", "data_gap", 0),
         ({"discuss_staff": "甲" * 3001}, "absent", "data_gap", 0),
         ({"discuss_staff": "甲医师", "record_time": None}, "absent", "data_gap", 0),
         (

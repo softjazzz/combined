@@ -170,6 +170,7 @@ def bind_and_reduce_luxian_0609_rule_decisions(
     expected_rule_ids: tuple[str, ...],
     snapshot: Luxian0609EvidenceSnapshot,
     evidence_materials: Luxian0609EvidenceMaterialStore | None = None,
+    customer_display_facts: object = None,
 ) -> tuple[ReducedRuleDecision, ...]:
     """逐规则校验 snapshot/ref；伪绑定只污染该规则，不回退旧链。"""
 
@@ -232,6 +233,23 @@ def bind_and_reduce_luxian_0609_rule_decisions(
     from ..automatic_material_scope import guard_bound_rule_decision
     from ..material_review import material_review_active
 
+    from collections.abc import Mapping
+
+    rule_metadata_by_id: dict[str, Mapping[str, object]] = {}
+    if isinstance(customer_display_facts, Mapping):
+        for rid, facts in customer_display_facts.items():
+            if isinstance(rid, str) and isinstance(facts, Mapping):
+                rule_metadata_by_id[rid] = facts
+    elif customer_display_facts is not None:
+        for entry in customer_display_facts:
+            if (
+                isinstance(entry, tuple)
+                and len(entry) == 2
+                and isinstance(entry[0], str)
+                and isinstance(entry[1], Mapping)
+            ):
+                rule_metadata_by_id[entry[0]] = entry[1]
+
     # 同一批只建一次索引，并经唯一来源护栏核验一次，不跨模块重复判断。
     observations = {item.source_key: item for item in snapshot.observations}
     contracts = {item.rule_id: item for item in load_luxian_0609_rule_contracts()}
@@ -275,6 +293,7 @@ def bind_and_reduce_luxian_0609_rule_decisions(
                 source_keys=consumed_keys,
                 selected=selected,
                 fallback_source_keys=fallback_keys,
+                rule_metadata=rule_metadata_by_id.get(decision.rule_id),
             )
         try:
             reduced.append(reduce_luxian_0609_rule_decision(bound))

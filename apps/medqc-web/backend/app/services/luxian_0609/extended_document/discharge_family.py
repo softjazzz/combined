@@ -340,6 +340,100 @@ class _FormalDischargeMedication:
     identity_names: tuple[str, ...]
     alias_pairs: tuple[tuple[str, str], ...] = ()
     source_indexes: tuple[tuple[int, int], ...] = ()
+    single_doses: tuple[tuple[str, str], ...] = ()
+
+
+_DOSE_QUANTITY_RE = re.compile(
+    r"^(?:每次|单次|一次)?\s*(\d+(?:\.\d+)?)\s*([a-zA-Zμµ\u4e00-\u9fff]+)\s*$"
+)
+_DOSE_UNIT_ALIASES = {
+    "ug": "μg",
+    "µg": "μg",
+    "mcg": "μg",
+    "mg": "mg",
+    "g": "g",
+    "ml": "ml",
+    "l": "l",
+    "u": "单位",
+    "iu": "iu",
+}
+
+
+def _normalize_single_dose_unit(unit: str) -> str:
+    cleaned = re.sub(r"\s+", "", unit).strip()
+    if not cleaned:
+        return ""
+    lowered = cleaned.lower()
+    return _DOSE_UNIT_ALIASES.get(lowered, lowered)
+
+
+def _parse_single_dose_pair(raw_dose: Any, raw_unit: Any = "") -> tuple[float, str] | None:
+    dose_text = _clean(raw_dose)
+    unit_text = _clean(raw_unit)
+    if not dose_text:
+        return None
+    if unit_text:
+        try:
+            value = float(dose_text)
+        except ValueError:
+            return None
+        norm_unit = _normalize_single_dose_unit(unit_text)
+        return (value, norm_unit) if value > 0 and norm_unit else None
+    match = _DOSE_QUANTITY_RE.fullmatch(dose_text)
+    if match is None:
+        return None
+    try:
+        value = float(match.group(1))
+    except ValueError:
+        return None
+    norm_unit = _normalize_single_dose_unit(match.group(2))
+    return (value, norm_unit) if value > 0 and norm_unit else None
+
+
+def _detect_formal_prescription_dose_conflicts(
+    medications: Sequence[Mapping[str, Any]],
+    prescriptions: Sequence[_FormalDischargeMedication],
+) -> list[tuple[str, tuple[tuple[int, int], ...]]]:
+    """D14：处方与出院记录药名一致且双方单次剂量格式均完整、单位相同时，识别单次剂量冲突（交人工复核）。"""
+    documented = [
+        (
+            next((_clean(item.get(key)) for key in ("drug_name", "generic_name", "name") if _clean(item.get(key))), ""),
+            _parse_single_dose_pair(item.get("dose")),
+        )
+        for item in medications
+    ]
+    available = set(range(len(documented)))
+    conflicts: list[tuple[str, tuple[tuple[int, int], ...]]] = []
+    for prescription in prescriptions:
+        matched_index = next(
+            (
+                index
+                for index in available
+                if any(
+                    medication_identity_matches(documented[index][0], identity_name)
+                    for identity_name in prescription.identity_names
+                )
+            ),
+            None,
+        )
+        if matched_index is None:
+            continue
+        available.remove(matched_index)
+        parsed_rx = tuple(
+            dict.fromkeys(
+                parsed
+                for raw_d, raw_u in prescription.single_doses
+                if (parsed := _parse_single_dose_pair(raw_d, raw_u)) is not None
+            )
+        )
+        doc_dose = documented[matched_index][1]
+        if len(parsed_rx) != 1 or doc_dose is None:
+            continue
+        rx_val, rx_unit = parsed_rx[0]
+        doc_val, doc_unit = doc_dose
+        if rx_unit == doc_unit and abs(rx_val - doc_val) > 1e-6:
+            conflicts.append((prescription.display_name, prescription.source_indexes))
+    return conflicts
 
 
 def _oral_dosage_form(name: Any) -> bool:
@@ -512,8 +606,11 @@ def _formal_discharge_prescription_medications(
         if not names:
             unnamed += 1
             continue
-        # 只保留同一有效处方明细直接证明的通用名、商品名关系。
+        # 只保留同一有效处方明细直接证明的通用名、商品名关系及单次剂量字段（D14）。
         pairs = ((names[0], names[1]),) if len(names) == 2 else ()
+        dose_val = _clean(item.get("single_dose"))
+        dose_unit = _clean(item.get("single_dose_unit"))
+        dose_entries = ((dose_val, dose_unit),) if dose_val and dose_unit else ()
         existing_index = next(
             (
                 index
@@ -523,7 +620,7 @@ def _formal_discharge_prescription_medications(
             None,
         )
         if existing_index is None:
-            result.append(_FormalDischargeMedication(names[0], names, pairs, indexes))
+            result.append(_FormalDischargeMedication(names[0], names, pairs, indexes, dose_entries))
         else:
             existing = result[existing_index]
             result[existing_index] = _FormalDischargeMedication(
@@ -531,6 +628,7 @@ def _formal_discharge_prescription_medications(
                 tuple(dict.fromkeys((*existing.identity_names, *names))),
                 tuple(dict.fromkeys((*existing.alias_pairs, *pairs))),
                 (*existing.source_indexes, *indexes),
+                tuple(dict.fromkeys((*existing.single_doses, *dose_entries))),
             )
     if unnamed:
         return tuple(result), "identity_missing", unnamed
@@ -1209,9 +1307,19 @@ async def execute_discharge_family(
             continue
 
         if material_review_active() and death_state != "present":
+            from ...material_review import source_coverage_proven
+
             issue = ""
             if rule_id.startswith("LX0609-08-01-") and not discharge_rows:
-                issue = discharge_error or "source_empty"
+                # D11：08-01-01 在出院记录来源已具备完整覆盖证明且有权威出院时间时，放行至时限到期核查，不再一律锁死为 source_empty。
+                if not (
+                    rule_id == "LX0609-08-01-01"
+                    and not discharge_error
+                    and discharge_time is not None
+                    and not registration_time_conflicts
+                    and source_coverage_proven(evidence_materials, "discharge_record")
+                ):
+                    issue = discharge_error or "source_empty"
             elif rule_id in {"LX0609-08-01-01", "LX0609-08-02-01", "LX0609-08-02-02"}:
                 if registration_time_conflicts and rule_id != "LX0609-08-01-01":
                     issue = "authoritative_time_conflict"
@@ -1297,6 +1405,24 @@ async def execute_discharge_family(
             continue
 
         if rule_id == "LX0609-08-01-01":
+            from ...material_review import source_coverage_proven
+
+            discharge_coverage_proven_080101 = source_coverage_proven(
+                evidence_materials, "discharge_record"
+            )
+            horizon_date_080101 = None
+            horizon_time_080101 = None
+            if len(horizon_rows) == 1:
+                raw_h_date = horizon_rows[0].get("horizon_date")
+                raw_h_time = horizon_rows[0].get("horizon_datetime")
+                try:
+                    if raw_h_date is not None and str(raw_h_date).strip():
+                        horizon_date_080101 = datetime.fromisoformat(str(raw_h_date).strip()).date()
+                    if raw_h_time is not None and str(raw_h_time).strip():
+                        parsed_ht = datetime.fromisoformat(str(raw_h_time).strip().replace("Z", "+00:00"))
+                        horizon_time_080101 = parsed_ht.replace(tzinfo=None)
+                except ValueError:
+                    horizon_date_080101, horizon_time_080101 = None, None
             outcome = evaluate_discharge_documentation_timeliness(
                 death_state=death_state,
                 death_error=death_error,
@@ -1321,6 +1447,9 @@ async def execute_discharge_family(
                 discharge_rows=discharge_rows,
                 registration_time_conflicts=registration_time_conflicts,
                 observed=material_review_active(),
+                discharge_coverage_proven=discharge_coverage_proven_080101,
+                evaluation_horizon_date=horizon_date_080101,
+                evaluation_horizon_time=horizon_time_080101,
             )
             if outcome.display_facts is not None:
                 display.append((rule_id, outcome.display_facts))
@@ -1652,6 +1781,20 @@ async def execute_discharge_family(
                     "gap_reason": formal_prescription_error,
                     "affected_prescription_item_count": affected_prescription_item_count,
                 }))
+            elif (
+                not missing_fields
+                and formal_prescription_medications
+                and not formal_prescription_error
+                and (dose_conflicts := _detect_formal_prescription_dose_conflicts(
+                    medications, formal_prescription_medications
+                ))
+            ):
+                # D14：处方与出院记录药名一致但单次剂量明确冲突，交人工复核（S05），不自动扣分亦不误判合规。
+                final_state, reason_code = "uncertain", "evidence_conflict"
+                conflict_names = [name for name, _ in dose_conflicts]
+                prescription_refs = _prescription_omission_refs(
+                    evidence_snapshot, cache, formal_prescription_medications, conflict_names,
+                )
             else:
                 final_state = "non_compliant" if missing_fields else "compliant"
                 reason_code = "requirement_violated" if missing_fields else "requirement_satisfied"
@@ -2175,7 +2318,32 @@ async def execute_discharge_family(
                             )
                             if passage_spans:
                                 passage_facts["_approval_passages"] = passage_spans
-                            # 1. 普通上级同意或单文书已集齐三项独立证据且未撤回的自动出院（P0-1 纵深防御）
+                            # D02：先跨篇汇总已撤回/未决的自动出院事件编号，禁止单篇 active 绕过同事件撤回冲突。
+                            revoked_event_ids = {
+                                a.automatic_discharge_event_id
+                                for _, _, _, _, a in extracted_candidates
+                                if a.automatic_discharge_event_id
+                                and (
+                                    a.automatic_discharge_event_status == "revoked"
+                                    or a.opinion == "denied"
+                                )
+                            }
+                            uncertain_event_ids = {
+                                a.automatic_discharge_event_id
+                                for _, _, _, _, a in extracted_candidates
+                                if a.automatic_discharge_event_id
+                                and (
+                                    a.automatic_discharge_event_status == "uncertain"
+                                    or a.opinion == "conflicting"
+                                )
+                            }
+                            auto_event_status_conflict = any(
+                                a.automatic_discharge_event_id
+                                and a.automatic_discharge_event_status == "active"
+                                and a.automatic_discharge_event_id in (revoked_event_ids | uncertain_event_ids)
+                                for _, _, _, _, a in extracted_candidates
+                            )
+                            # 1. 普通上级同意或单文书已集齐三项独立证据且未撤回/无冲突的自动出院（P0-1 纵深防御）
                             approvals = [
                                 (row_time, time_basis, source_key, row, assertion.opinion)
                                 for source_key, row, row_time, time_basis, assertion in extracted_candidates
@@ -2192,6 +2360,11 @@ async def execute_discharge_family(
                                         and assertion.automatic_discharge_evidence.is_complete
                                         and assertion.automatic_discharge_event_status
                                         not in {"revoked", "uncertain"}
+                                        and (
+                                            not assertion.automatic_discharge_event_id
+                                            or assertion.automatic_discharge_event_id
+                                            not in (revoked_event_ids | uncertain_event_ids)
+                                        )
                                     )
                                 )
                             ]
@@ -2207,26 +2380,8 @@ async def execute_discharge_family(
                                 and assertion.automatic_discharge_evidence is not None
                                 and assertion.automatic_discharge_evidence.has_any
                             ]
-                            cross_doc_auto_unconfirmed = False
+                            cross_doc_auto_unconfirmed = auto_event_status_conflict
                             if not approvals and auto_window_candidates:
-                                revoked_event_ids = {
-                                    a.automatic_discharge_event_id
-                                    for _, _, _, _, a in extracted_candidates
-                                    if a.automatic_discharge_event_id
-                                    and (
-                                        a.automatic_discharge_event_status == "revoked"
-                                        or a.opinion == "denied"
-                                    )
-                                }
-                                uncertain_event_ids = {
-                                    a.automatic_discharge_event_id
-                                    for _, _, _, _, a in extracted_candidates
-                                    if a.automatic_discharge_event_id
-                                    and (
-                                        a.automatic_discharge_event_status == "uncertain"
-                                        or a.opinion == "conflicting"
-                                    )
-                                }
                                 active_by_event: dict[str, list[tuple[Any, str, str, Mapping[str, Any], Any]]] = {}
                                 for cand in auto_window_candidates:
                                     _, _, _, _, a = cand
@@ -2331,13 +2486,18 @@ async def execute_discharge_family(
                                     approvals,
                                     key=lambda item: (item[0], item[1] == "business_time"),
                                 )
+                                # D02：早先批准不得越过后篇上级改为附条件（conditional）或否决（denied）的决定。
                                 conflict = any(
                                     (
                                         assertion.opinion == "conflicting"
-                                        or (assertion.role == "senior" and assertion.opinion == "denied")
+                                        or (
+                                            assertion.role == "senior"
+                                            and assertion.opinion in {"denied", "conditional"}
+                                            and row is not approved_row
+                                        )
                                     )
                                     and (row_time is None or row_time >= latest)
-                                    for _, _, row_time, _, assertion in extracted_candidates
+                                    for _, row, row_time, _, assertion in extracted_candidates
                                 )
                                 if conflict:
                                     final_state, reason_code = "data_gap", "association_failed"

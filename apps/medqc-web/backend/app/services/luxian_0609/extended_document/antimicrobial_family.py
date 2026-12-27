@@ -105,12 +105,23 @@ _SPECIAL_ANTIMICROBIAL_EXPERT_SUPPORT_MARKERS = (
     "感染专家", "专家会诊", "专家查房",
 )
 # 感染科副主任医师及以上的会诊署名（用户口径 2026-10-17：主治医师、临床药师不算授权专家）。
-# 兼容“感染性疾病科”、署名括号、“副主任/主任”简写、署名后直接接“会诊/意见/指出/建议/查房/冒号/逗号”等写法；
+# 兼容“感染性疾病科”、署名括号（含职称后括号姓名如“感染科副主任医师（合成甲）”）、“副主任/主任”简写、
+# 署名后直接接“会诊/意见/指出/建议/查房/冒号/逗号”等写法；
 # 科室与职称之间不得出现其他科室或药师/药学字样，且职称后不得紧跟“药师/药学”（排除副主任药师/主任药师）。
 _SPECIAL_ANTIMICROBIAL_INFECTION_EXPERT_PATTERN = re.compile(
     r"感染(?:性疾病)?科(?:(?!药师|药学)[^。；;\n科]){0,24}?"
     r"(?:副主任(?:医师)?|主任(?:医师)?)(?!药师|药学)"
+    r"(?:\s*[（(\[【][^）)\]】\r\n]{1,16}[）)\]】])?"
     r"[\]】）)]?\s*(?:会诊|意见|指出|建议|查房|[:：,，])"
+)
+# A13：文尾独立签名落款（如“\n会诊医师签名：感染科副主任医师（合成甲）”），仅用于无非授权发言人支配的会诊正文。
+_SPECIAL_ANTIMICROBIAL_TRAILING_SIGNATURE_PATTERN = re.compile(
+    r"(?:^|\r?\n)\s*(?:会诊|查房|记录)?(?:医师|医生)?\s*签名\s*[:：]\s*"
+    r"(?:感染(?:性疾病)?科|重症医学科|ICU)"
+    r"(?:(?!药师|药学)[^。；;\r\n科]){0,24}?"
+    r"(?:副主任(?:医师)?|主任(?:医师)?)(?!药师|药学)"
+    r"(?:\s*[（(\[【][^）)\]】\r\n]{1,16}[）)\]】])?"
+    r"\s*(?:\r?\n|$)"
 )
 # 医院电子《请会诊执行记录》常写作“感染性疾病科[姓名],2026-04-07,09:59:00病史敬悉同意使用”
 # 而省略职称字样；仅在带有时间戳电子会诊落款（且非明确初级/主治/药师职称）时认定为感染科专项会诊。
@@ -315,10 +326,11 @@ def _lx0609_058_row_time(row: Mapping[str, Any]) -> datetime | None:
 
 def _has_authorized_special_antimicrobial_expert(text: str) -> bool:
     """结构识别授权专家会诊/查房（感染科副高及以上、电子感染科会诊落款、ICU高年资抗菌药权限会诊、
-    电子用药申请单副高及以上会诊意见、正式《请会诊执行记录》邀请感染科/ICU医师会诊）。"""
+    电子用药申请单副高及以上会诊意见、正式《请会诊执行记录》邀请感染科/ICU医师会诊及文尾专家签名）。"""
 
     return bool(
         _SPECIAL_ANTIMICROBIAL_INFECTION_EXPERT_PATTERN.search(text)
+        or _SPECIAL_ANTIMICROBIAL_TRAILING_SIGNATURE_PATTERN.search(text)
         or _SPECIAL_ANTIMICROBIAL_INFECTION_ECONSULT_PATTERN.search(text)
         or _SPECIAL_ANTIMICROBIAL_ICU_EXPERT_PATTERN.search(text)
         or _SPECIAL_ANTIMICROBIAL_REQUEST_SENIOR_APPROVAL_PATTERN.search(text)
@@ -551,6 +563,16 @@ def _special_approval_by_authorized_expert(text: str, quote: str) -> bool:
                 match.start(), match.end(), allow_prefix_before_header=False
             ):
                 return True
+    # A13：文尾独立签名落款（如“会诊意见：...\n会诊医师签名：感染科副主任医师（合成甲）”），
+    # 要求引文前无非授权发言人支配，且引文结束至文尾签名之间无跨段切换至非授权发言人。
+    trailing_text = text[quote_end:]
+    for match in _SPECIAL_ANTIMICROBIAL_TRAILING_SIGNATURE_PATTERN.finditer(trailing_text):
+        between = trailing_text[:match.start()]
+        if (
+            "\n\n" not in between
+            and not _SPECIAL_ANTIMICROBIAL_GOVERNING_NON_AUTH_PATTERN.search(between)
+        ):
+            return True
     return False
 
 
@@ -949,8 +971,7 @@ async def execute_antimicrobial_family(
             _special_antimicrobial_names_in,
             exclusions_checked=True,
         )
-        if resolution.time_missing_names:
-            return "data_gap", "authoritative_time_missing", None, ()
+        has_time_missing = bool(resolution.time_missing_names)
         first_events: dict[str, Any] = {}
         for event in resolution.events:
             # 用户口径（2026-10-17）：同药后续续开或调整沿用首次使用时的专家支持。
@@ -960,6 +981,8 @@ async def execute_antimicrobial_family(
                 first_events[event.antimicrobial] = event
         events = tuple(first_events.values())
         if not events:
+            if has_time_missing:
+                return "data_gap", "authoritative_time_missing", None, ()
             return "not_applicable", "trigger_absent_complete", None, ()
         documents: list[WindowDocument] = []
         for source_key, rows in (
@@ -1067,9 +1090,14 @@ async def execute_antimicrobial_family(
         elif pending:
             if any(after_frozen_horizon(event.time, antimicrobial_evaluation_horizon) for event in events):
                 return "data_gap", "authoritative_time_conflict", None, tuple(evidence)
+            if has_time_missing:
+                return "data_gap", "authoritative_time_missing", None, tuple(evidence)
             return "not_applicable", "evaluation_window_not_mature", None, tuple(evidence)
         else:
             final_state, reason_code = "non_compliant", "required_document_missing"
+        # A08：另一种药缺起点不得覆盖独立、已到期的专家支持缺失；但若其余药均合规/未成熟，则仍须回报时间缺失。
+        if has_time_missing and final_state != "non_compliant":
+            return "data_gap", "authoritative_time_missing", None, ()
         first_time = min(event.time for event in events)
         return final_state, reason_code, {
             "verification_kind": "special_antimicrobial_expert_support_check",
@@ -1273,14 +1301,18 @@ async def execute_antimicrobial_family(
                 event_windows: list[dict[str, Any]] = []
                 mature_events: list[tuple[_AntimicrobialOrderEvent, str, datetime]] = []
                 immature_states: list[str] = []
+                timed_order_events = tuple(
+                    (order, name, start) for order, name, start in order_events if start is not None
+                )
+                has_time_missing_055 = len(timed_order_events) < len(order_events)
                 if not order_events:
                     final_state, reason_code = "not_applicable", "trigger_absent_complete"
-                elif any(start is None for _, _, start in order_events):
+                elif not timed_order_events:
                     final_state, reason_code = "data_gap", "authoritative_time_missing"
                 elif antimicrobial_horizon_error:
                     final_state, reason_code = "data_gap", antimicrobial_horizon_error
                 else:
-                    for order, name, start in order_events:
+                    for order, name, start in timed_order_events:
                         assert start is not None
                         state, _, window_facts = _antimicrobial_effect_window_state(
                             start_time=start,
@@ -1594,6 +1626,9 @@ async def execute_antimicrobial_family(
                         evaluation_resolution = "unavailable"
                     else:
                         final_state, reason_code = "non_compliant", "threshold_exceeded"
+                # A08：另一种药缺起点不得掩盖独立、已到期的疗效评价缺失；但若已计时药物均合规或未到期，仍回报时间缺口。
+                if has_time_missing_055 and final_state in {"compliant", "not_applicable"}:
+                    final_state, reason_code = "data_gap", "authoritative_time_missing"
                 if final_state == "data_gap" and reason_code in {
                     "authoritative_time_missing", "authoritative_time_conflict"
                 }:
@@ -1756,8 +1791,13 @@ async def execute_antimicrobial_family(
                                 )
                             )
                         )
-                        if not complete and material_review_active():
-                            # 本次未见更早采样，保留已见检验与用药引用，不能断言未送检。
+                        specimen_coverage_proven = source_coverage_proven(
+                            evidence_materials,
+                            "labtest_master",
+                            "labtest_item_report",
+                        )
+                        if not complete and material_review_active() and not specimen_coverage_proven:
+                            # 检验来源覆盖未证时，保留已见检验与用药引用，不能断言未送检。
                             final_state = "data_gap"
                             reason_code = "candidate_scope_incomplete" if pathogen_rows else "source_empty"
                         else:

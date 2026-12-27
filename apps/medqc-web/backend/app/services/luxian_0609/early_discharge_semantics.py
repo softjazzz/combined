@@ -190,8 +190,11 @@ def _clinical_row_text(source_key: str, row: Mapping[str, Any]) -> str:
     """保留临床核验记录完整脱敏正文，禁止静默截断正文后段重要治疗证据。"""
     fields = {
         "inpat_drug_order": (
-            "order_name", "drug_name", "dose", "dosage", "route", "frequency",
-            "order_status", "prescribed_datetime", "start_datetime", "stop_datetime",
+            "generic_name", "brand_name", "order_name", "drug_name", "drug_type",
+            "single_dose", "single_dose_unit", "dose", "dosage",
+            "drug_apply_method", "route", "drug_frequency", "frequency",
+            "order_status", "prescribed_datetime", "planned_start_datetime",
+            "start_datetime", "carried_datetime", "stop_datetime", "record_content",
         ),
         "surgery_record": (
             "surgery_name", "operation_name", "surgery_process", "operation_process",
@@ -262,9 +265,17 @@ def _is_authoritative_surgery_row(row: Mapping[str, Any]) -> bool:
 
 def _is_valid_drug_order_row(row: Mapping[str, Any]) -> bool:
     status = str(row.get("order_status") or row.get("status") or "").strip().lower()
-    if status in {"cancelled", "canceled", "void", "invalid", "作废", "撤销", "取消", "已取消", "已作废"}:
+    if status in {"cancelled", "canceled", "void", "invalid", "作废", "撤销", "已撤销", "取消", "已取消", "已作废"}:
         return False
-    return bool(str(row.get("order_name") or row.get("drug_name") or "").strip())
+    return bool(
+        str(
+            row.get("generic_name")
+            or row.get("brand_name")
+            or row.get("order_name")
+            or row.get("drug_name")
+            or ""
+        ).strip()
+    )
 
 
 def _has_deterministic_antitumor_drug_order(rows: Sequence[Mapping[str, Any]]) -> bool:
@@ -1212,14 +1223,10 @@ def evaluate_08_01_05_treatment_scheme_b(
     if assessment.status != "resolved":
         return "deny_exemption", ""
 
-    # 存在已实施重要药物、手术或抗肿瘤治疗却被出院记录遗漏 -> 明确强制缺失（S03/S04/S05）
-    if assessment.omitted_important_treatment_in_discharge or (
-        assessment.actual_treatment_status
-        in {"antitumor_performed", "surgery_performed", "non_antitumor_treatment_performed"}
-        and assessment.grounded_actual_treatment_span is not None
-        and assessment.grounded_actual_treatment_span.source_key != "discharge_record"
-        and not assessment.diagnostic_workup_concretely_documented
-    ):
+    # 存在已实施重要药物、手术或抗肿瘤治疗却被出院记录遗漏 -> 明确强制缺失（S03/S04/S05）。
+    # D04：若出院记录本身已写清治疗（omitted_important_treatment_in_discharge=False），
+    # 仅因模型引用了同内容日常病程片段（source_key != discharge_record），不得反判出院记录遗漏。
+    if assessment.omitted_important_treatment_in_discharge:
         return "force_missing", "omitted_important_treatment"
 
     # 不满足主动提前出院或存在相反证据/跨住院引用/未具体记载检查（S02/S07/S08/S14） -> 拒绝豁免

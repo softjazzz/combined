@@ -60,6 +60,7 @@ def evaluate_stage_summary_timeliness(
     *, registration_rows: Sequence[Mapping[str, Any]], admission_rows: Sequence[Mapping[str, Any]],
     document_rows: Mapping[str, Sequence[Mapping[str, Any]]], horizon_rows: Sequence[Mapping[str, Any]],
     source_error: str = "", document_error: str = "",
+    sources_proven: bool = False,
 ) -> StageSummaryOutcome:
     """先由实际住院区间确定是否需要核对阶段小结，再按周期核对可见文书。"""
     if source_error:
@@ -175,8 +176,8 @@ def evaluate_stage_summary_timeliness(
         return _gap("candidate_scope_incomplete")
     if low and document_error:
         return _gap(document_error)
-    # 只核对登记副本中由实际小结结束的超期区间。末尾没有文书、漏读替代来源、
-    # 过滤了未定版本或存在非目标标题时，不能用本次未见证明缺写。
+    # 只核对已证完整覆盖（登记副本或 CDM 合法覆盖证明）下的超期/缺失阶段小结。
+    # 漏读替代来源、覆盖未证、过滤了未定版本或存在非目标标题时，不能用本次未见证明缺写。
     observed_delay = False
     if low:
         if material_review_active() and events and low == high and submitted_sample_has_sources(*_TITLES):
@@ -191,7 +192,13 @@ def evaluate_stage_summary_timeliness(
                     for deadline in low
                 )
             )
-        status = "data_gap" if material_review_active() and not observed_delay else "non_compliant"
+        elif material_review_active() and sources_proven and low == high:
+            observed_delay = bool(events) and all(
+                next((source for clock, source, _ in events if clock > deadline), None) == "summary_record"
+                for deadline in low
+            )
+        proven_missing = material_review_active() and sources_proven and low == high
+        status = "data_gap" if material_review_active() and not (observed_delay or proven_missing) else "non_compliant"
     elif high or lower - start <= _PERIOD < upper - start:
         return _gap("authoritative_time_missing")
     else:

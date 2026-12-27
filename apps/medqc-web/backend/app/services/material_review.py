@@ -753,8 +753,10 @@ def course_candidates_sufficient(
     keys: Sequence[str],
     *,
     allow_submit_time_fallback: bool = False,
+    allow_empty_when_proven: bool = False,
 ) -> bool:
-    """统一核验 PDF 登记提交样本 OR CDM 合法已验证覆盖下的病程候选是否完整可读、有效且有时间。"""
+    """统一核验 PDF 登记提交样本 OR CDM 合法已验证覆盖下的病程/手术候选是否完整可读、有效且有时间。"""
+    from . import case_material_snapshot as material
     from .luxian_0609.basic_timeliness_facts import parse_authoritative_datetime
     from .luxian_0609.evidence_material import EvidenceMaterialTruncated, EvidenceMaterialUnavailable
     from .luxian_0609.positive_evidence_admission import usable_documents
@@ -763,6 +765,8 @@ def course_candidates_sufficient(
         return False
     if not source_coverage_proven(materials, *keys):
         return False
+    state = material.current()
+    tables = (state.get("tables") or {}) if isinstance(state, Mapping) else {}
     time_fields = (
         ("record_time", "record_datetime", "submit_time", "submit_datetime")
         if allow_submit_time_fallback
@@ -774,17 +778,28 @@ def course_candidates_sufficient(
             rows = materials.rows(key)
         except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
             return False
+        base_key = key.split(".")[0]
+        if base_key in tables:
+            table_rows = tables.get(base_key)
+            if not isinstance(table_rows, (list, tuple)) or len(rows) != len(table_rows):
+                return False
         if usable_documents(rows)[1]:
             return False
+        row_time_fields = ("surgery_begin_time", *time_fields) if key == "surgery_record" else time_fields
         for row in rows:
+            body = str(
+                row.get("record_content")
+                or (row.get("surgery_process") if key == "surgery_record" else "")
+                or ""
+            ).strip()
             if (
                 row.get("validation_material_state") in _UNHEALTHY_ROW_MATERIAL_STATES
-                or not str(row.get("record_content") or "").strip()
-                or not any(parse_authoritative_datetime(row.get(f)) is not None for f in time_fields)
+                or not body
+                or not any(parse_authoritative_datetime(row.get(f)) is not None for f in row_time_fields)
             ):
                 return False
             seen = True
-    return seen
+    return True if allow_empty_when_proven else seen
 
 
 def pathology_sampling_candidates_read(materials, keys) -> bool:
