@@ -39,6 +39,7 @@ from ..services.doctor_case_scope import (
     resolve_department_case_scope,
     resolve_doctor_case_scope,
     resolve_saved_result_department_scope,
+    resolve_saved_result_doctor_scope,
 )
 from ..services.medical_records.detail_service import (
     _GLOBAL_INSTITUTE_ROLES,
@@ -52,6 +53,10 @@ from ..services.ward_round_briefing import MissingRound, Window, build_brief_con
 from ..services.ward_round_briefing.ai_briefing import AiBriefingMode, generate_ai_briefing
 from ..services.ward_round_briefing.focus import focus_from_context
 from ..services.ward_round_briefing.render import render_brief
+from ..services.ward_round_overview import (
+    MAX_OVERVIEW_BATCH_SIZE,
+    collect_inpatient_batch_signals_with_status,
+)
 from ..services.patient_panorama_service import (
     build_panorama_skeleton,
     collect_case_identity_values,
@@ -302,7 +307,12 @@ def _resolve_authorized_tri_key(
             else:
                 case_scope = resolve_department_case_scope(uid)
         elif "doctor" in roles:
-            case_scope = resolve_doctor_case_scope(uid)
+            if "qc_staff" in roles:
+                case_scope = resolve_saved_result_doctor_scope(uid)
+            else:
+                case_scope = resolve_doctor_case_scope(uid)
+    if not is_full_mgmt and case_scope is None:
+        raise HTTPException(status_code=403, detail="未取得可信病历访问范围")
     if case_scope is not None:
         case_scope.require_case(iid, pid, vid)
 
@@ -703,6 +713,140 @@ class WardRoundFocusRequest(BaseModel):
 class WardRoundAiBriefingRequest(WardRoundFocusRequest):
     force_refresh: bool = False
     mode: AiBriefingMode = "auto"
+
+
+class InpatientSignalCase(BaseModel):
+    institute_id: str = Field(min_length=1, max_length=128)
+    patient_id: str = Field(min_length=1, max_length=128)
+    visit_id: str = Field(min_length=1, max_length=128)
+
+
+class InpatientSignalsRequest(BaseModel):
+    cases: list[InpatientSignalCase] = Field(default_factory=list, max_length=MAX_OVERVIEW_BATCH_SIZE)
+    lookback_hours: int = Field(default=24, ge=1, le=72)
+
+
+def _resolve_authorized_inpatient_batch(
+    request: Request,
+    current_user: Dict[str, Any],
+    cases: list[InpatientSignalCase],
+) -> tuple[list[tuple[str, str, str]], str]:
+    """批量校验权限与机构/科室/医生范围，返回授权三坐标与诚实分组标题。"""
+    if not isinstance(current_user, dict):
+        raise HTTPException(status_code=401, detail="Authentication required")
+    roles = _normalize_user_roles(current_user)
+    if not (roles & _PANORAMA_READ_ROLES):
+        raise HTTPException(status_code=403, detail="当前角色无权查看在院患者临床信号")
+
+    resolved_inst_scope = inspect_institute_scope(current_user)
+    is_global = resolved_inst_scope.kind == "global"
+    inst_scope: Optional[str] = None
+    if not is_global:
+        if resolved_inst_scope.kind != "institute" or not resolved_inst_scope.institute_id:
+            raise HTTPException(status_code=403, detail="账号缺少可信机构范围")
+        inst_scope = resolved_inst_scope.institute_id
+
+    case_scope = get_case_access_scope(request) or get_doctor_case_scope(request)
+    is_full_mgmt = bool(roles & _FULL_SAVED_RESULT_ROLES)
+    is_dept_readonly = bool(roles & DEPARTMENT_READONLY_ROLES)
+    if case_scope is None and not is_full_mgmt:
+        uid = _actor_id(current_user)
+        if not uid:
+            raise HTTPException(status_code=403, detail="缺少可信账号身份")
+        if is_dept_readonly:
+            if "qc_staff" in roles:
+                case_scope = resolve_saved_result_department_scope(uid)
+            else:
+                case_scope = resolve_department_case_scope(uid)
+        elif "doctor" in roles:
+            if "qc_staff" in roles:
+                case_scope = resolve_saved_result_doctor_scope(uid)
+            else:
+                case_scope = resolve_doctor_case_scope(uid)
+    if not is_full_mgmt and case_scope is None:
+        raise HTTPException(status_code=403, detail="未取得可信病历访问范围")
+
+    if (
+        "doctor" in roles
+        and not is_full_mgmt
+        and not is_dept_readonly
+        and case_scope is not None
+        and not is_department_case_scope(case_scope)
+    ):
+        scope_title = "我的在院患者"
+    elif is_dept_readonly or (case_scope is not None and is_department_case_scope(case_scope)):
+        scope_title = "科室在院患者"
+    else:
+        scope_title = "在院患者速览"
+
+    authorized: list[tuple[str, str, str]] = []
+    for item in cases[:MAX_OVERVIEW_BATCH_SIZE]:
+        iid = item.institute_id.strip()
+        pid = item.patient_id.strip()
+        vid = item.visit_id.strip()
+        if not (iid and pid and vid):
+            continue
+        try:
+            if not is_global and inst_scope:
+                _enforce_panorama_institute_access(
+                    current_user,
+                    inst_scope,
+                    iid,
+                    patient_id=pid,
+                    visit_id=vid,
+                )
+            if case_scope is not None:
+                case_scope.require_case(iid, pid, vid)
+        except HTTPException as exc:
+            if exc.status_code >= 500:
+                raise
+            continue
+        authorized.append((iid, pid, vid))
+    return authorized, scope_title
+
+
+@router.post("/inpatient-signals")
+async def batch_inpatient_signals(
+    request: Request,
+    payload: InpatientSignalsRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """在院患者速览轻量批量信号（0 LLM，仅查当前页 ≤25 例确定性聚合计数）。"""
+    authorized, scope_title = await run_in_threadpool(
+        _resolve_authorized_inpatient_batch,
+        request,
+        current_user,
+        payload.cases,
+    )
+    active_engine = _active_clinical_engine()
+    batch_result = await run_in_threadpool(
+        collect_inpatient_batch_signals_with_status,
+        engine=active_engine,
+        cases=authorized,
+        lookback_hours=payload.lookback_hours,
+    )
+    from datetime import datetime, timezone, timedelta
+
+    now_str = datetime.now(timezone(timedelta(hours=8))).replace(tzinfo=None, microsecond=0).isoformat(timespec="seconds")
+    return success_response(
+        data={
+            "scope_title": scope_title,
+            "data_updated_at": now_str if batch_result.signal_status != "unavailable" else "",
+            "lookback_hours": payload.lookback_hours,
+            "signal_status": batch_result.signal_status,
+            "unavailable_sources": list(batch_result.unavailable_sources),
+            "metric_availability": dict(batch_result.metric_availability),
+            "signals": batch_result.signals,
+        },
+        message=(
+            "在院患者临床信号暂不可用"
+            if batch_result.signal_status == "unavailable"
+            else "已加载在院患者临床信号（部分来源不可用）"
+            if batch_result.signal_status == "partial"
+            else "已加载在院患者临床信号"
+        ),
+        trace_id=get_trace_id(request),
+    )
 
 
 @router.post("/{visit_id}/ward-round/focus")

@@ -9,8 +9,17 @@ import MdtReviewPanel from './components/MdtReviewPanel.vue'
 import { useMdtExport } from './components/useMdtExport'
 import { useMdtReview } from './components/useMdtReview'
 
-const props = defineProps<{ caseRef: PanoramaCaseRef; materialId: string }>()
-const emit = defineEmits<{ back: []; regenerate: [draft: MdtDraft, hint: string] }>()
+const props = defineProps<{
+  caseRef: PanoramaCaseRef
+  materialId: string
+  enableHandoff?: boolean
+}>()
+const emit = defineEmits<{
+  back: []
+  regenerate: [draft: MdtDraft, hint: string]
+  'carry-to-ward-round': [points: string[]]
+  'carry-to-discharge': [points: string[]]
+}>()
 const review = useMdtReview(props)
 const {
   draft,
@@ -54,6 +63,25 @@ const declaration = computed(() => {
 const modes = { live: '在院实时', replay: '回放', post_discharge: '出院后复盘材料' }
 const scenes = { internal: '院内', remote: '远程', external: '院外' }
 const statuses = { draft: '草稿 · 待审核', reviewed: '已审核', archived: '已归档' }
+const mdtHandoffPoints = computed<string[]>(() => {
+  const d = draft.value
+  if (!d) return []
+  const items: string[] = []
+  const opinion = String(opinionText.value || '').trim()
+  if (opinion) {
+    for (const line of opinion.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
+      items.push(`MDT讨论意见：${line}`)
+    }
+  }
+  if (!items.length && Array.isArray(d.content_json?.discussion_points)) {
+    const prefix = d.status === 'reviewed' ? 'MDT讨论议题：' : 'MDT待讨论议题（草稿参考）：'
+    for (const pt of d.content_json.discussion_points) {
+      const txt = String(pt?.text || '').trim()
+      if (txt) items.push(`${prefix}${txt}`)
+    }
+  }
+  return Array.from(new Set(items)).slice(0, 6)
+})
 const sections = computed(() => (draft.value ? mdtSections(draft.value) : []))
 const SHORT_CHAPTER_TITLES: Record<string, string> = {
   '1': '基本情况',
@@ -463,6 +491,24 @@ function cancel() {
       <div class="review-top-bar__actions">
         <template v-if="draft">
           <button
+            v-if="props.enableHandoff && draft && mdtHandoffPoints.length"
+            type="button"
+            class="mdt-pill-btn"
+            data-testid="mdt-carry-ward-round-btn"
+            @click="emit('carry-to-ward-round', mdtHandoffPoints)"
+          >
+            带入查房跟进
+          </button>
+          <button
+            v-if="props.enableHandoff && draft && mdtHandoffPoints.length"
+            type="button"
+            class="mdt-pill-btn"
+            data-testid="mdt-carry-discharge-btn"
+            @click="emit('carry-to-discharge', mdtHandoffPoints)"
+          >
+            带入出院计划
+          </button>
+          <button
             v-for="(label, format) in exportLabels"
             :key="format"
             type="button"
@@ -828,7 +874,9 @@ function cancel() {
                           :key="sIdx"
                         >
                           <mark v-if="seg.mark">{{ seg.text }}</mark>
-                          <template v-else>{{ seg.text }}</template>
+                          <template v-else>
+                            {{ seg.text }}
+                          </template>
                         </template>
                       </p>
                       <p v-else>

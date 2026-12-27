@@ -3,6 +3,7 @@ import { defineStore } from 'pinia'
 import { ref, computed, readonly } from 'vue'
 import { ApiService } from '@/services/apiService'
 import { effectiveRoles } from '@/utils/effectiveRoles'
+import { clearAllCockpitSessionStorage } from '@/utils/cockpitSessionStorage'
 import type { LoginRequest, RegisterRequest } from '@/types'
 import { message } from 'ant-design-vue'
 
@@ -96,6 +97,7 @@ export const useAuthStore = defineStore('auth', () => {
           localStorage.removeItem('auth_user')
           localStorage.removeItem('medqc_user')
           localStorage.removeItem('medqc_authenticated')
+          clearAllCockpitSessionStorage()
         }
       } else {
         // 没有有效 access token，不恢复用户态，避免出现“前端已登录/接口 403”的假登录状态
@@ -103,6 +105,7 @@ export const useAuthStore = defineStore('auth', () => {
         localStorage.removeItem('auth_user')
         localStorage.removeItem('medqc_user')
         localStorage.removeItem('medqc_authenticated')
+        clearAllCockpitSessionStorage()
       }
 
       initialized.value = true
@@ -112,6 +115,7 @@ export const useAuthStore = defineStore('auth', () => {
       localStorage.removeItem('auth_user')
       localStorage.removeItem('medqc_user')
       localStorage.removeItem('medqc_authenticated')
+      clearAllCockpitSessionStorage()
     } finally {
       loading.value = false
     }
@@ -224,6 +228,7 @@ export const useAuthStore = defineStore('auth', () => {
       localStorage.removeItem('auth_user')
       localStorage.removeItem('medqc_user')
       localStorage.removeItem('medqc_authenticated')
+      clearAllCockpitSessionStorage()
 
       return { success: true }
     } catch (error) {
@@ -233,6 +238,7 @@ export const useAuthStore = defineStore('auth', () => {
       localStorage.removeItem('auth_user')
       localStorage.removeItem('medqc_user')
       localStorage.removeItem('medqc_authenticated')
+      clearAllCockpitSessionStorage()
       return { success: true }
     } finally {
       loading.value = false

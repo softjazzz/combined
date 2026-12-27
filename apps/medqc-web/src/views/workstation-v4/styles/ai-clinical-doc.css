@@ -62,9 +62,9 @@
 .ai-doc-card {
   display: flex;
   flex-direction: column;
-  gap: var(--mq-space-4);
-  min-height: 356px;
-  padding: var(--mq-space-6);
+  gap: var(--mq-space-3);
+  min-height: 288px;
+  padding: var(--mq-space-5);
   transition:
     border-color 180ms cubic-bezier(0.23, 1, 0.32, 1),
     box-shadow 180ms cubic-bezier(0.23, 1, 0.32, 1),
@@ -756,5 +756,470 @@
   .ai-doc-card__cta-arrow,
   .ai-doc-picker__row {
     transition: none;
+  }
+}
+
+/* ---------- 首页在院患者速览区 ---------- */
+.ai-doc-overview {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px 20px;
+}
+
+.ai-doc-overview__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+}
+
+.ai-doc-overview__title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ai-doc-overview__title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.ai-doc-overview__title {
+  margin: 0;
+  color: var(--mq-text-primary);
+  font-family: var(--mq-font-display);
+  font-size: var(--mq-font-16);
+  font-weight: 700;
+}
+
+.ai-doc-overview__count-pill {
+  padding: 2px 9px;
+  border: 1px solid var(--mq-info-border);
+  border-radius: var(--mq-radius-tag);
+  background: var(--mq-info-bg);
+  color: var(--mq-info-text);
+  font-size: var(--mq-font-12);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.ai-doc-overview__updated {
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
+  font-variant-numeric: tabular-nums;
+}
+
+.ai-doc-overview__kpis {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  color: var(--mq-text-secondary);
+  font-size: var(--mq-font-12);
+  font-variant-numeric: tabular-nums;
+}
+
+.ai-doc-overview__kpi strong {
+  color: var(--mq-text-primary);
+  font-weight: 700;
+}
+
+.ai-doc-overview__kpi--danger,
+.ai-doc-overview__kpi--danger strong {
+  color: var(--mq-danger-text);
+}
+
+.ai-doc-overview__kpi-sep {
+  width: 1px;
+  height: 11px;
+  background: var(--mq-border-strong);
+}
+
+.ai-doc-overview__controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ai-doc-overview__search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ai-doc-overview__input {
+  width: 220px;
+  height: 32px;
+  font-size: var(--mq-font-12);
+}
+
+.ai-doc-overview__filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.ai-doc-overview__filter-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--mq-border);
+  border-radius: var(--mq-radius-tag);
+  background: var(--mq-bg-subtle);
+  color: var(--mq-text-secondary);
+  font: inherit;
+  font-size: var(--mq-font-12);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 160ms ease, border-color 160ms ease, color 160ms ease;
+}
+
+.ai-doc-overview__filter-btn.is-active {
+  border-color: var(--mq-brand-600);
+  background: color-mix(in srgb, var(--mq-brand-600) 10%, transparent);
+  color: var(--mq-brand-600);
+  font-weight: 600;
+}
+
+.ai-doc-overview__filter-num {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.85;
+}
+
+.ai-doc-overview__state {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 20px;
+  border-radius: 12px;
+  color: var(--mq-text-secondary);
+  font-size: var(--mq-font-13);
+}
+
+.ai-doc-overview__state--warn {
+  background: var(--mq-warning-bg);
+  color: var(--mq-warning-text);
+}
+
+.ai-doc-overview__list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ai-doc-overview__row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--mq-border);
+  border-radius: 12px;
+  background: var(--mq-glass-bg-strong);
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+
+.ai-doc-overview__row:hover {
+  border-color: var(--mq-info-border);
+}
+
+.ai-doc-overview__row.is-starred {
+  border-color: color-mix(in srgb, var(--mq-warning-icon) 38%, transparent);
+  background: color-mix(in srgb, var(--mq-warning-bg) 35%, var(--mq-glass-bg-strong));
+}
+
+.ai-doc-overview__star {
+  flex-shrink: 0;
+  width: 32px;
+  height: 32px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--mq-text-tertiary);
+  font-size: 17px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.ai-doc-overview__star.is-active,
+.ai-doc-overview__star:hover {
+  color: var(--mq-warning-icon);
+  background: color-mix(in srgb, var(--mq-warning-bg) 70%, transparent);
+}
+
+.ai-doc-overview__info {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ai-doc-overview__primary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.ai-doc-overview__name {
+  color: var(--mq-text-primary);
+  font-size: var(--mq-font-14);
+  font-weight: 700;
+}
+
+.ai-doc-overview__meta,
+.ai-doc-overview__visit {
+  color: var(--mq-text-secondary);
+  font-size: var(--mq-font-12);
+}
+
+.ai-doc-overview__visit {
+  color: var(--mq-text-tertiary);
+  font-family: var(--mq-font-mono);
+}
+
+.ai-doc-overview__secondary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.ai-doc-overview__diag {
+  max-width: 340px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--mq-text-secondary);
+  font-size: var(--mq-font-12);
+}
+
+.ai-doc-overview__badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.ai-doc-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 21px;
+  padding: 0 8px;
+  border-radius: var(--mq-radius-tag);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ai-doc-badge--neutral {
+  background: var(--mq-bg-subtle);
+  color: var(--mq-text-secondary);
+  border: 1px solid var(--mq-border);
+}
+
+.ai-doc-badge--info {
+  background: var(--mq-info-bg);
+  color: var(--mq-info-text);
+  border: 1px solid var(--mq-info-border);
+}
+
+.ai-doc-badge--warn {
+  background: var(--mq-warning-bg);
+  color: var(--mq-warning-text);
+  border: 1px solid var(--mq-warning-border);
+}
+
+.ai-doc-badge--danger {
+  background: var(--mq-danger-bg);
+  color: var(--mq-danger-text);
+  border: 1px solid var(--mq-danger-border);
+}
+
+.ai-doc-badge--accent {
+  background: var(--doc-accent-ward-soft);
+  color: var(--doc-accent-ward);
+  border: 1px solid var(--doc-accent-ward-border);
+}
+
+.ai-doc-overview__actions {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ai-doc-row-btn {
+  height: 30px;
+  padding: 0 11px;
+  font-size: var(--mq-font-12);
+  font-weight: 600;
+}
+
+.ai-doc-row-btn--ward {
+  border-color: var(--doc-accent-ward-border);
+  background: var(--doc-accent-ward-soft);
+  color: var(--doc-accent-ward);
+}
+
+.ai-doc-row-btn--ward:hover {
+  border-color: var(--doc-accent-ward);
+  background: var(--doc-accent-ward);
+  color: var(--mq-bg-surface);
+}
+
+/* ---------- 作业态：可折叠左侧在院患者快切栏 ---------- */
+.ai-doc-rail-count {
+  margin-left: 4px;
+  padding: 0 6px;
+  border-radius: var(--mq-radius-tag);
+  background: var(--mq-info-bg);
+  color: var(--mq-info-text);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ai-doc-action-btn.is-starred {
+  border-color: color-mix(in srgb, var(--mq-warning-icon) 45%, transparent);
+  background: var(--mq-warning-bg);
+  color: var(--mq-warning-text);
+}
+
+.ai-doc-workspace-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-height: 0;
+}
+
+.ai-doc-workspace-body.has-rail {
+  grid-template-columns: 248px minmax(0, 1fr);
+}
+
+.ai-doc-workspace-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.ai-doc-inpatient-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  max-height: calc(100vh - 156px);
+  overflow: hidden;
+}
+
+.ai-doc-inpatient-rail__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--mq-font-13);
+  color: var(--mq-text-primary);
+}
+
+.ai-doc-inpatient-rail__state {
+  padding: 16px 8px;
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
+  text-align: center;
+}
+
+.ai-doc-inpatient-rail__list {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ai-doc-inpatient-rail__item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+}
+
+.ai-doc-inpatient-rail__item:hover {
+  background: var(--mq-bg-subtle);
+}
+
+.ai-doc-inpatient-rail__item.is-active {
+  border-color: var(--mq-info-border);
+  background: var(--mq-info-bg);
+}
+
+.ai-doc-inpatient-rail__star {
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  background: transparent;
+  color: var(--mq-warning-icon);
+  cursor: pointer;
+}
+
+.ai-doc-inpatient-rail__btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  border: 0;
+  background: transparent;
+  padding: 2px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ai-doc-inpatient-rail__name {
+  color: var(--mq-text-primary);
+  font-size: var(--mq-font-13);
+  font-weight: 600;
+}
+
+.ai-doc-inpatient-rail__sub {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--mq-text-tertiary);
+  font-size: 11px;
+}
+
+@media (max-width: 1366px) {
+  .ai-doc-workspace-body.has-rail {
+    grid-template-columns: 220px minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 1024px) {
+  .ai-doc-workspace-body.has-rail {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .ai-doc-overview__row {
+    flex-wrap: wrap;
   }
 }

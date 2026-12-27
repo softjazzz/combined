@@ -60,6 +60,103 @@ export interface RoundReview {
   availability?: { reports: number; notes: number; orders: number; plans: number; history: number }
 }
 
+export interface ClinicalTimerItem {
+  key: string
+  label: string
+  value_text: string
+  days: number
+  hours: number
+  anchor_time: string
+  detail: string
+  source_table: string
+  source_document_id: string
+  tone: 'neutral' | 'info'
+}
+
+export type PlanTrackingStatus =
+  | 'evidence_matched'
+  | 'ordered_pending_result'
+  | 'unmatched_so_far'
+
+export interface PlanTrackingItem {
+  item_id: string
+  text: string
+  action: string
+  target: string
+  site: string
+  modality: 'definite' | 'conditional' | 'uncertain'
+  condition: string
+  target_date: string
+  time_of_day: string
+  status: PlanTrackingStatus
+  status_label: string
+  status_detail: string
+  origin_time: string
+  origin_title: string
+  elapsed_hours: number
+  sources: RoundSource[]
+  followup_sources: RoundSource[]
+}
+
+export interface PlanTrackingGroup {
+  today_followup: PlanTrackingItem[]
+  tomorrow_plan: PlanTrackingItem[]
+  data_updated_at: string
+}
+
+export interface NewAbnormalAlertItem {
+  alert_id: string
+  category:
+    | 'critical_value'
+    | 'pathology'
+    | 'micro_culture'
+    | 'consultation_opinion'
+    | 'positive_exam'
+    | 'abnormal_lab'
+  category_label: string
+  title: string
+  summary: string
+  event_time: string
+  elapsed_hours: number
+  data_updated_at: string
+  sources: RoundSource[]
+}
+
+export interface InpatientSignalCase {
+  institute_id: string
+  patient_id: string
+  visit_id: string
+}
+
+export interface InpatientCaseSignal {
+  admission_days: number | null
+  post_op_days: number | null
+  new_report_count: number | null
+  new_consultation_count: number | null
+  new_critical_count: number | null
+  latest_data_time: string | null
+}
+
+export type InpatientSignalStatus = 'ok' | 'partial' | 'unavailable'
+
+export interface InpatientMetricAvailability {
+  admission?: boolean
+  post_op?: boolean
+  new_report?: boolean
+  new_consultation?: boolean
+  new_critical?: boolean
+}
+
+export interface InpatientSignalsResponse {
+  scope_title: string
+  data_updated_at: string
+  lookback_hours: number
+  signal_status?: InpatientSignalStatus
+  unavailable_sources?: string[]
+  metric_availability?: InpatientMetricAvailability
+  signals: Record<string, InpatientCaseSignal>
+}
+
 export interface RoundBrief {
   review?: RoundReview
   mode: 'live' | 'discharged' | 'replay'
@@ -75,6 +172,10 @@ export interface RoundBrief {
   history?: RoundFact[]
   reminders: string[]
   gaps: string[]
+  clinical_timers?: ClinicalTimerItem[]
+  plan_tracking?: PlanTrackingGroup
+  new_abnormal_alerts?: NewAbnormalAlertItem[]
+  data_updated_at?: string
 }
 
 export interface RoundFocus {
@@ -245,6 +346,34 @@ export async function loadRound({ visitId, ...params }: RoundRequest, signal: Ab
   }
   const response = await apiClient.get(endpoint(visitId), config)
   return unpack<RoundBrief>(response.data)
+}
+
+export async function loadInpatientSignals(
+  cases: readonly InpatientSignalCase[],
+  options: { lookbackHours?: number; signal?: AbortSignal } = {},
+): Promise<InpatientSignalsResponse> {
+  if (!cases.length) {
+    return {
+      scope_title: '在院患者速览',
+      data_updated_at: '',
+      lookback_hours: options.lookbackHours ?? 24,
+      signals: {},
+    }
+  }
+  const config: ApiRequestConfig = {
+    signal: options.signal,
+    skipErrorToast: true,
+    timeout: PATIENT_PANORAMA_SKELETON_TIMEOUT_MS,
+  }
+  const response = await apiClient.post(
+    '/api/v1/patient-panorama/inpatient-signals',
+    {
+      cases: cases.slice(0, 25),
+      lookback_hours: options.lookbackHours ?? 24,
+    },
+    config,
+  )
+  return unpack<InpatientSignalsResponse>(response.data)
 }
 
 export async function loadFocus(
