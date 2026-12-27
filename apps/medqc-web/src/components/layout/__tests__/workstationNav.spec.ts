@@ -19,6 +19,8 @@ describe('workstationNav 选中项', () => {
   it.each([
     [route(B), 'home'],
     [route(`${B}/qc-overview`), 'home'],
+    [route(`${B}/ai-clinical-doc`), 'ai-clinical-doc'],
+    [route(`${B}/ai-clinical-doc`, { tool: 'mdt', institute_id: 'H1', patient_id: 'P1', visit_id: 'V1' }), 'ai-clinical-doc'],
     [route(`${B}/worklist`), 'worklist'],
     [route(`${B}/qc-task`), 'worklist'],
     [route(`${B}/feedback`), 'feedback-worklist'],
@@ -56,6 +58,18 @@ describe('workstationNav 选中项', () => {
 describe('workstationNav 面包屑', () => {
   it('首页只显示首页', () => {
     expect(resolveBreadcrumb(WORKSTATION_NAV, route(B, {}, '工作台'))).toEqual(['首页'])
+  })
+
+  it('AI临床文书作为独立一级菜单无分组标题且面包屑为自身标题', () => {
+    const group = WORKSTATION_NAV.find((item) => item.key === 'ai-clinical-doc')
+    expect(group?.label).toBeUndefined()
+    expect(group?.items.map((item) => item.key)).toEqual(['ai-clinical-doc'])
+    expect(WORKSTATION_NAV.map((item) => item.key).indexOf('ai-clinical-doc')).toBe(
+      WORKSTATION_NAV.map((item) => item.key).indexOf('home') + 1,
+    )
+    expect(resolveBreadcrumb(WORKSTATION_NAV, route(`${B}/ai-clinical-doc`, {}, 'AI临床文书'))).toEqual([
+      'AI临床文书',
+    ])
   })
 
   it('阶段页显示阶段名而不是病历池', () => {
@@ -106,6 +120,15 @@ describe('workstationNav 面包屑', () => {
 
 describe('workstationNav 可见性', () => {
   const permissions: Record<string, string[]> = {
+    [`${B}/ai-clinical-doc`]: [
+      'admin',
+      'qc_manager',
+      'dept_qc',
+      'dept_director',
+      'doctor',
+      'sync_admin',
+      'super_admin',
+    ],
     [`${B}/messages`]: ['admin', 'qc_manager', 'qc_staff', 'sync_admin', 'super_admin'],
     [`${B}/records/running`]: ['admin', 'qc_manager'],
     [`${B}/qc-reference-catalogs`]: ['admin', 'qc_manager', 'qc_staff', 'sync_admin', 'super_admin'],
@@ -131,7 +154,17 @@ describe('workstationNav 可见性', () => {
     expect(visible).not.toContain('surgery-catalog')
     expect(visible).not.toContain('rule-validation')
     expect(visible).not.toContain('discharge-styles')
+    expect(visible).toContain('ai-clinical-doc')
     expect(visible).toContain('worklist')
+
+    const coderVisible = keys(
+      filterVisibleNav(WORKSTATION_NAV, {
+        isDemoFeedbackAccount: false,
+        userRoles: ['coder'],
+        resolvePermission,
+      }),
+    )
+    expect(coderVisible).not.toContain('ai-clinical-doc')
   })
 
   it('质控反馈记录只对演示反馈账号可见', () => {
@@ -152,8 +185,9 @@ describe('workstationNav 可见性', () => {
         resolvePermission,
       }),
     )
-    // 保留业务线全部入口，并接入独立首页质控与出院科室写法配置入口。
-    expect(visible).toHaveLength(28)
+    // 保留业务线全部入口，并接入独立一级菜单 AI临床文书、首页质控与出院科室写法配置入口。
+    expect(visible).toHaveLength(29)
+    expect(visible).toContain('ai-clinical-doc')
     expect(visible).toContain('feedback-worklist')
     expect(visible).toContain('frontpage-qc-v2')
     expect(visible).toContain('rule-validation')

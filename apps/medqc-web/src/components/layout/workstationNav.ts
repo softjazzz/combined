@@ -167,6 +167,18 @@ export const WORKSTATION_NAV: NavGroup[] = [
     ],
   },
   {
+    key: 'ai-clinical-doc',
+    items: [
+      {
+        key: 'ai-clinical-doc',
+        label: 'AI临床文书',
+        to: { path: p('/ai-clinical-doc') },
+        iconName: 'ai_brief',
+        match: matchPrefix(p('/ai-clinical-doc')),
+      },
+    ],
+  },
+  {
     key: 'qc-work',
     label: '质控作业',
     items: [
