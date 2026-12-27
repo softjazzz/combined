@@ -137,12 +137,17 @@ describe('业务线四报表定向适配', () => {
         .filter(
           (i) =>
             !i.key.startsWith('report-') &&
+            i.key !== 'ai-clinical-doc' &&
             i.key !== 'feedback-worklist' &&
             i.key !== 'message-center' &&
             i.key !== 'user-management',
         )
         .map((i) => i.key),
     ).toEqual(expectedKeys)
+    expect(items.find((item) => item.key === 'ai-clinical-doc')?.to.path).toBe(
+      `${B}/ai-clinical-doc`,
+    )
+    expect(router.resolve(`${B}/ai-clinical-doc`).name).toBe('WorkstationV5AiClinicalDoc')
     expect(items.find((item) => item.key === 'frontpage-qc-v2')?.to.path).toBe(`${B}/frontpage-qc`)
     expect(router.resolve(`${B}/frontpage-qc`).name).toBe('WorkstationV5FrontpageQc')
     expect(items.find((item) => item.key === 'discharge-styles')?.to.path).toBe(
