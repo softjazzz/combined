@@ -83,6 +83,7 @@ class _MdtRuleOutcome:
     reason_code: str
     executor_type: str = "program"
     fact_refs: tuple[str, ...] = ()
+    affirmative_applicability: bool = False
 
 
 def native_mdt_rule_selected(
@@ -789,6 +790,11 @@ def _typed_decision_from_outcome(
     else:
         raise ValueError("unsupported mdt final state")
     applicability, evidence_state, qc_direction, reason_code = dimensions
+    affirmative = (
+        outcome.affirmative_applicability
+        and outcome.status == "not_applicable"
+        and bool(set(refs) & set(snapshot.document_refs))
+    )
     return RuleDecision(
         rule_id=RULE_ID,
         snapshot_hash=snapshot.snapshot_hash,
@@ -797,6 +803,7 @@ def _typed_decision_from_outcome(
         qc_direction=qc_direction,
         reason_code=reason_code,
         fact_refs=refs,
+        affirmative_applicability=affirmative,
         evaluator_version=_TYPED_EVALUATOR_VERSION,
         confidence=None,
     )
@@ -983,6 +990,7 @@ async def execute_luxian_0609_native_mdt_rule(
                 reason_code=outcome.reason_code,
                 executor_type=outcome.executor_type,
                 fact_refs=tuple(dict.fromkeys(selected_fact_refs)),
+                affirmative_applicability=outcome.affirmative_applicability,
             )
         facts = dict(display_facts)
         if facts:
@@ -1085,14 +1093,18 @@ async def execute_luxian_0609_native_mdt_rule(
                 ),
             )
         if surgery_applicability.effective_level != "四级":
+            level_refs = _surgery_source_fact_refs(
+                materials=evidence_materials,
+                snapshot=evidence_snapshot,
+            )
             return finish(
                 _MdtRuleOutcome(
-                    "not_applicable", "trigger_absent", "level4_surgery_absent"
+                    "not_applicable",
+                    "trigger_absent",
+                    "level4_surgery_absent",
+                    affirmative_applicability=True,
                 ),
-                selected_fact_refs=_surgery_source_fact_refs(
-                    materials=evidence_materials,
-                    snapshot=evidence_snapshot,
-                ),
+                selected_fact_refs=level_refs,
             )
         # 保持既有优先级：明确急诊豁免不再因后续多台手术关联资料不足而失效，
         # 但必须锚定到本次四级手术，防止同次住院非四级急诊手术误豁免择期四级手术。
@@ -1181,6 +1193,7 @@ async def execute_luxian_0609_native_mdt_rule(
                     "not_applicable",
                     "trigger_absent",
                     "emergency_surgery_mdt_exception",
+                    affirmative_applicability=True,
                 ),
                 selected_fact_refs=tuple(
                     dict.fromkeys(
@@ -1300,7 +1313,10 @@ async def execute_luxian_0609_native_mdt_rule(
             # 不能要求病历补充MDT材料；手术等级完整性应由其专属规则处理。
             return finish(
                 _MdtRuleOutcome(
-                    "not_applicable", "trigger_absent", "level4_surgery_absent"
+                    "not_applicable",
+                    "trigger_absent",
+                    "level4_surgery_absent",
+                    affirmative_applicability=True,
                 ),
                 selected_fact_refs=(
                     _selected_material_fact_refs(
@@ -1407,8 +1423,15 @@ async def execute_luxian_0609_native_mdt_rule(
                         schema = json.loads(schema)
                     except (TypeError, ValueError):
                         schema = None
-                if not available and isinstance(schema, Mapping) and "discuss_staff" in schema:
-                    value, available = schema["discuss_staff"], True
+                # P04：顶层 discuss_staff 为 None 或空白字符串时，不得遮蔽同份术前讨论 v2_schema 中的有效参会名单。
+                if (
+                    isinstance(schema, Mapping)
+                    and "discuss_staff" in schema
+                    and (not available or value is None or (isinstance(value, str) and not value.strip()))
+                ):
+                    v2_value = schema["discuss_staff"]
+                    if not available or (isinstance(v2_value, str) and v2_value.strip()):
+                        value, available = v2_value, True
                 if not available or (value is not None and not isinstance(value, str)):
                     return finish(_MdtRuleOutcome("data_gap", "data_gap", "required_field_missing"), selected_fact_refs=selected_trigger_fact_refs)
                 text = str(value or "").strip()
@@ -1434,6 +1457,15 @@ async def execute_luxian_0609_native_mdt_rule(
         )
 
     ambiguous_refs = tuple(ref for ref in ambiguous_discussion_refs if ref)
+    discussion_source_refs = (
+        tuple(
+            observation.snapshot_ref.removeprefix("sha256:")
+            for observation in evidence_snapshot.observations
+            if observation.source_key == "presurg_discussion"
+        )
+        if typed_requested and evidence_snapshot is not None
+        else ()
+    )
     eligible = [item for item in documents if item[1] <= earliest_level4]
     if not eligible:
         if ambiguous_discussion_refs:
@@ -1443,13 +1475,17 @@ async def execute_luxian_0609_native_mdt_rule(
                     dict.fromkeys((*selected_trigger_fact_refs, *ambiguous_refs))
                 ),
             )
+        # P03：MDT 缺失必须绑定术前讨论来源（presurg_discussion），由讨论来源完整性证明控制缺失扣分。
+        missing_refs = tuple(
+            dict.fromkeys((*selected_trigger_fact_refs, *discussion_source_refs))
+        )
         return finish(
             _MdtRuleOutcome(
                 "non_compliant",
                 "required_document_missing",
                 "preoperative_mdt_absent",
             ),
-            selected_fact_refs=selected_trigger_fact_refs,
+            selected_fact_refs=missing_refs,
         )
     semantic_candidate_refs = tuple(
         dict.fromkeys(
@@ -1465,9 +1501,11 @@ async def execute_luxian_0609_native_mdt_rule(
                     dict.fromkeys((*semantic_candidate_refs, *ambiguous_refs))
                 ),
             )
+        # 口径 B2：术前讨论记录已存在而仅参会人员名单空白时，名单缺项归责 04-01-05；
+        # 04-01-03 不得仅凭名单空白直接认定未开展 MDT 扣分，无其他独立否定证据时按数据不足处理。
         display_facts["mdt_participants_empty"] = True
         return finish(
-            _MdtRuleOutcome("non_compliant", "required_document_missing", "mdt_participants_empty"),
+            _MdtRuleOutcome("data_gap", "data_gap", "required_field_missing"),
             selected_fact_refs=semantic_candidate_refs,
         )
     if llm_client is None:

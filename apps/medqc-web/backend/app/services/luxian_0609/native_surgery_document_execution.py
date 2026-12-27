@@ -9,7 +9,7 @@ from .model_io import (
     render_rule_prompt as _prompt,
 )
 from .source_registry import allowed_source_keys as _typed_binding_source_keys
-from ..material_review import material_review_active
+from ..material_review import material_review_active, source_coverage_proven
 from ..llm_token_budget import budget_guarded_executor
 
 from dataclasses import dataclass, replace
@@ -3040,7 +3040,7 @@ def _typed_038_session_outcome(
         elif candidates or (begin is None and a_start is None):
             return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
     missing = bool(required - covered)
-    if missing and material_review_active():
+    if missing and material_review_active() and not source_coverage_proven(materials, "anesthesia_record"):
         return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
     kind = "anesthesia_record_missing" if missing else "anesthesia_record_present"
     return _SurgeryDocumentOutcome(
@@ -3153,7 +3153,11 @@ def _typed_terminal_outcome(
             from .surgery_applicability import surgery_document_issue_detail
 
             issue, _detail_kind = surgery_document_issue_detail(anesthetics, require_body=True)
-            if issue:
+            if issue and not (
+                _detail_kind == "source_empty"
+                and procedures
+                and source_coverage_proven(materials, "anesthesia_record")
+            ):
                 return _SurgeryDocumentOutcome(rule_id, "data_gap", issue, "program")
             if len(procedures) == len(anesthetics) == 1:
                 procedure, record = procedures[0], anesthetics[0]
@@ -4084,7 +4088,8 @@ async def _typed_029_outcome(
     if target_gate is not None:
         return replace(target_gate, fact_refs=order_refs), 0, 0, 0, 0, 0.0
     if _typed_observation_state(snapshot, "presurg_summary") == "empty":
-        if observed and not (
+        summary_coverage_proven = source_coverage_proven(materials, "presurg_summary")
+        if observed and not summary_coverage_proven and not (
             cancelled_after_preop_prep and materials.permits_absence("presurg_summary")
         ):
             return (_SurgeryDocumentOutcome(
@@ -4200,7 +4205,7 @@ async def _typed_029_outcome(
         if associated_counts is not None:
             performed_event_count, associated_summary_count = associated_counts
             if associated_summary_count < performed_event_count:
-                if observed:
+                if observed and not source_coverage_proven(materials, "presurg_summary"):
                     return (_SurgeryDocumentOutcome(
                         "LX0609-04-01-01", "data_gap", "association_failed", "program", None, selected_refs,
                     ), assoc_calls, assoc_prompt, assoc_completion, assoc_total, assoc_api_time)

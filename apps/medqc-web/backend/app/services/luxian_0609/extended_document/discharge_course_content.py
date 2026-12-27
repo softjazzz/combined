@@ -7,7 +7,8 @@ from datetime import datetime, timedelta
 import asyncio
 import json
 import logging
-from typing import Any, Mapping
+import re
+from typing import Any, Mapping, Sequence
 
 import jsonschema
 
@@ -198,10 +199,97 @@ def _text(row: Mapping[str, Any], source: str) -> str:
 _segments = stages.segments
 
 
-def _event_row(row: Mapping[str, Any], source: str) -> bool:
-    """尚未回报结果的病理申请不构成住院事件，不作为缺项。"""
+_PENDING_OR_VOID_PATHOLOGY_STATUSES = frozenset({
+    "待报告", "未报告", "暂未回报", "待审核", "草稿", "作废", "已作废", "取消", "已取消", "撤销", "已撤销",
+})
+_PENDING_PATHOLOGY_TEXT_PATTERN = re.compile(
+    r"(?:病理(?:结果)?(?:待|暂未|尚未|未)(?:回报|报告|出|回)|结果待(?:回报|报告|出)|标本已收.*待(?:回报|报告))"
+)
+_CANCELLED_SURGERY_TEXT_PATTERN = re.compile(
+    r"(?:已取消手术|取消手术|手术取消|暂缓手术|终止手术|停手术|未实施|未行手术|未予手术)"
+)
+_REFUSED_TRANSFUSION_TEXT_PATTERN = re.compile(
+    r"(?:未行输血|未输血|未予输血|取消输血|拒绝输血|患者拒绝[^。；;\n]{0,12}输血)"
+)
+
+
+def _discharge_event_cutoff(
+    *,
+    discharge_rows: Sequence[tuple[Any, Mapping[str, Any]]],
+    materials: Any,
+    snapshot: Any,
+) -> datetime | None:
+    """确定出院事件截断上限：取权威出院时间与出院记录完成时间的较晚值，避免对中间窗口自行定口径。"""
+    from ..basic_timeliness_facts import parse_authoritative_datetime
+    from ..source_evidence_reader import authoritative_document_time_value
+
+    stamps: list[datetime] = []
+    for _, row in discharge_rows:
+        for key in ("discharge_time", "discharge_datetime"):
+            dt = parse_authoritative_datetime(row.get(key))
+            if dt is not None:
+                stamps.append(dt)
+        doc_dt = parse_authoritative_datetime(authoritative_document_time_value(row))
+        if doc_dt is not None:
+            stamps.append(doc_dt)
+    try:
+        reg_rows = materials.rows("inpat_registration") if materials.has_source("inpat_registration") else ()
+    except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable, ValueError):
+        reg_rows = ()
+    for row in reg_rows:
+        dt = parse_authoritative_datetime(row.get("discharge_datetime") or row.get("discharge_time"))
+        if dt is not None:
+            stamps.append(dt)
+    return max(stamps) if stamps else None
+
+
+def _event_row(
+    row: Mapping[str, Any],
+    source: str,
+    *,
+    discharge_cutoff: datetime | None = None,
+) -> bool:
+    """排除未回报/出院后才回报的病理，以及明确取消未实施手术和拒绝未输血的非发生事件。"""
+    from ..basic_timeliness_facts import parse_authoritative_datetime
+
     if source == "pathology_exam_report":
-        return any(str(row.get(key) or "").strip() for key in ("diagnosis", "microscope_findings", "record_content"))
+        status = str(row.get("report_status") or "").strip()
+        if status in _PENDING_OR_VOID_PATHOLOGY_STATUSES:
+            return False
+        diag = str(row.get("diagnosis") or "").strip()
+        micro = str(row.get("microscope_findings") or "").strip()
+        body = str(row.get("record_content") or "").strip()
+        if not (diag or micro or body):
+            return False
+        if not diag and not micro and _PENDING_PATHOLOGY_TEXT_PATTERN.search(body):
+            return False
+        if discharge_cutoff is not None:
+            report_dt = parse_authoritative_datetime(row.get("report_datetime"))
+            if report_dt is not None and report_dt > discharge_cutoff:
+                return False
+        return True
+    if source == "surgery_record":
+        has_performed_time_or_process = any(
+            str(row.get(key) or "").strip()
+            for key in (
+                "surgery_begin_time",
+                "surgery_end_time",
+                "surgery_begin_datetime",
+                "surgery_end_datetime",
+                "surgery_process",
+                "operation_process",
+            )
+        )
+        body = str(row.get("record_content") or "").strip()
+        if not has_performed_time_or_process and body and _CANCELLED_SURGERY_TEXT_PATTERN.search(body):
+            return False
+        return True
+    if source == "bloodtrans_record":
+        body = str(row.get("record_content") or "").strip()
+        has_volume = bool(str(row.get("transfusion_volume") or "").strip())
+        if not has_volume and body and _REFUSED_TRANSFUSION_TEXT_PATTERN.search(body):
+            return False
+        return True
     return True
 
 
@@ -414,8 +502,13 @@ async def evaluate_discharge_course_content(*, snapshot: Any, materials: Any, ll
                     diagnosis_rows=rows,
                 )
             )
+            discharge_cutoff = _discharge_event_cutoff(
+                discharge_rows=discharge_rows,
+                materials=materials,
+                snapshot=snapshot,
+            )
             for ref, row in rows:
-                if not _event_row(row, source):
+                if not _event_row(row, source, discharge_cutoff=discharge_cutoff):
                     continue
                 parent = None
                 if source == "discharge_record_diagnosis":

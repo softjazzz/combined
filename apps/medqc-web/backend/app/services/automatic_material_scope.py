@@ -361,6 +361,14 @@ def _legacy_source_reason(decision, source_keys, materials, read_issue):
 
 
 _NON_TABLE_SCOPE_KEYS = frozenset({"evaluation_context.horizon"})
+# B03：部分基础时限规则把可选出院记录作为终点参考纳入 fact_refs；
+# 判定目标缺失（required_document_missing）时，无关空出院记录覆盖未知不得拦下已证实的目标文书缺失。
+_OPTIONAL_HORIZON_ONLY_SOURCES_BY_RULE: dict[str, frozenset[str]] = {
+    "LX0609-01-01-01": frozenset({"discharge_record"}),
+    "LX0609-02-01-01": frozenset({"discharge_record"}),
+    "LX0609-02-01-02": frozenset({"discharge_record"}),
+}
+_WINDOW_PENDING_REASONS = frozenset({"evaluation_window_not_mature", "evaluation_window_not_started"})
 
 
 def _table_scope_keys(source_keys) -> tuple[str, ...]:
@@ -372,9 +380,74 @@ def _table_scope_keys(source_keys) -> tuple[str, ...]:
     )
 
 
-def _material_source_reason(decision, observed, gap, observations, materials, source_keys):
+def _resolve_scoped_required_sources(
+    decision,
+    materials,
+    rule_metadata: Mapping[str, object] | None = None,
+) -> tuple[str, ...] | None:
+    """读取规则显式声明的 scoped_required_sources（如 Z11 纯检验会诊建议），经白名单校验后返回。"""
+    from .luxian_0609.source_registry import allowed_source_keys
+
+    candidates = None
+    if isinstance(rule_metadata, Mapping):
+        candidates = rule_metadata.get("scoped_required_sources")
+    if candidates is None:
+        candidates = getattr(decision, "scoped_required_sources", None)
+    if candidates is None and materials is not None:
+        getter = getattr(materials, "scoped_required_sources", None)
+        if callable(getter):
+            candidates = getter(decision.rule_id)
+        else:
+            scoped_map = getattr(materials, "rule_scoped_required_sources", None)
+            if isinstance(scoped_map, Mapping):
+                candidates = scoped_map.get(decision.rule_id)
+    if candidates is None:
+        state = material.context()
+        if isinstance(state, Mapping):
+            scoped_map = state.get("scoped_required_sources")
+            if isinstance(scoped_map, Mapping):
+                candidates = scoped_map.get(decision.rule_id)
+    if candidates is None:
+        for item in getattr(decision, "criterion_results", ()) or ():
+            if (
+                getattr(item, "criterion_id", "") == "scoped_required_sources"
+                or getattr(item, "rationale_code", "") == "scoped_required_sources"
+            ) and getattr(item, "dimensions", ()):
+                candidates = item.dimensions
+                break
+    if candidates is None or isinstance(candidates, (str, bytes)):
+        return None
+    try:
+        items = tuple(
+            dict.fromkeys(
+                key.strip()
+                for key in candidates
+                if isinstance(key, str) and key.strip()
+            )
+        )
+    except TypeError:
+        return None
+    if not items:
+        return None
+    allowed = allowed_source_keys(decision.rule_id)
+    if any(key not in allowed or key in _NON_TABLE_SCOPE_KEYS for key in items):
+        return None
+    return items
+
+
+def _material_source_reason(
+    decision,
+    observed,
+    gap,
+    observations,
+    materials,
+    source_keys,
+    *,
+    rule_metadata: Mapping[str, object] | None = None,
+):
     from .luxian_0609.decision_model import QcDirection
     from .material_review import (
+        course_candidates_sufficient,
         pathology_sampling_candidates_read,
         sample_course_candidates_read,
         single_document_content_defect_evaluable,
@@ -399,17 +472,39 @@ def _material_source_reason(decision, observed, gap, observations, materials, so
                 and source_coverage_proven(materials, "consultation_record")
             ):
                 return None
+            if decision.rule_id == "LX0609-04-01-03" and decision.fact_refs:
+                return None if source_coverage_proven(materials, "presurg_discussion") else _UNPROVEN
+            if decision.rule_id == "LX0609-04-01-01" and decision.fact_refs:
+                return None if source_coverage_proven(materials, "presurg_summary") else _UNPROVEN
+            if decision.rule_id == "LX0609-04-02-01" and decision.fact_refs:
+                return None if source_coverage_proven(materials, "surgery_record") else _UNPROVEN
+            if decision.rule_id == "LX0609-04-04-03" and decision.fact_refs:
+                return None if source_coverage_proven(materials, "anesthesia_record") else _UNPROVEN
+            if decision.rule_id == "LX0609-08-01-01" and decision.fact_refs:
+                return None if source_coverage_proven(materials, "discharge_record") else _UNPROVEN
+            ignored_optional = _OPTIONAL_HORIZON_ONLY_SOURCES_BY_RULE.get(decision.rule_id, frozenset())
+            filtered_targets = tuple(key for key in target_keys if key not in ignored_optional) or target_keys
             # 仅要求缺失的目标表具备真实覆盖证明（已有行的锚点表如 inpat_registration 不必证明空表缺失）。
             empty_targets = tuple(
                 item.source_key
                 for item in (observations or ())
-                if item.source_key in target_keys and item.query_state.value == "empty"
+                if item.source_key in filtered_targets and item.query_state.value == "empty"
             )
-            checked_keys = empty_targets or target_keys
+            checked_keys = empty_targets or filtered_targets
             if checked_keys and source_coverage_proven(materials, *checked_keys):
                 return None
             return _UNPROVEN
         if not observed and not gap and decision.reason_code in _ABSENCE_REASONS:
+            if decision.rule_id == "LX0609-04-01-03" and decision.fact_refs:
+                # P03：MDT 缺失必须绑定术前讨论来源覆盖证明，绝不得仅凭手术来源证明扣分。
+                if source_coverage_proven(materials, "presurg_discussion"):
+                    return None
+                return _UNPROVEN
+            if decision.rule_id == "LX0609-05-01-04" and decision.fact_refs:
+                # A05：重点药用前送检缺件须检验主表与明细覆盖均已证完整。
+                if source_coverage_proven(materials, "labtest_master", "labtest_item_report"):
+                    return None
+                return _UNPROVEN
             # 已逐事件核对提交样本、已验证 CDM 覆盖或窗内最小充分病程时，不得再次按整表缺失拦回。
             if decision.rule_id in {
                 "LX0609-06-01-02", "LX0609-06-01-04", "LX0609-06-01-05",
@@ -420,6 +515,7 @@ def _material_source_reason(decision, observed, gap, observations, materials, so
                 )
                 if (
                     sample_course_candidates_read(materials, course_keys)
+                    or course_candidates_sufficient(materials, course_keys, allow_submit_time_fallback=True, allow_empty_when_proven=True)
                     or source_coverage_proven(materials, *course_keys)
                     or window_course_records_minimally_sufficient(
                         materials, course_keys, allow_submit_time_fallback=True,
@@ -434,6 +530,7 @@ def _material_source_reason(decision, observed, gap, observations, materials, so
                 course_keys = ("daily_course_record", "senior_course_record")
                 if (
                     sample_course_candidates_read(materials, course_keys)
+                    or course_candidates_sufficient(materials, course_keys, allow_submit_time_fallback=True, allow_empty_when_proven=True)
                     or source_coverage_proven(materials, *course_keys)
                     or window_course_records_minimally_sufficient(
                         materials, course_keys, allow_submit_time_fallback=True,
@@ -448,6 +545,7 @@ def _material_source_reason(decision, observed, gap, observations, materials, so
                 course_keys = ("daily_course_record", "senior_course_record")
                 if (
                     sample_course_candidates_read(materials, course_keys)
+                    or course_candidates_sufficient(materials, course_keys, allow_submit_time_fallback=True, allow_empty_when_proven=True)
                     or source_coverage_proven(materials, *course_keys)
                     or window_course_records_minimally_sufficient(
                         materials, course_keys, allow_submit_time_fallback=True,
@@ -489,14 +587,18 @@ def _material_source_reason(decision, observed, gap, observations, materials, so
                 and decision.reason_code == "requirement_violated"
                 and decision.fact_refs
             ):
-                # 03-01-04 在确认具体建议无执行证据时，需药品/非药品医嘱及日常/上级病程覆盖均已证明。
-                if source_coverage_proven(
-                    materials,
+                # Z11 / B4：若结果证据或元数据声明了 scoped_required_sources（如纯检验建议不强求药品表），
+                # 仅校验该受控集合对应的来源覆盖；未声明时继续核全四源。
+                scoped_required = _resolve_scoped_required_sources(
+                    decision, materials, rule_metadata,
+                )
+                required_030104 = scoped_required or (
                     "inpat_drug_order",
                     "inpat_nondrug_order",
                     "daily_course_record",
                     "senior_course_record",
-                ):
+                )
+                if source_coverage_proven(materials, *required_030104):
                     return None
                 return _UNPROVEN
             if (
@@ -635,6 +737,28 @@ def _guard_not_applicable_decision(decision, *, snapshot, materials, source_keys
             for item in selected
         ):
             reason = "source_readiness_unproven"
+    elif reason is None and material_review_active() and decision.reason_code in _WINDOW_PENDING_REASONS:
+        # L08 / B07 / H11：在院未到期不得被来源护栏改写成 source_readiness_unproven。
+        # 若所有依赖来源均满足不适用回执契约则保持原决策；若含未证明覆盖的空目标源且原因码为
+        # evaluation_window_not_mature，则以 DATA_GAP 保留 evaluation_window_not_mature（映射到 S06）。
+        scopes_receipt_ok = not any(
+            (scope := bound_scope(key, materials)) is not None
+            and (
+                not source_scope_coverage_sufficient(scope)
+                or scope.get("status") not in {*AFFIRMATIVE_SCOPE_STATES, "empty"}
+            )
+            for key in source_keys
+        )
+        if scopes_receipt_ok:
+            return decision
+        if decision.reason_code == "evaluation_window_not_mature":
+            return downgrade_source_decision(
+                decision,
+                "evaluation_window_not_mature",
+                version="applicability-source-guard-v1",
+                origin="",
+            )
+        reason = "source_readiness_unproven"
     elif reason is None and material_review_active() and decision.rule_id in TRIGGER_SOURCES and decision.reason_code == "trigger_absent_complete":
         sources = TRIGGER_SOURCES[decision.rule_id]
         if trigger_rows_identifiable(decision.rule_id, materials, selected) and any(
@@ -736,6 +860,17 @@ def _guard_not_applicable_decision(decision, *, snapshot, materials, source_keys
         for key in source_keys
     ):
         reason = "source_readiness_unproven"
+    if reason is not None and decision.reason_code == "evaluation_window_not_mature" and reason == _UNPROVEN:
+        # 即使 affirmative_applicability=True 下绑定了空目标源，也不得把“在院未到期”改写成覆盖未知。
+        if not any(item.query_state is QueryStatus.ERROR for item in selected) and not any(
+            item.completeness is SourceCompleteness.TRUNCATED for item in selected
+        ) and not any(item.query_state is QueryStatus.UNAVAILABLE for item in selected):
+            return downgrade_source_decision(
+                decision,
+                "evaluation_window_not_mature",
+                version="applicability-source-guard-v1",
+                origin="",
+            )
     if reason is None:
         return decision
     origin = decision.guard_origin_reason_code or (
@@ -744,7 +879,7 @@ def _guard_not_applicable_decision(decision, *, snapshot, materials, source_keys
     return downgrade_source_decision(decision, reason, version="applicability-source-guard-v1", origin=origin)
 
 
-def guard_decision(decision, source_keys, *, consumed_observations=(), materials=None):
+def guard_decision(decision, source_keys, *, consumed_observations=(), materials=None, rule_metadata=None):
     """新任务只检查绑定的读取结果与缺失指控，不查询同步完整性。"""
     from .luxian_0609.decision_model import ApplicabilityState, EvidenceState
 
@@ -756,13 +891,30 @@ def guard_decision(decision, source_keys, *, consumed_observations=(), materials
     if not active and not observed:
         reason = _legacy_source_reason(decision, source_keys, materials, reason)
     elif not reason and active:
-        reason = _material_source_reason(decision, observed, gap, consumed_observations, materials, source_keys)
+        reason = _material_source_reason(
+            decision,
+            observed,
+            gap,
+            consumed_observations,
+            materials,
+            source_keys,
+            rule_metadata=rule_metadata,
+        )
     if not reason or decision.reason_code == reason:
         return decision
     return downgrade_source_decision(decision, reason, version="cdm-auto-scope-v1", origin=decision.reason_code if reason == _UNPROVEN else "")
 
 
-def guard_bound_rule_decision(decision, *, snapshot, materials, source_keys, selected, fallback_source_keys=()):
+def guard_bound_rule_decision(
+    decision,
+    *,
+    snapshot,
+    materials,
+    source_keys,
+    selected,
+    fallback_source_keys=(),
+    rule_metadata=None,
+):
     """唯一来源护栏入口：所有已绑定裁决只经过此处一次来源核验，不跨模块重复判断。"""
     from .luxian_0609 import applicability_receipt
     from .luxian_0609.decision_model import ApplicabilityState
@@ -771,4 +923,10 @@ def guard_bound_rule_decision(decision, *, snapshot, materials, source_keys, sel
         return applicability_receipt.guard_not_applicable_sources(
             decision, snapshot=snapshot, materials=materials, source_keys=source_keys, selected=selected,
         )
-    return guard_decision(decision, source_keys or fallback_source_keys, materials=materials, consumed_observations=selected)
+    return guard_decision(
+        decision,
+        source_keys or fallback_source_keys,
+        materials=materials,
+        consumed_observations=selected,
+        rule_metadata=rule_metadata,
+    )

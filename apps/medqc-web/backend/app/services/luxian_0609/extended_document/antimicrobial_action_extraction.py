@@ -161,14 +161,26 @@ def antimicrobial_names_in(
     text = _row_text(row)
     found = [name for name in catalog if name in text]
     if catalog is ANTIMICROBIALS:
+        seen = set(found)
         active_special = _active_special_antimicrobial_catalog()
         if active_special is not None:
             special_text = _special_row_text(row)
-            seen = set(found)
             for matcher in active_special.matchers:
                 if matcher.name not in seen and matcher.matches(special_text):
                     found.append(matcher.name)
                     seen.add(matcher.name)
+        # A10：补齐院方七类重点抗菌药识别（如利奈唑胺、卡泊芬净、头孢哌酮舒巴坦等），不改变特殊级目录边界。
+        from ..key_antimicrobial_catalog import KEY_ANTIMICROBIALS
+
+        key_text = _special_row_text(row)
+        for name, _category, pattern in KEY_ANTIMICROBIALS:
+            if (
+                name not in seen
+                and not any(existing in name for existing in found)
+                and pattern.search(key_text)
+            ):
+                found.append(name)
+                seen.add(name)
     return tuple(found)
 
 

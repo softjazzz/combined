@@ -286,8 +286,11 @@ async def test_05_01_04_key_catalog_only_drugs_pre_specimen_enters_check_both_pr
     protocol_mode: str,
 ) -> None:
     orders = _linezolid_caspofungin_orders()
-    # 确认前置条件：通用 ANTIMICROBIALS 零命中，专用重点药目录命中两种
-    assert all(antimicrobial_names_in(row) == () for row in orders)
+    # A10 整改后重点药目录药品已纳入通用抗菌药识别，同时专用重点药目录仍准确命中两种
+    assert {name for row in orders for name in antimicrobial_names_in(row)} == {
+        "利奈唑胺",
+        "卡泊芬净",
+    }
     assert {name for row in orders for name in key_antimicrobials_in_order(row)} == {
         "利奈唑胺",
         "卡泊芬净",

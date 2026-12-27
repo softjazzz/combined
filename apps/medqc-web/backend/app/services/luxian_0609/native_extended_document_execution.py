@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from ..automatic_material_scope import source_scope
 from ..llm_token_budget import budget_guarded_executor
+from ..material_review import source_coverage_proven
 
 import asyncio
 from collections import Counter
@@ -1627,8 +1628,15 @@ async def _execute_extended_document_group(
                             final_state, reason_code = "data_gap", "authoritative_time_conflict"
                         else:
                             final_state, reason_code = "not_applicable", "evaluation_window_not_mature"
-                    elif missing and material_review_active():
-                        final_state, reason_code = "data_gap", "candidate_scope_incomplete"
+                    elif missing and material_review_active() and not source_coverage_proven(
+                        evidence_materials,
+                        "first_course_record",
+                        "daily_course_record",
+                        "senior_course_record",
+                        "postsurg_firstcourse_record",
+                        "surgery_record",
+                    ):
+                        final_state, reason_code = "data_gap", "source_readiness_unproven"
                     elif missing and not all(evidence_materials.permits_absence(source) for source in (
                         "first_course_record", "daily_course_record", "senior_course_record",
                         "postsurg_firstcourse_record", "surgery_record",
@@ -1690,11 +1698,13 @@ async def _execute_extended_document_group(
                 try:
                     documents = {source: _source_rows(evidence_materials, source) for source in source_keys}
                     document_error = next((error for _, error in documents.values() if error), "")
+                    stage_sources_proven = source_coverage_proven(evidence_materials, *source_keys)
                     outcome = evaluate_stage_summary_timeliness(
                         registration_rows=registration_rows, admission_rows=admission_rows,
                         document_rows={source: rows for source, (rows, _) in documents.items()},
                         horizon_rows=horizon_rows, source_error=registration_error or admission_error or horizon_error,
                         document_error=document_error,
+                        sources_proven=stage_sources_proven,
                     )
                     binding = bind_consumed_continuity_document_rows(
                         snapshot=evidence_snapshot, materials=evidence_materials,
@@ -1712,7 +1722,7 @@ async def _execute_extended_document_group(
                 affirmative_stage_not_applicable = False
                 decision_sources = all_sources
                 decision_refs = selected_refs
-                decision_exact_refs = bool(selected_refs)
+                decision_exact_refs = bool(selected_refs) and outcome.final_state != "non_compliant"
                 if (
                     outcome.final_state == "not_applicable"
                     and outcome.reason_code == "trigger_absent_complete"
@@ -2147,7 +2157,6 @@ async def _execute_extended_document_group(
                 continue
 
             if rule_id == "LX0609-10-01-01":
-                from ..material_review import source_coverage_proven
                 from .continuity_result_mapping import safe_continuity_customer_display_facts
                 from .extended_document.physician_handoff import _is_effective_physician_change_order
                 from .extended_document.physician_handoff_llm import extract_physician_takeover_events
