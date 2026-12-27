@@ -53,6 +53,9 @@ export interface SevenStateInput {
   linked_defect_note?: string
   event_key?: string
   dedup_event_key?: string
+  dedup_event_keys?: readonly string[]
+  event_keys?: readonly string[]
+  event_results?: readonly Record<string, unknown>[]
   event_ref?: string
   medical_event_key?: string
   medical_event_id?: string
@@ -293,6 +296,8 @@ const BUILTIN_DEDUP_PRIMARY: Record<string, { groupKey: string; primary: string 
   'LX0609-06-04-01': { groupKey: 'critical_value_disposition', primary: 'LX0609-06-04-02' },
   'LX0609-04-02-08': { groupKey: 'death_record_missing', primary: 'LX0609-04-02-06' },
   'LX0609-04-02-09': { groupKey: 'death_record_missing', primary: 'LX0609-04-02-06' },
+  'LX0609-03-01-05': { groupKey: 'consultation_recommendation_disposition', primary: 'LX0609-03-01-04' },
+  'LX0609-10-02-01': { groupKey: 'transfer_record_missing', primary: 'LX0609-10-02-02' },
 }
 
 const BUILTIN_PRIMARY_SET = new Set([
@@ -300,7 +305,62 @@ const BUILTIN_PRIMARY_SET = new Set([
   'LX0609-06-03-03',
   'LX0609-06-04-02',
   'LX0609-04-02-06',
+  'LX0609-03-01-04',
+  'LX0609-10-02-02',
 ])
+
+// 与后端 luxian_0609_rule_master_v1.json phase_status != phase_1_target 及 acceptance_only 保持一致，
+// 用于 SC02 排除冻结暂停占位与仅验收规则，同时严格保留正式启用规则的真实 not_executed 覆盖率保护。
+const PAUSED_PHASE_RULE_IDS = new Set([
+  'LX0609-03-01-02',
+  'LX0609-03-01-03',
+  'LX0609-03-02-01',
+  'LX0609-04-02-02',
+  'LX0609-04-02-03',
+  'LX0609-04-02-04',
+  'LX0609-04-02-05',
+  'LX0609-04-02-06',
+  'LX0609-04-02-07',
+  'LX0609-04-02-08',
+  'LX0609-04-02-09',
+  'LX0609-04-04-01',
+  'LX0609-04-04-02',
+  'LX0609-05-01-01',
+  'LX0609-05-01-02',
+  'LX0609-05-01-05',
+  'LX0609-05-03-01',
+  'LX0609-06-03-01',
+  'LX0609-07-01-01',
+  'LX0609-07-01-02',
+  'LX0609-07-01-03',
+  'LX0609-07-02-01',
+  'LX0609-07-02-02',
+  'LX0609-07-03-01',
+  'LX0609-07-04-01',
+  'LX0609-07-04-02',
+  'LX0609-08-01-03',
+  'LX0609-09-02-01',
+  'LX0609-11-01-01',
+  'LX0609-11-02-01',
+  'LX0609-11-02-02',
+  'LX0609-11-03-01',
+  'LX0609-11-03-02',
+  'LX0609-12-02-01',
+])
+
+const ACCEPTANCE_ONLY_RULE_IDS = new Set([
+  'LX0609-04-01-02',
+  'LX0609-04-03-01',
+])
+
+const CONSULTATION_DEDUP_RULES = new Set(['LX0609-03-01-04', 'LX0609-03-01-05'])
+const CONSULTATION_HASHED_MEASURE_RE = /^m_[0-9a-fA-F]{6,}$/
+const CONSULTATION_TEMPORAL_MODIFIER_RE =
+  /(?:明晨|今晨|今日|今天|明天|明日|次日|当日|当天|择期|择日|近期|随时|必要时|定期|动态|及时|尽快|尽早|按时|立即|急查|急行|即刻|早日)/g
+const CONSULTATION_LEADING_VERB_RE =
+  /^(?:建议|可|请|考虑|予以|给予|予|加用|使用|应用|口服|静脉|静推|静滴|完善|复查|查|行|做|进行|接受|继续|维持|该|此|上述|相关|进一步|再)+/
+const CONSULTATION_NON_WORD_RE = /[^\u4e00-\u9fffA-Za-z0-9]+/g
+const CONSULTATION_GENERIC_MEASURE_RE = /^(?:检查|治疗|操作|处理|手术治疗)+$/
 
 const DEATH_RECORD_SINGLETON_RULES = new Set([
   'LX0609-04-02-06',
@@ -354,7 +414,33 @@ function canMergeAsSameDefect(
         metaA.actualDefectKey === metaB.actualDefectKey,
     )
   }
+  const pair = [metaA.ruleId, metaB.ruleId].sort().join('::')
+  if (pair === 'LX0609-10-02-01::LX0609-10-02-02') {
+    const meta01 = metaA.ruleId === 'LX0609-10-02-01' ? metaA : metaB
+    if (meta01.effectiveEventKey.endsWith(':late')) return false
+    if (
+      meta01.reasonCode === 'threshold_exceeded' &&
+      !meta01.effectiveEventKey.endsWith(':missing')
+    ) {
+      return false
+    }
+  }
   return true
+}
+
+function normalizeConsultationDedupKey(ruleId: string, token: string): string {
+  if (!CONSULTATION_DEDUP_RULES.has(ruleId) || !token.includes(':')) return token
+  const idx = token.lastIndexOf(':')
+  const prefix = token.slice(0, idx)
+  const measure = token.slice(idx + 1)
+  if (!prefix || !measure || CONSULTATION_HASHED_MEASURE_RE.test(measure)) return token
+  const cleaned = measure.trim().replace(CONSULTATION_NON_WORD_RE, '')
+  if (!cleaned) return token
+  let stripped = cleaned.replace(CONSULTATION_LEADING_VERB_RE, '')
+  stripped = stripped.replace(CONSULTATION_TEMPORAL_MODIFIER_RE, '')
+  stripped = stripped.replace(CONSULTATION_LEADING_VERB_RE, '')
+  if (stripped.length < 2 || CONSULTATION_GENERIC_MEASURE_RE.test(stripped)) return token
+  return `${prefix}:${stripped.toUpperCase()}`
 }
 
 function normEventToken(value: unknown): string {
@@ -367,16 +453,102 @@ function normEventToken(value: unknown): string {
 
 interface ExtractedLinkageMeta {
   ruleId: string
+  reasonCode: string
   dedupGroupKey: string
   linkedPrimaryRuleId: string
   isDeductionCounted: boolean | undefined
   linkedDefectNote: string
   eventKey: string
   effectiveEventKey: string
+  effectiveEventKeys: string[]
   independentDefect: boolean
   actualDefectKey: string
   defectKey: string
   defectType: string
+}
+
+function extractSingleEventKeyFromSources(sources: Array<Record<string, unknown>>): string {
+  for (const key of [
+    'dedup_event_key',
+    'event_key',
+    'event_ref',
+    'medical_event_key',
+    'medical_event_id',
+    'event_id',
+    'consultation_defect_key',
+  ]) {
+    for (const src of sources) {
+      const val = normEventToken(src[key])
+      if (val) return val
+    }
+  }
+  const typedGroups: Array<[string, string[]]> = [
+    ['exam', ['exam_id', 'exam_no', 'exam_event_id', 'study_id']],
+    ['lab', ['lab_id', 'lab_no', 'culture_id', 'lab_event_id', 'specimen_id']],
+    ['cv', ['critical_value_id', 'crisis_value_id', 'cv_id', 'critical_event_id']],
+    ['death', ['death_event_id']],
+  ]
+  for (const [prefix, keys] of typedGroups) {
+    for (const key of keys) {
+      for (const src of sources) {
+        const val = normEventToken(src[key])
+        if (val) return `${prefix}:${val}`
+      }
+    }
+  }
+  return ''
+}
+
+function extractEventKeysFromSources(
+  sources: Array<Record<string, unknown>>,
+  ruleId: string,
+): string[] {
+  const collected: string[] = []
+  for (const key of ['dedup_event_keys', 'event_keys']) {
+    for (const src of sources) {
+      const rawList = src[key]
+      if (Array.isArray(rawList)) {
+        for (const rawVal of rawList) {
+          const token = normEventToken(rawVal)
+          if (token) {
+            const normalized = normalizeConsultationDedupKey(ruleId, token)
+            if (!collected.includes(normalized)) collected.push(normalized)
+          }
+        }
+      }
+    }
+    if (collected.length) return collected.sort()
+  }
+  const single = extractSingleEventKeyFromSources(sources)
+  for (const src of sources) {
+    const eventResults = src.event_results
+    if (!Array.isArray(eventResults) || eventResults.length < 2) continue
+    const nonCompliant = eventResults.filter((ev) => {
+      if (!ev || typeof ev !== 'object' || Array.isArray(ev)) return false
+      const st = norm((ev as Record<string, unknown>).event_status || (ev as Record<string, unknown>).status).toLowerCase()
+      return st === 'non_compliant' || st === 'failed'
+    }) as Array<Record<string, unknown>>
+    if (!nonCompliant.length) continue
+    const derived: string[] = []
+    let allIdentifiable = true
+    for (const ev of nonCompliant) {
+      let evKey = extractSingleEventKeyFromSources([ev])
+      if (!evKey && single) {
+        const evPos = ev.event_position
+        const evTime = normEventToken(ev.report_time || ev.order_time || ev.transfer_order_time)
+        if (typeof evPos === 'number' && Number.isInteger(evPos) && evPos >= 1) {
+          evKey = evTime ? `event_pos:${evPos}|time:${evTime}` : `event_pos:${evPos}`
+        }
+      }
+      if (!evKey) {
+        allIdentifiable = false
+        break
+      }
+      if (!derived.includes(evKey)) derived.push(evKey)
+    }
+    if (allIdentifiable && derived.length) return derived.sort()
+  }
+  return single ? [normalizeConsultationDedupKey(ruleId, single)] : []
 }
 
 function extractLinkageMeta(item: SevenStateInput): ExtractedLinkageMeta {
@@ -405,54 +577,19 @@ function extractLinkageMeta(item: SevenStateInput): ExtractedLinkageMeta {
     }
     return undefined
   }
-  let eventKey = ''
-  for (const key of [
-    'dedup_event_key',
-    'event_key',
-    'event_ref',
-    'medical_event_key',
-    'medical_event_id',
-    'event_id',
-  ]) {
-    for (const src of sources) {
-      const val = normEventToken(src[key])
-      if (val) {
-        eventKey = val
-        break
-      }
-    }
-    if (eventKey) break
-  }
-  if (!eventKey) {
-    const typedGroups: Array<[string, string[]]> = [
-      ['exam', ['exam_id', 'exam_no', 'exam_event_id', 'study_id']],
-      ['lab', ['lab_id', 'lab_no', 'culture_id', 'lab_event_id', 'specimen_id']],
-      ['cv', ['critical_value_id', 'crisis_value_id', 'cv_id', 'critical_event_id']],
-      ['death', ['death_event_id']],
-    ]
-    for (const [prefix, keys] of typedGroups) {
-      for (const key of keys) {
-        for (const src of sources) {
-          const val = normEventToken(src[key])
-          if (val) {
-            eventKey = `${prefix}:${val}`
-            break
-          }
-        }
-        if (eventKey) break
-      }
-      if (eventKey) break
-    }
-  }
   const ruleId = norm(item.rule_id || item.rule_code).toUpperCase()
+  const eventKeys = extractEventKeysFromSources(sources, ruleId)
+  const eventKey = eventKeys[0] || ''
   const independentDefect = firstBool('independent_defect') === true
-  const effectiveEventKey =
-    eventKey ||
-    (!independentDefect && DEATH_RECORD_SINGLETON_RULES.has(ruleId)
-      ? DEATH_RECORD_SINGLETON_EVENT_KEY
-      : '')
+  const effectiveEventKeys = eventKeys.length
+    ? eventKeys
+    : !independentDefect && DEATH_RECORD_SINGLETON_RULES.has(ruleId)
+      ? [DEATH_RECORD_SINGLETON_EVENT_KEY]
+      : ['']
+  const effectiveEventKey = effectiveEventKeys[0] || ''
   return {
     ruleId,
+    reasonCode: firstStr('reason_code').toLowerCase(),
     dedupGroupKey: firstStr('dedup_group_key'),
     linkedPrimaryRuleId: firstStr(
       'linked_primary_rule_id',
@@ -463,6 +600,7 @@ function extractLinkageMeta(item: SevenStateInput): ExtractedLinkageMeta {
     linkedDefectNote: firstStr('linked_defect_note', 'deduction_suppression_note'),
     eventKey,
     effectiveEventKey,
+    effectiveEventKeys,
     independentDefect,
     actualDefectKey: normEventToken(firstStr('actual_defect_key')),
     defectKey: normEventToken(firstStr('defect_key')),
@@ -610,17 +748,7 @@ function computeAuthoritativeSevenState(item: SevenStateInput): SevenStateProjec
       dataGapSubcode: null,
     }
   }
-  if (status === 'not_applicable') {
-    return {
-      code: 'S03',
-      key: 'not_applicable',
-      label: '不适用',
-      reasonSummary: '不适用',
-      dimension: 'clinical',
-      tone: 'neutral',
-      dataGapSubcode: null,
-    }
-  }
+  // 暂未到评价时点 (S06)：无论底层规范状态为 not_applicable 还是 data_gap，未到期均统一投影为 S06，不得误投 S03
   if (PENDING_WINDOW_CODES.has(reasonCode) || PENDING_WINDOW_CODES.has(failureKind)) {
     const detail = SPECIFIC_S06_BY_RULE[ruleId] || '观察时限尚未届满'
     return {
@@ -630,6 +758,17 @@ function computeAuthoritativeSevenState(item: SevenStateInput): SevenStateProjec
       reasonSummary: `暂未到评价时点·${detail}`,
       dimension: 'system_material',
       tone: 'info',
+      dataGapSubcode: null,
+    }
+  }
+  if (status === 'not_applicable') {
+    return {
+      code: 'S03',
+      key: 'not_applicable',
+      label: '不适用',
+      reasonSummary: '不适用',
+      dimension: 'clinical',
+      tone: 'neutral',
       dataGapSubcode: null,
     }
   }
@@ -880,33 +1019,42 @@ function resolveAllEventDedup(allItems: readonly SevenStateInput[]) {
     if (!isConfirmedIssueItem(raw)) continue
     const meta = extractLinkageMeta(raw)
     if (!meta.ruleId) continue
-    const sk = slotKeyOf(meta.ruleId, meta.effectiveEventKey)
-    const existing = slots.get(sk)
-    if (!existing) {
-      slots.set(sk, { ...meta })
-    } else {
-      for (const k of [
-        'dedupGroupKey',
-        'linkedPrimaryRuleId',
-        'linkedDefectNote',
-        'eventKey',
-        'actualDefectKey',
-        'defectKey',
-        'defectType',
-      ] as const) {
-        const a = existing[k]
-        const b = meta[k]
-        if (b && (!a || b < a)) existing[k] = b
+    for (const ekey of meta.effectiveEventKeys) {
+      const sk = slotKeyOf(meta.ruleId, ekey)
+      const slotMeta: ExtractedLinkageMeta = {
+        ...meta,
+        eventKey: ekey === DEATH_RECORD_SINGLETON_EVENT_KEY ? '' : ekey,
+        effectiveEventKey: ekey,
+        effectiveEventKeys: [ekey],
       }
-      if (existing.isDeductionCounted === true || meta.isDeductionCounted === true) {
-        existing.isDeductionCounted = true
-      } else if (existing.isDeductionCounted === false || meta.isDeductionCounted === false) {
-        existing.isDeductionCounted = false
+      const existing = slots.get(sk)
+      if (!existing) {
+        slots.set(sk, slotMeta)
+      } else {
+        for (const k of [
+          'reasonCode',
+          'dedupGroupKey',
+          'linkedPrimaryRuleId',
+          'linkedDefectNote',
+          'eventKey',
+          'actualDefectKey',
+          'defectKey',
+          'defectType',
+        ] as const) {
+          const a = existing[k]
+          const b = slotMeta[k]
+          if (b && (!a || b < a)) existing[k] = b
+        }
+        if (existing.isDeductionCounted === true || slotMeta.isDeductionCounted === true) {
+          existing.isDeductionCounted = true
+        } else if (existing.isDeductionCounted === false || slotMeta.isDeductionCounted === false) {
+          existing.isDeductionCounted = false
+        }
+        existing.independentDefect = existing.independentDefect || slotMeta.independentDefect
       }
-      existing.independentDefect = existing.independentDefect || meta.independentDefect
+      if (!confirmedByRule.has(meta.ruleId)) confirmedByRule.set(meta.ruleId, new Set())
+      confirmedByRule.get(meta.ruleId)!.add(ekey)
     }
-    if (!confirmedByRule.has(meta.ruleId)) confirmedByRule.set(meta.ruleId, new Set())
-    confirmedByRule.get(meta.ruleId)!.add(meta.effectiveEventKey)
   }
 
   const suppressed = new Map<string, DedupDecision>()
@@ -1118,20 +1266,23 @@ export function resolveDedupDecision(
     const suppressedList = Array.isArray(authoritative.suppressed_deductions)
       ? authoritative.suppressed_deductions
       : []
-    const matchedSuppressed = suppressedList.find((entry) => {
-      const rid = norm(entry.rule_id).toUpperCase()
-      if (rid !== meta.ruleId) return false
-      const entryEvent = norm(entry.event_key)
-      return !entryEvent || entryEvent === meta.effectiveEventKey
-    })
-    if (matchedSuppressed) {
-      const primary = norm(matchedSuppressed.linked_primary_rule_id).toUpperCase()
+    const matchedEntries = meta.effectiveEventKeys.map((ekey) =>
+      suppressedList.find((entry) => {
+        const rid = norm(entry.rule_id).toUpperCase()
+        if (rid !== meta.ruleId) return false
+        const entryEvent = norm(entry.event_key)
+        return !entryEvent || entryEvent === ekey
+      }),
+    )
+    if (matchedEntries.length > 0 && matchedEntries.every(Boolean)) {
+      const firstMatched = matchedEntries[0]!
+      const primary = norm(firstMatched.linked_primary_rule_id).toUpperCase()
       return {
         suppressed: true,
-        suppressionNote: defaultSuppressionNote(primary, norm(matchedSuppressed.suppression_note)),
+        suppressionNote: defaultSuppressionNote(primary, norm(firstMatched.suppression_note)),
         linkedPrimaryRuleId: primary,
-        dedupGroupKey: norm(matchedSuppressed.dedup_group_key),
-        eventKey: norm(matchedSuppressed.event_key) || meta.effectiveEventKey,
+        dedupGroupKey: norm(firstMatched.dedup_group_key),
+        eventKey: norm(firstMatched.event_key) || meta.effectiveEventKey,
         dedupEvidenceStatus: 'same_event_verified',
         dedupEvidenceNote: '',
       }
@@ -1139,7 +1290,10 @@ export function resolveDedupDecision(
     const linkEntry = authoritative.dedup_links?.[meta.ruleId]
     if (linkEntry) {
       const entryEvent = norm(linkEntry.event_key)
-      if (!entryEvent || entryEvent === meta.effectiveEventKey) {
+      if (
+        !entryEvent ||
+        (meta.effectiveEventKeys.length === 1 && entryEvent === meta.effectiveEventKey)
+      ) {
         const primary = norm(linkEntry.linked_primary_rule_id).toUpperCase()
         return {
           suppressed: true,
@@ -1155,7 +1309,7 @@ export function resolveDedupDecision(
     const evidenceEntry = authoritative.dedup_evidence_notes?.[meta.ruleId]
     if (evidenceEntry) {
       const entryEvent = norm(evidenceEntry.event_key)
-      if (!entryEvent || entryEvent === meta.effectiveEventKey) {
+      if (!entryEvent || meta.effectiveEventKeys.includes(entryEvent)) {
         return {
           suppressed: false,
           suppressionNote: '',
@@ -1176,8 +1330,16 @@ export function resolveDedupDecision(
 
   const pool = allItems.length ? allItems : [item]
   const { suppressed, unproven } = resolveAllEventDedup(pool)
-  const sk = slotKeyOf(meta.ruleId, meta.effectiveEventKey)
-  return suppressed.get(sk) || unproven.get(sk) || { ...empty, eventKey: meta.effectiveEventKey }
+  const slotKeys = meta.effectiveEventKeys.map((ekey) => slotKeyOf(meta.ruleId, ekey))
+  if (slotKeys.length > 0 && slotKeys.every((sk) => suppressed.has(sk))) {
+    return suppressed.get(slotKeys[0])!
+  }
+  for (const sk of slotKeys) {
+    if (!suppressed.has(sk) && unproven.has(sk)) {
+      return unproven.get(sk)!
+    }
+  }
+  return { ...empty, eventKey: meta.effectiveEventKey }
 }
 
 export function resolveDedupSuppressionNote(
@@ -1254,7 +1416,19 @@ export function evaluateCaseCoverageSummary(
   // 与后端 scoring_service 保持一致：同一 rule_id 出现多条冲突状态时按保守优先级聚合（顺序无关）
   const byRule = new Map<string, SevenStateProjection>()
   const allCodesByRule = new Map<string, Set<SevenStateCode | null>>()
+  const allPausedPlaceholdersByRule = new Map<string, boolean>()
   const anonymousProjections: SevenStateProjection[] = []
+
+  const isFrozenPausedPlaceholder = (item: SevenStateInput, rid: string): boolean => {
+    const rawStatus = (strictString(item.status) || strictString(item.result_status)).toLowerCase()
+    const rc = strictString(item.reason_code).toLowerCase()
+    if (rawStatus !== 'not_executed' || rc !== 'policy_definition_pending') return false
+    const execSource =
+      item.metadata && typeof item.metadata === 'object'
+        ? strictString(item.metadata.execution_source).toLowerCase()
+        : ''
+    return PAUSED_PHASE_RULE_IDS.has(rid) || execSource === 'lx0609_phase_gate'
+  }
 
   for (const item of items) {
     const proj = projectSevenState(item)
@@ -1262,6 +1436,12 @@ export function evaluateCaseCoverageSummary(
     if (!rid) {
       anonymousProjections.push(proj)
       continue
+    }
+    const isPlaceholder = isFrozenPausedPlaceholder(item, rid)
+    if (!allPausedPlaceholdersByRule.has(rid)) {
+      allPausedPlaceholdersByRule.set(rid, isPlaceholder)
+    } else {
+      allPausedPlaceholdersByRule.set(rid, Boolean(allPausedPlaceholdersByRule.get(rid)) && isPlaceholder)
     }
     if (!allCodesByRule.has(rid)) allCodesByRule.set(rid, new Set())
     allCodesByRule.get(rid)!.add(proj.code)
@@ -1275,6 +1455,11 @@ export function evaluateCaseCoverageSummary(
     if (!existing || curPrio > prevPrio) {
       byRule.set(rid, proj)
     }
+  }
+
+  const pausedPlaceholderRules = new Set<string>()
+  for (const [rid, allPlaceholder] of allPausedPlaceholdersByRule.entries()) {
+    if (allPlaceholder) pausedPlaceholderRules.add(rid)
   }
 
   const explicitIncludedIds = Array.from(
@@ -1313,7 +1498,11 @@ export function evaluateCaseCoverageSummary(
 
   if (explicitIncludedIds.length > 0) {
     localScopeStatus = 'explicit_included'
-    const formalSet = new Set<string>([...explicitIncludedIds, ...extraMissingIds])
+    const formalSet = new Set<string>(
+      [...explicitIncludedIds, ...extraMissingIds].filter(
+        (rid) => !pausedPlaceholderRules.has(rid) && !ACCEPTANCE_ONLY_RULE_IDS.has(rid),
+      ),
+    )
     localFormalIncludedCount = formalSet.size
     for (const rid of Array.from(formalSet).sort()) {
       const proj = byRule.get(rid)
@@ -1326,13 +1515,27 @@ export function evaluateCaseCoverageSummary(
       }
     }
   } else {
-    for (const proj of [...byRule.values(), ...anonymousProjections]) {
+    let returnedFormalRuleCount = 0
+    for (const [rid, proj] of byRule.entries()) {
+      if (pausedPlaceholderRules.has(rid) || ACCEPTANCE_ONLY_RULE_IDS.has(rid)) continue
+      returnedFormalRuleCount += 1
       if (proj.code) counts[proj.code] += 1
       else localNotExecutedCount += 1
     }
-    const returnedRuleCount = byRule.size + anonymousProjections.length
+    for (const proj of anonymousProjections) {
+      returnedFormalRuleCount += 1
+      if (proj.code) counts[proj.code] += 1
+      else localNotExecutedCount += 1
+    }
+    const returnedRuleCount = returnedFormalRuleCount
     for (const rid of extraMissingIds) {
-      if (!byRule.has(rid)) localMissingRuleIds.push(rid)
+      if (
+        !byRule.has(rid) &&
+        !pausedPlaceholderRules.has(rid) &&
+        !ACCEPTANCE_ONLY_RULE_IDS.has(rid)
+      ) {
+        localMissingRuleIds.push(rid)
+      }
     }
     if (expectedRuleCount !== null) {
       localScopeStatus = 'explicit_included'
