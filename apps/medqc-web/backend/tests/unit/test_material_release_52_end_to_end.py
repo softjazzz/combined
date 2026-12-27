@@ -45,7 +45,7 @@ def _capture(monkeypatch, record_datetime):
                     conn.exec_driver_sql(
                         "INSERT INTO cdm.first_course_record VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                         (*IDENTITY[:2], visit, "FIRST", "首次病程记录", "已完成病史采集、体格检查、诊断分析和治疗计划。",
-                         f"2026-06-01 {clock}", "2026-06-01 10:00:00"),
+                         f"2026-06-01 {clock}", f"2026-06-01 {clock}"),
                     )
             conn.commit()
             inspector = sa.inspect(conn)

@@ -1061,15 +1061,38 @@ def build_exam_lab_text_projection(
         )
         if family == "exam":
             order_time, order_prescribed_time_missing = _linked_exam_order_time_info(rows, exam_order_rows)
-            if order_time is None and not order_prescribed_time_missing and any(
-                not _is_excluded_exam_order(row)
-                and IMAGING_PATTERN.search(_clean(row.get("order_name")))
-                and not is_imaging_supply(_clean(row.get("order_name")))
-                for row in exam_order_rows
-            ):
-                # X03：本次住院存在有效 CT/MRI 医嘱但检查主表/报告缺少 order_id 外键时，
-                # 绝不得回退扫描时间（exam_time）或报告时间作为检查前原因的锚点。
-                order_prescribed_time_missing = True
+            event_explicit_order_ids = {
+                _clean(row.get("order_id")) for row in rows if _clean(row.get("order_id"))
+            }
+            if order_time is None and not order_prescribed_time_missing and not event_explicit_order_ids:
+                all_linked_order_ids = {
+                    _clean(r.get("order_id"))
+                    for r in family_rows.get("exam", ())
+                    if _clean(r.get("order_id"))
+                }
+                event_modalities = _imaging_modalities(
+                    " ".join(_imaging_identity_text(r) for r in rows)
+                )
+                has_unlinked_compatible_order = any(
+                    not _is_excluded_exam_order(order_row)
+                    and bool(_clean(order_row.get("order_id")))
+                    and _clean(order_row.get("order_id")) not in all_linked_order_ids
+                    and IMAGING_PATTERN.search(_clean(order_row.get("order_name")))
+                    and not is_imaging_supply(_clean(order_row.get("order_name")))
+                    and (
+                        not event_modalities
+                        or not _imaging_modalities(_clean(order_row.get("order_name")))
+                        or bool(
+                            event_modalities
+                            & _imaging_modalities(_clean(order_row.get("order_name")))
+                        )
+                    )
+                    for order_row in exam_order_rows
+                )
+                if has_unlinked_compatible_order:
+                    # X03：存在同模态且尚未关联其他检查的有效 CT/MRI 医嘱，且当前检查主表/报告缺少 order_id 外键时，
+                    # 绝不得回退扫描时间（exam_time）或报告时间作为检查前原因的锚点。
+                    order_prescribed_time_missing = True
             order_names = _linked_exam_order_names(rows, exam_order_rows)
         else:
             order_time, order_prescribed_time_missing = None, False

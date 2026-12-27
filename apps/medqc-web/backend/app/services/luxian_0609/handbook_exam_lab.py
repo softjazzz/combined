@@ -477,6 +477,7 @@ class HandbookEvent:
     excluded: bool
     association_resolved: bool
     pending: bool = False
+    has_excluded_report: bool = False
 
     @property
     def refs(self) -> tuple[str, ...]:
@@ -767,6 +768,7 @@ def _build_family_events(
             active_masters, linked, valid_reports, performed, formal_report_present, excluded,
             not key.startswith(("missing:", "ambiguous:")) and not unresolved,
             pending=any(facts_by_ref[ref].pending for ref, _ in (*active_masters, *valid_reports)),
+            has_excluded_report=bool(report_rows) and not valid_reports,
         ))
     if family == "exam":
         ambiguous_order_ids = {oid for oid, keys in order_event_keys.items() if len(keys) > 1}
@@ -1063,12 +1065,7 @@ def _evaluate_ct_mri_report_completeness(
             and performed_at is not None
             and eval_clock - performed_at >= timedelta(hours=_CT_MRI_REPORT_TURNAROUND_HOURS)
         )
-        event_not_yet_due = horizon_basis == "running" or (
-            horizon_basis == ""
-            and eval_clock is not None
-            and performed_at is not None
-            and timedelta(0) <= eval_clock - performed_at < timedelta(hours=_CT_MRI_REPORT_TURNAROUND_HOURS)
-        )
+        event_not_yet_due = horizon_basis == "running"
         if event.excluded:
             status, issue = "not_applicable", "no_performed_event"
         elif not event.association_resolved:
@@ -1091,7 +1088,7 @@ def _evaluate_ct_mri_report_completeness(
             report_time = report_time_text(event.reports)
         elif bool(event.rows) and report_scope_ready_for_absence and event_mature:
             status, issue = "non_compliant", "report_missing"
-        elif bool(event.rows) and event_not_yet_due and (horizon_basis == "running" or report_scope_ready_for_absence):
+        elif bool(event.rows) and event_not_yet_due and not event.has_excluded_report and (horizon_basis == "running" or report_scope_ready_for_absence):
             status, issue = "not_applicable", "report_not_yet_due"
         else:
             status, issue = "data_gap", "report_missing"

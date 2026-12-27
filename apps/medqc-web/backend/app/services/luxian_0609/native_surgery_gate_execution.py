@@ -13,7 +13,7 @@ from .model_io import (
     response_json_payload as _parse_response_payload,
 )
 from .llm_prompt_privacy import luxian_0609_llm_call_failure_reason
-from ..material_review import material_review_active, source_coverage_proven
+from ..material_review import cdm_source_coverage_verified, material_review_active
 from ..llm_token_budget import budget_guarded_executor
 
 from dataclasses import dataclass
@@ -1041,7 +1041,7 @@ def _typed_003_decision(
     # 新任务按正式手术记录核对结束、记录时间，不借麻醉正文猜测另一台手术；
     # 但当手术记录来源已具备完整覆盖证明且正式麻醉单已明确记载手术起止时间时，允许按完整空源核查缺件。
     verified_non_surgical = False
-    surgery_coverage_proven = source_coverage_proven(materials, "surgery_record")
+    surgery_coverage_proven = cdm_source_coverage_verified(materials, "surgery_record")
     anesthesia_obs = observations["anesthesia_record"]
     anesthesia_can_check_missing = (
         surgery_coverage_proven
