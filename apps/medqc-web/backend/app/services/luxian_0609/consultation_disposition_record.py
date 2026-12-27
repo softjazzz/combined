@@ -51,7 +51,9 @@ _COURSE_RECON_MAX_DOC_CHARS = 3500
 _COURSE_RECON_MAX_PROMPT_CHARS = 56000
 _VERIFIED_CONSULTATION_ABSENCE: dict[int, tuple[weakref.ref[Any], str]] = {}
 _FOLLOWUP_MAX_DOCS = 24
+_FOLLOWUP_MAX_BATCHES = 8
 _FOLLOWUP_MAX_DOC_CHARS = 3500
+_FOLLOWUP_SEGMENT_OVERLAP = 300
 _FOLLOWUP_MAX_QUOTE_CHARS = 160
 _FOLLOWUP_MAX_PROMPT_CHARS = 60000
 _FOLLOWUP_NEAR_DISCHARGE_WINDOW = timedelta(hours=24)
@@ -146,6 +148,12 @@ class DispositionRecordOutcome:
     applicable_refs: tuple[str, ...] = ()
     unresolved_actions_by_ref: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     roles_by_ref: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    # Z07：后续病程补核技术失败的脱敏结构化诊断（零患者隐私原文）。
+    followup_failure_stage: str = ""
+    followup_failure_validation_code: str = ""
+    followup_affected_document_count: int = 0
+    followup_affected_action_count: int = 0
+    followup_affected_measure_keys: tuple[str, ...] = ()
 
 
 def _compact_safe_excerpt(text: str, *, limit: int = 60) -> str:
@@ -1845,6 +1853,98 @@ def _redact_tail_clip(raw_text: str, max_chars: int) -> tuple[str, str]:
     return clipped_raw, tail
 
 
+def _split_redacted_followup_segments(
+    fref: str,
+    raw_text: str,
+    *,
+    max_chars: int = _FOLLOWUP_MAX_DOC_CHARS,
+    overlap: int = _FOLLOWUP_SEGMENT_OVERLAP,
+) -> list[tuple[str, str, str, str]]:
+    """Z06：先在完整文书语境下脱敏，再按重叠滑窗切分为不丢失首/中/尾段的受控片段。
+
+    返回 [(segment_ref, base_fref, raw_text, redacted_segment), ...]：
+    - 未超长时保持原 fref，零兼容变化；
+    - 超长时按重叠窗口切分（#p1, #p2, ...），确保首段、中段与尾段处置均能进入补核。
+    """
+    redacted_full = redact_luxian_0609_patient_privacy(raw_text)
+    if len(redacted_full) <= max_chars:
+        return [(fref, fref, raw_text, redacted_full)]
+    step = max(1, max_chars - max(0, overlap))
+    segments: list[tuple[str, str, str, str]] = []
+    start = 0
+    part_idx = 0
+    total_len = len(redacted_full)
+    while start < total_len:
+        end = min(total_len, start + max_chars)
+        chunk = redacted_full[start:end]
+        if start > 0:
+            first_close = chunk.find("]")
+            first_open = chunk.find("[")
+            if first_close >= 0 and (first_open < 0 or first_close < first_open):
+                chunk = chunk[first_close + 1:]
+        if end < total_len:
+            last_open = chunk.rfind("[")
+            last_close = chunk.rfind("]")
+            if last_open >= 0 and last_open > last_close:
+                chunk = chunk[:last_open]
+        if chunk.strip():
+            part_idx += 1
+            segments.append((f"{fref}#p{part_idx}", fref, raw_text, chunk))
+        if end >= total_len:
+            break
+        start += step
+    return segments
+
+
+def _anonymized_measure_keys_for_pairs(
+    pairs: Sequence[tuple[str, int]],
+    *,
+    docs_by_ref: Mapping[str, Mapping[str, Any]],
+    unresolved_by_ref: Mapping[str, Sequence[str]],
+) -> tuple[str, ...]:
+    """为 Z07 技术异常日志与诊断生成脱敏受影响建议键（严禁输出患者隐私或原始正文）。"""
+    from .consultation_order_scope import (
+        build_consultation_defect_dedup_key,
+        consultation_event_dedup_token,
+    )
+
+    keys: list[str] = []
+    for ref, idx in pairs:
+        doc = docs_by_ref.get(ref) or {}
+        ev_tok = consultation_event_dedup_token(doc) or "unmapped"
+        actions = unresolved_by_ref.get(ref) or ()
+        measure = actions[idx - 1] if 1 <= idx <= len(actions) else ""
+        slot = build_consultation_defect_dedup_key(event_token=ev_tok, measure_text=measure)
+        token = slot or f"consult:{ev_tok}:action_{idx}"
+        if token not in keys:
+            keys.append(token)
+    return tuple(keys[:32])
+
+
+def _filter_document_issue_after_partial_clearance(
+    issue: Mapping[str, Any],
+    *,
+    cleared_actions: Sequence[str],
+    remaining_actions: Sequence[str],
+) -> dict[str, Any]:
+    """Z01：逐项核销已书面补齐的建议，只保留实际未处置项。"""
+    updated = dict(issue)
+    cleared_norms = {_normalized(item) for item in cleared_actions if _normalized(item)}
+    existing_suggestions = [
+        str(s).strip()
+        for s in (issue.get("unspecific_suggestions") or ())
+        if isinstance(s, str) and s.strip()
+    ]
+    kept = [
+        s for s in existing_suggestions
+        if _normalized(s) not in cleared_norms
+    ]
+    if not kept:
+        kept = [str(a).strip() for a in remaining_actions if str(a).strip()]
+    updated["unspecific_suggestions"] = kept
+    return updated
+
+
 async def verify_followup_patient_refusal(
     *,
     outcome: DispositionRecordOutcome,
@@ -1867,38 +1967,49 @@ async def _verify_followup_patient_refusal(
     followup_documents: Sequence[Mapping[str, str]],
     llm_client: Any,
 ) -> DispositionRecordOutcome:
-    """对存在非套话沟通反馈的缺陷会诊，结合会诊后病程/出院记录核实患方明确拒绝结论。"""
+    """结合会诊后日常病程/上级查房/近出院记录逐项核实后续书面处置或患方明确拒绝。
+
+    - Z06：长文书重叠滑窗分段、超 24 篇分批核验，不因固定截断丢弃首段或第 25+ 篇处置；
+    - Z07：超时/调用失败/JSON/Schema/引文核验失败严禁沿用早期缺项判 S02，按技术异常（S07）隔离，
+      保留失败阶段、规则归属与受影响建议键（零隐私），且不覆盖其他已独立成立的违规事实；
+    - Z08：后续病程已记录沟通与患者明确拒绝时，不要求会诊单重复提供沟通引文；
+    - Z01：同一次会诊多项建议部分已补齐时，逐项核销已补齐建议，只保留实际未处置项。
+    """
     if (
         outcome.status != "non_compliant"
         or not followup_documents
         or not outcome.fact_refs
-        or not follow_up_fits(llm_client)
     ):
         return outcome
 
     docs_by_ref = {doc["ref"]: doc for doc in documents}
-    parsed_followups: list[tuple[str, str, datetime | None, str, str, str]] = []
+    # (seg_ref, base_fref, fsource, ftime, ftime_str, orig_raw, red_seg)
+    parsed_segments: list[tuple[str, str, str, datetime | None, str, str, str]] = []
+    # (base_fref, fsource, ftime, ftime_str, orig_raw, red_seg) 供近出院门控使用
+    parsed_followups_for_near: list[tuple[str, str, datetime | None, str, str, str]] = []
     for fdoc in followup_documents:
         fref = str(fdoc.get("ref") or "").strip()
         raw_text = str(fdoc.get("text") or "").strip()
         if not fref or not raw_text:
             continue
-        clipped, redacted = _redact_tail_clip(raw_text, _FOLLOWUP_MAX_DOC_CHARS)
         fsource = str(fdoc.get("source") or "").strip()
         ftime_str = str(fdoc.get("time") or "").strip()
-        parsed_followups.append((fref, fsource, _parse_datetime(ftime_str), ftime_str, clipped, redacted))
-    if not parsed_followups:
+        ftime = _parse_datetime(ftime_str)
+        segments = _split_redacted_followup_segments(fref, raw_text)
+        parsed_followups_for_near.append((fref, fsource, ftime, ftime_str, raw_text, segments[0][3]))
+        for seg_ref, base_fref, orig_raw, red_seg in segments:
+            parsed_segments.append((seg_ref, base_fref, fsource, ftime, ftime_str, orig_raw, red_seg))
+    if not parsed_segments:
         return outcome
 
-    defects_payload: list[dict[str, Any]] = []
-    allowed_followups_by_ref: dict[str, frozenset[str]] = {}
-    expected_pairs: list[tuple[str, int]] = []
-    used_followup_refs_order: list[str] = []
-    followup_by_ref: dict[str, tuple[str, str, datetime | None, str, str, str]] = {
-        item[0]: item for item in parsed_followups
+    segment_by_ref: dict[str, tuple[str, str, str, datetime | None, str, str, str]] = {
+        item[0]: item for item in parsed_segments
     }
 
+    # 为每篇有未闭环建议的会诊收集全部合法会诊后病程片段（不再 24 篇硬截断丢弃）
+    all_allowed_segments_by_ref: dict[str, list[str]] = {}
     near_discharge_by_ref: dict[str, bool] = {}
+    all_used_seg_refs_order: list[str] = []
     for ref in outcome.fact_refs:
         role = outcome.roles_by_ref.get(ref)
         unresolved_actions = outcome.unresolved_actions_by_ref.get(ref, ())
@@ -1906,86 +2017,210 @@ async def _verify_followup_patient_refusal(
             continue
         doc = docs_by_ref.get(ref, {})
         consult_time = _parse_datetime(doc.get("time"))
-        near_discharge = _has_near_discharge_followup(consult_time, parsed_followups)
-        allowed_frefs: list[str] = []
-        for fref, _fsrc, ftime, _ftime_str, _orig, _red in parsed_followups:
+        near_discharge = _has_near_discharge_followup(consult_time, parsed_followups_for_near)
+        allowed_srefs: list[str] = []
+        for seg_ref, _base_fref, _fsrc, ftime, _ftime_str, _orig, _red in parsed_segments:
             if consult_time is not None and ftime is not None and ftime < consult_time:
                 continue
-            allowed_frefs.append(fref)
-            if len(allowed_frefs) >= _FOLLOWUP_MAX_DOCS:
-                break
-        if not allowed_frefs:
+            allowed_srefs.append(seg_ref)
+        if not allowed_srefs:
             continue
         near_discharge_by_ref[ref] = near_discharge
-        allowed_followups_by_ref[ref] = frozenset(allowed_frefs)
-        for fref in allowed_frefs:
-            if fref not in used_followup_refs_order:
-                used_followup_refs_order.append(fref)
-        defects_payload.append({
-            "ref": ref,
-            "document_title": _compact_safe_excerpt(str(doc.get("document_title") or ""), limit=32),
-            "event_group_ref": str(doc.get("event_group_ref") or ""),
-            "time": str(doc.get("time") or ""),
-            "time_unproven": consult_time is None,
-            "multi_consultation_stay": len(documents) > 1,
-            "has_near_discharge": near_discharge,
-            "opinion_quotes": list(role.get("opinion_quotes") or ()),
-            "feedback_quotes": list(role.get("feedback_quotes") or ()),
-            "unresolved_actions": [
-                {"action_index": idx, "action_quote": action}
-                for idx, action in enumerate(unresolved_actions, start=1)
-            ],
-            "allowed_followup_refs": allowed_frefs,
-        })
-        for idx in range(1, len(unresolved_actions) + 1):
-            expected_pairs.append((ref, idx))
+        all_allowed_segments_by_ref[ref] = allowed_srefs
+        for sref in allowed_srefs:
+            if sref not in all_used_seg_refs_order:
+                all_used_seg_refs_order.append(sref)
 
-    if not defects_payload or not expected_pairs:
+    if not all_allowed_segments_by_ref:
         return outcome
 
-    followups_payload = [
-        {
-            "ref": fref,
-            "source": followup_by_ref[fref][1],
-            "time": followup_by_ref[fref][3],
-            "text": followup_by_ref[fref][5],
-        }
-        for fref in used_followup_refs_order
-    ]
-    prompt = _followup_refusal_prompt(defects_payload, followups_payload)
-    if len(prompt) > _FOLLOWUP_MAX_PROMPT_CHARS:
-        return outcome
+    # 将全部候选片段按单批篇数与字符预算切分为若干批次（常规 <=24 篇且 <=60000 字时仍为 1 批）
+    def _build_defect_entries(
+        pending_by_ref: Mapping[str, Sequence[int]],
+        batch_seg_set: frozenset[str],
+    ) -> tuple[list[dict[str, Any]], list[tuple[str, int]], dict[str, frozenset[str]], list[str]]:
+        defects_payload: list[dict[str, Any]] = []
+        expected_pairs: list[tuple[str, int]] = []
+        allowed_by_ref: dict[str, frozenset[str]] = {}
+        batch_used_srefs: list[str] = []
+        for ref, action_indices in pending_by_ref.items():
+            if not action_indices:
+                continue
+            batch_allowed = [
+                sref for sref in all_allowed_segments_by_ref.get(ref, ())
+                if sref in batch_seg_set
+            ]
+            if not batch_allowed:
+                continue
+            role = outcome.roles_by_ref.get(ref) or {}
+            unresolved_actions = outcome.unresolved_actions_by_ref.get(ref, ())
+            doc = docs_by_ref.get(ref, {})
+            consult_time = _parse_datetime(doc.get("time"))
+            allowed_by_ref[ref] = frozenset(batch_allowed)
+            for sref in batch_allowed:
+                if sref not in batch_used_srefs:
+                    batch_used_srefs.append(sref)
+            defects_payload.append({
+                "ref": ref,
+                "document_title": _compact_safe_excerpt(str(doc.get("document_title") or ""), limit=32),
+                "event_group_ref": str(doc.get("event_group_ref") or ""),
+                "time": str(doc.get("time") or ""),
+                "time_unproven": consult_time is None,
+                "multi_consultation_stay": len(documents) > 1,
+                "has_near_discharge": near_discharge_by_ref.get(ref, False),
+                "opinion_quotes": list(role.get("opinion_quotes") or ()),
+                "feedback_quotes": list(role.get("feedback_quotes") or ()),
+                "unresolved_actions": [
+                    {"action_index": idx, "action_quote": unresolved_actions[idx - 1]}
+                    for idx in action_indices
+                ],
+                "allowed_followup_refs": batch_allowed,
+            })
+            for idx in action_indices:
+                expected_pairs.append((ref, idx))
+        return defects_payload, expected_pairs, allowed_by_ref, batch_used_srefs
 
-    call_kwargs = dict(_llm_generate_kwargs(llm_client))
-    if supports_strict_json_schema(llm_client):
-        call_kwargs["response_format"] = _followup_refusal_response_format(
-            expected_pairs, used_followup_refs_order,
+    # 按单批篇数上限与提示预算动态切批，避免固定 24 篇或 60000 字符静默截断丢弃
+    segment_batches: list[list[str]] = []
+    cur_batch: list[str] = []
+    cur_chars = 0
+    base_budget = max(8000, _FOLLOWUP_MAX_PROMPT_CHARS - 12000)
+    for sref in all_used_seg_refs_order:
+        seg_len = len(segment_by_ref[sref][6]) + 160
+        if cur_batch and (len(cur_batch) >= _FOLLOWUP_MAX_DOCS or cur_chars + seg_len > base_budget):
+            segment_batches.append(cur_batch)
+            cur_batch = []
+            cur_chars = 0
+        cur_batch.append(sref)
+        cur_chars += seg_len
+    if cur_batch:
+        segment_batches.append(cur_batch)
+
+    scope_truncated_by_cap = len(segment_batches) > _FOLLOWUP_MAX_BATCHES
+    active_batches = segment_batches[:_FOLLOWUP_MAX_BATCHES]
+
+    verified_by_ref: dict[str, dict[int, tuple[str, str, str, str]]] = {}
+    # pair -> (reason_code, stage, validation_code)
+    failed_pairs: dict[tuple[str, int], tuple[str, str, str]] = {}
+    total_new_calls = 0
+    total_new_pt = 0
+    total_new_ct = 0
+    total_new_tt = 0
+    total_new_elapsed = 0.0
+
+    for batch_srefs in active_batches:
+        pending_by_ref: dict[str, list[int]] = {}
+        for ref in all_allowed_segments_by_ref:
+            unresolved_actions = outcome.unresolved_actions_by_ref.get(ref, ())
+            resolved_indices = set(verified_by_ref.get(ref, ()))
+            remaining_indices = [
+                idx for idx in range(1, len(unresolved_actions) + 1)
+                if idx not in resolved_indices
+            ]
+            if remaining_indices:
+                pending_by_ref[ref] = remaining_indices
+        if not pending_by_ref:
+            break
+
+        defects_payload, expected_pairs, allowed_by_ref, batch_used_srefs = _build_defect_entries(
+            pending_by_ref, frozenset(batch_srefs)
         )
-    started = perf_counter()
-    try:
-        response = await llm_client.generate(
-            redact_luxian_0609_patient_privacy(prompt),
-            **call_kwargs,
-        )
-    except Exception as error:
-        from .llm_prompt_privacy import is_luxian_0609_privacy_block
+        if not defects_payload or not expected_pairs:
+            continue
 
-        if is_luxian_0609_privacy_block(error):
-            raise
-        return outcome
-    elapsed = perf_counter() - started
-    try:
-        usage = _usage(response)
-        payload = _payload(response)
+        followups_payload = [
+            {
+                "ref": sref,
+                "source": segment_by_ref[sref][2],
+                "time": segment_by_ref[sref][4],
+                "text": segment_by_ref[sref][6],
+            }
+            for sref in batch_used_srefs
+        ]
+        prompt = _followup_refusal_prompt(defects_payload, followups_payload)
+        if len(prompt) > _FOLLOWUP_MAX_PROMPT_CHARS:
+            for pair in expected_pairs:
+                failed_pairs.setdefault(pair, ("llm_context_over_budget", "model_call", ""))
+            continue
+
+        if llm_client is None:
+            for pair in expected_pairs:
+                failed_pairs.setdefault(pair, ("model_client_unavailable", "model_call", ""))
+            continue
+
+        if not follow_up_fits(llm_client):
+            for pair in expected_pairs:
+                failed_pairs.setdefault(pair, ("executor_timeout", "model_call", ""))
+            break
+
+        call_kwargs = dict(_llm_generate_kwargs(llm_client))
+        if supports_strict_json_schema(llm_client):
+            call_kwargs["response_format"] = _followup_refusal_response_format(
+                expected_pairs, batch_used_srefs,
+            )
+        started = perf_counter()
+        try:
+            response = await llm_client.generate(
+                redact_luxian_0609_patient_privacy(prompt),
+                **call_kwargs,
+            )
+        except Exception as error:
+            from ..llm_token_budget import is_budget_error
+            from .llm_prompt_privacy import is_luxian_0609_privacy_block
+
+            if is_luxian_0609_privacy_block(error) or is_budget_error(error):
+                raise
+            reason_code = classify_luxian_0609_llm_call_failure(error)
+            for pair in expected_pairs:
+                failed_pairs.setdefault(pair, (reason_code, "model_call", ""))
+            total_new_calls += 1
+            total_new_elapsed += perf_counter() - started
+            continue
+
+        elapsed = perf_counter() - started
+        total_new_calls += 1
+        total_new_elapsed += elapsed
+
+        if isinstance(response, Mapping):
+            choices = response.get("choices")
+            finish_reason = (
+                choices[0].get("finish_reason")
+                if isinstance(choices, list) and choices and isinstance(choices[0], Mapping)
+                else response.get("finish_reason")
+            )
+            if str(finish_reason or "").strip().lower() == "length":
+                for pair in expected_pairs:
+                    failed_pairs.setdefault(pair, ("model_output_truncated", "response_parse", "output_truncated"))
+                continue
+
+        try:
+            usage = _usage(response)
+            total_new_pt += int(usage[0])
+            total_new_ct += int(usage[1])
+            total_new_tt += int(usage[2])
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+            pass
+
+        try:
+            payload = _payload(response)
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+            for pair in expected_pairs:
+                failed_pairs.setdefault(pair, ("model_parse_error", "response_parse", "json_decode_error"))
+            continue
+
         if (
             not isinstance(payload, dict)
             or set(payload) != {"schema_version", "items"}
             or payload["schema_version"] != FOLLOWUP_REFUSAL_SCHEMA_VERSION
             or not isinstance(payload["items"], list)
         ):
-            raise ValueError("invalid followup refusal schema")
+            for pair in expected_pairs:
+                failed_pairs.setdefault(pair, ("model_invalid_output", "schema_validation", "schema_mismatch"))
+            continue
+
         seen_pairs: set[tuple[str, int]] = set()
-        verified_by_ref: dict[str, dict[int, tuple[str, str, str]]] = {}
+        schema_failed = False
+        batch_verified: dict[str, dict[int, tuple[str, str, str, str]]] = {}
         for item in payload["items"]:
             if (
                 not isinstance(item, dict)
@@ -1994,7 +2229,8 @@ async def _verify_followup_patient_refusal(
                     "consultation_comm_quote", "followup_ref", "refusal_quote",
                 }
             ):
-                raise ValueError("invalid followup refusal item")
+                schema_failed = True
+                break
             ref = item["ref"]
             action_idx = item["action_index"]
             resolution = item["resolution"]
@@ -2014,143 +2250,258 @@ async def _verify_followup_patient_refusal(
                     "unresolved",
                 }
             ):
-                raise ValueError("invalid followup refusal binding")
+                schema_failed = True
+                break
             seen_pairs.add(pair)
             if resolution == "unresolved":
                 continue
+            # 证据引文归属与逐字真实性硬边界校验（校验失败记技术异常，绝不放宽引文真实性或误判违规）
+            if (
+                not fref
+                or fref not in allowed_by_ref.get(ref, frozenset())
+                or not refusal_quote.strip()
+                or len(refusal_quote) > _FOLLOWUP_MAX_QUOTE_CHARS
+            ):
+                failed_pairs[pair] = ("model_invalid_output", "evidence_validation", "evidence_grounding_failed")
+                continue
+            seg_info = segment_by_ref[fref]
+            base_fref, seg_source, orig_ftext, red_ftext = seg_info[1], seg_info[2], seg_info[5], seg_info[6]
+            norm_quote = _normalized(refusal_quote)
+            if norm_quote not in _normalized(red_ftext) or norm_quote not in _normalized(orig_ftext):
+                failed_pairs[pair] = ("model_invalid_output", "evidence_validation", "evidence_grounding_failed")
+                continue
+
             if resolution == "concrete_disposition_documented":
                 # 硬边界：后续病程仅写空洞“遵会诊意见执行/遵嘱/已执行/我科已执行”绝不得洗白，必须有具体书面落实措施或明确不采纳理由；
                 # 且核实来源仅限后续合法日常病程与上级医师查房记录。
-                if followup_by_ref.get(fref, ("", ""))[1] not in {"daily_course_record", "senior_course_record"}:
+                if seg_source not in {"daily_course_record", "senior_course_record"}:
                     continue
                 if _GENERIC.fullmatch(
-                    re.sub(rf"^{_FEEDBACK_ROLE_LABEL}", "", _normalized(refusal_quote)).strip(_ROLE_SENTENCE_BOUNDARY)
+                    re.sub(rf"^{_FEEDBACK_ROLE_LABEL}", "", norm_quote).strip(_ROLE_SENTENCE_BOUNDARY)
                 ):
                     continue
             elif resolution == "discharged_before_followup":
                 if not near_discharge_by_ref.get(ref, False):
                     continue
             else:
-                role = outcome.roles_by_ref.get(ref) or {}
-                feedback_quotes = role.get("feedback_quotes") or ()
-                if (
-                    not comm_quote.strip()
-                    or len(comm_quote) > _FOLLOWUP_MAX_QUOTE_CHARS
-                    or not _in_quotes(comm_quote, feedback_quotes)
-                    or _GENERIC.fullmatch(
-                        re.sub(rf"^{_FEEDBACK_ROLE_LABEL}", "", _normalized(comm_quote)).strip(_ROLE_SENTENCE_BOUNDARY)
-                    )
+                # Z08：后续病程已记录沟通与患方明确拒绝时，允许 consultation_comm_quote 为空；
+                # 若模型主动填写了 consultation_comm_quote，则仍须逐字核验其存在于会诊反馈原文且非空洞套话。
+                if _GENERIC.fullmatch(
+                    re.sub(rf"^{_FEEDBACK_ROLE_LABEL}", "", norm_quote).strip(_ROLE_SENTENCE_BOUNDARY)
                 ):
                     continue
-            if (
-                not fref
-                or fref not in allowed_followups_by_ref.get(ref, frozenset())
-                or not refusal_quote.strip()
-                or len(refusal_quote) > _FOLLOWUP_MAX_QUOTE_CHARS
-            ):
-                continue
-            orig_ftext, red_ftext = followup_by_ref[fref][4], followup_by_ref[fref][5]
-            norm_quote = _normalized(refusal_quote)
-            if norm_quote not in _normalized(red_ftext) or norm_quote not in _normalized(orig_ftext):
-                continue
-            verified_by_ref.setdefault(ref, {})[action_idx] = (resolution, fref, norm_quote)
-        if seen_pairs != set(expected_pairs):
-            raise ValueError("incomplete followup refusal coverage")
-        # 禁止跨会诊事件借用同一后续病程引文：不同会诊事件（不同 event_group_ref 或各自独立 ref）
-        # 不得共用同一 followup_ref 中完全相同或相互包含的处置原句。
-        # （同次会诊的多个动作可共用同一句综合处置；近出院自动出院免责例外不受跨事件处置引文限制。）
-        event_key_by_ref = {
-            ref: str((docs_by_ref.get(ref) or {}).get("event_group_ref") or "").strip() or ref
-            for ref in verified_by_ref
-        }
-        cross_event_claims: list[tuple[str, str, int, str, str]] = []
-        for ref, action_map in verified_by_ref.items():
-            ev_key = event_key_by_ref[ref]
-            for action_idx, (res, fref, norm_quote) in action_map.items():
-                if res == "discharged_before_followup":
-                    continue
-                cross_event_claims.append((ev_key, ref, action_idx, fref, norm_quote))
-        colliding_pairs: set[tuple[str, int]] = set()
-        for i, (ev1, ref1, idx1, fref1, q1) in enumerate(cross_event_claims):
-            for ev2, ref2, idx2, fref2, q2 in cross_event_claims[i + 1:]:
-                if ev1 == ev2 or fref1 != fref2:
-                    continue
-                if q1 == q2 or (q1 and q2 and (q1 in q2 or q2 in q1)):
-                    colliding_pairs.add((ref1, idx1))
-                    colliding_pairs.add((ref2, idx2))
-        for bad_ref, bad_idx in colliding_pairs:
-            verified_by_ref.get(bad_ref, {}).pop(bad_idx, None)
-    except (ValueError, TypeError, KeyError, IndexError, AttributeError):
-        return outcome
+                if comm_quote.strip():
+                    role = outcome.roles_by_ref.get(ref) or {}
+                    feedback_quotes = role.get("feedback_quotes") or ()
+                    if (
+                        len(comm_quote) > _FOLLOWUP_MAX_QUOTE_CHARS
+                        or not _in_quotes(comm_quote, feedback_quotes)
+                    ):
+                        failed_pairs[pair] = ("model_invalid_output", "evidence_validation", "evidence_grounding_failed")
+                        continue
+                    if _GENERIC.fullmatch(
+                        re.sub(rf"^{_FEEDBACK_ROLE_LABEL}", "", _normalized(comm_quote)).strip(_ROLE_SENTENCE_BOUNDARY)
+                    ):
+                        continue
 
+            batch_verified.setdefault(ref, {})[action_idx] = (resolution, base_fref, norm_quote, fref)
+            # 若本批已核实闭环，清除先前批次可能残留的失败状态
+            failed_pairs.pop(pair, None)
+
+        if schema_failed or seen_pairs != set(expected_pairs):
+            for pair in expected_pairs:
+                if pair[0] not in batch_verified or pair[1] not in batch_verified.get(pair[0], ()):
+                    failed_pairs.setdefault(pair, ("model_invalid_output", "schema_validation", "schema_mismatch"))
+            continue
+
+        for ref, amap in batch_verified.items():
+            verified_by_ref.setdefault(ref, {}).update(amap)
+
+    # 禁止跨会诊事件借用同一后续病程引文：不同会诊事件（不同 event_group_ref 或各自独立 ref）
+    # 不得共用同一 base_fref 中完全相同或相互包含的处置原句。
+    event_key_by_ref = {
+        ref: str((docs_by_ref.get(ref) or {}).get("event_group_ref") or "").strip() or ref
+        for ref in verified_by_ref
+    }
+    cross_event_claims: list[tuple[str, str, int, str, str]] = []
+    for ref, action_map in verified_by_ref.items():
+        ev_key = event_key_by_ref[ref]
+        for action_idx, (res, base_fref, norm_quote, _sref) in action_map.items():
+            if res == "discharged_before_followup":
+                continue
+            cross_event_claims.append((ev_key, ref, action_idx, base_fref, norm_quote))
+    colliding_pairs: set[tuple[str, int]] = set()
+    for i, (ev1, ref1, idx1, fref1, q1) in enumerate(cross_event_claims):
+        for ev2, ref2, idx2, fref2, q2 in cross_event_claims[i + 1:]:
+            if ev1 == ev2 or fref1 != fref2:
+                continue
+            if q1 == q2 or (q1 and q2 and (q1 in q2 or q2 in q1)):
+                colliding_pairs.add((ref1, idx1))
+                colliding_pairs.add((ref2, idx2))
+    for bad_ref, bad_idx in colliding_pairs:
+        verified_by_ref.get(bad_ref, {}).pop(bad_idx, None)
+
+    new_calls = outcome.llm_call_count + total_new_calls
+    new_pt = outcome.prompt_tokens + total_new_pt
+    new_ct = outcome.completion_tokens + total_new_ct
+    new_tt = outcome.total_tokens + total_new_tt
+    new_elapsed = outcome.api_time + total_new_elapsed
+
+    # 逐会诊文书、逐建议汇总：
+    # - 全部建议均已核销 -> cleared_refs
+    # - 存在独立确认为 unresolved（无技术异常且未被批次上限截断）的建议 -> 保留为独立确认缺陷，且仅留未处置建议（Z01）
+    # - 仅因技术异常未能核验的建议/文书 -> 严禁判医生违规（Z07）
     cleared_refs: set[str] = set()
     used_frefs: list[str] = []
-    for ref in allowed_followups_by_ref:
-        total_actions = len(outcome.unresolved_actions_by_ref.get(ref, ()))
-        resolved_map = verified_by_ref.get(ref, {})
-        if (
-            total_actions > 0
-            and len(resolved_map) == total_actions
-            and any(
-                res in {"concrete_disposition_documented", "patient_refused", "discharged_before_followup"}
-                for res, _fref, _q in resolved_map.values()
-            )
-        ):
-            cleared_refs.add(ref)
-            for _res, fref, _q in resolved_map.values():
-                if fref not in used_frefs:
-                    used_frefs.append(fref)
+    confirmed_defect_refs: list[str] = []
+    updated_unresolved_by_ref: dict[str, tuple[str, ...]] = {}
+    updated_issues_by_ref: dict[str, Mapping[str, Any]] = {}
+    raw_issue_by_ref = {
+        str(issue.get("ref") or ""): issue
+        for issue in outcome.document_issues
+        if isinstance(issue, Mapping)
+    }
+    tech_failed_doc_refs: set[str] = set()
+    tech_failed_action_pairs: list[tuple[str, int]] = []
+    truncated_doc_refs: set[str] = set()
 
-    new_calls = outcome.llm_call_count + 1
-    new_pt = outcome.prompt_tokens + int(usage[0])
-    new_ct = outcome.completion_tokens + int(usage[1])
-    new_tt = outcome.total_tokens + int(usage[2])
-    new_elapsed = outcome.api_time + elapsed
-    if not cleared_refs:
-        return replace(
-            outcome,
-            llm_call_count=new_calls,
-            prompt_tokens=new_pt,
-            completion_tokens=new_ct,
-            total_tokens=new_tt,
-            api_time=new_elapsed,
+    for ref in outcome.fact_refs:
+        unresolved_actions = tuple(outcome.unresolved_actions_by_ref.get(ref, ()))
+        if ref not in all_allowed_segments_by_ref:
+            # 该会诊无任何会诊后病程，原缺项已独立成立，不得被另一篇会诊的补核异常覆盖（Z07）
+            confirmed_defect_refs.append(ref)
+            if unresolved_actions:
+                updated_unresolved_by_ref[ref] = unresolved_actions
+            if ref in raw_issue_by_ref:
+                updated_issues_by_ref[ref] = raw_issue_by_ref[ref]
+            continue
+
+        resolved_map = verified_by_ref.get(ref, {})
+        has_primary_resolution = any(
+            res in {"concrete_disposition_documented", "patient_refused", "discharged_before_followup"}
+            for res, _bf, _q, _sr in resolved_map.values()
+        )
+        if not has_primary_resolution:
+            resolved_map = {}
+
+        if unresolved_actions and len(resolved_map) == len(unresolved_actions):
+            cleared_refs.add(ref)
+            for _res, base_fref, _q, _sr in resolved_map.values():
+                if base_fref not in used_frefs:
+                    used_frefs.append(base_fref)
+            continue
+
+        confirmed_remaining_actions: list[str] = []
+        cleared_actions: list[str] = []
+        ref_failed_pairs: list[tuple[str, int]] = []
+        for idx, action in enumerate(unresolved_actions, start=1):
+            if idx in resolved_map:
+                cleared_actions.append(action)
+                base_fref = resolved_map[idx][1]
+                if base_fref not in used_frefs:
+                    used_frefs.append(base_fref)
+            elif (ref, idx) in failed_pairs:
+                ref_failed_pairs.append((ref, idx))
+            elif scope_truncated_by_cap:
+                truncated_doc_refs.add(ref)
+            else:
+                confirmed_remaining_actions.append(action)
+
+        if ref_failed_pairs:
+            tech_failed_doc_refs.add(ref)
+            tech_failed_action_pairs.extend(ref_failed_pairs)
+
+        if confirmed_remaining_actions:
+            confirmed_defect_refs.append(ref)
+            updated_unresolved_by_ref[ref] = tuple(confirmed_remaining_actions)
+            if ref in raw_issue_by_ref:
+                if cleared_actions or ref_failed_pairs:
+                    updated_issues_by_ref[ref] = _filter_document_issue_after_partial_clearance(
+                        raw_issue_by_ref[ref],
+                        cleared_actions=[
+                            *cleared_actions,
+                            *(unresolved_actions[i - 1] for _, i in ref_failed_pairs),
+                        ],
+                        remaining_actions=confirmed_remaining_actions,
+                    )
+                else:
+                    updated_issues_by_ref[ref] = raw_issue_by_ref[ref]
+
+    # 1. 若存在已独立成立的违规文书：严格保留独立违规事实，同时剔除已补齐建议与因技术异常未核验的建议/文书
+    if confirmed_defect_refs:
+        remaining_set = frozenset(confirmed_defect_refs)
+        return DispositionRecordOutcome(
+            "non_compliant",
+            "requirement_violated",
+            tuple(confirmed_defect_refs),
+            new_calls, new_pt, new_ct, new_tt, new_elapsed,
+            generic_feedback_refs=tuple(r for r in outcome.generic_feedback_refs if r in remaining_set),
+            post_opinion_generic_defect_refs=tuple(
+                r for r in outcome.post_opinion_generic_defect_refs if r in remaining_set
+            ),
+            submitted_complete_defect_refs=tuple(
+                r for r in outcome.submitted_complete_defect_refs if r in remaining_set
+            ),
+            document_issues=tuple(
+                updated_issues_by_ref[r] for r in confirmed_defect_refs if r in updated_issues_by_ref
+            ),
+            followup_fact_refs=tuple(dict.fromkeys((*outcome.followup_fact_refs, *used_frefs))),
+            order_fact_refs=outcome.order_fact_refs,
+            order_checked=outcome.order_checked,
+            applicable_refs=outcome.applicable_refs,
+            unresolved_actions_by_ref=updated_unresolved_by_ref,
+            roles_by_ref={r: v for r, v in outcome.roles_by_ref.items() if r in remaining_set},
         )
 
-    remaining_defects = tuple(ref for ref in outcome.fact_refs if ref not in cleared_refs)
-    if not remaining_defects:
-        compliant_refs = outcome.applicable_refs or outcome.fact_refs
+    # 2. 无任何独立成立的违规事实，且存在补核技术异常 -> 按技术异常（S07）交付，绝不沿用早期缺项判 S02
+    if tech_failed_action_pairs:
+        first_pair = tech_failed_action_pairs[0]
+        primary_reason, primary_stage, primary_val_code = failed_pairs[first_pair]
+        affected_keys = _anonymized_measure_keys_for_pairs(
+            tech_failed_action_pairs,
+            docs_by_ref=docs_by_ref,
+            unresolved_by_ref=outcome.unresolved_actions_by_ref,
+        )
         return DispositionRecordOutcome(
-            "compliant",
-            "requirement_satisfied",
-            compliant_refs,
+            "technical_error",
+            primary_reason,
+            (),
             new_calls, new_pt, new_ct, new_tt, new_elapsed,
             followup_fact_refs=tuple(dict.fromkeys((*outcome.followup_fact_refs, *used_frefs))),
             order_fact_refs=outcome.order_fact_refs,
             order_checked=outcome.order_checked,
-            applicable_refs=compliant_refs,
+            applicable_refs=outcome.applicable_refs,
+            followup_failure_stage=primary_stage,
+            followup_failure_validation_code=primary_val_code,
+            followup_affected_document_count=len(tech_failed_doc_refs),
+            followup_affected_action_count=len(tech_failed_action_pairs),
+            followup_affected_measure_keys=affected_keys,
         )
-    remaining_set = frozenset(remaining_defects)
+
+    # 3. 无独立违规且存在被批次上限截断的未核文书 -> fail-closed 资料不足
+    if truncated_doc_refs:
+        return DispositionRecordOutcome(
+            "data_gap",
+            "candidate_scope_incomplete",
+            (),
+            new_calls, new_pt, new_ct, new_tt, new_elapsed,
+            followup_fact_refs=tuple(dict.fromkeys((*outcome.followup_fact_refs, *used_frefs))),
+            order_fact_refs=outcome.order_fact_refs,
+            order_checked=outcome.order_checked,
+            applicable_refs=outcome.applicable_refs,
+        )
+
+    # 4. 全部缺陷文书的全部建议均已核实闭环 -> 合规
+    compliant_refs = outcome.applicable_refs or outcome.fact_refs
     return DispositionRecordOutcome(
-        "non_compliant",
-        "requirement_violated",
-        remaining_defects,
+        "compliant",
+        "requirement_satisfied",
+        compliant_refs,
         new_calls, new_pt, new_ct, new_tt, new_elapsed,
-        generic_feedback_refs=tuple(r for r in outcome.generic_feedback_refs if r in remaining_set),
-        post_opinion_generic_defect_refs=tuple(
-            r for r in outcome.post_opinion_generic_defect_refs if r in remaining_set
-        ),
-        submitted_complete_defect_refs=tuple(r for r in outcome.submitted_complete_defect_refs if r in remaining_set),
-        document_issues=tuple(
-            issue for issue in outcome.document_issues if str(issue.get("ref") or "") in remaining_set
-        ),
         followup_fact_refs=tuple(dict.fromkeys((*outcome.followup_fact_refs, *used_frefs))),
         order_fact_refs=outcome.order_fact_refs,
         order_checked=outcome.order_checked,
-        applicable_refs=outcome.applicable_refs,
-        unresolved_actions_by_ref={
-            r: v for r, v in outcome.unresolved_actions_by_ref.items() if r in remaining_set
-        },
-        roles_by_ref={r: v for r, v in outcome.roles_by_ref.items() if r in remaining_set},
+        applicable_refs=compliant_refs,
     )
 
 

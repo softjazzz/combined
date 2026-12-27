@@ -583,7 +583,38 @@ async def test_030105_followup_course_concrete_passes_while_generic_wo_ke_blocke
             "record_content": "我科已执行。",
         }],
     }
-    hollow_client = _StubLLM(
+    hollow_followup = _followup_payload(
+        {
+            "ref": "consultation_record-1",
+            "action_index": 1,
+            "resolution": "concrete_disposition_documented",
+            "consultation_comm_quote": "",
+            "followup_ref": "followup-daily_course_record-1",
+            "refusal_quote": "我科已执行。",
+        },
+        {
+            "ref": "consultation_record-1",
+            "action_index": 2,
+            "resolution": "concrete_disposition_documented",
+            "consultation_comm_quote": "",
+            "followup_ref": "followup-daily_course_record-1",
+            "refusal_quote": "我科已执行。",
+        },
+    )
+
+    class _HollowStub(_StubLLM):
+        async def generate(self, prompt: str, **_kwargs: Any) -> dict[str, Any]:
+            self.prompts.append(prompt)
+            if consult_rec.FOLLOWUP_REFUSAL_SCHEMA_VERSION in prompt:
+                payload = hollow_followup
+            else:
+                payload = self._responses.pop(0)
+            return {
+                "content": json.dumps(payload, ensure_ascii=False),
+                "usage": {"prompt_tokens": 120, "completion_tokens": 45, "total_tokens": 165},
+            }
+
+    hollow_client = _HollowStub(
         _opinion_payload({
             "ref": "consultation_record-1",
             "scope": "ordinary",
@@ -608,24 +639,6 @@ async def test_030105_followup_course_concrete_passes_while_generic_wo_ke_blocke
             "therapies": [],
             "other_actions": [],
         }),
-        _followup_payload(
-            {
-                "ref": "consultation_record-1",
-                "action_index": 1,
-                "resolution": "concrete_disposition_documented",
-                "consultation_comm_quote": "",
-                "followup_ref": "followup-daily_course_record-1",
-                "refusal_quote": "我科已执行。",
-            },
-            {
-                "ref": "consultation_record-1",
-                "action_index": 2,
-                "resolution": "concrete_disposition_documented",
-                "consultation_comm_quote": "",
-                "followup_ref": "followup-daily_course_record-1",
-                "refusal_quote": "我科已执行。",
-            },
-        ),
     )
     _e2, r2, _f2, _s2 = await _run_rule(
         hollow_rows,

@@ -448,6 +448,17 @@ async def test_03_01_05_pure_boilerplate_feedback_skips_followup_and_stays_non_c
                 "other_actions": [],
             }],
         },
+        {
+            "schema_version": disp_mod.FOLLOWUP_REFUSAL_SCHEMA_VERSION,
+            "items": [{
+                "ref": "consultation_record-1",
+                "action_index": 1,
+                "resolution": "unresolved",
+                "consultation_comm_quote": "",
+                "followup_ref": "",
+                "refusal_quote": "",
+            }],
+        },
     )
     execution = await execute_luxian_0609_native_consultation_episode_rules(
         rule_ids=("LX0609-03-01-05",),

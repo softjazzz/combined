@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import pytest
 
-from test_qc_poc_material_to_verdict import GAP, HAS, LAB, OK, TIME, at, exercise
+from test_qc_poc_material_to_verdict import ERR, GAP, HAS, LAB, OK, TIME, at, exercise
 
 pytestmark = pytest.mark.asyncio
 
@@ -28,7 +28,7 @@ class _StubCvClient:
 
 
 async def test_fast_path_explicit_report_id_and_no_critical_lab_use_zero_llm_calls():
-    """显式主键绑定与无 PL/PH 危急值均走快路径，0 次模型调用。"""
+    """无 PL/PH 危急值与无正文纯结构化显式绑定走 0 次模型调用；带正文记录须经 LLM 语义核验（A01）。"""
     client = _StubCvClient({"results": []})
     out_na = await exercise(
         (TIME, HAS),
@@ -38,6 +38,38 @@ async def test_fast_path_explicit_report_id_and_no_critical_lab_use_zero_llm_cal
     assert all(r["status"] == "not_applicable" for r in out_na.values())
     assert client.calls == []
 
+    # 纯结构化显式主键记录（无 record_content 正文）：0 次模型调用
+    out_struct = await exercise(
+        (TIME, HAS),
+        {
+            "labtest_item_report": [LAB],
+            "crisis_value_record": [
+                {
+                    "document_id": "CV1-STRUCT",
+                    "test_id": LAB["test_id"],
+                    "record_datetime": at(12),
+                    "first_disposition_time": at(12),
+                }
+            ],
+        },
+        client,
+    )
+    assert all(r["status"] == OK for r in out_struct.values())
+    assert client.calls == []
+
+    # 带正文显式主键记录（A01）：不得仅凭 test_id 与记录时间跳过语义核验，须经 LLM 语义确认
+    client_keyed = _StubCvClient(
+        {
+            "results": [
+                {
+                    "event_id": "E1",
+                    "status": "matched",
+                    "doc_id": "D1",
+                    "evidence_quote": "血钾 2.8 mmol/L，已补钾处理",
+                }
+            ]
+        }
+    )
     out_keyed = await exercise(
         (TIME, HAS),
         {
@@ -52,10 +84,10 @@ async def test_fast_path_explicit_report_id_and_no_critical_lab_use_zero_llm_cal
                 }
             ],
         },
-        client,
+        client_keyed,
     )
     assert all(r["status"] == OK for r in out_keyed.values())
-    assert client.calls == []
+    assert len(client_keyed.calls) == 1
 
 
 async def test_supports_non_heading_cv_note_senior_round_rescue_and_newline_values():
@@ -146,9 +178,9 @@ async def test_single_document_handling_two_concurrent_critical_values_both_comp
 
 
 async def test_hard_boundary_rejects_hallucinated_quote_and_pre_report_doc():
-    """对抗测试：LLM 编造原文不存在引文、或文书早于报告时间，均被 Python 硬边界拦回 data_gap。"""
+    """对抗测试：LLM 编造原文不存在引文报技术异常（A02/S07），早于报告时间的文书不进候选窗保留 data_gap。"""
     k_lab = {**LAB, "result": "2.8", "report_time": at(10)}
-    # 1. 幻觉引文
+    # 1. 幻觉引文 -> 技术异常（S07），严禁误判医生违规
     client_halluc = _StubCvClient(
         {"results": [{"event_id": "E1", "status": "matched", "doc_id": "D1", "evidence_quote": "血钾2.8已补钾"}]}
     )
@@ -162,7 +194,7 @@ async def test_hard_boundary_rejects_hallucinated_quote_and_pre_report_doc():
         },
         client_halluc,
     )
-    assert all(r["status"] == GAP for r in out_halluc.values())
+    assert all(r["status"] == ERR for r in out_halluc.values())
 
     # 2. 早于报告时间的文书甚至不会进入候选窗（0 调用）
     client_early = _StubCvClient(
@@ -203,9 +235,16 @@ async def test_hard_boundary_late_8h_course_record_does_not_false_accuse_doctor(
     assert out[HAS]["status"] == OK
 
 
-@pytest.mark.parametrize("bad_client", [None, _StubCvClient("not-json"), _StubCvClient({}, raise_error=RuntimeError("boom"))])
-async def test_llm_unavailable_or_error_fails_closed_without_crash(bad_client):
-    """无模型、非法输出或异常时必须 fail-closed 保留 data_gap，绝不崩毁或误判。"""
+@pytest.mark.parametrize(
+    ("bad_client", "expected_status"),
+    [
+        (None, GAP),
+        (_StubCvClient("not-json"), ERR),
+        (_StubCvClient({}, raise_error=RuntimeError("boom")), ERR),
+    ],
+)
+async def test_llm_unavailable_or_error_fails_closed_without_crash(bad_client, expected_status):
+    """无模型保底 data_gap，非法输出或调用异常报独立技术异常（A02/S07），绝不崩毁或误判医生。"""
     k_lab = {**LAB, "result": "2.8", "report_time": at(10)}
     out = await exercise(
         (TIME, HAS),
@@ -217,4 +256,4 @@ async def test_llm_unavailable_or_error_fails_closed_without_crash(bad_client):
         },
         bad_client,
     )
-    assert all(r["status"] == GAP for r in out.values())
+    assert all(r["status"] == expected_status for r in out.values())
