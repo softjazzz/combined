@@ -80,6 +80,7 @@ class InpatientBatchSignalResult:
     signal_status: SignalOverallStatus
     unavailable_sources: tuple[str, ...]
     failed_sources: tuple[str, ...]
+    metric_availability: dict[str, bool]
 
 
 def _query_batch_rows(
@@ -188,6 +189,13 @@ def collect_inpatient_batch_signals_with_status(
             signal_status="ok",
             unavailable_sources=(),
             failed_sources=(),
+            metric_availability={
+                "admission": True,
+                "post_op": True,
+                "new_report": True,
+                "new_consultation": True,
+                "new_critical": True,
+            },
         )
 
     now_dt = _as_naive_hospital_dt(now)
@@ -399,10 +407,27 @@ def collect_inpatient_batch_signals_with_status(
         overall_status = "ok"
 
     report_tables = ("labtest_item_report", "exam_item_report", "pathology_exam_report")
-    report_all_unavailable = all(table_status.get(t) != "ok" for t in report_tables)
-    report_has_error = any(table_status.get(t) == "error" for t in report_tables)
-    consult_failed = table_status.get("consultation_record") == "error" or overall_status == "unavailable"
-    critical_failed = table_status.get("crisis_value_record") == "error" or overall_status == "unavailable"
+    post_op_tables = ("surgery_record", "anesthesia_record")
+
+    admission_ok = table_status.get("inpat_registration") == "ok"
+    post_op_all_ok = all(table_status.get(t) == "ok" for t in post_op_tables)
+    post_op_any_ok = any(table_status.get(t) == "ok" for t in post_op_tables)
+    report_all_ok = all(table_status.get(t) == "ok" for t in report_tables)
+    report_any_ok = any(table_status.get(t) == "ok" for t in report_tables)
+    consult_ok = table_status.get("consultation_record") == "ok"
+    critical_ok = table_status.get("crisis_value_record") == "ok"
+
+    has_any_report = any(len(recent_reports.get(tri, ())) > 0 for tri in clean_cases)
+    has_any_post_op = any(tri in surgeries for tri in clean_cases)
+
+    # 统一规则：缺表、无权限(missing)与查询失败(error)均视作来源不可用，绝不伪造 0 值
+    metric_availability: dict[str, bool] = {
+        "admission": admission_ok,
+        "post_op": post_op_all_ok or (post_op_any_ok and has_any_post_op),
+        "new_report": report_all_ok or (report_any_ok and has_any_report),
+        "new_consultation": consult_ok,
+        "new_critical": critical_ok,
+    }
 
     signals: dict[str, dict[str, Any]] = {}
     for tri in clean_cases:
@@ -410,7 +435,7 @@ def collect_inpatient_batch_signals_with_status(
         admit = admissions.get(tri)
         op = surgeries.get(tri)
         rpt_count = len(recent_reports.get(tri, ()))
-        if overall_status == "unavailable" or report_all_unavailable or (report_has_error and rpt_count == 0):
+        if not report_any_ok or (not report_all_ok and rpt_count == 0):
             new_report_val: int | None = None
         else:
             new_report_val = rpt_count
@@ -418,8 +443,8 @@ def collect_inpatient_batch_signals_with_status(
             "admission_days": max(1, (now_dt.date() - admit.date()).days + 1) if admit else None,
             "post_op_days": max(0, (now_dt.date() - op.date()).days) if op else None,
             "new_report_count": new_report_val,
-            "new_consultation_count": None if consult_failed else recent_consults.get(tri, 0),
-            "new_critical_count": None if critical_failed else recent_criticals.get(tri, 0),
+            "new_consultation_count": recent_consults.get(tri, 0) if consult_ok else None,
+            "new_critical_count": recent_criticals.get(tri, 0) if critical_ok else None,
             "latest_data_time": latest_times[tri].isoformat(timespec="seconds") if tri in latest_times else None,
         }
     return InpatientBatchSignalResult(
@@ -427,6 +452,7 @@ def collect_inpatient_batch_signals_with_status(
         signal_status=overall_status,
         unavailable_sources=unavailable_labels,
         failed_sources=failed_labels,
+        metric_availability=metric_availability,
     )
 
 

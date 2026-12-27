@@ -618,22 +618,68 @@ describe('AiClinicalDocInpatientOverview contract & replay isolation', () => {
       data_updated_at: '2026-12-27T14:05:00',
       lookback_hours: 24,
       signal_status: 'partial',
-      unavailable_sources: ['危急值记录'],
+      unavailable_sources: ['危急值记录', '手术记录', '麻醉记录', '检验报告'],
+      metric_availability: {
+        admission: false,
+        post_op: false,
+        new_report: false,
+        new_consultation: true,
+        new_critical: false,
+      },
       signals: {
         '["H1","P1","V1"]': {
-          admission_days: 8,
+          admission_days: null,
           post_op_days: null,
-          new_report_count: 0,
-          new_consultation_count: 0,
+          new_report_count: null,
+          new_consultation_count: 1,
           new_critical_count: null,
-          latest_data_time: null,
+          latest_data_time: '2026-12-27T10:00:00',
         },
       },
     })
     await wrapper.find('[data-testid="ai-doc-overview-refresh"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="ai-doc-signal-status-partial"]').text()).toContain('数据不完整')
-    expect(wrapper.text()).toContain('近24h危急值 暂不可用')
+    // Codex R3 反例：仅会诊表正常，其余表缺失 -> 会诊正常计数 1 例，报告/危急值/术后均显示暂不可用（绝非 0）
+    expect(wrapper.find('[data-testid="ai-doc-kpi-consults"]').text()).toContain('1 例')
+    expect(wrapper.find('[data-testid="ai-doc-kpi-reports"]').text()).toContain('暂不可用')
+    expect(wrapper.find('[data-testid="ai-doc-kpi-criticals"]').text()).toContain('暂不可用')
+    expect(wrapper.find('[data-testid="ai-doc-kpi-postop"]').text()).toContain('暂不可用')
+    expect(wrapper.find('[data-testid="ai-doc-kpi-reports"]').text()).not.toContain('0 例')
+    expect(wrapper.find('[data-testid="ai-doc-kpi-postop"]').text()).not.toContain('0 人')
+
+    // 4. 正常查询确实为 0 的对照：全部指标可用且真实为 0 -> 显示 0 例 / 0 人，不误报暂不可用
+    mockSignals.mockResolvedValueOnce({
+      scope_title: '我的在院患者',
+      data_updated_at: '2026-12-27T14:10:00',
+      lookback_hours: 24,
+      signal_status: 'ok',
+      unavailable_sources: [],
+      metric_availability: {
+        admission: true,
+        post_op: true,
+        new_report: true,
+        new_consultation: true,
+        new_critical: true,
+      },
+      signals: {
+        '["H1","P1","V1"]': {
+          admission_days: 8,
+          post_op_days: null,
+          new_report_count: 0,
+          new_consultation_count: 0,
+          new_critical_count: 0,
+          latest_data_time: null,
+        },
+      },
+    })
+    await wrapper.find('[data-testid="ai-doc-overview-refresh"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="ai-doc-signal-status-partial"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="ai-doc-kpi-reports"]').text()).toContain('0 例')
+    expect(wrapper.find('[data-testid="ai-doc-kpi-consults"]').text()).toContain('0 例')
+    expect(wrapper.find('[data-testid="ai-doc-kpi-criticals"]').text()).toContain('0 例')
+    expect(wrapper.find('[data-testid="ai-doc-kpi-postop"]').text()).toContain('0 人')
     wrapper.unmount()
   })
 

@@ -69,26 +69,38 @@
             </span>
           </template>
           <template v-else>
-            <span class="ai-doc-overview__kpi">
+            <span
+              class="ai-doc-overview__kpi"
+              data-testid="ai-doc-kpi-reports"
+            >
               近24h新报告
-              <strong>{{ reportSignalKnown ? `${newReportCaseCount} 例` : '暂不可用' }}</strong>
+              <strong>{{ reportSignalKnown ? `${newReportOnlyCaseCount} 例` : '暂不可用' }}</strong>
             </span>
             <span class="ai-doc-overview__kpi-sep" />
-            <span class="ai-doc-overview__kpi">
-              术后在院 <strong>{{ postOpCaseCount }} 人</strong>
+            <span
+              class="ai-doc-overview__kpi"
+              data-testid="ai-doc-kpi-consults"
+            >
+              近24h新会诊
+              <strong>{{ consultSignalKnown ? `${newConsultCaseCount} 例` : '暂不可用' }}</strong>
             </span>
-            <template v-if="!criticalSignalKnown">
-              <span class="ai-doc-overview__kpi-sep" />
-              <span class="ai-doc-overview__kpi ai-doc-overview__kpi--danger">
-                近24h危急值 <strong>暂不可用</strong>
-              </span>
-            </template>
-            <template v-else-if="criticalCaseCount > 0">
-              <span class="ai-doc-overview__kpi-sep" />
-              <span class="ai-doc-overview__kpi ai-doc-overview__kpi--danger">
-                近24h危急值 <strong>{{ criticalCaseCount }}</strong> 例
-              </span>
-            </template>
+            <span class="ai-doc-overview__kpi-sep" />
+            <span
+              class="ai-doc-overview__kpi"
+              data-testid="ai-doc-kpi-postop"
+            >
+              术后在院
+              <strong>{{ postOpSignalKnown ? `${postOpCaseCount} 人` : '暂不可用' }}</strong>
+            </span>
+            <span class="ai-doc-overview__kpi-sep" />
+            <span
+              class="ai-doc-overview__kpi"
+              :class="{ 'ai-doc-overview__kpi--danger': !criticalSignalKnown || criticalCaseCount > 0 }"
+              data-testid="ai-doc-kpi-criticals"
+            >
+              近24h危急值
+              <strong>{{ criticalSignalKnown ? `${criticalCaseCount} 例` : '暂不可用' }}</strong>
+            </span>
           </template>
         </div>
       </div>
@@ -297,6 +309,7 @@ import { extractApiErrorMessageFromError } from '@/utils/api-envelope'
 import {
   loadInpatientSignals,
   type InpatientCaseSignal,
+  type InpatientMetricAvailability,
 } from '@/services/ward-round-service'
 import { clinicalSourceForRequest, onClinicalSourceChange } from '@/utils/clinical-source'
 import { normalizeRecord } from '../../normalize'
@@ -331,6 +344,7 @@ const records = shallowRef<PatientRecord[]>([])
 const signalsByKey = ref<Record<string, InpatientCaseSignal>>({})
 const signalState = ref<SignalLoadState>('idle')
 const unavailableSources = ref<string[]>([])
+const metricAvailability = ref<InpatientMetricAvailability | null>(null)
 
 let listController: AbortController | null = null
 let signalController: AbortController | null = null
@@ -389,13 +403,11 @@ const enrichedRows = computed(() =>
 const starredOnPageCount = computed(
   () => enrichedRows.value.filter((r) => props.isStarred(r.caseKey)).length,
 )
-const reportSignalKnown = computed(
-  () =>
-    !enrichedRows.value.length ||
-    enrichedRows.value.some((r) => r.newReportCount !== null || r.newConsultationCount !== null),
+const newReportOnlyCaseCount = computed(
+  () => enrichedRows.value.filter((r) => (r.newReportCount ?? 0) > 0).length,
 )
-const criticalSignalKnown = computed(
-  () => !enrichedRows.value.length || enrichedRows.value.some((r) => r.newCriticalCount !== null),
+const newConsultCaseCount = computed(
+  () => enrichedRows.value.filter((r) => (r.newConsultationCount ?? 0) > 0).length,
 )
 const newReportCaseCount = computed(
   () =>
@@ -413,11 +425,52 @@ const criticalCaseCount = computed(
   () => enrichedRows.value.filter((r) => (r.newCriticalCount ?? 0) > 0).length,
 )
 
+// 分别独立判定四类指标可用性：不得因其他来源正常而把缺表/无权/失败指标误显为 0
+const reportSignalKnown = computed(() => {
+  if (signalState.value === 'unavailable' || signalState.value === 'loading') return false
+  if (metricAvailability.value?.new_report !== undefined) return metricAvailability.value.new_report
+  if (!enrichedRows.value.length) return signalState.value === 'ready'
+  return enrichedRows.value.some((r) => r.newReportCount !== null)
+})
+const consultSignalKnown = computed(() => {
+  if (signalState.value === 'unavailable' || signalState.value === 'loading') return false
+  if (metricAvailability.value?.new_consultation !== undefined) {
+    return metricAvailability.value.new_consultation
+  }
+  if (!enrichedRows.value.length) return signalState.value === 'ready'
+  return enrichedRows.value.some((r) => r.newConsultationCount !== null)
+})
+const criticalSignalKnown = computed(() => {
+  if (signalState.value === 'unavailable' || signalState.value === 'loading') return false
+  if (metricAvailability.value?.new_critical !== undefined) {
+    return metricAvailability.value.new_critical
+  }
+  if (!enrichedRows.value.length) return signalState.value === 'ready'
+  return enrichedRows.value.some((r) => r.newCriticalCount !== null)
+})
+const postOpSignalKnown = computed(() => {
+  if (signalState.value === 'unavailable' || signalState.value === 'loading') return false
+  if (metricAvailability.value?.post_op !== undefined) return metricAvailability.value.post_op
+  if (postOpCaseCount.value > 0) return true
+  return signalState.value === 'ready'
+})
+
 const filterTabs = computed(() => [
   { key: 'all' as const, label: '全部在院', count: enrichedRows.value.length },
   { key: 'starred' as const, label: '重点星标', count: starredOnPageCount.value },
-  { key: 'new_reports' as const, label: '近24h新动态', count: newReportCaseCount.value },
-  { key: 'post_op' as const, label: '术后患者', count: postOpCaseCount.value },
+  {
+    key: 'new_reports' as const,
+    label: '近24h新动态',
+    count:
+      reportSignalKnown.value || consultSignalKnown.value || criticalSignalKnown.value
+        ? newReportCaseCount.value
+        : '—',
+  },
+  {
+    key: 'post_op' as const,
+    label: '术后患者',
+    count: postOpSignalKnown.value ? postOpCaseCount.value : '—',
+  },
 ])
 
 const filteredRows = computed(() => {
@@ -442,6 +495,7 @@ function clearSignalCache() {
   signalsByKey.value = {}
   dataUpdatedAt.value = ''
   unavailableSources.value = []
+  metricAvailability.value = null
   signalState.value = 'idle'
 }
 
@@ -516,6 +570,7 @@ async function fetchInpatients() {
         if (seq !== requestSeq || localSignal.aborted) return
         if (res.scope_title) scopeTitle.value = res.scope_title
         unavailableSources.value = Array.isArray(res.unavailable_sources) ? res.unavailable_sources : []
+        metricAvailability.value = res.metric_availability ?? null
         signalsByKey.value = res.signals || {}
         if (res.signal_status === 'unavailable') {
           dataUpdatedAt.value = ''
@@ -532,6 +587,7 @@ async function fetchInpatients() {
         signalsByKey.value = {}
         dataUpdatedAt.value = ''
         unavailableSources.value = []
+        metricAvailability.value = null
         signalState.value = 'unavailable'
       }
     } else {

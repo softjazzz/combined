@@ -327,10 +327,10 @@ def test_inpatient_batch_signals_isolation_and_graceful_skip() -> None:
     assert key2 not in signals
     assert signals[key1]["admission_days"] == 8
     assert signals[key1]["post_op_days"] == 3
-    # T1 两条同 test_id 去重计 1 份，T2 超过 24h 不计入
+    # T1 两条同 test_id 去重计 1 份，T2 超过 24h 不计入；缺表的会诊与危急值必须返回 None，不得伪造 0
     assert signals[key1]["new_report_count"] == 1
-    assert signals[key1]["new_consultation_count"] == 0
-    assert signals[key1]["new_critical_count"] == 0
+    assert signals[key1]["new_consultation_count"] is None
+    assert signals[key1]["new_critical_count"] is None
 
 
 def test_inpatient_batch_signals_postgresql_dialect_and_real_cdm_columns(
@@ -977,6 +977,105 @@ def test_inpatient_batch_signals_db_timeout_and_partial_failure_never_fake_zero(
     assert res_partial.signals[k]["admission_days"] == 8
     assert res_partial.signals[k]["new_report_count"] == 1
     assert res_partial.signals[k]["new_critical_count"] is None
+    assert res_partial.metric_availability["new_critical"] is False
+    assert res_partial.metric_availability["new_consultation"] is False
+    assert res_partial.metric_availability["post_op"] is False
+
+
+def test_inpatient_signals_only_consultation_ok_vs_all_tables_genuine_zero() -> None:
+    """回归 Codex R3 反例与正常 0 值对照：
+    1. 仅会诊表正常、其余 7 张表缺失时，会诊正常计数，危急值/报告/术后/入院均为不可用（None / False）；
+    2. 8 张真实 CDM 表全部正常且确实无近期记录时，返回 signal_status='ok' 与真实 0 值。
+    """
+    from app.database.models.cdm import (
+        AnesthesiaRecord,
+        ConsultationRecord,
+        CrisisValueRecord,
+        ExamItemReport,
+        InpatRegistration,
+        LabtestItemReport,
+        PathologyExamReport,
+        SurgeryRecord,
+    )
+
+    now = datetime(2026, 12, 27, 14, 0, 0)
+    k = build_overview_case_key("H1", "P1", "V1")
+
+    # 1. 反例：仅会诊表存在且有 1 条近 24h 会诊，其余 7 表全部缺失
+    eng_consult_only = create_engine("sqlite:///:memory:")
+    ConsultationRecord.__table__.create(eng_consult_only)
+    with eng_consult_only.begin() as conn:
+        conn.execute(
+            ConsultationRecord.__table__.insert().values(
+                institute_id="H1",
+                patient_id="P1",
+                visit_id="V1",
+                document_id="CON-ONLY-1",
+                record_time=datetime(2026, 12, 27, 10, 0, 0),
+            )
+        )
+    res_only_consult = collect_inpatient_batch_signals_with_status(
+        engine=eng_consult_only,
+        cases=[("H1", "P1", "V1")],
+        now=now,
+        lookback_hours=24,
+    )
+    assert res_only_consult.signal_status == "partial"
+    assert res_only_consult.signals[k]["new_consultation_count"] == 1
+    assert res_only_consult.signals[k]["new_report_count"] is None
+    assert res_only_consult.signals[k]["new_critical_count"] is None
+    assert res_only_consult.signals[k]["post_op_days"] is None
+    assert res_only_consult.signals[k]["admission_days"] is None
+    assert res_only_consult.metric_availability == {
+        "admission": False,
+        "post_op": False,
+        "new_report": False,
+        "new_consultation": True,
+        "new_critical": False,
+    }
+
+    # 2. 对照：全部 8 张真实 CDM 表均正常，且确实没有任何近期报告/会诊/危急值/手术 -> 诚实返回 0
+    eng_all_ok = create_engine("sqlite:///:memory:")
+    for model in (
+        InpatRegistration,
+        SurgeryRecord,
+        AnesthesiaRecord,
+        LabtestItemReport,
+        ExamItemReport,
+        PathologyExamReport,
+        ConsultationRecord,
+        CrisisValueRecord,
+    ):
+        model.__table__.create(eng_all_ok)
+    with eng_all_ok.begin() as conn:
+        conn.execute(
+            InpatRegistration.__table__.insert().values(
+                institute_id="H1",
+                patient_id="P1",
+                visit_id="V1",
+                admission_datetime=datetime(2026, 12, 20, 8, 0, 0),
+            )
+        )
+    res_zero = collect_inpatient_batch_signals_with_status(
+        engine=eng_all_ok,
+        cases=[("H1", "P1", "V1")],
+        now=now,
+        lookback_hours=24,
+    )
+    assert res_zero.signal_status == "ok"
+    assert res_zero.unavailable_sources == ()
+    assert res_zero.signals[k]["admission_days"] == 8
+    assert res_zero.signals[k]["post_op_days"] is None
+    assert res_zero.signals[k]["new_report_count"] == 0
+    assert res_zero.signals[k]["new_consultation_count"] == 0
+    assert res_zero.signals[k]["new_critical_count"] == 0
+    assert res_zero.metric_availability == {
+        "admission": True,
+        "post_op": True,
+        "new_report": True,
+        "new_consultation": True,
+        "new_critical": True,
+    }
 
 
 def test_inpatient_signals_scope_title_honesty_and_filtering(monkeypatch: pytest.MonkeyPatch) -> None:

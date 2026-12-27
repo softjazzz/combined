@@ -835,6 +835,7 @@ async def batch_inpatient_signals(
             "lookback_hours": payload.lookback_hours,
             "signal_status": batch_result.signal_status,
             "unavailable_sources": list(batch_result.unavailable_sources),
+            "metric_availability": dict(batch_result.metric_availability),
             "signals": batch_result.signals,
         },
         message=(

@@ -139,12 +139,21 @@ export interface InpatientCaseSignal {
 
 export type InpatientSignalStatus = 'ok' | 'partial' | 'unavailable'
 
+export interface InpatientMetricAvailability {
+  admission?: boolean
+  post_op?: boolean
+  new_report?: boolean
+  new_consultation?: boolean
+  new_critical?: boolean
+}
+
 export interface InpatientSignalsResponse {
   scope_title: string
   data_updated_at: string
   lookback_hours: number
   signal_status?: InpatientSignalStatus
   unavailable_sources?: string[]
+  metric_availability?: InpatientMetricAvailability
   signals: Record<string, InpatientCaseSignal>
 }
 
