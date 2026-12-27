@@ -120,6 +120,16 @@ def _evaluate_explicit_order_events(
         return final_state, reason_code, facts
     if facts.get("handoff_times") and facts.get("handover_times"):
         return final_state, reason_code, facts
+    event_items = facts.get("events")
+    if isinstance(event_items, Sequence) and not isinstance(event_items, (str, bytes)):
+        matched_handoffs = sum(
+            1 for item in event_items if isinstance(item, Mapping) and item.get("handoff_time")
+        )
+        matched_handovers = sum(
+            1 for item in event_items if isinstance(item, Mapping) and item.get("handover_time")
+        )
+        if matched_handoffs == len(handoff_rows) and matched_handovers == len(handover_rows):
+            return final_state, reason_code, facts
     return (
         "data_gap",
         "association_failed",
@@ -488,6 +498,9 @@ def _evaluate_structured_change_events(
     events: list[dict[str, Any]] = []
     selected_rows: list[tuple[str, Sequence[Mapping[str, Any]]]] = []
     all_completed = True
+    all_change_times = {change_time for change_time, _ in ordered_changes if change_time is not None}
+    used_handoff_indices: set[int] = set()
+    used_handover_indices: set[int] = set()
     for position, (change_time, change_row) in enumerate(ordered_changes, start=1):
         assert change_time is not None
         old_physicians = _identity_tokens(change_row, _OLD_PHYSICIAN_FIELDS)
@@ -495,42 +508,65 @@ def _evaluate_structured_change_events(
         if not old_physicians or not new_physicians:
             return association_failed()
 
-        # 优先精确班次匹配；无精确匹配时放宽至合法窗口（<=12h）避免秒级差异导致关联失败。
-        exact_handoffs = tuple(item for item in handoff_data if item[0] == change_time)
+        # 优先精确班次匹配；无精确匹配时放宽至合法窗口（<=12h）避免秒级差异导致关联失败，
+        # 但严禁多次明确变更共用同一对交接班文书，且不得借用已精确归属另一变更时间的文书。
+        exact_handoffs = tuple(
+            (idx, item)
+            for idx, item in enumerate(handoff_data)
+            if idx not in used_handoff_indices and item[0] == change_time
+        )
         if not exact_handoffs:
             exact_handoffs = tuple(
-                item for item in handoff_data if _matches_shift_window(item[0], change_time)
+                (idx, item)
+                for idx, item in enumerate(handoff_data)
+                if idx not in used_handoff_indices
+                and item[0] not in all_change_times
+                and _matches_shift_window(item[0], change_time)
             )
-        exact_handovers = tuple(item for item in handover_data if item[0] == change_time)
+        exact_handovers = tuple(
+            (idx, item)
+            for idx, item in enumerate(handover_data)
+            if idx not in used_handover_indices and item[0] == change_time
+        )
         if not exact_handovers:
             exact_handovers = tuple(
-                item for item in handover_data if _matches_shift_window(item[0], change_time)
+                (idx, item)
+                for idx, item in enumerate(handover_data)
+                if idx not in used_handover_indices
+                and item[0] not in all_change_times
+                and _matches_shift_window(item[0], change_time)
             )
         if any(
             record_time is None
-            for _, record_time, _, _ in (*exact_handoffs, *exact_handovers)
+            for _, (_, record_time, _, _) in (*exact_handoffs, *exact_handovers)
         ):
             return "data_gap", "authoritative_time_missing", {}
         if any(
             not doctor_tokens
-            for _, _, doctor_tokens, _ in (*exact_handoffs, *exact_handovers)
+            for _, (_, _, doctor_tokens, _) in (*exact_handoffs, *exact_handovers)
         ):
             return association_failed()
         handoff_candidates = tuple(
-            item
-            for item in exact_handoffs
+            (idx, item)
+            for idx, item in exact_handoffs
             if item[2].intersection(old_physicians)
         )
         handover_candidates = tuple(
-            item
-            for item in exact_handovers
+            (idx, item)
+            for idx, item in exact_handovers
             if item[2].intersection(new_physicians)
         )
         if len(handoff_candidates) > 1 or len(handover_candidates) > 1:
             return association_failed()
 
-        selected_handoff = handoff_candidates[0] if handoff_candidates else None
-        selected_handover = handover_candidates[0] if handover_candidates else None
+        selected_handoff_pair = handoff_candidates[0] if handoff_candidates else None
+        selected_handover_pair = handover_candidates[0] if handover_candidates else None
+        if selected_handoff_pair is not None:
+            used_handoff_indices.add(selected_handoff_pair[0])
+        if selected_handover_pair is not None:
+            used_handover_indices.add(selected_handover_pair[0])
+        selected_handoff = selected_handoff_pair[1] if selected_handoff_pair else None
+        selected_handover = selected_handover_pair[1] if selected_handover_pair else None
         handoff_record_time = selected_handoff[1] if selected_handoff else None
         handover_record_time = selected_handover[1] if selected_handover else None
         if handover_record_time is not None and handover_record_time < change_time:
@@ -1074,19 +1110,55 @@ def evaluate_physician_handoff(
             handover_rows=handover_rows,
         ))
     if change_source_key == "daily_course_record":
+        # J08：病程晚写时刻（doc.record_time）不得覆盖已存在的正式交接班 shift_time；
+        # 若正式交班/接班记录对同一对交接医师给出了早于或等于该病程书写时刻的唯一明确 shift_time，
+        # 优先采用正式班次时间锚定交接事件，避免规范交接因病程补记/晚写而被误扣。
+        aligned_change_rows: list[Mapping[str, Any]] = []
+        for change_row in effective_change_rows:
+            row_time = _physician_change_time(change_row)
+            old_tokens = _identity_tokens(change_row, _OLD_PHYSICIAN_FIELDS)
+            new_tokens = _identity_tokens(change_row, _NEW_PHYSICIAN_FIELDS)
+            aligned_row = dict(change_row)
+            if row_time is not None:
+                matched_shifts: set[datetime] = set()
+                for hf_row in handoff_rows:
+                    st = _shift_time(hf_row)
+                    if st is None or st > row_time or (row_time - st).total_seconds() > 86400:
+                        continue
+                    hf_tokens = _handoff_identity_tokens(hf_row, _HANDOFF_PHYSICIAN_FIELDS)
+                    if old_tokens and hf_tokens and not hf_tokens.intersection(old_tokens):
+                        continue
+                    matched_shifts.add(st)
+                for ho_row in handover_rows:
+                    st = _shift_time(ho_row)
+                    if st is None or st > row_time or (row_time - st).total_seconds() > 86400:
+                        continue
+                    ho_tokens = _handoff_identity_tokens(ho_row, _HANDOVER_PHYSICIAN_FIELDS)
+                    if new_tokens and ho_tokens and not ho_tokens.intersection(new_tokens):
+                        continue
+                    matched_shifts.add(st)
+                if len(matched_shifts) == 1:
+                    aligned_row["change_datetime"] = next(iter(matched_shifts)).isoformat(sep=" ")
+            aligned_change_rows.append(aligned_row)
+        aligned_effective = tuple(aligned_change_rows)
+        aligned_change_times = tuple(
+            parsed
+            for row in aligned_effective
+            if (parsed := _physician_change_time(row)) is not None
+        )
         has_named_physicians = all(
             _identity_tokens(row, _OLD_PHYSICIAN_FIELDS) and _identity_tokens(row, _NEW_PHYSICIAN_FIELDS)
-            for row in effective_change_rows
+            for row in aligned_effective
         )
         if has_named_physicians:
             state, reason, facts = _evaluate_derived_change_events(
-                change_rows=effective_change_rows,
+                change_rows=aligned_effective,
                 handoff_rows=handoff_rows,
                 handover_rows=handover_rows,
             )
         else:
             state, reason, facts = _evaluate_explicit_order_events(
-                change_times=change_times,
+                change_times=aligned_change_times,
                 handoff_rows=handoff_rows,
                 handover_rows=handover_rows,
             )

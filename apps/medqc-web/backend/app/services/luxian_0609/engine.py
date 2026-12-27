@@ -21,6 +21,7 @@ from .evidence_snapshot import Luxian0609EvidenceSnapshot
 from .execution_contract import (
     FamilyExecutionEnvelope,
     build_family_technical_envelope,
+    build_family_usage_attribution,
     validate_family_execution_envelope,
 )
 from .executor_registry import (
@@ -310,6 +311,8 @@ class Luxian0609ExecutionEngine:
                     rule_count=len(context.selected_rule_ids),
                 )
                 # ContextVar 会在 create_task 时复制；并发规则族各自携带真实执行器键。
+                loop = asyncio.get_running_loop()
+                family_deadline_at = loop.time() + context.deadline_seconds
                 with llm_executor_observation_context(executor_key):
                     evaluation_task = asyncio.create_task(
                         registration.executor.evaluate(context)
@@ -357,6 +360,155 @@ class Luxian0609ExecutionEngine:
                                 executor_key,
                             )
                         failure_kind = "exception"
+                        if (
+                            not execution_reason
+                            and len(context.selected_rule_ids) > 1
+                            and not abort_event.is_set()
+                        ):
+                            # 多规则族发生未捕获程序异常时，按单规则隔离重试：
+                            # 出错规则保留 technical_error（executor_exception，绝不伪装为 data_gap），
+                            # 避免单条规则缺陷连带污染同族其他健康规则。
+                            isolated_results: list[Any] = []
+                            isolated_decisions: list[Any] = []
+                            isolated_display_facts: list[tuple[str, Mapping[str, Any]]] = []
+                            isolated_calls = isolated_prompt = isolated_completion = isolated_total = 0
+                            isolated_api_time = 0.0
+                            isolated_usage_complete = True
+                            any_usage_attribution = False
+                            recovered_rule_count = 0
+                            for single_rule_id, single_contract in zip(
+                                context.selected_rule_ids, context.contracts
+                            ):
+                                remaining = max(0.05, family_deadline_at - loop.time())
+                                single_ctx = FamilyExecutionContext(
+                                    selected_rule_ids=(single_rule_id,),
+                                    snapshot=context.snapshot,
+                                    contracts=(single_contract,),
+                                    deadline_seconds=remaining,
+                                    trace_sink=context.trace_sink,
+                                )
+                                with llm_executor_observation_context(executor_key):
+                                    single_task = asyncio.create_task(
+                                        registration.executor.evaluate(single_ctx)
+                                    )
+                                try:
+                                    single_done, _ = await asyncio.wait(
+                                        {single_task},
+                                        timeout=remaining,
+                                    )
+                                except asyncio.CancelledError:
+                                    single_task.cancel()
+                                    await asyncio.gather(single_task, return_exceptions=True)
+                                    raise
+                                single_env: FamilyExecutionEnvelope | None = None
+                                single_reason = "executor_exception"
+                                if not single_done:
+                                    single_task.cancel()
+                                    await asyncio.gather(single_task, return_exceptions=True)
+                                    single_reason = _FAILURE_REASON_CODES["timeout"]
+                                else:
+                                    try:
+                                        single_payload = single_task.result()
+                                    except asyncio.CancelledError:
+                                        single_reason = _FAILURE_REASON_CODES["cancelled"]
+                                    except Exception as single_error:
+                                        single_code = getattr(single_error, "code", None)
+                                        if is_luxian_0609_privacy_block(single_error):
+                                            single_reason = "privacy_guard_blocked"
+                                        elif (
+                                            isinstance(single_code, str)
+                                            and single_code in CONTEXT_FAILURE_REASON_CODES
+                                        ):
+                                            single_reason = single_code
+                                        else:
+                                            single_reason = "executor_exception"
+                                            logger.exception(
+                                                "LX0609 规则族单规则隔离复跑异常: executor_key=%s rule_id=%s",
+                                                executor_key,
+                                                single_rule_id,
+                                            )
+                                    else:
+                                        if isinstance(single_payload, FamilyExecutionEnvelope):
+                                            single_val = validate_family_execution_envelope(
+                                                envelope=single_payload,
+                                                expected_rule_ids=(single_rule_id,),
+                                            )
+                                            if single_val.valid:
+                                                single_env = single_val.envelope
+                                                recovered_rule_count += 1
+                                            else:
+                                                single_reason = single_val.reason_code or "executor_exception"
+                                        else:
+                                            single_reason = "family_envelope_invalid"
+                                if single_env is None:
+                                    single_env = build_family_technical_envelope(
+                                        expected_rule_ids=(single_rule_id,),
+                                        reason_code=single_reason,
+                                    )
+                                isolated_results.extend(single_env.results)
+                                isolated_decisions.extend(single_env.decisions)
+                                isolated_display_facts.extend(single_env.customer_display_facts)
+                                isolated_calls += single_env.llm_call_count
+                                isolated_prompt += single_env.prompt_tokens
+                                isolated_completion += single_env.completion_tokens
+                                isolated_total += single_env.total_tokens
+                                isolated_api_time += single_env.api_time
+                                isolated_usage_complete = (
+                                    isolated_usage_complete
+                                    and single_env.usage_observation_complete
+                                )
+                                any_usage_attribution = any_usage_attribution or (
+                                    single_env.usage_attribution is not None
+                                )
+                            if recovered_rule_count > 0:
+                                merged_usage = (
+                                    build_family_usage_attribution(
+                                        executor_key=executor_key,
+                                        covered_customer_rule_ids=context.selected_rule_ids,
+                                        llm_call_count=isolated_calls,
+                                        prompt_tokens=isolated_prompt,
+                                        completion_tokens=isolated_completion,
+                                        total_tokens=isolated_total,
+                                        api_time=isolated_api_time,
+                                    )
+                                    if any_usage_attribution
+                                    else None
+                                )
+                                merged_envelope = FamilyExecutionEnvelope(
+                                    results=tuple(isolated_results),
+                                    planned_rule_ids=context.selected_rule_ids,
+                                    decisions=tuple(isolated_decisions),
+                                    customer_display_facts=tuple(isolated_display_facts),
+                                    llm_call_count=isolated_calls,
+                                    prompt_tokens=isolated_prompt,
+                                    completion_tokens=isolated_completion,
+                                    total_tokens=isolated_total,
+                                    api_time=isolated_api_time,
+                                    usage_attribution=merged_usage,
+                                    usage_observation_complete=isolated_usage_complete,
+                                )
+                                merged_validation = validate_family_execution_envelope(
+                                    envelope=merged_envelope,
+                                    expected_rule_ids=context.selected_rule_ids,
+                                )
+                                if merged_validation.valid:
+                                    logger.warning(
+                                        "LX0609 规则族异常已逐规则隔离恢复: executor_key=%s recovered=%s/%s",
+                                        executor_key,
+                                        recovered_rule_count,
+                                        len(context.selected_rule_ids),
+                                    )
+                                    _emit_trace(
+                                        trace_sink,
+                                        executor_key=executor_key,
+                                        event="completed",
+                                        rule_count=len(context.selected_rule_ids),
+                                    )
+                                    return FamilyExecutionSuccess(
+                                        executor_key=executor_key,
+                                        selected_rule_ids=context.selected_rule_ids,
+                                        envelope=merged_validation.envelope,
+                                    )
                     else:
                         if not isinstance(payload, FamilyExecutionEnvelope):
                             failure_kind = "contract"

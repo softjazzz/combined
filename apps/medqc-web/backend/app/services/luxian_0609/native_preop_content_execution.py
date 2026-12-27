@@ -528,7 +528,15 @@ _PREOP_BARE_IDENTITY_SEGMENT = re.compile(
     r"(?:\s*(?:副主任医师|主任医师|主治医师|住院医师|医师|医生|教授|主任))?$"
 )
 _PREOP_PLANNED_ONLY_VISIT = re.compile(
-    r"(?:拟|计划|待|建议|请|通知|联系)(?:术者|主刀(?:医师|医生)?)?\s*(?:术前)?(?:床旁)?(?:查看|查房|看望|访视|评估)(?:患者|病人)?"
+    r"(?:"
+    r"(?:拟请|拟于|拟行|拟|计划|待请|待|建议请|建议|请|通知|联系)[^。；;\n]{0,16}(?:术前)?(?:床旁)?(?:查看|查房|看望|访视|评估)(?:患者|病人)?"
+    r"|(?:未|尚未|暂未|没有|未见|未能|不曾|未曾|未亲自|未到场)[^。；;\n]{0,12}(?:术前)?(?:床旁)?(?:查看|查房|看望|访视|评估)(?:患者|病人)?"
+    r"|(?:查看|查房|看望|访视)[^。；;\n]{0,10}(?:未进行|未完成|尚未进行|取消|暂缓|待行|明日|明天|次日)"
+    r")"
+)
+_PREOP_NEGATED_OR_PLANNED_CUE = re.compile(
+    r"(?:未|尚未|暂未|没有|未见|无|不曾|未曾|未能|未亲自|未到场|"
+    r"拟|计划|待|请|建议|通知|联系|明日|明天|次日|择期|取消|暂缓)"
 )
 _PREOP_EXPLICIT_COMPLETED_VIEWING = re.compile(
     r"(?:已(?:亲自|床旁)?(?:查看|查房|看望|访视)|亲自(?:床旁)?(?:查看|查房)|"
@@ -620,12 +628,18 @@ def _body_named_surgeon_viewing(
         role = r"(?:术者|主刀(?:医师|医生)?)"
         for match in re.finditer(
             rf"(?:{role}[：:]?\s*{name}{title}|{name}{title}[（(]?{role}?[）)]?)"
-            rf"[^。；;\n]{{0,14}}(?:术前)?(?:床旁)?(?:查看|查房|看望|访视|评估)",
+            rf"(?P<between>[^。；;\n]{{0,14}})(?:术前)?(?:床旁)?(?:查看|查房|看望|访视|评估)",
             text,
             flags=re.IGNORECASE,
         ):
-            prefix = text[max(0, match.start() - 8) : match.start()]
-            if re.search(r"(?:拟|计划|待|请|建议|未)\s*$", prefix):
+            prefix = text[max(0, match.start() - 12) : match.start()]
+            between = match.group("between") or ""
+            suffix = text[match.end() : min(len(text), match.end() + 12)]
+            if _PREOP_NEGATED_OR_PLANNED_CUE.search(prefix):
+                continue
+            if _PREOP_NEGATED_OR_PLANNED_CUE.search(between):
+                continue
+            if re.search(r"^(?:患者|病人)?(?:尚未|暂未|未进行|未完成|取消|暂缓|待行)", suffix):
                 continue
             return True
     return False

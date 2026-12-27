@@ -113,8 +113,22 @@ _BATCH_SUBMIT_CLUSTER_MIN_COUNT = 3
 _SENIOR_TITLE_TOKEN_RE = r"(?:副主任医师|主任医师|副主任医生|主任医生|副教授|教授|科主任|副高级?|正高级?|高级职称)"
 _ATTENDING_TITLE_TOKEN_RE = r"(?:主治医师|主治医生|代主治医师|中级职称)"
 _PLANNED_OR_NEGATED_ROUND_PREFIX_RE = re.compile(
-    r"(?:拟请|拟行|计划|待请|待|建议请|明日请|未进行|未完成|取消|请示|汇报)"
+    r"(?:拟请|拟行|拟于|计划|待请|待查房|待|建议请|明日请|明日|明天|次日|未进行|未完成|未查房|尚未|暂未|没有|未见|未能|取消|暂缓|请示|汇报)"
     r"[^。；;\n\r]{0,16}$"
+)
+_CLAUSE_NEGATED_OR_PLANNED_ROUND_RE = re.compile(
+    r"(?:"
+    r"(?:拟请|拟于|拟行|拟明日|拟明天|计划|待请|待查房|建议请|明日|明天|次日|请示|汇报)"
+    r"[^。；;\n\r]{0,18}(?:查房|查看|看病人|检视患者)"
+    r"|(?:未|尚未|暂未|没有|未见|未能|不曾|未曾|未亲自|未到场)[^。；;\n\r]{0,12}(?:进行)?(?:床旁)?(?:查房|查看|看病人|检视患者)"
+    r"|(?:查房|查看|看病人|检视患者)[^。；;\n\r]{0,10}(?:未进行|未完成|尚未进行|暂未进行|取消|暂缓|未行|待行|明日|明天|次日)"
+    r")"
+)
+_ORDINARY_DAILY_COURSE_TITLES = frozenset(
+    {"", "日常病程记录", "日常病程", "病程记录", "一般病程记录"}
+)
+_ACTUAL_ROUND_ACTION_RE = re.compile(
+    r"(?:查房|看病人|检视患者|床旁查看|床旁查房)"
 )
 _EXPLICIT_SENIOR_ROUND_BODY_PATTERN = re.compile(
     rf"(?:"
@@ -594,15 +608,39 @@ def resolve_document_completion_time_scheme_b(
     row: Mapping[str, Any],
     *,
     allow_body_record_time: bool = False,
+    prefer_submit_time: bool = False,
 ) -> DocumentCompletionTimeResolution:
     """工作包 A 方案 B：文书完成时间对称判定解析器。
 
-    优先级：
+    默认优先级（如入院记录 01-01-01）：
     1. 权威记录时间（record_time / record_datetime），多值不一致直接报 authoritative_time_conflict；
     2. 可选正文明确落款「记录时间」（allow_body_record_time=True）；
     3. 有效首次提交时间（submit_time / submit_datetime），严格排除修订覆写、撤回重提、错误版本、
        状态异常与明确时间冲突；严禁用 last_modified_datetime 替代首次提交时间。
+
+    当 prefer_submit_time=True（首次病程记录 01-02-01 已确认口径：按首次有效提交时间评价）：
+    - 存在 submit_time / submit_datetime 时优先采用首次有效提交时间（仍严格执行修订/重提风控，
+      严禁最后重提时间冒充首次提交时间），避免较早的 record_datetime 覆盖超时的首次提交时间；
+    - 仅在无提交时间字段时回退权威记录时间。
     """
+    submit_raws = [
+        row[key]
+        for key in ("submit_time", "submit_datetime")
+        if row.get(key) is not None and str(row[key]).strip()
+    ]
+    if prefer_submit_time and submit_raws:
+        parsed_submits = {parse_authoritative_datetime(value) for value in submit_raws}
+        if None in parsed_submits:
+            return DocumentCompletionTimeResolution(None, "", "authoritative_time_missing")
+        if len(parsed_submits) > 1:
+            return DocumentCompletionTimeResolution(None, "", "authoritative_time_conflict")
+        submit_dt = parsed_submits.pop()
+        assert submit_dt is not None
+        risk_issue = submit_datetime_revision_risk_issue(row, submit_dt=submit_dt)
+        if risk_issue:
+            return DocumentCompletionTimeResolution(None, "", risk_issue)
+        return DocumentCompletionTimeResolution(submit_dt, "submit", "")
+
     record_raws = [
         row[key]
         for key in ("record_time", "record_datetime")
@@ -629,11 +667,6 @@ def resolve_document_completion_time_scheme_b(
             if len(body_times) == 1:
                 return DocumentCompletionTimeResolution(body_times.pop(), "body_record", "")
 
-    submit_raws = [
-        row[key]
-        for key in ("submit_time", "submit_datetime")
-        if row.get(key) is not None and str(row[key]).strip()
-    ]
     if not submit_raws:
         return DocumentCompletionTimeResolution(None, "", "authoritative_time_missing")
     parsed_submits = {parse_authoritative_datetime(value) for value in submit_raws}
@@ -829,10 +862,45 @@ def resolve_ward_round_time(row: Mapping[str, Any]) -> WardRoundTimeResolution:
     return WardRoundTimeResolution(None, "", conflict=False, is_submit_fallback=False)
 
 
+def _containing_clause(body: str, start: int, end: int) -> str:
+    clause_start = 0
+    for idx in range(start - 1, -1, -1):
+        if body[idx] in "。；;\n\r！？!?":
+            clause_start = idx + 1
+            break
+    clause_end = len(body)
+    for idx in range(end, len(body)):
+        if body[idx] in "。；;\n\r！？!?":
+            clause_end = idx
+            break
+    return body[clause_start:clause_end]
+
+
+def _body_has_affirmative_actual_round_clause(body: str) -> bool:
+    for clause in re.split(r"[。；;\n\r！？!?]+", body):
+        segment = clause.strip()
+        if not segment:
+            continue
+        if _CLAUSE_NEGATED_OR_PLANNED_ROUND_RE.search(segment):
+            continue
+        if _ACTUAL_ROUND_ACTION_RE.search(segment):
+            return True
+    return False
+
+
+def _body_is_negated_or_planned_only_round(body: str) -> bool:
+    if not body or not _CLAUSE_NEGATED_OR_PLANNED_ROUND_RE.search(body):
+        return False
+    return not _body_has_affirmative_actual_round_clause(body)
+
+
 def _body_pattern_unnegated_match(pattern: re.Pattern[str], body: str) -> bool:
     for match in pattern.finditer(body):
         prefix = body[max(0, match.start() - 24) : match.start()]
         if _PLANNED_OR_NEGATED_ROUND_PREFIX_RE.search(prefix):
+            continue
+        clause = _containing_clause(body, match.start(), match.end())
+        if _CLAUSE_NEGATED_OR_PLANNED_ROUND_RE.search(clause):
             continue
         return True
     return False
@@ -844,14 +912,29 @@ def classify_course_round_role_detail(
     source_key: str = "",
     staff_roster: Mapping[str, str] | None = None,
 ) -> CourseRoundRoleDetail:
-    """细粒度解析查房医师职称（落实 #07 B）：
+    """细粒度解析查房医师职称（落实 #07 B & B01）：
     - 依次核实文书标题、正式职称字段、人员名册（如有）、正文及签名中的明确副高/主任或主治资质；
+    - 正文明确未查房或仅为拟请/计划查房时，不得当作已完成实际查房；
+    - 普通日常病程仅含作者高级职称而无实际查房正文时，不得凭作者职称直接当作已完成查房；
     - 通用“上级医师查房记录”缺少具体职称时，标记 is_generic_upper_without_title=True，
       可用于 02-01-01（主治及以上）但绝不得直接判满足 02-01-02（72h 副高/主任及以上）。
     """
     document_titles = tuple(
         re.sub(r"\s+", "", str(row.get(field) or "").strip())
         for field in ("document_title", "title")
+    )
+    body = str(row.get("record_content") or row.get("content") or "").strip()
+    if body and _body_is_negated_or_planned_only_round(body):
+        return CourseRoundRoleDetail(
+            role=CourseRoundRole.NONE,
+            is_generic_upper_without_title=False,
+            is_confirmed_attending_only=False,
+            title_source="negated_or_planned_body",
+        )
+
+    is_ordinary_daily_doc = (
+        source_key == "daily_course_record"
+        and all(t in _ORDINARY_DAILY_COURSE_TITLES for t in document_titles)
     )
     structured_titles = tuple(
         str(row.get(field) or "").strip()
@@ -870,8 +953,17 @@ def classify_course_round_role_detail(
     has_senior_sign_dt = parse_authoritative_datetime(row.get("seniorphy_sign_datetime")) is not None
     has_senior_sign_clue = bool(senior_sign or has_senior_sign_dt)
 
-    header_and_structured = " ".join(
-        (*document_titles, *structured_titles, *roster_titles, attending_sign, senior_sign)
+    # 普通日常病程（标题为“日常病程记录”等非专用查房标题）：
+    # 仅作者职称（author_title / roster_titles）不足以证明发生了实际查房，须正文有实际查房叙述。
+    allow_author_title_as_round = (
+        not is_ordinary_daily_doc
+        or (bool(body) and _body_has_affirmative_actual_round_clause(body))
+    )
+    title_only_text = " ".join((*document_titles, attending_sign, senior_sign))
+    header_and_structured = (
+        " ".join((*document_titles, *structured_titles, *roster_titles, attending_sign, senior_sign))
+        if allow_author_title_as_round
+        else title_only_text
     )
     if any(marker in header_and_structured for marker in _SENIOR_MARKERS):
         return CourseRoundRoleDetail(
@@ -881,7 +973,6 @@ def classify_course_round_role_detail(
             title_source="structured_or_title",
         )
 
-    body = str(row.get("record_content") or row.get("content") or "").strip()
     if body and _body_pattern_unnegated_match(_EXPLICIT_SENIOR_ROUND_BODY_PATTERN, body):
         return CourseRoundRoleDetail(
             role=CourseRoundRole.SENIOR,

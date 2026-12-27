@@ -14,7 +14,11 @@ from ..llm_prompt_privacy import (
     luxian_0609_llm_call_failure_reason,
 )
 from ..structured_output import structured_output_kwargs, supports_strict_json_schema
-from ..course_row_material import course_row_has_material, usable_course_records
+from ..course_row_material import (
+    course_row_has_material,
+    is_non_round_notice_or_unperformed_course,
+    usable_course_records,
+)
 from ...material_review import (
     material_review_active,
     observed_nondrug_refs,
@@ -762,6 +766,8 @@ def _rule_008_009_decision(
                 qc_direction=QcDirection.UNKNOWN, reason_code=issue, refs=refs, confidence=None,
             )
         for row in rows:
+            if is_non_round_notice_or_unperformed_course(row):
+                continue
             document_ref = course_document_refs.get(id(row))
             time_res = resolve_ward_round_time(row)
             if time_res.conflict:
@@ -841,8 +847,13 @@ def _rule_008_009_decision(
                 item for item in ordered_dates
                 if start_date <= item and (end_date is None or item <= end_date)
             ]
-            # 起止日期只是时间边界。即使两者相距不到两天，也不能当成实际记录。
-            if material_review_active() and not dated_records:
+            # 起止日期只是时间边界。即使两者相距不到两天，也不能当成实际记录；
+            # 但当来源完整覆盖已证且病重区间已超过两天完全无有效记录时，必须进入超时违规判定。
+            if material_review_active() and not dated_records and not (
+                complete_records
+                and end_date is not None
+                and (end_date - start_date).days > _RULE_008_MAX_GAP_DAYS
+            ):
                 return decision(
                     applicability=ApplicabilityState.APPLICABLE,
                     evidence_state=EvidenceState.DATA_GAP, qc_direction=QcDirection.UNKNOWN,
@@ -1823,6 +1834,7 @@ def _rule_009_change_event_decision(
     event_times: Mapping[str, datetime | None],
     course_times: Mapping[str, datetime | None],
     evaluation_horizon: datetime | date,
+    complete_records: bool = False,
 ) -> tuple[RuleDecision, Mapping[str, Any]]:
     """模型仅抽取事件，逐事件24小时及时性由Python唯一裁决。"""
 
@@ -1882,8 +1894,9 @@ def _rule_009_change_event_decision(
     # 客户合同仍最多展示20条，优先保留不合规事件，不向客户增加字段。
     unmet = [item for item in facts if not item["timely"]]
     if unmet:
-        # 变化与相应病程可以一一定位，但仅凭所见的晚记录或未匹配，不能指控临床漏写。
-        pending = material_review_active()
+        # 仅当材料审阅模式下病程来源覆盖未证实完整时才保持待核；
+        # 完整覆盖已证（含未记录或已超 24h 才记录）必须正常输出临床违规。
+        pending = material_review_active() and not complete_records
         return (
             _rule_009_semantic_decision(
                 base_decision=base_decision,
@@ -2268,12 +2281,17 @@ async def evaluate_rules_008_009_typed(
             **usage,
         )
 
+    complete_records_009 = (
+        not material_review_active()
+        and all(materials.permits_absence(key) for key in _RULE_007_RECORD_SOURCES)
+    ) or source_coverage_proven(materials, *_RULE_007_RECORD_SOURCES)
     semantic_decision, change_facts = _rule_009_change_event_decision(
         base_decision=base_decision,
         events=explicit_events,
         event_times=event_times,
         course_times=course_times,
         evaluation_horizon=evaluation_horizon,
+        complete_records=complete_records_009,
     )
     display_event_refs = {
         str(item["event_ref"]) for item in change_facts.get("change_events", ())
