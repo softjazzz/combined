@@ -3,7 +3,7 @@ import { defineStore } from 'pinia'
 import { ref, computed, readonly } from 'vue'
 import { ApiService } from '@/services/apiService'
 import { effectiveRoles } from '@/utils/effectiveRoles'
-import { clearAllCockpitSessionStorage } from '@/views/workstation-v4/components/ai-clinical-doc/useClinicalCockpitSession'
+import { clearAllCockpitSessionStorage } from '@/utils/cockpitSessionStorage'
 import type { LoginRequest, RegisterRequest } from '@/types'
 import { message } from 'ant-design-vue'
 

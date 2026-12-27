@@ -344,6 +344,7 @@ watch(
   () => {
     loadSeq += 1
     controller?.abort()
+    loading.value = false
     skeleton.value = null
     error.value = ''
     selectedDate.value = ''

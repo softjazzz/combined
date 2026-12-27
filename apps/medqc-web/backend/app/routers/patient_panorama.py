@@ -307,7 +307,12 @@ def _resolve_authorized_tri_key(
             else:
                 case_scope = resolve_department_case_scope(uid)
         elif "doctor" in roles:
-            case_scope = resolve_doctor_case_scope(uid)
+            if "qc_staff" in roles:
+                case_scope = resolve_saved_result_doctor_scope(uid)
+            else:
+                case_scope = resolve_doctor_case_scope(uid)
+    if not is_full_mgmt and case_scope is None:
+        raise HTTPException(status_code=403, detail="未取得可信病历访问范围")
     if case_scope is not None:
         case_scope.require_case(iid, pid, vid)
 

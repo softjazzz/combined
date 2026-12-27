@@ -10,8 +10,14 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { getActivePinia } from 'pinia'
 import { useAuthStore } from '@/stores/auth'
+import {
+  COCKPIT_SESSION_KEY_PREFIX,
+  clearAllCockpitSessionStorage,
+} from '@/utils/cockpitSessionStorage'
 
-const SESSION_KEY_PREFIX = 'medqc_cockpit_v1_'
+export { clearAllCockpitSessionStorage }
+
+const SESSION_KEY_PREFIX = COCKPIT_SESSION_KEY_PREFIX
 
 export interface DischargeHandoffSupplement {
   id: string
@@ -104,20 +110,6 @@ function safeWriteSession(actorHash: string, payload: PersistedCockpitSession): 
     window.sessionStorage.setItem(storageKey(actorHash), JSON.stringify(payload))
   } catch {
     // 隐私模式或存储受限时静默降级为纯内存
-  }
-}
-
-export function clearAllCockpitSessionStorage(): void {
-  if (typeof window === 'undefined' || !window.sessionStorage) return
-  try {
-    const toRemove: string[] = []
-    for (let i = 0; i < window.sessionStorage.length; i += 1) {
-      const k = window.sessionStorage.key(i)
-      if (k && k.startsWith(SESSION_KEY_PREFIX)) toRemove.push(k)
-    }
-    for (const k of toRemove) window.sessionStorage.removeItem(k)
-  } catch {
-    // ignore
   }
 }
 

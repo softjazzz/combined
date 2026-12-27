@@ -25,9 +25,19 @@ _INACTIVE_STATUSES = frozenset(
 _ORDER_STOPPED_RE = re.compile(r"停止|已停止|停用|已停用|终止|已终止|取消|已取消|撤销|已撤销|作废|已作废")
 _TEMP_ORDER_RE = re.compile(r"临|临时|临时医嘱|stat|once", re.IGNORECASE)
 _MICRO_RE = re.compile(r"培养|药敏|细菌|真菌|微生物|病原|革兰|球菌|杆菌")
-_NEGATIVE_MICRO_RE = re.compile(r"无细菌生长|未见细菌|未检出|无菌生长|阴性|正常菌群|未培养出")
-_NORMAL_EXAM_RE = re.compile(r"未见明显异常|未见异常|大致正常|无明显异常|未见明确异常")
-_PLAN_CANCELED_OR_STOPPED_RE = re.compile(r"取消|撤销|作废|已停止|停用|终止")
+_STRICT_NEGATIVE_MICRO_RE = re.compile(
+    r"无细菌生长|未见细菌生长|未见致病菌|未检出致病菌|未检出细菌|无菌生长|未培养出细菌|未培养出|培养阴性|正常菌群"
+)
+_PATHOGEN_ORGANISM_RE = re.compile(
+    r"球菌|杆菌|念珠菌|曲霉|真菌|埃希|克雷伯|假单胞|不动杆菌|葡萄球菌|链球菌|肠球菌|变形杆菌|嗜血杆菌|鲍曼|肺炎|金葡|大肠"
+)
+_NORMAL_CLAUSE_RE = re.compile(
+    r"^(?:[\u4e00-\u9fa5A-Za-z0-9·、及与和/（）()]{0,16})?(?:均)?(?:未见明显异常|未见异常|大致正常|无明显异常|未见明确异常|未见确切异常|正常范围|正常心电图|正常|窦性心律)$"
+)
+_POSITIVE_EXAM_CUE_RE = re.compile(
+    r"实变|积液|结节|肿块|占位|梗死|出血|骨折|狭窄|扩张|增厚|渗出|感染|炎症|水肿|囊肿|结石|积水|血栓|栓塞|转移|肿瘤|癌|瘤|缺血|病变|阴影|高密度|低密度|混浊|气胸|胸腔|心包"
+)
+_PLAN_CANCELED_OR_STOPPED_RE = re.compile(r"取消|撤销|作废|停止|停用|终止")
 _CRITICAL_FLAGS = frozenset({"HH", "LL", "PL", "PH", "CRIT", "危急", "危急值"})
 
 _SURGERY_TIME_FIELDS = (
@@ -195,6 +205,10 @@ def _active_key_antimicrobial_anchor(
         status = visible_order_status(dict(row), end_naive, replay=replay)
         if status and _ORDER_STOPPED_RE.search(status):
             continue
+        if replay:
+            prescribed_dt = parse_time(row.get("prescribed_datetime"))
+            if prescribed_dt is not None and _as_naive(prescribed_dt) >= end_naive:
+                continue
         start_dt = next(
             (_as_naive(parsed) for f in _ORDER_START_FIELDS if (parsed := parse_time(row.get(f))) is not None),
             None,
@@ -348,11 +362,42 @@ def build_clinical_timers(
     return tuple(timers)
 
 
-def _classify_plan_tracking_status(task: Fact) -> tuple[str, str]:
+def _is_order_followup_inactive(
+    ref_table: str,
+    ref_doc_id: str,
+    ref_time: datetime,
+    order_events_by_key: Mapping[tuple[str, str], Sequence[Event]],
+    end_naive: datetime,
+    *,
+    replay: bool,
+) -> bool:
+    candidates = order_events_by_key.get((ref_table, ref_doc_id), ())
+    if not candidates:
+        return False
+    matched_ev = next(
+        (ev for ev in candidates if _as_naive(ev.time) == _as_naive(ref_time)),
+        candidates[0],
+    )
+    status = visible_order_status(matched_ev.row, end_naive, replay=replay)
+    if status and _ORDER_STOPPED_RE.search(status):
+        return True
+    canceled = parse_time(matched_ev.row.get("canceled_datetime"))
+    if canceled is not None and _as_naive(canceled) <= end_naive:
+        return True
+    return False
+
+
+def _classify_plan_tracking_status(
+    task: Fact,
+    *,
+    order_events_by_key: Mapping[tuple[str, str], Sequence[Event]] | None = None,
+    end_naive: datetime | None = None,
+    replay: bool = False,
+) -> tuple[str, str]:
     """严格区分 3 种系统诚实状态（第 4 态「医生已核实」由会话内交互确认）。
 
     防误闭环守卫：
-    - 取消/撤销/作废/已停止医嘱绝不判为「已开单，待结果」；
+    - 取消/撤销/作废/停止/停用/终止医嘱（含多条全取消/停止同名医嘱）绝不判为「已开单，待结果」；
     - 计划提出之前的历史报告（如查房前24h回溯）绝不判为「已见匹配报告/执行证据」；
     - 后续会诊仅提及“建议/暂缓”非会诊计划时，绝不判为「已见匹配报告/执行证据」。
     """
@@ -380,18 +425,34 @@ def _classify_plan_tracking_status(task: Fact) -> tuple[str, str]:
         and "对同一事项有建议" not in state
         and any(s.table == "consultation_record" for s in post_plan_followups)
     )
-    has_post_order_followup = any(
-        s.table in {"inpat_nondrug_order", "inpat_drug_order", "labtest_master"}
+    order_followups = [
+        s
         for s in post_plan_followups
-    )
+        if s.table in {"inpat_nondrug_order", "inpat_drug_order", "labtest_master"}
+    ]
+    if order_followups and order_events_by_key is not None and end_naive is not None:
+        active_order_followups = [
+            s
+            for s in order_followups
+            if s.table == "labtest_master"
+            or not _is_order_followup_inactive(
+                s.table, s.document_id, s.event_time, order_events_by_key, end_naive, replay=replay
+            )
+        ]
+    else:
+        active_order_followups = order_followups
+    has_post_order_followup = bool(active_order_followups)
 
     if has_post_report_followup or has_post_consult_execution or (
         "对同一事项有建议" not in state
         and any(kw in state for kw in ("已见同名报告", "已见相关培养/病理报告", "报告已回", "已见结果"))
     ):
         return "evidence_matched", "已见匹配报告/执行证据"
-    if has_post_order_followup or any(
-        kw in state for kw in ("已见同名申请", "已开单", "已申请", "暂未匹配到报告", "已见同名医嘱", "已见医嘱")
+    if has_post_order_followup or (
+        not order_followups
+        and any(
+            kw in state for kw in ("已见同名申请", "已开单", "已申请", "暂未匹配到报告", "已见同名医嘱", "已见医嘱")
+        )
     ):
         return "ordered_pending_result", "已开单，待结果"
     return "unmatched_so_far", "暂未找到记录"
@@ -401,15 +462,26 @@ def build_plan_tracking(
     *,
     tasks: Sequence[Fact],
     end: datetime,
+    events: Sequence[Event] = (),
+    replay: bool = False,
 ) -> Row:
     """将 plans.py 产出的结构化计划转为「今日待跟进 / 明日计划」四态追踪视图。"""
     end_naive = _as_naive(end)
     today_followup: list[Row] = []
     tomorrow_plan: list[Row] = []
     end_date = end_naive.date()
+    order_events_by_key: dict[tuple[str, str], list[Event]] = {}
+    for ev in events:
+        if ev.table in {"inpat_nondrug_order", "inpat_drug_order"}:
+            order_events_by_key.setdefault((ev.table, ev.doc_id), []).append(ev)
 
     for task in tasks:
-        status, status_label = _classify_plan_tracking_status(task)
+        status, status_label = _classify_plan_tracking_status(
+            task,
+            order_events_by_key=order_events_by_key if order_events_by_key else None,
+            end_naive=end_naive,
+            replay=replay,
+        )
         origin_src = next((s for s in task.sources if s.role != "followup"), task.sources[0])
         followup_srcs = [render_source(s) for s in task.sources if s.role == "followup"]
         all_rendered = [render_source(s) for s in task.sources]
@@ -450,20 +522,47 @@ def build_plan_tracking(
     }
 
 
+def _is_purely_normal_exam_conclusion(text: str, display_name: str = "") -> bool:
+    """仅当整段检查结论逐句均属正常描述且无任何阳性/病变提示词时返回 True；杜绝吞掉局部阴性+局部阳性的报告。"""
+    body = " ".join((text or "").split()).strip()
+    if not body:
+        return False
+    if display_name and body.startswith(display_name):
+        body = body[len(display_name) :].lstrip(" ：:，,。")
+    if not body:
+        return False
+    # 含任意常见阳性/病变关键词一律保留，绝不过滤
+    if _POSITIVE_EXAM_CUE_RE.search(body):
+        return False
+    clauses = [c.strip() for c in re.split(r"[。；;\n，,]+", body) if c.strip()]
+    if not clauses:
+        return False
+    return all(bool(_NORMAL_CLAUSE_RE.match(c)) for c in clauses)
+
+
+def _is_strictly_negative_micro_culture(fact: Fact) -> bool:
+    """仅当明确为全阴性培养且不含检出菌名（排除 ESBL阴性/MRSA阴性 等耐药阴性修饰词）时返回 True。"""
+    if fact.is_highlighted:
+        return False
+    val_blob = " ".join(f"{fact.value_raw} {fact.local_text}".split())
+    if _PATHOGEN_ORGANISM_RE.search(val_blob):
+        return False
+    return bool(_STRICT_NEGATIVE_MICRO_RE.search(val_blob))
+
+
 def _alert_category(fact: Fact) -> tuple[str, str, int] | None:
     if fact.kind in ("危急值", "抢救记录") or fact.flag.upper() in _CRITICAL_FLAGS:
         return "critical_value", "危急值/抢救", 0
     if fact.kind == "病理" or any(s.table == "pathology_exam_report" for s in fact.sources):
         return "pathology", "病理报告", 1
     if fact.kind == "检验" and (_MICRO_RE.search(fact.display_name) or _MICRO_RE.search(fact.local_text)):
-        val_blob = f"{fact.value_raw} {fact.local_text}"
-        if not fact.is_highlighted and _NEGATIVE_MICRO_RE.search(val_blob):
+        if _is_strictly_negative_micro_culture(fact):
             return None
         return "micro_culture", "细菌培养/药敏", 2
     if fact.kind == "会诊" or any(s.table == "consultation_record" for s in fact.sources):
         return "consultation_opinion", "会诊意见", 3
     if fact.kind == "检查" or any(s.table == "exam_item_report" for s in fact.sources):
-        if not fact.is_highlighted and _NORMAL_EXAM_RE.search(fact.local_text):
+        if not fact.is_highlighted and _is_purely_normal_exam_conclusion(fact.local_text, fact.display_name):
             return None
         return "positive_exam", "检查报告", 4
     if fact.kind == "检验" and fact.is_highlighted and not fact.superseded:
@@ -588,7 +687,7 @@ def build_cockpit_bundle(
             events=events,
             replay=replay,
         ),
-        plan_tracking=build_plan_tracking(tasks=tasks, end=end_naive),
+        plan_tracking=build_plan_tracking(tasks=tasks, end=end_naive, events=events, replay=replay),
         new_abnormal_alerts=build_new_abnormal_alerts(
             facts=facts,
             events=events,

@@ -674,6 +674,194 @@ def test_clinical_timers_stopped_future_planned_end_stat_order_and_replay_safety
     assert by_key["since_senior_round"]["value_text"] == "当日已有上级查房"
 
 
+def test_r2_adversarial_regressions_positive_exam_esbl_stopped_orders_sqlite_cdm_and_tri_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """二轮对抗复验回归：局部正常+阳性CT与ESBL阴性培养绝不漏报；停止/多条撤单不误报已开单；真实cdm表SQLite正常；tri_key纵深防御生效；回放倒签医嘱不穿越。"""
+    start = datetime(2026, 12, 26, 9, 0, 0)
+    end = datetime(2026, 12, 27, 14, 0, 0)
+    t_now = datetime(2026, 12, 27, 10, 0, 0)
+
+    # 1. P0-1: 局部“未见明显异常”+阳性实变CT & ESBL阴性大肠埃希菌血培养必须保留！
+    facts = [
+        Fact(
+            fact_id="ex-pos",
+            kind="检查",
+            event_time=t_now,
+            sources=(_src("exam_item_report", "EX-POS", "胸部CT平扫", t_now),),
+            display_name="胸部CT平扫",
+            local_text="心影大小形态未见明显异常，右肺下叶可见高密度实变影伴右侧胸腔积液",
+            is_abnormal=False,
+        ),
+        Fact(
+            fact_id="micro-esbl",
+            kind="检验",
+            event_time=t_now,
+            sources=(_src("labtest_item_report", "M-ESBL", "血培养及鉴定", t_now),),
+            display_name="血培养及鉴定",
+            value_raw="大肠埃希菌（ESBL阴性）",
+            local_text="大肠埃希菌（ESBL阴性）",
+            is_abnormal=False,
+        ),
+    ]
+    alerts = build_new_abnormal_alerts(facts=facts, events=[], start=start, end=end)
+    alert_titles = [a["title"] for a in alerts]
+    assert "胸部CT平扫" in alert_titles
+    assert "血培养及鉴定" in alert_titles
+
+    # 2. P1-2: order_status="停止" 及多条均已取消/停止的同名医嘱绝不判为 ordered_pending_result
+    t_plan = datetime(2026, 12, 26, 9, 0, 0)
+    t_ord = datetime(2026, 12, 27, 8, 0, 0)
+    multi_events = [
+        Event(
+            table="inpat_nondrug_order",
+            row={"order_id": "O1", "order_status": "已取消"},
+            time=t_ord,
+            visible=t_ord,
+            is_round=False,
+        ),
+        Event(
+            table="inpat_nondrug_order",
+            row={"order_id": "O2", "order_status": "停止"},
+            time=t_ord,
+            visible=t_ord,
+            is_round=False,
+        ),
+    ]
+    tasks = [
+        Fact(
+            fact_id="stop-plain",
+            kind="上次交代",
+            event_time=t_plan,
+            sources=(
+                _src("senior_course_record", "SR-1", "上级查房", t_plan),
+                _src("inpat_nondrug_order", "O2", "胸部CT", t_ord, role="followup"),
+            ),
+            plan_action="复查",
+            plan_target="胸部CT",
+            plan_date=date(2026, 12, 27),
+            plan_state="已见同名医嘱（停止），执行待核实",
+            local_text="明日复查胸部CT",
+        ),
+        Fact(
+            fact_id="multi-canceled",
+            kind="上次交代",
+            event_time=t_plan,
+            sources=(
+                _src("senior_course_record", "SR-1", "上级查房", t_plan),
+                _src("inpat_nondrug_order", "O1", "胸部CT", t_ord, role="followup"),
+                _src("inpat_nondrug_order", "O2", "胸部CT", t_ord, role="followup"),
+            ),
+            plan_action="复查",
+            plan_target="胸部CT",
+            plan_date=date(2026, 12, 27),
+            plan_state="同名记录 2 条，关联待核实",
+            local_text="明日复查胸部CT",
+        ),
+    ]
+    tracking = build_plan_tracking(tasks=tasks, end=end, events=multi_events)
+    assert all(item["status"] == "unmatched_so_far" for item in tracking["today_followup"])
+
+    # 3. P1-4: 真实 cdm.py SQLAlchemy 建模的 SQLite 内存库应按真实列交集查通全部信号
+    from app.database.models.cdm import (
+        CrisisValueRecord,
+        InpatRegistration,
+        LabtestItemReport,
+        SurgeryRecord,
+    )
+
+    cdm_eng = create_engine("sqlite:///:memory:")
+    for model in (InpatRegistration, SurgeryRecord, LabtestItemReport, CrisisValueRecord):
+        model.__table__.create(cdm_eng)
+    with cdm_eng.begin() as conn:
+        conn.execute(
+            InpatRegistration.__table__.insert().values(
+                institute_id="H1",
+                patient_id="P1",
+                visit_id="V1",
+                admission_datetime=datetime(2026, 12, 20, 8, 0),
+            )
+        )
+        conn.execute(
+            SurgeryRecord.__table__.insert().values(
+                institute_id="H1",
+                patient_id="P1",
+                visit_id="V1",
+                document_id="SURG-1",
+                surgery_begin_time=datetime(2026, 12, 24, 10, 0),
+            )
+        )
+        conn.execute(
+            LabtestItemReport.__table__.insert().values(
+                institute_id="H1",
+                patient_id="P1",
+                visit_id="V1",
+                document_id="LAB-1",
+                test_id="T-1",
+                report_time=datetime(2026, 12, 27, 9, 0),
+            )
+        )
+        conn.execute(
+            CrisisValueRecord.__table__.insert().values(
+                institute_id="H1",
+                patient_id="P1",
+                visit_id="V1",
+                document_id="CV-1",
+                record_datetime=datetime(2026, 12, 27, 11, 0),
+            )
+        )
+    cdm_sig = collect_inpatient_batch_signals(
+        engine=cdm_eng,
+        cases=[("H1", "P1", "V1")],
+        now=end,
+        lookback_hours=24,
+    )
+    k = build_overview_case_key("H1", "P1", "V1")
+    assert cdm_sig[k]["admission_days"] == 8
+    assert cdm_sig[k]["post_op_days"] == 3
+    assert cdm_sig[k]["new_report_count"] == 1
+    assert cdm_sig[k]["new_critical_count"] == 1
+
+    # 4. P1-3: _resolve_authorized_tri_key 对 qc_staff+doctor 兼任在无 scope 时 fail-closed 403
+    monkeypatch.setattr(panorama_router, "get_case_access_scope", lambda req: None)
+    monkeypatch.setattr(panorama_router, "get_doctor_case_scope", lambda req: None)
+    monkeypatch.setattr(panorama_router, "resolve_saved_result_doctor_scope", lambda uid: None)
+    monkeypatch.setattr(
+        panorama_router,
+        "inspect_institute_scope",
+        lambda user: SimpleNamespace(kind="institute", institute_id="H1"),
+    )
+    with pytest.raises(HTTPException) as exc_tri:
+        panorama_router._resolve_authorized_tri_key(
+            SimpleNamespace(state=SimpleNamespace()),
+            {"id": "u-combo", "roles": ["qc_staff", "doctor"], "institute_id": "H1"},
+            visit_id="V2",
+            patient_id="P2",
+            institute_id="H1",
+        )
+    assert exc_tri.value.status_code == 403
+
+    # 5. P2-2: replay 模式下 prescribed_datetime >= end 的倒签医嘱绝不穿越计入
+    timers = build_clinical_timers(
+        admission=datetime(2026, 12, 20, 8, 0),
+        end=end,
+        rows={
+            "inpat_drug_order": [
+                {
+                    "order_id": "ORD-FUTURE-RX",
+                    "generic_name": "美罗培南",
+                    "order_status": "执行",
+                    "prescribed_datetime": "2026-12-27 16:00:00",
+                    "planned_start_datetime": "2026-12-26 10:00:00",
+                }
+            ]
+        },
+        events=[],
+        replay=True,
+    )
+    assert all(t["key"] != "key_antimicrobial_days" for t in timers)
+
+
 def test_inpatient_signals_scope_title_honesty_and_filtering(monkeypatch: pytest.MonkeyPatch) -> None:
     class _FakeScope:
         def __init__(self, allowed: set[tuple[str, str, str]], *, dept: bool = False):

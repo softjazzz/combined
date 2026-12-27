@@ -46,16 +46,18 @@
         <Button
           type="primary"
           size="small"
-          :disabled="bootstrapping || busy || !draft || !draft.can_review"
+          :disabled="bootstrapping || busy || !draft || !draft.can_review || conflictPending || Boolean(restoredMaterialMismatch)"
           data-testid="discharge-confirm-handoff-btn"
           @click="confirmIncomingSupplements"
         >
           {{
             bootstrapping
               ? '工作台加载中…'
-              : draft && !draft.can_review
-                ? '当前只读不可带入'
-                : '确认带入补充事实'
+              : restoredMaterialMismatch || conflictPending
+                ? '请先完成草稿冲突/版本核对'
+                : draft && !draft.can_review
+                  ? '当前只读不可带入'
+                  : '确认带入补充事实'
           }}
         </Button>
         <Button
@@ -1878,7 +1880,15 @@ const availableStyles = ref<StyleProfileOption[] | AvailableStylesCatalog>([])
 const confirmedSupplements = ref<ConfirmedSupplementInput[]>([])
 
 function confirmIncomingSupplements() {
-  if (bootstrapping.value || busy.value || identityConflictError.value || !draft.value || !draft.value.can_review) {
+  if (
+    bootstrapping.value ||
+    busy.value ||
+    identityConflictError.value ||
+    conflictPending.value ||
+    restoredMaterialMismatch.value ||
+    !draft.value ||
+    !draft.value.can_review
+  ) {
     return
   }
   const incoming = props.incomingSupplements ?? []
@@ -1899,8 +1909,12 @@ function confirmIncomingSupplements() {
   }
   if (additions.length) {
     confirmedSupplements.value = [...confirmedSupplements.value, ...additions]
-    localEditSeq.value += 1
-    scheduleAutoSave()
+    // 仅在已有正式草稿/已存会话时触发脏标记与自动保存；未起草态（prepared_only）仅预填入补充事实，
+    // 避免误触发“覆盖已有草稿”弹窗或把空白骨架落盘到服务端。
+    if (draft.value.method !== 'prepared_only' || hasServerDraftRevision.value) {
+      localEditSeq.value += 1
+      scheduleAutoSave()
+    }
   }
   emit('consume-incoming-supplements')
 }

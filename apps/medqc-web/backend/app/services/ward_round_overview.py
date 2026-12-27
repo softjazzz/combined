@@ -18,7 +18,7 @@ import json
 import logging
 from typing import Any, Mapping, Sequence
 
-from sqlalchemy import text as sql_text
+from sqlalchemy import inspect as sa_inspect, text as sql_text
 
 from .clinical_read import (
     clinical_read_schema,
@@ -86,11 +86,16 @@ def _query_batch_rows(
 
     try:
         with engine.connect() as conn:
-            cols = (
-                filter_pg_readable_columns(conn, schema or "public", table_name, candidate_columns)
-                if is_pg
-                else list(dict.fromkeys(candidate_columns))
-            )
+            if is_pg:
+                cols = filter_pg_readable_columns(
+                    conn, schema or "public", table_name, candidate_columns
+                )
+            else:
+                inspector = sa_inspect(conn)
+                if not inspector.has_table(table_name):
+                    return []
+                existing_cols = {c["name"] for c in inspector.get_columns(table_name)}
+                cols = [c for c in dict.fromkeys(candidate_columns) if c in existing_cols]
             if not required.issubset(set(cols)):
                 return []
             col_sql = ", ".join(cols)
