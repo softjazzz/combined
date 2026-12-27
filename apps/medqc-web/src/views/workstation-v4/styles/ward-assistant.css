@@ -1,0 +1,984 @@
+/*
+ * AI 临床文书 · 管床助手 V1.1 页面私有样式（严格遵循 MedQC V7.1 液态玻璃规范）
+ * - 100% 引用 tokens-v2.css (--mq-*)，严禁硬编码 hex 色值与紫色。
+ * - 不复写 mq-components.css 公共类（.mq-card/.mq-segmented/.mq-status/.mq-btn/.mq-input/.mq-inset/.mq-soft）。
+ */
+
+.wa-num {
+  font-variant-numeric: tabular-nums;
+}
+
+.wa-desc {
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
+}
+
+.wa-sub-title {
+  margin: 0;
+  color: var(--mq-text-primary);
+  font-size: 15.5px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.wa-btn-sm {
+  height: 30px;
+  padding: 0 12px;
+  font-size: var(--mq-font-12);
+  gap: 5px;
+}
+
+.wa-btn-xs {
+  height: 26px;
+  padding: 0 10px;
+  font-size: var(--mq-font-12);
+  font-weight: 500;
+  gap: 4px;
+}
+
+.wa-btn-ghost {
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+  color: var(--mq-brand-600);
+}
+
+.wa-btn-ghost:hover:not(:disabled) {
+  background: var(--mq-info-bg);
+  border-color: transparent;
+}
+
+.wa-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 11px;
+  border: 1px solid var(--mq-border);
+  border-radius: var(--mq-radius-tag);
+  background: var(--mq-bg-subtle);
+  color: var(--mq-text-secondary);
+  font: inherit;
+  font-size: var(--mq-font-12);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.wa-chip:hover {
+  border-color: var(--mq-info-border);
+  color: var(--mq-brand-600);
+}
+
+.wa-chip.is-active {
+  background: var(--mq-brand-50);
+  border-color: var(--mq-brand-200);
+  color: var(--mq-brand-600);
+  font-weight: 600;
+}
+
+.wa-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--mq-text-disabled);
+  flex-shrink: 0;
+}
+
+.wa-dot--danger {
+  background: var(--mq-danger-icon);
+}
+
+.wa-dot--info {
+  background: var(--mq-info-icon);
+}
+
+.wa-dot--warning {
+  background: var(--mq-warning-icon);
+}
+
+.wa-dot--success {
+  background: var(--mq-success-icon);
+}
+
+.wa-status-plain::before {
+  display: none;
+}
+
+/* ---------- 顶部同步与降级状态条 ---------- */
+.wa-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 14px;
+  border-radius: 16px;
+  border: 1px solid var(--mq-glass-border);
+  background: var(--mq-glass-bg);
+  color: var(--mq-text-secondary);
+  font-size: 12.5px;
+}
+
+.wa-banner--warning {
+  background: var(--mq-warning-bg);
+  border-color: var(--mq-warning-border);
+  color: var(--mq-warning-text);
+}
+
+.wa-banner--danger {
+  background: var(--mq-danger-bg);
+  border-color: var(--mq-danger-border);
+  color: var(--mq-danger-text);
+}
+
+.wa-banner__msg {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.wa-banner__controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+/* ---------- 4 格分源独立指标条 ---------- */
+.wa-kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--mq-space-3);
+}
+
+.wa-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 14px 16px;
+}
+
+.wa-kpi__label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--mq-text-secondary);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.wa-kpi__label-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.wa-kpi__value {
+  color: var(--mq-text-primary);
+  font-size: 30px;
+  font-weight: 700;
+  line-height: 1.12;
+  letter-spacing: -0.02em;
+}
+
+.wa-kpi__value small {
+  margin-left: 4px;
+  color: var(--mq-text-tertiary);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+
+.wa-kpi__value--zero {
+  color: var(--mq-text-secondary);
+}
+
+.wa-kpi__value--alert {
+  color: var(--mq-danger-text);
+}
+
+.wa-kpi__value--na {
+  padding: 7px 0;
+  color: var(--mq-text-tertiary);
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+
+/* ---------- 左花名册 + 右患者工作区一屏分栏 ---------- */
+.wa-split {
+  display: grid;
+  grid-template-columns: 368px minmax(0, 1fr);
+  gap: var(--mq-space-4);
+  align-items: start;
+}
+
+/* ---------- 左侧管床花名册 ---------- */
+.wa-roster {
+  position: sticky;
+  top: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  max-height: calc(100vh - 36px);
+}
+
+.wa-roster__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wa-roster__sort {
+  width: auto;
+  height: 28px;
+  padding: 0 8px;
+  font-size: var(--mq-font-12);
+}
+
+.wa-roster__search {
+  position: relative;
+  display: block;
+}
+
+.wa-roster__search-icon {
+  position: absolute;
+  left: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--mq-text-tertiary);
+  pointer-events: none;
+  display: inline-flex;
+}
+
+.wa-roster__search-input {
+  height: 34px;
+  padding-left: 32px;
+}
+
+.wa-roster__filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.wa-roster__list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  overflow-y: auto;
+  min-height: 120px;
+  padding-right: 2px;
+}
+
+.wa-prow {
+  position: relative;
+  display: grid;
+  grid-template-columns: 46px minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+  width: 100%;
+  padding: 10px 11px;
+  border: 1px solid transparent;
+  border-radius: 16px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.wa-prow:hover {
+  background: var(--mq-glass-bg);
+}
+
+.wa-prow.is-active {
+  background: var(--mq-bg-surface);
+  border-color: var(--mq-info-border);
+  box-shadow: var(--mq-shadow-sm);
+}
+
+.wa-prow.is-active::after {
+  content: '';
+  position: absolute;
+  left: -1px;
+  top: 14px;
+  bottom: 14px;
+  width: 3px;
+  border-radius: 3px;
+  background: var(--mq-brand-600);
+}
+
+.wa-bed {
+  display: grid;
+  place-items: center;
+  width: 46px;
+  height: 40px;
+  border-radius: 12px;
+  background: var(--mq-bg-muted);
+  color: var(--mq-text-primary);
+  font-family: var(--mq-font-mono);
+  font-size: var(--mq-font-13);
+  font-weight: 700;
+  flex-shrink: 0;
+  text-align: center;
+  line-height: 1.15;
+}
+
+.wa-bed--lg {
+  height: 46px;
+}
+
+.wa-bed--empty {
+  font-family: var(--mq-font-family);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--mq-text-tertiary);
+}
+
+.wa-prow__body {
+  min-width: 0;
+}
+
+.wa-prow__name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--mq-font-14);
+  font-weight: 600;
+  color: var(--mq-text-primary);
+}
+
+.wa-prow__meta {
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
+  font-weight: 400;
+}
+
+.wa-prow__dx {
+  color: var(--mq-text-secondary);
+  font-size: var(--mq-font-12);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wa-prow__days {
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
+}
+
+.wa-prow__sig {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 5px;
+}
+
+.wa-prow__sig-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
+  white-space: nowrap;
+}
+
+.wa-star-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--mq-text-disabled);
+  cursor: pointer;
+}
+
+.wa-star-btn:hover {
+  background: var(--mq-bg-muted);
+}
+
+.wa-star-btn.is-active {
+  color: var(--mq-warning-icon);
+}
+
+/* ---------- 右侧患者工作区 ---------- */
+.wa-work {
+  overflow: hidden;
+  padding: 0;
+}
+
+.wa-work__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 18px 22px 12px;
+  border-bottom: 0.5px solid var(--mq-border);
+}
+
+.wa-work__patient {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1 1 300px;
+}
+
+.wa-work__patient-meta {
+  min-width: 0;
+}
+
+.wa-work__name-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.wa-work__dx {
+  margin-top: 2px;
+  color: var(--mq-text-secondary);
+  font-size: var(--mq-font-13);
+}
+
+.wa-work__handoff {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.wa-work__subbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 22px;
+  border-bottom: 0.5px solid var(--mq-border);
+  background: var(--mq-bg-subtle);
+}
+
+.wa-memo-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 240px;
+  max-width: 440px;
+  padding: 6px 12px;
+  border-radius: 12px;
+  background: var(--mq-bg-muted);
+  font-size: 12.5px;
+}
+
+.wa-memo-bar__input {
+  flex: 1;
+  min-width: 120px;
+  border: 0;
+  background: transparent;
+  color: var(--mq-text-primary);
+  font: inherit;
+  font-size: 12.5px;
+  outline: none;
+}
+
+.wa-memo-bar__input::placeholder {
+  color: var(--mq-text-disabled);
+}
+
+.wa-work__body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px 22px 22px;
+}
+
+.wa-facts {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.wa-fact {
+  padding: 9px 12px;
+}
+
+.wa-fact__k {
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-12);
+}
+
+.wa-fact__v {
+  color: var(--mq-text-primary);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+/* ---------- 今日病程三步编号连线流 ---------- */
+.wa-note-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.wa-steps {
+  display: flex;
+  flex-direction: column;
+}
+
+.wa-step {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr);
+  gap: 14px;
+}
+
+.wa-step__rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.wa-step__no {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 1.5px solid var(--mq-brand-200);
+  background: var(--mq-bg-surface);
+  color: var(--mq-brand-600);
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.wa-step.is-done .wa-step__no {
+  background: var(--mq-brand-600);
+  border-color: var(--mq-brand-600);
+  color: var(--mq-bg-surface);
+}
+
+.wa-step__line {
+  flex: 1;
+  width: 1.5px;
+  margin: 4px 0;
+  background: var(--mq-border-strong);
+}
+
+.wa-step:last-child .wa-step__line {
+  display: none;
+}
+
+.wa-step__content {
+  min-width: 0;
+  padding-bottom: 18px;
+}
+
+.wa-step:last-child .wa-step__content {
+  padding-bottom: 0;
+}
+
+.wa-step__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 2px 0 9px;
+}
+
+.wa-src-item {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: start;
+  padding: 9px 12px;
+  cursor: pointer;
+}
+
+.wa-src-item + .wa-src-item {
+  border-top: 0.5px solid var(--mq-border);
+}
+
+.wa-src-item input {
+  margin-top: 4px;
+  accent-color: var(--mq-brand-600);
+}
+
+.wa-src-item__title {
+  color: var(--mq-text-primary);
+  font-size: var(--mq-font-13);
+}
+
+.wa-senior-gate {
+  display: grid;
+  grid-template-columns: 200px minmax(0, 1fr);
+  gap: 10px;
+  margin-bottom: 10px;
+  padding: 12px;
+}
+
+.wa-senior-gate__note {
+  grid-column: 1 / -1;
+}
+
+.wa-phrases {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.wa-draft-box {
+  padding: 16px 18px;
+  border: 1px solid var(--mq-border);
+  border-radius: 16px;
+  background: var(--mq-bg-surface);
+  font-size: 13.5px;
+  line-height: 1.9;
+}
+
+.wa-draft-box h4 {
+  margin: 0 0 8px;
+  font-size: var(--mq-font-14);
+  font-weight: 700;
+}
+
+.wa-draft-para {
+  margin: 0 0 8px;
+}
+
+.wa-draft-para:last-child {
+  margin-bottom: 0;
+}
+
+.wa-cite {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 19px;
+  height: 19px;
+  padding: 0 5px;
+  margin: 0 2px;
+  border: 0;
+  border-radius: var(--mq-radius-tag);
+  background: var(--mq-info-bg);
+  color: var(--mq-info-text);
+  font-size: 11px;
+  font-weight: 700;
+  vertical-align: 1px;
+  cursor: pointer;
+}
+
+.wa-cite:hover,
+.wa-cite.is-active {
+  background: var(--mq-brand-600);
+  color: var(--mq-bg-surface);
+}
+
+.wa-flag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--mq-warning-bg);
+  color: var(--mq-warning-text);
+  font-size: var(--mq-font-12);
+  font-weight: 600;
+}
+
+.wa-evi {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: start;
+  margin-top: 10px;
+  padding: 11px 14px;
+  border: 1px solid var(--mq-info-border);
+  border-radius: 14px;
+  background: var(--mq-info-bg);
+}
+
+.wa-qa-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: var(--mq-bg-muted);
+}
+
+.wa-plan-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+  padding: 9px 12px;
+}
+
+.wa-plan-row + .wa-plan-row {
+  border-top: 0.5px solid var(--mq-border);
+}
+
+/* ---------- 新动态 ---------- */
+.wa-dyn-row {
+  display: grid;
+  grid-template-columns: 126px minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: start;
+  padding: 11px 14px;
+}
+
+.wa-dyn-row + .wa-dyn-row {
+  border-top: 0.5px solid var(--mq-border);
+}
+
+.wa-dyn-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 3px;
+}
+
+/* ---------- 待办与工作清单双栏布局 ---------- */
+.wa-two {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 330px;
+  gap: var(--mq-space-4);
+  align-items: start;
+}
+
+.wa-todo-add {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.wa-todo-group {
+  margin-bottom: 16px;
+}
+
+.wa-todo-group__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 4px 8px;
+  color: var(--mq-text-secondary);
+  font-size: var(--mq-font-13);
+  font-weight: 600;
+}
+
+.wa-todo-row {
+  display: grid;
+  grid-template-columns: 22px 58px minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+  padding: 10px 14px;
+}
+
+.wa-todo-row + .wa-todo-row {
+  border-top: 0.5px solid var(--mq-border);
+}
+
+.wa-todo-row input[type='checkbox'] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--mq-brand-600);
+}
+
+.wa-todo-row.is-done .wa-todo-row__text {
+  color: var(--mq-text-disabled);
+  text-decoration: line-through;
+}
+
+.wa-todo-row__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.wa-todo-stats {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  padding: 12px 14px;
+  text-align: center;
+}
+
+.wa-todo-stats__num {
+  color: var(--mq-text-primary);
+  font-size: 22px;
+  font-weight: 700;
+}
+
+/* ---------- 工作清单纸面样式 ---------- */
+.wa-paper {
+  padding: 22px 26px;
+  border: 1px solid var(--mq-border);
+  border-radius: 18px;
+  background: var(--mq-bg-surface);
+  font-size: 13.5px;
+  line-height: 1.8;
+}
+
+.wa-paper__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wa-paper__head h3 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.wa-sbar-card {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 0.5px solid var(--mq-border);
+}
+
+.wa-sbar-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.wa-sbar-r {
+  width: 100%;
+  min-height: 54px;
+  margin-top: 4px;
+  padding: 7px 10px;
+  border: 1px solid var(--mq-border-strong);
+  border-radius: 10px;
+  background: var(--mq-bg-page);
+  color: var(--mq-text-primary);
+  font: inherit;
+  font-size: var(--mq-font-13);
+  line-height: 1.6;
+  resize: vertical;
+  outline: none;
+}
+
+.wa-sbar-r:focus {
+  border-color: var(--mq-brand-600);
+  background: var(--mq-bg-surface);
+}
+
+.wa-print-only {
+  display: none;
+}
+
+.wa-empty-box {
+  padding: 22px 16px;
+  text-align: center;
+  color: var(--mq-text-tertiary);
+  font-size: var(--mq-font-13);
+}
+
+.wa-toast {
+  position: fixed;
+  right: 24px;
+  bottom: 24px;
+  z-index: 80;
+  padding: 10px 16px;
+  border-radius: var(--mq-radius-tag);
+  background: var(--mq-text-primary);
+  color: var(--mq-bg-surface);
+  font-size: 12.5px;
+  box-shadow: var(--mq-shadow-md);
+}
+
+/* ---------- 专项文书快捷入口（兼容历史/已出院患者） ---------- */
+.wa-quick-tools {
+  display: flex;
+  flex-direction: column;
+  gap: var(--mq-space-3);
+}
+
+.wa-quick-tools__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 4px;
+}
+
+/* ---------- 响应式 ---------- */
+@media (max-width: 1180px) {
+  .wa-split,
+  .wa-two {
+    grid-template-columns: 1fr;
+  }
+
+  .wa-roster {
+    position: static;
+    max-height: none;
+  }
+}
+
+@media (max-width: 900px) {
+  .wa-kpis,
+  .wa-facts,
+  .wa-senior-gate {
+    grid-template-columns: 1fr;
+  }
+
+  .wa-dyn-row {
+    grid-template-columns: 1fr;
+  }
+
+  .wa-todo-row {
+    grid-template-columns: 22px minmax(0, 1fr);
+  }
+}
+
+/* ---------- 打印样式 ---------- */
+@media print {
+  .wa-no-print,
+  .wa-toast,
+  .mq-page-head,
+  .wa-banner {
+    display: none !important;
+  }
+
+  .wa-print-only {
+    display: block !important;
+    white-space: pre-wrap;
+    margin-top: 4px;
+  }
+
+  .wa-two {
+    display: block;
+  }
+
+  .mq-card {
+    border: 0;
+    box-shadow: none;
+    background: var(--mq-bg-surface);
+  }
+
+  .wa-paper {
+    padding: 0;
+    border: 0;
+  }
+}

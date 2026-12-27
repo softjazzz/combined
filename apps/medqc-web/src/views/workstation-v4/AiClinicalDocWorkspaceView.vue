@@ -4,11 +4,11 @@
     :class="isWorkspaceActive ? 'ai-doc-page--workspace' : 'ai-doc-page--hub'"
     data-testid="ai-clinical-doc-page"
   >
-    <!-- ==================== 状态一：独立工作台首页 ==================== -->
+    <!-- 状态一：AI 临床文书 · 管床助手 V1.1 主工作台 -->
     <template v-if="!isWorkspaceActive">
       <header class="mq-page-head">
         <div class="mq-page-head__copy">
-          <span class="mq-page-eyebrow">智能临床辅助</span>
+          <span class="mq-page-eyebrow">AI 临床文书 · 管床助手</span>
           <h1 class="mq-page-title">
             AI临床文书
           </h1>
@@ -17,125 +17,307 @@
           </p>
         </div>
         <div class="mq-page-head__actions">
-          <span class="ai-doc-head-pill">
-            <AiClinicalDocIcon
-              name="sparkles"
+          <div
+            class="mq-segmented"
+            role="tablist"
+            aria-label="管床助手一级视图"
+          >
+            <button
+              v-for="tab in TOP_TABS"
+              :key="tab.key"
+              type="button"
+              role="tab"
+              class="mq-segmented__item"
+              :class="{ 'is-active': activeTopTab === tab.key }"
+              :aria-selected="activeTopTab === tab.key"
+              :data-testid="`wa-top-tab-${tab.key}`"
+              @click="activeTopTab = tab.key"
+            >
+              {{ tab.label }}<span
+                v-if="tab.key === 'todo' && todoCounts.open_all > 0"
+                class="wa-num"
+                style="margin-left: 4px"
+                data-testid="wa-top-tab-todo-count"
+              >{{ todoCounts.open_all }}</span>
+            </button>
+          </div>
+          <button
+            type="button"
+            class="mq-btn mq-btn--primary wa-btn-sm"
+            data-testid="wa-open-worklists-cta"
+            @click="activeTopTab = 'worklists'"
+          >
+            <MqIcon
+              name="ai_brief"
               :size="15"
             />
-            临床辅助起草 · 须医师审阅
-          </span>
+            生成工作清单
+          </button>
         </div>
       </header>
 
-      <section
-        class="ai-doc-grid"
-        aria-label="AI临床文书功能入口"
-        data-testid="ai-doc-card-grid"
+      <div
+        class="wa-banner"
+        :class="bannerStatusClass"
+        role="status"
+        data-testid="wa-sync-banner"
       >
-        <article
-          v-for="tool in CLINICAL_DOC_TOOLS"
-          :key="tool.key"
-          class="mq-card ai-doc-card"
-          :class="`ai-doc-card--${tool.key}`"
-          :data-testid="`ai-doc-card-${tool.key}`"
+        <MqIcon
+          :name="rosterSignalStatus === 'unavailable' ? 'tech_error' : rosterSignalStatus === 'partial' ? 'pending' : 'history'"
+          :size="15"
+        />
+        <span class="wa-banner__msg">{{ syncBannerMessage }}</span>
+        <div
+          v-if="activeTopTab === 'roster'"
+          class="wa-banner__controls wa-no-print"
         >
-          <div class="ai-doc-card__top">
-            <span
-              class="ai-doc-card__icon-tile"
-              aria-hidden="true"
-            >
-              <AiClinicalDocIcon
-                :name="tool.icon"
-                :size="24"
-              />
-            </span>
-            <span class="ai-doc-card__badge">{{ tool.badge }}</span>
-          </div>
-
-          <div class="ai-doc-card__copy">
-            <h2 class="ai-doc-card__title">
-              {{ tool.title }}
-            </h2>
-            <p class="ai-doc-card__desc">
-              {{ tool.description }}
-            </p>
-          </div>
-
-          <ul class="mq-soft ai-doc-card__points">
-            <li
-              v-for="point in tool.points"
-              :key="point"
-              class="ai-doc-card__point"
-            >
-              <span
-                class="ai-doc-card__dot"
-                aria-hidden="true"
-              />
-              <span>{{ point }}</span>
-            </li>
-          </ul>
-
-          <div class="ai-doc-card__footer">
+          <div
+            class="mq-segmented mq-segmented--sm"
+            role="group"
+            aria-label="全局动态时间窗"
+          >
             <button
+              v-for="w in windowOptions"
+              :key="w.key"
               type="button"
-              class="mq-btn ai-doc-card__cta"
-              :data-testid="`ai-doc-start-${tool.key}`"
-              @click="openPickerForTool(tool.key)"
+              class="mq-segmented__item"
+              :class="{ 'is-active': globalWindow === w.key }"
+              :data-testid="w.testId"
+              @click="setGlobalWindow(w.key)"
             >
-              <span>{{ tool.ctaLabel }}</span>
-              <span
-                class="ai-doc-card__cta-arrow"
-                aria-hidden="true"
-              >
-                <ArrowRight :size="16" />
-              </span>
+              {{ w.label }}
             </button>
           </div>
-        </article>
-      </section>
+          <button
+            type="button"
+            class="mq-btn wa-btn-xs"
+            :disabled="markingViewed"
+            data-testid="wa-mark-all-viewed-btn"
+            @click="handleMarkAllViewed"
+          >
+            全部标为已看
+          </button>
+          <button
+            type="button"
+            class="mq-btn wa-btn-xs"
+            :disabled="rosterLoading"
+            data-testid="wa-roster-refresh-btn"
+            @click="loadRosterAndTodos()"
+          >
+            刷新
+          </button>
+        </div>
+      </div>
 
-      <!-- 在院患者速览区（桌面紧凑列表，零手工录入，直达查房/MDT/出院） -->
-      <AiClinicalDocInpatientOverview
-        :is-starred="cockpitSession.isStarred"
-        :ready="clinicalSourceReady"
-        @toggle-star="cockpitSession.toggleStar($event)"
-        @open-tool="handleOverviewOpenTool"
-        @records-loaded="handleInpatientRecordsLoaded"
+      <!-- 视图 1：管床速览 -->
+      <template v-if="activeTopTab === 'roster'">
+        <section
+          class="wa-kpis"
+          aria-label="在院动态分源指标"
+          data-testid="wa-kpi-strip"
+        >
+          <div
+            v-for="kpi in kpiCards"
+            :key="kpi.key"
+            class="mq-card wa-kpi"
+            :data-testid="kpi.testId"
+          >
+            <div class="wa-kpi__label">
+              <span class="wa-kpi__label-lead">
+                <MqIconTile
+                  :name="kpi.icon"
+                  :tone="kpi.tone"
+                  :size="28"
+                />
+                {{ kpi.label }}
+              </span>
+              <span
+                v-if="!kpi.loading && !kpi.available"
+                class="mq-status wa-status-plain"
+              >不可用</span>
+            </div>
+            <div
+              v-if="kpi.loading"
+              class="wa-kpi__value wa-kpi__value--na"
+            >
+              加载中
+            </div>
+            <div
+              v-else-if="kpi.available"
+              class="wa-kpi__value wa-num"
+              :class="kpi.alert ? 'wa-kpi__value--alert' : kpi.value === 0 ? 'wa-kpi__value--zero' : ''"
+            >
+              {{ kpi.value }}<small>{{ kpi.unit }}</small>
+            </div>
+            <div
+              v-else
+              class="wa-kpi__value wa-kpi__value--na"
+            >
+              暂不可用
+            </div>
+            <div class="wa-desc">
+              {{ kpi.loading ? '正在核对临床数据源…' : kpi.available ? kpi.hint : '来源缺表或查询超时，不显示假 0' }}
+            </div>
+          </div>
+        </section>
+
+        <section
+          class="wa-split"
+          aria-label="管床花名册与患者工作区"
+        >
+          <WardAssistantRosterPane
+            v-model:sort="rosterSort"
+            v-model:filter="rosterFilter"
+            v-model:search-query="rosterSearch"
+            v-bind="rosterPaneBindings"
+            @select="handleSelectRosterPatient"
+            @toggle-star="handleToggleRosterStar"
+            @retry="loadRoster()"
+          />
+          <WardAssistantPatientWorkspace
+            v-model:active-tab="activePatientTab"
+            v-bind="patientWorkspaceBindings"
+            @toggle-star="handleToggleRosterStar"
+            @save-memo="handleSavePersonalMemo"
+            @handoff-mdt="handleRosterHandoffToTool($event, 'mdt')"
+            @handoff-discharge="handleRosterHandoffToTool($event, 'discharge')"
+            @open-raw-docs="handleRosterOpenRawDocs"
+            @open-document="handleRosterOpenDocument"
+            @toggle-verify="cockpitSession.togglePlanVerified(selectedRosterCaseKey, $event)"
+            @send-to-mdt="handleRosterWardRoundSendToMdt"
+            @send-to-discharge="handleRosterWardRoundSendToDischarge"
+            @dismiss-mdt-followups="cockpitSession.clearWardRoundHandoff(selectedRosterCaseKey)"
+            @todos-added="loadRosterAndTodos()"
+            @notify="showToast"
+          />
+        </section>
+
+        <!-- 全量住院专项文书快捷入口（兼容已出院/历史住院检索与既有入口） -->
+        <section class="wa-quick-tools">
+          <div class="wa-quick-tools__head">
+            <h2 class="wa-sub-title">
+              全量住院文书专项起草
+            </h2>
+            <span class="wa-desc">如需为已出院或非当前在院病例起草 MDT、查房复盘或出院记录，可直接按住院记录检索</span>
+          </div>
+          <section
+            class="ai-doc-grid"
+            aria-label="AI临床文书功能入口"
+            data-testid="ai-doc-card-grid"
+          >
+            <article
+              v-for="tool in CLINICAL_DOC_TOOLS"
+              :key="tool.key"
+              class="mq-card ai-doc-card"
+              :class="`ai-doc-card--${tool.key}`"
+              :data-testid="`ai-doc-card-${tool.key}`"
+            >
+              <div class="ai-doc-card__top">
+                <span
+                  class="ai-doc-card__icon-tile"
+                  aria-hidden="true"
+                ><AiClinicalDocIcon
+                  :name="tool.icon"
+                  :size="24"
+                /></span>
+                <span class="ai-doc-card__badge">{{ tool.badge }}</span>
+              </div>
+              <div class="ai-doc-card__copy">
+                <h2 class="ai-doc-card__title">
+                  {{ tool.title }}
+                </h2>
+                <p class="ai-doc-card__desc">
+                  {{ tool.description }}
+                </p>
+              </div>
+              <ul class="mq-soft ai-doc-card__points">
+                <li
+                  v-for="point in tool.points"
+                  :key="point"
+                  class="ai-doc-card__point"
+                >
+                  <span
+                    class="ai-doc-card__dot"
+                    aria-hidden="true"
+                  /><span>{{ point }}</span>
+                </li>
+              </ul>
+              <div class="ai-doc-card__footer">
+                <button
+                  type="button"
+                  class="mq-btn ai-doc-card__cta"
+                  :data-testid="`ai-doc-start-${tool.key}`"
+                  @click="openPickerForTool(tool.key)"
+                >
+                  <span>{{ tool.ctaLabel }}</span>
+                  <span
+                    class="ai-doc-card__cta-arrow"
+                    aria-hidden="true"
+                  ><ArrowRight :size="16" /></span>
+                </button>
+              </div>
+            </article>
+          </section>
+        </section>
+
+        <section
+          class="mq-card ai-doc-compliance"
+          aria-label="草稿隔离与临床审阅说明"
+          data-testid="ai-doc-compliance-bar"
+        >
+          <div class="ai-doc-compliance__group">
+            <span
+              class="ai-doc-compliance__dot"
+              aria-hidden="true"
+            />
+            <div>
+              <strong class="ai-doc-compliance__title">按账号与住院记录严格隔离</strong>
+              <p class="ai-doc-compliance__text">
+                草稿、待办与个人工作态按当前登录账号、机构、临床数据源及患者住院三键隔离保存，切换临床数据源立即清空旧源缓存。
+              </p>
+            </div>
+          </div>
+          <div class="ai-doc-compliance__group">
+            <span
+              class="ai-doc-compliance__dot ai-doc-compliance__dot--safety"
+              aria-hidden="true"
+            />
+            <div>
+              <strong class="ai-doc-compliance__title">医师审阅确认边界</strong>
+              <p class="ai-doc-compliance__text">
+                AI 生成内容仅供临床参考，须由主管医师结合原始病历审阅确认，不自动写入正式病历。
+              </p>
+            </div>
+          </div>
+        </section>
+      </template>
+
+      <!-- 视图 2：我的待办 -->
+      <WardTodoBoardPane
+        v-else-if="activeTopTab === 'todo'"
+        v-bind="todoBoardBindings"
+        @refresh="loadTodos()"
+        @create-todo="handleCreateTodo"
+        @toggle-done="handleToggleTodoDone"
+        @defer-tomorrow="handleDeferTodo"
+        @delete-todo="handleDeleteTodo"
+        @jump-patient="handleJumpToPatient"
       />
 
-      <section
-        class="mq-card ai-doc-compliance"
-        aria-label="草稿隔离与临床审阅说明"
-        data-testid="ai-doc-compliance-bar"
-      >
-        <div class="ai-doc-compliance__group">
-          <span
-            class="ai-doc-compliance__dot"
-            aria-hidden="true"
-          />
-          <div>
-            <strong class="ai-doc-compliance__title">按账号与住院记录严格隔离</strong>
-            <p class="ai-doc-compliance__text">
-              草稿与历史版本按当前登录账号及患者住院三键隔离保存，选定具体住院记录后自动加载或恢复本人已有草稿与版本。
-            </p>
-          </div>
-        </div>
-        <div class="ai-doc-compliance__group">
-          <span
-            class="ai-doc-compliance__dot ai-doc-compliance__dot--safety"
-            aria-hidden="true"
-          />
-          <div>
-            <strong class="ai-doc-compliance__title">医师审阅确认边界</strong>
-            <p class="ai-doc-compliance__text">
-              AI 生成内容仅供临床参考，须由主管医师结合原始病历审阅确认，不自动写入正式病历。
-            </p>
-          </div>
-        </div>
-      </section>
+      <!-- 视图 3：三类工作清单 -->
+      <WardWorklistsPane
+        v-else
+        :patients="rosterPatients"
+        :window-kind="globalWindow"
+        :source-revision="sourceRevision"
+        @jump-patient="handleJumpToPatient"
+        @notify="showToast"
+        @todos-updated="loadRosterAndTodos()"
+        @patients-updated="loadRoster()"
+      />
     </template>
 
-    <!-- ==================== 状态二：已选定患者住院的独立作业台 ==================== -->
+    <!-- 状态二：已选定患者住院的专项文书作业台（MDT / 出院记录 / 独立查房） -->
     <template v-else>
       <header
         class="mq-card ai-doc-context-bar"
@@ -155,7 +337,6 @@
               class="ai-doc-rail-count"
             >{{ inpatientRailRecords.length }}</span>
           </button>
-
           <button
             type="button"
             class="mq-btn ai-doc-action-btn"
@@ -164,24 +345,24 @@
             data-testid="ai-doc-context-star"
             @click="cockpitSession.toggleStar(activeCaseKey)"
           >
-            {{ cockpitSession.isStarred(activeCaseKey) ? '★ 已关注' : '☆ 重点关注' }}
+            <Star
+              :size="14"
+              :fill="cockpitSession.isStarred(activeCaseKey) ? 'currentColor' : 'none'"
+            />
+            {{ cockpitSession.isStarred(activeCaseKey) ? '已关注' : '重点关注' }}
           </button>
-
           <button
             type="button"
             class="mq-btn ai-doc-action-btn"
             data-testid="ai-doc-back-hub"
             @click="returnToHub"
           >
-            <ArrowLeft :size="15" />
-            返回工作台
+            <ArrowLeft :size="15" />返回工作台
           </button>
-
           <span
             class="ai-doc-context-sep"
             aria-hidden="true"
           />
-
           <div
             class="ai-doc-patient-chip"
             data-testid="ai-doc-patient-summary"
@@ -189,39 +370,28 @@
             <span
               class="ai-doc-patient-chip__avatar"
               aria-hidden="true"
-            >
-              {{ patientAvatar }}
-            </span>
+            >{{ patientAvatar }}</span>
             <div class="ai-doc-patient-chip__meta">
               <strong
                 class="ai-doc-patient-chip__name"
                 data-testid="ai-doc-patient-name"
-              >
-                {{ patientDisplayName }}
-              </strong>
+              >{{ patientDisplayName }}</strong>
               <span
                 class="ai-doc-patient-chip__detail"
                 data-testid="ai-doc-patient-detail"
-              >
-                {{ patientSummaryLine }}
-              </span>
+              >{{ patientSummaryLine }}</span>
               <span
                 v-if="patientDatesLine"
                 class="ai-doc-patient-chip__dates"
-              >
-                {{ patientDatesLine }}
-              </span>
+              >{{ patientDatesLine }}</span>
               <span
                 v-if="patientStatusLabel"
                 class="mq-status"
                 :class="patientStatusClass"
-              >
-                {{ patientStatusLabel }}
-              </span>
+              >{{ patientStatusLabel }}</span>
             </div>
           </div>
         </div>
-
         <div class="ai-doc-context-bar__right">
           <div
             class="mq-segmented mq-segmented--sm"
@@ -242,25 +412,21 @@
               {{ tool.title }}
             </button>
           </div>
-
           <button
             type="button"
             class="mq-btn ai-doc-action-btn"
             data-testid="ai-doc-reselect-patient"
             @click="openPickerForTool(activeTool)"
           >
-            <UserRoundSearch :size="15" />
-            重新选择患者
+            <UserRoundSearch :size="15" />重新选择患者
           </button>
-
           <button
             type="button"
             class="mq-btn ai-doc-action-btn"
             data-testid="ai-doc-view-documents"
             @click="openDocumentDrawer()"
           >
-            <FileText :size="15" />
-            原始病历
+            <FileText :size="15" />原始病历
           </button>
         </div>
       </header>
@@ -279,7 +445,6 @@
         </span>
       </div>
 
-      <!-- 主体区域：左侧可折叠在院快切栏 + 右侧当前文书面板 -->
       <div
         class="ai-doc-workspace-body"
         :class="{ 'has-rail': railOpen }"
@@ -328,7 +493,10 @@
                 :aria-pressed="cockpitSession.isStarred(railRecordKey(rec))"
                 @click.stop="cockpitSession.toggleStar(railRecordKey(rec))"
               >
-                {{ cockpitSession.isStarred(railRecordKey(rec)) ? '★' : '☆' }}
+                <Star
+                  :size="13"
+                  :fill="cockpitSession.isStarred(railRecordKey(rec)) ? 'currentColor' : 'none'"
+                />
               </button>
               <button
                 type="button"
@@ -337,16 +505,13 @@
                 @click="handleRailSwitchPatient(rec)"
               >
                 <span class="ai-doc-inpatient-rail__name">{{ rec.name || '未命名' }}</span>
-                <span class="ai-doc-inpatient-rail__sub">
-                  {{ [rec.department, rec.visitId].filter(Boolean).join(' · ') }}
-                </span>
+                <span class="ai-doc-inpatient-rail__sub">{{ [rec.department, rec.visitId].filter(Boolean).join(' · ') }}</span>
               </button>
             </li>
           </ul>
         </aside>
 
         <div class="ai-doc-workspace-main">
-          <!-- 等待临床数据源初始化完成后再挂载生成子面板，防止 F5 刷新/深链接竞态触发 409 -->
           <section
             v-if="!clinicalSourceReady"
             class="ai-doc-stage ai-doc-stage--loading"
@@ -358,7 +523,6 @@
             </div>
           </section>
 
-          <!-- 出院记录生成面板（完整复用 DischargeRecordPanel） -->
           <section
             v-else-if="activeTool === 'discharge'"
             class="ai-doc-stage ai-doc-stage--discharge"
@@ -366,12 +530,7 @@
           >
             <DischargeRecordPanel
               :key="activeCaseKey"
-              :identity="activeIdentity"
-              :documents="patientDocuments"
-              :patient-meta="activePatientMeta"
-              :incoming-supplements="activeDischargeHandoff"
-              strict-authoritative-identity
-              auto-bootstrap
+              v-bind="dischargePanelBindings"
               @open-document="handleOpenDocument"
               @identity-state="handleDischargeIdentityState"
               @consume-incoming-supplements="cockpitSession.clearDischargeHandoff(activeCaseKey)"
@@ -379,7 +538,6 @@
             />
           </section>
 
-          <!-- 查房要点生成面板（完整复用 WardRoundPanel + 驾驶舱增强与接力） -->
           <section
             v-else-if="activeTool === 'ward-round'"
             class="ai-doc-stage ai-doc-stage--ward-round"
@@ -387,13 +545,7 @@
           >
             <WardRoundPanel
               :key="activeCaseKey"
-              :visit-id="activeIdentity.visit_id"
-              :institute-id="activeIdentity.institute_id"
-              :patient-id="activeIdentity.patient_id"
-              :verified-plan-ids="cockpitSession.getVerifiedPlanIds(activeCaseKey)"
-              :mdt-followup-items="activeWardRoundHandoff"
-              allow-verify
-              enable-handoff
+              v-bind="wardRoundPanelBindings"
               @open-document="handleOpenDocument"
               @toggle-verify="cockpitSession.togglePlanVerified(activeCaseKey, $event)"
               @send-to-mdt="handleWardRoundSendToMdt"
@@ -402,7 +554,6 @@
             />
           </section>
 
-          <!-- MDT 要点生成与内嵌审核面板（完整复用 MdtSetupModal + MdtMaterialView） -->
           <section
             v-else-if="activeTool === 'mdt'"
             class="ai-doc-stage ai-doc-stage--mdt"
@@ -419,7 +570,6 @@
               @carry-to-ward-round="handleMdtCarryToWardRound"
               @carry-to-discharge="handleMdtCarryToDischarge"
             />
-
             <div
               v-else
               class="mq-card mq-card--padded ai-doc-mdt-shell"
@@ -430,12 +580,10 @@
                   <span
                     class="ai-doc-mdt-shell__icon"
                     aria-hidden="true"
-                  >
-                    <AiClinicalDocIcon
-                      name="mdt"
-                      :size="22"
-                    />
-                  </span>
+                  ><AiClinicalDocIcon
+                    name="mdt"
+                    :size="22"
+                  /></span>
                   <div>
                     <h2 class="mq-card__title">
                       MDT 要点与多学科讨论材料
@@ -445,7 +593,6 @@
                     </p>
                   </div>
                 </div>
-
                 <div class="ai-doc-mdt-shell__actions">
                   <button
                     type="button"
@@ -467,17 +614,13 @@
                   </button>
                 </div>
               </div>
-
               <div class="mq-inset ai-doc-mdt-versions">
                 <div class="ai-doc-mdt-versions__head">
                   <h3 class="ai-doc-mdt-versions__title">
                     本次住院 MDT 材料版本
                   </h3>
-                  <span class="mq-status">
-                    共 {{ mdtVersions.length }} 个版本
-                  </span>
+                  <span class="mq-status">共 {{ mdtVersions.length }} 个版本</span>
                 </div>
-
                 <div
                   v-if="mdtVersionsLoading"
                   class="ai-doc-mdt-state mq-soft"
@@ -486,7 +629,6 @@
                 >
                   <span>正在读取本次住院的 MDT 材料版本…</span>
                 </div>
-
                 <div
                   v-else-if="mdtVersionsError"
                   class="ai-doc-mdt-state ai-doc-mdt-state--warning"
@@ -502,7 +644,6 @@
                     重试
                   </button>
                 </div>
-
                 <div
                   v-else-if="!mdtVersions.length"
                   class="ai-doc-mdt-state mq-soft"
@@ -518,7 +659,6 @@
                     立即开始
                   </button>
                 </div>
-
                 <div
                   v-else
                   class="ai-doc-mdt-versions__list"
@@ -536,14 +676,9 @@
                       <span
                         class="mq-status"
                         :class="mdtStatusClass(item.status)"
-                      >
-                        {{ formatMdtStatusLabel(item) }}
-                      </span>
-                      <span class="ai-doc-mdt-version-row__time">
-                        截至 {{ formatPaddedQcTaskDateTime(item.cutoff_time) }}
-                      </span>
+                      >{{ formatMdtStatusLabel(item) }}</span>
+                      <span class="ai-doc-mdt-version-row__time">截至 {{ formatPaddedQcTaskDateTime(item.cutoff_time) }}</span>
                     </div>
-
                     <button
                       v-if="item.review_enabled && ['draft', 'reviewed', 'archived'].includes(item.status)"
                       type="button"
@@ -565,7 +700,6 @@
                 </div>
               </div>
             </div>
-
             <MdtSetupModal
               v-if="mdtSetupOpen && activeCaseKey"
               :key="`${activeCaseKey}::${mdtModalInstance}`"
@@ -581,7 +715,6 @@
       </div>
     </template>
 
-    <!-- 患者与住院选择弹窗 -->
     <AiClinicalDocPatientPicker
       :open="pickerOpen"
       :target-tool-label="pickerToolMeta.title"
@@ -591,11 +724,10 @@
       @select="handlePatientSelected"
     />
 
-    <!-- 原始病历只读抽屉（响应三大生成组件 @open-document 事件） -->
     <a-drawer
       :open="docDrawerOpen"
       width="min(1280px, 96vw)"
-      :title="`原始病历 · ${patientDisplayName}（住院号 ${activeIdentity.visit_id || '—'}）`"
+      :title="`原始病历 · ${drawerPatientTitle}`"
       :body-style="{ display: 'flex', flexDirection: 'column', minHeight: 0, padding: '12px 16px' }"
       @close="docDrawerOpen = false"
     >
@@ -613,65 +745,70 @@
         <button
           type="button"
           class="mq-btn ai-doc-action-btn"
-          @click="loadDocumentsForActiveCase()"
+          @click="loadDocumentsForCase(drawerTargetIdentity)"
         >
           重试
         </button>
       </div>
       <QCRecordCompareWorkbench
-        v-else-if="isWorkspaceActive"
+        v-else-if="drawerTargetCaseKey"
         ref="docWorkbenchRef"
-        :key="activeCaseKey"
-        :provided-documents="patientDocuments"
-        :visit-id="activeIdentity.visit_id"
-        :institute-id="activeIdentity.institute_id"
-        :patient-id="activeIdentity.patient_id"
-        :admission-time="resolvedPatientMeta.admission || undefined"
-        :discharge-time="resolvedPatientMeta.discharge || undefined"
-        :issues="[]"
-        :feedback-available="false"
-        source-view="current"
-        document-only
-        hide-panorama-toggle
-        fill-available-height
+        :key="drawerTargetCaseKey"
+        v-bind="docWorkbenchBindings"
       />
     </a-drawer>
+
+    <div
+      v-if="toastMessage"
+      class="wa-toast wa-no-print"
+      role="status"
+      data-testid="wa-toast"
+    >
+      {{ toastMessage }}
+    </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Drawer as ADrawer } from 'ant-design-vue'
-import { ArrowLeft, ArrowRight, FileText, UserRoundSearch } from 'lucide-vue-next'
+import { ArrowLeft, ArrowRight, FileText, Star, UserRoundSearch } from 'lucide-vue-next'
 import { ensureClinicalSourceModeInitialized } from '@/api/clinicalSources'
+import MqIcon from '@/components/icons/MqIcon.vue'
+import MqIconTile from '@/components/icons/MqIconTile.vue'
 import HospitalLoading from '@/components/qc/HospitalLoading.vue'
 import { ApiService } from '@/services/apiService'
 import { loadCurrentMedicalRecord } from '@/services/current-medical-record'
 import type { AuthorizedPatientIdentity } from '@/services/discharge-records'
-import {
-  listMdtVersions,
-  MdtPrepareError,
-  type MdtDraft,
-  type MdtMode,
-  type MdtVersion,
-} from '@/services/mdt-material-service'
+import { listMdtVersions, MdtPrepareError, type MdtDraft, type MdtVersion } from '@/services/mdt-material-service'
 import type { PanoramaOpenDocumentPayload } from '@/services/patient-panorama-service'
 import {
-  clinicalSourceForRequest,
-  isClinicalSourceModeInitialized,
-  onClinicalSourceChange,
-} from '@/utils/clinical-source'
-import AiClinicalDocIcon, {
-  type ClinicalDocIconName,
-} from './components/ai-clinical-doc/AiClinicalDocIcon.vue'
-import AiClinicalDocInpatientOverview from './components/ai-clinical-doc/AiClinicalDocInpatientOverview.vue'
+  createWardTodos,
+  deleteWardTodo,
+  fetchWardRoster,
+  fetchWardTodos,
+  formatIsoShortDate,
+  formatMdtModeText as formatMdtModeLabel,
+  formatMdtStatusText as formatMdtStatusLabel,
+  markWardViewed,
+  mdtStatusBadgeClass as mdtStatusClass,
+  patchWardTodo,
+  updateWardPatientState,
+  useClinicalDocWorkspaceStore,
+  useWardAssistantHub,
+  WARD_CLINICAL_DOC_TOOLS as CLINICAL_DOC_TOOLS,
+  type WardCaseRef,
+  type WardRosterPatient,
+} from '@/services/ward-assistant-service'
+import { clinicalSourceForRequest, isClinicalSourceModeInitialized, onClinicalSourceChange } from '@/utils/clinical-source'
+import AiClinicalDocIcon from './components/ai-clinical-doc/AiClinicalDocIcon.vue'
 import AiClinicalDocPatientPicker from './components/ai-clinical-doc/AiClinicalDocPatientPicker.vue'
-import {
-  stableHandoffId,
-  useClinicalCockpitSession,
-  type DischargeHandoffSupplement,
-} from './components/ai-clinical-doc/useClinicalCockpitSession'
+import WardAssistantPatientWorkspace from './components/ai-clinical-doc/WardAssistantPatientWorkspace.vue'
+import WardAssistantRosterPane from './components/ai-clinical-doc/WardAssistantRosterPane.vue'
+import WardTodoBoardPane from './components/ai-clinical-doc/WardTodoBoardPane.vue'
+import WardWorklistsPane from './components/ai-clinical-doc/WardWorklistsPane.vue'
+import { stableHandoffId, useClinicalCockpitSession, type DischargeHandoffSupplement } from './components/ai-clinical-doc/useClinicalCockpitSession'
 import type { PanelIdentityStatePayload } from './components/DischargeRecordPanel.vue'
 import type { MdtRegeneration } from './components/useMdtReviewWindow'
 import type { EditableMedicalRecordDocument } from './customer-sample-validation/types'
@@ -681,72 +818,15 @@ import { buildCaseRecordKey } from './utils/caseRecordKey'
 import { formatPaddedQcTaskDateTime } from './utils/qcTaskTime'
 import { WORKSTATION_LIST_PAGE_SIZE } from './utils/workstationListPagination'
 
-const DischargeRecordPanel = defineAsyncComponent(
-  () => import('./components/DischargeRecordPanel.vue'),
-)
+const DischargeRecordPanel = defineAsyncComponent(() => import('./components/DischargeRecordPanel.vue'))
 const WardRoundPanel = defineAsyncComponent(() => import('./components/WardRoundPanel.vue'))
 const MdtSetupModal = defineAsyncComponent(() => import('./components/MdtSetupModal.vue'))
 const MdtMaterialView = defineAsyncComponent(() => import('./MdtMaterialView.vue'))
-const QCRecordCompareWorkbench = defineAsyncComponent(
-  () => import('./semantic-rules/components/QCRecordCompareWorkbench.vue'),
-)
+const QCRecordCompareWorkbench = defineAsyncComponent(() => import('./semantic-rules/components/QCRecordCompareWorkbench.vue'))
 
 export type ClinicalDocToolKey = 'mdt' | 'ward-round' | 'discharge'
 
-interface ClinicalDocToolMeta {
-  key: ClinicalDocToolKey
-  icon: ClinicalDocIconName
-  title: string
-  badge: string
-  description: string
-  ctaLabel: string
-  points: readonly string[]
-}
-
-const CLINICAL_DOC_TOOLS: readonly ClinicalDocToolMeta[] = [
-  {
-    key: 'mdt',
-    icon: 'mdt',
-    title: 'MDT要点',
-    badge: '多学科协作',
-    description: '基于患者病历自动汇总多学科讨论背景、诊疗经过、关键检验检查与待讨论议题。',
-    ctaLabel: '生成MDT要点',
-    points: [
-      '支持在院实时、出院回放与出院后复盘取材范围',
-      '关联原始病历依据，支持逐句审核、修改与多格式导出',
-      '严格校验科室准入权限与患者住院三键隔离',
-    ],
-  },
-  {
-    key: 'ward-round',
-    icon: 'ward-round',
-    title: '查房要点',
-    badge: '床旁查房',
-    description: '提炼窗口期内病情变化、危急值提示、上次查房交代及床旁待核实问题，辅助高效查房。',
-    ctaLabel: '生成查房要点',
-    points: [
-      '支持自上次查房及近 24 / 48 / 72 小时时间窗切换',
-      '同步展示检验趋势、临床问题与原始病历引用定位',
-      '提供管床医生 / 上级查房双视角与脱敏摘要复制',
-    ],
-  },
-  {
-    key: 'discharge',
-    icon: 'discharge',
-    title: '出院记录',
-    badge: '出院文书',
-    description: '结合入院记录、病程记录、检验趋势与出院处方，智能起草规范化出院记录草稿。',
-    ctaLabel: '生成出院记录',
-    points: [
-      '自动装配诊断与带药信息，支持分段修订与差异对照',
-      '内置草稿暂存与版本恢复机制，切换患者自动隔离',
-      '集成出院草稿自检与原文依据定位，审核后导出',
-    ],
-  },
-] as const
-
 const WORKSTATION_LIST_URL = '/api/medical-records/workstation'
-
 const route = useRoute()
 const router = useRouter()
 
@@ -756,304 +836,214 @@ function queryString(key: string): string {
   if (Array.isArray(raw) && typeof raw[0] === 'string') return raw[0].trim()
   return ''
 }
-
 function parseToolKey(raw: string): ClinicalDocToolKey | null {
-  if (raw === 'mdt' || raw === 'ward-round' || raw === 'discharge') return raw
-  return null
+  return raw === 'mdt' || raw === 'ward-round' || raw === 'discharge' ? raw : null
 }
 
 const activeTool = computed<ClinicalDocToolKey>(() => parseToolKey(queryString('tool')) ?? 'discharge')
 const hasExplicitTool = computed(() => parseToolKey(queryString('tool')) !== null)
-
 const activeIdentity = computed(() => ({
   institute_id: queryString('institute_id'),
   patient_id: queryString('patient_id'),
   visit_id: queryString('visit_id'),
 }))
-
-const activeCaseKey = computed(
-  () =>
-    buildCaseRecordKey(
-      activeIdentity.value.institute_id,
-      activeIdentity.value.patient_id,
-      activeIdentity.value.visit_id,
-    ) || '',
-)
-
+const activeCaseKey = computed(() => buildCaseRecordKey(activeIdentity.value.institute_id, activeIdentity.value.patient_id, activeIdentity.value.visit_id) || '')
 const isWorkspaceActive = computed(() => Boolean(hasExplicitTool.value && activeCaseKey.value))
 
-// 临床数据源初始化门禁：F5 刷新或深链接进入时先等待临床源模式就绪，避免首屏子面板发出未就绪请求触发 409
 const clinicalSourceReady = ref(isClinicalSourceModeInitialized())
 let isUnmounted = false
 if (!clinicalSourceReady.value) {
   void ensureClinicalSourceModeInitialized().finally(() => {
-    if (!isUnmounted) {
-      clinicalSourceReady.value = true
-    }
+    if (!isUnmounted) clinicalSourceReady.value = true
   })
 }
 
-// 患者选择弹窗与会话态管床驾驶舱状态
+const toastMessage = ref('')
+let toastTimer: ReturnType<typeof setTimeout> | null = null
+function showToast(message: string) {
+  toastMessage.value = message
+  if (toastTimer) clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => { toastMessage.value = '' }, 2600)
+}
+function caseKeyOfPatient(p: WardCaseRef): string {
+  return buildCaseRecordKey(p.institute_id, p.patient_id, p.visit_id) || `${p.institute_id}||${p.patient_id}||${p.visit_id}`
+}
+
+const hub = useWardAssistantHub({
+  clinicalSourceReady,
+  isWorkspaceActive,
+  caseKeyOf: caseKeyOfPatient,
+  onToast: showToast,
+  api: { fetchWardRoster, fetchWardTodos, markWardViewed, updateWardPatientState, createWardTodos, patchWardTodo, deleteWardTodo },
+})
+const {
+  activeTopTab, activePatientTab, globalWindow, rosterSort, rosterFilter, rosterSearch,
+  sourceRevision, rosterLoading, rosterError, rosterPatients, selectedRosterCaseKey, markingViewed,
+  rosterMeta, todosLoading, todosError, todoSubmitting, todoItems, todoCounts,
+  selectedRosterPatient, selectedPatientTodoTexts, lastViewedShort, kpiCards, bannerStatusClass,
+  syncBannerMessage, loadRoster, loadTodos, loadRosterAndTodos, setGlobalWindow,
+  handleMarkAllViewed, handleSelectRosterPatient, handleToggleRosterStar, handleSavePersonalMemo,
+  handleCreateTodo, handleToggleTodoDone, handleDeferTodo, handleDeleteTodo, handleJumpToPatient,
+} = hub
+
+const TOP_TABS = [{ key: 'roster', label: '管床速览' }, { key: 'todo', label: '我的待办' }, { key: 'worklists', label: '工作清单' }] as const
+const windowOptions = computed(() => [
+  { key: 'since_last' as const, testId: 'wa-window-since-last', label: `自上次查看${lastViewedShort.value ? ` (${lastViewedShort.value})` : ''}` },
+  { key: '24h' as const, testId: 'wa-window-24h', label: '近 24h' },
+  { key: '48h' as const, testId: 'wa-window-48h', label: '近 48h' },
+])
+
+const rosterSignalStatus = computed(() => rosterMeta.signalStatus)
+const rosterPaneBindings = computed(() => ({ patients: rosterPatients.value, selectedCaseKey: selectedRosterCaseKey.value, loading: rosterLoading.value, error: rosterError.value, signalStatus: rosterMeta.signalStatus, metricAvailability: rosterMeta.metricAvailability, truncated: rosterMeta.truncated, totalAuthorized: rosterMeta.totalAuthorized, cap: rosterMeta.cap }))
+const patientWorkspaceBindings = computed(() => ({ patient: selectedRosterPatient.value, windowKind: globalWindow.value, signalStatus: rosterMeta.signalStatus, metricAvailability: rosterMeta.metricAvailability, verifiedPlanIds: cockpitSession.getVerifiedPlanIds(selectedRosterCaseKey.value), mdtFollowupItems: cockpitSession.getWardRoundHandoff(selectedRosterCaseKey.value), existingTodoTexts: selectedPatientTodoTexts.value, sourceRevision: sourceRevision.value }))
+const todoBoardBindings = computed(() => ({ todos: todoItems.value, counts: todoCounts.value, patients: rosterPatients.value, loading: todosLoading.value, error: todosError.value, submitting: todoSubmitting.value }))
+const dischargePanelBindings = computed(() => ({ identity: activeIdentity.value, documents: patientDocuments.value, patientMeta: activePatientMeta.value, incomingSupplements: cockpitSession.getDischargeHandoff(activeCaseKey.value), strictAuthoritativeIdentity: true, autoBootstrap: true }))
+const wardRoundPanelBindings = computed(() => ({ visitId: activeIdentity.value.visit_id, instituteId: activeIdentity.value.institute_id, patientId: activeIdentity.value.patient_id, verifiedPlanIds: cockpitSession.getVerifiedPlanIds(activeCaseKey.value), mdtFollowupItems: cockpitSession.getWardRoundHandoff(activeCaseKey.value), allowVerify: true, enableHandoff: true }))
+const docWorkbenchBindings = computed(() => ({ providedDocuments: patientDocuments.value, visitId: drawerTargetIdentity.value.visit_id, instituteId: drawerTargetIdentity.value.institute_id, patientId: drawerTargetIdentity.value.patient_id, admissionTime: resolvedPatientMeta.value.admission || undefined, dischargeTime: resolvedPatientMeta.value.discharge || undefined, issues: [], feedbackAvailable: false, sourceView: 'current' as const, documentOnly: true, hidePanoramaToggle: true, fillAvailableHeight: true }))
+
+function clearAllSourceCaches() {
+  hub.clearCaches()
+  clearDocumentsCache()
+  inpatientRailRecords.value = []
+}
+
+function handleRosterHandoffToTool(patient: WardRosterPatient, tool: 'mdt' | 'discharge') {
+  selectedRecordCache.value = {
+    caseKey: caseKeyOfPatient(patient),
+    record: { id: patient.visit_id, visitId: patient.visit_id, patientId: patient.patient_id, instituteId: patient.institute_id, name: patient.name, sex: patient.sex, age: Number(patient.age) || 0, department: patient.department, admissionDate: patient.admission_date || '', dischargeDate: '', hospitalizationStatus: 'inpatient', diagnosis: patient.diagnosis } as PatientRecord,
+  }
+  void router.push({ path: '/workstation-v5/ai-clinical-doc', query: { tool, institute_id: patient.institute_id, patient_id: patient.patient_id, visit_id: patient.visit_id } })
+}
+function handleRosterWardRoundSendToMdt(points: string[]) {
+  const p = selectedRosterPatient.value
+  if (!p || !points.length) return
+  cockpitSession.stageMdtPoints(caseKeyOfPatient(p), points)
+  forceOpenMdtSetupOnEntry.value = true
+  handleRosterHandoffToTool(p, 'mdt')
+}
+function handleRosterWardRoundSendToDischarge(items: DischargeHandoffSupplement[]) {
+  const p = selectedRosterPatient.value
+  if (!p || !items.length) return
+  cockpitSession.stageDischargeSupplements(caseKeyOfPatient(p), items)
+  handleRosterHandoffToTool(p, 'discharge')
+}
+
+// 既有专项作业台逻辑（完全保留兼容）
 const cockpitSession = useClinicalCockpitSession()
 const pickerOpen = ref(false)
 const pickerTargetTool = ref<ClinicalDocToolKey>('mdt')
-const railOpen = ref(false)
-const railLoading = ref(false)
-const inpatientRailRecords = shallowRef<PatientRecord[]>([])
-let railController: AbortController | null = null
-const pendingMdtDiscussionPoints = ref<string[]>([])
-const forceOpenMdtSetupOnEntry = ref(false)
-const activeDischargeHandoff = computed(() => cockpitSession.getDischargeHandoff(activeCaseKey.value))
-const activeWardRoundHandoff = computed(() => cockpitSession.getWardRoundHandoff(activeCaseKey.value))
 
 function railRecordKey(rec: PatientRecord): string {
   return buildCaseRecordKey(rec.instituteId, rec.patientId, rec.visitId) || ''
 }
 
-const sortedRailRecords = computed(() =>
-  [...inpatientRailRecords.value].sort(
-    (a, b) =>
-      Number(cockpitSession.isStarred(railRecordKey(b))) -
-      Number(cockpitSession.isStarred(railRecordKey(a))),
-  ),
-)
+const ws = useClinicalDocWorkspaceStore<
+  PatientRecord,
+  EditableMedicalRecordDocument,
+  AuthorizedPatientIdentity,
+  MdtVersion,
+  MdtRegeneration
+>({
+  activeIdentity,
+  activeCaseKey,
+  activeTool,
+  isWorkspaceActive,
+  selectedRosterPatient,
+  caseKeyOf: caseKeyOfPatient,
+  recordKeyOf: railRecordKey,
+  normalizeRecord,
+  isStarred: (key) => cockpitSession.isStarred(key),
+  ensureClinicalSourceReady: ensureClinicalSourceModeInitialized,
+  clinicalSourceForUrl: (url) => clinicalSourceForRequest(url),
+  fetchWorkstationRaw: (url, params, cfg) => ApiService.getRaw(url, params, cfg),
+  loadCurrentRecord: (visitId, ids, includeDocs) => loadCurrentMedicalRecord(visitId, ids, includeDocs) as never,
+  listMdtVersions,
+  isMdtPrepareError: (err): err is Error => err instanceof MdtPrepareError,
+  clearCaseHandoffs: (key) => cockpitSession.clearCaseHandoffs(key),
+  workstationListUrl: WORKSTATION_LIST_URL,
+  workstationPageSize: WORKSTATION_LIST_PAGE_SIZE,
+})
 
-function handleInpatientRecordsLoaded(list: PatientRecord[]) {
-  inpatientRailRecords.value = list
-}
-
-async function ensureRailRecordsLoaded(force = false) {
-  if (!force && (inpatientRailRecords.value.length || railLoading.value)) return
-  railController?.abort()
-  const localController = new AbortController()
-  railController = localController
-  railLoading.value = true
-  try {
-    await ensureClinicalSourceModeInitialized()
-    if (localController.signal.aborted) return
-    const params: Record<string, unknown> = {
-      page: 1,
-      page_size: 20,
-      hospital_status: 'inpatient',
-      qc_summary_mode: 'deferred',
-    }
-    const sourceId = clinicalSourceForRequest(WORKSTATION_LIST_URL)
-    if (sourceId) params.source_id = sourceId
-    const response = await ApiService.getRaw(WORKSTATION_LIST_URL, params, {
-      signal: localController.signal,
-      skipErrorToast: true,
-    })
-    if (localController.signal.aborted) return
-    const rawOuter = response?.data
-    const payload = (
-      rawOuter && typeof rawOuter === 'object' && 'data' in rawOuter
-        ? (rawOuter as { data: unknown }).data
-        : rawOuter
-    ) as Record<string, unknown> | null
-    const rawList = Array.isArray(payload?.records)
-      ? payload.records
-      : Array.isArray(payload?.items)
-        ? payload.items
-        : []
-    inpatientRailRecords.value = rawList
-      .map((item) => normalizeRecord(item))
-      .filter((rec) => Boolean(railRecordKey(rec)))
-  } catch {
-    // 静默降级，不影响当前主面板
-  } finally {
-    if (railController === localController) {
-      railLoading.value = false
-    }
-  }
-}
+const {
+  railOpen, railLoading, inpatientRailRecords, sortedRailRecords, pendingMdtDiscussionPoints,
+  forceOpenMdtSetupOnEntry, selectedRecordCache, authorizedIdentityCache, patientDocuments,
+  docsLoading, docsError, docDrawerOpen, drawerOverrideIdentity, drawerOverrideName,
+  docWorkbenchRef, drawerTargetIdentity, drawerTargetCaseKey, mdtSetupOpen, mdtModalInstance,
+  mdtRegeneration, activeMdtMaterialId, mdtVersions, mdtVersionsLoading, mdtVersionsError,
+  mdtAutoOpenedForCase, ensureRailRecordsLoaded, hydratePatientHeaderIfNeeded, loadDocumentsForCase,
+  openDocumentDrawer, clearDocumentsCache, loadMdtVersions, openMdtSetup, handleMdtSetupOpenChange, handleOpenMdtReview,
+  resetPatientScopedState,
+} = ws
 
 const stopWorkspaceSourceListener = onClinicalSourceChange(() => {
-  inpatientRailRecords.value = []
-  if (railOpen.value) {
-    void ensureRailRecordsLoaded(true)
+  clearAllSourceCaches()
+  if (isWorkspaceActive.value) {
+    if (railOpen.value) void ensureRailRecordsLoaded(true)
+  } else {
+    loadRosterAndTodos()
   }
 })
 
-function handleOverviewOpenTool(payload: { tool: ClinicalDocToolKey; record: PatientRecord }) {
-  pickerTargetTool.value = payload.tool
-  handlePatientSelected(payload.record)
-}
-
-function handleRailSwitchPatient(record: PatientRecord) {
-  pickerTargetTool.value = activeTool.value
-  handlePatientSelected(record)
-}
-
+function handleRailSwitchPatient(record: PatientRecord) { pickerTargetTool.value = activeTool.value; handlePatientSelected(record) }
 function handleWardRoundSendToMdt(points: string[]) {
   if (!activeCaseKey.value || !points.length) return
   cockpitSession.stageMdtPoints(activeCaseKey.value, points)
   pendingMdtDiscussionPoints.value = cockpitSession.consumeMdtPoints(activeCaseKey.value)
-  if (activeTool.value === 'mdt') {
-    openMdtSetup()
-    return
-  }
+  if (activeTool.value === 'mdt') { openMdtSetup(); return }
   forceOpenMdtSetupOnEntry.value = true
   switchActiveTool('mdt')
 }
-
 function handleWardRoundSendToDischarge(items: DischargeHandoffSupplement[]) {
   if (!activeCaseKey.value || !items.length) return
   cockpitSession.stageDischargeSupplements(activeCaseKey.value, items)
   switchActiveTool('discharge')
 }
-
 function handleMdtCarryToWardRound(points: string[]) {
   if (!activeCaseKey.value || !points.length) return
-  cockpitSession.stageWardRoundFollowups(
-    activeCaseKey.value,
-    points.map((text) => ({
-      id: stableHandoffId('mdt-wr', text),
-      text,
-      sourceLabel: 'MDT 讨论方案',
-    })),
-  )
+  cockpitSession.stageWardRoundFollowups(activeCaseKey.value, points.map((text) => ({ id: stableHandoffId('mdt-wr', text), text, sourceLabel: 'MDT 讨论方案' })))
   switchActiveTool('ward-round')
 }
-
 function handleMdtCarryToDischarge(points: string[]) {
   if (!activeCaseKey.value || !points.length) return
-  cockpitSession.stageDischargeSupplements(
-    activeCaseKey.value,
-    points.map((text) => ({
-      id: stableHandoffId('mdt-disch', text),
-      text,
-      category: 'pending_intent',
-      sourceLabel: 'MDT 讨论方案',
-    })),
-  )
+  cockpitSession.stageDischargeSupplements(activeCaseKey.value, points.map((text) => ({ id: stableHandoffId('mdt-disch', text), text, category: 'pending_intent', sourceLabel: 'MDT 讨论方案' })))
   switchActiveTool('discharge')
 }
+watch(railOpen, (open) => { if (open) void ensureRailRecordsLoaded() })
 
-watch(railOpen, (open) => {
-  if (open) void ensureRailRecordsLoaded()
-})
-const pickerToolMeta = computed(
-  () => CLINICAL_DOC_TOOLS.find((t) => t.key === pickerTargetTool.value) ?? CLINICAL_DOC_TOOLS[0],
-)
-
-// 当前病例内存元信息（严格按 caseKey 校验归属，防止跨患者串用）
-const selectedRecordCache = shallowRef<{ caseKey: string; record: PatientRecord } | null>(null)
-const authorizedIdentityCache = shallowRef<{
-  caseKey: string
-  identity: AuthorizedPatientIdentity
-} | null>(null)
-
-// 原始病历文书（供出院记录与原文取证抽屉使用）
-const patientDocuments = shallowRef<EditableMedicalRecordDocument[]>([])
-const docsLoading = ref(false)
-const docsError = ref('')
-const docDrawerOpen = ref(false)
-const pendingDocument = ref<PanoramaOpenDocumentPayload | null>(null)
-const docWorkbenchRef = ref<{
-  focusDocumentById?: (documentId: string, documentType?: string) => Promise<boolean>
-} | null>(null)
-
-// MDT 状态（全部在切患者时强制重置）
-const mdtSetupOpen = ref(false)
-const mdtModalInstance = ref(0)
-const mdtRegeneration = shallowRef<MdtRegeneration | undefined>(undefined)
-const activeMdtMaterialId = ref('')
-const mdtVersions = shallowRef<MdtVersion[]>([])
-const mdtVersionsLoading = ref(false)
-const mdtVersionsError = ref('')
-const mdtAutoOpenedForCase = ref('')
-
-let docsRequestSeq = 0
-let hydrateRequestSeq = 0
-let mdtVersionsRequestSeq = 0
-
-const activeRecord = computed<PatientRecord | null>(() => {
-  if (!activeCaseKey.value) return null
-  return selectedRecordCache.value?.caseKey === activeCaseKey.value
-    ? selectedRecordCache.value.record
-    : null
-})
-
-const activeAuthorizedIdentity = computed<AuthorizedPatientIdentity | null>(() => {
-  if (!activeCaseKey.value) return null
-  return authorizedIdentityCache.value?.caseKey === activeCaseKey.value
-    ? authorizedIdentityCache.value.identity
-    : null
-})
-
+const pickerToolMeta = computed(() => CLINICAL_DOC_TOOLS.find((t) => t.key === pickerTargetTool.value) ?? CLINICAL_DOC_TOOLS[0])
+const activeRecord = computed<PatientRecord | null>(() => (activeCaseKey.value && selectedRecordCache.value?.caseKey === activeCaseKey.value ? selectedRecordCache.value.record : null))
+const activeAuthorizedIdentity = computed<AuthorizedPatientIdentity | null>(() => (activeCaseKey.value && authorizedIdentityCache.value?.caseKey === activeCaseKey.value ? authorizedIdentityCache.value.identity : null))
 const resolvedPatientMeta = computed(() => {
   const auth = activeAuthorizedIdentity.value
   const rec = activeRecord.value
   const rawAge = auth?.age || (rec?.age ? String(rec.age) : '')
-  const ageText = rawAge && /^\d+(?:\.\d+)?$/.test(rawAge) ? `${rawAge}岁` : rawAge
   return {
     name: auth?.name || rec?.name || '',
     sex: auth?.sex || rec?.sex || '',
-    age: ageText,
+    age: rawAge && /^\d+(?:\.\d+)?$/.test(rawAge) ? `${rawAge}岁` : rawAge,
     department: auth?.department || rec?.department || '',
     admission: auth?.admission || rec?.admissionDate || '',
     discharge: auth?.discharge || rec?.dischargeDate || '',
-    hospitalizationStatus:
-      auth?.hospitalization_status ||
-      rec?.hospitalizationStatus ||
-      (auth?.discharge || rec?.dischargeDate ? 'discharged' : ''),
+    hospitalizationStatus: auth?.hospitalization_status || rec?.hospitalizationStatus || (auth?.discharge || rec?.dischargeDate ? 'discharged' : ''),
   }
 })
-
 const activePatientMeta = computed(() => {
-  const meta = resolvedPatientMeta.value
-  return {
-    name: meta.name || undefined,
-    sex: meta.sex || undefined,
-    age: meta.age || undefined,
-    visitId: activeIdentity.value.visit_id || undefined,
-    department: meta.department || undefined,
-    admission: meta.admission || undefined,
-    discharge: meta.discharge || undefined,
-  }
+  const m = resolvedPatientMeta.value
+  return { name: m.name || undefined, sex: m.sex || undefined, age: m.age || undefined, visitId: activeIdentity.value.visit_id || undefined, department: m.department || undefined, admission: m.admission || undefined, discharge: m.discharge || undefined }
 })
-
 const patientDisplayName = computed(() => resolvedPatientMeta.value.name || '当前住院患者')
 const patientAvatar = computed(() => (resolvedPatientMeta.value.name || '患').slice(0, 1))
-
-const patientSummaryLine = computed(() => {
-  const meta = resolvedPatientMeta.value
-  const visitText = activeIdentity.value.visit_id ? `住院号 ${activeIdentity.value.visit_id}` : ''
-  return [meta.sex, meta.age, meta.department, visitText].filter(Boolean).join(' · ')
-})
-
-function formatShortDate(raw?: string): string {
-  if (!raw) return ''
-  const match = raw.trim().match(/^(\d{4}-\d{2}-\d{2})/)
-  return match ? match[1] : raw.trim()
-}
-
+const patientSummaryLine = computed(() => [resolvedPatientMeta.value.sex, resolvedPatientMeta.value.age, resolvedPatientMeta.value.department, activeIdentity.value.visit_id ? `住院号 ${activeIdentity.value.visit_id}` : ''].filter(Boolean).join(' · '))
 const patientDatesLine = computed(() => {
-  const admit = formatShortDate(resolvedPatientMeta.value.admission)
-  const disch = formatShortDate(resolvedPatientMeta.value.discharge)
-  if (admit && disch) return `入 ${admit} · 出 ${disch}`
-  if (admit) return `入院 ${admit}`
-  return ''
+  const a = formatIsoShortDate(resolvedPatientMeta.value.admission)
+  const d = formatIsoShortDate(resolvedPatientMeta.value.discharge)
+  return a && d ? `入 ${a} · 出 ${d}` : a ? `入院 ${a}` : ''
 })
+const patientStatusLabel = computed(() => (resolvedPatientMeta.value.hospitalizationStatus === 'inpatient' ? '在院' : resolvedPatientMeta.value.hospitalizationStatus === 'discharged' ? '已出院' : ''))
+const patientStatusClass = computed(() => (resolvedPatientMeta.value.hospitalizationStatus === 'inpatient' ? 'mq-status--info' : 'mq-status--success'))
+const drawerPatientTitle = computed(() => `${isWorkspaceActive.value ? patientDisplayName.value : drawerOverrideName.value || selectedRosterPatient.value?.name || '当前住院患者'}（住院号 ${drawerTargetIdentity.value.visit_id || '—'}）`)
 
-const patientStatusLabel = computed(() => {
-  const status = resolvedPatientMeta.value.hospitalizationStatus
-  if (status === 'inpatient') return '在院'
-  if (status === 'discharged') return '已出院'
-  return ''
-})
-
-const patientStatusClass = computed(() =>
-  resolvedPatientMeta.value.hospitalizationStatus === 'inpatient'
-    ? 'mq-status--info'
-    : 'mq-status--success',
-)
-
-function openPickerForTool(tool: ClinicalDocToolKey) {
-  pickerTargetTool.value = tool
-  pickerOpen.value = true
-}
-
+function openPickerForTool(tool: ClinicalDocToolKey) { pickerTargetTool.value = tool; pickerOpen.value = true }
 function returnToHub() {
   pickerOpen.value = false
   docDrawerOpen.value = false
@@ -1062,315 +1052,55 @@ function returnToHub() {
   mdtRegeneration.value = undefined
   void router.push({ path: '/workstation-v5/ai-clinical-doc' })
 }
-
 function switchActiveTool(tool: ClinicalDocToolKey) {
   if (!activeCaseKey.value || tool === activeTool.value) return
   mdtSetupOpen.value = false
   activeMdtMaterialId.value = ''
   mdtRegeneration.value = undefined
-  void router.push({
-    path: '/workstation-v5/ai-clinical-doc',
-    query: {
-      tool,
-      institute_id: activeIdentity.value.institute_id,
-      patient_id: activeIdentity.value.patient_id,
-      visit_id: activeIdentity.value.visit_id,
-    },
-  })
+  void router.push({ path: '/workstation-v5/ai-clinical-doc', query: { tool, ...activeIdentity.value } })
 }
-
 function handlePatientSelected(record: PatientRecord) {
   const nextCaseKey = buildCaseRecordKey(record.instituteId, record.patientId, record.visitId)
   if (!nextCaseKey) return
   const targetTool = pickerTargetTool.value
   pickerOpen.value = false
-
-  // 缓存新选中的患者记录（按 caseKey 严格绑定）
   selectedRecordCache.value = { caseKey: nextCaseKey, record }
-  // 若切换到同一患者且目标为 MDT，重新打开配置弹窗以便继续作业
-  if (nextCaseKey === activeCaseKey.value && targetTool === 'mdt' && activeTool.value === 'mdt') {
-    openMdtSetup()
-    return
-  }
-
-  void router.push({
-    path: '/workstation-v5/ai-clinical-doc',
-    query: {
-      tool: targetTool,
-      institute_id: record.instituteId?.trim() || '',
-      patient_id: record.patientId?.trim() || '',
-      visit_id: record.visitId?.trim() || '',
-    },
-  })
+  if (nextCaseKey === activeCaseKey.value && targetTool === 'mdt' && activeTool.value === 'mdt') { openMdtSetup(); return }
+  void router.push({ path: '/workstation-v5/ai-clinical-doc', query: { tool: targetTool, institute_id: record.instituteId?.trim() || '', patient_id: record.patientId?.trim() || '', visit_id: record.visitId?.trim() || '' } })
 }
-
 function handleDischargeIdentityState(payload: PanelIdentityStatePayload) {
-  if (payload.caseKey !== activeCaseKey.value) return
-  if (payload.status === 'ready' && payload.identity) {
-    const matchesCurrent =
-      payload.identity.institute_id === activeIdentity.value.institute_id &&
-      payload.identity.patient_id === activeIdentity.value.patient_id &&
-      payload.identity.visit_id === activeIdentity.value.visit_id
-    if (matchesCurrent) {
-      authorizedIdentityCache.value = {
-        caseKey: activeCaseKey.value,
-        identity: payload.identity,
-      }
-    }
+  if (payload.caseKey === activeCaseKey.value && payload.status === 'ready' && payload.identity && payload.identity.institute_id === activeIdentity.value.institute_id && payload.identity.patient_id === activeIdentity.value.patient_id && payload.identity.visit_id === activeIdentity.value.visit_id) {
+    authorizedIdentityCache.value = { caseKey: activeCaseKey.value, identity: payload.identity }
   }
 }
-
-async function hydratePatientHeaderIfNeeded(caseKey: string) {
-  if (!caseKey) return
-  if (selectedRecordCache.value?.caseKey === caseKey) return
-  const seq = ++hydrateRequestSeq
-  const targetIdentity = { ...activeIdentity.value }
-  try {
-    await ensureClinicalSourceModeInitialized()
-    if (seq !== hydrateRequestSeq || activeCaseKey.value !== caseKey) return
-    const params: Record<string, unknown> = {
-      keyword: targetIdentity.visit_id,
-      page: 1,
-      page_size: WORKSTATION_LIST_PAGE_SIZE,
-      qc_summary_mode: 'deferred',
-    }
-    const sourceId = clinicalSourceForRequest(WORKSTATION_LIST_URL)
-    if (sourceId) params.source_id = sourceId
-
-    const response = await ApiService.getRaw(WORKSTATION_LIST_URL, params, {
-      skipErrorToast: true,
-    })
-    if (seq !== hydrateRequestSeq || activeCaseKey.value !== caseKey) return
-    const rawData =
-      response.data && typeof response.data === 'object' && 'data' in response.data
-        ? (response.data as { data: unknown }).data
-        : response.data
-    const payload = (rawData && typeof rawData === 'object' ? rawData : {}) as Record<
-      string,
-      unknown
-    >
-    const rawList = Array.isArray(payload.records)
-      ? payload.records
-      : Array.isArray(payload.items)
-        ? payload.items
-        : []
-    const matched = rawList
-      .map((entry) => normalizeRecord(entry))
-      .find(
-        (rec) => buildCaseRecordKey(rec.instituteId, rec.patientId, rec.visitId) === caseKey,
-      )
-    if (matched) {
-      selectedRecordCache.value = { caseKey, record: matched }
-    }
-  } catch {
-    // 页头补全失败不阻断底层生成面板
-  }
+function handleOpenDocument(payload: PanoramaOpenDocumentPayload) { void openDocumentDrawer(payload) }
+function handleRosterOpenRawDocs(patient: WardRosterPatient) {
+  drawerOverrideIdentity.value = { institute_id: patient.institute_id, patient_id: patient.patient_id, visit_id: patient.visit_id }
+  drawerOverrideName.value = patient.name
+  patientDocuments.value = []
+  void openDocumentDrawer()
 }
-
-async function loadDocumentsForActiveCase() {
-  const caseKey = activeCaseKey.value
-  if (!caseKey) return
-  const seq = ++docsRequestSeq
-  const req = { ...activeIdentity.value }
-  docsLoading.value = true
-  docsError.value = ''
-  try {
-    const result = await loadCurrentMedicalRecord(
-      req.visit_id,
-      { instituteId: req.institute_id, patientId: req.patient_id },
-      true,
-    )
-    if (seq !== docsRequestSeq || activeCaseKey.value !== caseKey) return
-    if (result.success && result.data) {
-      const returned = result.data as unknown as Record<string, unknown>
-      const retInst = typeof returned.institute_id === 'string' ? returned.institute_id.trim() : ''
-      const retPat = typeof returned.patient_id === 'string' ? returned.patient_id.trim() : ''
-      const retVisit = typeof returned.visit_id === 'string' ? returned.visit_id.trim() : ''
-      if (
-        (retInst && retInst !== req.institute_id) ||
-        (retPat && retPat !== req.patient_id) ||
-        (retVisit && retVisit !== req.visit_id)
-      ) {
-        patientDocuments.value = []
-        docsError.value = '返回文书所属患者住院标识与当前选择不一致，已停止展示。'
-        return
-      }
-      patientDocuments.value = Array.isArray(result.data.documents) ? result.data.documents : []
-      if (pendingDocument.value && docDrawerOpen.value) {
-        await nextTick()
-        const target = pendingDocument.value
-        pendingDocument.value = null
-        await docWorkbenchRef.value?.focusDocumentById?.(target.documentId, target.documentType)
-      }
-    } else {
-      patientDocuments.value = []
-      docsError.value = result.message || '读取病历文书失败，请重试。'
-    }
-  } catch {
-    if (seq !== docsRequestSeq || activeCaseKey.value !== caseKey) return
-    patientDocuments.value = []
-    docsError.value = '读取病历文书失败，请重试。'
-  } finally {
-    if (seq === docsRequestSeq) {
-      docsLoading.value = false
-    }
-  }
-}
-
-async function openDocumentDrawer(payload?: PanoramaOpenDocumentPayload) {
-  if (!activeCaseKey.value) return
-  if (payload) pendingDocument.value = payload
-  docDrawerOpen.value = true
-  if (!patientDocuments.value.length && !docsLoading.value) {
-    await loadDocumentsForActiveCase()
-  }
-  if (payload) {
-    await nextTick()
-    if (!docsLoading.value && docWorkbenchRef.value?.focusDocumentById) {
-      const focused = await docWorkbenchRef.value.focusDocumentById(
-        payload.documentId,
-        payload.documentType,
-      )
-      if (focused) pendingDocument.value = null
-    }
-  }
-}
-
-function handleOpenDocument(payload: PanoramaOpenDocumentPayload) {
+function handleRosterOpenDocument(payload: PanoramaOpenDocumentPayload) {
+  const p = selectedRosterPatient.value
+  if (!p) return
+  drawerOverrideIdentity.value = { institute_id: p.institute_id, patient_id: p.patient_id, visit_id: p.visit_id }
+  drawerOverrideName.value = p.name
+  patientDocuments.value = []
   void openDocumentDrawer(payload)
 }
+function handleMdtReviewBack() { activeMdtMaterialId.value = ''; void loadMdtVersions() }
+function handleMdtRegenerate(draft: MdtDraft, hintId: string) { openMdtSetup({ materialId: draft.material_id, revision: draft.revision, hintId }) }
 
-// ---------- MDT 流程控制 ----------
-const MDT_MODE_LABELS: Record<MdtMode, string> = {
-  live: '在院实时',
-  replay: '出院回放',
-  post_discharge: '出院后复盘',
-}
-
-function formatMdtModeLabel(mode: MdtMode): string {
-  return MDT_MODE_LABELS[mode] || mode
-}
-
-function formatMdtStatusLabel(item: MdtVersion): string {
-  if (item.status === 'generating') return '生成中'
-  if (item.status === 'failed') return '生成失败'
-  if (item.status === 'reviewed') return '已审核'
-  if (item.status === 'archived') return '已归档'
-  return item.pending_director ? '待主任复签' : '草稿 · 待审核'
-}
-
-function mdtStatusClass(status: MdtVersion['status']): string {
-  if (status === 'reviewed') return 'mq-status--success'
-  if (status === 'failed') return 'mq-status--danger'
-  if (status === 'draft' || status === 'generating') return 'mq-status--info'
-  return ''
-}
-
-async function loadMdtVersions() {
-  const caseKey = activeCaseKey.value
-  if (!caseKey) return
-  const seq = ++mdtVersionsRequestSeq
-  const caseRef = { ...activeIdentity.value }
-  mdtVersionsLoading.value = true
-  mdtVersionsError.value = ''
-  try {
-    await ensureClinicalSourceModeInitialized()
-    if (seq !== mdtVersionsRequestSeq || activeCaseKey.value !== caseKey) return
-    const result = await listMdtVersions(caseRef)
-    if (seq !== mdtVersionsRequestSeq || activeCaseKey.value !== caseKey) return
-    mdtVersions.value = Array.isArray(result.materials) ? result.materials : []
-  } catch (error) {
-    if (seq !== mdtVersionsRequestSeq || activeCaseKey.value !== caseKey) return
-    mdtVersions.value = []
-    mdtVersionsError.value =
-      error instanceof MdtPrepareError
-        ? error.message
-        : '暂无法读取本次住院的 MDT 版本记录，请稍后重试。'
-  } finally {
-    if (seq === mdtVersionsRequestSeq) {
-      mdtVersionsLoading.value = false
-    }
-  }
-}
-
-function openMdtSetup(regeneration?: MdtRegeneration) {
-  if (!activeCaseKey.value) return
-  mdtRegeneration.value = regeneration
-  activeMdtMaterialId.value = ''
-  mdtModalInstance.value += 1
-  mdtSetupOpen.value = true
-}
-
-function handleMdtSetupOpenChange(nextOpen: boolean) {
-  mdtSetupOpen.value = nextOpen
-  if (!nextOpen) {
-    mdtRegeneration.value = undefined
-    pendingMdtDiscussionPoints.value = []
-    if (activeTool.value === 'mdt' && activeCaseKey.value) {
-      void loadMdtVersions()
-    }
-  }
-}
-
-function handleOpenMdtReview(materialId: string) {
-  if (!materialId || !activeCaseKey.value) return
-  mdtSetupOpen.value = false
-  mdtRegeneration.value = undefined
-  activeMdtMaterialId.value = materialId
-}
-
-function handleMdtReviewBack() {
-  activeMdtMaterialId.value = ''
-  void loadMdtVersions()
-}
-
-function handleMdtRegenerate(draft: MdtDraft, hintId: string) {
-  openMdtSetup({
-    materialId: draft.material_id,
-    revision: draft.revision,
-    hintId,
-  })
-}
-
-function resetPatientScopedState(nextCaseKey: string) {
-  docsRequestSeq += 1
-  hydrateRequestSeq += 1
-  mdtVersionsRequestSeq += 1
-
-  patientDocuments.value = []
-  docsLoading.value = false
-  docsError.value = ''
-  docDrawerOpen.value = false
-  pendingDocument.value = null
-
-  if (selectedRecordCache.value?.caseKey !== nextCaseKey) {
-    selectedRecordCache.value = null
-  }
-  if (authorizedIdentityCache.value?.caseKey !== nextCaseKey) {
-    authorizedIdentityCache.value = null
-  }
-
-  mdtSetupOpen.value = false
-  mdtRegeneration.value = undefined
-  activeMdtMaterialId.value = ''
-  mdtVersions.value = []
-  mdtVersionsLoading.value = false
-  mdtVersionsError.value = ''
-  mdtAutoOpenedForCase.value = ''
-  pendingMdtDiscussionPoints.value = []
-  cockpitSession.clearCaseHandoffs(nextCaseKey)
-}
-
-// 严格监听患者住院三键变化：任意切换立即清空旧患者全部正文、生成结果、MDT状态与在途请求
 watch(
   activeCaseKey,
   (nextCaseKey) => {
     resetPatientScopedState(nextCaseKey)
     if (!nextCaseKey || !hasExplicitTool.value || !clinicalSourceReady.value) return
     void hydratePatientHeaderIfNeeded(nextCaseKey)
-    if (activeTool.value === 'discharge') {
-      void loadDocumentsForActiveCase()
-    } else if (activeTool.value === 'mdt') {
+    if (activeTool.value === 'discharge') void loadDocumentsForCase(activeIdentity.value)
+    else if (activeTool.value === 'mdt') {
+      const staged = cockpitSession.consumeMdtPoints(nextCaseKey)
+      if (staged.length) pendingMdtDiscussionPoints.value = staged
       void loadMdtVersions()
       mdtAutoOpenedForCase.value = nextCaseKey
       openMdtSetup()
@@ -1379,33 +1109,36 @@ watch(
   { immediate: true },
 )
 
-// 临床数据源在 F5 刷新或深链接场景下异步就绪后，补齐当前病例的页头、文书与 MDT 初始化
-watch(clinicalSourceReady, (ready) => {
-  if (!ready || !activeCaseKey.value || !hasExplicitTool.value) return
-  void hydratePatientHeaderIfNeeded(activeCaseKey.value)
-  if (activeTool.value === 'discharge') {
-    void loadDocumentsForActiveCase()
-  } else if (activeTool.value === 'mdt') {
-    void loadMdtVersions()
-    if (mdtAutoOpenedForCase.value !== activeCaseKey.value && !activeMdtMaterialId.value) {
-      mdtAutoOpenedForCase.value = activeCaseKey.value
-      openMdtSetup()
+watch(
+  clinicalSourceReady,
+  (ready) => {
+    if (!ready) return
+    if (!isWorkspaceActive.value) { loadRosterAndTodos(); return }
+    if (activeCaseKey.value) {
+      void hydratePatientHeaderIfNeeded(activeCaseKey.value)
+      if (activeTool.value === 'discharge') void loadDocumentsForCase(activeIdentity.value)
+      else if (activeTool.value === 'mdt') {
+        void loadMdtVersions()
+        if (mdtAutoOpenedForCase.value !== activeCaseKey.value && !activeMdtMaterialId.value) { mdtAutoOpenedForCase.value = activeCaseKey.value; openMdtSetup() }
+      }
     }
-  }
-})
+  },
+)
 
-// 同一患者内切换文书类型时按需加载对应数据
+watch(
+  isWorkspaceActive,
+  (workspaceActive) => {
+    if (!workspaceActive && clinicalSourceReady.value) loadRosterAndTodos()
+  },
+  { immediate: true },
+)
+
 watch(activeTool, (nextTool) => {
   if (!activeCaseKey.value || !hasExplicitTool.value || !clinicalSourceReady.value) return
-  if (nextTool === 'discharge' && !patientDocuments.value.length && !docsLoading.value) {
-    void loadDocumentsForActiveCase()
-  }
+  if (nextTool === 'discharge' && !patientDocuments.value.length && !docsLoading.value) void loadDocumentsForCase(activeIdentity.value)
   if (nextTool === 'mdt') {
     void loadMdtVersions()
-    if (
-      forceOpenMdtSetupOnEntry.value ||
-      (mdtAutoOpenedForCase.value !== activeCaseKey.value && !activeMdtMaterialId.value)
-    ) {
+    if (forceOpenMdtSetupOnEntry.value || (mdtAutoOpenedForCase.value !== activeCaseKey.value && !activeMdtMaterialId.value)) {
       forceOpenMdtSetupOnEntry.value = false
       mdtAutoOpenedForCase.value = activeCaseKey.value
       openMdtSetup()
@@ -1422,11 +1155,11 @@ watch(activeTool, (nextTool) => {
 onBeforeUnmount(() => {
   isUnmounted = true
   stopWorkspaceSourceListener()
-  railController?.abort()
-  docsRequestSeq += 1
-  hydrateRequestSeq += 1
-  mdtVersionsRequestSeq += 1
+  ws.dispose()
+  hub.dispose()
+  if (toastTimer) clearTimeout(toastTimer)
 })
 </script>
 
 <style scoped src="./styles/ai-clinical-doc.css"></style>
+<style scoped src="./styles/ward-assistant.css"></style>

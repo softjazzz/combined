@@ -1,0 +1,860 @@
+<template>
+  <section
+    class="wa-two"
+    aria-label="三类临床工作清单"
+    data-testid="wa-worklists-pane"
+  >
+    <div
+      class="mq-card"
+      style="padding: 20px; display: flex; flex-direction: column; gap: 14px"
+    >
+      <div class="wa-note-toolbar wa-no-print">
+        <div
+          class="mq-segmented"
+          role="tablist"
+          aria-label="工作清单类型"
+        >
+          <button
+            type="button"
+            role="tab"
+            class="mq-segmented__item"
+            :class="{ 'is-active': activeList === 'morning' }"
+            :aria-selected="activeList === 'morning'"
+            data-testid="wa-worklist-tab-morning"
+            @click="activeList = 'morning'"
+          >
+            早查房清单
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="mq-segmented__item"
+            :class="{ 'is-active': activeList === 'sbar' }"
+            :aria-selected="activeList === 'sbar'"
+            data-testid="wa-worklist-tab-sbar"
+            @click="activeList = 'sbar'"
+          >
+            值班交班清单 (SBAR)
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="mq-segmented__item"
+            :class="{ 'is-active': activeList === 'tomorrow' }"
+            :aria-selected="activeList === 'tomorrow'"
+            data-testid="wa-worklist-tab-tomorrow"
+            @click="activeList = 'tomorrow'"
+          >
+            明日工作清单
+          </button>
+        </div>
+
+        <div style="display: flex; gap: 8px">
+          <button
+            type="button"
+            class="mq-btn wa-btn-sm"
+            :disabled="copyDisabled"
+            data-testid="wa-worklist-copy-btn"
+            @click="copyCurrentPlainText"
+          >
+            <MqIcon
+              name="copy"
+              :size="14"
+            />
+            复制
+          </button>
+          <button
+            type="button"
+            class="mq-btn wa-btn-sm"
+            :disabled="copyDisabled"
+            data-testid="wa-worklist-print-btn"
+            @click="printCurrentList"
+          >
+            <Printer :size="14" />
+            打印
+          </button>
+        </div>
+      </div>
+
+      <div
+        v-if="loading"
+        class="wa-empty-box"
+        role="status"
+        data-testid="wa-worklist-loading"
+      >
+        正在汇总生成工作清单（0 模型调用）…
+      </div>
+
+      <div
+        v-else-if="error"
+        class="wa-banner wa-banner--danger"
+        role="alert"
+        data-testid="wa-worklist-error"
+      >
+        <span class="wa-banner__msg">{{ error }}</span>
+        <button
+          type="button"
+          class="mq-btn wa-btn-xs"
+          @click="loadActiveWorklist()"
+        >
+          重试
+        </button>
+      </div>
+
+      <!-- 1. 早查房清单 -->
+      <template v-else-if="activeList === 'morning' && morningData">
+        <div
+          v-if="morningData.blocked || morningData.signal_status === 'unavailable'"
+          class="wa-banner wa-banner--danger"
+          role="alert"
+          data-testid="wa-morning-blocked-banner"
+        >
+          <MqIcon
+            name="tech_error"
+            :size="16"
+          />
+          <span>{{ morningData.blocked_reason || '临床数据查询失败，为防误判“无异常”，已阻断生成空白早查房清单。' }}</span>
+        </div>
+        <div
+          v-else-if="morningData.signal_status === 'partial'"
+          class="wa-banner wa-banner--warning"
+          role="status"
+          data-testid="wa-morning-partial-banner"
+        >
+          <MqIcon
+            name="pending"
+            :size="16"
+          />
+          <span>部分来源不可用（{{ morningData.unavailable_sources.join('、') || '部分临床表' }}），已诚实标明缺失项。</span>
+        </div>
+
+        <div
+          class="wa-paper"
+          data-testid="wa-morning-paper"
+        >
+          <template v-if="morningData.blocked || morningData.signal_status === 'unavailable'">
+            <div class="wa-paper__head">
+              <h3>早查房清单 · 数据暂不可用</h3>
+            </div>
+            <p
+              class="wa-desc"
+              style="margin-top: 8px"
+            >
+              临床数据查询失败。为防止查房时误认为“全部无异常”，当前阻断输出空白动态表，请待数据源恢复后刷新重试。
+            </p>
+          </template>
+          <template v-else>
+            <div class="wa-paper__head">
+              <h3>{{ morningData.title || `早查房清单（${morningData.rows.length} 人）` }}</h3>
+              <span class="wa-desc wa-num">{{ formatWardDateTime(morningData.generated_at) }}</span>
+            </div>
+
+            <table
+              v-if="morningData.rows.length"
+              class="mq-table"
+              style="margin-top: 12px"
+            >
+              <thead>
+                <tr>
+                  <th style="width: 72px">
+                    床号
+                  </th>
+                  <th style="width: 110px">
+                    患者
+                  </th>
+                  <th>今日重点与个人备忘</th>
+                  <th style="width: 84px">
+                    待办
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr
+                  v-for="row in morningData.rows"
+                  :key="`${row.institute_id}||${row.patient_id}||${row.visit_id}`"
+                >
+                  <td class="mq-mono">
+                    {{ row.bed_no?.trim() || '未同步' }}
+                  </td>
+                  <td>
+                    <button
+                      type="button"
+                      class="mq-btn wa-btn-ghost wa-btn-xs"
+                      style="padding: 0; height: auto"
+                      @click="jumpPatient(row)"
+                    >
+                      {{ row.name }}
+                    </button>
+                    <div class="wa-desc wa-num">
+                      {{ row.admission_days !== null ? `D${row.admission_days}` : '在院' }}
+                      <template v-if="morningData.metric_availability.post_op && row.post_op_days !== null">
+                        · 术后D{{ row.post_op_days }}
+                      </template>
+                    </div>
+                  </td>
+                  <td>
+                    <div
+                      v-for="(line, lIdx) in row.focus_lines"
+                      :key="lIdx"
+                    >
+                      <span
+                        v-if="lIdx === 0 && row.has_critical"
+                        class="wa-dot wa-dot--danger"
+                        style="margin-right: 6px"
+                      />
+                      {{ line }}
+                    </div>
+                    <div
+                      v-if="row.personal_memo"
+                      class="wa-desc"
+                    >
+                      备忘：{{ row.personal_memo }}
+                    </div>
+                  </td>
+                  <td class="wa-num">
+                    {{ row.open_todo_count ? `${row.open_todo_count} 项` : '—' }}
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+            <div
+              v-else
+              class="wa-empty-box"
+            >
+              当前筛选条件下暂无符合条件的在院患者。
+            </div>
+          </template>
+        </div>
+      </template>
+
+      <!-- 2. 值班交班清单 (SBAR) -->
+      <template v-else-if="activeList === 'sbar' && sbarData">
+        <div
+          v-if="sbarData.signal_status !== 'ok'"
+          class="wa-banner"
+          :class="sbarData.signal_status === 'unavailable' ? 'wa-banner--danger' : 'wa-banner--warning'"
+        >
+          <MqIcon
+            name="pending"
+            :size="16"
+          />
+          <span>
+            {{
+              sbarData.signal_status === 'unavailable'
+                ? '临床来源暂不可用，SBAR 现状栏已诚实标明暂不可用。'
+                : `部分来源暂不可用（${sbarData.unavailable_sources.join('、')}），请结合床旁情况交班。`
+            }}
+          </span>
+        </div>
+
+        <div
+          class="wa-paper"
+          data-testid="wa-sbar-paper"
+        >
+          <div class="wa-paper__head">
+            <h3>{{ sbarData.title || '值班交班清单（SBAR）' }}</h3>
+            <span class="wa-desc wa-num">已选 {{ sbarItems.length }} 人 · {{ formatWardDateTime(sbarData.generated_at) }}</span>
+          </div>
+
+          <div
+            v-if="!sbarItems.length"
+            class="wa-empty-box"
+          >
+            请在右侧勾选需要纳入今日值班交班的患者。
+          </div>
+
+          <div
+            v-for="(item, idx) in sbarItems"
+            :key="caseKeyOf(item)"
+            class="wa-sbar-card"
+            :data-testid="`wa-sbar-card-${item.visit_id}`"
+          >
+            <div class="wa-sbar-card__head">
+              <div>
+                <strong>{{ idx + 1 }}. {{ item.bed_no?.trim() ? `${item.bed_no.trim()}床 ` : '未同步 ' }}{{ item.name }}</strong>
+                <span
+                  class="wa-desc"
+                  style="margin-left: 8px"
+                >{{ item.diagnosis }}</span>
+              </div>
+              <div
+                style="display: flex; gap: 4px"
+                class="wa-no-print"
+              >
+                <button
+                  type="button"
+                  class="mq-btn wa-btn-xs"
+                  :disabled="idx === 0 || savingOrder"
+                  :data-testid="`wa-sbar-up-${item.visit_id}`"
+                  @click="moveSbarItem(idx, -1)"
+                >
+                  <ArrowUp :size="13" />
+                </button>
+                <button
+                  type="button"
+                  class="mq-btn wa-btn-xs"
+                  :disabled="idx === sbarItems.length - 1 || savingOrder"
+                  :data-testid="`wa-sbar-down-${item.visit_id}`"
+                  @click="moveSbarItem(idx, 1)"
+                >
+                  <ArrowDown :size="13" />
+                </button>
+              </div>
+            </div>
+
+            <div><strong>S 现状</strong> {{ item.situation }}</div>
+            <div><strong>B 背景</strong> {{ item.background }}</div>
+            <div><strong>A 评估</strong> {{ item.assessment }}</div>
+            <div style="margin-top: 4px">
+              <strong>R 交班关注与建议（医生手写，失焦或回车保存）</strong>
+              <textarea
+                v-model="sbarNotes[caseKeyOf(item)]"
+                rows="2"
+                class="wa-sbar-r wa-no-print"
+                maxlength="2000"
+                placeholder="填写夜班需重点盯防的复查、病情变化或处置预案…"
+                :data-testid="`wa-sbar-r-${item.visit_id}`"
+                @blur="saveSbarNote(item)"
+                @keydown.ctrl.enter.prevent="saveSbarNote(item)"
+              />
+              <div class="wa-print-only">
+                {{ sbarNotes[caseKeyOf(item)] || '（待值班/管床医生填写）' }}
+              </div>
+            </div>
+          </div>
+        </div>
+      </template>
+
+      <!-- 3. 明日工作清单 -->
+      <template v-else-if="activeList === 'tomorrow' && tomorrowData">
+        <div
+          class="wa-paper"
+          data-testid="wa-tomorrow-paper"
+        >
+          <div class="wa-paper__head">
+            <h3>{{ tomorrowData.title || '明日工作清单' }}</h3>
+            <span class="wa-desc wa-num">{{ tomorrowData.target_date }} · {{ tomorrowData.total_count }} 项</span>
+          </div>
+
+          <div
+            v-if="!tomorrowData.groups.length"
+            class="wa-empty-box"
+          >
+            当前分类下暂无明日工作事项。
+          </div>
+
+          <div
+            v-for="group in tomorrowData.groups"
+            :key="group.category"
+            style="margin-top: 14px"
+          >
+            <div style="font-weight: 700; margin-bottom: 4px">
+              {{ group.category_label || WARD_TODO_CATEGORY_LABELS[group.category] }}
+            </div>
+            <div
+              v-for="todo in group.items"
+              :key="todo.todo_id"
+              style="display: flex; align-items: center; gap: 8px; padding: 3px 0"
+            >
+              <input
+                type="checkbox"
+                :checked="todo.status === 'done'"
+                style="accent-color: var(--mq-brand-600)"
+                @change="toggleTomorrowTodo(todo)"
+              >
+              <span class="mq-mono">{{ todo.bed_no?.trim() || '—' }}</span>
+              <button
+                type="button"
+                class="mq-btn wa-btn-ghost wa-btn-xs"
+                style="padding: 0; height: auto"
+                @click="jumpPatient(todo)"
+              >
+                {{ todo.patient_name || todo.visit_id }}
+              </button>
+              <span>{{ todo.content }}</span>
+            </div>
+          </div>
+        </div>
+      </template>
+    </div>
+
+    <!-- 右侧清单设置与筛选栏 -->
+    <aside
+      class="mq-card wa-no-print"
+      style="padding: 20px; display: flex; flex-direction: column; gap: 12px"
+      aria-label="工作清单配置"
+    >
+      <template v-if="activeList === 'morning'">
+        <h3 class="wa-sub-title">
+          早查房清单设置
+        </h3>
+        <span class="wa-desc">排序方式</span>
+        <div class="mq-segmented mq-segmented--sm">
+          <button
+            type="button"
+            class="mq-segmented__item"
+            :class="{ 'is-active': morningSort === 'priority' }"
+            @click="morningSort = 'priority'"
+          >
+            重要程度
+          </button>
+          <button
+            type="button"
+            class="mq-segmented__item"
+            :class="{ 'is-active': morningSort === 'bed' }"
+            @click="morningSort = 'bed'"
+          >
+            床号
+          </button>
+          <button
+            type="button"
+            class="mq-segmented__item"
+            :class="{ 'is-active': morningSort === 'visit' }"
+            @click="morningSort = 'visit'"
+          >
+            住院号
+          </button>
+        </div>
+
+        <label style="display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer">
+          <input
+            v-model="morningStarredOnly"
+            type="checkbox"
+            style="accent-color: var(--mq-brand-600)"
+            data-testid="wa-morning-starred-only"
+          >
+          仅看重点星标患者
+        </label>
+
+        <div
+          class="mq-soft"
+          style="padding: 12px 14px; font-size: 12.5px; color: var(--mq-text-secondary); line-height: 1.75"
+        >
+          服务端 SQL 下推聚合覆盖授权范围内全量在院患者（突破 20 例限制），0 模型调用，秒级出单。
+        </div>
+      </template>
+
+      <template v-else-if="activeList === 'sbar'">
+        <h3 class="wa-sub-title">
+          选择交班患者（可调序）
+        </h3>
+        <div class="mq-inset">
+          <label
+            v-for="p in patients"
+            :key="caseKeyOf(p)"
+            class="wa-src-item"
+            :data-testid="`wa-sbar-pick-${p.visit_id}`"
+          >
+            <input
+              type="checkbox"
+              :checked="isSbarPicked(p)"
+              :disabled="savingOrder"
+              @change="toggleSbarPick(p)"
+            >
+            <div>
+              <div class="wa-src-item__title">
+                {{ p.bed_no?.trim() ? `${p.bed_no.trim()}床 ` : '未同步 ' }}{{ p.name }}
+              </div>
+              <div class="wa-desc">{{ p.diagnosis || p.department }}</div>
+            </div>
+            <span />
+          </label>
+        </div>
+        <div class="wa-desc">
+          可在左侧纸面中直接编辑每床的「R 交班关注与建议」或点 ↑ ↓ 调整交班汇报顺序。
+        </div>
+      </template>
+
+      <template v-else>
+        <h3 class="wa-sub-title">
+          按事项分类筛选
+        </h3>
+        <div style="display: flex; flex-wrap: wrap; gap: 6px">
+          <button
+            type="button"
+            class="wa-chip"
+            :class="{ 'is-active': tomorrowCategory === 'all' }"
+            data-testid="wa-tomorrow-cat-all"
+            @click="tomorrowCategory = 'all'"
+          >
+            全部类别
+          </button>
+          <button
+            v-for="cat in WARD_TODO_CATEGORIES"
+            :key="cat"
+            type="button"
+            class="wa-chip"
+            :class="{ 'is-active': tomorrowCategory === cat }"
+            :data-testid="`wa-tomorrow-cat-${cat}`"
+            @click="tomorrowCategory = cat"
+          >
+            {{ WARD_TODO_CATEGORY_LABELS[cat] }}
+          </button>
+        </div>
+        <div class="wa-desc">
+          汇集医生确认的明日诊疗计划、已开单待回报告与手动备忘，方便明早逐项过床核对。
+        </div>
+      </template>
+    </aside>
+  </section>
+</template>
+
+<script setup lang="ts">
+import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue'
+import { ArrowDown, ArrowUp, Printer } from 'lucide-vue-next'
+import MqIcon from '@/components/icons/MqIcon.vue'
+import {
+  fetchMorningWorklist,
+  fetchSbarWorklist,
+  fetchTomorrowWorklist,
+  formatWardDateTime,
+  patchWardTodo,
+  updateWardHandoverOrder,
+  updateWardPatientState,
+  WARD_TODO_CATEGORIES,
+  WARD_TODO_CATEGORY_LABELS,
+  WardAssistantApiError,
+  type WardCaseRef,
+  type WardMorningWorklistResponse,
+  type WardRosterPatient,
+  type WardRosterSort,
+  type WardSbarWorklistItem,
+  type WardSbarWorklistResponse,
+  type WardTodoCategory,
+  type WardTodoItem,
+  type WardTomorrowWorklistResponse,
+  type WardWindowKind,
+} from '@/services/ward-assistant-service'
+
+export type WorklistTabKind = 'morning' | 'sbar' | 'tomorrow'
+
+const props = defineProps<{
+  patients: readonly WardRosterPatient[]
+  windowKind: WardWindowKind
+  sourceRevision?: number
+}>()
+
+const emit = defineEmits<{
+  'jump-patient': [caseRef: WardCaseRef]
+  notify: [message: string]
+  'todos-updated': []
+  'patients-updated': []
+}>()
+
+const activeList = ref<WorklistTabKind>('morning')
+const morningSort = ref<WardRosterSort>('priority')
+const morningStarredOnly = ref(false)
+const tomorrowCategory = ref<WardTodoCategory | 'all'>('all')
+
+const loading = ref(false)
+const error = ref('')
+const savingOrder = ref(false)
+const customSbarExplicit = ref(false)
+
+const morningData = shallowRef<WardMorningWorklistResponse | null>(null)
+const sbarData = shallowRef<WardSbarWorklistResponse | null>(null)
+const sbarItems = ref<WardSbarWorklistItem[]>([])
+const sbarNotes = reactive<Record<string, string>>({})
+const tomorrowData = shallowRef<WardTomorrowWorklistResponse | null>(null)
+
+let controller: AbortController | null = null
+let requestSeq = 0
+
+function caseKeyOf(item: WardCaseRef): string {
+  return `${item.institute_id}||${item.patient_id}||${item.visit_id}`
+}
+
+const copyDisabled = computed(() => {
+  if (loading.value || Boolean(error.value)) return true
+  if (activeList.value === 'morning') {
+    return !morningData.value || morningData.value.blocked || morningData.value.signal_status === 'unavailable'
+  }
+  if (activeList.value === 'sbar') return !sbarData.value || !sbarItems.value.length
+  return !tomorrowData.value
+})
+
+function buildCurrentPlainText(): string {
+  if (activeList.value === 'morning') return morningData.value?.plain_text || ''
+  if (activeList.value === 'sbar') {
+    if (sbarItems.value.length) {
+      return [
+        sbarData.value?.title || '值班交班清单（SBAR）',
+        ...sbarItems.value.map(
+          (item, i) =>
+            `${i + 1}. ${item.bed_no ? `${item.bed_no}床 ` : '未同步 '}${item.name}\nS: ${item.situation}\nB: ${item.background}\nA: ${item.assessment}\nR: ${sbarNotes[caseKeyOf(item)] ?? item.recommendation}`,
+        ),
+      ].join('\n\n')
+    }
+    return sbarData.value?.plain_text || ''
+  }
+  return tomorrowData.value?.plain_text || ''
+}
+
+async function copyCurrentPlainText() {
+  const text = buildCurrentPlainText().trim()
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+    emit('notify', '清单已复制为纯文本')
+  } catch {
+    emit('notify', '当前环境不支持写入剪贴板')
+  }
+}
+
+function printCurrentList() {
+  window.print()
+}
+
+function jumpPatient(refObj: WardCaseRef) {
+  emit('jump-patient', {
+    institute_id: refObj.institute_id,
+    patient_id: refObj.patient_id,
+    visit_id: refObj.visit_id,
+  })
+}
+
+function syncSbarNotes(items: readonly WardSbarWorklistItem[], preserveDirty = false) {
+  const dirtySnapshots: Record<string, string> = {}
+  if (preserveDirty) {
+    for (const prev of sbarItems.value) {
+      const k = caseKeyOf(prev)
+      if (sbarNotes[k] !== undefined && sbarNotes[k] !== (prev.recommendation || '')) {
+        dirtySnapshots[k] = sbarNotes[k]
+      }
+    }
+  }
+  for (const key of Object.keys(sbarNotes)) delete sbarNotes[key]
+  for (const item of items) {
+    const k = caseKeyOf(item)
+    sbarNotes[k] = dirtySnapshots[k] ?? (item.recommendation || '')
+  }
+}
+
+function clearWorklistCaches() {
+  morningData.value = null
+  sbarData.value = null
+  sbarItems.value = []
+  tomorrowData.value = null
+  error.value = ''
+  customSbarExplicit.value = false
+  for (const key of Object.keys(sbarNotes)) delete sbarNotes[key]
+}
+
+async function loadActiveWorklist(preserveDirtySbarNotes = false) {
+  const seq = ++requestSeq
+  controller?.abort()
+  const localController = new AbortController()
+  controller = localController
+  loading.value = true
+  error.value = ''
+  try {
+    if (activeList.value === 'morning') {
+      const res = await fetchMorningWorklist(
+        {
+          window: props.windowKind,
+          sort: morningSort.value,
+          starred_only: morningStarredOnly.value,
+        },
+        { signal: localController.signal },
+      )
+      if (seq !== requestSeq || localController.signal.aborted) return
+      morningData.value = res
+    } else if (activeList.value === 'sbar') {
+      const res = await fetchSbarWorklist(
+        {
+          window: props.windowKind,
+          include_all_starred: !(
+            customSbarExplicit.value || props.patients.some((p) => p.shift_included)
+          ),
+        },
+        { signal: localController.signal },
+      )
+      if (seq !== requestSeq || localController.signal.aborted) return
+      sbarData.value = res
+      syncSbarNotes(res.items || [], preserveDirtySbarNotes)
+      sbarItems.value = [...(res.items || [])]
+    } else {
+      const res = await fetchTomorrowWorklist(
+        { category: tomorrowCategory.value },
+        { signal: localController.signal },
+      )
+      if (seq !== requestSeq || localController.signal.aborted) return
+      tomorrowData.value = res
+    }
+  } catch (err) {
+    if (seq !== requestSeq || localController.signal.aborted) return
+    error.value = err instanceof WardAssistantApiError ? err.message : '生成工作清单失败，请稍后重试'
+  } finally {
+    if (seq === requestSeq) {
+      loading.value = false
+    }
+  }
+}
+
+function isSbarPicked(p: WardRosterPatient): boolean {
+  const key = caseKeyOf(p)
+  return sbarItems.value.some((i) => caseKeyOf(i) === key)
+}
+
+async function toggleSbarPick(p: WardRosterPatient) {
+  const reqRev = props.sourceRevision ?? 0
+  savingOrder.value = true
+  const key = caseKeyOf(p)
+  const exists = sbarItems.value.some((i) => caseKeyOf(i) === key)
+  const nextOrder = exists
+    ? sbarItems.value.filter((i) => caseKeyOf(i) !== key)
+    : [
+        ...sbarItems.value,
+        {
+          institute_id: p.institute_id,
+          patient_id: p.patient_id,
+          visit_id: p.visit_id,
+          bed_no: p.bed_no,
+          name: p.name,
+          diagnosis: p.diagnosis,
+          admission_days: p.admission_days,
+          post_op_days: p.post_op_days,
+          shift_included: true,
+          shift_sort_order: sbarItems.value.length + 1,
+          situation: p.highlight_summary || '在院观察中',
+          background: p.diagnosis || '',
+          assessment: '',
+          recommendation: p.shift_handover_note || '',
+        },
+      ]
+
+  const includedKeys = new Set(nextOrder.map((i) => caseKeyOf(i)))
+  const payload = [
+    ...nextOrder.map((item, idx) => ({
+      institute_id: item.institute_id,
+      patient_id: item.patient_id,
+      visit_id: item.visit_id,
+      shift_included: true,
+      shift_sort_order: (idx + 1) * 10,
+    })),
+    ...props.patients
+      .filter((cand) => !includedKeys.has(caseKeyOf(cand)))
+      .map((cand) => ({
+        institute_id: cand.institute_id,
+        patient_id: cand.patient_id,
+        visit_id: cand.visit_id,
+        shift_included: false,
+        shift_sort_order: 1000,
+      })),
+  ]
+  try {
+    await updateWardHandoverOrder(payload)
+    if ((props.sourceRevision ?? 0) !== reqRev) return
+    customSbarExplicit.value = true
+    sbarItems.value = nextOrder
+    if (!exists && sbarNotes[key] === undefined) {
+      sbarNotes[key] = p.shift_handover_note || ''
+    }
+    emit('patients-updated')
+    await loadActiveWorklist(true)
+  } catch (err) {
+    if ((props.sourceRevision ?? 0) !== reqRev) return
+    emit('notify', err instanceof WardAssistantApiError ? err.message : '更新交班名单失败')
+  } finally {
+    if ((props.sourceRevision ?? 0) === reqRev) savingOrder.value = false
+  }
+}
+
+async function moveSbarItem(idx: number, delta: -1 | 1) {
+  const targetIdx = idx + delta
+  if (targetIdx < 0 || targetIdx >= sbarItems.value.length) return
+  const reqRev = props.sourceRevision ?? 0
+  const prev = [...sbarItems.value]
+  const next = [...sbarItems.value]
+  const tmp = next[idx]
+  next[idx] = next[targetIdx]
+  next[targetIdx] = tmp
+  sbarItems.value = next
+  savingOrder.value = true
+  try {
+    await updateWardHandoverOrder(
+      next.map((item, orderIdx) => ({
+        institute_id: item.institute_id,
+        patient_id: item.patient_id,
+        visit_id: item.visit_id,
+        shift_included: true,
+        shift_sort_order: (orderIdx + 1) * 10,
+      })),
+    )
+    if ((props.sourceRevision ?? 0) !== reqRev) return
+    customSbarExplicit.value = true
+    emit('notify', '交班汇报顺序已保存')
+  } catch (err) {
+    if ((props.sourceRevision ?? 0) === reqRev) {
+      sbarItems.value = prev
+      emit('notify', err instanceof WardAssistantApiError ? err.message : '保存交班顺序失败')
+    }
+  } finally {
+    if ((props.sourceRevision ?? 0) === reqRev) savingOrder.value = false
+  }
+}
+
+async function saveSbarNote(item: WardSbarWorklistItem) {
+  const reqRev = props.sourceRevision ?? 0
+  const key = caseKeyOf(item)
+  const nextNote = (sbarNotes[key] ?? '').trim()
+  if (nextNote === (item.recommendation || '').trim()) return
+  try {
+    await updateWardPatientState({
+      institute_id: item.institute_id,
+      patient_id: item.patient_id,
+      visit_id: item.visit_id,
+      shift_handover_note: nextNote,
+    })
+    if ((props.sourceRevision ?? 0) !== reqRev) return
+    item.recommendation = nextNote
+    emit('notify', `已保存 ${item.name} 的交班建议`)
+    emit('patients-updated')
+  } catch (err) {
+    if ((props.sourceRevision ?? 0) !== reqRev) return
+    emit('notify', err instanceof WardAssistantApiError ? err.message : '保存交班建议失败')
+  }
+}
+
+async function toggleTomorrowTodo(todo: WardTodoItem) {
+  try {
+    await patchWardTodo(todo.todo_id, {
+      status: todo.status === 'done' ? 'open' : 'done',
+    })
+    emit('todos-updated')
+    await loadActiveWorklist()
+  } catch (err) {
+    emit('notify', err instanceof WardAssistantApiError ? err.message : '更新待办状态失败')
+  }
+}
+
+watch(
+  () => props.sourceRevision ?? 0,
+  () => {
+    clearWorklistCaches()
+  },
+)
+
+watch(
+  () => `${activeList.value}||${props.windowKind}||${morningSort.value}||${morningStarredOnly.value}||${tomorrowCategory.value}||${props.sourceRevision ?? 0}`,
+  () => {
+    void loadActiveWorklist()
+  },
+  { immediate: true },
+)
+
+onBeforeUnmount(() => {
+  requestSeq += 1
+  controller?.abort()
+})
+</script>
+
+<style scoped src="../../styles/ward-assistant.css"></style>
+<style>
+@media print {
+  .mq-sider,
+  .ant-layout-sider {
+    display: none !important;
+  }
+}
+</style>

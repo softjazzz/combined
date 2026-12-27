@@ -1,0 +1,328 @@
+"""AI 管床助手 V1.1 权限、临床数据源归一化与病例作用域护栏（fail-closed）。
+
+权限红线：
+- 允许个人写操作（状态/备忘/待办/水位线/今日病程起草）：
+  `doctor`、`dept_director`、`admin`、`qc_manager`、`super_admin`、`sync_admin`
+  （功能演示账号 `is_demo_business_full_access` 自动纳入，按 `actor_id` 隔离，不触发 `require_non_demo_mutation`）。
+- 严格拒绝写入（HTTP 403）：`dept_qc`、`qc_staff`、`coder`、`reviewer`。
+- 严格拒绝读/写（HTTP 403）：纯 `qc_staff`、`coder`、`reviewer`。
+- `dept_qc` 仅允许在本科室范围内只读查看速览/新动态/工作清单，严禁个人写入（403）。
+- `qc_staff + doctor` 兼任强制走 `resolve_saved_result_doctor_scope`（`ignore_qc_staff_management=True`），
+  严禁借 `qc_staff` 身份绕过本人名下病例隔离。
+- 所有非全院管理角色未取得有效病例范围时一律 fail-closed 返回 403。
+"""
+from __future__ import annotations
+
+import re
+from typing import Any, Mapping
+
+from fastapi import HTTPException, Request
+
+from ...core.demo_policy import (
+    extract_normalized_roles,
+    is_demo_business_full_access,
+)
+from ...core.roles import DEPARTMENT_READONLY_ROLES
+from ...database import clinical_connection
+from ..doctor_case_scope import (
+    DepartmentCaseScope,
+    DoctorCaseScope,
+    get_case_access_scope,
+    get_doctor_case_scope,
+    is_department_case_scope,
+    resolve_department_case_scope,
+    resolve_doctor_case_scope,
+    resolve_saved_result_department_scope,
+    resolve_saved_result_doctor_scope,
+    resolve_strict_doctor_case_scope,
+)
+from ..medical_records.detail_service import (
+    enforce_institute_access,
+    inspect_institute_scope,
+)
+
+WARD_WRITE_ROLES = frozenset(
+    {
+        "doctor",
+        "dept_director",
+        "admin",
+        "qc_manager",
+        "super_admin",
+        "sync_admin",
+    }
+)
+WARD_READ_ROLES = WARD_WRITE_ROLES | frozenset({"dept_qc"})
+WARD_FULL_MGMT_ROLES = frozenset({"admin", "qc_manager", "super_admin", "sync_admin"})
+_VALID_SOURCE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_.:-]{0,63}$")
+
+
+def normalize_clinical_source_id(value: str | None) -> str:
+    """将临床数据源标识归一化为稳定字符串，空值时从当前上下文推断。"""
+    raw = str(value or "").strip().lower()
+    if not raw:
+        selection = clinical_connection.current_selection()
+        if isinstance(selection, Mapping) and str(selection.get("id") or "").strip():
+            raw = str(selection.get("id") or "").strip().lower()
+        else:
+            raw = "independent_cdm" if clinical_connection.configured() else "legacy_pg"
+    if not _VALID_SOURCE_ID_RE.fullmatch(raw):
+        raise HTTPException(status_code=422, detail="invalid_clinical_source_id")
+    return raw
+
+
+def resolve_request_clinical_source_id(
+    request: Request | None,
+    explicit: str | None = None,
+) -> str:
+    """按显式参数 -> 请求头 -> 查询参数 -> 中间件绑定状态顺序解析数据源，冲突则 422。"""
+    header = ""
+    query = ""
+    state_id = ""
+    if request is not None:
+        headers = getattr(request, "headers", None)
+        if headers is not None:
+            header = str(headers.get("x-clinical-source") or "").strip().lower()
+        query_params = getattr(request, "query_params", None)
+        if query_params is not None:
+            query = str(query_params.get("source_id") or "").strip().lower()
+        state = getattr(request, "state", None)
+        state_src = getattr(state, "clinical_source", None) if state is not None else None
+        if isinstance(state_src, Mapping):
+            state_id = str(state_src.get("id") or "").strip().lower()
+
+    if header and query and header != query:
+        raise HTTPException(status_code=422, detail="clinical_source_selection_conflict")
+    explicit_clean = str(explicit or "").strip().lower()
+    req_choice = header or query
+    if explicit_clean and req_choice and explicit_clean != req_choice:
+        raise HTTPException(status_code=422, detail="clinical_source_selection_conflict")
+
+    chosen = explicit_clean or req_choice or state_id or None
+    return normalize_clinical_source_id(chosen)
+
+
+def resolve_ward_assistant_actor(
+    current_user: Mapping[str, Any],
+    *,
+    require_write: bool = True,
+) -> dict[str, Any]:
+    """校验 AI 管床助手角色与机构范围，返回可信主体上下文（fail-closed）。"""
+    if not isinstance(current_user, Mapping):
+        raise HTTPException(status_code=401, detail="Authentication required")
+
+    actor_id = str(current_user.get("id") or current_user.get("user_id") or "").strip()
+    if not actor_id:
+        raise HTTPException(status_code=403, detail="缺少可信账号身份")
+
+    roles = extract_normalized_roles(current_user)
+    is_demo_full = is_demo_business_full_access(current_user)
+
+    if require_write:
+        if not (roles & WARD_WRITE_ROLES) and not is_demo_full:
+            if "dept_qc" in roles:
+                raise HTTPException(
+                    status_code=403,
+                    detail="科室质控员仅可只读查看本科室信息，无权执行管床助手个人写入操作",
+                )
+            raise HTTPException(status_code=403, detail="当前角色无权执行管床助手写操作")
+    else:
+        if not (roles & WARD_READ_ROLES) and not is_demo_full:
+            raise HTTPException(status_code=403, detail="当前角色无权使用 AI 管床助手")
+
+    is_full_mgmt = bool(roles & WARD_FULL_MGMT_ROLES) or is_demo_full
+    if require_write:
+        # 写操作仅 dept_director（或全院管理角色）享有科室范围；dept_qc + doctor 兼任必须收窄至个人医生范围
+        is_dept_scoped = (not is_full_mgmt) and ("dept_director" in roles)
+    else:
+        is_dept_scoped = (not is_full_mgmt) and bool(roles & DEPARTMENT_READONLY_ROLES)
+    is_doctor_scoped = (
+        not is_full_mgmt
+        and not is_dept_scoped
+        and "doctor" in roles
+    )
+
+    inst_scope_info = inspect_institute_scope(dict(current_user))
+    is_global_institute = inst_scope_info.kind == "global"
+    institute_id = ""
+    if not is_global_institute:
+        if inst_scope_info.kind != "institute" or not str(inst_scope_info.institute_id or "").strip():
+            raise HTTPException(status_code=403, detail="账号缺少可信机构范围")
+        institute_id = str(inst_scope_info.institute_id).strip()
+
+    if is_doctor_scoped:
+        scope_title = "我的在院患者"
+    elif is_dept_scoped:
+        scope_title = "科室在院患者"
+    else:
+        scope_title = "在院患者速览"
+
+    return {
+        "actor_id": actor_id,
+        "roles": roles,
+        "is_demo_full_access": is_demo_full,
+        "is_full_mgmt": is_full_mgmt,
+        "is_dept_scoped": is_dept_scoped,
+        "is_doctor_scoped": is_doctor_scoped,
+        "is_global_institute": is_global_institute,
+        "institute_id": institute_id,
+        "scope_title": scope_title,
+        "can_write": bool(roles & WARD_WRITE_ROLES) or is_demo_full,
+        "display_name": str(
+            current_user.get("display_name")
+            or current_user.get("name")
+            or current_user.get("username")
+            or ""
+        ).strip(),
+        "department": str(current_user.get("department") or "").strip(),
+    }
+
+
+def resolve_ward_case_scope(
+    request: Request | None,
+    current_user: Mapping[str, Any],
+    actor: Mapping[str, Any] | None = None,
+    *,
+    require_write: bool = False,
+) -> DepartmentCaseScope | DoctorCaseScope | None:
+    """解析受限病例作用域（管理角色返回 None；非管理角色拿不到 scope 时 fail-closed 403）。"""
+    resolved_actor = actor or resolve_ward_assistant_actor(
+        current_user, require_write=require_write
+    )
+    if resolved_actor["is_full_mgmt"]:
+        return None
+
+    case_scope = None
+    if request is not None:
+        case_scope = get_case_access_scope(request) or get_doctor_case_scope(request)
+
+    roles = set(resolved_actor["roles"])
+    uid = str(resolved_actor["actor_id"])
+
+    # 兼任写防放大：若当前应受限于医生个人范围（例如 dept_qc + doctor 写操作），绝不沿用中间件残留的科室范围
+    if (
+        case_scope is not None
+        and resolved_actor["is_doctor_scoped"]
+        and is_department_case_scope(case_scope)
+    ):
+        case_scope = None
+
+    if case_scope is None:
+        if resolved_actor["is_dept_scoped"]:
+            if "qc_staff" in roles:
+                case_scope = resolve_saved_result_department_scope(uid)
+            else:
+                case_scope = resolve_department_case_scope(uid)
+        elif resolved_actor["is_doctor_scoped"]:
+            if "dept_qc" in roles:
+                case_scope = resolve_strict_doctor_case_scope(uid)
+            elif "qc_staff" in roles:
+                case_scope = resolve_saved_result_doctor_scope(uid)
+            else:
+                case_scope = resolve_doctor_case_scope(uid)
+
+    if case_scope is None:
+        raise HTTPException(status_code=403, detail="未取得可信病历访问范围")
+
+    # 兼任防御：医生写范围不得退化为科室范围；科室角色必须是科室范围
+    if resolved_actor["is_doctor_scoped"] and is_department_case_scope(case_scope):
+        raise HTTPException(status_code=403, detail="医生写操作必须限定在本人名下病例范围")
+    if resolved_actor["is_dept_scoped"] and not is_department_case_scope(case_scope):
+        raise HTTPException(status_code=403, detail="科室病历访问范围无效")
+
+    return case_scope
+
+
+def _enforce_case_institute_access(
+    current_user: Mapping[str, Any],
+    inst_scope: str,
+    target_institute_id: str,
+    *,
+    patient_id: str,
+    visit_id: str,
+) -> None:
+    try:
+        enforce_institute_access(
+            inst_scope,
+            target_institute_id,
+            visit_id=visit_id,
+            patient_id=patient_id,
+        )
+        return
+    except HTTPException as exc:
+        if exc.status_code != 403:
+            raise
+    try:
+        from ..ordinary_case_owner import verified_current_institute
+
+        verified_current_institute(
+            current_user,
+            inst_scope,
+            target_institute_id,
+            patient_id,
+            visit_id,
+        )
+        return
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=403, detail="无权访问其他机构病历数据") from None
+
+
+def authorize_ward_case(
+    request: Request,
+    current_user: Mapping[str, Any],
+    *,
+    institute_id: str,
+    patient_id: str,
+    visit_id: str,
+    require_write: bool = True,
+) -> tuple[str, str, str, str]:
+    """对单病例执行角色 + 机构 + 医生/科室作用域核验（fail-closed），返回 (actor_id, institute_id, patient_id, visit_id)。"""
+    actor = resolve_ward_assistant_actor(current_user, require_write=require_write)
+
+    iid = str(institute_id or "").strip()
+    pid = str(patient_id or "").strip()
+    vid = str(visit_id or "").strip()
+    if not (iid and pid and vid):
+        raise HTTPException(
+            status_code=400,
+            detail="缺少完整病例三坐标 (institute_id, patient_id, visit_id)",
+        )
+    if (
+        str(institute_id) != iid
+        or str(patient_id) != pid
+        or str(visit_id) != vid
+    ):
+        raise HTTPException(status_code=403, detail="病历三坐标参数包含非法空白字符")
+
+    if not actor["is_global_institute"] and actor["institute_id"]:
+        _enforce_case_institute_access(
+            current_user,
+            actor["institute_id"],
+            iid,
+            patient_id=pid,
+            visit_id=vid,
+        )
+
+    case_scope = resolve_ward_case_scope(
+        request,
+        current_user,
+        actor,
+        require_write=require_write,
+    )
+    if case_scope is not None:
+        case_scope.require_case(iid, pid, vid)
+
+    return actor["actor_id"], iid, pid, vid
+
+
+__all__ = [
+    "WARD_FULL_MGMT_ROLES",
+    "WARD_READ_ROLES",
+    "WARD_WRITE_ROLES",
+    "authorize_ward_case",
+    "normalize_clinical_source_id",
+    "resolve_request_clinical_source_id",
+    "resolve_ward_assistant_actor",
+    "resolve_ward_case_scope",
+]
