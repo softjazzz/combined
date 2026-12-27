@@ -465,6 +465,46 @@ def _typed_course_semantic_documents(
             reason_code="source_query_error",
             executor_type="program",
         )
+    # 01-01-02：主诉超长可由有效入院记录独立证明；当通用诊断表或入院诊断子表仅不可用/截断（非查询 error）时，
+    # 若入院记录本身有效且主诉已明确超长，不得因诊断表不可用或截断抹去独立成立的违规判定。
+    if (
+        rule_id == "LX0609-01-01-02"
+        and observations["admission_record"].query_state.value == "available"
+        and observations["admission_record"].completeness.value != "truncated"
+        and (
+            any(
+                observations[k].query_state.value == "unavailable"
+                or observations[k].completeness.value == "truncated"
+                for k in ("diagnosis", "admission_record_diagnosis")
+            )
+        )
+    ):
+        try:
+            raw_admissions = [dict(row) for row in materials.rows("admission_record")]
+        except (EvidenceMaterialUnavailable, EvidenceMaterialTruncated):
+            raw_admissions = []
+        admissions, _issue = usable_documents(raw_admissions)
+        if admissions:
+            length_result = _lx018_length_criterion_result({"admission_record": list(admissions)})
+            if length_result.status is CriterionStatus.FAILED:
+                diag_gap_reason = (
+                    "source_truncated"
+                    if any(
+                        observations[k].completeness.value == "truncated"
+                        for k in ("diagnosis", "admission_record_diagnosis")
+                    )
+                    else "source_unavailable"
+                )
+                return {}, _CourseSemanticOutcome(
+                    rule_id=rule_id,
+                    status="non_compliant",
+                    reason_code=length_result.reason_code,
+                    executor_type="program",
+                    criterion_results=(
+                        length_result,
+                        _lx018_unknown_semantic_result(diag_gap_reason),
+                    ),
+                )
     # 01-01-02：当入院记录与通用诊断表未报错/截断，且仅子表 admission_record_diagnosis 不可用时，
     # 允许继续检查通用 diagnosis 主表或受控 LLM 原文栏目定位，避免在进入已有回退前提前返回。
     skip_unavailable_child = (
@@ -542,6 +582,15 @@ def _course_semantic_decision(
     observations = tuple(
         item for item in snapshot.observations if item.source_key in required_sources
     )
+    length_defect_independent = (
+        outcome.rule_id == "LX0609-01-01-02"
+        and outcome.status == "non_compliant"
+        and any(
+            item.criterion_id == "chief_complaint_length"
+            and item.status is CriterionStatus.FAILED
+            for item in outcome.criterion_results
+        )
+    )
     refs = tuple(
         item.snapshot_ref.removeprefix("sha256:")
         for item in observations
@@ -550,6 +599,14 @@ def _course_semantic_decision(
             and item.source_key == "admission_record_diagnosis"
             and item.query_state.value == "unavailable"
             and outcome.status in {"compliant", "non_compliant"}
+        )
+        and not (
+            length_defect_independent
+            and item.source_key in {"diagnosis", "admission_record_diagnosis"}
+            and (
+                item.query_state.value == "unavailable"
+                or item.completeness.value == "truncated"
+            )
         )
     )
     if outcome.status == "compliant":

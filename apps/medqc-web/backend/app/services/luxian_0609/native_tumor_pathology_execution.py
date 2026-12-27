@@ -48,6 +48,7 @@ from ..llm_token_budget import (
     is_budget_error,
 )
 
+import asyncio
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -1231,6 +1232,11 @@ def _pathology_diagnosis_core_terms(row: Mapping[str, Any]) -> tuple[str, ...]:
     )
 
 
+_PATHOLOGY_HISTORY_OR_DEFERRAL_CLAUSE_PATTERN = re.compile(
+    r"(?:既往|外院|曾(?:诊断|行|于)|原有|此前|病史|详见(?:病理)?报告|见(?:病理)?报告单|详见病理单)"
+)
+
+
 def _find_course_citing_pathology_id_and_conclusion(
     *,
     report_row: Mapping[str, Any],
@@ -1240,7 +1246,8 @@ def _find_course_citing_pathology_id_and_conclusion(
 
     严格要求：
     1. 病理报告本身具备有效病理编号（pathology_id / pathology_exam_id，长度>=3）与具体最终病理诊断；
-    2. 合法有效、未截断的病程/手术记录正文同时包含该确切病理编号与具体病理结论核心词（排除待报/未记录陈述）；
+    2. 合法有效、未截断的病程/手术记录正文在同一临床句段内同时包含精确边界的病理编号与具体病理结论核心词
+       （严禁编号前缀误匹配如 PX123 命中 PX1239，严禁跨句借用既往/外院诊断或“详见报告单”覆盖模型未记录结论）；
     3. 绝不把病理报告存在等同于病程已记录；返回 (source_key, row, course_moment) 供上层严格区分“已记录”与“按时记录”。
     """
     if _pathology_final_diagnosis_state(report_row) != "confirmed":
@@ -1253,6 +1260,10 @@ def _find_course_citing_pathology_id_and_conclusion(
     core_terms = _pathology_diagnosis_core_terms(report_row)
     if not ids or not core_terms:
         return None
+    id_patterns = tuple(
+        re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(pid)}(?![A-Za-z0-9])")
+        for pid in ids
+    )
     for source_key, material in targets.items():
         for row in material.rows:
             body = _clean(" ".join(dict.fromkeys(
@@ -1265,18 +1276,23 @@ def _find_course_citing_pathology_id_and_conclusion(
                 or _PATHOLOGY_RESULT_MISSING_PATTERN.search(body)
             ):
                 continue
-            if not any(pid in body for pid in ids):
-                continue
-            if not any(term in body for term in core_terms):
-                continue
-            # 确认引用病理编号附近不是“未回报/待出”语句
-            if all(
-                _PATHOLOGY_PENDING_RESULT_PATTERN.search(
-                    body[max(0, body.find(pid) - 10) : min(len(body), body.find(pid) + len(pid) + 24)]
-                )
-                for pid in ids
-                if pid in body
-            ):
+            clauses = tuple(
+                clause.strip()
+                for clause in _CLINICAL_CLAUSE_SEPARATOR.split(body)
+                if clause and clause.strip()
+            )
+            matched_clause = False
+            for clause in clauses:
+                if _PATHOLOGY_HISTORY_OR_DEFERRAL_CLAUSE_PATTERN.search(clause):
+                    continue
+                if _PATHOLOGY_PENDING_RESULT_PATTERN.search(clause):
+                    continue
+                if any(pat.search(clause) for pat in id_patterns) and any(
+                    term in clause for term in core_terms
+                ):
+                    matched_clause = True
+                    break
+            if not matched_clause:
                 continue
             moment = _pathology_link_time(authoritative_document_time_value(row))
             return source_key, row, moment
@@ -2264,6 +2280,53 @@ def _normalized_comparison_text(value: Any) -> str:
     return re.sub(r"[^0-9a-z\u3400-\u9fff]+", "", _clean(value).lower())
 
 
+_CHEMO_ROUTE_SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("静脉滴注", "静滴", "静脉点滴", "静点", "ivgtt", "ivdrip"),
+    ("静脉推注", "静推", "静脉注射", "静注"),
+    ("静脉泵入", "静泵", "持续静脉泵入", "微量泵入", "泵入"),
+    ("口服", "po"),
+    ("肌内注射", "肌肉注射", "肌注", "im"),
+    ("皮下注射", "皮下", "sc", "ih"),
+    ("鞘内注射", "鞘注"),
+    ("腹腔灌注", "腹腔注射", "腹腔内注射"),
+    ("膀胱灌注",),
+    ("动脉灌注", "动脉注射", "动脉介入灌注"),
+)
+
+
+def _chemotherapy_route_group(normalized_route: str) -> int | None:
+    if not normalized_route:
+        return None
+    for group_idx, synonyms in enumerate(_CHEMO_ROUTE_SYNONYM_GROUPS):
+        if normalized_route in synonyms:
+            return group_idx
+    for group_idx, synonyms in enumerate(_CHEMO_ROUTE_SYNONYM_GROUPS):
+        for term in synonyms:
+            if len(term) >= 2 and term in normalized_route:
+                return group_idx
+    return None
+
+
+def _chemotherapy_route_matches(expected_route: str, observed_text: str) -> bool:
+    """比较化疗给药途径，承认同义临床写法（如“静滴”与“静脉滴注”），拒绝不同给药途径。"""
+    expected_norm = _normalized_comparison_text(expected_route)
+    observed_norm = _normalized_comparison_text(observed_text)
+    if not expected_norm or not observed_norm:
+        return False
+    if expected_norm in observed_norm:
+        return True
+    expected_group = _chemotherapy_route_group(expected_norm)
+    if expected_group is None:
+        return False
+    for synonym in _CHEMO_ROUTE_SYNONYM_GROUPS[expected_group]:
+        if len(synonym) >= 2:
+            if synonym in observed_norm:
+                return True
+        elif synonym == observed_norm:
+            return True
+    return False
+
+
 def _date_value(value: Any) -> date | None:
     if isinstance(value, datetime):
         return value.date()
@@ -2527,6 +2590,43 @@ def _chemotherapy_fact_time_state(
     )
 
 
+def _chemotherapy_order_target_dates(event: Mapping[str, Any]) -> tuple[str, ...]:
+    """返回化疗医嘱的有效核对日期序列：优先实际执行日期（carried_datetime），兼容开立日期。"""
+    targets: list[str] = []
+    seen_dates: set[date] = set()
+    for field in ("carried", "prescribed"):
+        raw = _clean(event.get(field))
+        parsed = _date_value(raw)
+        if parsed is not None and parsed not in seen_dates:
+            seen_dates.add(parsed)
+            targets.append(raw)
+    return tuple(targets)
+
+
+def _chemotherapy_fact_time_state_for_event(
+    event: Mapping[str, Any],
+    row: Mapping[str, Any],
+    fact: Any,
+    *,
+    allow_submit_same_day: bool = False,
+) -> str:
+    """核对给药事实日期：提前开立、次日按计划实际给药（carried_datetime）应与实际给药日匹配。"""
+    targets = _chemotherapy_order_target_dates(event)
+    if not targets:
+        return "unknown"
+    states = [
+        _chemotherapy_fact_time_state(
+            target, row, fact, allow_submit_same_day=allow_submit_same_day
+        )
+        for target in targets
+    ]
+    if "matched" in states:
+        return "matched"
+    if "mismatched" in states:
+        return "mismatched"
+    return "unknown"
+
+
 def _chemotherapy_candidate_course_rows(
     rows: Sequence[Mapping[str, Any]],
     *,
@@ -2535,9 +2635,11 @@ def _chemotherapy_candidate_course_rows(
 ) -> tuple[Mapping[str, Any], ...]:
     """医嘱日期前后时间窗内的病程，及点名目标药的病程；其余病程不送模型。"""
 
-    prescribed_dates = [
-        value for row in chemotherapy_orders
-        if (value := _date_value(_clean(row.get("prescribed_datetime") or row.get("order_time"))))
+    order_dates = [
+        value
+        for row in chemotherapy_orders
+        for field in ("prescribed_datetime", "order_time", "planned_start_datetime", "carried_datetime")
+        if (value := _date_value(_clean(row.get(field)))) is not None
     ]
     normalized_targets = [_normalized_comparison_text(name) for name in target_names]
     selected = []
@@ -2547,7 +2649,7 @@ def _chemotherapy_candidate_course_rows(
             continue
         record_date = _course_record_date(row) or _chemotherapy_submit_date_if_clean(row)
         in_window = record_date is not None and any(
-            -1 <= (record_date - value).days <= 7 for value in prescribed_dates
+            -1 <= (record_date - value).days <= 7 for value in order_dates
         )
         names_target = any(target and target in _normalized_comparison_text(text) for target in normalized_targets)
         if in_window or names_target:
@@ -2639,6 +2741,7 @@ async def _typed_chemotherapy_comparison(
         dose_unit = _clean(row.get("single_dose_unit") or row.get("dose_unit"))
         route = _clean(row.get("drug_apply_method") or row.get("administration_route"))
         prescribed = _clean(row.get("prescribed_datetime") or row.get("order_time"))
+        carried = _clean(row.get("carried_datetime"))
         # 医嘱缺单位不足以核对剂量，复用既有资料不足合同，不推定不一致。
         if not dose_unit:
             event_missing_fields.add("dose")
@@ -2650,13 +2753,14 @@ async def _typed_chemotherapy_comparison(
         for field, expected in expected_values.items():
             if not _normalized_comparison_text(expected):
                 event_missing_fields.add(field)
-        if not _date_value(prescribed):
+        if not (_date_value(carried) or _date_value(prescribed)):
             event_missing_fields.add("time")
         event = {
             "drug_name": drug_name,
             "dose": expected_values["dose"],
             "route": route,
             "prescribed": prescribed,
+            "carried": carried,
         }
         all_events.append(event)
         if event_missing_fields:
@@ -2741,7 +2845,7 @@ async def _typed_chemotherapy_comparison(
                 continue
             timed = [
                 (row, fact) for row, fact in administered
-                if _chemotherapy_fact_time_state(event["prescribed"], row, fact) == "matched"
+                if _chemotherapy_fact_time_state_for_event(event, row, fact) == "matched"
             ]
             if len(timed) == 1:
                 row, fact = timed[0]
@@ -2780,14 +2884,13 @@ async def _typed_chemotherapy_comparison(
                     "unknown" if event_fields["dose"] == "unknown"
                     and field_results["dose"] != "mismatched" else "mismatched"
                 )
-            route_text = _normalized_comparison_text(fact.route_quote or fact.quote)
-            if _normalized_comparison_text(event["route"]) not in route_text:
+            if not _chemotherapy_route_matches(event["route"], fact.route_quote or fact.quote):
                 event_fields["route"] = "mismatched"
                 field_results["route"] = "mismatched"
             # H05：仅在医嘱用药事实（药名、剂量、用法）一致时，才允许“今日/当日”受控结合无冲突同日 submit_datetime 定位日期
             order_facts_consistent = "mismatched" not in event_fields.values() and "unknown" not in event_fields.values()
-            time_state = _chemotherapy_fact_time_state(
-                event["prescribed"],
+            time_state = _chemotherapy_fact_time_state_for_event(
+                event,
                 row,
                 fact,
                 allow_submit_same_day=order_facts_consistent,
@@ -3013,7 +3116,7 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
     decision_rule_ids: Sequence[str] = (),
     malignancy_resolver: MalignancyFactResolver | None = None,
 ) -> NativeTumorPathologyExecutionResult:
-    """按客户目录顺序执行；无受控适用事实时不调用模型。"""
+    """按客户目录顺序逐条隔离执行；单一规则异常绝不连带污染同族其他规则。"""
 
     requested = tuple(dict.fromkeys(
         str(rule_id or "").strip().upper()
@@ -3041,12 +3144,160 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
     if not selected:
         return NativeTumorPathologyExecutionResult((), ())
 
+    from ..llm_token_budget import is_budget_error
+
     shared_malignancy = malignancy_resolver or MalignancyFactResolver(llm_client)
+    shared_cache: dict[str, SourceMaterial] = {}
+    shared_typed_cache: dict[str, SourceMaterial] = {}
+
+    sample_no_pathology = False
+    sample_pathology_truncated = False
+    sample_pathology_privacy_blocked = False
+    llm_call_count = prompt_tokens = completion_tokens = total_tokens = 0
+    api_time = 0.0
+    pathology_absence_rules = [
+        r for r in ("LX0609-06-02-01", "LX0609-06-02-02", "LX0609-06-02-03") if r in selected
+    ]
+    for _rid in pathology_absence_rules:
+        absence_resolution = await resolve_sample_without_pathology_trigger(
+            snapshot=evidence_snapshot,
+            materials=evidence_materials,
+            llm_client=llm_client,
+        )
+        sample_no_pathology = absence_resolution.confirmed_absent
+        sample_pathology_truncated = (
+            sample_pathology_truncated or absence_resolution.has_truncated_narrative
+        )
+        sample_pathology_privacy_blocked = (
+            sample_pathology_privacy_blocked or absence_resolution.privacy_blocked
+        )
+        llm_call_count += absence_resolution.llm_call_count
+        prompt_tokens += absence_resolution.prompt_tokens
+        completion_tokens += absence_resolution.completion_tokens
+        total_tokens += absence_resolution.total_tokens
+        api_time += absence_resolution.api_time
+        if absence_resolution.privacy_blocked:
+            break
+        if (
+            not absence_resolution.from_cache
+            and not absence_resolution.cache_stored
+            and absence_resolution.llm_call_count > 0
+        ):
+            break
+
+    all_results: list[dict[str, Any]] = []
+    all_decisions: list[RuleDecision] = []
+    all_display_facts: list[tuple[str, Mapping[str, Any]]] = []
+    for single_rule_id in selected:
+        single_typed = (single_rule_id,) if single_rule_id in typed_requested else ()
+        try:
+            sub = await _execute_single_tumor_pathology_rule(
+                rule_id=single_rule_id,
+                wrapper_rules=wrapper_rules,
+                evidence_payload=evidence_payload,
+                institute_id=institute_id,
+                patient_id=patient_id,
+                visit_id=visit_id,
+                source_schema=source_schema,
+                llm_client=llm_client,
+                evidence_snapshot=evidence_snapshot,
+                evidence_materials=evidence_materials,
+                decision_rule_ids=single_typed,
+                shared_malignancy=shared_malignancy,
+                cache=shared_cache,
+                typed_cache=shared_typed_cache,
+                sample_no_pathology=sample_no_pathology,
+                sample_pathology_truncated=sample_pathology_truncated,
+                sample_pathology_privacy_blocked=sample_pathology_privacy_blocked,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # noqa: BLE001
+            if is_budget_error(error):
+                raise
+            if is_luxian_0609_privacy_block(error):
+                reason_code = "privacy_guard_blocked"
+                logger.warning(
+                    "LX0609 肿瘤病理单规则隐私拦截: rule_id=%s",
+                    single_rule_id,
+                )
+            else:
+                reason_code = "executor_exception"
+                logger.exception(
+                    "LX0609 肿瘤病理单规则执行异常（已隔离）: rule_id=%s",
+                    single_rule_id,
+                )
+            outcome = _TumorRuleOutcome(
+                rule_id=single_rule_id,
+                status="technical_error",
+                reason_code=reason_code,
+                executor_type="program",
+            )
+            if single_rule_id in typed_requested:
+                assert evidence_snapshot is not None
+                all_decisions.append(
+                    _typed_decision_from_outcome(
+                        outcome=outcome,
+                        snapshot=evidence_snapshot,
+                    )
+                )
+            else:
+                all_results.append(
+                    _result(
+                        outcome.rule_id,
+                        outcome.status,
+                        outcome.reason_code,
+                        executor_type=outcome.executor_type,
+                    )
+                )
+            continue
+        all_results.extend(sub.results)
+        all_decisions.extend(sub.decisions)
+        all_display_facts.extend(sub.customer_display_facts)
+        llm_call_count += sub.llm_call_count
+        prompt_tokens += sub.prompt_tokens
+        completion_tokens += sub.completion_tokens
+        total_tokens += sub.total_tokens
+        api_time += sub.api_time
+
+    return NativeTumorPathologyExecutionResult(
+        results=tuple(all_results),
+        planned_rule_ids=selected,
+        decisions=tuple(all_decisions),
+        customer_display_facts=tuple(all_display_facts),
+        llm_call_count=llm_call_count,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens,
+        api_time=api_time,
+    )
+
+
+async def _execute_single_tumor_pathology_rule(
+    *,
+    rule_id: str,
+    wrapper_rules: Sequence[Mapping[str, Any]],
+    evidence_payload: Mapping[str, Any] | None,
+    institute_id: str,
+    patient_id: str,
+    visit_id: str,
+    source_schema: str | None,
+    llm_client: TumorPathologyLLMClient | None,
+    evidence_snapshot: Luxian0609EvidenceSnapshot | None,
+    evidence_materials: Luxian0609EvidenceMaterialStore | None,
+    decision_rule_ids: Sequence[str],
+    shared_malignancy: MalignancyFactResolver,
+    cache: dict[str, SourceMaterial],
+    typed_cache: dict[str, SourceMaterial],
+    sample_no_pathology: bool,
+    sample_pathology_truncated: bool,
+    sample_pathology_privacy_blocked: bool,
+) -> NativeTumorPathologyExecutionResult:
+    selected = (rule_id,)
+    typed_requested = set(decision_rule_ids)
 
     documents = _documents(evidence_payload)
     facts = _timeline_facts(evidence_payload)
-    cache: dict[str, SourceMaterial] = {}
-    typed_cache: dict[str, SourceMaterial] = {}
 
     def source(source_key: str) -> SourceMaterial:
         if source_key not in cache:
@@ -3175,38 +3426,6 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
     llm_call_count = prompt_tokens = completion_tokens = total_tokens = 0
     api_time = 0.0
 
-    sample_no_pathology = False
-    sample_pathology_truncated = False
-    sample_pathology_privacy_blocked = False
-    pathology_absence_rules = [
-        r for r in ("LX0609-06-02-01", "LX0609-06-02-02", "LX0609-06-02-03") if r in selected
-    ]
-    for _rid in pathology_absence_rules:
-        absence_resolution = await resolve_sample_without_pathology_trigger(
-            snapshot=evidence_snapshot,
-            materials=evidence_materials,
-            llm_client=llm_client,
-        )
-        sample_no_pathology = absence_resolution.confirmed_absent
-        sample_pathology_truncated = (
-            sample_pathology_truncated or absence_resolution.has_truncated_narrative
-        )
-        sample_pathology_privacy_blocked = (
-            sample_pathology_privacy_blocked or absence_resolution.privacy_blocked
-        )
-        llm_call_count += absence_resolution.llm_call_count
-        prompt_tokens += absence_resolution.prompt_tokens
-        completion_tokens += absence_resolution.completion_tokens
-        total_tokens += absence_resolution.total_tokens
-        api_time += absence_resolution.api_time
-        if absence_resolution.privacy_blocked:
-            break
-        if (
-            not absence_resolution.from_cache
-            and not absence_resolution.cache_stored
-            and absence_resolution.llm_call_count > 0
-        ):
-            break
     for rule_id in selected:
         typed_rule = rule_id in typed_requested
         source_for_rule = typed_source if typed_rule else source
@@ -3522,9 +3741,10 @@ async def execute_luxian_0609_native_tumor_pathology_rules(
                         executor_type="program",
                     )
                     continue
+                discharge_record = source_for_rule("discharge_record")
                 stage = _discharge_stage(
                     source_for_rule("inpat_registration.discharge_horizon"),
-                    source_for_rule("discharge_record"),
+                    discharge_record,
                 )
                 if stage == "technical_error":
                     emit_outcome(
