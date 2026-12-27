@@ -35,6 +35,7 @@ _RECOMMENDATION_EVIDENCE_SOURCE_TYPES = frozenset(
         "transfer_out_record",
         "transfer_in_record",
         "postsurg_firstcourse_record",
+        "discharge_record",
     }
 )
 
@@ -245,6 +246,7 @@ def _safe_execution_facts(*, rule_id: str, raw: Mapping[str, Any]) -> dict[str, 
                 "dedup_group_key",
                 "dedup_event_key",
                 "dedup_event_keys",
+                "scoped_required_sources",
             }
         )
     unresolved_episodes = raw.get("unresolved_opinion_episode_count")

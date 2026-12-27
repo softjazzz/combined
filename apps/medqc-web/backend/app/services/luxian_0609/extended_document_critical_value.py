@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from app.services.material_review import reviewing_material
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 import re
 from typing import Mapping, Sequence
@@ -77,6 +77,11 @@ class CriticalValueInput:
     # #05 B：危急值处置相关来源（专表+病程）覆盖是否已证完整；未证时维持 candidate_scope_incomplete，
     # 已证且确无处置记录时由 06-04-02 主责判违规、06-04-01 关联免重扣。
     disposition_scope_complete: bool = False
+    # A02：单事件 LLM 语义核验技术异常（event_key -> 受控 technical_error 原因码），
+    # 与“核查完成且确无记录”严格分离，绝不误判医生违规（S02），并保持单事件异常隔离。
+    event_technical_errors: Mapping[str, str] = field(default_factory=dict)
+    # 存在待核候选文书但未提供模型客户端时的未核事件键（保持 data_gap，绝不误判 S02）。
+    event_unverified_keys: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -740,6 +745,8 @@ def evaluate_critical_value_rules(
             )
         else:
             timing_issues: dict[str | None, str] = {}
+            technical_errors: dict[str | None, str] = {}
+            unverified_events: set[str | None] = set()
             results = []
             for event in events:
                 written = inputs.written_times.get(event.event_key) if inputs.written_times and event.event_key else None
@@ -767,6 +774,34 @@ def evaluate_critical_value_rules(
                         record["record_time"] = written.isoformat(sep=" ")
                         results.append(record)
                         continue
+                # A02：该事件 LLM 语义核验发生超时/解析/Schema/引文校验技术异常，
+                # 且无独立有效处置/超时结论时，单事件标记为 extraction_failed（S07），绝不按未处置判违规。
+                event_tech_reason = (
+                    inputs.event_technical_errors.get(event.event_key)
+                    if inputs.event_technical_errors and event.event_key
+                    else None
+                )
+                if event_tech_reason and outcome not in {"handled", "timely", "overdue"}:
+                    technical_errors[event.event_key] = event_tech_reason
+                    results.append(_event_display(
+                        rule_id=rule_id, event=event, disposition_time=None,
+                        interval_hours=None, outcome="extraction_failed",
+                    ))
+                    continue
+                if (
+                    event.event_key
+                    and event.event_key in inputs.event_unverified_keys
+                    and outcome not in {"handled", "timely", "overdue"}
+                ):
+                    unverified_events.add(event.event_key)
+                    unverified_outcome = (
+                        "record_unconfirmed" if rule_id == "LX0609-06-04-02" else "unhandled"
+                    )
+                    results.append(_event_display(
+                        rule_id=rule_id, event=event, disposition_time=None,
+                        interval_hours=None, outcome=unverified_outcome,
+                    ))
+                    continue
                 if outcome in {"extraction_failed", "authoritative_time_missing", "authoritative_time_conflict"}:
                     timing_issues[event.event_key] = outcome
                 if first is not None:
@@ -779,8 +814,28 @@ def evaluate_critical_value_rules(
                 ))
             event_results = tuple(results)
             if overdue_evidence:
-                # 键有冲突的事件不会产生 overdue_evidence，本次仅投影独立成立的事件。
+                # 键有冲突或技术异常的其他事件不会产生 overdue_evidence，本次仅投影独立成立的事件。
                 final_state, reason_code = "non_compliant", "threshold_exceeded"
+            elif (
+                rule_id == "LX0609-06-04-02"
+                and technical_errors
+                and inputs.disposition_scope_complete
+                and any(
+                    item["outcome"] == "unhandled"
+                    for item in event_results
+                )
+            ):
+                # A02 单事件异常隔离：另一事件已独立确认无处置记录时，不得被本事件技术异常覆盖。
+                final_state, reason_code = "non_compliant", "required_document_missing"
+                event_results = tuple(
+                    item for item in event_results if item["outcome"] != "extraction_failed"
+                )
+                additional_display_facts = {
+                    "dedup_group_key": "critical_value:unhandled",
+                    "is_deduction_counted": True,
+                }
+            elif technical_errors:
+                final_state, reason_code = "technical_error", next(iter(technical_errors.values()))
             elif unmatched_dispositions or conflicting_event_keys:
                 final_state, reason_code = "data_gap", "association_failed"
             elif timing_issues:
@@ -809,6 +864,8 @@ def evaluate_critical_value_rules(
                     )
                 ):
                     final_state, reason_code = "non_compliant", "threshold_exceeded"
+            elif unverified_events:
+                final_state, reason_code = "data_gap", "semantic_extraction_unresolved"
             elif rule_id == "LX0609-06-04-02":
                 handled = bool(event_results) and all(
                     item["outcome"] == "handled" for item in event_results

@@ -10,6 +10,7 @@ from ..llm_token_budget import budget_guarded_executor
 from ..llm_task_roles import task_role_call
 
 import asyncio
+from collections import OrderedDict
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from enum import Enum
@@ -17,6 +18,7 @@ import json
 import logging
 from pathlib import Path
 import re
+import threading
 import time
 import traceback
 import unicodedata
@@ -24,10 +26,13 @@ from typing import Any, Mapping, Protocol, Sequence
 
 from .consultation_measure_check import check_consultation_measures
 from .consultation_order_scope import (
+    ORDER_WINDOW_LOOKAHEAD_DAYS,
+    ORDER_WINDOW_LOOKAHEAD_HOURS,
     build_consultation_defect_dedup_key,
     consultation_event_dedup_token,
     measure_is_declined,
     order_in_verification_window,
+    order_status_is_stopped,
     order_window_start,
 )
 from .consultation_disposition_record import (
@@ -437,6 +442,46 @@ def _exception_line(error: Exception) -> int:
     return trace.tb_lineno if trace is not None else 0
 
 
+_SCOPED_REQUIRED_SOURCES_LOCK = threading.Lock()
+_SCOPED_REQUIRED_SOURCES_STORE: "OrderedDict[tuple[str, str], tuple[str, ...]]" = OrderedDict()
+_MAX_SCOPED_REQUIRED_SOURCES_STORE = 256
+
+
+def record_consultation_scoped_required_sources(
+    snapshot_hash: str,
+    rule_id: str,
+    sources: Sequence[str],
+) -> tuple[str, ...]:
+    """Z11（B4 口径）：按 (snapshot_hash, rule_id) 登记该条会诊规则本次必需核验的来源集合，
+    供集成层 automatic_material_scope.py 读取（如纯检验建议无需强制要求 inpat_drug_order）。"""
+    clean_hash = str(snapshot_hash or "").strip()
+    clean_rule = str(rule_id or "").strip().upper()
+    cleaned = tuple(dict.fromkeys(str(s).strip() for s in sources if isinstance(s, str) and str(s).strip()))
+    if not clean_hash or not clean_rule or not cleaned:
+        return cleaned
+    key = (clean_hash, clean_rule)
+    with _SCOPED_REQUIRED_SOURCES_LOCK:
+        _SCOPED_REQUIRED_SOURCES_STORE[key] = cleaned
+        _SCOPED_REQUIRED_SOURCES_STORE.move_to_end(key)
+        while len(_SCOPED_REQUIRED_SOURCES_STORE) > _MAX_SCOPED_REQUIRED_SOURCES_STORE:
+            _SCOPED_REQUIRED_SOURCES_STORE.popitem(last=False)
+    return cleaned
+
+
+def get_consultation_scoped_required_sources(
+    snapshot_hash: str,
+    rule_id: str,
+) -> tuple[str, ...] | None:
+    """读取最近一次登记的会诊规则必需来源集合（供 automatic_material_scope.py 按建议语义核查覆盖）。"""
+    clean_hash = str(snapshot_hash or "").strip()
+    clean_rule = str(rule_id or "").strip().upper()
+    if not clean_hash or not clean_rule:
+        return None
+    with _SCOPED_REQUIRED_SOURCES_LOCK:
+        val = _SCOPED_REQUIRED_SOURCES_STORE.get((clean_hash, clean_rule))
+    return tuple(val) if val else None
+
+
 @dataclass(frozen=True)
 class NativeConsultationEpisodeExecutionResult:
     results: tuple[dict[str, Any], ...]
@@ -450,6 +495,7 @@ class NativeConsultationEpisodeExecutionResult:
     total_tokens: int = 0
     api_time: float = 0.0
     usage_observation_complete: bool = True
+    scoped_required_sources_by_rule: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -560,6 +606,8 @@ class _CandidateDocument:
     is_consultation_request_order: bool = False
     consultation_id: str = ""
     application_id: str = ""
+    order_status: str = ""
+    stop_time: "_ObservedTime | None" = None
 
 
 @dataclass(frozen=True)
@@ -580,6 +628,9 @@ class _CandidateProjection:
 class _StayWindow:
     admission_day: date | None
     horizon_day: date
+    horizon_time: "_ObservedTime | None" = None
+    discharge_time: "_ObservedTime | None" = None
+    horizon_basis: str = ""
 
     def contains(self, observed_time: "_ObservedTime") -> bool:
         return (
@@ -1348,14 +1399,20 @@ def _resolve_execution_stay_window(
         return rows
 
     horizon_rows = _rows(_STAY_HORIZON_SOURCE_KEY)
-    horizon = _parse_observed_time(horizon_rows[0].get("horizon_date"))
+    horizon_row = horizon_rows[0]
+    horizon = _parse_observed_time(horizon_row.get("horizon_date"))
     if horizon is None:
         raise _SourceGap()
+    horizon_precise = _parse_observed_time(
+        horizon_row.get("horizon_datetime") or horizon_row.get("horizon_date")
+    )
+    horizon_basis = _clean(horizon_row.get("basis"))
 
     # 所有候选已由同一住院三坐标限定，且后续还会逐条校验必须晚于会诊意见。
     # 因此入院登记未同步时不能把整个执行关联降为 data_gap；它只是不再提供
     # 可用的下界。评估终点仍必须来自同一 Snapshot 的权威 horizon。
     admission: _ObservedTime | None = None
+    discharge: _ObservedTime | None = None
     admission_observation = observations.get(_STAY_ADMISSION_SOURCE_KEY)
     if (
         admission_observation is not None
@@ -1368,15 +1425,53 @@ def _resolve_execution_stay_window(
             admission_rows = ()
         if len(admission_rows) == 1:
             admission = _parse_observed_time(admission_rows[0].get("admission_datetime"))
+            discharge = _parse_observed_time(
+                admission_rows[0].get("discharge_datetime")
+                or admission_rows[0].get("discharge_time")
+                or admission_rows[0].get("discharge_date")
+            )
+    if discharge is None and discharge_observation is not None and discharge_observation.query_state.value == "available":
+        try:
+            discharge_rows = evidence_materials.bounded_rows(_STAY_DISCHARGE_SOURCE_KEY)
+        except (EvidenceMaterialTruncated, EvidenceMaterialUnavailable):
+            discharge_rows = ()
+        if len(discharge_rows) == 1:
+            discharge = _parse_observed_time(
+                discharge_rows[0].get("discharge_datetime")
+                or discharge_rows[0].get("discharge_time")
+                or discharge_rows[0].get("discharge_date")
+            )
+    if discharge is None and horizon_basis == "discharge_date":
+        discharge = horizon_precise or horizon
     if admission is not None and admission.day > horizon.day:
         raise _SourceGap()
-    return _StayWindow(admission.day if admission is not None else None, horizon.day)
+    return _StayWindow(
+        admission.day if admission is not None else None,
+        horizon.day,
+        horizon_time=horizon_precise or horizon,
+        discharge_time=discharge,
+        horizon_basis=horizon_basis,
+    )
 
 
 def _canceled_execution_order(row: Mapping[str, Any]) -> bool:
+    status = _clean(row.get("order_status")).lower()
     return (
-        _clean(row.get("order_status")) in {"作废", "已作废", "撤销", "已撤销", "取消", "已取消"}
-        or any(_clean(row.get(field)) for field in ("canceled_datetime", "cancel_datetime", "cancel_time", "revoke_time"))
+        status in {
+            "作废", "已作废", "撤销", "已撤销", "撤回", "已撤回", "取消", "已取消",
+            "cancelled", "canceled", "revoked", "void", "voided",
+        }
+        or any(
+            _clean(row.get(field))
+            for field in (
+                "canceled_datetime",
+                "cancel_datetime",
+                "cancel_time",
+                "revoke_time",
+                "revoked_datetime",
+                "void_datetime",
+            )
+        )
     )
 
 
@@ -1619,6 +1714,12 @@ def _candidate_documents(
             if observed_time is None or not text or len(text) > text_limit:
                 source_is_complete = False
                 continue
+            order_status = _clean(row.get("order_status")) if is_order_source else ""
+            stop_time = (
+                _parse_observed_time(row.get("stop_datetime") or row.get("stop_time"))
+                if is_order_source
+                else None
+            )
             candidates.append(_CandidateDocument(
                 ref=f"{source_key}-{index}",
                 source_key=source_key,
@@ -1632,6 +1733,8 @@ def _candidate_documents(
                 ),
                 consultation_id=_clean(row.get("consultation_id")),
                 application_id=_clean(row.get("application_id")),
+                order_status=order_status,
+                stop_time=stop_time,
             ))
         if source_is_complete:
             source_complete_keys.add(source_key)
@@ -3424,6 +3527,8 @@ def _execution_prompt(
                     item.opinion_time,
                     continuation=_is_continuation_recommendation(item.recommendation),
                     window_start=item.window_start,
+                    order_status=candidate.order_status,
+                    stop_time=candidate.stop_time,
                 )
             elif candidate.observed_time.day > item.opinion_time.day:
                 include = True
@@ -4304,10 +4409,13 @@ def _order_in_execution_window(
     *,
     continuation: bool,
     window_start: date | None = None,
+    order_status: str = "",
+    stop_time: "_ObservedTime | None" = None,
 ) -> bool:
-    """口径（MEDQC-7-RULES-RESTORE-01）：会诊前 3 天至会诊后 24 小时（[-72h, +24h]）开立的医嘱。
+    """口径（MEDQC-7-RULES-RESTORE-01 + Z03）：会诊前 3 天至会诊后 24 小时（[-72h, +24h]）开立的医嘱。
 
-    “继续/维持”原治疗的建议允许更早开立的本次住院有效医嘱（不晚于会诊后 24 小时）。
+    “继续/维持”原治疗的建议允许更早开立的本次住院有效医嘱（不晚于会诊后 24 小时），
+    但会诊前已停用/已停止的旧医嘱不得证明继续治疗。
     """
 
     return order_in_verification_window(
@@ -4317,7 +4425,96 @@ def _order_in_execution_window(
         opinion_precise=opinion_time.precise,
         continuation=continuation,
         window_start_day=window_start,
+        order_stopped=order_status_is_stopped(order_status),
+        stop_time=stop_time.value if stop_time is not None else None,
+        stop_precise=stop_time.precise if stop_time is not None else True,
     )
+
+
+def _recommendation_execution_window_mature(
+    item: "_CompletedRecommendation",
+    stay_window: "_StayWindow | None",
+) -> bool:
+    """Z04：判断在院会诊建议是否已满 03-01-04 规定的 +24h 落实评价窗。
+
+    - 已出院（discharge_time 存在且不晚于评估时点）视为窗口已闭环成熟；
+    - 在院状态且具备精确 horizon_datetime 与 opinion_time 时，要求 horizon >= opinion + 24h；
+    - 在院状态且仅有日期级 horizon_date 时，要求 horizon_day > opinion_day + 1d（确保当日及未满 24h 窗口不提前扣分）。
+    """
+    if stay_window is None:
+        return True
+    horizon = stay_window.horizon_time or _ObservedTime(
+        datetime.combine(stay_window.horizon_day, datetime.min.time()), False
+    )
+    if stay_window.discharge_time is not None and stay_window.discharge_time.day <= horizon.day:
+        return True
+    if horizon.precise and item.opinion_time.precise:
+        return horizon.value >= item.opinion_time.value + timedelta(hours=ORDER_WINDOW_LOOKAHEAD_HOURS)
+    return horizon.day > item.opinion_time.day + timedelta(days=ORDER_WINDOW_LOOKAHEAD_DAYS)
+
+
+def _scoped_required_sources_for_023(
+    *,
+    completed_recommendations: Sequence["_CompletedRecommendation"],
+    assessments: Sequence["_ExecutionAssessment"] | None,
+    missing_measures_by_ref: Mapping[str, Sequence[str]],
+    evidence_materials: Luxian0609EvidenceMaterialStore | None,
+) -> tuple[str, ...]:
+    """Z11（B4 用户确认口径）：按 03-01-04 实际未落实建议的医学语义类型计算必需核验来源集合。
+
+    - 纯检验/检查类建议（action_type == 'test'）须核实非药品医嘱、检验/检查执行与病程书面处置，
+      无需强制要求 inpat_drug_order 来源覆盖完整；
+    - 药物、转科、混合或未定建议保留全量四源（含 inpat_drug_order）。
+    """
+    full_default = (
+        "inpat_drug_order",
+        "inpat_nondrug_order",
+        "daily_course_record",
+        "senior_course_record",
+    )
+    if not completed_recommendations:
+        return full_default
+    assess_by_ref = {item.recommendation_ref: item for item in (assessments or ())}
+    defect_items: list[_CompletedRecommendation] = []
+    for item in completed_recommendations:
+        ref = item.recommendation.recommendation_ref
+        if missing_measures_by_ref.get(ref):
+            defect_items.append(item)
+            continue
+        assessment = assess_by_ref.get(ref)
+        if assessment is None:
+            continue
+        if assessment.execution_record_state in {"generic_trace", "copied_opinion"}:
+            defect_items.append(item)
+        elif assessment.execution_record_state == "no_trace" and not assessment.execution_refs:
+            defect_items.append(item)
+        elif assessment.execution_record_state == "no_trace" and assessment.execution_state == "linked_vague":
+            defect_items.append(item)
+    target_items = defect_items or list(completed_recommendations)
+    required: list[str] = ["inpat_nondrug_order", "daily_course_record", "senior_course_record"]
+    needs_drug = False
+    for item in target_items:
+        action_type = item.recommendation.action_type
+        if action_type in {"medication", "transfer", "other"} or action_type not in _ACTION_TYPE_SOURCE_KEYS:
+            needs_drug = True
+        elif action_type == "test":
+            for extra_src in ("labtest_master", "labtest_item_report"):
+                if (
+                    evidence_materials is not None
+                    and evidence_materials.has_source(extra_src)
+                    and extra_src not in required
+                ):
+                    required.append(extra_src)
+        elif action_type == "procedure":
+            if (
+                evidence_materials is not None
+                and evidence_materials.has_source("surgery_record")
+                and "surgery_record" not in required
+            ):
+                required.append("surgery_record")
+    if needs_drug:
+        return full_default
+    return tuple(required)
 
 
 def _in_order_window_days(
@@ -4667,6 +4864,7 @@ def _order_execution_view(
     assessments: Sequence["_ExecutionAssessment"] | None,
     *,
     excluded_refs: frozenset[str] = frozenset(),
+    verified_refs: frozenset[str] = frozenset(),
 ) -> tuple[tuple["_CompletedRecommendation", ...], tuple["_ExecutionAssessment", ...] | None]:
     """023 只按医嘱核对：剔除非医嘱类建议，并把病程痕迹从执行证据中去掉。
 
@@ -4674,6 +4872,8 @@ def _order_execution_view(
     的措施都已写明不执行时不纳入核对；只免部分措施时，其余措施仍须有医嘱，会诊文书
     本身不再作为整条建议的执行证据。医嘱候选在二阶段已按会诊记录前3天至当天的
     窗口过滤，这里只保留医嘱引用。条件式建议没有对应医嘱时视为条件未成立，不纳入核对。
+    Z01：逐项措施核对已证实由受控病程/报告落实或合理不采纳的建议（verified_refs）保留在
+    核对清单内作为具体执行（specific_trace），不得归入“条件未成立”排除列表。
     """
 
     in_scope = tuple(
@@ -4688,17 +4888,24 @@ def _order_execution_view(
     kept: list[_CompletedRecommendation] = []
     for item in in_scope:
         kept.append(item)
-        assessment = by_ref.get(item.recommendation.recommendation_ref)
+        rec_ref = item.recommendation.recommendation_ref
+        assessment = by_ref.get(rec_ref)
         if item.stay_execution_refs:
             # 住院期间的手术记录或写明患方决定的病程即为具体执行证据。
             view.append(replace(
-                assessment or _unknown_execution_assessment(item.recommendation.recommendation_ref),
+                assessment or _unknown_execution_assessment(rec_ref),
                 execution_state="linked_specific", execution_record_state="specific_trace",
                 trace_refs=item.stay_execution_refs, execution_refs=(), context_only_refs=(),
             ))
             continue
         if assessment is None:
-            view.append(_unknown_execution_assessment(item.recommendation.recommendation_ref))
+            view.append(_unknown_execution_assessment(rec_ref))
+            continue
+        if rec_ref in verified_refs and (
+            assessment.execution_record_state == "specific_trace"
+            or assessment.execution_state == "linked_specific"
+        ):
+            view.append(assessment)
             continue
         if _declined_by_record_semantics(item, assessment):
             kept.pop()
@@ -4822,12 +5029,20 @@ def _apply_order_measure_check(
     already_excluded: frozenset[str],
     source_incomplete_keys: frozenset[str],
     checked_refs: frozenset[str] | None = None,
+    already_verified: frozenset[str] = frozenset(),
 ) -> tuple[tuple[str, str], frozenset[str]]:
-    """把 023 逐措施结果并回建议级结论，并保留拆分/协议失败。"""
+    """把 023 逐措施结果并回建议级结论，并保留拆分/协议失败。
+
+    Z01：逐项核对已由受控证据确认落实/合理不采纳的建议不再混入 excluded（避免误报“条件未成立”）；
+    Z05：初判因非药品医嘱覆盖未证落入 candidate_scope_incomplete 时，若逐项核对通过已取得病程
+    书面证据证实全部建议已落实，可升级为 compliant；若仍有缺项则严格保留 candidate_scope_incomplete。
+    """
 
     if outcome.state == "skipped":
         return status, already_excluded
     if outcome.state != "ready":
+        if status == ("data_gap", "candidate_scope_incomplete"):
+            return status, already_excluded
         if (
             status[0] == "non_compliant"
             and outcome.state == "unresolved"
@@ -4840,7 +5055,9 @@ def _apply_order_measure_check(
             checked = checked_refs or frozenset(
                 item.recommendation.recommendation_ref for item in completed
             )
-            order_completed, order_assessments = _order_execution_view(completed, assessments)
+            order_completed, order_assessments = _order_execution_view(
+                completed, assessments, excluded_refs=already_excluded, verified_refs=already_verified,
+            )
             remaining_completed = tuple(
                 item for item in order_completed
                 if item.recommendation.recommendation_ref not in checked
@@ -4859,7 +5076,9 @@ def _apply_order_measure_check(
         return ("data_gap", "semantic_extraction_unresolved"), already_excluded
 
     filtered_outcome = _drop_conditional_missing_measures(outcome, completed)
-    order_completed, order_assessments = _order_execution_view(completed, assessments)
+    order_completed, order_assessments = _order_execution_view(
+        completed, assessments, excluded_refs=already_excluded, verified_refs=already_verified,
+    )
     view_by_ref = {
         item.recommendation_ref: item for item in order_assessments or ()
     }
@@ -4881,22 +5100,16 @@ def _apply_order_measure_check(
         item.recommendation.recommendation_ref for item in completed
     )
     verified_refs = frozenset(getattr(outcome, "verified_refs", ()) or ())
-    resolved_compliant_refs: set[str] = set()
+    resolved_compliant_refs: set[str] = set(already_verified)
     for item in completed:
         ref = item.recommendation.recommendation_ref
         if ref in checked and ref in outcome.missing_measures and not filtered_outcome.missing_measures.get(ref):
             assessment = view_by_ref.get(ref)
             if _is_stay_level_recommendation(item.recommendation):
                 excluded.add(ref)
-            elif (
-                ref in verified_refs
-                and assessment is not None
-                and assessment.execution_state == "absent"
-                and not assessment.execution_refs
-                and not assessment.trace_refs
-            ):
+            elif ref in verified_refs:
                 # 逐项语义核对器通过真实受控证据（医嘱/检查检验报告/后续病程合理不采纳）
-                # 确认该建议全部措施已闭环：按已落实合规处理，绝不归入不适用。
+                # 确认该建议全部措施已闭环：按已落实合规处理，绝不归入“条件未成立”排除项。
                 resolved_compliant_refs.add(ref)
 
     remaining_missing = {
@@ -4904,7 +5117,7 @@ def _apply_order_measure_check(
         for ref, measures in filtered_outcome.missing_measures.items()
         if measures
     }
-    effective_excluded = frozenset(excluded | resolved_compliant_refs)
+    effective_excluded = frozenset(excluded)
     if remaining_missing:
         if status[0] != "compliant":
             return status, effective_excluded
@@ -4931,11 +5144,13 @@ def _apply_order_measure_check(
         item
         for item in order_completed
         if item.recommendation.recommendation_ref not in effective_excluded
+        and item.recommendation.recommendation_ref not in resolved_compliant_refs
     )
     kept_assessments = tuple(
         item
         for item in order_assessments or ()
         if item.recommendation_ref not in effective_excluded
+        and item.recommendation_ref not in resolved_compliant_refs
     )
     if not kept_completed and (
         resolved_compliant_refs
@@ -5842,6 +6057,7 @@ async def _execute_consultation_episode_rules(
     # 023 逐项核对查出的“当日未开立医嘱”措施，供客户展示逐条说明原因。
     measure_missing_by_ref: dict[str, tuple[str, ...]] = {}
     measure_excluded_refs: frozenset[str] = frozenset()
+    measure_verified_refs: set[str] = set()
     embedded_decision_refs: frozenset[str] = frozenset()
     # 意见时间缺失或不在住院窗口内的会诊（仅限受影响会诊，不使整批失败）。
     unresolved_episode_refs: list[str] = []
@@ -6628,16 +6844,21 @@ async def _execute_consultation_episode_rules(
                 )
             if (
                 "LX0609-03-01-04" in stage_two_rule_ids
-                and statuses.get("LX0609-03-01-04", ("",))[0]
-                in {"compliant", "non_compliant"}
+                and (
+                    statuses.get("LX0609-03-01-04", ("",))[0] in {"compliant", "non_compliant"}
+                    or (
+                        statuses.get("LX0609-03-01-04") == ("data_gap", "candidate_scope_incomplete")
+                        and bool(stay_decision_course_candidates)
+                    )
+                )
                 and execution_candidate_projection is not None
                 and llm_client is not None
             ):
                 # 用户口径（2026-10-12）：建议所列多项措施任一无住院医嘱即判不合规。
-                # 初判合规者照常逐项核对；初判不合规者只补核需拆项的条件/部分拒绝建议。
-                # 必要补核失败或漏拆且无其他已证实普通缺项时改判资料不足。
-                # 用户口径（2026-10-20）：只核医嘱类建议，窗口为会诊前 3 天至当天；
-                # “继续/维持”可使用更早的在院医嘱。
+                # 初判合规者照常逐项核对；初判不合规者或因医嘱覆盖未证落入 candidate_scope_incomplete
+                # 但已取得病程书面完成证据者（Z05），均允许进入逐项核对器确认书面落实或合理不采纳。
+                # 用户口径（2026-10-20）：只核医嘱类建议，窗口为会诊前 3 天至会诊后 24 小时；
+                # “继续/维持”可使用更早的在院有效医嘱。
                 measure_candidates = tuple(
                     candidate for candidate in execution_candidate_projection.candidates
                     if candidate.source_key in {
@@ -6649,8 +6870,8 @@ async def _execute_consultation_episode_rules(
                     }
                 )
                 measure_scope = _measure_check_scope(completed_recommendations, order_assessments)
-                if statuses["LX0609-03-01-04"][0] == "non_compliant":
-                    # 初判不合规时：除条件/部分拒绝/手术转科外，当存在后续病程、出院记录、
+                if statuses["LX0609-03-01-04"][0] in {"non_compliant", "data_gap"}:
+                    # 初判不合规或医嘱覆盖未证时：除条件/部分拒绝/手术转科外，当存在后续病程、出院记录、
                     # 会诊记录或检查检验报告时，也允许逐项核对器确认有合理理由的不采纳或已完成报告。
                     has_supplemental_evidence = bool(
                         stay_decision_course_candidates
@@ -6681,7 +6902,7 @@ async def _execute_consultation_episode_rules(
                         documents_by_ref=documents_by_ref,
                     )
                     if (
-                        statuses["LX0609-03-01-04"][0] == "non_compliant"
+                        statuses["LX0609-03-01-04"][0] in {"non_compliant", "data_gap"}
                         and not any(measure_allowed_refs.values())
                         and not any(_needs_measure_scope_refinement(item) for item in measure_completed)
                     ):
@@ -6713,6 +6934,44 @@ async def _execute_consultation_episode_rules(
                         for ref, measures in filtered_measure_outcome.missing_measures.items()
                         if measures
                     )
+                    if measure_outcome.state == "ready":
+                        verified_ev_map = getattr(measure_outcome, "verified_evidence_refs", None) or {}
+                        newly_verified = frozenset(
+                            ref for ref in (getattr(measure_outcome, "verified_refs", ()) or ())
+                            if not filtered_measure_outcome.missing_measures.get(ref)
+                        )
+                        if newly_verified:
+                            measure_verified_refs.update(newly_verified)
+                            # Z01：将逐项核对确认已落实的建议升级为具体执行（保留受控病程/报告证据引用），
+                            # 不再误丢进 excluded_recommendations 报成“条件未成立”。
+                            order_assessments = tuple(
+                                replace(
+                                    item,
+                                    execution_state="linked_specific",
+                                    execution_record_state="specific_trace",
+                                    execution_refs=tuple(
+                                        dict.fromkeys((
+                                            *item.execution_refs,
+                                            *(
+                                                r for r in verified_ev_map.get(item.recommendation_ref, ())
+                                                if r.startswith(_RELIABLE_EXECUTION_REF_PREFIXES)
+                                            ),
+                                        ))
+                                    ),
+                                    trace_refs=tuple(
+                                        dict.fromkeys((
+                                            *item.trace_refs,
+                                            *(
+                                                r for r in verified_ev_map.get(item.recommendation_ref, ())
+                                                if not r.startswith(_RELIABLE_EXECUTION_REF_PREFIXES)
+                                            ),
+                                        ))
+                                    ),
+                                )
+                                if item.recommendation_ref in newly_verified
+                                else item
+                                for item in (order_assessments or ())
+                            )
                     statuses["LX0609-03-01-04"], measure_excluded_refs = (
                         _apply_order_measure_check(
                             statuses["LX0609-03-01-04"],
@@ -6725,6 +6984,7 @@ async def _execute_consultation_episode_rules(
                                 item.recommendation.recommendation_ref
                                 for item in measure_completed
                             ),
+                            already_verified=frozenset(measure_verified_refs),
                         )
                     )
     if unresolved_episode_refs:
@@ -6756,7 +7016,10 @@ async def _execute_consultation_episode_rules(
                 continue
         if cap_truncated_refs:
             view_completed, view_assessments = _order_execution_view(
-                completed_recommendations, order_assessments, excluded_refs=measure_excluded_refs,
+                completed_recommendations,
+                order_assessments,
+                excluded_refs=measure_excluded_refs,
+                verified_refs=frozenset(measure_verified_refs),
             )
             unresolved_refs = {
                 item.recommendation_ref for item in view_assessments or ()
@@ -6786,7 +7049,10 @@ async def _execute_consultation_episode_rules(
             }
             if unresolved_refs or missing_measure_refs:
                 view_completed, view_assessments = _order_execution_view(
-                    completed_recommendations, order_assessments, excluded_refs=measure_excluded_refs,
+                    completed_recommendations,
+                    order_assessments,
+                    excluded_refs=measure_excluded_refs,
+                    verified_refs=frozenset(measure_verified_refs),
                 )
                 verified_status = _execution_quality_outcome(
                     assessments=view_assessments,
@@ -6798,6 +7064,80 @@ async def _execute_consultation_episode_rules(
                     if verified_status[0] == "non_compliant" or any(measure_missing_by_ref.values())
                     else ("data_gap", "candidate_scope_incomplete")
                 )
+    # Z04：在院会诊当日未满 03-01-04 规定的 +24h 落实评价窗时，严禁提前判违规；
+    # 仅当所有未落实建议均未到评价窗到期时点，输出 evaluation_window_not_mature（由下游投影为 S06）。
+    if (
+        "LX0609-03-01-04" in selected
+        and statuses.get("LX0609-03-01-04", ("",))[0] == "non_compliant"
+        and completed_recommendations
+        and execution_stay_window is not None
+    ):
+        view_completed_z04, view_assessments_z04 = _order_execution_view(
+            completed_recommendations,
+            order_assessments,
+            excluded_refs=measure_excluded_refs,
+            verified_refs=frozenset(measure_verified_refs),
+        )
+        assess_map_z04 = {
+            item.recommendation_ref: item for item in (view_assessments_z04 or ())
+        }
+        has_mature_or_positive_defect = False
+        has_immature_missing = False
+        for item in view_completed_z04:
+            rec_ref = item.recommendation.recommendation_ref
+            assessment = assess_map_z04.get(rec_ref)
+            is_generic_defect = (
+                assessment is not None
+                and assessment.execution_record_state in {"generic_trace", "copied_opinion"}
+                and bool(assessment.trace_refs)
+            ) or (
+                assessment is not None
+                and assessment.execution_record_state == "no_trace"
+                and assessment.execution_state == "linked_vague"
+                and bool(assessment.execution_refs)
+            )
+            if is_generic_defect:
+                has_mature_or_positive_defect = True
+                break
+            is_missing_defect = bool(measure_missing_by_ref.get(rec_ref)) or (
+                assessment is not None
+                and assessment.execution_record_state == "no_trace"
+                and not assessment.execution_refs
+                and not assessment.trace_refs
+                and assessment.execution_state == "absent"
+            )
+            if not is_missing_defect:
+                continue
+            if _recommendation_execution_window_mature(item, execution_stay_window):
+                has_mature_or_positive_defect = True
+                break
+            has_immature_missing = True
+        if has_immature_missing and not has_mature_or_positive_defect:
+            statuses["LX0609-03-01-04"] = ("data_gap", "evaluation_window_not_mature")
+    # Z11（B4 口径）：为 03-01-04 计算并声明按建议医学语义类型限定的必需核验来源集合
+    scoped_required_sources_023: tuple[str, ...] = ()
+    if (
+        "LX0609-03-01-04" in selected
+        and completed_recommendations
+    ):
+        view_completed_z11, view_assessments_z11 = _order_execution_view(
+            completed_recommendations,
+            order_assessments,
+            excluded_refs=measure_excluded_refs,
+            verified_refs=frozenset(measure_verified_refs),
+        )
+        scoped_required_sources_023 = _scoped_required_sources_for_023(
+            completed_recommendations=view_completed_z11,
+            assessments=view_assessments_z11,
+            missing_measures_by_ref=measure_missing_by_ref,
+            evidence_materials=evidence_materials,
+        )
+        if evidence_snapshot is not None and scoped_required_sources_023:
+            record_consultation_scoped_required_sources(
+                evidence_snapshot.snapshot_hash,
+                "LX0609-03-01-04",
+                scoped_required_sources_023,
+            )
     link_diagnostics = _link_diagnostics(
         completed_recommendations=completed_recommendations,
         projection=execution_candidate_projection,
@@ -6818,9 +7158,20 @@ async def _execute_consultation_episode_rules(
         )
         if rule_id == "LX0609-03-01-03" and explicit_022_documents:
             item["metadata"]["executor_type"] = "program"
+        if rule_id == "LX0609-03-01-04" and scoped_required_sources_023:
+            item["metadata"]["scoped_required_sources"] = list(scoped_required_sources_023)
         results.append(item)
     decisions: list[RuleDecision] = []
     material_binding_failure_rule_ids: set[str] = set()
+    all_023_candidates = (
+        tuple(execution_candidate_projection.candidates)
+        + tuple(
+            item for item in stay_decision_course_candidates
+            if item.ref not in {c.ref for c in execution_candidate_projection.candidates}
+        )
+        if execution_candidate_projection is not None
+        else ()
+    )
     if evidence_snapshot is not None:
         for rule_id in selected:
             if rule_id not in typed:
@@ -6830,6 +7181,7 @@ async def _execute_consultation_episode_rules(
                     _order_execution_view(
                         completed_recommendations, order_assessments,
                         excluded_refs=measure_excluded_refs,
+                        verified_refs=frozenset(measure_verified_refs),
                     )
                     if rule_id == "LX0609-03-01-04"
                     else (completed_recommendations, execution_assessments)
@@ -6843,7 +7195,9 @@ async def _execute_consultation_episode_rules(
                     completed_recommendations=rule_completed,
                     assessments=rule_assessments,
                     candidates=(
-                        execution_candidate_projection.candidates
+                        all_023_candidates
+                        if rule_id == "LX0609-03-01-04"
+                        else execution_candidate_projection.candidates
                         if execution_candidate_projection is not None
                         else ()
                     ),
@@ -6898,6 +7252,7 @@ async def _execute_consultation_episode_rules(
             _order_execution_view(
                 completed_recommendations, order_assessments,
                 excluded_refs=measure_excluded_refs,
+                verified_refs=frozenset(measure_verified_refs),
             )
             if rule_id == "LX0609-03-01-04"
             else (completed_recommendations, execution_assessments)
@@ -6910,10 +7265,17 @@ async def _execute_consultation_episode_rules(
                     status=statuses[rule_id][0],
                     episodes=episodes,
                     completed_recommendations=rule_completed,
-                    assessments=rule_assessments,
+                    assessments=(
+                        None
+                        if rule_id == "LX0609-03-01-04"
+                        and statuses[rule_id] == ("data_gap", "evaluation_window_not_mature")
+                        else rule_assessments
+                    ),
                     documents=documents,
                     candidates=(
-                        execution_candidate_projection.candidates
+                        all_023_candidates
+                        if rule_id == "LX0609-03-01-04"
+                        else execution_candidate_projection.candidates
                         if execution_candidate_projection is not None
                         else ()
                     ),
@@ -6951,6 +7313,7 @@ async def _execute_consultation_episode_rules(
             completed_recommendations,
             order_assessments,
             excluded_refs=measure_excluded_refs,
+            verified_refs=frozenset(measure_verified_refs),
         )
         dedup_keys_023 = _consultation_023_dedup_event_keys(
             completed_recommendations=rule_023_completed,
@@ -7024,6 +7387,11 @@ async def _execute_consultation_episode_rules(
         llm_call_count=calls,
         prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
         total_tokens=total_tokens, api_time=api_time,
+        scoped_required_sources_by_rule=(
+            (("LX0609-03-01-04", scoped_required_sources_023),)
+            if scoped_required_sources_023
+            else ()
+        ),
     )
 
 
@@ -7226,6 +7594,12 @@ async def _execute_luxian_0609_native_consultation_episode_rules_uncached(
         completion_tokens=sum(part.completion_tokens for part in parts),
         total_tokens=sum(part.total_tokens for part in parts), api_time=sum(part.api_time for part in parts),
         usage_observation_complete=all(part.usage_observation_complete for part in parts),
+        scoped_required_sources_by_rule=tuple(
+            sorted(
+                (item for part in parts for item in part.scoped_required_sources_by_rule),
+                key=lambda item: order[item[0]],
+            )
+        ),
     )
 
 
@@ -7771,12 +8145,46 @@ async def _execute_disposition_rule(
                 DISPOSITION_RECORD_RULE_ID,
             )
             outcome = DispositionRecordOutcome("technical_error", "executor_exception")
+    if outcome.status == "technical_error" and outcome.followup_failure_stage:
+        logger.warning(
+            "LX0609 会诊后续病程补核技术异常隔离: stage=%s rule_id=%s reason_code=%s "
+            "affected_docs=%d affected_actions=%d affected_keys=%s",
+            outcome.followup_failure_stage,
+            DISPOSITION_RECORD_RULE_ID,
+            outcome.reason,
+            outcome.followup_affected_document_count,
+            outcome.followup_affected_action_count,
+            ",".join(outcome.followup_affected_measure_keys),
+        )
+        if evidence_snapshot is not None:
+            from ..qc_workspace.execution_failure import (
+                build_model_failure_diagnostics,
+                record_model_failure_diagnostics,
+            )
+
+            val_code = outcome.followup_failure_validation_code
+            record_model_failure_diagnostics(
+                evidence_snapshot.snapshot_hash,
+                DISPOSITION_RECORD_RULE_ID,
+                build_model_failure_diagnostics(
+                    rule_id=DISPOSITION_RECORD_RULE_ID,
+                    execution_stage=outcome.followup_failure_stage,
+                    error_subtype=outcome.reason,
+                    model_called=outcome.llm_call_count > 0,
+                    prompt_tokens=outcome.prompt_tokens,
+                    completion_tokens=outcome.completion_tokens,
+                    validation_codes=(val_code,) if val_code else None,
+                    executor_type="hybrid",
+                    response_truncated=(outcome.reason == "model_output_truncated"),
+                    evidence_verified=False if val_code == "evidence_grounding_failed" else None,
+                ),
+            )
     new = _finish(
         selected=(DISPOSITION_RECORD_RULE_ID,), status=outcome.status, reason_code=outcome.reason,
         evidence_snapshot=evidence_snapshot,
         decision_rule_ids=frozenset(typed.intersection({DISPOSITION_RECORD_RULE_ID})),
-        fact_refs_by_rule={DISPOSITION_RECORD_RULE_ID: outcome.fact_refs},
-        positive_document_refs_by_rule={DISPOSITION_RECORD_RULE_ID: positive_document_refs},
+        fact_refs_by_rule={DISPOSITION_RECORD_RULE_ID: () if outcome.status == "technical_error" else outcome.fact_refs},
+        positive_document_refs_by_rule={DISPOSITION_RECORD_RULE_ID: () if outcome.status == "technical_error" else positive_document_refs},
         affirmative_applicability_by_rule=(
             {DISPOSITION_RECORD_RULE_ID: True} if affirmative_absence_na else None
         ),

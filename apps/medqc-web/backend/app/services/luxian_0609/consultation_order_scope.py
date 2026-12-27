@@ -25,9 +25,22 @@ ORDER_WINDOW_LOOKAHEAD_HOURS = 24
 ORDER_WINDOW_LOOKAHEAD_DAYS = 1
 
 _NORMALIZE_PATTERN = re.compile(r"[^一-鿿A-Za-z0-9]+")
+# 仅剥离引导动作词与纯执行时机修饰副词（如“明晨”“今日”“尽快”等），
+# 绝不剥离具有临床项目区分度的限定词（如“空腹”“餐后”“术前”“术后”“左”“右”“停用”等）。
 _OBJECT_LEADING_PATTERN = re.compile(
-    r"^(?:建议|可|请|考虑|予以|给予|予|加用|使用|应用|口服|静脉|静推|静滴|完善|复查|查|行|做|进行|接受|继续|维持|该|此|上述|相关|进一步|再)+"
+    r"^(?:建议|可|请|考虑|予以|给予|予|加用|使用|应用|口服|静脉|静推|静滴|完善|复查|查|行|做|进行|接受|继续|维持|该|此|上述|相关|进一步|再|"
+    r"今日|今晨|今早|今晚|今天|明晨|明早|明日|明天|次日|次晨|立即|即刻|尽快|尽早|及时|择期|择日|适时|目前|现)+"
 )
+_STOPPED_ORDER_STATUSES = frozenset({
+    "停止",
+    "已停止",
+    "停嘱",
+    "已停嘱",
+    "停用",
+    "已停用",
+    "stopped",
+    "discontinued",
+})
 _GENERIC_MEASURE_PATTERN = re.compile(r"(?:检查|治疗|操作|处理|手术治疗)+")
 # 同一措施的常见异名；只收录在真实会诊记录中出现过的写法。
 _MEASURE_ALIASES = (
@@ -97,6 +110,11 @@ def order_window_bounds(
     )
 
 
+def order_status_is_stopped(order_status: str | None) -> bool:
+    """判断医嘱状态是否明确为已停止/已停用。"""
+    return str(order_status or "").strip().lower() in _STOPPED_ORDER_STATUSES
+
+
 def order_in_verification_window(
     order_time: datetime,
     opinion_time: datetime,
@@ -105,13 +123,17 @@ def order_in_verification_window(
     opinion_precise: bool = True,
     continuation: bool = False,
     window_start_day: date | None = None,
+    order_stopped: bool = False,
+    stop_time: datetime | None = None,
+    stop_precise: bool = True,
 ) -> bool:
     """判断住院医嘱是否落入 LX0609-03-01-04 核对窗口（会诊前 3 天至会诊后 24 小时）。
 
     - 双方均为精确时间时按严格 [-72h, +24h] 计算；
     - 任一侧仅有自然日时按 [opinion_day - 3d, opinion_day + 1d] 计算；
     - continuation=True（建议明确要求继续/维持原治疗）允许窗口起点之前的在院有效医嘱，
-      但仍要求不晚于会诊后 24 小时上限。
+      但仍要求不晚于会诊后 24 小时上限，且该旧医嘱在会诊时必须仍处于有效执行状态
+      （Z03：会诊前已停用/已停止的旧医嘱绝不得证明继续治疗）。
     """
 
     if order_precise and opinion_precise:
@@ -119,13 +141,36 @@ def order_in_verification_window(
         upper = opinion_time + timedelta(hours=ORDER_WINDOW_LOOKAHEAD_HOURS)
         if order_time > upper:
             return False
-        return continuation or order_time >= lower
+        within_standard_window = order_time >= lower
+        if not (continuation or within_standard_window):
+            return False
+        if continuation:
+            if stop_time is not None:
+                stopped_before_opinion = (
+                    stop_time < opinion_time
+                    if stop_precise
+                    else stop_time.date() < opinion_time.date()
+                )
+                if stopped_before_opinion:
+                    return False
+            elif order_stopped and order_time < opinion_time:
+                return False
+        return True
 
     upper_day = opinion_time.date() + timedelta(days=ORDER_WINDOW_LOOKAHEAD_DAYS)
     if order_time.date() > upper_day:
         return False
     lower_day = window_start_day or order_window_start(opinion_time.date())
-    return continuation or order_time.date() >= lower_day
+    within_standard_window = order_time.date() >= lower_day
+    if not (continuation or within_standard_window):
+        return False
+    if continuation:
+        if stop_time is not None:
+            if stop_time.date() < opinion_time.date():
+                return False
+        elif order_stopped and order_time.date() < opinion_time.date():
+            return False
+    return True
 
 
 def consultation_event_dedup_token(doc_or_row: Mapping[str, Any]) -> str:
