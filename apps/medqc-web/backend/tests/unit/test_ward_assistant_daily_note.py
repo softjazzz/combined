@@ -2491,6 +2491,137 @@ async def test_codex_r7_full_sentence_semantic_medication_event_and_rewrite_pari
     await _run_case(raw_time, "10:00 头孢曲松已静滴完成。", ("U",), expect_needs_verify=False, expect_calls=1, via_rewrite=True)
 
 
+@pytest.mark.asyncio
+async def test_codex_r8_short_quote_time_preservation_and_clinical_prefix_isolation(monkeypatch):
+    """Codex R7/R8 永久回归：
+    1) P1：带句号短引文必须还原护理原文完整分句时钟，缺失对应时间证据时严禁放行（生成与改写双链路）；
+    2) P2：前置普通病情描述（如“09:00 无明显不适，”“患者状态平稳，”）不得被误合并为给药事件。
+    """
 
+    async def _probe_r8(
+        raw: str,
+        body: str,
+        quote: str,
+        evidence_time: str,
+        *,
+        expect_needs_verify: bool,
+        expect_calls: int | None = None,
+        record_datetime: str = "2026-04-04T10:05:00",
+        via_rewrite: bool = False,
+    ) -> None:
+        rows = _make_sample_rows()
+        rows["nursing_record"] = [
+            {
+                "document_id": "nr-r8",
+                "document_title": "护理执行记录",
+                "record_datetime": record_datetime,
+                "record_content": raw,
+            }
+        ]
+        _patch_rows(monkeypatch, rows)
+        kw = dict(note_type="daily_course", window="24", now=NOW.replace(hour=11, minute=30))
+        prep = svc.prepare_daily_note(CASE, **kw)
+        sid = next(s["source_id"] for s in prep["sources"] if s["table"] == "nursing_record")
+        entry = {
+            "paragraph_index": 0,
+            "drug_name": "头孢曲松",
+            "claim_status": "completed",
+            "source_id": sid,
+            "evidence_quote": quote,
+            "evidence_status": "completed",
+            "evidence_time": evidence_time,
+        }
+        calls: list[int] = []
 
+        async def _stub(prompt: str, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                out = {
+                    "title": "日常病程记录",
+                    "paragraphs": [{"text": body, "citation_ids": [sid]}],
+                    "extracted_plans": [],
+                    "medication_execution_evidence": [entry],
+                }
+            else:
+                out = {"verdicts": []}
+            return {"content": json.dumps(out, ensure_ascii=False)}
+
+        if via_rewrite:
+            res = await svc.rewrite_daily_note(
+                CASE,
+                **kw,
+                paragraphs=[{"text": "原草稿。", "citation_ids": [sid]}],
+                rewrite_style="concise",
+                selected_source_ids=[sid],
+                expected_catalog_version=prep["catalog_version"],
+                llm_caller=_stub,
+            )
+        else:
+            res = await svc.generate_daily_note(
+                CASE,
+                **kw,
+                selected_source_ids=[sid],
+                expected_catalog_version=prep["catalog_version"],
+                llm_caller=_stub,
+            )
+
+        assert res["paragraphs"][0]["needs_verify"] is expect_needs_verify, (
+            f"mode={'rewrite' if via_rewrite else 'generate'} body={body!r} quote={quote!r} time={evidence_time!r}"
+        )
+        assert res["quality_checks"]["passed"] is (not expect_needs_verify)
+        if expect_calls is not None:
+            assert len(calls) == expect_calls, f"calls mismatch for {body!r}: {len(calls)} != {expect_calls}"
+
+    raw = "09:00 头孢曲松因皮疹暂停，10:00 头孢曲松已静滴完成。"
+    wrong = "09:00，头孢曲松已静滴完成。"
+    valid = "10:00 头孢曲松已静滴完成。"
+    short = "头孢曲松已静滴完成"
+
+    # Codex R7 全部 7 场景 × (generate + rewrite) = 14 项全量覆盖
+    for via_rewrite in (False, True):
+        # P1：带句号短引文（无 evidence_time / 伪造 evidence_time='09:00'）均必须拦截
+        await _probe_r8(raw, wrong, short + "。", "", expect_needs_verify=True, via_rewrite=via_rewrite)
+        await _probe_r8(raw, wrong, short + "。", "09:00", expect_needs_verify=True, via_rewrite=via_rewrite)
+        # 对照：无句号短引文、完整引文、正向有效草稿
+        await _probe_r8(raw, wrong, short, "", expect_needs_verify=True, via_rewrite=via_rewrite)
+        await _probe_r8(raw, wrong, valid, "10:00", expect_needs_verify=True, via_rewrite=via_rewrite)
+        await _probe_r8(raw, valid, valid, "10:00", expect_needs_verify=False, expect_calls=1, via_rewrite=via_rewrite)
+        # P2：前置普通病情描述（含带时钟与不带时钟）不得被误合并为给药事件，且不触发多余复核调用
+        await _probe_r8(
+            raw,
+            "09:00 无明显不适，" + valid,
+            valid,
+            "10:00",
+            expect_needs_verify=False,
+            expect_calls=1,
+            via_rewrite=via_rewrite,
+        )
+        await _probe_r8(
+            raw,
+            "患者状态平稳，" + valid,
+            valid,
+            "10:00",
+            expect_needs_verify=False,
+            expect_calls=1,
+            via_rewrite=via_rewrite,
+        )
+
+    # P1 补充边界：护理原文完全不含时钟且记录时间(10:05)不匹配草稿声称的 09:00 -> 必须待核实；记录时间确为 09:00 -> 正常放行
+    await _probe_r8(
+        "头孢曲松已静滴完成。",
+        wrong,
+        "头孢曲松已静滴完成。",
+        "09:00",
+        record_datetime="2026-04-04T10:05:00",
+        expect_needs_verify=True,
+    )
+    await _probe_r8(
+        "头孢曲松已静滴完成。",
+        wrong,
+        "头孢曲松已静滴完成。",
+        "09:00",
+        record_datetime="2026-04-04T09:00:00",
+        expect_needs_verify=False,
+        expect_calls=1,
+    )
 

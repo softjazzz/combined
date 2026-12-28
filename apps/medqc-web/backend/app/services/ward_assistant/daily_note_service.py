@@ -207,9 +207,13 @@ _DRUG_STOP_WORDS_RE = re.compile(
 _DRUG_FORM_PREFIX_RE = re.compile(r"^(?:注射用|静滴用|口服|复方|医用)")
 _DRUG_FORM_SUFFIX_RE = re.compile(r"(?:氯化钠注射液|葡萄糖注射液|注射液|粉针剂|粉针|分散片|缓释片|肠溶片|胶囊|颗粒|片)$")
 _COLLECTIVE_CLAIM_CUE_RE = re.compile(r"(?:均|皆|都|全部|一并|分别|共同|两种|两药|上述|前述)")
+_PURE_TIME_LEAD_IN_STOP_RE = re.compile(
+    r"(?:患者|病人|今日|今天|今晨|今早|上午|下午|中午|傍晚|夜间|晚间|晨间|凌晨|昨晚|昨夜|当日|当天|目前|当前|现|于|约|大约|在)"
+)
 _NON_MEDICATION_CLAUSE_RE = re.compile(
-    r"(?:体温|血压|心率|脉搏|呼吸|血氧|SpO2|生命体征|神志|神清|精神|查体|查房|主诉|"
-    r"切口|伤口|引流|排气|排便|饮食|睡眠|腹痛|腹胀|发热|咳嗽|咳痰|胸闷|气促|疼痛|恶心|呕吐|"
+    r"(?:体温|血压|心率|脉搏|呼吸|血氧|SpO2|生命体征|神志|神清|精神|查体|查房|主诉|自觉|症状|"
+    r"无明显不适|无不适|无不良反应|未见不良反应|耐受良好|状态|平稳|稳定|好转|缓解|减轻|改善|尚可|无特殊|未见异常|正常|"
+    r"切口|伤口|引流|排气|排便|二便|饮食|食欲|睡眠|腹痛|腹胀|发热|咳嗽|咳痰|胸闷|气促|疼痛|恶心|呕吐|"
     r"一般情况|病情|复查|检验|检查|化验|CT|MRI|彩超|超声|心电图|病理|会诊|手术|术后|拆线|换药|出院|转科)"
 )
 
@@ -2309,6 +2313,7 @@ def _collect_known_drug_tokens_from_sources(
         cleaned = _ORDER_EXECUTION_CLAIM_RE.sub(" ", str(raw or ""))
         cleaned = _NURSING_DRUG_NEGATION_RE.sub(" ", cleaned)
         cleaned = _NURSING_INTERRUPTION_RE.sub(" ", cleaned)
+        cleaned = re.sub(r"(?:因|由于)[^\s，,；;。！？]{1,12}", " ", cleaned)
         cleaned = re.sub(r"于?\s*\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?", " ", cleaned)
         cleaned = re.sub(r"于?\s*\d{1,2}\s*[:：]\s*\d{2}(?:\s*[:：]\s*\d{2})?", " ", cleaned)
         cleaned = re.sub(r"于?\s*\d{1,2}\s*[时点分]", " ", cleaned)
@@ -2366,42 +2371,46 @@ def _is_bare_lead_in_modifier(
     seg_times = _extract_clock_times(clean)
     mentions_known_drug = bool(known_drug_tokens) and _segment_mentions_any_drug(clean, known_drug_tokens)
 
-    # 若前序分句命中非用药临床状态（如生命体征、查房、切口、主诉等）且未提及已知药物，停止向前合并
+    # 若前序分句命中非用药临床状态（如生命体征、查房、无明显不适、状态平稳等）且未提及已知药物，停止向前合并
     if _NON_MEDICATION_CLAUSE_RE.search(clean) and not mentions_known_drug:
         return False
 
-    # 剥离时间、日期、常见前置停用词与标点，检查剩余语义负载
-    stripped = re.sub(r"于?\s*\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?", " ", clean)
-    stripped = re.sub(r"于?\s*\d{1,2}\s*[:：]\s*\d{2}(?:\s*[:：]\s*\d{2})?", " ", stripped)
-    stripped = re.sub(r"于?\s*\d{1,2}\s*[时点分]", " ", stripped)
-    stripped = _DRUG_STOP_WORDS_RE.sub(" ", stripped)
-    leftover_tokens = [
+    # 1) 纯时间/日期前置状语（如“09:00”、“今日09:00”、“患者于09:00”、“09:00、10:00”）：
+    #    仅剥离日期、时钟与最小时间引导词（绝不使用包含“无明显不适/正常”的 _DRUG_STOP_WORDS_RE），
+    #    且仅当当前主张缺少时钟或存在联合量词（均/都/皆）时向前归并
+    time_stripped = re.sub(r"于?\s*\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?", " ", clean)
+    time_stripped = re.sub(r"于?\s*\d{1,2}\s*[:：]\s*\d{2}(?:\s*[:：]\s*\d{2})?", " ", time_stripped)
+    time_stripped = re.sub(r"于?\s*\d{1,2}\s*[时点分]", " ", time_stripped)
+    time_stripped = _PURE_TIME_LEAD_IN_STOP_RE.sub(" ", time_stripped)
+    pure_time_leftover = [
         tok.strip()
-        for tok in re.split(r"[\s，,；;。！？、：:()（）\[\]【】]+", stripped)
+        for tok in re.split(r"[\s，,；;。！？、：:()（）\[\]【】]+", time_stripped)
         if tok.strip()
-        and not re.fullmatch(r"于?\d+(?:\.\d+)?(?:mg|g|ml|ug|u|iu|次|天|日|时|点|分)?", tok.strip(), re.IGNORECASE)
     ]
-
-    # 1) 纯时间/日期前置状语（如“09:00”、“今日09:00”、“09:00、10:00”）
-    if seg_times and not leftover_tokens:
+    if seg_times and not pure_time_leftover and (not claim_has_times or has_collective):
         return True
 
-    # 2) 包含已知药物或短药物并列主语（如“左氧氟沙星”、“美罗培南”、“今晨09:00予头孢曲松静滴”）
+    # 2) 包含已知药物或紧邻给药起始分句（如“左氧氟沙星”、“今晨09:00予头孢曲松静滴”接“09:45 输注完毕”）
     seg_has_route = bool(_NURSING_ROUTE_CUE_RE.search(clean))
     if mentions_known_drug:
         if seg_has_route and claim_has_drugs and claim_has_times and seg_times and not has_collective:
             return False
         return True
 
-    # 3) 未在护理/医嘱中出现的短主语/药名列表（防止幻觉药物借逗号前置逃逸，如“美罗培南，头孢曲松均已静滴完成”）
-    if leftover_tokens and len(leftover_tokens) <= 4 and all(len(t) <= 14 for t in leftover_tokens):
-        if seg_has_route and claim_has_drugs and claim_has_times and seg_times and not has_collective:
-            return False
-        return True
-
-    # 4) 带时间且仅含轻量前置词（如“患者于09:00”）
-    if seg_times and not claim_has_times and len(leftover_tokens) <= 2:
-        return True
+    # 3) 未在护理/医嘱中出现的短药名并列主语（防止幻觉药物借逗号前置逃逸，如“美罗培南，头孢曲松均已静滴完成”或“美罗培南，已静滴完成”）：
+    #    仅在当前主张含联合量词（均/都/皆等）或当前主张本身缺少药名时启用，绝不误合并普通病情描述分句
+    if (has_collective or not claim_has_drugs) and not (seg_times and claim_has_times and not has_collective):
+        stripped = _DRUG_STOP_WORDS_RE.sub(" ", time_stripped)
+        leftover_tokens = [
+            tok.strip()
+            for tok in re.split(r"[\s，,；;。！？、：:()（）\[\]【】]+", stripped)
+            if tok.strip()
+            and not re.fullmatch(r"于?\d+(?:\.\d+)?(?:mg|g|ml|ug|u|iu|次|天|日|时|点|分)?", tok.strip(), re.IGNORECASE)
+        ]
+        if leftover_tokens and len(leftover_tokens) <= 3 and all(len(t) <= 14 for t in leftover_tokens):
+            if seg_has_route and claim_has_drugs and claim_has_times and seg_times and not has_collective:
+                return False
+            return True
 
     return False
 
@@ -2622,7 +2631,7 @@ def _drug_matches_group(drug_name: str, drug_group: Sequence[str]) -> bool:
 
 
 def _locate_quote_event_units(quote: str, nursing_item: DailyNoteSourceItem) -> list[str]:
-    """在护理记录原文中定位包含 evidence_quote 的最小给药事件单元（分句级严格绑定，绝不跨逗号借用另一时点事件）。"""
+    """在护理记录原文中定位包含 evidence_quote 的最小给药事件单元（保留原文标点与完整分句上下文，严禁回退为丢弃时钟的短引文）。"""
     clean_quote = re.sub(r"\s+", "", str(quote or ""))
     if len(clean_quote) < 4:
         return []
@@ -2633,22 +2642,35 @@ def _locate_quote_event_units(quote: str, nursing_item: DailyNoteSourceItem) -> 
     if clean_quote not in compact_raw:
         return []
 
+    # 保留句末原始标点切分，避免“头孢曲松已静滴完成。”因句号被剥离而定位失败、丢弃原文中的时钟信息
+    raw_sentences = [
+        m.group(0).strip()
+        for m in re.finditer(r"[^。；;！？\n]+[。；;！？\n]*", raw_text)
+        if m.group(0).strip()
+    ]
     units: list[str] = []
-    sentences = [s.strip() for s in re.split(r"[。；;！？\n]+", raw_text) if s.strip()]
-    for sent in sentences:
-        if clean_quote not in re.sub(r"\s+", "", sent):
+    for raw_sent in raw_sentences:
+        if clean_quote not in re.sub(r"\s+", "", raw_sent):
             continue
-        clauses = [c.strip() for c in re.split(r"[，,]+", sent) if c.strip()]
-        if not clauses:
+        clauses_raw = [
+            m.group(0).strip()
+            for m in re.finditer(r"[^，,]+[，,]*", raw_sent)
+            if m.group(0).strip()
+        ]
+        clauses = [re.sub(r"[，,。；;！？\n]+$", "", c).strip() for c in clauses_raw]
+        valid_pairs = [(cr, c) for cr, c in zip(clauses_raw, clauses) if c]
+        if not valid_pairs:
             continue
+        clauses_raw = [cr for cr, _ in valid_pairs]
+        clauses = [c for _, c in valid_pairs]
 
-        # 1) 引文完整落入单个逗号分句内：仅锁定该分句（必要时向后附带同一事件未换时钟的后续中断分句，
-        #    或当该分句仅为“09:45 输注完毕”这类无药名续接句时向前绑定紧邻无中断给药起始分句），绝不拉入另一时点事件
+        # 1) 引文完整落入单个逗号分句内（含句末标点）：锁定该完整分句，保留前置时钟与药名，绝不跨时点借用
         matched_single = False
-        for k, clause in enumerate(clauses):
-            if clean_quote not in re.sub(r"\s+", "", clause):
+        for k, clause_raw in enumerate(clauses_raw):
+            if clean_quote not in re.sub(r"\s+", "", clause_raw):
                 continue
             matched_single = True
+            clause = clauses[k]
             start_idx = k
             if (
                 k > 0
@@ -2669,12 +2691,12 @@ def _locate_quote_event_units(quote: str, nursing_item: DailyNoteSourceItem) -> 
         if matched_single:
             continue
 
-        # 2) 引文自身跨越相邻逗号分句：仅截取覆盖该引文的最小连续分句切片，不外扩到同句其他时点事件
+        # 2) 引文自身跨越同句相邻逗号分句：仅截取覆盖该引文的最小连续分句切片，不外扩到同句其他时点事件
         found_slice = False
-        for start_idx in range(len(clauses)):
-            for end_idx in range(start_idx + 1, len(clauses)):
-                candidate = "，".join(clauses[start_idx : end_idx + 1])
-                if clean_quote in re.sub(r"\s+", "", candidate):
+        for start_idx in range(len(clauses_raw)):
+            for end_idx in range(start_idx + 1, len(clauses_raw)):
+                candidate_raw = "".join(clauses_raw[start_idx : end_idx + 1])
+                if clean_quote in re.sub(r"\s+", "", candidate_raw):
                     tail_idx = end_idx
                     for nxt in range(end_idx + 1, len(clauses)):
                         if _extract_clock_times(clauses[nxt]):
@@ -2686,17 +2708,18 @@ def _locate_quote_event_units(quote: str, nursing_item: DailyNoteSourceItem) -> 
             if found_slice:
                 break
         if not found_slice:
-            units.append(sent)
+            units.append("，".join(clauses))
 
     if units:
         return units
 
-    # 若引文跨两个相邻句子（如句号结尾），仅截取与引文重叠的最小相邻句窗口，绝不放宽到整份记录
-    for i in range(len(sentences) - 1):
-        pair = f"{sentences[i]}。{sentences[i + 1]}"
-        if clean_quote in re.sub(r"\s+", "", pair):
-            return [pair]
-    return [str(quote).strip()]
+    # 3) 跨句引文：仅在保留原始标点的相邻句最小窗口中定位；若仍无法定位则失败闭合返回空列表，绝不回退为裸短引文
+    for win_len in (2, 3):
+        for i in range(len(raw_sentences) - win_len + 1):
+            window = "".join(raw_sentences[i : i + win_len])
+            if clean_quote in re.sub(r"\s+", "", window):
+                return [window]
+    return []
 
 
 def _nursing_text_proves_drug_execution(
@@ -2706,11 +2729,13 @@ def _nursing_text_proves_drug_execution(
     requires_completion: bool = True,
     claim_mentions_today: bool = False,
     claim_times: Sequence[str] = (),
+    fallback_event_times: Sequence[str] = (),
     note_date: date | None = None,
 ) -> bool:
-    """程序侧单事件安全底线核验：分句级绑定药名、执行时点与执行状态，严禁跨句/跨逗号时点/他药或暂停事件误放行。"""
+    """程序侧单事件安全底线核验：分句级绑定药名、执行时点与执行状态，草稿声称明确时点时必须存在匹配的护理原文或记录时间证据。"""
     if not field_text:
         return False
+    fallback_times = tuple(fallback_event_times)
     for raw_sent in re.split(r"[。；;！？\n]+", field_text):
         sent = raw_sent.strip()
         if not sent:
@@ -2739,8 +2764,8 @@ def _nursing_text_proves_drug_execution(
             if _NURSING_DRUG_NEGATION_RE.search(clause) or _NURSING_INTERRUPTION_RE.search(clause):
                 continue
             if claim_times:
-                eff_times = clause_effective_times[idx]
-                if eff_times and not set(claim_times).intersection(eff_times):
+                eff_times = clause_effective_times[idx] or fallback_times
+                if not eff_times or not set(claim_times).intersection(eff_times):
                     continue
             if drug_keywords and not _segment_mentions_any_drug(clause, drug_keywords):
                 continue
@@ -2771,8 +2796,8 @@ def _nursing_text_proves_drug_execution(
                 ):
                     continue
                 if claim_times:
-                    pair_times = _extract_clock_times(f"{c1} {c2}") or clause_effective_times[idx]
-                    if pair_times and not set(claim_times).intersection(pair_times):
+                    pair_times = _extract_clock_times(f"{c1} {c2}") or clause_effective_times[idx] or fallback_times
+                    if not pair_times or not set(claim_times).intersection(pair_times):
                         continue
                 if not (_segment_mentions_any_drug(c1, drug_keywords) and _NURSING_ROUTE_CUE_RE.search(c1)):
                     continue
@@ -2807,16 +2832,18 @@ def _nursing_item_proves_drug_execution(
 
     # 优先以完整 raw_text 逐句核验；仅当 raw_text 为空时回退 summary
     primary_text = str(nursing_item.raw_text or "").strip() or str(nursing_item.summary or "").strip()
-    if claim_times and not _extract_clock_times(primary_text):
-        ev_times = _extract_clock_times(str(nursing_item.event_time or ""))
-        if ev_times and not set(claim_times).intersection(ev_times):
-            return False
+    fallback_event_times = (
+        ()
+        if _extract_clock_times(primary_text)
+        else _extract_clock_times(str(nursing_item.event_time or ""))
+    )
     return _nursing_text_proves_drug_execution(
         primary_text,
         drug_keywords,
         requires_completion=requires_completion,
         claim_mentions_today=claim_mentions_today,
         claim_times=claim_times,
+        fallback_event_times=fallback_event_times,
         note_date=note_date,
     )
 
@@ -2949,6 +2976,11 @@ def _evaluate_llm_medication_evidence_for_claim(
             continue
 
         verify_keywords = _normalize_drug_token(e_drug) if e_drug else tuple(drug_keywords)
+        fallback_event_times = (
+            ()
+            if _extract_clock_times(str(nursing_item.raw_text or ""))
+            else _extract_clock_times(str(nursing_item.event_time or ""))
+        )
         event_ok = any(
             _nursing_text_proves_drug_execution(
                 ev_unit,
@@ -2956,6 +2988,7 @@ def _evaluate_llm_medication_evidence_for_claim(
                 requires_completion=requires_completion,
                 claim_mentions_today=claim_mentions_today,
                 claim_times=claim_times,
+                fallback_event_times=fallback_event_times,
                 note_date=note_date,
             )
             for ev_unit in event_units
