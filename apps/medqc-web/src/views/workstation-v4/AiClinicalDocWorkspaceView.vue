@@ -63,7 +63,7 @@
         data-testid="wa-sync-banner"
       >
         <MqIcon
-          :name="rosterSignalStatus === 'unavailable' ? 'tech_error' : rosterSignalStatus === 'partial' ? 'pending' : 'history'"
+          :name="rosterSignalStatus === 'unavailable' ? 'tech_error' : rosterSignalStatus === 'partial' || rosterMeta.rosterCoverageStatus === 'registration_empty_with_admissions' ? 'pending' : 'history'"
           :size="15"
         />
         <span class="wa-banner__msg">{{ syncBannerMessage }}</span>
@@ -894,9 +894,9 @@ const windowOptions = computed(() => [
 ])
 
 const rosterSignalStatus = computed(() => rosterMeta.signalStatus)
-const rosterPaneBindings = computed(() => ({ patients: rosterPatients.value, selectedCaseKey: selectedRosterCaseKey.value, loading: rosterLoading.value, error: rosterError.value, signalStatus: rosterMeta.signalStatus, metricAvailability: rosterMeta.metricAvailability, truncated: rosterMeta.truncated, totalAuthorized: rosterMeta.totalAuthorized, cap: rosterMeta.cap }))
+const rosterPaneBindings = computed(() => ({ patients: rosterPatients.value, selectedCaseKey: selectedRosterCaseKey.value, loading: rosterLoading.value, error: rosterError.value, signalStatus: rosterMeta.signalStatus, metricAvailability: rosterMeta.metricAvailability, truncated: rosterMeta.truncated, totalAuthorized: rosterMeta.totalAuthorized, cap: rosterMeta.cap, rosterCoverageStatus: rosterMeta.rosterCoverageStatus, rosterCoverageNotice: rosterMeta.rosterCoverageNotice }))
 const patientWorkspaceBindings = computed(() => ({ patient: selectedRosterPatient.value, windowKind: globalWindow.value, signalStatus: rosterMeta.signalStatus, metricAvailability: rosterMeta.metricAvailability, verifiedPlanIds: cockpitSession.getVerifiedPlanIds(selectedRosterCaseKey.value), mdtFollowupItems: cockpitSession.getWardRoundHandoff(selectedRosterCaseKey.value), existingTodoTexts: selectedPatientTodoTexts.value, sourceRevision: sourceRevision.value }))
-const todoBoardBindings = computed(() => ({ todos: todoItems.value, counts: todoCounts.value, patients: rosterPatients.value, loading: todosLoading.value, error: todosError.value, submitting: todoSubmitting.value }))
+const todoBoardBindings = computed(() => ({ todos: todoItems.value, counts: todoCounts.value, patients: rosterPatients.value, loading: todosLoading.value, error: todosError.value, submitting: todoSubmitting.value, sourceRevision: sourceRevision.value }))
 const dischargePanelBindings = computed(() => ({ identity: activeIdentity.value, documents: patientDocuments.value, patientMeta: activePatientMeta.value, incomingSupplements: cockpitSession.getDischargeHandoff(activeCaseKey.value), strictAuthoritativeIdentity: true, autoBootstrap: true }))
 const wardRoundPanelBindings = computed(() => ({ visitId: activeIdentity.value.visit_id, instituteId: activeIdentity.value.institute_id, patientId: activeIdentity.value.patient_id, verifiedPlanIds: cockpitSession.getVerifiedPlanIds(activeCaseKey.value), mdtFollowupItems: cockpitSession.getWardRoundHandoff(activeCaseKey.value), allowVerify: true, enableHandoff: true }))
 const docWorkbenchBindings = computed(() => ({ providedDocuments: patientDocuments.value, visitId: drawerTargetIdentity.value.visit_id, instituteId: drawerTargetIdentity.value.institute_id, patientId: drawerTargetIdentity.value.patient_id, admissionTime: resolvedPatientMeta.value.admission || undefined, dischargeTime: resolvedPatientMeta.value.discharge || undefined, issues: [], feedbackAvailable: false, sourceView: 'current' as const, documentOnly: true, hidePanoramaToggle: true, fillAvailableHeight: true }))
@@ -905,6 +905,10 @@ function clearAllSourceCaches() {
   hub.clearCaches()
   clearDocumentsCache()
   inpatientRailRecords.value = []
+  selectedRecordCache.value = null
+  authorizedIdentityCache.value = null
+  pendingMdtDiscussionPoints.value = []
+  cockpitSession.clearCaseHandoffs()
 }
 
 function handleRosterHandoffToTool(patient: WardRosterPatient, tool: 'mdt' | 'discharge') {

@@ -731,6 +731,20 @@
   border-top: 0.5px solid var(--mq-border);
 }
 
+.wa-plan-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.wa-plan-date-input {
+  width: 138px;
+  height: 28px;
+  padding: 0 8px;
+  font-size: var(--mq-font-12);
+}
+
 /* ---------- 新动态 ---------- */
 .wa-dyn-row {
   display: grid;
@@ -860,6 +874,46 @@
   justify-content: space-between;
   gap: 8px;
   margin-bottom: 4px;
+}
+
+.wa-sbar-todos {
+  margin-top: 4px;
+}
+
+.wa-sbar-todos__list {
+  margin: 2px 0 4px 18px;
+  padding: 0;
+  font-size: var(--mq-font-13);
+}
+
+.wa-tomorrow-section {
+  margin-top: 14px;
+}
+
+.wa-tomorrow-section--candidates {
+  padding-top: 14px;
+  border-top: 1px dashed var(--mq-border-strong);
+}
+
+.wa-tomorrow-section__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.wa-candidate-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+  padding: 9px 12px;
+}
+
+.wa-candidate-row + .wa-candidate-row {
+  border-top: 0.5px solid var(--mq-border);
 }
 
 .wa-sbar-r {

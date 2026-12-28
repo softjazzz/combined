@@ -291,6 +291,7 @@ def prepare_request(request: Request) -> None:
         "/api/v1/core-system-reports",
         "/api/v1/custom-qc/workspace",
         "/api/v1/patient-panorama",
+        "/api/v1/ward-assistant",
     )
     paths = (
         "/api/medical-records",
@@ -385,7 +386,7 @@ def prepare_request(request: Request) -> None:
                 settings = configuration()
             except PipelineError as config_exc:
                 if (
-                    path.startswith("/api/v1/patient-panorama")
+                    path.startswith(("/api/v1/patient-panorama", "/api/v1/ward-assistant"))
                     and not (header or query)
                     and config_exc.code == "clinical_source_configuration_unavailable"
                     and os.getenv("ENV", "development").lower() not in {"prod", "production"}

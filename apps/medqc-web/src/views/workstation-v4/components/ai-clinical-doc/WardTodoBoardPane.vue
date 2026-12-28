@@ -28,13 +28,20 @@
           style="width: 152px"
           aria-label="选择关联患者"
           data-testid="wa-todo-patient-select"
+          @change="onPatientSelectChange"
         >
+          <option
+            value=""
+            disabled
+          >
+            请选择关联患者…
+          </option>
           <option
             v-for="p in patients"
             :key="patientKeyOf(p)"
             :value="patientKeyOf(p)"
           >
-            {{ p.bed_no?.trim() ? `${p.bed_no.trim()}床` : '未同步' }} {{ p.name }}
+            {{ formatBedText(p.bed_no) }} {{ p.name }}
           </option>
         </select>
 
@@ -83,7 +90,7 @@
         <button
           type="submit"
           class="mq-btn mq-btn--primary"
-          :disabled="!patients.length || !newContent.trim() || submitting"
+          :disabled="!selectedPatient || !newContent.trim() || submitting"
           data-testid="wa-todo-add-btn"
         >
           <MqIcon
@@ -93,6 +100,20 @@
           添加
         </button>
       </form>
+
+      <div
+        v-if="patientResetNotice"
+        class="wa-banner wa-banner--warning"
+        style="margin-bottom: 12px"
+        role="alert"
+        data-testid="wa-todo-reset-notice"
+      >
+        <MqIcon
+          name="pending"
+          :size="15"
+        />
+        <span class="wa-banner__msg">{{ patientResetNotice }}</span>
+      </div>
 
       <div
         v-if="loading"
@@ -337,6 +358,7 @@ const props = defineProps<{
   loading: boolean
   error: string
   submitting?: boolean
+  sourceRevision?: number
 }>()
 
 const emit = defineEmits<{
@@ -348,10 +370,15 @@ const emit = defineEmits<{
   'jump-patient': [caseRef: WardCaseRef]
 }>()
 
+const PATIENT_RESET_NOTICE_TEXT =
+  '原选中患者已不在当前列表或已切换数据源，已清空未提交待办，请重新选择患者'
+
 const selectedPatientKey = ref('')
 const newCategory = ref<WardTodoCategory>('memo')
 const newContent = ref('')
 const newDuePreset = ref<'today' | 'tomorrow'>('today')
+const patientResetNotice = ref('')
+const requireExplicitReselect = ref(false)
 
 function patientKeyOf(p: { institute_id: string; patient_id: string; visit_id: string }): string {
   return `${p.institute_id}||${p.patient_id}||${p.visit_id}`
@@ -365,14 +392,54 @@ const patientByKey = computed(() => {
   return map
 })
 
+const selectedPatient = computed<WardRosterPatient | null>(() =>
+  selectedPatientKey.value ? patientByKey.value.get(selectedPatientKey.value) ?? null : null,
+)
+
+function onPatientSelectChange() {
+  if (selectedPatient.value) {
+    requireExplicitReselect.value = false
+    patientResetNotice.value = ''
+  }
+}
+
+watch(
+  () => props.sourceRevision ?? 0,
+  (next, prev) => {
+    if (prev === undefined || next === prev) return
+    const hadDraft = Boolean(newContent.value.trim())
+    const hadSelection = Boolean(selectedPatientKey.value)
+    newContent.value = ''
+    selectedPatientKey.value = ''
+    if (hadDraft || hadSelection) {
+      requireExplicitReselect.value = true
+      patientResetNotice.value = PATIENT_RESET_NOTICE_TEXT
+    }
+  },
+)
+
 watch(
   () => props.patients,
   (list) => {
-    if (!list.length) {
+    const hadDraft = Boolean(newContent.value.trim())
+    const hadSelection = Boolean(selectedPatientKey.value)
+    if (hadSelection && !patientByKey.value.has(selectedPatientKey.value)) {
       selectedPatientKey.value = ''
+      newContent.value = ''
+      requireExplicitReselect.value = true
+      patientResetNotice.value = PATIENT_RESET_NOTICE_TEXT
       return
     }
-    if (!selectedPatientKey.value || !patientByKey.value.has(selectedPatientKey.value)) {
+    if (!list.length) {
+      selectedPatientKey.value = ''
+      if (hadDraft) {
+        newContent.value = ''
+        requireExplicitReselect.value = true
+        patientResetNotice.value = PATIENT_RESET_NOTICE_TEXT
+      }
+      return
+    }
+    if (!selectedPatientKey.value && !requireExplicitReselect.value && !hadDraft) {
       selectedPatientKey.value = patientKeyOf(list[0])
     }
   },
@@ -401,9 +468,15 @@ const visibleGroups = computed(() => {
 
 const doneItems = computed(() => props.todos.filter((t) => t.status === 'done'))
 
+function formatBedText(raw: string | null | undefined): string {
+  const clean = String(raw || '').trim()
+  if (!clean) return '未同步'
+  return clean.endsWith('床') ? clean : `${clean}床`
+}
+
 function bedLabelFor(item: WardTodoItem): string {
   const raw = item.bed_no || patientByKey.value.get(patientKeyOf(item))?.bed_no || ''
-  return raw.trim() ? `${raw.trim()}床` : '未同步'
+  return formatBedText(raw)
 }
 
 function patientNameFor(item: WardTodoItem): string {
@@ -427,9 +500,8 @@ function jumpToItemPatient(item: WardTodoItem) {
 
 function submitNewTodo() {
   const content = newContent.value.trim()
-  if (!content) return
-  const target = patientByKey.value.get(selectedPatientKey.value) ?? props.patients[0]
-  if (!target) return
+  const target = selectedPatient.value
+  if (!content || !target) return
   emit('create-todo', {
     institute_id: target.institute_id,
     patient_id: target.patient_id,

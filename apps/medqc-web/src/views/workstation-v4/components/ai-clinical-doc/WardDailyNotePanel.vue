@@ -33,7 +33,7 @@
           上级医师查房记录
         </button>
       </div>
-      <span class="wa-desc">仅生成草稿，不写回 HIS / EMR · 缺失体征绝不虚构</span>
+      <span class="wa-desc">仅生成草稿，不写回 HIS / EMR · 体征与查体须结合床旁复核</span>
     </div>
 
     <div
@@ -128,7 +128,7 @@
                   <span v-if="src.is_late_sync"> · 迟到同步</span>
                 </div>
               </div>
-              <span class="mq-mono wa-desc">[{{ src.citation_index }}]</span>
+              <span class="mq-mono wa-desc">{{ formatWardCitationBadge(src, true) }}</span>
             </label>
           </div>
           <div
@@ -206,7 +206,7 @@
                 v-model="seniorDoctorOpinion"
                 type="text"
                 class="mq-input"
-                placeholder="上级医师核心意见（必填，AI 绝不代拟）"
+                placeholder="上级医师核心意见（必填，须由医师据实填报）"
                 aria-label="上级医师核心意见"
                 data-testid="wa-senior-opinion-input"
               >
@@ -258,7 +258,7 @@
                 {{
                   draft
                     ? '点击角标查原文；切换手动编辑后独立保留不丢字'
-                    : '调用院内配置的 LLM，确定性 5 重后置巡检防抄袭与编造'
+                    : '调用院内配置的 LLM，提供 5 项辅助核对提示（仍须医师审阅）'
                 }}
               </div>
             </div>
@@ -336,6 +336,20 @@
           </div>
 
           <div
+            v-if="materialChangedNotice"
+            class="wa-banner wa-banner--warning"
+            style="margin-bottom: 10px"
+            role="alert"
+            data-testid="wa-material-changed-banner"
+          >
+            <MqIcon
+              name="pending"
+              :size="16"
+            />
+            <span class="wa-banner__msg">{{ materialChangedNotice }}</span>
+          </div>
+
+          <div
             v-if="actionError"
             class="wa-banner wa-banner--danger"
             style="margin-bottom: 10px"
@@ -365,8 +379,8 @@
           >
             {{
               rewriting
-                ? '正在执行受控 AI 局部改写并复核 5 重安全巡检…'
-                : `正在整合 ${selectedSourceIds.length} 条勾选取材与您的补充，并执行防抄袭、相对日期与防编造巡检…`
+                ? '正在执行受控 AI 局部改写并执行 5 项辅助核对…'
+                : `正在整合 ${selectedSourceIds.length} 条勾选取材与您的补充，并执行 5 项辅助核对…`
             }}
           </div>
 
@@ -439,7 +453,7 @@
                       :data-testid="`wa-cite-${cid}`"
                       @click="toggleCitation(cid)"
                     >
-                      {{ citationIndexFor(cid) }}
+                      {{ citationBadgeFor(cid) }}
                     </button>
                     <span
                       v-if="para.needs_verify"
@@ -465,7 +479,7 @@
                 class="wa-evi"
                 data-testid="wa-citation-evidence"
               >
-                <span class="wa-cite is-active">{{ activeCitation.index }}</span>
+                <span class="wa-cite is-active">{{ formatWardCitationBadge(activeCitation) }}</span>
                 <div>
                   <div>{{ activeCitation.snippet || activeCitation.title }}</div>
                   <div class="wa-desc">
@@ -483,64 +497,64 @@
               </div>
             </div>
 
-            <!-- 5 重确定性巡检状态条 -->
+            <!-- 5 项辅助核对状态条 -->
             <div
               class="wa-qa-strip"
-              aria-label="病程草稿五重确定性巡检"
+              aria-label="病程草稿五项辅助核对"
               data-testid="wa-quality-checks-strip"
             >
               <span
                 class="mq-status"
-                :class="qc.copy_warning ? 'mq-status--warning' : 'mq-status--success'"
+                :class="qc.copy_warning ? 'mq-status--warning' : 'mq-status--info'"
                 data-testid="wa-qc-copy"
               >
                 防机械复制 相似度 {{ Math.round((qc.copy_similarity_ratio || 0) * 100) }}%
               </span>
               <span
                 class="mq-status"
-                :class="qc.relative_date_warnings.length ? 'mq-status--warning' : 'mq-status--success'"
+                :class="qc.relative_date_warnings.length ? 'mq-status--warning' : 'mq-status--info'"
                 :title="qc.relative_date_warnings.join('；')"
                 data-testid="wa-qc-relative-date"
               >
                 {{
                   qc.relative_date_warnings.length
                     ? `相对日期提示 ${qc.relative_date_warnings.length} 处`
-                    : '相对日期巡检 通过'
+                    : '相对日期基础核对通过'
                 }}
               </span>
               <span
                 class="mq-status"
-                :class="qc.order_execution_warnings.length ? 'mq-status--warning' : 'mq-status--success'"
+                :class="qc.order_execution_warnings.length ? 'mq-status--warning' : 'mq-status--info'"
                 :title="qc.order_execution_warnings.join('；')"
                 data-testid="wa-qc-order-exec"
               >
                 {{
                   qc.order_execution_warnings.length
                     ? `医嘱执行表述需核实 (${qc.order_execution_warnings.length})`
-                    : '医嘱未写成已执行'
+                    : '未检出无依据的已执行表述（执行情况以护理单为准）'
                 }}
               </span>
               <span
                 class="mq-status"
-                :class="qc.fabricated_vitals_warnings.length ? 'mq-status--warning' : 'mq-status--success'"
+                :class="qc.fabricated_vitals_warnings.length ? 'mq-status--warning' : 'mq-status--info'"
                 :title="qc.fabricated_vitals_warnings.join('；')"
                 data-testid="wa-qc-vitals"
               >
                 {{
                   qc.fabricated_vitals_warnings.length
                     ? `体征核实提醒 (${qc.fabricated_vitals_warnings.length})`
-                    : '未见编造体征'
+                    : '体征数值基础核对通过（仍须医师复核）'
                 }}
               </span>
               <span
                 class="mq-status"
-                :class="qc.invalid_citations_removed.length ? 'mq-status--info' : 'mq-status--success'"
+                :class="qc.invalid_citations_removed.length ? 'mq-status--warning' : 'mq-status--info'"
                 data-testid="wa-qc-citations"
               >
                 {{
                   qc.invalid_citations_removed.length
                     ? `已过滤 ${qc.invalid_citations_removed.length} 条非勾选引用`
-                    : '引用验真 通过'
+                    : '引用映射基础核对通过'
                 }}
               </span>
             </div>
@@ -568,31 +582,44 @@
                     <div>{{ plan.content }}</div>
                     <div class="wa-desc">
                       {{ WARD_TODO_CATEGORY_LABELS[plan.category] || plan.category }}
-                      <template v-if="plan.suggested_due_date">
+                      <template v-if="plan.suggested_due_date && !plan.needs_date_confirmation">
                         · 建议日期 {{ plan.suggested_due_date }}
+                      </template>
+                      <template v-else>
+                        · 日期未明确，请自选待办日期
                       </template>
                     </div>
                   </div>
-                  <span
-                    v-if="isPlanAdded(plan.content)"
-                    class="mq-status mq-status--success"
-                  >
-                    已加入明日待办
-                  </span>
-                  <button
-                    v-else
-                    type="button"
-                    class="mq-btn wa-btn-ghost wa-btn-xs"
-                    :disabled="addingPlanIdx === idx"
-                    :data-testid="`wa-add-plan-${idx}`"
-                    @click="confirmPlanToTodo(plan, idx)"
-                  >
-                    <MqIcon
-                      name="add"
-                      :size="13"
-                    />
-                    确认加入待办
-                  </button>
+                  <div class="wa-plan-actions">
+                    <input
+                      v-if="planNeedsDate(plan) && !isPlanAdded(plan.content)"
+                      v-model="planSelectedDates[idx]"
+                      type="date"
+                      class="mq-input wa-plan-date-input"
+                      aria-label="选择计划待办日期"
+                      :data-testid="`wa-plan-date-${idx}`"
+                    >
+                    <span
+                      v-if="isPlanAdded(plan.content)"
+                      class="mq-status mq-status--success"
+                    >
+                      已加入明日待办
+                    </span>
+                    <button
+                      v-else
+                      type="button"
+                      class="mq-btn wa-btn-ghost wa-btn-xs"
+                      :disabled="addingPlanIdx === idx || (planNeedsDate(plan) && !planDueDate(plan, idx))"
+                      :data-testid="`wa-add-plan-${idx}`"
+                      @click="confirmPlanToTodo(plan, idx)"
+                    >
+                      <MqIcon
+                        name="add"
+                        :size="13"
+                      />
+                      确认加入待办
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -603,7 +630,7 @@
             class="mq-soft wa-empty-box"
             data-testid="wa-note-empty-hint"
           >
-            确认上方勾选取材和医生补充后点击「生成今日病程」。未记录的生命体征与查体绝不会被编造。
+            确认上方勾选取材和医生补充后点击「生成今日病程」。草稿仅供辅助起草，生命体征、查体及医嘱执行情况须由医师结合原始病历与护理单复核。
           </div>
         </div>
       </div>
@@ -612,12 +639,13 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue'
 import { Mic, PenLine } from 'lucide-vue-next'
 import MqIcon from '@/components/icons/MqIcon.vue'
 import type { PanoramaOpenDocumentPayload } from '@/services/patient-panorama-service'
 import {
   createWardTodos,
+  formatWardCitationBadge,
   formatWardShortTime,
   generateWardDailyNote,
   getActiveWardClinicalSourceId,
@@ -636,42 +664,22 @@ import {
   type WardSeniorRoundAvailability,
 } from '@/services/ward-assistant-service'
 
-const QUICK_PHRASES = [
-  '生命体征平稳',
-  '切口愈合良好',
-  '昨夜已排气',
-  '饮食睡眠可',
-  '继续当前治疗',
-  '明日复查电解质',
-] as const
+const QUICK_PHRASES = ['生命体征平稳', '切口愈合良好', '昨夜已排气', '饮食睡眠可', '继续当前治疗', '明日复查电解质'] as const
+const MATERIAL_CHANGED_MSG = '病历材料已更新，请重新核对勾选取材后再生成'
 
-const props = defineProps<{
-  patient: WardRosterPatient
-  existingTodoTexts?: readonly string[]
-  sourceRevision?: number
-}>()
-
-const emit = defineEmits<{
-  'open-document': [payload: PanoramaOpenDocumentPayload]
-  'todos-added': [count: number]
-  notify: [message: string]
-}>()
+const props = defineProps<{ patient: WardRosterPatient; existingTodoTexts?: readonly string[]; sourceRevision?: number }>()
+const emit = defineEmits<{ 'open-document': [payload: PanoramaOpenDocumentPayload]; 'todos-added': [count: number]; notify: [message: string] }>()
 
 const noteType = ref<WardDailyNoteType>('daily_course')
 const prepareLoading = ref(false)
 const prepareError = ref('')
 const hasStructuredVitals = ref(false)
 const noteDate = ref('')
+const catalogVersion = ref('')
 const sources = shallowRef<WardDailyNoteSourceItem[]>([])
 const selectedSourceIds = ref<string[]>([])
 const doctorSupplement = ref('')
-const seniorAvailability = ref<WardSeniorRoundAvailability>({
-  found: false,
-  physician_name: '',
-  physician_title: '',
-  record_time: '',
-  excerpt: '',
-})
+const seniorAvailability = ref<WardSeniorRoundAvailability>({ found: false, physician_name: '', physician_title: '', record_time: '', excerpt: '' })
 const seniorDoctorName = ref('')
 const seniorDoctorOpinion = ref('')
 
@@ -686,9 +694,11 @@ const rewriting = ref(false)
 const savingDraft = ref(false)
 const saveStatusText = ref('')
 const actionError = ref('')
+const materialChangedNotice = ref('')
 const hasConflictError = ref(false)
 const addingPlanIdx = ref<number | null>(null)
 const confirmedPlanTexts = ref<string[]>([])
+const planSelectedDates = reactive<Record<number, string>>({})
 
 let prepareController: AbortController | null = null
 let generateController: AbortController | null = null
@@ -698,78 +708,31 @@ let saveDebounceTimer: ReturnType<typeof setTimeout> | null = null
 let boundCaseRef: { institute_id: string; patient_id: string; visit_id: string } | null = null
 let boundClinicalSourceId = ''
 
-const seniorGateBlocked = computed(
-  () =>
-    noteType.value === 'senior_round' &&
-    !seniorAvailability.value.found &&
-    (!seniorDoctorName.value.trim() || !seniorDoctorOpinion.value.trim()),
-)
-
-const generateDisabled = computed(
-  () => generating.value || rewriting.value || prepareLoading.value || seniorGateBlocked.value,
-)
-
-const manualDirtyFromStructured = computed(
-  () =>
-    Boolean(draft.value) &&
-    editableDraftText.value.trim() !== '' &&
-    editableDraftText.value !== lastStructuredDraftText.value,
-)
-
-const qc = computed(
-  () =>
-    draft.value?.quality_checks ?? {
-      invalid_citations_removed: [],
-      order_execution_warnings: [],
-      copy_similarity_ratio: 0,
-      copy_sentence_coverage: 0,
-      copy_warning: false,
-      relative_date_warnings: [],
-      fabricated_vitals_warnings: [],
-    },
-)
+const seniorGateBlocked = computed(() => noteType.value === 'senior_round' && !seniorAvailability.value.found && (!seniorDoctorName.value.trim() || !seniorDoctorOpinion.value.trim()))
+const generateDisabled = computed(() => generating.value || rewriting.value || prepareLoading.value || seniorGateBlocked.value)
+const manualDirtyFromStructured = computed(() => Boolean(draft.value) && editableDraftText.value.trim() !== '' && editableDraftText.value !== lastStructuredDraftText.value)
+const qc = computed(() => draft.value?.quality_checks ?? { invalid_citations_removed: [], order_execution_warnings: [], copy_similarity_ratio: 0, copy_sentence_coverage: 0, copy_warning: false, relative_date_warnings: [], fabricated_vitals_warnings: [] })
 
 const activeCitation = computed<WardDailyNoteCitation | null>(() => {
   if (!activeCitationId.value || !draft.value) return null
   const found = draft.value.citations.find((c) => c.source_id === activeCitationId.value)
   if (found) return found
   const src = sources.value.find((s) => s.source_id === activeCitationId.value)
-  if (!src) return null
-  return {
-    source_id: src.source_id,
-    index: src.citation_index,
-    title: src.title,
-    category_label: src.category_label,
-    time: src.time,
-    snippet: src.snippet,
-    document_id: src.document_id,
-    table: src.table,
-  }
+  return src ? { source_id: src.source_id, index: src.display_index ?? src.citation_index, display_index: src.display_index, display_label: src.display_label, title: src.title, category_label: src.category_label, time: src.time, snippet: src.snippet, document_id: src.document_id, table: src.table } : null
 })
 
-function citationIndexFor(sourceId: string): number {
+function citationBadgeFor(sourceId: string): string {
   const fromDraft = draft.value?.citations.find((c) => c.source_id === sourceId)
-  if (fromDraft) return fromDraft.index
+  if (fromDraft) return formatWardCitationBadge(fromDraft)
   const fromSrc = sources.value.find((s) => s.source_id === sourceId)
-  return fromSrc ? fromSrc.citation_index : 1
+  return fromSrc ? formatWardCitationBadge(fromSrc) : '1'
 }
 
-function toggleCitation(sourceId: string) {
-  activeCitationId.value = activeCitationId.value === sourceId ? null : sourceId
-}
-
+function toggleCitation(sourceId: string) { activeCitationId.value = activeCitationId.value === sourceId ? null : sourceId }
 function toggleSource(sourceId: string) {
-  if (selectedSourceIds.value.includes(sourceId)) {
-    selectedSourceIds.value = selectedSourceIds.value.filter((id) => id !== sourceId)
-  } else {
-    selectedSourceIds.value = [...selectedSourceIds.value, sourceId]
-  }
+  selectedSourceIds.value = selectedSourceIds.value.includes(sourceId) ? selectedSourceIds.value.filter((id) => id !== sourceId) : [...selectedSourceIds.value, sourceId]
 }
-
-function selectAllSources(checked: boolean) {
-  selectedSourceIds.value = checked ? sources.value.map((s) => s.source_id) : []
-}
-
+function selectAllSources(checked: boolean) { selectedSourceIds.value = checked ? sources.value.map((s) => s.source_id) : [] }
 function appendPhrase(phrase: string) {
   const cur = doctorSupplement.value.replace(/[。；\s]+$/, '')
   doctorSupplement.value = cur ? `${cur}；${phrase}。` : `${phrase}。`
@@ -780,23 +743,12 @@ function flushPendingDraftSaveSync() {
   clearTimeout(saveDebounceTimer)
   saveDebounceTimer = null
   if (!draft.value || !boundCaseRef || !boundClinicalSourceId) return
-  const payload = {
-    ...boundCaseRef,
-    clinical_source_id: boundClinicalSourceId,
-    note_type: noteType.value,
-    note_date: noteDate.value || draft.value.note_date || undefined,
-    expected_revision: draft.value.revision,
-    selected_source_ids: [...selectedSourceIds.value],
-    doctor_supplement: doctorSupplement.value,
-    draft_title: draft.value.draft_title,
-    draft_text: editableDraftText.value,
-    paragraphs: draft.value.paragraphs,
-    citations: draft.value.citations,
-    extracted_plans: draft.value.extracted_plans,
-    quality_checks: draft.value.quality_checks,
-    senior_round_fact: draft.value.senior_round_fact,
-  }
-  void saveWardDailyNoteDraft(payload).catch(() => {})
+  void saveWardDailyNoteDraft({
+    ...boundCaseRef, clinical_source_id: boundClinicalSourceId, note_type: noteType.value, note_date: noteDate.value || draft.value.note_date || undefined,
+    expected_revision: draft.value.revision, selected_source_ids: [...selectedSourceIds.value], doctor_supplement: doctorSupplement.value,
+    draft_title: draft.value.draft_title, draft_text: editableDraftText.value, paragraphs: draft.value.paragraphs,
+    citations: draft.value.citations, extracted_plans: draft.value.extracted_plans, quality_checks: draft.value.quality_checks, senior_round_fact: draft.value.senior_round_fact,
+  }).catch(() => {})
 }
 
 function switchNoteType(nextType: WardDailyNoteType) {
@@ -806,28 +758,28 @@ function switchNoteType(nextType: WardDailyNoteType) {
   void loadPrepare()
 }
 
+function clearPlanSelectedDates() { for (const k of Object.keys(planSelectedDates)) delete planSelectedDates[Number(k)] }
+function planNeedsDate(plan: WardExtractedPlanItem): boolean { return Boolean(plan.needs_date_confirmation || !plan.suggested_due_date) }
+function planDueDate(plan: WardExtractedPlanItem, idx: number): string {
+  return planNeedsDate(plan) ? (planSelectedDates[idx] || '').trim() : (planSelectedDates[idx] || plan.suggested_due_date || '').trim()
+}
+
 function applyLoadedDraft(nextDraft: WardDailyNoteDraft | null) {
   draft.value = nextDraft
   activeCitationId.value = null
+  clearPlanSelectedDates()
   if (nextDraft) {
-    const structuredText = nextDraft.paragraphs.length
-      ? nextDraft.paragraphs.map((p) => p.text).join('\n')
-      : nextDraft.draft_text || ''
+    if (nextDraft.catalog_version) catalogVersion.value = nextDraft.catalog_version
+    const structuredText = nextDraft.paragraphs.length ? nextDraft.paragraphs.map((p) => p.text).join('\n') : nextDraft.draft_text || ''
     editableDraftText.value = nextDraft.draft_text || structuredText
     lastStructuredDraftText.value = structuredText
-    if (nextDraft.doctor_supplement) {
-      doctorSupplement.value = nextDraft.doctor_supplement
-    }
+    if (nextDraft.doctor_supplement) doctorSupplement.value = nextDraft.doctor_supplement
     if (Array.isArray(nextDraft.selected_source_ids)) {
       const validIds = new Set(sources.value.map((s) => s.source_id))
       selectedSourceIds.value = nextDraft.selected_source_ids.filter((id) => validIds.has(id))
     }
-    if (nextDraft.senior_round_fact?.physician_name) {
-      seniorDoctorName.value = nextDraft.senior_round_fact.physician_name
-    }
-    if (nextDraft.senior_round_fact?.opinion) {
-      seniorDoctorOpinion.value = nextDraft.senior_round_fact.opinion
-    }
+    if (nextDraft.senior_round_fact?.physician_name) seniorDoctorName.value = nextDraft.senior_round_fact.physician_name
+    if (nextDraft.senior_round_fact?.opinion) seniorDoctorOpinion.value = nextDraft.senior_round_fact.opinion
   } else {
     editableDraftText.value = ''
     lastStructuredDraftText.value = ''
@@ -835,40 +787,43 @@ function applyLoadedDraft(nextDraft: WardDailyNoteDraft | null) {
 }
 
 function resetLocalState() {
-  if (saveDebounceTimer) {
-    clearTimeout(saveDebounceTimer)
-    saveDebounceTimer = null
+  if (saveDebounceTimer) { clearTimeout(saveDebounceTimer); saveDebounceTimer = null }
+  generateController?.abort(); rewriteController?.abort()
+  generating.value = false; rewriting.value = false; savingDraft.value = false; addingPlanIdx.value = null
+  boundCaseRef = null; boundClinicalSourceId = ''; prepareError.value = ''; actionError.value = ''; materialChangedNotice.value = ''
+  hasConflictError.value = false; saveStatusText.value = ''; catalogVersion.value = ''; sources.value = []; selectedSourceIds.value = []
+  doctorSupplement.value = ''; seniorDoctorName.value = ''; seniorDoctorOpinion.value = ''
+  seniorAvailability.value = { found: false, physician_name: '', physician_title: '', record_time: '', excerpt: '' }
+  draft.value = null; isEditing.value = false; editableDraftText.value = ''; lastStructuredDraftText.value = ''
+  activeCitationId.value = null; confirmedPlanTexts.value = []; clearPlanSelectedDates()
+}
+
+async function refreshMaterialCatalogPreservingInput(reqSeq: number, reqNoteType: WardDailyNoteType) {
+  const savedSupplement = doctorSupplement.value
+  const savedSeniorName = seniorDoctorName.value
+  const savedSeniorOpinion = seniorDoctorOpinion.value
+  const savedSelected = new Set(selectedSourceIds.value)
+  try {
+    const res = await prepareWardDailyNote({
+      institute_id: props.patient.institute_id, patient_id: props.patient.patient_id, visit_id: props.patient.visit_id, note_type: reqNoteType,
+    })
+    if (reqSeq !== prepareSeq || noteType.value !== reqNoteType) return
+    hasStructuredVitals.value = Boolean(res.has_structured_vitals)
+    noteDate.value = res.note_date || noteDate.value
+    catalogVersion.value = res.catalog_version || ''
+    sources.value = Array.isArray(res.sources) ? res.sources : []
+    const retained = sources.value.filter((s) => savedSelected.has(s.source_id)).map((s) => s.source_id)
+    selectedSourceIds.value = retained.length ? retained : sources.value.filter((s) => s.default_selected !== false).map((s) => s.source_id)
+    if (res.senior_round_availability) seniorAvailability.value = res.senior_round_availability
+  } catch {
+    // 刷新失败时仍保留医生补充与材料变更提示
+  } finally {
+    if (reqSeq === prepareSeq && noteType.value === reqNoteType) {
+      doctorSupplement.value = savedSupplement
+      seniorDoctorName.value = savedSeniorName
+      seniorDoctorOpinion.value = savedSeniorOpinion
+    }
   }
-  generateController?.abort()
-  rewriteController?.abort()
-  generating.value = false
-  rewriting.value = false
-  savingDraft.value = false
-  addingPlanIdx.value = null
-  boundCaseRef = null
-  boundClinicalSourceId = ''
-  prepareError.value = ''
-  actionError.value = ''
-  hasConflictError.value = false
-  saveStatusText.value = ''
-  sources.value = []
-  selectedSourceIds.value = []
-  doctorSupplement.value = ''
-  seniorDoctorName.value = ''
-  seniorDoctorOpinion.value = ''
-  seniorAvailability.value = {
-    found: false,
-    physician_name: '',
-    physician_title: '',
-    record_time: '',
-    excerpt: '',
-  }
-  draft.value = null
-  isEditing.value = false
-  editableDraftText.value = ''
-  lastStructuredDraftText.value = ''
-  activeCitationId.value = null
-  confirmedPlanTexts.value = []
 }
 
 async function loadPrepare() {
@@ -883,75 +838,42 @@ async function loadPrepare() {
   boundClinicalSourceId = getActiveWardClinicalSourceId()
   prepareLoading.value = true
   try {
-    const res = await prepareWardDailyNote(
-      {
-        institute_id,
-        patient_id,
-        visit_id,
-        note_type: noteType.value,
-      },
-      { signal: localController.signal },
-    )
+    const res = await prepareWardDailyNote({ institute_id, patient_id, visit_id, note_type: noteType.value }, { signal: localController.signal })
     if (seq !== prepareSeq || localController.signal.aborted) return
     hasStructuredVitals.value = Boolean(res.has_structured_vitals)
     noteDate.value = res.note_date || ''
+    catalogVersion.value = res.catalog_version || ''
     sources.value = Array.isArray(res.sources) ? res.sources : []
-    selectedSourceIds.value = sources.value
-      .filter((s) => s.default_selected !== false)
-      .map((s) => s.source_id)
-    seniorAvailability.value = res.senior_round_availability ?? {
-      found: false,
-      physician_name: '',
-      physician_title: '',
-      record_time: '',
-      excerpt: '',
-    }
+    selectedSourceIds.value = sources.value.filter((s) => s.default_selected !== false).map((s) => s.source_id)
+    seniorAvailability.value = res.senior_round_availability ?? { found: false, physician_name: '', physician_title: '', record_time: '', excerpt: '' }
     applyLoadedDraft(res.draft)
   } catch (err) {
     if (seq !== prepareSeq || localController.signal.aborted) return
-    prepareError.value =
-      err instanceof WardAssistantApiError ? err.message : '读取今日病程取材失败，请稍后重试'
+    prepareError.value = err instanceof WardAssistantApiError ? err.message : '读取今日病程取材失败，请稍后重试'
   } finally {
-    if (seq === prepareSeq) {
-      prepareLoading.value = false
-    }
+    if (seq === prepareSeq) prepareLoading.value = false
   }
 }
 
 async function handleGenerate() {
   if (generateDisabled.value) return
-  if (saveDebounceTimer) {
-    clearTimeout(saveDebounceTimer)
-    saveDebounceTimer = null
-  }
+  if (saveDebounceTimer) { clearTimeout(saveDebounceTimer); saveDebounceTimer = null }
   const reqSeq = prepareSeq
   const reqNoteType = noteType.value
-  actionError.value = ''
-  hasConflictError.value = false
-  generateController?.abort()
-  rewriteController?.abort()
+  actionError.value = ''; materialChangedNotice.value = ''; hasConflictError.value = false
+  generateController?.abort(); rewriteController?.abort()
   const localController = new AbortController()
   generateController = localController
   generating.value = true
   try {
     const generated = await generateWardDailyNote(
       {
-        institute_id: props.patient.institute_id,
-        patient_id: props.patient.patient_id,
-        visit_id: props.patient.visit_id,
-        note_type: reqNoteType,
-        note_date: noteDate.value || undefined,
-        selected_source_ids: [...selectedSourceIds.value],
-        doctor_supplement: doctorSupplement.value,
-        expected_revision: draft.value?.revision,
-        senior_doctor_name:
-          reqNoteType === 'senior_round' && !seniorAvailability.value.found
-            ? seniorDoctorName.value.trim()
-            : undefined,
-        senior_doctor_opinion:
-          reqNoteType === 'senior_round' && !seniorAvailability.value.found
-            ? seniorDoctorOpinion.value.trim()
-            : undefined,
+        institute_id: props.patient.institute_id, patient_id: props.patient.patient_id, visit_id: props.patient.visit_id,
+        note_type: reqNoteType, note_date: noteDate.value || undefined, selected_source_ids: [...selectedSourceIds.value],
+        doctor_supplement: doctorSupplement.value, expected_revision: draft.value?.revision,
+        expected_catalog_version: catalogVersion.value || undefined,
+        senior_doctor_name: reqNoteType === 'senior_round' && !seniorAvailability.value.found ? seniorDoctorName.value.trim() : undefined,
+        senior_doctor_opinion: reqNoteType === 'senior_round' && !seniorAvailability.value.found ? seniorDoctorOpinion.value.trim() : undefined,
       },
       { signal: localController.signal },
     )
@@ -961,7 +883,11 @@ async function handleGenerate() {
     emit('notify', '今日病程草稿已生成，请核实后使用')
   } catch (err) {
     if (localController.signal.aborted || reqSeq !== prepareSeq || noteType.value !== reqNoteType) return
-    if (err instanceof WardAssistantApiError && err.status === 409) {
+    if (err instanceof WardAssistantApiError && err.status === 409 && err.code === 'material_catalog_changed') {
+      materialChangedNotice.value = MATERIAL_CHANGED_MSG
+      emit('notify', MATERIAL_CHANGED_MSG)
+      await refreshMaterialCatalogPreservingInput(reqSeq, reqNoteType)
+    } else if (err instanceof WardAssistantApiError && err.status === 409) {
       hasConflictError.value = true
       actionError.value = '草稿已在其他窗口更新（版本冲突），请先重新加载最新草稿后再生成。'
     } else if (err instanceof WardAssistantApiError && err.code === 'senior_round_fact_required') {
@@ -970,22 +896,16 @@ async function handleGenerate() {
       actionError.value = err instanceof WardAssistantApiError ? err.message : '生成今日病程失败，请稍后重试'
     }
   } finally {
-    if (generateController === localController) {
-      generating.value = false
-    }
+    if (generateController === localController) generating.value = false
   }
 }
 
 async function handleRewrite(action: WardRewriteAction) {
   if (!draft.value || rewriting.value || generating.value) return
-  if (saveDebounceTimer) {
-    clearTimeout(saveDebounceTimer)
-    saveDebounceTimer = null
-  }
+  if (saveDebounceTimer) { clearTimeout(saveDebounceTimer); saveDebounceTimer = null }
   const reqSeq = prepareSeq
   const reqNoteType = noteType.value
-  actionError.value = ''
-  hasConflictError.value = false
+  actionError.value = ''; materialChangedNotice.value = ''; hasConflictError.value = false
   rewriteController?.abort()
   const localController = new AbortController()
   rewriteController = localController
@@ -994,101 +914,66 @@ async function handleRewrite(action: WardRewriteAction) {
     const manualDirty = manualDirtyFromStructured.value
     const updated = await rewriteWardDailyNote(
       {
-        institute_id: props.patient.institute_id,
-        patient_id: props.patient.patient_id,
-        visit_id: props.patient.visit_id,
-        note_type: reqNoteType,
-        note_date: noteDate.value || draft.value.note_date || undefined,
-        action,
-        draft_title: draft.value.draft_title || undefined,
-        draft_text: editableDraftText.value || draft.value.draft_text,
-        paragraphs: manualDirty ? undefined : draft.value.paragraphs,
-        selected_source_ids: [...selectedSourceIds.value],
-        doctor_supplement: doctorSupplement.value,
-        senior_doctor_name:
-          reqNoteType === 'senior_round' && !seniorAvailability.value.found
-            ? seniorDoctorName.value.trim()
-            : undefined,
-        senior_doctor_opinion:
-          reqNoteType === 'senior_round' && !seniorAvailability.value.found
-            ? seniorDoctorOpinion.value.trim()
-            : undefined,
-        expected_revision: draft.value.revision,
+        institute_id: props.patient.institute_id, patient_id: props.patient.patient_id, visit_id: props.patient.visit_id,
+        note_type: reqNoteType, note_date: noteDate.value || draft.value.note_date || undefined, action,
+        draft_title: draft.value.draft_title || undefined, draft_text: editableDraftText.value || draft.value.draft_text,
+        paragraphs: manualDirty ? undefined : draft.value.paragraphs, selected_source_ids: [...selectedSourceIds.value],
+        doctor_supplement: doctorSupplement.value, expected_revision: draft.value.revision,
+        expected_catalog_version: catalogVersion.value || undefined,
+        senior_doctor_name: reqNoteType === 'senior_round' && !seniorAvailability.value.found ? seniorDoctorName.value.trim() : undefined,
+        senior_doctor_opinion: reqNoteType === 'senior_round' && !seniorAvailability.value.found ? seniorDoctorOpinion.value.trim() : undefined,
       },
       { signal: localController.signal },
     )
     if (localController.signal.aborted || reqSeq !== prepareSeq || noteType.value !== reqNoteType) return
     isEditing.value = false
     applyLoadedDraft(updated)
-    emit('notify', '已完成受控 AI 局部改写并复核巡检')
+    emit('notify', '已完成受控 AI 局部改写并复核辅助核对')
   } catch (err) {
     if (localController.signal.aborted || reqSeq !== prepareSeq || noteType.value !== reqNoteType) return
-    if (err instanceof WardAssistantApiError && err.status === 409) {
+    if (err instanceof WardAssistantApiError && err.status === 409 && err.code === 'material_catalog_changed') {
+      materialChangedNotice.value = MATERIAL_CHANGED_MSG
+      emit('notify', MATERIAL_CHANGED_MSG)
+      await refreshMaterialCatalogPreservingInput(reqSeq, reqNoteType)
+    } else if (err instanceof WardAssistantApiError && err.status === 409) {
       hasConflictError.value = true
       actionError.value = '草稿已在其他窗口更新（版本冲突），请先重新加载最新草稿后再改写。'
     } else {
       actionError.value = err instanceof WardAssistantApiError ? err.message : '局部改写失败，请稍后重试'
     }
   } finally {
-    if (rewriteController === localController) {
-      rewriting.value = false
-    }
+    if (rewriteController === localController) rewriting.value = false
   }
 }
 
 function toggleEditMode() {
   if (!draft.value) return
-  if (!isEditing.value && !editableDraftText.value) {
-    editableDraftText.value = draft.value.draft_text || ''
-  }
+  if (!isEditing.value && !editableDraftText.value) editableDraftText.value = draft.value.draft_text || ''
   isEditing.value = !isEditing.value
 }
 
 function onManualDraftInput() {
   saveStatusText.value = '有未保存修改…'
   if (saveDebounceTimer) clearTimeout(saveDebounceTimer)
-  saveDebounceTimer = setTimeout(() => {
-    void persistDraftNow()
-  }, 800)
+  saveDebounceTimer = setTimeout(() => { void persistDraftNow() }, 800)
 }
 
 async function persistDraftNow() {
   if (!draft.value) return
-  if (saveDebounceTimer) {
-    clearTimeout(saveDebounceTimer)
-    saveDebounceTimer = null
-  }
+  if (saveDebounceTimer) { clearTimeout(saveDebounceTimer); saveDebounceTimer = null }
   const reqSeq = prepareSeq
   const reqNoteType = noteType.value
-  savingDraft.value = true
-  actionError.value = ''
-  hasConflictError.value = false
+  savingDraft.value = true; actionError.value = ''; hasConflictError.value = false
   try {
     const saved = await saveWardDailyNoteDraft({
-      ...(boundCaseRef ?? {
-        institute_id: props.patient.institute_id,
-        patient_id: props.patient.patient_id,
-        visit_id: props.patient.visit_id,
-      }),
-      clinical_source_id: boundClinicalSourceId || undefined,
-      note_type: reqNoteType,
-      note_date: noteDate.value || draft.value.note_date || undefined,
-      expected_revision: draft.value.revision,
-      selected_source_ids: [...selectedSourceIds.value],
-      doctor_supplement: doctorSupplement.value,
-      draft_title: draft.value.draft_title,
-      draft_text: editableDraftText.value,
-      paragraphs: draft.value.paragraphs,
-      citations: draft.value.citations,
-      extracted_plans: draft.value.extracted_plans,
-      quality_checks: draft.value.quality_checks,
-      senior_round_fact: draft.value.senior_round_fact,
+      ...(boundCaseRef ?? { institute_id: props.patient.institute_id, patient_id: props.patient.patient_id, visit_id: props.patient.visit_id }),
+      clinical_source_id: boundClinicalSourceId || undefined, note_type: reqNoteType, note_date: noteDate.value || draft.value.note_date || undefined,
+      expected_revision: draft.value.revision, selected_source_ids: [...selectedSourceIds.value], doctor_supplement: doctorSupplement.value,
+      draft_title: draft.value.draft_title, draft_text: editableDraftText.value, paragraphs: draft.value.paragraphs,
+      citations: draft.value.citations, extracted_plans: draft.value.extracted_plans, quality_checks: draft.value.quality_checks, senior_round_fact: draft.value.senior_round_fact,
     })
     if (reqSeq !== prepareSeq || noteType.value !== reqNoteType || !draft.value) return
-    draft.value = {
-      ...draft.value,
-      ...saved,
-    }
+    draft.value = { ...draft.value, ...saved }
     saveStatusText.value = `已保存（版本 v${saved.revision}）`
   } catch (err) {
     if (reqSeq !== prepareSeq || noteType.value !== reqNoteType) return
@@ -1100,9 +985,7 @@ async function persistDraftNow() {
       actionError.value = err instanceof WardAssistantApiError ? err.message : '保存草稿失败'
     }
   } finally {
-    if (reqSeq === prepareSeq && noteType.value === reqNoteType) {
-      savingDraft.value = false
-    }
+    if (reqSeq === prepareSeq && noteType.value === reqNoteType) savingDraft.value = false
   }
 }
 
@@ -1119,14 +1002,13 @@ async function copyDraft() {
 
 function isPlanAdded(content: string): boolean {
   const norm = content.trim()
-  return (
-    confirmedPlanTexts.value.includes(norm) ||
-    Boolean(props.existingTodoTexts?.some((t) => t.trim() === norm))
-  )
+  return confirmedPlanTexts.value.includes(norm) || Boolean(props.existingTodoTexts?.some((t) => t.trim() === norm))
 }
 
 async function confirmPlanToTodo(plan: WardExtractedPlanItem, idx: number) {
   if (isPlanAdded(plan.content)) return
+  const dueDate = planDueDate(plan, idx)
+  if (planNeedsDate(plan) && !dueDate) return
   const reqSeq = prepareSeq
   const reqNoteType = noteType.value
   addingPlanIdx.value = idx
@@ -1134,14 +1016,9 @@ async function confirmPlanToTodo(plan: WardExtractedPlanItem, idx: number) {
   try {
     await createWardTodos([
       {
-        institute_id: props.patient.institute_id,
-        patient_id: props.patient.patient_id,
-        visit_id: props.patient.visit_id,
-        category: plan.category || 'review',
-        source_type: 'daily_note_plan',
-        content: plan.content,
-        due_date: plan.suggested_due_date || undefined,
-        due_preset: 'tomorrow',
+        institute_id: props.patient.institute_id, patient_id: props.patient.patient_id, visit_id: props.patient.visit_id,
+        category: plan.category || 'review', source_type: 'daily_note_plan', content: plan.content,
+        due_date: dueDate || undefined, ...(dueDate ? {} : { due_preset: 'tomorrow' as const }),
       },
     ])
     if (reqSeq !== prepareSeq || noteType.value !== reqNoteType) return
@@ -1152,9 +1029,7 @@ async function confirmPlanToTodo(plan: WardExtractedPlanItem, idx: number) {
     if (reqSeq !== prepareSeq || noteType.value !== reqNoteType) return
     actionError.value = err instanceof WardAssistantApiError ? err.message : '加入待办失败'
   } finally {
-    if (reqSeq === prepareSeq && noteType.value === reqNoteType) {
-      addingPlanIdx.value = null
-    }
+    if (reqSeq === prepareSeq && noteType.value === reqNoteType) addingPlanIdx.value = null
   }
 }
 
@@ -1170,9 +1045,7 @@ watch(
 onBeforeUnmount(() => {
   flushPendingDraftSaveSync()
   prepareSeq += 1
-  prepareController?.abort()
-  generateController?.abort()
-  rewriteController?.abort()
+  prepareController?.abort(); generateController?.abort(); rewriteController?.abort()
   if (saveDebounceTimer) clearTimeout(saveDebounceTimer)
 })
 </script>

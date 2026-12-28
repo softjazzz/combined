@@ -15,6 +15,7 @@ from ..core.response import get_trace_id, success_response
 from ..core.security import get_current_user
 from ..services.ward_assistant.access import (
     authorize_ward_case,
+    build_case_authorizer,
     resolve_request_clinical_source_id,
     resolve_ward_assistant_actor,
     resolve_ward_case_scope,
@@ -30,6 +31,7 @@ from ..services.ward_assistant.state_store import (
     delete_todo,
     get_global_watermark,
     get_or_update_patient_state,
+    get_todo_by_id,
     hospital_now,
     list_todos,
     mark_viewed,
@@ -407,7 +409,11 @@ async def get_todos(
     actor = await run_in_threadpool(
         resolve_ward_assistant_actor, current_user, require_write=False
     )
+    case_scope = await run_in_threadpool(
+        resolve_ward_case_scope, request, current_user, actor, require_write=False
+    )
     resolved_source = resolve_request_clinical_source_id(request, source_id)
+    case_authorizer = build_case_authorizer(case_scope=case_scope, actor=actor)
     try:
         data = await run_in_threadpool(
             list_todos,
@@ -418,6 +424,7 @@ async def get_todos(
             patient_id=patient_id,
             visit_id=visit_id,
             category=category,
+            case_authorizer=case_authorizer,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
@@ -499,6 +506,24 @@ async def patch_todo(
         resolve_ward_assistant_actor, current_user, require_write=True
     )
     source_id = resolve_request_clinical_source_id(request, payload.clinical_source_id)
+    existing_todo = await run_in_threadpool(
+        get_todo_by_id,
+        actor_id=actor["actor_id"],
+        institute_id=actor["institute_id"] if not actor["is_global_institute"] else None,
+        clinical_source_id=source_id,
+        todo_id=todo_id,
+    )
+    if existing_todo is None:
+        raise HTTPException(status_code=404, detail="待办不存在或无权操作")
+    await run_in_threadpool(
+        authorize_ward_case,
+        request,
+        current_user,
+        institute_id=existing_todo["institute_id"],
+        patient_id=existing_todo["patient_id"],
+        visit_id=existing_todo["visit_id"],
+        require_write=True,
+    )
     try:
         data = await run_in_threadpool(
             update_todo,
@@ -537,6 +562,24 @@ async def remove_todo(
         resolve_ward_assistant_actor, current_user, require_write=True
     )
     resolved_source = resolve_request_clinical_source_id(request, source_id)
+    existing_todo = await run_in_threadpool(
+        get_todo_by_id,
+        actor_id=actor["actor_id"],
+        institute_id=actor["institute_id"] if not actor["is_global_institute"] else None,
+        clinical_source_id=resolved_source,
+        todo_id=todo_id,
+    )
+    if existing_todo is None:
+        raise HTTPException(status_code=404, detail="待办不存在或无权操作")
+    await run_in_threadpool(
+        authorize_ward_case,
+        request,
+        current_user,
+        institute_id=existing_todo["institute_id"],
+        patient_id=existing_todo["patient_id"],
+        visit_id=existing_todo["visit_id"],
+        require_write=True,
+    )
     try:
         data = await run_in_threadpool(
             delete_todo,

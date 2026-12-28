@@ -70,6 +70,19 @@
     </div>
 
     <div
+      v-if="rosterCoverageStatus === 'registration_empty_with_admissions'"
+      class="wa-banner wa-banner--warning"
+      role="alert"
+      data-testid="wa-roster-coverage-notice"
+    >
+      <MqIcon
+        name="pending"
+        :size="15"
+      />
+      <span>{{ rosterCoverageNotice || '当前数据源在院登记表为空但存在入院记录，在院名单未完整覆盖，不代表已确认 0 名在院患者。' }}</span>
+    </div>
+
+    <div
       v-if="truncated"
       class="wa-banner wa-banner--warning"
       role="status"
@@ -113,7 +126,10 @@
       role="status"
       data-testid="wa-roster-empty"
     >
-      <span v-if="filter === 'post_op' && !metricAvailability.post_op">
+      <span v-if="rosterCoverageStatus === 'registration_empty_with_admissions'">
+        在院登记表暂未同步当前在院名单（检测到入院记录），不可判定为 0 名在院患者。
+      </span>
+      <span v-else-if="filter === 'post_op' && !metricAvailability.post_op">
         术后来源暂不可用，无法按术后筛选。
       </span>
       <span v-else-if="filter === 'has_new' && signalStatus !== 'ok'">
@@ -257,6 +273,8 @@ const props = defineProps<{
   truncated: boolean
   totalAuthorized: number
   cap: number
+  rosterCoverageStatus?: string
+  rosterCoverageNotice?: string
   sort: WardRosterSort
   filter: WardRosterFilter
   searchQuery: string

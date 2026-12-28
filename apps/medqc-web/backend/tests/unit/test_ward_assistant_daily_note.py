@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import json
 from typing import Any
 
@@ -24,6 +24,7 @@ from app.services.ward_assistant.daily_note_service import (
     DailyNoteLlmFailedError,
     DailyNoteLlmUnavailableError,
     DailyNoteValidationError,
+    MaterialCatalogChangedError,
     SeniorRoundFactRequiredError,
     generate_daily_note,
     prepare_daily_note,
@@ -192,7 +193,10 @@ async def test_daily_course_prepare_and_generate_success(monkeypatch):
     assert prepared["hospital_day"] == 4
     assert prepared["post_op_days"] == 3
     assert prepared["senior_round_availability"]["found"] is False
-    assert prepared["sources"][0]["source_id"] == "S1"
+    assert prepared["catalog_version"].startswith("catv1:")
+    assert prepared["sources"][0]["source_id"].startswith("diagnosis:")
+    assert prepared["sources"][0]["display_index"] == 1
+    assert prepared["sources"][0]["display_label"] == "S1"
 
     diag_sid = _find_source_id(prepared, "diagnosis")
     lab_sid = _find_source_id(prepared, "lab")
@@ -252,6 +256,7 @@ async def test_daily_course_prepare_and_generate_success(monkeypatch):
             "content": "复查肝功能及炎症指标评估停用抗菌药时机",
             "category": "review",
             "suggested_due_date": "2026-04-05",
+            "needs_date_confirmation": False,
         }
     ]
     checks = result["quality_checks"]
@@ -323,6 +328,8 @@ async def test_senior_round_passes_after_manual_fact_and_hides_clinician_name_fr
     """上级查房当日无 CDM 记录，医生据实手填姓名+意见后放行，且真实医师姓名脱敏不进模型 Prompt。"""
     rows = _make_sample_rows(include_today_senior=False)
     _patch_rows(monkeypatch, rows)
+    prepared = prepare_daily_note(CASE, note_type="senior_round", now=NOW)
+    diag_sid = _find_source_id(prepared, "diagnosis")
     captured_prompts: list[str] = []
 
     async def fake_llm(prompt: str, **kwargs):
@@ -334,7 +341,7 @@ async def test_senior_round_passes_after_manual_fact_and_hides_clinician_name_fr
                     "paragraphs": [
                         {
                             "text": "上级医师查房指出患者恢复良好，今日可评估拔除引流管并过渡流质饮食。",
-                            "citation_ids": ["S1"],
+                            "citation_ids": [diag_sid],
                             "needs_verify": False,
                             "verify_reason": "",
                         }
@@ -350,7 +357,7 @@ async def test_senior_round_passes_after_manual_fact_and_hides_clinician_name_fr
     result = await generate_daily_note(
         CASE,
         note_type="senior_round",
-        selected_source_ids=["S1"],
+        selected_source_ids=[diag_sid],
         senior_doctor_name="周明",
         senior_doctor_title="副主任医师",
         senior_doctor_opinion="同意继续观察，今日评估拔除腹腔引流管。",
@@ -635,6 +642,8 @@ async def test_guardrail_copy_yesterday_course_triggers_copy_warning(monkeypatch
     """巡检 3：机械复制昨日病程 -> copy_similarity_ratio / copy_sentence_coverage 超 0.65，触发 copy_warning=True。"""
     rows = _make_sample_rows()
     _patch_rows(monkeypatch, rows)
+    prepared = prepare_daily_note(CASE, note_type="daily_course", now=NOW)
+    diag_sid = _find_source_id(prepared, "diagnosis")
     yesterday_text = rows["daily_course_record"][0]["record_content"]
 
     async def copycat_llm(prompt: str, **kwargs):
@@ -645,7 +654,7 @@ async def test_guardrail_copy_yesterday_course_triggers_copy_warning(monkeypatch
                     "paragraphs": [
                         {
                             "text": yesterday_text,
-                            "citation_ids": ["S1"],
+                            "citation_ids": [diag_sid],
                             "needs_verify": False,
                             "verify_reason": "",
                         }
@@ -659,7 +668,7 @@ async def test_guardrail_copy_yesterday_course_triggers_copy_warning(monkeypatch
     result = await generate_daily_note(
         CASE,
         note_type="daily_course",
-        selected_source_ids=["S1"],
+        selected_source_ids=[diag_sid],
         now=NOW,
         llm_caller=copycat_llm,
     )
@@ -676,6 +685,8 @@ async def test_guardrail_stale_relative_dates_and_fabricated_vitals_trigger_warn
     """巡检 4 & 5：错误术后天数/沿用昨日相对日期触发 relative_date_warnings；无依据模板体征触发 fabricated_vitals_warnings。"""
     rows = _make_sample_rows()
     _patch_rows(monkeypatch, rows)
+    prepared = prepare_daily_note(CASE, note_type="daily_course", now=NOW)
+    diag_sid = _find_source_id(prepared, "diagnosis")
 
     async def bad_llm(prompt: str, **kwargs):
         return {
@@ -685,13 +696,13 @@ async def test_guardrail_stale_relative_dates_and_fabricated_vitals_trigger_warn
                     "paragraphs": [
                         {
                             "text": "患者术后第2天，今日系住院第3天，2026-04-03今晨查房一般情况可。明日复查血常规及肝功能。",
-                            "citation_ids": ["S1"],
+                            "citation_ids": [diag_sid],
                             "needs_verify": False,
                             "verify_reason": "",
                         },
                         {
                             "text": "查体：T 36.5℃，BP 120/80mmHg，P 78次/分，R 18次/分，双肺呼吸音清。",
-                            "citation_ids": ["S1"],
+                            "citation_ids": [diag_sid],
                             "needs_verify": False,
                             "verify_reason": "",
                         },
@@ -705,7 +716,7 @@ async def test_guardrail_stale_relative_dates_and_fabricated_vitals_trigger_warn
     result = await generate_daily_note(
         CASE,
         note_type="daily_course",
-        selected_source_ids=["S1"],
+        selected_source_ids=[diag_sid],
         doctor_supplement="今日患者精神可，已排气，无发热感。",  # 明确无任何体征数值
         now=NOW,
         llm_caller=bad_llm,
@@ -734,7 +745,7 @@ async def test_guardrail_stale_relative_dates_and_fabricated_vitals_trigger_warn
                     "paragraphs": [
                         {
                             "text": "患者术后第3天，测体温36.8℃，血压126/78mmHg，恢复平稳。",
-                            "citation_ids": ["S1"],
+                            "citation_ids": [diag_sid],
                             "needs_verify": False,
                             "verify_reason": "",
                         }
@@ -748,7 +759,7 @@ async def test_guardrail_stale_relative_dates_and_fabricated_vitals_trigger_warn
     ok_result = await generate_daily_note(
         CASE,
         note_type="daily_course",
-        selected_source_ids=["S1"],
+        selected_source_ids=[diag_sid],
         doctor_supplement="今日体温36.8℃，血压126/78mmHg，切口干燥。",
         now=NOW,
         llm_caller=faithful_vitals_llm,
@@ -843,18 +854,20 @@ async def test_llm_errors_return_explicit_errors_never_fake_draft(monkeypatch):
     """模型未配置/超时/非法 JSON/并发满时返回明确可控异常，绝不伪造草稿。"""
     rows = _make_sample_rows()
     _patch_rows(monkeypatch, rows)
+    prepared = prepare_daily_note(CASE, note_type="daily_course", now=NOW)
+    diag_sid = _find_source_id(prepared, "diagnosis")
 
     # 1) 未配置
     monkeypatch.setattr(svc, "_build_default_llm_client", lambda: None)
     with pytest.raises(DailyNoteLlmUnavailableError):
-        await generate_daily_note(CASE, selected_source_ids=["S1"], now=NOW, llm_caller=None)
+        await generate_daily_note(CASE, selected_source_ids=[diag_sid], now=NOW, llm_caller=None)
 
     # 2) 非法 JSON
     async def invalid_json_llm(prompt: str, **kwargs):
         return {"content": "这不是合法JSON"}
 
     with pytest.raises(DailyNoteLlmFailedError):
-        await generate_daily_note(CASE, selected_source_ids=["S1"], now=NOW, llm_caller=invalid_json_llm)
+        await generate_daily_note(CASE, selected_source_ids=[diag_sid], now=NOW, llm_caller=invalid_json_llm)
 
     # 3) 超时
     async def slow_llm(prompt: str, **kwargs):
@@ -862,14 +875,14 @@ async def test_llm_errors_return_explicit_errors_never_fake_draft(monkeypatch):
         return {"content": "{}"}
 
     with pytest.raises(DailyNoteLlmFailedError):
-        await generate_daily_note(CASE, selected_source_ids=["S1"], now=NOW, llm_caller=slow_llm, timeout_seconds=0.02)
+        await generate_daily_note(CASE, selected_source_ids=[diag_sid], now=NOW, llm_caller=slow_llm, timeout_seconds=0.02)
 
     # 4) 并发槽位满 -> 429
     assert svc._DAILY_NOTE_SLOTS.acquire(blocking=False)
     assert svc._DAILY_NOTE_SLOTS.acquire(blocking=False)
     try:
         with pytest.raises(DailyNoteBusyError):
-            await generate_daily_note(CASE, selected_source_ids=["S1"], now=NOW, llm_caller=invalid_json_llm)
+            await generate_daily_note(CASE, selected_source_ids=[diag_sid], now=NOW, llm_caller=invalid_json_llm)
     finally:
         svc._DAILY_NOTE_SLOTS.release()
         svc._DAILY_NOTE_SLOTS.release()
@@ -892,12 +905,15 @@ def test_daily_note_router_end_to_end_with_access_and_optimistic_lock(monkeypatc
     monkeypatch.setattr(state_store_mod, "SessionLocal", TestSessionLocal)
 
     # Mock LLM 客户端供路由层 generate / rewrite 使用
+    diag_sid_holder: list[str] = []
+
     async def stub_generate(prompt: str, **kwargs):
+        cid = diag_sid_holder[0]
         if "rewrite-concise" in prompt:
             return {
                 "model": "stub-qwen",
                 "content": json.dumps(
-                    {"paragraphs": [{"text": "精简后第1段。", "citation_ids": ["S1"], "needs_verify": False, "verify_reason": ""}]},
+                    {"paragraphs": [{"text": "精简后第1段。", "citation_ids": [cid], "needs_verify": False, "verify_reason": ""}]},
                     ensure_ascii=False,
                 ),
             }
@@ -907,8 +923,8 @@ def test_daily_note_router_end_to_end_with_access_and_optimistic_lock(monkeypatc
                 {
                     "title": "2026-04-04 日常病程记录",
                     "paragraphs": [
-                        {"text": "患者术后恢复平稳，昨夜已排气。", "citation_ids": ["S1"], "needs_verify": False, "verify_reason": ""},
-                        {"text": "继续抗感染治疗并复查指标。", "citation_ids": ["S1"], "needs_verify": False, "verify_reason": ""},
+                        {"text": "患者术后恢复平稳，昨夜已排气。", "citation_ids": [cid], "needs_verify": False, "verify_reason": ""},
+                        {"text": "继续抗感染治疗并复查指标。", "citation_ids": [cid], "needs_verify": False, "verify_reason": ""},
                     ],
                     "extracted_plans": [{"content": "明日复查肝功", "category": "review", "suggested_due_date": "2026-04-05"}],
                 },
@@ -951,11 +967,15 @@ def test_daily_note_router_end_to_end_with_access_and_optimistic_lock(monkeypatc
     prep_data = resp_prep.json()["data"]
     assert prep_data["has_structured_vitals"] is False
     assert prep_data["draft"] is None
+    assert prep_data["catalog_version"].startswith("catv1:")
+    diag_sid = _find_source_id(prep_data, "diagnosis")
+    diag_sid_holder.append(diag_sid)
+    catalog_ver = prep_data["catalog_version"]
 
     # 2) POST /daily-note/generate 上级查房无记录 -> 422 senior_round_fact_required
     resp_block = client.post(
         "/api/v1/ward-assistant/daily-note/generate",
-        json={**base_case, "note_type": "senior_round", "selected_source_ids": ["S1"], "doctor_supplement": ""},
+        json={**base_case, "note_type": "senior_round", "selected_source_ids": [diag_sid], "doctor_supplement": ""},
     )
     assert resp_block.status_code == 422
     assert resp_block.json()["detail"]["code"] == "senior_round_fact_required"
@@ -963,12 +983,19 @@ def test_daily_note_router_end_to_end_with_access_and_optimistic_lock(monkeypatc
     # 3) POST /daily-note/generate 日常病程成功生成并落库 revision=1
     resp_gen = client.post(
         "/api/v1/ward-assistant/daily-note/generate",
-        json={**base_case, "note_type": "daily_course", "selected_source_ids": ["S1"], "doctor_supplement": "昨夜已排气。"},
+        json={
+            **base_case,
+            "note_type": "daily_course",
+            "selected_source_ids": [diag_sid],
+            "expected_catalog_version": catalog_ver,
+            "doctor_supplement": "昨夜已排气。",
+        },
     )
     assert resp_gen.status_code == 200
     gen_data = resp_gen.json()["data"]
     assert gen_data["revision"] == 1
     assert gen_data["draft_id"]
+    assert gen_data["catalog_version"] == catalog_ver
 
     # 4) POST /daily-note/rewrite 局部改写第 0 段，第 1 段原文保留，revision=2
     resp_rw = client.post(
@@ -979,6 +1006,7 @@ def test_daily_note_router_end_to_end_with_access_and_optimistic_lock(monkeypatc
             "action": "concise",
             "paragraph_index": 0,
             "expected_revision": 1,
+            "expected_catalog_version": catalog_ver,
         },
     )
     assert resp_rw.status_code == 200
@@ -996,7 +1024,7 @@ def test_daily_note_router_end_to_end_with_access_and_optimistic_lock(monkeypatc
             "expected_revision": 2,
             "draft_title": "2026-04-04 日常病程记录",
             "draft_text": "医生手动修订正文。",
-            "selected_source_ids": ["S1"],
+            "selected_source_ids": [diag_sid],
             "doctor_supplement": "手动补充",
         },
     )
@@ -1065,6 +1093,8 @@ async def test_redteam_p0_rewrite_enforces_senior_round_422_gate_and_uses_existi
     monkeypatch.setattr(state_store_mod, "SessionLocal", TestSessionLocal)
     monkeypatch.setattr(svc, "hospital_now", lambda: NOW)
 
+    prepared_sr = prepare_daily_note(CASE, note_type="senior_round", now=NOW)
+    sr_diag_sid = _find_source_id(prepared_sr, "diagnosis")
     captured_prompts: list[str] = []
 
     class _StubClient:
@@ -1078,7 +1108,7 @@ async def test_redteam_p0_rewrite_enforces_senior_round_422_gate_and_uses_existi
                     {
                         "title": "2026-04-04 主任医师查房记录",
                         "paragraphs": [
-                            {"text": "上级医师查房意见：继续观察，今日评估拔管。", "citation_ids": ["S1"], "needs_verify": False, "verify_reason": ""}
+                            {"text": "上级医师查房意见：继续观察，今日评估拔管。", "citation_ids": [sr_diag_sid], "needs_verify": False, "verify_reason": ""}
                         ],
                         "extracted_plans": [],
                     },
@@ -1120,7 +1150,7 @@ async def test_redteam_p0_rewrite_enforces_senior_round_422_gate_and_uses_existi
         "/api/v1/ward-assistant/daily-note/generate",
         json={
             **base_sr,
-            "selected_source_ids": ["S1"],
+            "selected_source_ids": [sr_diag_sid],
             "senior_doctor_name": "周明",
             "senior_doctor_title": "主任医师",
             "senior_doctor_opinion": "周明查房同意今日拔除腹腔引流管。",
@@ -1203,6 +1233,8 @@ async def test_redteam_p1_privacy_edges_title_compound_name_spaced_name_and_disc
     rows = _make_sample_rows(include_today_senior=False)
     rows["inpat_registration"][0]["name"] = "李明"
     _patch_rows(monkeypatch, rows)
+    prepared = prepare_daily_note(CASE, note_type="senior_round", now=NOW)
+    diag_sid = _find_source_id(prepared, "diagnosis")
 
     captured: list[str] = []
 
@@ -1213,7 +1245,7 @@ async def test_redteam_p1_privacy_edges_title_compound_name_spaced_name_and_disc
                 {
                     "title": "2026-04-04 上级医师查房记录",
                     "paragraphs": [
-                        {"text": "患者拟明日办理出院手续，目前恢复平稳。", "citation_ids": ["S1"], "needs_verify": False, "verify_reason": ""}
+                        {"text": "患者拟明日办理出院手续，目前恢复平稳。", "citation_ids": [diag_sid], "needs_verify": False, "verify_reason": ""}
                     ],
                     "extracted_plans": [],
                 },
@@ -1224,7 +1256,7 @@ async def test_redteam_p1_privacy_edges_title_compound_name_spaced_name_and_disc
     await generate_daily_note(
         CASE,
         note_type="senior_round",
-        selected_source_ids=["S1"],
+        selected_source_ids=[diag_sid],
         doctor_supplement="患者李 明恢复良好，拟明日完善出院记录并办理出院。",
         senior_doctor_name="王建国/主任医师",
         senior_doctor_title="赵敏",
@@ -1328,6 +1360,8 @@ async def test_extracted_plans_hallucinated_stale_or_out_of_range_due_dates_are_
     """真实模型实测回归：模型返回过时年份（如 2024-05-28）或超 30 天日期时，按今日/明日语义确定性纠偏，且 Prompt 显式提供今日与明日日期。"""
     rows = _make_sample_rows()
     _patch_rows(monkeypatch, rows)
+    prepared = prepare_daily_note(CASE, note_type="daily_course", now=NOW)
+    diag_sid = _find_source_id(prepared, "diagnosis")
     captured: list[str] = []
 
     async def hallucinating_date_llm(prompt: str, **kwargs):
@@ -1339,7 +1373,7 @@ async def test_extracted_plans_hallucinated_stale_or_out_of_range_due_dates_are_
                     "paragraphs": [
                         {
                             "text": "患者目前术后第3天，恢复平稳。",
-                            "citation_ids": ["S1"],
+                            "citation_ids": [diag_sid],
                             "needs_verify": False,
                             "verify_reason": "",
                         }
@@ -1374,7 +1408,7 @@ async def test_extracted_plans_hallucinated_stale_or_out_of_range_due_dates_are_
     result = await generate_daily_note(
         CASE,
         note_type="daily_course",
-        selected_source_ids=["S1"],
+        selected_source_ids=[diag_sid],
         doctor_supplement="今日患者平稳。",
         now=NOW,
         llm_caller=hallucinating_date_llm,
@@ -1384,8 +1418,432 @@ async def test_extracted_plans_hallucinated_stale_or_out_of_range_due_dates_are_
     assert "2026-04-04" in captured[0]
     assert "2026-04-05" in captured[0]
 
-    by_content = {p["content"]: p["suggested_due_date"] for p in result["extracted_plans"]}
-    assert by_content["明日复查肝功能及电解质"] == "2026-04-05"
-    assert by_content["今日立即复查心电图并请心内科会诊"] == "2026-04-04"
-    assert by_content["择期评估拆线"] == "2026-04-05"
-    assert by_content["3日后复查腹部彩超"] == "2026-04-07"
+    by_content = {p["content"]: p for p in result["extracted_plans"]}
+    assert by_content["明日复查肝功能及电解质"]["suggested_due_date"] == "2026-04-05"
+    assert by_content["明日复查肝功能及电解质"]["needs_date_confirmation"] is False
+    assert by_content["今日立即复查心电图并请心内科会诊"]["suggested_due_date"] == "2026-04-04"
+    assert by_content["今日立即复查心电图并请心内科会诊"]["needs_date_confirmation"] is False
+    assert by_content["择期评估拆线"]["suggested_due_date"] is None
+    assert by_content["择期评估拆线"]["needs_date_confirmation"] is True
+    assert by_content["3日后复查腹部彩超"]["suggested_due_date"] == "2026-04-07"
+    assert by_content["3日后复查腹部彩超"]["needs_date_confirmation"] is False
+
+
+def test_codex_r2_issue4_vitals_numeric_value_and_unit_verification():
+    """Codex #4 回归：体征数值与单位必须逐项精确匹配允许来源（36.5℃ -> 39.2℃ 必须拦截，正例正常通过）。"""
+    today_nursing = svc.DailyNoteSourceItem(
+        "note:nursing_record:n-today:11111111",
+        1,
+        "note",
+        "护理记录",
+        "当日护理记录",
+        "测体温37.4℃，血压122/76mmHg，心率82次/分，呼吸19次/分，SpO2 98%",
+        "测体温37.4℃，血压122/76mmHg，心率82次/分，呼吸19次/分，SpO2 98%",
+        "测体温37.4℃",
+        "2026-04-04T08:30:00",
+        "nursing_record",
+        "n-today",
+        True,
+        False,
+        (),
+    )
+    yest_nursing = svc.DailyNoteSourceItem(
+        "note:nursing_record:n-yest:22222222",
+        2,
+        "note",
+        "护理记录",
+        "昨日护理记录",
+        "昨日测体温37.4℃",
+        "昨日测体温37.4℃",
+        "昨日测体温37.4℃",
+        "2026-04-03T08:30:00",
+        "nursing_record",
+        "n-yest",
+        True,
+        False,
+        (),
+    )
+
+    # 1) 补充 36.5℃，草稿篡改为 39.2℃ -> 必须拦截
+    p_bad, _, q_bad = svc.run_five_layer_quality_checks(
+        paragraphs=[{"text": "今日体温39.2℃。", "citation_ids": []}],
+        allowed_source_ids=[],
+        catalog_by_id={},
+        yesterday_course_text="",
+        doctor_supplement="今日体温36.5℃。",
+        note_date=TODAY,
+    )
+    assert q_bad["passed"] is False
+    assert p_bad[0]["needs_verify"] is True
+    assert any("体温" in w and "39.2℃" in w for w in q_bad["fabricated_vitals_warnings"])
+
+    # 2) 无体温补充，草稿编造 39.2℃ -> 必须拦截
+    p_missing, _, q_missing = svc.run_five_layer_quality_checks(
+        paragraphs=[{"text": "今日体温39.2℃。", "citation_ids": []}],
+        allowed_source_ids=[],
+        catalog_by_id={},
+        yesterday_course_text="",
+        doctor_supplement="",
+        note_date=TODAY,
+    )
+    assert q_missing["passed"] is False
+    assert p_missing[0]["needs_verify"] is True
+    assert any("39.2℃" in w for w in q_missing["fabricated_vitals_warnings"])
+
+    # 3) 正例：补充 36.5℃，草稿 36.5℃ -> 正常通过
+    p_ok, _, q_ok = svc.run_five_layer_quality_checks(
+        paragraphs=[{"text": "今日体温36.5℃。", "citation_ids": []}],
+        allowed_source_ids=[],
+        catalog_by_id={},
+        yesterday_course_text="",
+        doctor_supplement="今日体温36.5℃。",
+        note_date=TODAY,
+    )
+    assert q_ok["passed"] is True
+    assert p_ok[0]["needs_verify"] is False
+    assert q_ok["fabricated_vitals_warnings"] == []
+
+    # 4) 血压/心率/呼吸/血氧数值篡改及单位不匹配 -> 全部拦截
+    p_multi, _, q_multi = svc.run_five_layer_quality_checks(
+        paragraphs=[
+            {
+                "text": "查体：T 37.4℉，BP 150/95mmHg，HR 112次/分，RR 28次/分，SpO2 88%。",
+                "citation_ids": [today_nursing.source_id],
+            }
+        ],
+        allowed_source_ids=[today_nursing.source_id],
+        catalog_by_id={today_nursing.source_id: today_nursing},
+        yesterday_course_text="",
+        doctor_supplement="",
+        note_date=TODAY,
+    )
+    assert q_multi["passed"] is False
+    assert p_multi[0]["needs_verify"] is True
+    warns = q_multi["fabricated_vitals_warnings"]
+    assert any("37.4℉" in w for w in warns)
+    assert any("150/95mmHg" in w for w in warns)
+    assert any("112次/分" in w for w in warns)
+    assert any("28次/分" in w for w in warns)
+    assert any("88%" in w for w in warns)
+
+    # 5) 当日护理记录体征精确匹配 -> 通过；仅昨日护理记录体征 -> 仍拦截
+    p_today_ok, _, q_today_ok = svc.run_five_layer_quality_checks(
+        paragraphs=[
+            {
+                "text": "今日测T 37.4°C，BP 122/76 mmHg，HR 82bpm，RR 19/min，SpO2 98%。",
+                "citation_ids": [today_nursing.source_id],
+            }
+        ],
+        allowed_source_ids=[today_nursing.source_id],
+        catalog_by_id={today_nursing.source_id: today_nursing},
+        yesterday_course_text="",
+        doctor_supplement="",
+        note_date=TODAY,
+    )
+    assert q_today_ok["passed"] is True
+    assert p_today_ok[0]["needs_verify"] is False
+
+    p_yest_bad, _, q_yest_bad = svc.run_five_layer_quality_checks(
+        paragraphs=[{"text": "今日测体温37.4℃。", "citation_ids": [yest_nursing.source_id]}],
+        allowed_source_ids=[yest_nursing.source_id],
+        catalog_by_id={yest_nursing.source_id: yest_nursing},
+        yesterday_course_text="",
+        doctor_supplement="",
+        note_date=TODAY,
+    )
+    assert q_yest_bad["passed"] is False
+    assert p_yest_bad[0]["needs_verify"] is True
+
+
+def test_codex_r2_issue5_nursing_same_drug_execution_and_empty_or_invalid_citations():
+    """Codex #5 回归：给药已执行表述无引用/非法引用/仅医嘱/无关护理记录/不同药护理记录均拦截，同药护理执行正例通过。"""
+    def _src(sid: str, table: str, text: str, is_order: bool = False) -> svc.DailyNoteSourceItem:
+        return svc.DailyNoteSourceItem(
+            sid,
+            1,
+            "order" if is_order else "nursing",
+            "医嘱" if is_order else "护理记录",
+            "医嘱" if is_order else "护理记录",
+            text,
+            text,
+            text,
+            "2026-04-04T09:00:00",
+            table,
+            sid,
+            True,
+            is_order,
+            (),
+        )
+
+    order_a = _src("order:inpat_drug_order:o1:aaaa1111", "inpat_drug_order", "药物A，静滴医嘱", is_order=True)
+    nursing_turn = _src("nursing:nursing_record:n1:bbbb2222", "nursing_record", "协助患者翻身，皮肤完整。")
+    nursing_drug_b = _src("nursing:nursing_record:n2:cccc3333", "nursing_record", "已遵医嘱静脉滴注药物B完成。")
+    nursing_drug_a = _src("nursing:nursing_record:n3:dddd4444", "nursing_record", "已遵医嘱静脉滴注药物A完成。")
+    all_sources = [order_a, nursing_turn, nursing_drug_b, nursing_drug_a]
+    catalog = {s.source_id: s for s in all_sources}
+    allowed = [s.source_id for s in all_sources]
+
+    # 4 类反例 + 不同药物反例：必须全部告警并置 needs_verify=True, passed=False
+    for cids in (
+        [order_a.source_id],
+        [order_a.source_id, nursing_turn.source_id],
+        ["S999"],
+        [],
+        [order_a.source_id, nursing_drug_b.source_id],
+    ):
+        paras, _, checks = svc.run_five_layer_quality_checks(
+            paragraphs=[{"text": "药物A已静滴完成。", "citation_ids": cids}],
+            allowed_source_ids=allowed,
+            catalog_by_id=catalog,
+            yesterday_course_text="",
+            doctor_supplement="",
+            note_date=TODAY,
+        )
+        assert checks["passed"] is False, f"应拦截 citation_ids={cids}"
+        assert paras[0]["needs_verify"] is True, f"应标待核实 citation_ids={cids}"
+        assert len(checks["order_execution_warnings"]) == 1
+        if cids == ["S999"]:
+            assert checks["invalid_citations_removed"] == ["S999"]
+
+    # 正例：护理记录明确包含同药物给药执行证据 -> 正常通过
+    paras_ok, _, checks_ok = svc.run_five_layer_quality_checks(
+        paragraphs=[{"text": "药物A已静滴完成。", "citation_ids": [order_a.source_id, nursing_drug_a.source_id]}],
+        allowed_source_ids=allowed,
+        catalog_by_id=catalog,
+        yesterday_course_text="",
+        doctor_supplement="",
+        note_date=TODAY,
+    )
+    assert checks_ok["passed"] is True
+    assert paras_ok[0]["needs_verify"] is False
+    assert checks_ok["order_execution_warnings"] == []
+
+
+@pytest.mark.asyncio
+async def test_codex_r2_issue6_stable_source_identity_and_409_material_catalog_changed(monkeypatch):
+    """Codex #6 回归：稳定 source_id 不受插入上级查房影响，传旧顺序号 'S4' 或过期 catalog_version 必报 409 严禁静默替换。"""
+    # 1) 在 24h 窗口下插入当日上级查房（06:30 早于 07:00 检验）：原检验报告展示角标变化，但稳定 source_id 完全不变并精准命中
+    rows_24h = _make_sample_rows(include_today_senior=False)
+    _patch_rows(monkeypatch, rows_24h)
+    before_24h = prepare_daily_note(CASE, note_type="daily_course", window="24", now=NOW)
+    lab_item_before = next(s for s in before_24h["sources"] if s["category"] == "lab")
+    lab_sid = lab_item_before["source_id"]
+    assert lab_sid.startswith("lab:labtest_item_report:")
+    assert lab_item_before["display_label"].startswith("S")
+
+    rows_24h["senior_course_record"].append(
+        {
+            "document_id": "sr-today-shift",
+            "document_title": "陈明主任医师查房记录",
+            "physician_name": "陈明",
+            "physician_title": "主任医师",
+            "round_datetime": "2026-04-04T08:40:00",
+            "record_datetime": "2026-04-04T08:40:00",
+            "submit_datetime": "2026-04-04T08:45:00",
+            "update_time": "2026-04-04T08:45:00",
+            "record_content": "陈明主任医师查房查看患者后指示：病情趋稳，继续当前治疗方案并动态观察。",
+        }
+    )
+    after_24h = prepare_daily_note(CASE, note_type="daily_course", window="24", now=NOW)
+    assert after_24h["catalog_version"] != before_24h["catalog_version"]
+    lab_item_after = next(s for s in after_24h["sources"] if s["source_id"] == lab_sid)
+    assert lab_item_after["category"] == "lab"
+    assert lab_item_after["display_index"] == lab_item_before["display_index"] + 1
+    assert lab_item_after["display_label"] == f"S{lab_item_after['display_index']}"
+
+    # 验证含 patient_id 的 document_id 会自动哈希脱敏，避免经 source_id 泄露至出站 Prompt
+    rows_pii_doc = _make_sample_rows(include_today_senior=False)
+    rows_pii_doc["labtest_item_report"][1]["document_id"] = f"{CASE[1]}-lab-doc-99"
+    _patch_rows(monkeypatch, rows_pii_doc)
+    prep_pii = prepare_daily_note(CASE, note_type="daily_course", window="24", now=NOW)
+    for src_item in prep_pii["sources"]:
+        assert CASE[1] not in src_item["source_id"]
+    _patch_rows(monkeypatch, rows_24h)
+
+    async def hit_lab_llm(prompt: str, **kwargs):
+        return {
+            "content": json.dumps(
+                {
+                    "title": "2026-04-04 日常病程记录",
+                    "paragraphs": [{"text": "今晨检验指标回落。", "citation_ids": [lab_sid]}],
+                    "extracted_plans": [],
+                },
+                ensure_ascii=False,
+            )
+        }
+
+    # 传原稳定 lab_sid（使用最新 catalog_version）精确命中检验报告
+    gen_ok = await generate_daily_note(
+        CASE,
+        note_type="daily_course",
+        window="24",
+        selected_source_ids=[lab_sid],
+        expected_catalog_version=after_24h["catalog_version"],
+        now=NOW,
+        llm_caller=hit_lab_llm,
+    )
+    assert [(c["source_id"], c["category"]) for c in gen_ok["citations"]] == [(lab_sid, "lab")]
+
+    # 传过期 expected_catalog_version -> 必须抛 MaterialCatalogChangedError (409)
+    with pytest.raises(MaterialCatalogChangedError) as ver_exc:
+        await generate_daily_note(
+            CASE,
+            note_type="daily_course",
+            window="24",
+            selected_source_ids=[lab_sid],
+            expected_catalog_version=before_24h["catalog_version"],
+            now=NOW,
+            llm_caller=hit_lab_llm,
+        )
+    assert ver_exc.value.status_code == 409
+    assert ver_exc.value.code == "material_catalog_changed"
+    assert ver_exc.value.details["catalog_version"] == after_24h["catalog_version"]
+    assert ver_exc.value.details["sources"]
+
+    # 2) Codex repro.py 精确反例（window="round" 插入 08:40 上级查房）：传旧顺序号 'S4' 绝不静默替换成 yesterday_course
+    rows_round = _make_sample_rows(include_today_senior=False)
+    _patch_rows(monkeypatch, rows_round)
+    prep_a = prepare_daily_note(CASE, note_type="daily_course", window="round", now=NOW)
+    lab_round_sid = _find_source_id(prep_a, "lab")
+    rows_round.update(_make_sample_rows(include_today_senior=True))
+    prep_b = prepare_daily_note(CASE, note_type="daily_course", window="round", now=NOW, existing_draft={"selected_source_ids": [lab_round_sid, "S4"]})
+    assert prep_b["draft_catalog_stale"] is True
+    assert set(prep_b["draft_missing_source_ids"]) == {lab_round_sid, "S4"}
+
+    for stale_id in ("S4", lab_round_sid):
+        with pytest.raises(MaterialCatalogChangedError) as stale_exc:
+            await generate_daily_note(
+                CASE,
+                note_type="daily_course",
+                window="round",
+                selected_source_ids=[stale_id],
+                now=NOW,
+                llm_caller=hit_lab_llm,
+            )
+        assert stale_exc.value.status_code == 409
+        assert stale_exc.value.code == "material_catalog_changed"
+        assert stale_id in stale_exc.value.details["missing_source_ids"]
+
+    # 3) 路由层验证 generate & rewrite 均正确映射 HTTP 409 material_catalog_changed
+    mem_engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+        execution_options={"schema_translate_map": {"qc": None}},
+    )
+    create_ward_assistant_tables(mem_engine)
+    TestSessionLocal = sessionmaker(bind=mem_engine, autoflush=False, autocommit=False)
+    monkeypatch.setattr(state_store_mod, "SessionLocal", TestSessionLocal)
+    monkeypatch.setattr(svc, "hospital_now", lambda: NOW)
+
+    app = FastAPI()
+    app.include_router(daily_note_router_mod.router)
+    app.dependency_overrides[get_current_user] = lambda: {
+        "id": "doc-cat-1",
+        "role": "admin",
+        "roles": ["admin"],
+        "institute_id": CASE[0],
+    }
+    client = TestClient(app)
+    base_req = {
+        "institute_id": CASE[0],
+        "patient_id": CASE[1],
+        "visit_id": CASE[2],
+        "note_type": "daily_course",
+        "note_date": TODAY.isoformat(),
+        "clinical_source_id": "independent_cdm",
+    }
+    resp_gen_409 = client.post(
+        "/api/v1/ward-assistant/daily-note/generate",
+        json={**base_req, "selected_source_ids": ["S4"]},
+    )
+    assert resp_gen_409.status_code == 409
+    assert resp_gen_409.json()["detail"]["code"] == "material_catalog_changed"
+    assert "S4" in resp_gen_409.json()["detail"]["missing_source_ids"]
+    assert resp_gen_409.json()["detail"]["sources"]
+
+    resp_rw_409 = client.post(
+        "/api/v1/ward-assistant/daily-note/rewrite",
+        json={
+            **base_req,
+            "action": "concise",
+            "draft_text": "测试改写段落。",
+            "selected_source_ids": ["S4"],
+        },
+    )
+    assert resp_rw_409.status_code == 409
+    assert resp_rw_409.json()["detail"]["code"] == "material_catalog_changed"
+
+
+def test_codex_r2_issue10_plan_relative_date_parsing_contradiction_and_manual_confirmation():
+    """Codex #10 前半回归：中文相对日期完整解析、文本与模型日期矛盾纠偏、不可靠日期留空待医生自选。"""
+    plans = svc._normalize_extracted_plans(
+        [
+            {"content": "今日复查电解质"},
+            {"content": "今晨抽血查凝血"},
+            {"content": "明日复查血钾", "suggested_due_date": "2026-04-04"},  # 与文本“明日”矛盾，必纠偏为 2026-04-05
+            {"content": "后天复查血常规"},
+            {"content": "大后天拔除引流管"},
+            {"content": "三天后复查血常规"},
+            {"content": "十四天后门诊拆线"},
+            {"content": "一周后复查腹部CT", "suggested_due_date": "2026-04-05"},  # 与文本“一周后”矛盾，必纠偏为 2026-04-11
+            {"content": "两周后随访肝功能"},
+            {"content": "择期评估出院"},  # 无时间词且无模型日期 -> None + needs_date_confirmation=True
+            {"content": "动态复查肝功", "suggested_due_date": "2029-01-01"},  # 模型日期越界 -> None + needs_date_confirmation=True
+        ],
+        note_date=TODAY,
+    )
+    by_content = {p["content"]: p for p in plans}
+    assert by_content["今日复查电解质"]["suggested_due_date"] == "2026-04-04"
+    assert by_content["今日复查电解质"]["needs_date_confirmation"] is False
+    assert by_content["今晨抽血查凝血"]["suggested_due_date"] == "2026-04-04"
+    assert by_content["明日复查血钾"]["suggested_due_date"] == "2026-04-05"
+    assert by_content["明日复查血钾"]["needs_date_confirmation"] is False
+    assert by_content["后天复查血常规"]["suggested_due_date"] == "2026-04-06"
+    assert by_content["大后天拔除引流管"]["suggested_due_date"] == "2026-04-07"
+    assert by_content["三天后复查血常规"]["suggested_due_date"] == "2026-04-07"
+    assert by_content["十四天后门诊拆线"]["suggested_due_date"] == "2026-04-18"
+    assert by_content["一周后复查腹部CT"]["suggested_due_date"] == "2026-04-11"
+    assert by_content["两周后随访肝功能"]["suggested_due_date"] == "2026-04-18"
+    assert by_content["择期评估出院"]["suggested_due_date"] is None
+    assert by_content["择期评估出院"]["needs_date_confirmation"] is True
+    assert by_content["动态复查肝功"]["suggested_due_date"] is None
+    assert by_content["动态复查肝功"]["needs_date_confirmation"] is True
+
+
+@pytest.mark.asyncio
+async def test_prepare_and_generate_across_elapsed_seconds_keep_stable_catalog_version(monkeypatch):
+    """浏览器实测回归：医生停顿 95 秒填补充后再点生成，S1 诊断背景不得因秒级 now 漂移误报 409。"""
+    rows = _make_sample_rows()
+    _patch_rows(monkeypatch, rows)
+    prep = svc.prepare_daily_note(CASE, note_type="daily_course", now=NOW)
+    later = NOW + timedelta(seconds=95)
+    prep_later = svc.prepare_daily_note(CASE, note_type="daily_course", now=later)
+    assert prep_later["catalog_version"] == prep["catalog_version"]
+    assert [s["source_id"] for s in prep_later["sources"]] == [s["source_id"] for s in prep["sources"]]
+
+    first_sid = prep["default_selected_source_ids"][0]
+
+    async def _ok_llm(prompt: str, **_kw):
+        return {
+            "content": json.dumps(
+                {
+                    "title": "日常病程记录",
+                    "paragraphs": [{"text": "患者已排气，腹软无压痛，切口干燥。", "citation_ids": [first_sid]}],
+                    "extracted_plans": [{"content": "三天后复查血常规", "category": "review"}],
+                },
+                ensure_ascii=False,
+            )
+        }
+
+    res = await svc.generate_daily_note(
+        CASE,
+        note_type="daily_course",
+        selected_source_ids=prep["default_selected_source_ids"],
+        expected_catalog_version=prep["catalog_version"],
+        doctor_supplement="患者已排气，腹软无压痛，切口干燥。",
+        now=later,
+        llm_caller=_ok_llm,
+    )
+    assert res["catalog_version"] == prep["catalog_version"]
+    assert res["extracted_plans"][0]["suggested_due_date"] == "2026-04-07"

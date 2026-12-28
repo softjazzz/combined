@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 import hashlib
 import re
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 import uuid
 
 from sqlalchemy import and_, select, update
@@ -826,6 +826,36 @@ def mark_viewed(
 # ==================== 3. 个人管床待办 CRUD ====================
 
 
+def get_todo_by_id(
+    *,
+    actor_id: str,
+    institute_id: str | None,
+    clinical_source_id: str,
+    todo_id: str,
+    today: date | None = None,
+    session: Session | None = None,
+) -> dict[str, Any] | None:
+    """按本人、机构及数据源定位单条待办（供 PATCH/DELETE 执行当前病例授权核验）。"""
+    actor = _require_non_empty(actor_id, "actor_id")
+    src = _require_non_empty(clinical_source_id, "clinical_source_id")
+    tid = _require_non_empty(todo_id, "todo_id")
+    inst = str(institute_id or "").strip()
+    ref_today = today or hospital_today()
+
+    with _session_scope(session) as (sess, _owns):
+        conds = [
+            WardTodoItem.todo_id == tid,
+            WardTodoItem.actor_id == actor,
+            WardTodoItem.clinical_source_id == src,
+        ]
+        if inst:
+            conds.append(WardTodoItem.institute_id == inst)
+        row = sess.execute(select(WardTodoItem).where(and_(*conds))).scalar_one_or_none()
+        if row is None:
+            return None
+        return _serialize_todo(row, today=ref_today)
+
+
 def list_todos(
     *,
     actor_id: str,
@@ -837,6 +867,7 @@ def list_todos(
     category: str | None = None,
     include_archived: bool = False,
     today: date | None = None,
+    case_authorizer: Callable[[str, str, str], bool] | None = None,
     session: Session | None = None,
 ) -> dict[str, Any]:
     """查询本人待办并返回口径一致的分组统计（overdue / today / tomorrow / upcoming / done）。"""
@@ -874,6 +905,18 @@ def list_todos(
             .all()
         )
         serialized_all = [_serialize_todo(r, today=ref_today) for r in all_rows]
+        if case_authorizer is not None:
+            auth_cache: dict[tuple[str, str, str], bool] = {}
+            authorized_all: list[dict[str, Any]] = []
+            for item in serialized_all:
+                tri = (item["institute_id"], item["patient_id"], item["visit_id"])
+                allowed = auth_cache.get(tri)
+                if allowed is None:
+                    allowed = bool(case_authorizer(*tri))
+                    auth_cache[tri] = allowed
+                if allowed:
+                    authorized_all.append(item)
+            serialized_all = authorized_all
 
         groups: dict[str, list[dict[str, Any]]] = {
             "overdue": [],
@@ -1153,6 +1196,7 @@ __all__ = [
     "delete_todo",
     "get_global_watermark",
     "get_or_update_patient_state",
+    "get_todo_by_id",
     "hospital_now",
     "hospital_today",
     "list_todos",

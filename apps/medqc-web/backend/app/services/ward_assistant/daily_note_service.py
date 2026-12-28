@@ -18,6 +18,7 @@ import asyncio
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+import hashlib
 import inspect
 import json
 import logging
@@ -165,10 +166,26 @@ _QUICK_PHRASES: tuple[str, ...] = (
 
 # 医嘱≠执行检测正则
 _ORDER_EXECUTION_CLAIM_RE = re.compile(
-    r"已(?:完成)?(?:静脉)?输注|已(?:完成)?给药|已(?:完成)?静滴(?:完成|完毕)?|已静推|已静脉滴注|"
-    r"已完成用药|已执行(?:给药|输注|医嘱|完毕)?|已口服(?:完成)?|已注射|已肌注|已输入|"
+    r"已(?:完成)?(?:静脉)?输注(?:完成|完毕)?|已(?:完成)?给药(?:完成|完毕)?|已(?:完成)?静滴(?:完成|完毕)?|"
+    r"已静推(?:完成|完毕)?|已静脉滴注(?:完成|完毕)?|"
+    r"已完成用药|已执行(?:给药|输注|医嘱|完毕|完成)?|已口服(?:完成|完毕)?|已注射(?:完成|完毕)?|"
+    r"已肌注(?:完成|完毕)?|已输入(?:完成|完毕)?|"
     r"输注(?:完成|完毕)|给药(?:完成|完毕)|静滴(?:完成|完毕)|用药(?:完成|完毕)"
 )
+_NURSING_EXECUTION_NEGATION_RE = re.compile(r"(?:未|尚未|暂未|拟|计划|准备|待|暂停|拒绝)\s*$")
+_NURSING_EXECUTION_EVIDENCE_RE = re.compile(
+    r"已(?:遵医嘱|按医嘱)?(?:完成)?(?:予|给予|行)?(?:静脉)?(?:滴注|输注|输液|静滴|静推|推注|给药|用药|口服|注射|肌注|皮下注射|泵入|输入|执行)|"
+    r"(?:静脉滴注|静脉输注|静滴|静推|输注|给药|用药|口服|肌注|注射|泵入)[^。；;\n]{0,36}(?:完成|完毕|结束|已执行)|"
+    r"(?:给药执行|执行给药|输液完毕|输注完毕|静滴完毕|给药完毕|用药完毕)"
+)
+_DRUG_STOP_WORDS_RE = re.compile(
+    r"(?:患者|病人|今日|今晨|今早|昨晚|昨夜|目前|当前|现|遵医嘱|按医嘱|医嘱|已|已经|完成|完毕|结束|"
+    r"继续|按时|顺利|正常|耐受良好|无明显不适|无不适|无不良反应|未见不良反应|观察|治疗|用药|给药|"
+    r"静脉滴注|静脉输注|静脉推注|静滴|静推|输注|输液|口服|注射|肌注|皮下注射|泵入|输入|执行|"
+    r"开立|新开|予|给予|行|经|后|时|中|的|及|并|与|等)"
+)
+_DRUG_FORM_PREFIX_RE = re.compile(r"^(?:注射用|静滴用|口服|复方|医用)")
+_DRUG_FORM_SUFFIX_RE = re.compile(r"(?:氯化钠注射液|葡萄糖注射液|注射液|粉针剂|粉针|分散片|缓释片|肠溶片|胶囊|颗粒|片)$")
 
 # 相对日期与术后天数巡检正则
 _POST_OP_DAY_RE = re.compile(r"术后(?:第\s*(?P<num>\d+|[一二三四五六七八九十百两]{1,4})\s*[天日]|(?P<same>当日|当天))")
@@ -182,17 +199,25 @@ _TOMORROW_ACTION_RE = re.compile(
 _EXPLICIT_YMD_RE = re.compile(r"(?<!\d)(?P<y>(?:19|20)\d{2})[-/.年](?P<m>1[0-2]|0?[1-9])[-/.月](?P<d>[12]\d|3[01]|0?[1-9])日?(?!\d)")
 _EXPLICIT_MD_RE = re.compile(r"(?<!\d)(?P<m>1[0-2]|0?[1-9])月(?P<d>[12]\d|3[01]|0?[1-9])日")
 _CONTRADICTORY_PAST_PLAN_RE = re.compile(r"(?:拟|计划|安排|预计)\s*(?:昨日|昨天|前日|前天)")
-_TODAY_PLAN_CUE_RE = re.compile(r"今日|今天|今晚|今晨|今夜|当天|当日|即刻|立即")
+_PLAN_RELATIVE_DATE_RE = re.compile(
+    r"(?P<weeks>\d+|[一二两三四五六七八九十]{1,3})\s*(?:个)?(?:周|星期|礼拜)(?:后|之后|以后)|"
+    r"(?P<days>\d+|[一二两三四五六七八九十]{1,3})\s*[天日](?:后|之后|以后)|"
+    r"(?P<d3>大后天|大后日)|"
+    r"(?P<d2>后天|后日)|"
+    r"(?P<d1>明日|明天|明晨|明早|次日)|"
+    r"(?P<d0>今日|今天|今晚|今晨|今夜|当天|当日|即刻|立即)"
+)
 _MAX_PLAN_HORIZON_DAYS = 30
 
-# 5 项体征数值检测正则（防无依据编造模板体征）
+# 5 项体征数值与单位结构化检测正则（防无依据编造或篡改体征数值）
 _VITAL_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     (
         "temperature",
         "体温",
         re.compile(
-            r"(?:体温|T)\s*[:：]?\s*\d{2}(?:\.\d{1,2})?\s*(?:℃|°C|度)|"
-            r"(?<!\d)(?:3[5-9]|4[0-2])(?:\.\d{1,2})?\s*(?:℃|°C)",
+            r"体温\s*[:：=]?\s*(?P<val1>\d{2}(?:\.\d{1,2})?)\s*(?P<unit1>℃|°C|度|℉|°F)?|"
+            r"(?<![A-Za-z])T\s*[:：=]?\s*(?P<val2>\d{2}(?:\.\d{1,2})?)\s*(?P<unit2>℃|°C|度|℉|°F)|"
+            r"(?<!\d)(?P<val3>(?:3[5-9]|4[0-2])(?:\.\d{1,2})?)\s*(?P<unit3>℃|°C|℉|°F)",
             re.IGNORECASE,
         ),
     ),
@@ -200,8 +225,8 @@ _VITAL_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         "blood_pressure",
         "血压",
         re.compile(
-            r"(?:血压|BP)\s*[:：]?\s*\d{2,3}\s*/\s*\d{2,3}\s*(?:mmHg)?|"
-            r"(?<!\d)\d{2,3}\s*/\s*\d{2,3}\s*mmHg",
+            r"(?:血压|(?<![A-Za-z])BP)\s*[:：=]?\s*(?P<sys1>\d{2,3}(?:\.\d{1,2})?)\s*/\s*(?P<dia1>\d{2,3}(?:\.\d{1,2})?)\s*(?P<unit1>mmHg|kPa)?|"
+            r"(?<!\d)(?P<sys2>\d{2,3}(?:\.\d{1,2})?)\s*/\s*(?P<dia2>\d{2,3}(?:\.\d{1,2})?)\s*(?P<unit2>mmHg|kPa)",
             re.IGNORECASE,
         ),
     ),
@@ -209,7 +234,7 @@ _VITAL_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         "pulse_hr",
         "脉搏/心率",
         re.compile(
-            r"(?:脉搏|心率|HR|P)\s*[:：]?\s*\d{2,3}\s*(?:次/分|次／分|bpm|/min)",
+            r"(?:脉搏|心率|(?<![A-Za-z])(?:HR|P))\s*[:：=]?\s*(?P<val>\d{2,3})\s*(?P<unit>次/分|次／分|bpm|/min)",
             re.IGNORECASE,
         ),
     ),
@@ -217,7 +242,7 @@ _VITAL_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         "respiration",
         "呼吸",
         re.compile(
-            r"(?:呼吸|RR|R)\s*[:：]?\s*\d{1,2}\s*(?:次/分|次／分|/min)",
+            r"(?:呼吸|(?<![A-Za-z])(?:RR|R))\s*[:：=]?\s*(?P<val>\d{1,2})\s*(?P<unit>次/分|次／分|/min)",
             re.IGNORECASE,
         ),
     ),
@@ -225,7 +250,7 @@ _VITAL_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         "spo2",
         "血氧饱和度",
         re.compile(
-            r"(?:血氧(?:饱和度)?|指脉氧|SpO2|SaO2)\s*[:：]?\s*\d{2,3}\s*%",
+            r"(?:血氧(?:饱和度)?|指脉氧|(?<![A-Za-z])(?:SpO2|SaO2))\s*[:：=]?\s*(?P<val>\d{2,3}(?:\.\d{1,2})?)\s*(?P<unit>%)",
             re.IGNORECASE,
         ),
     ),
@@ -280,6 +305,33 @@ class DailyNoteValidationError(DailyNoteError):
         super().__init__(message, code=code, status_code=422)
 
 
+class MaterialCatalogChangedError(DailyNoteError):
+    """已选取材身份失效或病历材料目录版本已变更（HTTP 409，禁止静默映射/替换）。"""
+
+    def __init__(
+        self,
+        message: str = "病历材料已更新，原勾选取材已变化或失效，请重新核对勾选取材后再生成。",
+        *,
+        catalog_version: str,
+        expected_catalog_version: str | None = None,
+        missing_source_ids: Sequence[str] = (),
+        sources: Sequence[Mapping[str, Any]] = (),
+        default_selected_source_ids: Sequence[str] = (),
+    ) -> None:
+        super().__init__(
+            message,
+            code="material_catalog_changed",
+            status_code=409,
+            details={
+                "catalog_version": catalog_version,
+                "expected_catalog_version": expected_catalog_version,
+                "missing_source_ids": list(missing_source_ids),
+                "sources": [dict(s) for s in sources],
+                "default_selected_source_ids": list(default_selected_source_ids),
+            },
+        )
+
+
 class DailyNotePrivacyBlockedError(DailyNoteError):
     """出站隐私门禁拦截（409）。"""
 
@@ -326,12 +378,20 @@ class DailyNoteSourceItem:
     selected_by_default: bool
     is_order_only: bool
     sources: tuple[Row, ...]
+    display_index: int | None = None
+    display_label: str = ""
+    content_hash: str = ""
 
     def to_public_dict(self) -> dict[str, Any]:
+        resolved_display_index = self.display_index if self.display_index is not None else self.citation_index
+        resolved_display_label = self.display_label or f"S{resolved_display_index}"
         return {
             "source_id": self.source_id,
             "citation_index": self.citation_index,
             "index": self.citation_index,
+            "display_index": resolved_display_index,
+            "display_label": resolved_display_label,
+            "content_hash": self.content_hash,
             "category": self.category,
             "category_label": self.category_label,
             "title": self.title,
@@ -361,6 +421,7 @@ class _PreparedContextBundle:
     post_op_days: int | None
     catalog_items: tuple[DailyNoteSourceItem, ...]
     catalog_by_id: Mapping[str, DailyNoteSourceItem]
+    catalog_version: str
     senior_round_availability: dict[str, Any]
     yesterday_course_text: str
     patient_names: tuple[str, ...]
@@ -410,7 +471,7 @@ def _extract_admission_dt(rows: Mapping[str, Sequence[Row]], ctx: BriefContext) 
         if anchor is not None:
             return anchor
     if ctx.day is not None and ctx.day >= 1:
-        return ctx.end - timedelta(days=ctx.day - 1)
+        return ctx.end.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=ctx.day - 1)
     return None
 
 
@@ -431,6 +492,8 @@ def _extract_diagnosis_background(rows: Mapping[str, Sequence[Row]], ctx: BriefC
     parts: list[str] = []
     sources: list[Row] = []
 
+    admitted = _extract_admission_dt(rows, ctx)
+    stable_diag_time = stamp(admitted) if admitted is not None else ctx.end.date().isoformat()
     diag_texts: list[str] = []
     for table_name in ("admission_record", "inpat_registration", "mr", "first_course_record"):
         for row in rows.get(table_name, ()):
@@ -452,7 +515,7 @@ def _extract_diagnosis_background(rows: Mapping[str, Sequence[Row]], ctx: BriefC
                         "table": table_name,
                         "document_id": first(row, "document_id", "id"),
                         "title": "入院诊断/病历背景",
-                        "time": stamp(ctx.end),
+                        "time": first(row, "admission_datetime", "record_datetime") or stable_diag_time,
                         "role": "current",
                     }
                 )
@@ -479,7 +542,7 @@ def _extract_diagnosis_background(rows: Mapping[str, Sequence[Row]], ctx: BriefC
                 "table": "inpat_registration",
                 "document_id": "",
                 "title": "住院阶段背景",
-                "time": stamp(ctx.end),
+                "time": stable_diag_time,
                 "role": "current",
             }
         )
@@ -729,6 +792,59 @@ def _collect_case_identities(
     return sorted_patient_names, sorted_identities, sorted_staff
 
 
+def _sanitize_source_id_token(raw: str, *, fallback: str = "na", max_len: int = 40) -> str:
+    clean = re.sub(r"[^A-Za-z0-9_-]+", "_", str(raw or "").strip()).strip("_")
+    if not clean:
+        return fallback
+    return clean[:max_len]
+
+
+def _safe_record_id_token(raw_doc_id: str, *, identities: Sequence[str] = ()) -> str:
+    raw = str(raw_doc_id or "").strip()
+    if not raw:
+        return "none"
+    contains_identity = any(ident and len(ident) >= 2 and ident in raw for ident in identities)
+    has_long_digits = bool(re.search(r"\d{7,}", raw))
+    if contains_identity or has_long_digits:
+        return f"rec_{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:10]}"
+    return _sanitize_source_id_token(raw, fallback="none", max_len=40)
+
+
+def _compute_source_content_hash(
+    *,
+    category: str,
+    table: str,
+    document_id: str,
+    title: str,
+    event_time: str,
+    raw_text: str,
+) -> str:
+    canonical = json.dumps(
+        [category, table, document_id, title.strip(), event_time.strip(), raw_text.strip()],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _compute_catalog_version(items: Sequence[DailyNoteSourceItem]) -> str:
+    payload = [
+        {
+            "source_id": item.source_id,
+            "content_hash": item.content_hash,
+            "category": item.category,
+            "table": item.table,
+            "document_id": item.document_id,
+            "event_time": item.event_time,
+        }
+        for item in items
+    ]
+    digest = hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return f"catv1:{digest[:16]}"
+
+
 def _build_deterministic_catalog(
     ctx: BriefContext,
     rows: Mapping[str, Sequence[Row]],
@@ -736,9 +852,11 @@ def _build_deterministic_catalog(
     note_type: DailyNoteType,
     senior_info: Mapping[str, Any],
     yesterday_meta: Mapping[str, Any] | None,
+    identities: Sequence[str] = (),
 ) -> tuple[DailyNoteSourceItem, ...]:
-    """从 BriefContext 与只读 CDM 行构造稳定取材目录（S1, S2, ...）。"""
+    """从 BriefContext 与只读 CDM 行构造与顺序无关的稳定证据取材目录（同时保留 display_index/display_label 供角标展示）。"""
     items: list[DailyNoteSourceItem] = []
+    used_source_ids: dict[str, int] = {}
 
     def _append(
         *,
@@ -759,16 +877,32 @@ def _build_deterministic_catalog(
         if not clean_raw and not clean_summary:
             return
         idx = len(items) + 1
-        sid = f"S{idx}"
+        final_title = title.strip()[:80] or category_label
+        final_raw = clean_raw or clean_summary
+        full_hash = _compute_source_content_hash(
+            category=category,
+            table=table,
+            document_id=document_id,
+            title=final_title,
+            event_time=event_time,
+            raw_text=final_raw,
+        )
+        safe_cat = _sanitize_source_id_token(category, fallback="src", max_len=24)
+        safe_table = _sanitize_source_id_token(table, fallback="unknown", max_len=32)
+        safe_rec = _safe_record_id_token(document_id, identities=identities)
+        base_sid = f"{safe_cat}:{safe_table}:{safe_rec}:{full_hash[:8]}"
+        dup_count = used_source_ids.get(base_sid, 0) + 1
+        used_source_ids[base_sid] = dup_count
+        sid = base_sid if dup_count == 1 else f"{base_sid}:{dup_count}"
         items.append(
             DailyNoteSourceItem(
                 source_id=sid,
                 citation_index=idx,
                 category=category,
                 category_label=category_label,
-                title=title.strip()[:80] or category_label,
+                title=final_title,
                 summary=clean_summary[:180],
-                raw_text=clean_raw or clean_summary,
+                raw_text=final_raw,
                 excerpt=clean_summary[:300],
                 event_time=event_time,
                 table=table,
@@ -776,6 +910,9 @@ def _build_deterministic_catalog(
                 selected_by_default=selected_by_default,
                 is_order_only=is_order_only,
                 sources=tuple(dict(s) for s in sources),
+                display_index=idx,
+                display_label=f"S{idx}",
+                content_hash=full_hash[:16],
             )
         )
 
@@ -788,7 +925,7 @@ def _build_deterministic_catalog(
             title=diag_title,
             summary=diag_text,
             raw_text=diag_text,
-            event_time=stamp(ctx.end),
+            event_time=str(diag_sources[0].get("time") or ctx.end.date().isoformat()),
             table=diag_sources[0]["table"],
             document_id=diag_sources[0]["document_id"],
             selected_by_default=True,
@@ -800,7 +937,7 @@ def _build_deterministic_catalog(
     if senior_info.get("found"):
         s_body = str(senior_info.get("full_body") or senior_info.get("excerpt") or "").strip()
         s_title = str(senior_info.get("title") or "今日上级医师查房记录")
-        s_time = str(senior_info.get("record_time") or stamp(ctx.end))
+        s_time = str(senior_info.get("record_time") or ctx.end.date().isoformat())
         s_table = str(senior_info.get("source_table") or "senior_course_record")
         s_doc = str(senior_info.get("document_id") or "")
         _append(
@@ -1098,14 +1235,6 @@ def _prepare_bundle(
     post_op_days = _extract_post_op_days(ctx)
     senior_info = detect_today_senior_round(loaded_rows, ctx, target_date=target_date, now_dt=now_dt)
     yesterday_text, yesterday_meta = _extract_yesterday_course(loaded_rows, ctx, target_date=target_date)
-    catalog_items = _build_deterministic_catalog(
-        ctx,
-        loaded_rows,
-        note_type=note_type,
-        senior_info=senior_info,
-        yesterday_meta=yesterday_meta,
-    )
-    catalog_by_id = {item.source_id: item for item in catalog_items}
     patient_names, identities, staff_names = _collect_case_identities(
         case,
         loaded_rows,
@@ -1113,6 +1242,16 @@ def _prepare_bundle(
         extra_patient_names=extra_patient_names,
         extra_staff_names=extra_staff_names,
     )
+    catalog_items = _build_deterministic_catalog(
+        ctx,
+        loaded_rows,
+        note_type=note_type,
+        senior_info=senior_info,
+        yesterday_meta=yesterday_meta,
+        identities=identities,
+    )
+    catalog_by_id = {item.source_id: item for item in catalog_items}
+    catalog_version = _compute_catalog_version(catalog_items)
     return _PreparedContextBundle(
         case=case,
         note_type=note_type,
@@ -1124,6 +1263,7 @@ def _prepare_bundle(
         post_op_days=post_op_days,
         catalog_items=catalog_items,
         catalog_by_id=catalog_by_id,
+        catalog_version=catalog_version,
         senior_round_availability=senior_info,
         yesterday_course_text=yesterday_text,
         patient_names=patient_names,
@@ -1179,6 +1319,13 @@ def prepare_daily_note(
                     }
                 )
     draft_dict = dict(existing_draft) if isinstance(existing_draft, Mapping) else None
+    draft_missing_source_ids: list[str] = []
+    if draft_dict is not None and isinstance(draft_dict.get("selected_source_ids"), list):
+        draft_missing_source_ids = [
+            str(sid).strip()
+            for sid in draft_dict["selected_source_ids"]
+            if str(sid or "").strip() and str(sid).strip() not in bundle.catalog_by_id
+        ]
     return {
         "schema_version": DAILY_NOTE_SCHEMA_VERSION,
         "case": case_ref,
@@ -1189,6 +1336,7 @@ def prepare_daily_note(
         "post_op_days": bundle.post_op_days,
         "has_structured_vitals": False,
         "vitals_notice": "当前临床数据源无独立体温单或结构化生命体征，请在医生补充中据实录入查体与体征，AI 绝不编造。",
+        "catalog_version": bundle.catalog_version,
         "sources": sources,
         "default_selected_source_ids": [item["source_id"] for item in sources if item["selected_by_default"]],
         "senior_round_availability": public_senior,
@@ -1197,6 +1345,8 @@ def prepare_daily_note(
         "quick_phrases": list(_QUICK_PHRASES),
         "draft": draft_dict,
         "existing_draft": draft_dict,
+        "draft_catalog_stale": bool(draft_missing_source_ids),
+        "draft_missing_source_ids": draft_missing_source_ids,
         "context_version": bundle.ctx.version,
         "gaps": list(bundle.ctx.gaps),
     }
@@ -1474,7 +1624,7 @@ def _build_generate_prompt(
         "{\n"
         f'  "title": "{bundle.note_date.isoformat()} {note_label}",\n'
         '  "paragraphs": [\n'
-        '    {"text": "自然段正文", "citation_ids": ["S1"], "needs_verify": false, "verify_reason": ""}\n'
+        '    {"text": "自然段正文", "citation_ids": ["<selected_sources中的source_id>"], "needs_verify": false, "verify_reason": ""}\n'
         "  ],\n"
         '  "extracted_plans": [\n'
         f'    {{"content": "明日复查血常规及电解质", "category": "review", "suggested_due_date": "{tomorrow_str}"}}\n'
@@ -1610,7 +1760,7 @@ def _build_rewrite_prompt(
         f"改写目标：{style_guide}\n"
         "严格遵守：严禁新增未在 selected_sources 或 doctor_supplement 中出现的体征数值或临床事实；"
         "仅见医嘱不得改写成已输注/已给药/已执行；仅使用 selected_sources 中存在的 citation_ids；仅返回严格 JSON：\n"
-        '{"paragraphs": [{"text": "改写后正文", "citation_ids": ["S1"], "needs_verify": false, "verify_reason": ""}]}\n\n'
+        '{"paragraphs": [{"text": "改写后正文", "citation_ids": ["<selected_sources中的source_id>"], "needs_verify": false, "verify_reason": ""}]}\n\n'
         "脱敏输入材料：\n"
     )
     prompt = header + json.dumps(pack, ensure_ascii=False, separators=(",", ":"))
@@ -1785,6 +1935,86 @@ def _normalize_raw_paragraphs(raw_paragraphs: Any) -> list[dict[str, Any]]:
     return normalized
 
 
+def _parse_plan_dates_from_text(
+    content: str,
+    *,
+    note_date: date,
+    max_horizon_days: int = _MAX_PLAN_HORIZON_DAYS,
+) -> tuple[date | None, bool]:
+    """从计划文本确定性解析明确日期或中文相对日期。
+
+    返回 (parsed_date, has_ambiguous_or_conflicting_dates)：
+    - 若解析出唯一合法日期 -> (date, False)
+    - 若文本出现多个互相冲突的日期 -> (None, True)
+    - 若文本无明确日期线索 -> (None, False)
+    """
+    max_allowed_date = note_date + timedelta(days=max_horizon_days)
+    found_dates: set[date] = set()
+    has_out_of_range_text_date = False
+
+    # 1) 显式 YYYY-MM-DD / YYYY年M月D日
+    for dm in _EXPLICIT_YMD_RE.finditer(content):
+        try:
+            d = date(int(dm.group("y")), int(dm.group("m")), int(dm.group("d")))
+        except ValueError:
+            continue
+        if note_date <= d <= max_allowed_date:
+            found_dates.add(d)
+        else:
+            has_out_of_range_text_date = True
+
+    # 2) 显式 M月D日（仅在无 YYYY 年份匹配时解析）
+    if not found_dates and not has_out_of_range_text_date:
+        for dm in _EXPLICIT_MD_RE.finditer(content):
+            m, d_num = int(dm.group("m")), int(dm.group("d"))
+            cand: date | None = None
+            for yr in (note_date.year, note_date.year + 1):
+                try:
+                    trial = date(yr, m, d_num)
+                except ValueError:
+                    continue
+                if trial >= note_date:
+                    cand = trial
+                    break
+            if cand is not None:
+                if cand <= max_allowed_date:
+                    found_dates.add(cand)
+                else:
+                    has_out_of_range_text_date = True
+
+    # 3) 中文相对日期（N周后 / N天后 / 大后天 / 后天 / 明日 / 今日）
+    for rm in _PLAN_RELATIVE_DATE_RE.finditer(content):
+        offset_days: int | None = None
+        if rm.group("weeks"):
+            num = _parse_cn_or_arabic_int(rm.group("weeks"))
+            if num is not None and num > 0:
+                offset_days = num * 7
+        elif rm.group("days"):
+            num = _parse_cn_or_arabic_int(rm.group("days"))
+            if num is not None and num > 0:
+                offset_days = num
+        elif rm.group("d3"):
+            offset_days = 3
+        elif rm.group("d2"):
+            offset_days = 2
+        elif rm.group("d1"):
+            offset_days = 1
+        elif rm.group("d0"):
+            offset_days = 0
+        if offset_days is None:
+            continue
+        if 0 <= offset_days <= max_horizon_days:
+            found_dates.add(note_date + timedelta(days=offset_days))
+        else:
+            has_out_of_range_text_date = True
+
+    if len(found_dates) == 1 and not has_out_of_range_text_date:
+        return next(iter(found_dates)), False
+    if len(found_dates) > 1 or has_out_of_range_text_date:
+        return None, True
+    return None, False
+
+
 def _normalize_extracted_plans(
     raw_plans: Any,
     *,
@@ -1794,7 +2024,6 @@ def _normalize_extracted_plans(
     if not isinstance(raw_plans, list):
         return []
     max_allowed_date = note_date + timedelta(days=max_horizon_days)
-    tomorrow_date = note_date + timedelta(days=1)
     plans: list[dict[str, Any]] = []
     seen_norm: set[str] = set()
     for item in raw_plans:
@@ -1810,24 +2039,165 @@ def _normalize_extracted_plans(
         category = str(item.get("category") or "review").strip().lower()
         if category not in _VALID_PLAN_CATEGORIES:
             category = "review"
-        fallback_due = note_date if _TODAY_PLAN_CUE_RE.search(content) else tomorrow_date
+
+        text_date, text_ambiguous = _parse_plan_dates_from_text(
+            content,
+            note_date=note_date,
+            max_horizon_days=max_horizon_days,
+        )
+
         raw_due = str(item.get("suggested_due_date") or item.get("suggested_due") or "").strip()
-        due_date = fallback_due
+        model_date: date | None = None
         if raw_due:
             try:
                 parsed_due = date.fromisoformat(raw_due[:10])
                 if note_date <= parsed_due <= max_allowed_date:
-                    due_date = parsed_due
+                    model_date = parsed_due
             except ValueError:
-                due_date = fallback_due
+                model_date = None
+
+        resolved_due: date | None = None
+        needs_date_confirmation = False
+        if text_date is not None:
+            # 文本具备确定性日期语义时，强制以文本为准，纠正模型返回的矛盾日期（如“明日复查血钾”却返回当天）
+            resolved_due = text_date
+        elif text_ambiguous:
+            resolved_due = None
+            needs_date_confirmation = True
+        elif model_date is not None:
+            resolved_due = model_date
+        else:
+            # 文本无明确时间词且模型未提供可靠日期时，不盲目默认明天，交由医生自选
+            resolved_due = None
+            needs_date_confirmation = True
+
         plans.append(
             {
                 "content": content[:500],
                 "category": category,
-                "suggested_due_date": due_date.isoformat(),
+                "suggested_due_date": resolved_due.isoformat() if resolved_due is not None else None,
+                "needs_date_confirmation": needs_date_confirmation,
             }
         )
     return plans[:12]
+
+
+def _extract_vital_observations(text: str) -> list[tuple[str, str, tuple[Any, ...], str, str]]:
+    """从文本中提取结构化体征数值与单位。
+
+    每条返回 (vital_key, vital_label, canonical_key, raw_matched_str, formatted_value_str)。
+    """
+    observations: list[tuple[str, str, tuple[Any, ...], str, str]] = []
+    if not text:
+        return observations
+    for vital_key, vital_label, pattern in _VITAL_PATTERNS:
+        for vm in pattern.finditer(text):
+            raw_match = vm.group(0).strip()
+            if vital_key == "temperature":
+                val_str = vm.group("val1") or vm.group("val2") or vm.group("val3")
+                raw_unit = (vm.group("unit1") or vm.group("unit2") or vm.group("unit3") or "℃").strip()
+                norm_unit = "℉" if raw_unit.upper() in {"℉", "°F"} else "℃"
+                num_val = round(float(val_str), 2)
+                canonical_key: tuple[Any, ...] = (num_val, norm_unit)
+                formatted = f"{num_val:g}{norm_unit}"
+            elif vital_key == "blood_pressure":
+                sys_str = vm.group("sys1") or vm.group("sys2")
+                dia_str = vm.group("dia1") or vm.group("dia2")
+                raw_unit = (vm.group("unit1") or vm.group("unit2") or "mmHg").strip()
+                norm_unit = "kPa" if raw_unit.lower() == "kpa" else "mmHg"
+                sys_val = round(float(sys_str), 2)
+                dia_val = round(float(dia_str), 2)
+                canonical_key = (sys_val, dia_val, norm_unit)
+                formatted = f"{sys_val:g}/{dia_val:g}{norm_unit}"
+            elif vital_key in ("pulse_hr", "respiration"):
+                num_val = int(vm.group("val"))
+                canonical_key = (num_val, "次/分")
+                formatted = f"{num_val}次/分"
+            else:  # spo2
+                num_val = round(float(vm.group("val")), 2)
+                canonical_key = (num_val, "%")
+                formatted = f"{num_val:g}%"
+            observations.append((vital_key, vital_label, canonical_key, raw_match, formatted))
+    return observations
+
+
+def _normalize_drug_token(raw: str) -> tuple[str, ...]:
+    """提取药物/治疗核心关键词（同时保留原名与去除剂型前缀/后缀后的核心名）。"""
+    cleaned = re.sub(r"[（）()\[\]【】《》“”\"'：:；;，,。、\s]+", "", str(raw or "")).strip()
+    if len(cleaned) < 2:
+        return ()
+    variants: list[str] = [cleaned]
+    no_prefix = _DRUG_FORM_PREFIX_RE.sub("", cleaned)
+    if len(no_prefix) >= 2 and no_prefix not in variants:
+        variants.append(no_prefix)
+    no_suffix = _DRUG_FORM_SUFFIX_RE.sub("", no_prefix)
+    if len(no_suffix) >= 2 and no_suffix not in variants:
+        variants.append(no_suffix)
+    return tuple(variants)
+
+
+def _extract_drug_keywords_for_claim(
+    *,
+    clause: str,
+    full_sentence: str,
+    claim_match: re.Match[str],
+    cited_order_items: Sequence[DailyNoteSourceItem],
+) -> tuple[str, ...]:
+    """从包含给药已执行表述的草稿分句/整句与所引医嘱中提取对应药物关键词。"""
+    candidates: list[str] = []
+
+    def _collect_from_segment(seg: str) -> None:
+        stripped = _ORDER_EXECUTION_CLAIM_RE.sub(" ", seg)
+        stripped = _DRUG_STOP_WORDS_RE.sub(" ", stripped)
+        for token in re.split(r"[\s，,；;。！？、：:()（）\[\]【】]+", stripped):
+            tok = token.strip()
+            if len(tok) < 2:
+                continue
+            if re.fullmatch(r"\d+(?:\.\d+)?(?:mg|g|ml|ug|u|iu|次|天|日)?", tok, re.IGNORECASE):
+                continue
+            for v in _normalize_drug_token(tok):
+                if v not in candidates:
+                    candidates.append(v)
+
+    _collect_from_segment(clause)
+    if not candidates and full_sentence != clause:
+        _collect_from_segment(full_sentence)
+
+    if not candidates:
+        for order_item in cited_order_items:
+            raw_title = re.sub(r"^医嘱[·:：\s]*", "", str(order_item.title or ""))
+            _collect_from_segment(raw_title)
+            raw_order = re.sub(r"^开立医嘱[：:\s]*", "", str(order_item.raw_text or ""))
+            raw_order = re.split(r"[（(，,；;。]", raw_order, maxsplit=1)[0]
+            _collect_from_segment(raw_order)
+
+    return tuple(candidates)
+
+
+def _nursing_item_proves_drug_execution(
+    nursing_item: DailyNoteSourceItem,
+    drug_keywords: Sequence[str],
+) -> bool:
+    """核验护理记录正文是否同时包含给药/输注执行证据与对应药物关键词（排除无关翻身/皮肤护理记录）。"""
+    nursing_text = f"{nursing_item.raw_text or ''}\n{nursing_item.summary or ''}"
+    if not nursing_text.strip():
+        return False
+
+    has_exec_evidence = False
+    for m in _NURSING_EXECUTION_EVIDENCE_RE.finditer(nursing_text):
+        prefix = nursing_text[max(0, m.start() - 6) : m.start()]
+        if _NURSING_EXECUTION_NEGATION_RE.search(prefix):
+            continue
+        has_exec_evidence = True
+        break
+    if not has_exec_evidence:
+        return False
+
+    if drug_keywords:
+        compact_nursing = re.sub(r"\s+", "", nursing_text).lower()
+        return any(kw.lower() in compact_nursing for kw in drug_keywords)
+
+    return True
 
 
 def run_five_layer_quality_checks(
@@ -1845,11 +2215,12 @@ def run_five_layer_quality_checks(
     """5 重确定性后置安全巡检（程序强校验，绝不信任模型自称）：
 
     1. 引用验真：剔除不在医生勾选集合内的非法 citation_ids；
-    2. 医嘱≠执行：仅引用医嘱类取材却出现“已输注/已给药/已静滴完成/已执行”等字样，自动标 needs_verify=True 与 order_execution_warnings；
+    2. 医嘱≠执行：凡出现给药/输注已执行表述，无论是否引用医嘱，无有效护理执行记录（空引用/非法引用剔除后为空/仅引医嘱或检验/仅引无关护理记录或不同药物护理记录）均自动标 needs_verify=True 与 order_execution_warnings；
     3. 防机械复制：调用 copy_content_similarity.compare_text_segments(yesterday_course_text, draft_text)，
        full >= 0.65 或 coverage >= 0.65 时标 copy_warning=True；
     4. 过期相对日期与术后天数巡检：检测错误术后天数、错误住院天数、沿用昨日“明日/术后第K天”及日期矛盾，填入 relative_date_warnings；
-    5. 防编造体征巡检：若取材与医生补充均无体温/血压/脉搏/呼吸/血氧数值，草稿却出现模板体征数值，填入 fabricated_vitals_warnings 并标黄。
+    5. 防编造/篡改体征巡检：从允许来源（医生补充、上级意见与严格 event_time.date()==note_date 的当日非历史取材）提取具体体征数值与单位集合，
+       草稿中每处体征数值必须在允许来源的具体数值集合中存在精确匹配，否则写入 fabricated_vitals_warnings 并标 needs_verify=True。
     """
     allowed_set = set(allowed_source_ids)
     checked_paragraphs: list[dict[str, Any]] = []
@@ -1858,7 +2229,7 @@ def run_five_layer_quality_checks(
     relative_date_warnings: list[str] = []
     fabricated_vitals_warnings: list[str] = []
 
-    # 构造当日已勾选证据语料（用于防编造体征核对：严格排除昨日病程、计划摘录、诊断背景与一切早于 note_date 或日期不明的历史取材）
+    # 构造当日允许来源的具体体征数值集合（严格排除昨日病程、计划摘录、诊断背景与一切早于 note_date 或日期不明的历史取材）
     _NON_TODAY_VITAL_CATEGORIES = frozenset({"yesterday_course", "plan", "diagnosis"})
     evidence_chunks = [str(doctor_supplement or ""), str(senior_opinion or "")]
     for sid in allowed_source_ids:
@@ -1871,10 +2242,11 @@ def run_five_layer_quality_checks(
         evidence_chunks.append(item.raw_text)
         evidence_chunks.append(item.summary)
     evidence_corpus = "\n".join(evidence_chunks)
-    evidence_has_vital: dict[str, bool] = {
-        vital_key: bool(pattern.search(evidence_corpus))
-        for vital_key, _label, pattern in _VITAL_PATTERNS
+    allowed_vitals_by_type: dict[str, dict[tuple[Any, ...], str]] = {
+        vital_key: {} for vital_key, _label, _pattern in _VITAL_PATTERNS
     }
+    for vital_key, _label, canonical_key, _raw_match, formatted in _extract_vital_observations(evidence_corpus):
+        allowed_vitals_by_type[vital_key].setdefault(canonical_key, formatted)
 
     # 从昨日病程提取历史“明日…”与“术后第N天”用于过期相对日期巡检
     yesterday_tomorrow_phrases = {
@@ -1920,20 +2292,62 @@ def run_five_layer_quality_checks(
 
         text = para["text"]
 
-        # --- 巡检 2：医嘱≠执行（仅护理/执行记录可作为给药执行证明，检验/检查/危急值/会诊均不可豁免）---
-        if valid_cids:
-            has_order = any(catalog_by_id[cid].is_order_only for cid in valid_cids)
-            has_execution_proof = any(
-                catalog_by_id[cid].table in _EXECUTION_PROOF_TABLES
-                for cid in valid_cids
-            )
-            if has_order and not has_execution_proof:
-                exec_match = _ORDER_EXECUTION_CLAIM_RE.search(text)
-                if exec_match:
-                    phrase = exec_match.group(0)
-                    msg = f"第 {idx + 1} 段仅见医嘱开立（无护理执行记录）却出现“{phrase}”，开立医嘱不代表已执行，实际给药以护理执行记录为准。"
+        # --- 巡检 2：医嘱≠执行 + 无引用/非法引用拦截 + 护理记录同药执行核验 ---
+        cited_items = [catalog_by_id[cid] for cid in valid_cids]
+        cited_nursing_items = [item for item in cited_items if item.table in _EXECUTION_PROOF_TABLES]
+        cited_order_items = [item for item in cited_items if item.is_order_only]
+
+        for full_sent in re.split(r"[。；;！？\n]+", text):
+            sent = full_sent.strip()
+            if not sent:
+                continue
+            for clause in re.split(r"[，,]+", sent):
+                sub = clause.strip()
+                if not sub:
+                    continue
+                exec_match = _ORDER_EXECUTION_CLAIM_RE.search(sub)
+                if not exec_match:
+                    continue
+                prefix = sub[max(0, exec_match.start() - 6) : exec_match.start()]
+                if _NURSING_EXECUTION_NEGATION_RE.search(prefix):
+                    continue
+                phrase = exec_match.group(0)
+                if not valid_cids:
+                    msg = (
+                        f"第 {idx + 1} 段出现“{phrase}”，但缺少有效护理执行记录引用（无有效引用依据），"
+                        "实际给药执行请以护理执行记录为准。"
+                    )
                     order_execution_warnings.append(msg)
-                    _append_verify_reason(para, f"仅见开立医嘱却出现“{phrase}”，请核实护理执行记录")
+                    _append_verify_reason(para, f"出现“{phrase}”但缺少有效护理执行引用，请核实护理执行记录")
+                elif not cited_nursing_items:
+                    msg = (
+                        f"第 {idx + 1} 段仅见医嘱/非执行类取材（无护理执行记录）却出现“{phrase}”，"
+                        "开立医嘱不代表已执行，实际给药以护理执行记录为准。"
+                    )
+                    order_execution_warnings.append(msg)
+                    _append_verify_reason(para, f"仅见开立医嘱或非执行类取材却出现“{phrase}”，请核实护理执行记录")
+                else:
+                    drug_keywords = _extract_drug_keywords_for_claim(
+                        clause=sub,
+                        full_sentence=sent,
+                        claim_match=exec_match,
+                        cited_order_items=cited_order_items,
+                    )
+                    matched_nursing = any(
+                        _nursing_item_proves_drug_execution(n_item, drug_keywords)
+                        for n_item in cited_nursing_items
+                    )
+                    if not matched_nursing:
+                        drug_hint = f"对应药物（{drug_keywords[0]}）的" if drug_keywords else ""
+                        msg = (
+                            f"第 {idx + 1} 段出现“{phrase}”，所引用的护理记录未包含{drug_hint}给药/输注执行证据，"
+                            "无关护理记录不能作为给药执行依据，请核实护理执行记录。"
+                        )
+                        order_execution_warnings.append(msg)
+                        _append_verify_reason(
+                            para,
+                            f"出现“{phrase}”但护理记录缺少{drug_hint}同药给药执行证据，请核实",
+                        )
 
         # --- 巡检 4：过期相对日期与术后天数巡检 ---
         # 4a) 术后天数核对
@@ -2006,15 +2420,28 @@ def run_five_layer_quality_checks(
                     relative_date_warnings.append(msg)
                     _append_verify_reason(para, f"日期 {md.isoformat()} 与“昨日”冲突")
 
-        # --- 巡检 5：防编造生命体征 ---
-        for vital_key, vital_label, vital_re in _VITAL_PATTERNS:
-            if evidence_has_vital.get(vital_key, False):
+        # --- 巡检 5：防编造/篡改生命体征（按具体数值与单位逐项核验）---
+        for vital_key, vital_label, canonical_key, matched_vital, formatted_val in _extract_vital_observations(text):
+            allowed_values = allowed_vitals_by_type.get(vital_key) or {}
+            if canonical_key in allowed_values:
                 continue
-            for vm in vital_re.finditer(text):
-                matched_vital = vm.group(0).strip()
-                msg = f"第 {idx + 1} 段出现{vital_label}数值“{matched_vital}”，但勾选取材与医生补充中均未提供{vital_label}记录，疑似编造模板体征，请核实或删除。"
-                fabricated_vitals_warnings.append(msg)
+            if allowed_values:
+                expected_preview = "、".join(allowed_values.values())
+                msg = (
+                    f"第 {idx + 1} 段出现{vital_label}数值“{matched_vital}”（{formatted_val}），"
+                    f"与允许来源记录的{vital_label}（{expected_preview}）不匹配，疑似篡改或编造体征，请核实。"
+                )
+                _append_verify_reason(
+                    para,
+                    f"{vital_label}数值（{formatted_val}）与允许来源（{expected_preview}）不符，请核实",
+                )
+            else:
+                msg = (
+                    f"第 {idx + 1} 段出现{vital_label}数值“{matched_vital}”（{formatted_val}），"
+                    f"但勾选取材与医生补充中均未提供{vital_label}记录，疑似编造模板体征，请核实或删除。"
+                )
                 _append_verify_reason(para, f"疑似无依据编造{vital_label}（{matched_vital}），请核实")
+            fabricated_vitals_warnings.append(msg)
 
         checked_paragraphs.append(para)
 
@@ -2145,11 +2572,51 @@ def _collect_outbound_staff_names(
     return tuple(dict.fromkeys((*bundle.staff_names, *extra_names)))
 
 
+def _resolve_selected_sources(
+    bundle: _PreparedContextBundle,
+    *,
+    selected_source_ids: Sequence[str] | None,
+    expected_catalog_version: str | None = None,
+) -> tuple[list[str], list[DailyNoteSourceItem]]:
+    """按稳定证据身份与目录版本解析勾选取材，严禁静默映射或替换失效编号。"""
+    clean_expected_version = str(expected_catalog_version or "").strip()
+    if selected_source_ids is None:
+        requested_ids = [item.source_id for item in bundle.catalog_items if item.selected_by_default]
+        missing_ids: list[str] = []
+    else:
+        requested_ids = list(
+            dict.fromkeys(str(sid).strip() for sid in selected_source_ids if str(sid or "").strip())
+        )
+        missing_ids = [sid for sid in requested_ids if sid not in bundle.catalog_by_id]
+
+    version_mismatch = bool(clean_expected_version and clean_expected_version != bundle.catalog_version)
+    if missing_ids or version_mismatch:
+        public_sources = [item.to_public_dict() for item in bundle.catalog_items]
+        default_ids = [item["source_id"] for item in public_sources if item["selected_by_default"]]
+        if missing_ids:
+            message = "病历材料已更新，部分已勾选取材已变化或失效，请重新核对取材后再继续。"
+        else:
+            message = "病历材料目录版本已更新，请重新核对最新取材列表后再继续。"
+        raise MaterialCatalogChangedError(
+            message,
+            catalog_version=bundle.catalog_version,
+            expected_catalog_version=clean_expected_version or None,
+            missing_source_ids=missing_ids,
+            sources=public_sources,
+            default_selected_source_ids=default_ids,
+        )
+
+    effective_ids = [sid for sid in requested_ids if sid in bundle.catalog_by_id]
+    selected_items = [bundle.catalog_by_id[sid] for sid in effective_ids]
+    return effective_ids, selected_items
+
+
 async def generate_daily_note(
     case: Case,
     *,
     note_type: DailyNoteType = "daily_course",
     selected_source_ids: Sequence[str] | None = None,
+    expected_catalog_version: str | None = None,
     doctor_supplement: str = "",
     senior_doctor_name: str = "",
     senior_doctor_title: str = "",
@@ -2165,7 +2632,7 @@ async def generate_daily_note(
     extra_patient_names: Sequence[str] = (),
     extra_staff_names: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """步骤 2：前置硬门禁 + 勾选取材物理隔离 + 隐私脱敏 + LLM 起草 + 5 重确定性巡检。"""
+    """步骤 2：前置硬门禁 + 稳定取材版本校验与物理隔离 + 隐私脱敏 + LLM 起草 + 5 重确定性巡检。"""
     bundle = _prepare_bundle(
         case,
         note_type=note_type,
@@ -2187,18 +2654,12 @@ async def generate_daily_note(
         senior_doctor_opinion=senior_doctor_opinion,
     )
 
-    # 2) 取材物理隔离：仅保留医生勾选的 selected_source_ids
-    if selected_source_ids is None:
-        effective_ids = [item.source_id for item in bundle.catalog_items if item.selected_by_default]
-    else:
-        effective_ids = list(
-            dict.fromkeys(
-                str(sid).strip()
-                for sid in selected_source_ids
-                if str(sid or "").strip() in bundle.catalog_by_id
-            )
-        )
-    selected_items = [bundle.catalog_by_id[sid] for sid in effective_ids]
+    # 2) 取材身份与目录版本强校验 + 物理隔离（严禁静默映射失效编号）
+    effective_ids, selected_items = _resolve_selected_sources(
+        bundle,
+        selected_source_ids=selected_source_ids,
+        expected_catalog_version=expected_catalog_version,
+    )
 
     clean_supplement = str(doctor_supplement or "").strip()
     if not selected_items and not clean_supplement and verified_senior_fact is None:
@@ -2268,6 +2729,7 @@ async def generate_daily_note(
         "paragraphs": checked_paragraphs,
         "citations": citations,
         "selected_source_ids": effective_ids,
+        "catalog_version": bundle.catalog_version,
         "extracted_plans": extracted_plans,
         "quality_checks": quality_checks,
         "senior_round_fact": (
@@ -2290,6 +2752,7 @@ async def rewrite_daily_note(
     paragraph_index: int | None = None,
     custom_instruction: str = "",
     selected_source_ids: Sequence[str] | None = None,
+    expected_catalog_version: str | None = None,
     doctor_supplement: str = "",
     senior_doctor_name: str = "",
     senior_doctor_title: str = "",
@@ -2353,17 +2816,11 @@ async def rewrite_daily_note(
         existing_senior_round_fact=existing_senior_round_fact,
     )
 
-    if selected_source_ids is None:
-        effective_ids = [item.source_id for item in bundle.catalog_items if item.selected_by_default]
-    else:
-        effective_ids = list(
-            dict.fromkeys(
-                str(sid).strip()
-                for sid in selected_source_ids
-                if str(sid or "").strip() in bundle.catalog_by_id
-            )
-        )
-    selected_items = [bundle.catalog_by_id[sid] for sid in effective_ids]
+    effective_ids, selected_items = _resolve_selected_sources(
+        bundle,
+        selected_source_ids=selected_source_ids,
+        expected_catalog_version=expected_catalog_version,
+    )
 
     clean_supplement = str(doctor_supplement or "").strip()
     outbound_staff = _collect_outbound_staff_names(
@@ -2451,6 +2908,7 @@ async def rewrite_daily_note(
         "paragraphs": checked_paragraphs,
         "citations": citations,
         "selected_source_ids": effective_ids,
+        "catalog_version": bundle.catalog_version,
         "extracted_plans": normalized_plans,
         "quality_checks": quality_checks,
         "senior_round_fact": (

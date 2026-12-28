@@ -56,6 +56,7 @@ class DailyNotePrepareRequest(DailyNoteCaseBase):
 class DailyNoteGenerateRequest(DailyNoteCaseBase):
     window: Window = "round"
     selected_source_ids: List[str] = Field(default_factory=list)
+    expected_catalog_version: Optional[str] = Field(default=None, max_length=128)
     doctor_supplement: str = Field(default="", max_length=4000)
     senior_doctor_name: str = Field(default="", max_length=64)
     senior_doctor_title: str = Field(default="", max_length=64)
@@ -80,6 +81,7 @@ class DailyNoteRewriteRequest(DailyNoteCaseBase):
     draft_text: Optional[str] = Field(default=None, max_length=20000)
     paragraphs: Optional[List[DailyNoteParagraphPayload]] = None
     selected_source_ids: Optional[List[str]] = None
+    expected_catalog_version: Optional[str] = Field(default=None, max_length=128)
     doctor_supplement: Optional[str] = Field(default=None, max_length=4000)
     senior_doctor_name: str = Field(default="", max_length=64)
     senior_doctor_title: str = Field(default="", max_length=64)
@@ -205,6 +207,7 @@ async def generate_daily_note_api(
             (iid, pid, vid),
             note_type=payload.note_type,
             selected_source_ids=payload.selected_source_ids,
+            expected_catalog_version=payload.expected_catalog_version,
             doctor_supplement=payload.doctor_supplement,
             senior_doctor_name=payload.senior_doctor_name,
             senior_doctor_title=payload.senior_doctor_title,
@@ -331,6 +334,7 @@ async def rewrite_daily_note_api(
             paragraph_index=payload.paragraph_index,
             custom_instruction=payload.custom_instruction,
             selected_source_ids=effective_source_ids,
+            expected_catalog_version=payload.expected_catalog_version,
             doctor_supplement=effective_supplement,
             senior_doctor_name=payload.senior_doctor_name,
             senior_doctor_title=payload.senior_doctor_title,

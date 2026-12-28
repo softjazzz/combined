@@ -230,6 +230,19 @@
       <!-- 2. 值班交班清单 (SBAR) -->
       <template v-else-if="activeList === 'sbar' && sbarData">
         <div
+          v-if="sbarData.truncated"
+          class="wa-banner wa-banner--warning"
+          role="status"
+          data-testid="wa-sbar-truncated-banner"
+        >
+          <MqIcon
+            name="pending"
+            :size="16"
+          />
+          <span>授权在院共 {{ sbarData.total_authorized ?? sbarItems.length }} 人，候选列表按上限截断展示前 {{ sbarData.cap ?? 200 }} 人（已勾选交班患者已全部纳入）。</span>
+        </div>
+
+        <div
           v-if="sbarData.signal_status !== 'ok'"
           class="wa-banner"
           :class="sbarData.signal_status === 'unavailable' ? 'wa-banner--danger' : 'wa-banner--warning'"
@@ -271,7 +284,7 @@
           >
             <div class="wa-sbar-card__head">
               <div>
-                <strong>{{ idx + 1 }}. {{ item.bed_no?.trim() ? `${item.bed_no.trim()}床 ` : '未同步 ' }}{{ item.name }}</strong>
+                <strong>{{ idx + 1 }}. {{ formatBedText(item.bed_no) }} {{ item.name }}</strong>
                 <span
                   class="wa-desc"
                   style="margin-left: 8px"
@@ -304,7 +317,39 @@
 
             <div><strong>S 现状</strong> {{ item.situation }}</div>
             <div><strong>B 背景</strong> {{ item.background }}</div>
-            <div><strong>A 评估</strong> {{ item.assessment }}</div>
+            <div><strong>A 评估</strong> {{ sbarAssessmentBase(item) || '无新增异常提示' }}</div>
+            <div
+              v-if="sbarTodosFor(item).length"
+              class="wa-sbar-todos"
+              :data-testid="`wa-sbar-todos-${item.visit_id}`"
+            >
+              <div class="wa-no-print">
+                <strong>未完成待办（{{ sbarTodosFor(item).length }} 项）</strong>
+                <ul class="wa-sbar-todos__list">
+                  <li
+                    v-for="(tdText, tdIdx) in visibleSbarTodos(item)"
+                    :key="`${tdIdx}-${tdText}`"
+                  >
+                    {{ tdText }}
+                  </li>
+                </ul>
+                <button
+                  v-if="sbarTodosFor(item).length > 3"
+                  type="button"
+                  class="mq-btn wa-btn-ghost wa-btn-xs"
+                  :data-testid="`wa-sbar-todos-toggle-${item.visit_id}`"
+                  @click="toggleSbarTodosExpanded(item)"
+                >
+                  {{ isSbarTodosExpanded(item) ? '收起待办' : `展开全部 ${sbarTodosFor(item).length} 条` }}
+                </button>
+              </div>
+              <div
+                class="wa-print-only"
+                :data-testid="`wa-sbar-todos-print-${item.visit_id}`"
+              >
+                <strong>未完成待办（{{ sbarTodosFor(item).length }} 项）：</strong>{{ sbarTodosFor(item).join('；') }}
+              </div>
+            </div>
             <div style="margin-top: 4px">
               <strong>R 交班关注与建议（医生手写，失焦或回车保存）</strong>
               <textarea
@@ -333,47 +378,116 @@
         >
           <div class="wa-paper__head">
             <h3>{{ tomorrowData.title || '明日工作清单' }}</h3>
-            <span class="wa-desc wa-num">{{ tomorrowData.target_date }} · {{ tomorrowData.total_count }} 项</span>
+            <span class="wa-desc wa-num">{{ tomorrowData.target_date }} · 已确认 {{ tomorrowData.total_count }} 项<template v-if="filteredTomorrowCandidates.length"> · 候选 {{ filteredTomorrowCandidates.length }} 项</template></span>
           </div>
 
-          <div
-            v-if="!tomorrowData.groups.length"
-            class="wa-empty-box"
+          <section
+            class="wa-tomorrow-section"
+            aria-label="医生已确认待办"
+            data-testid="wa-tomorrow-confirmed-section"
           >
-            当前分类下暂无明日工作事项。
-          </div>
-
-          <div
-            v-for="group in tomorrowData.groups"
-            :key="group.category"
-            style="margin-top: 14px"
-          >
-            <div style="font-weight: 700; margin-bottom: 4px">
-              {{ group.category_label || WARD_TODO_CATEGORY_LABELS[group.category] }}
+            <div class="wa-tomorrow-section__head">
+              <strong>医生已确认待办</strong>
+              <span class="mq-status mq-status--info wa-num">{{ tomorrowData.total_count }} 项</span>
             </div>
+
             <div
-              v-for="todo in group.items"
-              :key="todo.todo_id"
-              style="display: flex; align-items: center; gap: 8px; padding: 3px 0"
+              v-if="!tomorrowData.groups.length"
+              class="wa-empty-box"
             >
-              <input
-                type="checkbox"
-                :checked="todo.status === 'done'"
-                style="accent-color: var(--mq-brand-600)"
-                @change="toggleTomorrowTodo(todo)"
-              >
-              <span class="mq-mono">{{ todo.bed_no?.trim() || '—' }}</span>
-              <button
-                type="button"
-                class="mq-btn wa-btn-ghost wa-btn-xs"
-                style="padding: 0; height: auto"
-                @click="jumpPatient(todo)"
-              >
-                {{ todo.patient_name || todo.visit_id }}
-              </button>
-              <span>{{ todo.content }}</span>
+              当前分类下暂无医生已确认的明日待办。
             </div>
-          </div>
+
+            <div
+              v-for="group in tomorrowData.groups"
+              :key="group.category"
+              style="margin-top: 10px"
+            >
+              <div style="font-weight: 700; margin-bottom: 4px">
+                {{ group.category_label || WARD_TODO_CATEGORY_LABELS[group.category] }}
+              </div>
+              <div
+                v-for="todo in group.items"
+                :key="todo.todo_id"
+                style="display: flex; align-items: center; gap: 8px; padding: 3px 0"
+              >
+                <input
+                  type="checkbox"
+                  :checked="todo.status === 'done'"
+                  style="accent-color: var(--mq-brand-600)"
+                  @change="toggleTomorrowTodo(todo)"
+                >
+                <span class="mq-mono">{{ todo.bed_no?.trim() || '—' }}</span>
+                <button
+                  type="button"
+                  class="mq-btn wa-btn-ghost wa-btn-xs"
+                  style="padding: 0; height: auto"
+                  @click="jumpPatient(todo)"
+                >
+                  {{ todo.patient_name || todo.visit_id }}
+                </button>
+                <span>{{ todo.content }}</span>
+              </div>
+            </div>
+          </section>
+
+          <section
+            v-if="filteredTomorrowCandidates.length"
+            class="wa-tomorrow-section wa-tomorrow-section--candidates"
+            aria-label="系统识别的候选事项"
+            data-testid="wa-tomorrow-candidates-section"
+          >
+            <div class="wa-tomorrow-section__head">
+              <strong>系统识别的候选事项（来自诊疗计划/排期/待回报告，待医生确认）</strong>
+              <span class="mq-status mq-status--warning wa-num">待确认 {{ filteredTomorrowCandidates.length }} 项</span>
+            </div>
+            <div class="mq-inset">
+              <div
+                v-for="(cand, cIdx) in filteredTomorrowCandidates"
+                :key="cand.candidate_id"
+                class="wa-candidate-row"
+                :data-testid="`wa-tomorrow-candidate-${cIdx}`"
+              >
+                <div style="min-width: 0">
+                  <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 6px">
+                    <span class="mq-mono">{{ formatBedText(cand.bed_no) }}</span>
+                    <button
+                      type="button"
+                      class="mq-btn wa-btn-ghost wa-btn-xs"
+                      style="padding: 0; height: auto"
+                      @click="jumpPatient(cand)"
+                    >
+                      {{ cand.patient_name || cand.visit_id }}
+                    </button>
+                    <span>{{ cand.content }}</span>
+                  </div>
+                  <div class="wa-desc">
+                    {{ cand.category_label || WARD_TODO_CATEGORY_LABELS[cand.category] }} · {{ cand.evidence_label }}
+                  </div>
+                </div>
+                <span
+                  v-if="confirmedCandidateIds.includes(cand.candidate_id)"
+                  class="mq-status mq-status--success"
+                >
+                  已确认加入
+                </span>
+                <button
+                  v-else
+                  type="button"
+                  class="mq-btn wa-btn-xs wa-no-print"
+                  :disabled="confirmingCandidateId === cand.candidate_id"
+                  :data-testid="`wa-tomorrow-confirm-candidate-${cIdx}`"
+                  @click="confirmTomorrowCandidate(cand)"
+                >
+                  <MqIcon
+                    name="add"
+                    :size="13"
+                  />
+                  确认加入待办
+                </button>
+              </div>
+            </div>
+          </section>
         </div>
       </template>
     </div>
@@ -453,7 +567,7 @@
             >
             <div>
               <div class="wa-src-item__title">
-                {{ p.bed_no?.trim() ? `${p.bed_no.trim()}床 ` : '未同步 ' }}{{ p.name }}
+                {{ formatBedText(p.bed_no) }} {{ p.name }}
               </div>
               <div class="wa-desc">{{ p.diagnosis || p.department }}</div>
             </div>
@@ -504,10 +618,13 @@ import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue
 import { ArrowDown, ArrowUp, Printer } from 'lucide-vue-next'
 import MqIcon from '@/components/icons/MqIcon.vue'
 import {
+  createWardTodos,
   fetchMorningWorklist,
   fetchSbarWorklist,
   fetchTomorrowWorklist,
   formatWardDateTime,
+  normalizeCandidateTodoSourceType,
+  parseSbarAssessment,
   patchWardTodo,
   updateWardHandoverOrder,
   updateWardPatientState,
@@ -522,6 +639,7 @@ import {
   type WardSbarWorklistResponse,
   type WardTodoCategory,
   type WardTodoItem,
+  type WardTomorrowCandidateItem,
   type WardTomorrowWorklistResponse,
   type WardWindowKind,
 } from '@/services/ward-assistant-service'
@@ -555,7 +673,10 @@ const morningData = shallowRef<WardMorningWorklistResponse | null>(null)
 const sbarData = shallowRef<WardSbarWorklistResponse | null>(null)
 const sbarItems = ref<WardSbarWorklistItem[]>([])
 const sbarNotes = reactive<Record<string, string>>({})
+const expandedSbarTodos = reactive<Record<string, boolean>>({})
 const tomorrowData = shallowRef<WardTomorrowWorklistResponse | null>(null)
+const confirmingCandidateId = ref('')
+const confirmedCandidateIds = ref<string[]>([])
 
 let controller: AbortController | null = null
 let requestSeq = 0
@@ -563,6 +684,35 @@ let requestSeq = 0
 function caseKeyOf(item: WardCaseRef): string {
   return `${item.institute_id}||${item.patient_id}||${item.visit_id}`
 }
+
+function sbarAssessmentBase(item: WardSbarWorklistItem): string {
+  return parseSbarAssessment(item).baseAssessment
+}
+
+function sbarTodosFor(item: WardSbarWorklistItem): string[] {
+  return parseSbarAssessment(item).todos
+}
+
+function isSbarTodosExpanded(item: WardSbarWorklistItem): boolean {
+  return Boolean(expandedSbarTodos[caseKeyOf(item)])
+}
+
+function visibleSbarTodos(item: WardSbarWorklistItem): string[] {
+  const todos = sbarTodosFor(item)
+  if (todos.length <= 3 || isSbarTodosExpanded(item)) return todos
+  return todos.slice(0, 3)
+}
+
+function toggleSbarTodosExpanded(item: WardSbarWorklistItem) {
+  const key = caseKeyOf(item)
+  expandedSbarTodos[key] = !expandedSbarTodos[key]
+}
+
+const filteredTomorrowCandidates = computed<WardTomorrowCandidateItem[]>(() => {
+  const list = tomorrowData.value?.candidates ?? []
+  if (tomorrowCategory.value === 'all') return list
+  return list.filter((c) => c.category === tomorrowCategory.value)
+})
 
 const copyDisabled = computed(() => {
   if (loading.value || Boolean(error.value)) return true
@@ -573,16 +723,27 @@ const copyDisabled = computed(() => {
   return !tomorrowData.value
 })
 
+function formatBedText(raw: string | null | undefined): string {
+  const clean = String(raw || '').trim()
+  if (!clean) return '未同步'
+  return clean.endsWith('床') ? clean : `${clean}床`
+}
+
 function buildCurrentPlainText(): string {
   if (activeList.value === 'morning') return morningData.value?.plain_text || ''
   if (activeList.value === 'sbar') {
     if (sbarItems.value.length) {
       return [
         sbarData.value?.title || '值班交班清单（SBAR）',
-        ...sbarItems.value.map(
-          (item, i) =>
-            `${i + 1}. ${item.bed_no ? `${item.bed_no}床 ` : '未同步 '}${item.name}\nS: ${item.situation}\nB: ${item.background}\nA: ${item.assessment}\nR: ${sbarNotes[caseKeyOf(item)] ?? item.recommendation}`,
-        ),
+        ...sbarItems.value.map((item, i) => {
+          const { baseAssessment, todos } = parseSbarAssessment(item)
+          const fullAssessment = todos.length
+            ? [baseAssessment, `未完成待办（${todos.length}项）：${todos.join('；')}`]
+                .filter(Boolean)
+                .join('；')
+            : item.assessment
+          return `${i + 1}. ${formatBedText(item.bed_no)} ${item.name}\nS: ${item.situation}\nB: ${item.background}\nA: ${fullAssessment}\nR: ${sbarNotes[caseKeyOf(item)] ?? item.recommendation}`
+        }),
       ].join('\n\n')
     }
     return sbarData.value?.plain_text || ''
@@ -637,7 +798,10 @@ function clearWorklistCaches() {
   tomorrowData.value = null
   error.value = ''
   customSbarExplicit.value = false
+  confirmingCandidateId.value = ''
+  confirmedCandidateIds.value = []
   for (const key of Object.keys(sbarNotes)) delete sbarNotes[key]
+  for (const key of Object.keys(expandedSbarTodos)) delete expandedSbarTodos[key]
 }
 
 async function loadActiveWorklist(preserveDirtySbarNotes = false) {
@@ -825,6 +989,37 @@ async function toggleTomorrowTodo(todo: WardTodoItem) {
     await loadActiveWorklist()
   } catch (err) {
     emit('notify', err instanceof WardAssistantApiError ? err.message : '更新待办状态失败')
+  }
+}
+
+async function confirmTomorrowCandidate(cand: WardTomorrowCandidateItem) {
+  if (confirmingCandidateId.value || confirmedCandidateIds.value.includes(cand.candidate_id)) return
+  const reqRev = props.sourceRevision ?? 0
+  confirmingCandidateId.value = cand.candidate_id
+  try {
+    await createWardTodos([
+      {
+        institute_id: cand.institute_id,
+        patient_id: cand.patient_id,
+        visit_id: cand.visit_id,
+        category: cand.category || 'review',
+        source_type: normalizeCandidateTodoSourceType(cand.source_type),
+        content: cand.content,
+        due_date: cand.due_date || tomorrowData.value?.target_date || undefined,
+        due_preset: 'tomorrow',
+        source_ref_hash: cand.source_ref_hash,
+      },
+    ])
+    if ((props.sourceRevision ?? 0) !== reqRev) return
+    confirmedCandidateIds.value = [...confirmedCandidateIds.value, cand.candidate_id]
+    emit('notify', '已确认加入明日待办')
+    emit('todos-updated')
+    await loadActiveWorklist()
+  } catch (err) {
+    if ((props.sourceRevision ?? 0) !== reqRev) return
+    emit('notify', err instanceof WardAssistantApiError ? err.message : '确认加入待办失败')
+  } finally {
+    if ((props.sourceRevision ?? 0) === reqRev) confirmingCandidateId.value = ''
   }
 }
 

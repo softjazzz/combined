@@ -107,6 +107,8 @@ export interface WardRosterResponse {
   truncated: boolean
   total_authorized: number
   cap: number
+  roster_coverage_status?: string
+  roster_coverage_notice?: string
   patients: WardRosterPatient[]
 }
 
@@ -238,6 +240,8 @@ export interface WardTodoPatchRequest {
 export interface WardDailyNoteSourceItem {
   source_id: string
   citation_index: number
+  display_index?: number
+  display_label?: string
   category: string
   category_label: string
   title: string
@@ -269,6 +273,8 @@ export interface WardDailyNoteParagraph {
 export interface WardDailyNoteCitation {
   source_id: string
   index: number
+  display_index?: number
+  display_label?: string
   title: string
   category_label: string
   time: string
@@ -280,7 +286,9 @@ export interface WardDailyNoteCitation {
 export interface WardExtractedPlanItem {
   content: string
   category: WardTodoCategory
-  suggested_due_date: string
+  suggested_due_date: string | null
+  needs_date_confirmation?: boolean
+  date_hint?: string
 }
 
 export interface WardDailyNoteQualityChecks {
@@ -298,6 +306,7 @@ export interface WardDailyNoteDraft {
   note_type: WardDailyNoteType
   note_date: string
   revision: number
+  catalog_version?: string
   selected_source_ids: string[]
   doctor_supplement: string
   senior_round_fact?: {
@@ -321,6 +330,7 @@ export interface WardDailyNotePrepareResponse {
   case_ref: WardCaseRef
   note_type: WardDailyNoteType
   note_date: string
+  catalog_version?: string
   has_structured_vitals: boolean
   sources: WardDailyNoteSourceItem[]
   senior_round_availability: WardSeniorRoundAvailability
@@ -341,6 +351,7 @@ export interface WardDailyNoteGenerateRequest extends WardCaseRef {
   senior_doctor_title?: string
   senior_doctor_opinion?: string
   expected_revision?: number
+  expected_catalog_version?: string
   clinical_source_id?: string
 }
 
@@ -359,6 +370,7 @@ export interface WardDailyNoteRewriteRequest extends WardCaseRef {
   senior_doctor_title?: string
   senior_doctor_opinion?: string
   expected_revision?: number
+  expected_catalog_version?: string
   clinical_source_id?: string
 }
 
@@ -426,6 +438,7 @@ export interface WardSbarWorklistItem {
   background: string
   assessment: string
   recommendation: string
+  open_todos?: string[]
 }
 
 export interface WardSbarWorklistResponse {
@@ -433,6 +446,9 @@ export interface WardSbarWorklistResponse {
   generated_at: string
   signal_status: WardSignalStatus
   unavailable_sources: string[]
+  truncated?: boolean
+  total_authorized?: number
+  cap?: number
   items: WardSbarWorklistItem[]
   plain_text: string
 }
@@ -443,24 +459,41 @@ export interface WardTomorrowWorklistGroup {
   items: WardTodoItem[]
 }
 
+export interface WardTomorrowCandidateItem extends WardCaseRef {
+  candidate_id: string
+  patient_name?: string
+  bed_no?: string
+  category: WardTodoCategory
+  category_label: string
+  content: string
+  source_type: string
+  evidence_label: string
+  due_date?: string
+  source_ref_hash?: string
+  is_candidate: true
+}
+
 export interface WardTomorrowWorklistResponse {
   title: string
   target_date: string
   generated_at: string
   total_count: number
   groups: WardTomorrowWorklistGroup[]
+  candidates?: WardTomorrowCandidateItem[]
   plain_text: string
 }
 
 export class WardAssistantApiError extends Error {
   status: number
   code: string
+  detail?: Record<string, unknown>
 
-  constructor(message: string, status = 500, code = '') {
+  constructor(message: string, status = 500, code = '', detail?: Record<string, unknown>) {
     super(message)
     this.name = 'WardAssistantApiError'
     this.status = status
     this.code = code
+    this.detail = detail
   }
 }
 
@@ -593,6 +626,57 @@ export function getActiveWardClinicalSourceId(): string {
   return clinicalSourceForRequest('/api/v1/patient-panorama') || 'independent_cdm'
 }
 
+export function formatWardCitationBadge(
+  item: {
+    display_label?: string
+    display_index?: number
+    citation_index?: number
+    index?: number
+  },
+  wrapBrackets = false,
+): string {
+  const rawLabel = typeof item.display_label === 'string' ? item.display_label.trim() : ''
+  if (rawLabel) {
+    const clean = rawLabel.replace(/^\[|\]$/g, '').trim()
+    if (clean) return wrapBrackets ? `[${clean}]` : clean
+  }
+  const num = item.display_index ?? item.citation_index ?? item.index ?? 1
+  return wrapBrackets ? `[${num}]` : String(num)
+}
+
+export function parseSbarAssessment(item: WardSbarWorklistItem): {
+  baseAssessment: string
+  todos: string[]
+} {
+  const rawA = (item.assessment || '').trim()
+  const marker = '未完成待办：'
+  const markerIdx = rawA.indexOf(marker)
+  const baseAssessment =
+    markerIdx >= 0 ? rawA.slice(0, markerIdx).replace(/[；;\s]+$/, '').trim() : rawA
+  const explicitTodos = Array.isArray(item.open_todos)
+    ? item.open_todos.map((t) => String(t).trim()).filter(Boolean)
+    : []
+  if (explicitTodos.length > 0) {
+    return { baseAssessment, todos: explicitTodos }
+  }
+  if (markerIdx >= 0) {
+    const parsed = rawA
+      .slice(markerIdx + marker.length)
+      .split(/[；;\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+    return { baseAssessment, todos: parsed }
+  }
+  return { baseAssessment: rawA, todos: [] }
+}
+
+export function normalizeCandidateTodoSourceType(raw?: string): WardTodoSourceType {
+  if (raw === 'manual' || raw === 'plan_tracking' || raw === 'daily_note_plan' || raw === 'mdt_handoff') {
+    return raw
+  }
+  return 'plan_tracking'
+}
+
 export function formatWardDateTime(raw?: string | null): string {
   if (!raw) return ''
   const trimmed = raw.trim()
@@ -640,17 +724,25 @@ function throwMappedError(error: unknown, fallback: string): never {
   if (error instanceof WardAssistantApiError) throw error
   let status = 500
   let code = ''
+  let detailObj: Record<string, unknown> | undefined
   if (isAxiosError(error)) {
     status = error.response?.status ?? 500
     const data = error.response?.data as Record<string, unknown> | undefined
     const detail = data?.detail
-    if (typeof data?.code === 'string') {
+    if (detail && typeof detail === 'object' && !Array.isArray(detail)) {
+      detailObj = detail as Record<string, unknown>
+    }
+    if (typeof data?.code === 'string' && data.code) {
       code = data.code
-    } else if (detail && typeof detail === 'object' && typeof (detail as Record<string, unknown>).code === 'string') {
-      code = String((detail as Record<string, unknown>).code)
+    } else if (detailObj && typeof detailObj.code === 'string' && detailObj.code) {
+      code = detailObj.code
+    } else if (detailObj && typeof detailObj.error === 'string' && detailObj.error) {
+      code = detailObj.error
+    } else if (typeof detail === 'string' && detail === 'material_catalog_changed') {
+      code = detail
     }
   }
-  throw new WardAssistantApiError(extractApiErrorMessageFromError(error, fallback), status, code)
+  throw new WardAssistantApiError(extractApiErrorMessageFromError(error, fallback), status, code, detailObj)
 }
 
 function unwrapData<T>(body: unknown, fallbackError: string): T {
@@ -689,9 +781,23 @@ function normalizeQualityChecks(raw: unknown): WardDailyNoteQualityChecks {
 }
 
 function normalizeCitation(raw: Record<string, unknown>, fallbackIdx: number): WardDailyNoteCitation {
+  const displayIndex =
+    typeof raw.display_index === 'number'
+      ? raw.display_index
+      : typeof raw.index === 'number'
+        ? raw.index
+        : typeof raw.citation_index === 'number'
+          ? raw.citation_index
+          : fallbackIdx + 1
+  const displayLabel =
+    typeof raw.display_label === 'string' && raw.display_label.trim()
+      ? raw.display_label.trim()
+      : undefined
   return {
     source_id: String(raw.source_id || ''),
-    index: typeof raw.index === 'number' ? raw.index : typeof raw.citation_index === 'number' ? raw.citation_index : fallbackIdx + 1,
+    index: displayIndex,
+    display_index: displayIndex,
+    display_label: displayLabel,
     title: String(raw.title || ''),
     category_label: String(raw.category_label || ''),
     time: String(raw.time || raw.event_time || ''),
@@ -701,17 +807,31 @@ function normalizeCitation(raw: Record<string, unknown>, fallbackIdx: number): W
   }
 }
 
+function normalizeExtractedPlan(raw: Record<string, unknown>): WardExtractedPlanItem {
+  const rawDate = typeof raw.suggested_due_date === 'string' ? raw.suggested_due_date.trim() : ''
+  const suggestedDueDate = rawDate || null
+  return {
+    content: String(raw.content || ''),
+    category: (String(raw.category || 'review') as WardTodoCategory),
+    suggested_due_date: suggestedDueDate,
+    needs_date_confirmation: Boolean(raw.needs_date_confirmation) || !suggestedDueDate,
+    date_hint: typeof raw.date_hint === 'string' && raw.date_hint.trim() ? raw.date_hint.trim() : undefined,
+  }
+}
+
 function normalizeDraft(raw: Record<string, unknown> | null | undefined): WardDailyNoteDraft | null {
   if (!raw) return null
   const draftText = String(raw.draft_text || '')
   const paragraphs = Array.isArray(raw.paragraphs) ? (raw.paragraphs as WardDailyNoteParagraph[]) : []
   if (!raw.draft_id && !draftText && !paragraphs.length) return null
   const rawCites = Array.isArray(raw.citations) ? (raw.citations as Record<string, unknown>[]) : []
+  const rawPlans = Array.isArray(raw.extracted_plans) ? (raw.extracted_plans as Record<string, unknown>[]) : []
   return {
     draft_id: String(raw.draft_id || 'draft-local'),
     note_type: raw.note_type === 'senior_round' ? 'senior_round' : 'daily_course',
     note_date: String(raw.note_date || ''),
     revision: typeof raw.revision === 'number' && raw.revision > 0 ? raw.revision : 1,
+    catalog_version: typeof raw.catalog_version === 'string' && raw.catalog_version ? raw.catalog_version : undefined,
     selected_source_ids: Array.isArray(raw.selected_source_ids) ? (raw.selected_source_ids as string[]) : [],
     doctor_supplement: String(raw.doctor_supplement || ''),
     senior_round_fact: (raw.senior_round_fact as WardDailyNoteDraft['senior_round_fact']) ?? null,
@@ -719,7 +839,7 @@ function normalizeDraft(raw: Record<string, unknown> | null | undefined): WardDa
     draft_text: draftText,
     paragraphs,
     citations: rawCites.map((c, idx) => normalizeCitation(c, idx)),
-    extracted_plans: Array.isArray(raw.extracted_plans) ? (raw.extracted_plans as WardExtractedPlanItem[]) : [],
+    extracted_plans: rawPlans.map(normalizeExtractedPlan),
     quality_checks: normalizeQualityChecks(raw.quality_checks),
     model_info: (raw.model_info as Record<string, unknown> | null) ?? null,
     updated_at: raw.updated_at ? String(raw.updated_at) : undefined,
@@ -866,6 +986,8 @@ export async function fetchWardRoster(
       truncated: Boolean(raw.truncated),
       total_authorized: typeof raw.total_authorized === 'number' ? raw.total_authorized : rawList.length,
       cap: typeof raw.cap === 'number' ? raw.cap : 200,
+      roster_coverage_status: typeof raw.roster_coverage_status === 'string' ? raw.roster_coverage_status : 'ok',
+      roster_coverage_notice: typeof raw.roster_coverage_notice === 'string' ? raw.roster_coverage_notice : '',
       patients: rawList.map(normalizeRosterPatient),
     }
   } catch (error) {
@@ -1137,25 +1259,39 @@ export async function prepareWardDailyNote(
     )
     const raw = unwrapData<Record<string, unknown>>(response.data, '读取病程取材失败')
     const rawSources = Array.isArray(raw.sources) ? (raw.sources as Record<string, unknown>[]) : []
-    const sources: WardDailyNoteSourceItem[] = rawSources.map((s, idx) => ({
-      source_id: String(s.source_id || `S${idx + 1}`),
-      citation_index: typeof s.citation_index === 'number' ? s.citation_index : idx + 1,
-      category: String(s.category || 'note'),
-      category_label: String(s.category_label || ''),
-      title: String(s.title || ''),
-      snippet: String(s.snippet || s.summary || s.excerpt || s.title || ''),
-      time: String(s.time || s.event_time || ''),
-      sync_time: s.sync_time ? String(s.sync_time) : null,
-      is_late_sync: Boolean(s.is_late_sync),
-      table: String(s.table || ''),
-      document_id: s.document_id ? String(s.document_id) : undefined,
-      default_selected:
-        typeof s.default_selected === 'boolean'
-          ? s.default_selected
-          : typeof s.selected_by_default === 'boolean'
-            ? s.selected_by_default
-            : true,
-    }))
+    const sources: WardDailyNoteSourceItem[] = rawSources.map((s, idx) => {
+      const displayIndex =
+        typeof s.display_index === 'number'
+          ? s.display_index
+          : typeof s.citation_index === 'number'
+            ? s.citation_index
+            : idx + 1
+      const displayLabel =
+        typeof s.display_label === 'string' && s.display_label.trim()
+          ? s.display_label.trim()
+          : undefined
+      return {
+        source_id: String(s.source_id || `S${idx + 1}`),
+        citation_index: typeof s.citation_index === 'number' ? s.citation_index : displayIndex,
+        display_index: displayIndex,
+        display_label: displayLabel,
+        category: String(s.category || 'note'),
+        category_label: String(s.category_label || ''),
+        title: String(s.title || ''),
+        snippet: String(s.snippet || s.summary || s.excerpt || s.title || ''),
+        time: String(s.time || s.event_time || ''),
+        sync_time: s.sync_time ? String(s.sync_time) : null,
+        is_late_sync: Boolean(s.is_late_sync),
+        table: String(s.table || ''),
+        document_id: s.document_id ? String(s.document_id) : undefined,
+        default_selected:
+          typeof s.default_selected === 'boolean'
+            ? s.default_selected
+            : typeof s.selected_by_default === 'boolean'
+              ? s.selected_by_default
+              : true,
+      }
+    })
     const rawSenior = (raw.senior_round_availability && typeof raw.senior_round_availability === 'object'
       ? raw.senior_round_availability
       : {}) as Record<string, unknown>
@@ -1163,6 +1299,7 @@ export async function prepareWardDailyNote(
       case_ref: (raw.case_ref as WardCaseRef) || (raw.case as WardCaseRef) || payload,
       note_type: raw.note_type === 'senior_round' ? 'senior_round' : 'daily_course',
       note_date: String(raw.note_date || ''),
+      catalog_version: typeof raw.catalog_version === 'string' ? raw.catalog_version : '',
       has_structured_vitals: Boolean(raw.has_structured_vitals),
       sources,
       senior_round_availability: {
@@ -1349,22 +1486,46 @@ export async function fetchSbarWorklist(
       generated_at: String(raw.generated_at || ''),
       signal_status: (String(raw.signal_status || 'ok') as WardSignalStatus),
       unavailable_sources: Array.isArray(raw.unavailable_sources) ? (raw.unavailable_sources as string[]) : [],
-      items: rawItems.map((it) => ({
-        institute_id: String(it.institute_id || ''),
-        patient_id: String(it.patient_id || ''),
-        visit_id: String(it.visit_id || ''),
-        bed_no: String(it.bed_no || ''),
-        name: String(it.name || ''),
-        diagnosis: String(it.diagnosis || it.main_diagnosis || it.department || ''),
-        admission_days: typeof it.admission_days === 'number' ? it.admission_days : null,
-        post_op_days: typeof it.post_op_days === 'number' ? it.post_op_days : null,
-        shift_included: Boolean(it.shift_included),
-        shift_sort_order: typeof it.shift_sort_order === 'number' ? it.shift_sort_order : 1000,
-        situation: String(it.situation || ''),
-        background: String(it.background || ''),
-        assessment: String(it.assessment || ''),
-        recommendation: String(it.recommendation || ''),
-      })),
+      truncated: Boolean(raw.truncated),
+      total_authorized: typeof raw.total_authorized === 'number' ? raw.total_authorized : rawItems.length,
+      cap: typeof raw.cap === 'number' ? raw.cap : 200,
+      items: rawItems.map((it) => {
+        const rawOpenTodos = Array.isArray(it.open_todos)
+          ? it.open_todos
+          : Array.isArray(it.pending_todos)
+            ? it.pending_todos
+            : Array.isArray(it.todos)
+              ? it.todos
+              : null
+        const openTodos = rawOpenTodos
+          ? rawOpenTodos
+              .map((td) =>
+                typeof td === 'string'
+                  ? td.trim()
+                  : td && typeof td === 'object'
+                    ? String((td as Record<string, unknown>).content || '').trim()
+                    : '',
+              )
+              .filter(Boolean)
+          : undefined
+        return {
+          institute_id: String(it.institute_id || ''),
+          patient_id: String(it.patient_id || ''),
+          visit_id: String(it.visit_id || ''),
+          bed_no: String(it.bed_no || ''),
+          name: String(it.name || ''),
+          diagnosis: String(it.diagnosis || it.main_diagnosis || it.department || ''),
+          admission_days: typeof it.admission_days === 'number' ? it.admission_days : null,
+          post_op_days: typeof it.post_op_days === 'number' ? it.post_op_days : null,
+          shift_included: Boolean(it.shift_included),
+          shift_sort_order: typeof it.shift_sort_order === 'number' ? it.shift_sort_order : 1000,
+          situation: String(it.situation || ''),
+          background: String(it.background || ''),
+          assessment: String(it.assessment || ''),
+          recommendation: String(it.recommendation || ''),
+          ...(openTodos ? { open_todos: openTodos } : {}),
+        }
+      }),
       plain_text: String(raw.plain_text || ''),
     }
   } catch (error) {
@@ -1401,12 +1562,41 @@ export async function fetchTomorrowWorklist(
           : [],
       }))
       .filter((g) => g.items.length > 0)
+    const rawCandidates = Array.isArray(raw.candidates) ? (raw.candidates as Record<string, unknown>[]) : []
+    const targetDate = String(raw.target_date || '')
+    const candidates: WardTomorrowCandidateItem[] = rawCandidates
+      .map((c, idx) => {
+        const category = (String(c.category || 'review') as WardTodoCategory)
+        return {
+          candidate_id: String(c.candidate_id || c.id || `${category}-${c.visit_id || idx}-${idx}`),
+          institute_id: String(c.institute_id || ''),
+          patient_id: String(c.patient_id || ''),
+          visit_id: String(c.visit_id || ''),
+          patient_name: c.patient_name ? String(c.patient_name) : c.name ? String(c.name) : undefined,
+          bed_no: c.bed_no ? String(c.bed_no) : undefined,
+          category,
+          category_label: String(c.category_label || WARD_TODO_CATEGORY_LABELS[category] || category),
+          content: String(c.content || c.text || c.title || '').trim(),
+          source_type: String(c.source_type || 'plan_tracking'),
+          evidence_label: String(c.evidence_label || c.source_label || c.evidence || '系统识别候选'),
+          due_date:
+            typeof c.due_date === 'string' && c.due_date.trim()
+              ? c.due_date.trim()
+              : typeof c.suggested_due_date === 'string' && c.suggested_due_date.trim()
+                ? c.suggested_due_date.trim()
+                : targetDate || undefined,
+          source_ref_hash: c.source_ref_hash ? String(c.source_ref_hash) : undefined,
+          is_candidate: true as const,
+        }
+      })
+      .filter((c) => Boolean(c.content && c.institute_id && c.patient_id && c.visit_id))
     return {
       title: String(raw.title || '明日工作清单'),
-      target_date: String(raw.target_date || ''),
+      target_date: targetDate,
       generated_at: String(raw.generated_at || ''),
       total_count: typeof raw.total_count === 'number' ? raw.total_count : groups.reduce((n, g) => n + g.items.length, 0),
       groups,
+      candidates,
       plain_text: String(raw.plain_text || ''),
     }
   } catch (error) {
@@ -1458,6 +1648,8 @@ export function useWardAssistantHub(options: {
     truncated: boolean
     totalAuthorized: number
     cap: number
+    rosterCoverageStatus: string
+    rosterCoverageNotice: string
     metricAvailability: WardMetricAvailability
     summary: WardRosterSummary
   }>({
@@ -1468,6 +1660,8 @@ export function useWardAssistantHub(options: {
     truncated: false,
     totalAuthorized: 0,
     cap: 200,
+    rosterCoverageStatus: 'ok',
+    rosterCoverageNotice: '',
     metricAvailability: { ...DEFAULT_WARD_AVAILABILITY },
     summary: { ...DEFAULT_WARD_SUMMARY },
   })
@@ -1514,11 +1708,14 @@ export function useWardAssistantHub(options: {
   )
   const bannerStatusClass = computed(() => {
     if (!rosterHasLoaded.value) return ''
-    return rosterMeta.signalStatus === 'unavailable'
-      ? 'wa-banner--danger'
-      : rosterMeta.signalStatus === 'partial'
-        ? 'wa-banner--warning'
-        : ''
+    if (rosterMeta.signalStatus === 'unavailable') return 'wa-banner--danger'
+    if (
+      rosterMeta.signalStatus === 'partial' ||
+      rosterMeta.rosterCoverageStatus === 'registration_empty_with_admissions'
+    ) {
+      return 'wa-banner--warning'
+    }
+    return ''
   })
   const syncBannerMessage = computed(() => {
     if (!rosterHasLoaded.value) {
@@ -1526,6 +1723,12 @@ export function useWardAssistantHub(options: {
     }
     if (rosterMeta.signalStatus === 'unavailable') {
       return '临床数据查询失败：下方暂不可用项绝不代表“无异常”，请稍后重试。'
+    }
+    if (rosterMeta.rosterCoverageStatus === 'registration_empty_with_admissions') {
+      return (
+        rosterMeta.rosterCoverageNotice ||
+        '当前数据源在院登记表为空，但存在入院记录数据；在院名单未完整覆盖，不可据此判定为 0 名在院患者。'
+      )
     }
     if (rosterMeta.signalStatus === 'partial') {
       return `部分来源不可用（${rosterMeta.unavailableSources.join('、') || '部分临床来源'}）；已联通来源正常展示，缺失指标诚实标记暂不可用。`
@@ -1539,6 +1742,7 @@ export function useWardAssistantHub(options: {
   function clearCaches() {
     rosterSeq += 1
     todosSeq += 1
+    cachedHospitalToday = ''
     rosterController?.abort()
     todosController?.abort()
     rosterHasLoaded.value = false
@@ -1553,6 +1757,8 @@ export function useWardAssistantHub(options: {
       truncated: false,
       totalAuthorized: 0,
       cap: 200,
+      rosterCoverageStatus: 'ok',
+      rosterCoverageNotice: '',
       metricAvailability: { ...DEFAULT_WARD_AVAILABILITY },
       summary: { ...DEFAULT_WARD_SUMMARY },
     })
@@ -1586,6 +1792,8 @@ export function useWardAssistantHub(options: {
         truncated: Boolean(res.truncated),
         totalAuthorized: res.total_authorized ?? rosterPatients.value.length,
         cap: res.cap ?? 200,
+        rosterCoverageStatus: res.roster_coverage_status || 'ok',
+        rosterCoverageNotice: res.roster_coverage_notice || '',
         metricAvailability: {
           new_report: Boolean(res.metric_availability?.new_report),
           new_consultation: Boolean(res.metric_availability?.new_consultation),

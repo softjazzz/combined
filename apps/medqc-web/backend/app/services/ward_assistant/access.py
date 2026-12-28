@@ -14,9 +14,10 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from fastapi import HTTPException, Request
+from sqlalchemy import inspect as sa_inspect, text as sql_text
 
 from ...core.demo_policy import (
     extract_normalized_roles,
@@ -74,7 +75,7 @@ def resolve_request_clinical_source_id(
     request: Request | None,
     explicit: str | None = None,
 ) -> str:
-    """按显式参数 -> 请求头 -> 查询参数 -> 中间件绑定状态顺序解析数据源，冲突则 422。"""
+    """以中间件绑定的 `request.state.clinical_source['id']` 为唯一权威来源，显式冲突一律 422。"""
     header = ""
     query = ""
     state_id = ""
@@ -92,12 +93,35 @@ def resolve_request_clinical_source_id(
 
     if header and query and header != query:
         raise HTTPException(status_code=422, detail="clinical_source_selection_conflict")
+
     explicit_clean = str(explicit or "").strip().lower()
+    if explicit_clean == "default":
+        explicit_clean = ""
+
     req_choice = header or query
+    if state_id:
+        if req_choice and req_choice != state_id:
+            raise HTTPException(status_code=422, detail="clinical_source_selection_conflict")
+        if explicit_clean and explicit_clean != state_id:
+            raise HTTPException(status_code=422, detail="clinical_source_selection_conflict")
+        return normalize_clinical_source_id(state_id)
+
+    ctx_selection = clinical_connection.current_selection()
+    ctx_id = (
+        str(ctx_selection.get("id") or "").strip().lower()
+        if isinstance(ctx_selection, Mapping)
+        else ""
+    )
     if explicit_clean and req_choice and explicit_clean != req_choice:
         raise HTTPException(status_code=422, detail="clinical_source_selection_conflict")
+    if ctx_id:
+        if req_choice and req_choice != ctx_id:
+            raise HTTPException(status_code=422, detail="clinical_source_selection_conflict")
+        if explicit_clean and explicit_clean != ctx_id:
+            raise HTTPException(status_code=422, detail="clinical_source_selection_conflict")
+        return normalize_clinical_source_id(ctx_id)
 
-    chosen = explicit_clean or req_choice or state_id or None
+    chosen = explicit_clean or req_choice or None
     return normalize_clinical_source_id(chosen)
 
 
@@ -316,11 +340,126 @@ def authorize_ward_case(
     return actor["actor_id"], iid, pid, vid
 
 
+def _normalize_dept_text(value: Any) -> str:
+    raw = str(value or "").replace("\u3000", " ").replace("\t", " ").strip()
+    return raw.replace("(", "（").replace(")", "）")
+
+
+def _resolve_case_department_from_engine(
+    engine: Any,
+    institute_id: str,
+    patient_id: str,
+    visit_id: str,
+) -> str | None:
+    """在显式传入合成引擎时，按三坐标查询病例唯一归属科室（不以在院状态替代授权范围）。"""
+    if engine is None:
+        return None
+    is_pg = getattr(getattr(engine, "dialect", None), "name", "") == "postgresql"
+    try:
+        from ..clinical_read import clinical_read_schema, clinical_table_sql, filter_pg_readable_columns
+        schema = clinical_read_schema()
+        with engine.connect() as conn:
+            for tbl, dept_cols in (
+                ("mr", ("discharge_dept_name", "admission_dept_name")),
+                ("inpat_registration", ("discharge_dept_name", "admission_dept_name")),
+                ("admission_record", ("dept_name",)),
+            ):
+                candidates = ("institute_id", "patient_id", "visit_id", *dept_cols)
+                if is_pg:
+                    avail = filter_pg_readable_columns(conn, schema or "public", tbl, candidates)
+                else:
+                    insp = sa_inspect(conn)
+                    if not insp.has_table(tbl):
+                        avail = []
+                    else:
+                        existing = {c["name"] for c in insp.get_columns(tbl)}
+                        avail = [c for c in candidates if c in existing]
+                usable_dept_cols = [c for c in dept_cols if c in avail]
+                if not {"institute_id", "patient_id", "visit_id"}.issubset(avail) or not usable_dept_cols:
+                    continue
+                table_sql = clinical_table_sql(tbl) if is_pg else tbl
+                rows = conn.execute(
+                    sql_text(
+                        f"SELECT {', '.join(usable_dept_cols)} FROM {table_sql} "
+                        "WHERE institute_id = :iid AND patient_id = :pid AND visit_id = :vid"
+                    ),
+                    {"iid": institute_id, "pid": patient_id, "vid": visit_id},
+                ).mappings().all()
+                depts = set()
+                for row in rows:
+                    for col in usable_dept_cols:
+                        val = _normalize_dept_text(row.get(col))
+                        if val:
+                            depts.add(val)
+                            break
+                if len(depts) == 1:
+                    return next(iter(depts))
+                if len(depts) > 1:
+                    return None
+    except Exception:
+        return None
+    return None
+
+
+def build_case_authorizer(
+    *,
+    case_scope: DepartmentCaseScope | DoctorCaseScope | None,
+    actor: Mapping[str, Any] | None = None,
+    engine: Any = None,
+) -> Callable[[str, str, str], bool]:
+    """构造带三坐标结果缓存的授权判断函数（使用当前 case_scope 核验，严禁以在院列表替代授权范围）。"""
+    cache: dict[tuple[str, str, str], bool] = {}
+    actor_global = bool(actor.get("is_global_institute")) if isinstance(actor, Mapping) else True
+    actor_inst = str(actor.get("institute_id") or "").strip() if isinstance(actor, Mapping) else ""
+
+    def _is_authorized(institute_id: str, patient_id: str, visit_id: str) -> bool:
+        iid = str(institute_id or "").strip()
+        pid = str(patient_id or "").strip()
+        vid = str(visit_id or "").strip()
+        if not (iid and pid and vid):
+            return False
+        tri = (iid, pid, vid)
+        cached = cache.get(tri)
+        if cached is not None:
+            return cached
+
+        if not actor_global and actor_inst and iid != actor_inst:
+            cache[tri] = False
+            return False
+
+        if case_scope is None:
+            cache[tri] = True
+            return True
+
+        if is_department_case_scope(case_scope) and engine is not None:
+            if iid != str(getattr(case_scope, "institute_id", "") or "").strip():
+                cache[tri] = False
+                return False
+            case_dept = _resolve_case_department_from_engine(engine, iid, pid, vid)
+            expected = _normalize_dept_text(case_scope.normalized_department())
+            allowed = bool(case_dept and expected and case_dept == expected)
+            cache[tri] = allowed
+            return allowed
+
+        try:
+            case_scope.require_case(iid, pid, vid)
+            cache[tri] = True
+            return True
+        except HTTPException as exc:
+            if exc.status_code == 403:
+                cache[tri] = False
+                return False
+            raise
+
+    return _is_authorized
+
+
 __all__ = [
     "WARD_FULL_MGMT_ROLES",
     "WARD_READ_ROLES",
     "WARD_WRITE_ROLES",
     "authorize_ward_case",
+    "build_case_authorizer",
     "normalize_clinical_source_id",
     "resolve_request_clinical_source_id",
     "resolve_ward_assistant_actor",

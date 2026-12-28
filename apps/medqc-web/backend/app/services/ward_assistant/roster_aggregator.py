@@ -31,6 +31,7 @@ from ..clinical_read import (
 from ..doctor_case_scope import DepartmentCaseScope, DoctorCaseScope, is_department_case_scope
 from ..luxian_0609.basic_timeliness_facts import parse_authoritative_datetime as parse_time
 from ..ward_round_overview import build_overview_case_key
+from .access import build_case_authorizer
 from .state_store import (
     get_global_watermark,
     hospital_today,
@@ -41,9 +42,14 @@ from .state_store import (
 logger = logging.getLogger(__name__)
 
 MAX_ROSTER_CAP = 200
+_FILTER_SCAN_SAFETY_CAP = 5000
 LATE_SYNC_THRESHOLD_HOURS = 2.0
 _TRI_KEY_CHUNK_SIZE = 100
 _SHANGHAI_TZ = timezone(timedelta(hours=8))
+_DIAG_NO_RE = re.compile(r"^第?\s*(\d+)\s*$")
+_MAIN_DIAG_TRUTHY_FLAGS = frozenset({"1", "y", "yes", "true", "t", "是", "主", "主要", "主诊断", "main", "primary"})
+_SECONDARY_DIAG_TOKENS = ("次要", "其他", "其它", "伴随", "并发症", "辅助", "secondary", "other")
+UNCONFIRMED_MAIN_DIAGNOSIS_LABEL = "主诊断待核实"
 
 _INACTIVE_STATUSES = (
     "已撤销",
@@ -123,7 +129,33 @@ def _as_naive_hospital(dt: datetime | None) -> datetime:
 def _active_clinical_engine(explicit_engine: Any = None) -> Any:
     if explicit_engine is not None:
         return explicit_engine
-    return clinical_connection.get_engine() or app_engine
+    selection = clinical_connection.current_selection()
+    selection_id = (
+        str(selection.get("id") or "").strip().lower()
+        if isinstance(selection, Mapping)
+        else ""
+    )
+    if selection_id == "independent_cdm":
+        try:
+            return clinical_connection.get_engine()
+        except Exception as exc:
+            logger.warning(
+                "ward_assistant_independent_cdm_engine_unavailable err=%s",
+                type(exc).__name__,
+            )
+            return None
+    if selection_id == "legacy_pg":
+        return app_engine
+    if clinical_connection.configured():
+        try:
+            return clinical_connection.get_engine()
+        except Exception as exc:
+            logger.warning(
+                "ward_assistant_configured_cdm_engine_unavailable err=%s",
+                type(exc).__name__,
+            )
+            return None
+    return app_engine
 
 
 def _probe_readable_columns(
@@ -289,7 +321,8 @@ def query_authorized_inpatients(
     engine: Any,
     case_scope: DepartmentCaseScope | DoctorCaseScope | None,
     institute_id: str | None = None,
-    max_cap: int = MAX_ROSTER_CAP,
+    max_cap: int | None = MAX_ROSTER_CAP,
+    restrict_case_refs: Sequence[tuple[str, str, str]] | None = None,
 ) -> tuple[list[dict[str, Any]], int, bool, TableQueryStatus]:
     """从临床数据源按授权范围 SQL 下推查询在院患者全量，左连 admission_record.bed_no。
 
@@ -300,6 +333,29 @@ def query_authorized_inpatients(
     if engine is None:
         return [], 0, False, "error"
 
+    restricted_tris: list[tuple[str, str, str]] | None = None
+    if restrict_case_refs is not None:
+        seen_r: set[tuple[str, str, str]] = set()
+        restricted_tris = []
+        allowed_doc_refs = (
+            set(case_scope.case_refs)
+            if isinstance(case_scope, DoctorCaseScope)
+            else None
+        )
+        for iid_r, pid_r, vid_r in restrict_case_refs:
+            tri = (str(iid_r or "").strip(), str(pid_r or "").strip(), str(vid_r or "").strip())
+            if not all(tri) or tri in seen_r:
+                continue
+            if allowed_doc_refs is not None and tri not in allowed_doc_refs:
+                continue
+            if institute_id and str(institute_id).strip() and tri[0] != str(institute_id).strip():
+                continue
+            seen_r.add(tri)
+            restricted_tris.append(tri)
+        if not restricted_tris:
+            return [], 0, False, "ok"
+
+    effective_cap = max_cap if (max_cap is not None and max_cap > 0) else _FILTER_SCAN_SAFETY_CAP
     is_pg = getattr(getattr(engine, "dialect", None), "name", "") == "postgresql"
     schema = clinical_read_schema()
 
@@ -350,8 +406,9 @@ def query_authorized_inpatients(
             if not reg_cols or not {"institute_id", "patient_id", "visit_id"}.issubset(reg_cols):
                 # 兼容仅部分表存在的场景（如 R3 反例）：若 DoctorCaseScope 有显式三坐标，保留空骨架并标记 missing
                 if isinstance(case_scope, DoctorCaseScope) and case_scope.case_refs:
-                    total = len(case_scope.case_refs)
-                    capped = case_scope.case_refs[:max_cap]
+                    source_refs = restricted_tris if restricted_tris is not None else list(case_scope.case_refs)
+                    total = len(source_refs)
+                    capped = source_refs[:effective_cap]
                     stubs = [
                         {
                             "institute_id": iid,
@@ -369,7 +426,7 @@ def query_authorized_inpatients(
                         }
                         for iid, pid, vid in capped
                     ]
-                    return stubs, total, total > max_cap, "missing"
+                    return stubs, total, total > effective_cap, "missing"
                 return [], 0, False, "missing"
 
             adm_cols = _probe_readable_columns(
@@ -429,10 +486,10 @@ def query_authorized_inpatients(
             if isinstance(case_scope, DoctorCaseScope):
                 where_clauses.append("r.institute_id = :scope_inst")
                 params["scope_inst"] = case_scope.institute_id
-                # 分块支持任意长度的医生名下三坐标
+                target_refs = restricted_tris if restricted_tris is not None else list(case_scope.case_refs)
                 ref_chunks = [
-                    case_scope.case_refs[i : i + _TRI_KEY_CHUNK_SIZE]
-                    for i in range(0, len(case_scope.case_refs), _TRI_KEY_CHUNK_SIZE)
+                    target_refs[i : i + _TRI_KEY_CHUNK_SIZE]
+                    for i in range(0, len(target_refs), _TRI_KEY_CHUNK_SIZE)
                 ]
             elif is_department_case_scope(case_scope) and case_scope is not None:
                 where_clauses.append("r.institute_id = :scope_inst")
@@ -454,12 +511,26 @@ def query_authorized_inpatients(
                 )
                 where_clauses.append(f"{_sql_normalize_dept_expr(dept_coalesce)} = :scope_dept")
                 params["scope_dept"] = case_scope.normalized_department()
-                ref_chunks = None
+                ref_chunks = (
+                    [
+                        restricted_tris[i : i + _TRI_KEY_CHUNK_SIZE]
+                        for i in range(0, len(restricted_tris), _TRI_KEY_CHUNK_SIZE)
+                    ]
+                    if restricted_tris is not None
+                    else None
+                )
             else:
                 if institute_id and str(institute_id).strip():
                     where_clauses.append("r.institute_id = :scope_inst")
                     params["scope_inst"] = str(institute_id).strip()
-                ref_chunks = None
+                ref_chunks = (
+                    [
+                        restricted_tris[i : i + _TRI_KEY_CHUNK_SIZE]
+                        for i in range(0, len(restricted_tris), _TRI_KEY_CHUNK_SIZE)
+                    ]
+                    if restricted_tris is not None
+                    else None
+                )
 
             reg_select_parts = [f"r.{c} AS reg_{c}" for c in reg_cols]
             select_sql = ", ".join(reg_select_parts + adm_select_parts)
@@ -472,7 +543,6 @@ def query_authorized_inpatients(
             order_sql = f"ORDER BY {admit_order_col} DESC, r.patient_id ASC, r.visit_id ASC"
 
             if ref_chunks is not None:
-                # DoctorCaseScope：按分块下推三坐标 IN，避免超长单条 SQL 参数
                 collected: list[dict[str, Any]] = []
                 seen_tris: set[tuple[str, str, str]] = set()
                 for chunk in ref_chunks:
@@ -493,7 +563,7 @@ def query_authorized_inpatients(
                             seen_tris.add(tri)
                             collected.append(m)
                 total_authorized = len(collected)
-                rows_raw = collected[:max_cap]
+                rows_raw = collected[:effective_cap]
             else:
                 where_sql = f" WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
                 count_stmt = sql_text(
@@ -508,7 +578,7 @@ def query_authorized_inpatients(
                 )
                 rows_raw = [
                     dict(row._mapping)
-                    for row in conn.execute(data_stmt, {**params, "max_cap": max_cap})
+                    for row in conn.execute(data_stmt, {**params, "max_cap": effective_cap})
                 ]
 
             patients: list[dict[str, Any]] = []
@@ -559,7 +629,7 @@ def query_authorized_inpatients(
                         "_admission_dt": admit_dt,
                     }
                 )
-            return patients, total_authorized, total_authorized > max_cap, "ok"
+            return patients, total_authorized, total_authorized > effective_cap, "ok"
     except Exception as exc:
         if is_pg_privilege_or_missing_error(exc):
             return [], 0, False, "missing"
@@ -568,6 +638,82 @@ def query_authorized_inpatients(
             type(exc).__name__,
         )
         return [], 0, False, "error"
+
+
+def _inspect_roster_coverage(
+    *,
+    engine: Any,
+    institute_id: str | None,
+    inpat_status: TableQueryStatus,
+    total_authorized: int,
+) -> tuple[str, str]:
+    """区分真实 0 在院与现场登记表无覆盖（inpat_registration 可读但 0 行、admission_record 有数据）。"""
+    if inpat_status in {"missing", "error"}:
+        return (
+            "registration_unavailable",
+            "住院登记表（inpat_registration）当前不可用，无法确认在院患者名单。",
+        )
+    if total_authorized > 0 or engine is None:
+        return "ok", ""
+    is_pg = getattr(getattr(engine, "dialect", None), "name", "") == "postgresql"
+    schema = clinical_read_schema()
+    inst = str(institute_id or "").strip()
+    try:
+        with engine.connect() as conn:
+            reg_cols = _probe_readable_columns(
+                conn,
+                is_pg=is_pg,
+                schema=schema,
+                table_name="inpat_registration",
+                candidate_columns=("institute_id", "patient_id", "visit_id"),
+            )
+            if not reg_cols:
+                return (
+                    "registration_unavailable",
+                    "住院登记表（inpat_registration）当前不可用，无法确认在院患者名单。",
+                )
+            reg_table = _table_sql("inpat_registration", is_pg=is_pg)
+            reg_params: dict[str, Any] = {}
+            reg_where = ""
+            if inst and "institute_id" in reg_cols:
+                reg_where = " WHERE institute_id = :inst"
+                reg_params["inst"] = inst
+            reg_total = int(
+                conn.execute(sql_text(f"SELECT COUNT(*) FROM {reg_table}{reg_where}"), reg_params).scalar()
+                or 0
+            )
+            if reg_total > 0:
+                return "ok", ""
+
+            adm_cols = _probe_readable_columns(
+                conn,
+                is_pg=is_pg,
+                schema=schema,
+                table_name="admission_record",
+                candidate_columns=("institute_id", "patient_id", "visit_id", *_STATUS_COLUMNS),
+            )
+            if not adm_cols:
+                return "ok", ""
+            adm_table = _table_sql("admission_record", is_pg=is_pg)
+            adm_clauses = _inactive_filter_clauses(adm_cols)
+            adm_params: dict[str, Any] = {}
+            if inst and "institute_id" in adm_cols:
+                adm_clauses.append("institute_id = :inst")
+                adm_params["inst"] = inst
+            adm_where = f" WHERE {' AND '.join(adm_clauses)}" if adm_clauses else ""
+            has_adm_row = conn.execute(
+                sql_text(f"SELECT 1 FROM {adm_table}{adm_where} LIMIT 1"),
+                adm_params,
+            ).first()
+            if has_adm_row is not None:
+                return (
+                    "registration_empty_with_admissions",
+                    "住院登记表（inpat_registration）当前可读但为 0 行，而入院记录表存在病例数据；"
+                    "当前临床源缺少权威在院登记覆盖，不可将其视为已确认 0 名在院患者，也不以缺少出院时间推断在院。",
+                )
+    except Exception:
+        return "ok", ""
+    return "ok", ""
 
 
 # ==================== 2. SQL 侧 GROUP BY 下推聚合 7 表 ====================
@@ -663,6 +809,34 @@ def _aggregate_windowed_table_sql(
             else:
                 late_expr = "0"
 
+            # 修订检测（状态含修订词，或 last_modified_datetime 晚于 submit_datetime > 5 分钟）
+            rev_conds: list[str] = []
+            for col in _STATUS_COLUMNS:
+                if col in avail:
+                    for tok in _REVISED_STATUS_TOKENS:
+                        rev_conds.append(f"COALESCE(CAST({col} AS TEXT), '') LIKE '%{tok}%'")
+            if "last_modified_datetime" in avail and "submit_datetime" in avail:
+                mod_e = _time_col_expr("last_modified_datetime", is_pg=is_pg, tz_cols=tz_cols)
+                sub_e = _time_col_expr("submit_datetime", is_pg=is_pg, tz_cols=tz_cols)
+                if is_pg:
+                    rev_conds.append(
+                        f"({mod_e} IS NOT NULL AND {sub_e} IS NOT NULL AND EXTRACT(EPOCH FROM (({mod_e}) - ({sub_e}))) > 300)"
+                    )
+                else:
+                    rev_conds.append(
+                        f"({mod_e} IS NOT NULL AND {sub_e} IS NOT NULL AND (julianday({mod_e}) - julianday({sub_e})) * 86400.0 > 300)"
+                    )
+            revised_expr = (
+                f"SUM(CASE WHEN ({' OR '.join(rev_conds)}) THEN 1 ELSE 0 END)"
+                if rev_conds
+                else "0"
+            )
+
+            max_time_selects = [
+                f"MAX({_time_col_expr(col, is_pg=is_pg, tz_cols=tz_cols)}) AS max_t_{idx}"
+                for idx, col in enumerate(effective_cols)
+            ]
+
             table_sql = _table_sql(table_name, is_pg=is_pg)
             base_where = _inactive_filter_clauses(avail)
             base_where.append(
@@ -691,7 +865,9 @@ def _aggregate_windowed_table_sql(
                     f"{count_expr} AS item_count, "
                     f"MAX({clinical_expr}) AS latest_clinical_time, "
                     f"MAX({effective_expr}) AS latest_sync_time, "
-                    f"{late_expr} AS late_sync_count "
+                    f"{', '.join(max_time_selects)}, "
+                    f"{late_expr} AS late_sync_count, "
+                    f"{revised_expr} AS revised_count "
                     f"FROM {table_sql} "
                     f"WHERE {where_sql} "
                     f"GROUP BY institute_id, patient_id, visit_id"
@@ -707,11 +883,25 @@ def _aggregate_windowed_table_sql(
                         str(m["patient_id"] or "").strip(),
                         str(m["visit_id"] or "").strip(),
                     )
+                    visible_candidates = [
+                        dt
+                        for idx in range(len(effective_cols))
+                        if (dt := parse_time(m[f"max_t_{idx}"])) is not None
+                    ]
+                    latest_clinical = parse_time(m["latest_clinical_time"])
+                    latest_sync = parse_time(m["latest_sync_time"])
+                    if latest_clinical is not None:
+                        visible_candidates.append(latest_clinical)
+                    if latest_sync is not None:
+                        visible_candidates.append(latest_sync)
+                    latest_visible = max(visible_candidates) if visible_candidates else None
                     merged[tri] = {
                         "count": int(m["item_count"] or 0),
-                        "latest_clinical_time": parse_time(m["latest_clinical_time"]),
-                        "latest_sync_time": parse_time(m["latest_sync_time"]),
+                        "latest_clinical_time": latest_clinical,
+                        "latest_sync_time": latest_sync,
+                        "latest_visible_time": latest_visible,
                         "late_sync_count": int(m["late_sync_count"] or 0),
+                        "revised_count": int(m["revised_count"] or 0),
                     }
             return merged, "ok"
     except Exception as exc:
@@ -879,13 +1069,120 @@ def _aggregate_admission_times_sql(
         return {}, "error"
 
 
+def _parse_diag_no(raw: Any) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw >= 0 else None
+    text_val = str(raw).strip()
+    if not text_val:
+        return None
+    m = _DIAG_NO_RE.match(text_val)
+    if not m:
+        return None
+    return int(m.group(1))
+
+
+def _select_main_diagnosis(rows: Sequence[Mapping[str, Any]]) -> tuple[str, bool]:
+    """按正式诊断类别/标记与序号合同选择主诊断；无法可靠区分时不按字母序猜测，标待核实。"""
+    if not rows:
+        return "", True
+
+    # 按诊断名去重聚合其最优优先级，避免同一诊断多条记录造成伪冲突
+    best_by_name: dict[str, tuple[int, int | None, bool, bool]] = {}
+    for row in rows:
+        name = str(row.get("diagnosis_name") or "").strip()
+        if not name:
+            continue
+        dtype = str(row.get("diagnosis_type") or row.get("diagnosis_category") or "").strip()
+        dtype_l = dtype.lower()
+        flag_raw = str(row.get("main_diag_flag") or "").strip().lower()
+        no_raw = (
+            row.get("diagnosis_no")
+            if row.get("diagnosis_no") is not None
+            else row.get("diagnosis_seq")
+        )
+        diag_no = _parse_diag_no(no_raw)
+
+        is_secondary = any(tok in dtype_l for tok in _SECONDARY_DIAG_TOKENS)
+        has_primary_word = (
+            "主要" in dtype_l
+            or "主诊断" in dtype_l
+            or dtype_l in {"主", "main", "primary"}
+        )
+        has_primary_flag = flag_raw in _MAIN_DIAG_TRUTHY_FLAGS
+
+        if not is_secondary and has_primary_word and "出院" in dtype_l:
+            type_rank = 0
+        elif not is_secondary and has_primary_word and "入院" not in dtype_l:
+            type_rank = 1
+        elif not is_secondary and has_primary_word and "入院" in dtype_l:
+            type_rank = 2
+        elif not is_secondary and has_primary_flag:
+            type_rank = 3
+        elif not is_secondary:
+            type_rank = 10
+        else:
+            type_rank = 20
+
+        has_distinguishing_signal = bool(type_rank <= 3 or diag_no is not None)
+        cand = (type_rank, diag_no, is_secondary, has_distinguishing_signal)
+        prev = best_by_name.get(name)
+        if prev is None:
+            best_by_name[name] = cand
+        else:
+            prev_key = (prev[0], prev[1] if prev[1] is not None else 10**9)
+            cand_key = (cand[0], cand[1] if cand[1] is not None else 10**9)
+            if cand_key < prev_key:
+                best_by_name[name] = cand
+
+    if not best_by_name:
+        return "", True
+
+    candidates = [
+        (name, info[0], info[1], info[2], info[3])
+        for name, info in best_by_name.items()
+    ]
+
+    # 1. 优先明确主诊断类别 / main_diag_flag（出院主要 > 主要诊断 > 入院主要 > 主诊断标志）
+    primaries = [c for c in candidates if c[1] <= 3]
+    if primaries:
+        best_rank = min(c[1] for c in primaries)
+        tier = [c for c in primaries if c[1] == best_rank]
+        if len(tier) == 1:
+            return tier[0][0], False
+        if all(c[2] is not None for c in tier):
+            min_no = min(int(c[2]) for c in tier if c[2] is not None)
+            winners = [c for c in tier if c[2] == min_no]
+            if len(winners) == 1:
+                return winners[0][0], False
+        return UNCONFIRMED_MAIN_DIAGNOSIS_LABEL, True
+
+    # 2. 无明确主诊断类别/标记时，仅在非次要诊断集合中按 diagnosis_no 数值升序择优
+    non_sec = [c for c in candidates if not c[3]]
+    if not non_sec:
+        return UNCONFIRMED_MAIN_DIAGNOSIS_LABEL, True
+
+    if all(c[2] is not None for c in non_sec):
+        min_no = min(int(c[2]) for c in non_sec if c[2] is not None)
+        winners = [c for c in non_sec if c[2] == min_no]
+        if len(winners) == 1:
+            return winners[0][0], False
+        return UNCONFIRMED_MAIN_DIAGNOSIS_LABEL, True
+
+    # 3. 缺少可区分主次的类别/序号或存在并列/缺失冲突：绝不按文字字母序猜测
+    return UNCONFIRMED_MAIN_DIAGNOSIS_LABEL, True
+
+
 def _aggregate_main_diagnosis_sql(
     engine: Any,
     *,
     schema: str | None,
     cases: Sequence[tuple[str, str, str]],
-) -> dict[tuple[str, str, str], str]:
-    """可选补充每个患者的主诊断文本（SQL GROUP BY，表缺失或无权时优雅返回空字典）。"""
+) -> dict[tuple[str, str, str], tuple[str, bool]]:
+    """按诊断类别与序号合同选择主诊断（废弃 MIN(diagnosis_name) 字母序误选）。"""
     if not cases or engine is None:
         return {}
     is_pg = getattr(getattr(engine, "dialect", None), "name", "") == "postgresql"
@@ -902,33 +1199,43 @@ def _aggregate_main_diagnosis_sql(
                     "visit_id",
                     "diagnosis_name",
                     "diagnosis_type",
+                    "diagnosis_category",
+                    "main_diag_flag",
                     "diagnosis_no",
+                    "diagnosis_seq",
+                    *_STATUS_COLUMNS,
                 ),
             )
             if not avail or not {"institute_id", "patient_id", "visit_id", "diagnosis_name"}.issubset(avail):
                 return {}
             table_sql = _table_sql("diagnosis", is_pg=is_pg)
-            merged: dict[tuple[str, str, str], str] = {}
+            base_where = [
+                "diagnosis_name IS NOT NULL",
+                "TRIM(CAST(diagnosis_name AS TEXT)) <> ''",
+                *_inactive_filter_clauses(avail),
+            ]
+            grouped_rows: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+            select_cols = ", ".join(avail)
             for i in range(0, len(cases), _TRI_KEY_CHUNK_SIZE):
                 chunk = cases[i : i + _TRI_KEY_CHUNK_SIZE]
                 tri_sql, tri_params = _build_tri_key_where(chunk)
+                where_sql = " AND ".join([tri_sql, *base_where])
                 stmt = sql_text(
-                    f"SELECT institute_id, patient_id, visit_id, "
-                    f"MIN(NULLIF(TRIM(CAST(diagnosis_name AS TEXT)), '')) AS main_diag "
-                    f"FROM {table_sql} "
-                    f"WHERE {tri_sql} AND diagnosis_name IS NOT NULL AND TRIM(CAST(diagnosis_name AS TEXT)) <> '' "
-                    f"GROUP BY institute_id, patient_id, visit_id"
+                    f"SELECT {select_cols} FROM {table_sql} WHERE {where_sql}"
                 )
                 for row in conn.execute(stmt, tri_params):
-                    m = row._mapping
+                    m = dict(row._mapping)
                     tri = (
-                        str(m["institute_id"] or "").strip(),
-                        str(m["patient_id"] or "").strip(),
-                        str(m["visit_id"] or "").strip(),
+                        str(m.get("institute_id") or "").strip(),
+                        str(m.get("patient_id") or "").strip(),
+                        str(m.get("visit_id") or "").strip(),
                     )
-                    if m["main_diag"]:
-                        merged[tri] = str(m["main_diag"]).strip()
-            return merged
+                    if all(tri):
+                        grouped_rows.setdefault(tri, []).append(m)
+            return {
+                tri: _select_main_diagnosis(rows)
+                for tri, rows in grouped_rows.items()
+            }
     except Exception:
         return {}
 
@@ -942,11 +1249,13 @@ def collect_ward_roster_signals_sql(
     lookback_hours: int = 24,
     preloaded_admissions: Mapping[tuple[str, str, str], datetime] | None = None,
     preloaded_inpat_status: TableQueryStatus | None = None,
+    max_cap: int | None = MAX_ROSTER_CAP,
 ) -> RosterSignalResult:
-    """对授权三坐标集合（上限 200）执行全量 SQL GROUP BY 聚合，严格遵循 R3 三态降级。"""
+    """对授权三坐标集合执行全量 SQL GROUP BY 聚合，严格遵循 R3 三态降级。"""
     clean_cases: list[tuple[str, str, str]] = []
     seen: set[tuple[str, str, str]] = set()
-    for iid, pid, vid in cases[:MAX_ROSTER_CAP]:
+    sliced_cases = cases[:max_cap] if (max_cap is not None and max_cap > 0) else cases
+    for iid, pid, vid in sliced_cases:
         tri = (str(iid or "").strip(), str(pid or "").strip(), str(vid or "").strip())
         if all(tri) and tri not in seen:
             seen.add(tri)
@@ -1159,6 +1468,11 @@ def collect_ward_roster_signals_sql(
             for rec in (*rpt_parts, con_rec, crit_rec)
             if rec is not None
         )
+        revised_total = sum(
+            int(rec.get("revised_count") or 0)
+            for rec in (*rpt_parts, con_rec, crit_rec)
+            if rec is not None
+        )
 
         clinical_times = [
             rec["latest_clinical_time"]
@@ -1168,6 +1482,15 @@ def collect_ward_roster_signals_sql(
         if op_dt is not None:
             clinical_times.append(op_dt)
         latest_clinical = max(clinical_times) if clinical_times else None
+
+        visible_times = [
+            rec["latest_visible_time"]
+            for rec in (*rpt_parts, con_rec, crit_rec)
+            if rec is not None and rec.get("latest_visible_time") is not None
+        ]
+        if op_dt is not None:
+            visible_times.append(op_dt)
+        latest_visible = max(visible_times) if visible_times else latest_clinical
 
         report_times = [
             rec["latest_clinical_time"]
@@ -1184,8 +1507,11 @@ def collect_ward_roster_signals_sql(
             "new_critical_count": int(crit_rec["count"]) if (critical_ok and crit_rec) else (0 if critical_ok else None),
             "late_sync_count": late_sync_total,
             "is_late_sync": late_sync_total > 0,
+            "revised_count": revised_total,
+            "has_revised": revised_total > 0,
             "latest_report_time": latest_report_time.isoformat(timespec="seconds") if latest_report_time else None,
             "latest_data_time": latest_clinical.isoformat(timespec="seconds") if latest_clinical else None,
+            "latest_visible_time": latest_visible.isoformat(timespec="seconds") if latest_visible else None,
         }
 
     return RosterSignalResult(
@@ -1249,6 +1575,202 @@ def _compute_importance_score(item: Mapping[str, Any]) -> int:
     return score
 
 
+def _assemble_roster_entries(
+    *,
+    raw_patients: Sequence[Mapping[str, Any]],
+    sig_result: RosterSignalResult,
+    diag_map: Mapping[tuple[str, str, str], tuple[str, bool]],
+    states_map: Mapping[tuple[str, str, str], Mapping[str, Any]],
+    open_todos_by_case: Mapping[tuple[str, str, str], int],
+    overdue_todos_by_case: Mapping[tuple[str, str, str], int],
+    global_watermark: datetime | None,
+) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    for p in raw_patients:
+        tri = (p["institute_id"], p["patient_id"], p["visit_id"])
+        ckey = build_overview_case_key(*tri)
+        sig = sig_result.signals.get(ckey, {})
+        st = states_map.get(tri, {})
+        new_rpt = sig.get("new_report_count")
+        new_con = sig.get("new_consultation_count")
+        new_crit = sig.get("new_critical_count")
+        has_new = bool(
+            (new_rpt is not None and new_rpt > 0)
+            or (new_con is not None and new_con > 0)
+            or (new_crit is not None and new_crit > 0)
+        )
+        case_viewed_raw = st.get("last_viewed_at")
+        latest_data_raw = sig.get("latest_data_time")
+        latest_visible_raw = sig.get("latest_visible_time")
+        viewed_candidates = [
+            _as_naive_hospital(dt)
+            for dt in (parse_time(case_viewed_raw), global_watermark)
+            if dt is not None
+        ]
+        effective_viewed_naive = max(viewed_candidates) if viewed_candidates else None
+        visible_dt = parse_time(latest_visible_raw) or parse_time(latest_data_raw)
+
+        has_unread = has_new
+        if has_new and effective_viewed_naive is not None:
+            if visible_dt is None or _as_naive_hospital(visible_dt) <= effective_viewed_naive:
+                has_unread = False
+
+        diag_pair = diag_map.get(tri)
+        if diag_pair is not None:
+            main_diag_text, main_diag_unconfirmed = diag_pair
+        else:
+            main_diag_text, main_diag_unconfirmed = "", True
+
+        entry: dict[str, Any] = {
+            "case_key": ckey,
+            "institute_id": p["institute_id"],
+            "patient_id": p["patient_id"],
+            "visit_id": p["visit_id"],
+            "name": p["name"],
+            "sex": p["sex"],
+            "age": p["age"],
+            "inpat_no": p["inpat_no"],
+            "mr_no": p["mr_no"],
+            "department": p["department"],
+            "bed_no": p["bed_no"],
+            "attending_doctor": p["attending_doctor"],
+            "admission_datetime": p["admission_datetime"],
+            "main_diagnosis": main_diag_text,
+            "main_diagnosis_unconfirmed": main_diag_unconfirmed,
+            "admission_days": sig.get("admission_days"),
+            "post_op_days": sig.get("post_op_days"),
+            "new_report_count": new_rpt,
+            "new_consultation_count": new_con,
+            "new_critical_count": new_crit,
+            "late_sync_count": int(sig.get("late_sync_count") or 0),
+            "is_late_sync": bool(sig.get("is_late_sync")),
+            "revised_count": int(sig.get("revised_count") or 0),
+            "has_revised": bool(sig.get("has_revised")),
+            "latest_report_time": sig.get("latest_report_time"),
+            "latest_data_time": latest_data_raw,
+            "latest_visible_time": latest_visible_raw,
+            "has_new_dynamics": has_new,
+            "has_unread": has_unread,
+            "is_starred": bool(st.get("is_starred", False)),
+            "is_priority": bool(st.get("is_priority", False)),
+            "personal_memo": str(st.get("personal_memo", "")),
+            "shift_handover_note": str(st.get("shift_handover_note", "")),
+            "shift_included": bool(st.get("shift_included", False)),
+            "shift_sort_order": int(st.get("shift_sort_order", 1000)),
+            "last_viewed_at": st.get("last_viewed_at"),
+            "open_todo_count": open_todos_by_case.get(tri, 0),
+            "overdue_todo_count": overdue_todos_by_case.get(tri, 0),
+        }
+        entry["importance_score"] = _compute_importance_score(entry)
+        entries.append(entry)
+    return entries
+
+
+def collect_ward_patients_by_refs(
+    *,
+    engine: Any = None,
+    actor: Mapping[str, Any],
+    case_scope: DepartmentCaseScope | DoctorCaseScope | None,
+    clinical_source_id: str,
+    case_refs: Sequence[tuple[str, str, str]],
+    window: str = "24h",
+    custom_since: str | None = None,
+    now: datetime | None = None,
+    states_map: Mapping[tuple[str, str, str], Mapping[str, Any]] | None = None,
+    todos_payload: Mapping[str, Any] | None = None,
+    session: Any = None,
+) -> list[dict[str, Any]]:
+    """按显式三坐标集合从授权临床库补查完整在院患者条目（用于交班清单补齐落在 200 名之后的已选患者）。"""
+    if not case_refs:
+        return []
+    active_engine = _active_clinical_engine(engine)
+    now_dt = _as_naive_hospital(now)
+    actor_id = str(actor["actor_id"])
+    actor_inst = str(actor.get("institute_id") or "")
+    scope_inst = actor_inst if not actor.get("is_global_institute") else None
+
+    watermark = get_global_watermark(
+        actor_id=actor_id,
+        institute_id=actor_inst,
+        clinical_source_id=clinical_source_id,
+        session=session,
+    )
+    window_start, _resolved_window, _window_fallback = resolve_window_start(
+        window=window,
+        custom_since=custom_since,
+        now_dt=now_dt,
+        global_watermark=watermark,
+    )
+    raw_patients, _total, _trunc, inpat_status = query_authorized_inpatients(
+        engine=active_engine,
+        case_scope=case_scope,
+        institute_id=scope_inst,
+        max_cap=None,
+        restrict_case_refs=case_refs,
+    )
+    if not raw_patients:
+        return []
+
+    cases = [(p["institute_id"], p["patient_id"], p["visit_id"]) for p in raw_patients]
+    preloaded_admissions = {
+        (p["institute_id"], p["patient_id"], p["visit_id"]): p["_admission_dt"]
+        for p in raw_patients
+        if p.get("_admission_dt") is not None
+    }
+    sig_result = collect_ward_roster_signals_sql(
+        engine=active_engine,
+        cases=cases,
+        window_start=window_start,
+        now=now_dt,
+        preloaded_admissions=preloaded_admissions if inpat_status == "ok" else None,
+        preloaded_inpat_status=inpat_status,
+        max_cap=None,
+    )
+    diag_map = _aggregate_main_diagnosis_sql(
+        active_engine, schema=clinical_read_schema(), cases=cases
+    )
+    resolved_states = (
+        dict(states_map)
+        if states_map is not None
+        else load_patient_states_map(
+            actor_id=actor_id,
+            institute_id=scope_inst,
+            clinical_source_id=clinical_source_id,
+            session=session,
+        )
+    )
+    if todos_payload is None:
+        case_authorizer = build_case_authorizer(
+            case_scope=case_scope, actor=actor, engine=active_engine
+        )
+        todos_payload = list_todos(
+            actor_id=actor_id,
+            institute_id=scope_inst,
+            clinical_source_id=clinical_source_id,
+            today=now_dt.date(),
+            case_authorizer=case_authorizer,
+            session=session,
+        )
+    open_todos_by_case: dict[tuple[str, str, str], int] = {}
+    overdue_todos_by_case: dict[tuple[str, str, str], int] = {}
+    for todo in todos_payload.get("items", []):
+        if todo.get("status") in {"open", "deferred"}:
+            tri = (todo["institute_id"], todo["patient_id"], todo["visit_id"])
+            open_todos_by_case[tri] = open_todos_by_case.get(tri, 0) + 1
+            if todo.get("is_overdue"):
+                overdue_todos_by_case[tri] = overdue_todos_by_case.get(tri, 0) + 1
+
+    return _assemble_roster_entries(
+        raw_patients=raw_patients,
+        sig_result=sig_result,
+        diag_map=diag_map,
+        states_map=resolved_states,
+        open_todos_by_case=open_todos_by_case,
+        overdue_todos_by_case=overdue_todos_by_case,
+        global_watermark=watermark,
+    )
+
+
 def collect_ward_roster(
     *,
     engine: Any = None,
@@ -1268,6 +1790,7 @@ def collect_ward_roster(
     now_dt = _as_naive_hospital(now)
     actor_id = str(actor["actor_id"])
     actor_inst = str(actor.get("institute_id") or "")
+    scope_inst = actor_inst if not actor.get("is_global_institute") else None
 
     watermark = get_global_watermark(
         actor_id=actor_id,
@@ -1282,11 +1805,78 @@ def collect_ward_roster(
         global_watermark=watermark,
     )
 
-    raw_patients, total_authorized, truncated, inpat_status = query_authorized_inpatients(
+    states_map = load_patient_states_map(
+        actor_id=actor_id,
+        institute_id=scope_inst,
+        clinical_source_id=clinical_source_id,
+        session=session,
+    )
+    case_authorizer = build_case_authorizer(
+        case_scope=case_scope, actor=actor, engine=active_engine
+    )
+    todos_payload = list_todos(
+        actor_id=actor_id,
+        institute_id=scope_inst,
+        clinical_source_id=clinical_source_id,
+        today=now_dt.date(),
+        case_authorizer=case_authorizer,
+        session=session,
+    )
+
+    fmode = str(filter_mode or "all").strip().lower()
+    keyword = str(q or "").strip().lower()
+
+    # 先在授权范围内按筛选条件筛查，再执行 200 上限截断，避免符合筛选的患者因落于第 201 名之外而丢失
+    restrict_refs: list[tuple[str, str, str]] | None = None
+    if fmode == "starred":
+        restrict_refs = [tri for tri, st in states_map.items() if st.get("is_starred")]
+    elif fmode == "shift_included":
+        restrict_refs = [
+            tri
+            for tri, st in states_map.items()
+            if st.get("shift_included") or st.get("is_starred")
+        ]
+
+    needs_full_scan = bool(
+        keyword or fmode in {"has_dynamics", "new", "dynamic", "post_op", "critical"}
+    )
+    if restrict_refs is not None:
+        raw_patients, _matched_total, _matched_trunc, inpat_status = query_authorized_inpatients(
+            engine=active_engine,
+            case_scope=case_scope,
+            institute_id=scope_inst,
+            max_cap=None,
+            restrict_case_refs=restrict_refs,
+        )
+        # 仍获取完整授权在院总数，保持 total_authorized 口径准确
+        _all_probe, total_authorized, _all_trunc, probe_status = query_authorized_inpatients(
+            engine=active_engine,
+            case_scope=case_scope,
+            institute_id=scope_inst,
+            max_cap=1,
+        )
+        if probe_status in {"missing", "error"}:
+            inpat_status = probe_status
+    elif needs_full_scan:
+        raw_patients, total_authorized, _scan_trunc, inpat_status = query_authorized_inpatients(
+            engine=active_engine,
+            case_scope=case_scope,
+            institute_id=scope_inst,
+            max_cap=None,
+        )
+    else:
+        raw_patients, total_authorized, _base_trunc, inpat_status = query_authorized_inpatients(
+            engine=active_engine,
+            case_scope=case_scope,
+            institute_id=scope_inst,
+            max_cap=MAX_ROSTER_CAP,
+        )
+
+    roster_coverage_status, roster_coverage_notice = _inspect_roster_coverage(
         engine=active_engine,
-        case_scope=case_scope,
-        institute_id=actor_inst if not actor.get("is_global_institute") else None,
-        max_cap=MAX_ROSTER_CAP,
+        institute_id=scope_inst,
+        inpat_status=inpat_status,
+        total_authorized=total_authorized,
     )
 
     cases = [(p["institute_id"], p["patient_id"], p["visit_id"]) for p in raw_patients]
@@ -1303,24 +1893,28 @@ def collect_ward_roster(
         now=now_dt,
         preloaded_admissions=preloaded_admissions if inpat_status == "ok" else None,
         preloaded_inpat_status=inpat_status,
+        max_cap=None,
     )
+    if roster_coverage_status == "registration_empty_with_admissions":
+        sig_result = RosterSignalResult(
+            signals={},
+            signal_status="unavailable",
+            unavailable_sources=("住院登记（无在院覆盖）",),
+            failed_sources=(),
+            metric_availability={
+                "admission": False,
+                "post_op": False,
+                "new_report": False,
+                "new_consultation": False,
+                "new_critical": False,
+            },
+            table_status={**sig_result.table_status, "inpat_registration": "missing"},
+        )
+
     diag_map = _aggregate_main_diagnosis_sql(
         active_engine, schema=clinical_read_schema(), cases=cases
     )
 
-    states_map = load_patient_states_map(
-        actor_id=actor_id,
-        institute_id=actor_inst if not actor.get("is_global_institute") else None,
-        clinical_source_id=clinical_source_id,
-        session=session,
-    )
-    todos_payload = list_todos(
-        actor_id=actor_id,
-        institute_id=actor_inst if not actor.get("is_global_institute") else None,
-        clinical_source_id=clinical_source_id,
-        today=now_dt.date(),
-        session=session,
-    )
     open_todos_by_case: dict[tuple[str, str, str], int] = {}
     overdue_todos_by_case: dict[tuple[str, str, str], int] = {}
     for todo in todos_payload["items"]:
@@ -1330,68 +1924,77 @@ def collect_ward_roster(
             if todo["is_overdue"]:
                 overdue_todos_by_case[tri] = overdue_todos_by_case.get(tri, 0) + 1
 
-    all_items: list[dict[str, Any]] = []
-    for p in raw_patients:
-        tri = (p["institute_id"], p["patient_id"], p["visit_id"])
-        ckey = build_overview_case_key(*tri)
-        sig = sig_result.signals.get(ckey, {})
-        st = states_map.get(tri, {})
-        new_rpt = sig.get("new_report_count")
-        new_con = sig.get("new_consultation_count")
-        new_crit = sig.get("new_critical_count")
-        has_new = bool(
-            (new_rpt is not None and new_rpt > 0)
-            or (new_con is not None and new_con > 0)
-            or (new_crit is not None and new_crit > 0)
+    all_items = _assemble_roster_entries(
+        raw_patients=raw_patients,
+        sig_result=sig_result,
+        diag_map=diag_map,
+        states_map=states_map,
+        open_todos_by_case=open_todos_by_case,
+        overdue_todos_by_case=overdue_todos_by_case,
+        global_watermark=watermark,
+    )
+
+    # 筛选与搜索（在 200 上限截断前完成）
+    filtered = list(all_items)
+    if fmode in {"has_dynamics", "new", "dynamic"}:
+        filtered = [x for x in filtered if x["has_new_dynamics"]]
+    elif fmode == "starred":
+        filtered = [x for x in filtered if x["is_starred"]]
+    elif fmode == "post_op":
+        filtered = [x for x in filtered if x["post_op_days"] is not None]
+    elif fmode == "critical":
+        filtered = [x for x in filtered if (x["new_critical_count"] or 0) > 0]
+    elif fmode == "shift_included":
+        filtered = [x for x in filtered if x["shift_included"] or x["is_starred"]]
+
+    if keyword:
+        filtered = [
+            x
+            for x in filtered
+            if any(
+                keyword in str(x.get(field) or "").lower()
+                for field in (
+                    "name",
+                    "bed_no",
+                    "inpat_no",
+                    "mr_no",
+                    "patient_id",
+                    "visit_id",
+                    "department",
+                    "main_diagnosis",
+                    "personal_memo",
+                )
+            )
+        ]
+
+    sort_mode = str(sort or "priority").strip().lower()
+    if sort_mode == "bed":
+        filtered.sort(key=lambda x: (_bed_sort_key(x["bed_no"]), x["patient_id"], x["visit_id"]))
+    elif sort_mode == "visit":
+        filtered.sort(
+            key=lambda x: (
+                x.get("admission_datetime") or "",
+                x["visit_id"],
+                x["patient_id"],
+            ),
+            reverse=True,
         )
-        case_viewed_raw = st.get("last_viewed_at")
-        latest_data_raw = sig.get("latest_data_time")
-        has_unread = has_new
-        if has_new and case_viewed_raw:
-            viewed_dt = parse_time(case_viewed_raw)
-            latest_dt = parse_time(latest_data_raw)
-            if viewed_dt is not None:
-                viewed_naive = _as_naive_hospital(viewed_dt)
-                if latest_dt is None or _as_naive_hospital(latest_dt) <= viewed_naive:
-                    has_unread = False
-        entry: dict[str, Any] = {
-            "case_key": ckey,
-            "institute_id": p["institute_id"],
-            "patient_id": p["patient_id"],
-            "visit_id": p["visit_id"],
-            "name": p["name"],
-            "sex": p["sex"],
-            "age": p["age"],
-            "inpat_no": p["inpat_no"],
-            "mr_no": p["mr_no"],
-            "department": p["department"],
-            "bed_no": p["bed_no"],
-            "attending_doctor": p["attending_doctor"],
-            "admission_datetime": p["admission_datetime"],
-            "main_diagnosis": diag_map.get(tri, ""),
-            "admission_days": sig.get("admission_days"),
-            "post_op_days": sig.get("post_op_days"),
-            "new_report_count": new_rpt,
-            "new_consultation_count": new_con,
-            "new_critical_count": new_crit,
-            "late_sync_count": int(sig.get("late_sync_count") or 0),
-            "is_late_sync": bool(sig.get("is_late_sync")),
-            "latest_report_time": sig.get("latest_report_time"),
-            "latest_data_time": latest_data_raw,
-            "has_new_dynamics": has_new,
-            "has_unread": has_unread,
-            "is_starred": bool(st.get("is_starred", False)),
-            "is_priority": bool(st.get("is_priority", False)),
-            "personal_memo": str(st.get("personal_memo", "")),
-            "shift_handover_note": str(st.get("shift_handover_note", "")),
-            "shift_included": bool(st.get("shift_included", False)),
-            "shift_sort_order": int(st.get("shift_sort_order", 1000)),
-            "last_viewed_at": st.get("last_viewed_at"),
-            "open_todo_count": open_todos_by_case.get(tri, 0),
-            "overdue_todo_count": overdue_todos_by_case.get(tri, 0),
-        }
-        entry["importance_score"] = _compute_importance_score(entry)
-        all_items.append(entry)
+    else:
+        filtered.sort(
+            key=lambda x: (
+                -int(x["importance_score"]),
+                _bed_sort_key(x["bed_no"]),
+                x["patient_id"],
+                x["visit_id"],
+            )
+        )
+
+    total_filtered = len(filtered)
+    if fmode == "all" and not keyword:
+        truncated = total_authorized > MAX_ROSTER_CAP
+    else:
+        truncated = total_filtered > MAX_ROSTER_CAP
+    capped_items = filtered[:MAX_ROSTER_CAP]
 
     # 4 格分源独立 KPI（遵循 metric_availability，不可用必返 None，绝不伪造 0；部分报告子表可用时显式标明 partial）
     ma = sig_result.metric_availability
@@ -1404,10 +2007,12 @@ def collect_ward_roster(
         sig_result.table_status.get(t) == "ok" for t in post_op_tables
     )
     summary = {
-        "total_inpatients": len(all_items),
+        "total_inpatients": len(capped_items) if (fmode == "all" and not keyword) else total_authorized,
         "total_authorized": total_authorized,
         "truncated": truncated,
         "cap": MAX_ROSTER_CAP,
+        "roster_coverage_status": roster_coverage_status,
+        "roster_coverage_notice": roster_coverage_notice,
         "starred_count": sum(1 for x in all_items if x["is_starred"]),
         "new_report_total": (
             sum(int(x["new_report_count"]) for x in all_items if x["new_report_count"] is not None)
@@ -1466,63 +2071,6 @@ def collect_ward_roster(
         "todo_counts": todos_payload["counts"],
     }
 
-    # 筛选与搜索
-    filtered = list(all_items)
-    fmode = str(filter_mode or "all").strip().lower()
-    if fmode in {"has_dynamics", "new", "dynamic"}:
-        filtered = [x for x in filtered if x["has_new_dynamics"]]
-    elif fmode == "starred":
-        filtered = [x for x in filtered if x["is_starred"]]
-    elif fmode == "post_op":
-        filtered = [x for x in filtered if x["post_op_days"] is not None]
-    elif fmode == "critical":
-        filtered = [x for x in filtered if (x["new_critical_count"] or 0) > 0]
-    elif fmode == "shift_included":
-        filtered = [x for x in filtered if x["shift_included"] or x["is_starred"]]
-
-    keyword = str(q or "").strip().lower()
-    if keyword:
-        filtered = [
-            x
-            for x in filtered
-            if any(
-                keyword in str(x.get(field) or "").lower()
-                for field in (
-                    "name",
-                    "bed_no",
-                    "inpat_no",
-                    "mr_no",
-                    "patient_id",
-                    "visit_id",
-                    "department",
-                    "main_diagnosis",
-                    "personal_memo",
-                )
-            )
-        ]
-
-    sort_mode = str(sort or "priority").strip().lower()
-    if sort_mode == "bed":
-        filtered.sort(key=lambda x: (_bed_sort_key(x["bed_no"]), x["patient_id"], x["visit_id"]))
-    elif sort_mode == "visit":
-        filtered.sort(
-            key=lambda x: (
-                x.get("admission_datetime") or "",
-                x["visit_id"],
-                x["patient_id"],
-            ),
-            reverse=True,
-        )
-    else:
-        filtered.sort(
-            key=lambda x: (
-                -int(x["importance_score"]),
-                _bed_sort_key(x["bed_no"]),
-                x["patient_id"],
-                x["visit_id"],
-            )
-        )
-
     return {
         "scope_title": actor.get("scope_title") or "在院患者速览",
         "clinical_source_id": clinical_source_id,
@@ -1534,13 +2082,15 @@ def collect_ward_roster(
         "truncated": truncated,
         "total_authorized": total_authorized,
         "cap": MAX_ROSTER_CAP,
+        "roster_coverage_status": roster_coverage_status,
+        "roster_coverage_notice": roster_coverage_notice,
         "signal_status": sig_result.signal_status,
         "unavailable_sources": list(sig_result.unavailable_sources),
         "failed_sources": list(sig_result.failed_sources),
         "metric_availability": sig_result.metric_availability,
         "summary": summary,
-        "items": filtered,
-        "total_filtered": len(filtered),
+        "items": capped_items,
+        "total_filtered": total_filtered,
     }
 
 
@@ -1852,7 +2402,9 @@ __all__ = [
     "MAX_ROSTER_CAP",
     "RosterSignalResult",
     "TABLE_DISPLAY_LABELS",
+    "UNCONFIRMED_MAIN_DIAGNOSIS_LABEL",
     "collect_case_dynamics",
+    "collect_ward_patients_by_refs",
     "collect_ward_roster",
     "collect_ward_roster_signals_sql",
     "query_authorized_inpatients",

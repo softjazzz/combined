@@ -30,11 +30,18 @@ import {
   type WardRosterResponse,
   type WardTodoListResponse,
 } from '@/services/ward-assistant-service'
+import { createPinia, setActivePinia } from 'pinia'
+import { useAuthStore } from '@/stores/auth'
+import { ApiService } from '@/services/apiService'
 import AiClinicalDocWorkspaceView from '../AiClinicalDocWorkspaceView.vue'
 import WardAssistantPatientWorkspace from '../components/ai-clinical-doc/WardAssistantPatientWorkspace.vue'
 import WardDailyNotePanel from '../components/ai-clinical-doc/WardDailyNotePanel.vue'
 import WardTodoBoardPane from '../components/ai-clinical-doc/WardTodoBoardPane.vue'
 import WardWorklistsPane from '../components/ai-clinical-doc/WardWorklistsPane.vue'
+import {
+  clearAllCockpitSessionStorage,
+  useClinicalCockpitSession,
+} from '../components/ai-clinical-doc/useClinicalCockpitSession'
 
 const currentDir = dirname(fileURLToPath(import.meta.url))
 
@@ -1212,6 +1219,459 @@ describe('AI 临床文书 · 管床助手 V1.1 全面回归单测', () => {
         draft_text: '旧源旧床未落盘手稿',
       }),
     )
+  })
+
+  it('R2 #3 待办防错写：原选中患者从列表消失或切换数据源时清空未提交待办与选中项，绝不错写给第一位且禁用提交', async () => {
+    const wrapper = track(
+      mount(WardTodoBoardPane, {
+        props: {
+          todos: BASE_TODOS.items,
+          counts: BASE_TODOS.counts,
+          patients: [PATIENT_A, PATIENT_B_EMPTY_BED],
+          loading: false,
+          error: '',
+          sourceRevision: 0,
+        },
+      }),
+    )
+
+    // 1. 选中第二位患者李乙并输入未提交待办
+    const selectEl = wrapper.get('[data-testid="wa-todo-patient-select"]')
+    await selectEl.setValue('INST-1||P-2||V-102')
+    const inputEl = wrapper.get('[data-testid="wa-todo-content-input"]')
+    await inputEl.setValue('明日复查胆红素')
+    expect(wrapper.get('[data-testid="wa-todo-add-btn"]').attributes('disabled')).toBeUndefined()
+
+    // 2. 原选中患者李乙从当前列表消失（仅剩第一位患者张甲）
+    await wrapper.setProps({ patients: [PATIENT_A] })
+    await flushPromises()
+
+    // 必须清空正文、清空选中患者、展示明确提醒并禁用提交按钮，绝不自动落到第一位患者
+    expect((wrapper.get('[data-testid="wa-todo-content-input"]').element as HTMLInputElement).value).toBe('')
+    expect((wrapper.get('[data-testid="wa-todo-patient-select"]').element as HTMLSelectElement).value).toBe('')
+    expect(wrapper.get('[data-testid="wa-todo-reset-notice"]').text()).toContain(
+      '原选中患者已不在当前列表或已切换数据源，已清空未提交待办，请重新选择患者',
+    )
+    expect(wrapper.get('[data-testid="wa-todo-add-btn"]').attributes('disabled')).toBeDefined()
+
+    // 即使重新输入内容但未显式选择有效患者，提交按钮仍禁用且表单提交不会错写给第一位
+    await wrapper.get('[data-testid="wa-todo-content-input"]').setValue('尝试无目标提交')
+    expect(wrapper.get('[data-testid="wa-todo-add-btn"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('form.wa-todo-add').trigger('submit')
+    expect(wrapper.emitted('create-todo')).toBeUndefined()
+
+    // 3. 重新显式选中患者后输入待办，再触发切换临床数据源（sourceRevision 变化）
+    await wrapper.get('[data-testid="wa-todo-patient-select"]').setValue('INST-1||P-1||V-101')
+    await wrapper.get('[data-testid="wa-todo-content-input"]').setValue('切换数据源前草稿')
+    expect(wrapper.find('[data-testid="wa-todo-reset-notice"]').exists()).toBe(false)
+
+    await wrapper.setProps({ sourceRevision: 1, patients: [PATIENT_A] })
+    await flushPromises()
+    expect((wrapper.get('[data-testid="wa-todo-content-input"]').element as HTMLInputElement).value).toBe('')
+    expect((wrapper.get('[data-testid="wa-todo-patient-select"]').element as HTMLSelectElement).value).toBe('')
+    expect(wrapper.get('[data-testid="wa-todo-reset-notice"]').text()).toContain(
+      '原选中患者已不在当前列表或已切换数据源，已清空未提交待办，请重新选择患者',
+    )
+    expect(wrapper.get('[data-testid="wa-todo-add-btn"]').attributes('disabled')).toBeDefined()
+  })
+
+  it('R2 #3 同三键跨源状态隔离：independent_cdm 与 legacy_pg 同三键严禁串用已核实（checkedIds）、星标与 MDT 暂存', async () => {
+    setActivePinia(createPinia())
+    clearAllCockpitSessionStorage()
+    const auth = useAuthStore()
+    vi.spyOn(ApiService, 'login').mockResolvedValue({ success: true, data: { access_token: 'tok' } } as never)
+    vi.spyOn(ApiService, 'getCurrentUser').mockResolvedValue({
+      success: true,
+      data: { id: 'doc-r2', email: 'docr2@hospital.cn', display_name: '李医生' },
+    } as never)
+    await auth.signIn('docr2@hospital.cn', 'pw')
+
+    const sameCaseKey = '["INST-1","P-1","V-101"]'
+    vi.mocked(clinicalSourceForRequest).mockReturnValue('independent_cdm')
+    const session = useClinicalCockpitSession()
+
+    session.toggleStar(sameCaseKey)
+    session.togglePlanVerified(sameCaseKey, 'plan-check-01')
+    session.stageMdtPoints(sameCaseKey, ['独立库 MDT 讨论点'])
+    expect(session.isStarred(sameCaseKey)).toBe(true)
+    expect(session.getVerifiedPlanIds(sameCaseKey)).toEqual(['plan-check-01'])
+
+    // 切换至 legacy_pg 后，同一三键绝不可继承 independent_cdm 的已核实、星标与 MDT 暂存
+    vi.mocked(clinicalSourceForRequest).mockReturnValue('legacy_pg')
+    emitClinicalSourceChange()
+    expect(session.isStarred(sameCaseKey)).toBe(false)
+    expect(session.getVerifiedPlanIds(sameCaseKey)).toEqual([])
+    expect(session.consumeMdtPoints(sameCaseKey)).toEqual([])
+
+    // 在 legacy_pg 独立勾选后切回 independent_cdm，双方状态各自严格隔离
+    session.togglePlanVerified(sameCaseKey, 'legacy-check-99')
+    expect(session.getVerifiedPlanIds(sameCaseKey)).toEqual(['legacy-check-99'])
+
+    vi.mocked(clinicalSourceForRequest).mockReturnValue('independent_cdm')
+    emitClinicalSourceChange()
+    expect(session.getVerifiedPlanIds(sameCaseKey)).toEqual(['plan-check-01'])
+    expect(session.getVerifiedPlanIds(sameCaseKey)).not.toContain('legacy-check-99')
+    clearAllCockpitSessionStorage()
+  })
+
+  it('R2 #4 & #5 去除绝对保证文案：五项辅助核对使用谨慎表述，绝不出现“未见编造体征”“医嘱未写成已执行”“绝不会被编造”', async () => {
+    vi.mocked(generateWardDailyNote).mockResolvedValueOnce({
+      ...SAMPLE_DRAFT,
+      quality_checks: {
+        invalid_citations_removed: [],
+        order_execution_warnings: [],
+        copy_similarity_ratio: 0.1,
+        copy_sentence_coverage: 0.1,
+        copy_warning: false,
+        relative_date_warnings: [],
+        fabricated_vitals_warnings: [],
+      },
+    })
+
+    const wrapper = track(
+      mount(WardDailyNotePanel, {
+        props: { patient: PATIENT_A },
+      }),
+    )
+    await flushPromises()
+
+    expect(wrapper.text()).not.toContain('绝不会被编造')
+    expect(wrapper.text()).not.toContain('缺失体征绝不虚构')
+
+    await wrapper.get('[data-testid="wa-generate-note-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="wa-qc-vitals"]').text()).toContain('体征数值基础核对通过（仍须医师复核）')
+    expect(wrapper.get('[data-testid="wa-qc-vitals"]').text()).not.toContain('未见编造体征')
+    expect(wrapper.get('[data-testid="wa-qc-order-exec"]').text()).toContain(
+      '未检出无依据的已执行表述（执行情况以护理单为准）',
+    )
+    expect(wrapper.get('[data-testid="wa-qc-order-exec"]').text()).not.toContain('医嘱未写成已执行')
+  })
+
+  it('R2 #6 稳定取材 ID + display_label 角标 + 透传 expected_catalog_version + 409 material_catalog_changed 保留医生补充并刷新取材', async () => {
+    const stableLabId = 'lab:labtest_item_report:REC-LAB-1:a1b2c3d4'
+    const stableSeniorId = 'senior:senior_round:REC-SR-2:e5f60718'
+    vi.mocked(prepareWardDailyNote)
+      .mockResolvedValueOnce({
+        case_ref: { institute_id: 'INST-1', patient_id: 'P-1', visit_id: 'V-101' },
+        note_type: 'daily_course',
+        note_date: '2026-12-27',
+        catalog_version: 'cat-v1',
+        has_structured_vitals: false,
+        sources: [
+          {
+            source_id: stableLabId,
+            citation_index: 1,
+            display_index: 1,
+            display_label: '[1]',
+            category: 'lab',
+            category_label: '检验报告',
+            title: '电解质复查',
+            snippet: '血钾 3.1 mmol/L',
+            time: '2026-12-27T07:12:00',
+            table: 'labtest_item_report',
+            default_selected: true,
+          },
+        ],
+        senior_round_availability: { found: false, physician_name: '', physician_title: '', record_time: '', excerpt: '' },
+        draft: null,
+      })
+      .mockResolvedValueOnce({
+        case_ref: { institute_id: 'INST-1', patient_id: 'P-1', visit_id: 'V-101' },
+        note_type: 'daily_course',
+        note_date: '2026-12-27',
+        catalog_version: 'cat-v2',
+        has_structured_vitals: false,
+        sources: [
+          {
+            source_id: stableSeniorId,
+            citation_index: 1,
+            display_index: 1,
+            display_label: '[1]',
+            category: 'senior',
+            category_label: '上级查房',
+            title: '新增当日主任查房',
+            snippet: '主任医师查房：继续补钾',
+            time: '2026-12-27T08:30:00',
+            table: 'senior_round',
+            default_selected: true,
+          },
+          {
+            source_id: stableLabId,
+            citation_index: 2,
+            display_index: 2,
+            display_label: '[2]',
+            category: 'lab',
+            category_label: '检验报告',
+            title: '电解质复查',
+            snippet: '血钾 3.1 mmol/L',
+            time: '2026-12-27T07:12:00',
+            table: 'labtest_item_report',
+            default_selected: true,
+          },
+        ],
+        senior_round_availability: { found: true, physician_name: '陈主任', physician_title: '主任医师', record_time: '2026-12-27T08:30:00', excerpt: '继续补钾' },
+        draft: null,
+      })
+
+    vi.mocked(generateWardDailyNote).mockRejectedValueOnce(
+      new WardAssistantApiError('取材目录已变更', 409, 'material_catalog_changed'),
+    )
+
+    const wrapper = track(
+      mount(WardDailyNotePanel, {
+        props: { patient: PATIENT_A },
+      }),
+    )
+    await flushPromises()
+
+    // 展示角标使用 display_label（[1]），选中键按稳定 source_id
+    expect(wrapper.get(`[data-testid="wa-note-src-${stableLabId}"]`).text()).toContain('[1]')
+
+    // 医生手写补充
+    await wrapper.get('[data-testid="wa-doctor-supplement"]').setValue('患者今晨诉切口轻微隐痛，无发热。')
+
+    // 点击生成 -> 透传 expected_catalog_version: 'cat-v1' -> 返回 409 material_catalog_changed
+    await wrapper.get('[data-testid="wa-generate-note-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(generateWardDailyNote).toHaveBeenCalledWith(
+      expect.objectContaining({
+        expected_catalog_version: 'cat-v1',
+        selected_source_ids: [stableLabId],
+      }),
+      expect.anything(),
+    )
+    // 弹出醒目提示 + 自动刷新取材清单 + 完整保留医生手写补充不丢字
+    expect(wrapper.get('[data-testid="wa-material-changed-banner"]').text()).toContain(
+      '病历材料已更新，请重新核对勾选取材后再生成',
+    )
+    expect(wrapper.find(`[data-testid="wa-note-src-${stableSeniorId}"]`).exists()).toBe(true)
+    expect(wrapper.get(`[data-testid="wa-note-src-${stableLabId}"]`).text()).toContain('[2]')
+    expect((wrapper.get('[data-testid="wa-doctor-supplement"]').element as HTMLTextAreaElement).value).toBe(
+      '患者今晨诉切口轻微隐痛，无发热。',
+    )
+  })
+
+  it('R2 #10 明日计划空日期自选：suggested_due_date 为 null 时显示日期输入框，未选日期禁用确认，选定后按医生所选日期入待办', async () => {
+    vi.mocked(generateWardDailyNote).mockResolvedValueOnce({
+      ...SAMPLE_DRAFT,
+      extracted_plans: [
+        {
+          content: '复查腹部超声评估积液',
+          category: 'review',
+          suggested_due_date: null,
+          needs_date_confirmation: true,
+        },
+      ],
+    })
+    vi.mocked(createWardTodos).mockResolvedValueOnce({
+      items: [],
+      created_count: 1,
+      skipped_duplicate_count: 0,
+    })
+
+    const wrapper = track(
+      mount(WardDailyNotePanel, {
+        props: { patient: PATIENT_A },
+      }),
+    )
+    await flushPromises()
+
+    await wrapper.get('[data-testid="wa-generate-note-btn"]').trigger('click')
+    await flushPromises()
+
+    const dateInput = wrapper.get('[data-testid="wa-plan-date-0"]')
+    const addBtn = wrapper.get('[data-testid="wa-add-plan-0"]')
+    expect(addBtn.attributes('disabled')).toBeDefined()
+
+    // 医生自选日期后按钮解锁，提交携带选定日期
+    await dateInput.setValue('2026-12-30')
+    expect(addBtn.attributes('disabled')).toBeUndefined()
+
+    await addBtn.trigger('click')
+    await flushPromises()
+    expect(createWardTodos).toHaveBeenCalledWith([
+      expect.objectContaining({
+        content: '复查腹部超声评估积液',
+        due_date: '2026-12-30',
+        source_type: 'daily_note_plan',
+      }),
+    ])
+  })
+
+  it('R2 #8 & #10 SBAR 4 条待办折叠/展开与 100% 完整复制打印 + truncated 提示 + 明日清单候选分区确认加入', async () => {
+    const writeTextMock = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    })
+
+    vi.mocked(fetchMorningWorklist).mockResolvedValue({
+      title: '早查房工作清单',
+      generated_at: '2026-12-27T08:00:00',
+      signal_status: 'ok',
+      unavailable_sources: [],
+      metric_availability: BASE_ROSTER_OK.metric_availability,
+      blocked: false,
+      blocked_reason: '',
+      truncated: false,
+      total_authorized: 1,
+      cap: 200,
+      rows: [],
+      plain_text: 'morning',
+    })
+    vi.mocked(fetchSbarWorklist).mockResolvedValueOnce({
+      title: '值班交班清单（SBAR）',
+      generated_at: '2026-12-27T08:00:00',
+      signal_status: 'ok',
+      unavailable_sources: [],
+      truncated: true,
+      total_authorized: 201,
+      cap: 200,
+      items: [
+        {
+          institute_id: 'INST-1',
+          patient_id: 'P-1',
+          visit_id: 'V-101',
+          bed_no: '12',
+          name: '合成患者张甲',
+          diagnosis: '肺炎',
+          admission_days: 8,
+          post_op_days: 3,
+          shift_included: true,
+          shift_sort_order: 10,
+          situation: '12床 肺炎',
+          background: '呼吸内科',
+          assessment: '新报告 1 份；未完成待办：待办一复查血钾；待办二复查血常规；待办三床旁胸片；待办四评估拔管',
+          open_todos: ['待办一复查血钾', '待办二复查血常规', '待办三床旁胸片', '待办四评估拔管'],
+          recommendation: '关注氧合',
+        },
+      ],
+      plain_text: 'SBAR-FULL',
+    })
+    vi.mocked(fetchTomorrowWorklist).mockResolvedValue({
+      title: '明日工作清单',
+      target_date: '2026-12-28',
+      generated_at: '2026-12-27T08:00:00',
+      total_count: 1,
+      groups: [
+        {
+          category: 'review',
+          category_label: '计划复查',
+          items: [BASE_TODOS.items[2]],
+        },
+      ],
+      candidates: [
+        {
+          candidate_id: 'cand-1',
+          institute_id: 'INST-1',
+          patient_id: 'P-2',
+          visit_id: 'V-102',
+          patient_name: '合成患者李乙',
+          bed_no: '',
+          category: 'pending_report',
+          category_label: '待回报告',
+          content: '跟进 MRCP 影像报告回传',
+          source_type: 'pending_report',
+          evidence_label: '已开立检查待回报告',
+          due_date: '2026-12-28',
+          is_candidate: true,
+        },
+      ],
+      plain_text: 'TOMORROW',
+    })
+    vi.mocked(createWardTodos).mockResolvedValueOnce({
+      items: [],
+      created_count: 1,
+      skipped_duplicate_count: 0,
+    })
+
+    const wrapper = track(
+      mount(WardWorklistsPane, {
+        props: {
+          patients: [PATIENT_A, PATIENT_B_EMPTY_BED],
+          windowKind: 'since_last',
+          sourceRevision: 0,
+        },
+      }),
+    )
+    await flushPromises()
+
+    // 切到 SBAR
+    await wrapper.get('[data-testid="wa-worklist-tab-sbar"]').trigger('click')
+    await flushPromises()
+
+    // 展示 truncated 截断提示
+    expect(wrapper.get('[data-testid="wa-sbar-truncated-banner"]').text()).toContain('201')
+
+    // 默认折叠展示前 3 条，打印容器完整保留全部 4 条，复制也 100% 完整输出全部 4 条
+    expect(wrapper.findAll('[data-testid="wa-sbar-todos-V-101"] li')).toHaveLength(3)
+    expect(wrapper.get('[data-testid="wa-sbar-todos-print-V-101"]').text()).toContain('待办四评估拔管')
+    expect(wrapper.get('[data-testid="wa-sbar-todos-toggle-V-101"]').text()).toContain('展开全部 4 条')
+
+    await wrapper.get('[data-testid="wa-worklist-copy-btn"]').trigger('click')
+    await flushPromises()
+    expect(writeTextMock).toHaveBeenCalledTimes(1)
+    const copiedText = String(writeTextMock.mock.calls[0][0])
+    expect(copiedText).toContain('待办一复查血钾')
+    expect(copiedText).toContain('待办二复查血常规')
+    expect(copiedText).toContain('待办三床旁胸片')
+    expect(copiedText).toContain('待办四评估拔管')
+
+    // 点击展开全部 4 条
+    await wrapper.get('[data-testid="wa-sbar-todos-toggle-V-101"]').trigger('click')
+    expect(wrapper.findAll('[data-testid="wa-sbar-todos-V-101"] li')).toHaveLength(4)
+
+    // 切到明日清单：医生已确认待办与系统候选事项严格分区，候选提供一键确认加入待办
+    await wrapper.get('[data-testid="wa-worklist-tab-tomorrow"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="wa-tomorrow-confirmed-section"]').text()).toContain('评估腹腔引流拔管')
+    expect(wrapper.get('[data-testid="wa-tomorrow-confirmed-section"]').text()).not.toContain('跟进 MRCP 影像报告回传')
+    expect(wrapper.get('[data-testid="wa-tomorrow-candidates-section"]').text()).toContain('跟进 MRCP 影像报告回传')
+
+    await wrapper.get('[data-testid="wa-tomorrow-confirm-candidate-0"]').trigger('click')
+    await flushPromises()
+    expect(createWardTodos).toHaveBeenCalledWith([
+      expect.objectContaining({
+        visit_id: 'V-102',
+        content: '跟进 MRCP 影像报告回传',
+        category: 'pending_report',
+        source_type: 'plan_tracking',
+        due_date: '2026-12-28',
+      }),
+    ])
+  })
+
+  it('R2 现场空登记诚实提示：registration_empty_with_admissions 展示黄色提醒条，绝不显示“共 0 人”或“已确认共 0 名在院患者”', async () => {
+    vi.mocked(fetchWardRoster).mockResolvedValueOnce({
+      ...BASE_ROSTER_OK,
+      patients: [],
+      total_authorized: 0,
+      summary: {
+        ...BASE_ROSTER_OK.summary,
+        total_inpatients: 0,
+        starred_count: 0,
+      },
+      roster_coverage_status: 'registration_empty_with_admissions',
+      roster_coverage_notice: '在院登记表为空，但存在入院记录，当前来源在院名单未完整覆盖，不能确认在院人数为 0。',
+    })
+
+    const wrapper = track(mount(AiClinicalDocWorkspaceView))
+    await flushPromises()
+
+    const syncBanner = wrapper.get('[data-testid="wa-sync-banner"]')
+    expect(syncBanner.classes()).toContain('wa-banner--warning')
+    expect(syncBanner.text()).toContain('在院登记表为空')
+    expect(syncBanner.text()).not.toContain('共 0 人')
+    expect(syncBanner.text()).not.toContain('已确认共 0 名在院患者')
+
+    const rosterNotice = wrapper.get('[data-testid="wa-roster-coverage-notice"]')
+    expect(rosterNotice.classes()).toContain('wa-banner--warning')
+    expect(rosterNotice.text()).toContain('在院登记表为空')
+    expect(wrapper.get('[data-testid="wa-roster-empty"]').text()).toContain('不可判定为 0 名在院患者')
   })
 
   it('静态红线守卫：CSS 零硬编码 hex / 零紫色 / 零旧变量；所有 .vue 文件严禁超过 1200 行且零原始 Emoji', () => {
