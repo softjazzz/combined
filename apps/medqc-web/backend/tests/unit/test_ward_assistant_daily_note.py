@@ -2452,7 +2452,7 @@ async def test_codex_r7_full_sentence_semantic_medication_event_and_rewrite_pari
         assert res["paragraphs"][0]["needs_verify"] is expect_needs_verify, f"mismatch for {body}"
         assert res["quality_checks"]["passed"] is (not expect_needs_verify)
         if len(calls) >= 2:
-            assert "sentence_text" in calls[1]
+            assert "paragraph_text" in calls[1]
 
     raw_joint = "09:00 头孢曲松已静滴完成。10:00 左氧氟沙星因皮疹暂停。"
     raw_time = "09:00 头孢曲松因皮疹暂停，10:00 头孢曲松已静滴完成。"
@@ -2624,4 +2624,334 @@ async def test_codex_r8_short_quote_time_preservation_and_clinical_prefix_isolat
         expect_needs_verify=False,
         expect_calls=1,
     )
+
+
+@pytest.mark.asyncio
+async def test_codex_r9_semantic_architecture_zero_regex_bypass_and_strict_fail_closed(monkeypatch):
+    """Codex R9 架构永久回归（严格对齐 apps/medqc-web/AGENTS.md 医学语义原则）：
+    1. 零正则预筛跳过：同义表述（已输毕/已滴注完毕/已用完）无主证据时必须进入批量语义复核 LLM，且生成与改写合同一致；
+    2. 严格失败闭合：复核缺少 verdicts 键、空 verdicts（未声明 no_medication_execution_claims=true）均必须标待核实；
+    3. 明确无给药主张确认：护理记录仅记录一般状态、复核显式返回 no_medication_execution_claims=true 时正常放行；
+    4. 如实记录暂停/否定：草稿如实陈述暂停且与护理原文一致时，程序不得用关键词误拦模型语义；
+    5. 开始时间与完成时间区分、中文时钟格式归一化（9时/9点/09时00分/上午九点）及第二药物同义词逃逸拦截。
+    """
+
+    async def _run_r9(
+        *,
+        raw: str,
+        body: str,
+        primary_evidence: list[dict[str, Any]] | None,
+        verifier_response: dict[str, Any] | None,
+        expect_needs_verify: bool,
+        expect_calls: int,
+        via_rewrite: bool = False,
+    ) -> None:
+        rows = _make_sample_rows()
+        rows["nursing_record"] = [
+            {
+                "document_id": "nr-r9",
+                "document_title": "护理执行记录",
+                "record_datetime": "2026-04-04T10:05:00",
+                "record_content": raw,
+            }
+        ]
+        _patch_rows(monkeypatch, rows)
+        kw = dict(note_type="daily_course", window="24", now=NOW.replace(hour=11, minute=30))
+        prep = svc.prepare_daily_note(CASE, **kw)
+        sid = next(s["source_id"] for s in prep["sources"] if s["table"] == "nursing_record")
+
+        def _bind_sid(items: list[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
+            if items is None:
+                return None
+            return [{**it, "source_id": sid if it.get("source_id") == "__SID__" else it.get("source_id", "")} for it in items]
+
+        bound_primary = _bind_sid(primary_evidence)
+        bound_verifier: dict[str, Any] | None = None
+        if verifier_response is not None:
+            bound_verifier = dict(verifier_response)
+            if isinstance(bound_verifier.get("verdicts"), list):
+                bound_verifier["verdicts"] = _bind_sid(bound_verifier["verdicts"])
+
+        calls: list[str] = []
+
+        async def _stub(prompt: str, **kwargs):
+            calls.append(prompt)
+            if len(calls) == 1:
+                out: dict[str, Any] = {
+                    "title": "日常病程记录",
+                    "paragraphs": [{"text": body, "citation_ids": [sid]}],
+                    "extracted_plans": [],
+                }
+                if bound_primary is not None:
+                    out["medication_execution_evidence"] = bound_primary
+                return {"content": json.dumps(out, ensure_ascii=False)}
+            assert bound_verifier is not None
+            return {"content": json.dumps(bound_verifier, ensure_ascii=False)}
+
+        if via_rewrite:
+            res = await svc.rewrite_daily_note(
+                CASE,
+                **kw,
+                paragraphs=[{"text": "原草稿。", "citation_ids": [sid]}],
+                rewrite_style="concise",
+                selected_source_ids=[sid],
+                expected_catalog_version=prep["catalog_version"],
+                llm_caller=_stub,
+            )
+        else:
+            res = await svc.generate_daily_note(
+                CASE,
+                **kw,
+                selected_source_ids=[sid],
+                expected_catalog_version=prep["catalog_version"],
+                llm_caller=_stub,
+            )
+
+        assert len(calls) == expect_calls, f"calls mismatch for {body!r}: {len(calls)} != {expect_calls}"
+        assert res["paragraphs"][0]["needs_verify"] is expect_needs_verify, f"nv mismatch for {body!r}"
+        assert res["quality_checks"]["passed"] is (not expect_needs_verify)
+        # 核验生成与改写双入口 Prompt 均统一包含 medication_execution_evidence 契约
+        assert "medication_execution_evidence" in calls[0]
+
+    pair = "09:00 开始静滴头孢曲松，10:00 输注完毕。"
+    one = "09:00 开始静滴头孢曲松于10:00输注完毕。"
+    paused = "09:00 头孢曲松因皮疹暂停。"
+    raw_mix = "09:00 头孢曲松已静滴完成。10:00 左氧氟沙星因皮疹暂停。"
+
+    for via_rewrite in (False, True):
+        # 1. 同义表达零正则跳过：主模型未给证据 -> 强制进入批量语义复核并采信否定结论
+        for syn_body in ("头孢曲松已输毕。", "头孢曲松已滴注完毕。", "头孢曲松已用完。"):
+            await _run_r9(
+                raw=paused,
+                body=syn_body,
+                primary_evidence=None,
+                verifier_response={
+                    "verdicts": [
+                        {
+                            "paragraph_index": 0,
+                            "drug_name": "头孢曲松",
+                            "claim_status": "completed",
+                            "source_id": "__SID__",
+                            "evidence_quote": paused,
+                            "evidence_status": "paused",
+                            "evidence_time": "09:00",
+                            "same_drug_event": True,
+                            "supports_claim": False,
+                            "reason": "原文为因皮疹暂停，不可写成已完成",
+                        }
+                    ]
+                },
+                expect_needs_verify=True,
+                expect_calls=2,
+                via_rewrite=via_rewrite,
+            )
+
+        # 2. 复核异常输出严格失败闭合：缺少 verdicts 键 / 空 verdicts 未显式声明无给药主张 -> 均标待核实
+        await _run_r9(
+            raw=pair,
+            body="头孢曲松于09:00已静滴完成。",
+            primary_evidence=None,
+            verifier_response={},
+            expect_needs_verify=True,
+            expect_calls=2,
+            via_rewrite=via_rewrite,
+        )
+        await _run_r9(
+            raw=pair,
+            body="头孢曲松于09:00已静滴完成。",
+            primary_evidence=None,
+            verifier_response={"verdicts": []},
+            expect_needs_verify=True,
+            expect_calls=2,
+            via_rewrite=via_rewrite,
+        )
+
+        # 3. 非用药护理段落：批量复核显式确认 no_medication_execution_claims=true -> 正常放行
+        await _run_r9(
+            raw="08:30 巡视病房，患者夜间睡眠可，切口敷料干燥。",
+            body="患者昨夜睡眠可，切口敷料干燥无渗液。",
+            primary_evidence=None,
+            verifier_response={"verdicts": [], "no_medication_execution_claims": True},
+            expect_needs_verify=False,
+            expect_calls=2,
+            via_rewrite=via_rewrite,
+        )
+
+        # 4. 开始时间 vs 完成时间区分（含单句与分句、空白 evidence_time、错误 evidence_time）
+        for src_text in (pair, one):
+            await _run_r9(
+                raw=src_text,
+                body="头孢曲松于09:00已静滴完成。",
+                primary_evidence=[
+                    {
+                        "paragraph_index": 0,
+                        "drug_name": "头孢曲松",
+                        "claim_status": "completed",
+                        "source_id": "__SID__",
+                        "evidence_quote": src_text,
+                        "evidence_status": "completed",
+                        "evidence_time": "09:00",
+                    }
+                ],
+                verifier_response={
+                    "verdicts": [
+                        {
+                            "paragraph_index": 0,
+                            "drug_name": "头孢曲松",
+                            "claim_status": "completed",
+                            "claim_time": "09:00",
+                            "source_id": "__SID__",
+                            "evidence_quote": src_text,
+                            "evidence_status": "completed",
+                            "evidence_time": "10:00",
+                            "evidence_time_role": "completion",
+                            "same_drug_event": True,
+                            "supports_claim": False,
+                            "reason": "09:00为开始静滴时间，10:00方输注完毕",
+                        }
+                    ]
+                },
+                expect_needs_verify=True,
+                expect_calls=2,
+                via_rewrite=via_rewrite,
+            )
+            await _run_r9(
+                raw=src_text,
+                body="头孢曲松于10:00已静滴完成。",
+                primary_evidence=[
+                    {
+                        "paragraph_index": 0,
+                        "drug_name": "头孢曲松",
+                        "claim_status": "completed",
+                        "source_id": "__SID__",
+                        "evidence_quote": src_text,
+                        "evidence_status": "completed",
+                        "evidence_time": "10:00",
+                    }
+                ],
+                verifier_response=None,
+                expect_needs_verify=False,
+                expect_calls=1,
+                via_rewrite=via_rewrite,
+            )
+
+        # 5. 正向同义词护理原文（不含传统“静脉滴注/静滴”关键词）+ LLM 判定已完成 -> 程序只验真不靠关键词重判，正常放行
+        await _run_r9(
+            raw="10:00 头孢曲松已用完，患者无不适。",
+            body="头孢曲松已于10点用完。",
+            primary_evidence=[
+                {
+                    "paragraph_index": 0,
+                    "drug_name": "头孢曲松",
+                    "claim_status": "completed",
+                    "claim_time": "10:00",
+                    "source_id": "__SID__",
+                    "evidence_quote": "10:00 头孢曲松已用完，患者无不适。",
+                    "evidence_status": "completed",
+                    "evidence_time": "10:00",
+                }
+            ],
+            verifier_response=None,
+            expect_needs_verify=False,
+            expect_calls=1,
+            via_rewrite=via_rewrite,
+        )
+
+        # 6. 如实记录暂停（非声称已完成）与如实双时点（09:00 started + 10:00 completed）-> 程序不误拦
+        await _run_r9(
+            raw=paused,
+            body="今晨09:00头孢曲松因皮疹暂停使用。",
+            primary_evidence=[
+                {
+                    "paragraph_index": 0,
+                    "drug_name": "头孢曲松",
+                    "claim_status": "paused",
+                    "claim_time": "09:00",
+                    "source_id": "__SID__",
+                    "evidence_quote": paused,
+                    "evidence_status": "paused",
+                    "evidence_time": "09:00",
+                    "same_drug_event": True,
+                    "supports_claim": True,
+                }
+            ],
+            verifier_response=None,
+            expect_needs_verify=False,
+            expect_calls=1,
+            via_rewrite=via_rewrite,
+        )
+        await _run_r9(
+            raw=pair,
+            body="晨间予头孢曲松静滴，09:00开始静滴，10:00输注完毕。",
+            primary_evidence=[
+                {
+                    "paragraph_index": 0,
+                    "drug_name": "头孢曲松",
+                    "claim_status": "started",
+                    "claim_time": "09:00",
+                    "source_id": "__SID__",
+                    "evidence_quote": pair,
+                    "evidence_status": "started",
+                    "evidence_time": "09:00",
+                },
+                {
+                    "paragraph_index": 0,
+                    "drug_name": "头孢曲松",
+                    "claim_status": "completed",
+                    "claim_time": "10:00",
+                    "source_id": "__SID__",
+                    "evidence_quote": pair,
+                    "evidence_status": "completed",
+                    "evidence_time": "10:00",
+                },
+            ],
+            verifier_response=None,
+            expect_needs_verify=False,
+            expect_calls=1,
+            via_rewrite=via_rewrite,
+        )
+
+        # 7. 第二药物采用同义词（主模型漏覆盖左氧氟沙星）-> 自动升级批量语义复核并拦截
+        await _run_r9(
+            raw=raw_mix,
+            body="头孢曲松已静滴完成，左氧氟沙星已输毕。",
+            primary_evidence=[
+                {
+                    "paragraph_index": 0,
+                    "drug_name": "头孢曲松",
+                    "claim_status": "completed",
+                    "source_id": "__SID__",
+                    "evidence_quote": "09:00 头孢曲松已静滴完成。",
+                    "evidence_status": "completed",
+                    "evidence_time": "09:00",
+                }
+            ],
+            verifier_response={
+                "verdicts": [
+                    {
+                        "paragraph_index": 0,
+                        "drug_name": "左氧氟沙星",
+                        "claim_status": "completed",
+                        "source_id": "__SID__",
+                        "evidence_quote": "10:00 左氧氟沙星因皮疹暂停。",
+                        "evidence_status": "paused",
+                        "evidence_time": "10:00",
+                        "same_drug_event": True,
+                        "supports_claim": False,
+                        "reason": "左氧氟沙星因皮疹暂停，未完成",
+                    }
+                ]
+            },
+            expect_needs_verify=True,
+            expect_calls=2,
+            via_rewrite=via_rewrite,
+        )
+
+    # 8. 中文时钟格式标准化覆盖（9时/9点/09时00分/上午九点/下午两点半，且不误伤“一点不适”“24小时内”）
+    assert svc._extract_clock_times("头孢曲松于9时已静滴完成") == ("09:00",)
+    assert svc._extract_clock_times("头孢曲松于9点已静滴完成") == ("09:00",)
+    assert svc._extract_clock_times("09时00分，头孢曲松已静滴完成") == ("09:00",)
+    assert svc._extract_clock_times("上午九点半给药，下午两点复查") == ("09:30", "14:00")
+    assert svc._extract_clock_times("患者无一点不适，24小时内复查血常规") == ()
+
 
