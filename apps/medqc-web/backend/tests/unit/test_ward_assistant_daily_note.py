@@ -2213,4 +2213,151 @@ async def test_codex_r5_single_event_binding_and_order_independent_verdict(monke
     await _probe(raw_two_drugs, "09:00 头孢曲松已静滴完成。", "A", expect_needs_verify=False, expect_calls=1)
 
 
+@pytest.mark.asyncio
+async def test_codex_r6_multi_drug_compound_and_comma_same_drug_time_binding(monkeypatch):
+    """Codex R5 阻断项永久回归：多药联合表述须逐药实证、无法可靠拆分的复杂表述保守标待核实、同药逗号分隔多时点严格按分句时钟绑定。"""
+
+    async def _probe(
+        raw: str,
+        body: str,
+        evidence_keys: Sequence[str],
+        *,
+        expect_needs_verify: bool,
+        expect_calls: int | None = None,
+    ) -> None:
+        rows = _make_sample_rows()
+        rows["nursing_record"] = [
+            {
+                "document_id": "nr-r6",
+                "document_title": "护理执行记录",
+                "record_datetime": "2026-04-04T10:05:00",
+                "record_content": raw,
+            }
+        ]
+        _patch_rows(monkeypatch, rows)
+        kw = dict(note_type="daily_course", window="24", now=NOW.replace(hour=11, minute=30))
+        prep = svc.prepare_daily_note(CASE, **kw)
+        sid = next(s["source_id"] for s in prep["sources"] if s["table"] == "nursing_record")
+        entries = {
+            "A": {
+                "paragraph_index": 0,
+                "drug_name": "头孢曲松",
+                "claim_status": "completed",
+                "source_id": sid,
+                "evidence_quote": "09:00 头孢曲松已静滴完成。",
+                "evidence_status": "completed",
+                "evidence_time": "09:00",
+            },
+            "B_PAUSED": {
+                "paragraph_index": 0,
+                "drug_name": "左氧氟沙星",
+                "claim_status": "completed",
+                "source_id": sid,
+                "evidence_quote": "10:00 左氧氟沙星因皮疹暂停。",
+                "evidence_status": "paused",
+                "evidence_time": "10:00",
+            },
+            "B_DONE": {
+                "paragraph_index": 0,
+                "drug_name": "左氧氟沙星",
+                "claim_status": "completed",
+                "source_id": sid,
+                "evidence_quote": "10:00 左氧氟沙星已静滴完成。",
+                "evidence_status": "completed",
+                "evidence_time": "10:00",
+            },
+            "T_PAUSE_MISLABELED": {
+                "paragraph_index": 0,
+                "drug_name": "头孢曲松",
+                "claim_status": "completed",
+                "source_id": sid,
+                "evidence_quote": "09:00 头孢曲松因皮疹暂停",
+                "evidence_status": "completed",
+                "evidence_time": "09:00",
+            },
+            "U_10_DONE": {
+                "paragraph_index": 0,
+                "drug_name": "头孢曲松",
+                "claim_status": "completed",
+                "source_id": sid,
+                "evidence_quote": "10:00 头孢曲松已静滴完成",
+                "evidence_status": "completed",
+                "evidence_time": "10:00",
+            },
+            "SNEAKY_NO_TIME": {
+                "paragraph_index": 0,
+                "drug_name": "头孢曲松",
+                "claim_status": "completed",
+                "source_id": sid,
+                "evidence_quote": "头孢曲松已静滴完成",
+                "evidence_status": "completed",
+                "evidence_time": "",
+            },
+            "EMPTY_DRUG": {
+                "paragraph_index": 0,
+                "drug_name": "",
+                "claim_status": "completed",
+                "source_id": sid,
+                "evidence_quote": "09:00 头孢曲松已静滴完成。",
+                "evidence_status": "completed",
+                "evidence_time": "09:00",
+            },
+        }
+        calls: list[int] = []
+
+        async def _stub(prompt: str, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                out = {
+                    "title": "日常病程记录",
+                    "paragraphs": [{"text": body, "citation_ids": [sid]}],
+                    "extracted_plans": [],
+                    "medication_execution_evidence": [entries[k] for k in evidence_keys],
+                }
+            else:
+                out = {"verdicts": []}
+            return {"content": json.dumps(out, ensure_ascii=False)}
+
+        res = await svc.generate_daily_note(
+            CASE,
+            **kw,
+            selected_source_ids=[sid],
+            expected_catalog_version=prep["catalog_version"],
+            llm_caller=_stub,
+        )
+        if expect_calls is not None:
+            assert len(calls) == expect_calls, f"calls mismatch for {body} / {evidence_keys}: {len(calls)} != {expect_calls}"
+        assert res["paragraphs"][0]["needs_verify"] is expect_needs_verify, f"mismatch for {body} / {evidence_keys}"
+        assert res["quality_checks"]["passed"] is (not expect_needs_verify)
+
+    raw_mix = "09:00 头孢曲松已静滴完成。10:00 左氧氟沙星因皮疹暂停。"
+    raw_both_done = "09:00 头孢曲松已静滴完成。10:00 左氧氟沙星已静滴完成。"
+
+    # 1. Codex R5 场景一：多药联合表述（顿号 / “和” / “联合” / “+”），仅头孢证据均须拦截；两药均实证完成才放行
+    await _probe(raw_mix, "头孢曲松、左氧氟沙星均已静滴完成。", ("A", "B_PAUSED"), expect_needs_verify=True, expect_calls=1)
+    await _probe(raw_mix, "头孢曲松、左氧氟沙星均已静滴完成。", ("B_PAUSED", "A"), expect_needs_verify=True, expect_calls=1)
+    await _probe(raw_mix, "头孢曲松、左氧氟沙星均已静滴完成。", ("A",), expect_needs_verify=True, expect_calls=2)
+    await _probe(raw_mix, "头孢曲松和左氧氟沙星均已静滴完成。", ("A",), expect_needs_verify=True, expect_calls=2)
+    await _probe(raw_mix, "头孢曲松联合左氧氟沙星均已静滴完成。", ("A",), expect_needs_verify=True, expect_calls=2)
+    await _probe(raw_mix, "头孢曲松已静滴完成。", ("A",), expect_needs_verify=False, expect_calls=1)
+    await _probe(raw_both_done, "头孢曲松、左氧氟沙星均已静滴完成。", ("A", "B_DONE"), expect_needs_verify=False, expect_calls=1)
+
+    # 2. Codex R5 场景二：同药不同时间（句号与逗号分隔均须严格绑定对应分句时钟）
+    for sep in ("。", "，"):
+        events = f"09:00 头孢曲松因皮疹暂停{sep}10:00 头孢曲松已静滴完成。"
+        await _probe(events, "09:00 头孢曲松已静滴完成。", ("T_PAUSE_MISLABELED",), expect_needs_verify=True, expect_calls=1)
+        await _probe(events, "10:00 头孢曲松已静滴完成。", ("U_10_DONE",), expect_needs_verify=False, expect_calls=1)
+
+    # 3. 扩展对抗：同药逗号分隔时省略引文时钟企图借用 10:00、单分句声明双时点、空 drug_name、无机盐不互串
+    events_comma = "09:00 头孢曲松因皮疹暂停，10:00 头孢曲松已静滴完成。"
+    await _probe(events_comma, "09:00 头孢曲松已静滴完成。", ("SNEAKY_NO_TIME",), expect_needs_verify=True, expect_calls=1)
+    await _probe(events_comma, "09:00、10:00 头孢曲松均已静滴完成。", ("U_10_DONE",), expect_needs_verify=True, expect_calls=2)
+    await _probe(raw_mix, "头孢曲松已静滴完成，左氧氟沙星已静滴完成。", ("A", "EMPTY_DRUG"), expect_needs_verify=True, expect_calls=2)
+
+    assert svc._drug_matches_group("氯化钾", svc._normalize_drug_token("氯化钠")) is False
+    assert svc._drug_matches_group("头孢曲松", svc._normalize_drug_token("注射用头孢曲松钠")) is True
+    assert svc._drug_matches_group("头孢曲松", svc._normalize_drug_token("头孢曲松和左氧氟沙星")) is False
+
+
+
 
