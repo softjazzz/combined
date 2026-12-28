@@ -127,6 +127,22 @@ def build_source_binding(host: str, port: int | None, database: str, username: s
     return "cdm-read-v1:" + hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()
 
 
+def build_demo_source_binding(
+    source_id: str,
+    ward_id: str,
+    demo_clock: str,
+    pack_fingerprint: str,
+) -> str:
+    """统一临床演示病区来源绑定入口（不可逆摘要，与 cdm-read-v1 同源治理）。"""
+    identity = [
+        str(source_id or "").strip().lower(),
+        str(ward_id or "").strip().lower(),
+        str(demo_clock or "").strip(),
+        str(pack_fingerprint or "").strip().lower(),
+    ]
+    return "demo-ward-v1:" + hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
 def source_binding() -> str:
     """仅隔离不同临床源的持久缓存，不包含口令、passfile或患者数据。"""
     source = current_selection()

@@ -4,7 +4,7 @@ import asyncio
 import logging
 import os
 import time
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 
 from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
@@ -13,6 +13,8 @@ from ...database import clinical_connection
 from ...schemas.mdt_material import GenerateRequest
 from .. import clinical_sources, doctor_case_scope
 from ..case_material_snapshot import source_binding
+from ..clinical_demo_ward.clock import demo_context, is_demo_source_id
+from ..clinical_demo_ward.service import resolve_demo_worker_context
 from ..clinical_source_contract import KEYS
 from ..detached_task_runner import submit_detached_task
 from ..product_activation import ProductActivationError, get_product_activation_service
@@ -28,9 +30,19 @@ from .repository import MaterialRepository
 logger = logging.getLogger(__name__)
 
 
-def _selection(lease: Lease, case: dict):
+def _resolve_lease_source(lease: Lease, case: dict):
     if not generation_enabled():
         raise PermissionError
+    if is_demo_source_id(getattr(lease, "source_id", None)):
+        raw_request = getattr(lease, "request", None)
+        demo_meta = raw_request.get("_demo_context") if isinstance(raw_request, dict) else None
+        demo_ctx, selected = resolve_demo_worker_context(
+            source_id=str(lease.source_id),
+            binding=getattr(lease, "binding", None),
+            demo_meta=demo_meta,
+            actor_id=getattr(lease, "actor_id", None),
+        )
+        return demo_ctx, selected
     # 只保存来源名称和不可逆绑定，凭据按当前配置重新取得。登记的本地副本仍走原权限入口。
     if clinical_sources._registered_local_case(case):
         selected = clinical_sources.legacy_snapshot()
@@ -38,7 +50,19 @@ def _selection(lease: Lease, case: dict):
         selected = clinical_sources.snapshot(clinical_sources.configuration(), lease.source_id)
     if selected["id"] != lease.source_id:
         raise HTTPException(409, "mdt_source_changed")
+    return None, selected
+
+
+def _selection(lease: Lease, case: dict):
+    _, selected = _resolve_lease_source(lease, case)
     return selected
+
+
+@contextmanager
+def _bound_lease_source(lease: Lease, case: dict):
+    demo_ctx, selection = _resolve_lease_source(lease, case)
+    with demo_context(demo_ctx), clinical_connection.selected(selection):
+        yield demo_ctx, selection
 
 
 def _authorize(lease: Lease, case: dict):
@@ -62,7 +86,7 @@ def _authorize(lease: Lease, case: dict):
 
 
 def _verify_current(lease, case):
-    with clinical_connection.selected(_selection(lease, case)):
+    with _bound_lease_source(lease, case):
         return _authorize(lease, case)
 
 
@@ -95,7 +119,9 @@ class _JobClient:
 
 
 async def _generate(queue: JobQueue, lease: Lease):
-    body = GenerateRequest.model_validate(lease.request)
+    raw_req = dict(lease.request) if isinstance(lease.request, dict) else {}
+    raw_req.pop("_demo_context", None)
+    body = GenerateRequest.model_validate(raw_req)
     case = {k: getattr(body, k) for k in KEYS}
 
     async def progress(stage, percent, done=0, total=0):
@@ -105,8 +131,8 @@ async def _generate(queue: JobQueue, lease: Lease):
             raise PermissionError
 
     await progress("S1", 3)
-    selection = await asyncio.to_thread(_selection, lease, case)
-    with clinical_connection.selected(selection):
+    demo_ctx, selection = await asyncio.to_thread(_resolve_lease_source, lease, case)
+    with demo_context(demo_ctx), clinical_connection.selected(selection):
         user = await asyncio.to_thread(_authorize, lease, case)
         await progress("S2", 8)
         ctx = await asyncio.to_thread(
@@ -134,7 +160,7 @@ async def _generate(queue: JobQueue, lease: Lease):
             snapshot=ctx.snapshot,
             sources=ctx.sources,
             prepared=ctx.prepared,
-            inputs=lease.request,
+            inputs=raw_req,
             facts=bundle.facts,
             nominations=ctx.nominations,
             identity=ctx.privacy,

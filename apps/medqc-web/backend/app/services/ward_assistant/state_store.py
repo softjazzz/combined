@@ -103,7 +103,15 @@ def hospital_today() -> date:
 
 
 def _utc_now() -> datetime:
-    return datetime.now(timezone.utc).replace(microsecond=0)
+    from ..clinical_demo_ward.clock import get_demo_utc_now
+
+    return get_demo_utc_now()
+
+
+def _demo_cutoff_utc() -> datetime | None:
+    from ..clinical_demo_ward.clock import get_demo_utc_now, is_demo_active
+
+    return get_demo_utc_now() if is_demo_active() else None
 
 
 def _as_utc(dt: datetime | None) -> datetime | None:
@@ -363,7 +371,14 @@ def load_daily_note_draft(
                 )
             )
         ).scalar_one_or_none()
-        return _serialize_draft(row) if row is not None else None
+        if row is None:
+            return None
+        cutoff = _demo_cutoff_utc()
+        if cutoff is not None:
+            upd = _as_utc(row.updated_at)
+            if upd is not None and upd > cutoff:
+                return None
+        return _serialize_draft(row)
 
 
 def save_daily_note_draft(
@@ -573,11 +588,19 @@ def get_or_update_patient_state(
         ).scalar_one_or_none()
 
         if not has_mutation:
-            return (
-                _serialize_state(row)
-                if row is not None
-                else _default_state(actor, inst, src, pid, vid)
-            )
+            if row is None:
+                return _default_state(actor, inst, src, pid, vid)
+            cutoff = _demo_cutoff_utc()
+            if cutoff is not None:
+                upd = _as_utc(row.updated_at)
+                if upd is not None and upd > cutoff:
+                    return _default_state(actor, inst, src, pid, vid)
+                serialized = _serialize_state(row)
+                lv = _as_utc(row.last_viewed_at)
+                if lv is not None and lv > cutoff:
+                    serialized["last_viewed_at"] = None
+                return serialized
+            return _serialize_state(row)
 
         now = _utc_now()
         if row is None:
@@ -636,10 +659,20 @@ def load_patient_states_map(
         if inst:
             conds.append(WardPatientState.institute_id == inst)
         rows = sess.execute(select(WardPatientState).where(and_(*conds))).scalars().all()
-        return {
-            (r.institute_id, r.patient_id, r.visit_id): _serialize_state(r)
-            for r in rows
-        }
+        cutoff = _demo_cutoff_utc()
+        result: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for r in rows:
+            if cutoff is not None:
+                upd = _as_utc(r.updated_at)
+                if upd is not None and upd > cutoff:
+                    continue
+            serialized = _serialize_state(r)
+            if cutoff is not None:
+                lv = _as_utc(r.last_viewed_at)
+                if lv is not None and lv > cutoff:
+                    serialized["last_viewed_at"] = None
+            result[(r.institute_id, r.patient_id, r.visit_id)] = serialized
+        return result
 
 
 def batch_update_handover_order(
@@ -759,6 +792,9 @@ def get_global_watermark(
         if row is None or row.last_viewed_at is None:
             return None
         utc_dt = _as_utc(row.last_viewed_at)
+        cutoff = _demo_cutoff_utc()
+        if cutoff is not None and utc_dt is not None and utc_dt > cutoff:
+            return None
         return utc_dt.astimezone(_SHANGHAI_TZ) if utc_dt is not None else None
 
 
@@ -906,6 +942,13 @@ def list_todos(
             .scalars()
             .all()
         )
+        cutoff = _demo_cutoff_utc()
+        if cutoff is not None:
+            all_rows = [
+                r
+                for r in all_rows
+                if (_as_utc(r.created_at) is None or _as_utc(r.created_at) <= cutoff)
+            ]
         serialized_all = [_serialize_todo(r, today=ref_today) for r in all_rows]
         if case_authorizer is not None:
             auth_cache: dict[tuple[str, str, str], bool] = {}

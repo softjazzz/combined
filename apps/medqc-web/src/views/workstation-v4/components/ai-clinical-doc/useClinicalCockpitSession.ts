@@ -10,6 +10,7 @@
 import { computed, getCurrentScope, onScopeDispose, reactive, ref, watch } from 'vue'
 import { getActivePinia } from 'pinia'
 import { useAuthStore } from '@/stores/auth'
+import { getClinicalDemoWardContext } from '@/utils/clinical-demo-ward'
 import { clinicalSourceForRequest, onClinicalSourceChange } from '@/utils/clinical-source'
 import {
   COCKPIT_SESSION_KEY_PREFIX,
@@ -73,6 +74,10 @@ function currentActorKey(): string {
 
 function currentClinicalSourceKey(): string {
   try {
+    const demoCtx = getClinicalDemoWardContext()
+    if ((demoCtx.mode === 'standard' || demoCtx.mode === 'historical') && demoCtx.sourceId) {
+      return demoCtx.stateSourceId || demoCtx.sourceId
+    }
     if (typeof clinicalSourceForRequest === 'function') {
       return clinicalSourceForRequest('/api/v1/patient-panorama') || 'independent_cdm'
     }
@@ -167,6 +172,26 @@ export function useClinicalCockpitSession() {
       return
     }
     reloadFromStorage(nextActor, clinicalSourceId.value)
+  }
+
+  function clearCurrentSourceSession() {
+    starredTokens.clear()
+    for (const k of Object.keys(verifiedByCase)) delete verifiedByCase[k]
+    mdtHandoff.value = null
+    dischargeHandoff.value = null
+    wardRoundHandoff.value = null
+    if (
+      actorHash.value &&
+      actorHash.value !== 'anon' &&
+      typeof window !== 'undefined' &&
+      window.sessionStorage
+    ) {
+      try {
+        window.sessionStorage.removeItem(storageKey(actorHash.value, clinicalSourceId.value))
+      } catch {
+        // ignore storage errors
+      }
+    }
   }
 
   function resetAllForSourceChange(nextSource: string) {
@@ -360,6 +385,7 @@ export function useClinicalCockpitSession() {
     toggleStar,
     getVerifiedPlanIds,
     togglePlanVerified,
+    clearCurrentSourceSession,
     clearCaseHandoffs,
     stageMdtPoints,
     consumeMdtPoints,

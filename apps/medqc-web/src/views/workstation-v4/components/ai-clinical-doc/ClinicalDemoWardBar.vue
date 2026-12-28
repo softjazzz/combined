@@ -89,7 +89,7 @@
         <button
           type="button"
           class="mq-btn wa-btn-xs"
-          :disabled="busy || (!activeWard && !wardId)"
+          :disabled="busy || !activeWard || Boolean(sourceError)"
           data-testid="demo-ward-reset-btn"
           @click="emit('reset')"
         >

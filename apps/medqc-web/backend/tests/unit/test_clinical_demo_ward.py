@@ -813,3 +813,340 @@ def test_cross_source_cross_account_cross_ward_isolation_and_safe_reset(monkeypa
     )
     assert official_dis["exists"] is True
     assert official_dis["values"]["course"] == "正式出院记录手稿"
+
+
+def test_r2_clock_rollback_slicer_precision_manifest_guard_and_security_boundaries(
+    monkeypatch, tmp_path: Path
+):
+    """R2 专项回归：时钟回拨状态隔离、晚提交/修订与纯日期/+08切片、秒级缓存、强清单声明与红队安全边界。"""
+    from sqlalchemy import text
+    from app.services.clinical_demo_ward import service as demo_svc
+    from app.services.clinical_demo_ward.time_slicer import slice_cdm_tables_at_clock
+
+    user_box = {"user": DEMO_ADMIN}
+    client, _, isolated_dis = _make_test_app(monkeypatch, user_box)
+    case = {
+        "institute_id": STD_INSTITUTE_ID,
+        "patient_id": "DEMO_P001",
+        "visit_id": "DEMO_V001",
+    }
+
+    # 1. mark_viewed 必须写入演示业务时钟（严禁泄露真实墙上时钟），推进 Day 5 后新报告保持未读
+    h_d4 = _demo_headers(clock="2026-04-04T09:30:00")
+    mv = client.post(
+        "/api/v1/ward-assistant/watermark/mark-viewed",
+        json={"scope": "global"},
+        headers=h_d4,
+    )
+    assert mv.status_code == 200
+    assert mv.json()["data"]["last_viewed_at"].startswith("2026-04-04T09:30:00")
+
+    h_d5 = _demo_headers(clock="2026-04-05T09:30:00")
+    r_d5 = client.post(
+        "/api/v1/ward-assistant/roster",
+        json={"window": "since_last"},
+        headers=h_d5,
+    )
+    assert r_d5.status_code == 200
+    assert (r_d5.json()["data"]["summary"]["new_report_total"] or 0) > 0
+
+    # 2. Day 4 保存基线草稿/待办 -> Day 6 保存新草稿/待办 -> 回拨 Day 4 隐藏 Day 6 内容且保留 Day 4 有效历史
+    assert (
+        client.post(
+            "/api/v1/ward-assistant/todos",
+            json={**case, "content": "DAY4_TASK", "category": "memo", "due_date": "2026-04-04"},
+            headers=h_d4,
+        ).status_code
+        == 200
+    )
+    h_d6 = _demo_headers(clock="2026-04-06T09:30:00")
+    assert (
+        client.put(
+            "/api/v1/discharge-records/draft-session",
+            json={
+                **case,
+                "expected_revision": 0,
+                "material_version": "v-day6",
+                "values": {"course": "DAY6_RESULT"},
+            },
+            headers=h_d6,
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/v1/ward-assistant/todos",
+            json={**case, "content": "DAY6_TASK", "category": "memo", "due_date": "2026-04-06"},
+            headers=h_d6,
+        ).status_code
+        == 200
+    )
+    # 顺时在 Day 6 均可见 Day 4 与 Day 6 待办
+    d6_todos = [
+        t["content"]
+        for t in client.get("/api/v1/ward-assistant/todos?bucket=all", headers=h_d6).json()["data"]["items"]
+    ]
+    assert "DAY4_TASK" in d6_todos and "DAY6_TASK" in d6_todos
+
+    # 回拨至 Day 4：Day 6 待办与出院草稿均不可见，Day 4 有效历史仍保留
+    d4_todos = [
+        t["content"]
+        for t in client.get("/api/v1/ward-assistant/todos?bucket=all", headers=h_d4).json()["data"]["items"]
+    ]
+    assert "DAY4_TASK" in d4_todos and "DAY6_TASK" not in d4_todos
+    d4_draft = client.post("/api/v1/discharge-records/draft-session/load", json=case, headers=h_d4).json()["data"]
+    assert d4_draft["exists"] is False
+    assert "DAY6_RESULT" not in json.dumps(d4_draft, ensure_ascii=False)
+
+    # 3. 严格时点切片：12:00 晚提交/修订医嘱、12:00 晚记录病程、纯日期、PG +08、同分钟秒级缓存
+    ctx, sel = demo_svc.resolve_demo_request_context(
+        current_user=DEMO_ADMIN,
+        requested_source_id=DEMO_STANDARD_SOURCE_ID,
+        requested_ward_id=WARD_SURGERY_ID,
+        requested_clock="2026-04-04T09:30:00",
+    )
+    earlier, later = "2026-04-04T08:30:00", "2026-04-04T12:00:00"
+    strict_tables = {
+        "inpat_registration": [
+            {**case, "admission_datetime": "2026-04-01 10:00:00+08", "discharge_datetime": "2026-04-07"}
+        ],
+        "diagnosis": [
+            {**case, "diagnosis_name": "Day7未来诊断", "diagnosis_time": "2026-04-07"},
+            {**case, "diagnosis_name": "Day7未来+08诊断", "diagnosis_time": "2026-04-07 09:00:00+08"},
+            {**case, "diagnosis_name": "Day1合法诊断", "diagnosis_time": "2026-04-01 10:30:00+08"},
+        ],
+        "inpat_drug_order": [
+            {**case, "prescribed_datetime": earlier, "submit_datetime": later, "order_id": "late_submit"},
+            {**case, "prescribed_datetime": earlier, "last_modified_datetime": later, "order_id": "late_revision", "order_status": "已执行"},
+        ],
+        "daily_course_record": [
+            {**case, "round_datetime": earlier, "record_datetime": later, "record_content": "late_note"},
+            {**case, "record_datetime": "2026-04-03 10:00:00+08", "record_content": "valid_tz_note"},
+        ],
+    }
+    sliced = slice_cdm_tables_at_clock(strict_tables, demo_now=ctx.demo_now)
+    assert len(sliced["inpat_registration"]) == 1
+    assert sliced["inpat_registration"][0]["discharge_datetime"] is None
+    assert sliced["inpat_registration"][0]["patient_status"] == "在院"
+    assert [d["diagnosis_name"] for d in sliced["diagnosis"]] == ["Day1合法诊断"]
+    assert sliced["inpat_drug_order"] == []
+    assert [r["record_content"] for r in sliced["daily_course_record"]] == ["valid_tz_note"]
+
+    # 同分钟回退（09:30:45 -> 09:30:00）须与冷缓存一致
+    sec_tables = {
+        "inpat_registration": [{**case, "admission_datetime": "2026-04-01T10:00:00"}],
+        "daily_course_record": [{**case, "record_datetime": "2026-04-04T09:30:30", "record_content": "half_minute"}],
+    }
+    monkeypatch.setattr(demo_svc, "get_standard_ward_tables", lambda _: sec_tables)
+    clear_sliced_engine_cache()
+
+    def _count_at(sec: str) -> int:
+        eng = demo_svc.get_demo_clinical_engine(dict(sel, demo_clock=f"2026-04-04T09:30:{sec}"))
+        with eng.connect() as conn:
+            return int(conn.execute(text("SELECT COUNT(*) FROM daily_course_record")).scalar() or 0)
+
+    assert [_count_at("45"), _count_at("00")] == [1, 0]
+    clear_sliced_engine_cache()
+    assert _count_at("00") == 0
+
+    # 4. 历史数据包缺失 deidentified 或 contract_version 必须拒绝（HTTP 503 + demo_historical_source_unavailable）
+    pack_dir = _create_historical_demo_pack(tmp_path)
+    monkeypatch.setenv("DEMO_HISTORICAL_PACK_PATH", str(pack_dir))
+    manifest_path = pack_dir / "manifest.json"
+    full_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+    for missing_key in ("deidentified", "contract_version"):
+        manifest_path.write_text(
+            json.dumps({k: v for k, v in full_doc.items() if k != missing_key}),
+            encoding="utf-8",
+        )
+        resp = client.put(
+            "/api/v1/clinical-demo-ward/session",
+            json={"demo_mode": "historical", "ward_id": "hist_ward_gi", "demo_clock": "2026-05-03T09:00:00"},
+        )
+        assert resp.status_code == 503
+        assert resp.json()["detail"]["code"] == "demo_historical_source_unavailable"
+        assert resp.json()["detail"]["fallback_blocked"] is True
+    # 恢复合法清单可正常启用（正对照）
+    manifest_path.write_text(json.dumps(full_doc), encoding="utf-8")
+    ok_resp = client.put(
+        "/api/v1/clinical-demo-ward/session",
+        json={"demo_mode": "historical", "ward_id": "hist_ward_gi", "demo_clock": "2026-05-03T09:00:00"},
+    )
+    assert ok_resp.status_code == 200
+
+    # 5. 红队安全边界：emr_render 跨病区/生产病例 403、/style-profiles 403、draft_store 下划线隔离
+    r_emr_cross = client.get(
+        f"/api/v1/emr/DEMO_V101/documents?institute_id={STD_INSTITUTE_ID}&patient_id=DEMO_P101&visit_id=DEMO_V101",
+        headers=h_d4,
+    )
+    assert r_emr_cross.status_code == 403
+    r_emr_prod = client.get(
+        "/api/v1/emr/V_PROD/documents?institute_id=HOSP_OFFICIAL_01&patient_id=P_PROD&visit_id=V_PROD",
+        headers=h_d4,
+    )
+    assert r_emr_prod.status_code == 403
+    r_style = client.put(
+        "/api/v1/discharge-records/style-profiles/default",
+        json={"detail_level": "concise"},
+        headers=h_d4,
+    )
+    assert r_style.status_code == 403
+
+    # draft_store clear_scoped 严禁因 SQLite LIKE 下划线通配误删其他病区
+    from app.services.clinical_demo_ward.clock import DemoWardContext, demo_context
+
+    fake_ctx_a = DemoWardContext(
+        mode="standard",
+        source_id=DEMO_STANDARD_SOURCE_ID,
+        state_source_id="demo:standard:demo_ward_a",
+        ward_id="demo_ward_a",
+        demo_now=ctx.demo_now,
+        binding="b-a",
+    )
+    fake_ctx_x = DemoWardContext(
+        mode="standard",
+        source_id=DEMO_STANDARD_SOURCE_ID,
+        state_source_id="demo:standard:demoXwardXa",
+        ward_id="demoxwardxa",
+        demo_now=ctx.demo_now,
+        binding="b-x",
+    )
+    with demo_context(fake_ctx_a):
+        isolated_dis.save_session("actor-like", case, expected_revision=0, material_version="v1", values={"course": "A"})
+    with demo_context(fake_ctx_x):
+        isolated_dis.save_session("actor-like", case, expected_revision=0, material_version="v1", values={"course": "X"})
+    removed = isolated_dis.clear_scoped("actor-like", source_scope="demo:standard:demo_ward_a")
+    assert removed == 1
+    with demo_context(fake_ctx_x):
+        assert isolated_dis.load_session("actor-like", case)["exists"] is True
+
+
+def test_r2_mdt_demo_worker_embedded_and_standalone_consumption(monkeypatch):
+    """R2 专项回归：验证演示病区 MDT 后台消费（内嵌与独立路径共享 worker.run_lease）固化时钟/病区/包版本，并拒绝篡改绑定。"""
+    import asyncio
+    from types import SimpleNamespace
+    from app.services.clinical_demo_ward import service as demo_svc
+    from app.services.mdt_material import runner as mdt_runner, worker as mdt_worker
+    from app.services.mdt_material.jobs import Lease
+
+    ctx, sel = demo_svc.resolve_demo_request_context(
+        current_user=DEMO_ADMIN,
+        requested_source_id=DEMO_STANDARD_SOURCE_ID,
+        requested_ward_id=WARD_SURGERY_ID,
+        requested_clock="2026-04-04T09:30:00",
+    )
+    case = {
+        "institute_id": STD_INSTITUTE_ID,
+        "patient_id": "DEMO_P002",
+        "visit_id": "DEMO_V002",
+    }
+    monkeypatch.setattr(mdt_worker, "generation_enabled", lambda: True)
+    monkeypatch.setattr(mdt_worker.clinical_sources, "configuration", lambda: None)
+    monkeypatch.setattr(mdt_worker.clinical_sources, "_registered_local_case", lambda _case: False)
+    monkeypatch.setattr(mdt_worker, "get_product_activation_service", lambda: SimpleNamespace(enforce=lambda: None))
+
+    # 1. 验证独立选择入口 _selection 正确恢复演示病区上下文
+    lease_ok = Lease(
+        job_id="job-demo-1",
+        material_id="mat-demo-1",
+        actor_id=DEMO_ADMIN["id"],
+        source_id=ctx.state_source_id,
+        binding=ctx.binding,
+        token="tok-1",
+        request={
+            **case,
+            "mode": "live",
+            "scene": "internal",
+            "length": "standard",
+            "cutoff_time": "2026-04-04T09:30:00+08:00",
+            "source_content_hash": "demo-hash-001",
+            "source_token": "demo-token-001",
+            "discussion_points": [{"text": "明确肝门占位定性与减黄方案", "origin": "doctor"}],
+            "departments": ["肝胆胰外科", "肿瘤科"],
+            "confirmed": True,
+            "_demo_context": {
+                "mode": ctx.mode,
+                "source_id": ctx.source_id,
+                "ward_id": ctx.ward_id,
+                "demo_clock": "2026-04-04T09:30:00",
+                "pack_fingerprint": ctx.pack_fingerprint,
+            },
+        },
+    )
+    selected = mdt_worker._selection(lease_ok, case)
+    assert selected["id"] == DEMO_STANDARD_SOURCE_ID
+    assert selected["binding"] == ctx.binding
+    assert selected["demo_clock"] == "2026-04-04T09:30:00"
+
+    # 2. 验证篡改 binding 或包指纹时强制抛出 409 mdt_source_changed（绝不切正式源）
+    lease_bad_binding = Lease(**{**lease_ok.__dict__, "binding": "demo-ward-v1:tampered"})
+    with pytest.raises(Exception) as exc_info:
+        mdt_worker._selection(lease_bad_binding, case)
+    assert getattr(exc_info.value, "status_code", None) == 409
+
+    # 3. 模拟模型端到端执行 run_lease（与内嵌 runner._run_lease_in_thread 复用同一入口）
+    seen_demo_clocks: list[str] = []
+    completed_payload: dict[str, Any] = {}
+    failed_codes: list[str] = []
+
+    class _FakeQueue:
+        lease_seconds = 60
+
+        def progress(self, *_args, **_kwargs):
+            return True
+
+        def heartbeat(self, *_args, **_kwargs):
+            return True
+
+        def complete(self, _lease, **kwargs):
+            completed_payload.update(kwargs)
+            return True
+
+        def fail(self, _lease, code):
+            failed_codes.append(code)
+            return True
+
+    def _fake_revalidate(body, *, user, roles, source_id, for_model=True):
+        from app.services.clinical_demo_ward.clock import get_demo_context
+
+        active = get_demo_context()
+        assert active is not None
+        seen_demo_clocks.append(active.demo_now.isoformat(timespec="seconds"))
+        return SimpleNamespace(
+            snapshot=SimpleNamespace(documents=[]),
+            sources=SimpleNamespace(binding_key=ctx.binding),
+            prepared=SimpleNamespace(mode="inpatient_live"),
+            nominations={},
+            privacy=SimpleNamespace(),
+            staff_names=set(),
+            registration={},
+        )
+
+    async def _fake_extract(*_args, **_kwargs):
+        return SimpleNamespace(facts=[], segments=[], downgraded=0, cache_hits=0)
+
+    async def _fake_generate_draft(*_args, **_kwargs):
+        return {
+            "content_json": {"sections": [], "warnings": []},
+            "evidence_json": {},
+            "stats_json": {},
+            "model_info_json": {"model": "fake-mdt-model"},
+        }
+
+    monkeypatch.setattr(mdt_worker.context, "revalidate", _fake_revalidate)
+    monkeypatch.setattr(mdt_worker.context, "model_client", lambda: SimpleNamespace(model="fake-mdt-model", http_max_concurrency=2))
+    monkeypatch.setattr(mdt_worker, "extract_facts", _fake_extract)
+    monkeypatch.setattr(mdt_worker, "generate_draft", _fake_generate_draft)
+    monkeypatch.setattr(mdt_worker, "model_key", lambda _c: "fake-mdt-model")
+
+    # 独立消费路径 run_lease
+    ok_standalone = asyncio.run(mdt_worker.run_lease(_FakeQueue(), lease_ok))
+    assert ok_standalone is True
+    assert failed_codes == []
+    assert seen_demo_clocks == ["2026-04-04T09:30:00"]
+    assert completed_payload["model_info"]["model"] == "fake-mdt-model"
+
+    # 内嵌消费路径 runner._run_lease_in_thread
+    ok_embedded = mdt_runner._run_lease_in_thread(_FakeQueue(), lease_ok)
+    assert ok_embedded is True
+    assert seen_demo_clocks == ["2026-04-04T09:30:00", "2026-04-04T09:30:00"]

@@ -70,7 +70,71 @@ class DraftRevisionConflictError(RuntimeError):
 
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).replace(tzinfo=None).isoformat(timespec="seconds") + "Z"
+    from ..clinical_demo_ward.clock import get_demo_utc_now
+
+    return get_demo_utc_now().replace(tzinfo=None).isoformat(timespec="seconds") + "Z"
+
+
+def _parse_utc_iso(value: Any) -> datetime | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _apply_demo_clock_visibility(
+    actor: str,
+    tri_str: str,
+    existing: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """演示模式下时钟回拨时隐藏未来草稿；若历史快照中存在 <= demo_now 的旧版则还原该时点视图。"""
+    if existing is None:
+        return _empty_session(actor, tri_str)
+    from ..clinical_demo_ward.clock import get_demo_utc_now, is_demo_active
+
+    if not is_demo_active():
+        return deepcopy(existing)
+
+    cutoff = get_demo_utc_now()
+    upd = _parse_utc_iso(existing.get("updated_at"))
+    if upd is None or upd <= cutoff:
+        return deepcopy(existing)
+
+    history = existing.get("history") or []
+    visible_history: list[dict[str, Any]] = []
+    for snap in history:
+        snap_dt = _parse_utc_iso(snap.get("saved_at"))
+        if snap_dt is not None and snap_dt <= cutoff:
+            visible_history.append(snap)
+    if not visible_history:
+        return _empty_session(actor, tri_str)
+
+    latest = visible_history[-1]
+    prior_history = visible_history[:-1]
+    return {
+        "exists": True,
+        "actor_id": actor,
+        "tri_key": tri_str,
+        "draft_revision": int(latest.get("draft_revision") or 0),
+        "material_version": str(latest.get("material_version") or ""),
+        "values": deepcopy(latest.get("values", {})),
+        "confirmed_supplements": deepcopy(latest.get("confirmed_supplements", [])),
+        "manual_ranges": deepcopy(latest.get("manual_ranges", {})),
+        "medication_decision": str(latest.get("medication_decision") or "pending"),
+        "none_reason": str(latest.get("none_reason") or ""),
+        "history": deepcopy(prior_history),
+        "history_count": len(prior_history),
+        "updated_at": latest.get("saved_at"),
+        "last_changed_fields": [],
+        "last_action": str(latest.get("action") or "save"),
+    }
 
 
 def _validate_scope(actor_id: str, tri_key: Any) -> tuple[str, str]:
@@ -381,13 +445,9 @@ class DraftSessionStore:
                     existing = self._read_sqlite(conn, (actor, tri_str))
                 finally:
                     conn.close()
-                if existing is None:
-                    return _empty_session(actor, tri_str)
-                return deepcopy(existing)
+                return _apply_demo_clock_visibility(actor, tri_str, existing)
             existing = self._sessions.get((actor, tri_str))
-            if existing is None:
-                return _empty_session(actor, tri_str)
-            return deepcopy(existing)
+            return _apply_demo_clock_visibility(actor, tri_str, existing)
 
     def save_session(
         self,
@@ -695,8 +755,8 @@ class DraftSessionStore:
                 try:
                     conn.execute("BEGIN IMMEDIATE")
                     cur = conn.execute(
-                        "DELETE FROM discharge_draft_sessions WHERE actor_id = ? AND tri_key LIKE ?",
-                        (clean_actor, f"{prefix}%"),
+                        "DELETE FROM discharge_draft_sessions WHERE actor_id = ? AND substr(tri_key, 1, ?) = ?",
+                        (clean_actor, len(prefix), prefix),
                     )
                     removed = max(removed, int(cur.rowcount or 0))
                     conn.execute("COMMIT")

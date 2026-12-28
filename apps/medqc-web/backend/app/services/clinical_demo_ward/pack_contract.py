@@ -1,15 +1,16 @@
 """临床演示病区数据包合同校验（clinical_demo_pack_v1，业务端与同步端共用）。"""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import re
 from typing import Any, Literal, Mapping
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
 CONTRACT_VERSION = "clinical_demo_pack_v1"
+_SHANGHAI_TZ = timezone(timedelta(hours=8))
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
 _SAFE_INSTITUTE_PREFIXES = {
     "standard": "DEMO_STD_",
@@ -20,7 +21,11 @@ _SAFE_INSTITUTE_PREFIXES = {
 def parse_demo_clock(value: str | datetime) -> datetime:
     """解析演示业务时钟并归一化为东八区 naive datetime（精确到秒）。"""
     if isinstance(value, datetime):
-        dt = value.replace(tzinfo=None) if value.tzinfo is None else value.astimezone().replace(tzinfo=None)
+        dt = (
+            value.replace(tzinfo=None)
+            if value.tzinfo is None
+            else value.astimezone(_SHANGHAI_TZ).replace(tzinfo=None)
+        )
         return dt.replace(microsecond=0)
     raw = str(value or "").strip()
     if not raw:
@@ -35,9 +40,7 @@ def parse_demo_clock(value: str | datetime) -> datetime:
     except ValueError as exc:
         raise ValueError("invalid_demo_clock_format") from exc
     if parsed.tzinfo is not None:
-        from datetime import timedelta, timezone
-
-        parsed = parsed.astimezone(timezone(timedelta(hours=8))).replace(tzinfo=None)
+        parsed = parsed.astimezone(_SHANGHAI_TZ).replace(tzinfo=None)
     return parsed.replace(microsecond=0)
 
 
@@ -117,11 +120,12 @@ class DemoWardDefinition(BaseModel):
 class DemoPackManifest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    contract_version: Literal["clinical_demo_pack_v1"] = CONTRACT_VERSION
+    # 必须由数据包清单显式声明，严禁通过默认值放行缺失字段
+    contract_version: Literal["clinical_demo_pack_v1"] = Field(...)
     pack_id: str = Field(..., min_length=2, max_length=64)
     pack_name: str = Field(..., min_length=2, max_length=120)
     source_mode: Literal["standard", "historical"]
-    deidentified: bool = True
+    deidentified: StrictBool = Field(...)
     generated_at: str = Field(default="", max_length=40)
     wards: list[DemoWardDefinition] = Field(..., min_length=1, max_length=20)
 

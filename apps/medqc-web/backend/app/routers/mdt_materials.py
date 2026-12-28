@@ -172,6 +172,15 @@ def submit(
             raise HTTPException(409, "mdt_source_changed")
         data = body.model_dump(mode="json")
         data["cutoff_time"] = ctx.snapshot.cutoff_time.isoformat()
+        demo_ctx = getattr(request.state, "demo_ward_context", None)
+        if demo_ctx is not None:
+            data["_demo_context"] = {
+                "mode": demo_ctx.mode,
+                "source_id": demo_ctx.source_id,
+                "ward_id": demo_ctx.ward_id,
+                "demo_clock": demo_ctx.demo_now.isoformat(timespec="seconds"),
+                "pack_fingerprint": demo_ctx.pack_fingerprint,
+            }
         reauthorize(owner["actor_id"], case)
         ref = repository().submit_material(**owner, request=data)
         mdt_runner.ensure_started(request.app)

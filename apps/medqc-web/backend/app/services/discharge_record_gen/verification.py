@@ -50,7 +50,9 @@ def verify_prescriptions(material, begin, end, blockers):
     keys = {str(row.get("prescription_id") or "") for row in active}
     if not keys or "" in keys or len(keys) != len(active):
         return reject("处方编号缺失或重复")
-    cutoff = instant(end, end=True) if end else datetime.now(HOSPITAL_TIMEZONE).replace(tzinfo=None)
+    from ..clinical_demo_ward.clock import effective_hospital_now_naive
+
+    cutoff = instant(end, end=True) if end else effective_hospital_now_naive()
     for row in active:
         if row.get("canceled_time") or row.get("canceled_datetime"):
             return reject("处方状态与撤销时间冲突")

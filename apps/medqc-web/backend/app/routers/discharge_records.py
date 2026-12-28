@@ -437,9 +437,13 @@ def _read(request, user, payload):
     scope = get_case_access_scope(request)
     if scope is None and not roles.intersection({"admin", "super_admin", "qc_manager", "sync_admin"}):
         raise HTTPException(403, "无法核验当前病例范围")
+    from ..core.demo_policy import can_use_clinical_demo_ward
+    from ..services.clinical_demo_ward.clock import get_demo_context
+
     can_review = (
         ("doctor" in roles and isinstance(scope, DoctorCaseScope))
         or is_demo_business_full_access(user)
+        or (get_demo_context() is not None and can_use_clinical_demo_ward(user))
     )
     if isinstance(
         payload,

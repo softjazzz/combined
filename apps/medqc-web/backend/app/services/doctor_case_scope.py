@@ -566,6 +566,8 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
         return  # 路由在取材前核验完整三键
     if not (user_roles & _SCOPED_ACCESS_ROLES):
         return
+    if request.method == "GET" and path == "/api/v1/clinical-demo-ward/status":
+        return
     is_dept_readonly = bool(user_roles & DEPARTMENT_READONLY_ROLES)
     is_latest_result_read = (
         is_dept_readonly

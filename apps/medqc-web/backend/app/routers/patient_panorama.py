@@ -530,6 +530,10 @@ def _load_authorized_qc_result(
     visit_id: str,
 ) -> dict[str, Any] | None:
     """只读读取当前病例最新客户安全质控结果（严格复用东华回执证明校验，无权或缺失返回 None）。"""
+    from ..services.clinical_demo_ward.clock import is_demo_active
+
+    if is_demo_active():
+        return None
     from ..services.custom_qc_workspace_service import CustomQCWorkspaceService
     from ..services.saved_result_access import result_view_needs_donghua_proof
 
@@ -857,9 +861,9 @@ async def batch_inpatient_signals(
         cases=authorized,
         lookback_hours=payload.lookback_hours,
     )
-    from datetime import datetime, timezone, timedelta
+    from ..services.clinical_demo_ward.clock import effective_hospital_now_naive
 
-    now_str = datetime.now(timezone(timedelta(hours=8))).replace(tzinfo=None, microsecond=0).isoformat(timespec="seconds")
+    now_str = effective_hospital_now_naive().isoformat(timespec="seconds")
     return success_response(
         data={
             "scope_title": scope_title,

@@ -8,12 +8,14 @@ from fastapi import HTTPException
 from sqlalchemy.engine import Engine
 
 from ...core.demo_policy import can_use_clinical_demo_ward
+from ...database.clinical_connection import build_demo_source_binding
 from .clock import (
     DEMO_HISTORICAL_SOURCE_ID,
     DEMO_STANDARD_SOURCE_ID,
     DemoMode,
     DemoWardContext,
     build_demo_state_source_id,
+    parse_demo_state_source_id,
 )
 from .historical_loader import (
     DemoHistoricalSourceUnavailableError,
@@ -48,9 +50,16 @@ ALLOWED_DEMO_EXACT_GET_PATHS: frozenset[str] = frozenset(
 )
 
 
+BLOCKED_DEMO_API_PREFIXES: tuple[str, ...] = (
+    "/api/v1/discharge-records/style-profiles",
+)
+
+
 def is_path_allowed_for_demo_source(path: str, method: str) -> bool:
     clean_path = str(path or "").strip()
     clean_method = str(method or "GET").strip().upper()
+    if any(clean_path == prefix or clean_path.startswith(prefix + "/") for prefix in BLOCKED_DEMO_API_PREFIXES):
+        return False
     if any(clean_path == prefix or clean_path.startswith(prefix + "/") for prefix in ALLOWED_DEMO_API_PREFIXES):
         return True
     if clean_method == "GET" and clean_path in ALLOWED_DEMO_EXACT_GET_PATHS:
@@ -84,7 +93,8 @@ def _load_manifest_for_mode(
         raise HTTPException(
             status_code=503,
             detail={
-                "code": inspection.reason_code or "demo_historical_source_unavailable",
+                "code": "demo_historical_source_unavailable",
+                "reason_code": inspection.reason_code or "demo_historical_source_unavailable",
                 "message": inspection.message,
                 "fallback_blocked": True,
             },
@@ -193,7 +203,7 @@ def build_demo_ward_status(
         ward_id = ward.ward_id
         demo_clock_str = resolved_dt.isoformat(timespec="seconds")
         source_id = DEMO_STANDARD_SOURCE_ID
-        state_source_id = build_demo_state_source_id("standard", ward.ward_id)
+        state_source_id = build_demo_state_source_id("standard", ward.ward_id, std_manifest.fingerprint())
         active_milestone = _describe_milestone(ward, resolved_dt)
     elif demo_mode == "historical":
         source_id = DEMO_HISTORICAL_SOURCE_ID
@@ -205,7 +215,7 @@ def build_demo_ward_status(
             resolved_dt = _resolve_clamped_clock(ward, demo_clock_str)
             ward_id = ward.ward_id
             demo_clock_str = resolved_dt.isoformat(timespec="seconds")
-            state_source_id = build_demo_state_source_id("historical", ward.ward_id)
+            state_source_id = build_demo_state_source_id("historical", ward.ward_id, hist_info.manifest.fingerprint())
             active_milestone = _describe_milestone(ward, resolved_dt)
 
     return {
@@ -318,7 +328,7 @@ def reset_demo_ward_scenario(
         )
     manifest, _ = _load_manifest_for_mode(active_mode)
     ward = _pick_ward(manifest, ward_id or saved.get("ward_id"))
-    state_source_id = build_demo_state_source_id(active_mode, ward.ward_id)
+    state_source_id = build_demo_state_source_id(active_mode, ward.ward_id, manifest.fingerprint())
     deleted = reset_actor_demo_ward_state(
         actor_id=actor_id,
         state_source_id=state_source_id,
@@ -360,13 +370,13 @@ def resolve_demo_request_context(
 
     ward = _pick_ward(manifest, requested_ward_id or fallback_ward)
     demo_now = _resolve_clamped_clock(ward, requested_clock or fallback_clock)
-    state_source_id = build_demo_state_source_id(mode, ward.ward_id)
+    pack_fp = manifest.fingerprint()
+    state_source_id = build_demo_state_source_id(mode, ward.ward_id, pack_fp)
     allowed_cases = frozenset(
         (c.institute_id, c.patient_id, c.visit_id) for c in ward.cases
     )
     demo_clock_iso = demo_now.isoformat(timespec="seconds")
-    pack_fp = manifest.fingerprint()
-    binding = f"demo-ward-v1:{clean_source}:{ward.ward_id}:{demo_clock_iso}:{pack_fp}"
+    binding = build_demo_source_binding(clean_source, ward.ward_id, demo_clock_iso, pack_fp)
 
     ctx = DemoWardContext(
         mode=mode,
@@ -375,6 +385,7 @@ def resolve_demo_request_context(
         ward_id=ward.ward_id,
         demo_now=demo_now,
         binding=binding,
+        pack_fingerprint=pack_fp,
         allowed_cases=allowed_cases,
     )
     selection = {
@@ -386,6 +397,85 @@ def resolve_demo_request_context(
         "demo_ward_id": ward.ward_id,
         "demo_clock": demo_clock_iso,
         "demo_state_source_id": state_source_id,
+        "demo_pack_fingerprint": pack_fp,
+        "demo_hist_source_kind": hist_info.source_kind if hist_info else "synthetic",
+    }
+    return ctx, selection
+
+
+def resolve_demo_worker_context(
+    *,
+    source_id: str,
+    binding: str | None = None,
+    demo_meta: Mapping[str, Any] | None = None,
+    actor_id: str | None = None,
+) -> tuple[DemoWardContext, dict[str, Any]]:
+    """供 MDT 后台消费器（内嵌与独立进程）按提交时固化的演示病区、时钟与包版本恢复只读上下文。"""
+    parsed = parse_demo_state_source_id(source_id)
+    if parsed is None:
+        raise HTTPException(409, "mdt_source_changed")
+    mode, ward_id, state_fp = parsed
+    clean_source = DEMO_STANDARD_SOURCE_ID if mode == "standard" else DEMO_HISTORICAL_SOURCE_ID
+
+    if isinstance(demo_meta, Mapping):
+        meta_mode = str(demo_meta.get("mode") or "").strip().lower()
+        meta_ward = str(demo_meta.get("ward_id") or "").strip().lower()
+        if (meta_mode and meta_mode != mode) or (meta_ward and meta_ward != ward_id):
+            raise HTTPException(409, "mdt_source_changed")
+
+    manifest, hist_info = _load_manifest_for_mode(mode)
+    pack_fp = manifest.fingerprint()
+    if state_fp and not pack_fp.startswith(state_fp):
+        raise HTTPException(409, "mdt_source_changed")
+    if isinstance(demo_meta, Mapping):
+        meta_fp = str(demo_meta.get("pack_fingerprint") or "").strip().lower()
+        if meta_fp and meta_fp != pack_fp:
+            raise HTTPException(409, "mdt_source_changed")
+
+    ward = next((w for w in manifest.wards if w.ward_id == ward_id), None)
+    if ward is None:
+        raise HTTPException(409, "mdt_source_changed")
+
+    requested_clock = None
+    if isinstance(demo_meta, Mapping) and demo_meta.get("demo_clock"):
+        requested_clock = str(demo_meta.get("demo_clock")).strip()
+    elif actor_id:
+        try:
+            saved = get_actor_demo_session(str(actor_id).strip())
+            if saved.get("demo_mode") == mode and saved.get("ward_id") == ward.ward_id:
+                requested_clock = saved.get("demo_clock") or None
+        except Exception:
+            requested_clock = None
+    demo_now = _resolve_clamped_clock(ward, requested_clock)
+    demo_clock_iso = demo_now.isoformat(timespec="seconds")
+    expected_binding = build_demo_source_binding(clean_source, ward.ward_id, demo_clock_iso, pack_fp)
+    if binding and str(binding).strip() != expected_binding:
+        raise HTTPException(409, "mdt_source_changed")
+
+    resolved_state_source_id = build_demo_state_source_id(mode, ward.ward_id, pack_fp)
+    if str(source_id).strip().lower() != resolved_state_source_id and state_fp:
+        raise HTTPException(409, "mdt_source_changed")
+
+    allowed_cases = frozenset((c.institute_id, c.patient_id, c.visit_id) for c in ward.cases)
+    ctx = DemoWardContext(
+        mode=mode,
+        source_id=clean_source,
+        state_source_id=resolved_state_source_id,
+        ward_id=ward.ward_id,
+        demo_now=demo_now,
+        binding=expected_binding,
+        pack_fingerprint=pack_fp,
+        allowed_cases=allowed_cases,
+    )
+    selection = {
+        "id": clean_source,
+        "version": 1,
+        "name": f"演示病区 · {ward.ward_name}",
+        "binding": expected_binding,
+        "demo_mode": mode,
+        "demo_ward_id": ward.ward_id,
+        "demo_clock": demo_clock_iso,
+        "demo_state_source_id": resolved_state_source_id,
         "demo_pack_fingerprint": pack_fp,
         "demo_hist_source_kind": hist_info.source_kind if hist_info else "synthetic",
     }
@@ -404,7 +494,8 @@ def get_demo_clinical_engine(selection: Mapping[str, Any]) -> Engine:
         raise HTTPException(status_code=503, detail="demo_clinical_source_context_invalid")
 
     demo_now = parse_demo_clock(clock_str)
-    cache_key = (source_id, ward_id, demo_now.isoformat(timespec="minutes"), pack_fp)
+    # 按秒粒度隔离引擎缓存，避免同分钟内回拨时钟（如 09:30:45 -> 09:30:00）误命中旧缓存
+    cache_key = (source_id, ward_id, demo_now.isoformat(timespec="seconds"), pack_fp)
 
     if mode == "standard":
         manifest = get_standard_demo_manifest()
@@ -423,7 +514,8 @@ def get_demo_clinical_engine(selection: Mapping[str, Any]) -> Engine:
         raise HTTPException(
             status_code=503,
             detail={
-                "code": inspection.reason_code or "demo_historical_source_unavailable",
+                "code": "demo_historical_source_unavailable",
+                "reason_code": inspection.reason_code or "demo_historical_source_unavailable",
                 "message": inspection.message,
                 "fallback_blocked": True,
             },
@@ -435,7 +527,12 @@ def get_demo_clinical_engine(selection: Mapping[str, Any]) -> Engine:
     except DemoHistoricalSourceUnavailableError as exc:
         raise HTTPException(
             status_code=503,
-            detail={"code": exc.code, "message": exc.message, "fallback_blocked": True},
+            detail={
+                "code": "demo_historical_source_unavailable",
+                "reason_code": exc.code,
+                "message": exc.message,
+                "fallback_blocked": True,
+            },
         ) from None
     return build_readonly_sliced_sqlite_engine(
         raw_tables,

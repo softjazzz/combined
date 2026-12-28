@@ -7,6 +7,7 @@ import {
 } from '@/config/requestTimeouts'
 import { apiClient, type ApiRequestConfig } from '@/services/apiService'
 import { extractApiErrorMessageFromError, normalizeApiSuccess } from '@/utils/api-envelope'
+import { getClinicalDemoWardContext } from '@/utils/clinical-demo-ward'
 import { clinicalSourceForRequest } from '@/utils/clinical-source'
 
 export const WARD_ASSISTANT_API_BASE = '/api/v1/ward-assistant'
@@ -703,7 +704,12 @@ function addDaysToIsoDate(baseIso: string, daysOffset: number): string {
 }
 
 function resolveHospitalDateOffset(daysOffset: number): string {
-  return addDaysToIsoDate(cachedHospitalToday, daysOffset)
+  const demoCtx = getClinicalDemoWardContext()
+  const demoDate =
+    (demoCtx.mode === 'standard' || demoCtx.mode === 'historical') && demoCtx.demoClock
+      ? demoCtx.demoClock.slice(0, 10)
+      : ''
+  return addDaysToIsoDate(demoDate || cachedHospitalToday, daysOffset)
 }
 
 function buildConfig(

@@ -27,6 +27,7 @@ class DemoWardContext:
     ward_id: str
     demo_now: datetime  # naive +08:00
     binding: str
+    pack_fingerprint: str = ""
     allowed_cases: frozenset[tuple[str, str, str]] = frozenset()
 
 
@@ -41,12 +42,33 @@ def is_demo_source_id(value: str | None) -> bool:
     return clean in DEMO_SOURCE_IDS or clean.startswith(DEMO_STATE_SOURCE_PREFIX)
 
 
-def build_demo_state_source_id(mode: Literal["standard", "historical"], ward_id: str) -> str:
+def build_demo_state_source_id(
+    mode: Literal["standard", "historical"],
+    ward_id: str,
+    pack_fingerprint: str = "",
+) -> str:
     clean_mode = str(mode).strip().lower()
     clean_ward = str(ward_id or "").strip().lower()
     if clean_mode not in {"standard", "historical"} or not clean_ward:
         raise ValueError("invalid_demo_state_source_scope")
+    clean_fp = str(pack_fingerprint or "").strip().lower()[:12]
+    if clean_fp:
+        return f"demo:{clean_mode}:{clean_ward}:{clean_fp}"
     return f"demo:{clean_mode}:{clean_ward}"
+
+
+def parse_demo_state_source_id(value: str | None) -> tuple[Literal["standard", "historical"], str, str] | None:
+    raw = str(value or "").strip().lower()
+    if not raw.startswith(DEMO_STATE_SOURCE_PREFIX):
+        return None
+    parts = raw.split(":")
+    if len(parts) not in {3, 4}:
+        return None
+    mode, ward_id = parts[1], parts[2]
+    pack_fp = parts[3] if len(parts) == 4 else ""
+    if mode not in {"standard", "historical"} or not ward_id:
+        return None
+    return mode, ward_id, pack_fp  # type: ignore[return-value]
 
 
 def get_demo_context() -> DemoWardContext | None:

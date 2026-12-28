@@ -75,6 +75,28 @@ vi.mock('@/api/clinicalSources', () => ({
   ensureClinicalSourceModeInitialized: vi.fn().mockResolvedValue(undefined),
 }))
 
+vi.mock('@/services/clinical-demo-ward-service', () => ({
+  CLINICAL_DEMO_WARD_API_BASE: '/api/v1/clinical-demo-ward',
+  fetchClinicalDemoWardStatus: vi.fn().mockResolvedValue({
+    allowed: false,
+    banner_text: '演示数据·仅供体验',
+    active_session: {
+      demo_mode: 'official',
+      source_id: null,
+      state_source_id: null,
+      ward_id: '',
+      demo_clock: '',
+      active_milestone: null,
+    },
+    standard_wards: [],
+    historical_source: { available: false, reason_code: 'permission_denied', message: '', wards: [] },
+  }),
+  updateClinicalDemoWardSession: vi.fn(),
+  advanceClinicalDemoWardDay: vi.fn(),
+  resetClinicalDemoWard: vi.fn(),
+  extractDemoWardErrorMessage: (_err: unknown, fallback: string) => fallback,
+}))
+
 vi.mock('@/services/current-medical-record', () => ({
   loadCurrentMedicalRecord: vi.fn(),
 }))

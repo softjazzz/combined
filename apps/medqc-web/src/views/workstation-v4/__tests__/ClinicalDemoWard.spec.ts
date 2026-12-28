@@ -314,7 +314,7 @@ describe('临床演示病区前端隔离与交互闭环', () => {
     await flushPromises()
     expect(getClinicalDemoWardContext().demoClock).toBe('2026-04-05T09:30:00')
 
-    // 切换至不可用的历史病历演示源：明确报 fail-closed 错误，不静默回退
+    // 切换至不可用的历史病历演示源：明确报 fail-closed 错误，禁用重置并阻断刷新静默回退
     mockUpdateSession.mockRejectedValueOnce({
       response: {
         status: 503,
@@ -325,6 +325,24 @@ describe('临床演示病区前端隔离与交互闭环', () => {
     await flushPromises()
     expect(wrapper.find('[data-testid="demo-ward-source-error"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="demo-ward-source-error"]').text()).toContain('已阻止回退至正式库')
+    expect((wrapper.find('[data-testid="demo-ward-reset-btn"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    // 点击「改用标准演示」恢复标准模式后再执行重置
+    mockUpdateSession.mockResolvedValueOnce(
+      makeDemoStatus({
+        active_session: {
+          demo_mode: 'standard',
+          source_id: 'demo_standard',
+          state_source_id: 'demo:standard:demo_ward_surgery_a',
+          ward_id: 'demo_ward_surgery_a',
+          demo_clock: '2026-04-05T09:30:00',
+          active_milestone: { demo_clock: '2026-04-05T09:30:00', day_label: '第5天 · 新动态', summary: 'Day 5' },
+        },
+      }),
+    )
+    await wrapper.find('[data-testid="demo-ward-fallback-standard-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="demo-ward-source-error"]').exists()).toBe(false)
 
     // 重置演示场景
     mockResetDemo.mockResolvedValueOnce(
@@ -346,5 +364,57 @@ describe('临床演示病区前端隔离与交互闭环', () => {
     // 离开 AI 临床文书路由（组件卸载）时立即清空演示上下文，防止泄漏到其他业务页面
     wrapper.unmount()
     expect(getClinicalDemoWardContext().mode).toBe('official')
+  })
+
+  it('R2 慢恢复与状态核验失败时严禁先请求或暴露正式患者，确认后才按目标模式加载', async () => {
+    const { setClinicalSourceMode } = await import('@/utils/clinical-source')
+    setClinicalSourceMode('fixed_donghua_cdm')
+
+    // 1. 慢响应场景：状态未返回前零正式请求、零正式哨兵渲染
+    let resolveStatus!: (val: unknown) => void
+    mockFetchStatus.mockReturnValueOnce(new Promise((res) => { resolveStatus = res }))
+    const officialFixture = makeRosterResponse('independent_cdm', 1)
+    officialFixture.patients[0].name = 'SYNTHETIC_OFFICIAL_SENTINEL'
+    mockFetchRoster.mockResolvedValueOnce(officialFixture)
+
+    const slowWrapper = mountWorkspace()
+    await flushPromises()
+    expect(mockFetchRoster).toHaveBeenCalledTimes(0)
+    expect(mockFetchTodos).toHaveBeenCalledTimes(0)
+    expect(slowWrapper.text()).not.toContain('SYNTHETIC_OFFICIAL_SENTINEL')
+
+    resolveStatus(
+      makeDemoStatus({
+        active_session: {
+          demo_mode: 'standard',
+          source_id: 'demo_standard',
+          state_source_id: 'demo:standard:demo_ward_surgery_a',
+          ward_id: 'demo_ward_surgery_a',
+          demo_clock: '2026-04-04T09:30:00',
+          active_milestone: { demo_clock: '2026-04-04T09:30:00', day_label: '第4天 · 早查房', summary: 'Day 4' },
+        },
+      }),
+    )
+    await flushPromises()
+    expect(mockFetchRoster).toHaveBeenCalled()
+    expect(mockFetchRoster.mock.calls.every((c) => c[0]?.clinical_source_id === 'demo_standard')).toBe(true)
+    slowWrapper.unmount()
+
+    // 2. 状态核验 500 失败场景：严禁自动读取正式患者，展示重试按钮；重试确认 official 后正常加载
+    mockFetchRoster.mockClear()
+    mockFetchTodos.mockClear()
+    mockFetchStatus.mockRejectedValueOnce({ response: { status: 500, data: { detail: 'status_boom' } } })
+    const errWrapper = mountWorkspace()
+    await flushPromises()
+    expect(mockFetchRoster).toHaveBeenCalledTimes(0)
+    expect(mockFetchTodos).toHaveBeenCalledTimes(0)
+    expect(errWrapper.find('[data-testid="demo-ward-status-error"]').exists()).toBe(true)
+
+    mockFetchStatus.mockResolvedValueOnce(makeDemoStatus({ allowed: false }))
+    await errWrapper.find('[data-testid="demo-ward-status-retry-btn"]').trigger('click')
+    await flushPromises()
+    expect(errWrapper.find('[data-testid="demo-ward-status-error"]').exists()).toBe(false)
+    expect(mockFetchRoster).toHaveBeenCalledTimes(1)
+    errWrapper.unmount()
   })
 })

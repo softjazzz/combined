@@ -60,6 +60,14 @@ export function isClinicalDemoWardActive(): boolean {
   return (ctx.mode === 'standard' || ctx.mode === 'historical') && Boolean(ctx.sourceId)
 }
 
+export function getClinicalDemoSourceFingerprint(): string {
+  const ctx = activeDemoContext.value
+  if ((ctx.mode !== 'standard' && ctx.mode !== 'historical') || !ctx.sourceId) {
+    return ''
+  }
+  return `${ctx.stateSourceId || ctx.sourceId}@${ctx.demoClock}`
+}
+
 export function getClinicalDemoWardHeadersForRequest(
   url?: string,
   method = 'GET',

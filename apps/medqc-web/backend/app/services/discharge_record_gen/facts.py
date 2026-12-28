@@ -201,7 +201,9 @@ def eligible(material: Material):
 
 def collect_dated_documents(material, admitted, discharged):
     """按住院时间窗筛选并排序本次有效取材文书，排除目标出院记录与时间不明/超时文书。"""
-    now = datetime.now(HOSPITAL_TIMEZONE).replace(tzinfo=None)
+    from ..clinical_demo_ward.clock import effective_hospital_now_naive
+
+    now = effective_hospital_now_naive()
     cutoff = instant(discharged, end=True) if discharged else now
     missing_time = False
     late_advice = False

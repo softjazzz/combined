@@ -17,22 +17,32 @@ import {
 
 export interface UseClinicalDemoWardControllerOptions {
   isWorkspaceActive: ComputedRef<boolean>
+  activeInstituteId?: ComputedRef<string>
   returnToHub: () => void
   clearAllSourceCaches: () => void
   clearHubCaches: () => void
+  clearCockpitSession: () => void
   loadRosterAndTodos: () => void
   onToast: (message: string) => void
+}
+
+function extractHttpStatus(err: unknown): number | null {
+  const status = (err as { response?: { status?: unknown } })?.response?.status
+  return typeof status === 'number' && Number.isFinite(status) ? status : null
 }
 
 export function useClinicalDemoWardController(opts: UseClinicalDemoWardControllerOptions) {
   const activeDemoCtx = useActiveClinicalDemoWardContext()
   const demoWardStatus = ref<ClinicalDemoWardStatusResponse | null>(null)
+  const statusReady = ref(false)
+  const statusError = ref('')
   const demoWardBusy = ref(false)
   const demoSourceError = ref('')
   const demoPendingMode = ref<ClinicalDemoMode | null>(null)
   let disposed = false
 
   const demoWardAllowed = computed(() => Boolean(demoWardStatus.value?.allowed))
+  const sourceBlocked = computed(() => Boolean(demoSourceError.value))
   const isDemoWardActive = computed(
     () =>
       activeDemoCtx.value.mode === 'standard' ||
@@ -80,14 +90,41 @@ export function useClinicalDemoWardController(opts: UseClinicalDemoWardControlle
   }
 
   async function initStatus() {
+    statusReady.value = false
+    statusError.value = ''
     try {
       const res = await fetchClinicalDemoWardStatus()
       if (disposed) return
+      const active = res.active_session
+      const restoringDemo = Boolean(
+        res.allowed && (active.demo_mode === 'standard' || active.demo_mode === 'historical'),
+      )
+      if (restoringDemo && opts.isWorkspaceActive.value) {
+        const inst = String(opts.activeInstituteId?.value || '').trim()
+        if (!inst.startsWith('DEMO_')) {
+          opts.returnToHub()
+        }
+      }
       applyDemoStatusResponse(res)
-    } catch {
+      statusReady.value = true
+    } catch (err) {
       if (disposed) return
+      const httpStatus = extractHttpStatus(err)
+      // 仅在明确无演示权限（401/403）或接口未启用（404）时放行正式模式；网络/5xx 故障必须阻断并提示重试，严禁自动读取正式患者
+      if (httpStatus === 401 || httpStatus === 403 || httpStatus === 404) {
+        demoWardStatus.value = null
+        clearClinicalDemoWardContext()
+        statusReady.value = true
+        return
+      }
       demoWardStatus.value = null
       clearClinicalDemoWardContext()
+      opts.clearHubCaches()
+      statusError.value = extractDemoWardErrorMessage(
+        err,
+        '临床演示模式状态核验失败，已阻止自动读取正式患者数据，请重试。',
+      )
+      statusReady.value = false
     }
   }
 
@@ -116,6 +153,7 @@ export function useClinicalDemoWardController(opts: UseClinicalDemoWardControlle
       )
       demoSourceError.value = errMsg
       if (mode === 'historical') {
+        // 历史源 503 时保持阻断态并清空旧缓存，严禁后续刷新误读残留的标准或正式数据源
         opts.clearHubCaches()
       }
       opts.onToast(errMsg)
@@ -201,7 +239,7 @@ export function useClinicalDemoWardController(opts: UseClinicalDemoWardControlle
   }
 
   async function handleResetDemoWard() {
-    if (!demoWardAllowed.value || demoWardBusy.value) return
+    if (!demoWardAllowed.value || demoWardBusy.value || sourceBlocked.value) return
     const mode = activeDemoCtx.value.mode === 'historical' ? 'historical' : 'standard'
     demoWardBusy.value = true
     demoSourceError.value = ''
@@ -212,6 +250,7 @@ export function useClinicalDemoWardController(opts: UseClinicalDemoWardControlle
       })
       if (disposed) return
       if (opts.isWorkspaceActive.value) opts.returnToHub()
+      opts.clearCockpitSession()
       const changed = applyDemoStatusResponse(res)
       if (!changed) {
         opts.clearAllSourceCaches()
@@ -261,10 +300,14 @@ export function useClinicalDemoWardController(opts: UseClinicalDemoWardControlle
   void initStatus()
 
   return {
+    statusReady,
+    statusError,
+    sourceBlocked,
     demoWardAllowed,
     isDemoWardActive,
     demoWardBusy,
     demoWardBarBindings,
+    retryInitStatus: initStatus,
     handleEnterDemoWard,
     handleSwitchDemoMode,
     handleChangeDemoWard,

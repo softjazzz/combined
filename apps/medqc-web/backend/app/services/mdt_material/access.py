@@ -162,7 +162,7 @@ def reauthorize(actor_id, case, *, director=False, history_read=False):
         from ..auth_store import resolve_user_by_subject
 
         user = resolve_user_by_subject(actor_id)
-        if user is not None and not can_use_clinical_demo_ward(user):
+        if user is not None and (not user.get("is_active", True) or not can_use_clinical_demo_ward(user)):
             raise HTTPException(403, "当前账号已无临床演示病区权限")
         tri = (
             str(case.get("institute_id") or "").strip(),

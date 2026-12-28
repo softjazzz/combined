@@ -497,6 +497,16 @@ async def _resolve_authorized_emr_institute(
     source_view: str,
 ) -> tuple[Optional[str], Optional[Dict[str, Any]]]:
     """统一校验非全局院区账号的 EMR 访问权限，返回 (归一化机构号, 已核验东华历史材料)。"""
+    demo_ctx = getattr(request.state, "demo_ward_context", None)
+    if demo_ctx is not None:
+        tri = (
+            str(institute_id or "").strip(),
+            str(patient_id or "").strip(),
+            str(_resolve_bundle_visit_id(record_id, visit_id) or "").strip(),
+        )
+        if not all(tri) or tri not in demo_ctx.allowed_cases:
+            raise HTTPException(status_code=403, detail="病例不在当前临床演示病区授权范围内")
+        return tri[0], None
     inst_scope = resolve_non_global_institute_scope(current_user)
     if inst_scope is None:
         return institute_id, None
@@ -1147,7 +1157,9 @@ async def _load_defect_annotations(
 ) -> Tuple[List[Dict[str, Any]], str]:
     """读取与当前病例三键（及历史任务/结果信封）严格绑定的质控缺陷标注，返回 (标注列表, 状态)。"""
     from ..database.clinical_connection import configured
-    if configured():
+    from ..services.clinical_demo_ward.clock import is_demo_active
+
+    if configured() or is_demo_active():
         return [], "unavailable_for_source"
 
     expected_institute_id = str(institute_id or inst_scope or "").strip()

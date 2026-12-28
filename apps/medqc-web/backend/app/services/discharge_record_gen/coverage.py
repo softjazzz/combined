@@ -589,7 +589,9 @@ def build_material_coverage(
     elif isinstance(refreshed_at, str) and refreshed_at.strip():
         refreshed_iso = refreshed_at.strip()
     else:
-        refreshed_iso = datetime.now(HOSPITAL_TIMEZONE).isoformat(timespec="seconds")
+        from ..clinical_demo_ward.clock import effective_hospital_now_aware
+
+        refreshed_iso = effective_hospital_now_aware().isoformat(timespec="seconds")
 
     valid_docs = [
         doc for doc in material.documents

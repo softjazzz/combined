@@ -149,6 +149,13 @@ def inspect_historical_demo_source() -> HistoricalSourceInspection:
                 message=f"独立历史演示库配置校验失败（{type(exc).__name__}），已阻断回退生产数据。",
             )
         pg_schema = os.getenv("DEMO_HISTORICAL_CDM_SCHEMA", "cdm").strip() or "cdm"
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,62}", pg_schema):
+            return HistoricalSourceInspection(
+                available=False,
+                source_kind="invalid",
+                reason_code="demo_historical_pg_config_invalid",
+                message="独立历史演示库 Schema 配置非法，已阻断回退生产数据。",
+            )
         pg_passfile = os.getenv("DEMO_HISTORICAL_CDM_PGPASSFILE", "").strip()
         return HistoricalSourceInspection(
             available=True,

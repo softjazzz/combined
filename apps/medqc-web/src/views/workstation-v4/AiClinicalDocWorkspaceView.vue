@@ -13,6 +13,22 @@
       @reset="demoWard.handleResetDemoWard"
       @exit-official="demoWard.handleExitDemoWard"
     />
+    <div
+      v-if="demoWard.statusError.value"
+      class="wa-banner wa-banner--danger"
+      role="alert"
+      data-testid="demo-ward-status-error"
+    >
+      <span class="wa-banner__msg">{{ demoWard.statusError.value }}</span>
+      <button
+        type="button"
+        class="mq-btn wa-btn-xs"
+        data-testid="demo-ward-status-retry-btn"
+        @click="demoWard.retryInitStatus()"
+      >
+        重新核验模式
+      </button>
+    </div>
 
     <!-- 状态一：AI 临床文书 · 管床助手 V1.1 主工作台 -->
     <template v-if="!isWorkspaceActive">
@@ -120,7 +136,7 @@
           <button
             type="button"
             class="mq-btn wa-btn-xs"
-            :disabled="rosterLoading"
+            :disabled="rosterLoading || demoWard.sourceBlocked.value"
             data-testid="wa-roster-refresh-btn"
             @click="loadRosterAndTodos()"
           >
@@ -440,7 +456,7 @@
 
         <div class="ai-doc-workspace-main">
           <section
-            v-if="!clinicalSourceReady"
+            v-if="!effectiveClinicalReady"
             class="ai-doc-stage ai-doc-stage--loading"
             role="status"
             data-testid="ai-doc-source-loading"
@@ -629,7 +645,7 @@
             </div>
             <MdtSetupModal
               v-if="mdtSetupOpen && activeCaseKey"
-              :key="`${activeCaseKey}::${mdtModalInstance}`"
+              :key="`${activeCaseKey}::${mdtModalInstance}::${sourceRevision}`"
               :open="mdtSetupOpen"
               :case-ref="activeIdentity"
               :regeneration="mdtRegeneration"
@@ -804,8 +820,30 @@ function caseKeyOfPatient(p: WardCaseRef): string {
   return buildCaseRecordKey(p.institute_id, p.patient_id, p.visit_id) || `${p.institute_id}||${p.patient_id}||${p.visit_id}`
 }
 
+const demoWard = useClinicalDemoWardController({
+  isWorkspaceActive,
+  activeInstituteId: computed(() => activeIdentity.value.institute_id),
+  returnToHub: () => returnToHub(),
+  clearAllSourceCaches: () => clearAllSourceCaches(),
+  clearHubCaches: () => hub.clearCaches(),
+  clearCockpitSession: () => cockpitSession.clearCurrentSourceSession(),
+  loadRosterAndTodos: () => {
+    if (effectiveClinicalReady.value) loadRosterAndTodos()
+  },
+  onToast: showToast,
+})
+
+// 必须先完成临床数据源与演示模式状态核验，且未处于历史源 503 阻断态，才允许请求任何正式/演示患者数据
+const effectiveClinicalReady = computed(
+  () =>
+    clinicalSourceReady.value &&
+    demoWard.statusReady.value &&
+    !demoWard.statusError.value &&
+    !demoWard.sourceBlocked.value,
+)
+
 const hub = useWardAssistantHub({
-  clinicalSourceReady,
+  clinicalSourceReady: effectiveClinicalReady,
   isWorkspaceActive,
   caseKeyOf: caseKeyOfPatient,
   onToast: showToast,
@@ -839,6 +877,9 @@ const docWorkbenchBindings = computed(() => ({ providedDocuments: patientDocumen
 function clearAllSourceCaches() {
   hub.clearCaches()
   clearDocumentsCache()
+  docDrawerOpen.value = false
+  drawerOverrideIdentity.value = null
+  drawerOverrideName.value = ''
   inpatientRailRecords.value = []
   selectedRecordCache.value = null
   authorizedIdentityCache.value = null
@@ -916,9 +957,10 @@ const {
 
 const stopWorkspaceSourceListener = onClinicalSourceChange(() => {
   clearAllSourceCaches()
+  if (!effectiveClinicalReady.value) return
   if (isWorkspaceActive.value) {
     if (railOpen.value) void ensureRailRecordsLoaded(true)
-    if (activeCaseKey.value && clinicalSourceReady.value) {
+    if (activeCaseKey.value) {
       void hydratePatientHeaderIfNeeded(activeCaseKey.value)
       if (activeTool.value === 'discharge') void loadDocumentsForCase(activeIdentity.value)
       else if (activeTool.value === 'mdt') void loadMdtVersions()
@@ -1056,7 +1098,7 @@ watch(
   activeCaseKey,
   (nextCaseKey) => {
     resetPatientScopedState(nextCaseKey)
-    if (!nextCaseKey || !hasExplicitTool.value || !clinicalSourceReady.value) return
+    if (!nextCaseKey || !hasExplicitTool.value || !effectiveClinicalReady.value) return
     void hydratePatientHeaderIfNeeded(nextCaseKey)
     if (activeTool.value === 'discharge') void loadDocumentsForCase(activeIdentity.value)
     else if (activeTool.value === 'mdt') {
@@ -1071,7 +1113,7 @@ watch(
 )
 
 watch(
-  clinicalSourceReady,
+  effectiveClinicalReady,
   (ready) => {
     if (!ready) return
     if (!isWorkspaceActive.value) { loadRosterAndTodos(); return }
@@ -1089,13 +1131,13 @@ watch(
 watch(
   isWorkspaceActive,
   (workspaceActive) => {
-    if (!workspaceActive && clinicalSourceReady.value) loadRosterAndTodos()
+    if (!workspaceActive && effectiveClinicalReady.value) loadRosterAndTodos()
   },
   { immediate: true },
 )
 
 watch(activeTool, (nextTool) => {
-  if (!activeCaseKey.value || !hasExplicitTool.value || !clinicalSourceReady.value) return
+  if (!activeCaseKey.value || !hasExplicitTool.value || !effectiveClinicalReady.value) return
   if (nextTool === 'discharge' && !patientDocuments.value.length && !docsLoading.value) void loadDocumentsForCase(activeIdentity.value)
   if (nextTool === 'mdt') {
     void loadMdtVersions()
@@ -1111,15 +1153,6 @@ watch(activeTool, (nextTool) => {
     forceOpenMdtSetupOnEntry.value = false
     pendingMdtDiscussionPoints.value = []
   }
-})
-
-const demoWard = useClinicalDemoWardController({
-  isWorkspaceActive,
-  returnToHub,
-  clearAllSourceCaches,
-  clearHubCaches: () => hub.clearCaches(),
-  loadRosterAndTodos,
-  onToast: showToast,
 })
 
 onBeforeUnmount(() => {

@@ -112,6 +112,7 @@ _TABLE_PRIMARY_TIME_FIELDS: dict[str, tuple[str, ...]] = {
 
 _VISIBILITY_TIME_FIELDS = (
     "available_at",
+    "created_at",
     "submit_datetime",
     "submit_time",
     "review_datetime",
@@ -119,10 +120,14 @@ _VISIBILITY_TIME_FIELDS = (
     "nurse_sign_datetime",
     "seniorphy_sign_datetime",
     "last_modified_datetime",
+    "modified_datetime",
     "update_time",
+    "updated_at",
 )
 
 _SAFE_IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+_SHORT_TZ_RE = re.compile(r"([+-]\d{2})$")
+_DATE_ONLY_RE = re.compile(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$")
 
 
 def _tri_key(row: Mapping[str, Any]) -> tuple[str, str, str]:
@@ -133,18 +138,53 @@ def _tri_key(row: Mapping[str, Any]) -> tuple[str, str, str]:
     )
 
 
+def _has_non_empty_value(raw: Any) -> bool:
+    if raw is None:
+        return False
+    if isinstance(raw, str):
+        return bool(raw.strip())
+    return True
+
+
 def _naive_dt(raw: Any) -> datetime | None:
-    dt = parse_time(raw)
+    from datetime import timedelta, timezone
+
+    shanghai = timezone(timedelta(hours=8))
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        dt = raw
+    else:
+        text_val = str(raw).strip()
+        if not text_val:
+            return None
+        # 兼容 PostgreSQL timestamptz 简写偏移（如 +08 / -05）
+        normalized = _SHORT_TZ_RE.sub(r"\1:00", text_val)
+        dt = parse_time(normalized)
+        if dt is None:
+            m_date = _DATE_ONLY_RE.fullmatch(normalized)
+            if m_date is not None:
+                try:
+                    dt = datetime(int(m_date.group(1)), int(m_date.group(2)), int(m_date.group(3)), 0, 0, 0)
+                except ValueError:
+                    dt = None
+            else:
+                iso_candidate = normalized.replace(" ", "T")
+                if iso_candidate.endswith("Z"):
+                    iso_candidate = iso_candidate[:-1] + "+00:00"
+                try:
+                    dt = datetime.fromisoformat(iso_candidate)
+                except ValueError:
+                    dt = None
     if dt is None:
         return None
     if dt.tzinfo is not None:
-        from datetime import timedelta, timezone
-
-        dt = dt.astimezone(timezone(timedelta(hours=8))).replace(tzinfo=None)
+        dt = dt.astimezone(shanghai).replace(tzinfo=None)
     return dt
 
 
 def _effective_row_visibility_time(table_name: str, row: Mapping[str, Any]) -> datetime | None:
+    """计算事件行真实最早可见时点：取全部主时间字段及提交/审核/签署/修订时间的最大值；脏串 fail-closed。"""
     primary_fields = _TABLE_PRIMARY_TIME_FIELDS.get(
         table_name,
         (
@@ -161,21 +201,21 @@ def _effective_row_visibility_time(table_name: str, row: Mapping[str, Any]) -> d
         ),
     )
     times: list[datetime] = []
-    primary_found = False
-    for field in primary_fields:
-        dt = _naive_dt(row.get(field))
-        if dt is not None:
-            times.append(dt)
-            primary_found = True
-            break
-    for field in _VISIBILITY_TIME_FIELDS:
-        dt = _naive_dt(row.get(field))
-        if dt is not None:
-            times.append(dt)
+    seen_fields: set[str] = set()
+    for field in (*primary_fields, *_VISIBILITY_TIME_FIELDS):
+        if field in seen_fields:
+            continue
+        seen_fields.add(field)
+        raw_val = row.get(field)
+        if not _has_non_empty_value(raw_val):
+            continue
+        dt = _naive_dt(raw_val)
+        if dt is None:
+            # 非空时间字段无法解析时按 fail-closed 视为不可见，严禁放行潜在未来记录
+            return datetime.max
+        times.append(dt)
     if not times:
         return None
-    if not primary_found and table_name not in _ADMISSION_LINKED_DIAG_TABLES:
-        return max(times)
     return max(times)
 
 
@@ -187,18 +227,23 @@ def _slice_order_row(row: Row, demo_now: datetime) -> Row | None:
     )
     if prescribed is None or prescribed > demo_now:
         return None
-    avail = _naive_dt(row.get("available_at"))
-    if avail is not None and avail > demo_now:
-        return None
+    # 晚提交、晚审核或晚修订的医嘱无法还原旧版本内容时，直接物理排除，严禁改写修订时间提前放行
+    for vis_field in _VISIBILITY_TIME_FIELDS:
+        raw_vis = row.get(vis_field)
+        if not _has_non_empty_value(raw_vis):
+            continue
+        vis_dt = _naive_dt(raw_vis)
+        if vis_dt is None or vis_dt > demo_now:
+            return None
 
     sliced = deepcopy(row)
     future_transition = False
     for field in _FUTURE_ORDER_TIME_FIELDS:
         raw_val = sliced.get(field)
-        if not raw_val:
+        if not _has_non_empty_value(raw_val):
             continue
         dt = _naive_dt(raw_val)
-        if dt is not None and dt > demo_now:
+        if dt is None or dt > demo_now:
             sliced[field] = None
             future_transition = True
 
@@ -207,10 +252,6 @@ def _slice_order_row(row: Row, demo_now: datetime) -> Row | None:
             raw_status = str(sliced.get(status_field) or "").strip()
             if raw_status and any(tok in raw_status for tok in _POST_ORDER_STATUS_TOKENS):
                 sliced[status_field] = "已开立"
-    for mod_field in ("last_modified_datetime", "update_time"):
-        mod_dt = _naive_dt(sliced.get(mod_field))
-        if mod_dt is not None and mod_dt > demo_now:
-            sliced[mod_field] = prescribed.isoformat(timespec="seconds")
     return sliced
 
 
@@ -239,9 +280,10 @@ def slice_cdm_tables_at_clock(
             # 未来才入院的患者：完全不可见
             continue
         reg = deepcopy(dict(raw_reg))
-        dis_dt = _naive_dt(reg.get("discharge_datetime") or reg.get("discharge_time"))
-        if dis_dt is not None and dis_dt > cutoff:
-            # 尚未到达出院时点：严格遮蔽未来出院及转归字段，呈现真实在院态
+        raw_dis = reg.get("discharge_datetime") or reg.get("discharge_time")
+        dis_dt = _naive_dt(raw_dis)
+        if _has_non_empty_value(raw_dis) and (dis_dt is None or dis_dt > cutoff):
+            # 尚未到达出院时点（或脏出院时间串 fail-closed）：严格遮蔽未来出院及转归字段，呈现真实在院态
             for mask_col in (
                 "discharge_datetime",
                 "discharge_time",
