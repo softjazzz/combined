@@ -342,6 +342,7 @@ describe('AI临床文书独立工作台（AiClinicalDocWorkspaceView）', () => 
 
   it('点击文书入口打开患者选择器，清晰标识同一患者多次住院并准确绑定三键进入出院记录生成', async () => {
     const wrapper = mountWorkspace()
+    await flushPromises()
 
     await wrapper.get('[data-testid="ai-doc-start-discharge"]').trigger('click')
     await flushPromises()

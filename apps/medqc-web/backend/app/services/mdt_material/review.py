@@ -4,16 +4,19 @@
 保留完整的数据隔离、快照一致性、版本并发控制、整篇审核签署、签署后锁定、历史不可篡改与审计日志。
 """
 
+from collections.abc import Mapping
 import os
 
 from fastapi import HTTPException
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from ...core.demo_policy import is_demo_business_full_access
+from ...core.demo_policy import can_use_clinical_demo_ward, is_demo_business_full_access
 from ...schemas.mdt_material import GenerateRequest
 from .. import doctor_case_scope
 from ..case_material_snapshot import fingerprint
+from ..clinical_demo_ward.clock import get_demo_context, is_demo_source_id
+from ..clinical_demo_ward.service import resolve_demo_worker_context
 from . import context, review_blocks, review_evidence
 from .access import DemoMdtCaseScope, history_only, reauthorize, review_enabled
 from .handoff import attending, grants
@@ -35,8 +38,44 @@ _FIRST = """
 """
 
 
+_TRUSTED_DEMO_CONTEXT_KEYS = frozenset(
+    {"mode", "source_id", "ward_id", "demo_clock", "pack_fingerprint"}
+)
+
+
+def _extract_and_verify_inputs(row) -> dict:
+    raw_inputs = row.get("inputs_json")
+    if not isinstance(raw_inputs, Mapping):
+        raise HTTPException(409, "mdt_source_changed")
+    clean_inputs = dict(raw_inputs)
+    demo_meta = clean_inputs.pop("_demo_context", None)
+    if demo_meta is not None:
+        source_id = str(row.get("source_id") or "").strip()
+        if not is_demo_source_id(source_id) or not isinstance(demo_meta, Mapping):
+            raise HTTPException(409, "mdt_source_changed")
+        if not set(demo_meta.keys()).issubset(_TRUSTED_DEMO_CONTEXT_KEYS):
+            raise HTTPException(409, "mdt_source_changed")
+        resolved_ctx, _ = resolve_demo_worker_context(
+            source_id=source_id,
+            binding=str(row.get("source_binding") or ""),
+            demo_meta=demo_meta,
+            actor_id=row.get("created_by"),
+        )
+        meta_source = str(demo_meta.get("source_id") or "").strip().lower()
+        if meta_source and meta_source != resolved_ctx.source_id:
+            raise HTTPException(409, "mdt_source_changed")
+        active_demo = get_demo_context()
+        if active_demo is not None and (
+            active_demo.state_source_id != resolved_ctx.state_source_id
+            or active_demo.binding != resolved_ctx.binding
+        ):
+            raise HTTPException(409, "mdt_source_changed")
+    return clean_inputs
+
+
 def validated_inputs(case, row):
-    body = GenerateRequest.model_validate(row["inputs_json"])
+    clean_inputs = _extract_and_verify_inputs(row)
+    body = GenerateRequest.model_validate(clean_inputs)
     if (
         any(case[key] != getattr(body, key) for key in case)
         or row["dedup_key"]
@@ -113,7 +152,10 @@ class ReviewService:
         self.actor = owner["actor_id"]
         self.history_only = history_only(scope)
         self.director = "dept_director" in roles and isinstance(scope, doctor_case_scope.DepartmentCaseScope)
-        self.is_demo = is_demo_business_full_access(user) and isinstance(scope, DemoMdtCaseScope)
+        self.is_demo = isinstance(scope, DemoMdtCaseScope) and (
+            is_demo_business_full_access(user)
+            or (get_demo_context() is not None and can_use_clinical_demo_ward(user))
+        )
         self.grants = {} if self.history_only or self.director or self.is_demo else grants(scope, self.actor)
         self.params = dict(
             _scope(identity=identity, **owner),

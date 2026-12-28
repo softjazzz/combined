@@ -42,6 +42,8 @@ class DraftRevisionConflictError(RuntimeError):
         updated_at: str | None = None,
         material_version: str = "",
         server_values: Mapping[str, str] | None = None,
+        message: str | None = None,
+        code: str | None = None,
     ):
         self.expected_revision = expected_revision
         self.current_revision = current_revision
@@ -49,15 +51,20 @@ class DraftRevisionConflictError(RuntimeError):
         self.updated_at = updated_at
         self.material_version = material_version
         self.server_values = {str(k): str(v or "") for k, v in (server_values or {}).items()}
+        self.code = code
         summary = f"（涉及栏目：{'、'.join(self.changed_fields)}）" if self.changed_fields else ""
         self.message = (
-            f"草稿版本冲突：本地预期版本 {expected_revision}，服务端最新版本为 {current_revision}{summary}，"
-            "已保留当前手稿，请刷新对照后再保存"
+            message
+            if message is not None
+            else (
+                f"草稿版本冲突：本地预期版本 {expected_revision}，服务端最新版本为 {current_revision}{summary}，"
+                "已保留当前手稿，请刷新对照后再保存"
+            )
         )
         super().__init__(self.message)
 
     def to_detail(self) -> dict[str, Any]:
-        return {
+        detail = {
             "message": self.message,
             "expected_revision": self.expected_revision,
             "current_revision": self.current_revision,
@@ -67,6 +74,9 @@ class DraftRevisionConflictError(RuntimeError):
             "material_version": self.material_version,
             "server_values": self.server_values,
         }
+        if self.code:
+            detail["code"] = self.code
+        return detail
 
 
 def _now_iso() -> str:
@@ -87,6 +97,18 @@ def _parse_utc_iso(value: Any) -> datetime | None:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
+
+
+def _has_future_demo_version(existing: Mapping[str, Any] | None) -> bool:
+    if existing is None:
+        return False
+    from ..clinical_demo_ward.clock import get_demo_utc_now, is_demo_active
+
+    if not is_demo_active():
+        return False
+    cutoff = get_demo_utc_now()
+    upd = _parse_utc_iso(existing.get("updated_at"))
+    return upd is not None and upd > cutoff
 
 
 def _apply_demo_clock_visibility(
@@ -288,6 +310,30 @@ class DraftSessionStore:
         loaded["draft_revision"] = int(row[0])
         return loaded
 
+    def _build_demo_clock_conflict(
+        self,
+        *,
+        actor: str,
+        tri_str: str,
+        expected_revision: int,
+        existing: dict[str, Any] | None,
+    ) -> DraftRevisionConflictError:
+        """演示时钟回拨冲突：禁止覆盖未来版本，同时仅暴露当前时点可见数据，绝不回传未来正文或版本信息。"""
+        visible = _apply_demo_clock_visibility(actor, tri_str, existing)
+        return DraftRevisionConflictError(
+            expected_revision=expected_revision,
+            current_revision=int(visible.get("draft_revision") or 0),
+            changed_fields=[],
+            updated_at=visible.get("updated_at"),
+            material_version=str(visible.get("material_version") or ""),
+            server_values=dict(visible.get("values") or {}),
+            message=(
+                "当前演示时钟早于该草稿的后续保存时点，已阻止覆盖后续版本且不展示未来内容；"
+                "请推进演示时钟或重置演示病区后再操作"
+            ),
+            code="demo_clock_future_version_conflict",
+        )
+
     def _build_conflict(
         self,
         *,
@@ -481,6 +527,14 @@ class DraftSessionStore:
                 try:
                     conn.execute("BEGIN IMMEDIATE")
                     existing = self._read_sqlite(conn, (actor, tri_str))
+                    if _has_future_demo_version(existing):
+                        conn.execute("ROLLBACK")
+                        raise self._build_demo_clock_conflict(
+                            actor=actor,
+                            tri_str=tri_str,
+                            expected_revision=exp_rev,
+                            existing=existing,
+                        )
                     current_rev = int(existing["draft_revision"]) if existing else 0
                     if exp_rev != current_rev:
                         conn.execute("ROLLBACK")
@@ -529,6 +583,13 @@ class DraftSessionStore:
                     conn.close()
 
             existing = self._sessions.get((actor, tri_str))
+            if _has_future_demo_version(existing):
+                raise self._build_demo_clock_conflict(
+                    actor=actor,
+                    tri_str=tri_str,
+                    expected_revision=exp_rev,
+                    existing=existing,
+                )
             current_rev = int(existing["draft_revision"]) if existing else 0
             if exp_rev != current_rev:
                 raise self._build_conflict(
@@ -569,6 +630,14 @@ class DraftSessionStore:
                 try:
                     conn.execute("BEGIN IMMEDIATE")
                     existing = self._read_sqlite(conn, (actor, tri_str))
+                    if _has_future_demo_version(existing):
+                        conn.execute("ROLLBACK")
+                        raise self._build_demo_clock_conflict(
+                            actor=actor,
+                            tri_str=tri_str,
+                            expected_revision=exp_rev,
+                            existing=existing,
+                        )
                     current_rev = int(existing["draft_revision"]) if existing else 0
                     if exp_rev != current_rev:
                         conn.execute("ROLLBACK")
@@ -606,6 +675,13 @@ class DraftSessionStore:
                     conn.close()
 
             existing = self._sessions.get((actor, tri_str))
+            if _has_future_demo_version(existing):
+                raise self._build_demo_clock_conflict(
+                    actor=actor,
+                    tri_str=tri_str,
+                    expected_revision=exp_rev,
+                    existing=existing,
+                )
             current_rev = int(existing["draft_revision"]) if existing else 0
             if exp_rev != current_rev:
                 raise self._build_conflict(expected_revision=exp_rev, existing=existing)
@@ -653,6 +729,14 @@ class DraftSessionStore:
                 try:
                     conn.execute("BEGIN IMMEDIATE")
                     existing = self._read_sqlite(conn, (actor, tri_str))
+                    if _has_future_demo_version(existing):
+                        conn.execute("ROLLBACK")
+                        raise self._build_demo_clock_conflict(
+                            actor=actor,
+                            tri_str=tri_str,
+                            expected_revision=exp_rev,
+                            existing=existing,
+                        )
                     current_rev = int(existing["draft_revision"]) if existing else 0
                     if existing is None or current_rev <= 0:
                         if exp_rev != 0:
@@ -716,6 +800,13 @@ class DraftSessionStore:
                     conn.close()
 
             existing = self._sessions.get((actor, tri_str))
+            if _has_future_demo_version(existing):
+                raise self._build_demo_clock_conflict(
+                    actor=actor,
+                    tri_str=tri_str,
+                    expected_revision=exp_rev,
+                    existing=existing,
+                )
             current_rev = int(existing["draft_revision"]) if existing else 0
             if existing is None or current_rev <= 0:
                 if exp_rev != 0:

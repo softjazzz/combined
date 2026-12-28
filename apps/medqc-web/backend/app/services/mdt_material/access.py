@@ -162,7 +162,11 @@ def reauthorize(actor_id, case, *, director=False, history_read=False):
         from ..auth_store import resolve_user_by_subject
 
         user = resolve_user_by_subject(actor_id)
-        if user is not None and (not user.get("is_active", True) or not can_use_clinical_demo_ward(user)):
+        if (
+            user is None
+            or not user.get("is_active", True)
+            or not can_use_clinical_demo_ward(user)
+        ):
             raise HTTPException(403, "当前账号已无临床演示病区权限")
         tri = (
             str(case.get("institute_id") or "").strip(),
@@ -171,7 +175,11 @@ def reauthorize(actor_id, case, *, director=False, history_read=False):
         )
         if tri not in demo_ctx.allowed_cases:
             raise HTTPException(403, "病例不在当前临床演示病区授权范围内")
-        return DemoMdtCaseScope(actor=dict(user or {"id": actor_id}), institute_id=None, department="")
+        return DemoMdtCaseScope(
+            actor=dict(user),
+            institute_id=None,
+            department=str(user.get("department") or "").strip(),
+        )
 
     scope = resolve_case_access_scope(actor_id, clinical_author_only=True)
     if scope is None:

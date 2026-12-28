@@ -2126,6 +2126,7 @@ export function useClinicalDocWorkspaceStore<TRecord, TDoc, TIdentity, TMdtVer, 
   recordKeyOf: (rec: TRecord) => string
   normalizeRecord: (raw: unknown) => TRecord
   isStarred: (caseKey: string) => boolean
+  clinicalSourceReady?: ComputedRef<boolean> | Ref<boolean>
   ensureClinicalSourceReady: () => Promise<void>
   clinicalSourceForUrl: (url: string) => string | undefined
   fetchWorkstationRaw: (
@@ -2206,7 +2207,10 @@ export function useClinicalDocWorkspaceStore<TRecord, TDoc, TIdentity, TMdtVer, 
     return []
   }
 
+  const isSourceReady = () => (deps.clinicalSourceReady ? Boolean(deps.clinicalSourceReady.value) : true)
+
   async function ensureRailRecordsLoaded(force = false) {
+    if (!isSourceReady()) return
     if (!force && (inpatientRailRecords.value.length || railLoading.value)) return
     railController?.abort()
     const localController = new AbortController()
@@ -2214,7 +2218,7 @@ export function useClinicalDocWorkspaceStore<TRecord, TDoc, TIdentity, TMdtVer, 
     railLoading.value = true
     try {
       await deps.ensureClinicalSourceReady()
-      if (localController.signal.aborted) return
+      if (localController.signal.aborted || !isSourceReady()) return
       const params: Record<string, unknown> = {
         page: 1,
         page_size: 20,
@@ -2227,7 +2231,7 @@ export function useClinicalDocWorkspaceStore<TRecord, TDoc, TIdentity, TMdtVer, 
         signal: localController.signal,
         skipErrorToast: true,
       })
-      if (localController.signal.aborted) return
+      if (localController.signal.aborted || !isSourceReady()) return
       inpatientRailRecords.value = unwrapRawRecords(response)
         .map((item) => deps.normalizeRecord(item))
         .filter((rec) => Boolean(deps.recordKeyOf(rec)))
@@ -2239,12 +2243,12 @@ export function useClinicalDocWorkspaceStore<TRecord, TDoc, TIdentity, TMdtVer, 
   }
 
   async function hydratePatientHeaderIfNeeded(caseKey: string) {
-    if (!caseKey || selectedRecordCache.value?.caseKey === caseKey) return
+    if (!isSourceReady() || !caseKey || selectedRecordCache.value?.caseKey === caseKey) return
     const seq = ++hydrateRequestSeq
     const targetVisitId = deps.activeIdentity.value.visit_id
     try {
       await deps.ensureClinicalSourceReady()
-      if (seq !== hydrateRequestSeq || deps.activeCaseKey.value !== caseKey) return
+      if (seq !== hydrateRequestSeq || deps.activeCaseKey.value !== caseKey || !isSourceReady()) return
       const params: Record<string, unknown> = {
         keyword: targetVisitId,
         page: 1,
@@ -2256,7 +2260,7 @@ export function useClinicalDocWorkspaceStore<TRecord, TDoc, TIdentity, TMdtVer, 
       const response = await deps.fetchWorkstationRaw(deps.workstationListUrl, params, {
         skipErrorToast: true,
       })
-      if (seq !== hydrateRequestSeq || deps.activeCaseKey.value !== caseKey) return
+      if (seq !== hydrateRequestSeq || deps.activeCaseKey.value !== caseKey || !isSourceReady()) return
       const matched = unwrapRawRecords(response)
         .map((entry) => deps.normalizeRecord(entry))
         .find((rec) => deps.recordKeyOf(rec) === caseKey)
@@ -2267,6 +2271,7 @@ export function useClinicalDocWorkspaceStore<TRecord, TDoc, TIdentity, TMdtVer, 
   }
 
   async function loadDocumentsForCase(targetRef: WardCaseRef) {
+    if (!isSourceReady()) return
     const caseKey = deps.caseKeyOf(targetRef)
     if (!caseKey || !targetRef.visit_id) return
     const seq = ++docsRequestSeq
@@ -2319,6 +2324,7 @@ export function useClinicalDocWorkspaceStore<TRecord, TDoc, TIdentity, TMdtVer, 
   }
 
   async function openDocumentDrawer(payload?: { documentId: string; documentType?: string }) {
+    if (!isSourceReady()) return
     const target = drawerTargetIdentity.value
     const targetKey = deps.caseKeyOf(target)
     if (!target.visit_id || !targetKey) return
@@ -2340,6 +2346,7 @@ export function useClinicalDocWorkspaceStore<TRecord, TDoc, TIdentity, TMdtVer, 
   }
 
   async function loadMdtVersions() {
+    if (!isSourceReady()) return
     const caseKey = deps.activeCaseKey.value
     if (!caseKey) return
     const seq = ++mdtVersionsRequestSeq
@@ -2347,9 +2354,9 @@ export function useClinicalDocWorkspaceStore<TRecord, TDoc, TIdentity, TMdtVer, 
     mdtVersionsError.value = ''
     try {
       await deps.ensureClinicalSourceReady()
-      if (seq !== mdtVersionsRequestSeq || deps.activeCaseKey.value !== caseKey) return
+      if (seq !== mdtVersionsRequestSeq || deps.activeCaseKey.value !== caseKey || !isSourceReady()) return
       const result = await deps.listMdtVersions({ ...deps.activeIdentity.value })
-      if (seq !== mdtVersionsRequestSeq || deps.activeCaseKey.value !== caseKey) return
+      if (seq !== mdtVersionsRequestSeq || deps.activeCaseKey.value !== caseKey || !isSourceReady()) return
       mdtVersions.value = Array.isArray(result.materials) ? result.materials : []
     } catch (error) {
       if (seq !== mdtVersionsRequestSeq || deps.activeCaseKey.value !== caseKey) return
@@ -2363,7 +2370,7 @@ export function useClinicalDocWorkspaceStore<TRecord, TDoc, TIdentity, TMdtVer, 
   }
 
   function openMdtSetup(regeneration?: TMdtRegen) {
-    if (!deps.activeCaseKey.value) return
+    if (!isSourceReady() || !deps.activeCaseKey.value) return
     mdtRegeneration.value = regeneration
     activeMdtMaterialId.value = ''
     mdtModalInstance.value += 1

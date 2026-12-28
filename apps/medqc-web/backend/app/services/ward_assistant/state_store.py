@@ -12,7 +12,13 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 import hashlib
+import json
+import os
+from pathlib import Path
 import re
+import sqlite3
+import tempfile
+from threading import RLock
 from typing import Any, Callable, Iterator, Mapping, Sequence
 import uuid
 
@@ -68,26 +74,275 @@ class WardDraftConflictError(RuntimeError):
         current_revision: int,
         updated_at: str | None = None,
         server_draft: Mapping[str, Any] | None = None,
+        message: str | None = None,
+        code: str = "ward_draft_revision_conflict",
     ) -> None:
         self.expected_revision = int(expected_revision)
         self.current_revision = int(current_revision)
         self.updated_at = updated_at
         self.server_draft = dict(server_draft) if isinstance(server_draft, Mapping) else None
+        self.code = code
         self.message = (
-            f"病程草稿版本冲突：本地预期版本 {self.expected_revision}，"
-            f"服务端最新版本为 {self.current_revision}，已保留当前手稿，请刷新对照后再保存"
+            message
+            if message is not None
+            else (
+                f"病程草稿版本冲突：本地预期版本 {self.expected_revision}，"
+                f"服务端最新版本为 {self.current_revision}，已保留当前手稿，请刷新对照后再保存"
+            )
         )
         super().__init__(self.message)
 
     def to_detail(self) -> dict[str, Any]:
         return {
-            "code": "ward_draft_revision_conflict",
+            "code": self.code,
             "message": self.message,
             "expected_revision": self.expected_revision,
             "current_revision": self.current_revision,
             "updated_at": self.updated_at,
             "server_draft": self.server_draft,
         }
+
+
+class WardTodoClockConflictError(RuntimeError):
+    """演示时钟回拨时禁止修改或删除已有后续版本的待办（路由层映射 HTTP 409，严禁回传未来内容）。"""
+
+    def __init__(self, todo_id: str, message: str | None = None) -> None:
+        self.todo_id = str(todo_id or "")
+        self.code = "demo_clock_future_version_conflict"
+        self.message = (
+            message
+            or "当前演示时钟早于该待办的后续修改时点，已阻止覆盖后续版本且不展示未来内容；请推进演示时钟或重置演示病区后再操作"
+        )
+        super().__init__(self.message)
+
+    def to_detail(self) -> dict[str, Any]:
+        return {
+            "code": self.code,
+            "message": self.message,
+            "todo_id": self.todo_id,
+        }
+
+
+def _iso_utc(dt: datetime | None) -> str | None:
+    utc_dt = _as_utc(dt)
+    if utc_dt is None:
+        return None
+    return utc_dt.replace(microsecond=0).isoformat()
+
+
+def _parse_utc_str(raw: Any) -> datetime | None:
+    text_val = str(raw or "").strip()
+    if not text_val:
+        return None
+    normalized = text_val[:-1] + "+00:00" if text_val.endswith("Z") else text_val
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    return _as_utc(dt)
+
+
+def _todo_snapshot_from_row(row: WardTodoItem, *, saved_at: datetime | None = None) -> dict[str, Any]:
+    due = row.due_date
+    ts = _as_utc(saved_at) or _as_utc(row.updated_at) or _as_utc(row.created_at) or _utc_now()
+    return {
+        "saved_at": _iso_utc(ts),
+        "content": row.content,
+        "category": row.category,
+        "due_date": due.isoformat() if isinstance(due, date) else str(due),
+        "status": row.status,
+        "completed_at": _iso_utc(row.completed_at),
+        "updated_at": _iso_utc(row.updated_at or ts),
+    }
+
+
+class _DemoTodoHistoryStore:
+    """演示病区专用待办版本快照存储（仅处理 demo:* 命名空间，零修改正式库表结构）。"""
+
+    def __init__(self, db_path: str | Path | None = None) -> None:
+        self._lock = RLock()
+        self._mem: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+        raw = str(db_path).strip() if db_path is not None else ""
+        self._db_path = Path(raw) if raw and raw != ":memory:" else None
+        if self._db_path is not None:
+            self._init_sqlite()
+
+    def _connect(self) -> sqlite3.Connection:
+        assert self._db_path is not None
+        conn = sqlite3.connect(str(self._db_path), timeout=5.0, isolation_level=None)
+        conn.execute("PRAGMA busy_timeout = 5000")
+        return conn
+
+    def _init_sqlite(self) -> None:
+        assert self._db_path is not None
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = self._connect()
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS demo_todo_history (
+                    actor_id TEXT NOT NULL,
+                    clinical_source_id TEXT NOT NULL,
+                    todo_id TEXT NOT NULL,
+                    snapshots_json TEXT NOT NULL,
+                    PRIMARY KEY (actor_id, clinical_source_id, todo_id)
+                )
+                """
+            )
+        finally:
+            conn.close()
+
+    def _read_snapshots(self, actor_id: str, clinical_source_id: str, todo_id: str) -> list[dict[str, Any]]:
+        key = (actor_id, clinical_source_id, todo_id)
+        if self._db_path is None:
+            return list(self._mem.get(key, ()))
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT snapshots_json FROM demo_todo_history WHERE actor_id = ? AND clinical_source_id = ? AND todo_id = ?",
+                key,
+            ).fetchone()
+            if not row:
+                return []
+            loaded = json.loads(row[0])
+            return loaded if isinstance(loaded, list) else []
+        finally:
+            conn.close()
+
+    def _write_snapshots(
+        self,
+        actor_id: str,
+        clinical_source_id: str,
+        todo_id: str,
+        snapshots: list[dict[str, Any]],
+    ) -> None:
+        key = (actor_id, clinical_source_id, todo_id)
+        trimmed = snapshots[-32:]
+        if self._db_path is None:
+            self._mem[key] = trimmed
+            return
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                INSERT INTO demo_todo_history (actor_id, clinical_source_id, todo_id, snapshots_json)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(actor_id, clinical_source_id, todo_id)
+                DO UPDATE SET snapshots_json = excluded.snapshots_json
+                """,
+                (actor_id, clinical_source_id, todo_id, json.dumps(trimmed, ensure_ascii=False)),
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def record(
+        self,
+        actor_id: str,
+        clinical_source_id: str,
+        todo_id: str,
+        snapshot: Mapping[str, Any],
+    ) -> None:
+        if not str(clinical_source_id or "").strip().lower().startswith("demo:"):
+            return
+        with self._lock:
+            snaps = self._read_snapshots(actor_id, clinical_source_id, todo_id)
+            entry = dict(snapshot)
+            if snaps and snaps[-1] == entry:
+                return
+            snaps.append(entry)
+            self._write_snapshots(actor_id, clinical_source_id, todo_id, snaps)
+
+    def latest_visible(
+        self,
+        actor_id: str,
+        clinical_source_id: str,
+        todo_id: str,
+        cutoff: datetime,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            snaps = self._read_snapshots(actor_id, clinical_source_id, todo_id)
+        best: dict[str, Any] | None = None
+        for snap in snaps:
+            ts = _parse_utc_str(snap.get("saved_at"))
+            if ts is not None and ts <= cutoff:
+                best = dict(snap)
+        return best
+
+    def has_future_snapshot(
+        self,
+        actor_id: str,
+        clinical_source_id: str,
+        todo_id: str,
+        cutoff: datetime,
+    ) -> bool:
+        with self._lock:
+            snaps = self._read_snapshots(actor_id, clinical_source_id, todo_id)
+        for snap in snaps:
+            ts = _parse_utc_str(snap.get("saved_at"))
+            if ts is not None and ts > cutoff:
+                return True
+        return False
+
+    def delete_one(self, actor_id: str, clinical_source_id: str, todo_id: str) -> None:
+        key = (actor_id, clinical_source_id, todo_id)
+        with self._lock:
+            self._mem.pop(key, None)
+            if self._db_path is not None and self._db_path.exists():
+                conn = self._connect()
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute(
+                        "DELETE FROM demo_todo_history WHERE actor_id = ? AND clinical_source_id = ? AND todo_id = ?",
+                        key,
+                    )
+                    conn.execute("COMMIT")
+                finally:
+                    conn.close()
+
+    def clear_scope(self, actor_id: str, clinical_source_id: str) -> None:
+        clean_actor = str(actor_id or "").strip()
+        clean_src = str(clinical_source_id or "").strip().lower()
+        if not clean_actor or not clean_src.startswith("demo:"):
+            return
+        with self._lock:
+            for k in [k for k in self._mem if k[0] == clean_actor and k[1].lower() == clean_src]:
+                self._mem.pop(k, None)
+            if self._db_path is not None and self._db_path.exists():
+                conn = self._connect()
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute(
+                        "DELETE FROM demo_todo_history WHERE actor_id = ? AND lower(clinical_source_id) = ?",
+                        (clean_actor, clean_src),
+                    )
+                    conn.execute("COMMIT")
+                finally:
+                    conn.close()
+
+
+def _resolve_demo_todo_history_db_path() -> str | None:
+    configured = os.getenv("MEDQC_DEMO_TODO_HISTORY_PATH", "").strip()
+    if configured:
+        return None if configured == ":memory:" else configured
+    if os.getenv("ENV", "").strip().lower() == "test" or ":memory:" in os.getenv("DATABASE_URL", ""):
+        return None
+    return str(Path(tempfile.gettempdir()) / "medqc_runtime" / "demo_todo_history.sqlite3")
+
+
+_DEMO_TODO_HISTORY = _DemoTodoHistoryStore(db_path=_resolve_demo_todo_history_db_path())
+
+
+def clear_demo_todo_history(*, actor_id: str, clinical_source_id: str) -> None:
+    _DEMO_TODO_HISTORY.clear_scope(actor_id, clinical_source_id)
 
 
 def hospital_now() -> datetime:
@@ -259,12 +514,30 @@ def _default_state(
     }
 
 
-def _serialize_todo(row: WardTodoItem, *, today: date) -> dict[str, Any]:
-    due = row.due_date
+def _serialize_todo(
+    row: WardTodoItem,
+    *,
+    today: date,
+    snapshot: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    if snapshot is not None:
+        due = _parse_date(snapshot.get("due_date"), default=row.due_date)
+        st = str(snapshot.get("status") or row.status)
+        content = str(snapshot.get("content") or row.content)
+        category = str(snapshot.get("category") or row.category)
+        completed_dt = _parse_utc_str(snapshot.get("completed_at"))
+        updated_dt = _parse_utc_str(snapshot.get("updated_at")) or _parse_utc_str(snapshot.get("saved_at"))
+    else:
+        due = row.due_date
+        st = row.status
+        content = row.content
+        category = row.category
+        completed_dt = row.completed_at
+        updated_dt = row.updated_at
     tomorrow = today + timedelta(days=1)
-    if row.status == "done":
+    if st == "done":
         bucket = "done"
-    elif row.status == "archived":
+    elif st == "archived":
         bucket = "archived"
     elif due < today:
         bucket = "overdue"
@@ -281,18 +554,45 @@ def _serialize_todo(row: WardTodoItem, *, today: date) -> dict[str, Any]:
         "clinical_source_id": row.clinical_source_id,
         "patient_id": row.patient_id,
         "visit_id": row.visit_id,
-        "category": row.category,
+        "category": category,
         "source_type": row.source_type,
         "source_ref_hash": row.source_ref_hash,
-        "content": row.content,
+        "content": content,
         "due_date": due.isoformat() if isinstance(due, date) else str(due),
-        "status": row.status,
+        "status": st,
         "bucket": bucket,
         "is_overdue": bucket == "overdue",
-        "completed_at": _to_hospital_iso(row.completed_at),
+        "completed_at": _to_hospital_iso(completed_dt),
         "created_at": _to_hospital_iso(row.created_at),
-        "updated_at": _to_hospital_iso(row.updated_at),
+        "updated_at": _to_hospital_iso(updated_dt),
     }
+
+
+def _resolve_visible_todo(
+    row: WardTodoItem,
+    *,
+    today: date,
+    cutoff: datetime | None,
+) -> dict[str, Any] | None:
+    """按演示业务时钟解析待办在当前时点的可见视图；绝不泄露未来修改或未来完成状态。"""
+    if cutoff is None:
+        return _serialize_todo(row, today=today)
+    created_utc = _as_utc(row.created_at)
+    if created_utc is not None and created_utc > cutoff:
+        return None
+    updated_utc = _as_utc(row.updated_at)
+    completed_utc = _as_utc(row.completed_at)
+    mutated_in_future = (updated_utc is not None and updated_utc > cutoff) or (
+        completed_utc is not None and completed_utc > cutoff
+    )
+    if not mutated_in_future:
+        return _serialize_todo(row, today=today)
+    snap = _DEMO_TODO_HISTORY.latest_visible(
+        row.actor_id, row.clinical_source_id, row.todo_id, cutoff
+    )
+    if snap is None:
+        return None
+    return _serialize_todo(row, today=today, snapshot=snap)
 
 
 def _serialize_draft(row: WardDailyNoteDraft) -> dict[str, Any]:
@@ -474,6 +774,22 @@ def save_daily_note_draft(
             if not owns:
                 sess.flush()
             return _serialize_draft(new_row)
+
+        cutoff = _demo_cutoff_utc()
+        if cutoff is not None:
+            upd = _as_utc(existing.updated_at)
+            if upd is not None and upd > cutoff:
+                raise WardDraftConflictError(
+                    expected_revision=int(expected_revision if expected_revision is not None else 0),
+                    current_revision=0,
+                    updated_at=None,
+                    server_draft=None,
+                    message=(
+                        "当前演示时钟早于该病程草稿的后续保存时点，已阻止覆盖后续版本且不展示未来内容；"
+                        "请推进演示时钟或重置演示病区后再保存"
+                    ),
+                    code="demo_clock_future_version_conflict",
+                )
 
         current_rev = int(existing.revision)
         if expected_revision is not None and int(expected_revision) != current_rev:
@@ -891,7 +1207,7 @@ def get_todo_by_id(
         row = sess.execute(select(WardTodoItem).where(and_(*conds))).scalar_one_or_none()
         if row is None:
             return None
-        return _serialize_todo(row, today=ref_today)
+        return _resolve_visible_todo(row, today=ref_today, cutoff=_demo_cutoff_utc())
 
 
 def list_todos(
@@ -943,13 +1259,15 @@ def list_todos(
             .all()
         )
         cutoff = _demo_cutoff_utc()
-        if cutoff is not None:
-            all_rows = [
-                r
-                for r in all_rows
-                if (_as_utc(r.created_at) is None or _as_utc(r.created_at) <= cutoff)
-            ]
-        serialized_all = [_serialize_todo(r, today=ref_today) for r in all_rows]
+        serialized_all: list[dict[str, Any]] = []
+        for r in all_rows:
+            resolved = _resolve_visible_todo(r, today=ref_today, cutoff=cutoff)
+            if resolved is not None:
+                if not include_archived and resolved["status"] == "archived":
+                    continue
+                if category and resolved["category"] != str(category).strip():
+                    continue
+                serialized_all.append(resolved)
         if case_authorizer is not None:
             auth_cache: dict[tuple[str, str, str], bool] = {}
             authorized_all: list[dict[str, Any]] = []
@@ -1120,6 +1438,13 @@ def create_todos(
                         skipped_duplicates.append(_serialize_todo(raced, today=ref_today))
                         continue
                 raise
+            if src.lower().startswith("demo:"):
+                _DEMO_TODO_HISTORY.record(
+                    actor,
+                    src,
+                    todo.todo_id,
+                    _todo_snapshot_from_row(todo, saved_at=now),
+                )
             created.append(_serialize_todo(todo, today=ref_today))
 
     return {
@@ -1167,6 +1492,28 @@ def update_todo(
         if row is None:
             raise LookupError("todo_not_found")
 
+        cutoff = _demo_cutoff_utc()
+        if cutoff is not None:
+            created_utc = _as_utc(row.created_at)
+            if created_utc is not None and created_utc > cutoff:
+                raise LookupError("todo_not_found")
+            updated_utc = _as_utc(row.updated_at)
+            completed_utc = _as_utc(row.completed_at)
+            if (
+                (updated_utc is not None and updated_utc > cutoff)
+                or (completed_utc is not None and completed_utc > cutoff)
+                or _DEMO_TODO_HISTORY.has_future_snapshot(actor, src, row.todo_id, cutoff)
+            ):
+                raise WardTodoClockConflictError(row.todo_id)
+
+        if src.lower().startswith("demo:"):
+            _DEMO_TODO_HISTORY.record(
+                actor,
+                src,
+                row.todo_id,
+                _todo_snapshot_from_row(row, saved_at=row.updated_at or row.created_at),
+            )
+
         now = _utc_now()
         if content is not None:
             clean = str(content).strip()
@@ -1196,6 +1543,13 @@ def update_todo(
                     row.completed_at = None
         row.updated_at = now
         sess.flush()
+        if src.lower().startswith("demo:"):
+            _DEMO_TODO_HISTORY.record(
+                actor,
+                src,
+                row.todo_id,
+                _todo_snapshot_from_row(row, saved_at=now),
+            )
         return _serialize_todo(row, today=ref_today)
 
 
@@ -1224,8 +1578,23 @@ def delete_todo(
         row = sess.execute(select(WardTodoItem).where(and_(*conds))).scalar_one_or_none()
         if row is None:
             raise LookupError("todo_not_found")
+        cutoff = _demo_cutoff_utc()
+        if cutoff is not None:
+            created_utc = _as_utc(row.created_at)
+            if created_utc is not None and created_utc > cutoff:
+                raise LookupError("todo_not_found")
+            updated_utc = _as_utc(row.updated_at)
+            completed_utc = _as_utc(row.completed_at)
+            if (
+                (updated_utc is not None and updated_utc > cutoff)
+                or (completed_utc is not None and completed_utc > cutoff)
+                or _DEMO_TODO_HISTORY.has_future_snapshot(actor, src, row.todo_id, cutoff)
+            ):
+                raise WardTodoClockConflictError(row.todo_id)
         sess.delete(row)
         sess.flush()
+        if src.lower().startswith("demo:"):
+            _DEMO_TODO_HISTORY.delete_one(actor, src, tid)
         return {"todo_id": tid, "deleted": True}
 
 
@@ -1238,7 +1607,9 @@ __all__ = [
     "VALID_TODO_SOURCE_TYPES",
     "VALID_TODO_STATUSES",
     "WardDraftConflictError",
+    "WardTodoClockConflictError",
     "batch_update_handover_order",
+    "clear_demo_todo_history",
     "compute_todo_source_ref_hash",
     "create_todos",
     "delete_todo",

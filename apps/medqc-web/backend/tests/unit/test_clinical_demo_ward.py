@@ -110,6 +110,20 @@ def _make_test_app(monkeypatch, active_user_box: dict[str, Any]):
 
     isolated_discharge_store = discharge_draft_store.DraftSessionStore(db_path=":memory:")
     monkeypatch.setattr(discharge_draft_store, "_DEFAULT_STORE", isolated_discharge_store)
+    isolated_todo_history = ward_state_store._DemoTodoHistoryStore(db_path=":memory:")
+    monkeypatch.setattr(ward_state_store, "_DEMO_TODO_HISTORY", isolated_todo_history)
+
+    from app.services import auth_store
+
+    _known_users = {
+        u["id"]: dict(u, is_active=True)
+        for u in (DEMO_ADMIN, DEMO_ADMIN_B, ORDINARY_DOCTOR, ORDINARY_DEPT_QC)
+    }
+    monkeypatch.setattr(
+        auth_store,
+        "resolve_user_by_subject",
+        lambda subj: dict(_known_users[str(subj).strip()]) if str(subj or "").strip() in _known_users else None,
+    )
 
     async def _auth_and_prepare(request: Request):
         user = active_user_box["user"]
@@ -1025,9 +1039,16 @@ def test_r2_mdt_demo_worker_embedded_and_standalone_consumption(monkeypatch):
     """R2 专项回归：验证演示病区 MDT 后台消费（内嵌与独立路径共享 worker.run_lease）固化时钟/病区/包版本，并拒绝篡改绑定。"""
     import asyncio
     from types import SimpleNamespace
+    from app.services import auth_store
     from app.services.clinical_demo_ward import service as demo_svc
     from app.services.mdt_material import runner as mdt_runner, worker as mdt_worker
     from app.services.mdt_material.jobs import Lease
+
+    monkeypatch.setattr(
+        auth_store,
+        "resolve_user_by_subject",
+        lambda subj: dict(DEMO_ADMIN, is_active=True) if str(subj or "").strip() == DEMO_ADMIN["id"] else None,
+    )
 
     ctx, sel = demo_svc.resolve_demo_request_context(
         current_user=DEMO_ADMIN,
@@ -1150,3 +1171,415 @@ def test_r2_mdt_demo_worker_embedded_and_standalone_consumption(monkeypatch):
     ok_embedded = mdt_runner._run_lease_in_thread(_FakeQueue(), lease_ok)
     assert ok_embedded is True
     assert seen_demo_clocks == ["2026-04-04T09:30:00", "2026-04-04T09:30:00"]
+
+
+def test_r3_mdt_review_export_clock_rollback_and_reauthorize(monkeypatch, tmp_path):
+    """R3 专项回归：
+    1. MDT 持久化 _demo_context 后审阅/打开/导出全链路通过，保留去重一致性校验并拒绝篡改；
+    2. 演示时钟回拨后待办还原时点版本、出院/病程草稿 409 冲突零未来泄漏且绝不覆盖未来版本（含文件 SQLite）；
+    3. 后台任务重授权在账号不存在/停用/权限撤销/无角色时严格拒绝，禁止默认补授 admin，保留合法账号正向能力。
+    """
+    from types import SimpleNamespace
+    from fastapi import HTTPException
+    from app.schemas.mdt_material import GenerateRequest
+    from app.services import auth_store
+    from app.services.clinical_demo_ward import service as demo_svc
+    from app.services.clinical_demo_ward.clock import DemoWardContext
+    from app.services.mdt_material import access as mdt_access, review as mdt_review, worker as mdt_worker
+    from app.services.mdt_material.jobs import Lease
+    from app.services.mdt_material.repository import request_key
+
+    # ---- 1. MDT _demo_context 审阅/去重/篡改保护 ----
+    ctx, sel = demo_svc.resolve_demo_request_context(
+        current_user=DEMO_ADMIN,
+        requested_source_id=DEMO_STANDARD_SOURCE_ID,
+        requested_ward_id=WARD_SURGERY_ID,
+        requested_clock="2026-04-04T09:30:00",
+    )
+    case = {"institute_id": STD_INSTITUTE_ID, "patient_id": "DEMO_P001", "visit_id": "DEMO_V001"}
+    base_data = GenerateRequest.model_validate(
+        {
+            **case,
+            "mode": "live",
+            "scene": "internal",
+            "length": "standard",
+            "cutoff_time": "2026-04-04T09:30:00+08:00",
+            "source_content_hash": "demo-hash-r3",
+            "source_token": "demo-token-r3",
+            "discussion_points": [{"text": "明确术后腹痛评估与进一步方案", "origin": "doctor"}],
+            "departments": ["普外科"],
+            "confirmed": True,
+        }
+    ).model_dump(mode="json")
+    demo_data = {
+        **base_data,
+        "_demo_context": {
+            "mode": ctx.mode,
+            "source_id": ctx.source_id,
+            "ward_id": ctx.ward_id,
+            "demo_clock": ctx.demo_now.isoformat(timespec="seconds"),
+            "pack_fingerprint": ctx.pack_fingerprint,
+        },
+    }
+    valid_row = {
+        "inputs_json": demo_data,
+        "source_id": ctx.state_source_id,
+        "source_binding": ctx.binding,
+        "created_by": DEMO_ADMIN["id"],
+        "dedup_key": request_key(DEMO_ADMIN["id"], ctx.state_source_id, ctx.binding, demo_data),
+        "source_content_hash": demo_data["source_content_hash"],
+    }
+    parsed = mdt_review.validated_inputs(case, valid_row)
+    assert parsed.patient_id == "DEMO_P001"
+    with demo_context(ctx), clinical_connection.selected(sel):
+        assert mdt_review.validated_inputs(case, valid_row).visit_id == "DEMO_V001"
+        # 端到端覆盖：真实准备 -> 带 _demo_context 持久化行 -> ReviewService 打开/审阅/导出全链路
+        from app.services.case_material_snapshot import fingerprint as _fp
+        from app.services.mdt_material import context as mdt_ctx, export as mdt_export, export_service as mdt_export_svc
+
+        monkeypatch.setattr(mdt_access, "generation_enabled", lambda: True)
+        monkeypatch.setattr(mdt_access, "review_enabled", lambda: True)
+        monkeypatch.setattr(mdt_access, "export_enabled", lambda: True)
+        real_ctx = mdt_ctx.read_case(
+            case=case,
+            user=DEMO_ADMIN,
+            roles={"admin"},
+            source_id=ctx.state_source_id,
+            mode="live",
+            cutoff_time="2026-04-04T09:30:00+08:00",
+        )
+        real_demo_inputs = GenerateRequest.model_validate(
+            {
+                **case,
+                "mode": "live",
+                "scene": "internal",
+                "length": "standard",
+                "cutoff_time": real_ctx.snapshot.cutoff_time.isoformat(),
+                "source_content_hash": real_ctx.prepared.source_content_hash,
+                "source_token": real_ctx.prepared.source_token,
+                "discussion_points": [{"text": "明确术后腹痛评估与进一步方案", "origin": "doctor"}],
+                "departments": ["普外科"],
+                "confirmed": True,
+            }
+        ).model_dump(mode="json")
+        real_demo_inputs["_demo_context"] = {
+            "mode": ctx.mode,
+            "source_id": ctx.source_id,
+            "ward_id": ctx.ward_id,
+            "demo_clock": ctx.demo_now.isoformat(timespec="seconds"),
+            "pack_fingerprint": ctx.pack_fingerprint,
+        }
+        real_dedup = request_key(DEMO_ADMIN["id"], ctx.state_source_id, ctx.binding, real_demo_inputs)
+        demo_content = {
+            "schema_version": "mdt-v3",
+            "title": {"block_id": "ttl-1", "text": "普外科一病区 MDT 讨论材料", "fact_ids": []},
+            "summary": [{"block_id": "sum-1", "text": "患者术后第3天复查评估。", "fact_ids": []}],
+            "course": [{"block_id": "crs-1", "text": "住院期间按计划治疗，病情平稳。", "fact_ids": []}],
+            "issues": [
+                {
+                    "point_index": 1,
+                    "conflict": {"block_id": "iss-c-1", "text": "明确后续抗感染与复查策略。", "fact_ids": []},
+                    "evidence": [{"block_id": "iss-e-1", "text": "术后第3天复查指标平稳。", "fact_ids": []}],
+                    "ask_departments": ["普外科"],
+                }
+            ],
+            "discussion_points": [{"id": "dp-1", "text": "明确术后腹痛评估与进一步方案", "origin": "doctor"}],
+            "departments": ["普外科"],
+            "warnings": [],
+            "alerts": [],
+            "rule_hints": [],
+            "mdt_opinion": [],
+            "labs": [],
+            "exams": [],
+            "orders": [],
+        }
+        demo_row = {
+            "material_id": "mat-demo-r3-1",
+            "version": 1,
+            "revision": 1,
+            "status": "draft",
+            "created_by": DEMO_ADMIN["id"],
+            "source_id": ctx.state_source_id,
+            "source_binding": ctx.binding,
+            **case,
+            "mode": "live",
+            "cutoff_time": real_ctx.snapshot.cutoff_time.isoformat(),
+            "inputs_json": real_demo_inputs,
+            "dedup_key": real_dedup,
+            "source_content_hash": real_ctx.prepared.source_content_hash,
+            "reviewed_at": None,
+            "reviewed_by": None,
+            "content_json": demo_content,
+            "evidence_json": {},
+            "stats_json": {},
+            "model_info_json": {"model": "fake-mdt"},
+            "signature": None,
+        }
+        review_svc = mdt_review.ReviewService(
+            SimpleNamespace(engine=None),
+            user=DEMO_ADMIN,
+            roles={"admin"},
+            identity=case,
+            scope=mdt_access.DemoMdtCaseScope(actor=DEMO_ADMIN, institute_id=None, department="功能演示"),
+            actor_id=DEMO_ADMIN["id"],
+            source_id=ctx.state_source_id,
+            binding=ctx.binding,
+        )
+        loaded_ctx = review_svc.load_context(demo_row)
+        view_payload = review_svc._view(demo_row, loaded_ctx, None)
+        assert view_payload["permissions"]["can_edit"] is True
+        assert view_payload["permissions"]["can_review"] is True
+        assert "_demo_context" not in view_payload
+
+        # 模拟整篇签署后的导出视图与文本渲染链路（带 _demo_context 的 inputs_json）
+        signed_row = {
+            **demo_row,
+            "revision": 2,
+            "status": "reviewed",
+            "reviewed_at": ctx.demo_now.isoformat(timespec="seconds"),
+            "reviewed_by": DEMO_ADMIN["id"],
+            "signature": {
+                "revision": 2,
+                "content_hash": _fp(demo_content),
+                "input_hash": real_dedup,
+                "scene": "internal",
+                "signer_role": "功能演示审核",
+                "admission_hash": _fp(loaded_ctx.snapshot.admission_time.isoformat()),
+            },
+        }
+        monkeypatch.setattr(mdt_export_svc, "_accounts", lambda *_a, **_kw: {})
+        assert mdt_export_svc.can_export(signed_row) is True
+        prepared_export = mdt_export_svc._prepare(review_svc, signed_row)
+        export_opts = mdt_export.ExportOptions(format="text", revision=2, with_ai_appendix=False)
+        export_view = mdt_export.build_export_view(prepared_export, export_opts)
+        exported_bytes = mdt_export.render_export(export_view, "text")
+        assert isinstance(exported_bytes, bytes) and len(exported_bytes) > 0
+        assert "普外科一病区 MDT 讨论材料" in exported_bytes.decode("utf-8")
+
+    # 篡改 _demo_context（如携带非法额外键、或非演示源伪造 _demo_context、或破坏去重键）必须 409 拒绝
+    tampered_extra = {**demo_data, "_demo_context": {**demo_data["_demo_context"], "injected": True}}
+    tampered_row = {
+        **valid_row,
+        "inputs_json": tampered_extra,
+        "dedup_key": request_key(DEMO_ADMIN["id"], ctx.state_source_id, ctx.binding, tampered_extra),
+    }
+    with pytest.raises(HTTPException) as exc_extra:
+        mdt_review.validated_inputs(case, tampered_row)
+    assert exc_extra.value.status_code == 409
+
+    official_forged_row = {
+        **valid_row,
+        "source_id": "independent_cdm",
+        "dedup_key": request_key(DEMO_ADMIN["id"], "independent_cdm", ctx.binding, demo_data),
+    }
+    with pytest.raises(HTTPException) as exc_official:
+        mdt_review.validated_inputs(case, official_forged_row)
+    assert exc_official.value.status_code == 409
+
+    bad_dedup_row = {**valid_row, "dedup_key": "tampered-dedup-key"}
+    with pytest.raises(HTTPException) as exc_dedup:
+        mdt_review.validated_inputs(case, bad_dedup_row)
+    assert exc_dedup.value.status_code == 409
+
+    # ---- 2. 演示时钟回拨：待办修改/完成状态 & 出院草稿 409 冲突零未来泄漏（内存 + 文件 SQLite） ----
+    client, _, _ = _make_test_app(monkeypatch, {"user": DEMO_ADMIN})
+
+    def _goto(day: int) -> dict[str, str]:
+        dt = f"2026-04-0{day}T09:30:00"
+        client.put(
+            "/api/v1/clinical-demo-ward/session",
+            json={"demo_mode": "standard", "ward_id": WARD_SURGERY_ID, "demo_clock": dt},
+        ).raise_for_status()
+        return _demo_headers(clock=dt)
+
+    h4 = _goto(4)
+    created_todo = client.post(
+        "/api/v1/ward-assistant/todos",
+        headers=h4,
+        json={**case, "content": "D4 original", "category": "memo", "due_date": "2026-04-04"},
+    )
+    assert created_todo.status_code == 200
+    todo_id = created_todo.json()["data"]["created"][0]["todo_id"]
+
+    h6 = _goto(6)
+    patched = client.patch(
+        f"/api/v1/ward-assistant/todos/{todo_id}",
+        headers=h6,
+        json={"content": "D6 updated", "status": "done"},
+    )
+    assert patched.status_code == 200
+    saved_d6 = client.put(
+        "/api/v1/discharge-records/draft-session",
+        headers=h6,
+        json={**case, "expected_revision": 0, "material_version": "v-day6", "values": {"course": "D6 synthetic"}},
+    )
+    assert saved_d6.status_code == 200
+
+    # 回拨至 Day 4：待办应恢复 Day 4 原始内容且非 done，严禁出现 D6 updated；尝试修改/删除应返回 409 且不覆盖 Day 6
+    h4 = _goto(4)
+    d4_todos = client.get("/api/v1/ward-assistant/todos?bucket=all", headers=h4)
+    assert d4_todos.status_code == 200
+    d4_text = json.dumps(d4_todos.json(), ensure_ascii=False)
+    assert "D4 original" in d4_text
+    assert "D6 updated" not in d4_text
+    d4_item = next(x for x in d4_todos.json()["data"]["items"] if x["todo_id"] == todo_id)
+    assert d4_item["status"] == "open"
+    assert d4_item["completed_at"] is None
+
+    conflict_patch = client.patch(
+        f"/api/v1/ward-assistant/todos/{todo_id}",
+        headers=h4,
+        json={"content": "D4 overwrite attempt"},
+    )
+    assert conflict_patch.status_code == 409
+    assert "D6 updated" not in conflict_patch.text
+
+    conflict_del = client.delete(f"/api/v1/ward-assistant/todos/{todo_id}", headers=h4)
+    assert conflict_del.status_code == 409
+    assert "D6 updated" not in conflict_del.text
+
+    # 出院草稿 Day 4 加载空白且尝试保存返回 409，严禁回传 D6 synthetic 或 v-day6
+    d4_load = client.post("/api/v1/discharge-records/draft-session/load", headers=h4, json=case)
+    assert d4_load.status_code == 200
+    assert d4_load.json()["data"]["exists"] is False
+    assert d4_load.json()["data"]["draft_revision"] == 0
+
+    d4_save_conflict = client.put(
+        "/api/v1/discharge-records/draft-session",
+        headers=h4,
+        json={**case, "expected_revision": 0, "material_version": "v-day4", "values": {"course": "D4 synthetic"}},
+    )
+    assert d4_save_conflict.status_code == 409
+    assert "D6 synthetic" not in d4_save_conflict.text
+    assert "v-day6" not in d4_save_conflict.text
+
+    # 切回 Day 6：原待办与出院草稿均完好无损（未被 Day 4 覆盖或删除）
+    h6 = _goto(6)
+    d6_todos = client.get("/api/v1/ward-assistant/todos?bucket=all", headers=h6)
+    assert "D6 updated" in json.dumps(d6_todos.json(), ensure_ascii=False)
+    d6_load = client.post("/api/v1/discharge-records/draft-session/load", headers=h6, json=case)
+    assert d6_load.json()["data"]["values"]["course"] == "D6 synthetic"
+
+    # 文件 SQLite DraftSessionStore 实测精确清理 + 回拨 409 零未来泄漏
+    file_store = discharge_draft_store.DraftSessionStore(db_path=tmp_path / "r3_draft.sqlite")
+    def _mk_ctx(ward_key: str, day: int):
+        return demo_context(
+            DemoWardContext(
+                mode="standard",
+                source_id=DEMO_STANDARD_SOURCE_ID,
+                state_source_id=f"demo:standard:{ward_key}",
+                ward_id=ward_key,
+                demo_now=datetime(2026, 4, day, 9, 30),
+                binding="demo",
+            )
+        )
+    for wkey in ("demo_ward_a", "demoxwardxa"):
+        with _mk_ctx(wkey, 6):
+            file_store.save_session("fixture", case, expected_revision=0, material_version="v6", values={"course": "D6 synthetic"})
+    assert file_store.clear_scoped("fixture", source_scope="demo:standard:demo_ward_a") == 1
+    with _mk_ctx("demoxwardxa", 4):
+        assert file_store.load_session("fixture", case)["exists"] is False
+        with pytest.raises(discharge_draft_store.DraftRevisionConflictError) as sqlite_conflict:
+            file_store.save_session("fixture", case, expected_revision=0, material_version="v4", values={"course": "D4 synthetic"})
+        assert "D6 synthetic" not in str(vars(sqlite_conflict.value))
+        assert "v6" not in str(vars(sqlite_conflict.value))
+    with _mk_ctx("demoxwardxa", 6):
+        assert file_store.load_session("fixture", case)["values"]["course"] == "D6 synthetic"
+
+    # 病程草稿回拨冲突同样零未来内容泄漏
+    with demo_context(ctx):
+        pass
+    ctx_d6, _ = demo_svc.resolve_demo_request_context(
+        current_user=DEMO_ADMIN,
+        requested_source_id=DEMO_STANDARD_SOURCE_ID,
+        requested_ward_id=WARD_SURGERY_ID,
+        requested_clock="2026-04-06T09:30:00",
+    )
+    with demo_context(ctx_d6):
+        ward_state_store.save_daily_note_draft(
+            actor_id=DEMO_ADMIN["id"],
+            institute_id=STD_INSTITUTE_ID,
+            clinical_source_id=ctx_d6.state_source_id,
+            patient_id="DEMO_P001",
+            visit_id="DEMO_V001",
+            note_date="2026-04-04",
+            draft_text="D6 future daily note secret",
+        )
+    with demo_context(ctx):
+        assert ward_state_store.load_daily_note_draft(
+            actor_id=DEMO_ADMIN["id"],
+            institute_id=STD_INSTITUTE_ID,
+            clinical_source_id=ctx.state_source_id,
+            patient_id="DEMO_P001",
+            visit_id="DEMO_V001",
+            note_date="2026-04-04",
+        ) is None
+        with pytest.raises(ward_state_store.WardDraftConflictError) as note_conflict:
+            ward_state_store.save_daily_note_draft(
+                actor_id=DEMO_ADMIN["id"],
+                institute_id=STD_INSTITUTE_ID,
+                clinical_source_id=ctx.state_source_id,
+                patient_id="DEMO_P001",
+                visit_id="DEMO_V001",
+                note_date="2026-04-04",
+                expected_revision=0,
+                draft_text="D4 attempt",
+            )
+        assert note_conflict.value.server_draft is None
+        assert "D6 future daily note secret" not in json.dumps(note_conflict.value.to_detail(), ensure_ascii=False)
+
+    # ---- 3. 后台任务重授权严格拒绝：账号不存在 / 停用 / 权限撤销 / 无角色均 403，禁止默认补 admin ----
+    monkeypatch.setattr(mdt_worker, "generation_enabled", lambda: True)
+    monkeypatch.setattr(mdt_worker, "get_product_activation_service", lambda: SimpleNamespace(enforce=lambda: None))
+    lease = Lease(
+        job_id="job-auth-r3",
+        material_id="mat-auth-r3",
+        actor_id=DEMO_ADMIN["id"],
+        source_id=ctx.state_source_id,
+        binding=ctx.binding,
+        token="tok-r3",
+        request=demo_data,
+    )
+
+    with demo_context(ctx), clinical_connection.selected(sel):
+        # (a) 账号不存在（resolve_user_by_subject 返回 None）-> 403
+        monkeypatch.setattr(auth_store, "resolve_user_by_subject", lambda _s: None)
+        with pytest.raises(HTTPException) as exc_missing:
+            mdt_access.reauthorize(DEMO_ADMIN["id"], case)
+        assert exc_missing.value.status_code == 403
+        with pytest.raises(HTTPException) as exc_worker_missing:
+            mdt_worker._authorize(lease, case)
+        assert exc_worker_missing.value.status_code == 403
+
+        # (b) 账号停用（is_active=False）-> 403
+        monkeypatch.setattr(auth_store, "resolve_user_by_subject", lambda _s: {**DEMO_ADMIN, "is_active": False})
+        with pytest.raises(HTTPException) as exc_inactive:
+            mdt_worker._authorize(lease, case)
+        assert exc_inactive.value.status_code == 403
+
+        # (c) 演示权限撤销（普通医生）-> 403
+        monkeypatch.setattr(auth_store, "resolve_user_by_subject", lambda _s: {**ORDINARY_DOCTOR, "is_active": True})
+        with pytest.raises(HTTPException) as exc_revoked:
+            mdt_worker._authorize(lease, case)
+        assert exc_revoked.value.status_code == 403
+
+        # (d) 无角色主体即使有演示标记也严禁补授 admin -> 403
+        roleless_demo = {
+            "id": DEMO_ADMIN["id"],
+            "email": DEMO_ADMIN["email"],
+            "role": "",
+            "roles": [],
+            "is_active": True,
+            "is_demo_account": True,
+            "demo_capabilities": {"clinical_demo_ward": True},
+        }
+        monkeypatch.setattr(auth_store, "resolve_user_by_subject", lambda _s: dict(roleless_demo))
+        with pytest.raises(HTTPException) as exc_roleless:
+            mdt_worker._authorize(lease, case)
+        assert exc_roleless.value.status_code == 403
+
+        # (e) 合法激活演示账号正向放行并保留真实角色
+        monkeypatch.setattr(auth_store, "resolve_user_by_subject", lambda _s: {**DEMO_ADMIN, "is_active": True})
+        authorized = mdt_worker._authorize(lease, case)
+        assert authorized["id"] == DEMO_ADMIN["id"]
+        assert authorized["roles"] == ["admin"]

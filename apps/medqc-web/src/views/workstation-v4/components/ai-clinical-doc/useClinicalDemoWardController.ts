@@ -26,11 +26,6 @@ export interface UseClinicalDemoWardControllerOptions {
   onToast: (message: string) => void
 }
 
-function extractHttpStatus(err: unknown): number | null {
-  const status = (err as { response?: { status?: unknown } })?.response?.status
-  return typeof status === 'number' && Number.isFinite(status) ? status : null
-}
-
 export function useClinicalDemoWardController(opts: UseClinicalDemoWardControllerOptions) {
   const activeDemoCtx = useActiveClinicalDemoWardContext()
   const demoWardStatus = ref<ClinicalDemoWardStatusResponse | null>(null)
@@ -109,14 +104,8 @@ export function useClinicalDemoWardController(opts: UseClinicalDemoWardControlle
       statusReady.value = true
     } catch (err) {
       if (disposed) return
-      const httpStatus = extractHttpStatus(err)
-      // 仅在明确无演示权限（401/403）或接口未启用（404）时放行正式模式；网络/5xx 故障必须阻断并提示重试，严禁自动读取正式患者
-      if (httpStatus === 401 || httpStatus === 403 || httpStatus === 404) {
-        demoWardStatus.value = null
-        clearClinicalDemoWardContext()
-        statusReady.value = true
-        return
-      }
+      // 仅在状态接口明确返回 200（allowed=false 或 demo_mode='official'）时才放行正式模式；
+      // 任何状态请求失败（401/403/404/5xx/网络异常）均视为未确认，必须阻断并提示重试，严禁自动读取正式患者。
       demoWardStatus.value = null
       clearClinicalDemoWardContext()
       opts.clearHubCaches()

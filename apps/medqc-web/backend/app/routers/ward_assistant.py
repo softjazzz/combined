@@ -26,6 +26,7 @@ from ..services.ward_assistant.roster_aggregator import (
     resolve_window_start,
 )
 from ..services.ward_assistant.state_store import (
+    WardTodoClockConflictError,
     batch_update_handover_order,
     create_todos,
     delete_todo,
@@ -538,6 +539,8 @@ async def patch_todo(
             defer_to_tomorrow=payload.defer_to_tomorrow,
             manual_confirm=True,
         )
+    except WardTodoClockConflictError as exc:
+        raise HTTPException(status_code=409, detail=exc.to_detail()) from None
     except LookupError:
         raise HTTPException(status_code=404, detail="待办不存在或无权操作") from None
     except PermissionError as exc:
@@ -588,6 +591,8 @@ async def remove_todo(
             clinical_source_id=resolved_source,
             todo_id=todo_id,
         )
+    except WardTodoClockConflictError as exc:
+        raise HTTPException(status_code=409, detail=exc.to_detail()) from None
     except LookupError:
         raise HTTPException(status_code=404, detail="待办不存在或无权操作") from None
     return success_response(

@@ -271,8 +271,9 @@
             type="button"
             class="mq-btn ai-doc-action-btn"
             data-testid="ai-doc-toggle-rail"
+            :disabled="!effectiveClinicalReady"
             :aria-expanded="railOpen"
-            @click="railOpen = !railOpen"
+            @click="toggleInpatientRail"
           >
             {{ railOpen ? '收起在院列表' : '在院患者' }}
             <span
@@ -359,6 +360,7 @@
             type="button"
             class="mq-btn ai-doc-action-btn"
             data-testid="ai-doc-reselect-patient"
+            :disabled="!effectiveClinicalReady"
             @click="openPickerForTool(activeTool)"
           >
             <UserRoundSearch :size="15" />重新选择患者
@@ -367,6 +369,7 @@
             type="button"
             class="mq-btn ai-doc-action-btn"
             data-testid="ai-doc-view-documents"
+            :disabled="!effectiveClinicalReady"
             @click="openDocumentDrawer()"
           >
             <FileText :size="15" />原始病历
@@ -933,6 +936,7 @@ const ws = useClinicalDocWorkspaceStore<
   recordKeyOf: railRecordKey,
   normalizeRecord,
   isStarred: (key) => cockpitSession.isStarred(key),
+  clinicalSourceReady: effectiveClinicalReady,
   ensureClinicalSourceReady: ensureClinicalSourceModeInitialized,
   clinicalSourceForUrl: (url) => clinicalSourceForRequest(url),
   fetchWorkstationRaw: (url, params, cfg) => ApiService.getRaw(url, params, cfg),
@@ -978,6 +982,7 @@ watch(
     const notified = syncPageClinicalSourceFromUrl(nextSource || undefined)
     if (!notified) {
       clearAllSourceCaches()
+      if (!effectiveClinicalReady.value) return
       if (isWorkspaceActive.value) {
         if (railOpen.value) void ensureRailRecordsLoaded(true)
       } else {
@@ -1011,7 +1016,11 @@ function handleMdtCarryToDischarge(points: string[]) {
   cockpitSession.stageDischargeSupplements(activeCaseKey.value, points.map((text) => ({ id: stableHandoffId('mdt-disch', text), text, category: 'pending_intent', sourceLabel: 'MDT 讨论方案' })))
   switchActiveTool('discharge')
 }
-watch(railOpen, (open) => { if (open) void ensureRailRecordsLoaded() })
+function toggleInpatientRail() {
+  if (!effectiveClinicalReady.value) return
+  railOpen.value = !railOpen.value
+}
+watch(railOpen, (open) => { if (open && effectiveClinicalReady.value) void ensureRailRecordsLoaded() })
 
 const pickerToolMeta = computed(() => CLINICAL_DOC_TOOLS.find((t) => t.key === pickerTargetTool.value) ?? CLINICAL_DOC_TOOLS[0])
 const activeRecord = computed<PatientRecord | null>(() => (activeCaseKey.value && selectedRecordCache.value?.caseKey === activeCaseKey.value ? selectedRecordCache.value.record : null))
@@ -1046,7 +1055,11 @@ const patientStatusLabel = computed(() => (resolvedPatientMeta.value.hospitaliza
 const patientStatusClass = computed(() => (resolvedPatientMeta.value.hospitalizationStatus === 'inpatient' ? 'mq-status--info' : 'mq-status--success'))
 const drawerPatientTitle = computed(() => `${isWorkspaceActive.value ? patientDisplayName.value : drawerOverrideName.value || selectedRosterPatient.value?.name || '当前住院患者'}（住院号 ${drawerTargetIdentity.value.visit_id || '—'}）`)
 
-function openPickerForTool(tool: ClinicalDocToolKey) { pickerTargetTool.value = tool; pickerOpen.value = true }
+function openPickerForTool(tool: ClinicalDocToolKey) {
+  if (!effectiveClinicalReady.value) return
+  pickerTargetTool.value = tool
+  pickerOpen.value = true
+}
 function returnToHub() {
   pickerOpen.value = false
   docDrawerOpen.value = false
@@ -1117,6 +1130,7 @@ watch(
   (ready) => {
     if (!ready) return
     if (!isWorkspaceActive.value) { loadRosterAndTodos(); return }
+    if (railOpen.value) void ensureRailRecordsLoaded(true)
     if (activeCaseKey.value) {
       void hydratePatientHeaderIfNeeded(activeCaseKey.value)
       if (activeTool.value === 'discharge') void loadDocumentsForCase(activeIdentity.value)

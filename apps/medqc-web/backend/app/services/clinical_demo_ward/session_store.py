@@ -166,17 +166,18 @@ def save_actor_demo_session(
             obj.ward_id = saved_ward
             obj.demo_clock = saved_clock
             obj.updated_at = now
+        payload = {
+            "actor_id": clean_actor,
+            "demo_mode": demo_mode,
+            "ward_id": saved_ward,
+            "demo_clock": saved_clock,
+            "updated_at": now.isoformat(timespec="seconds"),
+        }
         if owns:
             db.commit()
         else:
             db.flush()
-        return {
-            "actor_id": obj.actor_id,
-            "demo_mode": obj.demo_mode,
-            "ward_id": obj.ward_id,
-            "demo_clock": obj.demo_clock,
-            "updated_at": obj.updated_at.isoformat(timespec="seconds") if obj.updated_at else None,
-        }
+        return payload
 
 
 def reset_actor_demo_ward_state(
@@ -280,7 +281,13 @@ def reset_actor_demo_ward_state(
             else:
                 db.flush()
 
-    # 2. 清理演示出院记录草稿会话（仅清 actor_id + demo:* 命名空间前缀，绝不动正式草稿）
+    # 2. 清理演示待办版本快照及出院记录草稿会话（仅清 actor_id + demo:* 命名空间前缀，绝不动正式草稿）
+    try:
+        from ..ward_assistant.state_store import clear_demo_todo_history
+
+        clear_demo_todo_history(actor_id=clean_actor, clinical_source_id=clean_source)
+    except Exception:
+        pass
     try:
         from ..discharge_record_gen.draft_store import clear_scoped_sessions
 

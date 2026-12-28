@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { defineComponent, ref } from 'vue'
+import { ApiService } from '@/services/apiService'
 import AiClinicalDocWorkspaceView from '../AiClinicalDocWorkspaceView.vue'
 import {
   applyClinicalDemoWardContext,
@@ -416,5 +417,86 @@ describe('临床演示病区前端隔离与交互闭环', () => {
     expect(errWrapper.find('[data-testid="demo-ward-status-error"]').exists()).toBe(false)
     expect(mockFetchRoster).toHaveBeenCalledTimes(1)
     errWrapper.unmount()
+  })
+
+  it.each(['pending', '401', '403', '404', '503'] as const)(
+    'R3 深链状态下 /status=%s 时点击在院患者侧栏/重选/病历均禁止发起正式患者请求',
+    async (state) => {
+      const { setClinicalSourceMode } = await import('@/utils/clinical-source')
+      const rawSpy = vi.spyOn(ApiService, 'getRaw').mockResolvedValue({ data: { items: [], total: 0 } } as never)
+      setClinicalSourceMode('fixed_donghua_cdm')
+      mockRouteQuery.value = {
+        tool: 'ward-round',
+        institute_id: 'DEMO_STD_INST_01',
+        patient_id: 'DEMO_STD_P001',
+        visit_id: 'DEMO_STD_V001',
+      }
+      if (state === 'pending') {
+        mockFetchStatus.mockReturnValueOnce(new Promise(() => {}))
+      } else {
+        mockFetchStatus.mockRejectedValueOnce({ response: { status: Number(state) } })
+      }
+
+      const wrapper = mountWorkspace()
+      await flushPromises()
+      const railBtn = wrapper.find('[data-testid="ai-doc-toggle-rail"]')
+      expect(railBtn.exists()).toBe(true)
+      expect((railBtn.element as HTMLButtonElement).disabled).toBe(true)
+      await railBtn.trigger('click')
+      const reselectBtn = wrapper.find('[data-testid="ai-doc-reselect-patient"]')
+      expect((reselectBtn.element as HTMLButtonElement).disabled).toBe(true)
+      const docsBtn = wrapper.find('[data-testid="ai-doc-view-documents"]')
+      expect((docsBtn.element as HTMLButtonElement).disabled).toBe(true)
+      await flushPromises()
+
+      expect(rawSpy).toHaveBeenCalledTimes(0)
+      expect(mockFetchRoster).toHaveBeenCalledTimes(0)
+      if (state !== 'pending') {
+        expect(wrapper.find('[data-testid="demo-ward-status-error"]').exists()).toBe(true)
+      }
+      wrapper.unmount()
+      rawSpy.mockRestore()
+    },
+  )
+
+  it('R3 深链状态下 /status 恢复演示模式后，在院患者侧栏仅请求 demo_standard 数据源', async () => {
+    const { setClinicalSourceMode } = await import('@/utils/clinical-source')
+    const rawSpy = vi.spyOn(ApiService, 'getRaw').mockResolvedValue({ data: { items: [], total: 0 } } as never)
+    setClinicalSourceMode('fixed_donghua_cdm')
+    mockRouteQuery.value = {
+      tool: 'ward-round',
+      institute_id: 'DEMO_STD_INST_01',
+      patient_id: 'DEMO_STD_P001',
+      visit_id: 'DEMO_STD_V001',
+    }
+    let resolveStatus!: (val: unknown) => void
+    mockFetchStatus.mockReturnValueOnce(new Promise((res) => { resolveStatus = res }))
+
+    const wrapper = mountWorkspace()
+    await flushPromises()
+    expect(rawSpy).toHaveBeenCalledTimes(0)
+
+    resolveStatus(
+      makeDemoStatus({
+        active_session: {
+          demo_mode: 'standard',
+          source_id: 'demo_standard',
+          state_source_id: 'demo:standard:demo_ward_surgery_a',
+          ward_id: 'demo_ward_surgery_a',
+          demo_clock: '2026-04-04T09:30:00',
+          active_milestone: { demo_clock: '2026-04-04T09:30:00', day_label: '第4天 · 早查房', summary: 'Day 4' },
+        },
+      }),
+    )
+    await flushPromises()
+    const railBtn = wrapper.find('[data-testid="ai-doc-toggle-rail"]')
+    expect((railBtn.element as HTMLButtonElement).disabled).toBe(false)
+    await railBtn.trigger('click')
+    await flushPromises()
+
+    expect(rawSpy).toHaveBeenCalled()
+    expect(rawSpy.mock.calls.every((c) => (c[1] as Record<string, unknown>)?.source_id === 'demo_standard')).toBe(true)
+    wrapper.unmount()
+    rawSpy.mockRestore()
   })
 })

@@ -76,10 +76,14 @@ def _authorize(lease: Lease, case: dict):
         raise HTTPException(409, "mdt_source_changed")
     scope = reauthorize(lease.actor_id, case)
     if isinstance(scope, DemoMdtCaseScope):
+        from ..medical_records.detail_service import _normalize_user_roles
+
         actor = dict(scope.actor)
         actor["id"] = lease.actor_id
-        if not actor.get("roles"):
-            actor["roles"] = ["admin"]
+        roles = sorted(_normalize_user_roles(actor))
+        if not roles:
+            raise HTTPException(403, "当前账号缺少有效角色，拒绝继续执行演示任务")
+        actor["roles"] = roles
         return actor
     role = "dept_director" if isinstance(scope, doctor_case_scope.DepartmentCaseScope) else "doctor"
     return {"id": lease.actor_id, "roles": [role]}
