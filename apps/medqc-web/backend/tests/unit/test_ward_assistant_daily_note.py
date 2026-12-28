@@ -2359,5 +2359,138 @@ async def test_codex_r6_multi_drug_compound_and_comma_same_drug_time_binding(mon
     assert svc._drug_matches_group("头孢曲松", svc._normalize_drug_token("头孢曲松和左氧氟沙星")) is False
 
 
+@pytest.mark.asyncio
+async def test_codex_r7_full_sentence_semantic_medication_event_and_rewrite_parity(monkeypatch):
+    """Codex R6/R7 永久回归：按完整句级语义保留跨逗号药名与时间修饰约束，不误合并非用药状态句，且生成与改写共用核验链路。"""
+
+    async def _run_case(
+        raw: str,
+        body: str,
+        evidence_keys: Sequence[str],
+        *,
+        expect_needs_verify: bool,
+        expect_calls: int | None = None,
+        via_rewrite: bool = False,
+    ) -> None:
+        rows = _make_sample_rows()
+        rows["nursing_record"] = [
+            {
+                "document_id": "nr-r7",
+                "document_title": "护理执行记录",
+                "record_datetime": "2026-04-04T10:05:00",
+                "record_content": raw,
+            }
+        ]
+        _patch_rows(monkeypatch, rows)
+        kw = dict(note_type="daily_course", window="24", now=NOW.replace(hour=11, minute=30))
+        prep = svc.prepare_daily_note(CASE, **kw)
+        sid = next(s["source_id"] for s in prep["sources"] if s["table"] == "nursing_record")
+        entries = {
+            "A": {
+                "paragraph_index": 0,
+                "drug_name": "头孢曲松",
+                "claim_status": "completed",
+                "source_id": sid,
+                "evidence_quote": "09:00 头孢曲松已静滴完成。",
+                "evidence_status": "completed",
+                "evidence_time": "09:00",
+            },
+            "B_PAUSED": {
+                "paragraph_index": 0,
+                "drug_name": "左氧氟沙星",
+                "claim_status": "completed",
+                "source_id": sid,
+                "evidence_quote": "10:00 左氧氟沙星因皮疹暂停。",
+                "evidence_status": "paused",
+                "evidence_time": "10:00",
+            },
+            "U": {
+                "paragraph_index": 0,
+                "drug_name": "头孢曲松",
+                "claim_status": "completed",
+                "source_id": sid,
+                "evidence_quote": "10:00 头孢曲松已静滴完成",
+                "evidence_status": "completed",
+                "evidence_time": "10:00",
+            },
+        }
+        calls: list[str] = []
+
+        async def _stub(prompt: str, **kwargs):
+            calls.append(prompt)
+            if len(calls) == 1:
+                out = {
+                    "title": "日常病程记录",
+                    "paragraphs": [{"text": body, "citation_ids": [sid]}],
+                    "extracted_plans": [],
+                    "medication_execution_evidence": [entries[k] for k in evidence_keys],
+                }
+            else:
+                out = {"verdicts": []}
+            return {"content": json.dumps(out, ensure_ascii=False)}
+
+        if via_rewrite:
+            res = await svc.rewrite_daily_note(
+                CASE,
+                **kw,
+                paragraphs=[{"text": "原草稿占位。", "citation_ids": [sid]}],
+                rewrite_style="concise",
+                selected_source_ids=[sid],
+                expected_catalog_version=prep["catalog_version"],
+                llm_caller=_stub,
+            )
+        else:
+            res = await svc.generate_daily_note(
+                CASE,
+                **kw,
+                selected_source_ids=[sid],
+                expected_catalog_version=prep["catalog_version"],
+                llm_caller=_stub,
+            )
+        if expect_calls is not None:
+            assert len(calls) == expect_calls, f"calls mismatch for {body}: {len(calls)} != {expect_calls}"
+        assert res["paragraphs"][0]["needs_verify"] is expect_needs_verify, f"mismatch for {body}"
+        assert res["quality_checks"]["passed"] is (not expect_needs_verify)
+        if len(calls) >= 2:
+            assert "sentence_text" in calls[1]
+
+    raw_joint = "09:00 头孢曲松已静滴完成。10:00 左氧氟沙星因皮疹暂停。"
+    raw_time = "09:00 头孢曲松因皮疹暂停，10:00 头孢曲松已静滴完成。"
+
+    # 1. Codex R6 全部 5 项联合用药反例（含原失败项“左氧氟沙星，头孢曲松均已静滴完成。”）及扩展变体
+    for joint_body in (
+        "左氧氟沙星，头孢曲松均已静滴完成。",
+        "左氧氟沙星、头孢曲松均已静滴完成。",
+        "头孢曲松、左氧氟沙星均已静滴完成。",
+        "左氧氟沙星及头孢曲松均已静滴完成。",
+        "左氧氟沙星、头孢曲松，均已静滴完成。",
+        "左氧氟沙星，头孢曲松已静滴完成。",
+        "美罗培南，头孢曲松均已静滴完成。",
+    ):
+        await _run_case(raw_joint, joint_body, ("A",), expect_needs_verify=True, expect_calls=2)
+
+    # 2. Codex R6 全部 4 项时点用例（含原失败项“09:00，头孢曲松已静滴完成。”与正向对照）及扩展变体
+    for time_body, expect_nv, expect_n in (
+        ("09:00 头孢曲松已静滴完成。", True, 2),
+        ("09:00、10:00 头孢曲松均已静滴完成。", True, 2),
+        ("09:00，头孢曲松已静滴完成。", True, 2),
+        ("今日09:00，头孢曲松已静滴完成。", True, 2),
+        ("09:00，10:00，头孢曲松均已静滴完成。", True, 2),
+        ("10:00 头孢曲松已静滴完成。", False, 1),
+    ):
+        await _run_case(raw_time, time_body, ("U",), expect_needs_verify=expect_nv, expect_calls=expect_n)
+
+    # 3. 正向隔离对照：非用药临床状态/查房前置句、前序暂停句均不污染合法已完成事件（仅 1 次主模型调用，不误报）
+    await _run_case(raw_time, "09:00 查房，患者生命体征平稳，10:00 头孢曲松已静滴完成。", ("U",), expect_needs_verify=False, expect_calls=1)
+    await _run_case(raw_time, "09:00 头孢曲松因皮疹暂停，10:00 头孢曲松已静滴完成。", ("U",), expect_needs_verify=False, expect_calls=1)
+    await _run_case(raw_joint, "患者一般情况可，09:00 头孢曲松已静滴完成。", ("A",), expect_needs_verify=False, expect_calls=1)
+
+    # 4. 改写链路（rewrite_daily_note）与生成共用核验逻辑，两项 R6 反例同等拦截、正例同等放行
+    await _run_case(raw_joint, "左氧氟沙星，头孢曲松均已静滴完成。", ("A",), expect_needs_verify=True, expect_calls=2, via_rewrite=True)
+    await _run_case(raw_time, "09:00，头孢曲松已静滴完成。", ("U",), expect_needs_verify=True, expect_calls=2, via_rewrite=True)
+    await _run_case(raw_time, "10:00 头孢曲松已静滴完成。", ("U",), expect_needs_verify=False, expect_calls=1, via_rewrite=True)
+
+
+
 
 
