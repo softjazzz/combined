@@ -1,16 +1,16 @@
 <template>
   <section
-    class="mq-card wa-work"
+    class="mq-card wa-work wa-bedside"
     aria-label="患者工作区"
     data-testid="wa-patient-workspace"
   >
     <div
-      v-if="!patient"
+      v-if="!patient || !patientCaseKey"
       class="wa-empty-box"
       style="padding: 48px 24px"
       data-testid="wa-patient-workspace-empty"
     >
-      请在左侧管床花名册选择一位在院患者，即可同屏查看查房要点、起草今日病程、追踪新动态与时间轴。
+      请先在左侧选择患者，再查看动态、起草病程。
     </div>
 
     <template v-else>
@@ -56,6 +56,13 @@
               </button>
             </div>
             <div class="wa-work__dx">
+              <span class="wa-bedside__days wa-num">
+                {{ patient.admission_days !== null ? `住院第 ${patient.admission_days} 天` : '住院天数未知' }}
+                <template v-if="!metricAvailability.post_op"> · 术后天数暂不可用</template>
+                <template v-else-if="patient.post_op_days !== null">
+                  · {{ patient.post_op_days === 0 ? '术后当日' : `术后第 ${patient.post_op_days} 天` }}
+                </template>
+              </span>
               {{ patient.diagnosis || '待补充临床诊断' }}
             </div>
           </div>
@@ -71,7 +78,7 @@
             @click="$emit('handoff-mdt', patient)"
           >
             <Users :size="14" />
-            带入 MDT
+            MDT 要点
           </button>
           <button
             type="button"
@@ -85,7 +92,7 @@
               name="doc"
               :size="14"
             />
-            带入出院记录
+            出院记录
           </button>
           <button
             type="button"
@@ -135,9 +142,7 @@
             data-testid="wa-ptab-dynamics"
             @click="$emit('update:activeTab', 'dynamics')"
           >
-            新动态<template v-if="signalStatus !== 'unavailable' && totalNewCount > 0">
-              {{ totalNewCount }}
-            </template>
+            新动态 {{ changesLabel }}
           </button>
           <button
             type="button"
@@ -152,80 +157,95 @@
           </button>
         </div>
 
-        <div class="wa-memo-bar">
-          <Pin
-            :size="14"
-            style="color: var(--mq-text-tertiary); flex-shrink: 0"
-          />
-          <span
-            class="wa-desc"
-            style="white-space: nowrap"
-          >个人备忘</span>
-          <input
-            v-model="memoDraft"
-            type="text"
-            class="wa-memo-bar__input"
-            maxlength="1000"
-            placeholder="仅您可见，与正式病历隔离，回车或失焦自动保存…"
-            aria-label="单床个人备忘"
-            data-testid="wa-personal-memo-input"
-            @blur="commitMemo"
-            @keydown.enter.prevent="commitMemo"
+        <div class="wa-work__handoff">
+          <button
+            v-if="patient.has_unread"
+            type="button"
+            class="mq-btn wa-btn-ghost wa-btn-xs"
+            data-testid="wa-mark-case-viewed"
+            :disabled="effectiveReplayLocked || signalStatus === 'unavailable'"
+            @click="$emit('mark-viewed')"
           >
+            本床已看
+          </button>
+          <button
+            type="button"
+            class="mq-btn wa-btn-sm"
+            data-testid="wa-workspace-todo"
+            :disabled="effectiveReplayLocked"
+            @click="$emit('open-todo', patient)"
+          >
+            本床待办 {{ patient.open_todo_count }}
+          </button>
+          <button
+            type="button"
+            class="mq-btn wa-btn-sm"
+            data-testid="wa-workspace-handover"
+            :disabled="effectiveReplayLocked || patient.shift_included"
+            @click="$emit('add-handover', patient)"
+          >
+            {{ patient.shift_included ? '已加入交班' : '加入交班' }}
+          </button>
         </div>
       </div>
 
-      <div class="wa-work__body">
-        <div class="wa-facts">
-          <div class="mq-soft wa-fact">
-            <div class="wa-fact__k">
-              住院天数
-            </div>
-            <div class="wa-fact__v wa-num">
-              {{ patient.admission_days !== null ? `第 ${patient.admission_days} 天` : '—' }}
-            </div>
+      <div
+        ref="body"
+        class="wa-work__body"
+        :class="{ 'wa-bedside__split': activeTab === 'daily_note' }"
+      >
+        <section
+          v-if="activeTab === 'daily_note' || activeTab === 'dynamics'"
+          ref="updates"
+          class="wa-bedside__updates"
+          aria-label="本床变化及备忘"
+        >
+          <div class="wa-note-toolbar">
+            <h3 class="wa-sub-title">
+              本床变化
+            </h3>
+            <span
+              v-if="signalStatus !== 'unavailable' && metricAvailability.new_critical && patient.new_critical_count"
+              class="mq-status mq-status--danger"
+            >
+              危急值 {{ patient.new_critical_count }}
+            </span>
+            <span
+              v-if="signalStatus !== 'ok'"
+              class="wa-desc"
+            >
+              {{ signalStatus === 'partial' ? '来源不完整' : '暂不可用' }}
+            </span>
           </div>
-          <div class="mq-soft wa-fact">
-            <div class="wa-fact__k">
-              术后天数
-            </div>
-            <div class="wa-fact__v wa-num">
-              {{
-                !metricAvailability.post_op
-                  ? '暂不可用'
-                  : patient.post_op_days !== null
-                    ? patient.post_op_days === 0
-                      ? '术后当日'
-                      : `第 ${patient.post_op_days} 天`
-                    : '—'
-              }}
-            </div>
+          <div class="wa-memo-bar">
+            <Pin
+              :size="14"
+              style="color: var(--mq-text-tertiary); flex-shrink: 0"
+            />
+            <span
+              class="wa-desc"
+              style="white-space: nowrap"
+            >个人备忘</span>
+            <input
+              v-model="memoDraft"
+              type="text"
+              class="wa-memo-bar__input"
+              maxlength="1000"
+              placeholder="仅自己可见，回车保存"
+              aria-label="单床个人备忘"
+              data-testid="wa-personal-memo-input"
+              @blur="commitMemo"
+              @keydown.enter.prevent="commitMemo"
+            >
           </div>
-          <div class="mq-soft wa-fact">
-            <div class="wa-fact__k">
-              窗口新动态
-            </div>
-            <div class="wa-fact__v wa-num">
-              {{
-                signalStatus === 'unavailable'
-                  ? '暂不可用'
-                  : totalNewCount > 0
-                    ? `${totalNewCount} 条${signalStatus === 'partial' ? '（部分）' : ''}`
-                    : signalStatus === 'partial'
-                      ? '部分缺失'
-                      : '0 条'
-              }}
-            </div>
-          </div>
-          <div class="mq-soft wa-fact">
-            <div class="wa-fact__k">
-              本床未完成待办
-            </div>
-            <div class="wa-fact__v wa-num">
-              {{ patient.open_todo_count }} 项
-            </div>
-          </div>
-        </div>
+          <WardCaseDynamicsPane
+            :key="patientCaseKey"
+            :case-ref="patientCaseRef"
+            :window-kind="windowKind"
+            :source-revision="sourceRevision"
+            @open-document="$emit('open-document', $event)"
+          />
+        </section>
 
         <!-- 页签 1：查房要点（直接复用 WardRoundPanel.vue） -->
         <div
@@ -236,8 +256,11 @@
             class="wa-note-toolbar"
             style="margin-bottom: 12px"
           >
-            <span class="wa-desc">
-              {{ effectiveReplayLocked ? '历史回放模式 · 跨文书接力与起草今日病程已锁定' : '完整复用查房要点与历史回放能力；实时模式下可一键转入起草今日病程' }}
+            <span
+              v-if="effectiveReplayLocked"
+              class="wa-desc"
+            >
+              历史回放中，无法带入当前文书
             </span>
             <button
               type="button"
@@ -270,25 +293,21 @@
         </div>
 
         <!-- 页签 2：今日病程（v-show 保持挂载，切去新动态再切回绝不丢未提交补充） -->
-        <WardDailyNotePanel
+        <div
           v-show="activeTab === 'daily_note'"
-          :key="`${patientCaseKey}::${sourceRevision ?? 0}`"
-          :patient="patient"
-          :existing-todo-texts="existingTodoTexts"
-          :source-revision="sourceRevision"
-          @open-document="$emit('open-document', $event)"
-          @todos-added="$emit('todos-added', $event)"
-          @notify="$emit('notify', $event)"
-        />
-
-        <!-- 页签 3：新动态 -->
-        <WardCaseDynamicsPane
-          v-if="activeTab === 'dynamics'"
-          :case-ref="patientCaseRef"
-          :window-kind="windowKind"
-          :source-revision="sourceRevision"
-          @open-document="$emit('open-document', $event)"
-        />
+          ref="editor"
+          class="wa-bedside__editor"
+        >
+          <WardDailyNotePanel
+            :key="`${patientCaseKey}::${sourceRevision ?? 0}`"
+            :patient="patient"
+            :existing-todo-texts="existingTodoTexts"
+            :source-revision="sourceRevision"
+            @open-document="$emit('open-document', $event)"
+            @todos-added="$emit('todos-added', $event)"
+            @notify="$emit('notify', $event)"
+          />
+        </div>
 
         <!-- 页签 4：时间轴与日历（直接复用 WardRoundTimelineCalendar.vue） -->
         <div
@@ -339,12 +358,13 @@ import { computed, defineAsyncComponent, ref, watch } from 'vue'
 import { ArrowRight, Pin, Star, Users } from 'lucide-vue-next'
 import MqIcon from '@/components/icons/MqIcon.vue'
 import type { PanoramaOpenDocumentPayload } from '@/services/patient-panorama-service'
-import type {
-  WardCaseRef,
-  WardMetricAvailability,
-  WardRosterPatient,
-  WardSignalStatus,
-  WardWindowKind,
+import {
+  wardPatientNewCount,
+  type WardCaseRef,
+  type WardMetricAvailability,
+  type WardRosterPatient,
+  type WardSignalStatus,
+  type WardWindowKind,
 } from '@/services/ward-assistant-service'
 import { buildCaseRecordKey } from '../../utils/caseRecordKey'
 import WardCaseDynamicsPane from './WardCaseDynamicsPane.vue'
@@ -378,6 +398,9 @@ const emit = defineEmits<{
   'update:activeTab': [tab: PatientWorkspaceTab]
   'toggle-star': [patient: WardRosterPatient]
   'save-memo': [payload: { patient: WardRosterPatient; memo: string }]
+  'open-todo': [patient: WardRosterPatient]
+  'add-handover': [patient: WardRosterPatient]
+  'mark-viewed': []
   'handoff-mdt': [patient: WardRosterPatient]
   'handoff-discharge': [patient: WardRosterPatient]
   'open-raw-docs': [patient: WardRosterPatient]
@@ -390,6 +413,9 @@ const emit = defineEmits<{
   notify: [message: string]
 }>()
 
+const body = ref<HTMLElement | null>(null)
+const editor = ref<HTMLElement | null>(null)
+const updates = ref<HTMLElement | null>(null)
 const memoDraft = ref('')
 const timelineMode = ref<'calendar' | 'timeline'>('calendar')
 const localReplayLocked = ref(false)
@@ -405,7 +431,7 @@ const patientCaseKey = computed(() =>
         props.patient.institute_id,
         props.patient.patient_id,
         props.patient.visit_id,
-      ) || `${props.patient.institute_id}||${props.patient.patient_id}||${props.patient.visit_id}`
+      ) || ''
     : '',
 )
 
@@ -415,26 +441,21 @@ const patientCaseRef = computed<WardCaseRef>(() => ({
   visit_id: props.patient?.visit_id || '',
 }))
 
-const totalNewCount = computed(() => {
-  const p = props.patient
-  if (!p) return 0
-  let sum = 0
-  if (props.metricAvailability.new_report && typeof p.new_report_count === 'number') {
-    sum += p.new_report_count
-  }
-  if (props.metricAvailability.new_consultation && typeof p.new_consultation_count === 'number') {
-    sum += p.new_consultation_count
-  }
-  if (props.metricAvailability.new_critical && typeof p.new_critical_count === 'number') {
-    sum += p.new_critical_count
-  }
-  return sum
+const changesLabel = computed(() => {
+  if (!props.patient || props.signalStatus === 'unavailable') return '暂不可用'
+  const count = wardPatientNewCount(props.patient, props.metricAvailability)
+  if (props.signalStatus === 'partial') return count ? `${count}（部分）` : '部分缺失'
+  return count || ''
 })
 
 watch(
-  patientCaseKey,
+  [patientCaseKey, () => props.sourceRevision],
   () => {
     localReplayLocked.value = false
+    timelineMode.value = 'calendar'
+    for (const pane of [body.value, editor.value, updates.value]) {
+      if (pane) pane.scrollTop = 0
+    }
   },
 )
 
@@ -442,11 +463,12 @@ watch(
   () => props.activeTab,
   (tab) => {
     if (tab !== 'brief') localReplayLocked.value = false
+    if (body.value) body.value.scrollTop = 0
   },
 )
 
 watch(
-  () => `${patientCaseKey.value}::${props.patient?.personal_memo ?? ''}`,
+  [patientCaseKey, () => props.sourceRevision, () => props.patient?.personal_memo],
   () => {
     memoDraft.value = props.patient?.personal_memo ?? ''
   },
@@ -473,3 +495,4 @@ function handleTimelineOpenDoc(documentId: string) {
 </script>
 
 <style scoped src="../../styles/ward-assistant.css"></style>
+<style scoped src="../../styles/ward-assistant-bedside.css"></style>

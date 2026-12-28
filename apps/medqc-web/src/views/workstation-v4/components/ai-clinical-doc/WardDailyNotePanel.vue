@@ -33,7 +33,20 @@
           上级医师查房记录
         </button>
       </div>
-      <span class="wa-desc">仅生成草稿，不写回 HIS / EMR · 体征与查体须结合床旁复核</span>
+      <button
+        v-if="!prepareLoading && !prepareError"
+        type="button"
+        class="mq-btn mq-btn--primary wa-btn-sm"
+        :disabled="generateDisabled"
+        data-testid="wa-generate-note-btn"
+        @click="handleGenerate"
+      >
+        <MqIcon
+          name="ai_brief"
+          :size="14"
+        />
+        {{ generating ? '生成中…' : draft ? '按新补充更新' : '生成今日病程' }}
+      </button>
     </div>
 
     <div
@@ -42,7 +55,7 @@
       role="status"
       data-testid="wa-note-prepare-loading"
     >
-      正在准备今日确定性取材与暂存草稿…
+      正在读取今日病历与草稿…
     </div>
 
     <div
@@ -69,6 +82,42 @@
       v-else
       class="wa-steps"
     >
+      <div
+        v-if="materialChangedNotice"
+        class="wa-banner wa-banner--warning"
+        style="margin-bottom: 10px"
+        role="alert"
+        data-testid="wa-material-changed-banner"
+      >
+        <MqIcon
+          name="pending"
+          :size="16"
+        />
+        <span class="wa-banner__msg">{{ materialChangedNotice }}</span>
+      </div>
+
+      <div
+        v-if="actionError"
+        class="wa-banner wa-banner--danger"
+        style="margin-bottom: 10px"
+        role="alert"
+        data-testid="wa-note-action-error"
+      >
+        <MqIcon
+          name="tech_error"
+          :size="16"
+        />
+        <span class="wa-banner__msg">{{ actionError }}</span>
+        <button
+          v-if="hasConflictError"
+          type="button"
+          class="mq-btn wa-btn-xs"
+          @click="loadPrepare()"
+        >
+          重新加载最新草稿
+        </button>
+      </div>
+
       <!-- 步骤 1：AI 已取材（可逐条勾选） -->
       <div class="wa-step is-done">
         <div class="wa-step__rail">
@@ -77,19 +126,24 @@
         </div>
         <div class="wa-step__content">
           <div class="wa-step__head">
-            <div>
-              <h3 class="wa-sub-title">
-                AI 已取材（可逐条勾选）
-              </h3>
-              <div class="wa-desc">
-                已选 {{ selectedSourceIds.length }}/{{ sources.length }} 条；取消勾选的内容不会进入模型也不会被引用
-              </div>
-            </div>
-            <div style="display: flex; gap: 6px">
+            <button
+              type="button"
+              class="mq-btn wa-btn-ghost wa-btn-xs"
+              data-testid="wa-toggle-note-sources"
+              :disabled="!sources.length"
+              :aria-expanded="showSources"
+              @click="showSources = !showSources"
+            >
+              {{ showSources ? '收起取材' : '核对取材' }} · 已选 {{ selectedSourceIds.length }}/{{ sources.length }} 条
+            </button>
+            <div
+              v-if="showSources"
+              style="display: flex; gap: 6px"
+            >
               <button
                 type="button"
                 class="mq-btn wa-btn-ghost wa-btn-xs"
-                :disabled="!sources.length"
+                :disabled="!sources.length || generating || rewriting"
                 @click="selectAllSources(true)"
               >
                 全选
@@ -97,7 +151,7 @@
               <button
                 type="button"
                 class="mq-btn wa-btn-ghost wa-btn-xs"
-                :disabled="!selectedSourceIds.length"
+                :disabled="!selectedSourceIds.length || generating || rewriting"
                 @click="selectAllSources(false)"
               >
                 清空
@@ -107,7 +161,8 @@
 
           <div
             v-if="sources.length"
-            class="mq-inset"
+            v-show="showSources"
+            class="mq-inset wa-source-scroll"
             data-testid="wa-note-source-list"
           >
             <label
@@ -118,6 +173,7 @@
             >
               <input
                 type="checkbox"
+                :disabled="generating || rewriting"
                 :checked="selectedSourceIds.includes(src.source_id)"
                 @change="toggleSource(src.source_id)"
               >
@@ -135,7 +191,7 @@
             v-else
             class="mq-soft wa-empty-box"
           >
-            当前窗口暂无确定性取材，可在下方直接补充今日床旁情况。
+            尚无可用病历，请补充今日床旁情况。
           </div>
         </div>
       </div>
@@ -152,20 +208,8 @@
               <h3 class="wa-sub-title">
                 医生今日补充
               </h3>
-              <div class="wa-desc">
-                只补系统里没有的：症状、体征查体、判断与计划（{{ hasStructuredVitals ? '已检测到结构化体征' : 'CDM 无独立体温单' }}）
-              </div>
             </div>
-            <button
-              type="button"
-              class="mq-btn wa-btn-xs"
-              disabled
-              title="语音输入规划中，不接入未经批准的外部语音服务"
-              data-testid="wa-voice-disabled-btn"
-            >
-              <Mic :size="14" />
-              语音输入（规划中）
-            </button>
+            <span class="wa-desc">{{ hasStructuredVitals ? '体征请结合床旁复核' : '请据实补充体征与查体' }}</span>
           </div>
 
           <!-- 上级医师查房智能门禁 -->
@@ -196,33 +240,39 @@
             >
               <input
                 v-model="seniorDoctorName"
+                :disabled="generating || rewriting"
                 type="text"
                 class="mq-input"
                 placeholder="查房上级医师姓名/职称（必填）"
                 aria-label="查房上级医师姓名与职称"
                 data-testid="wa-senior-name-input"
+                @input="rememberInput"
               >
               <input
                 v-model="seniorDoctorOpinion"
+                :disabled="generating || rewriting"
                 type="text"
                 class="mq-input"
                 placeholder="上级医师核心意见（必填，须由医师据实填报）"
                 aria-label="上级医师核心意见"
                 data-testid="wa-senior-opinion-input"
+                @input="rememberInput"
               >
               <div class="wa-desc wa-senior-gate__note">
-                防伪造门禁：系统今日未见上级医师查房记录，须由您据实填报查房医师与意见后方可生成。
+                未见今日上级查房记录，请据实填写查房医师与意见后再生成。
               </div>
             </div>
           </template>
 
           <textarea
             v-model="doctorSupplement"
+            :disabled="generating || rewriting"
             rows="3"
             class="mq-input"
             placeholder="用几句话补充今日床旁情况、查体发现与诊疗判断…"
             aria-label="医生今日补充"
             data-testid="wa-doctor-supplement"
+            @input="rememberInput"
           />
 
           <div class="wa-phrases">
@@ -231,6 +281,7 @@
               :key="phrase"
               type="button"
               class="wa-chip"
+              :disabled="generating || rewriting"
               @click="appendPhrase(phrase)"
             >
               + {{ phrase }}
@@ -241,7 +292,8 @@
 
       <!-- 步骤 3：病程草稿、溯源/编辑分离、局部改写、5 重巡检与明日计划入待办 -->
       <div
-        class="wa-step"
+        ref="draftSection"
+        class="wa-step wa-result-step"
         :class="{ 'is-done': Boolean(draft) }"
       >
         <div class="wa-step__rail">
@@ -257,118 +309,69 @@
               <div class="wa-desc">
                 {{
                   draft
-                    ? '点击角标查原文；切换手动编辑后独立保留不丢字'
-                    : '调用院内配置的 LLM，提供 5 项辅助核对提示（仍须医师审阅）'
+                    ? '点击角标核对原文'
+                    : '仅生成草稿，不写回正式病历'
                 }}
               </div>
             </div>
 
-            <div style="display: flex; flex-wrap: wrap; gap: 6px">
-              <template v-if="draft">
-                <button
-                  type="button"
-                  class="mq-btn wa-btn-xs"
-                  data-testid="wa-draft-toggle-edit"
-                  @click="toggleEditMode"
-                >
-                  <PenLine :size="13" />
-                  {{ isEditing ? '返回溯源视图' : '手动编辑' }}
-                </button>
-                <button
-                  type="button"
-                  class="mq-btn wa-btn-xs"
-                  :disabled="rewriting || generating"
-                  data-testid="wa-draft-rewrite-concise"
-                  @click="handleRewrite('concise')"
-                >
-                  <MqIcon
-                    name="ai_brief"
-                    :size="13"
-                  />
-                  局部精简改写
-                </button>
-                <button
-                  type="button"
-                  class="mq-btn wa-btn-xs"
-                  :disabled="rewriting || generating"
-                  data-testid="wa-draft-rewrite-evolution"
-                  @click="handleRewrite('evolution')"
-                >
-                  突出病情演变
-                </button>
-                <button
-                  type="button"
-                  class="mq-btn wa-btn-xs"
-                  :disabled="rewriting || generating"
-                  data-testid="wa-draft-rewrite-plan"
-                  @click="handleRewrite('plan_clarity')"
-                >
-                  理顺诊疗计划
-                </button>
-                <button
-                  type="button"
-                  class="mq-btn wa-btn-xs"
-                  data-testid="wa-draft-copy"
-                  @click="copyDraft"
-                >
-                  <MqIcon
-                    name="copy"
-                    :size="13"
-                  />
-                  复制
-                </button>
-              </template>
-
+            <div
+              v-if="draft"
+              style="display: flex; flex-wrap: wrap; gap: 6px"
+            >
               <button
                 type="button"
-                class="mq-btn mq-btn--primary wa-btn-sm"
-                :disabled="generateDisabled"
-                data-testid="wa-generate-note-btn"
-                @click="handleGenerate"
+                class="mq-btn wa-btn-xs"
+                data-testid="wa-draft-toggle-edit"
+                @click="toggleEditMode"
+              >
+                <PenLine :size="13" />
+                {{ isEditing ? '返回溯源视图' : '手动编辑' }}
+              </button>
+              <button
+                type="button"
+                class="mq-btn wa-btn-xs"
+                :disabled="rewriting || generating"
+                data-testid="wa-draft-rewrite-concise"
+                @click="handleRewrite('concise')"
               >
                 <MqIcon
                   name="ai_brief"
-                  :size="14"
+                  :size="13"
                 />
-                {{ generating ? '生成中…' : draft ? '按新补充更新' : '生成今日病程' }}
+                局部精简改写
+              </button>
+              <button
+                type="button"
+                class="mq-btn wa-btn-xs"
+                :disabled="rewriting || generating"
+                data-testid="wa-draft-rewrite-evolution"
+                @click="handleRewrite('evolution')"
+              >
+                突出病情演变
+              </button>
+              <button
+                type="button"
+                class="mq-btn wa-btn-xs"
+                :disabled="rewriting || generating"
+                data-testid="wa-draft-rewrite-plan"
+                @click="handleRewrite('plan_clarity')"
+              >
+                理顺诊疗计划
+              </button>
+              <button
+                type="button"
+                class="mq-btn wa-btn-xs"
+                data-testid="wa-draft-copy"
+                @click="copyDraft"
+              >
+                <MqIcon
+                  name="copy"
+                  :size="13"
+                />
+                复制
               </button>
             </div>
-          </div>
-
-          <div
-            v-if="materialChangedNotice"
-            class="wa-banner wa-banner--warning"
-            style="margin-bottom: 10px"
-            role="alert"
-            data-testid="wa-material-changed-banner"
-          >
-            <MqIcon
-              name="pending"
-              :size="16"
-            />
-            <span class="wa-banner__msg">{{ materialChangedNotice }}</span>
-          </div>
-
-          <div
-            v-if="actionError"
-            class="wa-banner wa-banner--danger"
-            style="margin-bottom: 10px"
-            role="alert"
-            data-testid="wa-note-action-error"
-          >
-            <MqIcon
-              name="tech_error"
-              :size="16"
-            />
-            <span class="wa-banner__msg">{{ actionError }}</span>
-            <button
-              v-if="hasConflictError"
-              type="button"
-              class="mq-btn wa-btn-xs"
-              @click="loadPrepare()"
-            >
-              重新加载最新草稿
-            </button>
           </div>
 
           <div
@@ -379,7 +382,7 @@
           >
             {{
               rewriting
-                ? '正在执行受控 AI 局部改写并执行 5 项辅助核对…'
+                ? '正在改写并核对草稿…'
                 : `正在整合 ${selectedSourceIds.length} 条勾选取材与您的补充，并执行 5 项辅助核对…`
             }}
           </div>
@@ -569,7 +572,7 @@
                 <h4 class="wa-sub-title">
                   从草稿提取的诊疗计划
                 </h4>
-                <span class="wa-desc">医生逐条确认后按实际日期加入「我的待办」，跨天持久化</span>
+                <span class="wa-desc">核实日期后可加入「我的待办」</span>
               </div>
               <div class="mq-inset">
                 <div
@@ -630,7 +633,7 @@
             class="mq-soft wa-empty-box"
             data-testid="wa-note-empty-hint"
           >
-            确认上方勾选取材和医生补充后点击「生成今日病程」。草稿仅供辅助起草，生命体征、查体及医嘱执行情况须由医师结合原始病历与护理单复核。
+            请核对原始病历及护理单，复核体征、查体和医嘱执行情况。
           </div>
         </div>
       </div>
@@ -639,8 +642,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue'
-import { Mic, PenLine } from 'lucide-vue-next'
+import { computed, nextTick, onBeforeUnmount, reactive, ref, shallowRef, toRef, watch } from 'vue'
+import { PenLine } from 'lucide-vue-next'
+import { useWardNoteSession } from './useWardNoteSession'
+import { buildCaseRecordKey } from '../../utils/caseRecordKey'
 import MqIcon from '@/components/icons/MqIcon.vue'
 import type { PanoramaOpenDocumentPayload } from '@/services/patient-panorama-service'
 import {
@@ -670,6 +675,9 @@ const MATERIAL_CHANGED_MSG = '病历材料已更新，请重新核对勾选取�
 const props = defineProps<{ patient: WardRosterPatient; existingTodoTexts?: readonly string[]; sourceRevision?: number }>()
 const emit = defineEmits<{ 'open-document': [payload: PanoramaOpenDocumentPayload]; 'todos-added': [count: number]; notify: [message: string] }>()
 
+const noteSession = useWardNoteSession(toRef(props, 'sourceRevision'))
+const showSources = ref(false)
+const draftSection = ref<HTMLElement | null>(null)
 const noteType = ref<WardDailyNoteType>('daily_course')
 const prepareLoading = ref(false)
 const prepareError = ref('')
@@ -708,6 +716,47 @@ let prepareSeq = 0
 let saveDebounceTimer: ReturnType<typeof setTimeout> | null = null
 let boundCaseRef: { institute_id: string; patient_id: string; visit_id: string } | null = null
 let boundClinicalSourceId = ''
+let boundActor = ''
+let inputKey = ''
+
+// 只在医生主动编辑时缓存，不让切换患者时的清空、异步回填覆盖别的输入。
+function rememberInput() {
+  if (!inputKey || noteSession.actor.value !== boundActor || getActiveWardClinicalSourceId() !== boundClinicalSourceId) return
+  noteSession.pending.set(inputKey, {
+    supplement: doctorSupplement.value,
+    seniorName: seniorDoctorName.value,
+    seniorOpinion: seniorDoctorOpinion.value,
+    selectedIds: [...selectedSourceIds.value],
+    catalogVersion: catalogVersion.value,
+  })
+}
+
+function restoreInput() {
+  if (!boundCaseRef || boundActor !== noteSession.actor.value) return
+  inputKey = noteSession.keyFor(boundCaseRef, boundClinicalSourceId, noteDate.value, noteType.value)
+  const cached = noteSession.pending.get(inputKey)
+  if (!cached) return
+  doctorSupplement.value = cached.supplement
+  if (!seniorAvailability.value.found) {
+    seniorDoctorName.value = cached.seniorName
+    seniorDoctorOpinion.value = cached.seniorOpinion
+  }
+  const valid = new Set(sources.value.map((s) => s.source_id))
+  selectedSourceIds.value = cached.selectedIds.filter(id => valid.has(id))
+  if (cached.catalogVersion !== catalogVersion.value || selectedSourceIds.value.length !== cached.selectedIds.length) {
+    materialChangedNotice.value = MATERIAL_CHANGED_MSG
+    showSources.value = true
+  }
+}
+
+function showGeneratedDraft() {
+  noteSession.pending.delete(inputKey)
+  showSources.value = false
+  const seq = prepareSeq
+  void nextTick(() => {
+    if (seq === prepareSeq) draftSection.value?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
+  })
+}
 
 const seniorGateBlocked = computed(() => noteType.value === 'senior_round' && !seniorAvailability.value.found && (!seniorDoctorName.value.trim() || !seniorDoctorOpinion.value.trim()))
 const generateDisabled = computed(() => generating.value || rewriting.value || prepareLoading.value || seniorGateBlocked.value)
@@ -732,18 +781,23 @@ function citationBadgeFor(sourceId: string): string {
 function toggleCitation(sourceId: string) { activeCitationId.value = activeCitationId.value === sourceId ? null : sourceId }
 function toggleSource(sourceId: string) {
   selectedSourceIds.value = selectedSourceIds.value.includes(sourceId) ? selectedSourceIds.value.filter((id) => id !== sourceId) : [...selectedSourceIds.value, sourceId]
+  rememberInput()
 }
-function selectAllSources(checked: boolean) { selectedSourceIds.value = checked ? sources.value.map((s) => s.source_id) : [] }
+function selectAllSources(checked: boolean) {
+  selectedSourceIds.value = checked ? sources.value.map((s) => s.source_id) : []
+  rememberInput()
+}
 function appendPhrase(phrase: string) {
   const cur = doctorSupplement.value.replace(/[。；\s]+$/, '')
   doctorSupplement.value = cur ? `${cur}；${phrase}。` : `${phrase}。`
+  rememberInput()
 }
 
 function flushPendingDraftSaveSync() {
   if (!saveDebounceTimer) return
   clearTimeout(saveDebounceTimer)
   saveDebounceTimer = null
-  if (!draft.value || !boundCaseRef || !boundClinicalSourceId) return
+  if (!draft.value || !boundCaseRef || !boundClinicalSourceId || noteSession.actor.value !== boundActor) return
   void saveWardDailyNoteDraft({
     ...boundCaseRef, clinical_source_id: boundClinicalSourceId, note_type: noteType.value, note_date: noteDate.value || draft.value.note_date || undefined,
     expected_revision: draft.value.revision, selected_source_ids: [...selectedSourceIds.value], doctor_supplement: doctorSupplement.value,
@@ -788,6 +842,9 @@ function applyLoadedDraft(nextDraft: WardDailyNoteDraft | null) {
 }
 
 function resetLocalState() {
+  inputKey = ''
+  showSources.value = false
+  noteDate.value = ''
   if (saveDebounceTimer) { clearTimeout(saveDebounceTimer); saveDebounceTimer = null }
   generateController?.abort(); rewriteController?.abort()
   generating.value = false; rewriting.value = false; savingDraft.value = false; addingPlanIdx.value = null
@@ -810,12 +867,18 @@ async function refreshMaterialCatalogPreservingInput(reqSeq: number, reqNoteType
       institute_id: props.patient.institute_id, patient_id: props.patient.patient_id, visit_id: props.patient.visit_id, note_type: reqNoteType,
     })
     if (reqSeq !== prepareSeq || noteType.value !== reqNoteType) return
+    if (res.note_date !== noteDate.value) {
+      // 跨日后重新按新日期准备取材，旧日输入不得带入。
+      await loadPrepare()
+      return
+    }
     hasStructuredVitals.value = Boolean(res.has_structured_vitals)
     noteDate.value = res.note_date || noteDate.value
     catalogVersion.value = res.catalog_version || ''
     sources.value = Array.isArray(res.sources) ? res.sources : []
     const retained = sources.value.filter((s) => savedSelected.has(s.source_id)).map((s) => s.source_id)
-    selectedSourceIds.value = retained.length ? retained : sources.value.filter((s) => s.default_selected !== false).map((s) => s.source_id)
+    selectedSourceIds.value = retained
+    showSources.value = true
     if (res.senior_round_availability) seniorAvailability.value = res.senior_round_availability
   } catch {
     // 刷新失败时仍保留医生补充与材料变更提示
@@ -830,12 +893,17 @@ async function refreshMaterialCatalogPreservingInput(reqSeq: number, reqNoteType
 
 async function loadPrepare() {
   const { institute_id, patient_id, visit_id } = props.patient
-  if (!institute_id || !patient_id || !visit_id) return
   const seq = ++prepareSeq
   prepareController?.abort()
   const localController = new AbortController()
   prepareController = localController
   resetLocalState()
+  if (!buildCaseRecordKey(institute_id, patient_id, visit_id)) {
+    prepareLoading.value = false
+    prepareError.value = '住院信息不完整，请重新选择患者。'
+    return
+  }
+  boundActor = noteSession.actor.value
   boundCaseRef = { institute_id, patient_id, visit_id }
   boundClinicalSourceId = getActiveWardClinicalSourceId()
   prepareLoading.value = true
@@ -849,6 +917,7 @@ async function loadPrepare() {
     selectedSourceIds.value = sources.value.filter((s) => s.default_selected !== false).map((s) => s.source_id)
     seniorAvailability.value = res.senior_round_availability ?? { found: false, physician_name: '', physician_title: '', record_time: '', excerpt: '' }
     applyLoadedDraft(res.draft)
+    restoreInput()
   } catch (err) {
     if (seq !== prepareSeq || localController.signal.aborted) return
     prepareError.value = err instanceof WardAssistantApiError ? err.message : '读取今日病程取材失败，请稍后重试'
@@ -882,6 +951,7 @@ async function handleGenerate() {
     if (localController.signal.aborted || reqSeq !== prepareSeq || noteType.value !== reqNoteType) return
     isEditing.value = false
     applyLoadedDraft(generated)
+    showGeneratedDraft()
     emit('notify', '今日病程草稿已生成，请核实后使用')
   } catch (err) {
     if (localController.signal.aborted || reqSeq !== prepareSeq || noteType.value !== reqNoteType) return
@@ -930,7 +1000,8 @@ async function handleRewrite(action: WardRewriteAction) {
     if (localController.signal.aborted || reqSeq !== prepareSeq || noteType.value !== reqNoteType) return
     isEditing.value = false
     applyLoadedDraft(updated)
-    emit('notify', '已完成受控 AI 局部改写并复核辅助核对')
+    showGeneratedDraft()
+    emit('notify', '草稿已更新，请核实后使用')
   } catch (err) {
     if (localController.signal.aborted || reqSeq !== prepareSeq || noteType.value !== reqNoteType) return
     if (err instanceof WardAssistantApiError && err.status === 409 && err.code === 'material_catalog_changed') {
@@ -1047,12 +1118,16 @@ async function confirmPlanToTodo(plan: WardExtractedPlanItem, idx: number) {
 }
 
 watch(
-  () => `${props.patient.institute_id}||${props.patient.patient_id}||${props.patient.visit_id}||${props.sourceRevision ?? 0}`,
+  [
+    () => buildCaseRecordKey(props.patient.institute_id, props.patient.patient_id, props.patient.visit_id),
+    () => props.sourceRevision,
+    noteSession.actor,
+  ],
   (_next, prev) => {
     if (prev !== undefined) flushPendingDraftSaveSync()
     void loadPrepare()
   },
-  { immediate: true },
+  { immediate: true, flush: 'sync' },
 )
 
 onBeforeUnmount(() => {
@@ -1064,3 +1139,60 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped src="../../styles/ward-assistant.css"></style>
+
+<style scoped>
+.wa-daily-note {
+  min-width: 0;
+  container-type: inline-size;
+  overflow-wrap: anywhere;
+}
+
+.wa-note-toolbar {
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.wa-step {
+  gap: 8px;
+}
+
+.wa-step__content {
+  padding-bottom: 8px;
+}
+
+.wa-step__head {
+  margin-bottom: 6px;
+}
+
+.wa-source-scroll {
+  max-height: min(32vh, 320px);
+  overflow-y: auto;
+}
+
+.wa-qa-strip .mq-status,
+.wa-plan-actions .mq-status {
+  max-width: 100%;
+  white-space: normal;
+  height: auto;
+}
+
+@container (max-width: 540px) {
+  .wa-step {
+    display: block;
+  }
+
+  .wa-step__rail {
+    display: none;
+  }
+
+  .wa-senior-gate,
+  .wa-plan-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+
+  .wa-note-toolbar .mq-segmented__item {
+    padding-inline: 8px;
+  }
+}
+</style>

@@ -40,14 +40,16 @@
       </span>
       <input
         :value="localSearch"
-        type="text"
+        type="search"
         class="mq-input wa-roster__search-input"
         placeholder="搜索姓名、床号、住院号、诊断"
         aria-label="搜索管床患者"
+        title="输入姓名、床号、住院号或诊断，唯一结果按回车选中，方向键切床"
         data-testid="wa-roster-search"
         @compositionstart="isComposing = true"
         @compositionend="onCompositionEnd"
         @input="onSearchInput"
+        @keydown="onSearchKey"
       >
     </label>
 
@@ -62,6 +64,7 @@
         type="button"
         class="wa-chip"
         :class="{ 'is-active': filter === item.key }"
+        :aria-pressed="filter === item.key"
         :data-testid="`wa-roster-filter-${item.key}`"
         @click="$emit('update:filter', item.key)"
       >
@@ -101,7 +104,7 @@
       role="status"
       data-testid="wa-roster-loading"
     >
-      正在加载授权在院患者与窗口动态…
+      正在加载在院患者…
     </div>
 
     <div
@@ -129,8 +132,8 @@
       <span v-if="rosterCoverageStatus === 'registration_empty_with_admissions'">
         在院登记表暂未同步当前在院名单（检测到入院记录），不可判定为 0 名在院患者。
       </span>
-      <span v-else-if="filter === 'post_op' && !metricAvailability.post_op">
-        术后来源暂不可用，无法按术后筛选。
+      <span v-else-if="unavailableFilter">
+        {{ unavailableFilter }}来源暂不可用，请切换筛选。
       </span>
       <span v-else-if="filter === 'has_new' && signalStatus !== 'ok'">
         {{ signalStatus === 'unavailable' ? '临床数据暂不可用，无法按动态筛选。' : '部分临床来源暂不可用，当前可用来源下暂无符合条件的在院患者。' }}
@@ -140,13 +143,14 @@
 
     <div
       v-else
+      ref="listEl"
       class="wa-roster__list"
       role="listbox"
       aria-label="在院患者列表"
       data-testid="wa-roster-list"
     >
       <div
-        v-for="patient in filteredPatients"
+        v-for="(patient, index) in filteredPatients"
         :key="caseKeyOf(patient)"
         role="option"
         tabindex="0"
@@ -155,8 +159,10 @@
         :aria-selected="caseKeyOf(patient) === selectedCaseKey"
         :data-testid="`wa-roster-row-${patient.visit_id}`"
         @click="$emit('select', patient)"
-        @keydown.enter.prevent="$emit('select', patient)"
-        @keydown.space.prevent="$emit('select', patient)"
+        @keydown.down.self.exact.prevent="moveToRow(index + 1)"
+        @keydown.up.self.exact.prevent="moveToRow(index - 1)"
+        @keydown.enter.self.prevent="$emit('select', patient)"
+        @keydown.space.self.prevent="$emit('select', patient)"
       >
         <div
           class="wa-bed"
@@ -244,9 +250,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { Star } from 'lucide-vue-next'
 import MqIcon from '@/components/icons/MqIcon.vue'
+import { matchesWardRoster, sortWardRoster, wardPatientNewCount } from '@/services/ward-assistant-service'
 import type {
   WardMetricAvailability,
   WardRosterFilter,
@@ -291,6 +298,30 @@ const emit = defineEmits<{
 
 const localSearch = ref(props.searchQuery)
 const isComposing = ref(false)
+const listEl = ref<HTMLElement | null>(null)
+
+function moveToRow(index: number) {
+  const patient = filteredPatients.value[index]
+  if (!patient || !listEl.value) return
+  emit('select', patient)
+  void nextTick(() => {
+    const row = listEl.value?.querySelector<HTMLElement>('[aria-selected="true"]')
+    row?.focus({ preventScroll: true })
+    row?.scrollIntoView?.({ block: 'nearest' })
+  })
+}
+
+function onSearchKey(event: KeyboardEvent) {
+  if (event.isComposing || isComposing.value || event.keyCode === 229 ||
+      event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return
+  if (event.key === 'Enter' && filteredPatients.value.length === 1) {
+    event.preventDefault()
+    moveToRow(0)
+  } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault()
+    moveToRow(event.key === 'ArrowDown' ? 0 : filteredPatients.value.length - 1)
+  }
+}
 
 watch(
   () => props.searchQuery,
@@ -322,7 +353,7 @@ function onSortChange(event: Event) {
 }
 
 function caseKeyOf(p: WardRosterPatient): string {
-  return buildCaseRecordKey(p.institute_id, p.patient_id, p.visit_id) || `${p.institute_id}||${p.patient_id}||${p.visit_id}`
+  return buildCaseRecordKey(p.institute_id, p.patient_id, p.visit_id) || ''
 }
 
 function formatAge(age: string | number | null | undefined): string {
@@ -336,53 +367,93 @@ function hasCritical(p: WardRosterPatient): boolean {
 }
 
 function rowNewCount(p: WardRosterPatient): number {
-  let total = 0
-  if (props.metricAvailability.new_report && typeof p.new_report_count === 'number') {
-    total += p.new_report_count
-  }
-  if (props.metricAvailability.new_consultation && typeof p.new_consultation_count === 'number') {
-    total += p.new_consultation_count
-  }
-  if (props.metricAvailability.new_critical && typeof p.new_critical_count === 'number') {
-    total += p.new_critical_count
-  }
-  return total
+  return wardPatientNewCount(p, props.metricAvailability)
 }
 
-const filteredPatients = computed(() => {
-  const q = localSearch.value.trim().toLowerCase()
-  const list = props.patients.filter((p) => {
-    if (q) {
-      const hay = `${p.name} ${p.bed_no} ${p.visit_id} ${p.diagnosis} ${p.department}`.toLowerCase()
-      if (!hay.includes(q)) return false
-    }
-    if (props.filter === 'starred') return p.is_starred
-    if (props.filter === 'has_new') return props.signalStatus !== 'unavailable' && rowNewCount(p) > 0
-    if (props.filter === 'post_op') return props.metricAvailability.post_op && p.post_op_days !== null
-    return true
-  })
-
-  return [...list].sort((a, b) => {
-    if (props.sort === 'bed') {
-      const ab = a.bed_no?.trim() || ''
-      const bb = b.bed_no?.trim() || ''
-      if (!ab && !bb) return a.visit_id.localeCompare(b.visit_id)
-      if (!ab) return 1
-      if (!bb) return -1
-      return ab.localeCompare(bb, 'zh-CN', { numeric: true })
-    }
-    if (props.sort === 'visit') {
-      return a.visit_id.localeCompare(b.visit_id)
-    }
-    const critDiff = Number(hasCritical(b)) - Number(hasCritical(a))
-    if (critDiff !== 0) return critDiff
-    const starDiff = Number(b.is_starred) - Number(a.is_starred)
-    if (starDiff !== 0) return starDiff
-    const newDiff = rowNewCount(b) - rowNewCount(a)
-    if (newDiff !== 0) return newDiff
-    return a.visit_id.localeCompare(b.visit_id)
-  })
+const unavailableFilter = computed(() => {
+  const key = props.filter
+  if (key === 'all' || key === 'starred' || key === 'has_new') return ''
+  if (props.signalStatus !== 'unavailable' && props.metricAvailability[key]) return ''
+  return { post_op: '术后', new_report: '报告', new_consultation: '会诊', new_critical: '危急值' }[key]
 })
+
+const filteredPatients = computed(() => {
+  const list = props.patients.filter((p) =>
+    matchesWardRoster(p, props.searchQuery, props.filter, props.signalStatus, props.metricAvailability),
+  )
+
+  return sortWardRoster(list, props.sort, props.metricAvailability)
+})
+
+// 从待办或清单返回时仅定位名册内的当前床，不改变工作台外层滚动位置。
+watch([listEl, () => props.selectedCaseKey, filteredPatients], () => {
+  const list = listEl.value
+  const row = list?.querySelector<HTMLElement>('[aria-selected="true"]')
+  if (!list || !row) return
+  const bounds = list.getBoundingClientRect()
+  const target = row.getBoundingClientRect()
+  if (target.top < bounds.top) list.scrollTop += target.top - bounds.top
+  else if (target.bottom > bounds.bottom) list.scrollTop += target.bottom - bounds.bottom
+}, { flush: 'post' })
 </script>
 
 <style scoped src="../../styles/ward-assistant.css"></style>
+
+<style scoped>
+.wa-roster {
+  gap: 5px;
+  padding: 9px;
+  min-width: 0;
+}
+
+.wa-roster__search-input {
+  height: 30px;
+}
+
+.wa-roster__filters {
+  gap: 4px;
+}
+
+.wa-roster__filters .wa-chip {
+  height: 26px;
+  padding-inline: 8px;
+}
+
+.wa-roster__list {
+  gap: 1px;
+}
+
+.wa-prow {
+  grid-template-columns: 40px minmax(0, 1fr) auto;
+  padding: 3px 6px;
+  gap: 6px;
+  line-height: 15px;
+  border-radius: var(--mq-radius-control);
+}
+
+.wa-prow:focus-visible {
+  outline: 2px solid var(--mq-brand-600);
+  outline-offset: -2px;
+}
+
+.wa-prow .wa-bed {
+  width: 40px;
+  min-height: 36px;
+  height: auto;
+  overflow-wrap: anywhere;
+}
+
+.wa-prow__name {
+  flex-wrap: wrap;
+  gap: 0 4px;
+  overflow-wrap: anywhere;
+}
+
+.wa-prow__meta {
+  white-space: nowrap;
+}
+
+.wa-prow__sig {
+  gap: 2px;
+}
+</style>

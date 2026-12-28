@@ -63,7 +63,7 @@
       </div>
 
       <div class="wa-note-toolbar">
-        <span class="wa-desc">主显临床发生/报告时间 · 同步更新时间单独标示（防迟到同步漏看）</span>
+        <span class="wa-desc">按发生或报告时间展示 · 同步时间另标</span>
         <span class="wa-desc">当前窗口：{{ windowLabel }}</span>
       </div>
 

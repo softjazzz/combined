@@ -1,21 +1,41 @@
 <template>
   <div
     class="mq-page ai-doc-page"
-    :class="isWorkspaceActive ? 'ai-doc-page--workspace' : 'ai-doc-page--hub'"
+    :class="[isWorkspaceActive ? 'ai-doc-page--workspace' : 'ai-doc-page--hub', { 'wa-on-rounds': !isWorkspaceActive && activeTopTab === 'roster' }]"
     data-testid="ai-clinical-doc-page"
   >
     <!-- 状态一：AI 临床文书 · 管床助手 V1.1 主工作台 -->
     <template v-if="!isWorkspaceActive">
-      <header class="mq-page-head">
-        <div class="mq-page-head__copy">
-          <span class="mq-page-eyebrow">AI 临床文书 · 管床助手</span>
-          <h1 class="mq-page-title">
-            AI临床文书
-          </h1>
-          <p class="ai-doc-subtitle">
-            基于患者病历，智能生成临床文书草稿。
-          </p>
-        </div>
+      <header class="mq-page-head wa-hub-head">
+        <h1 class="mq-page-title">
+          AI临床文书
+        </h1>
+        <nav
+          class="wa-doc-tools"
+          aria-label="按住院记录选择在院或已出院患者"
+          data-testid="ai-doc-card-grid"
+        >
+          <span class="wa-desc">按住院记录起草</span>
+          <span
+            v-for="tool in CLINICAL_DOC_TOOLS"
+            :key="tool.key"
+            :data-testid="`ai-doc-card-${tool.key}`"
+          >
+            <button
+              type="button"
+              class="mq-btn wa-btn-sm"
+              :data-testid="`ai-doc-start-${tool.key}`"
+              :title="tool.description"
+              @click="openPickerForTool(tool.key)"
+            >
+              <AiClinicalDocIcon
+                :name="tool.icon"
+                :size="16"
+              />
+              {{ tool.ctaLabel }}
+            </button>
+          </span>
+        </nav>
         <div class="mq-page-head__actions">
           <div
             class="mq-segmented"
@@ -41,18 +61,6 @@
               >{{ todoCounts.open_all }}</span>
             </button>
           </div>
-          <button
-            type="button"
-            class="mq-btn mq-btn--primary wa-btn-sm"
-            data-testid="wa-open-worklists-cta"
-            @click="activeTopTab = 'worklists'"
-          >
-            <MqIcon
-              name="ai_brief"
-              :size="15"
-            />
-            生成工作清单
-          </button>
         </div>
       </header>
 
@@ -116,49 +124,33 @@
           aria-label="在院动态分源指标"
           data-testid="wa-kpi-strip"
         >
-          <div
+          <button
             v-for="kpi in kpiCards"
             :key="kpi.key"
-            class="mq-card wa-kpi"
+            type="button"
+            class="mq-btn wa-kpi"
+            :class="{ 'is-selected': rosterFilter === kpi.filter }"
+            :aria-pressed="rosterFilter === kpi.filter"
+            :disabled="kpi.loading || !kpi.available"
+            :title="rosterFilter === kpi.filter ? '取消筛选' : kpi.available ? '筛选患者 · ' + kpi.hint : undefined"
             :data-testid="kpi.testId"
+            @click="hub.toggleKpiFilter(kpi)"
           >
-            <div class="wa-kpi__label">
-              <span class="wa-kpi__label-lead">
-                <MqIconTile
-                  :name="kpi.icon"
-                  :tone="kpi.tone"
-                  :size="28"
-                />
-                {{ kpi.label }}
-              </span>
-              <span
-                v-if="!kpi.loading && !kpi.available"
-                class="mq-status wa-status-plain"
-              >不可用</span>
-            </div>
-            <div
-              v-if="kpi.loading"
-              class="wa-kpi__value wa-kpi__value--na"
-            >
-              加载中
-            </div>
-            <div
-              v-else-if="kpi.available"
-              class="wa-kpi__value wa-num"
-              :class="kpi.alert ? 'wa-kpi__value--alert' : kpi.value === 0 ? 'wa-kpi__value--zero' : ''"
-            >
-              {{ kpi.value }}<small>{{ kpi.unit }}</small>
-            </div>
-            <div
+            <MqIcon
+              :name="kpi.icon"
+              :size="16"
+            />
+            {{ kpi.label }}
+            <span
+              v-if="kpi.loading || !kpi.available"
+              class="wa-kpi__unavailable"
+            >{{ kpi.loading ? '加载中' : '暂不可用' }}</span>
+            <span
               v-else
-              class="wa-kpi__value wa-kpi__value--na"
-            >
-              暂不可用
-            </div>
-            <div class="wa-desc">
-              {{ kpi.loading ? '正在核对临床数据源…' : kpi.available ? kpi.hint : '来源缺表或查询超时，不显示假 0' }}
-            </div>
-          </div>
+              class="wa-kpi__value wa-num"
+              :class="{ 'wa-kpi__value--alert': kpi.alert }"
+            >{{ kpi.value }}<small>{{ kpi.unit }}</small></span>
+          </button>
         </section>
 
         <section
@@ -178,6 +170,9 @@
             v-model:active-tab="activePatientTab"
             v-bind="patientWorkspaceBindings"
             @toggle-star="handleToggleRosterStar"
+            @open-todo="openBedTask($event, 'todo')"
+            @add-handover="openBedTask($event, 'worklists')"
+            @mark-viewed="hub.markSelectedViewed()"
             @save-memo="handleSavePersonalMemo"
             @handoff-mdt="handleRosterHandoffToTool($event, 'mdt')"
             @handoff-discharge="handleRosterHandoffToTool($event, 'discharge')"
@@ -192,104 +187,12 @@
           />
         </section>
 
-        <!-- 全量住院专项文书快捷入口（兼容已出院/历史住院检索与既有入口） -->
-        <section class="wa-quick-tools">
-          <div class="wa-quick-tools__head">
-            <h2 class="wa-sub-title">
-              全量住院文书专项起草
-            </h2>
-            <span class="wa-desc">如需为已出院或非当前在院病例起草 MDT、查房复盘或出院记录，可直接按住院记录检索</span>
-          </div>
-          <section
-            class="ai-doc-grid"
-            aria-label="AI临床文书功能入口"
-            data-testid="ai-doc-card-grid"
-          >
-            <article
-              v-for="tool in CLINICAL_DOC_TOOLS"
-              :key="tool.key"
-              class="mq-card ai-doc-card"
-              :class="`ai-doc-card--${tool.key}`"
-              :data-testid="`ai-doc-card-${tool.key}`"
-            >
-              <div class="ai-doc-card__top">
-                <span
-                  class="ai-doc-card__icon-tile"
-                  aria-hidden="true"
-                ><AiClinicalDocIcon
-                  :name="tool.icon"
-                  :size="24"
-                /></span>
-                <span class="ai-doc-card__badge">{{ tool.badge }}</span>
-              </div>
-              <div class="ai-doc-card__copy">
-                <h2 class="ai-doc-card__title">
-                  {{ tool.title }}
-                </h2>
-                <p class="ai-doc-card__desc">
-                  {{ tool.description }}
-                </p>
-              </div>
-              <ul class="mq-soft ai-doc-card__points">
-                <li
-                  v-for="point in tool.points"
-                  :key="point"
-                  class="ai-doc-card__point"
-                >
-                  <span
-                    class="ai-doc-card__dot"
-                    aria-hidden="true"
-                  /><span>{{ point }}</span>
-                </li>
-              </ul>
-              <div class="ai-doc-card__footer">
-                <button
-                  type="button"
-                  class="mq-btn ai-doc-card__cta"
-                  :data-testid="`ai-doc-start-${tool.key}`"
-                  @click="openPickerForTool(tool.key)"
-                >
-                  <span>{{ tool.ctaLabel }}</span>
-                  <span
-                    class="ai-doc-card__cta-arrow"
-                    aria-hidden="true"
-                  ><ArrowRight :size="16" /></span>
-                </button>
-              </div>
-            </article>
-          </section>
-        </section>
-
-        <section
-          class="mq-card ai-doc-compliance"
-          aria-label="草稿隔离与临床审阅说明"
+        <footer
+          class="wa-privacy wa-desc"
           data-testid="ai-doc-compliance-bar"
         >
-          <div class="ai-doc-compliance__group">
-            <span
-              class="ai-doc-compliance__dot"
-              aria-hidden="true"
-            />
-            <div>
-              <strong class="ai-doc-compliance__title">按账号与住院记录严格隔离</strong>
-              <p class="ai-doc-compliance__text">
-                草稿、待办与个人工作态按当前登录账号、机构、临床数据源及患者住院三键隔离保存，切换临床数据源立即清空旧源缓存。
-              </p>
-            </div>
-          </div>
-          <div class="ai-doc-compliance__group">
-            <span
-              class="ai-doc-compliance__dot ai-doc-compliance__dot--safety"
-              aria-hidden="true"
-            />
-            <div>
-              <strong class="ai-doc-compliance__title">医师审阅确认边界</strong>
-              <p class="ai-doc-compliance__text">
-                AI 生成内容仅供临床参考，须由主管医师结合原始病历审阅确认，不自动写入正式病历。
-              </p>
-            </div>
-          </div>
-        </section>
+          仅供医师审阅，不自动写入正式病历。草稿与待办按账号、数据源和住院记录隔离。
+        </footer>
       </template>
 
       <!-- 视图 2：我的待办 -->
@@ -307,9 +210,14 @@
       <!-- 视图 3：三类工作清单 -->
       <WardWorklistsPane
         v-else
+        :key="sourceRevision"
+        v-model:active-list="worklistTab"
+        v-model:draft-notes="worklistDraftNotes"
+        :pending-handover="pendingHandover"
         :patients="rosterPatients"
         :window-kind="globalWindow"
         :source-revision="sourceRevision"
+        @handover-consumed="pendingHandover = null"
         @jump-patient="handleJumpToPatient"
         @notify="showToast"
         @todos-updated="loadRosterAndTodos()"
@@ -773,10 +681,10 @@
 import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Drawer as ADrawer } from 'ant-design-vue'
-import { ArrowLeft, ArrowRight, FileText, Star, UserRoundSearch } from 'lucide-vue-next'
+import { ArrowLeft, FileText, Star, UserRoundSearch } from 'lucide-vue-next'
 import { ensureClinicalSourceModeInitialized } from '@/api/clinicalSources'
 import MqIcon from '@/components/icons/MqIcon.vue'
-import MqIconTile from '@/components/icons/MqIconTile.vue'
+import { provideWardNoteSession } from './components/ai-clinical-doc/useWardNoteSession'
 import HospitalLoading from '@/components/qc/HospitalLoading.vue'
 import { ApiService } from '@/services/apiService'
 import { loadCurrentMedicalRecord } from '@/services/current-medical-record'
@@ -871,7 +779,7 @@ function showToast(message: string) {
   toastTimer = setTimeout(() => { toastMessage.value = '' }, 2600)
 }
 function caseKeyOfPatient(p: WardCaseRef): string {
-  return buildCaseRecordKey(p.institute_id, p.patient_id, p.visit_id) || `${p.institute_id}||${p.patient_id}||${p.visit_id}`
+  return buildCaseRecordKey(p.institute_id, p.patient_id, p.visit_id) || ''
 }
 
 const hub = useWardAssistantHub({
@@ -891,6 +799,28 @@ const {
   handleCreateTodo, handleToggleTodoDone, handleDeferTodo, handleDeleteTodo, handleJumpToPatient,
 } = hub
 
+const wardActor = provideWardNoteSession(sourceRevision)
+const worklistTab = ref<'morning' | 'sbar' | 'tomorrow'>('morning')
+const worklistDraftNotes = ref<Record<string, string>>({})
+const pendingHandover = ref<{ patient: WardCaseRef; sourceRevision: number } | null>(null)
+
+function openBedTask(patient: WardRosterPatient, tab: 'todo' | 'worklists') {
+  const { institute_id, patient_id, visit_id } = patient
+  const key = caseKeyOfPatient(patient)
+  if (!key || !selectedRosterPatient.value || key !== caseKeyOfPatient(selectedRosterPatient.value)) return
+  if (tab === 'worklists') {
+    worklistTab.value = 'sbar'
+    pendingHandover.value = { patient: { institute_id, patient_id, visit_id }, sourceRevision: sourceRevision.value }
+  }
+  activeTopTab.value = tab
+}
+
+// 仅在医生明确打开查房时提炼，避免切床或返回工作台时自动触发。
+watch([() => selectedRosterPatient.value && caseKeyOfPatient(selectedRosterPatient.value), activeTopTab, isWorkspaceActive], () => {
+  if (activePatientTab.value === 'brief') activePatientTab.value = 'daily_note'
+  if (activeTopTab.value !== 'worklists') pendingHandover.value = null
+})
+
 const TOP_TABS = [{ key: 'roster', label: '管床速览' }, { key: 'todo', label: '我的待办' }, { key: 'worklists', label: '工作清单' }] as const
 const windowOptions = computed(() => [
   { key: 'since_last' as const, testId: 'wa-window-since-last', label: `自上次查看${lastViewedShort.value ? ` (${lastViewedShort.value})` : ''}` },
@@ -901,13 +831,16 @@ const windowOptions = computed(() => [
 const rosterSignalStatus = computed(() => rosterMeta.signalStatus)
 const rosterPaneBindings = computed(() => ({ patients: rosterPatients.value, selectedCaseKey: selectedRosterCaseKey.value, loading: rosterLoading.value, error: rosterError.value, signalStatus: rosterMeta.signalStatus, metricAvailability: rosterMeta.metricAvailability, truncated: rosterMeta.truncated, totalAuthorized: rosterMeta.totalAuthorized, cap: rosterMeta.cap, rosterCoverageStatus: rosterMeta.rosterCoverageStatus, rosterCoverageNotice: rosterMeta.rosterCoverageNotice }))
 const patientWorkspaceBindings = computed(() => ({ patient: selectedRosterPatient.value, windowKind: globalWindow.value, signalStatus: rosterMeta.signalStatus, metricAvailability: rosterMeta.metricAvailability, verifiedPlanIds: cockpitSession.getVerifiedPlanIds(selectedRosterCaseKey.value), mdtFollowupItems: cockpitSession.getWardRoundHandoff(selectedRosterCaseKey.value), existingTodoTexts: selectedPatientTodoTexts.value, sourceRevision: sourceRevision.value }))
-const todoBoardBindings = computed(() => ({ todos: todoItems.value, counts: todoCounts.value, patients: rosterPatients.value, loading: todosLoading.value, error: todosError.value, submitting: todoSubmitting.value, sourceRevision: sourceRevision.value, clinicalSourceId: loadedClinicalSourceId.value }))
+const todoBoardBindings = computed(() => ({ currentPatient: selectedRosterPatient.value, todos: todoItems.value, counts: todoCounts.value, patients: rosterPatients.value, loading: todosLoading.value, error: todosError.value, submitting: todoSubmitting.value, sourceRevision: sourceRevision.value, clinicalSourceId: loadedClinicalSourceId.value }))
 const dischargePanelBindings = computed(() => ({ identity: activeIdentity.value, documents: patientDocuments.value, patientMeta: activePatientMeta.value, incomingSupplements: cockpitSession.getDischargeHandoff(activeCaseKey.value), strictAuthoritativeIdentity: true, autoBootstrap: true }))
 const wardRoundPanelBindings = computed(() => ({ visitId: activeIdentity.value.visit_id, instituteId: activeIdentity.value.institute_id, patientId: activeIdentity.value.patient_id, verifiedPlanIds: cockpitSession.getVerifiedPlanIds(activeCaseKey.value), mdtFollowupItems: cockpitSession.getWardRoundHandoff(activeCaseKey.value), allowVerify: true, enableHandoff: true }))
 const docWorkbenchBindings = computed(() => ({ providedDocuments: patientDocuments.value, visitId: drawerTargetIdentity.value.visit_id, instituteId: drawerTargetIdentity.value.institute_id, patientId: drawerTargetIdentity.value.patient_id, admissionTime: resolvedPatientMeta.value.admission || undefined, dischargeTime: resolvedPatientMeta.value.discharge || undefined, issues: [], feedbackAvailable: false, sourceView: 'current' as const, documentOnly: true, hidePanoramaToggle: true, fillAvailableHeight: true }))
 
 function clearAllSourceCaches() {
   hub.clearCaches()
+  pendingHandover.value = null
+  worklistTab.value = 'morning'
+  worklistDraftNotes.value = {}
   clearDocumentsCache()
   inpatientRailRecords.value = []
   selectedRecordCache.value = null
@@ -983,6 +916,11 @@ const {
   openDocumentDrawer, clearDocumentsCache, loadMdtVersions, openMdtSetup, handleMdtSetupOpenChange, handleOpenMdtReview,
   resetPatientScopedState,
 } = ws
+
+watch(wardActor, (actor) => {
+  clearAllSourceCaches()
+  if (actor && clinicalSourceReady.value && !isWorkspaceActive.value) loadRosterAndTodos()
+}, { flush: 'sync' })
 
 const stopWorkspaceSourceListener = onClinicalSourceChange(() => {
   clearAllSourceCaches()

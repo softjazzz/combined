@@ -13,7 +13,8 @@ export const WARD_ASSISTANT_API_BASE = '/api/v1/ward-assistant'
 
 export type WardWindowKind = 'since_last' | '24h' | '48h' | 'custom'
 export type WardRosterSort = 'priority' | 'bed' | 'visit'
-export type WardRosterFilter = 'all' | 'has_new' | 'starred' | 'post_op'
+type WardApiRosterFilter = 'all' | 'has_new' | 'starred' | 'post_op'
+export type WardRosterFilter = WardApiRosterFilter | 'new_report' | 'new_consultation' | 'new_critical'
 export type WardSignalStatus = 'ok' | 'partial' | 'unavailable'
 export type WardSourceState = 'ok' | 'missing' | 'error'
 
@@ -116,7 +117,7 @@ export interface WardRosterRequest {
   window?: WardWindowKind
   custom_since?: string
   sort?: WardRosterSort
-  filter?: WardRosterFilter
+  filter?: WardApiRosterFilter
   q?: string
   clinical_source_id?: string
 }
@@ -573,7 +574,64 @@ export const WARD_CLINICAL_DOC_TOOLS: readonly WardClinicalDocToolMeta[] = [
   },
 ] as const
 
+export function wardPatientNewCount(patient: WardRosterPatient, available: WardMetricAvailability): number {
+  return (
+    (available.new_report ? patient.new_report_count ?? 0 : 0) +
+    (available.new_consultation ? patient.new_consultation_count ?? 0 : 0) +
+    (available.new_critical ? patient.new_critical_count ?? 0 : 0)
+  )
+}
+
+// 名册和患者工作区使用同一筛选条件，避免左侧只剩另一床，右侧仍可编辑原患者。
+export function matchesWardRoster(
+  patient: WardRosterPatient,
+  search: string,
+  filter: WardRosterFilter,
+  signalStatus: WardSignalStatus,
+  available: WardMetricAvailability,
+): boolean {
+  const query = search.trim().toLowerCase()
+  if (query && ![patient.name, patient.bed_no, patient.visit_id, patient.diagnosis, patient.department]
+    .some((field) => field?.toLowerCase().includes(query))) return false
+  if (filter === 'all') return true
+  if (filter === 'starred') return patient.is_starred
+  if (signalStatus === 'unavailable') return false
+  if (filter === 'has_new') return wardPatientNewCount(patient, available) > 0
+  if (!available[filter]) return false
+  if (filter === 'post_op') return patient.post_op_days !== null
+  return (patient[`${filter}_count`] ?? 0) > 0
+}
+
+// 初次选床与左侧显示保持同序，不修改服务端的原始患者列表。
+export function sortWardRoster(
+  patients: readonly WardRosterPatient[], sort: WardRosterSort, available: WardMetricAvailability,
+): WardRosterPatient[] {
+  const list = [...patients]
+  const hasCritical = (patient: WardRosterPatient) => available.new_critical && (patient.new_critical_count ?? 0) > 0
+  return list.sort((a, b) => {
+    if (sort === 'bed') {
+      const ab = a.bed_no?.trim() || ''
+      const bb = b.bed_no?.trim() || ''
+      if (!ab && !bb) return a.visit_id.localeCompare(b.visit_id)
+      if (!ab) return 1
+      if (!bb) return -1
+      return ab.localeCompare(bb, 'zh-CN', { numeric: true })
+    }
+    if (sort === 'visit') {
+      return a.visit_id.localeCompare(b.visit_id)
+    }
+    const critDiff = Number(hasCritical(b)) - Number(hasCritical(a))
+    if (critDiff !== 0) return critDiff
+    const starDiff = Number(b.is_starred) - Number(a.is_starred)
+    if (starDiff !== 0) return starDiff
+    const newDiff = wardPatientNewCount(b, available) - wardPatientNewCount(a, available)
+    if (newDiff !== 0) return newDiff
+    return a.visit_id.localeCompare(b.visit_id)
+  })
+}
+
 export interface WardKpiCardMeta {
+  filter: Exclude<WardRosterFilter, 'all' | 'has_new' | 'starred'>
   key: string
   testId: string
   label: string
@@ -597,10 +655,10 @@ export function buildWardKpiCards(
   const critAvail = ok && ma.new_critical && summary.new_critical_count !== null
   const critVal = summary.new_critical_count ?? 0
   return [
-    { key: 'reports', testId: 'wa-kpi-reports', label: '新增报告', icon: 'doc', tone: 'neutral', loading, available: ok && ma.new_report && summary.new_report_count !== null, value: summary.new_report_count ?? 0, unit: '份', alert: false, hint: '含迟到同步与修订报告' },
-    { key: 'consults', testId: 'wa-kpi-consults', label: '新增会诊', icon: 'task', tone: 'neutral', loading, available: ok && ma.new_consultation && summary.new_consultation_count !== null, value: summary.new_consultation_count ?? 0, unit: '例', alert: false, hint: '时间窗内会诊执行与意见' },
-    { key: 'criticals', testId: 'wa-kpi-criticals', label: '危急值提醒', icon: 'tech_error', tone: critAvail && critVal > 0 ? 'danger' : 'neutral', loading, available: critAvail, value: critVal, unit: '条', alert: critVal > 0, hint: '0 值保持中性，大于 0 标红' },
-    { key: 'postop', testId: 'wa-kpi-postop', label: '术后在院', icon: 'running', tone: 'neutral', loading, available: ok && ma.post_op && summary.post_op_count !== null, value: summary.post_op_count ?? 0, unit: '人', alert: false, hint: '自动计时术后天数' },
+    { key: 'reports', filter: 'new_report', testId: 'wa-kpi-reports', label: '新增报告', icon: 'doc', tone: 'neutral', loading, available: ok && ma.new_report && summary.new_report_count !== null, value: summary.new_report_count ?? 0, unit: '份', alert: false, hint: '含迟到同步与修订报告' },
+    { key: 'consults', filter: 'new_consultation', testId: 'wa-kpi-consults', label: '新增会诊', icon: 'task', tone: 'neutral', loading, available: ok && ma.new_consultation && summary.new_consultation_count !== null, value: summary.new_consultation_count ?? 0, unit: '例', alert: false, hint: '时间窗内会诊执行与意见' },
+    { key: 'criticals', filter: 'new_critical', testId: 'wa-kpi-criticals', label: '危急值提醒', icon: 'tech_error', tone: critAvail && critVal > 0 ? 'danger' : 'neutral', loading, available: critAvail, value: critVal, unit: '条', alert: critVal > 0, hint: '查看有新增危急值的患者' },
+    { key: 'postop', filter: 'post_op', testId: 'wa-kpi-postop', label: '术后在院', icon: 'running', tone: 'neutral', loading, available: ok && ma.post_op && summary.post_op_count !== null, value: summary.post_op_count ?? 0, unit: '人', alert: false, hint: '自动计时术后天数' },
   ]
 }
 
@@ -1011,9 +1069,9 @@ export async function markWardViewed(
       },
       buildConfig({}, sourceId),
     )
-    return unwrapData<WardWatermarkResponse>(response.data, '更新已看水位线失败')
+    return unwrapData<WardWatermarkResponse>(response.data, '标记已看失败')
   } catch (error) {
-    throwMappedError(error, '更新已看水位线失败')
+    throwMappedError(error, '标记已看失败')
   }
 }
 
@@ -1688,12 +1746,19 @@ export function useWardAssistantHub(options: {
   let rosterSeq = 0
   let todosSeq = 0
 
-  const selectedRosterPatient = computed<WardRosterPatient | null>(
-    () =>
-      rosterPatients.value.find((p) => options.caseKeyOf(p) === selectedRosterCaseKey.value) ??
-      rosterPatients.value[0] ??
-      null,
-  )
+  const selectedRosterPatient = computed<WardRosterPatient | null>(() => {
+    if (!selectedRosterCaseKey.value || rosterError.value) return null
+    const current = rosterPatients.value.find((p) => options.caseKeyOf(p) === selectedRosterCaseKey.value)
+    if (!current || !matchesWardRoster(
+      current, rosterSearch.value, rosterFilter.value, rosterMeta.signalStatus, rosterMeta.metricAvailability,
+    )) return null
+    return current
+  })
+  function toggleKpiFilter(kpi: WardKpiCardMeta) {
+    if (kpi.loading || !kpi.available || rosterLoading.value) return
+    rosterFilter.value = rosterFilter.value === kpi.filter ? 'all' : kpi.filter
+    rosterSearch.value = ''
+  }
   const selectedPatientTodoTexts = computed(() => {
     const p = selectedRosterPatient.value
     return p
@@ -1731,10 +1796,10 @@ export function useWardAssistantHub(options: {
   })
   const syncBannerMessage = computed(() => {
     if (!rosterHasLoaded.value) {
-      return '正在加载授权在院患者与窗口动态…'
+      return '正在加载在院患者与新动态…'
     }
     if (rosterMeta.signalStatus === 'unavailable') {
-      return '临床数据查询失败：下方暂不可用项绝不代表“无异常”，请稍后重试。'
+      return '临床数据查询失败，暂不可用不代表无异常，请重试。'
     }
     if (rosterMeta.rosterCoverageStatus === 'registration_empty_with_admissions') {
       return (
@@ -1743,12 +1808,12 @@ export function useWardAssistantHub(options: {
       )
     }
     if (rosterMeta.signalStatus === 'partial') {
-      return `部分来源不可用（${rosterMeta.unavailableSources.join('、') || '部分临床来源'}）；已联通来源正常展示，缺失指标诚实标记暂不可用。`
+      return `部分来源不可用（${rosterMeta.unavailableSources.join('、') || '部分临床来源'}）；请核对原始记录。`
     }
     const timePart = rosterMeta.dataUpdatedAt
-      ? `临床数据已同步至 ${formatWardShortTime(rosterMeta.dataUpdatedAt)}`
+      ? `同步至 ${formatWardShortTime(rosterMeta.dataUpdatedAt)}`
       : '临床数据已联通'
-    return `${timePart} · 授权在院患者汇总（共 ${rosterPatients.value.length} 人）`
+    return `${timePart} · 在院 ${rosterMeta.totalAuthorized} 人`
   })
 
   const loadedClinicalSourceId = ref(getActiveWardClinicalSourceId())
@@ -1762,6 +1827,9 @@ export function useWardAssistantHub(options: {
     rosterHasLoaded.value = false
     rosterPatients.value = []
     selectedRosterCaseKey.value = ''
+    rosterFilter.value = 'all'
+    rosterSearch.value = ''
+    markingViewed.value = false
     rosterError.value = ''
     loadedClinicalSourceId.value = getActiveWardClinicalSourceId()
     Object.assign(rosterMeta, {
@@ -1805,6 +1873,7 @@ export function useWardAssistantHub(options: {
       )
       if (seq !== rosterSeq || localController.signal.aborted) return
       loadedClinicalSourceId.value = requestSourceId
+      const firstLoad = !rosterHasLoaded.value
       rosterHasLoaded.value = true
       rosterPatients.value = Array.isArray(res.patients) ? res.patients : []
       Object.assign(rosterMeta, {
@@ -1832,13 +1901,12 @@ export function useWardAssistantHub(options: {
           starred_count: res.summary?.starred_count ?? 0,
         },
       })
-      if (
-        !selectedRosterCaseKey.value ||
-        !rosterPatients.value.some((p) => options.caseKeyOf(p) === selectedRosterCaseKey.value)
-      ) {
-        selectedRosterCaseKey.value = rosterPatients.value[0]
-          ? options.caseKeyOf(rosterPatients.value[0])
-          : ''
+      // 首次进入可展示第一床；后续若原患者已离开，不能静默改选其他人。
+      if (firstLoad && activeTopTab.value === 'roster' && !selectedRosterCaseKey.value && rosterPatients.value[0]) {
+        const [first] = sortWardRoster(rosterPatients.value, rosterSort.value, rosterMeta.metricAvailability)
+        selectedRosterCaseKey.value = first ? options.caseKeyOf(first) : ''
+      } else if (!rosterPatients.value.some((p) => options.caseKeyOf(p) === selectedRosterCaseKey.value)) {
+        selectedRosterCaseKey.value = ''
       }
     } catch (err) {
       if (seq !== rosterSeq || localController.signal.aborted) return
@@ -1914,11 +1982,11 @@ export function useWardAssistantHub(options: {
       if (sourceRevision.value !== reqRev) return
       rosterMeta.lastViewedAt = res.last_viewed_at
       rosterPatients.value = rosterPatients.value.map((p) => ({ ...p, has_unread: false }))
-      options.onToast('已推进「上次查看」水位线（不自动核销待办）')
+      options.onToast('全部已标为已看，待办状态不变')
       if (globalWindow.value === 'since_last') void loadRoster()
     } catch (err) {
       if (sourceRevision.value !== reqRev) return
-      options.onToast(err instanceof WardAssistantApiError ? err.message : '更新已看水位线失败')
+      options.onToast(err instanceof WardAssistantApiError ? err.message : '标记已看失败')
     } finally {
       if (sourceRevision.value === reqRev) markingViewed.value = false
     }
@@ -1926,14 +1994,27 @@ export function useWardAssistantHub(options: {
 
   function handleSelectRosterPatient(patient: WardRosterPatient) {
     selectedRosterCaseKey.value = options.caseKeyOf(patient)
-    if (patient.has_unread) {
-      patient.has_unread = false
-      void api.markWardViewed({
+  }
+
+  async function markSelectedViewed() {
+    const patient = selectedRosterPatient.value
+    if (!patient?.has_unread || markingViewed.value || rosterLoading.value) return
+    const reqRev = sourceRevision.value
+    markingViewed.value = true
+    try {
+      await api.markWardViewed({
         scope: 'case',
+        clinical_source_id: loadedClinicalSourceId.value,
         institute_id: patient.institute_id,
         patient_id: patient.patient_id,
         visit_id: patient.visit_id,
-      }).catch(() => {})
+      })
+      if (sourceRevision.value === reqRev) patient.has_unread = false
+    } catch (err) {
+      if (sourceRevision.value !== reqRev) return
+      options.onToast(err instanceof WardAssistantApiError ? err.message : '标记已看失败，请重试')
+    } finally {
+      if (sourceRevision.value === reqRev) markingViewed.value = false
     }
   }
 
@@ -2027,6 +2108,8 @@ export function useWardAssistantHub(options: {
     runTodoMutation(() => api.deleteWardTodo(todo.todo_id), '已删除待办', '删除待办失败', true)
 
   function handleJumpToPatient(caseRef: WardCaseRef) {
+    rosterFilter.value = 'all'
+    rosterSearch.value = ''
     selectedRosterCaseKey.value = options.caseKeyOf(caseRef)
     activeTopTab.value = 'roster'
     activePatientTab.value = 'daily_note'
@@ -2069,6 +2152,8 @@ export function useWardAssistantHub(options: {
     loadRosterAndTodos,
     setGlobalWindow,
     handleMarkAllViewed,
+    markSelectedViewed,
+    toggleKpiFilter,
     handleSelectRosterPatient,
     handleToggleRosterStar,
     handleSavePersonalMemo,

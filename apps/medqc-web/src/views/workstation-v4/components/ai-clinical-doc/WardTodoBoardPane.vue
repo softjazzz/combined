@@ -13,7 +13,7 @@
           我的管床待办
         </h2>
         <div class="wa-desc">
-          按登录账号、机构与临床数据源严格隔离，跨天跨设备自动恢复；仅允许医生手动勾选完成
+          个人待办跨设备同步，完成后请手动勾选。
         </div>
       </div>
 
@@ -23,7 +23,7 @@
         @submit.prevent="submitNewTodo"
       >
         <select
-          v-model="selectedPatientKey"
+          :value="selectedPatientKey"
           class="mq-input"
           style="width: 152px"
           aria-label="选择关联患者"
@@ -63,6 +63,7 @@
 
         <input
           v-model="newContent"
+          :disabled="!selectedPatient"
           type="text"
           class="mq-input"
           style="flex: 1 1 200px"
@@ -70,6 +71,7 @@
           placeholder="添加个人待办，如：明早复查电解质、15:00 与家属谈话…"
           aria-label="待办内容"
           data-testid="wa-todo-content-input"
+          @input="patientResetNotice = ''"
         >
 
         <select
@@ -285,7 +287,7 @@
       data-testid="wa-todo-stats-panel"
     >
       <h3 class="wa-sub-title">
-        待办统计（口径一致）
+        待办统计
       </h3>
       <div class="mq-soft wa-todo-stats">
         <div>
@@ -339,6 +341,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import MqIcon from '@/components/icons/MqIcon.vue'
+import { buildCaseRecordKey } from '../../utils/caseRecordKey'
 import {
   WARD_TODO_CATEGORIES,
   WARD_TODO_CATEGORY_LABELS,
@@ -355,6 +358,7 @@ const props = defineProps<{
   todos: readonly WardTodoItem[]
   counts: WardTodoCounts
   patients: readonly WardRosterPatient[]
+  currentPatient?: WardCaseRef | null
   loading: boolean
   error: string
   submitting?: boolean
@@ -381,8 +385,8 @@ const newDuePreset = ref<'today' | 'tomorrow'>('today')
 const patientResetNotice = ref('')
 const requireExplicitReselect = ref(false)
 
-function patientKeyOf(p: { institute_id: string; patient_id: string; visit_id: string }): string {
-  return `${p.institute_id}||${p.patient_id}||${p.visit_id}`
+function patientKeyOf(p: WardCaseRef): string {
+  return buildCaseRecordKey(p.institute_id, p.patient_id, p.visit_id) || ''
 }
 
 const patientByKey = computed(() => {
@@ -397,7 +401,15 @@ const selectedPatient = computed<WardRosterPatient | null>(() =>
   selectedPatientKey.value ? patientByKey.value.get(selectedPatientKey.value) ?? null : null,
 )
 
-function onPatientSelectChange() {
+function onPatientSelectChange(event: Event) {
+  const select = event.target as HTMLSelectElement
+  if (newContent.value.trim() && selectedPatient.value && selectedPatientKey.value !== select.value) {
+    select.value = selectedPatientKey.value
+    patientResetNotice.value = '请先提交或清空当前患者的待办内容，再切换患者。'
+    return
+  }
+  if (!selectedPatient.value) newContent.value = ''
+  selectedPatientKey.value = select.value
   if (selectedPatient.value) {
     requireExplicitReselect.value = false
     patientResetNotice.value = ''
@@ -412,8 +424,8 @@ watch(
     const hadSelection = Boolean(selectedPatientKey.value)
     newContent.value = ''
     selectedPatientKey.value = ''
+    requireExplicitReselect.value = true
     if (hadDraft || hadSelection) {
-      requireExplicitReselect.value = true
       patientResetNotice.value = PATIENT_RESET_NOTICE_TEXT
     }
   },
@@ -440,8 +452,10 @@ watch(
       }
       return
     }
-    if (!selectedPatientKey.value && !requireExplicitReselect.value && !hadDraft) {
-      selectedPatientKey.value = patientKeyOf(list[0])
+    // 仅接受当前住院的完整三键，患者未选中或不在授权名册时由医生明确选择。
+    if (props.currentPatient && !hadSelection && !requireExplicitReselect.value && !hadDraft) {
+      const key = patientKeyOf(props.currentPatient)
+      if (key && patientByKey.value.has(key)) selectedPatientKey.value = key
     }
   },
   { immediate: true },
@@ -502,7 +516,7 @@ function jumpToItemPatient(item: WardTodoItem) {
 function submitNewTodo() {
   const content = newContent.value.trim()
   const target = selectedPatient.value
-  if (!content || !target) return
+  if (!content || !target || props.submitting) return
   emit('create-todo', {
     institute_id: target.institute_id,
     patient_id: target.patient_id,

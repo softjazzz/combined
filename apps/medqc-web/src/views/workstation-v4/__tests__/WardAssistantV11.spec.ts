@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { reactive } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { buildCaseRecordKey } from '../utils/caseRecordKey'
 import { ensureClinicalSourceModeInitialized } from '@/api/clinicalSources'
 import { loadCurrentMedicalRecord } from '@/services/current-medical-record'
 import { clinicalSourceForRequest } from '@/utils/clinical-source'
@@ -500,7 +501,7 @@ describe('AI 临床文书 · 管床助手 V1.1 全面回归单测', () => {
     expect(wrapper.find('[data-testid="wa-roster-row-V-101"]').exists()).toBe(false)
   })
 
-  it('上级医师查房门禁：无当日真实记录时禁用生成，填报医师与意见后解锁；语音按钮禁用', async () => {
+  it('上级医师查房门禁：无当日真实记录时禁用生成，填报医师与意见后解锁；隐藏未上线的语音功能', async () => {
     vi.mocked(generateWardDailyNote).mockResolvedValueOnce({
       ...SAMPLE_DRAFT,
       note_type: 'senior_round',
@@ -514,8 +515,7 @@ describe('AI 临床文书 · 管床助手 V1.1 全面回归单测', () => {
     )
     await flushPromises()
 
-    // 语音输入规划中按钮必须禁用
-    expect(wrapper.get('[data-testid="wa-voice-disabled-btn"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.find('[data-testid="wa-voice-disabled-btn"]').exists()).toBe(false)
 
     // 切换到上级医师查房记录（当日无 CDM 查房记录）
     await wrapper.get('[data-testid="wa-note-type-senior"]').trigger('click')
@@ -1239,7 +1239,7 @@ describe('AI 临床文书 · 管床助手 V1.1 全面回归单测', () => {
 
     // 1. 选中第二位患者李乙并输入未提交待办
     const selectEl = wrapper.get('[data-testid="wa-todo-patient-select"]')
-    await selectEl.setValue('INST-1||P-2||V-102')
+    await selectEl.setValue(buildCaseRecordKey('INST-1', 'P-2', 'V-102'))
     const inputEl = wrapper.get('[data-testid="wa-todo-content-input"]')
     await inputEl.setValue('明日复查胆红素')
     expect(wrapper.get('[data-testid="wa-todo-add-btn"]').attributes('disabled')).toBeUndefined()
@@ -1263,7 +1263,7 @@ describe('AI 临床文书 · 管床助手 V1.1 全面回归单测', () => {
     expect(wrapper.emitted('create-todo')).toBeUndefined()
 
     // 3. 重新显式选中患者后输入待办，再触发切换临床数据源（sourceRevision 变化）
-    await wrapper.get('[data-testid="wa-todo-patient-select"]').setValue('INST-1||P-1||V-101')
+    await wrapper.get('[data-testid="wa-todo-patient-select"]').setValue(buildCaseRecordKey('INST-1', 'P-1', 'V-101'))
     await wrapper.get('[data-testid="wa-todo-content-input"]').setValue('切换数据源前草稿')
     expect(wrapper.find('[data-testid="wa-todo-reset-notice"]').exists()).toBe(false)
 
@@ -1832,6 +1832,7 @@ describe('AI 临床文书 · 管床助手 V1.1 全面回归单测', () => {
         props: {
           todos: BASE_TODOS.items,
           counts: BASE_TODOS.counts,
+          currentPatient: PATIENT_A,
           patients: [PATIENT_A],
           loading: false,
           error: '',

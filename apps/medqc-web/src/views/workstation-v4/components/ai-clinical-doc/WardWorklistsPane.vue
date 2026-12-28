@@ -82,7 +82,7 @@
         role="status"
         data-testid="wa-worklist-loading"
       >
-        正在汇总生成工作清单（0 模型调用）…
+        正在汇总工作清单…
       </div>
 
       <div
@@ -113,7 +113,7 @@
             name="tech_error"
             :size="16"
           />
-          <span>{{ morningData.blocked_reason || '临床数据查询失败，为防误判“无异常”，已阻断生成空白早查房清单。' }}</span>
+          <span>{{ morningData.blocked_reason || '暂时无法读取查房资料，请稍后重试。' }}</span>
         </div>
         <div
           v-else-if="morningData.signal_status === 'partial'"
@@ -125,7 +125,7 @@
             name="pending"
             :size="16"
           />
-          <span>部分来源不可用（{{ morningData.unavailable_sources.join('、') || '部分临床表' }}），已诚实标明缺失项。</span>
+          <span>部分来源不可用（{{ morningData.unavailable_sources.join('、') || '部分临床资料' }}），请核对原始病历。</span>
         </div>
 
         <div
@@ -140,7 +140,7 @@
               class="wa-desc"
               style="margin-top: 8px"
             >
-              临床数据查询失败。为防止查房时误认为“全部无异常”，当前阻断输出空白动态表，请待数据源恢复后刷新重试。
+              当前无法确认患者有无新动态，请核对原始病历。
             </p>
           </template>
           <template v-else>
@@ -171,7 +171,7 @@
               <tbody>
                 <tr
                   v-for="row in morningData.rows"
-                  :key="`${row.institute_id}||${row.patient_id}||${row.visit_id}`"
+                  :key="caseKeyOf(row)"
                 >
                   <td class="mq-mono">
                     {{ row.bed_no?.trim() || '未同步' }}
@@ -239,7 +239,7 @@
             name="pending"
             :size="16"
           />
-          <span>授权在院共 {{ sbarData.total_authorized ?? sbarItems.length }} 人，候选列表按上限截断展示前 {{ sbarData.cap ?? 200 }} 人（已勾选交班患者已全部纳入）。</span>
+          <span>在院患者共 {{ sbarData.total_authorized ?? sbarItems.length }} 人，显示前 {{ sbarData.cap ?? 200 }} 人及全部已选患者。</span>
         </div>
 
         <div
@@ -254,7 +254,7 @@
           <span>
             {{
               sbarData.signal_status === 'unavailable'
-                ? '临床来源暂不可用，SBAR 现状栏已诚实标明暂不可用。'
+                ? '暂时无法读取临床资料，请核对患者现状。'
                 : `部分来源暂不可用（${sbarData.unavailable_sources.join('、')}），请结合床旁情况交班。`
             }}
           </span>
@@ -351,19 +351,20 @@
               </div>
             </div>
             <div style="margin-top: 4px">
-              <strong>R 交班关注与建议（医生手写，失焦或回车保存）</strong>
+              <strong>R 交班关注与建议（移出输入框或按 Ctrl + 回车保存）</strong>
               <textarea
-                v-model="sbarNotes[caseKeyOf(item)]"
+                :value="noteFor(item)"
                 rows="2"
                 class="wa-sbar-r wa-no-print"
                 maxlength="2000"
                 placeholder="填写夜班需重点盯防的复查、病情变化或处置预案…"
                 :data-testid="`wa-sbar-r-${item.visit_id}`"
+                @input="editSbarNote(item, $event)"
                 @blur="saveSbarNote(item)"
                 @keydown.ctrl.enter.prevent="saveSbarNote(item)"
               />
               <div class="wa-print-only">
-                {{ sbarNotes[caseKeyOf(item)] || '（待值班/管床医生填写）' }}
+                {{ noteFor(item) || '（待值班/管床医生填写）' }}
               </div>
             </div>
           </div>
@@ -544,7 +545,7 @@
           class="mq-soft"
           style="padding: 12px 14px; font-size: 12.5px; color: var(--mq-text-secondary); line-height: 1.75"
         >
-          自动汇总授权范围内在院患者最新动态，无需调用大模型，快速出单。
+          汇总在院患者的新动态、备忘和待办。
         </div>
       </template>
 
@@ -562,7 +563,7 @@
             <input
               type="checkbox"
               :checked="isSbarPicked(p)"
-              :disabled="savingOrder"
+              :disabled="savingOrder || loading || !!error || !sbarData"
               @change="toggleSbarPick(p)"
             >
             <div>
@@ -575,7 +576,7 @@
           </label>
         </div>
         <div class="wa-desc">
-          可在左侧纸面中直接编辑每床的「R 交班关注与建议」或点 ↑ ↓ 调整交班汇报顺序。
+          在清单中编辑交班建议，点 ↑ ↓ 调整汇报顺序。
         </div>
       </template>
 
@@ -617,6 +618,7 @@
 import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue'
 import { ArrowDown, ArrowUp, Printer } from 'lucide-vue-next'
 import MqIcon from '@/components/icons/MqIcon.vue'
+import { buildCaseRecordKey, serializeCaseRecordKey } from '../../utils/caseRecordKey'
 import {
   createWardTodos,
   fetchMorningWorklist,
@@ -650,6 +652,7 @@ const props = defineProps<{
   patients: readonly WardRosterPatient[]
   windowKind: WardWindowKind
   sourceRevision?: number
+  pendingHandover?: { patient: WardCaseRef; sourceRevision: number } | null
 }>()
 
 const emit = defineEmits<{
@@ -657,9 +660,10 @@ const emit = defineEmits<{
   notify: [message: string]
   'todos-updated': []
   'patients-updated': []
+  'handover-consumed': []
 }>()
 
-const activeList = ref<WorklistTabKind>('morning')
+const activeList = defineModel<WorklistTabKind>('activeList', { default: 'morning' })
 const morningSort = ref<WardRosterSort>('priority')
 const morningStarredOnly = ref(false)
 const tomorrowCategory = ref<WardTodoCategory | 'all'>('all')
@@ -672,7 +676,8 @@ const customSbarExplicit = ref(false)
 const morningData = shallowRef<WardMorningWorklistResponse | null>(null)
 const sbarData = shallowRef<WardSbarWorklistResponse | null>(null)
 const sbarItems = ref<WardSbarWorklistItem[]>([])
-const sbarNotes = reactive<Record<string, string>>({})
+// 工作台持有本次会话未保存的交班建议，切页时保留，切源时清空。
+const draftNotes = defineModel<Record<string, string>>('draftNotes', { default: () => ({}) })
 const expandedSbarTodos = reactive<Record<string, boolean>>({})
 const tomorrowData = shallowRef<WardTomorrowWorklistResponse | null>(null)
 const confirmingCandidateId = ref('')
@@ -680,9 +685,10 @@ const confirmedCandidateIds = ref<string[]>([])
 
 let controller: AbortController | null = null
 let requestSeq = 0
+let disposed = false
 
 function caseKeyOf(item: WardCaseRef): string {
-  return `${item.institute_id}||${item.patient_id}||${item.visit_id}`
+  return serializeCaseRecordKey(item.institute_id, item.patient_id, item.visit_id)
 }
 
 function sbarAssessmentBase(item: WardSbarWorklistItem): string {
@@ -742,7 +748,7 @@ function buildCurrentPlainText(): string {
                 .filter(Boolean)
                 .join('；')
             : item.assessment
-          return `${i + 1}. ${formatBedText(item.bed_no)} ${item.name}\nS: ${item.situation}\nB: ${item.background}\nA: ${fullAssessment}\nR: ${sbarNotes[caseKeyOf(item)] ?? item.recommendation}`
+          return `${i + 1}. ${formatBedText(item.bed_no)} ${item.name}\nS: ${item.situation}\nB: ${item.background}\nA: ${fullAssessment}\nR: ${noteFor(item)}`
         }),
       ].join('\n\n')
     }
@@ -774,21 +780,20 @@ function jumpPatient(refObj: WardCaseRef) {
   })
 }
 
-function syncSbarNotes(items: readonly WardSbarWorklistItem[], preserveDirty = false) {
-  const dirtySnapshots: Record<string, string> = {}
-  if (preserveDirty) {
-    for (const prev of sbarItems.value) {
-      const k = caseKeyOf(prev)
-      if (sbarNotes[k] !== undefined && sbarNotes[k] !== (prev.recommendation || '')) {
-        dirtySnapshots[k] = sbarNotes[k]
-      }
-    }
-  }
-  for (const key of Object.keys(sbarNotes)) delete sbarNotes[key]
-  for (const item of items) {
-    const k = caseKeyOf(item)
-    sbarNotes[k] = dirtySnapshots[k] ?? (item.recommendation || '')
-  }
+function noteFor(item: WardSbarWorklistItem): string {
+  return draftNotes.value[caseKeyOf(item)] ?? item.recommendation ?? ''
+}
+
+function editSbarNote(item: WardSbarWorklistItem, event: Event) {
+  if (!(event.target instanceof HTMLTextAreaElement)) return
+  draftNotes.value = { ...draftNotes.value, [caseKeyOf(item)]: event.target.value }
+}
+
+function discardSavedNote(key: string, saved: string) {
+  if (draftNotes.value[key]?.trim() !== saved) return
+  const remaining = { ...draftNotes.value }
+  delete remaining[key]
+  draftNotes.value = remaining
 }
 
 function clearWorklistCaches() {
@@ -800,11 +805,12 @@ function clearWorklistCaches() {
   customSbarExplicit.value = false
   confirmingCandidateId.value = ''
   confirmedCandidateIds.value = []
-  for (const key of Object.keys(sbarNotes)) delete sbarNotes[key]
+  draftNotes.value = {}
+  savingOrder.value = false
   for (const key of Object.keys(expandedSbarTodos)) delete expandedSbarTodos[key]
 }
 
-async function loadActiveWorklist(preserveDirtySbarNotes = false) {
+async function loadActiveWorklist() {
   const seq = ++requestSeq
   controller?.abort()
   const localController = new AbortController()
@@ -835,7 +841,6 @@ async function loadActiveWorklist(preserveDirtySbarNotes = false) {
       )
       if (seq !== requestSeq || localController.signal.aborted) return
       sbarData.value = res
-      syncSbarNotes(res.items || [], preserveDirtySbarNotes)
       sbarItems.value = [...(res.items || [])]
     } else {
       const res = await fetchTomorrowWorklist(
@@ -860,17 +865,18 @@ function isSbarPicked(p: WardRosterPatient): boolean {
   return sbarItems.value.some((i) => caseKeyOf(i) === key)
 }
 
-async function toggleSbarPick(p: WardRosterPatient) {
+async function toggleSbarPick(p: WardRosterPatient, addOnly = false) {
+  if (savingOrder.value || loading.value || error.value || !sbarData.value) return
   const reqRev = props.sourceRevision ?? 0
-  savingOrder.value = true
   const key = caseKeyOf(p)
-  const exists = sbarItems.value.some((i) => caseKeyOf(i) === key)
-  const maxSortOrder = sbarItems.value.reduce(
-    (maxVal, item, idx) => Math.max(maxVal, Number(item.shift_sort_order) || (idx + 1) * 10),
-    0,
-  )
-  const nextOrder = exists
-    ? sbarItems.value.filter((i) => caseKeyOf(i) !== key)
+  const picked = sbarItems.value.find((i) => caseKeyOf(i) === key)
+  if (addOnly && picked?.shift_included) {
+    emit('notify', '该患者已在交班清单中')
+    return
+  }
+  savingOrder.value = true
+  const nextOrder = picked
+    ? sbarItems.value.filter((i) => addOnly || caseKeyOf(i) !== key)
     : [
         ...sbarItems.value,
         {
@@ -883,7 +889,7 @@ async function toggleSbarPick(p: WardRosterPatient) {
           admission_days: p.admission_days,
           post_op_days: p.post_op_days,
           shift_included: true,
-          shift_sort_order: maxSortOrder + 10,
+          shift_sort_order: 1000,
           situation: p.highlight_summary || '在院观察中',
           background: p.diagnosis || '',
           assessment: '',
@@ -910,36 +916,29 @@ async function toggleSbarPick(p: WardRosterPatient) {
       explicitMaxOrder,
       persistedImplicitWithOrder.reduce((m, entry) => Math.max(m, entry.order), 0),
     ) + 10
-  const deltaPayload = [
-    ...persistedImplicitWithOrder.map(({ item, order }) => ({
-      institute_id: item.institute_id,
-      patient_id: item.patient_id,
-      visit_id: item.visit_id,
-      shift_included: true,
-      shift_sort_order: order,
-    })),
-    exists
-      ? {
-          institute_id: p.institute_id,
-          patient_id: p.patient_id,
-          visit_id: p.visit_id,
-          shift_included: false,
-          shift_sort_order: 1000,
-        }
-      : {
-          institute_id: p.institute_id,
-          patient_id: p.patient_id,
-          visit_id: p.visit_id,
-          shift_included: true,
-          shift_sort_order: nextAppendOrder,
-        },
-  ]
+  const deltaPayload = persistedImplicitWithOrder.map(({ item, order }) => ({
+    institute_id: item.institute_id,
+    patient_id: item.patient_id,
+    visit_id: item.visit_id,
+    shift_included: true,
+    shift_sort_order: order,
+  }))
+  // 从患者栏明确加入默认星标床位时，上方已经包含该床，不再重复追加。
+  if (!picked || !addOnly) {
+    deltaPayload.push({
+      institute_id: p.institute_id,
+      patient_id: p.patient_id,
+      visit_id: p.visit_id,
+      shift_included: !picked,
+      shift_sort_order: picked ? 1000 : nextAppendOrder,
+    })
+  }
   const persistedOrderMap = new Map(
     deltaPayload.map((row) => [caseKeyOf(row), row.shift_sort_order]),
   )
   try {
     await updateWardHandoverOrder(deltaPayload)
-    if ((props.sourceRevision ?? 0) !== reqRev) return
+    if (disposed || (props.sourceRevision ?? 0) !== reqRev) return
     customSbarExplicit.value = true
     sbarItems.value = nextOrder.map((item) => {
       const k = caseKeyOf(item)
@@ -949,13 +948,11 @@ async function toggleSbarPick(p: WardRosterPatient) {
         shift_sort_order: persistedOrderMap.get(k) ?? item.shift_sort_order,
       }
     })
-    if (!exists && sbarNotes[key] === undefined) {
-      sbarNotes[key] = p.shift_handover_note || ''
-    }
+    if (addOnly) emit('notify', '已加入交班清单')
     emit('patients-updated')
-    await loadActiveWorklist(true)
+    if (activeList.value === 'sbar') await loadActiveWorklist()
   } catch (err) {
-    if ((props.sourceRevision ?? 0) !== reqRev) return
+    if (disposed || (props.sourceRevision ?? 0) !== reqRev) return
     emit('notify', err instanceof WardAssistantApiError ? err.message : '更新交班名单失败')
   } finally {
     if ((props.sourceRevision ?? 0) === reqRev) savingOrder.value = false
@@ -988,7 +985,7 @@ async function moveSbarItem(idx: number, delta: -1 | 1) {
         shift_sort_order: item.shift_sort_order,
       })),
     )
-    if ((props.sourceRevision ?? 0) !== reqRev) return
+    if (disposed || (props.sourceRevision ?? 0) !== reqRev) return
     customSbarExplicit.value = true
     emit('notify', '交班汇报顺序已保存')
   } catch (err) {
@@ -1004,8 +1001,11 @@ async function moveSbarItem(idx: number, delta: -1 | 1) {
 async function saveSbarNote(item: WardSbarWorklistItem) {
   const reqRev = props.sourceRevision ?? 0
   const key = caseKeyOf(item)
-  const nextNote = (sbarNotes[key] ?? '').trim()
-  if (nextNote === (item.recommendation || '').trim()) return
+  const nextNote = noteFor(item).trim()
+  if (nextNote === (item.recommendation || '').trim()) {
+    discardSavedNote(key, nextNote)
+    return
+  }
   try {
     await updateWardPatientState({
       institute_id: item.institute_id,
@@ -1013,12 +1013,14 @@ async function saveSbarNote(item: WardSbarWorklistItem) {
       visit_id: item.visit_id,
       shift_handover_note: nextNote,
     })
-    if ((props.sourceRevision ?? 0) !== reqRev) return
-    item.recommendation = nextNote
+    if (disposed || (props.sourceRevision ?? 0) !== reqRev) return
+    const current = sbarItems.value.find((row) => caseKeyOf(row) === key)
+    if (current) current.recommendation = nextNote
+    discardSavedNote(key, nextNote)
     emit('notify', `已保存 ${item.name} 的交班建议`)
     emit('patients-updated')
   } catch (err) {
-    if ((props.sourceRevision ?? 0) !== reqRev) return
+    if (disposed || (props.sourceRevision ?? 0) !== reqRev) return
     emit('notify', err instanceof WardAssistantApiError ? err.message : '保存交班建议失败')
   }
 }
@@ -1054,13 +1056,13 @@ async function confirmTomorrowCandidate(cand: WardTomorrowCandidateItem) {
         source_ref_hash: cand.source_ref_hash || cand.candidate_id,
       },
     ])
-    if ((props.sourceRevision ?? 0) !== reqRev) return
+    if (disposed || (props.sourceRevision ?? 0) !== reqRev) return
     confirmedCandidateIds.value = [...confirmedCandidateIds.value, cand.candidate_id]
     emit('notify', dueDate ? `已确认加入待办（${dueDate}）` : '已确认加入待办')
     emit('todos-updated')
     await loadActiveWorklist()
   } catch (err) {
-    if ((props.sourceRevision ?? 0) !== reqRev) return
+    if (disposed || (props.sourceRevision ?? 0) !== reqRev) return
     emit('notify', err instanceof WardAssistantApiError ? err.message : '确认加入待办失败')
   } finally {
     if ((props.sourceRevision ?? 0) === reqRev) confirmingCandidateId.value = ''
@@ -1082,7 +1084,35 @@ watch(
   { immediate: true },
 )
 
+// 先读取完整交班顺序，再追加指定住院。重复点击绝不能移除已选患者。
+let consumedHandover: typeof props.pendingHandover
+watch(
+  [() => props.pendingHandover, activeList, loading, savingOrder, sbarData, error],
+  ([pending, tab, busy, saving, data, failure]) => {
+    if (!pending || pending === consumedHandover) return
+    if (tab !== 'sbar' || pending.sourceRevision !== (props.sourceRevision ?? 0)) {
+      consumedHandover = pending
+      emit('handover-consumed')
+      return
+    }
+    if (busy || saving || !data || failure) return
+    consumedHandover = pending
+    emit('handover-consumed')
+    const { institute_id, patient_id, visit_id } = pending.patient
+    const key = buildCaseRecordKey(institute_id, patient_id, visit_id)
+    const matches = props.patients.filter((patient) => caseKeyOf(patient) === key)
+    if (!key || matches.length !== 1) {
+      emit('notify', '无法确认当前住院，请返回管床速览重新选择患者')
+      return
+    }
+    void toggleSbarPick(matches[0], true)
+  },
+  { immediate: true },
+)
+
 onBeforeUnmount(() => {
+  disposed = true
+  if (props.pendingHandover && props.pendingHandover !== consumedHandover) emit('handover-consumed')
   requestSeq += 1
   controller?.abort()
 })

@@ -295,10 +295,10 @@ describe('AI临床文书独立工作台（AiClinicalDocWorkspaceView）', () => 
     vi.clearAllMocks()
   })
 
-  it('首屏渲染标题、副标题、三大核心入口卡片及诚实合规说明条，不渲染虚假统计或伪造历史列表', () => {
+  it('首屏渲染标题、三大核心快捷入口及审阅说明，不渲染虚假统计或伪造历史列表', () => {
     const wrapper = mountWorkspace()
     expect(wrapper.find('h1.mq-page-title').text()).toBe('AI临床文书')
-    expect(wrapper.text()).toContain('基于患者病历，智能生成临床文书草稿。')
+    expect(wrapper.get('header [data-testid="ai-doc-card-grid"]').findAll('button')).toHaveLength(3)
     expect(wrapper.find('[data-testid="ai-doc-card-mdt"]').text()).toContain('MDT要点')
     expect(wrapper.find('[data-testid="ai-doc-start-mdt"]').text()).toContain('生成MDT要点')
     expect(wrapper.find('[data-testid="ai-doc-card-ward-round"]').text()).toContain('查房要点')
@@ -307,7 +307,7 @@ describe('AI临床文书独立工作台（AiClinicalDocWorkspaceView）', () => 
     expect(wrapper.find('[data-testid="ai-doc-start-discharge"]').text()).toContain('生成出院记录')
 
     const compliance = wrapper.get('[data-testid="ai-doc-compliance-bar"]').text()
-    expect(compliance).toContain('患者住院三键隔离')
+    expect(compliance).toContain('按账号、数据源和住院记录隔离')
     expect(compliance).toContain('不自动写入正式病历')
 
     // 确认 3 枚医疗 SVG 图标正常渲染（非 Emoji）
