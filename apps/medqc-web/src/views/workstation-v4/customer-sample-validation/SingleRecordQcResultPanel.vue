@@ -984,7 +984,26 @@ function conclusionSegments(text: string): ConclusionSegment[] {
   return segments
 }
 
+// 仅拆分服务端已经编写的两行结论。历史文案、非缺项状态和规则名称保持原样。
+function documentIssueCopy(item: SingleRecordQcResultViewItem) {
+  if (
+    item.status !== 'non_compliant' ||
+    !['LX0609-04-01-04', 'LX0609-04-01-05', 'LX0609-08-01-05', 'LX0609-09-01-02'].includes(item.rule_id)
+  ) {
+    return null
+  }
+  const marker = '\n核对结果：'
+  const split = item.conclusionText.indexOf(marker)
+  if (split <= 0) return null
+  const title = item.conclusionText.slice(0, split).trim()
+  const detail = item.conclusionText.slice(split + marker.length).trim()
+  if (!title || !detail || title.includes('\n')) return null
+  return { title, detail }
+}
+
 function resultHeadline(item: SingleRecordQcResultViewItem) {
+  const copy = documentIssueCopy(item)
+  if (copy) return copy.detail
   const examHeadline = examLabEventPresentation(item)?.headline
   if (examHeadline) return examHeadline
 
@@ -1423,7 +1442,7 @@ function cardDocumentTag(item: SingleRecordQcResultViewItem): string {
 }
 
 function cardHeadlineTitle(item: SingleRecordQcResultViewItem): string {
-  return splitRuleDocumentPrefix(item).title
+  return documentIssueCopy(item)?.title ?? splitRuleDocumentPrefix(item).title
 }
 
 function evidenceIdentity(itemKey: string, evidence: SingleRecordQcEvidence): string {

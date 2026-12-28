@@ -1156,6 +1156,13 @@ async def evaluate_preop_content_rules(
                 rule, row, parsed[(RULE_SOURCES[rule], _document_id(row))]
             )
         }) if rule == "LX0609-04-01-05" and status == "data_gap" else sorted(summary_uncertain)
+        # 仅在单份文书的缺项说明中复用已核实的肯定事实，避免多台手术、不同文书互借。
+        if missing and len(documents) == 1 and documents[0]["association_state"] != "ambiguous":
+            row = records[rule][0][1]
+            values = parsed[(RULE_SOURCES[rule], _document_id(row))]
+            present = [field for field in RULE_FIELDS[rule] if _field_is_present(rule, row, values, field)]
+            if present:
+                documents = [{**documents[0], "present_fields": present}]
         display.append(
             (
                 rule,

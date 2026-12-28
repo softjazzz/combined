@@ -20,6 +20,17 @@ from .decision_reducer import CustomerFinalState, ReducedRuleDecision, complianc
 from .customer_remediation import (
     build_customer_remediation_suggestion,
 )
+from .discharge_rescue_copy import (
+    DISCHARGE_EVENT_LABELS as _DISCHARGE_EVENT_LABELS,
+    DISCHARGE_FIELD_LABELS,
+    RESCUE_CONTENT_FIELD_LABELS as _RESCUE_CONTENT_FIELD_LABELS,
+    discharge_rescue_message,
+)
+from .preop_completeness_copy import (
+    PREOP_FIELD_LABELS as _PREOP_FIELD_LABELS,
+    preop_incomplete_message,
+    preop_incomplete_title,
+)
 from .rule_contracts import load_luxian_0609_rule_contracts
 from .source_gap_contract import customer_gap_message
 from .surgery_text_fact_contract import LX0609_025_REQUIRED_FIELDS
@@ -948,17 +959,6 @@ _RULE_MISSING_ITEM_LABELS = {
     "LX0609-01-02-02": ("首次病程记录、第一诊断或鉴别诊断",),
     "LX0609-04-01-04": ("术前小结正文",),
     "LX0609-04-01-05": ("术前讨论结构字段与正文/可核验内容",),
-}
-# 08-01-05 结构化事件来源的客户可读名称（与 discharge_course_content.EVENT_SOURCES 一致）。
-_DISCHARGE_EVENT_LABELS = {
-    "surgery_record": "实际手术",
-    "pathology_exam_report": "病理结果",
-    "mr_bloodtrans": "输血",
-    "bloodtrans_record": "输血",
-    "rescue_record": "抢救",
-    "transfer_out_record": "转科",
-    "transfer_in_record": "转科",
-    "crisis_value_record": "危急值",
 }
 _RULE_DATA_GAP_MESSAGES = {
     "LX0609-06-03-05": ("暂无法核对住院血常规结果", "入院/评价时钟、报告关联、完整项目结果或转抄证据不足。", "请核实同报告完整项目及实际结果，资料不足不等于医生漏查。"),
@@ -2883,7 +2883,7 @@ def _discharge_course_judgment_basis(facts: Mapping[str, Any]) -> str:
     """将 LX0609-08-01-05 的受控核对事实组织为分行条理化的判断依据。"""
     if facts.get("verification_kind") != "discharge_course_content":
         return ""
-    labels = {"treatment": "具体诊疗措施", "evolution": "病情演变", "outcome": "疗效及转归"}
+    labels = DISCHARGE_FIELD_LABELS
     checks = [c for c in facts.get("checks", ()) if isinstance(c, Mapping)]
     discharge_doc_ids = {c.get("document_index") for c in checks if c.get("document_index") is not None}
     multi_doc = len(discharge_doc_ids) > 1
@@ -3342,7 +3342,13 @@ def project_saved_item_for_role(item: Any, *, role: Literal["doctor", "admin"]) 
                         _trim_mixed_event_excerpts(row, events, issues)
             # 抢救主文案已描述选定的超时或缺失，按原样交付。
             if rule_id not in ("LX0609-09-01-01", "LX0609-09-01-02"):
-                handbook = handbook_customer_message(rule_id=rule_id, status="non_compliant", facts=filtered)
+                # 医生端仅用同份文书已核实的字段解释缺项，不恢复待核事实、依据或原文。
+                display_facts = filtered
+                if rule_id == "LX0609-08-01-05" and facts.get("verification_kind") == "discharge_course_content":
+                    display_facts = {**filtered, "checks": [
+                        check for check in facts["checks"] if check["state"] in {"present", "missing"}
+                    ]}
+                handbook = handbook_customer_message(rule_id=rule_id, status="non_compliant", facts=display_facts)
                 text = text or (handbook[0] if handbook else customer_finding_from_controlled_facts(
                     rule_id=rule_id, facts=filtered, status="non_compliant"
                 ))
@@ -6097,7 +6103,7 @@ def customer_finding_from_controlled_facts(
                 return "尚无出院记录，本次未启动诊疗经过内容核对。"
             return "当前出院诊疗经过或对照材料不足，尚无法完成内容核对。"
         if facts.get("verification_kind") == "discharge_course_content":
-            labels = {"treatment": "具体诊疗措施", "evolution": "病情演变", "outcome": "疗效及转归"}
+            labels = DISCHARGE_FIELD_LABELS
             missing = [f"第{c['document_index']}份出院记录的{labels[c['field']]}"
                        for c in facts["checks"] if c["state"] == "missing"]
             sources = {d["document_index"]: d["source"] for d in facts.get("documents", ())}
@@ -6220,26 +6226,6 @@ _HANDBOOK_REPORT_RULE_LABELS = {
     "LX0609-06-03-02": "微生物培养检查",
     "LX0609-06-02-01": "病理检查",
 }
-_RESCUE_CONTENT_FIELD_LABELS = {
-    "condition_change": "病情变化情况",
-    "rescue_time": "抢救时间",
-    "rescue_measures": "抢救措施",
-    "rescue_outcome": "抢救结果",
-    "participant_names": "参加抢救的医务人员姓名",
-    "participant_titles": "参加抢救人员的专业技术职称",
-}
-
-
-_PREOP_FIELD_LABELS = {
-    "brief_condition": "简要病情", "preop_diagnosis": "术前诊断",
-    "surgical_indication": "手术指征", "planned_procedure": "拟施手术名称和方式",
-    "planned_anesthesia": "拟施麻醉方式", "precautions": "注意事项",
-    "surgeon_preop_visit": "术者术前查看患者情况",
-    "preop_preparation": "术前准备", "surgical_plan": "手术方案",
-    "risk_and_prevention": "风险及防范", "participants_with_titles": "参加人员及职称",
-    "specific_opinions": "具体讨论意见", "chair_summary": "主持人小结",
-    "discussion_date": "讨论日期", "recorder_signature": "记录者签名",
-}
 
 
 def exam_result_conflict_note(
@@ -6292,6 +6278,11 @@ def preop_laterality_conflict_note(
     return ("另：术前小结与手术记录的手术侧别不一致（" + "；".join(parts) + "），请核实。") if parts else ""
 
 
+def _document_finding(title: str | None, finding: str) -> str:
+    # 在已有纯文本结论中保留标题与说明，列表、导出和旧客户端都可直接阅读。
+    return f"{title}\n核对结果：{finding}" if title else finding
+
+
 def preop_summary_customer_message(
     *, rule_id: str, status: str, facts: Mapping[str, Any] | None,
 ) -> tuple[str, str, str] | None:
@@ -6333,35 +6324,19 @@ def preop_summary_customer_message(
             "执行器已核对术前讨论记录，以上内容仍待确认，未将待确认项目计入确认缺项。",
             f"请人工核对术前讨论记录的{names}原文，确认后重新质控。",
         )
-    if rule_id == "LX0609-04-01-05" and status == "non_compliant":
-        discussion_labels = {
-            field: _PREOP_FIELD_LABELS[field]
-            for field in (
-                "preop_preparation", "surgical_indication", "surgical_plan", "risk_and_prevention",
-                "participants_with_titles", "specific_opinions", "chair_summary",
-                "discussion_date", "recorder_signature",
-            )
-        }
-        missing = facts.get("missing_fields") if isinstance(facts, Mapping) else None
-        if (
-            not isinstance(facts, Mapping)
-            or facts.get("verification_kind") != "preop_content_incomplete"
-            or not isinstance(missing, list) or not missing
-            or any(not isinstance(field, str) or field not in discussion_labels for field in missing)
-        ):
-            return (
-                "术前讨论记录被判为内容不完整，但本次结果未提供可核验的具体缺项。",
-                "现有结果不足以说明缺少哪项内容，请核对原文或重新质控。",
-                "请先确认具体缺项，不要仅凭此概括结论补写病历。",
-            )
-        text = "、".join(label for field, label in discussion_labels.items() if field in missing)
+    if status == "non_compliant" and rule_id in {"LX0609-04-01-04", "LX0609-04-01-05"}:
+        message = preop_incomplete_message(rule_id=rule_id, facts=facts)
+        if message:
+            finding, evidence, suggestion = message
+            title = preop_incomplete_title(rule_id=rule_id, facts=facts)
+            return _document_finding(title, finding), evidence, suggestion
+        document = "术前小结" if rule_id == "LX0609-04-01-04" else "术前讨论记录"
         return (
-            f"术前讨论记录内容不完整，确认缺少：{text}。",
-            "缺项来自执行器对术前讨论记录的核对，请结合对应原文查看。",
-            f"请核对对应术前讨论记录，依据实际情况补充：{text}。"
-            "已记录的项目无需重复补写，不得补造未发生的诊疗事实。",
+            f"{document}被判为内容不完整，但本次结果未提供可核验的具体缺项。",
+            "现有结果不足以说明缺少哪项内容，请核对原文或重新质控。",
+            "请先确认具体缺项，不要仅凭此概括结论补写病历。",
         )
-    if rule_id != "LX0609-04-01-04" or status not in {"non_compliant", "data_gap"}:
+    if rule_id != "LX0609-04-01-04" or status != "data_gap":
         return None
     labels = {
         "brief_condition": "简要病情", "preop_diagnosis": "术前诊断",
@@ -6389,45 +6364,19 @@ def preop_summary_customer_message(
         and all(isinstance(field, str) and field in labels for field in uncertain)
         else ""
     )
-    uncertain_note = (
-        f"另有{uncertain_text}的内容无法确认，不计入确认缺项。" if uncertain_text else ""
-    )
-    if status == "data_gap" and isinstance(facts, Mapping) and facts.get("verification_kind") == "preop_summary_content_uncertain" and uncertain_text:
+    if uncertain_text and facts.get("verification_kind") == "preop_summary_content_uncertain":
         return (
             f"术前小结的{uncertain_text}内容无法确认，本项暂无法判定。" + pending_note,
             "相关内容尚无法确认，不计入确认缺项。" + pending_note,
             f"请人工核对术前小结的{uncertain_text}原文，确认后重新质控。"
             + ("另请核对待确认字段所在文书与本手术的关联。" if pending_text else ""),
         )
-    if status == "data_gap":
-        if not pending_text or facts.get("verification_kind") != "preop_surgery_association_ambiguous":
-            return None
-        return (
-            f"术前小结与手术的对应关系无法确认，{pending_text}待确认。",
-            pending_note,
-            "请先核对术前小结与对应手术的关联，确认后再重新质控。",
-        )
-    missing = facts.get("missing_fields") if isinstance(facts, Mapping) else None
-    if (
-        not isinstance(facts, Mapping)
-        or facts.get("verification_kind") != "preop_content_incomplete"
-        or not isinstance(missing, list) or not missing
-        or any(not isinstance(field, str) or field not in labels for field in missing)
-    ):
-        return (
-            "术前小结被判为内容不完整，但本次结果未提供可核验的具体缺项。",
-            "现有结果不足以说明缺少哪项内容，请核对原文或重新质控。",
-            "请先确认具体缺项，不要仅凭此概括结论补写病历。",
-        )
-    text = "、".join(label for field, label in labels.items() if field in missing)
+    if not pending_text or facts.get("verification_kind") != "preop_surgery_association_ambiguous":
+        return None
     return (
-        f"术前小结内容不完整，确认缺少：{text}。"
-        + (f"{pending_text}待确认。" if pending_text else "") + uncertain_note,
-        "本次核查在对应术前小结及已确认同台手术的关联材料中未找到上述内容。"
-        "缺项为本次核查范围内的汇总，不表示每份相关文书均缺少全部项目。"
-        + pending_note + uncertain_note,
-        f"请核对对应手术的术前小结及相关原文，依据实际情况补充：{text}。"
-        "已记录的项目无需重复补写，不得补造未发生的诊疗事实。",
+        f"术前小结与手术的对应关系无法确认，{pending_text}待确认。",
+        pending_note,
+        "请先核对术前小结与对应手术的关联，确认后再重新质控。",
     )
 
 
@@ -6684,6 +6633,11 @@ def handbook_customer_message(
         return None
     normalized_rule_id = str(rule_id or "").strip().upper()
     normalized_status = str(status or "").strip().lower()
+    if normalized_status == "non_compliant" and normalized_rule_id in {"LX0609-08-01-05", "LX0609-09-01-02"}:
+        message = discharge_rescue_message(rule_id=normalized_rule_id, facts=facts)
+        if message:
+            title, finding, evidence, suggestion = message
+            return _document_finding(title, finding), evidence, suggestion
     if normalized_rule_id == "LX0609-06-01-03":
         return _ct_mri_report_completeness_customer_message(
             status=normalized_status,
@@ -7334,7 +7288,10 @@ def render_luxian_0609_customer_result(
         facts=safe_customer_display_facts,
     )
     if handbook_message is not None:
-        findings, evidence, suggestion = handbook_message
+        findings, handbook_evidence, suggestion = handbook_message
+        # 诊疗经过已有逐项原文与判断依据，不能被概括文案覆盖。
+        if decision.rule_id != "LX0609-08-01-05" or not evidence.startswith("判断依据："):
+            evidence = handbook_evidence
     laterality_note = preop_laterality_conflict_note(
         rule_id=decision.rule_id, status=decision.final_state.value, facts=safe_customer_display_facts,
     )
@@ -7443,7 +7400,9 @@ def render_luxian_0609_customer_result(
         and safe_customer_display_facts.get("mdt_assessment_basis") == "discuss_staff"
     ):
         suggestion = "请核对实际参会情况，在术前讨论参与人员字段中如实记录人员及所属科室；不得编造参会人员或倒签。"
-    if for_publication and safe_customer_display_facts is not None:
+    if for_publication and safe_customer_display_facts is not None and not (
+        decision.rule_id == "LX0609-08-01-05" and handbook_message is not None
+    ):
         # 受控事实的展示优先级只在此处处理，定稿与保存不再覆写 findings。
         findings = fact_finding(status) or findings
 
