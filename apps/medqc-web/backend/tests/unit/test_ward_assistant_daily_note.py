@@ -231,6 +231,8 @@ async def test_daily_course_prepare_and_generate_success(monkeypatch):
                             "suggested_due_date": "2026-04-05",
                         }
                     ],
+                    "medication_execution_evidence": [],
+                    "no_medication_execution_claims": True,
                 },
                 ensure_ascii=False,
             ),
@@ -2953,5 +2955,132 @@ async def test_codex_r9_semantic_architecture_zero_regex_bypass_and_strict_fail_
     assert svc._extract_clock_times("09时00分，头孢曲松已静滴完成") == ("09:00",)
     assert svc._extract_clock_times("上午九点半给药，下午两点复查") == ("09:30", "14:00")
     assert svc._extract_clock_times("患者无一点不适，24小时内复查血常规") == ()
+
+
+@pytest.mark.asyncio
+async def test_codex_r10_redaction_clock_full_coverage_schema_and_order_only_parity(monkeypatch):
+    """Codex R9/R10 永久回归（覆盖 12 组场景 × generate/rewrite 双链路）：
+    1. 脱敏保真安全时钟（于09:00）与 660 字长段不截断（超限截断严格 fail-closed）；
+    2. claim_text 与最终草稿正文及 claim_time 一致性校验（拦截 wrong-main-time / lost-review-time）；
+    3. 同药多次给药句/分句级完整覆盖（拦截 partial-main / partial-verifier）；
+    4. 严格 paragraph_index 与布尔类型校验（拦截 missing-index / invalid-bools）；
+    5. 仅引用医嘱同义词“已输毕”统一语义核验拦截（order-only-1 / order-only-2）；
+    6. 独立复核明确确认“无中断，顺利完成”不被“中断”子串误拦（negated-interruption）。
+    """
+    base = "09:00 头孢曲松静滴完成。"
+    source = base + "10:00 头孢曲松因皮疹暂停。"
+    first = "09:00 头孢曲松已输毕。"
+    second = "10:00 头孢曲松已输毕。"
+    normal = "09:00 头孢曲松输注全程无中断，顺利完成。"
+    pair = "09:00 开始静滴头孢曲松，10:00 输注完毕。"
+    wrong = "头孢曲松于09:00已输毕。"
+
+    scenarios = [
+        ("tail-omission", source, ["患者诉一般情况平稳，饮食睡眠尚可。" * 38 + second], False),
+        ("wrong-main-time", pair, [wrong], False),
+        ("lost-review-time", pair, [wrong], False),
+        ("control", base, [first], True),
+        ("partial-main", source, [first + second], False),
+        ("partial-verifier", source, [first + second], False),
+        ("two-paragraphs", source, [first, second], False),
+        ("missing-index", source, [first, second], False),
+        ("invalid-bools", base, [first], False),
+        ("negated-interruption", normal, [first], True),
+        ("order-only-1", base, ["注射用头孢哌酮钠舒巴坦钠已静滴完成。"], False),
+        ("order-only-2", base, ["注射用头孢哌酮钠舒巴坦钠已输毕。"], False),
+    ]
+
+    for mode in ("generate", "rewrite"):
+        for label, raw, bodies, expected_passed in scenarios:
+            rows = _make_sample_rows()
+            rows["nursing_record"] = [
+                {
+                    "document_id": "nr-r10",
+                    "document_title": "护理执行记录",
+                    "record_datetime": "2026-04-04T10:05:00",
+                    "record_content": raw,
+                }
+            ]
+            _patch_rows(monkeypatch, rows)
+            kw = dict(note_type="daily_course", window="24", now=NOW.replace(hour=11, minute=30))
+            prep = svc.prepare_daily_note(CASE, **kw)
+            sid = (
+                _find_source_id(prep, "order")
+                if label.startswith("order-only")
+                else next(s["source_id"] for s in prep["sources"] if s["table"] == "nursing_record")
+            )
+            proof = {
+                "paragraph_index": 0,
+                "claim_text": first,
+                "drug_name": "头孢曲松",
+                "claim_status": "completed",
+                "claim_time": "09:00",
+                "source_id": sid,
+                "evidence_quote": normal if raw == normal else base,
+                "evidence_status": "completed",
+                "evidence_time": "09:00",
+                "evidence_time_role": "completion",
+            }
+            if raw == pair:
+                proof.update(claim_text=wrong, claim_time="10:00", evidence_time="10:00", evidence_quote=pair)
+
+            calls: list[int] = []
+
+            async def _stub(prompt: str, **kwargs):
+                calls.append(1)
+                if len(calls) == 1:
+                    out: dict[str, Any] = {
+                        "title": "日常病程记录",
+                        "paragraphs": [{"text": line, "citation_ids": [sid]} for line in bodies],
+                        "extracted_plans": [],
+                    }
+                    if label in ("partial-main", "wrong-main-time"):
+                        out["medication_execution_evidence"] = [proof]
+                    return {"content": json.dumps(out, ensure_ascii=False)}
+
+                ev = {**proof, "same_drug_event": True, "supports_claim": True, "reason": "第一条有逐字依据"}
+                if label == "lost-review-time":
+                    review = json.loads(prompt.split("待核验段落与护理记录：\n")[-1])["items"][0]
+                    seen = review["paragraph_text"]
+                    assert "09:00" in seen
+                    ev.update(claim_time="", claim_text=seen)
+                if label == "missing-index":
+                    del ev["paragraph_index"]
+                if label == "invalid-bools":
+                    ev.update(same_drug_event="false", supports_claim="false")
+                out = {"verdicts": [ev], "no_medication_execution_claims": False}
+                if label == "tail-omission":
+                    seen = json.loads(prompt.split("待核验段落与护理记录：\n")[-1])["items"][0]["paragraph_text"]
+                    assert "已输毕" in seen
+                    ev.update(supports_claim=False)
+                return {"content": json.dumps(out, ensure_ascii=False)}
+
+            if mode == "rewrite":
+                res = await svc.rewrite_daily_note(
+                    CASE,
+                    **kw,
+                    paragraphs=[{"text": "原草稿。", "citation_ids": [sid]}],
+                    rewrite_style="concise",
+                    selected_source_ids=[sid],
+                    expected_catalog_version=prep["catalog_version"],
+                    llm_caller=_stub,
+                )
+            else:
+                res = await svc.generate_daily_note(
+                    CASE,
+                    **kw,
+                    selected_source_ids=[sid],
+                    expected_catalog_version=prep["catalog_version"],
+                    llm_caller=_stub,
+                )
+
+            q = res["quality_checks"]
+            assert q["passed"] is expected_passed, f"failed {mode}/{label}: {q['order_execution_warnings']}"
+            if expected_passed:
+                assert all(not p["needs_verify"] for p in res["paragraphs"])
+            else:
+                assert res["paragraphs"][-1]["needs_verify"] is True
+                assert bool(q["order_execution_warnings"])
+
 
 

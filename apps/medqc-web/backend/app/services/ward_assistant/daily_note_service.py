@@ -1498,6 +1498,38 @@ def _scrub_spaced_names(text: str, names: Sequence[str], replacement: str) -> st
     return cleaned
 
 
+_SAFE_AT_CLOCK_RE = re.compile(r"(?<=[于在至约])\s*(\d{1,2}[:：]\d{2})(?!\d)")
+
+
+def _redact_segment_preserving_safe_clock(
+    segment: str,
+    *,
+    admission: datetime | None,
+    identities: Sequence[str],
+    patient_names: Sequence[str],
+    staff_names: Sequence[str],
+) -> str:
+    """调用共享脱敏链的同时保留不含日期/PII 的临床时刻（如“于09:00”），避免隐私正则误删给药时钟导致核验失真。"""
+    saved_clocks: list[str] = []
+
+    def _stash(match: re.Match[str]) -> str:
+        idx = len(saved_clocks)
+        saved_clocks.append(match.group(1))
+        return f"«CLK{idx}»"
+
+    protected = _SAFE_AT_CLOCK_RE.sub(_stash, segment)
+    redacted = _redact_segment(
+        protected,
+        admission=admission,
+        identities=identities,
+        patient_names=patient_names,
+        staff_names=staff_names,
+    )
+    for idx, clk in enumerate(saved_clocks):
+        redacted = redacted.replace(f"«CLK{idx}»", clk)
+    return redacted
+
+
 def _redact_daily_note_text(
     text: str,
     *,
@@ -1506,7 +1538,7 @@ def _redact_daily_note_text(
     patient_names: Sequence[str],
     staff_names: Sequence[str],
 ) -> str:
-    """复用 discharge_record_gen.privacy 脱敏链执行病程全文脱敏，保留含“出院记录”的合法住院计划语句。"""
+    """复用 discharge_record_gen.privacy 脱敏链执行病程全文脱敏，保留含“出院记录”的合法住院计划语句与安全给药时钟。"""
     if not text or not text.strip():
         return ""
     precleaned = _ZERO_WIDTH_RE.sub("", text)
@@ -1520,7 +1552,7 @@ def _redact_daily_note_text(
         sent = raw_sent.strip()
         if not sent:
             continue
-        redacted = _redact_segment(
+        redacted = _redact_segment_preserving_safe_clock(
             sent,
             admission=admission_dt,
             identities=identities,
@@ -1539,7 +1571,7 @@ def _redact_daily_note_text(
             clause = raw_clause.strip()
             if not clause:
                 continue
-            redacted_clause = _redact_segment(
+            redacted_clause = _redact_segment_preserving_safe_clock(
                 clause,
                 admission=admission_dt,
                 identities=identities,
@@ -1688,8 +1720,10 @@ def _build_generate_prompt(
         pack["verified_senior_round_fact"] = senior_payload
 
     has_nursing_source = any(item.table in _EXECUTION_PROOF_TABLES for item in selected_items)
+    has_order_source = any(item.is_order_only for item in selected_items)
     med_exec_rule, med_exec_schema = _build_medication_execution_prompt_contract(
-        has_nursing_source=has_nursing_source
+        has_nursing_source=has_nursing_source,
+        has_order_source=has_order_source,
     )
 
     note_label = "上级医师查房记录" if bundle.note_type == "senior_round" else "日常病程记录"
@@ -1841,8 +1875,10 @@ def _build_rewrite_prompt(
     if senior_payload is not None:
         pack["verified_senior_round_fact"] = senior_payload
     has_nursing_source = any(item.table in _EXECUTION_PROOF_TABLES for item in selected_items)
+    has_order_source = any(item.is_order_only for item in selected_items)
     med_exec_rule, med_exec_schema = _build_medication_execution_prompt_contract(
-        has_nursing_source=has_nursing_source
+        has_nursing_source=has_nursing_source,
+        has_order_source=has_order_source,
     )
     header = (
         f"[{DAILY_NOTE_SCHEMA_VERSION}|rewrite-{rewrite_style}]\n"
@@ -1863,28 +1899,32 @@ def _build_rewrite_prompt(
     return prompt
 
 
-def _build_medication_execution_prompt_contract(*, has_nursing_source: bool) -> tuple[str, str]:
-    """生成与改写共用的用药执行语义契约（单一权威定义，确保双入口合同完全一致）。"""
-    if not has_nursing_source:
+def _build_medication_execution_prompt_contract(
+    *,
+    has_nursing_source: bool,
+    has_order_source: bool = False,
+) -> tuple[str, str]:
+    """生成与改写共用的用药执行语义契约（单一权威定义，覆盖护理执行与仅医嘱两类取材）。"""
+    if not has_nursing_source and not has_order_source:
         return (
             "3. 医嘱≠执行：若某条取材 is_order_only=true，仅可写“已开立/拟予/医嘱予……”，严禁写成“已输注/已给药/已静滴完成/已执行/已输毕”。\n",
             "\n",
         )
     rule = (
-        "3. 医嘱≠执行与护理用药语义核验：若某条取材 is_order_only=true，仅可写“已开立/拟予/医嘱予……”，严禁写成已执行/已完成。"
-        "涉及护理给药记录时，必须基于完整医学语义理解所有给药表述（含“已输毕/已滴注完毕/已用完/已静滴完成”等同义表达及中文时钟如“9时/9点/九点”），"
+        "3. 医嘱≠执行与护理用药语义核验：若某条取材 is_order_only=true，仅可写“已开立/拟予/医嘱予……”，严禁写成已执行/已完成/已输毕。"
+        "涉及医嘱或护理给药记录时，必须基于完整医学语义理解所有给药表述（含“已输毕/已滴注完毕/已用完/已静滴完成”等同义表达及中文时钟如“9时/9点/九点”），"
         "严格区分七种状态：ordered(已开立)、started(开始执行)、in_progress(执行中)、paused(暂停)、interrupted(中断)、not_executed(未执行)、completed(执行完成)，"
         "并严格区分给药开始时间与执行完成时间（如“09:00开始静滴，10:00输注完毕”中 09:00 为开始时间、10:00 为完成时间，严禁将开始时间写成完成时间）；"
         "严禁以其他药物或不同时点记录证明当前药物已完成，严禁将开始输注、执行中或暂停/中断写成已完成；"
-        "并在输出 JSON 的 medication_execution_evidence 数组中逐项列出涉及给药执行主张的药物名、claim_status、claim_time（归一化 HH:MM）、"
-        "护理记录 source_id、逐字原文 evidence_quote、evidence_status 与 evidence_time（归一化 HH:MM）。\n"
+        "并在输出 JSON 的 medication_execution_evidence 数组中逐项列出每条给药主张的 paragraph_index、claim_text（草稿原句）、药物名、claim_status、claim_time（归一化 HH:MM）、"
+        "取材 source_id、逐字原文 evidence_quote、evidence_status 与 evidence_time（归一化 HH:MM）；若仅表述开立医嘱或完全无给药执行主张，可置 no_medication_execution_claims=true。\n"
     )
     schema = (
         ',\n  "medication_execution_evidence": [\n'
-        '    {"paragraph_index": 0, "drug_name": "药物名", "claim_status": "completed", "claim_time": "09:45", '
-        '"source_id": "<护理记录source_id>", "evidence_quote": "护理记录原文逐字摘录", '
+        '    {"paragraph_index": 0, "claim_text": "草稿中对应给药原句", "drug_name": "药物名", "claim_status": "completed", "claim_time": "09:45", '
+        '"source_id": "<护理或医嘱取材source_id>", "evidence_quote": "取材原文逐字摘录", '
         '"evidence_status": "completed", "evidence_time": "09:45"}\n'
-        "  ]\n"
+        '  ],\n  "no_medication_execution_claims": false\n'
     )
     return rule, schema
 
@@ -2595,14 +2635,16 @@ def _normalize_medication_execution_evidence(
     raw_items: Any,
     *,
     from_verifier: bool = False,
+    num_paragraphs: int | None = None,
 ) -> list[dict[str, Any]]:
-    """归一化主 LLM 或独立语义复核返回的结构化用药执行证据。"""
+    """归一化主 LLM 或独立语义复核返回的结构化用药执行证据（严格类型校验；内部核验标记仅由调用方赋值）。"""
     if not isinstance(raw_items, list):
         return []
     out: list[dict[str, Any]] = []
     for item in raw_items:
         if not isinstance(item, Mapping):
             continue
+        schema_errors: list[str] = []
         source_id = str(item.get("source_id") or "").strip()
         drug_name = str(item.get("drug_name") or "").strip()
         evidence_quote = str(item.get("evidence_quote") or "").strip()
@@ -2612,10 +2654,38 @@ def _normalize_medication_execution_evidence(
             evidence_status = ""
         if claim_status not in _VALID_MED_EXECUTION_STATUSES:
             claim_status = ""
+
         para_idx_raw = item.get("paragraph_index")
-        para_idx = int(para_idx_raw) if isinstance(para_idx_raw, int) and not isinstance(para_idx_raw, bool) else None
-        same_drug_event = item.get("same_drug_event")
-        supports_claim = item.get("supports_claim")
+        if isinstance(para_idx_raw, int) and not isinstance(para_idx_raw, bool):
+            if num_paragraphs is not None and not (0 <= para_idx_raw < num_paragraphs):
+                para_idx = None
+                schema_errors.append(f"段落编号越界（paragraph_index={para_idx_raw}）")
+            else:
+                para_idx = para_idx_raw
+        else:
+            para_idx = None
+            schema_errors.append("缺少合法整数段落编号（paragraph_index）")
+
+        raw_same = item.get("same_drug_event")
+        raw_supports = item.get("supports_claim")
+        same_drug_event: bool | None = None
+        supports_claim: bool | None = None
+        if raw_same is not None:
+            if isinstance(raw_same, bool):
+                same_drug_event = raw_same
+            else:
+                schema_errors.append("same_drug_event 字段类型非法（须为布尔值）")
+        elif from_verifier:
+            schema_errors.append("独立语义复核缺少布尔字段 same_drug_event")
+
+        if raw_supports is not None:
+            if isinstance(raw_supports, bool):
+                supports_claim = raw_supports
+            else:
+                schema_errors.append("supports_claim 字段类型非法（须为布尔值）")
+        elif from_verifier:
+            schema_errors.append("独立语义复核缺少布尔字段 supports_claim")
+
         out.append(
             {
                 "paragraph_index": para_idx,
@@ -2629,11 +2699,13 @@ def _normalize_medication_execution_evidence(
                 "evidence_status": evidence_status,
                 "evidence_time": str(item.get("evidence_time") or "").strip(),
                 "evidence_time_role": str(item.get("evidence_time_role") or "").strip().lower(),
-                "same_drug_event": bool(same_drug_event) if isinstance(same_drug_event, bool) else None,
-                "supports_claim": bool(supports_claim) if isinstance(supports_claim, bool) else None,
+                "same_drug_event": same_drug_event,
+                "supports_claim": supports_claim,
                 "reason": str(item.get("reason") or "").strip(),
-                "from_verifier": bool(from_verifier or item.get("from_verifier")),
-                "failure_entry": bool(item.get("failure_entry", False)),
+                # 内部核验与失败标记严格由调用方控制，绝不采信模型 JSON 自带字段
+                "from_verifier": bool(from_verifier),
+                "failure_entry": False,
+                "schema_error": "；".join(schema_errors),
             }
         )
     return out
@@ -2975,17 +3047,23 @@ def _verify_single_evidence_entry_grounding(
     entry: Mapping[str, Any],
     *,
     cited_nursing_by_id: Mapping[str, DailyNoteSourceItem],
+    cited_order_by_id: Mapping[str, DailyNoteSourceItem] = {},
     note_date: date,
+    paragraph_text: str = "",
     drug_keywords: Sequence[str] = (),
     claim_times: Sequence[str] = (),
     requires_completion: bool | None = None,
     claim_mentions_today: bool = False,
 ) -> tuple[bool, str, bool]:
-    """纯确定性证据验真（绝不用关键词重判模型已给出的正向医学语义）：
+    """纯确定性证据验真（绝不用关键词重判独立复核 LLM 已确认的医学语义）：
     返回 (is_valid, failure_reason, needs_independent_verifier)。
-    确定性程序只核验：失败闭合条目、模型明确否定结论、状态枚举兼容性、source_id 白名单、逐字原文引文定位、
-    药物身份归属、结构化日期/时间一致性、多时点先后顺序，以及引文原文是否存在与 completed 明确相反的否定/暂停事实。
+    确定性程序核验：Schema/类型合法性、失败闭合条目、模型明确否定结论、状态枚举兼容性、source_id 白名单、
+    claim_text 与最终草稿正文及时间对齐、逐字原文引文定位、药物身份归属、结构化日期/时间一致性与多时点先后顺序。
     """
+    schema_error = str(entry.get("schema_error") or "").strip()
+    if schema_error:
+        return False, f"模型返回用药核验结构非法（{schema_error}），请医师人工核实", False
+
     reason = str(entry.get("reason") or "").strip()
     if entry.get("failure_entry"):
         return False, reason or "用药执行语义核验未完成，请医师对照护理执行单人工核实", False
@@ -2998,7 +3076,7 @@ def _verify_single_evidence_entry_grounding(
     e_claim_status = str(entry.get("claim_status") or "").strip().lower()
     ev_status = str(entry.get("evidence_status") or "").strip().lower()
 
-    # 若草稿如实陈述“未执行/暂停/中断/仅已开立”（并非声称已执行或已完成），与护理原文状态一致且引文真实时应放行
+    # 若草稿如实陈述“未执行/暂停/中断/仅已开立”（并非声称已执行或已完成），与取材状态一致且引文真实时应放行
     non_exec_claim_statuses = {"ordered", "not_executed", "paused", "interrupted"}
     is_non_exec_claim = (requires_completion is None or requires_completion is False) and (
         e_claim_status in non_exec_claim_statuses
@@ -3011,7 +3089,7 @@ def _verify_single_evidence_entry_grounding(
     )
     if is_non_exec_claim:
         if ev_status not in _VALID_MED_EXECUTION_STATUSES:
-            return False, "缺少有效的护理执行状态（evidence_status），请医师人工核实", False
+            return False, "缺少有效的执行状态（evidence_status），请医师人工核实", False
         same_group = (
             e_claim_status == ev_status
             or (e_claim_status in {"paused", "interrupted"} and ev_status in {"paused", "interrupted"})
@@ -3019,7 +3097,7 @@ def _verify_single_evidence_entry_grounding(
         if not same_group:
             return (
                 False,
-                f"护理记录语义状态为「{_MED_STATUS_LABELS.get(ev_status, ev_status)}」，与草稿陈述状态不符",
+                f"取材语义状态为「{_MED_STATUS_LABELS.get(ev_status, ev_status)}」，与草稿陈述状态不符",
                 False,
             )
     elif need_complete and ev_status != "completed":
@@ -3042,16 +3120,44 @@ def _verify_single_evidence_entry_grounding(
     sid = str(entry.get("source_id") or "").strip()
     nursing_item = cited_nursing_by_id.get(sid)
     if nursing_item is None:
-        return False, "所引护理记录不在已勾选有效取材范围内", False
+        if is_non_exec_claim and e_claim_status == "ordered" and sid in cited_order_by_id:
+            nursing_item = cited_order_by_id[sid]
+        else:
+            return False, "所引护理记录不在已勾选有效取材范围内（医嘱不能证明已执行）", False
 
     if claim_mentions_today and note_date is not None:
         ev_dt = parse_time(nursing_item.event_time)
         if ev_dt is not None and ev_dt.date() != note_date:
             return False, "所引护理记录日期与今日不符", False
 
+    # 校验 claim_text 与最终呈现草稿正文及 claim_time 的一致性（严禁模型填假 claim_time 掩盖草稿中的真实错误时钟）
+    raw_claim_text = str(entry.get("claim_text") or "").strip()
+    claim_text_times: tuple[str, ...] = ()
+    if raw_claim_text:
+        if paragraph_text:
+            compact_para = re.sub(r"\s+", "", paragraph_text)
+            compact_ct = re.sub(r"\s+", "", raw_claim_text)
+            if len(compact_ct) >= 4 and compact_ct not in compact_para:
+                return False, "模型返回 claim_text 与最终展示草稿正文不一致", False
+        claim_text_times = _extract_clock_times(raw_claim_text)
+
+    model_claim_times = _extract_clock_times(str(entry.get("claim_time") or ""))
+    if claim_text_times and model_claim_times and not set(claim_text_times).intersection(model_claim_times):
+        return False, "模型标注的 claim_time 与草稿原句中的给药时钟不一致", False
+
+    from_verifier = bool(entry.get("from_verifier"))
+    verifier_confirmed_completed = bool(
+        from_verifier and supports is True and same_event is True and ev_status == "completed"
+    )
+
     quote = str(entry.get("evidence_quote") or "").strip()
-    # 反自证冲突核验：仅当草稿主张已执行/已完成时，所引原文句本身含明确否定/暂停/中断表述构成冲突必拦截
-    if not is_non_exec_claim and (_NURSING_DRUG_NEGATION_RE.search(quote) or _NURSING_INTERRUPTION_RE.search(quote)):
+    # 反自证冲突核验：仅对未经独立复核确认的起草模型自证条目检查原文暂停/中断/否定字面冲突；
+    # 对已由独立语义复核 LLM 明确确认无中断/已完成的条目（如“输注全程无中断，顺利完成”），不再以“中断”子串覆盖模型语义
+    if (
+        not is_non_exec_claim
+        and not verifier_confirmed_completed
+        and (_NURSING_DRUG_NEGATION_RE.search(quote) or _NURSING_INTERRUPTION_RE.search(quote))
+    ):
         return False, "所引护理原文包含否定、暂停或中断表述，不可证明已完成", False
 
     event_units = _locate_quote_event_units(quote, nursing_item)
@@ -3061,7 +3167,7 @@ def _verify_single_evidence_entry_grounding(
     e_drug = str(entry.get("drug_name") or "").strip()
     verify_keywords = _normalize_drug_token(e_drug) if e_drug else tuple(drug_keywords)
     model_ev_times = _extract_clock_times(str(entry.get("evidence_time") or ""))
-    effective_claim_times = tuple(claim_times) or _extract_clock_times(str(entry.get("claim_time") or ""))
+    effective_claim_times = tuple(claim_times) or claim_text_times or model_claim_times
 
     # 结构化时间直接冲突：草稿/主张时钟与模型给出的 evidence_time 不一致
     if effective_claim_times and model_ev_times and not set(effective_claim_times).intersection(model_ev_times):
@@ -3072,14 +3178,17 @@ def _verify_single_evidence_entry_grounding(
         () if raw_has_clock_times else _extract_clock_times(str(nursing_item.event_time or ""))
     )
 
-    from_verifier = bool(entry.get("from_verifier"))
     ev_time_role = str(entry.get("evidence_time_role") or "").strip().lower()
     needs_escalation = False
     last_reason = "对应给药事件原文未证实该药物在对应时点已完成执行"
 
     for ev_unit in event_units:
-        # 1) 若草稿主张已执行/已完成，定位后的完整事件分句出现否定/暂停/中断即构成客观原文冲突 -> 禁止自动放行
-        if not is_non_exec_claim and (_NURSING_DRUG_NEGATION_RE.search(ev_unit) or _NURSING_INTERRUPTION_RE.search(ev_unit)):
+        # 1) 未经独立复核确认时，若完整事件句含否定/暂停/中断则禁止自证放行
+        if (
+            not is_non_exec_claim
+            and not verifier_confirmed_completed
+            and (_NURSING_DRUG_NEGATION_RE.search(ev_unit) or _NURSING_INTERRUPTION_RE.search(ev_unit))
+        ):
             last_reason = "所引护理原文完整事件句包含否定、暂停或中断表述，与已完成结论冲突"
             continue
         # 2) 日期一致性
@@ -3114,10 +3223,101 @@ def _verify_single_evidence_entry_grounding(
                         last_reason = "草稿声称完成时间早于同一护理事件的最终完成时间，请核实开始时间与完成时间"
                         needs_escalation = True
                         continue
-        # 全部确定性真实性、身份、时间与无冲突校验通过 -> 采信 LLM 的正向医学语义判定，不再用关键词二次重判
         return True, "", False
 
     return False, last_reason, needs_escalation
+
+
+def _find_uncovered_drug_sentence_events(
+    text: str,
+    *,
+    known_drugs: Sequence[str],
+    entries: Sequence[Mapping[str, Any]],
+) -> list[tuple[str, tuple[str, ...], str]]:
+    """按句/分句级核对最终草稿中每一处已知药物提及是否均被结构化证据逐事件覆盖（防止同药多次给药仅核验一次就全段放行）。
+
+    纯结构化覆盖核验：
+    - 仅以取材中提取的已知药名及证据中已出现药名为追踪对象，不依赖同义词表；
+    - 显式暂停/否定分句不强制要求 completed 证据；
+    - 若证据携带 claim_text，则仅覆盖与 claim_text 重叠的句/分句；若分句带时钟，则要求证据时钟相交。
+    """
+    tracked: list[str] = []
+    seen_low: set[str] = set()
+    for raw_d in (*known_drugs, *(str(e.get("drug_name") or "").strip() for e in entries)):
+        d = str(raw_d or "").strip()
+        if len(d) < 2:
+            continue
+        low = d.lower()
+        if low not in seen_low:
+            seen_low.add(low)
+            tracked.append(d)
+    if not tracked:
+        return []
+
+    valid_entries = [
+        e for e in entries if not e.get("failure_entry") and not e.get("schema_error")
+    ]
+    uncovered: list[tuple[str, tuple[str, ...], str]] = []
+
+    for raw_sent in re.split(r"[。；;！？\n]+", str(text or "")):
+        sent = raw_sent.strip()
+        if not sent:
+            continue
+        compact_sent = re.sub(r"\s+", "", sent)
+        clauses = [c.strip() for c in re.split(r"[，,]+", sent) if c.strip()]
+        if not clauses:
+            continue
+
+        for c_idx, clause in enumerate(clauses):
+            # 跳过明确陈述暂停/否定/中断的分句（避免如实陈述“09:00头孢曲松因皮疹暂停，10:00头孢曲松已静滴完成”误报漏覆盖）
+            if _NURSING_DRUG_NEGATION_RE.search(clause) or _NURSING_INTERRUPTION_RE.search(clause):
+                continue
+            seg_times = _extract_clock_times(clause)
+            if not seg_times and c_idx > 0:
+                # 兼容纯时间前置逗号分句（如“09:00，头孢曲松已输毕”）
+                prev_c = clauses[c_idx - 1]
+                prev_times = _extract_clock_times(prev_c)
+                if prev_times:
+                    t_strip = re.sub(r"于?\s*\d{1,2}\s*[:：]\s*\d{2}(?:\s*[:：]\s*\d{2})?", " ", prev_c)
+                    t_strip = re.sub(r"于?\s*\d{1,2}\s*[时点]\s*(?:半|\d{1,2}\s*分?)?", " ", t_strip)
+                    t_strip = _PURE_TIME_LEAD_IN_STOP_RE.sub(" ", t_strip)
+                    if not re.sub(r"[\s，,；;。！？、：:()（）\[\]【】]+", "", t_strip):
+                        seg_times = prev_times
+
+            compact_clause = re.sub(r"\s+", "", clause)
+            for drug in tracked:
+                drug_variants = _normalize_drug_token(drug)
+                if not drug_variants or not _segment_mentions_any_drug(clause, drug_variants):
+                    continue
+
+                covered = False
+                for e in valid_entries:
+                    e_drug = str(e.get("drug_name") or "").strip()
+                    if not e_drug or not _drug_matches_group(e_drug, drug_variants):
+                        continue
+                    e_ct = re.sub(r"\s+", "", str(e.get("claim_text") or ""))
+                    if e_ct:
+                        # 证据明确标注 claim_text 时，只允许覆盖与该原句实际重叠的句/分句
+                        ct_clean = re.sub(r"[。；;！？，,]+$", "", e_ct)
+                        if (
+                            compact_clause not in e_ct
+                            and ct_clean not in compact_sent
+                            and compact_sent not in e_ct
+                        ):
+                            continue
+                    if seg_times:
+                        e_times = (
+                            _extract_clock_times(str(e.get("claim_time") or ""))
+                            or _extract_clock_times(str(e.get("evidence_time") or ""))
+                            or _extract_clock_times(str(e.get("evidence_quote") or ""))
+                        )
+                        if e_times and not set(seg_times).intersection(e_times):
+                            continue
+                    covered = True
+                    break
+                if not covered:
+                    uncovered.append((drug, seg_times, clause))
+    return uncovered
 
 
 def _effective_unit_requires_completion(
@@ -3221,210 +3421,20 @@ async def _verify_ambiguous_medication_executions_with_llm(
     staff_names: Sequence[str],
     llm_caller: Callable[..., Any] | Any | None,
     timeout_seconds: float,
+    primary_no_med_claims: bool = False,
+    target_paragraph_index: int | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None, set[int]]:
-    """整篇病程批量护理用药语义核验（严格遵循 AGENTS.md 医学语义原则）：
-    - 彻底移除正则预筛跳过路径：凡引用护理执行类取材的段落，若主模型未输出该段结构化用药证据，无条件送入独立批量语义核验 LLM；
-    - 优先复用主模型已完整输出且无歧义的结构化证据；仅对缺失证据、覆盖不全或多时点歧义的段落合并发起至多 1 次整篇批量语义核验；
-    - 严格失败闭合：核验异常、缺少 verdicts 键、空 verdicts 且未声明 no_medication_execution_claims=true 或段落未覆盖时，全部产出失败闭合条目，严禁回退放行。
+    """整篇病程批量用药执行语义核验（严格遵循 AGENTS.md 医学语义原则）：
+    - 统一覆盖引用护理执行类或医嘱类取材的段落（零正则预筛跳过，绝不漏放“已输毕”等同义词）；
+    - 完整保留安全给药时钟且提高核验正文长度上限至 4,000 字；若脱敏或长度截断丢失关键信息则严格失败闭合；
+    - 按句/分句级核对已知药物与时点覆盖，防止同药多次给药仅核验一次即放行；
+    - 严格校验段号与布尔类型，缺 verdicts / 空 verdicts / 缺段号 / 类型非法一律失败闭合。
     """
     allowed_set = set(allowed_source_ids)
     batch_items: list[dict[str, Any]] = []
     batch_para_indices: set[int] = set()
     para_had_primary_claims: dict[int, bool] = {}
-
-    for idx, raw_para in enumerate(paragraphs):
-        text = str(raw_para.get("text") or "").strip()
-        if not text:
-            continue
-        valid_cids = [
-            str(cid).strip()
-            for cid in (raw_para.get("citation_ids") or ())
-            if str(cid or "").strip() in allowed_set and str(cid or "").strip() in catalog_by_id
-        ]
-        cited_items = [catalog_by_id[cid] for cid in valid_cids]
-        cited_nursing = [item for item in cited_items if item.table in _EXECUTION_PROOF_TABLES]
-        if not cited_nursing:
-            continue
-        cited_nursing_by_id = {n.source_id: n for n in cited_nursing}
-        cited_nursing_ids = set(cited_nursing_by_id.keys())
-        cited_orders = [item for item in cited_items if item.is_order_only]
-
-        para_existing = [
-            e
-            for e in existing_evidence
-            if e.get("paragraph_index") in (None, idx) and not e.get("failure_entry")
-        ]
-        para_had_primary_claims[idx] = bool(para_existing)
-
-        need_verify_para = False
-        escalation_notes: list[str] = []
-
-        if not para_existing:
-            # 零正则预筛：主模型未给出该护理引用段的结构化用药证据时，无条件送入 LLM 批量语义核验
-            need_verify_para = True
-            escalation_notes.append("主模型未返回该护理引用段落的结构化用药执行证据，需完整语义核验")
-        else:
-            # 核查主模型证据是否已完整覆盖本段所有药物/时点，或存在需要独立语义裁决的多时点歧义
-            spans = _iter_medication_claim_spans(
-                text,
-                cited_order_items=cited_orders,
-                cited_nursing_items=cited_nursing,
-            )
-            for claim in spans:
-                claim_span = claim["claim_span"]
-                drug_groups = claim["drug_groups"]
-                claim_times = claim["claim_times"]
-                requires_completion = claim["requires_completion"]
-                claim_mentions_today = claim["claim_mentions_today"]
-                for unit_drug_group, unit_times in _expand_medication_claim_units(drug_groups, claim_times):
-                    matched_existing = _match_evidence_entries_for_claim(
-                        para_idx=idx,
-                        clause=claim_span,
-                        drug_keywords=unit_drug_group,
-                        claim_times=unit_times,
-                        medication_execution_evidence=para_existing,
-                    )
-                    covered_entries = [
-                        e
-                        for e in matched_existing
-                        if bool(e.get("evidence_status")) and str(e.get("source_id") or "").strip() in cited_nursing_ids
-                    ]
-                    if not covered_entries:
-                        need_verify_para = True
-                        escalation_notes.append(
-                            f"主模型证据未覆盖原子主张（药物={unit_drug_group[0] if unit_drug_group else '未明'}, 时点={list(unit_times)}）"
-                        )
-                        continue
-                    unit_req_comp = _effective_unit_requires_completion(
-                        requires_completion=requires_completion,
-                        unit_times=unit_times,
-                        all_claim_times=claim_times,
-                        matched_entries=covered_entries,
-                    )
-                    for ce in covered_entries:
-                        _ok, _reason, needs_esc = _verify_single_evidence_entry_grounding(
-                            ce,
-                            cited_nursing_by_id=cited_nursing_by_id,
-                            note_date=bundle.note_date,
-                            drug_keywords=unit_drug_group,
-                            claim_times=unit_times,
-                            requires_completion=unit_req_comp,
-                            claim_mentions_today=claim_mentions_today,
-                        )
-                        if needs_esc:
-                            need_verify_para = True
-                            escalation_notes.append(_reason)
-
-            # 额外防漏覆盖：即使草稿对第二药物使用同义词（如“左氧氟沙星已输毕”），只要段落提及了取材中的已知药物而主模型未覆盖 -> 升级批量复核
-            known_drugs = _collect_known_drug_tokens_from_sources([*cited_orders, *cited_nursing])
-            covered_drug_tokens = [
-                str(e.get("drug_name") or "").strip()
-                for e in para_existing
-                if str(e.get("drug_name") or "").strip()
-            ]
-            for kd in known_drugs:
-                if not _segment_mentions_any_drug(text, (kd,)):
-                    continue
-                kd_variants = _normalize_drug_token(kd)
-                if not any(_drug_matches_group(cd, kd_variants) for cd in covered_drug_tokens):
-                    need_verify_para = True
-                    escalation_notes.append(f"段落提及已知药物「{kd}」，但主模型结构化证据未覆盖该药物")
-                    break
-
-            # 若草稿使用同义表述导致 spans 为空，但主模型仍返回了 para_existing，逐条检查是否存在多时点歧义或时钟冲突
-            if not spans:
-                para_times = _extract_clock_times(text)
-                for ce in para_existing:
-                    ce_claim_times = _extract_clock_times(str(ce.get("claim_time") or ""))
-                    check_times = ce_claim_times or (para_times if len(para_times) == 1 else ())
-                    _ok, _reason, needs_esc = _verify_single_evidence_entry_grounding(
-                        ce,
-                        cited_nursing_by_id=cited_nursing_by_id,
-                        note_date=bundle.note_date,
-                        claim_times=check_times,
-                    )
-                    if needs_esc or (not _ok and check_times):
-                        need_verify_para = True
-                        escalation_notes.append(_reason)
-
-        if not need_verify_para:
-            continue
-
-        batch_para_indices.add(idx)
-        batch_items.append(
-            {
-                "paragraph_index": idx,
-                "paragraph_text": _redact_full_then_truncate(
-                    text,
-                    max_chars=600,
-                    admission_dt=bundle.admission_dt,
-                    identities=identities,
-                    patient_names=patient_names,
-                    staff_names=staff_names,
-                ),
-                "primary_evidence": [
-                    {
-                        "drug_name": str(e.get("drug_name") or ""),
-                        "claim_status": str(e.get("claim_status") or ""),
-                        "claim_time": str(e.get("claim_time") or ""),
-                        "source_id": str(e.get("source_id") or ""),
-                        "evidence_quote": _redact_full_then_truncate(
-                            str(e.get("evidence_quote") or ""),
-                            max_chars=240,
-                            admission_dt=bundle.admission_dt,
-                            identities=identities,
-                            patient_names=patient_names,
-                            staff_names=staff_names,
-                        ),
-                        "evidence_status": str(e.get("evidence_status") or ""),
-                        "evidence_time": str(e.get("evidence_time") or ""),
-                    }
-                    for e in para_existing
-                ],
-                "escalation_notes": escalation_notes[:4],
-                "nursing_sources": [
-                    {
-                        "source_id": n.source_id,
-                        "event_time": n.event_time,
-                        "text": _redact_full_then_truncate(
-                            n.raw_text,
-                            max_chars=520,
-                            admission_dt=bundle.admission_dt,
-                            identities=identities,
-                            patient_names=patient_names,
-                            staff_names=staff_names,
-                        ),
-                    }
-                    for n in cited_nursing
-                ],
-            }
-        )
-
-    if not batch_items:
-        return list(existing_evidence), None, set()
-
-    verify_prompt = (
-        f"[{DAILY_NOTE_SCHEMA_VERSION}|med-exec-semantic-verify-v2]\n"
-        "你是临床用药执行语义核验专家。请通读每段完整病程正文（paragraph_text）与对应护理记录（nursing_sources），"
-        "基于医学语义识别草稿中所有涉及给药执行的主张（包括“已输毕/已滴注完毕/已用完/已静滴完成/已执行/已给药”等全部同义表达及“9时/9点/九点/09:00”等全部时间表达），"
-        "并逐项判断护理记录原文是否真实支持目标药物、目标动作及对应时点的执行状态。\n"
-        "严格遵守：\n"
-        "1. evidence_status 仅限七种状态：ordered(已开立)|started(开始执行)|in_progress(执行中)|paused(暂停)|interrupted(中断)|not_executed(未执行)|completed(执行完成)。\n"
-        "2. 严格区分给药开始时间与完成时间：如原文“09:00 开始静滴头孢曲松，10:00 输注完毕”，09:00 为 start、10:00 为 completion；草稿将 09:00 写成已完成时 supports_claim 必须为 false。\n"
-        "3. 严禁以其他药物或不同给药时点的执行完成证明目标主张已完成（same_drug_event 必须为 false）。\n"
-        "4. 严禁将仅开始输注、执行中、因不良反应暂停或中断判定为 completed。\n"
-        "5. evidence_quote 必须从对应 nursing_sources 的 text 中逐字摘录，禁止改写或凭草稿自证。\n"
-        "6. 若草稿中存在否定、计划、暂缓表述而非声称已执行，或整批段落确无任何给药执行主张，请仅在确认无给药执行主张时返回 "
-        '"no_medication_execution_claims": true 且 verdicts 为空数组；凡存在任何给药执行主张，必须逐项输出 verdicts。\n'
-        "仅输出严格 JSON：\n"
-        '{"verdicts":[{"paragraph_index":0,"claim_text":"草稿原句","drug_name":"药物名","claim_status":"completed","claim_time":"09:00",'
-        '"source_id":"<source_id>","evidence_quote":"原文逐字摘录","evidence_status":"completed","evidence_time":"10:00",'
-        '"evidence_time_role":"completion","same_drug_event":true,"supports_claim":true,"reason":"简短理由"}],'
-        '"no_medication_execution_claims":false}\n\n'
-        "待核验段落与护理记录：\n"
-        + json.dumps({"items": batch_items}, ensure_ascii=False, separators=(",", ":"))
-    )
-    _verify_outbound_privacy(verify_prompt, identities=identities, staff_names=staff_names)
+    pre_failed_entries: list[dict[str, Any]] = []
 
     def _fail_closed_para(para_idx: int, reason: str) -> dict[str, Any]:
         return {
@@ -3444,7 +3454,268 @@ async def _verify_ambiguous_medication_executions_with_llm(
             "reason": reason,
             "from_verifier": True,
             "failure_entry": True,
+            "schema_error": "",
         }
+
+    max_verify_para_chars = 4000
+    max_verify_source_chars = 2400
+
+    for idx, raw_para in enumerate(paragraphs):
+        if target_paragraph_index is not None and idx != target_paragraph_index:
+            continue
+        text = str(raw_para.get("text") or "").strip()
+        if not text:
+            continue
+        valid_cids = [
+            str(cid).strip()
+            for cid in (raw_para.get("citation_ids") or ())
+            if str(cid or "").strip() in allowed_set and str(cid or "").strip() in catalog_by_id
+        ]
+        cited_items = [catalog_by_id[cid] for cid in valid_cids]
+        cited_nursing = [item for item in cited_items if item.table in _EXECUTION_PROOF_TABLES]
+        cited_orders = [item for item in cited_items if item.is_order_only]
+        if not cited_nursing and not cited_orders:
+            continue
+
+        cited_nursing_by_id = {n.source_id: n for n in cited_nursing}
+        cited_order_by_id = {o.source_id: o for o in cited_orders}
+        cited_nursing_ids = set(cited_nursing_by_id.keys())
+
+        # 严格按明确 paragraph_index == idx 匹配主模型证据（绝不把缺段号证据广播到其他段落）
+        para_existing = [
+            e
+            for e in existing_evidence
+            if e.get("paragraph_index") == idx and not e.get("failure_entry")
+        ]
+        para_had_primary_claims[idx] = bool(para_existing)
+
+        spans = _iter_medication_claim_spans(
+            text,
+            cited_order_items=cited_orders,
+            cited_nursing_items=cited_nursing,
+        )
+
+        # 仅引用医嘱类取材（无护理执行记录）：
+        # - 若已命中显式执行表述（如“已静滴完成”），Step 2B 即可确定性拦截，无需额外调模型；
+        # - 若主模型已显式声明 no_medication_execution_claims=true 或全部证据均为 ordered 状态，复用 1 次调用；
+        # - 否则（如“已输毕”未命中正则且主模型未声明无执行主张）必须送入独立批量语义核验 LLM，严禁静默放行！
+        if not cited_nursing:
+            if spans:
+                continue
+            if para_existing:
+                continue
+            if primary_no_med_claims:
+                continue
+            need_verify_para = True
+            escalation_notes = ["仅引用医嘱取材且主模型未声明无给药执行主张，须经独立语义核验确认未误写已执行"]
+        else:
+            need_verify_para = False
+            escalation_notes = []
+
+            if not para_existing:
+                # 零正则预筛：主模型未给出该护理引用段的结构化用药证据时，无条件送入 LLM 批量语义核验
+                need_verify_para = True
+                escalation_notes.append("主模型未返回该护理引用段落的结构化用药执行证据，需完整语义核验")
+            else:
+                for claim in spans:
+                    claim_span = claim["claim_span"]
+                    drug_groups = claim["drug_groups"]
+                    claim_times = claim["claim_times"]
+                    requires_completion = claim["requires_completion"]
+                    claim_mentions_today = claim["claim_mentions_today"]
+                    for unit_drug_group, unit_times in _expand_medication_claim_units(drug_groups, claim_times):
+                        matched_existing = _match_evidence_entries_for_claim(
+                            para_idx=idx,
+                            clause=claim_span,
+                            drug_keywords=unit_drug_group,
+                            claim_times=unit_times,
+                            medication_execution_evidence=para_existing,
+                        )
+                        covered_entries = [
+                            e
+                            for e in matched_existing
+                            if bool(e.get("evidence_status"))
+                            and not e.get("schema_error")
+                            and str(e.get("source_id") or "").strip() in cited_nursing_ids
+                        ]
+                        if not covered_entries:
+                            need_verify_para = True
+                            escalation_notes.append(
+                                f"主模型证据未覆盖原子主张（药物={unit_drug_group[0] if unit_drug_group else '未明'}, 时点={list(unit_times)}）"
+                            )
+                            continue
+                        unit_req_comp = _effective_unit_requires_completion(
+                            requires_completion=requires_completion,
+                            unit_times=unit_times,
+                            all_claim_times=claim_times,
+                            matched_entries=covered_entries,
+                        )
+                        for ce in covered_entries:
+                            _ok, _reason, needs_esc = _verify_single_evidence_entry_grounding(
+                                ce,
+                                cited_nursing_by_id=cited_nursing_by_id,
+                                cited_order_by_id=cited_order_by_id,
+                                note_date=bundle.note_date,
+                                paragraph_text=text,
+                                drug_keywords=unit_drug_group,
+                                claim_times=unit_times,
+                                requires_completion=unit_req_comp,
+                                claim_mentions_today=claim_mentions_today,
+                            )
+                            if needs_esc:
+                                need_verify_para = True
+                                escalation_notes.append(_reason)
+
+                # 句/分句级防漏覆盖：即使草稿使用同义表述（如“09:00 头孢曲松已输毕。10:00 头孢曲松已输毕。”），
+                # 逐句核查每处已知药物与时点是否均已被主模型证据覆盖
+                known_drugs = _collect_known_drug_tokens_from_sources([*cited_orders, *cited_nursing])
+                uncovered_events = _find_uncovered_drug_sentence_events(
+                    text,
+                    known_drugs=known_drugs,
+                    entries=para_existing,
+                )
+                if uncovered_events:
+                    need_verify_para = True
+                    first_d, first_ts, _ = uncovered_events[0]
+                    escalation_notes.append(
+                        f"草稿存在未被主模型逐事件覆盖的药物陈述（药物={first_d}, 时点={list(first_ts)}）"
+                    )
+
+                if not spans:
+                    para_times = _extract_clock_times(text)
+                    for ce in para_existing:
+                        ce_claim_times = _extract_clock_times(str(ce.get("claim_time") or ""))
+                        check_times = ce_claim_times or (para_times if len(para_times) == 1 else ())
+                        _ok, _reason, needs_esc = _verify_single_evidence_entry_grounding(
+                            ce,
+                            cited_nursing_by_id=cited_nursing_by_id,
+                            cited_order_by_id=cited_order_by_id,
+                            note_date=bundle.note_date,
+                            paragraph_text=text,
+                            claim_times=check_times,
+                        )
+                        if needs_esc:
+                            need_verify_para = True
+                            escalation_notes.append(_reason)
+
+        if not need_verify_para:
+            continue
+
+        # 完整脱敏后再核验：绝不静默截断草稿尾部或丢失安全时钟；若确因超长截断或时钟丢失 -> 失败闭合标待核实
+        redacted_full = _redact_daily_note_text(
+            text,
+            admission_dt=bundle.admission_dt,
+            identities=identities,
+            patient_names=patient_names,
+            staff_names=staff_names,
+        )
+        if len(redacted_full) > max_verify_para_chars:
+            pre_failed_entries.append(
+                _fail_closed_para(idx, "该段落超过语义核验安全长度上限，未能完整送入模型核验，请医师人工核实")
+            )
+            continue
+        orig_clocks = set(_extract_clock_times(text))
+        sent_clocks = set(_extract_clock_times(redacted_full))
+        if orig_clocks - sent_clocks:
+            pre_failed_entries.append(
+                _fail_closed_para(idx, "脱敏过程丢失段落关键给药时钟，未能完整核验，请医师人工核实")
+            )
+            continue
+
+        batch_para_indices.add(idx)
+        batch_items.append(
+            {
+                "paragraph_index": idx,
+                "paragraph_text": redacted_full,
+                "primary_evidence": [
+                    {
+                        "claim_text": _redact_full_then_truncate(
+                            str(e.get("claim_text") or ""),
+                            max_chars=400,
+                            admission_dt=bundle.admission_dt,
+                            identities=identities,
+                            patient_names=patient_names,
+                            staff_names=staff_names,
+                        ),
+                        "drug_name": str(e.get("drug_name") or ""),
+                        "claim_status": str(e.get("claim_status") or ""),
+                        "claim_time": str(e.get("claim_time") or ""),
+                        "source_id": str(e.get("source_id") or ""),
+                        "evidence_quote": _redact_full_then_truncate(
+                            str(e.get("evidence_quote") or ""),
+                            max_chars=400,
+                            admission_dt=bundle.admission_dt,
+                            identities=identities,
+                            patient_names=patient_names,
+                            staff_names=staff_names,
+                        ),
+                        "evidence_status": str(e.get("evidence_status") or ""),
+                        "evidence_time": str(e.get("evidence_time") or ""),
+                    }
+                    for e in para_existing
+                ],
+                "escalation_notes": escalation_notes[:4],
+                "nursing_sources": [
+                    {
+                        "source_id": n.source_id,
+                        "event_time": n.event_time,
+                        "text": _redact_full_then_truncate(
+                            n.raw_text,
+                            max_chars=max_verify_source_chars,
+                            admission_dt=bundle.admission_dt,
+                            identities=identities,
+                            patient_names=patient_names,
+                            staff_names=staff_names,
+                        ),
+                    }
+                    for n in cited_nursing
+                ],
+                "order_sources": [
+                    {
+                        "source_id": o.source_id,
+                        "event_time": o.event_time,
+                        "is_order_only": True,
+                        "text": _redact_full_then_truncate(
+                            o.raw_text,
+                            max_chars=max_verify_source_chars,
+                            admission_dt=bundle.admission_dt,
+                            identities=identities,
+                            patient_names=patient_names,
+                            staff_names=staff_names,
+                        ),
+                    }
+                    for o in cited_orders
+                ],
+            }
+        )
+
+    if not batch_items:
+        return [*existing_evidence, *pre_failed_entries], None, set()
+
+    verify_prompt = (
+        f"[{DAILY_NOTE_SCHEMA_VERSION}|med-exec-semantic-verify-v2]\n"
+        "你是临床用药执行语义核验专家。请通读每段完整病程正文（paragraph_text）与对应取材（nursing_sources、order_sources），"
+        "基于医学语义逐句识别草稿中所有涉及给药执行的主张（包括“已输毕/已滴注完毕/已用完/已静滴完成/已执行/已给药”等全部同义表达及“9时/9点/九点/09:00”等全部时间表达），"
+        "并逐事件判断护理记录原文是否真实支持目标药物、目标动作及对应时点的执行状态。\n"
+        "严格遵守：\n"
+        "1. evidence_status 仅限七种状态：ordered(已开立)|started(开始执行)|in_progress(执行中)|paused(暂停)|interrupted(中断)|not_executed(未执行)|completed(执行完成)。\n"
+        "2. 若 nursing_sources 为空（仅见 order_sources），开立医嘱绝不能证明已执行或已完成，凡草稿声称已执行/已输毕/已完成者 supports_claim 必须为 false。\n"
+        "3. 严格区分给药开始时间与完成时间：如原文“09:00 开始静滴头孢曲松，10:00 输注完毕”，09:00 为 start、10:00 为 completion；草稿将 09:00 写成已完成/已输毕时 supports_claim 必须为 false。\n"
+        "4. 同一种药在同段出现多次给药主张时，必须逐条分别输出 verdict（每条标明准确的 paragraph_index、claim_text、claim_time），严禁仅核验第一条而省略后续主张。\n"
+        "5. 严禁以其他药物或不同给药时点的执行完成证明目标主张已完成（same_drug_event 必须为 false）。\n"
+        "6. 严禁将仅开始输注、执行中、因不良反应暂停或中断判定为 completed；但原文明确表述“无中断，顺利完成”时应正确理解为 completed。\n"
+        "7. evidence_quote 必须从对应 nursing_sources 的 text 中逐字摘录，禁止改写或凭草稿自证。\n"
+        "8. 若整批段落确无任何给药执行主张（如仅描述睡眠/切口或仅表述“已开立医嘱”），请仅在确认无给药执行主张时返回 "
+        '"no_medication_execution_claims": true 且 verdicts 为空数组；凡存在任何给药执行主张，必须逐项输出 verdicts，且 same_drug_event、supports_claim 必须为严格 JSON 布尔值 true/false。\n'
+        "仅输出严格 JSON：\n"
+        '{"verdicts":[{"paragraph_index":0,"claim_text":"草稿原句","drug_name":"药物名","claim_status":"completed","claim_time":"09:00",'
+        '"source_id":"<source_id>","evidence_quote":"原文逐字摘录","evidence_status":"completed","evidence_time":"10:00",'
+        '"evidence_time_role":"completion","same_drug_event":true,"supports_claim":true,"reason":"简短理由"}],'
+        '"no_medication_execution_claims":false}\n\n'
+        "待核验段落与护理记录：\n"
+        + json.dumps({"items": batch_items}, ensure_ascii=False, separators=(",", ":"))
+    )
+    _verify_outbound_privacy(verify_prompt, identities=identities, staff_names=staff_names)
 
     try:
         parsed_verify, verify_meta = await _invoke_llm_json(
@@ -3457,24 +3728,27 @@ async def _verify_ambiguous_medication_executions_with_llm(
             _fail_closed_para(pidx, "用药执行语义复核调用失败或超时，请医师对照护理执行单人工核实")
             for pidx in sorted(batch_para_indices)
         ]
-        return [*existing_evidence, *failed_entries], None, set()
+        return [*existing_evidence, *pre_failed_entries, *failed_entries], None, set()
 
     verdicts_raw = parsed_verify.get("verdicts")
     if not isinstance(verdicts_raw, list):
-        # 严格失败闭合：缺少 verdicts 键或类型非法，绝不回退放行
         failed_entries = [
             _fail_closed_para(pidx, "用药执行语义复核返回结构异常（缺少 verdicts），请医师人工核实")
             for pidx in sorted(batch_para_indices)
         ]
-        return [*existing_evidence, *failed_entries], verify_meta, set()
+        return [*existing_evidence, *pre_failed_entries, *failed_entries], verify_meta, set()
 
-    normalized_verdicts = _normalize_medication_execution_evidence(verdicts_raw, from_verifier=True)
+    normalized_verdicts = _normalize_medication_execution_evidence(
+        verdicts_raw,
+        from_verifier=True,
+        num_paragraphs=len(paragraphs),
+    )
     explicit_no_claims = parsed_verify.get("no_medication_execution_claims") is True
 
     if not normalized_verdicts:
         if explicit_no_claims:
             verified_no_claim: set[int] = set()
-            failed_entries: list[dict[str, Any]] = []
+            failed_entries = []
             for pidx in sorted(batch_para_indices):
                 if para_had_primary_claims.get(pidx):
                     failed_entries.append(
@@ -3482,27 +3756,26 @@ async def _verify_ambiguous_medication_executions_with_llm(
                     )
                 else:
                     verified_no_claim.add(pidx)
-            return [*existing_evidence, *failed_entries], verify_meta, verified_no_claim
+            return [*existing_evidence, *pre_failed_entries, *failed_entries], verify_meta, verified_no_claim
         failed_entries = [
             _fail_closed_para(pidx, "语义复核返回空 verdicts 且未明确确认无用药执行主张，请医师人工核实")
             for pidx in sorted(batch_para_indices)
         ]
-        return [*existing_evidence, *failed_entries], verify_meta, set()
+        return [*existing_evidence, *pre_failed_entries, *failed_entries], verify_meta, set()
 
+    # 严格按合法 paragraph_index 核对每段覆盖：缺段号或非法段号的 verdict 绝不能豁免任何段落
     covered_by_verdicts = {
         int(v["paragraph_index"])
         for v in normalized_verdicts
-        if isinstance(v.get("paragraph_index"), int)
+        if isinstance(v.get("paragraph_index"), int) and not v.get("schema_error")
     }
-    has_unindexed_verdict = any(v.get("paragraph_index") is None for v in normalized_verdicts)
     missing_entries: list[dict[str, Any]] = []
-    if not has_unindexed_verdict:
-        for pidx in sorted(batch_para_indices):
-            if pidx not in covered_by_verdicts:
-                missing_entries.append(
-                    _fail_closed_para(pidx, "语义复核未覆盖该段落的给药执行核验结论，请医师人工核实")
-                )
-    return [*existing_evidence, *normalized_verdicts, *missing_entries], verify_meta, set()
+    for pidx in sorted(batch_para_indices):
+        if pidx not in covered_by_verdicts:
+            missing_entries.append(
+                _fail_closed_para(pidx, "语义复核未返回该段落合法的给药执行核验结论（缺少或非法 paragraph_index），请医师人工核实")
+            )
+    return [*existing_evidence, *pre_failed_entries, *normalized_verdicts, *missing_entries], verify_meta, set()
 
 
 def run_five_layer_quality_checks(
@@ -3600,26 +3873,43 @@ def run_five_layer_quality_checks(
 
         text = para["text"]
 
-        # --- 巡检 2：医嘱≠执行 + LLM 语义结论一等验真（不依赖正则预筛） + 来源完整性护栏 ---
+        # --- 巡检 2：医嘱≠执行 + LLM 语义结论一等验真（不依赖正则预筛） + 句级事件完整覆盖护栏 ---
         cited_items = [catalog_by_id[cid] for cid in valid_cids]
         cited_nursing_items = [item for item in cited_items if item.table in _EXECUTION_PROOF_TABLES]
         cited_order_items = [item for item in cited_items if item.is_order_only]
         cited_nursing_by_id = {n_item.source_id: n_item for n_item in cited_nursing_items}
+        cited_order_by_id = {o_item.source_id: o_item for o_item in cited_order_items}
         para_flagged_med_warning = False
 
-        # 2A) 一等核验全部由主模型或独立批量复核器产出的本段用药证据（含同义表述如“已输毕/已滴注完毕”及失败闭合条目），绝不依赖草稿关键词命中
+        # 2A) 一等核验全部明确归属本段（paragraph_index == idx）的用药证据；缺段号/非法段号条目绝不充当肯定证据
         para_med_entries = [
             e
             for e in medication_execution_evidence
-            if e.get("paragraph_index") in (None, idx)
+            if e.get("paragraph_index") == idx
         ]
+        unindexed_bad_entries = [
+            e
+            for e in medication_execution_evidence
+            if e.get("paragraph_index") is None and (cited_nursing_items or cited_order_items)
+        ]
+        if unindexed_bad_entries and not para_flagged_med_warning:
+            bad_reason = str(unindexed_bad_entries[0].get("schema_error") or "缺少合法段落编号（paragraph_index）")
+            msg = (
+                f"第 {idx + 1} 段用药执行语义核验未通过：模型返回结构异常（{bad_reason}），请医师对照护理执行记录人工核实。"
+            )
+            order_execution_warnings.append(msg)
+            _append_verify_reason(para, f"用药执行核验结构异常（{bad_reason}），请核实护理执行记录")
+            para_flagged_med_warning = True
+
         if para_med_entries:
             para_mentions_today = bool(re.search(r"(?:今日|今天|今晨|今早|当日|当天)", text))
             for entry in para_med_entries:
                 ok, fail_reason, _needs_esc = _verify_single_evidence_entry_grounding(
                     entry,
                     cited_nursing_by_id=cited_nursing_by_id,
+                    cited_order_by_id=cited_order_by_id,
                     note_date=note_date,
+                    paragraph_text=text,
                     claim_mentions_today=para_mentions_today,
                 )
                 if not ok:
@@ -3638,41 +3928,41 @@ def run_five_layer_quality_checks(
                         )
                         para_flagged_med_warning = True
 
-        # 2B) 来源完整性护栏（无引用/仅引医嘱）与多药/多时点原子覆盖核对；
-        #     - 若批量复核器已明确确认本段无用药执行主张且 2A 无异常 -> 直接放行；
-        #     - 若独立批量复核器已对本段输出非空 verdicts 且全部通过 2A 确定性验真 -> 仅核对护理/医嘱源中的真实已知药物是否漏覆盖，
-        #       严禁再用自由文本正则把“据护理记录”等普通病程用语误拆成药名覆盖独立语义复核结论。
+        # 2B) 句/事件级完整覆盖核对（防止同药多次给药仅核验第一条即放行）+ 来源完整性护栏
         verified_no_claim_set = set(verified_no_med_claim_paragraphs)
-        para_verifier_entries = [
-            e for e in para_med_entries if e.get("from_verifier") and not e.get("failure_entry")
-        ]
         if (
             not para_flagged_med_warning
             and from_llm_pipeline
             and cited_nursing_items
-            and para_verifier_entries
+            and idx not in verified_no_claim_set
         ):
             known_drugs = _collect_known_drug_tokens_from_sources([*cited_order_items, *cited_nursing_items])
-            covered_drugs = [
-                str(e.get("drug_name") or "").strip()
-                for e in para_med_entries
-                if str(e.get("drug_name") or "").strip()
-            ]
-            uncovered = [
-                kd
-                for kd in known_drugs
-                if _segment_mentions_any_drug(text, (kd,))
-                and not any(_drug_matches_group(cd, _normalize_drug_token(kd)) for cd in covered_drugs)
-            ]
-            if uncovered:
+            uncovered_events = _find_uncovered_drug_sentence_events(
+                text,
+                known_drugs=known_drugs,
+                entries=para_med_entries,
+            )
+            if uncovered_events:
+                u_drug, u_times, _u_clause = uncovered_events[0]
+                t_hint = f"（{u_times[0]}）" if u_times else ""
                 msg = (
-                    f"第 {idx + 1} 段提及药物（{uncovered[0]}），但独立语义核验结果未覆盖该药物，"
-                    "请医师对照护理执行记录人工核实。"
+                    f"第 {idx + 1} 段提及药物（{u_drug}）{t_hint}，但用药语义核验未完整覆盖该次给药事件，"
+                    "同药多次给药须逐次核验，请医师对照护理执行记录人工核实。"
                 )
                 order_execution_warnings.append(msg)
-                _append_verify_reason(para, f"独立语义核验未覆盖药物（{uncovered[0]}），请核实护理执行记录")
+                _append_verify_reason(para, f"药物（{u_drug}）{t_hint}缺少逐次核验依据，请核实护理执行记录")
                 para_flagged_med_warning = True
-        elif not para_flagged_med_warning and idx not in verified_no_claim_set:
+
+        para_verifier_entries = [
+            e
+            for e in para_med_entries
+            if e.get("from_verifier") and not e.get("failure_entry") and not e.get("schema_error")
+        ]
+        if (
+            not para_flagged_med_warning
+            and idx not in verified_no_claim_set
+            and not (from_llm_pipeline and cited_nursing_items and para_verifier_entries)
+        ):
             for claim in _iter_medication_claim_spans(
                 text,
                 cited_order_items=cited_order_items,
@@ -4017,6 +4307,8 @@ async def _run_medication_verify_and_quality_checks(
     *,
     paragraphs: Sequence[Mapping[str, Any]],
     parsed_med_evidence: Any,
+    primary_no_med_claims: bool = False,
+    target_paragraph_index: int | None = None,
     effective_ids: Sequence[str],
     bundle: _PreparedContextBundle,
     doctor_supplement: str,
@@ -4027,7 +4319,11 @@ async def _run_medication_verify_and_quality_checks(
     model_info: Mapping[str, Any],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
     """生成与改写共用的单给药事件语义复核 + 5 重确定性后置巡检。"""
-    med_exec_evidence = _normalize_medication_execution_evidence(parsed_med_evidence)
+    med_exec_evidence = _normalize_medication_execution_evidence(
+        parsed_med_evidence,
+        from_verifier=False,
+        num_paragraphs=len(paragraphs),
+    )
     med_exec_evidence, verify_model_info, verified_no_med_claim_paragraphs = (
         await _verify_ambiguous_medication_executions_with_llm(
             paragraphs=paragraphs,
@@ -4040,6 +4336,8 @@ async def _run_medication_verify_and_quality_checks(
             staff_names=outbound_staff,
             llm_caller=llm_caller,
             timeout_seconds=timeout_seconds,
+            primary_no_med_claims=primary_no_med_claims,
+            target_paragraph_index=target_paragraph_index,
         )
     )
     merged_model_info = dict(model_info)
@@ -4159,6 +4457,7 @@ async def generate_daily_note(
     checked_paragraphs, citations, quality_checks, model_info = await _run_medication_verify_and_quality_checks(
         paragraphs=raw_paragraphs,
         parsed_med_evidence=parsed.get("medication_execution_evidence"),
+        primary_no_med_claims=parsed.get("no_medication_execution_claims") is True,
         effective_ids=effective_ids,
         bundle=bundle,
         doctor_supplement=clean_supplement,
@@ -4330,6 +4629,8 @@ async def rewrite_daily_note(
     checked_paragraphs, citations, quality_checks, model_info = await _run_medication_verify_and_quality_checks(
         paragraphs=merged_paragraphs,
         parsed_med_evidence=parsed.get("medication_execution_evidence"),
+        primary_no_med_claims=parsed.get("no_medication_execution_claims") is True,
+        target_paragraph_index=paragraph_index,
         effective_ids=effective_ids,
         bundle=bundle,
         doctor_supplement=clean_supplement,
