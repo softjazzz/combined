@@ -43,7 +43,9 @@ LIMITS.update(inpat_registration=2, discharge_record=4, mr=2, labtest_item_repor
 
 
 def hospital_now() -> datetime:
-    return datetime.now(timezone(timedelta(hours=8))).replace(tzinfo=None, microsecond=0)
+    from ..clinical_demo_ward.clock import effective_hospital_now_naive
+
+    return effective_hospital_now_naive()
 
 
 _OPTIONAL_CDM_SKIP_TABLES = frozenset({"mr", "nursing_record", "surgery_record", "anesthesia_record"})

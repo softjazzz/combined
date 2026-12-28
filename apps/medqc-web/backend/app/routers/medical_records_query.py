@@ -103,6 +103,16 @@ def list_medical_records_api(
     page_size: int = page_size_param(description="每页条数"),
     current_user: Dict[str, Any] = Depends(require_roles(*_MEDICAL_RECORDS_READ_ROLES)),
 ):
+    from ..services.clinical_demo_ward.clock import get_demo_context
+    from ..services.clinical_demo_ward.service import query_demo_workstation_records
+
+    if get_demo_context() is not None:
+        return query_demo_workstation_records(
+            dept=dept,
+            keyword=keyword,
+            page=page,
+            page_size=page_size,
+        )
     try:
         return list_medical_records(
             dept=dept,
@@ -141,6 +151,11 @@ def get_departments_api(
     request: Request,
     current_user: Dict[str, Any] = Depends(require_roles(*_MEDICAL_RECORDS_READ_ROLES)),
 ):
+    from ..services.clinical_demo_ward.clock import get_demo_context
+    from ..services.clinical_demo_ward.service import query_demo_departments
+
+    if get_demo_context() is not None:
+        return query_demo_departments()
     try:
         doctor_scope = get_doctor_case_scope(request)
         if doctor_scope is not None:
@@ -265,6 +280,18 @@ def _query_workstation(
     current_user: Optional[Dict[str, Any]] = None,
     **parameters: Any,
 ):
+    from ..services.clinical_demo_ward.clock import get_demo_context
+    from ..services.clinical_demo_ward.service import query_demo_workstation_records
+
+    if get_demo_context() is not None:
+        return query_demo_workstation_records(
+            dept=parameters.get("dept"),
+            doctor=parameters.get("doctor"),
+            keyword=parameters.get("keyword"),
+            hospital_status=str(parameters.get("hospital_status") or "all"),
+            page=int(parameters.get("page") or 1),
+            page_size=int(parameters.get("page_size") or 50),
+        )
     # CDM 和业务摘要使用同步数据库调用，交由 FastAPI 在线程池执行。
     try:
         case_scope = _effective_case_scope(request, current_user)

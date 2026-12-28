@@ -202,10 +202,13 @@ def _connection(schema: str):
         if material.context() is not None:
             yield conn
             return
-        conn = conn.execution_options(isolation_level="REPEATABLE READ")
-        with conn.begin():
-            conn.exec_driver_sql("SET TRANSACTION READ ONLY")
-            conn.exec_driver_sql("SET LOCAL statement_timeout=10000")
+        if conn.dialect.name == "postgresql":
+            conn = conn.execution_options(isolation_level="REPEATABLE READ")
+            with conn.begin():
+                conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+                conn.exec_driver_sql("SET LOCAL statement_timeout=10000")
+                yield conn
+        else:
             yield conn
 
 

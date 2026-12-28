@@ -567,13 +567,19 @@ def _material_rows(
 
 
 def _default_source_schema() -> str:
+    from ..clinical_demo_ward.clock import is_demo_active
+    if is_demo_active():
+        return "main"
     if clinical_connection.configured():
         return "cdm"
     return "cdm" if str(DB_SCHEMA_MODE or "").strip().lower() == "split" else "public"
 
 
 def _source_engine(schema: str):
-    """临床资料和PDF验证副本分流，持久化Bundle始终使用业务engine。"""
+    """临床资料和PDF验证副本分流，持久化Bundle始终使用业务engine；演示模式强制走时点切片只读引擎。"""
+    from ..clinical_demo_ward.clock import is_demo_active
+    if is_demo_active():
+        return clinical_connection.get_engine()
     if clinical_connection.configured():
         from ..validation_material_source import MATERIAL_SCHEMA
         if schema == "cdm":

@@ -1,4 +1,5 @@
 // @ts-nocheck
+import { getClinicalDemoWardHeadersForRequest } from '@/utils/clinical-demo-ward'
 import { clinicalSourceForRequest, isMdtRequest } from '@/utils/clinical-source'
 import axios, { AxiosInstance, AxiosRequestConfig, AxiosResponse } from 'axios'
 import { message } from 'ant-design-vue'
@@ -199,15 +200,21 @@ class TokenManager {
 // 请求拦截器
 apiClient.interceptors.request.use(
   (config: AxiosRequestConfig) => {
-    const source = clinicalSourceForRequest(
-      config.url,
-      config.method,
-      config.params as Record<string, unknown> | undefined,
-      config.data,
-    )
-    if (source) {
+    const demoHeaders = getClinicalDemoWardHeadersForRequest(config.url, config.method)
+    if (demoHeaders) {
       config.headers = config.headers || {}
-      config.headers['X-Clinical-Source'] = source
+      Object.assign(config.headers, demoHeaders)
+    } else {
+      const source = clinicalSourceForRequest(
+        config.url,
+        config.method,
+        config.params as Record<string, unknown> | undefined,
+        config.data,
+      )
+      if (source) {
+        config.headers = config.headers || {}
+        config.headers['X-Clinical-Source'] = source
+      }
     }
     const token = TokenManager.getToken()
     if (token && !TokenManager.isTokenExpired(token)) {

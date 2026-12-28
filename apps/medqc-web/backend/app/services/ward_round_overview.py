@@ -39,7 +39,9 @@ _INACTIVE_STATUSES = frozenset(
 
 
 def _hospital_now() -> datetime:
-    return datetime.now(_SHANGHAI_TZ).replace(tzinfo=None, microsecond=0)
+    from .clinical_demo_ward.clock import effective_hospital_now_naive
+
+    return effective_hospital_now_naive()
 
 
 def _as_naive_hospital_dt(dt: datetime | None) -> datetime:

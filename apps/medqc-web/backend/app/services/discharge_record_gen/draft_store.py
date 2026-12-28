@@ -42,6 +42,8 @@ class DraftRevisionConflictError(RuntimeError):
         updated_at: str | None = None,
         material_version: str = "",
         server_values: Mapping[str, str] | None = None,
+        message: str | None = None,
+        code: str | None = None,
     ):
         self.expected_revision = expected_revision
         self.current_revision = current_revision
@@ -49,15 +51,20 @@ class DraftRevisionConflictError(RuntimeError):
         self.updated_at = updated_at
         self.material_version = material_version
         self.server_values = {str(k): str(v or "") for k, v in (server_values or {}).items()}
+        self.code = code
         summary = f"（涉及栏目：{'、'.join(self.changed_fields)}）" if self.changed_fields else ""
         self.message = (
-            f"草稿版本冲突：本地预期版本 {expected_revision}，服务端最新版本为 {current_revision}{summary}，"
-            "已保留当前手稿，请刷新对照后再保存"
+            message
+            if message is not None
+            else (
+                f"草稿版本冲突：本地预期版本 {expected_revision}，服务端最新版本为 {current_revision}{summary}，"
+                "已保留当前手稿，请刷新对照后再保存"
+            )
         )
         super().__init__(self.message)
 
     def to_detail(self) -> dict[str, Any]:
-        return {
+        detail = {
             "message": self.message,
             "expected_revision": self.expected_revision,
             "current_revision": self.current_revision,
@@ -67,10 +74,89 @@ class DraftRevisionConflictError(RuntimeError):
             "material_version": self.material_version,
             "server_values": self.server_values,
         }
+        if self.code:
+            detail["code"] = self.code
+        return detail
 
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).replace(tzinfo=None).isoformat(timespec="seconds") + "Z"
+    from ..clinical_demo_ward.clock import get_demo_utc_now
+
+    return get_demo_utc_now().replace(tzinfo=None).isoformat(timespec="seconds") + "Z"
+
+
+def _parse_utc_iso(value: Any) -> datetime | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _has_future_demo_version(existing: Mapping[str, Any] | None) -> bool:
+    if existing is None:
+        return False
+    from ..clinical_demo_ward.clock import get_demo_utc_now, is_demo_active
+
+    if not is_demo_active():
+        return False
+    cutoff = get_demo_utc_now()
+    upd = _parse_utc_iso(existing.get("updated_at"))
+    return upd is not None and upd > cutoff
+
+
+def _apply_demo_clock_visibility(
+    actor: str,
+    tri_str: str,
+    existing: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """演示模式下时钟回拨时隐藏未来草稿；若历史快照中存在 <= demo_now 的旧版则还原该时点视图。"""
+    if existing is None:
+        return _empty_session(actor, tri_str)
+    from ..clinical_demo_ward.clock import get_demo_utc_now, is_demo_active
+
+    if not is_demo_active():
+        return deepcopy(existing)
+
+    cutoff = get_demo_utc_now()
+    upd = _parse_utc_iso(existing.get("updated_at"))
+    if upd is None or upd <= cutoff:
+        return deepcopy(existing)
+
+    history = existing.get("history") or []
+    visible_history: list[dict[str, Any]] = []
+    for snap in history:
+        snap_dt = _parse_utc_iso(snap.get("saved_at"))
+        if snap_dt is not None and snap_dt <= cutoff:
+            visible_history.append(snap)
+    if not visible_history:
+        return _empty_session(actor, tri_str)
+
+    latest = visible_history[-1]
+    prior_history = visible_history[:-1]
+    return {
+        "exists": True,
+        "actor_id": actor,
+        "tri_key": tri_str,
+        "draft_revision": int(latest.get("draft_revision") or 0),
+        "material_version": str(latest.get("material_version") or ""),
+        "values": deepcopy(latest.get("values", {})),
+        "confirmed_supplements": deepcopy(latest.get("confirmed_supplements", [])),
+        "manual_ranges": deepcopy(latest.get("manual_ranges", {})),
+        "medication_decision": str(latest.get("medication_decision") or "pending"),
+        "none_reason": str(latest.get("none_reason") or ""),
+        "history": deepcopy(prior_history),
+        "history_count": len(prior_history),
+        "updated_at": latest.get("saved_at"),
+        "last_changed_fields": [],
+        "last_action": str(latest.get("action") or "save"),
+    }
 
 
 def _validate_scope(actor_id: str, tri_key: Any) -> tuple[str, str]:
@@ -86,7 +172,13 @@ def _validate_scope(actor_id: str, tri_key: Any) -> tuple[str, str]:
         parts = [p.strip() for p in raw.split("|")]
     if len(parts) != 3 or any(not p for p in parts):
         raise DraftAccessError("缺少完整病例三键，拒绝访问草稿会话")
-    return actor, "|".join(parts)
+    tri_str = "|".join(parts)
+    from ..clinical_demo_ward.clock import get_demo_state_source_id
+
+    demo_scope = get_demo_state_source_id()
+    if demo_scope:
+        tri_str = f"{demo_scope}::{tri_str}"
+    return actor, tri_str
 
 
 def _normalize_manual_ranges(manual_ranges: Any) -> dict[str, list[dict[str, Any]]]:
@@ -217,6 +309,30 @@ class DraftSessionStore:
         loaded = json.loads(row[1])
         loaded["draft_revision"] = int(row[0])
         return loaded
+
+    def _build_demo_clock_conflict(
+        self,
+        *,
+        actor: str,
+        tri_str: str,
+        expected_revision: int,
+        existing: dict[str, Any] | None,
+    ) -> DraftRevisionConflictError:
+        """演示时钟回拨冲突：禁止覆盖未来版本，同时仅暴露当前时点可见数据，绝不回传未来正文或版本信息。"""
+        visible = _apply_demo_clock_visibility(actor, tri_str, existing)
+        return DraftRevisionConflictError(
+            expected_revision=expected_revision,
+            current_revision=int(visible.get("draft_revision") or 0),
+            changed_fields=[],
+            updated_at=visible.get("updated_at"),
+            material_version=str(visible.get("material_version") or ""),
+            server_values=dict(visible.get("values") or {}),
+            message=(
+                "当前演示时钟早于该草稿的后续保存时点，已阻止覆盖后续版本且不展示未来内容；"
+                "请推进演示时钟或重置演示病区后再操作"
+            ),
+            code="demo_clock_future_version_conflict",
+        )
 
     def _build_conflict(
         self,
@@ -375,13 +491,9 @@ class DraftSessionStore:
                     existing = self._read_sqlite(conn, (actor, tri_str))
                 finally:
                     conn.close()
-                if existing is None:
-                    return _empty_session(actor, tri_str)
-                return deepcopy(existing)
+                return _apply_demo_clock_visibility(actor, tri_str, existing)
             existing = self._sessions.get((actor, tri_str))
-            if existing is None:
-                return _empty_session(actor, tri_str)
-            return deepcopy(existing)
+            return _apply_demo_clock_visibility(actor, tri_str, existing)
 
     def save_session(
         self,
@@ -415,6 +527,14 @@ class DraftSessionStore:
                 try:
                     conn.execute("BEGIN IMMEDIATE")
                     existing = self._read_sqlite(conn, (actor, tri_str))
+                    if _has_future_demo_version(existing):
+                        conn.execute("ROLLBACK")
+                        raise self._build_demo_clock_conflict(
+                            actor=actor,
+                            tri_str=tri_str,
+                            expected_revision=exp_rev,
+                            existing=existing,
+                        )
                     current_rev = int(existing["draft_revision"]) if existing else 0
                     if exp_rev != current_rev:
                         conn.execute("ROLLBACK")
@@ -463,6 +583,13 @@ class DraftSessionStore:
                     conn.close()
 
             existing = self._sessions.get((actor, tri_str))
+            if _has_future_demo_version(existing):
+                raise self._build_demo_clock_conflict(
+                    actor=actor,
+                    tri_str=tri_str,
+                    expected_revision=exp_rev,
+                    existing=existing,
+                )
             current_rev = int(existing["draft_revision"]) if existing else 0
             if exp_rev != current_rev:
                 raise self._build_conflict(
@@ -503,6 +630,14 @@ class DraftSessionStore:
                 try:
                     conn.execute("BEGIN IMMEDIATE")
                     existing = self._read_sqlite(conn, (actor, tri_str))
+                    if _has_future_demo_version(existing):
+                        conn.execute("ROLLBACK")
+                        raise self._build_demo_clock_conflict(
+                            actor=actor,
+                            tri_str=tri_str,
+                            expected_revision=exp_rev,
+                            existing=existing,
+                        )
                     current_rev = int(existing["draft_revision"]) if existing else 0
                     if exp_rev != current_rev:
                         conn.execute("ROLLBACK")
@@ -540,6 +675,13 @@ class DraftSessionStore:
                     conn.close()
 
             existing = self._sessions.get((actor, tri_str))
+            if _has_future_demo_version(existing):
+                raise self._build_demo_clock_conflict(
+                    actor=actor,
+                    tri_str=tri_str,
+                    expected_revision=exp_rev,
+                    existing=existing,
+                )
             current_rev = int(existing["draft_revision"]) if existing else 0
             if exp_rev != current_rev:
                 raise self._build_conflict(expected_revision=exp_rev, existing=existing)
@@ -587,6 +729,14 @@ class DraftSessionStore:
                 try:
                     conn.execute("BEGIN IMMEDIATE")
                     existing = self._read_sqlite(conn, (actor, tri_str))
+                    if _has_future_demo_version(existing):
+                        conn.execute("ROLLBACK")
+                        raise self._build_demo_clock_conflict(
+                            actor=actor,
+                            tri_str=tri_str,
+                            expected_revision=exp_rev,
+                            existing=existing,
+                        )
                     current_rev = int(existing["draft_revision"]) if existing else 0
                     if existing is None or current_rev <= 0:
                         if exp_rev != 0:
@@ -650,6 +800,13 @@ class DraftSessionStore:
                     conn.close()
 
             existing = self._sessions.get((actor, tri_str))
+            if _has_future_demo_version(existing):
+                raise self._build_demo_clock_conflict(
+                    actor=actor,
+                    tri_str=tri_str,
+                    expected_revision=exp_rev,
+                    existing=existing,
+                )
             current_rev = int(existing["draft_revision"]) if existing else 0
             if existing is None or current_rev <= 0:
                 if exp_rev != 0:
@@ -668,6 +825,35 @@ class DraftSessionStore:
             existing["last_reviewed_check_id"] = str(check_id or "")
             existing["last_reviewed_at"] = now
             return {"confirmed": True, "draft_revision": current_rev, "reviewed_at": now}
+
+    def clear_scoped(self, actor_id: str, *, source_scope: str) -> int:
+        clean_actor = str(actor_id or "").strip()
+        clean_scope = str(source_scope or "").strip().lower()
+        if not clean_actor or not clean_scope.startswith("demo:"):
+            raise ValueError("cannot_clear_non_demo_discharge_scope")
+        prefix = f"{clean_scope}::"
+        removed = 0
+        with self._lock:
+            to_del = [
+                k for k in self._sessions.keys()
+                if k[0] == clean_actor and k[1].startswith(prefix)
+            ]
+            for k in to_del:
+                self._sessions.pop(k, None)
+                removed += 1
+            if self._db_path is not None and self._db_path.exists():
+                conn = self._connect()
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    cur = conn.execute(
+                        "DELETE FROM discharge_draft_sessions WHERE actor_id = ? AND substr(tri_key, 1, ?) = ?",
+                        (clean_actor, len(prefix), prefix),
+                    )
+                    removed = max(removed, int(cur.rowcount or 0))
+                    conn.execute("COMMIT")
+                finally:
+                    conn.close()
+        return removed
 
     def clear(self) -> None:
         with self._lock:
@@ -754,6 +940,10 @@ def confirm_review_snapshot(
         expected_values=expected_values,
         check_id=check_id,
     )
+
+
+def clear_scoped_sessions(actor_id: str, *, source_scope: str) -> int:
+    return _DEFAULT_STORE.clear_scoped(actor_id, source_scope=source_scope)
 
 
 def clear_sessions() -> None:

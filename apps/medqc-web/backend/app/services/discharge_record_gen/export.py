@@ -17,7 +17,9 @@ from .draft import NOTICE, TITLES
 
 
 def export_review(meta, values):
-    completed = datetime.now(HOSPITAL_TIMEZONE).strftime("%Y-%m-%d %H:%M")
+    from ..clinical_demo_ward.clock import effective_hospital_now_aware
+
+    completed = effective_hospital_now_aware().strftime("%Y-%m-%d %H:%M")
     lines = [
         "出院记录" if meta["mode"] == "replay" else "拟出院记录（草稿）", NOTICE,
         f"科室：{meta['department'] or '未提供'}",

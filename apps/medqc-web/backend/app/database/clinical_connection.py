@@ -51,9 +51,12 @@ class ClinicalSourceConfigurationError(RuntimeError):
 
 
 def configured() -> bool:
+    from ..services.clinical_demo_ward.clock import DEMO_SOURCE_IDS
     from ..services.clinical_source_policy import fixed_cdm
     source = current_selection()
     if source is not None:
+        if source["id"] in DEMO_SOURCE_IDS:
+            return False
         return source["id"] == "independent_cdm"
     if fixed_cdm():
         return True
@@ -93,8 +96,12 @@ def _engine(value: str, passfile: str) -> Engine:
 
 
 def get_engine() -> Engine | None:
+    from ..services.clinical_demo_ward.clock import DEMO_SOURCE_IDS
     source = current_selection()
     if source is not None:
+        if source["id"] in DEMO_SOURCE_IDS:
+            from ..services.clinical_demo_ward.service import get_demo_clinical_engine
+            return get_demo_clinical_engine(source)
         if source["id"] == "legacy_pg":
             return None
         passfile = os.getenv("CDM_PGPASSFILE", "").strip()
@@ -118,6 +125,22 @@ def build_source_binding(host: str, port: int | None, database: str, username: s
     """生成 cdm-read-v1 摘要，保留历史快照约定的字段顺序与 JSON 序列化。"""
     identity = [host, port or 5432, database, username, "cdm"]
     return "cdm-read-v1:" + hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()
+
+
+def build_demo_source_binding(
+    source_id: str,
+    ward_id: str,
+    demo_clock: str,
+    pack_fingerprint: str,
+) -> str:
+    """统一临床演示病区来源绑定入口（不可逆摘要，与 cdm-read-v1 同源治理）。"""
+    identity = [
+        str(source_id or "").strip().lower(),
+        str(ward_id or "").strip().lower(),
+        str(demo_clock or "").strip(),
+        str(pack_fingerprint or "").strip().lower(),
+    ]
+    return "demo-ward-v1:" + hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
 def source_binding() -> str:

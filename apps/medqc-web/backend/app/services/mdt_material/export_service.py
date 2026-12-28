@@ -22,6 +22,12 @@ from .snapshot import parse_time
 from .validation import resolve_structured_evidence
 
 
+def _effective_export_time() -> datetime:
+    from ..clinical_demo_ward.clock import effective_hospital_now_aware
+
+    return effective_hospital_now_aware()
+
+
 def _norm_field(value) -> str:
     return " ".join(str(value or "").split()).strip()
 
@@ -130,7 +136,7 @@ def _prepare(service, row):
         declaration=review_declaration(row, accounts),
         exporter=role if external else actor,
         department=dept,
-        exported_at=datetime.now(ZoneInfo("Asia/Shanghai")),
+        exported_at=_effective_export_time(),
         patient_ids=identities(ctx.privacy) if external else (),
         staff_names=staff,
         source_outdated=source_outdated(

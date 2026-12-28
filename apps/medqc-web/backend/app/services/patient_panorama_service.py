@@ -1207,7 +1207,9 @@ async def generate_panorama_summary(
                 "ai_summary": None,
             }
 
-        generated_at = datetime.now(_SHANGHAI_TZ).isoformat(timespec="seconds")
+        from .clinical_demo_ward.clock import effective_hospital_now_aware
+
+        generated_at = effective_hospital_now_aware().isoformat(timespec="seconds")
         return {
             "schema_version": PANORAMA_SCHEMA_VERSION,
             "content_hash": content_hash,

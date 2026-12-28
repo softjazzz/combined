@@ -109,10 +109,11 @@ def read_case(
             registration = load_registration(**case, for_model=for_model or for_export)
             payload = load_current_documents(**case, require_case_keys=True)
             try:
+                from ..clinical_demo_ward.clock import get_demo_utc_now
                 snap = build_snapshot(
                     payload["documents"],
                     registration,
-                    now=datetime.now(timezone.utc),
+                    now=get_demo_utc_now(),
                     mode=mode,
                     anchor_type=anchor_type,
                     anchor_record_id=anchor_record_id,

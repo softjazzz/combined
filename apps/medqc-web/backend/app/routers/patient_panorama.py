@@ -185,6 +185,24 @@ def _resolve_authorized_tri_key(
         pid = str(own_identity.get("patient_id") or "").strip()
         vid = str(own_identity.get("visit_id") or "").strip()
 
+    demo_ctx = getattr(request.state, "demo_ward_context", None)
+    if demo_ctx is not None:
+        if not (iid and pid):
+            matched = [
+                tri
+                for tri in demo_ctx.allowed_cases
+                if tri[2] == vid and (not iid or tri[0] == iid) and (not pid or tri[1] == pid)
+            ]
+            if len(matched) == 1:
+                iid, pid, vid = matched[0]
+            elif len(matched) > 1:
+                raise HTTPException(status_code=409, detail="演示病区存在多例同就诊号，请提供完整三坐标")
+            else:
+                raise HTTPException(status_code=403, detail="病例不在当前临床演示病区授权范围内")
+        elif (iid, pid, vid) not in demo_ctx.allowed_cases:
+            raise HTTPException(status_code=403, detail="病例不在当前临床演示病区授权范围内")
+        return iid, pid, vid, roles
+
     resolved_inst_scope = inspect_institute_scope(current_user)
     is_global = resolved_inst_scope.kind == "global"
     inst_scope: Optional[str] = None
@@ -512,6 +530,10 @@ def _load_authorized_qc_result(
     visit_id: str,
 ) -> dict[str, Any] | None:
     """只读读取当前病例最新客户安全质控结果（严格复用东华回执证明校验，无权或缺失返回 None）。"""
+    from ..services.clinical_demo_ward.clock import is_demo_active
+
+    if is_demo_active():
+        return None
     from ..services.custom_qc_workspace_service import CustomQCWorkspaceService
     from ..services.saved_result_access import result_view_needs_donghua_proof
 
@@ -738,6 +760,20 @@ def _resolve_authorized_inpatient_batch(
     if not (roles & _PANORAMA_READ_ROLES):
         raise HTTPException(status_code=403, detail="当前角色无权查看在院患者临床信号")
 
+    demo_ctx = getattr(request.state, "demo_ward_context", None)
+    if demo_ctx is not None:
+        authorized: list[tuple[str, str, str]] = []
+        for item in cases:
+            tri = (
+                str(item.institute_id or "").strip(),
+                str(item.patient_id or "").strip(),
+                str(item.visit_id or "").strip(),
+            )
+            if tri not in demo_ctx.allowed_cases:
+                raise HTTPException(status_code=403, detail="病例不在当前临床演示病区授权范围内")
+            authorized.append(tri)
+        return authorized, "临床演示病区 · 演示数据"
+
     resolved_inst_scope = inspect_institute_scope(current_user)
     is_global = resolved_inst_scope.kind == "global"
     inst_scope: Optional[str] = None
@@ -825,9 +861,9 @@ async def batch_inpatient_signals(
         cases=authorized,
         lookback_hours=payload.lookback_hours,
     )
-    from datetime import datetime, timezone, timedelta
+    from ..services.clinical_demo_ward.clock import effective_hospital_now_naive
 
-    now_str = datetime.now(timezone(timedelta(hours=8))).replace(tzinfo=None, microsecond=0).isoformat(timespec="seconds")
+    now_str = effective_hospital_now_naive().isoformat(timespec="seconds")
     return success_response(
         data={
             "scope_title": scope_title,

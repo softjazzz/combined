@@ -51,6 +51,9 @@ def _result(request, response, data):
 
 
 def _source(request):
+    demo_ctx = getattr(request.state, "demo_ward_context", None)
+    if demo_ctx is not None:
+        return demo_ctx.state_source_id
     return request.state.clinical_source["id"]
 
 
@@ -106,7 +109,11 @@ def prepare_mdt(
 ):
     case = dict(institute_id=institute_id, patient_id=patient_id, visit_id=visit_id)
     roles = authorize(request, current_user, case)
-    if generation_enabled() and history_only(get_case_access_scope(request)):
+    if (
+        generation_enabled()
+        and getattr(request.state, "demo_ward_context", None) is None
+        and history_only(get_case_access_scope(request))
+    ):
         return _result(
             request,
             response,
@@ -165,6 +172,15 @@ def submit(
             raise HTTPException(409, "mdt_source_changed")
         data = body.model_dump(mode="json")
         data["cutoff_time"] = ctx.snapshot.cutoff_time.isoformat()
+        demo_ctx = getattr(request.state, "demo_ward_context", None)
+        if demo_ctx is not None:
+            data["_demo_context"] = {
+                "mode": demo_ctx.mode,
+                "source_id": demo_ctx.source_id,
+                "ward_id": demo_ctx.ward_id,
+                "demo_clock": demo_ctx.demo_now.isoformat(timespec="seconds"),
+                "pack_fingerprint": demo_ctx.pack_fingerprint,
+            }
         reauthorize(owner["actor_id"], case)
         ref = repository().submit_material(**owner, request=data)
         mdt_runner.ensure_started(request.app)

@@ -224,6 +224,7 @@ def resolve_case_access_scope(
     session_factory=None,
     clinical_author_only: bool = False,
     ignore_qc_staff_management: bool = False,
+    ignore_dept_qc_readonly: bool = False,
 ) -> DepartmentCaseScope | DoctorCaseScope | None:
     """按持久账号解析受限病历范围：管理角色返回 None，科室角色返回 DepartmentCaseScope，纯医生返回 DoctorCaseScope。"""
 
@@ -237,6 +238,9 @@ def resolve_case_access_scope(
             if clinical_author_only:
                 # 取持久账号的临床职责交集，兼任管理员或科室质控员不扩大取材范围。
                 roles &= AUTHOR_ROLES
+            if ignore_dept_qc_readonly:
+                # 仅允许 dept_director 保留科室写范围；dept_qc + doctor 兼任写操作强制收窄到医生个人范围。
+                roles.discard("dept_qc")
             mgmt_roles = (
                 _FULL_SAVED_RESULT_MANAGEMENT_ROLES
                 if ignore_qc_staff_management
@@ -341,6 +345,21 @@ def resolve_saved_result_doctor_scope(
         session_factory=session_factory,
         ignore_qc_staff_management=True,
     )
+
+
+def resolve_strict_doctor_case_scope(
+    actor_id: str,
+    *,
+    session_factory=None,
+) -> DoctorCaseScope | None:
+    """面向 dept_qc + doctor / qc_staff + dept_qc + doctor 兼任写操作，强制收窄至 DoctorCaseScope。"""
+    scope = resolve_case_access_scope(
+        actor_id,
+        session_factory=session_factory,
+        ignore_qc_staff_management=True,
+        ignore_dept_qc_readonly=True,
+    )
+    return scope if isinstance(scope, DoctorCaseScope) else None
 
 
 def resolve_saved_result_department_scope(
@@ -517,9 +536,19 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
     }
     path = request.url.path.rstrip("/")
     if is_material_request(request):
-        from ..core.demo_policy import is_demo_business_full_access
-        from .mdt_material.access import resolve_demo_mdt_scope
+        from ..core.demo_policy import can_use_clinical_demo_ward, is_demo_business_full_access
+        from .mdt_material.access import DemoMdtCaseScope, resolve_demo_mdt_scope
 
+        demo_ctx = getattr(request.state, "demo_ward_context", None)
+        if demo_ctx is not None:
+            if not can_use_clinical_demo_ward(user):
+                raise HTTPException(403, "当前账号无权在演示病区准备 MDT 材料")
+            request.state.case_access_scope = DemoMdtCaseScope(
+                actor=dict(user),
+                institute_id=None,
+                department="",
+            )
+            return
         if not user_roles & AUTHOR_ROLES:
             if is_demo_business_full_access(user):
                 demo_scope = await run_in_threadpool(resolve_demo_mdt_scope, user)
@@ -536,6 +565,8 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
         request.state.case_access_scope = scope
         return  # 路由在取材前核验完整三键
     if not (user_roles & _SCOPED_ACCESS_ROLES):
+        return
+    if request.method == "GET" and path == "/api/v1/clinical-demo-ward/status":
         return
     is_dept_readonly = bool(user_roles & DEPARTMENT_READONLY_ROLES)
     is_latest_result_read = (
@@ -581,8 +612,24 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
         path == "/api/v1/patient-panorama/inpatient-signals"
         and request.method == "POST"
     )
+    is_ward_assistant_request = (
+        path == "/api/v1/ward-assistant"
+        or path.startswith("/api/v1/ward-assistant/")
+    )
+    is_ward_assistant_write = is_ward_assistant_request and (
+        request.method in {"PUT", "PATCH", "DELETE"}
+        or (
+            request.method == "POST"
+            and path in {
+                "/api/v1/ward-assistant/watermark/mark-viewed",
+                "/api/v1/ward-assistant/todos",
+                "/api/v1/ward-assistant/daily-note/generate",
+                "/api/v1/ward-assistant/daily-note/rewrite",
+            }
+        )
+    )
     if user_roles & _MANAGEMENT_ROLES:
-        # qc_staff 单独无权读取完整结果；qc_staff + dept_qc/dept_director 访问 latest-result / remediation-copy / patient-panorama 仍须按本科室核验。
+        # qc_staff 单独无权读取完整结果；qc_staff + dept_qc/dept_director 访问 latest-result / remediation-copy / patient-panorama / ward-assistant 仍须按本科室核验。
         if (
             is_latest_result_read
             or (
@@ -593,14 +640,36 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
                     or is_patient_panorama_summary_read
                     or is_patient_panorama_batch_signals
                     or is_discharge_request
+                    or is_ward_assistant_request
                 )
             )
         ) and not (
             user_roles & _FULL_SAVED_RESULT_MANAGEMENT_ROLES
         ):
-            scope = await run_in_threadpool(
-                resolve_saved_result_department_scope, str(user.get("id") or "")
-            )
+            if (
+                is_ward_assistant_write
+                and "dept_director" not in user_roles
+                and "doctor" not in user_roles
+            ):
+                raise HTTPException(
+                    403,
+                    "科室质控员仅可只读查看本科室信息，无权执行管床助手个人写入操作",
+                )
+            if (
+                is_ward_assistant_write
+                and "dept_director" not in user_roles
+                and "doctor" in user_roles
+            ):
+                # qc_staff + dept_qc + doctor 兼任写操作不得借 dept_qc 放大到本科室，必须收窄至本人名下 DoctorCaseScope
+                scope = await run_in_threadpool(
+                    resolve_strict_doctor_case_scope, str(user.get("id") or "")
+                )
+                if scope is None:
+                    raise HTTPException(403, "未取得医生个人病历范围")
+            else:
+                scope = await run_in_threadpool(
+                    resolve_saved_result_department_scope, str(user.get("id") or "")
+                )
             request.state.doctor_case_scope = scope
             request.state.case_access_scope = scope
             if scope is not None and (is_latest_result_read or is_patient_panorama_skeleton_read):
@@ -622,9 +691,10 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
                 or is_patient_panorama_summary_read
                 or is_patient_panorama_batch_signals
                 or is_discharge_request
+                or is_ward_assistant_request
             )
         ):
-            # qc_staff + doctor 兼任访问临床全景/在院信号/出院记录时，仍须按医生个人病历范围核验，不得借 qc_staff 越权。
+            # qc_staff + doctor 兼任访问临床全景/在院信号/出院记录/管床助手时，仍须按医生个人病历范围核验，不得借 qc_staff 越权。
             scope = await run_in_threadpool(
                 resolve_saved_result_doctor_scope, str(user.get("id") or "")
             )
@@ -674,6 +744,17 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
     doctor_batch_job_id = (
         None if is_dept_readonly else _match_doctor_batch_job_read_id(path, request.method)
     )
+    if (
+        is_ward_assistant_write
+        and is_dept_readonly
+        and "dept_director" not in user_roles
+        and "doctor" not in user_roles
+    ):
+        raise HTTPException(
+            403,
+            "科室质控员仅可只读查看本科室信息，无权执行管床助手个人写入操作",
+        )
+
     is_eligible_path = (
         (path in query_paths and request.method == "GET")
         or (path == "/api/medical-records/workstation/qc-summary" and request.method == "POST")
@@ -687,12 +768,29 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
         or is_patient_panorama_summary_read
         or is_patient_panorama_batch_signals
         or is_discharge_request
+        or is_ward_assistant_request
         or doctor_batch_job_id is not None
     )
     if not is_eligible_path:
         if is_dept_readonly:
             raise HTTPException(403, "科室质控员/科室主任仅可只读查看本科室病历与质控结果")
         raise HTTPException(403, "当前入口未开放医生个人病历范围，请从病历池或本人待办进入")
+
+    if (
+        is_ward_assistant_write
+        and is_dept_readonly
+        and "dept_director" not in user_roles
+        and "doctor" in user_roles
+    ):
+        # dept_qc + doctor 兼任写操作强制收窄至 DoctorCaseScope，禁止写本科室他人名下病例
+        scope = await run_in_threadpool(
+            resolve_strict_doctor_case_scope, str(user.get("id") or "")
+        )
+        if scope is None:
+            raise HTTPException(403, "未取得医生个人病历范围")
+        request.state.doctor_case_scope = scope
+        request.state.case_access_scope = scope
+        return
 
     resolver = resolve_department_case_scope if is_dept_readonly else resolve_doctor_case_scope
     scope = await run_in_threadpool(resolver, str(user.get("id") or ""))
@@ -706,8 +804,9 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
         or is_patient_panorama_summary_read
         or is_patient_panorama_batch_signals
         or is_discharge_request
+        or is_ward_assistant_request
     ):
-        # 逐病历三坐标位于 JSON 请求体中，由路由解析后在任何结果或材料读取前立即调用 scope.require_case 校验。
+        # 逐病历三坐标或批量 SQL 范围由路由层在任何数据读写前立即校验。
         return
 
     if doctor_batch_job_id is not None and isinstance(scope, DoctorCaseScope):

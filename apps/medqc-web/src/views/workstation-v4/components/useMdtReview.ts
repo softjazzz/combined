@@ -14,6 +14,7 @@ import {
   type MdtEvidence,
   type PanoramaCaseRef,
 } from '@/services/mdt-material-service'
+import { getClinicalDemoSourceFingerprint } from '@/utils/clinical-demo-ward'
 import { clinicalSourceForRequest, MDT_PATH, onClinicalSourceChange } from '@/utils/clinical-source'
 import { buildCaseRecordKey } from '../utils/caseRecordKey'
 
@@ -145,9 +146,14 @@ export function useMdtReview(props: Input) {
     close()
   }
 
+  function currentSourceKey(): string | undefined {
+    const demoFp = getClinicalDemoSourceFingerprint()
+    return demoFp || clinicalSourceForRequest(MDT_PATH)
+  }
+
   function current(ticket = generation) {
     if (ticket !== generation) return false
-    if (source === clinicalSourceForRequest(MDT_PATH)) return true
+    if (source === currentSourceKey()) return true
     clear('临床来源已变更，请重新进入病历。')
     return false
   }
@@ -167,7 +173,7 @@ export function useMdtReview(props: Input) {
   async function load() {
     clear()
     const ticket = generation
-    source = clinicalSourceForRequest(MDT_PATH)
+    source = currentSourceKey()
     loading.value = true
     try {
       const result = await getMdtDraft(props.caseRef, props.materialId)

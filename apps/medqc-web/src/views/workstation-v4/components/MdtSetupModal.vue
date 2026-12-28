@@ -15,6 +15,7 @@ import {
   type PrepareRequest,
 } from '@/services/mdt-material-service'
 import { buildCaseRecordKey } from '../utils/caseRecordKey'
+import { getClinicalDemoSourceFingerprint } from '@/utils/clinical-demo-ward'
 import {
   clinicalSourceForRequest,
   MDT_PREPARE_PATH,
@@ -256,8 +257,13 @@ function invalidateRange() {
   recheck.value = questions.value.some((item) => item.text.trim())
 }
 
+function currentMdtSourceKey(): string | undefined {
+  const demoFp = getClinicalDemoSourceFingerprint()
+  return demoFp || clinicalSourceForRequest(MDT_PREPARE_PATH)
+}
+
 function sourceUnchanged() {
-  if (initialSource === clinicalSourceForRequest(MDT_PREPARE_PATH)) return true
+  if (initialSource === currentMdtSourceKey()) return true
   reset()
   blockedReason.value = '临床来源已变更，请重新进入病历。'
   return false
@@ -401,7 +407,7 @@ watch(
   ([open, key]) => {
     reset()
     if (!open) return
-    initialSource = clinicalSourceForRequest(MDT_PREPARE_PATH)
+    initialSource = currentMdtSourceKey()
     if (key) void initialize()
     else failure.value = '缺少完整的病例标识，请重新打开病例。'
   },

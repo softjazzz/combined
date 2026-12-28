@@ -1,6 +1,7 @@
 // @ts-nocheck
 import { STANDARD_REQUEST_TIMEOUT_MS } from '@/config/requestTimeouts'
 import axios from 'axios'
+import { getClinicalDemoWardHeadersForRequest } from './clinical-demo-ward'
 import { clinicalSourceForRequest } from './clinical-source'
 import { getAccessToken } from '@/utils/auth-token'
 import { attachTraceIdToError, ensureTraceHeaders, extractTraceIdFromResponse } from '@/utils/trace'
@@ -11,14 +12,20 @@ export const http = axios.create({
 })
 
 http.interceptors.request.use((config) => {
-  const source = clinicalSourceForRequest(
-    config.url,
-    config.method,
-    config.params as Record<string, unknown> | undefined,
-  )
-  if (source) {
+  const demoHeaders = getClinicalDemoWardHeadersForRequest(config.url, config.method)
+  if (demoHeaders) {
     config.headers = config.headers || {}
-    config.headers['X-Clinical-Source'] = source
+    Object.assign(config.headers, demoHeaders)
+  } else {
+    const source = clinicalSourceForRequest(
+      config.url,
+      config.method,
+      config.params as Record<string, unknown> | undefined,
+    )
+    if (source) {
+      config.headers = config.headers || {}
+      config.headers['X-Clinical-Source'] = source
+    }
   }
   const token = getAccessToken()
   if (token) {

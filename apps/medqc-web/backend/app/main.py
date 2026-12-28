@@ -376,9 +376,12 @@ def create_app() -> FastAPI:
     app.include_router(clinical_completeness_router.router)
     # 患者全病程 30 秒诊疗全景时间轴
     app.include_router(patient_panorama_router.router)
-    from .routers import mdt_materials
+    from .routers import clinical_demo_ward, mdt_materials, ward_assistant, ward_assistant_daily_note
+    app.include_router(clinical_demo_ward.router)
     app.include_router(mdt_materials.router)
     app.include_router(discharge_records.router)
+    app.include_router(ward_assistant.router)
+    app.include_router(ward_assistant_daily_note.router)
     # 事前自动模拟入组
     app.include_router(pre_grouping_router.router)
     # 医保付费监测

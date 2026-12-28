@@ -271,7 +271,54 @@ async def prepare_task_material_request(request: Request) -> None:
 
 
 def prepare_request(request: Request) -> None:
+    from .clinical_demo_ward import (
+        DEMO_SOURCE_IDS,
+        is_path_allowed_for_demo_source,
+        resolve_demo_request_context,
+    )
     from .mdt_material.access import ROOT as mdt_root, require_open_route
+
+    request.state.demo_ward_context = None
+    path = request.url.path
+    req_header_src = str(request.headers.get("x-clinical-source") or "").strip().lower()
+    req_query_src = str(request.query_params.get("source_id") or "").strip().lower()
+    req_demo_ward = str(request.headers.get("x-demo-ward-id") or "").strip()
+    req_demo_clock = str(request.headers.get("x-demo-clock") or "").strip()
+    if req_header_src and req_query_src and req_header_src != req_query_src:
+        raise HTTPException(422, "clinical_source_selection_conflict")
+    chosen_req_src = req_header_src or req_query_src
+    if chosen_req_src in DEMO_SOURCE_IDS or (not chosen_req_src and (req_demo_ward or req_demo_clock)):
+        # 演示病区控制接口自身交由路由权限校验，其余接口强制先验演示授权与白名单路径（严禁演示数据进入质控/评分/报表）
+        if path == "/api/v1/clinical-demo-ward" or path.startswith("/api/v1/clinical-demo-ward/"):
+            request.state.clinical_source = legacy_snapshot()
+            return
+        if not chosen_req_src:
+            raise HTTPException(422, "clinical_demo_source_required")
+        if not is_path_allowed_for_demo_source(path, request.method):
+            raise HTTPException(
+                403,
+                detail={
+                    "code": "demo_source_forbidden_for_qc_or_reports",
+                    "message": "演示数据源严禁进入正式质控任务、评分、统计或医院报表接口。",
+                },
+            )
+        if path == mdt_root or path.startswith(mdt_root + "/"):
+            require_open_route(request)
+            query = request.query_params
+            if (any(len(query.getlist(key)) != 1 for key in query)
+                    or any(not query.get(key) or query[key] != query[key].strip()
+                           for key in ("institute_id", "patient_id", "visit_id"))
+                    or any(key in query for key in ("job_id", "source_view", "fallback_to_current"))):
+                raise HTTPException(422, "请提供唯一完整的病例三键及取材范围")
+        demo_ctx, demo_selection = resolve_demo_request_context(
+            current_user=getattr(request.state, "current_user", None),
+            requested_source_id=chosen_req_src,
+            requested_ward_id=req_demo_ward or None,
+            requested_clock=req_demo_clock or None,
+        )
+        request.state.demo_ward_context = demo_ctx
+        request.state.clinical_source = demo_selection
+        return
 
     mdt_request = request.url.path == mdt_root or request.url.path.startswith(mdt_root + "/")
     if mdt_request:
@@ -291,6 +338,7 @@ def prepare_request(request: Request) -> None:
         "/api/v1/core-system-reports",
         "/api/v1/custom-qc/workspace",
         "/api/v1/patient-panorama",
+        "/api/v1/ward-assistant",
     )
     paths = (
         "/api/medical-records",
@@ -385,7 +433,7 @@ def prepare_request(request: Request) -> None:
                 settings = configuration()
             except PipelineError as config_exc:
                 if (
-                    path.startswith("/api/v1/patient-panorama")
+                    path.startswith(("/api/v1/patient-panorama", "/api/v1/ward-assistant"))
                     and not (header or query)
                     and config_exc.code == "clinical_source_configuration_unavailable"
                     and os.getenv("ENV", "development").lower() not in {"prod", "production"}
@@ -444,8 +492,11 @@ def _query_flag_enabled(request: Request, name: str) -> bool:
 
 async def bind_request(request: Request):
     from . import case_material_snapshot as materials
+    from .clinical_demo_ward import demo_context
     from .validation_material_source import is_material_copy
-    with clinical.selected(getattr(request.state, "clinical_source", legacy_snapshot())):
+    with demo_context(getattr(request.state, "demo_ward_context", None)), clinical.selected(
+        getattr(request.state, "clinical_source", legacy_snapshot())
+    ):
         frozen = None
         request.state.material_source_fallback = False
         request.state.material_source_fallback_reason = ""
@@ -583,7 +634,11 @@ def source_for_saved_job(request: Request, job_id: str) -> dict:
 
 
 def new_task_source(filters: dict) -> dict:
-    """样本准入、冻结与执行共用同一来源，登记副本与普通病历不能混用。"""
+    """样本准入、冻结与执行共用同一来源，登记副本与普通病历不能混用；严禁演示数据源发起正式质控任务。"""
+    from .clinical_demo_ward import is_demo_source_id
+    active = clinical.current_selection()
+    if active is not None and is_demo_source_id(active.get("id")):
+        raise ValueError("demo_source_cannot_create_qc_task")
     if fixed_cdm():
         local_material = _local_material_filters(filters)
         source = legacy_snapshot() if local_material else (
@@ -661,8 +716,9 @@ def bound_job(function=None, *, pass_job=False):
 
 @contextmanager
 def request_selection(request: Request):
+    from .clinical_demo_ward import demo_context
     source=getattr(request.state,"clinical_source",None)
     if source is None:
         source=ordinary_snapshot() if fixed_cdm() else legacy_snapshot()
-    with clinical.selected(source):
+    with demo_context(getattr(request.state, "demo_ward_context", None)), clinical.selected(source):
         yield

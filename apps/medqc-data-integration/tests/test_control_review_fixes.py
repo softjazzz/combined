@@ -229,7 +229,9 @@ def test_application_merge_validates_both_parents_and_physical_columns(schema):
     root = Path(__file__).resolve().parents[2] / "medqc-web/backend/alembic"
     script = ScriptDirectory(str(root))
     # 应用最新head已前移；062合并点的双父链及下方物理字段负例必须保留。
-    assert script.get_heads() == ["20261215_000068"]
+    assert script.get_heads() == ["20261228_000070"]
+    assert script.get_revision("20261228_000070").down_revision == "20261228_000069"
+    assert script.get_revision("20261228_000069").down_revision == "20261215_000068"
     assert script.get_revision("20261215_000068").down_revision == "20261206_000067"
     assert script.get_revision("20261206_000067").down_revision == "20261206_000066"
     assert script.get_revision("20261206_000066").down_revision == "20261112_000065"

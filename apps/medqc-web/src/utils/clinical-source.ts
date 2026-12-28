@@ -1,4 +1,10 @@
 import type { ClinicalSourceId, ClinicalSourceMode } from '@/api/clinicalSources'
+import {
+  clearClinicalDemoWardContext,
+  getClinicalDemoWardContext,
+  isUrlAllowedForClinicalDemoWard,
+  onClinicalDemoWardChange,
+} from './clinical-demo-ward'
 
 let activeClinicalSourceMode: ClinicalSourceMode = 'fixed_donghua_cdm'
 let activeCompatClinicalSource: ClinicalSourceId = 'legacy_pg'
@@ -17,8 +23,37 @@ function notifySourceChange() {
   sourceListeners.forEach((listener) => listener())
 }
 
+// 演示病区模式/病区/演示时钟变更时，同步通知所有依赖临床数据源的视图清空旧缓存并重新取材。
+onClinicalDemoWardChange(() => {
+  notifySourceChange()
+})
+
 function isClinicalSourceId(value: string | null | undefined): value is ClinicalSourceId {
   return value === 'legacy_pg' || value === 'independent_cdm'
+}
+
+function readUrlClinicalSource(): ClinicalSourceId | null {
+  if (typeof window === 'undefined') return null
+  const raw = new URLSearchParams(window.location.search).get('source_id')
+  return isClinicalSourceId(raw) ? raw : null
+}
+
+/** 同步浏览器 URL 中的 source_id（如前进/后退或路由 query 变更），若有效来源变化则主动通知页面清空缓存。 */
+export function syncPageClinicalSourceFromUrl(explicitSource?: string | null): boolean {
+  if (activeClinicalSourceMode !== 'legacy_compat') return false
+  const candidate = isClinicalSourceId(explicitSource)
+    ? explicitSource
+    : readUrlClinicalSource()
+  if (!candidate || candidate === activeCompatClinicalSource) return false
+  activeCompatClinicalSource = candidate
+  notifySourceChange()
+  return true
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('popstate', () => {
+    syncPageClinicalSourceFromUrl()
+  })
 }
 
 export function isClinicalSourceModeInitialized(): boolean {
@@ -41,6 +76,7 @@ export function resetClinicalSourceMode(): void {
   clinicalSourceModeInitialized = false
   activeClinicalSourceMode = 'fixed_donghua_cdm'
   activeCompatClinicalSource = 'legacy_pg'
+  clearClinicalDemoWardContext()
   notifySourceChange()
 }
 
@@ -91,6 +127,14 @@ export function clinicalSourceForRequest(
   data?: unknown,
 ): string | undefined {
   if (!url || typeof window === 'undefined') return undefined
+  const demoCtx = getClinicalDemoWardContext()
+  if (
+    (demoCtx.mode === 'standard' || demoCtx.mode === 'historical') &&
+    demoCtx.sourceId &&
+    isUrlAllowedForClinicalDemoWard(url, method)
+  ) {
+    return demoCtx.sourceId
+  }
   const isOrdinaryClinicalPath =
     ORDINARY_CLINICAL_API_RE.test(url) || isMdtClinicalRequest(url, method.toUpperCase())
   const isFallbackAwareClinicalPath = FALLBACK_AWARE_CLINICAL_API_RE.test(url)
