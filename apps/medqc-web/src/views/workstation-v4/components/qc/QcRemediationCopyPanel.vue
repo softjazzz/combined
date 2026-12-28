@@ -142,7 +142,10 @@
             <dt>修改位置</dt>
             <dd data-testid="qc-remediation-copy-location">{{ payload.target_location }}</dd>
           </div>
-          <div v-if="payload.guidance" class="qc-rc-summary-row">
+          <div
+            v-if="payload.guidance && !repeatedContentGuidance"
+            class="qc-rc-summary-row"
+          >
             <dt>修改建议</dt>
             <dd data-testid="qc-remediation-copy-guidance">{{ payload.guidance }}</dd>
           </div>
@@ -610,6 +613,7 @@ export interface QcRemediationCopyContext {
 const props = withDefaults(
   defineProps<{
     ruleId?: string
+    visibleGuidance?: string
     status?: string
     recordContext?: QcRemediationCopyContext
     compact?: boolean
@@ -617,6 +621,7 @@ const props = withDefaults(
   }>(),
   {
     ruleId: '',
+    visibleGuidance: '',
     status: '',
     recordContext: undefined,
     compact: false,
@@ -632,6 +637,11 @@ const instanceId = Math.random().toString(36).slice(2, 9)
 const setting = useRemediationCopySetting()
 
 const payload = ref<Luxian0609RemediationCopyPayload | null>(null)
+const repeatedContentGuidance = computed(() =>
+  payload.value?.mode === 'guidance_only' &&
+  payload.value.guidance === props.visibleGuidance &&
+  payload.value.verified_facts.some(fact => fact.key === 'content_review'),
+)
 const loading = ref(false)
 const loadError = ref('')
 const expandedEvidenceIndex = ref<number | null>(null)

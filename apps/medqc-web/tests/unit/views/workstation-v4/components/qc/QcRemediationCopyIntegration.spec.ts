@@ -172,6 +172,57 @@ describe('QcRemediationCopy surface integration', () => {
     expect(wrapper.find('.qc-remediation-sections').exists()).toBe(true)
   })
 
+  it.each([
+    ['LX0609-04-01-04', '术前小结缺少拟施麻醉方式'],
+    ['LX0609-04-01-05', '术前讨论记录未体现参会人员的具体讨论意见'],
+    ['LX0609-08-01-05', '诊疗经过未写明病情演变'],
+    ['LX0609-09-01-02', '抢救记录未写明抢救结果'],
+  ])('shows verified details and only one identical suggestion for %s', async (ruleId, title) => {
+    vi.mocked(getLuxian0609RemediationCopySettings).mockResolvedValue({
+      success: true,
+      data: { enabled: true, source: 'file', revision: 1, updated_at: null, updated_by: null, can_manage: true },
+    })
+    const suggestion = '请对照对应文书，按实际情况补充。'
+    const detail = '本次核查确认缺少相应内容。'
+    vi.mocked(requestLuxian0609RemediationCopy).mockResolvedValue({
+      success: true,
+      data: buildSamplePayload({
+        rule_id: ruleId, rule_group: 'D', mode: 'guidance_only', can_copy: false,
+        copy_template: null, guidance: suggestion,
+        verified_facts: [{ key: 'content_review', label: '核对说明', value: '请逐份核对' }],
+      }),
+    })
+    const wrapper = mount(SingleRecordQcResultPanel, {
+      props: {
+        items: [{
+          rule_id: ruleId, rule_name: '内容不完整', status: 'non_compliant',
+          conclusion: title + '\n核对结果：' + detail, suggestion,
+        }],
+        debugContext: { instituteId: 'LX-HOSP', patientId: 'P-1', visitId: 'V-1', jobId: 'job-99', recordRef: 'rec_99' },
+      },
+    })
+    await flushPromises()
+    expect(wrapper.get('.rule-name').text()).toBe(title)
+    expect(wrapper.get('[data-testid="single-record-result-conclusion"]').text()).toBe(detail)
+    await wrapper.get('[data-testid="single-record-result-toggle"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="qc-remediation-copy-panel"]').text()).toContain('请逐份核对')
+    expect(wrapper.text().split(suggestion)).toHaveLength(2)
+    expect(wrapper.find('[data-testid="qc-remediation-copy-btn"]').exists()).toBe(false)
+  })
+
+  it.each([
+    ['LX0609-04-01-05', '历史结论未提供逐项说明。'],
+    ['LX0609-04-01-05', '未拆分的标题\n核对结果：'],
+    ['LX0609-08-01-02', '其他规则\n核对结果：保留整句。'],
+  ])('preserves original wording outside the new format for %s', (ruleId, conclusion) => {
+    const wrapper = mount(SingleRecordQcResultPanel, {
+      props: { items: [{ rule_id: ruleId, rule_name: '原始规则', status: 'non_compliant', conclusion }] },
+    })
+    expect(wrapper.get('.rule-name').text()).toBe('原始规则')
+    expect(wrapper.get('[data-testid="single-record-result-conclusion"]').text()).toBe(conclusion)
+  })
+
   it('QcRuntimeSettingsPanel renders remediation-copy switch card alongside RabbitMQ without breaking RabbitMQ controls', async () => {
     vi.mocked(getQcRuntimeSettings).mockResolvedValue({
       rabbitmq_enabled: false,
