@@ -130,7 +130,9 @@ class RosterSignalResult:
 
 
 def _hospital_now_naive() -> datetime:
-    return datetime.now(_SHANGHAI_TZ).replace(tzinfo=None, microsecond=0)
+    from ..clinical_demo_ward.clock import effective_hospital_now_naive
+
+    return effective_hospital_now_naive()
 
 
 def _as_naive_hospital(dt: datetime | None) -> datetime:
@@ -144,12 +146,15 @@ def _as_naive_hospital(dt: datetime | None) -> datetime:
 def _active_clinical_engine(explicit_engine: Any = None) -> Any:
     if explicit_engine is not None:
         return explicit_engine
+    from ..clinical_demo_ward.clock import DEMO_SOURCE_IDS
     selection = clinical_connection.current_selection()
     selection_id = (
         str(selection.get("id") or "").strip().lower()
         if isinstance(selection, Mapping)
         else ""
     )
+    if selection_id in DEMO_SOURCE_IDS:
+        return clinical_connection.get_engine()
     if selection_id == "independent_cdm":
         try:
             return clinical_connection.get_engine()

@@ -536,9 +536,19 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
     }
     path = request.url.path.rstrip("/")
     if is_material_request(request):
-        from ..core.demo_policy import is_demo_business_full_access
-        from .mdt_material.access import resolve_demo_mdt_scope
+        from ..core.demo_policy import can_use_clinical_demo_ward, is_demo_business_full_access
+        from .mdt_material.access import DemoMdtCaseScope, resolve_demo_mdt_scope
 
+        demo_ctx = getattr(request.state, "demo_ward_context", None)
+        if demo_ctx is not None:
+            if not can_use_clinical_demo_ward(user):
+                raise HTTPException(403, "当前账号无权在演示病区准备 MDT 材料")
+            request.state.case_access_scope = DemoMdtCaseScope(
+                actor=dict(user),
+                institute_id=None,
+                department="",
+            )
+            return
         if not user_roles & AUTHOR_ROLES:
             if is_demo_business_full_access(user):
                 demo_scope = await run_in_threadpool(resolve_demo_mdt_scope, user)

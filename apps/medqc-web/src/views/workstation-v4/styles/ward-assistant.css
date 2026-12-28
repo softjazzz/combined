@@ -36,6 +36,19 @@
   gap: 4px;
 }
 
+.demo-ward-enter-btn {
+  border-color: var(--mq-warning-border);
+  background: var(--mq-warning-bg);
+  color: var(--mq-warning-text);
+  font-weight: 600;
+}
+
+.demo-ward-enter-btn:hover:not(:disabled) {
+  background: var(--mq-bg-surface);
+  border-color: var(--mq-warning-icon);
+  color: var(--mq-warning-text);
+}
+
 .wa-btn-ghost {
   border-color: transparent;
   background: transparent;

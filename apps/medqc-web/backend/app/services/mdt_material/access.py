@@ -27,11 +27,18 @@ class DemoMdtCaseScope:
     department: str
 
     def require_case(self, institute_id: str, patient_id: str, visit_id: str) -> dict[str, str]:
+        from ..clinical_demo_ward.clock import get_demo_context
+
         iid = str(institute_id or "").strip()
         pid = str(patient_id or "").strip()
         vid = str(visit_id or "").strip()
         if not (iid and pid and vid):
             raise HTTPException(422, "病例三键不完整")
+        demo_ctx = get_demo_context()
+        if demo_ctx is not None:
+            if (iid, pid, vid) not in demo_ctx.allowed_cases:
+                raise HTTPException(403, "病例不在当前临床演示病区授权范围内")
+            return {"institute_id": iid, "patient_id": pid, "visit_id": vid}
         if self.institute_id is not None and iid != self.institute_id:
             from ..medical_records.detail_service import enforce_institute_access
             from ..ordinary_case_owner import verified_current_institute
@@ -146,7 +153,25 @@ def require_active(scope) -> None:
 
 def reauthorize(actor_id, case, *, director=False, history_read=False):
     """慢操作之后用持久授权重查，不能沿用请求开始时的账号范围。"""
+    from ...core.demo_policy import can_use_clinical_demo_ward
+    from ..clinical_demo_ward.clock import get_demo_context
     from ..doctor_case_scope import DepartmentCaseScope, resolve_case_access_scope
+
+    demo_ctx = get_demo_context()
+    if demo_ctx is not None:
+        from ..auth_store import resolve_user_by_subject
+
+        user = resolve_user_by_subject(actor_id)
+        if user is not None and not can_use_clinical_demo_ward(user):
+            raise HTTPException(403, "当前账号已无临床演示病区权限")
+        tri = (
+            str(case.get("institute_id") or "").strip(),
+            str(case.get("patient_id") or "").strip(),
+            str(case.get("visit_id") or "").strip(),
+        )
+        if tri not in demo_ctx.allowed_cases:
+            raise HTTPException(403, "病例不在当前临床演示病区授权范围内")
+        return DemoMdtCaseScope(actor=dict(user or {"id": actor_id}), institute_id=None, department="")
 
     scope = resolve_case_access_scope(actor_id, clinical_author_only=True)
     if scope is None:
@@ -206,6 +231,7 @@ def require_open_route(request: Request) -> None:
 
 
 def authorize(request: Request, user: dict, identity: dict[str, str]) -> set[str]:
+    from ...core.demo_policy import can_use_clinical_demo_ward
     from ..doctor_case_scope import get_case_access_scope
     from ..medical_records.detail_service import _normalize_user_roles
 
@@ -213,6 +239,18 @@ def authorize(request: Request, user: dict, identity: dict[str, str]) -> set[str
     if any(request.query_params.getlist(k) != [v] for k, v in identity.items()):
         raise HTTPException(422, "病例三键不一致")
     roles = _normalize_user_roles(user)
+    demo_ctx = getattr(request.state, "demo_ward_context", None)
+    if demo_ctx is not None:
+        if not can_use_clinical_demo_ward(user):
+            raise HTTPException(403, "当前账号无权在演示病区准备 MDT 材料")
+        tri = (
+            str(identity.get("institute_id") or "").strip(),
+            str(identity.get("patient_id") or "").strip(),
+            str(identity.get("visit_id") or "").strip(),
+        )
+        if tri not in demo_ctx.allowed_cases:
+            raise HTTPException(403, "病例不在当前临床演示病区授权范围内")
+        return roles
     scope = get_case_access_scope(request)
     is_demo_mdt = is_demo_business_full_access(user) and isinstance(scope, DemoMdtCaseScope)
     if (not (roles & AUTHOR_ROLES) and not is_demo_mdt) or scope is None:

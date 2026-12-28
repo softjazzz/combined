@@ -1,4 +1,10 @@
 import type { ClinicalSourceId, ClinicalSourceMode } from '@/api/clinicalSources'
+import {
+  clearClinicalDemoWardContext,
+  getClinicalDemoWardContext,
+  isUrlAllowedForClinicalDemoWard,
+  onClinicalDemoWardChange,
+} from './clinical-demo-ward'
 
 let activeClinicalSourceMode: ClinicalSourceMode = 'fixed_donghua_cdm'
 let activeCompatClinicalSource: ClinicalSourceId = 'legacy_pg'
@@ -16,6 +22,11 @@ export function onClinicalSourceChange(listener: () => void) {
 function notifySourceChange() {
   sourceListeners.forEach((listener) => listener())
 }
+
+// 演示病区模式/病区/演示时钟变更时，同步通知所有依赖临床数据源的视图清空旧缓存并重新取材。
+onClinicalDemoWardChange(() => {
+  notifySourceChange()
+})
 
 function isClinicalSourceId(value: string | null | undefined): value is ClinicalSourceId {
   return value === 'legacy_pg' || value === 'independent_cdm'
@@ -65,6 +76,7 @@ export function resetClinicalSourceMode(): void {
   clinicalSourceModeInitialized = false
   activeClinicalSourceMode = 'fixed_donghua_cdm'
   activeCompatClinicalSource = 'legacy_pg'
+  clearClinicalDemoWardContext()
   notifySourceChange()
 }
 
@@ -115,6 +127,14 @@ export function clinicalSourceForRequest(
   data?: unknown,
 ): string | undefined {
   if (!url || typeof window === 'undefined') return undefined
+  const demoCtx = getClinicalDemoWardContext()
+  if (
+    (demoCtx.mode === 'standard' || demoCtx.mode === 'historical') &&
+    demoCtx.sourceId &&
+    isUrlAllowedForClinicalDemoWard(url, method)
+  ) {
+    return demoCtx.sourceId
+  }
   const isOrdinaryClinicalPath =
     ORDINARY_CLINICAL_API_RE.test(url) || isMdtClinicalRequest(url, method.toUpperCase())
   const isFallbackAwareClinicalPath = FALLBACK_AWARE_CLINICAL_API_RE.test(url)

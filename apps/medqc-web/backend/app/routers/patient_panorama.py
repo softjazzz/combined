@@ -185,6 +185,24 @@ def _resolve_authorized_tri_key(
         pid = str(own_identity.get("patient_id") or "").strip()
         vid = str(own_identity.get("visit_id") or "").strip()
 
+    demo_ctx = getattr(request.state, "demo_ward_context", None)
+    if demo_ctx is not None:
+        if not (iid and pid):
+            matched = [
+                tri
+                for tri in demo_ctx.allowed_cases
+                if tri[2] == vid and (not iid or tri[0] == iid) and (not pid or tri[1] == pid)
+            ]
+            if len(matched) == 1:
+                iid, pid, vid = matched[0]
+            elif len(matched) > 1:
+                raise HTTPException(status_code=409, detail="演示病区存在多例同就诊号，请提供完整三坐标")
+            else:
+                raise HTTPException(status_code=403, detail="病例不在当前临床演示病区授权范围内")
+        elif (iid, pid, vid) not in demo_ctx.allowed_cases:
+            raise HTTPException(status_code=403, detail="病例不在当前临床演示病区授权范围内")
+        return iid, pid, vid, roles
+
     resolved_inst_scope = inspect_institute_scope(current_user)
     is_global = resolved_inst_scope.kind == "global"
     inst_scope: Optional[str] = None
@@ -737,6 +755,20 @@ def _resolve_authorized_inpatient_batch(
     roles = _normalize_user_roles(current_user)
     if not (roles & _PANORAMA_READ_ROLES):
         raise HTTPException(status_code=403, detail="当前角色无权查看在院患者临床信号")
+
+    demo_ctx = getattr(request.state, "demo_ward_context", None)
+    if demo_ctx is not None:
+        authorized: list[tuple[str, str, str]] = []
+        for item in cases:
+            tri = (
+                str(item.institute_id or "").strip(),
+                str(item.patient_id or "").strip(),
+                str(item.visit_id or "").strip(),
+            )
+            if tri not in demo_ctx.allowed_cases:
+                raise HTTPException(status_code=403, detail="病例不在当前临床演示病区授权范围内")
+            authorized.append(tri)
+        return authorized, "临床演示病区 · 演示数据"
 
     resolved_inst_scope = inspect_institute_scope(current_user)
     is_global = resolved_inst_scope.kind == "global"

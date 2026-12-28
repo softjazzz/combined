@@ -4,6 +4,7 @@ import { ref, computed, readonly } from 'vue'
 import { ApiService } from '@/services/apiService'
 import { effectiveRoles } from '@/utils/effectiveRoles'
 import { clearAllCockpitSessionStorage } from '@/utils/cockpitSessionStorage'
+import { clearClinicalDemoWardContext } from '@/utils/clinical-demo-ward'
 import type { LoginRequest, RegisterRequest } from '@/types'
 import { message } from 'ant-design-vue'
 
@@ -14,6 +15,7 @@ export interface DemoCapabilities {
   can_export_qc_results: boolean
   can_use_clinical_ai: boolean
   can_use_custom_qc_demo: boolean
+  can_use_clinical_demo_ward?: boolean
   can_view_sync_and_system_readonly: boolean
   production_mutations_blocked: boolean
   mdt_prepare_enabled: boolean
@@ -98,6 +100,7 @@ export const useAuthStore = defineStore('auth', () => {
           localStorage.removeItem('medqc_user')
           localStorage.removeItem('medqc_authenticated')
           clearAllCockpitSessionStorage()
+          clearClinicalDemoWardContext()
         }
       } else {
         // 没有有效 access token，不恢复用户态，避免出现“前端已登录/接口 403”的假登录状态
@@ -106,6 +109,7 @@ export const useAuthStore = defineStore('auth', () => {
         localStorage.removeItem('medqc_user')
         localStorage.removeItem('medqc_authenticated')
         clearAllCockpitSessionStorage()
+        clearClinicalDemoWardContext()
       }
 
       initialized.value = true
@@ -116,6 +120,7 @@ export const useAuthStore = defineStore('auth', () => {
       localStorage.removeItem('medqc_user')
       localStorage.removeItem('medqc_authenticated')
       clearAllCockpitSessionStorage()
+      clearClinicalDemoWardContext()
     } finally {
       loading.value = false
     }
@@ -136,6 +141,8 @@ export const useAuthStore = defineStore('auth', () => {
       const response = await ApiService.login(loginRequest)
 
       if (response.success && response.data) {
+        // 切换登录账号前先清空临床演示病区上下文，严禁跨账号残留演示状态
+        clearClinicalDemoWardContext()
         // 登录成功后，使用token拉取当前用户信息
         const me = await ApiService.getCurrentUser()
         if (me.success && me.data) {
@@ -229,6 +236,7 @@ export const useAuthStore = defineStore('auth', () => {
       localStorage.removeItem('medqc_user')
       localStorage.removeItem('medqc_authenticated')
       clearAllCockpitSessionStorage()
+      clearClinicalDemoWardContext()
 
       return { success: true }
     } catch (error) {
@@ -239,6 +247,7 @@ export const useAuthStore = defineStore('auth', () => {
       localStorage.removeItem('medqc_user')
       localStorage.removeItem('medqc_authenticated')
       clearAllCockpitSessionStorage()
+      clearClinicalDemoWardContext()
       return { success: true }
     } finally {
       loading.value = false

@@ -86,7 +86,13 @@ def _validate_scope(actor_id: str, tri_key: Any) -> tuple[str, str]:
         parts = [p.strip() for p in raw.split("|")]
     if len(parts) != 3 or any(not p for p in parts):
         raise DraftAccessError("缺少完整病例三键，拒绝访问草稿会话")
-    return actor, "|".join(parts)
+    tri_str = "|".join(parts)
+    from ..clinical_demo_ward.clock import get_demo_state_source_id
+
+    demo_scope = get_demo_state_source_id()
+    if demo_scope:
+        tri_str = f"{demo_scope}::{tri_str}"
+    return actor, tri_str
 
 
 def _normalize_manual_ranges(manual_ranges: Any) -> dict[str, list[dict[str, Any]]]:
@@ -669,6 +675,35 @@ class DraftSessionStore:
             existing["last_reviewed_at"] = now
             return {"confirmed": True, "draft_revision": current_rev, "reviewed_at": now}
 
+    def clear_scoped(self, actor_id: str, *, source_scope: str) -> int:
+        clean_actor = str(actor_id or "").strip()
+        clean_scope = str(source_scope or "").strip().lower()
+        if not clean_actor or not clean_scope.startswith("demo:"):
+            raise ValueError("cannot_clear_non_demo_discharge_scope")
+        prefix = f"{clean_scope}::"
+        removed = 0
+        with self._lock:
+            to_del = [
+                k for k in self._sessions.keys()
+                if k[0] == clean_actor and k[1].startswith(prefix)
+            ]
+            for k in to_del:
+                self._sessions.pop(k, None)
+                removed += 1
+            if self._db_path is not None and self._db_path.exists():
+                conn = self._connect()
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    cur = conn.execute(
+                        "DELETE FROM discharge_draft_sessions WHERE actor_id = ? AND tri_key LIKE ?",
+                        (clean_actor, f"{prefix}%"),
+                    )
+                    removed = max(removed, int(cur.rowcount or 0))
+                    conn.execute("COMMIT")
+                finally:
+                    conn.close()
+        return removed
+
     def clear(self) -> None:
         with self._lock:
             self._sessions.clear()
@@ -754,6 +789,10 @@ def confirm_review_snapshot(
         expected_values=expected_values,
         check_id=check_id,
     )
+
+
+def clear_scoped_sessions(actor_id: str, *, source_scope: str) -> int:
+    return _DEFAULT_STORE.clear_scoped(actor_id, source_scope=source_scope)
 
 
 def clear_sessions() -> None:

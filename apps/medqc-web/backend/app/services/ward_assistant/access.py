@@ -75,7 +75,28 @@ def resolve_request_clinical_source_id(
     request: Request | None,
     explicit: str | None = None,
 ) -> str:
-    """以中间件绑定的 `request.state.clinical_source['id']` 为唯一权威来源，显式冲突一律 422。"""
+    """以中间件绑定的 `request.state.clinical_source['id']` 为唯一权威来源，显式冲突一律 422。
+    演示模式下统一返回隔离态命名空间 `demo:<mode>:<ward_id>`，严禁混写正式库状态。
+    """
+    from ..clinical_demo_ward.clock import DEMO_SOURCE_IDS, get_demo_context, is_demo_source_id
+
+    demo_ctx = get_demo_context()
+    if demo_ctx is None and request is not None:
+        state = getattr(request, "state", None)
+        demo_ctx = getattr(state, "demo_ward_context", None) if state is not None else None
+
+    explicit_clean = str(explicit or "").strip().lower()
+    if explicit_clean == "default":
+        explicit_clean = ""
+
+    if demo_ctx is not None:
+        if explicit_clean and explicit_clean not in {demo_ctx.source_id, demo_ctx.state_source_id}:
+            raise HTTPException(status_code=422, detail="clinical_source_selection_conflict")
+        return normalize_clinical_source_id(demo_ctx.state_source_id)
+
+    if explicit_clean and (explicit_clean in DEMO_SOURCE_IDS or is_demo_source_id(explicit_clean)):
+        raise HTTPException(status_code=403, detail="clinical_demo_ward_context_required")
+
     header = ""
     query = ""
     state_id = ""
@@ -93,10 +114,6 @@ def resolve_request_clinical_source_id(
 
     if header and query and header != query:
         raise HTTPException(status_code=422, detail="clinical_source_selection_conflict")
-
-    explicit_clean = str(explicit or "").strip().lower()
-    if explicit_clean == "default":
-        explicit_clean = ""
 
     req_choice = header or query
     if state_id:
@@ -164,6 +181,34 @@ def resolve_ward_assistant_actor(
         and not is_dept_scoped
         and "doctor" in roles
     )
+
+    from ..clinical_demo_ward.clock import get_demo_context
+
+    demo_ctx = get_demo_context()
+    if demo_ctx is not None:
+        from ...core.demo_policy import can_use_clinical_demo_ward
+
+        if not can_use_clinical_demo_ward(current_user):
+            raise HTTPException(status_code=403, detail="当前账号无权访问临床演示病区")
+        return {
+            "actor_id": actor_id,
+            "roles": roles,
+            "is_demo_full_access": True,
+            "is_full_mgmt": True,
+            "is_dept_scoped": False,
+            "is_doctor_scoped": False,
+            "is_global_institute": True,
+            "institute_id": "",
+            "scope_title": "临床演示病区 · 演示数据",
+            "can_write": True,
+            "display_name": str(
+                current_user.get("display_name")
+                or current_user.get("name")
+                or current_user.get("username")
+                or ""
+            ).strip(),
+            "department": str(current_user.get("department") or "").strip(),
+        }
 
     inst_scope_info = inspect_institute_scope(dict(current_user))
     is_global_institute = inst_scope_info.kind == "global"
@@ -318,6 +363,17 @@ def authorize_ward_case(
         or str(visit_id) != vid
     ):
         raise HTTPException(status_code=403, detail="病历三坐标参数包含非法空白字符")
+
+    from ..clinical_demo_ward.clock import get_demo_context
+
+    demo_ctx = get_demo_context()
+    if demo_ctx is not None:
+        if (iid, pid, vid) not in demo_ctx.allowed_cases:
+            raise HTTPException(
+                status_code=403,
+                detail="病例不在当前临床演示病区授权范围内",
+            )
+        return actor["actor_id"], iid, pid, vid
 
     if not actor["is_global_institute"] and actor["institute_id"]:
         _enforce_case_institute_access(

@@ -366,8 +366,9 @@ def _load_live_cdm_documents(record_id, institute_id, patient_id, visit_id):
     转换成“没有文书”，也不能借用业务库的旧临床材料。
     """
     from ..database.clinical_connection import configured
+    from ..services.clinical_demo_ward.clock import is_demo_active
 
-    if not configured():
+    if not configured() and not is_demo_active():
         return None
     identity = {
         "institute_id": str(institute_id or "").strip(),
@@ -396,6 +397,16 @@ def _pick_live_document(documents, domain, doc_type, doc_id):
 
 
 async def _current_or_scoped_institute(request, actor, scope, institute, patient, visit, record_id, source_view):
+    demo_ctx = getattr(request.state, "demo_ward_context", None)
+    if demo_ctx is not None:
+        tri = (
+            str(institute or "").strip(),
+            str(patient or "").strip(),
+            _resolve_bundle_visit_id(record_id, visit),
+        )
+        if tri not in demo_ctx.allowed_cases:
+            raise HTTPException(status_code=403, detail="病例不在当前临床演示病区授权范围内")
+        return tri[0]
     if not str(institute or "").strip() or institute == scope:
         return scope
     if (source_view == "current" and visit == record_id and patient and visit

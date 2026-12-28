@@ -51,9 +51,12 @@ class ClinicalSourceConfigurationError(RuntimeError):
 
 
 def configured() -> bool:
+    from ..services.clinical_demo_ward.clock import DEMO_SOURCE_IDS
     from ..services.clinical_source_policy import fixed_cdm
     source = current_selection()
     if source is not None:
+        if source["id"] in DEMO_SOURCE_IDS:
+            return False
         return source["id"] == "independent_cdm"
     if fixed_cdm():
         return True
@@ -93,8 +96,12 @@ def _engine(value: str, passfile: str) -> Engine:
 
 
 def get_engine() -> Engine | None:
+    from ..services.clinical_demo_ward.clock import DEMO_SOURCE_IDS
     source = current_selection()
     if source is not None:
+        if source["id"] in DEMO_SOURCE_IDS:
+            from ..services.clinical_demo_ward.service import get_demo_clinical_engine
+            return get_demo_clinical_engine(source)
         if source["id"] == "legacy_pg":
             return None
         passfile = os.getenv("CDM_PGPASSFILE", "").strip()

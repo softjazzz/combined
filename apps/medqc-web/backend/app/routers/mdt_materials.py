@@ -51,6 +51,9 @@ def _result(request, response, data):
 
 
 def _source(request):
+    demo_ctx = getattr(request.state, "demo_ward_context", None)
+    if demo_ctx is not None:
+        return demo_ctx.state_source_id
     return request.state.clinical_source["id"]
 
 
@@ -106,7 +109,11 @@ def prepare_mdt(
 ):
     case = dict(institute_id=institute_id, patient_id=patient_id, visit_id=visit_id)
     roles = authorize(request, current_user, case)
-    if generation_enabled() and history_only(get_case_access_scope(request)):
+    if (
+        generation_enabled()
+        and getattr(request.state, "demo_ward_context", None) is None
+        and history_only(get_case_access_scope(request))
+    ):
         return _result(
             request,
             response,

@@ -4,6 +4,16 @@
     :class="isWorkspaceActive ? 'ai-doc-page--workspace' : 'ai-doc-page--hub'"
     data-testid="ai-clinical-doc-page"
   >
+    <ClinicalDemoWardBar
+      v-bind="demoWard.demoWardBarBindings.value"
+      @switch-mode="demoWard.handleSwitchDemoMode"
+      @change-ward="demoWard.handleChangeDemoWard"
+      @change-clock="demoWard.handleChangeDemoClock"
+      @advance-day="demoWard.handleAdvanceDemoDay"
+      @reset="demoWard.handleResetDemoWard"
+      @exit-official="demoWard.handleExitDemoWard"
+    />
+
     <!-- 状态一：AI 临床文书 · 管床助手 V1.1 主工作台 -->
     <template v-if="!isWorkspaceActive">
       <header class="mq-page-head">
@@ -41,6 +51,16 @@
               >{{ todoCounts.open_all }}</span>
             </button>
           </div>
+          <button
+            v-if="demoWard.demoWardAllowed.value && !demoWard.isDemoWardActive.value"
+            type="button"
+            class="mq-btn wa-btn-sm demo-ward-enter-btn"
+            :disabled="demoWard.demoWardBusy.value"
+            data-testid="demo-ward-enter-btn"
+            @click="demoWard.handleEnterDemoWard"
+          >
+            临床演示病区
+          </button>
           <button
             type="button"
             class="mq-btn mq-btn--primary wa-btn-sm"
@@ -193,103 +213,10 @@
         </section>
 
         <!-- 全量住院专项文书快捷入口（兼容已出院/历史住院检索与既有入口） -->
-        <section class="wa-quick-tools">
-          <div class="wa-quick-tools__head">
-            <h2 class="wa-sub-title">
-              全量住院文书专项起草
-            </h2>
-            <span class="wa-desc">如需为已出院或非当前在院病例起草 MDT、查房复盘或出院记录，可直接按住院记录检索</span>
-          </div>
-          <section
-            class="ai-doc-grid"
-            aria-label="AI临床文书功能入口"
-            data-testid="ai-doc-card-grid"
-          >
-            <article
-              v-for="tool in CLINICAL_DOC_TOOLS"
-              :key="tool.key"
-              class="mq-card ai-doc-card"
-              :class="`ai-doc-card--${tool.key}`"
-              :data-testid="`ai-doc-card-${tool.key}`"
-            >
-              <div class="ai-doc-card__top">
-                <span
-                  class="ai-doc-card__icon-tile"
-                  aria-hidden="true"
-                ><AiClinicalDocIcon
-                  :name="tool.icon"
-                  :size="24"
-                /></span>
-                <span class="ai-doc-card__badge">{{ tool.badge }}</span>
-              </div>
-              <div class="ai-doc-card__copy">
-                <h2 class="ai-doc-card__title">
-                  {{ tool.title }}
-                </h2>
-                <p class="ai-doc-card__desc">
-                  {{ tool.description }}
-                </p>
-              </div>
-              <ul class="mq-soft ai-doc-card__points">
-                <li
-                  v-for="point in tool.points"
-                  :key="point"
-                  class="ai-doc-card__point"
-                >
-                  <span
-                    class="ai-doc-card__dot"
-                    aria-hidden="true"
-                  /><span>{{ point }}</span>
-                </li>
-              </ul>
-              <div class="ai-doc-card__footer">
-                <button
-                  type="button"
-                  class="mq-btn ai-doc-card__cta"
-                  :data-testid="`ai-doc-start-${tool.key}`"
-                  @click="openPickerForTool(tool.key)"
-                >
-                  <span>{{ tool.ctaLabel }}</span>
-                  <span
-                    class="ai-doc-card__cta-arrow"
-                    aria-hidden="true"
-                  ><ArrowRight :size="16" /></span>
-                </button>
-              </div>
-            </article>
-          </section>
-        </section>
-
-        <section
-          class="mq-card ai-doc-compliance"
-          aria-label="草稿隔离与临床审阅说明"
-          data-testid="ai-doc-compliance-bar"
-        >
-          <div class="ai-doc-compliance__group">
-            <span
-              class="ai-doc-compliance__dot"
-              aria-hidden="true"
-            />
-            <div>
-              <strong class="ai-doc-compliance__title">按账号与住院记录严格隔离</strong>
-              <p class="ai-doc-compliance__text">
-                草稿、待办与个人工作态按当前登录账号、机构、临床数据源及患者住院三键隔离保存，切换临床数据源立即清空旧源缓存。
-              </p>
-            </div>
-          </div>
-          <div class="ai-doc-compliance__group">
-            <span
-              class="ai-doc-compliance__dot ai-doc-compliance__dot--safety"
-              aria-hidden="true"
-            />
-            <div>
-              <strong class="ai-doc-compliance__title">医师审阅确认边界</strong>
-              <p class="ai-doc-compliance__text">
-                AI 生成内容仅供临床参考，须由主管医师结合原始病历审阅确认，不自动写入正式病历。
-              </p>
-            </div>
-          </div>
-        </section>
+        <AiClinicalDocQuickToolsSection
+          :tools="CLINICAL_DOC_TOOLS"
+          @select-tool="openPickerForTool"
+        />
       </template>
 
       <!-- 视图 2：我的待办 -->
@@ -529,7 +456,7 @@
             data-testid="ai-doc-stage-discharge"
           >
             <DischargeRecordPanel
-              :key="activeCaseKey"
+              :key="`${activeCaseKey}::${sourceRevision}`"
               v-bind="dischargePanelBindings"
               @open-document="handleOpenDocument"
               @identity-state="handleDischargeIdentityState"
@@ -544,7 +471,7 @@
             data-testid="ai-doc-stage-ward-round"
           >
             <WardRoundPanel
-              :key="activeCaseKey"
+              :key="`${activeCaseKey}::${sourceRevision}`"
               v-bind="wardRoundPanelBindings"
               @open-document="handleOpenDocument"
               @toggle-verify="cockpitSession.togglePlanVerified(activeCaseKey, $event)"
@@ -561,7 +488,7 @@
           >
             <MdtMaterialView
               v-if="activeMdtMaterialId"
-              :key="`${activeCaseKey}::${activeMdtMaterialId}`"
+              :key="`${activeCaseKey}::${activeMdtMaterialId}::${sourceRevision}`"
               :case-ref="activeIdentity"
               :material-id="activeMdtMaterialId"
               enable-handoff
@@ -773,7 +700,7 @@
 import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Drawer as ADrawer } from 'ant-design-vue'
-import { ArrowLeft, ArrowRight, FileText, Star, UserRoundSearch } from 'lucide-vue-next'
+import { ArrowLeft, FileText, Star, UserRoundSearch } from 'lucide-vue-next'
 import { ensureClinicalSourceModeInitialized } from '@/api/clinicalSources'
 import MqIcon from '@/components/icons/MqIcon.vue'
 import MqIconTile from '@/components/icons/MqIconTile.vue'
@@ -809,6 +736,9 @@ import {
 } from '@/utils/clinical-source'
 import AiClinicalDocIcon from './components/ai-clinical-doc/AiClinicalDocIcon.vue'
 import AiClinicalDocPatientPicker from './components/ai-clinical-doc/AiClinicalDocPatientPicker.vue'
+import AiClinicalDocQuickToolsSection from './components/ai-clinical-doc/AiClinicalDocQuickToolsSection.vue'
+import ClinicalDemoWardBar from './components/ai-clinical-doc/ClinicalDemoWardBar.vue'
+import { useClinicalDemoWardController } from './components/ai-clinical-doc/useClinicalDemoWardController'
 import WardAssistantPatientWorkspace from './components/ai-clinical-doc/WardAssistantPatientWorkspace.vue'
 import WardAssistantRosterPane from './components/ai-clinical-doc/WardAssistantRosterPane.vue'
 import WardTodoBoardPane from './components/ai-clinical-doc/WardTodoBoardPane.vue'
@@ -988,6 +918,11 @@ const stopWorkspaceSourceListener = onClinicalSourceChange(() => {
   clearAllSourceCaches()
   if (isWorkspaceActive.value) {
     if (railOpen.value) void ensureRailRecordsLoaded(true)
+    if (activeCaseKey.value && clinicalSourceReady.value) {
+      void hydratePatientHeaderIfNeeded(activeCaseKey.value)
+      if (activeTool.value === 'discharge') void loadDocumentsForCase(activeIdentity.value)
+      else if (activeTool.value === 'mdt') void loadMdtVersions()
+    }
   } else {
     loadRosterAndTodos()
   }
@@ -1178,8 +1113,18 @@ watch(activeTool, (nextTool) => {
   }
 })
 
+const demoWard = useClinicalDemoWardController({
+  isWorkspaceActive,
+  returnToHub,
+  clearAllSourceCaches,
+  clearHubCaches: () => hub.clearCaches(),
+  loadRosterAndTodos,
+  onToast: showToast,
+})
+
 onBeforeUnmount(() => {
   isUnmounted = true
+  demoWard.dispose()
   stopWorkspaceSourceListener()
   ws.dispose()
   hub.dispose()

@@ -11,7 +11,10 @@ from sqlalchemy.orm import Query, Session, aliased
 
 def clinical_read_schema() -> str | None:
     from .bundles.assembly import _default_source_schema
+    from .clinical_demo_ward.clock import is_demo_active
 
+    if is_demo_active():
+        return None
     return "cdm" if _default_source_schema() == "cdm" else None
 
 

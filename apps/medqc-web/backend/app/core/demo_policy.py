@@ -84,6 +84,25 @@ def can_view_full_qc_results(current_user: Optional[Mapping[str, Any]]) -> bool:
     return bool(roles.intersection(NON_DEMO_FULL_RESULT_ROLES))
 
 
+def can_use_clinical_demo_ward(current_user: Optional[Mapping[str, Any]]) -> bool:
+    """是否具备临床演示病区体验权限（fail-closed，默认仅向明确授权的演示/管理账号开放）。
+
+    - 允许：具备业务体验权的功能演示账号（`is_demo_business_full_access`）、超管/同步运维/开发
+      （`super_admin`/`sync_admin`/`developer`），或服务端可信主体显式标记 `can_use_clinical_demo_ward=True`；
+    - 拒绝：普通 `doctor` / `dept_director` / `dept_qc` / `qc_staff` / `coder` / `reviewer` 等未获演示授权账号。
+    """
+    if not isinstance(current_user, Mapping):
+        return False
+    if current_user.get("can_use_clinical_demo_ward") is True:
+        return True
+    roles = extract_normalized_roles(current_user)
+    if roles.intersection(PRIVILEGED_DEMO_EXEMPT_ROLES):
+        return True
+    if is_demo_business_full_access(current_user):
+        return True
+    return False
+
+
 def reject_demo_production_mutation(
     current_user: Optional[Mapping[str, Any]],
     detail: str = "演示账号禁止执行生产配置写入或破坏性管理操作",
@@ -134,4 +153,5 @@ def build_demo_capabilities(current_user: Optional[Mapping[str, Any]]) -> dict[s
         "can_view_sync_and_system_readonly": can_sync_readonly,
         "production_mutations_blocked": mutations_blocked,
         "mdt_prepare_enabled": mdt_access.enabled(),
+        "can_use_clinical_demo_ward": can_use_clinical_demo_ward(current_user),
     }

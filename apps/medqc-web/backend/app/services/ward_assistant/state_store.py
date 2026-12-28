@@ -91,8 +91,10 @@ class WardDraftConflictError(RuntimeError):
 
 
 def hospital_now() -> datetime:
-    """院区东八区当前时间（tz-aware）。"""
-    return datetime.now(_SHANGHAI_TZ).replace(microsecond=0)
+    """院区东八区当前时间（tz-aware）；演示病区模式下返回统一演示业务时钟。"""
+    from ..clinical_demo_ward.clock import effective_hospital_now_aware
+
+    return effective_hospital_now_aware()
 
 
 def hospital_today() -> date:
