@@ -13,6 +13,8 @@ from collections.abc import Mapping, Sequence
 import re
 from typing import Any
 
+from .discharge_rescue_copy import discharge_rescue_message
+from .preop_completeness_copy import preop_incomplete_message
 from .remediation_copy_materials import (
     clean_text,
     extract_admission_facts,
@@ -2454,6 +2456,7 @@ def _build_group_d(
     verified_facts: list[dict[str, Any]] = []
     warnings: list[str] = []
 
+    guidance = spec.default_guidance
     if spec.subcategory == "timeliness":
         # 6 timeliness rules: anchor time, completion time, actual interval, source
         for key, label in (
@@ -2576,57 +2579,18 @@ def _build_group_d(
         warnings.append("本规则属于检查检验报告完整性核查，仅提供原始报告归档核对指引，不提供代写复制。")
 
     elif spec.subcategory == "document_content_completeness":
-        for key, label in (
-            ("source_label", "目标文书"),
-            ("missing_fields", "缺失要素"),
-            ("unknown_fields", "待核实要素"),
-        ):
-            val = facts.get(key)
-            if val not in (None, "", []):
-                text = "、".join(str(v) for v in val) if isinstance(val, list) else str(val)
-                verified_facts.append(_fact_item(key=key, label=label, value=text, source_label="文书内容完整性核对"))
-        checks = facts.get("checks")
-        if isinstance(checks, list):
-            missing_check_fields = list(
-                dict.fromkeys(
-                    str(c.get("field"))
-                    for c in checks
-                    if isinstance(c, Mapping) and c.get("state") == "missing" and c.get("field")
-                )
+        message = preop_incomplete_message(rule_id=rule_id, facts=facts) or discharge_rescue_message(
+            rule_id=rule_id, facts=facts
+        )
+        if message:
+            review, guidance = message[-2:]
+            verified_facts.append(
+                _fact_item(key="content_review", label="核对说明", value=review, source_label=spec.target_location)
             )
-            if missing_check_fields:
-                verified_facts.append(
-                    _fact_item(
-                        key="missing_course_fields",
-                        label="诊疗经过缺失项",
-                        value="、".join(missing_check_fields),
-                        source_label="出院记录诊疗经过",
-                    )
-                )
-        events = facts.get("events")
-        if isinstance(events, list):
-            missing_event_kinds = list(
-                dict.fromkeys(
-                    str(e.get("kind"))
-                    for e in events
-                    if isinstance(e, Mapping)
-                    and any(
-                        isinstance(m, Mapping) and m.get("state") == "missing"
-                        for m in (e.get("matches") or [])
-                    )
-                    and e.get("kind")
-                )
-            )
-            if missing_event_kinds:
-                verified_facts.append(
-                    _fact_item(
-                        key="missing_major_events",
-                        label="未体现的重要住院事件类别",
-                        value="、".join(missing_event_kinds),
-                        source_label="住院事件核对",
-                    )
-                )
-        warnings.append("本规则属于文书内容完整性核查，仅展示缺失要素指引，请按实际临床事实补充，不提供代写复制。")
+        else:
+            guidance = "请核对原文和已提示的缺项，确认后按实际情况补充。"
+            verified_facts.append(_fact_item(key="source_label", label="目标文书", value=spec.target_location))
+        warnings.append("仅提供核对指引，请按实际临床事实补充，不提供代写复制。")
 
     elif spec.subcategory == "surgery_document_presence":
         failure_labels = {
@@ -2709,7 +2673,7 @@ def _build_group_d(
         copy_button_label="",
         copy_blocked_reason="guidance_only_rule",
         target_location=spec.target_location,
-        guidance=spec.default_guidance,
+        guidance=guidance,
         guidance_action_label=spec.guidance_action_label,
         evidence_links=evidence_links,
         verified_facts=verified_facts,

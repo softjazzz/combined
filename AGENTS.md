@@ -11,6 +11,12 @@
 - Do not bypass type errors by broad `any` changes in shared types.
 - Prefer fixing type boundaries (`api dto`, `store state`, `component props/emits`) over local casts.
 
+## 医学语义判断与确定性程序校验原则（项目级强制）
+
+- **唯一权威规范**：`apps/medqc-web/AGENTS.md` 中的《医学语义判断与确定性程序校验原则（强制执行）》，适用于质控规则、AI临床文书、查房助手、MDT、出院记录、病历摘要及一切医疗自然语言理解功能，Codex、AGY 及所有开发代理共同遵守。
+- **核心边界**：理解医生表述与病历医学事实（含否定/计划/暂缓/已执行、事件关联、时间业务含义、跨文书语义一致性）优先由 LLM 负责；身份、结构化字段、时间差/时限计算、Schema、原文引用真实性与证据可追溯性、隐私脱敏与异常闭环由确定性程序负责。
+- **强制红线**：禁止用正则/关键词/词典代替医学语义判断、禁止正则预筛导致跳过 LLM、禁止模型已判后由程序再用关键词重判语义、禁止将模型失败或证据不足转成合规/已完成等未证实结论；同一类语义误判经两轮整改仍出现时，必须重新评估职责划分、事实模型及调用链，不得继续默认采用追加正则、关键词或特殊分支的方式修复；交付前必须完成 7 项医学语义职责验收说明（详见权威规范）。
+
 ## Frontend UI/UX Rules
 - `workstation-v4` 页面必须优先遵循 `apps/medqc-web/docs/0418/UI/WorkstationV4-医疗浅色-DESIGN.md`。
 - 医疗工作台 UI 默认采用浅色医疗中后台风格：浅背景、白色卡片、弱边框、轻阴影、清晰信息层级；不要使用深色大背景、营销化头图或高饱和装饰。
@@ -30,6 +36,7 @@
 | 质控结果状态文案 | `apps/medqc-web/src/views/workstation-v4/utils/qcResultStatusLabels.ts` | 维护第二套质控结果状态中文映射 |
 | 请求超时与工作台分页 | `apps/medqc-web/src/config/requestTimeouts.ts` 和 `apps/medqc-web/src/views/workstation-v4/utils/workstationListPagination.ts` | 在调用处写死超时毫秒数或分页魔数 |
 | 后端临床来源绑定 | `apps/medqc-web/backend/app/database/clinical_connection.py::build_source_binding` | 在调用方自行拼装临床来源绑定 |
+| 医学语义判断与程序校验原则 | `apps/medqc-web/AGENTS.md`（《医学语义判断与确定性程序校验原则（强制执行）》） | 用正则/关键词代替医学语义判断、正则预筛跳过 LLM、程序二次重判模型语义或两轮后仍堆叠关键词补丁 |
 | 临时脚本与过程报告 | 本地未跟踪目录 `.tmp/`。历史文档已固化在 Git tag `archive/docs-pre-cleanup-202611` | 提交到仓库根目录、`apps/medqc-web/` 或 `apps/medqc-web/backend/` 根部 |
 
 ## Prohibited Actions

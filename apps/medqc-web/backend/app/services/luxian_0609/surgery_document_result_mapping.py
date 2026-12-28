@@ -480,7 +480,7 @@ def _safe_preop_content_core(rule_id: str, raw: Mapping[str, Any]) -> dict[str, 
         seen: set[int] = set()
         all_unknown: set[str] = set()
         for doc in documents:
-            if not isinstance(doc, Mapping) or set(doc) not in (
+            if not isinstance(doc, Mapping) or set(doc) - {"present_fields"} not in (
                 {"document_index", "event_index", "association_state", "missing_fields"},
                 {"document_index", "event_index", "association_state", "missing_fields", "uncertain_fields"},
             ):
@@ -541,6 +541,8 @@ def _safe_preop_content_core(rule_id: str, raw: Mapping[str, Any]) -> dict[str, 
     safe_documents: list[dict[str, Any]] = []
     for document in documents:
         document_keys = {"document_index", "event_index", "association_state", "missing_fields"}
+        if isinstance(document, Mapping) and "present_fields" in document:
+            document_keys.add("present_fields")
         if not isinstance(document, Mapping) or not (
             set(document) == document_keys
             or rule_id == "LX0609-04-01-04" and set(document) == document_keys | {"uncertain_fields"}
@@ -559,6 +561,18 @@ def _safe_preop_content_core(rule_id: str, raw: Mapping[str, Any]) -> dict[str, 
             or not isinstance(document_missing, list)
         ):
             return None
+        # 旧结果不含肯定项。新结果只允许单文书已核验的字段名，拒绝原文、冲突和未知项。
+        if "present_fields" in document:
+            present = document["present_fields"]
+            if (
+                kind != "preop_content_incomplete" or len(documents) != 1 or association_state == "ambiguous"
+                or not isinstance(present, list) or not present
+                or any(not isinstance(field, str) or field not in allowed for field in present)
+                or len(set(present)) != len(present)
+                or any(field in document_missing or field in document.get("uncertain_fields", [])
+                       or field in safe_missing or field in safe_pending or field in uncertain for field in present)
+            ):
+                return None
         safe_documents.append(
             {
                 "document_index": document_index,
@@ -568,6 +582,7 @@ def _safe_preop_content_core(rule_id: str, raw: Mapping[str, Any]) -> dict[str, 
                     dict.fromkeys(item for item in document_missing if item in allowed)
                 ),
                 **({"uncertain_fields": list(document["uncertain_fields"])} if "uncertain_fields" in document else {}),
+                **({"present_fields": list(document["present_fields"])} if "present_fields" in document else {}),
             }
         )
     if kind == "preop_surgery_association_ambiguous" and not any(

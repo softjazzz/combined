@@ -84,6 +84,7 @@
     <QcRemediationCopyPanel
       v-if="canMountRemediationCopyPanel"
       :rule-id="ruleId"
+      :visible-guidance="parsed.structured ? '' : parsed.plain"
       :status="status"
       :record-context="recordContext"
       :compact="compact"
