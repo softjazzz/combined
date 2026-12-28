@@ -2959,7 +2959,7 @@ async def test_codex_r9_semantic_architecture_zero_regex_bypass_and_strict_fail_
 
 @pytest.mark.asyncio
 async def test_codex_r10_redaction_clock_full_coverage_schema_and_order_only_parity(monkeypatch):
-    """Codex R9/R10 永久回归（覆盖 12 组场景 × generate/rewrite 双链路）：
+    """Codex 护理用药永久回归（generate/rewrite 双链路）：
     1. 脱敏保真安全时钟（于09:00）与 660 字长段不截断（超限截断严格 fail-closed）；
     2. claim_text 与最终草稿正文及 claim_time 一致性校验（拦截 wrong-main-time / lost-review-time）；
     3. 同药多次给药句/分句级完整覆盖（拦截 partial-main / partial-verifier）；
@@ -2974,8 +2974,21 @@ async def test_codex_r10_redaction_clock_full_coverage_schema_and_order_only_par
     normal = "09:00 头孢曲松输注全程无中断，顺利完成。"
     pair = "09:00 开始静滴头孢曲松，10:00 输注完毕。"
     wrong = "头孢曲松于09:00已输毕。"
+    joint = "09:00及10:00 头孢曲松均已输毕。"
+    later = "10:00 头孢曲松静滴完成。"
 
     scenarios = [
+        ("short-clock", "09:00 头孢曲松因皮疹暂停，10:00 头孢曲松静滴完成。", ["10时00分头孢曲松已静滴完成。"], True),
+        ("joint-primary", source, [joint], False),
+        ("joint-review", source, [joint], False),
+        ("joint-duplicate", source, [joint], False),
+        ("joint-borrowed-clock", source, [joint], False),
+        ("joint-complete", base + later, [joint], True),
+        ("joint-complete-reverse", base + later, [joint], True),
+        ("null-verdict", base, [first], False),
+        ("mixed-verdicts", base, [first], False),
+        ("contradictory-verdicts", base, [first], False),
+        ("no-claims", "患者安睡。", ["患者安睡。"], True),
         ("tail-omission", source, ["患者诉一般情况平稳，饮食睡眠尚可。" * 38 + second], False),
         ("wrong-main-time", pair, [wrong], False),
         ("lost-review-time", pair, [wrong], False),
@@ -3021,6 +3034,10 @@ async def test_codex_r10_redaction_clock_full_coverage_schema_and_order_only_par
                 "evidence_time": "09:00",
                 "evidence_time_role": "completion",
             }
+            if label == "short-clock":
+                proof.update(claim_text="", claim_time="", evidence_time="", evidence_quote="头孢曲松静滴完成。")
+            if bodies == [joint]:
+                proof.update(claim_text=joint)
             if raw == pair:
                 proof.update(claim_text=wrong, claim_time="10:00", evidence_time="10:00", evidence_quote=pair)
 
@@ -3034,7 +3051,7 @@ async def test_codex_r10_redaction_clock_full_coverage_schema_and_order_only_par
                         "paragraphs": [{"text": line, "citation_ids": [sid]} for line in bodies],
                         "extracted_plans": [],
                     }
-                    if label in ("partial-main", "wrong-main-time"):
+                    if label in ("partial-main", "wrong-main-time", "joint-primary", "short-clock"):
                         out["medication_execution_evidence"] = [proof]
                     return {"content": json.dumps(out, ensure_ascii=False)}
 
@@ -3049,6 +3066,19 @@ async def test_codex_r10_redaction_clock_full_coverage_schema_and_order_only_par
                 if label == "invalid-bools":
                     ev.update(same_drug_event="false", supports_claim="false")
                 out = {"verdicts": [ev], "no_medication_execution_claims": False}
+                if label.startswith("joint-") and label not in ("joint-primary", "joint-review"):
+                    other = dict(ev)
+                    if label != "joint-duplicate":
+                        other.update(claim_time="10:00")
+                    if label.startswith("joint-complete"):
+                        other.update(evidence_quote=later, evidence_time="10:00")
+                    out["verdicts"] = [other, ev] if label.endswith("-reverse") else [ev, other]
+                if label in ("no-claims", "null-verdict"):
+                    out = {"verdicts": [] if label == "no-claims" else [None], "no_medication_execution_claims": True}
+                if label == "mixed-verdicts":
+                    out["verdicts"] = [ev, None]
+                if label == "contradictory-verdicts":
+                    out["no_medication_execution_claims"] = True
                 if label == "tail-omission":
                     seen = json.loads(prompt.split("待核验段落与护理记录：\n")[-1])["items"][0]["paragraph_text"]
                     assert "已输毕" in seen
@@ -3075,6 +3105,10 @@ async def test_codex_r10_redaction_clock_full_coverage_schema_and_order_only_par
                 )
 
             q = res["quality_checks"]
+            if label == "short-clock":
+                assert len(calls) == 1
+            if label.startswith("joint-"):
+                assert len(calls) == 2, f"{mode}/{label} 同批复核须覆盖全部时点"
             assert q["passed"] is expected_passed, f"failed {mode}/{label}: {q['order_execution_warnings']}"
             if expected_passed:
                 assert all(not p["needs_verify"] for p in res["paragraphs"])
