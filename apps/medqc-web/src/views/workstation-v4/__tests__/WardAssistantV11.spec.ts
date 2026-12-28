@@ -1856,6 +1856,120 @@ describe('AI 临床文书 · 管床助手 V1.1 全面回归单测', () => {
     expect(wrapper.get('[data-testid="wa-todo-reset-notice"]').text()).toContain('已清空未提交待办')
   })
 
+  it('R4 #4 SBAR 默认星标 A、B 调序为 B、A 后新增 C：本地同步 shift_included/shift_sort_order，增量仅发 C(30)，刷新保持 B、A、C', async () => {
+    const patA: WardRosterPatient = {
+      ...PATIENT_A,
+      patient_id: 'P-A',
+      visit_id: 'V-A',
+      bed_no: '01',
+      name: '星标患者A',
+      is_starred: true,
+      shift_included: false,
+    }
+    const patB: WardRosterPatient = {
+      ...PATIENT_A,
+      patient_id: 'P-B',
+      visit_id: 'V-B',
+      bed_no: '02',
+      name: '星标患者B',
+      is_starred: true,
+      shift_included: false,
+    }
+    const patC: WardRosterPatient = {
+      ...PATIENT_A,
+      patient_id: 'P-C',
+      visit_id: 'V-C',
+      bed_no: '03',
+      name: '新增患者C',
+      is_starred: false,
+      shift_included: false,
+    }
+    const makeSbarItem = (p: WardRosterPatient, included: boolean, order: number) => ({
+      institute_id: p.institute_id,
+      patient_id: p.patient_id,
+      visit_id: p.visit_id,
+      bed_no: p.bed_no,
+      name: p.name,
+      diagnosis: p.diagnosis,
+      admission_days: p.admission_days,
+      post_op_days: p.post_op_days,
+      shift_included: included,
+      shift_sort_order: order,
+      situation: 'S',
+      background: 'B',
+      assessment: 'A',
+      recommendation: '',
+    })
+
+    vi.mocked(fetchMorningWorklist).mockResolvedValue({
+      title: '早查房工作清单',
+      generated_at: '2026-12-28T08:00:00',
+      signal_status: 'ok',
+      unavailable_sources: [],
+      metric_availability: BASE_ROSTER_OK.metric_availability,
+      blocked: false,
+      blocked_reason: '',
+      truncated: false,
+      total_authorized: 3,
+      cap: 200,
+      rows: [],
+      plain_text: 'morning',
+    })
+    vi.mocked(fetchSbarWorklist)
+      .mockResolvedValueOnce({
+        title: '值班交班清单（SBAR）',
+        generated_at: '2026-12-28T08:00:00',
+        signal_status: 'ok',
+        unavailable_sources: [],
+        items: [makeSbarItem(patA, false, 1000), makeSbarItem(patB, false, 1000)],
+        plain_text: 'SBAR-INIT',
+      })
+      .mockResolvedValueOnce({
+        title: '值班交班清单（SBAR）',
+        generated_at: '2026-12-28T08:01:00',
+        signal_status: 'ok',
+        unavailable_sources: [],
+        items: [makeSbarItem(patB, true, 10), makeSbarItem(patA, true, 20), makeSbarItem(patC, true, 30)],
+        plain_text: 'SBAR-BAC',
+      })
+    vi.mocked(updateWardHandoverOrder).mockResolvedValue({ updated: 2 })
+
+    const wrapper = track(
+      mount(WardWorklistsPane, {
+        props: {
+          patients: [patA, patB, patC],
+          windowKind: 'since_last',
+          sourceRevision: 0,
+        },
+      }),
+    )
+    await flushPromises()
+    await wrapper.get('[data-testid="wa-worklist-tab-sbar"]').trigger('click')
+    await flushPromises()
+
+    // 1. 将默认星标 B 上移至第一位 -> 保存 B(true, 10), A(true, 20) 且本地同步更新
+    await wrapper.get('[data-testid="wa-sbar-up-V-B"]').trigger('click')
+    await flushPromises()
+    expect(updateWardHandoverOrder).toHaveBeenLastCalledWith([
+      expect.objectContaining({ visit_id: 'V-B', shift_included: true, shift_sort_order: 10 }),
+      expect.objectContaining({ visit_id: 'V-A', shift_included: true, shift_sort_order: 20 }),
+    ])
+
+    // 2. 勾选新增患者 C -> 增量仅发 C(true, 30)，绝不重发 B/A 的旧序号 1000
+    await wrapper.get('[data-testid="wa-sbar-pick-V-C"] input').trigger('change')
+    await flushPromises()
+    const secondPut = vi.mocked(updateWardHandoverOrder).mock.calls.at(-1)?.[0]
+    expect(secondPut).toEqual([
+      expect.objectContaining({ visit_id: 'V-C', shift_included: true, shift_sort_order: 30 }),
+    ])
+
+    // 3. 刷新后卡片顺序保持 B、A、C
+    const cardIds = wrapper
+      .findAll('[data-testid^="wa-sbar-card-"]')
+      .map((el) => el.attributes('data-testid'))
+    expect(cardIds).toEqual(['wa-sbar-card-V-B', 'wa-sbar-card-V-A', 'wa-sbar-card-V-C'])
+  })
+
   it('静态红线守卫：CSS 零硬编码 hex / 零紫色 / 零旧变量；所有 .vue 文件严禁超过 1200 行且零原始 Emoji', () => {
     const css = readFileSync(resolve(currentDir, '../styles/ward-assistant.css'), 'utf8')
     expect(css).not.toMatch(/#[0-9a-fA-F]{3,8}\b/)

@@ -180,8 +180,18 @@ _NURSING_DRUG_NEGATION_RE = re.compile(
     r"准备(?:予|用|行|静滴|输注|给药)|待(?:用|给药|执行|静滴|输注))"
 )
 _NURSING_INTERRUPTION_RE = re.compile(r"(?:暂停|中止|中断|停止|未完成|未毕|拔针停止|改用他药)")
+_NURSING_COMPLETION_CUE_RE = re.compile(r"(?:完成|完毕|结束|输毕|滴毕|静滴毕|输注毕)")
+_NURSING_CONTINUATION_NOISE_RE = re.compile(
+    r"(?:已遵医嘱|遵医嘱|按医嘱|静脉滴注|静脉输注|静脉推注|静滴|静推|滴注|输注|输液|推注|"
+    r"给药|用药|口服|肌注|皮下注射|注射|泵入|输入|执行|已经|已|完成|完毕|结束|输毕|滴毕|"
+    r"静滴毕|输注毕|顺利|正常|无明显不适|无不适|无不良反应|未见不良反应|患者|病人|耐受良好|"
+    r"穿刺点无渗液|局部无红肿|按时|继续|予|给予|行|毕|后|时|的)"
+)
 _NURSING_ROUTE_CUE_RE = re.compile(
     r"(?:静脉滴注|静脉输注|静脉推注|静滴|静推|滴注|输注|输液|推注|给药|用药|口服|肌注|皮下注射|注射|泵入|输入|予|给予)"
+)
+_VALID_MED_EXECUTION_STATUSES = frozenset(
+    {"ordered", "started", "in_progress", "paused", "interrupted", "not_executed", "completed"}
 )
 _NURSING_EXECUTION_EVIDENCE_RE = re.compile(
     r"已(?:遵医嘱|按医嘱)?(?:完成)?(?:予|给予|行)?(?:静脉)?(?:滴注|输注|输液|静滴|静推|推注|给药|用药|口服|注射|肌注|皮下注射|泵入|输入|执行)|"
@@ -189,7 +199,7 @@ _NURSING_EXECUTION_EVIDENCE_RE = re.compile(
     r"(?:给药执行|执行给药|输液完毕|输注完毕|静滴完毕|给药完毕|用药完毕)"
 )
 _DRUG_STOP_WORDS_RE = re.compile(
-    r"(?:患者|病人|今日|今晨|今早|昨晚|昨夜|目前|当前|现|遵医嘱|按医嘱|医嘱|已|已经|完成|完毕|结束|"
+    r"(?:患者|病人|今日|今晨|今早|上午|下午|中午|傍晚|夜间|晚间|晨间|凌晨|昨晚|昨夜|目前|当前|现|遵医嘱|按医嘱|医嘱|已|已经|完成|完毕|结束|"
     r"继续|按时|顺利|正常|耐受良好|无明显不适|无不适|无不良反应|未见不良反应|观察|治疗|用药|给药|"
     r"静脉滴注|静脉输注|静脉推注|静滴|静推|输注|输液|口服|注射|肌注|皮下注射|泵入|输入|执行|"
     r"开立|新开|予|给予|行|经|后|时|中|的|及|并|与|等)"
@@ -1081,6 +1091,7 @@ def _build_deterministic_catalog(
 
     # 7) 会诊、护理与床旁摘录
     seen_note_ids: set[str] = set()
+    included_nursing_doc_ids: set[str] = set()
     note_count = 0
     for fact in (*ctx.facts, *ctx.bedside):
         if fact.fact_id in seen_note_ids or fact.superseded or fact.background_only:
@@ -1095,6 +1106,8 @@ def _build_deterministic_catalog(
         if note_count > 6:
             break
         primary = fact.sources[0]
+        if primary.table == "nursing_record" and primary.document_id:
+            included_nursing_doc_ids.add(str(primary.document_id).strip())
         is_consult = fact.kind == "会诊" or primary.table == "consultation_record"
         _append(
             category="consultation" if is_consult else "note",
@@ -1108,6 +1121,53 @@ def _build_deterministic_catalog(
             selected_by_default=True,
             is_order_only=False,
             sources=[render_source(s) for s in fact.sources],
+        )
+
+    # 7b) 窗口内未被床旁症状正则捕获的护理执行记录（确保纯给药/输注护理记录完整进入取材目录供语义核验）
+    nursing_extra = 0
+    for nrow in rows.get("nursing_record") or ():
+        if not isinstance(nrow, Mapping):
+            continue
+        st_txt = str(nrow.get("document_status") or nrow.get("status") or "").strip()
+        if st_txt in _INACTIVE_STATUSES:
+            continue
+        doc_id = str(nrow.get("document_id") or nrow.get("record_id") or "").strip()
+        if doc_id and doc_id in included_nursing_doc_ids:
+            continue
+        n_dt = next(
+            (
+                parse_time(nrow.get(c))
+                for c in ("record_datetime", "nursing_datetime", "nurse_sign_datetime", "submit_datetime", "update_time")
+                if parse_time(nrow.get(c)) is not None
+            ),
+            None,
+        )
+        if n_dt is None or n_dt < ctx.start or n_dt > ctx.end:
+            continue
+        n_body = str(
+            nrow.get("record_content") or nrow.get("nursing_content") or nrow.get("content") or ""
+        ).strip()
+        if not n_body:
+            continue
+        n_title = str(nrow.get("document_title") or nrow.get("record_title") or "护理记录").strip()
+        if doc_id:
+            included_nursing_doc_ids.add(doc_id)
+        nursing_extra += 1
+        if nursing_extra > 4:
+            break
+        n_time_str = stamp(n_dt)
+        _append(
+            category="note",
+            category_label="护理执行记录",
+            title=n_title,
+            summary=n_body[:180],
+            raw_text=n_body,
+            event_time=n_time_str,
+            table="nursing_record",
+            document_id=doc_id,
+            selected_by_default=True,
+            is_order_only=False,
+            sources=[{"table": "nursing_record", "document_id": doc_id, "title": n_title, "time": n_time_str, "role": "nursing"}],
         )
 
     # 8) 新增临床医嘱（明确标记 is_order_only=True，未证明已执行）
@@ -1617,6 +1677,25 @@ def _build_generate_prompt(
     if senior_payload is not None:
         pack["verified_senior_round_fact"] = senior_payload
 
+    has_nursing_source = any(item.table in _EXECUTION_PROOF_TABLES for item in selected_items)
+    med_exec_rule = (
+        "3. 医嘱≠执行与护理用药核验：若某条取材 is_order_only=true，仅可写“已开立/拟予/医嘱予……”，严禁写成“已输注/已给药/已静滴完成/已执行”。"
+        "涉及护理给药记录时，必须严格区分七种状态：ordered(已开立)、started(开始执行)、in_progress(执行中)、paused(暂停)、interrupted(中断)、not_executed(未执行)、completed(执行完成)；"
+        "严禁以其他药物的执行记录证明当前药物已完成，严禁将开始输注、执行中或中途暂停/中断写成已完成；"
+        "并在输出 JSON 的 medication_execution_evidence 数组中逐项列出涉及给药执行表述的药物名、claim_status、护理记录 source_id、逐字原文 evidence_quote、evidence_status 与 evidence_time。\n"
+        if has_nursing_source
+        else "3. 医嘱≠执行：若某条取材 is_order_only=true，仅可写“已开立/拟予/医嘱予……”，严禁写成“已输注/已给药/已静滴完成/已执行”。\n"
+    )
+    med_exec_schema = (
+        ',\n  "medication_execution_evidence": [\n'
+        '    {"paragraph_index": 0, "drug_name": "药物名", "claim_status": "completed", '
+        '"source_id": "<护理记录source_id>", "evidence_quote": "护理记录原文逐字摘录", '
+        '"evidence_status": "completed", "evidence_time": "09:45"}\n'
+        "  ]\n"
+        if has_nursing_source
+        else "\n"
+    )
+
     note_label = "上级医师查房记录" if bundle.note_type == "senior_round" else "日常病程记录"
     header = (
         f"[{DAILY_NOTE_SCHEMA_VERSION}|{DAILY_NOTE_PROMPT_VERSION}]\n"
@@ -1625,7 +1704,7 @@ def _build_generate_prompt(
         "必须严格遵守以下临床与合规红线：\n"
         "1. 仅允许使用 selected_sources 与 doctor_supplement 中出现的客观事实；严禁编造未出现的症状、查体或生命体征数值（has_structured_vitals=false，取材与补充无体温/血压/脉搏/呼吸数值时严禁出现 T 36.5℃、BP 120/80mmHg 等模板套话）。\n"
         "2. 每个段落必须标明 citation_ids，且只能使用 selected_sources 中存在的 source_id；若某段仅基于医生补充，可返回空数组 []。\n"
-        "3. 医嘱≠执行：若某条取材 is_order_only=true，仅可写“已开立/拟予/医嘱予……”，严禁写成“已输注/已给药/已静滴完成/已执行”。\n"
+        f"{med_exec_rule}"
         "4. 防机械复制：请围绕今日新变化、新检验检查与当前诊疗评估重新组织病程，严禁照抄昨日病程原句，严禁沿用昨日的“明日/昨日/错误术后天数”等过期相对日期。\n"
         "5. 若为上级医师查房记录，必须严格忠实于 verified_senior_round_fact 中的上级意见，不得擅自扩写或捏造诊断及手术指示。\n"
         f"6. 请同步提取明确的今日或明日/后续诊疗计划写入 extracted_plans，category 仅限 review|pending_report|consult|pre_op|discharge|memo；suggested_due_date 必须基于今日 {bundle.note_date.isoformat()} 与明日 {tomorrow_str} 填写合法 YYYY-MM-DD（今日事项填 {bundle.note_date.isoformat()}，明日事项填 {tomorrow_str}，严禁填写过往年份）。\n"
@@ -1638,7 +1717,8 @@ def _build_generate_prompt(
         "  ],\n"
         '  "extracted_plans": [\n'
         f'    {{"content": "明日复查血常规及电解质", "category": "review", "suggested_due_date": "{tomorrow_str}"}}\n'
-        "  ]\n"
+        "  ]"
+        f"{med_exec_schema}"
         "}\n\n"
         "脱敏输入材料：\n"
     )
@@ -2158,12 +2238,15 @@ def _extract_drug_keywords_for_claim(
 
     def _collect_from_segment(seg: str) -> None:
         stripped = _ORDER_EXECUTION_CLAIM_RE.sub(" ", seg)
+        stripped = re.sub(r"于?\s*\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?", " ", stripped)
+        stripped = re.sub(r"于?\s*\d{1,2}\s*[:：]\s*\d{2}(?:\s*[:：]\s*\d{2})?", " ", stripped)
+        stripped = re.sub(r"于?\s*\d{1,2}\s*[时点分]", " ", stripped)
         stripped = _DRUG_STOP_WORDS_RE.sub(" ", stripped)
         for token in re.split(r"[\s，,；;。！？、：:()（）\[\]【】]+", stripped):
             tok = token.strip()
             if len(tok) < 2:
                 continue
-            if re.fullmatch(r"\d+(?:\.\d+)?(?:mg|g|ml|ug|u|iu|次|天|日)?", tok, re.IGNORECASE):
+            if re.fullmatch(r"于?\d+(?:\.\d+)?(?:mg|g|ml|ug|u|iu|次|天|日|时|点|分)?", tok, re.IGNORECASE):
                 continue
             for v in _normalize_drug_token(tok):
                 if v not in candidates:
@@ -2194,22 +2277,30 @@ def _has_affirmative_nursing_exec(segment: str) -> bool:
     return False
 
 
+def _has_affirmative_completion(segment: str) -> bool:
+    """判断单个分句内是否存在肯定性的完成/完毕表述（严格区分开始/执行中与执行完成）。"""
+    for m in _NURSING_COMPLETION_CUE_RE.finditer(segment):
+        prefix = segment[max(0, m.start() - 6) : m.start()]
+        if _NURSING_EXECUTION_NEGATION_RE.search(prefix):
+            continue
+        return True
+    return False
+
+
 def _segment_mentions_any_drug(segment: str, drug_keywords: Sequence[str]) -> bool:
     compact = re.sub(r"\s+", "", segment).lower()
     return any(kw.lower() in compact for kw in drug_keywords)
 
 
-def _extract_segment_drug_tokens(segment: str) -> list[str]:
-    """从护理分句中提取潜在药物词，用于防止续接分句指向另一种药物。"""
-    cleaned = _NURSING_EXECUTION_EVIDENCE_RE.sub(" ", segment)
-    cleaned = _ORDER_EXECUTION_CLAIM_RE.sub(" ", cleaned)
-    cleaned = _DRUG_STOP_WORDS_RE.sub(" ", cleaned)
-    cleaned = re.sub(r"\b\d{1,2}[:：]\d{2}\b", " ", cleaned)
+def _extract_continuation_leftover_tokens(clause: str) -> list[str]:
+    """仅剥离时间与固定给药/完成动作词（绝不使用通配跨段正则），保留分句内可能出现的其他药物或主语。"""
+    cleaned = re.sub(r"\b\d{1,2}[:：]\d{2}\b", " ", clause)
     cleaned = re.sub(r"\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?", " ", cleaned)
+    cleaned = _NURSING_CONTINUATION_NOISE_RE.sub(" ", cleaned)
     tokens: list[str] = []
     for tok in re.split(r"[\s，,；;。！？、：:()（）\[\]【】]+", cleaned):
         t = tok.strip()
-        if len(t) < 2:
+        if not t:
             continue
         if re.fullmatch(r"\d+(?:\.\d+)?(?:mg|g|ml|ug|u|iu|次|天|日|分|时|小时|滴/分)?", t, re.IGNORECASE):
             continue
@@ -2217,12 +2308,12 @@ def _extract_segment_drug_tokens(segment: str) -> list[str]:
     return tokens
 
 
-def _clause_mentions_foreign_drug(clause: str, drug_keywords: Sequence[str]) -> bool:
-    """判断续接完成分句是否提到了与目标药物无关的其他药物。"""
+def _continuation_mentions_foreign_subject(clause: str, drug_keywords: Sequence[str]) -> bool:
+    """判断紧邻续接分句是否引入了与目标药物不同的药物或主体（如“09:45 静滴左氧氟沙星完成”中的“左氧氟沙星”）。"""
     if not drug_keywords:
         return False
     target_lowers = [kw.lower() for kw in drug_keywords]
-    for tok in _extract_segment_drug_tokens(clause):
+    for tok in _extract_continuation_leftover_tokens(clause):
         if any(kw in tok or tok in kw for kw in target_lowers):
             continue
         return True
@@ -2245,80 +2336,385 @@ def _clause_explicit_dates(segment: str, default_year: int) -> list[date]:
     return found
 
 
+def _normalize_medication_execution_evidence(raw_items: Any) -> list[dict[str, Any]]:
+    """归一化主 LLM 或独立语义复核返回的结构化用药执行证据。"""
+    if not isinstance(raw_items, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, Mapping):
+            continue
+        source_id = str(item.get("source_id") or "").strip()
+        drug_name = str(item.get("drug_name") or "").strip()
+        evidence_quote = str(item.get("evidence_quote") or "").strip()
+        claim_status = str(item.get("claim_status") or "").strip().lower()
+        evidence_status = str(item.get("evidence_status") or "").strip().lower()
+        if evidence_status not in _VALID_MED_EXECUTION_STATUSES:
+            evidence_status = ""
+        if claim_status not in _VALID_MED_EXECUTION_STATUSES:
+            claim_status = ""
+        para_idx_raw = item.get("paragraph_index")
+        para_idx = int(para_idx_raw) if isinstance(para_idx_raw, int) and not isinstance(para_idx_raw, bool) else None
+        same_drug_event = item.get("same_drug_event")
+        supports_claim = item.get("supports_claim")
+        out.append(
+            {
+                "paragraph_index": para_idx,
+                "drug_name": drug_name,
+                "claim_status": claim_status,
+                "source_id": source_id,
+                "evidence_quote": evidence_quote,
+                "evidence_status": evidence_status,
+                "evidence_time": str(item.get("evidence_time") or "").strip(),
+                "same_drug_event": bool(same_drug_event) if isinstance(same_drug_event, bool) else None,
+                "supports_claim": bool(supports_claim) if isinstance(supports_claim, bool) else None,
+                "reason": str(item.get("reason") or "").strip(),
+            }
+        )
+    return out
+
+
+def _quote_exists_in_nursing_item(quote: str, nursing_item: DailyNoteSourceItem) -> bool:
+    """程序强验真：模型摘录的 evidence_quote 必须真实存在于所引护理记录原文中（禁止以自生成内容自证）。"""
+    clean_quote = re.sub(r"\s+", "", str(quote or ""))
+    if len(clean_quote) < 4:
+        return False
+    compact_raw = re.sub(r"\s+", "", str(nursing_item.raw_text or ""))
+    return clean_quote in compact_raw
+
+
+def _nursing_text_proves_drug_execution(
+    field_text: str,
+    drug_keywords: Sequence[str],
+    *,
+    requires_completion: bool = True,
+    claim_mentions_today: bool = False,
+    note_date: date | None = None,
+) -> bool:
+    """程序侧安全底线核验：严格区分开始/执行中/暂停/中断与执行完成，严禁他药或暂停事件误放行。"""
+    if not field_text:
+        return False
+    for raw_sent in re.split(r"[。；;！？\n]+", field_text):
+        sent = raw_sent.strip()
+        if not sent:
+            continue
+        if claim_mentions_today and note_date is not None:
+            sent_dates = _clause_explicit_dates(sent, note_date.year)
+            if sent_dates and note_date not in sent_dates:
+                continue
+
+        clauses = [c.strip() for c in re.split(r"[，,]+", sent) if c.strip()]
+        if not clauses:
+            continue
+
+        # 1) 同分句直接同现：同分句含目标药名 + 与主张匹配的肯定动作（若主张已完成，必须有明确完成词），
+        #    且该分句及同句后续分句不得出现暂停/中断/未完成（不把“因皮疹暂停/已暂停”误判成他药）
+        for idx, clause in enumerate(clauses):
+            if _NURSING_DRUG_NEGATION_RE.search(clause) or _NURSING_INTERRUPTION_RE.search(clause):
+                continue
+            if drug_keywords and not _segment_mentions_any_drug(clause, drug_keywords):
+                continue
+            has_action = (
+                _has_affirmative_completion(clause) and bool(_NURSING_ROUTE_CUE_RE.search(clause) or _has_affirmative_nursing_exec(clause))
+                if requires_completion
+                else _has_affirmative_nursing_exec(clause)
+            )
+            if not has_action:
+                continue
+            # 同一句子后续若出现任何暂停/中断/停止/未完成，采取安全闭合（fail-closed）不判已完成
+            if any(_NURSING_INTERRUPTION_RE.search(later) for later in clauses[idx + 1 :]):
+                continue
+            return True
+
+        # 2) 同句紧邻续接（如“09:00 予头孢曲松静滴，09:45 输注完毕”）：
+        #    前分句含目标药名+给药途径且无否定/中断；后分句含肯定完成词、无否定/中断、且剥离时间与固定动作词后不得残留其他药名/主语；
+        #    同句后续分句亦不得出现暂停/中断
+        if drug_keywords and len(clauses) >= 2:
+            for idx in range(len(clauses) - 1):
+                c1 = clauses[idx]
+                c2 = clauses[idx + 1]
+                if (
+                    _NURSING_DRUG_NEGATION_RE.search(c1)
+                    or _NURSING_INTERRUPTION_RE.search(c1)
+                    or _NURSING_DRUG_NEGATION_RE.search(c2)
+                    or _NURSING_INTERRUPTION_RE.search(c2)
+                ):
+                    continue
+                if not (_segment_mentions_any_drug(c1, drug_keywords) and _NURSING_ROUTE_CUE_RE.search(c1)):
+                    continue
+                if requires_completion:
+                    if not _has_affirmative_completion(c2):
+                        continue
+                elif not _has_affirmative_nursing_exec(c2):
+                    continue
+                if _continuation_mentions_foreign_subject(c2, drug_keywords):
+                    continue
+                if any(_NURSING_INTERRUPTION_RE.search(later) for later in clauses[idx + 2 :]):
+                    continue
+                return True
+
+    return False
+
+
 def _nursing_item_proves_drug_execution(
     nursing_item: DailyNoteSourceItem,
     drug_keywords: Sequence[str],
     *,
+    requires_completion: bool = True,
     claim_mentions_today: bool = False,
     note_date: date | None = None,
 ) -> bool:
-    """按单个给药事件核验护理记录：药名、肯定执行动作与时间须归属同一事件，排除否定/暂缓/他药替代证明。"""
-    # 若草稿明确主张“今日/今晨”已执行，而护理记录事件日期明确早于/异于 note_date，则不能作为今日执行证明
+    """按单个给药事件核验护理记录：药名、肯定执行状态与时间须归属同一事件，排除开始/暂停/中断/他药替代证明。"""
     if claim_mentions_today and note_date is not None:
         ev_dt = parse_time(nursing_item.event_time)
         if ev_dt is not None and ev_dt.date() != note_date:
             return False
 
-    # 逐字段、逐句独立核验，避免 raw_text 与 summary 或不同句子间错误拼接
-    fields = [str(nursing_item.raw_text or "").strip(), str(nursing_item.summary or "").strip()]
-    for field_text in fields:
-        if not field_text:
+    # 优先以完整 raw_text 逐句核验；仅当 raw_text 为空时回退 summary
+    primary_text = str(nursing_item.raw_text or "").strip() or str(nursing_item.summary or "").strip()
+    return _nursing_text_proves_drug_execution(
+        primary_text,
+        drug_keywords,
+        requires_completion=requires_completion,
+        claim_mentions_today=claim_mentions_today,
+        note_date=note_date,
+    )
+
+
+def _evaluate_llm_medication_evidence_for_claim(
+    *,
+    para_idx: int,
+    full_sentence: str,
+    drug_keywords: Sequence[str],
+    requires_completion: bool,
+    claim_mentions_today: bool,
+    note_date: date,
+    cited_nursing_by_id: Mapping[str, DailyNoteSourceItem],
+    medication_execution_evidence: Sequence[Mapping[str, Any]],
+) -> tuple[bool | None, str]:
+    """结合 LLM 医学语义提取/复核结果与程序原文验真：
+    - 优先采信 LLM 提取的 drug_name（须真实出现在当前草稿句中），不因正则误切时间词导致正例漏匹配；
+    - 返回 (False, reason)：LLM 明确指出非已完成/非同药/冲突，或引用不实 -> 必须拦截标待核实；
+    - 返回 (True, '')：LLM 语义确认同药已完成，且程序核实原文引文真实存在且未触发中断/他药安全底线 -> 放行；
+    - 返回 (None, '')：未命中对应 LLM 结构化语义记录 -> 交由程序底线核验。
+    """
+    if not medication_execution_evidence:
+        return None, ""
+
+    compact_sent = re.sub(r"\s+", "", str(full_sentence or "")).lower()
+    matched_entries: list[Mapping[str, Any]] = []
+    for entry in medication_execution_evidence:
+        ep_idx = entry.get("paragraph_index")
+        if ep_idx is not None and ep_idx != para_idx:
             continue
-        for raw_sent in re.split(r"[。；;！？\n]+", field_text):
-            sent = raw_sent.strip()
+        e_drug = str(entry.get("drug_name") or "").strip()
+        e_drug_l = e_drug.lower()
+        if e_drug_l:
+            in_sentence = any(v.lower() in compact_sent for v in _normalize_drug_token(e_drug))
+            in_keywords = any(kw.lower() in e_drug_l or e_drug_l in kw.lower() for kw in drug_keywords)
+            if not (in_sentence or in_keywords):
+                continue
+        matched_entries.append(entry)
+
+    if not matched_entries:
+        return None, ""
+
+    for entry in matched_entries:
+        sid = str(entry.get("source_id") or "").strip()
+        e_drug = str(entry.get("drug_name") or "").strip()
+        ev_status = str(entry.get("evidence_status") or "").strip().lower()
+        quote = str(entry.get("evidence_quote") or "").strip()
+        same_event = entry.get("same_drug_event")
+        supports = entry.get("supports_claim")
+        reason = str(entry.get("reason") or "").strip()
+
+        if same_event is False or supports is False:
+            return False, reason or "语义复核提示护理记录不支持该药物已执行完成"
+        if requires_completion and ev_status and ev_status != "completed":
+            status_labels = {
+                "ordered": "仅已开立",
+                "started": "仅开始执行",
+                "in_progress": "执行中",
+                "paused": "已暂停",
+                "interrupted": "已中断",
+                "not_executed": "未执行",
+            }
+            return False, f"护理记录语义状态为「{status_labels.get(ev_status, ev_status)}」，不可表述为已完成"
+        if not requires_completion and ev_status in {"ordered", "not_executed", "paused", "interrupted"}:
+            return False, f"护理记录语义状态为「{ev_status}」，不支持已执行表述"
+
+        nursing_item = cited_nursing_by_id.get(sid)
+        if nursing_item is None:
+            continue
+        if not _quote_exists_in_nursing_item(quote, nursing_item):
+            continue
+        # 程序强把关：以 LLM 提取且经草稿句验证的 drug_name（或回退正则词）核验护理记录原文不触发暂停/他药/非当日违背
+        verify_keywords = _normalize_drug_token(e_drug) if e_drug else tuple(drug_keywords)
+        if _nursing_item_proves_drug_execution(
+            nursing_item,
+            verify_keywords,
+            requires_completion=requires_completion,
+            claim_mentions_today=claim_mentions_today,
+            note_date=note_date,
+        ):
+            if ev_status == "completed" or (not requires_completion and ev_status in {"started", "in_progress", "completed"}):
+                return True, ""
+
+    return False, "所引护理记录缺少与草稿一致的同药原文执行证据"
+
+
+async def _verify_ambiguous_medication_executions_with_llm(
+    *,
+    paragraphs: Sequence[Mapping[str, Any]],
+    allowed_source_ids: Sequence[str],
+    catalog_by_id: Mapping[str, DailyNoteSourceItem],
+    existing_evidence: Sequence[Mapping[str, Any]],
+    bundle: _PreparedContextBundle,
+    identities: Sequence[str],
+    patient_names: Sequence[str],
+    staff_names: Sequence[str],
+    llm_caller: Callable[..., Any] | Any | None,
+    timeout_seconds: float,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """仅当段落存在给药执行主张且引用了护理记录、主 LLM 未提供充分语义依据时，发起至多 1 次批量语义复核（控消耗，不逐段重复调用）。"""
+    allowed_set = set(allowed_source_ids)
+    tasks_to_verify: list[dict[str, Any]] = []
+
+    for idx, raw_para in enumerate(paragraphs):
+        text = str(raw_para.get("text") or "").strip()
+        if not text:
+            continue
+        valid_cids = [
+            str(cid).strip()
+            for cid in (raw_para.get("citation_ids") or ())
+            if str(cid or "").strip() in allowed_set and str(cid or "").strip() in catalog_by_id
+        ]
+        cited_items = [catalog_by_id[cid] for cid in valid_cids]
+        cited_nursing = [item for item in cited_items if item.table in _EXECUTION_PROOF_TABLES]
+        if not cited_nursing:
+            continue
+        cited_orders = [item for item in cited_items if item.is_order_only]
+
+        for full_sent in re.split(r"[。；;！？\n]+", text):
+            sent = full_sent.strip()
             if not sent:
                 continue
-            if claim_mentions_today and note_date is not None:
-                sent_dates = _clause_explicit_dates(sent, note_date.year)
-                if sent_dates and note_date not in sent_dates:
+            for clause in re.split(r"[，,]+", sent):
+                sub = clause.strip()
+                if not sub:
                     continue
-
-            clauses = [c.strip() for c in re.split(r"[，,]+", sent) if c.strip()]
-            if not clauses:
-                continue
-
-            # 1) 同分句直接同现：同一分句同时包含目标药名与肯定执行动作，且该分句无否定/暂缓/中断
-            for idx, clause in enumerate(clauses):
-                if _NURSING_DRUG_NEGATION_RE.search(clause):
+                exec_match = _ORDER_EXECUTION_CLAIM_RE.search(sub)
+                if not exec_match:
                     continue
-                if not _has_affirmative_nursing_exec(clause):
+                prefix = sub[max(0, exec_match.start() - 6) : exec_match.start()]
+                if _NURSING_EXECUTION_NEGATION_RE.search(prefix):
                     continue
-                if drug_keywords and not _segment_mentions_any_drug(clause, drug_keywords):
-                    continue
-                # 若同句后续分句明确写明该给药中断/暂停（且未指代其他药），不能认定已完成
-                interrupted = any(
-                    _NURSING_INTERRUPTION_RE.search(later)
-                    and not _clause_mentions_foreign_drug(later, drug_keywords)
-                    for later in clauses[idx + 1 :]
+                drug_keywords = _extract_drug_keywords_for_claim(
+                    clause=sub,
+                    full_sentence=sent,
+                    claim_match=exec_match,
+                    cited_order_items=cited_orders,
                 )
-                if interrupted:
+                # 主 LLM 已给出匹配本段落且含合法 evidence_status 的条目则直接复用，不再二次调用
+                already_covered = any(
+                    (e.get("paragraph_index") in (None, idx))
+                    and bool(e.get("evidence_status"))
+                    and bool(e.get("source_id") in {n.source_id for n in cited_nursing})
+                    for e in existing_evidence
+                )
+                if already_covered:
                     continue
-                return True
+                # 仅在护理正文存在多事件/状态歧义（多句、含逗号或多动作词/暂停词）时触发单次批量语义复核
+                ambiguous_nursing = any(
+                    bool(re.search(r"[，,。；;]", n.raw_text or ""))
+                    or bool(_NURSING_INTERRUPTION_RE.search(n.raw_text or ""))
+                    or bool(_NURSING_DRUG_NEGATION_RE.search(n.raw_text or ""))
+                    for n in cited_nursing
+                )
+                if not ambiguous_nursing:
+                    continue
+                tasks_to_verify.append(
+                    {
+                        "paragraph_index": idx,
+                        "claim_text": _redact_full_then_truncate(
+                            sub,
+                            max_chars=180,
+                            admission_dt=bundle.admission_dt,
+                            identities=identities,
+                            patient_names=patient_names,
+                            staff_names=staff_names,
+                        ),
+                        "drug_name": drug_keywords[0] if drug_keywords else "",
+                        "requires_completion": bool(_NURSING_COMPLETION_CUE_RE.search(sub)),
+                        "nursing_sources": [
+                            {
+                                "source_id": n.source_id,
+                                "event_time": n.event_time,
+                                "text": _redact_full_then_truncate(
+                                    n.raw_text,
+                                    max_chars=480,
+                                    admission_dt=bundle.admission_dt,
+                                    identities=identities,
+                                    patient_names=patient_names,
+                                    staff_names=staff_names,
+                                ),
+                            }
+                            for n in cited_nursing
+                        ],
+                    }
+                )
 
-            # 2) 同句紧邻续接（如“09:00 予药物A 1.5g 静滴，09:45 输注完毕”）：
-            #    前分句含目标药名+给药途径且无否定；后分句含肯定执行完成且无否定、无其他药名
-            if drug_keywords and len(clauses) >= 2:
-                for idx in range(len(clauses) - 1):
-                    c1 = clauses[idx]
-                    c2 = clauses[idx + 1]
-                    if _NURSING_DRUG_NEGATION_RE.search(c1) or _NURSING_DRUG_NEGATION_RE.search(c2):
-                        continue
-                    if not (_segment_mentions_any_drug(c1, drug_keywords) and _NURSING_ROUTE_CUE_RE.search(c1)):
-                        continue
-                    if not _has_affirmative_nursing_exec(c2):
-                        continue
-                    if _clause_mentions_foreign_drug(c2, drug_keywords):
-                        continue
-                    interrupted = any(
-                        _NURSING_INTERRUPTION_RE.search(later)
-                        and not _clause_mentions_foreign_drug(later, drug_keywords)
-                        for later in clauses[idx + 2 :]
-                    )
-                    if interrupted:
-                        continue
-                    return True
+    if not tasks_to_verify:
+        return list(existing_evidence), None
 
-    return False
+    verify_prompt = (
+        f"[{DAILY_NOTE_SCHEMA_VERSION}|med-exec-semantic-verify-v1]\n"
+        "你是临床用药执行语义核验助手。请逐项判断 nursing_sources 中的原文是否真实支持 claim_text 对目标药物的执行状态主张。\n"
+        "严格遵守：\n"
+        "1. evidence_status 仅限七种状态：ordered(已开立)|started(开始执行)|in_progress(执行中)|paused(暂停)|interrupted(中断)|not_executed(未执行)|completed(执行完成)。\n"
+        "2. 严禁以其他药物的执行完成证明目标药物已完成（same_drug_event 必须为 false）。\n"
+        "3. 严禁将仅开始输注、执行中、因不良反应暂停或中断判定为 completed。\n"
+        "4. evidence_quote 必须从对应护理记录 text 中逐字摘录，禁止改写或凭草稿自证。\n"
+        "5. 存在歧义或证据不足时，supports_claim 必须为 false。\n"
+        "仅输出严格 JSON：\n"
+        '{"verdicts":[{"paragraph_index":0,"drug_name":"药物名","source_id":"<source_id>",'
+        '"evidence_quote":"原文逐字摘录","evidence_status":"completed","same_drug_event":true,'
+        '"supports_claim":true,"reason":"简短理由"}]}\n\n'
+        "待核验清单：\n"
+        + json.dumps({"items": tasks_to_verify}, ensure_ascii=False, separators=(",", ":"))
+    )
+    _verify_outbound_privacy(verify_prompt, identities=identities, staff_names=staff_names)
+
+    try:
+        parsed_verify, verify_meta = await _invoke_llm_json(
+            verify_prompt,
+            llm_caller=llm_caller,
+            timeout_seconds=min(timeout_seconds, 20.0),
+        )
+    except DailyNoteError:
+        # 语义复核调用失败/超时 -> 安全闭合，返回明确的失败条目阻止静默放行
+        failed_entries = [
+            {
+                "paragraph_index": t["paragraph_index"],
+                "drug_name": t["drug_name"],
+                "source_id": "",
+                "evidence_quote": "",
+                "evidence_status": "",
+                "same_drug_event": False,
+                "supports_claim": False,
+                "reason": "用药执行语义复核未能完成，请医师对照护理执行单人工核实",
+            }
+            for t in tasks_to_verify
+        ]
+        return [*existing_evidence, *failed_entries], None
+
+    verdicts_raw = parsed_verify.get("verdicts")
+    if not isinstance(verdicts_raw, list):
+        # 兼容单用途测试桩（未返回 verdicts 键）时交由程序安全底线裁决
+        return list(existing_evidence), verify_meta
+
+    normalized_verdicts = _normalize_medication_execution_evidence(verdicts_raw)
+    return [*existing_evidence, *normalized_verdicts], verify_meta
 
 
 def run_five_layer_quality_checks(
@@ -2332,6 +2728,7 @@ def run_five_layer_quality_checks(
     note_date: date,
     hospital_day: int | None = None,
     post_op_days: int | None = None,
+    medication_execution_evidence: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """5 重确定性后置安全巡检（程序强校验，绝不信任模型自称）：
 
@@ -2454,28 +2851,47 @@ def run_five_layer_quality_checks(
                         claim_match=exec_match,
                         cited_order_items=cited_order_items,
                     )
+                    requires_completion = bool(_NURSING_COMPLETION_CUE_RE.search(sub))
                     claim_mentions_today = bool(
                         re.search(r"(?:今日|今天|今晨|今早|当日|当天)", sub)
                     )
-                    matched_nursing = any(
-                        _nursing_item_proves_drug_execution(
-                            n_item,
-                            drug_keywords,
-                            claim_mentions_today=claim_mentions_today,
-                            note_date=note_date,
-                        )
-                        for n_item in cited_nursing_items
+                    cited_nursing_by_id = {n_item.source_id: n_item for n_item in cited_nursing_items}
+                    llm_verdict, llm_reason = _evaluate_llm_medication_evidence_for_claim(
+                        para_idx=idx,
+                        full_sentence=sent,
+                        drug_keywords=drug_keywords,
+                        requires_completion=requires_completion,
+                        claim_mentions_today=claim_mentions_today,
+                        note_date=note_date,
+                        cited_nursing_by_id=cited_nursing_by_id,
+                        medication_execution_evidence=medication_execution_evidence,
                     )
+                    if llm_verdict is True:
+                        matched_nursing = True
+                    elif llm_verdict is False:
+                        matched_nursing = False
+                    else:
+                        matched_nursing = any(
+                            _nursing_item_proves_drug_execution(
+                                n_item,
+                                drug_keywords,
+                                requires_completion=requires_completion,
+                                claim_mentions_today=claim_mentions_today,
+                                note_date=note_date,
+                            )
+                            for n_item in cited_nursing_items
+                        )
                     if not matched_nursing:
                         drug_hint = f"对应药物（{drug_keywords[0]}）的" if drug_keywords else ""
+                        detail_suffix = f"（{llm_reason}）" if llm_reason else ""
                         msg = (
-                            f"第 {idx + 1} 段出现“{phrase}”，所引用的护理记录未包含{drug_hint}给药/输注执行证据，"
-                            "无关护理记录不能作为给药执行依据，请核实护理执行记录。"
+                            f"第 {idx + 1} 段出现“{phrase}”，所引用的护理记录未包含{drug_hint}有效同药给药执行完成证据"
+                            f"{detail_suffix}，开始输注、中途暂停或其他药物记录不可作为已完成依据，请核实护理执行记录。"
                         )
                         order_execution_warnings.append(msg)
                         _append_verify_reason(
                             para,
-                            f"出现“{phrase}”但护理记录缺少{drug_hint}同药给药执行证据，请核实",
+                            f"出现“{phrase}”但护理记录缺少{drug_hint}同药给药执行依据{detail_suffix}，请核实",
                         )
 
         # --- 巡检 4：过期相对日期与术后天数巡检 ---
@@ -2824,8 +3240,30 @@ async def generate_daily_note(
         parsed.get("extracted_plans"),
         note_date=bundle.note_date,
     )
+    med_exec_evidence = _normalize_medication_execution_evidence(
+        parsed.get("medication_execution_evidence")
+    )
+    med_exec_evidence, verify_model_info = await _verify_ambiguous_medication_executions_with_llm(
+        paragraphs=raw_paragraphs,
+        allowed_source_ids=effective_ids,
+        catalog_by_id=bundle.catalog_by_id,
+        existing_evidence=med_exec_evidence,
+        bundle=bundle,
+        identities=bundle.identities,
+        patient_names=bundle.patient_names,
+        staff_names=outbound_staff,
+        llm_caller=llm_caller,
+        timeout_seconds=timeout_seconds,
+    )
+    if verify_model_info:
+        model_info = {
+            **model_info,
+            "prompt_tokens": int(model_info.get("prompt_tokens") or 0) + int(verify_model_info.get("prompt_tokens") or 0),
+            "completion_tokens": int(model_info.get("completion_tokens") or 0) + int(verify_model_info.get("completion_tokens") or 0),
+            "total_tokens": int(model_info.get("total_tokens") or 0) + int(verify_model_info.get("total_tokens") or 0),
+        }
 
-    # 5) 5 重确定性后置巡检
+    # 5) 5 重确定性后置巡检（结合 LLM 语义证据与程序原文真值底线）
     checked_paragraphs, citations, quality_checks = run_five_layer_quality_checks(
         paragraphs=raw_paragraphs,
         allowed_source_ids=effective_ids,
@@ -2836,6 +3274,7 @@ async def generate_daily_note(
         note_date=bundle.note_date,
         hospital_day=bundle.ctx.day,
         post_op_days=bundle.post_op_days,
+        medication_execution_evidence=med_exec_evidence,
     )
 
     raw_title = str(parsed.get("title") or "").strip()
@@ -2991,6 +3430,29 @@ async def rewrite_daily_note(
     else:
         merged_paragraphs = rewritten_raw
 
+    med_exec_evidence = _normalize_medication_execution_evidence(
+        parsed.get("medication_execution_evidence")
+    )
+    med_exec_evidence, verify_model_info = await _verify_ambiguous_medication_executions_with_llm(
+        paragraphs=merged_paragraphs,
+        allowed_source_ids=effective_ids,
+        catalog_by_id=bundle.catalog_by_id,
+        existing_evidence=med_exec_evidence,
+        bundle=bundle,
+        identities=bundle.identities,
+        patient_names=bundle.patient_names,
+        staff_names=outbound_staff,
+        llm_caller=llm_caller,
+        timeout_seconds=timeout_seconds,
+    )
+    if verify_model_info:
+        model_info = {
+            **model_info,
+            "prompt_tokens": int(model_info.get("prompt_tokens") or 0) + int(verify_model_info.get("prompt_tokens") or 0),
+            "completion_tokens": int(model_info.get("completion_tokens") or 0) + int(verify_model_info.get("completion_tokens") or 0),
+            "total_tokens": int(model_info.get("total_tokens") or 0) + int(verify_model_info.get("total_tokens") or 0),
+        }
+
     effective_senior_opinion = (
         str(verified_senior_fact.get("opinion") or "").strip()
         if verified_senior_fact is not None
@@ -3006,6 +3468,7 @@ async def rewrite_daily_note(
         note_date=bundle.note_date,
         hospital_day=bundle.ctx.day,
         post_op_days=bundle.post_op_days,
+        medication_execution_evidence=med_exec_evidence,
     )
 
     if paragraph_index is not None:

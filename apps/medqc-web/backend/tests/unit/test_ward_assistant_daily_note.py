@@ -1938,3 +1938,175 @@ def test_codex_r3_issue1_same_nursing_record_multi_drug_event_isolation():
         assert paras[0]["needs_verify"] is False
         assert checks["order_execution_warnings"] == []
 
+
+@pytest.mark.asyncio
+async def test_codex_r4_1_nursing_medication_execution_llm_semantics_and_program_truth_gate(monkeypatch):
+    """Codex R4 #1 永久回归：区分开始/执行中/暂停/他药完成与同药输注完毕；复核 LLM 语义复用、单次批量复核、防自证与失败闭合。"""
+
+    def _src(sid: str, table: str, text: str, *, is_order: bool = False) -> svc.DailyNoteSourceItem:
+        return svc.DailyNoteSourceItem(
+            sid,
+            1,
+            "order" if is_order else "nursing",
+            "医嘱" if is_order else "护理记录",
+            "医嘱" if is_order else "护理记录",
+            text[:80],
+            text,
+            text[:80],
+            "2026-04-04T09:00:00",
+            table,
+            sid,
+            True,
+            is_order,
+            (),
+        )
+
+    order_ceft = _src("order:inpat_drug_order:ceft:11111111", "inpat_drug_order", "头孢曲松，静滴医嘱", is_order=True)
+
+    # 1) Codex R3 repro.py 全部 4 组反例必须拦截 + 1 组同药输注完毕正例通过
+    r3_negatives = [
+        "09:00 予头孢曲松静滴，09:45 静滴左氧氟沙星完成。",
+        "09:00 头孢曲松已静滴，因皮疹暂停。",
+        "09:00 予头孢曲松静滴。",
+        "09:00 头孢曲松已静滴，已暂停。",
+    ]
+    for idx, n_text in enumerate(r3_negatives):
+        n_item = _src(f"nursing:nursing_record:r4neg-{idx}:aaaa000{idx}", "nursing_record", n_text)
+        paras, _, checks = svc.run_five_layer_quality_checks(
+            paragraphs=[{"text": "头孢曲松已静滴完成。", "citation_ids": [order_ceft.source_id, n_item.source_id]}],
+            allowed_source_ids=[order_ceft.source_id, n_item.source_id],
+            catalog_by_id={order_ceft.source_id: order_ceft, n_item.source_id: n_item},
+            yesterday_course_text="",
+            doctor_supplement="",
+            note_date=TODAY,
+        )
+        assert checks["passed"] is False, f"应拦截: {n_text}"
+        assert paras[0]["needs_verify"] is True
+        assert len(checks["order_execution_warnings"]) == 1
+
+    n_ok = _src("nursing:nursing_record:r4pos:bbbb0001", "nursing_record", "09:00 予头孢曲松静滴，09:45 输注完毕。")
+    for ok_claim in ("头孢曲松已静滴完成。", "今晨09:00予头孢曲松静滴，于09:45输注完毕。"):
+        p_ok, _, q_ok = svc.run_five_layer_quality_checks(
+            paragraphs=[{"text": ok_claim, "citation_ids": [order_ceft.source_id, n_ok.source_id]}],
+            allowed_source_ids=[order_ceft.source_id, n_ok.source_id],
+            catalog_by_id={order_ceft.source_id: order_ceft, n_ok.source_id: n_ok},
+            yesterday_course_text="",
+            doctor_supplement="",
+            note_date=TODAY,
+        )
+        assert q_ok["passed"] is True, f"正例不应误拦截: {ok_claim}"
+        assert p_ok[0]["needs_verify"] is False
+
+    # 2) 程序防自证：即便 LLM 声称 completed，但引文不存在于护理原文或指向暂停文本 -> 程序必须拦截
+    n_paused = _src("nursing:nursing_record:r4pause:cccc0001", "nursing_record", "09:00 头孢曲松已静滴，因皮疹暂停。")
+    p_fake, _, q_fake = svc.run_five_layer_quality_checks(
+        paragraphs=[{"text": "头孢曲松已静滴完成。", "citation_ids": [order_ceft.source_id, n_paused.source_id]}],
+        allowed_source_ids=[order_ceft.source_id, n_paused.source_id],
+        catalog_by_id={order_ceft.source_id: order_ceft, n_paused.source_id: n_paused},
+        yesterday_course_text="",
+        doctor_supplement="",
+        note_date=TODAY,
+        medication_execution_evidence=[
+            {
+                "paragraph_index": 0,
+                "drug_name": "头孢曲松",
+                "claim_status": "completed",
+                "source_id": n_paused.source_id,
+                "evidence_quote": "09:00 头孢曲松已静滴完成",  # 伪造引文，原文中不存在
+                "evidence_status": "completed",
+                "same_drug_event": True,
+                "supports_claim": True,
+            }
+        ],
+    )
+    assert q_fake["passed"] is False
+    assert p_fake[0]["needs_verify"] is True
+
+    # 3) 端到端 generate_daily_note：主 LLM 已给出结构化语义证据时复用（仅 1 次调用，不重复调模型）；
+    #    若主 LLM 未提供且护理记录有歧义，则触发至多 1 次批量语义复核，复核超时/异常必须 fail-closed
+    rows = _make_sample_rows()
+    rows["nursing_record"] = [
+        {
+            "document_id": "nr-r4-1",
+            "document_title": "护理执行记录",
+            "record_datetime": "2026-04-04T09:15:00",
+            "record_content": "09:00 头孢曲松已静滴，因皮疹暂停。",
+        }
+    ]
+    _patch_rows(monkeypatch, rows)
+    prep = svc.prepare_daily_note(CASE, note_type="daily_course", window="24", now=NOW)
+    nursing_sid = next(s["source_id"] for s in prep["sources"] if s["table"] == "nursing_record")
+
+    # 3a) 主 LLM 复用返回 evidence_status="paused" -> 仅 1 次 LLM 调用，直接拦截标待核实
+    calls_reuse: list[str] = []
+
+    async def llm_reuse(prompt: str, **kwargs):
+        calls_reuse.append(prompt)
+        return {
+            "content": json.dumps(
+                {
+                    "title": "2026-04-04 日常病程记录",
+                    "paragraphs": [{"text": "头孢曲松已静滴完成。", "citation_ids": [nursing_sid]}],
+                    "extracted_plans": [],
+                    "medication_execution_evidence": [
+                        {
+                            "paragraph_index": 0,
+                            "drug_name": "头孢曲松",
+                            "claim_status": "completed",
+                            "source_id": nursing_sid,
+                            "evidence_quote": "09:00 头孢曲松已静滴，因皮疹暂停。",
+                            "evidence_status": "paused",
+                            "evidence_time": "09:00",
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            )
+        }
+
+    res_reuse = await svc.generate_daily_note(
+        CASE,
+        note_type="daily_course",
+        window="24",
+        selected_source_ids=[nursing_sid],
+        expected_catalog_version=prep["catalog_version"],
+        now=NOW,
+        llm_caller=llm_reuse,
+    )
+    assert len(calls_reuse) == 1
+    assert res_reuse["quality_checks"]["passed"] is False
+    assert res_reuse["paragraphs"][0]["needs_verify"] is True
+    assert "已暂停" in res_reuse["quality_checks"]["order_execution_warnings"][0]
+
+    # 3b) 主 LLM 遗漏语义字段且复核调用失败 -> 至多 1 次复核调用（总计 2 次），fail-closed 标待核实
+    calls_fail: list[str] = []
+
+    async def llm_verify_fail(prompt: str, **kwargs):
+        calls_fail.append(prompt)
+        if len(calls_fail) == 1:
+            return {
+                "content": json.dumps(
+                    {
+                        "title": "2026-04-04 日常病程记录",
+                        "paragraphs": [{"text": "头孢曲松已静滴完成。", "citation_ids": [nursing_sid]}],
+                        "extracted_plans": [],
+                    },
+                    ensure_ascii=False,
+                )
+            }
+        raise RuntimeError("verify_timeout")
+
+    res_fail = await svc.generate_daily_note(
+        CASE,
+        note_type="daily_course",
+        window="24",
+        selected_source_ids=[nursing_sid],
+        expected_catalog_version=prep["catalog_version"],
+        now=NOW,
+        llm_caller=llm_verify_fail,
+    )
+    assert len(calls_fail) == 2
+    assert res_fail["quality_checks"]["passed"] is False
+    assert res_fail["paragraphs"][0]["needs_verify"] is True
+
+

@@ -775,7 +775,7 @@ def test_state_draft_optimistic_lock_todo_idempotency_defer_and_isolation() -> N
         assert res1["skipped_count"] == 0
         todo_id = res1["created"][0]["todo_id"]
 
-        # 重复提交同内容（即使多了标点空格）应自动幂等防重
+        # 重复提交同日期同内容（即使多了标点空格）应自动幂等防重；不同执行日期允许独立存在
         res2 = store_mod.create_todos(
             actor_id="doc-A",
             institute_id="H1",
@@ -788,7 +788,7 @@ def test_state_draft_optimistic_lock_todo_idempotency_defer_and_isolation() -> N
                     "content": "复查血钾及心电图！",
                     "category": "review",
                     "source_type": "daily_note_plan",
-                    "due_date": "2026-12-28",
+                    "due_date": "2026-12-26",
                 }
             ],
             today=today,
@@ -2815,5 +2815,231 @@ def test_codex_r3_isolation_department_transfer_roster_and_todos_consistency(
         )
         assert prod_old_roster["summary"]["todo_counts"]["open_all"] == 0
         assert ("H1", "P_XFER", "V1") in require_calls
+
+
+def test_codex_r4_2_and_3_explicit_dates_and_cross_day_todo_dedup() -> None:
+    """Codex R4 #2 & #3 永久回归：
+    - #2 清洗列表序号不误删日期开头数字，准确识别 4月5日/2026-04-05/于4月5日/明日/2天后，并保留正常序号清洗；
+    - #3 连续两天相同复查计划分别独立存在（前一日 done/open 均不阻断次日候选与入待办），同日同来源仍保持幂等。
+    """
+    from app.database.models.cdm import DailyCourseRecord
+
+    cdm_eng = create_engine("sqlite:///:memory:")
+    _create_all_cdm_tables(cdm_eng)
+    DailyCourseRecord.__table__.create(cdm_eng)
+    _state_eng, StateSession = _make_state_session()
+
+    with cdm_eng.begin() as conn:
+        conn.execute(
+            InpatRegistration.__table__.insert().values(
+                institute_id="H1",
+                patient_id="P1",
+                visit_id="V1",
+                name="跨日复查患者",
+                admission_dept_name="心内科",
+                admission_datetime=datetime(2026, 4, 1, 9, 0, 0),
+            )
+        )
+
+    actor = {"actor_id": "doc-r4", "institute_id": "H1", "is_global_institute": False}
+
+    def _run_day(doc_id: str, doc_dt: datetime, content: str, query_now: datetime, sess) -> dict:
+        with cdm_eng.begin() as conn:
+            conn.execute(text("DELETE FROM daily_course_record"))
+            conn.execute(
+                DailyCourseRecord.__table__.insert().values(
+                    institute_id="H1",
+                    patient_id="P1",
+                    visit_id="V1",
+                    document_id=doc_id,
+                    document_title="日常病程记录",
+                    record_datetime=doc_dt,
+                    record_content=content,
+                )
+            )
+        return worklist_mod.build_tomorrow_worklist(
+            engine=cdm_eng,
+            actor=actor,
+            case_scope=None,
+            clinical_source_id="independent_cdm",
+            now=query_now,
+            session=sess,
+        )
+
+    with StateSession() as sess:
+        # #2 覆盖 5 种目标日期写法 + 正常列表序号清洗（"1. 4月5日..." / "（2）2026-04-05..."）+ 缺日期不猜测
+        for raw_plan, doc_day, expected_text in (
+            ("诊疗计划：4月5日复查血钾。", 4, "4月5日复查血钾"),
+            ("诊疗计划：2026-04-05复查血钾。", 4, "2026-04-05复查血钾"),
+            ("诊疗计划：于4月5日复查血钾。", 4, "于4月5日复查血钾"),
+            ("诊疗计划：明日复查血钾。", 4, "明日复查血钾"),
+            ("诊疗计划：2天后复查血钾。", 3, "2天后复查血钾"),
+            ("诊疗计划：1. 4月5日复查血钾。", 4, "4月5日复查血钾"),
+            ("诊疗计划：（2）2026-04-05复查血钾。", 4, "2026-04-05复查血钾"),
+        ):
+            res = _run_day(
+                f"DOC-{doc_day}-{expected_text}",
+                datetime(2026, 4, doc_day, 9, 0, 0),
+                raw_plan,
+                datetime(2026, 4, 4, 12, 0, 0),
+                sess,
+            )
+            assert [(c["content"], c["suggested_due_date"]) for c in res["candidates"]] == [
+                (expected_text, "2026-04-05")
+            ], f"failed for {raw_plan}"
+
+        # 无日期锚点/模糊计划不得猜测排入明日
+        res_no_date = _run_day(
+            "DOC-NODATE",
+            datetime(2026, 4, 4, 9, 0, 0),
+            "诊疗计划：择期复查血钾。",
+            datetime(2026, 4, 4, 12, 0, 0),
+            sess,
+        )
+        assert res_no_date["candidates"] == []
+
+        # #3 连续两天相同复查计划独立生成与确认：
+        # Day 3（4月3日）生成 4月4日候选 -> 确认入待办并标记 done
+        day3 = _run_day(
+            "D3",
+            datetime(2026, 4, 3, 9, 0, 0),
+            "诊疗计划：明日复查血钾。",
+            datetime(2026, 4, 3, 12, 0, 0),
+            sess,
+        )
+        assert len(day3["candidates"]) == 1
+        c_d3 = day3["candidates"][0]
+        assert c_d3["suggested_due_date"] == "2026-04-04"
+
+        created_d3 = store_mod.create_todos(
+            actor_id="doc-r4",
+            institute_id="H1",
+            clinical_source_id="independent_cdm",
+            items=[
+                {
+                    "institute_id": "H1",
+                    "patient_id": "P1",
+                    "visit_id": "V1",
+                    "content": c_d3["content"],
+                    "category": c_d3["category"],
+                    "source_type": "plan_tracking",
+                    "due_date": "2026-04-04",
+                    "source_ref_hash": c_d3["candidate_id"],
+                }
+            ],
+            today=date(2026, 4, 3),
+            session=sess,
+        )
+        assert created_d3["created_count"] == 1
+        store_mod.update_todo(
+            actor_id="doc-r4",
+            institute_id="H1",
+            clinical_source_id="independent_cdm",
+            todo_id=created_d3["created"][0]["todo_id"],
+            status="done",
+            manual_confirm=True,
+            session=sess,
+        )
+
+        # Day 4（4月4日）同样写“明日复查血钾” -> 前一天 4月4日已完成待办绝不能阻断 4月5日新候选
+        day4_before = _run_day(
+            "D4",
+            datetime(2026, 4, 4, 9, 0, 0),
+            "诊疗计划：明日复查血钾。",
+            datetime(2026, 4, 4, 12, 0, 0),
+            sess,
+        )
+        assert [(c["content"], c["suggested_due_date"]) for c in day4_before["candidates"]] == [
+            ("明日复查血钾", "2026-04-05")
+        ]
+        c_d4 = day4_before["candidates"][0]
+        assert c_d4["candidate_id"] != c_d3["candidate_id"]
+
+        # 确认 4月5日候选入待办 -> 再次刷新同日保持幂等（confirmed=1, candidates=[] 且 plain_text 无待确认段）
+        created_d4 = store_mod.create_todos(
+            actor_id="doc-r4",
+            institute_id="H1",
+            clinical_source_id="independent_cdm",
+            items=[
+                {
+                    "institute_id": "H1",
+                    "patient_id": "P1",
+                    "visit_id": "V1",
+                    "content": c_d4["content"],
+                    "category": c_d4["category"],
+                    "source_type": "plan_tracking",
+                    "due_date": "2026-04-05",
+                    "source_ref_hash": c_d4["candidate_id"],
+                }
+            ],
+            today=date(2026, 4, 4),
+            session=sess,
+        )
+        assert created_d4["created_count"] == 1
+        # 同来源同日期重复确认保持幂等
+        dup_d4 = store_mod.create_todos(
+            actor_id="doc-r4",
+            institute_id="H1",
+            clinical_source_id="independent_cdm",
+            items=[
+                {
+                    "institute_id": "H1",
+                    "patient_id": "P1",
+                    "visit_id": "V1",
+                    "content": c_d4["content"],
+                    "category": c_d4["category"],
+                    "source_type": "plan_tracking",
+                    "due_date": "2026-04-05",
+                    "source_ref_hash": c_d4["candidate_id"],
+                }
+            ],
+            today=date(2026, 4, 4),
+            session=sess,
+        )
+        assert dup_d4["created_count"] == 0
+        assert dup_d4["skipped_count"] == 1
+
+        day4_after = _run_day(
+            "D4",
+            datetime(2026, 4, 4, 9, 0, 0),
+            "诊疗计划：明日复查血钾。",
+            datetime(2026, 4, 4, 12, 0, 0),
+            sess,
+        )
+        assert day4_after["total_count"] == 1
+        assert day4_after["candidates"] == []
+        assert "临床候选事项" not in day4_after["plain_text"]
+
+        # 额外校验：不传 source_ref_hash 的 daily_note_plan 连续两天（open 状态）也可独立创建，同日仍幂等
+        plan_day4 = store_mod.create_todos(
+            actor_id="doc-r4",
+            institute_id="H1",
+            clinical_source_id="independent_cdm",
+            items=[
+                {
+                    "institute_id": "H1",
+                    "patient_id": "P1",
+                    "visit_id": "V1",
+                    "content": "复查血常规",
+                    "category": "review",
+                    "source_type": "daily_note_plan",
+                    "due_date": "2026-04-04",
+                },
+                {
+                    "institute_id": "H1",
+                    "patient_id": "P1",
+                    "visit_id": "V1",
+                    "content": "复查血常规",
+                    "category": "review",
+                    "source_type": "daily_note_plan",
+                    "due_date": "2026-04-05",
+                },
+            ],
+            today=date(2026, 4, 3),
+            session=sess,
+        )
+        assert plan_day4["created_count"] == 2
+        assert plan_day4["skipped_count"] == 0
+
 
 

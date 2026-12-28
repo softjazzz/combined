@@ -46,6 +46,15 @@ _PLAN_SECTION_HEADER_RE = re.compile(
 _PLAN_LEADING_HEADER_RE = re.compile(
     r"^(?:诊疗计划|下一步(?:诊疗|处理|治疗)?(?:计划|方案|意见)?|处理意见|查房意见|治疗计划|后续计划)\s*[：:]\s*"
 )
+_PLAN_LIST_INDEX_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"[\(（]\s*\d{1,2}\s*[\)）]"
+    r"|\d{1,2}\s*[、\)）]"
+    r"|\d{1,2}\s*[.．](?!\d)"
+    r"|[一二三四五六七八九十]{1,2}\s*[、.．\)）]"
+    r"|[-•·●▪]\s*"
+    r")\s*"
+)
 _CANDIDATE_PREFIX_RE = re.compile(r"^(?:排期医嘱|待回检验报告|待回检查报告|待回病理报告|待完成会诊)\s*[：:]\s*")
 _PLAN_TOMORROW_CUE_RE = re.compile(
     r"(?:明日|明天|明晨|明早|次日|后天|后日|大后天|大后日|\d+|[一二两三四五六七八九十]{1,3}\s*[天日周]|"
@@ -166,8 +175,12 @@ def _candidate_id(
     category: str,
     content: str,
     ref_id: str = "",
+    target_date_iso: str = "",
 ) -> str:
-    key = f"{tri[0]}|{tri[1]}|{tri[2]}|{source_type}|{category}|{content.strip()}|{ref_id.strip()}"
+    key = (
+        f"{tri[0]}|{tri[1]}|{tri[2]}|{source_type}|{category}|"
+        f"{content.strip()}|{ref_id.strip()}|{target_date_iso.strip()}"
+    )
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
 
 
@@ -233,8 +246,14 @@ def _resolve_plan_clause_date(clause: str, *, anchor_date: date | None) -> date 
 
 
 def _clean_plan_clause(raw: str) -> str:
-    s = str(raw or "").strip(" \t\u3000-•·")
-    s = _PLAN_LEADING_HEADER_RE.sub("", s).strip(" \t\u3000-•·1234567890.、()（）")
+    s = str(raw or "").strip(" \t\u3000")
+    s = _PLAN_LEADING_HEADER_RE.sub("", s).strip(" \t\u3000")
+    # 仅剥离明确列表项目序号（如 "1. "、"2、"、"（1）"、"- "），绝不误删 "4月5日"/"2026-04-05"/"2天后" 开头数字
+    while True:
+        next_s = _PLAN_LIST_INDEX_PREFIX_RE.sub("", s, count=1).strip(" \t\u3000")
+        if next_s == s:
+            break
+        s = next_s
     s = s.rstrip("。；;，,！!？? \t\u3000")
     return s.strip()
 
@@ -305,9 +324,11 @@ def _collect_tomorrow_candidates(
     order_since = now_naive - timedelta(days=7)
     path_since = now_naive - timedelta(days=14)
 
-    # 已确认加入待办的集合（按 source_ref_hash 或同患者归一化正文去重，刷新/复制/打印均不再回流待确认区）
-    confirmed_hashes: set[tuple[tuple[str, str, str], str]] = set()
-    confirmed_contents: set[tuple[tuple[str, str, str], str]] = set()
+    # 已确认加入待办的去重集合（严格结合住院三键、来源事件、事项内容及目标日期）：
+    # - 精确来源（source_ref_hash）在同住院+同目标日期下保持幂等；
+    # - 正文兜底去重限定同住院+同目标日期（due_date == tgt_iso），前一天已完成/未完成的同类事项绝不阻断次日新增
+    confirmed_hashes: set[tuple[tuple[str, str, str], str, str]] = set()
+    confirmed_contents: set[tuple[tuple[str, str, str], str, str]] = set()
     for td in confirmed_todos:
         if td.get("status") == "archived":
             continue
@@ -316,12 +337,13 @@ def _collect_tomorrow_candidates(
             str(td.get("patient_id") or "").strip(),
             str(td.get("visit_id") or "").strip(),
         )
+        due_str = str(td.get("due_date") or "").strip()[:10]
         ref_h = str(td.get("source_ref_hash") or "").strip()
         if ref_h:
-            confirmed_hashes.add((tri, ref_h))
+            confirmed_hashes.add((tri, due_str, ref_h))
         norm_c = _normalize_candidate_compare_key(str(td.get("content") or ""))
-        if norm_c:
-            confirmed_contents.add((tri, norm_c))
+        if norm_c and due_str:
+            confirmed_contents.add((tri, due_str, norm_c))
 
     raw_candidates: list[dict[str, Any]] = []
     seen_keys: set[tuple[tuple[str, str, str], str, str]] = set()
@@ -343,8 +365,13 @@ def _collect_tomorrow_candidates(
         if not clean_content:
             return
         norm_content = _normalize_candidate_compare_key(clean_content)
-        cand_id = _candidate_id(tri, source_type, category, clean_content, source_ref_id)
-        if (tri, cand_id) in confirmed_hashes or (tri, norm_content) in confirmed_contents:
+        cand_id = _candidate_id(
+            tri, source_type, category, clean_content, source_ref_id, tgt_iso
+        )
+        if (
+            (tri, tgt_iso, cand_id) in confirmed_hashes
+            or (tri, tgt_iso, norm_content) in confirmed_contents
+        ):
             return
         dedup_key = (tri, category, norm_content)
         if dedup_key in seen_keys:

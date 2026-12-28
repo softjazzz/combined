@@ -1010,7 +1010,10 @@ def create_todos(
             if explicit_hash:
                 ref_hash: str | None = explicit_hash[:64]
             elif source_type != "manual":
-                ref_hash = compute_todo_source_ref_hash(source_type, content)
+                # 结合来源类型、归一化内容与目标执行日期生成幂等哈希，避免连续两天相同复查任务被误判重复
+                ref_hash = compute_todo_source_ref_hash(
+                    source_type, content, extra_ref=due_dt.isoformat()
+                )
             else:
                 ref_hash = None
 

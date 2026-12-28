@@ -894,13 +894,29 @@ async function toggleSbarPick(p: WardRosterPatient) {
   // 仅提交发生变更的患者（及首次从“默认星标”转显式勾选时仍保留的默认项），
   // 绝不把当前列表其余 199 名未选患者一并提交，既避免超 200 上限也不清除页外已选患者（如第 201 例）
   const implicitStarredToPersist = nextOrder.filter((item) => !item.shift_included)
+  const explicitMaxOrder = sbarItems.value.reduce(
+    (maxVal, item) => (item.shift_included ? Math.max(maxVal, Number(item.shift_sort_order) || 0) : maxVal),
+    0,
+  )
+  const persistedImplicitWithOrder = implicitStarredToPersist.map((item, idx) => ({
+    item,
+    order:
+      item.shift_sort_order && Number(item.shift_sort_order) < 1000
+        ? Number(item.shift_sort_order)
+        : explicitMaxOrder + (idx + 1) * 10,
+  }))
+  const nextAppendOrder =
+    Math.max(
+      explicitMaxOrder,
+      persistedImplicitWithOrder.reduce((m, entry) => Math.max(m, entry.order), 0),
+    ) + 10
   const deltaPayload = [
-    ...implicitStarredToPersist.map((item, idx) => ({
+    ...persistedImplicitWithOrder.map(({ item, order }) => ({
       institute_id: item.institute_id,
       patient_id: item.patient_id,
       visit_id: item.visit_id,
       shift_included: true,
-      shift_sort_order: Number(item.shift_sort_order) || (idx + 1) * 10,
+      shift_sort_order: order,
     })),
     exists
       ? {
@@ -915,14 +931,24 @@ async function toggleSbarPick(p: WardRosterPatient) {
           patient_id: p.patient_id,
           visit_id: p.visit_id,
           shift_included: true,
-          shift_sort_order: maxSortOrder + 10,
+          shift_sort_order: nextAppendOrder,
         },
   ]
+  const persistedOrderMap = new Map(
+    deltaPayload.map((row) => [caseKeyOf(row), row.shift_sort_order]),
+  )
   try {
     await updateWardHandoverOrder(deltaPayload)
     if ((props.sourceRevision ?? 0) !== reqRev) return
     customSbarExplicit.value = true
-    sbarItems.value = nextOrder.map((item) => ({ ...item, shift_included: true }))
+    sbarItems.value = nextOrder.map((item) => {
+      const k = caseKeyOf(item)
+      return {
+        ...item,
+        shift_included: true,
+        shift_sort_order: persistedOrderMap.get(k) ?? item.shift_sort_order,
+      }
+    })
     if (!exists && sbarNotes[key] === undefined) {
       sbarNotes[key] = p.shift_handover_note || ''
     }
@@ -945,16 +971,21 @@ async function moveSbarItem(idx: number, delta: -1 | 1) {
   const tmp = next[idx]
   next[idx] = next[targetIdx]
   next[targetIdx] = tmp
-  sbarItems.value = next
+  const normalizedNext = next.map((item, orderIdx) => ({
+    ...item,
+    shift_included: true,
+    shift_sort_order: (orderIdx + 1) * 10,
+  }))
+  sbarItems.value = normalizedNext
   savingOrder.value = true
   try {
     await updateWardHandoverOrder(
-      next.map((item, orderIdx) => ({
+      normalizedNext.map((item) => ({
         institute_id: item.institute_id,
         patient_id: item.patient_id,
         visit_id: item.visit_id,
         shift_included: true,
-        shift_sort_order: (orderIdx + 1) * 10,
+        shift_sort_order: item.shift_sort_order,
       })),
     )
     if ((props.sourceRevision ?? 0) !== reqRev) return
