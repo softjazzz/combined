@@ -102,6 +102,10 @@ vi.mock('@/utils/clinical-source', () => ({
       sourceListeners.delete(listener)
     }
   }),
+  syncPageClinicalSourceFromUrl: vi.fn(() => {
+    emitClinicalSourceChange()
+    return true
+  }),
 }))
 
 vi.mock('@/services/ward-assistant-service', async (importOriginal) => {
@@ -608,7 +612,8 @@ describe('AI 临床文书 · 管床助手 V1.1 全面回归单测', () => {
         source_type: 'daily_note_plan',
       }),
     ])
-    expect(wrapper.get('[data-testid="wa-plan-row-0"]').text()).toContain('已加入明日待办')
+    expect(wrapper.get('[data-testid="wa-plan-row-0"]').text()).toContain('已加入待办')
+    expect(wrapper.get('[data-testid="wa-plan-row-0"]').text()).not.toContain('已加入明日待办')
   })
 
   it('我的待办：逾期/今天/明天分组、手动勾选完成与一键延至明日', async () => {
@@ -1074,17 +1079,14 @@ describe('AI 临床文书 · 管床助手 V1.1 全面回归单测', () => {
     const cardsAfterFail = wrapper.findAll('[data-testid^="wa-sbar-card-"]')
     expect(cardsAfterFail[0].attributes('data-testid')).toBe('wa-sbar-card-V-101')
 
-    // 取消星标患者 V-101 勾选：显式保存 shift_included: false，并以 include_all_starred: false 重拉
+    // 取消星标患者 V-101 勾选：增量仅提交变更项（不重发未变更患者与其余未选患者），并以 include_all_starred: false 重拉
     const pickInput = wrapper.get('[data-testid="wa-sbar-pick-V-101"] input')
     await pickInput.trigger('change')
     await flushPromises()
 
-    expect(updateWardHandoverOrder).toHaveBeenLastCalledWith(
-      expect.arrayContaining([
-        expect.objectContaining({ visit_id: 'V-101', shift_included: false }),
-        expect.objectContaining({ visit_id: 'V-102', shift_included: true }),
-      ]),
-    )
+    expect(updateWardHandoverOrder).toHaveBeenLastCalledWith([
+      expect.objectContaining({ visit_id: 'V-101', shift_included: false }),
+    ])
     expect(fetchSbarWorklist).toHaveBeenLastCalledWith(
       expect.objectContaining({ include_all_starred: false }),
       expect.anything(),
@@ -1672,6 +1674,186 @@ describe('AI 临床文书 · 管床助手 V1.1 全面回归单测', () => {
     expect(rosterNotice.classes()).toContain('wa-banner--warning')
     expect(rosterNotice.text()).toContain('在院登记表为空')
     expect(wrapper.get('[data-testid="wa-roster-empty"]').text()).toContain('不可判定为 0 名在院患者')
+  })
+
+  it('R3 #4 超过 200 例交班勾选增量保存：第 201 例已入交班，再勾选列表内 1 人仅提交 1 条变更且不清除页外第 201 例', async () => {
+    const patients200: WardRosterPatient[] = Array.from({ length: 200 }, (_, idx) => ({
+      ...PATIENT_A,
+      patient_id: `P-${idx + 1}`,
+      visit_id: `V-${idx + 1}`,
+      bed_no: `${idx + 1}`,
+      name: `在院患者${idx + 1}`,
+      is_starred: false,
+      shift_included: false,
+    }))
+    const offPagePatient201 = {
+      institute_id: 'INST-1',
+      patient_id: 'P-201',
+      visit_id: 'V-201',
+      bed_no: '201',
+      name: '页外第201位重症患者',
+      diagnosis: '重症肺炎',
+      admission_days: 10,
+      post_op_days: null,
+      shift_included: true,
+      shift_sort_order: 10,
+      situation: '201床 重症肺炎',
+      background: '呼吸科',
+      assessment: '危急值 1 条',
+      recommendation: '密切监测氧合',
+    }
+    vi.mocked(fetchMorningWorklist).mockResolvedValue({
+      title: '早查房工作清单',
+      generated_at: '2026-12-27T08:00:00',
+      signal_status: 'ok',
+      unavailable_sources: [],
+      metric_availability: BASE_ROSTER_OK.metric_availability,
+      blocked: false,
+      blocked_reason: '',
+      truncated: true,
+      total_authorized: 201,
+      cap: 200,
+      rows: [],
+      plain_text: 'morning',
+    })
+    vi.mocked(fetchSbarWorklist)
+      .mockResolvedValueOnce({
+        title: '值班交班清单（SBAR）',
+        generated_at: '2026-12-27T08:00:00',
+        signal_status: 'ok',
+        unavailable_sources: [],
+        truncated: true,
+        total_authorized: 201,
+        cap: 200,
+        items: [offPagePatient201],
+        plain_text: 'SBAR-201-BEFORE',
+      })
+      .mockResolvedValueOnce({
+        title: '值班交班清单（SBAR）',
+        generated_at: '2026-12-27T08:01:00',
+        signal_status: 'ok',
+        unavailable_sources: [],
+        truncated: true,
+        total_authorized: 201,
+        cap: 200,
+        items: [
+          offPagePatient201,
+          {
+            ...offPagePatient201,
+            patient_id: 'P-1',
+            visit_id: 'V-1',
+            bed_no: '1',
+            name: '在院患者1',
+            shift_sort_order: 20,
+          },
+        ],
+        plain_text: 'SBAR-201-AFTER',
+      })
+    vi.mocked(updateWardHandoverOrder).mockResolvedValue({ updated: 1 })
+
+    const wrapper = track(
+      mount(WardWorklistsPane, {
+        props: {
+          patients: patients200,
+          windowKind: 'since_last',
+          sourceRevision: 0,
+        },
+      }),
+    )
+    await flushPromises()
+    await wrapper.get('[data-testid="wa-worklist-tab-sbar"]').trigger('click')
+    await flushPromises()
+
+    // 勾选 200 人列表中的第 1 人 -> 增量提交仅 1 条（绝非 201 条），且第 201 例保留
+    await wrapper.get('[data-testid="wa-sbar-pick-V-1"] input').trigger('change')
+    await flushPromises()
+
+    const lastPayload = vi.mocked(updateWardHandoverOrder).mock.calls.at(-1)?.[0]
+    expect(lastPayload).toHaveLength(1)
+    expect(lastPayload?.[0]).toMatchObject({
+      visit_id: 'V-1',
+      shift_included: true,
+      shift_sort_order: 20,
+    })
+    expect(wrapper.find('[data-testid="wa-sbar-card-V-201"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="wa-sbar-card-V-1"]').exists()).toBe(true)
+  })
+
+  it('R3 #2 计划确认文案：三天后计划确认后显示“已加入待办（实际日期）”，绝不显示“已加入明日待办”', async () => {
+    vi.mocked(prepareWardDailyNote).mockResolvedValueOnce({
+      case_ref: { institute_id: 'INST-1', patient_id: 'P-1', visit_id: 'V-101' },
+      note_type: 'daily_course',
+      note_date: '2026-12-28',
+      has_structured_vitals: false,
+      sources: [],
+      senior_round_availability: {
+        found: false,
+        physician_name: '',
+        physician_title: '',
+        record_time: '',
+        excerpt: '',
+      },
+      draft: {
+        ...SAMPLE_DRAFT,
+        extracted_plans: [
+          {
+            content: '三天后复查血常规及电解质',
+            category: 'review',
+            suggested_due_date: '2026-12-31',
+            needs_date_confirmation: false,
+          },
+        ],
+      },
+    })
+    vi.mocked(createWardTodos).mockResolvedValueOnce({
+      items: [],
+      created_count: 1,
+      skipped_duplicate_count: 0,
+    })
+
+    const wrapper = track(
+      mount(WardDailyNotePanel, {
+        props: { patient: PATIENT_A },
+      }),
+    )
+    await flushPromises()
+
+    await wrapper.get('[data-testid="wa-add-plan-0"]').trigger('click')
+    await flushPromises()
+
+    const rowText = wrapper.get('[data-testid="wa-plan-row-0"]').text()
+    expect(rowText).toContain('已加入待办（2026-12-31）')
+    expect(rowText).not.toContain('已加入明日待办')
+  })
+
+  it('R3 工程隔离 #1：同路径切 source_id（临床源变更）时，即使两源存在相同三键患者也立即清空未提交待办草稿', async () => {
+    const wrapper = track(
+      mount(WardTodoBoardPane, {
+        props: {
+          todos: BASE_TODOS.items,
+          counts: BASE_TODOS.counts,
+          patients: [PATIENT_A],
+          loading: false,
+          error: '',
+          sourceRevision: 0,
+          clinicalSourceId: 'legacy_pg',
+        },
+      }),
+    )
+    await flushPromises()
+
+    await wrapper.get('[data-testid="wa-todo-content-input"]').setValue('旧源未提交的血钾复查待办')
+    expect((wrapper.get('[data-testid="wa-todo-content-input"]').element as HTMLInputElement).value).toBe(
+      '旧源未提交的血钾复查待办',
+    )
+
+    // 模拟浏览器前进/后退切换 source_id：即使新源仍含相同三键 PATIENT_A，也必须清空旧草稿并提示重新选择
+    await wrapper.setProps({ clinicalSourceId: 'independent_cdm', sourceRevision: 1 })
+    await flushPromises()
+
+    expect((wrapper.get('[data-testid="wa-todo-content-input"]').element as HTMLInputElement).value).toBe('')
+    expect((wrapper.get('[data-testid="wa-todo-patient-select"]').element as HTMLSelectElement).value).toBe('')
+    expect(wrapper.get('[data-testid="wa-todo-reset-notice"]').text()).toContain('已清空未提交待办')
   })
 
   it('静态红线守卫：CSS 零硬编码 hex / 零紫色 / 零旧变量；所有 .vue 文件严禁超过 1200 行且零原始 Emoji', () => {

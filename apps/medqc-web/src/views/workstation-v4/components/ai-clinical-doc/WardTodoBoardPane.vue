@@ -359,11 +359,12 @@ const props = defineProps<{
   error: string
   submitting?: boolean
   sourceRevision?: number
+  clinicalSourceId?: string
 }>()
 
 const emit = defineEmits<{
   refresh: []
-  'create-todo': [payload: WardTodoCreateInput]
+  'create-todo': [payload: WardTodoCreateInput & { clinical_source_id?: string }]
   'toggle-done': [todo: WardTodoItem]
   'defer-tomorrow': [todo: WardTodoItem]
   'delete-todo': [todo: WardTodoItem]
@@ -404,9 +405,9 @@ function onPatientSelectChange() {
 }
 
 watch(
-  () => props.sourceRevision ?? 0,
-  (next, prev) => {
-    if (prev === undefined || next === prev) return
+  [() => props.sourceRevision ?? 0, () => props.clinicalSourceId ?? ''],
+  ([nextRev, nextSource], [prevRev, prevSource]) => {
+    if (prevRev === undefined || (nextRev === prevRev && nextSource === prevSource)) return
     const hadDraft = Boolean(newContent.value.trim())
     const hadSelection = Boolean(selectedPatientKey.value)
     newContent.value = ''
@@ -510,6 +511,7 @@ function submitNewTodo() {
     source_type: 'manual',
     content,
     due_preset: newDuePreset.value,
+    ...(props.clinicalSourceId ? { clinical_source_id: props.clinicalSourceId } : {}),
   })
   newContent.value = ''
 }

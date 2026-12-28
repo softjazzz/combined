@@ -173,6 +173,16 @@ _ORDER_EXECUTION_CLAIM_RE = re.compile(
     r"输注(?:完成|完毕)|给药(?:完成|完毕)|静滴(?:完成|完毕)|用药(?:完成|完毕)"
 )
 _NURSING_EXECUTION_NEGATION_RE = re.compile(r"(?:未|尚未|暂未|拟|计划|准备|待|暂停|拒绝)\s*$")
+_NURSING_DRUG_NEGATION_RE = re.compile(
+    r"(?:未给药|未执行|未用|未使用|未输注|未静滴|未滴注|未注射|未口服|未完成|未毕|"
+    r"尚未|暂未|暂缓|暂停|停用|停药|停止|中止|中断|拒绝|拒用|取消|作废|"
+    r"拟(?:予|用|行|静滴|滴注|输注|给药|注射|口服)|计划(?:予|用|行|静滴|输注|给药)|"
+    r"准备(?:予|用|行|静滴|输注|给药)|待(?:用|给药|执行|静滴|输注))"
+)
+_NURSING_INTERRUPTION_RE = re.compile(r"(?:暂停|中止|中断|停止|未完成|未毕|拔针停止|改用他药)")
+_NURSING_ROUTE_CUE_RE = re.compile(
+    r"(?:静脉滴注|静脉输注|静脉推注|静滴|静推|滴注|输注|输液|推注|给药|用药|口服|肌注|皮下注射|注射|泵入|输入|予|给予)"
+)
 _NURSING_EXECUTION_EVIDENCE_RE = re.compile(
     r"已(?:遵医嘱|按医嘱)?(?:完成)?(?:予|给予|行)?(?:静脉)?(?:滴注|输注|输液|静滴|静推|推注|给药|用药|口服|注射|肌注|皮下注射|泵入|输入|执行)|"
     r"(?:静脉滴注|静脉输注|静滴|静推|输注|给药|用药|口服|肌注|注射|泵入)[^。；;\n]{0,36}(?:完成|完毕|结束|已执行)|"
@@ -2174,30 +2184,141 @@ def _extract_drug_keywords_for_claim(
     return tuple(candidates)
 
 
+def _has_affirmative_nursing_exec(segment: str) -> bool:
+    """判断单个分句内是否存在肯定性的给药/输注执行动作（排除未/暂未/拟/暂停等否定前置词）。"""
+    for m in _NURSING_EXECUTION_EVIDENCE_RE.finditer(segment):
+        prefix = segment[max(0, m.start() - 6) : m.start()]
+        if _NURSING_EXECUTION_NEGATION_RE.search(prefix):
+            continue
+        return True
+    return False
+
+
+def _segment_mentions_any_drug(segment: str, drug_keywords: Sequence[str]) -> bool:
+    compact = re.sub(r"\s+", "", segment).lower()
+    return any(kw.lower() in compact for kw in drug_keywords)
+
+
+def _extract_segment_drug_tokens(segment: str) -> list[str]:
+    """从护理分句中提取潜在药物词，用于防止续接分句指向另一种药物。"""
+    cleaned = _NURSING_EXECUTION_EVIDENCE_RE.sub(" ", segment)
+    cleaned = _ORDER_EXECUTION_CLAIM_RE.sub(" ", cleaned)
+    cleaned = _DRUG_STOP_WORDS_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"\b\d{1,2}[:：]\d{2}\b", " ", cleaned)
+    cleaned = re.sub(r"\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?", " ", cleaned)
+    tokens: list[str] = []
+    for tok in re.split(r"[\s，,；;。！？、：:()（）\[\]【】]+", cleaned):
+        t = tok.strip()
+        if len(t) < 2:
+            continue
+        if re.fullmatch(r"\d+(?:\.\d+)?(?:mg|g|ml|ug|u|iu|次|天|日|分|时|小时|滴/分)?", t, re.IGNORECASE):
+            continue
+        tokens.append(t.lower())
+    return tokens
+
+
+def _clause_mentions_foreign_drug(clause: str, drug_keywords: Sequence[str]) -> bool:
+    """判断续接完成分句是否提到了与目标药物无关的其他药物。"""
+    if not drug_keywords:
+        return False
+    target_lowers = [kw.lower() for kw in drug_keywords]
+    for tok in _extract_segment_drug_tokens(clause):
+        if any(kw in tok or tok in kw for kw in target_lowers):
+            continue
+        return True
+    return False
+
+
+def _clause_explicit_dates(segment: str, default_year: int) -> list[date]:
+    found: list[date] = []
+    for dm in _EXPLICIT_YMD_RE.finditer(segment):
+        try:
+            found.append(date(int(dm.group("y")), int(dm.group("m")), int(dm.group("d"))))
+        except ValueError:
+            continue
+    if not found:
+        for dm in _EXPLICIT_MD_RE.finditer(segment):
+            try:
+                found.append(date(default_year, int(dm.group("m")), int(dm.group("d"))))
+            except ValueError:
+                continue
+    return found
+
+
 def _nursing_item_proves_drug_execution(
     nursing_item: DailyNoteSourceItem,
     drug_keywords: Sequence[str],
+    *,
+    claim_mentions_today: bool = False,
+    note_date: date | None = None,
 ) -> bool:
-    """核验护理记录正文是否同时包含给药/输注执行证据与对应药物关键词（排除无关翻身/皮肤护理记录）。"""
-    nursing_text = f"{nursing_item.raw_text or ''}\n{nursing_item.summary or ''}"
-    if not nursing_text.strip():
-        return False
+    """按单个给药事件核验护理记录：药名、肯定执行动作与时间须归属同一事件，排除否定/暂缓/他药替代证明。"""
+    # 若草稿明确主张“今日/今晨”已执行，而护理记录事件日期明确早于/异于 note_date，则不能作为今日执行证明
+    if claim_mentions_today and note_date is not None:
+        ev_dt = parse_time(nursing_item.event_time)
+        if ev_dt is not None and ev_dt.date() != note_date:
+            return False
 
-    has_exec_evidence = False
-    for m in _NURSING_EXECUTION_EVIDENCE_RE.finditer(nursing_text):
-        prefix = nursing_text[max(0, m.start() - 6) : m.start()]
-        if _NURSING_EXECUTION_NEGATION_RE.search(prefix):
+    # 逐字段、逐句独立核验，避免 raw_text 与 summary 或不同句子间错误拼接
+    fields = [str(nursing_item.raw_text or "").strip(), str(nursing_item.summary or "").strip()]
+    for field_text in fields:
+        if not field_text:
             continue
-        has_exec_evidence = True
-        break
-    if not has_exec_evidence:
-        return False
+        for raw_sent in re.split(r"[。；;！？\n]+", field_text):
+            sent = raw_sent.strip()
+            if not sent:
+                continue
+            if claim_mentions_today and note_date is not None:
+                sent_dates = _clause_explicit_dates(sent, note_date.year)
+                if sent_dates and note_date not in sent_dates:
+                    continue
 
-    if drug_keywords:
-        compact_nursing = re.sub(r"\s+", "", nursing_text).lower()
-        return any(kw.lower() in compact_nursing for kw in drug_keywords)
+            clauses = [c.strip() for c in re.split(r"[，,]+", sent) if c.strip()]
+            if not clauses:
+                continue
 
-    return True
+            # 1) 同分句直接同现：同一分句同时包含目标药名与肯定执行动作，且该分句无否定/暂缓/中断
+            for idx, clause in enumerate(clauses):
+                if _NURSING_DRUG_NEGATION_RE.search(clause):
+                    continue
+                if not _has_affirmative_nursing_exec(clause):
+                    continue
+                if drug_keywords and not _segment_mentions_any_drug(clause, drug_keywords):
+                    continue
+                # 若同句后续分句明确写明该给药中断/暂停（且未指代其他药），不能认定已完成
+                interrupted = any(
+                    _NURSING_INTERRUPTION_RE.search(later)
+                    and not _clause_mentions_foreign_drug(later, drug_keywords)
+                    for later in clauses[idx + 1 :]
+                )
+                if interrupted:
+                    continue
+                return True
+
+            # 2) 同句紧邻续接（如“09:00 予药物A 1.5g 静滴，09:45 输注完毕”）：
+            #    前分句含目标药名+给药途径且无否定；后分句含肯定执行完成且无否定、无其他药名
+            if drug_keywords and len(clauses) >= 2:
+                for idx in range(len(clauses) - 1):
+                    c1 = clauses[idx]
+                    c2 = clauses[idx + 1]
+                    if _NURSING_DRUG_NEGATION_RE.search(c1) or _NURSING_DRUG_NEGATION_RE.search(c2):
+                        continue
+                    if not (_segment_mentions_any_drug(c1, drug_keywords) and _NURSING_ROUTE_CUE_RE.search(c1)):
+                        continue
+                    if not _has_affirmative_nursing_exec(c2):
+                        continue
+                    if _clause_mentions_foreign_drug(c2, drug_keywords):
+                        continue
+                    interrupted = any(
+                        _NURSING_INTERRUPTION_RE.search(later)
+                        and not _clause_mentions_foreign_drug(later, drug_keywords)
+                        for later in clauses[idx + 2 :]
+                    )
+                    if interrupted:
+                        continue
+                    return True
+
+    return False
 
 
 def run_five_layer_quality_checks(
@@ -2333,8 +2454,16 @@ def run_five_layer_quality_checks(
                         claim_match=exec_match,
                         cited_order_items=cited_order_items,
                     )
+                    claim_mentions_today = bool(
+                        re.search(r"(?:今日|今天|今晨|今早|当日|当天)", sub)
+                    )
                     matched_nursing = any(
-                        _nursing_item_proves_drug_execution(n_item, drug_keywords)
+                        _nursing_item_proves_drug_execution(
+                            n_item,
+                            drug_keywords,
+                            claim_mentions_today=claim_mentions_today,
+                            note_date=note_date,
+                        )
                         for n_item in cited_nursing_items
                     )
                     if not matched_nursing:

@@ -567,9 +567,9 @@
             >
               <div class="wa-step__head">
                 <h4 class="wa-sub-title">
-                  从草稿提取的明日诊疗计划
+                  从草稿提取的诊疗计划
                 </h4>
-                <span class="wa-desc">医生逐条确认后加入「我的待办」，跨天持久化</span>
+                <span class="wa-desc">医生逐条确认后按实际日期加入「我的待办」，跨天持久化</span>
               </div>
               <div class="mq-inset">
                 <div
@@ -603,7 +603,7 @@
                       v-if="isPlanAdded(plan.content)"
                       class="mq-status mq-status--success"
                     >
-                      已加入明日待办
+                      {{ planAddedLabel(plan, idx) }}
                     </span>
                     <button
                       v-else
@@ -698,6 +698,7 @@ const materialChangedNotice = ref('')
 const hasConflictError = ref(false)
 const addingPlanIdx = ref<number | null>(null)
 const confirmedPlanTexts = ref<string[]>([])
+const confirmedPlanDates = reactive<Record<string, string>>({})
 const planSelectedDates = reactive<Record<number, string>>({})
 
 let prepareController: AbortController | null = null
@@ -796,6 +797,7 @@ function resetLocalState() {
   seniorAvailability.value = { found: false, physician_name: '', physician_title: '', record_time: '', excerpt: '' }
   draft.value = null; isEditing.value = false; editableDraftText.value = ''; lastStructuredDraftText.value = ''
   activeCitationId.value = null; confirmedPlanTexts.value = []; clearPlanSelectedDates()
+  for (const k of Object.keys(confirmedPlanDates)) delete confirmedPlanDates[k]
 }
 
 async function refreshMaterialCatalogPreservingInput(reqSeq: number, reqNoteType: WardDailyNoteType) {
@@ -1005,6 +1007,15 @@ function isPlanAdded(content: string): boolean {
   return confirmedPlanTexts.value.includes(norm) || Boolean(props.existingTodoTexts?.some((t) => t.trim() === norm))
 }
 
+function planAddedLabel(plan: WardExtractedPlanItem, idx: number): string {
+  const norm = plan.content.trim()
+  const actualDate =
+    confirmedPlanDates[norm] ||
+    planDueDate(plan, idx) ||
+    (!plan.needs_date_confirmation ? plan.suggested_due_date || '' : '')
+  return actualDate ? `已加入待办（${actualDate}）` : '已加入待办'
+}
+
 async function confirmPlanToTodo(plan: WardExtractedPlanItem, idx: number) {
   if (isPlanAdded(plan.content)) return
   const dueDate = planDueDate(plan, idx)
@@ -1022,9 +1033,11 @@ async function confirmPlanToTodo(plan: WardExtractedPlanItem, idx: number) {
       },
     ])
     if (reqSeq !== prepareSeq || noteType.value !== reqNoteType) return
-    confirmedPlanTexts.value = [...confirmedPlanTexts.value, plan.content.trim()]
+    const norm = plan.content.trim()
+    confirmedPlanTexts.value = [...confirmedPlanTexts.value, norm]
+    if (dueDate) confirmedPlanDates[norm] = dueDate
     emit('todos-added', 1)
-    emit('notify', '已加入明日待办（跨天保留）')
+    emit('notify', dueDate ? `已加入待办（${dueDate}，跨天保留）` : '已加入待办（跨天保留）')
   } catch (err) {
     if (reqSeq !== prepareSeq || noteType.value !== reqNoteType) return
     actionError.value = err instanceof WardAssistantApiError ? err.message : '加入待办失败'

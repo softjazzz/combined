@@ -801,7 +801,12 @@ import {
   type WardCaseRef,
   type WardRosterPatient,
 } from '@/services/ward-assistant-service'
-import { clinicalSourceForRequest, isClinicalSourceModeInitialized, onClinicalSourceChange } from '@/utils/clinical-source'
+import {
+  clinicalSourceForRequest,
+  isClinicalSourceModeInitialized,
+  onClinicalSourceChange,
+  syncPageClinicalSourceFromUrl,
+} from '@/utils/clinical-source'
 import AiClinicalDocIcon from './components/ai-clinical-doc/AiClinicalDocIcon.vue'
 import AiClinicalDocPatientPicker from './components/ai-clinical-doc/AiClinicalDocPatientPicker.vue'
 import WardAssistantPatientWorkspace from './components/ai-clinical-doc/WardAssistantPatientWorkspace.vue'
@@ -878,7 +883,7 @@ const hub = useWardAssistantHub({
 })
 const {
   activeTopTab, activePatientTab, globalWindow, rosterSort, rosterFilter, rosterSearch,
-  sourceRevision, rosterLoading, rosterError, rosterPatients, selectedRosterCaseKey, markingViewed,
+  sourceRevision, loadedClinicalSourceId, rosterLoading, rosterError, rosterPatients, selectedRosterCaseKey, markingViewed,
   rosterMeta, todosLoading, todosError, todoSubmitting, todoItems, todoCounts,
   selectedRosterPatient, selectedPatientTodoTexts, lastViewedShort, kpiCards, bannerStatusClass,
   syncBannerMessage, loadRoster, loadTodos, loadRosterAndTodos, setGlobalWindow,
@@ -896,7 +901,7 @@ const windowOptions = computed(() => [
 const rosterSignalStatus = computed(() => rosterMeta.signalStatus)
 const rosterPaneBindings = computed(() => ({ patients: rosterPatients.value, selectedCaseKey: selectedRosterCaseKey.value, loading: rosterLoading.value, error: rosterError.value, signalStatus: rosterMeta.signalStatus, metricAvailability: rosterMeta.metricAvailability, truncated: rosterMeta.truncated, totalAuthorized: rosterMeta.totalAuthorized, cap: rosterMeta.cap, rosterCoverageStatus: rosterMeta.rosterCoverageStatus, rosterCoverageNotice: rosterMeta.rosterCoverageNotice }))
 const patientWorkspaceBindings = computed(() => ({ patient: selectedRosterPatient.value, windowKind: globalWindow.value, signalStatus: rosterMeta.signalStatus, metricAvailability: rosterMeta.metricAvailability, verifiedPlanIds: cockpitSession.getVerifiedPlanIds(selectedRosterCaseKey.value), mdtFollowupItems: cockpitSession.getWardRoundHandoff(selectedRosterCaseKey.value), existingTodoTexts: selectedPatientTodoTexts.value, sourceRevision: sourceRevision.value }))
-const todoBoardBindings = computed(() => ({ todos: todoItems.value, counts: todoCounts.value, patients: rosterPatients.value, loading: todosLoading.value, error: todosError.value, submitting: todoSubmitting.value, sourceRevision: sourceRevision.value }))
+const todoBoardBindings = computed(() => ({ todos: todoItems.value, counts: todoCounts.value, patients: rosterPatients.value, loading: todosLoading.value, error: todosError.value, submitting: todoSubmitting.value, sourceRevision: sourceRevision.value, clinicalSourceId: loadedClinicalSourceId.value }))
 const dischargePanelBindings = computed(() => ({ identity: activeIdentity.value, documents: patientDocuments.value, patientMeta: activePatientMeta.value, incomingSupplements: cockpitSession.getDischargeHandoff(activeCaseKey.value), strictAuthoritativeIdentity: true, autoBootstrap: true }))
 const wardRoundPanelBindings = computed(() => ({ visitId: activeIdentity.value.visit_id, instituteId: activeIdentity.value.institute_id, patientId: activeIdentity.value.patient_id, verifiedPlanIds: cockpitSession.getVerifiedPlanIds(activeCaseKey.value), mdtFollowupItems: cockpitSession.getWardRoundHandoff(activeCaseKey.value), allowVerify: true, enableHandoff: true }))
 const docWorkbenchBindings = computed(() => ({ providedDocuments: patientDocuments.value, visitId: drawerTargetIdentity.value.visit_id, instituteId: drawerTargetIdentity.value.institute_id, patientId: drawerTargetIdentity.value.patient_id, admissionTime: resolvedPatientMeta.value.admission || undefined, dischargeTime: resolvedPatientMeta.value.discharge || undefined, issues: [], feedbackAvailable: false, sourceView: 'current' as const, documentOnly: true, hidePanoramaToggle: true, fillAvailableHeight: true }))
@@ -987,6 +992,23 @@ const stopWorkspaceSourceListener = onClinicalSourceChange(() => {
     loadRosterAndTodos()
   }
 })
+
+// 兼容模式下同路径仅改变 ?source_id=...（如浏览器前进/后退或路由导航）时，必须同步来源并清空未提交草稿与旧缓存
+watch(
+  () => queryString('source_id'),
+  (nextSource, prevSource) => {
+    if (prevSource === undefined || nextSource === prevSource) return
+    const notified = syncPageClinicalSourceFromUrl(nextSource || undefined)
+    if (!notified) {
+      clearAllSourceCaches()
+      if (isWorkspaceActive.value) {
+        if (railOpen.value) void ensureRailRecordsLoaded(true)
+      } else {
+        loadRosterAndTodos()
+      }
+    }
+  },
+)
 
 function handleRailSwitchPatient(record: PatientRecord) { pickerTargetTool.value = activeTool.value; handlePatientSelected(record) }
 function handleWardRoundSendToMdt(points: string[]) {

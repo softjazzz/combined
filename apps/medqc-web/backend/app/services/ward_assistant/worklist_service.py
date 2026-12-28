@@ -43,9 +43,27 @@ _PLAN_LINE_SPLIT_RE = re.compile(r"[\r\n]+|(?<=[。；;])")
 _PLAN_SECTION_HEADER_RE = re.compile(
     r"(?:诊疗计划|下一步(?:诊疗|处理|治疗)?(?:计划|方案|意见)?|处理意见|查房意见|治疗计划|后续计划)[：:\s]*(.+)"
 )
-_PLAN_TOMORROW_CUE_RE = re.compile(
-    r"(?:明日|明天|次日|复查|完善|预约|择期|拟行|拟于|术前|备血|禁食|会诊|出院前|随访|待回|追踪)"
+_PLAN_LEADING_HEADER_RE = re.compile(
+    r"^(?:诊疗计划|下一步(?:诊疗|处理|治疗)?(?:计划|方案|意见)?|处理意见|查房意见|治疗计划|后续计划)\s*[：:]\s*"
 )
+_CANDIDATE_PREFIX_RE = re.compile(r"^(?:排期医嘱|待回检验报告|待回检查报告|待回病理报告|待完成会诊)\s*[：:]\s*")
+_PLAN_TOMORROW_CUE_RE = re.compile(
+    r"(?:明日|明天|明晨|明早|次日|后天|后日|大后天|大后日|\d+|[一二两三四五六七八九十]{1,3}\s*[天日周]|"
+    r"复查|完善|预约|择期|拟行|拟于|术前|备血|禁食|会诊|出院前|随访|待回|追踪)"
+)
+_PLAN_RELATIVE_DATE_RE = re.compile(
+    r"(?P<weeks>\d+|[一二两三四五六七八九十]{1,3})\s*(?:个)?(?:周|星期|礼拜)(?:后|之后|以后)|"
+    r"(?P<days>\d+|[一二两三四五六七八九十]{1,3})\s*[天日](?:后|之后|以后)|"
+    r"(?P<d3>大后天|大后日)|"
+    r"(?P<d2>后天|后日)|"
+    r"(?P<d1>明日|明天|明晨|明早|次日)|"
+    r"(?P<d0>今日|今天|今晚|今晨|今夜|当天|当日|即刻|立即)"
+)
+_PLAN_EXPLICIT_YMD_RE = re.compile(
+    r"(?<!\d)(?P<y>(?:19|20)\d{2})[-/.年](?P<m>1[0-2]|0?[1-9])[-/.月](?P<d>[12]\d|3[01]|0?[1-9])日?(?!\d)"
+)
+_PLAN_EXPLICIT_MD_RE = re.compile(r"(?<!\d)(?P<m>1[0-2]|0?[1-9])月(?P<d>[12]\d|3[01]|0?[1-9])日")
+_CN_SMALL_DIGITS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
 _PRE_OP_CUE_RE = re.compile(r"(?:手术|术前|备血|禁食|备皮|麻醉|拟行|择期)")
 _CONSULT_CUE_RE = re.compile(r"(?:会诊)")
 _DISCHARGE_CUE_RE = re.compile(r"(?:出院|带药|随访|结账)")
@@ -153,27 +171,107 @@ def _candidate_id(
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
 
 
+def _parse_small_cn_int(raw: str) -> int | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if s.isdigit():
+        return int(s)
+    if s == "十":
+        return 10
+    if "十" in s:
+        parts = s.split("十", 1)
+        tens = 1 if not parts[0] else _CN_SMALL_DIGITS.get(parts[0])
+        ones = 0 if not parts[1] else _CN_SMALL_DIGITS.get(parts[1])
+        if tens is not None and ones is not None:
+            return tens * 10 + ones
+        return None
+    return _CN_SMALL_DIGITS.get(s)
+
+
+def _resolve_plan_clause_date(clause: str, *, anchor_date: date | None) -> date | None:
+    """以文书/医嘱事实日期为锚点解析计划语句对应的目标日期；缺锚点或无明确时间词返回 None。"""
+    if anchor_date is None:
+        return None
+    text_val = str(clause or "").strip()
+    if not text_val:
+        return None
+    m_rel = _PLAN_RELATIVE_DATE_RE.search(text_val)
+    if m_rel:
+        if m_rel.group("d0"):
+            return anchor_date
+        if m_rel.group("d1"):
+            return anchor_date + timedelta(days=1)
+        if m_rel.group("d2"):
+            return anchor_date + timedelta(days=2)
+        if m_rel.group("d3"):
+            return anchor_date + timedelta(days=3)
+        if m_rel.group("days"):
+            n = _parse_small_cn_int(m_rel.group("days"))
+            if n is not None and 0 <= n <= 30:
+                return anchor_date + timedelta(days=n)
+        if m_rel.group("weeks"):
+            w = _parse_small_cn_int(m_rel.group("weeks"))
+            if w is not None and 1 <= w <= 4:
+                return anchor_date + timedelta(days=w * 7)
+    m_ymd = _PLAN_EXPLICIT_YMD_RE.search(text_val)
+    if m_ymd:
+        try:
+            return date(int(m_ymd.group("y")), int(m_ymd.group("m")), int(m_ymd.group("d")))
+        except ValueError:
+            return None
+    m_md = _PLAN_EXPLICIT_MD_RE.search(text_val)
+    if m_md:
+        try:
+            cand = date(anchor_date.year, int(m_md.group("m")), int(m_md.group("d")))
+            if (cand - anchor_date).days < -180:
+                cand = date(anchor_date.year + 1, cand.month, cand.day)
+            return cand
+        except ValueError:
+            return None
+    return None
+
+
+def _clean_plan_clause(raw: str) -> str:
+    s = str(raw or "").strip(" \t\u3000-•·")
+    s = _PLAN_LEADING_HEADER_RE.sub("", s).strip(" \t\u3000-•·1234567890.、()（）")
+    s = s.rstrip("。；;，,！!？? \t\u3000")
+    return s.strip()
+
+
+def _normalize_candidate_compare_key(text_val: str) -> str:
+    s = str(text_val or "").strip()
+    s = _PLAN_LEADING_HEADER_RE.sub("", s)
+    s = _CANDIDATE_PREFIX_RE.sub("", s)
+    s = re.sub(r"[\s\u3000。；;，,！!？?:：]+", "", s)
+    return s.lower()
+
+
 def _extract_course_plan_clauses(text_val: str) -> list[str]:
     cleaned = str(text_val or "").strip()
     if not cleaned:
         return []
     clauses: list[str] = []
-    # 1. 优先提取显式「诊疗计划/下一步/查房意见」段落后的内容
+    # 1. 优先提取显式「诊疗计划/下一步/查房意见」段落后的内容（统一剥离标题前缀）
     for m in _PLAN_SECTION_HEADER_RE.finditer(cleaned):
         tail = m.group(1).strip()
         for part in _PLAN_LINE_SPLIT_RE.split(tail):
-            s = part.strip(" \t\u3000-•·1234567890.、()（）")
+            s = _clean_plan_clause(part)
             if 3 <= len(s) <= 120 and _PLAN_TOMORROW_CUE_RE.search(s):
                 clauses.append(s)
-    # 2. 同时捕获文中显式含「明日/明天/次日」的独立语句
+    # 2. 同时捕获文中显式含相对/明确日期词的独立语句（同样剥离标题前缀后与步骤1统一去重）
     for part in _PLAN_LINE_SPLIT_RE.split(cleaned):
-        s = part.strip(" \t\u3000-•·")
-        if 3 <= len(s) <= 120 and re.search(r"(?:明日|明天|次日)", s):
+        s = _clean_plan_clause(part)
+        if 3 <= len(s) <= 120 and (
+            _PLAN_RELATIVE_DATE_RE.search(s)
+            or _PLAN_EXPLICIT_YMD_RE.search(s)
+            or _PLAN_EXPLICIT_MD_RE.search(s)
+        ):
             clauses.append(s)
     deduped: list[str] = []
     seen: set[str] = set()
     for c in clauses:
-        norm = re.sub(r"\s+", "", c)
+        norm = _normalize_candidate_compare_key(c)
         if norm and norm not in seen:
             seen.add(norm)
             deduped.append(c)
@@ -187,8 +285,9 @@ def _collect_tomorrow_candidates(
     tgt_date: date,
     ref_now: datetime,
     selected_cat_set: set[str],
+    confirmed_todos: Sequence[Mapping[str, Any]] = (),
 ) -> list[dict[str, Any]]:
-    """基于可证临床事实确定性汇总明日工作候选事项（0 LLM，与医生已确认待办严格分离）。"""
+    """基于可证临床事实确定性汇总明日工作候选事项（0 LLM，与医生已确认待办严格分离并去重）。"""
     active_engine = _active_clinical_engine(engine)
     if active_engine is None or not patients:
         return []
@@ -200,12 +299,29 @@ def _collect_tomorrow_candidates(
     cases = list(patient_lookup.keys())
     is_pg = getattr(getattr(active_engine, "dialect", None), "name", "") == "postgresql"
     schema = clinical_read_schema()
-    ref_today = ref_now.date()
     tgt_iso = tgt_date.isoformat()
     now_naive = ref_now.replace(tzinfo=None, microsecond=0)
     course_since = now_naive - timedelta(hours=72)
     order_since = now_naive - timedelta(days=7)
     path_since = now_naive - timedelta(days=14)
+
+    # 已确认加入待办的集合（按 source_ref_hash 或同患者归一化正文去重，刷新/复制/打印均不再回流待确认区）
+    confirmed_hashes: set[tuple[tuple[str, str, str], str]] = set()
+    confirmed_contents: set[tuple[tuple[str, str, str], str]] = set()
+    for td in confirmed_todos:
+        if td.get("status") == "archived":
+            continue
+        tri = (
+            str(td.get("institute_id") or "").strip(),
+            str(td.get("patient_id") or "").strip(),
+            str(td.get("visit_id") or "").strip(),
+        )
+        ref_h = str(td.get("source_ref_hash") or "").strip()
+        if ref_h:
+            confirmed_hashes.add((tri, ref_h))
+        norm_c = _normalize_candidate_compare_key(str(td.get("content") or ""))
+        if norm_c:
+            confirmed_contents.add((tri, norm_c))
 
     raw_candidates: list[dict[str, Any]] = []
     seen_keys: set[tuple[tuple[str, str, str], str, str]] = set()
@@ -226,14 +342,19 @@ def _collect_tomorrow_candidates(
         clean_content = str(content or "").strip()
         if not clean_content:
             return
-        dedup_key = (tri, category, re.sub(r"\s+", "", clean_content.lower()))
+        norm_content = _normalize_candidate_compare_key(clean_content)
+        cand_id = _candidate_id(tri, source_type, category, clean_content, source_ref_id)
+        if (tri, cand_id) in confirmed_hashes or (tri, norm_content) in confirmed_contents:
+            return
+        dedup_key = (tri, category, norm_content)
         if dedup_key in seen_keys:
             return
         seen_keys.add(dedup_key)
         p = patient_lookup.get(tri, {})
         raw_candidates.append(
             {
-                "candidate_id": _candidate_id(tri, source_type, category, clean_content, source_ref_id),
+                "candidate_id": cand_id,
+                "source_ref_hash": cand_id,
                 "institute_id": tri[0],
                 "patient_id": tri[1],
                 "visit_id": tri[2],
@@ -321,17 +442,23 @@ def _collect_tomorrow_candidates(
                             (parse_time(row.get(c)) for c in time_cols if c in avail and parse_time(row.get(c)) is not None),
                             None,
                         )
-                        if ev_dt is not None and (ev_dt < course_since or ev_dt > now_naive):
+                        # 缺可靠文书事实日期锚点时，不自动按“明日”排期
+                        if ev_dt is None or ev_dt < course_since or ev_dt > now_naive:
                             continue
                         doc_title = str(row.get("document_title") or "").strip() or label
                         doc_id = str(row.get("document_id") or "").strip()
-                        ev_str = ev_dt.strftime("%m-%d %H:%M") if ev_dt else "近期"
+                        ev_str = ev_dt.strftime("%m-%d %H:%M")
                         combined_text = "\n".join(
                             str(row.get(c) or "").strip()
                             for c in usable_texts
                             if str(row.get(c) or "").strip()
                         )
                         for clause in _extract_course_plan_clauses(combined_text):
+                            resolved_due = _resolve_plan_clause_date(
+                                clause, anchor_date=ev_dt.date()
+                            )
+                            if resolved_due != tgt_date:
+                                continue
                             cat = _classify_candidate_category(clause, default="review")
                             _add_candidate(
                                 tri,
@@ -394,12 +521,19 @@ def _collect_tomorrow_candidates(
                         plan_dt = parse_time(row.get("planned_start_datetime")) if "planned_start_datetime" in ord_avail else None
                         presc_dt = parse_time(row.get("prescribed_datetime")) if "prescribed_datetime" in ord_avail else None
                         if plan_dt is not None:
-                            is_scheduled_for_target = ref_today <= plan_dt.date() <= tgt_date
-                        else:
+                            # 当天排期与明日排期严格分开，仅纳入目标日期 tgt_date 的排期医嘱
+                            is_scheduled_for_target = plan_dt.date() == tgt_date
+                        elif presc_dt is not None and presc_dt >= order_since:
+                            resolved_ord_due = _resolve_plan_clause_date(
+                                f"{order_type} {order_name}",
+                                anchor_date=presc_dt.date(),
+                            )
                             is_scheduled_for_target = bool(
                                 _SCHEDULED_ORDER_CUE_RE.search(f"{order_type} {order_name}")
-                                and (presc_dt is None or presc_dt >= order_since)
+                                and resolved_ord_due == tgt_date
                             )
+                        else:
+                            is_scheduled_for_target = False
                         if not is_scheduled_for_target:
                             continue
                         cat = _classify_candidate_category(f"{order_type} {order_name}", default="review")
@@ -1273,6 +1407,7 @@ def build_tomorrow_worklist(
         tgt_date=tgt_date,
         ref_now=ref_now,
         selected_cat_set=selected_cat_set,
+        confirmed_todos=authorized_todos,
     )
 
     groups_out: list[dict[str, Any]] = []

@@ -47,8 +47,23 @@ LATE_SYNC_THRESHOLD_HOURS = 2.0
 _TRI_KEY_CHUNK_SIZE = 100
 _SHANGHAI_TZ = timezone(timedelta(hours=8))
 _DIAG_NO_RE = re.compile(r"^第?\s*(\d+)\s*$")
-_MAIN_DIAG_TRUTHY_FLAGS = frozenset({"1", "y", "yes", "true", "t", "是", "主", "主要", "主诊断", "main", "primary"})
-_SECONDARY_DIAG_TOKENS = ("次要", "其他", "其它", "伴随", "并发症", "辅助", "secondary", "other")
+_MAIN_DIAG_EXPLICIT_TEXT_FLAGS = frozenset({"主", "主要", "主诊断", "main", "primary"})
+_MAIN_DIAG_RAW_VENDOR_FLAGS = frozenset({"1", "y", "yes", "true", "t", "是"})
+_SECONDARY_DIAG_TOKENS = (
+    "次诊断",
+    "次要",
+    "次级",
+    "副诊断",
+    "附加",
+    "其他",
+    "其它",
+    "伴随",
+    "并发症",
+    "合并",
+    "辅助",
+    "secondary",
+    "other",
+)
 UNCONFIRMED_MAIN_DIAGNOSIS_LABEL = "主诊断待核实"
 
 _INACTIVE_STATUSES = (
@@ -1086,11 +1101,12 @@ def _parse_diag_no(raw: Any) -> int | None:
 
 
 def _select_main_diagnosis(rows: Sequence[Mapping[str, Any]]) -> tuple[str, bool]:
-    """按正式诊断类别/标记与序号合同选择主诊断；无法可靠区分时不按字母序猜测，标待核实。"""
+    """按正式诊断类别与序号合同选择主诊断；严禁把次诊断判为主诊断，也禁止用未映射的厂商原始 main_diag_flag 覆盖可靠字段或猜测冲突。"""
     if not rows:
         return "", True
 
-    # 按诊断名去重聚合其最优优先级，避免同一诊断多条记录造成伪冲突
+    # 按诊断名去重聚合其最优优先级与原始标记状态，避免同一诊断多条记录造成伪冲突
+    # info = (type_rank, diag_no, is_secondary, has_raw_vendor_flag)
     best_by_name: dict[str, tuple[int, int | None, bool, bool]] = {}
     for row in rows:
         name = str(row.get("diagnosis_name") or "").strip()
@@ -1106,13 +1122,15 @@ def _select_main_diagnosis(rows: Sequence[Mapping[str, Any]]) -> tuple[str, bool
         )
         diag_no = _parse_diag_no(no_raw)
 
-        is_secondary = any(tok in dtype_l for tok in _SECONDARY_DIAG_TOKENS)
+        is_secondary = dtype_l == "次" or any(tok in dtype_l for tok in _SECONDARY_DIAG_TOKENS)
         has_primary_word = (
             "主要" in dtype_l
             or "主诊断" in dtype_l
             or dtype_l in {"主", "main", "primary"}
         )
-        has_primary_flag = flag_raw in _MAIN_DIAG_TRUTHY_FLAGS
+        # CDM 明确定义 main_diag_flag 为厂商原始代码，不直接解释真假；仅明确的语义文本可作主诊断依据
+        has_explicit_flag_text = flag_raw in _MAIN_DIAG_EXPLICIT_TEXT_FLAGS
+        has_raw_vendor_flag = flag_raw in _MAIN_DIAG_RAW_VENDOR_FLAGS
 
         if not is_secondary and has_primary_word and "出院" in dtype_l:
             type_rank = 0
@@ -1120,23 +1138,25 @@ def _select_main_diagnosis(rows: Sequence[Mapping[str, Any]]) -> tuple[str, bool
             type_rank = 1
         elif not is_secondary and has_primary_word and "入院" in dtype_l:
             type_rank = 2
-        elif not is_secondary and has_primary_flag:
+        elif not is_secondary and has_explicit_flag_text:
             type_rank = 3
         elif not is_secondary:
             type_rank = 10
         else:
             type_rank = 20
 
-        has_distinguishing_signal = bool(type_rank <= 3 or diag_no is not None)
-        cand = (type_rank, diag_no, is_secondary, has_distinguishing_signal)
+        cand = (type_rank, diag_no, is_secondary, has_raw_vendor_flag)
         prev = best_by_name.get(name)
         if prev is None:
             best_by_name[name] = cand
         else:
             prev_key = (prev[0], prev[1] if prev[1] is not None else 10**9)
             cand_key = (cand[0], cand[1] if cand[1] is not None else 10**9)
+            merged_raw_flag = prev[3] or cand[3]
             if cand_key < prev_key:
-                best_by_name[name] = cand
+                best_by_name[name] = (cand[0], cand[1], cand[2], merged_raw_flag)
+            else:
+                best_by_name[name] = (prev[0], prev[1], prev[2], merged_raw_flag)
 
     if not best_by_name:
         return "", True
@@ -1146,7 +1166,7 @@ def _select_main_diagnosis(rows: Sequence[Mapping[str, Any]]) -> tuple[str, bool
         for name, info in best_by_name.items()
     ]
 
-    # 1. 优先明确主诊断类别 / main_diag_flag（出院主要 > 主要诊断 > 入院主要 > 主诊断标志）
+    # 1. 优先明确主诊断类别 / 显式主诊断文本（出院主要 > 主要诊断 > 入院主要 > 显式主诊断文本）
     primaries = [c for c in candidates if c[1] <= 3]
     if primaries:
         best_rank = min(c[1] for c in primaries)
@@ -1160,7 +1180,8 @@ def _select_main_diagnosis(rows: Sequence[Mapping[str, Any]]) -> tuple[str, bool
                 return winners[0][0], False
         return UNCONFIRMED_MAIN_DIAGNOSIS_LABEL, True
 
-    # 2. 无明确主诊断类别/标记时，仅在非次要诊断集合中按 diagnosis_no 数值升序择优
+    # 2. 无明确主诊断类别时，仅在非次诊断集合中按 diagnosis_no 数值升序择优；
+    #    若序号靠后的诊断带有未映射厂商原码 main_diag_flag（而序号最靠前者未带），视为信号冲突不猜测
     non_sec = [c for c in candidates if not c[3]]
     if not non_sec:
         return UNCONFIRMED_MAIN_DIAGNOSIS_LABEL, True
@@ -1169,10 +1190,16 @@ def _select_main_diagnosis(rows: Sequence[Mapping[str, Any]]) -> tuple[str, bool
         min_no = min(int(c[2]) for c in non_sec if c[2] is not None)
         winners = [c for c in non_sec if c[2] == min_no]
         if len(winners) == 1:
-            return winners[0][0], False
+            winner = winners[0]
+            other_has_raw_flag = any(
+                c[4] for c in non_sec if c[0] != winner[0]
+            )
+            if other_has_raw_flag and not winner[4]:
+                return UNCONFIRMED_MAIN_DIAGNOSIS_LABEL, True
+            return winner[0], False
         return UNCONFIRMED_MAIN_DIAGNOSIS_LABEL, True
 
-    # 3. 缺少可区分主次的类别/序号或存在并列/缺失冲突：绝不按文字字母序猜测
+    # 3. 缺少可区分主次的类别/序号或仅有未映射厂商原码：绝不按字母序或原码猜测
     return UNCONFIRMED_MAIN_DIAGNOSIS_LABEL, True
 
 
@@ -1811,8 +1838,9 @@ def collect_ward_roster(
         clinical_source_id=clinical_source_id,
         session=session,
     )
+    # 仅传入调用方显式指定的 engine（生产 HTTP 请求下为 None，与 GET /todos 共用同一 case_scope.require_case 口径）
     case_authorizer = build_case_authorizer(
-        case_scope=case_scope, actor=actor, engine=active_engine
+        case_scope=case_scope, actor=actor, engine=engine
     )
     todos_payload = list_todos(
         actor_id=actor_id,

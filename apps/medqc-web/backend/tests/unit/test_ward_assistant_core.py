@@ -2028,7 +2028,8 @@ def test_codex_r2_7_main_diagnosis_contract_and_unconfirmed_guard() -> None:
             # P3: 无类别时按 diagnosis_no 数值升序（1 优于 2，非字母序）
             "('H','P3','V1','诊断甲',NULL,'2',NULL),"
             "('H','P3','V1','诊断乙',NULL,'1',NULL),"
-            # P4: main_diag_flag=1 优先
+            # P4: 仅未映射的厂商原始 main_diag_flag='1'（无明确类别与序号）不直接猜测，返回待核实；
+            #     若为明确语义文本 '主诊断' 则可确认
             "('H','P4','V1','伴随高血压',NULL,NULL,'0'),"
             "('H','P4','V1','脑梗死',NULL,NULL,'1'),"
             # P5: 无类别无序号无标记 -> 待核实，绝不字母序猜测
@@ -2047,7 +2048,7 @@ def test_codex_r2_7_main_diagnosis_contract_and_unconfirmed_guard() -> None:
     assert res[("H", "P1", "V1")] == ("肺炎", False)
     assert res[("H", "P2", "V1")] == ("急性心肌梗死", False)
     assert res[("H", "P3", "V1")] == ("诊断乙", False)
-    assert res[("H", "P4", "V1")] == ("脑梗死", False)
+    assert res[("H", "P4", "V1")] == ("主诊断待核实", True)
     assert res[("H", "P5", "V1")] == ("主诊断待核实", True)
     assert res[("H", "P6", "V1")] == ("主诊断待核实", True)
 
@@ -2507,4 +2508,312 @@ def test_codex_r2_10_tomorrow_worklist_candidates_and_empty_registration_guard()
         assert morning_empty["blocked"] is True
         assert morning_empty["roster_coverage_status"] == "registration_empty_with_admissions"
         assert "inpat_registration" in morning_empty["block_reason"]
+
+
+def test_codex_r3_2_tomorrow_candidates_date_anchor_dedup_and_confirmed_exclusion() -> None:
+    """Codex R3 #2 回归：昨日“明日计划”按文书事实日期归属今日不顺延明日；单条去重无标题/正文重复；当天排期不混入明日；确认后刷新/复制/打印均去重。"""
+    from app.database.models.cdm import DailyCourseRecord, InpatNondrugOrder
+
+    cdm_eng = create_engine("sqlite:///:memory:")
+    _create_all_cdm_tables(cdm_eng)
+    for extra_model in (DailyCourseRecord, InpatNondrugOrder):
+        extra_model.__table__.create(cdm_eng)
+    _state_eng, StateSession = _make_state_session()
+    now = datetime(2026, 4, 4, 12, 0, 0)
+
+    with cdm_eng.begin() as conn:
+        conn.execute(
+            InpatRegistration.__table__.insert().values(
+                institute_id="H1",
+                patient_id="P1",
+                visit_id="V1",
+                name="排期去重患者",
+                admission_dept_name="心内科",
+                admission_datetime=datetime(2026, 4, 1, 9, 0, 0),
+            )
+        )
+        # 1. 4月3日病程“诊疗计划：明日复查血钾。” -> 应归属 4月4日，不可排入 4月5日
+        conn.execute(
+            DailyCourseRecord.__table__.insert().values(
+                institute_id="H1",
+                patient_id="P1",
+                visit_id="V1",
+                document_id="DC-YEST",
+                document_title="日常病程记录",
+                record_datetime=datetime(2026, 4, 3, 15, 0, 0),
+                record_content="诊疗计划：明日复查血钾。",
+            )
+        )
+        # 2. 缺失文书日期锚点的病程 -> 不得自动排到明日
+        conn.execute(
+            DailyCourseRecord.__table__.insert().values(
+                institute_id="H1",
+                patient_id="P1",
+                visit_id="V1",
+                document_id="DC-NOTIME",
+                document_title="日常病程记录",
+                record_datetime=None,
+                record_content="诊疗计划：明日复查心电图。",
+            )
+        )
+        # 3. 当天（4月4日）排期医嘱 -> 不可混入 4月5日明日清单
+        conn.execute(
+            InpatNondrugOrder.__table__.insert().values(
+                institute_id="H1",
+                patient_id="P1",
+                visit_id="V1",
+                order_id="ORD-TODAY",
+                order_type="检查",
+                order_name="当天床旁超声",
+                order_status="已审核",
+                prescribed_datetime=datetime(2026, 4, 4, 8, 0, 0),
+                planned_start_datetime=datetime(2026, 4, 4, 15, 0, 0),
+            )
+        )
+        # 4. 4月5日明确排期医嘱 -> 应纳入 4月5日
+        conn.execute(
+            InpatNondrugOrder.__table__.insert().values(
+                institute_id="H1",
+                patient_id="P1",
+                visit_id="V1",
+                order_id="ORD-TMR",
+                order_type="检查",
+                order_name="明日冠状动脉CTA",
+                order_status="已审核",
+                prescribed_datetime=datetime(2026, 4, 4, 9, 0, 0),
+                planned_start_datetime=datetime(2026, 4, 5, 10, 0, 0),
+            )
+        )
+
+    actor = {"actor_id": "doc-r3-2", "institute_id": "H1", "is_global_institute": False}
+    with StateSession() as sess:
+        tmr1 = worklist_mod.build_tomorrow_worklist(
+            engine=cdm_eng,
+            actor=actor,
+            case_scope=None,
+            clinical_source_id="independent_cdm",
+            now=now,
+            session=sess,
+        )
+        contents1 = [c["content"] for c in tmr1["candidates"]]
+        assert not any("血钾" in c for c in contents1)
+        assert not any("心电图" in c for c in contents1)
+        assert not any("当天床旁超声" in c for c in contents1)
+        assert contents1 == ["排期医嘱：明日冠状动脉CTA"]
+
+        # 将 4月3日病程改为 4月4日写入 -> 4月5日清单仅出现 1 条（不重复“明日复查血钾”和“诊疗计划：明日复查血钾”）
+        with cdm_eng.begin() as conn:
+            conn.execute(
+                text("UPDATE daily_course_record SET record_datetime = '2026-04-04 09:00:00' WHERE document_id = 'DC-YEST'")
+            )
+        tmr2 = worklist_mod.build_tomorrow_worklist(
+            engine=cdm_eng,
+            actor=actor,
+            case_scope=None,
+            clinical_source_id="independent_cdm",
+            now=now,
+            session=sess,
+        )
+        potassium_cands = [c for c in tmr2["candidates"] if "血钾" in c["content"]]
+        assert len(potassium_cands) == 1
+        assert potassium_cands[0]["content"] == "明日复查血钾"
+        assert potassium_cands[0]["suggested_due_date"] == "2026-04-05"
+
+        # 医生确认加入待办后，再次刷新明日清单：已确认区有 1 条，候选区及 plain_text 候选段均不再重复出现
+        cand = potassium_cands[0]
+        store_mod.create_todos(
+            actor_id="doc-r3-2",
+            institute_id="H1",
+            clinical_source_id="independent_cdm",
+            items=[
+                {
+                    "institute_id": cand["institute_id"],
+                    "patient_id": cand["patient_id"],
+                    "visit_id": cand["visit_id"],
+                    "content": cand["content"],
+                    "category": cand["category"],
+                    "source_type": "plan_tracking",
+                    "due_date": cand["suggested_due_date"],
+                    "source_ref_hash": cand["source_ref_hash"],
+                }
+            ],
+            today=now.date(),
+            session=sess,
+        )
+        tmr3 = worklist_mod.build_tomorrow_worklist(
+            engine=cdm_eng,
+            actor=actor,
+            case_scope=None,
+            clinical_source_id="independent_cdm",
+            now=now,
+            session=sess,
+        )
+        assert tmr3["total_count"] == 1
+        assert not any("血钾" in c["content"] for c in tmr3["candidates"])
+        cand_section = tmr3["plain_text"].split("【临床候选事项", 1)[1]
+        assert "血钾" not in cand_section
+
+
+def test_codex_r3_3_secondary_only_and_raw_main_diag_flag_conflict() -> None:
+    """Codex R3 #3 回归：仅次诊断不判主诊断；厂商原始 main_diag_flag 与序号冲突时不猜测。"""
+    # 1. 明确主要 + 其他 -> 肺炎
+    assert roster_mod._select_main_diagnosis(
+        [
+            {"diagnosis_type": "入院主要", "diagnosis_no": "1", "diagnosis_name": "肺炎"},
+            {"diagnosis_type": "入院其他", "diagnosis_no": "2", "diagnosis_name": "失眠"},
+        ]
+    ) == ("肺炎", False)
+
+    # 2. 仅有次诊断序号 1 -> 不确认为主诊断
+    assert roster_mod._select_main_diagnosis(
+        [{"diagnosis_type": "次诊断", "diagnosis_no": "1", "diagnosis_name": "失眠"}]
+    ) == ("主诊断待核实", True)
+
+    # 3. 序号 1 与厂商原始 main_diag_flag='1' 冲突 -> 不猜测
+    assert roster_mod._select_main_diagnosis(
+        [
+            {"diagnosis_type": "入院", "diagnosis_no": "1", "diagnosis_name": "肺炎"},
+            {"diagnosis_type": "入院", "diagnosis_no": "2", "diagnosis_name": "失眠", "main_diag_flag": "1"},
+        ]
+    ) == ("主诊断待核实", True)
+
+    # 4. 明确主诊断语义文本（非原始代码）仍可确认
+    assert roster_mod._select_main_diagnosis(
+        [
+            {"diagnosis_type": "入院", "diagnosis_name": "肺炎", "main_diag_flag": "主诊断"},
+            {"diagnosis_type": "次诊断", "diagnosis_name": "失眠"},
+        ]
+    ) == ("肺炎", False)
+
+
+def test_codex_r3_isolation_department_transfer_roster_and_todos_consistency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex R3 隔离核验 #2：患者转科后当前科室与陈旧病案首页不一致时，速览 todo_counts 与 /todos 遵循同一科室授权口径。"""
+    from app.database.models.cdm import MedicalRecordFrontpage
+
+    cdm_eng = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    _create_all_cdm_tables(cdm_eng)
+    MedicalRecordFrontpage.__table__.create(cdm_eng)
+    _state_eng, StateSession = _make_state_session()
+    now = datetime(2026, 4, 4, 10, 0, 0)
+
+    with cdm_eng.begin() as conn:
+        # 患者原在心内科（mr 陈旧记录仍为心内科），已转科至普外科（inpat_registration 当前科室为普外科）
+        conn.execute(
+            InpatRegistration.__table__.insert().values(
+                institute_id="H1",
+                patient_id="P_XFER",
+                visit_id="V1",
+                name="转科患者",
+                admission_dept_name="心内科",
+                discharge_dept_name="普外科",
+                admission_datetime=now - timedelta(days=3),
+                discharge_datetime=None,
+            )
+        )
+        conn.execute(
+            MedicalRecordFrontpage.__table__.insert().values(
+                institute_id="H1",
+                patient_id="P_XFER",
+                visit_id="V1",
+                admission_dept_name="心内科",
+                discharge_dept_name="心内科",
+            )
+        )
+
+    # 模拟旧科室主任（心内科）与新科室主任（普外科）
+    old_scope = scope_mod.DepartmentCaseScope("H1", "心内科")
+    new_scope = scope_mod.DepartmentCaseScope("H1", "普外科")
+    actor_old = {"actor_id": "dir-cardio", "institute_id": "H1", "is_global_institute": False}
+    actor_new = {"actor_id": "dir-surg", "institute_id": "H1", "is_global_institute": False}
+
+    with StateSession() as sess:
+        for actor_id in ("dir-cardio", "dir-surg"):
+            store_mod.create_todos(
+                actor_id=actor_id,
+                institute_id="H1",
+                clinical_source_id="independent_cdm",
+                items=[
+                    {
+                        "institute_id": "H1",
+                        "patient_id": "P_XFER",
+                        "visit_id": "V1",
+                        "content": "转科后待办核验",
+                        "category": "review",
+                        "due_date": "2026-04-04",
+                    }
+                ],
+                today=now.date(),
+                session=sess,
+            )
+
+        # 1. 同引擎（测试路径）：速览与 /todos（经同一 build_case_authorizer）口径 100% 一致
+        old_roster = roster_mod.collect_ward_roster(
+            engine=cdm_eng,
+            actor=actor_old,
+            case_scope=old_scope,
+            clinical_source_id="independent_cdm",
+            now=now,
+            session=sess,
+        )
+        old_todos = store_mod.list_todos(
+            actor_id="dir-cardio",
+            institute_id="H1",
+            clinical_source_id="independent_cdm",
+            today=now.date(),
+            case_authorizer=access_mod.build_case_authorizer(
+                case_scope=old_scope, actor=actor_old, engine=cdm_eng
+            ),
+            session=sess,
+        )
+        assert old_roster["summary"]["todo_counts"]["open_all"] == 0
+        assert old_todos["counts"]["open_all"] == 0
+        assert old_roster["items"] == []
+
+        new_roster = roster_mod.collect_ward_roster(
+            engine=cdm_eng,
+            actor=actor_new,
+            case_scope=new_scope,
+            clinical_source_id="independent_cdm",
+            now=now,
+            session=sess,
+        )
+        new_todos = store_mod.list_todos(
+            actor_id="dir-surg",
+            institute_id="H1",
+            clinical_source_id="independent_cdm",
+            today=now.date(),
+            case_authorizer=access_mod.build_case_authorizer(
+                case_scope=new_scope, actor=actor_new, engine=cdm_eng
+            ),
+            session=sess,
+        )
+        assert new_roster["summary"]["todo_counts"]["open_all"] == 1
+        assert new_todos["counts"]["open_all"] == 1
+        assert [it["patient_id"] for it in new_roster["items"]] == ["P_XFER"]
+
+        # 2. 生产路径（engine=None）：collect_ward_roster 必须调用 case_scope.require_case，与 GET /todos 共用同一口径
+        require_calls: list[tuple[str, str, str]] = []
+        monkeypatch.setattr(roster_mod, "_active_clinical_engine", lambda _e=None: cdm_eng)
+        monkeypatch.setattr(
+            scope_mod,
+            "_resolve_single_case_department",
+            lambda iid, pid, vid, session_factory=None: (require_calls.append((iid, pid, vid)), "普外科")[1],
+        )
+        prod_old_roster = roster_mod.collect_ward_roster(
+            engine=None,
+            actor=actor_old,
+            case_scope=old_scope,
+            clinical_source_id="independent_cdm",
+            now=now,
+            session=sess,
+        )
+        assert prod_old_roster["summary"]["todo_counts"]["open_all"] == 0
+        assert ("H1", "P_XFER", "V1") in require_calls
+
 

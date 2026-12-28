@@ -359,10 +359,13 @@ def _resolve_case_department_from_engine(
         from ..clinical_read import clinical_read_schema, clinical_table_sql, filter_pg_readable_columns
         schema = clinical_read_schema()
         with engine.connect() as conn:
+            # 与独立 CDM 病历目录（include_frontpage=False）及在院登记口径一致：优先以当前住院登记/出院记录判定科室，
+            # 避免患者转科后陈旧病案首页（mr）覆盖在院登记科室造成速览与 /todos 授权口径分裂
             for tbl, dept_cols in (
-                ("mr", ("discharge_dept_name", "admission_dept_name")),
-                ("inpat_registration", ("discharge_dept_name", "admission_dept_name")),
+                ("inpat_registration", ("discharge_dept_name", "admission_dept_name", "dept_name")),
+                ("discharge_record", ("dept_name",)),
                 ("admission_record", ("dept_name",)),
+                ("mr", ("discharge_dept_name", "admission_dept_name")),
             ):
                 candidates = ("institute_id", "patient_id", "visit_id", *dept_cols)
                 if is_pg:

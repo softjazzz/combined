@@ -1847,3 +1847,94 @@ async def test_prepare_and_generate_across_elapsed_seconds_keep_stable_catalog_v
     )
     assert res["catalog_version"] == prep["catalog_version"]
     assert res["extracted_plans"][0]["suggested_due_date"] == "2026-04-07"
+
+
+def test_codex_r3_issue1_same_nursing_record_multi_drug_event_isolation():
+    """Codex R3 #1 回归：同一份完整护理记录含多药物/否定/暂缓/中断时，必须按同一给药事件核验，严禁他药代证。"""
+
+    def _src(
+        sid: str,
+        table: str,
+        text: str,
+        *,
+        is_order: bool = False,
+        event_time: str = "2026-04-04T09:00:00",
+    ) -> svc.DailyNoteSourceItem:
+        return svc.DailyNoteSourceItem(
+            sid,
+            1,
+            "order" if is_order else "nursing",
+            "医嘱" if is_order else "护理记录",
+            "医嘱" if is_order else "护理记录",
+            text[:80],
+            text,
+            text[:80],
+            event_time,
+            table,
+            sid,
+            True,
+            is_order,
+            (),
+        )
+
+    order_a = _src("order:inpat_drug_order:oa:11111111", "inpat_drug_order", "药物A，静滴医嘱", is_order=True)
+
+    # 1) 5 类必须拦截的反例（含同份完整护理文本中 A 未给药/暂缓但 B 已静滴完成、A 静滴中暂停等）
+    negative_nursing_texts = [
+        "08:30 巡视病房，患者神志清。药物A未给药。09:10 药物B已静滴完成，穿刺点无渗液。",
+        "08:40 医嘱核对：药物A暂缓使用，已遵医嘱静脉滴注药物B完成，患者无不适。",
+        "08:50 药物A未给药。",
+        "09:00 药物A拟静滴，暂未执行。",
+        "09:15 已遵医嘱予药物A静滴，过程中患者出现皮肤瘙痒不适，已暂停。",
+    ]
+    for idx, n_text in enumerate(negative_nursing_texts):
+        n_item = _src(f"nursing:nursing_record:neg-{idx}:2222222{idx}", "nursing_record", n_text)
+        paras, _, checks = svc.run_five_layer_quality_checks(
+            paragraphs=[{"text": "药物A已静滴完成。", "citation_ids": [order_a.source_id, n_item.source_id]}],
+            allowed_source_ids=[order_a.source_id, n_item.source_id],
+            catalog_by_id={order_a.source_id: order_a, n_item.source_id: n_item},
+            yesterday_course_text="",
+            doctor_supplement="",
+            note_date=TODAY,
+        )
+        assert checks["passed"] is False, f"应拦截护理文本: {n_text}"
+        assert paras[0]["needs_verify"] is True, f"应标待核实: {n_text}"
+        assert len(checks["order_execution_warnings"]) == 1
+
+    # 2) 时间不匹配反例：草稿写“今日药物A已静滴完成”，但护理记录是昨日事件 -> 必须拦截
+    n_yesterday = _src(
+        "nursing:nursing_record:yest:33333333",
+        "nursing_record",
+        "已遵医嘱静脉滴注药物A完成。",
+        event_time="2026-04-03T09:00:00",
+    )
+    p_yest, _, q_yest = svc.run_five_layer_quality_checks(
+        paragraphs=[{"text": "今日药物A已静滴完成。", "citation_ids": [order_a.source_id, n_yesterday.source_id]}],
+        allowed_source_ids=[order_a.source_id, n_yesterday.source_id],
+        catalog_by_id={order_a.source_id: order_a, n_yesterday.source_id: n_yesterday},
+        yesterday_course_text="",
+        doctor_supplement="",
+        note_date=TODAY,
+    )
+    assert q_yest["passed"] is False
+    assert p_yest[0]["needs_verify"] is True
+
+    # 3) 正例：同事件同药已执行（含长护理正文与紧邻续接分句）-> 正常通过
+    positive_nursing_texts = [
+        "08:30 巡视病房，生命体征平稳。09:00 已遵医嘱静脉滴注药物A完成，患者耐受良好，无不良反应。",
+        "09:00 予药物A 1.5g 静滴，09:45 输注完毕，局部无红肿。",
+    ]
+    for idx, n_text in enumerate(positive_nursing_texts):
+        n_item = _src(f"nursing:nursing_record:pos-{idx}:4444444{idx}", "nursing_record", n_text)
+        paras, _, checks = svc.run_five_layer_quality_checks(
+            paragraphs=[{"text": "今日药物A已静滴完成。", "citation_ids": [order_a.source_id, n_item.source_id]}],
+            allowed_source_ids=[order_a.source_id, n_item.source_id],
+            catalog_by_id={order_a.source_id: order_a, n_item.source_id: n_item},
+            yesterday_course_text="",
+            doctor_supplement="",
+            note_date=TODAY,
+        )
+        assert checks["passed"] is True, f"正例不应误拦截: {n_text}"
+        assert paras[0]["needs_verify"] is False
+        assert checks["order_execution_warnings"] == []
+

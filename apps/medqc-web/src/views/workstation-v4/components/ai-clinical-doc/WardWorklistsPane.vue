@@ -544,7 +544,7 @@
           class="mq-soft"
           style="padding: 12px 14px; font-size: 12.5px; color: var(--mq-text-secondary); line-height: 1.75"
         >
-          服务端 SQL 下推聚合覆盖授权范围内全量在院患者（突破 20 例限制），0 模型调用，秒级出单。
+          自动汇总授权范围内在院患者最新动态，无需调用大模型，快速出单。
         </div>
       </template>
 
@@ -865,6 +865,10 @@ async function toggleSbarPick(p: WardRosterPatient) {
   savingOrder.value = true
   const key = caseKeyOf(p)
   const exists = sbarItems.value.some((i) => caseKeyOf(i) === key)
+  const maxSortOrder = sbarItems.value.reduce(
+    (maxVal, item, idx) => Math.max(maxVal, Number(item.shift_sort_order) || (idx + 1) * 10),
+    0,
+  )
   const nextOrder = exists
     ? sbarItems.value.filter((i) => caseKeyOf(i) !== key)
     : [
@@ -879,7 +883,7 @@ async function toggleSbarPick(p: WardRosterPatient) {
           admission_days: p.admission_days,
           post_op_days: p.post_op_days,
           shift_included: true,
-          shift_sort_order: sbarItems.value.length + 1,
+          shift_sort_order: maxSortOrder + 10,
           situation: p.highlight_summary || '在院观察中',
           background: p.diagnosis || '',
           assessment: '',
@@ -887,30 +891,38 @@ async function toggleSbarPick(p: WardRosterPatient) {
         },
       ]
 
-  const includedKeys = new Set(nextOrder.map((i) => caseKeyOf(i)))
-  const payload = [
-    ...nextOrder.map((item, idx) => ({
+  // 仅提交发生变更的患者（及首次从“默认星标”转显式勾选时仍保留的默认项），
+  // 绝不把当前列表其余 199 名未选患者一并提交，既避免超 200 上限也不清除页外已选患者（如第 201 例）
+  const implicitStarredToPersist = nextOrder.filter((item) => !item.shift_included)
+  const deltaPayload = [
+    ...implicitStarredToPersist.map((item, idx) => ({
       institute_id: item.institute_id,
       patient_id: item.patient_id,
       visit_id: item.visit_id,
       shift_included: true,
-      shift_sort_order: (idx + 1) * 10,
+      shift_sort_order: Number(item.shift_sort_order) || (idx + 1) * 10,
     })),
-    ...props.patients
-      .filter((cand) => !includedKeys.has(caseKeyOf(cand)))
-      .map((cand) => ({
-        institute_id: cand.institute_id,
-        patient_id: cand.patient_id,
-        visit_id: cand.visit_id,
-        shift_included: false,
-        shift_sort_order: 1000,
-      })),
+    exists
+      ? {
+          institute_id: p.institute_id,
+          patient_id: p.patient_id,
+          visit_id: p.visit_id,
+          shift_included: false,
+          shift_sort_order: 1000,
+        }
+      : {
+          institute_id: p.institute_id,
+          patient_id: p.patient_id,
+          visit_id: p.visit_id,
+          shift_included: true,
+          shift_sort_order: maxSortOrder + 10,
+        },
   ]
   try {
-    await updateWardHandoverOrder(payload)
+    await updateWardHandoverOrder(deltaPayload)
     if ((props.sourceRevision ?? 0) !== reqRev) return
     customSbarExplicit.value = true
-    sbarItems.value = nextOrder
+    sbarItems.value = nextOrder.map((item) => ({ ...item, shift_included: true }))
     if (!exists && sbarNotes[key] === undefined) {
       sbarNotes[key] = p.shift_handover_note || ''
     }
@@ -996,6 +1008,7 @@ async function confirmTomorrowCandidate(cand: WardTomorrowCandidateItem) {
   if (confirmingCandidateId.value || confirmedCandidateIds.value.includes(cand.candidate_id)) return
   const reqRev = props.sourceRevision ?? 0
   confirmingCandidateId.value = cand.candidate_id
+  const dueDate = cand.due_date || tomorrowData.value?.target_date || undefined
   try {
     await createWardTodos([
       {
@@ -1005,14 +1018,14 @@ async function confirmTomorrowCandidate(cand: WardTomorrowCandidateItem) {
         category: cand.category || 'review',
         source_type: normalizeCandidateTodoSourceType(cand.source_type),
         content: cand.content,
-        due_date: cand.due_date || tomorrowData.value?.target_date || undefined,
-        due_preset: 'tomorrow',
-        source_ref_hash: cand.source_ref_hash,
+        due_date: dueDate,
+        ...(dueDate ? {} : { due_preset: 'tomorrow' as const }),
+        source_ref_hash: cand.source_ref_hash || cand.candidate_id,
       },
     ])
     if ((props.sourceRevision ?? 0) !== reqRev) return
     confirmedCandidateIds.value = [...confirmedCandidateIds.value, cand.candidate_id]
-    emit('notify', '已确认加入明日待办')
+    emit('notify', dueDate ? `已确认加入待办（${dueDate}）` : '已确认加入待办')
     emit('todos-updated')
     await loadActiveWorklist()
   } catch (err) {

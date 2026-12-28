@@ -1111,16 +1111,28 @@ export async function updateWardHandoverOrder(
   clinicalSourceId?: string,
 ): Promise<{ updated: number }> {
   const sourceId = clinicalSourceId || getActiveWardClinicalSourceId()
+  const CHUNK_SIZE = 200
+  let totalUpdated = 0
   try {
-    const response = await apiClient.put(
-      `${WARD_ASSISTANT_API_BASE}/handover/order`,
-      { items, clinical_source_id: sourceId },
-      buildConfig({}, sourceId),
-    )
-    const raw = unwrapData<Record<string, unknown>>(response.data, '保存值班交班顺序失败')
-    return {
-      updated: typeof raw.updated === 'number' ? raw.updated : typeof raw.total === 'number' ? raw.total : items.length,
+    if (items.length === 0) {
+      return { updated: 0 }
     }
+    for (let offset = 0; offset < items.length; offset += CHUNK_SIZE) {
+      const slice = items.slice(offset, offset + CHUNK_SIZE)
+      const response = await apiClient.put(
+        `${WARD_ASSISTANT_API_BASE}/handover/order`,
+        { items: slice, clear_unlisted: false, clinical_source_id: sourceId },
+        buildConfig({}, sourceId),
+      )
+      const raw = unwrapData<Record<string, unknown>>(response.data, '保存值班交班顺序失败')
+      totalUpdated +=
+        typeof raw.updated === 'number'
+          ? raw.updated
+          : typeof raw.total === 'number'
+            ? raw.total
+            : slice.length
+    }
+    return { updated: totalUpdated }
   } catch (error) {
     throwMappedError(error, '保存值班交班顺序失败')
   }
@@ -1736,8 +1748,10 @@ export function useWardAssistantHub(options: {
     const timePart = rosterMeta.dataUpdatedAt
       ? `临床数据已同步至 ${formatWardShortTime(rosterMeta.dataUpdatedAt)}`
       : '临床数据已联通'
-    return `${timePart} · 授权全量在院 SQL 聚合（共 ${rosterPatients.value.length} 人）`
+    return `${timePart} · 授权在院患者汇总（共 ${rosterPatients.value.length} 人）`
   })
+
+  const loadedClinicalSourceId = ref(getActiveWardClinicalSourceId())
 
   function clearCaches() {
     rosterSeq += 1
@@ -1749,6 +1763,7 @@ export function useWardAssistantHub(options: {
     rosterPatients.value = []
     selectedRosterCaseKey.value = ''
     rosterError.value = ''
+    loadedClinicalSourceId.value = getActiveWardClinicalSourceId()
     Object.assign(rosterMeta, {
       signalStatus: 'ok' as WardSignalStatus,
       unavailableSources: [],
@@ -1771,6 +1786,7 @@ export function useWardAssistantHub(options: {
   async function loadRoster() {
     if (!options.clinicalSourceReady.value || options.isWorkspaceActive.value) return
     const seq = ++rosterSeq
+    const requestSourceId = getActiveWardClinicalSourceId()
     rosterController?.abort()
     const localController = new AbortController()
     rosterController = localController
@@ -1778,10 +1794,17 @@ export function useWardAssistantHub(options: {
     rosterError.value = ''
     try {
       const res = await api.fetchWardRoster(
-        { window: globalWindow.value, sort: rosterSort.value, filter: 'all', q: '' },
+        {
+          window: globalWindow.value,
+          sort: rosterSort.value,
+          filter: 'all',
+          q: '',
+          clinical_source_id: requestSourceId,
+        },
         { signal: localController.signal },
       )
       if (seq !== rosterSeq || localController.signal.aborted) return
+      loadedClinicalSourceId.value = requestSourceId
       rosterHasLoaded.value = true
       rosterPatients.value = Array.isArray(res.patients) ? res.patients : []
       Object.assign(rosterMeta, {
@@ -1971,8 +1994,22 @@ export function useWardAssistantHub(options: {
     }
   }
 
-  const handleCreateTodo = (payload: WardTodoCreateInput) =>
-    runTodoMutation(() => api.createWardTodos([payload]), '已添加到我的待办', '添加待办失败', true)
+  const handleCreateTodo = (payload: WardTodoCreateInput & { clinical_source_id?: string }) => {
+    const activeSource = getActiveWardClinicalSourceId()
+    const targetSource = payload.clinical_source_id || loadedClinicalSourceId.value || activeSource
+    if (targetSource !== activeSource) {
+      clearCaches()
+      loadRosterAndTodos()
+      options.onToast('临床数据源已切换，请重新选择患者后再添加待办')
+      return Promise.resolve()
+    }
+    return runTodoMutation(
+      () => api.createWardTodos([payload], targetSource),
+      '已添加到我的待办',
+      '添加待办失败',
+      true,
+    )
+  }
   const handleToggleTodoDone = (todo: WardTodoItem) =>
     runTodoMutation(
       () => api.patchWardTodo(todo.todo_id, { status: todo.status === 'done' ? 'open' : 'done' }),
@@ -2008,6 +2045,7 @@ export function useWardAssistantHub(options: {
     rosterFilter,
     rosterSearch,
     sourceRevision,
+    loadedClinicalSourceId,
     rosterLoading,
     rosterError,
     rosterPatients,
