@@ -2110,3 +2110,107 @@ async def test_codex_r4_1_nursing_medication_execution_llm_semantics_and_program
     assert res_fail["paragraphs"][0]["needs_verify"] is True
 
 
+@pytest.mark.asyncio
+async def test_codex_r5_single_event_binding_and_order_independent_verdict(monkeypatch):
+    """Codex R4 阻断项永久回归：按单给药事件（药名 + 时点 + 状态 + 原文事件句）独立核验，裁决结果严格与 LLM 证据排列顺序无关。"""
+
+    async def _probe(raw: str, body: str, evidence_keys: str, *, expect_needs_verify: bool, expect_calls: int) -> None:
+        rows = _make_sample_rows()
+        rows["nursing_record"] = [
+            {
+                "document_id": "nr-r5",
+                "document_title": "护理执行记录",
+                "record_datetime": "2026-04-04T10:05:00",
+                "record_content": raw,
+            }
+        ]
+        _patch_rows(monkeypatch, rows)
+        kw = dict(note_type="daily_course", window="24", now=NOW.replace(hour=11, minute=30))
+        prep = svc.prepare_daily_note(CASE, **kw)
+        sid = next(s["source_id"] for s in prep["sources"] if s["table"] == "nursing_record")
+        entries = {
+            "A": {
+                "paragraph_index": 0,
+                "drug_name": "头孢曲松",
+                "claim_status": "completed",
+                "source_id": sid,
+                "evidence_quote": "09:00 头孢曲松已静滴完成。",
+                "evidence_status": "completed",
+                "evidence_time": "09:00",
+            },
+            "B": {
+                "paragraph_index": 0,
+                "drug_name": "左氧氟沙星",
+                "claim_status": "completed",
+                "source_id": sid,
+                "evidence_quote": "10:00 左氧氟沙星因皮疹暂停。",
+                "evidence_status": "paused",
+                "evidence_time": "10:00",
+            },
+            "T": {
+                "paragraph_index": 0,
+                "drug_name": "头孢曲松",
+                "claim_status": "completed",
+                "source_id": sid,
+                "evidence_quote": "10:00 头孢曲松因皮疹暂停。",
+                "evidence_status": "completed",
+                "evidence_time": "10:00",
+            },
+            "P": {
+                "paragraph_index": 0,
+                "drug_name": "头孢曲松",
+                "claim_status": "completed",
+                "source_id": sid,
+                "evidence_quote": "10:00 头孢曲松因皮疹暂停。",
+                "evidence_status": "paused",
+                "evidence_time": "10:00",
+            },
+        }
+        calls: list[int] = []
+
+        async def _stub(prompt: str, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                out = {
+                    "title": "日常病程记录",
+                    "paragraphs": [{"text": body, "citation_ids": [sid]}],
+                    "extracted_plans": [],
+                    "medication_execution_evidence": [entries[k] for k in evidence_keys],
+                }
+            else:
+                out = {"verdicts": []}
+            return {"content": json.dumps(out, ensure_ascii=False)}
+
+        res = await svc.generate_daily_note(
+            CASE,
+            **kw,
+            selected_source_ids=[sid],
+            expected_catalog_version=prep["catalog_version"],
+            llm_caller=_stub,
+        )
+        assert len(calls) == expect_calls, f"calls mismatch for {evidence_keys}: {len(calls)} != {expect_calls}"
+        assert res["paragraphs"][0]["needs_verify"] is expect_needs_verify
+        assert res["quality_checks"]["passed"] is (not expect_needs_verify)
+
+    raw_two_drugs = "09:00 头孢曲松已静滴完成。10:00 左氧氟沙星因皮疹暂停。"
+    raw_same_drug = "09:00 头孢曲松已静滴完成。10:00 头孢曲松因皮疹暂停。"
+    body_two_drugs = "头孢曲松已静滴完成，左氧氟沙星已静滴完成。"
+
+    # 1. 同句两药：AB / BA 顺序完全无关，均仅 1 次调用且必拦截；仅给 A 时必须对左氧触发复核且失败闭合
+    await _probe(raw_two_drugs, body_two_drugs, "AB", expect_needs_verify=True, expect_calls=1)
+    await _probe(raw_two_drugs, body_two_drugs, "BA", expect_needs_verify=True, expect_calls=1)
+    await _probe(raw_two_drugs, body_two_drugs, "A", expect_needs_verify=True, expect_calls=2)
+
+    # 2. 同药不同时点：09:00 完成、10:00 暂停，草稿声称 10:00 完成（不论传 T 还是空 verdicts=[]）均必拦截
+    await _probe(raw_same_drug, "10:00 头孢曲松已静滴完成。", "T", expect_needs_verify=True, expect_calls=1)
+    await _probe(raw_same_drug, "10:00 头孢曲松已静滴完成。", "", expect_needs_verify=True, expect_calls=2)
+
+    # 3. 同药未指定时点但同时存在完成与暂停冲突证据：AP 与 PA 排列顺序均拦截，绝不因先遇到 A 提前放行
+    await _probe(raw_same_drug, "头孢曲松已静滴完成。", "AP", expect_needs_verify=True, expect_calls=1)
+    await _probe(raw_same_drug, "头孢曲松已静滴完成。", "PA", expect_needs_verify=True, expect_calls=1)
+
+    # 4. 阳性对照：同药正确时点与正确完成证据正常放行（仅 1 次主模型调用）
+    await _probe(raw_two_drugs, "09:00 头孢曲松已静滴完成。", "A", expect_needs_verify=False, expect_calls=1)
+
+
+
