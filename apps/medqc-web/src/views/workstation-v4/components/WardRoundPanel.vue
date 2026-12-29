@@ -574,6 +574,7 @@ const emit = defineEmits<{
   'send-to-mdt': [points: string[]]
   'send-to-discharge': [items: DischargeHandoffSupplement[]]
   'dismiss-mdt-followups': []
+  'mode-change': [mode: 'live' | 'replay' | 'discharged']
 }>()
 const fallbackTimelineMode = ref<'calendar' | 'timeline'>('calendar')
 const fallbackTimelineOpen = ref(false)
@@ -779,6 +780,17 @@ watch(
     fallbackTimelineOpen.value = false
   },
   { flush: 'sync' },
+)
+const effectiveRoundMode = computed<'live' | 'replay' | 'discharged'>(() => {
+  if (target.value) return 'replay'
+  return brief.value?.mode ?? 'live'
+})
+watch(
+  effectiveRoundMode,
+  (mode) => {
+    emit('mode-change', mode)
+  },
+  { immediate: true },
 )
 watch([caseKey, windowKey, target], load, { immediate: true })
 onBeforeUnmount(() => {

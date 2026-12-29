@@ -1,0 +1,135 @@
+/* 顶部患者身份与动作始终可见，正文单列或双列按容器宽度分配。 */
+.wa-bedside.wa-work {
+  display: flex;
+  flex-direction: column;
+  container: bedside / inline-size;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  align-self: stretch;
+}
+
+.wa-bedside .wa-work__head,
+.wa-bedside .wa-work__subbar {
+  flex: none;
+  align-items: center;
+  padding: var(--mq-space-2) var(--mq-space-3);
+  gap: var(--mq-space-2);
+}
+
+.wa-bedside .wa-work__head {
+  padding-top: var(--mq-space-3);
+}
+
+.wa-bedside .wa-work__name-row,
+.wa-bedside .wa-work__handoff {
+  gap: 5px;
+}
+
+.wa-bedside .wa-work__patient {
+  gap: var(--mq-space-2);
+  overflow-wrap: anywhere;
+}
+
+.wa-bedside .wa-work__dx {
+  line-height: 1.5;
+  max-height: 3em;
+  overflow-y: auto;
+}
+
+.wa-bedside__days {
+  margin-right: var(--mq-space-2);
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.wa-bedside .wa-work__body {
+  min-height: 0;
+  flex: 1;
+  padding: var(--mq-space-3);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.wa-bedside .wa-work__body.wa-bedside__split {
+  display: grid;
+  grid-template-columns: minmax(250px, 36%) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  overflow: hidden;
+  gap: 0;
+  padding: 0;
+}
+
+.wa-bedside__split > .wa-bedside__updates,
+.wa-bedside__split > .wa-bedside__editor {
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  scrollbar-width: thin;
+  padding: var(--mq-space-3);
+}
+
+.wa-bedside__split > .wa-bedside__editor {
+  border-left: 1px solid var(--mq-border);
+}
+
+.wa-bedside__updates .wa-memo-bar {
+  margin-block: var(--mq-space-2);
+  padding: 6px 8px;
+  gap: var(--mq-space-1);
+  max-width: none;
+}
+
+.wa-bedside__updates .wa-memo-bar__input {
+  min-width: 0;
+}
+
+.wa-bedside__split :deep(.wa-dyn-row) {
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px;
+  padding: var(--mq-space-2);
+}
+
+.wa-bedside__split :deep(.wa-dyn-row > :first-child) {
+  display: flex;
+  flex-wrap: wrap;
+  grid-column: 1;
+  gap: var(--mq-space-1);
+  font-size: var(--mq-font-12);
+  align-items: center;
+}
+
+.wa-bedside__split :deep(.wa-dyn-row > :nth-child(2)) {
+  grid-column: 1 / -1;
+}
+
+.wa-bedside__split :deep(.wa-dyn-row > button) {
+  grid-column: 2;
+  grid-row: 1;
+}
+
+/* 窄屏保留核心编辑区，通过新动态页签查看完整内容和本床备忘。 */
+@container bedside (max-width: 673px) {
+  .wa-bedside .wa-work__body.wa-bedside__split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .wa-bedside__split > .wa-bedside__updates {
+    display: none;
+  }
+
+  .wa-bedside__split > .wa-bedside__editor {
+    border-left: 0;
+  }
+
+  .wa-bedside .wa-work__subbar .mq-segmented {
+    max-width: 100%;
+    flex-wrap: wrap;
+  }
+}
+
+@media (max-width: 900px) {
+  .wa-bedside.wa-work {
+    height: auto;
+  }
+}

@@ -21,6 +21,30 @@ function isClinicalSourceId(value: string | null | undefined): value is Clinical
   return value === 'legacy_pg' || value === 'independent_cdm'
 }
 
+function readUrlClinicalSource(): ClinicalSourceId | null {
+  if (typeof window === 'undefined') return null
+  const raw = new URLSearchParams(window.location.search).get('source_id')
+  return isClinicalSourceId(raw) ? raw : null
+}
+
+/** 同步浏览器 URL 中的 source_id（如前进/后退或路由 query 变更），若有效来源变化则主动通知页面清空缓存。 */
+export function syncPageClinicalSourceFromUrl(explicitSource?: string | null): boolean {
+  if (activeClinicalSourceMode !== 'legacy_compat') return false
+  const candidate = isClinicalSourceId(explicitSource)
+    ? explicitSource
+    : readUrlClinicalSource()
+  if (!candidate || candidate === activeCompatClinicalSource) return false
+  activeCompatClinicalSource = candidate
+  notifySourceChange()
+  return true
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('popstate', () => {
+    syncPageClinicalSourceFromUrl()
+  })
+}
+
 export function isClinicalSourceModeInitialized(): boolean {
   return clinicalSourceModeInitialized
 }
