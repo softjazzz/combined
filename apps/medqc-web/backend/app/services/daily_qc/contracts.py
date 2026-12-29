@@ -153,7 +153,7 @@ def default_running_schedule_definition(
     department: str = "",
     rule_set_key: str = DEFAULT_RUNNING_RULE_SET_KEY,
     rule_ids: list[str] | None = None,
-    max_records: int = 1000,
+    max_records: int = RUNNING_BATCH_MAX_RECORDS,
 ) -> dict:
     """运行病历每日凌晨批量调度默认配置：Asia/Shanghai、00:00 截止、02:00 执行、默认关闭。"""
     return PlanInput(

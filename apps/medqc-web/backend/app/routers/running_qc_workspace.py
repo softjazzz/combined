@@ -41,6 +41,7 @@ from ..services.daily_qc.contracts import (
     DEFAULT_RUNNING_RUN_TIME,
     DEFAULT_RUNNING_TIMEZONE,
     FALLBACK_RUNNING_TERMINAL_ONLY_RULE_IDS,
+    RUNNING_BATCH_MAX_RECORDS,
     default_running_schedule_definition,
     next_occurrence,
 )
@@ -192,23 +193,35 @@ def _read_roster_snapshot(
     request: Request,
     source_id: str,
     ref: Optional[CaseRef] = None,
+    evaluation_cutoff: Optional[str] = None,
 ) -> Optional[Mapping[str, Any]]:
     reader = getattr(request.app.state, "running_roster_reader", None)
     if reader is None:
         return None
     try:
         sig = inspect.signature(reader)
-        param_count = len(sig.parameters)
+        params = list(sig.parameters.values())
+        param_names = {p.name for p in params}
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+        param_count = len(params)
     except Exception:
+        param_names = set()
+        has_var_kw = False
         param_count = 2
 
     try:
+        extra_kw: dict[str, Any] = {}
+        if evaluation_cutoff:
+            if "evaluation_cutoff" in param_names or has_var_kw:
+                extra_kw["evaluation_cutoff"] = evaluation_cutoff
+            elif "as_of" in param_names:
+                extra_kw["as_of"] = evaluation_cutoff
         if ref is not None:
-            return reader(source_id, ref)
-        if param_count <= 1:
+            return reader(source_id, ref, **extra_kw) if extra_kw else reader(source_id, ref)
+        if param_count <= 1 and not extra_kw:
             return reader(source_id)
         try:
-            return reader(source_id, None)
+            return reader(source_id, None, **extra_kw) if extra_kw else reader(source_id, None)
         except TypeError:
             return reader(source_id)
     except Exception:
@@ -397,7 +410,7 @@ def _resolve_schedule_summary(
         "readonly_reason": None if can_edit else readonly_reason,
         "institute_id": institute_id or "",
         "rule_set_key": DEFAULT_RUNNING_RULE_SET_KEY,
-        "max_records": 1000,
+        "max_records": RUNNING_BATCH_MAX_RECORDS,
     }
     if store is None:
         return default_resp
@@ -435,7 +448,7 @@ def _resolve_schedule_summary(
         "rule_set_key": _safe_str(
             projected.get("rule_set_key"), default=DEFAULT_RUNNING_RULE_SET_KEY
         ),
-        "max_records": int(projected.get("max_records") or 1000),
+        "max_records": int(projected.get("max_records") or RUNNING_BATCH_MAX_RECORDS),
     }
 
 
@@ -1029,20 +1042,56 @@ async def get_running_qc_record_tracking(
         is_trial=bool(case_row["is_trial"]),
     )
     if restricted_viewer:
-        # 医生/受限演示账号仅查看已确认问题（隐藏 unverifiable 工程态与内部原因码）
-        tracks = [
-            {
-                **t,
-                "last_reason_code": "",
-                "unverifiable_reason": None,
-                "evidence": {
-                    "source_document": (t.get("evidence") or {}).get("source_document", ""),
-                    "evidence_excerpt": (t.get("evidence") or {}).get("evidence_excerpt", ""),
-                },
-            }
-            for t in tracks
-            if t.get("track_status") in {"new", "persisting", "rectified"}
-        ]
+        # 医生/受限演示账号仅查看已确认问题（顶层与嵌套历史统一隐藏 S04-S07、unverifiable 及内部原因码）
+        sanitized_tracks: list[dict[str, Any]] = []
+        for t in tracks:
+            if t.get("track_status") not in {"new", "persisting", "rectified"}:
+                continue
+            raw_hist = t.get("history") if isinstance(t.get("history"), list) else []
+            safe_hist: list[dict[str, Any]] = []
+            for h in raw_hist:
+                if not isinstance(h, Mapping):
+                    continue
+                h_state = _safe_str(h.get("track_status")).lower()
+                h_bcode = _safe_str(h.get("business_status_code")).upper()
+                if h_state not in {"new", "persisting", "rectified"}:
+                    continue
+                if h_bcode in {"S04", "S05", "S06", "S07"}:
+                    continue
+                safe_hist.append(
+                    {
+                        "qc_date": _safe_str(h.get("qc_date")),
+                        "checked_at": _safe_str(h.get("checked_at")),
+                        "run_id": h.get("run_id"),
+                        "job_id": h.get("job_id"),
+                        "eval_status": "compliant" if h_state == "rectified" else "non_compliant",
+                        "business_status_code": h_bcode or ("S01" if h_state == "rectified" else "S02"),
+                        "reason_code": "",
+                        "track_status": h_state,
+                        "historical_timeliness_defect": bool(h.get("historical_timeliness_defect")),
+                        "missing_doc_resolved": bool(h.get("missing_doc_resolved")),
+                    }
+                )
+            safe_bcode = _safe_str(t.get("last_business_code")).upper()
+            if safe_bcode not in {"S01", "S02"}:
+                safe_bcode = "S01" if t.get("track_status") == "rectified" else "S02"
+            safe_eval = "compliant" if t.get("track_status") == "rectified" else "non_compliant"
+            sanitized_tracks.append(
+                {
+                    **t,
+                    "last_eval_status": safe_eval,
+                    "latest_result_status": safe_eval,
+                    "last_business_code": safe_bcode,
+                    "last_reason_code": "",
+                    "unverifiable_reason": None,
+                    "evidence": {
+                        "source_document": (t.get("evidence") or {}).get("source_document", ""),
+                        "evidence_excerpt": (t.get("evidence") or {}).get("evidence_excerpt", ""),
+                    },
+                    "history": safe_hist,
+                }
+            )
+        tracks = sanitized_tracks
 
     counts = summarize_tracks_counts(tracks)
     all_runs = await run_in_threadpool(
@@ -1285,6 +1334,15 @@ async def create_manual_running_qc_job(
     cache = getattr(request.app.state, "running_qc_cache", None)
     settings = get_settings()
 
+    requested_cutoff_dt: Optional[datetime] = None
+    if payload.evaluation_cutoff is not None and _safe_str(payload.evaluation_cutoff):
+        requested_cutoff_dt = _parse_datetime(payload.evaluation_cutoff)
+        if requested_cutoff_dt is None:
+            raise HTTPException(
+                status_code=422,
+                detail="evaluation_cutoff 格式无效，请使用完整 ISO-8601 时间戳",
+            )
+
     run_uuid = str(uuid4())
     now_shanghai = datetime.now(_SHANGHAI).replace(microsecond=0)
     default_cutoff = payload.evaluation_cutoff or now_shanghai.isoformat()
@@ -1297,6 +1355,7 @@ async def create_manual_running_qc_job(
     errors: list[dict[str, Any]] = []
 
     seen_refs: set[tuple[str, str, str]] = set()
+    prepared_eligible: list[tuple[CaseRef, dict[str, Any], str, Optional[Mapping[str, Any]]]] = []
     for ref_in in payload.record_refs:
         ref = CaseRef(ref_in.institute_id.strip(), ref_in.patient_id.strip(), ref_in.visit_id.strip())
         tri = tuple(ref)
@@ -1308,7 +1367,9 @@ async def create_manual_running_qc_job(
         rec = records_by_tri.get(tri)
         if rec is None:
             # 尝试直接按底册读取单份，仍必须通过角色/机构/医生范围核验
-            single_snap = await run_in_threadpool(_read_roster_snapshot, request, resolved_source, ref)
+            single_snap = await run_in_threadpool(
+                _read_roster_snapshot, request, resolved_source, ref, payload.evaluation_cutoff
+            )
             matched_row = None
             if isinstance(single_snap, Mapping):
                 for row in single_snap.get("rows") or []:
@@ -1356,17 +1417,68 @@ async def create_manual_running_qc_job(
             )
             continue
 
+        # 评价与写入前整批预检快照来源与显式截面一致性，杜绝多病例批次中部分跨日入账
+        pre_snap = await run_in_threadpool(
+            _read_roster_snapshot,
+            request,
+            resolved_source,
+            ref,
+            payload.evaluation_cutoff,
+        )
+        if isinstance(pre_snap, Mapping):
+            snap_source = _safe_str(pre_snap.get("source_id"))
+            if snap_source and snap_source != resolved_source:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"权威底册快照数据源（{snap_source}）与请求数据源（{resolved_source}）不一致，已拒绝执行",
+                )
+            if requested_cutoff_dt is not None and _safe_str(pre_snap.get("as_of")):
+                snap_as_of_dt = _parse_datetime(pre_snap.get("as_of"))
+                if (
+                    snap_as_of_dt is None
+                    or snap_as_of_dt.astimezone(timezone.utc)
+                    != requested_cutoff_dt.astimezone(timezone.utc)
+                ):
+                    raise HTTPException(
+                        status_code=422,
+                        detail=(
+                            f"请求评价截止时刻（{payload.evaluation_cutoff}）与权威底册快照截面"
+                            f"（{_safe_str(pre_snap.get('as_of'))}）不一致，已拒绝跨日执行与入账"
+                        ),
+                    )
+        prepared_eligible.append((ref, rec, roster_status, pre_snap))
+
+    for ref, rec, roster_status, pre_snap in prepared_eligible:
         is_trial = not bool(rec.get("verified_inpatient"))
         try:
             from ..services.running_qc import load_running_case
 
-            snap = await run_in_threadpool(_read_roster_snapshot, request, resolved_source, ref)
+            snap = pre_snap
             if not isinstance(snap, Mapping):
                 raise ValueError("running_roster_snapshot_unavailable")
+            snap_source = _safe_str(snap.get("source_id"))
+            if snap_source and snap_source != resolved_source:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"权威底册快照数据源（{snap_source}）与请求数据源（{resolved_source}）不一致，已拒绝执行",
+                )
             # 权威在院（VERIFIED）与试评（HIGH）强制复用同一套严格材料核验、绑定校验与覆盖证明逻辑，禁止弱化回退
             case_obj = load_running_case(snap, ref, allow_verified=True)
+            if (
+                requested_cutoff_dt is not None
+                and case_obj.cutoff.astimezone(timezone.utc)
+                != requested_cutoff_dt.astimezone(timezone.utc)
+            ):
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"请求评价截止时刻（{payload.evaluation_cutoff}）与权威底册快照截面"
+                        f"（{case_obj.cutoff.isoformat(timespec='seconds')}）不一致，已拒绝跨日执行与入账"
+                    ),
+                )
             is_trial = bool(case_obj.is_trial)
             case_cutoff = case_obj.cutoff.isoformat(timespec="seconds")
+            case_qc_date = case_cutoff[:10]
             eval_items = await _evaluate_single_running_case(
                 case_obj,
                 rule_ids=filtered_rule_ids if requested_rule_ids_explicit else None,
@@ -1396,7 +1508,7 @@ async def create_manual_running_qc_job(
                 institute_id=ref.institute_id,
                 patient_id=ref.patient_id,
                 visit_id=ref.visit_id,
-                qc_date=case_cutoff[:10],
+                qc_date=case_qc_date,
                 evaluation_cutoff=case_cutoff,
                 rule_set_key=DEFAULT_RUNNING_RULE_SET_KEY,
                 roster_status=roster_status,
@@ -1412,7 +1524,19 @@ async def create_manual_running_qc_job(
                 normalized_items,
                 evaluated_rule_ids=filtered_rule_ids if requested_rule_ids_explicit else None,
             )
-            counts = track_res["counts"]
+            active_day_tracks = [
+                tr_item
+                for tr_item in track_res["tracks"]
+                if tr_item.get("track_status") in {"new", "persisting", "unverifiable"}
+                or (
+                    tr_item.get("track_status") == "rectified"
+                    and _safe_str(tr_item.get("rectified_at"))[:10] == case_qc_date
+                )
+            ]
+            counts = summarize_tracks_counts(
+                active_day_tracks,
+                abnormal_count=int((track_res.get("counts") or {}).get("abnormal_count") or 0),
+            )
             seven_counts = Counter(
                 _safe_str(it.get("business_status_code")).upper()
                 for it in normalized_items
@@ -1421,7 +1545,9 @@ async def create_manual_running_qc_job(
                 **rec,
                 "is_trial": is_trial,
                 "latest_qc_time": now_shanghai.isoformat(),
+                "qc_date": case_qc_date,
                 "evaluation_cutoff": case_cutoff,
+                "data_cutoff_time": case_cutoff,
                 "qc_status": "completed",
                 "qc_execution_status": "completed",
                 "applicable_rule_count": len(normalized_items),
@@ -1455,18 +1581,19 @@ async def create_manual_running_qc_job(
                 "rule_ids_with_issues": sorted(
                     {
                         t["rule_id"]
-                        for t in track_res["tracks"]
+                        for t in active_day_tracks
                         if t.get("track_status") in {"new", "persisting"}
                     }
                 ),
             }
-            for tr_item in track_res["tracks"]:
+            for tr_item in active_day_tracks:
                 manual_issue_snapshots.append(
                     {
                         "track_id": tr_item.get("id"),
                         "institute_id": ref.institute_id,
                         "patient_id": ref.patient_id,
                         "visit_id": ref.visit_id,
+                        "qc_date": case_qc_date,
                         "patient_name": _safe_str(rec.get("patient_name")),
                         "inpat_no": _safe_str(rec.get("inpat_no"), default=ref.visit_id),
                         "bed_no": rec.get("bed_no") if rec.get("bed_reliable") else None,
@@ -1485,7 +1612,7 @@ async def create_manual_running_qc_job(
                         "eval_status": tr_item.get("last_eval_status") or "non_compliant",
                         "reason_code": tr_item.get("last_reason_code") or "",
                         "is_reviewable": tr_item.get("track_status") in {"persisting", "rectified"},
-                        "first_seen_date": tr_item.get("first_seen_date") or case_cutoff[:10],
+                        "first_seen_date": tr_item.get("first_seen_date") or case_qc_date,
                         "first_seen_at": tr_item.get("first_seen_at") or case_cutoff,
                         "rectified_at": tr_item.get("rectified_at"),
                         "consecutive_days": int(tr_item.get("consecutive_days") or 1),
@@ -1512,6 +1639,8 @@ async def create_manual_running_qc_job(
                     },
                 }
             )
+        except HTTPException:
+            raise
         except Exception as exc:
             # 单病例异常隔离，不影响批量中的其他病例
             logger.warning("手动运行质控单病例异常 visit_id=%s", ref.visit_id, exc_info=True)
@@ -1543,13 +1672,18 @@ async def create_manual_running_qc_job(
         )
 
     if case_snapshots:
-        # 按机构分组落账（避免跨院区手动批跑将 B 院病历混入 A 院运行账本与快照）
-        snaps_by_inst: dict[str, list[dict[str, Any]]] = {}
+        # 按 (机构, 权威截面业务日) 分组落账：确保 qc_date / evaluation_cutoff / data_cutoff_time 与权威快照完全一致
+        snaps_by_group: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for cs in case_snapshots:
-            snaps_by_inst.setdefault(_safe_str(cs.get("institute_id")), []).append(cs)
-        issues_by_inst: dict[str, list[dict[str, Any]]] = {}
+            cs_inst = _safe_str(cs.get("institute_id"))
+            cs_cutoff = _safe_str(cs.get("evaluation_cutoff"), default=default_cutoff)
+            cs_date = _safe_str(cs.get("qc_date"), default=cs_cutoff[:10])[:10]
+            snaps_by_group.setdefault((cs_inst, cs_date), []).append(cs)
+        issues_by_group: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for iss in manual_issue_snapshots:
-            issues_by_inst.setdefault(_safe_str(iss.get("institute_id")), []).append(iss)
+            iss_inst = _safe_str(iss.get("institute_id"))
+            iss_date = _safe_str(iss.get("qc_date"), default=qc_date)[:10]
+            issues_by_group.setdefault((iss_inst, iss_date), []).append(iss)
 
         from ..services.running_qc_analytics_store import (
             RunningQCAnalyticsSnapshotStore,
@@ -1560,7 +1694,7 @@ async def create_manual_running_qc_job(
         if not isinstance(snapshot_store, RunningQCAnalyticsSnapshotStore):
             snapshot_store = RunningQCAnalyticsSnapshotStore(tracking._sessions)
 
-        for inst_id, inst_snaps in snaps_by_inst.items():
+        for (inst_id, group_qc_date), inst_snaps in snaps_by_group.items():
             inst_failed = sum(1 for c in inst_snaps if c.get("qc_status") == "failed")
             inst_completed = len(inst_snaps) - inst_failed
             task_status = (
@@ -1580,16 +1714,17 @@ async def create_manual_running_qc_job(
                 "uncompleted_or_abnormal": inst_failed
                 + sum(int(c.get("abnormal_count") or 0) for c in inst_snaps),
             }
-            inst_cutoff = inst_snaps[0].get("evaluation_cutoff") or default_cutoff
+            inst_cutoff = _safe_str(inst_snaps[0].get("evaluation_cutoff"), default=default_cutoff)
+            inst_data_cutoff = _safe_str(inst_snaps[0].get("data_cutoff_time"), default=inst_cutoff)
             try:
                 saved_run = await run_in_threadpool(
                     tracking.upsert_daily_run,
-                    run_key=f"manual:{resolved_source}:{inst_id}:{qc_date}:{run_uuid}",
+                    run_key=f"manual:{resolved_source}:{inst_id}:{group_qc_date}:{run_uuid}",
                     source_id=resolved_source,
                     institute_id=inst_id,
-                    qc_date=qc_date,
+                    qc_date=group_qc_date,
                     evaluation_cutoff=inst_cutoff,
-                    data_cutoff_time=default_cutoff,
+                    data_cutoff_time=inst_data_cutoff,
                     trigger_mode="manual",
                     batch_job_id=f"manual-running-{run_uuid[:12]}",
                     task_status=task_status,
@@ -1608,21 +1743,31 @@ async def create_manual_running_qc_job(
                     },
                     created_by=actor.get("actor_id"),
                 )
-                def _persist_071() -> None:
+                group_issues = issues_by_group.get((inst_id, group_qc_date), [])
+
+                def _persist_071(
+                    _saved_run=saved_run,
+                    _inst_id=inst_id,
+                    _group_date=group_qc_date,
+                    _inst_cutoff=inst_cutoff,
+                    _inst_data_cutoff=inst_data_cutoff,
+                    _inst_snaps=inst_snaps,
+                    _group_issues=group_issues,
+                ) -> None:
                     with tracking._sessions() as ses:
                         if not is_running_qc_analytics_snapshots_ready(ses):
                             return
                         snapshot_store.save_run_snapshots(
-                            run_id=saved_run["id"],
+                            run_id=_saved_run["id"],
                             source_id=resolved_source,
-                            institute_id=inst_id,
-                            qc_date=qc_date,
-                            evaluation_cutoff=inst_cutoff,
-                            data_cutoff_time=default_cutoff,
+                            institute_id=_inst_id,
+                            qc_date=_group_date,
+                            evaluation_cutoff=_inst_cutoff,
+                            data_cutoff_time=_inst_data_cutoff,
                             batch_role="supplemental",
                             is_official_batch=False,
-                            case_snapshots=inst_snaps,
-                            issue_snapshots=issues_by_inst.get(inst_id, []),
+                            case_snapshots=_inst_snaps,
+                            issue_snapshots=_group_issues,
                             session=ses,
                         )
                         ses.commit()
@@ -1694,7 +1839,7 @@ class RunningScheduleUpdateRequest(BaseModel):
     institute_id: Optional[str] = Field(default=None, max_length=128)
     department: str = Field(default="", max_length=100)
     rule_ids: List[str] = Field(default_factory=list, max_length=200)
-    max_records: int = Field(default=1000, ge=1, le=20000)
+    max_records: int = Field(default=RUNNING_BATCH_MAX_RECORDS, ge=1, le=RUNNING_BATCH_MAX_RECORDS)
     revision: Optional[int] = Field(default=None, ge=1)
 
 
@@ -1780,6 +1925,20 @@ async def update_running_qc_schedule(
             detail="所选规则均不在运行病历适用可执行范围内（已被阻断或暂停），已拒绝保存调度配置",
         )
 
+    now = datetime.now(timezone.utc)
+    existing = store.find_running_plan(
+        institute_id=target_inst,
+        owner_id=actor_id,
+        all_owners=True,
+    )
+    effective_max_records = payload.max_records
+    if "max_records" not in payload.model_fields_set and existing is not None:
+        existing_max = int(existing.get("max_records") or 0)
+        if existing_max > 1000:
+            effective_max_records = min(existing_max, RUNNING_BATCH_MAX_RECORDS)
+        else:
+            effective_max_records = RUNNING_BATCH_MAX_RECORDS
+
     try:
         definition = default_running_schedule_definition(
             target_inst,
@@ -1789,17 +1948,10 @@ async def update_running_qc_schedule(
             run_time=payload.run_time,
             department=payload.department,
             rule_ids=filtered_sched_rules,
-            max_records=payload.max_records,
+            max_records=effective_max_records,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-    now = datetime.now(timezone.utc)
-    existing = store.find_running_plan(
-        institute_id=target_inst,
-        owner_id=actor_id,
-        all_owners=True,
-    )
     try:
         if existing is None:
             plan_id = store.save(actor_id, definition, now)

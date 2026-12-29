@@ -510,12 +510,15 @@ def test_b5_b6_schedule_validation_and_1001_case_sharding_partial_failure_e2e_da
             return jobs_store.get(job_id)
 
     ws = _KeywordOnlyWorkspace()
-    # 1) 分片 0 完成、分片 1 仍在运行 -> 中间态 task_status="running"
+    # 1) 分片 0 完成、分片 1 仍在运行 -> 暂不提前写入 070/071，避免中间态污染与多次重复汇总
     mid = sync_completed_workspace_running_job(
         ws, job_id="job-root", items=shard0_items, failed_records=[]
     )
-    assert mid is not None and mid["persisted"] is True
+    assert mid is not None and mid["persisted"] is False
+    assert mid["skipped"] is True and mid["pending_shards"] == 1
     assert mid["task_status"] == "running"
+    with factory() as ses:
+        assert ses.scalar(select(func.count()).select_from(snap_tables[0])) == 0
 
     # 2) 分片 1 异常失败 -> 全部 2 片终态收口：P001/P002 已完成、P003 失败 -> overall partial_failed，落库唯一 070+071 正式批次
     jobs_store["job-shard-1"]["status"] = "failed"
@@ -553,4 +556,436 @@ def test_b5_b6_schedule_validation_and_1001_case_sharding_partial_failure_e2e_da
     assert dash["overview"]["confirmed_issue_cases"] == 1
     assert dash["overview"]["confirmed_issue_total"] == 1
     assert dash["overview"]["today_new_issues"] == 1
+    engine.dispose()
+
+
+def test_r3_real_sqlite_1001_shards_out_of_order_partial_failure_canceled_and_mixed_scene(monkeypatch):
+    """R3 真实任务表全链路集成回归：计划默认保存 -> admit_workspace_batch_job -> 真实 qc_batch_jobs
+    父子持久化 -> 乱序/重复/部分失败回调 -> 070/071 仅一次汇总 -> 看板直出；另含取消任务拦截与混合场景隔离。
+    """
+    import asyncio
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from sqlalchemy.pool import StaticPool
+    from starlette.requests import Request as StarletteRequest
+
+    from app.routers import qc_sichuan as q_router
+    from app.services import custom_qc_workspace_service as ws_mod
+    from app.services.daily_qc.contracts import RUNNING_BATCH_MAX_RECORDS, RUNNING_BATCH_SHARD_SIZE
+
+    engine = sa.create_engine(
+        "sqlite://",
+        poolclass=StaticPool,
+        connect_args={"check_same_thread": False},
+        future=True,
+    )
+    factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    monkeypatch.setattr(ws_mod, "DB_SCHEMA_MODE", "single")
+    monkeypatch.setattr(ws_mod, "SessionLocal", factory)
+    monkeypatch.setattr("app.database.connection.SessionLocal", factory)
+
+    workspace = ws_mod.CustomQCWorkspaceService(readonly=True)
+    workspace._batch_job_table.create(engine)
+    workspace._record_result_envelope_table.create(engine)
+    create_running_qc_tracking_tables(engine)
+    snap_tables = create_running_qc_analytics_snapshot_tables(engine)
+
+    # 1. 验证运行调度前端 4 字段保存默认使用 20,000 上限，且已存在的自定义上限不会被后续开关覆盖
+    sched_app = FastAPI()
+    sched_app.include_router(workspace_router.router)
+    sched_store = ScheduleStore(factory)
+    from app.services.daily_qc.store import tables as daily_qc_tables
+
+    daily_md, _, _ = daily_qc_tables()
+    daily_md.create_all(engine)
+    sched_app.state.daily_qc_store = sched_store
+    sched_app.dependency_overrides[get_current_user] = lambda: {
+        "id": "admin-1",
+        "username": "syn_admin",
+        "institute_id": INST,
+        "roles": ["admin"],
+    }
+    with TestClient(sched_app) as sc:
+        save_resp = sc.put(
+            "/api/v1/qc/running/schedule",
+            json={
+                "enabled": True,
+                "timezone": "Asia/Shanghai",
+                "evaluation_cutoff_time": "00:00",
+                "run_time": "02:00",
+            },
+        )
+        assert save_resp.status_code == 200, save_resp.text
+        saved_max = save_resp.json()["data"]["max_records"]
+        assert saved_max == RUNNING_BATCH_MAX_RECORDS == 20000
+
+    def _make_rows(count: int):
+        return [
+            {
+                "institute_id": INST,
+                "patient_id": f"P{idx:04d}",
+                "visit_id": f"V{idx:04d}",
+                "department": "心血管内科" if idx % 2 == 0 else "呼吸内科",
+                "attending_doctor": "张明医生" if idx % 2 == 0 else "李敏医生",
+                "qc_admission_datetime": "2026-04-01T00:00:00+08:00",
+                "qc_scope": "running",
+                "qc_discharge_state": "inpatient",
+                "qc_scene_source": "synthetic",
+                "qc_scene_verified_at": CUT1,
+                "qc_scene_policy": "clinical-scene-admission-v1",
+                "qc_scene_reason": "verified_inpatient_state",
+                "qc_discharge_time_status": "missing",
+                "qc_allowed_scopes": ["all", "running"],
+            }
+            for idx in range(count)
+        ]
+
+    # 2. 真实 admit_workspace_batch_job 接纳 1,001 例 -> 真实落库 3 条 qc_batch_jobs + 根任务 child_job_ids 持久化
+    all_1001 = _make_rows(1001)
+    workspace.collect_records = lambda **kw: deepcopy(all_1001)
+
+    async def _admit(run_uuid: str, max_rec: int):
+        req = StarletteRequest({"type": "http", "method": "POST", "path": "/internal/daily-qc", "headers": []})
+        payload = q_router.SichuanWorkspaceBatchJobCreateRequest(
+            rule_set_key=q_router.LUXIAN_0609_RULE_SET_KEY,
+            rule_ids=[RULE],
+            scope="running",
+            run_mode="parallel",
+        )
+        origin = {
+            "run_id": run_uuid,
+            "plan_id": "plan-r3-e2e",
+            "scheduled_for": CUT1,
+            "institute_id": INST,
+            "max_records": max_rec,
+            "trigger_mode": "scheduled",
+            "running_as_of": CUT1,
+            "qc_date": DAY1,
+            "shard_size": RUNNING_BATCH_SHARD_SIZE,
+            "source_id": SRC,
+        }
+        with ExitStack() as st:
+            st.enter_context(patch("app.database.clinical_connection.source_binding", return_value=None))
+            for k, v in {
+                "_sichuan_workspace_service": workspace,
+                "capture_catalog_snapshots_for_institutes": {},
+                "assert_new_qc_task_dispatch_ready": None,
+                "should_submit_detached_qc_task": False,
+                "capture_luxian_0609_task_runtime": {},
+                "capture_luxian_0609_task_settings": {},
+                "assert_luxian_0609_customer_native_delivery_ready": None,
+                "assert_luxian_0609_formal_package_plan_native_only": None,
+                "build_luxian_0609_package_plan_from_settings": SimpleNamespace(compatibility_execution_rule_ids=[]),
+                "load_luxian_0609_dependency_inventory": None,
+            }.items():
+                st.enter_context(patch.object(q_router, k, return_value=v))
+            return await q_router.admit_workspace_batch_job(
+                req,
+                payload,
+                {"id": "admin-1", "roles": ["admin"], "institute_id": INST},
+                None,
+                scheduled_origin=origin,
+            )
+
+    run_id_1001 = str(uuid4())
+    admit_res = asyncio.run(_admit(run_id_1001, saved_max))
+    shard_ids = admit_res["data"]["shard_job_ids"]
+    assert len(shard_ids) == 3
+    root_job_db = workspace.get_batch_job(job_id=shard_ids[0])
+    assert root_job_db is not None
+    assert root_job_db["child_job_ids"] == shard_ids[1:]
+    assert [workspace.get_batch_job(job_id=sid)["total_records"] for sid in shard_ids] == [500, 500, 1]
+
+    def _build_shard_items(refs_list):
+        out = []
+        for idx, r in enumerate(refs_list):
+            is_defect = idx == 0
+            out.append(
+                {
+                    "institute_id": r["institute_id"],
+                    "patient_id": r["patient_id"],
+                    "visit_id": r["visit_id"],
+                    "rule_id": RULE,
+                    "rule_code": RULE,
+                    "status": "non_compliant" if is_defect else "compliant",
+                    "business_status_code": "S02" if is_defect else "S01",
+                    "reason_code": "requirement_violated" if is_defect else "requirement_satisfied",
+                    "customer_conclusion": "合成缺陷" if is_defect else "合规",
+                }
+            )
+        return out
+
+    # 3. 乱序终态回调：先完成分片 2（失败），再完成分片 0（成功），最后完成分片 1（成功）
+    # 分片 2 失败时：剩余 2 片未终态 -> 不得提前写 070/071
+    workspace.fail_batch_job(job_id=shard_ids[2], error_message="shard2_synthetic_fail")
+    r_s2 = sync_completed_workspace_running_job(
+        workspace, job_id=shard_ids[2], error_message="shard2_synthetic_fail"
+    )
+    assert r_s2 is not None and r_s2["persisted"] is False and r_s2["pending_shards"] == 2
+
+    # 分片 0 完成时：仍有分片 1 未终态 -> 仍不得提前写 070/071
+    s0_refs = workspace.get_batch_job(job_id=shard_ids[0])["filters"]["record_refs"]
+    s0_items = _build_shard_items(s0_refs)
+    workspace.complete_batch_job(
+        job_id=shard_ids[0],
+        summary={"total_records": len(s0_refs), "execution_status": "completed"},
+        items=s0_items,
+        failed_records=[],
+        persist_record_envelopes=False,
+    )
+    r_s0 = sync_completed_workspace_running_job(
+        workspace, job_id=shard_ids[0], items=s0_items, failed_records=[]
+    )
+    assert r_s0 is not None and r_s0["persisted"] is False and r_s0["pending_shards"] == 1
+    with factory() as ses:
+        assert ses.scalar(select(func.count()).select_from(snap_tables[0])) == 0
+
+    # 分片 1 完成时：全部 3 片终态收口 -> 唯一一次汇总写入 1,001 例 070 + 071（1,000 完成 + 1 失败，2 项 S02）
+    s1_refs = workspace.get_batch_job(job_id=shard_ids[1])["filters"]["record_refs"]
+    s1_items = _build_shard_items(s1_refs)
+    workspace.complete_batch_job(
+        job_id=shard_ids[1],
+        summary={"total_records": len(s1_refs), "execution_status": "completed"},
+        items=s1_items,
+        failed_records=[],
+        persist_record_envelopes=False,
+    )
+    r_s1 = sync_completed_workspace_running_job(
+        workspace, job_id=shard_ids[1], items=s1_items, failed_records=[]
+    )
+    assert r_s1 is not None and r_s1["persisted"] is True
+    assert r_s1["task_status"] == "partial_failed"
+    assert r_s1["counts"]["enrolled_cases"] == 1001
+    assert r_s1["counts"]["confirmed_issue_cases"] == 2
+
+    # 重复回调幂等验证：重放分片 1 回调，070/071 行数严格不变
+    r_s1_dup = sync_completed_workspace_running_job(
+        workspace, job_id=shard_ids[1], items=s1_items, failed_records=[]
+    )
+    assert r_s1_dup is not None and r_s1_dup["run_id"] == r_s1["run_id"]
+    with factory() as ses:
+        assert ses.scalar(select(func.count()).select_from(snap_tables[0])) == 1001
+        assert ses.scalar(select(func.count()).select_from(snap_tables[1])) == 2
+
+    # 统计看板直接读出 1,001 例全院凌晨正式结果
+    ana = RunningQCAnalyticsService(factory)
+    dash = ana.build_analytics_dashboard(
+        source_id=SRC,
+        institute_id=INST,
+        scope_filter=lambda _r: True,
+        restricted_viewer=False,
+    )
+    assert dash["overview"]["inpatient_cases"] == 1001
+    assert dash["overview"]["completed_cases"] == 1000
+    assert dash["overview"]["failed_cases"] == 1
+    assert dash["overview"]["confirmed_issue_cases"] == 2
+
+    # 4. 已取消任务收到迟到回调严禁写入 070/071
+    one_row = _make_rows(1)
+    workspace.collect_records = lambda **kw: deepcopy(one_row)
+    cancel_run_id = str(uuid4())
+    cancel_admit = asyncio.run(_admit(cancel_run_id, saved_max))
+    cancel_job_id = cancel_admit["data"]["id"]
+    workspace.cancel_batch_job(job_id=cancel_job_id, created_by="admin-1")
+    late_res = sync_completed_workspace_running_job(
+        workspace,
+        job_id=cancel_job_id,
+        items=_build_shard_items([{"institute_id": INST, "patient_id": "P0000", "visit_id": "V0000"}]),
+    )
+    assert late_res is not None and late_res["persisted"] is False and late_res["skipped"] is True
+    assert "canceled" in late_res["reason"]
+
+    # 5. 混合场景（1 有效 + 1 未确认）准入隔离：不抛 NameError，严格执行 1 例、隔离 1 例、分母 2 例
+    mixed = _make_rows(2)
+    mixed[-1].update(qc_scope="unknown", qc_discharge_state="unknown", qc_allowed_scopes=[])
+    workspace.collect_records = lambda **kw: deepcopy(mixed)
+    mixed_res = asyncio.run(_admit(str(uuid4()), saved_max))
+    mixed_job = workspace.get_batch_job(job_id=mixed_res["data"]["id"])
+    assert mixed_job["total_records"] == 1
+    sched_meta = mixed_job["filters"]["daily_schedule"]
+    assert sched_meta["frozen_total_records"] == 2
+    assert len(sched_meta["blocked_cases"]) == 1
+    assert sched_meta["blocked_cases"][0]["visit_id"] == "V0001"
+    engine.dispose()
+
+
+def test_r3_cross_day_manual_rejection_legacy_multi_inst_restricted_history_and_3day_rectification():
+    """R3 永久回归：手动跨日 422 整批拦截 + 旧批次回退跨院隔离 + 受限追踪嵌套历史脱敏 + 连续三日 S02->S01->S01 不重复计整改。"""
+    engine, factory, _snap_tables, tracking, _snapshots, roster, app = _build_manual_test_app()
+    captured_calls: list[Any] = []
+
+    async def _fake_eval(case, **kw):
+        captured_calls.append(case)
+        return [
+            {
+                "rule_id": RULE,
+                "status": "non_compliant",
+                "business_status_code": "S02",
+                "reason_code": "requirement_violated",
+                "customer_conclusion": "合成缺陷",
+            }
+        ]
+
+    # 1) Standards #1: 请求 4 月 11 日截面，但底册返回 4 月 12 日截面 -> 整批 422 拒绝、0 评价、0 落账
+    roster_day2 = _build_roster_snapshot(CUT2)
+    roster_day2["rows"] = roster_day2["rows"][:1]
+    roster_day2["rows"][0].update(status="VERIFIED", verified_inpatient=True)
+    app.state.running_roster_reader = lambda source_id, ref=None: deepcopy(roster_day2)
+    with (
+        TestClient(app) as client,
+        patch.object(workspace_router, "_evaluate_single_running_case", _fake_eval),
+        patch.object(workspace_router, "resolve_request_clinical_source_id", lambda *a: SRC),
+    ):
+        resp_mismatch = client.post(
+            "/api/v1/qc/running/jobs/manual",
+            json={"source_id": SRC, "record_refs": [REF], "rule_ids": [RULE], "evaluation_cutoff": CUT1},
+        )
+        assert resp_mismatch.status_code == 422
+        assert len(captured_calls) == 0
+        assert tracking.list_case_tracks(source_id=SRC, **REF) == []
+        assert tracking.list_daily_runs(source_id=SRC) == []
+
+    # 2) Standards #2: 缺 071 快照的两家机构旧批次回退严格按机构/三键/run_id 隔离（2 例 2 项，绝非 4 项）
+    for idx in (1, 2):
+        t_ref = {"institute_id": f"H{idx}", "patient_id": f"P{idx}", "visit_id": f"V{idx}"}
+        saved_run = tracking.upsert_daily_run(
+            run_key=f"legacy-r{idx}",
+            source_id=SRC,
+            institute_id=t_ref["institute_id"],
+            qc_date=DAY1,
+            evaluation_cutoff=CUT1,
+            counts={"enrolled_cases": 1},
+            summary_payload={
+                "case_snapshots": [
+                    {**t_ref, "verified_inpatient": True, "roster_status": "VERIFIED", "is_trial": False, "qc_status": "completed"}
+                ]
+            },
+        )
+        tracking.record_case_evaluation(
+            CaseEvaluationContext(
+                source_id=SRC,
+                **t_ref,
+                qc_date=DAY1,
+                evaluation_cutoff=CUT1,
+                roster_status="VERIFIED",
+                is_trial=False,
+                run_id=saved_run["id"],
+                job_id=saved_run["id"],
+            ),
+            [{"rule_id": RULE, "status": "non_compliant", "reason_code": "requirement_violated"}],
+        )
+    ana = RunningQCAnalyticsService(factory, tracking_service=tracking)
+    legacy_dash = ana.build_analytics_dashboard(
+        source_id=SRC,
+        institute_id=None,
+        scope_filter=lambda _r: True,
+        restricted_viewer=False,
+    )
+    assert legacy_dash["overview"]["inpatient_cases"] == 2
+    assert legacy_dash["overview"]["confirmed_issue_total"] == 2
+    assert legacy_dash["overview"]["today_new_issues"] == 2
+
+    # 3) Standards #3: 受限医生查看 S02 -> S07(model_invalid_output) -> S02 追踪历史，隐藏内部原因码与 S07，管理员保留
+    for idx, st_val in enumerate(["non_compliant", "technical_error", "non_compliant"], start=1):
+        c_ts = [CUT1, CUT2, CUT3][idx - 1]
+        tracking.record_case_evaluation(
+            CaseEvaluationContext(
+                source_id=SRC,
+                **REF,
+                qc_date=c_ts[:10],
+                evaluation_cutoff=c_ts,
+                roster_status="VERIFIED",
+                is_trial=False,
+                run_id=f"hist-run-{idx}",
+                job_id=f"hist-run-{idx}",
+            ),
+            [
+                {
+                    "rule_id": RULE,
+                    "status": st_val,
+                    "reason_code": "model_invalid_output" if st_val == "technical_error" else "requirement_violated",
+                }
+            ],
+        )
+    roster_d3 = _build_roster_snapshot(CUT3)
+    roster_d3["rows"][0].update(status="VERIFIED", verified_inpatient=True)
+    app.state.running_roster_reader = lambda source_id, ref=None: deepcopy(roster_d3)
+    actor = {"institute_id": INST, "is_global_institute": False}
+    doc_scope = DoctorCaseScope(
+        institute_id=INST,
+        department="心血管内科",
+        doctor_name="SYN",
+        case_refs=((INST, "P_LONG", "V_LONG_52D"),),
+    )
+    with (
+        TestClient(app) as client,
+        patch.object(workspace_router, "resolve_request_clinical_source_id", lambda *a: SRC),
+        patch.object(workspace_router, "_resolve_actor_and_scope", return_value=(actor, doc_scope, True)),
+    ):
+        r_doc = client.get(
+            "/api/v1/qc/running/records/V_LONG_52D/tracking",
+            params={"patient_id": "P_LONG", "institute_id": INST, "source_id": SRC},
+        )
+        assert r_doc.status_code == 200
+        assert "model_invalid_output" not in r_doc.text
+        assert "S07" not in r_doc.text
+    with (
+        TestClient(app) as client,
+        patch.object(workspace_router, "resolve_request_clinical_source_id", lambda *a: SRC),
+        patch.object(workspace_router, "_resolve_actor_and_scope", return_value=({**actor, "is_full_mgmt": True}, None, False)),
+    ):
+        r_adm = client.get(
+            "/api/v1/qc/running/records/V_LONG_52D/tracking",
+            params={"patient_id": "P_LONG", "institute_id": INST, "source_id": SRC},
+        )
+        assert r_adm.status_code == 200
+        assert "model_invalid_output" in r_adm.text and "S07" in r_adm.text
+
+    # 4) Spec #4: 连续三天 S02 -> S01 -> S01，第 2 天整改=1/100%，第 3 天整改=0/None 且 last_checked_date=Day3
+    engine2, factory2 = _make_sqlite_env()
+    create_running_qc_analytics_snapshot_tables(engine2)
+    track2 = RunningQCTrackingService(factory2)
+    ana2 = RunningQCAnalyticsService(factory2, tracking_service=track2)
+    meta = {**REF, "verified_inpatient": True, "roster_status": "VERIFIED"}
+    for day_idx, bcode in enumerate(["S02", "S01", "S01"], start=1):
+        c_ts = [CUT1, CUT2, CUT3][day_idx - 1]
+        sync_running_batch_to_tracking_and_analytics(
+            factory2,
+            run_key=f"rect-3day-{day_idx}",
+            source_id=SRC,
+            institute_id=INST,
+            qc_date=c_ts[:10],
+            evaluation_cutoff=c_ts,
+            evaluated_rule_ids=[RULE],
+            frozen_cases=[meta],
+            items=[
+                {
+                    **REF,
+                    "rule_id": RULE,
+                    "status": "non_compliant" if bcode == "S02" else "compliant",
+                    "business_status_code": bcode,
+                    "reason_code": "requirement_violated" if bcode == "S02" else "requirement_satisfied",
+                    "customer_conclusion": "合成",
+                }
+            ],
+        )
+        d_ov = ana2.build_analytics_dashboard(
+            source_id=SRC,
+            institute_id=INST,
+            scope_filter=lambda _r: True,
+            restricted_viewer=False,
+        )["overview"]
+        if day_idx == 1:
+            assert d_ov["today_new_issues"] == 1 and d_ov["today_rectified_issues"] == 0
+        elif day_idx == 2:
+            assert d_ov["today_rectified_issues"] == 1 and d_ov["rectification_rate"] == 1.0
+        else:
+            assert d_ov["today_rectified_issues"] == 0 and d_ov["rectification_rate"] is None
+    final_tracks = track2.list_case_tracks(source_id=SRC, **REF)
+    assert [(t["track_status"], t["last_checked_date"], (t["rectified_at"] or "")[:10]) for t in final_tracks] == [
+        ("rectified", CUT3[:10], CUT2[:10])
+    ]
+    engine2.dispose()
     engine.dispose()

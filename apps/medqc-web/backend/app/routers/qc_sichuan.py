@@ -1,6 +1,6 @@
 from app.services.case_material_snapshot import MaterialSnapshotError
 from app.services.material_admission import safe_material_failure
-from typing import List, Dict, Any, Literal, Optional, Sequence
+from typing import List, Dict, Any, Literal, Mapping, Optional, Sequence
 
 from collections import OrderedDict
 import asyncio
@@ -2733,8 +2733,34 @@ async def admit_workspace_batch_job(request, payload, current_user, qc_service, 
             records, scene_rejections = admission_reader(**collect_kwargs)
             if scene_rejections:
                 if scheduled_origin is not None and normalized_scope == "running":
-                    # 凌晨全院运行质控不得因个别未核验/冲突病例一票否决整院，隔离记录至冻结分母 blocked_cases
-                    running_blocked_cases = [dict(row) for row in scene_rejections if isinstance(row, Mapping)]
+                    # 凌晨全院运行质控不得因个别未核验/冲突病例一票否决整院：
+                    # 先按可靠 selection_index 将未通过准入的病例从执行候选中切出并完整保留至 blocked_cases
+                    rejected_indices: set[int] = set()
+                    for rej in scene_rejections:
+                        if not isinstance(rej, Mapping):
+                            continue
+                        raw_idx = rej.get("selection_index")
+                        if isinstance(raw_idx, int) and 0 <= raw_idx < len(records):
+                            rejected_indices.add(raw_idx)
+                            merged_blocked = {
+                                **dict(records[raw_idx]),
+                                **dict(rej),
+                                "roster_status": str(
+                                    records[raw_idx].get("roster_status")
+                                    or rej.get("discharge_state")
+                                    or rej.get("scene")
+                                    or "CONFLICT"
+                                ).upper(),
+                            }
+                            running_blocked_cases.append(merged_blocked)
+                        else:
+                            running_blocked_cases.append(dict(rej))
+                    if rejected_indices:
+                        records = [
+                            rec
+                            for idx, rec in enumerate(records)
+                            if idx not in rejected_indices
+                        ]
                 else:
                     raise HTTPException(status_code=422, detail={
                         "code": "case_scene_admission_failed",
@@ -3128,20 +3154,33 @@ async def admit_workspace_batch_job(request, payload, current_user, qc_service, 
                 )
                 child_shard_job_ids.append(shard_job["id"])
                 created_child_shard_jobs.append(shard_job)
-            if child_shard_job_ids and hasattr(workspace, "update_parent_batch_job_children"):
-                updated_root = workspace.update_parent_batch_job_children(
+            if child_shard_job_ids:
+                child_summary_payload = {
+                    "shard_group_id": running_shard_plan.shard_group_id,
+                    "shard_total": len(running_shard_plan.shards),
+                    "frozen_total_records": running_shard_plan.total_frozen_cases,
+                    "shard_job_ids": [job["id"], *child_shard_job_ids],
+                }
+                updater = getattr(workspace, "update_parent_child_jobs", None)
+                if not callable(updater):
+                    raise HTTPException(
+                        status_code=503,
+                        detail="批量任务存储缺少父子分片持久化接口 update_parent_child_jobs",
+                    )
+                updated_root = updater(
                     parent_job_id=job["id"],
                     created_by=created_by,
                     child_job_ids=child_shard_job_ids,
-                    child_summary={
-                        "shard_group_id": running_shard_plan.shard_group_id,
-                        "shard_total": len(running_shard_plan.shards),
-                        "frozen_total_records": running_shard_plan.total_frozen_cases,
-                        "shard_job_ids": [job["id"], *child_shard_job_ids],
-                    },
+                    child_summary=child_summary_payload,
                 )
                 if isinstance(updated_root, Mapping):
                     job = dict(updated_root)
+                else:
+                    job = {
+                        **job,
+                        "child_job_ids": list(child_shard_job_ids),
+                        "child_summary": child_summary_payload,
+                    }
     if should_submit_detached_qc_task(job):
         submit_detached_task(
             "sichuan_workspace_batch_job",

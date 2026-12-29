@@ -91,30 +91,54 @@ def plan_running_hospital_shards(
     shard_size: int = RUNNING_BATCH_SHARD_SIZE,
     max_records: int = RUNNING_BATCH_MAX_RECORDS,
 ) -> RunningHospitalShardPlan:
-    """冻结整院分母（按三坐标跨片去重）并按受控分片大小切分，避免 >1,000 例整批被拒。"""
+    """冻结整院分母（先隔离未通过准入的病例，再按三坐标跨片去重并受控分片），避免 >1,000 例整批被拒。"""
     effective_shard_size = max(1, min(int(shard_size or RUNNING_BATCH_SHARD_SIZE), 1000))
     effective_max = max(1, min(int(max_records or RUNNING_BATCH_MAX_RECORDS), RUNNING_BATCH_MAX_RECORDS))
 
-    dedup_eligible: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, str]] = set()
-    for raw in records:
-        if not isinstance(raw, Mapping):
-            continue
-        tri = _tri_key(raw)
-        if not all(tri) or tri in seen:
-            continue
-        seen.add(tri)
-        dedup_eligible.append(dict(raw))
-
+    # 先识别 blocked_records（同时支持带 selection_index 的原始准入拒绝项与已带三坐标的阻断项），
+    # 严禁未通过准入核验的病例混入 eligible_cases
+    blocked_indices: set[int] = set()
+    blocked_tris: set[tuple[str, str, str]] = set()
     dedup_blocked: list[dict[str, Any]] = []
     for raw in blocked_records:
         if not isinstance(raw, Mapping):
             continue
-        tri = _tri_key(raw)
-        if not all(tri) or tri in seen:
+        merged = dict(raw)
+        raw_idx = merged.get("selection_index")
+        if isinstance(raw_idx, int) and 0 <= raw_idx < len(records):
+            cand = records[raw_idx]
+            if isinstance(cand, Mapping):
+                blocked_indices.add(raw_idx)
+                merged = {
+                    **dict(cand),
+                    **merged,
+                    "roster_status": _safe_str(
+                        cand.get("roster_status")
+                        or merged.get("roster_status")
+                        or merged.get("discharge_state")
+                        or merged.get("scene"),
+                        default="CONFLICT",
+                    ).upper(),
+                }
+        tri = _tri_key(merged)
+        if all(tri):
+            if tri in blocked_tris:
+                continue
+            blocked_tris.add(tri)
+            dedup_blocked.append(merged)
+        elif isinstance(raw_idx, int) and raw_idx in blocked_indices:
+            dedup_blocked.append(merged)
+
+    dedup_eligible: list[dict[str, Any]] = []
+    seen_eligible: set[tuple[str, str, str]] = set()
+    for idx, raw in enumerate(records):
+        if idx in blocked_indices or not isinstance(raw, Mapping):
             continue
-        seen.add(tri)
-        dedup_blocked.append(dict(raw))
+        tri = _tri_key(raw)
+        if not all(tri) or tri in blocked_tris or tri in seen_eligible:
+            continue
+        seen_eligible.add(tri)
+        dedup_eligible.append(dict(raw))
 
     total_frozen = len(dedup_eligible) + len(dedup_blocked)
     if total_frozen > effective_max:
@@ -200,10 +224,24 @@ def _build_case_and_issue_snapshots_for_eval(
     seven_counts = Counter(
         _safe_str(it.get("business_status_code")).upper() for it in items
     )
-    new_cnt = sum(1 for t in tracks if t.get("track_status") == "new")
-    pers_cnt = sum(1 for t in tracks if t.get("track_status") == "persisting")
-    rect_cnt = sum(1 for t in tracks if t.get("track_status") == "rectified")
-    unver_cnt = sum(1 for t in tracks if t.get("track_status") == "unverifiable")
+    # 每日新增整改仅计本业务日实际发生状态转换的缺陷（rectified_at[:10] == qc_date）；
+    # 历史日已闭环的整改缺陷在后续持续合规日不得重复计入当日新增整改或整改率分子
+    def _is_rectified_on_qc_date(track_row: Mapping[str, Any]) -> bool:
+        if track_row.get("track_status") != "rectified":
+            return False
+        rect_at = _safe_str(track_row.get("rectified_at"))
+        return bool(rect_at and rect_at[:10] == qc_date[:10])
+
+    active_day_tracks = [
+        t
+        for t in tracks
+        if t.get("track_status") in {"new", "persisting", "unverifiable"}
+        or _is_rectified_on_qc_date(t)
+    ]
+    new_cnt = sum(1 for t in active_day_tracks if t.get("track_status") == "new")
+    pers_cnt = sum(1 for t in active_day_tracks if t.get("track_status") == "persisting")
+    rect_cnt = sum(1 for t in active_day_tracks if _is_rectified_on_qc_date(t))
+    unver_cnt = sum(1 for t in active_day_tracks if t.get("track_status") == "unverifiable")
     open_cnt = new_cnt + pers_cnt
     rule_outcomes = [
         {
@@ -279,7 +317,7 @@ def _build_case_and_issue_snapshots_for_eval(
     }
 
     issue_snaps: list[dict[str, Any]] = []
-    for tr in tracks:
+    for tr in active_day_tracks:
         rid = _safe_str(tr.get("rule_id")).upper()
         rm = rule_master.get(rid) or {}
         state = _safe_str(tr.get("track_status"), default="new").lower()
@@ -639,6 +677,10 @@ def sync_running_batch_to_tracking_and_analytics(
         }
 
 
+_CANCELED_JOB_STATUSES = frozenset({"canceled", "cancelled"})
+_DELIVERABLE_JOB_STATUSES = frozenset({"completed", "failed", "partial_failed"})
+
+
 def _fetch_batch_job(workspace: Any, job_id: str) -> Optional[Mapping[str, Any]]:
     """兼容 CustomQCWorkspaceService.get_batch_job(*, job_id) 纯关键字参数与测试替身。"""
     getter = getattr(workspace, "get_batch_job", None)
@@ -651,6 +693,22 @@ def _fetch_batch_job(workspace: Any, job_id: str) -> Optional[Mapping[str, Any]]
     return res if isinstance(res, Mapping) else None
 
 
+def _fetch_child_batch_jobs(workspace: Any, parent_job_id: str) -> list[Mapping[str, Any]]:
+    getter = getattr(workspace, "get_child_batch_jobs", None)
+    if not callable(getter):
+        return []
+    try:
+        rows = getter(parent_job_id=parent_job_id)
+    except TypeError:
+        try:
+            rows = getter(parent_job_id)
+        except Exception:
+            return []
+    except Exception:
+        return []
+    return [r for r in (rows or []) if isinstance(r, Mapping)]
+
+
 def sync_completed_workspace_running_job(
     workspace: Any,
     *,
@@ -660,7 +718,13 @@ def sync_completed_workspace_running_job(
     failed_records: Sequence[Mapping[str, Any]] = (),
     error_message: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
-    """供 batch worker 终态路径调用：自动识别运行质控单批或多分片根任务并幂等写入 070/071。"""
+    """供 batch worker 终态路径调用：自动识别运行质控单批或多分片根任务并幂等写入 070/071。
+
+    严格交付守卫：
+    - 已取消（canceled/cancelled）或持久化状态未到达可交付终态（queued/running）的任务，
+      严禁因迟到回调写入 070/071 正式结果；
+    - 多分片任务仅在全部分片均到达可交付终态（pending_shards == 0）后统一汇总写一次 070/071。
+    """
     try:
         job = _fetch_batch_job(workspace, job_id)
     except Exception:
@@ -668,6 +732,21 @@ def sync_completed_workspace_running_job(
         return None
     if not isinstance(job, Mapping):
         return None
+
+    persisted_status = _safe_str(job.get("status")).lower()
+    if persisted_status in _CANCELED_JOB_STATUSES:
+        return {
+            "persisted": False,
+            "skipped": True,
+            "reason": f"job_canceled:{persisted_status}",
+        }
+    if persisted_status not in _DELIVERABLE_JOB_STATUSES:
+        return {
+            "persisted": False,
+            "skipped": True,
+            "reason": f"job_not_deliverable:{persisted_status or 'unknown'}",
+        }
+
     filters = job.get("filters") if isinstance(job.get("filters"), Mapping) else {}
     scope = _safe_str(
         job.get("scope") or job.get("scene") or filters.get("scope") or filters.get("query_scope")
@@ -686,6 +765,14 @@ def sync_completed_workspace_running_job(
     daily_sched = filters.get("daily_schedule") if isinstance(filters.get("daily_schedule"), Mapping) else {}
     root_job_id = _safe_str(daily_sched.get("root_job_id") or job.get("parent_job_id") or job_id)
     root_job = job if root_job_id == job_id else (_fetch_batch_job(workspace, root_job_id) or job)
+    root_status = _safe_str(root_job.get("status")).lower()
+    if root_status in _CANCELED_JOB_STATUSES:
+        return {
+            "persisted": False,
+            "skipped": True,
+            "reason": f"root_job_canceled:{root_status}",
+        }
+
     root_filters = root_job.get("filters") if isinstance(root_job.get("filters"), Mapping) else {}
     root_sched = (
         root_filters.get("daily_schedule")
@@ -740,7 +827,7 @@ def sync_completed_workspace_running_job(
     )
     plan_id = _safe_str(root_sched.get("plan_id") or daily_sched.get("plan_id")) or None
 
-    # 聚合多分片兄弟任务（通过 root_job.child_job_ids / child_summary / shard_job_ids），保证全院多片合并写入唯一正式批次
+    # 聚合多分片兄弟任务（兼容 child_job_ids / child_summary / get_child_batch_jobs / shard_job_ids）
     all_frozen_cases: list[dict[str, Any]] = []
     all_items: list[dict[str, Any]] = []
     all_failed: list[dict[str, Any]] = []
@@ -766,9 +853,12 @@ def sync_completed_workspace_running_job(
     )
     shard_index = int(daily_sched.get("shard_index") or 0)
     raw_shard_ids: list[str] = [root_job_id]
+    child_rows_from_db = _fetch_child_batch_jobs(workspace, root_job_id) if shard_total > 1 else []
+    child_docs_by_id = {_safe_str(r.get("id")): r for r in child_rows_from_db if _safe_str(r.get("id"))}
     for candidate in (
         list(root_job.get("child_job_ids") or [])
         + list(root_child_summary.get("shard_job_ids") or [])
+        + list(child_docs_by_id.keys())
         + list(root_sched.get("shard_job_ids") or [])
         + list(daily_sched.get("shard_job_ids") or [])
         + [job_id]
@@ -778,13 +868,14 @@ def sync_completed_workspace_running_job(
             raw_shard_ids.append(cid)
     shard_job_ids = raw_shard_ids
 
-    terminal_statuses = {"completed", "failed", "partial_failed", "cancelled"}
     completed_shard_count = 0
     pending_shards = 0
+    canceled_shards = 0
 
     for sid in shard_job_ids:
         if sid == job_id:
             shard_doc = job
+            shard_status = persisted_status
             shard_items = [dict(it) for it in items if isinstance(it, Mapping)] or [
                 dict(it) for it in (job.get("items") or []) if isinstance(it, Mapping)
             ]
@@ -792,12 +883,8 @@ def sync_completed_workspace_running_job(
                 dict(f) for f in (job.get("failed_records") or []) if isinstance(f, Mapping)
             ]
             shard_err = error_message or _safe_str(job.get("error_message")) or None
-            shard_status = _safe_str(job.get("status"), default="completed").lower()
-            if shard_status not in terminal_statuses:
-                # 当前正在完成回调的本分片按终态计
-                shard_status = "failed" if (shard_err and not shard_items) else "completed"
         else:
-            shard_doc = _fetch_batch_job(workspace, sid)
+            shard_doc = _fetch_batch_job(workspace, sid) or child_docs_by_id.get(sid)
             if not isinstance(shard_doc, Mapping):
                 pending_shards += 1
                 continue
@@ -809,6 +896,10 @@ def sync_completed_workspace_running_job(
                 dict(f) for f in (shard_doc.get("failed_records") or []) if isinstance(f, Mapping)
             ]
             shard_err = _safe_str(shard_doc.get("error_message")) or None
+
+        if shard_status in _CANCELED_JOB_STATUSES:
+            canceled_shards += 1
+            continue
 
         shard_filters = (
             shard_doc.get("filters") if isinstance(shard_doc.get("filters"), Mapping) else {}
@@ -823,13 +914,45 @@ def sync_completed_workspace_running_job(
             for ref_row in shard_refs:
                 all_failed.append({**ref_row, "error": shard_err})
 
-        if shard_status in terminal_statuses:
+        if shard_status in _DELIVERABLE_JOB_STATUSES:
             completed_shard_count += 1
         else:
             pending_shards += 1
 
+    if canceled_shards > 0:
+        return {
+            "persisted": False,
+            "skipped": True,
+            "reason": "shard_canceled",
+            "canceled_shards": canceled_shards,
+        }
+
     if shard_total > len(shard_job_ids):
         pending_shards += shard_total - len(shard_job_ids)
+
+    shard_summary_payload = (
+        {
+            "shard_group_id": root_run_id,
+            "shard_total": shard_total,
+            "completed_shards": completed_shard_count,
+            "pending_shards": pending_shards,
+            "latest_completed_shard_index": shard_index,
+            "shard_job_ids": shard_job_ids,
+        }
+        if shard_total > 1
+        else None
+    )
+
+    # 多分片尚有子片未达终态时，等待最后一个子片完成后一次性汇总落账，避免中间态覆盖或多次重复汇总
+    if pending_shards > 0:
+        return {
+            "persisted": False,
+            "skipped": True,
+            "reason": "shards_pending",
+            "task_status": "running",
+            "pending_shards": pending_shards,
+            "shard_summary": shard_summary_payload,
+        }
 
     rule_ids = [
         _safe_str(r).upper()
@@ -861,17 +984,8 @@ def sync_completed_workspace_running_job(
         items=all_items,
         failed_records=all_failed,
         blocked_cases=blocked_cases,
-        pending_shards=pending_shards,
-        shard_summary={
-            "shard_group_id": root_run_id,
-            "shard_total": shard_total,
-            "completed_shards": completed_shard_count,
-            "pending_shards": pending_shards,
-            "latest_completed_shard_index": shard_index,
-            "shard_job_ids": shard_job_ids,
-        }
-        if shard_total > 1
-        else None,
+        pending_shards=0,
+        shard_summary=shard_summary_payload,
         created_by=_safe_str(job.get("created_by")) or None,
     )
 

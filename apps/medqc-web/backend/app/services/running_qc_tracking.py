@@ -877,7 +877,17 @@ class RunningQCTrackingService:
                     tid = str(existing["id"])
                     if tid in touched_ids or _is_stale_evaluation(existing, ctx):
                         continue
-                    if _safe_str(existing.get("track_status")) not in _OPEN_TRACK_STATUSES:
+                    prev_st = _safe_str(existing.get("track_status"))
+                    if prev_st == "rectified" and kinds == {"compliant"}:
+                        self._advance_rectified_check_date(
+                            active_session,
+                            tracks_tbl,
+                            existing,
+                            ctx=ctx,
+                            now=now,
+                        )
+                        continue
+                    if prev_st not in _OPEN_TRACK_STATUSES:
                         continue
                     partial_obj_rectified = (
                         rule_id in rule_explicit_object_scoped
@@ -942,6 +952,38 @@ class RunningQCTrackingService:
             if owns_session:
                 active_session.close()
 
+    def _advance_rectified_check_date(
+        self,
+        session: Session,
+        tracks_tbl: Table,
+        existing: dict[str, Any],
+        *,
+        ctx: CaseEvaluationContext,
+        now: datetime,
+    ) -> None:
+        """已闭环整改缺陷在后续业务日继续合规时：推进核验日期，严禁覆盖原始 rectified_at 或重复记为当日新增整改。"""
+        if _safe_str(existing.get("track_status")) != "rectified":
+            return
+        if _is_stale_evaluation(existing, ctx):
+            return
+        if (
+            _safe_str(existing.get("last_checked_date")) == ctx.qc_date
+            and _safe_str(existing.get("last_checked_at")) == ctx.evaluation_cutoff
+        ):
+            return
+        updates = {
+            "last_checked_date": ctx.qc_date,
+            "last_checked_at": ctx.evaluation_cutoff,
+            "latest_run_id": ctx.run_id,
+            "latest_job_id": ctx.job_id,
+            "latest_envelope_id": ctx.envelope_id,
+            "updated_at": now,
+        }
+        session.execute(
+            tracks_tbl.update().where(tracks_tbl.c.id == existing["id"]).values(**updates)
+        )
+        existing.update(updates)
+
     def _transition_existing_to_rectified(
         self,
         session: Session,
@@ -956,7 +998,13 @@ class RunningQCTrackingService:
         late_makeup: bool,
         now: datetime,
     ) -> None:
-        if _safe_str(existing.get("track_status")) not in _OPEN_TRACK_STATUSES:
+        prev_st = _safe_str(existing.get("track_status"))
+        if prev_st == "rectified":
+            self._advance_rectified_check_date(
+                session, tracks_tbl, existing, ctx=ctx, now=now
+            )
+            return
+        if prev_st not in _OPEN_TRACK_STATUSES:
             return
         is_time = bool(existing.get("is_timeliness_rule")) or timeliness
         hist_time = bool(existing.get("historical_timeliness_defect")) or is_time

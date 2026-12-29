@@ -4001,7 +4001,7 @@ async def _run_batch_attempt(
                 # 混合批次按病例粒度为本批完整病例落 Canonical 信封，同时保留
                 # 失败任务状态、取材失败标记与已保存部分结果，不连累同批已完成病例。
                 with diagnostic_capture.result_scope() if diagnostic_capture else nullcontext():
-                    workspace.complete_batch_job(
+                    delivered = workspace.complete_batch_job(
                         job_id=job_id,
                         **attempt_kwargs,
                         summary=material_failure_summary,
@@ -4009,19 +4009,20 @@ async def _run_batch_attempt(
                         failed_records=preserved_failures,
                         error_message=failure["code"],
                     )
-                try:
-                    from .running_qc_scheduled_pipeline import sync_completed_workspace_running_job
+                if delivered is not False:
+                    try:
+                        from .running_qc_scheduled_pipeline import sync_completed_workspace_running_job
 
-                    sync_completed_workspace_running_job(
-                        workspace,
-                        job_id=job_id,
-                        summary=material_failure_summary,
-                        items=preserved_items,
-                        failed_records=preserved_failures,
-                        error_message=failure["code"],
-                    )
-                except Exception:
-                    logger.warning("运行质控部分失败任务同步070/071异常 job_id=%s", job_id, exc_info=True)
+                        sync_completed_workspace_running_job(
+                            workspace,
+                            job_id=job_id,
+                            summary=material_failure_summary,
+                            items=preserved_items,
+                            failed_records=preserved_failures,
+                            error_message=failure["code"],
+                        )
+                    except Exception:
+                        logger.warning("运行质控部分失败任务同步070/071异常 job_id=%s", job_id, exc_info=True)
                 return
             workspace.update_batch_job_progress(
                 job_id=job_id, **attempt_kwargs, step_key="failed",
@@ -4239,25 +4240,26 @@ async def _run_batch_attempt(
             summary["luxian_0609_usage_unknown_executor_keys"] = sorted(usage_unknown_executor_keys)
         # 明细和汇总已齐，交给终态事务一次落库，避免先写入尚无交付结果的终态计数。
         with diagnostic_capture.result_scope() if diagnostic_capture else nullcontext():
-            workspace.complete_batch_job(
+            delivered = workspace.complete_batch_job(
                 job_id=job_id,
                 **attempt_kwargs,
                 summary=summary,
                 items=all_items,
                 failed_records=all_failed_records,
             )
-        try:
-            from .running_qc_scheduled_pipeline import sync_completed_workspace_running_job
+        if delivered is not False:
+            try:
+                from .running_qc_scheduled_pipeline import sync_completed_workspace_running_job
 
-            sync_completed_workspace_running_job(
-                workspace,
-                job_id=job_id,
-                summary=summary,
-                items=all_items,
-                failed_records=all_failed_records,
-            )
-        except Exception:
-            logger.warning("运行质控完成任务同步070/071异常 job_id=%s", job_id, exc_info=True)
+                sync_completed_workspace_running_job(
+                    workspace,
+                    job_id=job_id,
+                    summary=summary,
+                    items=all_items,
+                    failed_records=all_failed_records,
+                )
+            except Exception:
+                logger.warning("运行质控完成任务同步070/071异常 job_id=%s", job_id, exc_info=True)
     except QCJobCancelled:
         logger.info("四川规则批量任务 %s 已取消，后台执行已停止", job_id)
     except ProviderConfigurationError:
@@ -4279,16 +4281,23 @@ async def _run_batch_attempt(
                 } if formal_0609_job else {}
             ),
         )
-        try:
-            from .running_qc_scheduled_pipeline import sync_completed_workspace_running_job
-
-            sync_completed_workspace_running_job(
-                workspace,
+        if not (
+            hasattr(workspace, "is_batch_job_canceled_or_missing")
+            and workspace.is_batch_job_canceled_or_missing(
                 job_id=job_id,
-                error_message=failure["error"],
+                **({"attempt_filters_json": attempt_filters_json} if attempt_filters_json is not None else {}),
             )
-        except Exception:
-            logger.warning("运行质控失败任务同步070/071异常 job_id=%s", job_id, exc_info=True)
+        ):
+            try:
+                from .running_qc_scheduled_pipeline import sync_completed_workspace_running_job
+
+                sync_completed_workspace_running_job(
+                    workspace,
+                    job_id=job_id,
+                    error_message=failure["error"],
+                )
+            except Exception:
+                logger.warning("运行质控失败任务同步070/071异常 job_id=%s", job_id, exc_info=True)
     finally:
         try:
             if progress_writer is not None and not progress_writer.closed:

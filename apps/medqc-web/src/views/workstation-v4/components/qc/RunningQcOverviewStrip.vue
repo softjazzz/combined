@@ -610,11 +610,13 @@ async function saveScheduleConfig() {
   scheduleSaving.value = true
   scheduleNotice.value = ''
   try {
+    const existingMaxRecords = Number(scheduleDetail.value?.max_records ?? 0)
     const res = await updateRunningQcSchedule({
       enabled: scheduleForm.enabled,
       timezone: scheduleForm.timezone || 'Asia/Shanghai',
       evaluation_cutoff_time: scheduleForm.evaluation_cutoff_time || '00:00',
       run_time: scheduleForm.run_time || '02:00',
+      ...(existingMaxRecords > 1000 ? { max_records: existingMaxRecords } : {}),
     })
     if (!res.success || !res.data) {
       scheduleNoticeTone.value = 'error'

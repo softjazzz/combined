@@ -441,8 +441,22 @@ def _project_fallback_cases_and_issues_from_legacy_run(
     issues: list[dict[str, Any]] = []
     rule_master = _rule_master_index()
     for tr in tracks:
+        tr_source = _safe_str(tr.get("source_id"))
+        if tr_source and source_id and tr_source != source_id:
+            continue
+        tri = (
+            _safe_str(tr.get("institute_id")),
+            _safe_str(tr.get("patient_id")),
+            _safe_str(tr.get("visit_id")),
+        )
+        # 严格限定本机构与本批次冻结病例三键，严禁旧批次回退时跨机构或跨批次混入其他病例问题
+        if inst_id and tri[0] != inst_id:
+            continue
+        if tri not in case_meta_by_tri:
+            continue
+
         history = [h for h in (tr.get("history") or []) if isinstance(h, Mapping)]
-        # 优先精确匹配 run_id（避免同日手动复查条目与凌晨正式条目因数组顺序翻转而串台）
+        # 优先精确匹配 run_id；无精确匹配时仅允许当日无显式冲突 run_id 的记录，严禁借用其他批次（含手动复查）历史
         exact_run_matches = [
             h for h in history if run_id and _safe_str(h.get("run_id")) == run_id
         ]
@@ -452,21 +466,16 @@ def _project_fallback_cases_and_issues_from_legacy_run(
             )
             matched_hist = exact_run_matches[-1]
         else:
-            same_day_matches = [
-                h for h in history if _safe_str(h.get("qc_date"))[:10] == qc_date
+            same_day_untagged = [
+                h
+                for h in history
+                if _safe_str(h.get("qc_date"))[:10] == qc_date
+                and not _safe_str(h.get("run_id"))
             ]
-            if not same_day_matches:
+            if not same_day_untagged:
                 continue
-            # 无精确 run_id 时确定性排序（不依赖数组顺序），优先选择非 manual 条目
-            same_day_matches.sort(
-                key=lambda h: (
-                    0 if _safe_str(h.get("run_id")).lower().startswith("manual") else 1,
-                    _safe_str(h.get("checked_at")),
-                    _safe_str(h.get("run_id")),
-                )
-            )
-            matched_hist = same_day_matches[-1]
-        tri = (_safe_str(tr.get("institute_id")), _safe_str(tr.get("patient_id")), _safe_str(tr.get("visit_id")))
+            same_day_untagged.sort(key=lambda h: _safe_str(h.get("checked_at")))
+            matched_hist = same_day_untagged[-1]
         cmeta = case_meta_by_tri.get(tri)
         state = _safe_str(matched_hist.get("track_status")).lower()
         bcode = _safe_str(matched_hist.get("business_status_code")).upper()
@@ -1774,6 +1783,7 @@ class RunningQCAnalyticsService:
         institute_id: Optional[str],
         scope_filter: Callable[[Mapping[str, Any]], bool],
         restricted_viewer: bool,
+        is_scoped_actor: Optional[bool] = None,
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
         trigger_mode: Optional[str] = None,
@@ -1800,18 +1810,21 @@ class RunningQCAnalyticsService:
             if scope_filter(c):
                 cases_by_run[c["run_id"]].append(c)
 
-        # 探测调用方是否受科室/医生数据范围限制（能看七态的科主任/科室质控员也不得在无逐例明细时读取全院总数）
-        scope_is_restricted = not bool(
-            scope_filter(
-                {
-                    "institute_id": _safe_str(institute_id, default="__probe_inst__"),
-                    "patient_id": "__probe_patient__",
-                    "visit_id": "__probe_visit__",
-                    "department": "__probe_other_dept__",
-                    "attending_doctor": "__probe_other_doctor__",
-                }
+        # 优先采用授权层显式传入的 is_scoped_actor；直接调用未传时兼容探测 scope_filter
+        if is_scoped_actor is not None:
+            scope_is_restricted = bool(is_scoped_actor)
+        else:
+            scope_is_restricted = not bool(
+                scope_filter(
+                    {
+                        "institute_id": _safe_str(institute_id, default="__probe_inst__"),
+                        "patient_id": "__probe_patient__",
+                        "visit_id": "__probe_visit__",
+                        "department": "__probe_other_dept__",
+                        "attending_doctor": "__probe_other_doctor__",
+                    }
+                )
             )
-        )
 
         items: list[dict[str, Any]] = []
         for task in annotated:

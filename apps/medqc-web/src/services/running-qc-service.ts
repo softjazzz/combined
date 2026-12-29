@@ -51,6 +51,7 @@ export interface RunningQcScheduleConfig {
   timezone: string
   evaluation_cutoff_time: string
   run_time: string
+  max_records?: number | null
   next_due?: string | null
   last_run_status?: string | null
   last_run_date?: string | null
@@ -243,6 +244,7 @@ export interface RunningScheduleUpdatePayload {
   timezone: string
   evaluation_cutoff_time: string
   run_time: string
+  max_records?: number
 }
 
 export interface RunningRuleMatrixItem {

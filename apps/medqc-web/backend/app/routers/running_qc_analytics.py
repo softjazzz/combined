@@ -324,6 +324,7 @@ async def list_running_qc_tasks(
         institute_id=inst_filter,
         scope_filter=_build_scope_filter(actor, case_scope),
         restricted_viewer=restricted_viewer,
+        is_scoped_actor=(case_scope is not None),
         start_date=start_date,
         end_date=end_date,
         trigger_mode=trigger_mode,
