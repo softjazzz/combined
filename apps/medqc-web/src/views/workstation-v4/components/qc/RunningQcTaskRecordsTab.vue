@@ -1,0 +1,322 @@
+<template>
+  <section
+    class="rqa-shell"
+    aria-label="运行病历质控任务记录"
+    data-testid="running-qc-tasks-tab"
+  >
+    <div class="mq-card rqa-toolbar-card">
+      <div class="rqa-toolbar-row">
+        <div class="rqa-toolbar-left">
+          <Select
+            v-model:value="triggerMode"
+            aria-label="触发方式筛选"
+            style="width: 148px"
+            :options="triggerOptions"
+            @change="loadTasks"
+          />
+          <Select
+            v-model:value="taskStatus"
+            aria-label="任务状态筛选"
+            style="width: 148px"
+            :options="statusOptions"
+            @change="loadTasks"
+          />
+          <RangePicker
+            :value="dateRange || undefined"
+            value-format="YYYY-MM-DD"
+            format="YYYY-MM-DD"
+            allow-clear
+            :placeholder="['开始日期', '结束日期']"
+            @update:value="handleDateRangeChange"
+          />
+          <button
+            type="button"
+            class="mq-btn mq-btn--primary"
+            :disabled="loading"
+            @click="loadTasks"
+          >
+            查询
+          </button>
+          <button
+            type="button"
+            class="mq-btn"
+            :disabled="loading"
+            @click="resetFilters"
+          >
+            重置
+          </button>
+        </div>
+
+        <div class="rqa-toolbar-right">
+          <span
+            v-if="scheduleSummary"
+            class="rqa-pill rqa-pill--brand"
+          >
+            凌晨自动质控：{{ scheduleSummary.enabled ? `已启用（${scheduleSummary.run_time}）` : `未启用（默认 ${scheduleSummary.run_time}）` }}
+          </span>
+        </div>
+      </div>
+
+      <div class="rqa-banner rqa-banner--info">
+        <span class="rqa-banner__badge">批次防重口径</span>
+        <span class="rqa-banner__body">
+          同一业务日内的自动任务、失败重试与手动补充复查均完整留痕；系统自动标明每日唯一正式统计批次，失败重试与手动补充复查绝不重复叠加计入每日统计汇总。
+        </span>
+      </div>
+    </div>
+
+    <div class="mq-card rqa-panel">
+      <div class="rqa-panel__head">
+        <div>
+          <h2 class="rqa-panel__title">
+            运行质控执行台账与版本关系
+          </h2>
+          <span class="rqa-panel__hint">
+            共 {{ tasksData?.total ?? 0 }} 条执行记录 · 覆盖 {{ tasksData?.official_date_count ?? 0 }} 个正式统计业务日
+          </span>
+        </div>
+      </div>
+
+      <Alert
+        v-if="loadError"
+        type="error"
+        :message="loadError"
+        show-icon
+      />
+
+      <Spin
+        v-else
+        :spinning="loading"
+        tip="正在加载运行质控任务记录…"
+      >
+        <div
+          v-if="tasksData && tasksData.items.length > 0"
+          class="rqa-table-wrap"
+        >
+          <table
+            class="rqa-table"
+            data-testid="running-qc-tasks-table"
+          >
+            <thead>
+              <tr>
+                <th>业务日期</th>
+                <th>批次性质与版本关系</th>
+                <th>统计口径</th>
+                <th>触发方式</th>
+                <th>执行状态</th>
+                <th>冻结截止时刻</th>
+                <th>纳入 / 完成</th>
+                <th>确定问题病历</th>
+                <th>新增 / 持续 / 已整改</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="task in tasksData.items"
+                :key="task.id"
+                :data-testid="`running-qc-task-row-${task.id}`"
+              >
+                <td class="mq-mono">
+                  {{ task.qc_date }}
+                </td>
+                <td>
+                  <div style="display: flex; flex-direction: column; gap: 3px">
+                    <span
+                      class="rqa-pill"
+                      :class="rolePillClass(task.batch_role)"
+                    >
+                      {{ task.batch_role_label }}
+                    </span>
+                    <span class="rqa-panel__hint">{{ task.version_relation }}</span>
+                  </div>
+                </td>
+                <td>
+                  <span
+                    class="rqa-pill"
+                    :class="task.included_in_official_stats ? 'rqa-pill--success' : ''"
+                  >
+                    {{ task.included_in_official_stats ? '计入正式统计' : '不重复计入' }}
+                  </span>
+                </td>
+                <td>{{ task.trigger_mode === 'scheduled' ? '凌晨定时' : '手动复查' }}</td>
+                <td>
+                  <span
+                    class="rqa-pill"
+                    :class="statusPillClass(task.task_status)"
+                  >
+                    {{ statusLabel(task.task_status) }}
+                  </span>
+                </td>
+                <td class="mq-mono">
+                  {{ formatRunningQcTimestamp(task.evaluation_cutoff) }}
+                </td>
+                <td>
+                  {{ task.enrolled_cases }} / {{ task.completed_cases }}
+                  <template v-if="!confirmedResultsOnly && (task.partial_completed_cases > 0 || task.failed_cases > 0)">
+                    <span class="rqa-panel__hint">
+                      （部分 {{ task.partial_completed_cases }} · 失败 {{ task.failed_cases }}）
+                    </span>
+                  </template>
+                </td>
+                <td>{{ task.confirmed_issue_cases }}</td>
+                <td>
+                  <span class="rqa-pill rqa-pill--danger">新增 {{ task.new_issues }}</span>
+                  <span
+                    class="rqa-pill rqa-pill--warning"
+                    style="margin-left: 4px"
+                  >持续 {{ task.persisting_issues }}</span>
+                  <span
+                    class="rqa-pill rqa-pill--success"
+                    style="margin-left: 4px"
+                  >已整改 {{ task.rectified_issues }}</span>
+                </td>
+                <td>
+                  <button
+                    type="button"
+                    class="mq-btn"
+                    :data-testid="`running-qc-task-inspect-${task.qc_date}`"
+                    @click="emit('inspect-date', task.qc_date)"
+                  >
+                    查看当日统计
+                  </button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <Empty
+          v-else
+          :image="Empty.PRESENTED_IMAGE_SIMPLE"
+          description="暂无运行病历质控任务记录"
+        />
+      </Spin>
+    </div>
+  </section>
+</template>
+
+<script setup lang="ts">
+import { Alert, Empty, RangePicker, Select, Spin } from 'ant-design-vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import {
+  fetchRunningQcTasks,
+  type RunningQcTasksResponse,
+} from '@/services/running-qc-analytics-service'
+import { formatRunningQcTimestamp } from '@/services/running-qc-service'
+
+const props = defineProps<{
+  sourceId?: string
+  confirmedResultsOnly: boolean
+  refreshToken?: number
+}>()
+
+const emit = defineEmits<{
+  (e: 'inspect-date', qcDate: string): void
+}>()
+
+const triggerMode = ref('')
+const taskStatus = ref('')
+const dateRange = ref<[string, string] | null>(null)
+const loading = ref(false)
+const loadError = ref('')
+const tasksData = ref<RunningQcTasksResponse | null>(null)
+let abortController: AbortController | undefined
+
+const triggerOptions = [
+  { value: '', label: '全部触发方式' },
+  { value: 'scheduled', label: '凌晨定时自动' },
+  { value: 'manual', label: '手动补充复查' },
+]
+
+const statusOptions = [
+  { value: '', label: '全部任务状态' },
+  { value: 'completed', label: '已完成' },
+  { value: 'partial_failed', label: '部分完成' },
+  { value: 'failed', label: '执行失败' },
+]
+
+const scheduleSummary = computed(() => tasksData.value?.schedule ?? null)
+
+function handleDateRangeChange(value: unknown) {
+  if (Array.isArray(value) && value.length === 2 && value[0] && value[1]) {
+    dateRange.value = [String(value[0]), String(value[1])]
+  } else {
+    dateRange.value = null
+  }
+}
+
+function resetFilters() {
+  triggerMode.value = ''
+  taskStatus.value = ''
+  dateRange.value = null
+  void loadTasks()
+}
+
+async function loadTasks() {
+  abortController?.abort()
+  abortController = new AbortController()
+  loading.value = true
+  loadError.value = ''
+  try {
+    const res = await fetchRunningQcTasks(
+      {
+        source_id: props.sourceId || undefined,
+        start_date: dateRange.value?.[0],
+        end_date: dateRange.value?.[1],
+        trigger_mode: triggerMode.value || undefined,
+        task_status: taskStatus.value || undefined,
+      },
+      { signal: abortController.signal },
+    )
+    if (res.aborted) return
+    if (res.success && res.data) {
+      tasksData.value = res.data
+    } else {
+      loadError.value = res.message || '加载运行病历质控任务记录失败'
+    }
+  } finally {
+    loading.value = false
+  }
+}
+
+function rolePillClass(role: string): string {
+  if (role === 'official') return 'rqa-pill--brand'
+  if (role === 'supplemental') return 'rqa-pill--success'
+  return 'rqa-pill--warning'
+}
+
+function statusPillClass(status: string): string {
+  if (status === 'completed') return 'rqa-pill--success'
+  if (status === 'partial_failed') return 'rqa-pill--warning'
+  if (status === 'failed') return 'rqa-pill--danger'
+  return ''
+}
+
+function statusLabel(status: string): string {
+  const map: Record<string, string> = {
+    completed: '已完成',
+    partial_failed: '部分完成',
+    failed: '失败',
+    running: '执行中',
+  }
+  return map[status] ?? status
+}
+
+watch(
+  () => [props.sourceId, props.refreshToken],
+  () => {
+    void loadTasks()
+  },
+)
+
+onMounted(() => {
+  void loadTasks()
+})
+
+onBeforeUnmount(() => {
+  abortController?.abort()
+})
+</script>
+
+<style scoped src="../../styles/running-qc-analytics.css" />

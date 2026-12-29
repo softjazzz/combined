@@ -16,7 +16,44 @@
       </div>
       <div class="mq-page-head__actions">
         <nav
-          v-if="!readonlyDepartmentMode"
+          v-if="runningWorkspaceActive"
+          class="qc-record-result-list-view__view-switch mq-segmented"
+          aria-label="运行病历质控页签"
+          data-testid="running-qc-tabs"
+        >
+          <button
+            type="button"
+            class="mq-segmented__item"
+            data-testid="running-qc-tab-results"
+            :class="{ 'is-active': activeRunningTab === 'results' }"
+            :aria-pressed="activeRunningTab === 'results'"
+            @click="setActiveRunningTab('results')"
+          >
+            质控结果
+          </button>
+          <button
+            type="button"
+            class="mq-segmented__item"
+            data-testid="running-qc-tab-analytics"
+            :class="{ 'is-active': activeRunningTab === 'analytics' }"
+            :aria-pressed="activeRunningTab === 'analytics'"
+            @click="setActiveRunningTab('analytics')"
+          >
+            统计分析
+          </button>
+          <button
+            type="button"
+            class="mq-segmented__item"
+            data-testid="running-qc-tab-tasks"
+            :class="{ 'is-active': activeRunningTab === 'tasks' }"
+            :aria-pressed="activeRunningTab === 'tasks'"
+            @click="setActiveRunningTab('tasks')"
+          >
+            任务记录
+          </button>
+        </nav>
+        <nav
+          v-else-if="!readonlyDepartmentMode"
           class="qc-record-result-list-view__view-switch mq-segmented"
           aria-label="质控结果视图"
         >
@@ -44,7 +81,7 @@
           </button>
         </nav>
         <div
-          v-if="!readonlyDepartmentMode"
+          v-if="!readonlyDepartmentMode && (!runningWorkspaceActive || activeRunningTab === 'results')"
           class="review-workbench-primary"
         >
           <QcRunSelectedControl
@@ -65,7 +102,7 @@
     </section>
 
     <RunningQcOverviewStrip
-      v-if="runningWorkspaceActive"
+      v-if="runningWorkspaceActive && activeRunningTab === 'results'"
       :overview="runningOverview"
       :loading="runningOverviewLoading"
       :confirmed-results-only="confirmedResultsOnly"
@@ -75,7 +112,7 @@
     />
 
     <section
-      v-else
+      v-else-if="!runningWorkspaceActive"
       class="review-workbench-metrics mq-card"
       aria-label="质控结果汇总"
       :aria-busy="!qcTotalsReady && qcSummaryState === 'pending'"
@@ -121,7 +158,36 @@
     />
 
     <section
-      v-if="activeView === 'records' && runningWorkspaceActive"
+      v-if="runningWorkspaceActive && activeRunningTab === 'analytics'"
+      class="qc-record-result-list-view__running-workbench"
+    >
+      <RunningQcAnalyticsTab
+        :source-id="sourceId"
+        :confirmed-results-only="confirmedResultsOnly"
+        :readonly-department-mode="readonlyDepartmentMode"
+        :locked-department="lockedDepartment"
+        :is-doctor-only="isDoctorOnlyRole"
+        :initial-qc-date="runningAnalyticsTargetDate"
+        :refresh-token="runningWorkbenchRefreshToken"
+        @open-result="handleOpenRunningResult"
+        @open-record="handleOpenRunningMedicalRecord"
+      />
+    </section>
+
+    <section
+      v-else-if="runningWorkspaceActive && activeRunningTab === 'tasks'"
+      class="qc-record-result-list-view__running-workbench"
+    >
+      <RunningQcTaskRecordsTab
+        :source-id="sourceId"
+        :confirmed-results-only="confirmedResultsOnly"
+        :refresh-token="runningWorkbenchRefreshToken"
+        @inspect-date="handleInspectRunningTaskDate"
+      />
+    </section>
+
+    <section
+      v-else-if="activeView === 'records' && runningWorkspaceActive"
       class="qc-record-result-list-view__running-workbench"
     >
       <RunningInspectionPanel
@@ -500,7 +566,9 @@ import QcRecordReviewPreview from './components/qc/QcRecordReviewPreview.vue'
 import CurrentMedicalRecordDrawer from './components/CurrentMedicalRecordDrawer.vue'
 import { canActiveUserViewPatientPanorama } from '@/services/patient-panorama-service'
 import RunningInspectionPanel from './components/qc/RunningInspectionPanel.vue'
+import RunningQcAnalyticsTab from './components/qc/RunningQcAnalyticsTab.vue'
 import RunningQcOverviewStrip from './components/qc/RunningQcOverviewStrip.vue'
+import RunningQcTaskRecordsTab from './components/qc/RunningQcTaskRecordsTab.vue'
 import RunningQcWorkbenchSection from './components/qc/RunningQcWorkbenchSection.vue'
 import QcRunSelectedControl, {
   type SelectedQcRecordRef,
@@ -644,6 +712,8 @@ const selectedQcRecordRefs = computed(() =>
     ),
 )
 const activeView = ref<'records' | 'analysis'>('records')
+const activeRunningTab = ref<'results' | 'analytics' | 'tasks'>('results')
+const runningAnalyticsTargetDate = ref<string>('')
 const analysisRefreshKey = ref(0)
 const resolvedSourceEpoch = ref(0)
 const pendingDeepLinkKey = ref('')
@@ -1222,6 +1292,19 @@ function setActiveView(nextView: 'records' | 'analysis') {
   activeView.value = nextView
 }
 
+function setActiveRunningTab(nextTab: 'results' | 'analytics' | 'tasks') {
+  if (activeRunningTab.value === nextTab) return
+  activeRunningTab.value = nextTab
+  if (nextTab === 'results') {
+    activeView.value = 'records'
+  }
+}
+
+function handleInspectRunningTaskDate(qcDate: string) {
+  runningAnalyticsTargetDate.value = qcDate
+  activeRunningTab.value = 'analytics'
+}
+
 watch(sourceId, (nextSourceId) => {
   if (nextSourceId === 'independent_cdm') {
     activeView.value = 'records'
@@ -1268,6 +1351,8 @@ watch(
     commitCurrentFilters()
     currentPage.value = 1
     activeView.value = 'records'
+    activeRunningTab.value = 'results'
+    runningAnalyticsTargetDate.value = ''
     dateField.value = carePhase === 'inpatient' ? 'admission' : 'discharge'
     if (!hasInitialMountFetch) return
     lastRequestedCarePhase = carePhase

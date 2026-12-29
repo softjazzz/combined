@@ -27,7 +27,7 @@ pytestmark = pytest.mark.skipif(
 
 BACKEND = Path(__file__).resolve().parents[2]
 VERSION_DIR = BACKEND / "alembic/versions"
-HEAD = "20261229_000070"
+HEAD = "20261229_000071"
 
 
 def revision(filename):
@@ -129,7 +129,8 @@ def test_both_incremental_histories_and_single_head(application):
     engine, mode = application
     scripts = ScriptDirectory(str(BACKEND / "alembic"))
     assert scripts.get_heads() == [HEAD]
-    assert scripts.get_revision(HEAD).down_revision == "20261228_000069"
+    assert scripts.get_revision(HEAD).down_revision == "20261229_000070"
+    assert scripts.get_revision("20261229_000070").down_revision == "20261228_000069"
     assert scripts.get_revision("20261228_000069").down_revision == "20261215_000068"
     assert scripts.get_revision("20261215_000068").down_revision == "20261206_000067"
     assert scripts.get_revision("20261206_000067").down_revision == "20261206_000066"

@@ -621,6 +621,10 @@ async def enforce_doctor_case_access(request: Request, user: dict[str, Any]) -> 
             "/api/v1/qc/running/overview",
             "/api/v1/qc/running/records",
             "/api/v1/qc/running/rules-matrix",
+            "/api/v1/qc/running/analytics/dashboard",
+            "/api/v1/qc/running/analytics/drilldown",
+            "/api/v1/qc/running/analytics/export",
+            "/api/v1/qc/running/tasks",
         }
         or (
             path.startswith("/api/v1/qc/running/records/")

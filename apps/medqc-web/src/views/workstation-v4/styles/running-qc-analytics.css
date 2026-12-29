@@ -1,0 +1,682 @@
+/*
+ * 运行病历质控每日统计分析与任务记录 V7.1 液态玻璃样式
+ * 严格遵循 WorkstationV4-医疗浅色-DESIGN.md (v7.1) 与 tokens-v2.css：
+ * - 全部使用 --mq-* 变量，零硬编码色值、零紫色、零深色大背景
+ */
+
+.rqa-shell {
+  display: flex;
+  flex-direction: column;
+  gap: var(--mq-space-4);
+  min-width: 0;
+}
+
+.rqa-toolbar-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--mq-space-3);
+  padding: var(--mq-space-4) var(--mq-space-5);
+}
+
+.rqa-toolbar-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--mq-space-3);
+}
+
+.rqa-toolbar-left,
+.rqa-toolbar-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--mq-space-2);
+  min-width: 0;
+}
+
+.rqa-meta-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--mq-space-2) var(--mq-space-4);
+  font-size: var(--mq-font-12);
+  color: var(--mq-text-tertiary);
+}
+
+.rqa-meta-line strong {
+  color: var(--mq-text-secondary);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 隔离与口径提示条 */
+.rqa-banner {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--mq-space-3);
+  padding: var(--mq-space-2) var(--mq-space-3);
+  border-radius: var(--mq-radius-control);
+  font-size: var(--mq-font-12);
+  line-height: 1.55;
+}
+
+.rqa-banner--info {
+  border: 1px solid var(--mq-info-border);
+  background: var(--mq-info-bg);
+  color: var(--mq-info-text);
+}
+
+.rqa-banner--warning {
+  border: 1px solid var(--mq-warning-border);
+  background: var(--mq-warning-bg);
+  color: var(--mq-warning-text);
+}
+
+.rqa-banner__badge {
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.rqa-banner__body {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* 面包屑下钻条 */
+.rqa-breadcrumb {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--mq-space-2);
+  padding: var(--mq-space-3) var(--mq-space-4);
+  border: 1px solid var(--mq-brand-200, var(--mq-info-border));
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-info-bg);
+}
+
+.rqa-breadcrumb__trail {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--mq-space-1);
+  font-size: var(--mq-font-13);
+}
+
+.rqa-breadcrumb__crumb {
+  border: none;
+  background: transparent;
+  padding: 2px var(--mq-space-2);
+  border-radius: var(--mq-radius-pill);
+  color: var(--mq-brand-600);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.rqa-breadcrumb__crumb:hover {
+  background: var(--mq-glass-bg-strong);
+}
+
+.rqa-breadcrumb__crumb.is-current {
+  color: var(--mq-text-primary);
+  cursor: default;
+}
+
+.rqa-breadcrumb__sep {
+  color: var(--mq-text-tertiary);
+}
+
+/* KPI 网格（桌面 3×2 对称排版，避免 5+1 孤立换行） */
+.rqa-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--mq-space-3);
+}
+
+.rqa-kpi-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: var(--mq-space-2);
+  padding: var(--mq-space-4);
+  border: 1px solid var(--mq-glass-border);
+  border-radius: var(--mq-radius-card);
+  background: var(--mq-glass-bg);
+  box-shadow: var(--mq-shadow-sm);
+  text-align: left;
+  min-width: 0;
+}
+
+.rqa-kpi-card--clickable {
+  cursor: pointer;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.rqa-kpi-card--clickable:hover {
+  border-color: var(--mq-brand-600);
+  box-shadow: var(--mq-glass-shadow);
+}
+
+.rqa-kpi-card__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--mq-space-2);
+}
+
+.rqa-kpi-card__label {
+  font-size: var(--mq-font-12);
+  font-weight: 600;
+  color: var(--mq-text-secondary);
+  white-space: nowrap;
+}
+
+.rqa-kpi-card__value-row {
+  display: flex;
+  align-items: baseline;
+  gap: var(--mq-space-2);
+  flex-wrap: wrap;
+}
+
+.rqa-kpi-card__value {
+  font-family: var(--mq-font-display);
+  font-size: var(--mq-font-28);
+  font-weight: 700;
+  line-height: 1.15;
+  color: var(--mq-text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.rqa-kpi-card--danger .rqa-kpi-card__value {
+  color: var(--mq-danger-text);
+}
+
+.rqa-kpi-card--warning .rqa-kpi-card__value {
+  color: var(--mq-warning-text);
+}
+
+.rqa-kpi-card--success .rqa-kpi-card__value {
+  color: var(--mq-success-text);
+}
+
+.rqa-kpi-card--info .rqa-kpi-card__value {
+  color: var(--mq-info-text);
+}
+
+.rqa-kpi-card__sub {
+  font-size: var(--mq-font-12);
+  color: var(--mq-text-tertiary);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+}
+
+.rqa-delta {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px var(--mq-space-2);
+  border-radius: var(--mq-radius-pill);
+  font-size: var(--mq-font-12);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: var(--mq-bg-subtle);
+  color: var(--mq-text-secondary);
+}
+
+.rqa-delta--up-bad {
+  background: var(--mq-danger-bg);
+  color: var(--mq-danger-text);
+}
+
+.rqa-delta--down-good {
+  background: var(--mq-success-bg);
+  color: var(--mq-success-text);
+}
+
+/* 区间四维口径条 */
+.rqa-range-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: var(--mq-space-3);
+  padding: var(--mq-space-3) var(--mq-space-4);
+}
+
+.rqa-range-strip__item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.rqa-range-strip__label {
+  font-size: var(--mq-font-12);
+  color: var(--mq-text-tertiary);
+}
+
+.rqa-range-strip__value {
+  font-size: var(--mq-font-20);
+  font-weight: 700;
+  color: var(--mq-text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 双栏分析区：趋势 + 整改时长 */
+.rqa-two-col {
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
+  gap: var(--mq-space-4);
+  min-width: 0;
+}
+
+.rqa-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--mq-space-3);
+  padding: var(--mq-space-4) var(--mq-space-5);
+  min-width: 0;
+}
+
+.rqa-panel__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--mq-space-2);
+}
+
+.rqa-panel__title {
+  margin: 0;
+  font-size: var(--mq-font-16);
+  font-weight: 700;
+  color: var(--mq-text-primary);
+}
+
+.rqa-panel__hint {
+  font-size: var(--mq-font-12);
+  color: var(--mq-text-tertiary);
+}
+
+/* SVG 趋势图 */
+.rqa-chart-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.rqa-chart-svg {
+  width: 100%;
+  height: 220px;
+  display: block;
+}
+
+.rqa-chart-grid {
+  stroke: var(--mq-border);
+  stroke-dasharray: 3 3;
+}
+
+.rqa-chart-line--primary {
+  fill: none;
+  stroke: var(--mq-brand-600);
+  stroke-width: 2.4;
+}
+
+.rqa-chart-line--success {
+  fill: none;
+  stroke: var(--mq-success-icon);
+  stroke-width: 2.2;
+}
+
+.rqa-chart-line--danger {
+  fill: none;
+  stroke: var(--mq-danger-icon);
+  stroke-width: 2.2;
+}
+
+.rqa-chart-line--warning {
+  fill: none;
+  stroke: var(--mq-warning-icon);
+  stroke-width: 2.2;
+}
+
+.rqa-chart-label {
+  fill: var(--mq-text-tertiary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.rqa-chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--mq-space-3);
+  font-size: var(--mq-font-12);
+  color: var(--mq-text-secondary);
+}
+
+.rqa-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.rqa-legend-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.rqa-legend-dot--brand {
+  background: var(--mq-brand-600);
+}
+
+.rqa-legend-dot--danger {
+  background: var(--mq-danger-icon);
+}
+
+.rqa-legend-dot--success {
+  background: var(--mq-success-icon);
+}
+
+.rqa-legend-dot--warning {
+  background: var(--mq-warning-icon);
+}
+
+/* 整改时长分桶卡片 */
+.rqa-aging-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--mq-space-3);
+}
+
+.rqa-aging-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--mq-space-2);
+  padding: var(--mq-space-3) var(--mq-space-4);
+  border: 1px solid var(--mq-border);
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-glass-bg-strong);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.16s ease;
+}
+
+.rqa-aging-card:hover,
+.rqa-aging-card.is-active {
+  border-color: var(--mq-brand-600);
+}
+
+.rqa-aging-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: var(--mq-font-13);
+  font-weight: 600;
+  color: var(--mq-text-primary);
+}
+
+.rqa-aging-card__count {
+  font-size: var(--mq-font-24);
+  font-weight: 700;
+  color: var(--mq-text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.rqa-aging-card--over .rqa-aging-card__count {
+  color: var(--mq-danger-text);
+}
+
+.rqa-aging-card--mid .rqa-aging-card__count {
+  color: var(--mq-warning-text);
+}
+
+.rqa-aging-bar {
+  height: 6px;
+  border-radius: var(--mq-radius-pill);
+  background: var(--mq-bg-muted);
+  overflow: hidden;
+}
+
+.rqa-aging-bar__fill {
+  height: 100%;
+  border-radius: var(--mq-radius-pill);
+  background: var(--mq-brand-600);
+}
+
+.rqa-aging-card--over .rqa-aging-bar__fill {
+  background: var(--mq-danger-icon);
+}
+
+.rqa-aging-card--mid .rqa-aging-bar__fill {
+  background: var(--mq-warning-icon);
+}
+
+/* 表格 */
+.rqa-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.rqa-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--mq-font-13);
+}
+
+.rqa-table th,
+.rqa-table td {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--mq-border);
+  text-align: left;
+  vertical-align: middle;
+}
+
+.rqa-table th {
+  font-size: var(--mq-font-12);
+  font-weight: 600;
+  color: var(--mq-text-tertiary);
+  background: var(--mq-bg-subtle);
+  white-space: nowrap;
+}
+
+.rqa-table td {
+  color: var(--mq-text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.rqa-table tbody tr.is-clickable {
+  cursor: pointer;
+}
+
+.rqa-table tbody tr.is-clickable:hover {
+  background: var(--mq-bg-subtle);
+}
+
+.rqa-table tbody tr.is-unverified {
+  background: var(--mq-warning-bg);
+}
+
+.rqa-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.rqa-sort-btn.is-active {
+  color: var(--mq-brand-600);
+}
+
+.rqa-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--mq-radius-pill);
+  font-size: var(--mq-font-12);
+  font-weight: 600;
+  background: var(--mq-bg-subtle);
+  color: var(--mq-text-secondary);
+  white-space: nowrap;
+}
+
+.rqa-pill--brand {
+  background: var(--mq-info-bg);
+  color: var(--mq-brand-600);
+}
+
+.rqa-pill--danger {
+  background: var(--mq-danger-bg);
+  color: var(--mq-danger-text);
+}
+
+.rqa-pill--warning {
+  background: var(--mq-warning-bg);
+  color: var(--mq-warning-text);
+}
+
+.rqa-pill--success {
+  background: var(--mq-success-bg);
+  color: var(--mq-success-text);
+}
+
+.rqa-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+/* 下钻双栏（患者 -> 具体质控问题与原文证据） */
+.rqa-drill-split {
+  display: grid;
+  grid-template-columns: minmax(280px, 0.95fr) minmax(0, 1.55fr);
+  gap: var(--mq-space-4);
+  min-width: 0;
+}
+
+.rqa-patient-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--mq-space-2);
+  max-height: 560px;
+  overflow-y: auto;
+}
+
+.rqa-patient-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: var(--mq-space-3);
+  border: 1px solid var(--mq-border);
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-glass-bg-strong);
+  text-align: left;
+  cursor: pointer;
+}
+
+.rqa-patient-card.is-active,
+.rqa-patient-card:hover {
+  border-color: var(--mq-brand-600);
+}
+
+.rqa-patient-card__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--mq-space-2);
+}
+
+.rqa-patient-card__meta {
+  font-size: var(--mq-font-12);
+  color: var(--mq-text-tertiary);
+}
+
+.rqa-issue-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--mq-space-3);
+  max-height: 560px;
+  overflow-y: auto;
+}
+
+.rqa-issue-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--mq-space-2);
+  padding: var(--mq-space-3) var(--mq-space-4);
+  border: 1px solid var(--mq-border);
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-glass-bg-strong);
+}
+
+.rqa-issue-card__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--mq-space-2);
+}
+
+.rqa-issue-card__box {
+  padding: var(--mq-space-2) var(--mq-space-3);
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-bg-subtle);
+  font-size: var(--mq-font-12);
+  line-height: 1.6;
+  color: var(--mq-text-secondary);
+}
+
+.rqa-issue-card__box strong {
+  color: var(--mq-text-primary);
+}
+
+.rqa-issue-card__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--mq-space-2);
+}
+
+/* 口径说明格 */
+.rqa-defs-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: var(--mq-space-3);
+}
+
+.rqa-def-card {
+  padding: var(--mq-space-3);
+  border-radius: var(--mq-radius-control);
+  background: var(--mq-bg-subtle);
+  font-size: var(--mq-font-12);
+  line-height: 1.55;
+  color: var(--mq-text-secondary);
+}
+
+.rqa-def-card strong {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--mq-text-primary);
+  font-size: var(--mq-font-13);
+}
+
+@media (max-width: 1180px) {
+  .rqa-two-col,
+  .rqa-drill-split {
+    grid-template-columns: 1fr;
+  }
+  .rqa-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 900px) {
+  .rqa-aging-grid,
+  .rqa-kpi-grid {
+    grid-template-columns: 1fr;
+  }
+}
