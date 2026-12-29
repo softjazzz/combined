@@ -292,6 +292,7 @@ def prepare_request(request: Request) -> None:
         "/api/v1/custom-qc/workspace",
         "/api/v1/patient-panorama",
         "/api/v1/ward-assistant",
+        "/api/v1/qc/running",
     )
     paths = (
         "/api/medical-records",

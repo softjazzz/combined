@@ -417,6 +417,51 @@ def _has_late_makeup_doc_signal(item: Mapping[str, Any], reason_code: str) -> bo
     return any(hint in lower_reason for hint in _LATE_MAKEUP_REASON_HINTS)
 
 
+_RUNNING_TRACK_SCENES: tuple[str, ...] = ("running", "running_trial")
+
+
+def _track_scene_for_trial(is_trial: bool) -> str:
+    return "running_trial" if bool(is_trial) else "running"
+
+
+def _parse_comparable_instant(value: Any) -> Optional[datetime]:
+    raw = _safe_str(value)
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_SHANGHAI)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _is_stale_evaluation(existing: Mapping[str, Any], ctx: "CaseEvaluationContext") -> bool:
+    """判断本轮评价时点是否严格早于已有追踪记录，防止旧批次/补跑覆盖更新的整改或复查状态。"""
+    prev_dt = _parse_comparable_instant(existing.get("last_checked_at"))
+    curr_dt = _parse_comparable_instant(ctx.evaluation_cutoff)
+    if prev_dt is not None and curr_dt is not None:
+        return curr_dt < prev_dt
+    prev_at = _safe_str(existing.get("last_checked_at"))
+    curr_at = _safe_str(ctx.evaluation_cutoff)
+    if prev_at and curr_at and curr_at != prev_at:
+        return curr_at < prev_at
+    prev_date = _safe_str(existing.get("last_checked_date"))[:10]
+    curr_date = _safe_str(ctx.qc_date)[:10]
+    if prev_date and curr_date:
+        return curr_date < prev_date
+    return False
+
+
+def _normalize_run_key(run_key: str) -> str:
+    cleaned = _safe_str(run_key)
+    if len(cleaned) <= 128:
+        return cleaned
+    digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:24]
+    return f"{cleaned[:103]}:{digest}"
+
+
 def _classify_eval_item(item: Mapping[str, Any]) -> tuple[str, str, str, str]:
     """返回 (kind, raw_status, business_code, reason_code)。"""
     raw_status = _safe_str(
@@ -445,6 +490,9 @@ def _classify_eval_item(item: Mapping[str, Any]) -> tuple[str, str, str, str]:
     )
     bcode = _safe_str(item.get("business_status_code") or seven.get("business_status_code"))
 
+    # 七态冲突或 S04/S05/S06/S07（含未到评价时点）严禁误按旧五态销项或当不适用
+    if bcode in {"S04", "S05", "S06", "S07"} and raw_status not in _UNVERIFIABLE_STATUSES:
+        return "unverifiable", "uncertain", bcode, reason_code
     if raw_status in _NON_COMPLIANT_STATUSES or bcode == "S02":
         return "non_compliant", "non_compliant", bcode or "S02", reason_code
     if raw_status in _COMPLIANT_STATUSES or bcode == "S01":
@@ -539,16 +587,20 @@ class RunningQCTrackingService:
         try:
             _, tracks_tbl = self._tables(active_session)
             now = _utc_naive_now()
+            track_scene = _track_scene_for_trial(bool(ctx.is_trial))
 
             existing_rows = (
                 active_session.execute(
-                    select(tracks_tbl).where(
+                    select(tracks_tbl)
+                    .order_by(tracks_tbl.c.id)
+                    .with_for_update()
+                    .where(
                         and_(
                             tracks_tbl.c.source_id == ctx.source_id,
                             tracks_tbl.c.institute_id == ctx.institute_id,
                             tracks_tbl.c.patient_id == ctx.patient_id,
                             tracks_tbl.c.visit_id == ctx.visit_id,
-                            tracks_tbl.c.scene == "running",
+                            tracks_tbl.c.scene == track_scene,
                             tracks_tbl.c.rule_set_key == ctx.rule_set_key,
                         )
                     )
@@ -563,8 +615,16 @@ class RunningQCTrackingService:
             for row in existing_by_id.values():
                 existing_by_rule.setdefault(str(row["rule_id"]).upper(), []).append(row)
 
+            # 同病例同队列（正式/试评各自隔离）若已存在更新时点的检查记录，拒绝旧时点覆盖或销项
+            stale_rule_ids: set[str] = {
+                str(row["rule_id"]).upper()
+                for row in existing_by_id.values()
+                if _is_stale_evaluation(row, ctx)
+            }
+
             touched_ids: set[str] = set()
             rule_eval_kinds: dict[str, set[str]] = {}
+            rule_explicit_object_scoped: set[str] = set()
             rule_latest_meta: dict[str, dict[str, Any]] = {}
             abnormal_count = 0
 
@@ -576,7 +636,7 @@ class RunningQCTrackingService:
                     or raw_item.get("rule_code")
                     or raw_item.get("customer_rule_id")
                 ).upper()
-                if not rule_id:
+                if not rule_id or rule_id in stale_rule_ids:
                     continue
                 rule_name = _safe_str(
                     raw_item.get("rule_name") or raw_item.get("qc_point") or raw_item.get("title"),
@@ -595,6 +655,8 @@ class RunningQCTrackingService:
                     abnormal_count += 1
 
                 object_keys = extract_issue_object_keys(raw_item, rule_id=rule_id)
+                if any(k != "case_singleton" for k in object_keys):
+                    rule_explicit_object_scoped.add(rule_id)
                 timeliness = is_timeliness_rule_id(rule_id, raw_item)
                 late_makeup = _has_late_makeup_doc_signal(raw_item, reason_code)
                 summary_text = _safe_str(
@@ -618,12 +680,14 @@ class RunningQCTrackingService:
                         institute_id=ctx.institute_id,
                         patient_id=ctx.patient_id,
                         visit_id=ctx.visit_id,
-                        scene="running",
+                        scene=track_scene,
                         rule_set_key=ctx.rule_set_key,
                         rule_id=rule_id,
                         issue_object_key=obj_key,
                     )
                     existing = existing_by_id.get(track_id)
+                    if existing is not None and _is_stale_evaluation(existing, ctx):
+                        continue
 
                     if kind == "non_compliant":
                         touched_ids.add(track_id)
@@ -648,7 +712,7 @@ class RunningQCTrackingService:
                                 "institute_id": ctx.institute_id,
                                 "patient_id": ctx.patient_id,
                                 "visit_id": ctx.visit_id,
-                                "scene": "running",
+                                "scene": track_scene,
                                 "rule_set_key": ctx.rule_set_key,
                                 "rule_id": rule_id,
                                 "rule_name": rule_name,
@@ -689,7 +753,11 @@ class RunningQCTrackingService:
                             if ctx.qc_date not in seen_dates:
                                 seen_dates.append(ctx.qc_date)
                                 seen_dates = sorted(set(str(d) for d in seen_dates))
-                            if prev_status == "rectified" and ctx.qc_date > _safe_str(existing.get("last_checked_date")):
+                            reopened_after_rectified = (
+                                prev_status == "rectified"
+                                and ctx.qc_date > _safe_str(existing.get("last_checked_date"))
+                            )
+                            if reopened_after_rectified:
                                 new_status = "new"
                                 consecutive_days = 1
                                 seen_dates = [ctx.qc_date]
@@ -712,7 +780,11 @@ class RunningQCTrackingService:
 
                             is_time = bool(existing.get("is_timeliness_rule")) or timeliness
                             hist_time = bool(existing.get("historical_timeliness_defect")) or is_time
-                            doc_resolved = bool(existing.get("missing_doc_resolved")) or late_makeup
+                            doc_resolved = (
+                                bool(late_makeup)
+                                if reopened_after_rectified
+                                else (bool(existing.get("missing_doc_resolved")) or late_makeup)
+                            )
                             history = _append_history_entry(
                                 _safe_json_loads(existing.get("history_json"), []),
                                 {
@@ -797,25 +869,30 @@ class RunningQCTrackingService:
                 _safe_str(rid).upper()
                 for rid in (evaluated_rule_ids or rule_eval_kinds.keys())
                 if _safe_str(rid)
-            }
+            } - stale_rule_ids
             for rule_id in evaluated_set:
                 kinds = rule_eval_kinds.get(rule_id, set())
                 meta = rule_latest_meta.get(rule_id) or {}
                 for existing in existing_by_rule.get(rule_id, []):
                     tid = str(existing["id"])
-                    if tid in touched_ids:
+                    if tid in touched_ids or _is_stale_evaluation(existing, ctx):
                         continue
                     if _safe_str(existing.get("track_status")) not in _OPEN_TRACK_STATUSES:
                         continue
-                    if kinds == {"compliant"}:
+                    partial_obj_rectified = (
+                        rule_id in rule_explicit_object_scoped
+                        and _safe_str(existing.get("issue_object_key")) != "case_singleton"
+                        and kinds == {"non_compliant"}
+                    )
+                    if kinds == {"compliant"} or partial_obj_rectified:
                         self._transition_existing_to_rectified(
                             active_session,
                             tracks_tbl,
                             existing,
                             ctx=ctx,
-                            eval_status=_safe_str(meta.get("eval_status"), default="compliant"),
-                            bcode=_safe_str(meta.get("bcode"), default="S01"),
-                            reason_code=_safe_str(meta.get("reason_code")),
+                            eval_status="compliant" if partial_obj_rectified else _safe_str(meta.get("eval_status"), default="compliant"),
+                            bcode="S01" if partial_obj_rectified else _safe_str(meta.get("bcode"), default="S01"),
+                            reason_code="requirement_satisfied" if partial_obj_rectified else _safe_str(meta.get("reason_code")),
                             timeliness=is_timeliness_rule_id(rule_id, meta.get("item")),
                             late_makeup=_has_late_makeup_doc_signal(
                                 meta.get("item") or {}, _safe_str(meta.get("reason_code"))
@@ -996,11 +1073,12 @@ class RunningQCTrackingService:
         try:
             runs_tbl, _ = self._tables(active_session)
             now = _utc_naive_now()
-            run_id = build_daily_run_id(run_key)
+            safe_run_key = _normalize_run_key(run_key)
+            run_id = build_daily_run_id(safe_run_key)
             c = dict(counts or {})
             existing = (
                 active_session.execute(
-                    select(runs_tbl).where(runs_tbl.c.run_key == run_key)
+                    select(runs_tbl).where(runs_tbl.c.run_key == safe_run_key)
                 )
                 .mappings()
                 .first()
@@ -1034,7 +1112,7 @@ class RunningQCTrackingService:
             if existing is None:
                 row = {
                     "id": run_id,
-                    "run_key": run_key,
+                    "run_key": safe_run_key,
                     "started_at": now,
                     "created_at": now,
                     **values,
@@ -1099,16 +1177,22 @@ class RunningQCTrackingService:
         institute_id: str,
         patient_id: str,
         visit_id: str,
+        is_trial: Optional[bool] = None,
     ) -> list[dict[str, Any]]:
         with self._sessions() as session:
             if not is_running_qc_tracking_ready(session):
                 return []
             _, tracks_tbl = self._tables(session)
+            scene_cond = (
+                tracks_tbl.c.scene == _track_scene_for_trial(is_trial)
+                if is_trial is not None
+                else tracks_tbl.c.scene.in_(_RUNNING_TRACK_SCENES)
+            )
             conds = [
                 tracks_tbl.c.institute_id == institute_id,
                 tracks_tbl.c.patient_id == patient_id,
                 tracks_tbl.c.visit_id == visit_id,
-                tracks_tbl.c.scene == "running",
+                scene_cond,
             ]
             if source_id:
                 conds.append(tracks_tbl.c.source_id == source_id)
@@ -1131,12 +1215,18 @@ class RunningQCTrackingService:
         department: Optional[str] = None,
         doctor: Optional[str] = None,
         visit_ids: Optional[Sequence[str]] = None,
+        is_trial: Optional[bool] = None,
     ) -> list[dict[str, Any]]:
         with self._sessions() as session:
             if not is_running_qc_tracking_ready(session):
                 return []
             _, tracks_tbl = self._tables(session)
-            conds = [tracks_tbl.c.scene == "running"]
+            scene_cond = (
+                tracks_tbl.c.scene == _track_scene_for_trial(is_trial)
+                if is_trial is not None
+                else tracks_tbl.c.scene.in_(_RUNNING_TRACK_SCENES)
+            )
+            conds = [scene_cond]
             if source_id:
                 conds.append(tracks_tbl.c.source_id == source_id)
             if institute_id:

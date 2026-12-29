@@ -152,24 +152,39 @@
                   {{ formatRunningQcTimestamp(task.evaluation_cutoff) }}
                 </td>
                 <td>
-                  {{ task.enrolled_cases }} / {{ task.completed_cases }}
-                  <template v-if="!confirmedResultsOnly && (task.partial_completed_cases > 0 || task.failed_cases > 0)">
-                    <span class="rqa-panel__hint">
-                      （部分 {{ task.partial_completed_cases }} · 失败 {{ task.failed_cases }}）
+                  <template v-if="task.scope_unverifiable || task.enrolled_cases === null">
+                    <span
+                      class="rqa-pill rqa-pill--warning"
+                      :title="task.scope_visibility_note || '缺少逐例明细，无法拆分到当前权限范围'"
+                    >
+                      无法核实
                     </span>
                   </template>
+                  <template v-else>
+                    {{ task.enrolled_cases }} / {{ task.completed_cases ?? '—' }}
+                    <template v-if="!confirmedResultsOnly && ((task.partial_completed_cases ?? 0) > 0 || (task.failed_cases ?? 0) > 0)">
+                      <span class="rqa-panel__hint">
+                        （部分 {{ task.partial_completed_cases ?? 0 }} · 失败 {{ task.failed_cases ?? 0 }}）
+                      </span>
+                    </template>
+                  </template>
                 </td>
-                <td>{{ task.confirmed_issue_cases }}</td>
+                <td>{{ task.scope_unverifiable || task.confirmed_issue_cases === null ? '—' : task.confirmed_issue_cases }}</td>
                 <td>
-                  <span class="rqa-pill rqa-pill--danger">新增 {{ task.new_issues }}</span>
-                  <span
-                    class="rqa-pill rqa-pill--warning"
-                    style="margin-left: 4px"
-                  >持续 {{ task.persisting_issues }}</span>
-                  <span
-                    class="rqa-pill rqa-pill--success"
-                    style="margin-left: 4px"
-                  >已整改 {{ task.rectified_issues }}</span>
+                  <template v-if="task.scope_unverifiable || task.new_issues === null">
+                    <span class="rqa-panel__hint">缺逐例明细</span>
+                  </template>
+                  <template v-else>
+                    <span class="rqa-pill rqa-pill--danger">新增 {{ task.new_issues }}</span>
+                    <span
+                      class="rqa-pill rqa-pill--warning"
+                      style="margin-left: 4px"
+                    >持续 {{ task.persisting_issues ?? 0 }}</span>
+                    <span
+                      class="rqa-pill rqa-pill--success"
+                      style="margin-left: 4px"
+                    >已整改 {{ task.rectified_issues ?? 0 }}</span>
+                  </template>
                 </td>
                 <td>
                   <button

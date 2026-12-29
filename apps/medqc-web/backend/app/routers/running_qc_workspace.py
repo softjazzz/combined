@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 import inspect
 import logging
@@ -143,26 +144,10 @@ def _resolve_actor_and_scope(
 
     case_scope = None
     if not actor["is_full_mgmt"]:
-        try:
-            case_scope = resolve_ward_case_scope(
-                request, current_user, actor, require_write=require_manual_write
-            )
-        except HTTPException:
-            # 隔离测试/无 mr 表场景下，若当前用户具备明确 doctor/dept 身份仍按声明收窄（绝不放大为全院）
-            if actor["is_doctor_scoped"] and actor["institute_id"] and actor["display_name"]:
-                case_scope = DoctorCaseScope(
-                    institute_id=actor["institute_id"],
-                    department=actor["department"],
-                    doctor_name=actor["display_name"],
-                    case_refs=(),
-                )
-            elif actor["is_dept_scoped"] and actor["institute_id"] and actor["department"]:
-                case_scope = DepartmentCaseScope(
-                    institute_id=actor["institute_id"],
-                    department=actor["department"],
-                )
-            else:
-                raise
+        # 严格 fail-closed：权威医生/科室范围解析失败或缺失直接拒绝，严禁按显示名兜底放行
+        case_scope = resolve_ward_case_scope(
+            request, current_user, actor, require_write=require_manual_write
+        )
 
     restricted_viewer = is_restricted_result_viewer(current_user)
     return actor, case_scope, restricted_viewer
@@ -188,21 +173,9 @@ def _case_allowed_for_actor(
         return True
 
     if isinstance(case_scope, DoctorCaseScope):
+        # 严格按服务端权威授权住院三键核验；空集合或未授权住院一律拒绝，禁止按医生姓名放行
         tri = (iid, pid, vid)
-        if case_scope.case_refs:
-            if tri in case_scope.case_refs:
-                return True
-            # 在院患者尚未生成出院病案首页 mr 时，允许同机构 + 主管医生精确匹配
-            rec_doc = _safe_str(record.get("attending_doctor"))
-            if iid == case_scope.institute_id and rec_doc and rec_doc == case_scope.doctor_name:
-                return True
-            return False
-        rec_doc = _safe_str(record.get("attending_doctor"))
-        return bool(
-            iid == case_scope.institute_id
-            and rec_doc
-            and rec_doc == case_scope.doctor_name
-        )
+        return bool(case_scope.case_refs and tri in case_scope.case_refs)
 
     if isinstance(case_scope, DepartmentCaseScope):
         rec_dept = _normalize_dept(record.get("department"))
@@ -488,32 +461,55 @@ def _build_merged_records_dataset(
     selected_run: Optional[dict[str, Any]] = None
     if qc_date:
         matching = [r for r in all_runs if r.get("qc_date") == qc_date]
-        selected_run = matching[0] if matching else None
+        scheduled_matching = [
+            r for r in matching if _safe_str(r.get("trigger_mode")).lower() == "scheduled"
+        ]
+        selected_run = (
+            scheduled_matching[0]
+            if scheduled_matching
+            else (matching[0] if matching else None)
+        )
     elif all_runs:
-        selected_run = all_runs[0]
+        scheduled_runs = [
+            r for r in all_runs if _safe_str(r.get("trigger_mode")).lower() == "scheduled"
+        ]
+        selected_run = scheduled_runs[0] if scheduled_runs else all_runs[0]
 
     roster_snapshot = _read_roster_snapshot(request, source_id, None)
     snapshot_as_of = _safe_str((roster_snapshot or {}).get("as_of"))
+    snapshot_date = snapshot_as_of[:10] if len(snapshot_as_of) >= 10 else ""
     effective_qc_date = (
         qc_date
         or (selected_run.get("qc_date") if selected_run else None)
-        or (snapshot_as_of[:10] if len(snapshot_as_of) >= 10 else None)
+        or (snapshot_date or None)
         or datetime.now(_SHANGHAI).date().isoformat()
     )
     evaluation_cutoff = (
         (selected_run.get("evaluation_cutoff") if selected_run else None)
-        or snapshot_as_of
+        or (
+            snapshot_as_of
+            if snapshot_as_of and (not qc_date or snapshot_date == effective_qc_date)
+            else None
+        )
         or f"{effective_qc_date}T00:00:00+08:00"
     )
     data_cutoff_time = (
         (selected_run.get("data_cutoff_time") if selected_run else None)
-        or snapshot_as_of
+        or (
+            snapshot_as_of
+            if snapshot_as_of and (not qc_date or snapshot_date == effective_qc_date)
+            else None
+        )
         or evaluation_cutoff
+    )
+    is_historical_date_query = bool(
+        qc_date and snapshot_date and qc_date < snapshot_date
     )
 
     records_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+    frozen_case_keys: set[tuple[str, str, str]] = set()
 
-    # 1. 优先载入选定运行日的病例快照（保留历史日精确在院状态与结果）
+    # 1. 优先载入选定运行日的冻结病例快照（保留历史日精确在院名单、状态与结果）
     if selected_run and isinstance(selected_run.get("summary"), Mapping):
         for raw_case in selected_run["summary"].get("case_snapshots") or []:
             if not isinstance(raw_case, Mapping):
@@ -526,21 +522,44 @@ def _build_merged_records_dataset(
             key = (item["institute_id"], item["patient_id"], item["visit_id"])
             if all(key):
                 records_by_key[key] = item
+                frozen_case_keys.add(key)
 
-    # 2. 合并在线授权底册快照（无默认入院日期截断，补齐尚未运行的新入院或长期住院患者）
+    # 2. 合并在线授权底册快照（历史日期查询严禁混入未来日期新入院患者；仅补齐截面时点前已在院病例）
     if isinstance(roster_snapshot, Mapping) and isinstance(roster_snapshot.get("rows"), Sequence):
+        cutoff_dt_bound: Optional[datetime] = None
+        try:
+            cutoff_dt_bound = datetime.fromisoformat(evaluation_cutoff.replace("Z", "+00:00"))
+            if cutoff_dt_bound.tzinfo is None:
+                cutoff_dt_bound = cutoff_dt_bound.replace(tzinfo=_SHANGHAI)
+            cutoff_dt_bound = cutoff_dt_bound.astimezone(_SHANGHAI)
+        except ValueError:
+            cutoff_dt_bound = None
+        has_frozen_run_cases = bool(records_by_key and is_historical_date_query)
         for raw_row in roster_snapshot["rows"]:
             if not isinstance(raw_row, Mapping):
                 continue
             item = _normalize_roster_row(
                 raw_row,
                 source_id=source_id,
-                as_of=snapshot_as_of or evaluation_cutoff,
+                as_of=evaluation_cutoff if is_historical_date_query else (snapshot_as_of or evaluation_cutoff),
             )
             key = (item["institute_id"], item["patient_id"], item["visit_id"])
             if not all(key):
                 continue
+            # 过滤在选定评价截面之后才入院的患者（杜绝历史日出现未来新入院患者）
+            adm_raw = _safe_str(raw_row.get("admission_at") or raw_row.get("admission_datetime") or item.get("admission_datetime"))
+            if cutoff_dt_bound is not None and adm_raw:
+                try:
+                    adm_dt = datetime.fromisoformat(adm_raw.replace("Z", "+00:00"))
+                    if adm_dt.tzinfo is None:
+                        adm_dt = adm_dt.replace(tzinfo=_SHANGHAI)
+                    if adm_dt.astimezone(_SHANGHAI) > cutoff_dt_bound:
+                        continue
+                except ValueError:
+                    pass
             if key not in records_by_key:
+                if has_frozen_run_cases:
+                    continue
                 records_by_key[key] = item
             else:
                 existing = records_by_key[key]
@@ -562,22 +581,25 @@ def _build_merged_records_dataset(
                         existing[meta_field] = item[meta_field]
 
     # 3. 若既无运行快照又无在线底册，兜底查询 CDM 在院病历（同样无入院日期截断）
-    if not records_by_key:
+    if not records_by_key and not is_historical_date_query:
         for item in _load_cdm_inpatients(source_id, institute_id=inst_filter):
             key = (item["institute_id"], item["patient_id"], item["visit_id"])
             if all(key):
                 records_by_key[key] = item
 
-    # 4. 叠加跨日整改追踪计数（按三坐标精准关联）
+    # 4. 叠加跨日整改追踪计数（按三坐标精准关联；仅当既无运行快照也无在线底册时才兜底，绝不为已出院患者伪造活跃在院行）
     tracks = tracking.list_tracks_for_scope(
         source_id=source_id,
         institute_id=inst_filter,
+    )
+    has_live_or_frozen_roster = bool(records_by_key) or bool(
+        isinstance(roster_snapshot, Mapping) and roster_snapshot.get("rows")
     )
     tracks_by_case: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for tr in tracks:
         key = (tr["institute_id"], tr["patient_id"], tr["visit_id"])
         tracks_by_case.setdefault(key, []).append(tr)
-        if key not in records_by_key:
+        if key not in records_by_key and not has_live_or_frozen_roster:
             records_by_key[key] = _normalize_roster_row(
                 {
                     "institute_id": tr["institute_id"],
@@ -602,7 +624,21 @@ def _build_merged_records_dataset(
     for key, rec in records_by_key.items():
         if not _case_allowed_for_actor(rec, actor=actor, case_scope=case_scope):
             continue
-        case_tracks = tracks_by_case.get(key, [])
+        # 历史日期查询命中冻结快照时，严禁用最新可变追踪计数反向覆盖历史日结果；
+        # 当日叠加追踪时严格按 is_trial 同队列匹配，严禁将试评追踪混入正式在院病历
+        preserve_frozen_counts = bool(
+            (is_historical_date_query or (qc_date and selected_run is not None))
+            and key in frozen_case_keys
+        )
+        case_tracks = (
+            []
+            if preserve_frozen_counts
+            else [
+                t
+                for t in tracks_by_case.get(key, [])
+                if bool(t.get("is_trial")) == bool(rec.get("is_trial"))
+            ]
+        )
         if case_tracks:
             new_cnt = sum(1 for t in case_tracks if t["track_status"] == "new")
             persisting_cnt = sum(1 for t in case_tracks if t["track_status"] == "persisting")
@@ -990,6 +1026,7 @@ async def get_running_qc_record_tracking(
         institute_id=iid,
         patient_id=pid,
         visit_id=vid,
+        is_trial=bool(case_row["is_trial"]),
     )
     if restricted_viewer:
         # 医生/受限演示账号仅查看已确认问题（隐藏 unverifiable 工程态与内部原因码）
@@ -1205,11 +1242,20 @@ async def create_manual_running_qc_job(
         request, current_user, require_manual_write=True
     )
 
+    requested_rule_ids_explicit = bool(
+        payload.rule_ids is not None
+        and any(str(r).strip() for r in payload.rule_ids)
+    )
     filtered_rule_ids, blocked_terminal_rules = _filter_running_rules_for_manual(payload.rule_ids)
     if blocked_terminal_rules:
         raise HTTPException(
             status_code=422,
             detail=f"运行病历质控不支持终末专属规则（E组）：{', '.join(blocked_terminal_rules)}",
+        )
+    if requested_rule_ids_explicit and not filtered_rule_ids:
+        raise HTTPException(
+            status_code=422,
+            detail="所选规则均不在运行病历适用可执行范围内（已被阻断或暂停），已拒绝执行",
         )
 
     dataset = await run_in_threadpool(
@@ -1247,6 +1293,7 @@ async def create_manual_running_qc_job(
     blocked_cases: list[dict[str, Any]] = []
     executed_cases: list[dict[str, Any]] = []
     case_snapshots: list[dict[str, Any]] = []
+    manual_issue_snapshots: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
 
     seen_refs: set[tuple[str, str, str]] = set()
@@ -1311,67 +1358,39 @@ async def create_manual_running_qc_job(
 
         is_trial = not bool(rec.get("verified_inpatient"))
         try:
-            snap = await run_in_threadpool(_read_roster_snapshot, request, resolved_source, ref)
-            case_obj = None
-            if isinstance(snap, Mapping):
-                try:
-                    case_obj = load_trial_case(snap, ref)
-                except ValueError:
-                    # 权威在院 (VERIFIED / verified_inpatient=True) 经 build_running_case_snapshot 构造
-                    matched_row = next(
-                        (
-                            row
-                            for row in (snap.get("rows") or [])
-                            if isinstance(row, Mapping)
-                            and _safe_str(row.get("institute_id")) == ref.institute_id
-                            and _safe_str(row.get("patient_id")) == ref.patient_id
-                            and _safe_str(row.get("visit_id")) == ref.visit_id
-                        ),
-                        None,
-                    )
-                    if matched_row is not None and (
-                        matched_row.get("verified_inpatient") is True
-                        or _safe_str(matched_row.get("status")).upper() == "VERIFIED"
-                    ):
-                        from ..services.running_qc import build_running_case_snapshot
+            from ..services.running_qc import load_running_case
 
-                        docs_map: dict[str, list[dict[str, Any]]] = {}
-                        for mat in matched_row.get("materials") or []:
-                            if (
-                                isinstance(mat, Mapping)
-                                and mat.get("source") == "clinical"
-                                and isinstance(mat.get("data"), Mapping)
-                            ):
-                                docs_map.setdefault(str(mat.get("kind") or ""), []).append(
-                                    dict(mat["data"])
-                                )
-                        cov = (matched_row.get("coverage") or {}).get("clinical") or {}
-                        case_obj = build_running_case_snapshot(
-                            ref=ref,
-                            cutoff=_safe_str(snap.get("as_of"), default=default_cutoff),
-                            admission=matched_row.get("admission_at") or matched_row.get("admission_datetime"),
-                            documents=docs_map,
-                            status="HIGH",
-                            source_id=resolved_source,
-                            complete_sources=cov.get("complete_sources") or (),
-                            verified_inpatient=True,
-                            is_trial=False,
-                        )
-            if case_obj is None:
+            snap = await run_in_threadpool(_read_roster_snapshot, request, resolved_source, ref)
+            if not isinstance(snap, Mapping):
                 raise ValueError("running_roster_snapshot_unavailable")
+            # 权威在院（VERIFIED）与试评（HIGH）强制复用同一套严格材料核验、绑定校验与覆盖证明逻辑，禁止弱化回退
+            case_obj = load_running_case(snap, ref, allow_verified=True)
+            is_trial = bool(case_obj.is_trial)
             case_cutoff = case_obj.cutoff.isoformat(timespec="seconds")
             eval_items = await _evaluate_single_running_case(
                 case_obj,
-                rule_ids=filtered_rule_ids or None,
+                rule_ids=filtered_rule_ids if requested_rule_ids_explicit else None,
                 llm_client=llm_client,
                 settings=settings,
                 cache=cache,
             )
-            # 规范化七态字段并推进跨日整改追踪
-            normalized_items = [
-                ensure_seven_state_fields(item) if "rule_id" in item else item
-                for item in eval_items
-            ]
+            # 合并七态字段（严禁用补丁覆盖原始 rule_id/status/facts）并校验规则逐条对应
+            normalized_items: list[dict[str, Any]] = []
+            for item in eval_items:
+                if not isinstance(item, Mapping):
+                    continue
+                merged_item = {**dict(item), **ensure_seven_state_fields(item)}
+                rid_val = _safe_str(
+                    merged_item.get("rule_id")
+                    or merged_item.get("rule_code")
+                    or merged_item.get("customer_rule_id")
+                ).upper()
+                if not rid_val:
+                    raise ValueError("running_qc_result_missing_rule_id")
+                merged_item["rule_id"] = rid_val
+                normalized_items.append(merged_item)
+            if requested_rule_ids_explicit and filtered_rule_ids and not normalized_items:
+                raise ValueError("running_qc_empty_evaluation_result")
             ctx = CaseEvaluationContext(
                 source_id=resolved_source,
                 institute_id=ref.institute_id,
@@ -1391,15 +1410,31 @@ async def create_manual_running_qc_job(
                 tracking.record_case_evaluation,
                 ctx,
                 normalized_items,
-                evaluated_rule_ids=filtered_rule_ids or None,
+                evaluated_rule_ids=filtered_rule_ids if requested_rule_ids_explicit else None,
             )
             counts = track_res["counts"]
+            seven_counts = Counter(
+                _safe_str(it.get("business_status_code")).upper()
+                for it in normalized_items
+            )
             snap_entry = {
                 **rec,
                 "is_trial": is_trial,
                 "latest_qc_time": now_shanghai.isoformat(),
                 "evaluation_cutoff": case_cutoff,
                 "qc_status": "completed",
+                "qc_execution_status": "completed",
+                "applicable_rule_count": len(normalized_items),
+                "evaluated_rule_count": len(normalized_items),
+                "compliant_rule_count": int(seven_counts.get("S01", 0)),
+                "confirmed_issue_rule_count": int(seven_counts.get("S02", 0)),
+                "not_applicable_rule_count": int(seven_counts.get("S03", 0)),
+                "data_gap_rule_count": int(seven_counts.get("S04", 0)),
+                "manual_review_rule_count": int(seven_counts.get("S05", 0)),
+                "not_due_rule_count": int(seven_counts.get("S06", 0)),
+                "technical_error_rule_count": int(seven_counts.get("S07", 0)),
+                "not_executed_rule_count": 0,
+                "confirmed_issue_count": counts["current_open"],
                 "current_issue_count": counts["current_open"],
                 "new_issue_count": counts["new_issues"],
                 "persisting_issue_count": counts["persisting_issues"],
@@ -1407,6 +1442,16 @@ async def create_manual_running_qc_job(
                 "unverifiable_issue_count": counts["unverifiable_issues"],
                 "abnormal_count": counts["abnormal_count"],
                 "latest_job_id": ctx.job_id,
+                "rule_outcomes": [
+                    {
+                        "rule_id": it.get("rule_id"),
+                        "rule_name": it.get("rule_name") or it.get("qc_point") or it.get("rule_id"),
+                        "source_document": it.get("source_document") or "",
+                        "status": it.get("status") or "",
+                        "business_status_code": it.get("business_status_code") or "",
+                    }
+                    for it in normalized_items
+                ],
                 "rule_ids_with_issues": sorted(
                     {
                         t["rule_id"]
@@ -1415,6 +1460,41 @@ async def create_manual_running_qc_job(
                     }
                 ),
             }
+            for tr_item in track_res["tracks"]:
+                manual_issue_snapshots.append(
+                    {
+                        "track_id": tr_item.get("id"),
+                        "institute_id": ref.institute_id,
+                        "patient_id": ref.patient_id,
+                        "visit_id": ref.visit_id,
+                        "patient_name": _safe_str(rec.get("patient_name")),
+                        "inpat_no": _safe_str(rec.get("inpat_no"), default=ref.visit_id),
+                        "bed_no": rec.get("bed_no") if rec.get("bed_reliable") else None,
+                        "department": _safe_str(rec.get("department")),
+                        "department_verified": bool(rec.get("department")) and _safe_str(rec.get("department_confidence"), default="high").lower() not in {"unknown", "unverified", "low"},
+                        "attending_doctor": _safe_str(rec.get("attending_doctor")),
+                        "doctor_verified": bool(rec.get("attending_doctor")),
+                        "roster_status": roster_status,
+                        "is_trial": is_trial,
+                        "rule_id": tr_item.get("rule_id"),
+                        "rule_name": tr_item.get("rule_name") or tr_item.get("rule_id"),
+                        "source_document": _safe_str((tr_item.get("evidence") or {}).get("source_document")),
+                        "issue_object_key": tr_item.get("issue_object_key") or "case_singleton",
+                        "issue_state": tr_item.get("track_status") or "new",
+                        "business_status_code": tr_item.get("last_business_code") or "S02",
+                        "eval_status": tr_item.get("last_eval_status") or "non_compliant",
+                        "reason_code": tr_item.get("last_reason_code") or "",
+                        "is_reviewable": tr_item.get("track_status") in {"persisting", "rectified"},
+                        "first_seen_date": tr_item.get("first_seen_date") or case_cutoff[:10],
+                        "first_seen_at": tr_item.get("first_seen_at") or case_cutoff,
+                        "rectified_at": tr_item.get("rectified_at"),
+                        "consecutive_days": int(tr_item.get("consecutive_days") or 1),
+                        "historical_timeliness_defect": bool(tr_item.get("historical_timeliness_defect")),
+                        "missing_doc_resolved": bool(tr_item.get("missing_doc_resolved")),
+                        "summary_text": _safe_str(tr_item.get("summary_text")),
+                        "evidence_excerpt": _safe_str((tr_item.get("evidence") or {}).get("evidence_excerpt")),
+                    }
+                )
             case_snapshots.append(snap_entry)
             executed_cases.append(
                 {
@@ -1463,50 +1543,98 @@ async def create_manual_running_qc_job(
         )
 
     if case_snapshots:
-        inst_id = case_snapshots[0]["institute_id"]
-        task_status = (
-            "completed"
-            if not errors
-            else ("partial_failed" if executed_cases else "failed")
+        # 按机构分组落账（避免跨院区手动批跑将 B 院病历混入 A 院运行账本与快照）
+        snaps_by_inst: dict[str, list[dict[str, Any]]] = {}
+        for cs in case_snapshots:
+            snaps_by_inst.setdefault(_safe_str(cs.get("institute_id")), []).append(cs)
+        issues_by_inst: dict[str, list[dict[str, Any]]] = {}
+        for iss in manual_issue_snapshots:
+            issues_by_inst.setdefault(_safe_str(iss.get("institute_id")), []).append(iss)
+
+        from ..services.running_qc_analytics_store import (
+            RunningQCAnalyticsSnapshotStore,
+            is_running_qc_analytics_snapshots_ready,
         )
-        run_counts = {
-            "enrolled_cases": len(case_snapshots),
-            "confirmed_issue_cases": sum(
-                1 for c in case_snapshots if int(c.get("current_issue_count") or 0) > 0
-            ),
-            "new_issues": sum(int(c.get("new_issue_count") or 0) for c in case_snapshots),
-            "persisting_issues": sum(int(c.get("persisting_issue_count") or 0) for c in case_snapshots),
-            "rectified_issues": sum(int(c.get("rectified_issue_count") or 0) for c in case_snapshots),
-            "unverifiable_issues": sum(int(c.get("unverifiable_issue_count") or 0) for c in case_snapshots),
-            "uncompleted_or_abnormal": len(errors)
-            + sum(int(c.get("abnormal_count") or 0) for c in case_snapshots),
-        }
-        try:
-            await run_in_threadpool(
-                tracking.upsert_daily_run,
-                run_key=f"manual:{resolved_source}:{inst_id}:{qc_date}:{run_uuid}",
-                source_id=resolved_source,
-                institute_id=inst_id,
-                qc_date=qc_date,
-                evaluation_cutoff=case_snapshots[0].get("evaluation_cutoff") or default_cutoff,
-                data_cutoff_time=default_cutoff,
-                trigger_mode="manual",
-                batch_job_id=f"manual-running-{run_uuid[:12]}",
-                task_status=task_status,
-                is_trial=all(bool(c.get("is_trial")) for c in case_snapshots),
-                rule_set_key=DEFAULT_RUNNING_RULE_SET_KEY,
-                rule_set_version=LUXIAN_0609_RULE_SET_VERSION,
-                counts=run_counts,
-                data_warnings=(
-                    ["包含高可信推定在院（HIGH）隔离试评结果，不计入正式评分。"]
-                    if any(bool(c.get("is_trial")) for c in case_snapshots)
-                    else []
-                ),
-                summary_payload={"case_snapshots": case_snapshots},
-                created_by=actor.get("actor_id"),
+
+        snapshot_store = getattr(request.app.state, "running_qc_analytics_snapshot_store", None)
+        if not isinstance(snapshot_store, RunningQCAnalyticsSnapshotStore):
+            snapshot_store = RunningQCAnalyticsSnapshotStore(tracking._sessions)
+
+        for inst_id, inst_snaps in snaps_by_inst.items():
+            inst_failed = sum(1 for c in inst_snaps if c.get("qc_status") == "failed")
+            inst_completed = len(inst_snaps) - inst_failed
+            task_status = (
+                "completed"
+                if inst_failed == 0
+                else ("partial_failed" if inst_completed > 0 else "failed")
             )
-        except Exception:
-            logger.warning("写入手动运行质控账本失败", exc_info=True)
+            run_counts = {
+                "enrolled_cases": len(inst_snaps),
+                "confirmed_issue_cases": sum(
+                    1 for c in inst_snaps if int(c.get("current_issue_count") or 0) > 0
+                ),
+                "new_issues": sum(int(c.get("new_issue_count") or 0) for c in inst_snaps),
+                "persisting_issues": sum(int(c.get("persisting_issue_count") or 0) for c in inst_snaps),
+                "rectified_issues": sum(int(c.get("rectified_issue_count") or 0) for c in inst_snaps),
+                "unverifiable_issues": sum(int(c.get("unverifiable_issue_count") or 0) for c in inst_snaps),
+                "uncompleted_or_abnormal": inst_failed
+                + sum(int(c.get("abnormal_count") or 0) for c in inst_snaps),
+            }
+            inst_cutoff = inst_snaps[0].get("evaluation_cutoff") or default_cutoff
+            try:
+                saved_run = await run_in_threadpool(
+                    tracking.upsert_daily_run,
+                    run_key=f"manual:{resolved_source}:{inst_id}:{qc_date}:{run_uuid}",
+                    source_id=resolved_source,
+                    institute_id=inst_id,
+                    qc_date=qc_date,
+                    evaluation_cutoff=inst_cutoff,
+                    data_cutoff_time=default_cutoff,
+                    trigger_mode="manual",
+                    batch_job_id=f"manual-running-{run_uuid[:12]}",
+                    task_status=task_status,
+                    is_trial=all(bool(c.get("is_trial")) for c in inst_snaps),
+                    rule_set_key=DEFAULT_RUNNING_RULE_SET_KEY,
+                    rule_set_version=LUXIAN_0609_RULE_SET_VERSION,
+                    counts=run_counts,
+                    data_warnings=(
+                        ["包含高可信推定在院（HIGH）隔离试评结果，不计入正式评分。"]
+                        if any(bool(c.get("is_trial")) for c in inst_snaps)
+                        else []
+                    ),
+                    summary_payload={
+                        "batch_role": "supplemental",
+                        "case_snapshots": inst_snaps,
+                    },
+                    created_by=actor.get("actor_id"),
+                )
+                def _persist_071() -> None:
+                    with tracking._sessions() as ses:
+                        if not is_running_qc_analytics_snapshots_ready(ses):
+                            return
+                        snapshot_store.save_run_snapshots(
+                            run_id=saved_run["id"],
+                            source_id=resolved_source,
+                            institute_id=inst_id,
+                            qc_date=qc_date,
+                            evaluation_cutoff=inst_cutoff,
+                            data_cutoff_time=default_cutoff,
+                            batch_role="supplemental",
+                            is_official_batch=False,
+                            case_snapshots=inst_snaps,
+                            issue_snapshots=issues_by_inst.get(inst_id, []),
+                            session=ses,
+                        )
+                        ses.commit()
+                await run_in_threadpool(_persist_071)
+            except Exception as persist_exc:
+                logger.error("写入手动运行质控账本或071快照失败", exc_info=True)
+                errors.append(
+                    {
+                        "record_ref": {"institute_id": inst_id},
+                        "error": "persistence_failed" if restricted_viewer else f"persistence_failed: {str(persist_exc)[:160]}",
+                    }
+                )
 
     rejected_flat = [
         {
@@ -1566,7 +1694,7 @@ class RunningScheduleUpdateRequest(BaseModel):
     institute_id: Optional[str] = Field(default=None, max_length=128)
     department: str = Field(default="", max_length=100)
     rule_ids: List[str] = Field(default_factory=list, max_length=200)
-    max_records: int = Field(default=1000, ge=1, le=1000)
+    max_records: int = Field(default=1000, ge=1, le=20000)
     revision: Optional[int] = Field(default=None, ge=1)
 
 
@@ -1639,11 +1767,17 @@ async def update_running_qc_schedule(
     if not actor.get("is_global_institute") and payload.institute_id and _safe_str(payload.institute_id) != target_inst:
         raise HTTPException(status_code=403, detail="仅可修改本机构的运行质控调度配置")
 
-    _, blocked_terminal = _filter_running_rules_for_manual(payload.rule_ids)
+    filtered_sched_rules, blocked_terminal = _filter_running_rules_for_manual(payload.rule_ids)
     if blocked_terminal:
         raise HTTPException(
             status_code=422,
             detail=f"运行病历定时调度不可包含终末专属规则（E组）：{', '.join(blocked_terminal)}",
+        )
+    cleaned_sched_input = [str(r).strip() for r in (payload.rule_ids or []) if str(r).strip()]
+    if cleaned_sched_input and not filtered_sched_rules:
+        raise HTTPException(
+            status_code=422,
+            detail="所选规则均不在运行病历适用可执行范围内（已被阻断或暂停），已拒绝保存调度配置",
         )
 
     try:
@@ -1654,7 +1788,7 @@ async def update_running_qc_schedule(
             evaluation_cutoff_time=payload.evaluation_cutoff_time,
             run_time=payload.run_time,
             department=payload.department,
-            rule_ids=payload.rule_ids,
+            rule_ids=filtered_sched_rules,
             max_records=payload.max_records,
         )
     except ValueError as exc:

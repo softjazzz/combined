@@ -224,6 +224,10 @@ def validate_definition(store, actor_id, data: PlanInput):
         terminal_only = _running_excluded_terminal_rule_ids()
         if data.rule_ids and (set(data.rule_ids) & terminal_only):
             raise HTTPException(422, "运行病历质控计划不可包含终末专属规则（E组）")
+        if data.rule_ids:
+            filtered = _filter_running_rule_ids(data.rule_ids)
+            if not filtered:
+                raise HTTPException(422, "所选规则均不在运行病历适用可执行范围内（已被阻断或暂停）")
     return selected
 
 
@@ -345,12 +349,23 @@ class BatchAdmission:
         if is_running_scope:
             source_check = self.verify_running_source_availability(definition)
         start, end = effective_date_window(local_day, definition)
-        effective_rule_ids = list(definition.get("rule_ids") or [])
+        explicit_rule_ids = [
+            str(r).strip() for r in (definition.get("rule_ids") or []) if str(r).strip()
+        ]
+        effective_rule_ids = list(explicit_rule_ids)
         if is_running_scope and definition.get("rule_set_key") == "luxian_0609_qc_v1":
-            if not effective_rule_ids:
+            if explicit_rule_ids:
+                effective_rule_ids = _filter_running_rule_ids(explicit_rule_ids)
+                if not effective_rule_ids:
+                    raise HTTPException(
+                        422,
+                        "所选规则均不在运行病历适用可执行范围内（已被阻断或暂停），已拒绝调度执行",
+                    )
+            else:
                 rule_set = get_sichuan_rule_set(definition["rule_set_key"])
-                effective_rule_ids = list(rule_set.rule_ids) if rule_set else []
-            effective_rule_ids = _filter_running_rule_ids(effective_rule_ids)
+                effective_rule_ids = _filter_running_rule_ids(
+                    list(rule_set.rule_ids) if rule_set else []
+                )
         running_as_of = (
             evaluation_cutoff_datetime(local_day, definition).isoformat(timespec="seconds")
             if is_running_scope
@@ -358,7 +373,7 @@ class BatchAdmission:
         )
         payload = SichuanWorkspaceBatchJobCreateRequest(
             rule_set_key=definition["rule_set_key"],
-            rule_ids=effective_rule_ids or None,
+            rule_ids=effective_rule_ids if (effective_rule_ids or explicit_rule_ids) else None,
             scope=definition["scope"],
             department=definition["department"] or None,
             date_field=definition["date_field"],
@@ -385,6 +400,8 @@ class BatchAdmission:
             "trigger_mode": definition.get("trigger_mode") or "scheduled",
         }
         if is_running_scope:
+            from .contracts import RUNNING_BATCH_SHARD_SIZE
+
             scheduled_origin.update(
                 {
                     "evaluation_cutoff_time": definition.get("evaluation_cutoff_time")
@@ -392,6 +409,7 @@ class BatchAdmission:
                     "running_as_of": running_as_of,
                     "qc_date": run["local_date"],
                     "no_admission_date_window": True,
+                    "shard_size": RUNNING_BATCH_SHARD_SIZE,
                     "excluded_terminal_rule_ids": sorted(_running_excluded_terminal_rule_ids()),
                     **(
                         {"source_id": source_check["source_id"]}

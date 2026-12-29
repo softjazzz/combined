@@ -2727,15 +2727,20 @@ async def admit_workspace_batch_job(request, payload, current_user, qc_service, 
     from ..services.data_pipeline_settings import PipelineError
 
     admission_reader = getattr(workspace, "collect_records_for_admission", None)
+    running_blocked_cases: list[dict[str, Any]] = []
     try:
         if is_direct_native_selection and callable(admission_reader):
             records, scene_rejections = admission_reader(**collect_kwargs)
             if scene_rejections:
-                raise HTTPException(status_code=422, detail={
-                    "code": "case_scene_admission_failed",
-                    "message": "所选病例场景未确认或与质控范围不符，请核对逐项原因。",
-                    "cases": scene_rejections,
-                })
+                if scheduled_origin is not None and normalized_scope == "running":
+                    # 凌晨全院运行质控不得因个别未核验/冲突病例一票否决整院，隔离记录至冻结分母 blocked_cases
+                    running_blocked_cases = [dict(row) for row in scene_rejections if isinstance(row, Mapping)]
+                else:
+                    raise HTTPException(status_code=422, detail={
+                        "code": "case_scene_admission_failed",
+                        "message": "所选病例场景未确认或与质控范围不符，请核对逐项原因。",
+                        "cases": scene_rejections,
+                    })
         else:
             records = workspace.collect_records(**collect_kwargs)
     except HTTPException:
@@ -2749,10 +2754,44 @@ async def admit_workspace_batch_job(request, payload, current_user, qc_service, 
         raise HTTPException(status_code=exc.status, detail=msg) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    running_shard_plan = None
     if scheduled_origin is not None:
         if any(str(record.get("institute_id") or "") != scheduled_origin["institute_id"] for record in records):
             raise HTTPException(403, "定时计划候选机构不匹配")
-        if len(records) > scheduled_origin["max_records"]:
+        if normalized_scope == "running":
+            from ..services.running_qc_scheduled_pipeline import plan_running_hospital_shards
+
+            try:
+                running_shard_plan = plan_running_hospital_shards(
+                    records,
+                    shard_group_id=str(scheduled_origin["run_id"]),
+                    blocked_records=running_blocked_cases,
+                    shard_size=int(scheduled_origin.get("shard_size") or 500),
+                    max_records=int(scheduled_origin.get("max_records") or 20000),
+                )
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            records = list(running_shard_plan.shards[0]) if running_shard_plan.shards else []
+            scheduled_origin = {
+                **scheduled_origin,
+                "shard_group_id": running_shard_plan.shard_group_id,
+                "shard_index": 0,
+                "shard_total": max(1, len(running_shard_plan.shards)),
+                "frozen_total_records": running_shard_plan.total_frozen_cases,
+                "frozen_denominator_refs": [
+                    {
+                        "institute_id": str(r.get("institute_id") or ""),
+                        "patient_id": str(r.get("patient_id") or ""),
+                        "visit_id": str(r.get("visit_id") or r.get("record_id") or ""),
+                        "department": str(r.get("department") or ""),
+                        "attending_doctor": str(r.get("attending_doctor") or ""),
+                    }
+                    for r in running_shard_plan.eligible_cases
+                ],
+                "blocked_cases": list(running_shard_plan.blocked_cases),
+            }
+        elif len(records) > scheduled_origin["max_records"]:
             raise HTTPException(422, "定时计划病历超过单次上限，请缩小筛选范围")
     if not records:
         raise HTTPException(status_code=422, detail="当前筛选条件下没有可执行病历")
@@ -2993,12 +3032,129 @@ async def admit_workspace_batch_job(request, payload, current_user, qc_service, 
         raise HTTPException(status_code=409, detail=f"{failure['message']}（{failure['code']}）") from None
     except QCDispatchSchemaUnavailable as exc:
         raise HTTPException(status_code=503, detail="质控任务调度存储尚未就绪") from exc
+    # 全院运行质控超分片上限时，先为第 2..N 分片创建受控子任务并在根任务落库 child_job_ids，再统一投递后台执行
+    child_shard_job_ids: list[str] = []
+    created_child_shard_jobs: list[dict[str, Any]] = []
+    if running_shard_plan is not None and len(running_shard_plan.shards) > 1:
+        existing_child_ids = [
+            str(cid) for cid in (job.get("child_job_ids") or []) if str(cid).strip()
+        ]
+        if existing_child_ids:
+            child_shard_job_ids = existing_child_ids
+        else:
+            for shard_idx, shard_rows in enumerate(running_shard_plan.shards[1:], start=1):
+                shard_refs = case_refs_from_records(shard_rows)
+                shard_record_ids = sorted({ref.visit_id for ref in shard_refs})
+                shard_ref_payload = [ref.as_dict() for ref in shard_refs]
+                shard_scene_snap = _build_workspace_record_scene_snapshot(
+                    shard_rows,
+                    query_scope=normalized_scope,
+                    primary_documents_only=is_direct_native_selection,
+                )
+                shard_eval_snap = (
+                    build_record_evaluation_horizon_snapshot(
+                        shard_rows, task_frozen_date=task_frozen_date
+                    )
+                    if task_frozen_date
+                    else []
+                )
+                shard_origin = {
+                    **scheduled_origin,
+                    "shard_index": shard_idx,
+                    "root_job_id": job["id"],
+                }
+                shard_job = workspace.create_batch_job(
+                    draft=pseudo_draft,
+                    created_by=created_by,
+                    scope=normalized_scope,
+                    parent_job_id=job["id"],
+                    filters={
+                        "daily_schedule": shard_origin,
+                        "department": payload.department,
+                        "doctor": payload.doctor,
+                        "date_field": _normalize_date_field(payload.date_field),
+                        "start_date": payload.start_date,
+                        "end_date": payload.end_date,
+                        "keyword": payload.keyword,
+                        "record_refs": shard_ref_payload,
+                        "query_scope": normalized_scope,
+                        "rule_ids": rule_ids,
+                        "paused_customer_rule_ids": list(pending_customer_rule_ids),
+                        "rule_set_key": rule_set_key,
+                        **({LX0609_TASK_SETTINGS_FILTER_KEY: task_settings_snapshot} if task_settings_snapshot is not None else {}),
+                        **({LX0609_TASK_RUNTIME_FILTER_KEY: task_runtime_snapshot} if task_runtime_snapshot is not None else {}),
+                        **({LX0609_REFERENCE_CATALOGS_FILTER_KEY: reference_catalogs_snapshot} if reference_catalogs_snapshot is not None else {}),
+                        "rule_set_name": rule_set_name,
+                        "rule_set_version": rule_set_version,
+                        "execution_strategy": execution_strategy,
+                        "quality_profile": quality_profile,
+                        "bucket_strategy": bucket_strategy,
+                        "batch_output_mode": batch_output_mode,
+                        "enable_selective_refine": enable_selective_refine,
+                        "refine_confidence_threshold": refine_confidence_threshold,
+                        "max_refine_candidates": max_refine_candidates,
+                        "source": "sichuan_rule_workspace",
+                        "run_mode": run_mode,
+                        **({"task_frozen_date": task_frozen_date} if task_frozen_date else {}),
+                        "idempotency_key": f"{idempotency_key}:shard:{shard_idx}",
+                        "record_scene_snapshot": shard_scene_snap,
+                        **({"record_evaluation_snapshot": shard_eval_snap} if shard_eval_snap else {}),
+                        **(
+                            {
+                                "selected_rule_ids": list(direct_native_rule_ids),
+                                "scoped_customer_rule_ids": list(direct_native_rule_ids),
+                                "active_customer_rule_ids": list(active_customer_rule_ids),
+                                "pending_customer_rule_ids": list(pending_customer_rule_ids),
+                                "record_rule_map": {
+                                    ref.as_key(): list(direct_native_rule_ids)
+                                    for ref in shard_refs
+                                },
+                                "validation_mode": "programmatic",
+                                "customer_rule_count": len(direct_native_rule_ids),
+                                "execution_rule_count": len(active_customer_rule_ids),
+                                "pending_rule_count": len(pending_customer_rule_ids),
+                            }
+                            if is_direct_native_selection
+                            else {}
+                        ),
+                    },
+                    record_ids=shard_record_ids,
+                    total_records=len(shard_rows),
+                    record_refs=shard_refs,
+                    draft_ids=rule_ids,
+                    execution_mode="multi",
+                    run_mode=run_mode,
+                    rule_count=len(rule_ids),
+                )
+                child_shard_job_ids.append(shard_job["id"])
+                created_child_shard_jobs.append(shard_job)
+            if child_shard_job_ids and hasattr(workspace, "update_parent_batch_job_children"):
+                updated_root = workspace.update_parent_batch_job_children(
+                    parent_job_id=job["id"],
+                    created_by=created_by,
+                    child_job_ids=child_shard_job_ids,
+                    child_summary={
+                        "shard_group_id": running_shard_plan.shard_group_id,
+                        "shard_total": len(running_shard_plan.shards),
+                        "frozen_total_records": running_shard_plan.total_frozen_cases,
+                        "shard_job_ids": [job["id"], *child_shard_job_ids],
+                    },
+                )
+                if isinstance(updated_root, Mapping):
+                    job = dict(updated_root)
     if should_submit_detached_qc_task(job):
         submit_detached_task(
             "sichuan_workspace_batch_job",
             _run_sichuan_workspace_batch_job,
             job["id"],
         )
+    for shard_job in created_child_shard_jobs:
+        if should_submit_detached_qc_task(shard_job):
+            submit_detached_task(
+                "sichuan_workspace_batch_job",
+                _run_sichuan_workspace_batch_job,
+                shard_job["id"],
+            )
     return success_response(
         data={
             **job,
@@ -3016,6 +3172,14 @@ async def admit_workspace_batch_job(request, payload, current_user, qc_service, 
             "run_mode": run_mode,
             "refine_summary": None,
             "idempotency_reused": False,
+            **(
+                {
+                    "shard_total": len(running_shard_plan.shards),
+                    "shard_job_ids": [job["id"], *child_shard_job_ids],
+                }
+                if child_shard_job_ids
+                else {}
+            ),
         },
         message="四川规则批量任务已创建",
         trace_id=get_trace_id(request),

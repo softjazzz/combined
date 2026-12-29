@@ -3671,7 +3671,13 @@ class CustomQCWorkspaceService:
             normalized_scope_value = _normalize_scope(scope)
             if formal_0609 and normalized_scope_value == "running":
                 terminal_only = _running_terminal_only_rule_ids()
-                for key in ("rule_ids", "customer_rule_ids", "selected_rule_ids"):
+                for key in (
+                    "rule_ids",
+                    "customer_rule_ids",
+                    "selected_rule_ids",
+                    "scoped_customer_rule_ids",
+                    "active_customer_rule_ids",
+                ):
                     raw_ids = base_filters.get(key)
                     if isinstance(raw_ids, list):
                         base_filters[key] = [
@@ -3679,6 +3685,22 @@ class CustomQCWorkspaceService:
                             for rid in raw_ids
                             if _safe_text(rid).upper() not in terminal_only
                         ]
+                raw_rule_map = base_filters.get("record_rule_map")
+                if isinstance(raw_rule_map, dict):
+                    base_filters["record_rule_map"] = {
+                        k: [
+                            rid
+                            for rid in v
+                            if _safe_text(rid).upper() not in terminal_only
+                        ]
+                        if isinstance(v, list)
+                        else v
+                        for k, v in raw_rule_map.items()
+                    }
+                if isinstance(base_filters.get("scoped_customer_rule_ids"), list):
+                    base_filters["customer_rule_count"] = len(base_filters["scoped_customer_rule_ids"])
+                if isinstance(base_filters.get("rule_ids"), list):
+                    base_filters["execution_rule_count"] = len(base_filters["rule_ids"])
                 normalized_draft_ids = [
                     rid
                     for rid in normalized_draft_ids

@@ -244,21 +244,27 @@ def resolve_date_range(
 def select_official_daily_batches(
     runs: Sequence[Mapping[str, Any]],
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
-    """按口径 #10 为每个业务日确定唯一正式统计批次，并标明所有重试/补充复查版本关系。
+    """按 (institute_id, qc_date) 确定唯一凌晨正式统计批次，严禁手动复查伪装成正式批次或跨机构覆盖。
 
     规则：
-    - 同一 qc_date 下优先选择最新的凌晨定时/官方批次中状态为 completed 或 partial_failed 的运行作为唯一正式统计批次；
-    - 若当日定时任务全部 failed，则保留最新失败定时批次作为当日正式批次（绝不隐藏失败）；
-    - 若当日无定时批次但存在手动批次，则取最新手动批次并标注版本说明；
-    - 其余同日失败重试、重复运行或手动补充复查标记为非正式统计批次，仅在任务记录页签展示，绝不重复叠加统计。
+    - 按 (institute_id, qc_date) 分组，保证同日多机构各自独立保留唯一正式统计批次；
+    - 仅凌晨定时/官方批次（trigger_mode == 'scheduled' 或 batch_role in {'official', 'retry'}）可入选正式统计批次，
+      优先选择最新的 completed / partial_failed 定时批次，若当日定时全部 failed 则保留最新失败定时批次；
+    - 当日仅有手动补充复查、无凌晨定时批次时，不纳入 official 正式统计字典，并在任务记录中明确标注“当日凌晨未执行”；
+    - 其余同日重试/手动补充复查标记为非正式统计批次，仅在任务记录页签展示，绝不重复叠加统计。
     """
-    by_date: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_scope_date: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for run in runs:
         d = _safe_str(run.get("qc_date"))[:10]
-        if d:
-            by_date[d].append(dict(run))
+        if not d:
+            continue
+        inst = _safe_str(run.get("institute_id"))
+        by_scope_date[(inst, d)].append(dict(run))
 
-    official_by_date: dict[str, dict[str, Any]] = {}
+    distinct_institutes = {inst for inst, _ in by_scope_date.keys()}
+    multi_inst = len(distinct_institutes) > 1
+
+    official_by_scope: dict[str, dict[str, Any]] = {}
     annotated_tasks: list[dict[str, Any]] = []
 
     def _sort_key(r: Mapping[str, Any]) -> tuple[str, str, str]:
@@ -268,15 +274,14 @@ def select_official_daily_batches(
             _safe_str(r.get("id")),
         )
 
-    for qc_date in sorted(by_date.keys(), reverse=True):
-        day_runs = sorted(by_date[qc_date], key=_sort_key, reverse=True)
+    for inst, qc_date in sorted(by_scope_date.keys(), key=lambda item: (item[1], item[0]), reverse=True):
+        day_runs = sorted(by_scope_date[(inst, qc_date)], key=_sort_key, reverse=True)
         scheduled = [
             r
             for r in day_runs
             if _safe_str(r.get("trigger_mode")).lower() == "scheduled"
             or _safe_str((r.get("summary") or {}).get("batch_role")).lower() in {"official", "retry"}
         ]
-        manual = [r for r in day_runs if r not in scheduled]
 
         official: Optional[dict[str, Any]] = None
         if scheduled:
@@ -286,16 +291,10 @@ def select_official_daily_batches(
                 if _safe_str(r.get("task_status")).lower() in {"completed", "partial_failed"}
             ]
             official = usable[0] if usable else scheduled[0]
-        elif manual:
-            usable_m = [
-                r
-                for r in manual
-                if _safe_str(r.get("task_status")).lower() in {"completed", "partial_failed"}
-            ]
-            official = usable_m[0] if usable_m else manual[0]
 
         if official is not None:
-            official_by_date[qc_date] = official
+            key = f"{inst}:{qc_date}" if multi_inst else qc_date
+            official_by_scope[key] = official
 
         official_id = _safe_str(official.get("id")) if official else ""
         for idx, run in enumerate(day_runs):
@@ -305,21 +304,21 @@ def select_official_daily_batches(
             summary = run.get("summary") if isinstance(run.get("summary"), Mapping) else {}
             explicit_role = _safe_str(summary.get("batch_role")).lower()
 
-            if rid == official_id:
+            if rid == official_id and official_id:
                 batch_role = "official"
                 included = True
-                if trig == "scheduled":
-                    role_label = "每日正式批次"
-                    relation = "当日唯一正式统计口径批次"
-                else:
-                    role_label = "当日唯一统计批次（手动）"
-                    relation = "当日无凌晨自动批次，作为当日统计口径批次"
+                role_label = "每日正式批次"
+                relation = "当日唯一正式统计口径批次"
                 related_run_id = None
             elif trig == "manual" or explicit_role == "supplemental":
                 batch_role = "supplemental"
                 included = False
-                role_label = "手动补充复查"
-                relation = f"补充复查批次（关联正式批次 {official_id[:8]}，不重复计入当日汇总）" if official_id else "补充复查批次"
+                if official_id:
+                    role_label = "手动补充复查"
+                    relation = f"补充复查批次（关联正式批次 {official_id[:8]}，不重复计入当日汇总）"
+                else:
+                    role_label = "手动补充复查（当日凌晨未执行）"
+                    relation = "当日凌晨自动批次未执行，仅记录手动补充复查，不作为正式统计批次"
                 related_run_id = official_id or None
             else:
                 batch_role = "retry" if st == "failed" or explicit_role == "retry" else "superseded"
@@ -341,7 +340,7 @@ def select_official_daily_batches(
                 }
             )
 
-    return official_by_date, annotated_tasks
+    return official_by_scope, annotated_tasks
 
 
 def _project_fallback_cases_and_issues_from_legacy_run(
@@ -417,16 +416,17 @@ def _project_fallback_cases_and_issues_from_legacy_run(
             "doctor_verified": doc_verified,
             "admission_date": _safe_str(raw.get("admission_date")) or None,
             "los_days": raw.get("los_days"),
-            "applicable_rule_count": 0,
-            "evaluated_rule_count": 0,
-            "compliant_rule_count": 0,
+            "applicable_rule_count": raw.get("applicable_rule_count"),
+            "evaluated_rule_count": raw.get("evaluated_rule_count"),
+            "compliant_rule_count": raw.get("compliant_rule_count"),
             "confirmed_issue_rule_count": int(raw.get("current_issue_count") or 0),
-            "not_applicable_rule_count": 0,
-            "data_gap_rule_count": 0,
-            "manual_review_rule_count": 0,
-            "not_due_rule_count": 0,
-            "technical_error_rule_count": int(raw.get("abnormal_count") or 0),
-            "not_executed_rule_count": 0,
+            "not_applicable_rule_count": raw.get("not_applicable_rule_count"),
+            "data_gap_rule_count": raw.get("data_gap_rule_count"),
+            "manual_review_rule_count": raw.get("manual_review_rule_count"),
+            "not_due_rule_count": raw.get("not_due_rule_count"),
+            "technical_error_rule_count": raw.get("technical_error_rule_count"),
+            "not_executed_rule_count": raw.get("not_executed_rule_count"),
+            "rule_breakdown_available": bool(raw.get("rule_outcomes")) or (raw.get("data_gap_rule_count") is not None),
             "confirmed_issue_count": int(raw.get("current_issue_count") or 0),
             "new_issue_count": int(raw.get("new_issue_count") or 0),
             "persisting_issue_count": int(raw.get("persisting_issue_count") or 0),
@@ -441,15 +441,31 @@ def _project_fallback_cases_and_issues_from_legacy_run(
     issues: list[dict[str, Any]] = []
     rule_master = _rule_master_index()
     for tr in tracks:
-        history = tr.get("history") if isinstance(tr.get("history"), Sequence) else []
-        matched_hist = None
-        for h in history:
-            if not isinstance(h, Mapping):
+        history = [h for h in (tr.get("history") or []) if isinstance(h, Mapping)]
+        # 优先精确匹配 run_id（避免同日手动复查条目与凌晨正式条目因数组顺序翻转而串台）
+        exact_run_matches = [
+            h for h in history if run_id and _safe_str(h.get("run_id")) == run_id
+        ]
+        if exact_run_matches:
+            exact_run_matches.sort(
+                key=lambda h: (_safe_str(h.get("checked_at")), _safe_str(h.get("run_id")))
+            )
+            matched_hist = exact_run_matches[-1]
+        else:
+            same_day_matches = [
+                h for h in history if _safe_str(h.get("qc_date"))[:10] == qc_date
+            ]
+            if not same_day_matches:
                 continue
-            if _safe_str(h.get("run_id")) == run_id or _safe_str(h.get("qc_date"))[:10] == qc_date:
-                matched_hist = h
-        if matched_hist is None:
-            continue
+            # 无精确 run_id 时确定性排序（不依赖数组顺序），优先选择非 manual 条目
+            same_day_matches.sort(
+                key=lambda h: (
+                    0 if _safe_str(h.get("run_id")).lower().startswith("manual") else 1,
+                    _safe_str(h.get("checked_at")),
+                    _safe_str(h.get("run_id")),
+                )
+            )
+            matched_hist = same_day_matches[-1]
         tri = (_safe_str(tr.get("institute_id")), _safe_str(tr.get("patient_id")), _safe_str(tr.get("visit_id")))
         cmeta = case_meta_by_tri.get(tri)
         state = _safe_str(matched_hist.get("track_status")).lower()
@@ -536,8 +552,9 @@ class RunningQCAnalyticsService:
             institute_id=institute_id,
             limit=200,
         )
-        official_by_date, annotated_tasks = select_official_daily_batches(all_runs)
-        official_run_ids = [_safe_str(r.get("id")) for r in official_by_date.values() if _safe_str(r.get("id"))]
+        official_by_scope, annotated_tasks = select_official_daily_batches(all_runs)
+        official_runs = list(official_by_scope.values())
+        official_run_ids = [_safe_str(r.get("id")) for r in official_runs if _safe_str(r.get("id"))]
 
         stored_cases = self._snapshots.list_case_snapshots(
             run_ids=official_run_ids,
@@ -557,7 +574,7 @@ class RunningQCAnalyticsService:
         for row in stored_issues:
             issues_by_run[row["run_id"]].append(row)
 
-        missing_runs = [r for r in official_by_date.values() if r["id"] not in cases_by_run]
+        missing_runs = [r for r in official_runs if r["id"] not in cases_by_run]
         if missing_runs:
             legacy_tracks = self._tracking.list_tracks_for_scope(
                 source_id=source_id,
@@ -570,15 +587,21 @@ class RunningQCAnalyticsService:
                 cases_by_run[run["id"]].extend(fb_cases)
                 issues_by_run[run["id"]].extend(fb_issues)
 
-        # 按调用方权限（机构/科室/医生）统一收窄每一天的冻结快照，杜绝越权泄露
-        scoped_cases_by_date: dict[str, list[dict[str, Any]]] = {}
-        scoped_issues_by_date: dict[str, list[dict[str, Any]]] = {}
-        for qc_date, run in official_by_date.items():
+        # 按调用方权限（机构/科室/医生）统一收窄每一天的冻结快照，杜绝越权泄露；多机构同日合并汇总
+        official_by_date: dict[str, dict[str, Any]] = {}
+        scoped_cases_by_date: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        scoped_issues_by_date: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for run in official_runs:
+            d = _safe_str(run.get("qc_date"))[:10]
+            if not d:
+                continue
             rid = run["id"]
+            if d not in official_by_date:
+                official_by_date[d] = run
             day_cases = [c for c in cases_by_run.get(rid, []) if scope_filter(c)]
             day_issues = [i for i in issues_by_run.get(rid, []) if scope_filter(i)]
-            scoped_cases_by_date[qc_date] = day_cases
-            scoped_issues_by_date[qc_date] = day_issues
+            scoped_cases_by_date[d].extend(day_cases)
+            scoped_issues_by_date[d].extend(day_issues)
 
         latest_scheduled_date = next(
             (
@@ -592,8 +615,8 @@ class RunningQCAnalyticsService:
         return {
             "official_by_date": official_by_date,
             "annotated_tasks": annotated_tasks,
-            "cases_by_date": scoped_cases_by_date,
-            "issues_by_date": scoped_issues_by_date,
+            "cases_by_date": dict(scoped_cases_by_date),
+            "issues_by_date": dict(scoped_issues_by_date),
             "available_dates": sorted(official_by_date.keys(), reverse=True),
             "latest_scheduled_date": latest_scheduled_date,
         }
@@ -705,6 +728,11 @@ class RunningQCAnalyticsService:
             "not_executed": 0 if restricted_viewer else sum(int(c.get("not_executed_rule_count") or 0) for c in should_qc_list),
         }
 
+        seven_state_breakdown_available = bool(
+            should_qc_list
+            and all(c.get("rule_breakdown_available", True) for c in should_qc_list)
+        )
+
         return {
             "qc_date": qc_date,
             "inpatient_cases": inpatient_cases,
@@ -726,6 +754,7 @@ class RunningQCAnalyticsService:
             "rectification_rate": rectification_rate,
             "unverifiable_by_cause": dict(unverifiable_by_cause),
             "seven_state_totals": seven_state_totals,
+            "seven_state_breakdown_available": seven_state_breakdown_available,
         }
 
     def _compute_range_issue_summary(
@@ -1771,6 +1800,19 @@ class RunningQCAnalyticsService:
             if scope_filter(c):
                 cases_by_run[c["run_id"]].append(c)
 
+        # 探测调用方是否受科室/医生数据范围限制（能看七态的科主任/科室质控员也不得在无逐例明细时读取全院总数）
+        scope_is_restricted = not bool(
+            scope_filter(
+                {
+                    "institute_id": _safe_str(institute_id, default="__probe_inst__"),
+                    "patient_id": "__probe_patient__",
+                    "visit_id": "__probe_visit__",
+                    "department": "__probe_other_dept__",
+                    "attending_doctor": "__probe_other_doctor__",
+                }
+            )
+        )
+
         items: list[dict[str, Any]] = []
         for task in annotated:
             d = _safe_str(task.get("qc_date"))[:10]
@@ -1785,21 +1827,22 @@ class RunningQCAnalyticsService:
 
             rid = _safe_str(task.get("id"))
             scoped_cases = cases_by_run.get(rid, [])
+            scope_unverifiable = False
             if rid in runs_with_stored_snaps:
                 # 已有冻结快照但当前受限角色无任何授权病例时，直接跳过他人手动复查批次且不回落全院总数
                 if not scoped_cases and task["batch_role"] == "supplemental":
                     continue
                 formal_cases = [c for c in scoped_cases if not bool(c.get("is_trial"))]
                 trial_cases = [c for c in scoped_cases if bool(c.get("is_trial"))]
-                enrolled = len(scoped_cases)
-                completed = sum(1 for c in scoped_cases if _safe_str(c.get("qc_execution_status")) == "completed")
-                partial = sum(1 for c in scoped_cases if _safe_str(c.get("qc_execution_status")) == "partial_failed")
-                failed = sum(1 for c in scoped_cases if _safe_str(c.get("qc_execution_status")) == "failed")
-                issue_cases = sum(1 for c in scoped_cases if int(c.get("confirmed_issue_count") or 0) > 0)
-                new_cnt = sum(int(c.get("new_issue_count") or 0) for c in scoped_cases)
-                pers_cnt = sum(int(c.get("persisting_issue_count") or 0) for c in scoped_cases)
-                rect_cnt = sum(int(c.get("rectified_issue_count") or 0) for c in scoped_cases)
-                unver_cnt = sum(int(c.get("unverifiable_issue_count") or 0) for c in scoped_cases)
+                enrolled: Optional[int] = len(scoped_cases)
+                completed: Optional[int] = sum(1 for c in scoped_cases if _safe_str(c.get("qc_execution_status")) == "completed")
+                partial: Optional[int] = sum(1 for c in scoped_cases if _safe_str(c.get("qc_execution_status")) == "partial_failed")
+                failed: Optional[int] = sum(1 for c in scoped_cases if _safe_str(c.get("qc_execution_status")) == "failed")
+                issue_cases: Optional[int] = sum(1 for c in scoped_cases if int(c.get("confirmed_issue_count") or 0) > 0)
+                new_cnt: Optional[int] = sum(int(c.get("new_issue_count") or 0) for c in scoped_cases)
+                pers_cnt: Optional[int] = sum(int(c.get("persisting_issue_count") or 0) for c in scoped_cases)
+                rect_cnt: Optional[int] = sum(int(c.get("rectified_issue_count") or 0) for c in scoped_cases)
+                unver_cnt: Optional[int] = sum(int(c.get("unverifiable_issue_count") or 0) for c in scoped_cases)
             else:
                 raw_snaps = (task.get("summary") or {}).get("case_snapshots") or []
                 if raw_snaps:
@@ -1817,18 +1860,32 @@ class RunningQCAnalyticsService:
                     pers_cnt = sum(int(c.get("persisting_issue_count") or 0) for c in scoped_raw)
                     rect_cnt = sum(int(c.get("rectified_issue_count") or 0) for c in scoped_raw)
                     unver_cnt = sum(int(c.get("unverifiable_issue_count") or 0) for c in scoped_raw)
+                elif scope_is_restricted or restricted_viewer:
+                    # 无逐例明细可拆分到本科室/本人范围：严禁透出全院汇总数，显式标示无法核实
+                    formal_cases = []
+                    trial_cases = []
+                    scope_unverifiable = True
+                    enrolled = None
+                    completed = None
+                    partial = None
+                    failed = None
+                    issue_cases = None
+                    new_cnt = None
+                    pers_cnt = None
+                    rect_cnt = None
+                    unver_cnt = None
                 else:
                     formal_cases = []
                     trial_cases = []
-                    enrolled = 0 if restricted_viewer else int(task.get("enrolled_cases") or 0)
+                    enrolled = int(task.get("enrolled_cases") or 0)
                     completed = enrolled if _safe_str(task.get("task_status")) == "completed" else 0
                     partial = 0
-                    failed = 0 if restricted_viewer else (enrolled if _safe_str(task.get("task_status")) == "failed" else 0)
-                    issue_cases = 0 if restricted_viewer else int(task.get("confirmed_issue_cases") or 0)
-                    new_cnt = 0 if restricted_viewer else int(task.get("new_issues") or 0)
-                    pers_cnt = 0 if restricted_viewer else int(task.get("persisting_issues") or 0)
-                    rect_cnt = 0 if restricted_viewer else int(task.get("rectified_issues") or 0)
-                    unver_cnt = 0 if restricted_viewer else int(task.get("unverifiable_issues") or 0)
+                    failed = enrolled if _safe_str(task.get("task_status")) == "failed" else 0
+                    issue_cases = int(task.get("confirmed_issue_cases") or 0)
+                    new_cnt = int(task.get("new_issues") or 0)
+                    pers_cnt = int(task.get("persisting_issues") or 0)
+                    rect_cnt = int(task.get("rectified_issues") or 0)
+                    unver_cnt = int(task.get("unverifiable_issues") or 0)
 
             items.append(
                 {
@@ -1846,17 +1903,19 @@ class RunningQCAnalyticsService:
                     "version_relation": task["version_relation"],
                     "official_run_id": task.get("official_run_id"),
                     "is_trial": bool(task.get("is_trial")),
-                    "formal_cases": len(formal_cases),
-                    "trial_cases": len(trial_cases),
+                    "scope_unverifiable": scope_unverifiable,
+                    "scope_visibility_note": "该历史批次缺少逐例明细，无法拆分到当前角色权限范围核实" if scope_unverifiable else "",
+                    "formal_cases": None if scope_unverifiable else len(formal_cases),
+                    "trial_cases": None if scope_unverifiable else len(trial_cases),
                     "enrolled_cases": enrolled,
                     "completed_cases": completed,
-                    "partial_completed_cases": 0 if restricted_viewer else partial,
-                    "failed_cases": 0 if restricted_viewer else failed,
+                    "partial_completed_cases": None if scope_unverifiable else (0 if restricted_viewer else partial),
+                    "failed_cases": None if scope_unverifiable else (0 if restricted_viewer else failed),
                     "confirmed_issue_cases": issue_cases,
                     "new_issues": new_cnt,
                     "persisting_issues": pers_cnt,
                     "rectified_issues": rect_cnt,
-                    "unverifiable_issues": 0 if restricted_viewer else unver_cnt,
+                    "unverifiable_issues": None if scope_unverifiable else (0 if restricted_viewer else unver_cnt),
                     "data_warnings": [] if restricted_viewer else list(task.get("data_warnings") or []),
                     "started_at": task.get("started_at"),
                     "finished_at": task.get("finished_at"),
@@ -1864,8 +1923,13 @@ class RunningQCAnalyticsService:
                 }
             )
 
+        official_dates = {
+            _safe_str(r.get("qc_date"))[:10]
+            for r in official_by_date.values()
+            if _safe_str(r.get("qc_date"))
+        }
         return {
             "total": len(items),
-            "official_date_count": len(official_by_date),
+            "official_date_count": len(official_dates),
             "items": items[:limit],
         }

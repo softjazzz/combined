@@ -558,6 +558,50 @@ describe('Running QC Daily Analytics & Task Records (V7.1)', () => {
     expect(wrapper.emitted('inspect-date')?.[0]).toEqual(['2026-04-08'])
   })
 
+  it('RunningQcTaskRecordsTab 在受限角色缺逐例明细（scope_unverifiable）时展示无法核实且不输出 null', async () => {
+    apiMocks.request.mockResolvedValueOnce({
+      status: 200,
+      data: {
+        success: true,
+        data: {
+          total: 1,
+          official_date_count: 1,
+          items: [
+            {
+              ...sampleTasks.items[0],
+              id: 'run-legacy-no-snaps',
+              scope_unverifiable: true,
+              scope_visibility_note: '该历史批次缺少逐例明细，无法拆分到当前角色权限范围核实',
+              formal_cases: null,
+              trial_cases: null,
+              enrolled_cases: null,
+              completed_cases: null,
+              partial_completed_cases: null,
+              failed_cases: null,
+              confirmed_issue_cases: null,
+              new_issues: null,
+              persisting_issues: null,
+              rectified_issues: null,
+              unverifiable_issues: null,
+            },
+          ],
+          schedule: sampleTasks.schedule,
+        },
+      },
+    })
+    const wrapper = mount(RunningQcTaskRecordsTab, {
+      props: {
+        sourceId: 'independent_cdm',
+        confirmedResultsOnly: false,
+      },
+    })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('无法核实')
+    expect(wrapper.text()).toContain('缺逐例明细')
+    expect(wrapper.text()).not.toContain('null')
+  })
+
   it('QcRecordResultListView 在 running 模式下提供「质控结果｜统计分析｜任务记录」三页签并可平滑切换', async () => {
     apiMocks.getRaw.mockResolvedValue({ success: true, data: { items: [], total: 0 } })
     apiMocks.postRaw.mockResolvedValue({ success: true, data: { total_records: 0, ready_records: 0 } })

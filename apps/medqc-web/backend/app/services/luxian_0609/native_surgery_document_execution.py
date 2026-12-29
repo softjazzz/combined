@@ -2515,8 +2515,13 @@ _RUNNING_ANESTHESIA_ARCHIVE_GRACE_SECONDS = 24 * 3600
 
 def _running_anesthesia_archive_window_not_mature(
     materials: Luxian0609EvidenceMaterialStore | None,
+    *,
+    uncovered_rows: Sequence[Mapping[str, Any]] | None = None,
 ) -> bool:
-    """仅在 running 场景且存在精确 horizon_datetime 时生效：刚结束手术未满归档窗不误报缺麻醉单。"""
+    """仅在 running 场景且存在精确 horizon_datetime 时生效：刚结束手术未满归档窗不误报缺麻醉单。
+
+    多台手术场景下仅检查缺失麻醉单的台次（``uncovered_rows``），避免已归档的早期手术导致新手术被误报。
+    """
 
     if materials is None:
         return False
@@ -2532,7 +2537,16 @@ def _running_anesthesia_archive_window_not_mature(
     horizon = _visit_datetime(horizon_row.get("horizon_datetime"))
     if horizon is None:
         return False
-    end_times = _surgery_end_times(materials)
+    if uncovered_rows is not None:
+        end_times: list[datetime] = []
+        for row in uncovered_rows:
+            end_dt = _visit_datetime(
+                row.get("surgery_end_time") or row.get("surgery_end_datetime")
+            )
+            if end_dt is not None:
+                end_times.append(end_dt)
+    else:
+        end_times = list(_surgery_end_times(materials))
     if not end_times:
         return False
     return all(
@@ -3071,8 +3085,16 @@ def _typed_038_session_outcome(
             covered.add(0)
         elif candidates or (begin is None and a_start is None):
             return _SurgeryDocumentOutcome(rule_id, "data_gap", "association_failed", "program")
-    missing = bool(required - covered)
-    if missing and _running_anesthesia_archive_window_not_mature(materials):
+    missing_indices = required - covered
+    missing = bool(missing_indices)
+    uncovered_surgery_rows = [
+        component
+        for idx in sorted(missing_indices)
+        for component in groups[idx]
+    ]
+    if missing and _running_anesthesia_archive_window_not_mature(
+        materials, uncovered_rows=uncovered_surgery_rows
+    ):
         return _SurgeryDocumentOutcome(
             rule_id, "not_applicable", "evaluation_window_not_mature", "program"
         )

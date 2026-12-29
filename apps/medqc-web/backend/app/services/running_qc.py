@@ -70,7 +70,7 @@ TIMERS = {
     "LX0609-02-01-01": (48, "senior_course_record"),
     "LX0609-02-01-02": (72, "senior_course_record"),
 }
-STATUSES = {"HIGH", "NEW", "POSSIBLE", "LEAVING", "OUT", "CONFLICT"}
+STATUSES = {"VERIFIED", "HIGH", "NEW", "POSSIBLE", "LEAVING", "OUT", "CONFLICT"}
 
 # 保持 clinical_roster_v1 核心 8 源集合完全不变，确保既有试评兼容。
 DOCUMENTS = frozenset(
@@ -246,7 +246,23 @@ def _filter_row_by_cutoff(
     cutoff_local: datetime,
     strip_future_stops: bool = False,
 ) -> dict[str, Any] | None:
-    if any(_value_after_cutoff(row.get(field_name), cutoff_local) for field_name in _ROW_TIME_FIELDS):
+    if strip_future_stops:
+        has_future_stop = any(
+            _value_after_cutoff(row.get(field_name), cutoff_local)
+            for field_name in _FUTURE_STOP_FIELDS
+        )
+        time_fields = (
+            tuple(
+                f
+                for f in _ROW_TIME_FIELDS
+                if f not in {"last_modified_datetime", "update_time"}
+            )
+            if has_future_stop
+            else _ROW_TIME_FIELDS
+        )
+    else:
+        time_fields = _ROW_TIME_FIELDS
+    if any(_value_after_cutoff(row.get(field_name), cutoff_local) for field_name in time_fields):
         return None
     copied = dict(row)
     if strip_future_stops:
@@ -260,6 +276,9 @@ def _filter_row_by_cutoff(
                 copied["lifecycle_state"] = "active"
             if str(copied.get("order_status") or "").strip() in _STOPPED_ORDER_STATUSES:
                 copied["order_status"] = "执行中"
+            for mod_field in ("last_modified_datetime", "update_time"):
+                if _value_after_cutoff(copied.get(mod_field), cutoff_local):
+                    copied[mod_field] = None
     return copied
 
 
@@ -577,14 +596,27 @@ class TrialCase:
             )
 
         if source_key == CURRENT_VISIT_UNSTABLE_ORDER_SOURCE_KEY:
+            has_unresolved_severity = False
             if source_key in self.documents:
-                rows = [dict(r) for r in self.documents[source_key]]
+                rows = self._filtered_rows_for_source(source_key, strip_future_stops=True)
             elif "inpat_nondrug_order" in self.documents or self.is_source_complete("inpat_nondrug_order"):
+                nondrug_rows = self.documents.get("inpat_nondrug_order", [])
+                sev_rows = _derive_severity_order_rows(
+                    nondrug_rows,
+                    cutoff_local=cutoff_local,
+                )
+                has_unresolved_severity = any(
+                    r.get("severity") == "unknown" or r.get("status_state") == "unresolved"
+                    for r in sev_rows
+                )
                 rows = _derive_unstable_order_rows(
-                    self.documents.get("inpat_nondrug_order", []),
+                    nondrug_rows,
                     cutoff_local=cutoff_local,
                 )
             else:
+                raise SourceEvidenceUnavailable()
+            source_complete = self.is_source_complete(source_key) and not has_unresolved_severity
+            if (has_unresolved_severity or not source_complete) and not rows:
                 raise SourceEvidenceUnavailable()
             return SnapshotSourceRows.create(
                 source_key=source_key,
@@ -593,8 +625,8 @@ class TrialCase:
                 limit_rows=1,
                 material_scope={
                     "status": "available" if rows else "empty",
-                    "coverage": "complete",
-                    "can_judge_clinical_absence": True,
+                    "coverage": "complete" if source_complete else "unknown",
+                    "can_judge_clinical_absence": source_complete,
                 },
             )
 
@@ -733,12 +765,21 @@ def build_running_case_snapshot(
 
     if status not in STATUSES:
         raise ValueError("invalid roster status")
-    cutoff_dt = _instant(cutoff) if isinstance(cutoff, str) else cutoff.astimezone(HOSPITAL_TIMEZONE)
+    if isinstance(cutoff, str):
+        cutoff_dt = _instant(cutoff)
+    elif cutoff.tzinfo is None:
+        cutoff_dt = cutoff.replace(tzinfo=HOSPITAL_TIMEZONE)
+    else:
+        cutoff_dt = cutoff.astimezone(HOSPITAL_TIMEZONE)
     cutoff_local = hospital_business_time(cutoff_dt)
     if isinstance(admission, str):
         admission_dt: datetime | None = _instant(admission)
     elif isinstance(admission, datetime):
-        admission_dt = admission.astimezone(HOSPITAL_TIMEZONE)
+        admission_dt = (
+            admission.replace(tzinfo=HOSPITAL_TIMEZONE)
+            if admission.tzinfo is None
+            else admission.astimezone(HOSPITAL_TIMEZONE)
+        )
     else:
         admission_dt = None
     if admission_dt is not None and admission_dt > cutoff_dt:
@@ -807,12 +848,15 @@ def build_running_case_snapshot(
             parsed_through[src] = None
 
     complete_set = frozenset(complete_sources or ())
-    # 仅当覆盖截止时间达到 cutoff 时才认可该来源完整
+    # 若某来源在 coverage_through_by_source 中显式声明了截止时间（含 None），必须满足 >= cutoff_dt 才认可完整
     verified_complete_sources = frozenset(
         src
         for src in complete_set
-        if parsed_through.get(src, cutoff_dt) is not None
-        and parsed_through.get(src, cutoff_dt) >= cutoff_dt
+        if (
+            (parsed_through[src] is not None and parsed_through[src] >= cutoff_dt)
+            if src in parsed_through
+            else True
+        )
     )
     core_complete = DOCUMENTS.issubset(verified_complete_sources)
     return RunningCaseSnapshot(
@@ -831,8 +875,13 @@ def build_running_case_snapshot(
     )
 
 
-def load_trial_case(snapshot: Mapping[str, Any], ref: CaseRef) -> TrialCase:
-    """仅接受服务端快照。NEW/POSSIBLE 仅展示核验信息。身份歧义不得拼接材料。"""
+def load_running_case(
+    snapshot: Mapping[str, Any],
+    ref: CaseRef,
+    *,
+    allow_verified: bool = True,
+) -> RunningCaseSnapshot:
+    """权威在院（VERIFIED）与试评（HIGH）共用同一套严格材料核验、绑定校验与覆盖证明逻辑。"""
 
     if snapshot.get("contract") != "clinical_roster_v1" or not all(ref):
         raise ValueError("invalid roster contract")
@@ -846,15 +895,32 @@ def load_trial_case(snapshot: Mapping[str, Any], ref: CaseRef) -> TrialCase:
     native = _native(row["native"])
     if sum(r.get("native") == row["native"] for r in rows) != 1:
         raise ValueError("ambiguous native binding")
-    status = row["status"]
-    if (
-        status not in STATUSES
-        or row.get("verified_inpatient") is not False
-        or _instant(row["checked_at"]) != cutoff
-    ):
+    status = str(row.get("status") or "").strip().upper()
+    verified_flag = row.get("verified_inpatient")
+    if status not in STATUSES or _instant(row["checked_at"]) != cutoff:
         raise ValueError("invalid roster status")
+    if status == "VERIFIED":
+        if not allow_verified or verified_flag is not True:
+            raise ValueError("invalid roster status")
+        is_trial = False
+        verified_inpatient = True
+    else:
+        if verified_flag is not False:
+            raise ValueError("invalid roster status")
+        is_trial = True
+        verified_inpatient = False
     if status in {"OUT", "CONFLICT", "LEAVING"}:
-        return TrialCase(ref, status, cutoff, None, {}, False, source_id=source_id)
+        return TrialCase(
+            ref,
+            status,
+            cutoff,
+            None,
+            {},
+            False,
+            source_id=source_id,
+            verified_inpatient=verified_inpatient,
+            is_trial=is_trial,
+        )
     admission = (
         _instant(row["admission_at"])
         if row.get("admission_precision") == "second"
@@ -953,9 +1019,15 @@ def load_trial_case(snapshot: Mapping[str, Any], ref: CaseRef) -> TrialCase:
         complete_sources=verified_complete_sources,
         coverage_through_by_source=coverage_through_map,
         material_revisions={k: tuple(v) for k, v in material_revisions.items()},
-        verified_inpatient=False,
-        is_trial=True,
+        verified_inpatient=verified_inpatient,
+        is_trial=is_trial,
     )
+
+
+def load_trial_case(snapshot: Mapping[str, Any], ref: CaseRef) -> TrialCase:
+    """仅接受服务端试评快照。NEW/POSSIBLE 仅展示核验信息。身份歧义不得拼接材料。"""
+
+    return load_running_case(snapshot, ref, allow_verified=False)
 
 
 def compute_running_maturity_signature(
@@ -997,14 +1069,31 @@ def compute_running_maturity_signature(
             case.documents.get("inpat_nondrug_order", []),
             cutoff_local=cutoff_local,
         )
+        # 72h 精确间隔依赖最新病程到 cutoff_local 的秒级差值，必须把超过 72h 边界纳入签名
+        course_times: list[datetime] = []
+        for c_src in ("first_course_record", "daily_course_record", "senior_course_record"):
+            for r in case._filtered_rows_for_source(c_src):
+                dt = _parse_local_datetime(
+                    r.get("record_time")
+                    or r.get("record_datetime")
+                    or r.get("submit_time")
+                    or r.get("submit_datetime")
+                )
+                if dt is not None:
+                    course_times.append(dt)
+        last_course = max(course_times) if course_times else admission_local
+        tail_exceeded_72h = bool(
+            last_course is not None and (cutoff_local - last_course) > timedelta(hours=72)
+        )
         return build_maturity_signature(
             {
                 "rule_id": normalized_rule,
                 "kind": "rolling_stable_course",
                 "admission": admission_local.isoformat() if admission_local else None,
                 "unstable_present": bool(unstable),
-                # 滚动窗口每天推进，必须绑定当前业务自然日防止次日超期误复用前日合规缓存
                 "cutoff_date": cutoff_local.date().isoformat(),
+                "last_course": last_course.isoformat() if last_course else None,
+                "tail_exceeded_72h": tail_exceeded_72h,
             }
         )
 
@@ -1106,20 +1195,46 @@ def compute_running_maturity_signature(
             }
         )
 
-    # C 组阶段小结：10-04-01（每 30 天周期）
+    # C 组阶段小结：10-04-01（每 30 天周期，严格按小结/交接班/转科重置锚点与 >30d 边界）
     if normalized_rule == "LX0609-10-04-01":
-        los_days = (
-            max(0, (cutoff_local - admission_local).days)
-            if admission_local is not None
-            else None
+        reset_times: list[datetime] = []
+        for reset_src in (
+            "summary_record",
+            "handoff_record",
+            "handover_record",
+            "transfer_in_record",
+            "transfer_out_record",
+        ):
+            for r in case._filtered_rows_for_source(reset_src):
+                dt = _parse_local_datetime(
+                    r.get("record_time")
+                    or r.get("record_datetime")
+                    or r.get("submit_time")
+                    or r.get("submit_datetime")
+                )
+                if dt is not None:
+                    reset_times.append(dt)
+        latest_anchor = max(reset_times) if reset_times else admission_local
+        past_admission_30d = bool(
+            admission_local is not None and (cutoff_local - admission_local) > timedelta(days=30)
+        )
+        past_anchor_30d = bool(
+            latest_anchor is not None and (cutoff_local - latest_anchor) > timedelta(days=30)
+        )
+        anchor_cycles = (
+            max(0, int((cutoff_local - latest_anchor).total_seconds() // (30 * 86400)))
+            if latest_anchor is not None and cutoff_local > latest_anchor
+            else 0
         )
         return build_maturity_signature(
             {
                 "rule_id": normalized_rule,
                 "kind": "stage_summary_30d",
                 "admission": admission_local.isoformat() if admission_local else None,
-                "over_30d": bool(los_days is not None and los_days >= 30),
-                "completed_cycles": (los_days // 30) if los_days is not None else None,
+                "latest_anchor": latest_anchor.isoformat() if latest_anchor else None,
+                "past_admission_30d": past_admission_30d,
+                "past_anchor_30d": past_anchor_30d,
+                "anchor_cycles": anchor_cycles,
             }
         )
 
@@ -1253,8 +1368,19 @@ def build_rule_cache_key(
             continue
         if src in case.material_revisions:
             materials_by_source[src] = case.material_revisions[src]
+        elif src in case.documents:
+            materials_by_source[src] = case._filtered_rows_for_source(src)
+        elif "." in src:
+            parent_src = src.split(".", 1)[0]
+            if parent_src in case.material_revisions:
+                materials_by_source[src] = case.material_revisions[parent_src]
+            else:
+                materials_by_source[src] = case._filtered_rows_for_source(
+                    parent_src,
+                    strip_future_stops=parent_src in {"inpat_nondrug_order", "inpat_drug_order"},
+                )
         else:
-            materials_by_source[src] = case.documents.get(src, [])
+            materials_by_source[src] = []
         src_complete = case.is_source_complete(src)
         coverage_by_source[src] = {
             "complete": src_complete,
@@ -1312,7 +1438,7 @@ async def evaluate_running_case(
     4. 完整透出七态投影（S01–S07）、缓存命中统计及模型调用量统计。
     """
 
-    if case.status != "HIGH":
+    if case.status not in {"HIGH", "VERIFIED"}:
         raise ValueError(f"pending or blocked roster verification: {case.status}")
 
     requested_rule_ids = (
@@ -1367,7 +1493,7 @@ async def evaluate_running_case(
         active, paused = partition_luxian_0609_rule_scope(uncached_tuple)
         if paused or set(active) != set(uncached_tuple):
             raise ValueError("running scope drift")
-        day = case.cutoff.date().isoformat()
+        day = hospital_business_time(case.cutoff).date().isoformat()
         (horizon,) = build_record_evaluation_horizon_snapshot(
             [
                 {
@@ -1378,7 +1504,7 @@ async def evaluate_running_case(
             ],
             task_frozen_date=day,
         )
-        horizon["running_as_of"] = case.cutoff.isoformat()
+        horizon["running_as_of"] = case.cutoff.astimezone(HOSPITAL_TIMEZONE).isoformat()
         other, context = await prepare_luxian_0609_execution(
             rule_set_key="luxian_0609_qc_v1",
             prepared_rules=[],
@@ -1493,7 +1619,7 @@ async def evaluate_trial(case: TrialCase, *, llm_client: Any, settings: Any) -> 
     active, paused = partition_luxian_0609_rule_scope(selected)
     if paused or set(active) != set(selected):
         raise ValueError("trial scope drift")
-    day = case.cutoff.date().isoformat()
+    day = hospital_business_time(case.cutoff).date().isoformat()
     (horizon,) = build_record_evaluation_horizon_snapshot(
         [
             {
@@ -1504,7 +1630,7 @@ async def evaluate_trial(case: TrialCase, *, llm_client: Any, settings: Any) -> 
         ],
         task_frozen_date=day,
     )
-    horizon["running_as_of"] = case.cutoff.isoformat()
+    horizon["running_as_of"] = case.cutoff.astimezone(HOSPITAL_TIMEZONE).isoformat()
     other, context = await prepare_luxian_0609_execution(
         rule_set_key="luxian_0609_qc_v1",
         prepared_rules=[],
@@ -1569,6 +1695,7 @@ __all__ = [
     "compute_running_maturity_signature",
     "evaluate_running_case",
     "evaluate_trial",
+    "load_running_case",
     "load_trial_case",
     "trial_view",
 ]

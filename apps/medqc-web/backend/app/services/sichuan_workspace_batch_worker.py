@@ -4009,6 +4009,19 @@ async def _run_batch_attempt(
                         failed_records=preserved_failures,
                         error_message=failure["code"],
                     )
+                try:
+                    from .running_qc_scheduled_pipeline import sync_completed_workspace_running_job
+
+                    sync_completed_workspace_running_job(
+                        workspace,
+                        job_id=job_id,
+                        summary=material_failure_summary,
+                        items=preserved_items,
+                        failed_records=preserved_failures,
+                        error_message=failure["code"],
+                    )
+                except Exception:
+                    logger.warning("运行质控部分失败任务同步070/071异常 job_id=%s", job_id, exc_info=True)
                 return
             workspace.update_batch_job_progress(
                 job_id=job_id, **attempt_kwargs, step_key="failed",
@@ -4233,6 +4246,18 @@ async def _run_batch_attempt(
                 items=all_items,
                 failed_records=all_failed_records,
             )
+        try:
+            from .running_qc_scheduled_pipeline import sync_completed_workspace_running_job
+
+            sync_completed_workspace_running_job(
+                workspace,
+                job_id=job_id,
+                summary=summary,
+                items=all_items,
+                failed_records=all_failed_records,
+            )
+        except Exception:
+            logger.warning("运行质控完成任务同步070/071异常 job_id=%s", job_id, exc_info=True)
     except QCJobCancelled:
         logger.info("四川规则批量任务 %s 已取消，后台执行已停止", job_id)
     except ProviderConfigurationError:
@@ -4254,6 +4279,16 @@ async def _run_batch_attempt(
                 } if formal_0609_job else {}
             ),
         )
+        try:
+            from .running_qc_scheduled_pipeline import sync_completed_workspace_running_job
+
+            sync_completed_workspace_running_job(
+                workspace,
+                job_id=job_id,
+                error_message=failure["error"],
+            )
+        except Exception:
+            logger.warning("运行质控失败任务同步070/071异常 job_id=%s", job_id, exc_info=True)
     finally:
         try:
             if progress_writer is not None and not progress_writer.closed:

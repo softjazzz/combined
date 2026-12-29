@@ -1014,6 +1014,17 @@ def test_8day_analytics_all_13_invariants_excel_and_rbac(monkeypatch):
     assert client.get("/api/v1/qc/running/analytics/drilldown", params={"source_id": SRC, "department": "骨科"}).status_code == 403
     assert client.get("/api/v1/qc/running/analytics/export", params={"source_id": SRC, "department": "骨科"}).status_code == 403
 
+    with sessions.begin() as sess:
+        sess.add(
+            MedicalRecordFrontpage(
+                institute_id=INST,
+                patient_id="P_REC",
+                visit_id="V_REC",
+                discharge_dept_name="心血管内科",
+                attending_physician_sign="张明医生",
+            )
+        )
+
     user_box["user"] = {
         "id": "u-doc-zm",
         "username": "syn_doc_zm",
@@ -1025,7 +1036,7 @@ def test_8day_analytics_all_13_invariants_excel_and_rbac(monkeypatch):
     doc_dash = client.get("/api/v1/qc/running/analytics/dashboard", params={"source_id": SRC})
     assert doc_dash.status_code == 200
     doc_data = doc_dash.json()["data"]
-    assert doc_data["overview"]["inpatient_cases"] == 1  # Day 8 仅本人名下 P_REC（P_TRANS 已转呼吸内科，P_NEW_ADM 属王芳医生）
+    assert doc_data["overview"]["inpatient_cases"] == 1  # Day 8 仅本人权威授权名下 P_REC
     assert doc_data["overview"]["failed_cases"] == 0
     assert doc_data["overview"]["unverifiable_issues"] == 0
     assert client.get("/api/v1/qc/running/analytics/dashboard", params={"source_id": SRC, "doctor": "王芳医生"}).status_code == 403
@@ -1034,3 +1045,23 @@ def test_8day_analytics_all_13_invariants_excel_and_rbac(monkeypatch):
     assert doc_export.status_code == 200
     doc_wb = load_workbook(BytesIO(doc_export.content))
     assert "受限视角说明" in str(list(doc_wb["质控未完成及数据异常汇总"].iter_rows(values_only=True)))
+
+    # S1 越权回归：即便未授权病历 V_AGING 的主管医生与科室与张明医生同名同科，也绝不得出现在看板、下钻及 Excel
+    with sessions.begin() as sess:
+        for tbl in snapshots._tables(sess):
+            sess.execute(
+                tbl.update()
+                .where(tbl.c.visit_id == "V_AGING")
+                .values(attending_doctor="张明医生", department="心血管内科")
+            )
+    doc_dash_after = client.get("/api/v1/qc/running/analytics/dashboard", params={"source_id": SRC}).json()["data"]
+    assert doc_dash_after["overview"]["inpatient_cases"] == 1
+    doc_drill_after = client.get(
+        "/api/v1/qc/running/analytics/drilldown",
+        params={"source_id": SRC, "issue_state": "open"},
+    ).json()["data"]
+    assert all(item.get("visit_id") != "V_AGING" for item in doc_drill_after["items"])
+    doc_wb_after = load_workbook(BytesIO(client.get("/api/v1/qc/running/analytics/export", params={"source_id": SRC}).content))
+    for sheet in doc_wb_after:
+        for row in sheet.iter_rows(values_only=True):
+            assert "V_AGING" not in str(row) and "IP004" not in str(row)

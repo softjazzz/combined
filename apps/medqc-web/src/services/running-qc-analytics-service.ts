@@ -320,17 +320,19 @@ export interface RunningQcTaskRecord {
   version_relation: string
   official_run_id: string | null
   is_trial: boolean
-  formal_cases: number
-  trial_cases: number
-  enrolled_cases: number
-  completed_cases: number
-  partial_completed_cases: number
-  failed_cases: number
-  confirmed_issue_cases: number
-  new_issues: number
-  persisting_issues: number
-  rectified_issues: number
-  unverifiable_issues: number
+  scope_unverifiable?: boolean
+  scope_visibility_note?: string
+  formal_cases: number | null
+  trial_cases: number | null
+  enrolled_cases: number | null
+  completed_cases: number | null
+  partial_completed_cases: number | null
+  failed_cases: number | null
+  confirmed_issue_cases: number | null
+  new_issues: number | null
+  persisting_issues: number | null
+  rectified_issues: number | null
+  unverifiable_issues: number | null
   data_warnings: string[]
   started_at: string | null
   finished_at: string | null

@@ -278,6 +278,7 @@ def _critical_date(value: Any) -> date | None:
 def _critical_active_intervals(
     rows: Sequence[Mapping[str, Any]], *, horizon_date: date | None,
     horizon_time: datetime | None,
+    running_open_horizon: bool = False,
 ) -> tuple[tuple[datetime, datetime | None, bool], ...] | None:
     """逐医嘱维护生命周期后求并集；一条医嘱停止不关闭另一条有效医嘱。"""
     events: list[tuple[datetime, int, int, str]] = []
@@ -329,7 +330,9 @@ def _critical_active_intervals(
             intervals.append((start, clock, True))
             start = None
     if start is not None:
-        intervals.append((start, horizon_time, horizon_time is not None))
+        intervals.append(
+            (start, horizon_time, (horizon_time is not None) and (not running_open_horizon))
+        )
     return tuple(intervals)
 
 
@@ -683,7 +686,10 @@ def _rule_008_009_decision(
         active_intervals = ()
     elif rule_id == "LX0609-02-01-05":
         critical_intervals = _critical_active_intervals(
-            target_rows, horizon_date=horizon_date, horizon_time=horizon_time,
+            target_rows,
+            horizon_date=horizon_date,
+            horizon_time=horizon_time,
+            running_open_horizon=is_running_precise,
         )
         active_intervals = (None if critical_intervals is None else
                             _critical_interval_dates(critical_intervals, horizon_date))

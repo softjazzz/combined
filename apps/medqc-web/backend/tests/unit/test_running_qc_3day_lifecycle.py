@@ -1064,6 +1064,16 @@ def test_running_qc_api_contract_rbac_manual_and_schedule(monkeypatch):
         assert client.get("/api/v1/qc/running/overview").json()["data"]["counts"]["unverifiable_issues"] == 0
 
         # 7. dept_qc: only own department (心血管内科), forbidden on other dept & manual QC
+        from app.services.doctor_case_scope import DepartmentCaseScope, DoctorCaseScope
+
+        scope_box: dict[str, Any] = {
+            "scope": DepartmentCaseScope(institute_id=INST, department="心血管内科")
+        }
+        monkeypatch.setattr(
+            running_router,
+            "resolve_ward_case_scope",
+            lambda req, user, actor, require_write=False: scope_box["scope"],
+        )
         current_user_box["user"] = {
             "id": "dept-qc-1",
             "username": "syn_deptqc",
@@ -1086,7 +1096,13 @@ def test_running_qc_api_contract_rbac_manual_and_schedule(monkeypatch):
             == 403
         )
 
-        # 8. doctor: only own patients, only S02 confirmed issues (no unverifiable leaked)
+        # 8. doctor: strictly authorized case_refs only, only S02 confirmed issues (no unverifiable leaked)
+        scope_box["scope"] = DoctorCaseScope(
+            institute_id=INST,
+            department="心血管内科",
+            doctor_name="张明医生",
+            case_refs=((INST, "P_LONG", "V_LONG_52D"),),
+        )
         current_user_box["user"] = {
             "id": "doc-1",
             "username": "syn_doc1",

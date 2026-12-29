@@ -12,6 +12,9 @@ DEFAULT_RUNNING_TIMEZONE = "Asia/Shanghai"
 DEFAULT_RUNNING_EVALUATION_CUTOFF_TIME = "00:00"
 DEFAULT_RUNNING_RUN_TIME = "02:00"
 DEFAULT_RUNNING_RULE_SET_KEY = "luxian_0609_qc_v1"
+RUNNING_BATCH_SHARD_SIZE = 500
+RUNNING_BATCH_MAX_RECORDS = 20000
+FINAL_BATCH_MAX_RECORDS = 1000
 FALLBACK_RUNNING_TERMINAL_ONLY_RULE_IDS = frozenset(
     {
         "LX0609-08-01-01",
@@ -42,8 +45,17 @@ class PlanInput(BaseModel):
     end_offset_days: int = Field(default=1, ge=0, le=365)
     rule_set_key: str = Field(min_length=1, max_length=100)
     rule_ids: list[str] = Field(default_factory=list, max_length=200)
-    max_records: int = Field(default=200, ge=1, le=1000)
+    max_records: int = Field(default=200, ge=1, le=RUNNING_BATCH_MAX_RECORDS)
     trigger_mode: Literal["scheduled", "manual"] = "scheduled"
+
+    @field_validator("max_records")
+    @classmethod
+    def check_max_records_by_scope(cls, value, info):
+        scope = str((info.data or {}).get("scope") or "final").strip().lower()
+        limit = RUNNING_BATCH_MAX_RECORDS if scope == "running" else FINAL_BATCH_MAX_RECORDS
+        if value > limit:
+            raise ValueError(f"{scope} 计划单次最多允许 {limit} 份病历")
+        return value
 
     @field_validator("name", "institute_id", "rule_set_key")
     @classmethod
